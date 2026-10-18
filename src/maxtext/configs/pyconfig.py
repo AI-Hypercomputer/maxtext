@@ -518,13 +518,20 @@ def resolve_model_config_path(config_path: str, model_name: str, configs_dir: st
     `is_deprecated=False`.
   """
   pkg_configs_dir = configs_dir if configs_dir is not None else _DEFAULT_CONFIGS_DIR
+  # Only fall back to MAXTEXT_CONFIGS_DIR when configs_dir is omitted so callers
+  # that pass an explicit configs_dir stay isolated, while deeply nested configs
+  # (e.g. tpu/v5p/) still find models/ under symlinked Blaze runfiles.
+  if configs_dir is not None or pkg_configs_dir == MAXTEXT_CONFIGS_DIR:
+    pkg_dirs = (pkg_configs_dir,)
+  else:
+    pkg_dirs = (pkg_configs_dir, MAXTEXT_CONFIGS_DIR)
   config_dir = os.path.dirname(config_path)
   parent_config_dir = os.path.dirname(config_dir)
 
   active_candidates = (
       os.path.join(config_dir, "models", f"{model_name}.yml"),
       os.path.join(parent_config_dir, "models", f"{model_name}.yml"),
-      os.path.join(pkg_configs_dir, "models", f"{model_name}.yml"),
+      *(os.path.join(d, "models", f"{model_name}.yml") for d in pkg_dirs),
   )
   for candidate in active_candidates:
     if os.path.isfile(candidate):
@@ -533,13 +540,13 @@ def resolve_model_config_path(config_path: str, model_name: str, configs_dir: st
   deprecated_candidates = (
       os.path.join(config_dir, "models", "deprecated", f"{model_name}.yml"),
       os.path.join(parent_config_dir, "models", "deprecated", f"{model_name}.yml"),
-      os.path.join(pkg_configs_dir, "models", "deprecated", f"{model_name}.yml"),
+      *(os.path.join(d, "models", "deprecated", f"{model_name}.yml") for d in pkg_dirs),
   )
   for candidate in deprecated_candidates:
     if os.path.isfile(candidate):
       return candidate, True
 
-  return active_candidates[-1], False
+  return os.path.join(pkg_configs_dir, "models", f"{model_name}.yml"), False
 
 
 def should_skip_default_jax_cache(raw_keys: dict[str, Any], config_class: type[Any]) -> bool:
