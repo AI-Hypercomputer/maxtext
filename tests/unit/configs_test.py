@@ -32,11 +32,12 @@ import yaml
 from pydantic import ValidationError
 from yaml import YAMLError
 
+from maxtext.configs import pyconfig
 from maxtext.configs import types as pydantic_types
-from maxtext.utils.globals import MAXTEXT_REPO_ROOT
+from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 # Define the root directory where configuration files are located.
-CONFIGS_DIR = os.path.join(MAXTEXT_REPO_ROOT, "src", "maxtext", "configs")
+CONFIGS_DIR = MAXTEXT_CONFIGS_DIR
 
 
 @functools.lru_cache(maxsize=None)
@@ -286,23 +287,32 @@ INFERENCE_CONFIGS = [
     os.path.join(CONFIGS_DIR, "tpu", "v5e", "llama3_405b_v5e-64.yml"),
     os.path.join(CONFIGS_DIR, "tpu", "v6e", "inference", "llama4_maverick_v6e-64.yml"),
     os.path.join(
-        MAXTEXT_REPO_ROOT,
-        "src",
-        "maxtext",
-        "configs",
+        CONFIGS_DIR,
         "inference",
         "multihost",
         "disaggregation",
         "llama3_405b_v6e-16-16.yml",
     ),
     os.path.join(
-        MAXTEXT_REPO_ROOT, "src", "maxtext", "configs", "inference", "multihost", "interleaved", "llama2_70b_v5e-16.yml"
+        CONFIGS_DIR,
+        "inference",
+        "multihost",
+        "interleaved",
+        "llama2_70b_v5e-16.yml",
     ),
     os.path.join(
-        MAXTEXT_REPO_ROOT, "src", "maxtext", "configs", "inference", "multihost", "interleaved", "llama3_70b_v5e-16.yml"
+        CONFIGS_DIR,
+        "inference",
+        "multihost",
+        "interleaved",
+        "llama3_70b_v5e-16.yml",
     ),
     os.path.join(
-        MAXTEXT_REPO_ROOT, "src", "maxtext", "configs", "inference", "multihost", "interleaved", "llama3_405b_v5e-64.yml"
+        CONFIGS_DIR,
+        "inference",
+        "multihost",
+        "interleaved",
+        "llama3_405b_v5e-64.yml",
     ),
 ]
 
@@ -352,3 +362,45 @@ def test_weight_planner_rejects_unsupported(make_config, overrides, named):
   make_config(**overrides)
   with pytest.raises(ValidationError, match=f"does not yet support: {named}\\."):
     make_config(use_weight_planner=True, **overrides)
+
+
+@pytest.mark.parametrize("enable_single_controller", [True, False])
+def test_cross_region_diloco_config_initializes(enable_single_controller):
+  """Validates the cross-region Streaming DiLoCo recipe via pyconfig."""
+  config_path = os.path.join(
+      CONFIGS_DIR,
+      "tpu",
+      "v5p",
+      "qwen3_30b_streaming_diloco_cross_region.yml",
+  )
+  cfg = pyconfig.initialize(
+      [
+          "configs_test.py",
+          config_path,
+          f"enable_single_controller={str(enable_single_controller).lower()}",
+          "run_name=cross_region_diloco_config_test",
+          "base_output_directory=/tmp/cross_region_diloco_config_test",
+          "skip_jax_distributed_system=true",
+      ]
+  )
+  assert cfg.enable_single_controller == enable_single_controller
+  assert cfg.dcn_diloco_parallelism == 2
+  assert cfg.num_diloco_fragments == 49
+  assert cfg.diloco_bucketize_non_scanned
+  assert not cfg.enable_checkpointing
+
+
+def test_resolve_model_config_path_respects_explicit_configs_dir(tmp_path):
+  """Ensures explicit configs_dir stays isolated from MAXTEXT_CONFIGS_DIR."""
+  pkg_dir = tmp_path / "pkg_configs"
+  sub_dir = tmp_path / "custom_configs" / "post_train"
+  sub_dir.mkdir(parents=True)
+  config_path = str(sub_dir / "sft.yml")
+
+  resolved, is_deprecated = pyconfig.resolve_model_config_path(
+      config_path,
+      "gemma-2b",
+      configs_dir=str(pkg_dir),
+  )
+  assert resolved == os.path.join(str(pkg_dir), "models", "gemma-2b.yml")
+  assert not is_deprecated
