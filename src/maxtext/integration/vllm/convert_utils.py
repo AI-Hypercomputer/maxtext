@@ -788,6 +788,16 @@ def resolve_rollout_tp(config: Any, tp: int = 1) -> int:
   return int(config_tp or 1)
 
 
+def rollout_fuses_mlp_wi(config: Any) -> bool:
+  """Whether the MaxText rollout runs `MlpBlock` with one fused `wi` instead of split `wi_0` / `wi_1`.
+
+  `fused_mlp=True` builds the model fused; `rollout_fused_mlp=True` (opt-in, default False) makes the vLLM adapter
+  fuse a split checkpoint in place after loading (`linears.fuse_model_mlp_wi`). The target-free WeightConverter uses
+  the same condition, so it emits the layout the rollout has.
+  """
+  return bool(getattr(config, "rollout_fused_mlp", False) or getattr(config, "fused_mlp", False))
+
+
 def resolve_prefuse_moe_weights(config: Any, prefuse_moe_weights: Optional[bool] = None) -> bool:
   """Resolves MoE prefuse flag from override, config, or environment."""
   if prefuse_moe_weights is not None:
