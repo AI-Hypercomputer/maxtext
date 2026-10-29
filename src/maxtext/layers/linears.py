@@ -1110,15 +1110,16 @@ class MlpBlock(nnx.Module):
     # get the "mlp" FP8 weight config back, which would re-enable FP8 kernels and `kernel_scale` leaves.
     weight_quant = quantizations.get_weight_quant_config(config, "mlp") if is_fp8_dtype(weight_dtype) else None
     block_size = weight_quant.block_size if weight_quant is not None else getattr(config, "weight_block_size", None)
+    self._use_fused_wi = bool(config.fused_mlp)
 
-    if config.fused_mlp:
+    if self._use_fused_wi:
       self.wi = DenseGeneral(
           in_features_shape=in_features,
           out_features_shape=(len(self.activations), self.intermediate_dim),
           dtype=self.dtype,
           weight_dtype=self.weight_dtype,
           kernel_init=self.kernel_init,
-          kernel_axes=("embed", "num_activations", "mlp"),
+          kernel_axes=("embed", None, "mlp"),
           quant=self.quant,
           use_bias=self.use_bias,
           shard_mode=self.config.shard_mode,
@@ -1239,8 +1240,13 @@ class MlpBlock(nnx.Module):
     is_situ_glu = tuple(self.activations) == ("situ_gate", "situ_linear")
     # Batch split constrains the intermediate activations to the caller's (per-microbatch) pspec.
     use_caller_pspec = intermediate_sharding is not None and getattr(cfg, "enable_batch_split", False)
-    if cfg.fused_mlp:
-      x = self.wi(inputs, out_sharding=intermediate_sharding)
+    if self._use_fused_wi:
+      wi_out_sharding = intermediate_sharding
+      if wi_out_sharding is not None and len(wi_out_sharding.spec) == len(self.intermediate_logical):
+        spec = tuple(wi_out_sharding.spec)
+        fused_spec = PartitionSpec(*(spec[:2] + (None,) + spec[2:]))
+        wi_out_sharding = NamedSharding(wi_out_sharding.mesh, fused_spec, memory_kind=wi_out_sharding.memory_kind)
+      x = self.wi(inputs, out_sharding=wi_out_sharding)
 
       # Enforce fused activations don't shard on num_activations axis
       if use_caller_pspec:
@@ -1253,7 +1259,10 @@ class MlpBlock(nnx.Module):
 
       x = checkpoint_name(x, "mlpwi")
       for idx, act_fn in enumerate(self.activations):
-        y = self._clip_glu_input(idx, x[:, :, idx, ...])
+        y = x[:, :, idx, ...]
+        if cfg.activations_in_float32:
+          y = y.astype(jnp.float32)
+        y = self._clip_glu_input(idx, y)
         activations.append(y if is_situ_glu else _convert_to_activation_function(act_fn)(y))
     else:
       dense_modules = [
@@ -1289,6 +1298,99 @@ class MlpBlock(nnx.Module):
 
     output = checkpoint_name(output, "mlpwo")
     return output
+
+  def fuse_wi_weights(self) -> bool:
+    """Fuses separate `wi_0`, `wi_1`, ... `DenseGeneral` layers in-place into `self.wi`.
+
+    Leaves the module unchanged (returns False) unless every branch is an unscanned 2D kernel without a stateful
+    quantizer (AQT / Qwix train or convert state) and all branches have the same `kernel_scale` and `bias` layout.
+    """
+    if self._use_fused_wi or len(self.activations) <= 1:
+      return False
+    modules = [getattr(self, f"wi_{idx}", None) for idx in range(len(self.activations))]
+    if any(m is None or quantizations.in_serve_mode(m.quant) or m.quant_dot_general is not None for m in modules):
+      return False
+    kernels = [_extract_param_value(m.kernel) for m in modules]
+    # A scanned (stacked) kernel has an extra layer axis, so the branch axis would land in the wrong place.
+    if any(k.ndim != 2 for k in kernels) or len({k.shape for k in kernels}) != 1:
+      return False
+    scales = [None if m.kernel_scale is None else _extract_param_value(m.kernel_scale) for m in modules]
+    biases = [None if m.bias is None else _extract_param_value(m.bias) for m in modules]
+    for leaves in (scales, biases):
+      if any(x is None for x in leaves):
+        if not all(x is None for x in leaves):
+          return False
+      elif len({x.shape for x in leaves}) != 1:
+        return False
+
+    fused_kernel = stack_mlp_wi_leaves(kernels, is_scale=False)
+    fused_scale = None if scales[0] is None else stack_mlp_wi_leaves(scales, is_scale=True)
+    fused_bias = None if biases[0] is None else stack_mlp_wi_leaves(biases, is_scale=False)
+
+    # Rebuild `wi` from the branches' own settings, without `weight_quant`: it would reset the dtype and a
+    # `block_size` that was cleared after loading (e.g. by `requantize_model_dense_fp8_to_per_channel`).
+    block_size = modules[0].block_size
+    self.wi = DenseGeneral(
+        in_features_shape=self.in_features,
+        out_features_shape=(len(self.activations), self.intermediate_dim),
+        dtype=self.dtype,
+        weight_dtype=modules[0].weight_dtype,
+        kernel_init=lambda *args, **kwargs: fused_kernel,
+        kernel_axes=("embed", None, "mlp"),
+        quant=modules[0].quant,
+        use_bias=fused_bias is not None,
+        shard_mode=self.config.shard_mode,
+        weight_grad_in_kernel_order=self.config.dense_weight_grad_in_kernel_order,
+        matmul_precision=self.config.matmul_precision,
+        mesh=self.mesh,
+        use_two_stage_all_gather=self.config.dense_fsdp_use_two_stage_all_gather,
+        debug_sharding=self.config.debug_sharding,
+        has_scale=fused_scale is not None,
+        scale_dtype=fused_scale.dtype if fused_scale is not None else jnp.float32,
+        block_size=block_size,
+        scale_shape=fused_scale.shape if fused_scale is not None else None,
+        kernel_scale_init=(lambda *args, **kwargs: fused_scale) if fused_scale is not None else None,
+        rngs=nnx.Rngs(params=0),
+    )
+    self.wi.kernel = nnx.Param(fused_kernel, sharding=self.wi.kernel_axes)
+    if fused_scale is not None:
+      padded_kernel_axes = self.wi.kernel_axes + (None,) * (len(fused_kernel.shape) - len(self.wi.kernel_axes))
+      resolved_scale_axes = tuple(ax if s_dim > 1 else None for ax, s_dim in zip(padded_kernel_axes, fused_scale.shape))
+      self.wi.scale_axes = resolved_scale_axes
+      self.wi.kernel_scale = nnx.Param(fused_scale, sharding=resolved_scale_axes)
+    if fused_bias is not None:
+      bias_axes = self.wi.kernel_axes[-len(self.wi.out_features_shape) :]
+      self.wi.bias = nnx.Param(fused_bias, sharding=bias_axes)
+
+    for idx in range(len(self.activations)):
+      delattr(self, f"wi_{idx}")
+    self._use_fused_wi = True
+    return True
+
+
+def stack_mlp_wi_leaves(leaves: Sequence[Any], is_scale: bool) -> Any:
+  """Stacks the per-branch leaves of an unscanned `MlpBlock`'s `wi_0`, `wi_1`, ... into its fused `wi` layout.
+
+  Kernels `(K, N)` -> `(K, B, N)`, biases `(N,)` -> `(B, N)` and block-wise scales `(K/b, N/b)` -> `(K/b, B, N/b)`
+  stack on axis -2. A per-tensor `()` scale becomes `(1, B, 1)` and a 1D `(N,)` scale `(1, B, N)`, so each branch
+  keeps its own scale (one shared scalar would rescale the branch with the smaller scale). Shared by
+  `MlpBlock.fuse_wi_weights` and the WeightConverter's `fuse_mlp` ops so both emit the same shapes.
+  """
+  num_branches = len(leaves)
+  if is_scale and leaves[0].ndim == 0:
+    return jnp.stack(leaves).reshape(1, num_branches, 1)
+  if is_scale and leaves[0].ndim == 1:
+    return jnp.stack(leaves)[None]
+  return jnp.stack(leaves, axis=-2)
+
+
+def fuse_model_mlp_wi(model: nnx.Module) -> int:
+  """Fuses separate `wi_0`/`wi_1` projections into `wi` across all `MlpBlock`s in `model`."""
+  count = 0
+  for _, node in nnx.iter_graph(model):
+    if isinstance(node, MlpBlock) and node.fuse_wi_weights():
+      count += 1
+  return count
 
 
 class DeepSeekV4GroupedLinear(nnx.Module):

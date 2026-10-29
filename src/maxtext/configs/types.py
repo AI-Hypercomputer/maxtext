@@ -6111,6 +6111,14 @@ class VLLM(BaseModel):
       ),
   )
   rollout_fp8_moe: bool = Field(False, description="Alias of rollout_moe_dtype='fp8'.")
+  rollout_fused_mlp: bool = Field(
+      False,
+      description=(
+          "Opt-in: the vLLM rollout fuses each gated MlpBlock's wi_0/wi_1 into one wi after loading "
+          "(linears.fuse_model_mlp_wi), and the target-free WeightConverter emits the fused wi. Not supported with "
+          "LoRA."
+      ),
+  )
   _default_rollout_moe_dtype = field_validator("rollout_moe_dtype", mode="before")(_moe_quant_dtype_or_bf16)
   kv_cache_buffer: int = Field(256, gt=0, description="Buffer for KV cache.")
   hbm_utilization_vllm: float = Field(0.72, gt=0.0, le=1.0, description="Target HBM utilization for vLLM.")
