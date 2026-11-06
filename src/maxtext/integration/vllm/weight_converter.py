@@ -46,9 +46,9 @@ from maxtext.integration.vllm.convert_utils import (
     resolve_rollout_tp,
     rollout_fuses_mlp_wi,
 )
-from maxtext.common.common_types import moe_dtype_is
+from maxtext.common.common_types import is_module_unquantized, is_quantized_weight_dtype, moe_dtype_is
 from maxtext.layers.linears import stack_mlp_wi_leaves
-from maxtext.layers.quantizations import quantize_weight_per_channel
+from maxtext.layers.quantizations import quantize_weight_for_scale, quantize_weight_per_channel
 
 DEFAULT_ALIGN_REPLICATE_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_ALIGN_MAX_REPLICATED_SHARD_BYTES = 4 * 1024 * 1024
@@ -274,6 +274,7 @@ class WeightConverter:
       moe_mlp_tp_size: Optional[int] = None,
       fp8_moe: Optional[bool] = None,
       fp4_moe: Optional[bool] = None,
+      fp8_full: Optional[bool] = None,
       num_kv_heads: Optional[int] = None,
       head_dim: Optional[int] = None,
       config: Any = None,
@@ -311,7 +312,8 @@ class WeightConverter:
       self.tp = resolve_rollout_tp(config, tp)
       self.kv_tp_size = kv_tp_size if kv_tp_size is not None else (config.kv_tp_size or self.tp)
       self.moe_mlp_tp_size = moe_mlp_tp_size if moe_mlp_tp_size is not None else (config.moe_mlp_tp_size or self.tp)
-      self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe)
+      self.fp8_full = fp8_full if fp8_full is not None else config.rollout_fp8_full
+      self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe or self.fp8_full)
       self.fp4_moe = fp4_moe if fp4_moe is not None else _config_fp4_moe(config)
       _reject_fp8_and_fp4_moe(self.fp8_moe, self.fp4_moe)
 
@@ -327,6 +329,7 @@ class WeightConverter:
           target_dtype=target_dtype,
           fp8_moe=self.fp8_moe,
           fp4_moe=self.fp4_moe,
+          fp8_full=self.fp8_full,
       )
       logging.info("WeightConverter: direct MaxText-to-MaxText mode (debug=%s).", debug)
     else:
@@ -905,11 +908,13 @@ class _PlanGroup:
   quantize_to_fp8: bool = False
   quantize_to_fp4: bool = False
   local_index: Optional[int] = None
+  # `rollout_fp8_full`: a non-MoE DenseGeneral `kernel` quantized to FP8 alongside its `kernel_scale`.
+  quantize_dense_to_fp8: bool = False
 
   @property
   def is_quantized(self) -> bool:
-    """Whether this group emits FP8 or FP4 MoE weights plus `*_scale` leaves."""
-    return self.quantize_to_fp8 or self.quantize_to_fp4
+    """Whether this group emits FP8/FP4 MoE weights or FP8 dense kernels plus `*_scale` leaves."""
+    return self.quantize_to_fp8 or self.quantize_to_fp4 or self.quantize_dense_to_fp8
 
 
 def _is_expert_tensor(val: Any, is_nested: bool, is_scanned: bool = True) -> bool:
@@ -954,6 +959,7 @@ def _group_plan(
     fp8_moe: bool = False,
     src_flat: Optional[Mapping[Tuple[Any, ...], Any]] = None,
     fp4_moe: bool = False,
+    fp8_full: bool = False,
 ) -> List[_PlanGroup]:
   """Collapses per-leaf plan entries into one group per source parameter.
 
@@ -962,6 +968,9 @@ def _group_plan(
   scanned source must share a shape, and if two did not, the bulk unstack would
   produce the wrong shape for one of them -- which `convert()`'s post-execution
   shape check catches loudly rather than silently writing incorrect weights.
+
+  A group whose sources are trainer `*_scale` leaves, or whose MoE source weight is already FP8/FP4, is passed
+  through unchanged: the trainer already holds the quantized weight and its scale.
   """
   _reject_fp8_and_fp4_moe(fp8_moe, fp4_moe)
   is_quantized_moe = fp8_moe or fp4_moe
@@ -980,30 +989,48 @@ def _group_plan(
   for key in order:
     entries = grouped[key]
     source_keys, op, local_index = key
-    source_is_scale = all(str(sk[-1]).endswith("_scale") for sk in source_keys)
-    has_scale_target = any(str(e.target_key[-1]).endswith("_scale") for e in entries) and not source_is_scale
+    source_path = ".".join(map(str, source_keys[0]))
+    source_is_scale = all(str(k[-1]).endswith("_scale") for k in source_keys)
+    has_scale_target = not source_is_scale and any(str(e.target_key[-1]).endswith("_scale") for e in entries)
+    is_prequantized = False
     if src_flat is not None and source_keys[0] in src_flat:
       val = src_flat[source_keys[0]]
       is_nested = local_index is not None
       is_scanned = op in ("slice", "fuse_moe", "fuse_mlp")
       is_expert = _is_expert_tensor(val, is_nested=is_nested, is_scanned=is_scanned)
-      is_moe_weight = is_expert and (op == "fuse_moe" or str(source_keys[0][-1]) in ("wi", "wi_0", "wi_1", "wo"))
+      is_moe_weight = (
+          not source_is_scale
+          and is_expert
+          and (op == "fuse_moe" or str(source_keys[0][-1]) in ("wi", "wi_0", "wi_1", "wo"))
+      )
+      is_prequantized = is_quantized_weight_dtype(val.dtype)
     else:
       if is_quantized_moe:
-        raise ConversionPlanError(f"Cannot classify expert tensor {'.'.join(map(str, source_keys[0]))} without src_flat.")
+        raise ConversionPlanError(f"Cannot classify expert tensor {source_path} without src_flat.")
       is_moe_weight = False
-    if has_scale_target and not is_quantized_moe:
-      raise ConversionPlanError(
-          f"Rollout expects an {quant_label} scale for {'.'.join(map(str, source_keys[0]))}, but {flag_label} is False."
-      )
-    if has_scale_target and not is_moe_weight:
-      raise ConversionPlanError(
-          f"Rollout expects an {quant_label} scale for {'.'.join(map(str, source_keys[0]))}, which is not an "
-          f"{quant_label}-quantized MoE expert weight."
-      )
+    is_dense_kernel = not is_moe_weight and str(source_keys[0][-1]) == "kernel"
+    if is_prequantized and (is_moe_weight or is_dense_kernel):
+      if has_scale_target:
+        raise ConversionPlanError(
+            f"Trainer weight {source_path} is already quantized, but the trainer has no `*_scale` leaf for the "
+            "rollout's scale target."
+        )
+      is_moe_weight = is_dense_kernel = False
+    quantize_dense = has_scale_target and is_dense_kernel and fp8_full
+    if has_scale_target and not quantize_dense:
+      dense_hint = " Set rollout_fp8_full to quantize DenseGeneral kernels." if is_dense_kernel else ""
+      if not is_quantized_moe:
+        raise ConversionPlanError(
+            f"Rollout expects an {quant_label} scale for {source_path}, but {flag_label} is False.{dense_hint}"
+        )
+      if not is_moe_weight:
+        raise ConversionPlanError(
+            f"Rollout expects an {quant_label} scale for {source_path}, which is not an "
+            f"{quant_label}-quantized MoE expert weight.{dense_hint}"
+        )
     if is_quantized_moe and is_moe_weight and not has_scale_target:
       raise ConversionPlanError(
-          f"Converter has {flag_label}=True for {'.'.join(map(str, source_keys[0]))}, but rollout target "
+          f"Converter has {flag_label}=True for {source_path}, but rollout target "
           f"state has no corresponding {quant_label} scale."
       )
     groups.append(
@@ -1021,9 +1048,10 @@ def _group_plan(
                     key=lambda e: -1 if e.slice_index is None else e.slice_index,
                 )
             ),
-            source_path=".".join(map(str, source_keys[0])),
+            source_path=source_path,
             quantize_to_fp8=bool(fp8_moe and is_moe_weight),
             quantize_to_fp4=bool(fp4_moe and is_moe_weight),
+            quantize_dense_to_fp8=quantize_dense,
         )
     )
   return groups
@@ -1057,13 +1085,50 @@ def _quantize_moe_targets(
   else:
     quant_kwargs = {}
   quantized = {
-      idx: quantize_weight_per_channel(per_block[idx], channel_axis=2, **quant_kwargs)
+      idx: quantize_weight_per_channel(per_block[0 if idx is None else idx], channel_axis=2, **quant_kwargs)
       for idx in dict.fromkeys(idx for idx, _ in group.targets)
   }
   return [
       (tgt_key, quantized[idx][1] if str(tgt_key[-1]).endswith("_scale") else quantized[idx][0])
       for idx, tgt_key in group.targets
   ]
+
+
+def _quantize_dense_targets(
+    group: _PlanGroup,
+    per_block,
+    scale_shape: Tuple[int, ...],
+    weight_dtype: Any = jnp.float8_e4m3fn,
+) -> List[Tuple[Tuple[Any, ...], Any]]:
+  """Returns (target_key, array) pairs for a `rollout_fp8_full` DenseGeneral group: FP8 `kernel` or `kernel_scale`.
+
+  `scale_shape` is the rollout `kernel_scale` shape (per-tensor `()`, block-wise or broadcastable per-channel).
+  `identity` groups carry a single block under slice index None.
+  """
+  quantized = {
+      idx: quantize_weight_for_scale(per_block[0 if idx is None else idx], scale_shape, weight_dtype)
+      for idx in dict.fromkeys(idx for idx, _ in group.targets)
+  }
+  return [
+      (tgt_key, quantized[idx][1] if str(tgt_key[-1]).endswith("_scale") else quantized[idx][0])
+      for idx, tgt_key in group.targets
+  ]
+
+
+def _dense_fp8_scale_shape(kernel_shape: Sequence[int], block_size: Union[None, int, Sequence[int]]) -> Tuple[int, ...]:
+  """The `kernel_scale` shape an FP8 `DenseGeneral` allocates: block-wise for `weight_block_size`, else per-tensor.
+
+  Mirrors `DenseGeneral.__init__` so target-free conversion emits the leaf shape the rollout model expects.
+  """
+  if block_size is None:
+    return ()
+  if isinstance(block_size, int):
+    block_sizes = (block_size,) * len(kernel_shape)
+  elif len(block_size) == len(kernel_shape):
+    block_sizes = tuple(block_size)
+  else:
+    block_sizes = (block_size[0],) * len(kernel_shape)
+  return tuple(d if d < b else d // b for d, b in zip(kernel_shape, block_sizes))
 
 
 def _reject_fp8_and_fp4_moe(fp8_moe: bool, fp4_moe: bool) -> None:
@@ -1181,6 +1246,12 @@ class MaxTextToMaxTextConverter:
     target_dtype: Optional target dtype for target-free weight conversion. When
       `None`, falls back to `config.rollout_weight_dtype` and then
       `config.weight_dtype`.
+    fp8_full: Full-model FP8 rollout (`config.rollout_fp8_full` when None):
+      besides the FP8 routed-MoE experts (`fp8_moe`), every DenseGeneral
+      `kernel` with a rollout `kernel_scale` is quantized to FP8. Target-free
+      conversion emits a `kernel_scale` (per-tensor, or block-wise for
+      `weight_block_size`) for each kernel not matched by
+      `common_types.is_module_unquantized(config, ..., fp8=True)`.
   """
 
   def __init__(
@@ -1196,15 +1267,19 @@ class MaxTextToMaxTextConverter:
       fp4_moe: Optional[bool] = None,
       kv_tp_size: Optional[int] = None,
       moe_mlp_tp_size: Optional[int] = None,
+      fp8_full: Optional[bool] = None,
   ):
     self.config = config
     self.tp = resolve_rollout_tp(config, tp)
     self.kv_tp_size = kv_tp_size if kv_tp_size is not None else (config.kv_tp_size or self.tp)
     self.moe_mlp_tp_size = moe_mlp_tp_size if moe_mlp_tp_size is not None else (config.moe_mlp_tp_size or self.tp)
-    self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe)
+    self.fp8_full = fp8_full if fp8_full is not None else config.rollout_fp8_full
+    # `rollout_fp8_full` implies FP8 routed-MoE experts, as `rollout_moe_dtype='fp8'` does.
+    self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe or self.fp8_full)
     self.fp4_moe = fp4_moe if fp4_moe is not None else _config_fp4_moe(config)
     _reject_fp8_and_fp4_moe(self.fp8_moe, self.fp4_moe)
     self.moe_weight_block_size = getattr(config, "moe_weight_block_size", None)
+    self.dense_fp8_block_size = config.weight_block_size if self.fp8_full else None
     self.moe_fused_layout = moe_fused_layout
     self.allow_unused_source_keys = allow_unused_source_keys
     self.debug = debug
@@ -1522,6 +1597,19 @@ class MaxTextToMaxTextConverter:
     # Homogeneous: a single scanned `layers` container.
     return [(prefix + ("layers",) + suffix, None)]
 
+  def _is_fp8_full_dense_kernel(self, src_key: Tuple[Any, ...]) -> bool:
+    """Whether target-free `rollout_fp8_full` conversion quantizes this DenseGeneral `kernel` to FP8.
+
+    Each module on the path is checked against `get_unquantized_modules(config, fp8=True)` (`unquantized_modules`,
+    or `DEFAULT_FP8_UNQUANTIZED_MODULES` when it is empty), so both the kernel's own module (e.g. `gate`,
+    `logits_dense`) and an enclosing one (e.g. `mlp`, as `MlpBlock` checks) exclude it. Layer containers
+    (`layers`, `local_layers`, `layers_3`) never match a module pattern.
+    """
+    if not self.fp8_full or not src_key or src_key[-1] != "kernel":
+      return False
+    modules = [str(part) for part in src_key[:-1]]
+    return not any(is_module_unquantized(self.config, ".".join(modules[: i + 1]), fp8=True) for i in range(len(modules)))
+
   def _build_target_free_plan(
       self,
       src_flat: Mapping[Tuple[Any, ...], Any],
@@ -1538,6 +1626,8 @@ class MaxTextToMaxTextConverter:
 
       if "layers" not in src_key:
         plan.append(_PlanEntry(src_key, (src_key,), None, "identity"))
+        if self._is_fp8_full_dense_kernel(src_key):
+          plan.append(_PlanEntry(src_key[:-1] + ("kernel_scale",), (src_key,), None, "identity"))
         continue
 
       idx = src_key.index("layers")
@@ -1609,6 +1699,7 @@ class MaxTextToMaxTextConverter:
       else:
         is_wo = bool(suffix and suffix[-1] == "wo")
         is_wi = bool(suffix and suffix[-1] in ("wi", "wi_0", "wi_1"))
+        is_fp8_dense = self._is_fp8_full_dense_kernel(src_key)
         for slot, local_index in slot_refs:
           for b in range(self.num_blocks):
             global_idx = b * self.cycle + slot
@@ -1617,6 +1708,9 @@ class MaxTextToMaxTextConverter:
             if (self.fp8_moe or self.fp4_moe) and is_expert_kernel and (is_wo or is_wi):
               scale_name = suffix[-1] + "_scale"
               tgt_scale_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + (scale_name,)
+              plan.append(_PlanEntry(tgt_scale_key, (src_key,), b, "slice", local_index))
+            elif is_fp8_dense:
+              tgt_scale_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + ("kernel_scale",)
               plan.append(_PlanEntry(tgt_scale_key, (src_key,), b, "slice", local_index))
 
     return plan
@@ -1645,6 +1739,11 @@ class MaxTextToMaxTextConverter:
 
       is_scale = str(tgt_key[-1]).endswith("_scale")
       lookup_key = tgt_key[:-1] + (str(tgt_key[-1])[:-6],) if is_scale else tgt_key
+      # An unscanned trainer weight feeding a rollout scale (e.g. `rollout_fp8_full` on an unscanned kernel).
+      if is_scale and lookup_key in src_flat:
+        plan.append(_PlanEntry(tgt_key, (lookup_key,), None, "identity"))
+        consumed.add(lookup_key)
+        continue
 
       # Unscanned MlpBlock (`mtp_block`, `dense_layers`, or an unscanned `layers_N` trainer) whose rollout fuses
       # `wi_0`/`wi_1` -> `wi`: the pair sits at the same path on both sides.
@@ -1668,6 +1767,14 @@ class MaxTextToMaxTextConverter:
         )
 
       slot, block = layer_idx % self.cycle, layer_idx // self.cycle
+      if is_scale:
+        # A pre-quantized trainer already holds the scale: slice it, or fuse its (wi_0_scale, wi_1_scale) into the
+        # rollout's pre-fused `wi_scale` the same way `wi_0`/`wi_1` fuse into `wi`.
+        scale_entry = self._match_trainer_scale(tgt_key, prefix_len, suffix_start, slot, block, src_flat)
+        if scale_entry is not None:
+          plan.append(scale_entry)
+          consumed.update(scale_entry.source_keys)
+          continue
       candidates = self._scanned_candidates(lookup_key, prefix_len, suffix_start, slot)
       search_candidates = (
           self._scanned_candidates(tgt_key, prefix_len, suffix_start, slot) + candidates if is_scale else candidates
@@ -1712,6 +1819,27 @@ class MaxTextToMaxTextConverter:
 
     self._validate_plan(src_flat, tgt_flat, unmatched, consumed)
     return plan
+
+  def _match_trainer_scale(
+      self,
+      tgt_key: Tuple[Any, ...],
+      prefix_len: int,
+      suffix_start: int,
+      slot: int,
+      block: int,
+      src_flat: Mapping[Tuple[Any, ...], Any],
+  ) -> Optional[_PlanEntry]:
+    """Plan entry reading a rollout `*_scale` leaf from the trainer's own scale leaves, or None if it has none."""
+    candidates = self._scanned_candidates(tgt_key, prefix_len, suffix_start, slot)
+    matched = next(((c, li) for c, li in candidates if c in src_flat), None)
+    if matched is not None:
+      return _PlanEntry(tgt_key, (matched[0],), block, "slice", matched[1])
+    if tgt_key[-1] == "wi_scale":
+      for cand, local_index in candidates:
+        wi_0_scale, wi_1_scale = cand[:-1] + ("wi_0_scale",), cand[:-1] + ("wi_1_scale",)
+        if wi_0_scale in src_flat and wi_1_scale in src_flat:
+          return _PlanEntry(tgt_key, (wi_0_scale, wi_1_scale), block, "fuse_moe", local_index)
+    return None
 
   def _validate_plan(self, src_flat, tgt_flat, unmatched, consumed) -> None:
     """Fails loudly rather than leaving rollout weights at their dummy values.
@@ -1910,7 +2038,8 @@ class MaxTextToMaxTextConverter:
 
     if group.op == "identity":
       raw_val = src_flat[group.source_keys[0]]
-      val = _cast_target_free_floating_leaf(raw_val, target_dtype, path)
+      calc_dtype = self.compute_dtype if group.quantize_dense_to_fp8 else target_dtype
+      val = _cast_target_free_floating_leaf(raw_val, calc_dtype, path)
       is_kv = "key.kernel" in path or "value.kernel" in path
       if (
           is_kv
@@ -1923,9 +2052,14 @@ class MaxTextToMaxTextConverter:
           val = jax.ShapeDtypeStruct(tuple(new_shape), val.dtype)
         else:
           val = _jit_repeat_axes(val, ((-2, self.kv_replication),))
-      pairs = [(tgt_key, val) for _, tgt_key in group.targets]
+      if group.quantize_dense_to_fp8:
+        pairs = self._quantize_targets_target_free(group, (val,))
+      else:
+        pairs = [(tgt_key, val) for _, tgt_key in group.targets]
       if apply_post_reshard and self._rollout_mesh_shapes:
-        return self._reshard_outputs(pairs, src_sharding=getattr(raw_val, "sharding", None))
+        return self._reshard_outputs(
+            pairs, scales_only=group.quantize_dense_to_fp8, src_sharding=getattr(raw_val, "sharding", None)
+        )
       return pairs
 
     # For FP8/FP4 MoE quantization, quantize from self.compute_dtype (the trainer's
@@ -1943,7 +2077,7 @@ class MaxTextToMaxTextConverter:
       self._check_scan_axis(wi_0, path)
       per_block = self._fuse_moe_bulk_target_free(wi_0, wi_1, path, n_shards_override=n_shards_override)
       pairs = (
-          _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
+          self._quantize_targets_target_free(group, per_block)
           if is_quantized
           else [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
       )
@@ -1991,10 +2125,17 @@ class MaxTextToMaxTextConverter:
       if apply_post_reshard and per_target_fallback:
         return self._reshard_outputs(pairs, src_sharding=getattr(raw_val, "sharding", None))
       return pairs
-    pairs = _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
+    pairs = self._quantize_targets_target_free(group, per_block)
     if apply_post_reshard and self._rollout_mesh_shapes:
       return self._reshard_outputs(pairs, scales_only=True, src_sharding=getattr(raw_val, "sharding", None))
     return pairs
+
+  def _quantize_targets_target_free(self, group: _PlanGroup, per_block) -> List[Tuple[Tuple[Any, ...], Any]]:
+    """Quantizes a target-free group: MoE experts per channel, or `rollout_fp8_full` dense kernels like DenseGeneral."""
+    if group.quantize_dense_to_fp8:
+      scale_shape = _dense_fp8_scale_shape(tuple(per_block[0].shape), self.dense_fp8_block_size)
+      return _quantize_dense_targets(group, per_block, scale_shape)
+    return _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
 
   def _resolve_target_free_moe_shards(self, group: _PlanGroup, raw_0: jax.Array) -> Optional[int]:
     """Resolves MoE shard count from concrete `raw_0` before `jax.jit`."""
@@ -2089,11 +2230,6 @@ class MaxTextToMaxTextConverter:
     first_tgt = tgt_flat[first_tgt_key]
     path = group.source_path
 
-    if group.op == "identity":
-      val = _apply_dtype_cast(src_flat[group.source_keys[0]], first_tgt.dtype, path)
-      out = _align_per_axis(val, first_tgt.shape, getattr(first_tgt, "sharding", None), path)
-      return [(tgt_key, out) for _, tgt_key in group.targets]
-
     if group.op == "fuse_mlp_identity":
       wi_0, wi_1 = (_apply_dtype_cast(src_flat[k], first_tgt.dtype, path) for k in group.source_keys)
       out = stack_mlp_wi_leaves((wi_0, wi_1), is_scale=str(group.source_keys[0][-1]).endswith("_scale"))
@@ -2104,7 +2240,13 @@ class MaxTextToMaxTextConverter:
     # RoutedMoE, which casts weights to compute_dtype before fake-quantization.
     is_quantized = group.is_quantized
     calc_dtype = self.compute_dtype if is_quantized else first_tgt.dtype
-    if group.op == "fuse_moe":
+    if group.op == "identity":
+      val = _apply_dtype_cast(src_flat[group.source_keys[0]], calc_dtype, path)
+      out = _align_per_axis(val, first_tgt.shape, getattr(first_tgt, "sharding", None), path)
+      if not is_quantized:
+        return [(tgt_key, out) for _, tgt_key in group.targets]
+      per_block = (out,)
+    elif group.op == "fuse_moe":
       wi_0, wi_1 = (
           _apply_dtype_cast(self._take_cycle_slot(src_flat[k], group), calc_dtype, path) for k in group.source_keys
       )
@@ -2125,6 +2267,24 @@ class MaxTextToMaxTextConverter:
     if not is_quantized:
       return [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
 
+    if group.quantize_dense_to_fp8:
+      scale_tgt = tgt_flat[next(k for _, k in group.targets if str(k[-1]).endswith("_scale"))]
+      quantized_targets = _quantize_dense_targets(group, per_block, tuple(scale_tgt.shape), first_tgt.dtype)
+    else:
+      quantized_targets = self._quantize_moe_targets_for_rollout(group, per_block, first_tgt, tgt_flat)
+
+    outs = []
+    for tgt_key, arr in quantized_targets:
+      tgt_val = tgt_flat[tgt_key]
+      if str(tgt_key[-1]).endswith("_scale"):
+        arr = arr.astype(tgt_val.dtype)
+      if getattr(tgt_val, "sharding", None) is not None:
+        arr = jax.lax.with_sharding_constraint(arr, tgt_val.sharding)
+      outs.append((tgt_key, arr))
+    return outs
+
+  def _quantize_moe_targets_for_rollout(self, group: _PlanGroup, per_block, first_tgt, tgt_flat):
+    """Quantizes MoE experts per channel, or for FP4 per `moe_weight_block_size` / the rollout scale's K blocks."""
     if group.quantize_to_fp4:
       moe_block_size = self.moe_weight_block_size
       if moe_block_size is None:
@@ -2140,17 +2300,7 @@ class MaxTextToMaxTextConverter:
             moe_block_size = first_tgt.shape[1] // scale_tgt.shape[1]
     else:
       moe_block_size = None
-    quantized_targets = _quantize_moe_targets(group, per_block, moe_weight_block_size=moe_block_size)
-
-    outs = []
-    for tgt_key, arr in quantized_targets:
-      tgt_val = tgt_flat[tgt_key]
-      if str(tgt_key[-1]).endswith("_scale"):
-        arr = arr.astype(tgt_val.dtype)
-      if getattr(tgt_val, "sharding", None) is not None:
-        arr = jax.lax.with_sharding_constraint(arr, tgt_val.sharding)
-      outs.append((tgt_key, arr))
-    return outs
+    return _quantize_moe_targets(group, per_block, moe_weight_block_size=moe_block_size)
 
   def _take_cycle_slot(self, val, group: _PlanGroup):
     """Drops the nested cycle-slot axis from a `local_layers` source.
@@ -2215,7 +2365,9 @@ class MaxTextToMaxTextConverter:
 
     if self._plan is None:
       self._plan = self._build_plan(src_flat, tgt_flat, skip_paths)
-      self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat, fp4_moe=self.fp4_moe)
+      self._groups = _group_plan(
+          self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat, fp4_moe=self.fp4_moe, fp8_full=self.fp8_full
+      )
 
     if self.debug:
       src_span = _summarize_tree_placement(src_flat)
@@ -2328,7 +2480,9 @@ class MaxTextToMaxTextConverter:
 
     if self._plan is None:
       self._plan = self._build_target_free_plan(src_flat)
-      self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat, fp4_moe=self.fp4_moe)
+      self._groups = _group_plan(
+          self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat, fp4_moe=self.fp4_moe, fp8_full=self.fp8_full
+      )
       self._compiled_target_free_groups.clear()
       self._compiled_aligned_target_free_groups.clear()
 

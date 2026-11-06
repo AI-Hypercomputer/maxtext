@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_PREFILL, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.layers import quantizations
 from maxtext.models import models
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
@@ -2638,6 +2639,107 @@ class TestPretrainedPartialRestore(absltest.TestCase):
       np.testing.assert_array_equal(np.asarray(restored), np.asarray(stored))
     with self.subTest(name="expands_kv_heads_by_repeat"):
       np.testing.assert_array_equal(np.asarray(aligned), np.repeat(np.asarray(stored), 2, axis=1))
+
+
+class _Fp8Block(nnx.Module):
+  """An FP8 decoder layer: a fused routed-MoE `wi` and `wo`, and a DenseGeneral-style `kernel`, each with a scale."""
+
+  def __init__(self, sharding):
+    def param(shape, dtype, fill=0.0):
+      return nnx.Param(jax.device_put(jnp.full(shape, fill, dtype), sharding))
+
+    self.moe = nnx.Dict(
+        {
+            "wi": param((2, 4, 6), jnp.float8_e4m3fn),
+            "wi_scale": param((2, 1, 6), jnp.float32, 1.0),
+            "wo": param((2, 3, 4), jnp.float8_e4m3fn),
+            "wo_scale": param((2, 1, 4), jnp.float32, 1.0),
+        }
+    )
+    self.attn = nnx.Dict({"kernel": param((4, 8), jnp.float8_e4m3fn), "kernel_scale": param((), jnp.float32, 1.0)})
+    self.norm = nnx.Dict({"scale": param((4,), jnp.float32)})
+
+
+class _Fp8Model(nnx.Module):
+
+  def __init__(self, mesh, sharding):
+    self.mesh = mesh
+    self.decoder = nnx.Dict({"layers_0": _Fp8Block(sharding)})
+
+
+class TestFromPretrainedQuantizesUnquantizedCheckpointToFp8(unittest.TestCase):
+  """An FP8 model loading an unquantized checkpoint restores it in its stored dtype, then quantizes it."""
+
+  def test_bf16_checkpoint_into_fp8_model(self):
+    mesh = jax.sharding.Mesh(jax.local_devices()[:1], ("x",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    concrete = _Fp8Model(mesh, sharding)
+    graphdef, state = nnx.split(concrete)
+    abstract_state = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), state)
+    abstract = nnx.merge(graphdef, abstract_state)
+
+    def meta(shape, dtype=jnp.bfloat16):
+      return {"value": _FakeArrayMetadata(shape, dtype=dtype)}
+
+    metadata = MagicMock()
+    metadata.item_metadata.tree = {
+        "decoder": {
+            "layers_0": {
+                "moe": {"wi_0": meta((2, 4, 3)), "wi_1": meta((2, 4, 3)), "wo": meta((2, 3, 4))},
+                "attn": {"kernel": meta((4, 8))},
+                "norm": {"scale": meta((4,), jnp.float32)},
+            }
+        }
+    }
+    restored_values = {}
+
+    def fake_restore(path, item=None, **kwargs):
+      del path, kwargs
+
+      def _value(key_path, x):
+        value = jax.random.normal(jax.random.PRNGKey(len(restored_values)), x.shape).astype(x.dtype)
+        # A host copy: from_pretrained frees each high-precision buffer once it is quantized.
+        restored_values[jax.tree_util.keystr(key_path)] = np.asarray(value)
+        return value
+
+      return jax.tree_util.tree_map_with_path(_value, item)
+
+    ckptr = MagicMock()
+    ckptr.restore.side_effect = fake_restore
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/bf16_ckpt")
+    with (
+        patch.object(model_creation_utils.checkpointing, "load_checkpoint_metadata", return_value={}),
+        patch.object(model_creation_utils, "_has_pytree_metadata", return_value=False),
+        patch.object(model_creation_utils, "create_nnx_abstract_model", return_value=(lambda: concrete, abstract)),
+        patch.object(model_creation_utils.maxtext_utils_nnx, "create_nnx_sharded_model", return_value=concrete),
+        patch.object(
+            model_creation_utils, "_resolve_pretrained_restore_checkpointer_and_metadata", return_value=(ckptr, metadata)
+        ),
+    ):
+      model = model_creation_utils.from_pretrained(cfg, mesh)
+
+    # The restore target asks for the stored BF16 weights and no scales.
+    restored_keys = {key.replace("['value']", "") for key in restored_values}
+    self.assertFalse(any("_scale" in key for key in restored_keys))
+    for key, value in restored_values.items():
+      if "scale" not in key:
+        self.assertEqual(value.dtype, jnp.bfloat16, key)
+
+    def restored(name):
+      # In the stored dtype: FP8 quantization takes the absmax in the weight's own dtype, as the loader does.
+      return jnp.asarray(next(v for k, v in restored_values.items() if f"['{name}']" in k))
+
+    layer = model.decoder["layers_0"]
+    for weight, scale, want in (
+        (layer.moe["wi"], layer.moe["wi_scale"], jnp.concatenate([restored("wi_0"), restored("wi_1")], axis=-1)),
+        (layer.moe["wo"], layer.moe["wo_scale"], restored("wo")),
+        (layer.attn["kernel"], layer.attn["kernel_scale"], restored("kernel")),
+    ):
+      self.assertEqual(weight[...].dtype, jnp.float8_e4m3fn)
+      q_w, want_scale = quantizations.quantize_weight_for_scale(want, scale[...].shape)
+      np.testing.assert_array_equal(np.asarray(weight[...].astype(jnp.float32)), np.asarray(q_w.astype(jnp.float32)))
+      np.testing.assert_array_equal(np.asarray(scale[...]), np.asarray(want_scale))
+    np.testing.assert_array_equal(np.asarray(layer.norm["scale"][...]), np.asarray(restored("scale")))
 
 
 if __name__ == "__main__":

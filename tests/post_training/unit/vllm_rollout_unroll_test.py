@@ -813,6 +813,7 @@ class MaxTextAdapterSelectionTest(unittest.TestCase):
         moe_mlp_tp_size=1,
         fp8_moe=False,
         rollout_fp8_moe=False,
+        rollout_fp8_full=False,
         dtype="bfloat16",
     )
     conv = _create_model_converter(

@@ -222,6 +222,9 @@ class OpsSchemaAndParityTest(unittest.TestCase):
     np.testing.assert_array_equal(q_np[..., 0].astype(np.float32), 0.0)
     np.testing.assert_array_equal(q_np.view(np.uint8), np.asarray(q_jax).view(np.uint8))
     np.testing.assert_array_equal(s_np.view(np.uint32), np.asarray(s_jax).view(np.uint32))
+    q_ref, s_ref = quantize_weight_per_channel(jnp.asarray(w), channel_axis=2)
+    np.testing.assert_array_equal(q_np.view(np.uint8), np.asarray(q_ref).view(np.uint8))
+    np.testing.assert_array_equal(s_np.view(np.uint32), np.asarray(s_ref).view(np.uint32))
 
   def test_invert_round_trip_and_one_way_rejection(self):
     rng = np.random.default_rng(3)
