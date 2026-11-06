@@ -6111,6 +6111,14 @@ class VLLM(BaseModel):
       ),
   )
   rollout_fp8_moe: bool = Field(False, description="Alias of rollout_moe_dtype='fp8'.")
+  rollout_fp8_full: bool = Field(
+      False,
+      description=(
+          "Full-model FP8 rollout: implies rollout_moe_dtype='fp8' and also quantizes every DenseGeneral kernel not in "
+          "unquantized_modules (DEFAULT_FP8_UNQUANTIZED_MODULES when empty) to FP8 with a kernel_scale during weight "
+          "sync."
+      ),
+  )
   _default_rollout_moe_dtype = field_validator("rollout_moe_dtype", mode="before")(_moe_quant_dtype_or_bf16)
   kv_cache_buffer: int = Field(256, gt=0, description="Buffer for KV cache.")
   hbm_utilization_vllm: float = Field(0.72, gt=0.0, le=1.0, description="Target HBM utilization for vLLM.")
@@ -7658,8 +7666,10 @@ def _resolve_moe_quant_dtype_aliases(config: Any) -> None:
 
   `fp8_moe`, `fp8_moe_fake_quant` and `rollout_fp8_moe` are aliases of `moe_quant_dtype='fp8'`,
   `moe_fake_quant_dtype='fp8'` and `rollout_moe_dtype='fp8'`; setting an alias next to a different
-  non-'bf16' dtype is rejected. Shared by MaxTextConfig and RLConfig.
+  non-'bf16' dtype is rejected. `rollout_fp8_full` implies `rollout_fp8_moe`. Shared by MaxTextConfig and RLConfig.
   """
+  if config.rollout_fp8_full:
+    config.rollout_fp8_moe = True
   for alias, field in (
       ("fp8_moe", "moe_quant_dtype"),
       ("fp8_moe_fake_quant", "moe_fake_quant_dtype"),
