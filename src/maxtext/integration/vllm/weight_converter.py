@@ -44,6 +44,7 @@ from maxtext.integration.vllm.convert_utils import (
     pad_to_tpu_lanes,
     resolve_rollout_tp,
 )
+from maxtext.common.common_types import moe_dtype_is
 from maxtext.layers.quantizations import quantize_weight_per_channel
 
 DEFAULT_ALIGN_REPLICATE_MAX_BYTES = 16 * 1024 * 1024
@@ -269,6 +270,7 @@ class WeightConverter:
       kv_tp_size: Optional[int] = None,
       moe_mlp_tp_size: Optional[int] = None,
       fp8_moe: Optional[bool] = None,
+      fp4_moe: Optional[bool] = None,
       num_kv_heads: Optional[int] = None,
       head_dim: Optional[int] = None,
       config: Any = None,
@@ -307,6 +309,8 @@ class WeightConverter:
       self.kv_tp_size = kv_tp_size if kv_tp_size is not None else (config.kv_tp_size or self.tp)
       self.moe_mlp_tp_size = moe_mlp_tp_size if moe_mlp_tp_size is not None else (config.moe_mlp_tp_size or self.tp)
       self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe)
+      self.fp4_moe = fp4_moe if fp4_moe is not None else _config_fp4_moe(config)
+      _reject_fp8_and_fp4_moe(self.fp8_moe, self.fp4_moe)
 
       self._direct = MaxTextToMaxTextConverter(
           config=config,
@@ -319,6 +323,7 @@ class WeightConverter:
           prefuse_moe_weights=prefuse_moe_weights,
           target_dtype=target_dtype,
           fp8_moe=self.fp8_moe,
+          fp4_moe=self.fp4_moe,
       )
       logging.info("WeightConverter: direct MaxText-to-MaxText mode (debug=%s).", debug)
     else:
@@ -330,6 +335,8 @@ class WeightConverter:
       self.fp8_moe = (
           fp8_moe if fp8_moe is not None else (bool(config.fp8_moe or config.rollout_fp8_moe) if config else False)
       )
+      self.fp4_moe = fp4_moe if fp4_moe is not None else _config_fp4_moe(config)
+      _reject_fp8_and_fp4_moe(self.fp8_moe, self.fp4_moe)
 
       if self.rules is None and config is not None:
         keys = [
@@ -893,7 +900,13 @@ class _PlanGroup:
   # leaf-name check inside `_align_per_axis`.
   source_path: str
   quantize_to_fp8: bool = False
+  quantize_to_fp4: bool = False
   local_index: Optional[int] = None
+
+  @property
+  def is_quantized(self) -> bool:
+    """Whether this group emits FP8 or FP4 MoE weights plus `*_scale` leaves."""
+    return self.quantize_to_fp8 or self.quantize_to_fp4
 
 
 def _is_expert_tensor(val: Any, is_nested: bool, is_scanned: bool = True) -> bool:
@@ -906,6 +919,7 @@ def _group_plan(
     plan: List[_PlanEntry],
     fp8_moe: bool = False,
     src_flat: Optional[Mapping[Tuple[Any, ...], Any]] = None,
+    fp4_moe: bool = False,
 ) -> List[_PlanGroup]:
   """Collapses per-leaf plan entries into one group per source parameter.
 
@@ -915,6 +929,10 @@ def _group_plan(
   produce the wrong shape for one of them -- which `convert()`'s post-execution
   shape check catches loudly rather than silently writing incorrect weights.
   """
+  _reject_fp8_and_fp4_moe(fp8_moe, fp4_moe)
+  is_quantized_moe = fp8_moe or fp4_moe
+  quant_label = "FP4" if fp4_moe else "FP8"
+  flag_label = "fp4_moe" if fp4_moe else "fp8_moe"
   grouped: Dict[Tuple[Any, ...], List[_PlanEntry]] = {}
   order: List[Tuple[Any, ...]] = []
   for entry in plan:
@@ -936,22 +954,22 @@ def _group_plan(
       is_expert = _is_expert_tensor(val, is_nested=is_nested, is_scanned=is_scanned)
       is_moe_weight = is_expert and (op == "fuse_moe" or str(source_keys[0][-1]) in ("wi", "wi_0", "wi_1", "wo"))
     else:
-      if fp8_moe:
+      if is_quantized_moe:
         raise ConversionPlanError(f"Cannot classify expert tensor {'.'.join(map(str, source_keys[0]))} without src_flat.")
       is_moe_weight = False
-    if has_scale_target and not fp8_moe:
+    if has_scale_target and not is_quantized_moe:
       raise ConversionPlanError(
-          f"Rollout expects an FP8 scale for {'.'.join(map(str, source_keys[0]))}, but fp8_moe is False."
+          f"Rollout expects an {quant_label} scale for {'.'.join(map(str, source_keys[0]))}, but {flag_label} is False."
       )
     if has_scale_target and not is_moe_weight:
       raise ConversionPlanError(
-          f"Rollout expects an FP8 scale for {'.'.join(map(str, source_keys[0]))}, which is not an "
-          "FP8-quantized MoE expert weight."
+          f"Rollout expects an {quant_label} scale for {'.'.join(map(str, source_keys[0]))}, which is not an "
+          f"{quant_label}-quantized MoE expert weight."
       )
-    if fp8_moe and is_moe_weight and not has_scale_target:
+    if is_quantized_moe and is_moe_weight and not has_scale_target:
       raise ConversionPlanError(
-          f"Converter has fp8_moe=True for {'.'.join(map(str, source_keys[0]))}, but rollout target "
-          "state has no corresponding FP8 scale."
+          f"Converter has {flag_label}=True for {'.'.join(map(str, source_keys[0]))}, but rollout target "
+          f"state has no corresponding {quant_label} scale."
       )
     groups.append(
         _PlanGroup(
@@ -970,6 +988,7 @@ def _group_plan(
             ),
             source_path=".".join(map(str, source_keys[0])),
             quantize_to_fp8=bool(fp8_moe and is_moe_weight),
+            quantize_to_fp4=bool(fp4_moe and is_moe_weight),
         )
     )
   return groups
@@ -988,19 +1007,42 @@ def _last_group_reading(groups: List[_PlanGroup]) -> Dict[Tuple[Any, ...], int]:
   return last
 
 
-def _quantize_fp8_targets(group: _PlanGroup, per_block) -> List[Tuple[Tuple[Any, ...], Any]]:
-  """Returns (target_key, array) pairs for an FP8 group: each block's FP8 weight or its per-channel scale.
+def _quantize_moe_targets(
+    group: _PlanGroup,
+    per_block,
+    moe_weight_block_size: Optional[int] = None,
+) -> List[Tuple[Tuple[Any, ...], Any]]:
+  """Returns (target_key, array) pairs for an FP8/FP4 group: each block's quantized weight or its scale.
 
   A block feeds both a weight and a `_scale` target, so quantize it once and hand out both halves.
+  FP8 uses per-channel scales; FP4 uses per-channel or, with `moe_weight_block_size`, K-block scales.
   """
+  if group.quantize_to_fp4:
+    quant_kwargs = {"weight_dtype": jnp.float4_e2m1fn, "block_size": moe_weight_block_size}
+  else:
+    quant_kwargs = {}
   quantized = {
-      idx: quantize_weight_per_channel(per_block[idx], channel_axis=2)
+      idx: quantize_weight_per_channel(per_block[idx], channel_axis=2, **quant_kwargs)
       for idx in dict.fromkeys(idx for idx, _ in group.targets)
   }
   return [
       (tgt_key, quantized[idx][1] if str(tgt_key[-1]).endswith("_scale") else quantized[idx][0])
       for idx, tgt_key in group.targets
   ]
+
+
+def _reject_fp8_and_fp4_moe(fp8_moe: bool, fp4_moe: bool) -> None:
+  """Raises if both FP8 and FP4 routed-MoE quantization are requested: each group can only hold one format."""
+  if fp8_moe and fp4_moe:
+    raise ValueError(
+        "Cannot enable both fp8_moe and fp4_moe on the same converter (e.g. moe_quant_dtype and rollout_moe_dtype "
+        "set to different quantized dtypes, or an explicit fp8_moe=/fp4_moe= override against the config)."
+    )
+
+
+def _config_fp4_moe(config) -> bool:
+  """Whether `config` asks for FP4 routed-MoE weights on the trainer or the rollout side."""
+  return moe_dtype_is(config, "moe_quant_dtype", "fp4") or moe_dtype_is(config, "rollout_moe_dtype", "fp4")
 
 
 class ConversionPlanError(ValueError):
@@ -1116,6 +1158,7 @@ class MaxTextToMaxTextConverter:
       prefuse_moe_weights: Optional[bool] = None,
       target_dtype: Optional[Any] = None,
       fp8_moe: Optional[bool] = None,
+      fp4_moe: Optional[bool] = None,
       kv_tp_size: Optional[int] = None,
       moe_mlp_tp_size: Optional[int] = None,
   ):
@@ -1124,6 +1167,9 @@ class MaxTextToMaxTextConverter:
     self.kv_tp_size = kv_tp_size if kv_tp_size is not None else (config.kv_tp_size or self.tp)
     self.moe_mlp_tp_size = moe_mlp_tp_size if moe_mlp_tp_size is not None else (config.moe_mlp_tp_size or self.tp)
     self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe)
+    self.fp4_moe = fp4_moe if fp4_moe is not None else _config_fp4_moe(config)
+    _reject_fp8_and_fp4_moe(self.fp8_moe, self.fp4_moe)
+    self.moe_weight_block_size = getattr(config, "moe_weight_block_size", None)
     self.moe_fused_layout = moe_fused_layout
     self.allow_unused_source_keys = allow_unused_source_keys
     self.debug = debug
@@ -1322,7 +1368,7 @@ class MaxTextToMaxTextConverter:
   ) -> List[Tuple[Tuple[Any, ...], Any]]:
     """Reshards converted `(target_key, array)` pairs when rollout mesh shapes are set.
 
-    For FP8 MoE groups (`scales_only=True`), expert weight tensors stay in their
+    For FP8/FP4 MoE groups (`scales_only=True`), expert weight tensors stay in their
     trainer sharding to avoid all-to-all across large expert arrays; only tiny
     per-channel `*_scale` tensors reshard to eliminate micro-stride fan-out.
 
@@ -1373,7 +1419,7 @@ class MaxTextToMaxTextConverter:
       calc_dtype: Any,
   ) -> Tuple[Optional[jax.sharding.NamedSharding], bool]:
     """Resolves `(uniform_aligned_sharding, per_target_fallback)` from concrete `raw_val`."""
-    if not self._rollout_mesh_shapes or not group.targets or group.quantize_to_fp8:
+    if not self._rollout_mesh_shapes or not group.targets or group.is_quantized:
       return None, False
     sharding = getattr(raw_val, "sharding", None)
     if not isinstance(sharding, jax.sharding.NamedSharding):
@@ -1502,7 +1548,7 @@ class MaxTextToMaxTextConverter:
             global_idx = b * self.cycle + slot
             tgt_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + ("wi",)
             plan.append(_PlanEntry(tgt_key, (src_key, wi_1_key), b, "fuse_moe", local_index))
-            if self.fp8_moe and is_expert_kernel:
+            if (self.fp8_moe or self.fp4_moe) and is_expert_kernel:
               tgt_scale_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + ("wi_scale",)
               plan.append(_PlanEntry(tgt_scale_key, (src_key, wi_1_key), b, "fuse_moe", local_index))
       elif self.prefuse_moe_weights and suffix and suffix[-1] == "wi_1" and (src_key[:-1] + ("wi_0",) in src_flat):
@@ -1515,7 +1561,7 @@ class MaxTextToMaxTextConverter:
             global_idx = b * self.cycle + slot
             tgt_key = prefix + (f"layers_{global_idx}",) + suffix
             plan.append(_PlanEntry(tgt_key, (src_key,), b, "slice", local_index))
-            if self.fp8_moe and is_expert_kernel and (is_wo or is_wi):
+            if (self.fp8_moe or self.fp4_moe) and is_expert_kernel and (is_wo or is_wi):
               scale_name = suffix[-1] + "_scale"
               tgt_scale_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + (scale_name,)
               plan.append(_PlanEntry(tgt_scale_key, (src_key,), b, "slice", local_index))
@@ -1800,10 +1846,11 @@ class MaxTextToMaxTextConverter:
         return self._reshard_outputs(pairs, src_sharding=getattr(raw_val, "sharding", None))
       return pairs
 
-    # For FP8 MoE quantization, quantize from self.compute_dtype (the trainer's
+    # For FP8/FP4 MoE quantization, quantize from self.compute_dtype (the trainer's
     # `dtype`, typically bfloat16) to match the trainer's forward pass in
     # RoutedMoE, which casts weights to compute_dtype before fake-quantization.
-    calc_dtype = self.compute_dtype if group.quantize_to_fp8 else target_dtype
+    is_quantized = group.is_quantized
+    calc_dtype = self.compute_dtype if is_quantized else target_dtype
     if group.op == "fuse_moe":
       raw_0 = src_flat[group.source_keys[0]]
       raw_1 = src_flat[group.source_keys[1]]
@@ -1814,21 +1861,19 @@ class MaxTextToMaxTextConverter:
       self._check_scan_axis(wi_0, path)
       per_block = self._fuse_moe_bulk_target_free(wi_0, wi_1, path, n_shards_override=n_shards_override)
       pairs = (
-          _quantize_fp8_targets(group, per_block)
-          if group.quantize_to_fp8
+          _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
+          if is_quantized
           else [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
       )
       if apply_post_reshard and self._rollout_mesh_shapes:
-        return self._reshard_outputs(
-            pairs, scales_only=group.quantize_to_fp8, src_sharding=getattr(raw_0, "sharding", None)
-        )
+        return self._reshard_outputs(pairs, scales_only=is_quantized, src_sharding=getattr(raw_0, "sharding", None))
       return pairs
 
     # group.op == "slice"
     raw_val = src_flat[group.source_keys[0]]
     per_target_fallback = False
     slice_aligned = aligned_sharding
-    if apply_post_reshard and slice_aligned is None and not group.quantize_to_fp8 and self._rollout_mesh_shapes:
+    if apply_post_reshard and slice_aligned is None and not is_quantized and self._rollout_mesh_shapes:
       slice_aligned, per_target_fallback = self._resolve_slice_group_alignment(group, raw_val, calc_dtype)
     val = _cast_target_free_floating_leaf(self._take_cycle_slot(raw_val, group), calc_dtype, path)
     self._check_scan_axis(val, path)
@@ -1838,12 +1883,12 @@ class MaxTextToMaxTextConverter:
         aligned_sharding=slice_aligned,
         inside_jit=not apply_post_reshard,
     )
-    if not group.quantize_to_fp8:
+    if not is_quantized:
       pairs = [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
       if apply_post_reshard and per_target_fallback:
         return self._reshard_outputs(pairs, src_sharding=getattr(raw_val, "sharding", None))
       return pairs
-    pairs = _quantize_fp8_targets(group, per_block)
+    pairs = _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
     if apply_post_reshard and self._rollout_mesh_shapes:
       return self._reshard_outputs(pairs, scales_only=True, src_sharding=getattr(raw_val, "sharding", None))
     return pairs
@@ -1912,7 +1957,7 @@ class MaxTextToMaxTextConverter:
     target_dtype = self._resolve_target_dtype()
 
     per_target_fallback = False
-    if self._rollout_mesh_shapes and group.op == "slice" and not group.quantize_to_fp8:
+    if self._rollout_mesh_shapes and group.op == "slice" and not group.is_quantized:
       uniform_aligned, per_target_fallback = self._resolve_slice_group_alignment(group, ops[0], target_dtype)
       if uniform_aligned is not None:
         aligned_key = (group_idx, n_shards_override, target_dtype, ops[0].sharding, uniform_aligned)
@@ -1930,13 +1975,13 @@ class MaxTextToMaxTextConverter:
       )
       self._compiled_target_free_groups[cache_key] = compiled_fn
     pairs = [(tgt_key, arr) for (_, tgt_key), arr in zip(group.targets, compiled_fn(*ops))]
-    if self._rollout_mesh_shapes and (per_target_fallback or group.op == "fuse_moe" or group.quantize_to_fp8):
-      return self._reshard_outputs(pairs, scales_only=group.quantize_to_fp8)
+    if self._rollout_mesh_shapes and (per_target_fallback or group.op == "fuse_moe" or group.is_quantized):
+      return self._reshard_outputs(pairs, scales_only=group.is_quantized)
     return pairs
 
   def _execute_group(self, group: _PlanGroup, src_flat, tgt_flat):
     """Produces every target leaf in `group`. Returns (target_key, array) pairs."""
-    # Shape, sharding and dtype come from a weight target: in an FP8 group the first target may be an (E, 1, out) scale.
+    # Shape, sharding and dtype come from a weight target: in an FP8/FP4 group the first target may be a scale.
     first_tgt_key = next((k for _, k in group.targets if not str(k[-1]).endswith("_scale")), group.targets[0][1])
     first_tgt = tgt_flat[first_tgt_key]
     path = group.source_path
@@ -1946,10 +1991,11 @@ class MaxTextToMaxTextConverter:
       out = _align_per_axis(val, first_tgt.shape, getattr(first_tgt, "sharding", None), path)
       return [(tgt_key, out) for _, tgt_key in group.targets]
 
-    # For FP8 MoE quantization, quantize from self.compute_dtype (the trainer's
+    # For FP8/FP4 MoE quantization, quantize from self.compute_dtype (the trainer's
     # `dtype`, typically bfloat16) to match the trainer's forward pass in
     # RoutedMoE, which casts weights to compute_dtype before fake-quantization.
-    calc_dtype = self.compute_dtype if group.quantize_to_fp8 else first_tgt.dtype
+    is_quantized = group.is_quantized
+    calc_dtype = self.compute_dtype if is_quantized else first_tgt.dtype
     if group.op == "fuse_moe":
       wi_0, wi_1 = (
           _apply_dtype_cast(self._take_cycle_slot(src_flat[k], group), calc_dtype, path) for k in group.source_keys
@@ -1961,11 +2007,28 @@ class MaxTextToMaxTextConverter:
       self._check_scan_axis(val, path)
       per_block = _bulk_align_and_unstack(val, self.scan_axis, first_tgt, path)
 
-    if not group.quantize_to_fp8:
+    if not is_quantized:
       return [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
 
+    if group.quantize_to_fp4:
+      moe_block_size = self.moe_weight_block_size
+      if moe_block_size is None:
+        scale_tgt_key = next((k for _, k in group.targets if str(k[-1]).endswith("_scale")), None)
+        if scale_tgt_key is not None and scale_tgt_key in tgt_flat:
+          scale_tgt = tgt_flat[scale_tgt_key]
+          if len(scale_tgt.shape) == 3 and scale_tgt.shape[1] > 1:
+            if first_tgt.shape[1] % scale_tgt.shape[1]:
+              raise ConversionPlanError(
+                  f"Rollout scale {'.'.join(map(str, scale_tgt_key))} has {scale_tgt.shape[1]} K blocks, which do "
+                  f"not evenly divide the contracting dim {first_tgt.shape[1]}."
+              )
+            moe_block_size = first_tgt.shape[1] // scale_tgt.shape[1]
+    else:
+      moe_block_size = None
+    quantized_targets = _quantize_moe_targets(group, per_block, moe_weight_block_size=moe_block_size)
+
     outs = []
-    for tgt_key, arr in _quantize_fp8_targets(group, per_block):
+    for tgt_key, arr in quantized_targets:
       tgt_val = tgt_flat[tgt_key]
       if str(tgt_key[-1]).endswith("_scale"):
         arr = arr.astype(tgt_val.dtype)
@@ -2032,7 +2095,7 @@ class MaxTextToMaxTextConverter:
 
     if self._plan is None:
       self._plan = self._build_plan(src_flat, tgt_flat, skip_paths)
-      self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat)
+      self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat, fp4_moe=self.fp4_moe)
 
     if self.debug:
       src_span = _summarize_tree_placement(src_flat)
@@ -2099,6 +2162,12 @@ class MaxTextToMaxTextConverter:
               f"{'.'.join(map(str, tgt_key))}: produced {out.shape}, "
               f"rollout expects {tgt_val.shape}."
           )
+        if getattr(tgt_val, "dtype", None) is not None and jnp.dtype(out.dtype) != jnp.dtype(tgt_val.dtype):
+          raise ConversionPlanError(
+              f"Dtype mismatch after conversion for "
+              f"{'.'.join(map(str, tgt_key))}: produced {out.dtype}, "
+              f"rollout expects {tgt_val.dtype}."
+          )
         result[tgt_root + tgt_key] = out
       del outs
 
@@ -2139,7 +2208,7 @@ class MaxTextToMaxTextConverter:
 
     if self._plan is None:
       self._plan = self._build_target_free_plan(src_flat)
-      self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat)
+      self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat, fp4_moe=self.fp4_moe)
       self._compiled_target_free_groups.clear()
       self._compiled_aligned_target_free_groups.clear()
 

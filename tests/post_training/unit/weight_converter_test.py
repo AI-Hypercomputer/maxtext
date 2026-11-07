@@ -1946,6 +1946,111 @@ class TargetFreeConversionTest(unittest.TestCase):
     self.assertEqual(_mesh_shape(out_no_ctx["base"]["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
     self.assertEqual(_mesh_shape(out_no_ctx["base"]["decoder"]["layers_0"]["gate"]["kernel"]), (1, 1))
 
+  def test_case_29_bf16_trainer_to_fp4_moe_rollout(self):
+    """Tests BF16 trainer to FP4 MoE rollout (per-channel and K-block) and parity with FP4 fake quantization."""
+    from maxtext.layers import quantizations  # pylint: disable=import-outside-toplevel
+
+    for k_blocks in (1, 2):
+      with self.subTest(k_blocks=k_blocks):
+        source = _source_tree(True)
+        target = _target_tree(fused=True)
+        for layer in range(NUM_LAYERS):
+          moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+          moe["wi"] = jnp.zeros((EXPERTS, EMB, MOE_DIM * 2), dtype=jnp.float4_e2m1fn)
+          moe["wi_scale"] = jnp.ones((EXPERTS, k_blocks, MOE_DIM * 2), dtype=jnp.float32)
+          moe["wo"] = jnp.zeros((EXPERTS, MOE_DIM, EMB), dtype=jnp.float4_e2m1fn)
+          moe["wo_scale"] = jnp.ones((EXPERTS, k_blocks, EMB), dtype=jnp.float32)
+
+        converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp4_moe=True)
+        out = converter.convert(source, target)
+
+        wi_q = out["decoder"]["layers_0"]["moe_block"]["wi"].value
+        wi_s = out["decoder"]["layers_0"]["moe_block"]["wi_scale"].value
+        wo_q = out["decoder"]["layers_0"]["moe_block"]["wo"].value
+        wo_s = out["decoder"]["layers_0"]["moe_block"]["wo_scale"].value
+        self.assertEqual(wi_q.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wo_q.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wi_s.shape, (EXPERTS, k_blocks, MOE_DIM * 2))
+        self.assertEqual(wo_s.shape, (EXPERTS, k_blocks, EMB))
+
+        # Exact parity between the trainer FP4 fake-quantized weight and the rollout dequantized weight
+        src_wo = jnp.take(source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["wo"], 0, axis=SCAN_AXIS).astype(
+            jnp.bfloat16
+        )
+        block_size = None if k_blocks == 1 else (MOE_DIM // k_blocks)
+        fake_q_wo = quantizations.fake_quantize_weight_per_channel(
+            src_wo, weight_dtype=jnp.float4_e2m1fn, block_size=block_size
+        )
+        rollout_deq_wo = quantizations.dequantize_weight(wo_q, wo_s, compute_dtype=jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(rollout_deq_wo), np.asarray(fake_q_wo))
+
+  def test_case_30_rejects_fp8_and_fp4_moe_together(self):
+    """FP8 and FP4 MoE quantization cannot both be on: each expert group holds one format."""
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp8_moe=True, fp4_moe=True)
+    # From the config: trainer FP8 (fp8_moe) with an FP4 rollout.
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      MaxTextToMaxTextConverter(_config(fp8_moe=True, rollout_moe_dtype="fp4"), moe_fused_layout=MoEFusedLayout.CONCAT)
+    # An explicit fp8_moe=True override against an FP4 rollout config, on the WeightConverter facade.
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      weight_converter.WeightConverter(config=_config(rollout_moe_dtype="fp4"), rollout_backend="maxtext", fp8_moe=True)
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      _group_plan([], fp8_moe=True, fp4_moe=True)
+
+  def test_case_31_rejects_dtype_mismatch_with_target(self):
+    """An FP4 converter against an FP8 rollout target fails loudly instead of writing float4 weights."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = jnp.zeros((EXPERTS, EMB, MOE_DIM * 2), dtype=jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = jnp.zeros((EXPERTS, MOE_DIM, EMB), dtype=jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp4_moe=True)
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "Dtype mismatch after conversion"):
+      converter.convert(source, target)
+
+  def test_case_32_rejects_scale_blocks_not_dividing_k(self):
+    """A rollout FP4 scale whose K-block count does not divide K is rejected rather than truncated."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = jnp.zeros((EXPERTS, EMB, MOE_DIM * 2), dtype=jnp.float4_e2m1fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, EMB - 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = jnp.zeros((EXPERTS, MOE_DIM, EMB), dtype=jnp.float4_e2m1fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, MOE_DIM - 1, EMB), dtype=jnp.float32)
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp4_moe=True)
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "do not evenly divide"):
+      converter.convert(source, target)
+
+  def test_case_33_target_free_fp4_moe_conversion(self):
+    """Tests target-free WeightConverter with rollout_moe_dtype='fp4' (per-channel and K-block)."""
+    for moe_block_size, expected_wi_k, expected_wo_k in ((None, 1, 1), (2, EMB // 2, MOE_DIM // 2)):
+      with self.subTest(moe_block_size=moe_block_size):
+        cfg = _config(
+            inhomogeneous_layer_cycle_interval=CYCLE,
+            num_decoder_layers=NUM_LAYERS,
+            prefuse_moe_weights=True,
+            rollout_moe_dtype="fp4",
+            moe_weight_block_size=moe_block_size,
+        )
+        source = _source_tree(True)
+        converter = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext")
+        self.assertTrue(converter.fp4_moe)
+        out = converter.convert(source, target_state=None)
+        out_root = out["base"] if "base" in out else out
+        moe_0 = out_root["decoder"]["layers_0"]["moe_block"]
+        wi = getattr(moe_0["wi"], "value", moe_0["wi"])
+        wi_scale = getattr(moe_0["wi_scale"], "value", moe_0["wi_scale"])
+        wo = getattr(moe_0["wo"], "value", moe_0["wo"])
+        wo_scale = getattr(moe_0["wo_scale"], "value", moe_0["wo_scale"])
+        self.assertEqual(wi.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wo.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wi_scale.shape, (EXPERTS, expected_wi_k, MOE_DIM * 2))
+        self.assertEqual(wo_scale.shape, (EXPERTS, expected_wo_k, EMB))
+
 
 if __name__ == "__main__":
   unittest.main()

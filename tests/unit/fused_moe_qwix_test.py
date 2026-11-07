@@ -123,6 +123,46 @@ class QuantizeWeightForFusedMoeTest(unittest.TestCase):
     col_max = jnp.max(jnp.abs(ref), axis=1, keepdims=True)
     _assert_error_within(dequantized, ref, col_max / 127)
 
+  def test_fp4_and_int4_channelwise_and_blockwise(self):
+    for qtype in (jnp.float4_e2m1fn, jnp.int4):
+      for tile_size, expected_blocks in ((None, 1), (64, self.in_dim // 64)):
+        with self.subTest(qtype=qtype, tile_size=tile_size):
+          rule = qwix.QtRule(module_path=".*", weight_qtype=qtype, tile_size=tile_size, op_names=("gmm",))
+          weight, scale = quantizations.quantize_weight_for_fused_moe(self.kernel, rule)
+          self.assertEqual(weight.dtype, qtype)
+          self.assertEqual(scale.shape, (self.num_experts, expected_blocks, 1, self.out_dim))
+
+  def test_quantize_and_fake_quantize_weight_per_channel_fp4(self):
+    for block_size, expected_blocks in ((None, 1), (64, self.in_dim // 64)):
+      with self.subTest(block_size=block_size):
+        q_w, scale = quantizations.quantize_weight_per_channel(
+            self.kernel, weight_dtype=jnp.float4_e2m1fn, block_size=block_size
+        )
+        self.assertEqual(q_w.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(scale.shape, (self.num_experts, expected_blocks, self.out_dim))
+        fake_q = quantizations.fake_quantize_weight_per_channel(
+            self.kernel, weight_dtype=jnp.float4_e2m1fn, block_size=block_size
+        )
+        deq = quantizations.dequantize_weight(q_w, scale, compute_dtype=self.kernel.dtype)
+        np.testing.assert_array_equal(np.asarray(fake_q), np.asarray(deq))
+        grad = jax.grad(
+            lambda w, bs=block_size: jnp.sum(
+                quantizations.fake_quantize_weight_per_channel(w, weight_dtype=jnp.float4_e2m1fn, block_size=bs)
+            )
+        )(self.kernel)
+        np.testing.assert_array_equal(np.asarray(grad), np.ones_like(np.asarray(self.kernel)))
+        sds_w, sds_s = quantizations.quantize_weight_per_channel(
+            jax.ShapeDtypeStruct(self.kernel.shape, self.kernel.dtype),
+            weight_dtype=jnp.float4_e2m1fn,
+            block_size=block_size,
+        )
+        self.assertEqual(sds_w.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(sds_s.shape, (self.num_experts, expected_blocks, self.out_dim))
+    q_i4, _ = quantizations.quantize_weight_per_channel(self.kernel, weight_dtype=jnp.int4)
+    self.assertEqual(q_i4.dtype, jnp.int4)
+    with self.assertRaisesRegex(ValueError, "must be divisible by moe_weight_block_size"):
+      quantizations.quantize_weight_per_channel(self.kernel, weight_dtype=jnp.float4_e2m1fn, block_size=63)
+
   def test_rejects_non_3d_weight(self):
     with self.assertRaises(ValueError):
       quantizations.quantize_weight_for_fused_moe(self.kernel[0], _fp8_rule())
@@ -136,6 +176,82 @@ class QuantizeWeightForFusedMoeTest(unittest.TestCase):
     weight, scale = quantizations.quantize_weight_for_fused_moe(self.kernel, MinimalRule())
     self.assertEqual(weight.dtype, jnp.float8_e4m3fn)
     self.assertEqual(scale.shape, (self.num_experts, 1, 1, self.out_dim))
+
+
+def _vllm_torchtpu_fp4_kmajor(w, block):
+  """Verbatim copy of vllm-torchtpu's `quantize_to_native_fp4_kmajor` (pack=False) on a K-major [E, K, N] weight.
+
+  Kept in JAX rather than ported to NumPy: XLA may lower `abs_max / 6` differently from NumPy's IEEE
+  division (e.g. as a multiply by the reciprocal of the constant), and the rollout runs this JAX code.
+  """
+  size_k = w.shape[-2]
+  num_blocks = size_k // block
+  blocked = w.astype(jnp.float32).reshape(*w.shape[:-2], num_blocks, block, w.shape[-1])
+  fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
+  abs_max = jnp.max(jnp.abs(blocked), axis=-2, keepdims=True)
+  scale = abs_max / fp4_max
+  scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+  quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(jnp.float4_e2m1fn)
+  quantized = quantized.reshape(*w.shape[:-2], size_k, w.shape[-1])
+  return quantized, scale.astype(jnp.float32)
+
+
+def _np_fp4_kmajor(w, block):
+  """NumPy (IEEE division) version of the same recipe, for a loose cross-check of the JAX copy."""
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+
+  wf = np.asarray(w, np.float32)
+  e, k, n = wf.shape
+  blocked = wf.reshape(e, k // block, block, n)
+  scale = (np.max(np.abs(blocked), axis=-2, keepdims=True) / np.float32(6.0)).astype(np.float32)
+  scale_inv = np.divide(np.float32(1.0), scale, out=np.zeros_like(scale), where=scale != 0).astype(np.float32)
+  q = np.clip(blocked * scale_inv, -6.0, 6.0).astype(np.float32).astype(ml_dtypes.float4_e2m1fn)
+  return q.reshape(e, k, n), scale
+
+
+class Fp4VllmParityTest(unittest.TestCase):
+  """The FP4 path of quantize_weight_per_channel is byte-identical to vllm-torchtpu's FP4 requantization."""
+
+  def _inputs(self):
+    rng = np.random.default_rng(0)
+    e, k, n = 3, 128, 40
+    w = (rng.standard_normal((e, k, n)) * 0.02).astype(np.float32)
+    w[0, :, 3] = 0.0  # all-zero channel: scale 0 and codes 0
+    w[1, :64, 5] = 0.0  # all-zero K block (block 64)
+    # Channels whose scale is exactly 1 (absmax 6) holding every e2m1 rounding midpoint, so ties must round
+    # to even the same way.
+    mids = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0], np.float32)
+    col = np.resize(np.concatenate([mids, -mids]), k)
+    w[2, :, 7] = col
+    w[2, :, 8] = col * np.float32(0.5)  # scale 0.5: midpoints again after the reciprocal multiply
+    w[2, :, 9] = col * np.float32(1.0 / 3.0)  # non power-of-two scale
+    return w
+
+  def test_matches_vllm_torchtpu_bytes(self):
+    w32 = self._inputs()
+    for dtype in (jnp.float32, jnp.bfloat16):
+      for block in (None, 32, 64):
+        with self.subTest(dtype=dtype, block=block):
+          w = jnp.asarray(w32).astype(dtype)
+          q, scale = jax.jit(
+              lambda t, b=block: quantizations.quantize_weight_per_channel(
+                  t, weight_dtype=jnp.float4_e2m1fn, block_size=b
+              )
+          )(w)
+          ref_q, ref_scale = jax.jit(_vllm_torchtpu_fp4_kmajor, static_argnums=1)(w, block or w.shape[1])
+          np.testing.assert_array_equal(np.asarray(q).view(np.uint8) & 0xF, np.asarray(ref_q).view(np.uint8) & 0xF)
+          np.testing.assert_array_equal(
+              np.asarray(scale).view(np.uint32), np.asarray(ref_scale).reshape(np.asarray(scale).shape).view(np.uint32)
+          )
+          # Against IEEE NumPy: scales within 1 float32 ulp, codes identical except at rounding ties.
+          np_q, np_scale = _np_fp4_kmajor(np.asarray(w.astype(jnp.float32)), block or w.shape[1])
+          np.testing.assert_array_max_ulp(np.asarray(scale), np_scale.reshape(np.asarray(scale).shape), maxulp=1)
+          self.assertLess(np.mean((np.asarray(q).view(np.uint8) & 0xF) != (np.asarray(np_q).view(np.uint8) & 0xF)), 0.05)
+          self.assertEqual(float(np.asarray(scale)[0, 0, 3]), 0.0)
+          # The straight-through fake quantization sees exactly the same grid.
+          fake = quantizations.fake_quantize_weight_per_channel(w, weight_dtype=jnp.float4_e2m1fn, block_size=block)
+          deq = quantizations.dequantize_weight(q, scale, compute_dtype=w.dtype)
+          np.testing.assert_array_equal(np.asarray(fake), np.asarray(deq))
 
 
 class WithoutQwixInterceptionTest(unittest.TestCase):

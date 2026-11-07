@@ -352,3 +352,58 @@ def test_weight_planner_rejects_unsupported(make_config, overrides, named):
   make_config(**overrides)
   with pytest.raises(ValidationError, match=f"does not yet support: {named}\\."):
     make_config(use_weight_planner=True, **overrides)
+
+
+# The legacy fp8 MoE bools and the MoE dtype enums are kept in sync on both config classes; RLConfig does not
+# inherit MaxTextConfig's validator, so it calls the shared helpers itself.
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({"moe_quant_dtype": "fp8"}, {"fp8_moe": True, "fp8_moe_fake_quant": False, "rollout_fp8_moe": False}),
+        ({"moe_fake_quant_dtype": "fp8"}, {"fp8_moe": False, "fp8_moe_fake_quant": True, "rollout_fp8_moe": False}),
+        ({"rollout_moe_dtype": "fp8"}, {"fp8_moe": False, "fp8_moe_fake_quant": False, "rollout_fp8_moe": True}),
+        ({"fp8_moe": True}, {"moe_quant_dtype": "fp8"}),
+        ({"rollout_fp8_moe": True}, {"rollout_moe_dtype": "fp8"}),
+        ({"rollout_moe_dtype": "fp4"}, {"rollout_fp8_moe": False, "rollout_moe_dtype": "fp4"}),
+    ],
+)
+def test_moe_dtype_aliases_resolve(make_config, overrides, expected):
+  config = make_config(**overrides)
+  for key, value in expected.items():
+    assert getattr(config, key) == value, key
+
+
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fp8_moe": True, "moe_quant_dtype": "fp4"},
+        {"fp8_moe_fake_quant": True, "moe_fake_quant_dtype": "fp4"},
+        {"rollout_fp8_moe": True, "rollout_moe_dtype": "fp4"},
+    ],
+)
+def test_moe_dtype_alias_conflicts_rejected(make_config, overrides):
+  with pytest.raises(ValidationError, match="conflicts with"):
+    make_config(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"moe_fake_quant_dtype": "fp4", "moe_quant_dtype": "fp4"}, "moe_fake_quant_dtype='fp4'"),
+        ({"moe_fake_quant_dtype": "fp8", "moe_weight_block_size": 128}, "moe_fake_quant_dtype='fp8'"),
+        ({"rollout_moe_dtype": "fp8", "moe_weight_block_size": 128}, "rollout_fp8_moe requires"),
+    ],
+)
+def test_rl_config_moe_quant_cross_field_checks(overrides, match):
+  _rl_config_with(num_experts=8)
+  with pytest.raises(ValidationError, match=match):
+    _rl_config_with(num_experts=8, **overrides)
+
+
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+def test_weight_planner_rejects_rollout_moe_dtype_fp8(make_config):
+  # `rollout_moe_dtype='fp8'` reaches the planner check as `rollout_fp8_moe` once the alias is resolved.
+  with pytest.raises(ValidationError, match="does not yet support: rollout_fp8_moe"):
+    make_config(use_weight_planner=True, rollout_moe_dtype="fp8")

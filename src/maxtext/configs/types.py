@@ -95,6 +95,19 @@ class TEGroupedGemmQuantizationType(str, Enum):
   TE_MXFP8 = "te_mxfp8"
 
 
+class MoEQuantDtype(str, Enum):
+  """Quantized storage dtype of the routed-MoE expert weights (`wi_0` / `wi_1` / fused `wi`, `wo`)."""
+
+  BF16 = "bf16"  # High precision, no MoE-specific quantization: the experts follow `weight_dtype` / `quantization`.
+  FP8 = "fp8"  # float8_e4m3fn with a per-channel scale.
+  FP4 = "fp4"  # float4_e2m1fn with a per-channel or `moe_weight_block_size` K-block scale.
+
+
+def _moe_quant_dtype_or_bf16(value: Any) -> Any:
+  """Maps an unset MoE quant dtype (None, as pyconfig parses "none", or "") to MoEQuantDtype.BF16."""
+  return MoEQuantDtype.BF16 if value is None or value == "" else value
+
+
 class TeCommGemmOverlapPolicy(str, Enum):
   """Transformer Engine collective GEMM overlap scope."""
 
@@ -1458,8 +1471,42 @@ class SplashAttention(BaseModel):
 class MoEGeneral(BaseModel):
   """General configuration for Mixture of Experts (MoE) layers."""
 
-  fp8_moe: bool = Field(False, description="Store MoE weights in fp8 with per-channel scale.")
-  fp8_moe_fake_quant: bool = Field(False, description="Train dense MoE weights with fp8 per-channel fake quantization.")
+  moe_quant_dtype: MoEQuantDtype = Field(
+      MoEQuantDtype.BF16,
+      description=(
+          "Storage dtype of the routed-MoE expert weights: 'bf16' (no MoE-specific quantization, follow weight_dtype), "
+          "'fp8' (float8_e4m3fn, "
+          "per-channel scale) or 'fp4' (float4_e2m1fn, per-channel or moe_weight_block_size K-block scale). "
+          "Non-MoE layers keep weight_dtype."
+      ),
+  )
+  moe_fake_quant_dtype: MoEQuantDtype = Field(
+      MoEQuantDtype.BF16,
+      description=(
+          "Train high-precision routed-MoE expert weights with fake quantization to this dtype (straight-through "
+          "gradients), so the trainer sees the weights a rollout with rollout_moe_dtype of the same value serves."
+      ),
+  )
+  fp8_moe: bool = Field(False, description="Alias of moe_quant_dtype='fp8'.")
+  fp8_moe_fake_quant: bool = Field(False, description="Alias of moe_fake_quant_dtype='fp8'.")
+  _default_moe_quant_dtypes = field_validator("moe_quant_dtype", "moe_fake_quant_dtype", mode="before")(
+      _moe_quant_dtype_or_bf16
+  )
+  moe_weight_block_size: None | PositiveInt = Field(
+      None,
+      description=(
+          "Optional K-dimension block size for MoE weight quantization (e.g. 256, 512). "
+          "When None, per-channel scaling is used for moe_quant_dtype / rollout_moe_dtype / moe_fake_quant_dtype."
+      ),
+  )
+  fused_moe_quantize_lhs: bool = Field(
+      True,
+      description=(
+          "Whether tpu-inference's fused MoE kernel quantizes the routed experts' activations (dynamic per-row "
+          "FP8, i.e. W8A8 / W4A8). False keeps them unquantized with float32 accumulation (W8A16 / W4A16), "
+          "matching a trainer that does not quantize activations; needs a fused_moe_func with quantize_lhs."
+      ),
+  )
   num_experts: PositiveInt = Field(1, description="The total number of experts in each MoE layer.")
   num_experts_per_tok: PositiveInt = Field(1, description="The number of experts to route each token to.")
   capacity_factor: float = Field(-1.0, description="Expert capacity factor. If < 0, no token dropping.")
@@ -5279,7 +5326,15 @@ class RLCluster(BaseModel):
 class VLLM(BaseModel):
   """vLLM-specific configuration for rollouts."""
 
-  rollout_fp8_moe: bool = Field(False, description="Enable FP8 MoE for the rollout.")
+  rollout_moe_dtype: MoEQuantDtype = Field(
+      MoEQuantDtype.BF16,
+      description=(
+          "Dtype the WeightConverter quantizes the routed-MoE expert weights to for the rollout: 'bf16' (none), 'fp8' or "
+          "'fp4' (see moe_quant_dtype)."
+      ),
+  )
+  rollout_fp8_moe: bool = Field(False, description="Alias of rollout_moe_dtype='fp8'.")
+  _default_rollout_moe_dtype = field_validator("rollout_moe_dtype", mode="before")(_moe_quant_dtype_or_bf16)
   kv_cache_buffer: int = Field(256, gt=0, description="Buffer for KV cache.")
   hbm_utilization_vllm: float = Field(0.72, gt=0.0, le=1.0, description="Target HBM utilization for vLLM.")
   swap_space_vllm_gb: int = Field(2, ge=0, description="Swap space in GB for vLLM.")
@@ -6374,6 +6429,54 @@ def parse_a2a_quant_method(method: str) -> tuple[str, float | None, str | None]:
   raise ValueError(f"Unsupported method {method!r}. Supported: {A2A_QUANT_SUPPORTED}.")
 
 
+def _resolve_moe_quant_dtype_aliases(config: Any) -> None:
+  """Maps the legacy fp8 MoE bools onto their dtype enums and keeps the bools in sync with the enums.
+
+  `fp8_moe`, `fp8_moe_fake_quant` and `rollout_fp8_moe` are aliases of `moe_quant_dtype='fp8'`,
+  `moe_fake_quant_dtype='fp8'` and `rollout_moe_dtype='fp8'`; setting an alias next to a different
+  non-'bf16' dtype is rejected. Shared by MaxTextConfig and RLConfig.
+  """
+  for alias, field in (
+      ("fp8_moe", "moe_quant_dtype"),
+      ("fp8_moe_fake_quant", "moe_fake_quant_dtype"),
+      ("rollout_fp8_moe", "rollout_moe_dtype"),
+  ):
+    dtype = MoEQuantDtype(getattr(config, field))
+    if getattr(config, alias):
+      if dtype not in (MoEQuantDtype.BF16, MoEQuantDtype.FP8):
+        raise ValueError(f"{alias}=True conflicts with {field}={dtype.value!r}; set only {field}.")
+      dtype = MoEQuantDtype.FP8
+    setattr(config, field, dtype)
+    setattr(config, alias, dtype == MoEQuantDtype.FP8)
+
+
+def _validate_moe_quant_dtypes(config: Any) -> None:
+  """Cross-field checks of the MoE quant / fake-quant / rollout dtypes and block sizes (after alias resolution)."""
+  if config.moe_fake_quant_dtype == MoEQuantDtype.FP8:
+    if (
+        config.moe_quant_dtype != MoEQuantDtype.BF16
+        or config.weight_block_size is not None
+        or config.moe_weight_block_size is not None
+    ):
+      raise ValueError(
+          "fp8_moe_fake_quant / moe_fake_quant_dtype='fp8' applies rollout quantize_weight_per_channel directly in "
+          "bf16 forward; requires moe_quant_dtype='bf16' (fp8_moe=False), weight_block_size=None, and "
+          "moe_weight_block_size=None."
+      )
+  if config.moe_fake_quant_dtype == MoEQuantDtype.FP4 and config.moe_quant_dtype != MoEQuantDtype.BF16:
+    raise ValueError(
+        "moe_fake_quant_dtype='fp4' applies rollout fp4 fake-quantization directly in bf16 forward; "
+        "requires moe_quant_dtype='bf16' (fp8_moe=False)."
+    )
+  if (config.fp8_moe or config.rollout_fp8_moe) and (
+      config.weight_block_size is not None or config.moe_weight_block_size is not None
+  ):
+    raise ValueError(
+        "fp8_moe / rollout_fp8_moe requires weight_block_size=None and moe_weight_block_size=None "
+        "(per-channel scaling)."
+    )
+
+
 def _validate_weight_planner(config: Any) -> None:
   """Rejects `use_weight_planner=True` with the rollout setups the planner does not cover yet."""
   if not config.use_weight_planner:
@@ -6382,6 +6485,8 @@ def _validate_weight_planner(config: Any) -> None:
       "rollout_backend != 'maxtext'": config.rollout_backend != "maxtext",
       "fp8_moe": config.fp8_moe,
       "rollout_fp8_moe": config.rollout_fp8_moe,
+      "moe_quant_dtype='fp4'": config.moe_quant_dtype == MoEQuantDtype.FP4,
+      "rollout_moe_dtype='fp4'": config.rollout_moe_dtype == MoEQuantDtype.FP4,
       "weight_dtype='float8_e4m3fn'": config.weight_dtype == DType.FLOAT8_E4M3FN,
   }
   rejected = [name for name, is_set in unsupported.items() if is_set]
@@ -6703,13 +6808,15 @@ class MaxTextConfig(
     ):
       if getattr(self, flag_name):
         raise ValueError(f"expert_replicas_per_device > 0 does not support {flag_name}=True.")
-    if self.fp8_moe or self.te_gmm_quantization not in (
+    te_gmm_quantized = self.te_gmm_quantization not in (
         None,
         TEGroupedGemmQuantizationType.EMPTY,
         TEGroupedGemmQuantizationType.TE_NO_QUANT,
-    ):
+    )
+    if self.moe_quant_dtype != MoEQuantDtype.BF16 or te_gmm_quantized:
       raise ValueError(
-          f"expert_replicas_per_device > 0 does not support fp8_moe={self.fp8_moe} or "
+          f"expert_replicas_per_device > 0 does not support fp8_moe={self.fp8_moe}, "
+          f"moe_quant_dtype={self.moe_quant_dtype.value!r} or "
           f"te_gmm_quantization={self.te_gmm_quantization!r}."
       )
     if self.quantization not in (None, QuantizationType.NONE, QuantizationType.TE_NO_QUANT):
@@ -7922,6 +8029,7 @@ class MaxTextConfig(
     Computes all derived values and runs all cross-field validations after initial parsing.
     This logic is ported from the legacy pyconfig_deprecated.py system and adapted for Pydantic.
     """
+    _resolve_moe_quant_dtype_aliases(self)
     # Handle primary custom mesh and rule
     if self.custom_mesh_and_rule is not CustomRule.DEFAULT:
       mesh_config = self._load_mesh_config_from_yaml(self.custom_mesh_and_rule.value)
@@ -9316,7 +9424,7 @@ class MaxTextConfig(
           "shard_exp_on_fsdp=False": not self.shard_exp_on_fsdp,
           "use_2d_fsdp_sharding=False": not self.use_2d_fsdp_sharding,
           "capacity_factor < 0 (dropless)": self.capacity_factor < 0,
-          "fp8_moe_fake_quant=False": not self.fp8_moe_fake_quant,
+          "moe_fake_quant_dtype='bf16' (fp8_moe_fake_quant=False)": self.moe_fake_quant_dtype == MoEQuantDtype.BF16,
           "use_batch_split_schedule=False": not self.use_batch_split_schedule,
           "no weight sparsity": not (self.weight_sparsity_n and self.weight_sparsity_m),
       }
@@ -9370,14 +9478,7 @@ class MaxTextConfig(
             "te_moe_block=True does not currently support norm_topk_prob=True "
             "when routed_score_func is not 'sqrtsoftplus' or 'sigmoid'."
         )
-      if self.fp8_moe_fake_quant:
-        if self.fp8_moe or self.weight_block_size is not None:
-          raise ValueError(
-              "fp8_moe_fake_quant applies rollout quantize_weight_per_channel directly in bf16 forward; "
-              "requires fp8_moe=False and weight_block_size=None."
-          )
-      if (self.fp8_moe or self.rollout_fp8_moe) and self.weight_block_size is not None:
-        raise ValueError("fp8_moe / rollout_fp8_moe requires weight_block_size=None (per-channel scaling).")
+      _validate_moe_quant_dtypes(self)
       if self.te_moe_block and self.decoder_block == DecoderBlockType.LLAMA4:
         raise ValueError("te_moe_block=True does not currently support Llama4 routing semantics.")
       if self.te_moe_block and not self.te_gmm_quantization:
@@ -10830,6 +10931,9 @@ class RLConfig(
     ]:
       if val != -1 and val <= 0:
         raise ValueError(f"`{name}` must be -1 or > 0, got {val}.")
+    _resolve_moe_quant_dtype_aliases(self)
+    if self.num_experts > 1:
+      _validate_moe_quant_dtypes(self)
     _validate_weight_planner(self)
 
     # Dynamically inject model dimensions.
