@@ -146,43 +146,81 @@ def dequantize_weight(
   return w_c * scale_c
 
 
-def quantize_weight_per_channel(w: Any, channel_axis: int = 2) -> Tuple[Any, Any]:
-  """Per-channel float8_e4m3fn quantization of an (num_experts, in_dim, out_dim) MoE expert weight.
+def _is_4bit_dtype(dtype: DType) -> bool:
+  """Whether `dtype` is a 4-bit (FP4 or INT4) weight dtype."""
+  d = jnp.dtype(dtype)
+  return (jnp.iinfo(d) if jnp.issubdtype(d, jnp.integer) else jnp.finfo(d)).bits == 4
+
+
+def quantize_weight_per_channel(
+    w: Any,
+    channel_axis: int = 2,
+    weight_dtype: DType = jnp.float8_e4m3fn,
+    block_size: int | None = None,
+) -> Tuple[Any, Any]:
+  """Per-channel (or K-block) absmax quantization of an (num_experts, in_dim, out_dim) MoE expert weight.
 
   Keeps one absmax scale per expert (axis 0) and channel (`channel_axis`), reducing over the other
   axes, so the scale has w's rank with the reduced axes set to 1. The fused MoE kernel applies such
-  per-output-channel scales after its FP8 matmul. Accepts a jax.ShapeDtypeStruct for shape inference.
+  per-output-channel scales after its matmul. With `block_size` (3D weight, channel_axis=2), the
+  contracting axis 1 is instead tiled into `in_dim // block_size` blocks with one scale each, giving
+  an `(E, in_dim // block_size, out_dim)` scale. Accepts a jax.ShapeDtypeStruct for shape inference.
+
+  `weight_dtype` is float8_e4m3fn (moe_quant_dtype='fp8'), float4_e2m1fn ('fp4'), or an integer dtype (rounded).
+  4-bit dtypes compute the scale from the float32-upcast weight; FP8 keeps the weight's own dtype.
 
   Returns:
-    (quantized weight in float8_e4m3fn, float32 scale).
+    (quantized weight in `weight_dtype`, float32 scale).
   """
-  reduce_axes = tuple(d for d in range(w.ndim) if d not in (0, channel_axis))
+  dtype = jnp.dtype(weight_dtype)
+  if block_size:
+    if w.ndim != 3 or channel_axis != 2:
+      raise ValueError(f"K-block quantization needs a 3D (E, in, out) weight with channel_axis=2, got {w.shape}.")
+    num_experts, in_dim, out_dim = w.shape
+    if in_dim % block_size != 0:
+      raise ValueError(f"MoE contracting dim {in_dim} must be divisible by moe_weight_block_size {block_size}.")
+    work_shape = (num_experts, in_dim // block_size, block_size, out_dim)
+    reduce_axes = (2,)
+    scale_shape = (num_experts, in_dim // block_size, out_dim)
+  else:
+    work_shape = w.shape
+    reduce_axes = tuple(d for d in range(w.ndim) if d not in (0, channel_axis))
+    scale_shape = tuple(1 if d in reduce_axes else size for d, size in enumerate(w.shape))
   if isinstance(w, jax.ShapeDtypeStruct):
-    scale_shape = list(w.shape)
-    for d in reduce_axes:
-      scale_shape[d] = 1
-    return (
-        jax.ShapeDtypeStruct(w.shape, jnp.float8_e4m3fn),
-        jax.ShapeDtypeStruct(tuple(scale_shape), jnp.float32),
-    )
-  fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
-  max_val = jnp.max(jnp.abs(w), axis=reduce_axes, keepdims=True)
-  scale = jnp.maximum(max_val / fp8_max, 1e-12).astype(jnp.float32)
-  q_w = jnp.clip(w / scale, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
-  return q_w, scale
+    return jax.ShapeDtypeStruct(w.shape, dtype), jax.ShapeDtypeStruct(scale_shape, jnp.float32)
+
+  is_int = jnp.issubdtype(dtype, jnp.integer)
+  qmax = float(jnp.iinfo(dtype).max if is_int else jnp.finfo(dtype).max)
+  w_c = (w.astype(jnp.float32) if _is_4bit_dtype(dtype) else w).reshape(work_shape)
+  max_val = jnp.max(jnp.abs(w_c), axis=reduce_axes, keepdims=True)
+  scale = jnp.maximum(max_val / qmax, 1e-12).astype(jnp.float32)
+  scaled = jnp.round(w_c / scale) if is_int else w_c / scale
+  q_w = jnp.clip(scaled, -qmax, qmax).astype(dtype).reshape(w.shape)
+  return q_w, scale.reshape(scale_shape)
 
 
-def fake_quantize_weight_per_channel(w: Array, channel_axis: int = 2) -> Array:
-  """Rounds `w` to the grid of `quantize_weight_per_channel(w)`, with a straight-through gradient.
+def fake_quantize_weight_per_channel(
+    w: Array,
+    channel_axis: int = 2,
+    weight_dtype: DType = jnp.float8_e4m3fn,
+    block_size: int | None = None,
+) -> Array:
+  """Rounds `w` to the grid of `quantize_weight_per_channel(w, ...)`, with a straight-through gradient.
 
-  The forward value is the dequantized weight in `w.dtype`, i.e. the weight an FP8 rollout holding
-  `quantize_weight_per_channel(w)` computes with. The backward pass treats the rounding as the
-  identity, so gradients reach the high-precision `w`.
+  The forward value is the dequantized weight in `w.dtype`, i.e. the weight a quantized (rollout_moe_dtype
+  'fp8' / 'fp4') rollout holding `quantize_weight_per_channel(w, ...)` computes with. The backward pass
+  treats the rounding as the identity, so gradients reach the high-precision `w`.
   """
-  q, scale = quantize_weight_per_channel(w, channel_axis)
+  q, scale = quantize_weight_per_channel(w, channel_axis, weight_dtype=weight_dtype, block_size=block_size)
   # Under jit, XLA folds the f32 -> fp8 -> f32 convert pair into a no-op, dropping the rounding.
   q = jax.lax.optimization_barrier(q)
-  w_q = jax.lax.stop_gradient((q.astype(jnp.float32) * scale).astype(w.dtype))
+  # FP8 dequantizes in float32 then casts; 4-bit dequantizes directly in w.dtype, as the FP4 rollout does.
+  w_q = (
+      dequantize_weight(q, scale, compute_dtype=w.dtype)
+      if _is_4bit_dtype(weight_dtype)
+      else dequantize_weight(q, scale, compute_dtype=jnp.float32).astype(w.dtype)
+  )
+  w_q = jax.lax.stop_gradient(w_q)
   # w - stop_gradient(w) is exactly zero, so the forward value is exactly w_q.
   return w_q + (w - jax.lax.stop_gradient(w))
 
@@ -1624,7 +1662,12 @@ def maybe_quantize_model(model, config):
 # Quantized weight dtypes that tpu-inference's fused MoE kernel (gmm_v2) takes with
 # per-block scales and dequantizes in-kernel. Any other qtype keeps the expert weights
 # unquantized on the fused path.
-FUSED_MOE_KERNEL_WEIGHT_QTYPES = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.int8))
+FUSED_MOE_KERNEL_WEIGHT_QTYPES = (
+    jnp.dtype(jnp.float8_e4m3fn),
+    jnp.dtype(jnp.int8),
+    jnp.dtype(jnp.float4_e2m1fn),
+    jnp.dtype(jnp.int4),
+)
 
 
 def get_fused_moe_rule() -> qwix.QuantizationRule | None:
