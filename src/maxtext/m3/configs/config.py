@@ -16,6 +16,7 @@
 
 import copy
 import datetime
+import importlib
 import math
 import os
 import re
@@ -27,6 +28,15 @@ from maxtext.common.common_types import validate_m3_sharding_preset_name
 from maxtext.utils import max_logging
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import yaml
+
+
+def import_maxtext_class(path: str) -> type:
+  """Resolves a configured class using the same MaxText package as this module."""
+  module_name, class_name = path.rsplit(".", 1)
+  root = __name__.removesuffix(".m3.configs.config")
+  if module_name.startswith("maxtext.") and not module_name.startswith(f"{root}."):
+    module_name = f"{root}.{module_name.removeprefix('maxtext.')}"
+  return getattr(importlib.import_module(module_name), class_name)
 
 
 def _lists_to_tuples(l: Any) -> Any:

@@ -6109,18 +6109,30 @@ class LINGBOT_VA_HF_TO_MAXTEXT:
 
 
 class LINGBOT_HF_TO_MAXTEXT:  # pylint: disable=invalid-name
-  """Parameter mappings and transform hooks for LingBot-World (`lingbot-world-fast`, `lingbot-world-base-cam`).
-
-  `transformer` / `transformer_2` map native `WanModelFast` safetensors weights to `LingBotModel`;
-  `vae` and `text_encoder` delegate directly to `WAN2_1_HF_TO_MAXTEXT`.
-  """
+  """World-Fast checkpoint layout and Wan-compatible parameter mappings."""
 
   COMPONENTS = {
       "transformer": "maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel",
-      "transformer_2": "maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel",
       "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
       "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
   }
+  # Fast ships the DiT at the root, without control_type or text_dim in config.json.
+  # Stage the Wan VAE and UMT5 separately in diffusers format alongside it.
+  NATIVE_COMPONENT_LAYOUT = {
+      "transformer": {"subfolder": "", "config_file": "config.json", "config_section": "transformer"},
+      "vae": {"subfolder": "vae"},
+      "text_encoder": {"subfolder": "text_encoder"},
+  }
+  NATIVE_DOWNLOAD_PATTERNS = (
+      "config.json",
+      "diffusion_pytorch_model*.safetensors*",
+      "model*.safetensors*",
+      "vae/*",
+      "text_encoder/*",
+      "tokenizer/*",
+      "model_index.json",
+      "transformer/*",
+  )
   FP32_PARAM_KEYWORDS = (
       "norm",
       "time_embedder",
@@ -7547,4 +7559,5 @@ DIFFUSERS_PARAM_MAPPING = {
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2-s2v": WAN2_2_S2V_HF_TO_MAXTEXT,
     "lingbot-va": LINGBOT_VA_HF_TO_MAXTEXT,
+    "lingbot-world-fast": LINGBOT_HF_TO_MAXTEXT,
 }

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the diffusion pipeline helpers (`pipeline_utils.py`, `wan_pipeline.py`)."""
+"""Tests for the diffusion pipeline helpers (`pipeline_utils.py`, `wan_pipeline.py`, `lingbot_pipeline.py`)."""
 
 import os
 import tempfile
@@ -25,6 +25,7 @@ import pytest
 pytest.importorskip("diffusers")  # the pipelines need diffusers (TPU pre-training requirements).
 
 # pylint: disable=wrong-import-position
+from absl.testing import absltest
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -32,16 +33,26 @@ import PIL.Image
 
 from maxtext.inference import sample
 from maxtext.m3.configs import config as config_lib
+from maxtext.m3.configs.diffusers_config import DiffusionConfig
+from maxtext.m3.diffuser_pipelines import lingbot_pipeline
 from maxtext.m3.diffuser_pipelines import pipeline_utils
 from maxtext.m3.diffuser_pipelines import wan_pipeline
-from maxtext.m3.models.wan import WanModel
+from maxtext.m3.models.wan.transformer_wan import WanModel
 
 # pylint: enable=wrong-import-position
 
 _WAN_CONFIG = {"num_layers": 2, "num_attention_heads": 2, "attention_head_dim": 8}
-_WAN_CONFIG_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "src", "maxtext", "m3", "models", "wan", "configs"
-)
+_MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "src", "maxtext", "m3", "models")
+_WAN_CONFIG_DIR = os.path.join(_MODELS_DIR, "wan", "configs")
+_LINGBOT_CONFIG = os.path.join(_MODELS_DIR, "lingbot", "configs", "lingbot-world-fast.yml")
+
+
+def _load_config(argv) -> DiffusionConfig:
+  """Load a model YAML and verify that it selects the diffusion schema."""
+  cfg = config_lib.initialize(argv, unittest=True)
+  if not isinstance(cfg, DiffusionConfig):
+    raise AssertionError(f"Expected a diffusion config for {argv[1]}")
+  return cfg
 
 
 class PipelineUtilsTest(unittest.TestCase):
@@ -152,7 +163,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
     def _pipe(scale_factor_spatial):
       pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed
       pipe.vae_scale_factor_spatial = scale_factor_spatial
-      pipe.transformer = types.SimpleNamespace(patch_size=(1, 2, 2))
+      pipe.transformer = mock.Mock(spec=WanModel, patch_size=(1, 2, 2))
       return pipe
 
     wan22, wan21 = _pipe(16), _pipe(8)
@@ -177,7 +188,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
     for name, (model_type, supported_types, image_encoder_class) in expected.items():
       with self.subTest(name):
         path = os.path.join(_WAN_CONFIG_DIR, name)
-        cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
+        cfg = _load_config(["prog", path, "run_name=t"])
         self.assertEqual(cfg.pipeline.pipeline_class, wan_cls)
         self.assertEqual(cfg.pipeline.model_type, model_type)
         self.assertEqual(list(cfg.pipeline.supported_types), supported_types)
@@ -189,9 +200,8 @@ class WanPipelineHelpersTest(unittest.TestCase):
         self.assertIs(sample.get_pipeline_class(cfg.pipeline), wan_pipeline.WanPipeline2_1)
         other = "T2V" if model_type == "I2V" else "I2V"
         with self.assertRaises(NotImplementedError):
-          sample.get_pipeline_class(
-              config_lib.initialize(["prog", path, "run_name=t", f"pipeline.model_type={other}"], unittest=True).pipeline
-          )
+          other_cfg = _load_config(["prog", path, "run_name=t", f"pipeline.model_type={other}"])
+          sample.get_pipeline_class(other_cfg.pipeline)
 
   def test_load_conditioning_image(self):
     """`image_path` is loaded once into a PIL image (local path here; URLs work the same); empty means no image."""
@@ -199,6 +209,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
       path = os.path.join(d, "frame.png")
       PIL.Image.new("RGB", (40, 24), (255, 0, 0)).save(path)
       image = pipeline_utils.load_conditioning_image(types.SimpleNamespace(image_path=path))
+    assert image is not None
     self.assertEqual(image.size, (40, 24))
     self.assertEqual(image.getpixel((0, 0)), (255, 0, 0))
     self.assertIsNone(pipeline_utils.load_conditioning_image(types.SimpleNamespace(image_path="")))
@@ -213,6 +224,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
       pcm = (np.sin(np.linspace(0, 2 * np.pi, 1600, dtype=np.float32)) * 16000).astype(np.int16)
       wavfile.write(mono_path, 16000, pcm)
       mono = pipeline_utils.load_conditioning_audio(types.SimpleNamespace(audio_path=mono_path), sampling_rate=16000)
+      assert mono is not None
       self.assertEqual(mono.dtype, np.float32)
       self.assertEqual(mono.shape, (1600,))
       np.testing.assert_allclose(mono, pcm.astype(np.float32) / 32768.0, atol=1e-5)
@@ -223,6 +235,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
       stereo = np.stack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 440 * t)], axis=-1)
       wavfile.write(stereo_path, 24000, (stereo * 32767).astype(np.int16))
       audio = pipeline_utils.load_conditioning_audio(types.SimpleNamespace(audio_path=stereo_path), sampling_rate=16000)
+    assert audio is not None
     self.assertEqual(audio.dtype, np.float32)
     self.assertEqual(audio.shape, (1600,))
     self.assertLessEqual(float(np.max(np.abs(audio))), 1.05)
@@ -235,19 +248,20 @@ class WanPipelineHelpersTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as d:
       path = os.path.join(d, "frame.png")
       PIL.Image.new("RGB", (40, 24), (0, 0, 255)).save(path)
-      pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(image_path=path))
+      pipe.config = DiffusionConfig.model_validate({"pipeline": {"image_path": path}})
       first = pipe._conditioning_image()  # pylint: disable=protected-access
       os.remove(path)  # a second load would fail now
       self.assertIs(pipe._conditioning_image(), first)  # pylint: disable=protected-access
+    assert first is not None
     self.assertEqual(first.size, (40, 24))
     self.assertEqual(first.getpixel((0, 0)), (0, 0, 255))
-    pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(image_path=""))
+    pipe.config = DiffusionConfig.model_validate({"pipeline": {"image_path": ""}})
     self.assertIsNone(pipe._conditioning_image())  # pylint: disable=protected-access
 
   def test_prepare_latents_t2v(self):
     """T2V: seeded float32 noise [B, C, F', H', W'] and no condition; given latents are used as is (in float32)."""
     pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed without an image
-    pipe.config = types.SimpleNamespace(trainer=types.SimpleNamespace(seed=7))
+    pipe.config = DiffusionConfig.model_validate({"trainer": {"seed": 7}})
     pipe.vae_scale_factor_temporal, pipe.vae_scale_factor_spatial = 4, 8
     latents, condition = pipe.prepare_latents(batch_size=2, height=64, width=96, num_frames=9, num_channels_latents=16)
     self.assertIsNone(condition)
@@ -265,7 +279,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
 
     def _pipe(model_type):
       pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed
-      pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(model_type=model_type))
+      pipe.config = DiffusionConfig.model_validate({"pipeline": {"model_type": model_type}})
       pipe.vae_scale_factor_spatial = 8
       return pipe
 
@@ -284,5 +298,57 @@ class WanPipelineHelpersTest(unittest.TestCase):
       t2v.check_inputs(prompt="p", image_embeds=jnp.zeros((1, 257, 1280)))
 
 
+class LingBotSamplingTest(unittest.TestCase):
+  """Test the config and sampling interface without loading model weights."""
+
+  def test_lingbot_yml_defaults(self):
+    argv = ["sample.py", _LINGBOT_CONFIG, "run_name=t"]
+    cfg = _load_config(argv)
+    self.assertEqual(cfg.pipeline.pipeline_class, "maxtext.m3.diffuser_pipelines.lingbot_pipeline.LingBotPipeline")
+    self.assertIs(sample.get_pipeline_class(cfg.pipeline), lingbot_pipeline.LingBotPipeline)
+    self.assertEqual(cfg.pipeline.model_type, "I2V")
+    self.assertEqual(list(cfg.pipeline.supported_types), ["I2V"])
+    # LingBot-specific fields are YAML extras, not part of the shared diffusion schema.
+    settings = dict(cfg.pipeline)
+    self.assertEqual(settings["control_type"], "cam")
+    self.assertEqual(settings["chunk_size"], 3)
+    self.assertEqual(settings["boundary_timestep"], 947.0)
+    self.assertEqual(dict(cfg.scheduler)["timesteps_index"], [0, 179, 358, 679])
+    self.assertEqual(cfg.scheduler.flow_shift, 10.0)
+    self.assertEqual(cfg.scheduler.num_inference_steps, 4)
+    self.assertEqual(cfg.text_encoder.text_encoder_dtype, jnp.bfloat16)
+
+    fp32 = _load_config([*argv, "transformer.weights_dtype=float32"])
+    self.assertEqual(fp32.transformer.weights_dtype, jnp.float32)
+    self.assertEqual(fp32.text_encoder.text_encoder_dtype, jnp.bfloat16)
+    explicit = _load_config([*argv, "text_encoder.text_encoder_dtype=float32"])
+    self.assertEqual(explicit.text_encoder.text_encoder_dtype, jnp.float32)
+
+  def test_lingbot_sample_dispatch_and_video_range(self):
+    cfg = _load_config(["sample.py", _LINGBOT_CONFIG, "pipeline.image_path=frame.png"])
+    pipeline_cls = sample.get_pipeline_class(cfg.pipeline)
+    self.assertFalse(pipeline_cls.supports_aot_warmup)
+    self.assertTrue(wan_pipeline.WanPipeline2_1.supports_aot_warmup)
+    pipe = object.__new__(pipeline_cls)
+    with mock.patch.object(pipeline_cls, "__call__", autospec=True, return_value=np.array([-1.0, 0.0, 1.0])) as run:
+      video = sample.call_pipeline(cfg.pipeline, cfg.scheduler, pipe, ["forest"], [""], num_inference_steps=2)
+    self.assertEqual(run.call_args.kwargs["image"], "frame.png")
+    self.assertEqual(run.call_args.kwargs["prompt"], ["forest"])
+    self.assertEqual(list(run.call_args.kwargs["timesteps_index"]), [0, 179])
+    np.testing.assert_array_equal(video, [0.0, 0.5, 1.0])
+
+  def test_only_causal_pipeline_rejects_base_cam(self):
+    cfg = _load_config(["sample.py", _LINGBOT_CONFIG, "pipeline.model_name=lingbot-world-base-cam"])
+    pipe = object.__new__(lingbot_pipeline.LingBotPipeline)
+    with self.assertRaisesRegex(ValueError, "lingbot-world-base-cam.*WanI2V"):
+      sample.call_pipeline(cfg.pipeline, cfg.scheduler, pipe, ["forest"], [""])
+
+    # A different pipeline can handle a LingBot checkpoint without being routed to the causal implementation.
+    other = mock.create_autospec(pipeline_utils.DiffusionPipeline, instance=True)
+    result = sample.call_pipeline(cfg.pipeline, cfg.scheduler, other, ["forest"], [""])
+    self.assertIs(result, other.run_from_config.return_value)
+    other.run_from_config.assert_called_once_with(cfg.pipeline, cfg.scheduler, ["forest"], [""], num_inference_steps=4)
+
+
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()

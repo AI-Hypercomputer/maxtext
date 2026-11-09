@@ -26,7 +26,6 @@ Usage:
 """
 
 import concurrent.futures
-import importlib
 import inspect
 import json
 import os
@@ -51,6 +50,7 @@ from maxtext.checkpoint_conversion.utils.utils import (
     validate_and_filter_param_map_keys,
 )
 from maxtext.m3.configs import config as config_lib
+from maxtext.m3.configs.diffusers_config import DiffusionConfig
 from maxtext.utils import max_logging
 import numpy as np
 import orbax.checkpoint as ocp
@@ -274,9 +274,8 @@ class _SafetensorsReader:
     return torch_tensor_to_numpy(tensor)
 
 
-def _import_class(path: str):
-  module_name, class_name = path.rsplit(".", 1)
-  return getattr(importlib.import_module(module_name), class_name)
+# The training loop also imports this name.
+_import_class = config_lib.import_maxtext_class
 
 
 def model_init_config(model_cls, hf_config: dict) -> dict:
@@ -440,7 +439,7 @@ def _native_section_config(config, section_name: str) -> dict:
   }
 
 
-def convert_diffusers_states(config) -> dict:
+def convert_diffusers_states(config: DiffusionConfig) -> dict:
   """Downloads and converts every component of `config.pipeline.pretrained_model_name_or_path` in memory.
 
   Returns a dict laid out like a restored checkpoint: `{"<component>_state": ..., "<component>_config": ...}`.
@@ -475,6 +474,14 @@ def convert_diffusers_states(config) -> dict:
       state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
       outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
   elif native_layout is not None:
+    # Check for separately staged components before loading a potentially very large transformer.
+    for layout in native_layout.values():
+      subfolder = layout["subfolder"]
+      if subfolder and not os.path.isdir(os.path.join(repo_dir, subfolder)):
+        raise FileNotFoundError(
+            f"Missing required component directory '{subfolder}' in {repo_dir}. "
+            "Stage all components locally and set pipeline.pretrained_model_name_or_path to that directory."
+        )
     for component, comp_layout in native_layout.items():
       if "config_section" in comp_layout and "default_config" not in comp_layout:
         comp_layout = {**comp_layout, "default_config": _native_section_config(config, comp_layout["config_section"])}
