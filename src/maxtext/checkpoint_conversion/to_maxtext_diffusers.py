@@ -58,7 +58,8 @@ except ImportError:
 # ==============================================================================
 
 # Diffusers sub-folders that can be stored; each becomes `<name>_state` + `<name>_config` items.
-_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder", "image_encoder")
+# `mllm` / `connector` / `mlp`: Ming-Image text-conditioning components.
+_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder", "image_encoder", "mllm", "connector", "mlp")
 # Weight-free diffusers sub-folders stored as a `<name>_config` item only: {name: config file}.
 _CONFIG_ONLY_COMPONENTS = {"scheduler": "scheduler_config.json"}
 # Item names written by earlier versions of this converter (restore-only).
@@ -369,8 +370,12 @@ def model_index_components(repo_dir: str) -> set[str]:
 
   Entries look like `"vae": ["diffusers", "AutoencoderKLWan"]`; an optional component that is absent is either
   missing or `[null, null]` (e.g. `transformer_2` in Wan 2.2 TI2V 5B). Scalar entries are pipeline settings.
+  Repos without a model_index.json (e.g. Ming-Image) list every sub-folder that has a config.json.
   """
-  with open(os.path.join(repo_dir, "model_index.json"), "r", encoding="utf-8") as f:
+  index_path = os.path.join(repo_dir, "model_index.json")
+  if not os.path.isfile(index_path):
+    return {name for name in os.listdir(repo_dir) if os.path.isfile(os.path.join(repo_dir, name, "config.json"))}
+  with open(index_path, "r", encoding="utf-8") as f:
     index = json.load(f)
   return {name for name, entry in index.items() if isinstance(entry, list) and entry[0] is not None}
 

@@ -1585,7 +1585,11 @@ class AutoencoderKLWan(nnx.Module):
       precision: jax.lax.Precision = None,
       vae_decode_chunk: int = 1,
       vae_encode_chunk: int = 4,
+      input_channels: Optional[int] = None,
   ):
+    """`input_channels` (diffusers `AutoencoderKLQwenImage` name, e.g. 4 = RGBA) sets `in_channels = out_channels`."""
+    if input_channels is not None:
+      in_channels = out_channels = input_channels
     dim_mult = [1, 2, 4, 4] if dim_mult is None else dim_mult
     attn_scales = [] if attn_scales is None else attn_scales
     temperal_downsample = [False, True, True] if temperal_downsample is None else temperal_downsample
