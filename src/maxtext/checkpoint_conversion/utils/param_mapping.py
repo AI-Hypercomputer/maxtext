@@ -52,6 +52,8 @@ parameter from the source checkpoint and build the target checkpoint.
 """
 
 import functools
+import math
+import os
 import re
 from typing import Optional
 import warnings
@@ -6240,6 +6242,9 @@ class LINGBOT_VA_HF_TO_MAXTEXT:
     return mapping, hooks
 
 
+DIFFUSERS_SAFETENSORS_PREFIXES = ("diffusion_pytorch_model", "model")
+
+
 class LINGBOT_HF_TO_MAXTEXT:  # pylint: disable=invalid-name
   """Parameter mappings and transform hooks for LingBot-World (`lingbot-world-fast`, `lingbot-world-base-cam`).
 
@@ -6260,6 +6265,82 @@ class LINGBOT_HF_TO_MAXTEXT:  # pylint: disable=invalid-name
       "modulation",
       "head-head",
   )
+
+  EXTRA_DOWNLOAD_PATTERNS = (
+      "config.json",
+      "*.safetensors*",
+      "low_noise_model/*",
+      "high_noise_model/*",
+      "google/umt5-xxl/*",
+  )
+
+  @staticmethod
+  def _has_expert(directory: str) -> bool:
+    return os.path.isfile(os.path.join(directory, "config.json")) and any(
+        os.path.isfile(os.path.join(directory, f"{prefix}.safetensors{suffix}"))
+        for prefix in DIFFUSERS_SAFETENSORS_PREFIXES
+        for suffix in ("", ".index.json")
+    )
+
+  @classmethod
+  def discover_components(cls, repo_dir: str) -> set[str]:
+    """LingBot may ship a single expert or a pair, independently of model_index.json."""
+    components = set(cls.COMPONENTS)
+    if not cls._has_expert(os.path.join(repo_dir, "transformer_2")) and not (
+        cls._has_expert(os.path.join(repo_dir, "high_noise_model"))
+        and cls._has_expert(os.path.join(repo_dir, "low_noise_model"))
+    ):
+      components.remove("transformer_2")
+    return components
+
+  @classmethod
+  def resolve_component_dir(cls, repo_dir: str, component: str) -> str:
+    """Prefer diffusers directories, then native expert subfolders or a single root expert."""
+    default = os.path.join(repo_dir, component)
+    if component == "transformer":
+      candidates = (
+          default,
+          os.path.join(repo_dir, "high_noise_model"),
+          os.path.join(repo_dir, "low_noise_model"),
+          repo_dir,
+      )
+    elif component == "transformer_2":
+      candidates = (default, os.path.join(repo_dir, "low_noise_model"))
+    else:
+      return default
+    return next((path for path in candidates if cls._has_expert(path)), default)
+
+  @staticmethod
+  def prepare_hf_config(component: str, raw_config: dict, reader) -> dict:
+    """Infer missing dimensions and validate camera/action conditioning against the actual expert weights."""
+    if component not in ("transformer", "transformer_2"):
+      return raw_config
+    raw_config = dict(raw_config)
+    if "patch_embedding_wancamctrl.weight" not in reader.key_to_file:
+      raise KeyError("Missing required LingBot camera stem weight 'patch_embedding_wancamctrl.weight'.")
+    ps = [int(p) for p in raw_config.get("patch_size", [1, 2, 2])]
+    ps_prod = math.prod(ps)
+    ctrl_in = reader.peek_shape("patch_embedding_wancamctrl.weight")[1]
+    if ctrl_in == 6 * 64 * ps_prod:
+      stem_ctrl = "cam"
+    elif ctrl_in == 7 * 64 * ps_prod:
+      stem_ctrl = "act"
+    else:
+      raise ValueError(
+          f"Unsupported patch_embedding_wancamctrl.weight in_features={ctrl_in} "
+          f"for patch_size={ps}; expected {6 * 64 * ps_prod} ('cam') "
+          f"or {7 * 64 * ps_prod} ('act')."
+      )
+    if not raw_config.get("control_type"):
+      raw_config["control_type"] = stem_ctrl
+    elif raw_config["control_type"] != stem_ctrl:
+      raise ValueError(
+          f"Configured control_type={raw_config['control_type']!r} conflicts with "
+          f"patch_embedding_wancamctrl.weight in_features={ctrl_in} ({stem_ctrl!r})."
+      )
+    if "text_dim" not in raw_config and "text_embedding.0.weight" in reader.key_to_file:
+      raw_config["text_dim"] = reader.peek_shape("text_embedding.0.weight")[1]
+    return raw_config
 
   @staticmethod
   def param_mapping(component, hf_config, scan_layers=False):
@@ -7673,9 +7754,14 @@ VLLM_HOOK_FNS = {
 
 
 # Diffusers models (multi-component checkpoints), keyed by `model_name`; used by to_maxtext_diffusers.py.
+# Mappings can extend standard downloads (EXTRA_DOWNLOAD_PATTERNS), override model index discovery
+# (discover_components), resolve nonstandard folders (resolve_component_dir), or infer architecture
+# metadata from weights before constructor filtering (prepare_hf_config).
 DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2-s2v": WAN2_2_S2V_HF_TO_MAXTEXT,
     "lingbot-va": LINGBOT_VA_HF_TO_MAXTEXT,
+    "lingbot-world-fast": LINGBOT_HF_TO_MAXTEXT,
+    "lingbot-world-base-cam": LINGBOT_HF_TO_MAXTEXT,
 }

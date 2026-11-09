@@ -248,6 +248,8 @@ class LingBotPipeline(DiffusionPipeline):
   """
 
   _transformer_keys = ["transformer", "transformer_2"]
+  # The causal rollout uses per-step jax.jit rather than aot_cache wrappers.
+  supports_aot_warmup = False
 
   def __init__(
       self,
@@ -620,6 +622,28 @@ class LingBotPipeline(DiffusionPipeline):
       )
     wasd_cond = wasd_arr if ctrl_mode == "act" else None
     return poses_arr, intr_arr, wasd_cond, from_action_dir
+
+  def run_from_config(self, config, scheduler_config, prompt, negative_prompt, *, num_inference_steps: int):
+    """Run the distilled schedule and convert signed RGB to [0, 1] only for video export."""
+    del negative_prompt  # The distilled model does not use classifier-free guidance.
+    if config.model_name == "lingbot-world-base-cam":
+      raise ValueError(
+          "model_name='lingbot-world-base-cam' requires bidirectional 40-step UniPC+CFG WanI2V "
+          "inference, whereas LingBotPipeline implements causal distilled WanI2VFast ('lingbot-world-fast')."
+      )
+    timesteps = scheduler_config.timesteps_index
+    if num_inference_steps > 0:
+      timesteps = timesteps[:num_inference_steps]
+    videos = self(
+        prompt=prompt,
+        image=config.image_path,
+        height=config.height if config.height > 0 else None,
+        width=config.width if config.width > 0 else None,
+        num_frames=config.num_frames,
+        shift=scheduler_config.flow_shift,
+        timesteps_index=timesteps,
+    )
+    return np.clip((np.asarray(videos, dtype=np.float32) + 1.0) * 0.5, 0.0, 1.0)
 
   def __call__(
       self,
