@@ -1532,6 +1532,58 @@ assert train._TF_AVAILABLE is False
     )
     self.assertFalse(cfg_dense.float32_gate_logits)
 
+  def test_weight_sparsity_experts_only_layers_valid(self):
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_mlp_dim=32,
+        base_moe_mlp_dim=32,
+        base_num_decoder_layers=4,
+        scan_layers=False,
+        use_qwix_quantization=True,
+        weight_sparsity_n=1,
+        weight_sparsity_m=4,
+        weight_sparsity_layers="0-1",
+        weight_sparsity_experts_only_layers="2-3",
+    )
+    with self.subTest(name="whole_layers"):
+      self.assertEqual(cfg.weight_sparsity_layers, "0-1")
+    with self.subTest(name="experts_only_layers"):
+      self.assertEqual(cfg.weight_sparsity_experts_only_layers, "2-3")
+
+  def test_weight_sparsity_experts_only_layers_overlap_rejected(self):
+    with self.assertRaisesRegex(ValueError, "must be disjoint"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          num_experts=4,
+          num_experts_per_tok=2,
+          base_mlp_dim=32,
+          base_moe_mlp_dim=32,
+          base_num_decoder_layers=4,
+          scan_layers=False,
+          use_qwix_quantization=True,
+          weight_sparsity_n=1,
+          weight_sparsity_m=4,
+          weight_sparsity_layers="0-2",
+          weight_sparsity_experts_only_layers="2-3",
+      )
+
+  def test_weight_sparsity_experts_only_layers_dense_model_rejected(self):
+    with self.assertRaisesRegex(ValueError, "num_experts > 1"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          base_num_decoder_layers=4,
+          scan_layers=False,
+          use_qwix_quantization=True,
+          weight_sparsity_n=1,
+          weight_sparsity_m=4,
+          weight_sparsity_experts_only_layers="0-1",
+      )
+
   def test_resolve_model_config_path_priority_and_fallback(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       pkg_dir = os.path.join(tmpdir, "pkg_configs")

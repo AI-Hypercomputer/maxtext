@@ -1365,6 +1365,11 @@ def _build_pretrained_restore_type_handler_registry(
   return ocp.type_handlers.create_type_handler_registry(*handlers)
 
 
+def _has_pytree_metadata(load_parameters_path: epath.PathLike) -> bool:
+  """Returns True if the checkpoint at `load_parameters_path` has a PyTree `_METADATA` file."""
+  return (epath.Path(load_parameters_path) / "_METADATA").exists()
+
+
 def _create_pretrained_restore_checkpointer(
     config: Any,
     *,
@@ -1766,14 +1771,26 @@ def from_pretrained(
         )
         restore_args = {"base": restore_args} if has_base_key else restore_args
 
+      load_dir = epath.Path(config.load_parameters_path)
+      has_pytree_metadata = _has_pytree_metadata(load_dir)
       _free_device_memory(sharded_state)
 
-      restored = ckptr.restore(
-          epath.Path(config.load_parameters_path),
-          item=item_to_restore,
-          transforms={},
-          restore_args=restore_args,
-      )
+      if has_pytree_metadata:
+        restored = ckptr.restore(
+            load_dir,
+            args=ocp.args.PyTreeRestore(
+                item=item_to_restore,
+                restore_args=restore_args,
+                partial_restore=True,
+            ),
+        )
+      else:
+        restored = ckptr.restore(
+            load_dir,
+            item=item_to_restore,
+            transforms={},
+            restore_args=restore_args,
+        )
 
       if is_nnx_checkpoint:
         restored_root = restored["base"] if has_base_key else restored

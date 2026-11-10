@@ -40,8 +40,10 @@ _QWIX_MASK_SUPPORTS_AXIS = "axis" in inspect.signature(sparsity.get_sparsity_mas
 _HF_DECODER_LAYER_RE = re.compile(
     r"^(?:(?:thinker\.)?model\.(?:language_model\.)?|language_model\.model\.)?layers\.(\d+)\."
 )
-# MoE router and shared-expert gate projections, which are never sparsified.
-_HF_ROUTER_RE = re.compile(r"(\.router\.|\.(?:shared_expert_)?gate\.weight$)")
+# MoE router, shared-expert gate, and Per-Layer Embedding (PLE) projections, which are never sparsified.
+_HF_NON_SPARSIFIABLE_RE = re.compile(
+    r"(\.router\.|\.(?:shared_expert_)?gate\.weight$|\.per_layer_input_gate\.|\.per_layer_projection\.)"
+)
 # Non-matmul / non-Qwix-intercepted 2D/3D decoder tensors (KDA/SSM depthwise conv1d kernels,
 # quantization scales, DeepSeek-V4/V4.1 routing/compressor/engram/mHC/grouped-einsum weights,
 # Hy4 mHC weights, and Qwen3.8-Flash-Next PLE n-gram embeddings).
@@ -65,9 +67,13 @@ class NMSparsityRule:
 
 
 class _SparsityConfig(Protocol):
-  """Minimal config protocol read by `get_sparse_layer_indices` (avoids circular config import)."""
+  """Minimal config protocol read by sparsity layer helpers (avoids circular config import)."""
 
   weight_sparsity_layers: str
+  weight_sparsity_mlp_layers: str
+  weight_sparsity_attn_layers: str
+  weight_sparsity_experts_only: bool
+  weight_sparsity_experts_only_layers: str
   scan_layers: bool
   num_decoder_layers: int
 
@@ -132,41 +138,130 @@ def get_sparse_layer_indices(config: _SparsityConfig) -> list[int] | None:
   return parse_layer_spec(spec, config.num_decoder_layers)
 
 
+def get_sparse_experts_only_layer_indices(config: _SparsityConfig) -> list[int]:
+  """Returns the decoder layer indices selected by `config.weight_sparsity_experts_only_layers`.
+
+  Args:
+    config: A MaxText config.
+
+  Returns:
+    The sorted layer indices, or an empty list if
+    `weight_sparsity_experts_only_layers` is unset.
+
+  Raises:
+    ValueError: If `weight_sparsity_experts_only_layers` is set together with
+      `scan_layers=True`.
+  """
+  spec = (config.weight_sparsity_experts_only_layers or "").strip()
+  if not spec:
+    return []
+  if config.scan_layers:
+    raise ValueError("weight_sparsity_experts_only_layers requires scan_layers=False.")
+  return parse_layer_spec(spec, config.num_decoder_layers)
+
+
+def has_submodule_sparse_layers(config: _SparsityConfig) -> bool:
+  """Returns whether per-submodule layer specs (`weight_sparsity_mlp_layers` / `weight_sparsity_attn_layers`) are set."""
+  mlp_spec = (config.weight_sparsity_mlp_layers or "").strip()
+  attn_spec = (config.weight_sparsity_attn_layers or "").strip()
+  return bool(mlp_spec or attn_spec)
+
+
+def get_sparse_submodule_layer_indices(config: _SparsityConfig) -> tuple[list[int] | None, list[int] | None]:
+  """Returns `(mlp_layer_indices, attn_layer_indices)` for N:M weight sparsity.
+
+  When either `weight_sparsity_mlp_layers` or `weight_sparsity_attn_layers` is
+  set, returns explicit layer index lists (an empty spec means `[]`, i.e. 0
+  layers for that submodule). Otherwise falls back to
+  `get_sparse_layer_indices(config)` (`None` means all layers).
+  """
+  if not has_submodule_sparse_layers(config):
+    whole = get_sparse_layer_indices(config)
+    return whole, ([] if config.weight_sparsity_experts_only else whole)
+  if config.scan_layers:
+    raise ValueError("weight_sparsity_mlp_layers and weight_sparsity_attn_layers require scan_layers=False.")
+  mlp_spec = (config.weight_sparsity_mlp_layers or "").strip()
+  attn_spec = (config.weight_sparsity_attn_layers or "").strip()
+  mlp_indices = parse_layer_spec(mlp_spec, config.num_decoder_layers) if mlp_spec else []
+  attn_indices = parse_layer_spec(attn_spec, config.num_decoder_layers) if attn_spec else []
+  return mlp_indices, attn_indices
+
+
+_HF_MLP_SUBMODULE_MARKERS = (".mlp.", ".experts.", ".ffn.", ".block_sparse_moe.")
+_HF_ATTN_SUBMODULE_MARKERS = (".self_attn.", ".attention.", ".attn.", ".linear_attn.")
+
+
+def _is_sparsifiable_hf_submodule(
+    hf_path: str,
+    layer_idx: int,
+    experts_only: bool,
+    mlp_layers: set[int] | None,
+    attn_layers: set[int] | None,
+) -> bool:
+  """Returns whether `hf_path` matches explicit MLP/attention hybrid layer sets."""
+  if any(marker in hf_path for marker in _HF_MLP_SUBMODULE_MARKERS):
+    if mlp_layers is None or layer_idx not in mlp_layers:
+      return False
+    return ".experts." in hf_path if experts_only else True
+  if any(marker in hf_path for marker in _HF_ATTN_SUBMODULE_MARKERS):
+    return (not experts_only) and attn_layers is not None and layer_idx in attn_layers
+  return False
+
+
 def is_sparsifiable_hf_param(
     hf_path: str,
     target_layers: set[int] | None,
     experts_only: bool,
     *,
+    mlp_layers: set[int] | None = None,
+    attn_layers: set[int] | None = None,
+    experts_only_layers: set[int] | None = None,
     scan_layers: bool = False,
 ) -> bool:
   """Returns whether a Hugging Face decoder weight should get N:M sparsity.
 
   Mirrors the Qwix rules used in training: only decoder layer matmul weights
-  are selected (never embeddings, the LM head, vision tower weights, conv1d
-  kernels, scales, biases, non-matmul lookup/APE tables, or MoE
-  router/shared-expert gate projections), and with `experts_only` only routed
-  MoE expert weights (`.experts.`) are selected. Callers must additionally
-  restrict this to weights with `ndim >= 2`.
+  are selected (never embeddings, the LM head, Per-Layer Embedding adapters,
+  multimodal tower weights, conv1d kernels, scales, biases, non-matmul
+  lookup/APE tables, or MoE router/shared-expert gate projections), and with
+  `experts_only` (or for layers in `experts_only_layers`) only routed MoE
+  expert weights (`.experts.`) are selected. Callers must additionally restrict
+  this to weights with `ndim >= 2`.
 
   Args:
     hf_path: The Hugging Face parameter name.
-    target_layers: The selected decoder layer indices, or None for all layers.
-    experts_only: Whether only MoE expert weights are sparsified.
+    target_layers: The selected whole decoder layer indices, or None for all
+      layers (when `experts_only_layers` is unset) or no whole layers (when
+      `experts_only_layers` is non-empty).
+    experts_only: Whether only MoE expert weights are sparsified across all
+      selected layers.
+    mlp_layers: Optional explicit layer set for MLP/expert weights in hybrid masks.
+    attn_layers: Optional explicit layer set for self-attention weights in hybrid masks.
+    experts_only_layers: Optional explicit layer set where only MoE expert
+      weights are sparsified (leaving shared experts and self-attention dense).
     scan_layers: Whether layers are scanned (excludes top-level `.ple.` weights
       that sit outside `decoder/.*layers.*` during scanned training).
   """
   match = _HF_DECODER_LAYER_RE.match(hf_path)
   if match is None:
     return False
-  if target_layers is not None and int(match.group(1)) not in target_layers:
+  layer_idx = int(match.group(1))
+  if (
+      _HF_NON_SPARSIFIABLE_RE.search(hf_path)
+      or _HF_NON_LINEAR_RE.search(hf_path)
+      or hf_path.endswith((".bias", "_bias"))
+      or (scan_layers and ".ple." in hf_path)
+  ):
     return False
-  if _HF_ROUTER_RE.search(hf_path):
+  if mlp_layers is not None or attn_layers is not None:
+    return _is_sparsifiable_hf_submodule(hf_path, layer_idx, experts_only, mlp_layers, attn_layers)
+  if experts_only_layers:
+    if target_layers is not None and layer_idx in target_layers:
+      return ".experts." in hf_path if experts_only else True
+    if layer_idx in experts_only_layers:
+      return ".experts." in hf_path
     return False
-  if hf_path.endswith((".bias", "_bias")):
-    return False
-  if _HF_NON_LINEAR_RE.search(hf_path):
-    return False
-  if scan_layers and ".ple." in hf_path:
+  if target_layers is not None and layer_idx not in target_layers:
     return False
   if experts_only:
     return ".experts." in hf_path

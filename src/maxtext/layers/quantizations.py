@@ -70,7 +70,7 @@ except (NameError, AttributeError):
   pass
 from maxtext.layers import nnx_wrappers
 
-from maxtext.configs.types import JAX_MX_QUANTIZATIONS, TeCommGemmOverlapPolicy
+from maxtext.configs.types import DecoderBlockType, JAX_MX_QUANTIZATIONS, TeCommGemmOverlapPolicy
 from maxtext.common.common_types import Array, DType, Config, is_fp8_dtype, get_weight_dtype
 from maxtext.inference.kvcache import KVQuant
 from maxtext.utils import max_logging
@@ -1603,17 +1603,109 @@ def _drhs_grad_calibration_override(config: Config) -> dict:
   return {"drhs_grad_calibration_method": m} if m else {}
 
 
+_MLP_SUBMODULE_NAMES = (
+    "mlp",
+    "mlp_local",
+    "mlp_global",
+    "moe_block",
+    "MoeBlock_0",
+    "DeepSeekMoeBlock_0",
+    "Llama4MoEBlock_0",
+    "GptOssMlp",
+)
+_ATTN_SUBMODULE_NAMES = (
+    "self_attention",
+    "self_attention_local",
+    "self_attention_global",
+    "attention",
+    "GptOssAttention",
+    "kda",
+    "self_attn",
+    "linear_attn",
+)
+_MLP_SUBMODULE_SET = frozenset(_MLP_SUBMODULE_NAMES)
+_ATTN_SUBMODULE_SET = frozenset(_ATTN_SUBMODULE_NAMES)
+
+
+def _matches_submodule_selection(
+    sub_parts: set[str],
+    layer_idx: int,
+    mlp_set: set[int] | None,
+    attn_set: set[int] | None,
+) -> bool:
+  """Returns whether a decoder-layer subpath is selected by hybrid MLP/attention layer sets."""
+  if sub_parts & _MLP_SUBMODULE_SET:
+    return mlp_set is not None and layer_idx in mlp_set
+  if sub_parts & _ATTN_SUBMODULE_SET:
+    return attn_set is not None and layer_idx in attn_set
+  return False
+
+
+_SPLIT_DENSE_MOE_DECODER_BLOCKS = (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5)
+
+
+def _uses_split_dense_moe_layers(config: Config) -> bool:
+  """Returns whether unscanned decoder layers are split across `dense_layers_<i>` and `moe_layers_<j>`."""
+  return (
+      not bool(getattr(config, "use_m3_model", False))
+      and getattr(config, "decoder_block", None) in _SPLIT_DENSE_MOE_DECODER_BLOCKS
+  )
+
+
+def _decoder_layer_indices_module_path(
+    config: Config,
+    layer_indices: Sequence[int],
+    suffix: str = "/.*",
+) -> str:
+  """Returns the Qwix module path regex matching the given global decoder layer indices.
+
+  Maps global indices onto `dense_layers_{i}` and
+  `moe_layers_{i - first_num_dense_layers}` for unscanned legacy DeepSeek/GLM-5
+  decoders, and onto `layers_{i}`, `layers/{i}`, or `layers/layers/{i}` (used by
+  `m3` `nnx.Sequential` stacks) for all other decoder blocks.
+  """
+  if _uses_split_dense_moe_layers(config):
+    first_dense = int(getattr(config, "first_num_dense_layers", 0))
+    dense_indices = [i for i in layer_indices if i < first_dense]
+    moe_indices = [i - first_dense for i in layer_indices if i >= first_dense]
+    branches = []
+    if dense_indices:
+      branches.append(f"dense_layers_({'|'.join(str(i) for i in dense_indices)})")
+    if moe_indices:
+      branches.append(f"moe_layers_({'|'.join(str(i) for i in moe_indices)})")
+    layer_pattern = branches[0] if len(branches) == 1 else f"({'|'.join(branches)})"
+    return f"decoder/{layer_pattern}{suffix}"
+  return f"decoder/layers(?:_|/(?:layers/)?)({'|'.join(str(i) for i in layer_indices)}){suffix}"
+
+
+def _extract_decoder_layer_index(module_path: str, config: Config) -> tuple[int, int] | None:
+  """Returns `(global_layer_idx, subpath_start)` for a decoder layer module path, or None."""
+  if _uses_split_dense_moe_layers(config):
+    match = re.search(r"(^|/)decoder/(dense_layers|moe_layers)_(\d+)(/|$)", module_path)
+    if match is None:
+      return None
+    offset = 0 if match.group(2) == "dense_layers" else int(getattr(config, "first_num_dense_layers", 0))
+    return offset + int(match.group(3)), match.end()
+  match = re.search(r"(^|/)decoder/layers(?:_|/(?:layers/)?)(\d+)(/|$)", module_path)
+  if match is None:
+    return None
+  return int(match.group(2)), match.end()
+
+
 def _decoder_layers_module_path(config: Config) -> str:
   """Returns the Qwix module path regex for the decoder layers selected by `weight_sparsity_layers`.
 
-  Covers both legacy unscanned layers (`decoder/layers_<i>/...`) and m3
-  unscanned layers (`decoder/layers/<i>/...`). When `weight_sparsity_layers` is
-  empty, matches decoder layer stacks while excluding top-level `decoder/ple/...`.
+  Covers legacy unscanned layers (`decoder/layers_<i>/...`), m3 unscanned
+  layers (`decoder/layers/<i>/...` and `nnx.Sequential`
+  `decoder/layers/layers/<i>/...`), and unscanned legacy DeepSeek/GLM-5 layers
+  (`decoder/dense_layers_<i>/...` and `decoder/moe_layers_<j>/...`). When
+  `weight_sparsity_layers` is empty, matches decoder layer stacks while
+  excluding top-level `decoder/ple/...`.
   """
   sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
   if sparse_indices is None:
     return "decoder/.*layers.*"
-  return f"decoder/layers[_/]({'|'.join(str(i) for i in sparse_indices)})/.*"
+  return _decoder_layer_indices_module_path(config, sparse_indices)
 
 
 def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
@@ -1623,8 +1715,8 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
   axis on every forward pass (see `WeightSparsityRule.rhs_sparsity_rule`); the
   step schedule fields (`weight_sparsity_start_step` and
   `weight_sparsity_update_step`) only apply to the fp8_full SparsityModule path.
-  MoE expert kernels ("gmm") are masked in `moe.py`. The router is never
-  sparsified.
+  MoE expert kernels ("gmm") are masked in `moe.py`. The router and Per-Layer
+  Embedding (PLE) projections are never sparsified.
   """
   sparsity_rule = sparsity_utils.NMSparsityRule(
       n=config.weight_sparsity_n,
@@ -1634,8 +1726,70 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
   # `moe.py`; `einsum` is intentionally omitted here so activation-only einsums in
   # attention/MoE are not intercepted under `jax.disable_jit()`.
   op_names = ("gmm",) if config.weight_sparsity_experts_only else ("dot_general", "gmm")
-  return [
-      WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule())),
+  rules = [WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule()))]
+  if config.hidden_size_per_layer_input > 0:
+    rules.append(
+        WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+            module_path=r"decoder/.*per_layer_(input_gate|projection).*",
+            weight_qtype=None,
+            act_qtype=None,
+            bwd_qtype=None,
+            rhs_sparsity_rule=None,
+        )
+    )
+  if sparsity_utils.has_submodule_sparse_layers(config):
+    mlp_indices, attn_indices = sparsity_utils.get_sparse_submodule_layer_indices(config)
+    if mlp_indices:
+      mlp_pattern = "|".join(_MLP_SUBMODULE_NAMES)
+      rules.append(
+          WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+              module_path=_decoder_layer_indices_module_path(config, mlp_indices, suffix=f"/({mlp_pattern})(/.*)?"),
+              weight_qtype=None,
+              act_qtype=None,
+              bwd_qtype=None,
+              rhs_sparsity_rule=sparsity_rule,
+              op_names=op_names,
+          )
+      )
+    if attn_indices and not config.weight_sparsity_experts_only:
+      attn_pattern = "|".join(_ATTN_SUBMODULE_NAMES)
+      rules.append(
+          WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+              module_path=_decoder_layer_indices_module_path(config, attn_indices, suffix=f"/({attn_pattern})/.*"),
+              weight_qtype=None,
+              act_qtype=None,
+              bwd_qtype=None,
+              rhs_sparsity_rule=sparsity_rule,
+              op_names=("dot_general",),
+          )
+      )
+    return rules
+  experts_only_indices = sparsity_utils.get_sparse_experts_only_layer_indices(config)
+  if experts_only_indices:
+    whole_indices = sparsity_utils.get_sparse_layer_indices(config) or []
+    if whole_indices:
+      rules.append(
+          WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+              module_path=_decoder_layer_indices_module_path(config, whole_indices),
+              weight_qtype=None,
+              act_qtype=None,
+              bwd_qtype=None,
+              rhs_sparsity_rule=sparsity_rule,
+              op_names=("dot_general", "gmm"),
+          )
+      )
+    rules.append(
+        WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+            module_path=_decoder_layer_indices_module_path(config, experts_only_indices),
+            weight_qtype=None,
+            act_qtype=None,
+            bwd_qtype=None,
+            rhs_sparsity_rule=sparsity_rule,
+            op_names=("gmm",),
+        )
+    )
+    return rules
+  rules.append(
       WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
           module_path=_decoder_layers_module_path(config),
           weight_qtype=None,
@@ -1643,8 +1797,9 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
           bwd_qtype=None,
           rhs_sparsity_rule=sparsity_rule,
           op_names=op_names,
-      ),
-  ]
+      )
+  )
+  return rules
 
 
 @functools.lru_cache(maxsize=64)
@@ -1666,10 +1821,12 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
   Applies the same masks as weight-only sparsity training
   (`_get_weight_only_sparsity_rules`): dense kernels of the selected decoder
   layers are masked along their innermost contracting axis, 3D MoE expert
-  kernels ([E, in, out]) along axis 1, and routers/shared-expert gates are
-  skipped. Starting from pruned weights keeps the masks stable early in
-  training. Only call this for the model being trained (e.g. the distillation
-  student), never for a frozen teacher.
+  kernels ([E, in, out]) along axis 1, and routers/shared-expert gates and PLE
+  adapters are skipped. For layers in `weight_sparsity_experts_only_layers`,
+  only MoE routed expert kernels are masked while `shared_experts` and
+  `self_attention` stay dense. Starting from pruned weights keeps the masks
+  stable early in training. Only call this for the model being trained (e.g.
+  the distillation student), never for a frozen teacher.
 
   Args:
     model: The model whose weights are sparsified in place.
@@ -1685,7 +1842,19 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
         "Skipping initial weight sparsification for scanned layers; weights are still masked in every forward pass."
     )
     return 0
-  sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+  use_submodule = sparsity_utils.has_submodule_sparse_layers(config)
+  if use_submodule:
+    mlp_indices, attn_indices = sparsity_utils.get_sparse_submodule_layer_indices(config)
+    mlp_set = set(mlp_indices) if mlp_indices is not None else None
+    attn_set = set(attn_indices) if attn_indices is not None else None
+    sparse_indices = None
+  else:
+    sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+    mlp_set = attn_set = None
+  eo_indices = sparsity_utils.get_sparse_experts_only_layer_indices(config)
+  eo_set = set(eo_indices) if eo_indices else set()
+  whole_set = set() if sparse_indices is None else set(sparse_indices)
+  active_eo_layers = whole_set | eo_set
   rule = sparsity_utils.NMSparsityRule(n=config.weight_sparsity_n, m=config.weight_sparsity_m)
   router_re = re.compile(_ROUTER_PROJ_MODULE_PATH)
 
@@ -1698,12 +1867,28 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
 
   count = 0
   for path, module in nnx.iter_graph(model):
-    module_path = "/".join(str(p) for p in path)
-    match = re.search(r"(^|/)decoder/layers[_/](\d+)(/|$)", module_path)
-    if match is None or (sparse_indices is not None and int(match.group(2)) not in sparse_indices):
+    path_parts = [str(p) for p in path]
+    module_path = "/".join(path_parts)
+    extracted = _extract_decoder_layer_index(module_path, config)
+    if extracted is None:
       continue
+    layer_idx, subpath_start = extracted
     if router_re.search(module_path):
       continue
+    if "per_layer_input_gate" in path_parts or "per_layer_projection" in path_parts:
+      continue
+    if use_submodule:
+      sub_parts = set(module_path[subpath_start:].split("/"))
+      if not _matches_submodule_selection(sub_parts, layer_idx, mlp_set, attn_set):
+        continue
+    elif eo_set:
+      if layer_idx not in active_eo_layers:
+        continue
+    elif sparse_indices is not None and layer_idx not in sparse_indices:
+      continue
+    layer_is_eo = config.weight_sparsity_experts_only or (
+        layer_idx in eo_set and (sparse_indices is None or layer_idx not in whole_set)
+    )
     expert_params = [getattr(module, name, None) for name in ("wi_0", "wi_1", "wo")]
     prefused_expert_params = [getattr(module, name, None) for name in ("wi", "wo")]
     if all(isinstance(p, nnx.Param) for p in expert_params):
@@ -1722,7 +1907,7 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
           )
         _sparsify_param(param, axis=1)
         count += 1
-    elif not config.weight_sparsity_experts_only and isinstance(getattr(module, "kernel", None), nnx.Param):
+    elif not layer_is_eo and isinstance(getattr(module, "kernel", None), nnx.Param):
       contracting_axes = getattr(module, "axis", None)
       if contracting_axes is None:
         if not isinstance(module, nnx.Linear):
