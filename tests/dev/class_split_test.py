@@ -624,67 +624,6 @@ class TestRealB:
     self.assertIn("sample_test.py::TestRealB::test_kwarg_active", second_xg)
     self.assertIn("sample_test.py::TestRealB::test_string_skipif", second_xg)
 
-  def test_longest_first_order_puts_heaviest_groups_first_while_keeping_intra_group_order(self):
-    """`--class-order=longest_first` dispatches heaviest groups first without reordering within a group."""
-    sample = """\
-import pytest
-
-class TestEarlyFast:
-  def test_a(self): pass
-
-@pytest.mark.xdist_group(name="mid_group")
-class TestMidGroup:
-  def test_first(self): pass
-  def test_second(self): pass
-
-class TestLateHeavy:
-  def test_heavy(self): pass
-"""
-    durations = {
-        "sample_test.py::TestEarlyFast::test_a": 1.0,
-        "sample_test.py::TestMidGroup::test_first": 10.0,
-        "sample_test.py::TestMidGroup::test_second": 20.0,
-        "sample_test.py::TestLateHeavy::test_heavy": 100.0,
-    }
-    with tempfile.TemporaryDirectory() as tmpdir:
-      workdir = pathlib.Path(tmpdir).resolve()
-      (workdir / "sample_test.py").write_text(sample, encoding="utf-8")
-      (workdir / ".test_durations").write_text(json.dumps(durations), encoding="utf-8")
-      collection_order = self._collect(
-          workdir,
-          "--class-splits=1",
-          "--class-group=1",
-          "--class-split-by=xdist_group",
-          "--class-order=collection",
-      )
-      longest_first = self._collect(
-          workdir,
-          "--class-splits=1",
-          "--class-group=1",
-          "--class-split-by=xdist_group",
-          "--class-order=longest_first",
-      )
-
-    self.assertEqual(
-        collection_order,
-        [
-            "sample_test.py::TestEarlyFast::test_a",
-            "sample_test.py::TestMidGroup::test_first",
-            "sample_test.py::TestMidGroup::test_second",
-            "sample_test.py::TestLateHeavy::test_heavy",
-        ],
-    )
-    # TestLateHeavy (100s) first, then TestMidGroup (30s, keeping test_first before test_second), then TestEarlyFast (1s).
-    self.assertEqual(
-        longest_first,
-        [
-            "sample_test.py::TestLateHeavy::test_heavy",
-            "sample_test.py::TestMidGroup::test_first",
-            "sample_test.py::TestMidGroup::test_second",
-            "sample_test.py::TestEarlyFast::test_a",
-        ],
-    )
-
 
 if __name__ == "__main__":
   unittest.main()

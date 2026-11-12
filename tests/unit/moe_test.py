@@ -1044,6 +1044,7 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
           moe_pin_sparse_core_all_gathers=False,
           moe_pin_sparse_core_ep_all_gathers=False,
           moe_flat_fsdp_weights=False,
+          moe_wi_gather_transposed=False,
           moe_dropless_fallback=None,
           load_balance_loss_weight=0.0,
       ),
@@ -1127,6 +1128,7 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
           moe_pin_sparse_core_all_gathers=False,
           moe_pin_sparse_core_ep_all_gathers=False,
           moe_flat_fsdp_weights=False,
+          moe_wi_gather_transposed=False,
           moe_dropless_fallback=None,
           load_balance_loss_weight=0.0,
       ),
@@ -4281,6 +4283,95 @@ def _assert_te_bf16_close(name, actual, expected, relative_norm_threshold=5e-2):
   assert rel_norm < relative_norm_threshold, (
       f"{name}: relative L2 {rel_norm:.4g} >= {relative_norm_threshold} " f"(max_abs_diff={float(max_diff):.4g})"
   )
+
+
+class GmmWithTransposedRhsTest(parameterized.TestCase):
+  """moe.gmm_with_transposed_rhs on a [groups, n, k] weight matches the grouped matmul on the [groups, k, n] one."""
+
+  def _check(self, gmm_fn, gmm_fn_t, staged):
+    """Compares output, dlhs and drhs of gmm_fn(x, w) and gmm_with_transposed_rhs(gmm_fn_t, x, w^T)."""
+    groups, m, k, n = 4, 512, 256, 384
+    keys = jax.random.split(jax.random.key(0), 3)
+    x = jax.random.normal(keys[0], (m, k), jnp.float32)
+    w = jax.random.normal(keys[1], (groups, k, n), jnp.float32) / 16
+    dout = jax.random.normal(keys[2], (m, n), jnp.float32)
+    group_sizes = jnp.array([128, 0, 256, 128], jnp.int32)
+
+    def run(f):
+      # Group sizes are traced and the matmul sits under remat, as in the scanned MoE layer.
+      def vjp(x, w, gs, dout):
+        """Output and both input gradients."""
+        out, pull = jax.vjp(jax.checkpoint(lambda x, w: f(x, w, gs + 0)), x, w)
+        return (out, *pull(dout))
+
+      return (jax.jit(vjp) if staged else vjp)(x, w, group_sizes, dout)
+
+    def transposed(x, w, gs):
+      return moe.gmm_with_transposed_rhs(gmm_fn_t, x, w.swapaxes(1, 2), gs)
+
+    ref = run(gmm_fn)
+    new = run(transposed)
+    for name, a, b in zip(("out", "dlhs", "drhs"), ref, new):
+      self.assertEqual(a.shape, b.shape, name)
+      np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-4, err_msg=name)
+
+  @parameterized.parameters(False, True)
+  def test_ragged_dot(self, staged):
+    """Values and gradients match with jax.lax.ragged_dot as the grouped matmul."""
+
+    def f(x, w, gs):
+      return jax.lax.ragged_dot(x, w, gs, precision=jax.lax.Precision.HIGHEST)
+
+    self._check(f, f, staged)
+
+  @parameterized.parameters(False, True)
+  def test_megablox_gmm_with_swapped_tiles(self, staged):
+    """Same tile swap as RoutedMoE.gmm with rhs_transposed: fwd and dlhs tiles trade places, drhs swaps k and n."""
+    tiling = (128, 256, 128, 128, 128, 256, 128, 256, 128)
+    tiling_t = tiling[3:6] + tiling[:3] + (tiling[6], tiling[8], tiling[7])
+    kw = {"preferred_element_type": jnp.float32, "interpret": True, "use_dlhs_transpose_rhs": True, "group_offset": 0}
+    self._check(
+        functools.partial(mblx_ops.gmm, tiling=tiling, **kw),
+        functools.partial(mblx_ops.gmm, tiling=tiling_t, **kw),
+        staged,
+    )
+
+
+class WiGatherTransposedConfigTest(parameterized.TestCase):
+  """Config validation of moe_wi_gather_transposed."""
+
+  _CONFIG = {
+      "run_name": "wi_gather_transposed_config_test",
+      "num_experts": 8,
+      "base_mlp_dim": 64,
+      "base_moe_mlp_dim": 64,
+      "use_tokamax_gmm": True,
+      "use_gmm_v2": True,
+  }
+
+  def test_accepts(self):
+    self.assertTrue(maxtext_types.MaxTextConfig(**self._CONFIG, moe_wi_gather_transposed=True).moe_wi_gather_transposed)
+
+  @parameterized.named_parameters(
+      ("no_gmm_v2", {"use_gmm_v2": False}),
+      ("dense_matmul", {"sparse_matmul": False}),
+  )
+  def test_requires_tokamax_gmm_v2(self, overrides):
+    with self.assertRaisesRegex(ValueError, re.escape("moe_wi_gather_transposed=True requires sparse_matmul=True")):
+      maxtext_types.MaxTextConfig(**{**self._CONFIG, **overrides}, moe_wi_gather_transposed=True)
+
+  @parameterized.named_parameters(
+      ("prefuse", {"prefuse_moe_weights": True}, "prefuse_moe_weights"),
+      (
+          "emb_chunks",
+          {"num_moe_emb_chunks": 2, "ici_expert_parallelism": 2, "use_ring_of_experts": True},
+          "num_moe_emb_chunks > 0",
+      ),
+      ("accumulate_wi_dlhs", {"moe_accumulate_wi_dlhs": True}, "moe_accumulate_wi_dlhs"),
+  )
+  def test_rejects_unsupported(self, overrides, name):
+    with self.assertRaisesRegex(ValueError, re.escape("moe_wi_gather_transposed=True does not support: " + name)):
+      maxtext_types.MaxTextConfig(**{**self._CONFIG, **overrides}, moe_wi_gather_transposed=True)
 
 
 @pytest.mark.gpu_only

@@ -334,59 +334,8 @@ def _touched_tests_in_diff(diff_text):
   return touched
 
 
-# Environment variable pointing to a JSON file precomputed by CI (`--write-json`) so test shards can
-# use shallow checkouts without running `git fetch`/`git diff` per shard or per xdist worker.
-CHANGED_TESTS_FILE_ENV = "MAXTEXT_CHANGED_TESTS_FILE"
-
-
-def _load_precomputed_touched(path=None):
-  """Loads precomputed `{(path, name): frozenset(markers)}` from JSON, or returns None if unavailable."""
-  file_path = path if path is not None else os.environ.get(CHANGED_TESTS_FILE_ENV)
-  if not file_path:
-    return None
-  try:
-    with open(file_path, "r", encoding="utf-8") as handle:
-      payload = json.load(handle)
-  except (OSError, ValueError):
-    return None
-  entries = payload.get("tests") if isinstance(payload, dict) else None
-  if not isinstance(entries, list):
-    return None
-  touched = {}
-  for entry in entries:
-    if not isinstance(entry, dict):
-      return None
-    test_path = entry.get("path")
-    test_name = entry.get("name")
-    markers = entry.get("markers", [])
-    if not isinstance(test_path, str) or not isinstance(test_name, str) or not isinstance(markers, list):
-      return None
-    if not all(isinstance(m, str) for m in markers):
-      return None
-    touched[(test_path, test_name)] = frozenset(markers)
-  return touched
-
-
-def write_touched_tests_json(path, touched):
-  """Writes `{(path, name): markers}` as deterministic JSON readable via `MAXTEXT_CHANGED_TESTS_FILE`."""
-  payload = {
-      "tests": [
-          {"path": test_path, "name": test_name, "markers": sorted(markers)}
-          for (test_path, test_name), markers in sorted(touched.items())
-      ]
-  }
-  parent = os.path.dirname(path)
-  if parent:
-    os.makedirs(parent, exist_ok=True)
-  with open(path, "w", encoding="utf-8") as handle:
-    json.dump(payload, handle, indent=2)
-
-
 def get_changed_tests(base_ref=None):
   """Return ``(file_path, test_name)`` for every test the PR added or modified.
-
-  Reads precomputed results from ``MAXTEXT_CHANGED_TESTS_FILE`` when set and valid (avoiding per-shard
-  ``git fetch`` / ``git diff`` on shallow CI checkouts), falling back to a local git diff otherwise.
 
   Args:
     base_ref: Base git ref to diff against. Defaults to the ``GITHUB_BASE_REF``
@@ -396,9 +345,6 @@ def get_changed_tests(base_ref=None):
     A set of ``(file_path, test_name)`` tuples, or an empty set when not in a git work
     tree or when the diff cannot be computed.
   """
-  precomputed = _load_precomputed_touched() if base_ref is None else None
-  if precomputed is not None:
-    return set(precomputed)
   diff_text = _diff_against_base(base_ref or os.environ.get("GITHUB_BASE_REF") or "main")
   return set() if diff_text is None else set(_touched_tests_in_diff(diff_text))
 
@@ -430,10 +376,6 @@ def main(argv=None):
   """Command-line entry point; see the module docstring."""
   parser = argparse.ArgumentParser(description="List the tests that a branch added or modified relative to a base ref.")
   parser.add_argument("--base", help="Base ref to diff against (default: $GITHUB_BASE_REF, then main).")
-  parser.add_argument(
-      "--write-json",
-      help="Write detected changed tests and their markers to this JSON path (readable via MAXTEXT_CHANGED_TESTS_FILE).",
-  )
   scope = parser.add_mutually_exclusive_group()
   scope.add_argument("--flavor", choices=TPU7X_FLAVORS, help="Only list the tests that this TPU7X flavor runs.")
   scope.add_argument(
@@ -442,17 +384,12 @@ def main(argv=None):
       help="Print a JSON array of the TPU7X flavors that run a listed test, and those tests on stderr.",
   )
   args = parser.parse_args(argv)
-  # When computing a fresh JSON file or given an explicit --base ref, diff git rather than reading the env var.
-  touched = None if (args.write_json or args.base) else _load_precomputed_touched()
-  if touched is None:
-    base = args.base or os.environ.get("GITHUB_BASE_REF") or "main"
-    diff_text = _diff_against_base(base)
-    if diff_text is None:
-      print(f"newly_added_detection: cannot diff against origin/{base} or {base}", file=sys.stderr)
-      return 2
-    touched = _touched_tests_in_diff(diff_text)
-  if args.write_json:
-    write_touched_tests_json(args.write_json, touched)
+  base = args.base or os.environ.get("GITHUB_BASE_REF") or "main"
+  diff_text = _diff_against_base(base)
+  if diff_text is None:
+    print(f"newly_added_detection: cannot diff against origin/{base} or {base}", file=sys.stderr)
+    return 2
+  touched = _touched_tests_in_diff(diff_text)
   ini = _read_pytest_ini()
   if args.eligible_flavors:
     eligible = []

@@ -104,6 +104,29 @@ def _reduced_axes(w) -> frozenset:
   return frozenset(spec.reduced) if spec is not None else frozenset()
 
 
+def gmm_with_transposed_rhs(gmm_fn, lhs, rhs_t, *args):
+  """Grouped `lhs @ rhs_t^T` for rhs_t [groups, n, k], built from the differentiable grouped matmul `gmm_fn`.
+
+  With y = gmm_fn(dout, rhs_t, *args), the forward is y's input gradient, the input gradient is gmm_fn itself, and
+  the weight gradient is y's weight gradient, already [groups, n, k]. A weight kept in that layout is never
+  transposed. Non-differentiable `args` (e.g. group sizes) are operands rather than closed over, so they may be
+  traced values.
+  """
+
+  def fwd(lhs, rhs_t, *args):
+    shape_only = jnp.zeros((lhs.shape[0], rhs_t.shape[1]), lhs.dtype)  # gmm_fn's primal output is unused.
+    return jax.vjp(lambda y: gmm_fn(y, rhs_t, *args), shape_only)[1](lhs)[0], (lhs, rhs_t, args)
+
+  def bwd(res, dout):
+    lhs, rhs_t, args = res
+    dlhs, gmm_vjp = jax.vjp(lambda d, w: gmm_fn(d, w, *args), dout, rhs_t)
+    return (dlhs, gmm_vjp(lhs)[1]) + (None,) * len(args)
+
+  f = jax.custom_vjp(lambda *operands: fwd(*operands)[0])
+  f.defvjp(fwd, bwd)
+  return f(lhs, rhs_t, *args)
+
+
 def _get_te_moe_checkpoint_kwargs(moe_fn) -> dict[str, str]:
   """Return supported TE MoE output remat names."""
   parameters = inspect.signature(moe_fn).parameters
@@ -4009,6 +4032,7 @@ class RoutedMoE(nnx.Module):
         tc_unsort_cfg=None,
         bias=None,
         rhs_amax=None,
+        rhs_transposed=False,
     ):
       def extract_vma(tensor):
         # Extract underlying array from QArray to inspect sharding annotation string.
@@ -4130,13 +4154,10 @@ class RoutedMoE(nnx.Module):
             flat_fsdp_shard = gathered_shape
           else:
             kernel = kernel.reshape(gathered_shape)
-        output = mblx.gmm(
-            lhs=inputs,
-            rhs=kernel,
-            group_sizes=group_sizes,
+        gmm_fn = functools.partial(
+            mblx.gmm,
             preferred_element_type=self.dtype,
             tiling=tiling,
-            group_offset=group_offset,
             lhs_quantize_dtype=lhs_quantize_dtype,
             rhs_quantize_dtype=rhs_quantize_dtype,
             use_qwix_quantization=self.config.use_qwix_quantization,
@@ -4164,6 +4185,20 @@ class RoutedMoE(nnx.Module):
             **({"out_is_3d": True} if out_is_3d else {}),
             **({"tc_routing": tc_routing, "tc_unsort_cfg": tc_unsort_cfg} if tc_unsort_cfg is not None else {}),
         )
+        if rhs_transposed:
+          if partial_sum is not None or return_lhs or return_rhs or out_is_3d:
+            raise NotImplementedError("rhs_transposed does not support partial_sum, return_lhs/rhs or out_is_3d.")
+          # kernel is [E, n, k]: the forward runs gmm_fn's DLHS (reading the kernel with transpose_rhs) on the
+          # forward tiles, the DLHS runs gmm_fn's forward on the DLHS tiles, and the DRHS output swaps k and n.
+          t = tiling
+          gmm_fn = functools.partial(gmm_fn, tiling=t[3:6] + t[:3] + (t[6], t[8], t[7]), use_dlhs_transpose_rhs=True)
+
+          def gmm_t(x, w, gs, go):
+            return gmm_fn(lhs=x, rhs=w, group_sizes=gs, group_offset=go)
+
+          output = gmm_with_transposed_rhs(gmm_t, inputs, kernel, group_sizes, group_offset)
+        else:
+          output = gmm_fn(lhs=inputs, rhs=kernel, group_sizes=group_sizes, group_offset=group_offset)
       else:
         # jax.lax.ragged_dot takes no group_offset and expects one group per expert in `kernel`.
         inputs, local_group_sizes, row_start = localize_groups(inputs, kernel.shape[0], group_sizes, group_offset)
@@ -4386,6 +4421,24 @@ class RoutedMoE(nnx.Module):
               "moe_unsliced_prefused_wi=True is not supported with the expert MLP dim sharded "
               f"(tensor parallelism > 1): it is sharded over {tuple(mlp_axes)}."
           )
+    wi_transposed = self.config.moe_wi_gather_transposed
+    if wi_transposed:
+      cfg = self.config
+      if not (cfg.use_tokamax_gmm and cfg.use_gmm_v2 and cfg.hardware != "cpu") or (
+          cfg.quantization
+          or weight_gather
+          or cfg.prefuse_moe_weights
+          or cfg.moe_flat_fsdp_weights
+          or cfg.num_moe_emb_chunks > 0
+          or cfg.prefetch_fsdp_weights
+          or cfg.moe_accumulate_wi_dlhs
+          or cfg.use_te_grouped_gemm
+          or cfg.moe_use_fused_gmm3d
+      ):
+        # Config validation (types.py) rejects these too; this also covers configs built without it.
+        raise NotImplementedError("moe_wi_gather_transposed requires unquantized tokamax gmm_v2 without prefetch.")
+      # wi enters the shard_map (and is all-gathered) as [E, mlp, embed]; see moe_wi_gather_transposed.
+      w0_pspec, w1_pspec = (P(p[0], p[2], p[1]) for p in (w0_pspec, w1_pspec))
 
     output_pspec = self._logical_to_mesh_axes(
         (
@@ -5125,6 +5178,7 @@ class RoutedMoE(nnx.Module):
             return_rhs=return_rhs,
             bias=bias_ if te_bias else None,
             rhs_amax=rhs_amax_,
+            rhs_transposed=wi_transposed,
         )
         layer, extras = (res[0], tuple(res[1:])) if return_lhs or return_rhs else (res, ())
         if te_bias:
@@ -6593,6 +6647,10 @@ class RoutedMoE(nnx.Module):
       # sit between the dW all-reduce and its FSDP dynamic-slice, blocking their fusion into a reduce-scatter.
       w0_kernel, w1_kernel, wo_kernel = jax.lax.optimization_barrier((w0_kernel, w1_kernel, wo_kernel))
 
+    if wi_transposed:
+      # Swap the local shards before the FSDP all-gather: the gathered wi is then embed-minor (lane-aligned) and
+      # feeds the gmm_v2 kernels without a per-layer relayout copy.
+      w0_kernel, w1_kernel = jnp.swapaxes(w0_kernel, 1, 2), jnp.swapaxes(w1_kernel, 1, 2)
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
     w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_pspec)
     w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_pspec)

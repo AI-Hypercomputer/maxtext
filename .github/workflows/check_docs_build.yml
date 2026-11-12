@@ -39,7 +39,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          filter: blob:none
           ref: ${{ inputs.maxtext_sha || github.sha }}
 
       - name: Check if only documentation changed

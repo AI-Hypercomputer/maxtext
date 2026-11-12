@@ -30,22 +30,19 @@ import warnings
 import pytest
 
 # For explicit CPU-only test runs (e.g., local `JAX_PLATFORMS=cpu pytest ...`), skip post-HLO
-# LLVM backend optimization passes, 32-way parallel codegen splitting, and Eigen multi-threading
-# unless the caller already configured those flags. Never applied when JAX_PLATFORMS is unset or
-# targets TPU/GPU, and only active inside pytest (never production runs).
+# LLVM backend optimization passes and 32-way parallel codegen splitting unless the caller already
+# configured those flags. Never applied when JAX_PLATFORMS is unset or targets TPU/GPU, and only
+# active inside pytest (never production runs).
 _CPU_TEST_XLA_DEFAULTS = (
     ("--xla_backend_optimization_level", "0"),
     ("--xla_llvm_disable_expensive_passes", "true"),
     ("--xla_cpu_parallel_codegen_split_count", "1"),
-    ("--xla_cpu_multi_thread_eigen", "false"),
 )
 if os.getenv("JAX_PLATFORMS", "").lower() == "cpu":
   _existing_xla_flags = os.environ.get("XLA_FLAGS", "")
   _missing_xla_flags = [f"{flag}={value}" for flag, value in _CPU_TEST_XLA_DEFAULTS if flag not in _existing_xla_flags]
   if _missing_xla_flags:
     os.environ["XLA_FLAGS"] = f"{_existing_xla_flags} {' '.join(_missing_xla_flags)}".strip()
-  for _thread_env in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ.setdefault(_thread_env, "1")
 
 warnings.filterwarnings(
     "ignore", message="builtin type swigvarlink has no __module__ attribute", category=DeprecationWarning
@@ -321,35 +318,18 @@ def pytest_configure(config):
   class_split.pytest_configure(config)
 
 
-def _reset_jax_compilation_cache():
-  """Resets JAX's latched persistent compilation cache state so config changes take effect."""
-  # JAX latches _cache_checked / _cache_used / _cache_initialized / _cache on first compile
-  # (jax._src.compilation_cache), so updating jax_enable_compilation_cache or
-  # jax_compilation_cache_dir alone has no effect until reset_cache() clears that state.
-  try:
-    from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel
-  except Exception:  # pylint: disable=broad-exception-caught
-    return
-  reset_fn = getattr(compilation_cache, "reset_cache", None)
-  if reset_fn is not None:
-    reset_fn()
-
-
 @pytest.fixture(autouse=True, scope="module")
 def clear_jax_compilation_cache():
   """Clears JAX in-memory compilation caches and forces GC when a worker leaves a test module.
 
   Runs on every backend. xdist workers are long-lived processes that interleave many modules, so
   this bounds how much jit/tracing cache a worker carries forward, at the cost of re-compiles when
-  it returns to a module. Intra-module cache reuse is preserved; the persistent on-disk cache
-  (`JAX_COMPILATION_CACHE_DIR`) files are not touched, while latched persistent-cache module state
-  is reset so the next test module can opt out of or redirect the cache cleanly. This caps cache
-  growth; it does not reclaim memory a worker holds for other reasons.
+  it returns to a module. Intra-module cache reuse is preserved; the persistent on-disk cache is
+  not touched. This caps cache growth; it does not reclaim memory a worker holds for other reasons.
   """
   yield
   try:
     jax.clear_caches()
-    _reset_jax_compilation_cache()
     gc.collect()
   except Exception:  # pylint: disable=broad-exception-caught
     pass
@@ -366,13 +346,11 @@ def restore_jax_remove_size_one_mesh_axis_from_type():
 
 @contextlib.contextmanager
 def _restore_jax_prng_and_libtpu_env():
-  """Saves and restores global JAX PRNG/Shardy/effort/cache config and LIBTPU_INIT_ARGS across a scope."""
+  """Saves and restores global JAX PRNG/Shardy/effort config and LIBTPU_INIT_ARGS across a scope."""
   previous_prng = getattr(jax.config, "jax_default_prng_impl", None)
   previous_shardy = getattr(jax.config, "jax_use_shardy_partitioner", None)
   previous_opt_level = getattr(jax.config, "jax_optimization_level", None)
   previous_mem_level = getattr(jax.config, "jax_memory_fitting_level", None)
-  previous_cache_enabled = getattr(jax.config, "jax_enable_compilation_cache", None)
-  previous_cache_dir = getattr(jax.config, "jax_compilation_cache_dir", None)
   previous_libtpu = os.environ.get("LIBTPU_INIT_ARGS")
   try:
     yield
@@ -385,18 +363,6 @@ def _restore_jax_prng_and_libtpu_env():
       jax.config.update("jax_optimization_level", previous_opt_level)
     if previous_mem_level is not None and getattr(jax.config, "jax_memory_fitting_level", None) != previous_mem_level:
       jax.config.update("jax_memory_fitting_level", previous_mem_level)
-    cache_changed = False
-    if (
-        previous_cache_enabled is not None
-        and getattr(jax.config, "jax_enable_compilation_cache", None) != previous_cache_enabled
-    ):
-      jax.config.update("jax_enable_compilation_cache", previous_cache_enabled)
-      cache_changed = True
-    if getattr(jax.config, "jax_compilation_cache_dir", None) != previous_cache_dir:
-      jax.config.update("jax_compilation_cache_dir", previous_cache_dir)
-      cache_changed = True
-    if cache_changed:
-      _reset_jax_compilation_cache()
     if previous_libtpu is None:
       os.environ.pop("LIBTPU_INIT_ARGS", None)
     else:

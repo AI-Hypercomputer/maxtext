@@ -63,36 +63,6 @@ on:
         required: false
         type: boolean
         default: false
-      worker_groups_json:
-        description: 'Precomputed JSON array of 1-based shard groups (skips setup-parameters when set)'
-        required: false
-        type: string
-        default: ''
-      total_workers:
-        description: 'Precomputed shard count when worker_groups_json is provided'
-        required: false
-        type: number
-        default: 0
-      cloud_runner:
-        description: 'Precomputed runner label when worker_groups_json is provided'
-        required: false
-        type: string
-        default: ''
-      test_durations_uploaded:
-        description: 'Whether precomputed .test_durations files were uploaded by the caller'
-        required: false
-        type: boolean
-        default: false
-      ci_test_metadata_artifact:
-        description: 'Shared metadata artifact containing <flavor>.test_durations and changed_tests.json'
-        required: false
-        type: string
-        default: ''
-      changed_tests_uploaded:
-        description: 'Whether changed_tests.json was uploaded inside ci_test_metadata_artifact'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -100,7 +70,6 @@ permissions:
 jobs:
   setup-parameters:
     name: Setup Parameters
-    if: ${{ inputs.worker_groups_json == '' || inputs.total_workers <= 0 || inputs.cloud_runner == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -210,11 +179,10 @@ jobs:
   execute-test-package:
     name: Execute Tests
     needs: setup-parameters
-    if: ${{ !cancelled() && (needs.setup-parameters.result == 'success' || (inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '' && needs.setup-parameters.result == 'skipped')) }}
     strategy:
       fail-fast: false
       matrix:
-        worker_group: ${{ fromJSON((inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '') && inputs.worker_groups_json || needs.setup-parameters.outputs.worker_groups) }}
+        worker_group: ${{ fromJSON(needs.setup-parameters.outputs.worker_groups) }}
 
     uses: ./.github/workflows/run_tests_against_package.yml
     with:
@@ -256,7 +224,7 @@ jobs:
           "cpu-post-training-integration": "X64"
         }')[inputs.flavor] }}
 
-      cloud_runner: ${{ (inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '') && inputs.cloud_runner || needs.setup-parameters.outputs.cloud_runner }}
+      cloud_runner: ${{ needs.setup-parameters.outputs.cloud_runner }}
       # Pytest Marker Mapping
       pytest_marker: >-
         ${{ fromJSON('{
@@ -328,10 +296,8 @@ jobs:
       newly_added_only: ${{ inputs.newly_added_only }}
       maxtext_installed: ${{ inputs.maxtext_installed }}
       worker_group: ${{ matrix.worker_group }}
-      total_workers: ${{ (inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '') && inputs.total_workers || fromJSON(needs.setup-parameters.outputs.total_workers) }}
-      test_durations_uploaded: ${{ (inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '') && inputs.test_durations_uploaded || needs.setup-parameters.outputs.test_durations_uploaded == 'true' }}
-      ci_test_metadata_artifact: ${{ (inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '') && inputs.ci_test_metadata_artifact || '' }}
-      changed_tests_uploaded: ${{ (inputs.worker_groups_json != '' && inputs.total_workers > 0 && inputs.cloud_runner != '') && inputs.changed_tests_uploaded || false }}
+      total_workers: ${{ fromJSON(needs.setup-parameters.outputs.total_workers) }}
+      test_durations_uploaded: ${{ needs.setup-parameters.outputs.test_durations_uploaded == 'true' }}
       maxtext_sha: ${{ inputs.maxtext_sha }}
       is_update_hlo: ${{ inputs.is_update_hlo }}
       install_torch_cpu: ${{ (inputs.flavor == 'cpu-unit' || inputs.flavor == 'cpu-integration') && inputs.is_scheduled_run }}

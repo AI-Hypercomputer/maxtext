@@ -79,16 +79,6 @@ on:
         required: false
         type: boolean
         default: false
-      ci_test_metadata_artifact:
-        description: 'Shared metadata artifact containing <flavor>.test_durations and changed_tests.json'
-        required: false
-        type: string
-        default: ''
-      changed_tests_uploaded:
-        description: 'True when changed_tests.json was uploaded inside ci_test_metadata_artifact'
-        required: false
-        type: boolean
-        default: false
       maxtext_sha:
         description: 'Git SHA to checkout if MaxText is not pre-installed'
         required: false
@@ -96,7 +86,6 @@ on:
       # Flag to skip source checkout and wheel installation
       maxtext_installed:
         description: 'If false, maxtext_sha must be provided for checkout'
-        required: false
         type: boolean
         default: false
       is_update_hlo:
@@ -115,10 +104,6 @@ jobs:
     name: ${{ inputs.flavor }}
     runs-on: ${{ inputs.cloud_runner != '' && inputs.cloud_runner || fromJson(format('["self-hosted", "{0}", "{1}"]', inputs.device_type, inputs.device_name)) }}
     timeout-minutes: 90
-    env:
-      # Prefer IPv4 in Node.js GitHub Actions steps (download-artifact, upload-artifact, codecov)
-      # to avoid ~35-45s IPv6 connect timeouts on self-hosted TPU runner pools.
-      NODE_OPTIONS: "--dns-result-order=ipv4first"
     container:
       image: us-docker.pkg.dev/${{ vars.PROJECT_NAME || 'tpu-prod-env-multipod' }}/${{ inputs.repository_name || ((contains(inputs.base_image, '_deps_ci:') || contains(inputs.base_image, '_deps_ci@')) && 'maxtext-test-images' || 'maxtext-images') }}/${{ inputs.base_image }} # zizmor: ignore[unpinned-images]
       env:
@@ -130,15 +115,15 @@ jobs:
         # never enters an axis_rules context, passes for the wrong reason; 4 virtual devices make the
         # sharding real so those bugs surface here instead of on accelerator runners. Also lets the
         # tests that self-skip below 2 devices actually run.
-        # For all CPU test flavors, the LLVM backend flags skip post-HLO CPU codegen optimizations,
-        # 32-way parallel codegen splitting, and Eigen multi-threading (which otherwise spawn hundreds
-        # of threads under xdist) without changing HLO passes, collectives, sharding, or TPU AOT compiles.
+        # For all CPU test flavors, the LLVM backend flags skip post-HLO CPU codegen optimizations
+        # and 32-way parallel codegen splitting (which oversubscribes cores under xdist) without
+        # changing HLO passes, collectives, sharding, or TPU AOT compilation.
         XLA_FLAGS: >-
           ${{
             inputs.flavor == 'cpu-unit'
-            && '--xla_force_host_platform_device_count=4 --xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_parallel_codegen_split_count=1 --xla_cpu_multi_thread_eigen=false'
+            && '--xla_force_host_platform_device_count=4 --xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_parallel_codegen_split_count=1'
             || (inputs.device_type == 'cpu'
-                && '--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_parallel_codegen_split_count=1 --xla_cpu_multi_thread_eigen=false'
+                && '--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_parallel_codegen_split_count=1'
                 || '')
           }}
         VLLM_TARGET_DEVICE: "tpu"
@@ -156,8 +141,8 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.maxtext_sha }}
-          # Shallow checkout whenever newly_added is unnecessary (scheduled runs) or precomputed by analyze_code_changes.
-          fetch-depth: ${{ (inputs.is_scheduled_run || (inputs.ci_test_metadata_artifact != '' && inputs.changed_tests_uploaded)) && 1 || 0 }}
+          # Scheduled runs do not compute newly_added diffs against origin/<base>, so shallow checkout suffices.
+          fetch-depth: ${{ inputs.is_scheduled_run && 1 || 0 }}
           persist-credentials: false
       - name: Download the maxtext wheel
         if: ${{ !inputs.maxtext_installed }}
@@ -244,49 +229,13 @@ jobs:
           python3 -m pip freeze
         env:
           INPUTS_INSTALL_TORCH_CPU: ${{ inputs.install_torch_cpu }}
-      - name: Download CI Test Metadata
-        # Shared metadata artifact built once in analyze_code_changes (durations + precomputed changed_tests.json).
-        if: ${{ inputs.ci_test_metadata_artifact != '' && ((inputs.total_workers > 1 && inputs.test_durations_uploaded) || inputs.changed_tests_uploaded) }}
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: ${{ inputs.ci_test_metadata_artifact }}
-          path: ${{ runner.temp }}/ci-test-metadata
-      - name: Stage CI Test Metadata
-        if: ${{ inputs.ci_test_metadata_artifact != '' && ((inputs.total_workers > 1 && inputs.test_durations_uploaded) || inputs.changed_tests_uploaded) }}
-        shell: bash
-        env:
-          FLAVOR: ${{ inputs.flavor }}
-          TOTAL_WORKERS: ${{ inputs.total_workers }}
-          TEST_DURATIONS_UPLOADED: ${{ inputs.test_durations_uploaded }}
-          CHANGED_TESTS_UPLOADED: ${{ inputs.changed_tests_uploaded }}
-          MAXTEXT_INSTALLED: ${{ inputs.maxtext_installed }}
-          METADATA_DIR: ${{ runner.temp }}/ci-test-metadata
-        run: |
-          set -euo pipefail
-          target_dir="${PWD}"
-          if [ "${MAXTEXT_INSTALLED}" = "true" ]; then
-            target_dir="/deps"
-          fi
-          if [ "${TOTAL_WORKERS}" -gt 1 ] && [ "${TEST_DURATIONS_UPLOADED}" = "true" ]; then
-            src="${METADATA_DIR}/${FLAVOR}.test_durations"
-            if [ ! -f "${src}" ]; then
-              echo "::error::Missing expected duration file ${src} in CI test metadata artifact."
-              exit 1
-            fi
-            cp "${src}" "${target_dir}/.test_durations"
-          fi
-          if [ "${CHANGED_TESTS_UPLOADED}" = "true" ]; then
-            changed_json="${METADATA_DIR}/changed_tests.json"
-            if [ ! -f "${changed_json}" ]; then
-              echo "::error::Missing expected changed_tests.json in CI test metadata artifact."
-              exit 1
-            fi
-            echo "MAXTEXT_CHANGED_TESTS_FILE=${changed_json}" >> "$GITHUB_ENV"
-          fi
+      - name: Copy test assets files
+        if: ${{ !inputs.maxtext_installed }}
+        run : gcloud storage cp gs://maxtext-test-assets/* tests/assets
       - name: Download Converted Test Durations
-        # Legacy path when setup-parameters ran inside run_tests_coordinator.yml (run_ci_tests / update_reference_hlo).
         # Every shard must split the tests with the same durations, or the shards overlap and some tests run nowhere.
-        if: ${{ inputs.ci_test_metadata_artifact == '' && inputs.total_workers > 1 && inputs.test_durations_uploaded }}
+        # So when the coordinator uploaded them, a failed download fails this shard instead of using another split.
+        if: inputs.total_workers > 1 && inputs.test_durations_uploaded
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: test-durations-${{ github.run_id }}-${{ inputs.flavor }}
@@ -310,30 +259,23 @@ jobs:
 
           # Determine environment and entry directory.
           # Omit --cov-report=term (keeping --cov-report=xml for Codecov) to avoid per-shard
-          # terminal report formatting overhead. On PRs, run line coverage with PEP 669
-          # `COVERAGE_CORE=sysmon` (near-zero Python 3.12 trace overhead for Codecov's `regular`
-          # patch flag); on scheduled `main` runs, pass `--cov-branch` (using default ctrace) so
-          # Codecov's `scheduled` project flag keeps full line + branch coverage.
+          # terminal report formatting overhead while preserving full line + branch coverage on PRs
+          # and scheduled runs (.coveragerc sets branch=True, which requires the default ctrace core
+          # on Python 3.12).
           PYTEST_COV_ARGS=""
           if [ "${INPUTS_MAXTEXT_INSTALLED}" == "true" ]; then
             # Move to the directory where code is baked into the image. See the Dockerfile.
             cd /deps
             PYTHON_EXE="python3"
+          elif [ "${DEPS_PREINSTALLED}" == "true" ]; then
+            # Prebuilt maxtext_*_deps[_ci] images install into system Python (no .venv).
+            PYTHON_EXE="python3"
+            PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml"
           else
-            if [ "${DEPS_PREINSTALLED}" == "true" ]; then
-              # Prebuilt maxtext_*_deps[_ci] images install into system Python (no .venv).
-              PYTHON_EXE="python3"
-            else
-              source .venv/bin/activate
-              # Use the local virtual environment created in Step 3
-              PYTHON_EXE=".venv/bin/python3"
-            fi
-            if [ "${INPUTS_IS_SCHEDULED_RUN}" == "true" ]; then
-              PYTEST_COV_ARGS="--cov=maxtext --cov-branch --cov-report=xml"
-            else
-              export COVERAGE_CORE=sysmon
-              PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml"
-            fi
+            source .venv/bin/activate
+            # Use the local virtual environment created in Step 3
+            PYTHON_EXE=".venv/bin/python3"
+            PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml"
           fi
           export PYTHONPATH="${PWD}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
@@ -417,8 +359,6 @@ jobs:
             CPU_XDIST_WORKERS=$(( CPU_XDIST_WORKERS > XDIST_MAX_WORKERS ? XDIST_MAX_WORKERS : (CPU_XDIST_WORKERS < 1 ? 1 : CPU_XDIST_WORKERS) ))
             # glibc otherwise creates up to 8*ncores malloc arenas per process, inflating RSS.
             export MALLOC_ARENA_MAX=2
-            # Cap BLAS/OpenMP threads on CPU xdist shards so workers do not oversubscribe host vCPUs.
-            export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
             # Log the actual memory and /tmp budget so a killed shard or a full disk can be diagnosed from
             # the run log. (/tmp is a 9p mount on the runner's ~98 GB work disk, not tmpfs, so the
             # TrainCompile pickles are not RAM-resident; tests/unit/train_compile_test.py removes them anyway.)
@@ -428,11 +368,6 @@ jobs:
             df -h /tmp || true
             findmnt -T /tmp 2>/dev/null || mount | grep ' /tmp ' || true
             echo "cgroup files: $(find /sys/fs/cgroup/ -maxdepth 1 -mindepth 1 -printf '%f ' 2>/dev/null || true)"
-          elif [ "${INPUTS_DEVICE_TYPE}" = "tpu" ]; then
-            # Persistent on-disk XLA cache for TPU shards so repeated compiles across modules/tests
-            # reuse executables even after module-teardown `jax.clear_caches()` frees TPU HBM.
-            mkdir -p /tmp/jax_cache
-            export JAX_COMPILATION_CACHE_DIR="/tmp/jax_cache"
           fi
           EXTRA_PYTEST_PKGS=()
           if [ "${INPUTS_MAXTEXT_INSTALLED}" != "true" ]; then
@@ -458,9 +393,8 @@ jobs:
             fi
             # Keep tests sharing an xdist_group (auto-applied to setUpClass/class-fixture classes by
             # tests/conftest.py, plus explicit @pytest.mark.xdist_group marks) on one shard AND one
-            # xdist worker; order groups longest-first and disable xdist's scope-count reorder so
-            # heavy 100s+ tests start at t=0 rather than forming a late-shard tail.
-            SPLIT_ARGS="--class-splits=${INPUTS_TOTAL_WORKERS} --class-group=${INPUTS_WORKER_GROUP} --class-split-by=xdist_group --class-order=longest_first -n ${CPU_XDIST_WORKERS} --dist loadgroup --no-loadscope-reorder"
+            # xdist worker; ungrouped tests still split individually across all shards and workers.
+            SPLIT_ARGS="--class-splits=${INPUTS_TOTAL_WORKERS} --class-group=${INPUTS_WORKER_GROUP} --class-split-by=xdist_group -n ${CPU_XDIST_WORKERS} --dist loadgroup"
           elif [ "${INPUTS_TOTAL_WORKERS}" -gt 1 ]; then
             EXTRA_PYTEST_PKGS+=(pytest-split)
             if [ -f .test_durations ]; then
@@ -477,23 +411,13 @@ jobs:
           else
             SPLIT_ARGS=""
           fi
-          MISSING_PYTEST_PKGS=()
-          for pkg in "${EXTRA_PYTEST_PKGS[@]}"; do
-            mod="${pkg//-/_}"
-            if [ "${pkg}" = "pytest-xdist" ]; then
-              mod="xdist"
-            fi
-            if ! "${PYTHON_EXE}" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('${mod}') else 1)" 2>/dev/null; then
-              MISSING_PYTEST_PKGS+=("${pkg}")
-            fi
-          done
-          if [ "${#MISSING_PYTEST_PKGS[@]}" -gt 0 ]; then
+          if [ "${#EXTRA_PYTEST_PKGS[@]}" -gt 0 ]; then
             if [ "${INPUTS_MAXTEXT_INSTALLED}" == "true" ]; then
-              $PYTHON_EXE -m pip install --quiet "${MISSING_PYTEST_PKGS[@]}"
+              $PYTHON_EXE -m pip install --quiet "${EXTRA_PYTEST_PKGS[@]}"
             elif [ "${DEPS_PREINSTALLED}" == "true" ]; then
-              python3 -m uv pip install --system --quiet "${MISSING_PYTEST_PKGS[@]}"
+              python3 -m uv pip install --system --quiet "${EXTRA_PYTEST_PKGS[@]}"
             else
-              uv pip install --quiet "${MISSING_PYTEST_PKGS[@]}"
+              uv pip install --quiet "${EXTRA_PYTEST_PKGS[@]}"
             fi
           fi
 
