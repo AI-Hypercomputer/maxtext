@@ -483,6 +483,37 @@ def _top_k_dense_vjp_bwd(k, num_classes, save_routing, idx, g):
 top_k_dense_vjp.defvjp(_top_k_dense_vjp_fwd, _top_k_dense_vjp_bwd)
 
 
+@quantizations.without_qwix_interception
+def _one_hot_bias_lookup(experts_index: jax.Array, *biases: jax.Array | None) -> tuple[jax.Array | None, ...]:
+  """Returns `bias[experts_index]` for each bias as an unquantized one-hot matmul.
+
+  Assumes `experts_index` holds valid expert indices in `[0, bias.shape[0])` and finite `bias` entries. On TPU the
+  matmul runs on the MXU and avoids the `[num_routed_tokens, dim]` gather buffers in forward/remat and the
+  high-collision scatter-add in backward that `bias[experts_index]` compiles to.
+  """
+  one_hot_cache = {}
+
+  def _project(bias):
+    if bias is None:
+      return None
+    num_experts = bias.shape[0]
+    key = (num_experts, bias.dtype)
+    one_hot = one_hot_cache.get(key)
+    if one_hot is None:
+      one_hot = jax.nn.one_hot(experts_index, num_experts, dtype=bias.dtype)
+      one_hot_cache[key] = one_hot
+    precision = jax.lax.Precision.DEFAULT if bias.dtype == jnp.bfloat16 else jax.lax.Precision.HIGHEST
+    return jax.lax.dot_general(
+        one_hot,
+        bias,
+        (((one_hot.ndim - 1,), (0,)), ((), ())),
+        precision=precision,
+        preferred_element_type=bias.dtype,
+    )
+
+  return tuple(_project(bias) for bias in biases)
+
+
 def get_batchsplit_init_kernel_axes():
   return (
       ("expert_only", "embed_moe", None),
@@ -3734,6 +3765,8 @@ class RoutedMoE(nnx.Module):
 
   def transform_bias(self, experts_index, *biases):
     """Selects bias values for a variable number of bias tensors based on chosen experts."""
+    if self.config.hardware == "tpu":
+      return _one_hot_bias_lookup(experts_index, *biases)
     return tuple(bias[experts_index] for bias in biases)
 
   def get_ragged_buffer_factor(self):
