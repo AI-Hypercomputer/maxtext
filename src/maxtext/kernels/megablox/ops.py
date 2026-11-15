@@ -116,6 +116,7 @@ def gmm(
     rhs_amax: jnp.ndarray | None = None,
     rhs_scale_kept_axes: tuple[int, ...] = (),
     gmm_v2_tail_chunks: bool = False,
+    use_tgmm_v2_multi_window_steps: bool = False,
 ):
   """Grouped matrix multiplication operation.
 
@@ -130,6 +131,11 @@ def gmm(
   `rhs_scale_kept_axes`: the rhs axes that amax kept; the weight all-gather gathers the scale only along these.
   `gmm_v2_tail_chunks` passes tail_chunks to the gmm_v2 forward and DLHS
   kernels (see pallas_mosaic_tpu_v2_gmm_kernel.gmm_v2).
+
+  `use_tgmm_v2_multi_window_steps` lets the tgmm_v2 backward DRHS kernel cover
+  several tile_m-row sub-windows per grid step with deeper buffering, when VMEM
+  fits. It does not change the result and only applies with `use_gmm_v2` on the
+  tokamax backend.
   """
   lhs_ndim = (lhs.qvalue if isinstance(lhs, qpl.QArray) else lhs).ndim
   if (lhs_ndim == 3 or out_is_3d) and not (use_tokamax_backend and use_gmm_v2):
@@ -178,7 +184,7 @@ def gmm(
   gmm_fwd_bwd = lambda *args: _gmm_fwd(*args)[0]  # pylint: disable=C3001
   gmm_fwd_bwd = jax.custom_vjp(
       gmm_fwd_bwd,
-      nondiff_argnums=(3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28),
+      nondiff_argnums=(3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28, 29),
   )
   gmm_fwd_bwd.defvjp(_gmm_fwd, functools.partial(_gmm_bwd, lhs_dtype, rhs_dtype))
   out, lhs_out, rhs_out = gmm_fwd_bwd(
@@ -211,6 +217,7 @@ def gmm(
       rhs_amax,
       rhs_scale_kept_axes,
       gmm_v2_tail_chunks,
+      use_tgmm_v2_multi_window_steps,
   )
   if return_lhs and return_rhs:
     return out, lhs_out, rhs_out
@@ -276,6 +283,7 @@ def _gmm_fwd(
     rhs_amax: jnp.ndarray | None = None,
     rhs_scale_kept_axes: tuple[int, ...] = (),
     gmm_v2_tail_chunks: bool = False,
+    use_tgmm_v2_multi_window_steps: bool = False,
 ) -> tuple[
     tuple[jnp.ndarray, jnp.ndarray | qpl.QArray, jnp.ndarray | qpl.QArray],
     tuple[
@@ -300,6 +308,7 @@ def _gmm_fwd(
   """
 
   del use_dlhs_transpose_rhs  # Only affects the custom backward pass.
+  del use_tgmm_v2_multi_window_steps  # Only affects the custom backward pass.
 
   # Track whether operands arrived as QArray (e.g. from token all-gather quantization
   # or gathered weights) to return matching cotangent containers in backward pass.
@@ -843,6 +852,7 @@ def _gmm_bwd(
     tc_unsort_cfg: TcUnsortCfg | None,
     rhs_scale_kept_axes: tuple[int, ...],
     gmm_v2_tail_chunks: bool,
+    use_tgmm_v2_multi_window_steps: bool,
     residual: tuple[
         jnp.ndarray | qpl.QArray,
         jnp.ndarray | qpl.QArray,
@@ -989,6 +999,7 @@ def _gmm_bwd(
       use_gmm_v2_heuristic_tiling,
       partial_sum=drhs_partial_sum,
       flat_rhs_shard=flat_fsdp_shard is not None,
+      multi_window_steps=use_tgmm_v2_multi_window_steps,
   )
 
   # 5. Output Formatting
@@ -1412,6 +1423,7 @@ def _compute_drhs(
     use_gmm_v2_heuristic_tiling: bool,
     partial_sum: jnp.ndarray | None = None,
     flat_rhs_shard: bool = False,
+    multi_window_steps: bool = False,
 ) -> jnp.ndarray:
   """Routes execution of DRHS based on backend choices."""
   if use_tokamax_backend and not use_gmm_v2:
@@ -1427,6 +1439,7 @@ def _compute_drhs(
         tiling,
         use_gmm_v2_heuristic_tiling,
         partial_sum=partial_sum,
+        multi_window_steps=multi_window_steps,
     )
   else:
     drhs = _drhs_run_megablox(
@@ -1543,8 +1556,12 @@ def _call_tgmm_v2(
     preferred_element_type: jax.typing.DTypeLike,
     tiling: tuple,
     use_gmm_v2_heuristic_tiling: bool,
+    multi_window_steps: bool = False,
 ) -> jnp.ndarray:
-  """Routes 3D DRHS TGMM through upstream Tokamax gmm_fuser / tgmm_v2 when available."""
+  """Routes 3D DRHS TGMM through upstream Tokamax gmm_fuser / tgmm_v2 when available.
+
+  multi_window_steps applies to the forked tgmm_v2 kernel only (2D or heuristic-tiled calls).
+  """
   explicit_tiles = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
   tile_info = tgmm_v2.calculate_tgmm_tiling if use_gmm_v2_heuristic_tiling else explicit_tiles
   if (
@@ -1606,6 +1623,7 @@ def _call_tgmm_v2(
       preferred_element_type=preferred_element_type,
       group_offset=group_offset,
       tile_info=tile_info,
+      multi_window_steps=multi_window_steps,
   )
 
 
@@ -1619,6 +1637,7 @@ def _drhs_run_tokamax_v2(
     tiling: tuple,
     use_gmm_v2_heuristic_tiling: bool,
     partial_sum: jnp.ndarray | None = None,
+    multi_window_steps: bool = False,
 ) -> jnp.ndarray:
   """Executes Tokamax TGMM V2 backend for DRHS = LHS^T @ DRHS_dout."""
   drhs_rhs = drhs_dout.qvalue if isinstance(drhs_dout, qpl.QArray) else drhs_dout
@@ -1639,6 +1658,7 @@ def _drhs_run_tokamax_v2(
       preferred_element_type=rhs_dtype,
       tiling=tiling,
       use_gmm_v2_heuristic_tiling=use_gmm_v2_heuristic_tiling,
+      multi_window_steps=multi_window_steps,
   )
 
 
