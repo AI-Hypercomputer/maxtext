@@ -526,6 +526,10 @@ moe_weight_quantization_granularity: "per_channel"
 # Shard RoutedMoE.wo ([experts, mlp, embed]) over FSDP on its intermediate mlp dim ('mlp_moe_out') instead of its
 # embed dim when logical_axis_rules define 'mlp_moe_out' and 'embed_moe_out' (e.g. cp-as-ep, cp-as-ep-dense-*).
 moe_wo_fsdp_on_mlp: false
+# TPU only: all-gather RoutedMoE expert weights over FSDP inside the sparse_matmul shard_map and reduce-scatter their
+# gradients major-most when the per-shard FSDP slice is not TPU-tile aligned (e.g. GPT-OSS 2880 / 8 = 360). No effect on
+# tile-aligned weights or on GPU/CPU. Set to false to restore the all-gather at the shard_map boundary.
+moe_fsdp_grad_reduce_scatter: true
 # use fsdp and fsdp_transpose axes for sharding the moe weights
 use_2d_fsdp_sharding: false
 
