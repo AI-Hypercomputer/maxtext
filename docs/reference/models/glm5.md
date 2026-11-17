@@ -46,13 +46,14 @@ Key implementation details in MaxText:
 
 ## Cross-layer IndexShare (`GLM-5.2`)
 
-GLM-5.2 exploits cross-layer token-selection stability via three configuration flags defined in `src/maxtext/configs/base.yml` and validated in `src/maxtext/configs/types.py`:
+GLM-5.2 exploits cross-layer token-selection stability via four configuration flags defined in `src/maxtext/configs/base.yml` and validated in `src/maxtext/configs/types.py`:
 
 - **`use_index_share`** (`bool`, default `false`; `true` in `glm5.2-744b.yml`): Enables cross-layer propagation of `IndexerShareState(topk_indices, indexer_score)` across the `dense_layers` and `moe_layers` decoder groups. Requires `decoder_block="glm5"`, `attention_type="mla"`, `use_indexer=true`, and `indexer_topk > 0`.
 - **`index_share_pattern`** (`str`, default `"FSSS"`): Tiled pattern of **Full (`F`)** donor layers and **Shared (`S`)** consumer layers. Layer `0` must be `'F'`, and the pattern's normalized length must evenly divide `num_decoder_layers`. Each Shared layer $\ell$ reuses the `topk_indices` computed by its nearest preceding Full donor layer $f(\ell) = \max\{j \le \ell : \text{pattern}[j] = \text{'F'}\}$. GLM-5.2's exact `78`-layer topology is written out in full as `"FFF" + 18 * "SSSF" + "SSS"` (`21` Full layers at indices `{0, 1, 2, 6, 10, ..., 74}` and `57` Shared layers). MLA indexer FLOP accounting automatically scales by `count("F") / num_decoder_layers`.
 - **`prune_shared_indexers`** (`None | bool`, default `null`): When `null`, resolves automatically to `(not scan_layers)` when `use_index_share=true` (otherwise `false`):
   - **Scanned training (`scan_layers=true`, `prune_shared_indexers=false`)**: Shared layers retain parameter slots for `jax.lax.scan` PyTree homogeneity (`~0.5B` parameters on `744B`) and dispatch Full vs. Shared execution via `nnx.cond`. Retained Shared-layer indexer slots receive zero gradients.
   - **Unscanned inference (`scan_layers=false`, `prune_shared_indexers=true`)**: Shared layers omit `self_attention.indexer` parameters and `IndexerKVCache_0` entirely, reducing HBM footprint and KV-cache memory during decoding.
+- **`use_fast_index_share_mask`** (`bool`, default `false`; `true` in `glm5.2-744b.yml`): When `hardware="tpu"`, reconstructs the dense `[B, Q, kv_len]` sparse attention mask from compact `topk_indices` via a bit-exact K-minor 2D base-128 radix MXU contraction instead of per-row vmapped scatter. Queries are chunked via `jax.lax.map` targeting an `8 MiB` TPU VMEM budget (`block_q` scales down to `1`, staying within `8 MiB` up to `kv_len=245,760` at `indexer_topk=2048` and falling back to `block_q=1` above that), with batch and query sharding resolved from active `logical_axis_rules` to stay device-local. Requires `use_index_share=true`; on CPU/GPU (`hardware != "tpu"`), falls back automatically to bit-identical scatter.
 
 ### Multi-layer indexer distillation
 
@@ -67,6 +68,7 @@ where $\lambda$ is `indexer_loss_scaling_factor`, $p^{(j)}$ is layer $j$'s main 
 `_validate_index_share` fails fast with a descriptive `ValueError` on unsupported combinations:
 
 - `prune_shared_indexers=true` with `scan_layers=true` (scanned layers require homogeneous PyTrees) or with `stack_prefill_result_cache=true` (pruned Shared layers set `IndexerKVCache_0 = None`, which cannot be stacked across layers in MaxEngine; set `prune_shared_indexers=false` if stacking prefill caches).
+- `use_fast_index_share_mask=true` with `use_index_share=false` (set `use_fast_index_share_mask=false` when disabling `use_index_share` on `glm5.2-744b`).
 - `use_index_share=true` with pipeline parallelism (`ici_pipeline_parallelism > 1` or `dcn_pipeline_parallelism > 1`), `engram_layers`, `use_batch_split_schedule=true`, `attention` in `("vllm_rpa", "vllm_batched_rpa")`, `mhc_expansion_rate > 1`, or `shard_mode="explicit"`.
 
 ## Checkpoint conversion

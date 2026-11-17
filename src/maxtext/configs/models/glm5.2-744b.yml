@@ -74,3 +74,4 @@ indexer_rope_interleave: true
 # GLM-5.2 Cross-Layer IndexCache / IndexShare (Exact 78-layer HF topology: 3 Dense Full + 18x(3 Shared + 1 Full) + 3 Shared)
 use_index_share: true
 index_share_pattern: "FFFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSSFSSS"
+use_fast_index_share_mask: true
