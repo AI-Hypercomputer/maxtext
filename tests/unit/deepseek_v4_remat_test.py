@@ -30,6 +30,7 @@ from flax.linen import partitioning as nn_partitioning
 
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.layers.attention_mla import indexer_losses
 from maxtext.models import deepseek4
 from maxtext.utils import model_creation_utils
 from tests.utils.test_helpers import get_test_config_path
@@ -91,9 +92,14 @@ def _initial_state(dropout=False):
 
 
 @functools.lru_cache(maxsize=None)
-def _lowered_step(remat_policy, dropout=False):
-  """Lowers one train-mode loss/grad step. Returns (cfg, mesh, lowered step, model state)."""
+def _lowered_step(remat_policy, dropout=False, extra_overrides=(), indexer_loss_in_objective=False):
+  """Lowers one train-mode loss/grad step. Returns (cfg, mesh, lowered step, model state).
+
+  `extra_overrides` is a tuple of (key, value) config overrides (hashable for the cache), e.g. remat locations.
+  `indexer_loss_in_objective` adds the sown CSA indexer losses to the differentiated loss, as train.py does.
+  """
   overrides = {**_V4_SMALL, "enable_dropout": True, "dropout_rate": 0.3} if dropout else _V4_SMALL
+  overrides = {**overrides, **dict(extra_overrides)}
   cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], remat_policy=remat_policy, **overrides)
   mesh = _single_device_mesh(cfg)
   state = _initial_state(dropout)
@@ -113,6 +119,8 @@ def _lowered_step(remat_policy, dropout=False):
     logits = m(ids, positions, decoder_segment_ids=segment_ids, enable_dropout=dropout, model_mode=MODEL_MODE_TRAIN)
     logits = logits[0] if isinstance(logits, tuple) else logits
     ce = jnp.mean(jax.nn.logsumexp(logits, axis=-1) - jnp.take_along_axis(logits, ids[..., None], axis=-1)[..., 0])
+    if indexer_loss_in_objective:
+      ce = ce + sum(jnp.sum(x) for x in jax.tree.leaves(nnx.state(m, indexer_losses)))
     # Sown aux losses (MoE load balance, indexer) must survive the remat scan barrier.
     return ce, nnx.state(m, nnx.Intermediate)
 
@@ -380,6 +388,31 @@ class DeepSeekV4RematTest(unittest.TestCase):
     flops_minimal = _cost_flops(_lowered_step("minimal", dropout=True)[2].cost_analysis())
     flops_full = _cost_flops(_lowered_step("full", dropout=True)[2].cost_analysis())
     self.assertLess(flops_minimal, flops_full)
+
+  def test_indexer_teacher_device_skips_teacher_recompute(self):
+    """indexer_teacher=device saves the CSA indexer-loss teacher, so the backward drops its Q.K_comp recompute."""
+    # Lowered (pre-XLA) FLOPs: the saved residuals are decided by jax.checkpoint before XLA, so no compile is needed.
+    # The indexer loss must be part of the objective (as in train.py) for the backward pass to need the teacher.
+    cfg, _, lowered_remat, _ = _lowered_step(
+        "custom", extra_overrides=(("indexer_teacher", "remat"),), indexer_loss_in_objective=True
+    )
+    _, _, lowered_device, _ = _lowered_step(
+        "custom", extra_overrides=(("indexer_teacher", "device"),), indexer_loss_in_objective=True
+    )
+    flops_remat = _cost_flops(lowered_remat.cost_analysis())
+    flops_device = _cost_flops(lowered_device.cost_analysis())
+    # Lower bound on the dropped recompute: the teacher logits einsum Q[B,T,H,D] . K_comp[B,W,D] -> [B,H,T,W]
+    # (2*B*T*H*W*D FLOPs) of every CSA layer. Its softmax and the L1 normalization are dropped as well.
+    csa_ratio = 4
+    num_csa_layers = sum(1 for r in cfg.compress_ratios if r == csa_ratio)
+    self.assertGreater(num_csa_layers, 0)
+    seq = cfg.max_target_length
+    teacher_qk_flops = 2 * 1 * seq * cfg.num_query_heads * (seq // csa_ratio) * cfg.head_dim * num_csa_layers
+    self.assertGreaterEqual(
+        flops_remat - flops_device,
+        teacher_qk_flops,
+        f"indexer_teacher=remat {flops_remat} vs device {flops_device}: expected >= {teacher_qk_flops} fewer FLOPs",
+    )
 
 
 if __name__ == "__main__":
