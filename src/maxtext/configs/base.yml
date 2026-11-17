@@ -547,6 +547,14 @@ moe_fsdp_use_two_stage_all_gather: false
 # This configuration is recommended only when num_experts is a multiple of fsdp_parallelism
 # With fp8_full (qwix) and fixed/absmax weight calibration, QWAGs the experts in fp8 (XLA all-gather without use_tokamax_gmm).
 shard_exp_on_fsdp: false
+# Shard routed MoE expert weights across (expert, fsdp) via `exp_fsdp_ep` and fold FSDP into EP collectives on
+# `sparse_matmul`, eliminating MoE FSDP weight AllGather/ReduceScatter when num_experts is divisible by EP * FSDP
+# (with ici_fsdp_parallelism != 1 and dcn_fsdp_parallelism == 1). Unlike `custom_mesh_and_rule=expert-on-fsdp-ep`
+# (mutually exclusive), which only changes weight placement while keeping EP collectives on `expert`, this also
+# folds `fsdp` into RoutedMoE's EP collective axis. Targets ragged all-to-all (use_ring_of_experts=false); under
+# use_ring_of_experts=true, token all-gathers scale by EP * FSDP. Set ragged_buffer_factor explicitly if dropless
+# (-1.0) exceeds HBM.
+moe_fsdp_as_ep: false
 # Keep embed_moe sharded so we can manually QAG it over FSDP.
 # Requires quantization and fixed or absmax weight calibration; without use_tokamax_gmm, falls back to the XLA all-gather.
 shard_embed_moe_on_fsdp: false
@@ -1036,6 +1044,7 @@ logical_axis_rules: [
                       ['activation_exp', ['expert']],
                       # MoE Weights
                       ['exp', 'expert'],
+                      ['exp_fsdp_ep', ['expert', 'fsdp']],
                       ['mlp_moe', ['fsdp_transpose', 'tensor', 'tensor_sequence', 'autoregressive']],
                       ['embed_moe', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses']],
                       ['embed_moe', ['fsdp', 'context', 'context_usp_ulysses']],

@@ -2577,6 +2577,31 @@ class RoutedMoE(nnx.Module):
     self._tp_as_ep = self.config.custom_mesh_and_rule == ctypes.CustomRule.TP_AS_EP
     self.moe_ring_pipeline_mode: str | None = None
 
+    self._fsdp_as_ep = self.config.moe_fsdp_as_ep
+    fsdp_as_ep_axis: str | tuple[str, ...] = "expert"
+    if self._fsdp_as_ep:
+      if self.mesh is None:
+        raise ValueError("moe_fsdp_as_ep=True requires a non-None mesh.")
+      if quantizations.in_serve_mode(self.quant):
+        raise ValueError("moe_fsdp_as_ep=True is not supported in serve quantization mode.")
+      ep_size = self.mesh.shape.get("expert", 1)
+      fsdp_size = self.mesh.shape.get("fsdp", 1)
+      if fsdp_size <= 1:
+        raise ValueError(f"moe_fsdp_as_ep=True requires mesh fsdp size > 1 (got {fsdp_size}).")
+      if self.num_experts % (ep_size * fsdp_size) != 0:
+        raise ValueError(
+            f"moe_fsdp_as_ep=True requires num_experts ({self.num_experts}) divisible by "
+            f"expert * fsdp ({ep_size * fsdp_size})."
+        )
+      expected_ep_axes = tuple(ax for ax in ("expert", "fsdp") if self.mesh.shape.get(ax, 1) > 1)
+      fsdp_as_ep_axis = expected_ep_axes[0] if len(expected_ep_axes) == 1 else expected_ep_axes
+      resolved_spec = self._logical_to_mesh_axes(("exp_fsdp_ep",))
+      if resolved_spec != jax.sharding.PartitionSpec(fsdp_as_ep_axis):
+        raise ValueError(
+            f"moe_fsdp_as_ep=True requires active logical_axis_rules to map 'exp_fsdp_ep' to "
+            f"{jax.sharding.PartitionSpec(fsdp_as_ep_axis)} (resolved to {resolved_spec})."
+        )
+
     if self.config.shard_exp_on_fsdp:
       # special sharding for dsv3
       self.wi_kernel_axes = ("embed_moe", None, "mlp_moe")
@@ -2586,6 +2611,9 @@ class RoutedMoE(nnx.Module):
       self.wo_kernel_axes = ("embed_moe", "mlp_moe", None)
     elif self.config.use_batch_split_schedule:
       self.wi_kernel_axes, self.wo_kernel_axes = get_batchsplit_init_kernel_axes()
+    elif self._fsdp_as_ep:
+      self.wi_kernel_axes = ("exp_fsdp_ep", None, "mlp_moe")
+      self.wo_kernel_axes = ("exp_fsdp_ep", "mlp_moe", None)
     else:
       self.wi_kernel_axes = ("exp", "embed_moe", "mlp_moe")
       # wo is [experts, mlp, embed]. With moe_wo_fsdp_on_mlp=True under mesh rules that define
@@ -2639,6 +2667,8 @@ class RoutedMoE(nnx.Module):
     elif self._tp_as_ep:
       # when custom mesh and rule is tp-as-ep, tensor axis is same with expert in MoE component.
       self._expert_parallelism_name = ("expert", "tensor")
+    elif self._fsdp_as_ep:
+      self._expert_parallelism_name = fsdp_as_ep_axis
     elif (
         self.mesh is not None
         and not (
@@ -5132,6 +5162,15 @@ class RoutedMoE(nnx.Module):
             wo_pspec = self._logical_to_mesh_axes(wo_kernel_axes)
           else:
             wo_pspec = self._logical_to_mesh_axes(("exp", "mlp_no_fsdp", "embed_moe"))
+      # Guard with getattr because unit tests (e.g. moe_transpose_wo_drhs_test.py) pass SimpleNamespace stubs here.
+      elif getattr(self, "_fsdp_as_ep", False):
+        w0_pspec = w1_pspec = self._logical_to_mesh_axes(("exp_fsdp_ep", None, "mlp_no_fsdp"))
+        wo_pspec = self._logical_to_mesh_axes(("exp_fsdp_ep", "mlp_no_fsdp", None))
+        if w0_pspec[0] != self._expert_parallelism_name or wo_pspec[0] != self._expert_parallelism_name:
+          raise ValueError(
+              f"moe_fsdp_as_ep=True requires active logical_axis_rules to map 'exp_fsdp_ep' to "
+              f"{self._expert_parallelism_name!r}, got w0={w0_pspec}, wo={wo_pspec}."
+          )
       else:
         # Tell XLA to automatically gather the D dimension (e.g. for dynamic absmax scaling)
         if self.config.moe_flat_fsdp_weights:

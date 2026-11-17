@@ -2423,6 +2423,18 @@ class MoEGeneral(BaseModel):
       " absmax weight calibration, all-gathers the experts in fp8 (QWAG); without use_tokamax_gmm, falls back to the"
       " XLA all-gather.",
   )
+  moe_fsdp_as_ep: bool = Field(
+      False,
+      description=(
+          "Shard routed MoE expert weights across ('expert', 'fsdp') via 'exp_fsdp_ep' and fold FSDP into "
+          "sparse_matmul EP collectives, eliminating MoE FSDP weight AllGather/ReduceScatter (requires "
+          "num_experts divisible by EP * FSDP, ici_fsdp_parallelism != 1, and dcn_fsdp_parallelism == 1). "
+          "Mutually exclusive with custom_mesh_and_rule='expert-on-fsdp-ep', which only changes weight placement "
+          "and keeps EP collectives on 'expert'. Targets ragged all-to-all (use_ring_of_experts=False); under "
+          "use_ring_of_experts=True, token all-gathers scale by EP * FSDP. Set ragged_buffer_factor explicitly "
+          "if the dropless (-1.0) buffer exceeds HBM."
+      ),
+  )
   shard_embed_moe_on_fsdp: bool = Field(
       False,
       description="Keep embed_moe sharded so we can manually QAG it over FSDP. Requires quantization with fixed or"
@@ -2588,6 +2600,59 @@ class MoEGeneral(BaseModel):
           f"moe_routing_index_math={self.moe_routing_index_math!r}",
           self._ring_of_experts_ragged_sort_requirements(),
       )
+    return self
+
+  @model_validator(mode="after")
+  def validate_moe_fsdp_as_ep(self) -> "MoEGeneral":
+    """Validates static prerequisites and incompatibilities for moe_fsdp_as_ep=True."""
+    if not self.moe_fsdp_as_ep:
+      return self
+    exp_fsdp_axes = axes_for_logical(self.logical_axis_rules, "exp_fsdp_ep")
+    has_exp_fsdp_ep_rule = "fsdp" in exp_fsdp_axes and (
+        "expert" in exp_fsdp_axes or (self.ici_expert_parallelism == 1 and self.dcn_expert_parallelism == 1)
+    )
+    reqs = [
+        (self.num_experts > 1, "num_experts > 1"),
+        (self.sparse_matmul, "sparse_matmul=True"),
+        (
+            self.custom_mesh_and_rule is CustomRule.DEFAULT,
+            "custom_mesh_and_rule='' (mutually exclusive with expert-on-fsdp-ep and other custom rules)",
+        ),
+        (self.custom_mesh_and_rule_for_eval is CustomRule.DEFAULT, "custom_mesh_and_rule_for_eval=''"),
+        (has_exp_fsdp_ep_rule, "logical_axis_rules mapping 'exp_fsdp_ep' to ['expert', 'fsdp']"),
+        (
+            self.attention not in ("vllm_rpa", "vllm_batched_rpa", "vllm_batched_rpa_long_ctx"),
+            "non-vLLM attention",
+        ),
+        (self.quantization != QuantizationType.SERVE_FP8_WEIGHT, "quantization!='serve_fp8_weight'"),
+        (not self.te_moe_block, "te_moe_block=False"),
+        (not self.shard_exp_on_fsdp, "shard_exp_on_fsdp=False"),
+        (not self.shard_embed_moe_on_fsdp, "shard_embed_moe_on_fsdp=False"),
+        (not self.use_2d_fsdp_sharding, "use_2d_fsdp_sharding=False"),
+        (not self.use_batch_split_schedule, "use_batch_split_schedule=False"),
+        (not self.enable_batch_split, "enable_batch_split=False"),
+        (not self.moe_flat_fsdp_weights, "moe_flat_fsdp_weights=False"),
+        (not self.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+        (self.moe_gmm_fusion_mode == "none", "moe_gmm_fusion_mode='none'"),
+        (not self.moe_fsdp_use_two_stage_all_gather, "moe_fsdp_use_two_stage_all_gather=False"),
+        (not self.prefetch_fsdp_weights, "prefetch_fsdp_weights=False"),
+        (not self.save_fsdp_gathered_weights, "save_fsdp_gathered_weights=False"),
+        (not self.mlp_bias, "mlp_bias=False"),
+        (not self.moe_wo_fsdp_on_mlp, "moe_wo_fsdp_on_mlp=False"),
+        (not self.moe_pin_sparse_core_all_gathers, "moe_pin_sparse_core_all_gathers=False"),
+        (not self.moe_pin_sparse_core_fsdp_all_gathers, "moe_pin_sparse_core_fsdp_all_gathers=False"),
+        (self.dcn_fsdp_parallelism == 1, "dcn_fsdp_parallelism=1 (multi-slice FSDP is not supported)"),
+        (self.ici_fsdp_parallelism != 1, "ici_fsdp_parallelism != 1 (FSDP size > 1)"),
+    ]
+    if self.ici_expert_parallelism > 0 and self.dcn_expert_parallelism > 0 and self.ici_fsdp_parallelism > 0:
+      ep_fsdp_size = self.ici_expert_parallelism * self.dcn_expert_parallelism * self.ici_fsdp_parallelism
+      reqs.append(
+          (
+              self.num_experts % ep_fsdp_size == 0,
+              f"num_experts ({self.num_experts}) divisible by expert * fsdp ({ep_fsdp_size})",
+          )
+      )
+    MoEGeneral._reject_unless("moe_fsdp_as_ep=True", reqs)
     return self
 
   @model_validator(mode="after")
@@ -3294,6 +3359,7 @@ DEFAULT_LOGICAL_AXIS_RULES: list[list] = [
     ["activation_exp", ["expert"]],
     # MoE Weights
     ["exp", "expert"],
+    ["exp_fsdp_ep", ["expert", "fsdp"]],
     ["mlp_moe", ["fsdp_transpose", "tensor", "tensor_sequence", "autoregressive"]],
     ["embed_moe", ["fsdp", "fsdp_transpose", "context", "context_usp_ulysses"]],
     ["embed_moe", ["fsdp", "context", "context_usp_ulysses"]],
@@ -6668,6 +6734,8 @@ def ep_enabled(config):
   """Determine if Expert Parallelism (EP) is enabled based on the config."""
   # Infer EP rank from logical_axis_rules and disable incompatible flags when EP rank > 1.
   ep_axes = infer_ep_axes(config.logical_axis_rules)
+  if config.moe_fsdp_as_ep:
+    ep_axes = axes_for_logical(config.logical_axis_rules, "exp_fsdp_ep") or ep_axes
   ep_rank = 1
   for axis_name in ep_axes:
     ici_val = getattr(config, f"ici_{axis_name}_parallelism", 1)
@@ -6937,6 +7005,8 @@ def _validate_batch_split(config: Any) -> None:
     raise ValueError("enable_batch_split=True requires scan_layers=True.")
   if config.use_batch_split_schedule:
     raise ValueError("enable_batch_split=True is mutually exclusive with legacy use_batch_split_schedule=True.")
+  if config.moe_fsdp_as_ep:
+    raise ValueError("enable_batch_split=True is mutually exclusive with moe_fsdp_as_ep=True.")
   if getattr(config, "use_lineage", False):
     raise ValueError("enable_batch_split=True is mutually exclusive with use_lineage=True.")
   # Configs the engine cannot split warn instead of failing, so the flag can be set on any recipe; the decoder
@@ -7255,6 +7325,7 @@ def _validate_moe_gmm_fusion_mode(config: Any) -> None:
       (not config.use_2d_fsdp_sharding, "use_2d_fsdp_sharding=False"),
       (not config.use_batch_split_schedule, "use_batch_split_schedule=False"),
       (not config.moe_flat_fsdp_weights, "moe_flat_fsdp_weights=False"),
+      (not config.moe_fsdp_as_ep, "moe_fsdp_as_ep=False"),
       (not config.moe_tc_ragged_3d_gmm, "moe_tc_ragged_3d_gmm=False"),
       (not config.moe_tc_ragged_3d_dispatch, "moe_tc_ragged_3d_dispatch=False"),
       (not config.moe_accumulate_chunk_wgrad, "moe_accumulate_chunk_wgrad=False"),
