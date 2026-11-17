@@ -102,7 +102,7 @@ _CONSTANT_KEYS: frozenset[str] = (
 
 # Non-goal flags audited by live value on `pyd_cfg` (flag -> inactive default value),
 # catching custom `.yml` overrides even when `pyconfig.py` omits them from `model_fields_set`.
-_UNSUPPORTED_FLAGS: dict[str, bool | int | str | None] = {
+_UNSUPPORTED_FLAGS: dict[str, bool | int | str | tuple[str, ...] | None] = {
     # Telemetry & MLPerf
     "enable_pathways_goodput": False,
     "enable_checkpoint_cloud_logger": False,
@@ -122,6 +122,10 @@ _UNSUPPORTED_FLAGS: dict[str, bool | int | str | None] = {
     "grain_use_elastic_iterator": False,
     "enable_rampup_batch_size": False,
     "enable_diloco": False,
+    "selective_host_offload": False,
+    "host_offload_param_patterns": (),
+    "selective_host_offload_optimizer_mode": "host_compute",
+    "selective_host_offload_num_chunks": 16,
     "use_dpo": False,
     "moe_dropless_fallback": None,
     # Scales the `base_*` model dimensions; m3 presets are unscaled.
@@ -174,6 +178,14 @@ def _check_non_goal_values(
     elif isinstance(inactive, int):
       if val is not None and (isinstance(val, bool) or val != inactive):
         violations.append(f"{flag}={val!r}")
+    elif isinstance(inactive, tuple):
+      plain = _plain_value(val)
+      if plain:
+        violations.append(f"{flag}={plain!r}")
+    elif isinstance(inactive, str) and inactive:
+      sval = str(_plain_value(val)).strip() if val is not None else inactive
+      if sval != inactive:
+        violations.append(f"{flag}={sval!r}")
     elif val is not None and str(_plain_value(val)).strip() not in ("", "None"):
       violations.append(f"{flag}={str(_plain_value(val)).strip()!r}")
 

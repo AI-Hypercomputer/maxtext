@@ -461,6 +461,98 @@ class PyconfigBridgeTest(absltest.TestCase):
     with self.assertRaisesRegex(ConfigMigrationError, r"\[enable_wandb=True\]"):
       from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", "enable_wandb=true"))
 
+  def test_selective_host_offload_flags_fail_closed_and_accept_inactive_defaults(self):
+    # Explicit CLI inactive defaults are accepted without ConfigMigrationError.
+    for case_name, overrides in (
+        ("inactive_selective_flag", ("selective_host_offload=false",)),
+        (
+            "inactive_all_four_defaults",
+            (
+                "selective_host_offload=false",
+                "host_offload_param_patterns=[]",
+                "selective_host_offload_optimizer_mode=host_compute",
+                "selective_host_offload_num_chunks=16",
+            ),
+        ),
+    ):
+      with self.subTest(case=case_name):
+        from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", *overrides))
+
+    # Active selective offload overrides fail closed across CLI and non-model_fields_set (YAML) paths.
+    active_cases = (
+        (
+            "cli_selective_on",
+            self._init_cfg(
+                "model_name=qwen3-0.6b",
+                "use_m3_model=true",
+                "selective_host_offload=true",
+                "host_offload_param_patterns=['(?:^|/)embedding$']",
+            ),
+            r"selective_host_offload=True",
+        ),
+        (
+            "cli_patterns_only",
+            self._init_cfg("model_name=qwen3-0.6b", "host_offload_param_patterns=['(?:^|/)embedding$']"),
+            r"host_offload_param_patterns=",
+        ),
+        (
+            "cli_optimizer_mode",
+            self._init_cfg("model_name=qwen3-0.6b", "selective_host_offload_optimizer_mode=lazy_sparse"),
+            r"selective_host_offload_optimizer_mode='lazy_sparse'",
+        ),
+        (
+            "cli_num_chunks",
+            self._init_cfg("model_name=qwen3-0.6b", "selective_host_offload_num_chunks=8"),
+            r"selective_host_offload_num_chunks=8",
+        ),
+        (
+            "yaml_selective_on",
+            pytypes.SimpleNamespace(
+                model_name="qwen3-0.6b",
+                model_fields_set=set(),
+                selective_host_offload=True,
+                host_offload_param_patterns=["(?:^|/)embedding$"],
+                opt_type="adamw",
+            ),
+            r"selective_host_offload=True",
+        ),
+        (
+            "yaml_optimizer_mode",
+            pytypes.SimpleNamespace(
+                model_name="qwen3-0.6b",
+                model_fields_set=set(),
+                selective_host_offload=False,
+                selective_host_offload_optimizer_mode="streamed_chunks",
+                opt_type="adamw",
+            ),
+            r"selective_host_offload_optimizer_mode='streamed_chunks'",
+        ),
+        (
+            "yaml_patterns_only",
+            pytypes.SimpleNamespace(
+                model_name="qwen3-0.6b",
+                model_fields_set=set(),
+                host_offload_param_patterns=["(?:^|/)embedding$"],
+                opt_type="adamw",
+            ),
+            r"host_offload_param_patterns=",
+        ),
+        (
+            "yaml_num_chunks",
+            pytypes.SimpleNamespace(
+                model_name="qwen3-0.6b",
+                model_fields_set=set(),
+                selective_host_offload_num_chunks=8,
+                opt_type="adamw",
+            ),
+            r"selective_host_offload_num_chunks=8",
+        ),
+    )
+    for case_name, cfg, pattern in active_cases:
+      with self.subTest(case=case_name):
+        with self.assertRaisesRegex(ConfigMigrationError, pattern):
+          from_pyconfig(cfg)
+
   def test_audited_key_sets_match_maxtext_config_schema(self):
     mt_fields = set(config_types.MaxTextConfig.model_fields)
     # pylint: disable=protected-access
