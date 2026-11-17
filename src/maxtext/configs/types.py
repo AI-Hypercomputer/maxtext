@@ -1118,6 +1118,12 @@ def _validate_index_share(cfg: Any) -> None:
   ):
     raise ValueError("`shard_mode='explicit'` is not supported with `decoder_block='glm5'` or `use_index_share=True`.")
 
+  if cfg.use_fast_index_share_mask and not cfg.use_index_share:
+    raise ValueError(
+        "`use_fast_index_share_mask=True` requires `use_index_share=True`. "
+        "Set `use_fast_index_share_mask=False` when disabling `use_index_share`."
+    )
+
   if cfg.use_index_share:
     if not cfg.use_indexer:
       raise ValueError("`use_index_share=True` requires `use_indexer=True`.")
@@ -1200,6 +1206,15 @@ class AttentionIndexer(BaseModel):
       description=(
           "Whether to prune indexer parameters on Shared (S) layers when use_index_share is enabled. "
           "If None, resolves to (not scan_layers) when use_index_share=True, otherwise False."
+      ),
+  )
+  use_fast_index_share_mask: bool = Field(
+      False,
+      description=(
+          "Whether to reconstruct IndexShare sparse masks via a K-minor 2D base-128 radix MXU contraction "
+          "instead of per-row vmapped scatter, with query chunking targeting an 8 MiB TPU VMEM budget "
+          "(falls back to block_q=1 when a single query exceeds 8 MiB). Requires `use_index_share=True`. "
+          "Active only when `hardware='tpu'`; falls back to bit-identical scatter on CPU/GPU."
       ),
   )
 

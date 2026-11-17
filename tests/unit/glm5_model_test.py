@@ -14,7 +14,10 @@
 
 """Targeted CPU unit tests for GLM-5, MLA IndexShare, MoE routing, NNXDecoder, and trainer bias updates."""
 
+import collections
 import copy
+import math
+import re
 import tempfile
 import types
 import unittest
@@ -24,7 +27,7 @@ from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from maxtext.common import common_types
 from maxtext.configs import pyconfig
 from maxtext.layers import attention_mla
@@ -35,9 +38,21 @@ from maxtext.models import deepseek
 from maxtext.models import glm5
 from maxtext.models import models
 from maxtext.trainers.pre_train import train as pre_train
+from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 import numpy as np
 from tests.utils.test_helpers import get_test_config_path  # pylint: disable=no-name-in-module
+
+_COLLECTIVE_HLO_RE = re.compile(r"\b(all-gather|all-reduce|all-to-all|reduce-scatter|collective-permute)(?:-start)?\(")
+_SCATTER_HLO_RE = re.compile(r"=\s*[^\n]*(?<!-)\bscatter\(")
+_HLO_METADATA_RE = re.compile(r",?\s*metadata=\{[^}]*\}")
+
+
+def _normalize_hlo_body(hlo_text: str) -> str:
+  """Extracts HLO computations and strips source/stack metadata so identical programs compare equal."""
+  match = re.search(r"(?m)^(?:ENTRY\s+)?%", hlo_text)
+  body = hlo_text[match.start() :] if match else hlo_text
+  return _HLO_METADATA_RE.sub("", body)
 
 
 def _tiny_glm5_args(
@@ -53,11 +68,17 @@ def _tiny_glm5_args(
     max_prefill_len: int = 4,
     indexer_topk: int = 4,
     indexer_loss_scaling_factor: float = 0.0,
+    indexer_sparse_training: bool = False,
     indexer_use_approx_top_k: bool = False,
     mlp_activations_limit: float = 0.0,
     sparse_matmul: bool = False,
+    remat_policy: str = "none",
+    per_device_batch_size: int = 1,
+    hardware: str | None = None,
+    use_fast_index_share_mask: bool | None = None,
 ) -> list[str]:
   """Builds an ultra-small, multi-device-safe config argument list for GLM-5 unit tests."""
+  max_pos = max(64, seq_len)
   args = [
       "",
       get_test_config_path(),
@@ -67,7 +88,7 @@ def _tiny_glm5_args(
       f"base_output_directory={tmpdir}",
       "run_name=glm5_model_unit",
       "enable_checkpointing=False",
-      "remat_policy=none",
+      f"remat_policy={remat_policy}",
       f"scan_layers={scan_layers}",
       "dtype=float32",
       "weight_dtype=float32",
@@ -90,6 +111,7 @@ def _tiny_glm5_args(
       "indexer_head_dim=4",
       f"indexer_topk={indexer_topk}",
       f"indexer_loss_scaling_factor={indexer_loss_scaling_factor}",
+      f"indexer_sparse_training={indexer_sparse_training}",
       f"indexer_use_approx_top_k={indexer_use_approx_top_k}",
       f"mlp_activations_limit={mlp_activations_limit}",
       f"sparse_matmul={sparse_matmul}",
@@ -100,22 +122,39 @@ def _tiny_glm5_args(
       "n_routing_groups=1",
       "topk_routing_group=1",
       "vocab_size=32",
-      "max_position_embeddings=64",
-      "original_max_position_embeddings=64",
+      f"max_position_embeddings={max_pos}",
+      f"original_max_position_embeddings={max_pos}",
       f"max_prefill_predict_length={max_prefill_len}",
       f"max_target_length={seq_len}",
       "mla_naive_kvcache=False",
-      "per_device_batch_size=1",
+      f"per_device_batch_size={per_device_batch_size}",
   ]
   if model_name == "glm5.2-744b":
     args.append(f"index_share_pattern={pattern}")
   if prune_shared_indexers is not None:
     args.append(f"prune_shared_indexers={prune_shared_indexers}")
+  if hardware is not None:
+    args.append(f"hardware={hardware}")
+  if use_fast_index_share_mask is not None:
+    args.append(f"use_fast_index_share_mask={use_fast_index_share_mask}")
   return args
 
 
 def _make_mesh(cfg) -> Mesh:
   return Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+
+
+def _build_transformer(cfg, mesh: Mesh, params_seed: int, dropout_seed: int, model_mode: str):
+  """Builds a `models.Transformer` under `nnx.jit` to avoid eager op-by-op CPU weight init."""
+  return nnx.jit(
+      lambda: models.Transformer(
+          cfg,
+          mesh=mesh,
+          quant=quantizations.configure_quantization(cfg),
+          rngs=nnx.Rngs(params=params_seed, dropout=dropout_seed),
+          model_mode=model_mode,
+      )
+  )()
 
 
 def _make_mla(
@@ -1151,6 +1190,508 @@ class Glm5ModelLayersCoverageTest(unittest.TestCase):
             model_mode=common_types.MODEL_MODE_TRAIN,
         )
         self.assertEqual(logits_hy4.shape, (batch_hy4, 4, cfg_hy4.vocab_size))
+
+  def test_reconstruct_indexer_mask_radix_mxu_bit_exactness_and_edge_cases(self):
+    """Verifies bit-exact parity of _reconstruct_indexer_mask_radix_mxu vs baseline scatter across edge cases."""
+
+    def _scatter_ref(topk_indices: jax.Array, kv_len: int, dtype) -> jax.Array:
+      val_true = jnp.array(0.0, dtype=dtype)
+      val_false = jnp.array(common_types.DEFAULT_MASK_VALUE, dtype=dtype)
+
+      def _scatter_row(row_indices: jax.Array) -> jax.Array:
+        return jnp.full((kv_len,), val_false, dtype=dtype).at[row_indices].set(val_true)
+
+      return jax.vmap(jax.vmap(_scatter_row))(topk_indices)
+
+    jit_radix = jax.jit(
+        attention_mla._reconstruct_indexer_mask_radix_mxu,
+        static_argnames=("kv_len", "dtype", "batch_shards", "q_shards"),
+    )
+    jit_ref = jax.jit(_scatter_ref, static_argnames=("kv_len", "dtype"))
+
+    rng = np.random.default_rng(12345)
+    int32_min = np.iinfo(np.int32).min
+    int32_max = np.iinfo(np.int32).max
+
+    # 1. Edge values and all three branches (early return, rank-4 chunked, factored chunked) without block_q.
+    #    Explicit integer batch_shards / q_shards > 1 with distinct factor sizes catch axis-order bugs on 1 device.
+    cases = [
+        # (name, indices_np, kv_len, batch_shards, q_shards)
+        (
+            "early_return_edge_values",
+            np.array([[[5, 0, -1, -6, -7, 6, int32_min, int32_max]]], dtype=np.int32),
+            6,
+            1,
+            1,
+        ),
+        (
+            "factored_edge_and_all_oob",
+            np.array(
+                [
+                    [[5, 0, -1, -6, -7, 6, int32_min, int32_max]],
+                    [[int32_min, int32_max, -100, 100, 6, -7, 999, -999]],
+                ],
+                dtype=np.int32,
+            ),
+            6,
+            1,
+            1,
+        ),
+        ("rank4_sharded_b2_q75_kv130", rng.integers(-140, 160, size=(2, 75, 12), dtype=np.int32), 130, 2, 1),
+        ("int16_chunked_rank4", rng.integers(-10, 140, size=(1, 70, 8), dtype=np.int16), 130, 1, 1),
+        # batch_shards=2, local_batch=3, q_shards=3, local_q_len=70 (num_q_chunks=2, q_pad=58): all dims distinct.
+        ("factored_sharded_asymmetric", rng.integers(-140, 160, size=(6, 210, 12), dtype=np.int32), 130, 2, 3),
+        ("factored_local_b1_q_sharded", rng.integers(-140, 160, size=(2, 140, 12), dtype=np.int32), 130, 2, 2),
+    ]
+    for name, idx_np, kv_len, b_shards, q_shards in cases:
+      for dtype in (jnp.bfloat16, jnp.float32):
+        with self.subTest(case=name, dtype=dtype):
+          idx = jnp.asarray(idx_np)
+          got = jit_radix(idx, kv_len=kv_len, dtype=dtype, batch_shards=b_shards, q_shards=q_shards)
+          ref = jit_ref(idx, kv_len=kv_len, dtype=dtype)
+          self.assertEqual(got.dtype, dtype)
+          np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+    # 2. Empty dimensions (k_len=0, q_len=0, kv_len=0, batch=0).
+    for shape, kv_len in (((2, 4, 0), 8), ((2, 0, 4), 8), ((2, 4, 4), 0), ((0, 4, 4), 8)):
+      for dtype in (jnp.bfloat16, jnp.float32):
+        with self.subTest(empty_shape=shape, kv_len=kv_len, dtype=dtype):
+          idx = jnp.zeros(shape, dtype=jnp.int32)
+          got = attention_mla._reconstruct_indexer_mask_radix_mxu(idx, kv_len, dtype=dtype)
+          expected = jnp.full((shape[0], shape[1], kv_len), common_types.DEFAULT_MASK_VALUE, dtype=dtype)
+          self.assertEqual(got.shape, expected.shape)
+          self.assertEqual(got.dtype, dtype)
+          np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+    # 3. Production KV/K scale (S=4096, K=2048 -> block_q=8) with aligned (q=16) and unaligned (q=19) lengths.
+    for q_len in (16, 19):
+      idx_np = rng.integers(0, 4096, size=(1, q_len, 2048), dtype=np.int32)
+      idx_np[0, 0, :10] = [0, 127, 128, 4095, -1, -4096, -4097, 4096, int32_min, int32_max]
+      idx_np[0, -1, :] = int32_max  # all-OOB row
+      idx = jnp.asarray(idx_np)
+      for dtype in (jnp.bfloat16, jnp.float32):
+        with self.subTest(prod_q_len=q_len, dtype=dtype):
+          got = jit_radix(idx, kv_len=4096, dtype=dtype)
+          ref = jit_ref(idx, kv_len=4096, dtype=dtype)
+          np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+    # 4. Non-positive or non-divisible shard counts fail fast.
+    dummy_idx = jnp.zeros((3, 5, 2), dtype=jnp.int32)
+    for bad_b, bad_q in ((0, 1), (-1, 1), (1, 0), (1, -2)):
+      with self.assertRaisesRegex(ValueError, "batch_shards and q_shards must be positive"):
+        attention_mla._reconstruct_indexer_mask_radix_mxu(
+            dummy_idx, 8, dtype=jnp.bfloat16, batch_shards=bad_b, q_shards=bad_q
+        )
+    for bad_b, bad_q in ((2, 1), (1, 2)):
+      with self.assertRaisesRegex(ValueError, "to be divisible by"):
+        attention_mla._reconstruct_indexer_mask_radix_mxu(
+            dummy_idx, 8, dtype=jnp.bfloat16, batch_shards=bad_b, q_shards=bad_q
+        )
+
+    # 5. Long-context query block selection steps down through (64, 32, 16, 8, 4, 2, 1) targeting 8 MiB VMEM.
+    for kv_len, expected_blk in (
+        (4096, 8),
+        (16384, 8),
+        (32768, 4),
+        (65536, 2),
+        (131072, 1),
+        (245760, 1),
+        (524288, 1),
+    ):
+      num_tiles = math.ceil(kv_len / attention_mla._INDEXER_KV_TILE_SIZE)
+      self.assertEqual(attention_mla._select_query_block_size(num_tiles, 2048), expected_blk)
+
+  def test_mla_fast_index_share_mask_parity_and_hardware_gate(self):
+    """Verifies MLA._reconstruct_indexer_mask parity, HLO wiring on TPU, and scatter fallback on CPU."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+
+      def _make_cfg(hardware: str, fast_mask: bool):
+        return pyconfig.initialize(
+            _tiny_glm5_args(
+                tmpdir,
+                scan_layers=False,
+                prune_shared_indexers=False,
+                seq_len=80,
+                indexer_topk=4,
+                indexer_loss_scaling_factor=0.5,
+                hardware=hardware,
+                use_fast_index_share_mask=fast_mask,
+            )
+        )
+
+      cfg_tpu_fast = _make_cfg("tpu", True)
+      cfg_tpu_slow = _make_cfg("tpu", False)
+      cfg_cpu_fast = _make_cfg("cpu", True)
+      cfg_cpu_slow = _make_cfg("cpu", False)
+      mesh = _make_mesh(cfg_tpu_fast)
+      batch = cfg_tpu_fast.global_batch_size_to_train_on
+      seq_len = cfg_tpu_fast.max_target_length
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_tpu_fast.logical_axis_rules):
+        mla_tpu_fast = nnx.jit(lambda: _make_mla(cfg_tpu_fast, mesh))()
+        mla_tpu_slow = nnx.jit(lambda: _make_mla(cfg_tpu_slow, mesh))()
+        mla_cpu_fast = nnx.jit(lambda: _make_mla(cfg_cpu_fast, mesh))()
+        mla_cpu_slow = nnx.jit(lambda: _make_mla(cfg_cpu_slow, mesh))()
+
+        # 1. Bit-exact parity through MLA._reconstruct_indexer_mask (chunked q_len=80 > block_q=64 and short kv_len).
+        rng = np.random.default_rng(7)
+        idx = jnp.asarray(rng.integers(-90, 100, size=(batch, seq_len, 4), dtype=np.int32))
+        causal = jnp.where(jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_)), 0.0, common_types.DEFAULT_MASK_VALUE)
+        attn_mask = jnp.broadcast_to(causal[None, :, :], (batch, seq_len, seq_len)).astype(jnp.float32)
+        pad_mask = jnp.where(jnp.arange(seq_len)[None, :] < seq_len - 8, 0.0, common_types.DEFAULT_MASK_VALUE).astype(
+            jnp.float32
+        )
+        pad_mask = jnp.broadcast_to(pad_mask, (batch, seq_len))
+
+        for am, pm in ((None, None), (attn_mask, None), (None, pad_mask), (attn_mask, pad_mask)):
+          m_fast = jax.jit(lambda x, a, p: mla_tpu_fast._reconstruct_indexer_mask(x, seq_len, a, p))(idx, am, pm)
+          m_slow = jax.jit(lambda x, a, p: mla_tpu_slow._reconstruct_indexer_mask(x, seq_len, a, p))(idx, am, pm)
+          np.testing.assert_array_equal(np.asarray(m_fast), np.asarray(m_slow))
+
+        idx_short = jnp.broadcast_to(jnp.arange(3, dtype=jnp.int32), (batch, 3, 3))
+        self.assertIsNone(mla_tpu_fast._reconstruct_indexer_mask(idx_short, 3, None, None))
+        np.testing.assert_array_equal(
+            np.asarray(mla_tpu_fast._reconstruct_indexer_mask(idx_short, 3, attn_mask[:, :3, :3], pad_mask[:, :3])),
+            np.asarray(mla_tpu_slow._reconstruct_indexer_mask(idx_short, 3, attn_mask[:, :3, :3], pad_mask[:, :3])),
+        )
+
+        # 2. Wiring & hardware-gate HLO checks: hardware="tpu" selects radix-MXU (fewer scatters);
+        #    hardware="cpu" keeps the scatter path even when use_fast_index_share_mask=True.
+        idx_spec = jax.ShapeDtypeStruct((batch, seq_len, cfg_tpu_fast.indexer_topk), jnp.int32)
+
+        def _compile_reconstruct_hlo(mla_obj) -> str:
+          return _normalize_hlo_body(
+              jax.jit(lambda x: mla_obj._reconstruct_indexer_mask(x, seq_len, None, None))
+              .lower(idx_spec)
+              .compile()
+              .as_text()
+          )
+
+        tpu_fast_hlo = _compile_reconstruct_hlo(mla_tpu_fast)
+        tpu_slow_hlo = _compile_reconstruct_hlo(mla_tpu_slow)
+        cpu_fast_hlo = _compile_reconstruct_hlo(mla_cpu_fast)
+        cpu_slow_hlo = _compile_reconstruct_hlo(mla_cpu_slow)
+
+        tpu_fast_scatters = len(_SCATTER_HLO_RE.findall(tpu_fast_hlo))
+        tpu_slow_scatters = len(_SCATTER_HLO_RE.findall(tpu_slow_hlo))
+        cpu_fast_scatters = len(_SCATTER_HLO_RE.findall(cpu_fast_hlo))
+        self.assertEqual(tpu_fast_scatters, 0)
+        self.assertGreater(tpu_slow_scatters, tpu_fast_scatters)
+        self.assertGreater(cpu_fast_scatters, 0)
+        self.assertNotEqual(tpu_fast_hlo, tpu_slow_hlo)
+        self.assertEqual(cpu_fast_hlo, cpu_slow_hlo)
+        self.assertEqual(cpu_fast_hlo, tpu_slow_hlo)
+
+        # 3. Shard resolution helper respects active logical_axis_rules across train / prefill / decode.
+        expected_fsdp = mesh.shape["fsdp"]
+        expected_batch_shards = expected_fsdp if batch % expected_fsdp == 0 else 1
+        self.assertEqual(
+            mla_tpu_fast._resolve_indexer_mask_shards(batch, seq_len, common_types.MODEL_MODE_TRAIN),
+            (expected_batch_shards, 1),
+        )
+        self.assertEqual(
+            mla_tpu_fast._resolve_indexer_mask_shards(batch, seq_len, common_types.MODEL_MODE_PREFILL),
+            (expected_batch_shards, 1),
+        )
+        self.assertEqual(
+            mla_tpu_fast._resolve_indexer_mask_shards(batch, 1, common_types.MODEL_MODE_AUTOREGRESSIVE),
+            (expected_batch_shards, 1),
+        )
+
+  def test_reconstruct_indexer_mask_radix_mxu_cp_and_bloc_zero_collectives(self):
+    """Verifies zero collectives on sharded radix-MXU and model-level collective parity under base CP and ep-as-cp."""
+    if jax.device_count() < 4 or jax.device_count() % 2 != 0:
+      self.skipTest("Requires >= 4 even JAX devices for fsdp x context / ep-as-cp meshes.")
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cfg_cp = pyconfig.initialize(
+          _tiny_glm5_args(
+              tmpdir,
+              scan_layers=False,
+              prune_shared_indexers=True,
+              seq_len=140,
+              indexer_topk=4,
+              hardware="tpu",
+          )
+          + ["ici_context_parallelism=2", "ici_fsdp_parallelism=-1"]
+      )
+      mesh_cp = _make_mesh(cfg_cp)
+      expected_fsdp = jax.device_count() // 2
+      self.assertEqual(mesh_cp.shape["context"], 2)
+      self.assertEqual(mesh_cp.shape["fsdp"], expected_fsdp)
+      batch = cfg_cp.global_batch_size_to_train_on
+      self.assertEqual(batch % expected_fsdp, 0)
+
+      sharding = NamedSharding(mesh_cp, P("fsdp", "context", None))
+      rng = np.random.default_rng(99)
+      kv_len, k_len = 130, 16
+      val_true = jnp.array(0.0, dtype=jnp.bfloat16)
+      val_false = jnp.array(common_types.DEFAULT_MASK_VALUE, dtype=jnp.bfloat16)
+
+      def _scatter_row(row_indices: jax.Array) -> jax.Array:
+        return jnp.full((kv_len,), val_false, dtype=jnp.bfloat16).at[row_indices].set(val_true)
+
+      jit_ref = jax.jit(jax.vmap(jax.vmap(_scatter_row)))
+
+      # 1. Standalone function: FSDP x CP (q_len=256 aligned, q_len=140 unaligned -> local_q_len > block_q=64).
+      for cur_batch, q_len in ((batch, 256), (batch, 140), (expected_fsdp, 140)):
+        with self.subTest(batch=cur_batch, q_len=q_len):
+          idx_np = rng.integers(-140, 160, size=(cur_batch, q_len, k_len), dtype=np.int32)
+          sharded_idx = jax.device_put(jnp.asarray(idx_np), sharding)
+          fn = jax.jit(
+              lambda x: attention_mla._reconstruct_indexer_mask_radix_mxu(
+                  x, kv_len, dtype=jnp.bfloat16, batch_shards=expected_fsdp, q_shards=2
+              ),
+              in_shardings=sharding,
+              out_shardings=sharding,
+          )
+          compiled = fn.lower(sharded_idx).compile()
+          self.assertEqual(_COLLECTIVE_HLO_RE.findall(compiled.as_text()), [])
+          np.testing.assert_array_equal(
+              np.asarray(compiled(sharded_idx)),
+              np.asarray(jit_ref(jnp.asarray(idx_np))),
+          )
+
+      # 2. Pure FSDP (local_batch=1, q_shards=1, unaligned q_len=75 > block_q=64 -> rank-4 branch) emits no collectives.
+      cfg_fsdp = pyconfig.initialize(
+          _tiny_glm5_args(
+              tmpdir,
+              scan_layers=False,
+              prune_shared_indexers=True,
+              seq_len=75,
+              indexer_topk=4,
+              hardware="tpu",
+          )
+      )
+      mesh_fsdp = _make_mesh(cfg_fsdp)
+      fsdp_sharding = NamedSharding(mesh_fsdp, P("fsdp", None, None))
+      idx_fsdp_np = rng.integers(-140, 160, size=(cfg_fsdp.global_batch_size_to_train_on, 75, k_len), dtype=np.int32)
+      sharded_fsdp = jax.device_put(jnp.asarray(idx_fsdp_np), fsdp_sharding)
+      compiled_fsdp = (
+          jax.jit(
+              lambda x: attention_mla._reconstruct_indexer_mask_radix_mxu(
+                  x, kv_len, dtype=jnp.bfloat16, batch_shards=mesh_fsdp.shape["fsdp"], q_shards=1
+              ),
+              in_shardings=fsdp_sharding,
+              out_shardings=fsdp_sharding,
+          )
+          .lower(sharded_fsdp)
+          .compile()
+      )
+      self.assertEqual(_COLLECTIVE_HLO_RE.findall(compiled_fsdp.as_text()), [])
+      np.testing.assert_array_equal(
+          np.asarray(compiled_fsdp(sharded_fsdp)),
+          np.asarray(jit_ref(jnp.asarray(idx_fsdp_np))),
+      )
+
+      # 3. Model-level train-step collective parity (fast vs scatter) under BOTH base CP rules and ep-as-cp.
+      #    seq_len=144 with 2-way sequence sharding gives local_q_len=72 > block_q=64, exercising chunked lax.map.
+      def _compile_train_step_hlo(
+          extra_args: list[str], fast_mask: bool, expected_prefill_shards: tuple[int, int]
+      ) -> str:
+        cfg = pyconfig.initialize(
+            _tiny_glm5_args(
+                tmpdir,
+                scan_layers=True,
+                num_layers=2,
+                first_dense=1,
+                pattern="FS",
+                seq_len=144,
+                indexer_topk=4,
+                sparse_matmul=False,
+                hardware="tpu",
+                use_fast_index_share_mask=fast_mask,
+            )
+            + extra_args
+        )
+        mesh = _make_mesh(cfg)
+        bs = cfg.global_batch_size_to_train_on
+        with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          abs_model = nnx.eval_shape(
+              lambda: models.Transformer(
+                  cfg,
+                  mesh=mesh,
+                  quant=quantizations.configure_quantization(cfg),
+                  rngs=nnx.Rngs(params=1, dropout=2),
+                  model_mode=common_types.MODEL_MODE_TRAIN,
+              )
+          )
+        nnx.pop(abs_model, nnx.Intermediate)
+        nnx.pop(abs_model, attention_mla.indexer_losses)
+        gdef, abs_params, abs_rest = nnx.split(abs_model, nnx.Param, ...)
+        batch_sds = jax.ShapeDtypeStruct((bs, cfg.max_target_length), jnp.int32)
+        batch_spec = {
+            "inputs": batch_sds,
+            "inputs_position": batch_sds,
+            "inputs_segmentation": batch_sds,
+            "targets": batch_sds,
+            "targets_position": batch_sds,
+            "targets_segmentation": batch_sds,
+        }
+        with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          if fast_mask:
+            mla = abs_model.decoder.dense_layers.self_attention
+            self.assertEqual(mla._resolve_indexer_mask_shards(bs, 144, common_types.MODEL_MODE_TRAIN), (expected_fsdp, 2))
+            self.assertEqual(
+                mla._resolve_indexer_mask_shards(bs, 144, common_types.MODEL_MODE_PREFILL), expected_prefill_shards
+            )
+            self.assertEqual(
+                mla._resolve_indexer_mask_shards(bs, 1, common_types.MODEL_MODE_AUTOREGRESSIVE), (expected_fsdp, 1)
+            )
+
+          def _step(p, rest, b):
+            m = nnx.merge(gdef, p, rest, copy=True)
+            loss_val, _ = pre_train.loss_fn(m, cfg, b, None, None, is_train=True)
+            return loss_val
+
+          return jax.jit(jax.value_and_grad(_step, argnums=0)).lower(abs_params, abs_rest, batch_spec).compile().as_text()
+
+      for rule_name, extra_args, prefill_shards in (
+          ("base_fsdp_cp2", ["ici_fsdp_parallelism=-1", "ici_context_parallelism=2"], (expected_fsdp, 2)),
+          (
+              "ep_as_cp_fsdp_ep2",
+              ["custom_mesh_and_rule=ep-as-cp", "ici_fsdp_parallelism=-1", "ici_expert_parallelism=2"],
+              (expected_fsdp, 1),
+          ),
+      ):
+        with self.subTest(model_collectives=rule_name):
+          hlo_fast = _compile_train_step_hlo(extra_args, fast_mask=True, expected_prefill_shards=prefill_shards)
+          hlo_slow = _compile_train_step_hlo(extra_args, fast_mask=False, expected_prefill_shards=prefill_shards)
+          counts_fast = collections.Counter(m.group(1) for m in _COLLECTIVE_HLO_RE.finditer(hlo_fast))
+          counts_slow = collections.Counter(m.group(1) for m in _COLLECTIVE_HLO_RE.finditer(hlo_slow))
+          self.assertLess(len(_SCATTER_HLO_RE.findall(hlo_fast)), len(_SCATTER_HLO_RE.findall(hlo_slow)))
+          self.assertEqual(counts_fast, counts_slow)
+
+  def test_glm52_fast_index_share_mask_fwd_bwd_parity(self):
+    """Verifies bit-exact glm5.2-744b logits/loss/grad parity through chunked MLA with active LM + indexer loss."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # seq_len=80 > block_q=64 reaches both chunked branches through MLA:
+      # - (scan=True,  pdbs=2): factored chunked branch inside nnx.scan + nnx.cond + remat_policy=full.
+      # - (scan=False, pdbs=1): rank-4 chunked branch in unscanned pruned mode + remat_policy=full.
+      # indexer_sparse_training=True + indexer_loss_scaling_factor=0.5 keeps both LM head and indexer KL loss active.
+      for scan_layers, prune_shared, pdbs in ((True, False, 2), (False, True, 1)):
+        with self.subTest(scan_layers=scan_layers, prune_shared_indexers=prune_shared, per_device_batch_size=pdbs):
+          cfg_fast = pyconfig.initialize(
+              _tiny_glm5_args(
+                  tmpdir,
+                  scan_layers=scan_layers,
+                  prune_shared_indexers=prune_shared,
+                  num_layers=4,
+                  first_dense=2,
+                  pattern="FSFS",
+                  seq_len=80,
+                  indexer_topk=4,
+                  indexer_loss_scaling_factor=0.5,
+                  indexer_sparse_training=True,
+                  remat_policy="full",
+                  per_device_batch_size=pdbs,
+                  hardware="tpu",
+                  use_fast_index_share_mask=True,
+              )
+          )
+          cfg_ref = pyconfig.initialize(
+              _tiny_glm5_args(
+                  tmpdir,
+                  scan_layers=scan_layers,
+                  prune_shared_indexers=prune_shared,
+                  num_layers=4,
+                  first_dense=2,
+                  pattern="FSFS",
+                  seq_len=80,
+                  indexer_topk=4,
+                  indexer_loss_scaling_factor=0.5,
+                  indexer_sparse_training=True,
+                  remat_policy="full",
+                  per_device_batch_size=pdbs,
+                  hardware="tpu",
+                  use_fast_index_share_mask=False,
+              )
+          )
+          mesh = _make_mesh(cfg_fast)
+          batch_size = cfg_fast.global_batch_size_to_train_on
+          seq_len = cfg_fast.max_target_length
+          rng = np.random.default_rng(2026)
+          toks = jnp.asarray(rng.integers(1, cfg_fast.vocab_size, size=(batch_size, seq_len), dtype=np.int32))
+          targets = jnp.asarray(rng.integers(1, cfg_fast.vocab_size, size=(batch_size, seq_len), dtype=np.int32))
+          pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
+          seg = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+          one_hot_targets = jax.nn.one_hot(targets, cfg_fast.vocab_size)
+
+          # Build abstract graphdef for cfg_ref outside set_mesh so weights are initialized only once.
+          with nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
+            abs_ref = nnx.eval_shape(
+                lambda cfg_obj=cfg_ref, cur_mesh=mesh: models.Transformer(
+                    cfg_obj,
+                    mesh=cur_mesh,
+                    quant=quantizations.configure_quantization(cfg_obj),
+                    rngs=nnx.Rngs(params=51, dropout=52),
+                    model_mode=common_types.MODEL_MODE_TRAIN,
+                )
+            )
+          nnx.pop(abs_ref, nnx.Intermediate)
+          nnx.pop(abs_ref, attention_mla.indexer_losses)
+          gdef_ref, _, _ = nnx.split(abs_ref, nnx.Param, ...)
+
+          with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_fast.logical_axis_rules):
+            model_fast = _build_transformer(cfg_fast, mesh, 51, 52, common_types.MODEL_MODE_TRAIN)
+            nnx.pop(model_fast, nnx.Intermediate)
+            nnx.pop(model_fast, attention_mla.indexer_losses)
+            gdef_fast, params, rest = nnx.split(model_fast, nnx.Param, ...)
+
+            def _run_fwd_bwd(gdef, cur_params, cur_rest, cur_toks, cur_pos, cur_seg, cur_oh):
+              def _step(p):
+                m = nnx.merge(gdef, p, cur_rest, copy=True)
+                logits = m(
+                    cur_toks,
+                    cur_pos,
+                    decoder_segment_ids=cur_seg,
+                    enable_dropout=False,
+                    model_mode=common_types.MODEL_MODE_TRAIN,
+                )
+                idx_state = nnx.pop(m, attention_mla.indexer_losses).to_pure_dict()
+                nnx.pop(m, nnx.Intermediate)
+                xent, _ = max_utils.cross_entropy_with_logits(logits, cur_oh, z_loss=0.0)
+                xent_mean = jnp.mean(xent)
+                idx_list = maxtext_utils.collect_intermediates_by_suffix(idx_state, "indexer_loss")
+                idx_loss = jnp.mean(jnp.concatenate([jnp.atleast_1d(x) for x in idx_list]))
+                return xent_mean + idx_loss, (logits, xent_mean, idx_loss)
+
+              return jax.jit(jax.value_and_grad(_step, has_aux=True))(cur_params)
+
+            (loss_fast, (logits_fast, xent_fast, idx_loss_fast)), grads_fast = _run_fwd_bwd(
+                gdef_fast, params, rest, toks, pos, seg, one_hot_targets
+            )
+            (loss_ref, (logits_ref, xent_ref, idx_loss_ref)), grads_ref = _run_fwd_bwd(
+                gdef_ref, params, rest, toks, pos, seg, one_hot_targets
+            )
+
+            self.assertEqual(logits_fast.shape, (batch_size, seq_len, cfg_fast.vocab_size))
+            self.assertTrue(np.isfinite(float(loss_fast)))
+            self.assertGreater(float(xent_fast), 0.0)
+            self.assertGreater(float(idx_loss_fast), 0.0)
+            np.testing.assert_array_equal(np.asarray(logits_fast), np.asarray(logits_ref))
+            np.testing.assert_array_equal(np.asarray(loss_fast), np.asarray(loss_ref))
+            np.testing.assert_array_equal(np.asarray(xent_fast), np.asarray(xent_ref))
+            np.testing.assert_array_equal(np.asarray(idx_loss_fast), np.asarray(idx_loss_ref))
+
+            leaves_fast = jax.tree_util.tree_leaves(grads_fast)
+            leaves_ref = jax.tree_util.tree_leaves(grads_ref)
+            self.assertEqual(len(leaves_fast), len(leaves_ref))
+            for gf, gr in zip(leaves_fast, leaves_ref):
+              np.testing.assert_array_equal(np.asarray(gf), np.asarray(gr))
+
+            # Confirm both LM head and donor indexer parameters received non-zero gradients (not dense warm-up).
+            lm_head_grad_norms = [
+                float(np.linalg.norm(np.asarray(v)))
+                for k, v in jax.tree_util.tree_leaves_with_path(grads_fast)
+                if any("logits_dense" in str(part) for part in k)
+            ]
+            idx_grad_norms = [
+                float(np.linalg.norm(np.asarray(v)))
+                for k, v in jax.tree_util.tree_leaves_with_path(grads_fast)
+                if any("indexer" in str(part) for part in k)
+            ]
+            self.assertTrue(any(n > 0.0 for n in lm_head_grad_norms))
+            self.assertTrue(any(n > 0.0 for n in idx_grad_norms))
 
 
 if __name__ == "__main__":
