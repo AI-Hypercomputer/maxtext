@@ -37,6 +37,7 @@ from jax.sharding import NamedSharding
 
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.infra import pipeline as m3_pipeline
 from maxtext.m3.infra import scan as m3_scan
 
 REMAT_POLICIES = m3_core_remat.REMAT_POLICIES
@@ -306,6 +307,8 @@ def apply_remat(model: nnx.Module, remat: Remat | None) -> nnx.Module:
   for path, node in nnx.iter_graph(model):
     if isinstance(node, m3_scan.ScannedLayers):
       scanned_nodes.append(node)
+    elif isinstance(node, m3_pipeline.PipelinedLayers):
+      hook_nodes.append(node)
     elif isinstance(node, nnx.Sequential):
       seq_containers.append((path, node))
     elif isinstance(node, nnx.Module) and callable(getattr(node, "set_remat", None)):

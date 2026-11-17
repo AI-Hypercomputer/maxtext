@@ -76,7 +76,7 @@ MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
     "glm5.3-flash": _FOUR_AXIS_MESH,
     "granite-3.0-1b-a400m": _FOUR_AXIS_MESH,
     "granitemoe": _FOUR_AXIS_MESH,
-    "qwen3-0.6b": m3_sharding.DEFAULT_SHARDING_AXES,
+    "qwen3-0.6b": m3_sharding.MESH_AXIS_NAMES,
     "qwen3-vl-2b": _FOUR_AXIS_MESH,
     "qwen3.8-flash-next": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
     "qwen3.8-flash-next-mini": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
@@ -93,10 +93,10 @@ def _unsupported_model_mesh_settings(config) -> dict[str, object]:
   unsupported: dict[str, object] = {}
   allowed = set(MODEL_SUPPORTED_MESH_AXES[model_name])
   for network in ("ici", "dcn"):
-    for axis in m3_sharding.DEFAULT_SHARDING_AXES:
+    for axis in m3_sharding.MESH_AXIS_NAMES:
       if axis in allowed:
         continue
-      field = f"{network}_{axis}_parallelism"
+      field = m3_sharding.parallelism_field(network, axis)
       val = getattr(config, field, 1)
       if val != 1:
         unsupported[field] = val

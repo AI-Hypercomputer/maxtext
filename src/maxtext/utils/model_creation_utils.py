@@ -738,6 +738,7 @@ def create_model(
   """Instantiates and returns the model object, sharded across the mesh."""
   if config.use_m3_model:
     from maxtext.m3 import models as m3_models  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import pipeline as m3_pipeline  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra import remat as m3_remat  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra import scan as m3_scan  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra.named_scopes import add_named_scopes  # pylint: disable=import-outside-toplevel
@@ -749,6 +750,7 @@ def create_model(
         shard_mode=getattr(config, "shard_mode", "auto"),
     ):
       model = m3_models.create_model(config, mesh, rngs=rngs, quant_mode_str=quant_mode_str)
+      model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=getattr(model, "sharding", None))
       model = m3_scan.maybe_apply_scan(model, config)
       model = m3_remat.maybe_apply_remat(model, config, model_mode=model_mode)
       if model_mode == MODEL_MODE_TRAIN:

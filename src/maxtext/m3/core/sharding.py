@@ -54,22 +54,36 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 from maxtext.common.common_types import CustomRule, ShardMode
 
-# Data, fully-sharded data, tensor and expert parallelism, in mesh order.
+# Data, pipeline-stage, fully-sharded data, tensor and expert parallelism, in
+# mesh order.
 #
 # Order is not cosmetic: it is the order handed to `mesh_utils`, which places
 # axes against the physical topology. Inserting an axis in the middle changes
-# the placement of everything after it.
+# the placement of everything after it (an axis of size 1 changes nothing,
+# which is why `stage` could take legacy's slot behind `data` without moving
+# existing meshes).
 #
 # The names are legacy's rather than abbreviations because the mesh is shared
 # with `maxtext.training_engine.maxtext_engine` (see `m3/README.md`), which
 # reads the data axis by name: on a mesh with no axis called `"data"` it
 # declines Zero-1 (one warning) and deferred gradient all-reduce (silently).
 #
-# Data, pipeline stage (`stage=1` placeholder in legacy mesh order), FSDP
-# (`fsdp` and extra factor `fsdp_transpose`), context, tensor, tensor_sequence,
-# and expert parallelism, in legacy's exact relative mesh order.
+# Data, pipeline stage (`stage`, consumed by `infra.pipeline` rather than
+# `Sharding` rules), FSDP (`fsdp` and extra factor `fsdp_transpose`), context,
+# tensor, tensor_sequence, and expert parallelism, in legacy's exact relative
+# mesh order.
 MESH_AXIS_NAMES = ("data", "stage", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert")
 DEFAULT_SHARDING_AXES = ("data", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert")
+
+# Mesh axes whose legacy config fields are not named after them:
+# `ici_pipeline_parallelism` sizes `stage`.
+_CONFIG_AXIS_NAMES = {"stage": "pipeline"}
+
+
+def parallelism_field(network: str, axis: str) -> str:
+  """The legacy config field that sizes mesh axis `axis` on `network` (`"ici"` or `"dcn"`)."""
+  return f"{network}_{_CONFIG_AXIS_NAMES.get(axis, axis)}_parallelism"
+
 
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
 HYBRID_RING_32X8 = "hybrid_ring_32x8"
@@ -489,6 +503,13 @@ class DefaultSharding(Sharding):
   `1 / tensor_sequence` (mixing `tensor > 1` with `tensor_sequence > 1` retains
   the `tensor` `all-reduce`).
 
+  `stage` appears in no rule. The pipeline (`infra.pipeline`) lays the stacked
+  stage weights and the per-stage activations over it itself, and runs each
+  stage's layers under a `vmap` over that axis, which is where their `batch`
+  constraints would clash with a rule that named it. Outside the pipelined
+  stack (embedding, final norm, logits) the batch is therefore replicated
+  over `stage`.
+
   Two places this follows the design doc rather than legacy's
   `logical_axis_rules`: legacy shards the residual-stream `embed` activation
   and the norm scale over `tensor`, whereas this leaves both replicated over
@@ -839,7 +860,6 @@ _UNSUPPORTED_PARALLELISM_AXES = (
     "sequence",
     "context_usp_ulysses",
     "context_autoregressive",
-    "pipeline",
     "autoregressive",
 )
 
@@ -882,6 +902,17 @@ def unsupported_mesh_settings(config) -> dict[str, Any]:
     if bool(getattr(config, "context_parallel_load_balance", False)):
       unsupported["context_parallel_load_balance"] = True
 
+  pp_active = any(getattr(config, f"{net}_pipeline_parallelism", 1) not in (1, None) for net in ("ici", "dcn"))
+  if pp_active:
+    shard_mode = get_enum(config, "shard_mode", ShardMode.AUTO)
+    if shard_mode != ShardMode.AUTO:
+      unsupported["shard_mode"] = shard_mode.value
+    for network in ("ici", "dcn"):
+      for axis in ("context", "tensor_sequence"):
+        field = f"{network}_{axis}_parallelism"
+        if getattr(config, field, 1) != 1:
+          unsupported[field] = getattr(config, field)
+
   # Registered via `register_model_mesh_validator` at package init (kept decoupled for Bazel strict_deps).
   if _MODEL_MESH_VALIDATOR is not None and getattr(config, "model_name", None) is not None:
     unsupported.update(_MODEL_MESH_VALIDATOR(config))
@@ -891,25 +922,19 @@ def unsupported_mesh_settings(config) -> dict[str, Any]:
 def mesh_from_config(config, devices: Sequence[jax.Device] | None = None) -> Mesh:
   """Builds the mesh `config` describes over `MESH_AXIS_NAMES`.
 
-  Supports `data`, `fsdp`, `fsdp_transpose`, `context`, `tensor`, `tensor_sequence`,
-  and `expert` across ICI and DCN (`stage` is held at 1 until a pipeline transform
-  exists), `shard_mode` (`auto`, or `explicit` on models that support it),
-  `custom_mesh` (`hybrid_ring_64x4` / `hybrid_ring_32x8`), `allow_split_physical_axes`,
-  and `optimize_mesh_for_tpu_v6e`.
+  Supports `data`, `stage` (`ici_pipeline_parallelism` / `dcn_pipeline_parallelism`),
+  `fsdp`, `fsdp_transpose`, `context`, `tensor`, `tensor_sequence`, and `expert`
+  across ICI and DCN, `shard_mode` (`auto`, or `explicit` on models that support
+  it when `stage == 1`), `custom_mesh` (`hybrid_ring_64x4` / `hybrid_ring_32x8`),
+  `allow_split_physical_axes`, and `optimize_mesh_for_tpu_v6e`.
   """
   unsupported = unsupported_mesh_settings(config)
   if unsupported:
     raise ValueError(
         f"m3 builds its mesh over {MESH_AXIS_NAMES}; it does not implement {unsupported} (see m3/README.md)."
     )
-  ici = {
-      axis: (1 if axis == "stage" else getattr(config, f"ici_{axis}_parallelism", -1 if axis == "fsdp" else 1))
-      for axis in MESH_AXIS_NAMES
-  }
-  dcn = {
-      axis: (1 if axis == "stage" else getattr(config, f"dcn_{axis}_parallelism", -1 if axis == "data" else 1))
-      for axis in MESH_AXIS_NAMES
-  }
+  ici = {axis: getattr(config, parallelism_field("ici", axis), -1 if axis == "fsdp" else 1) for axis in MESH_AXIS_NAMES}
+  dcn = {axis: getattr(config, parallelism_field("dcn", axis), -1 if axis == "data" else 1) for axis in MESH_AXIS_NAMES}
   explicit = get_enum(config, "shard_mode", ShardMode.AUTO) == ShardMode.EXPLICIT
   return create_mesh(
       ici=ici,
