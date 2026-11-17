@@ -27,17 +27,24 @@ from flax import nnx
 import jax
 from jax.experimental.topologies import get_topology_desc
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, SingleDeviceSharding
+from jax.sharding import AxisType, Mesh, NamedSharding, SingleDeviceSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
 
-from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_TRAIN
+from maxtext.common import train_state_nnx
+from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_TRAIN, UntrainableParam
 from maxtext.configs import pyconfig
-from maxtext.m3.core.sharding import TensorType, mesh_from_config, sharding_from_config
+from maxtext.m3.core.sharding import (
+    TensorType,
+    allow_unsharded_construction,
+    mesh_from_config,
+    sharding_from_config,
+)
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.m3.infra import quantization as m3_quant
 from maxtext.m3.train import loop
 import optax
+import orbax.checkpoint as ocp
 import pytest
 
 from maxtext.trainers.pre_train import train as legacy_train
@@ -108,12 +115,62 @@ def _tiny_m3_config(output_dir: str, **overrides):
   return pyconfig.initialize(["", get_test_config_path()] + [f"{k}={v}" for k, v in args.items()])
 
 
+_COMPACT_TINY_1L_OVERRIDES = {
+    "base_num_decoder_layers": "1",
+    "scan_layers": "false",
+    "remat_policy": "none",
+    "base_emb_dim": "32",
+    "base_mlp_dim": "64",
+    "base_num_query_heads": "2",
+    "base_num_kv_heads": "2",
+    "head_dim": "16",
+    "vocab_size": "64",
+}
+
+# Keeps native num_experts=8 / num_experts_per_tok=2 to avoid top-1 discrete routing flips in parity tests.
+_COMPACT_QWEN38_OVERRIDES = {
+    "remat_policy": "none",
+    "base_emb_dim": "64",
+    "base_mlp_dim": "64",
+    "base_moe_mlp_dim": "64",
+    "head_dim": "32",
+    "mrope_section": "[2,1,1]",
+    "hc_lowrank": "16",
+    "base_num_query_heads": "2",
+    "base_num_kv_heads": "1",
+    "gdn_key_head_dim": "16",
+    "gdn_value_head_dim": "16",
+    "gdn_num_key_heads": "1",
+    "gdn_num_value_heads": "2",
+    "gdn_chunk_size": "8",
+    "index_n_heads": "1",
+    "index_kv_heads": "1",
+    "index_head_dim": "16",
+    "index_select_block_size": "2",
+    "index_select_budget": "4",
+}
+
+_COMPACT_QWEN38_PLE_OVERRIDES = {
+    **_COMPACT_QWEN38_OVERRIDES,
+    "ple_embed_dim": "64",
+    "ngram_vocab_size_base": "64",
+    "vocab_size": "128",
+}
+
+
 def _param_paths(model: nnx.Module) -> list[tuple]:
   return [path for path, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))]
 
 
 def _param_numpy_map(model: nnx.Module) -> dict[tuple, np.ndarray]:
   return {path: np.asarray(var[...]) for path, var in nnx.to_flat_state(nnx.state(model, nnx.Param))}
+
+
+def materialize_sparse_grad(grad: m3_offload.SparseHostGrad) -> jax.Array:
+  """Scatters a `SparseHostGrad` into a dense `(num_embeddings, features)` array for test assertions."""
+  flat_ids = grad.ids.reshape(-1)
+  flat_dg = grad.d_gathered.reshape(-1, grad.table_shape[1]).astype(grad.grad_dtype)
+  return jnp.zeros(grad.table_shape, dtype=grad.grad_dtype).at[flat_ids].add(flat_dg)
 
 
 class ToMemoryTest(parameterized.TestCase):
@@ -1182,6 +1239,2860 @@ class RuntimeHbmTelemetryTest(parameterized.TestCase):
     # Ensure device matmul compiles and runs without pinned_host memory_space mismatch.
     prod = jax.jit(jnp.matmul)(placed["trainable"].get_raw_value(), placed["frozen"].get_raw_value())
     np.testing.assert_allclose(np.asarray(prod), np.full((4, 4), 4.0, dtype=np.float32))
+
+
+def _qwen38_mini_config(output_dir: str, **overrides):
+  """Creates a compact `qwen3.8-flash-next-mini` M3 configuration for selective offload tests."""
+  args = {
+      "model_name": "qwen3.8-flash-next-mini",
+      "override_model_config": "true",
+      "use_m3_model": "true",
+      "per_device_batch_size": "1",
+      "max_target_length": "16",
+      "steps": "4",
+      "learning_rate": "1e-3",
+      "gradient_clipping_threshold": "1.0",
+      "adam_weight_decay": "0.1",
+      "dtype": "float32",
+      "weight_dtype": "float32",
+      "matmul_precision": "highest",
+      "enable_checkpointing": "false",
+      "base_output_directory": output_dir,
+      "run_name": "m3_selective_offload_test",
+  }
+  num_devices = len(jax.devices())
+  if num_devices >= 4:
+    args["ici_fsdp_parallelism"] = "2"
+    args["ici_expert_parallelism"] = str(num_devices // 2)
+  else:
+    args["ici_fsdp_parallelism"] = str(num_devices)
+  args.update({k: str(v) for k, v in overrides.items()})
+  if (
+      str(args.get("selective_host_offload", "false")).lower() == "true"
+      and "host_offload_param_patterns" not in overrides
+  ):
+    args["host_offload_param_patterns"] = '["(?:^|/)ple_embedding/ngram_embedding/embedding$"]'
+  return pyconfig.initialize(["", get_test_config_path()] + [f"{k}={v}" for k, v in args.items()])
+
+
+_HLO_DEBUG_SECTIONS = frozenset({"FileNames", "FunctionNames", "FileLocations", "StackFrames"})
+_HLO_COMP_DEF_RE = re.compile(r"^(ENTRY\s+)?(%[\w.\-]+)\s*\((.*)\)\s*->\s*(.*\{\s*)$")
+_HLO_PARAM_DECL_RE = re.compile(r"(?:^|(?<=,\s)|(?<=\*/))([A-Za-z_][\w.\-]*)(\s*:)")
+_HLO_STR_OR_IDENT_RE = re.compile(r'"[^"]*"|%([A-Za-z_][\w.\-]*)')
+
+
+def _hlo_comp_stem(name: str) -> str:
+  stem = re.sub(r"\.\d+(?=\.|_spmd\b|$)", "", name)
+  return re.sub(r"\bregion_\d+", "region", stem)
+
+
+def _hlo_ssa_stem(name: str) -> str:
+  return re.sub(r"\.\d+(?=\.|$)", "", name)
+
+
+def _normalize_hlo(hlo_text: str) -> str:
+  """Canonicalizes XLA debug tables and monotonic SSA/subcomputation counters while preserving graph wiring."""
+  lines = hlo_text.splitlines()
+  comp_map: dict[str, str] = {}
+  comp_counts: dict[str, int] = {}
+  for line in lines:
+    m = _HLO_COMP_DEF_RE.match(line.strip())
+    if m:
+      raw_comp = m.group(2)[1:]
+      if raw_comp not in comp_map:
+        stem = _hlo_comp_stem(raw_comp)
+        idx = comp_counts.get(stem, 0)
+        comp_counts[stem] = idx + 1
+        comp_map[raw_comp] = f"{stem}#{idx}"
+
+  out_lines: list[str] = []
+  in_debug_section = False
+  in_comp = False
+  local_map: dict[str, str] = {}
+  local_counts: dict[str, int] = {}
+
+  def _map_local(raw_name: str) -> str:
+    if raw_name in comp_map:
+      return comp_map[raw_name]
+    if raw_name not in local_map:
+      stem = _hlo_ssa_stem(raw_name)
+      idx = local_counts.get(stem, 0)
+      local_counts[stem] = idx + 1
+      local_map[raw_name] = f"{stem}#{idx}"
+    return local_map[raw_name]
+
+  def _replace_param(pm: re.Match[str]) -> str:
+    return f"{_map_local(pm.group(1))}{pm.group(2)}"
+
+  def _replace_ident(im: re.Match[str]) -> str:
+    return f"%{_map_local(im.group(1))}" if im.group(1) is not None else im.group(0)
+
+  for line in lines:
+    stripped = line.strip()
+    if not in_comp:
+      if stripped in _HLO_DEBUG_SECTIONS:
+        in_debug_section = True
+        continue
+      if in_debug_section:
+        if not stripped or re.match(r"^\d+\s+", stripped):
+          continue
+        in_debug_section = False
+      if stripped.startswith("HloModule "):
+        line = re.sub(r"^(\s*HloModule\s+)\S+?,", r"\1<module>,", line, count=1)
+        out_lines.append(line)
+        continue
+
+    m = _HLO_COMP_DEF_RE.match(stripped)
+    if m:
+      in_comp = True
+      local_map.clear()
+      local_counts.clear()
+      entry_prefix = m.group(1) or ""
+      comp_canon = comp_map[m.group(2)[1:]]
+      params_str = _HLO_PARAM_DECL_RE.sub(_replace_param, m.group(3))
+      out_lines.append(f"{entry_prefix}%{comp_canon} ({params_str}) -> {m.group(4).rstrip()}")
+      continue
+
+    if in_comp and (stripped == "}" or stripped.startswith("},")):
+      in_comp = False
+      out_lines.append(line)
+      continue
+
+    if in_comp:
+      line = re.sub(r"\s*\bstack_frame_id=\d+", "", line)
+      line = re.sub(r",?\s*metadata=\{[^}]*\}", "", line)
+      line = _HLO_STR_OR_IDENT_RE.sub(_replace_ident, line)
+    if stripped or (out_lines and out_lines[-1] != ""):
+      out_lines.append(line)
+
+  return "\n".join(out_lines)
+
+
+class SelectiveHostOffloadTest(parameterized.TestCase):
+  """Tests pattern-selected pinned-host offload for large embedding tables (e.g. Qwen3.8 PLE)."""
+
+  def setUp(self):
+    super().setUp()
+    self.enterContext(nnx.use_eager_sharding(True))
+
+  def _assert_device_host_compute_pair(self, *, use_legacy_fallback: bool) -> None:
+    """Verifies `_device_host_compute` output memory spaces and values for `compute_on2` or legacy fallback."""
+    # pylint: disable=protected-access
+    import types  # pylint: disable=import-outside-toplevel
+
+    @contextlib.contextmanager
+    def _legacy_cm(compute_type: str):  # pylint: disable=unused-argument
+      yield
+
+    real_dec = m3_offload._COMPUTE_ON_DECORATOR
+    self.assertIsNotNone(real_dec)
+    if use_legacy_fallback:
+      compute_on_mod = types.SimpleNamespace(compute_on=_legacy_cm)
+      self.assertIsNone(m3_offload._resolve_compute_on_decorator(compute_on_mod))
+    else:
+      compute_on_mod = types.SimpleNamespace(compute_on=_legacy_cm, compute_on2=real_dec)
+      self.assertIs(m3_offload._resolve_compute_on_decorator(compute_on_mod), real_dec)
+
+    @m3_offload._device_host_compute(
+        out_memory_spaces=(jax.memory.Space.Device, jax.memory.Space.Host),
+        compute_on_mod=compute_on_mod,
+    )
+    def _pair(x: jax.Array):
+      doubled = x * 2.0
+      return doubled, doubled + 1.0
+
+    dev0 = jax.local_devices()[0]
+    in_sharding = (
+        SingleDeviceSharding(dev0) if use_legacy_fallback else SingleDeviceSharding(dev0, memory_kind="pinned_host")
+    )
+    x_in = jax.device_put(jnp.array([1.0, 3.0], dtype=jnp.float32), in_sharding)
+    y_dev, y_host = jax.jit(_pair)(x_in)
+    self.assertEqual(y_dev.sharding.memory_kind, "device")
+    self.assertEqual(y_host.sharding.memory_kind, "pinned_host")
+    np.testing.assert_allclose(np.asarray(y_dev), np.array([2.0, 6.0], dtype=np.float32))
+    np.testing.assert_allclose(np.asarray(y_host), np.array([3.0, 7.0], dtype=np.float32))
+
+  def test_device_host_compute_compat_across_jax_versions(self):
+    """Verifies `_device_host_compute` handles `compute_on2` (`jax 0.11.0+`)."""
+    self._assert_device_host_compute_pair(use_legacy_fallback=False)
+
+  def test_device_host_compute_compat_across_jax_versions_legacy_fallback(self):
+    """Verifies `_device_host_compute` falls back cleanly to context-manager `compute_on`."""
+    self._assert_device_host_compute_pair(use_legacy_fallback=True)
+
+  def test_validation_fails_closed(self):
+    out_dir = self.create_tempdir().full_path
+    with self.assertRaisesRegex(ValueError, "host_offload_param_patterns"):
+      _qwen38_mini_config(out_dir, selective_host_offload="true", host_offload_param_patterns="[]")
+    with self.assertRaisesRegex(ValueError, "requires non-empty host_offload_param_patterns"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "model_name=qwen3.8-flash-next-mini",
+              "override_model_config=true",
+              "use_m3_model=true",
+              "enable_checkpointing=false",
+              f"base_output_directory={out_dir}",
+              "run_name=qwen38_requires_explicit_patterns",
+              "selective_host_offload=true",
+          ]
+      )
+    with self.assertRaisesRegex(ValueError, "parameter_memory_host_offload"):
+      _qwen38_mini_config(out_dir, selective_host_offload="true", parameter_memory_host_offload="true")
+
+    cfg_unmatched = _tiny_m3_config(
+        out_dir,
+        **_COMPACT_TINY_1L_OVERRIDES,
+        selective_host_offload="true",
+        host_offload_param_patterns='["nonexistent_param_path_xyz$"]',
+    )
+    mesh = mesh_from_config(cfg_unmatched)
+    with jax.set_mesh(mesh):
+      with self.assertRaisesRegex(ValueError, "matched 0 parameters"):
+        loop.setup_model(cfg_unmatched, mesh)
+
+    with self.assertRaises(ValueError):
+      _qwen38_mini_config(
+          out_dir,
+          selective_host_offload="true",
+          selective_host_offload_optimizer_mode="unknown_mode",
+      )
+    with self.assertRaisesRegex(ValueError, "requires use_m3_model=True"):
+      pyconfig.initialize(
+          ["", get_test_config_path()],
+          base_output_directory=out_dir,
+          run_name="legacy_selective_offload_test",
+          skip_jax_distributed_system=True,
+          use_m3_model=False,
+          selective_host_offload=True,
+          host_offload_param_patterns=["(?:^|/)embedding$"],
+      )
+    with self.assertRaisesRegex(ValueError, r"lora\.enable_lora"):
+      _qwen38_mini_config(
+          out_dir,
+          selective_host_offload="true",
+          lora={"enable_lora": True, "lora_rank": 8, "lora_alpha": 16.0, "lora_module_path": ".*"},
+      )
+
+    from maxtext.configs import types as cfg_types  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.configs.config import TrainerConfig  # pylint: disable=import-outside-toplevel
+
+    with self.assertRaisesRegex(ValueError, "cannot be combined with parameter_memory_host_offload"):
+      TrainerConfig(
+          selective_host_offload=True,
+          parameter_memory_host_offload=True,
+          host_offload_param_patterns=["(?:^|/)ple_embedding/ngram_embedding/embedding$"],
+      )
+    both_cfg = TrainerConfig.model_construct(
+        selective_host_offload=True,
+        parameter_memory_host_offload=True,
+        host_offload_param_patterns=["(?:^|/)embedding$"],
+    )
+    with self.assertRaisesRegex(ValueError, "cannot be combined with parameter_memory_host_offload"):
+      m3_offload.maybe_offload_parameters(nnx.Embed(8, 4, rngs=nnx.Rngs(0)), both_cfg)
+    with self.assertRaisesRegex(ValueError, "requires non-empty host_offload_param_patterns"):
+      TrainerConfig(selective_host_offload=True)
+    with self.assertRaisesRegex(ValueError, "not supported with opt_type='muon'"):
+      _qwen38_mini_config(out_dir, selective_host_offload="true", opt_type="muon")
+    with self.assertRaisesRegex(ValueError, "not supported with opt_type='muon'"):
+      TrainerConfig(
+          selective_host_offload=True,
+          host_offload_param_patterns=["(?:^|/)ple_embedding/ngram_embedding/embedding$"],
+          opt_type="muon",
+      )
+    with self.assertRaisesRegex(ValueError, "not supported with param_update_stochastic_rounding=True"):
+      _qwen38_mini_config(out_dir, selective_host_offload="true", param_update_stochastic_rounding="true")
+    with self.assertRaisesRegex(
+        ValueError,
+        "selective_host_offload=True is not supported on the post-training RL path",
+    ):
+      cfg_types.RLConfig(
+          model_name="qwen3-8b",
+          tokenizer_path="src/maxtext/assets/tokenizers/tokenizer.llama2",
+          selective_host_offload=True,
+          host_offload_param_patterns=["(?:^|/)embedding$"],
+      )
+
+    class _DictTupleMod(nnx.Module):
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.embeds = nnx.Dict({"ple": nnx.Embed(16, 8, rngs=rngs)})
+        self.embed_tuple = nnx.data((self.embeds["ple"],))
+
+    dt_mod = _DictTupleMod(nnx.Rngs(0))
+    dt_cfg = TrainerConfig(
+        selective_host_offload=True,
+        host_offload_param_patterns=[r"(?:embeds/ple|embed_tuple/0)/embedding$"],
+    )
+    dt_off = m3_offload.maybe_offload_parameters(dt_mod, dt_cfg)
+    self.assertIsInstance(dt_off.embeds["ple"], m3_offload.HostOffloadedEmbed)
+    self.assertIs(dt_off.embed_tuple[0], dt_off.embeds["ple"])
+
+  def test_selective_offload_fails_closed_instead_of_silent_fallback(self):
+    """Verifies pre-gather shape mismatch and dense `lazy_sparse` raise `ValueError` instead of silent fallback."""
+
+    class _FailMod(nnx.Module):
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.emb = nnx.Embed(16, 4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+    class _FailCfg:
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload = True
+      host_offload_param_patterns = ("^emb/embedding$",)
+      selective_host_offload_optimizer_mode = "lazy_sparse"
+      selective_host_offload_num_chunks = 2
+
+    model = m3_offload.maybe_offload_parameters(_FailMod(nnx.Rngs(0)), _FailCfg())
+    ple_embeds = m3_offload._collect_host_embeds(model)  # pylint: disable=protected-access
+    self.assertEqual(len(ple_embeds), 1)
+    ple_path, ple_embed, _ = ple_embeds[0]
+    dummy_pre_ids = jnp.zeros((2, 4), dtype=jnp.int32)
+    dummy_pre_vals = jnp.zeros((2, 4, ple_embed.features), dtype=jnp.float32)
+    with m3_offload._pregathered_context({ple_path: (dummy_pre_ids, dummy_pre_vals)}):  # pylint: disable=protected-access
+      with self.assertRaisesRegex(ValueError, "pre-gather shape mismatch"):
+        ple_embed(jnp.zeros((2, 5), dtype=jnp.int32))
+
+    cfg_ls = _FailCfg()
+    with self.assertRaisesRegex(ValueError, "incompatible with dense pinned_host gradients"):
+      m3_offload.make_optimizer(model, optax.adamw(1e-3), cfg_ls, dense_host_grads=True)
+
+    opt_ls = m3_offload.make_optimizer(model, optax.adamw(1e-3), cfg_ls)
+    dense_grads = jax.tree.map(
+        lambda v: (
+            v.replace(
+                m3_offload.to_memory(jnp.zeros(v.shape, dtype=v.dtype), "pinned_host")
+                if m3_offload._is_host_leaf(v)  # pylint: disable=protected-access
+                else jnp.zeros(v.shape, dtype=v.dtype)
+            )
+            if isinstance(v, nnx.Variable)
+            else jnp.zeros(v.shape, dtype=v.dtype)
+        ),
+        nnx.state(model, nnx.Param),
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    with self.assertRaisesRegex(ValueError, "requires SparseHostGrad"):
+      opt_ls.update(model, dense_grads)
+
+  def test_selective_offload_fails_closed_instead_of_silent_fallback_engine(self):
+    """Verifies `AbstractMaxTextEngine` rejects `lazy_sparse` instead of falling back silently."""
+    import importlib.util  # pylint: disable=import-outside-toplevel
+
+    if importlib.util.find_spec("tunix") is not None:
+      from maxtext.training_engine import maxtext_engine_compile  # pylint: disable=import-outside-toplevel
+
+      out_dir = self.create_tempdir().full_path
+      cfg_eng_ls = _tiny_m3_config(
+          out_dir,
+          scan_layers="true",
+          selective_host_offload="true",
+          host_offload_param_patterns="['^token_embedder/embedding$']",
+          selective_host_offload_optimizer_mode="lazy_sparse",
+      )
+      mesh = mesh_from_config(cfg_eng_ls)
+      with self.assertRaisesRegex(ValueError, "incompatible with dense pinned_host gradients"):
+        maxtext_engine_compile.AbstractMaxTextEngine(cfg_eng_ls, mesh)
+
+  def test_sharded_2d_embed_gather_sqnorm_clip_and_optimizer_modes(self):
+    """Tests 2-axis row-sharded P(('fsdp', 'ep'), None) table with non-divisible n_local and duplicate IDs."""
+    devices = np.array(jax.devices())
+    if len(devices) >= 4:
+      mesh = Mesh(devices[:4].reshape(2, 2), ("fsdp", "ep"))
+      row_spec = ("fsdp", "ep")
+      n_local = 37  # Odd & non-divisible by num_chunks=5 (mirrors 320,001,920 / 128 = 2,500,015).
+      vocab_size = n_local * 4
+    else:
+      mesh = Mesh(devices.reshape(-1, 1), ("fsdp", "ep"))
+      row_spec = ("fsdp",)
+      n_local = 37
+      vocab_size = n_local * len(devices)
+    width = 16
+
+    class _ToyEmbedModel(nnx.Module):
+      """Minimal embedding + linear test module."""
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.ple_embedding = nnx.Embed(
+            num_embeddings=vocab_size,
+            features=width,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            embedding_init=nnx.initializers.normal(0.1),
+            rngs=rngs,
+        )
+        self.proj = nnx.Linear(width, width, use_bias=False, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+      def __call__(self, inputs: jax.Array) -> jax.Array:
+        return self.proj(self.ple_embedding(inputs))
+
+    class _ToyCfg:
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload = True
+      host_offload_param_patterns = ("(?:^|/)ple_embedding/embedding$",)
+      selective_host_offload_optimizer_mode = "host_compute"
+      selective_host_offload_num_chunks = 5
+
+    def _build(selective: bool, opt_mode: str = "host_compute"):
+      model = _ToyEmbedModel(nnx.Rngs(0))
+      sh_tbl = NamedSharding(mesh, P(row_spec, None))
+      model.ple_embedding.embedding.set_metadata("out_sharding", P(row_spec, None))
+      model.ple_embedding.embedding.set_raw_value(jax.device_put(model.ple_embedding.embedding.get_raw_value(), sh_tbl))
+      model.proj.kernel.set_raw_value(
+          jax.device_put(model.proj.kernel.get_raw_value(), NamedSharding(mesh, P(None, None)))
+      )
+
+      base_tx = optax.adamw(learning_rate=1e-2, weight_decay=0.1)
+      if not selective:
+        tx = optax.chain(optax.clip_by_global_norm(0.5), base_tx)
+        return model, nnx.Optimizer(model, tx, wrt=nnx.Param)
+      cfg = _ToyCfg()
+      cfg.selective_host_offload_optimizer_mode = opt_mode
+      model = m3_offload.maybe_offload_parameters(model, cfg)
+      opt = m3_offload.make_optimizer(model, base_tx, cfg, clip_max_norm=0.5)
+      return model, opt
+
+    def _loss(m, batch):
+      return jnp.mean(m(batch["inputs"]) ** 2)
+
+    @nnx.jit(donate_argnums=(0, 1))
+    def _step(m, opt, batch):
+      if m3_offload.has_selective_host_offload(m):
+        loss, grads = m3_offload.value_and_grad(_loss, m, batch, input_tokens=batch["inputs"])
+      else:
+        loss, grads = nnx.value_and_grad(_loss)(m, batch)
+      opt.update(m, grads)
+      return loss
+
+    with jax.set_mesh(mesh):
+      m_ref, opt_ref = _build(False)
+      m_hc, opt_hc = _build(True, "host_compute")
+      m_sc, opt_sc = _build(True, "streamed_chunks")
+      m_ls, opt_ls = _build(True, "lazy_sparse")
+
+      # Construct batches with explicit duplicate row IDs across shards and untouched rows.
+      batches = []
+      for s in range(3):
+        raw_ids = jax.random.randint(jax.random.key(50 + s), (4, 8), 0, vocab_size, dtype=jnp.int32)
+        # Force duplicate hits on row 3 and row n_local + 2 across shards.
+        raw_ids = raw_ids.at[:, :2].set(jnp.array([3, min(n_local + 2, vocab_size - 1)], dtype=jnp.int32))
+        batches.append({"inputs": jax.device_put(raw_ids, NamedSharding(mesh, P(None, None)))})
+
+      # Step-0 exact gradient and global-norm parity (including duplicate-ID accumulation).
+      l_ref0, g_ref0 = nnx.value_and_grad(_loss)(m_ref, batches[0])
+      l_hc0, g_hc0 = m3_offload.value_and_grad(_loss, m_hc, batches[0], input_tokens=batches[0]["inputs"])
+      np.testing.assert_allclose(float(l_hc0), float(l_ref0), rtol=1e-6, atol=1e-6)
+      norm_ref = float(m3_offload.l2norm_pytree(g_ref0))
+      norm_hc = float(m3_offload.l2norm_pytree(g_hc0))
+      np.testing.assert_allclose(norm_hc, norm_ref, rtol=1e-5, atol=1e-6)
+
+      # Run 3 optimizer steps across all modes.
+      losses_ref, losses_hc, losses_sc, losses_ls = [], [], [], []
+      for b in batches:
+        losses_ref.append(float(_step(m_ref, opt_ref, b)))
+        losses_hc.append(float(_step(m_hc, opt_hc, b)))
+        losses_sc.append(float(_step(m_sc, opt_sc, b)))
+        losses_ls.append(float(_step(m_ls, opt_ls, b)))
+
+      np.testing.assert_allclose(losses_hc, losses_ref, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(losses_sc, losses_ref, rtol=1e-5, atol=1e-5)
+      p_ref = _param_numpy_map(m_ref)
+      p_hc = _param_numpy_map(m_hc)
+      p_sc = _param_numpy_map(m_sc)
+      p_ls = _param_numpy_map(m_ls)
+      for path in p_ref:
+        np.testing.assert_allclose(p_hc[path], p_ref[path], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(p_sc[path], p_ref[path], rtol=1e-5, atol=1e-5)
+
+      # Verify opt-in lazy_sparse intentionally skips weight decay on untouched rows (documenting deviation).
+      emb_path = ("ple_embedding", "embedding")
+      touched = set(int(x) for b in batches for x in np.asarray(b["inputs"]).reshape(-1))
+      untouched = [i for i in range(vocab_size) if i not in touched]
+      self.assertNotEmpty(untouched)
+      # Dense AdamW decayed untouched rows; lazy_sparse left them untouched, so they must diverge.
+      untouched_diff = float(np.max(np.abs(p_ls[emb_path][untouched] - p_ref[emb_path][untouched])))
+      self.assertGreater(untouched_diff, 1e-4)
+
+      # Negative controls executing real m3_offload: bypassing step-1 AdamW bias correction (pre-advancing
+      # ScaleByAdamState count so 1 - beta^t ~ 1) or perturbing SparseHostGrad.d_gathered before opt.update
+      # breaks step-1 parity against the dense reference far above tolerance.
+      m_ref1, opt_ref1 = _build(False)
+      _step(m_ref1, opt_ref1, batches[0])
+      p_ref1 = _param_numpy_map(m_ref1)
+
+      m_nobc, opt_nobc = _build(True, "host_compute")
+      found_count = False
+      for leaf in jax.tree.leaves(opt_nobc.opt_state, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+        if isinstance(leaf, nnx.Variable):
+          val = leaf.get_raw_value()
+          if jnp.issubdtype(val.dtype, jnp.integer) and val.ndim == 0:
+            leaf.set_raw_value(jax.device_put(jnp.asarray(100_000, dtype=val.dtype), val.sharding))
+            found_count = True
+      self.assertTrue(found_count)
+      _step(m_nobc, opt_nobc, batches[0])
+      self.assertFalse(np.allclose(_param_numpy_map(m_nobc)[emb_path], p_ref1[emb_path], rtol=1e-5, atol=1e-5))
+
+      m_pert, opt_pert = _build(True, "host_compute")
+      _, g_pert = m3_offload.value_and_grad(_loss, m_pert, batches[0], input_tokens=batches[0]["inputs"])
+      sparse_hits = 0
+
+      def _perturb_sparse(x):
+        nonlocal sparse_hits
+        if isinstance(x, m3_offload.SparseHostGrad):
+          sparse_hits += 1
+          return x.with_d_gathered(x.d_gathered + jnp.asarray(0.1, dtype=x.d_gathered.dtype))
+        return x
+
+      g_pert = jax.tree.map(_perturb_sparse, g_pert, is_leaf=lambda x: isinstance(x, m3_offload.SparseHostGrad))
+      self.assertGreater(sparse_hits, 0)
+      opt_pert.update(m_pert, g_pert)
+      self.assertFalse(np.allclose(_param_numpy_map(m_pert)[emb_path], p_ref1[emb_path], rtol=1e-5, atol=1e-5))
+
+    # Verify row-sharded `streamed_chunks` also isolates inside `jax.shard_map` when called OUTSIDE
+    # `with jax.set_mesh(mesh):` (emitting 0 MegaScale collectives and matching captured param sqnorm).
+    if len(devices) >= 2:
+      with jax.set_mesh(mesh):
+        m_ref_no_ctx, opt_ref_no_ctx = _build(False)
+        m_sc_no_ctx, opt_sc_no_ctx = _build(True, "streamed_chunks")
+        m_ls_no_ctx, opt_ls_no_ctx = _build(True, "lazy_sparse")
+
+      @nnx.jit(donate_argnums=(0, 1))
+      def _step_capture(m, opt, batch):
+        if m3_offload.has_selective_host_offload(m):
+          loss, grads = m3_offload.value_and_grad(_loss, m, batch, input_tokens=batch["inputs"])
+          with m3_offload.capture_host_param_sqnorms() as sq_map:
+            opt.update(m, grads)
+          assert sq_map, "capture_host_param_sqnorms() did not populate sq_map"
+          pnorm = m3_offload.l2norm_pytree_with_overrides(nnx.state(m, nnx.Param), sq_map)
+        else:
+          loss, grads = nnx.value_and_grad(_loss)(m, batch)
+          opt.update(m, grads)
+          pnorm = m3_offload.l2norm_pytree(nnx.state(m, nnx.Param))
+        return loss, pnorm
+
+      self.assertTrue(jax.sharding.get_abstract_mesh().empty)
+      compiled_no_ctx = _step_capture.lower(m_sc_no_ctx, opt_sc_no_ctx, batches[0]).compile()
+      self.assertNotIn("MegaScaleCollective", compiled_no_ctx.as_text())
+      compiled_ls_no_ctx = _step_capture.lower(m_ls_no_ctx, opt_ls_no_ctx, batches[0]).compile()
+      self.assertNotIn("MegaScaleCollective", compiled_ls_no_ctx.as_text())
+      _, pn_ls0 = _step_capture(m_ls_no_ctx, opt_ls_no_ctx, batches[0])
+      with jax.set_mesh(mesh):
+        expected_pn_ls0 = float(m3_offload.l2norm_pytree(nnx.state(m_ls_no_ctx, nnx.Param)))
+      np.testing.assert_allclose(float(pn_ls0), expected_pn_ls0, rtol=1e-5, atol=1e-5)
+      for b in batches:
+        l_r, pn_r = _step_capture(m_ref_no_ctx, opt_ref_no_ctx, b)
+        l_s, pn_s = _step_capture(m_sc_no_ctx, opt_sc_no_ctx, b)
+        np.testing.assert_allclose(float(l_s), float(l_r), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(float(pn_s), float(pn_r), rtol=1e-5, atol=1e-5)
+      p_r_map = _param_numpy_map(m_ref_no_ctx)
+      p_s_map = _param_numpy_map(m_sc_no_ctx)
+      for path in p_r_map:
+        np.testing.assert_allclose(p_s_map[path], p_r_map[path], rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      ("scanned", True),
+  )
+  def test_qwen38_mini_loop_parity_and_memory_kind(self, scan_layers: bool):
+    """Verifies 2-step `loop.train_step` trajectory parity, post-step `pinned_host` invariants, and PLE perturbation."""
+    out_dir = self.create_tempdir().full_path
+    cfg_off = _qwen38_mini_config(
+        out_dir,
+        max_target_length="8",
+        mtp_num_layers="0",
+        steps="2",
+        scan_layers=str(scan_layers).lower(),
+        selective_host_offload="false",
+        **_COMPACT_QWEN38_PLE_OVERRIDES,
+    )
+    cfg_on = _qwen38_mini_config(
+        out_dir,
+        max_target_length="8",
+        mtp_num_layers="0",
+        steps="2",
+        scan_layers=str(scan_layers).lower(),
+        selective_host_offload="true",
+        **_COMPACT_QWEN38_PLE_OVERRIDES,
+    )
+    mesh = mesh_from_config(cfg_off)
+    sharding = sharding_from_config(cfg_off)
+
+    with jax.set_mesh(mesh):
+      m_off, opt_off = loop.setup_model(cfg_off, mesh, sharding)
+      m_on, opt_on = loop.setup_model(cfg_on, mesh, sharding)
+      self.assertEqual(_param_paths(m_on), _param_paths(m_off))
+
+      # 2-step exact AdamW trajectory parity (step-0 elementwise <= 1e-6; 2-step Frobenius <= 1e-5).
+      losses_off, losses_on = [], []
+      for step in range(2):
+        batch = loop.make_synthetic_batch(cfg_off, mesh, sharding, jax.random.key(10 + step))
+        losses_off.append(float(loop.train_step(m_off, opt_off, batch)))
+        losses_on.append(float(loop.train_step(m_on, opt_on, batch)))
+        if step == 0:
+          p_off0 = _param_numpy_map(m_off)
+          p_on0 = _param_numpy_map(m_on)
+          for path in p_off0:
+            np.testing.assert_allclose(p_on0[path], p_off0[path], rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(losses_on, losses_off, rtol=1e-5, atol=1e-5)
+      p_off = _param_numpy_map(m_off)
+      p_on = _param_numpy_map(m_on)
+      for path in p_off:
+        rel_frob = float(np.linalg.norm(p_on[path] - p_off[path]) / max(float(np.linalg.norm(p_off[path])), 1.0))
+        self.assertLess(rel_frob, 1e-5, f"Frobenius drift too large on {path}: {rel_frob:.2e}")
+        np.testing.assert_allclose(p_on[path], p_off[path], rtol=1e-4, atol=1e-4)
+
+      # Post-step memory_kind invariants: ONLY PLE weight + its mu/nu remain in pinned_host.
+      ple_paths = m3_offload.selected_host_param_paths(m_on)
+      for path, var in nnx.to_flat_state(nnx.state(m_on, nnx.Param)):
+        mk = var.get_raw_value().sharding.memory_kind
+        if tuple(path) in ple_paths:
+          self.assertEqual(mk, "pinned_host")
+        else:
+          self.assertIn(mk, (None, "device"))
+      post_host_opt = 0
+      for path, leaf in jax.tree_util.tree_leaves_with_path(
+          opt_on.opt_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+      ):
+        raw = leaf.get_raw_value()
+        if not hasattr(raw, "ndim") or raw.ndim == 0:
+          continue
+        key_t = tuple(m3_offload._key_value(k) for k in path)  # pylint: disable=protected-access
+        is_sel = m3_offload._is_matching_opt_leaf(key_t, ple_paths) is not None  # pylint: disable=protected-access
+        if is_sel:
+          self.assertEqual(raw.sharding.memory_kind, "pinned_host")
+          post_host_opt += 1
+        else:
+          self.assertIn(raw.sharding.memory_kind, (None, "device"))
+      self.assertEqual(post_host_opt, 2)
+
+      # Negative control: reuse compiled `loop.train_step` on copied state so perturbing PLE breaks parity.
+      step0_batch = loop.make_synthetic_batch(cfg_off, mesh, sharding, jax.random.key(10))
+      gdef_on, st_on = nnx.split((m_on, opt_on))
+      st_pert = jax.tree.map(
+          lambda x: jax.device_put(np.asarray(x), x.sharding) if isinstance(x, jax.Array) else x, st_on
+      )
+      m_pert, opt_pert = nnx.merge(gdef_on, st_pert, copy=True)
+      unperturbed_loss = float(loop.train_step(m_on, opt_on, step0_batch))
+      ple_path = next(iter(ple_paths))
+      ple_var = dict(nnx.to_flat_state(nnx.state(m_pert, nnx.Param)))[ple_path]
+      ple_var.set_raw_value(m3_offload.to_memory(ple_var.get_raw_value() + 1.0, "pinned_host"))
+      perturbed_loss = float(loop.train_step(m_pert, opt_pert, step0_batch))
+      self.assertGreater(abs(perturbed_loss - unperturbed_loss), 1e-3)
+
+  def test_default_off_hlo_byte_identical(self):
+    """Verifies `selective_host_offload=False` with patterns set emits byte-identical HLO, while `True` differs."""
+    out_dir = self.create_tempdir().full_path
+    common_kw = {
+        **_COMPACT_QWEN38_PLE_OVERRIDES,
+        "base_num_decoder_layers": "1",
+        "inhomogeneous_layer_cycle_interval": "1",
+        "ple_layer_id": "0",
+        "mtp_num_layers": "0",
+        "max_target_length": "8",
+        "scan_layers": "false",
+        "sparse_matmul": "false",
+        "use_tokamax_gmm": "false",
+        "use_gmm_v2": "false",
+    }
+    pat = '["(?:^|/)token_embedder/embedding$"]'
+    cfg_default = _qwen38_mini_config(out_dir, selective_host_offload="false", **common_kw)
+    cfg_with_pat = _qwen38_mini_config(
+        out_dir, selective_host_offload="false", host_offload_param_patterns=pat, **common_kw
+    )
+    cfg_selective_on = _qwen38_mini_config(
+        out_dir, selective_host_offload="true", host_offload_param_patterns=pat, **common_kw
+    )
+    self.assertEmpty(cfg_default.host_offload_param_patterns)
+    self.assertNotEmpty(cfg_with_pat.host_offload_param_patterns)
+    mesh = mesh_from_config(cfg_default)
+    sharding = sharding_from_config(cfg_default)
+    b_sh = NamedSharding(mesh, loop.batch_spec(sharding))
+    bs = (int(cfg_default.global_batch_size_to_train_on), int(cfg_default.max_target_length))
+    batch = {k: jax.ShapeDtypeStruct(bs, jnp.int32, sharding=b_sh) for k in ("inputs", "targets", "positions")}
+
+    def _compile_hlo(cfg):
+      with jax.set_mesh(mesh):
+        m, opt = nnx.eval_shape(lambda: loop.setup_model(cfg, mesh, sharding))
+        return _normalize_hlo(loop.train_step.lower(m, opt, batch).compile().as_text())
+
+    hlo_default = _compile_hlo(cfg_default)
+    self.assertEqual(hlo_default, _compile_hlo(cfg_with_pat))
+    self.assertNotEqual(hlo_default, _compile_hlo(cfg_selective_on))
+
+  def test_dual_drivers_and_transform_composition(self):
+    """Verifies legacy `train.py` driver loss/grad-norm/param-norm parity, placement, and negative control."""
+    out_dir = self.create_tempdir().full_path
+
+    def _run_legacy(selective: bool):
+      cfg = _tiny_m3_config(
+          out_dir,
+          **_COMPACT_TINY_1L_OVERRIDES,
+          max_target_length="8",
+          per_device_batch_size="1",
+          steps="2",
+          dataset_type="synthetic",
+          selective_host_offload=str(selective).lower(),
+          host_offload_param_patterns='["^token_embedder/embedding$"]',
+      )
+      mesh = mesh_from_config(cfg)
+      with jax.set_mesh(mesh):
+        (
+            _,
+            _,
+            state_mesh_shardings,
+            _,
+            mesh,
+            _,
+            data_iter,
+            _,
+            _,
+            _,
+            train_state,
+        ) = train_utils.setup_train_loop(cfg, None, mesh=mesh)
+        jit_model, state = nnx.split(train_state)
+        p_step, _ = train_utils.jit_train_and_eval_step(
+            cfg, jit_model, mesh, state, state_mesh_shardings, legacy_train.train_step
+        )
+        losses, gnorms, raw_gnorms, pnorms = [], [], [], []
+        for _ in range(2):
+          batch = next(data_iter)
+          state, metrics = p_step(state, batch)
+          losses.append(float(metrics["scalar"]["learning/loss"]))
+          gnorms.append(float(metrics["scalar"]["learning/grad_norm"]))
+          raw_gnorms.append(float(metrics["scalar"]["learning/raw_grad_norm"]))
+          pnorms.append(float(metrics["scalar"]["learning/param_norm"]))
+        return mesh, data_iter, p_step, state, losses, gnorms, raw_gnorms, pnorms
+
+    _, _, _, _, l_off, gn_off, rgn_off, pn_off = _run_legacy(False)
+    mesh_on, data_iter, p_step, st_on, l_on, gn_on, rgn_on, pn_on = _run_legacy(True)
+    np.testing.assert_allclose(l_on, l_off, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(gn_on, gn_off, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(rgn_on, rgn_off, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(pn_on, pn_off, rtol=1e-4, atol=1e-4)
+
+    host_m = [
+        x for x in jax.tree.leaves(st_on.model) if hasattr(x, "sharding") and x.sharding.memory_kind == "pinned_host"
+    ]
+    dev_m = [x for x in jax.tree.leaves(st_on.model) if hasattr(x, "sharding") and x.sharding.memory_kind == "device"]
+    host_o = [
+        x
+        for x in jax.tree.leaves(st_on.optimizer)
+        if hasattr(x, "sharding") and getattr(x, "ndim", 0) > 0 and x.sharding.memory_kind == "pinned_host"
+    ]
+    dev_o = [
+        x
+        for x in jax.tree.leaves(st_on.optimizer)
+        if hasattr(x, "sharding") and getattr(x, "ndim", 0) > 0 and x.sharding.memory_kind == "device"
+    ]
+    self.assertLen(host_m, 1)
+    self.assertGreater(len(dev_m), 5)
+    self.assertLen(host_o, 2)
+    self.assertGreater(len(dev_o), 5)
+
+    # Negative control: perturbing the offloaded table must break loss, grad_norm, and param_norm parity.
+    def _clone_leaf(leaf, *, perturb_host: bool):
+      if isinstance(leaf, nnx.Variable):
+        raw = leaf.get_raw_value()
+        arr = np.asarray(raw)
+        if perturb_host and isinstance(leaf, m3_offload.HostOffloadedParam):
+          arr = arr * 0.01 + np.arange(arr.size, dtype=arr.dtype).reshape(arr.shape) * 0.01
+        val = jax.device_put(arr, raw.sharding) if getattr(raw, "sharding", None) is not None else jnp.asarray(arr)
+        return leaf.replace(val)
+      return leaf
+
+    with jax.set_mesh(mesh_on):
+      st_pert = jax.tree.map(
+          lambda leaf: _clone_leaf(leaf, perturb_host=True),
+          st_on,
+          is_leaf=lambda x: isinstance(x, nnx.Variable),
+      )
+      ctrl_batch = next(data_iter)
+      _, m_unpert = p_step(st_on, ctrl_batch)
+      _, m_pert = p_step(st_pert, ctrl_batch)
+    self.assertGreater(abs(float(m_pert["scalar"]["learning/loss"]) - float(m_unpert["scalar"]["learning/loss"])), 1e-3)
+    self.assertGreater(
+        abs(float(m_pert["scalar"]["learning/raw_grad_norm"]) - float(m_unpert["scalar"]["learning/raw_grad_norm"])),
+        1e-2,
+    )
+    self.assertGreater(
+        abs(float(m_pert["scalar"]["learning/param_norm"]) - float(m_unpert["scalar"]["learning/param_norm"])), 1e-2
+    )
+
+  def _compile_tpu7x_selective_ple(
+      self,
+      out_dir: str,
+      topo,
+      *,
+      selective: bool,
+      opt_mode: str = "host_compute",
+      row_shard_ple: bool = False,
+      ngram_vocab_size_base: int = 140000,
+      make_ngram_vocab_size_divisible_by: int | None = None,
+  ):
+    """Compiles Qwen3.8 mini PLE offload on virtual `tpu7x-8` and returns memory analysis, report row, and HLO."""
+    extra_overrides = {}
+    if make_ngram_vocab_size_divisible_by is not None:
+      extra_overrides["make_ngram_vocab_size_divisible_by"] = str(make_ngram_vocab_size_divisible_by)
+    cfg = _qwen38_mini_config(
+        out_dir,
+        **{**_COMPACT_QWEN38_OVERRIDES, "remat_policy": "full"},
+        num_experts="2",
+        num_experts_per_tok="1",
+        base_num_decoder_layers="1",
+        inhomogeneous_layer_cycle_interval="1",
+        ple_layer_id="0",
+        ple_embed_dim="256",
+        max_target_length="8",
+        mtp_num_layers="0",
+        compile_topology="tpu7x-8",
+        ici_fsdp_parallelism="4",
+        ici_expert_parallelism="2",
+        scan_layers="false",
+        sparse_matmul="false",
+        use_tokamax_gmm="false",
+        use_gmm_v2="false",
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        ngram_vocab_size_base=str(ngram_vocab_size_base),
+        selective_host_offload=str(selective).lower(),
+        selective_host_offload_optimizer_mode=opt_mode,
+        selective_host_offload_num_chunks="8",
+        **extra_overrides,
+    )
+    tpu_mesh = mesh_from_config(cfg, devices=topo.devices)
+    sharding = sharding_from_config(cfg)
+    with jax.set_mesh(tpu_mesh):
+      data_spec = sharding("tokens", ("batch", "length"), TensorType.ACTIVATION)
+      data_sharding = NamedSharding(tpu_mesh, data_spec)
+      batch_shape = (int(cfg.per_device_batch_size) * len(topo.devices), int(cfg.max_target_length))
+      batch = {
+          "inputs": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
+          "targets": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
+          "positions": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
+      }
+      abs_model, abs_opt = nnx.eval_shape(lambda: loop.setup_model(cfg, tpu_mesh))
+      ple_paths = m3_offload._match_param_paths(  # pylint: disable=protected-access
+          nnx.state(abs_model, nnx.Param),
+          cfg.host_offload_param_patterns or ["(?:^|/)ple_embedding/ngram_embedding/embedding$"],
+      )
+      self.assertLen(ple_paths, 1)
+      emb_var = dict(nnx.to_flat_state(nnx.state(abs_model, nnx.Param)))[next(iter(ple_paths))]
+      emb_sds = emb_var.get_raw_value()
+      if row_shard_ple:
+        emb_kind = emb_sds.sharding.memory_kind
+        emb_var.set_metadata("out_sharding", P("fsdp", None))
+        emb_sds = jax.ShapeDtypeStruct(
+            emb_sds.shape,
+            emb_sds.dtype,
+            sharding=NamedSharding(tpu_mesh, P("fsdp", None), memory_kind=emb_kind),
+        )
+        emb_var.set_raw_value(emb_sds)
+        for leaf in jax.tree.leaves(abs_opt.opt_state, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+          if isinstance(leaf, nnx.Variable):
+            raw = leaf.get_raw_value()
+            if hasattr(raw, "shape") and raw.shape == emb_sds.shape:
+              leaf.set_raw_value(
+                  jax.ShapeDtypeStruct(
+                      raw.shape,
+                      raw.dtype,
+                      sharding=NamedSharding(tpu_mesh, P("fsdp", None), memory_kind=raw.sharding.memory_kind),
+                  )
+              )
+      shard_shape = emb_sds.sharding.shard_shape(emb_sds.shape)
+      per_chip_table_bytes = int(np.prod(shard_shape)) * int(jnp.dtype(emb_sds.dtype).itemsize)
+      print(
+          f"tpu7x_selective_ple selective={selective} opt_mode={opt_mode} "
+          f"global_shape={emb_sds.shape} shard_shape={shard_shape} per_chip_table_bytes={per_chip_table_bytes}"
+      )
+      compiled = loop.train_step.lower(abs_model, abs_opt, batch).compile()
+    rows = memory_report.memory_report({"update": compiled}, {})
+    return compiled.memory_analysis(), rows[0], compiled.as_text() or ""
+
+  @pytest.mark.tpu_backend
+  @parameterized.named_parameters(
+      ("host_compute", "host_compute"),
+  )
+  def test_tpu7x_aot_selective_ple_offload_reduces_hbm_without_dense_grad(self, opt_mode: str):
+    """Compiles 8-way row-sharded Qwen3.8 mini PLE offload on virtual `tpu7x-8` and checks HBM drop."""
+    os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+    out_dir = self.create_tempdir().full_path
+    topo = _get_tpu7x8_topology()
+
+    mem_off, row_off, _ = self._compile_tpu7x_selective_ple(
+        out_dir,
+        topo,
+        selective=False,
+        ngram_vocab_size_base=800000,
+        make_ngram_vocab_size_divisible_by=128,
+    )
+    _, row_sel, hlo_sel = self._compile_tpu7x_selective_ple(
+        out_dir,
+        topo,
+        selective=True,
+        opt_mode=opt_mode,
+        row_shard_ple=False,
+        ngram_vocab_size_base=800000,
+        make_ngram_vocab_size_divisible_by=128,
+    )
+    self.assertEqual(int(mem_off.host_argument_size_in_bytes), 0)
+    self.assertNotIn("MegaScaleCollective", hlo_sel)
+    arg_drop = int(row_off.argument) - row_sel.argument
+    self.assertGreater(arg_drop, 140 * 1024 * 1024)
+    self.assertEqual(row_sel.host_argument, arg_drop)
+    self.assertEqual(row_sel.host_alias, row_sel.host_argument)
+    self.assertLess(row_sel.device_total, int(row_off.device_total) - 100 * 1024 * 1024)
+    self.assertLessEqual(row_sel.host_temp, row_sel.host_argument)
+
+  @pytest.mark.tpu_backend
+  def test_tpu7x_aot_row_sharded_selective_ple_streamed_chunks(self):
+    """Verifies row-sharded (`P('fsdp', None)`) `streamed_chunks` emits 0 MegaScale ops and cuts HBM."""
+    os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+    out_dir = self.create_tempdir().full_path
+    topo = _get_tpu7x8_topology()
+
+    _, row_off_sharded, _ = self._compile_tpu7x_selective_ple(out_dir, topo, selective=False, row_shard_ple=True)
+    _, row_sc_sharded, hlo_sc_sharded = self._compile_tpu7x_selective_ple(
+        out_dir, topo, selective=True, opt_mode="streamed_chunks", row_shard_ple=True
+    )
+
+    self.assertNotIn("MegaScaleCollective", hlo_sc_sharded)
+    sharded_arg_drop = row_off_sharded.argument - row_sc_sharded.argument
+    self.assertGreater(sharded_arg_drop, 35 * 1024 * 1024)
+    self.assertEqual(row_sc_sharded.host_argument, sharded_arg_drop)
+    self.assertEqual(row_sc_sharded.host_alias, row_sc_sharded.host_argument)
+    self.assertLess(row_sc_sharded.device_total, row_off_sharded.device_total)
+    jax_ver = tuple(int(part) for part in jax.__version__.split(".")[:2] if part.isdigit())
+    if jax_ver >= (0, 12):
+      self.assertEqual(row_sc_sharded.host_temp, 0)
+      self.assertLess(row_sc_sharded.device_total, row_off_sharded.device_total - 80 * 1024 * 1024)
+    else:
+      self.assertLessEqual(row_sc_sharded.host_temp, 2 * row_sc_sharded.host_argument + 1024 * 1024)
+      self.assertLess(row_sc_sharded.host_temp, 90 * 1024 * 1024)
+
+  def test_explicit_sharding_and_engine_zero1(self):
+    """Verifies tied `qwen3-0.6b` under `shard_mode='explicit'` in `loop.py` and fail-closed `lazy_sparse`."""
+    out_dir = self.create_tempdir().full_path
+    dp = str(len(jax.devices()))
+
+    tiny_kw = {
+        **_COMPACT_TINY_1L_OVERRIDES,
+        "per_device_batch_size": "1",
+        "max_target_length": "8",
+        "shard_mode": "explicit",
+        "ici_data_parallelism": dp,
+        "ici_fsdp_parallelism": "1",
+        "ici_tensor_parallelism": "1",
+    }
+
+    cfg_tied_ref = _tiny_m3_config(out_dir, selective_host_offload="false", **tiny_kw)
+    mesh = mesh_from_config(cfg_tied_ref)
+    sharding = sharding_from_config(cfg_tied_ref)
+    with jax.set_mesh(mesh):
+      m_ref, opt_ref = loop.setup_model(cfg_tied_ref, mesh, sharding)
+      batch_tied = loop.make_synthetic_batch(cfg_tied_ref, mesh, sharding, jax.random.key(0))
+      loss_tied_ref = float(loop.train_step(m_ref, opt_ref, batch_tied))
+
+    cfg_tied = _tiny_m3_config(
+        out_dir,
+        selective_host_offload="true",
+        host_offload_param_patterns="['^token_embedder/embedding$']",
+        selective_host_offload_optimizer_mode="host_compute",
+        **tiny_kw,
+    )
+    with jax.set_mesh(mesh):
+      m_t, opt_t = loop.setup_model(cfg_tied, mesh, sharding)
+      loss_t = float(loop.train_step(m_t, opt_t, batch_tied))
+    np.testing.assert_allclose(loss_t, loss_tied_ref, rtol=1e-5, atol=1e-5, err_msg="tied explicit host_compute")
+
+    cfg_tied_ls = _tiny_m3_config(
+        out_dir,
+        selective_host_offload="true",
+        host_offload_param_patterns="['^token_embedder/embedding$']",
+        selective_host_offload_optimizer_mode="lazy_sparse",
+        **tiny_kw,
+    )
+    with self.assertRaisesRegex(ValueError, "SparseHostGrad"):
+      with jax.set_mesh(mesh):
+        m_ls, opt_ls = loop.setup_model(cfg_tied_ls, mesh, sharding)
+        loop.train_step(m_ls, opt_ls, batch_tied)
+
+  def test_explicit_sharding_untied_size1_axes_all_modes_parity(self):
+    """Verifies untied `HostOffloadedEmbed` on a size-1-axis `AxisType.Explicit` mesh with `host_compute`."""
+    devs = np.array(jax.devices())
+    exp_mesh = Mesh(
+        devs.reshape((len(devs), 1, 1)),
+        ("data", "fsdp", "tensor"),
+        axis_types=(jax.sharding.AxisType.Explicit,) * 3,
+    )
+
+    class _UntiedExpModel(nnx.Module):
+      """Minimal untied embedding + linear head with explicit size-1 axis metadata."""
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.emb = nnx.Embed(
+            num_embeddings=64,
+            features=16,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            embedding_metadata={"out_sharding": P("tensor", "fsdp")},
+            rngs=rngs,
+        )
+        self.w = nnx.Param(
+            jax.random.normal(rngs.params(), (16, 32), dtype=jnp.float32),
+            out_sharding=P("fsdp", "tensor"),
+        )
+
+      def __call__(self, toks: jax.Array) -> jax.Array:
+        if isinstance(self.emb, m3_offload.HostOffloadedEmbed):
+          x = self.emb(toks)
+        else:
+          x = self.emb.embedding[...].at[toks].get(out_sharding=P("data", None, "fsdp"))
+        return jnp.einsum("bsd,do->bso", x, self.w[...], out_sharding=P("data", None, "tensor"))
+
+    class _UntiedCfg:
+      """Minimal selective offload config for `_UntiedExpModel`."""
+
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload = True
+      host_offload_param_patterns = ("^emb/embedding$",)
+      selective_host_offload_optimizer_mode = "host_compute"
+      selective_host_offload_num_chunks = 4
+
+    def _u_loss(mod, b):
+      return jnp.mean(mod(b["inputs"]) ** 2)
+
+    with jax.set_mesh(exp_mesh):
+      b_exp = {
+          "inputs": jax.device_put(
+              jax.random.randint(jax.random.key(5), (len(devs), 8), 0, 64, dtype=jnp.int32),
+              NamedSharding(exp_mesh, P("data", None)),
+          )
+      }
+      m_uref = _UntiedExpModel(nnx.Rngs(0))
+      opt_uref = nnx.Optimizer(m_uref, optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1e-2)), wrt=nnx.Param)
+
+      @nnx.jit
+      def _u_ref_step(mod, opt_inst, batch_in):
+        loss_val, grads_val = nnx.value_and_grad(_u_loss)(mod, batch_in)
+        opt_inst.update(mod, grads_val)
+        return loss_val
+
+      loss_uref0 = float(_u_ref_step(m_uref, opt_uref, b_exp))
+      loss_uref1 = float(_u_ref_step(m_uref, opt_uref, b_exp))
+
+      ucfg = _UntiedCfg()
+      m_u = m3_offload.maybe_offload_parameters(_UntiedExpModel(nnx.Rngs(0)), ucfg)
+      opt_u = m3_offload.make_optimizer(m_u, optax.adamw(1e-2), ucfg, clip_max_norm=1.0)
+
+      @nnx.jit
+      def _u_step(mod, opt_inst, batch_in):
+        loss_val, grads_val = m3_offload.value_and_grad(_u_loss, mod, batch_in, input_tokens=batch_in["inputs"])
+        opt_inst.update(mod, grads_val)
+        return loss_val
+
+      loss_u0 = float(_u_step(m_u, opt_u, b_exp))
+      loss_u1 = float(_u_step(m_u, opt_u, b_exp))
+      np.testing.assert_allclose(loss_u0, loss_uref0, rtol=1e-5, atol=1e-5, err_msg="untied explicit s0")
+      np.testing.assert_allclose(loss_u1, loss_uref1, rtol=1e-5, atol=1e-5, err_msg="untied explicit s1")
+
+  @parameterized.named_parameters(
+      ("skip_nan", True),
+  )
+  def test_engine_explicit_sharding_zero1_selective_offload(self, skip_nan: bool):
+    """Verifies `MaxTextTrainingEngine` `shard_mode='explicit'` + ZeRO-1 loss parity under selective offload."""
+    import importlib.util  # pylint: disable=import-outside-toplevel
+
+    if importlib.util.find_spec("tunix") is None:
+      self.skipTest("tunix not installed in this environment")
+    from maxtext.training_engine import maxtext_engine  # pylint: disable=import-outside-toplevel
+
+    out_dir = self.create_tempdir().full_path
+    dp = str(len(jax.devices()))
+    tiny_kw = {
+        **_COMPACT_TINY_1L_OVERRIDES,
+        "per_device_batch_size": "1",
+        "max_target_length": "8",
+        "shard_mode": "explicit",
+        "ici_data_parallelism": dp,
+        "ici_fsdp_parallelism": "1",
+        "ici_tensor_parallelism": "1",
+    }
+    cfg_base = _tiny_m3_config(out_dir, selective_host_offload="false", **tiny_kw)
+    mesh = mesh_from_config(cfg_base)
+
+    def _run_zero1_engine(selective: bool):
+      cfg_e = _tiny_m3_config(
+          out_dir,
+          shard_optimizer_over_data="true",
+          skip_step_on_nan=str(skip_nan).lower(),
+          selective_host_offload=str(selective).lower(),
+          host_offload_param_patterns="['^token_embedder/embedding$']" if selective else "[]",
+          **tiny_kw,
+      )
+      eng = maxtext_engine.MaxTextTrainingEngine(cfg_e, mesh=mesh)
+      bs = cfg_e.global_batch_size_to_train_on
+      seq = cfg_e.max_target_length
+      data_sh = NamedSharding(mesh, P("data", None))
+      losses = []
+      for step in range(2):
+        toks = jax.device_put(
+            jax.random.randint(jax.random.key(10 + step), (bs, seq), 0, cfg_e.vocab_size, dtype=jnp.int32),
+            data_sh,
+        )
+        pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (bs, seq)), data_sh)
+        seg = jax.device_put(jnp.ones((bs, seq), dtype=jnp.int32), data_sh)
+        batch = {
+            "inputs": toks,
+            "targets": jnp.roll(toks, -1, axis=-1),
+            "inputs_position": pos,
+            "targets_position": pos,
+            "inputs_segmentation": seg,
+            "targets_segmentation": seg,
+        }
+        if step == 0:
+          eng.compile(batch)
+        eng.fwd_bwd(batch)
+        eng.update()
+        m_out = eng.get_metrics()
+        lk = next(iter(m_out.weighted_metrics))
+        losses.append(
+            float(jnp.sum(m_out.weighted_metrics[lk].unreduced_sum) / jnp.sum(m_out.weighted_metrics[lk].denominator))
+        )
+      return losses
+
+    np.testing.assert_allclose(_run_zero1_engine(True), _run_zero1_engine(False), rtol=1e-5, atol=1e-5)
+
+  @pytest.mark.tpu_backend
+  def test_tpu7x_engine_zero1_selective_offload_emits_zero_megascale_collectives(self):
+    """Verifies AbstractMaxTextEngine ZeRO-1 + selective_host_offload on tpu7x-8 emits zero MegaScale ops."""
+    import importlib.util  # pylint: disable=import-outside-toplevel
+
+    if importlib.util.find_spec("tunix") is None:
+      self.skipTest("tunix not installed in this environment")
+    from maxtext.training_engine import maxtext_engine_compile  # pylint: disable=import-outside-toplevel
+
+    os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+    out_dir = self.create_tempdir().full_path
+    cfg = _tiny_m3_config(
+        out_dir,
+        model_name="qwen3-0.6b",
+        compile_topology="tpu7x-8",
+        compile_topology_num_slices="1",
+        shard_mode="explicit",
+        ici_data_parallelism="4",
+        ici_fsdp_parallelism="1",
+        ici_tensor_parallelism="2",
+        shard_optimizer_over_data="true",
+        selective_host_offload="true",
+        host_offload_param_patterns="['^token_embedder/embedding$']",
+        per_device_batch_size="1",
+        max_target_length="32",
+    )
+    tpu_mesh = train_compile.get_topology_mesh(cfg)
+    eng = maxtext_engine_compile.AbstractMaxTextEngine(cfg, tpu_mesh)
+    compiled = eng.compile_kernels(maxtext_engine_compile.get_shaped_micro_batch(cfg))
+    self.assertNotEmpty(compiled)
+    for step_name, comp in compiled.items():
+      self.assertEqual((comp.as_text() or "").count("MegaScaleCollective"), 0, f"MegaScaleCollective in {step_name}")
+
+    def _uses_data(spec: P) -> bool:
+      return any(ax == "data" or (isinstance(ax, tuple) and "data" in ax) for ax in spec)
+
+    opt_avals = [
+        a for a in jax.tree.leaves(eng.train_state_avals()["optimizer"]) if getattr(a, "sharding", None) is not None
+    ]
+    self.assertTrue(
+        any(getattr(a.sharding, "memory_kind", None) != "pinned_host" and _uses_data(a.sharding.spec) for a in opt_avals)
+    )
+    self.assertTrue(
+        any(
+            getattr(a.sharding, "memory_kind", None) == "pinned_host" and not _uses_data(a.sharding.spec)
+            for a in opt_avals
+        )
+    )
+
+  def test_skip_step_on_spikes_and_non2d_fail_closed(self):
+    """Verifies non-2D fail-closed validation, forced NaN spike skipping, and duplicate-ID `step_diagnostics`."""
+    from maxtext.optimizers import optimizers as mt_optimizers  # pylint: disable=import-outside-toplevel
+
+    out_dir = self.create_tempdir().full_path
+    cfg_1d = _tiny_m3_config(
+        out_dir,
+        selective_host_offload="true",
+        host_offload_param_patterns="['.*norm/scale$']",
+    )
+    mesh_1d = mesh_from_config(cfg_1d)
+    with jax.set_mesh(mesh_1d):
+      with self.assertRaisesRegex(ValueError, "2D"):
+        model_creation_utils.create_model(cfg_1d, mesh_1d, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+
+    # Reject moe_dropless_fallback='step' with selective_host_offload=True, and reject non-nnx.Embed 2D matches.
+    with self.assertRaisesRegex(ValueError, "selective_host_offload"):
+      _qwen38_mini_config(
+          out_dir,
+          ici_fsdp_parallelism="1",
+          ici_tensor_parallelism="1",
+          ici_expert_parallelism=str(max(2, len(jax.devices()))),
+          ragged_buffer_factor="1.5",
+          use_ring_of_experts="true",
+          use_ragged_sort="true",
+          selective_host_offload="true",
+          host_offload_param_patterns="['.*embed.*']",
+          moe_dropless_fallback="step",
+      )
+    cfg_non_emb = _tiny_m3_config(
+        out_dir,
+        scan_layers="false",
+        selective_host_offload="true",
+        host_offload_param_patterns="['.*wi_0/kernel$']",
+    )
+    with jax.set_mesh(mesh_1d):
+      with self.assertRaisesRegex(ValueError, "nnx.Embed"):
+        model_creation_utils.create_model(cfg_non_emb, mesh_1d, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+
+    class _SpikeToyMod(nnx.Module):
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.emb = nnx.Embed(16, 4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+        self.lin = nnx.Linear(4, 2, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+      def __call__(self, toks: jax.Array) -> jax.Array:
+        return jnp.mean(self.lin(self.emb(toks)) ** 2)
+
+    class _SpikeCfg:
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload = True
+      host_offload_param_patterns = ("^emb/embedding$",)
+      selective_host_offload_optimizer_mode = "host_compute"
+      selective_host_offload_num_chunks = 2
+
+    mesh_sp = Mesh(np.array(jax.devices()[:2]), ("fsdp",))
+    with jax.set_mesh(mesh_sp):
+      m_sp = m3_offload.maybe_offload_parameters(_SpikeToyMod(nnx.Rngs(0)), _SpikeCfg())
+      opt_sp = m3_offload.make_optimizer(
+          m_sp,
+          mt_optimizers.skip_step_on_spikes(optax.adamw(1e-2), interval=4, scaling_factor=1.0),
+          _SpikeCfg(),
+      )
+      toks_sp = jnp.array([[1, 3], [5, 7]], dtype=jnp.int32)
+      _, grads_sp = m3_offload.value_and_grad(lambda m, t: m(t), m_sp, toks_sp, input_tokens=toks_sp)
+      p_before = np.asarray(m_sp.emb.embedding.get_raw_value()).copy()
+      opt_sp.update(m_sp, grads_sp, loss=jnp.float32(jnp.nan), grad_norm=jnp.float32(1.0))
+      self.assertTrue(bool(opt_sp.opt_state["is_skipped"][Ellipsis]))
+      np.testing.assert_array_equal(np.asarray(m_sp.emb.embedding.get_raw_value()), p_before)
+
+      cfg_sp_opt = _SpikeCfg()
+      cfg_sp_opt.optimizer_memory_host_offload = True
+      m_sp2 = m3_offload.maybe_offload_parameters(_SpikeToyMod(nnx.Rngs(1)), cfg_sp_opt)
+      opt_sp2 = m3_offload.make_optimizer(
+          m_sp2,
+          mt_optimizers.skip_step_on_spikes(optax.adamw(1e-2), interval=4, scaling_factor=1.0),
+          cfg_sp_opt,
+      )
+      self.assertEqual(opt_sp2.opt_state["losses"][Ellipsis].shape, (4,))
+      self.assertEqual(opt_sp2.opt_state["losses"].get_metadata("memory_kind"), "device")
+      for _ in range(4):
+        opt_sp2.update(m_sp2, grads_sp, loss=jnp.float32(1.0), grad_norm=jnp.float32(1.0))
+      self.assertFalse(bool(opt_sp2.opt_state["is_skipped"][Ellipsis]))
+      p2_before = np.asarray(m_sp2.emb.embedding.get_raw_value()).copy()
+      opt_sp2.update(m_sp2, grads_sp, loss=jnp.float32(100.0), grad_norm=jnp.float32(1.0))
+      self.assertTrue(bool(opt_sp2.opt_state["is_skipped"][Ellipsis]))
+      np.testing.assert_array_equal(np.asarray(m_sp2.emb.embedding.get_raw_value()), p2_before)
+
+    ids = jnp.array([[2, 2, 2, 5]], dtype=jnp.int32)
+    dg = jnp.ones((1, 4, 8), dtype=jnp.float32) * 1.5
+    sparse = m3_offload.SparseHostGrad(ids, dg, table_shape=(16, 8), table_dtype=jnp.float32)
+    diag = legacy_train.step_diagnostics({"emb": sparse}, None, [], [])
+    np.testing.assert_allclose(float(diag["diag/max_abs_grad"]), 4.5, rtol=1e-6, atol=1e-6)
+
+    mesh_1d_cpu = Mesh(np.array(jax.local_devices()[:1]), ("data",))
+    host_1d_sh = NamedSharding(mesh_1d_cpu, P(None), memory_kind="pinned_host")
+    host_1d = jax.device_put(jnp.array([1.5, -2.5], dtype=jnp.float32), host_1d_sh)
+    orig_device_put = jax.device_put
+    s5_failures = 0
+
+    def _pjrt_cpu_1d_s5_error(val, device=None, **kwargs):
+      nonlocal s5_failures
+      if (
+          isinstance(val, jax.Array)
+          and getattr(getattr(val, "sharding", None), "memory_kind", None) == "pinned_host"
+          and getattr(val, "ndim", -1) >= 1
+      ):
+        s5_failures += 1
+        raise jax.errors.JaxRuntimeError(
+            "UNIMPLEMENTED: Unsupported layout used for PjRt CPU buffers: {0:S(5)} (original) vs. f32[2] (canonicalized)"
+        )
+      return orig_device_put(val, device, **kwargs)
+
+    with mock.patch.object(jax, "device_put", side_effect=_pjrt_cpu_1d_s5_error):
+      moved_1d = m3_offload.to_memory(host_1d, "device")
+    self.assertEqual(s5_failures, 1)
+    self.assertEqual(moved_1d.sharding.memory_kind, "device")
+    np.testing.assert_allclose(np.asarray(moved_1d), np.array([1.5, -2.5], dtype=jnp.float32))
+
+    def _pjrt_cpu_1d_other_error(val, device=None, **kwargs):
+      if isinstance(val, jax.Array) and getattr(val, "ndim", -1) >= 1:
+        raise jax.errors.JaxRuntimeError("UNIMPLEMENTED: non-S5 1D layout failure")
+      return orig_device_put(val, device, **kwargs)
+
+    with mock.patch.object(jax, "device_put", side_effect=_pjrt_cpu_1d_other_error):
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "non-S5 1D layout failure"):
+        m3_offload.to_memory(host_1d, "device")
+
+  @parameterized.named_parameters(
+      ("host_compute", "host_compute"),
+  )
+  def test_skip_step_on_spikes_legacy_train_modes(self, mode: str):
+    """Verifies `skip_step_on_spikes=True` in `train.py` executes both non-skipped and skipped steps."""
+    out_dir = self.create_tempdir().full_path
+    cfg_tr = _tiny_m3_config(
+        out_dir,
+        base_num_decoder_layers="1",
+        max_target_length="8",
+        scan_layers="true",
+        dataset_type="synthetic",
+        skip_step_on_spikes="true",
+        skip_step_interval="4",
+        skip_step_scaling_factor="-100.0",
+        selective_host_offload="true",
+        host_offload_param_patterns="['^token_embedder/embedding$']",
+        selective_host_offload_optimizer_mode=mode,
+    )
+
+    mesh_tr = mesh_from_config(cfg_tr)
+    with jax.set_mesh(mesh_tr):
+      _, _, state_mesh_shardings, _, mesh_tr, _, _, _, _, _, train_state = train_utils.setup_train_loop(
+          cfg_tr, None, mesh=mesh_tr
+      )
+      jit_model, state = nnx.split(train_state)
+      orig_host_sqnorm = m3_offload._host_array_sqnorm  # pylint: disable=protected-access
+      orig_l2norm_overrides = m3_offload.l2norm_pytree_with_overrides
+      fallback_sqnorm_calls = []
+      in_param_norm_override = [False]
+      override_calls = []
+
+      def _spy_host_sqnorm(*args, **kwargs):
+        if in_param_norm_override[0]:
+          fallback_sqnorm_calls.append(1)
+        return orig_host_sqnorm(*args, **kwargs)
+
+      def _spy_l2norm_overrides(tree, sqnorm_overrides, *args, **kwargs):
+        override_calls.append(len(sqnorm_overrides))
+        in_param_norm_override[0] = True
+        try:
+          return orig_l2norm_overrides(tree, sqnorm_overrides, *args, **kwargs)
+        finally:
+          in_param_norm_override[0] = False
+
+      bs = cfg_tr.global_batch_size_to_train_on
+      data_sh = sharding_utils.get_input_data_sharding(cfg_tr, mesh_tr, rules=cfg_tr.logical_axis_rules)
+
+      def _make_batch(seed: int):
+        toks = jax.random.randint(jax.random.key(seed), (bs, 8), 0, cfg_tr.vocab_size, dtype=jnp.int32)
+        pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (bs, 8))
+        segs = jnp.ones((bs, 8), dtype=jnp.int32)
+        return jax.device_put(
+            {
+                "inputs": toks,
+                "targets": toks,
+                "inputs_position": pos,
+                "targets_position": pos,
+                "inputs_segmentation": segs,
+                "targets_segmentation": segs,
+            },
+            data_sh,
+        )
+
+      def _host_param_np(st):
+        merged = nnx.merge(jit_model, st)
+        leaves = [
+            v.get_raw_value()
+            for _, v in nnx.to_flat_state(nnx.state(merged.model, nnx.Param))
+            if isinstance(v, m3_offload.HostOffloadedParam)
+        ]
+        self.assertNotEmpty(leaves)
+        return np.asarray(leaves[0]).copy()
+
+      with (
+          mock.patch.object(m3_offload, "_host_array_sqnorm", side_effect=_spy_host_sqnorm),
+          mock.patch.object(m3_offload, "l2norm_pytree_with_overrides", side_effect=_spy_l2norm_overrides),
+      ):
+        p_step, _ = train_utils.jit_train_and_eval_step(
+            cfg_tr, jit_model, mesh_tr, state, state_mesh_shardings, legacy_train.train_step
+        )
+        # Step 0 is inside warmup (count+1=1 < min_history=2 -> not skipped); step 2 has std > 0 and
+        # scaling_factor=-100.0 -> guaranteed skipped while keeping host parameters bit-exact.
+        state, m0 = p_step(state, _make_batch(10))
+        self.assertEqual(float(m0["scalar"]["optim/step_skipped"]), 0.0)
+        if mode == "lazy_sparse":
+          self.assertNotIn("learning/param_norm", m0["scalar"])
+        else:
+          self.assertIn("learning/param_norm", m0["scalar"])
+        state, _ = p_step(state, _make_batch(11))
+
+        ple_before = _host_param_np(state)
+        state, m2 = p_step(state, _make_batch(12))
+        self.assertEqual(float(m2["scalar"]["optim/step_skipped"]), 1.0)
+        ple_after = _host_param_np(state)
+        np.testing.assert_array_equal(ple_after, ple_before)
+      self.assertNotEmpty(override_calls)
+      self.assertTrue(all(n > 0 for n in override_calls))
+      self.assertEmpty(fallback_sqnorm_calls)
+
+  @pytest.mark.tpu_backend
+  def test_tpu7x_aot_legacy_train_and_eval_auto_sharding_zero_megascale(self):
+    """Verifies `train.py` `train_step` and `eval_step` under `shard_mode=auto` emit 0 MegaScale ops."""
+    self.enterContext(mock.patch.dict(os.environ, {"ALLOW_MULTIPLE_LIBTPU_LOAD": "1"}))
+    out_dir = self.create_tempdir().full_path
+    cfg_tr = _qwen38_mini_config(
+        out_dir,
+        compile_topology="tpu7x-8",
+        compile_topology_num_slices="1",
+        shard_mode="auto",
+        ici_fsdp_parallelism="4",
+        ici_expert_parallelism="2",
+        per_device_batch_size="1",
+        max_target_length="16",
+        mtp_num_layers="0",
+        scan_layers="true",
+        log_step_diagnostics="true",
+        selective_host_offload="true",
+    )
+    topology_mesh = train_compile.get_topology_mesh(cfg_tr)
+    with jax.set_mesh(topology_mesh):
+      (
+          shaped_train_args,
+          shaped_train_kwargs,
+          state_mesh_shardings,
+          _,
+          jit_model,
+      ) = train_compile.get_shaped_inputs(topology_mesh, cfg_tr)
+      state, shaped_batch = shaped_train_args
+      data_sharding = sharding_utils.get_input_data_sharding(cfg_tr, topology_mesh, rules=cfg_tr.logical_axis_rules)
+      p_train = train_utils.jit_train_step(
+          cfg_tr,
+          jit_model,
+          state,
+          state_mesh_shardings,
+          data_sharding,
+          legacy_train.train_step,
+          None,
+          mesh=topology_mesh,
+      )
+      p_eval = train_utils.jit_eval_step(cfg_tr, jit_model, state_mesh_shardings, data_sharding, legacy_train.eval_step)
+      train_hlo = p_train.lower(state, shaped_batch, **shaped_train_kwargs).compile().as_text() or ""
+      eval_hlo = p_eval.lower(state, shaped_batch).compile().as_text() or ""
+    self.assertNotIn("MegaScaleCollective", train_hlo)
+    self.assertNotIn("MegaScaleCollective", eval_hlo)
+
+  @parameterized.named_parameters(
+      ("host_compute", "host_compute"),
+  )
+  def test_repeated_host_offloaded_embed_mtp_and_input_tokens_key(self, mode: str):
+    """Verifies repeated `HostOffloadedEmbed` calls (MTP pattern) and `'input_tokens'` extraction."""
+
+    class _RepeatedEmbedMod(nnx.Module):
+
+      def __init__(self, *, rngs: nnx.Rngs):
+        self.tok_emb = nnx.Embed(64, 16, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+        self.proj = nnx.Linear(16, 8, use_bias=False, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+      def forward_mtp(self, toks: jax.Array, next_tok: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return self.proj(self.tok_emb(toks)), self.proj(self.tok_emb(next_tok))
+
+    class _RepCfg:
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload = True
+      host_offload_param_patterns = ("^tok_emb/embedding$",)
+      selective_host_offload_optimizer_mode = mode
+      selective_host_offload_num_chunks = 2
+
+    def _mtp_loss(model: nnx.Module, batch: dict) -> jax.Array:
+      toks = batch.get("inputs", batch.get("input_tokens"))
+      next_tok = jnp.pad(toks[:, 1:], ((0, 0), (0, 1)))
+      logits, mtp_logits = model.forward_mtp(toks, next_tok)
+      l_main = jnp.mean(jax.nn.log_softmax(logits, axis=-1)[Ellipsis, 0])
+      l_mtp = jnp.mean(jax.nn.log_softmax(mtp_logits, axis=-1)[Ellipsis, 1])
+      return -(l_main + 0.5 * l_mtp)
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("fsdp",))
+    with jax.set_mesh(mesh):
+      toks = jax.random.randint(jax.random.key(77), (2, 8), 1, 64, dtype=jnp.int32)
+      seg = jnp.ones((2, 8), dtype=jnp.int32)
+      m_ref = _RepeatedEmbedMod(rngs=nnx.Rngs(0))
+      opt_ref = nnx.Optimizer(m_ref, optax.adamw(1e-2), wrt=nnx.Param)
+      toks_const = jnp.ones_like(toks) * 3
+      l_const = float(nnx.jit(_mtp_loss)(m_ref, {"inputs": toks_const}))
+      l_ref_arr, g_ref = nnx.jit(nnx.value_and_grad(_mtp_loss))(m_ref, {"inputs": toks})
+      l_ref = float(l_ref_arr)
+      self.assertGreater(abs(l_ref - l_const), 1e-3)
+      g_ref_map = {tuple(p): np.asarray(v.get_raw_value()) for p, v in nnx.to_flat_state(g_ref)}
+      nnx.jit(lambda m, o, g: o.update(m, g))(m_ref, opt_ref, g_ref)
+      p_ref_after = {tuple(p): np.asarray(v[Ellipsis]) for p, v in nnx.to_flat_state(nnx.state(m_ref, nnx.Param))}
+
+      m_on = m3_offload.maybe_offload_parameters(_RepeatedEmbedMod(rngs=nnx.Rngs(0)), _RepCfg())
+      opt_on = m3_offload.make_optimizer(m_on, optax.adamw(1e-2), _RepCfg())
+      call_batch = {"input_tokens": toks, "segment_ids": seg}
+      l_on, g_on = nnx.jit(
+          lambda m, b: m3_offload.value_and_grad(
+              _mtp_loss,
+              m,
+              b,
+              input_tokens=b["input_tokens"],
+              segment_ids=b["segment_ids"],
+          )
+      )(m_on, call_batch)
+      np.testing.assert_allclose(float(l_on), l_ref, rtol=1e-6, atol=1e-6)
+      g_on_map = {tuple(p): (v.get_raw_value() if isinstance(v, nnx.Variable) else v) for p, v in nnx.to_flat_state(g_on)}
+      for path, go in g_ref_map.items():
+        gn = g_on_map[path]
+        if isinstance(gn, m3_offload.SparseHostGrad):
+          gn = materialize_sparse_grad(gn)
+        np.testing.assert_allclose(np.asarray(gn), go, rtol=1e-5, atol=1e-5)
+      nnx.jit(lambda m, o, g: o.update(m, g))(m_on, opt_on, g_on)
+      p_on_after = {tuple(p): np.asarray(v[Ellipsis]) for p, v in nnx.to_flat_state(nnx.state(m_on, nnx.Param))}
+      np.testing.assert_allclose(
+          p_on_after[("tok_emb", "embedding")], p_ref_after[("tok_emb", "embedding")], rtol=1e-5, atol=1e-5
+      )
+
+  def test_checkpoint_dict_and_optimizer_init_never_stage_host_tables_to_device(self):
+    """Verifies `loop.setup_model` and checkpoint save/restore keep host tables and moments off HBM."""
+    out_dir = self.create_tempdir().full_path
+    orig_h2d = m3_offload._host_to_device_weight  # pylint: disable=protected-access
+    orig_zeros_like = jnp.zeros_like
+    eager_host_zeros: list[tuple[int, ...]] = []
+
+    def _checked_zeros_like(arr, *args, **kwargs):
+      if not isinstance(arr, jax.core.Tracer) and isinstance(arr, jax.Array):
+        if getattr(getattr(arr, "sharding", None), "memory_kind", None) == "pinned_host":
+          eager_host_zeros.append(tuple(arr.shape))
+      return orig_zeros_like(arr, *args, **kwargs)
+
+    cfg = _qwen38_mini_config(
+        out_dir,
+        **_COMPACT_QWEN38_PLE_OVERRIDES,
+        num_experts="2",
+        num_experts_per_tok="1",
+        base_num_decoder_layers="1",
+        scan_layers="false",
+        inhomogeneous_layer_cycle_interval="1",
+        ple_layer_id="0",
+        mtp_num_layers="0",
+        heads_per_ngram="1",
+        split_ngram_parts="2",
+        shard_mode="auto",
+        dtype="bfloat16",
+        weight_dtype="float32",
+        selective_host_offload="true",
+    )
+    leaf_sub = "ngram_embedding"
+
+    mesh = mesh_from_config(cfg)
+    sharding = sharding_from_config(cfg)
+    with warnings.catch_warnings(record=True) as caught_warns:
+      warnings.simplefilter("always")
+      with (
+          jax.set_mesh(mesh),
+          nnx.use_eager_sharding(True),
+          mock.patch.object(m3_offload, "_host_to_device_weight", wraps=orig_h2d) as spy_init,
+          mock.patch.object(jnp, "zeros_like", side_effect=_checked_zeros_like),
+      ):
+        model, opt = loop.setup_model(cfg, mesh, sharding)
+        self.assertEqual(spy_init.call_count, 0)
+        self.assertEmpty(eager_host_zeros)
+
+        hook_warns = [str(w.message) for w in caught_warns if "Variable hooks are deprecated" in str(w.message)]
+        self.assertEmpty(hook_warns)
+        for _, var in nnx.to_flat_state(nnx.state(model, nnx.Param)):
+          self.assertIsNone(var.get_metadata("on_get_value", default=None))
+        for leaf in jax.tree.leaves(opt.opt_state, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+          if isinstance(leaf, nnx.Variable):
+            self.assertIsNone(leaf.get_metadata("on_get_value", default=None))
+
+        ts = train_state_nnx.TrainStateNNX(model, opt)
+        with mock.patch.object(m3_offload, "_host_to_device_weight", wraps=orig_h2d) as spy_ckpt:
+          ckpt_dict = train_state_nnx.to_checkpoint_dict(nnx.state(ts))
+          self.assertEqual(spy_ckpt.call_count, 0)
+
+        ple_leaves = [
+            val
+            for key_path, val in jax.tree_util.tree_leaves_with_path(ckpt_dict)
+            if leaf_sub in "/".join(str(m3_offload._key_value(k)) for k in key_path)  # pylint: disable=protected-access
+        ]
+        self.assertLen(ple_leaves, 3)
+        for lf in ple_leaves:
+          self.assertEqual(lf.sharding.memory_kind, "pinned_host")
+
+        for as_numpy in (False, True):
+          linen_state, _, _ = train_state_nnx.split_for_checkpoint(nnx.state(ts))
+          src_dict = {k: v for k, v in ckpt_dict.items() if k != "nnx_aux"}
+          if as_numpy:
+            src_dict = jax.tree.map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, src_dict)
+          restored_nested = train_state_nnx.from_linen_checkpoint_dict(src_dict)
+          with mock.patch.object(m3_offload, "_host_to_device_weight", wraps=orig_h2d) as spy_restore:
+            nnx.replace_by_pure_dict(linen_state, restored_nested)
+            self.assertEqual(spy_restore.call_count, 0)
+          nnx.update(ts, linen_state)
+          for path, var in nnx.to_flat_state(nnx.state(ts.model, nnx.Param)):
+            if leaf_sub in "/".join(str(x) for x in path):
+              self.assertEqual(var.get_raw_value().sharding.memory_kind, "pinned_host")
+              self.assertEqual(var.get_value().sharding.memory_kind, "pinned_host")
+          for path, leaf in jax.tree_util.tree_leaves_with_path(
+              ts.optimizer.opt_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+          ):
+            key_s = "/".join(str(m3_offload._key_value(k)) for k in path)  # pylint: disable=protected-access
+            if leaf_sub in key_s and getattr(leaf.get_raw_value(), "ndim", 0) == 2:
+              self.assertEqual(leaf.get_raw_value().sharding.memory_kind, "pinned_host")
+
+  def test_tied_explicit_sharding_forward_vocab_tiling_and_attend_parity(self):
+    """Verifies tied Qwen3 explicit forward (`__call__`, `logits_from_hidden_states_for_vocab_tiling`, `attend`)."""
+    out_dir = self.create_tempdir().full_path
+    cfg_tied_off = _tiny_m3_config(out_dir, shard_mode="explicit", scan_layers="true", selective_host_offload="false")
+    cfg_tied_on = _tiny_m3_config(
+        out_dir,
+        shard_mode="explicit",
+        scan_layers="true",
+        selective_host_offload="true",
+        host_offload_param_patterns="['.*embed.*']",
+    )
+    t_mesh = mesh_from_config(cfg_tied_off)
+    t_sharding = sharding_from_config(cfg_tied_off)
+    with jax.set_mesh(t_mesh), nnx.use_eager_sharding(True), jax.default_matmul_precision("highest"):
+      m_off, _ = loop.setup_model(cfg_tied_off, t_mesh, t_sharding)
+      m_on, _ = loop.setup_model(cfg_tied_on, t_mesh, t_sharding)
+      self.assertNotIsInstance(m_on, m3_offload.HostOffloadedParameters)
+      self.assertIsInstance(m_on.token_embedder, m3_offload.HostOffloadedEmbed)
+      self.assertIsInstance(m_on.token_embedder.embedding, m3_offload.HostOffloadedParam)
+      self.assertEqual(m_on.token_embedder.embedding.get_value().sharding.memory_kind, "pinned_host")
+      self.assertEqual(m_on.token_embedder.embedding[...].sharding.memory_kind, "device")
+      batch = loop.make_synthetic_batch(cfg_tied_off, t_mesh, t_sharding, jax.random.key(9))
+      np.testing.assert_allclose(
+          np.asarray(m_on(batch["inputs"], batch["positions"])),
+          np.asarray(m_off(batch["inputs"], batch["positions"])),
+          rtol=1e-5,
+          atol=1e-5,
+      )
+      hidden = jnp.ones((batch["inputs"].shape[0], 4, int(cfg_tied_off.base_emb_dim)), dtype=jnp.float32)
+      hidden = jax.device_put(
+          hidden,
+          NamedSharding(t_mesh, t_sharding("embedded_inputs", ("batch", "norm_length", "embed"), TensorType.ACTIVATION)),
+      )
+      np.testing.assert_allclose(
+          np.asarray(m_on.logits_from_hidden_states_for_vocab_tiling(hidden, deterministic=True)),
+          np.asarray(m_off.logits_from_hidden_states_for_vocab_tiling(hidden, deterministic=True)),
+          rtol=1e-5,
+          atol=1e-5,
+      )
+      np.testing.assert_allclose(
+          np.asarray(m_on.token_embedder.attend(hidden)),
+          np.asarray(m_off.token_embedder.attend(hidden)),
+          rtol=1e-5,
+          atol=1e-5,
+      )
+
+  @pytest.mark.tpu_backend
+  def test_tpu7x_aot_explicit_sharding_loop_eval_shape_preserves_pinned_host(self):
+    """Verifies `nnx.eval_shape(loop.setup_model)` under `shard_mode=explicit` keeps `pinned_host` and compiles."""
+    self.enterContext(mock.patch.dict(os.environ, {"ALLOW_MULTIPLE_LIBTPU_LOAD": "1"}))
+    out_dir = self.create_tempdir().full_path
+    topo = _get_tpu7x8_topology()
+
+    def _compile_explicit(selective: bool, opt_mode: str = "host_compute"):
+      cfg = _tiny_m3_config(
+          out_dir,
+          compile_topology="tpu7x-8",
+          shard_mode="explicit",
+          ici_fsdp_parallelism="4",
+          ici_tensor_parallelism="2",
+          base_num_decoder_layers="1",
+          base_emb_dim="128",
+          base_mlp_dim="256",
+          head_dim="32",
+          vocab_size="4096",
+          scan_layers="false",
+          dtype="bfloat16",
+          weight_dtype="bfloat16",
+          selective_host_offload=str(selective).lower(),
+          host_offload_param_patterns="['.*embed.*']" if selective else "[]",
+          selective_host_offload_optimizer_mode=opt_mode,
+          selective_host_offload_num_chunks="2",
+      )
+      tpu_mesh = mesh_from_config(cfg, devices=topo.devices)
+      self.assertTrue(all(ax_t == AxisType.Explicit for ax_t in tpu_mesh.axis_types))
+      sharding = sharding_from_config(cfg)
+      with jax.set_mesh(tpu_mesh), nnx.use_eager_sharding(True):
+        abs_model, abs_opt = nnx.eval_shape(lambda: loop.setup_model(cfg, tpu_mesh, sharding))
+        if selective:
+          emb_sds = abs_model.token_embedder.embedding.get_raw_value()
+          self.assertEqual(emb_sds.sharding.memory_kind, "pinned_host")
+          sel_paths = m3_offload.selected_host_param_paths(abs_model)
+          host_opt_count = 0
+          for path, leaf in jax.tree_util.tree_leaves_with_path(
+              abs_opt.opt_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+          ):
+            raw = leaf.get_raw_value()
+            if getattr(raw, "ndim", 0) == 0:
+              continue
+            key_t = tuple(m3_offload._key_value(k) for k in path)  # pylint: disable=protected-access
+            if m3_offload._is_matching_opt_leaf(key_t, sel_paths) is not None:  # pylint: disable=protected-access
+              self.assertEqual(raw.sharding.memory_kind, "pinned_host")
+              host_opt_count += 1
+          self.assertEqual(host_opt_count, 2)
+        data_spec = sharding("tokens", ("batch", "length"), TensorType.ACTIVATION)
+        data_sharding = NamedSharding(tpu_mesh, data_spec)
+        batch_shape = (int(cfg.per_device_batch_size) * len(topo.devices), int(cfg.max_target_length))
+        batch = {
+            "inputs": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
+            "targets": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
+            "positions": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
+        }
+        compiled = loop.train_step.lower(abs_model, abs_opt, batch).compile()
+        self.assertNotIn("MegaScaleCollective", compiled.as_text())
+        return compiled.memory_analysis()
+
+    mem_off = _compile_explicit(False)
+    mem_on = _compile_explicit(True, "host_compute")
+    self.assertLess(mem_on.argument_size_in_bytes, mem_off.argument_size_in_bytes)
+
+  def test_pretrain_zero1_excludes_selectively_offloaded_leaves_and_anchors_suffix_matching(self):
+    """Verifies `get_abstract_state_nnx` ZeRO-1 skips `pinned_host` leaves and `_is_matching_opt_leaf` anchors paths."""
+    # 1. Path-boundary check: nested `("token_embedder", "embedding")` must NOT match top-level `("embedding",)`.
+    self.assertIsNone(
+        m3_offload._is_matching_opt_leaf(  # pylint: disable=protected-access
+            (0, "mu", "token_embedder", "embedding"),
+            frozenset({("embedding",)}),
+        )
+    )
+    self.assertEqual(
+        m3_offload._is_matching_opt_leaf(  # pylint: disable=protected-access
+            (0, "mu", "embedding"),
+            frozenset({("embedding",)}),
+        ),
+        ("embedding",),
+    )
+
+    class _NestedSuffixModel(nnx.Module):
+      """Model with both top-level `embedding` (selected) and nested `token_embedder.embedding` (unselected)."""
+
+      def __init__(self):
+        base_emb = m3_offload.to_memory(nnx.Param(jnp.ones((4, 4), dtype=jnp.float32)), "pinned_host")
+        self.embedding = m3_offload._to_host_offloaded_param(base_emb)  # pylint: disable=protected-access
+        self.token_embedder = nnx.Embed(num_embeddings=4, features=4, rngs=nnx.Rngs(0))
+
+      def __call__(self, ids: jax.Array) -> jax.Array:
+        w = m3_offload._host_to_device_weight(self.embedding.get_raw_value())  # pylint: disable=protected-access
+        return w[ids] + self.token_embedder(ids)
+
+    suffix_model = _NestedSuffixModel()
+    suffix_opt = m3_offload.HostOffloadedOptimizer(
+        suffix_model,
+        optax.adamw(1e-2),
+        wrt=nnx.Param,
+        offload_opt_state=False,
+        selected_param_paths=frozenset({("embedding",)}),
+    )
+    ids = jnp.array([[0, 1]], dtype=jnp.int32)
+    grads = nnx.grad(lambda m: jnp.sum(m(ids)))(suffix_model)
+    suffix_opt.update(suffix_model, grads)
+
+  @staticmethod
+  @contextlib.contextmanager
+  def _tunix_stub_or_real():
+    """Yields real `maxtext_engine` or a minimal `tunix` stub when `tunix` is absent."""
+    import flax  # pylint: disable=import-outside-toplevel
+    import importlib.util  # pylint: disable=import-outside-toplevel
+    import sys  # pylint: disable=import-outside-toplevel
+    import types as py_types  # pylint: disable=import-outside-toplevel
+
+    if importlib.util.find_spec("tunix") is not None:
+      from maxtext.training_engine import maxtext_engine as real_engine  # pylint: disable=import-outside-toplevel
+
+      yield real_engine
+      return
+
+    te_pkg_name = f"{pyconfig.__name__.rsplit(".configs.", 1)[0]}.training_engine"
+    tunix_mod = py_types.ModuleType("tunix")
+    dist_rl = py_types.ModuleType("tunix.dist_rl")
+    common = py_types.ModuleType("tunix.dist_rl.common")
+    datatypes = py_types.ModuleType("tunix.dist_rl.common.datatypes")
+    sft = py_types.ModuleType("tunix.sft")
+    sft_utils = py_types.ModuleType("tunix.sft.utils")
+
+    class _TrainerPayload:
+      """TrainerPayload stub."""
+
+    @flax.struct.dataclass
+    class _RLTrainerPayload(_TrainerPayload):
+      """RLTrainerPayload stub."""
+
+    @flax.struct.dataclass
+    class _LossOutput:
+      """LossOutput stub."""
+
+      primary_loss: object = None
+      aux_metrics: object = None
+
+    @flax.struct.dataclass
+    class _WeightedMetric:
+      """WeightedMetric stub."""
+
+      unreduced_sum: object
+      denominator: object
+      eps: float = flax.struct.field(pytree_node=False, default=1e-8)
+      min_denom: float = flax.struct.field(pytree_node=False, default=0.0)
+
+      @classmethod
+      def from_mean_and_weight(cls, mean, weight):
+        return cls(unreduced_sum=mean * weight, denominator=weight)
+
+      def compute(self):
+        return self.unreduced_sum / self.denominator
+
+      def compute_scale(self):
+        return self.denominator
+
+    datatypes.TrainerPayload = _TrainerPayload
+    datatypes.RLTrainerPayload = _RLTrainerPayload
+    sft_utils.LossOutput = _LossOutput
+    sft_utils.WeightedMetric = _WeightedMetric
+    stub_modules = {
+        "tunix": tunix_mod,
+        "tunix.dist_rl": dist_rl,
+        "tunix.dist_rl.common": common,
+        "tunix.dist_rl.common.datatypes": datatypes,
+        "tunix.sft": sft,
+        "tunix.sft.utils": sft_utils,
+    }
+    engine_submodules = ("abstract_engine", "maxtext_engine", "metrics")
+    tracked_keys = (*stub_modules, *(f"{te_pkg_name}.{attr}" for attr in engine_submodules))
+    saved_sys = {key: sys.modules[key] for key in tracked_keys if key in sys.modules}
+    pkg = sys.modules.get(te_pkg_name)
+    saved_pkg_attrs = {attr: getattr(pkg, attr) for attr in engine_submodules if pkg is not None and hasattr(pkg, attr)}
+    try:
+      sys.modules.update(stub_modules)
+      for attr in engine_submodules:
+        sys.modules.pop(f"{te_pkg_name}.{attr}", None)
+        if pkg is not None and hasattr(pkg, attr):
+          delattr(pkg, attr)
+      from maxtext.training_engine import maxtext_engine as stubbed_engine  # pylint: disable=import-outside-toplevel
+
+      yield stubbed_engine
+    finally:
+      for key in tracked_keys:
+        if key in saved_sys:
+          sys.modules[key] = saved_sys[key]
+        else:
+          sys.modules.pop(key, None)
+      pkg_after = sys.modules.get(te_pkg_name)
+      if pkg_after is not None:
+        for attr in engine_submodules:
+          if attr in saved_pkg_attrs:
+            setattr(pkg_after, attr, saved_pkg_attrs[attr])
+          elif hasattr(pkg_after, attr):
+            delattr(pkg_after, attr)
+
+  def test_three_way_zero1_optimizer_offload_and_selective_offload(self):
+    """Verifies 3-way composition: selective_host_offload + optimizer_memory_host_offload + ZeRO-1."""
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires >= 4 host devices")
+    out_dir = self.create_tempdir().full_path
+    tiny_kw = {
+        **_COMPACT_TINY_1L_OVERRIDES,
+        "per_device_batch_size": "1",
+        "max_target_length": "8",
+        "shard_optimizer_over_data": "true",
+        "optimizer_memory_host_offload": "true",
+        "selective_host_offload": "true",
+        "host_offload_param_patterns": "['^token_embedder/embedding$']",
+    }
+    cfg = _tiny_m3_config(
+        out_dir,
+        ici_data_parallelism="4",
+        ici_fsdp_parallelism="1",
+        ici_tensor_parallelism="1",
+        dataset_type="synthetic",
+        **tiny_kw,
+    )
+    mesh = mesh_from_config(cfg)
+    with jax.set_mesh(mesh):
+      _, _, state_mesh_shardings, _, _, _, data_iter, _, _, _, train_state = train_utils.setup_train_loop(
+          cfg, None, mesh=mesh
+      )
+      opt_items = [
+          (
+              tuple(k.key if hasattr(k, "key") else str(k) for k in p),
+              s.get_raw_value() if isinstance(s, nnx.Variable) else s,
+          )
+          for p, s in jax.tree_util.tree_leaves_with_path(
+              state_mesh_shardings.optimizer, is_leaf=lambda x: isinstance(x, (nnx.Variable, NamedSharding))
+          )
+      ]
+      sel_mu = [s for p, s in opt_items if "mu" in p and "token_embedder" in p]
+      self.assertNotEmpty(sel_mu)
+      for s in sel_mu:
+        self.assertEqual(s.memory_kind, "pinned_host")
+        self.assertNotIn("data", jax.tree.leaves(tuple(s.spec)))
+      unsel_all = [s for p, s in opt_items if "mu" in p and "token_embedder" not in p and isinstance(s, NamedSharding)]
+      self.assertNotEmpty(unsel_all)
+      self.assertTrue(any("data" in jax.tree.leaves(tuple(s.spec)) for s in unsel_all))
+      for s in unsel_all:
+        self.assertEqual(s.memory_kind, "pinned_host")
+
+      params_shardings, state_mesh_shardings = sharding_utils.maybe_update_params_sharding_with_opt(
+          cfg, state_mesh_shardings
+      )
+      model_items = [
+          (
+              tuple(k.key if hasattr(k, "key") else str(k) for k in p),
+              s.get_raw_value() if isinstance(s, nnx.Variable) else s,
+          )
+          for p, s in jax.tree_util.tree_leaves_with_path(
+              state_mesh_shardings.model, is_leaf=lambda x: isinstance(x, (nnx.Variable, NamedSharding))
+          )
+      ]
+      sel_model = [s for p, s in model_items if "token_embedder" in p and isinstance(s, NamedSharding)]
+      self.assertNotEmpty(sel_model)
+      for s in sel_model:
+        self.assertEqual(s.memory_kind, "pinned_host")
+        self.assertNotIn("data", jax.tree.leaves(tuple(s.spec)))
+      unsel_model = [
+          s for p, s in model_items if "token_embedder" not in p and isinstance(s, NamedSharding) and s.spec != P()
+      ]
+      self.assertNotEmpty(unsel_model)
+      for s in unsel_model:
+        self.assertEqual(s.memory_kind, "device")
+
+      jit_model, state = nnx.split(train_state)
+      p_step, _ = train_utils.jit_train_and_eval_step(
+          cfg, jit_model, mesh, state, state_mesh_shardings, legacy_train.train_step, params_shardings=params_shardings
+      )
+      state = sharding_utils.reshard_train_state(state, state_mesh_shardings, cfg.enable_single_controller)
+      _, metrics = p_step(state, next(data_iter))
+      self.assertTrue(np.isfinite(float(metrics["scalar"]["learning/loss"])))
+
+    # Also verify MaxTextTrainingEngine explicit-sharding ZeRO-1 + optimizer_memory_host_offload + selective_host_offload.
+    dp = str(len(jax.devices()))
+    cfg_e = _tiny_m3_config(
+        out_dir,
+        shard_mode="explicit",
+        ici_data_parallelism=dp,
+        ici_fsdp_parallelism="1",
+        ici_tensor_parallelism="1",
+        **tiny_kw,
+    )
+    mesh_explicit = mesh_from_config(cfg_e)
+    data_sh = NamedSharding(mesh_explicit, P("data", None))
+    bs = cfg_e.global_batch_size_to_train_on
+    seq = cfg_e.max_target_length
+    toks = jax.device_put(
+        jax.random.randint(jax.random.key(41), (bs, seq), 0, cfg_e.vocab_size, dtype=jnp.int32),
+        data_sh,
+    )
+    pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (bs, seq)), data_sh)
+    seg = jax.device_put(jnp.ones((bs, seq), dtype=jnp.int32), data_sh)
+    batch = {
+        "inputs": toks,
+        "targets": jnp.roll(toks, -1, axis=-1),
+        "inputs_position": pos,
+        "targets_position": pos,
+        "inputs_segmentation": seg,
+        "targets_segmentation": seg,
+    }
+    with self._tunix_stub_or_real() as maxtext_engine:
+      eng = maxtext_engine.MaxTextTrainingEngine(cfg_e, mesh=mesh_explicit)
+      eng.compile(batch)
+      opt_pure = eng._read_state_pure()["optimizer"]  # pylint: disable=protected-access
+      eng_mu = [
+          (tuple(getattr(k, "key", k) for k in p), leaf.sharding)
+          for p, leaf in jax.tree_util.tree_leaves_with_path(opt_pure)
+          if "mu" in tuple(getattr(k, "key", k) for k in p) and hasattr(leaf, "sharding")
+      ]
+      sel_eng_mu = [sh for p, sh in eng_mu if "token_embedder" in p]
+      unsel_eng_mu = [sh for p, sh in eng_mu if "token_embedder" not in p]
+      self.assertNotEmpty(sel_eng_mu)
+      self.assertNotEmpty(unsel_eng_mu)
+      for sh in sel_eng_mu:
+        self.assertEqual(sh.memory_kind, "pinned_host")
+        self.assertNotIn("data", jax.tree.leaves(tuple(sh.spec)))
+      for sh in unsel_eng_mu:
+        self.assertEqual(sh.memory_kind, "pinned_host")
+      self.assertTrue(any("data" in jax.tree.leaves(tuple(sh.spec)) for sh in unsel_eng_mu))
+      for _ in range(2):
+        loss = eng.fwd_bwd(batch)
+        eng.update()
+        self.assertTrue(np.isfinite(float(loss)))
+
+  def test_engine_auto_sharding_eval_and_fwd_only_avoid_full_table_all_gather(self):
+    """Verifies MaxTextTrainingEngine eval_step, fwd_only, and freeze_mask under selective offload."""
+    out_dir = self.create_tempdir().full_path
+    cfg_on = _qwen38_mini_config(
+        out_dir,
+        **_COMPACT_QWEN38_OVERRIDES,
+        num_experts="2",
+        num_experts_per_tok="1",
+        base_num_decoder_layers="1",
+        inhomogeneous_layer_cycle_interval="1",
+        ple_layer_id="0",
+        ple_embed_dim="256",
+        ngram_vocab_size_base="1000",
+        max_target_length="8",
+        mtp_num_layers="0",
+        scan_layers="false",
+        ici_fsdp_parallelism="2",
+        ici_expert_parallelism="2",
+        ici_data_parallelism="1",
+        shard_mode="auto",
+        selective_host_offload="true",
+    )
+    mesh = mesh_from_config(cfg_on)
+    bs = cfg_on.global_batch_size_to_train_on
+    seq = cfg_on.max_target_length
+    toks = jax.random.randint(jax.random.key(311), (bs, seq), 0, cfg_on.vocab_size, dtype=jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (bs, seq))
+    seg = jnp.ones((bs, seq), dtype=jnp.int32)
+    batch = {
+        "inputs": toks,
+        "targets": jnp.roll(toks, -1, axis=-1),
+        "inputs_position": pos,
+        "targets_position": pos,
+        "inputs_segmentation": seg,
+        "targets_segmentation": seg,
+    }
+
+    from maxtext.m3.models.qwen3_8_flash_next import (  # pylint: disable=import-outside-toplevel
+        modeling_qwen3_8_flash_next as qwen38_mod,
+    )
+
+    with self._tunix_stub_or_real() as maxtext_engine:
+      eng_on = maxtext_engine.MaxTextTrainingEngine(cfg_on, mesh=mesh)
+      ple_paths = m3_offload._match_param_paths(  # pylint: disable=protected-access
+          nnx.state(eng_on._live_model(), nnx.Param),  # pylint: disable=protected-access
+          cfg_on.host_offload_param_patterns,
+      )
+      self.assertLen(ple_paths, 1)
+      ple_path = next(iter(ple_paths))
+      ple_var = dict(nnx.to_flat_state(nnx.state(eng_on._live_model(), nnx.Param)))[ple_path]  # pylint: disable=protected-access
+      ple_rows, ple_dim = ple_var.get_raw_value().shape
+      ple_shape_token = f"[{ple_rows},{ple_dim}]"
+
+      def _count_full_table_ag(hlo_text: str) -> int:
+        # Count full [rows, dim] table all-gathers only, excluding small ngram_ids index gathers.
+        return sum(
+            1 for ln in hlo_text.splitlines() if re.search(r"\ball-gather(?:-start)?\(", ln) and ple_shape_token in ln
+        )
+
+      def _fwd_cb(mdl, pld):
+        return mdl(pld["inputs"], pld["inputs_position"], pld["inputs_segmentation"])
+
+      def _compile_eval_and_fwd_hlos(eng):
+        model_live = eng._live_model()  # pylint: disable=protected-access
+        params_pure, rest_pure = eng._read_model_pure(model_live)  # pylint: disable=protected-access
+        p_sh = jax.tree.map(eng._mesh_sharding, params_pure)  # pylint: disable=protected-access
+        r_sh = jax.tree.map(eng._mesh_sharding, rest_pure)  # pylint: disable=protected-access
+        dyn_b, stat_b = maxtext_engine._split_static_and_dynamic(  # pylint: disable=protected-access
+            eng._prepare_batch(batch)  # pylint: disable=protected-access
+        )
+        with eng._sharding_ctx():  # pylint: disable=protected-access
+          eng._compile_eval_for_batch(dyn_b, stat_b)  # pylint: disable=protected-access
+          unguarded_eval = (
+              jax.jit(
+                  lambda p, r, d: eng._eval_kernel(p, r, {**d, **stat_b}),  # pylint: disable=protected-access
+                  in_shardings=(p_sh, r_sh, eng._batch_data_shardings(dyn_b)),  # pylint: disable=protected-access
+              )
+              .lower(
+                  eng._mesh_avals(params_pure),  # pylint: disable=protected-access
+                  eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
+                  eng._batch_avals(dyn_b),  # pylint: disable=protected-access
+              )
+              .compile()
+              .as_text()
+          )
+          guarded_eval = eng._compiled_eval.as_text()  # pylint: disable=protected-access
+
+        eng.with_fwd_only_fn(_fwd_cb)
+        prepped = jax.device_put(batch, eng._fwd_only_data_shardings(batch))  # pylint: disable=protected-access
+        out = eng.fwd_only(prepped)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+        self.assertEqual(getattr(eng._compiled_fwd_only.__wrapped__, "__name__", ""), "fwd_only")  # pylint: disable=protected-access
+
+        with eng._sharding_ctx():  # pylint: disable=protected-access
+          unguarded_fwd = (
+              jax.jit(
+                  eng._fwd_only_fn,  # pylint: disable=protected-access
+                  in_shardings=(
+                      None,
+                      p_sh,
+                      r_sh,
+                      eng._fwd_only_data_shardings(prepped),  # pylint: disable=protected-access
+                  ),
+              )
+              .lower(
+                  eng._model_graphdef,  # pylint: disable=protected-access
+                  eng._mesh_avals(params_pure),  # pylint: disable=protected-access
+                  eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
+                  prepped,
+              )
+              .compile()
+              .as_text()
+          )
+          guarded_fwd = (
+              eng._compiled_fwd_only.lower(  # pylint: disable=protected-access
+                  eng._model_graphdef,  # pylint: disable=protected-access
+                  eng._mesh_avals(params_pure),  # pylint: disable=protected-access
+                  eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
+                  prepped,
+              )
+              .compile()
+              .as_text()
+          )
+        return guarded_eval, unguarded_eval, guarded_fwd, unguarded_fwd
+
+      # Live annotated Qwen3.8 model (#6274 out_sharding present): guarded paths emit 0 full-table all-gathers.
+      eval_hlo, _, fwd_hlo, _ = _compile_eval_and_fwd_hlos(eng_on)
+      self.assertNotIn("MegaScaleCollective", eval_hlo)
+      self.assertNotIn("MegaScaleCollective", fwd_hlo)
+      self.assertEqual(_count_full_table_ag(eval_hlo), 0)
+      self.assertEqual(_count_full_table_ag(fwd_hlo), 0)
+
+      # Non-vacuous control: strip `out_sharding` on `ngram_embedding` at construction so only
+      # `active_param_shardings` supplies the physical mesh sharding; removing `active_param_shardings`
+      # from either `_compile_eval_for_batch` or `_compile_fwd_only_for_batch` fails RED.
+      orig_param_metadata = qwen38_mod.param_metadata
+
+      def _unannotated_ngram_metadata(sharding, tensor_name, axes):
+        meta = orig_param_metadata(sharding, tensor_name, axes)
+        if tensor_name == "ngram_embedding":
+          meta.pop("out_sharding", None)
+        return meta
+
+      with mock.patch.object(qwen38_mod, "param_metadata", side_effect=_unannotated_ngram_metadata):
+        eng_unannot = maxtext_engine.MaxTextTrainingEngine(cfg_on, mesh=mesh)
+      unannot_var = dict(nnx.to_flat_state(nnx.state(eng_unannot._live_model(), nnx.Param)))[ple_path]  # pylint: disable=protected-access
+      self.assertIsNone(unannot_var.get_metadata("out_sharding", default=None))
+
+      eval_hlo_u, unguarded_eval_hlo_u, fwd_hlo_u, unguarded_fwd_hlo_u = _compile_eval_and_fwd_hlos(eng_unannot)
+      self.assertNotIn("MegaScaleCollective", eval_hlo_u)
+      self.assertNotIn("MegaScaleCollective", fwd_hlo_u)
+      self.assertEqual(
+          _count_full_table_ag(eval_hlo_u),
+          0,
+          "Expected active_param_shardings in _compile_eval_for_batch to eliminate full-table PLE all-gather.",
+      )
+      self.assertGreaterEqual(
+          _count_full_table_ag(unguarded_eval_hlo_u),
+          1,
+          "Negative control: unguarded eval without out_sharding must emit a full-table PLE all-gather.",
+      )
+      self.assertEqual(
+          _count_full_table_ag(fwd_hlo_u),
+          0,
+          "Expected active_param_shardings in _compile_fwd_only_for_batch to eliminate full-table PLE all-gather.",
+      )
+      self.assertGreaterEqual(
+          _count_full_table_ag(unguarded_fwd_hlo_u),
+          1,
+          "Negative control: unguarded fwd_only without out_sharding must emit a full-table PLE all-gather.",
+      )
+
+      # Frozen host embeddings via `MaxTextTrainingEngine(trainable_parameters_mask=...)` must emit exact
+      # zero host gradients while keeping non-frozen device gradients non-zero and leaving frozen weights unchanged.
+      cfg_frz_on = _tiny_m3_config(
+          out_dir,
+          **_COMPACT_TINY_1L_OVERRIDES,
+          per_device_batch_size="1",
+          max_target_length=str(seq),
+          ici_data_parallelism="1",
+          ici_fsdp_parallelism="2",
+          ici_tensor_parallelism="2",
+          shard_mode="auto",
+          selective_host_offload="true",
+          host_offload_param_patterns="['^token_embedder/embedding$']",
+          trainable_parameters_mask=["^(?!.*token_embedder).*"],
+      )
+      mesh_frz = mesh_from_config(cfg_frz_on)
+      toks_f = batch["inputs"] % cfg_frz_on.vocab_size
+      batch_f = {
+          "inputs": toks_f,
+          "targets": jnp.roll(toks_f, -1, axis=-1),
+          "inputs_position": pos,
+          "targets_position": pos,
+          "inputs_segmentation": seg,
+          "targets_segmentation": seg,
+      }
+      eng_frz_on = maxtext_engine.MaxTextTrainingEngine(cfg_frz_on, mesh=mesh_frz)
+      eng_frz_on.compile(batch_f)
+      flat_on_before = dict(nnx.to_flat_state(nnx.state(eng_frz_on.model, nnx.Param)))
+      host_frz_paths = [p for p, v in flat_on_before.items() if isinstance(v, m3_offload.HostOffloadedParam)]
+      self.assertNotEmpty(host_frz_paths)
+      ple_before = {p: np.asarray(flat_on_before[p].get_raw_value()).copy() for p in host_frz_paths}
+      eng_frz_on.fwd_bwd(batch_f)
+      flat_acc_grads = dict(nnx.to_flat_state(eng_frz_on._accumulated_grads))  # pylint: disable=protected-access
+      for p in host_frz_paths:
+        self.assertEqual(float(np.max(np.abs(np.asarray(flat_acc_grads[p].get_raw_value())))), 0.0)
+      dev_grad_max = max(
+          float(np.max(np.abs(np.asarray(g.get_raw_value()))))
+          for p, g in flat_acc_grads.items()
+          if p not in host_frz_paths
+      )
+      self.assertGreater(dev_grad_max, 0.0)
+      eng_frz_on.update()
+      gn_on = float(np.asarray(eng_frz_on.get_metrics().scalar_metrics["gradient_norm"]).reshape(-1)[0])
+      self.assertTrue(np.isfinite(gn_on) and gn_on > 0.0)
+      flat_on_after = dict(nnx.to_flat_state(nnx.state(eng_frz_on.model, nnx.Param)))
+      for p in host_frz_paths:
+        np.testing.assert_array_equal(np.asarray(flat_on_after[p].get_raw_value()), ple_before[p])
+
+  @staticmethod
+  def _mini_embed_module(table: jax.Array) -> nnx.Module:
+    """Builds a minimal `nnx.Embed` wrapper initialized with `table`."""
+
+    class _MiniEmbedMod(nnx.Module):
+      """Minimal module wrapping `nnx.Embed` for traced offload verification."""
+
+      def __init__(self, emb_table: jax.Array):
+        self.emb = nnx.Embed(num_embeddings=8, features=4, rngs=nnx.Rngs(0))
+        self.emb.embedding = nnx.Param(emb_table)
+
+    return _MiniEmbedMod(table)
+
+  def test_traced_selective_offload_places_device_tracers_in_host_space_and_none_leaves_align(self):
+    """Verifies traced `maybe_offload_parameters` moves `Space.Device` tracers to `Space.Host` and `None` leaves align."""
+    out_dir = self.create_tempdir().full_path
+    cfg = _qwen38_mini_config(
+        out_dir,
+        selective_host_offload="true",
+        host_offload_param_patterns=[r"^emb/embedding$"],
+    )
+    seen_spaces: list[object] = []
+
+    @jax.jit
+    def _trace_offload(x_dev: jax.Array) -> jax.Array:
+      mod = self._mini_embed_module(x_dev)
+      m3_offload.maybe_offload_parameters(mod, cfg)
+      raw = mod.emb.embedding.get_raw_value()
+      seen_spaces.append(getattr(getattr(raw, "aval", None), "memory_space", None))
+      return mod.emb(jnp.array([[1, 2]], dtype=jnp.int32))
+
+    out = _trace_offload(jnp.ones((8, 4), dtype=jnp.float32))
+    self.assertEqual(out.shape, (1, 2, 4))
+    self.assertEqual(seen_spaces, [jax.memory.Space.Host])
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("fsdp",))
+    host_sh = NamedSharding(mesh, P("fsdp", None), memory_kind="pinned_host")
+    dev_sh = NamedSharding(mesh, P("fsdp", None))
+    host_arr = jax.device_put(np.arange(8, dtype=np.float32).reshape(4, 2), host_sh)
+    dev_arr = jax.device_put(np.ones((4, 2), dtype=np.float32), dev_sh)
+    host_var = m3_offload.HostOffloadedParam(host_arr, memory_kind="pinned_host")
+    mixed_tree = {"none_first": None, "host": host_var, "dev": dev_arr}
+    sh_tree_none_hint = {"none_first": dev_sh, "host": None, "dev": dev_sh}
+    expected_norm = float(np.sqrt(np.sum(np.arange(8, dtype=np.float32) ** 2) + 8.0))
+    np.testing.assert_allclose(
+        float(m3_offload.l2norm_pytree(mixed_tree, shardings=sh_tree_none_hint)),
+        expected_norm,
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        float(m3_offload.max_abs_grad_pytree(mixed_tree, shardings=sh_tree_none_hint)),
+        7.0,
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    with self.assertRaises(ValueError):
+      m3_offload.l2norm_pytree(mixed_tree, shardings={"host": None})
+    with self.assertRaises(ValueError):
+      m3_offload.max_abs_grad_pytree(mixed_tree, shardings={"host": None})
+    clipped, raw_n, clip_n = m3_offload.clip_grads_and_norms(mixed_tree, 2.0, shardings=sh_tree_none_hint)
+    self.assertIsNone(clipped["none_first"])
+    np.testing.assert_allclose(float(raw_n), expected_norm, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(float(clip_n), 2.0, rtol=1e-6, atol=1e-6)
+    zeroed = m3_offload.zero_tree_if(jnp.bool_(True), mixed_tree, shardings=sh_tree_none_hint)
+    self.assertIsNone(zeroed["none_first"])
+    self.assertEqual(float(np.max(np.abs(np.asarray(zeroed["host"].get_raw_value())))), 0.0)
+    selected = m3_offload.select_tree_if(jnp.bool_(False), zeroed, mixed_tree, shardings=sh_tree_none_hint)
+    self.assertIsNone(selected["none_first"])
+    np.testing.assert_allclose(np.asarray(selected["host"].get_raw_value()), np.asarray(host_arr))
+
+  def test_traced_selective_offload_places_device_tracers_in_host_space_and_none_leaves_align_all_host_spikes(self):
+    """Verifies all-host-offloaded `skip_step_on_spikes` preserves `pinned_host` spike buffers across `update`."""
+    from maxtext.optimizers import optimizers as mt_optimizers  # pylint: disable=import-outside-toplevel
+
+    out_dir = self.create_tempdir().full_path
+    mesh = Mesh(np.array(jax.devices()[:2]), ("fsdp",))
+    dev_sh = NamedSharding(mesh, P("fsdp", None))
+    cfg_all_host = _qwen38_mini_config(
+        out_dir,
+        selective_host_offload="true",
+        host_offload_param_patterns=[r"^emb/embedding$"],
+        optimizer_memory_host_offload="true",
+        skip_step_on_spikes="true",
+    )
+    with jax.set_mesh(mesh):
+      mod_all_host = self._mini_embed_module(jax.device_put(np.ones((8, 4), dtype=np.float32), dev_sh))
+      m3_offload.maybe_offload_parameters(mod_all_host, cfg_all_host)
+      base_tx = mt_optimizers.skip_step_on_spikes(optax.adamw(1e-3), interval=4, scaling_factor=2.0)
+      opt_all_host = m3_offload.make_optimizer(mod_all_host, base_tx, cfg_all_host, wrt=nnx.Param)
+      opt_all_host.opt_state = nnx.State(
+          jax.tree.map(
+              lambda v: (
+                  v.replace(
+                      jax.device_put(
+                          v.get_raw_value(),
+                          NamedSharding(mesh, P(), memory_kind="pinned_host"),
+                      )
+                  )
+                  if isinstance(v, nnx.Variable)
+                  and hasattr(v.get_raw_value(), "ndim")
+                  and not m3_offload._is_host_leaf(v)  # pylint: disable=protected-access
+                  else v
+              ),
+              opt_all_host.opt_state,
+              is_leaf=lambda x: isinstance(x, nnx.Variable),
+          )
+      )
+      gdef_ah, st_ah = nnx.split((mod_all_host, opt_all_host))
+      st_ah_sh = jax.tree.map(lambda a: a.sharding, st_ah)
+
+      def _step_all_host(st_in):
+        m_in, o_in = nnx.merge(gdef_ah, st_in, copy=True)
+        ids = jnp.array([[1, 2]], dtype=jnp.int32)
+        (_, _), grads_in = m3_offload.value_and_grad(
+            lambda m, t: (jnp.sum(m.emb(t) ** 2), None),
+            m_in,
+            ids,
+            has_aux=True,
+            input_tokens=ids,
+        )
+        o_in.update(m_in, grads_in, loss=jnp.float32(1.0), grad_norm=jnp.float32(1.0))
+        _, st_out = nnx.split((m_in, o_in))
+        return st_out
+
+      st_next = jax.jit(_step_all_host, in_shardings=(st_ah_sh,))(st_ah)
+      for leaf in jax.tree.leaves(st_next[1]["opt_state"]):
+        if hasattr(leaf, "ndim"):
+          self.assertEqual(getattr(leaf.sharding, "memory_kind", None), "pinned_host")
+
+  @staticmethod
+  def _make_qwen38_ngram_embed(rngs: nnx.Rngs):
+    """Builds a compact `Qwen3_8NGramEmbedding` instance for protocol and offload parity tests."""
+    from maxtext.m3.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import (  # pylint: disable=import-outside-toplevel
+        Qwen3_8NGramEmbedding,
+    )
+
+    with allow_unsharded_construction():
+      return Qwen3_8NGramEmbedding(
+          eos_token_id=0,
+          vocab_size=64,
+          ple_embed_dim=16,
+          ngram_size=3,
+          heads_per_ngram=2,
+          ngram_vocab_size_base=64,
+          make_ngram_vocab_size_divisible_by=16,
+          seed=7,
+          ple_layer_index=0,
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          rngs=rngs,
+      )
+
+  def test_embed_ids_from_tokens_protocol_and_qwen38_call_parity(self):
+    """Verifies `EmbedIdsFromTokensProvider` Protocol conformance and `Qwen3_8NGramEmbedding.__call__` parity."""
+
+    class _NonConformingMod(nnx.Module):
+      """Minimal module lacking `embed_ids_from_tokens`."""
+
+      def __init__(self, vocab_size: int, dim: int, *, rngs: nnx.Rngs):
+        self.embed = nnx.Embed(vocab_size, dim, rngs=rngs)
+
+      def __call__(self, x: jax.Array) -> jax.Array:
+        return self.embed(x)
+
+    ngram_mod = self._make_qwen38_ngram_embed(nnx.Rngs(0))
+    non_conforming = _NonConformingMod(32, 8, rngs=nnx.Rngs(1))
+
+    self.assertIsInstance(ngram_mod, m3_offload.EmbedIdsFromTokensProvider)
+    self.assertNotIsInstance(non_conforming, m3_offload.EmbedIdsFromTokensProvider)
+    self.assertNotIsInstance(None, m3_offload.EmbedIdsFromTokensProvider)
+
+    toks = jax.random.randint(jax.random.key(19), (2, 6), 0, 64, dtype=jnp.int32)
+    expected_ids = ngram_mod.embed_ids_from_tokens(toks)
+    expected_out = ngram_mod.ngram_embedding(expected_ids).reshape(toks.shape[0], -1, ngram_mod.ple_embed_dim)
+    np.testing.assert_array_equal(np.asarray(ngram_mod(toks)), np.asarray(expected_out))
+
+  def test_embed_ids_from_tokens_protocol_and_qwen38_call_parity_offload_grad(self):
+    """Verifies `HostOffloadedEmbed` wrapping `Qwen3_8NGramEmbedding` preserves loss and sparse gradients."""
+    make_embed = self._make_qwen38_ngram_embed
+
+    class _HostPLEModel(nnx.Module):
+      """Minimal wrapper exposing `Qwen3_8NGramEmbedding` for selective offload."""
+
+      def __init__(self, *, rngs: nnx.Rngs):
+        self.ple_embedding = make_embed(rngs)
+
+      def __call__(self, x: jax.Array) -> jax.Array:
+        return self.ple_embedding(x)
+
+    class _Cfg:
+      """Minimal selective-offload config for PLE n-gram test."""
+
+      selective_host_offload = True
+      host_offload_param_patterns = [".*/ngram_embedding/embedding$"]
+
+    toks = jax.random.randint(jax.random.key(19), (2, 6), 0, 64, dtype=jnp.int32)
+    m_ref = _HostPLEModel(rngs=nnx.Rngs(3))
+    m_off = m3_offload.maybe_offload_parameters(_HostPLEModel(rngs=nnx.Rngs(3)), _Cfg())
+    self.assertIsInstance(m_off.ple_embedding.ngram_embedding, m3_offload.HostOffloadedEmbed)
+
+    def _loss(mod, x):
+      return jnp.mean(mod(x) ** 2)
+
+    l_ref, g_ref = nnx.value_and_grad(_loss)(m_ref, toks)
+    l_off, g_off = m3_offload.value_and_grad(_loss, m_off, toks, input_tokens=toks)
+    np.testing.assert_allclose(float(l_off), float(l_ref), rtol=1e-6, atol=1e-6)
+    g_ref_emb = np.asarray(g_ref.ple_embedding.ngram_embedding.embedding.get_raw_value())
+    g_off_emb = np.asarray(materialize_sparse_grad(g_off.ple_embedding.ngram_embedding.embedding))
+    np.testing.assert_allclose(g_off_emb, g_ref_emb, rtol=1e-5, atol=1e-5)
+
+  @staticmethod
+  def _explicit_input_tokens_fixture():
+    """Builds tiny reference and host-offloaded embeddings plus decoy-dict test inputs."""
+
+    class _WrappedEmbed(nnx.Module):
+      """Minimal embedding wrapper for explicit-token tests."""
+
+      def __init__(self, *, rngs: nnx.Rngs):
+        self.tok_emb = nnx.Embed(32, 8, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+      def __call__(self, x: jax.Array) -> jax.Array:
+        return self.tok_emb(x)
+
+    class _Cfg:
+      """Minimal selective-offload config for explicit-token test."""
+
+      selective_host_offload = True
+      host_offload_param_patterns = ["^tok_emb/embedding$"]
+
+    real_toks = jnp.array([[1, 3, 5, 7], [2, 4, 6, 8]], dtype=jnp.int32)
+    real_segs = jnp.array([[1, 1, 0, 1], [1, 0, 1, 1]], dtype=jnp.int32)
+    decoy_a = {"inputs": jnp.full((2, 4), 9999, dtype=jnp.int32), "input_tokens": jnp.zeros((1, 2), dtype=jnp.int32)}
+    decoy_b = {"input_tokens": jnp.full((2, 4), 8888, dtype=jnp.int32), "inputs": jnp.zeros((3, 3), dtype=jnp.int32)}
+
+    m_ref = _WrappedEmbed(rngs=nnx.Rngs(5))
+    m_off = m3_offload.maybe_offload_parameters(_WrappedEmbed(rngs=nnx.Rngs(5)), _Cfg())
+
+    def _loss_with_decoys(mod, _decoy_pos, tokens, decoy_kw=None):
+      del _decoy_pos, decoy_kw
+      return jnp.mean(mod(tokens) ** 2)
+
+    l_ref, g_ref = nnx.value_and_grad(_loss_with_decoys)(m_ref, decoy_a, real_toks, decoy_kw=decoy_b)
+    g_ref_emb = np.asarray(g_ref.tok_emb.embedding.get_raw_value())
+    return _Cfg(), m_off, _loss_with_decoys, real_toks, real_segs, decoy_a, decoy_b, float(l_ref), g_ref_emb
+
+  def test_explicit_input_tokens_ignores_decoy_dicts_and_fails_closed(self):
+    """Verifies `value_and_grad` ignores decoy dicts and fails closed without explicit `input_tokens`."""
+    _, m_off, loss_fn, real_toks, real_segs, decoy_a, decoy_b, l_ref, g_ref_emb = self._explicit_input_tokens_fixture()
+
+    with self.assertRaisesRegex(ValueError, "requires explicit `input_tokens`"):
+      m3_offload.value_and_grad(loss_fn, m_off, decoy_a, real_toks, decoy_kw=decoy_b)
+
+    l_off, g_off = m3_offload.value_and_grad(
+        loss_fn,
+        m_off,
+        decoy_a,
+        real_toks,
+        decoy_kw=decoy_b,
+        input_tokens=real_toks,
+        segment_ids=real_segs,
+    )
+    np.testing.assert_allclose(float(l_off), l_ref, rtol=1e-6, atol=1e-6)
+    g_off_emb = np.asarray(materialize_sparse_grad(g_off.tok_emb.embedding))
+    np.testing.assert_allclose(g_off_emb, g_ref_emb, rtol=1e-5, atol=1e-5)
+
+  def test_explicit_input_tokens_ignores_decoy_dicts_and_fails_closed_engine(self):
+    """Verifies `engine_value_and_grad` ignores decoy dicts and fails closed without explicit `input_tokens`."""
+    _, m_off, _, real_toks, real_segs, decoy_a, _, l_ref, g_ref_emb = self._explicit_input_tokens_fixture()
+    gdef, params, rest = nnx.split(m_off, nnx.Param, ...)
+    data_with_real_under_custom_key = {"inputs": decoy_a["inputs"], "real": real_toks}
+
+    with self.assertRaisesRegex(ValueError, "requires explicit `input_tokens`"):
+      m3_offload.engine_value_and_grad(
+          lambda p, r, b: (jnp.mean(nnx.merge(gdef, p, r, copy=True)(b["real"]) ** 2), (None, r)),
+          gdef,
+          params,
+          rest,
+          data_with_real_under_custom_key,
+      )
+
+    (l_eng, _), g_eng = m3_offload.engine_value_and_grad(
+        lambda p, r, b: (jnp.mean(nnx.merge(gdef, p, r, copy=True)(b["real"]) ** 2), (None, r)),
+        gdef,
+        params,
+        rest,
+        data_with_real_under_custom_key,
+        input_tokens=real_toks,
+        segment_ids=real_segs,
+    )
+    np.testing.assert_allclose(float(l_eng), l_ref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g_eng.tok_emb.embedding.get_raw_value()), g_ref_emb, rtol=1e-5, atol=1e-5)
+
+  def test_explicit_input_tokens_ignores_decoy_dicts_and_fails_closed_pure(self):
+    """Verifies `pure_value_and_grad` ignores decoy dicts and fails closed without explicit `input_tokens`."""
+    cfg, m_off, _, real_toks, real_segs, decoy_a, _, l_ref, g_ref_emb = self._explicit_input_tokens_fixture()
+    gdef, params, rest = nnx.split(m_off, nnx.Param, ...)
+    data_with_real_under_custom_key = {"inputs": decoy_a["inputs"], "real": real_toks}
+
+    with self.assertRaisesRegex(ValueError, "requires explicit `input_tokens`"):
+      m3_offload.pure_value_and_grad(
+          lambda p, cp, r, c, d: (jnp.mean(nnx.merge(gdef, p, r, copy=True)(d["real"]) ** 2), (None, r)),
+          gdef,
+          params,
+          custom_params=nnx.State({}),
+          rest=rest,
+          config=cfg,
+          data=data_with_real_under_custom_key,
+      )
+
+    (l_pure, _), (g_pure, _) = m3_offload.pure_value_and_grad(
+        lambda p, cp, r, c, d: (jnp.mean(nnx.merge(gdef, p, r, copy=True)(d["real"]) ** 2), (None, r)),
+        gdef,
+        params,
+        custom_params=nnx.State({}),
+        rest=rest,
+        config=cfg,
+        data=data_with_real_under_custom_key,
+        input_tokens=real_toks,
+        segment_ids=real_segs,
+    )
+    np.testing.assert_allclose(float(l_pure), l_ref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(materialize_sparse_grad(g_pure.tok_emb.embedding)),
+        g_ref_emb,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  @parameterized.named_parameters(
+      ("value_wrapped", True),
+  )
+  def test_from_pretrained_restore_keeps_host_offloaded_params_off_hbm(self, wrap_value: bool):
+    """Verifies `from_pretrained` NNX restore keeps `HostOffloadedParam` targets on `pinned_host`."""
+    out_dir = self.create_tempdir().full_path
+    q38_1l_kw = {
+        **_COMPACT_QWEN38_PLE_OVERRIDES,
+        "num_experts": "2",
+        "num_experts_per_tok": "1",
+        "base_num_decoder_layers": "1",
+        "inhomogeneous_layer_cycle_interval": "1",
+        "ple_layer_id": "0",
+        "mtp_num_layers": "0",
+        "scan_layers": "false",
+        "heads_per_ngram": "1",
+        "split_ngram_parts": "2",
+        "dtype": "bfloat16",
+        "weight_dtype": "float32",
+        "checkpoint_storage_use_ocdbt": "false",
+        "checkpoint_storage_use_zarr3": "false",
+        "skip_jax_distributed_system": "true",
+    }
+    cfg_save = _qwen38_mini_config(out_dir, **q38_1l_kw)
+    mesh = mesh_from_config(cfg_save)
+    src_model = model_creation_utils.from_pretrained(cfg_save, mesh=mesh, rng_key=jax.random.PRNGKey(1))
+    _, src_params, _ = nnx.split(src_model, nnx.Param, ...)
+    pure_params = src_params.to_pure_dict()
+    expected_ple = (
+        np.asarray(pure_params["decoder"]["layers_0"]["ple"]["ple_embedding"]["ngram_embedding"]["embedding"]) + 1.5
+    )
+    expected_tok = np.asarray(pure_params["decoder"]["token_embedder"]["embedding"]) + 0.5
+    pure_params["decoder"]["layers_0"]["ple"]["ple_embedding"]["ngram_embedding"]["embedding"] = jnp.asarray(
+        expected_ple, dtype=jnp.float32
+    )
+    pure_params["decoder"]["token_embedder"]["embedding"] = jnp.asarray(expected_tok, dtype=jnp.float32)
+    to_save = jax.tree.map(lambda x: {"value": x}, pure_params) if wrap_value else pure_params
+    ckpt_dir = os.path.join(out_dir, "nnx_ckpt")
+    ocp.Checkpointer(ocp.PyTreeCheckpointHandler()).save(ckpt_dir, to_save)
+
+    cfg_load = _qwen38_mini_config(
+        out_dir,
+        enable_checkpointing="true",
+        load_parameters_path=ckpt_dir,
+        selective_host_offload="true",
+        **q38_1l_kw,
+    )
+    orig_h2d = m3_offload._host_to_device_weight  # pylint: disable=protected-access
+    orig_restore = ocp.Checkpointer.restore
+    restore_kinds: dict[str, str | None] = {}
+
+    def _recording_restore(ckptr_self, *args, **kwargs):
+      ra = kwargs.get("restore_args")
+      for path, leaf in jax.tree_util.tree_leaves_with_path(ra, is_leaf=lambda x: isinstance(x, ocp.ArrayRestoreArgs)):
+        if isinstance(leaf, ocp.ArrayRestoreArgs) and isinstance(leaf.sharding, jax.sharding.NamedSharding):
+          pstr = "/".join(str(m3_offload._key_value(k)) for k in path)  # pylint: disable=protected-access
+          if "ngram_embedding" in pstr or "token_embedder" in pstr:
+            restore_kinds[pstr] = leaf.sharding.memory_kind
+      return orig_restore(ckptr_self, *args, **kwargs)
+
+    with (
+        nnx.use_eager_sharding(True),
+        mock.patch.object(m3_offload, "_host_to_device_weight", wraps=orig_h2d) as spy_h2d,
+        mock.patch.object(ocp.Checkpointer, "restore", autospec=True, side_effect=_recording_restore),
+    ):
+      restored_model = model_creation_utils.from_pretrained(cfg_load, mesh=mesh, rng_key=jax.random.PRNGKey(7))
+      self.assertEqual(spy_h2d.call_count, 0)
+
+    ple_restore_kinds = [v for k, v in restore_kinds.items() if "ngram_embedding" in k]
+    tok_restore_kinds = [v for k, v in restore_kinds.items() if "token_embedder" in k]
+    self.assertNotEmpty(ple_restore_kinds)
+    self.assertNotEmpty(tok_restore_kinds)
+    self.assertTrue(all(k == "pinned_host" for k in ple_restore_kinds), restore_kinds)
+    self.assertTrue(all(k == "device" for k in tok_restore_kinds), restore_kinds)
+
+    restored_params = dict(nnx.to_flat_state(nnx.state(restored_model, nnx.Param)))
+    ple_var = restored_params[("decoder", "layers_0", "ple", "ple_embedding", "ngram_embedding", "embedding")]
+    tok_var = restored_params[("decoder", "token_embedder", "embedding")]
+    self.assertIsInstance(ple_var, m3_offload.HostOffloadedParam)
+    self.assertEqual(ple_var.get_raw_value().sharding.memory_kind, "pinned_host")
+    self.assertEqual(ple_var.get_value().sharding.memory_kind, "pinned_host")
+    self.assertEqual(tok_var.get_value().sharding.memory_kind, "device")
+    np.testing.assert_array_equal(np.asarray(ple_var.get_value()), expected_ple)
+    np.testing.assert_array_equal(np.asarray(tok_var.get_value()), expected_tok)
+
+  def test_untrainable_param_selective_offload_preserves_subclass_and_stop_gradient(self):
+    """Verifies `UntrainableParam` matched by selective offload keeps its subclass, zero grad, and freeze mask."""
+    from maxtext.optimizers import optimizers  # pylint: disable=import-outside-toplevel
+
+    self.assertFalse(hasattr(m3_offload, "materialize_sparse_grad"))
+
+    class _UntrainableEmbedModel(nnx.Module):
+      """Minimal module with an `UntrainableParam` embedding and trainable linear layer."""
+
+      def __init__(self, *, rngs: nnx.Rngs):
+        self.emb = nnx.Embed(8, 4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+        self.emb.embedding = UntrainableParam(jnp.full((8, 4), 1.5, dtype=jnp.float32))
+        self.lin = nnx.Linear(4, 2, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+      def __call__(self, x: jax.Array, *, read_dense: bool = False) -> jax.Array:
+        h = self.emb(x)
+        if read_dense:
+          h = h + self.emb.embedding[...][x]
+        return self.lin(h)
+
+    class _SelCfg:
+      """Minimal selective-offload config."""
+
+      selective_host_offload = True
+      host_offload_param_patterns = ["^emb/embedding$"]
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload_num_chunks = 2
+      grad_dtype = jnp.float32
+
+    toks = jnp.array([[1, 3], [5, 7]], dtype=jnp.int32)
+    for mode in ("host_compute", "streamed_chunks", "lazy_sparse"):
+      with self.subTest(mode=mode):
+        cfg = _SelCfg()
+        cfg.selective_host_offload_optimizer_mode = mode
+        m = m3_offload.maybe_offload_parameters(_UntrainableEmbedModel(rngs=nnx.Rngs(0)), cfg)
+        self.assertIsInstance(m.emb.embedding, UntrainableParam)
+        self.assertIsInstance(m.emb.embedding, m3_offload.HostOffloadedParam)
+        self.assertEqual(m.emb.embedding.get_raw_value().sharding.memory_kind, "pinned_host")
+        self.assertEqual(optimizers.untrainable_paths(m), frozenset({"emb/embedding"}))
+
+        # Direct call, tied dense proxy, value_and_grad, and pure_value_and_grad must stop gradients.
+        _, g_direct = nnx.value_and_grad(lambda mm: jnp.mean(mm(toks) ** 2))(m)
+        self.assertEqual(float(jnp.abs(g_direct.emb.embedding.get_raw_value()).max()), 0.0)
+        self.assertGreater(float(jnp.abs(g_direct.lin.kernel.get_raw_value()).max()), 0.0)
+
+        _, g_sparse = m3_offload.value_and_grad(
+            lambda mm, x: jnp.mean(mm(x, read_dense=True) ** 2), m, toks, input_tokens=toks
+        )
+        if isinstance(g_sparse.emb.embedding, m3_offload.SparseHostGrad):
+          self.assertEqual(float(jnp.abs(g_sparse.emb.embedding.d_gathered).max()), 0.0)
+        else:
+          self.assertEqual(float(jnp.abs(g_sparse.emb.embedding.get_raw_value()).max()), 0.0)
+
+        gdef, params, rest = nnx.split(m, nnx.Param, ...)
+        (_, _), (g_pure, _) = m3_offload.pure_value_and_grad(
+            lambda p, cp, r, c, d, gd=gdef: (jnp.mean(nnx.merge(gd, p, r, copy=True)(d["inputs"]) ** 2), (None, r)),
+            gdef,
+            params,
+            custom_params=nnx.State({}),
+            rest=rest,
+            config=cfg,
+            data={"inputs": toks},
+            input_tokens=toks,
+        )
+        self.assertEqual(float(jnp.abs(g_pure.emb.embedding.d_gathered).max()), 0.0)
+
+        tx = optimizers.freeze_params(optax.adamw(1e-2, weight_decay=0.5), optimizers.untrainable_paths(m))
+        opt = m3_offload.make_optimizer(m, tx, cfg)
+        orig_lin = np.asarray(m.lin.kernel.get_raw_value()).copy()
+
+        @nnx.jit
+        def _step(mod, optimizer, x):
+          _, grads = m3_offload.value_and_grad(lambda mm, t: jnp.mean(mm(t) ** 2), mod, x, input_tokens=x)
+          optimizer.update(mod, grads)
+
+        _step(m, opt, toks)
+        np.testing.assert_array_equal(np.asarray(m.emb.embedding.get_raw_value()), np.full((8, 4), 1.5, np.float32))
+        self.assertGreater(float(np.abs(np.asarray(m.lin.kernel.get_raw_value()) - orig_lin).max()), 0.0)
+
+  def test_adam_pax_low_memory_bf16_update_rounding_fails_closed(self):
+    """Verifies `selective_host_offload=True` rejects `bf16_update_rounding` in {kahan, stochastic} and allows nearest."""
+
+    def _init_rounding(rounding: str):
+      return pyconfig.initialize(
+          ["", get_test_config_path()],
+          model_name="qwen3.8-flash-next-mini",
+          override_model_config=True,
+          use_m3_model=True,
+          opt_type="adam_pax_low_memory",
+          bf16_update_rounding=rounding,
+          selective_host_offload=True,
+          host_offload_param_patterns=[".*ngram_embedding/embedding$"],
+          skip_jax_distributed_system=True,
+      )
+
+    for bad_mode in ("kahan", "stochastic"):
+      with (
+          self.subTest(bf16_update_rounding=bad_mode),
+          self.assertRaisesRegex(
+              ValueError, f"selective_host_offload=True is not supported with bf16_update_rounding={bad_mode!r}"
+          ),
+      ):
+        _init_rounding(bad_mode)
+
+    ok_cfg = _init_rounding("nearest")
+    self.assertEqual(ok_cfg.bf16_update_rounding, "nearest")
+
+    class _EmbedTable(nnx.Module):
+      """Minimal 2D embedding module to test column-sharded vs column-replicated `adam_pax_low_memory`."""
+
+      def __init__(self, spec: P, *, rngs: nnx.Rngs):
+        self.emb = nnx.Embed(
+            num_embeddings=16,
+            features=8,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            embedding_metadata={"out_sharding": spec},
+            rngs=rngs,
+        )
+
+      def __call__(self, toks: jax.Array) -> jax.Array:
+        if isinstance(self.emb, m3_offload.HostOffloadedEmbed):
+          return self.emb(toks)
+        return self.emb.embedding[...].at[toks].get()
+
+    class _LowMemSelCfg:
+      """Minimal selective-offload config for `adam_pax_low_memory` sharding checks."""
+
+      opt_type = "adam_pax_low_memory"
+      selective_host_offload = True
+      host_offload_param_patterns = ("^emb/embedding$",)
+      selective_host_offload_optimizer_mode = "host_compute"
+      selective_host_offload_num_chunks = 4
+
+    from maxtext.optimizers import optimizers  # pylint: disable=import-outside-toplevel
+
+    devs = np.array(jax.devices())
+    tx_low = optimizers.adam_pax_low_memory(1e-3, 0.9, 1e-8, 0.0, 0.0)
+    sel_paths = {("emb", "embedding")}
+
+    with self.subTest("col_sharded_abstract_mesh_fails_closed"):
+      abs_mesh = jax.sharding.AbstractMesh(
+          (2, 2), ("fsdp", "tensor"), axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto)
+      )
+      m_1d = Mesh(devs[:1].reshape((1, 1)), ("fsdp", "tensor"))
+      with jax.set_mesh(m_1d), nnx.use_eager_sharding(False):
+        m_abs = m3_offload.maybe_offload_parameters(_EmbedTable(P("tensor", "fsdp"), rngs=nnx.Rngs(0)), _LowMemSelCfg())
+        with mock.patch.object(jax.sharding, "get_abstract_mesh", return_value=abs_mesh):
+          with self.assertRaisesRegex(ValueError, "col_axes="):
+            nnx.eval_shape(lambda: m3_offload.make_optimizer(m_abs, tx_low, _LowMemSelCfg()))
+
+    if len(devs) >= 2:
+      mesh_ok = Mesh(devs.reshape((2, len(devs) // 2)), ("fsdp", "tensor"))
+      with self.subTest("col_sharded_concrete_and_deferred_fail_closed"):
+        with jax.set_mesh(mesh_ok):
+          m_col = m3_offload.maybe_offload_parameters(_EmbedTable(P("tensor", "fsdp"), rngs=nnx.Rngs(0)), _LowMemSelCfg())
+          with self.assertRaisesRegex(ValueError, "col_axes="):
+            m3_offload.make_optimizer(m_col, tx_low, _LowMemSelCfg())
+
+        # Also construct outside a mesh (deferred sharding resolution) and hit `_update_selective`.
+        with nnx.use_eager_sharding(False):
+          abs_opt = nnx.eval_shape(
+              lambda: m3_offload.HostOffloadedOptimizer(
+                  m3_offload.maybe_offload_parameters(
+                      _EmbedTable(P("tensor", "fsdp"), rngs=nnx.Rngs(0)), _LowMemSelCfg()
+                  ),
+                  tx_low,
+                  selected_param_paths=sel_paths,
+              )
+          )
+        self.assertTrue(abs_opt._is_adam_pax_low_memory)  # pylint: disable=protected-access
+        with jax.set_mesh(mesh_ok):
+          m_defer = m3_offload.maybe_offload_parameters(
+              _EmbedTable(P("tensor", "fsdp"), rngs=nnx.Rngs(0)), _LowMemSelCfg()
+          )
+          toks = jax.device_put(jnp.zeros((2, 4), dtype=jnp.int32), NamedSharding(mesh_ok, P(None, None)))
+          _, g_defer = m3_offload.value_and_grad(lambda m, x: jnp.mean(m(x) ** 2), m_defer, toks, input_tokens=toks)
+          with self.assertRaisesRegex(ValueError, "col_axes="):
+            abs_opt.update(m_defer, g_defer)
+    else:
+      mesh_ok = Mesh(devs.reshape((1, 1)), ("fsdp", "tensor"))
+
+    with self.subTest("replicated_columns_row_sharded_succeeds"):
+      with jax.set_mesh(mesh_ok):
+        m_ok = m3_offload.maybe_offload_parameters(_EmbedTable(P("fsdp", None), rngs=nnx.Rngs(0)), _LowMemSelCfg())
+        opt_ok = m3_offload.make_optimizer(m_ok, tx_low, _LowMemSelCfg())
+        toks = jax.device_put(
+            jnp.array([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=jnp.int32), NamedSharding(mesh_ok, P(None, None))
+        )
+        before = np.asarray(m_ok.emb.embedding.get_raw_value()).copy()
+        loss_ok, grads_ok = m3_offload.value_and_grad(lambda m, x: jnp.mean(m(x) ** 2), m_ok, toks, input_tokens=toks)
+        opt_ok.update(m_ok, grads_ok)
+        self.assertTrue(np.isfinite(float(loss_ok)))
+        after = np.asarray(m_ok.emb.embedding.get_raw_value())
+        self.assertGreater(float(np.abs(after - before).max()), 0.0)
+
+  def test_non_2d_per_param_optimizer_state_fails_closed(self):
+    """Verifies `HostOffloadedOptimizer` rejects factored/non-2D per-parameter optimizer state leaves."""
+
+    class _EmbedOnly(nnx.Module):
+      """Minimal single-embedding test module."""
+
+      def __init__(self, *, rngs: nnx.Rngs):
+        self.emb = nnx.Embed(8, 4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+    class _Cfg:
+      """Minimal selective-offload config."""
+
+      selective_host_offload = True
+      host_offload_param_patterns = ["^emb/embedding$"]
+
+    factored_tx = optax.GradientTransformation(
+        init=lambda params: {"v_row": jax.tree.map(lambda p: jnp.zeros((p.shape[0],), dtype=jnp.float32), params)},
+        update=lambda updates, state, params=None: (updates, state),
+    )
+
+    m_concrete = m3_offload.maybe_offload_parameters(_EmbedOnly(rngs=nnx.Rngs(0)), _Cfg())
+    with self.assertRaisesRegex(ValueError, "factored/non-2D optimizer states are unsupported"):
+      m3_offload.HostOffloadedOptimizer(
+          m_concrete,
+          factored_tx,
+          selected_param_paths={("emb", "embedding")},
+      )
+
+    with self.assertRaisesRegex(ValueError, "factored/non-2D optimizer states are unsupported"):
+      nnx.eval_shape(
+          lambda: m3_offload.HostOffloadedOptimizer(
+              m3_offload.maybe_offload_parameters(_EmbedOnly(rngs=nnx.Rngs(0)), _Cfg()),
+              factored_tx,
+              selected_param_paths={("emb", "embedding")},
+          )
+      )
 
 
 if __name__ == "__main__":

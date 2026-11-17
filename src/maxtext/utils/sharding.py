@@ -1254,12 +1254,16 @@ def maybe_update_params_sharding_with_opt_nnx(
         continue  # skip MaskedNode / other non-sharding placeholders
       mu_lookup.setdefault(path, mu_value)
 
-  preserve_model_memory_kind = config.optimizer_memory_host_offload
+  preserve_model_memory_kind = config.optimizer_memory_host_offload or bool(
+      getattr(config, "selective_host_offload", False)  # jmp-waiver: SILENT_CONFIG_FALLBACK
+  )
 
   def _update_model_var(path, var):
     if path in mu_lookup:
       new_sharding = mu_lookup[path]
-      if preserve_model_memory_kind:
+      # Preserve parameter memory_kind (device vs pinned_host) when optimizer host offload or
+      # selective host offload is active, or when mu itself lives in pinned_host.
+      if preserve_model_memory_kind or new_sharding.memory_kind == "pinned_host":
         old_val = var.get_value()
         if isinstance(old_val, NamedSharding) and new_sharding.memory_kind != old_val.memory_kind:
           new_sharding = new_sharding.with_memory_kind(old_val.memory_kind)
