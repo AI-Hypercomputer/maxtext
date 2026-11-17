@@ -108,7 +108,21 @@ def get_functional_train_with_signature(
 
 def get_functional_eval_with_signature(eval_step, data_sharding, state_mesh_shardings, model, config):
   """Get the shardings (both state and data) for `eval_step`."""
-  functional_eval = functools.partial(eval_step, model, config)
+  eval_param_shardings = (
+      getattr(state_mesh_shardings, "model", None) or getattr(state_mesh_shardings, "params", None)
+      if bool(getattr(config, "selective_host_offload", False))
+      else None
+  )
+  if eval_param_shardings is not None:
+    from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+    def _wrapped_eval(*args, **kwargs):
+      with m3_offload.active_param_shardings(eval_param_shardings):
+        return eval_step(model, config, *args, **kwargs)
+
+    functional_eval = _wrapped_eval
+  else:
+    functional_eval = functools.partial(eval_step, model, config)
   functional_eval.__name__ = "eval_step"  # pyrefly: ignore[missing-attribute]
   in_shardings = (state_mesh_shardings, data_sharding)  # State, batch
   out_shardings = None  # metrics
@@ -1997,7 +2011,12 @@ def setup_initial_state(
     # Always build the concrete init state, then overlay whatever we loaded. Anything the
     # checkpoint didn't carry (or a params-only load didn't touch) keeps its real init
     # value, so restore doesn't depend on knowing exactly what was saved.
-    if is_training and config.optimizer_memory_host_offload and not config.parameter_memory_host_offload:
+    if (
+        is_training
+        and config.optimizer_memory_host_offload
+        and not config.parameter_memory_host_offload
+        and not bool(getattr(config, "selective_host_offload", False))  # jmp-waiver: SILENT_CONFIG_FALLBACK
+    ):
       # Initialize on device first, then move host-offloaded optimizer leaves to pinned_host in a
       # separate jit; a single jit with mixed memory kinds lets XLA CSE differently sharded zero
       # broadcasts in pinned_host.
@@ -2204,15 +2223,37 @@ def get_abstract_state_nnx_with_graphdef(config, mesh, nnx_init_trainstate_fn, i
 
   state_mesh_shardings = maxtext_utils_nnx.nnx_extract_named_sharding(abstract_state)
 
+  selective_offload = is_training and bool(getattr(config, "selective_host_offload", False))
+  selected_paths = frozenset()
+  all_param_paths = frozenset()
+  if selective_offload:
+    from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+    state_mesh_shardings = m3_offload.apply_selective_memory_kind_to_shardings(abs_var_state, state_mesh_shardings)
+    model_substate = getattr(abs_var_state, "model", None) or getattr(abs_var_state, "params", None)
+    if model_substate is not None:
+      selected_paths = m3_offload.selected_host_param_paths(model_substate)
+      all_param_paths = m3_offload.collect_param_paths(model_substate) if selected_paths else frozenset()
+
   if is_training and config.shard_optimizer_over_data:
-    # Add data to sharding for optimizer state
+    # Add data to sharding for optimizer state while keeping selectively host-offloaded
+    # leaves aligned with their unsharded-over-data parameters (and preserving memory_kind).
+    def _maybe_add_data_to_opt_sharding(path, opt_aval, opt_sharding):
+      if selected_paths and m3_offload.is_selective_host_opt_path(path, selected_paths, all_param_paths):
+        return opt_sharding
+      orig_kind = getattr(opt_sharding, "memory_kind", None)
+      updated = sharding.add_data_to_sharding(mesh, path, opt_aval, opt_sharding)
+      if orig_kind is not None and getattr(updated, "memory_kind", None) != orig_kind:
+        updated = updated.with_memory_kind(orig_kind)
+      return updated
+
     optimizer_sharding = jax.tree_util.tree_map_with_path(
-        functools.partial(sharding.add_data_to_sharding, mesh),
+        _maybe_add_data_to_opt_sharding,
         abstract_state.optimizer,
         state_mesh_shardings.optimizer,
     )
     state_mesh_shardings.optimizer = optimizer_sharding
-  if is_training and config.optimizer_memory_host_offload:
+  if is_training and config.optimizer_memory_host_offload and not selective_offload:
     optimizer_sharding = jax.tree_util.tree_map_with_path(
         maxtext_utils_nnx.move_memory_to_host,
         state_mesh_shardings.optimizer,

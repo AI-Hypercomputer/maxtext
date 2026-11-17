@@ -684,8 +684,25 @@ gdn: 'remat'
 gdn_states: 'remat'
 gdn_cp_state: 'remat'
 
+# Offload all optimizer states to pinned_host. Composes cleanly with selective_host_offload=true
+# without overwriting: HostOffloadedOptimizer keeps matched parameters and their optimizer states
+# on pinned_host under the selective path while offloading optimizer states for unselected device
+# parameters to pinned_host (scalar/spike bookkeeping remains on device).
 optimizer_memory_host_offload: false
+# Offload all parameters to pinned_host. Mutually exclusive with selective_host_offload=true
+# (fails closed with ValueError; never silently overwrites).
 parameter_memory_host_offload: false
+# Selective host offload saves HBM for regex-matched embedding tables + their AdamW state at the
+# cost of synchronous host-CPU optimizer scan time (~1.5-1.9 s/step on v5p-8 at 2.5M x 160
+# rows/chip under default 'host_compute'; 'streamed_chunks' is ~150x slower; 'lazy_sparse' skips
+# untouched-row decay). Does not overwrite optimizer_memory_host_offload or
+# parameter_memory_host_offload: mutually exclusive with parameter_memory_host_offload=true
+# (raises ValueError), and composes cleanly with optimizer_memory_host_offload=true (which
+# additionally offloads optimizer states of unselected device parameters to pinned_host).
+selective_host_offload: false
+host_offload_param_patterns: []
+selective_host_offload_optimizer_mode: host_compute
+selective_host_offload_num_chunks: 16
 # Whether to use jax.lax.scan over layers (stacked/unstacked checkpoint). We recommend setting this to false when using pipeline parallelism, instead scanning the PP iterations. When resuming from a checkpoint, this flag is auto-determined from metadata.
 scan_layers: true
 param_scan_axis: 1

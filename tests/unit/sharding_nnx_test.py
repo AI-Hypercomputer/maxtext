@@ -202,6 +202,29 @@ class TestMaybeUpdateParamsShardingWithOptNNX(unittest.TestCase):
     for leaf in leaves:
       self.assertIsInstance(leaf.get_value(), NamedSharding)
 
+  def test_zero1_preserves_model_memory_kind_when_mu_on_pinned_host(self):
+    """ZeRO-1 update keeps each param memory_kind (device vs pinned_host) when mu is on pinned_host."""
+    cfg = _Cfg(shard_optimizer_over_data=True)
+    state_mesh_shardings = _build_state_mesh_shardings(self.model, optax.adam(1e-3))
+    mesh = _create_2d_test_mesh()
+    host_pspec = PartitionSpec(("data", "model"))
+    host_mu = NamedSharding(mesh, host_pspec, memory_kind="pinned_host")
+    mu_state = state_mesh_shardings.optimizer.opt_state[0]["mu"]
+    for var in jax.tree.leaves(mu_state, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+      if isinstance(var, nnx.Variable):
+        var.set_value(host_mu)
+    # Mark bias selectively offloaded while keeping kernel on device.
+    bias_var = state_mesh_shardings.model["linear"]["bias"]
+    bias_var.set_value(NamedSharding(mesh, PartitionSpec(), memory_kind="pinned_host"))
+
+    _, updated = sharding.maybe_update_params_sharding_with_opt_nnx(cfg, state_mesh_shardings)
+    kernel_shd = updated.model["linear"]["kernel"].get_value()
+    bias_shd = updated.model["linear"]["bias"].get_value()
+    self.assertEqual(kernel_shd.spec, host_pspec)
+    self.assertEqual(kernel_shd.memory_kind, "device")
+    self.assertEqual(bias_shd.spec, host_pspec)
+    self.assertEqual(bias_shd.memory_kind, "pinned_host")
+
 
 class TestNnxConstructNamedSharding(unittest.TestCase):
   """Unit tests for nnx_construct_named_sharding covering every branch.

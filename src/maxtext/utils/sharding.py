@@ -1093,7 +1093,13 @@ def maybe_update_params_sharding_with_opt_nnx(
 
   def _update_model_var(path, var):
     if path in mu_lookup:
-      return var.replace(mu_lookup[path])
+      mu_sharding = mu_lookup[path]
+      orig_sharding = var.get_value()
+      # Preserve parameter memory_kind (e.g. device params vs pinned_host params under
+      # optimizer_memory_host_offload or selective_host_offload) when adopting ZeRO-1 pspec.
+      if isinstance(orig_sharding, NamedSharding) and mu_sharding.memory_kind != orig_sharding.memory_kind:
+        mu_sharding = mu_sharding.with_memory_kind(orig_sharding.memory_kind)
+      return var.replace(mu_sharding)
     return var
 
   new_model_shardings = jax.tree_util.tree_map_with_path(
