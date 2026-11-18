@@ -30,7 +30,6 @@ import qwix
 import qwix.pallas as qpl
 import tokamax
 
-
 DLHS_RAGGED_DOT_DIM_NUMS = jax.lax.RaggedDotDimensionNumbers(
     dot_dimension_numbers=(([1], [2]), ([], [])),
     lhs_ragged_dimensions=[0],
@@ -805,6 +804,185 @@ def _gmm_bwd(
     )
 
   return dlhs, drhs, None, None, d_existing_out, dpartial_sum, None
+
+
+def gmm_dlhs(
+    grad: jnp.ndarray,
+    rhs: jnp.ndarray | qpl.QArray,
+    group_sizes: jnp.ndarray,
+    *,
+    preferred_element_type: jax.typing.DTypeLike | None = None,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
+    tiling: tuple[int, int, int, int, int, int, int, int, int] = (
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+    ),
+    group_offset: jnp.ndarray | int | None = None,
+    interpret: bool | None = None,
+    quantization_rule: qwix.QtRule | None = None,
+    use_tokamax_backend: bool = False,
+    use_manual_quantization: bool = False,
+    lhs_vma_axes: tuple = tuple(),
+    use_gmm_v2: bool = False,
+    use_gmm_v2_heuristic_tiling: bool = False,
+    partial_sum: jnp.ndarray | None = None,
+    lhs_scale: jnp.ndarray | None = None,
+    fuse_dlhs_scale: bool = False,
+    use_dlhs_transpose_rhs: bool = False,
+    dlhs_is_3d: bool = False,
+    fuse_3d_dlhs_ps: bool = False,
+) -> jnp.ndarray:
+  """Computes only the activation input gradient `dlhs = grad @ rhs^T` of `gmm`."""
+  if interpret is None:
+    interpret = False
+  if lhs_dtype is None:
+    lhs_dtype = preferred_element_type if preferred_element_type is not None else grad.dtype
+  if group_offset is not None:
+    group_offset = jnp.asarray(group_offset, dtype=jnp.int32)
+
+  dlhs_dout = grad
+  rhs_arr = rhs
+  if isinstance(rhs, qpl.QArray):
+    if not use_gmm_v2:
+      dlhs_dout = dlhs_dout * rhs.scale.astype(grad.dtype).reshape(1, -1)
+      rhs_arr = rhs.qvalue
+    else:
+      dlhs_dout = _dlhs_scale_grad_by_rhs_scale(dlhs_dout, rhs, group_sizes)
+      rhs_arr = rhs.qvalue
+
+  if quantization_rule and quantization_rule.bwd_qtype:
+    dlhs_dout = qpl.quantize(
+        # pyrefly: ignore[bad-argument-type]
+        dlhs_dout,
+        quantization_rule.bwd_qtype,
+        channelwise_axes=[] if quantization_rule.disable_channelwise_axes else [0],
+        calibration_method=quantization_rule.bwd_calibration_method,
+    )
+
+  dlhs, lhs_scale_applied = _compute_dlhs(
+      dlhs_dout,
+      rhs_arr,
+      group_sizes,
+      group_offset,
+      lhs_dtype,
+      tiling,
+      use_tokamax_backend,
+      use_gmm_v2,
+      use_manual_quantization,
+      interpret,
+      lhs_vma_axes,
+      use_gmm_v2_heuristic_tiling,
+      partial_sum=partial_sum,
+      lhs_scale=lhs_scale,
+      fuse_dlhs_scale=fuse_dlhs_scale,
+      use_dlhs_transpose_rhs=use_dlhs_transpose_rhs,
+      dlhs_is_3d=dlhs_is_3d,
+      fuse_3d_dlhs_ps=fuse_3d_dlhs_ps,
+  )
+  if lhs_scale is not None and not lhs_scale_applied:
+    dlhs = dlhs * _scale_like(lhs_scale, dlhs, dlhs.dtype)
+  return dlhs
+
+
+def gmm_drhs(
+    lhs: jnp.ndarray | qpl.QArray,
+    grad: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    num_actual_groups: int | None = None,
+    *,
+    rhs: jnp.ndarray | qpl.QArray | None = None,
+    preferred_element_type: jax.typing.DTypeLike | None = None,
+    rhs_dtype: jax.typing.DTypeLike | None = None,
+    tiling: tuple[int, int, int, int, int, int, int, int, int] = (
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+    ),
+    group_offset: jnp.ndarray | int | None = None,
+    interpret: bool | None = None,
+    quantization_rule: qwix.QtRule | None = None,
+    use_tokamax_backend: bool = False,
+    weight_gather_axes: List[Tuple[str, int]] | None = None,
+    use_manual_quantization: bool = False,
+    rhs_vma_axes: tuple = tuple(),
+    use_gmm_v2: bool = False,
+    use_gmm_v2_heuristic_tiling: bool = False,
+    partial_sum: jnp.ndarray | None = None,
+    flat_rhs_shard: bool = False,
+) -> jnp.ndarray:
+  """Computes only the expert weight gradient `drhs = lhs^T @ grad` (`tgmm`) of `gmm`."""
+  if interpret is None:
+    interpret = False
+  if rhs_dtype is None:
+    if preferred_element_type is not None:
+      rhs_dtype = preferred_element_type
+    elif rhs is not None and not isinstance(rhs, qpl.QArray):
+      rhs_dtype = rhs.dtype
+    else:
+      rhs_dtype = grad.dtype
+  if num_actual_groups is None:
+    num_actual_groups = rhs.shape[0] if rhs is not None else group_sizes.shape[0]
+  if group_offset is not None:
+    group_offset = jnp.asarray(group_offset, dtype=jnp.int32)
+
+  lhs_work = lhs
+  drhs_dout = grad
+  if quantization_rule and quantization_rule.act_qtype and not isinstance(lhs_work, qpl.QArray):
+    lhs_work = qpl.quantize(
+        lhs_work,
+        quantization_rule.act_qtype,
+        channelwise_axes=[] if quantization_rule.disable_channelwise_axes else [0],
+        # pyrefly: ignore[bad-argument-type]
+        calibration_method=quantization_rule.act_calibration_method,
+    )
+
+  if isinstance(lhs_work, qpl.QArray):
+    drhs_dout = drhs_dout * _scale_like(lhs_work.scale, drhs_dout, grad.dtype)
+    lhs_arr = lhs_work.qvalue
+  else:
+    lhs_arr = lhs_work
+
+  if quantization_rule and quantization_rule.bwd_qtype:
+    drhs_dout = qpl.quantize(
+        # pyrefly: ignore[bad-argument-type]
+        drhs_dout,
+        quantization_rule.bwd_qtype,
+        channelwise_axes=[] if quantization_rule.disable_channelwise_axes else list(range(1, drhs_dout.ndim)),
+        calibration_method=quantization_rule.bwd_calibration_method,
+    )
+
+  return _compute_drhs(
+      drhs_dout,
+      lhs_arr,
+      group_sizes,
+      group_offset,
+      num_actual_groups,
+      rhs_dtype,
+      tiling,
+      use_tokamax_backend,
+      use_gmm_v2,
+      use_manual_quantization,
+      weight_gather_axes,
+      interpret,
+      rhs_vma_axes,
+      quantization_rule,
+      use_gmm_v2_heuristic_tiling,
+      partial_sum=partial_sum,
+      flat_rhs_shard=flat_rhs_shard,
+  )
 
 
 def _check_tc_unsort_bwd_supported(
