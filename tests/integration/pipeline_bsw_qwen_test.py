@@ -103,7 +103,7 @@ class PipelineBswQwenTest(unittest.TestCase):
       fsdp: int = 2,
       num_layers: int = 4,
       num_microbatches: int = 4,
-      per_device_batch_size: float = 1.0,
+      per_device_batch_size: float = 2.0,
       ag_once: bool = False,
       ag_per_repeat: bool = False,
       bsw_phase_split: bool = False,
@@ -137,6 +137,7 @@ class PipelineBswQwenTest(unittest.TestCase):
         num_experts_per_tok=2,
         norm_topk_prob=True,
         sparse_matmul=True,
+        use_ring_of_experts=(hardware != "tpu"),
         megablox=megablox,
         capacity_factor=-1.0,
         load_balance_loss_weight=0.01,
@@ -165,7 +166,7 @@ class PipelineBswQwenTest(unittest.TestCase):
       fsdp: int = 2,
       num_layers: int = 4,
       num_microbatches: int = 4,
-      per_device_batch_size: float = 1.0,
+      per_device_batch_size: float = 2.0,
       ag_once: bool = False,
       ag_per_repeat: bool = False,
       bsw_phase_split: bool = False,
@@ -207,6 +208,7 @@ class PipelineBswQwenTest(unittest.TestCase):
         gdn_chunk_size=16,
         partial_rotary_factor=0.25,
         sparse_matmul=True,
+        use_ring_of_experts=(hardware != "tpu"),
         megablox=megablox,
         capacity_factor=-1.0,
         load_balance_loss_weight=0.01,
@@ -290,7 +292,7 @@ class PipelineBswQwenTest(unittest.TestCase):
         )
         for path, var in param_leaves:
           keys = _path_to_keys(path)
-          spec = jax.typeof(var.value).sharding.spec
+          spec = var.get_value().sharding.spec if hasattr(var.get_value(), 'sharding') else jax.typeof(var.get_value()).sharding.spec
           axes = _spec_axes(spec)
           self.assertNotIn("fsdp", axes, f"ag_once must strip 'fsdp' at {keys}: {spec}")
           if routed_module_key in keys and keys[-1] in ("wi_0", "wi_1", "wo"):
@@ -308,7 +310,7 @@ class PipelineBswQwenTest(unittest.TestCase):
           )
           for path, var in slot_leaves:
             keys = _path_to_keys(path)
-            spec = jax.typeof(var.value).sharding.spec
+            spec = var.get_value().sharding.spec if hasattr(var.get_value(), 'sharding') else jax.typeof(var.get_value()).sharding.spec
             axes = _spec_axes(spec)
             self.assertNotIn("fsdp", axes, f"BSW (shardmap={use_shardmap}) must strip 'fsdp' at {keys}: {spec}")
             if routed_module_key in keys and keys[-1] in ("wi_0", "wi_1", "wo"):
@@ -332,7 +334,7 @@ class PipelineBswQwenTest(unittest.TestCase):
         )
         for path, var in sel_leaves:
           keys = _path_to_keys(path)
-          axes = _spec_axes(jax.typeof(var.value).sharding.spec)
+          axes = _spec_axes(var.get_value().sharding.spec if hasattr(var.get_value(), 'sharding') else jax.typeof(var.get_value()).sharding.spec)
           if routed_module_key in keys and keys[-1] in ("wi_0", "wi_1", "wo"):
             self.assertIn("expert", axes, f"get_current_weights_from_bsw must keep 'expert' at {keys}")
 
@@ -389,7 +391,7 @@ class PipelineBswQwenTest(unittest.TestCase):
 
       def pipe_loss_fn(raw_params, x):
         p_state = _inject_raw_arrays(pipe_params_state, raw_params)
-        local_pipe = nnx.merge(pipe_graphdef, p_state, pipe_rest_state)
+        local_pipe = nnx.merge(pipe_graphdef, p_state, pipe_rest_state, copy=True)
         out = local_pipe(
             x,
             seg_ids,
@@ -413,7 +415,7 @@ class PipelineBswQwenTest(unittest.TestCase):
           )
           cur_p_state = _inject_raw_arrays(single_params_tmpl, cur_raw_p)
           cur_r_state = _slice_stage_rest(single_rest_tmpl, raw_layers_rest, r_idx, s_idx, num_repeats, num_stages)
-          stage_mod = nnx.merge(single_graphdef, cur_p_state, cur_r_state)
+          stage_mod = nnx.merge(single_graphdef, cur_p_state, cur_r_state, copy=True)
           stage_out = stage_mod(h, seg_ids, positions, True, MODEL_MODE_TRAIN)
           h = stage_out[0] if isinstance(stage_out, tuple) else stage_out
         loss = jnp.sum(h.astype(jnp.float32) * target_w) / float(batch_size * seq_len)

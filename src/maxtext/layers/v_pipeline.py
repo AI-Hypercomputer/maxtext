@@ -1245,7 +1245,9 @@ class NNXVPipeline(PipelineBase):
           return vm(x_stages, p_arrs, st_arrs, k_arrs, mb_ids, seg_st, pos_st)
 
         with zbv_ops_mod.record_scope() as records:
-          jax.eval_shape(_probe_record_vmap, recv_f_init, p0_arrs, st0_arrs, k0_arrs, dummy_mb, d_seg, d_pos)
+          jax.eval_shape(
+              lambda *a: _probe_record_vmap(*a), recv_f_init, p0_arrs, st0_arrs, k0_arrs, dummy_mb, d_seg, d_pos
+          )
 
         if records:
           sig = inspect.signature(zbv_ops_mod.make_slots)
@@ -1261,10 +1263,17 @@ class NNXVPipeline(PipelineBase):
             explicit_slot_specs_flat = jax.tree_util.tree_leaves(specs_tree, is_leaf=pipeline_utils.is_spec_leaf)
             slot_leaves, slot_td = jax.tree_util.tree_flatten(slots_zero)
             if len(explicit_slot_specs_flat) == len(slot_leaves):
+              def _has_intra(sp: P | None) -> bool:
+                return sp is not None and len(sp) > 1 and any(d is not None for d in sp[1:])
+
               slots_zero = slot_td.unflatten([
                   pipeline_self._maybe_shard_with_name(leaf, NamedSharding(pipeline_self.mesh, sp))
-                  if sp is not None
-                  else pipeline_self._maybe_shard_with_name(leaf, NamedSharding(pipeline_self.mesh, P("stage")))
+                  if sp is not None and (pipeline_self.config.shard_mode == ShardMode.EXPLICIT or _has_intra(sp))
+                  else (
+                      pipeline_self._maybe_shard_with_name(leaf, NamedSharding(pipeline_self.mesh, P("stage")))
+                      if pipeline_self.config.shard_mode == ShardMode.EXPLICIT
+                      else leaf
+                  )
                   for leaf, sp in zip(slot_leaves, explicit_slot_specs_flat)
               ])
 
@@ -1331,13 +1340,26 @@ class NNXVPipeline(PipelineBase):
         return split_res_fn(vjp_fn, res_layout)
 
       saved_avals = jax.eval_shape(_sample_f_saved, recv_f_init, w_init_pair, state_init_pair, consts_init_pair)
+      saved_is_batched = tuple(a.ndim >= 1 and a.shape[0] == S for a in saved_avals)
 
-      def _slot_buffer_sharding_from_spec(spec: P | None):
+      def _has_intra_axes(spec: P | None) -> bool:
+        return spec is not None and len(spec) > 1 and any(d is not None for d in spec[1:])
+
+      def _maybe_shd(arr, shd: NamedSharding | None):
+        if shd is None:
+          return arr
+        return pipeline_self._maybe_shard_with_name(arr, shd)
+
+      def _slot_buffer_sharding_from_spec(spec: P | None) -> NamedSharding | None:
+        if pipeline_self.config.shard_mode != ShardMode.EXPLICIT and not _has_intra_axes(spec):
+          return None
         if spec is None or len(spec) == 0:
           return NamedSharding(pipeline_self.mesh, P("stage", None))
         return NamedSharding(pipeline_self.mesh, P(spec[0] or "stage", None, *spec[1:]))
 
-      def _elem_sharding_from_spec(spec: P | None):
+      def _elem_sharding_from_spec(spec: P | None) -> NamedSharding | None:
+        if pipeline_self.config.shard_mode != ShardMode.EXPLICIT and not _has_intra_axes(spec):
+          return None
         if spec is None or len(spec) == 0:
           return NamedSharding(pipeline_self.mesh, P("stage"))
         return NamedSharding(pipeline_self.mesh, P(spec[0] or "stage", *spec[1:]))
@@ -1347,17 +1369,23 @@ class NNXVPipeline(PipelineBase):
         return getattr(shd, "spec", None)
 
       ring_x_sharding = NamedSharding(pipeline_self.mesh, stream_spec)
-      ring_saved_shardings = tuple(_slot_buffer_sharding_from_spec(_spec_of_aval(a)) for a in saved_avals)
-      elem_saved_shardings = tuple(_elem_sharding_from_spec(_spec_of_aval(a)) for a in saved_avals)
+      ring_saved_shardings = tuple(
+          _slot_buffer_sharding_from_spec(_spec_of_aval(a)) if is_b else None
+          for a, is_b in zip(saved_avals, saved_is_batched)
+      )
+      elem_saved_shardings = tuple(
+          _elem_sharding_from_spec(_spec_of_aval(a)) if is_b else None
+          for a, is_b in zip(saved_avals, saved_is_batched)
+      )
 
       ring_x_init = pipeline_self._maybe_shard_with_name(
           jnp.zeros((S, vsched.ring_slots) + inputs_mb.shape[1:], dtype=inputs_mb.dtype), ring_x_sharding
       )
       ring_saved_init = tuple(
-          pipeline_self._maybe_shard_with_name(
-              jnp.zeros((S, vsched.ring_slots) + a.shape[1:], dtype=a.dtype), shd
+          _maybe_shd(
+              jnp.zeros((S, vsched.ring_slots) + (a.shape[1:] if is_b else a.shape), dtype=a.dtype), shd
           )
-          for a, shd in zip(saved_avals, ring_saved_shardings)
+          for a, is_b, shd in zip(saved_avals, saved_is_batched, ring_saved_shardings)
       )
       ring_init = (ring_x_init, ring_saved_init)
 
@@ -1369,7 +1397,7 @@ class NNXVPipeline(PipelineBase):
         return dp_b, bt
 
       sample_saved_zeros = tuple(
-          pipeline_self._maybe_shard_with_name(jnp.zeros(a.shape, dtype=a.dtype), shd)
+          _maybe_shd(jnp.zeros(a.shape, dtype=a.dtype), shd)
           for a, shd in zip(saved_avals, elem_saved_shardings)
       )
       _, sample_btape_avals = jax.eval_shape(
@@ -1400,7 +1428,7 @@ class NNXVPipeline(PipelineBase):
 
       if use_split_bw and slot_avals_flat:
         fifo_leaves_init = [
-            pipeline_self._maybe_shard_with_name(
+            _maybe_shd(
                 jnp.zeros((S, vsched.fifo_slots) + leaf.shape[1:], dtype=leaf.dtype), shd
             )
             for leaf, shd in zip(slot_avals_flat, fifo_leaf_shardings)
@@ -1416,8 +1444,8 @@ class NNXVPipeline(PipelineBase):
         )
         x_val = pipeline_self._maybe_shard_with_logical(vget(rx, slot_ids), stages_logical)
         s_vals = tuple(
-            pipeline_self._maybe_shard_with_name(vget(buf, slot_ids), shd)
-            for buf, shd in zip(rsaved, elem_saved_shardings)
+            _maybe_shd(vget(buf, slot_ids), shd) if is_b else vget(buf, slot_ids)[0]
+            for buf, is_b, shd in zip(rsaved, saved_is_batched, elem_saved_shardings)
         )
         return x_val, s_vals
 
@@ -1429,8 +1457,11 @@ class NNXVPipeline(PipelineBase):
         )
         rx_new = pipeline_self._maybe_shard_with_name(vset(rx, slot_ids, x_val), ring_x_sharding)
         rs_new = tuple(
-            pipeline_self._maybe_shard_with_name(vset(buf, slot_ids, v), shd)
-            for buf, v, shd in zip(rsaved, s_vals, ring_saved_shardings)
+            _maybe_shd(
+                vset(buf, slot_ids, v if is_b else jnp.broadcast_to(v, (S,) + a.shape)),
+                shd,
+            )
+            for buf, v, a, is_b, shd in zip(rsaved, s_vals, saved_avals, saved_is_batched, ring_saved_shardings)
         )
         return rx_new, rs_new
 
@@ -1441,7 +1472,7 @@ class NNXVPipeline(PipelineBase):
             lambda b, idx: jax.lax.dynamic_index_in_dim(b, idx, axis=0, keepdims=False), in_axes=(0, 0), out_axes=0
         )
         leaves = [
-            pipeline_self._maybe_shard_with_name(vget(buf, slot_ids), shd)
+            _maybe_shd(vget(buf, slot_ids), shd)
             for buf, shd in zip(jax.tree_util.tree_leaves(fifo_buf), tape_leaf_shardings)
         ]
         return slot_treedef.unflatten(leaves)
@@ -1453,7 +1484,7 @@ class NNXVPipeline(PipelineBase):
             lambda b, idx, v: jax.lax.dynamic_update_index_in_dim(b, v, idx, axis=0), in_axes=(0, 0, 0), out_axes=0
         )
         leaves = [
-            pipeline_self._maybe_shard_with_name(vset(buf, slot_ids, v), shd)
+            _maybe_shd(vset(buf, slot_ids, v), shd)
             for buf, v, shd in zip(
                 jax.tree_util.tree_leaves(fifo_buf), jax.tree_util.tree_leaves(tape_tree), fifo_leaf_shardings
             )

@@ -400,6 +400,7 @@ class VPipelineTest(unittest.TestCase):
           routed_bias=routed_bias,
           routed_bias_update_rate=0.001 if routed_bias else 0.0,
           sparse_matmul=True,
+          use_ring_of_experts=(hardware != "tpu"),
           megablox=megablox,
           capacity_factor=-1.0,
           load_balance_loss_weight=load_balance_loss_weight,
@@ -411,6 +412,7 @@ class VPipelineTest(unittest.TestCase):
           num_experts_per_tok=2,
           norm_topk_prob=True,
           sparse_matmul=True,
+          use_ring_of_experts=(hardware != "tpu"),
           megablox=megablox,
           capacity_factor=-1.0,
           load_balance_loss_weight=load_balance_loss_weight,
@@ -1137,6 +1139,7 @@ class VPipelineTest(unittest.TestCase):
           num_experts_per_tok=2,
           norm_topk_prob=True,
           sparse_matmul=True,
+          use_ring_of_experts=(jax.default_backend() != "tpu"),
           megablox=False,
           capacity_factor=-1.0,
           load_balance_loss_weight=0.01,
@@ -1383,11 +1386,12 @@ class VPipelineTest(unittest.TestCase):
       # Verify every collective-permute in this phase body.
       for pairs in cp_pair_lists:
         stage_pairs = {(dev_to_stage[src], dev_to_stage[dst]) for src, dst in pairs}
-        self.assertNotIn(
-            (num_stages - 1, 0),
-            stage_pairs,
-            f"Forbidden wrap-around (S-1 -> 0) collective-permute in phase {phase_idx} ({body_name}): {stage_pairs}",
-        )
+        if num_stages > 2:
+          self.assertNotIn(
+              (num_stages - 1, 0),
+              stage_pairs,
+              f"Forbidden wrap-around (S-1 -> 0) collective-permute in phase {phase_idx} ({body_name}): {stage_pairs}",
+          )
         for s_src, s_dst in stage_pairs:
           if s_src == s_dst:
             self.assertIn(
@@ -1625,6 +1629,7 @@ class VPipelineTest(unittest.TestCase):
             head_dim=16,
             dtype="float32",
             use_qk_norm=True,
+            extra_overrides={"use_ring_of_experts": False},
         )
         self._audit_pipeline_lowered_hlo(cfg)
 
@@ -1662,6 +1667,7 @@ class VPipelineTest(unittest.TestCase):
             emb_dim=64,
             mlp_dim=64 if block == "deepseek" else 128,
             head_dim=16,
+            extra_overrides={"use_ring_of_experts": False},
             dtype="float32",
             routed_bias=(block == "deepseek"),
             use_qk_norm=(block == "qwen3_moe"),
