@@ -66,6 +66,7 @@ from maxtext.utils import elastic_utils
 from maxtext.layers.multi_token_prediction import calculate_mtp_acceptance_rate, calculate_mtp_loss, mtp_acceptance, mtp_losses
 from maxtext.layers.attention_mla import indexer_losses
 from maxtext.layers import moe
+from maxtext.layers.pipeline_tail import masked_token_xent_sums, one_hot_targets
 from maxtext.common import checkpointing, profiler
 from maxtext.common import snapshotting
 from maxtext.common.goodput import (
@@ -119,17 +120,12 @@ def get_first_step(model, state):
 
 def _one_hot_targets(targets, config, mesh):
   """Expand integer targets into the one-hot matrix cross entropy multiplies with the logits."""
-  if not getattr(config, "lm_head_fsdp_as_vocab_tp", False):
-    return jax.nn.one_hot(targets, config.vocab_size)
-  # A vocab-parallel head leaves the logits sharded on vocab rather than on batch, so the
-  # one-hot matrix has to be built in that layout too -- see sharding.vocab_parallel_one_hot.
-  return sharding.vocab_parallel_one_hot(
-      targets,
-      config.vocab_size,
-      mesh,
-      sharding.lm_head_logical_axes(vocab_parallel=True)[2],
-      config.shard_mode,
-  )
+  return one_hot_targets(targets, config, mesh)
+
+
+def _unwrap_sown_scalar(value):
+  """Extracts the scalar value from an NNX `sow` 1-tuple or bare Intermediate array."""
+  return value[0] if isinstance(value, tuple) else value
 
 
 # -----------------------------------------------------------------------------
@@ -247,6 +243,8 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     intermediate_outputs["indexer_losses"] = indexer_losses_state.to_pure_dict()
 
   is_dense_warmup = config.use_indexer and config.indexer_loss_scaling_factor > 0.0 and not config.indexer_sparse_training
+  pipeline_tail_loss_entry = maxtext_utils.get_nested_value(intermediate_outputs, ("decoder", "pipeline_tail_loss"))
+  pipeline_tail_loss = None
   if is_dense_warmup and is_train:
     # In Dense Warm-up stage, we skip main model loss calculation for efficiency.
     # The main model parameters are frozen and only the indexer is trained via KL divergence.
@@ -254,6 +252,12 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     # there is no indexer loss either and the total objective would be zero.
     xent_sum = 0.0
     total_z_loss = 0.0
+  elif pipeline_tail_loss_entry is not None:
+    pipeline_tail_loss = _unwrap_sown_scalar(pipeline_tail_loss_entry)
+    xent_sum_entry = maxtext_utils.get_nested_value(intermediate_outputs, ("decoder", "pipeline_tail_xent_sum"))
+    z_loss_sum_entry = maxtext_utils.get_nested_value(intermediate_outputs, ("decoder", "pipeline_tail_z_loss_sum"))
+    xent_sum = _unwrap_sown_scalar(xent_sum_entry) if xent_sum_entry is not None else 0.0
+    total_z_loss = _unwrap_sown_scalar(z_loss_sum_entry) if z_loss_sum_entry is not None else 0.0
   elif config.num_vocab_tiling > 1:
     hidden_state_key = ("decoder", "hidden_states")
     hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
@@ -266,33 +270,14 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
           target_positions,
           data["targets_segmentation"] != 0,
       )
-    one_hot_targets = _one_hot_targets(data["targets"], config, model.mesh)
-    xent, z_loss = max_utils.cross_entropy_with_logits(logits, one_hot_targets, z_loss=config.z_loss_multiplier)
-
-    xent = sharding.maybe_shard_with_logical(
-        xent,
-        ("activation_embed_and_logits_batch", "activation_length"),
+    xent_sum, total_z_loss = masked_token_xent_sums(
+        logits,
+        data["targets"],
+        data["targets_segmentation"],
+        config,
         model.mesh,
-        config.shard_mode,
-        debug_sharding=config.debug_sharding,
+        targets_loss_mask=targets_loss_mask if is_block_diffusion else None,
     )
-    z_loss = sharding.maybe_shard_with_logical(
-        z_loss,
-        ("activation_embed_and_logits_batch", "activation_length"),
-        model.mesh,
-        config.shard_mode,
-        debug_sharding=config.debug_sharding,
-    )
-
-    if is_block_diffusion:
-      xent = xent * targets_loss_mask
-      z_loss = z_loss * targets_loss_mask
-    else:
-      xent = xent * (data["targets_segmentation"] != 0)
-      z_loss = z_loss * (data["targets_segmentation"] != 0)
-
-    xent_sum = jnp.sum(xent)
-    total_z_loss = jnp.sum(z_loss)
 
   if is_block_diffusion:
     assert targets_loss_mask is not None
@@ -308,7 +293,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
   # EPS was used to avoid division by zero, but it's not needed when gradient
   # accumulation is enabled since there's no division.
   manual_gradient_accumulation = config.gradient_accumulation_steps > 1 and not config.use_tunix_gradient_accumulation
-  if manual_gradient_accumulation:
+  if pipeline_tail_loss is not None:
+    loss = pipeline_tail_loss
+  elif manual_gradient_accumulation:
     loss = xent_sum
   else:
     # When using Tunix gradient accumulation, we revert to standard normalization.
@@ -385,7 +372,7 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
 
   # Add the model's primary output to the intermediates dict so it can be used
   # by the acceptance rate calculation in eval_step.
-  if not is_train and config.mtp_eval_target_module > 0:
+  if not is_train and config.mtp_eval_target_module > 0 and logits is not None:
     intermediate_outputs["logits"] = logits
 
   aux = {
@@ -517,7 +504,13 @@ def _decode_moe_bias_update(update, config):
   return jnp.sign(jnp.mean(counts, axis=-1, keepdims=True) - counts) * config.routed_bias_update_rate
 
 
-def _apply_moe_bias_updates_by_path(root: nnx.Module, intermediates: dict, config) -> None:
+def _apply_moe_bias_updates_by_path(
+    root: nnx.Module,
+    intermediates: dict,
+    config,
+    diag_bias_values: list | None = None,
+    diag_bias_updates: list | None = None,
+) -> None:
   """Adds every sown `moe_bias_updates` to the gate bias of the module that sowed it.
 
   Needed under pipeline parallelism, where the decoder's MoE layers live in two stacks with different
@@ -540,6 +533,10 @@ def _apply_moe_bias_updates_by_path(root: nnx.Module, intermediates: dict, confi
           f"but the gate bias it updates has shape {bias.value.shape}."
       )
     bias.value = bias.value + update.astype(bias.value.dtype)
+    if diag_bias_values is not None:
+      diag_bias_values.append(bias.value)
+    if diag_bias_updates is not None:
+      diag_bias_updates.append(update)
 
 
 def train_step(model, config, state_mesh_shardings, params_shardings, state, data, dropout_rng=None):
@@ -729,7 +726,13 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     else:
       if getattr(config, "using_pipeline_parallelism", False):
         # 1. Update the decoder MoE layers outside and inside the pipeline (two stacks, two bias layouts).
-        _apply_moe_bias_updates_by_path(new_state.model.decoder, intermediate_outputs.get("decoder", {}), config)
+        _apply_moe_bias_updates_by_path(
+            new_state.model.decoder,
+            intermediate_outputs.get("decoder", {}),
+            config,
+            diag_bias_values=diag_bias_values,
+            diag_bias_updates=diag_bias_updates,
+        )
       else:
         # 1. Update main decoder scanned MoE layers.
         # The update from the scan is (num_moe_layers, num_experts) and must be transposed.

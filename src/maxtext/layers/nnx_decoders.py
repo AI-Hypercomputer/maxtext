@@ -16,6 +16,7 @@
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
+from collections.abc import Mapping
 import functools
 import inspect
 import re
@@ -46,6 +47,12 @@ from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.pipeline import create_nnx_pipeline
+from maxtext.layers.pipeline_tail import (
+    PipelineTail,
+    PipelineTailHead,
+    apply_output_head_fn,
+    num_moe_lb_loss_sites,
+)
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.models import (
     deepseek,
@@ -77,7 +84,26 @@ from maxtext.models import (
 
 from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import max_logging, max_utils, maxtext_utils, maxtext_utils_nnx, pipeline_utils, sharding
+from maxtext.utils.globals import EPS
 from maxtext.utils.sharding import create_sharding
+
+try:
+  from maxtext.utils import v_schedule as _v_schedule
+except ImportError:
+  _v_schedule = None
+
+
+def _uses_v_schedule(cfg: Config) -> bool:
+  """Returns True when `cfg` selects a V-shape pipeline schedule."""
+  if _v_schedule is not None:
+    return _v_schedule.uses_v_schedule(cfg)
+  sched = getattr(cfg, "pipeline_schedule", "gpipe")
+  sched_val = sched.value if hasattr(sched, "value") else str(sched)
+  return bool(getattr(cfg, "using_pipeline_parallelism", False)) and sched_val in (
+      "1f1b_v",
+      "zb_v",
+      "dualpipe_v",
+  )
 
 # ------------------------------------------------------------------------------
 # The network: Decoder Definitions
@@ -2013,64 +2039,96 @@ class NNXDecoder(nnx.Module):
         state itself (MTP applies its own per-depth `hc_head`).
     """
 
+    hc_head = getattr(self, "hc_head", None) if (self.is_deepseek4 or self.is_hy4) else None
+    return apply_output_head_fn(
+        self.config,
+        self.mesh,
+        self.decoder_norm,
+        self.dropout,
+        getattr(self, "logits_dense", None),
+        shared_embedding,
+        y,
+        deterministic,
+        model_mode,
+        lm_head_axes=self.lm_head_axes,
+        hc_head=hc_head,
+        normalize_y=normalize_y,
+        reduce_mhc=reduce_mhc,
+    )
+
+  def _build_v_pipeline_tail(
+      self,
+      shared_embedding: Any,
+      decoder_target_tokens: jax.Array,
+      decoder_target_mask: jax.Array | None,
+      deterministic: bool,
+      model_mode: str,
+  ) -> PipelineTail:
+    """Builds the token-sharded `PipelineTail` for V-schedule training."""
     cfg = self.config
-    if reduce_mhc:
-      y = self._reduce_mhc_streams(y)
+    target_mask = (
+        jnp.ones_like(decoder_target_tokens, dtype=jnp.int32)
+        if decoder_target_mask is None
+        else decoder_target_mask
+    )
+    total_weights = jnp.sum(target_mask != 0)
+    manual_ga = (
+        cfg.gradient_accumulation_steps > 1
+        and not getattr(cfg, "use_tunix_gradient_accumulation", False)
+    )
+    loss_scale = jnp.asarray(1.0, jnp.float32) if manual_ga else (1.0 / (total_weights + EPS))
 
-    if normalize_y:
-      y = self.apply_decoder_norm(y, reduce_mhc=False)
-    y = self.dropout(y, deterministic=deterministic)  # NNX call
-
-    head_in_axes, _, head_out_axes = self.lm_head_axes
-    if model_mode in {MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRESSIVE}:
-      out_sharding = create_sharding(self.mesh, (None, None, "activation_vocab"))
-    else:
-      out_sharding = create_sharding(self.mesh, head_out_axes)
-
-    # [batch, length, emb_dim] -> [batch, length, vocab_size]
-    if cfg.logits_via_embedding:
-      # Use the transpose of embedding matrix for logit transform.
-      embedding_table = shared_embedding.embedding[...]
-      attend_dtype = jnp.float32 if cfg.logits_dot_in_fp32 else cfg.dtype
-      # Release the head's input and embedding cotangents together, so the backward pass does not keep
-      # the [batch, length, vocab] dlogits alive until the embedding-gradient matmul (see max_utils.tie_cotangents).
-      y_head, head_table = y, embedding_table
-      if cfg.tie_lm_head_cotangents:
-        y_head, head_table = max_utils.tie_cotangents(y, embedding_table)
-      logits = attend_on_embedding(y_head, head_table, attend_dtype, self.config, out_sharding)
-
-      if self.config.normalize_embedding_logits:
-        # Correctly normalize pre-softmax logits for this shared case.
-        logits = logits / jnp.sqrt(y.shape[-1])
-      if cfg.final_logits_soft_cap:
-        logits = logits / cfg.final_logits_soft_cap
-        logits = jnp.tanh(logits) * cfg.final_logits_soft_cap
-    else:
-      if head_in_axes is not None:
-        # Gather the hidden state off the FSDP axes; the kernel stays put.
-        y = sharding.maybe_shard_with_logical(
-            y, head_in_axes, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding
-        )
-      kernel_all_gather_fn = None
-      if head_in_axes is None and cfg.prefetch_fsdp_weights and cfg.shard_mode == ShardMode.EXPLICIT:
-        # `logits_dense` is outside the scanned decoder loop; wrap its FSDP all-gather so the
-        # backward weight gradient uses an explicit SparseCore `reduce-scatter`.
-        kernel_all_gather_fn = functools.partial(fsdp_prefetch.explicit_fsdp_weight, mesh=self.mesh)
-      # Release the head's input and weight cotangents together, so the backward pass does not keep
-      # the [batch, length, vocab] dlogits alive until the weight-gradient matmul (see max_utils.tie_cotangents).
-      if cfg.tie_lm_head_cotangents:
-        head_graphdef, head_state = nnx.split(self.logits_dense)
-        y_head, head_state = max_utils.tie_cotangents(y, head_state)
-        logits = nnx.merge(head_graphdef, head_state)(
-            y_head, out_sharding=out_sharding, kernel_all_gather_fn=kernel_all_gather_fn
-        )
+    if getattr(cfg, "load_balance_loss_weight", 0.0) > 0.0 and getattr(cfg, "num_experts", 1) > 1:
+      n_lb = num_moe_lb_loss_sites(cfg)
+      if n_lb > 0:
+        layer_scale = 1.0 if moe.uses_megatron_seq_aux_loss(cfg) else (1.0 / n_lb)
+        ga_scale = jnp.asarray(total_weights, jnp.float32) if manual_ga else 1.0
+        lb_loss_scale = (1.0 / cfg.num_pipeline_microbatches) * layer_scale * ga_scale
       else:
-        logits = self.logits_dense(y, out_sharding=out_sharding, kernel_all_gather_fn=kernel_all_gather_fn)
+        lb_loss_scale = 0.0
+    else:
+      lb_loss_scale = 0.0
 
-    if self.config.cast_logits_to_fp32:
-      logits = logits.astype(jnp.float32)
+    hc_head = getattr(self, "hc_head", None) if (self.is_deepseek4 or self.is_hy4) else None
+    tail_head = PipelineTailHead(
+        config=cfg,
+        mesh=self.mesh,
+        decoder_norm=self.decoder_norm,
+        dropout=self.dropout,
+        logits_dense=getattr(self, "logits_dense", None),
+        shared_embedding=shared_embedding if cfg.logits_via_embedding else None,
+        deterministic=deterministic,
+        model_mode=model_mode,
+        lm_head_axes=self.lm_head_axes,
+        hc_head=hc_head,
+    )
+    return PipelineTail(
+        module=tail_head,
+        batch={
+            "targets": decoder_target_tokens,
+            "targets_segmentation": target_mask,
+        },
+        loss_scale=loss_scale,
+        lb_loss_scale=lb_loss_scale,
+    )
 
-    return logits
+  def _sow_v_pipeline_tail_outputs(
+      self, pipeline_loss: jax.Array, tail_metrics: Mapping[str, jax.Array] | None
+  ) -> None:
+    """Sows the differentiable V-pipeline loss and detached cross-entropy/z-loss sums."""
+    xent_sum = (
+        tail_metrics["xent_sum"]
+        if isinstance(tail_metrics, Mapping) and "xent_sum" in tail_metrics
+        else jnp.asarray(0.0, jnp.float32)
+    )
+    z_loss_sum = (
+        tail_metrics["z_loss_sum"]
+        if isinstance(tail_metrics, Mapping) and "z_loss_sum" in tail_metrics
+        else jnp.asarray(0.0, jnp.float32)
+    )
+    self.sow(nnx.Intermediate, "pipeline_tail_loss", pipeline_loss)
+    self.sow(nnx.Intermediate, "pipeline_tail_xent_sum", jax.lax.stop_gradient(xent_sum))
+    self.sow(nnx.Intermediate, "pipeline_tail_z_loss_sum", jax.lax.stop_gradient(z_loss_sum))
 
   def _build_linen_params(self, moe_stack: nnx.Module) -> dict:
     """
@@ -2212,6 +2270,8 @@ class NNXDecoder(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings=None,
       skip_lm_head: bool = False,
+      decoder_target_tokens=None,
+      decoder_target_mask=None,
   ):
     cfg = self.config
     assert decoder_input_tokens.ndim == 2  # [batch, len]
@@ -2295,6 +2355,19 @@ class NNXDecoder(nnx.Module):
           if (cfg.pipeline_fsdp_ag_once or cfg.pipeline_fsdp_ag_per_repeat)
           else None
       )
+      is_dense_warmup = (
+          getattr(cfg, "use_indexer", False)
+          and getattr(cfg, "indexer_loss_scaling_factor", 0.0) > 0.0
+          and not getattr(cfg, "indexer_sparse_training", False)
+      )
+      use_v_pipeline_tail = (
+          _uses_v_schedule(cfg)
+          and model_mode == MODEL_MODE_TRAIN
+          and decoder_target_tokens is not None
+          and not skip_lm_head
+          and cfg.attention not in ("vllm_rpa", "vllm_batched_rpa")
+          and not is_dense_warmup
+      )
 
       if self.is_deepseek:
         # Pre-pipeline: dense layers + outside-pipeline MoE layers under PP-as-DP axis rules.
@@ -2341,6 +2414,26 @@ class NNXDecoder(nnx.Module):
               if kv_caches is not None and isinstance(out, tuple) and len(out) > 1 and out[1] is not None:
                 kv_caches[kv_idx] = out[1]
 
+        if use_v_pipeline_tail:
+          tail = self._build_v_pipeline_tail(
+              shared_embedding,
+              decoder_target_tokens,
+              decoder_target_mask,
+              deterministic,
+              model_mode,
+          )
+          pipeline_loss, tail_metrics = self.pipeline_module(
+              y,
+              decoder_segment_ids,
+              decoder_positions,
+              deterministic,
+              model_mode,
+              logical_partition_spec=logical_partition_spec,
+              tail=tail,
+          )
+          self._sow_v_pipeline_tail_outputs(pipeline_loss, tail_metrics)
+          return None, None, kv_caches
+
         y = self.pipeline_module(
             y,
             decoder_segment_ids,
@@ -2361,6 +2454,26 @@ class NNXDecoder(nnx.Module):
         # Gemma4 routes through the pipeline here; _apply_gemma4_scanned_blocks is
         # non-pipeline-only (its layers/layers_remainder are not built when
         # pipeline parallelism is enabled).
+        if use_v_pipeline_tail:
+          tail = self._build_v_pipeline_tail(
+              shared_embedding,
+              decoder_target_tokens,
+              decoder_target_mask,
+              deterministic,
+              model_mode,
+          )
+          pipeline_loss, tail_metrics = self.pipeline_module(
+              y,
+              decoder_segment_ids,
+              decoder_positions,
+              deterministic,
+              model_mode,
+              logical_partition_spec=logical_partition_spec,
+              tail=tail,
+          )
+          self._sow_v_pipeline_tail_outputs(pipeline_loss, tail_metrics)
+          return None, None, kv_caches
+
         y = self.pipeline_module(
             y,
             decoder_segment_ids,
