@@ -32,6 +32,7 @@ from maxtext.common.common_types import DecoderBlockType, ShardMode, DType, Arra
 from maxtext.common.common_types import MODEL_MODE_PREFILL, get_quant, get_weight_dtype, is_module_unquantized
 from maxtext.layers import nnx_wrappers, quantizations
 from maxtext.layers import normalizations
+from maxtext.layers import zbv_ops
 from maxtext.layers.initializers import NdInitializer, nd_dense_init, default_bias_init, Initializer
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.utils import max_logging
@@ -163,7 +164,7 @@ def _compute_dot_general_nnx(
     weight_grad_in_kernel_order: bool = False,
 ):
   """Computes a dot_general operation that may be quantized."""
-  dot_general = lax.dot_general
+  dot_general = zbv_ops.dot_general
   matmul_precision = lax.Precision(matmul_precision)
   if quant_dot_general is not None:
     dimension_numbers = ((axis, contract_ind), ((), ()))
