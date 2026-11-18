@@ -746,6 +746,46 @@ class NNXVPipeline(PipelineBase):
 
     return final_output, sown_state
 
+  def _ag_once_with_sharded_bwd(self, variables, logical_partition_spec):
+    """FSDP AG-once whose custom VJP keeps backward cotangents in pre-AG sharding without re-gathering."""
+    if logical_partition_spec is None:
+      return variables
+
+    def _gather_leaf(path, var, spec):
+      if spec is None:
+        return var
+      pre_phys = logical_to_mesh_axes(spec, self.mesh, rules=self.config.logical_axis_rules)
+      no_fsdp = pipeline_utils.remove_gathered_mesh_axes(
+          pre_phys,
+          pipeline_utils.is_routed_moe_path(path),
+          axes_to_remove=["fsdp", "fsdp_transpose", "context"],
+      )
+      ag_shd = NamedSharding(self.mesh, no_fsdp)
+      pre_shd = NamedSharding(self.mesh, pre_phys)
+
+      if isinstance(var, nnx.Variable) and _is_trainable_param(path, var):
+        @jax.custom_vjp
+        def _ag_param(arr):
+          return self._maybe_shard_with_name(arr, ag_shd)
+
+        def _ag_fwd(arr):
+          return _ag_param(arr), ()
+
+        def _ag_bwd(_, g):
+          return (self._maybe_shard_with_name(g, pre_shd),)
+
+        _ag_param.defvjp(_ag_fwd, _ag_bwd)
+        return var.replace(value=_ag_param(var.get_value()))
+
+      raw_arr = var.get_value() if isinstance(var, nnx.Variable) else var
+      gathered = self._maybe_shard_with_name(raw_arr, ag_shd)
+      return var.replace(value=gathered) if isinstance(var, nnx.Variable) else gathered
+
+    def _is_leaf(x):
+      return isinstance(x, (nnx.Variable, P)) or x is None
+
+    return jax.tree_util.tree_map_with_path(_gather_leaf, variables, logical_partition_spec, is_leaf=_is_leaf)
+
   # ---- Main `__call__` Entry Point ----
 
   def __call__(
@@ -843,7 +883,10 @@ class NNXVPipeline(PipelineBase):
 
     ungathered_static_all = static_all
     if self.config.pipeline_fsdp_ag_once and logical_partition_spec is not None:
-      static_all = self.all_gather_over_fsdp(static_all, logical_partition_spec)
+      if tail is not None and model_mode == MODEL_MODE_TRAIN:
+        static_all = self._ag_once_with_sharded_bwd(static_all, logical_partition_spec)
+      else:
+        static_all = self.all_gather_over_fsdp(static_all, logical_partition_spec)
 
     _, trainable_params, static_non_params = nnx.split(static_all, _is_trainable_param, ...)
 
@@ -1581,9 +1624,19 @@ class NNXVPipeline(PipelineBase):
         )
         return [d.astype(jnp.float32) for d in dw_raw]
 
-      # 5. Initialize fp32 gradient accumulators and tail metric accumulators.
-      acc_p0_init = [jnp.zeros_like(p, dtype=jnp.float32) for p in p0_arrs]
-      acc_p1_init = [jnp.zeros_like(p, dtype=jnp.float32) for p in p1_arrs]
+      # 5. Initialize pre-AG sharded fp32 weight-grad totals and tail metric accumulators.
+      total_ap0 = [
+          pipeline_self._maybe_shard_with_name(jnp.zeros_like(p, dtype=jnp.float32), shd)
+          if shd is not None
+          else jnp.zeros_like(p, dtype=jnp.float32)
+          for p, shd in zip(p0_arrs, pre_ag_shardings_0)
+      ]
+      total_ap1 = [
+          pipeline_self._maybe_shard_with_name(jnp.zeros_like(p, dtype=jnp.float32), shd)
+          if shd is not None
+          else jnp.zeros_like(p, dtype=jnp.float32)
+          for p, shd in zip(p1_arrs, pre_ag_shardings_0)
+      ]
       acc_tail_init = [jnp.zeros_like(tp, dtype=jnp.float32) for tp in tail_params]
 
       _, tail_met_avals = jax.eval_shape(
@@ -1619,7 +1672,11 @@ class NNXVPipeline(PipelineBase):
         return out0, out1
 
       # 6. Execute each schedule phase as one 2-tick `(even_tick, odd_tick)` `lax.scan`.
-      carry = (
+      # Each phase with B/W starts with zero-initialized unreduced accumulators (so XLA hoists
+      # 100% of intra-loop reductions out of the `while` loop) and immediately reduce-scatters
+      # into `total_ap0` / `total_ap1` on phase exit so unreduced weight-grad buffers never
+      # stay simultaneously live across consecutive phases.
+      base_carry = (
           in_stream,
           din_stream,
           recv_f_init,
@@ -1627,8 +1684,6 @@ class NNXVPipeline(PipelineBase):
           dy_tail_init,
           ring_init,
           fifo_init,
-          acc_p0_init,
-          acc_p1_init,
           acc_tail_init,
           jnp.zeros((), dtype=jnp.float32),
           tail_met_init,
@@ -1649,6 +1704,7 @@ class NNXVPipeline(PipelineBase):
         m_slice = slice(m_start, m_end)
 
         op_0, op_1 = phase.composition
+        phase_has_bw = (op_0.b_mode != "none") or (op_1.b_mode != "none") or op_0.has_w_pop or op_1.has_w_pop
         scope_name = _phase_scope_name(phase, vsched.schedule)
 
         phase_xs = {
@@ -1688,13 +1744,13 @@ class NNXVPipeline(PipelineBase):
                 dy_tail_c,
                 ring_b,
                 fifo_b,
-                ap0,
-                ap1,
                 atail,
                 loss_c,
                 t_met_c,
                 m0_c,
                 m1_c,
+                ap0,
+                ap1,
             ) = c
 
             # ================================================================
@@ -1836,25 +1892,40 @@ class NNXVPipeline(PipelineBase):
                 dy_tail_c,
                 ring_b,
                 fifo_b,
-                ap0,
-                ap1,
                 atail,
                 loss_c,
                 t_met_c,
                 m0_c,
                 m1_c,
+                ap0,
+                ap1,
             ), None
 
           return _phase_body
 
         body_fn = _make_phase_body(op_0, op_1)
+        ph_ap0_init = [jnp.zeros_like(p, dtype=jnp.float32) for p in p0_arrs] if phase_has_bw else []
+        ph_ap1_init = [jnp.zeros_like(p, dtype=jnp.float32) for p in p1_arrs] if phase_has_bw else []
+        phase_carry = (*base_carry, ph_ap0_init, ph_ap1_init)
         with jax.named_scope(scope_name):
           if pipeline_self.config.scan_pipeline_iterations:
-            carry, _ = jax.lax.scan(body_fn, carry, phase_xs, length=phase.length)
+            phase_carry, _ = jax.lax.scan(body_fn, phase_carry, phase_xs, length=phase.length)
           else:
             for step_i in range(phase.length):
               step_xs = jax.tree.map(lambda a, idx=step_i: a[idx], phase_xs)
-              carry, _ = body_fn(carry, step_xs)
+              phase_carry, _ = body_fn(phase_carry, step_xs)
+        base_carry = phase_carry[:12]
+        ph_ap0_out, ph_ap1_out = phase_carry[12], phase_carry[13]
+        if phase_has_bw:
+          with jax.named_scope("zbv_grad_reduce_scatter"):
+            total_ap0 = [
+                tot + (pipeline_self._maybe_shard_with_name(ph, shd) if shd is not None else ph)
+                for tot, ph, shd in zip(total_ap0, ph_ap0_out, pre_ag_shardings_0)
+            ]
+            total_ap1 = [
+                tot + (pipeline_self._maybe_shard_with_name(ph, shd) if shd is not None else ph)
+                for tot, ph, shd in zip(total_ap1, ph_ap1_out, pre_ag_shardings_0)
+            ]
 
       (
           _,
@@ -1864,14 +1935,13 @@ class NNXVPipeline(PipelineBase):
           _,
           _,
           _,
-          fin_ap0,
-          fin_ap1,
           fin_atail,
           fin_loss,
           fin_t_met,
           fin_m0,
           fin_m1,
-      ) = carry
+      ) = base_carry
+      fin_ap0, fin_ap1 = total_ap0, total_ap1
 
       aligned_din = reverse_stream(fin_din_stream)
       d_inputs = jnp.reshape(
@@ -1906,14 +1976,14 @@ class NNXVPipeline(PipelineBase):
         dp0 = []
         for g_leaf, dt, shd in zip(fin_ap0, p0_dtypes, pre_ag_shardings_0):
           scaled = (g_loss * g_leaf).astype(dt)
-          if shd is not None and not pipeline_self.config.pipeline_fsdp_ag_once:
+          if shd is not None:
             scaled = pipeline_self._maybe_shard_with_name(scaled, shd)
           dp0.append(scaled)
 
         dp1 = []
         for g_leaf, dt, shd in zip(fin_ap1, p1_dtypes, pre_ag_shardings_0):
           scaled = (g_loss * g_leaf).astype(dt)
-          if shd is not None and not pipeline_self.config.pipeline_fsdp_ag_once:
+          if shd is not None:
             scaled = pipeline_self._maybe_shard_with_name(scaled, shd)
           dp1.append(scaled)
 
