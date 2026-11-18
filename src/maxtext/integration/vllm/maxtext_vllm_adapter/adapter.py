@@ -54,6 +54,7 @@ from maxtext.utils import lora_utils
 from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+from maxtext.layers import linears
 from tpu_inference.models.jax.utils.multi_modal_utils import merge_multimodal_embeddings
 from .multimodal import get_multimodal_handler, pad_embeddings_for_deepstack, split_deepstack_embeddings
 
@@ -774,6 +775,10 @@ class MaxTextForCausalLM(nnx.Module):
       )
       if self.maxtext_config.use_m3_model:
         model = unscan_m3_model(model, self.mesh, self.model_mode)
+      if self.maxtext_config.fp8_dense_per_channel and self.maxtext_config.quantization == "serve_fp8_weight":
+        num_requant = linears.requantize_model_dense_fp8_to_per_channel(model)
+        if num_requant > 0:
+          max_logging.log(f"Requantized {num_requant} block-wise FP8 DenseGeneral layers to per-channel.")
       if self.maxtext_config.lora.enable_lora:
         model = lora_utils.apply_lora_to_model(model, self.mesh, self.maxtext_config)
         if self.maxtext_config.lora.lora_restore_path:
