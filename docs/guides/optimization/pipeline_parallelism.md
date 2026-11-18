@@ -54,6 +54,7 @@ When using `pipeline_schedule` in `{"1f1b_v", "zb_v", "dualpipe_v"}`:
 - **Rematerialization and sharding:** `set_remat_policy_on_pipeline_iterations=True`, `pipeline_delay_activation_forwarding=False`, `shard_mode="auto"`, and `quantization=""`.
 - **Separable microbatch loss:** `training_objective="causal_lm"`, `mtp_num_layers=0`, `num_vocab_tiling=1`, `use_multimodal=False`, and `indexer_loss_scaling_factor=0.0`. Both auxiliary-loss-free routed bias updates (`routed_bias=True`) and Switch/sequence load-balancing losses (`load_balance_loss_weight > 0`) are supported.
 - **Additional `zb_v` / `dualpipe_v` constraints:** `scan_layers_per_stage=False`, `moe_dropless_fallback != "layer"`, `use_ring_of_experts=False`, and `use_te_grouped_gemm=False`.
+- **Reproducible cross-schedule weight initialization:** Return-half layers (`l >= S`) reside on stage `2S - 1 - l` in V-schedules versus `l - S` in Circular GPipe (`R == 2`). When comparing random initializations (`init_weights_seed`) directly across `"gpipe"` and V-schedules, set `prng_impl="threefry2x32"` so PRNG draws are invariant to stage placement.
 
 ## Example Command (MoE with PP + EP + FSDP)
 

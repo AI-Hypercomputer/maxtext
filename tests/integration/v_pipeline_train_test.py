@@ -115,6 +115,9 @@ class VPipelineTrainTest(unittest.TestCase):
           f"steps={steps}",
           "dataset_type=synthetic",
           "init_weights_seed=42",
+          # Use sharding-invariant PRNG so `init_weights_seed` produces bit-identical initial weights
+          # across Circular `R=2` (stage `l % S`) and V-folded `R=2` (stage `2S - 1 - l` for `l >= S`).
+          "prng_impl=threefry2x32",
           "enable_checkpointing=False",
           "enable_goodput_recording=False",
           "log_step_diagnostics=True",

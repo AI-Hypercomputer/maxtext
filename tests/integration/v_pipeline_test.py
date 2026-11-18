@@ -137,6 +137,11 @@ def _path_to_keys(path) -> tuple[str, ...]:
   return tuple(str(getattr(p, "key", getattr(p, "name", p))) for p in path)
 
 
+def _decoder_block_name(config) -> str:
+  block = config.decoder_block
+  return str(getattr(block, "value", block))
+
+
 def _extract_raw_arrays(state_tree):
   return jax.tree.map(
       lambda v: v.value if isinstance(v, nnx.Variable) else v,
@@ -486,11 +491,12 @@ class VPipelineTest(unittest.TestCase):
     return pyconfig.initialize([sys.argv[0], get_test_config_path()], **kwargs)
 
   def _make_stage_factory(self, config, stage_mesh: Mesh):
-    if config.decoder_block == "simple":
+    block_name = _decoder_block_name(config)
+    if block_name == "simple":
       return lambda rngs: simple_layer.SimpleDecoderLayer(
           config=config, mesh=stage_mesh, model_mode=MODEL_MODE_TRAIN, rngs=rngs
       )
-    if config.decoder_block == "deepseek":
+    if block_name == "deepseek":
       return lambda rngs: deepseek.DeepSeekMoELayer(
           config=config,
           model_mode=MODEL_MODE_TRAIN,
@@ -498,7 +504,7 @@ class VPipelineTest(unittest.TestCase):
           rngs=rngs,
           quant=None,
       )
-    if config.decoder_block == "qwen3_moe":
+    if block_name == "qwen3_moe":
       return lambda rngs: qwen3.Qwen3MoeDecoderLayer(
           config=config,
           mesh=stage_mesh,
@@ -559,7 +565,8 @@ class VPipelineTest(unittest.TestCase):
           mesh=mesh,
           rngs=nnx.Rngs(params=0, dropout=11),
       )
-      if config.decoder_block == "deepseek" and config.routed_bias:
+      block_name = _decoder_block_name(config)
+      if block_name == "deepseek" and config.routed_bias:
         self._seed_nonzero_moe_biases(pipe, num_stages, config.num_experts)
 
       tail_head = TokenCrossEntropyTail(config, mesh, rngs=nnx.Rngs(params=99))
@@ -578,7 +585,7 @@ class VPipelineTest(unittest.TestCase):
       total_weights = jnp.sum(targets_seg != 0)
       loss_scale = 1.0 / (total_weights + EPS)
       num_lb_sites = 2 * num_stages
-      has_lb = config.load_balance_loss_weight > 0.0 and config.decoder_block in (
+      has_lb = config.load_balance_loss_weight > 0.0 and block_name in (
           "deepseek",
           "qwen3_moe",
       )
@@ -587,26 +594,49 @@ class VPipelineTest(unittest.TestCase):
 
       def _seq_forward(raw_p, x):
         raw_layer_p = raw_p["layers"]
-        h = x
-        lb_per_slot: dict[tuple[int, int], jax.Array] = {}
-        bias_per_slot: dict[tuple[int, int], jax.Array] = {}
-        for layer_idx in range(2 * num_stages):
-          k_idx, s_idx = _layer_to_v_slot(num_stages, layer_idx)
-          cur_raw_p = jax.tree.map(lambda arr, k=k_idx, s=s_idx: arr[k, s], raw_layer_p)
-          cur_p_state = _inject_raw_arrays(single_params_tmpl, cur_raw_p)
-          cur_r_state = _slice_v_rest(single_rest_tmpl, raw_layers_rest, k_idx, s_idx, num_stages)
-          stage_mod = nnx.merge(single_graphdef, cur_p_state, cur_r_state)
-          out = stage_mod(h, seg_ids, positions, deterministic, MODEL_MODE_TRAIN)
-          h = out[0] if isinstance(out, tuple) else out
-          sown = nnx.pop(stage_mod, nnx.Intermediate).to_pure_dict()
-          lb_vals = maxtext_utils.collect_intermediates_by_suffix(sown, "moe_lb_loss")
-          if lb_vals:
-            lb_per_slot[(k_idx, s_idx)] = jnp.reshape(lb_vals[0], ())
-          for p_key, val in jax.tree_util.tree_leaves_with_path(sown):
-            keys = _path_to_keys(p_key)
-            if "moe_bias_updates" in keys:
-              bias_per_slot[(k_idx, s_idx)] = jnp.reshape(jnp.asarray(val), (config.num_experts,))
-        return h, lb_per_slot, bias_per_slot
+        mb_size = batch_size // num_mb
+        x_mbs = x.reshape((num_mb, mb_size, seq_len, emb_dim))
+        seg_mbs = seg_ids.reshape((num_mb, mb_size, seq_len))
+        pos_mbs = positions.reshape((num_mb, mb_size, seq_len))
+        lb_sum_per_slot: dict[tuple[int, int], jax.Array] = {}
+        bias_sum_per_slot: dict[tuple[int, int], jax.Array] = {}
+        out_mbs = []
+        for m_idx in range(num_mb):
+          h_m = x_mbs[m_idx]
+          seg_m = seg_mbs[m_idx]
+          pos_m = pos_mbs[m_idx]
+          for layer_idx in range(2 * num_stages):
+            k_idx, s_idx = _layer_to_v_slot(num_stages, layer_idx)
+            cur_raw_p = jax.tree.map(lambda arr, k=k_idx, s=s_idx: arr[k, s], raw_layer_p)
+            cur_p_state = _inject_raw_arrays(single_params_tmpl, cur_raw_p)
+            cur_r_state = _slice_v_rest(single_rest_tmpl, raw_layers_rest, k_idx, s_idx, num_stages)
+            cur_r_state = pipeline_utils.advance_rng_state(cur_r_state, jnp.int32(m_idx))
+            stage_mod = nnx.merge(single_graphdef, cur_p_state, cur_r_state)
+            out = stage_mod(h_m, seg_m, pos_m, deterministic, MODEL_MODE_TRAIN)
+            h_m = out[0] if isinstance(out, tuple) else out
+            sown = nnx.pop(stage_mod, nnx.Intermediate).to_pure_dict()
+            lb_vals = maxtext_utils.collect_intermediates_by_suffix(sown, "moe_lb_loss")
+            if lb_vals:
+              val_lb = jnp.reshape(lb_vals[0], ()).astype(jnp.float32)
+              lb_sum_per_slot[(k_idx, s_idx)] = lb_sum_per_slot.get((k_idx, s_idx), jnp.float32(0.0)) + val_lb
+            for p_key, val in jax.tree_util.tree_leaves_with_path(sown):
+              keys = _path_to_keys(p_key)
+              if "moe_bias_updates" in keys:
+                val_b = jnp.reshape(
+                    jnp.asarray(val, dtype=jnp.float32),
+                    (config.num_experts,),
+                )
+                bias_sum_per_slot[(k_idx, s_idx)] = (
+                    bias_sum_per_slot.get(
+                        (k_idx, s_idx),
+                        jnp.zeros((config.num_experts,), dtype=jnp.float32),
+                    )
+                    + val_b
+                )
+          out_mbs.append(h_m)
+        h = jnp.concatenate(out_mbs, axis=0)
+        lb_per_slot = {key: val / float(num_mb) for key, val in lb_sum_per_slot.items()}
+        return h, lb_per_slot, bias_sum_per_slot
 
       # 1. Forward-only V (`tail=None`) vs sequential `2S`-layer non-PP reference.
       if check_forward_only_vs_seq:
@@ -858,7 +888,7 @@ class VPipelineTest(unittest.TestCase):
                 "Expected load_balance_loss_weight > 0 to produce non-zero router gradient delta",
             )
 
-          if config.decoder_block == "deepseek" and config.routed_bias:
+          if block_name == "deepseek" and config.routed_bias:
             # Verify V-sown `moe_bias_updates` [2, S, E] (raw per-expert token counts summed over microbatches)
             # matches sequential per-layer expert counts mapped into [2, S, E] (`single_stage` shares `config` with
             # `using_pipeline_parallelism == True`, so both emit raw per-expert counts).
@@ -1128,14 +1158,14 @@ class VPipelineTest(unittest.TestCase):
         cfg = self._make_config(
             run_name=f"dropout_{sched}",
             schedule=sched,
-            decoder_block="simple",
+            decoder_block="deepseek",
             num_stages=4,
-            fsdp=2,
+            ep=2,
+            fsdp=1,
             num_microbatches=8,
             seq_len=24,
-            emb_dim=32,
+            emb_dim=64,
             mlp_dim=64,
-            head_dim=8,
             dtype="float32",
             enable_dropout=True,
             dropout_rate=0.2,
@@ -1157,7 +1187,7 @@ class VPipelineTest(unittest.TestCase):
         stage_factory = self._make_stage_factory(cfg, stage_mesh)
         batch_size = cfg.micro_batch_size_to_train_on
         rng = np.random.default_rng(55)
-        inputs_np = (rng.standard_normal((batch_size, 24, 32)) * 0.25).astype(np.float32)
+        inputs_np = (rng.standard_normal((batch_size, 24, 64)) * 0.25).astype(np.float32)
         targets_np, targets_seg_np, positions_np = _build_unequal_mask_batch(rng, batch_size, 24, cfg.vocab_size, 8)
 
         with (
@@ -1234,49 +1264,12 @@ class VPipelineTest(unittest.TestCase):
 
     # End-to-end Transformer + NNXDecoder + PipelineTailHead + train.loss_fn parity vs non-PP Transformer.
     for logits_via_emb in (False, True):
-      non_pp_cfg = pyconfig.initialize(
-          [sys.argv[0], get_test_config_path()],
-          run_name=f"non_pp_transformer_{logits_via_emb}",
-          hardware="cpu",
-          enable_checkpointing=False,
-          enable_goodput_recording=False,
-          decoder_block="qwen3_moe",
-          dtype="float32",
-          weight_dtype="float32",
-          matmul_precision="highest",
-          attention="dot_product",
-          base_emb_dim=64,
-          base_mlp_dim=128,
-          base_moe_mlp_dim=128,
-          base_num_query_heads=4,
-          base_num_kv_heads=2,
-          head_dim=16,
-          vocab_size=64,
-          use_qk_norm=True,
-          num_experts=4,
-          num_experts_per_tok=2,
-          norm_topk_prob=True,
-          sparse_matmul=True,
-          megablox=False,
-          capacity_factor=-1.0,
-          load_balance_loss_weight=0.01,
-          logits_via_embedding=logits_via_emb,
-          z_loss_multiplier=1e-4,
-          max_target_length=24,
-          per_device_batch_size=2.0,
-          base_num_decoder_layers=8,
-          ici_pipeline_parallelism=1,
-          ici_expert_parallelism=2,
-          ici_fsdp_parallelism=4,
-          allow_split_physical_axes=True,
-          scan_layers=False,
-          enable_dropout=False,
-          init_weights_seed=42,
-      )
       rng = np.random.default_rng(314)
-      batch_size = non_pp_cfg.micro_batch_size_to_train_on
+      batch_size = 16
+      num_mb = 8
+      mb_size = batch_size // num_mb
       inputs_tok = rng.integers(0, 64, size=(batch_size, 24), dtype=np.int32)
-      targets_tok, targets_seg, positions = _build_unequal_mask_batch(rng, batch_size, 24, 64, 8)
+      targets_tok, targets_seg, positions = _build_unequal_mask_batch(rng, batch_size, 24, 64, num_mb)
       data_np = {
           "inputs": inputs_tok,
           "inputs_position": positions,
@@ -1285,34 +1278,90 @@ class VPipelineTest(unittest.TestCase):
           "targets_segmentation": targets_seg,
       }
 
-      mesh_ref = Mesh(maxtext_utils.create_device_mesh(non_pp_cfg), non_pp_cfg.mesh_axes)
-      with (
-          jax.set_mesh(mesh_ref),
-          nn_partitioning.axis_rules(non_pp_cfg.logical_axis_rules),
-      ):
-        model_ref = models.transformer_as_nnx(
-            config=non_pp_cfg,
-            mesh=mesh_ref,
-            quant=None,
-            model_mode=MODEL_MODE_TRAIN,
-            rngs=nnx.Rngs(params=42, dropout=0),
+      with _use_device_subset(2):
+        non_pp_cfg = pyconfig.initialize(
+            [sys.argv[0], get_test_config_path()],
+            run_name=f"non_pp_transformer_{logits_via_emb}",
+            hardware="cpu",
+            enable_checkpointing=False,
+            enable_goodput_recording=False,
+            decoder_block="qwen3_moe",
+            dtype="float32",
+            weight_dtype="float32",
+            matmul_precision="highest",
+            attention="dot_product",
+            base_emb_dim=64,
+            base_mlp_dim=128,
+            base_moe_mlp_dim=128,
+            base_num_query_heads=4,
+            base_num_kv_heads=2,
+            head_dim=16,
+            vocab_size=64,
+            use_qk_norm=True,
+            num_experts=4,
+            num_experts_per_tok=2,
+            norm_topk_prob=True,
+            sparse_matmul=True,
+            megablox=False,
+            capacity_factor=-1.0,
+            load_balance_loss_weight=0.01,
+            logits_via_embedding=logits_via_emb,
+            z_loss_multiplier=1e-4,
+            max_target_length=24,
+            per_device_batch_size=1.0,
+            base_num_decoder_layers=8,
+            ici_pipeline_parallelism=1,
+            ici_expert_parallelism=2,
+            ici_fsdp_parallelism=1,
+            allow_split_physical_axes=True,
+            scan_layers=False,
+            enable_dropout=False,
+            init_weights_seed=42,
         )
-        gd_ref, p_ref, r_ref = nnx.split(model_ref, nnx.Param, ...)
-        data_ref = {k: jnp.asarray(v) for k, v in data_np.items()}
+        mesh_ref = Mesh(maxtext_utils.create_device_mesh(non_pp_cfg), non_pp_cfg.mesh_axes)
+        with (
+            jax.set_mesh(mesh_ref),
+            nn_partitioning.axis_rules(non_pp_cfg.logical_axis_rules),
+        ):
+          model_ref = models.Transformer(
+              config=non_pp_cfg,
+              mesh=mesh_ref,
+              quant=None,
+              model_mode=MODEL_MODE_TRAIN,
+              rngs=nnx.Rngs(params=42, dropout=0),
+          )
+          gd_ref, p_ref, r_ref = nnx.split(model_ref, nnx.Param, ...)
+          data_ref = {k: jnp.asarray(v) for k, v in data_np.items()}
 
-        def ref_obj(params):
-          m = nnx.merge(gd_ref, params, r_ref, copy=True)
-          loss, aux = train_lib.loss_fn(m, non_pp_cfg, dict(data_ref), None, None, is_train=True)
-          return loss, aux
+          def ref_obj(params):
+            total_w = jnp.sum(data_ref["targets_segmentation"] != 0)
+            xent_total = jnp.float32(0.0)
+            z_sum_total = jnp.float32(0.0)
+            lb_total = jnp.float32(0.0)
+            for m_idx in range(num_mb):
+              m_mod = nnx.merge(gd_ref, params, r_ref, copy=True)
+              d_m = {k: v[m_idx * mb_size : (m_idx + 1) * mb_size] for k, v in data_ref.items()}
+              _, aux_m = train_lib.loss_fn(m_mod, non_pp_cfg, d_m, None, None, is_train=True)
+              w_m = aux_m["total_weights"]
+              xent_total = xent_total + aux_m["xent_sum"]
+              z_sum_total = z_sum_total + aux_m["z_loss"] * (w_m + EPS)
+              lb_total = lb_total + aux_m["moe_lb_loss"] / float(num_mb)
+            loss_total = xent_total / (total_w + EPS) + lb_total
+            return loss_total, {
+                "xent_sum": xent_total,
+                "z_loss": z_sum_total / (total_w + EPS),
+                "moe_lb_loss": lb_total,
+            }
 
-        (ref_loss, ref_aux), ref_grads = jax.jit(jax.value_and_grad(ref_obj, has_aux=True))(p_ref)
-        ref_grad_norm = float(
-            jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(ref_grads)))
-        )
-        ref_dec_raw = _extract_raw_arrays(ref_grads)["decoder"]
-        ref_dec_grad_norm = float(
-            jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(ref_dec_raw)))
-        )
+          (ref_loss, ref_aux), ref_grads = jax.jit(jax.value_and_grad(ref_obj, has_aux=True))(p_ref)
+          ref_grad_norm = float(
+              jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(ref_grads)))
+          )
+          ref_dec_raw = _extract_raw_arrays(ref_grads)["decoder"]
+          ref_dec_grad_norm = float(
+              jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(ref_dec_raw)))
+          )
+          ref_raw_np = jax.tree.map(np.asarray, _extract_raw_arrays(p_ref))
 
       for sched in ("1f1b_v", "zb_v", "dualpipe_v"):
         with self.subTest(logits_via_embedding=logits_via_emb, schedule=sched):
@@ -1344,7 +1393,7 @@ class VPipelineTest(unittest.TestCase):
               jax.set_mesh(mesh_v),
               nn_partitioning.axis_rules(v_cfg.logical_axis_rules),
           ):
-            model_v = models.transformer_as_nnx(
+            model_v = models.Transformer(
                 config=v_cfg,
                 mesh=mesh_v,
                 quant=None,
@@ -1352,21 +1401,24 @@ class VPipelineTest(unittest.TestCase):
                 rngs=nnx.Rngs(params=42, dropout=0),
             )
             # Copy non-PP reference weights into model_v using `v_layer_storage_index(4)` so weights are bit-identical.
-            ref_raw = _extract_raw_arrays(p_ref)
+            ref_raw = ref_raw_np
             v_gd, v_p, v_r = nnx.split(model_v, nnx.Param, ...)
             v_raw = _extract_raw_arrays(v_p)
             v_raw["token_embedder"] = jax.tree.map(
-                lambda a: jnp.asarray(np.asarray(a)),
+                lambda a, dst: jax.device_put(np.asarray(a), dst.sharding),
                 ref_raw["token_embedder"],
+                v_raw["token_embedder"],
             )
             v_raw["decoder"]["decoder_norm"] = jax.tree.map(
-                lambda a: jnp.asarray(np.asarray(a)),
+                lambda a, dst: jax.device_put(np.asarray(a), dst.sharding),
                 ref_raw["decoder"]["decoder_norm"],
+                v_raw["decoder"]["decoder_norm"],
             )
             if not logits_via_emb:
               v_raw["decoder"]["logits_dense"] = jax.tree.map(
-                  lambda a: jnp.asarray(np.asarray(a)),
+                  lambda a, dst: jax.device_put(np.asarray(a), dst.sharding),
                   ref_raw["decoder"]["logits_dense"],
+                  v_raw["decoder"]["logits_dense"],
               )
             stacked_layers = {}
             for k_idx in range(2):
@@ -1379,9 +1431,10 @@ class VPipelineTest(unittest.TestCase):
                   *per_stage,
               )
             v_raw["decoder"]["pipeline_module"]["layers"] = jax.tree.map(
-                lambda a, b: jnp.asarray(np.stack([a, b], axis=0)),
+                lambda a, b, dst: jax.device_put(np.stack([a, b], axis=0), dst.sharding),
                 stacked_layers[0],
                 stacked_layers[1],
+                v_raw["decoder"]["pipeline_module"]["layers"],
             )
             v_p = _inject_raw_arrays(v_p, v_raw)
             data_v = {k: jnp.asarray(v) for k, v in data_np.items()}
@@ -1606,10 +1659,9 @@ class VPipelineTest(unittest.TestCase):
           fb_a2a_counts.append(a2a_count)
           fb_cp_counts.append(len(cp_pair_lists))
 
-      # Assertion 4: Inside FB / FBW bodies, `ring` read (`dynamic-slice`/`gather`) precedes `ring` write
-      # (`dynamic-update-slice`/`scatter`) and does NOT read from the same sub-tick's ring write.
+      # Assertion 4: Inside FB / FBW bodies, `ring` read (`dynamic-slice`/`gather`/`dynamic_index_in_dim`)
+      # has zero false `F -> B` dependency on the same sub-tick's `ring` write (`dynamic-update-slice`/`scatter`/`dynamic_update_index_in_dim`).
       if has_f and has_b:
-        # Identify SSA variables holding the `[S, 2*S+2, ...]` ring carry inside `body_name` (and direct subcomps).
         ring_carry_vars: set[str] = set()
         for ln in body_direct_lines:
           if "get-tuple-element(" in ln and ring_shape_re.search(ln):
@@ -1621,70 +1673,84 @@ class VPipelineTest(unittest.TestCase):
             f"Could not locate ring carry `[S, {ring_dim_size}, ...]` in FB/FBW body {body_name}",
         )
 
-        # Trace reads and writes on each ring carry variable across `body_direct_lines` (and inlined shard_map calls).
-        for r_var in sorted(ring_carry_vars):
-          first_read_line = None
-          first_write_line = None
-          live_ring_versions = {r_var}
-          subtick_write_vars: list[str] = []
-          reads_from_write_count = 0
+        call_args_re = re.compile(r"\b(?:call|custom-call)\(([^)]*)\)")
+        passthrough_re = re.compile(
+            r'\b(?:reshape|bitcast|copy|convert)\(([^)]+)\)|custom_call_target="(?:Sharding|xla\.sdy\.GlobalToLocalShape|xla\.sdy\.LocalToGlobalShape)"'
+        )
+        jit_read_re = re.compile(r"to_apply=%?[A-Za-z0-9_.\-]*dynamic_index_in_dim")
+        jit_write_re = re.compile(r"to_apply=%?[A-Za-z0-9_.\-]*dynamic_update_index_in_dim")
 
-          for idx_ln, ln in enumerate(body_direct_lines):
+        for r_var in sorted(ring_carry_vars):
+          # Track SSA write-depth starting from loop-entry ring carry `r_var` (depth 0).
+          write_depth: dict[str, int] = {r_var: 0}
+          read_depths: list[int] = []
+          write_depths: list[int] = []
+
+          for ln in body_direct_lines:
             lhs = ln.split("=", 1)[0].strip().lstrip("%") if "=" in ln else ""
+
+            # Check ring read: direct `dynamic-slice`/`slice`/`gather` or JAX-lowered `dynamic_index_in_dim` call.
             rm = read_op_re.search(ln)
+            cm = call_args_re.search(ln)
             if rm:
-              ops = [op.strip().lstrip("%") for op in rm.group(1).split(",")]
-              if ops and ops[0] in live_ring_versions:
-                if first_read_line is None:
-                  first_read_line = idx_ln
-                if subtick_write_vars and ops[0] == subtick_write_vars[-1]:
-                  reads_from_write_count += 1
+              ops = [op.strip().lstrip("%") for op in rm.group(1).split(",") if op.strip()]
+              if ops and ops[0] in write_depth:
+                read_depths.append(write_depth[ops[0]])
+                continue
+            if cm and jit_read_re.search(ln):
+              ops = [op.strip().lstrip("%") for op in cm.group(1).split(",") if op.strip()]
+              if ops and ops[0] in write_depth:
+                read_depths.append(write_depth[ops[0]])
+                continue
+
+            # Check ring write: direct `dynamic-update-slice`/`scatter` or JAX-lowered `dynamic_update_index_in_dim` call.
             wm = write_op_re.search(ln)
             if wm:
-              ops = [op.strip().lstrip("%") for op in wm.group(1).split(",")]
-              if ops and ops[0] in live_ring_versions:
-                if first_write_line is None:
-                  first_write_line = idx_ln
+              ops = [op.strip().lstrip("%") for op in wm.group(1).split(",") if op.strip()]
+              if ops and ops[0] in write_depth:
+                new_d = write_depth[ops[0]] + 1
+                write_depths.append(new_d)
                 if lhs:
-                  live_ring_versions.add(lhs)
-                  subtick_write_vars.append(lhs)
+                  write_depth[lhs] = new_d
+                continue
+            if cm and jit_write_re.search(ln):
+              ops = [op.strip().lstrip("%") for op in cm.group(1).split(",") if op.strip()]
+              if ops and ops[0] in write_depth:
+                new_d = write_depth[ops[0]] + 1
+                write_depths.append(new_d)
+                if lhs:
+                  write_depth[lhs] = new_d
+                continue
 
-          # Also check if ring read/write happened inside a `shard_map` subcomputation called on `r_var`.
-          if first_read_line is None and first_write_line is None:
-            for idx_ln, ln in enumerate(body_direct_lines):
-              if r_var in ln and ("to_apply=" in ln or "calls=" in ln):
-                sub_lines = _collect_called_subcomputations(comps, body_name, follow_while=False)
-                for s_idx, s_ln in enumerate(sub_lines):
-                  if ring_shape_re.search(s_ln):
-                    if first_read_line is None and read_op_re.search(s_ln):
-                      first_read_line = s_idx
-                    if first_write_line is None and write_op_re.search(s_ln):
-                      first_write_line = s_idx
-                break
+            # Propagate write-depth across Sharding / view pass-through ops on ring versions.
+            if lhs and passthrough_re.search(ln):
+              arg_m = re.search(r"\(([^)]+)\)", ln)
+              if arg_m:
+                ops = [op.strip().lstrip("%") for op in arg_m.group(1).split(",") if op.strip()]
+                if ops and ops[0] in write_depth:
+                  write_depth[lhs] = write_depth[ops[0]]
 
-          self.assertIsNotNone(
-              first_read_line,
+          self.assertGreater(
+              len(read_depths),
+              0,
               f"No ring read found for {r_var} in FB/FBW body {body_name}",
           )
-          self.assertIsNotNone(
-              first_write_line,
+          self.assertGreater(
+              len(write_depths),
+              0,
               f"No ring write found for {r_var} in FB/FBW body {body_name}",
           )
-          assert first_read_line is not None and first_write_line is not None
-          self.assertLess(
-              first_read_line,
-              first_write_line,
-              f"False F->B ring serialization in {body_name}: ring write at line {first_write_line} "
-              f"precedes ring read at line {first_read_line}!",
+          # Sub-tick 0 MUST read the untouched loop-entry ring carry (`depth == 0`) rather than sub-tick 0's F write,
+          # and every ring read in the 2-tick body MUST precede the final ring write (`max(read_depths) < max(write_depths)`).
+          self.assertEqual(
+              min(read_depths),
+              0,
+              f"False F->B serialization in sub-tick 0 of {body_name}: read_depths={read_depths}, write_depths={write_depths}",
           )
-          # In a 2-tick body: sub-tick 0 reads `r_var` (0 writes so far), sub-tick 1 reads `dus_0` (1 write so far).
-          # Therefore at most 1 read (`sub-tick 1` reading `dus_0`) may consume the prior sub-tick's write;
-          # sub-tick 0 MUST read `r_var` directly (`first_read_line < first_write_line` guarantees sub-tick 0 is clean,
-          # and `reads_from_write_count <= 1` guarantees sub-tick 1 reads `dus_0` BEFORE `dus_1`!).
-          self.assertLessEqual(
-              reads_from_write_count,
-              1,
-              f"Sub-tick ring read depended on same-subtick ring write in {body_name}!",
+          self.assertLess(
+              max(read_depths),
+              max(write_depths),
+              f"False F->B serialization in sub-tick 1 of {body_name}: read_depths={read_depths}, write_depths={write_depths}",
           )
           checked_fb_ring_order += 1
 
