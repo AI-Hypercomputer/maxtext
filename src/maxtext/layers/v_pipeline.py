@@ -138,7 +138,13 @@ def _parse_tick_comp(tc: Any) -> _LocalTickOp:
   if hasattr(tc, "b_mode") or hasattr(tc, "has_f") or hasattr(tc, "f"):
     has_f = bool(getattr(tc, "has_f", getattr(tc, "f", getattr(tc, "F", False))))
     b_mode = _normalize_b_mode(getattr(tc, "b_mode", getattr(tc, "B_mode", "none")))
-    has_w = bool(getattr(tc, "has_w_pop", getattr(tc, "w_pop", getattr(tc, "Wpop", getattr(tc, "w", False)))))
+    has_w = bool(
+        getattr(
+            tc,
+            "has_w_pop",
+            getattr(tc, "w_pop", getattr(tc, "Wpop", getattr(tc, "w", False))),
+        )
+    )
     has_tail = bool(getattr(tc, "has_tail", getattr(tc, "tail", False)))
     return _LocalTickOp(has_f=has_f, b_mode=b_mode, has_w_pop=has_w, has_tail=has_tail)
   if isinstance(tc, dict):
@@ -231,7 +237,11 @@ def _get_vjp_residual_fns():
   try:
     from maxtext.utils import vjp_residuals  # pylint: disable=import-outside-toplevel
 
-    layout_fn = getattr(vjp_residuals, "vjp_residual_layout", getattr(vjp_residuals, "_vjp_residual_layout"))
+    layout_fn = getattr(
+        vjp_residuals,
+        "vjp_residual_layout",
+        getattr(vjp_residuals, "_vjp_residual_layout"),
+    )
     split_fn = getattr(vjp_residuals, "split_residuals", getattr(vjp_residuals, "_split_residuals"))
     rebuild_fn = getattr(vjp_residuals, "rebuild_vjp", getattr(vjp_residuals, "_rebuild_vjp"))
     return layout_fn, split_fn, rebuild_fn
@@ -249,12 +259,7 @@ def _phase_scope_name(phase: _LocalPhase, schedule: str) -> str:
   op_a, op_b = phase.composition
   has_f = op_a.has_f or op_b.has_f
   has_b = op_a.b_mode != "none" or op_b.b_mode != "none"
-  has_w = (
-      op_a.has_w_pop
-      or op_b.has_w_pop
-      or op_a.b_mode in ("coupled", "fused")
-      or op_b.b_mode in ("coupled", "fused")
-  )
+  has_w = op_a.has_w_pop or op_b.has_w_pop or op_a.b_mode in ("coupled", "fused") or op_b.b_mode in ("coupled", "fused")
   if has_f and not has_b:
     return "zbv_f_warmup_tail" if (op_a.has_tail or op_b.has_tail) else "zbv_f_warmup"
   if has_f and has_b and not has_w:
@@ -419,7 +424,12 @@ class NNXVPipeline(PipelineBase):
       if all(src == dst for src, dst in perm):
         return arr
 
-      @jax.shard_map(mesh=self.mesh, in_specs=stages_spec, out_specs=stages_spec, check_vma=False)
+      @jax.shard_map(
+          mesh=self.mesh,
+          in_specs=stages_spec,
+          out_specs=stages_spec,
+          check_vma=False,
+      )
       def _op(x):
         return jax.lax.ppermute(x, axis_name="stage", perm=perm)
 
@@ -494,7 +504,12 @@ class NNXVPipeline(PipelineBase):
 
     @jax.custom_vjp
     def scatter_stage0_to_rows(y_stages: jax.Array) -> jax.Array:
-      @jax.shard_map(mesh=self.mesh, in_specs=stages_spec, out_specs=rows_spec, check_vma=False)
+      @jax.shard_map(
+          mesh=self.mesh,
+          in_specs=stages_spec,
+          out_specs=rows_spec,
+          check_vma=False,
+      )
       def _fwd_map(y_local):
         stage_idx = jax.lax.axis_index("stage")
         # `y_local` has shape `[1, mb_local, L_local, *feat_local]`.
@@ -520,7 +535,12 @@ class NNXVPipeline(PipelineBase):
       return scatter_stage0_to_rows(y_stages), ()
 
     def _scatter_bwd(_, dy_rows: jax.Array):
-      @jax.shard_map(mesh=self.mesh, in_specs=rows_spec, out_specs=stages_spec, check_vma=False)
+      @jax.shard_map(
+          mesh=self.mesh,
+          in_specs=rows_spec,
+          out_specs=stages_spec,
+          check_vma=False,
+      )
       def _bwd_map(dy_row_local):
         stage_idx = jax.lax.axis_index("stage")
         # `dy_row_local` has shape `[mb_local, L_local // S, *feat_local]`.
@@ -549,15 +569,25 @@ class NNXVPipeline(PipelineBase):
         if arr is None or arr.ndim < 2:
           return arr
         mb_sz, seq_len = arr.shape[0], arr.shape[1]
-        reshaped = jnp.reshape(arr, (d_outer, mb_sz // d_outer, num_stages, seq_len // num_stages) + arr.shape[2:])
+        reshaped = jnp.reshape(
+            arr,
+            (d_outer, mb_sz // d_outer, num_stages, seq_len // num_stages) + arr.shape[2:],
+        )
         transposed = jnp.swapaxes(reshaped, 1, 2)
-        out = jnp.reshape(transposed, (num_stages * mb_sz, seq_len // num_stages) + arr.shape[2:])
+        out = jnp.reshape(
+            transposed,
+            (num_stages * mb_sz, seq_len // num_stages) + arr.shape[2:],
+        )
         row_b_spec = logical_to_mesh_axes(
             ("activation_embed_and_logits_batch", self.seq_len_axis_name) + (None,) * (out.ndim - 2),
             self.mesh,
             rules=rules,
         )
-        return maybe_shard_with_name(out, NamedSharding(self.mesh, row_b_spec), shard_mode=self.config.shard_mode)
+        return maybe_shard_with_name(
+            out,
+            NamedSharding(self.mesh, row_b_spec),
+            shard_mode=self.config.shard_mode,
+        )
 
       return jax.tree.map(_perm_leaf, batch_mb)
 
@@ -640,7 +670,11 @@ class NNXVPipeline(PipelineBase):
         return out, s_arrs
 
       fn = (
-          jax.checkpoint(_body, policy=remat_policy, prevent_cse=not self.config.scan_pipeline_iterations)
+          jax.checkpoint(
+              _body,
+              policy=remat_policy,
+              prevent_cse=not self.config.scan_pipeline_iterations,
+          )
           if self.config.set_remat_policy_on_pipeline_iterations
           else _body
       )
@@ -656,7 +690,12 @@ class NNXVPipeline(PipelineBase):
           0 if seg_stages is not None else None,
           0 if pos_stages is not None else None,
       )
-      vmapped = jax.vmap(_stage_fwd_single, in_axes=in_axes, out_axes=(0, 0), spmd_axis_name="stage")
+      vmapped = jax.vmap(
+          _stage_fwd_single,
+          in_axes=in_axes,
+          out_axes=(0, 0),
+          spmd_axis_name="stage",
+      )
       args = (p_arrs, st_arrs, k_arrs, mb_ids, x_stages, seg_stages, pos_stages)
       if self.config.shard_mode == ShardMode.EXPLICIT:
         return pipeline_utils.call_with_stage_axis_auto(vmapped, self.stage_mesh, *args)
@@ -666,7 +705,14 @@ class NNXVPipeline(PipelineBase):
     dummy_seg = self.vmap_gather(segment_ids, dummy_mb, 0) if segment_ids is not None else None
     dummy_pos = self.vmap_gather(positions, dummy_mb, 0) if positions is not None else None
     _, sample_sown_avals = jax.eval_shape(
-        _vmap_fwd, p0_arrays, st0_arrs, k0_arrs, dummy_mb, recv_f_init, dummy_seg, dummy_pos
+        _vmap_fwd,
+        p0_arrays,
+        st0_arrs,
+        k0_arrs,
+        dummy_mb,
+        recv_f_init,
+        dummy_seg,
+        dummy_pos,
     )
     sample_sown_zeros = jax.tree.map(lambda a: jnp.zeros(a.shape, dtype=a.dtype), sample_sown_avals)
     sown_td = sown_box["treedef"]
@@ -675,16 +721,20 @@ class NNXVPipeline(PipelineBase):
     )
 
     f_mb_even = self._maybe_shard_with_name(
-        jnp.asarray(vsched.f_mb[0 : 2 * J_fwd : 2]), NamedSharding(self.mesh, P(None, "stage"))
+        jnp.asarray(vsched.f_mb[0 : 2 * J_fwd : 2]),
+        NamedSharding(self.mesh, P(None, "stage")),
     )
     f_mb_odd = self._maybe_shard_with_name(
-        jnp.asarray(vsched.f_mb[1 : 2 * J_fwd : 2]), NamedSharding(self.mesh, P(None, "stage"))
+        jnp.asarray(vsched.f_mb[1 : 2 * J_fwd : 2]),
+        NamedSharding(self.mesh, P(None, "stage")),
     )
     f_val_even = self._maybe_shard_with_name(
-        jnp.asarray(vsched.f_valid[0 : 2 * J_fwd : 2]), NamedSharding(self.mesh, P(None, "stage"))
+        jnp.asarray(vsched.f_valid[0 : 2 * J_fwd : 2]),
+        NamedSharding(self.mesh, P(None, "stage")),
     )
     f_val_odd = self._maybe_shard_with_name(
-        jnp.asarray(vsched.f_valid[1 : 2 * J_fwd : 2]), NamedSharding(self.mesh, P(None, "stage"))
+        jnp.asarray(vsched.f_valid[1 : 2 * J_fwd : 2]),
+        NamedSharding(self.mesh, P(None, "stage")),
     )
     macro_ids = jnp.arange(J_fwd, dtype=jnp.int32)
     stage_iota = jax.lax.broadcasted_iota("int32", recv_f_init.shape, 0)
@@ -739,7 +789,11 @@ class NNXVPipeline(PipelineBase):
           final_m0, final_m1, sample_sown_zeros, sown_td, M, stop_grad=False
       )
       sown_state = pipeline_utils.unflatten_nnx_state(
-          per_layer_sown, sown_td, sown_box["is_var"], sown_box["var_types"], sown_box["meta"]
+          per_layer_sown,
+          sown_td,
+          sown_box["is_var"],
+          sown_box["var_types"],
+          sown_box["meta"],
       )
     else:
       sown_state = nnx.State({})
@@ -764,6 +818,7 @@ class NNXVPipeline(PipelineBase):
       pre_shd = NamedSharding(self.mesh, pre_phys)
 
       if isinstance(var, nnx.Variable) and _is_trainable_param(path, var):
+
         @jax.custom_vjp
         def _ag_param(arr):
           return self._maybe_shard_with_name(arr, ag_shd)
@@ -806,13 +861,18 @@ class NNXVPipeline(PipelineBase):
     feat_ndim = len(feat_shape)
 
     if is_linen_initializing():
-      placeholder = jnp.zeros((self.config.micro_batch_size_to_train_on,) + feat_shape, dtype=inputs.dtype)
+      placeholder = jnp.zeros(
+          (self.config.micro_batch_size_to_train_on,) + feat_shape,
+          dtype=inputs.dtype,
+      )
       return (jnp.zeros((), dtype=jnp.float32), {}) if tail is not None else placeholder
 
     rules = get_logical_axis_rules()
-    in_mb_logical = ("activation_stage", self.batch_axis_name, self.seq_len_axis_name) + (None,) * max(
-        feat_ndim - 2, 0
-    ) + ("activation_embed",)
+    in_mb_logical = (
+        ("activation_stage", self.batch_axis_name, self.seq_len_axis_name)
+        + (None,) * max(feat_ndim - 2, 0)
+        + ("activation_embed",)
+    )
     in_mb_sharding = (
         create_sharding(self.mesh, in_mb_logical, rules=rules) if self.config.shard_mode == ShardMode.EXPLICIT else None
     )
@@ -836,9 +896,7 @@ class NNXVPipeline(PipelineBase):
       return isinstance(x, nn.spmd.LogicallyPartitioned)
 
     layers_state = jax.tree.map(lambda x: x.value if _is_lp(x) else x, layers_state, is_leaf=_is_lp)
-    _, static_all, _, layers_mutables = nnx.split(
-        layers_state, pipeline_utils.is_static_param, nnx.Intermediate, ...
-    )
+    _, static_all, _, layers_mutables = nnx.split(layers_state, pipeline_utils.is_static_param, nnx.Intermediate, ...)
 
     assert all(
         isinstance(v, nnx.RngState)
@@ -852,6 +910,7 @@ class NNXVPipeline(PipelineBase):
     _, raw_trainable_pre_ag, _ = nnx.split(static_all, _is_trainable_param, ...)
     pre_ag_param_arrays, _, _, _, _ = pipeline_utils.flatten_nnx_state(raw_trainable_pre_ag)
     if logical_partition_spec is not None:
+
       def _extract_pre_ag_shds():
         shds: list[NamedSharding | None] = []
 
@@ -860,7 +919,11 @@ class NNXVPipeline(PipelineBase):
             if not _is_trainable_param(None, var_or_val):
               return
           if isinstance(spec, P) and len(spec) >= 1:
-            phys = logical_to_mesh_axes(P(*spec[1:]), self.mesh, rules=self.config.logical_axis_rules)
+            phys = logical_to_mesh_axes(
+                P(*spec[1:]),
+                self.mesh,
+                rules=self.config.logical_axis_rules,
+            )
             shds.append(NamedSharding(self.mesh, phys))
           else:
             shds.append(None)
@@ -929,13 +992,14 @@ class NNXVPipeline(PipelineBase):
       )
       advanced_mutables = pipeline_utils.advance_rng_state(sharded_mutables, vsched.num_macros)
       advanced_mutables = self.restore_mutables_sharding(advanced_mutables, input_mutables)
-      nnx.update(self.layers, nnx.State.merge(ungathered_static_all, sown_state, advanced_mutables))
+      nnx.update(
+          self.layers,
+          nnx.State.merge(ungathered_static_all, sown_state, advanced_mutables),
+      )
       return final_output
 
     tail_graph, tail_params_state, tail_rest_state = nnx.split(tail.module, nnx.Param, ...)
-    tail_param_arrays, tail_p_td, tail_p_iv, tail_p_vt, tail_p_meta = pipeline_utils.flatten_nnx_state(
-        tail_params_state
-    )
+    tail_param_arrays, tail_p_td, tail_p_iv, tail_p_vt, tail_p_meta = pipeline_utils.flatten_nnx_state(tail_params_state)
     tail_rest_arrays, tail_r_td, tail_r_iv, tail_r_vt, tail_r_meta = pipeline_utils.flatten_nnx_state(tail_rest_state)
 
     st0_arrs, st_td, st_iv, st_vt, st_meta = pipeline_utils.flatten_nnx_state(st0_state)
@@ -1021,7 +1085,10 @@ class NNXVPipeline(PipelineBase):
       advanced_tail_rest = pipeline_utils.advance_rng_state(tail_rest_state, M)
       nnx.update(tail.module, advanced_tail_rest)
 
-    nnx.update(self.layers, nnx.State.merge(ungathered_static_all, sown_state, advanced_mutables))
+    nnx.update(
+        self.layers,
+        nnx.State.merge(ungathered_static_all, sown_state, advanced_mutables),
+    )
     return loss, tail_metrics
 
   # ---- Driver Context Builder (`primal`, `fwd`, `bwd`) ----
@@ -1043,7 +1110,12 @@ class NNXVPipeline(PipelineBase):
     param_var_types = kw["param_var_types"]
     param_meta = kw["param_meta"]
     pre_ag_shardings_0 = kw["pre_ag_shardings_0"]
-    st_td, st_iv, st_vt, st_meta = kw["st_td"], kw["st_iv"], kw["st_vt"], kw["st_meta"]
+    st_td, st_iv, st_vt, st_meta = (
+        kw["st_td"],
+        kw["st_iv"],
+        kw["st_vt"],
+        kw["st_meta"],
+    )
     k_td, k_iv, k_vt, k_meta = kw["k_td"], kw["k_iv"], kw["k_vt"], kw["k_meta"]
     tail_graph = kw["tail_graph"]
     tail_p_td, tail_p_iv, tail_p_vt, tail_p_meta = (
@@ -1087,7 +1159,10 @@ class NNXVPipeline(PipelineBase):
       else:
         loss_mb, metrics_mb = out, {}
       loss_mb = jnp.asarray(loss_mb, dtype=jnp.float32)
-      metrics_mb = jax.tree.map(lambda v: jax.lax.stop_gradient(jnp.asarray(v, dtype=jnp.float32)), dict(metrics_mb))
+      metrics_mb = jax.tree.map(
+          lambda v: jax.lax.stop_gradient(jnp.asarray(v, dtype=jnp.float32)),
+          dict(metrics_mb),
+      )
       return loss_mb, metrics_mb
 
     def _eval_stage_body(x_in, p_in, s_st, k_folded, seg_s, pos_s):
@@ -1117,7 +1192,8 @@ class NNXVPipeline(PipelineBase):
         def _one(p_a, st_a, k_a, mb_id, x_s, seg_s, pos_s):
           s_st = pipeline_utils.unflatten_nnx_state(st_a, st_td, st_iv, st_vt, st_meta)
           k_st = pipeline_utils.advance_rng_state(
-              pipeline_utils.unflatten_nnx_state(k_a, k_td, k_iv, k_vt, k_meta), mb_id
+              pipeline_utils.unflatten_nnx_state(k_a, k_td, k_iv, k_vt, k_meta),
+              mb_id,
           )
           fn = (
               jax.checkpoint(
@@ -1131,9 +1207,25 @@ class NNXVPipeline(PipelineBase):
           y_o, _, s_o = fn(x_s, p_a)
           return y_o, s_o
 
-        in_ax = (0, 0, 0, 0, 0, 0 if seg_stages is not None else None, 0 if pos_stages is not None else None)
+        in_ax = (
+            0,
+            0,
+            0,
+            0,
+            0,
+            0 if seg_stages is not None else None,
+            0 if pos_stages is not None else None,
+        )
         vm = jax.vmap(_one, in_axes=in_ax, out_axes=(0, 0), spmd_axis_name="stage")
-        args = (p_arrs, st_arrs, k_arrs, mb_ids, x_stages, seg_stages, pos_stages)
+        args = (
+            p_arrs,
+            st_arrs,
+            k_arrs,
+            mb_ids,
+            x_stages,
+            seg_stages,
+            pos_stages,
+        )
         if pipeline_self.config.shard_mode == ShardMode.EXPLICIT:
           return pipeline_utils.call_with_stage_axis_auto(vm, pipeline_self.stage_mesh, *args)
         return vm(*args)
@@ -1142,7 +1234,8 @@ class NNXVPipeline(PipelineBase):
           jnp.reshape(inputs_mb, (S, K_mb) + inputs_mb.shape[1:]), stream_logical
       )
       recv_f = pipeline_self._maybe_shard_with_logical(
-          jnp.zeros((S,) + inputs_mb.shape[1:], dtype=inputs_mb.dtype), stages_logical
+          jnp.zeros((S,) + inputs_mb.shape[1:], dtype=inputs_mb.dtype),
+          stages_logical,
       )
       dummy_mb = pipeline_self._maybe_shard_with_name(jnp.zeros((S,), dtype=jnp.int32), stage_idx_sharding)
       d_seg = pipeline_self.vmap_gather(segment_ids, dummy_mb, 0) if segment_ids is not None else None
@@ -1163,16 +1256,20 @@ class NNXVPipeline(PipelineBase):
       tail_met_init = jax.tree.map(lambda a: jnp.zeros(a.shape, dtype=jnp.float32), tail_met_avals)
 
       f_mb_even = pipeline_self._maybe_shard_with_name(
-          jnp.asarray(vsched.f_mb[0 : 2 * J_fwd : 2]), NamedSharding(pipeline_self.mesh, P(None, "stage"))
+          jnp.asarray(vsched.f_mb[0 : 2 * J_fwd : 2]),
+          NamedSharding(pipeline_self.mesh, P(None, "stage")),
       )
       f_mb_odd = pipeline_self._maybe_shard_with_name(
-          jnp.asarray(vsched.f_mb[1 : 2 * J_fwd : 2]), NamedSharding(pipeline_self.mesh, P(None, "stage"))
+          jnp.asarray(vsched.f_mb[1 : 2 * J_fwd : 2]),
+          NamedSharding(pipeline_self.mesh, P(None, "stage")),
       )
       f_val_even = pipeline_self._maybe_shard_with_name(
-          jnp.asarray(vsched.f_valid[0 : 2 * J_fwd : 2]), NamedSharding(pipeline_self.mesh, P(None, "stage"))
+          jnp.asarray(vsched.f_valid[0 : 2 * J_fwd : 2]),
+          NamedSharding(pipeline_self.mesh, P(None, "stage")),
       )
       f_val_odd = pipeline_self._maybe_shard_with_name(
-          jnp.asarray(vsched.f_valid[1 : 2 * J_fwd : 2]), NamedSharding(pipeline_self.mesh, P(None, "stage"))
+          jnp.asarray(vsched.f_valid[1 : 2 * J_fwd : 2]),
+          NamedSharding(pipeline_self.mesh, P(None, "stage")),
       )
       stage_iota = jax.lax.broadcasted_iota("int32", recv_f.shape, 0)
 
@@ -1181,7 +1278,8 @@ class NNXVPipeline(PipelineBase):
         j_idx, fm0, fv0, fm1, fv1 = xs
         in_slice, in_str = pop_in_stream(in_str, j_idx % K_mb)
         x0 = pipeline_self._maybe_shard_with_logical(
-            jnp.where((stage_iota == 0) & (j_idx < M), in_slice, rf), stages_logical
+            jnp.where((stage_iota == 0) & (j_idx < M), in_slice, rf),
+            stages_logical,
         )
         y0, s0 = _vmap_primal(
             p0_arrs,
@@ -1218,8 +1316,21 @@ class NNXVPipeline(PipelineBase):
         t_met = jax.tree.map(lambda a, v: a + v * t_val_f, t_met, tm_mb)
         return (in_str, rf_next, loss_acc, t_met, m0, m1), None
 
-      xs_all = (jnp.arange(J_fwd, dtype=jnp.int32), f_mb_even, f_val_even, f_mb_odd, f_val_odd)
-      init_c = (in_stream, recv_f, jnp.zeros((), dtype=jnp.float32), tail_met_init, acc_m0, acc_m1)
+      xs_all = (
+          jnp.arange(J_fwd, dtype=jnp.int32),
+          f_mb_even,
+          f_val_even,
+          f_mb_odd,
+          f_val_odd,
+      )
+      init_c = (
+          in_stream,
+          recv_f,
+          jnp.zeros((), dtype=jnp.float32),
+          tail_met_init,
+          acc_m0,
+          acc_m1,
+      )
       if pipeline_self.config.scan_pipeline_iterations:
         fin_c, _ = jax.lax.scan(_body, init_c, xs_all, length=J_fwd)
       else:
@@ -1255,7 +1366,8 @@ class NNXVPipeline(PipelineBase):
       )
       din_stream = pipeline_self._maybe_shard_with_logical(jnp.zeros_like(in_stream), stream_logical)
       recv_f_init = pipeline_self._maybe_shard_with_logical(
-          jnp.zeros((S,) + inputs_mb.shape[1:], dtype=inputs_mb.dtype), stages_logical
+          jnp.zeros((S,) + inputs_mb.shape[1:], dtype=inputs_mb.dtype),
+          stages_logical,
       )
       dx_prev_odd_init = pipeline_self._maybe_shard_with_logical(jnp.zeros_like(recv_f_init), stages_logical)
       dy_tail_init = pipeline_self._maybe_shard_with_logical(jnp.zeros_like(recv_f_init), stages_logical)
@@ -1275,21 +1387,50 @@ class NNXVPipeline(PipelineBase):
           def _one_record(x_s, p_a, st_a, k_a, mb_id, seg_s, pos_s):
             s_st = pipeline_utils.unflatten_nnx_state(st_a, st_td, st_iv, st_vt, st_meta)
             k_st = pipeline_utils.advance_rng_state(
-                pipeline_utils.unflatten_nnx_state(k_a, k_td, k_iv, k_vt, k_meta), mb_id
+                pipeline_utils.unflatten_nnx_state(k_a, k_td, k_iv, k_vt, k_meta),
+                mb_id,
             )
             return _eval_stage_body(x_s, p_a, s_st, k_st, seg_s, pos_s)
 
-          in_ax = (0, 0, 0, 0, 0, 0 if seg_st is not None else None, 0 if pos_st is not None else None)
-          vm = jax.vmap(_one_record, in_axes=in_ax, out_axes=(0, 0, 0), spmd_axis_name="stage")
+          in_ax = (
+              0,
+              0,
+              0,
+              0,
+              0,
+              0 if seg_st is not None else None,
+              0 if pos_st is not None else None,
+          )
+          vm = jax.vmap(
+              _one_record,
+              in_axes=in_ax,
+              out_axes=(0, 0, 0),
+              spmd_axis_name="stage",
+          )
           if pipeline_self.config.shard_mode == ShardMode.EXPLICIT:
             return pipeline_utils.call_with_stage_axis_auto(
-                vm, pipeline_self.stage_mesh, x_stages, p_arrs, st_arrs, k_arrs, mb_ids, seg_st, pos_st
+                vm,
+                pipeline_self.stage_mesh,
+                x_stages,
+                p_arrs,
+                st_arrs,
+                k_arrs,
+                mb_ids,
+                seg_st,
+                pos_st,
             )
           return vm(x_stages, p_arrs, st_arrs, k_arrs, mb_ids, seg_st, pos_st)
 
         with zbv_ops_mod.record_scope() as records:
           jax.eval_shape(
-              lambda *a: _probe_record_vmap(*a), recv_f_init, p0_arrs, st0_arrs, k0_arrs, dummy_mb, d_seg, d_pos
+              lambda *a: _probe_record_vmap(*a),
+              recv_f_init,
+              p0_arrs,
+              st0_arrs,
+              k0_arrs,
+              dummy_mb,
+              d_seg,
+              d_pos,
           )
 
         if records:
@@ -1306,19 +1447,25 @@ class NNXVPipeline(PipelineBase):
             explicit_slot_specs_flat = jax.tree_util.tree_leaves(specs_tree, is_leaf=pipeline_utils.is_spec_leaf)
             slot_leaves, slot_td = jax.tree_util.tree_flatten(slots_zero)
             if len(explicit_slot_specs_flat) == len(slot_leaves):
+
               def _has_intra(sp: P | None) -> bool:
                 return sp is not None and len(sp) > 1 and any(d is not None for d in sp[1:])
 
-              slots_zero = slot_td.unflatten([
-                  pipeline_self._maybe_shard_with_name(leaf, NamedSharding(pipeline_self.mesh, sp))
-                  if sp is not None and (pipeline_self.config.shard_mode == ShardMode.EXPLICIT or _has_intra(sp))
-                  else (
-                      pipeline_self._maybe_shard_with_name(leaf, NamedSharding(pipeline_self.mesh, P("stage")))
-                      if pipeline_self.config.shard_mode == ShardMode.EXPLICIT
-                      else leaf
-                  )
-                  for leaf, sp in zip(slot_leaves, explicit_slot_specs_flat)
-              ])
+              slots_zero = slot_td.unflatten(
+                  [
+                      pipeline_self._maybe_shard_with_name(leaf, NamedSharding(pipeline_self.mesh, sp))
+                      if sp is not None and (pipeline_self.config.shard_mode == ShardMode.EXPLICIT or _has_intra(sp))
+                      else (
+                          pipeline_self._maybe_shard_with_name(
+                              leaf,
+                              NamedSharding(pipeline_self.mesh, P("stage")),
+                          )
+                          if pipeline_self.config.shard_mode == ShardMode.EXPLICIT
+                          else leaf
+                      )
+                      for leaf, sp in zip(slot_leaves, explicit_slot_specs_flat)
+                  ]
+              )
 
       # 2. Define the vmapped stage chunk function `(y, w_and_slots, state, consts) -> (y_out, lb_sum, sown_stopped)`.
       def _vmap_chunk(x_stages, w_pair, state_pair, consts_pair):
@@ -1329,7 +1476,8 @@ class NNXVPipeline(PipelineBase):
         def _one_stage(x_s, p_a, slot_s, st_a, k_a, mb_id, seg_s, pos_s):
           s_st = pipeline_utils.unflatten_nnx_state(st_a, st_td, st_iv, st_vt, st_meta)
           k_st = pipeline_utils.advance_rng_state(
-              pipeline_utils.unflatten_nnx_state(k_a, k_td, k_iv, k_vt, k_meta), mb_id
+              pipeline_utils.unflatten_nnx_state(k_a, k_td, k_iv, k_vt, k_meta),
+              mb_id,
           )
 
           def _inner(x_inner, p_inner, slot_inner):
@@ -1353,8 +1501,22 @@ class NNXVPipeline(PipelineBase):
             0 if seg_st is not None else None,
             0 if pos_st is not None else None,
         )
-        vm = jax.vmap(_one_stage, in_axes=in_ax, out_axes=(0, 0, 0), spmd_axis_name="stage")
-        args = (x_stages, p_arrs, slots_in, st_arrs, k_arrs, mb_ids, seg_st, pos_st)
+        vm = jax.vmap(
+            _one_stage,
+            in_axes=in_ax,
+            out_axes=(0, 0, 0),
+            spmd_axis_name="stage",
+        )
+        args = (
+            x_stages,
+            p_arrs,
+            slots_in,
+            st_arrs,
+            k_arrs,
+            mb_ids,
+            seg_st,
+            pos_st,
+        )
         if pipeline_self.config.shard_mode == ShardMode.EXPLICIT:
           return pipeline_utils.call_with_stage_axis_auto(vm, pipeline_self.stage_mesh, *args)
         return vm(*args)
@@ -1365,9 +1527,7 @@ class NNXVPipeline(PipelineBase):
       consts_init_pair = (d_seg, d_pos)
       res_layout = layout_fn(_vmap_chunk, recv_f_init, w_init_pair, state_init_pair, consts_init_pair)
 
-      (_, _, sample_sown_avals) = jax.eval_shape(
-          _vmap_chunk, recv_f_init, w_init_pair, state_init_pair, consts_init_pair
-      )
+      _, _, sample_sown_avals = jax.eval_shape(_vmap_chunk, recv_f_init, w_init_pair, state_init_pair, consts_init_pair)
       sown_zeros = jax.tree.map(lambda a: jnp.zeros(a.shape, dtype=a.dtype), sample_sown_avals)
       sown_td = sown_meta_box["treedef"]
       acc_m0, acc_m1 = pipeline_utils.init_v_sown_accumulators(sown_zeros, sown_td) if sown_zeros else ([], [])
@@ -1382,7 +1542,13 @@ class NNXVPipeline(PipelineBase):
         _, vjp_fn = jax.vjp(lambda y_, w_: _vmap_chunk(y_, w_, st_p, c_p), x_s, w_p)
         return split_res_fn(vjp_fn, res_layout)
 
-      saved_avals = jax.eval_shape(_sample_f_saved, recv_f_init, w_init_pair, state_init_pair, consts_init_pair)
+      saved_avals = jax.eval_shape(
+          _sample_f_saved,
+          recv_f_init,
+          w_init_pair,
+          state_init_pair,
+          consts_init_pair,
+      )
       saved_is_batched = tuple(a.ndim >= 1 and a.shape[0] == S for a in saved_avals)
 
       def _has_intra_axes(spec: P | None) -> bool:
@@ -1417,16 +1583,20 @@ class NNXVPipeline(PipelineBase):
           for a, is_b in zip(saved_avals, saved_is_batched)
       )
       elem_saved_shardings = tuple(
-          _elem_sharding_from_spec(_spec_of_aval(a)) if is_b else None
-          for a, is_b in zip(saved_avals, saved_is_batched)
+          _elem_sharding_from_spec(_spec_of_aval(a)) if is_b else None for a, is_b in zip(saved_avals, saved_is_batched)
       )
 
       ring_x_init = pipeline_self._maybe_shard_with_name(
-          jnp.zeros((S, vsched.ring_slots) + inputs_mb.shape[1:], dtype=inputs_mb.dtype), ring_x_sharding
+          jnp.zeros((S, vsched.ring_slots) + inputs_mb.shape[1:], dtype=inputs_mb.dtype),
+          ring_x_sharding,
       )
       ring_saved_init = tuple(
           _maybe_shd(
-              jnp.zeros((S, vsched.ring_slots) + (a.shape[1:] if is_b else a.shape), dtype=a.dtype), shd
+              jnp.zeros(
+                  (S, vsched.ring_slots) + (a.shape[1:] if is_b else a.shape),
+                  dtype=a.dtype,
+              ),
+              shd,
           )
           for a, is_b, shd in zip(saved_avals, saved_is_batched, ring_saved_shardings)
       )
@@ -1435,13 +1605,19 @@ class NNXVPipeline(PipelineBase):
       # Probe real `b_tape` output shardings from `_probe_b_tapes` so dense & MoE FIFO buffers
       # inherit exact stage + intra-stage (`fsdp`/`expert`/`tensor`) shardings without replication!
       def _probe_b_grads_and_tapes(x_b, s_b, p_b, st_b, k_b, mb_b, seg_b, pos_b, dy_b, lb_b):
-        vjp_fn = rebuild_vjp_fn(res_layout, s_b, x_b, (p_b, slots_zero), (st_b, k_b, mb_b), (seg_b, pos_b))
+        vjp_fn = rebuild_vjp_fn(
+            res_layout,
+            s_b,
+            x_b,
+            (p_b, slots_zero),
+            (st_b, k_b, mb_b),
+            (seg_b, pos_b),
+        )
         _, (dp_b, bt) = vjp_fn((dy_b, lb_b, zero_sown_cts))
         return dp_b, bt
 
       sample_saved_zeros = tuple(
-          _maybe_shd(jnp.zeros(a.shape, dtype=a.dtype), shd)
-          for a, shd in zip(saved_avals, elem_saved_shardings)
+          _maybe_shd(jnp.zeros(a.shape, dtype=a.dtype), shd) for a, shd in zip(saved_avals, elem_saved_shardings)
       )
       _, sample_btape_avals = jax.eval_shape(
           _probe_b_grads_and_tapes,
@@ -1472,7 +1648,8 @@ class NNXVPipeline(PipelineBase):
       if use_split_bw and slot_avals_flat:
         fifo_leaves_init = [
             _maybe_shd(
-                jnp.zeros((S, vsched.fifo_slots) + leaf.shape[1:], dtype=leaf.dtype), shd
+                jnp.zeros((S, vsched.fifo_slots) + leaf.shape[1:], dtype=leaf.dtype),
+                shd,
             )
             for leaf, shd in zip(slot_avals_flat, fifo_leaf_shardings)
         ]
@@ -1483,7 +1660,9 @@ class NNXVPipeline(PipelineBase):
       def _ring_read(ring_buf, slot_ids):
         rx, rsaved = ring_buf
         vget = jax.vmap(
-            lambda b, idx: jax.lax.dynamic_index_in_dim(b, idx, axis=0, keepdims=False), in_axes=(0, 0), out_axes=0
+            lambda b, idx: jax.lax.dynamic_index_in_dim(b, idx, axis=0, keepdims=False),
+            in_axes=(0, 0),
+            out_axes=0,
         )
         x_val = pipeline_self._maybe_shard_with_logical(vget(rx, slot_ids), stages_logical)
         s_vals = tuple(
@@ -1496,15 +1675,27 @@ class NNXVPipeline(PipelineBase):
         rx, rsaved = ring_buf
         x_val, s_vals = entry
         vset = jax.vmap(
-            lambda b, idx, v: jax.lax.dynamic_update_index_in_dim(b, v, idx, axis=0), in_axes=(0, 0, 0), out_axes=0
+            lambda b, idx, v: jax.lax.dynamic_update_index_in_dim(b, v, idx, axis=0),
+            in_axes=(0, 0, 0),
+            out_axes=0,
         )
         rx_new = pipeline_self._maybe_shard_with_name(vset(rx, slot_ids, x_val), ring_x_sharding)
         rs_new = tuple(
             _maybe_shd(
-                vset(buf, slot_ids, v if is_b else jnp.broadcast_to(v, (S,) + a.shape)),
+                vset(
+                    buf,
+                    slot_ids,
+                    v if is_b else jnp.broadcast_to(v, (S,) + a.shape),
+                ),
                 shd,
             )
-            for buf, v, a, is_b, shd in zip(rsaved, s_vals, saved_avals, saved_is_batched, ring_saved_shardings)
+            for buf, v, a, is_b, shd in zip(
+                rsaved,
+                s_vals,
+                saved_avals,
+                saved_is_batched,
+                ring_saved_shardings,
+            )
         )
         return rx_new, rs_new
 
@@ -1512,7 +1703,9 @@ class NNXVPipeline(PipelineBase):
         if not (use_split_bw and slot_avals_flat):
           return slots_zero
         vget = jax.vmap(
-            lambda b, idx: jax.lax.dynamic_index_in_dim(b, idx, axis=0, keepdims=False), in_axes=(0, 0), out_axes=0
+            lambda b, idx: jax.lax.dynamic_index_in_dim(b, idx, axis=0, keepdims=False),
+            in_axes=(0, 0),
+            out_axes=0,
         )
         leaves = [
             _maybe_shd(vget(buf, slot_ids), shd)
@@ -1524,12 +1717,16 @@ class NNXVPipeline(PipelineBase):
         if not (use_split_bw and slot_avals_flat):
           return fifo_buf
         vset = jax.vmap(
-            lambda b, idx, v: jax.lax.dynamic_update_index_in_dim(b, v, idx, axis=0), in_axes=(0, 0, 0), out_axes=0
+            lambda b, idx, v: jax.lax.dynamic_update_index_in_dim(b, v, idx, axis=0),
+            in_axes=(0, 0, 0),
+            out_axes=0,
         )
         leaves = [
             _maybe_shd(vset(buf, slot_ids, v), shd)
             for buf, v, shd in zip(
-                jax.tree_util.tree_leaves(fifo_buf), jax.tree_util.tree_leaves(tape_tree), fifo_leaf_shardings
+                jax.tree_util.tree_leaves(fifo_buf),
+                jax.tree_util.tree_leaves(tape_tree),
+                fifo_leaf_shardings,
             )
         ]
         return slot_treedef.unflatten(leaves)
@@ -1594,7 +1791,11 @@ class NNXVPipeline(PipelineBase):
           def _one_w(p_s, tape_s, st_s, k_s, x_s, seg_s, pos_s):
             with zbv_ops_mod.w_scope(tape_s):
               p_state = pipeline_utils.unflatten_nnx_state(
-                  p_s, param_treedef, param_is_var, param_var_types, param_meta
+                  p_s,
+                  param_treedef,
+                  param_is_var,
+                  param_var_types,
+                  param_meta,
               )
               s_st = pipeline_utils.unflatten_nnx_state(st_s, st_td, st_iv, st_vt, st_meta)
               k_st = pipeline_utils.unflatten_nnx_state(k_s, k_td, k_iv, k_vt, k_meta)
@@ -1620,7 +1821,13 @@ class NNXVPipeline(PipelineBase):
           return jnp.sum(contribs)
 
         dw_raw = jax.grad(_vmap_w_sum, argnums=0)(
-            p0_stopped, tapes, st0_stopped, k0_stopped, recv_f_init, d_seg, d_pos
+            p0_stopped,
+            tapes,
+            st0_stopped,
+            k0_stopped,
+            recv_f_init,
+            d_seg,
+            d_pos,
         )
         return [d.astype(jnp.float32) for d in dw_raw]
 
@@ -1768,11 +1975,23 @@ class NNXVPipeline(PipelineBase):
             if op0.has_f:
               with jax.named_scope("zbv_subtick_0_f"):
                 in_slice, in_str = pop_in_stream(in_str, xs["j"] % K_mb)
-                x0 = jnp.where((stage_iota == 0) & xs["in_valid"], in_slice, rf_even)
+                x0 = jnp.where(
+                    (stage_iota == 0) & xs["in_valid"],
+                    in_slice,
+                    rf_even,
+                )
                 x0 = pipeline_self._maybe_shard_with_logical(x0, stages_logical)
                 seg_f0 = pipeline_self.vmap_gather(segment_ids, xs["f_mb_0"], 0) if segment_ids is not None else None
                 pos_f0 = pipeline_self.vmap_gather(positions, xs["f_mb_0"], 0) if positions is not None else None
-                y0, f0_ring_entry, sown0 = _run_f(p0_arrs, st0_arrs, k0_arrs, xs["f_mb_0"], x0, seg_f0, pos_f0)
+                y0, f0_ring_entry, sown0 = _run_f(
+                    p0_arrs,
+                    st0_arrs,
+                    k0_arrs,
+                    xs["f_mb_0"],
+                    x0,
+                    seg_f0,
+                    pos_f0,
+                )
                 if m0_c:
                   m0_c = pipeline_utils.update_v_sown_accumulator(m0_c, sown0, sown_td, xs["f_val_0"])
               # Issue `ppermute(y0, pi_0)` right after `F_0` to overlap `B_0` + `W_0`.
@@ -1790,7 +2009,15 @@ class NNXVPipeline(PipelineBase):
                 seg_b0 = pipeline_self.vmap_gather(segment_ids, xs["b_mb_0"], 0) if segment_ids is not None else None
                 pos_b0 = pipeline_self.vmap_gather(positions, xs["b_mb_0"], 0) if positions is not None else None
                 dx0, dp0_b, b0_tape = _run_b(
-                    p1_arrs, st1_arrs, k1_arrs, xs["b_mb_0"], b0_ring_entry, seg_b0, pos_b0, dy0, lb0
+                    p1_arrs,
+                    st1_arrs,
+                    k1_arrs,
+                    xs["b_mb_0"],
+                    b0_ring_entry,
+                    seg_b0,
+                    pos_b0,
+                    dy0,
+                    lb0,
                 )
                 ap1 = _add_masked_b_grads(ap1, dp0_b, xs["b_val_0"], skip_zeros=use_split_bw)
               # Issue `ppermute(dx0, pi_0)` right after `B_0` to overlap `W_0` + `F_1`.
@@ -1824,7 +2051,15 @@ class NNXVPipeline(PipelineBase):
                 x1 = pipeline_self._maybe_shard_with_logical(rf_odd, stages_logical)
                 seg_f1 = pipeline_self.vmap_gather(segment_ids, xs["f_mb_1"], 0) if segment_ids is not None else None
                 pos_f1 = pipeline_self.vmap_gather(positions, xs["f_mb_1"], 0) if positions is not None else None
-                y1, f1_ring_entry, sown1 = _run_f(p1_arrs, st1_arrs, k1_arrs, xs["f_mb_1"], x1, seg_f1, pos_f1)
+                y1, f1_ring_entry, sown1 = _run_f(
+                    p1_arrs,
+                    st1_arrs,
+                    k1_arrs,
+                    xs["f_mb_1"],
+                    x1,
+                    seg_f1,
+                    pos_f1,
+                )
                 if m1_c:
                   m1_c = pipeline_utils.update_v_sown_accumulator(m1_c, sown1, sown_td, xs["f_val_1"])
               # Issue `ppermute(y1, pi_1)` right after `F_1` to overlap `B_1` + `W_1` + `tail`.
@@ -1842,7 +2077,15 @@ class NNXVPipeline(PipelineBase):
                 seg_b1 = pipeline_self.vmap_gather(segment_ids, xs["b_mb_1"], 0) if segment_ids is not None else None
                 pos_b1 = pipeline_self.vmap_gather(positions, xs["b_mb_1"], 0) if positions is not None else None
                 dx1, dp1_b, b1_tape = _run_b(
-                    p0_arrs, st0_arrs, k0_arrs, xs["b_mb_1"], b1_ring_entry, seg_b1, pos_b1, dy1, lb1
+                    p0_arrs,
+                    st0_arrs,
+                    k0_arrs,
+                    xs["b_mb_1"],
+                    b1_ring_entry,
+                    seg_b1,
+                    pos_b1,
+                    dy1,
+                    lb1,
                 )
                 ap0 = _add_masked_b_grads(ap0, dp1_b, xs["b_val_1"], skip_zeros=use_split_bw)
                 din_str = push_stage0_stream(din_str, dx1, xs["din_mb"] % K_mb, xs["din_valid"])

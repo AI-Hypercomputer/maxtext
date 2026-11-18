@@ -171,7 +171,10 @@ def call_with_stage_axis_auto(fn, stage_mesh, *args):
   other (Explicit) axes, which are only known once it has been traced.
   """
   with jax.sharding.use_abstract_mesh(stage_mesh.abstract_mesh):
-    args = jax.tree.map(lambda a: reshard(a, remove_mesh_axis_from_spec(jax.typeof(a).sharding.spec, "stage")), args)
+    args = jax.tree.map(
+        lambda a: reshard(a, remove_mesh_axis_from_spec(jax.typeof(a).sharding.spec, "stage")),
+        args,
+    )
     out = fn(*args)
     out_specs = jax.tree.map(lambda o: jax.typeof(o).sharding.spec, out)
   return jax.tree.map(lambda o, spec: reshard(o, P("stage", *spec.partitions[1:])), out, out_specs)
@@ -179,7 +182,11 @@ def call_with_stage_axis_auto(fn, stage_mesh, *args):
 
 def remove_mesh_axis_from_spec(spec, axis_name):
   """Drops `axis_name` from every dimension of a PartitionSpec, keeping its reduced/unreduced axes."""
-  return P(*(remove_mesh_axis(p, axis_name) for p in spec.partitions), unreduced=spec.unreduced, reduced=spec.reduced)
+  return P(
+      *(remove_mesh_axis(p, axis_name) for p in spec.partitions),
+      unreduced=spec.unreduced,
+      reduced=spec.reduced,
+  )
 
 
 def weight_grad_reduced_axes(mesh, rules):
@@ -286,7 +293,13 @@ def create_gradient_accumulation_scan(
   def run_single_microbatch_custom_fwd(lightweight_state, bsw, pos_arg, seg_arg):
     def _run(l, b):
       out = model.run_one_iteration(
-          l, b, pos_arg, seg_arg, deterministic, model_mode, logical_partition_spec=logical_partition_spec
+          l,
+          b,
+          pos_arg,
+          seg_arg,
+          deterministic,
+          model_mode,
+          logical_partition_spec=logical_partition_spec,
       )
       return out
 
@@ -309,7 +322,10 @@ def create_gradient_accumulation_scan(
   def run_pipeline_microbatches_custom_fwd(loop_state, bsw, positions, segment_ids):
     final_lightweight, scan_vjp_fun = jax.vjp(
         lambda l, b: jax.lax.scan(
-            lambda carry, _: (run_single_microbatch_custom(carry, b, positions, segment_ids), None),
+            lambda carry, _: (
+                run_single_microbatch_custom(carry, b, positions, segment_ids),
+                None,
+            ),
             l,
             None,
             length=length,
@@ -341,7 +357,10 @@ def is_static_param(path, v):
   read-only inside the forward pass, so it is staged per layer like a weight.
   Must be consistent everywhere to prevent tree structure mismatches.
   """
-  return isinstance(v, nnx.Param) or type(v).__name__ in ("_overwrite_with_gradient", "MoEBiasVar")
+  return isinstance(v, nnx.Param) or type(v).__name__ in (
+      "_overwrite_with_gradient",
+      "MoEBiasVar",
+  )
 
 
 def advance_rng_state(state, iteration):
@@ -461,7 +480,13 @@ def _sown_leaf_names(treedef):
 
 
 def reduce_sown_metrics_per_layer(
-    stacked_arrays, treedef, num_repeats, num_microbatches, num_stages, forwarding_delay, squeeze_repeats=False
+    stacked_arrays,
+    treedef,
+    num_repeats,
+    num_microbatches,
+    num_stages,
+    forwarding_delay,
+    squeeze_repeats=False,
 ):
   """Maps sown metrics stacked over pipeline iterations back to the layers that produced them.
 
@@ -725,6 +750,7 @@ def v_storage_to_sequential(v_tree, num_stages: int):
 
 def circular_to_v_storage(circ_tree, num_stages: int):
   """Maps a circular `R=2` `(2, num_stages, ...)` PyTree into parity-swizzled V storage `(2, num_stages, ...)`."""
+
   def _conv(x):
     if not hasattr(x, "shape") or x.ndim < 2:
       return x
@@ -736,6 +762,7 @@ def circular_to_v_storage(circ_tree, num_stages: int):
 
 def v_storage_to_circular(v_tree, num_stages: int):
   """Maps a parity-swizzled V storage `(2, num_stages, ...)` PyTree into circular `R=2` `(2, num_stages, ...)`."""
+
   def _conv(x):
     if not hasattr(x, "shape") or x.ndim < 2:
       return x

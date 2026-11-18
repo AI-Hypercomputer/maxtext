@@ -64,13 +64,24 @@ class PipelineBase(nnx.Module):
     # The mesh the stage layers are built with and run under (see pipeline_utils.pipeline_stage_mesh).
     self.stage_mesh = pipeline_utils.pipeline_stage_mesh(self.mesh, self.config.shard_mode)
 
-    self.stages_in_logical = ("activation_stage", self.batch_axis_name, self.seq_len_axis_name, "activation_embed")
+    self.stages_in_logical = (
+        "activation_stage",
+        self.batch_axis_name,
+        self.seq_len_axis_name,
+        "activation_embed",
+    )
     self.stages_in_spec = logical_to_mesh_axes(self.stages_in_logical, self.mesh, rules=get_logical_axis_rules())
     self.stages_in_sharding = (
         NamedSharding(self.mesh, self.stages_in_spec) if self.config.shard_mode == ShardMode.EXPLICIT else None
     )
 
-    self.state_io_logical = ("activation_stage", None, self.batch_axis_name, self.seq_len_axis_name, "activation_embed")
+    self.state_io_logical = (
+        "activation_stage",
+        None,
+        self.batch_axis_name,
+        self.seq_len_axis_name,
+        "activation_embed",
+    )
     self.state_io_spec = logical_to_mesh_axes(self.state_io_logical, self.mesh, rules=get_logical_axis_rules())
     self.state_io_sharding = (
         NamedSharding(self.mesh, self.state_io_spec) if self.config.shard_mode == ShardMode.EXPLICIT else None
@@ -80,7 +91,12 @@ class PipelineBase(nnx.Module):
     self.input_sharding = (
         create_sharding(
             self.mesh,
-            ("activation_stage", self.batch_axis_name, self.seq_len_axis_name, "activation_embed"),
+            (
+                "activation_stage",
+                self.batch_axis_name,
+                self.seq_len_axis_name,
+                "activation_embed",
+            ),
             rules=get_logical_axis_rules(),
         )
         if self.config.shard_mode == ShardMode.EXPLICIT
@@ -91,7 +107,11 @@ class PipelineBase(nnx.Module):
     self.output_sharding = (
         create_sharding(
             self.mesh,
-            ("activation_embed_and_logits_batch", self.seq_len_axis_name, "activation_embed"),
+            (
+                "activation_embed_and_logits_batch",
+                self.seq_len_axis_name,
+                "activation_embed",
+            ),
             rules=get_logical_axis_rules(),
         )
         if self.config.shard_mode == ShardMode.EXPLICIT
@@ -167,7 +187,11 @@ class PipelineBase(nnx.Module):
     # For early loop iterations we grab a new input for stage 0 from the state_io. Once each microbatch has left
     # state_io we instead grab from the last stage's output (possibly buffered when num_microbatches > num_stages, e.g.
     # from circ_storage).
-    first_stage_in = jnp.where(loop_iteration < self.config.num_pipeline_microbatches, state_io_slice, circular_stage_in)
+    first_stage_in = jnp.where(
+        loop_iteration < self.config.num_pipeline_microbatches,
+        state_io_slice,
+        circular_stage_in,
+    )
     first_stage_in = self._maybe_shard_with_logical(first_stage_in, self.stages_in_logical)
 
     # Note that first_stage_in may correspond to bubble computation during the last few iterations.
@@ -262,7 +286,9 @@ class PipelineBase(nnx.Module):
     #   as the pipeline runs/finishes
     # state_io has shape [num_stages, microbatches/stages, micro_size, sequence, embed]
     state_io = jnp.reshape(
-        inputs, (self.num_stages, self.microbatches_per_stage) + inputs.shape[1:], out_sharding=self.state_io_sharding
+        inputs,
+        (self.num_stages, self.microbatches_per_stage) + inputs.shape[1:],
+        out_sharding=self.state_io_sharding,
     )
 
     # We shard the pipeline_microbatch_size axis by data/fsdp, not num_microbatches since those are looped over.
@@ -280,7 +306,11 @@ class PipelineBase(nnx.Module):
     # circ_storage_mover is used to push the microbatches from the pipeline into circ_storage with one buffer iteration
     # of delay circ_storage_mover shape is same as shift: [num_stages, micro_size, sequence, embed]
     if self.use_circ_storage:
-      circ_storage = jnp.zeros((self.num_stages,) + inputs.shape, dtype=inputs.dtype, out_sharding=self.state_io_sharding)
+      circ_storage = jnp.zeros(
+          (self.num_stages,) + inputs.shape,
+          dtype=inputs.dtype,
+          out_sharding=self.state_io_sharding,
+      )
       circ_storage_mover = shift
     else:
       circ_storage = None
@@ -295,7 +325,13 @@ class PipelineBase(nnx.Module):
         "prev_outputs": prev_outputs,
     }
 
-  def shard_dim_by_stages(self, x, dim: int, physical_partition_spec: P | None, is_stage_weight: bool = False):
+  def shard_dim_by_stages(
+      self,
+      x,
+      dim: int,
+      physical_partition_spec: P | None,
+      is_stage_weight: bool = False,
+  ):
     """Shards x using the provided partition_spec, but adds the "stage" mesh axis to the existing sharding at
     the specified dimension."""
     explicit = self.config.shard_mode == ShardMode.EXPLICIT
@@ -327,7 +363,10 @@ class PipelineBase(nnx.Module):
     if self.config.shard_mode != ShardMode.EXPLICIT:
       return mutables
     stage_dim = 1 if self.config.num_pipeline_repeats > 1 else 0
-    return jax.tree.map(lambda x: self.shard_dim_by_stages(x, stage_dim, physical_partition_spec=None), mutables)
+    return jax.tree.map(
+        lambda x: self.shard_dim_by_stages(x, stage_dim, physical_partition_spec=None),
+        mutables,
+    )
 
   def restore_mutables_sharding(self, mutables, like):
     """Undoes shard_mutables_by_stage: lays `mutables` out like `like`, the mutables the pipeline was called with.
@@ -337,10 +376,19 @@ class PipelineBase(nnx.Module):
     """
     if self.config.shard_mode != ShardMode.EXPLICIT:
       return mutables
-    return jax.tree.map(lambda x, ref: jax.sharding.reshard(x, jax.typeof(ref).sharding.spec), mutables, like)
+    return jax.tree.map(
+        lambda x, ref: jax.sharding.reshard(x, jax.typeof(ref).sharding.spec),
+        mutables,
+        like,
+    )
 
   def vmap_parallel_gather(
-      self, weights, physical_partition_spec, repeat_ids, repeat_dim_in_weights, stages_dim_in_weights
+      self,
+      weights,
+      physical_partition_spec,
+      repeat_ids,
+      repeat_dim_in_weights,
+      stages_dim_in_weights,
   ):
     """Use vmap to implement a sharded parallel gather.
     Parallel gather means each stage has its own weights, and gets one slice from it.
@@ -357,18 +405,29 @@ class PipelineBase(nnx.Module):
     """
 
     def _gather_one(x, repeat_id):
-      return jnp.squeeze(jax.lax.dynamic_slice_in_dim(x, repeat_id, 1, repeat_dim_in_weights), repeat_dim_in_weights)
+      return jnp.squeeze(
+          jax.lax.dynamic_slice_in_dim(x, repeat_id, 1, repeat_dim_in_weights),
+          repeat_dim_in_weights,
+      )
 
     gathered_weights_stage_dim = 0
     repeat_ids = self.shard_dim_by_stages(repeat_ids, 0, physical_partition_spec=None)
     weights = self.shard_dim_by_stages(
-        weights, stages_dim_in_weights, physical_partition_spec=physical_partition_spec, is_stage_weight=False
+        weights,
+        stages_dim_in_weights,
+        physical_partition_spec=physical_partition_spec,
+        is_stage_weight=False,
     )
-    stage_weights = jax.vmap(_gather_one, in_axes=(stages_dim_in_weights, 0), out_axes=gathered_weights_stage_dim)(
-        weights, repeat_ids
-    )
+    stage_weights = jax.vmap(
+        _gather_one,
+        in_axes=(stages_dim_in_weights, 0),
+        out_axes=gathered_weights_stage_dim,
+    )(weights, repeat_ids)
     return self.shard_dim_by_stages(
-        stage_weights, gathered_weights_stage_dim, physical_partition_spec=physical_partition_spec, is_stage_weight=True
+        stage_weights,
+        gathered_weights_stage_dim,
+        physical_partition_spec=physical_partition_spec,
+        is_stage_weight=True,
     )
 
   def vmap_gather(self, xs, ids, ids_dim):
@@ -428,14 +487,24 @@ class PipelineBase(nnx.Module):
     loop_iteration = loop_state["loop_iteration"]
     old_prev_outputs = loop_state["prev_outputs"]
 
-    @jax.shard_map(mesh=self.mesh, in_specs=self.stages_in_spec, out_specs=self.stages_in_spec, check_vma=True)
+    @jax.shard_map(
+        mesh=self.mesh,
+        in_specs=self.stages_in_spec,
+        out_specs=self.stages_in_spec,
+        check_vma=True,
+    )
     def _rotate_right(arr):
       # we use +1 for right shifting
       stage_size = jax.lax.axis_size("stage")
       perm = [(i, (i + 1) % stage_size) for i in range(stage_size)]
       return jax.lax.ppermute(arr, axis_name="stage", perm=perm)
 
-    @jax.shard_map(mesh=self.mesh, in_specs=self.stages_in_spec, out_specs=self.stages_in_spec, check_vma=True)
+    @jax.shard_map(
+        mesh=self.mesh,
+        in_specs=self.stages_in_spec,
+        out_specs=self.stages_in_spec,
+        check_vma=True,
+    )
     def _shift_right(arr):
       stage_idx = jax.lax.axis_index("stage")
       stage_size = jax.lax.axis_size("stage")
@@ -496,7 +565,12 @@ class PipelineBase(nnx.Module):
 
     @jax.shard_map(
         mesh=self.mesh,
-        in_specs=(self.state_io_spec, self.stages_in_spec, self.stages_in_spec, P()),
+        in_specs=(
+            self.state_io_spec,
+            self.stages_in_spec,
+            self.stages_in_spec,
+            P(),
+        ),
         out_specs=self.state_io_spec,
     )
     def _update_state_io(state_in, stream_slice, output, stream_buf_idx):
@@ -605,9 +679,23 @@ class PipelineBase(nnx.Module):
   def get_main_vmap_func_for_iterations(self):
     """Returns vmapped function that runs one pipeline iteration across stages."""
 
-    def func_to_vmap(graph, state, stages_inputs, stages_segment_ids, stages_positions, deterministic, model_mode):
+    def func_to_vmap(
+        graph,
+        state,
+        stages_inputs,
+        stages_segment_ids,
+        stages_positions,
+        deterministic,
+        model_mode,
+    ):
       module = nnx.merge(graph, state)
-      out = module(stages_inputs, stages_segment_ids, stages_positions, deterministic, model_mode)
+      out = module(
+          stages_inputs,
+          stages_segment_ids,
+          stages_positions,
+          deterministic,
+          model_mode,
+      )
       return out, nnx.state(module)
 
     # Use jax.vmap instead of nnx.vmap to avoid nnx.State threading overhead
@@ -624,7 +712,15 @@ class PipelineBase(nnx.Module):
     every other axis Explicit.
     """
 
-    def vmap_func(graph, state, stages_inputs, stages_segment_ids, stages_positions, deterministic, model_mode):
+    def vmap_func(
+        graph,
+        state,
+        stages_inputs,
+        stages_segment_ids,
+        stages_positions,
+        deterministic,
+        model_mode,
+    ):
       vmapped = jax.vmap(
           functools.partial(func_to_vmap, deterministic=deterministic, model_mode=model_mode),
           in_axes=(None, 0, 0, 0, 0),
@@ -665,7 +761,9 @@ class PipelineBase(nnx.Module):
     """
     if self.config.num_pipeline_repeats > 1:
       return self.get_current_repeat_from_stages(
-          pipeline_weights, loop_iteration, physical_partition_spec=physical_partition_spec
+          pipeline_weights,
+          loop_iteration,
+          physical_partition_spec=physical_partition_spec,
       )
     # Stamp weights at the current trace level so that nnx.merge inside
     # func_to_vmap does not hit a trace-level mismatch when running under
@@ -784,7 +882,9 @@ class NNXPipeline(PipelineBase):
   def get_current_stage_weights(self, pipeline_weights, loop_iteration, physical_partition_spec=None):
     if self.config.num_pipeline_repeats > 1:
       return self.get_current_repeat_from_stages(
-          pipeline_weights, loop_iteration, physical_partition_spec=physical_partition_spec
+          pipeline_weights,
+          loop_iteration,
+          physical_partition_spec=physical_partition_spec,
       )
     return self._stamp_at_current_trace(pipeline_weights)
 
@@ -796,7 +896,11 @@ class NNXPipeline(PipelineBase):
       if w is None:
         return None
       return self.vmap_parallel_gather(
-          w, repeat_ids=repeat_ids, repeat_dim_in_weights=0, stages_dim_in_weights=1, physical_partition_spec=spec
+          w,
+          repeat_ids=repeat_ids,
+          repeat_dim_in_weights=0,
+          stages_dim_in_weights=1,
+          physical_partition_spec=spec,
       )
 
     if physical_partition_spec is None:
@@ -860,7 +964,9 @@ class NNXPipeline(PipelineBase):
     vmap_func = self.get_main_vmap_func_for_iterations()
 
     stage_weights_state = self.get_current_stage_weights(
-        pipeline_weights_state, loop_iteration, physical_partition_spec=physical_partition_spec
+        pipeline_weights_state,
+        loop_iteration,
+        physical_partition_spec=physical_partition_spec,
     )
 
     # Strip nnx.Variable wrappers to raw arrays before nnx.vmap.
@@ -906,9 +1012,17 @@ class NNXPipeline(PipelineBase):
       # loop-invariant and are dropped by the caller; metrics (nnx.Intermediate, e.g. MoE moe_has_overflow) are sown
       # fresh in every iteration, are absent from the input state and are stacked by the scan instead.
       _, _, updated_metrics, updated_mutables = nnx.split(
-          updated_stage_weights_state, pipeline_utils.is_static_param, nnx.Intermediate, ...
+          updated_stage_weights_state,
+          pipeline_utils.is_static_param,
+          nnx.Intermediate,
+          ...,
       )
-      _, _, _, full_mutables = nnx.split(pipeline_weights_state, pipeline_utils.is_static_param, nnx.Intermediate, ...)
+      _, _, _, full_mutables = nnx.split(
+          pipeline_weights_state,
+          pipeline_utils.is_static_param,
+          nnx.Intermediate,
+          ...,
+      )
       new_mutables = jax.tree.map(_scatter_update, full_mutables, updated_mutables)
       pipeline_weights_state = nnx.State.merge(updated_metrics, new_mutables)
     else:
@@ -942,11 +1056,19 @@ class NNXPipeline(PipelineBase):
     ag_sharding = jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(None, None))
     if positions is not None:
       positions = self._maybe_shard_with_name(positions, ag_sharding).reshape(
-          (self.config.num_pipeline_microbatches, self.pipeline_microbatch_size, self.config.max_target_length)
+          (
+              self.config.num_pipeline_microbatches,
+              self.pipeline_microbatch_size,
+              self.config.max_target_length,
+          )
       )
     if segment_ids is not None:
       segment_ids = self._maybe_shard_with_name(segment_ids, ag_sharding).reshape(
-          (self.config.num_pipeline_microbatches, self.pipeline_microbatch_size, self.config.max_target_length)
+          (
+              self.config.num_pipeline_microbatches,
+              self.pipeline_microbatch_size,
+              self.config.max_target_length,
+          )
       )
 
     loop_state = self.init_states(inputs)
@@ -955,7 +1077,11 @@ class NNXPipeline(PipelineBase):
     # and return a zeros placeholder with the output shape.
     if is_linen_initializing():
       return jnp.zeros(
-          (self.config.micro_batch_size_to_train_on, self.config.max_target_length, self.config.emb_dim),
+          (
+              self.config.micro_batch_size_to_train_on,
+              self.config.max_target_length,
+              self.config.emb_dim,
+          ),
           dtype=inputs.dtype,
       )
 
@@ -1042,7 +1168,9 @@ class NNXPipeline(PipelineBase):
 
     if self.config.set_remat_policy_on_pipeline_iterations:
       scan_body = jax.checkpoint(
-          scan_body, policy=self.get_pipeline_remat_policy(), prevent_cse=not self.config.scan_pipeline_iterations
+          scan_body,
+          policy=self.get_pipeline_remat_policy(),
+          prevent_cse=not self.config.scan_pipeline_iterations,
       )
 
     if self.config.scan_pipeline_iterations:
@@ -1074,7 +1202,11 @@ class NNXPipeline(PipelineBase):
           squeeze_repeats=self.config.num_pipeline_repeats == 1,
       )
       stacked_metrics = pipeline_utils.unflatten_nnx_state(
-          per_layer_arrays, metric_treedef, metric_is_var, metric_var_types, metric_meta
+          per_layer_arrays,
+          metric_treedef,
+          metric_is_var,
+          metric_var_types,
+          metric_meta,
       )
 
     final_layer_mutables = self.restore_mutables_sharding(final_layer_mutables, input_mutables)
@@ -1084,7 +1216,11 @@ class NNXPipeline(PipelineBase):
     final_output = self.permute_output_micro_per_stage_dim(loop_state["state_io"])
     return jnp.reshape(
         final_output,
-        (self.config.micro_batch_size_to_train_on, self.config.max_target_length, self.config.emb_dim),
+        (
+            self.config.micro_batch_size_to_train_on,
+            self.config.max_target_length,
+            self.config.emb_dim,
+        ),
         out_sharding=self.output_sharding,
     )
 
@@ -1106,9 +1242,23 @@ class NNXCircularPipeline(PipelineBase):
     else a set of layers if body_instance is a set of layers.
     """
 
-    def func_to_vmap(graph, state, stages_inputs, stages_segment_ids, stages_positions, deterministic, model_mode):
+    def func_to_vmap(
+        graph,
+        state,
+        stages_inputs,
+        stages_segment_ids,
+        stages_positions,
+        deterministic,
+        model_mode,
+    ):
       module = nnx.merge(graph, state)
-      out = module(stages_inputs, stages_segment_ids, stages_positions, deterministic, model_mode)
+      out = module(
+          stages_inputs,
+          stages_segment_ids,
+          stages_positions,
+          deterministic,
+          model_mode,
+      )
       _, _, updated_metrics, updated_mutables = nnx.split(module, pipeline_utils.is_static_param, nnx.Intermediate, ...)
       return out, (updated_metrics, updated_mutables)
 
@@ -1138,11 +1288,15 @@ class NNXCircularPipeline(PipelineBase):
       if w_leaf is None:
         return None
       return jnp.squeeze(
-          jax.lax.dynamic_slice_in_dim(w_leaf, rep_id, 1, axis=repeat_dim_in_weights), axis=repeat_dim_in_weights
+          jax.lax.dynamic_slice_in_dim(w_leaf, rep_id, 1, axis=repeat_dim_in_weights),
+          axis=repeat_dim_in_weights,
       )
 
     vmap_gather = jax.vmap(_gather_repeat_leaf, in_axes=(stages_dim_in_weights, 0), out_axes=0)
-    return jax.tree.map(lambda w: vmap_gather(w, repeat_ids) if w is not None else None, weights_state)
+    return jax.tree.map(
+        lambda w: vmap_gather(w, repeat_ids) if w is not None else None,
+        weights_state,
+    )
 
   def from_all_variables_to_repeat_weights(self, weights_state, loop_iteration):
     """Gathers weights corresponding to the repeat IDs for current iteration."""
@@ -1152,7 +1306,10 @@ class NNXCircularPipeline(PipelineBase):
     _, repeat_ids = self.get_microbatch_and_repeat_ids(loop_iteration)
 
     return self.gather_weights_across_stages_vmap(
-        weights_state, repeat_ids=repeat_ids, repeat_dim_in_weights=0, stages_dim_in_weights=1
+        weights_state,
+        repeat_ids=repeat_ids,
+        repeat_dim_in_weights=0,
+        stages_dim_in_weights=1,
     )
 
   def from_repeat_weights_to_bsw(
@@ -1305,7 +1462,8 @@ class NNXCircularPipeline(PipelineBase):
     # first iteration at which the last stage is in repeat r) yields exactly r for all stages; `loop_iteration + 1`
     # would hand stages >= 2 repeat r - 1, so two layers would share weights.
     next_repeat_weights = self.from_all_variables_to_repeat_weights(
-        weights_state, loop_iteration + self.iterations_to_complete_first_microbatch_one_repeat()
+        weights_state,
+        loop_iteration + self.iterations_to_complete_first_microbatch_one_repeat(),
     )
     return self.from_repeat_weights_to_bsw(next_repeat_weights, physical_partition_spec)
 
@@ -1445,10 +1603,16 @@ class NNXCircularPipeline(PipelineBase):
     _, repeat_ids = self.get_microbatch_and_repeat_ids(loop_iteration)
     if self.config.num_pipeline_repeats > 1:
       stage_metrics = self.gather_weights_across_stages_vmap(
-          layers_metrics, repeat_ids=repeat_ids, repeat_dim_in_weights=0, stages_dim_in_weights=1
+          layers_metrics,
+          repeat_ids=repeat_ids,
+          repeat_dim_in_weights=0,
+          stages_dim_in_weights=1,
       )
       stage_mutables = self.gather_weights_across_stages_vmap(
-          current_layer_mutables, repeat_ids=repeat_ids, repeat_dim_in_weights=0, stages_dim_in_weights=1
+          current_layer_mutables,
+          repeat_ids=repeat_ids,
+          repeat_dim_in_weights=0,
+          stages_dim_in_weights=1,
       )
     else:
       stage_metrics = self._stamp_at_current_trace(layers_metrics)
@@ -1518,18 +1682,30 @@ class NNXCircularPipeline(PipelineBase):
     ag_sharding = jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(None, None))
     if positions is not None:
       positions = self._maybe_shard_with_name(positions, ag_sharding).reshape(
-          (self.config.num_pipeline_microbatches, self.pipeline_microbatch_size, self.config.max_target_length)
+          (
+              self.config.num_pipeline_microbatches,
+              self.pipeline_microbatch_size,
+              self.config.max_target_length,
+          )
       )
     if segment_ids is not None:
       segment_ids = self._maybe_shard_with_name(segment_ids, ag_sharding).reshape(
-          (self.config.num_pipeline_microbatches, self.pipeline_microbatch_size, self.config.max_target_length)
+          (
+              self.config.num_pipeline_microbatches,
+              self.pipeline_microbatch_size,
+              self.config.max_target_length,
+          )
       )
 
     loop_state = self.init_states(inputs)
 
     if is_linen_initializing():
       return jnp.zeros(
-          (self.config.micro_batch_size_to_train_on, self.config.max_target_length, self.config.emb_dim),
+          (
+              self.config.micro_batch_size_to_train_on,
+              self.config.max_target_length,
+              self.config.emb_dim,
+          ),
           dtype=inputs.dtype,
       )
 
@@ -1600,15 +1776,23 @@ class NNXCircularPipeline(PipelineBase):
     param_keys = [f"p{i}" for i in range(len(param_arrays))]
 
     # Mutables -> 'carry_state' collection (carried through scan iterations)
-    mutables_arrays, mutables_treedef, mutables_is_var, mutables_var_types, mutables_meta = (
-        pipeline_utils.flatten_nnx_state(layers_mutables)
-    )
+    (
+        mutables_arrays,
+        mutables_treedef,
+        mutables_is_var,
+        mutables_var_types,
+        mutables_meta,
+    ) = pipeline_utils.flatten_nnx_state(layers_mutables)
     mutables_keys = [f"m{i}" for i in range(len(mutables_arrays))]
 
     # Metrics -> 'metrics_template' collection (broadcast -- template for output structure)
-    metrics_arrays, metrics_treedef, metrics_is_var, metrics_var_types, metrics_meta = pipeline_utils.flatten_nnx_state(
-        layers_metrics
-    )
+    (
+        metrics_arrays,
+        metrics_treedef,
+        metrics_is_var,
+        metrics_var_types,
+        metrics_meta,
+    ) = pipeline_utils.flatten_nnx_state(layers_metrics)
     metrics_keys = [f"k{i}" for i in range(len(metrics_arrays))]
 
     # Structure of the Intermediates sown by ONE pipeline iteration (all stages, vmapped), recorded while
@@ -1682,7 +1866,11 @@ class NNXCircularPipeline(PipelineBase):
       # Read params from scope (broadcast -- isolated by _partial_pack)
       local_param_arrays = [scope.get_variable("params", key) for key in param_keys]
       local_layers_params = pipeline_utils.unflatten_nnx_state(
-          local_param_arrays, param_treedef, param_is_var, param_var_types, param_meta
+          local_param_arrays,
+          param_treedef,
+          param_is_var,
+          param_var_types,
+          param_meta,
       )
 
       # Read broadcast inputs from scope
@@ -1692,20 +1880,49 @@ class NNXCircularPipeline(PipelineBase):
       # Read metrics template from scope (needed for gather_weights_across_stages_vmap)
       local_metrics_arrays = [scope.get_variable("metrics_template", key) for key in metrics_keys]
       local_layers_metrics = pipeline_utils.unflatten_nnx_state(
-          local_metrics_arrays, metrics_treedef, metrics_is_var, metrics_var_types, metrics_meta
+          local_metrics_arrays,
+          metrics_treedef,
+          metrics_is_var,
+          metrics_var_types,
+          metrics_meta,
       )
 
       # Read mutables from scope (carried across repeats by lift.scan)
       cur_mutables_arrays = [scope.get_variable("carry_state", key) for key in mutables_keys]
       current_layer_mutables = pipeline_utils.unflatten_nnx_state(
-          cur_mutables_arrays, mutables_treedef, mutables_is_var, mutables_var_types, mutables_meta
+          cur_mutables_arrays,
+          mutables_treedef,
+          mutables_is_var,
+          mutables_var_types,
+          mutables_meta,
       )
 
       @jax.custom_vjp
-      def _run_iter_local(loop_state_arg, bsw_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg):
-        return _run_iter_local_fwd(loop_state_arg, bsw_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg)[0]
+      def _run_iter_local(
+          loop_state_arg,
+          bsw_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
+      ):
+        return _run_iter_local_fwd(
+            loop_state_arg,
+            bsw_arg,
+            mutables_arg,
+            metrics_arg,
+            positions_arg,
+            segment_ids_arg,
+        )[0]
 
-      def _run_iter_local_fwd(loop_state_arg, bsw_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg):
+      def _run_iter_local_fwd(
+          loop_state_arg,
+          bsw_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
+      ):
         def _run(loop_state, bsw):
           return ctx.run_one_iteration(
               loop_state,
@@ -1736,10 +1953,31 @@ class NNXCircularPipeline(PipelineBase):
       # fast path (no per-iteration select that materializes a copy of the weights) and the weight cotangent is
       # accumulated into one buffer instead of two select-masked ones.
       @jax.custom_vjp
-      def _run_iter_single(loop_state_arg, w_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg):
-        return _run_iter_single_fwd(loop_state_arg, w_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg)[0]
+      def _run_iter_single(
+          loop_state_arg,
+          w_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
+      ):
+        return _run_iter_single_fwd(
+            loop_state_arg,
+            w_arg,
+            mutables_arg,
+            metrics_arg,
+            positions_arg,
+            segment_ids_arg,
+        )[0]
 
-      def _run_iter_single_fwd(loop_state_arg, w_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg):
+      def _run_iter_single_fwd(
+          loop_state_arg,
+          w_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
+      ):
         def _run(loop_state, w):
           return ctx.run_one_iteration(
               loop_state,
@@ -1773,12 +2011,31 @@ class NNXCircularPipeline(PipelineBase):
       # All args are explicit (no closure captures of JAX arrays).
 
       @jax.custom_vjp
-      def _run_microbatches(loop_state_arg, bsw_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg):
-        return _run_microbatches_fwd(loop_state_arg, bsw_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg)[
-            0
-        ]
+      def _run_microbatches(
+          loop_state_arg,
+          bsw_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
+      ):
+        return _run_microbatches_fwd(
+            loop_state_arg,
+            bsw_arg,
+            mutables_arg,
+            metrics_arg,
+            positions_arg,
+            segment_ids_arg,
+        )[0]
 
-      def _run_microbatches_fwd(loop_state_arg, bsw_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg):
+      def _run_microbatches_fwd(
+          loop_state_arg,
+          bsw_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
+      ):
         # vjp over the scan to get scan_vjp_fn
         def scan_fn(scan_loop_state, scan_bsw):
           # inner_body MUST use scan_bsw (positional arg), NOT bsw_arg (closure).
@@ -1790,10 +2047,18 @@ class NNXCircularPipeline(PipelineBase):
             inner_microbatch_iteration = loop_state["loop_iteration"]
             advanced_mutables = pipeline_utils.advance_rng_state(mutables, inner_microbatch_iteration)
             new_loop_state, new_layer_state = _run_iter_local(
-                loop_state, scan_bsw, advanced_mutables, metrics_arg, positions_arg, segment_ids_arg
+                loop_state,
+                scan_bsw,
+                advanced_mutables,
+                metrics_arg,
+                positions_arg,
+                segment_ids_arg,
             )
             _, _, new_metrics, new_mutables = nnx.split(
-                new_layer_state, pipeline_utils.is_static_param, nnx.Intermediate, ...
+                new_layer_state,
+                pipeline_utils.is_static_param,
+                nnx.Intermediate,
+                ...,
             )
             return (new_loop_state, new_mutables), _record_sown(new_metrics)
 
@@ -1829,9 +2094,15 @@ class NNXCircularPipeline(PipelineBase):
           num_mixed = num_mixed_iterations if use_phase_split else num_microbatches
           num_single = num_microbatches - num_mixed
           if use_shifted_bsw:
-            phases = ((single_slot_body, num_single), (inner_body, num_mixed))
+            phases = (
+                (single_slot_body, num_single),
+                (inner_body, num_mixed),
+            )
           else:
-            phases = ((inner_body, num_mixed), (single_slot_body, num_single))
+            phases = (
+                (inner_body, num_mixed),
+                (single_slot_body, num_single),
+            )
           if scan_pipeline_iterations_enabled:
             carry = (scan_loop_state, mutables_arg)
             phase_metrics = []
@@ -1871,14 +2142,20 @@ class NNXCircularPipeline(PipelineBase):
         )
         (final_loop_state, final_mutables), metrics = scan_output
 
-        return ((final_loop_state, final_mutables, bsw_arg), metrics), scan_vjp_fn
+        return (
+            (final_loop_state, final_mutables, bsw_arg),
+            metrics,
+        ), scan_vjp_fn
 
       def _run_microbatches_bwd(scan_vjp_fn, output_grads):
-        (output_grad_loop_state_mutables_bubblesw, output_grad_metrics) = output_grads
+        output_grad_loop_state_mutables_bubblesw, output_grad_metrics = output_grads
         output_grad_loop_state, output_grad_mutables, output_grad_bsw = output_grad_loop_state_mutables_bubblesw
         # Backprop through the microbatch scan.
         input_grad_loop_state, input_grad_bsw = scan_vjp_fn(
-            ((output_grad_loop_state, output_grad_mutables), output_grad_metrics)
+            (
+                (output_grad_loop_state, output_grad_mutables),
+                output_grad_metrics,
+            )
         )
         # Accumulate the scan-computed BSW gradient onto the direct output gradient
         # (the "d + g" gradient-accumulation pattern: input_grad + output_grad).
@@ -1898,14 +2175,32 @@ class NNXCircularPipeline(PipelineBase):
 
       @jax.custom_vjp
       def _execute_stage(
-          loop_state_arg, w_curr_arg, params_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg
+          loop_state_arg,
+          w_curr_arg,
+          params_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
       ):
         return _execute_stage_fwd(
-            loop_state_arg, w_curr_arg, params_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg
+            loop_state_arg,
+            w_curr_arg,
+            params_arg,
+            mutables_arg,
+            metrics_arg,
+            positions_arg,
+            segment_ids_arg,
         )[0]
 
       def _execute_stage_fwd(
-          loop_state_arg, w_curr_arg, params_arg, mutables_arg, metrics_arg, positions_arg, segment_ids_arg
+          loop_state_arg,
+          w_curr_arg,
+          params_arg,
+          mutables_arg,
+          metrics_arg,
+          positions_arg,
+          segment_ids_arg,
       ):
         # vjp over the FULL stage: weight_prefetching + microbatch scan.
         # Auto-diff handles weight_prefetching backward (reduce-scatter)
@@ -1939,7 +2234,11 @@ class NNXCircularPipeline(PipelineBase):
                   iteration - num_microbatches,
               )
             else:
-              w_curr = _bind_carried_w_curr(w_curr, params, jnp.maximum(iteration - num_microbatches, 0))
+              w_curr = _bind_carried_w_curr(
+                  w_curr,
+                  params,
+                  jnp.maximum(iteration - num_microbatches, 0),
+              )
           bsw = (w_curr, w_next)
           (final_loop_state, final_mutables, _), metrics = _run_microbatches(
               loop_state,
@@ -1959,13 +2258,21 @@ class NNXCircularPipeline(PipelineBase):
       def _execute_stage_bwd(stage_vjp_fn, output_grads):
         # output_grads = (output_grad_stage, output_grad_metrics) where
         # output_grad_stage = (output_grad_loop_state, output_grad_w_next, output_grad_mutables).
-        (output_grad_stage, output_grad_metrics) = output_grads
+        output_grad_stage, output_grad_metrics = output_grads
 
         input_grad_loop_state, input_grad_w_curr, input_grad_params = stage_vjp_fn(
             (output_grad_stage, output_grad_metrics)
         )
 
-        return input_grad_loop_state, input_grad_w_curr, input_grad_params, None, None, None, None
+        return (
+            input_grad_loop_state,
+            input_grad_w_curr,
+            input_grad_params,
+            None,
+            None,
+            None,
+            None,
+        )
 
       _execute_stage.defvjp(_execute_stage_fwd, _execute_stage_bwd)
 
@@ -2037,14 +2344,29 @@ class NNXCircularPipeline(PipelineBase):
 
       @jax.custom_vjp
       def _run_iter_bubble(
-          loop_state_bubble, bsw_bubble, mutables_bubble, metrics_bubble, positions_bubble, segment_ids_bubble
+          loop_state_bubble,
+          bsw_bubble,
+          mutables_bubble,
+          metrics_bubble,
+          positions_bubble,
+          segment_ids_bubble,
       ):
         return _run_iter_bubble_fwd(
-            loop_state_bubble, bsw_bubble, mutables_bubble, metrics_bubble, positions_bubble, segment_ids_bubble
+            loop_state_bubble,
+            bsw_bubble,
+            mutables_bubble,
+            metrics_bubble,
+            positions_bubble,
+            segment_ids_bubble,
         )[0]
 
       def _run_iter_bubble_fwd(
-          loop_state_bubble, bsw_bubble, mutables_bubble, metrics_bubble, positions_bubble, segment_ids_bubble
+          loop_state_bubble,
+          bsw_bubble,
+          mutables_bubble,
+          metrics_bubble,
+          positions_bubble,
+          segment_ids_bubble,
       ):
         def _run(loop_state, bsw):
           return ctx.run_one_iteration(
@@ -2210,7 +2532,9 @@ class NNXCircularPipeline(PipelineBase):
       else:
         # The final carry is stop_gradient'ed: bind it so the drain's weight gradient reaches the params.
         final_w_curr = _bind_carried_w_curr(
-            final_w_curr, layers_params, jnp.asarray(last_repeat_iteration, dtype=jnp.int32)
+            final_w_curr,
+            layers_params,
+            jnp.asarray(last_repeat_iteration, dtype=jnp.int32),
         )
       (loop_state, final_layer_mutables), bubble_metrics_raw = _run_bubble_phase(
           loop_state, final_layer_mutables, final_w_curr, bubble_iterations
@@ -2228,7 +2552,12 @@ class NNXCircularPipeline(PipelineBase):
     # Map (iteration, stage) back to the layer that produced it, dropping bubble compute, so each sown leaf ends up
     # [num_repeats, num_stages, ...] like the stacked layer weights (e.g. the MoEBiasVar gate bias).
     per_layer_arrays = pipeline_utils.reduce_sown_metrics_per_layer(
-        stacked_metrics_arrays, sown_treedef, num_repeats, num_microbatches, self.num_stages, self.forwarding_delay
+        stacked_metrics_arrays,
+        sown_treedef,
+        num_repeats,
+        num_microbatches,
+        self.num_stages,
+        self.forwarding_delay,
     )
     stacked_metrics = pipeline_utils.unflatten_nnx_state(
         per_layer_arrays, sown_treedef, sown_is_var, sown_var_types, sown_meta
@@ -2241,13 +2570,22 @@ class NNXCircularPipeline(PipelineBase):
     final_output = self.realign_output_microbatches(loop_state["state_io"])
     return jnp.reshape(
         final_output,
-        (self.config.micro_batch_size_to_train_on, self.config.max_target_length, self.config.emb_dim),
+        (
+            self.config.micro_batch_size_to_train_on,
+            self.config.max_target_length,
+            self.config.emb_dim,
+        ),
         out_sharding=self.output_sharding,
     )
 
 
 def create_nnx_pipeline(
-    config: Config, stage_factory: Any, mesh: Mesh, remat_policy: Any = None, *, rngs: nnx.Rngs
+    config: Config,
+    stage_factory: Any,
+    mesh: Mesh,
+    remat_policy: Any = None,
+    *,
+    rngs: nnx.Rngs,
 ) -> NNXPipeline | NNXCircularPipeline | Any:
   """Factory function to instantiate the NNX Pipeline module."""
   sched = getattr(config, "pipeline_schedule", "gpipe")
@@ -2256,10 +2594,24 @@ def create_nnx_pipeline(
     from maxtext.layers.v_pipeline import NNXVPipeline  # pylint: disable=import-outside-toplevel
 
     return NNXVPipeline(
-        config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs
+        config=config,
+        stage_factory=stage_factory,
+        mesh=mesh,
+        remat_policy=remat_policy,
+        rngs=rngs,
     )
   if config.pipeline_fsdp_ag_per_repeat:
     return NNXCircularPipeline(
-        config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs
+        config=config,
+        stage_factory=stage_factory,
+        mesh=mesh,
+        remat_policy=remat_policy,
+        rngs=rngs,
     )
-  return NNXPipeline(config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs)
+  return NNXPipeline(
+      config=config,
+      stage_factory=stage_factory,
+      mesh=mesh,
+      remat_policy=remat_policy,
+      rngs=rngs,
+  )
