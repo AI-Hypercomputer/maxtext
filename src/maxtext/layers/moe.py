@@ -36,6 +36,7 @@ from jax.sharding import PartitionSpec as P
 from maxtext.common import common_types as ctypes
 from maxtext.common.common_types import ShardMode
 from maxtext.kernels import megablox as mblx
+from maxtext.kernels.megablox import ops as mblx_ops
 from maxtext.kernels import sort_activations
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_sort
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_unsort
@@ -45,6 +46,11 @@ from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_sort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_unsort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import tc_buffer_row_weights
 from maxtext.layers import attentions, linears, nnx_wrappers, quantizations
+
+try:
+  from maxtext.layers import zbv_ops
+except ImportError:  # pragma: no cover - optional when zbv_ops is absent
+  zbv_ops = None  # type: ignore[assignment]
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers.initializers import NdInitializer, default_bias_init, nd_dense_init
 from maxtext.utils import max_logging
@@ -2739,6 +2745,195 @@ class RoutedMoE(nnx.Module):
         output = jnp.roll(output, row_start, axis=0)
       return jax.lax.convert_element_type(output, out_dtype)
 
+    def extract_vma(tensor):
+      # Extract underlying array from QArray to inspect sharding annotation string.
+      if isinstance(tensor, qpl.QArray):
+        tensor = tensor.qvalue
+      # Parses the varying mesh axes from JAX's type string for a tensor inside shard_map.
+      # jax.typeof(t) renders as e.g. 'f32[128,256]{V:(expert, fsdp)}'; this extracts
+      # ('expert', 'fsdp'). Returns () if the tensor has no varying axes.
+      type_str = str(jax.typeof(tensor))
+      if "{V:" in type_str:
+        start = type_str.index("{V:") + 3
+        end = type_str.index("}", start)
+        vma_content = type_str[start:end].strip("()")
+        return tuple(sorted(a.strip() for a in vma_content.split(",")))
+      return tuple()
+
+    def _zbv_vma_for_gmm(tensor):
+      if self.config.megablox and not self.config.use_tokamax_gmm and not self.config.moe_quantize_token_all_gather:
+        return extract_vma(tensor)
+      return tuple()
+
+    def _zbv_tokamax_gs(group_sizes, orig_m):
+      if self.config.attention in ("vllm_rpa", "vllm_batched_rpa"):
+        return group_sizes
+      return tokamax.RaggedDotGroupSizes(group_sizes, orig_m)
+
+    def _zbv_unquantized_gmm_fwd(
+        padded_lhs,
+        kernel_cast,
+        group_sizes,
+        orig_m,
+        padding_amount,
+        tiling,
+        weight_gather_axes,
+        lhs_vma_axes,
+        rhs_vma_axes,
+    ):
+      megablox_interpret = self.mesh.devices.flat[0].platform != "tpu"
+      is_tokamax_v1 = (
+          self.config.use_tokamax_gmm
+          and not self.config.quantization
+          and not self.config.use_gmm_v2
+          and self.config.hardware != "cpu"
+      )
+      use_custom_vjp_gmm = (self.config.use_tokamax_gmm or self.config.megablox) and self.config.hardware != "cpu"
+      if is_tokamax_v1:
+        return tokamax.ragged_dot(
+            lhs=padded_lhs,
+            rhs=kernel_cast,
+            group_sizes=_zbv_tokamax_gs(group_sizes, orig_m),
+            precision=jax.lax.Precision.DEFAULT,
+            preferred_element_type=self.dtype,
+            implementation="mosaic",
+            group_offset=None,
+        )
+      if use_custom_vjp_gmm:
+        return mblx.gmm(
+            lhs=padded_lhs,
+            rhs=kernel_cast,
+            group_sizes=group_sizes,
+            preferred_element_type=self.dtype,
+            tiling=tiling,
+            group_offset=0,
+            use_qwix_quantization=False,
+            use_tokamax_backend=self.config.use_tokamax_gmm,
+            weight_gather_axes=weight_gather_axes,
+            lhs_vma_axes=lhs_vma_axes,
+            rhs_vma_axes=rhs_vma_axes,
+            use_gmm_v2=self.config.use_gmm_v2,
+            use_gmm_v2_heuristic_tiling=self.config.use_gmm_v2_heuristic_tiling,
+            use_dlhs_transpose_rhs=self.config.moe_gmm_v2_dlhs_transpose_rhs,
+            interpret=megablox_interpret,
+        )
+      local_gs = jax.lax.dynamic_slice_in_dim(group_sizes, 0, kernel_cast.shape[0])
+      return jax_ragged_dot_gmm(
+          padded_lhs,
+          kernel_cast,
+          tiling,
+          local_gs,
+          None,
+          padding_amount,
+      )
+
+    def _zbv_unquantized_gmm_dlhs(
+        dy_padded,
+        kernel_cast,
+        group_sizes,
+        orig_m,
+        lhs_dtype,
+        tiling,
+        lhs_vma_axes,
+    ):
+      megablox_interpret = self.mesh.devices.flat[0].platform != "tpu"
+      is_tokamax_v1 = (
+          self.config.use_tokamax_gmm
+          and not self.config.quantization
+          and not self.config.use_gmm_v2
+          and self.config.hardware != "cpu"
+      )
+      use_custom_vjp_gmm = (self.config.use_tokamax_gmm or self.config.megablox) and self.config.hardware != "cpu"
+      if is_tokamax_v1:
+        return tokamax.ragged_dot_general(
+            lhs=dy_padded,
+            rhs=kernel_cast,
+            group_sizes=_zbv_tokamax_gs(group_sizes, orig_m),
+            ragged_dot_dimension_numbers=mblx_ops.DLHS_RAGGED_DOT_DIM_NUMS,
+            precision=jax.lax.Precision.DEFAULT,
+            preferred_element_type=lhs_dtype,
+            group_offset=None,
+            implementation="mosaic",
+        )
+      if use_custom_vjp_gmm:
+        return mblx_ops.gmm_dlhs(
+            dy_padded,
+            kernel_cast,
+            group_sizes,
+            lhs_dtype=lhs_dtype,
+            tiling=tiling,
+            group_offset=0,
+            interpret=megablox_interpret,
+            use_tokamax_backend=self.config.use_tokamax_gmm,
+            lhs_vma_axes=lhs_vma_axes,
+            use_gmm_v2=self.config.use_gmm_v2,
+            use_gmm_v2_heuristic_tiling=self.config.use_gmm_v2_heuristic_tiling,
+            use_dlhs_transpose_rhs=self.config.moe_gmm_v2_dlhs_transpose_rhs,
+        )
+      local_gs = jax.lax.dynamic_slice_in_dim(group_sizes, 0, kernel_cast.shape[0])
+      return jax.lax.ragged_dot_general(
+          lhs=dy_padded,
+          rhs=kernel_cast,
+          group_sizes=local_gs,
+          ragged_dot_dimension_numbers=mblx_ops.DLHS_RAGGED_DOT_DIM_NUMS,
+          preferred_element_type=lhs_dtype,
+      )
+
+    def _zbv_unquantized_gmm_drhs(
+        padded_lhs,
+        dy_padded,
+        group_sizes,
+        num_actual_groups,
+        orig_m,
+        rhs_dtype,
+        tiling,
+        weight_gather_axes,
+        rhs_vma_axes,
+    ):
+      megablox_interpret = self.mesh.devices.flat[0].platform != "tpu"
+      is_tokamax_v1 = (
+          self.config.use_tokamax_gmm
+          and not self.config.quantization
+          and not self.config.use_gmm_v2
+          and self.config.hardware != "cpu"
+      )
+      use_custom_vjp_gmm = (self.config.use_tokamax_gmm or self.config.megablox) and self.config.hardware != "cpu"
+      if is_tokamax_v1:
+        return tokamax.ragged_dot_general(
+            lhs=padded_lhs,
+            rhs=dy_padded,
+            group_sizes=_zbv_tokamax_gs(group_sizes, orig_m),
+            ragged_dot_dimension_numbers=mblx_ops.DRHS_RAGGED_DOT_DIM_NUMS,
+            precision=jax.lax.Precision.DEFAULT,
+            preferred_element_type=rhs_dtype,
+            group_offset=None,
+            implementation="mosaic",
+        )
+      if use_custom_vjp_gmm:
+        return mblx_ops.gmm_drhs(
+            padded_lhs,
+            dy_padded,
+            group_sizes,
+            num_actual_groups,
+            rhs_dtype=rhs_dtype,
+            tiling=tiling,
+            group_offset=0,
+            interpret=megablox_interpret,
+            use_tokamax_backend=self.config.use_tokamax_gmm,
+            weight_gather_axes=weight_gather_axes,
+            rhs_vma_axes=rhs_vma_axes,
+            use_gmm_v2=self.config.use_gmm_v2,
+            use_gmm_v2_heuristic_tiling=self.config.use_gmm_v2_heuristic_tiling,
+        )
+      local_gs = jax.lax.dynamic_slice_in_dim(group_sizes, 0, num_actual_groups)
+      return jax.lax.ragged_dot_general(
+          lhs=padded_lhs,
+          rhs=dy_padded,
+          group_sizes=local_gs,
+          ragged_dot_dimension_numbers=mblx_ops.DRHS_RAGGED_DOT_DIM_NUMS,
+          preferred_element_type=rhs_dtype,
+      )
+
     def gmm(
         inputs,
         kernel,
@@ -2755,20 +2950,6 @@ class RoutedMoE(nnx.Module):
         tc_unsort_cfg=None,
         bias=None,
     ):
-      def extract_vma(tensor):
-        # Extract underlying array from QArray to inspect sharding annotation string.
-        if isinstance(tensor, qpl.QArray):
-          tensor = tensor.qvalue
-        # Parses the varying mesh axes from JAX's type string for a tensor inside shard_map.
-        # jax.typeof(t) renders as e.g. 'f32[128,256]{V:(expert, fsdp)}'; this extracts
-        # ('expert', 'fsdp'). Returns () if the tensor has no varying axes.
-        type_str = str(jax.typeof(tensor))
-        if "{V:" in type_str:
-          start = type_str.index("{V:") + 3
-          end = type_str.index("}", start)
-          vma_content = type_str[start:end].strip("()")
-          return tuple(sorted(a.strip() for a in vma_content.split(",")))
-        return tuple()
 
       is_native_kernel = isinstance(kernel, qpl.QArray)
       if self.config.megablox and not self.config.use_tokamax_gmm and not self.config.moe_quantize_token_all_gather:
@@ -3638,12 +3819,147 @@ class RoutedMoE(nnx.Module):
         mask=None,
         gather_weights=True,
         return_weights=False,
+        zbv_ctx=None,
     ):
       """Run the two up-projections (gate + up) and apply the FFN activation."""
       wi_gather_axes, wi_tile_size = get_wi_gmm_params()
       if not gather_weights:
         wi_gather_axes = []
       use_te_bias = self.config.use_te_grouped_gemm and self.config.mlp_bias
+
+      if zbv_ctx is not None:
+        mode, group_sizes, match_slot_vma, match_vma_to, slot_wi, record_sink = zbv_ctx
+        orig_m = x.shape[0]
+        padded_x, pad_amt = max_utils.maybe_pad(x, fwd_tile("wi_tile_fwd_batch_seq"))
+        padded_x = padded_x.astype(self.dtype)
+        px_vma = extract_vma(padded_x) if self.config.check_vma else ()
+        lhs_vma_wi = _zbv_vma_for_gmm(padded_x)
+
+        def _unpad_wi(t):
+          return t[:orig_m] if pad_amt > 0 else t
+
+        if self.config.prefuse_moe_weights:
+          w_fused = jnp.concatenate([w0, w1], axis=-1).astype(self.dtype)
+          rhs_vma = _zbv_vma_for_gmm(w_fused)
+          if mode == "record":
+            out_pad = _zbv_unquantized_gmm_fwd(
+                padded_x, w_fused, group_sizes, orig_m, pad_amt, wi_tile_size, wi_gather_axes, lhs_vma_wi, rhs_vma
+            )
+            record_sink["wi"] = (
+                jax.ShapeDtypeStruct(padded_x.shape, padded_x.dtype),
+                jax.ShapeDtypeStruct(out_pad.shape, out_pad.dtype),
+            )
+          else:
+            s_lhs_wi, s_dy_wi, s_gs = slot_wi
+            w_fused_stop = jax.lax.stop_gradient(w_fused)
+
+            @jax.custom_vjp
+            def _b_wi_fused(px, wf, gs, sl_lhs, sl_dy, sl_gs):
+              del sl_lhs, sl_dy, sl_gs
+              return _zbv_unquantized_gmm_fwd(
+                  px, wf, gs, orig_m, pad_amt, wi_tile_size, wi_gather_axes, lhs_vma_wi, rhs_vma
+              )
+
+            def _b_wi_fused_fwd(px, wf, gs, sl_lhs, sl_dy, sl_gs):
+              out_p = _b_wi_fused(px, wf, gs, sl_lhs, sl_dy, sl_gs)
+              return out_p, (px, wf, gs)
+
+            def _b_wi_fused_bwd(res, dy_p):
+              px, wf, gs = res
+              dx_p = _zbv_unquantized_gmm_dlhs(dy_p, wf, gs, orig_m, px.dtype, wi_tile_size, lhs_vma_wi)
+              return (
+                  match_vma_to(dx_p, px_vma),
+                  None,
+                  None,
+                  match_slot_vma(px),
+                  match_slot_vma(dy_p),
+                  match_slot_vma(gs.astype(jnp.float32)),
+              )
+
+            _b_wi_fused.defvjp(_b_wi_fused_fwd, _b_wi_fused_bwd)
+            out_pad = _b_wi_fused(padded_x, w_fused_stop, group_sizes, s_lhs_wi, s_dy_wi, s_gs)
+
+          out = _unpad_wi(out_pad)
+          n = out.shape[-1] // 2
+          layer_w0, layer_w1 = out[:, :n], out[:, n:]
+          if self.config.mlp_bias and w0_bias is not None and w1_bias is not None:
+            layer_w0 = layer_w0 + w0_bias
+            layer_w1 = layer_w1 + w1_bias
+            if mask is not None:
+              layer_w0 = jnp.where(mask[:, None], layer_w0, 0)
+              layer_w1 = jnp.where(mask[:, None], layer_w1, 0)
+          layer_w0 = adc.checkpoint_name(adc.checkpoint_name(layer_w0, "mlpwi_0"), "moe_mlpwi_0")
+          layer_w1 = adc.checkpoint_name(layer_w1, "moe_mlpwi_1")
+          return layer_w0, layer_w1
+
+        w0_c = w0.astype(self.dtype)
+        w1_c = w1.astype(self.dtype)
+        rhs0_vma = _zbv_vma_for_gmm(w0_c)
+        rhs1_vma = _zbv_vma_for_gmm(w1_c)
+        if mode == "record":
+          out0_pad = _zbv_unquantized_gmm_fwd(
+              padded_x, w0_c, group_sizes, orig_m, pad_amt, wi_tile_size, wi_gather_axes, lhs_vma_wi, rhs0_vma
+          )
+          out1_pad = _zbv_unquantized_gmm_fwd(
+              padded_x, w1_c, group_sizes, orig_m, pad_amt, wi_tile_size, wi_gather_axes, lhs_vma_wi, rhs1_vma
+          )
+          record_sink["wi"] = (
+              jax.ShapeDtypeStruct(padded_x.shape, padded_x.dtype),
+              jax.ShapeDtypeStruct(out0_pad.shape, out0_pad.dtype),
+              jax.ShapeDtypeStruct(out1_pad.shape, out1_pad.dtype),
+          )
+        else:
+          s_lhs_wi, s_dy0, s_dy1, s_gs = slot_wi
+          w0_stop = jax.lax.stop_gradient(w0_c)
+          w1_stop = jax.lax.stop_gradient(w1_c)
+
+          @jax.custom_vjp
+          def _b_wi_pair(px, w0s, w1s, gs, sl_lhs, sl_dy0, sl_dy1, sl_gs):
+            del sl_lhs, sl_dy0, sl_dy1, sl_gs
+            o0 = _zbv_unquantized_gmm_fwd(
+                px, w0s, gs, orig_m, pad_amt, wi_tile_size, wi_gather_axes, lhs_vma_wi, rhs0_vma
+            )
+            o1 = _zbv_unquantized_gmm_fwd(
+                px, w1s, gs, orig_m, pad_amt, wi_tile_size, wi_gather_axes, lhs_vma_wi, rhs1_vma
+            )
+            return o0, o1
+
+          def _b_wi_pair_fwd(px, w0s, w1s, gs, sl_lhs, sl_dy0, sl_dy1, sl_gs):
+            o0, o1 = _b_wi_pair(px, w0s, w1s, gs, sl_lhs, sl_dy0, sl_dy1, sl_gs)
+            return (o0, o1), (px, w0s, w1s, gs)
+
+          def _b_wi_pair_bwd(res, grads):
+            px, w0s, w1s, gs = res
+            dy0_p, dy1_p = grads
+            dx0 = _zbv_unquantized_gmm_dlhs(dy0_p, w0s, gs, orig_m, px.dtype, wi_tile_size, lhs_vma_wi)
+            dx1 = _zbv_unquantized_gmm_dlhs(dy1_p, w1s, gs, orig_m, px.dtype, wi_tile_size, lhs_vma_wi)
+            return (
+                match_vma_to(dx0 + dx1, px_vma),
+                None,
+                None,
+                None,
+                match_slot_vma(px),
+                match_slot_vma(dy0_p),
+                match_slot_vma(dy1_p),
+                match_slot_vma(gs.astype(jnp.float32)),
+            )
+
+          _b_wi_pair.defvjp(_b_wi_pair_fwd, _b_wi_pair_bwd)
+          out0_pad, out1_pad = _b_wi_pair(padded_x, w0_stop, w1_stop, group_sizes, s_lhs_wi, s_dy0, s_dy1, s_gs)
+
+        layer_w0 = _unpad_wi(out0_pad)
+        layer_w1 = _unpad_wi(out1_pad)
+        if self.config.mlp_bias and w0_bias is not None:
+          layer_w0 = layer_w0 + w0_bias
+          if mask is not None:
+            layer_w0 = jnp.where(mask[:, None], layer_w0, 0)
+        if self.config.mlp_bias and w1_bias is not None:
+          layer_w1 = layer_w1 + w1_bias
+          if mask is not None:
+            layer_w1 = jnp.where(mask[:, None], layer_w1, 0)
+        layer_w0 = adc.checkpoint_name(adc.checkpoint_name(layer_w0, "mlpwi_0"), "moe_mlpwi_0")
+        layer_w1 = adc.checkpoint_name(layer_w1, "moe_mlpwi_1")
+        return layer_w0, layer_w1
 
       def _gmm_maybe_bias(x_, w_, bias_, partial_sum=None, *, return_lhs=False, return_rhs=False):
         # With return_lhs / return_rhs, gmm returns (out, [lhs], [rhs]); bias and mask apply to `out` only.
@@ -4053,6 +4369,7 @@ class RoutedMoE(nnx.Module):
         gather_weights=True,
         return_weights=False,
         per_expert_scale=None,
+        zbv_body_ctx=None,
     ):
       batch_size, sequence_length, embed_dim = x.shape
       use_fused_gmm3d = getattr(self.config, "moe_use_fused_gmm3d", False)
@@ -4130,6 +4447,16 @@ class RoutedMoE(nnx.Module):
             (wo_bias,) = self.transform_bias(bias_experts, wo_bias)
 
         gmm_fn = get_gmm_for_local_experts(x, routing, route_metadata)
+        zbv_up_ctx = None
+        if zbv_body_ctx is not None:
+          zbv_mode_b, match_slot_vma_b, match_vma_to_b, local_slots_b, record_sink_b = zbv_body_ctx
+          slot_wi_b = None
+          if zbv_mode_b == "b":
+            if self.config.prefuse_moe_weights:
+              slot_wi_b = (local_slots_b[0], local_slots_b[1], local_slots_b[4])
+            else:
+              slot_wi_b = (local_slots_b[0], local_slots_b[1], local_slots_b[2], local_slots_b[5])
+          zbv_up_ctx = (zbv_mode_b, routing.group_sizes, match_slot_vma_b, match_vma_to_b, slot_wi_b, record_sink_b)
         up_res = gmm_up(
             x,
             w0,
@@ -4141,6 +4468,7 @@ class RoutedMoE(nnx.Module):
             mask=mask,
             gather_weights=gather_weights,
             return_weights=return_weights,
+            zbv_ctx=zbv_up_ctx,
         )
         if return_weights:
           output0, output1, w0, w1 = up_res  # pylint: disable=unbalanced-tuple-unpacking
@@ -4205,18 +4533,65 @@ class RoutedMoE(nnx.Module):
                 ),
             ),
         }
-      intermediate_output = gmm_fn(
-          intermediate_layer,
-          wo,
-          tiling=wo_tile_size,
-          weight_gather_axes=wo_gather_axes,
-          bias=wo_bias if use_te_wo_bias else None,
-          return_rhs=return_weights,
-          **({"out_is_3d": True} if x_is_3d else {}),
-          **tc_unsort_kwargs,
-      )
-      if return_weights:
-        intermediate_output, wo = intermediate_output
+      if zbv_body_ctx is not None:
+        zbv_mode_b, match_slot_vma_b, match_vma_to_b, local_slots_b, record_sink_b = zbv_body_ctx
+        orig_m_wo = intermediate_layer.shape[0]
+        padded_h, pad_wo = max_utils.maybe_pad(intermediate_layer, fwd_tile("wi_tile_fwd_batch_seq"))
+        padded_h = padded_h.astype(self.dtype)
+        wo_c = wo.astype(self.dtype)
+        ph_vma = extract_vma(padded_h) if self.config.check_vma else ()
+        lhs_vma_wo = _zbv_vma_for_gmm(padded_h)
+        rhso_vma = _zbv_vma_for_gmm(wo_c)
+        if zbv_mode_b == "record":
+          out_wo_pad = _zbv_unquantized_gmm_fwd(
+              padded_h, wo_c, routing.group_sizes, orig_m_wo, pad_wo, wo_tile_size, wo_gather_axes, lhs_vma_wo, rhso_vma
+          )
+          wi_avals = record_sink_b["wi"]
+          record_sink_b["all"] = (
+              *wi_avals,
+              jax.ShapeDtypeStruct(padded_h.shape, padded_h.dtype),
+              jax.ShapeDtypeStruct(out_wo_pad.shape, out_wo_pad.dtype),
+              jax.ShapeDtypeStruct(routing.group_sizes.shape, jnp.float32),
+          )
+        else:
+          if self.config.prefuse_moe_weights:
+            s_lhs_wo, s_dy_wo = local_slots_b[2], local_slots_b[3]
+          else:
+            s_lhs_wo, s_dy_wo = local_slots_b[3], local_slots_b[4]
+          wo_stop = jax.lax.stop_gradient(wo_c)
+
+          @jax.custom_vjp
+          def _b_wo(ph, wos, gs, sl_lhs, sl_dy):
+            del sl_lhs, sl_dy
+            return _zbv_unquantized_gmm_fwd(
+                ph, wos, gs, orig_m_wo, pad_wo, wo_tile_size, wo_gather_axes, lhs_vma_wo, rhso_vma
+            )
+
+          def _b_wo_fwd(ph, wos, gs, sl_lhs, sl_dy):
+            out_p = _b_wo(ph, wos, gs, sl_lhs, sl_dy)
+            return out_p, (ph, wos, gs)
+
+          def _b_wo_bwd(res, dy_p):
+            ph, wos, gs = res
+            dh_p = _zbv_unquantized_gmm_dlhs(dy_p, wos, gs, orig_m_wo, ph.dtype, wo_tile_size, lhs_vma_wo)
+            return match_vma_to_b(dh_p, ph_vma), None, None, match_slot_vma_b(ph), match_slot_vma_b(dy_p)
+
+          _b_wo.defvjp(_b_wo_fwd, _b_wo_bwd)
+          out_wo_pad = _b_wo(padded_h, wo_stop, routing.group_sizes, s_lhs_wo, s_dy_wo)
+        intermediate_output = out_wo_pad[:orig_m_wo] if pad_wo > 0 else out_wo_pad
+      else:
+        intermediate_output = gmm_fn(
+            intermediate_layer,
+            wo,
+            tiling=wo_tile_size,
+            weight_gather_axes=wo_gather_axes,
+            bias=wo_bias if use_te_wo_bias else None,
+            return_rhs=return_weights,
+            **({"out_is_3d": True} if x_is_3d else {}),
+            **tc_unsort_kwargs,
+        )
+        if return_weights:
+          intermediate_output, wo = intermediate_output
       if self.get_tensor_parallelism_size() > 1:
         intermediate_output = jax.lax.psum_scatter(
             intermediate_output,
@@ -4384,10 +4759,69 @@ class RoutedMoE(nnx.Module):
     }
     overflow_mesh_axes = tuple(axis for axis in self.mesh.axis_names if axis in input_mesh_axes)
 
+    zbv_mode = zbv_ops.active() if zbv_ops is not None else None
+    moe_shard_axes = ()
+    n_moe_shards = 1
+    zbv_moe_deferrable = False
+    zbv_record_sink = {}
+    zbv_moe_slot = None
+    zbv_moe_slot_specs = None
+
+    def _moe_slot_pspec(ndim_local: int) -> P:
+      if not moe_shard_axes:
+        return P(*([None] * (1 + ndim_local)))
+      lead = moe_shard_axes[0] if len(moe_shard_axes) == 1 else moe_shard_axes
+      return P(lead, *([None] * ndim_local))
+
+    if zbv_mode is not None:
+      moe_shard_axes = tuple(
+          ax for ax in self.mesh.axis_names if ax not in ("stage", "diloco") and self.mesh.shape[ax] > 1
+      )
+      n_moe_shards = math.prod(self.mesh.shape[ax] for ax in moe_shard_axes) if moe_shard_axes else 1
+      seq_shard_factor = 1
+      if input_partition_pspec is not None and len(input_partition_pspec) > 1:
+        for ax in mesh_axes_for_dim(input_partition_pspec[1]):
+          seq_shard_factor *= self.mesh.shape.get(ax, 1)
+      local_seq_len = inputs.shape[1] // seq_shard_factor
+      override_chunks_chk = getattr(self, "num_moe_token_chunks", None)
+      eff_n_chunks = override_chunks_chk if override_chunks_chk is not None else self.config.num_moe_token_chunks
+      if local_seq_len == 1:
+        eff_n_chunks = 1
+      eff_fallback_chunks = (
+          self.get_dropless_fallback_num_chunks(local_seq_len, eff_n_chunks)
+          if self.config.moe_dropless_fallback == "layer"
+          else None
+      )
+      zbv_moe_deferrable = (
+          not self.config.quantization
+          and self.quant is None
+          and not self.config.use_qwix_quantization
+          and not self.config.moe_quantize_token_all_gather
+          and not any(
+              isinstance(t, (qpl.QArray, aqt.QTensor)) for t in (inputs, w0_kernel, w1_kernel, wo_kernel) if t is not None
+          )
+          and not self.config.use_te_grouped_gemm
+          and not getattr(self.config, "moe_use_fused_gmm3d", False)
+          and not use_tc_3d_dispatch()
+          and not getattr(self.config, "moe_tc_ragged_3d_gmm", False)
+          and not self.config.use_ring_of_experts
+          and self.config.num_moe_emb_chunks <= 0
+          and not self.config.moe_accumulate_wi_dlhs
+          and not getattr(self.config, "moe_flat_fsdp_weights", False)
+          and not weight_gather
+          and eff_n_chunks <= 1
+          and eff_fallback_chunks is None
+      )
+      if zbv_mode == "b" and zbv_moe_deferrable:
+        zbv_moe_slot = zbv_ops.pop_slot()
+        zbv_moe_slot_specs = tuple(_moe_slot_pspec(leaf.ndim - 1) for leaf in zbv_moe_slot)
+
+    effective_in_specs = in_specs + ((zbv_moe_slot_specs,) if zbv_moe_slot_specs is not None else ())
+
     @functools.partial(
         jax.shard_map,
         mesh=self.mesh,
-        in_specs=in_specs,
+        in_specs=effective_in_specs,
         out_specs=(
             output_pspec,
             P(),  # Handle None or replicate the output
@@ -4416,6 +4850,7 @@ class RoutedMoE(nnx.Module):
         rngs,
         forced_routed_experts=None,
         per_expert_scale=None,
+        zbv_slot_arg=None,
     ):
       # The expert weights (w0/w1/wo) are all-gathered over FSDP once at this
       # shard_map entry (implicitly, via the `embed_tensor_transpose` pspec which
@@ -4433,9 +4868,34 @@ class RoutedMoE(nnx.Module):
       if barrier_enabled is None:
         barrier_enabled = self.config.moe_chunk_barrier
 
+      def _match_slot_vma(t):
+        if not self.config.check_vma or not moe_shard_axes:
+          return t
+        cur_vma = set(extract_vma(t))
+        for ax in moe_shard_axes:
+          if ax not in cur_vma:
+            t = jax.lax.pcast(t, axis_name=ax, to="varying")
+        return t
+
+      def _match_vma_to(grad_t, target_vma_axes):
+        if not self.config.check_vma:
+          return grad_t
+        cur_vma = set(extract_vma(grad_t))
+        tgt_vma = set(target_vma_axes)
+        extra_vma = tuple(sorted(cur_vma - tgt_vma))
+        if extra_vma:
+          grad_t = jax.lax.psum(grad_t, extra_vma)
+        for ax in sorted(tgt_vma - cur_vma):
+          grad_t = jax.lax.pcast(grad_t, axis_name=ax, to="varying")
+        return grad_t
+
       def _route_and_compute(force_dropless, n_chunks=n_chunks, barrier_enabled=barrier_enabled):
         """Runs route+compute once; force_dropless=True redoes all n_chunks, not just the overflowing one(s)."""
         if n_chunks <= 1:
+          zbv_body_ctx = None
+          if zbv_moe_deferrable and zbv_mode in ("record", "b"):
+            local_slots = tuple(jnp.squeeze(s, axis=0) for s in zbv_slot_arg) if zbv_slot_arg is not None else None
+            zbv_body_ctx = (zbv_mode, _match_slot_vma, _match_vma_to, local_slots, zbv_record_sink)
           out, lb_loss, bias_updates, has_overflow, required_rbf, max_load_ratio, _ = _moe_body(
               x,
               logits,
@@ -4451,6 +4911,7 @@ class RoutedMoE(nnx.Module):
               forced_routed_experts,
               force_dropless=force_dropless,
               per_expert_scale=per_expert_scale,
+              zbv_body_ctx=zbv_body_ctx,
           )
           if not defer_small_ars:
             bias_updates = finalize_bias_updates(bias_updates)
@@ -4723,6 +5184,206 @@ class RoutedMoE(nnx.Module):
       # sit between the dW all-reduce and its FSDP dynamic-slice, blocking their fusion into a reduce-scatter.
       w0_kernel, w1_kernel, wo_kernel = jax.lax.optimization_barrier((w0_kernel, w1_kernel, wo_kernel))
 
+    if zbv_mode == "w":
+      zero_out = jax.lax.stop_gradient(jnp.zeros(inputs.shape, dtype=self.dtype))
+      if not zbv_moe_deferrable:
+        return zero_out, None, None
+
+      moe_tape = zbv_ops.pop_tape()
+      moe_tape_specs = tuple(_moe_slot_pspec(leaf.ndim - 1) for leaf in moe_tape)
+      red0_axes = _reduced_axes(w0_kernel)
+      red1_axes = _reduced_axes(w1_kernel)
+      redo_axes = _reduced_axes(wo_kernel)
+
+      if self.config.moe_fsdp_use_two_stage_all_gather and not red0_axes:
+        w0_kernel = self._maybe_shard_with_logical(w0_kernel, ("exp_with_fsdp", None, "mlp_no_fsdp"))
+        w1_kernel = self._maybe_shard_with_logical(w1_kernel, ("exp_with_fsdp", None, "mlp_no_fsdp"))
+        wo_kernel = self._maybe_shard_with_logical(wo_kernel, ("exp_with_fsdp", "mlp_no_fsdp", None))
+      w0_w = w0_kernel if red0_axes else _fsdp_all_gather(w0_kernel, w0_pspec)
+      w1_w = w1_kernel if red1_axes else _fsdp_all_gather(w1_kernel, w1_pspec)
+      wo_w = wo_kernel if redo_axes else _fsdp_all_gather(wo_kernel, wo_pspec)
+
+      w0_w_spec = keep_reduced(w0_pspec, w0_w)
+      w1_w_spec = keep_reduced(w1_pspec, w1_w)
+      wo_w_spec = keep_reduced(wo_pspec, wo_w)
+      contrib_out_spec = (
+          P(moe_shard_axes[0] if len(moe_shard_axes) == 1 else moe_shard_axes) if moe_shard_axes else P(None)
+      )
+
+      batch_shards = 1
+      if input_partition_pspec is not None and len(input_partition_pspec) > 0:
+        for ax in mesh_axes_for_dim(input_partition_pspec[0]):
+          batch_shards *= self.mesh.shape.get(ax, 1)
+      local_batch_w = inputs.shape[0] // batch_shards
+      local_tokens_w = local_batch_w * local_seq_len * self.config.num_experts_per_tok
+      num_ep_w = self.get_expert_parallelism_size()
+      eff_rbf_w = -1.0 if getattr(self, "force_dropless", False) else self.get_ragged_buffer_factor()
+      if num_ep_w > 1 and is_batch_sharded_by_expert:
+        orig_m_w = self.get_ragged_buffer_size(
+            local_tokens_w,
+            num_ep_w,
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
+            eff_rbf_w,
+        )
+      else:
+        orig_m_w = local_tokens_w
+
+      wi_gather_axes_w, wi_tile_size_w = get_wi_gmm_params()
+      wo_gather_axes_w, wo_tile_size_w = get_wo_gmm_params()
+
+      @functools.partial(
+          jax.shard_map,
+          mesh=self.mesh,
+          in_specs=(w0_w_spec, w1_w_spec, wo_w_spec, moe_tape_specs),
+          out_specs=contrib_out_spec,
+          check_vma=self.config.check_vma,
+      )
+      def _sparse_matmul_w_only(w0_loc, w1_loc, wo_loc, tape_loc):
+        local_tapes = tuple(jnp.squeeze(t, axis=0) for t in tape_loc)
+        check_vma_flag = bool(self.config.check_vma)
+
+        def _match_dw_vma(dw_arr, target_vma_axes, red_axes_tuple):
+          if not check_vma_flag:
+            return dw_arr
+          if red_axes_tuple:
+            dw_arr = jax.lax.pcast(dw_arr, red_axes_tuple, to="unreduced")
+          cur_vma = set(extract_vma(dw_arr))
+          tgt_vma = set(target_vma_axes)
+          extra_vma = tuple(sorted(cur_vma - tgt_vma))
+          if extra_vma:
+            dw_arr = jax.lax.psum(dw_arr, extra_vma)
+          for ax in sorted(tgt_vma - cur_vma):
+            dw_arr = jax.lax.pcast(dw_arr, axis_name=ax, to="varying")
+          return dw_arr
+
+        if self.config.prefuse_moe_weights:
+          lhs_wi, dy_wi, lhs_wo, dy_wo, gs_f32 = local_tapes
+          w_fused_c = jnp.concatenate([w0_loc, w1_loc], axis=-1).astype(self.dtype)
+          wo_c = wo_loc.astype(self.dtype)
+          rhs_wi_vma = _zbv_vma_for_gmm(w_fused_c)
+          rhso_vma = _zbv_vma_for_gmm(wo_c)
+          wf_tgt_vma = extract_vma(w_fused_c) if check_vma_flag else ()
+          wo_tgt_vma = extract_vma(wo_c) if check_vma_flag else ()
+          red_wi = red0_axes | red1_axes
+          meta = (
+              w_fused_c.shape[0],
+              wo_c.shape[0],
+              jnp.dtype(w_fused_c.dtype),
+              jnp.dtype(wo_c.dtype),
+              rhs_wi_vma,
+              rhso_vma,
+              wf_tgt_vma,
+              wo_tgt_vma,
+              tuple(sorted(red_wi)),
+              tuple(sorted(redo_axes)),
+          )
+
+          @functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
+          def _w_fused_op(m, wf_in, wo_in, l_wi, d_wi, l_wo, d_wo, gs_f):
+            del m, wf_in, wo_in, l_wi, d_wi, l_wo, d_wo
+            if check_vma_flag:
+              return jnp.zeros_like(gs_f.reshape(-1)[0], dtype=jnp.float32)
+            return jnp.zeros((), dtype=jnp.float32)
+
+          def _w_fused_fwd(m, wf_in, wo_in, l_wi, d_wi, l_wo, d_wo, gs_f):
+            c = _w_fused_op(m, wf_in, wo_in, l_wi, d_wi, l_wo, d_wo, gs_f)
+            return c, (l_wi, d_wi, l_wo, d_wo, gs_f)
+
+          def _w_fused_bwd(m, res, g):
+            ng_wi, ng_wo, dt_wi, dt_wo, r_wi_vma, r_wo_vma, wf_vma, wo_vma, rd_wi, rd_wo = m
+            l_wi, d_wi, l_wo, d_wo, gs_f = res
+            gs_i32 = gs_f.astype(jnp.int32)
+            dwf = _zbv_unquantized_gmm_drhs(
+                l_wi, d_wi, gs_i32, ng_wi, orig_m_w, dt_wi, wi_tile_size_w, wi_gather_axes_w, r_wi_vma
+            )
+            dwo = _zbv_unquantized_gmm_drhs(
+                l_wo, d_wo, gs_i32, ng_wo, orig_m_w, dt_wo, wo_tile_size_w, wo_gather_axes_w, r_wo_vma
+            )
+            g_s = g.reshape(())
+            dwf = dwf * g_s.astype(dwf.dtype)
+            dwo = dwo * g_s.astype(dwo.dtype)
+            dwf = _match_dw_vma(dwf, wf_vma, rd_wi)
+            dwo = _match_dw_vma(dwo, wo_vma, rd_wo)
+            return dwf, dwo, None, None, None, None, None
+
+          _w_fused_op.defvjp(_w_fused_fwd, _w_fused_bwd)
+          c_loc = _w_fused_op(meta, w_fused_c, wo_c, lhs_wi, dy_wi, lhs_wo, dy_wo, gs_f32)
+          return jnp.expand_dims(c_loc, axis=0)
+
+        lhs_wi, dy0, dy1, lhs_wo, dy_wo, gs_f32 = local_tapes
+        w0_c = w0_loc.astype(self.dtype)
+        w1_c = w1_loc.astype(self.dtype)
+        wo_c = wo_loc.astype(self.dtype)
+        rhs0_vma = _zbv_vma_for_gmm(w0_c)
+        rhs1_vma = _zbv_vma_for_gmm(w1_c)
+        rhso_vma = _zbv_vma_for_gmm(wo_c)
+        w0_tgt_vma = extract_vma(w0_c) if check_vma_flag else ()
+        w1_tgt_vma = extract_vma(w1_c) if check_vma_flag else ()
+        wo_tgt_vma = extract_vma(wo_c) if check_vma_flag else ()
+        meta = (
+            w0_c.shape[0],
+            wo_c.shape[0],
+            jnp.dtype(w0_c.dtype),
+            jnp.dtype(w1_c.dtype),
+            jnp.dtype(wo_c.dtype),
+            rhs0_vma,
+            rhs1_vma,
+            rhso_vma,
+            w0_tgt_vma,
+            w1_tgt_vma,
+            wo_tgt_vma,
+            tuple(sorted(red0_axes)),
+            tuple(sorted(red1_axes)),
+            tuple(sorted(redo_axes)),
+        )
+
+        @functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
+        def _w_pair_op(m, w0_in, w1_in, wo_in, l_wi, d0, d1, l_wo, d_wo, gs_f):
+          del m, w0_in, w1_in, wo_in, l_wi, d0, d1, l_wo, d_wo
+          if check_vma_flag:
+            return jnp.zeros_like(gs_f.reshape(-1)[0], dtype=jnp.float32)
+          return jnp.zeros((), dtype=jnp.float32)
+
+        def _w_pair_fwd(m, w0_in, w1_in, wo_in, l_wi, d0, d1, l_wo, d_wo, gs_f):
+          c = _w_pair_op(m, w0_in, w1_in, wo_in, l_wi, d0, d1, l_wo, d_wo, gs_f)
+          return c, (l_wi, d0, d1, l_wo, d_wo, gs_f)
+
+        def _w_pair_bwd(m, res, g):
+          ng_wi, ng_wo, dt0, dt1, dto, r0_vma, r1_vma, ro_vma, w0_vma, w1_vma, wo_vma, rd0, rd1, rdo = m
+          l_wi, d0, d1, l_wo, d_wo, gs_f = res
+          gs_i32 = gs_f.astype(jnp.int32)
+          dw0 = _zbv_unquantized_gmm_drhs(
+              l_wi, d0, gs_i32, ng_wi, orig_m_w, dt0, wi_tile_size_w, wi_gather_axes_w, r0_vma
+          )
+          dw1 = _zbv_unquantized_gmm_drhs(
+              l_wi, d1, gs_i32, ng_wi, orig_m_w, dt1, wi_tile_size_w, wi_gather_axes_w, r1_vma
+          )
+          dwo = _zbv_unquantized_gmm_drhs(
+              l_wo, d_wo, gs_i32, ng_wo, orig_m_w, dto, wo_tile_size_w, wo_gather_axes_w, ro_vma
+          )
+          g_s = g.reshape(())
+          dw0 = dw0 * g_s.astype(dw0.dtype)
+          dw1 = dw1 * g_s.astype(dw1.dtype)
+          dwo = dwo * g_s.astype(dwo.dtype)
+          dw0 = _match_dw_vma(dw0, w0_vma, rd0)
+          dw1 = _match_dw_vma(dw1, w1_vma, rd1)
+          dwo = _match_dw_vma(dwo, wo_vma, rdo)
+          return dw0, dw1, dwo, None, None, None, None, None, None
+
+        _w_pair_op.defvjp(_w_pair_fwd, _w_pair_bwd)
+        c_loc = _w_pair_op(meta, w0_c, w1_c, wo_c, lhs_wi, dy0, dy1, lhs_wo, dy_wo, gs_f32)
+        return jnp.expand_dims(c_loc, axis=0)
+
+      per_shard_contribs = _sparse_matmul_w_only(w0_w, w1_w, wo_w, moe_tape)
+      zbv_ops.add_w_contrib(jnp.sum(per_shard_contribs))
+      return zero_out, None, None
+
+    if zbv_mode == "b" and zbv_moe_deferrable:
+      w0_kernel = jax.lax.stop_gradient(w0_kernel)
+      w1_kernel = jax.lax.stop_gradient(w1_kernel)
+      wo_kernel = jax.lax.stop_gradient(wo_kernel)
+
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
     w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_pspec)
     w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_pspec)
@@ -4738,6 +5399,7 @@ class RoutedMoE(nnx.Module):
       # `in_specs`, and the scale is declared "exp" -> the expert axis.
       per_expert_scale = self._maybe_shard_with_pspec(per_expert_scale, P())
 
+    extra_slot_args = (zbv_moe_slot,) if zbv_moe_slot is not None else ()
     route_and_compute_outputs = sparse_matmul_route_and_compute(
         inputs,
         gate_logits,
@@ -4752,7 +5414,13 @@ class RoutedMoE(nnx.Module):
         self.rngs,
         forced_routed_experts,
         per_expert_scale,
+        *extra_slot_args,
     )
+    if zbv_mode == "record" and zbv_moe_deferrable:
+      local_avals = zbv_record_sink["all"]
+      global_avals = tuple(jax.ShapeDtypeStruct((n_moe_shards, *aval.shape), aval.dtype) for aval in local_avals)
+      global_specs = tuple(_moe_slot_pspec(len(aval.shape)) for aval in local_avals)
+      zbv_ops.record_slot(global_avals, spec=global_specs)
     output, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf = route_and_compute_outputs[:6]
     max_load_ratio = route_and_compute_outputs[6] if log_max_load_ratio else None
     if use_megatron_seq_aux_loss:
