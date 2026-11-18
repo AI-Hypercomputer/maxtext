@@ -324,6 +324,8 @@ class Transformer(nnx.Module):
         deepstack_visual_embeds=deepstack_visual_embeds,
         forced_routed_experts=forced_routed_experts,
         skip_lm_head=skip_lm_head,
+        decoder_target_tokens=decoder_target_tokens,
+        decoder_target_mask=decoder_target_mask,
     )  # pytype: disable=wrong-keyword-args
     if isinstance(res, tuple) and len(res) == 4:
       logits, hidden_state, kv_caches, expert_indices = res
