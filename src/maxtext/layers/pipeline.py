@@ -659,16 +659,20 @@ class PipelineBase(nnx.Module):
 
   def all_gather_over_fsdp(self, variables, logical_partition_spec):
     """
-    all-gathers the variables over fsdp if fsdp is in the logical partition spec.
+    all-gathers the variables over fsdp (and non-routed-MoE expert/context axes) if present in the logical spec.
     """
     if logical_partition_spec is None:
       return variables
 
-    def _gather_leaf(var, spec):
+    def _gather_leaf(path, var, spec):
       if spec is None:
         return var
       physical = logical_to_mesh_axes(spec, self.mesh, rules=self.config.logical_axis_rules)
-      no_fsdp = self._remove_fsdp_from_physical_partition_spec(physical)
+      no_fsdp = pipeline_utils.remove_gathered_mesh_axes(
+          physical,
+          pipeline_utils.is_routed_moe_path(path),
+          axes_to_remove=["fsdp", "fsdp_transpose", "context"],
+      )
       sharding = NamedSharding(self.mesh, no_fsdp)
       if isinstance(var, nnx.Variable):
         var.value = self._maybe_shard_with_name(var.value, sharding)
@@ -681,7 +685,7 @@ class PipelineBase(nnx.Module):
     def is_leaf(x):
       return isinstance(x, (nnx.Variable, P)) or x is None
 
-    return jax.tree.map(_gather_leaf, variables, logical_partition_spec, is_leaf=is_leaf)
+    return jax.tree_util.tree_map_with_path(_gather_leaf, variables, logical_partition_spec, is_leaf=is_leaf)
 
   def get_logical_spec_repeats_removed(self, full_logical):
     """Returns a new logical spec with 'circular_repeats' removed."""
@@ -778,6 +782,17 @@ class NNXPipeline(PipelineBase):
     if physical_partition_spec is None:
       return jax.tree.map(gather_weights_for_stages_in, weights)
 
+    if self.config.pipeline_fsdp_ag_once:
+      physical_partition_spec = jax.tree_util.tree_map_with_path(
+          lambda path, pps: pipeline_utils.remove_gathered_mesh_axes(
+              pps,
+              pipeline_utils.is_routed_moe_path(path),
+              axes_to_remove=["fsdp", "fsdp_transpose", "context"],
+          ),
+          physical_partition_spec,
+          is_leaf=pipeline_utils.is_spec_leaf,
+      )
+
     _, weights_params, weights_rest = nnx.split(weights, pipeline_utils.is_static_param, ...)
 
     spec_leaves = jax.tree_util.tree_leaves(physical_partition_spec, is_leaf=pipeline_utils.is_spec_leaf)
@@ -848,7 +863,7 @@ class NNXPipeline(PipelineBase):
         model_mode,
     )
 
-    if self.config.scan_layers:
+    if isinstance(stages_output, tuple):
       stages_output = stages_output[0]
 
     if self.config.num_pipeline_repeats > 1:
@@ -1158,7 +1173,7 @@ class NNXCircularPipeline(PipelineBase):
 
       def should_skip_gather(axis_name, path_keys):
         """Defines specific rule-based exceptions for gathering certain axes."""
-        if axis_name == "expert" and "MoeBlock_0" in path_keys:
+        if axis_name == "expert" and any(name in path_keys for name in pipeline_utils.ROUTED_MOE_MODULE_NAMES):
           return True
         # Add more exclusion rules for other axes here if needed in the future
         return False
@@ -1291,7 +1306,7 @@ class NNXCircularPipeline(PipelineBase):
         jax.tree_util.tree_map_with_path(
             lambda path, pps: pipeline_utils.remove_gathered_mesh_axes(
                 pps,
-                "MoeBlock_0" in [getattr(p, "key", str(p)) for p in path],
+                pipeline_utils.is_routed_moe_path(path),
                 axes_to_remove=["fsdp", "fsdp_transpose", "context"],
             ),
             physical_partition_spec,
@@ -1428,7 +1443,7 @@ class NNXCircularPipeline(PipelineBase):
         model_mode,
     )
 
-    if self.config.scan_layers:
+    if isinstance(stages_output, tuple):
       stages_output = stages_output[0]
 
     # Scatter-back: only update mutables (params handled by AD/gradient, metrics returned directly)
@@ -2209,8 +2224,16 @@ class NNXCircularPipeline(PipelineBase):
 
 def create_nnx_pipeline(
     config: Config, stage_factory: Any, mesh: Mesh, remat_policy: Any = None, *, rngs: nnx.Rngs
-) -> NNXPipeline | NNXCircularPipeline:
+) -> NNXPipeline | NNXCircularPipeline | Any:
   """Factory function to instantiate the NNX Pipeline module."""
+  sched = getattr(config, "pipeline_schedule", "gpipe")
+  sched_val = getattr(sched, "value", sched)
+  if sched_val in ("1f1b_v", "zb_v", "dualpipe_v"):
+    from maxtext.layers.v_pipeline import NNXVPipeline  # pylint: disable=import-outside-toplevel
+
+    return NNXVPipeline(
+        config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs
+    )
   if config.pipeline_fsdp_ag_per_repeat:
     return NNXCircularPipeline(
         config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs

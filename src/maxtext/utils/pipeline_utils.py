@@ -23,6 +23,15 @@ from flax import nnx
 
 from maxtext.common.common_types import ShardMode
 
+ROUTED_MOE_MODULE_NAMES = ("MoeBlock_0", "moe_block", "routed_experts")
+DROPPED_V_SOWN_METRICS = ("selected_experts",)
+
+
+def is_routed_moe_path(path) -> bool:
+  """Returns True when any key in `path` names a routed MoE submodule."""
+  path_keys = [getattr(p, "key", str(p)) for p in path]
+  return any(name in path_keys for name in ROUTED_MOE_MODULE_NAMES)
+
 
 def get_mesh_axis_dim_indices(physical_partition_spec, axis_name="fsdp"):
   """Finds the tensor dimension index sharded across a specific physical mesh axis.
@@ -78,7 +87,7 @@ def derive_stage_weight_partition_specs(physical_partition_spec, axes_to_remove)
   def _process_pps(path, pps):
     # Safely extract string keys from the JAX KeyPath elements to identify the layer type
     path_keys = [getattr(p, "key", str(p)) for p in path]
-    is_moe_block_0 = "MoeBlock_0" in path_keys
+    is_moe_block_0 = any(name in path_keys for name in ROUTED_MOE_MODULE_NAMES)
 
     processed_pps = remove_gathered_mesh_axes(pps, is_moe_block_0, axes_to_remove=axes_to_remove)
 
@@ -544,3 +553,194 @@ class PipelineContext:
     self.run_one_iteration = pipeline_module.run_one_iteration
     self.from_all_variables_to_repeat_weights = pipeline_module.from_all_variables_to_repeat_weights
     self.from_repeat_weights_to_bsw = pipeline_module.from_repeat_weights_to_bsw
+
+
+# ---------------------------------------------------------------------------
+# V-schedule helpers: RNG folding, carry metric accumulation, layout mapping
+# ---------------------------------------------------------------------------
+
+
+def fold_stage_rng_state(stage_mutables, stage_microbatch_ids):
+  """Folds per-stage microbatch indices into per-stage `nnx.RngState` PRNG keys.
+
+  Args:
+    stage_mutables: An `nnx.State` slice `(num_stages, ...)` containing `nnx.RngState` variables.
+    stage_microbatch_ids: Integer array of shape `(num_stages,)` giving each stage's microbatch index.
+
+  Returns:
+    A new `nnx.State` with the same structure and shardings, where each PRNG key on stage `s`
+    has been folded with `stage_microbatch_ids[s]`. `RngCount` arrays are left unchanged.
+  """
+
+  def _fold_if_rng(x):
+    if isinstance(x, nnx.Variable) and issubclass(x.type, nnx.RngState):
+      val = x.value
+      if jax.dtypes.issubdtype(val.dtype, jax.dtypes.prng_key):
+
+        def fold_one_stage(stage_val, mb_id):
+          def fold_elem(k):
+            return jax.random.fold_in(k, mb_id)
+
+          for _ in range(stage_val.ndim):
+            fold_elem = jax.vmap(fold_elem)
+          return fold_elem(stage_val)
+
+        return x.replace(value=jax.vmap(fold_one_stage, in_axes=(0, 0))(val, stage_microbatch_ids))
+    return x
+
+  return jax.tree.map(_fold_if_rng, stage_mutables, is_leaf=lambda x: isinstance(x, nnx.Variable))
+
+
+def _resolve_sown_reduction_kind(name: str, dtype) -> str:
+  """Returns one of ('any', 'mean', 'sum', 'max', 'min') for a sown metric leaf."""
+  if name in UNSUPPORTED_SOWN_METRICS:
+    raise ValueError(f"Sown value '{name}' cannot be reduced over pipeline microbatches; unsupported with PP.")
+  reduction = SOWN_MICROBATCH_REDUCTIONS.get(name)
+  if reduction is jnp.any:
+    return "any"
+  if reduction is jnp.mean:
+    return "mean"
+  if reduction is jnp.sum:
+    return "sum"
+  if reduction is jnp.max:
+    return "max"
+  if reduction is jnp.min:
+    return "min"
+  if dtype == jnp.bool_:
+    return "any"
+  if jnp.issubdtype(dtype, jnp.inexact):
+    return "mean"
+  return "sum"
+
+
+def filter_v_sown_state(sown_state):
+  """Filters a stage's sown `nnx.Intermediate` state for V-schedule carry accumulation.
+
+  Drops `selected_experts` (not meaningful across microbatches under PP) and validates
+  against `UNSUPPORTED_SOWN_METRICS`.
+  """
+  flat_items = []
+  for path, var in nnx.to_flat_state(sown_state):
+    keys = [str(getattr(p, "key", p)) for p in path if not str(getattr(p, "key", p)).isdigit()]
+    leaf_name = keys[-1] if keys else ""
+    if leaf_name in DROPPED_V_SOWN_METRICS:
+      continue
+    if leaf_name in UNSUPPORTED_SOWN_METRICS:
+      raise ValueError(f"Sown value '{leaf_name}' cannot be reduced over pipeline microbatches; unsupported with PP.")
+    flat_items.append((path, var))
+  return nnx.from_flat_state(flat_items)
+
+
+def init_v_sown_accumulators(sample_arrays, treedef):
+  """Creates `(acc0, acc1)` carry accumulators matching `sample_arrays` `(num_stages, ...)`."""
+  names = _sown_leaf_names(treedef)
+
+  def _init_arr(name, arr):
+    kind = _resolve_sown_reduction_kind(name, arr.dtype)
+    if kind == "any":
+      return jnp.zeros_like(arr, dtype=jnp.bool_)
+    if kind in ("mean", "sum") and jnp.issubdtype(arr.dtype, jnp.inexact):
+      return jnp.zeros_like(arr, dtype=jnp.float32)
+    if kind == "sum":
+      return jnp.zeros_like(arr)
+    if kind == "max":
+      fill = -jnp.inf if jnp.issubdtype(arr.dtype, jnp.inexact) else jnp.iinfo(arr.dtype).min
+      return jnp.full_like(arr, fill)
+    if kind == "min":
+      fill = jnp.inf if jnp.issubdtype(arr.dtype, jnp.inexact) else jnp.iinfo(arr.dtype).max
+      return jnp.full_like(arr, fill)
+    raise ValueError(f"Unhandled sown reduction kind: {kind}")
+
+  acc0 = [jax.tree.map(functools.partial(_init_arr, name), leaf) for name, leaf in zip(names, sample_arrays)]
+  acc1 = [jax.tree.map(functools.partial(_init_arr, name), leaf) for name, leaf in zip(names, sample_arrays)]
+  return acc0, acc1
+
+
+def update_v_sown_accumulator(acc_k, step_arrays, treedef, stage_valid):
+  """Accumulates one sub-tick's forward `step_arrays` into `acc_k`, masked by `stage_valid` `(num_stages,)`."""
+  names = _sown_leaf_names(treedef)
+
+  def _update_arr(name, acc_leaf, val_leaf):
+    kind = _resolve_sown_reduction_kind(name, val_leaf.dtype)
+    valid = jnp.reshape(stage_valid, (stage_valid.shape[0],) + (1,) * (val_leaf.ndim - 1))
+    if kind == "any":
+      return acc_leaf | (val_leaf & valid)
+    if kind in ("mean", "sum"):
+      cast_val = val_leaf.astype(acc_leaf.dtype)
+      return acc_leaf + jnp.where(valid, cast_val, jnp.zeros_like(cast_val))
+    if kind == "max":
+      return jnp.where(valid, jnp.maximum(acc_leaf, val_leaf), acc_leaf)
+    if kind == "min":
+      return jnp.where(valid, jnp.minimum(acc_leaf, val_leaf), acc_leaf)
+    raise ValueError(f"Unhandled sown reduction kind: {kind}")
+
+  return [
+      jax.tree.map(functools.partial(_update_arr, name), acc_leaf, step_leaf)
+      for name, acc_leaf, step_leaf in zip(names, acc_k, step_arrays)
+  ]
+
+
+def finalize_v_sown_accumulators(acc0, acc1, sample_arrays, treedef, num_microbatches: int, stop_grad: bool = False):
+  """Stacks `(acc0, acc1)` into `(2, num_stages, ...)` and finalizes `mean` reductions."""
+  names = _sown_leaf_names(treedef)
+
+  def _finalize_arr(name, a0, a1, sample_leaf):
+    kind = _resolve_sown_reduction_kind(name, sample_leaf.dtype)
+    stacked = jnp.stack([a0, a1], axis=0)
+    if kind == "mean":
+      stacked = (stacked / jnp.float32(num_microbatches)).astype(sample_leaf.dtype)
+    elif stacked.dtype != sample_leaf.dtype:
+      stacked = stacked.astype(sample_leaf.dtype)
+    if stop_grad:
+      stacked = jax.lax.stop_gradient(stacked)
+    return stacked
+
+  return [
+      jax.tree.map(functools.partial(_finalize_arr, name), a0_leaf, a1_leaf, sample_leaf)
+      for name, a0_leaf, a1_leaf, sample_leaf in zip(names, acc0, acc1, sample_arrays)
+  ]
+
+
+def v_storage_layer_indices(num_stages: int) -> jnp.ndarray:
+  """Returns `(2, num_stages)` int32 array mapping `(k, s)` to sequential layer `l(k, s)`."""
+  s = jnp.arange(num_stages, dtype=jnp.int32)
+  row0 = jnp.where(s % 2 == 0, s, 2 * num_stages - 1 - s)
+  row1 = jnp.where((1 + s) % 2 == 0, s, 2 * num_stages - 1 - s)
+  return jnp.stack([row0, row1], axis=0)
+
+
+def sequential_to_v_storage(seq_tree, num_stages: int):
+  """Maps a sequential `(2 * num_stages, ...)` PyTree into parity-swizzled V storage `(2, num_stages, ...)`."""
+  idx = v_storage_layer_indices(num_stages)
+  return jax.tree.map(lambda x: x[idx] if hasattr(x, "shape") and x.ndim >= 1 else x, seq_tree)
+
+
+def v_storage_to_sequential(v_tree, num_stages: int):
+  """Maps a parity-swizzled V storage `(2, num_stages, ...)` PyTree into sequential `(2 * num_stages, ...)`."""
+  l = jnp.arange(2 * num_stages, dtype=jnp.int32)
+  s_hi = 2 * num_stages - 1 - l
+  k = jnp.where(l < num_stages, l % 2, (s_hi + 1) % 2)
+  s = jnp.where(l < num_stages, l, s_hi)
+  return jax.tree.map(lambda x: x[k, s] if hasattr(x, "shape") and x.ndim >= 2 else x, v_tree)
+
+
+def circular_to_v_storage(circ_tree, num_stages: int):
+  """Maps a circular `R=2` `(2, num_stages, ...)` PyTree into parity-swizzled V storage `(2, num_stages, ...)`."""
+  def _conv(x):
+    if not hasattr(x, "shape") or x.ndim < 2:
+      return x
+    seq = jnp.reshape(x, (2 * num_stages,) + x.shape[2:])
+    return sequential_to_v_storage(seq, num_stages)
+
+  return jax.tree.map(_conv, circ_tree)
+
+
+def v_storage_to_circular(v_tree, num_stages: int):
+  """Maps a parity-swizzled V storage `(2, num_stages, ...)` PyTree into circular `R=2` `(2, num_stages, ...)`."""
+  def _conv(x):
+    if not hasattr(x, "shape") or x.ndim < 2:
+      return x
+    seq = v_storage_to_sequential(x, num_stages)
+    return jnp.reshape(seq, (2, num_stages) + seq.shape[1:])
+
+  return jax.tree.map(_conv, v_tree)
