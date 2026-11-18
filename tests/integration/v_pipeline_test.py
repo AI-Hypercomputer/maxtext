@@ -1180,6 +1180,10 @@ class VPipelineTest(unittest.TestCase):
 
         (ref_loss, ref_aux), ref_grads = jax.jit(jax.value_and_grad(ref_obj, has_aux=True))(p_ref)
         ref_grad_norm = float(jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(ref_grads))))
+        ref_dec_raw = _extract_raw_arrays(ref_grads)["decoder"]
+        ref_dec_grad_norm = float(
+            jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(ref_dec_raw)))
+        )
 
       for sched in ("1f1b_v", "zb_v", "dualpipe_v"):
         with self.subTest(logits_via_embedding=logits_via_emb, schedule=sched):
@@ -1243,12 +1247,20 @@ class VPipelineTest(unittest.TestCase):
 
             (v_loss, v_aux), v_grads = jax.jit(jax.value_and_grad(v_obj, has_aux=True))(v_p)
             v_grad_norm = float(jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(v_grads))))
+            v_dec_raw = _extract_raw_arrays(v_grads)["decoder"]
+            v_dec_grad_norm = float(
+                jnp.sqrt(sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(v_dec_raw)))
+            )
 
             np.testing.assert_allclose(float(v_loss), float(ref_loss), rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(float(v_aux["xent_sum"]), float(ref_aux["xent_sum"]), rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(float(v_aux["z_loss"]), float(ref_aux["z_loss"]), rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(float(v_aux["moe_lb_loss"]), float(ref_aux["moe_lb_loss"]), rtol=1e-5, atol=1e-5)
-            np.testing.assert_allclose(v_grad_norm, ref_grad_norm, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(v_dec_grad_norm, ref_dec_grad_norm, rtol=1e-5, atol=1e-5)
+            # `attend_on_embedding` (`logits_via_embedding=True`) casts `embedding_table` to bf16 internally,
+            # so per-microbatch VJP rounds `d_embedding` to bf16 once per microbatch vs once on full batch.
+            total_grad_rtol = 5e-3 if logits_via_emb else 1e-5
+            np.testing.assert_allclose(v_grad_norm, ref_grad_norm, rtol=total_grad_rtol, atol=1e-5)
 
   # -------------------------------------------------------------------------
   # Automated HLO Structural Assertions
