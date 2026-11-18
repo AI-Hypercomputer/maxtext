@@ -572,18 +572,33 @@ class PipelineBase(nnx.Module):
         sharding = metadata.get("sharding_names")
       if sharding is None:
         sharding = metadata.get("sharding")
-      # Already a PartitionSpec - pass through.
       if isinstance(sharding, P):
-        return sharding
-      # Happy path: tuple/list of logical axis names from nnx.Param(sharding=...).
-      if isinstance(sharding, (tuple, list)):
-        return P(*sharding)
-      # Non-PartitionSpec wrapper with an explicit ``.spec`` attribute (kept
-      # for forward compatibility with future Flax wrapper types).
-      if sharding is not None and hasattr(sharding, "spec"):
-        return sharding.spec
-      # Fallback: replicated sharding (valid for shard_map, unlike None).
-      return P()
+        raw_axes = list(sharding)
+      elif isinstance(sharding, (tuple, list)):
+        raw_axes = list(sharding)
+      elif sharding is not None and hasattr(sharding, "spec"):
+        raw_axes = list(sharding.spec)
+      else:
+        raw_axes = []
+
+      val = x.get_value()
+      ndim = getattr(val, "ndim", 0)
+      if ndim == 0:
+        return P(*raw_axes)
+
+      # Unpartitioned leaves (e.g. `out_sharding=()` on RMSNorm or bare `nnx.Param(jnp.ones(...))`)
+      # do not receive `nnx.vmap`'s PARTITION_NAME metadata automatically, yet their array values
+      # were still vmapped over `(circular_repeats, layers)` or `(layers,)`. Ensure those leading
+      # axes and full rank padding are present so BSW `shard_map(check_vma=True)` and stage gathers
+      # never see a rank-0 `P()` for a stage-varying array.
+      expected_prefix = ("circular_repeats", "layers") if self.config.num_pipeline_repeats > 1 else ("layers",)
+      if "layers" not in raw_axes:
+        raw_axes = list(expected_prefix) + raw_axes
+      elif self.config.num_pipeline_repeats > 1 and raw_axes[0] != "circular_repeats" and len(raw_axes) < ndim:
+        raw_axes = ["circular_repeats"] + raw_axes
+      if len(raw_axes) < ndim:
+        raw_axes = raw_axes + [None] * (ndim - len(raw_axes))
+      return P(*raw_axes[:ndim])
 
     return jax.tree.map(get_spec, state, is_leaf=lambda x: isinstance(x, nnx.Variable))
 
@@ -674,10 +689,15 @@ class PipelineBase(nnx.Module):
           axes_to_remove=["fsdp", "fsdp_transpose", "context"],
       )
       sharding = NamedSharding(self.mesh, no_fsdp)
+
+      def _apply_shd(arr):
+        if not isinstance(arr, jax.core.Tracer) and self.config.shard_mode == ShardMode.AUTO:
+          return jax.device_put(arr, sharding)
+        return self._maybe_shard_with_name(arr, sharding)
+
       if isinstance(var, nnx.Variable):
-        var.value = self._maybe_shard_with_name(var.value, sharding)
-        return var
-      return self._maybe_shard_with_name(var, sharding)
+        return var.replace(value=_apply_shd(var.get_value()))
+      return _apply_shd(var)
 
     # nnx.Variable and PartitionSpec are JAX pytree nodes — treat them as leaves
     # so the two trees align at the dict level. None must also be a leaf to avoid
@@ -1197,7 +1217,7 @@ class NNXCircularPipeline(PipelineBase):
 
         # Renamed to clarify we are gathering a single tensor iteratively along requested axes
         def _gather_tensor_along_axes(path, x, *indices):
-          path_keys = [getattr(p, "key", str(p)) for p in path]
+          path_keys = [str(getattr(p, "key", getattr(p, "name", p))) for p in path]
 
           # Iterate through the provided axes and their corresponding indices
           for axis_name, axis_idx in zip(axis_names, indices):
@@ -1215,6 +1235,10 @@ class NNXCircularPipeline(PipelineBase):
         if pspec is None or weight is None:
           return weight
         sharding_name = NamedSharding(self.mesh, pspec)
+        raw_arr = weight.get_value() if isinstance(weight, nnx.Variable) else weight
+        if not isinstance(raw_arr, jax.core.Tracer) and self.config.shard_mode == ShardMode.AUTO:
+          sharded_arr = jax.device_put(raw_arr, sharding_name)
+          return weight.replace(value=sharded_arr) if isinstance(weight, nnx.Variable) else sharded_arr
         return maybe_shard_with_name(
             weight,
             sharding_name,

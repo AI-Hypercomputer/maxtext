@@ -29,7 +29,7 @@ DROPPED_V_SOWN_METRICS = ("selected_experts",)
 
 def is_routed_moe_path(path) -> bool:
   """Returns True when any key in `path` names a routed MoE submodule."""
-  path_keys = [getattr(p, "key", str(p)) for p in path]
+  path_keys = [str(getattr(p, "key", getattr(p, "name", p))) for p in path]
   return any(name in path_keys for name in ROUTED_MOE_MODULE_NAMES)
 
 
@@ -86,8 +86,7 @@ def derive_stage_weight_partition_specs(physical_partition_spec, axes_to_remove)
 
   def _process_pps(path, pps):
     # Safely extract string keys from the JAX KeyPath elements to identify the layer type
-    path_keys = [getattr(p, "key", str(p)) for p in path]
-    is_moe_block_0 = any(name in path_keys for name in ROUTED_MOE_MODULE_NAMES)
+    is_moe_block_0 = is_routed_moe_path(path)
 
     processed_pps = remove_gathered_mesh_axes(pps, is_moe_block_0, axes_to_remove=axes_to_remove)
 

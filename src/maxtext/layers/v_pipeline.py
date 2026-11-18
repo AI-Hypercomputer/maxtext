@@ -512,7 +512,7 @@ class NNXVPipeline(PipelineBase):
             1,
         )
         masked = jnp.where(stage_idx == 0, y_chunks, jnp.zeros_like(y_chunks))
-        return jax.lax.psum_scatter(masked, axis_name="stage", scatter_dimension=0, tiled=True)
+        return jax.lax.psum_scatter(masked, axis_name="stage", scatter_dimension=0, tiled=False)
 
       return _fwd_map(y_stages)
 
@@ -525,10 +525,10 @@ class NNXVPipeline(PipelineBase):
         stage_idx = jax.lax.axis_index("stage")
         # `dy_row_local` has shape `[mb_local, L_local // S, *feat_local]`.
         gathered = jax.lax.all_gather(
-            jnp.expand_dims(dy_row_local, axis=0),
+            dy_row_local,
             axis_name="stage",
             axis=0,
-            tiled=True,
+            tiled=False,
         )
         # `gathered`: `[S, mb_local, L_local // S, *feat_local]` -> `[1, mb_local, L_local, *feat_local]`.
         swapped = jnp.swapaxes(gathered, 0, 1)
@@ -811,12 +811,35 @@ class NNXVPipeline(PipelineBase):
 
     _, raw_trainable_pre_ag, _ = nnx.split(static_all, _is_trainable_param, ...)
     pre_ag_param_arrays, _, _, _, _ = pipeline_utils.flatten_nnx_state(raw_trainable_pre_ag)
-    pre_ag_shardings_0 = [
-        NamedSharding(self.mesh, P(*jax.typeof(a).sharding.spec[1:]))
-        if getattr(jax.typeof(a), "sharding", None) is not None and jax.typeof(a).sharding.spec is not None
-        else None
-        for a in pre_ag_param_arrays
-    ]
+    if logical_partition_spec is not None:
+      def _extract_pre_ag_shds():
+        shds: list[NamedSharding | None] = []
+
+        def _visit(var_or_val, spec):
+          if isinstance(var_or_val, nnx.Variable):
+            if not _is_trainable_param(None, var_or_val):
+              return
+          if isinstance(spec, P) and len(spec) >= 1:
+            phys = logical_to_mesh_axes(P(*spec[1:]), self.mesh, rules=self.config.logical_axis_rules)
+            shds.append(NamedSharding(self.mesh, phys))
+          else:
+            shds.append(None)
+
+        def _leaf(x):
+          return isinstance(x, (nnx.Variable, P)) or x is None
+
+        jax.tree.map(_visit, static_all, logical_partition_spec, is_leaf=_leaf)
+        return shds
+
+      cand_shds = _extract_pre_ag_shds()
+      pre_ag_shardings_0 = cand_shds if len(cand_shds) == len(pre_ag_param_arrays) else [None] * len(pre_ag_param_arrays)
+    else:
+      pre_ag_shardings_0 = [
+          NamedSharding(self.mesh, P(*jax.typeof(a).sharding.spec[1:]))
+          if getattr(jax.typeof(a), "sharding", None) is not None and jax.typeof(a).sharding.spec is not None
+          else None
+          for a in pre_ag_param_arrays
+      ]
 
     ungathered_static_all = static_all
     if self.config.pipeline_fsdp_ag_once and logical_partition_spec is not None:
@@ -1820,7 +1843,12 @@ class NNXVPipeline(PipelineBase):
       ) = carry
 
       aligned_din = reverse_stream(fin_din_stream)
-      d_inputs = jnp.reshape(aligned_din, inputs_mb.shape, out_sharding=jax.typeof(inputs_mb).sharding)
+      d_inputs = jnp.reshape(
+          aligned_din,
+          inputs_mb.shape,
+          out_sharding=jax.typeof(inputs_mb).sharding if pipeline_self.config.shard_mode == ShardMode.EXPLICIT else None,
+      )
+      d_inputs = pipeline_self._maybe_shard_with_name(d_inputs, NamedSharding(pipeline_self.mesh, stages_spec))
 
       fin_sown = (
           pipeline_utils.finalize_v_sown_accumulators(fin_m0, fin_m1, sown_zeros, sown_td, M, stop_grad=True)
@@ -1832,13 +1860,15 @@ class NNXVPipeline(PipelineBase):
       p1_dtypes = tuple(p.dtype for p in p1_arrs)
       tail_dtypes = tuple(tp.dtype for tp in tail_params)
       in_dtype = inputs_mb.dtype
+      sown_meta_box["dtypes"] = (p0_dtypes, p1_dtypes, tail_dtypes, in_dtype)
 
-      residuals = (fin_ap0, fin_ap1, fin_atail, d_inputs, p0_dtypes, p1_dtypes, tail_dtypes, in_dtype)
+      residuals = (fin_ap0, fin_ap1, fin_atail, d_inputs)
       return (fin_loss, fin_t_met, fin_sown), residuals
 
     # ---- `custom_vjp` Backward ----
     def run_bwd(_, residuals, g_out):
-      fin_ap0, fin_ap1, fin_atail, d_inputs, p0_dtypes, p1_dtypes, tail_dtypes, in_dtype = residuals
+      fin_ap0, fin_ap1, fin_atail, d_inputs = residuals
+      p0_dtypes, p1_dtypes, tail_dtypes, in_dtype = sown_meta_box["dtypes"]
       g_loss = jnp.asarray(g_out[0], dtype=jnp.float32)
 
       with jax.named_scope("zbv_grad_reduce_scatter"):
