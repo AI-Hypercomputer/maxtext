@@ -528,8 +528,8 @@ class VPipelineTest(unittest.TestCase):
             lb_per_slot[(k_idx, s_idx)] = jnp.reshape(lb_vals[0], ())
           for p_key, val in jax.tree_util.tree_leaves_with_path(sown):
             keys = _path_to_keys(p_key)
-            if keys and keys[-1] == "moe_bias_updates":
-              bias_per_slot[(k_idx, s_idx)] = jnp.asarray(val)
+            if "moe_bias_updates" in keys:
+              bias_per_slot[(k_idx, s_idx)] = jnp.reshape(jnp.asarray(val), (config.num_experts,))
         return h, lb_per_slot, bias_per_slot
 
       # 1. Forward-only V (`tail=None`) vs sequential `2S`-layer non-PP reference.
@@ -776,30 +776,29 @@ class VPipelineTest(unittest.TestCase):
             )
 
           if config.decoder_block == "deepseek" and config.routed_bias:
-            # Verify V-sown `moe_bias_updates` [2, S, E] matches sequential per-layer expert counts mapped into [2, S, E].
+            # Verify V-sown `moe_bias_updates` [2, S, E] (raw per-expert token counts summed over microbatches)
+            # matches sequential per-layer expert counts mapped into [2, S, E] (`single_stage` shares `config` with
+            # `using_pipeline_parallelism == True`, so both emit raw per-expert counts).
             v_bias_updates = None
             for p_key, val in jax.tree_util.tree_leaves_with_path(v_sown):
               keys = _path_to_keys(p_key)
-              if keys and keys[-1] == "moe_bias_updates":
+              if "moe_bias_updates" in keys:
                 v_bias_updates = np.asarray(val, dtype=np.float32)
                 break
             self.assertIsNotNone(v_bias_updates, "Expected sown moe_bias_updates from DeepSeekMoELayer")
             assert v_bias_updates is not None
             self.assertEqual(v_bias_updates.shape, (2, num_stages, config.num_experts))
+            self.assertGreater(float(np.sum(v_bias_updates)), 0.0)
             expected_counts = np.zeros((2, num_stages, config.num_experts), dtype=np.float32)
             for k_idx in range(2):
               for s_idx in range(num_stages):
-                # In non-PP, `s_bias_map[(k, s)]` is already decoded `sign(mean(c) - c) * rate`; compare decoded updates!
                 expected_counts[k_idx, s_idx] = np.asarray(s_bias_map[(k_idx, s_idx)], dtype=np.float32)
-            v_decoded = np.sign(np.mean(v_bias_updates, axis=-1, keepdims=True) - v_bias_updates) * (
-                config.routed_bias_update_rate
-            )
             np.testing.assert_allclose(
-                v_decoded,
+                v_bias_updates,
                 expected_counts,
                 rtol=1e-5,
-                atol=1e-6,
-                err_msg=f"Decoded moe_bias_updates mismatch vs sequential 2S ({config.pipeline_schedule})",
+                atol=1e-5,
+                err_msg=f"Raw moe_bias_updates counts mismatch vs sequential 2S ({config.pipeline_schedule})",
             )
 
   # -------------------------------------------------------------------------
@@ -1658,7 +1657,7 @@ class VPipelineTest(unittest.TestCase):
         self._audit_standalone_pure_w_hlo(cfg_w)
 
   # -------------------------------------------------------------------------
-  # Real TPU Hardware (`v6e-4`, `~/bin/tpu-run`) Parity & Megablox Suite
+  # Real TPU Hardware Parity & Megablox Suite
   # -------------------------------------------------------------------------
 
   @pytest.mark.tpu_only

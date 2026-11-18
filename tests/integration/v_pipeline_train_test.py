@@ -301,7 +301,7 @@ class VPipelineTrainTest(unittest.TestCase):
     )
 
   # -------------------------------------------------------------------------
-  # Real TPU Hardware (`v6e-4`, `~/bin/tpu-run`) 30-Step Training Parity Suite
+  # Real TPU Hardware 30-Step Training Parity Suite
   # -------------------------------------------------------------------------
 
   @pytest.mark.tpu_only
