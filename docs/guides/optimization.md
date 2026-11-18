@@ -63,6 +63,13 @@ Overlap the FSDP all-gather of the next layer's weights with the current layer's
 
 Measured HLO and xprof comparison of `shard_mode: explicit` against `shard_mode: auto` on the onboarded models.
 ```
+
+```{grid-item-card} 🔗 Pipeline Parallelism Schedules
+:link: optimization/pipeline_parallelism
+:link-type: doc
+
+Configure GPipe, Circular, and V-shaped (`1f1b_v`, `zb_v`, `dualpipe_v`) SPMD pipeline schedules.
+```
 ````
 
 ```{toctree}
@@ -72,6 +79,7 @@ maxdepth: 1
 ---
 optimization/custom_model.md
 optimization/sharding.md
+optimization/pipeline_parallelism.md
 optimization/fsdp_prefetch.md
 optimization/custom_mesh_and_rule.md
 optimization/pallas_kernels_performance.md

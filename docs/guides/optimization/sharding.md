@@ -360,7 +360,14 @@ Note: The batch $B$ cancels in above arithmetic intensity - the batch dimension 
 
 ## Pipeline Parallelism (PP)
 
-Shard the weights and computation by layers. There are many flavors of pipelining, MaxText current supports `gPipe` and `circular pipelines`, which are discussed below
+Shard the weights and computation by layers. MaxText selects the pipeline execution schedule via `pipeline_schedule`:
+
+- `"gpipe"` *(default)*: Runs all microbatches forward before running backward (`GPipe` when `num_pipeline_repeats == 1`, and `circular` pipelining when `num_pipeline_repeats > 1`).
+- `"1f1b_v"`: One-forward-one-backward V-shaped schedule (`num_pipeline_repeats == 2`).
+- `"zb_v"`: Zero-bubble V-shaped schedule splitting backward into activation gradients (`B`) and deferred weight gradients (`W`).
+- `"dualpipe_v"`: V-shaped schedule fusing `B + W` during the steady-state core and splitting `B` and `W` only during pipeline fill and drain.
+
+See [Pipeline Parallelism Schedules](pipeline_parallelism.md) for a detailed guide to configuring and tuning `pipeline_schedule`.
 
 ### Why Pipeline Parallelism?
 
@@ -380,9 +387,26 @@ Circular pipelining also shards layers across stages, but the layers “wrap” 
 
 There is a tradeoff of using many `repeats` - more `repeats` creates a schedule with a smaller bubble, however it also requires more `PP` comms between stages. The limiting case `repeats=1` is a gPipe schedule with minimal communication overhead, but maximal bubble. Ideally the `PP` comms are overlapped as long as there is enough compute, however achieving overlap is a challenging problem for the compiler. To break the data dependency of the circular transfer (last stage to first), the number of microbatches must exceed the number of stages, and thus we generally recommend `num_pipeline_microbatches = 2 * PP`.
 
-### Other Pipeline Schedules
+### V-Shaped Pipeline Schedules (`1f1b_v`, `zb_v`, `dualpipe_v`)
 
-We are actively investing in Multiple Program Multiple Data (`MPMD`) style jax to support fancier pipeline schedules such as 1F1B and dualpipe which can achieve smaller bubbles while using less `PP` comms. Currently we only support `gPipe` and `circular pipelines`.
+V-shaped schedules fold `2 * PP` layer chunks into a bidirectional "V" across `PP` stages (`num_pipeline_repeats: 2`): stage `s` holds chunk `0` (layer `s`) and chunk `1` (layer `2 * PP - 1 - s`). Every microbatch enters at stage `0`, advances `0 -> PP - 1`, turns around locally on stage `PP - 1`, and returns `PP - 1 -> 0` where the output head and cross-entropy loss are evaluated one microbatch at a time (token-sharded across all `PP` stages).
+
+Compared to `"gpipe"` circular schedules:
+
+1. **$O(\text{PP})$ activation memory instead of $O(M)$:** Interleaving forward (`F`) and backward (`B`) keeps at most `2 * PP + 1` half-stage residual slots live per stage regardless of `num_pipeline_microbatches` ($M$), and materializes vocabulary logits for one microbatch at a time instead of the full global batch.
+2. **Nearest-neighbor transfers only:** All activation and cotangent `collective-permute` operations occur strictly between adjacent stages `(s, s +- 1)`, eliminating wrap-around `(PP - 1 -> 0)` transfers and overlapping communication behind paired `F` / `B` compute at `forwarding_delay = 1`.
+3. **Zero weight-gradient bubble (`zb_v` and `dualpipe_v`):**
+   - `1f1b_v` computes input gradients (`B`) and weight gradients (`W`) together in a single coupled VJP pass.
+   - `zb_v` splits `B` and `W`, pushing compact activation/cotangent tapes into a short per-stage FIFO (depth $\lceil \text{PP}/2 \rceil + 1$) and popping `W` only on steps where every stage has valid weight-gradient work.
+   - `dualpipe_v` fuses `B + W` directly during the steady-state core (avoiding FIFO traffic while all stages are active in both `F` and `B` and providing extra compute to overlap Mixture-of-Experts `ragged_all_to_all` collectives) while splitting `B` and `W` during warmup and cooldown.
+
+Key requirements when `pipeline_schedule` is `"1f1b_v"`, `"zb_v"`, or `"dualpipe_v"`:
+
+- `ici_pipeline_parallelism * dcn_pipeline_parallelism >= 2` and `num_pipeline_repeats: 2`.
+- `max_target_length` divisible by the number of pipeline stages (`PP`), and `num_pipeline_microbatches` divisible by `PP`.
+- `pipeline_fsdp_ag_per_repeat: False` (use `pipeline_fsdp_ag_once: True` when sharding weights over FSDP) and `pipeline_delay_activation_forwarding: False`.
+- `set_remat_policy_on_pipeline_iterations: True`, `shard_mode: "auto"`, `quantization: ""`, `mtp_num_layers: 0`, and `num_vocab_tiling: 1`.
+- For `"zb_v"` and `"dualpipe_v"`: `scan_layers_per_stage: False` and `moe_dropless_fallback` not `"layer"`.
 
 ### PP + FSDP/DP
 
