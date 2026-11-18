@@ -539,6 +539,20 @@ pipeline_fsdp_ag_once: false # If set to true then all gather all of the weights
 # to only one stage's worth, however we only execute one all-gather and reduce across per repeat, as opposed
 # to every microbatch. This is similar to zero-1 sharding, since we also don't need to all gather the FSDP weights in the backward pass.
 # An alternative to setting this to true may be to replace any FSDP with DP and use optimizer offloading if necessary.
+# Pipeline schedule (only with ici/dcn_pipeline_parallelism > 1).
+#  "gpipe": all microbatches forward, then all backward. This is GPipe when num_pipeline_repeats == 1 and
+#           circular when > 1 (the existing behavior; default).
+#  V-shaped schedules fold the 2 * num_stages pipelined layers into a "V": stage s runs layer s and layer
+#  2 * num_stages - 1 - s, so microbatches enter and leave at stage 0 and every activation/gradient transfer is
+#  between neighboring stages. They interleave the forward and backward passes of different microbatches
+#  (activation memory O(num_stages) instead of O(num_pipeline_microbatches)) and compute the output head and loss
+#  one microbatch at a time inside the pipeline. They require num_pipeline_repeats == 2.
+#  "1f1b_v":     one-forward-one-backward V schedule; weight gradients are computed with input gradients.
+#  "zb_v":       zero-bubble V schedule; input gradients (B) and weight gradients (W) are computed separately and W
+#                runs only in steps where every stage has weight-gradient work.
+#  "dualpipe_v": like "zb_v", but B and W run together while every stage is busy; they are split only during
+#                pipeline fill and drain.
+pipeline_schedule: "gpipe"
 pipeline_fsdp_ag_per_repeat: false
 # Pipeline weight prefetching per repeat is an advanced SPMD pipeline parallelism improvement technique
 # When enabled, it prefetches necessary weight gathering ahead of microbatched computation, therefore reducing collectives

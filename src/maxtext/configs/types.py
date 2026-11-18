@@ -239,6 +239,15 @@ class ElasticGlobalBatchSizeMode(str, Enum):
   CONSTANT_PADDED = "constant_padded"
 
 
+class PipelineSchedule(str, Enum):
+  """Supported pipeline parallelism execution schedules."""
+
+  GPIPE = "gpipe"
+  ONE_F_ONE_B_V = "1f1b_v"
+  ZB_V = "zb_v"
+  DUALPIPE_V = "dualpipe_v"
+
+
 # ----------------------------------------------------------------------------
 # Pydantic models for configuration
 # ----------------------------------------------------------------------------
@@ -2525,6 +2534,13 @@ class IciParallelism(BaseModel):
 class PipelineParallelism(BaseModel):
   """Configuration for pipeline parallelism."""
 
+  pipeline_schedule: PipelineSchedule = Field(
+      PipelineSchedule.GPIPE,
+      description=(
+          "Pipeline execution schedule: 'gpipe' (all-forward-then-all-backward; circular when"
+          " num_pipeline_repeats > 1), '1f1b_v', 'zb_v', or 'dualpipe_v'."
+      ),
+  )
   pipeline_fsdp_ag_per_repeat: bool = Field(
       False,
       description="Enable weight prefetching for circular pipeline parallelism.",
@@ -5290,6 +5306,134 @@ class MaxTextConfig(
         f"{reason}. Diagonal sub-tile skipping requires a pure causal mask."
     )
 
+  def _validate_v_pipeline_schedule(self, num_stages: int) -> None:
+    """Validates configuration invariants for V-shaped pipeline schedules (1f1b_v, zb_v, dualpipe_v)."""
+    sched = self.pipeline_schedule.value
+    if num_stages < 2:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires pipeline parallelism with num_stages >= 2, got num_stages={num_stages}."
+      )
+    if self.pipeline_parallel_layers <= 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires pipeline_parallel_layers > 0, got {self.pipeline_parallel_layers}."
+      )
+    if self.num_pipeline_repeats != 2:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires num_pipeline_repeats == 2, got {self.num_pipeline_repeats}."
+      )
+    expected_layers = num_stages * self.num_pipeline_repeats * self.num_layers_per_pipeline_stage
+    if expected_layers != self.pipeline_parallel_layers:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires num_stages ({num_stages}) * num_pipeline_repeats "
+          f"({self.num_pipeline_repeats}) * num_layers_per_pipeline_stage ({self.num_layers_per_pipeline_stage}) == "
+          f"pipeline_parallel_layers ({self.pipeline_parallel_layers})."
+      )
+    if self.pipeline_fsdp_ag_per_repeat:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} does not support pipeline_fsdp_ag_per_repeat=True; "
+          "use pipeline_fsdp_ag_once=True instead."
+      )
+    if self.pipeline_delay_activation_forwarding:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} does not support pipeline_delay_activation_forwarding=True."
+      )
+    if not self.set_remat_policy_on_pipeline_iterations:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires set_remat_policy_on_pipeline_iterations=True."
+      )
+    shard_mode_val = str(getattr(self.shard_mode, "value", self.shard_mode)).lower()
+    if shard_mode_val != ShardMode.AUTO.value:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires shard_mode='auto', got shard_mode={shard_mode_val!r}."
+      )
+    if self.quantization:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} does not support quantization (got quantization={self.quantization!r})."
+      )
+    if self.mtp_num_layers != 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires mtp_num_layers == 0, got {self.mtp_num_layers}."
+      )
+    if self.num_vocab_tiling != 1:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires num_vocab_tiling == 1, got {self.num_vocab_tiling}."
+      )
+    if self.use_indexer and self.indexer_loss_scaling_factor > 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} does not support indexer loss "
+          "(use_indexer=True with indexer_loss_scaling_factor > 0)."
+      )
+    if self.training_objective != "causal_lm":
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires training_objective='causal_lm', got {self.training_objective!r}."
+      )
+    if self.use_multimodal:
+      raise ValueError(f"pipeline_schedule={sched!r} does not support use_multimodal=True.")
+    decoder_block_val = str(getattr(self.decoder_block, "value", self.decoder_block)).lower()
+    if decoder_block_val == DecoderBlockType.DEEPSEEK.value:
+      max_pp_layers = self.num_decoder_layers - self.first_num_dense_layers
+      if self.pipeline_parallel_layers > max_pp_layers:
+        raise ValueError(
+            f"pipeline_schedule={sched!r} for deepseek requires pipeline_parallel_layers "
+            f"({self.pipeline_parallel_layers}) <= num_decoder_layers - first_num_dense_layers ({max_pp_layers})."
+        )
+    elif self.pipeline_parallel_layers != self.num_decoder_layers:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires pipeline_parallel_layers ({self.pipeline_parallel_layers}) == "
+          f"num_decoder_layers ({self.num_decoder_layers}) for decoder_block={decoder_block_val!r} "
+          "(post-pipeline layers are unsupported)."
+      )
+    if self.mhc_expansion_rate != 1:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires mhc_expansion_rate == 1, got {self.mhc_expansion_rate}."
+      )
+    if decoder_block_val == DecoderBlockType.DEEPSEEK4.value and self.first_num_hash_layers != 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires first_num_hash_layers == 0 for deepseek4, "
+          f"got {self.first_num_hash_layers}."
+      )
+    if self.num_pipeline_microbatches <= 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires num_pipeline_microbatches > 0, got {self.num_pipeline_microbatches}."
+      )
+    if self.num_pipeline_microbatches % num_stages != 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires num_pipeline_microbatches ({self.num_pipeline_microbatches}) "
+          f"to be divisible by num_stages ({num_stages})."
+      )
+    if self.micro_batch_size_to_train_on > 0 and self.micro_batch_size_to_train_on % self.num_pipeline_microbatches != 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires micro_batch_size_to_train_on ({self.micro_batch_size_to_train_on}) "
+          f"to be divisible by num_pipeline_microbatches ({self.num_pipeline_microbatches})."
+      )
+    if self.max_target_length % num_stages != 0:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires max_target_length ({self.max_target_length}) "
+          f"to be divisible by num_stages ({num_stages})."
+      )
+    if self.eval_per_device_batch_size != self.per_device_batch_size:
+      raise ValueError(
+          f"pipeline_schedule={sched!r} requires eval_per_device_batch_size ({self.eval_per_device_batch_size}) == "
+          f"per_device_batch_size ({self.per_device_batch_size})."
+      )
+    if self.pipeline_schedule in (PipelineSchedule.ZB_V, PipelineSchedule.DUALPIPE_V):
+      if self.scan_layers_per_stage:
+        raise ValueError(f"pipeline_schedule={sched!r} requires scan_layers_per_stage=False.")
+      if self.moe_dropless_fallback == "layer":
+        raise ValueError(f"pipeline_schedule={sched!r} does not support moe_dropless_fallback='layer'.")
+      if self.num_moe_emb_chunks > 1:
+        raise ValueError(
+            f"pipeline_schedule={sched!r} requires num_moe_emb_chunks <= 1, got {self.num_moe_emb_chunks}."
+        )
+      if self.num_moe_token_chunks > 1:
+        raise ValueError(
+            f"pipeline_schedule={sched!r} requires num_moe_token_chunks <= 1, got {self.num_moe_token_chunks}."
+        )
+      if self.use_ring_of_experts:
+        raise ValueError(f"pipeline_schedule={sched!r} requires use_ring_of_experts=False.")
+      if self.use_te_grouped_gemm:
+        raise ValueError(f"pipeline_schedule={sched!r} requires use_te_grouped_gemm=False.")
+
   def validate_num_moe_emb_chunks(self):
     """
     Validates that num_moe_emb_chunks is used with supported settings.
@@ -6130,7 +6274,20 @@ class MaxTextConfig(
       else:
         self.pipeline_parallel_layers = self.num_decoder_layers
 
+    if isinstance(self.pipeline_schedule, str):
+      self.pipeline_schedule = PipelineSchedule(self.pipeline_schedule.lower())
+    is_v_schedule = self.pipeline_schedule in (
+        PipelineSchedule.ONE_F_ONE_B_V,
+        PipelineSchedule.ZB_V,
+        PipelineSchedule.DUALPIPE_V,
+    )
     self.using_pipeline_parallelism = self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1
+    if is_v_schedule and not self.using_pipeline_parallelism:
+      num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
+      raise ValueError(
+          f"pipeline_schedule={self.pipeline_schedule.value!r} requires pipeline parallelism with "
+          f"num_stages >= 2, got num_stages={num_stages}."
+      )
     _validate_remat_policy(
         self.remat_policy,
         prefetch_fsdp_weights=self.prefetch_fsdp_weights,
@@ -6138,17 +6295,32 @@ class MaxTextConfig(
     )
     if self.using_pipeline_parallelism:
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
+      if is_v_schedule and num_stages < 2:
+        raise ValueError(
+            f"pipeline_schedule={self.pipeline_schedule.value!r} requires pipeline parallelism with "
+            f"num_stages >= 2, got num_stages={num_stages}."
+        )
       if self.num_pipeline_repeats == -1:
         num_pipeline_repeats, remainder = divmod(
             self.pipeline_parallel_layers,
             num_stages * self.num_layers_per_pipeline_stage,
         )
+        if remainder and is_v_schedule:
+          raise ValueError(
+              f"The number of layers per stage ({self.num_layers_per_pipeline_stage}) times the number of stages "
+              f"({num_stages}) must divide pipeline_parallel_layers ({self.pipeline_parallel_layers})."
+          )
         assert not remainder, (
             f"The number of layers per stage ({self.num_layers_per_pipeline_stage}) times the number of stages "
             f"({num_stages}) must divide the number of pipeline_parallel_layers which defaults to decoder layers "
             f"({self.pipeline_parallel_layers}) "
         )
         self.num_pipeline_repeats = num_pipeline_repeats
+
+      if is_v_schedule:
+        if self.num_pipeline_microbatches == -1 and not self.pipeline_delay_activation_forwarding:
+          self.num_pipeline_microbatches = num_stages
+        self._validate_v_pipeline_schedule(num_stages)
 
       if self.pipeline_fsdp_ag_per_repeat:
         if self.pipeline_unreduced_weight_grads:
@@ -7571,6 +7743,27 @@ class MaxTextConfig(
         "pcp": (1),
     }
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
+
+    if is_v_schedule and self.micro_batch_size_to_train_on and self.micro_batch_size_to_train_on > 0:
+      batch_axes = axes_for_logical(self.logical_axis_rules, "activation_batch") or (
+          "data",
+          "fsdp",
+          "fsdp_transpose",
+          "expert",
+      )
+      ici_devs = self.num_target_devices // max(self.num_slices, 1)
+      ici_spec = prod(size for size in self.ici_parallelism if size != -1)
+      dcn_spec = prod(size for size in self.dcn_parallelism if size != -1)
+      if ici_devs > 0 and ici_spec > 0 and ici_devs % ici_spec == 0 and self.num_slices % max(dcn_spec, 1) == 0:
+        batch_shards = _resolved_axis_product(
+            self.mesh_axes, self.ici_parallelism, ici_devs, batch_axes
+        ) * _resolved_axis_product(self.mesh_axes, self.dcn_parallelism, self.num_slices, batch_axes)
+        microbatch_size = self.micro_batch_size_to_train_on // self.num_pipeline_microbatches
+        if batch_shards > 1 and microbatch_size % batch_shards != 0:
+          raise ValueError(
+              f"pipeline_schedule={self.pipeline_schedule.value!r} requires pipeline microbatch size "
+              f"({microbatch_size}) to be divisible by activation_batch sharding size ({batch_shards})."
+          )
 
     # Zero-1 (`shard_optimizer_over_data`) shards the optimizer moments over the "data"
     # axis on top of whatever layout the parameters already have. FSDP shards the
