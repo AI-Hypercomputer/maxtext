@@ -557,22 +557,46 @@ class DenseGeneral(nnx.Module):
         and kernel_scale is None
         and not is_fp8_dtype(getattr(kernel, "dtype", None))
     )
-    output = _compute_dot_general_nnx(
-        inputs,
-        kernel,
-        norm_axis,
-        contract_ind,
-        self.matmul_precision,
-        quant_dot_general,
-        _initializing,
-        out_sharding,
-        kernel_scale=kernel_scale,
-        compute_dtype=self.dtype,
-        native_fp8_compute=native_fp8_compute,
-        scale_block_size=self.block_size,
-        act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
-        weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+    record_ctx = (
+        zbv_ops.dense_record_context(self.mesh, tuple(self.kernel_axes), slice_bounds)
+        if (zbv_ops.active() == "record" and self.kernel_axes)
+        else None
     )
+    if record_ctx is not None:
+      with record_ctx:
+        output = _compute_dot_general_nnx(
+            inputs,
+            kernel,
+            norm_axis,
+            contract_ind,
+            self.matmul_precision,
+            quant_dot_general,
+            _initializing,
+            out_sharding,
+            kernel_scale=kernel_scale,
+            compute_dtype=self.dtype,
+            native_fp8_compute=native_fp8_compute,
+            scale_block_size=self.block_size,
+            act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
+            weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+        )
+    else:
+      output = _compute_dot_general_nnx(
+          inputs,
+          kernel,
+          norm_axis,
+          contract_ind,
+          self.matmul_precision,
+          quant_dot_general,
+          _initializing,
+          out_sharding,
+          kernel_scale=kernel_scale,
+          compute_dtype=self.dtype,
+          native_fp8_compute=native_fp8_compute,
+          scale_block_size=self.block_size,
+          act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
+          weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+      )
 
     if self.bias is not None:
       bias = jnp.asarray(self.bias[...], self.dtype)

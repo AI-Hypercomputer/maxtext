@@ -321,6 +321,9 @@ def num_moe_lb_loss_sites(config: Any) -> int:
   raw_block = getattr(config, "decoder_block", DecoderBlockType.DEFAULT)
   block = DecoderBlockType(raw_block) if isinstance(raw_block, str) else raw_block
   num_layers = int(config.num_decoder_layers)
+  using_pp = bool(getattr(config, "using_pipeline_parallelism", False))
+  real_pp = int(getattr(config, "real_pipeline_parallel_layers", -1))
+  pp_layers = int(getattr(config, "pipeline_parallel_layers", num_layers))
 
   if block in {
       DecoderBlockType.MIXTRAL,
@@ -331,6 +334,12 @@ def num_moe_lb_loss_sites(config: Any) -> int:
       DecoderBlockType.GEMMA4,
       DecoderBlockType.GPT_OSS,
   }:
+    if using_pp and real_pp > 0:
+      outside = max(0, num_layers - pp_layers)
+      eff = outside + real_pp
+      if block == DecoderBlockType.GPT_OSS and getattr(config, "scan_layers", False):
+        eff *= max(1, int(getattr(config, "inhomogeneous_layer_cycle_interval", 1)))
+      return eff
     return num_layers
 
   if block in {
@@ -339,6 +348,9 @@ def num_moe_lb_loss_sites(config: Any) -> int:
       DecoderBlockType.HY4,
   }:
     first_dense = int(getattr(config, "first_num_dense_layers", 0))
+    if using_pp and real_pp > 0:
+      outside_moe = max(0, (num_layers - first_dense) - pp_layers)
+      return outside_moe + real_pp
     return max(0, num_layers - first_dense)
 
   if block == DecoderBlockType.DEEPSEEK4:

@@ -226,7 +226,10 @@ class PipelineBase(nnx.Module):
     """Returns the pipeline remat policy for this pipeline."""
     if self.config.remat_policy == "custom":
       return self.remat_policy
-    save_input_policy = jax.checkpoint_policies.save_only_these_names("iteration_input", "decoder_layer_input")
+    if self.config.num_layers_per_pipeline_stage > 1:
+      save_input_policy = jax.checkpoint_policies.save_only_these_names("iteration_input")
+    else:
+      save_input_policy = jax.checkpoint_policies.save_only_these_names("iteration_input", "decoder_layer_input")
     if self.remat_policy is not None:
       return jax.checkpoint_policies.save_from_both_policies(self.remat_policy, save_input_policy)
     return save_input_policy
@@ -874,6 +877,32 @@ class PipelineBase(nnx.Module):
 
     # Merge the batched states back into the module
     self.layers = nnx.merge(graphdef, params, rest)
+
+    real_pp = int(getattr(config, "real_pipeline_parallel_layers", -1))
+    if real_pp > 0 and hasattr(self.layers, "last_layer_active"):
+      r_cnt = int(config.num_pipeline_repeats)
+      s_cnt = int(self.num_stages)
+      l_max = int(config.num_layers_per_pipeline_stage)
+      c_cnt = r_cnt * s_cnt
+      n_inactive = c_cnt * l_max - real_pp
+      if not 0 <= n_inactive < c_cnt:
+        raise ValueError(
+            f"Invalid masked tail count: num_chunks={c_cnt}, num_layers_per_pipeline_stage={l_max}, "
+            f"real_pipeline_parallel_layers={real_pp} -> n_inactive={n_inactive} (must be in [0, {c_cnt}))."
+        )
+      # Store in standard `(R, S)` circular order here; `NNXVPipeline.__init__` swizzles
+      # all `(2, S, ...)` variables (including `last_layer_active`) into V-storage `(k, s)`.
+      seq_active = jnp.arange(c_cnt, dtype=jnp.int32) < (c_cnt - n_inactive)
+      mask_arr = jnp.reshape(seq_active, (r_cnt, s_cnt)) if r_cnt > 1 else seq_active
+      shd = NamedSharding(self.mesh, P(None, "stage") if r_cnt > 1 else P("stage"))
+      cur_val = self.layers.last_layer_active.get_value()
+      if isinstance(cur_val, jax.core.Tracer) or isinstance(mask_arr, jax.core.Tracer):
+        sharded_mask = self._maybe_shard_with_name(mask_arr, shd)
+      else:
+        sharded_mask = jax.device_put(mask_arr, shd)
+      logical_mask_axes = ("circular_repeats", "layers") if r_cnt > 1 else ("layers",)
+      self.layers.last_layer_active.set_metadata(out_sharding=logical_mask_axes)
+      self.layers.last_layer_active.set_value(sharded_mask)
 
 
 class NNXPipeline(PipelineBase):

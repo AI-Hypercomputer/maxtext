@@ -23,7 +23,7 @@ from flax import nnx
 
 from maxtext.common.common_types import ShardMode
 
-ROUTED_MOE_MODULE_NAMES = ("MoeBlock_0", "moe_block", "routed_experts")
+ROUTED_MOE_MODULE_NAMES = ("MoeBlock_0", "moe_block", "routed_experts", "GptOssMlp")
 DROPPED_V_SOWN_METRICS = ("selected_experts",)
 
 
@@ -341,7 +341,11 @@ def create_gradient_accumulation_scan(
     g_lightweight, g_bsw = g_final_state
     d_init_lightweight, d_init_bsw = scan_vjp_fun(g_lightweight)
 
-    d_init_bsw = jax.tree.map(lambda d, g: d + g if hasattr(d, "shape") else d, d_init_bsw, g_bsw)
+    d_init_bsw = jax.tree.map(
+        lambda d, g: d + g if hasattr(d, "shape") and getattr(d, "dtype", None) != jax.dtypes.float0 else d,
+        d_init_bsw,
+        g_bsw,
+    )
 
     return (d_init_lightweight, d_init_bsw, None, None)
 
@@ -349,17 +353,22 @@ def create_gradient_accumulation_scan(
   return run_pipeline_microbatches_custom
 
 
+class StageActiveMaskVar(nnx.Variable):
+  """Static per-(repeat, stage) boolean mask marking whether the trailing layer slot is active."""
+
+
 def is_static_param(path, v):
-  """Predicate matching nnx.Param, FP8 _overwrite_with_gradient and MoEBiasVar variables.
+  """Predicate matching nnx.Param, FP8 _overwrite_with_gradient, MoEBiasVar, and StageActiveMaskVar.
 
   Used throughout the pipeline to split state into loop-invariant weights vs other state.
-  MoEBiasVar (DeepSeek's aux-loss-free routing bias) is not differentiated, but it is
-  read-only inside the forward pass, so it is staged per layer like a weight.
+  MoEBiasVar and StageActiveMaskVar are not differentiated, but are read-only inside the
+  forward pass, so they are staged per layer like weights.
   Must be consistent everywhere to prevent tree structure mismatches.
   """
-  return isinstance(v, nnx.Param) or type(v).__name__ in (
+  return isinstance(v, (nnx.Param, StageActiveMaskVar)) or type(v).__name__ in (
       "_overwrite_with_gradient",
       "MoEBiasVar",
+      "StageActiveMaskVar",
   )
 
 

@@ -346,7 +346,14 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       lb_losses = jnp.concatenate(moe_lb_losses)
       # Megatron-LM (MoEAuxLossAutoScaler) adds every MoE layer's aux loss to the objective, so routers
       # that use its seq_aux_loss sum over layers (decoder + MTP); other routers keep the average.
-      moe_lb_loss = jnp.sum(lb_losses) if moe.uses_megatron_seq_aux_loss(config) else jnp.mean(lb_losses)
+      if moe.uses_megatron_seq_aux_loss(config):
+        moe_lb_loss = jnp.sum(lb_losses)
+      elif getattr(config, "using_pipeline_parallelism", False) and getattr(config, "real_pipeline_parallel_layers", -1) > 0:
+        from maxtext.layers import pipeline_tail  # pylint: disable=import-outside-toplevel
+
+        moe_lb_loss = jnp.sum(lb_losses) / max(1, pipeline_tail.num_moe_lb_loss_sites(config))
+      else:
+        moe_lb_loss = jnp.mean(lb_losses)
       loss = _add_aux_loss(loss, moe_lb_loss)
     else:
       max_logging.debug("\nNo MoE load balance loss found. Defaulting to 0.0.")

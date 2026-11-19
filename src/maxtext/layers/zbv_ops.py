@@ -162,9 +162,10 @@ def _is_aval_leaf(x: Any) -> bool:
 class _RecordState:
   """Mutable state active during `record_scope` or `shard_map_record_scope`."""
 
-  def __init__(self, *, dedup_lhs: bool = True):
+  def __init__(self, *, dedup_lhs: bool = True, mesh: Mesh | None = None):
     self.mode: Mode = "record"
     self.dedup_lhs = dedup_lhs
+    self.mesh = mesh
     self.records: list[RecordItem] = []
     self._live_refs: list[Any] = []
     self._seen_lhs: dict[tuple[Any, ...], int] = {}
@@ -268,6 +269,23 @@ _STATE: contextvars.ContextVar[_RecordState | _BState | _WState | _WCaptureState
     "zbv_ops_state", default=None
 )
 _SHARD_LOCAL: contextvars.ContextVar[bool] = contextvars.ContextVar("zbv_ops_shard_local", default=False)
+_DENSE_RECORD_CTX: contextvars.ContextVar[tuple[Mesh | None, tuple[Any, ...], Any] | None] = contextvars.ContextVar(
+    "zbv_ops_dense_record_ctx", default=None
+)
+
+
+@contextlib.contextmanager
+def dense_record_context(
+    mesh: Mesh | None,
+    kernel_axes: tuple[Any, ...],
+    slice_bounds: Any = None,
+) -> Iterator[None]:
+  """Provides `DenseGeneral` logical kernel axes during `record_scope` for TP cotangent tape sharding."""
+  tok = _DENSE_RECORD_CTX.set((mesh, kernel_axes, slice_bounds))
+  try:
+    yield
+  finally:
+    _DENSE_RECORD_CTX.reset(tok)
 
 
 def active() -> Mode | None:
@@ -363,14 +381,14 @@ def local_dot_wgrad(
 
 
 @contextlib.contextmanager
-def record_scope(*, dedup_lhs: bool = True) -> Iterator[list[RecordItem]]:
+def record_scope(*, dedup_lhs: bool = True, mesh: Mesh | None = None) -> Iterator[list[RecordItem]]:
   """Records `TapeRecord` / `ShardMapRecord` descriptors during `jax.eval_shape`.
 
   Note: pass a fresh lambda to `jax.eval_shape(lambda *a: fn(*a), ...)` (or call
   `zbv_ops.record(fn, *args)`) so JAX's `eval_shape` cache does not reuse a trace
   recorded outside `record_scope`.
   """
-  st = _RecordState(dedup_lhs=dedup_lhs)
+  st = _RecordState(dedup_lhs=dedup_lhs, mesh=mesh)
   tok = _STATE.set(st)
   try:
     yield st.records
@@ -805,6 +823,83 @@ def _w_dot_contrib_bwd(cfg: DotConfig, res, g: jax.Array):
 _w_dot_contrib.defvjp(_w_dot_contrib_fwd, _w_dot_contrib_bwd)
 
 
+def _axes_set(entry: Any) -> set[str]:
+  if entry is None:
+    return set()
+  if isinstance(entry, (tuple, list)):
+    return {str(a) for a in entry if a is not None}
+  return {str(entry)}
+
+
+def _infer_auto_dot_specs(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    out: jax.Array,
+    dimension_numbers: Any,
+    mesh: Mesh,
+    kernel_axes: tuple[Any, ...],
+    slice_bounds: Any,
+) -> tuple[PartitionSpec | None, PartitionSpec | None]:
+  """Infers intra-stage `(lhs, dy)` PartitionSpecs from `DenseGeneral` logical kernel axes under `ShardMode.AUTO`."""
+  # pylint: disable=import-outside-toplevel
+  from maxtext.utils import pipeline_utils
+  from maxtext.utils import sharding
+
+  if len(kernel_axes) != rhs.ndim:
+    return None, None
+  k_phys = sharding.logical_to_mesh_axes(PartitionSpec(*kernel_axes), mesh)
+  k_post_ag = pipeline_utils.remove_gathered_mesh_axes(
+      k_phys,
+      False,
+      axes_to_remove=["stage", "fsdp", "fsdp_transpose", "context", "data"],
+  )
+  if slice_bounds is not None and len(k_post_ag) > 0:
+    k_post_ag = PartitionSpec(*k_post_ag[:-1], None)
+  k_post_ag = sharding.adjust_pspec_for_indivisible_shapes(k_post_ag, rhs.shape, mesh)
+
+  bs_spec = sharding.logical_to_mesh_axes(
+      PartitionSpec("stage", "activation_batch", "activation_norm_length"), mesh
+  )
+  b_ax = bs_spec[1] if len(bs_spec) > 1 else None
+  s_ax = bs_spec[2] if len(bs_spec) > 2 else None
+
+  (lhs_c, rhs_c), (lhs_b, rhs_b) = _canonicalize_dim_nums(dimension_numbers)
+  if lhs_b or rhs_b:
+    return None, None
+  lhs_nc = [d for d in range(lhs.ndim) if d not in lhs_c]
+  rhs_nc = [d for d in range(rhs.ndim) if d not in rhs_c]
+
+  lhs_axes: list[Any] = [None] * lhs.ndim
+  out_axes: list[Any] = [None] * out.ndim
+  if len(lhs_nc) >= 1:
+    lhs_axes[lhs_nc[0]] = b_ax
+    out_axes[0] = b_ax
+  if len(lhs_nc) >= 2:
+    lhs_axes[lhs_nc[1]] = s_ax
+    out_axes[1] = s_ax
+
+  lhs_used = set().union(*(_axes_set(a) for a in lhs_axes))
+  out_used = set().union(*(_axes_set(a) for a in out_axes))
+
+  for lc, rc in zip(lhs_c, rhs_c):
+    if rc < len(k_post_ag) and k_post_ag[rc] is not None:
+      cand = k_post_ag[rc]
+      if not (_axes_set(cand) & lhs_used):
+        lhs_axes[lc] = cand
+        lhs_used |= _axes_set(cand)
+
+  for pos, rnc in enumerate(rhs_nc, start=len(lhs_nc)):
+    if rnc < len(k_post_ag) and k_post_ag[rnc] is not None and pos < len(out_axes):
+      cand = k_post_ag[rnc]
+      if not (_axes_set(cand) & out_used):
+        out_axes[pos] = cand
+        out_used |= _axes_set(cand)
+
+  lhs_spec = sharding.adjust_pspec_for_indivisible_shapes(PartitionSpec(*lhs_axes), lhs.shape, mesh)
+  out_spec = sharding.adjust_pspec_for_indivisible_shapes(PartitionSpec(*out_axes), out.shape, mesh)
+  return lhs_spec, out_spec
+
+
 def dot_general(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -843,6 +938,23 @@ def dot_general(
       out_spec = out_sharding
     else:
       out_spec = getattr(getattr(jax.typeof(out), "sharding", None), "spec", None)
+    dense_ctx = _DENSE_RECORD_CTX.get()
+    if dense_ctx is not None:
+      has_intra = lambda sp: sp is not None and any(d is not None for d in sp)
+      if not has_intra(lhs_spec) and not has_intra(out_spec):
+        ctx_mesh, kernel_axes, slice_bounds = dense_ctx
+        eff_mesh = ctx_mesh if ctx_mesh is not None else st.mesh
+        if eff_mesh is not None:
+          inf_lhs, inf_out = _infer_auto_dot_specs(
+              lhs, rhs, out, cfg.dimension_numbers, eff_mesh, kernel_axes, slice_bounds
+          )
+          if inf_lhs is not None or inf_out is not None:
+            lhs_spec, out_spec = inf_lhs, inf_out
+            if lhs_ref is not None:
+              ref_rec = st.records[lhs_ref]
+              ref_lhs_spec = ref_rec.spec[0] if ref_rec.spec is not None else None
+              if ref_lhs_spec != lhs_spec:
+                lhs_ref = None
     if lhs_ref is None:
       slot_avals = (jax.ShapeDtypeStruct(lhs.shape, lhs.dtype), jax.ShapeDtypeStruct(out.shape, out.dtype))
       specs = (lhs_spec, out_spec)

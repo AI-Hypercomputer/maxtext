@@ -2584,6 +2584,20 @@ class PipelineParallelism(BaseModel):
       description="Number of pipeline repeats. Calculated from other params if -1.",
   )
   pipeline_parallel_layers: int = Field(-1, description="Number of layers to pipeline. -1 pipelines all decoder layers.")
+  real_pipeline_parallel_layers: int = Field(
+      -1,
+      description=(
+          "Number of active pipelined layers when padding uneven layer counts across stages and repeats; "
+          "-1 uses pipeline_parallel_layers without masking."
+      ),
+  )
+  pipeline_zbv_shard_local_w: str | bool = Field(
+      "auto",
+      description=(
+          "Controls shard-local unreduced W-gradient accumulation in zb_v/dualpipe_v: "
+          "'auto' (enabled for routed MoE stages or num_layers_per_pipeline_stage < 10), 'true', or 'false'."
+      ),
+  )
   num_pipeline_microbatches: int = Field(
       -1,
       description="Number of microbatches for the pipeline. -1 defaults to num_stages.",
@@ -5360,16 +5374,19 @@ class MaxTextConfig(
     if self.use_multimodal:
       raise ValueError(f"pipeline_schedule={sched!r} does not support use_multimodal=True.")
     decoder_block_val = str(getattr(self.decoder_block, "value", self.decoder_block)).lower()
+    effective_pp_layers = (
+        self.real_pipeline_parallel_layers if self.real_pipeline_parallel_layers > 0 else self.pipeline_parallel_layers
+    )
     if decoder_block_val == DecoderBlockType.DEEPSEEK.value:
       max_pp_layers = self.num_decoder_layers - self.first_num_dense_layers
-      if self.pipeline_parallel_layers > max_pp_layers:
+      if effective_pp_layers > max_pp_layers:
         raise ValueError(
-            f"pipeline_schedule={sched!r} for deepseek requires pipeline_parallel_layers "
-            f"({self.pipeline_parallel_layers}) <= num_decoder_layers - first_num_dense_layers ({max_pp_layers})."
+            f"pipeline_schedule={sched!r} for deepseek requires active pipeline layers "
+            f"({effective_pp_layers}) <= num_decoder_layers - first_num_dense_layers ({max_pp_layers})."
         )
-    elif self.pipeline_parallel_layers != self.num_decoder_layers:
+    elif effective_pp_layers > self.num_decoder_layers:
       raise ValueError(
-          f"pipeline_schedule={sched!r} requires pipeline_parallel_layers ({self.pipeline_parallel_layers}) == "
+          f"pipeline_schedule={sched!r} requires active pipeline layers ({effective_pp_layers}) <= "
           f"num_decoder_layers ({self.num_decoder_layers}) for decoder_block={decoder_block_val!r} "
           "(post-pipeline layers are unsupported)."
       )
@@ -6260,6 +6277,16 @@ class MaxTextConfig(
       else:
         self.pipeline_parallel_layers = self.num_decoder_layers
 
+    if isinstance(self.pipeline_zbv_shard_local_w, bool):
+      self.pipeline_zbv_shard_local_w = "true" if self.pipeline_zbv_shard_local_w else "false"
+    else:
+      self.pipeline_zbv_shard_local_w = str(self.pipeline_zbv_shard_local_w).strip().lower()
+    if self.pipeline_zbv_shard_local_w not in ("auto", "true", "false"):
+      raise ValueError(
+          "pipeline_zbv_shard_local_w must be one of ('auto', 'true', 'false'), "
+          f"got {self.pipeline_zbv_shard_local_w!r}."
+      )
+
     if isinstance(self.pipeline_schedule, str):
       self.pipeline_schedule = PipelineSchedule(self.pipeline_schedule.lower())
     is_v_schedule = self.pipeline_schedule in (
@@ -6286,7 +6313,25 @@ class MaxTextConfig(
             f"pipeline_schedule={self.pipeline_schedule.value!r} requires pipeline parallelism with "
             f"num_stages >= 2, got num_stages={num_stages}."
         )
-      if self.num_pipeline_repeats == -1:
+      if self.real_pipeline_parallel_layers > 0:
+        if self.num_pipeline_repeats == -1:
+          if is_v_schedule:
+            self.num_pipeline_repeats = 2
+          else:
+            self.num_pipeline_repeats = max(
+                1, math.ceil(self.real_pipeline_parallel_layers / (num_stages * self.num_layers_per_pipeline_stage))
+            )
+        num_chunks = num_stages * self.num_pipeline_repeats
+        padded_layers = num_chunks * self.num_layers_per_pipeline_stage
+        if self.pipeline_parallel_layers == self.real_pipeline_parallel_layers and padded_layers != self.pipeline_parallel_layers:
+          self.pipeline_parallel_layers = padded_layers
+        n_inactive = self.pipeline_parallel_layers - self.real_pipeline_parallel_layers
+        if not 0 <= n_inactive < num_chunks:
+          raise ValueError(
+              f"real_pipeline_parallel_layers ({self.real_pipeline_parallel_layers}) with pipeline_parallel_layers "
+              f"({self.pipeline_parallel_layers}) leaves {n_inactive} inactive slots, which must be in [0, {num_chunks})."
+          )
+      elif self.num_pipeline_repeats == -1:
         num_pipeline_repeats, remainder = divmod(
             self.pipeline_parallel_layers,
             num_stages * self.num_layers_per_pipeline_stage,

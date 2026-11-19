@@ -41,7 +41,7 @@ from maxtext.common.common_types import (
     get_weight_dtype,
 )
 from maxtext.configs.types import check_forced_routing_support
-from maxtext.layers import linears, mhc, moe, normalizations, quantizations
+from maxtext.layers import linears, mhc, moe, normalizations, quantizations, zbv_ops
 from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
 from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import Embed, PositionalEmbedding
@@ -480,14 +480,18 @@ class NNXSequentialPipelineStage(nnx.Module):
       model_mode: str,
       *,
       rngs: nnx.Rngs,
+      remat_policy: Any = None,
   ):
     self.config = config
     self.scan_layers = config.scan_layers
     self.num_layers = num_layers
+    self.remat_policy = remat_policy
     # Dynamically assign layers with explicit string names to ensure correct PyTree paths (layers_0)
     for i in range(num_layers):
       layer = layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rngs)
       setattr(self, f"layers_{i}", layer)
+    if getattr(config, "real_pipeline_parallel_layers", -1) > 0:
+      self.last_layer_active = pipeline_utils.StageActiveMaskVar(jnp.bool_(True), out_sharding=())
 
   def __call__(
       self,
@@ -498,17 +502,64 @@ class NNXSequentialPipelineStage(nnx.Module):
       model_mode,
       **kwargs,
   ):
+    zbv_mode = zbv_ops.active()
+    use_sublayer_remat = (
+        self.num_layers > 1
+        and bool(self.config.remat_policy)
+        and self.config.remat_policy != "none"
+        and zbv_mode not in ("record", "w", "w_capture")
+    )
+    apply_tail_mask = (
+        hasattr(self, "last_layer_active")
+        and getattr(self.config, "real_pipeline_parallel_layers", -1) > 0
+        and zbv_mode not in ("w", "w_capture")
+    )
+    prevent_cse = (
+        maxtext_utils.should_prevent_cse_in_remat(self.config) and not self.config.scan_pipeline_iterations
+    )
     for i in range(self.num_layers):
       layer = getattr(self, f"layers_{i}")
-      out = layer(
-          inputs,
-          decoder_segment_ids,
-          decoder_positions,
-          deterministic,
-          model_mode,
-          **kwargs,
-      )
-      inputs = out[0] if isinstance(out, tuple) else out
+      prev_inputs = inputs
+      if use_sublayer_remat:
+        graphdef, state = nnx.split(layer)
+
+        def _pure_layer(st_in, y_in, _gd=graphdef, _idx=i):
+          del _idx
+          mod = nnx.merge(_gd, st_in)
+          out_i = mod(y_in, decoder_segment_ids, decoder_positions, deterministic, model_mode, **kwargs)
+          return out_i, nnx.state(mod)
+
+        ckpt_fn = jax.checkpoint(_pure_layer, policy=self.remat_policy, prevent_cse=prevent_cse)
+        out, new_state = ckpt_fn(state, inputs)
+        nnx.update(layer, new_state)
+      else:
+        out = layer(
+            inputs,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            **kwargs,
+        )
+      next_inputs = out[0] if isinstance(out, tuple) else out
+      if apply_tail_mask and i == self.num_layers - 1:
+        act = self.last_layer_active.get_value()
+        next_inputs = jnp.where(act, next_inputs, prev_inputs)
+        _, layer_sown, _ = nnx.split(layer, nnx.Intermediate, ...)
+        if layer_sown:
+          def _mask_sown_var(v):
+            mask_leaf = lambda a: jnp.where(act, a, jnp.zeros_like(a))
+            if isinstance(v, nnx.Variable):
+              return v.replace(value=jax.tree.map(mask_leaf, v.get_value()))
+            return jax.tree.map(mask_leaf, v)
+
+          masked_sown = jax.tree.map(
+              _mask_sown_var,
+              layer_sown,
+              is_leaf=lambda x: isinstance(x, nnx.Variable),
+          )
+          nnx.update(layer, masked_sown)
+      inputs = next_inputs
     if self.scan_layers:
       return inputs, None
     return inputs
@@ -1181,7 +1232,11 @@ class NNXDecoder(nnx.Module):
     base_stage_cls = decoder_blocks[1] if self.is_deepseek else decoder_blocks[0]
     stage_mesh = pipeline_utils.pipeline_stage_mesh(self.mesh, cfg.shard_mode)
 
-    if cfg.num_layers_per_pipeline_stage == 1:
+    has_masked_tail = (
+        getattr(cfg, "real_pipeline_parallel_layers", -1) > 0
+        and cfg.real_pipeline_parallel_layers < cfg.pipeline_parallel_layers
+    )
+    if cfg.num_layers_per_pipeline_stage == 1 and not has_masked_tail:
       return self._create_single_layer(base_stage_cls, rngs, mesh=stage_mesh)
     elif cfg.scan_layers_per_stage:
       return NNXScannedPipelineStage(
@@ -1201,6 +1256,7 @@ class NNXDecoder(nnx.Module):
         self.quant,
         self.model_mode,
         rngs=rngs,
+        remat_policy=self.get_remat_policy(),
     )
 
   def _create_and_register_layer(self, layer_cls, rngs, base_name, i, **layer_kwargs):
@@ -1244,14 +1300,16 @@ class NNXDecoder(nnx.Module):
         rngs=rngs,
     )
 
-  def _apply_layer_with_remat(self, layer: nnx.Module, y: jax.Array, policy: Any, prevent_cse: bool, **kwargs):
+  def _apply_layer_with_remat(
+      self, layer: nnx.Module, y: jax.Array, policy: Any, prevent_cse: bool, *args, **kwargs
+  ):
     """Helper to cleanly apply jax.checkpoint to a single unscanned layer or block."""
 
     graphdef, state = nnx.split(layer)
 
     def pure_layer_fn(state_in, y_in):
       merged_layer = nnx.merge(graphdef, state_in)
-      out = merged_layer(y_in, **kwargs)
+      out = merged_layer(y_in, *args, **kwargs)
       return out, nnx.state(merged_layer)
 
     checkpointed_fn = jax.checkpoint(pure_layer_fn, policy=policy, prevent_cse=prevent_cse)
@@ -2388,12 +2446,18 @@ class NNXDecoder(nnx.Module):
               )
           else:
             # Unscanned: iterate registered layers by name.
+            remat_on = self._remat_enabled()
+            remat_pol = self.get_remat_policy()
+            prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
             for i in range(getattr(self, "num_dense_layers", 0)):
               layer = getattr(self, f"dense_layers_{i}")
               call_kwargs = dict(layer_kwargs)
               if kv_caches is not None:
                 call_kwargs["kv_cache"] = kv_caches[i]
-              out = layer(y, *layer_args, **call_kwargs)
+              if remat_on:
+                out = self._apply_layer_with_remat(layer, y, remat_pol, prevent_cse, *layer_args, **call_kwargs)
+              else:
+                out = layer(y, *layer_args, **call_kwargs)
               y = out[0] if isinstance(out, tuple) else out
               if kv_caches is not None and isinstance(out, tuple) and len(out) > 1 and out[1] is not None:
                 kv_caches[i] = out[1]
@@ -2403,7 +2467,10 @@ class NNXDecoder(nnx.Module):
               kv_idx = getattr(self, "num_dense_layers", 0) + i
               if kv_caches is not None:
                 call_kwargs["kv_cache"] = kv_caches[kv_idx]
-              out = layer(y, *layer_args, **call_kwargs)
+              if remat_on:
+                out = self._apply_layer_with_remat(layer, y, remat_pol, prevent_cse, *layer_args, **call_kwargs)
+              else:
+                out = layer(y, *layer_args, **call_kwargs)
               y = out[0] if isinstance(out, tuple) else out
               if kv_caches is not None and isinstance(out, tuple) and len(out) > 1 and out[1] is not None:
                 kv_caches[kv_idx] = out[1]
@@ -2448,6 +2515,49 @@ class NNXDecoder(nnx.Module):
         # Gemma4 routes through the pipeline here; _apply_gemma4_scanned_blocks is
         # non-pipeline-only (its layers/layers_remainder are not built when
         # pipeline parallelism is enabled).
+        has_outside_layers = hasattr(self, "layers_outside_pipeline") or hasattr(self, "num_layers_outside_pipeline")
+        run_outside_pre_pipeline = _uses_v_schedule(cfg) and has_outside_layers
+
+        def _apply_generic_outside_layers(y_act, kv_offset: int):
+          logical_axis_rules_pp_as_dp = sharding.logical_axis_rules_pp_act_as_dp(cfg.logical_axis_rules)
+          with (
+              self.mesh,
+              logical_axis_rules(logical_axis_rules_pp_as_dp),
+          ):
+            y_act = self._reshard_activations_to_rules(y_act)
+            if cfg.scan_layers and hasattr(self, "layers_outside_pipeline"):
+              remaining = cfg.num_decoder_layers - cfg.pipeline_parallel_layers
+              y_act, self.layers_outside_pipeline, _ = self._apply_layers_sequentially(
+                  self.layers_outside_pipeline,
+                  y_act,
+                  *layer_args,
+                  length=remaining,
+                  **layer_kwargs,
+              )
+            elif (not cfg.scan_layers) and hasattr(self, "num_layers_outside_pipeline"):
+              remat_on = self._remat_enabled()
+              remat_pol = self.get_remat_policy()
+              prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
+              for i in range(self.num_layers_outside_pipeline):
+                layer = getattr(self, f"layers_outside_pipeline_{i}")
+                call_kwargs = dict(layer_kwargs)
+                kv_idx = kv_offset + i
+                if kv_caches is not None:
+                  call_kwargs["kv_cache"] = kv_caches[kv_idx]
+                if remat_on:
+                  out = self._apply_layer_with_remat(
+                      layer, y_act, remat_pol, prevent_cse, *layer_args, **call_kwargs
+                  )
+                else:
+                  out = layer(y_act, *layer_args, **call_kwargs)
+                y_act = out[0] if isinstance(out, tuple) else out
+                if kv_caches is not None and isinstance(out, tuple) and len(out) > 1 and out[1] is not None:
+                  kv_caches[kv_idx] = out[1]
+          return y_act
+
+        if run_outside_pre_pipeline:
+          y = _apply_generic_outside_layers(y, kv_offset=0)
+
         if use_v_pipeline_tail:
           tail = self._build_v_pipeline_tail(
               shared_embedding,
@@ -2477,34 +2587,9 @@ class NNXDecoder(nnx.Module):
             logical_partition_spec=logical_partition_spec,
         )
 
-        # Remaining standard layers (outside the pipeline)
-        if hasattr(self, "layers_outside_pipeline") or hasattr(self, "num_layers_outside_pipeline"):
-          logical_axis_rules_pp_as_dp = sharding.logical_axis_rules_pp_act_as_dp(cfg.logical_axis_rules)
-          with (
-              self.mesh,
-              logical_axis_rules(logical_axis_rules_pp_as_dp),
-          ):
-            y = self._reshard_activations_to_rules(y)
-            if cfg.scan_layers and hasattr(self, "layers_outside_pipeline"):
-              remaining = cfg.num_decoder_layers - cfg.pipeline_parallel_layers
-              y, self.layers_outside_pipeline, _ = self._apply_layers_sequentially(
-                  self.layers_outside_pipeline,
-                  y,
-                  *layer_args,
-                  length=remaining,
-                  **layer_kwargs,
-              )
-            elif (not cfg.scan_layers) and hasattr(self, "num_layers_outside_pipeline"):
-              for i in range(self.num_layers_outside_pipeline):
-                layer = getattr(self, f"layers_outside_pipeline_{i}")
-                call_kwargs = dict(layer_kwargs)
-                kv_idx = cfg.pipeline_parallel_layers + i
-                if kv_caches is not None:
-                  call_kwargs["kv_cache"] = kv_caches[kv_idx]
-                out = layer(y, *layer_args, **call_kwargs)
-                y = out[0] if isinstance(out, tuple) else out
-                if kv_caches is not None and isinstance(out, tuple) and len(out) > 1 and out[1] is not None:
-                  kv_caches[kv_idx] = out[1]
+        # Remaining standard layers (outside the pipeline, post-pipeline for non-V schedules)
+        if has_outside_layers and not run_outside_pre_pipeline:
+          y = _apply_generic_outside_layers(y, kv_offset=cfg.pipeline_parallel_layers)
 
     else:
       if self.is_gemma4_small:

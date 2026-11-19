@@ -98,6 +98,36 @@ class PipelineScheduleConfigTest(unittest.TestCase):
     )
     self.assertEqual(cfg.num_pipeline_repeats, 2)
 
+  def test_accepts_homogeneous_pre_pipeline_layers_and_masked_tail_layers(self):
+    cfg_pre = _init_v_cfg(
+        "dualpipe_v",
+        base_num_decoder_layers=10,
+        pipeline_parallel_layers=8,
+        num_pipeline_repeats=2,
+    )
+    self.assertEqual(cfg_pre.pipeline_parallel_layers, 8)
+    self.assertEqual(cfg_pre.num_decoder_layers, 10)
+
+    cfg_masked = _init_v_cfg(
+        "zb_v",
+        base_num_decoder_layers=6,
+        real_pipeline_parallel_layers=6,
+        ici_pipeline_parallelism=2,
+        num_layers_per_pipeline_stage=2,
+        num_pipeline_repeats=-1,
+        num_pipeline_microbatches=4,
+    )
+    self.assertEqual(cfg_masked.num_pipeline_repeats, 2)
+    self.assertEqual(cfg_masked.pipeline_parallel_layers, 8)
+    self.assertEqual(cfg_masked.real_pipeline_parallel_layers, 6)
+
+    for raw_flag, expected in (("auto", "auto"), (True, "true"), (False, "false"), ("false", "false")):
+      cfg_slw = _init_v_cfg("dualpipe_v", pipeline_zbv_shard_local_w=raw_flag)
+      self.assertEqual(cfg_slw.pipeline_zbv_shard_local_w, expected)
+
+    with self.assertRaisesRegex(ValueError, "pipeline_zbv_shard_local_w"):
+      _init_v_cfg("dualpipe_v", pipeline_zbv_shard_local_w="invalid_mode")
+
   def test_accepts_deepseek_pre_pipeline_dense_and_outside_moe_layers(self):
     cfg = _init_v_cfg(
         "zb_v",
@@ -297,7 +327,11 @@ class PipelineScheduleConfigTest(unittest.TestCase):
             {"model_name": "gemma3-4b", "override_model_config": True, "use_multimodal": True},
             "use_multimodal",
         ),
-        ("non_deepseek_post_pp_layers", {"base_num_decoder_layers": 10, "pipeline_parallel_layers": 8}, "post-pipeline"),
+        (
+            "non_deepseek_pp_exceeds_decoder_layers",
+            {"base_num_decoder_layers": 6, "pipeline_parallel_layers": 8, "num_pipeline_repeats": 2},
+            "post-pipeline",
+        ),
         ("mhc", {"mhc_expansion_rate": 4}, "mhc_expansion_rate == 1"),
         (
             "deepseek4_hash",

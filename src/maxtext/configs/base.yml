@@ -553,6 +553,14 @@ pipeline_fsdp_ag_once: false # If set to true then all gather all of the weights
 #  "dualpipe_v": like "zb_v", but B and W run together while every stage is busy; they are split only during
 #                pipeline fill and drain.
 pipeline_schedule: "gpipe"
+# Number of active pipelined layers when padding uneven decoder layer counts across stages * repeats * layers_per_stage.
+# -1 uses all pipeline_parallel_layers slots without masking.
+real_pipeline_parallel_layers: -1
+# Controls shard-local unreduced W-gradient accumulation in zb_v and dualpipe_v:
+#   "auto": enabled when a stage has routed MoE layers or num_layers_per_pipeline_stage < 10;
+#           disabled on pure-dense stages with >= 10 layers/stage to avoid large fp32 post-AG accumulators.
+#   "true" / "false": explicitly force shard-local W on or off.
+pipeline_zbv_shard_local_w: "auto"
 pipeline_fsdp_ag_per_repeat: false
 # Pipeline weight prefetching per repeat is an advanced SPMD pipeline parallelism improvement technique
 # When enabled, it prefetches necessary weight gathering ahead of microbatched computation, therefore reducing collectives

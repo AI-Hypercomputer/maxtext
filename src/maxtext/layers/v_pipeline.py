@@ -630,13 +630,16 @@ class NNXVPipeline(PipelineBase):
 
         @jax.shard_map(mesh=self.mesh, in_specs=phys_spec, out_specs=phys_spec, check_vma=False)
         def _swizzle_local(x_loc):
+          is_bool = x_loc.dtype == jnp.bool_
+          work = x_loc.astype(jnp.int32) if is_bool else x_loc
           s_idx = jax.lax.axis_index("stage")
-          row_lo = x_loc[0]
-          row_hi = jax.lax.ppermute(x_loc[1], axis_name="stage", perm=rev_perm)
+          row_lo = work[0]
+          row_hi = jax.lax.ppermute(work[1], axis_name="stage", perm=rev_perm)
           is_even = (s_idx % 2) == 0
           v0 = jnp.where(is_even, row_lo, row_hi)
           v1 = jnp.where(is_even, row_hi, row_lo)
-          return jnp.stack([v0, v1], axis=0)
+          out = jnp.stack([v0, v1], axis=0)
+          return out.astype(jnp.bool_) if is_bool else out
 
         return var.replace(value=_swizzle_local(arr))
 
@@ -1224,6 +1227,7 @@ class NNXVPipeline(PipelineBase):
       ag_cast_flags_0.append(bool(can_cast))
 
     assert len(pre_ag_shardings_0) == len(p0_arrays)
+    stage_has_routed_moe = any(pipeline_utils.is_routed_moe_path(path) for path, _ in flat_trainable)
 
     tail_graph, tail_params_state, tail_rest_state = nnx.split(tail.module, nnx.Param, ...)
     tail_param_arrays, tail_p_td, tail_p_iv, tail_p_vt, tail_p_meta = pipeline_utils.flatten_nnx_state(tail_params_state)
@@ -1319,6 +1323,7 @@ class NNXVPipeline(PipelineBase):
         pre_ag_shardings_0=pre_ag_shardings_0,
         post_ag_shardings_0=post_ag_shardings_0,
         ag_cast_flags_0=ag_cast_flags_0,
+        stage_has_routed_moe=stage_has_routed_moe,
         do_ag_once=do_ag_once,
         do_tail_ag_once=do_tail_ag_once,
         tail_pre_ag_shardings=tail_pre_ag_shardings,
@@ -1406,6 +1411,7 @@ class NNXVPipeline(PipelineBase):
     post_ag_shardings_0 = kw["post_ag_shardings_0"]
     ag_cast_flags_0 = kw["ag_cast_flags_0"]
     do_ag_once = bool(kw.get("do_ag_once", False))
+    stage_has_routed_moe = bool(kw.get("stage_has_routed_moe", False))
     do_tail_ag_once = bool(kw.get("do_tail_ag_once", False))
     tail_pre_ag_shardings = kw["tail_pre_ag_shardings"]
     tail_post_ag_shardings = kw["tail_post_ag_shardings"]
@@ -1685,7 +1691,7 @@ class NNXVPipeline(PipelineBase):
             )
           return vm(x_stages, p_arrs, st_arrs, k_arrs, mb_ids, seg_st, pos_st)
 
-        with zbv_ops_mod.record_scope() as records:
+        with zbv_ops_mod.record_scope(mesh=self.mesh) as records:
           jax.eval_shape(_probe_record_vmap, recv_f_init, p0_arrs, st0_arrs, k0_arrs, dummy_mb, d_seg, d_pos)
 
         if records:
@@ -2101,8 +2107,20 @@ class NNXVPipeline(PipelineBase):
       _shard_local_w_unswizzle_fin = None
       _finalize_w_grads_local = None
 
+      has_moe_records = stage_has_routed_moe or any(
+          isinstance(r, zbv_ops_mod.ShardMapRecord) or getattr(r, "kind", None) == "gmm" for r in records
+      )
+      shard_local_w_cfg = str(getattr(self.config, "pipeline_zbv_shard_local_w", "auto")).strip().lower()
+      if shard_local_w_cfg == "true":
+        allow_shard_local_w = True
+      elif shard_local_w_cfg == "false":
+        allow_shard_local_w = False
+      else:
+        allow_shard_local_w = bool(has_moe_records or self.config.num_layers_per_pipeline_stage < 10)
+
       if (
           use_split_bw
+          and allow_shard_local_w
           and bool(slot_avals_flat)
           and do_ag_once
           and all(shd is not None for shd in post_ag_shardings_0)
