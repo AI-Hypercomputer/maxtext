@@ -45,7 +45,7 @@ from jax import lax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-Mode = Literal["record", "b", "w"]
+Mode = Literal["record", "b", "w", "w_capture"]
 GmmBackend = Literal["megablox", "jax_ragged_dot", "tokamax_ragged_dot"]
 
 
@@ -255,15 +255,86 @@ class _WState:
     return self.resolved_gs[entry.gs_ref]
 
 
-_STATE: contextvars.ContextVar[_RecordState | _BState | _WState | None] = contextvars.ContextVar(
+class _WCaptureState:
+  """Trace-time state collecting deferred W ops and their RHS tensors for shard-local W."""
+
+  def __init__(self):
+    self.mode: Mode = "w_capture"
+    self.ops: list[dict[str, Any]] = []
+    self.captured_rhs: list[jax.Array] = []
+
+
+_STATE: contextvars.ContextVar[_RecordState | _BState | _WState | _WCaptureState | None] = contextvars.ContextVar(
     "zbv_ops_state", default=None
 )
+_SHARD_LOCAL: contextvars.ContextVar[bool] = contextvars.ContextVar("zbv_ops_shard_local", default=False)
 
 
 def active() -> Mode | None:
-  """Returns the currently active `zbv_ops` mode (`'record'`, `'b'`, `'w'`), or `None`."""
+  """Returns the currently active `zbv_ops` mode (`'record'`, `'b'`, `'w'`, `'w_capture'`), or `None`."""
   st = _STATE.get()
   return None if st is None else st.mode
+
+
+def is_shard_local() -> bool:
+  """Returns True when executing inside a `shard_local_scope()` (`jax.shard_map` body)."""
+  return bool(_SHARD_LOCAL.get())
+
+
+@contextlib.contextmanager
+def shard_local_scope() -> Iterator[None]:
+  """Marks execution as inside a single-device `jax.shard_map` body (skipping global sharding constraints)."""
+  tok = _SHARD_LOCAL.set(True)
+  try:
+    yield
+  finally:
+    _SHARD_LOCAL.reset(tok)
+
+
+@contextlib.contextmanager
+def w_capture_scope() -> Iterator[_WCaptureState]:
+  """Captures deferred `dot_general` and MoE W-op descriptors and their parameter-derived RHS tensors."""
+  st = _WCaptureState()
+  tok = _STATE.set(st)
+  try:
+    yield st
+  finally:
+    _STATE.reset(tok)
+
+
+def register_moe_w_capture(rhs_tensors: Sequence[jax.Array], local_wgrad_fn: Any) -> None:
+  """Registers a routed-MoE block during `w_capture_scope()` for shard-local W execution."""
+  st = _STATE.get()
+  if not isinstance(st, _WCaptureState):
+    raise RuntimeError("register_moe_w_capture() requires an active w_capture_scope().")
+  start = len(st.captured_rhs)
+  st.captured_rhs.extend(rhs_tensors)
+  st.ops.append(
+      {
+          "kind": "moe",
+          "rhs_indices": tuple(range(start, len(st.captured_rhs))),
+          "local_wgrad_fn": local_wgrad_fn,
+      }
+  )
+
+
+def local_dot_wgrad(
+    cfg: DotConfig,
+    lhs_local: jax.Array,
+    dy_local: jax.Array,
+    rhs_shape: tuple[int, ...],
+    rhs_dtype: jnp.dtype,
+) -> jax.Array:
+  """Computes a pure shard-local `dot_general` weight gradient with zero cross-device collectives."""
+  local_cfg = DotConfig(
+      dimension_numbers=cfg.dimension_numbers,
+      precision=cfg.precision,
+      preferred_element_type=cfg.preferred_element_type,
+      out_sharding=None,
+  )
+  rhs_aval = jax.ShapeDtypeStruct(rhs_shape, rhs_dtype)
+  (drhs,) = jax.linear_transpose(lambda r: _raw_dot_general(local_cfg, lhs_local, r), rhs_aval)(dy_local)
+  return drhs
 
 
 @contextlib.contextmanager
@@ -773,6 +844,13 @@ def dot_general(
     lhs_tape = st.resolve_lhs(idx, item)
     contrib = _w_dot_contrib(cfg, rhs, lhs_tape, item.dy)
     st.contribs.append(contrib)
+    out_aval = jax.eval_shape(lambda l, r: _raw_dot_general(cfg, l, r), lhs, rhs)
+    return lax.stop_gradient(jnp.zeros(out_aval.shape, dtype=out_aval.dtype))
+
+  if isinstance(st, _WCaptureState):
+    rhs_idx = len(st.captured_rhs)
+    st.captured_rhs.append(rhs)
+    st.ops.append({"kind": "dot_general", "cfg": cfg, "rhs_indices": (rhs_idx,)})
     out_aval = jax.eval_shape(lambda l, r: _raw_dot_general(cfg, l, r), lhs, rhs)
     return lax.stop_gradient(jnp.zeros(out_aval.shape, dtype=out_aval.dtype))
 

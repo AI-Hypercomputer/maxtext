@@ -1565,8 +1565,13 @@ class VPipelineTest(unittest.TestCase):
     comps, entry_name = _parse_hlo_computations(lowered_hlo)
     self.assertTrue(entry_name, "Failed to find ENTRY computation in lowered HLO")
 
-    # Assertion 1: Top-level `while` count matches `len(VSchedule.phases)`.
+    # Assertion 1: Top-level `while` count matches `len(VSchedule.phases)` and is consolidated (`<= 4`).
     while_bodies = _find_top_level_while_bodies(comps, entry_name)
+    self.assertLessEqual(
+        len(while_bodies),
+        4,
+        f"Expected consolidated <= 4 phase while loops for {config.pipeline_schedule}, found {len(while_bodies)}",
+    )
     self.assertEqual(
         len(while_bodies),
         expected_num_phases,
@@ -1642,9 +1647,9 @@ class VPipelineTest(unittest.TestCase):
                 f"in phase {phase_idx} ({body_name}): {stage_pairs}",
             )
 
-      # Verify zero 2x even+odd double-dispatch per sub-tick:
-      # Each 2-tick body has at most 2 activation permutes for F + 2 for B (+ up to 2 if stream uses ppermute).
-      max_allowed_cp = (2 if has_f else 0) + (2 if has_b else 0) + 2
+      # Verify zero 2x even+odd double-dispatch per sub-tick AND fused `[y, dx]` `ppermute_pair`:
+      # Each 2-tick body has at most 2 fused activation permutes (1 per sub-tick) + up to 2 stream permutes.
+      max_allowed_cp = (2 if (has_f or has_b) else 0) + 2
       if not has_f and not has_b:
         # Assertion 3a: Any pure-W phase body MUST have ZERO collective-permute and ZERO all-to-all.
         self.assertEqual(

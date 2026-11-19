@@ -255,6 +255,7 @@ class VSchedule:
   fifo_w: np.ndarray
   fifo_r: np.ndarray
   w_k: np.ndarray
+  w_valid: np.ndarray
   # Per-macro [J] tables
   input_mb: np.ndarray
   input_valid: np.ndarray
@@ -319,6 +320,7 @@ class VSchedule:
         "fifo_w",
         "fifo_r",
         "w_k",
+        "w_valid",
         "input_mb",
         "input_valid",
         "tail_mb",
@@ -338,23 +340,24 @@ class VSchedule:
       tB: float | None = None,  # pylint: disable=invalid-name
       tW: float | None = None,  # pylint: disable=invalid-name
   ) -> float:
-    """Lockstep modeled compute cost summed across all scheduled sub-ticks."""
+    """Lockstep modeled compute cost summed across all scheduled active sub-ticks."""
     tf = float(t_f if tF is None else tF)
     tb = float(t_b if tB is None else tB)
     tw = float(t_w if tW is None else tW)
     total = 0.0
     for phase in self.phases:
-      macro_cost = 0.0
-      for tick in phase.composition:
-        if tick.has_f:
-          macro_cost += tf
-        if tick.has_b:
-          macro_cost += tb
-        if tick.is_coupled or tick.is_fused:
-          macro_cost += tw
-        if tick.w_pop:
-          macro_cost += tw
-      total += phase.length * macro_cost
+      for offset in range(phase.length):
+        j = phase.start_macro + offset
+        for p, tick in enumerate(phase.composition):
+          t = 2 * j + p
+          if tick.has_f:
+            total += tf
+          if tick.has_b:
+            total += tb
+          if tick.is_coupled or tick.is_fused:
+            total += tw
+          if tick.w_pop and bool(np.any(self.w_valid[t])):
+            total += tw
     return total
 
   def check_invariants(self) -> None:
@@ -454,8 +457,9 @@ class VSchedule:
             w_counts[key] = w_counts.get(key, 0) + 1
       elif spec.is_fused:
         assert self.schedule == "dualpipe_v"
-        assert bool(np.all(self.f_valid[t])) and bool(np.all(self.b_valid[t]))
+        assert spec.has_f and bool(np.all(self.b_valid[t]))
         assert not spec.w_pop
+        assert all(occ == 0 for occ in fifo_occ), f"FIFO must be empty during fused core at t={t}: {fifo_occ}"
         for s in range(s_count):
           key = (int(self.b_chunk[t, s]), int(self.b_mb[t, s]), s)
           w_counts[key] = w_counts.get(key, 0) + 1
@@ -472,9 +476,13 @@ class VSchedule:
             fifo_occ[s] += 1
             assert fifo_occ[s] <= self.fifo_slots - 1, f"FIFO exceeded max live occupancy at t={t}, s={s}"
 
+      if bool(np.any(self.w_valid[t])):
+        assert spec.w_pop, f"w_valid[{t}] has True entries but spec.w_pop is False"
       if spec.w_pop:
-        assert self.schedule in ("zb_v", "dualpipe_v")
         for s in range(s_count):
+          if not bool(self.w_valid[t, s]):
+            continue
+          assert self.schedule in ("zb_v", "dualpipe_v")
           r_slot = int(self.fifo_r[t, s])
           assert 0 <= r_slot < self.fifo_slots
           entry = fifo_buf[s][r_slot]
@@ -488,6 +496,7 @@ class VSchedule:
 
     assert all(occ == 0 for occ in fifo_occ), f"Unpopped FIFO entries at end: {fifo_occ}"
     assert all(all(slot is None for slot in stage_ring[:-1]) for stage_ring in ring_buf)
+    assert len(self.phases) <= 4, f"Expected <= 4 consolidated phases, got {len(self.phases)}"
 
     # 4. Completeness and causal/permutation checks for every (c, m, s)
     expected_keys = {(c, m, s) for c in (0, 1) for m in range(m_count) for s in range(s_count)}
@@ -524,7 +533,8 @@ class VSchedule:
       tf_end = f_ticks[(1, m, 0)]
       assert tf_end == 2 * (m + s_count - 1) + 1
       assert perm_maps[tf_end % 2][0] == 0
-      assert tick_specs[tf_end].has_tail
+      if m > 0:
+        assert tick_specs[tf_end].has_tail
       assert bool(self.tail_valid[m + s_count - 1]) and int(self.tail_mb[m + s_count - 1]) == m
       assert b_ticks[(1, m, 0)] == tf_end + 1
       tb_end = b_ticks[(0, m, 0)]
@@ -604,6 +614,7 @@ def _build_v_schedule_cached(num_stages: int, num_microbatches: int, schedule: s
   fifo_w = np.zeros((num_ticks, s_count), dtype=np.int32)
   fifo_r = np.zeros((num_ticks, s_count), dtype=np.int32)
   w_k = np.zeros((num_ticks, s_count), dtype=np.int32)
+  w_valid = np.zeros((num_ticks, s_count), dtype=bool)
 
   fifo_queues: list[list[int]] = [[] for _ in range(s_count)]
   head_ptr = [0] * s_count
@@ -613,9 +624,10 @@ def _build_v_schedule_cached(num_stages: int, num_microbatches: int, schedule: s
   for t in range(num_ticks):
     has_f = bool(np.any(f_valid[t]))
     has_b = bool(np.any(b_valid[t]))
-    all_f = bool(np.all(f_valid[t]))
     all_b = bool(np.all(b_valid[t]))
-    has_tail = (t % 2 == 1) and (t >= 2 * s_count - 1) and (0 <= (t - (2 * s_count - 1)) // 2 < m_count)
+    # Macro `S - 1` (`m = 0`) runs its single warmup tail once at the exit of the pure-F
+    # warmup loop; macros `S .. M + S - 2` (`m = 1 .. M - 1`) run tail inside the main loop.
+    has_tail = (t % 2 == 1) and (t >= 2 * s_count + 1) and (0 <= (t - (2 * s_count - 1)) // 2 < m_count)
 
     b_mode = "none"
     if has_b:
@@ -624,7 +636,10 @@ def _build_v_schedule_cached(num_stages: int, num_microbatches: int, schedule: s
       elif schedule == "zb_v":
         b_mode = "split"
       else:
-        b_mode = "fused" if (all_f and all_b) else "split"
+        # Fuse fresh-tape W across the entire `all_b` steady core (`has_f and all_b`),
+        # which leaves the ramp FIFO provably empty (`[0, ..., 0]`) at core entry and
+        # eliminates any post-core split-FBW drain phase.
+        b_mode = "fused" if (has_f and all_b) else "split"
 
     k_b = (t + 1) % 2
     if b_mode == "split":
@@ -634,15 +649,17 @@ def _build_v_schedule_cached(num_stages: int, num_microbatches: int, schedule: s
           fifo_queues[s].append(k_b)
           tail_ptr[s] += 1
 
-    w_pop = False
     if schedule != "1f1b_v" and min(len(q) for q in fifo_queues) >= 1:
-      w_pop = True
+      w_valid[t, :] = True
       for s in range(s_count):
         fifo_r[t, s] = head_ptr[s] % fifo_slots
         w_k[t, s] = fifo_queues[s].pop(0)
         head_ptr[s] += 1
 
-    tick_specs.append(TickSpec(has_f=has_f, b_mode=b_mode, w_pop=w_pop, has_tail=has_tail))
+    # Consolidate split-B phases so every split-B macro executes a uniform `FBW` or `BW` body
+    # masked by `w_valid[t]`, keeping `len(phases) <= 4` with zero `length=1` splinter phases.
+    w_pop_spec = b_mode == "split"
+    tick_specs.append(TickSpec(has_f=has_f, b_mode=b_mode, w_pop=w_pop_spec, has_tail=has_tail))
 
   phases_list: list[Phase] = []
   for j in range(num_macros):
@@ -685,6 +702,7 @@ def _build_v_schedule_cached(num_stages: int, num_microbatches: int, schedule: s
       fifo_w=_readonly(fifo_w),
       fifo_r=_readonly(fifo_r),
       w_k=_readonly(w_k),
+      w_valid=_readonly(w_valid),
       input_mb=_readonly(input_mb),
       input_valid=_readonly(input_valid),
       tail_mb=_readonly(tail_mb),

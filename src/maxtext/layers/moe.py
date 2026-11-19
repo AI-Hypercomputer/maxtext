@@ -5085,6 +5085,65 @@ class RoutedMoE(nnx.Module):
         return out, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf, max_load_ratio
       return out, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf
 
+    if zbv_mode == "w_capture":
+      zero_out = jax.lax.stop_gradient(jnp.zeros(inputs.shape, dtype=self.dtype))
+      if not zbv_moe_deferrable:
+        return zero_out, None, None
+
+      batch_shards = 1
+      if input_partition_pspec is not None and len(input_partition_pspec) > 0:
+        for ax in mesh_axes_for_dim(input_partition_pspec[0]):
+          batch_shards *= self.mesh.shape.get(ax, 1)
+      local_batch_w = inputs.shape[0] // batch_shards
+      local_tokens_w = local_batch_w * local_seq_len * self.config.num_experts_per_tok
+      num_ep_w = self.get_expert_parallelism_size()
+      eff_rbf_w = -1.0 if getattr(self, "force_dropless", False) else self.get_ragged_buffer_factor()
+      if num_ep_w > 1 and is_batch_sharded_by_expert:
+        orig_m_w = self.get_ragged_buffer_size(
+            local_tokens_w,
+            num_ep_w,
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
+            eff_rbf_w,
+        )
+      else:
+        orig_m_w = local_tokens_w
+
+      _, wi_tile_size_w = get_wi_gmm_params()
+      _, wo_tile_size_w = get_wo_gmm_params()
+      prefuse_w = bool(self.config.prefuse_moe_weights)
+      compute_dt = jnp.dtype(self.dtype)
+
+      def _local_moe_wgrad(local_tapes, rhs_locals, w_valid_scalar):
+        # `local_tapes` already had the stage axis squeezed; squeeze the `n_moe_shards` axis too.
+        sq_tapes = tuple(jnp.squeeze(t, axis=0) for t in local_tapes)
+        w0_loc, w1_loc, wo_loc = rhs_locals
+        if prefuse_w:
+          lhs_wi, dy_wi, lhs_wo, dy_wo, gs_f32 = sq_tapes
+          gs_i32 = jnp.where(w_valid_scalar, gs_f32.astype(jnp.int32), jnp.zeros_like(gs_f32, dtype=jnp.int32))
+          ng_wi = w0_loc.shape[0]
+          ng_wo = wo_loc.shape[0]
+          dwf = _zbv_unquantized_gmm_drhs(lhs_wi, dy_wi, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
+          dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())
+          split_k = w0_loc.shape[-1]
+          return (
+              dwf[..., :split_k].astype(w0_loc.dtype),
+              dwf[..., split_k:].astype(w1_loc.dtype),
+              dwo.astype(wo_loc.dtype),
+          )
+
+        lhs_wi, dy0, dy1, lhs_wo, dy_wo, gs_f32 = sq_tapes
+        gs_i32 = jnp.where(w_valid_scalar, gs_f32.astype(jnp.int32), jnp.zeros_like(gs_f32, dtype=jnp.int32))
+        ng_wi = w0_loc.shape[0]
+        ng_wo = wo_loc.shape[0]
+        dw0 = _zbv_unquantized_gmm_drhs(lhs_wi, dy0, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
+        dw1 = _zbv_unquantized_gmm_drhs(lhs_wi, dy1, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
+        dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())
+        return (dw0.astype(w0_loc.dtype), dw1.astype(w1_loc.dtype), dwo.astype(wo_loc.dtype))
+
+      zbv_ops.register_moe_w_capture((w0_kernel, w1_kernel, wo_kernel), _local_moe_wgrad)
+      return zero_out, None, None
+
     # Note: SparseCore pinning (`moe_pin_sparse_core_all_gathers`) is currently not supported
     # with `moe_fsdp_use_two_stage_all_gather` (enforced via validation in types.py).
     if self.config.moe_fsdp_use_two_stage_all_gather and not _reduced_axes(w0_kernel):

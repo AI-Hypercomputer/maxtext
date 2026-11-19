@@ -110,13 +110,12 @@ class VScheduleCompilerTest(unittest.TestCase):
               sched.f_mb[0, 0] = 99
 
   def test_phase_decomposition_matches_spec_tables(self):
-    # S=4, M=16 phase layout from Master Plan Sec. 4.2
+    # Consolidated S=4, M=16 phase layout (<= 4 phases, zero length-1 splinter phases)
     s4_1f1b = v_schedule.build_v_schedule(4, 16, "1f1b_v")
     self.assertEqual(
         [(p.start_macro, p.end_macro - 1, p.tick_a.short_label, p.tick_b.short_label) for p in s4_1f1b.phases],
         [
-            (0, 2, "F", "F"),
-            (3, 3, "F", "F+tail"),
+            (0, 3, "F", "F"),
             (4, 18, "FBW", "FBW+tail"),
             (19, 22, "BW", "BW"),
         ],
@@ -126,13 +125,9 @@ class VScheduleCompilerTest(unittest.TestCase):
     self.assertEqual(
         [(p.start_macro, p.end_macro - 1, p.tick_a.short_label, p.tick_b.short_label) for p in s4_zbv.phases],
         [
-            (0, 2, "F", "F"),
-            (3, 3, "F", "F+tail"),
-            (4, 4, "FB", "FB+tail"),
-            (5, 5, "FB", "FBW+tail"),
-            (6, 18, "FBW", "FBW+tail"),
-            (19, 19, "BW", "BW"),
-            (20, 22, "B", "BW"),
+            (0, 3, "F", "F"),
+            (4, 18, "FBW", "FBW+tail"),
+            (19, 22, "BW", "BW"),
         ],
     )
 
@@ -140,28 +135,23 @@ class VScheduleCompilerTest(unittest.TestCase):
     self.assertEqual(
         [(p.start_macro, p.end_macro - 1, p.tick_a.short_label, p.tick_b.short_label) for p in s4_dpv.phases],
         [
-            (0, 2, "F", "F"),
-            (3, 3, "F", "F+tail"),
-            (4, 4, "FB", "FB+tail"),
-            (5, 5, "FB", "FBW+tail"),
-            (6, 6, "FBW", "FBW+tail"),
-            (7, 15, "F(BW)", "F(BW)+tail"),
-            (16, 18, "FBW", "FBW+tail"),
-            (19, 19, "BW", "BW"),
-            (20, 22, "B", "BW"),
+            (0, 3, "F", "F"),
+            (4, 6, "FBW", "FBW+tail"),
+            (7, 18, "F(BW)", "F(BW)+tail"),
+            (19, 22, "BW", "BW"),
         ],
     )
 
-    # S=8, M=32 phase counts and dense-core range [15, 31]
+    # S=8, M=32 phase counts (3 for 1f1b_v/zb_v, 4 for dualpipe_v) and fused core range [15, 38]
     s8_1f1b = v_schedule.build_v_schedule(8, 32, "1f1b_v")
     s8_zbv = v_schedule.build_v_schedule(8, 32, "zb_v")
     s8_dpv = v_schedule.build_v_schedule(8, 32, "dualpipe_v")
-    self.assertEqual(len(s8_1f1b.phases), 4)
-    self.assertEqual(len(s8_zbv.phases), 7)
-    self.assertEqual(len(s8_dpv.phases), 9)
+    self.assertEqual(len(s8_1f1b.phases), 3)
+    self.assertEqual(len(s8_zbv.phases), 3)
+    self.assertEqual(len(s8_dpv.phases), 4)
     self.assertEqual(
-        (s8_dpv.phases[5].start_macro, s8_dpv.phases[5].end_macro - 1, s8_dpv.phases[5].tick_a.short_label),
-        (15, 31, "F(BW)"),
+        (s8_dpv.phases[2].start_macro, s8_dpv.phases[2].end_macro - 1, s8_dpv.phases[2].tick_a.short_label),
+        (15, 38, "F(BW)"),
     )
 
   def test_modeled_cost_table_matches_closed_forms(self):
@@ -310,9 +300,10 @@ class VScheduleCompilerTest(unittest.TestCase):
 
                   if tick.w_pop:
                     for s in range(s_count):
-                      r_slot = sched.fifo_r[t, s]
-                      k_w = sched.w_k[t, s]
-                      dw_acc[k_w, s] += fifo_x[s, r_slot].T @ fifo_dz[s, r_slot]
+                      if sched.w_valid[t, s]:
+                        r_slot = sched.fifo_r[t, s]
+                        k_w = sched.w_k[t, s]
+                        dw_acc[k_w, s] += fifo_x[s, r_slot].T @ fifo_dz[s, r_slot]
 
                   recv_f, recv_b = send_f, send_b
 
@@ -325,6 +316,19 @@ class VScheduleCompilerTest(unittest.TestCase):
                   dy_tail = d_out @ w_head.T
                 elif phase.tick_b.has_tail:
                   dy_tail = np.zeros((mb_tokens, dim))
+
+              # 1-shot post-Phase-0 tail for microbatch 0 (`(0, 0) in pi_1` => `recv_f[0] == y1[0]`).
+              if (
+                  phase.start_macro <= (s_count - 1) < phase.end_macro
+                  and not phase.tick_b.has_tail
+                  and sched.tail_valid[s_count - 1]
+              ):
+                m_tail = sched.tail_mb[s_count - 1]
+                diff = (recv_f[0] @ w_head) - targets[m_tail]
+                total_loss += 0.5 * float(np.sum(diff * diff)) / m_count
+                d_out = diff / m_count
+                dw_head_acc += recv_f[0].T @ d_out
+                dy_tail = d_out @ w_head.T
 
             np.testing.assert_allclose(total_loss, ref_loss, rtol=1e-12, atol=1e-12)
             np.testing.assert_allclose(dw_head_acc, ref_dw_head, rtol=1e-12, atol=1e-12)

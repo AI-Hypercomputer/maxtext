@@ -32,7 +32,7 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
     ShardMode,
 )
-from maxtext.layers import fsdp_prefetch, mhc
+from maxtext.layers import fsdp_prefetch, mhc, zbv_ops
 from maxtext.layers.embeddings import attend_on_embedding
 from maxtext.utils import max_utils, sharding
 from maxtext.utils.sharding import create_sharding
@@ -100,20 +100,21 @@ def masked_token_xent_sums(
   oh_targets = one_hot_targets(targets, config, mesh)
   xent, z_loss = max_utils.cross_entropy_with_logits(logits, oh_targets, z_loss=config.z_loss_multiplier)
 
-  xent = sharding.maybe_shard_with_logical(
-      xent,
-      ("activation_embed_and_logits_batch", "activation_length"),
-      mesh,
-      config.shard_mode,
-      debug_sharding=config.debug_sharding,
-  )
-  z_loss = sharding.maybe_shard_with_logical(
-      z_loss,
-      ("activation_embed_and_logits_batch", "activation_length"),
-      mesh,
-      config.shard_mode,
-      debug_sharding=config.debug_sharding,
-  )
+  if not zbv_ops.is_shard_local():
+    xent = sharding.maybe_shard_with_logical(
+        xent,
+        ("activation_embed_and_logits_batch", "activation_length"),
+        mesh,
+        config.shard_mode,
+        debug_sharding=config.debug_sharding,
+    )
+    z_loss = sharding.maybe_shard_with_logical(
+        z_loss,
+        ("activation_embed_and_logits_batch", "activation_length"),
+        mesh,
+        config.shard_mode,
+        debug_sharding=config.debug_sharding,
+    )
 
   mask = (targets_segmentation != 0) if targets_loss_mask is None else targets_loss_mask
   xent = xent * mask
@@ -143,7 +144,7 @@ def apply_decoder_norm_fn(
   """Applies the decoder final normalization to a hidden state tensor."""
   if reduce_mhc:
     y = _reduce_mhc_streams_fn(config, y, hc_head=hc_head)
-  if config.shard_mode == ShardMode.EXPLICIT:
+  if config.shard_mode == ShardMode.EXPLICIT and not zbv_ops.is_shard_local():
     batch_axis = (
         "activation_embed_and_logits_batch"
         if getattr(config, "using_pipeline_parallelism", False)
@@ -187,7 +188,10 @@ def apply_output_head_fn(
         getattr(config, "lm_head_fsdp_as_vocab_tp", False) and model_mode == MODEL_MODE_TRAIN
     )
   head_in_axes, _, head_out_axes = lm_head_axes
-  if model_mode in {MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRESSIVE}:
+  is_local = zbv_ops.is_shard_local()
+  if is_local:
+    out_sharding = None
+  elif model_mode in {MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRESSIVE}:
     out_sharding = create_sharding(mesh, (None, None, "activation_vocab"))
   else:
     out_sharding = create_sharding(mesh, head_out_axes)
@@ -210,12 +214,12 @@ def apply_output_head_fn(
   else:
     if logits_dense is None:
       raise ValueError("logits_dense is required when logits_via_embedding=False.")
-    if head_in_axes is not None:
+    if head_in_axes is not None and not is_local:
       y = sharding.maybe_shard_with_logical(
           y, head_in_axes, mesh, config.shard_mode, debug_sharding=config.debug_sharding
       )
     kernel_all_gather_fn = None
-    if head_in_axes is None and config.prefetch_fsdp_weights and config.shard_mode == ShardMode.EXPLICIT:
+    if head_in_axes is None and not is_local and config.prefetch_fsdp_weights and config.shard_mode == ShardMode.EXPLICIT:
       kernel_all_gather_fn = functools.partial(fsdp_prefetch.explicit_fsdp_weight, mesh=mesh)
     if config.tie_lm_head_cotangents:
       head_graphdef, head_state = nnx.split(logits_dense)
