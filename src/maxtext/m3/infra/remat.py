@@ -30,6 +30,7 @@ import warnings
 
 from flax import nnx
 import jax
+from jax import ad_checkpoint
 from jax import checkpoint_policies as cp
 import jax.extend as jex
 import jax.numpy as jnp
@@ -66,6 +67,25 @@ class _PolicySpec:
 
   build: Callable[[], Callable[..., Any]]
   names: tuple[str, ...] | None
+
+
+_QSA_SAVED_CHECKPOINT_NAMES: frozenset[str] = frozenset({"qsa_packed_mask", "qsa_local_pos"})
+
+
+def _with_qsa_packed_mask_saved(pol: Callable[..., Any] | None) -> Callable[..., Any] | None:
+  """Marks compact stop-gradient QSA bitmap/position tags saveable so backward skips indexer recompute."""
+  if pol is None:
+    return None
+  if getattr(pol, "_saves_qsa_packed_mask", False):
+    return pol
+
+  def _wrapped(prim: Any, *args: Any, **params: Any) -> Any:
+    if prim.name == "name" and params.get("name") in _QSA_SAVED_CHECKPOINT_NAMES:
+      return ad_checkpoint.Saveable
+    return pol(prim, *args, **params)
+
+  setattr(_wrapped, "_saves_qsa_packed_mask", True)
+  return _wrapped
 
 
 def _offload_names_policy(names: Sequence[str]) -> Callable[..., Any]:
@@ -124,15 +144,17 @@ def remat_policy(
   if key == "custom":
     saved = list(names_which_can_be_saved or [])
     offloaded = list(names_which_can_be_offloaded or [])
-    return cp.save_and_offload_only_these_names(
-        names_which_can_be_saved=saved,
-        names_which_can_be_offloaded=offloaded,
-        offload_src="device",
-        offload_dst="pinned_host",
+    return _with_qsa_packed_mask_saved(
+        cp.save_and_offload_only_these_names(
+            names_which_can_be_saved=saved,
+            names_which_can_be_offloaded=offloaded,
+            offload_src="device",
+            offload_dst="pinned_host",
+        )
     )
   spec = _STATIC_POLICY_SPECS.get(key)
   if spec is not None:
-    return spec.build()
+    return _with_qsa_packed_mask_saved(spec.build())
   raise ValueError(f"Unknown remat_policy {name!r}; expected one of {REMAT_POLICIES}.")
 
 
@@ -142,7 +164,7 @@ def resolve_policy(config: Any) -> Remat | None:
   if raw is None or raw == "":
     return None
   if callable(raw):
-    return Remat(policy=raw, names=None)
+    return Remat(policy=_with_qsa_packed_mask_saved(raw), names=None)
   if not isinstance(raw, str):
     raise ValueError(f"Unknown remat_policy {raw!r}; expected one of {REMAT_POLICIES}.")
   key = raw.lower()
