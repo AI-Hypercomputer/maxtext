@@ -114,6 +114,7 @@ def reformat_prompt(
     image_placeholder,
     model_name,
     video_placeholder="<|video|>",
+    audio_placeholder="<|audio|>",
 ):
   """reformat prompt for multimodal SFT"""
   media = example.get("images")
@@ -130,6 +131,8 @@ def reformat_prompt(
       num_images=0 if contains_video else len(media),
       video_placeholder=video_placeholder,
       num_videos=len(media) if contains_video else 0,
+      audio_placeholder=audio_placeholder,
+      num_audios=int(example.get("audios") is not None),
   )
   return example
 
@@ -194,11 +197,17 @@ def prepend_bos(example, column_name, bos_id):
   return example
 
 
-def prepare_text_for_image_fusion(example, column_name, config):
-  """prepare text for image fusion for multimodal SFT"""
+def prepare_text_for_image_fusion(example, column_name, config, media_column="images"):
+  """prepare text for image (or audio, `media_column="audios"`) fusion for multimodal SFT"""
   example[column_name] = mm_processor.prepare_text_for_image_fusion(
-      tokens=example[column_name], config=config, processor_output=example["images"]
+      tokens=example[column_name], config=config, processor_output=example[media_column]
   )
+  return example
+
+
+def pre_process_audio_sft(example, config):
+  """Featurizes the "audios" clip into a static-shape `PreprocessorOutput` for audio SFT."""
+  example["audios"] = mm_processor.preprocess_audio_for_training(example["audios"], config)
   return example
 
 
@@ -556,15 +565,17 @@ class SFTPromptMasking(grain.MapTransform):
 
 @dataclasses.dataclass
 class SFTPromptMaskingVision(grain.MapTransform):
-  """SFT prompt masking for multimodal"""
+  """SFT prompt masking for multimodal. Preserves any media columns (e.g. 'images', 'audios')."""
 
-  def __init__(self, query_column, response_column, max_target_length, pad_id):
+  def __init__(self, query_column, response_column, max_target_length, pad_id, media_columns=("images",)):
     self.query_column = query_column
     self.response_column = response_column
     self.max_target_length = max_target_length
     self.pad_id = pad_id
+    self.media_columns = (media_columns,) if isinstance(media_columns, str) else tuple(media_columns)
 
   def map(self, element):
+    """Concatenates query and response tokens, masking query tokens from targets."""
     inputs = np.concatenate((element[self.query_column], element[self.response_column]))
     targets = np.concatenate(
         (
@@ -572,11 +583,14 @@ class SFTPromptMaskingVision(grain.MapTransform):
             element[self.response_column],
         )
     )
-    return {
+    out = {
         "inputs": np.asarray(inputs[: self.max_target_length], dtype=np.int32),
         "targets": np.asarray(targets[: self.max_target_length], dtype=np.int32),
-        "images": element["images"],
     }
+    for col in self.media_columns:
+      if col in element:
+        out[col] = element[col]
+    return out
 
 
 @dataclasses.dataclass
@@ -862,6 +876,19 @@ class NormalizeFeatures(grain.MapTransform):
 
 
 @dataclasses.dataclass
+class AddDefaultPromptIfMissing(grain.MapTransform):
+  """Populates `prompt_column` with `default_prompt` when absent from a dict element."""
+
+  prompt_column: str
+  default_prompt: str
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(element, dict) and self.prompt_column not in element:
+      return {**element, self.prompt_column: self.default_prompt}
+    return element
+
+
+@dataclasses.dataclass
 class KeepFeatures(grain.MapTransform):
   """Filter dataset elements to specified features for parquet and other non-proto formats.
 
@@ -1079,9 +1106,9 @@ class PadOrTrimToMaxLength(grain.MapTransform):
         self.config is not None and getattr(self.config, "training_objective", "causal_lm") == "block_diffusion"
     )
     for data_column in data_columns:
-      if data_column not in ("images", "completion_mask"):
+      if data_column not in ("images", "audios", "completion_mask"):
         if isinstance(element[data_column], mm_utils.PreprocessorOutput):
-          raise TypeError("Only 'images' column can be of type PreprocessorOutput.")
+          raise TypeError("Only 'images' and 'audios' columns can be of type PreprocessorOutput.")
 
         if preserve_pad_valued_tokens:
           element[f"{data_column}_segmentation"] = np.ones(
@@ -1114,6 +1141,8 @@ class PadOrTrimToMaxLength(grain.MapTransform):
 
         element["images"] = self._pad_image_and_mask(element["images"])  # pyrefly: ignore[bad-argument-type]
 
+      elif key == "audios":
+        pass  # already a static-shape PreprocessorOutput (see `ExtractAudios`)
       elif key == "completion_mask" or (preserve_pad_valued_tokens and key.endswith(("_segmentation", "_position"))):
         element[key] = self._pad_text(element[key], self.max_length, 0)  # pyrefly: ignore[bad-argument-type]
       elif "true_length" not in key:
@@ -1163,6 +1192,22 @@ class ExtractImagesAndMasks(grain.MapTransform):
       output["image_grid_thw"] = pixel_grid_thw
 
     return output
+
+
+@dataclasses.dataclass
+class ExtractAudios(grain.MapTransform):
+  """Replaces the "audios" `PreprocessorOutput` with its `[T_mel, n_mels]` features (one clip per example).
+
+  The clip length is already encoded as the number of audio placeholder tokens in "inputs".
+  """
+
+  def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    audios = element.get("audios")
+    if audios is None:
+      return element
+    if not isinstance(audios, mm_utils.PreprocessorOutput):
+      raise TypeError(f"'audios' must be of type PreprocessorOutput, but got {type(audios)}")
+    return {**element, "audios": np.asarray(audios.audio_values[0], dtype=np.float32)}
 
 
 @dataclasses.dataclass

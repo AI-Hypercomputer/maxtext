@@ -151,6 +151,22 @@ def preprocess_image_for_training(image, config):
     raise ValueError(f"Model {config.model_name} (vision block {vision_block}) not supported for image preprocessing.")
 
 
+def preprocess_audio_for_training(audio, config, max_mel_frames=None):
+  """Preprocesses one dataset audio value (HF `Audio` dict, bytes or path) into static-shape features.
+
+  Clips are padded / truncated to `max_mel_frames` (default `config.audio_max_mel_frames`).
+  """
+  decoder_block = _get_decoder_block(config)
+  if decoder_block in ["ming"]:
+    from maxtext.multimodal.processor_ming import preprocess_audio_for_training_ming  # pylint: disable=import-outside-toplevel
+
+    frames = config.audio_max_mel_frames if max_mel_frames is None else max_mel_frames
+    return preprocess_audio_for_training_ming(audio, frames)
+  raise ValueError(
+      f"Model {config.model_name} (decoder block {decoder_block}) not supported for audio SFT preprocessing."
+  )
+
+
 def get_image_offsets(config, processor_output: mm_utils.PreprocessorOutput | None):
   """Get the increase in total token count after inserting image token placeholders"""
   vision_block = _get_vision_block(config)
@@ -330,25 +346,26 @@ def get_dummy_image_shape_for_init(model_name, batch_size=1, num_image_per_seque
   return image_shape
 
 
-def get_dummy_audio_shape_for_init(config):
+def get_dummy_audio_shape_for_init(config, batch_size: int | None = None):
   """Return the shape of the dummy audio for specific model's initialization.
 
   Args:
     config: Model configuration containing audio parameters
+    batch_size: Optional leading batch dimension; defaults to `config.micro_batch_size_to_train_on`.
 
   Returns:
-    Tuple representing audio shape: (batch, num_mel_bins, audio_length)
+    Tuple representing audio shape: (batch, num_mel_bins, audio_length) or (batch, T_mel, num_mel_bins)
     Returns empty tuple if audio is not configured for the model
   """
   audio_shape = ()
   if config.model_name.startswith("qwen3-omni"):
     from maxtext.multimodal.processor_qwen3_omni import get_dummy_audio_shape_for_init_qwen3_omni  # pylint: disable=import-outside-toplevel
 
-    audio_shape = get_dummy_audio_shape_for_init_qwen3_omni(config)
+    audio_shape = get_dummy_audio_shape_for_init_qwen3_omni(config, batch_size=batch_size)
   elif config.model_name.startswith("ming"):
     from maxtext.multimodal.processor_ming import get_dummy_audio_shape_for_init_ming  # pylint: disable=import-outside-toplevel
 
-    audio_shape = get_dummy_audio_shape_for_init_ming(config)
+    audio_shape = get_dummy_audio_shape_for_init_ming(config, batch_size=batch_size)
 
   return audio_shape
 

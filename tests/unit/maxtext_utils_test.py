@@ -1205,6 +1205,27 @@ class TestGetShapedBatch(unittest.TestCase):
     batch = maxtext_utils.get_shaped_batch(self._make_cfg(use_audio=False))
     self.assertNotIn("audios", batch)
 
+  def test_ming_audio_only_train_eval_and_ga(self):
+    """Ming omits `images` and sizes `audios` from `global_batch_size` (for eval and GA > 1)."""
+    cfg = self._make_cfg(use_multimodal=True, use_audio=True, model_name="ming-3.0-audio-tiny")
+    cfg.micro_batch_size_to_train_on = 4
+    cfg.micro_batch_size_to_eval_on = 6
+    cfg.global_batch_size_to_load = 12  # e.g. gradient_accumulation_steps=3
+    cfg.global_batch_size_to_load_eval = 6
+    cfg.audio_max_mel_frames = 2000
+    cfg.num_mel_bins_for_audio = 128
+
+    train_batch = maxtext_utils.get_shaped_batch(cfg, is_eval=False)
+    self.assertNotIn("images", train_batch)
+    self.assertEqual(train_batch["inputs"].shape, (12, 16))
+    self.assertEqual(train_batch["audios"].shape, (12, 2000, 128))
+    self.assertEqual(train_batch["audios"].dtype, jnp.float32)
+
+    eval_batch = maxtext_utils.get_shaped_batch(cfg, is_eval=True)
+    self.assertNotIn("images", eval_batch)
+    self.assertEqual(eval_batch["inputs"].shape, (6, 16))
+    self.assertEqual(eval_batch["audios"].shape, (6, 2000, 128))
+
   def test_llama4_includes_image_masks(self):
     """Llama4 uses tile masks shaped as image_shape[:2] = (B*N, num_tiles)."""
     batch = maxtext_utils.get_shaped_batch(self._make_cfg(use_multimodal=True, model_name="llama4-17b-16e"))
