@@ -1377,6 +1377,8 @@ def _compute_drhs(
   """Routes execution of DRHS based on backend choices."""
   if use_tokamax_backend and not use_gmm_v2:
     drhs = _drhs_run_tokamax_v1(drhs_dout, lhs, group_sizes, rhs_dtype, use_manual_quantization)
+    if partial_sum is not None:
+      drhs = partial_sum + drhs.astype(partial_sum.dtype)
   elif use_tokamax_backend and use_gmm_v2:
     drhs = _drhs_run_tokamax_v2(
         drhs_dout,
@@ -1391,7 +1393,16 @@ def _compute_drhs(
     )
   else:
     drhs = _drhs_run_megablox(
-        drhs_dout, lhs, group_sizes, group_offset, num_actual_groups, rhs_dtype, tiling, interpret, rhs_vma_axes
+        drhs_dout,
+        lhs,
+        group_sizes,
+        group_offset,
+        num_actual_groups,
+        rhs_dtype,
+        tiling,
+        interpret,
+        rhs_vma_axes,
+        existing_out=partial_sum,
     )
 
   if use_tokamax_backend and quantization_rule and quantization_rule.bwd_qtype and weight_gather_axes:
@@ -1512,9 +1523,16 @@ def _drhs_run_megablox(
     tiling: tuple,
     interpret: bool,
     rhs_vma_axes: tuple,
+    existing_out: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
   """Executes Megablox fallback for DRHS."""
-  return backend.tgmm(
+  can_alias = (
+      existing_out is not None
+      and not isinstance(lhs, qpl.QArray)
+      and not isinstance(drhs_dout, qpl.QArray)
+      and jnp.dtype(existing_out.dtype) == jnp.dtype(rhs_dtype)
+  )
+  drhs = backend.tgmm(
       lhs.swapaxes(0, 1),
       drhs_dout,
       group_sizes,
@@ -1522,6 +1540,10 @@ def _drhs_run_megablox(
       tiling[-3:],
       group_offset,
       num_actual_groups,
+      existing_out=existing_out if can_alias else None,
       interpret=interpret,
       varying_axes=rhs_vma_axes,
   )
+  if existing_out is not None and not can_alias:
+    drhs = existing_out + drhs.astype(existing_out.dtype)
+  return drhs

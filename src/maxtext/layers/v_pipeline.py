@@ -462,12 +462,36 @@ def _build_rhs_prep_from_jaxpr(closed_jaxpr):
     for ov in out_tokens:
       var_deps[ov] = set(deps)
 
+  _pure_view_prims = frozenset({"convert_element_type", "reshape", "squeeze"})
+  direct_param: dict[Any, int | None] = {jaxpr.invars[i]: i for i in active_indices}
+  for eqn, mapped_in, out_tokens in kept:
+    pname = eqn.primitive.name
+    if (
+        pname in _pure_view_prims
+        and len(mapped_in) == 1
+        and len(out_tokens) == 1
+        and not hasattr(mapped_in[0], "val")
+        and direct_param.get(mapped_in[0]) is not None
+    ):
+      src_p = direct_param[mapped_in[0]]
+      if pname == "reshape" and eqn.params.get("dimensions") is not None:
+        dims = tuple(eqn.params["dimensions"])
+        if dims != tuple(range(len(dims))):
+          src_p = None
+      direct_param[out_tokens[0]] = src_p
+    else:
+      for ov in out_tokens:
+        direct_param[ov] = None
+
   out_param_deps = []
+  out_direct_param = []
   for ov in mapped_outvars:
     if hasattr(ov, "val") or ov in const_map:
       out_param_deps.append(set())
+      out_direct_param.append(None)
     elif ov in var_deps:
       out_param_deps.append(set(var_deps[ov]))
+      out_direct_param.append(direct_param.get(ov))
     else:
       return None
 
@@ -501,7 +525,7 @@ def _build_rhs_prep_from_jaxpr(closed_jaxpr):
         env[out_tokens[0]] = out
     return tuple(ov.val if hasattr(ov, "val") else env[ov] for ov in mapped_outvars)
 
-  return active_indices, _eval_rhs_prep, tuple(out_param_deps)
+  return active_indices, _eval_rhs_prep, tuple(out_param_deps), tuple(out_direct_param)
 
 
 # ---------------------------------------------------------------------------
@@ -2123,7 +2147,7 @@ class NNXVPipeline(PipelineBase):
             and all(idx < len(p0_arrs) for idx in rhs_slice[0])
             and len(rhs_slice[0]) > 0
         ):
-          cand_active_indices, rhs_prep_fn, out_param_deps = rhs_slice
+          cand_active_indices, rhs_prep_fn, out_param_deps, out_direct_param = rhs_slice
           tape_shmap_specs_flat = [
               P(*_pad_spec(P("stage", *sp[1:]) if (sp is not None and len(sp) >= 1) else P("stage"), leaf.ndim))
               for leaf, sp in zip(slot_avals_flat, resolved_tape_specs)
@@ -2196,135 +2220,108 @@ class NNXVPipeline(PipelineBase):
               dense_rhs_indices = tuple(op_d["rhs_indices"][0] for op_d in cand_ops if op_d["kind"] == "dot_general")
 
               def _accumulate_local_dp(out0, out1, tape_loc, w_valid_s, add_0, add_1):
-                """Computes shard-local W gradients and accumulates them directly into `out0` (and optional `out1`).
+                """Computes shard-local W gradients and accumulates in place into the selected buffer.
 
-                Runs MoE `(w0, w1)` inside a 2-step `lax.scan` when both map to same-shaped accumulators so
-                XLA reuses a single `tgmm` output buffer instead of keeping both `dw0` and `dw1` live at once.
+                Skips invalid ticks via per-device `lax.cond`, touches only the selected chunk buffer
+                when `out1` is provided, and accumulates MoE expert weights directly in place via
+                `tgmm(..., existing_out=...)` when each weight is a direct view/cast of its accumulator.
                 """
+                del w_valid_s
                 p_loc_avals = tuple(jax.ShapeDtypeStruct(w_l.shape[1:], dt) for w_l, dt in zip(out0, cand_param_dtypes))
                 rhs_loc_avals = jax.eval_shape(rhs_prep_fn, p_loc_avals)
-                if dense_rhs_indices:
-                  p_loc_avals_f32 = tuple(
-                      jax.ShapeDtypeStruct(
-                          w_l.shape[1:],
-                          jnp.float32 if jnp.issubdtype(jnp.dtype(dt), jnp.floating) else dt,
-                      )
-                      for w_l, dt in zip(out0, cand_param_dtypes)
-                  )
-                  dense_drhs = []
-                  resolved_lhs_loc: dict[int, jax.Array] = {}
-                  for op_i, (op_d, t_item) in enumerate(zip(cand_ops, tape_loc)):
-                    if op_d["kind"] != "dot_general":
-                      continue
-                    if t_item.lhs_ref is None:
-                      lhs_sq = jnp.squeeze(t_item.lhs, axis=0)
-                      resolved_lhs_loc[op_i] = lhs_sq
-                    else:
-                      lhs_sq = resolved_lhs_loc[t_item.lhs_ref]
-                    dy_sq = jnp.squeeze(t_item.dy, axis=0)
-                    r_i = op_d["rhs_indices"][0]
-                    r_av = rhs_loc_avals[r_i]
-                    dense_drhs.append(
-                        zbv_ops_mod.local_dot_wgrad(op_d["cfg"], lhs_sq, dy_sq, r_av.shape, r_av.dtype, accum_f32=True)
+                p_loc_avals_f32 = tuple(
+                    jax.ShapeDtypeStruct(
+                        w_l.shape[1:],
+                        jnp.float32 if jnp.issubdtype(jnp.dtype(dt), jnp.floating) else dt,
                     )
+                    for w_l, dt in zip(out0, cand_param_dtypes)
+                )
 
-                  def _dense_rhs_prep(p_in):
-                    outs = rhs_prep_fn(p_in, preserve_f32=True)
-                    return tuple(outs[i] for i in dense_rhs_indices)
-
-                  (dp_dense,) = jax.linear_transpose(_dense_rhs_prep, p_loc_avals_f32)(tuple(dense_drhs))
-                  for j, dp_l in enumerate(dp_dense):
-                    if not isinstance(dp_l, jax.Array):
-                      continue
-                    dp_exp = jnp.expand_dims(dp_l, axis=0)
-                    out0[j] = jnp.where(add_0, out0[j] + dp_exp.astype(out0[j].dtype), out0[j])
-                    if out1 is not None:
-                      out1[j] = jnp.where(add_1, out1[j] + dp_exp.astype(out1[j].dtype), out1[j])
-
-                for op_d, t_item in zip(cand_ops, tape_loc):
-                  if op_d["kind"] != "moe":
-                    continue
-                  t_sq = tuple(jnp.squeeze(t, axis=0) for t in t_item)
-                  r_idxs = op_d["rhs_indices"]
-                  r_avs = tuple(rhs_loc_avals[r_i] for r_i in r_idxs)
-                  # Check if (w0, w1) can share a single `tgmm` buffer via a 2-step `lax.scan`.
-                  can_scan_wi = (
-                      len(r_idxs) == 3
-                      and r_avs[0].shape == r_avs[1].shape
-                      and r_avs[0].dtype == r_avs[1].dtype
-                      and len(out_param_deps[r_idxs[0]]) == 1
-                      and len(out_param_deps[r_idxs[1]]) == 1
-                  )
-                  if can_scan_wi:
-                    p0_pos = cand_active_indices.index(next(iter(out_param_deps[r_idxs[0]])))
-                    p1_pos = cand_active_indices.index(next(iter(out_param_deps[r_idxs[1]])))
-                    can_scan_wi = (
-                        p0_pos != p1_pos
-                        and out0[p0_pos].shape == out0[p1_pos].shape
-                        and out0[p0_pos].dtype == out0[p1_pos].dtype
-                        and out0[p0_pos].shape[1:] == r_avs[0].shape
-                    )
-                  if can_scan_wi:
-
-                    def _wi_scan_body(
-                        carry,
-                        wi_i,
-                        _wfn=op_d["local_wgrad_fn"],
-                        _t_sq=t_sq,
-                        _r_avs=r_avs,
-                    ):
-                      dw_i = _wfn(_t_sq, _r_avs, w_valid_s, wi_idx=wi_i)
-                      dp_exp = jnp.expand_dims(dw_i, axis=0)
-                      is0 = wi_i == 0
-                      is1 = wi_i == 1
-                      if out1 is not None:
-                        a00, a01, a10, a11 = carry
-                        a00 = jnp.where(is0 & add_0, a00 + dp_exp.astype(a00.dtype), a00)
-                        a01 = jnp.where(is1 & add_0, a01 + dp_exp.astype(a01.dtype), a01)
-                        a10 = jnp.where(is0 & add_1, a10 + dp_exp.astype(a10.dtype), a10)
-                        a11 = jnp.where(is1 & add_1, a11 + dp_exp.astype(a11.dtype), a11)
-                        return (a00, a01, a10, a11), None
-                      a00, a01 = carry
-                      a00 = jnp.where(is0 & add_0, a00 + dp_exp.astype(a00.dtype), a00)
-                      a01 = jnp.where(is1 & add_0, a01 + dp_exp.astype(a01.dtype), a01)
-                      return (a00, a01), None
-
-                    wi_xs = jnp.arange(2, dtype=jnp.int32)
-                    if out1 is not None:
-                      (out0[p0_pos], out0[p1_pos], out1[p0_pos], out1[p1_pos]), _ = jax.lax.scan(
-                          _wi_scan_body, (out0[p0_pos], out0[p1_pos], out1[p0_pos], out1[p1_pos]), wi_xs
+                def _accum_one(w_in):
+                  w_out = list(w_in)
+                  if dense_rhs_indices:
+                    dense_drhs = []
+                    resolved_lhs_loc: dict[int, jax.Array] = {}
+                    for op_i, (op_d, t_item) in enumerate(zip(cand_ops, tape_loc)):
+                      if op_d["kind"] != "dot_general":
+                        continue
+                      if t_item.lhs_ref is None:
+                        lhs_sq = jnp.squeeze(t_item.lhs, axis=0)
+                        resolved_lhs_loc[op_i] = lhs_sq
+                      else:
+                        lhs_sq = resolved_lhs_loc[t_item.lhs_ref]
+                      dy_sq = jnp.squeeze(t_item.dy, axis=0)
+                      r_i = op_d["rhs_indices"][0]
+                      r_av = rhs_loc_avals[r_i]
+                      dense_drhs.append(
+                          zbv_ops_mod.local_dot_wgrad(op_d["cfg"], lhs_sq, dy_sq, r_av.shape, r_av.dtype, accum_f32=True)
                       )
-                    else:
-                      (out0[p0_pos], out0[p1_pos]), _ = jax.lax.scan(_wi_scan_body, (out0[p0_pos], out0[p1_pos]), wi_xs)
 
-                    dwo = op_d["local_wgrad_fn"](t_sq, r_avs, w_valid_s, weight_idx=2)
+                    def _dense_rhs_prep(p_in):
+                      outs = rhs_prep_fn(p_in, preserve_f32=True)
+                      return tuple(outs[i] for i in dense_rhs_indices)
 
-                    def _wo_rhs_prep(p_in, idx=r_idxs[2]):
-                      return rhs_prep_fn(p_in)[idx]
-
-                    (dp_wo,) = jax.linear_transpose(_wo_rhs_prep, p_loc_avals)(dwo)
-                    for j, dp_l in enumerate(dp_wo):
+                    (dp_dense,) = jax.linear_transpose(_dense_rhs_prep, p_loc_avals_f32)(tuple(dense_drhs))
+                    for j, dp_l in enumerate(dp_dense):
                       if not isinstance(dp_l, jax.Array):
                         continue
                       dp_exp = jnp.expand_dims(dp_l, axis=0)
-                      out0[j] = jnp.where(add_0, out0[j] + dp_exp.astype(out0[j].dtype), out0[j])
-                      if out1 is not None:
-                        out1[j] = jnp.where(add_1, out1[j] + dp_exp.astype(out1[j].dtype), out1[j])
-                  else:
-                    moe_drhs = op_d["local_wgrad_fn"](t_sq, r_avs, w_valid_s)
+                      w_out[j] = w_out[j] + dp_exp.astype(w_out[j].dtype)
 
-                    def _moe_rhs_prep(p_in, idxs=r_idxs):
-                      outs = rhs_prep_fn(p_in)
-                      return tuple(outs[i] for i in idxs)
+                  for op_d, t_item in zip(cand_ops, tape_loc):
+                    if op_d["kind"] != "moe":
+                      continue
+                    t_sq = tuple(jnp.squeeze(t, axis=0) for t in t_item)
+                    r_idxs = op_d["rhs_indices"]
+                    r_avs = tuple(rhs_loc_avals[r_i] for r_i in r_idxs)
+                    direct_pos: list[int] | None = []
+                    for r_i, r_av in zip(r_idxs, r_avs):
+                      p_i = out_direct_param[r_i]
+                      if p_i is None:
+                        direct_pos = None
+                        break
+                      p_pos = cand_active_indices.index(p_i)
+                      if math.prod(w_out[p_pos].shape) != math.prod(r_av.shape):
+                        direct_pos = None
+                        break
+                      direct_pos.append(p_pos)
+                    if direct_pos is not None and len(set(direct_pos)) == len(direct_pos):
+                      existing_outs = tuple(
+                          jnp.reshape(w_out[p_pos], r_av.shape) for p_pos, r_av in zip(direct_pos, r_avs)
+                      )
+                      updated_outs = op_d["local_wgrad_fn"](t_sq, r_avs, jnp.bool_(True), existing_outs=existing_outs)
+                      for p_pos, u_out in zip(direct_pos, updated_outs):
+                        w_out[p_pos] = jnp.reshape(u_out, w_out[p_pos].shape)
+                    else:
+                      moe_drhs = op_d["local_wgrad_fn"](t_sq, r_avs, jnp.bool_(True))
 
-                    (dp_moe,) = jax.linear_transpose(_moe_rhs_prep, p_loc_avals)(tuple(moe_drhs))
-                    for j, dp_l in enumerate(dp_moe):
-                      if not isinstance(dp_l, jax.Array):
-                        continue
-                      dp_exp = jnp.expand_dims(dp_l, axis=0)
-                      out0[j] = jnp.where(add_0, out0[j] + dp_exp.astype(out0[j].dtype), out0[j])
-                      if out1 is not None:
-                        out1[j] = jnp.where(add_1, out1[j] + dp_exp.astype(out1[j].dtype), out1[j])
+                      def _moe_rhs_prep(p_in, idxs=r_idxs):
+                        outs = rhs_prep_fn(p_in)
+                        return tuple(outs[i] for i in idxs)
+
+                      (dp_moe,) = jax.linear_transpose(_moe_rhs_prep, p_loc_avals)(tuple(moe_drhs))
+                      for j, dp_l in enumerate(dp_moe):
+                        if not isinstance(dp_l, jax.Array):
+                          continue
+                        dp_exp = jnp.expand_dims(dp_l, axis=0)
+                        w_out[j] = w_out[j] + dp_exp.astype(w_out[j].dtype)
+                  return w_out
+
+                if out1 is None:
+                  out0[:] = jax.lax.cond(add_0, _accum_one, lambda w: w, list(out0))
+                else:
+
+                  def _do_routed(ws):
+                    return jax.lax.cond(
+                        add_1,
+                        lambda pair: (pair[0], _accum_one(pair[1])),
+                        lambda pair: (_accum_one(pair[0]), pair[1]),
+                        ws,
+                    )
+
+                  res0, res1 = jax.lax.cond(add_0 | add_1, _do_routed, lambda ws: ws, (list(out0), list(out1)))
+                  out0[:] = res0
+                  out1[:] = res1
 
               @jax.shard_map(
                   mesh=self.mesh,

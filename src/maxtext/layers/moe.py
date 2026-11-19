@@ -2889,7 +2889,9 @@ class RoutedMoE(nnx.Module):
         tiling,
         weight_gather_axes,
         rhs_vma_axes,
+        existing_out=None,
     ):
+      out_dtype = existing_out.dtype if existing_out is not None else rhs_dtype
       megablox_interpret = self.mesh.devices.flat[0].platform != "tpu"
       is_tokamax_v1 = (
           self.config.use_tokamax_gmm
@@ -2899,23 +2901,24 @@ class RoutedMoE(nnx.Module):
       )
       use_custom_vjp_gmm = (self.config.use_tokamax_gmm or self.config.megablox) and self.config.hardware != "cpu"
       if is_tokamax_v1:
-        return tokamax.ragged_dot_general(
+        drhs = tokamax.ragged_dot_general(
             lhs=padded_lhs,
             rhs=dy_padded,
             group_sizes=_zbv_tokamax_gs(group_sizes, orig_m),
             ragged_dot_dimension_numbers=mblx_ops.DRHS_RAGGED_DOT_DIM_NUMS,
             precision=jax.lax.Precision.DEFAULT,
-            preferred_element_type=rhs_dtype,
+            preferred_element_type=out_dtype,
             group_offset=None,
             implementation="mosaic",
         )
+        return existing_out + drhs.astype(existing_out.dtype) if existing_out is not None else drhs
       if use_custom_vjp_gmm:
         return mblx_ops.gmm_drhs(
             padded_lhs,
             dy_padded,
             group_sizes,
             num_actual_groups,
-            rhs_dtype=rhs_dtype,
+            rhs_dtype=out_dtype,
             tiling=tiling,
             group_offset=0,
             interpret=megablox_interpret,
@@ -2924,15 +2927,17 @@ class RoutedMoE(nnx.Module):
             rhs_vma_axes=rhs_vma_axes,
             use_gmm_v2=self.config.use_gmm_v2,
             use_gmm_v2_heuristic_tiling=self.config.use_gmm_v2_heuristic_tiling,
+            partial_sum=existing_out,
         )
       local_gs = jax.lax.dynamic_slice_in_dim(group_sizes, 0, num_actual_groups)
-      return jax.lax.ragged_dot_general(
+      drhs = jax.lax.ragged_dot_general(
           lhs=padded_lhs,
           rhs=dy_padded,
           group_sizes=local_gs,
           ragged_dot_dimension_numbers=mblx_ops.DRHS_RAGGED_DOT_DIM_NUMS,
-          preferred_element_type=rhs_dtype,
+          preferred_element_type=out_dtype,
       )
+      return existing_out + drhs.astype(existing_out.dtype) if existing_out is not None else drhs
 
     def gmm(
         inputs,
@@ -5116,7 +5121,7 @@ class RoutedMoE(nnx.Module):
       prefuse_w = bool(self.config.prefuse_moe_weights)
       compute_dt = jnp.dtype(self.dtype)
 
-      def _local_moe_wgrad(local_tapes, rhs_locals, w_valid_scalar, weight_idx=None, wi_idx=None):
+      def _local_moe_wgrad(local_tapes, rhs_locals, w_valid_scalar, existing_outs=None):
         # `local_tapes` already had the stage axis squeezed; squeeze the `n_moe_shards` axis too.
         sq_tapes = tuple(jnp.squeeze(t, axis=0) for t in local_tapes)
         w0_loc, w1_loc, wo_loc = rhs_locals
@@ -5129,14 +5134,18 @@ class RoutedMoE(nnx.Module):
         gs_i32 = jnp.where(w_valid_scalar, gs_f32.astype(jnp.int32), jnp.zeros_like(gs_f32, dtype=jnp.int32))
         ng_wi = w0_loc.shape[0]
         ng_wo = wo_loc.shape[0]
-        if wi_idx is not None:
-          # Dynamic `(w0, w1)` selector for scanned W accumulation so `dw0` and `dw1` share one buffer.
-          dy_sel = jnp.where(wi_idx == 0, dy0, dy1)
-          dw_sel = _zbv_unquantized_gmm_drhs(lhs_wi, dy_sel, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
-          return dw_sel.astype(w0_loc.dtype)
-        if weight_idx == 2:
-          dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())
-          return dwo.astype(wo_loc.dtype)
+        if existing_outs is not None:
+          e0, e1, eo = existing_outs
+          u0 = _zbv_unquantized_gmm_drhs(
+              lhs_wi, dy0, gs_i32, ng_wi, orig_m_w, e0.dtype, wi_tile_size_w, [], (), existing_out=e0
+          )
+          u1 = _zbv_unquantized_gmm_drhs(
+              lhs_wi, dy1, gs_i32, ng_wi, orig_m_w, e1.dtype, wi_tile_size_w, [], (), existing_out=e1
+          )
+          uo = _zbv_unquantized_gmm_drhs(
+              lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, eo.dtype, wo_tile_size_w, [], (), existing_out=eo
+          )
+          return (u0, u1, uo)
         if prefuse_w:
           dwf = _zbv_unquantized_gmm_drhs(lhs_wi, dy_wi, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
           dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())
