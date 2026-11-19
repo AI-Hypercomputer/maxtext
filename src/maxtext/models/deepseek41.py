@@ -218,10 +218,24 @@ class DeepSeek41DecoderLayer(nnx.Module):
     init = jax.nn.initializers.normal(stddev=0.02)
     for name in ("hc_attn", "hc_ffn"):
       setattr(
-          self, f"{name}_fn", nnx.Param(init(rngs.params(), (hc_dim, mix_hc), jnp.float32), out_sharding=("embed", None))
+          self,
+          f"{name}_fn",
+          nnx.Param(
+              init(rngs.params(), (hc_dim, mix_hc), jnp.float32),
+              out_sharding=("embed", None),
+              keep_fp32_master=True,
+          ),
       )
-      setattr(self, f"{name}_base", nnx.Param(jnp.zeros((mix_hc,), jnp.float32), out_sharding=(None,)))
-      setattr(self, f"{name}_scale", nnx.Param(jnp.ones((3,), jnp.float32), out_sharding=(None,)))
+      setattr(
+          self,
+          f"{name}_base",
+          nnx.Param(jnp.zeros((mix_hc,), jnp.float32), out_sharding=(None,), keep_fp32_master=True),
+      )
+      setattr(
+          self,
+          f"{name}_scale",
+          nnx.Param(jnp.ones((3,), jnp.float32), out_sharding=(None,), keep_fp32_master=True),
+      )
 
     if spec.has_engram:
       token_map, compressed_vocab_size = compressed_token_map(config)
