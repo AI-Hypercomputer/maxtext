@@ -347,6 +347,21 @@ class RematPolicyAndContainerTest(parameterized.TestCase):
     self.assertIn("moe_routed_output", cfg_flag.tensors_on_device)
     self.assertEqual(list(cfg_flag.tensors_to_offload), ["context"])
 
+    # Verify `m3_remat` saves compact QSA bitmap/position tags across `full` and `custom` policies.
+    from jax import ad_checkpoint  # pylint: disable=import-outside-toplevel
+    from jax.extend import core as jex_core  # pylint: disable=import-outside-toplevel
+
+    name_prim = jex_core.Primitive("name")
+    for pol_obj in (
+        m3_remat.remat_policy("full"),
+        m3_remat.remat_policy("custom", names_which_can_be_saved=["out_proj"]),
+        m3_remat.policy_callable(m3_remat.resolve_policy(_PolicyStub(remat_policy="full"))),
+    ):
+      assert pol_obj is not None
+      self.assertEqual(pol_obj(name_prim, name="qsa_packed_mask"), ad_checkpoint.Saveable)
+      self.assertEqual(pol_obj(name_prim, name="qsa_local_pos"), ad_checkpoint.Saveable)
+      self.assertNotEqual(pol_obj(name_prim, name="unrelated_act"), ad_checkpoint.Saveable)
+
   def test_remat_sequential_chaining_root_replacement_and_state_updates(self):
     rngs = nnx.Rngs(0)
     stateful = _ToyStatefulLayer(8, rngs=rngs)
