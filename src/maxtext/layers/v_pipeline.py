@@ -2093,7 +2093,12 @@ class NNXVPipeline(PipelineBase):
       w_active_ag_shardings: list[NamedSharding] = []
       w_active_acc_dtypes: list[jnp.dtype] = []
       _shard_local_w_routed = None
+      _shard_local_w_select = None
+      _shard_local_w_select_valid = None
       _shard_local_w_slot = None
+      _shard_local_w_uncond = None
+      _shard_local_w_swizzle = None
+      _shard_local_w_unswizzle_fin = None
       _finalize_w_grads_local = None
 
       if (
@@ -2219,109 +2224,114 @@ class NNXVPipeline(PipelineBase):
 
               dense_rhs_indices = tuple(op_d["rhs_indices"][0] for op_d in cand_ops if op_d["kind"] == "dot_general")
 
-              def _accumulate_local_dp(out0, out1, tape_loc, w_valid_s, add_0, add_1):
-                """Computes shard-local W gradients and accumulates in place into the selected buffer.
+              def _accum_one_impl(w_in, tape_loc, w_valid_opt=None):
+                """Accumulates shard-local W gradients into a single accumulator list `w_in` in place.
 
-                Skips invalid ticks via per-device `lax.cond`, touches only the selected chunk buffer
-                when `out1` is provided, and accumulates MoE expert weights directly in place via
-                `tgmm(..., existing_out=...)` when each weight is a direct view/cast of its accumulator.
+                When `w_valid_opt` is `None` (statically valid single-slot path, e.g., `dualpipe_v` `F(BW)`
+                core and peeled final cooldown `W_1`), emits zero `HLO conditional`s and zero `jnp.where`s.
+                When `w_valid_opt` is a scalar bool (dynamic single-slot path), masks only the small
+                activation cotangent / MoE `group_sizes` so invalid stages contribute exact zero in place
+                with zero `HLO conditional`s and zero full-accumulator `select_n`s.
                 """
-                del w_valid_s
-                p_loc_avals = tuple(jax.ShapeDtypeStruct(w_l.shape[1:], dt) for w_l, dt in zip(out0, cand_param_dtypes))
+                p_loc_avals = tuple(jax.ShapeDtypeStruct(w_l.shape[1:], dt) for w_l, dt in zip(w_in, cand_param_dtypes))
                 rhs_loc_avals = jax.eval_shape(rhs_prep_fn, p_loc_avals)
                 p_loc_avals_f32 = tuple(
                     jax.ShapeDtypeStruct(
                         w_l.shape[1:],
                         jnp.float32 if jnp.issubdtype(jnp.dtype(dt), jnp.floating) else dt,
                     )
-                    for w_l, dt in zip(out0, cand_param_dtypes)
+                    for w_l, dt in zip(w_in, cand_param_dtypes)
                 )
+                w_out = list(w_in)
+                if dense_rhs_indices:
+                  dense_drhs = []
+                  resolved_lhs_loc: dict[int, jax.Array] = {}
+                  for op_i, (op_d, t_item) in enumerate(zip(cand_ops, tape_loc)):
+                    if op_d["kind"] != "dot_general":
+                      continue
+                    if t_item.lhs_ref is None:
+                      lhs_sq = jnp.squeeze(t_item.lhs, axis=0)
+                      resolved_lhs_loc[op_i] = lhs_sq
+                    else:
+                      lhs_sq = resolved_lhs_loc[t_item.lhs_ref]
+                    dy_sq = jnp.squeeze(t_item.dy, axis=0)
+                    if w_valid_opt is not None:
+                      dy_sq = jnp.where(w_valid_opt, dy_sq, jnp.zeros_like(dy_sq))
+                    r_i = op_d["rhs_indices"][0]
+                    r_av = rhs_loc_avals[r_i]
+                    dense_drhs.append(
+                        zbv_ops_mod.local_dot_wgrad(op_d["cfg"], lhs_sq, dy_sq, r_av.shape, r_av.dtype, accum_f32=True)
+                    )
 
-                def _accum_one(w_in):
-                  w_out = list(w_in)
-                  if dense_rhs_indices:
-                    dense_drhs = []
-                    resolved_lhs_loc: dict[int, jax.Array] = {}
-                    for op_i, (op_d, t_item) in enumerate(zip(cand_ops, tape_loc)):
-                      if op_d["kind"] != "dot_general":
-                        continue
-                      if t_item.lhs_ref is None:
-                        lhs_sq = jnp.squeeze(t_item.lhs, axis=0)
-                        resolved_lhs_loc[op_i] = lhs_sq
-                      else:
-                        lhs_sq = resolved_lhs_loc[t_item.lhs_ref]
-                      dy_sq = jnp.squeeze(t_item.dy, axis=0)
-                      r_i = op_d["rhs_indices"][0]
-                      r_av = rhs_loc_avals[r_i]
-                      dense_drhs.append(
-                          zbv_ops_mod.local_dot_wgrad(op_d["cfg"], lhs_sq, dy_sq, r_av.shape, r_av.dtype, accum_f32=True)
-                      )
+                  def _dense_rhs_prep(p_in):
+                    outs = rhs_prep_fn(p_in, preserve_f32=True)
+                    return tuple(outs[i] for i in dense_rhs_indices)
 
-                    def _dense_rhs_prep(p_in):
-                      outs = rhs_prep_fn(p_in, preserve_f32=True)
-                      return tuple(outs[i] for i in dense_rhs_indices)
+                  (dp_dense,) = jax.linear_transpose(_dense_rhs_prep, p_loc_avals_f32)(tuple(dense_drhs))
+                  for j, dp_l in enumerate(dp_dense):
+                    if not isinstance(dp_l, jax.Array):
+                      continue
+                    dp_exp = jnp.expand_dims(dp_l, axis=0)
+                    w_out[j] = w_out[j] + dp_exp.astype(w_out[j].dtype)
 
-                    (dp_dense,) = jax.linear_transpose(_dense_rhs_prep, p_loc_avals_f32)(tuple(dense_drhs))
-                    for j, dp_l in enumerate(dp_dense):
+                moe_valid_s = jnp.bool_(True) if w_valid_opt is None else w_valid_opt
+                for op_d, t_item in zip(cand_ops, tape_loc):
+                  if op_d["kind"] != "moe":
+                    continue
+                  t_sq = tuple(jnp.squeeze(t, axis=0) for t in t_item)
+                  r_idxs = op_d["rhs_indices"]
+                  r_avs = tuple(rhs_loc_avals[r_i] for r_i in r_idxs)
+                  direct_pos: list[int] | None = []
+                  for r_i, r_av in zip(r_idxs, r_avs):
+                    p_i = out_direct_param[r_i]
+                    if p_i is None:
+                      direct_pos = None
+                      break
+                    p_pos = cand_active_indices.index(p_i)
+                    if math.prod(w_out[p_pos].shape) != math.prod(r_av.shape):
+                      direct_pos = None
+                      break
+                    direct_pos.append(p_pos)
+                  if direct_pos is not None and len(set(direct_pos)) == len(direct_pos):
+                    existing_outs = tuple(jnp.reshape(w_out[p_pos], r_av.shape) for p_pos, r_av in zip(direct_pos, r_avs))
+                    updated_outs = op_d["local_wgrad_fn"](t_sq, r_avs, moe_valid_s, existing_outs=existing_outs)
+                    for p_pos, u_out in zip(direct_pos, updated_outs):
+                      w_out[p_pos] = jnp.reshape(u_out, w_out[p_pos].shape)
+                  else:
+                    moe_drhs = op_d["local_wgrad_fn"](t_sq, r_avs, moe_valid_s)
+
+                    def _moe_rhs_prep(p_in, idxs=r_idxs):
+                      outs = rhs_prep_fn(p_in)
+                      return tuple(outs[i] for i in idxs)
+
+                    (dp_moe,) = jax.linear_transpose(_moe_rhs_prep, p_loc_avals)(tuple(moe_drhs))
+                    for j, dp_l in enumerate(dp_moe):
                       if not isinstance(dp_l, jax.Array):
                         continue
                       dp_exp = jnp.expand_dims(dp_l, axis=0)
                       w_out[j] = w_out[j] + dp_exp.astype(w_out[j].dtype)
+                return w_out
 
-                  for op_d, t_item in zip(cand_ops, tape_loc):
-                    if op_d["kind"] != "moe":
-                      continue
-                    t_sq = tuple(jnp.squeeze(t, axis=0) for t in t_item)
-                    r_idxs = op_d["rhs_indices"]
-                    r_avs = tuple(rhs_loc_avals[r_i] for r_i in r_idxs)
-                    direct_pos: list[int] | None = []
-                    for r_i, r_av in zip(r_idxs, r_avs):
-                      p_i = out_direct_param[r_i]
-                      if p_i is None:
-                        direct_pos = None
-                        break
-                      p_pos = cand_active_indices.index(p_i)
-                      if math.prod(w_out[p_pos].shape) != math.prod(r_av.shape):
-                        direct_pos = None
-                        break
-                      direct_pos.append(p_pos)
-                    if direct_pos is not None and len(set(direct_pos)) == len(direct_pos):
-                      existing_outs = tuple(
-                          jnp.reshape(w_out[p_pos], r_av.shape) for p_pos, r_av in zip(direct_pos, r_avs)
-                      )
-                      updated_outs = op_d["local_wgrad_fn"](t_sq, r_avs, jnp.bool_(True), existing_outs=existing_outs)
-                      for p_pos, u_out in zip(direct_pos, updated_outs):
-                        w_out[p_pos] = jnp.reshape(u_out, w_out[p_pos].shape)
-                    else:
-                      moe_drhs = op_d["local_wgrad_fn"](t_sq, r_avs, jnp.bool_(True))
-
-                      def _moe_rhs_prep(p_in, idxs=r_idxs):
-                        outs = rhs_prep_fn(p_in)
-                        return tuple(outs[i] for i in idxs)
-
-                      (dp_moe,) = jax.linear_transpose(_moe_rhs_prep, p_loc_avals)(tuple(moe_drhs))
-                      for j, dp_l in enumerate(dp_moe):
-                        if not isinstance(dp_l, jax.Array):
-                          continue
-                        dp_exp = jnp.expand_dims(dp_l, axis=0)
-                        w_out[j] = w_out[j] + dp_exp.astype(w_out[j].dtype)
-                  return w_out
-
+              def _accumulate_local_dp(out0, out1, tape_loc, w_valid_s, add_0, add_1, *, valid_known_true: bool = False):
+                del w_valid_s
                 if out1 is None:
-                  out0[:] = jax.lax.cond(add_0, _accum_one, lambda w: w, list(out0))
+                  out0[:] = _accum_one_impl(out0, tape_loc, w_valid_opt=None if valid_known_true else add_0)
+                  return
+
+                def _do_routed(ws):
+                  return jax.lax.cond(
+                      add_1,
+                      lambda pair: (pair[0], _accum_one_impl(pair[1], tape_loc, w_valid_opt=None)),
+                      lambda pair: (_accum_one_impl(pair[0], tape_loc, w_valid_opt=None), pair[1]),
+                      ws,
+                  )
+
+                if valid_known_true:
+                  res0, res1 = _do_routed((list(out0), list(out1)))
                 else:
-
-                  def _do_routed(ws):
-                    return jax.lax.cond(
-                        add_1,
-                        lambda pair: (pair[0], _accum_one(pair[1])),
-                        lambda pair: (_accum_one(pair[0]), pair[1]),
-                        ws,
-                    )
-
                   res0, res1 = jax.lax.cond(add_0 | add_1, _do_routed, lambda ws: ws, (list(out0), list(out1)))
-                  out0[:] = res0
-                  out1[:] = res1
+                out0[:] = res0
+                out1[:] = res1
 
               @jax.shard_map(
                   mesh=self.mesh,
@@ -2341,6 +2351,33 @@ class NNXVPipeline(PipelineBase):
 
               @jax.shard_map(
                   mesh=self.mesh,
+                  in_specs=(cand_ag_specs, cand_ag_specs, tape_shmap_specs, P("stage"), P("stage")),
+                  out_specs=(cand_ag_specs, cand_ag_specs),
+                  check_vma=False,
+              )
+              def _cand_w_select(w_a_l, w_b_l, tape_l, to_a_l, wval_l):
+                w_valid_s = jnp.squeeze(wval_l, axis=0)
+                to_a = jnp.squeeze(to_a_l, axis=0)
+                out_a = list(w_a_l)
+                out_b = list(w_b_l)
+                _accumulate_local_dp(out_a, out_b, tape_l, w_valid_s, w_valid_s & to_a, w_valid_s & (~to_a))
+                return out_a, out_b
+
+              @jax.shard_map(
+                  mesh=self.mesh,
+                  in_specs=(cand_ag_specs, cand_ag_specs, tape_shmap_specs, P("stage")),
+                  out_specs=(cand_ag_specs, cand_ag_specs),
+                  check_vma=False,
+              )
+              def _cand_w_select_valid(w_a_l, w_b_l, tape_l, to_a_l):
+                to_a = jnp.squeeze(to_a_l, axis=0)
+                out_a = list(w_a_l)
+                out_b = list(w_b_l)
+                _accumulate_local_dp(out_a, out_b, tape_l, jnp.bool_(True), to_a, ~to_a, valid_known_true=True)
+                return out_a, out_b
+
+              @jax.shard_map(
+                  mesh=self.mesh,
                   in_specs=(cand_ag_specs, tape_shmap_specs, P("stage")),
                   out_specs=cand_ag_specs,
                   check_vma=False,
@@ -2350,6 +2387,43 @@ class NNXVPipeline(PipelineBase):
                 out0 = list(w_ap_l)
                 _accumulate_local_dp(out0, None, tape_l, w_valid_s, w_valid_s, None)
                 return out0
+
+              @jax.shard_map(
+                  mesh=self.mesh,
+                  in_specs=(cand_ag_specs, tape_shmap_specs),
+                  out_specs=cand_ag_specs,
+                  check_vma=False,
+              )
+              def _cand_w_uncond(w_ap_l, tape_l):
+                out0 = list(w_ap_l)
+                _accumulate_local_dp(out0, None, tape_l, jnp.bool_(True), jnp.bool_(True), None, valid_known_true=True)
+                return out0
+
+              @jax.shard_map(
+                  mesh=self.mesh,
+                  in_specs=(cand_ag_specs, cand_ag_specs, P("stage")),
+                  out_specs=(cand_ag_specs, cand_ag_specs),
+                  check_vma=False,
+              )
+              def _cand_swizzle_pair(w_a_l, w_b_l, pick_a_l):
+                pa = jnp.squeeze(pick_a_l, axis=0)
+                return (
+                    [jnp.where(pa, a, b) for a, b in zip(w_a_l, w_b_l)],
+                    [jnp.where(pa, b, a) for a, b in zip(w_a_l, w_b_l)],
+                )
+
+              @jax.shard_map(
+                  mesh=self.mesh,
+                  in_specs=(cand_pre_specs, cand_pre_specs, P("stage")),
+                  out_specs=(cand_pre_specs, cand_pre_specs),
+                  check_vma=False,
+              )
+              def _cand_unswizzle_fin(g_e_l, g_l_l, pick_e0_l):
+                pe0 = jnp.squeeze(pick_e0_l, axis=0)
+                return (
+                    [jnp.where(pe0, ge, gl) for ge, gl in zip(g_e_l, g_l_l)],
+                    [jnp.where(pe0, gl, ge) for ge, gl in zip(g_e_l, g_l_l)],
+                )
 
               cand_unred_list = [param_unred_map[p_i] for p_i in cand_active_indices]
 
@@ -2374,6 +2448,14 @@ class NNXVPipeline(PipelineBase):
                   )
                   for p_i, dt, ag_sp in zip(cand_active_indices, cand_acc_dtypes, cand_ag_specs)
               ]
+              cand_fin_avals = [
+                  jax.ShapeDtypeStruct(
+                      p0_arrs[p_i].shape,
+                      jnp.float32,
+                      sharding=NamedSharding(self.mesh, pre_sp) if is_explicit else None,
+                  )
+                  for p_i, pre_sp in zip(cand_active_indices, cand_pre_specs)
+              ]
               cand_stage_i32 = jax.ShapeDtypeStruct((S,), jnp.int32, sharding=stage_idx_sharding if is_explicit else None)
               cand_stage_bool = jax.ShapeDtypeStruct(
                   (S,), jnp.bool_, sharding=stage_idx_sharding if is_explicit else None
@@ -2381,6 +2463,7 @@ class NNXVPipeline(PipelineBase):
               try:
                 jax.eval_shape(_cand_w_routed, cand_w_avals, cand_w_avals, slots_zero, cand_stage_i32, cand_stage_bool)
                 jax.eval_shape(_cand_w_slot, cand_w_avals, slots_zero, cand_stage_bool)
+                jax.eval_shape(_cand_w_uncond, cand_w_avals, slots_zero)
                 jax.eval_shape(_cand_finalize_w, cand_w_avals)
                 use_shard_local_w = True
                 w_active_indices = cand_active_indices
@@ -2388,9 +2471,25 @@ class NNXVPipeline(PipelineBase):
                 w_active_acc_dtypes = cand_acc_dtypes
                 _shard_local_w_routed = _cand_w_routed
                 _shard_local_w_slot = _cand_w_slot
+                _shard_local_w_uncond = _cand_w_uncond
                 _finalize_w_grads_local = _cand_finalize_w
               except Exception:  # pylint: disable=broad-exception-caught
                 use_shard_local_w = False
+              if use_shard_local_w:
+                try:
+                  jax.eval_shape(_cand_w_select, cand_w_avals, cand_w_avals, slots_zero, cand_stage_bool, cand_stage_bool)
+                  jax.eval_shape(_cand_w_select_valid, cand_w_avals, cand_w_avals, slots_zero, cand_stage_bool)
+                  jax.eval_shape(_cand_swizzle_pair, cand_w_avals, cand_w_avals, cand_stage_bool)
+                  jax.eval_shape(_cand_unswizzle_fin, cand_fin_avals, cand_fin_avals, cand_stage_bool)
+                  _shard_local_w_select = _cand_w_select
+                  _shard_local_w_select_valid = _cand_w_select_valid
+                  _shard_local_w_swizzle = _cand_swizzle_pair
+                  _shard_local_w_unswizzle_fin = _cand_unswizzle_fin
+                except Exception:  # pylint: disable=broad-exception-caught
+                  _shard_local_w_select = None
+                  _shard_local_w_select_valid = None
+                  _shard_local_w_swizzle = None
+                  _shard_local_w_unswizzle_fin = None
 
       b_active_indices = (
           tuple(i for i, is_z in enumerate(b_param_zero_flags) if not is_z)
@@ -2602,6 +2701,85 @@ class NNXVPipeline(PipelineBase):
           out1.append(a1 + jnp.where(w_ok & is_k1, dw, z).astype(jnp.float32))
         return out0, out1
 
+      def _shard_local_w_pop(
+          acc0,
+          acc1,
+          fifo_in,
+          fr_t,
+          wk_t,
+          wval_t,
+          to0_t=None,
+          late_only: bool = False,
+          any_valid: bool = True,
+          all_valid: bool = False,
+      ):
+        """Pops one FIFO tape and accumulates shard-local W grads into `(acc0, acc1)`."""
+        if not any_valid:
+          return acc0, acc1
+        tape = _fifo_read(fifo_in, fr_t)
+        if late_only:
+          if all_valid and _shard_local_w_uncond is not None:
+            return acc0, _shard_local_w_uncond(acc1, tape)
+          assert _shard_local_w_slot is not None
+          return acc0, _shard_local_w_slot(acc1, tape, wval_t)
+        if to0_t is not None:
+          if all_valid and _shard_local_w_select_valid is not None:
+            return _shard_local_w_select_valid(acc0, acc1, tape, to0_t)
+          assert _shard_local_w_select is not None
+          return _shard_local_w_select(acc0, acc1, tape, to0_t, wval_t)
+        assert _shard_local_w_routed is not None
+        return _shard_local_w_routed(acc0, acc1, tape, wk_t, wval_t)
+
+      # 5b. Early/late shard-local W accumulators for cooldown `psum_scatter` overlap.
+      #     For `dualpipe_v` (which has a fused `F(BW)` core), keep `(P0, P1)` accumulators through
+      #     `zbv_fbw_core` so fused `(BW)` writes directly into `acc_P[1 - p]` with ZERO `HLO conditional`
+      #     barriers, then swizzle `(P0, P1) -> (early, late)` once right before the final cooldown phase.
+      #     For `zb_v` (pure FIFO `W` pops), accumulate directly in `(early, late)` from the start.
+      use_el_acc = False
+      early_slot = np.zeros((S,), dtype=np.int32)
+      has_any_fused_phase = any(
+          ph.composition[0].b_mode == "fused" or ph.composition[1].b_mode == "fused" for ph in active_phases
+      )
+      can_peel_last_phase = bool(
+          active_phases
+          and active_phases[-1].length >= 2
+          and active_phases[-1].composition[0].b_mode != "fused"
+          and active_phases[-1].composition[1].b_mode != "fused"
+      )
+      if (
+          use_shard_local_w
+          and use_split_bw
+          and can_peel_last_phase
+          and _shard_local_w_select is not None
+          and _shard_local_w_unswizzle_fin is not None
+          and (not has_any_fused_phase or _shard_local_w_swizzle is not None)
+      ):
+        last_phase = active_phases[-1]
+        last_write = np.full((S, 2), -1, dtype=np.int64)
+        s_arange = np.arange(S)
+        for ph_e in active_phases:
+          for j_e in range(ph_e.start_macro, ph_e.start_macro + ph_e.length):
+            for p_e, op_e in enumerate(ph_e.composition):
+              t_e = 2 * j_e + p_e
+              if op_e.has_w_pop:
+                wv_t = np.asarray(vsched.w_valid[t_e], dtype=bool)
+                wk_t = np.asarray(vsched.w_k[t_e], dtype=np.int64)
+                last_write[s_arange[wv_t], wk_t[wv_t]] = t_e
+              if op_e.b_mode == "fused":
+                bv_t = np.asarray(vsched.b_valid[t_e], dtype=bool)
+                last_write[s_arange[bv_t], 1 - p_e] = t_e
+        early_slot = np.argmin(last_write, axis=1).astype(np.int32)
+        last_macro_t0 = 2 * (last_phase.start_macro + last_phase.length - 1)
+        early_done = max(int(last_write[s_e, early_slot[s_e]]) for s_e in range(S))
+        use_el_acc = bool(early_done < last_macro_t0)
+      early_is_0_sharded = (
+          self._maybe_shard_with_name(jnp.asarray(early_slot == 0, dtype=jnp.bool_), stage_idx_sharding)
+          if use_el_acc
+          else None
+      )
+      el_swizzled = bool(use_el_acc and not has_any_fused_phase)
+      w_early_fin_list = None
+
       # 6. Execute each consolidated schedule phase as one 2-tick `(even_tick, odd_tick)` `lax.scan`.
       #    `(rf_even, rb_even)` are carried pre-permuted so `F_0 || B_0` and `F_1 || B_1` start
       #    simultaneously with ONE fused `ppermute_pair([y, dx], pi_p)` per sub-tick.
@@ -2688,6 +2866,12 @@ class NNXVPipeline(PipelineBase):
                 for p_i, dt, ag_shd in zip(w_active_indices, w_active_acc_dtypes, w_active_ag_shardings)
             ]
           ap_active = True
+        if use_el_acc and not el_swizzled and ap_active and ph_idx == len(active_phases) - 1:
+          assert _shard_local_w_swizzle is not None and early_is_0_sharded is not None
+          w_sw0, w_sw1 = _shard_local_w_swizzle(w_ap0_carry, w_ap1_carry, early_is_0_sharded)
+          w_ap0_carry = list(w_sw0)
+          w_ap1_carry = list(w_sw1)
+          el_swizzled = True
         scope_name = _phase_scope_name(phase, vsched.schedule)
 
         phase_xs = {
@@ -2718,8 +2902,30 @@ class NNXVPipeline(PipelineBase):
             "wk_1": self._maybe_shard_with_name(jnp.asarray(vsched.w_k[t_odd]), tbl_sharding),
             "w_val_1": self._maybe_shard_with_name(jnp.asarray(vsched.w_valid[t_odd]), tbl_sharding),
         }
+        if el_swizzled:
+          phase_xs["w_toE_0"] = self._maybe_shard_with_name(
+              jnp.asarray(vsched.w_k[t_even] == early_slot[None, :]), tbl_sharding
+          )
+          phase_xs["w_toE_1"] = self._maybe_shard_with_name(
+              jnp.asarray(vsched.w_k[t_odd] == early_slot[None, :]), tbl_sharding
+          )
 
-        def _make_phase_body(op0: _LocalTickOp, op1: _LocalTickOp, has_in: bool, has_din: bool):
+        def _make_phase_body(
+            op0: _LocalTickOp,
+            op1: _LocalTickOp,
+            has_in: bool,
+            has_din: bool,
+            *,
+            b0_all_valid: bool = False,
+            b1_all_valid: bool = False,
+            w0_any_valid: bool = True,
+            w0_all_valid: bool = False,
+            w1_any_valid: bool = True,
+            w1_all_valid: bool = False,
+            use_el_pop: bool = False,
+            el_late_only: bool = False,
+            early_rs_buckets: tuple[list[jax.Array], list[jax.Array]] | None = None,
+        ):
           def _phase_body(c, xs):
             (
                 in_str,
@@ -2777,6 +2983,8 @@ class NNXVPipeline(PipelineBase):
                     p1_arrs, st1_arrs, k1_arrs, xs["b_mb_0"], b0_ring_entry, seg_b0, pos_b0, dy0, lb0
                 )
                 b_ap1 = _add_masked_b_grads_active(b_ap1, dp0_b, xs["b_val_0"])
+                if early_rs_buckets is not None and early_rs_buckets[0]:
+                  dx0, early_rs_buckets[0][:] = jax.lax.optimization_barrier((dx0, list(early_rs_buckets[0])))
             else:
               dx0 = None
               b0_tape = None
@@ -2799,8 +3007,11 @@ class NNXVPipeline(PipelineBase):
               elif op0.b_mode == "fused":
                 with jax.named_scope("zbv_subtick_0_w"):
                   if use_shard_local_w:
-                    assert _shard_local_w_slot is not None
-                    w_ap1 = _shard_local_w_slot(w_ap1, b0_tape, xs["b_val_0"])
+                    if b0_all_valid and _shard_local_w_uncond is not None:
+                      w_ap1 = _shard_local_w_uncond(w_ap1, b0_tape)
+                    else:
+                      assert _shard_local_w_slot is not None
+                      w_ap1 = _shard_local_w_slot(w_ap1, b0_tape, xs["b_val_0"])
                   else:
                     dw0_fresh = _run_w(b0_tape)
                     b_ap1 = [
@@ -2813,11 +3024,21 @@ class NNXVPipeline(PipelineBase):
 
             if op0.has_w_pop:
               with jax.named_scope("zbv_subtick_0_w"):
-                w0_pop_tape = _fifo_read(fifo_b, xs["fr_0"])
                 if use_shard_local_w:
-                  assert _shard_local_w_routed is not None
-                  w_ap0, w_ap1 = _shard_local_w_routed(w_ap0, w_ap1, w0_pop_tape, xs["wk_0"], xs["w_val_0"])
+                  w_ap0, w_ap1 = _shard_local_w_pop(
+                      w_ap0,
+                      w_ap1,
+                      fifo_b,
+                      xs["fr_0"],
+                      xs["wk_0"],
+                      xs["w_val_0"],
+                      to0_t=xs["w_toE_0"] if use_el_pop else None,
+                      late_only=el_late_only,
+                      any_valid=w0_any_valid,
+                      all_valid=w0_all_valid,
+                  )
                 else:
+                  w0_pop_tape = _fifo_read(fifo_b, xs["fr_0"])
                   dw0_pop = _run_w(w0_pop_tape)
                   b_ap0, b_ap1 = _add_routed_w_grads(b_ap0, b_ap1, dw0_pop, xs["wk_0"], xs["w_val_0"])
 
@@ -2853,6 +3074,8 @@ class NNXVPipeline(PipelineBase):
                     p0_arrs, st0_arrs, k0_arrs, xs["b_mb_1"], b1_ring_entry, seg_b1, pos_b1, dy1, lb1
                 )
                 b_ap0 = _add_masked_b_grads_active(b_ap0, dp1_b, xs["b_val_1"])
+                if early_rs_buckets is not None and early_rs_buckets[1]:
+                  dx1, early_rs_buckets[1][:] = jax.lax.optimization_barrier((dx1, list(early_rs_buckets[1])))
                 if has_din:
                   din_str = push_stage0_stream(din_str, dx1, xs["din_mb"] % K_mb, xs["din_valid"])
             else:
@@ -2878,8 +3101,11 @@ class NNXVPipeline(PipelineBase):
               elif op1.b_mode == "fused":
                 with jax.named_scope("zbv_subtick_1_w"):
                   if use_shard_local_w:
-                    assert _shard_local_w_slot is not None
-                    w_ap0 = _shard_local_w_slot(w_ap0, b1_tape, xs["b_val_1"])
+                    if b1_all_valid and _shard_local_w_uncond is not None:
+                      w_ap0 = _shard_local_w_uncond(w_ap0, b1_tape)
+                    else:
+                      assert _shard_local_w_slot is not None
+                      w_ap0 = _shard_local_w_slot(w_ap0, b1_tape, xs["b_val_1"])
                   else:
                     dw1_fresh = _run_w(b1_tape)
                     b_ap0 = [
@@ -2892,11 +3118,21 @@ class NNXVPipeline(PipelineBase):
 
             if op1.has_w_pop:
               with jax.named_scope("zbv_subtick_1_w"):
-                w1_pop_tape = _fifo_read(fifo_b, xs["fr_1"])
                 if use_shard_local_w:
-                  assert _shard_local_w_routed is not None
-                  w_ap0, w_ap1 = _shard_local_w_routed(w_ap0, w_ap1, w1_pop_tape, xs["wk_1"], xs["w_val_1"])
+                  w_ap0, w_ap1 = _shard_local_w_pop(
+                      w_ap0,
+                      w_ap1,
+                      fifo_b,
+                      xs["fr_1"],
+                      xs["wk_1"],
+                      xs["w_val_1"],
+                      to0_t=xs["w_toE_1"] if use_el_pop else None,
+                      late_only=el_late_only,
+                      any_valid=w1_any_valid,
+                      all_valid=w1_all_valid,
+                  )
                 else:
+                  w1_pop_tape = _fifo_read(fifo_b, xs["fr_1"])
                   dw1_pop = _run_w(w1_pop_tape)
                   b_ap0, b_ap1 = _add_routed_w_grads(b_ap0, b_ap1, dw1_pop, xs["wk_1"], xs["w_val_1"])
 
@@ -2940,15 +3176,99 @@ class NNXVPipeline(PipelineBase):
 
           return _phase_body
 
-        body_fn = _make_phase_body(op_0, op_1, phase_has_in, phase_has_din)
+        peel_last = bool(use_el_acc and el_swizzled and ph_idx == len(active_phases) - 1)
+        peel_first = bool(do_ag_once and ph_idx == 0 and phase.length - int(peel_last) >= 2)
+        n_first = 1 if peel_first else 0
+        n_scan = phase.length - n_first - (1 if peel_last else 0)
+
+        t_ev_all = vsched.b_valid[t_even]
+        t_od_all = vsched.b_valid[t_odd]
+        w_ev_all = vsched.w_valid[t_even]
+        w_od_all = vsched.w_valid[t_odd]
+
         phase_carry = (*base_carry, b_ap0_carry, b_ap1_carry, w_ap0_carry, w_ap1_carry)
         with jax.named_scope(scope_name):
-          if self.config.scan_pipeline_iterations:
-            phase_carry, _ = jax.lax.scan(body_fn, phase_carry, phase_xs, length=phase.length)
-          else:
-            for step_i in range(phase.length):
-              step_xs = jax.tree.map(lambda a, idx=step_i: a[idx], phase_xs)
-              phase_carry, _ = body_fn(phase_carry, step_xs)
+          if peel_first:
+            first_xs = jax.tree.map(lambda a: a[0], phase_xs)
+            body_fn_first = _make_phase_body(
+                op_0,
+                op_1,
+                phase_has_in,
+                phase_has_din,
+                b0_all_valid=bool(np.all(t_ev_all[0])),
+                b1_all_valid=bool(np.all(t_od_all[0])),
+                w0_any_valid=bool(np.any(w_ev_all[0])),
+                w0_all_valid=bool(np.all(w_ev_all[0])),
+                w1_any_valid=bool(np.any(w_od_all[0])),
+                w1_all_valid=bool(np.all(w_od_all[0])),
+                use_el_pop=el_swizzled,
+            )
+            phase_carry, _ = body_fn_first(phase_carry, first_xs)
+          if n_scan > 0:
+            s_lo, s_hi = n_first, n_first + n_scan
+            body_fn = _make_phase_body(
+                op_0,
+                op_1,
+                phase_has_in,
+                phase_has_din,
+                b0_all_valid=bool(np.all(t_ev_all[s_lo:s_hi])),
+                b1_all_valid=bool(np.all(t_od_all[s_lo:s_hi])),
+                w0_any_valid=bool(np.any(w_ev_all[s_lo:s_hi])),
+                w0_all_valid=bool(np.all(w_ev_all[s_lo:s_hi])),
+                w1_any_valid=bool(np.any(w_od_all[s_lo:s_hi])),
+                w1_all_valid=bool(np.all(w_od_all[s_lo:s_hi])),
+                use_el_pop=el_swizzled,
+            )
+            if self.config.scan_pipeline_iterations:
+              scan_xs = (
+                  jax.tree.map(lambda a, lo=s_lo, hi=s_hi: a[lo:hi], phase_xs) if (peel_first or peel_last) else phase_xs
+              )
+              phase_carry, _ = jax.lax.scan(body_fn, phase_carry, scan_xs, length=n_scan)
+            else:
+              for step_i in range(s_lo, s_hi):
+                step_xs = jax.tree.map(lambda a, idx=step_i: a[idx], phase_xs)
+                phase_carry, _ = body_fn(phase_carry, step_xs)
+          if peel_last:
+            assert _finalize_w_grads_local is not None
+            w_early_raw = list(phase_carry[14])
+            with jax.named_scope("zbv_grad_reduce_scatter_early"):
+              w_early_fin_list = list(_finalize_w_grads_local(w_early_raw))
+            bins_idx: list[list[int]] = [[], [], []]
+            bin_bytes = [0, 0, 0]
+            sized_pairs = sorted(
+                ((w_early_raw[k].size * w_early_raw[k].dtype.itemsize, k) for k in range(len(w_early_fin_list))),
+                reverse=True,
+            )
+            for nbytes, k in sized_pairs:
+              b_min = bin_bytes.index(min(bin_bytes))
+              bins_idx[b_min].append(k)
+              bin_bytes[b_min] += nbytes
+            b0_list = [w_early_fin_list[k] for k in bins_idx[0]]
+            b1_list = [w_early_fin_list[k] for k in bins_idx[1]]
+            pc_last = list(phase_carry)
+            pc_last[14] = []
+            last_idx = phase.length - 1
+            last_xs = jax.tree.map(lambda a, idx=last_idx: a[idx], phase_xs)
+            body_fn_last = _make_phase_body(
+                op_0,
+                op_1,
+                phase_has_in,
+                phase_has_din,
+                b0_all_valid=bool(np.all(t_ev_all[last_idx])),
+                b1_all_valid=bool(np.all(t_od_all[last_idx])),
+                w0_any_valid=bool(np.any(w_ev_all[last_idx])),
+                w0_all_valid=bool(np.all(w_ev_all[last_idx])),
+                w1_any_valid=bool(np.any(w_od_all[last_idx])),
+                w1_all_valid=bool(np.all(w_od_all[last_idx])),
+                use_el_pop=True,
+                el_late_only=True,
+                early_rs_buckets=(b0_list, b1_list),
+            )
+            phase_carry, _ = body_fn_last(tuple(pc_last), last_xs)
+            for k, val in zip(bins_idx[0], b0_list):
+              w_early_fin_list[k] = val
+            for k, val in zip(bins_idx[1], b1_list):
+              w_early_fin_list[k] = val
         next_bc = list(phase_carry[:12])
         if not future_has_in:
           next_bc[0] = None
@@ -3004,8 +3324,13 @@ class NNXVPipeline(PipelineBase):
       with jax.named_scope("zbv_grad_reduce_scatter"):
         if use_shard_local_w and ap_active:
           assert _finalize_w_grads_local is not None
-          w_fin0_list = _finalize_w_grads_local(w_ap0_carry)
-          w_fin1_list = _finalize_w_grads_local(w_ap1_carry)
+          if use_el_acc and el_swizzled and w_early_fin_list is not None:
+            assert _shard_local_w_unswizzle_fin is not None and early_is_0_sharded is not None
+            w_late_fin_list = _finalize_w_grads_local(w_ap1_carry)
+            w_fin0_list, w_fin1_list = _shard_local_w_unswizzle_fin(w_early_fin_list, w_late_fin_list, early_is_0_sharded)
+          else:
+            w_fin0_list = _finalize_w_grads_local(w_ap0_carry)
+            w_fin1_list = _finalize_w_grads_local(w_ap1_carry)
           w_fin0_map = dict(zip(w_active_indices, w_fin0_list))
           w_fin1_map = dict(zip(w_active_indices, w_fin1_list))
           b_fin0_map = dict(zip(b_active_indices, b_ap0_carry))
