@@ -324,8 +324,33 @@ def local_dot_wgrad(
     dy_local: jax.Array,
     rhs_shape: tuple[int, ...],
     rhs_dtype: jnp.dtype,
+    *,
+    accum_f32: bool = False,
 ) -> jax.Array:
-  """Computes a pure shard-local `dot_general` weight gradient with zero cross-device collectives."""
+  """Computes a pure shard-local `dot_general` weight gradient with zero cross-device collectives.
+
+  When `accum_f32=True` and `rhs_dtype` is floating-point, emits the `dot_general` output directly in
+  `float32` (preserving MXU fp32 accumulation before shard-local fp32 accumulation and post-schedule
+  reduction instead of truncating each shard's partial gradient to `bf16`).
+  """
+  if accum_f32 and jnp.issubdtype(jnp.dtype(rhs_dtype), jnp.floating):
+    (lhs_c, rhs_c), (lhs_b, rhs_b) = cfg.dimension_numbers
+    lhs_nc = tuple(d for d in range(lhs_local.ndim) if d not in lhs_c and d not in lhs_b)
+    rhs_nc = tuple(d for d in range(len(rhs_shape)) if d not in rhs_c and d not in rhs_b)
+    n_b = len(lhs_b)
+    dy_b = tuple(range(n_b))
+    dy_lhs_nc = tuple(range(n_b, n_b + len(lhs_nc)))
+    raw = lax.dot_general(
+        lhs_local,
+        dy_local,
+        dimension_numbers=((lhs_nc, dy_lhs_nc), (lhs_b, dy_b)),
+        precision=cfg.precision,
+        preferred_element_type=jnp.float32,
+    )
+    out_order = rhs_b + rhs_c + rhs_nc
+    perm = tuple(out_order.index(d) for d in range(len(rhs_shape)))
+    return lax.transpose(raw, perm) if perm != tuple(range(len(rhs_shape))) else raw
+
   local_cfg = DotConfig(
       dimension_numbers=cfg.dimension_numbers,
       precision=cfg.precision,

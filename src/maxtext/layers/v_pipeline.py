@@ -478,12 +478,21 @@ def _build_rhs_prep_from_jaxpr(closed_jaxpr):
       params["out_sharding"] = None
     cleaned_eqns.append((eqn.primitive, params, mapped_in, out_tokens))
 
-  def _eval_rhs_prep(p_active_vals):
+  def _eval_rhs_prep(p_active_vals, *, preserve_f32: bool = False):
     env: dict[Any, Any] = dict(const_map)
     for idx, val in zip(active_indices, p_active_vals):
       env[jaxpr.invars[idx]] = val
     for prim, params, mapped_in, out_tokens in cleaned_eqns:
       in_vals = [iv.val if hasattr(iv, "val") else env[iv] for iv in mapped_in]
+      if (
+          preserve_f32
+          and prim.name == "convert_element_type"
+          and jnp.issubdtype(jnp.dtype(params["new_dtype"]), jnp.floating)
+          and len(in_vals) == 1
+          and jnp.issubdtype(jnp.dtype(in_vals[0].dtype), jnp.floating)
+      ):
+        env[out_tokens[0]] = in_vals[0]
+        continue
       out = prim.bind(*in_vals, **params)
       if prim.multiple_results:
         for ov, ov_val in zip(out_tokens, out):
@@ -2183,17 +2192,30 @@ class NNXVPipeline(PipelineBase):
             if can_fin_all:
               cand_param_dtypes = tuple(p0_arrs[p_i].dtype for p_i in cand_active_indices)
               cand_ops = tuple(cap_state.ops)
-              num_rhs = len(cap_state.captured_rhs)
 
-              def _compute_local_dp(w_ref_locs, tape_loc, w_valid_s):
-                p_loc_avals = tuple(
-                    jax.ShapeDtypeStruct(w_l.shape[1:], dt) for w_l, dt in zip(w_ref_locs, cand_param_dtypes)
-                )
+              dense_rhs_indices = tuple(op_d["rhs_indices"][0] for op_d in cand_ops if op_d["kind"] == "dot_general")
+
+              def _accumulate_local_dp(out0, out1, tape_loc, w_valid_s, add_0, add_1):
+                """Computes shard-local W gradients and accumulates them directly into `out0` (and optional `out1`).
+
+                Runs MoE `(w0, w1)` inside a 2-step `lax.scan` when both map to same-shaped accumulators so
+                XLA reuses a single `tgmm` output buffer instead of keeping both `dw0` and `dw1` live at once.
+                """
+                p_loc_avals = tuple(jax.ShapeDtypeStruct(w_l.shape[1:], dt) for w_l, dt in zip(out0, cand_param_dtypes))
                 rhs_loc_avals = jax.eval_shape(rhs_prep_fn, p_loc_avals)
-                drhs_list: list[Any] = [None] * num_rhs
-                resolved_lhs_loc: dict[int, jax.Array] = {}
-                for op_i, (op_d, t_item) in enumerate(zip(cand_ops, tape_loc)):
-                  if op_d["kind"] == "dot_general":
+                if dense_rhs_indices:
+                  p_loc_avals_f32 = tuple(
+                      jax.ShapeDtypeStruct(
+                          w_l.shape[1:],
+                          jnp.float32 if jnp.issubdtype(jnp.dtype(dt), jnp.floating) else dt,
+                      )
+                      for w_l, dt in zip(out0, cand_param_dtypes)
+                  )
+                  dense_drhs = []
+                  resolved_lhs_loc: dict[int, jax.Array] = {}
+                  for op_i, (op_d, t_item) in enumerate(zip(cand_ops, tape_loc)):
+                    if op_d["kind"] != "dot_general":
+                      continue
                     if t_item.lhs_ref is None:
                       lhs_sq = jnp.squeeze(t_item.lhs, axis=0)
                       resolved_lhs_loc[op_i] = lhs_sq
@@ -2202,18 +2224,107 @@ class NNXVPipeline(PipelineBase):
                     dy_sq = jnp.squeeze(t_item.dy, axis=0)
                     r_i = op_d["rhs_indices"][0]
                     r_av = rhs_loc_avals[r_i]
-                    drhs_list[r_i] = zbv_ops_mod.local_dot_wgrad(op_d["cfg"], lhs_sq, dy_sq, r_av.shape, r_av.dtype)
-                  elif op_d["kind"] == "moe":
-                    t_sq = tuple(jnp.squeeze(t, axis=0) for t in t_item)
-                    r_avs = tuple(rhs_loc_avals[r_i] for r_i in op_d["rhs_indices"])
+                    dense_drhs.append(
+                        zbv_ops_mod.local_dot_wgrad(op_d["cfg"], lhs_sq, dy_sq, r_av.shape, r_av.dtype, accum_f32=True)
+                    )
+
+                  def _dense_rhs_prep(p_in):
+                    outs = rhs_prep_fn(p_in, preserve_f32=True)
+                    return tuple(outs[i] for i in dense_rhs_indices)
+
+                  (dp_dense,) = jax.linear_transpose(_dense_rhs_prep, p_loc_avals_f32)(tuple(dense_drhs))
+                  for j, dp_l in enumerate(dp_dense):
+                    if not isinstance(dp_l, jax.Array):
+                      continue
+                    dp_exp = jnp.expand_dims(dp_l, axis=0)
+                    out0[j] = jnp.where(add_0, out0[j] + dp_exp.astype(out0[j].dtype), out0[j])
+                    if out1 is not None:
+                      out1[j] = jnp.where(add_1, out1[j] + dp_exp.astype(out1[j].dtype), out1[j])
+
+                for op_d, t_item in zip(cand_ops, tape_loc):
+                  if op_d["kind"] != "moe":
+                    continue
+                  t_sq = tuple(jnp.squeeze(t, axis=0) for t in t_item)
+                  r_idxs = op_d["rhs_indices"]
+                  r_avs = tuple(rhs_loc_avals[r_i] for r_i in r_idxs)
+                  # Check if (w0, w1) can share a single `tgmm` buffer via a 2-step `lax.scan`.
+                  can_scan_wi = (
+                      len(r_idxs) == 3
+                      and r_avs[0].shape == r_avs[1].shape
+                      and r_avs[0].dtype == r_avs[1].dtype
+                      and len(out_param_deps[r_idxs[0]]) == 1
+                      and len(out_param_deps[r_idxs[1]]) == 1
+                  )
+                  if can_scan_wi:
+                    p0_pos = cand_active_indices.index(next(iter(out_param_deps[r_idxs[0]])))
+                    p1_pos = cand_active_indices.index(next(iter(out_param_deps[r_idxs[1]])))
+                    can_scan_wi = (
+                        p0_pos != p1_pos
+                        and out0[p0_pos].shape == out0[p1_pos].shape
+                        and out0[p0_pos].dtype == out0[p1_pos].dtype
+                        and out0[p0_pos].shape[1:] == r_avs[0].shape
+                    )
+                  if can_scan_wi:
+
+                    def _wi_scan_body(
+                        carry,
+                        wi_i,
+                        _wfn=op_d["local_wgrad_fn"],
+                        _t_sq=t_sq,
+                        _r_avs=r_avs,
+                    ):
+                      dw_i = _wfn(_t_sq, _r_avs, w_valid_s, wi_idx=wi_i)
+                      dp_exp = jnp.expand_dims(dw_i, axis=0)
+                      is0 = wi_i == 0
+                      is1 = wi_i == 1
+                      if out1 is not None:
+                        a00, a01, a10, a11 = carry
+                        a00 = jnp.where(is0 & add_0, a00 + dp_exp.astype(a00.dtype), a00)
+                        a01 = jnp.where(is1 & add_0, a01 + dp_exp.astype(a01.dtype), a01)
+                        a10 = jnp.where(is0 & add_1, a10 + dp_exp.astype(a10.dtype), a10)
+                        a11 = jnp.where(is1 & add_1, a11 + dp_exp.astype(a11.dtype), a11)
+                        return (a00, a01, a10, a11), None
+                      a00, a01 = carry
+                      a00 = jnp.where(is0 & add_0, a00 + dp_exp.astype(a00.dtype), a00)
+                      a01 = jnp.where(is1 & add_0, a01 + dp_exp.astype(a01.dtype), a01)
+                      return (a00, a01), None
+
+                    wi_xs = jnp.arange(2, dtype=jnp.int32)
+                    if out1 is not None:
+                      (out0[p0_pos], out0[p1_pos], out1[p0_pos], out1[p1_pos]), _ = jax.lax.scan(
+                          _wi_scan_body, (out0[p0_pos], out0[p1_pos], out1[p0_pos], out1[p1_pos]), wi_xs
+                      )
+                    else:
+                      (out0[p0_pos], out0[p1_pos]), _ = jax.lax.scan(_wi_scan_body, (out0[p0_pos], out0[p1_pos]), wi_xs)
+
+                    dwo = op_d["local_wgrad_fn"](t_sq, r_avs, w_valid_s, weight_idx=2)
+
+                    def _wo_rhs_prep(p_in, idx=r_idxs[2]):
+                      return rhs_prep_fn(p_in)[idx]
+
+                    (dp_wo,) = jax.linear_transpose(_wo_rhs_prep, p_loc_avals)(dwo)
+                    for j, dp_l in enumerate(dp_wo):
+                      if not isinstance(dp_l, jax.Array):
+                        continue
+                      dp_exp = jnp.expand_dims(dp_l, axis=0)
+                      out0[j] = jnp.where(add_0, out0[j] + dp_exp.astype(out0[j].dtype), out0[j])
+                      if out1 is not None:
+                        out1[j] = jnp.where(add_1, out1[j] + dp_exp.astype(out1[j].dtype), out1[j])
+                  else:
                     moe_drhs = op_d["local_wgrad_fn"](t_sq, r_avs, w_valid_s)
-                    for r_i, dr in zip(op_d["rhs_indices"], moe_drhs):
-                      drhs_list[r_i] = dr
-                (dp_locs,) = jax.linear_transpose(rhs_prep_fn, p_loc_avals)(tuple(drhs_list))
-                return [
-                    jnp.zeros(av.shape, dtype=av.dtype) if not isinstance(dp_l, jax.Array) else dp_l
-                    for dp_l, av in zip(dp_locs, p_loc_avals)
-                ]
+
+                    def _moe_rhs_prep(p_in, idxs=r_idxs):
+                      outs = rhs_prep_fn(p_in)
+                      return tuple(outs[i] for i in idxs)
+
+                    (dp_moe,) = jax.linear_transpose(_moe_rhs_prep, p_loc_avals)(tuple(moe_drhs))
+                    for j, dp_l in enumerate(dp_moe):
+                      if not isinstance(dp_l, jax.Array):
+                        continue
+                      dp_exp = jnp.expand_dims(dp_l, axis=0)
+                      out0[j] = jnp.where(add_0, out0[j] + dp_exp.astype(out0[j].dtype), out0[j])
+                      if out1 is not None:
+                        out1[j] = jnp.where(add_1, out1[j] + dp_exp.astype(out1[j].dtype), out1[j])
 
               @jax.shard_map(
                   mesh=self.mesh,
@@ -2224,15 +2335,11 @@ class NNXVPipeline(PipelineBase):
               def _cand_w_routed(w_ap0_l, w_ap1_l, tape_l, wk_l, wval_l):
                 w_valid_s = jnp.squeeze(wval_l, axis=0)
                 is_k1 = jnp.squeeze(wk_l, axis=0) == 1
-                dp_locs = _compute_local_dp(w_ap0_l, tape_l, w_valid_s)
                 add_0 = w_valid_s & (~is_k1)
                 add_1 = w_valid_s & is_k1
-                out0, out1 = [], []
-                for a0, a1, dp_l in zip(w_ap0_l, w_ap1_l, dp_locs):
-                  dp_exp = jnp.expand_dims(dp_l.astype(a0.dtype), axis=0)
-                  z = jnp.zeros_like(a0)
-                  out0.append(a0 + jnp.where(add_0, dp_exp, z))
-                  out1.append(a1 + jnp.where(add_1, dp_exp, z))
+                out0 = list(w_ap0_l)
+                out1 = list(w_ap1_l)
+                _accumulate_local_dp(out0, out1, tape_l, w_valid_s, add_0, add_1)
                 return out0, out1
 
               @jax.shard_map(
@@ -2243,12 +2350,9 @@ class NNXVPipeline(PipelineBase):
               )
               def _cand_w_slot(w_ap_l, tape_l, wval_l):
                 w_valid_s = jnp.squeeze(wval_l, axis=0)
-                dp_locs = _compute_local_dp(w_ap_l, tape_l, w_valid_s)
-                out = []
-                for a_l, dp_l in zip(w_ap_l, dp_locs):
-                  dp_exp = jnp.expand_dims(dp_l.astype(a_l.dtype), axis=0)
-                  out.append(a_l + jnp.where(w_valid_s, dp_exp, jnp.zeros_like(a_l)))
-                return out
+                out0 = list(w_ap_l)
+                _accumulate_local_dp(out0, None, tape_l, w_valid_s, w_valid_s, None)
+                return out0
 
               cand_unred_list = [param_unred_map[p_i] for p_i in cand_active_indices]
 
@@ -2264,7 +2368,7 @@ class NNXVPipeline(PipelineBase):
                     for a_l, ag_sp, pre_sp, unred_set in zip(w_ap_l, cand_ag_specs, cand_pre_specs, cand_unred_list)
                 ]
 
-              cand_acc_dtypes = [compute_dtype if ag_cast_flags_0[p_i] else jnp.float32 for p_i in cand_active_indices]
+              cand_acc_dtypes = [jnp.float32 for _ in cand_active_indices]
               cand_w_avals = [
                   jax.ShapeDtypeStruct(
                       p0_arrs[p_i].shape,
@@ -2326,9 +2430,7 @@ class NNXVPipeline(PipelineBase):
           P(*_pad_spec(shd.spec if shd is not None else None, tp.ndim))
           for tp, shd in zip(tail_params, tail_pre_ag_shardings)
       ]
-      tail_acc_dtypes = [
-          compute_dtype if (do_tail_ag_once and do_cast) else jnp.float32 for do_cast in tail_ag_cast_flags
-      ]
+      tail_acc_dtypes = [jnp.float32 for _ in tail_params]
 
       if (
           do_tail_ag_once

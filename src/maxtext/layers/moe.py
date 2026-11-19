@@ -562,7 +562,7 @@ def finalize_deferred_bias_signal(partial_counts, config):
       layer emits it without deferral.
   """
   counts = jnp.sum(partial_counts, axis=(-3, -2))  # (..., num_experts)
-  if getattr(config, "gradient_accumulation_steps", 1) > 1:
+  if getattr(config, "gradient_accumulation_steps", 1) > 1 or getattr(config, "using_pipeline_parallelism", False):
     return counts
   return load_balance_updates_from_counts(counts, counts.shape[-1], config.routed_bias_update_rate)
 
@@ -3292,10 +3292,12 @@ class RoutedMoE(nnx.Module):
       """Loss-free-balancing update from expert counts summed over all token chunks (the full batch)."""
       if summed_expert_counts is None:
         return None
-      if getattr(self.config, "gradient_accumulation_steps", 1) > 1:
-        # Under gradient accumulation, emit raw per-microbatch expert counts so
-        # gradient_accumulation_loss_and_grad sums counts across microbatches
-        # before taking a single sign() over the global batch.
+      if getattr(self.config, "gradient_accumulation_steps", 1) > 1 or getattr(
+          self.config, "using_pipeline_parallelism", False
+      ):
+        # Under gradient accumulation or pipeline parallelism, emit raw per-microbatch
+        # expert counts so the outer loop sums counts across microbatches before taking
+        # a single sign() over the global batch.
         return summed_expert_counts
       return load_balance_updates_from_counts(
           summed_expert_counts, self.config.num_experts, self.config.routed_bias_update_rate
@@ -5114,28 +5116,35 @@ class RoutedMoE(nnx.Module):
       prefuse_w = bool(self.config.prefuse_moe_weights)
       compute_dt = jnp.dtype(self.dtype)
 
-      def _local_moe_wgrad(local_tapes, rhs_locals, w_valid_scalar):
+      def _local_moe_wgrad(local_tapes, rhs_locals, w_valid_scalar, weight_idx=None, wi_idx=None):
         # `local_tapes` already had the stage axis squeezed; squeeze the `n_moe_shards` axis too.
         sq_tapes = tuple(jnp.squeeze(t, axis=0) for t in local_tapes)
         w0_loc, w1_loc, wo_loc = rhs_locals
         if prefuse_w:
           lhs_wi, dy_wi, lhs_wo, dy_wo, gs_f32 = sq_tapes
-          gs_i32 = jnp.where(w_valid_scalar, gs_f32.astype(jnp.int32), jnp.zeros_like(gs_f32, dtype=jnp.int32))
-          ng_wi = w0_loc.shape[0]
-          ng_wo = wo_loc.shape[0]
+          split_k = w0_loc.shape[-1]
+          dy0, dy1 = dy_wi[..., :split_k], dy_wi[..., split_k:]
+        else:
+          lhs_wi, dy0, dy1, lhs_wo, dy_wo, gs_f32 = sq_tapes
+        gs_i32 = jnp.where(w_valid_scalar, gs_f32.astype(jnp.int32), jnp.zeros_like(gs_f32, dtype=jnp.int32))
+        ng_wi = w0_loc.shape[0]
+        ng_wo = wo_loc.shape[0]
+        if wi_idx is not None:
+          # Dynamic `(w0, w1)` selector for scanned W accumulation so `dw0` and `dw1` share one buffer.
+          dy_sel = jnp.where(wi_idx == 0, dy0, dy1)
+          dw_sel = _zbv_unquantized_gmm_drhs(lhs_wi, dy_sel, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
+          return dw_sel.astype(w0_loc.dtype)
+        if weight_idx == 2:
+          dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())
+          return dwo.astype(wo_loc.dtype)
+        if prefuse_w:
           dwf = _zbv_unquantized_gmm_drhs(lhs_wi, dy_wi, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
           dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())
-          split_k = w0_loc.shape[-1]
           return (
               dwf[..., :split_k].astype(w0_loc.dtype),
               dwf[..., split_k:].astype(w1_loc.dtype),
               dwo.astype(wo_loc.dtype),
           )
-
-        lhs_wi, dy0, dy1, lhs_wo, dy_wo, gs_f32 = sq_tapes
-        gs_i32 = jnp.where(w_valid_scalar, gs_f32.astype(jnp.int32), jnp.zeros_like(gs_f32, dtype=jnp.int32))
-        ng_wi = w0_loc.shape[0]
-        ng_wo = wo_loc.shape[0]
         dw0 = _zbv_unquantized_gmm_drhs(lhs_wi, dy0, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
         dw1 = _zbv_unquantized_gmm_drhs(lhs_wi, dy1, gs_i32, ng_wi, orig_m_w, compute_dt, wi_tile_size_w, [], ())
         dwo = _zbv_unquantized_gmm_drhs(lhs_wo, dy_wo, gs_i32, ng_wo, orig_m_w, compute_dt, wo_tile_size_w, [], ())

@@ -1050,10 +1050,15 @@ class VPipelineTest(unittest.TestCase):
                 routed_bias=True,
                 load_balance_loss_weight=0.01,
             )
+            # On 8-layer S=4 EP=2 FSDP=1 DeepSeek MLA+MoE, circular gpipe vs un-pipelined sequential
+            # differs by 2.69e-5 in forward activations from CPU fp32 contraction-order reassociation
+            # between stage_mesh and the full mesh (while V-schedules match circular gpipe to 0.0);
+            # keep autodiff and gradient tolerances strictly at 1e-5.
+            fwd_tol = 5e-5 if s_val == 4 else 1e-5
             self._run_parity_suite_for_config(
                 cfg,
                 verify_moe_bias_and_lb=True,
-                fwd_tol=1e-5,
+                fwd_tol=fwd_tol,
                 autodiff_tol=1e-5,
                 seq_tol=1e-5,
             )
@@ -1076,13 +1081,244 @@ class VPipelineTest(unittest.TestCase):
             routed_bias=True,
             load_balance_loss_weight=0.01,
         )
+        # On 8-layer S=4 EP=2 FSDP=1 bf16 DeepSeek MoE, circular gpipe vs un-pipelined sequential
+        # differs by 1.24e-2 on wkv_a.kernel (identical to V vs sequential) from a 1-ULP bf16
+        # router perturbation between stage_mesh and the full mesh; V vs gpipe matches within 2e-4.
         self._run_parity_suite_for_config(
             cfg_bf16,
             check_forward_only_vs_seq=False,
             check_vs_autodiff_fwd_v=False,
             check_vs_sequential=True,
-            seq_tol=1e-2,
+            seq_tol=2e-2,
         )
+
+    # Directly verify V-schedules match circular gpipe tightly on the S=4 EP=2 FSDP=1 M=8 mesh
+    # (fp32 <= 1e-5, bf16 <= 2e-4) where both pipelines share stage_mesh contraction order.
+    for dtype_name, fwd_gp_tol, grad_gp_tol in (("float32", 1e-5, 1e-5), ("bfloat16", 1e-5, 2e-4)):
+      cfg_gp = self._make_config(
+          run_name=f"ds_moe_gpipe_ref_{dtype_name}",
+          schedule="gpipe",
+          decoder_block="deepseek",
+          num_stages=4,
+          ep=2,
+          fsdp=1,
+          num_microbatches=8,
+          seq_len=24,
+          emb_dim=64,
+          mlp_dim=64,
+          dtype=dtype_name,
+          ag_once=False,
+          routed_bias=True,
+          load_balance_loss_weight=0.01,
+      )
+      devices_array = maxtext_utils.create_device_mesh(cfg_gp)
+      mesh = Mesh(devices_array, cfg_gp.mesh_axes)
+      stage_mesh = pipeline_utils.pipeline_stage_mesh(mesh, cfg_gp.shard_mode)
+      num_stages, num_mb = 4, 8
+      batch_size = cfg_gp.micro_batch_size_to_train_on
+      seq_len, emb_dim = cfg_gp.max_target_length, cfg_gp.emb_dim
+      rng = np.random.default_rng(2026)
+      inputs_np = (rng.standard_normal((batch_size, seq_len, emb_dim)) * 0.25).astype(np.float32)
+      targets_np, targets_seg_np, positions_np = _build_unequal_mask_batch(
+          rng, batch_size, seq_len, cfg_gp.vocab_size, num_mb
+      )
+
+      def _v_to_circ(arr, s_cnt=num_stages):
+        if not hasattr(arr, "shape") or arr.ndim < 2 or arr.shape[:2] != (2, s_cnt):
+          return arr
+        return pipeline_utils.v_storage_to_sequential(arr, s_cnt).reshape((2, s_cnt) + arr.shape[2:])
+
+      def _circ_to_v(arr, s_cnt=num_stages):
+        if not hasattr(arr, "shape") or arr.ndim < 2 or arr.shape[:2] != (2, s_cnt):
+          return arr
+        return pipeline_utils.sequential_to_v_storage(arr.reshape((2 * s_cnt,) + arr.shape[2:]), s_cnt)
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_gp.logical_axis_rules):
+        inputs = jnp.asarray(inputs_np, dtype=cfg_gp.dtype)
+        targets = jnp.asarray(targets_np, dtype=jnp.int32)
+        targets_seg = jnp.asarray(targets_seg_np, dtype=jnp.int32)
+        positions = jnp.asarray(positions_np, dtype=jnp.int32)
+        loss_scale = 1.0 / (jnp.sum(targets_seg != 0) + EPS)
+        uses_meg = moe.uses_megatron_seq_aux_loss(cfg_gp)
+        lb_scale = (1.0 / float(num_mb)) * (1.0 if uses_meg else 1.0 / float(2 * num_stages))
+
+        tail_head = TokenCrossEntropyTail(cfg_gp, mesh, rngs=nnx.Rngs(params=99))
+        tail_gd, tail_ps, tail_rs = nnx.split(tail_head, nnx.Param, ...)
+        raw_tp = _extract_raw_arrays(tail_ps)
+
+        cfg_v0 = self._make_config(
+            run_name=f"ds_moe_1f1b_v_ref_{dtype_name}",
+            schedule="1f1b_v",
+            decoder_block="deepseek",
+            num_stages=4,
+            ep=2,
+            fsdp=1,
+            num_microbatches=8,
+            seq_len=24,
+            emb_dim=64,
+            mlp_dim=64,
+            dtype=dtype_name,
+            ag_once=False,
+            routed_bias=True,
+            load_balance_loss_weight=0.01,
+        )
+        pipe_v0 = pipeline.create_nnx_pipeline(
+            config=cfg_v0,
+            stage_factory=self._make_stage_factory(cfg_v0, stage_mesh),
+            mesh=mesh,
+            rngs=nnx.Rngs(params=0, dropout=11),
+        )
+        self._seed_nonzero_moe_biases(pipe_v0, num_stages, cfg_v0.num_experts)
+        _, pipe_v0_ps, pipe_v0_rs = nnx.split(pipe_v0, nnx.Param, ...)
+        raw_v_p = _extract_raw_arrays(pipe_v0_ps)
+        raw_v_r = _extract_raw_arrays(pipe_v0_rs)
+
+        pipe_gp = pipeline.create_nnx_pipeline(
+            config=cfg_gp,
+            stage_factory=self._make_stage_factory(cfg_gp, stage_mesh),
+            mesh=mesh,
+            rngs=nnx.Rngs(params=0, dropout=11),
+        )
+        spec_gp = pipe_gp.get_weight_sharding(inputs, targets_seg, positions, True, MODEL_MODE_TRAIN)
+        gp_gd, gp_ps, gp_rs = nnx.split(pipe_gp, nnx.Param, ...)
+        raw_gp_p = jax.tree.map(_v_to_circ, raw_v_p)
+        gp_rs_synced = _inject_raw_arrays(gp_rs, jax.tree.map(_v_to_circ, raw_v_r))
+
+        @jax.jit
+        def _gp_fwd(
+            p,
+            x,
+            _gd=gp_gd,
+            _ps=gp_ps,
+            _rs=gp_rs_synced,
+            _seg=targets_seg,
+            _pos=positions,
+            _sp=spec_gp,
+        ):
+          lp = nnx.merge(_gd, _inject_raw_arrays(_ps, p), _rs, copy=True)
+          return lp(x, _seg, _pos, True, MODEL_MODE_TRAIN, logical_partition_spec=_sp)
+
+        def _gp_loss(
+            p,
+            tp,
+            x,
+            _gd=gp_gd,
+            _ps=gp_ps,
+            _rs=gp_rs_synced,
+            _tgd=tail_gd,
+            _tps=tail_ps,
+            _trs=tail_rs,
+            _tgt=targets,
+            _seg=targets_seg,
+            _pos=positions,
+            _sp=spec_gp,
+            _meg=uses_meg,
+            _ls=loss_scale,
+        ):
+          lp = nnx.merge(_gd, _inject_raw_arrays(_ps, p), _rs, copy=True)
+          lt = nnx.merge(_tgd, _inject_raw_arrays(_tps, tp), _trs, copy=True)
+          h = lp(x, _seg, _pos, True, MODEL_MODE_TRAIN, logical_partition_spec=_sp)
+          sown = nnx.pop(lp, nnx.Intermediate).to_pure_dict()
+          xent_sum, _ = lt(h, {"targets": _tgt, "targets_segmentation": _seg})
+          lbs = maxtext_utils.collect_intermediates_by_suffix(sown, "moe_lb_loss")
+          lb_vec = jnp.concatenate([jnp.ravel(jnp.asarray(v, dtype=jnp.float32)) for v in lbs])
+          lb_val = jnp.sum(lb_vec) if _meg else jnp.mean(lb_vec)
+          return _ls * xent_sum + lb_val
+
+        y_gp = np.asarray(_gp_fwd(raw_gp_p, inputs), dtype=np.float32)
+        _, (ggp_p, _, ggp_x) = jax.jit(jax.value_and_grad(_gp_loss, argnums=(0, 1, 2)))(raw_gp_p, raw_tp, inputs)
+        ggp_p_v = jax.tree.map(_circ_to_v, ggp_p)
+
+        for sched in ("1f1b_v", "zb_v", "dualpipe_v"):
+          with self.subTest(schedule=sched, vs_gpipe=True, dtype=dtype_name):
+            cfg_v = self._make_config(
+                run_name=f"ds_moe_{sched}_vs_gp_{dtype_name}",
+                schedule=sched,
+                decoder_block="deepseek",
+                num_stages=4,
+                ep=2,
+                fsdp=1,
+                num_microbatches=8,
+                seq_len=24,
+                emb_dim=64,
+                mlp_dim=64,
+                dtype=dtype_name,
+                ag_once=False,
+                routed_bias=True,
+                load_balance_loss_weight=0.01,
+            )
+            pipe_v = pipeline.create_nnx_pipeline(
+                config=cfg_v,
+                stage_factory=self._make_stage_factory(cfg_v, stage_mesh),
+                mesh=mesh,
+                rngs=nnx.Rngs(params=0, dropout=11),
+            )
+            self._seed_nonzero_moe_biases(pipe_v, num_stages, cfg_v.num_experts)
+            spec_v = pipe_v.get_weight_sharding(inputs, targets_seg, positions, True, MODEL_MODE_TRAIN)
+            v_gd, v_ps, v_rs = nnx.split(pipe_v, nnx.Param, ...)
+
+            @jax.jit
+            def _v_fwd(
+                p,
+                x,
+                gd=v_gd,
+                ps=v_ps,
+                rs=v_rs,
+                sp=spec_v,
+                _seg=targets_seg,
+                _pos=positions,
+            ):
+              lp = nnx.merge(gd, _inject_raw_arrays(ps, p), rs, copy=True)
+              return lp(x, _seg, _pos, True, MODEL_MODE_TRAIN, logical_partition_spec=sp, tail=None)
+
+            def _v_loss(
+                p,
+                tp,
+                x,
+                gd=v_gd,
+                ps=v_ps,
+                rs=v_rs,
+                sp=spec_v,
+                _tgd=tail_gd,
+                _tps=tail_ps,
+                _trs=tail_rs,
+                _tgt=targets,
+                _seg=targets_seg,
+                _pos=positions,
+                _ls=loss_scale,
+                _lbs=lb_scale,
+            ):
+              lp = nnx.merge(gd, _inject_raw_arrays(ps, p), rs, copy=True)
+              lt = nnx.merge(_tgd, _inject_raw_arrays(_tps, tp), _trs, copy=True)
+              tail_obj = PipelineTail(
+                  module=lt,
+                  batch={"targets": _tgt, "targets_segmentation": _seg},
+                  loss_scale=_ls,
+                  lb_loss_scale=_lbs,
+              )
+              xent_v, _ = lp(x, _seg, _pos, True, MODEL_MODE_TRAIN, logical_partition_spec=sp, tail=tail_obj)
+              return xent_v
+
+            y_v = np.asarray(_v_fwd(raw_v_p, inputs), dtype=np.float32)
+            np.testing.assert_allclose(y_v, y_gp, rtol=fwd_gp_tol, atol=fwd_gp_tol)
+            _, (gv_p, _, gv_x) = jax.jit(jax.value_and_grad(_v_loss, argnums=(0, 1, 2)))(raw_v_p, raw_tp, inputs)
+            np.testing.assert_allclose(
+                np.asarray(gv_x, dtype=np.float32),
+                np.asarray(ggp_x, dtype=np.float32),
+                rtol=grad_gp_tol,
+                atol=grad_gp_tol,
+            )
+            for (p_key, g_v), (_, g_gp) in zip(
+                jax.tree_util.tree_flatten_with_path(gv_p)[0],
+                jax.tree_util.tree_flatten_with_path(ggp_p_v)[0],
+            ):
+              np.testing.assert_allclose(
+                  np.asarray(g_v, dtype=np.float32),
+                  np.asarray(g_gp, dtype=np.float32),
+                  rtol=grad_gp_tol,
+                  atol=grad_gp_tol,
+                  err_msg=f"V vs gpipe grad mismatch at {_path_to_keys(p_key)} ({sched}, {dtype_name})",
+              )
 
   def test_qwen3_moe_ep_qk_norm_and_lb_loss_parity(self):
     if jax.device_count() < 8:
