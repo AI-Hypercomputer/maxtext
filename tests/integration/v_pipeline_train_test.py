@@ -99,6 +99,7 @@ class VPipelineTrainTest(unittest.TestCase):
   dataset_path = get_test_dataset_path()
 
   def _run_schedule(self, run_name: str, schedule: str, steps: int, extra_args: list[str]) -> list[dict]:
+    """Executes `train_main` for `schedule` and returns parsed per-step JSONL metrics."""
     hardware = "tpu" if jax.default_backend() == "tpu" else "cpu"
     with tempfile.TemporaryDirectory() as tmp_dir:
       metrics_file = os.path.join(tmp_dir, "metrics.jsonl")
@@ -164,6 +165,7 @@ class VPipelineTrainTest(unittest.TestCase):
       expect_lb_loss: bool = False,
       expect_routed_bias: bool = False,
   ):
+    """Asserts step-0, step-1, and multi-step loss/grad-norm parity across schedules."""
     gpipe_recs = results["gpipe"]
     gpipe_losses = np.array([float(r["learning/loss"]) for r in gpipe_recs], dtype=np.float64)
 

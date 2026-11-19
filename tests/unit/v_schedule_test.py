@@ -71,9 +71,7 @@ class VStorageIndexingTest(unittest.TestCase):
     self.assertTrue(v_schedule.uses_v_schedule(types.SimpleNamespace(pipeline_schedule="1f1b_v")))
     self.assertTrue(v_schedule.uses_v_schedule(types.SimpleNamespace(pipeline_schedule=PipelineSchedule.ZB_V)))
     self.assertTrue(v_schedule.uses_v_schedule({"pipeline_schedule": "dualpipe_v", "ici_pipeline_parallelism": 4}))
-    self.assertFalse(
-        v_schedule.uses_v_schedule({"pipeline_schedule": "dualpipe_v", "using_pipeline_parallelism": False})
-    )
+    self.assertFalse(v_schedule.uses_v_schedule({"pipeline_schedule": "dualpipe_v", "using_pipeline_parallelism": False}))
     self.assertFalse(v_schedule.uses_v_schedule({"pipeline_schedule": "zb_v", "ici_pipeline_parallelism": 1}))
 
   def test_rejects_invalid_stage_or_microbatch_counts(self):
@@ -237,6 +235,7 @@ class VScheduleCompilerTest(unittest.TestCase):
           ref_dx[m] = dh
 
         v_weights = seq_w[v_schedule.v_storage_layer_index(s_count)]
+        # pylint: disable=too-many-nested-blocks
         ref_dw_v = ref_dw_seq[v_schedule.v_storage_layer_index(s_count)]
 
         for sched_name in v_schedule.V_SCHEDULES:

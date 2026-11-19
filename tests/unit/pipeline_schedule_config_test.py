@@ -39,6 +39,7 @@ def _init_cfg(**overrides):
 
 
 def _init_v_cfg(schedule: str = "zb_v", **overrides):
+  """Initializes a `HyperParameters` config for `schedule` with optional overrides."""
   kwargs = {
       "pipeline_schedule": schedule,
       "ici_pipeline_parallelism": 4,

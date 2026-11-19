@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Module for decoder layers"""
+
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
@@ -33,7 +34,6 @@ from jax.sharding import Mesh
 from maxtext.common.common_types import (
     Config,
     DecoderBlockType,
-    MODEL_MODE_AUTOREGRESSIVE,
     MODEL_MODE_PREFILL,
     MODEL_MODE_TRAIN,
     MultimodalInput,
@@ -44,7 +44,7 @@ from maxtext.configs.types import check_forced_routing_support
 from maxtext.layers import linears, mhc, moe, normalizations, quantizations
 from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
 from maxtext.layers.attentions import Attention
-from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
+from maxtext.layers.embeddings import Embed, PositionalEmbedding
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.pipeline import create_nnx_pipeline
 from maxtext.layers.pipeline_tail import (
@@ -104,6 +104,7 @@ def _uses_v_schedule(cfg: Config) -> bool:
       "zb_v",
       "dualpipe_v",
   )
+
 
 # ------------------------------------------------------------------------------
 # The network: Decoder Definitions
@@ -2067,15 +2068,10 @@ class NNXDecoder(nnx.Module):
     """Builds the token-sharded `PipelineTail` for V-schedule training."""
     cfg = self.config
     target_mask = (
-        jnp.ones_like(decoder_target_tokens, dtype=jnp.int32)
-        if decoder_target_mask is None
-        else decoder_target_mask
+        jnp.ones_like(decoder_target_tokens, dtype=jnp.int32) if decoder_target_mask is None else decoder_target_mask
     )
     total_weights = jnp.sum(target_mask != 0)
-    manual_ga = (
-        cfg.gradient_accumulation_steps > 1
-        and not getattr(cfg, "use_tunix_gradient_accumulation", False)
-    )
+    manual_ga = cfg.gradient_accumulation_steps > 1 and not getattr(cfg, "use_tunix_gradient_accumulation", False)
     loss_scale = jnp.asarray(1.0, jnp.float32) if manual_ga else (1.0 / (total_weights + EPS))
 
     if getattr(cfg, "load_balance_loss_weight", 0.0) > 0.0 and getattr(cfg, "num_experts", 1) > 1:
@@ -2112,9 +2108,7 @@ class NNXDecoder(nnx.Module):
         lb_loss_scale=lb_loss_scale,
     )
 
-  def _sow_v_pipeline_tail_outputs(
-      self, pipeline_loss: jax.Array, tail_metrics: Mapping[str, jax.Array] | None
-  ) -> None:
+  def _sow_v_pipeline_tail_outputs(self, pipeline_loss: jax.Array, tail_metrics: Mapping[str, jax.Array] | None) -> None:
     """Sows the differentiable V-pipeline loss and detached cross-entropy/z-loss sums."""
     xent_sum = (
         tail_metrics["xent_sum"]

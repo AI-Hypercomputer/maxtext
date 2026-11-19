@@ -371,6 +371,7 @@ class PipelineTailTest(unittest.TestCase):
               model_mode=MODEL_MODE_TRAIN,
               lm_head_axes=decoder.lm_head_axes,
           )
+          # pylint: disable=cell-var-from-loop
           head_graphdef, head_params, head_rest = nnx.split(tail_head, nnx.Param, ...)
 
           def full_batch_tied_fn(params, w_mid):
@@ -411,9 +412,7 @@ class PipelineTailTest(unittest.TestCase):
                   (num_stages * mb_size, seq_len // num_stages, emb_dim),
               )
               batch_rows = {
-                  "targets": _permute_batch_to_token_rows(
-                      targets_arr[m * mb_size : (m + 1) * mb_size], num_stages
-                  ),
+                  "targets": _permute_batch_to_token_rows(targets_arr[m * mb_size : (m + 1) * mb_size], num_stages),
                   "targets_segmentation": _permute_batch_to_token_rows(
                       seg_arr[m * mb_size : (m + 1) * mb_size], num_stages
                   ),
@@ -422,12 +421,12 @@ class PipelineTailTest(unittest.TestCase):
               total_loss = total_loss + loss_scale * loss_m
             return total_loss
 
-          ref_loss, (ref_dparams, ref_dw) = jax.jit(
-              jax.value_and_grad(full_batch_tied_fn, argnums=(0, 1))
-          )(head_params, proj_w)
-          tail_loss, (tail_dparams, tail_dw) = jax.jit(
-              jax.value_and_grad(microbatch_tied_fn, argnums=(0, 1))
-          )(head_params, proj_w)
+          ref_loss, (ref_dparams, ref_dw) = jax.jit(jax.value_and_grad(full_batch_tied_fn, argnums=(0, 1)))(
+              head_params, proj_w
+          )
+          tail_loss, (tail_dparams, tail_dw) = jax.jit(jax.value_and_grad(microbatch_tied_fn, argnums=(0, 1)))(
+              head_params, proj_w
+          )
 
           np.testing.assert_allclose(float(tail_loss), float(ref_loss), rtol=1e-6, atol=1e-6)
           np.testing.assert_allclose(np.asarray(tail_dw), np.asarray(ref_dw), rtol=1e-6, atol=1e-6)
@@ -545,9 +544,7 @@ class PipelineTailTest(unittest.TestCase):
               (num_stages * mb_size, seq_len // num_stages, emb_dim),
           )
           batch_rows = {
-              "targets": _permute_batch_to_token_rows(
-                  tail.batch["targets"][m * mb_size : (m + 1) * mb_size], num_stages
-              ),
+              "targets": _permute_batch_to_token_rows(tail.batch["targets"][m * mb_size : (m + 1) * mb_size], num_stages),
               "targets_segmentation": _permute_batch_to_token_rows(
                   tail.batch["targets_segmentation"][m * mb_size : (m + 1) * mb_size], num_stages
               ),
@@ -606,9 +603,9 @@ class PipelineTailTest(unittest.TestCase):
 
       # V-schedule path: pipeline_schedule = "zb_v"
       cfg_v = _CfgOverlay(cfg, pipeline_schedule="zb_v")
-      (v_loss, v_aux), v_grads = jax.jit(
-          jax.value_and_grad(lambda p: run_step(p, cfg_v, is_train=True), has_aux=True)
-      )(params_init)
+      (v_loss, v_aux), v_grads = jax.jit(jax.value_and_grad(lambda p: run_step(p, cfg_v, is_train=True), has_aux=True))(
+          params_init
+      )
 
       np.testing.assert_allclose(float(v_loss), float(ref_loss), rtol=1e-6, atol=1e-6)
       np.testing.assert_allclose(float(v_aux["xent_sum"]), float(ref_aux["xent_sum"]), rtol=1e-6, atol=1e-6)

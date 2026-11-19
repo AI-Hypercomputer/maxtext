@@ -176,6 +176,7 @@ class TickSpec(NamedTuple):
 
   @property
   def short_label(self) -> str:
+    """Returns a compact string label for this sub-tick composition."""
     label = "F" if self.has_f else ""
     if self.b_mode == "coupled":
       label += "BW"
@@ -551,9 +552,7 @@ def _build_v_schedule_cached(num_stages: int, num_microbatches: int, schedule: s
   s_count = _check_num_stages(num_stages)
   m_count = int(num_microbatches)
   if m_count < s_count:
-    raise ValueError(
-        f"V-shaped pipeline schedules require num_microbatches ({m_count}) >= num_stages ({s_count})."
-    )
+    raise ValueError(f"V-shaped pipeline schedules require num_microbatches ({m_count}) >= num_stages ({s_count}).")
   if schedule not in V_SCHEDULES:
     raise ValueError(f"Unsupported V pipeline schedule {schedule!r}; expected one of {V_SCHEDULES}.")
 
@@ -746,9 +745,7 @@ def modeled_cost(
     return float((2 * m_count + 2 * s_count - 2) * (tf + tb + tw))
   if sched in ("zb_v", "dualpipe_v"):
     return float((2 * m_count + 2 * s_count - 2) * (tf + tb) + 2 * m_count * tw)
-  raise ValueError(
-      f"Unknown schedule {schedule!r}; expected one of (ideal, gpipe, circular, 1f1b_v, zb_v, dualpipe_v)."
-  )
+  raise ValueError(f"Unknown schedule {schedule!r}; expected one of (ideal, gpipe, circular, 1f1b_v, zb_v, dualpipe_v).")
 
 
 __all__ = [

@@ -98,9 +98,7 @@ def masked_token_xent_sums(
     term weighted by `config.z_loss_multiplier`.
   """
   oh_targets = one_hot_targets(targets, config, mesh)
-  xent, z_loss = max_utils.cross_entropy_with_logits(
-      logits, oh_targets, z_loss=config.z_loss_multiplier
-  )
+  xent, z_loss = max_utils.cross_entropy_with_logits(logits, oh_targets, z_loss=config.z_loss_multiplier)
 
   xent = sharding.maybe_shard_with_logical(
       xent,
@@ -181,9 +179,7 @@ def apply_output_head_fn(
     y = _reduce_mhc_streams_fn(config, y, hc_head=hc_head)
 
   if normalize_y:
-    y = apply_decoder_norm_fn(
-        config, mesh, decoder_norm, y, hc_head=hc_head, reduce_mhc=False
-    )
+    y = apply_decoder_norm_fn(config, mesh, decoder_norm, y, hc_head=hc_head, reduce_mhc=False)
   y = dropout(y, deterministic=deterministic)
 
   if lm_head_axes is None:

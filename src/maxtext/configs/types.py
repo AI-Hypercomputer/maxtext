@@ -5334,30 +5334,20 @@ class MaxTextConfig(
           "use pipeline_fsdp_ag_once=True instead."
       )
     if self.pipeline_delay_activation_forwarding:
-      raise ValueError(
-          f"pipeline_schedule={sched!r} does not support pipeline_delay_activation_forwarding=True."
-      )
+      raise ValueError(f"pipeline_schedule={sched!r} does not support pipeline_delay_activation_forwarding=True.")
     if not self.set_remat_policy_on_pipeline_iterations:
-      raise ValueError(
-          f"pipeline_schedule={sched!r} requires set_remat_policy_on_pipeline_iterations=True."
-      )
+      raise ValueError(f"pipeline_schedule={sched!r} requires set_remat_policy_on_pipeline_iterations=True.")
     shard_mode_val = str(getattr(self.shard_mode, "value", self.shard_mode)).lower()
     if shard_mode_val != ShardMode.AUTO.value:
-      raise ValueError(
-          f"pipeline_schedule={sched!r} requires shard_mode='auto', got shard_mode={shard_mode_val!r}."
-      )
+      raise ValueError(f"pipeline_schedule={sched!r} requires shard_mode='auto', got shard_mode={shard_mode_val!r}.")
     if self.quantization:
       raise ValueError(
           f"pipeline_schedule={sched!r} does not support quantization (got quantization={self.quantization!r})."
       )
     if self.mtp_num_layers != 0:
-      raise ValueError(
-          f"pipeline_schedule={sched!r} requires mtp_num_layers == 0, got {self.mtp_num_layers}."
-      )
+      raise ValueError(f"pipeline_schedule={sched!r} requires mtp_num_layers == 0, got {self.mtp_num_layers}.")
     if self.num_vocab_tiling != 1:
-      raise ValueError(
-          f"pipeline_schedule={sched!r} requires num_vocab_tiling == 1, got {self.num_vocab_tiling}."
-      )
+      raise ValueError(f"pipeline_schedule={sched!r} requires num_vocab_tiling == 1, got {self.num_vocab_tiling}.")
     if self.use_indexer and self.indexer_loss_scaling_factor > 0:
       raise ValueError(
           f"pipeline_schedule={sched!r} does not support indexer loss "
@@ -5384,9 +5374,7 @@ class MaxTextConfig(
           "(post-pipeline layers are unsupported)."
       )
     if self.mhc_expansion_rate != 1:
-      raise ValueError(
-          f"pipeline_schedule={sched!r} requires mhc_expansion_rate == 1, got {self.mhc_expansion_rate}."
-      )
+      raise ValueError(f"pipeline_schedule={sched!r} requires mhc_expansion_rate == 1, got {self.mhc_expansion_rate}.")
     if decoder_block_val == DecoderBlockType.DEEPSEEK4.value and self.first_num_hash_layers != 0:
       raise ValueError(
           f"pipeline_schedule={sched!r} requires first_num_hash_layers == 0 for deepseek4, "
@@ -5422,9 +5410,7 @@ class MaxTextConfig(
       if self.moe_dropless_fallback == "layer":
         raise ValueError(f"pipeline_schedule={sched!r} does not support moe_dropless_fallback='layer'.")
       if self.num_moe_emb_chunks > 1:
-        raise ValueError(
-            f"pipeline_schedule={sched!r} requires num_moe_emb_chunks <= 1, got {self.num_moe_emb_chunks}."
-        )
+        raise ValueError(f"pipeline_schedule={sched!r} requires num_moe_emb_chunks <= 1, got {self.num_moe_emb_chunks}.")
       if self.num_moe_token_chunks > 1:
         raise ValueError(
             f"pipeline_schedule={sched!r} requires num_moe_token_chunks <= 1, got {self.num_moe_token_chunks}."

@@ -24,13 +24,13 @@ pipeline_schedule: "gpipe"  # "gpipe" | "1f1b_v" | "zb_v" | "dualpipe_v"
 
 ## Schedule Overview
 
-| `pipeline_schedule` | Layer Layout (`S` = stages, `R` = repeats) | Execution Order | Saved Activations per Stage | Weight-Gradient (`W`) Handling | Stage `collective-permute` Pattern |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `"gpipe"` (`R == 1`) | Contiguous (`s` holds block `s`) | All `F`, then all `B+W` | $O(M)$ | Coupled `B+W` | Unidirectional `s -> s + 1` |
-| `"gpipe"` (`R > 1`, Circular) | Interleaved (`s` holds `r * S + s`) | All `F`, then all `B+W` | $O(R \cdot M)$ | Coupled `B+W` | Unidirectional + wrap-around `S - 1 -> 0` |
-| `"1f1b_v"` (`R == 2`) | V-folded (`s` holds `s` and `2S - 1 - s`) | Interleaved 1F1B | $O(S)$ (`2S + 1` slots) | Coupled `B+W` | Bidirectional nearest-neighbor `s <-> s +- 1` |
-| `"zb_v"` (`R == 2`) | V-folded (`s` holds `s` and `2S - 1 - s`) | Interleaved 1F1B + deferred `W` | $O(S)$ + $\lceil S/2 \rceil + 1$ tapes | Split `B` and `W` (FIFO) | Bidirectional nearest-neighbor `s <-> s +- 1` |
-| `"dualpipe_v"` (`R == 2`) | V-folded (`s` holds `s` and `2S - 1 - s`) | Interleaved 1F1B + core fused `B+W` | $O(S)$ + $\lceil S/2 \rceil + 1$ tapes | Fused in core, split at fill/drain | Bidirectional nearest-neighbor `s <-> s +- 1` |
+| `pipeline_schedule`           | Layer Layout (`S` = stages, `R` = repeats) | Execution Order                     | Saved Activations per Stage            | Weight-Gradient (`W`) Handling     | Stage `collective-permute` Pattern            |
+| :---------------------------- | :----------------------------------------- | :---------------------------------- | :------------------------------------- | :--------------------------------- | :-------------------------------------------- |
+| `"gpipe"` (`R == 1`)          | Contiguous (`s` holds block `s`)           | All `F`, then all `B+W`             | $O(M)$                                 | Coupled `B+W`                      | Unidirectional `s -> s + 1`                   |
+| `"gpipe"` (`R > 1`, Circular) | Interleaved (`s` holds `r * S + s`)        | All `F`, then all `B+W`             | $O(R \cdot M)$                         | Coupled `B+W`                      | Unidirectional + wrap-around `S - 1 -> 0`     |
+| `"1f1b_v"` (`R == 2`)         | V-folded (`s` holds `s` and `2S - 1 - s`)  | Interleaved 1F1B                    | $O(S)$ (`2S + 1` slots)                | Coupled `B+W`                      | Bidirectional nearest-neighbor `s <-> s +- 1` |
+| `"zb_v"` (`R == 2`)           | V-folded (`s` holds `s` and `2S - 1 - s`)  | Interleaved 1F1B + deferred `W`     | $O(S)$ + $\lceil S/2 \rceil + 1$ tapes | Split `B` and `W` (FIFO)           | Bidirectional nearest-neighbor `s <-> s +- 1` |
+| `"dualpipe_v"` (`R == 2`)     | V-folded (`s` holds `s` and `2S - 1 - s`)  | Interleaved 1F1B + core fused `B+W` | $O(S)$ + $\lceil S/2 \rceil + 1$ tapes | Fused in core, split at fill/drain | Bidirectional nearest-neighbor `s <-> s +- 1` |
 
 ## How V-Shaped Schedules Work
 

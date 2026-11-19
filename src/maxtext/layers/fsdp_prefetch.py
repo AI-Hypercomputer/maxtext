@@ -38,7 +38,7 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from maxtext.common.common_types import ShardMode
 from maxtext.utils import max_logging, maxtext_utils_nnx, sharding
-from maxtext.utils.vjp_residuals import (
+from maxtext.utils.vjp_residuals import (  # pylint: disable=unused-import
     _PASSTHROUGH_PRIMITIVES,
     _ResidualLayout,
     _rebuild_vjp,
@@ -525,6 +525,7 @@ _PrefetchCtx = collections.namedtuple(
         "layout_cache",
     ],
 )
+
 
 def _log_saved_residuals(layout, w):
   """Logs the per-layer bytes saved by the remat policy and flags residuals shaped like a weight."""
