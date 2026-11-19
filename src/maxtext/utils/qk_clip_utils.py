@@ -26,6 +26,8 @@ def _get_key_name(k):
     return k.key
   if hasattr(k, "idx"):
     return k.idx
+  if hasattr(k, "name"):
+    return k.name
   return k
 
 
@@ -181,12 +183,12 @@ def apply_qk_clip_nnx(state, intermediate_outputs, config):
 
   _, params_state, _ = nnx.split(state.model, nnx.Param, ...)
 
-  def clip_mla_weights(path, param_var):
+  def _clip_mla_value(path, param, param_var=None):
     if len(path) < 2:
-      return param_var
+      return param
     layer_name = _get_key_name(path[-2])
     if layer_name not in ("wq_b", "wkv_b"):
-      return param_var
+      return param
 
     curr = intermediate_outputs
     for node in path[:-2]:
@@ -194,18 +196,33 @@ def apply_qk_clip_nnx(state, intermediate_outputs, config):
       if isinstance(curr, dict) and key in curr:
         curr = curr[key]
       else:
-        return param_var
+        return param
 
     max_logits_batch = _max_logits_at(curr)
     if max_logits_batch is None:
-      return param_var
+      return param
 
-    param = param_var.get_value()
     scan_axis = _resolve_scan_axis(param, max_logits_batch, config, param_var=param_var)
     scale = _scale_from_max_logits(max_logits_batch, tau, preserve_scan_axis=scan_axis is not None)
-    return param_var.replace(
-        value=_clip_mla_weight(layer_name, param, scale, config.qk_nope_head_dim, scan_axis=scan_axis)
-    )
+    return _clip_mla_weight(layer_name, param, scale, config.qk_nope_head_dim, scan_axis=scan_axis)
+
+  if hasattr(getattr(state, "optimizer", None), "apply_master_param_transform"):
+    param_vars_by_path = {
+        tuple(_get_key_name(k) for k in path): var
+        for path, var in jax.tree_util.tree_leaves_with_path(params_state, is_leaf=lambda x: isinstance(x, nnx.Variable))
+    }
+
+    def clip_master_param(path, param):
+      param_var = param_vars_by_path.get(tuple(_get_key_name(k) for k in path))
+      return _clip_mla_value(path, param, param_var=param_var)
+
+    state.optimizer.apply_master_param_transform(state.model, clip_master_param)
+    return state
+
+  def clip_mla_weights(path, param_var):
+    param = param_var.get_value()
+    clipped = _clip_mla_value(path, param, param_var=param_var)
+    return param_var if clipped is param else param_var.replace(value=clipped)
 
   new_params_state = jax.tree_util.tree_map_with_path(
       clip_mla_weights, params_state, is_leaf=lambda x: isinstance(x, nnx.Variable)

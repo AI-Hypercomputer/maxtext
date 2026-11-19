@@ -493,6 +493,7 @@ class MuseSparkResidualGate(nnx.Module):
     self.gate = nnx.Param(
         gate_init(rngs.params(), (num_features,), jnp.float32),
         sharding=kernel_axes,
+        keep_fp32_master=True,
     )
 
   def __call__(self, residual: jax.Array, hidden_states: jax.Array) -> jax.Array:
@@ -810,6 +811,7 @@ class MuseSparkRouterGate(nnx.Module):
             rngs.params(), (emb_dim, num_experts), jnp.float32, 0, 1
         ),
         sharding=("embed_router", None),
+        keep_fp32_master=True,
     )
     if use_bias:
       self.bias = moe.MoEBiasVar(

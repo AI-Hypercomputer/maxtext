@@ -171,10 +171,24 @@ def init_hc_params(module: nnx.Module, emb_dim: int, hc_mult: int, rngs: nnx.Rng
   init = jax.nn.initializers.normal(stddev=0.02)
   for name in ("hc_attn", "hc_ffn"):
     setattr(
-        module, f"{name}_fn", nnx.Param(init(rngs.params(), (hc_dim, mix_hc), jnp.float32), out_sharding=("embed", None))
+        module,
+        f"{name}_fn",
+        nnx.Param(
+            init(rngs.params(), (hc_dim, mix_hc), jnp.float32),
+            out_sharding=("embed", None),
+            keep_fp32_master=True,
+        ),
     )
-    setattr(module, f"{name}_base", nnx.Param(jnp.zeros((mix_hc,), jnp.float32), out_sharding=(None,)))
-    setattr(module, f"{name}_scale", nnx.Param(jnp.ones((3,), jnp.float32), out_sharding=(None,)))
+    setattr(
+        module,
+        f"{name}_base",
+        nnx.Param(jnp.zeros((mix_hc,), jnp.float32), out_sharding=(None,), keep_fp32_master=True),
+    )
+    setattr(
+        module,
+        f"{name}_scale",
+        nnx.Param(jnp.ones((3,), jnp.float32), out_sharding=(None,), keep_fp32_master=True),
+    )
 
 
 def compute_hc_mixes(
