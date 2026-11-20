@@ -807,6 +807,11 @@ def train_distill(
     student_config: Configuration object for the Student model (learnable).
     teacher_config: Configuration object for the Teacher model (frozen).
   """
+  if student_config.optimizer_device_resident_gib > 0.0:
+    raise ValueError(
+        "Distillation does not support optimizer_device_resident_gib > 0 "
+        f"(got {student_config.optimizer_device_resident_gib}); set optimizer_device_resident_gib=0.0."
+    )
   # Validate vocab size match between Student and Teacher
   if student_config.vocab_size != teacher_config.vocab_size:
     raise ValueError(
