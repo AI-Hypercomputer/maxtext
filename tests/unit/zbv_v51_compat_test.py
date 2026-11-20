@@ -37,6 +37,7 @@ from maxtext.layers import linears
 from maxtext.layers import normalizations
 from maxtext.layers import pipeline_tail
 from maxtext.layers import quantizations
+from maxtext.layers import v_pipeline
 from maxtext.layers import zbv_ops
 from maxtext.models import models
 from maxtext.trainers.pre_train import train as train_lib
@@ -676,6 +677,84 @@ class ZbvV51CompatTest(unittest.TestCase):
           _, pp_dx, _, pp_losses = _run_step0_grads_and_5step_losses(pp_model, pp_cfg, pp_mesh, batches)
           np.testing.assert_allclose(pp_dx, ref_dx, rtol=2e-4, atol=2e-4)
           np.testing.assert_allclose(pp_losses, ref_losses, rtol=3e-4, atol=3e-4)
+
+
+  def test_zbv_shard_local_w_auto_thresholds_moe_and_dense(self):
+    """Verifies `pipeline_zbv_shard_local_w="auto"` enables L<4 for routed MoE and L<10 for pure-dense stages."""
+    with _use_4_devices():
+      # Routed MoE stages: enabled for L <= 3, automatically disabled for L >= 4 (e.g. L=4, L=8, L=12).
+      for l_cnt, expected in ((1, True), (3, True), (4, False), (8, False), (12, False)):
+        moe_cfg = _make_cfg(
+            run_name=f"slw_moe_l{l_cnt}",
+            decoder_block="qwen3_moe",
+            pipeline_schedule="dualpipe_v",
+            pipeline_zbv_shard_local_w="auto",
+            base_num_decoder_layers=4 * l_cnt,
+            ici_pipeline_parallelism=2,
+            ici_expert_parallelism=2,
+            ici_fsdp_parallelism=1,
+            num_pipeline_repeats=2,
+            num_layers_per_pipeline_stage=l_cnt,
+            num_pipeline_microbatches=4,
+        )
+        self.assertEqual(
+            v_pipeline.resolve_zbv_shard_local_w(moe_cfg, has_moe_records=True),
+            expected,
+            f"MoE L={l_cnt} auto mismatch",
+        )
+
+      # Pure-dense stages: enabled for L <= 9, automatically disabled for L >= 10 (e.g. L=10, L=16).
+      for l_cnt, expected in ((1, True), (9, True), (10, False), (16, False)):
+        dense_cfg = _make_cfg(
+            run_name=f"slw_dense_l{l_cnt}",
+            decoder_block="llama2",
+            pipeline_schedule="dualpipe_v",
+            pipeline_zbv_shard_local_w="auto",
+            base_num_decoder_layers=4 * l_cnt,
+            ici_pipeline_parallelism=2,
+            ici_fsdp_parallelism=2,
+            num_pipeline_repeats=2,
+            num_layers_per_pipeline_stage=l_cnt,
+            num_pipeline_microbatches=4,
+        )
+        self.assertEqual(
+            v_pipeline.resolve_zbv_shard_local_w(dense_cfg, has_moe_records=False),
+            expected,
+            f"Dense L={l_cnt} auto mismatch",
+        )
+
+      # Explicit "true" / "false" overrides take precedence regardless of stage type or L.
+      cfg_force_true = _make_cfg(
+          run_name="slw_force_true",
+          decoder_block="qwen3_moe",
+          pipeline_schedule="dualpipe_v",
+          pipeline_zbv_shard_local_w="true",
+          base_num_decoder_layers=32,
+          ici_pipeline_parallelism=2,
+          ici_expert_parallelism=2,
+          ici_fsdp_parallelism=1,
+          num_pipeline_repeats=2,
+          num_layers_per_pipeline_stage=8,
+          num_pipeline_microbatches=4,
+      )
+      self.assertTrue(v_pipeline.resolve_zbv_shard_local_w(cfg_force_true, has_moe_records=True))
+      self.assertTrue(v_pipeline.resolve_zbv_shard_local_w(cfg_force_true, has_moe_records=False))
+
+      cfg_force_false = _make_cfg(
+          run_name="slw_force_false",
+          decoder_block="qwen3_moe",
+          pipeline_schedule="dualpipe_v",
+          pipeline_zbv_shard_local_w="false",
+          base_num_decoder_layers=4,
+          ici_pipeline_parallelism=2,
+          ici_expert_parallelism=2,
+          ici_fsdp_parallelism=1,
+          num_pipeline_repeats=2,
+          num_layers_per_pipeline_stage=1,
+          num_pipeline_microbatches=4,
+      )
+      self.assertFalse(v_pipeline.resolve_zbv_shard_local_w(cfg_force_false, has_moe_records=True))
+      self.assertFalse(v_pipeline.resolve_zbv_shard_local_w(cfg_force_false, has_moe_records=False))
 
 
 if __name__ == "__main__":

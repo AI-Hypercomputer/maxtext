@@ -557,6 +557,17 @@ def _v_pipeline_loss_bwd(static_ctx: _VPipelineStaticContext, residuals, g_out):
 v_pipeline_loss.defvjp(_v_pipeline_loss_fwd, _v_pipeline_loss_bwd)
 
 
+def resolve_zbv_shard_local_w(config: Any, *, has_moe_records: bool) -> bool:
+  """Resolves `pipeline_zbv_shard_local_w` ('auto' | 'true' | 'false') for a pipeline stage."""
+  mode = str(getattr(config, "pipeline_zbv_shard_local_w", "auto")).strip().lower()
+  if mode == "true":
+    return True
+  if mode == "false":
+    return False
+  max_auto_layers = 4 if has_moe_records else 10
+  return int(getattr(config, "num_layers_per_pipeline_stage", 1)) < max_auto_layers
+
+
 # ---------------------------------------------------------------------------
 # Main `NNXVPipeline` Module
 # ---------------------------------------------------------------------------
@@ -2110,13 +2121,7 @@ class NNXVPipeline(PipelineBase):
       has_moe_records = stage_has_routed_moe or any(
           isinstance(r, zbv_ops_mod.ShardMapRecord) or getattr(r, "kind", None) == "gmm" for r in records
       )
-      shard_local_w_cfg = str(getattr(self.config, "pipeline_zbv_shard_local_w", "auto")).strip().lower()
-      if shard_local_w_cfg == "true":
-        allow_shard_local_w = True
-      elif shard_local_w_cfg == "false":
-        allow_shard_local_w = False
-      else:
-        allow_shard_local_w = bool(has_moe_records or self.config.num_layers_per_pipeline_stage < 10)
+      allow_shard_local_w = resolve_zbv_shard_local_w(self.config, has_moe_records=has_moe_records)
 
       if (
           use_split_bw

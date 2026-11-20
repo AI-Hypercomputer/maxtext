@@ -557,8 +557,8 @@ pipeline_schedule: "gpipe"
 # -1 uses all pipeline_parallel_layers slots without masking.
 real_pipeline_parallel_layers: -1
 # Controls shard-local unreduced W-gradient accumulation in zb_v and dualpipe_v:
-#   "auto": enabled when a stage has routed MoE layers or num_layers_per_pipeline_stage < 10;
-#           disabled on pure-dense stages with >= 10 layers/stage to avoid large fp32 post-AG accumulators.
+#   "auto": enabled when num_layers_per_pipeline_stage < 4 on routed MoE stages or < 10 on pure-dense stages;
+#           disabled on larger multi-layer stages (MoE >= 4 or pure-dense >= 10) to avoid large fp32 post-AG accumulators.
 #   "true" / "false": explicitly force shard-local W on or off.
 pipeline_zbv_shard_local_w: "auto"
 pipeline_fsdp_ag_per_repeat: false

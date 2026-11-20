@@ -2595,7 +2595,8 @@ class PipelineParallelism(BaseModel):
       "auto",
       description=(
           "Controls shard-local unreduced W-gradient accumulation in zb_v/dualpipe_v: "
-          "'auto' (enabled for routed MoE stages or num_layers_per_pipeline_stage < 10), 'true', or 'false'."
+          "'auto' (enabled for routed MoE stages with < 4 layers/stage or pure-dense stages with < 10 layers/stage), "
+          "'true', or 'false'."
       ),
   )
   num_pipeline_microbatches: int = Field(
