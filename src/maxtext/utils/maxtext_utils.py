@@ -28,6 +28,7 @@ from jax.experimental.serialize_executable import deserialize_and_load
 import jax.numpy as jnp
 from jax.sharding import AxisType, Mesh, NamedSharding
 from maxtext.common import checkpointing
+from maxtext.common import train_state_nnx
 from maxtext.common.common_types import (
     ATTENTION_LB_IDS,
     AttentionType,
@@ -2212,7 +2213,13 @@ def get_abstract_state_nnx_with_graphdef(config, mesh, nnx_init_trainstate_fn, i
         state_mesh_shardings.optimizer,
     )
     state_mesh_shardings.optimizer = optimizer_sharding
-  if is_training and config.optimizer_memory_host_offload:
+  if is_training and config.optimizer_memory_host_offload and config.optimizer_device_resident_gib > 0.0:
+    state_mesh_shardings = train_state_nnx.partition_optimizer_memory_shardings(
+        abstract_state,
+        state_mesh_shardings,
+        device_resident_gib=float(config.optimizer_device_resident_gib),
+    )
+  elif is_training and config.optimizer_memory_host_offload:
     optimizer_sharding = jax.tree_util.tree_map_with_path(
         maxtext_utils_nnx.move_memory_to_host,
         state_mesh_shardings.optimizer,
