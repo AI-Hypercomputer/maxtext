@@ -84,12 +84,6 @@ from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import payload_builder
 from tunix.rl.infra.worker import trainer_worker
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - [TrainerBench] %(message)s",
-    force=True,
-)
-
 UNSET_ROUTED_EXPERT = -1  # tunix.rl.common.datatypes.UNSET_ROUTED_EXPERT
 
 # Config keys of the sampler-vs-trainer log-prob gates that drop sequences or
@@ -314,8 +308,9 @@ def realistic_payload(
     if v is not None:
       out[name] = np.where(cm > 0, np.float32(-0.7), np.float32(0.0)).astype(np.asarray(v).dtype)
   if routed0 is not None:
-    num_layers, top_k = routed0.shape[2], routed0.shape[3]
-    routed = np.full(routed0.shape, UNSET_ROUTED_EXPERT, dtype=routed0.dtype)
+    encoding = packing.routed_experts_encoding(routed0, batched=True)
+    _, _, num_layers, top_k = packing.routed_experts_logical_shape(routed0, batched=True)
+    routed = np.full((rows, budget, num_layers, top_k), UNSET_ROUTED_EXPERT, dtype=np.int16)
     targets = (
         layer_targets_override
         if layer_targets_override is not None
@@ -336,14 +331,18 @@ def realistic_payload(
             rng=rng,
             hot_shard=int(rng.integers(ep)),
         )
-      routed_flat[flat_real, l, :] = pool[rng.integers(pool_size, size=flat_real.size)].astype(routed.dtype)
-    out["routed_experts"] = routed
+      routed_flat[flat_real, l, :] = pool[rng.integers(pool_size, size=flat_real.size)].astype(np.int16)
+    out["routed_experts"] = (
+        routed.astype(routed0.dtype)
+        if encoding == "int16"
+        else packing.encode_routed_experts(routed, mode=encoding, num_experts=num_experts, batched=True)
+    )
   return dataclasses.replace(base, **out)
 
 
 def payload_shard_load_ratio(payload, *, num_experts, ep=8, ep_rows=2, context=4, chunks=4):
   """Computes per-layer max MoE shard load ratios and padding token fraction."""
-  routed = np.asarray(payload.routed_experts)
+  routed = packing.decode_routed_experts(np.asarray(payload.routed_experts), batched=True)
   rows, budget, num_layers, top_k = routed.shape
   per_shard = num_experts // ep
   slice_len = budget // context
@@ -604,7 +603,11 @@ def main() -> int:
         "advantages": os.environ.get("ADVANTAGES", "inherit"),
     }
     if os.environ.get("ROUTING_TARGETS"):
-      n_layers = int(np.asarray(payload.routed_experts).shape[2]) if payload.routed_experts is not None else 0
+      n_layers = (
+          int(packing.routed_experts_logical_shape(np.asarray(payload.routed_experts), batched=True)[2])
+          if payload.routed_experts is not None
+          else 0
+      )
       knobs["probe_targets"] = parse_routing_targets(os.environ["ROUTING_TARGETS"], n_layers)
     seed = int(os.environ.get("PAYLOAD_SEED", "0"))
     tg = time.monotonic()
@@ -702,4 +705,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+  logging.basicConfig(
+      level=logging.INFO,
+      format="%(asctime)s - [TrainerBench] %(message)s",
+      force=True,
+  )
   sys.exit(main())
