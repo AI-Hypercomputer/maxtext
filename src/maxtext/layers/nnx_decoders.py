@@ -66,6 +66,7 @@ from maxtext.models import (
     gpt3,
     gpt_oss,
     hy4,
+    inkling2,
     kimi_k3,
     llama2,
     llama4,
@@ -683,6 +684,7 @@ class NNXDecoder(nnx.Module):
     self.is_ming = self.config.decoder_block == DecoderBlockType.MING
     self.is_hy4 = self.config.decoder_block == DecoderBlockType.HY4
     self.is_kimi_linear = self.config.decoder_block == DecoderBlockType.KIMI_LINEAR
+    self.is_inkling2 = self.config.decoder_block == DecoderBlockType.INKLING2
 
     if config.mhc_expansion_rate > 1 and config.decoder_block == DecoderBlockType.DEEPSEEK4:
       self.hc_head = mhc.DeepSeek4HyperHead(
@@ -815,6 +817,16 @@ class NNXDecoder(nnx.Module):
       self._init_scanned_hy4(rngs)
     elif self.is_kimi_linear:
       self._init_scanned_kimi(rngs, mesh)
+    elif self.is_inkling2:
+      inkling2.init_inkling2_decoder(
+          self,
+          rngs,
+          mesh,
+          scanned=True,
+          create_scanned_fn=self._create_scanned_layers,
+          remat_enabled=self._remat_enabled(),
+          scan_remat_policy_fn=self._get_scan_safe_remat_policy(),
+      )
     else:
       self._init_scanned_generic(decoder_block_classes, rngs)
 
@@ -1140,6 +1152,8 @@ class NNXDecoder(nnx.Module):
       self._init_sequential_deepseek(decoder_block_classes, rngs)
     elif self.is_kimi_linear:
       self._init_sequential_kimi(decoder_block_classes, rngs, self.mesh)
+    elif self.is_inkling2:
+      inkling2.init_inkling2_decoder(self, rngs, self.mesh, scanned=False)
     else:
       self._init_sequential_generic(decoder_block_classes, rngs)
 
@@ -1828,6 +1842,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MING: get_scannable(ming.MingDecoderLayer, ming.MingScannableBlock),
         DecoderBlockType.HY4: get_scannable(hy4.Hy4DecoderLayer, hy4.Hy4ScannableBlock),
         DecoderBlockType.KIMI_LINEAR: [kimi_k3.KimiK3DecoderLayer],
+        DecoderBlockType.INKLING2: [inkling2.Inkling2DecoderLayer],
     }
 
     if cfg.decoder_block not in layer_map:
@@ -2017,6 +2032,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MING,
         DecoderBlockType.HY4,
         DecoderBlockType.KIMI_LINEAR,
+        DecoderBlockType.INKLING2,
     }:
       return functools.partial(
           RMSNorm,
@@ -2068,6 +2084,13 @@ class NNXDecoder(nnx.Module):
         if decoder_input_embeddings is not None
         else self.embed_tokens(shared_embedding, decoder_input_tokens, model_mode)
     )
+    if self.is_inkling2 and decoder_input_embeddings is None:
+      embed_norm_out_sharding = (
+          create_sharding(self.mesh, ("activation_batch", "activation_norm_length", "activation_embed"))
+          if cfg.shard_mode == ShardMode.EXPLICIT
+          else None
+      )
+      y = self.embed_norm(y, out_sharding=embed_norm_out_sharding)
 
     # Precomputed embeddings are complete (including any multimodal replacements),
     # so only merge modality embeddings when token embeddings were created here.
@@ -2310,8 +2333,26 @@ class NNXDecoder(nnx.Module):
       else:
         logits = self.logits_dense(y, out_sharding=out_sharding, kernel_all_gather_fn=kernel_all_gather_fn)
 
+      if cfg.final_logits_soft_cap:
+        orig_dtype = logits.dtype
+        logits_f32 = logits.astype(jnp.float32)
+        logits = jnp.tanh(logits_f32 / cfg.final_logits_soft_cap) * cfg.final_logits_soft_cap
+        if not self.config.cast_logits_to_fp32:
+          logits = logits.astype(orig_dtype)
+
     if self.config.cast_logits_to_fp32:
       logits = logits.astype(jnp.float32)
+
+    if 0 < cfg.unpadded_vocab_size < logits.shape[-1]:
+      vocab_axis = (
+          "activation_vocab" if model_mode in {MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRESSIVE} else head_out_axes[-1]
+      )
+      vocab_mask = jnp.arange(logits.shape[-1], dtype=jnp.int32) < cfg.unpadded_vocab_size
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        vocab_mask = sharding.maybe_shard_with_logical(
+            vocab_mask, (vocab_axis,), self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding
+        )
+      logits = jnp.where(vocab_mask.reshape((1,) * (logits.ndim - 1) + (-1,)), logits, jnp.asarray(-1e9, logits.dtype))
 
     return logits
 
@@ -2656,6 +2697,25 @@ class NNXDecoder(nnx.Module):
             attention_metadata=attention_metadata,
             previous_chunk=previous_chunk,
             slot=slot,
+        )
+      elif self.is_inkling2:
+        remat_on = self._remat_enabled()
+        fre_by_visit = (
+            forced_routed_experts_per_layer(forced_routed_experts, inkling2.total_logical_layers(cfg))
+            if forced_routed_experts is not None
+            else None
+        )
+        y = inkling2.apply_inkling2_layers(
+            self,
+            y,
+            decoder_segment_ids=decoder_segment_ids,
+            decoder_positions=decoder_positions,
+            deterministic=deterministic,
+            model_mode=model_mode,
+            forced_routed_experts_by_visit=fre_by_visit,
+            remat_enabled=remat_on,
+            unrolled_remat_policy_fn=self.get_remat_policy() if remat_on else None,
+            scan_remat_policy_fn=self._get_scan_safe_remat_policy() if remat_on and cfg.scan_layers else None,
         )
       elif cfg.scan_layers and not self.is_kimi_linear:  # Kimi-K3 scans inside _apply_kimi_layers.
         if self.is_deepseek:
@@ -3842,6 +3902,15 @@ class NNXDecoder(nnx.Module):
           _add(getattr(self, f"layers_{lyr}", None))
         _append_scanned("scanned_blocks")
         for lyr in range(suffix_start, self.config.num_decoder_layers):
+          _add(getattr(self, f"layers_{lyr}", None))
+      else:
+        _append_unscanned("layers")
+    elif self.is_inkling2:
+      if self.config.scan_layers:
+        for lyr in range(self.config.inkling2_core_start):
+          _add(getattr(self, f"layers_{lyr}", None))
+        _append_scanned("scanned_blocks")
+        for lyr in range(self.config.inkling2_core_end, self.config.num_decoder_layers):
           _add(getattr(self, f"layers_{lyr}", None))
       else:
         _append_unscanned("layers")
