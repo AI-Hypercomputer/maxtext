@@ -360,6 +360,7 @@ ModelName = Literal[
     "ming-3.0-audio-tiny",
     "ming-3.0-audio-tiny-talker",
     "hy4-preview",
+    "muir-1.3b",
 ]
 
 
@@ -2861,6 +2862,38 @@ class KimiK3(BaseModel):
             f"num_shared_experts = {self.moe_intermediate_size} * {self.num_shared_experts} = {expected}."
         )
     return self
+
+
+class Muir(BaseModel):
+  """Configuration specific to Muir linear attention models."""
+
+  muir_chunk_size: PositiveInt = Field(
+      256,
+      description="Chunk size C for the chunkwise Muir recurrence (128 or 256 on Pallas TPU).",
+  )
+  muir_conv_kernel_size: PositiveInt = Field(
+      4,
+      description="Causal depthwise 1D short convolution window size on fused QKV.",
+  )
+  muir_rank_fb: PositiveInt = Field(
+      64,
+      description="Per-gate low-rank bottleneck dimension for retention (f) and erase (b) gates.",
+  )
+  muir_rank_gwq: PositiveInt = Field(
+      128,
+      description="Per-gate low-rank bottleneck dimension for output (g), write (w), and query-gain (q) gates.",
+  )
+  muir_backend: Literal["auto", "pl_chunkwise", "jax_chunkwise", "jax_sequential"] = Field(
+      "auto",
+      description="Muir recurrence backend: 'auto' selects VMEM-fused 'pl_chunkwise' on TPU and 'jax_chunkwise' on CPU/GPU.",
+  )
+  muir_rematerialize_in_kernel: bool = Field(
+      False,
+      description=(
+          "When True under pl_chunkwise, recompute intra-chunk inverse blocks and inter-chunk carries in backward "
+          "instead of saving forward HBM residuals."
+      ),
+  )
 
 
 # ----------------------------------------------------------------------------
@@ -6050,6 +6083,7 @@ class MaxTextConfig(
     Qwen3_8FlashNext,
     Ming,
     KimiK3,
+    Muir,
     # Parallelism and Layout
     HardwareAndMesh,
     LayoutAndSharding,
@@ -8866,6 +8900,7 @@ class MaxTextConfig(
           "gemma4",
           "gemma4_small",
           "hy4",
+          "muir",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(
@@ -8933,6 +8968,22 @@ class MaxTextConfig(
           "decoder_block=kimi_linear (Kimi-K3) does not support context parallelism yet: "
           "KDA layers do not propagate recurrent/conv state across sequence shards or unpermute "
           "load-balanced (DUAL_CHUNK_SWAP) batches."
+      )
+    if self.decoder_block == DecoderBlockType.MUIR and any(
+        deg > 1
+        for deg in (
+            context_parallel_size,
+            self.ici_context_parallelism,
+            self.dcn_context_parallelism,
+            self.ici_context_usp_ulysses_parallelism,
+            self.dcn_context_usp_ulysses_parallelism,
+            self.ici_context_autoregressive_parallelism,
+            self.dcn_context_autoregressive_parallelism,
+        )
+    ):
+      raise ValueError(
+          "decoder_block=muir does not support context parallelism yet: "
+          "Muir layers run unsharded along the sequence axis within each head."
       )
     if self.attention_type == AttentionType.COMPRESSED.value:
       # `compress_ratios` is per-layer and a ratio of 0 downgrades that layer to local sliding
@@ -9799,6 +9850,7 @@ class RLConfig(
     Qwen3Next,
     Qwen3_8FlashNext,
     Ming,
+    Muir,
     MultimodalGeneral,
     Muon,
     FineTuning,
