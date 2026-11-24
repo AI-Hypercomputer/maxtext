@@ -239,7 +239,7 @@ class Glm5ModelConfig(ModelConfig):
 
     Args:
       train_cfg: Runtime settings (`transforms.scan_layers`, `transforms.remat_policy`, `num_vocab_tiling`,
-        `routed_bias_update_rate`). `None` keeps `Glm5Config`'s own runtime defaults.
+        `routed_bias_update_rate`, `data.packing`). `None` keeps `Glm5Config`'s own runtime defaults.
     """
     from maxtext.m3.configs.glm5_3_flash_config import Glm5Config  # pylint: disable=import-outside-toplevel
 
@@ -253,6 +253,7 @@ class Glm5ModelConfig(ModelConfig):
           "remat_policy": remat_policy,
           "num_vocab_tiling": train_cfg.num_vocab_tiling,
           "routed_bias_update_rate": train_cfg.routed_bias_update_rate,
+          "packing": train_cfg.data.packing,  # `Glm5Config` rejects packing, so this fails fast.
       }
 
     return Glm5Config(

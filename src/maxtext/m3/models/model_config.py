@@ -23,6 +23,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 # `MaxTextConfig` keys that use a value (not None) to mean "off"; m3 fields use None.
 PYCONFIG_NONE_VALUES: dict[str, Any] = {"final_logits_soft_cap": 0.0}
+# `pyconfig` scales these `base_*` keys by `global_parameter_scale` into the derived key, which readers should use.
+PYCONFIG_DERIVED_KEYS: dict[str, str] = {
+    "base_emb_dim": "emb_dim",
+    "base_mlp_dim": "mlp_dim",
+    "base_moe_mlp_dim": "moe_mlp_dim",
+    "base_num_decoder_layers": "num_decoder_layers",
+    "base_num_query_heads": "num_query_heads",
+    "base_num_kv_heads": "num_kv_heads",
+}
 
 
 class ModelConfig(BaseModel):
