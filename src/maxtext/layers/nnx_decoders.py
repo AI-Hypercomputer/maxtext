@@ -45,8 +45,8 @@ from maxtext.common.common_types import (
 from maxtext.configs.types import check_forced_routing_support
 from maxtext.layers import attention_mla, linears, mhc, moe, normalizations, quantizations
 from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
-from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.attentions import Attention
+from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.pipeline import create_nnx_pipeline
@@ -72,6 +72,7 @@ from maxtext.models import (
     ming,
     mistral,
     mixtral,
+    muir,
     olmo3,
     qwen2,
     qwen3,
@@ -80,7 +81,6 @@ from maxtext.models import (
     simple_layer,
     weaver,
 )
-
 from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import index_share_utils, max_logging, max_utils, maxtext_utils, maxtext_utils_nnx, pipeline_utils, sharding
 from maxtext.utils.sharding import create_sharding
@@ -413,6 +413,8 @@ def reshape_forced_routed_experts_for_scan(
 
 def _qwen3_hybrid_block_class(config):
   """Returns the nested-scan block class for a Qwen3-Next-style hybrid decoder."""
+  if config.decoder_block == DecoderBlockType.MUIR_H:
+    return muir.MuirHScannableBlock
   if config.decoder_block == DecoderBlockType.QWEN3_5:
     return qwen3_5.Qwen3_5ScannableBlock
   return qwen3.Qwen3NextScannableBlock
@@ -679,7 +681,11 @@ class NNXDecoder(nnx.Module):
     self.is_gemma3 = self.config.decoder_block == DecoderBlockType.GEMMA3
     self.is_gemma4 = self.config.decoder_block == DecoderBlockType.GEMMA4
     self.is_gemma4_small = self.config.decoder_block == DecoderBlockType.GEMMA4_SMALL
-    self.is_qwen3_hybrid = self.config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
+    self.is_qwen3_hybrid = self.config.decoder_block in (
+        DecoderBlockType.QWEN3_NEXT,
+        DecoderBlockType.QWEN3_5,
+        DecoderBlockType.MUIR_H,
+    )
     self.is_ming = self.config.decoder_block == DecoderBlockType.MING
     self.is_hy4 = self.config.decoder_block == DecoderBlockType.HY4
     self.is_kimi_linear = self.config.decoder_block == DecoderBlockType.KIMI_LINEAR
@@ -1218,6 +1224,7 @@ class NNXDecoder(nnx.Module):
       elif config.decoder_block in {
           DecoderBlockType.QWEN3_NEXT,
           DecoderBlockType.QWEN3_5,
+          DecoderBlockType.MUIR_H,
           DecoderBlockType.DEEPSEEK4,
           DecoderBlockType.MING,
           DecoderBlockType.HY4,
@@ -1806,28 +1813,54 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.GEMMA: [gemma.GemmaDecoderLayer],
         DecoderBlockType.GEMMA2: [gemma2.Gemma2DecoderLayer],
         DecoderBlockType.GEMMA3: [gemma3.Gemma3DecoderLayer],
-        DecoderBlockType.GEMMA4: get_scannable(gemma4.Gemma4DecoderLayer, gemma4.Gemma4ScannableBlock),
+        DecoderBlockType.GEMMA4: get_scannable(
+            gemma4.Gemma4DecoderLayer, gemma4.Gemma4ScannableBlock
+        ),
         DecoderBlockType.GEMMA4_SMALL: [gemma4_small.Gemma4SmallDecoderLayer],
         DecoderBlockType.GPT3: [gpt3.Gpt3DecoderLayer],
         DecoderBlockType.QWEN2: [qwen2.Qwen2DecoderLayer],
         DecoderBlockType.QWEN3: [qwen3.Qwen3DecoderLayer],
         DecoderBlockType.QWEN3_MOE: [qwen3.Qwen3MoeDecoderLayer],
-        DecoderBlockType.QWEN3_CUSTOM_MOE: [qwen3_custom.Qwen3CustomMoeDecoderLayer],
+        DecoderBlockType.QWEN3_CUSTOM_MOE: [
+            qwen3_custom.Qwen3CustomMoeDecoderLayer
+        ],
         DecoderBlockType.SIMPLE: [simple_layer.SimpleDecoderLayer],
         DecoderBlockType.SIMPLE_MLP: [simple_layer.SimpleMlpDecoderLayer],
         DecoderBlockType.DEEPSEEK: get_deepseek(),
         DecoderBlockType.GLM5: [glm5.GLMDenseLayer, glm5.GLMMoELayer],
-        DecoderBlockType.DEEPSEEK4: get_scannable(deepseek4.DeepSeek4DecoderLayer, deepseek4.DeepSeek4ScannableBlock),
-        DecoderBlockType.GPT_OSS: get_scannable(gpt_oss.GptOssDecoderLayer, gpt_oss.GptOssScannableBlock),
-        DecoderBlockType.QWEN3_NEXT: get_scannable(qwen3.Qwen3NextDecoderLayer, qwen3.Qwen3NextScannableBlock),
-        DecoderBlockType.QWEN3_5: get_scannable(qwen3_5.Qwen3_5DecoderLayer, qwen3_5.Qwen3_5ScannableBlock),
-        DecoderBlockType.LLAMA4: get_scannable(llama4.Llama4DecoderLayer, llama4.Llama4ScannableBlock),
-        DecoderBlockType.OLMO3: get_scannable(olmo3.Olmo3DecoderLayer, olmo3.Olmo3ScannableBlock),
-        DecoderBlockType.ENVY: get_scannable(envy.EnvyDecoderLayer, envy.EnvyScannableBlock),
+        DecoderBlockType.DEEPSEEK4: get_scannable(
+            deepseek4.DeepSeek4DecoderLayer, deepseek4.DeepSeek4ScannableBlock
+        ),
+        DecoderBlockType.GPT_OSS: get_scannable(
+            gpt_oss.GptOssDecoderLayer, gpt_oss.GptOssScannableBlock
+        ),
+        DecoderBlockType.QWEN3_NEXT: get_scannable(
+            qwen3.Qwen3NextDecoderLayer, qwen3.Qwen3NextScannableBlock
+        ),
+        DecoderBlockType.QWEN3_5: get_scannable(
+            qwen3_5.Qwen3_5DecoderLayer, qwen3_5.Qwen3_5ScannableBlock
+        ),
+        DecoderBlockType.LLAMA4: get_scannable(
+            llama4.Llama4DecoderLayer, llama4.Llama4ScannableBlock
+        ),
+        DecoderBlockType.OLMO3: get_scannable(
+            olmo3.Olmo3DecoderLayer, olmo3.Olmo3ScannableBlock
+        ),
+        DecoderBlockType.ENVY: get_scannable(
+            envy.EnvyDecoderLayer, envy.EnvyScannableBlock
+        ),
         DecoderBlockType.WEAVER: [weaver.WeaverMoTDecoderLayer],
-        DecoderBlockType.MING: get_scannable(ming.MingDecoderLayer, ming.MingScannableBlock),
-        DecoderBlockType.HY4: get_scannable(hy4.Hy4DecoderLayer, hy4.Hy4ScannableBlock),
+        DecoderBlockType.MING: get_scannable(
+            ming.MingDecoderLayer, ming.MingScannableBlock
+        ),
+        DecoderBlockType.HY4: get_scannable(
+            hy4.Hy4DecoderLayer, hy4.Hy4ScannableBlock
+        ),
         DecoderBlockType.KIMI_LINEAR: [kimi_k3.KimiK3DecoderLayer],
+        DecoderBlockType.MUIR: [muir.MuirDecoderLayer],
+        DecoderBlockType.MUIR_H: get_scannable(
+            muir.MuirHDecoderLayer, muir.MuirHScannableBlock
+        ),
     }
 
     if cfg.decoder_block not in layer_map:
@@ -2017,6 +2050,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MING,
         DecoderBlockType.HY4,
         DecoderBlockType.KIMI_LINEAR,
+        DecoderBlockType.MUIR,
     }:
       return functools.partial(
           RMSNorm,
@@ -2036,6 +2070,7 @@ class NNXDecoder(nnx.Module):
     elif self.config.decoder_block in {
         DecoderBlockType.QWEN3_NEXT,
         DecoderBlockType.QWEN3_5,
+        DecoderBlockType.MUIR_H,
     }:
       return functools.partial(
           normalizations.Qwen3NextRMSNorm,
@@ -2916,7 +2951,12 @@ class NNXDecoder(nnx.Module):
           if kv_caches is not None:
             if (
                 isinstance(kv_caches, dict)
-                and cfg.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
+                and cfg.decoder_block
+                in (
+                    DecoderBlockType.QWEN3_NEXT,
+                    DecoderBlockType.QWEN3_5,
+                    DecoderBlockType.MUIR_H,
+                )
                 and cfg.attention
                 not in (
                     "vllm_rpa",
@@ -3001,7 +3041,12 @@ class NNXDecoder(nnx.Module):
           if kv_caches is not None and kv_cache is not None:
             if (
                 isinstance(kv_caches, dict)
-                and cfg.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
+                and cfg.decoder_block
+                in (
+                    DecoderBlockType.QWEN3_NEXT,
+                    DecoderBlockType.QWEN3_5,
+                    DecoderBlockType.MUIR_H,
+                )
                 and cfg.attention
                 not in (
                     "vllm_rpa",

@@ -54,8 +54,17 @@ EXCLUDED_SUBSTRINGS = (
     "sinks",
     "tid2eid",
     "A_log",
+    "a_log",
     "dt_bias",
     "conv1d",
+    "w_conv",
+    "c_b",
+    "c_g",
+    "c_w",
+    "c_q",
+    "c_f",
+    "gamma_stat",
+    "w_rms",
     "shared_expert_gate",
 )
 
@@ -202,6 +211,24 @@ def transform_logic(
 
   # Head-expanded attention projections (3D unscanned or 4D scanned)
   if _is_path_contain_any(ATTENTION_BLOCK_NAMES, path) and (shape is None or len(shape) > 2):
+    num_scan_axes = (
+        (1 if _is_path_contain_any(SCANNED_LAYER_NAMES, path) else 0)
+        + (1 if NESTED_SCAN_AXIS_NAME in path else 0)
+    )
+    feature_ndim = (len(shape) - num_scan_axes) if shape is not None else None
+    if "in_proj_qkv" in path and (feature_ndim is None or feature_ndim == 4):
+      # Muir fused QKV: [emb_dim, (scan...), num_heads, 3, head_dim].
+      # Keep the 3-way Q/K/V axis (-2) as a batch axis so L2-normalized (Q, K)
+      # and unnormalized V are orthogonalized as three independent matrices.
+      return mdn((0,), (-3, -1))
+    if any(seg.startswith("gate_up_") for seg in path) and (
+        feature_ndim is None or feature_ndim == 3
+    ):
+      # Muir gate up-projections: [rank, (scan...), num_heads, head_dim]
+      return mdn((0,), (-2, -1))
+    if "out_proj" in path and feature_ndim == 3:
+      # Muir output projection: [num_heads, (scan...), head_dim, emb_dim]
+      return mdn((0, -2), (-1,))
     if _is_path_contain_any(ATTENTION_QKV_NAMES, path):
       # [in_features, (num_layers), num_heads, head_dim] -> reduce (0,), output (-2, -1)
       return mdn((0,), (-2, -1))

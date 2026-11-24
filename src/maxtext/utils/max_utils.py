@@ -730,97 +730,287 @@ def tie_cotangents(*args):
   return outputs[0] if len(args) == 1 else outputs
 
 
-# Cross entropy implementation is taken from original T5X codebase:
-# https://github.com/google-research/t5x/blob/ace831eea1e2742b4299cd1a9af7e4f302038351/t5x/losses.py#L25-L101
+# Cross entropy implementation is stabilized with log-complement evaluation
+# (Barron, "Softmax has a Bug") so target gradients do not round `1.0 - 1.0`
+# to exact zero at high logit margins and `sum_k dL/dz_k == 0` holds to fp32
+# machine precision across large vocabularies.
 @jax.custom_vjp
 def cross_entropy_with_logits(
     logits: jnp.ndarray,
     targets: jnp.ndarray,
     z_loss: float = 0.0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
-  """Computes cross entropy loss with stable custom gradient.
-  Computes a stabilized-gradient version of:
+  """Computes cross entropy loss with log-complement stabilized custom gradient.
+
+  Computes a precision-stabilized version of:
     -jnp.sum(targets * nn.log_softmax(logits), axis=-1)
   If z_loss > 0, then an auxiliary loss equal to z_loss*log(z)^2
   will be added to the cross entropy loss (z = softmax normalization constant).
-  The two uses of z_loss are:
-  1. To keep the logits from drifting too far from zero, which can cause
-     unacceptable roundoff errors in bfloat16.
-  2. To encourage the logits to be normalized log-probabilities.
+
   Args:
-    logits: [batch, length, num_classes] float array.
-    targets: categorical one-hot targets [batch, length, num_classes] float
+    logits: [..., num_classes] float array.
+    targets: categorical one-hot (or soft) targets [..., num_classes] float
       array.
     z_loss: coefficient for auxiliary z-loss loss term.
+
   Returns:
-    tuple with the total loss and the z_loss, both
-    float arrays with shape [batch, length].
+    tuple with the total loss and the z_loss, both float arrays with shape
+    logits.shape[:-1].
   """
-  logits_sum = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
-  log_softmax = logits - logits_sum
-  loss = -jnp.sum(targets * log_softmax, axis=-1)
-  # Add auxiliary z-loss term.
+  logits_f32 = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
+  targets_f32 = targets.astype(logits_f32.dtype)
+  logits_sum = jax.scipy.special.logsumexp(logits_f32, axis=-1, keepdims=True)
+  log_softmax = logits_f32 - logits_sum
+  loss = -jnp.sum(targets_f32 * log_softmax, axis=-1)
   log_z = jnp.squeeze(logits_sum, axis=-1)
   total_z_loss = z_loss * jax.lax.square(log_z)
-  loss += total_z_loss
-  return loss, total_z_loss
+  loss = (loss + total_z_loss).astype(logits.dtype)
+  return loss, total_z_loss.astype(logits.dtype)
 
 
-def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0) -> tuple[
-    tuple[jnp.ndarray, jnp.ndarray],
-    tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
-]:
-  """Forward-mode of `cross_entropy_with_logits`."""
-  max_logit = logits.max(axis=-1, keepdims=True)
-  shifted = logits - max_logit
-  exp_shifted = jnp.exp(shifted)
-  sum_exp = jnp.sum(exp_shifted, axis=-1, keepdims=True)
-  log_softmax = shifted - jnp.log(sum_exp)
-  loss = -jnp.sum(targets * log_softmax, axis=-1)
-  # Add auxiliary z-loss term.
-  log_z = jnp.squeeze(jnp.log(sum_exp) + max_logit, axis=-1)
-  total_z_loss = z_loss * jax.lax.square(log_z)
-  loss += total_z_loss
-  return (loss, total_z_loss), (  # pyrefly: ignore[bad-return]
-      targets,
-      z_loss,
-      exp_shifted,
-      sum_exp,  # pytype: disable=bad-return-type  #jax-ndarray
-      log_z,
+def _hard_one_hot_complement_stats(
+    logits_f32: jnp.ndarray, is_target: jnp.ndarray, z_t: jnp.ndarray
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+  """Computes non-target logsumexp and complement margin `w = lse_comp - z_t`."""
+  logits_comp = jnp.where(is_target, -jnp.inf, logits_f32)
+  m_comp = jax.lax.stop_gradient(jnp.max(logits_comp, axis=-1, keepdims=True))
+  m_safe = jnp.where(jnp.isfinite(m_comp), m_comp, 0.0)
+  exp_comp = jnp.where(is_target, 0.0, jnp.exp(logits_comp - m_safe))
+  sum_comp = jnp.sum(exp_comp, axis=-1, keepdims=True)
+  has_comp = sum_comp > 0.0
+  lse_comp = m_safe + jnp.log(jnp.where(has_comp, sum_comp, 1.0))
+  w = lse_comp - z_t
+  return m_safe, exp_comp, sum_comp, has_comp, w
+
+
+def _hard_one_hot_complement_probs(
+    logits_f32: jnp.ndarray,
+    is_target: jnp.ndarray,
+    z_t: jnp.ndarray,
+    m_safe: jnp.ndarray,
+    exp_comp: jnp.ndarray,
+    sum_comp: jnp.ndarray,
+    has_comp: jnp.ndarray,
+    w: jnp.ndarray,
+) -> jnp.ndarray:
+  """Computes non-target softmax probabilities without catastrophic cancellation."""
+  p_comp_conf = jnp.where(
+      is_target, 0.0, jnp.exp(logits_f32 - z_t)
+  ) * jax.nn.sigmoid(-w)
+  denom = sum_comp + jnp.exp(z_t - m_safe)
+  p_comp_unconf = exp_comp / jnp.where(denom > 0.0, denom, 1.0)
+  return jnp.where(
+      has_comp, jnp.where(w <= 0.0, p_comp_conf, p_comp_unconf), 0.0
   )
 
 
-def _cross_entropy_with_logits_bwd(
-    res: tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
-    g: tuple[jnp.ndarray, jnp.ndarray],
-) -> tuple[jnp.ndarray, None, None]:
+def _cross_entropy_with_logits_fwd(
+    logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0
+):
+  """Forward-mode of `cross_entropy_with_logits`."""
+  logits_f32 = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
+  targets_f32 = targets.astype(logits_f32.dtype)
+  sum_tgt = jnp.sum(targets_f32, axis=-1, keepdims=True)
+  max_tgt = jnp.max(targets_f32, axis=-1, keepdims=True)
+  arg_tgt = jnp.argmax(targets_f32, axis=-1, keepdims=True)
+  iota = jax.lax.broadcasted_iota(
+      arg_tgt.dtype, logits_f32.shape, logits_f32.ndim - 1
+  )
+  is_target_oh = iota == arg_tgt
+  is_hard_oh = (jnp.abs(sum_tgt - 1.0) <= 1e-6) & (
+      jnp.abs(max_tgt - 1.0) <= 1e-6
+  )
+
+  z_t = jnp.take_along_axis(logits_f32, arg_tgt, axis=-1)
+  _, _, _, has_comp, w = _hard_one_hot_complement_stats(
+      logits_f32, is_target_oh, z_t
+  )
+  loss_oh = jnp.where(has_comp, jax.nn.softplus(w), 0.0)
+
+  max_all = jax.lax.stop_gradient(jnp.max(logits_f32, axis=-1, keepdims=True))
+  max_all_safe = jnp.where(jnp.isfinite(max_all), max_all, 0.0)
+  exp_all = jnp.exp(logits_f32 - max_all_safe)
+  sum_all = jnp.sum(exp_all, axis=-1, keepdims=True)
+  log_z_keep = max_all_safe + jnp.log(jnp.where(sum_all > 0.0, sum_all, 1.0))
+  loss_soft = -jnp.sum(
+      targets_f32 * (logits_f32 - log_z_keep), axis=-1, keepdims=True
+  )
+
+  xent = jnp.squeeze(jnp.where(is_hard_oh, loss_oh, loss_soft), axis=-1)
+  log_z = jnp.squeeze(log_z_keep, axis=-1)
+  total_z_loss = z_loss * jax.lax.square(log_z)
+  loss = xent + total_z_loss
+  return (loss.astype(logits.dtype), total_z_loss.astype(logits.dtype)), (
+      logits,
+      targets,
+      z_loss,
+  )
+
+
+def _cross_entropy_with_logits_bwd(res, g):
   """Backward-mode of `cross_entropy_with_logits`."""
-  g = g[0]  # Ignore z_loss component as that is only used for logging.  # pyrefly: ignore[bad-assignment]
-  targets, z_loss, exp_shifted, sum_exp, log_z = res
-  # z-loss term adds the (2 * z_loss * log_z) factor.
-  deriv = jnp.expand_dims(1 + 2 * z_loss * log_z, -1) * exp_shifted / sum_exp - targets
-  g_logits = jnp.expand_dims(g, axis=-1) * deriv  # pyrefly: ignore[bad-argument-type]
+  g0 = g[0]
+  logits, targets, z_loss = res
+  logits_f32 = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
+  targets_f32 = targets.astype(logits_f32.dtype)
+  sum_tgt = jnp.sum(targets_f32, axis=-1, keepdims=True)
+  max_tgt = jnp.max(targets_f32, axis=-1, keepdims=True)
+  arg_tgt = jnp.argmax(targets_f32, axis=-1, keepdims=True)
+  iota = jax.lax.broadcasted_iota(
+      arg_tgt.dtype, logits_f32.shape, logits_f32.ndim - 1
+  )
+  is_target_oh = iota == arg_tgt
+  is_hard_oh = (jnp.abs(sum_tgt - 1.0) <= 1e-6) & (
+      jnp.abs(max_tgt - 1.0) <= 1e-6
+  )
 
-  return (
-      jnp.asarray(g_logits, exp_shifted.dtype),  # exp_shifted has the logits' dtype
-      None,  # we don't need gradients on targets
-      None,  # we don't need gradients on z_loss
-  )  # sets z-loss coeff gradient to 0
+  z_t = jnp.take_along_axis(logits_f32, arg_tgt, axis=-1)
+  m_safe, exp_comp, sum_comp, has_comp, w = _hard_one_hot_complement_stats(
+      logits_f32, is_target_oh, z_t
+  )
+  p_comp = _hard_one_hot_complement_probs(
+      logits_f32, is_target_oh, z_t, m_safe, exp_comp, sum_comp, has_comp, w
+  )
+  g_oh = jnp.where(
+      is_target_oh, -jnp.sum(p_comp, axis=-1, keepdims=True), p_comp
+  )
+  p_oh = jnp.where(is_target_oh, jax.nn.sigmoid(-w), p_comp)
+
+  max_all = jax.lax.stop_gradient(jnp.max(logits_f32, axis=-1, keepdims=True))
+  max_all_safe = jnp.where(jnp.isfinite(max_all), max_all, 0.0)
+  exp_all = jnp.exp(logits_f32 - max_all_safe)
+  sum_all = jnp.sum(exp_all, axis=-1, keepdims=True)
+  p_all = exp_all / jnp.where(sum_all > 0.0, sum_all, 1.0)
+  log_z_keep = max_all_safe + jnp.log(jnp.where(sum_all > 0.0, sum_all, 1.0))
+  g_soft = p_all * sum_tgt - targets_f32
+
+  deriv = jnp.where(is_hard_oh, g_oh, g_soft)
+  p_for_z = jnp.where(is_hard_oh, p_oh, p_all)
+  deriv = deriv + (2.0 * z_loss * log_z_keep) * p_for_z
+  g_logits = jnp.expand_dims(g0.astype(logits_f32.dtype), axis=-1) * deriv
+  return (jnp.asarray(g_logits, logits.dtype), None, None)
 
 
-cross_entropy_with_logits.defvjp(_cross_entropy_with_logits_fwd, _cross_entropy_with_logits_bwd)
+cross_entropy_with_logits.defvjp(
+    _cross_entropy_with_logits_fwd, _cross_entropy_with_logits_bwd
+)
+
+
+def _cross_entropy_with_integer_labels_impl(
+    logits: jnp.ndarray,
+    labels: jnp.ndarray,
+    z_loss: float = 0.0,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+  """Evaluates integer-label log-complement cross entropy in fp32."""
+  logits_f32 = logits.astype(jnp.float32)
+  vocab_size = logits_f32.shape[-1]
+  in_bounds = (labels >= 0) & (labels < vocab_size)
+  safe_labels = jnp.where(in_bounds, labels, 0)[..., None]
+  iota = jax.lax.broadcasted_iota(
+      safe_labels.dtype, logits_f32.shape, logits_f32.ndim - 1
+  )
+  is_target = in_bounds[..., None] & (iota == safe_labels)
+  z_t = jnp.where(
+      in_bounds[..., None],
+      jnp.take_along_axis(logits_f32, safe_labels, axis=-1),
+      0.0,
+  )
+  _, _, _, has_comp, w = _hard_one_hot_complement_stats(
+      logits_f32, is_target, z_t
+  )
+  xent = jnp.squeeze(
+      jnp.where(in_bounds[..., None] & has_comp, jax.nn.softplus(w), 0.0),
+      axis=-1,
+  )
+  log_z = jax.scipy.special.logsumexp(logits_f32, axis=-1)
+  total_z_loss = z_loss * jax.lax.square(log_z)
+  return xent + total_z_loss, total_z_loss
+
+
+@jax.custom_vjp
+def cross_entropy_with_integer_labels(
+    logits: jnp.ndarray,
+    labels: jnp.ndarray,
+    z_loss: float = 0.0,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+  """Computes integer-label cross entropy in fp32 without dense one-hot buffers.
+
+  Uses log-complement `softplus(logsumexp_{j != t}(z_j - z_t))` and exact
+  zero-sum complement probabilities so `dL/dz_t = -sum_{j != t} p_j` remains
+  nonzero down to fp32 subnormals (`~1e-45`) and avoids allocating `[..., V]`
+  one-hot label tensors during vocabulary-tiled loss evaluation.
+
+  Args:
+    logits: [..., num_classes] float array.
+    labels: [...] integer target class IDs; out-of-range IDs contribute `0.0`
+      cross-entropy (matching `jax.nn.one_hot`).
+    z_loss: coefficient for auxiliary z-loss term.
+
+  Returns:
+    Pair `(loss, total_z_loss)` of `float32` arrays with shape
+    `logits.shape[:-1]`.
+  """
+  return _cross_entropy_with_integer_labels_impl(logits, labels, z_loss)
+
+
+def _cross_entropy_with_integer_labels_fwd(
+    logits: jnp.ndarray, labels: jnp.ndarray, z_loss: float = 0.0
+):
+  """Forward pass for `cross_entropy_with_integer_labels`."""
+  loss, total_z_loss = _cross_entropy_with_integer_labels_impl(
+      logits, labels, z_loss
+  )
+  return (loss, total_z_loss), (logits, labels, z_loss)
+
+
+def _cross_entropy_with_integer_labels_bwd(res, g):
+  """Backward pass for `cross_entropy_with_integer_labels`."""
+  g0 = g[0].astype(jnp.float32)
+  logits, labels, z_loss = res
+  logits_f32 = logits.astype(jnp.float32)
+  vocab_size = logits_f32.shape[-1]
+  in_bounds = (labels >= 0) & (labels < vocab_size)
+  safe_labels = jnp.where(in_bounds, labels, 0)[..., None]
+  iota = jax.lax.broadcasted_iota(
+      safe_labels.dtype, logits_f32.shape, logits_f32.ndim - 1
+  )
+  is_target = in_bounds[..., None] & (iota == safe_labels)
+  z_t = jnp.where(
+      in_bounds[..., None],
+      jnp.take_along_axis(logits_f32, safe_labels, axis=-1),
+      0.0,
+  )
+  m_safe, exp_comp, sum_comp, has_comp, w = _hard_one_hot_complement_stats(
+      logits_f32, is_target, z_t
+  )
+  p_comp = _hard_one_hot_complement_probs(
+      logits_f32, is_target, z_t, m_safe, exp_comp, sum_comp, has_comp, w
+  )
+  g_xent = jnp.where(
+      in_bounds[..., None],
+      jnp.where(is_target, -jnp.sum(p_comp, axis=-1, keepdims=True), p_comp),
+      0.0,
+  )
+  max_all = jax.lax.stop_gradient(jnp.max(logits_f32, axis=-1, keepdims=True))
+  max_all_safe = jnp.where(jnp.isfinite(max_all), max_all, 0.0)
+  exp_all = jnp.exp(logits_f32 - max_all_safe)
+  sum_all = jnp.sum(exp_all, axis=-1, keepdims=True)
+  log_z_keep = max_all_safe + jnp.log(jnp.where(sum_all > 0.0, sum_all, 1.0))
+  p_all_fallback = exp_all / jnp.where(sum_all > 0.0, sum_all, 1.0)
+  p_for_z = jnp.where(
+      in_bounds[..., None],
+      jnp.where(is_target, jax.nn.sigmoid(-w), p_comp),
+      p_all_fallback,
+  )
+  deriv = g_xent + (2.0 * z_loss * log_z_keep) * p_for_z
+  g_logits = jnp.expand_dims(g0, axis=-1) * deriv
+  return (jnp.asarray(g_logits, logits.dtype), None, None)
+
+
+cross_entropy_with_integer_labels.defvjp(
+    _cross_entropy_with_integer_labels_fwd,
+    _cross_entropy_with_integer_labels_bwd,
+)
 
 
 def print_pytree_shape(print_str, ptree):

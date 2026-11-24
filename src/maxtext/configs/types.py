@@ -360,6 +360,8 @@ ModelName = Literal[
     "ming-3.0-audio-tiny",
     "ming-3.0-audio-tiny-talker",
     "hy4-preview",
+    "muir-1.3b",
+    "muir-h-36b-a3b",
 ]
 
 
@@ -2804,6 +2806,69 @@ class KimiK3(BaseModel):
     return self
 
 
+class Muir(BaseModel):
+  """Configuration specific to Muir linear attention models."""
+
+  muir_num_heads: NonNegativeInt = Field(
+      0,
+      description=(
+          "Number of Muir linear attention heads (0 defaults to"
+          " num_query_heads; set > 0 on hybrid muir_h models)."
+      ),
+  )
+  muir_head_dim: NonNegativeInt = Field(
+      0,
+      description=(
+          "Head dimension D for Muir linear attention (0 defaults to head_dim;"
+          " set > 0 on hybrid muir_h models, e.g., 128 on TPU)."
+      ),
+  )
+  muir_chunk_size: PositiveInt = Field(
+      256,
+      description=(
+          "Chunk size C for the chunkwise Muir recurrence (128 or 256 on Pallas"
+          " TPU)."
+      ),
+  )
+  muir_conv_kernel_size: PositiveInt = Field(
+      4,
+      description=(
+          "Causal depthwise 1D short convolution window size on fused QKV."
+      ),
+  )
+  muir_rank_fb: PositiveInt = Field(
+      64,
+      description=(
+          "Per-gate low-rank bottleneck dimension for retention (f) and erase"
+          " (b) gates."
+      ),
+  )
+  muir_rank_gwq: PositiveInt = Field(
+      128,
+      description=(
+          "Per-gate low-rank bottleneck dimension for output (g), write (w),"
+          " and query-gain (q) gates."
+      ),
+  )
+  muir_backend: Literal[
+      "auto", "pl_chunkwise", "jax_chunkwise", "jax_sequential"
+  ] = Field(
+      "auto",
+      description=(
+          "Muir recurrence backend: 'auto' selects VMEM-fused 'pl_chunkwise' on"
+          " TPU and 'jax_chunkwise' on CPU/GPU."
+      ),
+  )
+  muir_rematerialize_in_kernel: bool = Field(
+      False,
+      description=(
+          "When True under pl_chunkwise, recompute intra-chunk inverse blocks"
+          " and inter-chunk carries in backward instead of saving forward HBM"
+          " residuals."
+      ),
+  )
+
+
 # ----------------------------------------------------------------------------
 # Default Mesh Axes, Data Sharding, and Logical Axis Rules
 # ----------------------------------------------------------------------------
@@ -4333,6 +4398,13 @@ class Muon(BaseModel):
           "Whether to use all-to-all communication during Newton-Schulz" " iterations in the maxtext_muon optimizer."
       ),
   )
+  muon_cautious_weight_decay: bool = Field(
+      False,
+      description=(
+          "Whether to apply norm-rescaled cautious weight decay (with zero"
+          " decay on idle sparse MoE experts) in the maxtext_muon optimizer."
+      ),
+  )
 
 
 class PositionalEmbedding(BaseModel):
@@ -5537,6 +5609,7 @@ def resolve_tokenizer_path(tokenizer_path: str) -> str:
 # Requires the pure-NNX decoder. GEMMA4 is unscanned-only (see nnx_decoders.py).
 FORCED_ROUTING_SUPPORTED_DECODER_BLOCKS = (
     DecoderBlockType.QWEN3_5,
+    DecoderBlockType.MUIR_H,
     DecoderBlockType.MIXTRAL,
     DecoderBlockType.GEMMA4,
 )
@@ -5969,6 +6042,7 @@ class MaxTextConfig(
     Qwen3_8FlashNext,
     Ming,
     KimiK3,
+    Muir,
     # Parallelism and Layout
     HardwareAndMesh,
     LayoutAndSharding,
@@ -6024,12 +6098,13 @@ class MaxTextConfig(
     # Derived
     DerivedValues,
 ):
-  """
-  The main configuration object for MaxText.
+  """The main configuration object for MaxText.
 
-  This class aggregates all configuration options from modular `BaseModel` classes
+  This class aggregates all configuration options from modular `BaseModel`
+  classes
   into a single, validated object. It is populated by the `initialize` function.
-  Every field is explicitly defined to prevent misconfigurations (`extra='forbid'`).
+  Every field is explicitly defined to prevent misconfigurations
+  (`extra='forbid'`).
   """
 
   dpo: DPO = Field(
@@ -8755,6 +8830,8 @@ class MaxTextConfig(
           "gemma4",
           "gemma4_small",
           "hy4",
+          "muir",
+          "muir_h",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(
@@ -8770,6 +8847,7 @@ class MaxTextConfig(
       if self.decoder_block in (
           DecoderBlockType.QWEN3_5,
           DecoderBlockType.QWEN3_NEXT,
+          DecoderBlockType.MUIR_H,
       ):
         decoder_name = self.decoder_block.value
         if self.num_experts > 1 and not self.sparse_matmul:
@@ -8822,6 +8900,26 @@ class MaxTextConfig(
           "decoder_block=kimi_linear (Kimi-K3) does not support context parallelism yet: "
           "KDA layers do not propagate recurrent/conv state across sequence shards or unpermute "
           "load-balanced (DUAL_CHUNK_SWAP) batches."
+      )
+    if self.decoder_block in (
+        DecoderBlockType.MUIR,
+        DecoderBlockType.MUIR_H,
+    ) and any(
+        deg > 1
+        for deg in (
+            context_parallel_size,
+            self.ici_context_parallelism,
+            self.dcn_context_parallelism,
+            self.ici_context_usp_ulysses_parallelism,
+            self.dcn_context_usp_ulysses_parallelism,
+            self.ici_context_autoregressive_parallelism,
+            self.dcn_context_autoregressive_parallelism,
+        )
+    ):
+      raise ValueError(
+          f"decoder_block={self.decoder_block.value} does not support context"
+          " parallelism yet: Muir layers run unsharded along the sequence axis"
+          " within each head."
       )
     if self.attention_type == AttentionType.COMPRESSED.value:
       # `compress_ratios` is per-layer and a ratio of 0 downgrades that layer to local sliding
@@ -9102,7 +9200,11 @@ class MaxTextConfig(
         )
     else:
       self._validate_tokamax_gdn(self, 1)
-      if self.partial_rotary_factor is not None and self.partial_rotary_factor != 1.0:
+      if (
+          self.partial_rotary_factor is not None
+          and self.partial_rotary_factor != 1.0
+          and self.decoder_block != DecoderBlockType.MUIR_H
+      ):
         raise ValueError("`partial_rotary_factor` is only effective when `decoder_block` is set to 'qwen3_next'.")
       if (
           self.gdn_in_proj_kernel_order
@@ -9204,6 +9306,9 @@ class MaxTextConfig(
         DecoderBlockType.QWEN3_MOE,
         DecoderBlockType.QWEN3_CUSTOM_MOE,
         DecoderBlockType.QWEN3_NEXT,
+        DecoderBlockType.QWEN3_5,
+        DecoderBlockType.MUIR,
+        DecoderBlockType.MUIR_H,
         DecoderBlockType.GPT_OSS,
         DecoderBlockType.GEMMA3,
         DecoderBlockType.LLAMA2,

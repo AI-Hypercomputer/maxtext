@@ -435,6 +435,65 @@ class TestGrainArrayRecordDataSource:
 
     data_source.assert_called_once_with(["data.arrayrecord"], reader_options=expected_reader_options)
 
+  def test_multihost_shards_arrayrecord_files_before_opening_datasource(self):
+    all_files = [f"shard-{i:02d}.arrayrecord" for i in range(6)]
+    opened_files = []
+
+    def fake_datasource(files, **_kwargs):
+      opened_files.append(list(files))
+      return [f"{f}_rec" for f in files]
+
+    with (
+        mock.patch.object(
+            grain_data_processing, "find_data_files", return_value=all_files
+        ),
+        mock.patch.object(
+            grain_data_processing.grain,
+            "ArrayRecordDataSource",
+            side_effect=fake_datasource,
+        ),
+    ):
+      ds_h0 = grain_data_processing.get_datasets(
+          "shard-*.arrayrecord",
+          "arrayrecord",
+          shuffle=False,
+          shuffle_seed=42,
+          shuffle_buffer_size=1,
+          num_epoch=1,
+          dataloading_host_index=0,
+          dataloading_host_count=3,
+          grain_worker_count=0,
+          grain_num_threads=1,
+          grain_prefetch_buffer_size=2,
+          grain_data_source_max_workers=1,
+      )
+      ds_h1 = grain_data_processing.get_datasets(
+          "shard-*.arrayrecord",
+          "arrayrecord",
+          shuffle=False,
+          shuffle_seed=42,
+          shuffle_buffer_size=1,
+          num_epoch=1,
+          dataloading_host_index=1,
+          dataloading_host_count=3,
+          grain_worker_count=0,
+          grain_num_threads=1,
+          grain_prefetch_buffer_size=2,
+          grain_data_source_max_workers=1,
+      )
+      assert opened_files == [
+          ["shard-00.arrayrecord", "shard-03.arrayrecord"],
+          ["shard-01.arrayrecord", "shard-04.arrayrecord"],
+      ]
+      assert list(ds_h0) == [
+          "shard-00.arrayrecord_rec",
+          "shard-03.arrayrecord_rec",
+      ]
+      assert list(ds_h1) == [
+          "shard-01.arrayrecord_rec",
+          "shard-04.arrayrecord_rec",
+      ]
+
 
 def _extract_file_instructions(**kwargs):
   return kwargs["file_instructions"]

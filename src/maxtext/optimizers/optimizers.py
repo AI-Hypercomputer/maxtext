@@ -391,9 +391,11 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         raise ValueError("Please specify model to extract muon dimension number.")
 
       use_all_to_all = getattr(config, "muon_use_all_to_all", True)
+      cautious_wd = getattr(config, "muon_cautious_weight_decay", False)
       muon_kwargs = muon_kwargs | {
           "muon_weight_dimension_numbers": muon_weight_dimension_numbers,
           "use_all_to_all": use_all_to_all,
+          "cautious_weight_decay": cautious_wd,
       }
       base_opt = maxtext_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
     else:

@@ -128,6 +128,23 @@ class TokenizerTransformTest(unittest.TestCase):
     for res, exp in zip(result_inputs, expected_inputs):
       assert_array_equal(res, exp)
 
+  def test_tokenize_and_trim_caps_oversized_text(self):
+    """Tests that TokenizeAndTrim caps multi-MB strings before encoding."""
+    seen_lengths = []
+
+    class RecordingTokenizer:
+
+      def encode(self, text: str) -> list[int]:
+        seen_lengths.append(len(text))
+        return [1] * min(len(text), 20)
+
+    trim_op = grain_tokenizer.TokenizeAndTrim(
+        feature_names="text", sequence_length=16, tokenizer=RecordingTokenizer()
+    )
+    out = trim_op.map({"text": "a" * 50000})
+    self.assertEqual(seen_lengths, [4096])
+    self.assertEqual(len(out["text"]), 16)
+
 
 if __name__ == "__main__":
   unittest.main()

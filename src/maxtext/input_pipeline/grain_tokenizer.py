@@ -75,6 +75,10 @@ class TokenizeAndTrim(TokenizerTransformBase, grain.MapTransform):
         self.feature_names, self.sequence_length, strict=True  # pyrefly: ignore[bad-argument-type]
     ):  # pyrefly: ignore[bad-argument-type]
       text = element[feature_name]
+      if isinstance(text, str) and max_length > 0:
+        max_chars = max(max_length * 16, 4096)
+        if len(text) > max_chars:
+          text = text[:max_chars]
       token_ids = self._encode(text)[:max_length]
       element[feature_name] = np.asarray(token_ids, dtype=np.int32)
     return element
