@@ -245,6 +245,7 @@ class ModelConfigTest(absltest.TestCase):
         num_vocab_tiling=4,
         matmul_precision="highest",
         transforms=TransformConfig(scan_layers=False, remat_policy="none"),
+        data={"packing": False},  # GLM-5 does not support packing.
     )
     glm = glm5.to_glm5_config(train_cfg)
     self.assertEqual(
@@ -252,7 +253,10 @@ class ModelConfigTest(absltest.TestCase):
     )
     # The router-bias step size now flows from TrainingConfig; GLM-5 rejects non-zero values until FU-D4 lands.
     with self.assertRaisesRegex(ValueError, "FU-D4"):
-      glm5.to_glm5_config(TrainingConfig(routed_bias_update_rate=0.01))
+      glm5.to_glm5_config(TrainingConfig(routed_bias_update_rate=0.01, data={"packing": False}))
+    # Packing (on by default in `TrainingConfig`) is rejected at conversion, not on the first batch.
+    with self.assertRaisesRegex(ValueError, "packing"):
+      glm5.to_glm5_config(TrainingConfig())
     granite_dc = granite.to_granitemoe_config(train_cfg)
     self.assertEqual(
         (granite_dc.scan_layers, granite_dc.remat_policy, granite_dc.matmul_precision), (False, "none", "highest")
