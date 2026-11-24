@@ -32,6 +32,7 @@ from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 import optax
 
 # pylint: disable=too-many-positional-arguments,abstract-method,too-many-function-args,no-name-in-module,import-outside-toplevel
@@ -2156,6 +2157,8 @@ class Glm5Model(nnx.Module):
       raise TypeError("place_on_devices must be a bool, got" f" {type(place_on_devices).__name__}")
     if rngs is None:
       raise ValueError("rngs must be provided as a non-None nnx.Rngs instance.")
+    if isinstance(config, Glm5ModelConfig):
+      config = config.to_glm5_config()
     self.config = glm5_config.Glm5Config.from_maxtext_config(config)
     self.mesh = mesh
     if sharding is None and mesh is not None:
@@ -2529,6 +2532,8 @@ class Glm5Model(nnx.Module):
       raise TypeError("place_on_devices must be a bool, got" f" {type(place_on_devices).__name__}")
     if rngs is None:
       raise ValueError("rngs must be provided as a non-None nnx.Rngs instance.")
+    if isinstance(config, Glm5ModelConfig):
+      config = config.to_glm5_config()
     if not isinstance(config, glm5_config.Glm5Config) and config.quantization not in (None, ""):
       raise ValueError("Quantization is unsupported for GLM-5.3-Flash:" f" {config.quantization!r}.")
     if quant_mode_str not in (None, "", "train", "serve", "convert"):
@@ -2557,6 +2562,8 @@ def create_glm5_3_flash_model(
     )
   if "remat_policy" in kwargs:
     raise TypeError("remat_policy must be configured via config.remat_policy, not as a" " keyword argument.")
+  if isinstance(config, Glm5ModelConfig):
+    config = config.to_glm5_config()
   if not hasattr(config, "remat_policy"):
     raise AttributeError("config must define 'remat_policy'.")
   remat_policy = "none" if config.remat_policy is None else config.remat_policy
