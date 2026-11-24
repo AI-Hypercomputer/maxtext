@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Transitional `from_pyconfig` bridge translating `MaxTextConfig` / `HyperParameters` to m3 configs."""
+"""Transitional bridge between `MaxTextConfig` / `HyperParameters` and m3 configs (`from_pyconfig`, `to_pyconfig`)."""
 
 import enum
 import re
@@ -23,7 +23,7 @@ from maxtext.m3.configs.training_config import MESH_AXES, TrainingConfig, valida
 from maxtext.m3.models.model_config import PYCONFIG_DERIVED_KEYS, PYCONFIG_NONE_VALUES, ModelConfig
 from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY, normalize_model_name
 from maxtext.utils.globals import HF_IDS
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError
 
 
 class ConfigMigrationError(ValueError):
@@ -352,3 +352,62 @@ def from_pyconfig(
     raise ConfigMigrationError(f"Invalid training config for {model_name!r}: {exc}") from exc
 
   return model_cfg, train_cfg
+
+
+# `TrainingConfig` fields whose `MaxTextConfig` field has another name.
+_PYCONFIG_NAMES: dict[str, str] = {"remat_save_names": "tensors_on_device"}
+
+
+def _training_pyconfig_fields(train_cfg: TrainingConfig) -> dict[str, Any]:
+  """The `MaxTextConfig` fields `train_cfg` sets: the reverse of `_extract_model_kwargs` and `_extract_mesh_dict`."""
+  out: dict[str, Any] = {}
+  for cfg in (train_cfg, *(getattr(train_cfg, name) for name in _SUBCONFIGS)):
+    for field in type(cfg).model_fields:
+      key = _PYCONFIG_NAMES.get(field, field)
+      if key not in _MAXTEXT_FIELDS or field in _SUBCONFIGS:
+        continue
+      val = getattr(cfg, field)
+      if val is None:
+        if key not in _MINUS_ONE_IS_NONE:
+          continue  # Unset: keep the `MaxTextConfig` default.
+        val = -1
+      elif isinstance(val, SecretStr):
+        val = val.get_secret_value()
+      out[key] = _plain_value(val)
+  for prefix in ("ici", "dcn"):
+    for mesh_axis in MESH_AXES:
+      out[f"{prefix}_{mesh_axis}_parallelism"] = getattr(getattr(train_cfg.mesh, prefix), mesh_axis)
+  return out
+
+
+def _uses_qwix(train_cfg: TrainingConfig) -> bool:
+  """`MaxTextConfig.use_qwix_quantization` for `train_cfg`: m3 quantizes with qwix, except the MX recipes (`jax_mx*`)."""
+  name = _plain_value(train_cfg.transforms.quantization)
+  if not name:
+    return False
+  from maxtext.m3.infra import quantization  # pylint: disable=import-outside-toplevel  # Loads jax.
+
+  return quantization.recipe(name).mx_mode is None
+
+
+def to_pyconfig(model_cfg: ModelConfig, train_cfg: TrainingConfig) -> MaxTextConfig:
+  """Translates `(model_cfg, train_cfg)` into a `MaxTextConfig`, the reverse of `from_pyconfig`, without `base.yml`.
+
+  For code that still reads `pyconfig` fields. The model contributes its `to_pyconfig_dict()` (architecture and family
+  constants such as `decoder_block`) and dtypes; `train_cfg` its fields, which use `base.yml` names. Everything else
+  keeps its `MaxTextConfig` default, and `MaxTextConfig` derives the rest (scaled dims, batch sizes, output paths).
+  """
+  if not isinstance(model_cfg, ModelConfig):
+    raise TypeError(f"Expected a `ModelConfig`; got {type(model_cfg).__name__}.")
+  if not isinstance(train_cfg, TrainingConfig):
+    raise TypeError(f"Expected a `TrainingConfig` with a `ModelConfig`; got {type(train_cfg).__name__}.")
+  fields = {
+      **(model_cfg.to_pyconfig_dict() or {}),
+      "model_name": model_cfg.model_name,
+      "use_m3_model": True,
+      "use_qwix_quantization": _uses_qwix(train_cfg),
+      "weight_dtype": _plain_value(model_cfg.param_dtype),
+      "dtype": _plain_value(model_cfg.compute_dtype),
+      **_training_pyconfig_fields(train_cfg),
+  }
+  return MaxTextConfig(**fields)
