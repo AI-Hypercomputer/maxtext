@@ -80,7 +80,10 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # Runtime kernel selection (numerics/performance only; no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   qsa_indexer_mask: Literal["gather", "reshape"] = Field("gather")
-  qsa_attention_kernel: Literal["dense", "flash"] = Field("dense")
+  qsa_attention_kernel: Literal["dense", "flash", "pallas"] = Field("dense")
+  qsa_pallas_bkv: int = Field(0, ge=0)
+  qsa_pallas_bkv_dkv: int = Field(0, ge=0)
+  qsa_indexer_approx_topk: bool = Field(False)
 
   # Per-Layer Embedding (PLE)
   use_ple_layer: bool = True
@@ -222,6 +225,9 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "index_select_budget": "indexer_budget",
       "qsa_indexer_mask": "qsa_indexer_mask",
       "qsa_attention_kernel": "qsa_attention_kernel",
+      "qsa_pallas_bkv": "qsa_pallas_bkv",
+      "qsa_pallas_bkv_dkv": "qsa_pallas_bkv_dkv",
+      "qsa_indexer_approx_topk": "qsa_indexer_approx_topk",
       "use_ple_layer": "use_ple_layer",
       "ple_layer_id": "ple_layer_id",
       "ple_embed_dim": "ple_embed_dim",
