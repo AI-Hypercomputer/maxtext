@@ -267,6 +267,8 @@ class TransformerConfig(BaseModel):
   moe_ep_combine_mode: str = "auto"
   moe_row_scale_placement: str = "tc"
   moe_tc_ragged_3d_gmm: bool = False
+  use_m3_batch_split: bool = False
+  moe_sparsecore_pinning: bool = False
 
 
 # ----------------------------------------------------------------------------
