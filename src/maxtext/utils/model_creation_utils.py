@@ -1192,6 +1192,32 @@ def _create_pathways_zarr2_registry(
         )
 
 
+def _is_conversion_host(multiprocessing_options: ocp.options.MultiprocessingOptions | None) -> bool:
+  """Returns whether this process should run on-the-fly HF->Orbax conversion."""
+  if multiprocessing_options is None or multiprocessing_options.active_processes is None:
+    return jax.process_index() == 0
+  active_processes = multiprocessing_options.active_processes
+  if not active_processes:
+    raise ValueError("active_processes must be non-empty.")
+  primary_host = multiprocessing_options.primary_host
+  if primary_host is not None and primary_host not in active_processes:
+    raise ValueError(f"primary_host={primary_host} must be in active_processes={sorted(active_processes)}.")
+  converter_host = primary_host if primary_host is not None else min(active_processes)
+  return ocp.multihost.is_primary_host(converter_host)
+
+
+def _sync_conversion_processes(multiprocessing_options: ocp.options.MultiprocessingOptions | None) -> None:
+  """Waits for all processes participating in on-the-fly conversion to reach the barrier."""
+  barrier_name = "from_pretrained_convert_checkpoint"
+  if multiprocessing_options is not None and multiprocessing_options.active_processes is not None:
+    ocp.multihost.sync_global_processes(
+        ocp.multihost.unique_barrier_key(barrier_name, prefix=multiprocessing_options.barrier_sync_key_prefix),
+        processes=multiprocessing_options.active_processes,
+    )
+  else:
+    jax.experimental.multihost_utils.sync_global_devices(barrier_name)
+
+
 # pylint: disable=too-many-positional-arguments
 def from_pretrained(
     config,
@@ -1203,12 +1229,18 @@ def from_pretrained(
     tokenizer_pad_id=None,
     *,
     quant_mode_str: str = "train",
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
 ):
   """Creates a NNX model with sharded parameters, possibly loading from a checkpoint.
 
   `quant_mode_str` is forwarded to model construction. Pass `"serve"` when
   loading a pre-quantized checkpoint so AQT layers materialize the on-disk
   scale factors instead of full-precision kernels.
+
+  `multiprocessing_options` configures Orbax checkpoint restoration for
+  `load_parameters_path` and on-the-fly `convert_checkpoint_if_possible`
+  conversion (running conversion on `primary_host` and scoping the barrier to
+  `active_processes`). None keeps all-process defaults.
   """
   original_mesh = mesh
   loads_safetensors_dynamic = config.source_checkpoint_layout == "safetensors_dynamic"
@@ -1222,10 +1254,10 @@ def from_pretrained(
             " huggingface-cli) when not providing a pre-existing checkpoint"
         )
 
-      # Only process 0 performs the conversion; other processes wait at the barrier below.
+      # Only one process performs the conversion; other participating processes wait at the barrier below.
       # Otherwise every host would race to download from HF and concurrently write the same
       # GCS checkpoint, wasting work and risking corruption.
-      if jax.process_index() == 0:
+      if _is_conversion_host(multiprocessing_options):
         max_logging.warning("Checkpoint path is not provided, converting checkpoint to orbax format for MaxText")
 
         # This is an empirically derived value. This simulated devices is needed such that orbax creates multiple
@@ -1262,7 +1294,7 @@ def from_pretrained(
         except subprocess.CalledProcessError as e:
           raise RuntimeError(f"Checkpoint conversion failed with exit code {e.returncode}") from e
 
-      jax.experimental.multihost_utils.sync_global_devices("from_pretrained_convert_checkpoint")
+      _sync_conversion_processes(multiprocessing_options)
     load_parameters_path = epath.Path(config.base_output_directory) / "0" / "items"
     # Create a copied Pydantic model with the updated values
     pydantic_config = getattr(config, "_pydantic_config", config)
@@ -1308,6 +1340,10 @@ def from_pretrained(
       pathways_registry = _create_pathways_zarr2_registry(config)
       if pathways_registry is not None:
         handler_kwargs["type_handler_registry"] = pathways_registry
+      checkpointer_kwargs: dict[str, Any] = {}
+      if multiprocessing_options is not None:
+        handler_kwargs["multiprocessing_options"] = multiprocessing_options
+        checkpointer_kwargs["multiprocessing_options"] = multiprocessing_options
       ckptr = ocp.Checkpointer(
           ocp.PyTreeCheckpointHandler(
               restore_concurrent_gb=config.checkpoint_storage_concurrent_gb,
@@ -1315,7 +1351,8 @@ def from_pretrained(
               use_ocdbt=config.checkpoint_storage_use_ocdbt,
               use_zarr3=config.checkpoint_storage_use_zarr3,
               **handler_kwargs,
-          )
+          ),
+          **checkpointer_kwargs,
       )
 
       # This is a memory optimization. We don't want to restore the entire checkpoint - only the params.
