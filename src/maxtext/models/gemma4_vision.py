@@ -17,6 +17,7 @@
 
 from typing import cast
 import functools
+import math
 import operator
 import jax
 import jax.numpy as jnp
@@ -45,6 +46,17 @@ class _ClipBounds(nnx.Module):
     self.input_max = _mk_clip_bound()
     self.output_min = _mk_clip_bound()
     self.output_max = _mk_clip_bound()
+
+  def validate_loaded_weights(self):
+    """Raises if the checkpoint left a bound unset or a range empty."""
+    bounds = {name: getattr(self, name).value.item() for name in ("input_min", "input_max", "output_min", "output_max")}
+
+    not_finite = [name for name, value in bounds.items() if not math.isfinite(value)]
+    if not_finite:
+      raise ValueError(f"clip bounds {not_finite} are not finite")
+
+    if bounds["input_min"] > bounds["input_max"] or bounds["output_min"] > bounds["output_max"]:
+      raise ValueError(f"clip range is empty: {bounds}")
 
 
 def _clip_in(x, cb):

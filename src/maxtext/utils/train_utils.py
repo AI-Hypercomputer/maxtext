@@ -551,7 +551,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       snapshotter = None
     else:
       snapshotter = elastic_retry_cache.snapshotter
-    state, _, state_mesh_shardings, data_iterator, _ = maxtext_utils.setup_training_state(
+    state, _, state_mesh_shardings, data_iterator, was_restored = maxtext_utils.setup_training_state(
         data_iterator,
         config,
         mesh,
@@ -644,6 +644,8 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
   else:
     train_state = nnx.merge(state_graphdef, state)  # pyrefly: ignore[unbound-name]
     model = train_state.model
+    if was_restored:  # pyrefly: ignore[unbound-name]
+      model_creation_utils.validate_loaded_weights(model)
 
   return (
       init_rng,
