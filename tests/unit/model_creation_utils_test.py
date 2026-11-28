@@ -932,6 +932,22 @@ class TestCreateNnxModel(unittest.TestCase):
       np.testing.assert_array_equal(leaf, np.full(leaf.shape, 0.5, leaf.dtype))
 
   @patch("maxtext.utils.model_creation_utils.checkpointing.load_state_if_possible")
+  def test_validates_weights_after_a_load(self, mock_load):
+    mock_load.side_effect = lambda *args, **kwargs: (None, jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), args[5]))
+    cfg = _make_config(load_parameters_path="/fake/hf_repo", source_checkpoint_layout="safetensors_dynamic")
+
+    with patch.object(model_creation_utils, "validate_loaded_weights") as mock_validate:
+      model = model_creation_utils.from_pretrained(cfg, self.mesh)
+
+    mock_validate.assert_called_once_with(model)
+
+  def test_does_not_validate_weights_without_a_load(self):
+    with patch.object(model_creation_utils, "validate_loaded_weights") as mock_validate:
+      model_creation_utils.from_pretrained(self.config, self.mesh)
+
+    mock_validate.assert_not_called()
+
+  @patch("maxtext.utils.model_creation_utils.checkpointing.load_state_if_possible")
   def test_load_safetensors_dynamic_frees_initial_weights(self, mock_load):
     """The model's initial weights are deleted before the loader places its copy."""
     model = model_creation_utils.from_pretrained(_make_config(), self.mesh)
@@ -1366,6 +1382,33 @@ class TestCreateNnxModel(unittest.TestCase):
 
     model = model_creation_utils.from_pretrained(cfg, self.mesh)
     self.assertIsInstance(model, models.Transformer)
+
+
+class _SelfChecking(nnx.Module):
+
+  def __init__(self, ok):
+    self.ok = ok
+
+  def validate_loaded_weights(self):
+    if not self.ok:
+      raise ValueError("bad weights")
+
+
+class _Parent(nnx.Module):
+
+  def __init__(self, ok):
+    self.plain = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    self.checked = _SelfChecking(ok)
+
+
+class TestValidateLoadedWeights(unittest.TestCase):
+
+  def test_passes_when_every_submodule_passes(self):
+    model_creation_utils.validate_loaded_weights(_Parent(ok=True))
+
+  def test_error_names_the_submodule(self):
+    with self.assertRaisesRegex(ValueError, "checked: bad weights"):
+      model_creation_utils.validate_loaded_weights(_Parent(ok=False))
 
 
 class TestSetupDecodeStateFromNnx(unittest.TestCase):
