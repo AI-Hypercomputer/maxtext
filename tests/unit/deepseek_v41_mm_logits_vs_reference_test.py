@@ -415,7 +415,7 @@ class DeepSeek41MultimodalLogitsVsReferenceTest(unittest.TestCase):
                   model64 = model_creation_utils.from_pretrained(cfg64, mesh=mesh, model_mode=MODEL_MODE_TRAIN)
                 vgdef, vpstate, vpure, vostate = mm_testing.extract_pure_params(model64.vision_encoder)
                 with mesh:
-                  cand_spans64, _ = mm_testing.apply_with_pure_params(vgdef, vpstate, vpure, vostate)(
+                  cand_spans64, _, _ = mm_testing.apply_with_pure_params(vgdef, vpstate, vpure, vostate)(
                       mm_testing.torch_to_jax(batch_full.patches_bnpd, jnp.float64), deterministic=True
                   )
               tol_1e12 = layer_parity.Tolerance(atol=1e-12, rtol=1e-12, frob_rel=1e-12)

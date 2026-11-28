@@ -29,7 +29,7 @@ E2B and E4B are the **edge-device** ("E") variants — both **dense** (no MoE) �
 - **Per-Layer Embedding (PLE).** Each decoder layer consumes a per-layer slice of an extra embedding tensor injected by `Gemma4SmallPLE`. Controlled by `hidden_size_per_layer_input` and `vocab_size_per_layer_input`.
 - **KV sharing.** The last `num_kv_shared_layers` layers reuse the K / V projections from the most recent non-shared layer of the same attention type (sliding↔sliding, full↔full). E2B additionally widens the MLP on shared layers (`use_double_wide_mlp: true`).
 
-Both features are tied to per-layer state that is not expressible inside `nn.scan`, so E2B / E4B require `scan_layers=false`. Multimodal is currently gated off for these variants; the model validator raises a clear error if you try to enable `use_multimodal=true`.
+Both features are tied to per-layer state that is not expressible inside `nn.scan`, so E2B / E4B require `scan_layers=false`. Image inputs are enabled with `use_multimodal=true`, as for the larger variants.
 
 ## Pre-training
 You can train from scratch to generate a new checkpoint. One example command to run pretraining Gemma4-26B model is as follows:
@@ -64,7 +64,7 @@ This will convert the checkpoints and save them to a Google Cloud Storage (GCS) 
 
 ### E2B / E4B conversion (text-only)
 
-For the small variants, drop `use_multimodal=true` — multimodal is not supported. Conversion scripts live at `tests/end_to_end/tpu/gemma4/e2b/convert_gemma4.sh` (instruction-tuned) and `tests/end_to_end/tpu/gemma4/e2b/convert_gemma4_base.sh` (pre-trained base), and the same pair under `tests/end_to_end/tpu/gemma4/e4b/`. They follow the same shape as the larger Gemma 4 scripts. Example:
+The scripts below convert the small variants without the vision tower (`use_multimodal=false`); `tests/end_to_end/tpu/gemma4/e2b/test_gemma4_multimodal.sh` converts E2B with it and checks the logits for an image. Conversion scripts live at `tests/end_to_end/tpu/gemma4/e2b/convert_gemma4.sh` (instruction-tuned) and `tests/end_to_end/tpu/gemma4/e2b/convert_gemma4_base.sh` (pre-trained base), and the same pair under `tests/end_to_end/tpu/gemma4/e4b/`. They follow the same shape as the larger Gemma 4 scripts. Example:
 
 ```sh
 python3 -m maxtext.checkpoint_conversion.to_maxtext src/maxtext/configs/base.yml \

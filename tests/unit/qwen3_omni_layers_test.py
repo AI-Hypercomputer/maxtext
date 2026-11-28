@@ -851,11 +851,11 @@ class TestQwen3OmniMoeVisionEncoderEndToEnd(BaseVisionTestCaseWithMesh):
     vision_encoder = VisionEncoder(config=config, mesh=self.mesh, rngs=nnx.Rngs(42))
 
     # Run individual unpadded
-    raw_output_1, _ = vision_encoder(raw_video_1)
-    raw_output_2, _ = vision_encoder(raw_video_2)
+    raw_output_1, _, _ = vision_encoder(raw_video_1)
+    raw_output_2, _, _ = vision_encoder(raw_video_2)
 
     # Run batched padded
-    batched_padded_output, _ = vision_encoder(
+    batched_padded_output, _, _ = vision_encoder(
         batched_padded_video,
         input_masks=batched_video_mask,
         video_grid_thw=batched_grid_thw,

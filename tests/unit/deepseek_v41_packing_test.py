@@ -392,7 +392,7 @@ def _build_model_bundle(*, scan_layers: bool, seed: int) -> _ModelBundle:
     mod = mm_testing.apply_with_pure_params(graphdef, param_state, params, rest_state)
     multimodal_input = None
     if images is not None:
-      image_embeddings, _ = mod.vision_encoder(input_images=images, deterministic=True)
+      image_embeddings, _, _ = mod.vision_encoder(input_images=images, deterministic=True)
       bidir_mask = mm_processor.get_bidirectional_mask_vision(cfg, tokens, is_video=False)
       multimodal_input = MultimodalInput(
           image_embeddings=image_embeddings,

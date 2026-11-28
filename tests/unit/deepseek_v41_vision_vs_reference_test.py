@@ -1155,7 +1155,7 @@ class DeepSeek41SpanAssemblyParityTest(unittest.TestCase):
             ostate: Any = w_ostate,
         ) -> jax.Array:
           mod = mm_testing.apply_with_pure_params(gdef, pstate, params, ostate)
-          spans, deep_feats = mod(x, deterministic=True)
+          spans, deep_feats, _ = mod(x, deterministic=True)
           assert deep_feats is None
           return spans
 
@@ -1219,7 +1219,7 @@ class DeepSeek41SpanAssemblyParityTest(unittest.TestCase):
       @jax.jit
       def jit_fwd(params: dict[str, Any], x: jax.Array) -> jax.Array:
         mod = mm_testing.apply_with_pure_params(t_gdef, t_pstate, params, t_ostate)
-        spans, _ = mod(x, deterministic=True)
+        spans, _, _ = mod(x, deterministic=True)
         return spans
 
       replicated_input_sharding = jax.sharding.NamedSharding(tp_ep_mesh, jax.sharding.PartitionSpec())
@@ -1454,7 +1454,7 @@ class DeepSeek41DynamicVisionParityTest(unittest.TestCase):
         ) -> tuple[jax.Array, jax.Array, dict[str, Any], jax.Array]:
           def _loss(p: dict[str, Any], inp: jax.Array) -> tuple[jax.Array, jax.Array]:
             mod = mm_testing.apply_with_pure_params(gdef, pstate, p, ostate)
-            spans_out, deep = mod(inp, input_masks=masks_arg, deterministic=True, image_grids=grids_arg)
+            spans_out, deep, _ = mod(inp, input_masks=masks_arg, deterministic=True, image_grids=grids_arg)
             assert deep is None
             masked_cot = cot * smask[..., None].astype(spans_out.dtype)
             return jnp.sum(spans_out * masked_cot), spans_out
@@ -1563,7 +1563,7 @@ class DeepSeek41DynamicVisionParityTest(unittest.TestCase):
         ) -> tuple[jax.Array, jax.Array, dict[str, Any], jax.Array]:
           def _loss(p: dict[str, Any], inp: jax.Array) -> tuple[jax.Array, jax.Array]:
             mod = mm_testing.apply_with_pure_params(w64_gdef, w64_pstate, p, w64_ostate)
-            spans_out, _ = mod(inp, input_masks=masks64_j, deterministic=True, image_grids=grids64_j)
+            spans_out, _, _ = mod(inp, input_masks=masks64_j, deterministic=True, image_grids=grids64_j)
             return jnp.sum(spans_out * (cot64_j * smask64_j[..., None].astype(spans_out.dtype))), spans_out
 
           (loss_v, spans_v), (p_grads, x_grad) = jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)(params, x_in)

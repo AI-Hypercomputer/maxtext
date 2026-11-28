@@ -44,8 +44,9 @@ global_rope_proportion: 0.25
 local_rope_proportion: 1.0
 final_logits_soft_cap: 30.0
 
-# Vision encoder flags — multimodal not yet supported for E2B / E4B.
+# Vision encoder flags.
 vision_encoder_block: "gemma4"
+use_clipped_linears_for_vit: true  # The checkpoint stores clip bounds for the vision projections.
 rope_theta_for_vit: 100
 image_size_for_vit: [672, 960]
 num_channels_for_vit: 3
@@ -58,3 +59,8 @@ num_attention_heads_for_vit: 12
 image_placeholder: "<|image|>"
 vision_output_length: 280
 num_position_embeddings_for_vit: 10240
+# Image handling in the decoder: causal image tokens, pad token in the per-layer embedding on image rows.
+use_bidirectional_image_attn: False
+ple_pad_substitute_image_rows: True
+ple_pad_mode: "identity"
+ple_pad_token_id: 0
