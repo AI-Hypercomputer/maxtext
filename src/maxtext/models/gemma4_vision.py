@@ -16,15 +16,51 @@
 """Vision transformer implementation for Gemma4."""
 
 from typing import cast
+import functools
+import operator
 import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import Mesh
 
-from maxtext.common.common_types import Config, AttentionType
+from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_TRAIN, UntrainableParam
 from maxtext.layers import attentions
 from maxtext.layers import linears
 from maxtext.layers import normalizations
+
+
+POSITIONS_PAD_VALUE = -1
+
+
+def _mk_clip_bound(init_val=jnp.nan):
+  """Scalar clip bound; NaN until a checkpoint is loaded."""
+  return UntrainableParam(jnp.asarray(init_val, dtype=jnp.float32))
+
+
+class _ClipBounds(nnx.Module):
+  """Input and output clamp range of one vision projection, stored in the E2B/E4B checkpoint."""
+
+  def __init__(self):
+    self.input_min = _mk_clip_bound()
+    self.input_max = _mk_clip_bound()
+    self.output_min = _mk_clip_bound()
+    self.output_max = _mk_clip_bound()
+
+
+def _clip_in(x, cb):
+  """Clamps a projection input; no-op if `cb` is None."""
+  if cb is None:
+    return x
+
+  return jnp.clip(x, cb.input_min.value.astype(x.dtype), cb.input_max.value.astype(x.dtype))
+
+
+def _clip_out(y, cb):
+  """Clamps a projection output; no-op if `cb` is None."""
+  if cb is None:
+    return y
+
+  return jnp.clip(y, cb.output_min.value.astype(y.dtype), cb.output_max.value.astype(y.dtype))
 
 
 def factorized_posemb(posemb: jax.Array, positions_xy: jax.Array, precision) -> jax.Array:
@@ -318,8 +354,6 @@ class VisionExit(nnx.Module):
     """Downsamples the vision features if required by the output length."""
     cur_length = x.shape[1]
 
-    POSITIONS_PAD_VALUE = -1
-
     if cur_length == length:
       if positions_xy is None:
         mask = jnp.ones(x.shape[:-1], dtype=jnp.bool_)
@@ -408,12 +442,114 @@ class Gemma4VisionRotaryEmbedding(nnx.Module):
 class Gemma4Attention(attentions.Attention):
   """Gemma 4 specific Attention module."""
 
+  _use_clipped_linears = False
+
   def init_rotary_embedding(self) -> Gemma4VisionRotaryEmbedding:
     """Initializes the rotary position embedding module for Gemma 4 vision."""
     return Gemma4VisionRotaryEmbedding(
         base_frequency=self.config.rope_theta_for_vit if hasattr(self.config, "rope_theta_for_vit") else 100,
         rotary_fraction=None,  # Or assume it from config if available
     )
+
+  def enable_vision_clip_bounds(self):
+    """Makes the q, k, v and o projections clamp their input and output."""
+    if self.config.fused_qkv:
+      raise ValueError("Gemma 4 vision clip bounds require fused_qkv=False: q, k and v have separate bounds.")
+
+    self._use_clipped_linears = True
+    self.q_clip = _ClipBounds()
+    self.k_clip = _ClipBounds()
+    self.v_clip = _ClipBounds()
+    self.o_clip = _ClipBounds()
+
+  def query_projection(self, inputs_q, out_sharding=None, model_mode=MODEL_MODE_TRAIN):
+    if not self._use_clipped_linears:
+      return super().query_projection(inputs_q, out_sharding=out_sharding, model_mode=model_mode)
+
+    x = _clip_in(inputs_q, self.q_clip)
+    y = super().query_projection(x, out_sharding=out_sharding, model_mode=model_mode)
+    return _clip_out(y, self.q_clip)
+
+  def kv_projection(self, inputs_kv, proj_name, out_sharding=None):
+    if not self._use_clipped_linears:
+      return super().kv_projection(inputs_kv, proj_name=proj_name, out_sharding=out_sharding)
+
+    if proj_name == "key":
+      cb, module = self.k_clip, self.key
+    elif proj_name == "value":
+      cb, module = self.v_clip, self.value
+    else:
+      raise ValueError(f"proj_name must be 'key' or 'value', but got {proj_name}")
+
+    x = _clip_in(inputs_kv, cb)
+    y = module(x, out_sharding=out_sharding)
+    return _clip_out(y, cb)
+
+  def out_projection(self, out, out_sharding=None, *, model_mode=None):
+    if not self._use_clipped_linears:
+      return super().out_projection(out, out_sharding=out_sharding, model_mode=model_mode)
+
+    x = _clip_in(out, self.o_clip)
+    y = super().out_projection(x, out_sharding=out_sharding, model_mode=model_mode)
+    return _clip_out(y, self.o_clip)
+
+
+class Gemma4ClippedMlpBlock(linears.MlpBlock):
+  """MlpBlock that clamps the input and output of the gate (wi_0), up (wi_1) and down (wo) projections."""
+
+  def __init__(self, *args, use_clipped_linears=False, **kwargs):
+    super().__init__(*args, **kwargs)
+
+    self._use_clipped_linears = use_clipped_linears
+    if self._use_clipped_linears:
+      self.gate_clip = _ClipBounds()
+      self.up_clip = _ClipBounds()
+      self.down_clip = _ClipBounds()
+
+  def __call__(self, inputs, decode=False, deterministic=False, intermediate_sharding=None, out_sharding=None):
+    if not self._use_clipped_linears:
+      return super().__call__(
+          inputs,
+          decode=decode,
+          deterministic=deterministic,
+          intermediate_sharding=intermediate_sharding,
+          out_sharding=out_sharding,
+      )
+
+    cfg = self.config
+    if cfg.fused_mlp:
+      raise ValueError("Gemma 4 vision clip bounds require fused_mlp=False: gate and up have separate bounds.")
+
+    if self.mlp_layer_norm is not None:
+      inputs = self.mlp_layer_norm(inputs)
+
+    # The unfused MlpBlock path with a clamp around every projection.
+    clips = [self.gate_clip, self.up_clip]
+    activations = []
+    for idx, act_fn in enumerate(self.activations):
+      dense_name = "wi" if len(self.activations) == 1 else f"wi_{idx}"
+      module = getattr(self, dense_name)
+
+      x = _clip_in(inputs, clips[idx])
+      x = module(x, out_sharding=intermediate_sharding)
+      x = _clip_out(x, clips[idx])
+
+      x = linears.checkpoint_name(x, "mlp" + dense_name)
+      if cfg.activations_in_float32:
+        x = x.astype(jnp.float32)
+      x = linears._convert_to_activation_function(act_fn)(x)
+      activations.append(x)
+
+    x = functools.reduce(operator.mul, activations).astype(self.dtype)
+    x = self.dropout(x, deterministic=deterministic)
+    x = self._maybe_shard_with_logical(x, self.intermediate_logical)
+
+    x = _clip_in(x, self.down_clip)
+    output = self.wo(x, out_sharding=out_sharding)
+    output = _clip_out(output, self.down_clip)
+
+    output = linears.checkpoint_name(output, "mlpwo")
+    return output
 
 
 class Gemma4EncoderBlock(nnx.Module):
@@ -484,7 +620,8 @@ class Gemma4EncoderBlock(nnx.Module):
         is_vision=True,
         rngs=self.rngs,
     )
-
+    if config.use_clipped_linears_for_vit:
+      self.attention.enable_vision_clip_bounds()
     self.pre_ffw_norm = normalizations.RMSNorm(
         num_features=config.hidden_size_for_vit,
         dtype=config.dtype_mm,
@@ -503,7 +640,9 @@ class Gemma4EncoderBlock(nnx.Module):
         rngs=self.rngs,
     )
 
-    self.mlp = linears.MlpBlock(
+    mlp_cls = Gemma4ClippedMlpBlock if config.use_clipped_linears_for_vit else linears.MlpBlock
+    mlp_kwargs = {"use_clipped_linears": True} if config.use_clipped_linears_for_vit else {}
+    self.mlp = mlp_cls(
         config=config,
         mesh=mesh,
         in_features=config.hidden_size_for_vit,
@@ -513,13 +652,26 @@ class Gemma4EncoderBlock(nnx.Module):
         weight_dtype=config.weight_dtype,
         intermediate_dropout_rate=config.dropout_rate,
         rngs=self.rngs,
+        **mlp_kwargs,
     )
 
-  def __call__(self, x: jax.Array, positions: jax.Array | None = None, deterministic: bool = False) -> jax.Array:
-    """Applies the encoder block (MHSA + MLP) to the inputs."""
+  def __call__(
+      self,
+      x: jax.Array,
+      positions: jax.Array | None = None,
+      deterministic: bool = False,
+      decoder_segment_ids: jax.Array | None = None,
+  ) -> jax.Array:
+    """Applies the encoder block (MHSA + MLP); patches of different segments do not attend to each other."""
     x_normed = self.pre_attention_norm(x)
     # Pass positions to attention for RoPE
-    x_attn, _ = self.attention(x_normed, x_normed, inputs_positions=positions, deterministic=deterministic)
+    x_attn, _ = self.attention(
+        x_normed,
+        x_normed,
+        inputs_positions=positions,
+        decoder_segment_ids=decoder_segment_ids,
+        deterministic=deterministic,
+    )
     x_attn = self.post_attention_norm(x_attn)
     x_after_attn = x_attn + x
 
@@ -563,32 +715,78 @@ class Gemma4VisionEncoderLayer(nnx.Module):
         rngs=self.rngs,
         precision=config.matmul_precision,
     )
-    self.std_bias = nnx.Param(
+    self.std_bias = UntrainableParam(
         nnx.initializers.zeros(self.rngs.params(), (config.hidden_size_for_vit,), config.weight_dtype), sharding=(None,)
     )
-    self.std_scale = nnx.Param(
+    self.std_scale = UntrainableParam(
         nnx.initializers.ones(self.rngs.params(), (config.hidden_size_for_vit,), config.weight_dtype), sharding=(None,)
     )
 
-  def __call__(self, inputs: jax.Array, deterministic: bool = False) -> jax.Array:
-    """Applies the vision encoder layer."""
-    if inputs.ndim == 4:
-      inputs = jnp.expand_dims(inputs, 1)
-    b, n, h, w, c = inputs.shape
-    inputs_flat = jnp.reshape(inputs, (b * n, h, w, c))
+  def __call__(
+      self,
+      inputs: jax.Array,
+      deterministic: bool = False,
+      image_position_ids: jax.Array | None = None,
+  ):
+    """Applies the vision encoder layer.
 
-    x, positions_xy = self.vision_entry(inputs_flat)
+    Args:
+      inputs: Images [B, N, H, W, C] or [B, H, W, C]. With `image_position_ids`: patches [B, N, L, F] or [B, L, F].
+      deterministic: Disables dropout.
+      image_position_ids: (x, y) of every patch, [B, N, L, 2] or [B, L, 2]; (-1, -1) marks a padded patch.
+
+    Returns:
+      Embeddings [B, N, K, D]. With `image_position_ids`: also the mask of valid image tokens, [B * N, K].
+    """
+    decoder_segment_ids = None
+    if image_position_ids is None:
+      if inputs.ndim not in (4, 5):
+        raise ValueError(
+            f"Expected images of shape [B, H, W, C] or [B, N, H, W, C], got {inputs.shape}; "
+            "patches need image_position_ids."
+        )
+
+      if inputs.ndim == 4:
+        inputs = jnp.expand_dims(inputs, 1)
+      b, n, h, w, c = inputs.shape
+      inputs_flat = jnp.reshape(inputs, (b * n, h, w, c))
+
+      x, positions_xy = self.vision_entry(inputs_flat)
+    else:
+      if inputs.ndim == 4:
+        b, n, l, f = inputs.shape
+        patches = jnp.reshape(inputs, (b * n, l, f))
+        pos = jnp.reshape(image_position_ids, (b * n, l, 2))
+      else:
+        assert inputs.ndim == 3, f"Expected patches of shape [B, L, F], got {inputs.shape}"
+        b, l, f = inputs.shape
+        n = 1
+        patches = inputs
+        pos = image_position_ids
+        if pos.ndim == 2:
+          pos = jnp.broadcast_to(pos, (b, l, 2))
+
+      pos = pos.astype(jnp.int32)
+      is_pad = (pos == POSITIONS_PAD_VALUE).all(axis=-1)
+
+      # Zero padded patches before and after the projection, so NaN in them reaches neither valid patches nor gradients.
+      patches = jnp.where(is_pad[..., None], jnp.zeros_like(patches), patches)
+      x, positions_xy = self.vision_entry(patches, positions_xy=pos)
+      x = jnp.where(is_pad[..., None], jnp.zeros_like(x), x)
+
+      # Valid and padded patches are different segments, so they do not attend to each other.
+      decoder_segment_ids = jnp.where(is_pad, 2, 1).astype(jnp.int32)
 
     for i in range(self.config.num_hidden_layers_for_vit):
       layer = getattr(self, f"layer_{i}")
-      x = layer(x, positions=positions_xy, deterministic=deterministic)
+      x = layer(x, positions=positions_xy, deterministic=deterministic, decoder_segment_ids=decoder_segment_ids)
 
     vision_exit_results = self.vision_exit(x, positions_xy=positions_xy)
 
     # Return embeddings from VisionExit tuple
     # vision_exit_results is a tuple of (embeddings, mask) tuples, one for each output length.
     # We take the first result.
-    (embeddings, _) = vision_exit_results[0]
+    (embeddings, image_masks) = vision_exit_results[0]
 
     embeddings = (embeddings - self.std_bias.value.astype(embeddings.dtype)) * self.std_scale.value.astype(
         embeddings.dtype
@@ -597,7 +795,11 @@ class Gemma4VisionEncoderLayer(nnx.Module):
     # Unflatten batch and num_images
     final_x = jnp.reshape(embeddings, (b, n, embeddings.shape[1], embeddings.shape[2]))
 
-    return final_x
+    if image_position_ids is None:
+      return final_x
+
+    # merge_mm_embeddings sorts by -mask, which needs integers.
+    return final_x, image_masks.astype(jnp.int32)
 
 
 class Gemma4VisionProjector(nnx.Module):
