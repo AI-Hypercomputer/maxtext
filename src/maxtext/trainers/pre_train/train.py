@@ -102,6 +102,7 @@ class EncoderKwargs(TypedDict, total=False):
   encoder_images: Any
   encoder_image_masks: Any
   encoder_image_grids: Any
+  encoder_image_position_ids: Any
   encoder_videos: Any
   encoder_video_masks: Any
   encoder_video_grid_thw: Any
@@ -230,6 +231,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     }
     if config.use_multimodal and data.get("image_grids") is not None:
       encoder_kwargs["encoder_image_grids"] = data["image_grids"]
+    # Only Gemma 4 takes image positions, so they are passed only when the batch has them.
+    if config.use_multimodal and "image_position_ids" in data:
+      encoder_kwargs["encoder_image_position_ids"] = data["image_position_ids"]
   # Audio SFT batches carry static-shape mel features under "audios" (see `grain_data_processing`).
   if "audios" in data and config.use_audio:
     encoder_kwargs["encoder_audios"] = data["audios"]

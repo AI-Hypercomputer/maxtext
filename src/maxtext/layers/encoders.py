@@ -118,10 +118,12 @@ class VisionEncoder(nnx.Module):
       video_grid_thw=None,
       deterministic=False,
       image_grids=None,
+      image_position_ids=None,
   ):
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
     is_ds41_dynamic = self.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41 and image_grids is not None
+    vision_image_masks = None
     if self.vision_encoder_block.value.startswith("qwen3") and input_masks is not None:
       encoder_output = encoder(
           input_images, video_mask=input_masks, video_grid_thw=video_grid_thw, deterministic=deterministic
@@ -129,6 +131,11 @@ class VisionEncoder(nnx.Module):
     elif is_ds41_dynamic:
       encoder_output = encoder(
           input_images, deterministic=deterministic, image_grids=image_grids, image_masks=input_masks
+      )
+    elif self.vision_encoder_block == VisionEncoderBlockType.GEMMA4 and image_position_ids is not None:
+      # Patches with their positions: the encoder also returns the mask of valid image tokens.
+      encoder_output, vision_image_masks = encoder(
+          input_images, deterministic=deterministic, image_position_ids=image_position_ids
       )
     else:
       encoder_output = encoder(input_images, deterministic=deterministic)
@@ -151,7 +158,7 @@ class VisionEncoder(nnx.Module):
     else:
       embeddings = projector(embeddings)
 
-    return embeddings, deep_feats
+    return embeddings, deep_feats, vision_image_masks
 
 
 class MultimodalMLPProjector(nnx.Module):

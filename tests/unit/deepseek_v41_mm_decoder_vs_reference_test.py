@@ -1138,7 +1138,7 @@ class DeepSeek41MultimodalDecoderStackTest(unittest.TestCase):
 
         if not scan_layers and remat_policy == "none":
           mt_unscanned_ref = mt_mod
-          spans_j, _ = mt_mod.vision_encoder(patches_j, deterministic=True)
+          spans_j, _, _ = mt_mod.vision_encoder(patches_j, deterministic=True)
           mm_in = MultimodalInput(image_embeddings=spans_j, bidirectional_mask=img_mask_j)
           y_emb = mt_mod.decoder._apply_embedding(  # pylint: disable=protected-access
               mt_mod.token_embedder,
@@ -1782,7 +1782,7 @@ class DeepSeek41DynamicGridDecoderParityTest(unittest.TestCase):
           def _loss(p: dict[str, Any], xp: jax.Array) -> tuple[jax.Array, jax.Array]:
             vis_inst = mm_testing.apply_with_pure_params(v64_gdef, v64_pstate, p["vis"], v64_ostate)
             emb_inst = mm_testing.apply_with_pure_params(e64_gdef, e64_pstate, p["emb"], e64_ostate)
-            spans, _ = vis_inst(xp, input_masks=masks4_j, deterministic=True, image_grids=grids4_j)
+            spans, _, _ = vis_inst(xp, input_masks=masks4_j, deterministic=True, image_grids=grids4_j)
             mm_in = MultimodalInput(
                 image_embeddings=spans,
                 image_masks=masks4_j,

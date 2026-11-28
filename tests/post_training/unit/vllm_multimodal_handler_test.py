@@ -246,7 +246,7 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
         del deterministic
         # input_images shape: (1, 3, 1, 4, 4) -> 48 values -> (1, 4, 4) embeddings
         base = input_images.reshape(1, 4, 12)[:, :, :4]
-        return base, [base + 10.0, base + 20.0]
+        return base, [base + 10.0, base + 20.0], None
 
     handler = multimodal.Qwen3VLMultimodalHandler()
     model = types.SimpleNamespace(vision_encoder=_StubVisionEncoder())
@@ -289,7 +289,7 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
 
       def __call__(self, input_images, deterministic=True):
         del deterministic
-        return input_images.reshape(1, 4, 12)[:, :, :4], None
+        return input_images.reshape(1, 4, 12)[:, :, :4], None, None
 
     handler = multimodal.Qwen3VLMultimodalHandler()
     model = types.SimpleNamespace(vision_encoder=_StubVisionEncoder())
@@ -478,9 +478,9 @@ class _TracingVisionEncoder(nnx.Module):
     token_means = input_images.reshape(batch_size, num_tokens, -1).astype(jnp.float32).mean(axis=-1, keepdims=True)
     image_embeddings = token_means * self.scale[...]
     if self.return_none_deepstack:
-      return image_embeddings, None
+      return image_embeddings, None, None
     deepstack_features = [image_embeddings * float(layer + 2) for layer in range(self.num_deepstack_layers)]
-    return image_embeddings, deepstack_features
+    return image_embeddings, deepstack_features, None
 
 
 def _tiny_vit_config(dtype=jnp.float32):
@@ -617,7 +617,7 @@ class EmbedMultimodalJitTest(unittest.TestCase):
       for i in range(2):
         img = jnp.asarray(pixel_batch[i * 16 : (i + 1) * 16].reshape((1, 3, 2, 64, 64)), dtype=config.dtype)
         with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
-          emb, deep = vision_encoder(input_images=img, deterministic=True)
+          emb, deep, _ = vision_encoder(input_images=img, deterministic=True)
         refs.append(jnp.concatenate([emb, *deep], axis=-1).squeeze(0))
       return refs
 
@@ -668,7 +668,7 @@ class EmbedMultimodalJitTest(unittest.TestCase):
           _TraceCounter(), emb_dim=8, num_deepstack_layers=0, return_none_deepstack=return_none
       )
       model = _VisionModelContainer(encoder)
-      expected, _ = encoder(jnp.asarray(pixels.reshape((1, 3, 2, 64, 64))), deterministic=True)
+      expected, _, _ = encoder(jnp.asarray(pixels.reshape((1, 3, 2, 64, 64))), deterministic=True)
       outputs = handler.embed_multimodal(model, config, mesh, pixel_values=pixels, image_grid_thw=grid)
       self.assertEqual(len(outputs), 1)
       self.assertEqual(outputs[0].shape, (4, 8))
@@ -695,7 +695,7 @@ class EmbedMultimodalJitTest(unittest.TestCase):
       idx = 0
       for (gt, gh, gw), count in zip(grids, patch_counts, strict=True):
         img = jnp.asarray(pixels_arr[idx : idx + count].reshape((1, 3, gt * 2, gh * 16, gw * 16)))
-        emb, deep = encoder(img, deterministic=True)
+        emb, deep, _ = encoder(img, deterministic=True)
         refs.append(np.asarray(jnp.concatenate([emb, *deep], axis=-1).squeeze(0)))
         idx += count
       return refs
@@ -742,7 +742,7 @@ class EmbedMultimodalJitTest(unittest.TestCase):
     pixels_f32 = np.linspace(-2.0, 2.0, 16 * patch_dim, dtype=np.float32).reshape((16, patch_dim))
     pixels_bf16_torch = torch.from_numpy(pixels_f32).to(torch.bfloat16)
     expected_np = pixels_bf16_torch.float().numpy().astype(np.dtype(jnp.bfloat16))
-    emb, deep = encoder(jnp.asarray(expected_np.reshape((1, 3, 2, 64, 64))), deterministic=True)
+    emb, deep, _ = encoder(jnp.asarray(expected_np.reshape((1, 3, 2, 64, 64))), deterministic=True)
     expected = np.asarray(jnp.concatenate([emb, *deep], axis=-1).squeeze(0))
 
     outputs = handler.embed_multimodal(
@@ -858,7 +858,7 @@ class Qwen35HandlerTest(unittest.TestCase):
     pixels = np.random.default_rng(0).standard_normal((16, patch_dim)).astype(np.float32)
     image = jnp.asarray(pixels.reshape((1, 3, 2, 64, 64)), dtype=config.dtype)
     with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
-      expected, deepstack_features = vision_encoder(input_images=image, deterministic=True)
+      expected, deepstack_features, _ = vision_encoder(input_images=image, deterministic=True)
     self.assertFalse(deepstack_features)
 
     outputs = multimodal.get_multimodal_handler(config.model_name).embed_multimodal(
@@ -919,7 +919,7 @@ class Gemma4HandlerTest(unittest.TestCase):
     self.assertEqual([output.shape for output in outputs], [(6, 32), (3, 32)])
     for image, output in zip(images, outputs):
       with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
-        expected, _ = vision_encoder(input_images=jnp.asarray(image)[None, None], deterministic=True)
+        expected, _, _ = vision_encoder(input_images=jnp.asarray(image)[None, None], deterministic=True)
       np.testing.assert_allclose(np.asarray(output), np.asarray(expected[0, 0]), rtol=1e-5, atol=1e-5)
 
   def test_single_image_without_the_image_axis(self):
@@ -937,7 +937,7 @@ class Gemma4HandlerTest(unittest.TestCase):
     )
 
     with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
-      expected, _ = vision_encoder(input_images=jnp.asarray(image)[None, None], deterministic=True)
+      expected, _, _ = vision_encoder(input_images=jnp.asarray(image)[None, None], deterministic=True)
     self.assertEqual(len(outputs), 1)
     np.testing.assert_allclose(np.asarray(outputs[0]), np.asarray(expected[0, 0]), rtol=1e-5, atol=1e-5)
 

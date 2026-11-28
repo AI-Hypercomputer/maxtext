@@ -65,7 +65,7 @@ def _encode_qwen3_vl_images(
   """
   vision_encoder = nnx.merge(vision_graphdef, vision_state)
   with logical_axis_rules(axis_rules):
-    image_embeddings, deepstack_features = vision_encoder(input_images=input_images, deterministic=True)
+    image_embeddings, deepstack_features, _ = vision_encoder(input_images=input_images, deterministic=True)
     # vLLM carries one array per image from here to the decoder, so the deepstack features of each layer ride
     # in extra columns next to the token embeddings.
     if deepstack_features:
@@ -337,7 +337,7 @@ def _encode_gemma4_image(
   """Runs the Gemma 4 vision encoder on one image under a single JIT and returns (num_tokens, emb_dim)."""
   vision_encoder = nnx.merge(vision_graphdef, vision_state)
   with logical_axis_rules(axis_rules):
-    image_embeddings, _ = vision_encoder(input_images=input_images, deterministic=True)
+    image_embeddings, _, _ = vision_encoder(input_images=input_images, deterministic=True)
     # Match tpu-inference's replicated embed_sharding so flatten_pad_mm_embeds needs no reshard.
     image_embeddings = jax.lax.with_sharding_constraint(image_embeddings, NamedSharding(mesh, PartitionSpec()))
     # Drop the batch and image axes inside JIT.
