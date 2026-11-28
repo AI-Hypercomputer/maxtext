@@ -33,6 +33,7 @@ from maxtext.models import gemma4
 from maxtext.models import gemma4_small
 from maxtext.models import gemma4_vision
 from maxtext.optimizers import optimizers
+from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 
@@ -422,27 +423,36 @@ class Gemma4MmContractGateTest(unittest.TestCase):
         self.assertTrue(config.packing, msg=f"{model} {packing}")
 
 
+def _tiny_vision_encoder():
+  """A one-block E2B vision tower with unset clip bounds, and its config."""
+  config = _init_gate_config(
+      [
+          "hidden_size_for_vit=8",
+          "intermediate_size_for_vit=16",
+          "num_hidden_layers_for_vit=1",
+          "num_attention_heads_for_vit=2",
+          "patch_size_for_vit=2",
+          "vision_output_length=4",
+          "num_position_embeddings_for_vit=8",
+      ]
+  )
+  mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("data",))
+  return config, gemma4_vision.Gemma4VisionEncoderLayer(config, mesh, rngs=nnx.Rngs(0))
+
+
+def _set_clip_bounds(module, limit):
+  for _, node in nnx.iter_graph(module):
+    if isinstance(node, gemma4_vision._ClipBounds):
+      node.input_min.value, node.input_max.value = jnp.float32(-limit), jnp.float32(limit)
+      node.output_min.value, node.output_max.value = jnp.float32(-limit), jnp.float32(limit)
+
+
 class Gemma4VisionPaddedPatchTest(unittest.TestCase):
   """The padded-patch path of the vision tower."""
 
   def test_nan_in_a_padded_patch_keeps_gradients_finite(self):
-    config = _init_gate_config(
-        [
-            "hidden_size_for_vit=8",
-            "intermediate_size_for_vit=16",
-            "num_hidden_layers_for_vit=1",
-            "num_attention_heads_for_vit=2",
-            "patch_size_for_vit=2",
-            "vision_output_length=4",
-            "num_position_embeddings_for_vit=8",
-        ]
-    )
-    mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("data",))
-    encoder = gemma4_vision.Gemma4VisionEncoderLayer(config, mesh, rngs=nnx.Rngs(0))
-    for _, node in nnx.iter_graph(encoder):
-      if isinstance(node, gemma4_vision._ClipBounds):
-        node.input_min.value, node.input_max.value = jnp.float32(-1e4), jnp.float32(1e4)
-        node.output_min.value, node.output_max.value = jnp.float32(-1e4), jnp.float32(1e4)
+    config, encoder = _tiny_vision_encoder()
+    _set_clip_bounds(encoder, 1e4)
 
     # Three real patches and one padded patch that holds NaN.
     patch_dim = config.patch_size_for_vit**2 * config.num_channels_for_vit
@@ -457,6 +467,38 @@ class Gemma4VisionPaddedPatchTest(unittest.TestCase):
     self.assertTrue(jnp.isfinite(loss))
     for path, grad in nnx.to_flat_state(grads):
       self.assertTrue(jnp.isfinite(grad.get_value()).all(), f"non-finite gradient at {path}")
+
+
+class ClipBoundsValidationTest(unittest.TestCase):
+
+  def test_loaded_bounds_pass(self):
+    _finite_cb().validate_loaded_weights()
+
+  def test_unset_bound_fails(self):
+    with self.assertRaisesRegex(ValueError, "not finite"):
+      gemma4_vision._ClipBounds().validate_loaded_weights()
+
+  def test_infinite_bound_fails(self):
+    cb = _finite_cb()
+    cb.input_max.value = jnp.asarray(np.inf, jnp.float32)
+    with self.assertRaisesRegex(ValueError, "input_max"):
+      cb.validate_loaded_weights()
+
+  def test_empty_range_fails(self):
+    with self.assertRaisesRegex(ValueError, "empty"):
+      _finite_cb(in_lo=3.0, in_hi=-3.0).validate_loaded_weights()
+
+  def test_hook_checks_every_bound_of_the_tower(self):
+    _, encoder = _tiny_vision_encoder()
+    with self.assertRaisesRegex(ValueError, "layer_0/.*_clip: clip bounds .* are not finite"):
+      model_creation_utils.validate_loaded_weights(encoder)
+
+    _set_clip_bounds(encoder, 1e4)
+    model_creation_utils.validate_loaded_weights(encoder)
+
+    encoder.layer_0.mlp.down_clip.output_max.value = jnp.float32(jnp.nan)
+    with self.assertRaisesRegex(ValueError, "layer_0/mlp/down_clip: clip bounds .'output_max'. are not finite"):
+      model_creation_utils.validate_loaded_weights(encoder)
 
 
 if __name__ == "__main__":
