@@ -490,6 +490,94 @@ class TestMultimodalProcessorRouting(unittest.TestCase):
     # Gemma 4 spells out BOS in its format.
     self.assertFalse(is_bos("gemma4-26b"))
 
+  def test_api_server_passes_image_position_ids_to_prefill(self):
+    """The API server gives the engine the positions that come with image patches."""
+    from benchmarks.api_server import maxtext_generator  # pylint: disable=import-outside-toplevel
+
+    output = mm_utils.PreprocessorOutput(
+        pixel_values=np.ones((1, 4, 12), dtype=np.float32), image_position_ids=np.zeros((1, 4, 2), dtype=np.int32)
+    )
+
+    generator = object.__new__(maxtext_generator.MaxTextGenerator)
+    generator.config = types.SimpleNamespace(
+        use_multimodal=True,
+        add_bos=True,
+        prompt="Describe <|image|>",
+        image_placeholder="<|image|>",
+        model_name="gemma4-e2b",
+        max_prefill_predict_length=8,
+    )
+    generator.tokenizer = mock.Mock(encode=mock.Mock(return_value=(np.array([1, 2, 3]), 3)))
+    generator.has_chat_template = True
+    generator.params = None
+    generator.engine = mock.Mock()
+    generator.engine.prefill.return_value = ({"tokens": np.array([[5]])}, None)
+
+    mm = maxtext_generator.mm_processor
+    with (
+        mock.patch.object(mm, "preprocess_mm_data", return_value=output),
+        mock.patch.object(mm, "get_image_offsets", return_value=0),
+        mock.patch.object(mm, "prepare_text_for_image_fusion", side_effect=lambda tokens, **_: tokens),
+    ):
+      streams, rng = generator._initialize_streams_and_state(["Describe"], ["image.jpg"], seed=0)  # pylint: disable=protected-access
+    generator._run_prefill_step(streams, None, rng, None, False, None, None, None)  # pylint: disable=protected-access
+
+    prefill_kwargs = generator.engine.prefill.call_args.kwargs
+    self.assertIs(prefill_kwargs["images"], output.pixel_values)
+    self.assertIs(prefill_kwargs["image_position_ids"], output.image_position_ids)
+
+  def test_decode_passes_image_position_ids_to_prefill(self):
+    """`decode.py` gives the engine the positions that come with image patches."""
+    from maxtext.inference import decode  # pylint: disable=import-outside-toplevel
+
+    class StopAtPrefill(Exception):
+      pass
+
+    output = mm_utils.PreprocessorOutput(
+        pixel_values=np.ones((1, 4, 12), dtype=np.float32), image_position_ids=np.zeros((1, 4, 2), dtype=np.int32)
+    )
+    config = types.SimpleNamespace(
+        use_multimodal=True,
+        use_audio=False,
+        use_mrope=False,
+        add_bos=True,
+        use_chat_template=False,
+        prompt="Describe <|image|>",
+        image_placeholder="<|image|>",
+        video_placeholder="<|video|>",
+        audio_placeholder="<|audio|>",
+        model_name="gemma4-e2b",
+        max_prefill_predict_length=8,
+        per_device_batch_size=1,
+        quantization="",
+        load_full_state_path="",
+        shardy=True,
+    )
+    engine = mock.MagicMock()
+    engine.build_tokenizer.return_value.encode.return_value = (np.array([1, 2, 3]), 3)
+    engine.prefill.side_effect = StopAtPrefill
+
+    with (
+        mock.patch.object(decode, "engine_api", types.SimpleNamespace()),
+        mock.patch.object(decode, "_token_params_ns", types.SimpleNamespace()),
+        mock.patch.object(decode.jax.config, "update"),
+        mock.patch.dict(os.environ),
+        mock.patch.object(decode.pyconfig, "initialize", return_value=config),
+        mock.patch.object(decode.max_utils, "print_system_information"),
+        mock.patch.object(decode.maxengine, "MaxEngine", return_value=engine),
+        mock.patch.object(decode.profiler, "Profiler"),
+        mock.patch.object(decode.mm_processor, "preprocess_mm_data", return_value=output),
+        mock.patch.object(decode.mm_processor, "get_image_offsets", return_value=0),
+        mock.patch.object(decode.mm_processor, "reformat_prompt", return_value="Describe <|image|>"),
+        mock.patch.object(decode.mm_processor, "prepare_text_for_image_fusion", side_effect=lambda tokens, **_: tokens),
+        self.assertRaises(StopAtPrefill),
+    ):
+      decode.main([])
+
+    prefill_kwargs = engine.prefill.call_args.kwargs
+    self.assertIs(prefill_kwargs["images"], output.pixel_values)
+    self.assertIs(prefill_kwargs["image_position_ids"], output.image_position_ids)
+
   def test_get_vision_and_decoder_block_routing(self):
     # pylint: disable=protected-access
     # Multimodal Qwen3-VL

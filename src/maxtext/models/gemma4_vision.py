@@ -28,9 +28,7 @@ from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_TRAIN,
 from maxtext.layers import attentions
 from maxtext.layers import linears
 from maxtext.layers import normalizations
-
-
-POSITIONS_PAD_VALUE = -1
+from maxtext.multimodal import utils as mm_utils
 
 
 def _mk_clip_bound(init_val=jnp.nan):
@@ -370,7 +368,7 @@ class VisionExit(nnx.Module):
       if positions_xy is None:
         mask = jnp.ones(x.shape[:-1], dtype=jnp.bool_)
       else:
-        mask = jnp.logical_not((positions_xy == POSITIONS_PAD_VALUE).all(axis=-1))
+        mask = jnp.logical_not((positions_xy == mm_utils.IMAGE_POSITION_PAD_VALUE).all(axis=-1))
       return x, mask
 
     if positions_xy is not None:
@@ -779,7 +777,7 @@ class Gemma4VisionEncoderLayer(nnx.Module):
           pos = jnp.broadcast_to(pos, (b, l, 2))
 
       pos = pos.astype(jnp.int32)
-      is_pad = (pos == POSITIONS_PAD_VALUE).all(axis=-1)
+      is_pad = (pos == mm_utils.IMAGE_POSITION_PAD_VALUE).all(axis=-1)
 
       # Zero padded patches before and after the projection, so NaN in them reaches neither valid patches nor gradients.
       patches = jnp.where(is_pad[..., None], jnp.zeros_like(patches), patches)

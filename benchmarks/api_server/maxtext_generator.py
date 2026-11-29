@@ -96,6 +96,7 @@ class GenerationStream:
   tokens: np.ndarray
   true_length: int
   image: Optional[np.ndarray]
+  image_position_ids: Optional[np.ndarray] = None
 
   # Output accumulators
   generated_ids: List[int] = field(default_factory=list)
@@ -307,9 +308,11 @@ class MaxTextGenerator:
       is_chat = [False] * len(prompts)
     streams = []
     for prompt, image_path, prompt_is_chat in zip(prompts, image_paths, is_chat):
-      toks, tlen, imgs = self._preprocess_inputs(prompt, prefill_length, image_path, is_chat=prompt_is_chat)
+      toks, tlen, imgs, image_position_ids = self._preprocess_inputs(
+          prompt, prefill_length, image_path, is_chat=prompt_is_chat
+      )
       assert tlen <= prefill_length, f"Input token length {tlen} is > {prefill_length}"
-      streams.append(GenerationStream(tokens=toks, true_length=tlen, image=imgs))
+      streams.append(GenerationStream(tokens=toks, true_length=tlen, image=imgs, image_position_ids=image_position_ids))
 
     if seed is not None:
       rng = jax.random.PRNGKey(seed)
@@ -348,6 +351,7 @@ class MaxTextGenerator:
           padded_tokens=stream.tokens,
           true_length=stream.true_length,
           images=stream.image,
+          image_position_ids=stream.image_position_ids,
           rng=rng_prefill,
           slot=i,
           return_prompt_logp=want_prompt_logp,
@@ -546,7 +550,7 @@ class MaxTextGenerator:
       tokens = mm_processor.prepare_text_for_image_fusion(tokens, config=self.config, processor_output=processor_output)
       true_length += mm_processor.get_image_offsets(config=self.config, processor_output=processor_output)
 
-    return tokens, true_length, images
+    return tokens, true_length, images, processor_output.image_position_ids
 
   def _validate_config(self, config):
     """Validates configuration."""
