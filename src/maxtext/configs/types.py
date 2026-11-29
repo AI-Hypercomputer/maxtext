@@ -849,6 +849,17 @@ class LogitsAndLoss(BaseModel):
   )
   logits_dot_in_fp32: bool = Field(False, description="Use fp32 for the logits dot product for stability.")
   cast_logits_to_fp32: bool = Field(True, description="Whether to cast the final logits to fp32.")
+  ce_bf16_logits_residual: bool = Field(
+      False,
+      description=(
+          "Main training loss (train.py loss_fn): save the logits in the model dtype (config.dtype) plus the fp32 "
+          "per-token max / sum-exp for the cross-entropy backward and recompute exp(logits - max) there, instead of "
+          "saving the fp32 exp_shifted [batch, length, vocab]. Loss and gradients are bitwise identical. "
+          "Lowers peak memory where the loss backward is the peak. "
+          "Requires cast_logits_to_fp32=True, logits_dot_in_fp32=False and num_vocab_tiling=1; MTP and other losses "
+          "are unchanged."
+      ),
+  )
   tie_lm_head_cotangents: bool = Field(
       False,
       description=(
@@ -7267,6 +7278,18 @@ class MaxTextConfig(
     return bool(getattr(lora, "enable_lora", False) or getattr(cfg, "enable_lora", False))
 
   @staticmethod
+  def validate_ce_bf16_logits_residual(cfg: Any) -> None:
+    """Fails a config where `ce_bf16_logits_residual=True` would be inexact or silently do nothing."""
+    if not cfg.ce_bf16_logits_residual:
+      return
+    if not cfg.cast_logits_to_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires cast_logits_to_fp32=True.")
+    elif cfg.logits_dot_in_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires logits_dot_in_fp32=False.")
+    elif cfg.num_vocab_tiling != 1:
+      raise ValueError("ce_bf16_logits_residual=True requires num_vocab_tiling=1.")
+
+  @staticmethod
   def validate_query_proj_kernel_gather_once(cfg: Any) -> None:
     """Fails a config on which query_proj_kernel_gather_once would not remove an all-gather from the backward.
 
@@ -9720,6 +9743,7 @@ class MaxTextConfig(
       raise ValueError(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
+    self.validate_ce_bf16_logits_residual(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
     return self
@@ -10250,6 +10274,7 @@ class RLConfig(
     dcn_map = get_parallelism_map("dcn")
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
 
+    MaxTextConfig.validate_ce_bf16_logits_residual(self)
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
     return self

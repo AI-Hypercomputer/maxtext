@@ -732,11 +732,12 @@ def tie_cotangents(*args):
 
 # Cross entropy implementation is taken from original T5X codebase:
 # https://github.com/google-research/t5x/blob/ace831eea1e2742b4299cd1a9af7e4f302038351/t5x/losses.py#L25-L101
-@jax.custom_vjp
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
 def cross_entropy_with_logits(
     logits: jnp.ndarray,
     targets: jnp.ndarray,
     z_loss: float = 0.0,
+    residual_dtype: Any = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
   """Computes cross entropy loss with stable custom gradient.
   Computes a stabilized-gradient version of:
@@ -752,10 +753,14 @@ def cross_entropy_with_logits(
     targets: categorical one-hot targets [batch, length, num_classes] float
       array.
     z_loss: coefficient for auxiliary z-loss loss term.
+    residual_dtype: static. None saves exp(logits - max) for the backward. Otherwise the float32 logits are saved as
+      `logits.astype(residual_dtype)` (plus the per-row max) and exp(logits - max) is recomputed in the backward.
+      Bitwise exact when the logits are exactly representable in `residual_dtype`.
   Returns:
     tuple with the total loss and the z_loss, both
     float arrays with shape [batch, length].
   """
+  del residual_dtype  # Only changes what the backward saves.
   logits_sum = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
   log_softmax = logits - logits_sum
   loss = -jnp.sum(targets * log_softmax, axis=-1)
@@ -766,17 +771,12 @@ def cross_entropy_with_logits(
   return loss, total_z_loss
 
 
-def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0) -> tuple[
-    tuple[jnp.ndarray, jnp.ndarray],
-    tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
-]:
+def _cross_entropy_with_logits_fwd(
+    logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0, residual_dtype: Any = None
+) -> tuple[tuple[jnp.ndarray, jnp.ndarray], tuple[Any, ...]]:
   """Forward-mode of `cross_entropy_with_logits`."""
+  if residual_dtype is not None and logits.dtype != jnp.float32:
+    raise ValueError(f"cross_entropy_with_logits with residual_dtype expects float32 logits, got {logits.dtype}.")
   max_logit = logits.max(axis=-1, keepdims=True)
   shifted = logits - max_logit
   exp_shifted = jnp.exp(shifted)
@@ -787,28 +787,25 @@ def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_
   log_z = jnp.squeeze(jnp.log(sum_exp) + max_logit, axis=-1)
   total_z_loss = z_loss * jax.lax.square(log_z)
   loss += total_z_loss
-  return (loss, total_z_loss), (  # pyrefly: ignore[bad-return]
-      targets,
-      z_loss,
-      exp_shifted,
-      sum_exp,  # pytype: disable=bad-return-type  #jax-ndarray
-      log_z,
-  )
+  saved = exp_shifted if residual_dtype is None else (logits.astype(residual_dtype), max_logit)
+  return (loss, total_z_loss), (targets, z_loss, saved, sum_exp, log_z)  # pyrefly: ignore[bad-return]
 
 
 def _cross_entropy_with_logits_bwd(
-    res: tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
+    residual_dtype: Any,
+    res: tuple[Any, ...],
     g: tuple[jnp.ndarray, jnp.ndarray],
 ) -> tuple[jnp.ndarray, None, None]:
   """Backward-mode of `cross_entropy_with_logits`."""
   g = g[0]  # Ignore z_loss component as that is only used for logging.  # pyrefly: ignore[bad-assignment]
-  targets, z_loss, exp_shifted, sum_exp, log_z = res
+  targets, z_loss, saved, sum_exp, log_z = res
+  if residual_dtype is None:
+    exp_shifted = saved
+  else:
+    # The optimization barrier keeps this recompute distinct from the forward's exp(logits - max): without it XLA
+    # CSEs the two and keeps the forward's float32 [batch, length, num_classes] exp alive until the backward.
+    saved_logits, max_logit = jax.lax.optimization_barrier(saved)
+    exp_shifted = jnp.exp(saved_logits.astype(jnp.float32) - max_logit)
   # z-loss term adds the (2 * z_loss * log_z) factor.
   deriv = jnp.expand_dims(1 + 2 * z_loss * log_z, -1) * exp_shifted / sum_exp - targets
   g_logits = jnp.expand_dims(g, axis=-1) * deriv  # pyrefly: ignore[bad-argument-type]
