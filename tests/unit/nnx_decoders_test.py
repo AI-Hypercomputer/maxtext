@@ -1241,6 +1241,66 @@ class TestNNXDecoderRematNone(unittest.TestCase):
     )
 
 
+def _tiny_train_data(cfg):
+  batch = int(cfg.global_batch_size_to_train_on)
+  seq_len = cfg.max_target_length
+  token_ids = jnp.arange(batch * seq_len, dtype=jnp.int32).reshape(batch, seq_len) % cfg.vocab_size
+  return {
+      "inputs": token_ids,
+      "inputs_position": jnp.broadcast_to(jnp.arange(seq_len)[None], (batch, seq_len)),
+      "inputs_segmentation": jnp.ones((batch, seq_len), dtype=jnp.int32),
+      "targets": (token_ids + 1) % cfg.vocab_size,
+      "targets_segmentation": jnp.ones((batch, seq_len), dtype=jnp.int32),
+  }
+
+
+def _collect_checkpoint_prevent_cse(jaxpr) -> list[bool]:
+  """Returns the `prevent_cse` parameter of every `jax.checkpoint` equation in `jaxpr`, including sub-jaxprs."""
+  values = []
+  for eqn in jaxpr.eqns:
+    if eqn.primitive.name in ("remat2", "checkpoint"):
+      values.append(eqn.params["prevent_cse"])
+    for param in eqn.params.values():
+      for sub in param if isinstance(param, (list, tuple)) else (param,):
+        if hasattr(sub, "eqns"):
+          values.extend(_collect_checkpoint_prevent_cse(sub))
+        elif hasattr(getattr(sub, "jaxpr", None), "eqns"):
+          values.extend(_collect_checkpoint_prevent_cse(sub.jaxpr))
+  return values
+
+
+class TestScanRematPreventCse(unittest.TestCase):
+  """`scan_remat_prevent_cse` sets prevent_cse on the scanned layer stack's remat and nowhere else."""
+
+  def _prevent_cse_values(self, **overrides):
+    cfg = _make_config(remat_policy="full", **overrides)
+    model = models.Transformer(config=cfg, mesh=_make_mesh(cfg), quant=None, rngs=nnx.Rngs(params=0, dropout=1))
+    graphdef, params, other = nnx.split(model, nnx.Param, ...)
+    data = _tiny_train_data(cfg)
+
+    def loss(p):
+      return train.loss_fn(nnx.merge(graphdef, p, other, copy=True), cfg, data, None, None, is_train=True)[0]
+
+    return _collect_checkpoint_prevent_cse(jax.make_jaxpr(jax.grad(loss))(params).jaxpr)
+
+  def test_flag_sets_prevent_cse_on_scanned_layers(self):
+    self.assertEqual(set(self._prevent_cse_values(scan_layers=True)), {False})
+    self.assertEqual(set(self._prevent_cse_values(scan_layers=True, scan_remat_prevent_cse=True)), {True})
+
+  def test_flag_does_not_change_unscanned_remainder_layers(self):
+    """Gemma3 with a 1-layer remainder: the unscanned remainder layer keeps should_prevent_cse_in_remat."""
+    values_off = self._prevent_cse_values(scan_layers=True, **_GEMMA3_REMAINDER_CONFIG)
+    values_on = self._prevent_cse_values(scan_layers=True, scan_remat_prevent_cse=True, **_GEMMA3_REMAINDER_CONFIG)
+    self.assertEqual(len(values_on), len(values_off))
+    self.assertEqual(set(values_off), {False})
+    self.assertIn(True, values_on)
+    self.assertIn(False, values_on)
+
+  def test_config_requires_scan_layers(self):
+    with self.assertRaisesRegex(ValueError, "scan_remat_prevent_cse=True requires scan_layers=True"):
+      _make_config(scan_layers=False, scan_remat_prevent_cse=True)
+
+
 class TestNNXDecoderServeFp8WeightForwardPass(unittest.TestCase):
   """End-to-end forward pass with quantization="serve_fp8_weight" (native, no-dequantize
   FP8 compute -- see quantizations.native_fp8_dot_general / ServeFp8WeightQuantization).

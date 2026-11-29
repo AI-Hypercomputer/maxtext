@@ -1263,11 +1263,12 @@ class TestGetShapedBatch(unittest.TestCase):
 class TestShouldPreventCseInRemat(unittest.TestCase):
   """Tests for should_prevent_cse_in_remat."""
 
-  def _make_cfg(self, scan_layers=False, gradient_accumulation_steps=1, hardware="tpu"):
+  def _make_cfg(self, scan_layers=False, gradient_accumulation_steps=1, hardware="tpu", scan_remat_prevent_cse=False):
     cfg = MagicMock()
     cfg.scan_layers = scan_layers
     cfg.gradient_accumulation_steps = gradient_accumulation_steps
     cfg.hardware = hardware
+    cfg.scan_remat_prevent_cse = scan_remat_prevent_cse
     return cfg
 
   def test_scan_layers_returns_false(self):
@@ -1287,6 +1288,19 @@ class TestShouldPreventCseInRemat(unittest.TestCase):
 
   def test_default_case_returns_true(self):
     self.assertTrue(maxtext_utils.should_prevent_cse_in_remat(self._make_cfg()))
+
+  def test_scan_remat_prevent_cse_only_affects_the_scanned_layer_remat(self):
+    cfg = self._make_cfg(scan_layers=True, gradient_accumulation_steps=4, hardware="gpu", scan_remat_prevent_cse=True)
+    self.assertFalse(maxtext_utils.should_prevent_cse_in_remat(cfg))
+    self.assertTrue(maxtext_utils.should_prevent_cse_in_scanned_layer_remat(cfg))
+
+  def test_scanned_layer_remat_defaults_to_should_prevent_cse_in_remat(self):
+    for scan_layers, ga, hardware in ((True, 1, "tpu"), (True, 4, "gpu"), (False, 1, "tpu"), (False, 4, "gpu")):
+      cfg = self._make_cfg(scan_layers=scan_layers, gradient_accumulation_steps=ga, hardware=hardware)
+      with self.subTest(scan_layers=scan_layers, ga=ga, hardware=hardware):
+        self.assertEqual(
+            maxtext_utils.should_prevent_cse_in_scanned_layer_remat(cfg), maxtext_utils.should_prevent_cse_in_remat(cfg)
+        )
 
 
 class TestCalculateTokensTrainingPerDevice(unittest.TestCase):
