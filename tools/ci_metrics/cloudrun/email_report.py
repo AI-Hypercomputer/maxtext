@@ -195,6 +195,7 @@ def _slow_and_new_test_insights(
     store_dir: Path,
     recent_prs: Sequence[int],
     ptb: Mapping[str, Any],
+    pr_window_label: str | None = None,
 ) -> tuple[list[tuple[str, list[str]]], dict[tuple[str, Any], tuple[float, str, int | None]]]:
   """Computes slowed tests and new heavy tests across recent merged PRs."""
   slowed: dict[tuple[str, str, float], list[tuple[float, int, Any]]] = defaultdict(list)
@@ -241,7 +242,12 @@ def _slow_and_new_test_insights(
         f"(+{fmt_short_dur(diff)} / +{pct:.0f}% on {pr_str})"
     )
   if slow_lines:
-    groups.append(("Slowed Tests (vs. per_test_baseline.json)", slow_lines))
+    slow_title = (
+        f"Slowed Tests ({pr_window_label}, vs. per_test_baseline.json)"
+        if pr_window_label
+        else "Slowed Tests (vs. per_test_baseline.json)"
+    )
+    groups.append((slow_title, slow_lines))
 
   new_items = []
   for (flavor, short_name), hits in new_heavy.items():
@@ -253,7 +259,12 @@ def _slow_and_new_test_insights(
       for max_dur, flavor, max_w, short_name, prs in sorted(new_items, reverse=True)[:3]
   ]
   if new_lines:
-    groups.append(("New Heavy Tests (>=30s, not yet in baseline)", new_lines))
+    new_title = (
+        f"New Heavy Tests ({pr_window_label}; >=30s, not yet in baseline)"
+        if pr_window_label
+        else "New Heavy Tests (>=30s, not yet in baseline)"
+    )
+    groups.append((new_title, new_lines))
   return groups, heaviest
 
 
@@ -495,9 +506,11 @@ def _health_and_bench_lines(
     cutoff_48h: datetime,
     recent_prs: set[int],
     raw_bench: str | None,
-) -> list[str]:
+    pr_window_label: str | None = None,
+) -> tuple[list[str], bool]:
   """Summarizes flaky retries, cross-PR failing tests, and Benchmarks suite shifts."""
   lines: list[str] = []
+  has_cross_pr = False
   flaky_doc = _load_json_file(store_dir / f"views/flaky-{month}.json")
   recent_rc = []
   for row in _table_rows(flaky_doc, "rescues"):
@@ -524,9 +537,11 @@ def _health_and_bench_lines(
   for (flavor, tname), hits in sorted(by_fail_test.items(), key=lambda item: len(item[1]), reverse=True)[:2]:
     prs = sorted({h[0] for h in hits}, reverse=True)
     if len(prs) >= 2:
+      has_cross_pr = True
       msg = (hits[-1][1] or "").splitlines()[0][:85]
       pr_str = ", ".join(f"#{p}" for p in prs[:4]) + (f" +{len(prs) - 4} more" if len(prs) > 4 else "")
-      lines.append(f"Cross-PR failing test: `{flavor}` - `{tname}` failed on {len(prs)} PRs ({pr_str}) — {msg}")
+      scope = f" ({pr_window_label})" if pr_window_label else ""
+      lines.append(f"Cross-PR failing test{scope}: `{flavor}` - `{tname}` failed on {len(prs)} PRs ({pr_str}) — {msg}")
 
   if raw_bench and "window.BENCHMARK_DATA = " in raw_bench:
     try:
@@ -567,18 +582,19 @@ def _health_and_bench_lines(
             )
     except (ValueError, KeyError, TypeError):
       pass
-  return lines
+  return lines, has_cross_pr
 
 
-def build_ci_insights(
+def _build_ci_insights(
     store_dir: Path,
     new_meta: Mapping[str, Any],
     fetcher: Callable[[str], str | None] = _fetch_text,
-) -> list[tuple[str, list[str]]]:
-  """Analyzes CI Pulse views and Benchmarks data for regressions and bottlenecks."""
+) -> tuple[str, list[tuple[str, list[str]]]]:
+  """Analyzes CI Pulse views and Benchmarks data; returns `(section_title, groups)`."""
+  default_title = "CI Health & Test Duration Insights (last 48h vs. baseline)"
   now_dt = parse_time(new_meta.get("generated_at"))
   if now_dt is None:
-    return []
+    return default_title, []
   cutoff_48h = now_dt - timedelta(hours=48)
   month = str(new_meta.get("generated_at"))[:7]
 
@@ -597,22 +613,63 @@ def build_ci_insights(
   recent_full = [r for r in full_runs if (parse_time(r.get("merged_at") or r.get("created_at")) or now_dt) >= cutoff_48h]
   if len(recent_full) < 5:
     recent_full = full_runs[-8:]
+  used_pr_fallback = any(
+      (parse_time(r.get("merged_at") or r.get("created_at")) or now_dt) < cutoff_48h for r in recent_full
+  )
   recent_prs = sorted({int(r["pr"]) for r in recent_full if r.get("pr")})
   recent_pr_set = set(recent_prs)
+  pr_window_label = (
+      f"last {len(recent_prs)} merged PR{'s' if len(recent_prs) != 1 else ''} with test jobs"
+      if used_pr_fallback
+      else None
+  )
 
-  groups, heaviest = _slow_and_new_test_insights(store_dir, recent_prs, ptb if isinstance(ptb, dict) else {})
+  groups, heaviest = _slow_and_new_test_insights(
+      store_dir, recent_prs, ptb if isinstance(ptb, dict) else {}, pr_window_label=pr_window_label
+  )
   shard_lines = _shard_imbalance_lines(j_rows, recent_pr_set, heaviest)
   if shard_lines:
-    groups.append(("Worker Shard Imbalance (slowest worker sets suite wall time)", shard_lines))
+    shard_title = (
+        f"Worker Shard Imbalance ({pr_window_label}; slowest worker sets suite wall time)"
+        if pr_window_label
+        else "Worker Shard Imbalance (slowest worker sets suite wall time)"
+    )
+    groups.append((shard_title, shard_lines))
+  has_pr_groups = bool(groups)
 
   queue_group = _queue_watchdog(store_dir, now_dt)
   if queue_group:
     groups.append(queue_group)
 
   raw_bench = fetcher(f"{BENCH_BASE_URL}/data.js")
-  health_lines = _health_and_bench_lines(store_dir, month, cutoff_48h, recent_pr_set, raw_bench)
+  health_lines, has_cross_pr = _health_and_bench_lines(
+      store_dir, month, cutoff_48h, recent_pr_set, raw_bench, pr_window_label=pr_window_label
+  )
   if health_lines:
-    groups.append(("Failures, Flaky Rescues & Benchmark Suite Shifts", health_lines))
+    if pr_window_label:
+      health_title = (
+          "Failures, Flaky Rescues & Benchmark Suite Shifts (48h retries & benchmarks)"
+          if has_cross_pr
+          else "Failures, Flaky Rescues & Benchmark Suite Shifts (last 48h)"
+      )
+    else:
+      health_title = "Failures, Flaky Rescues & Benchmark Suite Shifts"
+    groups.append((health_title, health_lines))
+
+  if pr_window_label and (has_pr_groups or has_cross_pr):
+    section_title = f"CI Health & Test Duration Insights (PR insights: {pr_window_label}; queue & health: last 48h)"
+  else:
+    section_title = default_title
+  return section_title, groups
+
+
+def build_ci_insights(
+    store_dir: Path,
+    new_meta: Mapping[str, Any],
+    fetcher: Callable[[str], str | None] = _fetch_text,
+) -> list[tuple[str, list[str]]]:
+  """Analyzes CI Pulse views and Benchmarks data for regressions and bottlenecks."""
+  _, groups = _build_ci_insights(store_dir, new_meta, fetcher=fetcher)
   return groups
 
 
@@ -718,17 +775,17 @@ def build_report_email(
       more = f" and {len(added) - 40} more" if len(added) > 40 else ""
       sections.append(
           {
-              "title": f"New merged PRs ({len(added)})",
+              "title": f"Merged PRs newly added to dashboard ({len(added)})",
               "kind": "text",
               "rows": ", ".join(f"#{n}" for n in shown) + more,
               "html": ", ".join(_link(f"{REPO_URL}/pull/{n}", f"#{n}") for n in shown) + html.escape(more),
           }
       )
-    insights = build_ci_insights(store_dir, new_meta, fetcher=fetcher)
+    insights_title, insights = _build_ci_insights(store_dir, new_meta, fetcher=fetcher)
     if insights:
       sections.append(
           {
-              "title": "CI Health & Test Duration Insights (last 48h vs. baseline)",
+              "title": insights_title,
               "kind": "insights",
               "rows": insights,
           }

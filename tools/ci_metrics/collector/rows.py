@@ -629,13 +629,17 @@ def rescue_rows(
 def _rescue_pairs(
     observations: list[tuple[int, dict[str, Any]]],
 ) -> list[tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]]:
-  """Pairs each failure with the next attempt that ran the job to a verdict and passed."""
+  """Pairs the first failure of each failure streak with the next attempt that passed."""
   pairs: list[tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]] = []
   pending: tuple[int, dict[str, Any]] | None = None
   for observation in observations:
     conclusion = observation[1].get("conclusion")
     if conclusion == CONCLUSION_FAILURE:
-      pending = observation
+      # Keep the first failure of the streak so the rescue key `(run_id, job_name, failed_attempt)`
+      # matches `failed_never_rescued_rows` (replacing it once a later retry passes) and points at
+      # the attempt that actually ran rather than a carried-over copy on a later attempt.
+      if pending is None:
+        pending = observation
     elif conclusion == CONCLUSION_SUCCESS and pending is not None:
       pairs.append((pending, observation))
       pending = None
@@ -652,10 +656,16 @@ def failed_never_rescued_rows(
   for name, observations in sorted(_job_history(attempts_jobs).items()):
     if observations[-1][1].get("conclusion") != CONCLUSION_FAILURE:
       continue
-    first_of_streak = len(observations) - 1
-    while first_of_streak > 0 and observations[first_of_streak - 1][1].get("conclusion") == CONCLUSION_FAILURE:
-      first_of_streak -= 1
-    rows.append(_rescue_row(run, name, observations, observations[first_of_streak], None, collected_at))
+    pending: tuple[int, dict[str, Any]] | None = None
+    for observation in observations:
+      conclusion = observation[1].get("conclusion")
+      if conclusion == CONCLUSION_FAILURE:
+        if pending is None:
+          pending = observation
+      elif conclusion == CONCLUSION_SUCCESS:
+        pending = None
+    if pending is not None:
+      rows.append(_rescue_row(run, name, observations, pending, None, collected_at))
   return rows
 
 

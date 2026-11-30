@@ -1038,12 +1038,24 @@ def build_flaky_view(data: MonthData) -> dict[str, Any]:
     # Scheduled runs (no PR) are always kept.
     if pr_number is not None and not data.is_representative(run_id):
       continue
+    # Historical rows written before `_rescue_pairs` keyed on the first failure of a streak can leave a
+    # stale `rescued=False` row beside a later `rescued=True` row for the same job. Drop any unrescued
+    # failure when a later attempt of the same job passed.
+    latest_rescued_attempt: dict[str, int] = {}
+    for event in events:
+      if event.rescued and event.rescued_attempt is not None:
+        prev = latest_rescued_attempt.get(event.job_name)
+        if prev is None or event.rescued_attempt > prev:
+          latest_rescued_attempt[event.job_name] = event.rescued_attempt
     for event in sorted(events, key=lambda row: (row.failed_attempt, row.job_name)):
+      if not event.rescued and latest_rescued_attempt.get(event.job_name, -1) > event.failed_attempt:
+        continue
       parsed = derive.parse_execute_tests_name(event.job_name)
       flavor = parsed[0] if parsed else None
       worker = parsed[1] if parsed else None
       failed_attempt = data.attempts.get((run_id, event.failed_attempt))
       failed_job = _find_job(failed_attempt, event.failed_job_id)
+      failed_attempt, failed_job = _origin_failed_job(data, run_id, event, failed_attempt, failed_job)
       rescue_records.append(
           {
               "run_id": run_id,
@@ -1102,6 +1114,34 @@ def build_flaky_view(data: MonthData) -> dict[str, Any]:
           "rescue_tests": to_columnar(test_records, RESCUE_TESTS_COLUMNS),
       },
   )
+
+
+def _origin_failed_job(
+    data: MonthData,
+    run_id: int,
+    event: rows.RescueRow,
+    failed_attempt: RunAttempt | None,
+    failed_job: dict[str, Any] | None,
+) -> tuple[RunAttempt | None, dict[str, Any] | None]:
+  """Resolves a carried-over failed job back to the earlier attempt that actually ran it."""
+  if failed_job is None or not derive.is_carried_over(failed_job):
+    return failed_attempt, failed_job
+  started = failed_job.get("started_at")
+  fallback: tuple[RunAttempt, dict[str, Any]] | None = None
+  for entry in reversed(data.attempts_of(run_id)):
+    if entry.attempt >= event.failed_attempt:
+      continue
+    for job in entry.jobs:
+      if (
+          job.get("name") == event.job_name
+          and job.get("conclusion") == CONCLUSION_FAILURE
+          and not derive.is_carried_over(job)
+      ):
+        if started is not None and job.get("started_at") == started:
+          return entry, job
+        if fallback is None:
+          fallback = (entry, job)
+  return fallback if fallback is not None else (failed_attempt, failed_job)
 
 
 def _find_job(entry: RunAttempt | None, job_id: int | None) -> dict[str, Any] | None:

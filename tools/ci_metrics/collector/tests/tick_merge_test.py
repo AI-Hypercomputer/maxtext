@@ -143,6 +143,79 @@ class StoreMergeTest(unittest.TestCase):
     tick.rebuild_views(parsed, self.row_store, state, report_all, NOW)
     self.assertEqual(report_all.months_rebuilt, ["2026-10", MONTH])
 
+  def _make_tick(self) -> tick.Tick:
+    state = self.row_store.load_state()
+    subject = tick.Tick(tick.Options(out=self.out), mock.Mock(), self.row_store, state, tick.TickReport())
+    subject.now = NOW
+    subject.collected_at = tick.iso_utc(NOW)
+    return subject
+
+  def test_multi_attempt_run_already_merged_on_latest_attempt_is_not_rechecked(self):
+    # Case A: attempts 1 and 2 were collected before merge, then attempt 3 got `pr_merged_at`.
+    # Earlier attempts stay in the store with pr_merged_at=None, so `_open_pull_requests` must not
+    # put the PR back into `waiting` and re-save attempt 3 every hour for 14 days.
+    for attempt in (1, 2, 3):
+      payload = dict(run_payload(), run_attempt=attempt, superseded=False)
+      self.row_store.append(
+          rows.KIND_RUN,
+          [rows.run_row(payload, pull(merged=False), collected_at="2026-11-08T01:30:00Z")],
+          month=MONTH,
+      )
+      self.row_store.load_state().mark_collected(RUN_ID, attempt, CREATED)
+
+    first_tick = self._make_tick()
+    waiting = first_tick._open_pull_requests()
+    self.assertEqual(waiting, {NUMBER: RUN_ID})
+    with mock.patch.object(tick.runs, "get_run", return_value=dict(run_payload(), run_attempt=3)):
+      self.assertTrue(first_tick._store_merge(waiting[NUMBER], pull(merged=True)))
+
+    # Next tick sees attempt 3 already has pr_merged_at and skips the PR completely.
+    second_tick = self._make_tick()
+    self.assertEqual(second_tick._open_pull_requests(), {})
+
+  def test_older_unmerged_run_of_an_already_merged_pr_is_not_rechecked(self):
+    # Case B: older run_id has pr_merged_at=None, newer run_id of the same PR has pr_merged_at set.
+    older = dict(run_payload(), id=RUN_ID, created_at="2026-11-08T00:30:00Z", superseded=False)
+    newer = dict(run_payload(), id=RUN_ID + 10, created_at="2026-11-08T01:30:00Z", superseded=False)
+    self.row_store.append(
+        rows.KIND_RUN,
+        [
+            rows.run_row(older, pull(merged=False), collected_at="2026-11-08T00:45:00Z"),
+            rows.run_row(newer, pull(merged=True), collected_at="2026-11-08T02:05:00Z"),
+        ],
+        month=MONTH,
+    )
+    self.assertEqual(self._make_tick()._open_pull_requests(), {})
+
+  def test_newer_unmerged_run_after_older_merged_run_is_still_watched(self):
+    # Case C: if an older run_id already has pr_merged_at, a newer run_id without it is still watched.
+    older = dict(run_payload(), id=RUN_ID, created_at="2026-11-08T00:30:00Z", superseded=False)
+    newer = dict(run_payload(), id=RUN_ID + 10, created_at="2026-11-08T01:30:00Z", superseded=False)
+    self.row_store.append(
+        rows.KIND_RUN,
+        [
+            rows.run_row(older, pull(merged=True), collected_at="2026-11-08T00:45:00Z"),
+            rows.run_row(newer, pull(merged=False), collected_at="2026-11-08T01:45:00Z"),
+        ],
+        month=MONTH,
+    )
+    self.assertEqual(self._make_tick()._open_pull_requests(), {NUMBER: RUN_ID + 10})
+
+  def test_truly_unmerged_prs_stay_waiting_while_merged_ones_are_excluded(self):
+    # PR 6201 is merged on attempt 2 (attempt 1 still None); PR 6202 is genuinely still open across 2 attempts.
+    pr2 = dict(pull(merged=False), number=6202)
+    self.row_store.append(
+        rows.KIND_RUN,
+        [
+            rows.run_row(dict(run_payload(), run_attempt=1), pull(merged=False), collected_at="2026-11-08T01:30:00Z"),
+            rows.run_row(dict(run_payload(), run_attempt=2), pull(merged=True), collected_at="2026-11-08T02:30:00Z"),
+            rows.run_row(dict(run_payload(), id=RUN_ID + 1, run_attempt=1), pr2, collected_at="2026-11-08T01:30:00Z"),
+            rows.run_row(dict(run_payload(), id=RUN_ID + 1, run_attempt=2), pr2, collected_at="2026-11-08T01:45:00Z"),
+        ],
+        month=MONTH,
+    )
+    self.assertEqual(self._make_tick()._open_pull_requests(), {6202: RUN_ID + 1})
+
 
 if __name__ == "__main__":
   unittest.main()

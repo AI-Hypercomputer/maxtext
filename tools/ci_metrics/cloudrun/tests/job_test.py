@@ -784,14 +784,174 @@ class EmailReportTest(unittest.TestCase):
     subject, body = email_report.build_report_email(store, old_meta, new_meta, facts, fetcher=fake_fetch)
     self.assertIn("Dashboard updated", subject)
     self.assertIn("1 new merged PR", subject)
+    self.assertIn("Merged PRs newly added to dashboard (1)", body)
+    self.assertNotIn("New merged PRs (1)", body)
+    self.assertIn("CI Health &amp; Test Duration Insights (last 48h vs. baseline)", body)
     self.assertIn("#101", body)
     self.assertIn("test_slow", body)
     self.assertIn("test_brand_new", body)
-    self.assertIn("Worker Shard Imbalance", body)
+    self.assertIn("Worker Shard Imbalance (slowest worker sets suite wall time)", body)
     self.assertIn("Runner Queue Watchdog", body)
     self.assertIn("100% of 5 jobs waited 5+ min", body)
     self.assertIn('href="https://github.com/AI-Hypercomputer/maxtext/pull/101">#101</a>, merged PR)', body)
     self.assertIn("Flaky &amp; failed job retries", body)
+
+  def _setup_insights_store(
+      self,
+      store: Path,
+      pr_runs: list[tuple[int, int, str]],
+      *,
+      imbalance_pr: int | None = None,
+      slow_test_pr: int | None = None,
+      cross_pr_test_prs: tuple[int, ...] = (),
+      rescue_ts: str | None = None,
+  ) -> None:
+    """Writes minimal runs/pr/flaky view JSONs for testing 48h vs fallback insight titles."""
+    (store / "views/pr").mkdir(parents=True, exist_ok=True)
+    job_rows = []
+    if imbalance_pr is not None:
+      rid = next(r for r, pr, _ in pr_runs if pr == imbalance_pr)
+      job_rows = [
+          [rid, imbalance_pr, "cpu-unit", 1, 1620, "success"],
+          [rid, imbalance_pr, "cpu-unit", 2, 540, "success"],
+          [rid, imbalance_pr, "cpu-unit", 3, 540, "success"],
+      ]
+    (store / "views/runs-2026-11.json").write_text(
+        json.dumps(
+            {
+                "tables": {
+                    "runs": {
+                        "columns": ["run_id", "pr", "jobs_with_tests", "merged_at", "created_at"],
+                        "rows": [[rid, pr, 5, merged, merged] for rid, pr, merged in pr_runs],
+                    },
+                    "jobs": {
+                        "columns": ["run_id", "pr", "flavor", "worker", "run_seconds", "conclusion"],
+                        "rows": job_rows,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    if slow_test_pr is not None:
+      (store / "views/pr" / f"{slow_test_pr}.json").write_text(
+          json.dumps(
+              {
+                  "tables": {
+                      "tests": {
+                          "columns": ["flavor", "worker", "classname", "name", "duration"],
+                          "rows": [
+                              ["cpu-unit", 1, "pkg.Mod", "test_slow", 200.0],
+                              ["cpu-unit", 1, "pkg.Mod", "test_heavy_new", 45.0],
+                          ],
+                      }
+                  }
+              }
+          ),
+          encoding="utf-8",
+      )
+    rescues = [[rescue_ts, "tpu-unit (0)", True, 300]] if rescue_ts else []
+    rescue_tests = [
+        [1, pr, "cpu-unit (1)", 1, "cpu-unit", "cpu-unit", 1, "pkg.Mod", "test_flake", "failed", 10.0, "boom"]
+        for pr in cross_pr_test_prs
+    ]
+    (store / "views/flaky-2026-11.json").write_text(
+        json.dumps(
+            {
+                "tables": {
+                    "rescues": {"columns": ["created_at", "job_name", "rescued", "wasted_seconds"], "rows": rescues},
+                    "rescue_tests": {
+                        "columns": [
+                            "run_id",
+                            "pr",
+                            "job_name",
+                            "failed_attempt",
+                            "suite_id",
+                            "flavor",
+                            "worker",
+                            "classname",
+                            "name",
+                            "status",
+                            "duration",
+                            "failure_message",
+                        ],
+                        "rows": rescue_tests,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+  def test_insights_titles_say_last_48h_when_five_or_more_prs_in_window(self):
+    store = self.tmp / "normal48h"
+    pr_runs = [
+        (i, 200 + i, f"2026-11-26T{10 + i:02d}:00:00Z") for i in range(1, 7)
+    ]  # 6 PRs all within 48h of Nov 26 20:00
+    self._setup_insights_store(
+        store, pr_runs, imbalance_pr=206, slow_test_pr=206, rescue_ts="2026-11-26T18:00:00Z"
+    )
+    meta = {"generated_at": "2026-11-26T20:00:00Z", "pull_requests": {"206": {}}, "totals": {}}
+    fetcher = lambda url: json.dumps({"cpu-unit::pkg.Mod.test_slow": 60.0}) if url.endswith("baseline.json") else None
+
+    _, body = email_report.build_report_email(store, meta, meta, {"exit_code": 0}, fetcher=fetcher)
+    self.assertIn("CI Health &amp; Test Duration Insights (last 48h vs. baseline)", body)
+    self.assertIn("Slowed Tests (vs. per_test_baseline.json)", body)
+    self.assertIn("New Heavy Tests (&gt;=30s, not yet in baseline)", body)
+    self.assertIn("Worker Shard Imbalance (slowest worker sets suite wall time)", body)
+    self.assertNotIn("merged PRs with test jobs", body)
+
+  def test_insights_titles_disclose_fallback_to_last_8_prs_when_under_five_in_48h(self):
+    store = self.tmp / "fallback8"
+    # 7 PRs older than 48h + 1 PR inside 48h -> triggers fallback to last 8 merged PRs with test jobs.
+    pr_runs = [(i, 300 + i, f"2026-11-25T{10 + i:02d}:00:00Z") for i in range(1, 9)]
+    pr_runs.append((9, 309, "2026-11-28T01:47:00Z"))
+    self._setup_insights_store(
+        store,
+        pr_runs,
+        imbalance_pr=309,
+        slow_test_pr=309,
+        cross_pr_test_prs=(302, 309),
+        rescue_ts="2026-11-29T10:00:00Z",
+    )
+    meta = {"generated_at": "2026-11-29T21:21:00Z", "pull_requests": {"309": {}}, "totals": {}}
+    fetcher = lambda url: json.dumps({"cpu-unit::pkg.Mod.test_slow": 60.0}) if url.endswith("baseline.json") else None
+
+    groups = email_report.build_ci_insights(store, meta, fetcher=fetcher)
+    titles = [title for title, _ in groups]
+    self.assertIn("Slowed Tests (last 8 merged PRs with test jobs, vs. per_test_baseline.json)", titles)
+    self.assertIn("New Heavy Tests (last 8 merged PRs with test jobs; >=30s, not yet in baseline)", titles)
+    self.assertIn("Worker Shard Imbalance (last 8 merged PRs with test jobs; slowest worker sets suite wall time)", titles)
+    self.assertIn("Failures, Flaky Rescues & Benchmark Suite Shifts (48h retries & benchmarks)", titles)
+
+    _, body = email_report.build_report_email(store, meta, meta, {"exit_code": 0}, fetcher=fetcher)
+    self.assertIn(
+        "CI Health &amp; Test Duration Insights "
+        "(PR insights: last 8 merged PRs with test jobs; queue &amp; health: last 48h)",
+        body,
+    )
+    self.assertNotIn("CI Health &amp; Test Duration Insights (last 48h vs. baseline)", body)
+    self.assertIn("Cross-PR failing test (last 8 merged PRs with test jobs):", body)
+
+  def test_insights_title_stays_48h_when_fallback_emits_no_pr_insights(self):
+    store = self.tmp / "fallback_no_pr_lines"
+    pr_runs = [(i, 400 + i, f"2026-11-25T{10 + i:02d}:00:00Z") for i in range(1, 9)]
+    self._setup_insights_store(store, pr_runs, rescue_ts="2026-11-29T10:00:00Z")
+    meta = {"generated_at": "2026-11-29T21:21:00Z", "pull_requests": {}, "totals": {}}
+
+    _, body = email_report.build_report_email(store, meta, meta, {"exit_code": 0}, fetcher=lambda url: None)
+    self.assertIn("CI Health &amp; Test Duration Insights (last 48h vs. baseline)", body)
+    self.assertIn("Failures, Flaky Rescues &amp; Benchmark Suite Shifts (last 48h)", body)
+
+  def test_insights_fallback_uses_actual_pr_count_when_fewer_than_eight_exist(self):
+    store = self.tmp / "fallback_small"
+    pr_runs = [(1, 501, "2026-11-20T10:00:00Z")]
+    self._setup_insights_store(store, pr_runs, imbalance_pr=501)
+    meta = {"generated_at": "2026-11-29T21:21:00Z", "pull_requests": {"501": {}}, "totals": {}}
+
+    _, body = email_report.build_report_email(store, meta, meta, {"exit_code": 0}, fetcher=lambda url: None)
+    self.assertIn("PR insights: last 1 merged PR with test jobs; queue &amp; health: last 48h", body)
+    self.assertIn("Worker Shard Imbalance (last 1 merged PR with test jobs;", body)
 
   def test_run_sends_8h_digest_saves_email_state_and_skips_4h_tick(self):
     self.objects.put(

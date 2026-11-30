@@ -650,6 +650,20 @@ class Tick:
     except store_module.StoreError as error:
       _warn(f"WARNING: the stored runs could not be read for their merge state ({error}).")
       return {}
+    # A run has one row per attempt and `_store_merge` writes only the latest attempt, while a pull request
+    # also keeps earlier runs from prior pushes. Record each pull request's highest run id that already has
+    # `pr_merged_at` so neither earlier attempts of a merged run nor older runs of an already-merged pull
+    # request stay in `waiting` and loop every tick.
+    merged_run_by_pr: dict[int, int] = {}
+    for payload in stored:
+      number = payload.get("pr_number")
+      if payload.get("event") != runs.EVENT_PULL_REQUEST or number is None or not payload.get("pr_merged_at"):
+        continue
+      pr = int(number)
+      run_id = int(payload.get("run_id") or 0)
+      if run_id > merged_run_by_pr.get(pr, 0):
+        merged_run_by_pr[pr] = run_id
+
     for payload in stored:
       number = payload.get("pr_number")
       if payload.get("event") != runs.EVENT_PULL_REQUEST or number is None or payload.get("pr_merged_at"):
@@ -657,9 +671,12 @@ class Tick:
       created = payload.get("created_at")
       if not created or str(created) < cutoff:
         continue
+      pr = int(number)
       run_id = int(payload.get("run_id") or 0)
-      if run_id > waiting.get(int(number), 0):
-        waiting[int(number)] = run_id
+      if run_id <= merged_run_by_pr.get(pr, 0):
+        continue
+      if run_id > waiting.get(pr, 0):
+        waiting[pr] = run_id
       flag = payload.get(runs.SUPERSEDED_FIELD)
       if flag is not None:
         self._stored_superseded[run_id] = self._stored_superseded.get(run_id, False) or bool(flag)

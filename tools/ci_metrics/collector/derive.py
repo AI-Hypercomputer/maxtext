@@ -477,13 +477,14 @@ def find_rescues(attempts_jobs: Mapping[Any, Sequence[Job]]) -> list[Rescue]:
 def _rescue_pairs(
     observations: Sequence[tuple[int, Job]],
 ) -> list[tuple[tuple[int, Job], tuple[int, Job]]]:
-  """Pairs each failure with the next attempt that ran the job to a verdict and passed."""
+  """Pairs the first failure of each failure streak with the next attempt that passed."""
   pairs: list[tuple[tuple[int, Job], tuple[int, Job]]] = []
   pending: tuple[int, Job] | None = None
   for observation in observations:
     conclusion = observation[1].get("conclusion")
     if conclusion == FAILURE_CONCLUSION:
-      pending = observation
+      if pending is None:
+        pending = observation
     elif conclusion == SUCCESS_CONCLUSION and pending is not None:
       pairs.append((pending, observation))
       pending = None
