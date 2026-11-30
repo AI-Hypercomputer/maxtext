@@ -143,6 +143,7 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <input type="date" id="d-from" style="font:500 14px/1 var(--font);background:var(--elevated);color:var(--ink);border:1px solid var(--border);padding:5px 8px;border-radius:6px;color-scheme:light">
 <span style="color:var(--muted);font-size:13px">to</span>
 <input type="date" id="d-to" style="font:500 14px/1 var(--font);background:var(--elevated);color:var(--ink);border:1px solid var(--border);padding:5px 8px;border-radius:6px;color-scheme:light">
+<span style="color:var(--muted);font-size:12px;font-weight:600">UTC</span>
 <button onclick="$('#date-range').value='custom';setRange()" style="font:600 13px var(--font);background:var(--accent);color:#090D16;border:none;padding:5px 12px;border-radius:6px;cursor:pointer">Apply</button>
 <button onclick="$('#date-custom').style.display='none';$('#date-range').style.display='';$('#date-range').value='14';setRange()" style="font:500 13px var(--font);background:none;border:1px solid var(--border);color:var(--muted);padding:5px 8px;border-radius:6px;cursor:pointer">✕</button>
 </div>
@@ -161,7 +162,7 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <div id="page-main">
 <div class="card hero">
 <div class="ct">Main branch · run time per merged pull request</div>
-<div style="font-size:13px;color:var(--ink2);margin-bottom:8px" data-guide="timeline">This chart shows how long CI took on every merged pull request on main, and which phase of the run — build, queue wait, setup, or a device's tests — took the time. <span class="g-more">Overlapping runs, in the hover card, counts how many other runs of this pipeline were in flight at the same moment as this one, whatever started them. More runs at once means more jobs competing for the same runners. Bars run from the oldest merged pull request on the left to the newest on the right. The pull request number under each bar opens that pull request on GitHub in a new tab; its merge date is under it. The chart below breaks the same runs down by worker suite. Each device column is that device's slowest job, drawn phase by phase, because the jobs of a device run at the same time and the slowest one is what the run waits for. A mark above a bar repeats its state: ▲ means the run was slower than recent runs, ✕ means it failed, ↻ means a job passed only when re-run. Hover a mark for its numbers; zoom in and it grows into a two-line label.</span></div>
+<div style="font-size:13px;color:var(--ink2);margin-bottom:8px" data-guide="timeline">This chart shows how long CI took on every merged pull request on main, and which phase of the run — build, queue wait, setup, or a device's tests — took the time. <span class="g-more">Overlapping runs, in the hover card, counts how many other runs of this pipeline were in flight at the same moment as this one, whatever started them. More runs at once means more jobs competing for the same runners. Bars are ordered by CI run start time (UTC), oldest on the left to newest on the right. The pull request number under each bar opens that pull request on GitHub in a new tab; the date its CI run started (UTC) is under it. The chart below breaks the same runs down by worker suite. Each device column is that device's slowest job, drawn phase by phase, because the jobs of a device run at the same time and the slowest one is what the run waits for. A mark above a bar repeats its state: ▲ means the run was slower than recent runs, ✕ means it failed, ↻ means a job passed only when re-run. Hover a mark for its numbers; zoom in and it grows into a two-line label.</span></div>
 <div class="leg">
 <span><i style="background:var(--bld)"></i>Build package</span>
 <span><i style="background:var(--q)"></i>Queue wait</span>
@@ -183,7 +184,7 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <div class="card gradient-hero"><div class="ct">Test run time by device</div><div id="devlines-meta" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div><div id="devlines"></div></div>
 <div class="card hero gradient-hero">
 <div class="ct">Worker time per merged pull request</div>
-<div style="font-size:13px;color:var(--ink2);margin-bottom:8px" data-guide="worker">This chart shows where each merged pull request's CI time went, one bar per device lane. <span class="g-more">Each bar shows the total time: jobs run side by side, so the bar height is the slowest one, not the sum. "Time shown" picks which minutes count: the tests on their own, or the wait for a free runner and the setup as well. Bars run from the oldest merged pull request on the left to the newest on the right. A red cross above a bar marks a failure: in the all-lanes view the run itself failed, and in a single suite's view one of that suite's workers failed on that run. Hover a lane to follow it across all pull requests. Click a bar to list every suite's time in that run. Pick one suite from the dropdown to see one bar per worker instead. The pull request number under each bar opens that pull request on GitHub in a new tab; its merge date is under it.</span></div>
+<div style="font-size:13px;color:var(--ink2);margin-bottom:8px" data-guide="worker">This chart shows where each merged pull request's CI time went, one bar per device lane. <span class="g-more">Each bar shows the total time: jobs run side by side, so the bar height is the slowest one, not the sum. "Time shown" picks which minutes count: the tests on their own, or the wait for a free runner and the setup as well. Bars are ordered by CI run start time (UTC), oldest on the left to newest on the right. A red cross above a bar marks a failure: in the all-lanes view the run itself failed, and in a single suite's view one of that suite's workers failed on that run. Hover a lane to follow it across all pull requests. Click a bar to list every suite's time in that run. Pick one suite from the dropdown to see one bar per worker instead. The pull request number under each bar opens that pull request on GitHub in a new tab; the date its CI run started (UTC) is under it.</span></div>
 <div id="wk-chips" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"></div>
 <div id="wk-meta" style="font-size:12px;color:var(--muted);margin-bottom:6px"></div>
 <div id="worker-chart" style="overflow-x:auto"></div>
@@ -384,7 +385,26 @@ let TIMES={'4908':'Aug 20 12:04','4910':'Aug 20 08:03','4912':'Aug 19 23:41','49
     PROBE_Q[c.hash]=probeBump[c.hash]||{tpu:2+((seed>>1)%3),gpu:1,cpu:(seed%4===0)?1:0};
   });
 })();
-function timeAgo(t){const p=(t||'').split(' ');if(p.length<2)return t||'';const d=new Date(p[0]+' '+p[1]+' 2026 '+(p[2]||'00:00'));const h=Math.round((new Date('2026-08-20T12:00:00').getTime()-d.getTime())/3600000);if(h<1)return 'just now';if(h<48)return h+'h ago';return Math.round(h/24)+'d ago'}
+let LIVE_DATA=false;
+let RUN_TEST_COUNTS=dict();
+let MERGED_TIMES=dict();
+const MONTH_IDX={Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11};
+function parseUtcStamp(t,year){
+  const p=String(t||'').trim().split(/\s+/);
+  if(p.length<2||!(p[0] in MONTH_IDX))return null;
+  const day=parseInt(p[1],10);
+  const hm=(p[2]||'00:00').split(':');
+  return new Date(Date.UTC(year||2026,MONTH_IDX[p[0]],day,parseInt(hm[0],10)||0,parseInt(hm[1],10)||0));
+}
+function timeAgo(t,iso){
+  const d=iso?new Date(iso):parseUtcStamp(t,2026);
+  if(!d||isNaN(d))return t||'';
+  const ref=LIVE_DATA?TODAY.getTime():Date.UTC(2026,7,20,12,0);
+  const h=Math.round((ref-d.getTime())/3600000);
+  if(h<1)return 'just now';
+  if(h<48)return h+'h ago';
+  return Math.round(h/24)+'d ago';
+}
 
 // ============ HELPERS ============
 const $=s=>document.querySelector(s);
@@ -392,18 +412,18 @@ const $$=s=>document.querySelectorAll(s);
 let HW='all';
 
 // Date filter: splits COMMITS into current window + baseline (prior period of same length)
-// ---- One date range for the whole page (2026-08-31). Mock today is 2026-08-20.
-let TODAY=new Date(2026,7,20);   // replaced by meta.json generated_at when real data loads
-// merge time of a detailed commit (prTime parses 'Aug 20 12:04'); null when the mock has no time for it
-function commitDate(c){return TIMES[c.hash]?prTime(c.hash):null}
+// ---- One date range for the whole page (UTC). Mock today is 2026-08-20T00:00:00Z.
+let TODAY=new Date(Date.UTC(2026,7,20));   // replaced by meta.json generated_at when real data loads
+// CI run start time of a detailed commit (prTime parses UTC ISO or mock 'Aug 20 12:04'); null when missing
+function commitDate(c){return (TIME_ISO[c.hash]||TIMES[c.hash])?prTime(c.hash):null}
 function getRange(){
   const sel=$('#date-range');
   let from=null,to=null,days=14,label='The last 14 days',custom=false;
   if(sel&&sel.value==='custom'){
     custom=true;
     const f=$('#d-from'),g=$('#d-to');
-    from=f&&f.value?new Date(f.value+'T00:00:00'):null;
-    to=g&&g.value?new Date(g.value+'T23:59:59'):null;
+    from=f&&f.value?new Date(f.value+'T00:00:00Z'):null;
+    to=g&&g.value?new Date(g.value+'T23:59:59.999Z'):null;
     label='The selected date range';
     days=from&&to?Math.max(1,Math.round((to-from)/86400000)):14;
   }else{
@@ -459,8 +479,8 @@ function rangeMedian(wcsAll){
 }
 // Clickable commit link HTML
 // X-axis label for one merged pull request: the hash is a link to the pull request on GitHub
-// (new tab, marked with the same arrow as every other external link); the merge date and time
-// sit on two lines beneath it. Used by both bar charts.
+// (new tab, marked with the same arrow as every other external link); the CI run start date (UTC)
+// sits beneath it. Used by both bar charts.
 function prAxisLabel(svg,ns,cx,y,hash){
   const mk=(t,a)=>{const e=document.createElementNS(ns,t);for(const[k,v]of Object.entries(a))e.setAttribute(k,String(v));return e};
   const a=mk('a',{href:`https://github.com/${REPO}/pull/${hash}`,target:'_blank',rel:'noopener','class':'axlink'});
@@ -1004,7 +1024,20 @@ function showTip(c,ci,wcs,med,e){
   // Jobs per category
   const tpuCount=tpuJobs.length,gpuCount=gpuJobs.length,cpuCount=cpuJobs.length;
 
+  const runStartTxt=TIMES[c.hash]?`<span style="white-space:nowrap">Run started ${esc(TIMES[c.hash])} UTC</span>`:'';
+  const mergedTxt=MERGED_TIMES[c.hash]?`<span style="white-space:nowrap">Merged ${esc(MERGED_TIMES[c.hash])} UTC</span>`:'';
+  const datesLine=[runStartTxt,mergedTxt].filter(Boolean).join(' · ');
+  let testCountTxt='';
+  if(c.exact){
+    const rtc=RUN_TEST_COUNTS[String(RUN_IDS[c.hash]||'')];
+    if(rtc&&rtc.total>0)testCountTxt=`${rtc.total.toLocaleString('en-US')} tests across all jobs`;
+  }else{
+    let t=0;jobs.filter(j=>['tpu','gpu','cpu'].includes(j.cat)).forEach(j=>{const tc=TEST_COUNTS[j.id];if(tc)t+=tc.total});
+    if(t>0)testCountTxt=`${t} tests across all jobs`;
+  }
+
   tip.innerHTML=`<div class="th">${esc(c.pr)} ${esc(c.title)}</div>
+${datesLine?`<div style="font-size:12px;color:var(--muted);margin-bottom:3px">${datesLine}</div>`:''}
 <div style="font-size:13px;color:var(--muted);margin-bottom:8px">${c.attempts>1?esc(c.attempts)+' attempts · ':''}${esc(c.concurrent)} pipeline runs overlapped it</div>
 <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
 <span style="font-size:13px;color:var(--ink2)">Wall-clock time</span>
@@ -1029,9 +1062,9 @@ ${laneMark('TPU',tpuJobs)}
 ${laneMark('GPU',gpuJobs)}
 ${laneMark('CPU',cpuJobs)}
 </div>
-<div style="font-size:12px;color:var(--muted);margin-top:2px">${(()=>{let t=0;jobs.filter(j=>['tpu','gpu','cpu'].includes(j.cat)).forEach(j=>{const tc=TEST_COUNTS[j.id];if(tc)t+=tc.total});return t>0?t+' tests across all jobs':'';})()}</div>
 ${stChip}
 </div>
+${testCountTxt?`<div style="font-size:12px;color:var(--muted);margin-top:4px">${testCountTxt}</div>`:''}
 ${delta===null?'':`<div style="font-size:13px;font-weight:600;color:${dColor};text-align:right;margin-top:4px">${delta>0?'+':''}${delta}m vs median</div>`}
 <div style="font-size:12px;color:var(--muted);text-align:center;margin-top:6px;padding-top:6px;border-top:1px solid var(--grid)">${jobs.length?`click the bar to see all ${jobs.length} jobs →`:'no TPU, GPU, CPU or build job is listed for this run · click the bar for its details →'}</div>`;
   tip.style.display='block';moveTip(e);
@@ -1053,7 +1086,9 @@ function openModal(c,ci,wcs,med){
   const commitUrl=`https://github.com/${REPO}/commit/${c.hash}`;
   const trigger=TRIGGERS[c.hash]||'unknown';
   const time=TIMES[c.hash]||'';
-  const ago=timeAgo(time);
+  const ago=timeAgo(time,TIME_ISO[c.hash]);
+  const mergedTime=MERGED_TIMES[c.hash]||'';
+  const runTc=c.exact?(RUN_TEST_COUNTS[String(runId)]||null):null;
 
   const catOrder=['infra','build','tpu','gpu','cpu'];
   const catNames={infra:'Infrastructure',build:'Build',tpu:'TPU Tests',gpu:'GPU Tests',cpu:'CPU Tests'};
@@ -1088,7 +1123,7 @@ function openModal(c,ci,wcs,med){
       const jUrl=`${runUrl}/jobs/${runId*100+jobIdx}`;
       const rid='xrow-'+c.hash+'-'+jobIdx;
       const steps=split?(STEPS[j.id]||STEPS[j.cat]||STEPS.infra):null;
-      const tc=TEST_COUNTS[j.id];
+      const tc=c.exact?(runTc&&runTc.byFlavor[j.id.split('#')[0]]||null):TEST_COUNTS[j.id];
 
       // Step breakdown HTML
       let stepHtml='<div id="'+esc(rid)+'" style="display:none;padding:8px 0 8px 24px;background:rgba(0,0,0,0.2);border-bottom:1px solid var(--grid)">';
@@ -1128,8 +1163,9 @@ function openModal(c,ci,wcs,med){
       // Test summary (if test job)
       if(!tc&&j.r>0&&/Pathways/.test(j.name)){stepHtml+=`<div style="font-size:12px;color:var(--muted);margin-top:6px">No test-result file: the Pathways jobs run pytest without JUnit output, so no test counts exist for them.</div>`;}
       if(tc&&j.r>0){
+        const scopeNote=tc.workers>1?` (suite total across ${tc.workers} workers)`:' total';
         stepHtml+=`<div style="margin-top:6px;padding:6px 8px;background:var(--elevated);border-radius:6px;font-size:13px">
-<span style="color:var(--good)">${tc.pass} ✓</span> <span style="color:${tc.fail?'var(--crit)':'var(--muted)'}">${tc.fail} ✕</span> <span style="color:var(--muted)">${tc.skip} skip</span> · ${tc.total} tests total</div>`;
+<span style="color:var(--good)">${tc.pass} ✓</span> <span style="color:${tc.fail?'var(--crit)':'var(--muted)'}">${tc.fail} ✕</span> <span style="color:var(--muted)">${tc.skip} skip</span> · ${tc.total} tests${scopeNote}</div>`;
       }
       if(j.r===0&&j.status==='fail'){
         stepHtml+=`<div style="margin-top:6px;padding:6px 8px;background:var(--tint-crit);border-radius:6px;font-size:13px;color:var(--crit)">Job timed out in queue — no tests executed</div>`;
@@ -1188,7 +1224,7 @@ ${split?`<td class="mono" style="font-size:13px">${sImg}m</td><td class="mono" s
 <h2>${esc(c.pr)} ${esc(c.title)}</h2>
 <div class="sub">
 ${stChip} · <span class="mono">${Math.round(wc.total)}m total</span> · ${delta===null?'':`${delta>0?'+':''}${delta}m vs median · `}${esc(c.concurrent)} pipeline runs overlapped it · ${wc.bottleneck?`bottleneck: <span style="color:${CAT_COLORS[wc.bottleneck]};font-weight:700">${wc.bottleneck.toUpperCase()}</span>`:'no TPU, GPU or CPU test ran'}
-<br><span style="color:var(--muted)">${trigger==='pull_request'?'Run of a merged pull request':'Scheduled run'} · ${time} (${ago}) · run #${esc(runId)}</span>
+<br><span style="color:var(--muted)">${trigger==='pull_request'?'Run of a merged pull request':'Scheduled run'} · ${time?`started ${esc(time)} UTC (${esc(ago)})`:''}${mergedTime?` · merged ${esc(mergedTime)} UTC`:''} · run #${esc(runId)}</span>
 </div>
 <div style="display:flex;gap:8px;margin-top:6px">
 <a href="${esc(safeUrl(runUrl))}" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent);text-decoration:none;border:1px solid rgba(6,182,212,0.3);padding:3px 8px;border-radius:5px">View run ↗</a>
@@ -1277,7 +1313,7 @@ function renderDevLines(){
   if(!phases.some(p=>p.key===DEV_PHASE))DEV_PHASE=phases[0].key;   // a chip that is gone cannot stay selected
   const phase=phases.find(p=>p.key===DEV_PHASE)||phases[0];
   const fmt=v=>v>=10?String(Math.round(v)):String(Math.round(v*10)/10);
-  if(meta)meta.innerHTML=`<div style="font-size:13px;color:var(--ink2);margin-bottom:4px" data-guide="devlines">This chart shows how many minutes the TPU, GPU and CPU test jobs spent ${phase.plain} on each merged pull request. One line per device, one point per pull request. <span class="g-more">Each point adds up every test job of that device in that run, so a device with more jobs shows more minutes. The chips below switch the phase: ${phases.map(p=>p.chip).join(', ')}. Hover a chip for what it counts. Click a point to open that run. The pull request number under each point opens it on GitHub; its merge date is under it. Drag across the chart to zoom into a range and double-click to reset.</span></div>
+  if(meta)meta.innerHTML=`<div style="font-size:13px;color:var(--ink2);margin-bottom:4px" data-guide="devlines">This chart shows how many minutes the TPU, GPU and CPU test jobs spent ${phase.plain} on each merged pull request. One line per device, one point per pull request. <span class="g-more">Each point adds up every test job of that device in that run, so a device with more jobs shows more minutes. The chips below switch the phase: ${phases.map(p=>p.chip).join(', ')}. Hover a chip for what it counts. Click a point to open that run. The pull request number under each point opens it on GitHub; the date its CI run started (UTC) is under it. Drag across the chart to zoom into a range and double-click to reset.</span></div>
 ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></div>
 <div style="margin-top:4px"><span style="color:var(--tpu)">■</span> TPU <span style="color:var(--gpu);margin-left:8px">■</span> GPU <span style="color:var(--cpu);margin-left:8px">■</span> CPU <span style="color:#EF4444;margin-left:12px;font-weight:700">✕</span> Failed before tests started <span style="color:#F59E0B;margin-left:12px">○</span> Slower than usual</div>`:''}`;
   host.innerHTML='';
@@ -1428,7 +1464,7 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
   const lastX=xOf(0);
   eps.forEach(p=>{el('text',{x:lastX+8,y:p.y+3,'font-size':'12','font-weight':'700',fill:p.color,'font-family':'var(--mono)',opacity:p.op}).textContent=p.label+' '+(p.none?'—':fmt(p.v)+'m')});
 
-  // X labels — every merged pull request: linked hash, merge date and time (same helper as the bar charts)
+  // X labels — every merged pull request: linked hash and CI run start date (UTC) (same helper as the bar charts)
   VIEW.forEach((c,vi)=>{prAxisLabelAuto(svg,ns,xOf(vi),H-B,c.hash,sp)});
 
   // Tooltip follows the mouse and stays inside the viewport
@@ -1450,7 +1486,7 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
       const rows=DEVS.map(d=>({...d,...series[d.key][ai],anom:anomFlags[d.key][ai]})).sort((a,b)=>b.v-a.v);
       const tipEl=$('#tip');
       tipEl.innerHTML=`<div style="font-weight:700;font-size:15px;margin-bottom:2px">#${esc(c.hash)} ${esc(c.title)}</div>
-<div style="font-size:13px;color:var(--muted);margin-bottom:8px">${esc(c.pr)} · ${phase.chip} minutes per device, every test job listed</div>
+<div style="font-size:13px;color:var(--muted);margin-bottom:8px">${esc(c.pr)}${TIMES[c.hash]?' · '+esc(TIMES[c.hash])+' UTC':''} · ${phase.chip} minutes per device, every test job listed</div>
 ${rows.map((r,ri)=>{
   const expand=HW==='all'||HW===r.key;
   return `<div style="display:flex;justify-content:space-between;gap:14px;padding:3px 0;border-top:1px solid var(--grid)">
@@ -1537,15 +1573,14 @@ ${rows.map((r,ri)=>{
 let TIME_ISO={};  // hash -> full timestamp, filled from the runs view; empty on the mock path
 function prTime(h){
   if(TIME_ISO[h])return new Date(TIME_ISO[h]);
-  const p=(TIMES[h]||'Aug 17 00:00').split(' ');
-  return new Date(p[0]+' '+p[1]+' 2026 '+(p[2]||'00:00'));  // the sample data is all one year
+  return parseUtcStamp(TIMES[h]||'Aug 17 00:00',2026);  // the sample data is all one year (UTC)
 }
-// Display form of a merge date: 'Aug 17' becomes '08/17'. TIMES keeps the month name
+// Display form of a UTC run-start date: 'Aug 17' becomes '08/17'. TIMES keeps the month name
 // because thDateOf() parses it back into a Date; only what the charts print changes.
 const MONTH_NUM={Jan:'01',Feb:'02',Mar:'03',Apr:'04',May:'05',Jun:'06',Jul:'07',Aug:'08',Sep:'09',Oct:'10',Nov:'11',Dec:'12'};
 function dayNum(s){const p=String(s||'').split(' ');const m=MONTH_NUM[p[0]];return m?m+'/'+String(p[1]||'').padStart(2,'0'):String(s||'')}
 function prDay(h){return dayNum((TIMES[h]||'').split(' ').slice(0,2).join(' '))}  // '08/17'
-function rangeCovers(w,list){return list.length?`${w.label} covers ${list.length} merged pull request${list.length===1?'':'s'}, #${esc(list[list.length-1].hash)} (${prDay(list[list.length-1].hash)}) to #${esc(list[0].hash)} (${prDay(list[0].hash)})`:`${w.label} holds no merged pull requests`}
+function rangeCovers(w,list){return list.length?`${w.label} covers ${list.length} merged pull request${list.length===1?'':'s'}, #${esc(list[list.length-1].hash)} (${prDay(list[list.length-1].hash)}) to #${esc(list[0].hash)} (${prDay(list[0].hash)}) UTC`:`${w.label} holds no merged pull requests`}
 
 
 // ============ PAGE SWITCH ============
@@ -2098,7 +2133,7 @@ ${['tpu','gpu','cpu','build','infra'].map(cat=>`<optgroup label="${catLabel[cat]
           r.addEventListener('mousemove',ev=>{
             if(n>1)svg.querySelectorAll('[data-wk]').forEach(nd=>nd.setAttribute('opacity',+nd.getAttribute('data-wk')===k?'1':'0.3'));
             tEl.innerHTML=`<div style="font-weight:700;font-size:14px;margin-bottom:2px">#${esc(c.hash)} ${esc(c.title)}</div>
-<div style="font-size:13px;color:var(--ink2);margin-bottom:2px">${esc(ent.name)}${n>1?' · '+wk.name:''}</div>
+<div style="font-size:13px;color:var(--ink2);margin-bottom:2px">${esc(ent.name)}${n>1?' · '+wk.name:''}${TIMES[c.hash]?' · '+esc(TIMES[c.hash])+' UTC':''}</div>
 ${wk&&wk.machine?`<div class="mono" style="font-size:12px;color:var(--muted);margin-bottom:6px">${esc(wk.machine)}</div>`:'<div style="margin-bottom:6px"></div>'}
 ${breakdown(wk,sl.label)}
 <div style="display:flex;justify-content:space-between;gap:14px;font-size:14px;font-weight:700;border-top:1px solid var(--grid);margin-top:4px;padding-top:4px"><span>This worker</span><span class="mono" style="color:${wk.status==='fail'?'var(--crit)':'var(--ink)'}">${wk.tot.toFixed(1)}m</span></div>
@@ -2171,7 +2206,7 @@ ${wk.status==='fail'?'<div style="font-size:12px;color:var(--crit);margin-top:4p
         r.addEventListener('mousemove',ev=>{
           svg.querySelectorAll('[data-gid]').forEach(nd=>nd.setAttribute('opacity',nd.getAttribute('data-gid')===L.key?nd.getAttribute('data-op'):'0.22'));
           tEl.innerHTML=`<div style="font-weight:700;font-size:14px;margin-bottom:2px">${L.label} lane</div>
-<div style="font-size:13px;color:var(--ink2)">#${esc(c.hash)} · ${p.n} job${p.n===1?'':'s'} · ${WK_MEASURE==='wall'?'the slowest one is drawn':'all of them added up'}</div>
+<div style="font-size:13px;color:var(--ink2)">#${esc(c.hash)}${TIMES[c.hash]?' · '+esc(TIMES[c.hash])+' UTC':''} · ${p.n} job${p.n===1?'':'s'} · ${WK_MEASURE==='wall'?'the slowest one is drawn':'all of them added up'}</div>
 ${WK_MEASURE==='wall'&&p.lead?`<div class="mono" style="font-size:12px;color:var(--muted);margin-bottom:6px">${esc((JOBS.find(j=>j.id===p.lead)||{}).name||p.lead)}${p.lb?' · '+esc(p.lb):''}</div>`:'<div style="margin-bottom:6px"></div>'}
 ${breakdown(p,sl.label)}
 <div style="display:flex;justify-content:space-between;gap:14px;font-size:14px;font-weight:700;border-top:1px solid var(--grid);margin-top:4px;padding-top:4px"><span>This lane</span><span class="mono">${p.tot.toFixed(1)}m</span></div>
@@ -2244,7 +2279,7 @@ function flakyCellTip(evt,id,idx){
   const fObj=(j.fails||[]).find(p=>thIdxOf(p.pr)===idx);
   const f=!!fObj;
   const tEl=$('#tip');
-  const head=`<div style="font-weight:700;font-size:13px;margin-bottom:2px">${esc(c.pr)} &middot; ${dayNum(c.date)}</div><div style="font-size:12px;color:var(--muted);margin-bottom:4px">${esc(j.name)}</div>`
+  const head=`<div style="font-weight:700;font-size:13px;margin-bottom:2px">${esc(c.pr)} &middot; ${dayNum(c.date)} UTC</div><div style="font-size:12px;color:var(--muted);margin-bottom:4px">${esc(j.name)}</div>`
     +(RUNNER_LABELS[j.id]?`<div class="mono" style="font-size:12px;color:var(--muted);margin-bottom:4px">${esc(RUNNER_LABELS[j.id])}</div>`:'');
   // Only this run of this job: which tests failed on the first attempt (from the JUnit report of attempt 1).
   const CAP=6;
@@ -2280,12 +2315,12 @@ function flakyCellTip(evt,id,idx){
   tEl.style.left=lx+'px';tEl.style.top=Math.max(8,evt.clientY-14)+'px';
 }
 function flakyTipHide(){const tEl=$('#tip');tEl.style.display='none';tEl.style.maxWidth=''}
-function thDateOf(s){const p=s.split(' ');const mm={Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11}[p[0]];return new Date(2026,mm,parseInt(p[1],10))}
-// Window for the re-run card, driven by the header date selector (mock "today" = Aug 20).
+function thDateOf(s){const p=String(s||'').trim().split(/\s+/);const mm=MONTH_IDX[p[0]];return mm===undefined?new Date(NaN):new Date(Date.UTC(2026,mm,parseInt(p[1],10)))}
+// Window for the re-run card, driven by the header date selector (UTC; mock "today" = Aug 20 UTC).
 function flakyCalc(){
   const sel=$('#date-range');
   const R=getRange();const from=R.from,to=R.to,label=R.label;
-  const idxs=[];TH_COMMITS.forEach((c,i)=>{const d=thDateOf(c.date);if((!from||d>=from)&&(!to||d<=to))idxs.push(i)});
+  const idxs=[];TH_COMMITS.forEach((c,i)=>{const d=TIME_ISO[c.hash]?new Date(TIME_ISO[c.hash]):thDateOf(c.date);if(R.has(d))idxs.push(i)});
   const iset=new Set(idxs);
   const rows=RESCUES.map(j=>{
     const evIn=j.events.filter(e=>iset.has(thIdxOf(e.pr)));
@@ -2300,6 +2335,8 @@ function flakyCalc(){
   return{idxs,iset,n:idxs.length,rows,label,inRange,days:R.days,custom:R.custom};
 }
 let FLAKY_MODE='pr';
+let DOCKER_ALL=false;
+function dockerShowAll(v){DOCKER_ALL=v;renderFlaky()}
 let SCHED_COMMITS=[],SCHED_RESCUES=[],SCHED_FLAKY_TESTS=[],DOCKER_WORKFLOWS=[],DOCKER_RESCUES=[],RAW_QUEUE=[],INSIGHTS_VIEW=null;
 function setFlakyMode(m){FLAKY_MODE=m;renderFlaky()}
 function renderFlakyModeBar(){
@@ -2323,7 +2360,9 @@ function renderFlaky(){
   const totE=cal.rows.reduce((a,r)=>a+r.evIn.length,0);
   const totW=Math.round(cal.rows.reduce((a,r)=>a+r.evIn.reduce((x,e)=>x+(e.wasted||0),0),0));
   const listed=cal.rows.filter(r=>r.evIn.length>0||r.failIn.length>0).sort((a,b)=>b.rate-a.rate||(b.failIn.length-a.failIn.length));
-  const others=JOBS.length-listed.length;
+  const catalogIds=new Set(JOBS.map(j=>j.id));
+  const listedInCatalog=LIVE_DATA?listed.filter(r=>catalogIds.has(r.j.id)).length:listed.length;
+  const others=Math.max(0,JOBS.length-listedInCatalog);
   const gated=n<10;
   const first=TH_COMMITS[cal.idxs[0]],last=TH_COMMITS[cal.idxs[cal.idxs.length-1]];
   // One cell per merged pull request. Squeezing forty of them into the column
@@ -2344,39 +2383,53 @@ function renderFlaky(){
   // which the cell loop picks first.
   const totF=listed.reduce((a,r)=>{
     const rescued=new Set(r.evIn.map(e=>e.pr));
-    return a+r.failIn.filter(p=>!rescued.has(p)).length;
+    return a+r.failIn.filter(p=>!rescued.has(p.pr)).length;
   },0);
-  let h=`<div style="font-size:14px;color:var(--ink);margin-bottom:10px">${cal.label}: <b>${n} merged pull requests</b> checked. <b>${totE}</b> test${totE===1?'':'s'} failed on first try but passed when re-run.</div>`;
-  // Summary first: the flakiest tests in this window, most re-runs first (the job strips follow as the detail)
+  let h=`<div style="font-size:14px;color:var(--ink);margin-bottom:10px">${cal.label}: <b>${n} merged pull request${n===1?'':'s'}</b> checked. <b>${totE}</b> job${totE===1?'':'s'} failed on first try but passed when re-run.</div>`;
+  // Summary first: individual tests recorded in failed jobs (both re-run jobs and jobs that stayed red)
   const tRows=FLAKY_TESTS.map(ft=>{
     const j=RESCUES.find(r=>r.id===ft.job);
     const inPrs=ft.prs.filter(p=>cal.iset.has(thIdxOf(p)));
+    const rescSrc=Array.isArray(ft.rescuedPrs)?ft.rescuedPrs:ft.prs;
+    const failSrc=Array.isArray(ft.failedPrs)?ft.failedPrs:[];
+    const rescIn=rescSrc.filter(p=>cal.iset.has(thIdxOf(p)));
+    const rescSet=new Set(rescIn);
+    const failIn=failSrc.filter(p=>cal.iset.has(thIdxOf(p))&&!rescSet.has(p));
     const wasted=Math.round(inPrs.reduce((a,p)=>{const e=j&&j.events.find(x=>x.pr===p);return a+((e&&e.wasted)||0)},0));
-    return{ft,j,inPrs,wasted};
-  }).filter(r=>r.j&&r.inPrs.length>0).sort((a,b)=>b.inPrs.length-a.inPrs.length||b.wasted-a.wasted||a.ft.test.localeCompare(b.ft.test));
+    return{ft,j,inPrs,rescIn,failIn,wasted};
+  }).filter(r=>r.j&&r.inPrs.length>0).sort((a,b)=>b.inPrs.length-a.inPrs.length||b.rescIn.length-a.rescIn.length||b.wasted-a.wasted||a.ft.test.localeCompare(b.ft.test));
   const CAP=5,shownT=FL_ALL?tRows:tRows.slice(0,CAP);
-  const emptyWhy=(!tRows.length&&totE)?` No specific test could be identified — most re-runs were on gate jobs with no test results.`:'';
+  const rescTestCount=tRows.filter(r=>r.rescIn.length>0).length;
+  const redOnlyTestCount=tRows.filter(r=>r.rescIn.length===0&&r.failIn.length>0).length;
+  const emptyWhy=(!tRows.length&&(totE||totF))?` No individual pytest failure was recorded — the collector may be running without per-test parsing, or failures occurred on gate/non-JUnit jobs.`:'';
   const tLead=tRows.length
-    ?`Tests that errored on the first run but passed after a re-run, sorted by how often they needed one${tRows.length>CAP&&!FL_ALL?` (showing top ${CAP})`:''}. Click a test for details.`
+    ?`Individual pytest failures recorded in failed jobs (${rescTestCount} from re-run jobs, ${redOnlyTestCount} from jobs that stayed red${tRows.length>CAP&&!FL_ALL?`; showing top ${CAP} of ${tRows.length}`:''}). Click a test for details.`
     :'';
-  const pwN=(listed.find(x=>x.j.id==='tpu-pw-i')||{evIn:[]}).evIn.length;  // rescues on a job that publishes no test results (Pathways) in this range
   const tFoot=(tRows.length>CAP?`<a href="#" data-flmore="1" onclick="event.preventDefault();flakyShowAll(${FL_ALL?'false':'true'})" style="color:var(--accent);text-decoration:none">${FL_ALL?'Show only the top '+CAP:'Show all '+tRows.length+' tests'}</a>`:'');
-  h+=sumBlock({key:'flaky',guide:'flaky-sum',guideKind:'table',title:'Tests that failed and were re-run',lead:tLead||emptyWhy,foot:tFoot,empty:totE
-      ?`${totE} re-run${totE===1?'':'s'} happened ${cal.inRange}, but no specific failed test could be identified.`
-      :`No re-runs needed ${cal.inRange}.`,
-    cols:'minmax(240px,1.3fr) minmax(170px,1fr) 124px',head:['Test','Job it runs in','<span style="display:block;text-align:right">Failed first try</span>'],
+  h+=sumBlock({key:'flaky',guide:'flaky-sum',guideKind:'table',title:'Tests from failed jobs',lead:tLead||emptyWhy,
+    more:'RE-RUN PASS means the job failed on an earlier attempt and later passed on retry. STAYED RED means the job failed and was never re-run. Hover a row to highlight the matching pull requests in the job strips below; click a row to inspect each pull request where that test failed.',
+    foot:tFoot,empty:(totE||totF)
+      ?`${totE} job re-run${totE===1?'':'s'} and ${totF} stayed-red job failure${totF===1?'':'s'} happened ${cal.inRange}, but no individual failed test was recorded.`
+      :`No job failures recorded ${cal.inRange}.`,
+    cols:'minmax(220px,1.3fr) minmax(160px,1fr) 118px 116px',head:['Test','Job it runs in','Outcome','<span style="display:block;text-align:right">Failed runs</span>'],
     rows:shownT.map(r=>{
       const rate=cal.n?r.inPrs.length/cal.n:0,col=flakyColor(rate);
       const hlIdx=r.inPrs.map(p=>thIdxOf(p)).filter(x=>x>=0).join(',');
-      return{tone:rate>=0.2?'crit':rate>=0.1?'warn':'none',dim:HW!=='all'&&r.j.lane.toLowerCase()!==HW,
+      const outChip=(r.rescIn.length&&r.failIn.length)
+        ?'<span class="chip flaky">RE-RUN</span> <span class="chip fail">RED</span>'
+        :r.rescIn.length
+          ?'<span class="chip flaky">RE-RUN PASS</span>'
+          :'<span class="chip fail">STAYED RED</span>';
+      return{tone:rate>=0.2?'crit':r.rescIn.length?'warn':rate>=0.1?'warn':'none',dim:HW!=='all'&&r.j.lane.toLowerCase()!==HW,
         attrs:`data-ftlane="${esc(r.j.lane)}" onmouseenter="flakyTestHl(${jsArg(String(r.j.id))},'${hlIdx}',true)" onmouseleave="flakyTestHl(${jsArg(String(r.j.id))},'${hlIdx}',false)"`,
         onclick:`openFlakyTestPop(${jsArg(String(r.ft.test))},${jsArg(String(r.j.id))})`,cells:[
         `<div class="mono" style="font-weight:600;color:var(--ink);overflow-wrap:anywhere">${esc(r.ft.test)}</div><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.ft.cause)} &middot; last in ${esc(r.inPrs[r.inPrs.length-1])}</div>`,
         `<span style="color:var(--ink2)"><span style="color:${LANE_COLORS[r.j.lane]}">&#9679;</span> ${esc(r.j.name)}</span>`,
+        `<span>${outChip}</span>`,
         `<span class="mono" style="display:block;text-align:right;font-weight:700;color:${col==='#64748B'?'var(--ink)':col}">${r.inPrs.length} of ${cal.n} runs</span>`]};
     })});
   let legendH=`<div style="display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:8px">
-    <span>Each cell is one merged pull request, oldest on the left &mdash; ${esc(first.pr)} (${dayNum(first.date)}) &rarr; ${esc(last.pr)} (${dayNum(last.date)}).</span>
+    <span>Each cell is one merged pull request, oldest on the left &mdash; ${esc(first.pr)} (${dayNum(first.date)}) &rarr; ${esc(last.pr)} (${dayNum(last.date)}) UTC.</span>
     <span style="display:inline-flex;align-items:center;gap:5px"><span style="width:11px;height:11px;border-radius:3px;background:var(--warn);display:inline-block"></span>failed first, passed on re-run</span>
     <span style="display:inline-flex;align-items:center;gap:5px"><span style="width:11px;height:11px;border-radius:3px;border:2px solid var(--crit);display:inline-block"></span>failed, never re-run</span>
     <span style="display:inline-flex;align-items:center;gap:5px"><span style="width:11px;height:11px;border-radius:3px;background:${FL_PASS_BG};border:1px solid ${FL_PASS_BORDER};display:inline-block"></span>passed first try</span>
@@ -2450,31 +2503,44 @@ function openFlakyTestPop(testName,jobId){
   $('#tip').style.display='none';
   const cal=flakyCalc();
   const inPrs=ft.prs.filter(p=>cal.iset.has(thIdxOf(p)));
-  const wasted=Math.round(inPrs.reduce((a,p)=>{const e=j.events.find(x=>x.pr===p);return a+((e&&e.wasted)||0)},0));
+  const rescSrc=Array.isArray(ft.rescuedPrs)?ft.rescuedPrs:ft.prs;
+  const failSrc=Array.isArray(ft.failedPrs)?ft.failedPrs:[];
+  const rescSet=new Set(rescSrc.filter(p=>cal.iset.has(thIdxOf(p))));
+  const failIn=failSrc.filter(p=>cal.iset.has(thIdxOf(p))&&!rescSet.has(p));
   const share=FLAKY_TESTS.filter(x=>x.job===jobId&&x.test!==testName&&x.prs.some(p=>inPrs.includes(p)));
   const rowsH=inPrs.map(p=>{
     const e=j.events.find(x=>x.pr===p)||{};
     const fl=(j.fails||[]).find(x=>x.pr===p);
+    const isResc=rescSet.has(p);
     const rid=e.runId||(fl&&fl.runId);
+    const prHash=p.replace('#','');
+    const dtTxt=e.date||(TIMES[prHash]?TIMES[prHash].split(' ').slice(0,2).join(' '):'');
     const chip=`<span class="mono" style="font-size:13px;color:var(--ink2)">${esc(p)}</span>`;
+    const stBadge=isResc?'<span class="chip flaky">RE-RUN PASS</span>':'<span class="chip fail">STAYED RED</span>';
     const runLink=rid?`<a href="https://github.com/${REPO}/actions/runs/${esc(rid)}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:12px" title="View CI run">run &rarr;</a>`:'';
-    return `<div style="display:grid;grid-template-columns:80px 64px 1fr auto;gap:12px;align-items:center;padding:8px 4px;border-top:1px solid var(--grid)">
-      <span>${chip}</span><span style="font-size:13px;color:var(--muted)">${e.date||''}</span>
+    return `<div style="display:grid;grid-template-columns:72px 86px 104px 1fr auto;gap:10px;align-items:center;padding:8px 4px;border-top:1px solid var(--grid)">
+      <span>${chip}</span><span style="font-size:12px;color:var(--muted)">${dtTxt?esc(dtTxt)+' UTC':''}</span>
+      <span>${stBadge}</span>
       <span class="mono" style="font-size:13px;color:var(--ink2)">${esc(ft.cause)}</span>
       <span>${runLink}</span></div>`;
   }).join('');
+  const summaryLine=(rescSet.size&&failIn.length)
+    ?`Recorded in ${inPrs.length} of ${cal.n} merged pull requests ${cal.inRange} (${rescSet.size} passed on re-run, ${failIn.length} stayed red).`
+    :rescSet.size
+      ?`Failed on the first attempt and passed on a re-run in ${rescSet.size} of ${cal.n} merged pull requests ${cal.inRange}.`
+      :`Failed in ${inPrs.length} of ${cal.n} merged pull requests ${cal.inRange} where the job stayed red (not re-run).`;
   $('#wkpop-body').innerHTML=`
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:4px">
       <div class="mono" style="font-size:16px;font-weight:700;color:var(--ink);overflow-wrap:anywhere">${esc(ft.test)}</div>
       <button onclick="closeWkPop()" style="background:none;border:none;color:var(--muted);font-size:17px;cursor:pointer">&#10005;</button></div>
     <div style="font-size:13px;color:var(--ink2);margin-bottom:12px;line-height:1.5">
-      It failed on the first attempt and passed on a re-run in ${inPrs.length} of the ${cal.n} merged pull requests ${cal.inRange}.
+      ${summaryLine}
       It runs in <span style="color:${LANE_COLORS[j.lane]}">&#9679;</span> ${esc(j.name)}.
-      Every failure so far reported the same line: <span class="mono" style="color:var(--ink)">${esc(ft.cause)}</span>.</div>
-    ${inPrs.length?rowsH:'<div style="font-size:13px;color:var(--muted)">This test needed no re-run inside this date range.</div>'}
+      Recorded message: <span class="mono" style="color:var(--ink)">${esc(ft.cause)}</span>.</div>
+    ${inPrs.length?rowsH:'<div style="font-size:13px;color:var(--muted)">No failures recorded for this test inside this date range.</div>'}
     ${share.length?`<div style="font-size:13px;color:var(--ink2);margin-top:10px;line-height:1.5">${share.length===1?'One other test':share.length+' other tests'} also failed in the same runs: ${share.map(x=>`<span class="mono">${esc(x.test)}</span>`).join(', ')}.</div>`:''}
     <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--grid)">
-      <button onclick="openFlakyPop(${jsArg(String(jobId))})" style="font:600 13px var(--font);background:var(--elevated);border:1px solid var(--border);border-radius:8px;padding:6px 12px;color:var(--accent);cursor:pointer">Every re-run of ${esc(j.name)} &rarr;</button></div>
+      <button onclick="openFlakyPop(${jsArg(String(jobId))})" style="font:600 13px var(--font);background:var(--elevated);border:1px solid var(--border);border-radius:8px;padding:6px 12px;color:var(--accent);cursor:pointer">All failures of ${esc(j.name)} &rarr;</button></div>
 `;
   $('#wkpop').style.display='flex';
 }
@@ -2517,7 +2583,7 @@ function openFlakyPop(id,pr){
       ? `<div style="font-size:13px;color:var(--muted);padding:8px 0">Gate job — no individual test results.</div>`
       : `<div style="font-size:13px;color:var(--muted);padding:8px 0">Job failed due to setup or infrastructure issue, or test details were not collected.</div>`;
   const subtitle=pr
-    ?`<span style="color:${LANE_COLORS[j.lane]}">&#9679;</span> ${esc(j.lane)} lane &middot; ${esc(pr)}${prLabel?' &middot; '+dayNum(prLabel.date):''}`
+    ?`<span style="color:${LANE_COLORS[j.lane]}">&#9679;</span> ${esc(j.lane)} lane &middot; ${esc(pr)}${prLabel?' &middot; '+dayNum(prLabel.date)+' UTC':''}`
     :`<span style="color:${LANE_COLORS[j.lane]}">&#9679;</span> ${esc(j.lane)} lane${evIn.length?` &middot; ${evIn.length} re-run${evIn.length===1?'':'s'}`:''}${failIn.length?` &middot; ${failIn.length} failure${failIn.length===1?'':'s'}`:''}`;
   $('#wkpop-body').innerHTML=`
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:4px">
@@ -2627,7 +2693,7 @@ function renderFlakySched(host){
   const rowMin=290+16+stripPx+16+340+34;
   h+=`<div style="font-size:14px;font-weight:700;color:var(--ink);margin:4px 0 6px">Scheduled main runs per job</div>
   <div style="display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:8px">
-    <span>Each cell is one 4-hourly scheduled run on <span class="mono">main</span>, oldest on the left &mdash; ${esc(first.label)} &rarr; ${esc(last.label)}.</span>
+    <span>Each cell is one 4-hourly scheduled run on <span class="mono">main</span>, oldest on the left &mdash; ${esc(first.label)} UTC &rarr; ${esc(last.label)} UTC.</span>
     <span style="display:inline-flex;align-items:center;gap:5px"><span style="width:11px;height:11px;border-radius:3px;background:var(--warn);display:inline-block"></span>failed first, passed on re-run</span>
     <span style="display:inline-flex;align-items:center;gap:5px"><span style="width:11px;height:11px;border-radius:3px;border:2px solid var(--crit);display:inline-block"></span>failed on main (never re-run)</span>
     <span style="display:inline-flex;align-items:center;gap:5px"><span style="width:11px;height:11px;border-radius:3px;background:${FL_PASS_BG};border:1px solid ${FL_PASS_BORDER};display:inline-block"></span>passed first try</span>
@@ -2639,7 +2705,7 @@ function renderFlakySched(host){
     const failIdx=dict();failIn.forEach(f=>{failIdx[keyIdx[f.pr]]=f});
     const cells=runs.map((c,i)=>{
       const st=resIdx[i]?'background:var(--warn)':failIdx[i]?'background:transparent;border:2px solid var(--crit)':`background:${FL_PASS_BG};border:1px solid ${FL_PASS_BORDER}`;
-      return `<div style="flex:1;height:16px;border-radius:3px;min-width:${CELL_MIN}px;cursor:pointer;${st}" title="${esc(c.label)} · ${resIdx[i]?'passed on retry':failIdx[i]?'failed on main':'passed'}" onclick="event.stopPropagation();openSchedPop(${jsArg(String(j.id))},${jsArg(String(c.key))})"></div>`;
+      return `<div style="flex:1;height:16px;border-radius:3px;min-width:${CELL_MIN}px;cursor:pointer;${st}" title="${esc(c.label)} UTC · ${resIdx[i]?'passed on retry':failIdx[i]?'failed on main':'passed'}" onclick="event.stopPropagation();openSchedPop(${jsArg(String(j.id))},${jsArg(String(c.key))})"></div>`;
     }).join('');
     return `<div class="issue-row" onclick="openSchedPop(${jsArg(String(j.id))})" style="grid-template-columns:290px 1fr 340px;min-width:${rowMin}px;cursor:pointer;opacity:${dim?0.28:1}">
       <div style="position:sticky;left:0;z-index:2;background:var(--surface);padding-right:8px"><div style="font-size:14px;font-weight:600;color:var(--ink)">${esc(j.name)}</div>
@@ -2650,7 +2716,7 @@ function renderFlakySched(host){
   }).join('');
   if(rows.length){
     h+=`<div style="display:grid;grid-template-columns:290px 1fr 340px;min-width:${rowMin}px;gap:16px;align-items:start;padding:0 17px">
-      <div style="position:sticky;left:0;z-index:2;background:var(--surface);font-size:12px;color:var(--muted);text-align:right;padding-top:2px;padding-right:8px">scheduled main run &rarr;</div>
+      <div style="position:sticky;left:0;z-index:2;background:var(--surface);font-size:12px;color:var(--muted);text-align:right;padding-top:2px;padding-right:8px">scheduled main run (UTC) &rarr;</div>
       <div style="display:flex;gap:2px">${(()=>{const step=n<=10?1:n<=20?2:n<=40?4:6;return runs.map((c,vi)=>{const show=vi%step===0||vi===n-1;return`<div style="flex:1;min-width:${CELL_MIN}px;position:relative;height:${show?36:8}px"><div style="position:absolute;top:0;left:50%;width:1px;height:5px;background:var(--muted);opacity:0.55"></div>${show?`<div style="position:absolute;top:7px;left:50%;transform:translateX(-50%);text-align:center;font-size:10px;font-family:var(--mono);line-height:1.3;white-space:nowrap"><div style="font-weight:700;color:var(--ink)">${dayNum(c.date)}</div><div style="color:var(--muted)">${esc((c.label||'').split(' ')[2]||'')}</div></div>`:''}</div>`}).join('')})()}</div>
       <div style="font-size:12px;color:var(--muted);padding-top:2px">oldest &rarr; newest</div>
     </div>`;
@@ -2670,8 +2736,8 @@ function openSchedPop(jobId,runKey){
   const tests=SCHED_FLAKY_TESTS.filter(t=>t.job===jobId&&(runKey?t.prs.includes(runKey):t.prs.some(p=>keySet.has(p))));
   const rowsH=all.slice(-15).reverse().map(x=>{
     const runUrl=x.runId?`https://github.com/${REPO}/actions/runs/${x.runId}`:null;
-    return `<div style="display:grid;grid-template-columns:130px 110px 1fr auto;gap:10px;align-items:center;padding:6px 4px;border-top:1px solid var(--grid);font-size:13px">
-      <span class="mono">${esc(x.date||x.pr)}</span>
+    return `<div style="display:grid;grid-template-columns:150px 110px 1fr auto;gap:10px;align-items:center;padding:6px 4px;border-top:1px solid var(--grid);font-size:13px">
+      <span class="mono">${esc(x.date||x.pr)}${x.date?' UTC':''}</span>
       <span><span class="chip ${x.kind==='fail'?'fail':'flaky'}">${x.kind==='fail'?'FAILED':'RESCUED'}</span></span>
       <span class="mono" style="color:var(--muted);font-size:12px">run #${esc(x.runId||'')}</span>
       <span>${runUrl?`<a href="${esc(safeUrl(runUrl))}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:12px">GitHub run &rarr;</a>`:''}</span>
@@ -2688,7 +2754,7 @@ function openSchedPop(jobId,runKey){
 }
 function renderFlakyDocker(host){
   const R=getRange();
-  const wfIn=DOCKER_WORKFLOWS.filter(w=>{const d=new Date(w.day+'T12:00:00');return R.has(d)});
+  const wfIn=DOCKER_WORKFLOWS.filter(w=>{const d=new Date(w.day+'T12:00:00Z');return R.has(d)});
   const rcIn=DOCKER_RESCUES.filter(r=>{const d=r.iso?new Date(r.iso):null;return R.has(d)});
   let h=renderFlakyGuideGhost();
   if(!wfIn.length&&!rcIn.length){
@@ -2696,13 +2762,16 @@ function renderFlakyDocker(host){
     return;
   }
   const failCount=rcIn.filter(r=>!r.rescued).length,rescCount=rcIn.filter(r=>r.rescued).length;
-  h+=`<div style="font-size:14px;color:var(--ink);margin-bottom:10px">${R.label}: <b>${wfIn.reduce((a,w)=>a+(w.runs||0),0)} nightly Docker pipeline runs</b> across TPU and GPU image workflows. <b>${failCount}</b> image build job${failCount===1?'':'s'} failed and <b>${rescCount}</b> passed on retry.</div>`;
-  h+=sumBlock({key:'docker-flaky',title:'Nightly Docker image build failures & retries',
-    lead:rcIn.length?'Base image build, push, or promotion jobs that failed or required a retry in the selected date range.':'',
-    empty:'All nightly TPU and GPU Docker image builds passed on their first attempt in the selected date range.',
-    cols:'minmax(240px,1.5fr) 120px 120px 130px',
-    head:['Docker image job','Outcome','Date','GitHub Run'],
-    rows:rcIn.slice().reverse().slice(0,10).map(r=>{
+  h+=`<div style="font-size:14px;color:var(--ink);margin-bottom:10px">${R.label}: <b>${wfIn.reduce((a,w)=>a+(w.runs||0),0)} nightly Docker pipeline runs</b> across TPU and GPU image workflows. <b>${failCount}</b> pipeline job${failCount===1?'':'s'} failed and <b>${rescCount}</b> passed on retry.</div>`;
+  const DCAP=10,rcOrdered=rcIn.slice().reverse(),rcShown=DOCKER_ALL?rcOrdered:rcOrdered.slice(0,DCAP);
+  const dFoot=rcOrdered.length>DCAP?`<a href="#" data-dkmore="1" onclick="event.preventDefault();dockerShowAll(${DOCKER_ALL?'false':'true'})" style="color:var(--accent);text-decoration:none">${DOCKER_ALL?'Show only the latest '+DCAP:'Show all '+rcOrdered.length+' jobs'}</a>`:'';
+  h+=sumBlock({key:'docker-flaky',title:'Nightly Docker pipeline failures & retries',
+    lead:rcIn.length?`Image build, push, promotion, and pipeline CI test jobs that failed or required a retry in the selected date range${rcOrdered.length>DCAP&&!DOCKER_ALL?` (showing latest ${DCAP} of ${rcOrdered.length})`:''}.`:'',
+    empty:'All nightly TPU and GPU Docker pipeline jobs passed on their first attempt in the selected date range.',
+    foot:dFoot,
+    cols:'minmax(240px,1.5fr) 110px 140px 130px',
+    head:['Docker pipeline job','Outcome','Date (UTC)','GitHub Run'],
+    rows:rcShown.map(r=>{
       const runUrl=r.runId?`https://github.com/${REPO}/actions/runs/${r.runId}`:'#';
       return{
         tone:r.rescued?'warn':'crit',
@@ -2710,7 +2779,7 @@ function renderFlakyDocker(host){
         cells:[
           `<div style="font-weight:600;color:var(--ink)">${esc(r.jobName)}</div>`,
           `<span class="chip ${r.rescued?'flaky':'fail'}">${r.rescued?'RESCUED':'FAILED'}</span>`,
-          `<span class="mono" style="color:var(--ink2)">${esc(r.date)}</span>`,
+          `<span class="mono" style="color:var(--ink2)">${esc(r.date)} UTC</span>`,
           `<a href="${esc(safeUrl(runUrl))}" target="_blank" rel="noopener" class="mono" style="color:var(--accent);text-decoration:none">#${esc(r.runId)} &rarr;</a>`
         ]};
     })});
@@ -2726,10 +2795,10 @@ function renderFlakyDocker(host){
     const stripPx=list.length*16+Math.max(0,list.length-1)*3;
     const rowMin=290+16+stripPx+16+280+34;
     const cells=list.map(d=>{
-      const dayRc=rcIn.filter(r=>r.day===d.day&&(isGpu?/GPU/i.test(r.jobName):/TPU/i.test(r.jobName)));
+      const dayRc=rcIn.filter(r=>r.day===d.day&&(r.pipeline?r.pipeline===(isGpu?'gpu':'tpu'):(isGpu?/GPU/i.test(r.jobName):/TPU/i.test(r.jobName))));
       const hasFail=dayRc.some(r=>!r.rescued),hasResc=dayRc.some(r=>r.rescued);
       const st=hasFail?'background:transparent;border:2px solid var(--crit)':hasResc?'background:var(--warn)':`background:${FL_PASS_BG};border:1px solid ${FL_PASS_BORDER}`;
-      return `<div style="flex:1;height:16px;border-radius:3px;min-width:16px;${st}" title="${esc(d.day)} · ${d.runs} run(s) · median ${mins(d.median_wall_seconds).toFixed(1)}m"></div>`;
+      return `<div style="flex:1;height:16px;border-radius:3px;min-width:16px;${st}" title="${esc(d.day)} UTC · ${d.runs} run(s) · median ${mins(d.median_wall_seconds).toFixed(1)}m"></div>`;
     }).join('');
     return `<div class="issue-row" style="grid-template-columns:290px 1fr 280px;min-width:${rowMin}px">
       <div style="position:sticky;left:0;z-index:2;background:var(--surface);padding-right:8px"><div style="font-size:14px;font-weight:600;color:var(--ink)">${esc(name)}</div>
@@ -2754,6 +2823,7 @@ function computeInsights(){
   const matchHw=lane=>HW==='all'||String(lane||'').toLowerCase()===HW;
 
   // 1. Slowed Tests & 2. New Heavy Tests (from views/insights.json when loaded, or TESTS in mock mode)
+  const perTestAvailable=Boolean((INSIGHTS_VIEW&&INSIGHTS_VIEW.slow_tests)||!LIVE_DATA);
   let slowTests=[],newTests=[];
   if(INSIGHTS_VIEW&&INSIGHTS_VIEW.slow_tests){
     slowTests=INSIGHTS_VIEW.slow_tests.filter(x=>{
@@ -2764,7 +2834,7 @@ function computeInsights(){
       const j=JOBS.find(jb=>jb.id.split('#')[0]===x.flavor);
       return matchHw(j?j.lane:'cpu');
     });
-  }else{
+  }else if(!LIVE_DATA){
     cur.forEach(c=>{
       const tMap=TESTS[c.hash]||{};
       Object.entries(tMap).forEach(([jid,obj])=>{
@@ -2831,33 +2901,40 @@ function computeInsights(){
     .map(r=>({id:r.j.id,name:r.j.name,lane:r.j.lane,fails:r.failIn.length,rescues:r.prIn.length,
       lastPr:(r.failIn[r.failIn.length-1]||r.evIn[r.evIn.length-1]||{}).pr||''}));
 
-  return{W,slowTests,newTests,shardRows,queueRows,alertRows};
+  return{W,perTestAvailable,slowTests,newTests,shardRows,queueRows,alertRows};
 }
 function renderInsights(){
   const host=$('#insights-host');if(!host)return;
   const ins=computeInsights();
   const cats=[
-    {key:'slow',icon:'🐢',label:'Slowed Tests',rows:ins.slowTests,tone:ins.slowTests.length?'warn':'good'},
-    {key:'new',icon:'🆕',label:'New Heavy Tests',rows:ins.newTests,tone:ins.newTests.length?'warn':'good'},
-    {key:'shard',icon:'⚖️',label:'Worker Shard Imbalance',rows:ins.shardRows,tone:ins.shardRows.length?'warn':'good'},
-    {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,tone:ins.queueRows.some(q=>q.maxQ>=15)?'crit':ins.queueRows.length?'warn':'good'},
-    {key:'suite',icon:'🚨',label:'Suite & Check Alerts',rows:ins.alertRows,tone:ins.alertRows.some(a=>a.fails>=2)?'crit':ins.alertRows.length?'warn':'good'},
+    {key:'slow',icon:'🐢',label:'Slowed Tests',rows:ins.slowTests,noData:!ins.perTestAvailable,tone:!ins.perTestAvailable?'none':ins.slowTests.length?'warn':'good'},
+    {key:'new',icon:'🆕',label:'New Heavy Tests',rows:ins.newTests,noData:!ins.perTestAvailable,tone:!ins.perTestAvailable?'none':ins.newTests.length?'warn':'good'},
+    {key:'shard',icon:'⚖️',label:'Worker Shard Imbalance',rows:ins.shardRows,noData:false,tone:ins.shardRows.length?'warn':'good'},
+    {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,noData:false,tone:ins.queueRows.some(q=>q.maxQ>=15)?'crit':ins.queueRows.length?'warn':'good'},
+    {key:'suite',icon:'🚨',label:'Suite & Check Alerts',rows:ins.alertRows,noData:false,tone:ins.alertRows.some(a=>a.fails>=2)?'crit':ins.alertRows.length?'warn':'good'},
   ];
   const totSignals=cats.reduce((a,c)=>a+c.rows.length,0);
   const pillsH=cats.map(c=>{
     const on=INSIGHT_TAB===c.key;
-    const badgeCol=c.rows.length===0?'color:var(--good);background:var(--tint-good)':c.tone==='crit'?'color:var(--crit);background:var(--tint-crit)':'color:var(--warn);background:var(--tint-warn)';
+    const badgeCol=c.noData
+      ?'color:var(--muted);background:var(--elevated);border:1px solid var(--border)'
+      :c.rows.length===0?'color:var(--good);background:var(--tint-good)':c.tone==='crit'?'color:var(--crit);background:var(--tint-crit)':'color:var(--warn);background:var(--tint-warn)';
+    const badgeTxt=c.noData?'No data':String(c.rows.length);
     return `<button type="button" class="fchip ${on?'on':''}" onclick="toggleInsightTab('${c.key}')" style="display:inline-flex;align-items:center;gap:6px;padding:5px 11px">
       <span>${c.icon} ${esc(c.label)}</span>
-      <span class="mono" style="font-size:12px;font-weight:700;padding:1px 6px;border-radius:99px;${badgeCol}">${c.rows.length}</span>
+      <span class="mono" style="font-size:12px;font-weight:700;padding:1px 6px;border-radius:99px;${badgeCol}">${badgeTxt}</span>
     </button>`;
   }).join('');
 
   let drawerH='';
   if(INSIGHT_TAB==='slow'){
     drawerH=sumBlock({key:'ins-slow',title:'Slowed tests vs. baseline',
-      lead:'Tests whose duration in recent merged pull requests increased significantly over their historical baseline. Click a row to open the pull request.',
-      empty:'No slowed tests flagged in the selected range.',
+      lead:ins.perTestAvailable
+        ?'Tests whose duration in recent merged pull requests increased significantly over their historical baseline. Click a row to open the pull request.'
+        :'Per-test insights data (views/insights.json) is not published — the collector currently runs without per-test JUnit parsing, so per-test slowdowns cannot be evaluated.',
+      empty:ins.perTestAvailable
+        ?'No slowed tests flagged in the selected range.'
+        :'No per-test insights data available (views/insights.json is not published).',
       cols:'minmax(240px,1.5fr) minmax(130px,0.9fr) 110px 110px 130px',
       head:['Test','Suite','Baseline','Recent Peak','Slowdown'],
       rows:ins.slowTests.map(r=>({
@@ -2872,8 +2949,12 @@ function renderInsights(){
         ]}))});
   }else if(INSIGHT_TAB==='new'){
     drawerH=sumBlock({key:'ins-new',title:'New heavy tests (not yet in baseline)',
-      lead:'Newly added or renamed test cases taking at least 15 seconds. Click a row to inspect the pull request.',
-      empty:'No new heavy tests detected in the selected range.',
+      lead:ins.perTestAvailable
+        ?'Newly added or renamed test cases taking at least 15 seconds. Click a row to inspect the pull request.'
+        :'Per-test insights data (views/insights.json) is not published — the collector currently runs without per-test JUnit parsing, so new heavy tests cannot be detected.',
+      empty:ins.perTestAvailable
+        ?'No new heavy tests detected in the selected range.'
+        :'No per-test insights data available (views/insights.json is not published).',
       cols:'minmax(240px,1.5fr) minmax(140px,1fr) 120px 120px',
       head:['New test','Suite','Duration','Pull Request'],
       rows:ins.newTests.map(r=>({
@@ -3109,8 +3190,12 @@ function mins(seconds){return seconds==null?0:Math.round((seconds/60)*100)/100}
 function stamp(iso){
   const d=new Date(iso);
   if(isNaN(d))return'';
-  return `${MONTHS[d.getMonth()]} ${String(d.getDate()).padStart(2,'0')} `+
-         `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+  return `${MONTHS[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2,'0')} `+
+         `${String(d.getUTCHours()).padStart(2,'0')}:${String(d.getUTCMinutes()).padStart(2,'0')}`;
+}
+function utcDay(iso){
+  const d=new Date(iso);
+  return isNaN(d)?String(iso||'').slice(0,10):d.toISOString().slice(0,10);
 }
 function median(list){
   const s=list.filter(n=>typeof n==='number'&&!isNaN(n)).sort((a,b)=>a-b);
@@ -3210,7 +3295,7 @@ function adaptViews(v){
   const ordered=[...newestPerPr.values()].sort((a,b)=>
     new Date(b.created_at||b.merged_at)-new Date(a.created_at||a.merged_at));
 
-  const commits=[],times=dict(),timeIso=dict(),runIds=dict(),triggers=dict(),probeQ=dict();
+  const commits=[],times=dict(),timeIso=dict(),mergedTimes=dict(),runIds=dict(),triggers=dict(),probeQ=dict();
   ordered.forEach(run=>{
     const hash=String(run.pr);
     const o=dict();
@@ -3227,6 +3312,7 @@ function adaptViews(v){
       attempts:run.attempts||1,concurrent:run.overlapping_runs||0,o,exact:true,counted:run.jobs_counted??null});
     const when=run.created_at||run.merged_at;
     times[hash]=stamp(when);timeIso[hash]=when;
+    if(run.merged_at)mergedTimes[hash]=stamp(run.merged_at);
     runIds[hash]=run.run_id;triggers[hash]=run.event||'';
     // The queue view reports one wait per device lane per run.
     const q=dict({tpu:0,gpu:0,cpu:0});
@@ -3237,18 +3323,37 @@ function adaptViews(v){
     probeQ[hash]=q;
   });
 
-  // ---- test counts per job, from the suites view ----
-  const counts=dict();
+  // ---- test counts per run (and non-zero average per job), from the suites view ----
+  // Exclude nested suites (e.g., decoupled inside cpu-unit) and rows without collected counts,
+  // and keep the earliest attempt per (run_id, suite_id) so retries never double-count tests.
+  const firstSuiteAtt=new Map();
   suites.forEach(s=>{
-    if(!s.flavor)return;
+    if(!s.flavor||s.nested_in!=null||s.collected==null||!(s.collected>0))return;
+    const k=`${s.run_id}|${s.suite_id||s.flavor}`;
+    const prev=firstSuiteAtt.get(k);
+    if(!prev||(s.attempt||1)<(prev.attempt||1))firstSuiteAtt.set(k,s);
+  });
+  const runTestCounts=dict();
+  const counts=dict();
+  firstSuiteAtt.forEach(s=>{
+    const rid=String(s.run_id);
+    const total=Number(s.collected)||0;
+    const fail=(Number(s.failed)||0)+(Number(s.errored)||0);
+    const skip=Number(s.skipped)||0;
+    const pass=Math.max(0,total-fail-skip);
     const workers=Math.max(1,s.workers_ran||s.workers_named||1);
+    const rc=runTestCounts[rid]=runTestCounts[rid]||{total:0,pass:0,fail:0,skip:0,byFlavor:dict()};
+    rc.total+=total;rc.pass+=pass;rc.fail+=fail;rc.skip+=skip;
+    const bf=rc.byFlavor[s.flavor]=rc.byFlavor[s.flavor]||{total:0,pass:0,fail:0,skip:0,workers};
+    bf.total+=total;bf.pass+=pass;bf.fail+=fail;bf.skip+=skip;
+    bf.workers=Math.max(bf.workers,workers);
     for(let w=1;w<=workers;w++){
       const id=workers===1&&!jobRows.some(r=>r.flavor===s.flavor&&r.worker!=null)
         ? s.flavor : `${s.flavor}#${w}`;
       const c=counts[id]=counts[id]||{total:0,pass:0,fail:0,skip:0,n:0};
-      c.total+=(s.collected||0)/workers;
-      c.fail+=((s.failed||0)+(s.errored||0))/workers;
-      c.skip+=(s.skipped||0)/workers;
+      c.total+=total/workers;
+      c.fail+=fail/workers;
+      c.skip+=skip/workers;
       c.n++;
     }
   });
@@ -3313,7 +3418,11 @@ function adaptViews(v){
   // second is a failure, not a rescue, and belongs in `fails`, which the strip already draws as
   // an outlined cell. Pushing both into `events` counted every failure as a re-run.
   const rescueByJob=dict();
+  const rescueState=new Map();
   rescues.forEach(r=>{
+    const rk=`${r.run_id}|${r.job_name}|${r.failed_attempt}`;
+    rescueState.set(rk,Boolean(rescueState.get(rk)||r.rescued));
+    if(r.pr==null)return;
     const id=r.flavor?(r.worker==null?r.flavor:`${r.flavor}#${r.worker}`):jobSlug(r);
     const g=rescueByJob[id]=rescueByJob[id]||{id,name:r.job_name||id,lane:resolveLane(r)||'',events:[],fails:[]};
     if(!r.rescued){
@@ -3326,44 +3435,97 @@ function adaptViews(v){
       url:r.html_url||null,runId:r.run_id});
   });
 
-  // Two things this list has to get right, both invisible while the view is empty.
-  //   1. Only tests from an attempt that was actually rescued belong under "Flakiest tests". The
-  //      view emits a row for every failed test of every stored event, rescued or not, and carries
-  //      no flag of its own, so the answer comes from the rescue row it shares a run, a job name
-  //      and a failed attempt with.
-  //   2. The job id has to be the same id the rescue groups use, or the card cannot find the job
-  //      the test belongs to and drops the row. A flavourless row falls back to the job name, the
-  //      same way jobSlug now resolves it.
-  // Include test failures from ALL events (rescued + failed-never-rerun) so the
-  // tooltip can show which tests failed regardless of whether the job was re-run.
-  const failedKeys=new Set(rescues
-    .map(r=>`${r.run_id}|${r.job_name}|${r.failed_attempt}`));
+  // Include test failures from ALL PR events (rescued + stayed-red) and record which outcome
+  // each PR had so the summary table and popup can label RE-RUN PASS vs STAYED RED accurately.
   const flakyByTest=dict();
   rescueTests.forEach(x=>{
-    if(!failedKeys.has(`${x.run_id}|${x.job_name}|${x.failed_attempt}`))return;
+    if(x.pr==null)return;
+    const rk=`${x.run_id}|${x.job_name}|${x.failed_attempt}`;
+    if(!rescueState.has(rk))return;
+    const isRescued=rescueState.get(rk);
     const key=x.classname?`${x.classname}.${x.name}`:x.name;
     // jobSlug prefers `name`, and in this table `name` is the TEST's name, not the job's. Hand it
     // the job name on its own so a flavourless row slugs to the id its rescue group uses.
     const id=x.flavor?(x.worker==null?x.flavor:`${x.flavor}#${x.worker}`):jobSlug({job_name:x.job_name});
-    const f=flakyByTest[key]=flakyByTest[key]||{test:x.name,job:id,prs:[],
+    const f=flakyByTest[key]=flakyByTest[key]||{test:x.name,job:id,prs:[],rescuedPrs:[],failedPrs:[],
       cause:(x.failure_message||'').split('\n')[0].slice(0,120)};
-    if(!f.prs.includes('#'+x.pr))f.prs.push('#'+x.pr);
+    const prTag='#'+x.pr;
+    if(!f.prs.includes(prTag))f.prs.push(prTag);
+    if(isRescued){if(!f.rescuedPrs.includes(prTag))f.rescuedPrs.push(prTag)}
+    else{if(!f.failedPrs.includes(prTag))f.failedPrs.push(prTag)}
   });
 
   // ---- scheduled main runs (pr == null) and nightly Docker image pipelines ----
-  const schedRunsMap=new Map();
-  const addSchedRun=(rid,iso)=>{if(rid&&iso&&!schedRunsMap.has(rid))schedRunsMap.set(rid,iso)};
-  suites.forEach(s=>{if(s.pr==null&&s.event==='schedule')addSchedRun(s.run_id,s.created_at)});
-  queue.forEach(q=>{if(q.pr==null&&q.event==='schedule')addSchedRun(q.run_id,q.created_at)});
-  rescues.forEach(r=>{if(r.pr==null&&!/Docker Image/i.test(r.job_name||''))addSchedRun(r.run_id,r.created_at)});
-  const schedCommits=[...schedRunsMap.entries()]
+  // Classify each scheduled run_id at the run level so 4-hourly MaxText Package Tests runs
+  // and Nightly Docker Images Pipeline runs never mix or drop failures between tabs.
+  const schedSuiteRids=new Set();
+  const schedRunIso=new Map();
+  const schedRunLanes=new Map();
+  const schedRunJobs=new Map();
+  const noteSchedRun=(rid,iso)=>{if(rid&&iso&&!schedRunIso.has(rid))schedRunIso.set(rid,iso)};
+  suites.forEach(s=>{
+    if(s.pr==null&&s.event==='schedule'){
+      schedSuiteRids.add(s.run_id);
+      noteSchedRun(s.run_id,s.created_at);
+    }
+  });
+  queue.forEach(q=>{
+    if(q.pr==null&&q.event==='schedule'){
+      noteSchedRun(q.run_id,q.created_at);
+      if(q.lane){
+        let ls=schedRunLanes.get(q.run_id);
+        if(!ls){ls=new Set();schedRunLanes.set(q.run_id,ls)}
+        ls.add(q.lane);
+      }
+    }
+  });
+  rescues.forEach(r=>{
+    if(r.pr==null){
+      noteSchedRun(r.run_id,r.created_at);
+      let js=schedRunJobs.get(r.run_id);
+      if(!js){js=[];schedRunJobs.set(r.run_id,js)}
+      if(r.job_name)js.push(r.job_name);
+    }
+  });
+  const DOCKER_JOB_RE=/Docker Image|^Run (?:Pre|Post)-Training\b/i;
+  const MAIN_JOB_RE=/Build MaxText Package|All Required Tests|All Notebooks|^(?:TPU|GPU|CPU)\s|Code Quality|Jupyter Notebook|Documentation Build/i;
+  const dockerRunPipeline=new Map();  // run_id -> 'gpu' | 'tpu' | ''
+  const mainSchedRids=new Set();
+  schedRunIso.forEach((iso,rid)=>{
+    let isDocker=false;
+    const rjs=schedRunJobs.get(rid)||[];
+    const lanes=schedRunLanes.get(rid)||new Set();
+    if(schedSuiteRids.has(rid)){
+      isDocker=false;
+    }else if(rjs.some(j=>DOCKER_JOB_RE.test(j))){
+      isDocker=true;
+    }else if(rjs.some(j=>MAIN_JOB_RE.test(j))){
+      isDocker=false;
+    }else if(lanes.has('TPU')&&lanes.has('GPU')){
+      isDocker=false;
+    }else if(lanes.has('TPU')||lanes.has('GPU')||lanes.has('Build')){
+      isDocker=true;
+    }else{
+      isDocker=false;
+    }
+    if(isDocker){
+      const isGpu=lanes.has('GPU')||rjs.some(j=>/GPU|\(amd64\)|\(arm64\)|gpu-/i.test(j));
+      const isTpu=lanes.has('TPU')||rjs.some(j=>/TPU|tpu-|cpu-/i.test(j));
+      dockerRunPipeline.set(rid,isGpu&&!isTpu?'gpu':isTpu&&!isGpu?'tpu':'');
+    }else{
+      mainSchedRids.add(rid);
+    }
+  });
+
+  const schedCommits=[...mainSchedRids]
+    .map(rid=>[rid,schedRunIso.get(rid)])
     .sort((a,b)=>new Date(a[1])-new Date(b[1]))
     .map(([runId,iso])=>({key:'run:'+runId,runId,iso,date:stamp(iso).split(' ').slice(0,2).join(' '),label:stamp(iso)}));
 
   const schedRescueByJob=dict();
   const schedFailedKeys=new Set();
   rescues.forEach(r=>{
-    if(r.pr!=null||/Docker Image/i.test(r.job_name||''))return;
+    if(r.pr!=null||!mainSchedRids.has(r.run_id))return;
     schedFailedKeys.add(`${r.run_id}|${r.job_name}|${r.failed_attempt}`);
     const id=r.flavor?(r.worker==null?r.flavor:`${r.flavor}#${r.worker}`):jobSlug(r);
     const lane=resolveLane(r);
@@ -3394,11 +3556,12 @@ function adaptViews(v){
     .slice()
     .sort((a,b)=>String(a.day||'').localeCompare(String(b.day||'')));
   const dockerRescues=rescues
-    .filter(r=>/Docker Image/i.test(r.job_name||''))
+    .filter(r=>r.pr==null&&dockerRunPipeline.has(r.run_id))
     .map(r=>({runId:r.run_id,jobName:r.job_name||'',lane:resolveLane(r),rescued:!!r.rescued,
-      iso:r.created_at,day:String(r.created_at||'').slice(0,10),date:stamp(r.created_at),url:r.html_url||null}));
+      pipeline:dockerRunPipeline.get(r.run_id)||'',
+      iso:r.created_at,day:utcDay(r.created_at),date:stamp(r.created_at),url:r.html_url||null}));
 
-  return{jobs,labels,catLabels,commits,times,timeIso,runIds,triggers,probeQ,counts,
+  return{jobs,labels,catLabels,commits,times,timeIso,mergedTimes,runIds,triggers,probeQ,counts,runTestCounts,
     wkGroups,thCategories,thCommits,
     rescues:Object.values(rescueByJob),flaky:Object.values(flakyByTest),
     schedCommits,schedRescues:Object.values(schedRescueByJob),schedFlakyTests:Object.values(schedFlakyByTest),
@@ -3407,12 +3570,13 @@ function adaptViews(v){
 
 // Assigning the model is the only place the globals are written.
 function applyModel(m,generatedAt){
+  LIVE_DATA=true;
   JOBS=m.jobs;RUNNER_LABELS=m.labels;CAT_LABELS=m.catLabels||dict();
-  COMMITS=m.commits;TIMES=m.times;TIME_ISO=m.timeIso;
+  COMMITS=m.commits;TIMES=m.times;TIME_ISO=m.timeIso;MERGED_TIMES=m.mergedTimes||dict();
   RUN_IDS=m.runIds;TRIGGERS=m.triggers;PROBE_Q=m.probeQ;
-  TEST_COUNTS=m.counts;WK_GROUPS=m.wkGroups;
+  TEST_COUNTS=m.counts;RUN_TEST_COUNTS=m.runTestCounts||dict();WK_GROUPS=m.wkGroups;
   TH_CATEGORIES=m.thCategories;TH_COMMITS=m.thCommits;
-  RESCUES=m.rescues;FLAKY_TESTS=m.flaky.length?m.flaky:FLAKY_TESTS;
+  RESCUES=m.rescues;FLAKY_TESTS=m.flaky||[];
   SCHED_COMMITS=m.schedCommits||[];SCHED_RESCUES=m.schedRescues||[];SCHED_FLAKY_TESTS=m.schedFlakyTests||[];
   DOCKER_WORKFLOWS=m.dockerWorkflows||[];DOCKER_RESCUES=m.dockerRescues||[];
   RAW_QUEUE=m.rawQueue||[];INSIGHTS_VIEW=m.insights||null;
@@ -3439,8 +3603,9 @@ function showFreshness(meta){
   const el=document.getElementById('freshness');
   if(!el||!meta)return;
   const bits=[];
-  if(meta.generated_at)bits.push('Data collected '+stamp(meta.generated_at));
+  if(meta.generated_at)bits.push('Data collected '+stamp(meta.generated_at)+' UTC');
   if(meta.uncollected_runs)bits.push(meta.uncollected_runs+' run(s) not read yet');
+  bits.push('All dates & times in UTC');
   el.textContent=bits.join(' · ');
 }
 
