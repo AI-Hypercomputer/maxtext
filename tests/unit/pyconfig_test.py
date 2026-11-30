@@ -1341,7 +1341,7 @@ assert train._TF_AVAILABLE is False
 
       # Place gemma-2b ONLY in models/deprecated/.
       shutil.copyfile(
-          os.path.join(MAXTEXT_CONFIGS_DIR, "models", "gemma-2b.yml"),
+          os.path.join(MAXTEXT_CONFIGS_DIR, "models", "deprecated", "gemma-2b.yml"),
           os.path.join(deprecated_models_dir, "gemma-2b.yml"),
       )
 
