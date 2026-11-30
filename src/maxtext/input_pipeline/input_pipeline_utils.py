@@ -108,6 +108,20 @@ def is_video_file(path):
   return path.lower().endswith(video_extensions)
 
 
+def _is_image_list(media):
+  """True for a list of images. Grain reads a parquet list column as a numpy object array."""
+  return isinstance(media, list) or (isinstance(media, np.ndarray) and media.dtype == object)
+
+
+def _present_images(media):
+  """The images of a row as a list, without the missing ones."""
+  if media is None:
+    return []
+  if not _is_image_list(media):
+    return [media]
+  return [image for image in media if image is not None]
+
+
 def reformat_prompt(
     example,
     column,
@@ -116,11 +130,7 @@ def reformat_prompt(
     video_placeholder="<|video|>",
 ):
   """reformat prompt for multimodal SFT"""
-  media = example.get("images")
-  if media is None:
-    media = []
-  elif not isinstance(media, list):
-    media = [media]
+  media = _present_images(example.get("images"))
   contains_video = bool(media) and is_video_file(media[0])
 
   example[column] = mm_processor.reformat_prompt(
@@ -149,10 +159,7 @@ def merge_image_columns(example, image_columns, max_num_images_per_example):
   """Merge multiple image columns into a single list of images."""
   images = []
   for col in image_columns:
-    if isinstance(example[col], list):
-      images.extend(example[col])
-    else:
-      images.append(example[col])
+    images.extend(_present_images(example[col]))
 
   example["images"] = images[:max_num_images_per_example] if max_num_images_per_example > 0 else images
   return example
@@ -162,6 +169,8 @@ def pre_process_image_sft(example, image_column, config):
   """pre-process image for multimodal SFT"""
 
   def _process_image_fn(image):
+    if image is None or _is_image_list(image):
+      image = _present_images(image)
     is_video = is_video_file(image) or (isinstance(image, list) and image and is_video_file(image[0]))
     if is_video:
       return mm_processor.preprocess_image_for_training(image, config)

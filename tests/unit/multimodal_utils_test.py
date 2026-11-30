@@ -585,6 +585,19 @@ class TestMultimodalProcessorRouting(unittest.TestCase):
     self.assertIs(prefill_kwargs["images"], output.pixel_values)
     self.assertIs(prefill_kwargs["image_position_ids"], output.image_position_ids)
 
+  def test_merge_image_columns_skips_missing_images(self):
+    example = {"first": "a", "second": None, "third": ["b", None]}
+    merged = input_pipeline_utils.merge_image_columns(example, ["first", "second", "third"], 0)
+    self.assertEqual(merged["images"], ["a", "b"])
+    self.assertEqual(input_pipeline_utils.merge_image_columns({"first": None}, ["first"], 2)["images"], [])
+
+  def test_reformat_prompt_counts_only_present_images(self):
+    for images, num_images in (([0, None], 1), ([None], 0), (None, 0), (0, 1)):
+      row = {"prompt": "Describe", "images": images}
+      with mock.patch.object(mm_processor, "reformat_prompt", return_value="") as reformat:
+        input_pipeline_utils.reformat_prompt(row, "prompt", "<|image|>", "gemma4-e2b")
+      self.assertEqual(reformat.call_args.kwargs["num_images"], num_images, msg=str(images))
+
   def test_get_vision_and_decoder_block_routing(self):
     # pylint: disable=protected-access
     # Multimodal Qwen3-VL
@@ -922,6 +935,39 @@ class TestGemma4NativeResolution(unittest.TestCase):
   def test_native_resolution_is_on_for_e2b_and_e4b(self):
     for model_name in ("gemma4-e2b", "gemma4-e4b"):
       self.assertTrue(self._pyconfig(model_name).use_native_resolution_for_vit, msg=model_name)
+
+  def test_row_without_image_gets_only_empty_slots(self):
+    for missing in (None, [], [None]):
+      output = input_pipeline_utils.pre_process_image_sft({"images": missing}, "images", self._native_config())["images"]
+      self.assertEqual(output.pixel_values.shape, (0, 2520, 768))
+      tokens = mm_processor.prepare_text_for_image_fusion(np.array([1, 2, 3]), self._native_config(), output)
+      self.assertEqual(tokens.tolist(), [1, 2, 3])
+      padded = self._pad(output, 1024)
+      self.assertEqual(padded.pixel_values.shape, (3, 2520, 768))
+      np.testing.assert_array_equal(padded.image_position_ids, mm_utils.IMAGE_POSITION_PAD_VALUE)
+
+  def test_missing_image_in_a_list_is_skipped(self):
+    row = {"images": [np.zeros((536, 536, 3), dtype=np.uint8), None]}
+    output = input_pipeline_utils.pre_process_image_sft(row, "images", self._native_config())["images"]
+    self.assertEqual(output.num_soft_tokens_per_image.tolist(), [256])
+
+  def test_list_column_read_by_grain_is_a_list_of_images(self):
+    column = np.empty(3, dtype=object)
+    for i, image in enumerate((np.zeros((536, 536, 3), dtype=np.uint8), None, np.zeros((536, 536, 3), dtype=np.uint8))):
+      column[i] = image
+
+    with mock.patch.object(mm_processor, "reformat_prompt", return_value="") as reformat:
+      input_pipeline_utils.reformat_prompt({"prompt": "Describe", "images": column}, "prompt", "<|image|>", "gemma4-e2b")
+    self.assertEqual(reformat.call_args.kwargs["num_images"], 2)
+    self.assertEqual(len(input_pipeline_utils.merge_image_columns({"first": column}, ["first"], 0)["images"]), 2)
+    output = input_pipeline_utils.pre_process_image_sft({"images": column}, "images", self._native_config())["images"]
+    self.assertEqual(output.num_soft_tokens_per_image.tolist(), [256, 256])
+
+  def test_row_without_image_needs_native_resolution(self):
+    config = self._native_config()
+    config.use_native_resolution_for_vit = False
+    with self.assertRaisesRegex(ValueError, "use_native_resolution_for_vit"):
+      input_pipeline_utils.pre_process_image_sft({"images": None}, "images", config)
 
   def test_rejected_for_other_vision_encoders(self):
     with self.assertRaisesRegex(ValueError, "use_native_resolution_for_vit requires"):
