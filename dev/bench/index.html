@@ -1147,11 +1147,14 @@
           if (sec == null || !Number.isFinite(sec)) return '—';
           if (sec < 59.95) return sec.toFixed(1) + 's';
           const totalSec = Math.round(sec);
-          const m = Math.floor(totalSec / 60);
-          const s = totalSec % 60;
-          if (m < 60) return s > 0 ? m + 'm ' + String(s).padStart(2, '0') + 's' : m + 'm';
-          const h = Math.floor(m / 60);
-          const rm = m % 60;
+          if (totalSec < 3600) {
+            const m = Math.floor(totalSec / 60);
+            const s = totalSec % 60;
+            return s > 0 ? m + 'm ' + String(s).padStart(2, '0') + 's' : m + 'm';
+          }
+          const totalMin = Math.round(totalSec / 60);
+          const h = Math.floor(totalMin / 60);
+          const rm = totalMin % 60;
           return rm > 0 ? h + 'h ' + String(rm).padStart(2, '0') + 'm' : h + 'h';
         }
 
@@ -1311,6 +1314,32 @@
           const cutoff = anchor - rangeDays * 24 * 3600 * 1000;
           const pts = suite.points.filter(p => p.runMs >= cutoff);
           return pts.length > 0 ? pts : suite.points.slice(-Math.min(30, suite.points.length));
+        }
+
+        function windowLabel(rangeDays) {
+          return rangeDays > 0 ? rangeDays + 'd' : 'All';
+        }
+
+        function computeWindowStats(suite, newestMs, rangeDays) {
+          const wPts = windowPoints(suite, newestMs, rangeDays);
+          const wDurs = wPts.filter(p => p.duration != null).map(p => p.duration);
+          const prevDurs = wDurs.slice(0, -1);
+          const fallbackDurs = suite.points
+            .filter(p => p.duration != null)
+            .slice(-15, -1)
+            .map(p => p.duration);
+          const baselineMed = median(
+            prevDurs.length >= 3 ? prevDurs : wDurs.length > 0 ? wDurs : fallbackDurs
+          );
+          const deltaPct =
+            suite.latestDuration != null && baselineMed && baselineMed > 0
+              ? ((suite.latestDuration - baselineMed) / baselineMed) * 100
+              : null;
+          const minDur = wDurs.length ? Math.min(...wDurs) : null;
+          const maxDur = wDurs.length ? Math.max(...wDurs) : null;
+          const wCnts = wPts.filter(p => p.count != null).map(p => p.count);
+          const countDelta = wCnts.length >= 2 ? wCnts[wCnts.length - 1] - wCnts[0] : 0;
+          return { wPts, baselineMed, deltaPct, minDur, maxDur, countDelta };
         }
 
         function deltaChipHtml(pct) {
@@ -1583,7 +1612,7 @@
           tooltipEl.style.top = top + 'px';
         }
 
-        function bindSyncedSuiteCharts(cardEl, suite, durChart, cntChart) {
+        function bindSyncedSuiteCharts(cardEl, suite, durChart, cntChart, baselineMed, winLbl) {
           const panels = [
             { wrap: cardEl.querySelector('[data-chart="duration"]'), chart: durChart },
             { wrap: cardEl.querySelector('[data-chart="count"]'), chart: cntChart },
@@ -1623,10 +1652,12 @@
               const sha = (c.id || '').slice(0, 7) || 'unknown';
               const firstLine = String(c.message || '').split('\n')[0].slice(0, 90);
               const author = (c.committer && c.committer.username) || (c.author && c.author.username) || '';
-              // The 7-day median is the one of the newest point, so only that point is compared with it.
+              // Compare the newest point against the selected window's baseline median.
+              const medRef = baselineMed != null ? baselineMed : suite.median7d;
+              const medLbl = winLbl || '7d';
               const vsMed =
-                chosenPt === suite.latest && chosenPt.duration != null && suite.median7d
-                  ? (((chosenPt.duration - suite.median7d) / suite.median7d) * 100).toFixed(1) + '%'
+                chosenPt === suite.latest && chosenPt.duration != null && medRef
+                  ? (((chosenPt.duration - medRef) / medRef) * 100).toFixed(1) + '%'
                   : null;
 
               tooltipEl.innerHTML =
@@ -1641,7 +1672,7 @@
                     ' (' +
                     esc(chosenPt.duration.toFixed(1)) +
                     's' +
-                    (vsMed ? ', ' + ( Number(vsMed.replace('%','')) > 0 ? '+' : '') + vsMed + ' vs 7d med' : '') +
+                    (vsMed ? ', ' + (Number(vsMed.replace('%', '')) > 0 ? '+' : '') + vsMed + ' vs ' + esc(medLbl) + ' med' : '') +
                     ')</span></div>'
                   : '') +
                 (chosenPt.count != null
@@ -1717,19 +1748,20 @@
           }
         }
 
-        function renderSuiteCardElement(suite, newestMs) {
-          const pts = windowPoints(suite, newestMs, state.rangeDays);
-          const durs = pts.filter(p => p.duration != null).map(p => p.duration);
-          const minDur = durs.length ? Math.min(...durs) : null;
-          const maxDur = durs.length ? Math.max(...durs) : null;
+        function renderSuiteCardElement(suite, newestMs, stats) {
+          const winStats = stats || computeWindowStats(suite, newestMs, state.rangeDays);
+          const pts = winStats.wPts;
+          const minDur = winStats.minDur;
+          const maxDur = winStats.maxDur;
+          const winLbl = windowLabel(state.rangeDays);
 
           const durChart = buildSvgChart({
             points: pts,
             field: 'duration',
             color: suite.color,
             yScaleMode: state.yScale,
-            medianRef: suite.median7d,
-            alertRef: !suite.archived && suite.median7d ? suite.median7d * ALERT_RATIO : null,
+            medianRef: winStats.baselineMed,
+            alertRef: !suite.archived && winStats.baselineMed ? winStats.baselineMed * ALERT_RATIO : null,
             unit: 'sec',
             isStep: false,
             ariaLabel: 'Total ' + suite.key + ' Tests Duration',
@@ -1771,7 +1803,7 @@
                       ' &ndash; ' +
                       esc(formatDateShort(suite.lastMs)) +
                       '</span>'
-                    : deltaChipHtml(suite.deltaPct)) +
+                    : deltaChipHtml(winStats.deltaPct)) +
                 '</div>' +
                 '<div class="suite-card-sub">' + esc(suite.stage) + '</div>' +
               '</div>' +
@@ -1803,11 +1835,11 @@
                 '<div class="chart-panel-head">' +
                   '<span class="chart-panel-title">Total ' + esc(suite.key) + ' Tests Duration (sec)</span>' +
                   '<span class="chart-panel-legend">' +
-                    (suite.median7d != null
-                      ? '<span><i class="legend-line"></i>7d med ' + esc(formatDurationHuman(suite.median7d)) + '</span>'
+                    (winStats.baselineMed != null
+                      ? '<span><i class="legend-line"></i>' + esc(winLbl) + ' med ' + esc(formatDurationHuman(winStats.baselineMed)) + '</span>'
                       : '') +
-                    (!suite.archived && suite.median7d != null
-                      ? '<span><i class="legend-line alert"></i>115% of 7d med</span>'
+                    (!suite.archived && winStats.baselineMed != null
+                      ? '<span><i class="legend-line alert"></i>115% of ' + esc(winLbl) + ' med</span>'
                       : '') +
                   '</span>' +
                 '</div>' +
@@ -1822,7 +1854,7 @@
               '</div>' +
             '</div>';
 
-          bindSyncedSuiteCharts(card, suite, durChart, cntChart);
+          bindSyncedSuiteCharts(card, suite, durChart, cntChart, winStats.baselineMed, winLbl);
           return card;
         }
 
@@ -1904,25 +1936,132 @@
           };
 
           const filteredSuites = suites.filter(matchesFilters);
-
-          // KPI metrics computed over active suites (or filtered active suites)
-          const kpiPool = state.hwFilter === 'archived' ? archivedSuites : activeSuites;
-          const totalLatestSec = kpiPool.reduce((acc, s) => acc + (s.latestDuration || 0), 0);
-          const totalMed7dSec = kpiPool.reduce((acc, s) => acc + (s.median7d || s.latestDuration || 0), 0);
-          const totalDeltaPct =
-            totalMed7dSec > 0 ? ((totalLatestSec - totalMed7dSec) / totalMed7dSec) * 100 : null;
-
-          const totalTests = kpiPool.reduce((acc, s) => acc + (s.latestCount || 0), 0);
-          let windowTestDelta = 0;
-          for (const s of kpiPool) {
-            const wPts = windowPoints(s, newestMs, state.rangeDays).filter(p => p.count != null);
-            if (wPts.length >= 2) {
-              windowTestDelta += wPts[wPts.length - 1].count - wPts[0].count;
-            }
+          const statsByKey = new Map();
+          for (const s of suites) {
+            statsByKey.set(s.key, computeWindowStats(s, newestMs, state.rangeDays));
           }
 
-          const overAlert = activeSuites.filter(s => s.deltaPct != null && s.deltaPct >= 15);
-          const nearAlert = activeSuites.filter(s => s.deltaPct != null && s.deltaPct >= 8 && s.deltaPct < 15);
+          // KPI metrics dynamically follow the active hardware filter, search filter, and time window
+          const kpiPool = filteredSuites;
+          const isArchivedView = state.hwFilter === 'archived';
+          const hasSearch = Boolean(state.search && state.search.trim());
+          const isFiltered = state.hwFilter !== 'active' || hasSearch;
+          const winLbl = windowLabel(state.rangeDays);
+          const winMedTitle = state.rangeDays > 0 ? state.rangeDays + 'd Median' : 'All-Time Median';
+
+          const poolNewestMs = kpiPool.reduce((acc, s) => Math.max(acc, s.lastMs || 0), 0);
+          const totalLatestSec = kpiPool.reduce((acc, s) => acc + (s.latestDuration || 0), 0);
+          const totalMedSec = kpiPool.reduce((acc, s) => {
+            const st = statsByKey.get(s.key);
+            return acc + ((st && st.baselineMed != null ? st.baselineMed : s.latestDuration) || 0);
+          }, 0);
+          const totalDeltaPct =
+            kpiPool.length > 0 && totalMedSec > 0 ? ((totalLatestSec - totalMedSec) / totalMedSec) * 100 : null;
+
+          const totalTests = kpiPool.reduce((acc, s) => acc + (s.latestCount || 0), 0);
+          const windowTestDelta = kpiPool.reduce((acc, s) => {
+            const st = statsByKey.get(s.key);
+            return acc + (st ? st.countDelta : 0);
+          }, 0);
+
+          const activeKpiPool = kpiPool.filter(s => !s.archived);
+          const overAlert = activeKpiPool.filter(s => {
+            const st = statsByKey.get(s.key);
+            return st && st.deltaPct != null && st.deltaPct >= 15;
+          });
+          const nearAlert = activeKpiPool.filter(s => {
+            const st = statsByKey.get(s.key);
+            return st && st.deltaPct != null && st.deltaPct >= 8 && st.deltaPct < 15;
+          });
+
+          const suiteCardLabel = hasSearch
+            ? 'Matching Suites'
+            : isArchivedView
+              ? 'Archived Suites'
+              : state.hwFilter !== 'active'
+                ? 'Selected Accelerator Suites'
+                : 'Active Accelerator Suites';
+
+          const poolHwParts = [];
+          const poolTpu = kpiPool.filter(s => !s.archived && s.hw === 'tpu').length;
+          const poolTpu7x = kpiPool.filter(s => !s.archived && s.hw === 'tpu7x').length;
+          const poolGpu = kpiPool.filter(s => !s.archived && s.hw === 'gpu').length;
+          const poolOther = kpiPool.filter(s => !s.archived && s.hw !== 'tpu' && s.hw !== 'tpu7x' && s.hw !== 'gpu').length;
+          if (poolTpu) poolHwParts.push(poolTpu + ' TPU v6e');
+          if (poolTpu7x) poolHwParts.push(poolTpu7x + ' TPU 7x');
+          if (poolGpu) poolHwParts.push(poolGpu + ' GPU A100');
+          if (poolOther) poolHwParts.push(poolOther + ' Other');
+
+          const suiteCardSub =
+            kpiPool.length === 0
+              ? 'No suites match current filter'
+              : isArchivedView
+                ? kpiPool.length + ' of ' + countsByHw.archived + ' archived suites (stopped)'
+                : poolHwParts.join(' &middot; ') + (isFiltered ? ' (of ' + countsByHw.active + ' active)' : '');
+
+          const suiteFreshChip =
+            kpiPool.length === 0
+              ? '<span class="delta-chip delta-flat">0 matches</span>'
+              : isArchivedView
+                ? '<span class="delta-chip delta-flat">Stopped ' + esc(formatDateShort(poolNewestMs)) + '</span>'
+                : '<span class="delta-chip ' +
+                  (Date.now() - poolNewestMs <= FRESH_MS ? 'delta-good' : 'delta-warn') +
+                  '">' +
+                  esc(freshnessText(poolNewestMs)) +
+                  '</span>';
+
+          const suiteWord = kpiPool.length === 1 ? 'suite' : 'suites';
+          const poolKindWord = isArchivedView
+            ? 'archived'
+            : hasSearch
+              ? 'matching'
+              : state.hwFilter !== 'active'
+                ? 'selected'
+                : 'active';
+
+          const alertValHtml = isArchivedView
+            ? 'N/A'
+            : activeKpiPool.length === 0
+              ? '—'
+              : overAlert.length === 0
+                ? 'None'
+                : overAlert.length + ' Over';
+
+          const alertChipTitle = overAlert.length
+            ? overAlert.map(s => s.key).join(', ')
+            : nearAlert.length
+              ? nearAlert.map(s => s.key).join(', ')
+              : '';
+
+          const alertChipCls =
+            isArchivedView || activeKpiPool.length === 0
+              ? 'delta-flat'
+              : overAlert.length > 0
+                ? 'delta-crit'
+                : nearAlert.length > 0
+                  ? 'delta-warn'
+                  : 'delta-good';
+
+          const alertChipText = isArchivedView
+            ? 'Archived'
+            : activeKpiPool.length === 0
+              ? '0 suites'
+              : overAlert.length === 1
+                ? overAlert[0].key
+                : overAlert.length > 1
+                  ? overAlert[0].key + ' +' + (overAlert.length - 1)
+                  : nearAlert.length > 0
+                    ? nearAlert.length + ' near (+8%)'
+                    : '0 over';
+
+          const alertCardSub = isArchivedView
+            ? 'Alert threshold applies to active suites'
+            : activeKpiPool.length === 0
+              ? 'No suites match current filter'
+              : 'Compared against ' +
+                (state.rangeDays > 0 ? state.rangeDays + 'd rolling' : 'all-time') +
+                ' suite median' +
+                (isFiltered ? ' (' + activeKpiPool.length + ' shown)' : '');
 
           main.innerHTML = '';
 
@@ -1946,7 +2085,7 @@
               '<strong>CI/CD Pipeline &amp; Benchmark Rules</strong>' +
               '<ul>' +
                 '<li><strong>Source:</strong> Scheduled runs of <code>ci_pipeline.yml</code> (every 4 hours on <code>main</code>) execute sharded suites via <code>run_tests_coordinator.yml</code> and aggregate JUnit XML artifacts in <code>tools/dev/process_test_results.py</code>.</li>' +
-                '<li><strong>Duration &amp; Thresholds:</strong> Summed test execution seconds across all worker shards of each flavor (<code>customSmallerIsBetter</code>). CI comments on the commit when a suite takes more than <strong>115%</strong> of the previous recorded result. The red dashed line on the charts is a different reference: 115% of the 7-day median. PR runs also enforce per-test (+20% &amp; +15s/+30s) and like-for-like suite growth (&gt;1.20x &amp; +300s) checks.</li>' +
+                '<li><strong>Duration &amp; Thresholds:</strong> Summed test execution seconds across all worker shards of each flavor (<code>customSmallerIsBetter</code>). CI comments on the commit when a suite takes more than <strong>115%</strong> of the previous recorded result. The red dashed line on the charts is a different reference: 115% of the selected window\'s median. PR runs also enforce per-test (+20% &amp; +15s/+30s) and like-for-like suite growth (&gt;1.20x &amp; +300s) checks.</li>' +
                 '<li><strong>Why CPU &amp; Decoupled are Archived:</strong> CPU runner noise caused false alerts, so <code>CPU-*</code> flavors (since Aug 4) and <code>DECOUPLED</code> (since Oct 15) are left out of <code>data.js</code>. The <code>CPU-TORCH-REFERENCE</code> flavor was removed on Jul 30. CPU flavors that still run are still timed in <code>per_test_baseline.json</code>.</li>' +
                 '<li><strong>Commit on a point:</strong> the head of <code>main</code> when the result was recorded. It can be newer than the commit that run tested.</li>' +
               '</ul>' +
@@ -2001,64 +2140,72 @@
           kpiRow.className = 'kpi-grid';
           kpiRow.innerHTML =
             '<div class="kpi-tile">' +
-              '<div class="kpi-label">Active Accelerator Suites</div>' +
+              '<div class="kpi-label">' + esc(suiteCardLabel) + '</div>' +
               '<div class="kpi-value-row">' +
-                '<span class="kpi-value">' + countsByHw.active + '</span>' +
-                '<span class="delta-chip ' + (Date.now() - newestMs <= FRESH_MS ? 'delta-good' : 'delta-warn') + '">' + esc(freshnessText(newestMs)) + '</span>' +
+                '<span class="kpi-value">' + kpiPool.length + '</span>' +
+                suiteFreshChip +
               '</div>' +
-              '<div class="kpi-sub">' +
-                countsByHw.tpu + ' TPU v6e &middot; ' + countsByHw.tpu7x + ' TPU 7x &middot; ' + countsByHw.gpu + ' GPU A100' +
-              '</div>' +
+              '<div class="kpi-sub">' + suiteCardSub + '</div>' +
             '</div>' +
             '<div class="kpi-tile">' +
-              '<div class="kpi-label">' + (state.hwFilter === 'archived' ? 'Archived Last Total Time' : 'Total Latest Test Time') + '</div>' +
+              '<div class="kpi-label">' + (isArchivedView ? 'Archived Last Total Time' : 'Total Latest Test Time') + '</div>' +
               '<div class="kpi-value-row">' +
-                '<span class="kpi-value">' + esc(formatDurationHuman(totalLatestSec)) + '</span>' +
+                '<span class="kpi-value">' + (kpiPool.length > 0 ? esc(formatDurationHuman(totalLatestSec)) : '—') + '</span>' +
                 deltaChipHtml(totalDeltaPct) +
               '</div>' +
-              '<div class="kpi-sub">' + esc(formatSecCompact(totalLatestSec)) + ' summed across ' + kpiPool.length + ' suites (vs 7d med)</div>' +
+              '<div class="kpi-sub">' +
+                (kpiPool.length > 0
+                  ? esc(formatSecCompact(totalLatestSec)) + ' summed across ' + kpiPool.length + ' ' + suiteWord + ' (vs ' + esc(winLbl) + ' med)'
+                  : '0 suites match current filter') +
+              '</div>' +
             '</div>' +
             '<div class="kpi-tile">' +
               '<div class="kpi-label">Tracked Tests</div>' +
               '<div class="kpi-value-row">' +
                 '<span class="kpi-value">' + totalTests.toLocaleString('en-US') + '</span>' +
                 '<span class="delta-chip delta-flat">' +
-                  (windowTestDelta > 0 ? '+' + windowTestDelta : windowTestDelta < 0 ? String(windowTestDelta) : '0') +
-                  ' vs ' + (state.rangeDays > 0 ? state.rangeDays + 'd' : 'start') +
+                  (kpiPool.length === 0
+                    ? '—'
+                    : (windowTestDelta > 0 ? '+' + windowTestDelta : windowTestDelta < 0 ? String(windowTestDelta) : '0') +
+                      ' vs ' +
+                      (state.rangeDays > 0 ? state.rangeDays + 'd' : 'start')) +
                 '</span>' +
               '</div>' +
-              '<div class="kpi-sub">Across ' + kpiPool.length + ' ' + (state.hwFilter === 'archived' ? 'archived' : 'active') + ' suites</div>' +
+              '<div class="kpi-sub">' +
+                (kpiPool.length > 0
+                  ? 'Across ' + kpiPool.length + ' ' + poolKindWord + ' ' + suiteWord
+                  : 'No suites match current filter') +
+              '</div>' +
             '</div>' +
             '<div class="kpi-tile">' +
-              '<div class="kpi-label">Over 115% of 7-Day Median</div>' +
+              '<div class="kpi-label">Over 115% of ' + esc(winMedTitle) + '</div>' +
               '<div class="kpi-value-row">' +
-                '<span class="kpi-value">' +
-                  (overAlert.length === 0 ? 'None' : overAlert.length + ' Over') +
-                '</span>' +
-                '<span class="delta-chip ' +
-                  (overAlert.length > 0 ? 'delta-crit' : nearAlert.length > 0 ? 'delta-warn' : 'delta-good') +
-                '">' +
-                  (overAlert.length > 0
-                    ? overAlert[0].key
-                    : nearAlert.length > 0
-                      ? nearAlert.length + ' near (+8%)'
-                      : '0 over') +
+                '<span class="kpi-value">' + esc(alertValHtml) + '</span>' +
+                '<span class="delta-chip ' + alertChipCls + '"' +
+                  (alertChipTitle ? ' title="' + esc(alertChipTitle) + '"' : '') +
+                '>' +
+                  esc(alertChipText) +
                 '</span>' +
               '</div>' +
-              '<div class="kpi-sub">Compared against 7-day rolling suite median</div>' +
+              '<div class="kpi-sub">' + esc(alertCardSub) + '</div>' +
             '</div>';
           main.appendChild(kpiRow);
 
           // 3. Suite Overview Table
           const sortedTableSuites = filteredSuites.slice().sort((a, b) => {
             const dir = state.sortDir;
+            const aSt = statsByKey.get(a.key);
+            const bSt = statsByKey.get(b.key);
             switch (state.sortCol) {
               case 'suite':
                 return dir * a.key.localeCompare(b.key);
               case 'duration':
                 return dir * ((a.latestDuration || 0) - (b.latestDuration || 0));
-              case 'delta':
-                return dir * ((a.deltaPct == null ? -999 : a.deltaPct) - (b.deltaPct == null ? -999 : b.deltaPct));
+              case 'delta': {
+                const aDelta = aSt && aSt.deltaPct != null ? aSt.deltaPct : -999;
+                const bDelta = bSt && bSt.deltaPct != null ? bSt.deltaPct : -999;
+                return dir * (aDelta - bDelta);
+              }
               case 'tests':
                 return dir * ((a.latestCount || 0) - (b.latestCount || 0));
               case 'updated':
@@ -2089,7 +2236,7 @@
                         '<th data-sort="suite">Suite' + sortArrow('suite') + '</th>' +
                         '<th data-sort="order">Device &amp; Runner' + sortArrow('order') + '</th>' +
                         '<th class="num" data-sort="duration">Latest Duration' + sortArrow('duration') + '</th>' +
-                        '<th class="num" data-sort="delta">vs. 7d Median' + sortArrow('delta') + '</th>' +
+                        '<th class="num" data-sort="delta">vs. ' + esc(winLbl) + ' Median' + sortArrow('delta') + '</th>' +
                         '<th class="num">Window Min &ndash; Max</th>' +
                         '<th class="num" data-sort="tests">Tests' + sortArrow('tests') + '</th>' +
                         '<th class="num" data-sort="updated">Latest Run' + sortArrow('updated') + '</th>' +
@@ -2098,10 +2245,9 @@
                     '<tbody>' +
                       sortedTableSuites
                         .map(s => {
-                          const wPts = windowPoints(s, newestMs, state.rangeDays);
-                          const durs = wPts.filter(p => p.duration != null).map(p => p.duration);
-                          const minD = durs.length ? Math.min(...durs) : null;
-                          const maxD = durs.length ? Math.max(...durs) : null;
+                          const wSt = statsByKey.get(s.key);
+                          const minD = wSt ? wSt.minDur : null;
+                          const maxD = wSt ? wSt.maxDur : null;
                           const cardId = 'suite-card-' + s.key.toLowerCase().replace(/[^a-z0-9]+/g, '-');
                           const sha = s.latest && s.latest.commit && s.latest.commit.id ? s.latest.commit.id.slice(0, 7) : '';
                           const shaUrl = s.latest && s.latest.commit && s.latest.commit.url ? s.latest.commit.url : '';
@@ -2114,7 +2260,7 @@
                               '</div></td>' +
                               '<td><span class="runner-tag" title="' + esc(s.device + ' · ' + s.runner) + '">' + esc(s.device) + ' &middot; ' + esc(shortRunner) + '</span></td>' +
                               '<td class="num"><strong>' + esc(formatDurationHuman(s.latestDuration)) + '</strong> <span style="color:var(--muted)">(' + esc(formatSecCompact(s.latestDuration)) + ')</span></td>' +
-                              '<td class="num">' + (s.archived ? '<span class="archived-pill">Stopped ' + esc(formatDateShort(s.lastMs)) + '</span>' : deltaChipHtml(s.deltaPct)) + '</td>' +
+                              '<td class="num">' + (s.archived ? '<span class="archived-pill">Stopped ' + esc(formatDateShort(s.lastMs)) + '</span>' : deltaChipHtml(wSt ? wSt.deltaPct : null)) + '</td>' +
                               '<td class="num" style="color:var(--ink2)">' + (minD != null ? esc(formatDurationHuman(minD)) + ' &ndash; ' + esc(formatDurationHuman(maxD)) : '—') + '</td>' +
                               '<td class="num">' + (s.latestCount != null ? s.latestCount : '—') + '</td>' +
                               '<td class="num" style="color:var(--muted)">' +
@@ -2150,7 +2296,7 @@
                 '<span class="hw-section-meta">' + esc(grp.meta) + '</span>' +
               '</div>';
             for (const s of groupSuites) {
-              sec.appendChild(renderSuiteCardElement(s, newestMs));
+              sec.appendChild(renderSuiteCardElement(s, newestMs, statsByKey.get(s.key)));
             }
             main.appendChild(sec);
           }
@@ -2187,7 +2333,7 @@
 
             const stack = details.querySelector('.archived-stack');
             for (const s of archivedToShow) {
-              stack.appendChild(renderSuiteCardElement(s, newestMs));
+              stack.appendChild(renderSuiteCardElement(s, newestMs, statsByKey.get(s.key)));
             }
             main.appendChild(details);
           }
