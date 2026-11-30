@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796058140870,
+  "lastUpdate": 1796073263163,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -80578,6 +80578,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1481.245,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 391,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Alexander Shraer CA",
+            "username": "shralex",
+            "email": "shralex@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "51fb5b16ccacf9138f0451323d591bb7d6b0a159",
+          "message": "Balance CI test shards and reduce PR test runtime\n\nThis change fixes CPU and TPU CI shard imbalance, removes non-test workflow bottlenecks, and accelerates the slowest CPU and TPU tests so PR CI completes faster without adding runners or reducing test coverage:\n\n1. **Fix `absltest.TestCase` `xdist_group` over-grouping, shallow-checkout git fetches, and skipped-test phantom weights (`tests/conftest.py`, `tests/unit/conftest_test.py`, `tests/utils/class_split.py`, `tests/dev/class_split_test.py`).**\n   - Update `_has_shared_class_fixture` in `tests/conftest.py` (via `_defines_custom_class_hook`) to walk `cls.__mro__` up to `unittest.TestCase` while ignoring framework-default `setUpClass` / `tearDownClass` hooks in `unittest.case`, `absl.testing.absltest`, and `absl.testing.parameterized` (and unwrapping stateless `@absltest.skipThisClass` `replacement_setupclass` wrappers), so stateless `absltest.TestCase`, `parameterized.TestCase`, and stateless `@absltest.skipThisClass` subclasses (such as `TrainCompile`) fan out across shards and workers while custom hooks, cooperative mixins, and stateful `@absltest.skipThisClass` bases stay grouped.\n   - Gate `get_changed_tests()` in `tests/conftest.py` on `\"newly_added\" in markexpr` so runs that do not select `newly_added` (scheduled runs, `decoupled_tests`) avoid redundant or concurrent xdist-worker `git fetch` calls on shallow checkouts.\n   - Update `tests/utils/class_split.py` to assign weight `0.0` to tests statically skipped at collection time (`@pytest.mark.skip`, empty or boolean-`True` `@pytest.mark.skipif`, and `@unittest.skip` / `skipIf(True, ...)` on classes or methods), exclude them from the fallback duration mean and recorded count, and break shard-weight ties by fewest items then lowest shard index.\n\n2. **Add `@pytest.mark.tpu7x_only` for TPU7x-only tests (`pytest.ini`, `tests/conftest.py`, `tests/utils/newly_added_detection.py`, `tests/dev/newly_added_detection_test.py`, `tests/unit/pallas_mosaic_tpu_v2_kernel_test.py`, `.github/workflows/`).**\n   - Register `tpu7x_only`, treat it as a hardware marker in `tests/conftest.py` and `tests/utils/newly_added_detection.py`, add the `handle_tpu7x_only` autouse skip fixture for local runs on non-TPU7x hardware, and exclude `tpu7x_only` from non-TPU7x TPU, Pathways, and GPU flavors in `.github/workflows/run_tests_coordinator.yml` and `.github/workflows/ci_pipeline.yml`.\n   - Apply `@pytest.mark.tpu7x_only` to `GmmV2TailChunksTpuTest` so its 34 TPU7x-only cases are deselected on v6e shards instead of collecting and receiving fallback weight.\n\n3. **Remove CI workflow critical-path bottlenecks and tune PR `cpu-unit` xdist parallelism (`.github/workflows/ci_pipeline.yml`, `.github/workflows/run_tests_against_package.yml`, `.github/workflows/run_pathways_tests.yml`, `docs/run_maxtext/decoupled_mode.md`).**\n   - Extract `Run Targeted Decoupled Tests` from `cpu-unit` shard 1 into a dedicated `decoupled_tests` (`Targeted Decoupled Tests`) job on `ubuntu-latest` checking out `needs.gate_test_run.outputs.maxtext_sha` with 4 virtual CPU devices (`--xla_force_host_platform_device_count=4`) and fast CPU compile flags, wired into `all_tests_passed`, and remove the `cpu-unit` shard 1 `uv` cache exception from `run_tests_against_package.yml`.\n   - Start `build_and_upload_maxtext_package` right after `analyze_code_changes` and remove `docs_build_check` from `gate_test_run` and `maxtext_jupyter_notebooks` prerequisites (while keeping `docs_build_check` required in `all_tests_passed` and requiring `maxtext_jupyter_notebooks` to succeed in `all_notebooks_passed` for non-fork, non-Dependabot PRs).\n   - Switch `maxtext_tpu_pathways_unit_tests` and `maxtext_tpu_pathways_integration_tests` to reuse the prebuilt `tpu_pre_train_image` (with `run_pathways_tests == 'true'` triggering `build_deps_tpu_pre_train` on cache miss and clean fallback to `maxtext-unit-test-tpu:py312-bookworm`), use shallow `git fetch --depth=1` on scheduled runs (keeping explicit git checkout to avoid CodeQL `actions/cache-poisoning` alerts), add `safe.directory`, and use `uv` for `pytest-split`.\n   - In `run_tests_against_package.yml`, use shallow `fetch-depth: 1` on scheduled runs, batch `EXTRA_PYTEST_PKGS` into a single `uv pip install`, drop `--cov-report=term` while preserving `--cov=maxtext --cov-report=xml` and PR/scheduled Codecov uploads, and scope the `10 GiB/worker` (cap 12) xdist budget to PR `cpu-unit` runs only (keeping the conservative `14 GiB/worker` cap 8 budget for scheduled runs and `cpu-integration` / `cpu-post-training-*`, matching `CPU_XDIST_PARALLELISM = 8` in `tools/dev/calculate_workers.py`).\n\n4. **Accelerate top CPU and TPU integration/unit test bottlenecks without reducing coverage.**\n   - **M3 conformance & TPU integration sharding (`tests/unit/m3/conformance/conformance_test.py`, `tests/integration/train_tests.py`, `tests/integration/pipeline_parallelism_test.py`, `tests/integration/elastic_constant_padded_test.py`):** Scope M3 `xdist_group` per model on only the 5 cache-sharing checks; convert multi-model/factoring `subTest` loops in `TrainTests`, `PipelineParallelismTest.test_explicit_sharding_matches_auto`, and `ElasticConstantPaddedTest` to `@parameterized.named_parameters`; jit `assert_same_output_and_grad` and pipeline init and trim oversized dims in `PipelineParallelismTest` and `TrainTests` (keeping `per_device_batch_size=12.0` in `_losses()` for explicit-vs-auto parity, and using `gradient_accumulation_steps=2` and `max_target_length=256` for TPU ZeRO-1 + GA).\n   - **TPU unit & post-training MoE/attention kernels (`tests/unit/moe_test.py`, `tests/unit/megablox_gmm_3d_test.py`, `tests/unit/attention_test.py`):** Cache read-only models/outputs and use `nnx.eval_shape` + `nnx.pop(..., nnx.RngState)` weight copy in `FusedMoeTPUTest`; in `RoutedMoeTcRaggedSortTest`, jit `init_variables`, capture jaxprs from `.trace().lower().compile()`, shrink TC-3D shapes (`_TC_3D_SMALL_SHAPES`, keeping `emb=1024` with default `1024` embed tiles so `gmm_fuser` and direct 3D blocks remain active), and cache shared TC-3D references; in `QuantizedMoeTest`, jit `init_variables` and shrink `test_moe_quantize_combine_bwd_method` (`mlp=512->256` with `_GMM_V2_SMALL_MLP_TILES`); use `M=1024` with `GROUP_SIZES=[150, 0, 537, 130]` (preserving empty group, unaligned starts, multi-tile `>512` boundaries, and padding rows) in `megablox_gmm_3d_test.py`; exclude `indexer_loss_scaling_factor` (when `use_index_share=False`) from the `MLATest` generic reference cache key while keeping `use_indexer=True` eager.\n   - **CPU unit & post-training tests (`tests/unit/nnx_decoders_test.py`, `tests/unit/moe_ring_pipeline_test.py`, `tests/unit/moe_fallback_topk_capacity_test.py`, `tests/unit/hy4_explicit_sharding_test.py`, `tests/unit/moe_combine_tc_test.py`, `tests/unit/train_compile_test.py`, `tests/post_training/unit/lora_utils_test.py`):** Reuse initialized state/graphdefs via `nnx.eval_shape` (outside `jax.set_mesh`) and `nnx.jit` across decoder, prefetch, Hy4 sharding, and MoE ring-pipeline tests; merge forward/backward via `value_and_grad(..., has_aux=True)` in `moe_fallback_topk_capacity_test.py`; jit combine/permute forward+backward helpers and `RoutedMoeTcKernelsTest._make_model` in `moe_combine_tc_test.py`; release AOT caches in `TrainCompile.tearDown()`; and use `mhc_expansion_rate=2, sparse_matmul=False, megablox=False` in `_deepseek4_tiny_lora_paths`.\n\n5. **Document generalizable sharding, marker, and `nnx.eval_shape` rules in `.agents/review/testing.md`.**\n   - Add review guidance for per-model `xdist_group` scoping, `@parameterized.named_parameters` vs multi-model `subTest` loops in sharded integration tests, `@pytest.mark.tpu7x_only` vs runtime `setUp()` chip skips, and calling `nnx.eval_shape` outside `jax.set_mesh` / popping abstract `nnx.RngState` before weight copy.\n\nPiperOrigin-RevId: 1032890927",
+          "timestamp": "2026-11-30T20:46:24Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/51fb5b16ccacf9138f0451323d591bb7d6b0a159"
+        },
+        "date": 1796073262209,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.35599999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 40.282999999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1834.1319999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 123,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.83999999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 330.875,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1448.7969999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 391,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1662.76,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 123,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 356.585,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1485.7820000000006,
             "unit": "sec"
           },
           {
