@@ -94,12 +94,15 @@ jobs:
         # Only scheduled runs on main write benchmark-results.json, and not when no flavor has dashboard totals (e.g.
         # every one is CPU or partial). PR runs are judged by the suite check in process_test_results.py instead.
         if: ${{ hashFiles('benchmark-results.json') != '' }}
-        uses: benchmark-action/github-action-benchmark@3d3bca03e83647895ef4f911fa57de3c7a391aaf # v1.13.0
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: MaxText Test Execution Times
           tool: 'customSmallerIsBetter'
           output-file-path: benchmark-results.json
           github-token: ${{ github.token }}
+          # Record the tested commit; on schedule runs without `ref`, the action queries `github.context.ref`
+          # (`refs/heads/main`) at save time and links results/alerts to any newer commit that landed while tests ran.
+          ref: ${{ github.sha }}
           alert-threshold: '115%'
           comment-on-alert: true
           # Like the checks above on these runs, an alert is reported (a commit comment) without failing the run.
