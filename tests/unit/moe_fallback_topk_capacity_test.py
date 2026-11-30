@@ -206,13 +206,12 @@ def _get_topk(cfg, e, k, logits, forced=None, token_mask=None):
 
 
 def _fwd_vjp(cfg, e, k, logits, forced, token_mask, g):
-  w, ids = jax.jit(lambda lg: _get_topk(cfg, e, k, lg, forced, token_mask))(logits)
+  def loss_with_aux(lg):
+    ww, ids = _get_topk(cfg, e, k, lg, forced, token_mask)
+    return jnp.sum(ww.astype(jnp.float32) * g), (ww, ids)
 
-  def loss(lg):
-    ww, _ = _get_topk(cfg, e, k, lg, forced, token_mask)
-    return jnp.sum(ww.astype(jnp.float32) * g)
-
-  return w, ids, jax.jit(jax.grad(loss))(logits)
+  (_, (w, ids)), grad = jax.jit(jax.value_and_grad(loss_with_aux, has_aux=True))(logits)
+  return w, ids, grad
 
 
 _TOPK_CASES = ((256, 32, 4, 8, 4, 0.15), (256, 32, 4, 50, 30, 0.0))
@@ -366,13 +365,13 @@ def test_deepseek_group_mask_and_pre_bias_logits_fallback_routing(index_math, de
 
   # Unforced reference (standard deepseek_routing + deepseek_scale_weights).
   unforced_host = _Moe(make_ds_cfg(0), e, k)
-  unforced_w, unforced_ids = moe.RoutedMoE.get_topk(
-      unforced_host, pre_bias + bias, pre_bias, forced_routed_experts=None, token_mask=tmask
-  )
+  unforced_w, unforced_ids = jax.jit(
+      lambda pb, b: moe.RoutedMoE.get_topk(unforced_host, pb + b, pb, forced_routed_experts=None, token_mask=tmask)
+  )(pre_bias, bias)
   # Standard forced-only reference (capacity=0) for token_is_forced rows.
-  forced0_w, forced0_ids = moe.RoutedMoE.get_topk(
-      unforced_host, pre_bias + bias, pre_bias, forced_routed_experts=forced, token_mask=tmask
-  )
+  forced0_w, forced0_ids = jax.jit(
+      lambda pb, b: moe.RoutedMoE.get_topk(unforced_host, pb + b, pb, forced_routed_experts=forced, token_mask=tmask)
+  )(pre_bias, bias)
 
   slot_valid = (np.asarray(forced) >= 0) & (np.asarray(forced) < e)
   sorted_f = np.sort(np.asarray(forced), axis=-1)

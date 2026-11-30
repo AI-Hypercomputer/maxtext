@@ -22,6 +22,7 @@ are not marked.
 
 import contextlib
 import gc
+import inspect
 import os
 import sys
 import unittest
@@ -143,7 +144,7 @@ if is_decoupled():
 
 
 GCP_MARKERS = {"external_serving", "external_training"}
-HARDWARE_MARKERS = {"tpu_only", "gpu_only", "cpu_only"}
+HARDWARE_MARKERS = {"tpu_only", "tpu7x_only", "gpu_only", "cpu_only"}
 
 
 def _has_tpu_backend_support() -> bool:
@@ -164,21 +165,46 @@ def _has_tpu_backend_support() -> bool:
     return False
 
 
+_FRAMEWORK_TESTCASE_MODULES = frozenset({"unittest.case", "absl.testing.absltest", "absl.testing.parameterized"})
+
+
+def _defines_custom_class_hook(base, name: str) -> bool:
+  """Returns whether `base` directly defines a non-framework `setUpClass` or `tearDownClass` hook.
+
+  Unwraps `@absltest.skipThisClass`'s `replacement_setupclass` wrapper (defined in
+  `absl.testing.absltest`) so a stateless `@absltest.skipThisClass` base does not pin its concrete
+  subclasses to one `xdist_group`, while one shadowing a custom `setUpClass` stays grouped.
+  """
+  attr = base.__dict__.get(name)
+  while attr is not None:
+    func = getattr(attr, "__func__", attr)
+    if (getattr(func, "__module__", None) or "") not in _FRAMEWORK_TESTCASE_MODULES:
+      return True
+    if not inspect.isfunction(func):
+      return False
+    attr = inspect.getclosurevars(func).nonlocals.get("shadowed_setupclass")
+  return False
+
+
 def _has_shared_class_fixture(item) -> bool:
   """Returns whether `item` belongs to a class with shared class-level setup/teardown or fixtures.
 
-  Excludes autouse class-scoped fixtures defined in this conftest (such as
-  `restore_jax_prng_and_libtpu_env_for_class`), so stateless test classes like
-  `TrainCompile` remain ungrouped and fan out freely across workers and shards.
+  Excludes framework-default `setUpClass`/`tearDownClass` hooks (such as `absltest.TestCase.setUpClass`
+  in `absl-py` and stateless `@absltest.skipThisClass` wrappers) and autouse class-scoped fixtures
+  defined in this conftest (such as `restore_jax_prng_and_libtpu_env_for_class`), so stateless test
+  classes like `TrainCompile` remain ungrouped and fan out freely across workers and shards.
   """
   cls = getattr(item, "cls", None)
   if cls is None:
     return False
   if issubclass(cls, unittest.TestCase):
-    if getattr(cls.setUpClass, "__func__", None) is not unittest.TestCase.setUpClass.__func__:
-      return True
-    if getattr(cls.tearDownClass, "__func__", None) is not unittest.TestCase.tearDownClass.__func__:
-      return True
+    for base in cls.__mro__:
+      if base is unittest.TestCase:
+        break
+      if (getattr(base, "__module__", None) or "") in _FRAMEWORK_TESTCASE_MODULES:
+        continue
+      if _defines_custom_class_hook(base, "setUpClass") or _defines_custom_class_hook(base, "tearDownClass"):
+        return True
   elif callable(getattr(cls, "setup_class", None)) or callable(getattr(cls, "teardown_class", None)):
     return True
   fixtureinfo = getattr(item, "_fixtureinfo", None)
@@ -208,7 +234,11 @@ def pytest_collection_modifyitems(config, items):
   - Auto-assign `xdist_group` to classes with `setUpClass` or test-defined class fixtures.
   """
 
-  changed_tests = get_changed_tests()  # set[(file_path, test_name)]
+  # Only compute changed tests via git when `-m` actually references `newly_added`, avoiding
+  # redundant (or concurrent xdist-worker) `git fetch` calls on shallow checkouts such as
+  # scheduled runs and `decoupled_tests`.
+  markexpr = config.getoption("markexpr", default="") or ""
+  changed_tests = get_changed_tests() if "newly_added" in markexpr else set()
   if changed_tests:
     for item in items:
       # Matches the def name too, so absl parameterized tests (collected as test_x_bf16 or test_x0) are marked.
@@ -274,6 +304,7 @@ def pytest_configure(config):
   for m in [
       "gpu_only: tests that require GPU hardware",
       "tpu_only: tests that require TPU hardware",
+      "tpu7x_only: tests that require TPU7x hardware",
       "cpu_only: tests that require CPU-only environment (skipped on active accelerator hardware)",
       "tpu_backend: tests that require a TPU-enabled JAX install (TPU PJRT plugin), but not TPU hardware",
       "external_serving: JetStream / serving / decode server components",
@@ -362,6 +393,18 @@ def handle_skip_on_tpu7x(request):
       is_tpu7x = False
     if is_tpu7x:
       pytest.skip("Skipped: test is marked skip_on_tpu7x (unsupported or under investigation on TPU7x)")
+
+
+@pytest.fixture(autouse=True)
+def handle_tpu7x_only(request):
+  """Dynamically skip tests marked with tpu7x_only if not running on TPU7x."""
+  if request.node.get_closest_marker("tpu7x_only"):
+    try:
+      is_tpu7x = any("TPU7x" in d.device_kind for d in jax.devices())
+    except Exception:  # pylint: disable=broad-exception-caught
+      is_tpu7x = False
+    if not is_tpu7x:
+      pytest.skip("Skipped: test is marked tpu7x_only (requires TPU7x hardware)")
 
 
 @pytest.fixture(autouse=True)

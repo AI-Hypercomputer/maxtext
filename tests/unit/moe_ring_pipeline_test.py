@@ -281,13 +281,15 @@ def _run_layer_and_grads(
 ):
   """Runs forward + backward wrt `params` (`gate`, `wi_0`, `wi_1`, `wo`) and `x`, returning host values and diagnostics."""
   with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-    model = _build_moe(
-        cfg,
-        mesh,
-        force_mode=force_mode,
-        force_dropless=force_dropless,
-        moe_chunk_barrier=moe_chunk_barrier,
-    )
+    model = nnx.jit(
+        lambda: _build_moe(
+            cfg,
+            mesh,
+            force_mode=force_mode,
+            force_dropless=force_dropless,
+            moe_chunk_barrier=moe_chunk_barrier,
+        )
+    )()
     graphdef, init_params, rest = nnx.split(model, nnx.Param, ...)
     params = init_params if shared_params is None else shared_params
 
@@ -948,15 +950,19 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
     is_host_offload = remat_policy in ("minimal_offloaded", "qkv_proj_offloaded")
 
     def _compile_remat_grad(cfg, policy_override="use_decoder", scan_safe=False):
-      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        decoder = nnx_decoders.NNXDecoder(cfg, mesh, rngs=nnx.Rngs(params=0))
-        if policy_override != "use_decoder":
-          policy = policy_override
-        elif scan_safe:
+      if policy_override != "use_decoder":
+        policy = policy_override
+      else:
+        # Build abstractly outside `jax.set_mesh` (avoids DuplicateSpecError on fsdp_transpose)
+        # since only `get_remat_policy()` / `_get_scan_safe_remat_policy()` are read.
+        with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          decoder = nnx.eval_shape(lambda: nnx_decoders.NNXDecoder(cfg, mesh, rngs=nnx.Rngs(params=0)))
+        if scan_safe:
           policy = decoder._get_scan_safe_remat_policy()  # pylint: disable=protected-access
         else:
           policy = decoder.get_remat_policy()
-        graphdef, params, rest = nnx.split(_build_moe(cfg, mesh), nnx.Param, ...)
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        graphdef, params, rest = nnx.split(nnx.jit(lambda: _build_moe(cfg, mesh))(), nnx.Param, ...)
 
         @functools.partial(jax.checkpoint, policy=policy)
         def layer_fn(p, act):
@@ -1012,27 +1018,28 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
 
     def _qwen_rs_count(cfg, override=None):
       mesh = _make_mesh(cfg, 4)
-      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        # Jit block construction so multi-layer weight init does not dispatch op by op on CPU,
-        # then lower with abstract ShapeDtypeStruct inputs since only HLO text is inspected.
-        def _build():
-          """Constructs the decoder and scannable block under jit for HLO inspection."""
-          dec = nnx_decoders.NNXDecoder(cfg, mesh, model_mode=ctypes.MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
-          blk = qwen3_5.Qwen3_5ScannableBlock(
-              config=cfg,
-              mesh=mesh,
-              model_mode=ctypes.MODEL_MODE_TRAIN,
-              quant=None,
-              rngs=nnx.Rngs(params=0, dropout=1),
-              remat_policy_fn=dec.get_remat_policy(),
-              apply_internal_remat=True,
-          )
-          if override is not None:
-            dec.remat_policy_override = override
-            dec._sync_remat_policy_override(blk)  # pylint: disable=protected-access
-          return blk
 
-        blk = nnx.jit(_build)()
+      def _build():
+        """Constructs the decoder and scannable block abstractly for HLO inspection."""
+        dec = nnx_decoders.NNXDecoder(cfg, mesh, model_mode=ctypes.MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+        blk = qwen3_5.Qwen3_5ScannableBlock(
+            config=cfg,
+            mesh=mesh,
+            model_mode=ctypes.MODEL_MODE_TRAIN,
+            quant=None,
+            rngs=nnx.Rngs(params=0, dropout=1),
+            remat_policy_fn=dec.get_remat_policy(),
+            apply_internal_remat=True,
+        )
+        if override is not None:
+          dec.remat_policy_override = override
+          dec._sync_remat_policy_override(blk)  # pylint: disable=protected-access
+        return blk
+
+      # Build abstractly outside `jax.set_mesh` (avoids DuplicateSpecError on fsdp_transpose).
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        blk = nnx.eval_shape(_build)
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
         graphdef, params, rest = nnx.split(blk, nnx.Param, ...)
         y = jax.ShapeDtypeStruct((4, _SEQ, _EMB), jnp.bfloat16)
         pos = jax.ShapeDtypeStruct((4, _SEQ), jnp.int32)

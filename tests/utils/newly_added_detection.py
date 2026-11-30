@@ -62,7 +62,7 @@ _TESTS_ROOT = "tests/"
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _DEF_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 # tests/conftest.py marks a test that has none of these ``cpu_only``.
-_HARDWARE_MARKERS = frozenset({"tpu_only", "gpu_only", "cpu_only"})
+_HARDWARE_MARKERS = frozenset({"tpu_only", "tpu7x_only", "gpu_only", "cpu_only"})
 
 
 class Flavor(NamedTuple):

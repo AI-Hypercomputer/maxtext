@@ -722,6 +722,7 @@ _GMM_V2_TAIL_CHUNK_CASES = [
 
 
 @pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
 class GmmV2TailChunksTpuTest(parameterized.TestCase):
   """On TPU7x, tail chunks must not change any output bit.
 

@@ -19,6 +19,7 @@ import dataclasses
 import importlib
 import os
 import pkgutil
+import re
 import tempfile
 import types
 from typing import Any, cast
@@ -672,11 +673,21 @@ _SINGLE_DEVICE_CHECK_IDS = (
     spec.CheckId.OPTIMIZER_STEP_AND_FROZEN_WEIGHT_DECAY,
 )
 _SHARDING_SENSITIVE_CHECK_IDS = tuple(c for c in spec.CheckId if c not in _SINGLE_DEVICE_CHECK_IDS)
+# Checks 1, 2, 3, 4, and 10 share `checks._cached_pure_value_and_grad` / `checks._cached_pure_forward`
+# (keyed by `ConformanceSpec`). Keep only those checks in a per-model `xdist_group` so each model
+# reuses its own JIT cache on one worker while different models, non-cache-sharing checks (Checks
+# 5-9c, 11, 12), and synthetic `_ToyModule` tests run in parallel across shards and xdist workers.
+_CACHE_SHARING_CHECK_IDS = frozenset(
+    {
+        spec.CheckId.SCAN_REMAT_EQUIVALENCE,
+        spec.CheckId.PARAM_AND_GRAD_HEALTH,
+        spec.CheckId.NON_PARAM_STATE_STABILITY,
+        spec.CheckId.AUX_LOSS_GRAD_COUPLING,
+        spec.CheckId.OPTIMIZER_STEP_AND_FROZEN_WEIGHT_DECAY,
+    }
+)
 
 
-# One xdist group so the per-check tests of a registered spec reuse the content-keyed jit cache of
-# `checks._cached_pure_value_and_grad` (several single-device checks trace the same model graph) within one worker.
-@pytest.mark.xdist_group("ConformanceTest")
 class ConformanceTest(parameterized.TestCase):
   """Tests `spec` registry, `SkipDeclaration` guards, and Checks 1-12."""
 
@@ -1356,18 +1367,53 @@ class ConformanceTest(parameterized.TestCase):
         with self.assertRaisesRegex(ModuleNotFoundError, missing_dep_msg):
           importlib.import_module(f"{m3_models.__name__}.synthetic_uninstalled_dep_pkg")
 
-  @parameterized.named_parameters(*((check_id.value, check_id) for check_id in spec.CheckId))
-  def test_registered_model_conformance_spec_check(self, check_id: spec.CheckId):
-    """Runs `check_id` (`m3/README.md` Invariants (1)-(7)) across all registered model specs."""
+  def test_registered_model_xdist_groups_cover_only_cache_sharing_checks(self):
+    """Verifies per-model `xdist_group` covers only cache-sharing checks and leaves other checks ungrouped."""
+    self.assertFalse(getattr(ConformanceTest, "pytestmark", []))
     discover_model_conformance_specs()
     specs = spec.get_registered_conformance_specs()
     self.assertGreaterEqual(len(specs), 2)
-    for s in specs:
-      with self.subTest(model=s.model_name):
-        self.assertIs(
-            checks.run_conformance_check(s, check_id),
-            check_id not in s.skips,
-        )
+    for model_spec in specs:
+      safe_model = re.sub(r"[^0-9a-zA-Z_]", "_", model_spec.model_name)
+      expected_group = f"m3_conformance_{safe_model}"
+      for check_id in spec.CheckId:
+        method = getattr(RegisteredModelConformanceTest, f"test_{safe_model}_{check_id.value}")
+        groups = [m.args[0] for m in getattr(method, "pytestmark", []) if m.name == "xdist_group"]
+        if check_id in _CACHE_SHARING_CHECK_IDS:
+          self.assertEqual(groups, [expected_group])
+        else:
+          self.assertEqual(groups, [])
+
+
+class RegisteredModelConformanceTest(absltest.TestCase):
+  """Runs each `CheckId` (`m3/README.md` Invariants (1)-(7)) on each registered model spec."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(nnx.use_eager_sharding(True))
+
+
+def _attach_registered_model_checks(cls: type[absltest.TestCase]) -> None:
+  """Attaches one test method per `(registered_spec, check_id)` with per-model cache-sharing groups."""
+  discover_model_conformance_specs()
+  for model_spec in spec.get_registered_conformance_specs():
+    safe_model = re.sub(r"[^0-9a-zA-Z_]", "_", model_spec.model_name)
+    group_mark = pytest.mark.xdist_group(f"m3_conformance_{safe_model}")
+    for check_id in spec.CheckId:
+      method_name = f"test_{safe_model}_{check_id.value}"
+      if hasattr(cls, method_name):
+        raise ValueError(f"Duplicate registered model conformance test name: {method_name}")
+
+      def _run_check(self, _spec: spec.ConformanceSpec = model_spec, _check_id: spec.CheckId = check_id) -> None:
+        self.assertIs(checks.run_conformance_check(_spec, _check_id), _check_id not in _spec.skips)
+
+      _run_check.__name__ = method_name
+      _run_check.__doc__ = f"Runs `{check_id.value}` on registered model `{model_spec.model_name}`."
+      test_method = group_mark(_run_check) if check_id in _CACHE_SHARING_CHECK_IDS else _run_check
+      setattr(cls, method_name, test_method)
+
+
+_attach_registered_model_checks(RegisteredModelConformanceTest)
 
 
 if __name__ == "__main__":

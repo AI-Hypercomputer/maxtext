@@ -289,6 +289,8 @@ _INI = (("tests",), ("tests/dev", "tests/unit/ignored_test.py"))
     "path, markers, expected",
     [
         pytest.param("tests/unit/a_test.py", {"tpu_only"}, ["tpu7x-unit"], id="unit"),
+        pytest.param("tests/unit/a_test.py", {"tpu7x_only"}, ["tpu7x-unit"], id="tpu7x-only"),
+        pytest.param("tests/unit/a_test.py", {"tpu_only", "tpu7x_only"}, ["tpu7x-unit"], id="tpu-and-tpu7x-only"),
         pytest.param(
             "tests/integration/a_test.py", {"tpu_only", "integration_test"}, ["tpu7x-integration"], id="integration"
         ),

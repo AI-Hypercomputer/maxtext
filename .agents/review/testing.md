@@ -62,7 +62,11 @@ positive/negative controls.
     passes only to inspect `jax.make_jaxpr`, `.lower().as_text()`, sharding
     specs, dtypes, or config/shape validation errors. Recommend building models
     abstractly via `nnx.eval_shape` / `jax.eval_shape` and lowering with
-    `jax.ShapeDtypeStruct` inputs.
+    `jax.ShapeDtypeStruct` inputs. When calling `nnx.eval_shape` on modules with
+    MoE `fsdp_transpose` rules, invoke it outside `jax.set_mesh(mesh)` (keeping
+    `axis_rules` if needed) to avoid `DuplicateSpecError`, and pop abstract
+    `nnx.RngState` before copying concrete weights onto an `eval_shape`-built
+    module for jitted execution.
 4.  **Duplicate traces, lowers, compiles, and recomputed references.** Flag
     tests that call `jax.make_jaxpr`, `.lower().as_text()`, `.compile()`, and a
     separate `jit(...)` execution on the same function, run redundant identical
@@ -86,18 +90,26 @@ positive/negative controls.
     Recommend `tests/utils/cpu_mesh_child.py` to split checks into parameterized
     phases that run in parallel across `pytest-xdist` workers and run
     in-process when the worker already matches the requested device count.
-7.  **Shared fixture caching, xdist grouping, TPU shard balance, and
-    process-global state.** `tests/conftest.py` automatically assigns
-    `xdist_group` to test classes with custom `setUpClass` / `tearDownClass`
-    (`setup_class` / `teardown_class`) or test-defined class-scoped fixtures,
-    and CPU CI keeps `xdist_group` members on one shard and worker. Flag
-    classes that share expensive `@functools.lru_cache` or module-level fixtures
-    across methods without `setUpClass`/`tearDownClass` or
-    `@pytest.mark.xdist_group("<name>")`, since CI sharding will otherwise
-    rebuild the fixture on multiple shards. On TPU CI, `class_split.py` keeps
-    each class on one shard, so flag monolithic `tpu_only` classes that bundle
-    dozens of unrelated slow tests into a single shard bottleneck (recommend
-    splitting independent feature groups into separate classes). Also flag tests
+7.  **Shared fixture caching, xdist grouping, shard balance, and process-global
+    state.** `tests/conftest.py` automatically assigns `xdist_group` to test
+    classes with custom `setUpClass` / `tearDownClass` (`setup_class` /
+    `teardown_class`) or test-defined class-scoped fixtures, and CPU CI keeps
+    `xdist_group` members on one shard and worker. Flag classes that share
+    expensive `@functools.lru_cache` or module-level fixtures across methods
+    without `setUpClass`/`tearDownClass` or `@pytest.mark.xdist_group("<name>")`,
+    since CI sharding will otherwise rebuild the fixture on multiple shards.
+    Conversely, flag coarse class-wide `@pytest.mark.xdist_group` marks on
+    multi-model conformance or parity suites that serialize independent models
+    or checks not sharing a JIT/fixture cache onto a single worker (recommend
+    grouping only cache-sharing checks per model, e.g.
+    `@pytest.mark.xdist_group(f"..._{model_name}")`). On TPU unit CI,
+    `class_split.py` keeps each class on one shard, so flag monolithic
+    `tpu_only` classes that bundle dozens of unrelated slow tests into a single
+    shard bottleneck (recommend splitting independent feature groups into
+    separate classes). On integration CI (`pytest-split`), flag slow test
+    methods that loop over multiple independent models or parallelism configs
+    with `self.subTest(...)` (recommend `@parameterized.named_parameters` so
+    `pytest-split` can balance individual cases across shards). Also flag tests
     that enable a process-global persistent JAX compilation cache
     (`jax_compilation_cache_dir`), override `conftest.py`'s fast TPU effort
     defaults (`jax_optimization_level="O0"`, `jax_memory_fitting_level="O1"`)
@@ -120,13 +132,18 @@ positive/negative controls.
     full-size variant `@pytest.mark.scheduled_only`, require a short comment
     naming the PR-time test that covers the same path, and place the decorator
     directly above `def` (below `@parameterized.*` decorators).
-10. **Unnecessary `tpu_only` markers, CPU-covered TPU duplicates, and legacy
-    Linen duplicates.** Flag `@pytest.mark.tpu_only` or `tpu_backend` on tests
-    that only run `attention="dot_product"`, pure JAX/Flax math, or `<=4`-device
-    host sharding without exercising real TPU Pallas/Mosaic/Tokamax kernels or
-    TPU-only collectives — they belong on `cpu-unit` (set `megablox=False` for
-    non-kernel MoE tests and `skip_jax_distributed_system=True` if removing
-    `import pytest` from tests that also run outside pytest). Flag TPU test
+10. **Hardware markers (`tpu_only`, `tpu7x_only`), CPU-covered TPU duplicates,
+    and legacy Linen duplicates.** Flag `@pytest.mark.tpu_only` or `tpu_backend`
+    on tests that only run `attention="dot_product"`, pure JAX/Flax math, or
+    `<=4`-device host sharding without exercising real TPU Pallas/Mosaic/Tokamax
+    kernels or TPU-only collectives — they belong on `cpu-unit` (set
+    `megablox=False` for non-kernel MoE tests and
+    `skip_jax_distributed_system=True` if removing `import pytest` from tests
+    that also run outside pytest). Flag TPU7x-only tests that rely solely on a
+    runtime `setUp()` check (`device_kind != "TPU7x"`) instead of adding
+    `@pytest.mark.tpu7x_only` alongside `@pytest.mark.tpu_only`: without the
+    marker, non-TPU7x shards still collect the class and `class_split.py`
+    assigns unrecorded fallback weight, skewing shard balance. Flag TPU test
     subclasses that re-run pure-dense or router cases already covered on CPU
     (restrict TPU subclasses to compiled kernel cases). Flag new tests using
     deprecated `models.transformer_as_linen` or adding duplicate `*_nnx` test

@@ -153,13 +153,15 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     cfg = _make_config(**(extra_config | {"shard_mode": shard_mode}))
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
-      layer = layer_cls(
-          config=cfg,
-          mesh=mesh,
-          model_mode=MODEL_MODE_TRAIN,
-          rngs=nnx.Rngs(params=0, dropout=0),
-          **ctor_kwargs,
-      )
+      layer = nnx.jit(
+          lambda: layer_cls(
+              config=cfg,
+              mesh=mesh,
+              model_mode=MODEL_MODE_TRAIN,
+              rngs=nnx.Rngs(params=0, dropout=0),
+              **ctor_kwargs,
+          )
+      )()
       nnx.pop(layer, nnx.RngState, nnx.RngCount)
       graphdef, params, state = nnx.split(layer, nnx.Param, ...)
       params = jax.tree.map(
@@ -276,7 +278,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     )
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
-      head = hy4.Hy4HyperHead(config=cfg, mesh=mesh, rngs=nnx.Rngs(params=0, dropout=0))
+      head = nnx.jit(lambda: hy4.Hy4HyperHead(config=cfg, mesh=mesh, rngs=nnx.Rngs(params=0, dropout=0)))()
       nnx.pop(head, nnx.RngState, nnx.RngCount)
       graphdef, params, state = nnx.split(head, nnx.Param, ...)
       params = jax.tree.map(
@@ -352,13 +354,15 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     )
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
-      layer = hy4.Hy4DecoderLayer(
-          config=cfg,
-          mesh=mesh,
-          model_mode=MODEL_MODE_TRAIN,
-          rngs=nnx.Rngs(params=0, dropout=0),
-          layer_idx=0,
-      )
+      layer = nnx.jit(
+          lambda: hy4.Hy4DecoderLayer(
+              config=cfg,
+              mesh=mesh,
+              model_mode=MODEL_MODE_TRAIN,
+              rngs=nnx.Rngs(params=0, dropout=0),
+              layer_idx=0,
+          )
+      )()
       indexer = layer.self_attention.indexer
       self.assertIsNotNone(indexer)
       graphdef, state = nnx.split(indexer)
@@ -500,13 +504,15 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     prefill_rules = [(name, rule_overrides.get(name, axes)) for name, axes in cfg.logical_axis_rules]
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(prefill_rules), jax.set_mesh(mesh):
-      layer = hy4.Hy4DecoderLayer(
-          config=cfg,
-          mesh=mesh,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=nnx.Rngs(params=0, dropout=0),
-          layer_idx=0,
-      )
+      layer = nnx.jit(
+          lambda: hy4.Hy4DecoderLayer(
+              config=cfg,
+              mesh=mesh,
+              model_mode=MODEL_MODE_PREFILL,
+              rngs=nnx.Rngs(params=0, dropout=0),
+              layer_idx=0,
+          )
+      )()
       attn = layer.self_attention
       nnx.pop(attn, nnx.RngState, nnx.RngCount)
       graphdef, params, state = nnx.split(attn, nnx.Param, ...)

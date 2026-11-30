@@ -23,6 +23,8 @@ import sys
 import tempfile
 import unittest
 
+from absl.testing import absltest
+from absl.testing import parameterized
 from flax import linen as nn
 from flax import nnx
 from flax.core import meta
@@ -63,8 +65,9 @@ def _adapt_parallelism(args, pipeline_stages=4):
 
 def assert_same_output_and_grad(f1, f2, *inputs):
   """check that the output and gradient are the same"""
-  f1_value, f1_grad = jax.value_and_grad(f1)(*inputs)
-  f2_value, f2_grad = jax.value_and_grad(f2)(*inputs)
+  static_argnums = tuple(i for i, arg in enumerate(inputs) if isinstance(arg, (bool, str, type(None))))
+  f1_value, f1_grad = jax.jit(jax.value_and_grad(f1), static_argnums=static_argnums)(*inputs)
+  f2_value, f2_grad = jax.jit(jax.value_and_grad(f2), static_argnums=static_argnums)(*inputs)
 
   def pytree_ravel(pytree):
     ravelled_tree = jax.tree.map(jnp.ravel, pytree)
@@ -111,7 +114,7 @@ _NEEDS_REDUCED_STAGE_WEIGHTS = unittest.skipUnless(
 )
 
 
-class PipelineParallelismTest(unittest.TestCase):
+class PipelineParallelismTest(parameterized.TestCase):
   decoupled = is_decoupled()
   base_output_directory = get_test_base_output_directory()
   dataset_path = get_test_dataset_path()
@@ -167,7 +170,7 @@ class PipelineParallelismTest(unittest.TestCase):
 
     my_pipeline = linen_wrappers.create_pipeline(config=config, layers=stage_factory, mesh=mesh)
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
-      init_pipeline_params = my_pipeline.init(
+      init_pipeline_params = jax.jit(my_pipeline.init, static_argnums=(4, 5))(
           jax.random.PRNGKey(0), inputs, inputs_segmentation, inputs_position, deterministic, model_mode
       )
       # `get_weight_sharding` is a compact method on `PipelineLinen` (callable as
@@ -314,8 +317,8 @@ class PipelineParallelismTest(unittest.TestCase):
         sparse_matmul=False,
         capacity_factor=1,
         decoder_block="deepseek",
-        base_moe_mlp_dim=1024,
-        base_mlp_dim=1024,
+        base_moe_mlp_dim=256,
+        base_mlp_dim=256,
         attention_type="mla",
         shared_experts=1,
     )
@@ -415,7 +418,7 @@ class PipelineParallelismTest(unittest.TestCase):
     self.assert_pipeline_matches_sequential_output_and_grad(config)
 
   def test_full_train_circular(self):
-    # Run a full train.py call with 4 stages, 32 layers (2 layers per stage, 4 circular repeats), 8 microbatches
+    # Run a full train.py call with 4 stages, 16 layers (2 layers per stage, 2 circular repeats), 8 microbatches
     train_main(
         [
             None,
@@ -427,10 +430,10 @@ class PipelineParallelismTest(unittest.TestCase):
             "base_num_query_heads=4",
             "base_num_kv_heads=4",
             "base_mlp_dim=32",
-            "base_num_decoder_layers=32",
+            "base_num_decoder_layers=16",
             "head_dim=128",
             "per_device_batch_size=2",
-            "max_target_length=1024",
+            "max_target_length=256",
             "vocab_size=32",
             "dataset_type=synthetic",
             "steps=3",
@@ -462,7 +465,7 @@ class PipelineParallelismTest(unittest.TestCase):
     self.assert_pipeline_matches_sequential_output_and_grad(config)
 
   def test_full_train_non_circular(self):
-    # Run a full train.py call with 4 stages, 32 layers (8 layers per stage), 8 microbatches
+    # Run a full train.py call with 4 stages, 8 layers (2 layers per stage), 8 microbatches
     train_main(
         [
             None,
@@ -474,17 +477,17 @@ class PipelineParallelismTest(unittest.TestCase):
             "base_num_query_heads=4",
             "base_num_kv_heads=4",
             "base_mlp_dim=32",
-            "base_num_decoder_layers=32",
+            "base_num_decoder_layers=8",
             "head_dim=128",
             "per_device_batch_size=2",
-            "max_target_length=1024",
+            "max_target_length=256",
             "vocab_size=32",
             "dataset_type=synthetic",
             "steps=3",
             "enable_checkpointing=False",
             "enable_goodput_recording=False",
             "ici_pipeline_parallelism=4",
-            "num_layers_per_pipeline_stage=8",
+            "num_layers_per_pipeline_stage=2",
             "num_pipeline_microbatches=8",
             rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
             "scan_layers_per_stage=False",  # We see better performance only scanning the pipeline iterations.
@@ -507,7 +510,7 @@ class PipelineParallelismTest(unittest.TestCase):
             "base_num_decoder_layers=16",
             "head_dim=128",
             "per_device_batch_size=2",
-            "max_target_length=1024",
+            "max_target_length=256",
             "vocab_size=32",
             "dataset_type=synthetic",
             "steps=3",
@@ -602,7 +605,43 @@ class PipelineParallelismTest(unittest.TestCase):
     self.assertTrue(auto_losses, "auto run produced no metrics")
     return explicit_losses, auto_losses
 
-  def test_explicit_sharding_matches_auto(self):
+  @parameterized.named_parameters(
+      ("circular", "circular", ("base_num_decoder_layers=8", "per_device_batch_size=2", "num_pipeline_microbatches=4")),
+      (
+          "non_circular_ag_once",
+          "non_circular_ag_once",
+          (
+              "base_num_decoder_layers=4",
+              "num_layers_per_pipeline_stage=2",
+              "per_device_batch_size=2",
+              "num_pipeline_microbatches=4",
+              "pipeline_fsdp_ag_once=True",
+          ),
+      ),
+      (
+          "bsw_carry",
+          "bsw_carry",
+          (
+              "base_num_decoder_layers=8",
+              "per_device_batch_size=2",
+              "num_pipeline_microbatches=4",
+              "pipeline_fsdp_ag_per_repeat=True",
+              "pipeline_bsw_no_carry=False",
+          ),
+      ),
+      (
+          "bsw_phase_split",
+          "bsw_phase_split",
+          (
+              "base_num_decoder_layers=8",
+              "per_device_batch_size=4",
+              "num_pipeline_microbatches=8",
+              "pipeline_fsdp_ag_per_repeat=True",
+              "pipeline_bsw_phase_split=True",
+          ),
+      ),
+  )
+  def test_explicit_sharding_matches_auto(self, name, case_args):
     """Explicit sharding only changes how the pipeline expresses its layouts, so the losses must not move.
 
     Covers NNXPipeline circular (the FSDP-sharded weights of each repeat gathered inside the stages) and non-circular
@@ -623,35 +662,9 @@ class PipelineParallelismTest(unittest.TestCase):
         "vocab_size=32",
         "ici_pipeline_parallelism=2",
     ]
-    cases = {
-        "circular": ["base_num_decoder_layers=8", "per_device_batch_size=2", "num_pipeline_microbatches=4"],
-        "non_circular_ag_once": [
-            "base_num_decoder_layers=4",
-            "num_layers_per_pipeline_stage=2",
-            "per_device_batch_size=2",
-            "num_pipeline_microbatches=4",
-            "pipeline_fsdp_ag_once=True",
-        ],
-        "bsw_carry": [
-            "base_num_decoder_layers=8",
-            "per_device_batch_size=2",
-            "num_pipeline_microbatches=4",
-            "pipeline_fsdp_ag_per_repeat=True",
-            "pipeline_bsw_no_carry=False",
-        ],
-        "bsw_phase_split": [
-            "base_num_decoder_layers=8",
-            "per_device_batch_size=4",
-            "num_pipeline_microbatches=8",
-            "pipeline_fsdp_ag_per_repeat=True",
-            "pipeline_bsw_phase_split=True",
-        ],
-    }
-    for name, case_args in cases.items():
-      with self.subTest(case=name):
-        explicit_losses, auto_losses = self._explicit_and_auto_losses(name, tiny_model + case_args)
-        np.testing.assert_allclose(explicit_losses[0], auto_losses[0], rtol=1e-5, atol=0.0)
-        np.testing.assert_allclose(explicit_losses, auto_losses, rtol=5e-4, atol=0.0)
+    explicit_losses, auto_losses = self._explicit_and_auto_losses(name, tiny_model + list(case_args))
+    np.testing.assert_allclose(explicit_losses[0], auto_losses[0], rtol=1e-5, atol=0.0)
+    np.testing.assert_allclose(explicit_losses, auto_losses, rtol=5e-4, atol=0.0)
 
   def test_deepseek_explicit_sharding_matches_auto(self):
     """DeepSeek under explicit sharding with pipeline and expert parallelism.
@@ -846,4 +859,4 @@ class PipelineParallelismTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()

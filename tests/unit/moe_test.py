@@ -2588,7 +2588,7 @@ class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
           dtype="bfloat16",
           megablox=True,
           sparse_matmul=True,
-          per_device_batch_size=4,  # Avoids a sharding error at per_device_batch_size=1.
+          per_device_batch_size=2,  # Avoids a sharding error at per_device_batch_size=1.
           ici_expert_parallelism=2,
           use_ring_of_experts=use_ring_of_experts,
           max_target_length=64,
@@ -2642,7 +2642,9 @@ class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
       mesh_ref = Mesh(devices_array_ref, cfg_ref.mesh_axes)
       model_ref = _build_model(cfg_ref, mesh_ref)
       with jax.set_mesh(mesh_ref), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
-        variables = linen_wrappers.init_variables(model_ref, {"params": rng_model, "dropout": rng_model})
+        variables = jax.jit(
+            lambda: linen_wrappers.init_variables(model_ref, {"params": rng_model, "dropout": rng_model})
+        )()
         loss_ref, (grads_ref, x_grad_ref) = _loss_and_grad(model_ref, variables, hidden_states)
       ref_cache[cache_key] = (variables, hidden_states, *jax.device_get((loss_ref, grads_ref, x_grad_ref)))
       setattr(self.__class__, "_ragged_sort_ref_cache", ref_cache)
@@ -2943,6 +2945,10 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
   """RoutedMoE TensorCore ragged sort, 3D GMM/dispatch, and FP8 backward fusion tests."""
 
   _COMBINE = ("expert", 128)
+  # TC-vs-TC 3D tests do not call SparseCore (which requires emb_dim >= 2048 on v6e), so emb 1024 (8 x 128)
+  # with default 1024-wide embed tiles keeps gmm_fuser and direct 3D blocks active (512 tiles fall back to
+  # 2D upstream / relayout windows because direct 3D requires tile == emb_dim or tile % 1024 == 0).
+  _TC_3D_SMALL_SHAPES = {"base_emb_dim": 1024, "per_device_batch_size": 1}
 
   @classmethod
   def tearDownClass(cls):
@@ -3039,11 +3045,16 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
 
       return jax.value_and_grad(loss_fn, argnums=(0, 1))
 
-    def _loss_and_grad(model, variables, hidden_states):
-      return jax.jit(_loss_and_grad_fn(model))(variables["params"], hidden_states)
+    def _loss_and_grad(model, variables, hidden_states, capture_jaxpr=False):
+      jitted = jax.jit(_loss_and_grad_fn(model))
+      if not capture_jaxpr:
+        return jitted(variables["params"], hidden_states), None
+      traced = jitted.trace(variables["params"], hidden_states)
+      jaxpr_str = str(traced.jaxpr)
+      return traced.lower().compile()(variables["params"], hidden_states), jaxpr_str
 
     def _jaxpr(model, variables, hidden_states):
-      return str(jax.make_jaxpr(_loss_and_grad_fn(model))(variables["params"], hidden_states))
+      return str(jax.jit(_loss_and_grad_fn(model)).trace(variables["params"], hidden_states).jaxpr)
 
     rng_model, rng_hidden_states = jax.random.split(jax.random.PRNGKey(2345))
 
@@ -3071,7 +3082,9 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
       mesh_ref = Mesh(maxtext_utils.create_device_mesh(cfg_ref), cfg_ref.mesh_axes)
       model_ref = _build_model(cfg_ref, mesh_ref)
       with jax.set_mesh(mesh_ref), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
-        variables = linen_wrappers.init_variables(model_ref, {"params": rng_model, "dropout": rng_model})
+        variables = jax.jit(
+            lambda: linen_wrappers.init_variables(model_ref, {"params": rng_model, "dropout": rng_model})
+        )()
         if randomize_biases:
           # Biases are zero-initialized; make them nonzero so the mlp_bias path is actually checked.
           path_leaves, treedef = jax.tree_util.tree_flatten_with_path(variables)
@@ -3085,8 +3098,9 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
                   for k, (path, x) in zip(keys, path_leaves)
               ],
           )
-        loss_ref, (grads_ref, x_grad_ref) = _loss_and_grad(model_ref, variables, hidden_states)
-        jaxpr_ref = _jaxpr(model_ref, variables, hidden_states) if check_jaxprs else None
+        (loss_ref, (grads_ref, x_grad_ref)), jaxpr_ref = _loss_and_grad(
+            model_ref, variables, hidden_states, capture_jaxpr=bool(check_jaxprs)
+        )
       ref_cache[cache_key] = (variables, hidden_states, *jax.device_get((loss_ref, grads_ref, x_grad_ref)), jaxpr_ref)
       setattr(self.__class__, "_tc_ragged_sort_ref_cache", ref_cache)
     variables, hidden_states, loss_ref, grads_ref, x_grad_ref, jaxpr_ref = ref_cache[cache_key]
@@ -3102,8 +3116,9 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
     mesh_tc = Mesh(maxtext_utils.create_device_mesh(cfg_tc), cfg_tc.mesh_axes)
     model_tc = _build_model(cfg_tc, mesh_tc)
     with jax.set_mesh(mesh_tc), nn_partitioning.axis_rules(cfg_tc.logical_axis_rules):
-      loss_tc, (grads_tc, x_grad_tc) = _loss_and_grad(model_tc, variables, hidden_states)
-      jaxpr_tc = _jaxpr(model_tc, variables, hidden_states) if check_jaxprs else None
+      (loss_tc, (grads_tc, x_grad_tc)), jaxpr_tc = _loss_and_grad(
+          model_tc, variables, hidden_states, capture_jaxpr=bool(check_jaxprs)
+      )
       if check_jaxprs:
         check_jaxprs(jaxpr_ref, jaxpr_tc)
 
@@ -3226,6 +3241,7 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
     self._run_tc_ragged_sort_loss_and_grad(
         ragged_buffer_factor=ragged_buffer_factor,
         common_overrides={
+            **self._TC_3D_SMALL_SHAPES,
             **_GMM_V2_SMALL_MLP_TILES,
             "use_tokamax_gmm": True,
             "use_gmm_v2": True,
@@ -3251,15 +3267,16 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
   def test_tc_ragged_sort_3d_dispatch(self, ragged_buffer_factor, extra):
     """moe_tc_ragged_3d_dispatch (3D-layout token all-gather / combine) matches the 2D dispatch."""
     common = {
+        **self._TC_3D_SMALL_SHAPES,
         **_GMM_V2_SMALL_MLP_TILES,
         "use_tokamax_gmm": True,
         "use_gmm_v2": True,
         "moe_tc_ragged_sort": True,
         "moe_tc_ragged_3d_gmm": True,
     }
-    # emb 1024 = 16 x 128: token all-gather and combine reduce-scatter must
-    # run on (..., 16, 128) tensors with the flag, and (..., 1024) without it.
-    collective_3d = re.compile(r"\[(?:\d+,)*16,128\](?:\{[^}]*\})? = (all_gather|reduce_scatter)\[")
+    # emb 1024 = 8 x 128: token all-gather and combine reduce-scatter must
+    # run on (..., 8, 128) tensors with the flag, and (..., 1024) without it.
+    collective_3d = re.compile(r"\[(?:\d+,)*8,128\](?:\{[^}]*\})? = (all_gather|reduce_scatter)\[")
 
     def check_jaxprs(jaxpr_ref, jaxpr_tc):
       self.assertEqual(set(collective_3d.findall(jaxpr_tc)), {"all_gather", "reduce_scatter"})
@@ -3289,6 +3306,7 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
   def test_tc_ragged_sort_3d_dispatch_bwd_fusions(self, flags):
     """The fused TC unsort / EP combine backward and the 3D DLHS partial_sum match the unfused 3D dispatch."""
     common = {
+        **self._TC_3D_SMALL_SHAPES,
         **_GMM_V2_SMALL_MLP_TILES,
         "use_tokamax_gmm": True,
         "use_gmm_v2": True,
@@ -3329,6 +3347,7 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
   def _fp8_bwd_fusion_overrides(self, act_calibration_method: str, disable_channelwise_axes: bool):
     """3D TC dispatch overrides plus an fp8 qwix rule (fixed weight / bwd scales) for the fused-unsort tests."""
     common = {
+        **self._TC_3D_SMALL_SHAPES,
         **_GMM_V2_SMALL_MLP_TILES,
         "use_tokamax_gmm": True,
         "use_gmm_v2": True,
@@ -4272,7 +4291,7 @@ class QuantizedMoeTest(parameterized.TestCase):
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
       if variables is None:
-        variables = linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})
+        variables = jax.jit(lambda: linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model}))()
       (_, output), (grads, x_grad) = loss_and_grad(variables["params"], hidden_states)
 
     res = {
@@ -4633,8 +4652,9 @@ class QuantizedMoeTest(parameterized.TestCase):
           num_experts_per_tok=2,
           override_model_config=True,
           base_emb_dim=2048,
-          base_mlp_dim=512,
-          base_moe_mlp_dim=512,
+          base_mlp_dim=256,
+          base_moe_mlp_dim=256,
+          **_GMM_V2_SMALL_MLP_TILES,
           weight_dtype="float32",
           dtype="bfloat16",
           per_device_batch_size=1,
@@ -4662,7 +4682,6 @@ class QuantizedMoeTest(parameterized.TestCase):
           wo_tile_fwd_batch_seq=128,
           wo_tile_fwd_embed_dim=256,
           wo_tile_dlhs_batch_seq=128,
-          wo_tile_dlhs_mlp_dim=256,
           wo_tile_drhs_batch_seq=128,
       )
 
@@ -5149,10 +5168,39 @@ def copy_weights_prefused(src_model, dst_model):
 class FusedMoeTPUTest(unittest.TestCase):
   """Tests for fused_moe_matmul (vllm_rpa path) in RoutedMoE."""
 
-  def __init__(self, *args, **kwargs):
-    super().__init__(*args, **kwargs)
-    self._B = 1  # per-device batch size
-    self._S = 16  # sequence length
+  _B = 1  # per-device batch size
+  _S = 16  # sequence length
+
+  @classmethod
+  def tearDownClass(cls):
+    if hasattr(cls, "_fused_moe_cache"):
+      delattr(cls, "_fused_moe_cache")
+    super().tearDownClass()
+
+  @staticmethod
+  def _build_with_weights(cfg, mesh, src_model, *, prefused=False):
+    """Builds a RoutedMoE without materializing random weights, copying weights from src_model."""
+    model = nnx.eval_shape(lambda: make_moe(cfg, mesh))
+    # Remove abstract RNG state left by eval_shape before copying concrete weights from src_model.
+    nnx.pop(model, nnx.RngState)
+    if prefused:
+      copy_weights_prefused(src_model, model)
+    else:
+      copy_weights(src_model, model)
+    return model
+
+  @staticmethod
+  def _jit_forward(model, cfg, inputs):
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      return nnx.jit(lambda m, x: m(x))(model, inputs)
+
+  @classmethod
+  def _get_cache(cls):
+    cache = getattr(cls, "_fused_moe_cache", None)
+    if cache is None:
+      cache = {}
+      setattr(cls, "_fused_moe_cache", cache)
+    return cache
 
   def setUp(self):
     super().setUp()
@@ -5162,62 +5210,142 @@ class FusedMoeTPUTest(unittest.TestCase):
       self.skipTest("Fused MoE tests require tpu-inference package to be installed.")
     self.rng = jax.random.PRNGKey(42)
 
-    # Dense reference config (no vllm, einsum-based)
-    self.dense_cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="fused_moe_dense_ref",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        override_model_config=True,
-        num_experts=8,
-        num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
-        norm_topk_prob=False,
-        dtype="bfloat16",
-        sparse_matmul=False,
-        megablox=False,
-        ici_expert_parallelism=jax.device_count(),
-        log_config=False,
-        max_target_length=self._S,
-        per_device_batch_size=self._B,
-    )
-    dense_devices = maxtext_utils.create_device_mesh(self.dense_cfg)
-    self.dense_mesh = Mesh(dense_devices, self.dense_cfg.mesh_axes)
-    self.dense_model = make_moe(self.dense_cfg, self.dense_mesh)
+  def _get_base_models(self):
+    """Lazily builds and caches read-only (dense_cfg, dense_model, fused_cfg, fused_model, inputs)."""
+    cache = self._get_cache()
+    key = ("base", jax.device_count())
+    if key not in cache:
+      # Dense reference config (no vllm, einsum-based)
+      dense_cfg = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="fused_moe_dense_ref",
+          enable_checkpointing=False,
+          model_name="qwen3-30b-a3b",
+          override_model_config=True,
+          num_experts=8,
+          num_experts_per_tok=2,
+          base_mlp_dim=2048,
+          base_moe_mlp_dim=2048,
+          norm_topk_prob=False,
+          dtype="bfloat16",
+          sparse_matmul=False,
+          megablox=False,
+          ici_expert_parallelism=jax.device_count(),
+          log_config=False,
+          max_target_length=self._S,
+          per_device_batch_size=self._B,
+      )
+      dense_mesh = Mesh(maxtext_utils.create_device_mesh(dense_cfg), dense_cfg.mesh_axes)
+      dense_model = nnx.jit(lambda: make_moe(dense_cfg, dense_mesh))()
 
-    # vllm_rpa fused config
-    self.fused_cfg = pyconfig.initialize(
-        [None, get_test_config_path("inference/vllm.yml")],
-        run_name="fused_moe_vllm",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        override_model_config=True,
-        num_experts=8,
-        num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
-        norm_topk_prob=False,
-        dtype="bfloat16",
-        ici_expert_parallelism=jax.device_count(),
-        log_config=False,
-        max_target_length=self._S,
-        per_device_batch_size=self._B,
-    )
-    fused_devices = maxtext_utils.create_device_mesh(self.fused_cfg)
-    self.fused_mesh = Mesh(fused_devices, self.fused_cfg.mesh_axes)
-    self.fused_model = make_moe(self.fused_cfg, self.fused_mesh)
-    copy_weights(self.dense_model, self.fused_model)
+      # vllm_rpa fused config
+      fused_cfg = pyconfig.initialize(
+          [None, get_test_config_path("inference/vllm.yml")],
+          run_name="fused_moe_vllm",
+          enable_checkpointing=False,
+          model_name="qwen3-30b-a3b",
+          override_model_config=True,
+          num_experts=8,
+          num_experts_per_tok=2,
+          base_mlp_dim=2048,
+          base_moe_mlp_dim=2048,
+          norm_topk_prob=False,
+          dtype="bfloat16",
+          ici_expert_parallelism=jax.device_count(),
+          log_config=False,
+          max_target_length=self._S,
+          per_device_batch_size=self._B,
+      )
+      fused_mesh = Mesh(maxtext_utils.create_device_mesh(fused_cfg), fused_cfg.mesh_axes)
+      fused_model = self._build_with_weights(fused_cfg, fused_mesh, dense_model)
 
-  def _inputs(self):
-    return jax.random.normal(self.rng, (self._B, self._S, self.dense_cfg.base_emb_dim), dtype=jnp.bfloat16)
+      inputs = jax.random.normal(self.rng, (self._B, self._S, dense_cfg.base_emb_dim), dtype=jnp.bfloat16)
+      cache[key] = (dense_cfg, dense_model, fused_cfg, fused_model, inputs)
+    return cache[key]
+
+  def _get_dense_out(self):
+    cache = self._get_cache()
+    key = ("dense_out", jax.device_count())
+    if key not in cache:
+      dense_cfg, dense_model, _, _, inputs = self._get_base_models()
+      dense_out, _, _ = self._jit_forward(dense_model, dense_cfg, inputs)
+      cache[key] = jax.device_get(dense_out)
+    return cache[key]
+
+  def _get_fused_res(self):
+    cache = self._get_cache()
+    key = ("fused_res", jax.device_count())
+    if key not in cache:
+      _, _, fused_cfg, fused_model, inputs = self._get_base_models()
+      fused_out, lb_loss, bias_updates = self._jit_forward(fused_model, fused_cfg, inputs)
+      cache[key] = (jax.device_get(fused_out), lb_loss, bias_updates)
+    return cache[key]
+
+  def _get_sparse_out(self):
+    """Lazily builds and caches the sparse Megablox MoE reference output on host."""
+    cache = self._get_cache()
+    key = ("sparse_out", jax.device_count())
+    if key not in cache:
+      _, dense_model, _, _, inputs = self._get_base_models()
+      sparse_cfg = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="fused_moe_sparse_ref",
+          enable_checkpointing=False,
+          model_name="qwen3-30b-a3b",
+          override_model_config=True,
+          num_experts=8,
+          num_experts_per_tok=2,
+          base_mlp_dim=2048,
+          base_moe_mlp_dim=2048,
+          norm_topk_prob=False,
+          dtype="bfloat16",
+          sparse_matmul=True,
+          megablox=True,
+          ici_expert_parallelism=jax.device_count(),
+          log_config=False,
+          max_target_length=self._S,
+          per_device_batch_size=self._B,
+      )
+      sparse_mesh = Mesh(maxtext_utils.create_device_mesh(sparse_cfg), sparse_cfg.mesh_axes)
+      sparse_model = self._build_with_weights(sparse_cfg, sparse_mesh, dense_model)
+      sparse_out, _, _ = self._jit_forward(sparse_model, sparse_cfg, inputs)
+      cache[key] = jax.device_get(sparse_out)
+    return cache[key]
+
+  def _get_prefused_res(self):
+    """Lazily builds and caches the prefused vLLM MoE output and auxiliary losses."""
+    cache = self._get_cache()
+    key = ("prefused_res", jax.device_count())
+    if key not in cache:
+      _, dense_model, _, _, inputs = self._get_base_models()
+      prefused_cfg = pyconfig.initialize(
+          [None, get_test_config_path("inference/vllm.yml")],
+          run_name="fused_moe_vllm_prefused",
+          enable_checkpointing=False,
+          model_name="qwen3-30b-a3b",
+          override_model_config=True,
+          num_experts=8,
+          num_experts_per_tok=2,
+          base_mlp_dim=2048,
+          base_moe_mlp_dim=2048,
+          norm_topk_prob=False,
+          dtype="bfloat16",
+          ici_expert_parallelism=jax.device_count(),
+          log_config=False,
+          prefuse_moe_weights=True,
+          max_target_length=self._S,
+          per_device_batch_size=self._B,
+      )
+      prefused_mesh = Mesh(maxtext_utils.create_device_mesh(prefused_cfg), prefused_cfg.mesh_axes)
+      prefused_model = self._build_with_weights(prefused_cfg, prefused_mesh, dense_model, prefused=True)
+      prefused_out, lb_loss, bias_updates = self._jit_forward(prefused_model, prefused_cfg, inputs)
+      cache[key] = (jax.device_get(prefused_out), lb_loss, bias_updates)
+    return cache[key]
 
   def test_fused_vs_dense_softmax(self):
     """fused_moe_matmul agrees with dense_matmul under softmax routing."""
-    inputs = self._inputs()
-
-    dense_out, _, _ = self.dense_model(inputs)
-    fused_out, lb_loss, bias_updates = self.fused_model(inputs)
+    dense_out = self._get_dense_out()
+    fused_out, lb_loss, bias_updates = self._get_fused_res()
 
     np.testing.assert_allclose(
         np.array(dense_out, dtype=np.float32),
@@ -5230,34 +5358,8 @@ class FusedMoeTPUTest(unittest.TestCase):
 
   def test_fused_vs_sparse_softmax(self):
     """fused_moe_matmul agrees with sparse_matmul (Megablox) under softmax routing."""
-    sparse_cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="fused_moe_sparse_ref",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        override_model_config=True,
-        num_experts=8,
-        num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
-        norm_topk_prob=False,
-        dtype="bfloat16",
-        sparse_matmul=True,
-        megablox=True,
-        ici_expert_parallelism=jax.device_count(),
-        log_config=False,
-        max_target_length=self._S,
-        per_device_batch_size=self._B,
-    )
-    sparse_devices = maxtext_utils.create_device_mesh(sparse_cfg)
-    sparse_mesh = Mesh(sparse_devices, sparse_cfg.mesh_axes)
-    sparse_model = make_moe(sparse_cfg, sparse_mesh)
-    copy_weights(self.dense_model, sparse_model)
-
-    inputs = self._inputs()
-    with nn_partitioning.axis_rules(sparse_cfg.logical_axis_rules):
-      sparse_out, _, _ = sparse_model(inputs)
-    fused_out, lb_loss, bias_updates = self.fused_model(inputs)
+    sparse_out = self._get_sparse_out()
+    fused_out, lb_loss, bias_updates = self._get_fused_res()
 
     np.testing.assert_allclose(
         np.array(sparse_out, dtype=np.float32),
@@ -5270,17 +5372,18 @@ class FusedMoeTPUTest(unittest.TestCase):
 
   def test_fused_output_shape_and_dtype(self):
     """Output shape is (B, S, D), dtype matches cfg.dtype, and losses are None."""
-    inputs = self._inputs()
-    fused_out, lb_loss, bias_updates = self.fused_model(inputs)
+    _, _, fused_cfg, _, _ = self._get_base_models()
+    fused_out, lb_loss, bias_updates = self._get_fused_res()
 
-    expected_shape = (self._B, self._S, self.fused_cfg.base_emb_dim)
+    expected_shape = (self._B, self._S, fused_cfg.base_emb_dim)
     self.assertEqual(fused_out.shape, expected_shape)
-    self.assertEqual(fused_out.dtype, self.fused_cfg.dtype)
+    self.assertEqual(fused_out.dtype, fused_cfg.dtype)
     self.assertIsNone(lb_loss)
     self.assertIsNone(bias_updates)
 
   def test_fused_vs_dense_renormalize(self):
     """fused_moe_matmul agrees with dense_matmul when norm_topk_prob=True."""
+    _, dense_model, _, _, inputs = self._get_base_models()
     dense_renorm_cfg = pyconfig.initialize(
         [None, get_test_config_path()],
         run_name="fused_moe_dense_renorm",
@@ -5300,9 +5403,8 @@ class FusedMoeTPUTest(unittest.TestCase):
         max_target_length=self._S,
         per_device_batch_size=self._B,
     )
-    dense_renorm_devices = maxtext_utils.create_device_mesh(dense_renorm_cfg)
-    dense_renorm_mesh = Mesh(dense_renorm_devices, dense_renorm_cfg.mesh_axes)
-    dense_renorm_model = make_moe(dense_renorm_cfg, dense_renorm_mesh)
+    dense_renorm_mesh = Mesh(maxtext_utils.create_device_mesh(dense_renorm_cfg), dense_renorm_cfg.mesh_axes)
+    dense_renorm_model = self._build_with_weights(dense_renorm_cfg, dense_renorm_mesh, dense_model)
 
     fused_renorm_cfg = pyconfig.initialize(
         [None, get_test_config_path("inference/vllm.yml")],
@@ -5321,14 +5423,11 @@ class FusedMoeTPUTest(unittest.TestCase):
         max_target_length=self._S,
         per_device_batch_size=self._B,
     )
-    fused_renorm_devices = maxtext_utils.create_device_mesh(fused_renorm_cfg)
-    fused_renorm_mesh = Mesh(fused_renorm_devices, fused_renorm_cfg.mesh_axes)
-    fused_renorm_model = make_moe(fused_renorm_cfg, fused_renorm_mesh)
-    copy_weights(dense_renorm_model, fused_renorm_model)
+    fused_renorm_mesh = Mesh(maxtext_utils.create_device_mesh(fused_renorm_cfg), fused_renorm_cfg.mesh_axes)
+    fused_renorm_model = self._build_with_weights(fused_renorm_cfg, fused_renorm_mesh, dense_model)
 
-    inputs = self._inputs()
-    dense_out, _, _ = dense_renorm_model(inputs)
-    fused_out, lb_loss, bias_updates = fused_renorm_model(inputs)
+    dense_out, _, _ = self._jit_forward(dense_renorm_model, dense_renorm_cfg, inputs)
+    fused_out, lb_loss, bias_updates = self._jit_forward(fused_renorm_model, fused_renorm_cfg, inputs)
 
     np.testing.assert_allclose(
         np.array(dense_out, dtype=np.float32),
@@ -5341,32 +5440,8 @@ class FusedMoeTPUTest(unittest.TestCase):
 
   def test_prefused_vs_dense_softmax(self):
     """prefuse_moe_weights=True agrees with dense_matmul under softmax routing."""
-    prefused_cfg = pyconfig.initialize(
-        [None, get_test_config_path("inference/vllm.yml")],
-        run_name="fused_moe_vllm_prefused",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        override_model_config=True,
-        num_experts=8,
-        num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
-        norm_topk_prob=False,
-        dtype="bfloat16",
-        ici_expert_parallelism=jax.device_count(),
-        log_config=False,
-        prefuse_moe_weights=True,
-        max_target_length=self._S,
-        per_device_batch_size=self._B,
-    )
-    prefused_devices = maxtext_utils.create_device_mesh(prefused_cfg)
-    prefused_mesh = Mesh(prefused_devices, prefused_cfg.mesh_axes)
-    prefused_model = make_moe(prefused_cfg, prefused_mesh)
-    copy_weights_prefused(self.dense_model, prefused_model)
-
-    inputs = self._inputs()
-    dense_out, _, _ = self.dense_model(inputs)
-    prefused_out, lb_loss, bias_updates = prefused_model(inputs)
+    dense_out = self._get_dense_out()
+    prefused_out, lb_loss, bias_updates = self._get_prefused_res()
 
     np.testing.assert_allclose(
         np.array(dense_out, dtype=np.float32),
@@ -5379,55 +5454,8 @@ class FusedMoeTPUTest(unittest.TestCase):
 
   def test_prefused_vs_sparse_softmax(self):
     """prefuse_moe_weights=True agrees with sparse_matmul (Megablox) under softmax routing."""
-    sparse_cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="fused_moe_sparse_ref2",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        override_model_config=True,
-        num_experts=8,
-        num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
-        norm_topk_prob=False,
-        dtype="bfloat16",
-        sparse_matmul=True,
-        megablox=True,
-        ici_expert_parallelism=jax.device_count(),
-        max_target_length=self._S,
-        per_device_batch_size=self._B,
-    )
-    sparse_devices = maxtext_utils.create_device_mesh(sparse_cfg)
-    sparse_mesh = Mesh(sparse_devices, sparse_cfg.mesh_axes)
-    sparse_model = make_moe(sparse_cfg, sparse_mesh)
-    copy_weights(self.dense_model, sparse_model)
-
-    prefused_cfg = pyconfig.initialize(
-        [None, get_test_config_path("inference/vllm.yml")],
-        run_name="fused_moe_vllm_prefused2",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        override_model_config=True,
-        num_experts=8,
-        num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
-        norm_topk_prob=False,
-        dtype="bfloat16",
-        ici_expert_parallelism=jax.device_count(),
-        prefuse_moe_weights=True,
-        max_target_length=self._S,
-        per_device_batch_size=self._B,
-    )
-    prefused_devices = maxtext_utils.create_device_mesh(prefused_cfg)
-    prefused_mesh = Mesh(prefused_devices, prefused_cfg.mesh_axes)
-    prefused_model = make_moe(prefused_cfg, prefused_mesh)
-    copy_weights_prefused(self.dense_model, prefused_model)
-
-    inputs = self._inputs()
-    with nn_partitioning.axis_rules(sparse_cfg.logical_axis_rules):
-      sparse_out, _, _ = sparse_model(inputs)
-    prefused_out, lb_loss, bias_updates = prefused_model(inputs)
+    sparse_out = self._get_sparse_out()
+    prefused_out, lb_loss, bias_updates = self._get_prefused_res()
 
     np.testing.assert_allclose(
         np.array(sparse_out, dtype=np.float32),

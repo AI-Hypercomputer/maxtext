@@ -35,8 +35,8 @@ import pytest
 pytestmark = pytest.mark.tpu_only  # Pallas TPU kernels.
 
 FP8 = jnp.float8_e4m3fn
-M, D, F, E = 2048, 7168, 512, 4
-GROUP_SIZES = np.array([300, 0, 517, 700], np.int32)  # sum 1517 < M: padding rows.
+M, D, F, E = 1024, 7168, 512, 4
+GROUP_SIZES = np.array([150, 0, 537, 130], np.int32)  # sum 817 < M: empty group, multi-tile (>512), padding rows.
 
 
 def _to3d(x):

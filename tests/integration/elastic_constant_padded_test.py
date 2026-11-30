@@ -36,8 +36,9 @@ import pathlib
 import random
 import string
 import tempfile
-import unittest
 
+from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 import numpy as np
 import pytest
@@ -55,7 +56,7 @@ def _suffix():
   return "".join(random.choice(string.ascii_letters) for _ in range(8))
 
 
-class ElasticConstantPaddedTest(unittest.TestCase):
+class ElasticConstantPaddedTest(parameterized.TestCase):
   """Trains the same logical batch under every constant-global-batch factoring and compares the metrics."""
 
   def _run(self, name, extra_args):
@@ -93,9 +94,18 @@ class ElasticConstantPaddedTest(unittest.TestCase):
     """Every factoring of the padded batch trains on the same real tokens and matches the legacy run's metrics."""
     self._compare_factorings("padded")
 
+  @parameterized.named_parameters(
+      ("dense", "padded_moe_dense", ("sparse_matmul=false", "megablox=false")),
+      (
+          "dense_capacity",
+          "padded_moe_capacity",
+          ("sparse_matmul=false", "megablox=false", "capacity_factor=1.25"),
+      ),
+      ("sparse", "padded_moe_sparse", ("sparse_matmul=true", "megablox=true")),
+  )
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
-  def test_every_factoring_trains_the_same_logical_batch_moe(self):
+  def test_every_factoring_trains_the_same_logical_batch_moe(self, prefix, path_args):
     """MoE: the padded rows stay out of routing, capacity, the aux loss and the routed-bias update (`token_mask`)."""
     moe_args = [
         "decoder_block=mixtral",
@@ -105,14 +115,7 @@ class ElasticConstantPaddedTest(unittest.TestCase):
         "num_experts_per_tok=2",
         "load_balance_loss_weight=0.01",
     ]
-    with self.subTest(path="dense"):
-      self._compare_factorings("padded_moe_dense", moe_args + ["sparse_matmul=false", "megablox=false"])
-    with self.subTest(path="dense_capacity"):
-      self._compare_factorings(
-          "padded_moe_capacity", moe_args + ["sparse_matmul=false", "megablox=false", "capacity_factor=1.25"]
-      )
-    with self.subTest(path="sparse"):
-      self._compare_factorings("padded_moe_sparse", moe_args + ["sparse_matmul=true", "megablox=true"])
+    self._compare_factorings(prefix, moe_args + list(path_args))
 
   def _compare_factorings(self, prefix, model_args=()):
     """Trains every factoring of the simulated resize with `model_args` and compares their metrics."""
@@ -159,4 +162,4 @@ class ElasticConstantPaddedTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()

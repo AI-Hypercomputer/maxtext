@@ -1054,9 +1054,12 @@ class TestNNXDecoderRematNone(unittest.TestCase):
       model_full = nnx.jit(
           lambda: models.Transformer(config=cfg_full, mesh=mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=1))
       )()
-      model_none = nnx.jit(
+    # Build cfg_none abstractly outside `jax.set_mesh` (avoids DuplicateSpecError on fsdp_transpose)
+    # and reuse model_full's initialized state (avoids a second init compile).
+    with nn_partitioning.axis_rules(cfg_none.logical_axis_rules):
+      model_none = nnx.eval_shape(
           lambda: models.Transformer(config=cfg_none, mesh=mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=1))
-      )()
+      )
     nnx.update(model_none, nnx.state(model_full))
 
     batch = int(cfg_full.global_batch_size_to_train_on)
@@ -1103,10 +1106,10 @@ class TestNNXDecoderRematNone(unittest.TestCase):
     # Verify `nnx.Intermediate` (`moe_lb_loss`) from `layers_remainder` is preserved and contributes
     # non-zero router gate gradients rather than being stripped before `train.loss_fn` collects it.
     cfg_no_lb = _make_config(remat_policy="none", **{**overrides, "load_balance_loss_weight": 0.0})
-    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_no_lb.logical_axis_rules):
-      model_no_lb = nnx.jit(
+    with nn_partitioning.axis_rules(cfg_no_lb.logical_axis_rules):
+      model_no_lb = nnx.eval_shape(
           lambda: models.Transformer(config=cfg_no_lb, mesh=mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=1))
-      )()
+      )
     nnx.update(model_no_lb, nnx.state(model_full))
     _, lb_no_lb, grads_no_lb, _ = run_step(model_no_lb, cfg_no_lb)
     self.assertEqual(float(lb_no_lb), 0.0)
@@ -3348,10 +3351,15 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
     patcher.start()
     self.addCleanup(patcher.stop)
 
-  def _loss_and_grads(self, num_layers, prefetch, with_grads=True, **overrides):
+  def _loss_and_grads(
+      self, num_layers, prefetch, with_grads=True, *, init_bundle=None, return_init_bundle=False, **overrides
+  ):
     """Returns (loss, grads w.r.t. the decoder params) of a small float32 decoder, jitted.
 
     With `with_grads=False` the loss is computed without differentiation and grads is None.
+    When `init_bundle` is supplied (from a matching reference call), constructs the decoder's
+    graphdef abstractly with `nnx.eval_shape` and reuses the already-initialized `(params, state,
+    shared_emb)` so parity pairs compile weight initialization once instead of twice.
     """
     cfg_kwargs = {
         "scan_layers": True,
@@ -3381,14 +3389,23 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
       )
       return dec, emb
 
-    # Jit construction so multi-layer weight init does not dispatch op by op on CPU.
-    decoder, shared_emb = nnx.jit(_init)()
+    if init_bundle is None:
+      # Jit construction so multi-layer weight init does not dispatch op by op on CPU.
+      decoder, shared_emb = nnx.jit(_init)()
+      nnx.pop(decoder, nnx.RngState)
+      graphdef, params, state = nnx.split(decoder, nnx.Param, ...)
+    else:
+      params, state, shared_emb = init_bundle
+      decoder = nnx.eval_shape(
+          lambda: NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      )
+      nnx.pop(decoder, nnx.RngState)
+      graphdef = nnx.graphdef(decoder)
+
     batch, seq_len = cfg.global_batch_size_to_train_on, cfg.max_target_length
     ids = jax.random.randint(jax.random.PRNGKey(0), (batch, seq_len), 0, cfg.vocab_size)
     segment_ids = jnp.full((batch, seq_len), DECODING_ACTIVE_SEQUENCE_INDICATOR)
     positions = jnp.broadcast_to(jnp.arange(seq_len)[None], (batch, seq_len))
-    nnx.pop(decoder, nnx.RngState, nnx.RngCount)
-    graphdef, params, state = nnx.split(decoder, nnx.Param, ...)
 
     def loss_fn(p):
       m = nnx.merge(graphdef, p, state)
@@ -3403,13 +3420,19 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
       return jnp.mean(logits.astype(jnp.float32) ** 2)
 
     if not with_grads:
-      return jax.jit(loss_fn)(params), None
-    return jax.jit(jax.value_and_grad(loss_fn))(params)
+      result = (jax.jit(loss_fn)(params), None)
+    else:
+      result = jax.jit(jax.value_and_grad(loss_fn))(params)
+    if return_init_bundle:
+      return result[0], result[1], (params, state, shared_emb)
+    return result
 
   def _assert_parity(self, num_layers, **overrides):
     """Asserts the prefetch pipeline matches the plain scanned stack in loss and every gradient leaf."""
-    ref_loss, ref_grads = self._loss_and_grads(num_layers, prefetch=False, **overrides)
-    loss, grads = self._loss_and_grads(num_layers, prefetch=True, **overrides)
+    ref_loss, ref_grads, init_bundle = self._loss_and_grads(
+        num_layers, prefetch=False, return_init_bundle=True, **overrides
+    )
+    loss, grads = self._loss_and_grads(num_layers, prefetch=True, init_bundle=init_bundle, **overrides)
     np.testing.assert_allclose(loss, ref_loss, rtol=1e-5, atol=1e-6)
     ref_leaves, ref_def = jax.tree_util.tree_flatten(ref_grads)
     leaves, tree_def = jax.tree_util.tree_flatten(grads)
@@ -3644,8 +3667,10 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
     three blocks on, a few elements of the GDN `in_proj_qkvz` kernel gradient differ by up to ~4e-4
     (relative ~0.5%) in float32, by the same amount with whole-block prefetching.
     """
-    ref_loss, ref_grads = self._loss_and_grads(num_layers, prefetch=False, **overrides)
-    loss, grads = self._loss_and_grads(num_layers, prefetch=True, **overrides)
+    ref_loss, ref_grads, init_bundle = self._loss_and_grads(
+        num_layers, prefetch=False, return_init_bundle=True, **overrides
+    )
+    loss, grads = self._loss_and_grads(num_layers, prefetch=True, init_bundle=init_bundle, **overrides)
     np.testing.assert_allclose(loss, ref_loss, rtol=1e-5, atol=1e-6)
     ref_leaves, ref_def = jax.tree_util.tree_flatten(ref_grads)
     leaves, tree_def = jax.tree_util.tree_flatten(grads)
@@ -3743,7 +3768,9 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
             "inhomogeneous_layer_cycle_interval": 4,
         }
     )
-    decoder = NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+    decoder = nnx.jit(
+        lambda: NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+    )()
     stages = fsdp_prefetch_inhomogeneous.sublayer_stages(decoder.layers)
     self.assertEqual(len(stages), 4)
     axis_sizes = {axis: 1 for axis in cfg.mesh_axes} | {"fsdp": 4, "expert": 2}
@@ -3817,7 +3844,9 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
             "moe_flat_fsdp_weights": True,
         }
     )
-    decoder = NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+    decoder = nnx.jit(
+        lambda: NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+    )()
     stages = fsdp_prefetch_inhomogeneous.sublayer_stages(decoder.layers)
     self.assertEqual(len(stages), 4)
     axis_sizes = {axis: 1 for axis in cfg.mesh_axes} | {"fsdp": 4, "expert": 2}
@@ -3895,10 +3924,12 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
     }
     num_layers = num_blocks * cycle
     with mock.patch.object(fsdp_prefetch, "mesh_uses_fsdp", return_value=False):
-      ref_loss, ref_grads = self._loss_and_grads(num_layers, prefetch=True, **config)
+      ref_loss, ref_grads, init_bundle = self._loss_and_grads(
+          num_layers, prefetch=True, return_init_bundle=True, **config
+      )
     nested_patch, whole_patch = self._patch_pipelines()
     with nested_patch as nested, whole_patch as whole_blocks:
-      loss, grads = self._loss_and_grads(num_layers, prefetch=True, **config)
+      loss, grads = self._loss_and_grads(num_layers, prefetch=True, init_bundle=init_bundle, **config)
     self.assertEqual(nested.call_count, 1)
     self.assertEqual(whole_blocks.call_count, 0)
     np.testing.assert_allclose(loss, ref_loss, rtol=1e-5, atol=1e-6)
@@ -3952,10 +3983,12 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
   def test_qwen3_5_forward_only(self):
     # Without differentiation, jax.custom_vjp runs the pipeline's primal function instead of its fwd rule.
     config = {**_QWEN3_5_TINY, "inhomogeneous_layer_cycle_interval": 4}
-    ref_loss, _ = self._loss_and_grads(8, prefetch=False, with_grads=False, **config)
+    ref_loss, _, init_bundle = self._loss_and_grads(
+        8, prefetch=False, with_grads=False, return_init_bundle=True, **config
+    )
     nested_patch, _ = self._patch_pipelines()
     with nested_patch as nested:
-      loss, _ = self._loss_and_grads(8, prefetch=True, with_grads=False, **config)
+      loss, _ = self._loss_and_grads(8, prefetch=True, with_grads=False, init_bundle=init_bundle, **config)
     self.assertEqual(nested.call_count, 1)
     np.testing.assert_allclose(loss, ref_loss, rtol=1e-5, atol=1e-6)
 

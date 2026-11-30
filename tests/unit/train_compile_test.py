@@ -24,6 +24,7 @@ decoder block or sharding layout being checked. The few tests whose point is tha
 marked `integration_test` and `scheduled_only`, so they run only on scheduled CI.
 """
 
+import gc
 import os
 import pickle
 import shutil
@@ -103,6 +104,13 @@ class TrainCompile(parameterized.TestCase):
       " --xla_jf_critical_path_scheduler=false"
       " --xla_jf_xlu_optimizer=false"
   )
+
+  def tearDown(self):
+    # Release dead AOT compilation caches immediately so xdist workers do not retain
+    # multi-GB XLA artifacts across consecutive TrainCompile tests.
+    jax.clear_caches()
+    gc.collect()
+    super().tearDown()
 
   def _aot(self, *overrides, save=False, full_opt=False):
     """AOT-compiles the train step for the base test config with `overrides` applied.

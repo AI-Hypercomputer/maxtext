@@ -72,7 +72,7 @@ jobs:
     runs-on: ${{ inputs.cloud_runner != '' && inputs.cloud_runner || fromJson(format('["self-hosted", "{0}", "{1}"]', inputs.device_type, inputs.device_name)) }}
     timeout-minutes: 90
     container:
-      image: us-docker.pkg.dev/tpu-prod-env-multipod/maxtext-images/${{ inputs.base_image }} # zizmor: ignore[unpinned-images]
+      image: us-docker.pkg.dev/${{ vars.PROJECT_NAME || 'tpu-prod-env-multipod' }}/${{ (contains(inputs.base_image, '_deps_ci:') || contains(inputs.base_image, '_deps_ci@')) && 'maxtext-test-images' || 'maxtext-images' }}/${{ inputs.base_image }} # zizmor: ignore[unpinned-images]
       env:
         XLA_PYTHON_CLIENT_MEM_FRACTION: ${{ inputs.xla_python_client_mem_fraction }}
         TF_FORCE_GPU_ALLOW_GROWTH: ${{ inputs.tf_force_gpu_allow_growth }}
@@ -83,15 +83,31 @@ jobs:
         TPU_VISIBLE_DEVICES: ""
       options: ${{ inputs.container_resource_option }}
     steps:
+      # Use explicit git checkout (rather than actions/checkout with ref: inputs.maxtext_sha)
+      # to satisfy CodeQL's actions/cache-poisoning check in this reusable workflow.
       - name: Checkout MaxText
+        shell: bash
         env:
           MAXTEXT_SHA: ${{ inputs.maxtext_sha }}
           REPO: ${{ github.repository }}
+          IS_SCHEDULED_RUN: ${{ inputs.is_scheduled_run }}
         run: |
+          if [[ -z "${MAXTEXT_SHA}" || "${MAXTEXT_SHA}" == -* ]]; then
+            echo "::error::Invalid maxtext_sha '${MAXTEXT_SHA}'."
+            exit 1
+          fi
+          # Clear any leftover files or .git state on reused self-hosted runners without removing the mount point.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           git config --global --add safe.directory /__w/maxtext/maxtext
-          git clone "https://github.com/${REPO}.git" .
-          git fetch origin "$MAXTEXT_SHA"
+          git init
+          git remote add origin "https://github.com/${REPO}.git"
+          if [ "${IS_SCHEDULED_RUN}" = "true" ]; then
+            # Scheduled runs do not compute newly_added diffs against origin/<base>, so shallow fetch suffices.
+            git fetch --depth=1 --no-tags origin "${MAXTEXT_SHA}"
+          else
+            git fetch --no-tags origin "${MAXTEXT_SHA}"
+          fi
           git checkout FETCH_HEAD
       - name: Download the maxtext wheel
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -99,12 +115,26 @@ jobs:
           name: maxtext-wheel
       - name: Install the maxtext wheel
         shell: bash
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
         run: |
-          python3 -m uv venv --seed
-          source .venv/bin/activate
           maxtext_wheel=$(ls maxtext-*-py3-none-any.whl 2>/dev/null)
-          uv pip install "${maxtext_wheel}[tpu]" --resolution=lowest
-          install_tpu_pre_train_extra_deps
+          case "${BASE_IMAGE}" in
+            maxtext_*_deps:*|maxtext_*_deps@*|maxtext_*_deps_ci:*|maxtext_*_deps_ci@*) deps_preinstalled=true ;;
+            *) deps_preinstalled=false ;;
+          esac
+          echo "DEPS_PREINSTALLED=${deps_preinstalled}" >> "$GITHUB_ENV"
+          if [ "${deps_preinstalled}" == "true" ]; then
+            # Prebuilt maxtext_*_deps[_ci] images install all dependencies into system Python.
+            python3 -m uv pip install --system --no-deps "${maxtext_wheel}"
+            echo "PYTHON_EXE=python3" >> "$GITHUB_ENV"
+          else
+            python3 -m uv venv --seed
+            source .venv/bin/activate
+            uv pip install "${maxtext_wheel}[tpu]" --resolution=lowest
+            install_tpu_pre_train_extra_deps
+            echo "PYTHON_EXE=.venv/bin/python3" >> "$GITHUB_ENV"
+          fi
           python3 --version
           python3 -m pip freeze
       - name: Copy test assets files
@@ -277,6 +307,9 @@ jobs:
           }
           trap cleanup_tpu_locks TERM INT
 
+          # tests/conftest.py and newly_added_detection run git on this checkout, which another UID may own.
+          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null || true
+
           if [ "${TOTAL_WORKERS}" -gt 1 ]; then
             # Pathways jobs upload no test results, so balance on the durations of the matching non-Pathways flavor.
             if [[ "${PYTEST_MARKER}" == *"not integration_test"* ]]; then
@@ -292,7 +325,7 @@ jobs:
             fi
             for URL in "${CANDIDATE_URLS[@]}"; do
               if curl -sSf -H "User-Agent: github-actions" "${URL}" -o per_test_baseline.json; then
-                .venv/bin/python3 tools/dev/convert_durations.py per_test_baseline.json .test_durations --flavor "${DURATIONS_FLAVOR}"
+                "${PYTHON_EXE}" tools/dev/convert_durations.py per_test_baseline.json .test_durations --flavor "${DURATIONS_FLAVOR}"
                 break
               fi
             done
@@ -302,7 +335,11 @@ jobs:
             else
               # Integration tests split per test, as in the non-Pathways tpu-integration flavor: TrainTests alone
               # takes longer than an even shard share, so a class-level split could not balance the shards.
-              .venv/bin/python3 -m pip install --quiet pytest-split
+              if [ "${DEPS_PREINSTALLED}" == "true" ]; then
+                python3 -m uv pip install --system --quiet pytest-split
+              else
+                python3 -m uv pip install --quiet --python "${PYTHON_EXE}" pytest-split
+              fi
               if [ -f .test_durations ]; then
                 SPLIT_ALGO="--splitting-algorithm least_duration"
               else
@@ -330,7 +367,7 @@ jobs:
           export MAXTEXT_REPO_ROOT MAXTEXT_ASSETS_ROOT MAXTEXT_TEST_ASSETS_ROOT MAXTEXT_PKG_DIR
           # TODO(b/454659463): Enable test_default_hlo_match after volume mount is supported.
           # shellcheck disable=SC2086
-          .venv/bin/python3 -m pytest ${PYTEST_ADDOPTS} -v -m "${FINAL_PYTEST_MARKER}" -k "not AotHloIdenticalTest and not CompileThenLoad" --durations=0 ${SPLIT_ARGS} &
+          "${PYTHON_EXE}" -m pytest ${PYTEST_ADDOPTS} -v -m "${FINAL_PYTEST_MARKER}" -k "not AotHloIdenticalTest and not CompileThenLoad" --durations=0 ${SPLIT_ARGS} &
           PYTEST_PID=$!
           wait "$PYTEST_PID"
       - name: Collect Pathways daemon logs

@@ -4282,9 +4282,19 @@ class MLATest(attention_test_util.MLATestBase):
       cache = {}
       setattr(self.__class__, "_mla_cp_generic_cache", cache)
     use_indexer = bool(config_arguments.get("use_indexer", False))
+    # `sa_block_*` only affect flash/splash kernels, and `indexer_loss_scaling_factor` only
+    # controls whether `self.indexer_loss` is sown (when `use_index_share=False` it does not
+    # change forward output or `d(mean(output^2))/dx`), so exclude both from the cache key.
+    use_index_share = bool(config_arguments.get("use_index_share", False))
     key = (
         structured_data,
-        tuple(sorted((k, v) for k, v in config_arguments.items() if not k.startswith("sa_block_"))),
+        tuple(
+            sorted(
+                (k, v)
+                for k, v in config_arguments.items()
+                if not k.startswith("sa_block_") and (use_index_share or k != "indexer_loss_scaling_factor")
+            )
+        ),
     )
     entry = cache.get(key)
     if entry is None:

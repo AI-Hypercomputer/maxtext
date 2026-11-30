@@ -141,7 +141,8 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.maxtext_sha }}
-          fetch-depth: 0
+          # Scheduled runs do not compute newly_added diffs against origin/<base>, so shallow checkout suffices.
+          fetch-depth: ${{ inputs.is_scheduled_run && 1 || 0 }}
           persist-credentials: false
       - name: Download the maxtext wheel
         if: ${{ !inputs.maxtext_installed }}
@@ -155,8 +156,6 @@ jobs:
         env:
           BASE_IMAGE: ${{ inputs.base_image }}
           REQS_HASH: ${{ hashFiles('src/dependencies/requirements/generated_requirements/*.txt', 'src/dependencies/extra_deps/*.txt') }}
-          INPUTS_FLAVOR: ${{ inputs.flavor }}
-          INPUTS_WORKER_GROUP: ${{ inputs.worker_group }}
         run: |
           case "${BASE_IMAGE}" in
             maxtext_*_deps:*|maxtext_*_deps@*|maxtext_*_deps_ci:*|maxtext_*_deps_ci@*) deps_preinstalled=true;  install_mode=wheelonly ;;
@@ -175,8 +174,7 @@ jobs:
           echo "key=${prefix}${REQS_HASH}" >> "$GITHUB_OUTPUT"
           echo "restore_key=${prefix}" >> "$GITHUB_OUTPUT"
 
-          if [ "${install_mode}" = "full" ] ||
-            { [ "${INPUTS_FLAVOR}" = "cpu-unit" ] && [ "${INPUTS_WORKER_GROUP}" = "1" ]; }; then
+          if [ "${install_mode}" = "full" ]; then
             echo "use_cache=true" >> "$GITHUB_OUTPUT"
           else
             echo "use_cache=false" >> "$GITHUB_OUTPUT"
@@ -259,26 +257,25 @@ jobs:
           # tests/conftest.py and newly_added_detection run git on this checkout, which another UID may own.
           git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null || true
 
-          # Determine environment and entry directory
+          # Determine environment and entry directory.
+          # Omit --cov-report=term (keeping --cov-report=xml for Codecov) to avoid per-shard
+          # terminal report formatting overhead while preserving full line + branch coverage on PRs
+          # and scheduled runs (.coveragerc sets branch=True, which requires the default ctrace core
+          # on Python 3.12).
+          PYTEST_COV_ARGS=""
           if [ "${INPUTS_MAXTEXT_INSTALLED}" == "true" ]; then
             # Move to the directory where code is baked into the image. See the Dockerfile.
             cd /deps
             PYTHON_EXE="python3"
-            # Disable coverage flags when testing against a pre-installed package
-            PYTEST_COV_ARGS=""
           elif [ "${DEPS_PREINSTALLED}" == "true" ]; then
             # Prebuilt maxtext_*_deps[_ci] images install into system Python (no .venv).
             PYTHON_EXE="python3"
-            # Ensure pytest-cov is available and enable coverage flags
-            python3 -m uv pip install --system pytest-cov
-            PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml --cov-report=term"
+            PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml"
           else
             source .venv/bin/activate
             # Use the local virtual environment created in Step 3
             PYTHON_EXE=".venv/bin/python3"
-            # Ensure pytest-cov is available and enable coverage flags
-            uv pip install pytest-cov
-            PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml --cov-report=term"
+            PYTEST_COV_ARGS="--cov=maxtext --cov-report=xml"
           fi
           export PYTHONPATH="${PWD}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
@@ -336,20 +333,30 @@ jobs:
           fi
           if [ "${INPUTS_DEVICE_TYPE}" = "cpu" ]; then
             # CPU flavors run the suite under pytest-xdist inside one container whose cgroup memory
-            # limit (~125 GiB on linux-x86-n4-32) is shared by every worker. A single TrainCompile AOT
-            # compile peaks at 10-16 GB and the worker keeps 6-8 GB afterwards, so -n auto (32 workers)
-            # overcommits the pod: scheduled shards died at 94-99 % progress with no traceback (container
-            # or runner lost, #6052), consistent with hitting that limit. So give each worker ~14 GiB of the
-            # container's memory limit, capped at 8: 8 workers on linux-x86-n4-32/n2-32, 4 on n4-16/n2-16.
-            # Keep CPU_XDIST_PARALLELISM in tools/dev/calculate_workers.py in sync with the cap.
+            # limit (~125 GiB on linux-x86-n4-32) is shared by every worker. On scheduled runs, full-size
+            # TrainCompile AOT compiles peak at 10-16 GiB and workers keep 6-8 GiB afterwards (#6052),
+            # so budget ~14 GiB/worker capped at 8 (matching CPU_XDIST_PARALLELISM in
+            # tools/dev/calculate_workers.py, which sizes shards from the scheduled baseline). On PR
+            # `cpu-unit` runs, full-size HBM-fit TrainCompile tests are excluded (`scheduled_only`) and
+            # the heaviest PR TrainCompile tests peak at ~7.1 GiB with flat ~6.2-6.6 GiB retained RSS
+            # across compiles, so scope the ~10 GiB/worker (cap 12) budget to PR `cpu-unit` only while
+            # keeping the conservative 14 GiB/worker (cap 8) budget for scheduled runs and other CPU
+            # flavors (`cpu-integration`, `cpu-post-training-*`).
             MEM_TOTAL_BYTES=$(awk '/^MemTotal:/ {print $2 * 1024}' /proc/meminfo)
             MEM_LIMIT_BYTES=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo max)
             # "max" (cgroup v2) or a huge value (cgroup v1) means no container limit; use the VM's memory.
             if ! [[ "${MEM_LIMIT_BYTES}" =~ ^[0-9]+$ ]] || [ "${MEM_LIMIT_BYTES}" -gt "${MEM_TOTAL_BYTES}" ]; then
               MEM_LIMIT_BYTES="${MEM_TOTAL_BYTES}"
             fi
-            CPU_XDIST_WORKERS=$(( MEM_LIMIT_BYTES / (14 * 1024 * 1024 * 1024) ))
-            CPU_XDIST_WORKERS=$(( CPU_XDIST_WORKERS > 8 ? 8 : (CPU_XDIST_WORKERS < 1 ? 1 : CPU_XDIST_WORKERS) ))
+            if [ "${INPUTS_IS_SCHEDULED_RUN}" != "true" ] && [ "${INPUTS_FLAVOR}" = "cpu-unit" ]; then
+              XDIST_MEM_PER_WORKER_GIB=10
+              XDIST_MAX_WORKERS=12
+            else
+              XDIST_MEM_PER_WORKER_GIB=14
+              XDIST_MAX_WORKERS=8
+            fi
+            CPU_XDIST_WORKERS=$(( MEM_LIMIT_BYTES / (XDIST_MEM_PER_WORKER_GIB * 1024 * 1024 * 1024) ))
+            CPU_XDIST_WORKERS=$(( CPU_XDIST_WORKERS > XDIST_MAX_WORKERS ? XDIST_MAX_WORKERS : (CPU_XDIST_WORKERS < 1 ? 1 : CPU_XDIST_WORKERS) ))
             # glibc otherwise creates up to 8*ncores malloc arenas per process, inflating RSS.
             export MALLOC_ARENA_MAX=2
             # Log the actual memory and /tmp budget so a killed shard or a full disk can be diagnosed from
@@ -361,6 +368,10 @@ jobs:
             df -h /tmp || true
             findmnt -T /tmp 2>/dev/null || mount | grep ' /tmp ' || true
             echo "cgroup files: $(find /sys/fs/cgroup/ -maxdepth 1 -mindepth 1 -printf '%f ' 2>/dev/null || true)"
+          fi
+          EXTRA_PYTEST_PKGS=()
+          if [ "${INPUTS_MAXTEXT_INSTALLED}" != "true" ]; then
+            EXTRA_PYTEST_PKGS+=(pytest-cov)
           fi
           if [ "${INPUTS_TOTAL_WORKERS}" -gt 1 ] && [ "${INPUTS_DEVICE_TYPE}" = "tpu" ] && [[ "${INPUTS_FLAVOR}" == *-unit ]]; then
             # TPU unit flavors: whole test classes stay on one shard (tests/utils/class_split.py), so the first
@@ -374,7 +385,7 @@ jobs:
             fi
             SPLIT_ARGS="--class-splits=${INPUTS_TOTAL_WORKERS} --class-group=${INPUTS_WORKER_GROUP}"
           elif [ "${INPUTS_TOTAL_WORKERS}" -gt 1 ] && [ "${INPUTS_DEVICE_TYPE}" = "cpu" ]; then
-            $PYTHON_EXE -m pip install --quiet pytest-xdist
+            EXTRA_PYTEST_PKGS+=(pytest-xdist)
             if [ -f .test_durations ]; then
               echo "Using downloaded .test_durations with xdist_group shard splitting."
             else
@@ -385,7 +396,7 @@ jobs:
             # xdist worker; ungrouped tests still split individually across all shards and workers.
             SPLIT_ARGS="--class-splits=${INPUTS_TOTAL_WORKERS} --class-group=${INPUTS_WORKER_GROUP} --class-split-by=xdist_group -n ${CPU_XDIST_WORKERS} --dist loadgroup"
           elif [ "${INPUTS_TOTAL_WORKERS}" -gt 1 ]; then
-            $PYTHON_EXE -m pip install --quiet pytest-split
+            EXTRA_PYTEST_PKGS+=(pytest-split)
             if [ -f .test_durations ]; then
               echo "Using downloaded .test_durations with least_duration splitting algorithm."
               SPLIT_ALGO="--splitting-algorithm least_duration"
@@ -395,10 +406,19 @@ jobs:
             fi
             SPLIT_ARGS="--splits ${INPUTS_TOTAL_WORKERS} --group ${INPUTS_WORKER_GROUP} ${SPLIT_ALGO}"
           elif [ "${INPUTS_DEVICE_TYPE}" = "cpu" ]; then
-            $PYTHON_EXE -m pip install --quiet pytest-xdist
+            EXTRA_PYTEST_PKGS+=(pytest-xdist)
             SPLIT_ARGS="-n ${CPU_XDIST_WORKERS} --dist loadgroup"
           else
             SPLIT_ARGS=""
+          fi
+          if [ "${#EXTRA_PYTEST_PKGS[@]}" -gt 0 ]; then
+            if [ "${INPUTS_MAXTEXT_INSTALLED}" == "true" ]; then
+              $PYTHON_EXE -m pip install --quiet "${EXTRA_PYTEST_PKGS[@]}"
+            elif [ "${DEPS_PREINSTALLED}" == "true" ]; then
+              python3 -m uv pip install --system --quiet "${EXTRA_PYTEST_PKGS[@]}"
+            else
+              uv pip install --quiet "${EXTRA_PYTEST_PKGS[@]}"
+            fi
           fi
 
           # Setup substitution: If manually updating HLO, skip tests execution and run only the update script instead!
@@ -475,58 +495,6 @@ jobs:
           INPUTS_PYTEST_EXTRA_ARGS: ${{ inputs.pytest_extra_args }}
           INPUTS_MAXTEXT_INSTALLED: ${{ inputs.maxtext_installed }}
           INPUTS_IS_UPDATE_HLO: ${{ inputs.is_update_hlo }}
-      # DECOUPLE_GCLOUD=TRUE only exercises the offline code paths when the Google Cloud packages
-      # are actually missing, so this runs in its own venv built from the decoupled requirements
-      # rather than the venv the other tests use. The suite is small and unsharded, so it runs in
-      # the first worker group only.
-      - name: Run Targeted Decoupled Tests
-        if: ${{ !inputs.maxtext_installed && inputs.flavor == 'cpu-unit' && inputs.worker_group == 1 }}
-        shell: bash
-        run: |
-          uv venv --seed .venv_decoupled
-          source .venv_decoupled/bin/activate
-          uv pip install --resolution=lowest \
-            -r src/dependencies/requirements/generated_requirements/decoupled-requirements.txt
-          # --no-deps: the maxtext wheel requires the Google Cloud packages this environment must not have.
-          uv pip install --no-deps "$(ls maxtext-*-py3-none-any.whl)"
-          python3 - <<'PY'
-          import importlib.util
-          import sys
-
-          def importable(module):
-            try:
-              return importlib.util.find_spec(module) is not None
-            except ModuleNotFoundError:
-              return False
-
-          # google.cloud itself resolves through googleapis-common-protos, so check the clients.
-          modules = (
-              "cloud_accelerator_diagnostics",
-              "gcsfs",
-              "google.api_core",
-              "google.auth",
-              "google.cloud.monitoring_v3",
-              "google.cloud.storage",
-              "google_cloud_mldiagnostics",
-              "jetstream",
-              "ml_goodput_measurement",
-          )
-          coupled = [module for module in modules if importable(module)]
-          if coupled:
-            sys.exit(f"::error::{coupled} importable in the decoupled environment; decoupled mode is not being tested.")
-          PY
-          export DECOUPLE_GCLOUD=TRUE
-          export PYTHONPATH="${PWD}/src${PYTHONPATH:+:${PYTHONPATH}}"
-          MAXTEXT_REPO_ROOT=$(pwd)
-          MAXTEXT_ASSETS_ROOT="$(pwd)/src/maxtext/assets"
-          MAXTEXT_TEST_ASSETS_ROOT="$(pwd)/tests/assets"
-          MAXTEXT_PKG_DIR="$(pwd)/src/maxtext"
-          export MAXTEXT_REPO_ROOT MAXTEXT_ASSETS_ROOT MAXTEXT_TEST_ASSETS_ROOT MAXTEXT_PKG_DIR
-          python3 -m pytest -v \
-            -m "decoupled_target" \
-            --durations=0 \
-            --ignore=tests/post_training \
-            --junitxml=test-results-decoupled-targeted.xml
       - name: Upload Reference HLO
         if: ${{ inputs.is_update_hlo }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

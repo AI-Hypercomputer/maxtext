@@ -248,7 +248,8 @@ jobs:
       (needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
         (github.event_name != 'pull_request' ||
           needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
-          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true')))
+          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true' ||
+          needs.analyze_code_changes.outputs.run_pathways_tests == 'true')))
     uses: ./.github/workflows/build_deps_image.yml
     with:
       repository_name: maxtext-test-images
@@ -303,30 +304,32 @@ jobs:
 
   build_and_upload_maxtext_package:
     name: Build MaxText Package
-    needs: [analyze_code_changes, code_quality_check, docs_build_check, dev_tests]
-    # Run if either tests or notebooks need to run; on PRs, gate on code quality, docs, and dev tests passing
+    needs: [analyze_code_changes]
+    # Run in parallel with code quality, docs, and dev tests so wheel building stays off the PR critical path;
+    # gate_test_run and maxtext_jupyter_notebooks gate test/notebook jobs on code quality and dev tests on PRs,
+    # while docs_build_check runs in parallel and remains required in all_tests_passed.
     if: |
       !cancelled() &&
-      (needs.analyze_code_changes.outputs.run_tests == 'true' || needs.analyze_code_changes.outputs.run_notebooks == 'true') &&
-      (github.event_name != 'pull_request' || (
-        needs.code_quality_check.result == 'success' &&
-        needs.docs_build_check.result == 'success' &&
-        needs.dev_tests.result == 'success'
-      ))
+      needs.analyze_code_changes.result == 'success' &&
+      (needs.analyze_code_changes.outputs.run_tests == 'true' || needs.analyze_code_changes.outputs.run_notebooks == 'true')
     uses: ./.github/workflows/build_package.yml
     with:
       maxtext_sha: ${{ inputs.maxtext_sha || github.sha }}
 
   maxtext_jupyter_notebooks:
     name: Jupyter Notebook Tests
-    needs: [analyze_code_changes, build_and_upload_maxtext_package]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package]
     if: |
       !cancelled() &&
       needs.analyze_code_changes.outputs.run_notebooks == 'true' &&
       needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
       needs.build_and_upload_maxtext_package.result == 'success' &&
-      (github.event_name != 'pull_request' ||
-        (github.event.pull_request.head.repo.fork == false && github.actor != 'dependabot[bot]'))
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success' &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.actor != 'dependabot[bot]'
+      ))
     uses: ./.github/workflows/run_jupyter_notebooks.yml
     strategy:
         fail-fast: false
@@ -341,11 +344,15 @@ jobs:
 
   gate_test_run:
     name: Gate and Formalize Parameters
-    needs: [analyze_code_changes, build_and_upload_maxtext_package]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package]
     if: |
       !cancelled() &&
       needs.analyze_code_changes.outputs.run_tests == 'true' &&
-      needs.build_and_upload_maxtext_package.result == 'success'
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -513,9 +520,110 @@ jobs:
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
       maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
 
+  decoupled_tests:
+    name: Targeted Decoupled Tests
+    needs: [gate_test_run, analyze_code_changes]
+    # DECOUPLE_GCLOUD=TRUE only exercises offline code paths when Google Cloud packages are absent.
+    # Running in a dedicated ubuntu-latest job keeps uv cache restore and venv setup off cpu-unit shard 1.
+    if: |
+      !cancelled() &&
+      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      JAX_PLATFORMS: "cpu"
+      # Match cpu-unit's 4 virtual CPU devices so multi-device decoupled_target tests (e.g. checkpointing_test)
+      # still run, and disable post-HLO CPU backend optimization passes for faster test compiles.
+      XLA_FLAGS: >-
+        --xla_force_host_platform_device_count=4
+        --xla_backend_optimization_level=0
+        --xla_llvm_disable_expensive_passes=true
+        --xla_cpu_parallel_codegen_split_count=1
+    steps:
+      - name: Checkout MaxText
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # Keep `inputs.maxtext_sha || github.sha` (matching dev_tests and build_package.yml, which echoes it
+          # verbatim) instead of `needs.gate_test_run.outputs.maxtext_sha`: CodeQL flags dynamic job-output refs
+          # before `actions/cache` as potential cache poisoning on workflow_dispatch/schedule.
+          ref: ${{ inputs.maxtext_sha || github.sha }}
+          persist-credentials: false
+      - name: Download the maxtext wheel
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: maxtext-wheel
+      - name: Install uv and set the Python version
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Cache uv downloads
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-decoupled-py312-lowest-${{ hashFiles('src/dependencies/requirements/generated_requirements/decoupled-requirements.txt') }}
+          restore-keys: uv-decoupled-py312-lowest-
+      - name: Run Targeted Decoupled Tests
+        shell: bash
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 --seed .venv_decoupled
+          source .venv_decoupled/bin/activate
+          uv pip install --resolution=lowest \
+            -r src/dependencies/requirements/generated_requirements/decoupled-requirements.txt
+          # --no-deps: the maxtext wheel requires the Google Cloud packages this environment must not have.
+          wheels=(maxtext-*-py3-none-any.whl)
+          if [ "${#wheels[@]}" -ne 1 ] || [ ! -f "${wheels[0]}" ]; then
+            echo "::error::Expected exactly one MaxText wheel, found: ${wheels[*]}"
+            exit 1
+          fi
+          uv pip install --no-deps "${wheels[0]}"
+          python3 - <<'PY'
+          import importlib.util
+          import sys
+
+          def importable(module):
+            try:
+              return importlib.util.find_spec(module) is not None
+            except ModuleNotFoundError:
+              return False
+
+          # google.cloud itself resolves through googleapis-common-protos, so check the clients.
+          modules = (
+              "cloud_accelerator_diagnostics",
+              "gcsfs",
+              "google.api_core",
+              "google.auth",
+              "google.cloud.monitoring_v3",
+              "google.cloud.storage",
+              "google_cloud_mldiagnostics",
+              "jetstream",
+              "ml_goodput_measurement",
+          )
+          coupled = [module for module in modules if importable(module)]
+          if coupled:
+            sys.exit(f"::error::{coupled} importable in the decoupled environment; decoupled mode is not being tested.")
+          PY
+          export DECOUPLE_GCLOUD=TRUE
+          export PYTHONPATH="${PWD}/src${PYTHONPATH:+:${PYTHONPATH}}"
+          MAXTEXT_REPO_ROOT=$(pwd)
+          MAXTEXT_ASSETS_ROOT="$(pwd)/src/maxtext/assets"
+          MAXTEXT_TEST_ASSETS_ROOT="$(pwd)/tests/assets"
+          MAXTEXT_PKG_DIR="$(pwd)/src/maxtext"
+          export MAXTEXT_REPO_ROOT MAXTEXT_ASSETS_ROOT MAXTEXT_TEST_ASSETS_ROOT MAXTEXT_PKG_DIR
+          python3 -m pytest -v \
+            -m "decoupled_target" \
+            --durations=0 \
+            --ignore=tests/post_training
+
   maxtext_tpu_pathways_unit_tests:
     name: TPU Pathways Unit Tests
-    needs: [gate_test_run, analyze_code_changes]
+    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train]
     if: |
       !cancelled() &&
       needs.gate_test_run.result == 'success' &&
@@ -529,9 +637,13 @@ jobs:
     with:
       device_type: tpu
       device_name: v6e-4
-      base_image: maxtext-unit-test-tpu:py312-bookworm
+      base_image: >-
+        ${{ (needs.resolve_deps_images.outputs.tpu_pre_train_missing == 'false'
+             || needs.build_deps_tpu_pre_train.result == 'success')
+            && needs.resolve_deps_images.outputs.tpu_pre_train_image
+            || 'maxtext-unit-test-tpu:py312-bookworm' }}
       cloud_runner: linux-x86-ct6e-180-4tpu
-      pytest_marker: 'not cpu_only and not gpu_only and not integration_test and not post_training'
+      pytest_marker: 'not cpu_only and not gpu_only and not tpu7x_only and not integration_test and not post_training'
       pytest_addopts: '--ignore=tests/post_training'
       xla_python_client_mem_fraction: 0.75
       tf_force_gpu_allow_growth: false
@@ -543,7 +655,7 @@ jobs:
 
   maxtext_tpu_pathways_integration_tests:
     name: TPU Pathways Integration Tests
-    needs: [gate_test_run, analyze_code_changes]
+    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train]
     if: |
       !cancelled() &&
       needs.gate_test_run.result == 'success' &&
@@ -557,9 +669,13 @@ jobs:
     with:
       device_type: tpu
       device_name: v6e-4
-      base_image: maxtext-unit-test-tpu:py312-bookworm
+      base_image: >-
+        ${{ (needs.resolve_deps_images.outputs.tpu_pre_train_missing == 'false'
+             || needs.build_deps_tpu_pre_train.result == 'success')
+            && needs.resolve_deps_images.outputs.tpu_pre_train_image
+            || 'maxtext-unit-test-tpu:py312-bookworm' }}
       cloud_runner: linux-x86-ct6e-180-4tpu
-      pytest_marker: 'not cpu_only and not gpu_only and integration_test and not post_training'
+      pytest_marker: 'not cpu_only and not gpu_only and not tpu7x_only and integration_test and not post_training'
       pytest_addopts: '--ignore=tests/post_training --ignore=tests/integration/hlo_diff_test.py'
       xla_python_client_mem_fraction: 0.75
       tf_force_gpu_allow_growth: false
@@ -573,7 +689,7 @@ jobs:
     # auto_label_pr.yml and Copybara match this check name; Copybara imports a "pull ready" PR once any run of it
     # passed on the PR's head commit. Keep this job name in sync.
     name: All Required Tests Passed
-    needs: [analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train, build_deps_gpu_pre_train, build_and_upload_maxtext_package, dev_tests, gate_test_run, tpu-pretrain-tests, tpu-posttrain-tests, tpu7x-tests, gpu-tests, cpu-pretrain-tests, cpu-posttrain-tests, maxtext_tpu_pathways_unit_tests, maxtext_tpu_pathways_integration_tests, code_quality_check, docs_build_check]
+    needs: [analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train, build_deps_gpu_pre_train, build_and_upload_maxtext_package, dev_tests, gate_test_run, tpu-pretrain-tests, tpu-posttrain-tests, tpu7x-tests, gpu-tests, cpu-pretrain-tests, cpu-posttrain-tests, decoupled_tests, maxtext_tpu_pathways_unit_tests, maxtext_tpu_pathways_integration_tests, code_quality_check, docs_build_check]
     if: always()  # must fail, not skip, on cancel: skipped required checks count as passing
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -597,6 +713,7 @@ jobs:
           echo "GPU Tests (Matrix) result: ${NEEDS_GPU_TESTS_RESULT}"
           echo "CPU Pretrain Tests result: ${NEEDS_CPU_PRETRAIN_TESTS_RESULT}"
           echo "CPU Posttrain Tests result: ${NEEDS_CPU_POSTTRAIN_TESTS_RESULT}"
+          echo "Targeted Decoupled Tests result: ${NEEDS_DECOUPLED_TESTS_RESULT}"
           echo "Pathways Unit result: ${NEEDS_MAXTEXT_TPU_PATHWAYS_UNIT_TESTS_RESULT}"
           echo "Pathways Integration result: ${NEEDS_MAXTEXT_TPU_PATHWAYS_INTEGRATION_TESTS_RESULT}"
 
@@ -634,6 +751,7 @@ jobs:
           NEEDS_GATE_TEST_RUN_RESULT: ${{ needs.gate_test_run.result }}
           NEEDS_CPU_PRETRAIN_TESTS_RESULT: ${{ needs.cpu-pretrain-tests.result }}
           NEEDS_CPU_POSTTRAIN_TESTS_RESULT: ${{ needs.cpu-posttrain-tests.result }}
+          NEEDS_DECOUPLED_TESTS_RESULT: ${{ needs.decoupled_tests.result }}
           NEEDS_TPU_PRETRAIN_TESTS_RESULT: ${{ needs.tpu-pretrain-tests.result }}
           NEEDS_TPU_POSTTRAIN_TESTS_RESULT: ${{ needs.tpu-posttrain-tests.result }}
           NEEDS_TPU7X_TESTS_RESULT: ${{ needs.tpu7x-tests.result }}
@@ -673,8 +791,15 @@ jobs:
             exit 1
           fi
 
+          # Only fork and Dependabot PRs may legitimately skip notebooks when run_notebooks and run_heavy_tests are true.
+          if [ "${ALLOW_SKIPPED_NOTEBOOKS}" != "true" ] && [ "${NEEDS_MAXTEXT_JUPYTER_NOTEBOOKS_RESULT}" != "success" ]; then
+            echo "::error::Notebook tests did not pass (result: ${NEEDS_MAXTEXT_JUPYTER_NOTEBOOKS_RESULT}); check prerequisite jobs (code quality, dev tests)."
+            exit 1
+          fi
+
           echo "All required notebooks passed successfully"
         env:
+          ALLOW_SKIPPED_NOTEBOOKS: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork == true || github.actor == 'dependabot[bot]') }}
           NEEDS_ANALYZE_CODE_CHANGES_OUTPUTS_RUN_NOTEBOOKS: ${{ needs.analyze_code_changes.outputs.run_notebooks }}
           NEEDS_ANALYZE_CODE_CHANGES_OUTPUTS_RUN_HEAVY_TESTS: ${{ needs.analyze_code_changes.outputs.run_heavy_tests }}
           NEEDS_BUILD_AND_UPLOAD_MAXTEXT_PACKAGE_RESULT: ${{ needs.build_and_upload_maxtext_package.result }}

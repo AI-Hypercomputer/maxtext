@@ -100,9 +100,20 @@ def _dma_table_as_array(sort_idx, group_sizes, num_tokens, k, block_tokens):
   )
 
 
-def _ref_grads(x, sort_idx, weights, dy):
-  _, vjp = jax.vjp(lambda a, b: moe_combine_tc.combine_reference(a, sort_idx, b), x, weights)
-  return vjp(dy)
+@jax.jit
+def _ref_combine_fwd_bwd(x, sort_idx, weights, dy):
+  y_ref, vjp = jax.vjp(lambda a, b: moe_combine_tc.combine_reference(a, sort_idx, b), x, weights)
+  dx_ref, dw_ref = vjp(dy)
+  return y_ref, dx_ref, dw_ref
+
+
+@functools.partial(jax.jit, static_argnums=(3,))
+def _ref_permute_fwd_bwd(x_tokens, sort_idx, dy_rows, k):
+  num_tokens, hidden_dim = x_tokens.shape
+  y_ref = x_tokens[sort_idx // k]
+  unsorted_dy = dy_rows.astype(jnp.float32)[jnp.argsort(sort_idx)]
+  dx_ref = jnp.sum(unsorted_dy.reshape(num_tokens, k, hidden_dim), axis=1).astype(jnp.bfloat16)
+  return y_ref, dx_ref
 
 
 def _f32(arr):
@@ -118,16 +129,20 @@ class MoeCombineTest(parameterized.TestCase):
     f32 reference and dx is bit-exact; non-bf16 weights go through the bf16
     hi + lo split and are checked with tolerances.
     """
-    y, vjp = jax.vjp(lambda a, b: combine_fn(a, sort_idx, b, group_sizes), x, weights)
-    y_ref = moe_combine_tc.combine_reference(x, sort_idx, weights)
+
+    @jax.jit
+    def _run_combine(a, b, s, gs, g):
+      y_val, vjp = jax.vjp(lambda aa, bb: combine_fn(aa, s, bb, gs), a, b)
+      return y_val, vjp(g)
+
+    y, (dx, dw) = _run_combine(x, weights, sort_idx, group_sizes, dy)
+    y_ref, dx_ref, dw_ref = _ref_combine_fwd_bwd(x, sort_idx, weights, dy)
     self.assertEqual(y.dtype, x.dtype)
     np.testing.assert_allclose(_f32(y), _f32(y_ref), rtol=1e-2, atol=1e-2)
     if bf16_weights:
       ulp = np.abs(_f32(y_ref)) * 2.0**-7 + 1e-6
       self.assertLessEqual(float(np.max(np.abs(_f32(y) - _f32(y_ref)) / ulp)), 1.01)
 
-    dx, dw = vjp(dy)
-    dx_ref, dw_ref = _ref_grads(x, sort_idx, weights, dy)
     self.assertEqual(dx.dtype, x.dtype)
     self.assertEqual(dw.dtype, weights.dtype)
     if bf16_weights:
@@ -135,7 +150,7 @@ class MoeCombineTest(parameterized.TestCase):
     else:
       np.testing.assert_allclose(_f32(dx), _f32(dx_ref), rtol=1e-2, atol=1e-3)
     np.testing.assert_allclose(_f32(dw), _f32(dw_ref), rtol=1e-2, atol=1e-2)
-    return y, y_ref, dw
+    return y, y_ref, dw, dw_ref
 
   @parameterized.named_parameters(
       ("base", 0, 256, 8, 16, 256, 128, 0.0),
@@ -184,12 +199,11 @@ class MoeCombineTest(parameterized.TestCase):
   def test_f32_weights_split(self):
     x, sort_idx, weights, group_sizes, dy = _problem(7, 256, 8, 16, 128, 0.0, weight_dtype=jnp.float32)
     combine_fn = functools.partial(moe_combine_tc.combine, block_tokens=128, interpret=_interpret())
-    y, y_ref, dw = self._check_combine(combine_fn, x, sort_idx, weights, group_sizes, dy, bf16_weights=False)
-    _, dw_ref = _ref_grads(x, sort_idx, weights, dy)
+    y, y_ref, dw, dw_ref = self._check_combine(combine_fn, x, sort_idx, weights, group_sizes, dy, bf16_weights=False)
     np.testing.assert_allclose(np.asarray(dw), np.asarray(dw_ref), rtol=1e-4, atol=1e-4)
     # The lo part must be used: y matches the f32-weight reference far better
     # than the bf16-rounded-weight one (bf16 output rounding flips aside).
-    y_bf16_weights = moe_combine_tc.combine_reference(x, sort_idx, weights.astype(jnp.bfloat16))
+    y_bf16_weights = jax.jit(moe_combine_tc.combine_reference)(x, sort_idx, weights.astype(jnp.bfloat16))
     self.assertLess(int(np.sum(_f32(y) != _f32(y_ref))) * 20, int(np.sum(_f32(y) != _f32(y_bf16_weights))))
 
   def test_check_grads_and_jit_scan_remat(self):
@@ -255,16 +269,10 @@ class MoeCombineTest(parameterized.TestCase):
   def test_permute_fwd_bwd(self, skew):
     num_tokens, k, num_groups, hidden_dim, block_tokens = 256, 8, 16, 256, 128
     dy, sort_idx, _, group_sizes, x = _problem(7, num_tokens, k, num_groups, hidden_dim, skew)
-    y_ref = x[sort_idx // k]
-    unsorted_dy = dy.astype(jnp.float32)[jnp.argsort(sort_idx)]
-    dx_ref = jnp.sum(unsorted_dy.reshape(num_tokens, k, hidden_dim), axis=1).astype(jnp.bfloat16)
     permute_fn = functools.partial(
         moe_combine_tc.permute, num_experts_per_tok=k, block_tokens=block_tokens, interpret=_interpret()
     )
-    y, vjp = jax.vjp(lambda a: permute_fn(a, sort_idx, group_sizes), x)
-    (dx,) = vjp(dy)
-    np.testing.assert_array_equal(_f32(y), _f32(y_ref))
-    np.testing.assert_allclose(_f32(dx), _f32(dx_ref), rtol=1e-2, atol=1e-2)
+    self._check_permute(permute_fn, x, sort_idx, group_sizes, dy, k)
 
   def test_permute_unsupported_shape_raises(self):
     sort_idx = jnp.argsort(jnp.zeros((800,), jnp.int32))
@@ -305,12 +313,7 @@ class MoeCombineTest(parameterized.TestCase):
     permute_fn = functools.partial(
         moe_combine_tc.permute, num_experts_per_tok=k, block_tokens=block_tokens, interpret=_interpret(), align=align
     )
-    y_perm, vjp_perm = jax.vjp(lambda a: permute_fn(a, sort_idx, group_sizes), dy)
-    (dx_perm,) = vjp_perm(x)
-    np.testing.assert_array_equal(_f32(y_perm), _f32(dy[sort_idx // k]))
-    unsorted_x = x.astype(jnp.float32)[jnp.argsort(sort_idx)]
-    dx_perm_ref = jnp.sum(unsorted_x.reshape(num_tokens, k, hidden_dim), axis=1).astype(jnp.bfloat16)
-    np.testing.assert_allclose(_f32(dx_perm), _f32(dx_perm_ref), rtol=1e-2, atol=1e-2)
+    self._check_permute(permute_fn, dy, sort_idx, group_sizes, x, k)
 
   def test_max_token_65535_row_info_roundtrip(self):
     """Token 65535 (`num_tokens=65536`) has `token_lo=255, token_hi=255` and must not collide with `_INFO_FILL`."""
@@ -387,12 +390,7 @@ class MoeCombineTest(parameterized.TestCase):
     permute_fn = functools.partial(
         moe_combine_tc.permute, num_experts_per_tok=k, block_tokens=block_tokens, interpret=_interpret()
     )
-    y_perm, vjp_perm = jax.vjp(lambda a: permute_fn(a, sort_idx, group_sizes), dy)
-    (dx_perm,) = vjp_perm(x)
-    np.testing.assert_array_equal(_f32(y_perm), _f32(dy[sort_idx // k]))
-    unsorted_x = x.astype(jnp.float32)[jnp.argsort(sort_idx)]
-    dx_perm_ref = jnp.sum(unsorted_x.reshape(num_tokens, k, hidden_dim), axis=1).astype(jnp.bfloat16)
-    np.testing.assert_allclose(_f32(dx_perm), _f32(dx_perm_ref), rtol=1e-2, atol=1e-2)
+    self._check_permute(permute_fn, dy, sort_idx, group_sizes, x, k)
 
   def test_vmem_limit_and_validation_fail_fast(self):
     """When VMEM budget or preconditions are violated, `_resolve_config` raises `ValueError`."""
@@ -470,12 +468,15 @@ class MoeCombineTest(parameterized.TestCase):
 
   def _check_permute(self, permute_fn, x_tokens, sort_idx, group_sizes, dy_rows, k):
     """Permute forward (exact) and backward against a plain gather / gather-sum."""
-    num_tokens, hidden_dim = x_tokens.shape
-    y, vjp = jax.vjp(lambda a: permute_fn(a, sort_idx, group_sizes), x_tokens)
-    (dx,) = vjp(dy_rows)
-    np.testing.assert_array_equal(_f32(y), _f32(x_tokens[sort_idx // k]))
-    unsorted_dy = dy_rows.astype(jnp.float32)[jnp.argsort(sort_idx)]
-    dx_ref = jnp.sum(unsorted_dy.reshape(num_tokens, k, hidden_dim), axis=1).astype(jnp.bfloat16)
+
+    @jax.jit
+    def _run_permute(a, s, gs, g):
+      y_val, vjp = jax.vjp(lambda aa: permute_fn(aa, s, gs), a)
+      return y_val, vjp(g)[0]
+
+    y, dx = _run_permute(x_tokens, sort_idx, group_sizes, dy_rows)
+    y_ref, dx_ref = _ref_permute_fwd_bwd(x_tokens, sort_idx, dy_rows, k)
+    np.testing.assert_array_equal(_f32(y), _f32(y_ref))
     self.assertEqual(dx.shape, x_tokens.shape)
     np.testing.assert_allclose(_f32(dx), _f32(dx_ref), rtol=1e-2, atol=1e-2)
 
@@ -511,7 +512,7 @@ class MoeCombineTest(parameterized.TestCase):
     """Token counts not divisible by `block_tokens` and hidden sizes not divisible by 128 are padded automatically."""
     x, sort_idx, weights, group_sizes, dy = _problem(35, num_tokens, k, num_groups, hidden_dim, 0.3)
     kwargs = {"block_tokens": block_tokens, "interpret": _interpret()}
-    y, _, _ = self._check_combine(
+    y, _, _, _ = self._check_combine(
         functools.partial(moe_combine_tc.combine, **kwargs), x, sort_idx, weights, group_sizes, dy
     )
     self.assertEqual(y.shape, (num_tokens, hidden_dim))
@@ -657,18 +658,20 @@ class RoutedMoeTcKernelsTest(parameterized.TestCase):
     )
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      model = moe.RoutedMoE(
-          config=cfg,
-          num_experts=cfg.num_experts,
-          num_experts_per_tok=cfg.num_experts_per_tok,
-          mesh=mesh,
-          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-          kernel_axes=("embed", "mlp"),
-          intermediate_dim=cfg.mlp_dim,
-          weight_dtype=cfg.weight_dtype,
-          dtype=cfg.dtype,
-          rngs=nnx.Rngs(params=0),
-      )
+      model = nnx.jit(
+          lambda: moe.RoutedMoE(
+              config=cfg,
+              num_experts=cfg.num_experts,
+              num_experts_per_tok=cfg.num_experts_per_tok,
+              mesh=mesh,
+              kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+              kernel_axes=("embed", "mlp"),
+              intermediate_dim=cfg.mlp_dim,
+              weight_dtype=cfg.weight_dtype,
+              dtype=cfg.dtype,
+              rngs=nnx.Rngs(params=0),
+          )
+      )()
     return cfg, mesh, model
 
   @pytest.mark.tpu_only
