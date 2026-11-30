@@ -285,12 +285,14 @@ def _prefused_wi_keys_to_split(
     tgt_flat: Mapping[tuple[Any, ...], jax.Array],
     plan_fn: Callable[..., Any],
 ) -> tuple[tuple[Any, ...], ...]:
-  """Returns `prefused_keys` if a rollout `wi` they feed is sharded on its fused axis.
+  """Returns each key in `prefused_keys` whose rollout `wi` is sharded or padded on its fused axis.
 
   The converter interleaves `[gate | up]` per shard of the target's fused (last)
-  axis, counting the shards from the target's sharding (`_fuse_moe_bulk`). With
-  one shard that layout equals the pre-fused one, so the scanned `wi` is sliced
-  as is, without an extra copy.
+  axis and zero-pads each half per shard (`_fuse_moe_bulk`). With one shard and
+  no padding that layout equals the pre-fused one, so the scanned `wi` is sliced
+  as is, without an extra copy. When the target is padded, even with one shard,
+  `wi` must still be split so each half is padded independently rather than
+  tail-padded as `[gate | up | zeros]`.
 
   Args:
     prefused_keys: The checkpoint's pre-fused `wi` source keys.
@@ -314,15 +316,23 @@ def _prefused_wi_keys_to_split(
         "scanned state."
     )
   plan = plan_fn(src_flat, tgt_flat)
-  unused = [key for key in prefused_keys if not any(key in entry.source_keys for entry in plan)]
+  targets_by_key: dict[tuple[Any, ...], list[jax.Array]] = {key: [] for key in prefused_keys}
+  for entry in plan:
+    if str(entry.target_key[-1]).endswith("_scale"):
+      continue
+    for key in entry.source_keys:
+      if key in targets_by_key:
+        targets_by_key[key].append(tgt_flat[entry.target_key])
+  unused = [key for key in prefused_keys if not targets_by_key[key]]
   if unused:
     raise RuntimeError(
         f"Pre-fused MoE weight {'.'.join(map(str, unused[0]))} detected in the checkpoint feeds no rollout parameter."
     )
-  keys = set(prefused_keys)
-  targets = [tgt_flat[entry.target_key] for entry in plan if keys.intersection(entry.source_keys)]
-  n_shards = max(_get_n_shards(t, t.ndim - 1) for t in targets)
-  return tuple(prefused_keys) if n_shards > 1 else ()
+  return tuple(
+      key
+      for key in prefused_keys
+      if any(_get_n_shards(t, t.ndim - 1) > 1 or t.shape[-1] > src_flat[key].shape[-1] for t in targets_by_key[key])
+  )
 
 
 def _checkpoint_param_tree(tree: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -644,8 +654,8 @@ def load_scanned_checkpoint(
     rather than nested `decoder.layers.{local_layers, global_layer}`;
   - whether routed MoE gate/up are pre-fused into one `wi`, from the
     checkpoint's tree metadata at the configured model's `RoutedMoE` paths;
-  - whether a pre-fused `wi` must be re-laid out per shard, from the sharding
-    of the rollout `wi` it feeds.
+  - whether a pre-fused `wi` must be split and re-laid out (per shard or with
+    per-half padding), from the sharding and shape of the rollout `wi` it feeds.
 
   Restores the checkpoint with `scan_layers=True` in its stored layout and
   precision, converts it in memory with `MaxTextToMaxTextConverter`, and passes
@@ -703,6 +713,10 @@ def load_scanned_checkpoint(
           "prefuse_moe_weights": bool(prefused_keys),
           # Restore in the stored precision; the converter quantizes.
           "fp8_moe": False,
+          # Restore at the stored MoE width; padding here would tail-pad a
+          # pre-fused `wi` (`[gate | up | zeros]`) or pad on the restore mesh,
+          # whereas the converter pads `wi` and `wo` per rollout shard.
+          "padded_base_moe_mlp_dim": None,
           "checkpoint_storage_use_ocdbt": storage.use_ocdbt,
           "checkpoint_storage_use_zarr3": storage.use_zarr3,
       },
@@ -766,6 +780,7 @@ def load_and_convert_scanned_checkpoint(
           "load_parameters_path": str(path),
           "scan_layers": True,
           "prefuse_moe_weights": ckpt_prefuse_moe,
+          "padded_base_moe_mlp_dim": None,
           "attention": "dot_product",
           "model_call_mode": "",
       },

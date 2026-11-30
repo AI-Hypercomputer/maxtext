@@ -318,6 +318,7 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
             "load_parameters_path": "/ckpt/items",
             "scan_layers": True,
             "prefuse_moe_weights": False,
+            "padded_base_moe_mlp_dim": None,
             "attention": "dot_product",
             "model_call_mode": "",
         },
@@ -626,9 +627,11 @@ class PrefusedWiKeysToSplitTest(absltest.TestCase):
 
   _WI = ("decoder", "layers", "MoeBlock_0", "wi")
 
-  def _split(self, src_flat, plan):
+  def _split(self, src_flat, plan, tgt_flat=None):
+    if tgt_flat is None:
+      tgt_flat = {("decoder", "layers_0", "MoeBlock_0", "wi"): jnp.zeros((2, 4, 8))}
     return scanned_checkpoint_loader._prefused_wi_keys_to_split(  # pylint: disable=protected-access
-        (self._WI,), src_flat, {("decoder", "layers_0", "MoeBlock_0", "wi"): jnp.zeros((2, 4, 8))}, lambda s, t: plan
+        (self._WI,), src_flat, tgt_flat, lambda s, t: plan
     )
 
   def test_prefused_key_missing_from_source_raises(self):
@@ -641,6 +644,57 @@ class PrefusedWiKeysToSplitTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(RuntimeError, r"decoder\.layers\.MoeBlock_0\.wi .*feeds no rollout parameter"):
       self._split({self._WI: jnp.zeros((2, 2, 4, 8))}, plan=[unrelated])
+
+  def test_splits_unsharded_prefused_wi_when_target_is_padded(self):
+    wi_key = ("decoder", "layers_0", "MoeBlock_0", "wi")
+    entry = pytypes.SimpleNamespace(target_key=wi_key, source_keys=(self._WI,))
+    got = self._split(
+        {self._WI: jnp.zeros((2, 2, 4, 8))},
+        plan=[entry],
+        tgt_flat={wi_key: jnp.zeros((2, 4, 12))},
+    )
+    self.assertEqual(got, (self._WI,))
+
+  def test_skips_split_when_unsharded_and_unpadded_ignoring_fp8_scale(self):
+    wi_key = ("decoder", "layers_0", "MoeBlock_0", "wi")
+    scale_key = ("decoder", "layers_0", "MoeBlock_0", "wi_scale")
+    plan = [
+        pytypes.SimpleNamespace(target_key=wi_key, source_keys=(self._WI,)),
+        pytypes.SimpleNamespace(target_key=scale_key, source_keys=(self._WI,)),
+    ]
+    got = self._split(
+        {self._WI: jnp.zeros((2, 2, 4, 8))},
+        plan=plan,
+        tgt_flat={wi_key: jnp.zeros((2, 4, 8)), scale_key: jnp.zeros((2,))},
+    )
+    self.assertEqual(got, ())
+
+  def test_skips_split_when_unsharded_and_target_is_narrower(self):
+    wi_key = ("decoder", "layers_0", "MoeBlock_0", "wi")
+    entry = pytypes.SimpleNamespace(target_key=wi_key, source_keys=(self._WI,))
+    got = self._split(
+        {self._WI: jnp.zeros((2, 2, 4, 8))},
+        plan=[entry],
+        tgt_flat={wi_key: jnp.zeros((2, 4, 4))},
+    )
+    self.assertEqual(got, ())
+
+  def test_evaluates_split_per_prefused_key(self):
+    k0 = ("decoder", "layers", "layer_0", "MoeBlock_0", "wi")
+    k1 = ("decoder", "layers", "layer_1", "MoeBlock_0", "wi")
+    t0 = ("decoder", "layers_0", "MoeBlock_0", "wi")
+    t1 = ("decoder", "layers_1", "MoeBlock_0", "wi")
+    plan = [
+        pytypes.SimpleNamespace(target_key=t0, source_keys=(k0,)),
+        pytypes.SimpleNamespace(target_key=t1, source_keys=(k1,)),
+    ]
+    got = scanned_checkpoint_loader._prefused_wi_keys_to_split(  # pylint: disable=protected-access
+        (k0, k1),
+        {k0: jnp.zeros((2, 2, 4, 8)), k1: jnp.zeros((2, 2, 4, 8))},
+        {t0: jnp.zeros((2, 4, 12)), t1: jnp.zeros((2, 4, 8))},
+        lambda s, t: plan,
+    )
+    self.assertEqual(got, (k0,))
 
 
 class _TreeModule(nnx.Module):
@@ -1070,7 +1124,7 @@ def _save(directory: str, params: dict, *, flavor: str, use_ocdbt: bool = True, 
 
 
 def _rollout_target(
-    maxtext_config: dict, *, prefuse: bool, shard_wi: bool, sampler_reinit: bool = False
+    maxtext_config: dict, *, prefuse: bool, shard_wi: bool, shard_wo: bool = False, sampler_reinit: bool = False
 ) -> "_RolloutModelTarget":
   """Builds a zero-filled unscanned rollout target of the model on a 2x2 CPU mesh.
 
@@ -1078,7 +1132,8 @@ def _rollout_target(
     maxtext_config: The model's MaxText overrides.
     prefuse: The rollout's `prefuse_moe_weights`.
     shard_wi: Whether to shard each MoE `wi` 2 ways on its last axis; other
-      weights are replicated.
+      weights are replicated unless `shard_wo` is set.
+    shard_wo: Whether to shard each MoE `wo` 2 ways on its intermediate axis (axis 1).
     sampler_reinit: Whether to expose `reinitialize_cache` like `VllmSampler`.
 
   Returns:
@@ -1091,16 +1146,18 @@ def _rollout_target(
   mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"))
   replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
   wi_sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None, "tensor"))
+  wo_sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "tensor", None))
   flat = traverse_util.flatten_dict(nnx.to_pure_dict(nnx.state(abstract_model, nnx.Param)))
-  params = {
-      key: jax.device_put(
-          jnp.zeros(leaf.shape, leaf.dtype),
-          wi_sharded
-          if shard_wi and key[-1] == "wi" and len(key) >= 2 and key[-2] in ("MoeBlock_0", "routed_experts")
-          else replicated,
-      )
-      for key, leaf in flat.items()
-  }
+
+  def _target_sharding(key):
+    if len(key) >= 2 and key[-2] in ("MoeBlock_0", "routed_experts"):
+      if shard_wi and key[-1] == "wi":
+        return wi_sharded
+      if shard_wo and key[-1] == "wo":
+        return wo_sharded
+    return replicated
+
+  params = {key: jax.device_put(jnp.zeros(leaf.shape, leaf.dtype), _target_sharding(key)) for key, leaf in flat.items()}
   target_cls = _RolloutSamplerTarget if sampler_reinit else _RolloutModelTarget
   return target_cls(traverse_util.unflatten_dict(params), jnp.ones((2, 4), dtype=jnp.float32))
 
@@ -1208,7 +1265,7 @@ class LoadScannedCheckpointSubprocessTest(absltest.TestCase):
     self.assertEqual(result.returncode, 0, report)
     ran = _RAN.search(result.stdout)
     self.assertIsNotNone(ran, f"child did not report a completed run\n{report}")
-    self.assertEqual(int(ran.group(1)), 23, f"unexpected child test count\n{report}")
+    self.assertEqual(int(ran.group(1)), 27, f"unexpected child test count\n{report}")
 
 
 @unittest.skipUnless(_REAL_MODEL_CREATION, "needs the real `model_creation_utils` (TF/Orbax deps)")
@@ -1288,6 +1345,59 @@ class LoadScannedCheckpointTest(_CHILD_TEST_BASE):
     self._assert_loaded(target, expected)
     loaded_wi = traverse_util.flatten_dict(nnx.to_pure_dict(target.transformer_state))[wi_key]
     self.assertEqual(loaded_wi.sharding, wi_sharding)
+
+  @parameterized.product(ckpt_prefused=[True, False], shard_wi=[True, False])
+  def test_loads_padded_moe_checkpoint(self, ckpt_prefused, shard_wi):
+    padded_dim = 48
+    base_dim = _TINY_MOE["base_moe_mlp_dim"]
+    padded_cfg = {**_TINY_MOE, "prefuse_moe_weights": True, "padded_base_moe_mlp_dim": padded_dim}
+    params = _prefuse(self.params) if ckpt_prefused else self.params
+    step_dir = _save(self.create_tempdir().full_path, params, flavor="linen", use_ocdbt=False, use_zarr3=False)
+    target = _rollout_target(padded_cfg, prefuse=True, shard_wi=shard_wi, shard_wo=shard_wi)
+    expected = _expected_weights(
+        _TINY_MOE,
+        self.params,
+        _rollout_target(padded_cfg, prefuse=True, shard_wi=shard_wi, shard_wo=shard_wi),
+    )
+
+    restore_cfg, split_keys, was_unstacked = self._load(step_dir, target, padded_cfg)
+
+    self.assertFalse(was_unstacked)
+    self.assertEqual(restore_cfg.prefuse_moe_weights, ckpt_prefused)
+    self.assertIsNone(restore_cfg.padded_base_moe_mlp_dim)
+    # Padded rollout `wi` always requires splitting pre-fused `wi` so each half
+    # is zero-padded independently, even when `n_shards == 1` (`shard_wi=False`).
+    self.assertEqual(split_keys, [_MOE_PATH + ("wi",)] if ckpt_prefused else [])
+    self._assert_loaded(target, expected)
+
+    raw_moe = self.params["decoder"]["layers"]["MoeBlock_0"]
+    raw_wi_0 = np.asarray(raw_moe["wi_0"])
+    raw_wi_1 = np.asarray(raw_moe["wi_1"])
+    raw_wo = np.asarray(raw_moe["wo"])
+    loaded = target.transformer_state.to_pure_dict()["model"]["decoder"]
+    n_shards = 2 if shard_wi else 1
+    src_chunk = base_dim // n_shards
+    pad_chunk = (padded_dim - base_dim) // n_shards
+    tgt_chunk = padded_dim // n_shards
+    for layer_idx in range(_TINY_MOE["base_num_decoder_layers"]):
+      got_wi = np.asarray(loaded[f"layers_{layer_idx}"]["MoeBlock_0"]["wi"])
+      got_wo = np.asarray(loaded[f"layers_{layer_idx}"]["MoeBlock_0"]["wo"])
+      w0 = raw_wi_0[:, layer_idx, :, :]
+      w1 = raw_wi_1[:, layer_idx, :, :]
+      wo = raw_wo[:, layer_idx, :, :]
+      wi_parts = []
+      wo_parts = []
+      zero_wi = np.zeros(w0.shape[:-1] + (pad_chunk,), dtype=w0.dtype)
+      zero_wo = np.zeros((wo.shape[0], pad_chunk, wo.shape[2]), dtype=wo.dtype)
+      for s in range(n_shards):
+        lo, hi = s * src_chunk, (s + 1) * src_chunk
+        wi_parts.extend([w0[:, :, lo:hi], zero_wi, w1[:, :, lo:hi], zero_wi])
+        wo_parts.extend([wo[:, lo:hi, :], zero_wo])
+      want_wi = np.concatenate(wi_parts, axis=-1)
+      want_wo = np.concatenate(wo_parts, axis=1)
+      self.assertEqual(got_wi.shape[-1], 2 * n_shards * tgt_chunk)
+      np.testing.assert_array_equal(got_wi, want_wi)
+      np.testing.assert_array_equal(got_wo, want_wo)
 
   def test_storage_flags_reach_the_restore(self):
     step_dir = _save(self.create_tempdir().full_path, self.params, flavor="linen", use_ocdbt=True, use_zarr3=True)
