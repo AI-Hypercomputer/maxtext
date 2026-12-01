@@ -1256,7 +1256,7 @@ class SingleDeviceParityTest(parameterized.TestCase):
       (drhs,) = vjp_fn(rhs.astype(jnp.float32))
       return drhs.astype(preferred_element_type)
 
-    orig_ctx = m3_moe._pallas_matmul_precision_context  # pylint: disable=protected-access
+    orig_ctx = m3_kernels._pallas_matmul_precision_context  # pylint: disable=protected-access
 
     def spy_ctx(dtype, *, force_fp32=False):
       seen_ctx_fp32.append(bool(force_fp32))
@@ -1265,7 +1265,9 @@ class SingleDeviceParityTest(parameterized.TestCase):
     with (
         mock.patch.object(gmm_v2, "gmm_v2", side_effect=fake_gmm_v2),
         mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=fake_tgmm_v2),
-        mock.patch.object(m3_moe, "_pallas_matmul_precision_context", side_effect=spy_ctx),
+        mock.patch.object(m3_kernels, "_tpu_generation_at_least", return_value=True),
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=False),
+        mock.patch.object(m3_kernels, "_pallas_matmul_precision_context", side_effect=spy_ctx),
     ):
       jax.value_and_grad(
           lambda l, r: jnp.sum(
@@ -2123,6 +2125,7 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     fgmm_ok, ftgmm_ok = _make_fakes(honor_default_prec=True)
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=False),
         mock.patch.object(gmm_v2, "gmm_v2", side_effect=fgmm_ok),
         mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=ftgmm_ok),
         jax.set_mesh(mesh),
@@ -2156,6 +2159,7 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     fgmm_bad, ftgmm_bad = _make_fakes(honor_default_prec=False)
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=False),
         mock.patch.object(gmm_v2, "gmm_v2", side_effect=fgmm_bad),
         mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=ftgmm_bad),
         jax.set_mesh(mesh),
@@ -2173,6 +2177,7 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     gu_bf = jnp.stack([wi0_bf, wi1_bf], axis=2)
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=False),
         mock.patch.object(gmm_v2, "gmm_v2", side_effect=fgmm_ok),
         mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=ftgmm_ok),
         jax.set_mesh(mesh),
@@ -2360,7 +2365,10 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
         mock.patch.object(pltpu, "is_tpu_device", return_value=True),
-        mock.patch.object(pltpu, "get_tpu_info", return_value=SimpleNamespace(num_lanes=128, sparse_core=None)),
+        mock.patch.object(
+            pltpu, "get_tpu_info", return_value=SimpleNamespace(num_lanes=128, sparse_core=None, generation=6)
+        ),
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=False),
         mock.patch.object(gmm_v2, "gmm_v2", side_effect=fake_gmm_f),
         mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=fake_tgmm_f),
         mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=fake_ra2a_f),
@@ -2378,7 +2386,15 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
 
   @staticmethod
   def _fake_gmm_f(
-      *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+      *,
+      lhs,
+      rhs,
+      group_sizes,
+      rhs_scale,
+      preferred_element_type,
+      maybe_quantize_lhs,
+      tile_info=None,
+      transpose_rhs=False,
   ):
     """CPU `ragged_dot` stand-in matching `gmm_v2` signature."""
     del rhs_scale, tile_info, maybe_quantize_lhs
@@ -2397,7 +2413,7 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
       rhs_scale=None,
       precision=None,
       preferred_element_type,
-      tile_info,
+      tile_info=None,
   ):
     """CPU `ragged_dot` VJP stand-in matching `tgmm_v2` signature."""
     del rhs_scale, precision, tile_info
@@ -2801,7 +2817,11 @@ class TPUExecutionParityTest(parameterized.TestCase):
       (_, y), grads = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(l, r)
       return y, grads
 
+    # Pin `run_upstream` to `_pallas_grouped_matmul` so both branches compare the same custom-VJP
+    # path (upstream `tokamax._src.ops.gmm_v2` vs the deprecated fork) at tight bf16/f32 tolerance;
+    # public `tokamax.ragged_dot(implementation='mosaic_tpu_v2')` is covered in `tokamax_tpu_parity_test.py`.
     with (
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=False),
         mock.patch.object(gmm_v2, "gmm_v2", wraps=gmm_v2.gmm_v2) as up_gmm_spy,
         mock.patch.object(tgmm_v2, "tgmm_v2", wraps=tgmm_v2.tgmm_v2) as up_tgmm_spy,
     ):
@@ -3078,6 +3098,49 @@ class TPUExecutionParityTest(parameterized.TestCase):
         for i, (g_got, g_ref) in enumerate(zip(got_grads, ref_grads)):
           self.assertTrue(bool(jnp.all(jnp.isfinite(g_got))), msg=f"NaN TPU grad[{i}] for rbf={rbf}, dbf={dbf}")
           np.testing.assert_array_equal(np.asarray(g_got), np.asarray(g_ref))
+
+  @parameterized.named_parameters(
+      ("tokamax_uses_mosaic", "tokamax", "mosaic"),
+      ("gmm_v2_uses_mosaic_tpu_v2", "gmm_v2", "mosaic_tpu_v2"),
+  )
+  def test_tpu_public_tokamax_dispatch_contract(self, kind: str, expected_impl: str):
+    """Honors backend strictly: 'tokamax' -> 'mosaic', 'gmm_v2' -> 'mosaic_tpu_v2' on TPU gen >= 5."""
+    import tokamax  # pylint: disable=import-outside-toplevel
+
+    lhs = jax.random.normal(jax.random.key(61), (16, 32), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(jax.random.key(62), (4, 32, 24), dtype=jnp.bfloat16)
+    group_sizes = jnp.array([4, 3, 5, 4], dtype=jnp.int32)
+    ref_out, (ref_dlhs, ref_drhs) = jax.value_and_grad(
+        lambda l, r: jnp.sum(m3_moe.grouped_matmul(l, r, group_sizes, backend="ragged_dot", is_tpu=False)),
+        argnums=(0, 1),
+    )(lhs, rhs)
+
+    seen_impls: list[str] = []
+
+    def fake_ragged_dot(*, lhs, rhs, group_sizes, preferred_element_type, precision, implementation):
+      del precision
+      seen_impls.append(implementation)
+      self.assertEqual(lhs.shape[0] % 256, 0)
+      self.assertEqual(lhs.shape[1] % 128, 0)
+      self.assertEqual(rhs.shape[2] % 128, 0)
+      gs = jnp.asarray(group_sizes, dtype=jnp.int32)
+      return jax.lax.ragged_dot(lhs, rhs, gs, preferred_element_type=jnp.float32).astype(preferred_element_type)
+
+    with (
+        mock.patch.object(m3_kernels, "_tpu_generation_at_least", return_value=True),
+        mock.patch.object(m3_kernels, "_tokamax_cross_compile_enabled", return_value=True),
+        mock.patch.object(m3_kernels, "tokamax_gmm_v2_available", return_value=True),
+        mock.patch.object(tokamax, "ragged_dot", side_effect=fake_ragged_dot),
+    ):
+      got_out, (got_dlhs, got_drhs) = jax.value_and_grad(
+          lambda l, r: jnp.sum(m3_moe.grouped_matmul(l, r, group_sizes, backend=kind, is_tpu=True)),
+          argnums=(0, 1),
+      )(lhs, rhs)
+
+    self.assertEqual(seen_impls, [expected_impl])
+    np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(got_dlhs), np.asarray(ref_dlhs), rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(got_drhs), np.asarray(ref_drhs), rtol=1e-2, atol=1e-2)
 
 
 class LoadBalanceLossMaskingTest(parameterized.TestCase):
@@ -4586,7 +4649,8 @@ class UngatedExpertNormTest(parameterized.TestCase):
 
     _leaky_vjp.defvjp(_leaky_fwd, _leaky_bwd)
 
-    def _leaky_tokamax_call(lhs_pad, rhs_pad, group_sizes, out_dtype, precision):
+    def _leaky_tokamax_call(lhs_pad, rhs_pad, group_sizes, out_dtype, precision, implementation="mosaic"):
+      del implementation
       return _leaky_vjp(
           lhs_pad, rhs_pad, jnp.asarray(getattr(group_sizes, "value", group_sizes), dtype=jnp.int32), out_dtype, precision
       )
@@ -4624,7 +4688,7 @@ class UngatedExpertNormTest(parameterized.TestCase):
           r_in,
       )
 
-    with mock.patch.object(m3_moe, "_tokamax_ragged_dot_call", side_effect=_leaky_tokamax_call):
+    with mock.patch.object(m3_kernels, "_tokamax_ragged_dot_call", side_effect=_leaky_tokamax_call):
       dl, dr = jax.jit(jax.grad(lambda l_in, r_in: jnp.sum(_fixed_cond(l_in, r_in)), argnums=(0, 1)))(lhs_m, rhs_m)
       dl_def, dr_def = jax.jit(
           jax.grad(
@@ -4638,10 +4702,10 @@ class UngatedExpertNormTest(parameterized.TestCase):
       )(lhs_m, rhs_m)
       mesh_ep1 = create_mesh(ici={"fsdp": 1, "expert": 1, "tensor": 2}, devices=jax.devices()[:2])
       ex_ep1 = _sharded_ungated_executor()
-      tokamax_vjp = m3_moe._tokamax_ragged_dot  # pylint: disable=protected-access
+      tokamax_vjp = m3_kernels._tokamax_ragged_dot  # pylint: disable=protected-access
       with (
           mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
-          mock.patch.object(m3_moe, "_tokamax_ragged_dot", wraps=tokamax_vjp) as vjp_spy,
+          mock.patch.object(m3_kernels, "_tokamax_ragged_dot", wraps=tokamax_vjp) as vjp_spy,
           jax.set_mesh(mesh_ep1),
       ):
         _, g_ep1 = self._value_and_grads(ex_ep1, x_bf, w_bf, indices, up_bf, dn_bf, norm_w, target)

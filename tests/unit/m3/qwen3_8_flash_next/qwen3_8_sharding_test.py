@@ -528,7 +528,7 @@ class SequenceShardingTest(absltest.TestCase):
   def test_flash_attention_keeps_queries_on_their_sequence_shard(self):
     """The Splash kernel runs per sequence shard, with the kernel's block tables split like the queries."""
     tokens = jax.random.randint(jax.random.key(1), (2, 256), 4, 1024, dtype=jnp.int32)
-    splash = modeling_qwen3_8_flash_next.tokamax_splash_kernel
+    splash, _ = m3_kernels.splash_modules()
     with mock.patch.object(splash, "make_splash_mha", wraps=splash.make_splash_mha) as make_kernel:
       # 256-token (16-chunk) GDN backward amplifies fp32 CP reduction-order
       # noise in `gdn_0` up to ~1.12e-4 identically under `flash` and `dense`

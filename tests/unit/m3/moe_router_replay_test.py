@@ -943,7 +943,7 @@ class SentinelPaddingAndZeroGradLeakageTest(parameterized.TestCase):
     fake_backends = (SimpleNamespace(gmm_v2=fake_gmm_v2), SimpleNamespace(tgmm_v2=fake_tgmm_v2))
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
-        mock.patch.object(m3_moe, "_load_gmm_v2_backends", return_value=fake_backends),
+        mock.patch.object(m3_kernels, "_load_gmm_v2_backends", return_value=fake_backends),
         jax.set_mesh(create_mesh(devices=jax.devices()[:1])),
     ):
       out_ep1, grads_ep1 = _jit_val_grad(
