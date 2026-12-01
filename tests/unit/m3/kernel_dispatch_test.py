@@ -153,7 +153,13 @@ class TestLazyBackendImports:
         loaded_after_cpu = [m for m in forbidden if m in sys.modules]
         assert not loaded_after_cpu, f"CPU execution imported forbidden modules: {loaded_after_cpu}"
         reloaded._import_splash()  # pylint: disable=protected-access
-        assert f"{splash_pkg}.splash_attention_kernel" in sys.modules
+        assert any(
+            m in sys.modules
+            for m in (
+                reloaded._UPSTREAM_SPLASH_KERNEL_MOD,  # pylint: disable=protected-access
+                f"{splash_pkg}.splash_attention_kernel",
+            )
+        )
       finally:
         for k in tracked:
           if k in saved:
@@ -188,9 +194,12 @@ assert out.shape == (2, 16, 4, 32)
 loaded_after_cpu = [m for m in FORBIDDEN if m in sys.modules]
 assert not loaded_after_cpu, f"CPU execution imported forbidden modules: {loaded_after_cpu}"
 
-# Negative control: explicitly invoking _import_splash() loads the Splash module into sys.modules.
+# Negative control: explicitly invoking _import_splash() loads either upstream or vendored Splash.
 kernels._import_splash()
-assert f"{splash_pkg}.splash_attention_kernel" in sys.modules
+assert any(
+    m in sys.modules
+    for m in (kernels._UPSTREAM_SPLASH_KERNEL_MOD, f"{splash_pkg}.splash_attention_kernel")
+)
 """
     env = dict(os.environ)
     env["JAX_PLATFORMS"] = "cpu"

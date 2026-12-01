@@ -44,8 +44,6 @@ from jax import checkpoint_policies as cp
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 import numpy as np
-from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as tokamax_splash_kernel
-from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as tokamax_splash_mask
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
@@ -975,6 +973,8 @@ class Qwen3_8SparseAttention(nnx.Module):
       *,
       indexer_mask_mode: str = "gather",
       attention_kernel: str = "dense",
+      sa_block_q: int = 512,
+      sa_block_kv: int = 512,
       rngs: nnx.Rngs,
   ):
     self.sharding = sharding or DefaultSharding()
@@ -984,6 +984,8 @@ class Qwen3_8SparseAttention(nnx.Module):
       raise ValueError(f"Expected attention_kernel in ('dense', 'flash'), got {attention_kernel!r}.")
     self.head_dim, self.num_query_heads, self.num_kv_heads = head_dim, num_query_heads, num_kv_heads
     self.attention_kernel = attention_kernel
+    self.sa_block_q = int(sa_block_q)
+    self.sa_block_kv = int(sa_block_kv)
 
     # Projection features are head-major (`q_proj` packs each head's query and gate together), so a contiguous split
     # of the flattened feature dimension is a split over heads.
@@ -1047,21 +1049,8 @@ class Qwen3_8SparseAttention(nnx.Module):
         seg_q = jnp.pad(seg_q, ((0, 0), (0, pad_len)), constant_values=-2)
         seg_kv = jnp.pad(seg_kv, ((0, 0), (0, pad_len)), constant_values=-1)
 
+    tokamax_splash_kernel, tokamax_splash_mask = m3_kernels.splash_modules()
     mesh = jax.sharding.get_abstract_mesh()
-    sa_config = tokamax_splash_kernel.SplashConfig(
-        block_q=block_size,
-        block_kv=block_size,
-        block_kv_compute=block_size,
-        block_q_dkv=block_size,
-        block_kv_dkv=block_size,
-        block_kv_dkv_compute=block_size,
-        block_q_dq=block_size,
-        block_kv_dq=block_size,
-        fuse_reciprocal=True,
-        use_base2_exp=True,
-        residual_checkpoint_name="context",
-        interpret=(not m3_kernels.is_tpu_mesh(mesh)),
-    )
     ctx = resolve_auto_mesh_context(self.sharding, probe=q)
     use_shmap = ctx.active
     shmap_mesh = ctx.shmap_mesh
@@ -1073,6 +1062,32 @@ class Qwen3_8SparseAttention(nnx.Module):
     # `CausalMask(..., shard_count=q_shards)` requires `padded_s % (q_shards * q_shards) == 0`.
     if padded_s % (q_shards * block_size) != 0 or padded_s % (q_shards * q_shards) != 0:
       length_axes, q_shards = (), 1
+    sa_block_q = m3_kernels.largest_splash_block(padded_s // q_shards, self.sa_block_q)
+    sa_block_kv = m3_kernels.largest_splash_block(padded_s, self.sa_block_kv)
+    sa_kwargs: dict[str, Any] = {
+        "block_q": sa_block_q,
+        "block_kv": sa_block_kv,
+        "block_kv_compute": sa_block_kv,
+        "block_q_dkv": sa_block_q,
+        "block_kv_dkv": sa_block_kv,
+        "block_kv_dkv_compute": sa_block_kv,
+        "block_q_dq": sa_block_q,
+        "block_kv_dq": sa_block_kv,
+        "use_fused_bwd_kernel": True,
+        "fuse_reciprocal": True,
+        "use_base2_exp": True,
+        "residual_checkpoint_name": "context",
+        "interpret": not m3_kernels.is_tpu_mesh(mesh),
+    }
+    if dataclasses.is_dataclass(tokamax_splash_kernel.SplashConfig):
+      supported = {f.name for f in dataclasses.fields(tokamax_splash_kernel.SplashConfig)}
+      sa_kwargs = {k: v for k, v in sa_kwargs.items() if k in supported}
+    sa_config = tokamax_splash_kernel.SplashConfig(**sa_kwargs)
+    m3_kernels.log_kernel_dispatch(
+        f"qsa_splash_q{sa_block_q}_kv{sa_block_kv}_shards{q_shards}",
+        f"QSA Splash Attention(upstream={m3_kernels.splash_is_upstream()}, "
+        f"block_q={sa_block_q}, block_kv={sa_block_kv}, q_shards={q_shards}, padded_s={padded_s})",
+    )
     causal_mask = tokamax_splash_mask.CausalMask(shape=(padded_s, padded_s), shard_count=q_shards)
 
     def _run_batch(
@@ -2097,6 +2112,8 @@ class Qwen3_8DecoderLayer(nnx.Module):
           compress_ratio=int(c.index_select_block_size),
           indexer_mask_mode=str(c.qsa_indexer_mask),
           attention_kernel=str(c.qsa_attention_kernel),
+          sa_block_q=int(getattr(c, "sa_block_q", 512) or 512),
+          sa_block_kv=int(getattr(c, "sa_block_kv", 512) or 512),
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     moe_executor = m3_moe.moe_from_config(c, sharding_obj)
