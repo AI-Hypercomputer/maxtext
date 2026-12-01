@@ -343,6 +343,8 @@ class TransformerConfig(BaseModel):
   use_base2_exp: bool = True
   sa_gqa_head_stacking: bool = False
   moe_dropless_buffer_factor: float = -1.0
+  use_hc_pallas: bool = False
+  use_gdn_conv_pallas: bool = False
   qsa_pallas_bkv: int = 0
   qsa_pallas_bkv_dkv: int = 0
   qsa_indexer_approx_topk: bool = False

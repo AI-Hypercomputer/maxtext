@@ -283,6 +283,7 @@ class MoEConfig(BaseModel):
       "moe_row_scale_placement",
       "moe_tc_ragged_3d_gmm",
       "moe_tc_ragged_flatten_block_size",
+      "moe_fused_bwd_quant",
   )
 
   kernel: MoEKernel | None = Field(
@@ -346,6 +347,10 @@ class MoEConfig(BaseModel):
       ge=0,
       description="If > 0, relayout (N, D/128, 128) <-> (N, D) with a Pallas kernel of this block size.",
   )
+  fused_bwd_quant: bool = Field(
+      False,
+      description="Fuse Megablox gmm_v2 backward rhs/lhs scaling + float8_e5m2 quantization in Pallas VMEM.",
+  )
 
   @field_validator("capacity_factor", "ragged_buffer_factor", "dropless_buffer_factor", mode="before")
   @classmethod
@@ -375,6 +380,8 @@ class MoEConfig(BaseModel):
       raise ValueError("tc_ragged_3d_gmm=True requires ep_allgather_tc=True in m3 MoE.")
     if self.tc_ragged_flatten_block_size > 0 and not self.ep_allgather_tc:
       raise ValueError("tc_ragged_flatten_block_size > 0 requires ep_allgather_tc=True in m3 MoE.")
+    if self.fused_bwd_quant and not self.fp8:
+      raise ValueError("fused_bwd_quant=True requires fp8=True in m3 MoE.")
     return self
 
   @classmethod
@@ -417,4 +424,5 @@ class MoEConfig(BaseModel):
         row_scale_placement=str(getattr(config, "moe_row_scale_placement", "tc") or "tc"),
         tc_ragged_3d_gmm=bool(getattr(config, "moe_tc_ragged_3d_gmm", False)),
         tc_ragged_flatten_block_size=max(0, int(getattr(config, "moe_tc_ragged_flatten_block_size", 0) or 0)),
+        fused_bwd_quant=bool(getattr(config, "moe_fused_bwd_quant", False)),
     )
