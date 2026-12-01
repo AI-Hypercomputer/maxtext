@@ -220,7 +220,7 @@ than silently ignored: `megablox=true` (without `use_tokamax_gmm=true` on `MoEEx
 `moe_wo_fsdp_on_mlp`, `num_moe_token_chunks`, `moe_use_fused_gmm3d`, `expert_replicas_per_device`,
 `moe_dispatch_no_expert_sharding`, `moe_use_megatron_seq_aux_loss`, `moe_exclude_padding_from_routing`,
 `float32_weight_sum=false`, `float32_gate_logits`, `moe_quantize_*`, `moe_pin_sparse_core_*`,
-`use_custom_sort_vjp=false`, `merge_gating_gmm`, `ragged_sort_use_single_sparsecore`, `moe_tc_*`, `wi_tile_*`/`wo_tile_*`),
+`use_custom_sort_vjp=false`, `merge_gating_gmm`, `ragged_sort_use_single_sparsecore`, `moe_tc_*` (except `moe_tc_ragged_3d_gmm` and `moe_tc_ragged_flatten_block_size` with `moe_ep_allgather_tc=true`), `wi_tile_*`/`wo_tile_*`),
 `capacity_factor=0.0`, and `ragged_buffer_factor=0.0`.
 
 Router gating probabilities/softmax, `MoEExecutor` combine weights, and load-balancing losses run in

@@ -1871,7 +1871,7 @@ class MoEGeneral(BaseModel):
           " before the wo matmul instead of into the (buffer, emb) expert output before the unsort."
       ),
   )
-  moe_tc_ragged_flatten_block_size: int = Field(
+  moe_tc_ragged_flatten_block_size: NonNegativeInt = Field(
       0,
       description=(
           "If > 0, relayout (N, D/128, 128) <-> (N, D) around the TC ragged kernels with a Pallas kernel over"
@@ -1909,6 +1909,28 @@ class MoEGeneral(BaseModel):
   moe_bwd_wgrad_overlap: bool = Field(
       False,
       description="Fence m3 MoE dx with expert wgrads in backward to overlap FSDP weight-gradient reduce-scatter.",
+  )
+  moe_ep_allgather_tc: bool = Field(
+      False,
+      description=(
+          "Use EP token all_gather + TensorCore ring_ragged_sort_tc + psum_scatter combine in m3 MoE. "
+          "Kept separate from legacy `moe_tc_ragged_sort`, whose validator requires `use_ring_of_experts=True`, "
+          "`use_ragged_sort=True`, and `ragged_buffer_factor > 0` (whereas m3 supports dropless execution and "
+          "rejects `use_ring_of_experts`). Pair with existing `moe_tc_ragged_3d_gmm` and "
+          "`moe_tc_ragged_flatten_block_size` for 3D layout / Pallas flatten."
+      ),
+  )
+  moe_fp8: bool = Field(
+      False,
+      description="Enable per-token dynamic FP8 QArray dispatch and per-(expert, out_channel) STE weights in m3 MoE.",
+  )
+  moe_ep_combine_mode: Literal["auto", "tensorcore"] = Field(
+      "auto",
+      description="m3 MoE EP combine/backward-gather placement: 'auto' (SparseCore) or 'tensorcore'.",
+  )
+  moe_row_scale_placement: Literal["tc", "auto", "sc"] = Field(
+      "tc",
+      description="m3 MoE 1D row-weight/scale placement: 'tc', 'auto', or 'sc' (explicit SparseCore).",
   )
   moe_use_direct_token_gather: bool = Field(
       False,

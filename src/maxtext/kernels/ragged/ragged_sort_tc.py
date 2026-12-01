@@ -286,6 +286,7 @@ def ring_ragged_sort_tc(
     tag_routing_fn=None,
     keep_3d=False,
     window_routing=False,
+    max_key=None,
 ):
   """TC version of `ring_ragged_sort` for the truncated-buffer case.
 
@@ -306,7 +307,8 @@ def ring_ragged_sort_tc(
   topk_indices_flat = topk_indices_local.flatten().astype(jnp.int32)
   n = topk_indices_flat.shape[0]
   if window_routing:
-    _, topk_argsort_indices = tc.packed_stable_sort(topk_indices_flat, num_experts - 1)
+    sort_max_key = num_experts - 1 if max_key is None else int(max_key)
+    _, topk_argsort_indices = tc.packed_stable_sort(topk_indices_flat, sort_max_key)
   else:
     topk_argsort_indices = jnp.argsort(topk_indices_flat, stable=True).astype(jnp.int32)
   group_sizes_local = jax.nn.one_hot(topk_indices_flat, num_experts, dtype=jnp.int32).sum(axis=0)
