@@ -113,6 +113,7 @@ class GrainSftTest(unittest.TestCase):
           tokenize=True,
           grain_worker_count=0,
           grain_per_worker_buffer_size=1,
+          elastic=True,
       )
 
   def test_hf_and_grain_batch_exact_match(self):

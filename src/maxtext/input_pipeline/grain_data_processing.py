@@ -506,6 +506,7 @@ def _mmap_pretrain_pipeline(
     text_column,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    local_batch_size: int | None = None,
 ):
   """Pretrain pipeline for Megatron-compatible mmap / mmap_npy pre-tokenized formats."""
   # Match Megatron's EOD, position, and loss semantics.
@@ -539,7 +540,9 @@ def _mmap_pretrain_pipeline(
         )
     )
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = (
+      local_batch_size if local_batch_size is not None else data_processing_utils.get_local_batch_size(config)
+  )
 
   mp_options = _make_mmap_multiprocessing_options(dataset, config, grain_worker_count, grain_per_worker_buffer_size)
 
@@ -576,14 +579,26 @@ def pretrain_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    local_batch_size: int | None = None,
 ):
-  """Use grain pipeline to pre-process the dataset and return iterators for pretrain"""
+  """Use grain pipeline to pre-process the dataset and return iterators for pretrain
+
+  When `elastic` is True, leaves the output unbatched and without multiprocessing for grain's `ElasticIterator`.
+  """
   if config.grain_file_type in ("mmap", "mmap_npy"):
     assert len(data_columns) == 1, (
         f"grain_file_type={config.grain_file_type!r} requires exactly one pre-tokenized "
         f"text column, got {data_columns}"
     )
-    return _mmap_pretrain_pipeline(dataset, config, data_columns[0], grain_worker_count, grain_per_worker_buffer_size)
+    return _mmap_pretrain_pipeline(
+        dataset,
+        config,
+        data_columns[0],
+        grain_worker_count,
+        grain_per_worker_buffer_size,
+        local_batch_size=local_batch_size,
+    )
 
   is_offline = getattr(config, "is_offline_distillation", False)
 
@@ -612,13 +627,15 @@ def pretrain_preprocessing_pipeline(
   if is_offline:
     pipeline_columns.extend(["top_k_logits", "top_k_indices"])
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = (
+      local_batch_size if local_batch_size is not None else data_processing_utils.get_local_batch_size(config)
+  )
   dataset = data_processing_utils.format_and_batch(
-      dataset, config, batch_size, pad_id, tuple(pipeline_columns), tokenizer_model
+      dataset, config, batch_size, pad_id, tuple(pipeline_columns), tokenizer_model, elastic=elastic
   )
 
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -630,6 +647,8 @@ def dpo_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    local_batch_size: int | None = None,
 ):
   """Use grain to pre-process the dataset and return iterators for dpo fine-tuning"""
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, data_columns, tokenize)
@@ -648,8 +667,10 @@ def dpo_preprocessing_pipeline(
       )
   )
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
-  if config.grain_use_elastic_iterator:
+  batch_size = (
+      local_batch_size if local_batch_size is not None else data_processing_utils.get_local_batch_size(config)
+  )
+  if elastic:
     # ElasticIterator batches internally, so return the pre-batch dataset.
     pass
   else:
@@ -657,7 +678,7 @@ def dpo_preprocessing_pipeline(
     dataset = dataset.batch(batch_size, batch_fn=batch_fn)
 
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -710,6 +731,8 @@ def sft_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    local_batch_size: int | None = None,
 ):
   """Use grain pipeline to pre-process the dataset and return iterators for sft fine-tuning"""
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, data_columns, tokenize)
@@ -757,12 +780,14 @@ def sft_preprocessing_pipeline(
   )
   data_columns = ("inputs", "targets")
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = (
+      local_batch_size if local_batch_size is not None else data_processing_utils.get_local_batch_size(config)
+  )
   dataset = data_processing_utils.format_and_batch(
-      dataset, config, batch_size, pad_id, data_columns, base_tokenizer_model
+      dataset, config, batch_size, pad_id, data_columns, base_tokenizer_model, elastic=elastic
   )
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -775,9 +800,11 @@ def vision_sft_preprocessing_pipeline(
     tokenize: bool = True,
     grain_worker_count: int = 0,
     grain_per_worker_buffer_size: int = 1,
+    elastic: bool = False,
+    local_batch_size: int | None = None,
 ):
   """Use grain pipeline to pre-process dataset and return iterators for multimodal SFT fine-tuning."""
-  if config.grain_use_elastic_iterator:
+  if elastic:
     raise ValueError(
         "ElasticIterator is not supported yet for multimodal SFT because post-batch "
         "transformations (like folding images) cannot be easily applied to the iterator."
@@ -877,7 +904,9 @@ def vision_sft_preprocessing_pipeline(
 
   dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = (
+      local_batch_size if local_batch_size is not None else data_processing_utils.get_local_batch_size(config)
+  )
   if config.use_tunix_gradient_accumulation:
     batch_size = batch_size // config.gradient_accumulation_steps
 
@@ -900,7 +929,7 @@ def vision_sft_preprocessing_pipeline(
 
   dataset = dataset.map(input_pipeline_utils.ShiftData(ignored_ids=[pad_id], axis=1))
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -1070,6 +1099,7 @@ def make_grain_train_iterator(
       "tokenize": config.tokenize_train_data,
       "grain_worker_count": config.grain_worker_count,
       "grain_per_worker_buffer_size": config.grain_per_worker_buffer_size,
+      "elastic": config.grain_use_elastic_iterator,
   }
   if config.use_sft and config.use_multimodal:
     preprocessing_fn_kwargs["image_column"] = config.train_image_column
@@ -1161,6 +1191,18 @@ def make_grain_train_iterator(
   )
 
 
+def _call_with_eval_batch_size(preprocessing_fn, config, **kwargs):
+  """Runs `preprocessing_fn` with the eval local batch size computed in the calling process.
+
+  Computing `local_batch_size` inside the callable rather than on the controller ensures colocated workers
+  divide `global_batch_size_to_load_eval` by the worker `jax.process_count()` instead of the controller's 1.
+  """
+  return preprocessing_fn(
+      local_batch_size=data_processing_utils.get_local_batch_size(config, is_eval=True),
+      **kwargs,
+  )
+
+
 def make_grain_eval_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
@@ -1231,13 +1273,16 @@ def make_grain_eval_iterator(
       "tokenize": config.tokenize_eval_data,
       "grain_worker_count": config.grain_worker_count_eval,
       "grain_per_worker_buffer_size": config.grain_per_worker_buffer_size_eval,
+      # The eval pipeline is not wrapped in an ElasticIterator, so it batches and prefetches itself.
+      "elastic": False,
   }
   if config.use_sft and config.use_multimodal:
     eval_preprocessing_fn_kwargs["image_column"] = config.eval_image_column
 
   preprocessing_fn = functools.partial(
-      pipeline_fn,
-      **eval_preprocessing_fn_kwargs,
+      _call_with_eval_batch_size,
+      functools.partial(pipeline_fn, **eval_preprocessing_fn_kwargs),
+      config,
   )
 
   if not config.colocated_python_data_input:

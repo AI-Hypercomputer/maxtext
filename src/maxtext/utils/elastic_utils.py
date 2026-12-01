@@ -214,9 +214,10 @@ def is_pause_resume(config) -> bool:
   return config.elastic_min_slice_count == elastic_manager.total_slice_count
 
 
-def get_local_batch_size(config) -> int:
+def get_local_batch_size(config, *, is_eval: bool = False) -> int:
   """Returns the local batch size based on the config."""
-  return config.per_device_batch_size * get_devices_per_host(config)
+  per_device_batch_size = config.eval_per_device_batch_size if is_eval else config.per_device_batch_size
+  return int(per_device_batch_size * get_devices_per_host(config))
 
 
 class HbmBudgetExceededError(Exception):

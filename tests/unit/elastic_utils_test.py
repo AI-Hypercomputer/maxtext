@@ -309,7 +309,8 @@ class ElasticUtilsTest(parameterized.TestCase):
   def test_get_local_batch_size_elastic(self):
     config = FakeConfig()
     config.elastic_enabled = True
-    config.per_device_batch_size = 4
+    config.per_device_batch_size = 4.0
+    config.eval_per_device_batch_size = 2.0
 
     device0 = FakeDevice(slice_index=0, process_index=0)
     self.fake_jax.devices.return_value = [device0]
@@ -317,7 +318,12 @@ class ElasticUtilsTest(parameterized.TestCase):
     self.fake_manager.active_slice_indices = {0}
 
     batch_size = elastic_utils.get_local_batch_size(config)
+    self.assertIsInstance(batch_size, int)
     self.assertEqual(batch_size, 4)
+
+    eval_batch_size = elastic_utils.get_local_batch_size(config, is_eval=True)
+    self.assertIsInstance(eval_batch_size, int)
+    self.assertEqual(eval_batch_size, 2)
 
   def test_get_local_batch_size_non_elastic(self):
     config = FakeConfig()

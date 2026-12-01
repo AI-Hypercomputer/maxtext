@@ -600,7 +600,7 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
 
   def test_controller_does_not_access_files_or_mixture_json(self):
     base_cfg = {
-        "global_batch_size_to_load": 4,
+        "global_batch_size_to_load": 8,
         "global_batch_size_to_load_eval": 4,
         "max_target_length": 16,
         "grain_file_type": "arrayrecord",
@@ -633,8 +633,9 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
         "checkpoint_dir": "",
     }
     mesh = SimpleNamespace(size=4)
+    pipeline_fn = mock.Mock(return_value=object())
     with (
-        mock.patch.object(grain_data_processing, "_get_pipeline_fn", return_value=lambda **_kw: object()),
+        mock.patch.object(grain_data_processing, "_get_pipeline_fn", return_value=pipeline_fn),
         mock.patch.object(grain_data_processing, "find_data_files", side_effect=AssertionError("Controller globbed")),
         mock.patch.object(
             grain_data_processing.grain, "ArrayRecordDataSource", side_effect=AssertionError("Controller opened shard")
@@ -661,6 +662,10 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
     self.assertTrue(eval_call.kwargs["count_shards"])
     self.assertNotIsInstance(parquet_call.args[0], grain_data_processing._ColocatedArrayRecordDatasetLoader)
     self.assertFalse(parquet_call.kwargs["count_shards"])
+    with mock.patch.object(jax, "process_count", return_value=4):
+      eval_call.args[1](dataset=object())
+    self.assertEqual(pipeline_fn.call_args.kwargs["local_batch_size"], 1)
+    self.assertFalse(pipeline_fn.call_args.kwargs["elastic"])
 
   def test_get_datasets_uses_file_instructions_without_listing_files(self):
     with (
@@ -819,6 +824,29 @@ class GrainArrayRecordProcessingTest(
   @pytest.mark.external_serving  # Skipped in decoupled mode due to rocBLAS scratch buffer TF issues on GPU
   def test_batch_determinism(self):
     super().test_batch_determinism()
+
+  def test_eval_iterator_is_batched_with_elastic_train_iterator(self):
+    """Eval iterator batches with int eval batch size when elastic train iterator and float train pdbs are active."""
+    live_devices = list(self.mesh.devices.flat)
+    config = self._make_config(
+        enable_single_controller=True,
+        elastic_enabled=True,
+        elastic_global_batch_size_mode="constant_padded",
+        per_device_batch_size=2.0,
+        eval_per_device_batch_size=1.0,
+        grain_use_elastic_iterator=True,
+        packing=False,
+        eval_interval=1,
+        eval_steps=1,
+        grain_eval_files=self.config.grain_train_files,
+        grain_worker_count_eval=0,
+    )
+    with mock.patch.object(elastic_utils, "live_devices", return_value=live_devices):
+      eval_iter = grain_data_processing.make_grain_eval_iterator(config, self.mesh, self.process_indices)
+    self.addCleanup(eval_iter.close)
+    batch = next(eval_iter)
+    expected_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
+    self.assertEqual({k: v.shape for k, v in batch.items()}, {k: expected_shape for k in batch})
 
 
 class GrainArrayRecordMultiprocessingTest(_GrainArrayRecordSetup, GrainBaseProcessingTest, unittest.TestCase):
