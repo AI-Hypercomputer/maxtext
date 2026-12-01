@@ -1906,6 +1906,10 @@ class MoEGeneral(BaseModel):
           "bit-packed sorts, and gather buffer row weights with unique_indices=True (no backward scatter-sort)."
       ),
   )
+  moe_bwd_wgrad_overlap: bool = Field(
+      False,
+      description="Fence m3 MoE dx with expert wgrads in backward to overlap FSDP weight-gradient reduce-scatter.",
+  )
   moe_use_direct_token_gather: bool = Field(
       False,
       description="Whether to gather tokens directly in expert order instead of materializing Top-K copies.",
