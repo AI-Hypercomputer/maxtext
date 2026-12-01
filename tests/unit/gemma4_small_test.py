@@ -29,10 +29,15 @@ from maxtext.common.common_types import AttentionType
 from maxtext.configs import pyconfig
 from maxtext.layers import embeddings
 from maxtext.layers import nnx_decoders
+from maxtext.models import gemma4
 from maxtext.models import gemma4_small
+from maxtext.models import gemma4_vision
+from maxtext.optimizers import optimizers
+from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 
+_BASE_CONFIG_PATH = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
 L = AttentionType.LOCAL_SLIDING
 G = AttentionType.GLOBAL
 
@@ -252,6 +257,248 @@ class Gemma4SmallDecoderRematTest(unittest.TestCase):
         nnx.state(grad_no_remat),
         nnx.state(grad_remat),
     )
+
+  def test_image_rows_look_up_the_pad_token_in_the_per_layer_embedding(self):
+    cfg = self._build_jax_config()
+    mesh = Mesh(np.array(jax.devices()), axis_names=("x",))
+    rngs = nnx.Rngs(0)
+    decoder = nnx_decoders.NNXDecoder(config=cfg, mesh=mesh, rngs=rngs)
+    embed = embeddings.Embed(
+        num_embeddings=cfg.vocab_size, num_features=cfg.emb_dim, dtype=cfg.dtype, config=cfg, mesh=mesh, rngs=rngs
+    )
+    tokens = jnp.array([[5, 7, 7, 9]])
+    image_rows = jnp.array([[False, True, True, False]])
+
+    with mock.patch.object(decoder, "per_layer_embedder", wraps=decoder.per_layer_embedder) as per_layer_embedder:
+      decoder(
+          embed,
+          tokens,
+          decoder_positions=jnp.arange(4)[None, :],
+          deterministic=True,
+          model_mode=common_types.MODEL_MODE_TRAIN,
+          multimodal_input=common_types.MultimodalInput(bidirectional_mask=image_rows),
+      )
+
+    pad = cfg.ple_pad_token_id
+    np.testing.assert_array_equal(per_layer_embedder.call_args.args[0], [[5, pad, pad, 9]])
+
+
+class Gemma4LayerScalarTest(unittest.TestCase):
+  """`layer_scalar` is a fixed buffer in the HF checkpoints, so the optimizer must not train it."""
+
+  def _untrainable_paths(self, model_name, layer_cls):
+    config = pyconfig.initialize(
+        ["", os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")], model_name=model_name, scan_layers=False
+    )
+    mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("data",))
+    layer = nnx.eval_shape(lambda: layer_cls(config, mesh, common_types.MODEL_MODE_TRAIN, rngs=nnx.Rngs(0)))
+    return optimizers.untrainable_paths(layer)
+
+  def test_layer_scalar_is_untrainable(self):
+    self.assertIn("layer_scalar", self._untrainable_paths("gemma4-e2b", gemma4_small.Gemma4SmallDecoderLayer))
+    self.assertIn("layer_scalar", self._untrainable_paths("gemma4-26b", gemma4.Gemma4DecoderLayer))
+
+
+# The tests below call private helpers of gemma4_vision.
+# pylint: disable=protected-access
+
+
+def _finite_cb(in_lo=-2.5, in_hi=2.5, out_lo=-4.0, out_hi=4.0):
+  cb = gemma4_vision._ClipBounds()
+  cb.input_min.value = jnp.asarray(in_lo, jnp.float32)
+  cb.input_max.value = jnp.asarray(in_hi, jnp.float32)
+  cb.output_min.value = jnp.asarray(out_lo, jnp.float32)
+  cb.output_max.value = jnp.asarray(out_hi, jnp.float32)
+  return cb
+
+
+class ClipMathTest(unittest.TestCase):
+
+  def test_clip_bounds_are_untrainable_params(self):
+    cb = gemma4_vision._ClipBounds()
+    self.assertEqual(optimizers.untrainable_paths(cb), {"input_min", "input_max", "output_min", "output_max"})
+
+  def test_clip_in_matches_jnp_clip(self):
+    cb = _finite_cb()
+    x = (jax.random.normal(jax.random.PRNGKey(0), (5, 17)) * 6.0).astype(jnp.float32)
+    self.assertTrue(bool(jnp.array_equal(gemma4_vision._clip_in(x, cb), jnp.clip(x, -2.5, 2.5))))
+
+  def test_clip_out_matches_jnp_clip(self):
+    cb = _finite_cb()
+    x = (jax.random.normal(jax.random.PRNGKey(1), (5, 17)) * 6.0).astype(jnp.float32)
+    self.assertTrue(bool(jnp.array_equal(gemma4_vision._clip_out(x, cb), jnp.clip(x, -4.0, 4.0))))
+
+  def test_none_is_exact_noop(self):
+    x = jax.random.normal(jax.random.PRNGKey(2), (3, 8)).astype(jnp.float32)
+    self.assertTrue(bool(jnp.array_equal(gemma4_vision._clip_in(x, None), x)))
+    self.assertTrue(bool(jnp.array_equal(gemma4_vision._clip_out(x, None), x)))
+
+  def test_dtype_preserved(self):
+    cb = _finite_cb()
+    x = jax.random.normal(jax.random.PRNGKey(3), (4, 4)).astype(jnp.bfloat16)
+    self.assertEqual(gemma4_vision._clip_in(x, cb).dtype, jnp.bfloat16)
+
+  def test_bounds_are_stop_gradient(self):
+    # The bounds are UntrainableParam, so the gradient wrt a bound is zero even when the clamp is active.
+    def loss(bound_val):
+      cb = gemma4_vision._ClipBounds()
+      cb.input_min, cb.input_max = gemma4_vision._mk_clip_bound(-100.0), gemma4_vision._mk_clip_bound(bound_val)
+      x = jnp.ones((4,), jnp.float32) * 10.0  # above the bound, so the clamp is active
+      return jnp.sum(gemma4_vision._clip_in(x, cb))
+
+    g = jax.grad(loss)(jnp.asarray(2.5, jnp.float32))
+    self.assertEqual(float(g), 0.0)
+
+
+class VisionStdTest(unittest.TestCase):
+
+  def test_std_bias_and_std_scale_are_untrainable(self):
+    config = _init_gate_config([])
+    mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("data",))
+    encoder = nnx.eval_shape(lambda: gemma4_vision.Gemma4VisionEncoderLayer(config, mesh, rngs=nnx.Rngs(0)))
+    self.assertLessEqual({"std_bias", "std_scale"}, optimizers.untrainable_paths(encoder))
+
+
+def _init_gate_config(overrides):
+  """A gemma4-e2b multimodal config with the given overrides."""
+  argv = [
+      "test",
+      _BASE_CONFIG_PATH,
+      "model_name=gemma4-e2b",
+      "use_multimodal=true",
+      "override_model_config=true",
+      "tokenizer_path=/tmp/unused",
+      "per_device_batch_size=1",
+      "scan_layers=false",
+      "enable_checkpointing=false",
+      "run_name=gate_test",
+      "steps=1",
+      "skip_jax_distributed_system=true",
+  ] + overrides
+  return pyconfig.initialize(argv)
+
+
+class Gemma4MmContractGateTest(unittest.TestCase):
+
+  def test_valid_e2b_mm_config_builds(self):
+    cfg = _init_gate_config([])
+    self.assertEqual(cfg.model_name, "gemma4-e2b")
+    self.assertTrue(cfg.use_multimodal)
+    self.assertTrue(cfg.use_clipped_linears_for_vit)
+    self.assertEqual(str(cfg.ple_pad_mode), "identity")
+
+  def test_unknown_ple_pad_mode_hard_fails(self):
+    with self.assertRaises(Exception):
+      _init_gate_config(["ple_pad_mode=bogus"])
+
+  def test_both_ple_pad_mode_is_valid_ablation_enum(self):
+    cfg = _init_gate_config(["ple_pad_mode=both"])
+    self.assertEqual(str(cfg.ple_pad_mode), "both")
+
+  def test_bidirectional_image_attn_hard_fails(self):
+    with self.assertRaises(Exception):
+      _init_gate_config(["use_bidirectional_image_attn=true"])
+
+  def test_fused_qkv_hard_fails(self):
+    with self.assertRaises(Exception):
+      _init_gate_config(["fused_qkv=true"])
+
+  def test_fused_mlp_hard_fails(self):
+    with self.assertRaises(Exception):
+      _init_gate_config(["fused_mlp=true"])
+
+  def test_clipped_linears_off_under_mm_hard_fails(self):
+    with self.assertRaises(Exception):
+      _init_gate_config(["use_clipped_linears_for_vit=false"])
+
+  def test_packing_hard_fails(self):
+    # Only multimodal SFT loads images; packing there is rejected, as for every multimodal model.
+    with self.assertRaisesRegex(Exception, "packing"):
+      _init_gate_config(["use_sft=true", "sft_train_on_completion_only=true", "packing=true"])
+
+  def test_text_only_keeps_packing(self):
+    for model in ("gemma4-e2b", "gemma4-e4b"):
+      for packing in ({}, {"packing": True}):
+        config = pyconfig.initialize(["", _BASE_CONFIG_PATH], model_name=model, scan_layers=False, **packing)
+        self.assertTrue(config.packing, msg=f"{model} {packing}")
+
+
+def _tiny_vision_encoder():
+  """A one-block E2B vision tower with unset clip bounds, and its config."""
+  config = _init_gate_config(
+      [
+          "hidden_size_for_vit=8",
+          "intermediate_size_for_vit=16",
+          "num_hidden_layers_for_vit=1",
+          "num_attention_heads_for_vit=2",
+          "patch_size_for_vit=2",
+          "vision_output_length=4",
+          "num_position_embeddings_for_vit=8",
+      ]
+  )
+  mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("data",))
+  return config, gemma4_vision.Gemma4VisionEncoderLayer(config, mesh, rngs=nnx.Rngs(0))
+
+
+def _set_clip_bounds(module, limit):
+  for _, node in nnx.iter_graph(module):
+    if isinstance(node, gemma4_vision._ClipBounds):
+      node.input_min.value, node.input_max.value = jnp.float32(-limit), jnp.float32(limit)
+      node.output_min.value, node.output_max.value = jnp.float32(-limit), jnp.float32(limit)
+
+
+class Gemma4VisionPaddedPatchTest(unittest.TestCase):
+  """The padded-patch path of the vision tower."""
+
+  def test_nan_in_a_padded_patch_keeps_gradients_finite(self):
+    config, encoder = _tiny_vision_encoder()
+    _set_clip_bounds(encoder, 1e4)
+
+    # Three real patches and one padded patch that holds NaN.
+    patch_dim = config.patch_size_for_vit**2 * config.num_channels_for_vit
+    patches = jnp.full((1, 4, patch_dim), 0.5).at[0, 3].set(jnp.nan)
+    positions = jnp.array([[[0, 0], [1, 0], [0, 1], [-1, -1]]])
+
+    def loss_fn(model):
+      image_embeddings, _ = model(patches, deterministic=True, image_position_ids=positions)
+      return image_embeddings.sum()
+
+    loss, grads = nnx.value_and_grad(loss_fn)(encoder)
+    self.assertTrue(jnp.isfinite(loss))
+    for path, grad in nnx.to_flat_state(grads):
+      self.assertTrue(jnp.isfinite(grad.get_value()).all(), f"non-finite gradient at {path}")
+
+
+class ClipBoundsValidationTest(unittest.TestCase):
+
+  def test_loaded_bounds_pass(self):
+    _finite_cb().validate_loaded_weights()
+
+  def test_unset_bound_fails(self):
+    with self.assertRaisesRegex(ValueError, "not finite"):
+      gemma4_vision._ClipBounds().validate_loaded_weights()
+
+  def test_infinite_bound_fails(self):
+    cb = _finite_cb()
+    cb.input_max.value = jnp.asarray(np.inf, jnp.float32)
+    with self.assertRaisesRegex(ValueError, "input_max"):
+      cb.validate_loaded_weights()
+
+  def test_empty_range_fails(self):
+    with self.assertRaisesRegex(ValueError, "empty"):
+      _finite_cb(in_lo=3.0, in_hi=-3.0).validate_loaded_weights()
+
+  def test_hook_checks_every_bound_of_the_tower(self):
+    _, encoder = _tiny_vision_encoder()
+    with self.assertRaisesRegex(ValueError, "layer_0/.*_clip: clip bounds .* are not finite"):
+      model_creation_utils.validate_loaded_weights(encoder)
+
+    _set_clip_bounds(encoder, 1e4)
+    model_creation_utils.validate_loaded_weights(encoder)
+
+    encoder.layer_0.mlp.down_clip.output_max.value = jnp.float32(jnp.nan)
+    with self.assertRaisesRegex(ValueError, "layer_0/mlp/down_clip: clip bounds .'output_max'. are not finite"):
+      model_creation_utils.validate_loaded_weights(encoder)
 
 
 if __name__ == "__main__":

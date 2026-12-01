@@ -94,7 +94,7 @@ class Qwen3VLMultimodalHandler:
       )
 
       with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
-        image_embeddings, _ = model.vision_encoder(input_images=input_images, deterministic=True)
+        image_embeddings, _, _ = model.vision_encoder(input_images=input_images, deterministic=True)
       embeddings.append(image_embeddings.squeeze(0))
       current_idx += image_size
 
