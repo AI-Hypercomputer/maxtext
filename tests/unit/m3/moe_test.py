@@ -3229,6 +3229,7 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         gdn_conv_kernel_dim=2,
         gdn_output_gate_activation="silu",
         gdn_chunk_inverse="block_doubling",
+        gdn_kernel_backend="auto",
         use_qk_norm_in_gdn=True,
         num_query_heads=4,
         num_kv_heads=2,

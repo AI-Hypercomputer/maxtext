@@ -1272,6 +1272,297 @@ def test_linear_cross_entropy_fsdp_shard_map_grad_parity_and_guards():
     )
 
 
+def test_gated_delta_net_cpu_fallback_and_mocked_tpu_cp_contract():
+  """`gated_delta_net` delegates to `tokamax_gdn.tokamax_chunk_gated_delta_rule` with pre-sigmoid `beta_logits`."""
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  q = jax.random.normal(jax.random.key(0), (4, 128, 2, 128), dtype=jnp.float32)
+  k = jax.random.normal(jax.random.key(1), (4, 128, 2, 128), dtype=jnp.float32)
+  v = jax.random.normal(jax.random.key(2), (4, 128, 4, 128), dtype=jnp.float32)
+  g = -jax.nn.softplus(jax.random.normal(jax.random.key(3), (4, 128, 4), dtype=jnp.float32))
+  b_logits = jax.random.normal(jax.random.key(4), (4, 128, 4), dtype=jnp.float32)
+
+  assert kernels.gated_delta_net(q, k, v, g, b_logits, backend="auto") is None
+  assert kernels.gated_delta_net(q, k, v, g, b_logits, backend="jax") is None
+  with pytest.raises(ValueError, match="TPU gen >= 6"):
+    kernels.gated_delta_net(q, k, v, g, b_logits, backend="tokamax")
+
+  if jax.device_count() < 4:
+    pytest.skip("Requires >= 4 devices for 2x2 FSDP+CP mesh test.")
+  mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=jax.devices()[:4])
+
+  # Older Tokamax without `gated_delta_net` returns False/None under auto and raises ImportError under tokamax.
+  legacy_tk = types.SimpleNamespace(ops=types.SimpleNamespace())
+  with mock.patch.object(kernels, "_import_tokamax", return_value=legacy_tk):
+    assert kernels.tokamax_gdn_available() is False
+    assert (
+        kernels.gated_delta_net(q, k, v, g, b_logits, chunk_size=64, backend="auto", _implementation="xla", mesh=mesh)
+        is None
+    )
+    with pytest.raises(ImportError, match="gated_delta_net"):
+      kernels.gated_delta_net(q, k, v, g, b_logits, chunk_size=64, backend="tokamax", _implementation="xla", mesh=mesh)
+
+  # Older Tokamax whose `gated_delta_net` lacks `residual_checkpoint_name` also falls back cleanly.
+  def _old_native_gdn(
+      query=None,
+      key=None,
+      value=None,
+      gate=None,
+      beta=None,
+      *,
+      initial_state=None,
+      output_final_state=False,
+      use_qk_l2norm=True,
+      use_gate_in_kernel=False,
+      use_beta_sigmoid_in_kernel=True,
+      chunk_size=None,
+      segment_ids=None,
+      context_parallel_metadata=None,
+      implementation=None,
+  ):
+    del query, key, gate, beta, initial_state, output_final_state, use_qk_l2norm
+    del use_gate_in_kernel, use_beta_sigmoid_in_kernel, chunk_size, segment_ids
+    del context_parallel_metadata, implementation
+    return value, None
+
+  old_sig_tk = types.SimpleNamespace(ops=types.SimpleNamespace(gated_delta_net=_old_native_gdn))
+  with mock.patch.object(kernels, "_import_tokamax", return_value=old_sig_tk):
+    assert kernels.tokamax_gdn_available() is False
+    assert (
+        kernels.gated_delta_net(q, k, v, g, b_logits, chunk_size=64, backend="auto", _implementation="xla", mesh=mesh)
+        is None
+    )
+    with pytest.raises(ImportError, match="gated_delta_net"):
+      kernels.gated_delta_net(q, k, v, g, b_logits, chunk_size=64, backend="tokamax", _implementation="xla", mesh=mesh)
+
+  # Older ContextParallelMetadata without `cp_residual_checkpoint_name` is rejected for sequence-CP.
+  class _OldCpMeta:
+
+    def __init__(self, mesh, axis_name="context"):
+      self.mesh = mesh
+      self.axis_name = axis_name
+
+  with mock.patch.object(tokamax_gdn, "_tokamax_cp_metadata_cls", return_value=_OldCpMeta):
+    assert kernels._tokamax_gdn_cp_supported() is False  # pylint: disable=protected-access
+
+  # Route end-to-end through `tokamax_gdn.tokamax_chunk_gated_delta_rule` for non-CP GQA and multi-batch CP.
+  native_calls: list[dict[str, object]] = []
+
+  class _FakeCpMeta:
+
+    def __init__(self, mesh, axis_name="context", cp_residual_checkpoint_name=None):
+      self.mesh = mesh
+      self.axis_name = axis_name
+      self.cp_residual_checkpoint_name = cp_residual_checkpoint_name
+
+  def _fake_native_gdn(
+      query=None,
+      key=None,
+      value=None,
+      gate=None,
+      beta=None,
+      *,
+      initial_state=None,
+      output_final_state=False,
+      use_qk_l2norm=True,
+      use_gate_in_kernel=False,
+      use_beta_sigmoid_in_kernel=True,
+      chunk_size=None,
+      segment_ids=None,
+      context_parallel_metadata=None,
+      residual_checkpoint_name=None,
+      implementation=None,
+  ):
+    del initial_state, output_final_state
+    native_calls.append(
+        {
+            "q_shape": query.shape,
+            "k_shape": key.shape,
+            "v_shape": value.shape,
+            "g_shape": gate.shape,
+            "beta_shape": beta.shape,
+            "use_qk_l2norm": use_qk_l2norm,
+            "use_gate_in_kernel": use_gate_in_kernel,
+            "use_beta_sigmoid_in_kernel": use_beta_sigmoid_in_kernel,
+            "chunk_size": chunk_size,
+            "seg_shape": None if segment_ids is None else segment_ids.shape,
+            "cp_meta": context_parallel_metadata,
+            "residual_checkpoint_name": residual_checkpoint_name,
+            "implementation": implementation,
+        }
+    )
+    return value, None
+
+  native_tk = types.SimpleNamespace(ops=types.SimpleNamespace(gated_delta_net=_fake_native_gdn))
+  with (
+      mock.patch.object(kernels, "_tpu_gdn_supported", return_value=True),
+      mock.patch.object(kernels, "_import_tokamax", return_value=native_tk),
+      mock.patch.object(tokamax_gdn, "_tokamax_gdn_op", return_value=_fake_native_gdn),
+      mock.patch.object(tokamax_gdn, "_tokamax_cp_metadata_cls", return_value=_FakeCpMeta),
+      jax.set_mesh(mesh),
+  ):
+    assert kernels.tokamax_gdn_available() is True
+    out_nc = kernels.gated_delta_net(
+        q, k, v, g, b_logits, chunk_size=128, batch_axes=("fsdp",), length_axes=(), backend="tokamax", mesh=mesh
+    )
+    assert out_nc is not None
+    np.testing.assert_allclose(np.asarray(out_nc), np.asarray(v), rtol=0, atol=0)
+
+    seg = jnp.ones((4, 128), dtype=jnp.int32)
+    out_cp = kernels.gated_delta_net(
+        q,
+        k,
+        v,
+        g,
+        b_logits,
+        chunk_size=64,
+        batch_axes=("fsdp",),
+        length_axes=("expert",),
+        segment_ids=seg,
+        backend="tokamax",
+        mesh=mesh,
+    )
+    assert out_cp is not None
+    np.testing.assert_allclose(np.asarray(out_cp), np.asarray(v), rtol=0, atol=0)
+
+    # Packed inputs (segment_ids != None) reject chunk_size=256 even without CP.
+    q_long = jnp.zeros((4, 512, 2, 128), dtype=jnp.float32)
+    v_long = jnp.zeros((4, 512, 4, 128), dtype=jnp.float32)
+    g_long = jnp.zeros((4, 512, 4), dtype=jnp.float32)
+    seg_long = jnp.ones((4, 512), dtype=jnp.int32)
+    assert (
+        kernels.gated_delta_net(
+            q_long,
+            q_long,
+            v_long,
+            g_long,
+            g_long,
+            chunk_size=256,
+            batch_axes=("fsdp",),
+            length_axes=(),
+            segment_ids=seg_long,
+            backend="auto",
+            mesh=mesh,
+        )
+        is None
+    )
+
+    # CP rejects chunk_size=256 (only (16, 32, 64, 128) allowed for sequence-CP).
+    assert (
+        kernels.gated_delta_net(
+            q_long,
+            q_long,
+            v_long,
+            g_long,
+            g_long,
+            chunk_size=256,
+            batch_axes=("fsdp",),
+            length_axes=("expert",),
+            backend="auto",
+            mesh=mesh,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="chunk_size"):
+      kernels.gated_delta_net(
+          q_long,
+          q_long,
+          v_long,
+          g_long,
+          g_long,
+          chunk_size=256,
+          batch_axes=("fsdp",),
+          length_axes=("expert",),
+          backend="tokamax",
+          mesh=mesh,
+      )
+
+    # Unsupported key.dtype (e.g., float16) falls back under auto and raises under tokamax.
+    k_f16 = k.astype(jnp.float16)
+    assert (
+        kernels.gated_delta_net(
+            q, k_f16, v, g, b_logits, chunk_size=128, batch_axes=("fsdp",), length_axes=(), backend="auto", mesh=mesh
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="key=float16"):
+      kernels.gated_delta_net(
+          q, k_f16, v, g, b_logits, chunk_size=128, batch_axes=("fsdp",), length_axes=(), backend="tokamax", mesh=mesh
+      )
+
+  assert len(native_calls) == 2
+  assert native_calls[0]["q_shape"] == (2, 128, 2, 128)
+  assert native_calls[0]["v_shape"] == (2, 128, 4, 128)
+  assert native_calls[0]["chunk_size"] == 128
+  assert native_calls[0]["seg_shape"] is None
+  assert native_calls[0]["cp_meta"] is None
+  assert native_calls[0]["use_gate_in_kernel"] is False
+  assert native_calls[0]["use_beta_sigmoid_in_kernel"] is True
+  assert native_calls[0]["residual_checkpoint_name"] == "gdn_chunk_states"
+  assert native_calls[0]["implementation"] == "mosaic"
+  assert native_calls[1]["q_shape"] == (2, 64, 2, 128)
+  assert native_calls[1]["seg_shape"] == (2, 64)
+  assert native_calls[1]["cp_meta"].axis_name == "expert"
+  assert native_calls[1]["cp_meta"].cp_residual_checkpoint_name == "context"
+
+  # Multi-device mesh with `batch_axes=(), length_axes=()` (e.g. pure-TP or b=1 eval on FSDP) must still enter
+  # `ensure_explicit_spec` + `jax.shard_map` with replicated specs so Mosaic `pallas_call` lowers on multi-device
+  # and `AxisType.Explicit` meshes.
+  explicit_mesh = jax.sharding.Mesh(
+      np.array(jax.devices()[:4]).reshape(2, 2),
+      ("fsdp", "expert"),
+      axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+  )
+  sharded_fsdp4 = jax.sharding.NamedSharding(explicit_mesh, jax.sharding.PartitionSpec("fsdp", None, None, None))
+  sharded_fsdp3 = jax.sharding.NamedSharding(explicit_mesh, jax.sharding.PartitionSpec("fsdp", None, None))
+  q_exp = jax.device_put(q, sharded_fsdp4)
+  k_exp = jax.device_put(k, sharded_fsdp4)
+  v_exp = jax.device_put(v, sharded_fsdp4)
+  g_exp = jax.device_put(g, sharded_fsdp3)
+  b_exp = jax.device_put(b_logits, sharded_fsdp3)
+
+  native_calls.clear()
+  with (
+      mock.patch.object(kernels, "_tpu_gdn_supported", return_value=True),
+      mock.patch.object(kernels, "_import_tokamax", return_value=native_tk),
+      mock.patch.object(tokamax_gdn, "_tokamax_gdn_op", return_value=_fake_native_gdn),
+      mock.patch.object(tokamax_gdn, "_tokamax_cp_metadata_cls", return_value=_FakeCpMeta),
+      mock.patch.object(kernels, "ensure_explicit_spec", wraps=kernels.ensure_explicit_spec) as ensure_spy,
+      mock.patch.object(jax, "shard_map", wraps=jax.shard_map) as smap_spy,
+  ):
+    with jax.set_mesh(mesh):
+      out_rep_auto = kernels.gated_delta_net(
+          q, k, v, g, b_logits, chunk_size=128, batch_axes=(), length_axes=(), backend="tokamax", mesh=mesh
+      )
+    assert out_rep_auto is not None
+    np.testing.assert_allclose(np.asarray(out_rep_auto), np.asarray(v), rtol=0, atol=0)
+    assert smap_spy.call_count == 1
+    assert ensure_spy.call_count == 5
+
+    with jax.set_mesh(explicit_mesh):
+      out_rep_exp = jax.jit(
+          lambda qi, ki, vi, gi, bi: kernels.gated_delta_net(
+              qi,
+              ki,
+              vi,
+              gi,
+              bi,
+              chunk_size=128,
+              batch_axes=(),
+              length_axes=(),
+              backend="tokamax",
+              mesh=explicit_mesh,
+          )
+      )(q_exp, k_exp, v_exp, g_exp, b_exp)
+    assert out_rep_exp is not None
+    np.testing.assert_allclose(np.asarray(out_rep_exp), np.asarray(v), rtol=0, atol=0)
+    assert smap_spy.call_count == 2
+    assert ensure_spy.call_count == 10
+  assert len(native_calls) == 2
+  assert native_calls[0]["q_shape"] == (4, 128, 2, 128)
+  assert native_calls[1]["q_shape"] == (4, 128, 2, 128)
+
+
 if __name__ == "__main__":
   import os  # pylint: disable=import-outside-toplevel
   from absl import app  # pylint: disable=import-outside-toplevel
