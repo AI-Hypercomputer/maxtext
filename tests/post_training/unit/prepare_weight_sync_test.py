@@ -38,10 +38,12 @@ except ImportError:
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from absl.testing import absltest
 from flax import nnx
+from maxtext import weights
 from maxtext.configs import pyconfig
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine.maxtext_engine import MaxTextTrainingEngine
@@ -111,6 +113,8 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.engine._target_state = None
     self.engine._params_pure = None
     self.engine._rollout_backend = "maxtext"
+    self.engine._weight_sync_manifest_check = False
+    self.engine._manifest_check_skipped_logged = False
     self.engine._get_trainable_params_state = mock.MagicMock(return_value={"layer": jnp.zeros((4, 4))})
 
   def _make_dummy_metadata(self, num_vars=2):
@@ -277,7 +281,8 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.assertRegex(
         timings[0],
         r"step=prepare_weight_sync train_step=7 transport=raiden"
-        rf" throttler_wait_s={seconds} purge_buffers_s={seconds} convert_s={seconds} bind_s={seconds}"
+        rf" throttler_wait_s={seconds} purge_buffers_s={seconds} convert_s={seconds}"
+        rf" manifest_check_s={seconds} bind_s={seconds}"
         rf" d2h_s={seconds} checksum_s={seconds} metadata_s={seconds} total_s={seconds} work_units=1 variables=3$",
     )
     self.assertRegex(
@@ -412,6 +417,7 @@ class PrepareWeightSyncTest(unittest.TestCase):
       )
     self.assertIsNotNone(engine._weight_converter)
     self.assertEqual(engine._weight_converter._direct._resolve_target_dtype(), jnp.bfloat16)
+    self.assertFalse(engine._weight_sync_manifest_check)
 
   def test_checksums_gated_on_verify_weights_not_weight_sync_debug(self):
     mock_sync = mock.MagicMock()
@@ -451,6 +457,203 @@ class PrepareWeightSyncTest(unittest.TestCase):
       with mock.patch.dict(os.environ, {"VERIFY_WEIGHTS": "true"}):
         self.engine.prepare_weight_sync()
       mock_sync.checksums.assert_called_once()
+
+  def _make_mock_sync(self):
+    mock_sync = mock.MagicMock()
+    mock_sync.active = True
+    mock_sync.release_buffers.return_value = 0
+    mock_sync.work_unit_metadata_all.return_value = [self._make_dummy_metadata(num_vars=2)]
+    mock_sync.checksums.return_value = {}
+    return mock_sync
+
+  def test_manifest_check_flag_off_binds_despite_mismatch(self):
+    mock_sync = self._make_mock_sync()
+    converted = {"base": {"decoder": {"w": jnp.zeros((3, 5), jnp.bfloat16)}}}
+    self.engine._weight_converter.convert.return_value = converted
+    self.engine._target_state = {"model": {"decoder": {"w": jax.ShapeDtypeStruct((3, 5), np.float16)}}}
+    self.engine._weight_sync_manifest_check = False
+
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync):
+      self.engine.prepare_weight_sync()
+
+    mock_sync.bind.assert_called_once_with(converted)
+
+  def test_manifest_check_flag_on_match_binds_for_maxtext_and_hf_backends(self):
+    # MaxText backend: shared wrapper roots (`base` vs `model`) strip identically.
+    mock_sync = self._make_mock_sync()
+    converted_mt = {"base": {"decoder": {"w": jnp.zeros((3, 5), jnp.bfloat16)}}}
+    self.engine._weight_converter.convert.return_value = converted_mt
+    self.engine._target_state = {"model": {"decoder": {"w": jax.ShapeDtypeStruct((3, 5), jnp.bfloat16)}}}
+    self.engine._rollout_backend = "maxtext"
+    self.engine._weight_sync_manifest_check = True
+
+    with (
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync),
+        self.assertLogs(level="INFO") as logs,
+    ):
+      self.engine.prepare_weight_sync()
+
+    mock_sync.bind.assert_called_once_with(converted_mt)
+    timings = [r.getMessage() for r in logs.records if "TRAINER_WEIGHT_SYNC_TIMING" in r.getMessage()]
+    self.assertEqual(len(timings), 1)
+    self.assertRegex(timings[0], r"convert_s=\d+\.\d{3} manifest_check_s=\d+\.\d{3} bind_s=\d+\.\d{3}")
+
+    # HF backend (`vllm_torchax`): keeps exact `model.` prefix (nested vs flat) and filters `cos_sin_cache`.
+    self.engine._train_step = 1
+    self.engine._rollout_backend = "vllm_torchax"
+    converted_hf = {"model.layers.0.self_attn.q_proj.weight": jnp.zeros((3, 5), jnp.bfloat16)}
+    self.engine._weight_converter.convert.return_value = converted_hf
+    self.engine._target_state = {
+        "model": {
+            "layers": {
+                0: {
+                    "self_attn": {
+                        "q_proj": {"weight": jax.ShapeDtypeStruct((3, 5), jnp.bfloat16)},
+                        "rotary_emb": {"cos_sin_cache": jax.ShapeDtypeStruct((8, 4), jnp.float32)},
+                    }
+                }
+            }
+        }
+    }
+
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync):
+      self.engine.prepare_weight_sync()
+
+    self.assertEqual(mock_sync.bind.call_count, 2)
+
+  def test_manifest_check_flag_on_mismatch_skips_bind_and_raises_plan_error(self):
+    self.engine._weight_sync_manifest_check = True
+    self.engine._rollout_backend = "maxtext"
+    self.engine._target_state = {
+        "model": {
+            "decoder": {
+                "w": jax.ShapeDtypeStruct((3, 5), np.float16),  # equal-item-size mismatch vs bfloat16
+                "missing_w": jax.ShapeDtypeStruct((2,), jnp.bfloat16),
+            }
+        }
+    }
+
+    # Branch 1: legacy WeightConverter path.
+    mock_sync = self._make_mock_sync()
+    self.engine._use_weight_converter = True
+    self.engine._weight_converter.convert.return_value = {"base": {"decoder": {"w": jnp.zeros((3, 5), jnp.bfloat16)}}}
+    with (
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync),
+        mock.patch.object(maxtext_engine.gc, "collect", wraps=gc.collect) as mock_gc,
+    ):
+      with self.assertRaises(weights.PlanError) as ctx:
+        self.engine.prepare_weight_sync()
+    self.assertEqual(ctx.exception.kind, "weight_spec_mismatch")
+    self.assertEqual(len(ctx.exception.problems), 2)
+    self.assertTrue(ctx.exception.problems[0].startswith("missing: params-decoder-missing_w"))
+    self.assertTrue(ctx.exception.problems[1].startswith("dtype mismatch: params-decoder-w"))
+    self.assertEqual(mock_sync.bind.call_count, 0)
+    mock_gc.assert_called_once()
+
+    # Branch 2: legacy direct bf16 + unscan path (`_use_weight_converter=False`).
+    mock_sync_direct = self._make_mock_sync()
+    self.engine._use_weight_converter = False
+    self.engine._get_trainable_params_state = mock.MagicMock(
+        return_value={"base": {"decoder": {"w": jnp.zeros((3, 5), jnp.float32)}}}
+    )
+    with (
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync_direct),
+        mock.patch.object(maxtext_engine.gc, "collect", wraps=gc.collect) as mock_gc_direct,
+    ):
+      with self.assertRaises(weights.PlanError) as ctx_direct:
+        self.engine.prepare_weight_sync()
+    self.assertEqual(ctx_direct.exception.kind, "weight_spec_mismatch")
+    self.assertEqual(len(ctx_direct.exception.problems), 2)
+    self.assertTrue(ctx_direct.exception.problems[0].startswith("missing: params-decoder-missing_w"))
+    self.assertTrue(ctx_direct.exception.problems[1].startswith("dtype mismatch: params-decoder-w"))
+    self.assertEqual(mock_sync_direct.bind.call_count, 0)
+    mock_gc_direct.assert_called_once()
+
+  def test_manifest_check_flag_on_without_target_state_skips_and_logs_once(self):
+    mock_sync = self._make_mock_sync()
+    self.engine._weight_sync_manifest_check = True
+    self.engine._target_state = None
+    self.engine._weight_converter.convert.return_value = {"p0": jnp.zeros((2,), jnp.bfloat16)}
+
+    with (
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync),
+        self.assertLogs(level="INFO") as logs,
+    ):
+      self.engine.prepare_weight_sync()
+      self.engine._train_step = 1
+      self.engine.prepare_weight_sync()
+
+    self.assertEqual(mock_sync.bind.call_count, 2)
+    skip_warnings = [
+        r.getMessage() for r in logs.records if "target_state is None" in r.getMessage() and r.levelname == "WARNING"
+    ]
+    self.assertEqual(len(skip_warnings), 1)
+    timings = [r.getMessage() for r in logs.records if "TRAINER_WEIGHT_SYNC_TIMING" in r.getMessage()]
+    self.assertEqual(len(timings), 2)
+    self.assertIn("manifest_check_s=0.000", timings[0])
+    self.assertIn("manifest_check_s=0.000", timings[1])
+
+  def test_manifest_check_with_tunix_target_state_shape(self):
+    """Exercises `_target_state` built the way Tunix `get_target_state` emits it."""
+
+    class MoEBiasVar(nnx.Variable):
+      """Local custom variable mirroring MaxText's MoE router bias."""
+
+    class _GateWithBias(nnx.Module):
+      """Router module carrying a non-Param MoEBiasVar."""
+
+      def __init__(self):
+        self.kernel = nnx.Param(jnp.zeros((3, 5), jnp.bfloat16))
+        self.bias = MoEBiasVar(jnp.zeros((5,), jnp.float32))
+
+    class _ParamOnlyModel(nnx.Module):
+      """Model with trainable params plus non-weight cache and fixed_routing_key."""
+
+      def __init__(self):
+        self.embedding = nnx.Param(jnp.zeros((7, 3), jnp.bfloat16))
+        self.cache = nnx.Cache(jnp.zeros((2, 3), jnp.bfloat16))
+        self.fixed_routing_key = nnx.Variable(jnp.zeros((2,), jnp.uint32))
+
+    class _MoEBiasModel(nnx.Module):
+      """Model with both trainable params and an unregistered MoEBiasVar."""
+
+      def __init__(self):
+        self.embedding = nnx.Param(jnp.zeros((7, 3), jnp.bfloat16))
+        self.gate = _GateWithBias()
+
+    def _as_tunix_target(full_state):
+      # Mirrors tunix/dist_rl/rollout/raiden_weight_sync_mixin.py:get_target_state.
+      return jax.tree.map(
+          lambda x: nnx.Param(jax.ShapeDtypeStruct(shape=x.shape, dtype=x.dtype)),
+          full_state,
+          is_leaf=lambda x: isinstance(x, nnx.Variable),
+      )
+
+    self.engine._weight_sync_manifest_check = True
+    self.engine._rollout_backend = "maxtext"
+    self.engine._use_weight_converter = False
+
+    # Param-only model: cache and fixed_routing_key are filtered by path even after Tunix rewraps as Param.
+    param_model = _ParamOnlyModel()
+    mock_sync = self._make_mock_sync()
+    self.engine._target_state = _as_tunix_target(nnx.state(param_model))
+    self.engine._get_trainable_params_state = mock.MagicMock(return_value=nnx.state(param_model, nnx.Param))
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync):
+      self.engine.prepare_weight_sync()
+    self.assertEqual(mock_sync.bind.call_count, 1)
+
+    # MoEBiasVar model: trainer's nnx.state(..., nnx.Param) omits gate.bias; check fails loudly instead of silently.
+    self.engine._train_step = 1
+    bias_model = _MoEBiasModel()
+    self.engine._target_state = _as_tunix_target(nnx.state(bias_model))
+    self.engine._get_trainable_params_state = mock.MagicMock(return_value=nnx.state(bias_model, nnx.Param))
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync):
+      with self.assertRaises(weights.PlanError) as ctx:
+        self.engine.prepare_weight_sync()
+    self.assertEqual(ctx.exception.kind, "weight_spec_mismatch")
+    self.assertEqual(len(ctx.exception.problems), 1)
+    self.assertTrue(ctx.exception.problems[0].startswith("missing: params-gate-bias"))
+    self.assertEqual(mock_sync.bind.call_count, 1)
 
 
 if __name__ == "__main__":
