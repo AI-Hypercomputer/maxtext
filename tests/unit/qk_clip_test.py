@@ -26,7 +26,7 @@ from jax.sharding import Mesh
 
 from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.layers import attention_mla
-from maxtext.utils import maxtext_utils
+from maxtext.utils import maxtext_utils, model_creation_utils
 from maxtext.utils.qk_clip_utils import apply_qk_clip, apply_qk_clip_nnx, calculate_max_logit_metric
 
 from maxtext.configs import pyconfig
@@ -661,6 +661,160 @@ class QKClipNNXTest(unittest.TestCase):
 
     np.testing.assert_allclose(linen_wq, nnx_wq, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(linen_wkv, nnx_wkv, rtol=1e-6, atol=1e-6)
+
+  def test_scanned_mla_clips_per_layer_independently(self):
+    """Scanned MLA layers clip each scanned layer using its own max_logits (both param_scan_axis=0 and 1)."""
+    num_layers, rank, num_heads, nope_dim, rope_dim = 2, 3, 2, 4, 2
+    dim = nope_dim + rope_dim
+    rng_q, rng_kv = jax.random.split(jax.random.PRNGKey(19))
+    wq_l0_first = jax.random.normal(rng_q, (num_layers, rank, num_heads, dim))
+    wkv_l0_first = jax.random.normal(rng_kv, (num_layers, rank, num_heads, dim))
+
+    # Layer 0: head 0 = 40.0 (scale=0.25), head 1 = 5.0 (no clip).
+    # Layer 1: head 0 = 5.0 (no clip), head 1 = 20.0 (scale=0.5).
+    # `max_logits` from lax.scan always has scan axis at dim 0: [num_layers, batch, num_heads].
+    max_logits = jnp.array(
+        [
+            [[40.0, 5.0], [10.0, 2.0]],
+            [[3.0, 20.0], [5.0, 8.0]],
+        ]
+    )
+
+    Config = namedtuple("Config", ["qk_clip_threshold", "qk_nope_head_dim", "attention_type", "param_scan_axis"])
+    LinenState = namedtuple("LinenState", ["params", "replace"])
+    for psa in (0, 1):
+      wq = wq_l0_first if psa == 0 else jnp.moveaxis(wq_l0_first, 0, 1)
+      wkv = wkv_l0_first if psa == 0 else jnp.moveaxis(wkv_l0_first, 0, 1)
+      config = Config(qk_clip_threshold=10.0, qk_nope_head_dim=nope_dim, attention_type="mla", param_scan_axis=psa)
+
+      # Build NNX state with scanned variable metadata matching nnx_scan.
+      state = _build_mock_nnx_state(wq, wkv)
+      attn = state.model.decoder.layers_0.self_attention
+      attn.wq_b.kernel = nnx.Param(wq, **{nnx.PARTITION_NAME: "scanned_blocks", "param_scan_axis": psa})
+      attn.wkv_b.kernel = nnx.Param(wkv, **{nnx.PARTITION_NAME: "scanned_blocks", "param_scan_axis": psa})
+
+      intermediates = {"decoder": {"layers_0": {"self_attention": {"attention_op": {"max_logits": max_logits}}}}}
+      new_state = apply_qk_clip_nnx(state, intermediates, config)
+      new_wq, new_wkv = _read_kernels(new_state)
+
+      # Also verify the Linen scanned apply_qk_clip path matches NNX identically.
+      linen_params = {"decoder": {"layers_0": {"self_attention": {"wq_b": {"kernel": wq}, "wkv_b": {"kernel": wkv}}}}}
+      linen_state = LinenState(params=linen_params, replace=lambda params: LinenState(params, None))
+      linen_intermediates = {"decoder": {"layers_0": {"self_attention": {"max_logits": (max_logits,)}}}}
+      new_linen = apply_qk_clip(linen_state, linen_intermediates, config)
+      np.testing.assert_allclose(
+          new_linen.params["decoder"]["layers_0"]["self_attention"]["wq_b"]["kernel"], new_wq, rtol=1e-6, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          new_linen.params["decoder"]["layers_0"]["self_attention"]["wkv_b"]["kernel"], new_wkv, rtol=1e-6, atol=1e-6
+      )
+
+      if psa == 1:
+        new_wq = jnp.moveaxis(new_wq, 1, 0)
+        new_wkv = jnp.moveaxis(new_wkv, 1, 0)
+
+      # Layer 0, Head 0 clipped by 0.25; Head 1 untouched.
+      np.testing.assert_allclose(new_wq[0, :, 0, :nope_dim], wq_l0_first[0, :, 0, :nope_dim] * jnp.sqrt(0.25), rtol=1e-5)
+      np.testing.assert_allclose(new_wq[0, :, 0, nope_dim:], wq_l0_first[0, :, 0, nope_dim:] * 0.25, rtol=1e-5)
+      np.testing.assert_allclose(
+          new_wkv[0, :, 0, :nope_dim], wkv_l0_first[0, :, 0, :nope_dim] * jnp.sqrt(0.25), rtol=1e-5
+      )
+      np.testing.assert_allclose(new_wkv[0, :, 0, nope_dim:], wkv_l0_first[0, :, 0, nope_dim:], rtol=1e-6)
+      np.testing.assert_allclose(new_wq[0, :, 1, :], wq_l0_first[0, :, 1, :], rtol=1e-6)
+      np.testing.assert_allclose(new_wkv[0, :, 1, :], wkv_l0_first[0, :, 1, :], rtol=1e-6)
+
+      # Layer 1, Head 0 untouched (must NOT be clipped by Layer 0's 40.0!); Head 1 clipped by 0.5.
+      np.testing.assert_allclose(new_wq[1, :, 0, :], wq_l0_first[1, :, 0, :], rtol=1e-6)
+      np.testing.assert_allclose(new_wkv[1, :, 0, :], wkv_l0_first[1, :, 0, :], rtol=1e-6)
+      np.testing.assert_allclose(new_wq[1, :, 1, :nope_dim], wq_l0_first[1, :, 1, :nope_dim] * jnp.sqrt(0.5), rtol=1e-5)
+      np.testing.assert_allclose(new_wq[1, :, 1, nope_dim:], wq_l0_first[1, :, 1, nope_dim:] * 0.5, rtol=1e-5)
+      np.testing.assert_allclose(new_wkv[1, :, 1, :nope_dim], wkv_l0_first[1, :, 1, :nope_dim] * jnp.sqrt(0.5), rtol=1e-5)
+      np.testing.assert_allclose(new_wkv[1, :, 1, nope_dim:], wkv_l0_first[1, :, 1, nope_dim:], rtol=1e-6)
+
+  def test_scanned_mla_real_model(self):
+    """End-to-end scanned MLA forward pass + apply_qk_clip_nnx clips per (layer, head) and preserves metadata."""
+    for psa in (0, 1):
+      cfg = pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "decoder_block=deepseek",
+              "attention_type=mla",
+              "scan_layers=True",
+              f"param_scan_axis={psa}",
+              "remat_policy=none",
+              "use_qk_clip=True",
+              "qk_clip_threshold=10.0",
+              "base_num_decoder_layers=2",
+              "first_num_dense_layers=2",
+              "base_emb_dim=32",
+              "base_mlp_dim=64",
+              "base_num_query_heads=2",
+              "base_num_kv_heads=2",
+              "head_dim=8",
+              "qk_nope_head_dim=8",
+              "qk_rope_head_dim=4",
+              "v_head_dim=8",
+              "q_lora_rank=8",
+              "kv_lora_rank=4",
+              "vocab_size=32",
+              "per_device_batch_size=1",
+              "max_target_length=8",
+              "attention=dot_product",
+              "skip_jax_distributed_system=True",
+          ]
+      )
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+      model = nnx.jit(lambda: model_creation_utils.from_config(cfg, mesh=mesh, rngs=nnx.Rngs(0)))()  # pylint: disable=cell-var-from-loop
+      batch = int(cfg.global_batch_size_to_train_on)
+      tokens = jnp.ones((batch, 8), dtype=jnp.int32)
+      positions = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (batch, 8))
+
+      @nnx.jit
+      def _forward(m, tok, pos):
+        return m(tok, pos, enable_dropout=False)
+
+      _ = _forward(model, tokens, positions)
+
+      intermediates = nnx.to_pure_dict(nnx.pop(model, nnx.Intermediate))
+      scanned_attn = model.decoder.dense_layers.self_attention
+      wq_before = jnp.array(scanned_attn.wq_b.kernel.get_value())
+      wkv_before = jnp.array(scanned_attn.wkv_b.kernel.get_value())
+      wq_meta_before = dict(scanned_attn.wq_b.kernel.get_metadata())
+
+      # Verify real forward pass sowed [num_layers=2, batch, num_heads=2] max_logits at the expected path.
+      sowed_ml = intermediates["decoder"]["dense_layers"]["self_attention"]["attention_op"]["max_logits"]
+      self.assertEqual(sowed_ml.shape, (2, batch, 2))
+
+      # Inject distinct per-(layer, head) spikes: layer 0 head 0 -> 40 (scale=0.25), layer 1 head 1 -> 20 (scale=0.5).
+      intermediates["decoder"]["dense_layers"]["self_attention"]["attention_op"]["max_logits"] = jnp.broadcast_to(
+          jnp.array([[[40.0, 5.0]], [[5.0, 20.0]]], dtype=jnp.float32),
+          (2, batch, 2),
+      )
+      apply_qk_clip_nnx(_MockState(model), intermediates, cfg)
+
+      wq_after = scanned_attn.wq_b.kernel.get_value()
+      wkv_after = scanned_attn.wkv_b.kernel.get_value()
+      self.assertEqual(
+          scanned_attn.wq_b.kernel.get_metadata().get(nnx.PARTITION_NAME), wq_meta_before[nnx.PARTITION_NAME]
+      )
+      self.assertEqual(scanned_attn.wq_b.kernel.get_metadata().get("param_scan_axis"), psa)
+
+      if psa == 1:
+        wq_before, wq_after = jnp.moveaxis(wq_before, 1, 0), jnp.moveaxis(wq_after, 1, 0)
+        wkv_before, wkv_after = jnp.moveaxis(wkv_before, 1, 0), jnp.moveaxis(wkv_after, 1, 0)
+
+      nope = cfg.qk_nope_head_dim
+      np.testing.assert_allclose(wq_after[0, :, 0, :nope], wq_before[0, :, 0, :nope] * jnp.sqrt(0.25), rtol=1e-5)
+      np.testing.assert_allclose(wq_after[0, :, 0, nope:], wq_before[0, :, 0, nope:] * 0.25, rtol=1e-5)
+      np.testing.assert_allclose(wkv_after[0, :, 0, :nope], wkv_before[0, :, 0, :nope] * jnp.sqrt(0.25), rtol=1e-5)
+      np.testing.assert_allclose(wkv_after[0, :, 0, nope:], wkv_before[0, :, 0, nope:], rtol=1e-6)
+      np.testing.assert_allclose(wq_after[0, :, 1, :], wq_before[0, :, 1, :], rtol=1e-6)
+      np.testing.assert_allclose(wq_after[1, :, 0, :], wq_before[1, :, 0, :], rtol=1e-6)
+      np.testing.assert_allclose(wq_after[1, :, 1, :nope], wq_before[1, :, 1, :nope] * jnp.sqrt(0.5), rtol=1e-5)
+      np.testing.assert_allclose(wq_after[1, :, 1, nope:], wq_before[1, :, 1, nope:] * 0.5, rtol=1e-5)
+      np.testing.assert_allclose(wkv_after[1, :, 1, :nope], wkv_before[1, :, 1, :nope] * jnp.sqrt(0.5), rtol=1e-5)
+      np.testing.assert_allclose(wkv_after[1, :, 1, nope:], wkv_before[1, :, 1, nope:], rtol=1e-6)
 
 
 class CalculateMaxLogitNNXTest(unittest.TestCase):
