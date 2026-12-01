@@ -194,12 +194,12 @@ class ExtendWithReplicasTest(parameterized.TestCase):
         g_bf16,
     )
     self.assertEqual(out.dtype, jnp.bfloat16)
-    self.assertEqual(dw.dtype, jnp.float32)
+    self.assertEqual(dw.dtype, jnp.bfloat16)
     w_bf16 = np.asarray(jnp.asarray(self.w, dtype=jnp.bfloat16), dtype=np.float32)
     g_f32 = np.asarray(g_bf16, dtype=np.float32)
     reps, dw_rep = moe_replica_test_utils.replica_reference(w_bf16, g_f32[:, LOCAL:], self.plan)
     np.testing.assert_array_equal(np.asarray(out, dtype=np.float32), np.concatenate([w_bf16, reps], axis=1))
-    np.testing.assert_allclose(np.asarray(dw), g_f32[:, :LOCAL] + dw_rep, rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(dw, dtype=np.float32), g_f32[:, :LOCAL] + dw_rep, rtol=1e-2, atol=1e-2)
 
   def test_noop_when_zero_replicas_or_single_device(self):
     w_single = jnp.asarray(self.w[0], dtype=jnp.float32)
@@ -294,7 +294,7 @@ class ExtendWithReplicasTpuTest(parameterized.TestCase):
 
     out, dw = self._run_shard_map_vjp(devs, plan, w_np, g_np, compute_dtype=compute_dtype)
     self.assertEqual(out.dtype, compute_dtype)
-    self.assertEqual(dw.dtype, jnp.float32)
+    self.assertEqual(dw.dtype, compute_dtype)
 
     w_ref = np.asarray(jnp.asarray(w_np, dtype=compute_dtype), dtype=np.float32)
     g_ref = np.asarray(jnp.asarray(g_np, dtype=compute_dtype), dtype=np.float32)
@@ -456,8 +456,8 @@ class ExtendQuantizedWithReplicasTest(parameterized.TestCase):
       return jax.grad(loss_q)(w), jax.grad(loss_dense)(w)
 
     dw_q, dw_dense = jax.jit(jax.vmap(per_device, axis_name=AXIS))(w_in, g_in)
-    self.assertEqual(dw_q.dtype, weight_dtype)
-    self.assertEqual(dw_dense.dtype, weight_dtype)
+    self.assertEqual(dw_q.dtype, dtype)
+    self.assertEqual(dw_dense.dtype, dtype)
     w_ref = np.asarray(w_in, dtype=np.float32)
     g_ref = np.asarray(g_in, dtype=np.float32)
     _, dw_rep = moe_replica_test_utils.replica_reference(w_ref, g_ref[:, LOCAL:], self.plan)
@@ -486,10 +486,38 @@ class ExtendQuantizedWithReplicasTest(parameterized.TestCase):
       )(w_single)
     self.assertEqual(out_r0.qvalue.shape, w_single.shape)
     self.assertEqual(out_ep1.qvalue.shape, w_single.shape)
-    self.assertEqual(dw_r0.dtype, jnp.float32)
-    self.assertEqual(dw_ep1.dtype, jnp.float32)
-    np.testing.assert_array_equal(np.asarray(dw_r0), np.asarray(g_single.astype(jnp.float32)))
-    np.testing.assert_array_equal(np.asarray(dw_ep1), np.asarray(g_single.astype(jnp.float32)))
+    self.assertEqual(dw_r0.dtype, jnp.bfloat16)
+    self.assertEqual(dw_ep1.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(dw_r0, dtype=np.float32), np.asarray(g_single, dtype=np.float32))
+    np.testing.assert_array_equal(np.asarray(dw_ep1, dtype=np.float32), np.asarray(g_single, dtype=np.float32))
+
+  def test_bf16_grad_dtype_preserved_with_f32_master_weights_and_matches_f32_acc(self):
+    """Proves bf16 cotangents stay bf16 out of VJP with f32 weights and match fp32 accumulation."""
+    w_f32 = jnp.asarray(self.w, dtype=jnp.float32)
+    g_bf16 = jnp.asarray(self.g, dtype=jnp.bfloat16)
+
+    def per_device_dense(w, g):
+      _, vjp_fn = jax.vjp(lambda w_: mrw.extend_with_replicas(w_, self.plan, AXIS, NUM_EP, jnp.bfloat16), w)
+      return vjp_fn(g)[0]
+
+    def per_device_quant(w, g):
+      return jax.grad(
+          lambda w_: _ste_consume(
+              mrw.extend_quantized_with_replicas(w_, self.plan, AXIS, NUM_EP, jnp.bfloat16, jnp.float8_e4m3fn, "absmax"),
+              g,
+          )
+      )(w)
+
+    dw_dense = jax.jit(jax.vmap(per_device_dense, axis_name=AXIS))(w_f32, g_bf16)
+    dw_quant = jax.jit(jax.vmap(per_device_quant, axis_name=AXIS))(w_f32, g_bf16)
+    self.assertEqual(dw_dense.dtype, jnp.bfloat16)
+    self.assertEqual(dw_quant.dtype, jnp.bfloat16)
+
+    g_ref_f32 = np.asarray(g_bf16, dtype=np.float32)
+    _, dw_rep_f32 = moe_replica_test_utils.replica_reference(np.asarray(w_f32), g_ref_f32[:, LOCAL:], self.plan)
+    expected = g_ref_f32[:, :LOCAL] + dw_rep_f32
+    np.testing.assert_allclose(np.asarray(dw_dense, dtype=np.float32), expected, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(np.asarray(dw_quant, dtype=np.float32), expected, rtol=2e-2, atol=2e-2)
 
   def test_invalid_inputs_raise(self):
     w_single = jnp.asarray(self.w[0], dtype=jnp.float32)

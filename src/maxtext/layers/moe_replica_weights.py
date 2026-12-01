@@ -89,19 +89,20 @@ def _extend_direct_bwd(axis_name, r_slots, max_send, dtype, wdtype, res, g):
   idx, shape = res
   _, send_sz, _, _, send_slots, bwd_in_off, bwd_send_sz, bwd_out_off, bwd_recv_sz = idx
   local = shape[0]
-  back = jnp.zeros((max_send,) + tuple(shape[1:]), g.dtype)
+  grad_dtype = g.dtype
+  back = jnp.zeros((max_send,) + tuple(shape[1:]), grad_dtype)
   back = jax.lax.ragged_all_to_all(
       g, back, bwd_in_off + local, bwd_send_sz, bwd_out_off, bwd_recv_sz, axis_name=axis_name
   )
-  valid = (jnp.arange(max_send) < jnp.sum(send_sz)).astype(wdtype)
-  back = back.astype(wdtype) * valid.reshape((max_send,) + (1,) * (len(shape) - 1))
+  valid = (jnp.arange(max_send) < jnp.sum(send_sz)).astype(grad_dtype)
+  back = back * valid.reshape((max_send,) + (1,) * (len(shape) - 1))
   rows = jnp.arange(local, dtype=jnp.int32).reshape((local,) + (1,) * (len(shape) - 1))
-  g_home = g[:local].astype(wdtype)
+  g_home = g[:local]
   # Costs O(max_send) full-size [L, ...] elementwise passes, fused into one kernel by XLA
   # (capped at MAX_REPLICA_SEND=8); dynamic `.at[send_slots].add(back)` prevents XLA fusion into
   # `g[:local]` and materializes an extra HBM copy.
   for c in range(max_send):
-    g_home = g_home + jnp.where(rows == send_slots[c], back[c][None], jnp.zeros((), wdtype))
+    g_home = g_home + jnp.where(rows == send_slots[c], back[c][None], jnp.zeros((), grad_dtype))
   return g_home, tuple(None for _ in idx)
 
 
@@ -192,7 +193,7 @@ def _extend_quantized_bwd(spec, res, g):
   """Straight-through: gmm returns d(dequantized weight) as g.qvalue; route replica grads home."""
   idx, _ = res
   if idx is None:
-    return g.qvalue.astype(spec.wdtype), None
+    return g.qvalue, None
   return _extend_direct_bwd(spec.axis_name, spec.r_slots, spec.max_send, spec.dtype, spec.wdtype, res, g.qvalue)
 
 

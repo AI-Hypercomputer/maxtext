@@ -619,7 +619,7 @@ class PlannerDrivenReplicaWeightsTpuTest(parameterized.TestCase):
     out, dw, shard_routes = step(counts_sharded, w_sharded, g_sharded)
     np.testing.assert_array_equal(np.asarray(shard_routes), np.asarray(plan.route_table))
     self.assertEqual(out.dtype, compute_dtype)
-    self.assertEqual(dw.dtype, jnp.float32)
+    self.assertEqual(dw.dtype, compute_dtype)
 
     w_ref = np.asarray(jnp.asarray(w_np, dtype=compute_dtype), dtype=np.float32)
     g_ref = np.asarray(jnp.asarray(g_np, dtype=compute_dtype), dtype=np.float32)
