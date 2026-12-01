@@ -1,0 +1,5 @@
+{
+  "family": "libero",
+  "data_source": "suite",
+  "env": {"suite": ["libero_goal"], "task_id": "0", "trial_id": "0-1"}
+}

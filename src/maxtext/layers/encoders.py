@@ -105,6 +105,13 @@ class VisionEncoder(nnx.Module):
     return encoder_name, projector_name
 
   def __call__(self, input_images, input_masks=None, video_grid_thw=None, deterministic=False):
+    # Several images per sequence (Qwen3 family): (B, N, C, T, H, W) of equally sized images are encoded as B*N
+    # images, and the embeddings come back as (B, N*K, D), the order in which merge_mm_embeddings / deepstack_process
+    # scatter them into the sequence's image-token positions.
+    images_per_sequence = None
+    if self.vision_encoder_block.value.startswith("qwen3") and input_images.ndim == 6 and input_masks is None:
+      batch_size, images_per_sequence = input_images.shape[:2]
+      input_images = input_images.reshape((batch_size * images_per_sequence,) + input_images.shape[2:])
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
     if self.vision_encoder_block.value.startswith("qwen3") and input_masks is not None:
@@ -128,6 +135,11 @@ class VisionEncoder(nnx.Module):
     # vision embedder / projection layer, not frozen in most cases, trained / finetuned together with main model
     projector = getattr(self, self.projector_name)
     embeddings = projector(embeddings)
+
+    if images_per_sequence is not None:
+      embeddings = embeddings.reshape((batch_size, -1, embeddings.shape[-1]))
+      if deep_feats is not None:
+        deep_feats = [feat.reshape((batch_size, -1, feat.shape[-1])) for feat in deep_feats]
 
     return embeddings, deep_feats
 

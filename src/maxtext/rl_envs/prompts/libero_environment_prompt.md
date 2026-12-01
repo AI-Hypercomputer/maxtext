@@ -1,0 +1,7 @@
+- agentview: a fixed camera; the robot's base is at the top of its image, +x points toward the bottom of the image and +y toward its left.
+- wrist: a camera on the gripper; with the gripper pointing straight down at yaw 0, +x points toward the top of its image and +y toward its right.
+- the gripper points down at roll 3.14; z decreases toward the table surface, where the objects stand.
+- one action can change x, y, z by at most 10 cm each and roll, pitch, yaw by at most 0.5 rad each; larger changes are clipped to these limits.
+- target (read-only, not part of an action): where to bring the gripper next, in the same frame and units as the arm: first a point just above the object (or in front of a handle), once the gripper is there the object itself, and once the object is held, above its destination and then down onto it. The difference target minus arm tells you the changes to write; go step by step, 10 cm at most per quantity. target.grip says what the fingers should do there: -1 close them (write a negative width change), 1 open them (positive width change), 0 leave them. The fingers only close on the object when the arm has reached the target first; lift the object after closing.
+- the gripper's width change only says which way the fingers go: a positive change opens them fully, a negative one closes them fully, 0 holds them.
+- the episode ends by itself as soon as the task is done: while observations keep coming, the task is not done yet.

@@ -1,0 +1,1 @@
+{"family": "libero", "data_source": "suite", "env": {"suite": ["libero_goal"], "task_id": "6", "trial_id": "0-7", "bddl_file": ["/home/hengtaoguo_google_com/projects/maxtext/src/maxtext/configs/rl_robot/bddl/put_the_cream_cheese_on_the_plate.bddl"]}}

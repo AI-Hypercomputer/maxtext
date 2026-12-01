@@ -413,6 +413,19 @@ class MaxTextForCausalLM(nnx.Module):
     with self.mesh, logical_axis_rules(self.maxtext_config.logical_axis_rules):
       return self.model.token_embedder.embedding
 
+  @classmethod
+  def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+    """Returns the text that stands for the ``i``-th ``modality`` item in a chat prompt.
+
+    vLLM's chat renderer (``LLM.chat`` and the OpenAI server) asks the model class for it; the model family's
+    multimodal handler answers (``MAXTEXT_MODEL_NAME`` names the family, as ``register`` set it).
+    """
+    model_name = os.environ.get("MAXTEXT_MODEL_NAME")
+    handler = get_multimodal_handler(model_name)
+    if handler is None:
+      raise ValueError(f"No vLLM multimodal handler is registered for {model_name!r}.")
+    return handler.placeholder_str(modality, i)
+
   def embed_multimodal(self, **kwargs) -> list[jax.Array]:
     """Computes embeddings using the configured model family's handler."""
     if not isinstance(self.model, nnx.Module):

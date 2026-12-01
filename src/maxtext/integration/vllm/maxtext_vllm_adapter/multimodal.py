@@ -14,8 +14,11 @@
 
 """Model-specific multimodal processing for the MaxText vLLM adapter."""
 
+import functools
+import os
 from typing import Any, Protocol
 
+from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
 from tpu_inference.models.jax.utils.multi_modal_utils import convert_torch_tensor_to_jax, normalize_mm_grid_thw
@@ -44,9 +47,21 @@ class MultimodalHandler(Protocol):
   def placeholder_token_ids(self, hf_config: Any) -> list[int]:
     """Returns token IDs whose embeddings are replaced by modality values."""
 
+  def placeholder_str(self, modality: str, index: int) -> str | None:
+    """Returns the text vLLM's chat renderer inserts for the ``index``-th item of ``modality``."""
+
 
 class Qwen3VLMultimodalHandler:
   """Connects vLLM's Qwen3-VL processor to MaxText's vision encoder."""
+
+  def placeholder_str(self, modality: str, index: int) -> str | None:
+    """Qwen3-VL's chat placeholders, as vLLM's ``Qwen3VLForConditionalGeneration.get_placeholder_str`` gives them."""
+    del index
+    if modality.startswith("image"):
+      return "<|vision_start|><|image_pad|><|vision_end|>"
+    if modality.startswith("video"):
+      return "<|vision_start|><|video_pad|><|vision_end|>"
+    raise ValueError("Only image or video modality is supported")
 
   def register_processor(self, model_class: type) -> None:
     """Registers vLLM's Qwen3-VL processor for the MaxText wrapper."""
@@ -94,7 +109,10 @@ class Qwen3VLMultimodalHandler:
       )
 
       with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
-        image_embeddings, _ = model.vision_encoder(input_images=input_images, deterministic=True)
+        if _JIT_VISION:
+          image_embeddings = _encode_jitted(model.vision_encoder, input_images)
+        else:
+          image_embeddings, _ = model.vision_encoder(input_images=input_images, deterministic=True)
       embeddings.append(image_embeddings.squeeze(0))
       current_idx += image_size
 
@@ -107,6 +125,26 @@ class Qwen3VLMultimodalHandler:
         for name in ("image_token_id", "video_token_id")
         if (token_id := getattr(hf_config, name, None)) is not None
     ]
+
+
+# The eager per-image encoder call dispatches the whole ViT op by op (~1-2 s per 256x256 image on v5p), and vLLM only
+# reuses encoder outputs through its per-image-hash encoder cache: in an RL loop every rendered frame is new, so this
+# dominated rollout time (and looked like "slow prefill"). Jitting the encoder compiles once per image shape (our frames
+# all share one shape) and stays valid across in-place weight updates (the jit cache is keyed on the module's graph
+# definition and the array shapes, not the array values). MAXTEXT_VLLM_JIT_VISION=0 restores the eager path.
+_JIT_VISION = os.environ.get("MAXTEXT_VLLM_JIT_VISION", "1") != "0"
+
+
+@functools.partial(jax.jit, static_argnums=0)
+def _vision_encoder_fn(graphdef, state, input_images):
+  encoder = nnx.merge(graphdef, state)
+  image_embeddings, _ = encoder(input_images=input_images, deterministic=True)
+  return image_embeddings
+
+
+def _encode_jitted(vision_encoder: nnx.Module, input_images: jax.Array) -> jax.Array:
+  graphdef, state = nnx.split(vision_encoder)
+  return _vision_encoder_fn(graphdef, state, input_images)
 
 
 _MULTIMODAL_HANDLERS: tuple[tuple[str, MultimodalHandler], ...] = (("qwen3-vl", Qwen3VLMultimodalHandler()),)
