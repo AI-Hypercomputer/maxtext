@@ -2712,5 +2712,59 @@ class ValidationErrorTest(parameterized.TestCase):
     self.assertIsNone(_ALL_GATHER_OP_RE.search(async_done_line.split("=", 1)[1]))
 
 
+class M3MoeScatterFreeVjpTest(absltest.TestCase):
+  """Tests for scatter-free and argsort-free routing VJPs in m3 MoEExecutor."""
+
+  def test_gather_repeat_permute_rows_fwd_and_bwd_parity(self):
+    key = jax.random.PRNGKey(123)
+    num_tokens, d_dim = 16, 32
+    for dtype in (jnp.bfloat16, jnp.float32):
+      for top_k in (1, 2, 8):
+        key, k1, k2, k3 = jax.random.split(key, 4)
+        x = jax.random.normal(k1, (num_tokens, d_dim), dtype=dtype)
+        perm = jax.random.permutation(k2, num_tokens * top_k)
+        inv_perm = jnp.argsort(perm)
+        w = jax.random.normal(k3, (num_tokens * top_k, d_dim), dtype=dtype)
+
+        def ref_fn(inp):
+          slot_ids = jnp.repeat(jnp.arange(num_tokens, dtype=jnp.int32), top_k)
+          sorted_x = inp[slot_ids][perm]
+          return jnp.sum((sorted_x * w).astype(jnp.float32))
+
+        def opt_fn(inp):
+          sorted_x = m3_moe._gather_repeat_permute_rows(inp, perm, inv_perm, top_k)  # pylint: disable=protected-access
+          return jnp.sum((sorted_x * w).astype(jnp.float32))
+
+        ref_val, ref_grad = jax.jit(jax.value_and_grad(ref_fn))(x)
+        opt_val, opt_grad = jax.jit(jax.value_and_grad(opt_fn))(x)
+        np.testing.assert_allclose(np.asarray(opt_val), np.asarray(ref_val), rtol=0, atol=0)
+        rtol, atol = (1e-5, 1e-5) if dtype == jnp.float32 else (2e-2, 1e-1)
+        np.testing.assert_allclose(
+            np.asarray(opt_grad, dtype=np.float32),
+            np.asarray(ref_grad, dtype=np.float32),
+            rtol=rtol,
+            atol=atol,
+        )
+
+  def test_routing_vjps_emit_no_scatter_or_argsort(self):
+    num_tokens, top_k, d_dim = 16, 8, 32
+    x = jax.random.normal(jax.random.PRNGKey(1), (num_tokens, d_dim), dtype=jnp.bfloat16)
+    slots = jax.random.normal(jax.random.PRNGKey(2), (num_tokens * top_k, d_dim), dtype=jnp.bfloat16)
+    perm = jax.random.permutation(jax.random.PRNGKey(3), num_tokens * top_k)
+    inv_perm = jnp.argsort(perm)
+
+    def gather_loss(inp, p, ip):
+      return jnp.sum(m3_moe._gather_repeat_permute_rows(inp, p, ip, top_k).astype(jnp.float32))  # pylint: disable=protected-access
+
+    def permute_loss(inp, p, ip):
+      return jnp.sum(m3_moe._permute_rows(inp, p, ip).astype(jnp.float32))  # pylint: disable=protected-access
+
+    for fn, arg in ((gather_loss, x), (permute_loss, slots)):
+      jaxpr = jax.make_jaxpr(jax.grad(fn))(arg, perm, inv_perm)
+      prim_names = [eqn.primitive.name for eqn in jaxpr.jaxpr.eqns]
+      self.assertNotIn("scatter_add", prim_names)
+      self.assertNotIn("sort", prim_names)
+
+
 if __name__ == "__main__":
   absltest.main()
