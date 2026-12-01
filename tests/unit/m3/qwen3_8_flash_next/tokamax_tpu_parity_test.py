@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TPU parity tests for m3 Tokamax kernels (Splash Attention, MoE GMM v2, Linear CE)."""
+"""TPU parity tests for m3 Tokamax kernels (Splash Attention, MoE GMM v2, Linear CE, GDN)."""
 
 import functools
 
@@ -305,6 +305,126 @@ class TokamaxTpuParityTest(absltest.TestCase):
       self.assertLess(rel_l, 1e-3)
       self.assertLess(rel_dh, 0.05)
       self.assertLess(rel_dw, 0.05)
+
+  def test_gdn_tokamax_mosaic_cp_and_zero_mask_finiteness(self):
+    """Verifies Tokamax GDN sequence-CP fwd + bwd parity (steep gates, zero masks, packed segments) on gen >= 6."""
+    if not m3_kernels._tpu_generation_at_least(6, mesh=None):  # pylint: disable=protected-access
+      self.skipTest("Tokamax Mosaic GDN requires TPU gen >= 6.")
+    if not m3_kernels.tokamax_gdn_available():
+      self.skipTest("tokamax.ops.gated_delta_net is not available in this Tokamax build.")
+    devs = jax.devices()
+    n_devs = len(devs)
+    if n_devs < 4 or n_devs % 2 != 0:
+      self.skipTest(f"Requires an even number of >= 4 TPU devices for FSDP+CP; got {n_devs}.")
+    cp_size = n_devs // 2
+    mesh = create_mesh(ici={"fsdp": 2, "expert": cp_size}, devices=devs)
+    b, s, h_k, h_v, d = 4, max(1024, cp_size * 256), 2, 4, 128
+    rng = np.random.default_rng(42)
+    q0 = jnp.array(rng.standard_normal((b, s, h_k, d)), dtype=jnp.bfloat16)
+    k0 = jnp.array(rng.standard_normal((b, s, h_k, d)), dtype=jnp.bfloat16)
+    v0 = jnp.array(rng.standard_normal((b, s, h_v, d)) * 0.2, dtype=jnp.bfloat16)
+    g_mild = jnp.array(-rng.uniform(0.02, 0.3, size=(b, s, h_v)), dtype=jnp.float32)
+    g_qwen_init = jnp.array(
+        -np.exp(np.log(rng.uniform(0.01, 16.0, size=(1, 1, h_v))))
+        * np.logaddexp(0.0, rng.standard_normal((b, s, h_v)) * 0.5 + 1.0),
+        dtype=jnp.float32,
+    )
+    b_logits0 = jnp.array(rng.standard_normal((b, s, h_v)), dtype=jnp.bfloat16)
+    cotangent = jnp.array(rng.standard_normal((b, s, h_v, d)), dtype=jnp.float32)
+
+    # Packed multi-document segment IDs with boundaries crossing CP shards + trailing zeros.
+    packed_seg_np = np.zeros((b, s), dtype=np.int32)
+    for bi in range(b):
+      if bi % 2 == 0:
+        split1 = s // 2 + 64
+        packed_seg_np[bi, :split1] = 1
+        packed_seg_np[bi, split1 : s - 128] = 2
+      else:
+        split1 = s // 4 + 32
+        split2 = (3 * s) // 4 - 32
+        packed_seg_np[bi, :split1] = 1
+        packed_seg_np[bi, split1:split2] = 2
+        packed_seg_np[bi, split2 : s - 96] = 3
+    packed_seg = jnp.array(packed_seg_np, dtype=jnp.int32)
+
+    with jax.set_mesh(mesh):
+
+      @jax.jit
+      def _run_tk(qi, ki, vi, gi, bi, mask_in, seg_in):
+        def _loss(q_, k_, v_, g_, b_):
+          out = m3_kernels.gated_delta_net(
+              q_,
+              k_,
+              v_,
+              g_,
+              b_,
+              chunk_size=64,
+              use_qk_l2norm=True,
+              batch_axes=("fsdp",),
+              length_axes=("expert",),
+              segment_ids=seg_in,
+              backend="tokamax",
+              mesh=mesh,
+          )
+          assert out is not None
+          return jnp.sum(jnp.where(mask_in, out.astype(jnp.float32) * cotangent, 0.0)), out
+
+        (loss, out), grads = jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)(qi, ki, vi, gi, bi)
+        return loss, out, grads
+
+      @jax.jit
+      def _run_ref(qi, ki, vi, gi, bi, mask_in, seg_in):
+        def _loss(q_, k_, v_, g_, b_):
+          q_rep = jnp.repeat(q_, h_v // h_k, axis=2)
+          k_rep = jnp.repeat(k_, h_v // h_k, axis=2)
+          beta_ = jax.nn.sigmoid(b_.astype(jnp.float32))
+          out = m3_kernels.context_parallel_chunk_gated_delta_rule(
+              q_rep,
+              k_rep,
+              v_,
+              g_,
+              beta_,
+              batch_axes=("fsdp",),
+              length_axes=("expert",),
+              chunk_size=64,
+              use_qk_l2norm_in_kernel=True,
+              chunk_inverse="block_doubling",
+              segment_ids=seg_in,
+          )
+          return jnp.sum(jnp.where(mask_in, out.astype(jnp.float32) * cotangent, 0.0)), out
+
+        (loss, out), grads = jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)(qi, ki, vi, gi, bi)
+        return loss, out, grads
+
+      tail_mask = jnp.ones((b, s), dtype=bool).at[:, -128:].set(False)
+      for case_name, g_base, mask_2d, seg_arg in (
+          ("unmasked_mild_g", g_mild, None, None),
+          ("qwen38_init_steep_g_neg25", g_qwen_init, None, None),
+          ("zero_masked_tail_steep_g", g_qwen_init, tail_mask, None),
+          ("packed_multidoc_trailing_zero_cp", g_qwen_init, packed_seg != 0, packed_seg),
+      ):
+        if mask_2d is not None:
+          q = q0
+          k = jnp.where(mask_2d[:, :, None, None], k0, jnp.zeros((), dtype=k0.dtype))
+          v = jnp.where(mask_2d[:, :, None, None], v0, jnp.zeros((), dtype=v0.dtype))
+          g = jnp.where(mask_2d[:, :, None], g_base, jnp.zeros((), dtype=g_base.dtype))
+          b_log = jnp.where(mask_2d[:, :, None], b_logits0, jnp.asarray(-1024.0, dtype=b_logits0.dtype))
+          out_mask = mask_2d[:, :, None, None]
+        else:
+          q, k, v, g, b_log = q0, k0, v0, g_base, b_logits0
+          out_mask = jnp.ones((b, s, 1, 1), dtype=bool)
+
+        _, tk_out, tk_grads = _run_tk(q, k, v, g, b_log, out_mask, seg_arg)
+        _, ref_out, ref_grads = _run_ref(q, k, v, g, b_log, out_mask, seg_arg)
+        _, rel_o = _rel_err(jnp.where(out_mask, tk_out, 0.0), jnp.where(out_mask, ref_out, 0.0))
+        self.assertLess(rel_o, 0.05)
+        for name, gt, gr in zip(("dq", "dk", "dv", "dg", "dbeta_logits"), tk_grads, ref_grads):
+          self.assertTrue(
+              np.all(np.isfinite(np.asarray(gt, dtype=np.float32))),
+              f"GDN [{case_name}] grad {name} has non-finite values!",
+          )
+          _, rel_g = _rel_err(gt, gr)
+          self.assertLess(rel_g, 0.08, f"GDN [{case_name}] grad {name} rel_err {rel_g:.4e} > 0.08")
 
 
 if __name__ == "__main__":
