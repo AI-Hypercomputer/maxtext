@@ -214,6 +214,7 @@ class PyconfigBridgeTest(absltest.TestCase):
         "per_device_batch_size=1",
         "num_vocab_tiling=4",
         "vocab_tiling_ag_once=true",
+        "use_tokamax_linear_ce=true",
         "init_weights_seed=99",
         "learning_rate=1e-3",
         "learning_rate_final_fraction=0.05",
@@ -239,6 +240,7 @@ class PyconfigBridgeTest(absltest.TestCase):
     self.assertEqual(train_cfg.max_target_length, 64)
     self.assertEqual(train_cfg.num_vocab_tiling, 4)
     self.assertTrue(train_cfg.vocab_tiling_ag_once)
+    self.assertTrue(train_cfg.use_tokamax_linear_ce)
     self.assertEqual(train_cfg.init_weights_seed, 99)
     self.assertAlmostEqual(train_cfg.optimizer.learning_rate, 1e-3)
     self.assertAlmostEqual(train_cfg.optimizer.learning_rate_final_fraction, 0.05)
@@ -776,6 +778,10 @@ class PyconfigBridgeTest(absltest.TestCase):
     self.assertEqual((cfg.weight_dtype, cfg.dtype, cfg.param_scan_axis), ("float32", "bfloat16", 0))
     # `TrainingConfig` fields under their `base.yml` names; `None` steps become `-1`, which `MaxTextConfig` resolves.
     self.assertEqual((cfg.steps, cfg.learning_rate_schedule_steps, cfg.scan_layers), (5, 5, False))
+    self.assertFalse(cfg.use_tokamax_linear_ce)
+    self.assertTrue(
+        to_pyconfig(model_cfg, train_cfg.model_copy(update={"use_tokamax_linear_ce": True})).use_tokamax_linear_ce
+    )
     self.assertEqual((cfg.ici_fsdp_parallelism, cfg.ici_tensor_parallelism), (2, 1))
     self.assertFalse(cfg.context_parallel_load_balance)
     cp_cfg = to_pyconfig(model_cfg, train_cfg.model_copy(update={"mesh": MeshConfig(ici={"context": 2})}))

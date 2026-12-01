@@ -426,6 +426,10 @@ class TrainingConfig(_FrozenConfig):
       False,
       description="All-gather the output head weight once before vocab-tiled cross-entropy so backward reuses it.",
   )
+  use_tokamax_linear_ce: bool = Field(
+      False,
+      description="Use Tokamax fused Pallas linear cross-entropy for eligible models (skips dense logits).",
+  )
   z_loss_multiplier: float = Field(0.0, ge=0.0, description="Log-Z auxiliary stabilization loss coefficient.")
   aux_loss_weight: float = Field(1.0, ge=0.0, description="Multiplier applied to `CausalLMOutput.aux_loss`.")
   routed_bias_update_rate: float = Field(
