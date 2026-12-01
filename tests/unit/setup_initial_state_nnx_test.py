@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Integration test for the real setup_initial_state NNX restore (init + overlay).
+"""Tests for NNX restore reuse and the initialization fallback in setup_initial_state.
 
-Drives maxtext_utils.setup_initial_state end to end on CPU: it builds a concrete
-init state and overlays a real on-disk checkpoint onto it, so anything the
-checkpoint carried comes from disk and anything it didn't keeps its init value.
-Only get_abstract_state is patched (to swap the full model-creation machinery for
-a tiny model); the restore/init/overlay path under test runs for real. This is the
-unit-level guard for the train->save->resume flow verified on TPU.
+Tests with a tiny model and real checkpointing check that a full matching
+restore skips initialization and that a params-only load keeps init values for
+everything else. Unit tests check when _can_reuse_restored_state accepts or
+rejects a restore. GPU tests mock the loader to check pinned-host optimizer
+placement. The real-checkpointing tests mock get_abstract_state, which supplies only
+shapes and shardings; all values come from the checkpoint and from initialization.
 """
 
 import os
@@ -35,8 +35,10 @@ import jax.numpy as jnp
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
 from maxtext.utils import maxtext_utils
+import numpy as np
 import optax
 import orbax.checkpoint.experimental.emergency.checkpoint_manager as emergency_checkpoint_manager
+import pytest
 
 _TX = optax.scale_by_adam()  # flat opt_state {count, mu, nu}, as an un-chained optimizer (e.g. adam_pax) produces
 
@@ -120,7 +122,7 @@ def _config():
 
 
 class TestSetupInitialStateNNX(unittest.TestCase):
-  """Drive the real setup_initial_state restore path with a tiny model on CPU."""
+  """Drive the real setup_initial_state restore path with a tiny model."""
 
   def setUp(self):
     self._dir = tempfile.mkdtemp()
@@ -136,18 +138,23 @@ class TestSetupInitialStateNNX(unittest.TestCase):
         dataset_type="tfds",
     )
 
-  def _sharded_abstract(self, init_fn):
+  def _sharded_abstract(self, init_fn, optimizer_host_offload=False):
     repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
     abstract = nnx.eval_shape(lambda: nnx.state(init_fn()))
-    return jax.tree.map(
+    abstract = jax.tree.map(
         lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=repl) if hasattr(x, "shape") else x, abstract
     )
+    if optimizer_host_offload:
+      host = repl.with_memory_kind("pinned_host")
+      abstract["optimizer"] = jax.tree.map(
+          lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=host), abstract["optimizer"]
+      )
+    return abstract
 
   def _setup(self, manager, init_fn, config):
     """Call the real setup_initial_state, patching only get_abstract_state for the tiny model."""
-    abstract = self._sharded_abstract(init_fn)
-    repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
-    shardings = jax.tree.map(lambda _: repl, abstract)
+    abstract = self._sharded_abstract(init_fn, config.optimizer_memory_host_offload)
+    shardings = jax.tree.map(lambda x: x.sharding, abstract)
     with mock.patch.object(maxtext_utils, "get_abstract_state", return_value=(abstract, None, shardings)):
       state, *_ = maxtext_utils.setup_initial_state(None, config, self._mesh, manager, init_fn, True)
     return state.to_pure_dict()
@@ -245,6 +252,192 @@ class TestSetupInitialStateNNX(unittest.TestCase):
     # ...while the optimizer and rng stream stay at their fresh init.
     self.assertEqual(int(restored["optimizer"]["step"]), int(init["optimizer"]["step"]))
     self.assertEqual(int(restored["model"]["dropout"]["rngs"]["count"]), int(init["model"]["dropout"]["rngs"]["count"]))
+
+  def _setup_expecting_no_initialization(self, manager, init_fn, config):
+    """Restore the checkpoint and assert that concrete initialization is skipped."""
+    abstract = self._sharded_abstract(init_fn, config.optimizer_memory_host_offload)
+    shardings = jax.tree.map(lambda x: x.sharding, abstract)
+    with mock.patch.object(maxtext_utils, "get_abstract_state", return_value=(abstract, None, shardings)):
+      concrete_init = mock.Mock(side_effect=init_fn)
+      # Run the real checkpoint-restore path.
+      state, *_ = maxtext_utils.setup_initial_state(None, config, self._mesh, manager, concrete_init, True)
+    concrete_init.assert_not_called()
+    return state.to_pure_dict()
+
+  def test_full_restore_skips_initialization(self):
+    """Verify that a full restore skips concrete initialization and exactly preserves the saved state."""
+    config = _config()
+    manager = self._manager()
+    self.addCleanup(manager.close)
+    saved = self._train_and_save(manager, _Model, config)
+    restore_init_seed = 999
+    initializer = _init_fn(_Model, restore_init_seed)
+    restored = self._setup_expecting_no_initialization(manager, initializer, config)
+    self.assertEqual(jax.tree.structure(saved), jax.tree.structure(restored))
+    for expected, actual in zip(jax.tree.leaves(saved), jax.tree.leaves(restored), strict=True):
+      self.assertTrue(jnp.array_equal(expected, actual))
+
+  def test_partial_restore_still_initializes(self):
+    """A params-only load restores the weights; the optimizer, RNG and batch statistics are initialized."""
+    config = _config()
+    manager = self._manager()
+    self.addCleanup(manager.close)
+    saved = self._train_and_save(manager, _Model, config)
+    config.load_parameters_path = str(manager.directory / str(checkpointing.latest_step(manager)))
+    restore_init_seed = 999
+    initializer = _init_fn(_Model, restore_init_seed)
+    initial = nnx.state(initializer()).to_pure_dict()
+    abstract = self._sharded_abstract(initializer)
+    shardings = jax.tree.map(lambda x: x.sharding, abstract)
+    concrete_init = mock.Mock(side_effect=initializer)
+    with mock.patch.object(maxtext_utils, "get_abstract_state", return_value=(abstract, None, shardings)):
+      # No checkpoint manager: weights load from config.load_parameters_path; everything else stays initialized.
+      state, *_ = maxtext_utils.setup_initial_state(None, config, self._mesh, None, concrete_init, True)
+    concrete_init.assert_called()
+    restored = state.to_pure_dict()
+    for layer, names in (("linear", ("kernel", "bias")), ("bn", ("scale", "bias"))):
+      for name in names:
+        self.assertTrue(jnp.array_equal(restored["model"][layer][name], saved["model"][layer][name]))
+    self.assertEqual(jax.tree.structure(initial["optimizer"]), jax.tree.structure(restored["optimizer"]))
+    for expected, actual in zip(
+        jax.tree.leaves(initial["optimizer"]), jax.tree.leaves(restored["optimizer"]), strict=True
+    ):
+      self.assertTrue(jnp.array_equal(expected, actual))
+    for name in ("mean", "var"):
+      self.assertTrue(jnp.array_equal(initial["model"]["bn"][name], restored["model"]["bn"][name]))
+    for expected, actual in zip(
+        jax.tree.leaves(initial["model"]["dropout"]), jax.tree.leaves(restored["model"]["dropout"]), strict=True
+    ):
+      self.assertTrue(jnp.array_equal(expected, actual))
+
+  @pytest.mark.gpu_only
+  def test_matching_host_offloaded_restore_skips_initialization(self):
+    """A matching host-offloaded restore bypasses both initialization jits (loader mocked)."""
+    if jax.default_backend() != "gpu":
+      self.skipTest("Pinned-host optimizer placement requires a GPU")
+    config = _config()
+    config.optimizer_memory_host_offload = True
+    initializer = _init_fn(_Model, 999)
+    abstract = self._sharded_abstract(initializer, optimizer_host_offload=True)
+    shardings = jax.tree.map(lambda x: x.sharding, abstract)
+    restored_state = jax.device_put(nnx.state(_init_fn(_Model, 0)()), shardings)
+    with mock.patch.object(checkpointing, "load_state_if_possible", return_value=({"items": restored_state}, None)):
+      restored = self._setup_expecting_no_initialization(None, initializer, config)
+    for leaf in jax.tree.leaves(restored["optimizer"]):
+      self.assertEqual(leaf.sharding.memory_kind, "pinned_host")
+    for leaf in jax.tree.leaves(restored["model"]):
+      self.assertEqual(leaf.sharding.memory_kind, "device")
+
+  @pytest.mark.gpu_only
+  def test_optimizer_offload_fallback_initializes_on_device_then_offloads(self):
+    """A fresh start initializes on device, then places optimizer state on pinned host."""
+    if jax.default_backend() != "gpu":
+      self.skipTest("Pinned-host optimizer placement requires a GPU")
+    config = _config()
+    config.optimizer_memory_host_offload = True
+    initializer = _init_fn(_Model, 999)
+    abstract = self._sharded_abstract(initializer, optimizer_host_offload=True)
+    shardings = jax.tree.map(lambda x: x.sharding, abstract)
+    concrete_init = mock.Mock(side_effect=initializer)
+    with (
+        mock.patch.object(maxtext_utils, "get_abstract_state", return_value=(abstract, None, shardings)),
+        mock.patch.object(checkpointing, "load_state_if_possible", return_value=(None, None)),
+    ):
+      state, *_ = maxtext_utils.setup_initial_state(None, config, self._mesh, None, concrete_init, True)
+    concrete_init.assert_called_once()
+    restored = state.to_pure_dict()
+    for leaf in jax.tree.leaves(restored["optimizer"]):
+      self.assertEqual(leaf.sharding.memory_kind, "pinned_host")
+    for leaf in jax.tree.leaves(restored["model"]):
+      self.assertEqual(leaf.sharding.memory_kind, "device")
+
+  @pytest.mark.gpu_only
+  def test_can_reuse_restored_state_checks_memory_kind(self):
+    """Device and pinned-host arrays are not interchangeable, even on the same mesh."""
+    if jax.default_backend() != "gpu":
+      self.skipTest("Pinned-host placement requires a GPU")
+    device = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    host = device.with_memory_kind("pinned_host")
+    abstract = nnx.State({"value": jax.ShapeDtypeStruct((2,), jnp.float32)})
+    device_state = nnx.State({"value": jax.device_put(np.ones(2, np.float32), device)})
+    host_state = nnx.State({"value": jax.device_put(np.ones(2, np.float32), host)})
+    can_reuse = maxtext_utils._can_reuse_restored_state
+    self.assertTrue(can_reuse(host_state, abstract, nnx.State({"value": host})))
+    self.assertFalse(can_reuse(host_state, abstract, nnx.State({"value": device})))
+    self.assertFalse(can_reuse(device_state, abstract, nnx.State({"value": host})))
+
+  def test_can_reuse_restored_state_rejects_bad_inputs(self):
+    """Only concrete state leaves matching the target shape, dtype and sharding can be reused."""
+    can_reuse = maxtext_utils._can_reuse_restored_state
+    repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    abstract = nnx.State({"value": jax.ShapeDtypeStruct((2,), jnp.float32, sharding=repl)})
+    shardings = nnx.State({"value": repl})
+    good = nnx.State({"value": jax.device_put(jnp.ones((2,), jnp.float32), repl)})
+
+    self.assertTrue(can_reuse(good, abstract, shardings))
+    # Placement is checked against the shardings argument, so an abstract leaf without a sharding can be reused.
+    unsharded_abstract = nnx.State({"value": jax.ShapeDtypeStruct((2,), jnp.float32)})
+    self.assertTrue(can_reuse(good, unsharded_abstract, shardings))
+
+    wrong_shape = jax.tree.map(lambda x: jnp.zeros(x.shape + (1,), x.dtype), good)
+    wrong_dtype = jax.tree.map(lambda x: x.astype(jnp.int16), good)
+    rejected = {
+        "restore is not an nnx.State": (good.to_pure_dict(), abstract, shardings),
+        "abstract is not an nnx.State": (good, abstract.to_pure_dict(), shardings),
+        "restore has ShapeDtypeStruct leaves": (abstract, abstract, shardings),
+        "restore has host numpy leaves": (jax.tree.map(np.asarray, good), abstract, shardings),
+        "restore structure differs": (nnx.State({}), abstract, shardings),
+        "wrong shape": (wrong_shape, abstract, shardings),
+        "wrong dtype": (wrong_dtype, abstract, shardings),
+        "sharding leaf is not a Sharding": (good, abstract, nnx.State({"value": "x"})),
+    }
+    for name, args in rejected.items():
+      with self.subTest(name):
+        self.assertFalse(can_reuse(*args))
+
+  def test_can_reuse_restored_state_checks_sharding_paths(self):
+    """Check shardings trees with different keys, order and container types."""
+    can_reuse = maxtext_utils._can_reuse_restored_state
+    repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    abstract = nnx.State(
+        {
+            "a": jax.ShapeDtypeStruct((2,), jnp.float32, sharding=repl),
+            "b": jax.ShapeDtypeStruct((2,), jnp.float32, sharding=repl),
+        }
+    )
+    restored = nnx.State({k: jax.device_put(jnp.ones((2,), jnp.float32), repl) for k in ("a", "b")})
+    self.assertTrue(can_reuse(restored, abstract, nnx.State({"a": repl, "b": repl})))
+    # Same keys in a different insertion order: accepted, because dict keys are flattened in sorted order.
+    self.assertTrue(can_reuse(restored, abstract, nnx.State({"b": repl, "a": repl})))
+    # Key "c" instead of "b": two leaves like the target, but a different path.
+    self.assertFalse(can_reuse(restored, abstract, nnx.State({"a": repl, "c": repl})))
+    # Shardings in a different container than the nnx.State target (a list or a plain dict) are rejected.
+    self.assertFalse(can_reuse(restored, abstract, [repl, repl]))
+    self.assertFalse(can_reuse(restored, abstract, {"a": repl, "b": repl}))
+
+  def test_can_reuse_restored_state_rejects_swapped_shardings(self):
+    """Same paths, shapes and dtypes still require the right placement at each path."""
+    if len(jax.devices()) < 2:
+      self.skipTest("Requires at least two devices; CPU runs can set JAX_NUM_CPU_DEVICES=2")
+    shardings = nnx.State(
+        {name: jax.sharding.SingleDeviceSharding(device) for name, device in zip(("a", "b"), jax.devices()[:2])}
+    )
+    abstract = jax.tree.map(lambda s: jax.ShapeDtypeStruct((2,), jnp.float32, sharding=s), shardings)
+    restored = jax.tree.map(lambda s: jax.device_put(np.ones(2, np.float32), s), shardings)
+    can_reuse = maxtext_utils._can_reuse_restored_state
+    self.assertTrue(can_reuse(restored, abstract, shardings))
+    self.assertFalse(can_reuse(restored, abstract, nnx.State({"a": shardings["b"], "b": shardings["a"]})))
+    self.assertFalse(can_reuse(nnx.State({"a": restored["b"], "b": restored["a"]}), abstract, shardings))
+
+  def test_real_abstract_state_supports_restore_reuse(self):
+    """The production abstract-state builder satisfies the stricter structure check."""
+    config = _config()
+    config.shard_optimizer_over_data = False
+    config.param_scan_axis = 0
+    initializer = _init_fn(_Model, 42)
+    abstract, _, shardings = maxtext_utils.get_abstract_state(config, self._mesh, initializer)
+    state = maxtext_utils._init_concrete_state(initializer, True, config, shardings)
+    self.assertTrue(maxtext_utils._can_reuse_restored_state(state, abstract, shardings))
 
 
 if __name__ == "__main__":
