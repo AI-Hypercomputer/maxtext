@@ -450,6 +450,7 @@ class TrainingConfigTest(absltest.TestCase):
         "ep_allgather_tc",  # `moe_ep_allgather_tc` in `base.yml`.
         "ep_combine_mode",  # `moe_ep_combine_mode` in `base.yml`.
         "fp8",  # `moe_fp8` in `base.yml`.
+        "fused_bwd_quant",  # `moe_fused_bwd_quant` in `base.yml`.
         "kernel",  # The four `base.yml` kernel booleans.
         "named_scopes",
         "pad_id",
