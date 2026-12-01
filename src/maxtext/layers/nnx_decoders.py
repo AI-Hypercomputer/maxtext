@@ -1465,7 +1465,13 @@ class NNXDecoder(nnx.Module):
         and not getattr(self, "disable_quant_stats_update", False)
     ):
       prefetch_carry, prefetch_layers, prefetch_kv = self._apply_layers_sequentially_prefetch(
-          layers, x_in, *args, length=length, skip_block_remat=skip_block_remat, **kwargs
+          layers,
+          x_in,
+          *args,
+          length=length,
+          skip_block_remat=skip_block_remat,
+          metadata_axis_name=metadata_axis_name,
+          **kwargs,
       )
       return prefetch_carry, prefetch_layers, prefetch_kv, None
     if length == 0:
@@ -1741,7 +1747,14 @@ class NNXDecoder(nnx.Module):
     return final_carry, out_layers, returned_kv_stacked if use_kv else None, out_indexer_state
 
   def _apply_layers_sequentially_prefetch(
-      self, layers, x_in, *args, length: int, skip_block_remat: bool = False, **kwargs
+      self,
+      layers,
+      x_in,
+      *args,
+      length: int,
+      skip_block_remat: bool = False,
+      metadata_axis_name: str = "layers",
+      **kwargs,
   ):
     """Runs the scanned layer stack with FSDP weight prefetching (see `fsdp_prefetch`).
 
@@ -1762,7 +1775,13 @@ class NNXDecoder(nnx.Module):
           layers, stages, x_in, *args, **prefetch_kwargs, **kwargs
       )
     return fsdp_prefetch.apply_layers_with_fsdp_prefetch(
-        layers, x_in, *args, skip_block_remat=skip_block_remat, **prefetch_kwargs, **kwargs
+        layers,
+        x_in,
+        *args,
+        skip_block_remat=skip_block_remat,
+        metadata_axis_name=metadata_axis_name,
+        **prefetch_kwargs,
+        **kwargs,
     )
 
   def _deepseek_moe_qwag_amax_fn(self):

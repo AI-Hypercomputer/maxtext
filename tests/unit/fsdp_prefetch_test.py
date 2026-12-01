@@ -2072,5 +2072,192 @@ class FsdpPrefetchTwoStageDcnPipelineTest(unittest.TestCase):
       np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
 
 
+class _CustomIntermediate(nnx.Intermediate):
+  """Subclass of `nnx.Intermediate` to verify subclass propagation through `fsdp_prefetch`."""
+
+
+class _ToySowingLayer(nnx.Module):
+  """Layer that sows differentiable floats, non-differentiated vectors, bool/int flags, and a subclass."""
+
+  def __init__(self, dim, rngs):
+    self.kernel = nnx.Param(jax.random.normal(rngs.params(), (dim, dim)) / dim**0.5)
+    self.bias = nnx.Param(0.1 * jax.random.normal(rngs.params(), (dim,)))
+
+  def __call__(self, x):
+    x = ad_checkpoint.checkpoint_name(x, "decoder_layer_input")
+    h = ad_checkpoint.checkpoint_name(jnp.tanh(x @ self.kernel[...] + self.bias[...]), "mlpwi")
+    # Differentiable scalar aux loss (e.g. `moe_lb_loss`).
+    self.sow(nnx.Intermediate, "moe_lb_loss", jnp.mean(h * h))
+    # Non-differentiated floating vector (e.g. `moe_bias_updates`).
+    self.sow(nnx.Intermediate, "moe_bias_updates", jax.lax.stop_gradient(jnp.mean(h, axis=0)))
+    # Non-differentiable bool and int32 leaves (`float0` cotangents in custom_vjp backward).
+    self.sow(nnx.Intermediate, "moe_has_overflow", jnp.any(h > 0.5))
+    self.selected_experts = nnx.Intermediate(jnp.argmax(h, axis=-1).astype(jnp.int32))
+    # Subclass of `nnx.Intermediate` (e.g. `mtp_losses`).
+    self.sow(_CustomIntermediate, "custom_aux", jnp.mean(jnp.abs(h)))
+    return jnp.tanh(h), None
+
+
+class FsdpPrefetchSownIntermediatesTest(unittest.TestCase):
+  """Sown `nnx.Intermediate` state propagates, stacks along the scan axis, and differentiates cleanly."""
+
+  def _run(
+      self,
+      length,
+      *,
+      defer=True,
+      remat_policy=None,
+      decoder_layer_input="device",
+      dcn_dp=None,
+      lb_weight=0.25,
+      main_weight=1.0,
+  ):
+    """Runs prefetch and reference layer loops and returns `(loss, intermediates, grads)` for each."""
+    if dcn_dp is None:
+      mesh = jax.make_mesh((4,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:4])
+      batch_spec = PartitionSpec("fsdp", None)
+    else:
+      mesh = jax.make_mesh(
+          (2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit, AxisType.Explicit), devices=jax.devices()[:4]
+      )
+      batch_spec = PartitionSpec(("data", "fsdp"), None)
+    # Use `batch != dim` so the saved `mlpwi` activation `(batch, dim)` cannot share a shape with `kernel` `(dim, dim)`.
+    dim, batch = 8, 16
+    layers = [_ToySowingLayer(dim, nnx.Rngs(params=i)) for i in range(length)]
+    graphdef = nnx.graphdef(layers[0])
+    params = jax.tree.map(lambda *xs: jnp.stack(xs), *[nnx.state(l, nnx.Param) for l in layers])
+    x_np = np.random.default_rng(17).standard_normal((batch, dim)).astype(np.float32)
+    config = types.SimpleNamespace(
+        param_scan_axis=0,
+        shard_mode=ShardMode.EXPLICIT,
+        debug_sharding=False,
+        prefetch_fsdp_defer_grad_reduce_scatter=defer,
+        decoder_layer_input=decoder_layer_input,
+        dcn_data_parallelism=dcn_dp or 1,
+        prefetch_fsdp_two_stage_dcn=True,
+    )
+
+    def prefetch_loss_and_aux(p, x):
+      m = nnx.merge(graphdef, p)
+      y, _, _ = fsdp_prefetch.apply_layers_with_fsdp_prefetch(
+          m, x, length=length, mesh=mesh, config=config, remat_policy=remat_policy
+      )
+      inter = nnx.pop(m, nnx.Intermediate).to_pure_dict()
+      lb = inter["moe_lb_loss"][0]
+      custom_aux = inter["custom_aux"][0]
+      weights = jnp.arange(1, length + 1, dtype=lb.dtype)
+      loss = main_weight * (y * y).sum() + lb_weight * (
+          jnp.mean(lb * weights) + 0.5 * jnp.mean(custom_aux * weights[::-1])
+      )
+      return loss, inter
+
+    def ref_loss_and_aux(p, x):
+      inter_list = []
+      y = x
+      for i in range(length):
+        m = nnx.merge(graphdef, jax.tree.map(lambda v, i=i: v[i], p))
+        y, _ = m(y)
+        inter_list.append(nnx.pop(m, nnx.Intermediate).to_pure_dict())
+      inter = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *inter_list)
+      lb = inter["moe_lb_loss"][0]
+      custom_aux = inter["custom_aux"][0]
+      weights = jnp.arange(1, length + 1, dtype=lb.dtype)
+      loss = main_weight * (y * y).sum() + lb_weight * (
+          jnp.mean(lb * weights) + 0.5 * jnp.mean(custom_aux * weights[::-1])
+      )
+      return loss, inter
+
+    with jax.set_mesh(mesh):
+      p_sharded = jax.tree.map(
+          lambda v: jax.device_put(v, PartitionSpec(None, "fsdp", None) if v.ndim == 3 else PartitionSpec()), params
+      )
+      x = jax.device_put(x_np, batch_spec)
+      (got_loss, got_inter), got_grads = jax.jit(jax.value_and_grad(prefetch_loss_and_aux, has_aux=True))(p_sharded, x)
+    (ref_loss, ref_inter), ref_grads = jax.value_and_grad(ref_loss_and_aux, has_aux=True)(params, x_np)
+    return (got_loss, got_inter, got_grads), (ref_loss, ref_inter, ref_grads)
+
+  def _assert_sown_parity(self, length, **kwargs):
+    """Asserts prefetch loss, sown intermediates, and gradients match the sequential reference."""
+    (got_loss, got_inter, got_grads), (ref_loss, ref_inter, ref_grads) = self._run(length, **kwargs)
+    np.testing.assert_allclose(np.asarray(got_loss), np.asarray(ref_loss), rtol=1e-5, atol=1e-5)
+    self.assertEqual(set(got_inter.keys()), set(ref_inter.keys()))
+    self.assertEqual(got_inter["moe_lb_loss"][0].shape, (length,))
+    self.assertEqual(got_inter["moe_bias_updates"][0].shape, (length, 8))
+    self.assertEqual(got_inter["moe_has_overflow"][0].shape, (length,))
+    self.assertEqual(got_inter["selected_experts"].shape, (length, 16))
+    self.assertEqual(got_inter["custom_aux"][0].shape, (length,))
+    for key in ("moe_lb_loss", "moe_bias_updates", "custom_aux"):
+      np.testing.assert_allclose(np.asarray(got_inter[key][0]), np.asarray(ref_inter[key][0]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(
+        np.asarray(got_inter["moe_has_overflow"][0]), np.asarray(ref_inter["moe_has_overflow"][0])
+    )
+    np.testing.assert_array_equal(np.asarray(got_inter["selected_experts"]), np.asarray(ref_inter["selected_experts"]))
+    for g, r in zip(jax.tree.leaves(got_grads), jax.tree.leaves(ref_grads)):
+      np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+    return got_grads
+
+  def test_sown_intermediates_and_gradients_match_reference_across_layer_counts(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    # Covers peeled-only (1, 2), single-trip scan (3), odd scan (5), and multi-trip ordered unroll=2 scan (6).
+    for length in (1, 2, 3, 5, 6):
+      with self.subTest(length=length, remat="full"):
+        self._assert_sown_parity(length, defer=True, remat_policy=None)
+
+    # Verify non-zero gradient contribution from sown `moe_lb_loss` / `custom_aux`.
+    grads_with_lb = self._assert_sown_parity(4, defer=True, lb_weight=0.5)
+    (_, _, grads_no_lb), _ = self._run(4, defer=True, lb_weight=0.0)
+    self.assertFalse(
+        all(
+            np.allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+            for a, b in zip(jax.tree.leaves(grads_with_lb), jax.tree.leaves(grads_no_lb))
+        )
+    )
+
+    # Custom remat policy (device and host-offloaded inputs), non-deferred RS, and 2-stage DCN.
+    custom_policy = jax.checkpoint_policies.save_only_these_names("mlpwi", "decoder_layer_input")
+    self._assert_sown_parity(6, defer=False, remat_policy=custom_policy)
+    self._assert_sown_parity(6, defer=True, remat_policy=custom_policy)
+    offload_policy = jax.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=["mlpwi"],
+        names_which_can_be_offloaded=["decoder_layer_input"],
+        offload_src="device",
+        offload_dst="pinned_host",
+    )
+    self._assert_sown_parity(6, defer=True, remat_policy=offload_policy, decoder_layer_input="offload")
+    for length in (2, 6):
+      with self.subTest(length=length, dcn_dp=2):
+        self._assert_sown_parity(length, defer=True, remat_policy=custom_policy, dcn_dp=2)
+
+  def test_differentiate_only_sown_intermediate_without_output_loss(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    self._assert_sown_parity(5, defer=True, remat_policy=None, main_weight=0.0, lb_weight=1.0)
+
+  def test_no_gathered_weights_leak_into_saved_residuals_when_sowing(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    # Full remat must save zero residuals even when sowing float/bool/int intermediates.
+    observed_saved = []
+    orig_layout = fsdp_prefetch._vjp_residual_layout  # pylint: disable=protected-access
+
+    def capture_layout(*args, **kwargs):
+      layout = orig_layout(*args, **kwargs)
+      observed_saved.append(layout.saved_avals)
+      return layout
+
+    with mock.patch.object(fsdp_prefetch, "_vjp_residual_layout", side_effect=capture_layout):
+      self._run(4, defer=True, remat_policy=None)
+    self.assertEqual(observed_saved, [()])
+
+    # Custom remat must save only the named `mlpwi` activation, never gathered weights.
+    custom_policy = jax.checkpoint_policies.save_only_these_names("mlpwi", "decoder_layer_input")
+    with mock.patch.object(fsdp_prefetch.max_logging, "info") as log_info:
+      self._run(4, defer=True, remat_policy=custom_policy)
+    msgs = [str(c) for c in log_info.call_args_list]
+    self.assertTrue(any("remat policy saves 1 residual(s) per layer" in m for m in msgs), msgs)
+    self.assertFalse(any("shaped like gathered weights" in m for m in msgs), msgs)
+
+
 if __name__ == "__main__":
   absltest.main()
