@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796086589107,
+  "lastUpdate": 1796099344032,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -80807,6 +80807,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Count",
             "value": 391,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Leilei Wu",
+            "username": "uwlei",
+            "email": "lewu@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "1459b09d60902aa8d3191decab61769a62559414",
+          "message": "Propagate sown nnx.Intermediate state through fsdp_prefetch.\n\nModels using `prefetch_fsdp_weights=True` previously dropped non-parameter state mutated inside scanned layers, causing sown `nnx.Intermediate` values such as `moe_lb_loss`, `moe_bias_updates`, and MoE overflow metrics to silently vanish from `nnx.pop(model, nnx.Intermediate)` in `train.py`.\n\nSplit out only `nnx.Intermediate` (and its subclasses, never `nnx.Param`) inside `fsdp_prefetch._prefetch_setup`'s `layer_pure` when `propagate_intermediates=True` (keeping `fsdp_prefetch_inhomogeneous` unchanged), stack per-layer sown outputs across peeled layer 0, the `unroll=2` middle scan, and peeled layer `length - 1`, and differentiate `(y_out, intermediates)` together in `_custom_vjp_prefetch_pipeline_bwd`. Non-differentiable cotangents (bool/int leaves arriving as `jax.dtypes.float0`) are kept off the `jax.lax.scan` and `optimization_barrier` paths and reconstructed per layer for `vjp_fn`, while `apply_layers_with_fsdp_prefetch` restores scan-axis metadata via `nnx_add_and_sync_scan_axis` and attaches the stacked intermediates back onto `layers` with `nnx.update`.\n\nPiperOrigin-RevId: 1033156861",
+          "timestamp": "2026-12-01T04:02:17Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/1459b09d60902aa8d3191decab61769a62559414"
+        },
+        "date": 1796099343260,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 223.34699999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 39.831,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1605.8760000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.18499999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.132,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1429.6419999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 359,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1398.21,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.464,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1460.9799999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 393,
             "unit": "count"
           }
         ]
