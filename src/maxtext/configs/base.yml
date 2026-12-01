@@ -1437,6 +1437,7 @@ muon_weight_decay: 0 # Strength of the weight decay regularization. This is mult
 muon_consistent_rms: None # If None, apply width scaling to updates. If float, apply consistent rms scaling (recommend 0.2).
 muon_include_routers: true # Whether to apply Muon updates to MoE router matrices. If False, routers are optimized with AdamW.
 muon_use_all_to_all: false # Whether to use all-to-all communication during Newton-Schulz iterations in maxtext_muon.
+muon_cautious_weight_decay: false # Whether to apply norm-rescaled cautious weight decay (zero WD on idle MoE experts) in maxtext_muon.
 
 
 # Use iota operator in Embed
@@ -1975,3 +1976,13 @@ elastic_max_per_device_batch_size: -1
 # elastic_max_per_device_batch_size set to the nominal per-device batch (only gradient_accumulation_steps grows).
 # 0 disables the check. A no-op with "constant_grad_accum", whose per-device batch never grows.
 elastic_hbm_budget_fraction: 0.9
+
+################################## Muir Linear Attention Specific Configs ##################################
+muir_num_heads: 0 # 0 defaults to num_query_heads; set > 0 on hybrid muir_h models to decouple from global GQA
+muir_head_dim: 0 # 0 defaults to head_dim; set > 0 on hybrid muir_h models (e.g., 128 on Pallas TPU)
+muir_chunk_size: 256
+muir_conv_kernel_size: 4
+muir_rank_fb: 64
+muir_rank_gwq: 128
+muir_backend: "auto"
+muir_rematerialize_in_kernel: false

@@ -197,7 +197,8 @@ class SentencePieceTokenizer:
         model_proto = read_bytes_from_gcs(model_path)
         self._tokenizer_model.LoadFromSerializedProto(model_proto)
       else:
-        self._tokenizer_model.Load(model_path)
+        with open(model_path, "rb") as f:
+          self._tokenizer_model.LoadFromSerializedProto(f.read())
     except Exception as e:
       raise ValueError(f"Failed to load sentencepiece tokenizer from {model_path}: {e}") from e
     self.pad_id = self._tokenizer_model.pad_id()
@@ -206,6 +207,23 @@ class SentencePieceTokenizer:
     self.eos_id = self._tokenizer_model.eos_id()
     self.add_bos = add_bos
     self.add_eos = add_eos
+
+  def __getstate__(self):
+    return {
+        "add_bos": self.add_bos,
+        "add_eos": self.add_eos,
+        "model_proto": self._tokenizer_model.serialized_model_proto(),
+    }
+
+  def __setstate__(self, state):
+    self._tokenizer_model = SentencePieceProcessor()
+    self._tokenizer_model.LoadFromSerializedProto(state["model_proto"])
+    self.pad_id = self._tokenizer_model.pad_id()
+    self.unk_id = self._tokenizer_model.unk_id()
+    self.bos_id = self._tokenizer_model.bos_id()
+    self.eos_id = self._tokenizer_model.eos_id()
+    self.add_bos = state["add_bos"]
+    self.add_eos = state["add_eos"]
 
   def encode(self, s: str) -> list[int]:
     token_ids = self._tokenizer_model.EncodeAsIds(s)

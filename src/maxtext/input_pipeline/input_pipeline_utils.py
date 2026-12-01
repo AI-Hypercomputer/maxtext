@@ -812,12 +812,22 @@ class ParseFeatures(grain.MapTransform):
     for col in self.data_columns:
       target_col = col
       if col not in features:
-        # Fallback alias: support bidirectional mapping between 'text' and 'messages'
-        if col == "text" and "messages" in features:
-          target_col = "messages"
+        # Fallback alias across 'text', 'messages', and TFDS text keys.
+        if col == "text":
+          for candidate in (
+              "messages",
+              "default/text",
+              "cosmopedia-v2/text",
+              "fineweb-edu-dedup/text",
+              "content",
+              "article",
+          ):
+            if candidate in features:
+              target_col = candidate
+              break
         elif col == "messages" and "text" in features:
           target_col = "text"
-        else:
+        if target_col not in features:
           raise ValueError(
               f"Column '{col}' not found in dataset. Available columns: {sorted(features.keys())}. "
               "Please set train_data_columns or eval_data_columns accordingly."

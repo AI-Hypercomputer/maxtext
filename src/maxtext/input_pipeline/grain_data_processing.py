@@ -94,8 +94,10 @@ def find_data_files(data_file_pattern, hf_access_token=None):
     stripped_pattern = data_file_pattern[len("hf://") :]
     data_files = [f"hf://{f}" for f in fs.glob(stripped_pattern)]
   else:
-    # Local files
-    data_files = sorted(glob.glob(str(Path(data_file_pattern).expanduser().resolve())))
+    # Local files (or virtual filesystem paths when glob.glob is patched).
+    data_files = sorted(glob.glob(data_file_pattern))
+    if not data_files:
+      data_files = sorted(glob.glob(str(Path(data_file_pattern).expanduser().resolve())))
   if not data_files:
     if data_file_pattern.startswith("hf://") and "/**/*.parquet" in data_file_pattern:
       raise FileNotFoundError(
@@ -118,7 +120,7 @@ class _FileInstruction:
 
 
 def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
-  """Parses ArrayRecord dataset names, file patterns, and mixture weights."""
+  """Parses ArrayRecord/Bagz dataset names, file patterns, and mixture weights."""
   if mixture_config_path:
     with open(mixture_config_path, "r", encoding="utf-8") as f:
       mixture_config = json.load(f)
@@ -149,11 +151,18 @@ def _find_arrayrecord_files(pattern: str, hf_access_token: str | None = None) ->
   return tuple(sorted(find_data_files(pattern, hf_access_token=hf_access_token)))
 
 
+def _is_bagz_path(path: str) -> bool:
+  return ".bagz" in path or ".bag-" in path or path.endswith(".bag")
+
+
 def _count_arrayrecord_file(filename: str) -> int:
-  """Counts records in a single ArrayRecord shard once per host process."""
+  """Counts records in a single ArrayRecord or Bagz shard once per host process."""
   count = _ARRAYRECORD_RECORD_COUNTS.get(filename)
   if count is None:
-    count = len(grain.ArrayRecordDataSource(filename))
+    if _is_bagz_path(filename):
+      count = len(grain.BagDataSource(filename))
+    else:
+      count = len(grain.ArrayRecordDataSource(filename))
     _ARRAYRECORD_RECORD_COUNTS[filename] = count
   return count
 
@@ -276,6 +285,7 @@ def _mix_iter_datasets(
     dataloading_host_count,
     grain_num_threads,
     grain_prefetch_buffer_size,
+    already_sharded_flags=None,
 ):
   """Transforms and mixes component MapDatasets with ``IterDataset.mix`` using budgeted ReadOptions.
 
@@ -285,19 +295,30 @@ def _mix_iter_datasets(
   """
   total_weight = sum(weights)
   normalized_weights = [weight / total_weight for weight in weights]
+  if already_sharded_flags is None:
+    already_sharded_flags = [False] * len(dataset_list)
 
   transformed = []
-  for ds, w in zip(dataset_list, normalized_weights):
+  for ds, w, is_file_sharded in zip(
+      dataset_list, normalized_weights, already_sharded_flags, strict=True
+  ):
     comp_buffer = math.ceil(round(grain_prefetch_buffer_size * w, 9))
     comp_threads = min(math.ceil(round(grain_num_threads * w, 9)), comp_buffer)
+    comp_host_index = 0 if is_file_sharded else dataloading_host_index
+    comp_host_count = 1 if is_file_sharded else dataloading_host_count
+    comp_seed = (
+        shuffle_seed + dataloading_host_index
+        if (is_file_sharded and shuffle_seed is not None)
+        else shuffle_seed
+    )
     transformed.append(
         _apply_mapdataset_transforms(
             ds,
             shuffle,
-            shuffle_seed,
+            comp_seed,
             num_epoch,
-            dataloading_host_index,
-            dataloading_host_count,
+            comp_host_index,
+            comp_host_count,
             comp_threads,
             comp_buffer,
         )
@@ -374,11 +395,34 @@ def get_datasets(
           if file_instructions is not None
           else find_data_files(pattern, hf_access_token=hf_access_token)
       )
-      reader_options = (
-          {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
+      is_file_sharded = (
+          not elastic
+          and file_instructions is None
+          and dataloading_host_count > 1
+          and len(files) >= dataloading_host_count
       )
-      source = grain.ArrayRecordDataSource(files, reader_options=reader_options)
-      return grain.MapDataset.source(source)
+      if is_file_sharded:
+        files = files[dataloading_host_index::dataloading_host_count]
+      first_name = (
+          files[0].filename
+          if (files and isinstance(files[0], _FileInstruction))
+          else (str(files[0]) if files else "")
+      )
+      if _is_bagz_path(first_name):
+        bag_paths = [
+            f.filename if isinstance(f, _FileInstruction) else f for f in files
+        ]
+        source = grain.BagDataSource(bag_paths)
+      else:
+        reader_options = (
+            {"index_storage_option": grain_index_storage_option}
+            if grain_index_storage_option is not None
+            else None
+        )
+        source = grain.ArrayRecordDataSource(
+            files, reader_options=reader_options
+        )
+      return grain.MapDataset.source(source), is_file_sharded
 
     names, patterns, weights = _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path)
     # Handle weighted mixtures (named via mixture_config_path or unnamed ';'-separated patterns)
@@ -386,7 +430,10 @@ def get_datasets(
       # Parallelize file finding (globbing), data source creation, and dataset wrapping.
       # File finding and source creation are I/O-bound operations that release the GIL.
       with futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers) as executor:
-        dataset_list = list(executor.map(create_dataset_from_pattern, patterns))
+        results = list(executor.map(create_dataset_from_pattern, patterns))
+      dataset_list, sharded_flags = (
+          zip(*results, strict=True) if results else ([], [])
+      )
 
       return _mix_iter_datasets(
           dataset_list,
@@ -399,17 +446,25 @@ def get_datasets(
           dataloading_host_count,
           grain_num_threads,
           grain_prefetch_buffer_size,
+          already_sharded_flags=sharded_flags,
       )
     else:
       # Single pattern case - no need for parallelization
-      dataset = create_dataset_from_pattern(patterns[0] if patterns else data_file_pattern)
+      dataset, is_file_sharded = create_dataset_from_pattern(
+          patterns[0] if patterns else data_file_pattern
+      )
+      comp_seed = (
+          shuffle_seed + dataloading_host_index
+          if (is_file_sharded and shuffle_seed is not None)
+          else shuffle_seed
+      )
       dataset = _apply_mapdataset_transforms(
           dataset,
           shuffle,
-          shuffle_seed,
+          comp_seed,
           num_epoch,
-          dataloading_host_index,
-          dataloading_host_count,
+          0 if is_file_sharded else dataloading_host_index,
+          1 if is_file_sharded else dataloading_host_count,
           grain_num_threads,
           grain_prefetch_buffer_size,
           elastic=elastic,

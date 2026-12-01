@@ -764,6 +764,103 @@ def scale_by_shape(
 WeightDecayMask = optax.Params | Callable[[optax.Params], optax.Params]
 
 
+def add_cautious_decayed_weights(
+    weight_decay: jax.typing.ArrayLike = 0.0,
+    mask: WeightDecayMask | None = None,
+    *,
+    weight_dimension_numbers: WeightDimNumOrFn | None = None,
+) -> optax.GradientTransformation:
+  """Adds norm-rescaled cautious weight decay with zero decay on idle experts.
+
+  Applies weight decay strictly on coordinates where weight shrinkage aligns
+  with the descent update (`u * p > 0`), rescaled per 2D matrix/expert slice by
+  `1 / max(mean(mask), 0.25)` so active matrices retain full nominal effective
+  weight decay while unrouted sparse MoE experts (`mean(|u|) <= 1e-12`) receive
+  exact zero decay.
+
+  Args:
+    weight_decay: Scalar weight-decay coefficient.
+    mask: Optional boolean PyTree (or callable returning one) selecting leaves
+      that receive weight decay. Passing `None` enables decay on all leaves.
+    weight_dimension_numbers: Optional PyTree (or callable returning one) of
+      `ShardedMuonDimensionNumbers` identifying each leaf's 2D matrix axes.
+
+  Returns:
+    Stateless `optax.GradientTransformation` applying cautious weight decay.
+  """
+
+  def update_fn(updates, state, params=None):
+    if params is None:
+      raise ValueError("add_cautious_decayed_weights requires `params`.")
+    if callable(weight_dimension_numbers):
+      resolved_dim_nums = weight_dimension_numbers(params)
+    elif weight_dimension_numbers is None:
+      resolved_dim_nums = jax.tree.map(
+          lambda _: ShardedMuonDimensionNumbers(), params
+      )
+    else:
+      resolved_dim_nums = weight_dimension_numbers
+
+    if callable(mask):
+      resolved_mask = mask(params)
+    elif mask is not None:
+      resolved_mask = mask
+    else:
+      resolved_mask = jax.tree.map(lambda _: True, params)
+
+    def _cautious_leaf(u, p, dim_nums, wd_enabled):
+      if (
+          isinstance(u, optax.MaskedNode)
+          or isinstance(p, optax.MaskedNode)
+          or isinstance(dim_nums, optax.MaskedNode)
+      ):
+        return optax.MaskedNode()
+      if not wd_enabled:
+        return u
+      if dim_nums is None:
+        dim_nums = ShardedMuonDimensionNumbers()
+      red_axes, out_axes = _normalize_axes(u, dim_nums)
+      mat_axes = tuple(sorted(set(red_axes + out_axes)))
+      if reshape_utils.is_explicit_axes(dim_nums.sharding):
+        mat_axes = tuple(
+            ax
+            for ax in mat_axes
+            if not reshape_utils.get_dim_mesh_axes(dim_nums.sharding, ax)
+        )
+      u_f32 = u.astype(jnp.float32)
+      p_f32 = p.astype(jnp.float32)
+      align = (u_f32 * p_f32 > 0.0).astype(jnp.float32)
+      if mat_axes:
+        is_active = (
+            jnp.mean(jnp.abs(u_f32), axis=mat_axes, keepdims=True) > 1e-12
+        )
+        mean_align = jnp.mean(align, axis=mat_axes, keepdims=True)
+        scale = jnp.where(
+            is_active, align / jnp.maximum(mean_align, 0.25), 0.0
+        )
+      else:
+        scale = jnp.where(jnp.abs(u_f32) > 1e-12, align * 2.0, 0.0)
+      wd_f32 = jnp.asarray(weight_decay, dtype=jnp.float32)
+      return (u_f32 + wd_f32 * scale * p_f32).astype(u.dtype)
+
+    def is_leaf(x):
+      return x is None or isinstance(
+          x, (ShardedMuonDimensionNumbers, optax.MaskedNode)
+      )
+
+    new_updates = jax.tree.map(
+        _cautious_leaf,
+        updates,
+        params,
+        resolved_dim_nums,
+        resolved_mask,
+        is_leaf=is_leaf,
+    )
+    return new_updates, state
+
+  return optax.GradientTransformation(optax.init_empty_state, update_fn)
+
+
 def muon(
     learning_rate: optax.ScalarOrSchedule,
     ns_coeffs: CoeffsType = _DEFAULT_NS_COEFFS,
@@ -785,6 +882,7 @@ def muon(
     muon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     use_all_to_all: bool = True,
+    cautious_weight_decay: bool = False,
 ) -> optax.GradientTransformation:
   r"""Muon: Momentum Orthogonalized by Newton-schulz.
 
@@ -853,6 +951,9 @@ def muon(
       uses width scaling `sqrt(max(1, fan_out / fan_in))`.
     use_all_to_all: Whether to use all-to-all communication to transfer matrix
       sharding to unsharded batch axes. Defaults to True.
+    cautious_weight_decay: Whether to apply norm-rescaled cautious weight decay
+      (`u * p > 0` with zero decay on idle sparse MoE experts) instead of
+      unconditional decoupled weight decay on the Muon partition.
 
   Returns:
     The corresponding `GradientTransformation`.
@@ -940,6 +1041,16 @@ def muon(
 
     return jax.tree.map(populate_subtree_, dim_nums, mask, is_leaf=is_leaf)
 
+  if cautious_weight_decay:
+    muon_wd_tx = add_cautious_decayed_weights(
+        weight_decay,
+        weight_decay_mask,
+        weight_dimension_numbers=muon_weight_dim_nums_fn,
+    )
+  else:
+    # pyrefly: ignore[bad-argument-type]
+    muon_wd_tx = optax.add_decayed_weights(weight_decay, weight_decay_mask)
+
   return optax.partition(
       transforms={
           "muon": optax.chain(
@@ -959,8 +1070,7 @@ def muon(
                   weight_dimension_numbers=muon_weight_dim_nums_fn,
                   consistent_rms=consistent_rms,
               ),
-              # pyrefly: ignore[bad-argument-type]
-              optax.add_decayed_weights(weight_decay, weight_decay_mask),
+              muon_wd_tx,
               optax.scale_by_learning_rate(learning_rate),
           ),
           "adam": optax.adamw(

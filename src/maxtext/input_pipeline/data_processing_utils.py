@@ -111,6 +111,7 @@ def format_and_batch(dataset, config, batch_size, pad_id, data_columns, tokenize
             dataset,
             length_struct=length_struct,
             bos_handling=grain.experimental.BOSHandling.REPLACE_FIRST_TOKEN_WITH_BOS,
+            bos_features=data_columns,
             bos_token_id=tokenizer_model.bos_id,
         )
       else:
@@ -143,8 +144,8 @@ def format_and_batch(dataset, config, batch_size, pad_id, data_columns, tokenize
 
 def apply_multiprocessing_and_prefetch(dataset, config, grain_worker_count, grain_per_worker_buffer_size):
   """Applies multiprocessing and prefetching configurations to the dataset."""
-  if config.grain_use_elastic_iterator:
-    # ElasticIterator applies multiprocessing itself.
+  if config.grain_use_elastic_iterator or grain_worker_count == 0:
+    # ElasticIterator applies multiprocessing itself; 0 runs in-process.
     return dataset
   multiprocessing_options = (
       pick_performance_config(

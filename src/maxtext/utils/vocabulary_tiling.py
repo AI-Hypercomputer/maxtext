@@ -181,9 +181,8 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       input_segmentation_chunk,
   ):
     chunk_logits = _logits_for_chunk(input_head_params, input_other_params, input_rest, input_hidden_chunk)
-    one_hot_label_chunk = jax.nn.one_hot(input_label_chunk, config.vocab_size)
-    chunk_xent, chunk_z_loss = max_utils.cross_entropy_with_logits(
-        chunk_logits, one_hot_label_chunk, z_loss=config.z_loss_multiplier
+    chunk_xent, chunk_z_loss = max_utils.cross_entropy_with_integer_labels(
+        chunk_logits, input_label_chunk, z_loss=config.z_loss_multiplier
     )
     mask = input_segmentation_chunk != 0
     masked_xent = jnp.sum(chunk_xent * mask)
