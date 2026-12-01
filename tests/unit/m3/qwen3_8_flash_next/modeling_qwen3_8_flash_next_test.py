@@ -3583,6 +3583,24 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
       logits = qmodel(toks)
       self.assertEqual(logits.shape, (1, 16, cfg.vocab_size))
 
+  def test_defer_lm_head_to_loss_opt_in_and_distillation_safety(self):
+    """Default __call__ always returns logits; defer_lm_head_to_loss=True returns hidden_states."""
+    cfg = _create_mini_config()
+    model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
+    self.assertTrue(getattr(model, "SUPPORTS_DEFER_LM_HEAD_TO_LOSS", False))
+    toks = jax.random.randint(jax.random.PRNGKey(9), (2, 8), 0, cfg.vocab_size)
+    pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8))
+
+    logits = model(toks, pos, decoder_target_tokens=toks)
+    self.assertIsInstance(logits, jax.Array)
+    self.assertEqual(logits.shape, (2, 8, cfg.vocab_size))
+
+    deferred = model(toks, pos, decoder_target_tokens=toks, defer_lm_head_to_loss=True)
+    self.assertIsInstance(deferred, jax.Array)
+    self.assertEqual(deferred.shape, (2, 8, cfg.emb_dim))
+    reprojected = model.lm_head(deferred)
+    np.testing.assert_allclose(np.array(reprojected), np.array(logits), rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   absltest.main()

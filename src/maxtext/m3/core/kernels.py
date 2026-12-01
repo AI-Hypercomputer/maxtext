@@ -335,6 +335,20 @@ def tokamax_gmm_v2_available() -> bool:
     return False
 
 
+def tokamax_linear_ce_available() -> bool:
+  """Returns True when upstream `tokamax.linear_softmax_cross_entropy_loss` is importable."""
+  if _any_module_disabled(
+      (
+          "tokamax",
+          "tokamax._src.ops.linear_softmax_cross_entropy_loss",
+          "tokamax._src.ops.linear_softmax_cross_entropy_loss.api",
+      )
+  ):
+    return False
+  tk = _import_tokamax(required=False)
+  return tk is not None and hasattr(tk, "linear_softmax_cross_entropy_loss")
+
+
 def parse_kernel_backend(
     backend: str | KernelBackend,
     *,
@@ -2710,3 +2724,269 @@ def grouped_matmul(
       f"MoE grouped_matmul(backend='gmm_v2') routed to vendored megablox GMM v2 ({reason})",
   )
   return _vendored_pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype)
+
+
+# ==============================================================================
+# Unified Tokamax Fused Linear Softmax Cross-Entropy
+# ==============================================================================
+
+
+def _resolve_linear_ce_param_axes(
+    sharding: Sharding | None,
+    lm_head_kernel_shape: tuple[int, int],
+    mesh: Any,
+) -> tuple[MeshAxes, MeshAxes]:
+  """Resolves `(embed_entry, vocab_entry)` for `lm_head.kernel` `(H, V)` using M3 param divisibility rules."""
+  if sharding is None or mesh is None:
+    return None, None
+  raw_spec = sharding("lm_head", ("embed", "vocab"), TensorType.WEIGHT)
+  embed_ax = resolve_mesh_axes(mesh, raw_spec[0])
+  vocab_ax = resolve_mesh_axes(mesh, raw_spec[1])
+  h_dim, v_dim = int(lm_head_kernel_shape[0]), int(lm_head_kernel_shape[1])
+  if embed_ax is not None and h_dim % mesh_axis_size(mesh, embed_ax) != 0:
+    embed_ax = None
+  if vocab_ax is not None and v_dim % mesh_axis_size(mesh, vocab_ax) != 0:
+    vocab_ax = None
+  return embed_ax, vocab_ax
+
+
+def can_use_tokamax_linear_ce(
+    lm_head_kernel_shape: tuple[int, int],
+    *,
+    dtype: Any,
+    weight_dtype: Any,
+    sharding: Sharding | None = None,
+    mesh: Any = None,
+    z_loss_multiplier: float = 0.0,
+    enabled: bool = True,
+) -> bool:
+  """Returns True when Tokamax Pallas fused linear cross-entropy can safely run on the active TPU (gen >= 5) mesh."""
+  if not enabled or float(z_loss_multiplier) != 0.0:
+    return False
+  active_mesh = _active_mesh_or_none(mesh)
+  if not _tokamax_tpu_op_supported(active_mesh):
+    return False
+  if not _tpu_generation_at_least(5, active_mesh):
+    return False
+  if not tokamax_linear_ce_available():
+    return False
+  if jnp.dtype(dtype) not in (jnp.bfloat16, jnp.float32):
+    return False
+  if jnp.dtype(weight_dtype) not in (jnp.bfloat16, jnp.float32):
+    return False
+  h_dim, v_dim = int(lm_head_kernel_shape[0]), int(lm_head_kernel_shape[1])
+  if h_dim % 128 != 0 or v_dim % 128 != 0:
+    return False
+  _, vocab_ax = _resolve_linear_ce_param_axes(sharding, (h_dim, v_dim), active_mesh)
+  if active_mesh is not None and vocab_ax is not None and mesh_axis_size(active_mesh, vocab_ax) > 1:
+    return False
+  return True
+
+
+def model_supports_tokamax_linear_ce(
+    model: Any,
+    config: Any,
+    *,
+    require_defer_lm_head: bool = False,
+    mesh: Any = None,
+) -> bool:
+  """Checks whether `model` and `config` support opt-in Tokamax fused linear cross-entropy on TPU."""
+  if not bool(getattr(config, "use_tokamax_linear_ce", False)):
+    return False
+  if int(getattr(config, "num_vocab_tiling", 1)) > 1:
+    return False
+  if float(getattr(config, "z_loss_multiplier", 0.0) or 0.0) != 0.0:
+    return False
+  if float(getattr(config, "final_logits_soft_cap", None) or 0.0) != 0.0:
+    return False
+  if bool(getattr(config, "parameter_memory_host_offload", False)):
+    return False
+  if require_defer_lm_head and not bool(getattr(model, "SUPPORTS_DEFER_LM_HEAD_TO_LOSS", False)):
+    return False
+  lm_head = getattr(model, "lm_head", None)
+  if lm_head is None or not hasattr(lm_head, "kernel") or getattr(lm_head, "bias", None) is not None:
+    return False
+  kernel_param = lm_head.kernel
+  kernel_val = kernel_param[...] if hasattr(kernel_param, "__getitem__") else kernel_param
+  kernel_shape = tuple(int(d) for d in kernel_val.shape)
+  if len(kernel_shape) != 2:
+    return False
+  dtype = getattr(config, "dtype", kernel_val.dtype)
+  weight_dtype = getattr(config, "weight_dtype", kernel_val.dtype)
+  return can_use_tokamax_linear_ce(
+      kernel_shape,
+      dtype=dtype,
+      weight_dtype=weight_dtype,
+      sharding=getattr(model, "sharding", None),
+      mesh=mesh or getattr(model, "mesh", None),
+      z_loss_multiplier=float(getattr(config, "z_loss_multiplier", 0.0) or 0.0),
+      enabled=True,
+  )
+
+
+def linear_cross_entropy(
+    hidden_states: jax.Array,
+    targets: jax.Array,
+    lm_head_kernel: jax.Array,
+    *,
+    mask: jax.Array | None = None,
+    sharding: Sharding | None = None,
+    mesh: Any = None,
+    reduction: Literal["mean", "sum"] = "mean",
+    backend: Literal["auto", "tokamax", "jax"] = "auto",
+    _implementation: str | tuple[str, ...] | None = None,
+) -> jax.Array:
+  """Computes linear projection + softmax cross-entropy, using Tokamax fused Pallas kernel on TPU gen >= 5.
+
+  When `lm_head_kernel` `(H, V)` is sharded along `H` (e.g. FSDP/expert parameter sharding), keeps
+  `lm_head_kernel` sharded in `shard_map` `in_specs` and runs `jax.lax.all_gather` inside the body so
+  autodiff transposes the weight gradient into `psum_scatter` instead of a full replicated all-reduce.
+  """
+  if reduction not in ("mean", "sum"):
+    raise ValueError(f"Expected reduction in ('mean', 'sum'); got {reduction!r}.")
+  if backend not in ("auto", "tokamax", "jax"):
+    raise ValueError(f"Expected backend in ('auto', 'tokamax', 'jax'); got {backend!r}.")
+
+  active_mesh = _active_mesh_or_none(mesh)
+  use_tokamax = False
+  if backend == "tokamax":
+    if not tokamax_linear_ce_available():
+      raise ImportError("backend='tokamax' requested, but tokamax.linear_softmax_cross_entropy_loss is unavailable.")
+    if _implementation is None and not can_use_tokamax_linear_ce(
+        (lm_head_kernel.shape[0], lm_head_kernel.shape[1]),
+        dtype=hidden_states.dtype,
+        weight_dtype=lm_head_kernel.dtype,
+        sharding=sharding,
+        mesh=active_mesh,
+        z_loss_multiplier=0.0,
+        enabled=True,
+    ):
+      raise ValueError(
+          "backend='tokamax' requested for linear_cross_entropy, but mesh/shapes/sharding are ineligible "
+          f"(hidden_states={hidden_states.shape}, lm_head_kernel={lm_head_kernel.shape})."
+      )
+    use_tokamax = True
+  elif backend == "auto":
+    use_tokamax = can_use_tokamax_linear_ce(
+        (lm_head_kernel.shape[0], lm_head_kernel.shape[1]),
+        dtype=hidden_states.dtype,
+        weight_dtype=lm_head_kernel.dtype,
+        sharding=sharding,
+        mesh=active_mesh,
+        z_loss_multiplier=0.0,
+        enabled=True,
+    )
+
+  if not use_tokamax:
+    logits = jnp.matmul(
+        hidden_states,
+        lm_head_kernel.astype(hidden_states.dtype),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.float32)
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    t_i32 = targets.astype(jnp.int32)
+    if mask is not None:
+      valid = mask != 0
+      t_safe = jnp.where(valid, t_i32, 0)
+      per_tok = -jnp.take_along_axis(log_probs, t_safe[..., None], axis=-1).squeeze(-1)
+      m_f32 = mask.astype(jnp.float32)
+      loss_sum = jnp.sum(per_tok * m_f32)
+      if reduction == "sum":
+        return loss_sum.astype(jnp.float32)
+      return (loss_sum / jnp.maximum(jnp.sum(m_f32), 1.0)).astype(jnp.float32)
+    per_tok = -jnp.take_along_axis(log_probs, t_i32[..., None], axis=-1).squeeze(-1)
+    loss_sum = jnp.sum(per_tok)
+    if reduction == "sum":
+      return loss_sum.astype(jnp.float32)
+    return (loss_sum / jnp.array(float(targets.size), dtype=jnp.float32)).astype(jnp.float32)
+
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  b, s, h_dim = hidden_states.shape
+  v_dim = lm_head_kernel.shape[1]
+
+  batch_entry: MeshAxes = None
+  length_entry: MeshAxes = None
+  embed_entry: MeshAxes = None
+  if active_mesh is not None and sharding is not None:
+    act_spec = sharding("linear_ce_hidden", ("batch", "norm_length", "embed"), TensorType.ACTIVATION)
+    cand_b = resolve_mesh_axes(active_mesh, act_spec[0])
+    cand_l = resolve_mesh_axes(active_mesh, act_spec[1])
+    if cand_l is None:
+      alt_spec = sharding("linear_ce_hidden", ("batch", "length", "embed"), TensorType.ACTIVATION)
+      cand_l = resolve_mesh_axes(active_mesh, alt_spec[1])
+    if cand_b is not None and b % mesh_axis_size(active_mesh, cand_b) == 0:
+      batch_entry = cand_b
+    if cand_l is not None and s % mesh_axis_size(active_mesh, cand_l) == 0:
+      length_entry = cand_l
+    embed_entry, vocab_entry = _resolve_linear_ce_param_axes(sharding, (h_dim, v_dim), active_mesh)
+    if vocab_entry is not None and mesh_axis_size(active_mesh, vocab_entry) > 1:
+      raise ValueError(f"Tokamax linear_cross_entropy requires unsharded vocab; got vocab_axes={vocab_entry!r}.")
+
+  def _per_shard(
+      h_l: jax.Array,
+      t_l: jax.Array,
+      m_l: jax.Array | None,
+      w_l: jax.Array,
+  ) -> jax.Array:
+    b_l, s_l, _ = h_l.shape
+    w_cast = w_l.astype(h_l.dtype) if w_l.dtype != h_l.dtype else w_l
+    w_full = jax.lax.all_gather(w_cast, embed_entry, axis=0, tiled=True) if embed_entry is not None else w_cast
+    x_flat = h_l.reshape(b_l * s_l, h_dim)
+    t_flat = t_l.reshape(b_l * s_l).astype(jnp.int32)
+    if m_l is not None:
+      t_safe = jnp.where(m_l.reshape(b_l * s_l) != 0, t_flat, 0)
+    else:
+      t_safe = t_flat
+    if _implementation is not None:
+      impl: Any = _implementation
+    elif (b_l * s_l) >= 1024 and (b_l * s_l) % 128 == 0:
+      impl = "mosaic_tpu"
+    else:
+      impl = ("mosaic_tpu", "chunked_xla")
+    _log_kernel_dispatch(
+        f"linear_ce_tokamax_{impl}_{embed_entry}",
+        f"Linear CE resolved to tokamax.linear_softmax_cross_entropy_loss(implementation={impl!r}, "
+        f"local_tokens={b_l * s_l}, H={h_dim}, V={v_dim}, w_embed_axes={embed_entry!r})",
+    )
+    per_tok = tk.linear_softmax_cross_entropy_loss(
+        x_flat,
+        t_safe,
+        w_full,
+        reduction="none",
+        implementation=impl,
+    )
+    return per_tok.reshape(b_l, s_l).astype(jnp.float32)
+
+  mask_aligned: jax.Array | None = mask
+  if active_mesh is None or (batch_entry is None and length_entry is None and embed_entry is None):
+    per_tok = _per_shard(hidden_states, targets, mask, lm_head_kernel)
+  else:
+    h_spec = P(batch_entry, length_entry, None)
+    t_spec = P(batch_entry, length_entry)
+    m_spec = t_spec if mask is not None else None
+    w_spec = P(embed_entry, None)
+    h_in = ensure_explicit_spec(hidden_states, h_spec, active_mesh)
+    t_in = ensure_explicit_spec(targets, t_spec, active_mesh)
+    m_in = ensure_explicit_spec(mask, m_spec, active_mesh)
+    w_in = ensure_explicit_spec(lm_head_kernel, w_spec, active_mesh)
+    mask_aligned = m_in
+    per_tok = jax.shard_map(
+        _per_shard,
+        mesh=active_mesh,
+        in_specs=(h_spec, t_spec, m_spec, w_spec),
+        out_specs=t_spec,
+        check_vma=False,
+    )(h_in, t_in, m_in, w_in)
+
+  if mask_aligned is not None:
+    m_f32 = mask_aligned.astype(jnp.float32)
+    loss_sum = jnp.sum(per_tok * m_f32)
+    if reduction == "sum":
+      return loss_sum.astype(jnp.float32)
+    return (loss_sum / jnp.maximum(jnp.sum(m_f32), 1.0)).astype(jnp.float32)
+
+  loss_sum = jnp.sum(per_tok)
+  if reduction == "sum":
+    return loss_sum.astype(jnp.float32)
+  return (loss_sum / jnp.array(float(targets.size), dtype=jnp.float32)).astype(jnp.float32)

@@ -892,6 +892,13 @@ class LogitsAndLoss(BaseModel):
       False,
       description="All gather the output head weight once before the tiled loss so the backward reuses it.",
   )
+  use_tokamax_linear_ce: bool = Field(
+      False,
+      description=(
+          "Use Tokamax Pallas fused linear softmax cross-entropy loss in m3 models on TPU when eligible "
+          "(TPU gen >= 5, unsharded vocab, z_loss_multiplier=0, num_vocab_tiling=1)."
+      ),
+  )
 
 
 class Attention(BaseModel):
