@@ -2679,6 +2679,15 @@ class Qwen3_8FlashNext(BaseModel):
           " correlated keys with weak decay); 'solve' uses jax.scipy.linalg.solve_triangular as the reference path."
       ),
   )
+  gdn_kernel_backend: Literal["auto", "tokamax", "jax"] = Field(
+      "auto",
+      description=(
+          "Qwen3.8 GDN training-prefill execution backend (single-step decode and stateful calls always use the"
+          " JAX path): 'auto' (default) dispatches to Tokamax Mosaic TPU on TPU gen >= 6 when"
+          " tokamax.ops.gated_delta_net is available and falls back to pure-JAX chunked GDN elsewhere;"
+          " 'tokamax' fails closed if Tokamax TPU GDN cannot run; 'jax' forces the pure-JAX chunked GDN path."
+      ),
+  )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",
       description=(
