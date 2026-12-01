@@ -628,6 +628,57 @@ class PlannerDrivenReplicaWeightsTpuTest(parameterized.TestCase):
     tol = 1e-2 if compute_dtype == jnp.bfloat16 else 1e-5
     np.testing.assert_allclose(np.asarray(dw), g_ref[:, :local] + dw_rep_ref, rtol=tol, atol=tol)
 
+  @parameterized.named_parameters(
+      ("e32_tk17_masked", 4, 32, 1, 1, 17, True),
+      ("e128_tk1000_masked", 8, 128, 2, 2, 1000, True),
+      ("e256_tk32768", 16, 256, 2, 4, 32768, False),
+      ("e512_tk32768", 32, 512, 4, 4, 32768, False),
+  )
+  def test_physical_route_fn_compiles_without_token_gather_tpu(
+      self, num_ep, num_experts, num_replicas, max_send, tk, use_mask
+  ):
+    """Verifies Pallas VMEM LUT matches `[EP, E]` LUT bitwise and eliminates HBM `gather_fusion` on TPU."""
+    devs = jax.devices()
+    if len(devs) < 4:
+      self.skipTest(f"Requires 4 TPU devices, got {len(devs)}.")
+    local = num_experts // num_ep
+    rng = np.random.default_rng(7 + num_ep + num_experts + tk)
+    counts = rng.integers(0, 10, size=(num_ep, num_experts), dtype=np.int32)
+    counts[:, :local] += 400
+    counts[:, local : 2 * local] += 250
+    plan = mrp.compute_plan_iter(jnp.asarray(counts), num_ep, num_replicas, max_send)
+    flat_logical = jnp.asarray(rng.integers(0, num_experts, size=(tk,), dtype=np.int32))
+    valid_mask = None
+    if use_mask:
+      valid_mask = jnp.asarray(rng.random(tk) > 0.2)
+      raw = np.asarray(flat_logical).copy()
+      masked_idx = np.flatnonzero(~np.asarray(valid_mask))
+      if masked_idx.size > 0:
+        raw[masked_idx[::2]] = -1
+        raw[masked_idx[1::2]] = num_experts + 5
+      flat_logical = jnp.asarray(raw, dtype=jnp.int32)
+    shard_id = jnp.int32(3)
+
+    ref_fn = jax.jit(lambda p, sid, fl: p.route_table[sid][jnp.clip(fl, 0, num_experts - 1)])
+    opt_fn = jax.jit(lambda p, sid, fl, vm: mrp.map_logical_to_physical(p, sid, fl, num_experts, valid_mask=vm))
+
+    ref_compiled = ref_fn.lower(plan, shard_id, flat_logical).compile()
+    opt_compiled = opt_fn.lower(plan, shard_id, flat_logical, valid_mask).compile()
+
+    opt_hlo = opt_compiled.as_text()
+    self.assertIn("tpu_custom_call", opt_hlo)
+    opt_token_gathers = [l for l in opt_hlo.splitlines() if ("gather" in l and f"s32[{tk}]" in l)]
+    self.assertEmpty(opt_token_gathers, f"Unexpected token gather in compiled TPU HLO: {opt_token_gathers}")
+
+    for s in range(num_ep):
+      sid = jnp.int32(s)
+      got = np.asarray(opt_compiled(plan, sid, flat_logical, valid_mask))
+      ref = np.asarray(ref_compiled(plan, sid, flat_logical))
+      if valid_mask is not None:
+        home = (np.asarray(flat_logical) // local) * plan.num_slots + (np.asarray(flat_logical) % local)
+        ref = np.where(np.asarray(valid_mask), ref, home)
+      np.testing.assert_array_equal(got, ref)
+
 
 if __name__ == "__main__":
   absltest.main()

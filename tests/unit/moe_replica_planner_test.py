@@ -316,6 +316,45 @@ class ReplicaPlannerTest(parameterized.TestCase):
     loads_big_after = _device_loads(counts_big, plan_big.route_table, plan_big.num_slots)
     self.assertLess(loads_big_after[0], 1390.0 - 200.0)
 
+  @parameterized.named_parameters(
+      ("ep4_e32_r1_tk17_masked", 4, 32, 1, 1, 17, True),
+      ("ep8_e64_r2_tk1000_masked", 8, 64, 2, 2, 1000, True),
+      ("ep16_e256_r2_maxsend4", 16, 256, 2, 4, 8192, False),
+      ("ep32_e512_r4_tk32768", 32, 512, 4, 4, 32768, False),
+  )
+  def test_map_logical_to_physical_matches_route_table_bitwise(
+      self, num_ep, num_experts, num_replicas, max_send, tk, use_mask
+  ):
+    """Proves bitwise equality vs `[EP, E]` LUT gather across skewed/masked edge cases."""
+    rng = np.random.default_rng(num_ep * 100 + num_experts + num_replicas + tk)
+    counts = rng.integers(0, 12, size=(num_ep, num_experts), dtype=np.int32)
+    local = num_experts // num_ep
+    counts[:, :local] += 200
+    counts[:, local : 2 * local] += 120
+    plan = mrp.compute_plan_iter(jnp.asarray(counts), num_ep, num_replicas, max_send)
+
+    flat_logical = jnp.asarray(rng.integers(0, num_experts, size=(tk,), dtype=np.int32))
+    valid_mask = None
+    if use_mask:
+      valid_mask = jnp.asarray(rng.random(tk) > 0.2)
+      # Inject out-of-range logical IDs on masked slots to verify safe clamping/masking.
+      raw = np.asarray(flat_logical).copy()
+      masked_idx = np.flatnonzero(~np.asarray(valid_mask))
+      if masked_idx.size > 0:
+        raw[masked_idx[::2]] = -1
+        raw[masked_idx[1::2]] = num_experts + 5
+      flat_logical = jnp.asarray(raw, dtype=jnp.int32)
+
+    fn = jax.jit(lambda p, sid, fl, vm: mrp.map_logical_to_physical(p, sid, fl, num_experts, valid_mask=vm))
+    for shard_id in range(num_ep):
+      got = fn(plan, jnp.int32(shard_id), flat_logical, valid_mask)
+      safe = jnp.clip(flat_logical, 0, num_experts - 1)
+      ref = plan.route_table[shard_id][safe]
+      if valid_mask is not None:
+        home = (flat_logical // local) * plan.num_slots + (flat_logical % local)
+        ref = jnp.where(valid_mask, ref, home)
+      np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
 
 if __name__ == "__main__":
   absltest.main()

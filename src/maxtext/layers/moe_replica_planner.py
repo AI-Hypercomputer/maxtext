@@ -38,6 +38,8 @@ once with identical weights. Replica weights are moved by `moe_replica_weights`.
 
 from flax import struct
 import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 
 
@@ -71,6 +73,71 @@ def identity_route_table(num_ep, num_experts, num_replicas):
   e = jnp.arange(num_experts, dtype=jnp.int32)
   phys = (e // local) * (local + num_replicas) + e % local
   return jnp.broadcast_to(phys[None, :], (num_ep, num_experts))
+
+
+def _pallas_vmem_lut(row, flat_logical, num_experts):
+  """Looks up `[tk]` expert IDs in a `[E]` table resident in TPU VMEM via 128-lane vector gather."""
+  tk = flat_logical.shape[0]
+  if tk == 0:
+    return jnp.empty((0,), dtype=jnp.int32)
+  k_chunks = (num_experts + 127) // 128
+  e_pad = k_chunks * 128
+  row_p = jnp.pad(row, (0, e_pad - row.shape[0])) if row.shape[0] < e_pad else row
+  # Repeat each 128-lane chunk across 8 sublanes so VMEM loads match native (8, 128) TPU tiles.
+  tbl_tiled = jnp.repeat(row_p.reshape(k_chunks, 1, 128), 8, axis=1).reshape(k_chunks * 8, 128)
+  block_rows = min(64, max(8, ((tk + 1023) // 1024) * 8))
+  block_tk = block_rows * 128
+  pad_tk = (-tk) % block_tk
+  fl_p = jnp.pad(flat_logical, (0, pad_tk)) if pad_tk else flat_logical
+  fl_2d = fl_p.reshape(-1, 128)
+  n_blocks = fl_2d.shape[0] // block_rows
+
+  def kernel(tbl_ref, idx_ref, out_ref):
+    idx = idx_ref[...]
+    lane = idx & 127
+    chunk = idx >> 7
+    tbl_all = tbl_ref[...]
+    acc = None
+    for k in range(k_chunks):
+      row_k = tbl_all[8 * k : 8 * (k + 1), :]
+      row_b = jnp.tile(row_k, (block_rows // 8, 1)) if block_rows > 8 else row_k
+      vals = jnp.take_along_axis(row_b, lane, axis=-1, mode="promise_in_bounds", wrap_negative_indices=False)
+      acc = vals if k == 0 else jnp.where(chunk == k, vals, acc)
+    out_ref[...] = acc
+
+  out_2d = pl.pallas_call(
+      kernel,
+      out_shape=jax.ShapeDtypeStruct(fl_2d.shape, jnp.int32),
+      grid=(n_blocks,),
+      in_specs=[
+          pl.BlockSpec((k_chunks * 8, 128), lambda _: (0, 0)),
+          pl.BlockSpec((block_rows, 128), lambda i: (i, 0)),
+      ],
+      out_specs=pl.BlockSpec((block_rows, 128), lambda i: (i, 0)),
+      compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+  )(tbl_tiled, fl_2d)
+  return out_2d.reshape(-1)[:tk]
+
+
+def map_logical_to_physical(plan, expert_shard_id, flat_logical, num_experts, valid_mask=None):
+  """Maps `[T*k]` logical experts to physical slots via TPU VMEM LUT (or direct lookup off-TPU)."""
+  num_ep = plan.route_table.shape[0]
+  local = num_experts // num_ep
+  if plan.num_replicas == 0 or num_ep == 1:
+    return ((flat_logical // local) * plan.num_slots + (flat_logical % local)).astype(jnp.int32)
+  row = plan.route_table[expert_shard_id]
+  # Clamp/mask indices before VMEM gather so padded/masked slots stay in-bounds under promise_in_bounds.
+  safe_logical = jnp.clip(flat_logical, 0, num_experts - 1).astype(jnp.int32)
+  if valid_mask is not None:
+    safe_logical = jnp.where(valid_mask, safe_logical, 0)
+  if jax.default_backend() == "tpu":
+    phys = _pallas_vmem_lut(row, safe_logical, num_experts)
+  else:
+    phys = row[safe_logical]
+  if valid_mask is not None:
+    home_phys = ((flat_logical // local) * plan.num_slots + (flat_logical % local)).astype(jnp.int32)
+    phys = jnp.where(valid_mask, phys, home_phys)
+  return phys
 
 
 def _finalize_plan(rep_e, rep_mask, num_ep, num_experts, r_slots, max_send):
