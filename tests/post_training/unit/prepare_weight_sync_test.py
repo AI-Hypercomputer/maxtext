@@ -413,6 +413,45 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.assertIsNotNone(engine._weight_converter)
     self.assertEqual(engine._weight_converter._direct._resolve_target_dtype(), jnp.bfloat16)
 
+  def test_checksums_gated_on_verify_weights_not_weight_sync_debug(self):
+    mock_sync = mock.MagicMock()
+    mock_sync.active = True
+    mock_sync.release_buffers.return_value = 0
+    mock_sync.work_unit_metadata_all.return_value = [self._make_dummy_metadata(num_vars=2)]
+    mock_sync.checksums.return_value = {"p0": "abc"}
+    self.engine._weight_converter.convert.return_value = {"p0": 0}
+
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync):
+      self.engine._config = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="test_verify_weights_off_debug_on",
+          scan_layers=False,
+          num_decoder_layers=2,
+          param_scan_axis=1,
+          inhomogeneous_layer_cycle_interval=1,
+          weight_sync_debug=True,
+          enable_checkpointing=False,
+      )
+      with mock.patch.dict(os.environ, {"VERIFY_WEIGHTS": "false"}):
+        self.engine.prepare_weight_sync()
+      mock_sync.checksums.assert_not_called()
+
+      # Advance train_step so prepare_weight_sync() stages again instead of taking the same-step reuse fast path.
+      self.engine._train_step = 1
+      self.engine._config = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="test_verify_weights_on_debug_off",
+          scan_layers=False,
+          num_decoder_layers=2,
+          param_scan_axis=1,
+          inhomogeneous_layer_cycle_interval=1,
+          weight_sync_debug=False,
+          enable_checkpointing=False,
+      )
+      with mock.patch.dict(os.environ, {"VERIFY_WEIGHTS": "true"}):
+        self.engine.prepare_weight_sync()
+      mock_sync.checksums.assert_called_once()
+
 
 if __name__ == "__main__":
   absltest.main()

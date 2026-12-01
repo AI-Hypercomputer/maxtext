@@ -2278,20 +2278,40 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertTrue(t._compiled)
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
 
+  def test_strip_metadata(self):
+    """`_strip_metadata` clears dataclass `metadata` fields and leaves plain dicts untouched."""
+    plain_batch = {"inputs": np.zeros((2, 4), dtype=np.int32)}
+    self.assertIs(maxtext_engine._strip_metadata(plain_batch), plain_batch)
+    self.assertEqual(maxtext_engine._strip_metadata(DummyPayload(metadata={"tag": object()})).metadata, {})
+
   def test_compile_expands_routed_experts_placeholder_from_config(self):
-    """`compile()` expands a `(B, S, 0, 0)` `routed_experts` placeholder using config."""
-    # pyconfig objects are read-only, so build a config with the routing dims instead
-    # of mutating `self.mock_config`.
-    config = self.setup_config(override_model_config=True, base_num_decoder_layers=3, num_experts_per_tok=4)
+    """`compile()` expands and encodes `(B, S, 0, 0)` `routed_experts` placeholders.
+
+    `DummyNNXModel` defines no `.config` attribute, exercising `resolve_dummy_routed_experts`'s
+    fallback to `self._config` alongside `routed_experts_encode_fn`.
+    """
+    config = self.setup_config(
+        override_model_config=True,
+        base_num_decoder_layers=3,
+        num_experts_per_tok=4,
+        num_experts=16,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+    )
     t = maxtext_engine.MaxTextTrainingEngine(config)
-    seen_shapes = []
+    seen_avals = []
 
     def _loss_fn(model, routed_experts):
-      seen_shapes.append(routed_experts.shape)
+      seen_avals.append((routed_experts.shape, routed_experts.dtype))
       return abstract_engine.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0 + jnp.sum(routed_experts) * 0.0,
           denominator=jnp.array(4.0),
       )
+
+    def _encode_fn(arr, *, num_experts):
+      self.assertEqual(arr.shape, (2, 8, 3, 4))
+      self.assertEqual(num_experts, 16)
+      return arr.astype(np.uint8)
 
     t.with_loss_fn(_loss_fn)
     t.with_gen_model_input_fn(lambda payload: {"routed_experts": payload.routed_experts})
@@ -2303,14 +2323,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         completion_mask=np.ones((2, 5), dtype=np.int32),
         advantages=np.zeros((2,), dtype=np.float32),
         routed_experts=np.empty((2, 8, 0, 0), dtype=np.int16),
+        metadata={"routed_experts_encode_fn": _encode_fn, "step_tag": object()},
     )
     t.compile(dummy_payload)
     self.assertTrue(t._compiled)
-    self.assertIn((2, 8, 3, 4), seen_shapes)
+    self.assertIn(((2, 8, 3, 4), jnp.dtype(jnp.uint8)), seen_avals)
 
     real_payload = dataclasses.replace(
         dummy_payload,
-        routed_experts=np.zeros((2, 8, 3, 4), dtype=np.int16),
+        routed_experts=np.zeros((2, 8, 3, 4), dtype=np.uint8),
+        metadata={"step_tag": object()},
     )
     with mock.patch.object(t, "_compile_for_batch", wraps=t._compile_for_batch) as mock_compile:
       t.fwd_bwd(real_payload)
