@@ -91,10 +91,16 @@ jobs:
       # Live label-derived scheduling flags (re-runs reuse the original webhook payload, so labels are read via API).
       is_scheduled_run: ${{ steps.check.outputs.is_scheduled_run }}
       newly_added_only: ${{ steps.check.outputs.newly_added_only }}
+      # Precomputed shard counts, runner labels, durations, and changed tests (eliminates per-flavor Setup Parameters jobs).
+      test_plan: ${{ steps.test_plan.outputs.test_plan }}
+      test_durations_uploaded: ${{ steps.upload_metadata.outputs.artifact-id != '' && steps.test_plan.outputs.durations_written == 'true' }}
+      changed_tests_uploaded: ${{ steps.upload_metadata.outputs.artifact-id != '' && steps.test_plan.outputs.changed_tests_written == 'true' }}
+      ci_test_metadata_artifact: ${{ steps.upload_metadata.outputs.artifact-id != '' && format('ci-test-metadata-{0}', github.run_id) || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
+          filter: blob:none
           ref: ${{ inputs.maxtext_sha || github.sha }}
           persist-credentials: false
       - name: Check for Code Changes
@@ -124,6 +130,78 @@ jobs:
             echo "tpu_post_train_deps_tag=${tpu_post}"
             echo "gpu_pre_train_deps_tag=${gpu_pre}"
           } >> "$GITHUB_OUTPUT"
+      - name: Prepare CI test plan and metadata
+        id: test_plan
+        if: steps.check.outputs.run_tests == 'true'
+        shell: bash
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          IS_SCHEDULED_RUN: ${{ steps.check.outputs.is_scheduled_run || 'false' }}
+          CPU_RUNNER_SPLIT: ${{ vars.MAXTEXT_CPU_RUNNER_SPLIT || 'false' }}
+          TPU7X_NEWLY_ADDED_ONLY: ${{ steps.check.outputs.newly_added_only || 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-test-metadata
+          baseline_downloaded=false
+          durations_written=false
+          CANDIDATE_URLS=(
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/gh-pages/dev/bench/per_test_baseline.json"
+          )
+          if [ "${GITHUB_REPOSITORY}" != "AI-Hypercomputer/maxtext" ]; then
+            CANDIDATE_URLS+=("https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/gh-pages/dev/bench/per_test_baseline.json")
+          fi
+          for URL in "${CANDIDATE_URLS[@]}"; do
+            if curl -sSf -H "User-Agent: github-actions" "${URL}" -o per_test_baseline.json; then
+              echo "Downloaded baseline durations from: ${URL}"
+              baseline_downloaded=true
+              break
+            fi
+          done
+          if [ "${baseline_downloaded}" = "true" ]; then
+            TEST_PLAN=$(python3 tools/dev/prepare_ci_test_plan.py \
+              --baseline per_test_baseline.json \
+              --output-dir ci-test-metadata \
+              --cpu-runner-split "${CPU_RUNNER_SPLIT}" \
+              --tpu7x-newly-added-only "${TPU7X_NEWLY_ADDED_ONLY}")
+            if compgen -G "ci-test-metadata/*.test_durations" >/dev/null; then
+              durations_written=true
+            else
+              echo "Warning: Baseline JSON produced no .test_durations files; shards will fall back to equal weights."
+            fi
+          else
+            echo "Warning: Could not download per_test_baseline.json; falling back to default worker counts."
+            TEST_PLAN=$(python3 tools/dev/prepare_ci_test_plan.py \
+              --cpu-runner-split "${CPU_RUNNER_SPLIT}" \
+              --tpu7x-newly-added-only "${TPU7X_NEWLY_ADDED_ONLY}")
+          fi
+
+          changed_tests_written=false
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${IS_SCHEDULED_RUN}" != "true" ]; then
+            if python3 tests/utils/newly_added_detection.py \
+              --base "${GITHUB_BASE_REF:-main}" \
+              --write-json ci-test-metadata/changed_tests.json >/dev/null; then
+              changed_tests_written=true
+            else
+              echo "Warning: Precomputing changed_tests.json failed; shards will fall back to full git diff."
+            fi
+          fi
+          {
+            echo "test_plan=${TEST_PLAN}"
+            echo "durations_written=${durations_written}"
+            echo "changed_tests_written=${changed_tests_written}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload CI test metadata
+        id: upload_metadata
+        if: steps.check.outputs.run_tests == 'true' && (steps.test_plan.outputs.durations_written == 'true' || steps.test_plan.outputs.changed_tests_written == 'true')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ci-test-metadata-${{ github.run_id }}
+          path: ci-test-metadata/
+          if-no-files-found: ignore
+          # Re-runs of a failed shard re-download this artifact, and GitHub allows re-runs for 30 days.
+          retention-days: 30
 
   code_quality_check:
     # Copybara matches "Code Quality Check / Pre-commit Linters"; keep this job name in sync.
@@ -306,7 +384,7 @@ jobs:
     name: Build MaxText Package
     needs: [analyze_code_changes]
     # Run in parallel with code quality, docs, and dev tests so wheel building stays off the PR critical path;
-    # gate_test_run and maxtext_jupyter_notebooks gate test/notebook jobs on code quality and dev tests on PRs,
+    # test and notebook jobs gate on code quality and dev tests on PRs,
     # while docs_build_check runs in parallel and remains required in all_tests_passed.
     if: |
       !cancelled() &&
@@ -342,43 +420,25 @@ jobs:
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-  gate_test_run:
-    name: Gate and Formalize Parameters
-    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package]
+  # The TPU/GPU jobs below (and maxtext_jupyter_notebooks above) also require `run_heavy_tests`
+  # from the heavy-test gate in analyze_code_changes.sh. If you add a heavy TPU/GPU job or change the
+  # flags a heavy job depends on, update the gate's "only a change that needs the heavy suites" rule too.
+  # Every test job gates directly on code_quality_check + dev_tests (on PRs) and build_and_upload_maxtext_package,
+  # avoiding a separate serial gate_test_run ubuntu-latest hop.
+  tpu-pretrain-tests:
+    name: TPU Pretrain Tests
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_pre_train]
     if: |
       !cancelled() &&
+      needs.analyze_code_changes.result == 'success' &&
       needs.analyze_code_changes.outputs.run_tests == 'true' &&
+      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true' &&
+      needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
       needs.build_and_upload_maxtext_package.result == 'success' &&
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
       ))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      total_workers: ${{ steps.set-params.outputs.total_workers }}
-      worker_groups: ${{ steps.set-params.outputs.worker_groups }}
-      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
-    steps:
-      - id: set-params
-        name: Formalize Test Suite Parameters
-        run: |
-          TPU_UNIT_TOTAL_WORKERS=2
-          TPU_UNIT_WORKER_GROUPS='[1, 2]'
-          echo "total_workers=${TPU_UNIT_TOTAL_WORKERS}" >> "$GITHUB_OUTPUT"
-          echo "worker_groups=${TPU_UNIT_WORKER_GROUPS}" >> "$GITHUB_OUTPUT"
-
-  # The TPU/GPU jobs below (and maxtext_jupyter_notebooks above) also require `run_heavy_tests`
-  # from the heavy-test gate in analyze_code_changes.sh. If you add a heavy TPU/GPU job or change the
-  # flags a heavy job depends on, update the gate's "only a change that needs the heavy suites" rule too.
-  tpu-pretrain-tests:
-    name: TPU Pretrain Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train]
-    if: |
-      !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
-      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_heavy_tests == 'true'
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -392,16 +452,28 @@ jobs:
             && needs.resolve_deps_images.outputs.tpu_pre_train_image
             || 'maxtext-unit-test-tpu:py312-bookworm' }}
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      worker_groups_json: ${{ toJSON(fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].worker_groups) }}
+      total_workers: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].total_workers }}
+      cloud_runner: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].cloud_runner }}
+      test_durations_uploaded: ${{ needs.analyze_code_changes.outputs.test_durations_uploaded == 'true' }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   tpu-posttrain-tests:
     name: TPU Posttrain Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_post_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_post_train]
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
       needs.analyze_code_changes.outputs.run_posttrain_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_heavy_tests == 'true'
+      needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -415,22 +487,32 @@ jobs:
             && needs.resolve_deps_images.outputs.tpu_post_train_image
             || 'maxtext-unit-test-tpu:py312-bookworm' }}
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
-
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      worker_groups_json: ${{ toJSON(fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].worker_groups) }}
+      total_workers: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].total_workers }}
+      cloud_runner: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].cloud_runner }}
+      test_durations_uploaded: ${{ needs.analyze_code_changes.outputs.test_durations_uploaded == 'true' }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   tpu7x-tests:
     name: TPU7X Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train]
     # TPU7X runners are scarce. A pull request without the scheduled-only or run-tpu7x label runs only the flavors
     # that run a test it touched (tpu7x_flavors), each on one worker and with only those tests (newly_added_only),
     # and skips this job when there are none. Every other run gets all three flavors.
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
       needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
-      (github.event_name != 'pull_request' ||
-        needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
-        needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true')
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success' &&
+        (needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
+          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true')
+      ))
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -451,16 +533,28 @@ jobs:
                 || 'maxtext-unit-test-tpu:py312-bookworm') }}
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
       newly_added_only: ${{ needs.analyze_code_changes.outputs.newly_added_only == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      worker_groups_json: ${{ toJSON(fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].worker_groups) }}
+      total_workers: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].total_workers }}
+      cloud_runner: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].cloud_runner }}
+      test_durations_uploaded: ${{ needs.analyze_code_changes.outputs.test_durations_uploaded == 'true' }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   gpu-tests:
     name: GPU Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_gpu_pre_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_gpu_pre_train]
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
       needs.analyze_code_changes.outputs.run_gpu_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_heavy_tests == 'true'
+      needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     strategy:
       fail-fast: false
       matrix:
@@ -474,15 +568,27 @@ jobs:
             && needs.resolve_deps_images.outputs.gpu_pre_train_image
             || 'maxtext-unit-test-cuda12:py312' }}
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      worker_groups_json: ${{ toJSON(fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].worker_groups) }}
+      total_workers: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].total_workers }}
+      cloud_runner: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].cloud_runner }}
+      test_durations_uploaded: ${{ needs.analyze_code_changes.outputs.test_durations_uploaded == 'true' }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   cpu-pretrain-tests:
     name: CPU Pretrain Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_pre_train]
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
-      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true'
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
+      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -496,15 +602,27 @@ jobs:
             && needs.resolve_deps_images.outputs.tpu_pre_train_image
             || 'maxtext-unit-test-tpu:py312-bookworm' }}
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      worker_groups_json: ${{ toJSON(fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].worker_groups) }}
+      total_workers: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].total_workers }}
+      cloud_runner: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].cloud_runner }}
+      test_durations_uploaded: ${{ needs.analyze_code_changes.outputs.test_durations_uploaded == 'true' }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   cpu-posttrain-tests:
     name: CPU Posttrain Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_post_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_post_train]
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
-      needs.analyze_code_changes.outputs.run_posttrain_tests == 'true'
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
+      needs.analyze_code_changes.outputs.run_posttrain_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -518,23 +636,38 @@ jobs:
             && needs.resolve_deps_images.outputs.tpu_post_train_image
             || 'maxtext-unit-test-tpu:py312-bookworm' }}
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      worker_groups_json: ${{ toJSON(fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].worker_groups) }}
+      total_workers: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].total_workers }}
+      cloud_runner: ${{ fromJSON(needs.analyze_code_changes.outputs.test_plan)[matrix.flavor].cloud_runner }}
+      test_durations_uploaded: ${{ needs.analyze_code_changes.outputs.test_durations_uploaded == 'true' }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   decoupled_tests:
     name: Targeted Decoupled Tests
-    needs: [gate_test_run, analyze_code_changes]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package]
     # DECOUPLE_GCLOUD=TRUE only exercises offline code paths when Google Cloud packages are absent.
     # Running in a dedicated ubuntu-latest job keeps uv cache restore and venv setup off cpu-unit shard 1.
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
-      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true'
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
+      needs.analyze_code_changes.outputs.run_pretrain_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
     env:
       JAX_PLATFORMS: "cpu"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
       # Match cpu-unit's 4 virtual CPU devices so multi-device decoupled_target tests (e.g. checkpointing_test)
       # still run, and disable post-HLO CPU backend optimization passes for faster test compiles.
       XLA_FLAGS: >-
@@ -542,13 +675,14 @@ jobs:
         --xla_backend_optimization_level=0
         --xla_llvm_disable_expensive_passes=true
         --xla_cpu_parallel_codegen_split_count=1
+        --xla_cpu_multi_thread_eigen=false
     steps:
       - name: Checkout MaxText
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Keep `inputs.maxtext_sha || github.sha` (matching dev_tests and build_package.yml, which echoes it
-          # verbatim) instead of `needs.gate_test_run.outputs.maxtext_sha`: CodeQL flags dynamic job-output refs
-          # before `actions/cache` as potential cache poisoning on workflow_dispatch/schedule.
+          # verbatim) instead of `needs.build_and_upload_maxtext_package.outputs.maxtext_sha`: CodeQL flags dynamic
+          # job-output refs before `actions/cache` as potential cache poisoning on workflow_dispatch/schedule.
           ref: ${{ inputs.maxtext_sha || github.sha }}
           persist-credentials: false
       - name: Download the maxtext wheel
@@ -623,17 +757,23 @@ jobs:
 
   maxtext_tpu_pathways_unit_tests:
     name: TPU Pathways Unit Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_pre_train]
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
       needs.analyze_code_changes.outputs.run_pathways_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_heavy_tests == 'true'
+      needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     uses: ./.github/workflows/run_pathways_tests.yml
     strategy:
-        fail-fast: false
-        matrix:
-          group: ${{ fromJSON(needs.gate_test_run.outputs.worker_groups || '[1, 2]') }}
+      fail-fast: false
+      matrix:
+        group: [1, 2]
     with:
       device_type: tpu
       device_name: v6e-4
@@ -649,23 +789,31 @@ jobs:
       tf_force_gpu_allow_growth: false
       container_resource_option: "--init --privileged"
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
-      total_workers: ${{ needs.gate_test_run.outputs.total_workers || '2' }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+      total_workers: '2'
       worker_group: ${{ matrix.group }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   maxtext_tpu_pathways_integration_tests:
     name: TPU Pathways Integration Tests
-    needs: [gate_test_run, analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train]
+    needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_pre_train]
     if: |
       !cancelled() &&
-      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
       needs.analyze_code_changes.outputs.run_pathways_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_heavy_tests == 'true'
+      needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.code_quality_check.result == 'success' &&
+        needs.dev_tests.result == 'success'
+      ))
     uses: ./.github/workflows/run_pathways_tests.yml
     strategy:
-        fail-fast: false
-        matrix:
-          group: [1, 2]
+      fail-fast: false
+      matrix:
+        group: [1, 2]
     with:
       device_type: tpu
       device_name: v6e-4
@@ -681,15 +829,17 @@ jobs:
       tf_force_gpu_allow_growth: false
       container_resource_option: "--init --privileged"
       is_scheduled_run: ${{ needs.analyze_code_changes.outputs.is_scheduled_run == 'true' }}
-      maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
       total_workers: '2'
       worker_group: ${{ matrix.group }}
+      ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
+      changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
   all_tests_passed:
     # auto_label_pr.yml and Copybara match this check name; Copybara imports a "pull ready" PR once any run of it
     # passed on the PR's head commit. Keep this job name in sync.
     name: All Required Tests Passed
-    needs: [analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train, build_deps_gpu_pre_train, build_and_upload_maxtext_package, dev_tests, gate_test_run, tpu-pretrain-tests, tpu-posttrain-tests, tpu7x-tests, gpu-tests, cpu-pretrain-tests, cpu-posttrain-tests, decoupled_tests, maxtext_tpu_pathways_unit_tests, maxtext_tpu_pathways_integration_tests, code_quality_check, docs_build_check]
+    needs: [analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train, build_deps_gpu_pre_train, build_and_upload_maxtext_package, dev_tests, tpu-pretrain-tests, tpu-posttrain-tests, tpu7x-tests, gpu-tests, cpu-pretrain-tests, cpu-posttrain-tests, decoupled_tests, maxtext_tpu_pathways_unit_tests, maxtext_tpu_pathways_integration_tests, code_quality_check, docs_build_check]
     if: always()  # must fail, not skip, on cancel: skipped required checks count as passing
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -706,7 +856,6 @@ jobs:
           echo "Code Quality result: ${NEEDS_CODE_QUALITY_CHECK_RESULT}"
           echo "Docs Build result: ${NEEDS_DOCS_BUILD_CHECK_RESULT}"
           echo "Dev Tests result: ${NEEDS_DEV_TESTS_RESULT}"
-          echo "Gate result: ${NEEDS_GATE_TEST_RUN_RESULT}"
           echo "TPU Pretrain Tests result: ${NEEDS_TPU_PRETRAIN_TESTS_RESULT}"
           echo "TPU Posttrain Tests result: ${NEEDS_TPU_POSTTRAIN_TESTS_RESULT}"
           echo "TPU7X Tests (Matrix) result: ${NEEDS_TPU7X_TESTS_RESULT}"
@@ -748,7 +897,6 @@ jobs:
           NEEDS_CODE_QUALITY_CHECK_RESULT: ${{ needs.code_quality_check.result }}
           NEEDS_DOCS_BUILD_CHECK_RESULT: ${{ needs.docs_build_check.result }}
           NEEDS_DEV_TESTS_RESULT: ${{ needs.dev_tests.result }}
-          NEEDS_GATE_TEST_RUN_RESULT: ${{ needs.gate_test_run.result }}
           NEEDS_CPU_PRETRAIN_TESTS_RESULT: ${{ needs.cpu-pretrain-tests.result }}
           NEEDS_CPU_POSTTRAIN_TESTS_RESULT: ${{ needs.cpu-posttrain-tests.result }}
           NEEDS_DECOUPLED_TESTS_RESULT: ${{ needs.decoupled_tests.result }}

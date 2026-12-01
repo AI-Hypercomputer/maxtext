@@ -628,3 +628,68 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
       change={"src/maxtext/train.py": "# changed\n"},
   )
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
+
+
+def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):
+  """`--write-json` + `MAXTEXT_CHANGED_TESTS_FILE` serves `get_changed_tests()` and `--flavor` without git."""
+  out_json = tmp_path / "changed_tests.json"
+  touched = {
+      ("tests/unit/a_test.py", "test_tpu"): frozenset({"tpu_only", "scheduled_only"}),
+      ("tests/unit/b_test.py", "test_cpu"): frozenset({"cpu_only"}),
+  }
+  newly_added_detection.write_touched_tests_json(str(out_json), touched)
+
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(out_json))
+  monkeypatch.setattr(
+      newly_added_detection,
+      "_diff_against_base",
+      lambda base: (_ for _ in ()).throw(AssertionError(f"unexpected git diff against {base}")),
+  )
+
+  assert newly_added_detection.get_changed_tests() == {
+      ("tests/unit/a_test.py", "test_tpu"),
+      ("tests/unit/b_test.py", "test_cpu"),
+  }
+  monkeypatch.chdir(REPO_ROOT)
+  assert newly_added_detection.main(["--flavor", "tpu7x-unit"]) == 0
+  assert capsys.readouterr().out.strip().splitlines() == ["tests/unit/a_test.py::test_tpu"]
+
+
+def test_precomputed_changed_tests_file_empty_list_skips_git_diff(tmp_path, monkeypatch):
+  """An empty precomputed `{"tests": []}` file still short-circuits git diff cleanly."""
+  out_json = tmp_path / "empty.json"
+  newly_added_detection.write_touched_tests_json(str(out_json), {})
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(out_json))
+  monkeypatch.setattr(
+      newly_added_detection,
+      "_diff_against_base",
+      lambda base: (_ for _ in ()).throw(AssertionError(f"unexpected git diff against {base}")),
+  )
+  assert newly_added_detection.get_changed_tests() == set()
+
+
+def test_precomputed_changed_tests_file_falls_back_on_missing_or_corrupt_json(tmp_path, monkeypatch):
+  """Missing or corrupt MAXTEXT_CHANGED_TESTS_FILE falls back cleanly to local git diff."""
+  diff_calls = []
+  monkeypatch.setattr(newly_added_detection, "_diff_against_base", lambda base: diff_calls.append(base) or "")
+  for bad_path in (tmp_path / "does_not_exist.json", tmp_path / "corrupt.json"):
+    if bad_path.name == "corrupt.json":
+      bad_path.write_text("{not valid json", encoding="utf-8")
+    diff_calls.clear()
+    monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(bad_path))
+    assert newly_added_detection.get_changed_tests() == set()
+    assert len(diff_calls) == 1
+
+
+def test_cli_write_json_bypasses_existing_env_var(tmp_path, monkeypatch):
+  """`main(['--write-json', ...])` computes a fresh git diff even if MAXTEXT_CHANGED_TESTS_FILE is set."""
+  stale_json = tmp_path / "stale.json"
+  newly_added_detection.write_touched_tests_json(str(stale_json), {("tests/unit/stale_test.py", "test_stale"): set()})
+  fresh_json = tmp_path / "fresh.json"
+
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(stale_json))
+  monkeypatch.setattr(newly_added_detection, "_diff_against_base", lambda base: "")
+  monkeypatch.chdir(REPO_ROOT)
+
+  assert newly_added_detection.main(["--write-json", str(fresh_json)]) == 0
+  assert json.loads(fresh_json.read_text(encoding="utf-8")) == {"tests": []}

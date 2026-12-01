@@ -60,8 +60,10 @@ jobs:
           echo "image_date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       - name: Install build tools
         run: |
-          apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates
-          python -m pip install --upgrade pip build uv
+          if ! command -v curl >/dev/null 2>&1; then
+            apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates
+          fi
+          python -m pip install --no-cache-dir uv
       - name: Set up Syft
         id: download_syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0

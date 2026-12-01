@@ -61,6 +61,16 @@ on:
         required: false
         type: string
         default: "1"
+      ci_test_metadata_artifact:
+        description: 'Shared metadata artifact containing <flavor>.test_durations and changed_tests.json'
+        required: false
+        type: string
+        default: ''
+      changed_tests_uploaded:
+        description: 'True when changed_tests.json was uploaded inside ci_test_metadata_artifact'
+        required: false
+        type: boolean
+        default: false
 
 
 permissions:
@@ -71,6 +81,10 @@ jobs:
     name: ${{ format('tpu-pathways-{0}', !contains(inputs.pytest_marker, 'not integration_test') && 'integration' || 'unit') }}
     runs-on: ${{ inputs.cloud_runner != '' && inputs.cloud_runner || fromJson(format('["self-hosted", "{0}", "{1}"]', inputs.device_type, inputs.device_name)) }}
     timeout-minutes: 90
+    env:
+      # Prefer IPv4 in Node.js GitHub Actions steps (download-artifact, upload-artifact)
+      # to avoid ~35-45s IPv6 connect timeouts on self-hosted TPU runner pools.
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
     container:
       image: us-docker.pkg.dev/${{ vars.PROJECT_NAME || 'tpu-prod-env-multipod' }}/${{ (contains(inputs.base_image, '_deps_ci:') || contains(inputs.base_image, '_deps_ci@')) && 'maxtext-test-images' || 'maxtext-images' }}/${{ inputs.base_image }} # zizmor: ignore[unpinned-images]
       env:
@@ -91,6 +105,7 @@ jobs:
           MAXTEXT_SHA: ${{ inputs.maxtext_sha }}
           REPO: ${{ github.repository }}
           IS_SCHEDULED_RUN: ${{ inputs.is_scheduled_run }}
+          USE_PRECOMPUTED_CHANGED_TESTS: ${{ inputs.ci_test_metadata_artifact != '' && inputs.changed_tests_uploaded }}
         run: |
           if [[ -z "${MAXTEXT_SHA}" || "${MAXTEXT_SHA}" == -* ]]; then
             echo "::error::Invalid maxtext_sha '${MAXTEXT_SHA}'."
@@ -102,8 +117,8 @@ jobs:
           git config --global --add safe.directory /__w/maxtext/maxtext
           git init
           git remote add origin "https://github.com/${REPO}.git"
-          if [ "${IS_SCHEDULED_RUN}" = "true" ]; then
-            # Scheduled runs do not compute newly_added diffs against origin/<base>, so shallow fetch suffices.
+          if [ "${IS_SCHEDULED_RUN}" = "true" ] || [ "${USE_PRECOMPUTED_CHANGED_TESTS}" = "true" ]; then
+            # Shallow fetch when newly_added is unnecessary (scheduled runs) or precomputed by analyze_code_changes.
             git fetch --depth=1 --no-tags origin "${MAXTEXT_SHA}"
           else
             git fetch --no-tags origin "${MAXTEXT_SHA}"
@@ -137,8 +152,25 @@ jobs:
           fi
           python3 --version
           python3 -m pip freeze
-      - name: Copy test assets files
-        run : gcloud storage cp gs://maxtext-test-assets/* tests/assets
+      - name: Download CI Test Metadata
+        if: ${{ inputs.ci_test_metadata_artifact != '' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ inputs.ci_test_metadata_artifact }}
+          path: ${{ runner.temp }}/ci-test-metadata
+      - name: Stage Precomputed Changed Tests
+        if: ${{ inputs.ci_test_metadata_artifact != '' && inputs.changed_tests_uploaded }}
+        shell: bash
+        env:
+          METADATA_DIR: ${{ runner.temp }}/ci-test-metadata
+        run: |
+          set -euo pipefail
+          changed_json="${METADATA_DIR}/changed_tests.json"
+          if [ ! -f "${changed_json}" ]; then
+            echo "::error::Missing expected changed_tests.json in CI test metadata artifact."
+            exit 1
+          fi
+          echo "MAXTEXT_CHANGED_TESTS_FILE=${changed_json}" >> "$GITHUB_ENV"
       - name: Start Pathways Daemons
         shell: bash
         env:
@@ -292,6 +324,7 @@ jobs:
           IS_SCHEDULED_RUN: ${{ inputs.is_scheduled_run }}
           PYTEST_MARKER: ${{ inputs.pytest_marker }}
           PYTEST_ADDOPTS: ${{ inputs.pytest_addopts }}
+          METADATA_DIR: ${{ runner.temp }}/ci-test-metadata
           PYTHONPATH: "${{ github.workspace }}/src"
         run: |
           # Cleanly release TPU device locks upon SIGTERM / PR cancellation
@@ -317,28 +350,34 @@ jobs:
             else
               DURATIONS_FLAVOR="tpu-integration"
             fi
-            CANDIDATE_URLS=(
-              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/gh-pages/dev/bench/per_test_baseline.json"
-            )
-            if [ "${GITHUB_REPOSITORY}" != "AI-Hypercomputer/maxtext" ]; then
-              CANDIDATE_URLS+=("https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/gh-pages/dev/bench/per_test_baseline.json")
-            fi
-            for URL in "${CANDIDATE_URLS[@]}"; do
-              if curl -sSf -H "User-Agent: github-actions" "${URL}" -o per_test_baseline.json; then
-                "${PYTHON_EXE}" tools/dev/convert_durations.py per_test_baseline.json .test_durations --flavor "${DURATIONS_FLAVOR}"
-                break
+            if [ -f "${METADATA_DIR}/${DURATIONS_FLAVOR}.test_durations" ]; then
+              cp "${METADATA_DIR}/${DURATIONS_FLAVOR}.test_durations" .test_durations
+            else
+              CANDIDATE_URLS=(
+                "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/gh-pages/dev/bench/per_test_baseline.json"
+              )
+              if [ "${GITHUB_REPOSITORY}" != "AI-Hypercomputer/maxtext" ]; then
+                CANDIDATE_URLS+=("https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/gh-pages/dev/bench/per_test_baseline.json")
               fi
-            done
+              for URL in "${CANDIDATE_URLS[@]}"; do
+                if curl -sSf -H "User-Agent: github-actions" "${URL}" -o per_test_baseline.json; then
+                  "${PYTHON_EXE}" tools/dev/convert_durations.py per_test_baseline.json .test_durations --flavor "${DURATIONS_FLAVOR}"
+                  break
+                fi
+              done
+            fi
             if [ "${DURATIONS_FLAVOR}" = "tpu-unit" ]; then
               # Whole test classes stay on one shard (tests/utils/class_split.py), as in the non-Pathways tpu-unit flavor.
               SPLIT_ARGS="--class-splits=${TOTAL_WORKERS} --class-group=${WORKER_GROUP}"
             else
               # Integration tests split per test, as in the non-Pathways tpu-integration flavor: TrainTests alone
               # takes longer than an even shard share, so a class-level split could not balance the shards.
-              if [ "${DEPS_PREINSTALLED}" == "true" ]; then
-                python3 -m uv pip install --system --quiet pytest-split
-              else
-                python3 -m uv pip install --quiet --python "${PYTHON_EXE}" pytest-split
+              if ! "${PYTHON_EXE}" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest_split') else 1)" 2>/dev/null; then
+                if [ "${DEPS_PREINSTALLED}" == "true" ]; then
+                  python3 -m uv pip install --system --quiet pytest-split
+                else
+                  python3 -m uv pip install --quiet --python "${PYTHON_EXE}" pytest-split
+                fi
               fi
               if [ -f .test_durations ]; then
                 SPLIT_ALGO="--splitting-algorithm least_duration"
