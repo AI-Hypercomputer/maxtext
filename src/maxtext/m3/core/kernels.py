@@ -2547,6 +2547,7 @@ def context_parallel_chunk_gated_delta_rule(
         return jnp.where(i < shard_id, nxt, state), None
 
       state_in, _ = jax.lax.scan(_fold, jnp.zeros(state_shape, jnp.float32), (a_all, b_all, jnp.arange(num_shards)))
+    state_in = checkpoint_name(state_in, "context")
     _, core_out = gdn_chunk_scan(xs, state_in)
     return jnp.swapaxes(core_out, 1, 2).astype(init_dtype)
 
@@ -2614,6 +2615,7 @@ def context_parallel_causal_conv1d(
       x_l = jnp.where((seg_l != 0)[:, :, None], x_l, 0)
     if halo_len > 0:
       left_halo, _ = _shift_right_array(x_l[:, -halo_len:, :], mesh, length_axes)
+      left_halo = checkpoint_name(left_halo, "context")
       x_padded = jnp.concatenate([left_halo, x_l], axis=1)
     else:
       x_padded = x_l
