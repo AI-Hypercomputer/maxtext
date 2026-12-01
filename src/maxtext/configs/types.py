@@ -3423,6 +3423,17 @@ class RematAndOffload(BaseModel):
           "from the saved tensor. Default 'remat' recomputes (existing behavior)."
       ),
   )
+  moe_routed_output: RematLocation = Field(
+      RematLocation.REMAT,
+      description=(
+          "Remat policy for the routed MoE output after unpermute and the top-k combine (RoutedMoE sparse and"
+          " dense training paths). 'device' saves it where a consumer's backward needs it (e.g. Gemma4's"
+          " post-feedforward norm), so the backward does not replay the combine; with moe_sc_gather_reduce (weights"
+          " applied before wo) it also skips the wo matmul and unpermute, which the weighted combine still replays"
+          " for the routing-weight gradient. Default 'remat' recomputes (existing behavior). Not supported with"
+          " te_moe_block."
+      ),
+  )
   moe_routing_maps: RematLocation = Field(
       RematLocation.REMAT,
       description=(
@@ -7919,6 +7930,7 @@ class MaxTextConfig(
           "mlpwi",
           "moe_mlpwi_0",
           "moe_x_sorted",
+          "moe_routed_output",
           "moe_routing_maps",
           "moe_packed_routing_maps",
           "moe_tc_routing_checkpoint",
@@ -8646,6 +8658,13 @@ class MaxTextConfig(
         raise ValueError("Loss-free load balancing is only supported for the DeepSeek/GLM decoder block.")
       if self.te_moe_block and not self.sparse_matmul:
         raise ValueError("te_moe_block=True requires sparse_matmul=True.")
+      # te_moe_block returns from RoutedMoE.__call__ before the checkpoint_name("moe_routed_output") tag, so a
+      # non-remat moe_routed_output would be silently ignored there.
+      if self.te_moe_block and self.moe_routed_output != RematLocation.REMAT:
+        raise ValueError(
+            f"moe_routed_output={RematLocation(self.moe_routed_output).value} is not supported with te_moe_block=True,"
+            " whose output is not tagged; use moe_routed_output=remat."
+        )
       if self.te_moe_quantize_before_fsdp_all_gather:
         if not self.te_moe_block or self.te_gmm_quantization != TEGroupedGemmQuantizationType.TE_MXFP8:
           raise ValueError(
@@ -10137,6 +10156,7 @@ class RLConfig(
           "mlpwi",
           "moe_mlpwi_0",
           "moe_x_sorted",
+          "moe_routed_output",
           "moe_routing_maps",
           "moe_packed_routing_maps",
           "moe_tc_routing_checkpoint",

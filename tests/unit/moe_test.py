@@ -24,6 +24,7 @@ from flax import nnx
 import flax.linen as nn
 from flax.linen import partitioning as nn_partitioning
 import jax
+from jax._src.ad_checkpoint import saved_residuals
 from jax.extend.core import ClosedJaxpr, Jaxpr
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
@@ -1242,6 +1243,126 @@ class RoutedMoeTest(parameterized.TestCase):
           self.assertIsNone(actual_value)
         else:
           np.testing.assert_array_equal(actual_value, expected_value)
+
+  @parameterized.parameters(True, False)
+  def test_moe_routed_output_device_saves_routed_output(self, sparse_matmul):
+    """moe_routed_output=device under remat_policy=custom saves the routed output (tokens x emb) as a residual."""
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="routed_output_tag_test",
+        remat_policy="custom",
+        moe_routed_output="device",
+        enable_checkpointing=False,
+        dtype="float32",
+        max_target_length=4,
+        max_prefill_predict_length=1,
+        per_device_batch_size=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=128,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        sparse_matmul=sparse_matmul,
+        megablox=False,
+        capacity_factor=-1,
+    )
+    model = moe.RoutedMoE(
+        config=cfg,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        mesh=Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes),
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed", "mlp"),
+        dtype=cfg.dtype,
+        rngs=nnx.Rngs(params=0),
+    )
+    inputs = jnp.ones((int(cfg.per_device_batch_size) * jax.device_count(), 4, cfg.emb_dim), jnp.float32)
+    graphdef, state = nnx.split(model)
+    # Build the policy the way the decoder does for remat_policy=custom.
+    save_names, offload_names = maxtext_utils.get_save_and_offload_names(cfg)
+    policy = jax.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=save_names,
+        names_which_can_be_offloaded=offload_names,
+        offload_src="device",
+        offload_dst="pinned_host",
+    )
+    # A squared loss, like the post-feedforward norm, needs the routed output in its backward.
+    loss = jax.checkpoint(lambda st, x: jnp.sum(jnp.square(nnx.merge(graphdef, st)(x)[0])), policy=policy)
+    saved = [aval for aval, src in saved_residuals(loss, state, inputs) if "named 'moe_routed_output'" in src]
+    self.assertLen(saved, 1)
+    self.assertEqual(saved[0].shape, inputs.shape)
+
+  def test_moe_routed_output_device_matches_remat_with_sc_gather_reduce(self):
+    """With moe_sc_gather_reduce, saving moe_routed_output keeps the loss and every gradient of the remat run."""
+
+    def run(routed_output):
+      cfg = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name=f"routed_output_sc_{routed_output}",
+          remat_policy="custom",
+          moe_routed_output=routed_output,
+          moe_sc_gather_reduce=True,
+          enable_checkpointing=False,
+          dtype="float32",
+          weight_dtype="float32",
+          matmul_precision="highest",
+          max_target_length=4,
+          max_prefill_predict_length=1,
+          per_device_batch_size=1,
+          num_experts=4,
+          num_experts_per_tok=2,
+          base_emb_dim=128,
+          base_mlp_dim=256,
+          base_moe_mlp_dim=256,
+          sparse_matmul=True,
+          megablox=False,
+          capacity_factor=-1,
+      )
+      model = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes),
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+      inputs = jax.random.normal(
+          jax.random.PRNGKey(1), (int(cfg.per_device_batch_size) * jax.device_count(), 4, cfg.emb_dim), jnp.float32
+      )
+      graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+      save_names, offload_names = maxtext_utils.get_save_and_offload_names(cfg)
+      policy = jax.checkpoint_policies.save_and_offload_only_these_names(
+          names_which_can_be_saved=save_names,
+          names_which_can_be_offloaded=offload_names,
+          offload_src="device",
+          offload_dst="pinned_host",
+      )
+      loss = jax.checkpoint(lambda p, x: jnp.sum(jnp.square(nnx.merge(graphdef, p, rest)(x)[0])), policy=policy)
+      return jax.value_and_grad(loss)(params, inputs)
+
+    value_saved, grads_saved = run("device")
+    value_remat, grads_remat = run("remat")
+    np.testing.assert_allclose(value_saved, value_remat, rtol=1e-6)
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6), grads_saved, grads_remat)
+
+  def test_moe_routed_output_rejects_te_moe_block(self):
+    """te_moe_block returns before the moe_routed_output tag, so a non-remat setting is rejected."""
+    with self.assertRaisesRegex(ValueError, "moe_routed_output=device is not supported with te_moe_block"):
+      pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="routed_output_te_test",
+          enable_checkpointing=False,
+          num_experts=4,
+          num_experts_per_tok=2,
+          base_mlp_dim=256,
+          base_moe_mlp_dim=256,
+          sparse_matmul=True,
+          te_moe_block=True,
+          remat_policy="custom",
+          moe_routed_output="device",
+      )
 
   def get_expected_output(self, rng, hidden_states, cfg, mesh):
     """Retrieve expected output from Routed Mixture of Experts."""
