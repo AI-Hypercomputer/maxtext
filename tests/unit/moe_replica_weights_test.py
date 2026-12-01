@@ -136,9 +136,9 @@ class ExtendWithReplicasTest(parameterized.TestCase):
     orig_extend_direct = mrw._extend_direct  # pylint: disable=protected-access
 
     def corrupt_bwd_recv(*args):
-      idx = args[6]
+      idx = args[-1]
       corrupted_idx = (*idx[:8], jnp.zeros_like(idx[8]))
-      return orig_extend_direct(*args[:6], corrupted_idx)
+      return orig_extend_direct(*args[:-1], corrupted_idx)
 
     with mock.patch.object(mrw, "_extend_direct", side_effect=corrupt_bwd_recv):
       with self.assertRaisesRegex((ValueError, jax.errors.JaxRuntimeError), "recv_sizes"):

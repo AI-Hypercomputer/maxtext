@@ -71,8 +71,8 @@ def _bwd_offsets(plan, me, num_ep):
   return bwd_in_off, bwd_out_off
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3, 4))
-def _extend_direct(axis_name, r_slots, max_send, dtype, wdtype, w, idx):
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3))
+def _extend_direct(axis_name, r_slots, max_send, dtype, w, idx):
   in_off, send_sz, out_off, recv_sz = idx[:4]
   local = w.shape[0]
   wc = w.astype(dtype)
@@ -80,11 +80,11 @@ def _extend_direct(axis_name, r_slots, max_send, dtype, wdtype, w, idx):
   return jax.lax.ragged_all_to_all(wc, buf, in_off, send_sz, out_off + local, recv_sz, axis_name=axis_name)
 
 
-def _extend_direct_fwd(axis_name, r_slots, max_send, dtype, wdtype, w, idx):
-  return _extend_direct(axis_name, r_slots, max_send, dtype, wdtype, w, idx), (idx, w.shape)
+def _extend_direct_fwd(axis_name, r_slots, max_send, dtype, w, idx):
+  return _extend_direct(axis_name, r_slots, max_send, dtype, w, idx), (idx, w.shape)
 
 
-def _extend_direct_bwd(axis_name, r_slots, max_send, dtype, wdtype, res, g):
+def _extend_direct_bwd(axis_name, r_slots, max_send, dtype, res, g):
   """Backward pass for `_extend_direct`: returns replica grads to home slots."""
   idx, shape = res
   _, send_sz, _, _, send_slots, bwd_in_off, bwd_send_sz, bwd_out_off, bwd_recv_sz = idx
@@ -144,7 +144,7 @@ def extend_with_replicas(w_local, plan, axis_name, num_ep, dtype):
   if move is None:
     return w_local.astype(dtype)
   r_slots, max_send, idx = move
-  return _extend_direct(axis_name, r_slots, max_send, jnp.dtype(dtype), jnp.dtype(w_local.dtype), w_local, idx)
+  return _extend_direct(axis_name, r_slots, max_send, jnp.dtype(dtype), w_local, idx)
 
 
 class _QuantMoveSpec(NamedTuple):
@@ -154,7 +154,6 @@ class _QuantMoveSpec(NamedTuple):
   r_slots: int
   max_send: int
   dtype: jnp.dtype
-  wdtype: jnp.dtype
   qtype: jnp.dtype
   calibration_method: str | None
   channelwise_axes: tuple[int, ...]
@@ -173,7 +172,7 @@ def _extend_quantized(spec, w, idx):
     raise NotImplementedError("extend_quantized_with_replicas does not support asymmetric zero_point quantization.")
   if idx is None:
     return q
-  codes = _extend_direct(spec.axis_name, spec.r_slots, spec.max_send, q.qvalue.dtype, q.qvalue.dtype, q.qvalue, idx)
+  codes = _extend_direct(spec.axis_name, spec.r_slots, spec.max_send, q.qvalue.dtype, q.qvalue, idx)
   # Static fixed-range calibration yields a constant (1, 1, 1) scale identical on all shards, so keep it
   # unmoved (matching R=0); dynamic calibration depends on the home shard's weights, so move one scale row
   # per replica alongside the FP8 codes.
@@ -181,7 +180,7 @@ def _extend_quantized(spec, w, idx):
     scale = q.scale
   else:
     scale = jnp.broadcast_to(q.scale, (w.shape[0], *q.scale.shape[1:]))
-    scale = _extend_direct(spec.axis_name, spec.r_slots, spec.max_send, scale.dtype, scale.dtype, scale, idx)
+    scale = _extend_direct(spec.axis_name, spec.r_slots, spec.max_send, scale.dtype, scale, idx)
   return qpl.QArray(qvalue=codes, scale=scale, zero_point=None, qtype=q.qtype)
 
 
@@ -194,7 +193,7 @@ def _extend_quantized_bwd(spec, res, g):
   idx, _ = res
   if idx is None:
     return g.qvalue, None
-  return _extend_direct_bwd(spec.axis_name, spec.r_slots, spec.max_send, spec.dtype, spec.wdtype, res, g.qvalue)
+  return _extend_direct_bwd(spec.axis_name, spec.r_slots, spec.max_send, spec.dtype, res, g.qvalue)
 
 
 _extend_quantized.defvjp(_extend_quantized_fwd, _extend_quantized_bwd)
@@ -226,7 +225,6 @@ def extend_quantized_with_replicas(
       r_slots=r_slots,
       max_send=max_send,
       dtype=jnp.dtype(dtype),
-      wdtype=jnp.dtype(w_local.dtype),
       qtype=jnp.dtype(qtype),
       calibration_method=calibration_method,
       channelwise_axes=channelwise_axes,
