@@ -148,21 +148,78 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(hidden_chunk, deterministic, model_mode)
     return _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
 
+  def _nontrivial_axes(axis_spec):
+    if axis_spec is None:
+      return ()
+    axes = (axis_spec,) if isinstance(axis_spec, str) else axis_spec
+    return tuple(ax for ax in axes if ax is not None and model.mesh.shape[ax] > 1)
+
+  seq_axes = _nontrivial_axes(label_spec.spec[1])
+  seq_shard_factor = 1
+  for ax in seq_axes:
+    seq_shard_factor *= model.mesh.shape[ax]
+
+  # Tiling directly via reshape((B, S, E) -> (T, B*S//T, E)) splits the sharded
+  # batch axis across the replicated tile axis, forcing XLA to insert all-to-all
+  # collectives on 1D FSDP and full-batch all-gathers under 2D (data, fsdp).
+  # When each device's local sequence length is divisible by num_vocab_tiling and
+  # merging (batch, seq) preserves the exact physical axis order of
+  # activation_embed_and_logits_batch_sequence (e.g., no expert-before-context
+  # inversion under simultaneous EP > 1 and CP > 1), factor num_vocab_tiling out
+  # of seq_len instead so every reshape/transpose is 100% device-local.
+  seq_tile_div = config.num_vocab_tiling * seq_shard_factor
+  axes_order_compatible = (
+      _nontrivial_axes(label_spec.spec[0]) + seq_axes == _nontrivial_axes(reshaped_data_spec.spec[1])
+  )
+  tile_along_seq = (hidden_states.shape[1] % seq_tile_div == 0) and axes_order_compatible
+
+  seq_split_hidden_spec = create_sharding(
+      model.mesh,
+      ("activation_embed_and_logits_batch", "activation_length", "num_tile", "activation_embed"),
+  )
+  seq_transposed_hidden_spec = create_sharding(
+      model.mesh,
+      ("num_tile", "activation_embed_and_logits_batch", "activation_length", "activation_embed"),
+  )
+  seq_split_data_spec = create_sharding(
+      model.mesh,
+      ("activation_embed_and_logits_batch", "activation_length", "num_tile"),
+  )
+  seq_transposed_data_spec = create_sharding(
+      model.mesh,
+      ("num_tile", "activation_embed_and_logits_batch", "activation_length"),
+  )
+
   def _prepare_chunks(hidden_states, labels, segmentation):
     batch_size, seq_len, emb_dim = hidden_states.shape
-    vocab_tile_size = (batch_size * seq_len) // config.num_vocab_tiling
+    num_tiles = config.num_vocab_tiling
+    vocab_tile_size = (batch_size * seq_len) // num_tiles
 
-    reshaped_hidden_states = _reshape(
-        hidden_states,
-        (config.num_vocab_tiling, vocab_tile_size, emb_dim),
-        reshaped_hidden_spec,
-    )
-    reshaped_labels = _reshape(labels, (config.num_vocab_tiling, vocab_tile_size), reshaped_data_spec)
-    reshaped_segmentation = _reshape(
-        segmentation,
-        (config.num_vocab_tiling, vocab_tile_size),
-        reshaped_data_spec,
-    )
+    if tile_along_seq:
+      seq_per_tile = seq_len // num_tiles
+      h_split = _reshape(hidden_states, (batch_size, seq_per_tile, num_tiles, emb_dim), seq_split_hidden_spec)
+      h_trans = _maybe_shard_with_name(jnp.transpose(h_split, (2, 0, 1, 3)), seq_transposed_hidden_spec)
+      reshaped_hidden_states = _reshape(h_trans, (num_tiles, vocab_tile_size, emb_dim), reshaped_hidden_spec)
+
+      l_split = _reshape(labels, (batch_size, seq_per_tile, num_tiles), seq_split_data_spec)
+      l_trans = _maybe_shard_with_name(jnp.transpose(l_split, (2, 0, 1)), seq_transposed_data_spec)
+      reshaped_labels = _reshape(l_trans, (num_tiles, vocab_tile_size), reshaped_data_spec)
+
+      s_split = _reshape(segmentation, (batch_size, seq_per_tile, num_tiles), seq_split_data_spec)
+      s_trans = _maybe_shard_with_name(jnp.transpose(s_split, (2, 0, 1)), seq_transposed_data_spec)
+      reshaped_segmentation = _reshape(s_trans, (num_tiles, vocab_tile_size), reshaped_data_spec)
+    else:
+      reshaped_hidden_states = _reshape(
+          hidden_states,
+          (num_tiles, vocab_tile_size, emb_dim),
+          reshaped_hidden_spec,
+      )
+      reshaped_labels = _reshape(labels, (num_tiles, vocab_tile_size), reshaped_data_spec)
+      reshaped_segmentation = _reshape(
+          segmentation,
+          (num_tiles, vocab_tile_size),
+          reshaped_data_spec,
+      )
     return (
         reshaped_hidden_states,
         reshaped_labels,
@@ -305,7 +362,18 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     grad_reshaped_hidden_states = (grad_reshaped_hidden_states.astype(jnp.float32) * loss_cotangent).astype(
         grad_reshaped_hidden_states.dtype
     )
-    grad_reshaped_hidden_states = _reshape(grad_reshaped_hidden_states, (batch_size, seq_len, emb_dim), hidden_spec)
+    if tile_along_seq:
+      num_tiles = config.num_vocab_tiling
+      seq_per_tile = seq_len // num_tiles
+      g_4d = _reshape(
+          grad_reshaped_hidden_states,
+          (num_tiles, batch_size, seq_per_tile, emb_dim),
+          seq_transposed_hidden_spec,
+      )
+      g_trans = _maybe_shard_with_name(jnp.transpose(g_4d, (1, 2, 0, 3)), seq_split_hidden_spec)
+      grad_reshaped_hidden_states = _reshape(g_trans, (batch_size, seq_len, emb_dim), hidden_spec)
+    else:
+      grad_reshaped_hidden_states = _reshape(grad_reshaped_hidden_states, (batch_size, seq_len, emb_dim), hidden_spec)
 
     # Return explicit zeros for other_params and rest, not None. With None, JAX builds
     # the zero cotangents with the wrong layer-axis order for scanned params, and the
