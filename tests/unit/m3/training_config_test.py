@@ -444,6 +444,7 @@ class TrainingConfigTest(absltest.TestCase):
     # m3-only fields with no `base.yml` counterpart; any other unmatched field fails the test.
     expected_missing = {
         "aux_loss_weight",
+        "bwd_wgrad_overlap",  # `moe_bwd_wgrad_overlap` in `base.yml`.
         "dropless_buffer_factor",  # `moe_dropless_buffer_factor` in `base.yml`.
         "enable_pathways_persistence",
         "kernel",  # The four `base.yml` kernel booleans.
