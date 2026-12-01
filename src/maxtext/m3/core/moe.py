@@ -71,6 +71,39 @@ def _validate_dropless_buffer_factor(value: Any, *, field_name: str = "dropless_
   return val
 
 
+@jax.custom_vjp
+def _backward_wgrad_tie(
+    x: jax.Array,
+    weights: tuple[jax.Array, ...],
+) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+  """Ties token input cotangents to expert weight cotangents in backward.
+
+  Fencing `dx` with local expert weight gradients (`dw`) inside `shard_map`
+  forces expert TGMM kernels to run immediately after `dx` grouped matmuls, so
+  FSDP weight-gradient reduce-scatters overlap with the preceding sublayer's
+  attention or linear-attention backward pass instead of queuing at block end.
+  """
+  return x, weights
+
+
+def _backward_wgrad_tie_fwd(
+    x: jax.Array,
+    weights: tuple[jax.Array, ...],
+) -> tuple[tuple[jax.Array, tuple[jax.Array, ...]], None]:
+  return (x, weights), None
+
+
+def _backward_wgrad_tie_bwd(
+    _: None,
+    cotangents: tuple[jax.Array, tuple[jax.Array, ...]],
+) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+  dx, dweights = jax.lax.optimization_barrier(cotangents)
+  return dx, dweights
+
+
+_backward_wgrad_tie.defvjp(_backward_wgrad_tie_fwd, _backward_wgrad_tie_bwd)
+
+
 # ==============================================================================
 # Permutation & grouped-matmul primitives
 # ==============================================================================
@@ -138,6 +171,60 @@ def _gather_repeat_permute_rows_bwd(
 _gather_repeat_permute_rows.defvjp(_gather_repeat_permute_rows_fwd, _gather_repeat_permute_rows_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4))
+def _gather_token_slots(
+    flat_x: jax.Array,
+    perm: jax.Array,
+    inv_perm_bwd: jax.Array,
+    top_k: int,
+    slot_major_bwd: bool,
+) -> jax.Array:
+  """Gathers token rows directly into expert-sorted slot order with scatter-free inverse VJP."""
+  del inv_perm_bwd, slot_major_bwd
+  return flat_x[perm // top_k]
+
+
+def _gather_token_slots_fwd(
+    flat_x: jax.Array,
+    perm: jax.Array,
+    inv_perm_bwd: jax.Array,
+    top_k: int,
+    slot_major_bwd: bool,
+) -> tuple[jax.Array, tuple[jax.Array, int]]:
+  """Forward rule for `_gather_token_slots`."""
+  del slot_major_bwd
+  return flat_x[perm // top_k], (inv_perm_bwd, flat_x.shape[0])
+
+
+def _gather_token_slots_bwd(
+    top_k: int,
+    slot_major_bwd: bool,
+    res: tuple[jax.Array, int],
+    grad: jax.Array,
+) -> tuple[jax.Array, None, None]:
+  """Backward rule for `_gather_token_slots` using a single gather + sum."""
+  inv_perm_bwd, num_tokens = res
+  d_dim = grad.shape[1]
+  d_slots = grad[inv_perm_bwd]
+  if slot_major_bwd:
+    d_flat_x = jnp.sum(jnp.reshape(d_slots, (top_k, num_tokens, d_dim)), axis=0)
+  else:
+    d_flat_x = jnp.sum(jnp.reshape(d_slots, (num_tokens, top_k, d_dim)), axis=1)
+  return d_flat_x, None, None
+
+
+_gather_token_slots.defvjp(_gather_token_slots_fwd, _gather_token_slots_bwd)
+
+
+def _chunk_indices_from_ends(chunk_ends: jax.Array, out_len: int) -> jax.Array:
+  """Computes `jnp.searchsorted(chunk_ends, jnp.arange(out_len), side='right')` in O(out_len) prefix sum."""
+  if out_len <= 0:
+    return jnp.zeros((0,), dtype=jnp.int32)
+  clamped_ends = jnp.clip(chunk_ends.astype(jnp.int32), 0, out_len)
+  delta = jnp.zeros((out_len + 1,), dtype=jnp.int32).at[clamped_ends].add(1)
+  return jnp.cumsum(delta[:-1])
+
+
 def _tag_disp_ep(arr: jax.Array, disp_ep_tags: tuple[str, ...]) -> jax.Array:
   """Applies each configured post-dispatch checkpoint tag in `disp_ep_tags`."""
   for tag in disp_ep_tags:
@@ -176,6 +263,7 @@ class MoEExecutor:
   use_ragged_sort: bool = False
   length: MeshAxes = None
   disp_ep_tags: tuple[str, ...] = ("moe_disp_ep",)
+  bwd_wgrad_overlap: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -556,9 +644,12 @@ def _validate_executor_backend_config(
 ) -> ExecutorKind:
   """Validates resolved MoE backend flags against `use_ragged_sort` and EP/TP."""
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
+  bwd_wgrad_overlap = bool(getattr(config, "moe_bwd_wgrad_overlap", False))
   kind = _resolve_executor_kind(config)
   if use_ragged_sort and kind not in SHARDED_EXECUTOR_KINDS:
     raise ValueError("use_ragged_sort=True requires sparse_matmul=True with a sharded GMM backend (gmm_v2 or tokamax).")
+  if bwd_wgrad_overlap and kind == "dense":
+    raise ValueError("moe_bwd_wgrad_overlap=True requires sparse_matmul=True.")
   if kind == "ragged_dot" and not allow_sharded_ragged_dot:
     _require_sharded_gmm_for_ep_or_tp(config, mesh=mesh)
   return kind
@@ -607,6 +698,7 @@ def validate_moe_config(
   dropless_buffer_factor = _extract_dropless_buffer_factor(config)
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
   use_ring_of_experts = bool(getattr(config, "use_ring_of_experts", False))
+  bwd_wgrad_overlap = bool(getattr(config, "moe_bwd_wgrad_overlap", False))
 
   if capacity_factor == 0.0:
     raise ValueError("capacity_factor cannot be 0.0; set < 0 for dropless routing or > 0 for capacity dropping.")
@@ -624,7 +716,7 @@ def validate_moe_config(
   if bool(getattr(config, "use_gmm_v2", False)) and not bool(getattr(config, "use_tokamax_gmm", False)):
     raise ValueError("use_gmm_v2=True requires use_tokamax_gmm=True.")
 
-  if not require_moe and num_experts <= 1 and not use_ragged_sort and not use_ring_of_experts:
+  if not require_moe and num_experts <= 1 and not bwd_wgrad_overlap and not use_ragged_sort and not use_ring_of_experts:
     return
 
   if use_ring_of_experts:
@@ -634,7 +726,7 @@ def validate_moe_config(
   if not check_executor_backend:
     unwired = {
         field: getattr(config, field)
-        for field in ("use_tokamax_gmm", "use_gmm_v2", "use_ragged_sort")
+        for field in ("use_tokamax_gmm", "use_gmm_v2", "use_ragged_sort", "moe_bwd_wgrad_overlap")
         if bool(getattr(config, field, False))
     }
     if dropless_buffer_factor != -1.0:
@@ -664,6 +756,7 @@ def moe_from_config(
   ragged_buffer_factor = float(getattr(config, "ragged_buffer_factor", -1.0))
   dbf = _extract_dropless_buffer_factor(config)
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
+  bwd_wgrad_overlap = bool(getattr(config, "moe_bwd_wgrad_overlap", False))
 
   cap = capacity_factor if capacity_factor > 0.0 else -1.0
   rbf = ragged_buffer_factor if ragged_buffer_factor > 0.0 else -1.0
@@ -685,6 +778,7 @@ def moe_from_config(
         capacity_factor=cap,
         ragged_buffer_factor=rbf,
         dropless_buffer_factor=dbf,
+        bwd_wgrad_overlap=bwd_wgrad_overlap,
     )
 
   tokens_spec = sharding("moe_tokens", ("batch", "length", "embed"), TensorType.ACTIVATION)
@@ -699,6 +793,7 @@ def moe_from_config(
       dropless_buffer_factor=dbf,
       use_ragged_sort=use_ragged_sort,
       length=tokens_spec[1],
+      bwd_wgrad_overlap=bwd_wgrad_overlap,
   )
 
 
@@ -961,7 +1056,7 @@ def _ep_ragged_exchange(
   recv_ends = jnp.cumsum(recv_sz)
   recv_starts = recv_ends - recv_sz
   row_idx = jnp.arange(out_len, dtype=jnp.int32)
-  src_idx = jnp.searchsorted(recv_ends, row_idx, side="right")
+  src_idx = _chunk_indices_from_ends(recv_ends, out_len)
   valid_row = row_idx < recv_ends[-1]
   safe_src = jnp.minimum(src_idx, ep_size - 1)
   pos_in_src = jnp.clip(row_idx - recv_starts[safe_src], 0, cap - 1)
@@ -1111,6 +1206,8 @@ def _grouped_unsharded(
     is_tpu: bool = False,
 ) -> jax.Array:
   """Portable `ragged_dot` grouped execution without `shard_map`."""
+  if executor.bwd_wgrad_overlap:
+    x, projections = _backward_wgrad_tie(x, projections)
   if fused and projections[0].ndim == 4:
     w_gu_4d, w_dn = projections
     projections = (
@@ -1315,7 +1412,30 @@ def _sharded_grouped(
     is_4d_fused = w_gu_global.ndim == 4
     if is_4d_fused:
       mlp_dim = w_gu_global.shape[3]
-      proj_specs: tuple[P, ...] = (P(experts_ax, None, None, mlp_ax), P(experts_ax, mlp_ax, None))
+      if w_dn_global.shape[1] != mlp_dim:
+        raise ValueError(f"down_proj MLP dim ({w_dn_global.shape[1]}) must match gate_up MLP dim ({mlp_dim}).")
+      axis_types = tuple(getattr(mesh, "axis_types", ()))
+      is_explicit = bool(axis_types) and all(t == jax.sharding.AxisType.Explicit for t in axis_types)
+      cur_spec = tuple(getattr(jax.typeof(w_gu_global).sharding, "spec", ())) if is_explicit else ()
+      dim2_shards = kernels.mesh_axis_size(mesh, cur_spec[2]) if len(cur_spec) > 2 else 1
+      if tp_size == 1 and dim2_shards == 1:
+        if is_explicit:
+          ax0 = cur_spec[0] if len(cur_spec) > 0 else None
+          ax1 = cur_spec[1] if len(cur_spec) > 1 else None
+          w_gu_unsharded_tp = kernels.ensure_explicit_spec(w_gu_global, P(ax0, ax1, None, None), mesh)
+          assert w_gu_unsharded_tp is not None
+          w_gu_global = jax.lax.reshape(
+              w_gu_unsharded_tp,
+              (num_experts, w_gu_global.shape[1], 2 * mlp_dim),
+              out_sharding=P(ax0, ax1, None),
+          )
+        else:
+          w_gu_global = jnp.reshape(w_gu_global, (num_experts, w_gu_global.shape[1], 2 * mlp_dim))
+        projections = (w_gu_global, w_dn_global)
+        is_4d_fused = False
+        proj_specs: tuple[P, ...] = (P(experts_ax, None, None), P(experts_ax, mlp_ax, None))
+      else:
+        proj_specs = (P(experts_ax, None, None, mlp_ax), P(experts_ax, mlp_ax, None))
     else:
       if tp_size > 1:
         raise ValueError(
@@ -1324,8 +1444,8 @@ def _sharded_grouped(
         )
       mlp_dim = w_gu_global.shape[2] // 2
       proj_specs = (P(experts_ax, None, None), P(experts_ax, mlp_ax, None))
-    if w_dn_global.shape[1] != mlp_dim:
-      raise ValueError(f"down_proj MLP dim ({w_dn_global.shape[1]}) must match gate_up MLP dim ({mlp_dim}).")
+      if w_dn_global.shape[1] != mlp_dim:
+        raise ValueError(f"down_proj MLP dim ({w_dn_global.shape[1]}) must match gate_up MLP dim ({mlp_dim}).")
   else:
     wi_0_global, wi_1_global, wo_global = projections
     is_4d_fused = False
@@ -1366,6 +1486,8 @@ def _sharded_grouped(
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
     proj_tuple: tuple[jax.Array, ...] = tuple(proj_sh)
+    if executor.bwd_wgrad_overlap:
+      x_sh, proj_tuple = _backward_wgrad_tie(x_sh, proj_tuple)
     local_projs = _slice_local_projections(proj_tuple)
 
     b_loc, seq_len, d_dim = x_sh.shape
@@ -1376,6 +1498,7 @@ def _sharded_grouped(
     flat_x = jnp.reshape(x_sh, (num_tokens, d_dim))
     flat_idx = jnp.reshape(indices_sh, (num_slots,)).astype(jnp.int32)
     flat_w = jnp.reshape(weights_sh, (num_slots,))
+    use_slot_major = (top_k > 1) and (num_tokens % 8 == 0)
 
     slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
     safe_idx = jnp.where(slot_valid, flat_idx, 0)
@@ -1407,20 +1530,32 @@ def _sharded_grouped(
 
       sort_key = jnp.where(slot_valid, safe_idx, num_experts)
       perm = checkpoint_name(jnp.argsort(sort_key, stable=True), "moe_routing")
-      inv_perm = checkpoint_name(jnp.argsort(perm), "moe_routing")
+      raw_inv_perm = jnp.argsort(perm)
       group_sizes = checkpoint_name(
           jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32),
           "moe_routing",
       )
       valid_count = jnp.sum(group_sizes)
+      use_sc_rsort = (
+          executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, flat_x.dtype)
+      )
+      inv_perm = raw_inv_perm
+      inv_perm_bwd = raw_inv_perm
 
-      if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, flat_x.dtype):
+      if use_sc_rsort:
         from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
 
+        inv_perm = checkpoint_name(raw_inv_perm, "moe_routing")
         slot_rows = jnp.repeat(flat_x, top_k, axis=0)
         sorted_x = ragged_sort.a2a_ragged_sort(slot_rows, perm, valid_count)
       else:
-        sorted_x = _gather_repeat_permute_rows(flat_x, perm, inv_perm, top_k)
+        inv_perm_bwd = (
+            jnp.reshape(jnp.swapaxes(jnp.reshape(raw_inv_perm, (num_tokens, top_k)), 0, 1), (num_slots,))
+            if use_slot_major
+            else raw_inv_perm
+        )
+        inv_perm_bwd = checkpoint_name(inv_perm_bwd, "moe_routing")
+        sorted_x = _gather_token_slots(flat_x, perm, inv_perm_bwd, top_k, use_slot_major)
         sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
       sorted_x = _tag_disp_ep(sorted_x, executor.disp_ep_tags)
 
@@ -1435,18 +1570,33 @@ def _sharded_grouped(
           out_dtype=_COMBINE_DTYPE,
       )
 
-      if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, expert_out.dtype):
-        from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
+      if use_sc_rsort:
+        if _can_use_sparsecore_ragged_sort(num_slots, d_dim, expert_out.dtype):
+          from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
 
-        unsorted_out = ragged_sort.a2a_ragged_unsort(expert_out, inv_perm, num_slots)
+          unsorted = checkpoint_name(
+              ragged_sort.a2a_ragged_unsort(expert_out, inv_perm, num_slots).astype(x.dtype),
+              "moe_routed_slots",
+          )
+        else:
+          unsorted = checkpoint_name(_permute_rows(expert_out, inv_perm, perm).astype(x.dtype), "moe_routed_slots")
+        valid, w = slot_valid, flat_w
+        out_shape, sum_axis = (num_tokens, top_k, d_dim), 1
+      elif use_slot_major:
+        perm_kt = (perm % top_k) * num_tokens + (perm // top_k)
+        unsorted = checkpoint_name(_permute_rows(expert_out, inv_perm_bwd, perm_kt).astype(x.dtype), "moe_routed_slots")
+        valid = jnp.reshape(jnp.swapaxes(jnp.reshape(slot_valid, (num_tokens, top_k)), 0, 1), (num_slots,))
+        w = jnp.reshape(jnp.swapaxes(jnp.reshape(flat_w, (num_tokens, top_k)), 0, 1), (num_slots,))
+        out_shape, sum_axis = (top_k, num_tokens, d_dim), 0
       else:
-        unsorted_out = _permute_rows(expert_out, inv_perm, perm)
-      unsorted_out = checkpoint_name(unsorted_out.astype(x.dtype), "moe_routed_slots")
+        unsorted = checkpoint_name(_permute_rows(expert_out, inv_perm_bwd, perm).astype(x.dtype), "moe_routed_slots")
+        valid, w = slot_valid, flat_w
+        out_shape, sum_axis = (num_tokens, top_k, d_dim), 1
 
-      eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
-      safe_out = jnp.where(slot_valid[:, None], unsorted_out.astype(_COMBINE_DTYPE), 0.0)
+      eff_w = jnp.where(valid, w.astype(_COMBINE_DTYPE), 0.0)
+      safe_out = jnp.where(valid[:, None], unsorted.astype(_COMBINE_DTYPE), 0.0)
       weighted = safe_out * eff_w[:, None]
-      combined = jnp.sum(jnp.reshape(weighted, (num_tokens, top_k, d_dim)), axis=1)
+      combined = jnp.sum(jnp.reshape(weighted, out_shape), axis=sum_axis)
       if tp_axes:
         combined = jax.lax.psum(combined, tp_axes)
       return jnp.reshape(combined, (b_loc, seq_len, d_dim))
@@ -1456,7 +1606,7 @@ def _sharded_grouped(
     ep_id = jax.lax.axis_index(ep_axis)
 
     def _ep_dispatch_round(
-        flat_x_in: jax.Array,
+        f_x: jax.Array,
         s_idx: jax.Array,
         r_valid: jax.Array,
         buf_len: int,
@@ -1499,8 +1649,14 @@ def _sharded_grouped(
 
       send_key = jnp.where(round_valid, s_idx, num_experts)
       send_perm = checkpoint_name(jnp.argsort(send_key, stable=True), "moe_routing")
-      inv_send_perm = checkpoint_name(jnp.argsort(send_perm), "moe_routing")
-      send_x = _gather_repeat_permute_rows(flat_x_in, send_perm, inv_send_perm, top_k)
+      raw_inv_send_perm = jnp.argsort(send_perm)
+      inv_send_bwd = (
+          jnp.reshape(jnp.swapaxes(jnp.reshape(raw_inv_send_perm, (num_tokens, top_k)), 0, 1), (n_slots_in,))
+          if use_slot_major
+          else raw_inv_send_perm
+      )
+      inv_send_bwd = checkpoint_name(inv_send_bwd, "moe_routing")
+      send_x = _gather_token_slots(f_x, send_perm, inv_send_bwd, top_k, use_slot_major)
 
       counts_matrix = checkpoint_name(
           jnp.sum(jnp.reshape(round_exp_counts, (ep_size, ep_size, e_loc)), axis=2),
@@ -1514,7 +1670,7 @@ def _sharded_grouped(
       chunk_sizes = jnp.reshape(recv_exp_by_src, (ep_size * e_loc,))
       chunk_ends = jnp.cumsum(chunk_sizes)
       row_idx = jnp.arange(buf_len, dtype=jnp.int32)
-      chunk_idx = jnp.searchsorted(chunk_ends, row_idx, side="right")
+      chunk_idx = _chunk_indices_from_ends(chunk_ends, buf_len)
       recv_local_exp = jnp.where(row_idx < recv_valid_end, chunk_idx % e_loc, e_loc)
 
       local_perm = checkpoint_name(jnp.argsort(recv_local_exp, stable=True), "moe_routing")
@@ -1550,10 +1706,18 @@ def _sharded_grouped(
       returned_sorted_slots = _ep_ragged_exchange(
           recv_unsorted, n_slots_in, counts_matrix.T, ep_id, ep_axis, is_tpu=is_tpu
       )
-      unsorted_slots = checkpoint_name(
-          _permute_rows(returned_sorted_slots, inv_send_perm, send_perm).astype(x.dtype), "moe_routed_slots"
-      )
-      safe_slots = jnp.where(round_valid[:, None], unsorted_slots.astype(_COMBINE_DTYPE), 0.0)
+      if use_slot_major:
+        send_perm_kt = (send_perm % top_k) * num_tokens + (send_perm // top_k)
+        unsorted_kt = checkpoint_name(
+            _permute_rows(returned_sorted_slots, inv_send_bwd, send_perm_kt).astype(x.dtype), "moe_routed_slots"
+        )
+        round_valid_kt = jnp.reshape(jnp.swapaxes(jnp.reshape(round_valid, (num_tokens, top_k)), 0, 1), (n_slots_in,))
+        safe_slots = jnp.where(round_valid_kt[:, None], unsorted_kt.astype(_COMBINE_DTYPE), 0.0)
+      else:
+        unsorted_slots = checkpoint_name(
+            _permute_rows(returned_sorted_slots, inv_send_bwd, send_perm).astype(x.dtype), "moe_routed_slots"
+        )
+        safe_slots = jnp.where(round_valid[:, None], unsorted_slots.astype(_COMBINE_DTYPE), 0.0)
       return safe_slots, leftover_valid, any_overflow
 
     eff_dbf = resolve_dropless_buffer_factor(
@@ -1575,13 +1739,17 @@ def _sharded_grouped(
       dbf_cap = _align_up(max(1, int(math.ceil(num_slots * eff_dbf))), row_align)
       recv_buf_len = min(recv_buf_len, dbf_cap)
 
+    ep_on_tokens = ep_axis in (kernels.mesh_axis_names(batch_ax) + kernels.mesh_axis_names(length_ax))
+    need_recv_clamp = (recv_buf_len < ep_size * num_slots) and not (
+        ep_on_tokens and executor.ragged_buffer_factor <= 0.0 < executor.capacity_factor and eff_dbf <= 0.0
+    )
     safe_slots, rem_valid, any_overflow = _ep_dispatch_round(
         flat_x,
         safe_idx,
         slot_valid,
         recv_buf_len,
         local_projs,
-        clamp_to_buf=(recv_buf_len < ep_size * num_slots),
+        clamp_to_buf=need_recv_clamp,
     )
 
     # Bounded receive buffer + conditional overflow round(s) with zero dropped tokens.
@@ -1591,7 +1759,7 @@ def _sharded_grouped(
       @functools.partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
       def _maybe_run_overflow_rounds(
           acc_slots: jax.Array,
-          flat_x_in: jax.Array,
+          f_x: jax.Array,
           s_idx: jax.Array,
           r_valid_init: jax.Array,
           ov_init: jax.Array,
@@ -1605,7 +1773,7 @@ def _sharded_grouped(
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
           cur_acc, cur_valid = op
           extra_slots, next_valid, next_ov = _ep_dispatch_round(
-              flat_x_in, s_idx, cur_valid, recv_buf_len, round_projs, clamp_to_buf=True
+              f_x, s_idx, cur_valid, recv_buf_len, round_projs, clamp_to_buf=True
           )
           return cur_acc + extra_slots, next_valid, next_ov
 
@@ -1657,9 +1825,16 @@ def _sharded_grouped(
 
       safe_slots = _maybe_run_overflow_rounds(safe_slots, flat_x, safe_idx, rem_valid, any_overflow, *local_projs)
 
-    eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
+    if use_slot_major:
+      valid = jnp.reshape(jnp.swapaxes(jnp.reshape(slot_valid, (num_tokens, top_k)), 0, 1), (num_slots,))
+      w = jnp.reshape(jnp.swapaxes(jnp.reshape(flat_w, (num_tokens, top_k)), 0, 1), (num_slots,))
+      out_shape, sum_axis = (top_k, num_tokens, d_dim), 0
+    else:
+      valid, w = slot_valid, flat_w
+      out_shape, sum_axis = (num_tokens, top_k, d_dim), 1
+    eff_w = jnp.where(valid, w.astype(_COMBINE_DTYPE), 0.0)
     weighted = safe_slots * eff_w[:, None]
-    combined = jnp.sum(jnp.reshape(weighted, (num_tokens, top_k, d_dim)), axis=1)
+    combined = jnp.sum(jnp.reshape(weighted, out_shape), axis=sum_axis)
     if tp_axes:
       combined = jax.lax.psum(combined, tp_axes)
     return jnp.reshape(combined, (b_loc, seq_len, d_dim))
