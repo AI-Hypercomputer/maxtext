@@ -1449,10 +1449,10 @@ class MultipassQtProvider(qwix.QtProvider):
 
 
 # Matches decoder layer stacks: legacy (`decoder/.*layers.*`), m3 unscanned
-# (`decoder/layers_<i>/...` or `decoder/layers/<i>/...`), and m3 cycle-scanned decoders
-# (`decoder/cycles/.*` plus top-level `decoder/ple/.*`). `MultipassQtProvider` skips
+# (`decoder/layers_<i>/...` or `decoder/layers/<i>/...`), and m3 cycle-stacked decoders
+# (`decoder/first_cycle/.*` and `decoder/cycles/.*`). `MultipassQtProvider` skips
 # activation-only `dot_general` calls inside matched modules. `model.mtp` is not matched.
-_DECODER_LAYER_MODULE_PATH = r"decoder/(.*layers.*|cycles/.*|ple/.*)"
+_DECODER_LAYER_MODULE_PATH = r"decoder/(.*layers.*|first_cycle/.*|cycles/.*)"
 # Canonical regex for MoE routers and shared-expert gate projections kept unquantized/dense.
 _ROUTER_PROJ_MODULE_PATH = r".*/(gate(/linear)?|shared_expert_gate|router)$"
 
@@ -1594,6 +1594,21 @@ def _get_router_proj_unquantized_rule() -> qwix.QtRule:
       act_qtype=None,
       bwd_qtype=None,
       op_names=("dot_general",),
+  )
+
+
+def _get_model_skip_submodules_rule(model: Any) -> qwix.QtRule | None:
+  """Builds an unquantized Qwix rule for model-declared `_m3_quantization_skip_submodules`."""
+  skip = tuple(sorted(getattr(model, "_m3_quantization_skip_submodules", ()))) if model is not None else ()
+  if not skip:
+    return None
+  joined = "|".join(re.escape(name) for name in skip)
+  return qwix.QtRule(
+      module_path=rf".*/({joined})(/.*)?$",
+      weight_qtype=None,
+      act_qtype=None,
+      bwd_qtype=None,
+      op_names=("dot_general", "einsum", "gmm", "ragged_dot"),
   )
 
 
@@ -1745,7 +1760,7 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
   return count
 
 
-def get_fp8_full_qwix_rule_w_sparsity(config: Config):
+def get_fp8_full_qwix_rule_w_sparsity(config: Config, model: Any = None):
   """Returns Qwix quantization rules for fp8_full with optional weight sparsity."""
   sparsity_rule = None
   if config.weight_sparsity_n and config.weight_sparsity_m:
@@ -1757,6 +1772,9 @@ def get_fp8_full_qwix_rule_w_sparsity(config: Config):
     )
 
   rules = []
+  skip_rule = _get_model_skip_submodules_rule(model)
+  if skip_rule is not None:
+    rules.append(skip_rule)
   if not config.quantize_router_proj:
     rules.append(_get_router_proj_unquantized_rule())
 
@@ -1825,11 +1843,14 @@ def get_fp8_full_qwix_rule_w_sparsity(config: Config):
   return rules
 
 
-def get_quantization_rule(config: Config):
+def get_quantization_rule(config: Config, model: Any = None):
   """Returns a list of qwix.QtRule from `dtype`."""
 
   def make_qt_rule(dtype, tile_size=None, additional_qt_config=None, op_names=("dot_general",)) -> list[qwix.QtRule]:
     rules = []
+    skip_rule = _get_model_skip_submodules_rule(model)
+    if skip_rule is not None:
+      rules.append(skip_rule)
     if not config.quantize_router_proj:
       rules.append(_get_router_proj_unquantized_rule())
     rules.append(
@@ -1866,7 +1887,7 @@ def get_quantization_rule(config: Config):
       return make_qt_rule(jnp.float8_e4m3fn)
 
     case "fp8_full":
-      return get_fp8_full_qwix_rule_w_sparsity(config)
+      return get_fp8_full_qwix_rule_w_sparsity(config, model=model)
     case "fp8_gpu":
       return make_qt_rule(jnp.float8_e4m3fn)
 
@@ -1894,17 +1915,17 @@ def get_quantization_rule(config: Config):
       return None
 
 
-def get_qt_provider(config):
+def get_qt_provider(config, model: Any = None):
   """Get quantization rules based on the config."""
   match config.quantization:
     case "int4" | "int8" | "fp4" | "fp4_e2m1" | "fp8" | "fp8_e5m2" | "fp8_e4m3" | "fp8_full":
-      return qwix.QtProvider(get_quantization_rule(config))
+      return qwix.QtProvider(get_quantization_rule(config, model=model))
     case "multipass":
-      return MultipassQtProvider(get_quantization_rule(config))
+      return MultipassQtProvider(get_quantization_rule(config, model=model))
     case "fp8_gpu":
-      return NvidaFp8Provider(get_quantization_rule(config))
+      return NvidaFp8Provider(get_quantization_rule(config, model=model))
     case "fp8_nanoo":
-      return NANOOFp8Provider(get_quantization_rule(config))
+      return NANOOFp8Provider(get_quantization_rule(config, model=model))
     case "":
       if getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None):
         return WeightSparsityProvider(get_quantization_rule(config))
@@ -1916,7 +1937,7 @@ def maybe_quantize_model(model, config):
   # Batch split is not using Qwix's interception feature but manual plumbing
   has_sparsity = bool(getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None))
   if (config.quantization or has_sparsity) and config.use_qwix_quantization and not config.use_batch_split_schedule:
-    quantization_provider = get_qt_provider(config)
+    quantization_provider = get_qt_provider(config, model=model)
     if quantization_provider:
       input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
       dummy_tokens = jnp.ones(input_shape, dtype=jnp.int32)
