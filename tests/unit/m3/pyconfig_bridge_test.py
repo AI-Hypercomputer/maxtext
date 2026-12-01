@@ -176,11 +176,18 @@ class PyconfigBridgeTest(absltest.TestCase):
     # `base_moe_mlp_dim` -> `moe_intermediate_size`, and `num_experts` -> `n_routed_experts`.
     q38_stub = pytypes.SimpleNamespace(
         model_name="qwen3.8-flash-next",
-        model_fields_set={"base_mlp_dim", "base_moe_mlp_dim", "num_experts", "gdn_chunk_inverse"},
+        model_fields_set={
+            "base_mlp_dim",
+            "base_moe_mlp_dim",
+            "num_experts",
+            "gdn_chunk_inverse",
+            "gdn_kernel_backend",
+        },
         base_mlp_dim=64,
         base_moe_mlp_dim=128,
         num_experts=16,
         gdn_chunk_inverse="solve",
+        gdn_kernel_backend="tokamax",
         opt_type="adamw",
     )
     q38_model, _ = from_pyconfig(q38_stub)
@@ -189,6 +196,7 @@ class PyconfigBridgeTest(absltest.TestCase):
     self.assertEqual(q38_model.moe_intermediate_size, 128)
     self.assertEqual(q38_model.n_routed_experts, 16)
     self.assertEqual(q38_model.gdn_chunk_inverse, "solve")
+    self.assertEqual(q38_model.gdn_kernel_backend, "tokamax")
 
     # Dense model rejects MoE override.
     bad_dense = pytypes.SimpleNamespace(
