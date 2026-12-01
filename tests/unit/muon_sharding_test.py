@@ -620,6 +620,142 @@ class MuonShardingTest(parameterized.TestCase):
       for name in params:
         chex.assert_trees_all_close(masked_updates[name], optax_updates[name], rtol=1e-5, atol=1e-5)
 
+  @parameterized.parameters(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Auto)
+  def test_minimal_matrix_axes_selection(self, axis_type):
+    """Tests minimal matrix_mesh selection (exact, padded subset, full, batch_mesh, size-1)."""
+    devices = jax.devices("cpu")
+    mesh_4x2 = jax.sharding.Mesh(
+        np.array(devices).reshape(4, 2),
+        axis_names=("fsdp", "expert"),
+        axis_types=(axis_type, axis_type),
+    )
+    sharding_compound = jax.sharding.NamedSharding(mesh_4x2, jax.sharding.PartitionSpec(None, ("fsdp", "expert"), None))
+    cases = [
+        # Exact suffix fit: B=2 -> ("expert",), no padding.
+        (mesh_4x2, sharding_compound, (2, 8, 16), jax.sharding.PartitionSpec(("expert",), None, None), (2, 8, 16)),
+        # Padded proper subset: B=3 -> ("fsdp",), padded to 4 instead of 8.
+        # Non-suffix prefix is intentional: smaller M_S (4 < 8) takes priority over suffix preference.
+        (mesh_4x2, sharding_compound, (3, 8, 16), jax.sharding.PartitionSpec(("fsdp",), None, None), (4, 8, 16)),
+        # Full set needed: B=5 -> ("fsdp", "expert"), padded to 8.
+        (
+            mesh_4x2,
+            sharding_compound,
+            (5, 8, 16),
+            jax.sharding.PartitionSpec(("fsdp", "expert"), None, None),
+            (8, 8, 16),
+        ),
+    ]
+    # Non-empty batch_mesh preserved ahead of selected matrix subset.
+    mesh_2x2x2 = jax.sharding.Mesh(
+        np.array(devices).reshape((2, 2, 2)),
+        axis_names=("ep", "fsdp", "tp"),
+        axis_types=(axis_type, axis_type, axis_type),
+    )
+    cases.append(
+        (
+            mesh_2x2x2,
+            jax.sharding.NamedSharding(mesh_2x2x2, jax.sharding.PartitionSpec("ep", "fsdp", "tp")),
+            (4, 8, 16),
+            jax.sharding.PartitionSpec(("ep", "fsdp"), None, None),
+            (4, 8, 16),
+        )
+    )
+    # Size-1 mesh axes filtered out of selected matrix axes.
+    mesh_4x1x2 = jax.sharding.Mesh(
+        np.array(devices).reshape((4, 1, 2)),
+        axis_names=("fsdp", "empty", "expert"),
+        axis_types=(axis_type, axis_type, axis_type),
+    )
+    cases.append(
+        (
+            mesh_4x1x2,
+            jax.sharding.NamedSharding(mesh_4x1x2, jax.sharding.PartitionSpec(None, ("fsdp", "empty"), "expert")),
+            (8, 8, 16),
+            jax.sharding.PartitionSpec(("fsdp", "expert"), None, None),
+            (8, 8, 16),
+        )
+    )
+
+    for i, (_, sharding, shape, expected_spec, expected_flat_shape) in enumerate(cases):
+      x = jax.device_put(jax.random.normal(jax.random.key(31 + i), shape), sharding)
+      reshape_fn, unreshape_fn, flat_sharding = reshape_utils.get_reshape_fns(
+          x, reduction_axes=(1,), output_axes=(2,), sharding=sharding
+      )
+      self.assertEqual(flat_sharding.spec, expected_spec)
+      x_flat = jax.jit(reshape_fn)(x)
+      self.assertEqual(x_flat.shape, expected_flat_shape)
+      if axis_type == jax.sharding.AxisType.Explicit:
+        self.assertEqual(x_flat.sharding.spec, expected_spec)
+      x_restored = jax.jit(unreshape_fn)(x_flat)
+      if axis_type == jax.sharding.AxisType.Explicit:
+        self.assertTrue(x_restored.sharding.is_equivalent_to(sharding, ndim=3))
+      chex.assert_trees_all_close(x_restored, x, rtol=1e-5, atol=1e-5)
+
+    # End-to-end scale_by_muon parity on padded proper-subset selection (B=3 -> ("fsdp",)).
+    w_pad = jax.device_put(jax.random.normal(jax.random.key(41), (3, 8, 16)), sharding_compound)
+    local_opt = _muon.scale_by_muon(
+        weight_dimension_numbers={"w": _muon.ShardedMuonDimensionNumbers(1, 2, sharding=sharding_compound)}
+    )
+    optax_opt = optax_muon.scale_by_muon(weight_dimension_numbers={"w": optax_muon.MuonDimensionNumbers(1, 2)})
+    local_updates, _ = jax.jit(local_opt.update)({"w": w_pad}, local_opt.init({"w": w_pad}), {"w": w_pad})
+    unsharded = {"w": jax.device_get(w_pad)}
+    optax_updates, _ = optax_opt.update(unsharded, optax_opt.init(unsharded), unsharded)
+    chex.assert_trees_all_close(local_updates, optax_updates, rtol=1e-5, atol=1e-5)
+    if axis_type == jax.sharding.AxisType.Explicit:
+      self.assertEqual(local_updates["w"].sharding, sharding_compound)
+
+  @parameterized.named_parameters(
+      (
+          "compound_equal_size_prefers_suffix",
+          (4, 4),
+          ("a", "b"),
+          jax.sharding.PartitionSpec(None, ("a", "b"), None),
+          (4, 8, 16),
+          jax.sharding.PartitionSpec(("b",), None, None),
+      ),
+      (
+          "compound_suffix_beats_shorter_prefix",
+          (4, 2, 2),
+          ("a", "b", "c"),
+          jax.sharding.PartitionSpec(None, ("a", "b", "c"), None),
+          (4, 8, 16),
+          jax.sharding.PartitionSpec(("b", "c"), None, None),
+      ),
+      (
+          "split_dims_prefers_fewer_axes",
+          (2, 2, 4),
+          ("a", "b", "c"),
+          jax.sharding.PartitionSpec(None, ("a", "b"), "c"),
+          (4, 8, 16),
+          jax.sharding.PartitionSpec(("c",), None, None),
+      ),
+      (
+          "local_batch_one_replicates",
+          (4, 2),
+          ("fsdp", "expert"),
+          jax.sharding.PartitionSpec(None, ("fsdp", "expert"), None),
+          (1, 8, 16),
+          jax.sharding.PartitionSpec(None, None, None),
+      ),
+      (
+          "batch_exceeds_total_uses_all_axes",
+          (4, 2),
+          ("fsdp", "expert"),
+          jax.sharding.PartitionSpec(None, ("fsdp", "expert"), None),
+          (9, 8, 16),
+          jax.sharding.PartitionSpec(("fsdp", "expert"), None, None),
+      ),
+  )
+  def test_minimal_matrix_axes_tie_breaking_and_bounds(self, mesh_shape, axis_names, spec, tensor_shape, expected_spec):
+    """Tests suffix preference, len(S) tie-breaking, B=1 replication, and B > M_total fast path."""
+    mesh = jax.sharding.AbstractMesh(mesh_shape, axis_names)
+    sharding = jax.sharding.NamedSharding(mesh, spec)
+    x_struct = jax.ShapeDtypeStruct(tensor_shape, jnp.float32)
+    _, _, flat_sharding = reshape_utils.get_reshape_fns(
+        x_struct, reduction_axes=(1,), output_axes=(2,), sharding=sharding
+    )
+    self.assertEqual(flat_sharding.spec, expected_spec)
+
 
 if __name__ == "__main__":
   suite = unittest.defaultTestLoader.loadTestsFromTestCase(MuonShardingTest)
