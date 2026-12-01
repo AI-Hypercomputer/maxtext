@@ -4825,6 +4825,33 @@ class MultimodalGeneral(BaseModel):
 
   use_multimodal: bool = Field(False, description="Enable multimodal capabilities.")
   attention_for_vit: str = Field("dot_product", description="The attention algorithm to use for vision encoder.")
+  use_clipped_linears_for_vit: bool = Field(
+      False,
+      description="Gemma 4 E2B/E4B: clamp the vision projections with the clip bounds of the checkpoint.",
+  )
+  use_native_resolution_for_vit: bool = Field(
+      False,
+      description=(
+          "Gemma 4: resize each image like the HF processor, keeping its aspect ratio, to at most "
+          "vision_output_length soft tokens. When False, every image is stretched to 672x960 (280 soft tokens)."
+      ),
+  )
+  use_bidirectional_image_attn: bool = Field(
+      False,
+      description="Gemma 4 E2B/E4B decoder: image tokens attend in both directions. These models require False.",
+  )
+  ple_pad_substitute_image_rows: bool = Field(
+      False,
+      description="Gemma 4 E2B/E4B: image placeholder rows look up ple_pad_token_id in the per-layer embedding.",
+  )
+  ple_pad_mode: str = Field(
+      "identity",
+      description=(
+          "With ple_pad_substitute_image_rows: 'identity' replaces the token ids only, as Hugging Face does; "
+          "'both' also replaces the embeddings given to the per-layer embedder."
+      ),
+  )
+  ple_pad_token_id: int = Field(0, description="Pad token id used by ple_pad_substitute_image_rows.")
   vision_encoder_block: VisionEncoderBlockType = Field(
       VisionEncoderBlockType.NONE,
       description="The style of VisionEncoderBlock to use (e.g., 'gemma3', 'llama4').",
@@ -8752,16 +8779,37 @@ class MaxTextConfig(
           f"{self.model_name} requires scan_layers=False (per-layer KV sharing is incompatible with scanned layers)."
       )
     if self.use_multimodal:
-      # Gemma 4 small (E2B / E4B) only supports text for now; multimodal
-      # support is pending clipped-linears in the vision encoder.
+      if self.use_native_resolution_for_vit and self.vision_encoder_block != VisionEncoderBlockType.GEMMA4:
+        raise ValueError(
+            f"use_native_resolution_for_vit requires the Gemma-4 vision encoder, got {self.vision_encoder_block}."
+        )
       if self.model_name in ("gemma4-e2b", "gemma4-e4b"):
-        raise ValueError(f"Multimodal is not yet supported for {self.model_name}; only text inputs are supported.")
+        if not self.use_clipped_linears_for_vit:
+          raise ValueError(f"Multimodal for {self.model_name} requires use_clipped_linears_for_vit=True.")
+
+        if self.ple_pad_mode not in ("identity", "both"):
+          raise ValueError(f"ple_pad_mode must be 'identity' or 'both', got '{self.ple_pad_mode}'.")
+
+        if self.ple_pad_substitute_image_rows and self.ple_pad_token_id < 0:
+          raise ValueError("ple_pad_token_id must be non-negative.")
+
+        if self.use_bidirectional_image_attn:
+          raise ValueError(f"{self.model_name} image tokens are causal: use_bidirectional_image_attn must be False.")
+
+        # Every projection has its own clip bounds, so projections cannot be fused.
+        if self.fused_qkv:
+          raise ValueError(f"Multimodal for {self.model_name} requires fused_qkv=False.")
+        if self.fused_mlp:
+          raise ValueError(f"Multimodal for {self.model_name} requires fused_mlp=False.")
+
       valid_mm_models = (
           "gemma3-4b",
           "gemma3-12b",
           "gemma3-27b",
           "gemma4-26b",
           "gemma4-31b",
+          "gemma4-e2b",
+          "gemma4-e4b",
           "llama4-17b-16e",
           "llama4-17b-128e",
           "qwen3-omni-30b-a3b",

@@ -262,6 +262,7 @@ def main(config, local_args):
         image_masks=getattr(processor_output, "pixel_mask", None)
         if config.use_multimodal and "llama4" in config.model_name
         else None,
+        image_position_ids=processor_output.image_position_ids if config.use_multimodal else None,
         audio_values=getattr(processor_output, "audio_values", None) if config.use_audio else None,
         audio_masks=getattr(processor_output, "audio_mask", None) if config.use_audio else None,
         true_length=true_length,
