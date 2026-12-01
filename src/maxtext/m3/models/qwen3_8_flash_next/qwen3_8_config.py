@@ -146,7 +146,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
 
   def supported_mesh_axes(self) -> frozenset[str]:
     """Mesh axes Qwen3.8-Flash-Next implements (`MODEL_SUPPORTED_MESH_AXES`)."""
-    return frozenset({"data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"})
+    return frozenset({"data", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert"})
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
