@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TPU parity tests for m3 Tokamax kernels (Splash Attention, MoE GMM v2, Linear CE)."""
+"""TPU parity tests for m3 Tokamax kernels (Splash Attention, MoE GMM v2, Linear CE, GDN)."""
 
 from absl.testing import absltest
 from flax import nnx
@@ -214,6 +214,102 @@ class TokamaxTpuParityTest(absltest.TestCase):
       self.assertLess(rel_l, 1e-3)
       self.assertLess(rel_dh, 0.05)
       self.assertLess(rel_dw, 0.05)
+
+  def test_gdn_tokamax_mosaic_cp_and_zero_mask_finiteness(self):
+    """Verifies Tokamax GDN sequence-CP fwd + bwd parity (incl. steep Qwen3.8 gates and zero masks) on gen >= 6."""
+    if not m3_kernels._tpu_generation_at_least(6, self.mesh):  # pylint: disable=protected-access
+      self.skipTest("Tokamax Mosaic GDN requires TPU gen >= 6.")
+    if not m3_kernels.tokamax_gdn_available():
+      self.skipTest("tokamax.ops.gated_delta_net is not available in this Tokamax build.")
+    cp_size = len(self.devs) // 2
+    b, s, h_k, h_v, d = 4, max(1024, cp_size * 256), 2, 4, 128
+    rng = np.random.default_rng(42)
+    q0 = jnp.array(rng.standard_normal((b, s, h_k, d)), dtype=jnp.bfloat16)
+    k0 = jnp.array(rng.standard_normal((b, s, h_k, d)), dtype=jnp.bfloat16)
+    v0 = jnp.array(rng.standard_normal((b, s, h_v, d)) * 0.2, dtype=jnp.bfloat16)
+    g_mild = jnp.array(-rng.uniform(0.02, 0.3, size=(b, s, h_v)), dtype=jnp.float32)
+    g_qwen_init = jnp.array(
+        -np.exp(np.log(rng.uniform(0.01, 16.0, size=(1, 1, h_v))))
+        * np.logaddexp(0.0, rng.standard_normal((b, s, h_v)) * 0.5 + 1.0),
+        dtype=jnp.float32,
+    )
+    b_logits0 = jnp.array(rng.standard_normal((b, s, h_v)), dtype=jnp.float32)
+
+    for case_name, g_base, mask_tail in (
+        ("unmasked_mild_g", g_mild, False),
+        ("qwen38_init_steep_g_neg25", g_qwen_init, False),
+        ("zero_masked_tail_steep_g", g_qwen_init, True),
+    ):
+      if mask_tail:
+        mask = jnp.ones((b, s), dtype=bool).at[:, -128:].set(False)
+        q = q0
+        k = jnp.where(mask[:, :, None, None], k0, jnp.zeros((), dtype=k0.dtype))
+        v = jnp.where(mask[:, :, None, None], v0, jnp.zeros((), dtype=v0.dtype))
+        g = jnp.where(mask[:, :, None], g_base, jnp.zeros((), dtype=g_base.dtype))
+        b_log = jnp.where(mask[:, :, None], b_logits0, jnp.asarray(-1024.0, dtype=b_logits0.dtype))
+        out_mask = mask[:, :, None, None]
+      else:
+        q, k, v, g, b_log = q0, k0, v0, g_base, b_logits0
+        out_mask = jnp.ones((b, s, 1, 1), dtype=bool)
+
+      with jax.set_mesh(self.mesh):
+
+        @jax.jit
+        def _run_tk(qi, ki, vi, gi, bi, mask_in):
+          def _loss(q_, k_, v_, g_, b_):
+            out = m3_kernels.gated_delta_net(
+                q_,
+                k_,
+                v_,
+                g_,
+                b_,
+                chunk_size=64,
+                use_qk_l2norm=True,
+                batch_axes=("fsdp",),
+                length_axes=("expert",),
+                backend="tokamax",
+                mesh=self.mesh,
+            )
+            assert out is not None
+            return jnp.sum(jnp.where(mask_in, out.astype(jnp.float32), 0.0)), out
+
+          (loss, out), grads = jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)(qi, ki, vi, gi, bi)
+          return loss, out, grads
+
+        @jax.jit
+        def _run_ref(qi, ki, vi, gi, bi, mask_in):
+          def _loss(q_, k_, v_, g_, b_):
+            q_rep = jnp.repeat(q_, h_v // h_k, axis=2)
+            k_rep = jnp.repeat(k_, h_v // h_k, axis=2)
+            beta_ = jax.nn.sigmoid(b_)
+            out = m3_kernels.context_parallel_chunk_gated_delta_rule(
+                q_rep,
+                k_rep,
+                v_,
+                g_,
+                beta_,
+                batch_axes=("fsdp",),
+                length_axes=("expert",),
+                chunk_size=64,
+                use_qk_l2norm_in_kernel=True,
+                chunk_inverse="block_doubling",
+            )
+            return jnp.sum(jnp.where(mask_in, out.astype(jnp.float32), 0.0)), out
+
+          (loss, out), grads = jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)(qi, ki, vi, gi, bi)
+          return loss, out, grads
+
+        _, tk_out, tk_grads = _run_tk(q, k, v, g, b_log, out_mask)
+        _, ref_out, ref_grads = _run_ref(q, k, v, g, b_log, out_mask)
+        _, rel_o = _rel_err(jnp.where(out_mask, tk_out, 0.0), jnp.where(out_mask, ref_out, 0.0))
+        self.assertLess(rel_o, 0.05)
+        for name, gt, gr in zip(("dq", "dk", "dv", "dg", "dbeta_logits"), tk_grads, ref_grads):
+          self.assertTrue(
+              np.all(np.isfinite(np.asarray(gt, dtype=np.float32))),
+              f"GDN [{case_name}] grad {name} has non-finite values!",
+          )
+          _, rel_g = _rel_err(gt, gr)
+          self.assertLess(rel_g, 0.08, f"GDN [{case_name}] grad {name} rel_err {rel_g:.4e} > 0.08")
 
 
 if __name__ == "__main__":
