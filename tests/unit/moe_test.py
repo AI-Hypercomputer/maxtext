@@ -33,7 +33,7 @@ import numpy as np
 import qwix
 import qwix.pallas as qpl
 from jax.sharding import Mesh, PartitionSpec as P
-from maxtext.common.common_types import Config, DType, DecoderBlockType
+from maxtext.common.common_types import Config, DType, DecoderBlockType, MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_PREFILL, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
 from maxtext.configs import types as maxtext_types
 from maxtext.kernels.megablox import ops as mblx_ops
@@ -1363,6 +1363,218 @@ class RoutedMoeTest(parameterized.TestCase):
           remat_policy="custom",
           moe_routed_output="device",
       )
+
+  def _fold_expert_scale_run(self, fold, model_mode=MODEL_MODE_TRAIN, lower_only=False, **overrides):
+    """Output and parameter gradients of a Gemma 4 RoutedMoE (8 experts, top-2, f32) with a non-unit scale.
+
+    With `lower_only`, the forward and gradient functions are only traced and lowered, not run.
+    """
+    settings = {
+        "enable_checkpointing": False,
+        "dtype": "float32",
+        "weight_dtype": "float32",
+        "matmul_precision": "highest",
+        "max_target_length": 4,
+        "max_prefill_predict_length": 1,
+        "per_device_batch_size": 1,
+        "decoder_block": "gemma4",
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "base_emb_dim": 128,
+        "base_mlp_dim": 256,
+        "base_moe_mlp_dim": 256,
+        "sparse_matmul": True,
+        "megablox": False,
+        "capacity_factor": -1,
+    }
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=f"fold_expert_scale_{fold}",
+        moe_fold_expert_scale_into_wo=fold,
+        **(settings | overrides),
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+      self.assertIsNotNone(model.per_expert_scale)
+      model.per_expert_scale.value = jnp.array([0.5, 1.5, 2.0, 0.25, 0.3, 1.7, 1.1, 0.6], jnp.float32)
+      if cfg.mlp_bias:
+        model.wo_bias.value = jax.random.normal(jax.random.PRNGKey(2), model.wo_bias.value.shape, jnp.float32)
+      inputs = jax.random.normal(
+          jax.random.PRNGKey(1), (int(cfg.per_device_batch_size) * jax.device_count(), 4, cfg.emb_dim), jnp.float32
+      )
+      graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+      # Params on their logical shardings, as in training: under shard_exp_on_fsdp, wo's expert dim and
+      # per_expert_scale then sit on different mesh axes.
+      params = jax.tree.map(jax.device_put, params, sharding.nnx_construct_named_sharding(params, mesh))
+
+      def forward(p):
+        return nnx.merge(graphdef, p, rest)(inputs, model_mode=model_mode)[0]
+
+      fns = (jax.jit(forward), jax.jit(jax.grad(lambda p: jnp.sum(jnp.square(forward(p))))))
+      return tuple(fn.lower(params) if lower_only else fn(params) for fn in fns)
+
+  @parameterized.named_parameters(
+      ("default_rules", {}),
+      ("shard_exp_on_fsdp", {"shard_exp_on_fsdp": True}),
+      ("explicit", {"shard_mode": "explicit"}),
+      ("explicit_shard_exp_on_fsdp", {"shard_mode": "explicit", "shard_exp_on_fsdp": True}),
+      # Ring of experts routes in roe_ag_and_route; with top-k before the EP all-gather it calls get_topk directly.
+      ("ring_of_experts", {"use_ring_of_experts": True, "ici_expert_parallelism": 2}),
+      (
+          "ring_of_experts_topk_before_all_gather",
+          {"use_ring_of_experts": True, "ici_expert_parallelism": 2, "moe_topk_before_ep_all_gather": True},
+      ),
+      # Packed routing gather: get_topk runs once per layer in maybe_pack_and_all_gather_routing.
+      (
+          "ring_of_experts_packed_routing_gather",
+          {
+              "use_ring_of_experts": True,
+              "ici_expert_parallelism": 2,
+              "moe_topk_before_ep_all_gather": True,
+              "moe_roe_packed_routing_gather": True,
+          },
+      ),
+      # The in-layer dropless fallback reruns get_topk in _check_ragged_overflow; in explicit mode reading the
+      # module's per_expert_scale there fails at trace time.
+      (
+          "ring_of_experts_layer_fallback_explicit",
+          {
+              "use_ring_of_experts": True,
+              "ici_expert_parallelism": 2,
+              "use_ragged_sort": True,
+              "ragged_gather_fallback": True,
+              "ragged_gather_reduce_fallback": True,
+              "ragged_buffer_factor": 1.0,
+              "moe_dropless_fallback": "layer",
+              "shard_mode": "explicit",
+          },
+      ),
+  )
+  def test_fold_expert_scale_into_wo_matches_topk_scale(self, overrides):
+    """moe_fold_expert_scale_into_wo scales wo by per_expert_scale; output and gradients match the top-k gather path."""
+    if overrides.get("ici_expert_parallelism", 1) > 1 and jax.device_count() % 2:
+      self.skipTest("Needs an even number of devices for ici_expert_parallelism=2.")
+    out_fold, grads_fold = self._fold_expert_scale_run(True, **overrides)
+    out_ref, grads_ref = self._fold_expert_scale_run(False, **overrides)
+    np.testing.assert_allclose(out_fold, out_ref, rtol=1e-5, atol=1e-5)
+    self.assertEqual(jax.tree.structure(grads_fold), jax.tree.structure(grads_ref))
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5), grads_fold, grads_ref)
+    self.assertGreater(float(jnp.abs(grads_fold["per_expert_scale"].value).sum()), 0.0)
+
+  def test_fold_expert_scale_into_wo_traces_explicit_expert_parallel(self):
+    """Explicit mode, shard_exp_on_fsdp and EP: wo's expert dim is on fsdp while per_expert_scale is on expert.
+
+    (A size-1 mesh axis is dropped from shardings, so the two only disagree with EP > 1.) Traced only: this layout
+    needs ragged-all-to-all, which XLA:CPU cannot run.
+    """
+    if jax.device_count() % 2:
+      self.skipTest("Needs an even number of devices for ici_expert_parallelism=2.")
+    self._fold_expert_scale_run(
+        True, lower_only=True, shard_mode="explicit", shard_exp_on_fsdp=True, ici_expert_parallelism=2, megablox=True
+    )
+
+  @parameterized.parameters(MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRESSIVE, None)
+  def test_fold_expert_scale_into_wo_training_only(self, model_mode):
+    """Outside training the flag changes nothing: the output is bit-identical to the flag-off layer."""
+    out_fold, _ = self._fold_expert_scale_run(True, model_mode=model_mode)
+    out_ref, _ = self._fold_expert_scale_run(False, model_mode=model_mode)
+    np.testing.assert_array_equal(out_fold, out_ref)
+
+  def test_fold_expert_scale_into_wo_keeps_mlp_bias_scaled(self):
+    """With mlp_bias the top-k path also scales wo_bias, which a scaled wo would not, so the flag must not apply."""
+    out_fold, grads_fold = self._fold_expert_scale_run(True, mlp_bias=True)
+    out_ref, grads_ref = self._fold_expert_scale_run(False, mlp_bias=True)
+    np.testing.assert_allclose(out_fold, out_ref, rtol=1e-5, atol=1e-5)
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5), grads_fold, grads_ref)
+
+  def test_fold_expert_scale_into_wo_noop_without_per_expert_scale(self):
+    """Models without a per-expert router scale ignore moe_fold_expert_scale_into_wo."""
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="fold_expert_scale_noop",
+        enable_checkpointing=False,
+        max_target_length=4,
+        max_prefill_predict_length=1,
+        per_device_batch_size=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=128,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        sparse_matmul=True,
+        megablox=False,
+        capacity_factor=-1,
+        moe_fold_expert_scale_into_wo=True,
+    )
+    model = moe.RoutedMoE(
+        config=cfg,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        mesh=Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes),
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed", "mlp"),
+        dtype=cfg.dtype,
+        rngs=nnx.Rngs(params=0),
+    )
+    self.assertIsNone(model.per_expert_scale)
+    self.assertFalse(model._fold_expert_scale_into_wo())  # pylint: disable=protected-access
+
+  def test_fold_expert_scale_into_wo_off_with_qwag(self):
+    """fp8 weight all-gather (QWAG) keeps the top-k scale: its wo quantization scale would not follow a scaled wo."""
+
+    def gate(**overrides):
+      cfg = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="fold_expert_scale_qwag",
+          enable_checkpointing=False,
+          decoder_block="gemma4",
+          max_target_length=4,
+          max_prefill_predict_length=1,
+          per_device_batch_size=1,
+          num_experts=4,
+          num_experts_per_tok=2,
+          base_emb_dim=128,
+          base_mlp_dim=256,
+          base_moe_mlp_dim=256,
+          sparse_matmul=True,
+          megablox=False,
+          capacity_factor=-1,
+          shard_exp_on_fsdp=True,
+          moe_fold_expert_scale_into_wo=True,
+          **overrides,
+      )
+      model = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes),
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+      return model._fold_expert_scale_into_wo()  # pylint: disable=protected-access
+
+    self.assertTrue(gate())
+    self.assertFalse(
+        gate(
+            quantization="fp8_full",
+            use_qwix_quantization=True,
+            hardware="tpu",
+            use_tokamax_gmm=True,
+            weight_quantization_calibration_method="absmax",
+        )
+    )
 
   def get_expected_output(self, rng, hidden_states, cfg, mesh):
     """Retrieve expected output from Routed Mixture of Experts."""
