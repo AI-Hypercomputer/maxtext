@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796073263163,
+  "lastUpdate": 1796086589107,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -80690,6 +80690,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1485.7820000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 391,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Tianshu Bao",
+            "username": "tianshub",
+            "email": "tsbao@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "28390706d6de68b56897877329d5ed7c0626b98f",
+          "message": "MetricsRecorder._flush_buffer previously rebuilt every buffered WeightedMetric as a plain WeightedMetric and raveled its unreduced_sum and denominator arrays through _concat_1d. For WeightedMetric subclasses carrying multi-element sufficient statistics per micro-batch (such as PearsonMetric with shape (3,) for Chan's parallel correlation formula), flushing erased the subclass type (bypassing custom reduce hooks) and collapsed (M, 3) statistics into a flat (3*M,) 1D vector.\n\nKeep plain WeightedMetric on the existing _concat_1d path, and for WeightedMetric subclasses preserve the concrete subclass via template.replace(...) while stacking per-microbatch arrays along axis 0 (and concatenating along axis 0 across incremental flushes on the same step).\n\nReject conflicting items when they are recorded rather than at flush: MetricsRecorder._record_metric raises on a WeightedMetric whose exact type differs from the one already recorded under the same metric name on the step, and on a WeightedMetric subclass whose per-micro-batch array shapes differ, before the buffer or the pending items change. A conflicting item therefore never joins the pending items, where it would fail every later flush of the step along with the step's valid metrics. Add unit tests in tests/post_training/unit/maxtext_engine_test.py covering single/multi/incremental flushes and record-time rejection of mixed types and changed shapes.\n\nPiperOrigin-RevId: 1032983842",
+          "timestamp": "2026-11-30T22:53:00Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/28390706d6de68b56897877329d5ed7c0626b98f"
+        },
+        "date": 1796086588281,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 224.68999999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 39.476,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1602.585,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 154.1659999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 306.99199999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1410.1479999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 357,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1388.168,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.3059999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1451.2809999999997,
             "unit": "sec"
           },
           {
