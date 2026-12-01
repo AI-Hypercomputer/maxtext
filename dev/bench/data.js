@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796142627995,
+  "lastUpdate": 1796158230371,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -81250,6 +81250,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1476.2250000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 394,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Snehal Verma",
+            "username": "snehalv2002",
+            "email": "snehalv@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "e1ef4e11ec2aa4b6874aa79b31a343978639660e",
+          "message": "Fix NaN in block-masked flash attention for query rows with no key in an active tile\n\n# What went wrong\n\nAfter the memory-efficient backward pass for sparse-indexer context-parallel\nattention landed, DeepSeek-V3.2 671B 128K training compiles (83.80G of\n94.74G HBM) but the loss is NaN at step 0.\n\nThe custom VJP forward calls the short-sequence kernel with float32 logits.\nThat kernel computes the logits twice: once in the input dtype (`data_type`) for\nthe row maximum `m`, and once in `logits_dtype` for `p = exp(s - m)`. Masked\nentries get `mask_value` in both, but the bfloat16 and float32 roundings of\n`-0.7 * float32_max` differ by about 2.7e35. For a query row with no active key\nin a tile that is still active (because other rows in it have keys):\n\n- With bfloat16 inputs and float32 logits, `s - m` is about -2.7e35, so `p` is 0\n  for the whole row, the row sum `l` is 0, and the output is `0 / 0 = NaN`. If\n  this is the first active tile for the row, the NaN stays: later tiles compute\n  `0 * NaN = NaN`. Sparse indexer masks make such rows common.\n- With float32 inputs and bfloat16 logits, `s - m` is about +2.7e35, so `p`\n  overflows to `+inf`.\n\n# How this change fixes it\n\n- When `fuse_logits=False` (the custom VJP path), compute the logits once, in\n  `logits_dtype`, and take both the row maximum and `p` from them. Then the\n  largest `p` in each row is exactly 1, a row with no active key in a tile\n  gets `p = 1` (the next active tile scales it away), and `l` is never 0.\n  This also removes the duplicate logits tile from this path.\n- When `fuse_logits=True` (other callers), compute `s_i_j_dup` in `logits_dtype`\n  with `mask_value` as well, and pass `mask_value` directly into `fuse_this`.\n  This keeps `bfloat16`/`bfloat16` unchanged, fixes both `bfloat16`-in/`float32`-logits\n  and `float32`-in/`bfloat16`-logits, and avoids extra runtime arguments to\n  `must_fuse_call`.\n- Guard the division: if a row sum is 0, divide by 1 instead (callers must still\n  ensure every query row has at least one unmasked key).\n\n# Results\n\nOn a sparse, indexer-like mask with bfloat16 inputs (CPU):\n\n| Version | NaN in output | Relative error (out / dq / dk / dv) |\n| ------------------------- | ------------- | ------------------------------------ |\n| Before this change | 480 of 1024 | NaN |\n| This change | 0 | 0.15% / 0.60% / 0.52% / 0.27% |\n| Plain autodiff (bfloat16) | 0 | 0.38% / 0.89% / 0.97% / 0.44% |\n\nRows that attend to a single key now get near-zero `dq` (at float32 summation\nnoise around `1e-7` with bfloat16 inputs and cotangents, vs ~`1e-2` when `m`\ncame from bfloat16 logits).\n\n# Tests\n\n- New `test_row_without_keys_in_first_active_tile_bf16` and\n  `test_row_without_keys_in_first_active_tile_fuse_logits` (`f32`-in/`bf16`-logits\n  and `bf16`-in/`f32`-logits) in `tests/unit/jax_flash_attention_test.py`. They\n  fail with NaN/Inf before this change and pass after it, verifying outputs and\n  gradients are finite and match a dense reference.\n- All tests in `jax_flash_attention_test.py` pass on CPU.\n- On TPU v4-8: the new tests (including `fuse_logits=True` with both mixed\n  dtype pairs), the bfloat16 tests, the all-gather CP + indexer gradient tests\n  and the ring CP gradient tests pass.\n  `test_tpu_flash_attention_context_parallel_with_indexer_lb_cp4_smallk`\n  fails on v4 in the same way without this change.\n- Small end-to-end training run on TPU v4-8: a 4-layer deepseek3-tiny with\n  the sparse indexer (top-16), bfloat16, flash attention with all-gather CP=4\n  and load balancing, 2048 tokens, 30 steps, synthetic data. Before this change\n  the loss is NaN at step 0, as in the nightly. After it, the loss matches\n  dot_product attention:\n\n  | Step | Before | This change | dot_product (no CP) |\n  | ---- | ------ | ----------- | ------------------- |\n  | 0 | NaN | 12.281 | 12.282 |\n  | 10 | - | 11.512 | 11.504 |\n  | 29 | - | 10.869 | 10.873 |\n\n  With top-128, both versions train (each row then has keys in every tile),\n  which is why a small top-k is needed to reproduce the bug.\n\n# Checklist\n\n- [x] I have performed a self-review of my code.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable.\n- [x] I have made or will make corresponding changes to the doc if needed (no doc change needed).\n\nPiperOrigin-RevId: 1033782034",
+          "timestamp": "2026-12-01T20:38:09Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/e1ef4e11ec2aa4b6874aa79b31a343978639660e"
+        },
+        "date": 1796158229431,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 223.80299999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 40.374,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1620.3760000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.1939999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.868,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1443.6749999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 360,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1401.162,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 320.202,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1469.1930000000002,
             "unit": "sec"
           },
           {
