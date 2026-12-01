@@ -47,6 +47,7 @@ from maxtext.kernels.ragged.ragged_sort import ring_ragged_unsort
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_sort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_unsort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import tc_buffer_row_weights
+from maxtext.kernels.situ_pallas import maybe_situ_weighted_pallas
 from maxtext.layers import attentions, linears, nnx_wrappers, quantizations
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers import moe_replica_planner
@@ -5565,9 +5566,17 @@ class RoutedMoE(nnx.Module):
         w_rows = tc_buffer_row_weights(routing.tc_routing, jnp.ravel(routing.weights), output0.shape[0])
         if self.config.moe_tc_routing_checkpoint != "remat":
           w_rows = adc.checkpoint_name(w_rows, "moe_tc_routing_checkpoint")
-      intermediate_layer = self.apply_ffn_activation(output0, output1)
-      if tc_prescaled:
-        intermediate_layer = (intermediate_layer * w_rows[:, None]).astype(intermediate_layer.dtype)
+      fused_situ = (
+          maybe_situ_weighted_pallas(output0, output1, w_rows, out_dtype=self.dtype)
+          if tc_prescaled and self.is_situ_glu
+          else None
+      )
+      if fused_situ is not None:
+        intermediate_layer = fused_situ
+      else:
+        intermediate_layer = self.apply_ffn_activation(output0, output1)
+        if tc_prescaled:
+          intermediate_layer = (intermediate_layer * w_rows[:, None]).astype(intermediate_layer.dtype)
       wo_gather_axes, wo_tile_size = get_wo_gmm_params()
       # Native TE bias is baked into the GEMM, which runs *before* the TP
       # psum_scatter. wo_bias is sharded on activation_embed -> tensor, so its

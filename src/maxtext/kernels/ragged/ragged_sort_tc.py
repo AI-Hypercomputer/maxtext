@@ -48,6 +48,7 @@ import functools
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 
 from maxtext.kernels.ragged import ragged_gather_tc as tc
@@ -367,6 +368,144 @@ def ring_ragged_sort_tc(
   return x, group_sizes_local, topk_argsort_revert_indices, routing
 
 
+def _sc_gather_row_weights_impl(w_flat, rows_padded, count, *, block_size, num_subcores, num_lanes):
+  """SparseCore 1D indirect HBM gather: out[i] = w_flat[rows_padded[i]] if rows_padded[i] >= 0 else 0."""
+  sc_mesh = plsc.VectorSubcoreMesh(
+      num_cores=1, num_subcores=num_subcores, core_axis_name="core", subcore_axis_name="subcore"
+  )
+  count_arr = jnp.broadcast_to(jnp.asarray(count, jnp.int32), (num_lanes,))
+  mat = _manual_axis_type(rows_padded)
+
+  def _kernel(w_hbm, rows_hbm, count_hbm, out_hbm, r_vmem, o_vmem, c_vmem, sem):
+    sub_id = jax.lax.axis_index("subcore")
+    pltpu.async_copy(count_hbm, c_vmem, sem).wait()
+    cnt = c_vmem[...][0]
+    n_valid_blocks = pl.cdiv(cnt, block_size)
+    n_blocks = rows_hbm.shape[0] // block_size
+
+    @pl.loop(sub_id, n_blocks, step=num_subcores)
+    def _(bi):
+      sl = pl.ds(bi * block_size, block_size)
+
+      @pl.when(bi < n_valid_blocks)
+      def _valid():
+        pltpu.async_copy(rows_hbm.at[sl], r_vmem, sem).wait()
+        idx = r_vmem[...]
+        valid = idx >= 0
+        r_vmem[...] = jnp.where(valid, idx, 0)
+        pltpu.async_copy(w_hbm.at[plsc.Indices(r_vmem)], o_vmem, sem).wait()
+        o_vmem[...] = jnp.where(valid, o_vmem[...], 0.0)
+        pltpu.async_copy(o_vmem, out_hbm.at[sl], None).wait()
+
+      @pl.when(bi >= n_valid_blocks)
+      def _zero():
+        o_vmem[...] = jnp.zeros((block_size,), jnp.float32)
+        pltpu.async_copy(o_vmem, out_hbm.at[sl], None).wait()
+
+  return pl.kernel(
+      _kernel,
+      out_type=jax.ShapeDtypeStruct(rows_padded.shape, jnp.float32, manual_axis_type=mat),
+      mesh=sc_mesh,
+      scratch_types=[
+          pltpu.VMEM((block_size,), jnp.int32),
+          pltpu.VMEM((block_size,), jnp.float32),
+          pltpu.VMEM((num_lanes,), jnp.int32),
+          pltpu.SemaphoreType.DMA,
+      ],
+      compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=True, disable_bounds_checks=True),
+      name="sc_gather_row_weights",
+  )(w_flat, rows_padded, count_arr)
+
+
+def _sc_scatter_row_weights_impl(rows_padded, g_padded, count, n_slots, *, block_size, num_subcores, num_lanes):
+  """SparseCore 1D indirect HBM scatter (unique valid indices): dw[rows_padded[i]] = g_padded[i]."""
+  sc_mesh = plsc.VectorSubcoreMesh(
+      num_cores=1, num_subcores=num_subcores, core_axis_name="core", subcore_axis_name="subcore"
+  )
+  pad_slots = pl.cdiv(n_slots, block_size) * block_size
+  count_arr = jnp.broadcast_to(jnp.asarray(count, jnp.int32), (num_lanes,))
+  mat = _manual_axis_type(g_padded)
+
+  def _kernel(rows_hbm, g_hbm, count_hbm, dw_hbm, r_vmem, g_vmem, c_vmem, sem):
+    sub_id = jax.lax.axis_index("subcore")
+    pltpu.async_copy(count_hbm, c_vmem, sem).wait()
+    cnt = c_vmem[...][0]
+    g_vmem[...] = jnp.zeros((block_size,), jnp.float32)
+    n_zero_blocks = pad_slots // block_size
+
+    @pl.loop(sub_id, n_zero_blocks, step=num_subcores)
+    def _(zi):
+      pltpu.async_copy(g_vmem, dw_hbm.at[pl.ds(zi * block_size, block_size)], None).wait()
+
+    plsc.subcore_barrier()
+    n_valid_blocks = pl.cdiv(cnt, block_size)
+
+    @pl.loop(sub_id, n_valid_blocks, step=num_subcores)
+    def _(bi):
+      sl = pl.ds(bi * block_size, block_size)
+      c1 = pltpu.async_copy(rows_hbm.at[sl], r_vmem, sem)
+      c2 = pltpu.async_copy(g_hbm.at[sl], g_vmem, sem)
+      c1.wait()
+      c2.wait()
+      pltpu.async_copy(g_vmem, dw_hbm.at[plsc.Indices(r_vmem, ignored_value=-1)], sem).wait()
+
+  out = pl.kernel(
+      _kernel,
+      out_type=jax.ShapeDtypeStruct((pad_slots,), jnp.float32, manual_axis_type=mat),
+      mesh=sc_mesh,
+      scratch_types=[
+          pltpu.VMEM((block_size,), jnp.int32),
+          pltpu.VMEM((block_size,), jnp.float32),
+          pltpu.VMEM((num_lanes,), jnp.int32),
+          pltpu.SemaphoreType.DMA,
+      ],
+      compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=True, disable_bounds_checks=True),
+      name="sc_scatter_row_weights",
+  )(rows_padded, g_padded, count_arr)
+  return out[:n_slots] if pad_slots > n_slots else out
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+def _sc_buffer_row_weights(w_flat, rows_padded, count, cap, block_size, num_subcores, num_lanes):
+  y = _sc_gather_row_weights_impl(
+      w_flat, rows_padded, count, block_size=block_size, num_subcores=num_subcores, num_lanes=num_lanes
+  )
+  return y[:cap] if y.shape[0] > cap else y
+
+
+def _sc_buffer_row_weights_fwd(w_flat, rows_padded, count, cap, block_size, num_subcores, num_lanes):
+  y = _sc_buffer_row_weights(w_flat, rows_padded, count, cap, block_size, num_subcores, num_lanes)
+  return y, (rows_padded, count, w_flat.shape[0])
+
+
+def _sc_buffer_row_weights_bwd(cap, block_size, num_subcores, num_lanes, res, g):
+  """Custom VJP backward: SparseCore scatter of row-weight cotangents into `dw_flat`."""
+  rows_padded, count, n_slots = res
+  pad_cap = rows_padded.shape[0]
+  g_f32 = g.astype(jnp.float32)
+  g_padded = jnp.pad(g_f32, (0, pad_cap - cap), constant_values=0.0) if pad_cap > cap else g_f32
+  dw = _sc_scatter_row_weights_impl(
+      rows_padded,
+      g_padded,
+      count,
+      n_slots,
+      block_size=block_size,
+      num_subcores=num_subcores,
+      num_lanes=num_lanes,
+  )
+  return dw.astype(g.dtype), None, None
+
+
+_sc_buffer_row_weights.defvjp(_sc_buffer_row_weights_fwd, _sc_buffer_row_weights_bwd)
+
+
+def _has_sparsecore():
+  try:
+    return pltpu.is_tpu_device() and pltpu.get_tpu_info().sparse_core is not None
+  except ValueError:
+    return False
+
+
 def tc_buffer_row_weights(routing, topk_weights, cap):
   """Routing weight of each buffer row: w[slot_order[start + i]] for i < count, else 0.
 
@@ -382,13 +521,26 @@ def tc_buffer_row_weights(routing, topk_weights, cap):
   iota = jnp.arange(cap, dtype=jnp.int32)
   valid = iota < routing.count
   if routing.windowed:
+    slot_window = routing.slot_order
+  else:
+    padded_order = jnp.pad(routing.slot_order, (0, cap))
+    slot_window = jax.lax.dynamic_slice_in_dim(padded_order, routing.start, cap, axis=0)
+
+  if _has_sparsecore():
+    sc_info = pltpu.get_tpu_info().sparse_core
+    num_lanes = sc_info.num_lanes
+    block_size = min(512, pl.cdiv(cap, num_lanes) * num_lanes)
+    pad_cap = pl.cdiv(cap, block_size) * block_size
+    rows = jnp.where(valid, slot_window, -1)
+    rows_padded = jnp.pad(rows, (0, pad_cap - cap), constant_values=-1) if pad_cap > cap else rows
+    return _sc_buffer_row_weights(w_flat, rows_padded, routing.count, cap, block_size, sc_info.num_subcores, num_lanes)
+
+  if routing.windowed:
     # Valid rows are distinct slots and padding rows get distinct out-of-range indices (filled with 0), so the
     # gather is unique_indices and its transpose needs no scatter-sort.
-    rows = jnp.where(valid, routing.slot_order, w_flat.shape[0] + iota)
+    rows = jnp.where(valid, slot_window, w_flat.shape[0] + iota)
     return w_flat.at[rows].get(mode="fill", fill_value=0.0, unique_indices=True)
-  padded_order = jnp.pad(routing.slot_order, (0, cap))
-  rows = jax.lax.dynamic_slice_in_dim(padded_order, routing.start, cap, axis=0)
-  return jnp.where(valid, jnp.take(w_flat, jnp.where(valid, rows, 0), axis=0), 0.0)
+  return jnp.where(valid, jnp.take(w_flat, jnp.where(valid, slot_window, 0), axis=0), 0.0)
 
 
 def ring_ragged_unsort_tc(

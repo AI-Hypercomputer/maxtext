@@ -8755,6 +8755,7 @@ class MaxTextConfig(
           "gemma4",
           "gemma4_small",
           "hy4",
+          "kimi_linear",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(

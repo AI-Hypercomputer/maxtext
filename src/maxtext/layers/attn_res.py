@@ -35,6 +35,8 @@ import jax
 from jax import lax
 import jax.numpy as jnp
 
+from maxtext.kernels import attn_res_pallas
+
 
 class AttnResBuffer(NamedTuple):
   """Fixed-shape AttnRes highway state, for lax.scan over decoder layers.
@@ -75,7 +77,8 @@ def attn_res_num_buffer_slots(num_decoder_layers: int, attn_res_block_size: int)
 def init_attn_res_buffer(prefix_sum: jnp.ndarray, num_slots: int) -> AttnResBuffer:
   """Returns an empty buffer ([..., num_slots, D] zeros, count 0) shaped like `prefix_sum`."""
   shape = prefix_sum.shape[:-1] + (num_slots, prefix_sum.shape[-1])
-  return AttnResBuffer(blocks=jnp.zeros(shape, prefix_sum.dtype), count=jnp.zeros((), jnp.int32))
+  blocks = jnp.zeros_like(jnp.broadcast_to(prefix_sum[..., None, :], shape))
+  return AttnResBuffer(blocks=blocks, count=jnp.zeros((), jnp.int32))
 
 
 def commit_attn_res_block(buffer: AttnResBuffer, prefix_sum: jnp.ndarray, is_commit) -> AttnResBuffer:
@@ -118,6 +121,19 @@ def _check_attn_res_shapes(prefix_sum, block_residual, proj_weight, norm_weight)
 
 def _pool(v: jnp.ndarray, proj_weight, norm_weight, epsilon, valid=None) -> jnp.ndarray:
   """Softmax pooling over axis -2 of `v` [..., K, D] in fp32; `valid` [K] masks out slots."""
+  # Under `ShardMode.EXPLICIT`, `proj_weight` (`embed`, or `reduced` under `prefetch_fsdp_weights`)
+  # and `norm_weight` (`norm`) can carry different shardings than `v`'s feature axis; align both
+  # to `v`'s last axis before multiplying so the score contraction stays sharding-consistent.
+  v_sharding = getattr(jax.typeof(v), "sharding", None)
+  if isinstance(v_sharding, jax.sharding.NamedSharding) and jax.sharding.AxisType.Explicit in v_sharding.mesh.axis_types:
+    v_parts = v_sharding.spec.partitions + (None,) * max(0, v.ndim - len(v_sharding.spec.partitions))
+    d_axis = v_parts[-1]
+    proj_spec = jax.sharding.PartitionSpec(d_axis, None)
+    norm_spec = jax.sharding.PartitionSpec(d_axis)
+    if jax.typeof(proj_weight).sharding.spec != proj_spec:
+      proj_weight = jax.sharding.reshard(proj_weight, proj_spec)
+    if jax.typeof(norm_weight).sharding.spec != norm_spec:
+      norm_weight = jax.sharding.reshard(norm_weight, norm_spec)
   # fp32 materialization of V is deliberate, to match the HF reference numerics.
   v_float = v.astype(jnp.float32)
   k = v_float * lax.rsqrt(jnp.mean(jnp.square(v_float), axis=-1, keepdims=True) + epsilon)
@@ -165,6 +181,17 @@ def _apply_attn_res_masked(
   _check_attn_res_shapes(prefix_sum, block_buffer, proj_weight, norm_weight)
   if (pending is None) != (has_pending is None):
     raise ValueError("pending and has_pending must be given together.")
+  if pending is None:
+    fused = attn_res_pallas.maybe_attn_res_pallas(
+        prefix_sum,
+        block_buffer,
+        proj_weight,
+        norm_weight,
+        epsilon=epsilon,
+        num_committed=num_committed,
+    )
+    if fused is not None:
+      return fused
   num_slots = block_buffer.shape[-2]
   parts = [block_buffer]
   valid = [jnp.arange(num_slots) < num_committed]
@@ -246,5 +273,14 @@ def _apply_attn_res(
     return prefix_sum
 
   _check_attn_res_shapes(prefix_sum, block_residual, proj_weight, norm_weight)
+  fused = attn_res_pallas.maybe_attn_res_pallas(
+      prefix_sum,
+      block_residual,
+      proj_weight,
+      norm_weight,
+      epsilon=epsilon,
+  )
+  if fused is not None:
+    return fused
   v = jnp.concatenate([block_residual, jnp.expand_dims(prefix_sum, axis=-2)], axis=-2)  # [..., K+1, D]
   return _pool(v, proj_weight, norm_weight, epsilon).astype(v.dtype)

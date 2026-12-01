@@ -28,11 +28,13 @@ See `_custom_vjp_nested_prefetch_pipeline` for the design.
 # pylint: disable=protected-access
 
 import functools
+from typing import Any, NamedTuple
 
 from flax import nnx
 import jax
 from jax.experimental import xla_metadata
 import jax.numpy as jnp
+from maxtext.layers import attn_res
 from maxtext.layers import fsdp_prefetch
 from maxtext.utils import max_logging
 
@@ -83,6 +85,14 @@ def _sublayer_scan(body, carry, xs, reverse=False, unroll=1):
       carry, ys_odd = jax.lax.scan(body, carry, xs_odd, reverse=reverse)
       ys = _concat0(ys_odd, ys) if reverse else _concat0(ys, ys_odd)
     return carry, ys
+
+
+def _empty_like_aval(aval):
+  """Uninitialized buffer matching `aval` (shape, dtype, sharding), for single-trip scan carries."""
+  sharding = getattr(aval, "sharding", None)
+  if sharding is not None:
+    return jax.lax.empty(aval.shape, aval.dtype, out_sharding=sharding)
+  return jax.lax.empty(aval.shape, aval.dtype)
 
 
 def _concat0(*trees):
@@ -141,12 +151,48 @@ def _custom_vjp_nested_prefetch_pipeline(
   return out
 
 
+def _can_share_attnres_blocks(carry) -> bool:
+  """Whether `carry` is a Kimi-K3 `(y, AttnResBuffer, layer_idx)` carry with append-only `blocks`.
+
+  `AttnResBuffer.blocks` is strictly append-only across sub-layers (committed slots `0..count-1`
+  never mutate and slots `>= count` are masked to `-inf` in softmax pooling), so saving a single
+  final `blocks` tensor plus each sub-layer's scalar `count` is bit-exact with saving a full
+  `blocks` copy per sub-layer while avoiding `O(num_layers)` HBM copies.
+  """
+  return (
+      isinstance(carry, tuple)
+      and len(carry) == 3
+      and isinstance(carry[1], attn_res.AttnResBuffer)
+      and carry[1].pending is None
+  )
+
+
+class _SharedAttnResYs(NamedTuple):
+  """Residuals wrapper pairing per-sub-layer saved carries with one shared `AttnResBuffer.blocks`."""
+
+  ys: Any
+  shared_blocks: jax.Array
+
+
+def _unpack_shared_ys(ys):
+  """Unpacks `_SharedAttnResYs(ys, shared_blocks)` and returns `(ys, restore_y)` for backward recompute."""
+  if not isinstance(ys, _SharedAttnResYs):
+    return ys, lambda y_val: y_val
+  shared_blocks = ys.shared_blocks
+  return ys.ys, lambda y_val: (y_val[0], attn_res.AttnResBuffer(blocks=shared_blocks, count=y_val[1]), y_val[2])
+
+
 def _custom_vjp_nested_prefetch_pipeline_fwd(
     graphdefs, x_in, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, length, ctxs, sizes
 ):
   """Forward pass of `_custom_vjp_nested_prefetch_pipeline`: one scan step per block."""
   num_groups = len(graphdefs)
   offload_ys = bool(ctxs and ctxs[0].offload_layer_inputs)
+  share_blocks = _can_share_attnres_blocks(x_in)
+
+  def _save_y(y_val):
+    return (y_val[0], y_val[1].count, y_val[2]) if share_blocks else y_val
+
   params, state, gather, _, layout_fns, fwd_layers, _ = _setup_groups(
       graphdefs, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctxs
   )
@@ -188,10 +234,11 @@ def _custom_vjp_nested_prefetch_pipeline_fwd(
             y, p_next = jax.lax.optimization_barrier((y, p_next))
           w_next = gather[i](p_next)  # AG(j+1) || sub-layer j.
           y_out, saved_k = fwd(i, y, w, _index_at(s, k))
+          y_saved = _save_y(y)
           if offload_ys:
-            ys_buf_i = fsdp_prefetch._host_stack_write(ys_buf_i, y, b * n + k)
+            ys_buf_i = fsdp_prefetch._host_stack_write(ys_buf_i, y_saved, b * n + k)
             return (y_out, w_next, ys_buf_i), (None, saved_k)
-          return (y_out, w_next, ys_buf_i), (y, saved_k)
+          return (y_out, w_next, ys_buf_i), (y_saved, saved_k)
 
         (y, w, ys_buf_i), (ys_k, saved_k) = _sublayer_scan(
             same_group, (y, w, ys_buf_i), jnp.arange(n - 1), unroll=2 if ordered else 1
@@ -201,19 +248,21 @@ def _custom_vjp_nested_prefetch_pipeline_fwd(
         parts_saved.append(saved_k)
 
       def last(carry, xs_last, i=i, n=n, gather_nxt=gather_nxt):
-        y, w, ys_buf_i = carry
+        y, w, ys_buf_i, _ = carry
         layer_state, nxt = xs_last
         w_next = gather_nxt(nxt)  # AG(j+1) || sub-layer j, where sub-layer j+1 is of another group.
         y_out, saved_last = fwd(i, y, w, layer_state)
         if offload_ys:
-          ys_buf_i = fsdp_prefetch._host_stack_write(ys_buf_i, y, b * n + (n - 1))
-        return (y_out, w, ys_buf_i), (w_next, saved_last)
+          ys_buf_i = fsdp_prefetch._host_stack_write(ys_buf_i, _save_y(y), b * n + (n - 1))
+        return (y_out, w, ys_buf_i, w_next), saved_last
 
       # The last sub-layer's state and next params ride in xs, so XLA cannot hoist them as loop invariants.
+      # `w_next` rides in an uninitialized carry slot (`lax.empty`) instead of `ys`, avoiding a
+      # zero-fill broadcast of `[1, ...]` before every single-trip while loop.
       last_xs = fsdp_prefetch._expand0((fsdp_prefetch._slice_at(b_state[i], n - 1), nxt_first))
-      y_last_in = y
-      (y, _, ys_buf_i), (w_next, saved_last) = _sublayer_scan(last, (y, w, ys_buf_i), last_xs)
-      w = fsdp_prefetch._slice_at(w_next, 0)
+      w_next_empty = jax.tree.map(_empty_like_aval, jax.eval_shape(gather_nxt, nxt_first))
+      y_last_in = _save_y(y)
+      (y, _, ys_buf_i, w), saved_last = _sublayer_scan(last, (y, w, ys_buf_i, w_next_empty), last_xs)
       if offload_ys:
         ys_buf = ys_buf[:i] + (ys_buf_i,) + ys_buf[i + 1 :]
       else:
@@ -224,12 +273,13 @@ def _custom_vjp_nested_prefetch_pipeline_fwd(
     return (y, w, ys_buf), (tuple(ys), tuple(saved))
 
   w = gather[0](fsdp_prefetch._slice_at(fsdp_prefetch._slice_at(params[0], 0), 0))
-  ys_buf = tuple(fsdp_prefetch._host_stack_buffer(x_in, length * n) for n in sizes) if offload_ys else ()
+  ys_buf = tuple(fsdp_prefetch._host_stack_buffer(_save_y(x_in), length * n) for n in sizes) if offload_ys else ()
   xs = (jnp.arange(length), tuple(state), tuple(params))
   (y, _, ys_buf), (ys, saved) = jax.lax.scan(body, (x_in, w, ys_buf), xs)
   if offload_ys:
     ys = ys_buf
-  residuals = (ys, saved, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves)
+  ys_res = _SharedAttnResYs(ys=ys, shared_blocks=y[1].blocks) if share_blocks else ys
+  residuals = (ys_res, saved, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves)
   return (y, state_leaves), residuals
 
 
@@ -239,6 +289,7 @@ def _custom_vjp_nested_prefetch_pipeline_bwd(graphdefs, length, ctxs, sizes, res
     return _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, g_out)
   ys, saved, params_leaves, state_leaves, d_args, d_kwargs = res
   g, _ = g_out  # Non-parameter layer state is not differentiated.
+  ys, restore_y = _unpack_shared_ys(ys)
   num_groups = len(graphdefs)
   offload_ys = bool(ctxs and ctxs[0].offload_layer_inputs)
   params, state, gather, rs_fns, layout_fns, _, layer_vjp_fns = _setup_groups(
@@ -250,6 +301,7 @@ def _custom_vjp_nested_prefetch_pipeline_bwd(graphdefs, length, ctxs, sizes, res
   layouts = {}
 
   def bwd(i, y, w, layer_state, g, saved_k):
+    y = restore_y(y)
     if i not in layouts:
       layouts[i] = layout_fns[i](y, w, layer_state)
     g, dw = layer_vjp_fns[i](y, w, layer_state, g, saved_k, layouts[i])
@@ -292,21 +344,21 @@ def _custom_vjp_nested_prefetch_pipeline_bwd(graphdefs, length, ctxs, sizes, res
         (g, w), d_rest = _sublayer_scan(same_group, (g, w), jnp.arange(1, n), reverse=True, unroll=2 if ordered else 1)
 
       def first(carry, xs_first, i=i, gather_prv=gather_prv):
-        g, w = carry
+        g, w, _ = carry
         y0, saved0, layer_state, prv = xs_first
         if offload_ys:
           y0 = fsdp_prefetch._host_stack_read(ys[i], y0)
         w_prev = gather_prv(prv)  # AG(j-1) || bwd(j), where sub-layer j-1 is of another group.
         g, dw = bwd(i, y0, w, layer_state, g, saved0)
-        return (g, w), (w_prev, dw)
+        return (g, w, w_prev), dw
 
       # The first sub-layer's inputs ride in xs, so XLA cannot hoist its recompute as a loop invariant.
       y0_arg = b * n if offload_ys else fsdp_prefetch._slice_at(b_ys[i], 0)
       first_xs = fsdp_prefetch._expand0(
           (y0_arg,) + tuple(fsdp_prefetch._slice_at(t, 0) for t in (b_saved[i], b_state[i])) + (prv_last,)
       )
-      (g, _), (w_prev, dw0) = _sublayer_scan(first, (g, w), first_xs)
-      w = fsdp_prefetch._slice_at(w_prev, 0)
+      w_prev_empty = jax.tree.map(_empty_like_aval, jax.eval_shape(gather_prv, prv_last))
+      (g, _, w), dw0 = _sublayer_scan(first, (g, w, w_prev_empty), first_xs)
       dws[i] = dw0 if d_rest is None else _concat0(dw0, d_rest)
     return (g, w), tuple(dws)
 
@@ -359,6 +411,7 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
   """
   ys, saved, params_leaves, state_leaves, d_args, d_kwargs = res
   g, _ = g_out  # Non-parameter layer state is not differentiated.
+  ys, restore_y = _unpack_shared_ys(ys)
   num_groups = len(graphdefs)
   offload_ys = bool(ctxs and ctxs[0].offload_layer_inputs)
   params, state, gather, rs_fns, layout_fns, _, layer_vjp_fns = _setup_groups(
@@ -371,6 +424,7 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
 
   def bwd(i, y, w, layer_state, g, saved_k):
     """Recompute + vjp of a group-i sub-layer; the untagged reduce-scatters run within the step."""
+    y = restore_y(y)
     if i not in layouts:
       layouts[i] = layout_fns[i](y, w, layer_state)
     g, dw = layer_vjp_fns[i](y, w, layer_state, g, saved_k, layouts[i])
@@ -397,19 +451,23 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
 
   pending_avals = {}
 
-  def pending_zeros(i):
-    """Zeros typed like a group-i deferred dW (traced once from block 0's first group-i sub-layer)."""
+  def pending_aval(i):
+    """Abstract value tree of a group-i deferred dW (traced once from block 0's first group-i sub-layer)."""
     if i not in pending_avals:
 
       def first_dw(g):
-        y0 = fsdp_prefetch._host_stack_read(ys[i], 0) if offload_ys else jax.tree.map(lambda x: x[0, 0], ys[i])
+        y0 = restore_y(fsdp_prefetch._host_stack_read(ys[i], 0) if offload_ys else jax.tree.map(lambda x: x[0, 0], ys[i]))
         saved0, state0 = (jax.tree.map(lambda x: x[0, 0], t) for t in (saved[i], state[i]))
         w0 = gather[i](jax.tree.map(lambda x: x[0, 0], params[i]))
         _, dw = layer_vjp_fns[i](y0, w0, state0, g, saved0, layout_fns[i](y0, w0, state0))
         return deferred(i, rs_fns[i](dw, "untagged"))
 
       pending_avals[i] = jax.eval_shape(first_dw, g)
-    return jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype, out_sharding=s.sharding), pending_avals[i])
+    return pending_avals[i]
+
+  def pending_zeros(i):
+    """Zeros typed like a group-i deferred dW."""
+    return jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype, out_sharding=s.sharding), pending_aval(i))
 
   # Tracing `pending_zeros` fixes each group's deferred-leaf choice, which `has_dcn_stage` reads.
   two_stage = any(
@@ -419,9 +477,8 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
 
   def ici_zeros(i):
     """Zeros typed like a group-i dW after its ICI reduce-scatter (still unreduced over DCN axes)."""
-    pending_zeros(i)
     return jax.tree.map(
-        lambda s: jnp.zeros(s.shape, s.dtype, out_sharding=s.sharding), jax.eval_shape(rs_fns[i].ici, pending_avals[i])
+        lambda s: jnp.zeros(s.shape, s.dtype, out_sharding=s.sharding), jax.eval_shape(rs_fns[i].ici, pending_aval(i))
     )
 
   def reduce_deferred(d_acc, owners, pend):
@@ -439,19 +496,23 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
   def next_pend(i, dw, p2):
     return (deferred(i, dw), p2) if two_stage else deferred(i, dw)
 
-  def pend_zeros(i, owners):
-    """Typed placeholder for the deferred dW(s) a group-i step hands to the next step."""
-    return (pending_zeros(i), ici_zeros(owners[0][0])) if two_stage else pending_zeros(i)
+  def pend_empty(i, owners):
+    """Uninitialized placeholder for the deferred dW(s) a group-i boundary step hands to the next step."""
+    p_empty = jax.tree.map(_empty_like_aval, pending_aval(i))
+    if not two_stage:
+      return p_empty
+    ici_aval = jax.eval_shape(rs_fns[owners[0][0]].ici, pending_aval(owners[0][0]))
+    return (p_empty, jax.tree.map(_empty_like_aval, ici_aval))
 
   def boundary_step(i, k, b, gather_fn, owners):
     """A single-trip loop for sub-layer k of group i that defers a dW of another structure (or shape).
 
-    Unreduced arrays cannot be sliced, so both deferred dWs ride in the carry: the incoming one
-    (flushed here, passed through) and the outgoing one (a typed placeholder on entry).
+    Both the outgoing deferred dW and the prefetched `w_prev` ride in uninitialized (`lax.empty`)
+    carry slots so XLA does not emit zero-fill broadcasts before every boundary while-loop.
     """
 
     def step(carry, xs_step):
-      g, w, d_acc, pend, _ = carry
+      g, w, d_acc, pend, _, _ = carry
       y_k, saved_k, layer_state, p_prev = xs_step
       if offload_ys:
         y_k = fsdp_prefetch._host_stack_read(ys[i], y_k)
@@ -459,7 +520,7 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
       w_prev = gather_fn(p_prev)  # AG(j-1) || bwd(j).
       g, dw = bwd(i, y_k, w, layer_state, g, saved_k)
       d_acc = write(d_acc, i, dw, b, k, "untagged")
-      return (g, w, d_acc, pend, next_pend(i, dw, p2)), w_prev
+      return (g, w, d_acc, pend, next_pend(i, dw, p2), w_prev), None
 
     return step
 
@@ -492,9 +553,10 @@ def _nested_prefetch_pipeline_bwd_deferred(graphdefs, length, ctxs, sizes, res, 
             (y_arg,) + tuple(fsdp_prefetch._slice_at(t, k) for t in (b_saved[i], b_state[i])) + (p_prev,)
         )
         g, w, d_acc = carry
-        carry = (g, w, d_acc, pend, pend_zeros(i, owners))
-        (g, _, d_acc, _, new_pend), w_prev = _sublayer_scan(boundary_step(i, k, b, gather_fn, owners), carry, xs_step)
-        return (g, fsdp_prefetch._slice_at(w_prev, 0), d_acc), new_pend, ((i, b, k), owners[0])
+        w_prev_empty = jax.tree.map(_empty_like_aval, jax.eval_shape(gather_fn, p_prev))
+        carry = (g, w, d_acc, pend, pend_empty(i, owners), w_prev_empty)
+        (g, _, d_acc, _, new_pend, w_prev), _ = _sublayer_scan(boundary_step(i, k, b, gather_fn, owners), carry, xs_step)
+        return (g, w_prev, d_acc), new_pend, ((i, b, k), owners[0])
 
       # Entry step (sub-layer n-1): prefetches sub-layer n-2, or the previous group's last one if n == 1.
       if n >= 2:
