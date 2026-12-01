@@ -268,6 +268,9 @@ class TransformerConfig(BaseModel):
   moe_ep_combine_mode: str = "auto"
   moe_row_scale_placement: str = "tc"
   moe_tc_ragged_3d_gmm: bool = False
+  moe_fused_bwd_quant: bool = False
+  use_hc_pallas: bool = False
+  use_gdn_conv_pallas: bool = False
   qsa_pallas_bkv: int = 0
   qsa_pallas_bkv_dkv: int = 0
   qsa_indexer_approx_topk: bool = False

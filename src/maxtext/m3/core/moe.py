@@ -795,6 +795,7 @@ def _gmm_fp8_or_ref(
     moe_fp8: bool,
     is_tpu: bool,
     out_is_3d: bool = False,
+    use_fused_bwd_quant: bool = False,
 ) -> jax.Array:
   """Dispatches pre-quantized `QArray` (or BF16) grouped matmul to `megablox.ops.gmm` (`gmm_v2`) on TPU or CPU ref."""
   if not is_tpu:
@@ -841,6 +842,7 @@ def _gmm_fp8_or_ref(
       use_gmm_v2_heuristic_tiling=True,
       use_dlhs_transpose_rhs=True,
       out_is_3d=out_is_3d,
+      use_fused_bwd_quant=use_fused_bwd_quant and moe_fp8,
   )
   return out[:orig_m] if pad_rows > 0 else out
 
@@ -931,6 +933,7 @@ class MoEExecutor:
   ep_combine_mode: str = "auto"
   row_scale_placement: str = "tc"
   tc_3d_gmm: bool = False
+  fused_bwd_quant: bool = False
   tc_ragged_flatten_block_size: int = 0
   hoist_routed_weight_gather: bool = True
 
@@ -1332,6 +1335,7 @@ def validate_moe_config(
   ep_allgather_tc = bool(getattr(config, "moe_ep_allgather_tc", False))
   moe_fp8 = bool(getattr(config, "moe_fp8", False))
   tc_3d_gmm = bool(getattr(config, "moe_tc_ragged_3d_gmm", False))
+  fused_bwd_quant = bool(getattr(config, "moe_fused_bwd_quant", False))
   ep_combine_mode = str(getattr(config, "moe_ep_combine_mode", "auto") or "auto")
   row_scale_placement = str(getattr(config, "moe_row_scale_placement", "tc") or "tc")
   tc_flat_blk = int(getattr(config, "moe_tc_ragged_flatten_block_size", 0) or 0)
@@ -1344,6 +1348,8 @@ def validate_moe_config(
     raise ValueError(f"moe_tc_ragged_flatten_block_size must be >= 0; got {tc_flat_blk}.")
   if tc_3d_gmm and not ep_allgather_tc:
     raise ValueError("moe_tc_ragged_3d_gmm=True requires moe_ep_allgather_tc=True in m3 MoE.")
+  if fused_bwd_quant and not moe_fp8:
+    raise ValueError("moe_fused_bwd_quant=True requires moe_fp8=True in m3 MoE.")
   if tc_flat_blk > 0 and not ep_allgather_tc:
     raise ValueError("moe_tc_ragged_flatten_block_size > 0 requires moe_ep_allgather_tc=True in m3 MoE.")
 
@@ -1368,6 +1374,7 @@ def validate_moe_config(
       and not ep_allgather_tc
       and not moe_fp8
       and not tc_3d_gmm
+      and not fused_bwd_quant
   ):
     return
 
@@ -1386,6 +1393,7 @@ def validate_moe_config(
             "moe_ep_allgather_tc",
             "moe_fp8",
             "moe_tc_ragged_3d_gmm",
+            "moe_fused_bwd_quant",
         )
         if bool(getattr(config, field, False))
     }
@@ -1414,6 +1422,7 @@ def moe_from_config(config: Any, sharding: Sharding | None = None) -> MoEExecuto
   ep_combine_mode = str(getattr(config, "moe_ep_combine_mode", "auto") or "auto")
   row_scale_placement = str(getattr(config, "moe_row_scale_placement", "tc") or "tc")
   tc_3d_gmm = bool(getattr(config, "moe_tc_ragged_3d_gmm", False))
+  fused_bwd_quant = bool(getattr(config, "moe_fused_bwd_quant", False))
   tc_ragged_flatten_block_size = max(0, int(getattr(config, "moe_tc_ragged_flatten_block_size", 0) or 0))
 
   cap = capacity_factor if capacity_factor > 0.0 else -1.0
@@ -1454,6 +1463,7 @@ def moe_from_config(config: Any, sharding: Sharding | None = None) -> MoEExecuto
       ep_combine_mode=ep_combine_mode,
       row_scale_placement=row_scale_placement,
       tc_3d_gmm=tc_3d_gmm,
+      fused_bwd_quant=fused_bwd_quant,
       tc_ragged_flatten_block_size=tc_ragged_flatten_block_size,
   )
 
@@ -2026,6 +2036,7 @@ def _sharded_grouped(
           moe_fp8=True,
           is_tpu=use_fp8_tc_gmm,
           out_is_3d=False,
+          use_fused_bwd_quant=executor.fused_bwd_quant,
       )
       return out if preferred_element_type is None else out.astype(preferred_element_type)
 
@@ -2206,8 +2217,23 @@ def _sharded_grouped(
       if use_tc_kernels and cap < total_ag_slots:
         cap = min(total_ag_slots, _align_up(cap, _TOKAMAX_M_ALIGN))
 
-      gmm_3d_align = 4096 if executor.moe_fp8 else 2048
-      use_3d_gmm = executor.tc_3d_gmm and use_tc_kernels and (d_dim % gmm_3d_align == 0)
+      if use_tc_kernels and executor.tc_3d_gmm:
+        from maxtext.kernels.megablox import pallas_fused_quant  # pylint: disable=import-outside-toplevel
+
+        use_3d_gmm = pallas_fused_quant.can_use_3d_gmm_tpu(
+            num_rows=cap,
+            num_local_experts=e_loc,
+            d_dim=d_dim,
+            m_tp=m_tp,
+            moe_fp8=executor.moe_fp8,
+            act_dtype=x_sh.dtype,
+        )
+        kernels.log_kernel_dispatch(
+            f"moe_tc_ragged_3d_gmm_{use_3d_gmm}_{cap}_{e_loc}_{d_dim}_{m_tp}",
+            f"m3.moe: moe_tc_ragged_3d_gmm={use_3d_gmm} (cap={cap}, e_loc={e_loc}, d={d_dim}, m_tp={m_tp})",
+        )
+      else:
+        use_3d_gmm = False
       x_tok = jnp.reshape(x_sh, (num_tokens, d_dim // 128, 128) if use_3d_gmm else (num_tokens, d_dim))
 
       # Route invalid/dropped slots to bucket `num_experts` (past all shards' [start, end) windows) so they
@@ -2373,6 +2399,7 @@ def _sharded_grouped(
               moe_fp8=executor.moe_fp8,
               is_tpu=use_tc_kernels,
               out_is_3d=False,
+              use_fused_bwd_quant=executor.fused_bwd_quant,
           ),
           "moe_gate_up",
       )
@@ -2393,6 +2420,7 @@ def _sharded_grouped(
           moe_fp8=executor.moe_fp8,
           is_tpu=use_tc_kernels,
           out_is_3d=use_3d_gmm,
+          use_fused_bwd_quant=executor.fused_bwd_quant,
       )
 
       if use_tc_kernels:
