@@ -64,7 +64,6 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "moe_topk_before_ep_all_gather",
     "moe_tc_ragged_sort",
     "moe_tc_ragged_weights_on_activation",
-    "moe_tc_ragged_3d_gmm",
     "moe_tc_ragged_3d_dispatch",
     "moe_tc_window_routing",
     "moe_use_direct_token_gather",
@@ -139,7 +138,6 @@ _UNSUPPORTED_INT_MOE_FIELDS: dict[str, int] = {
     "moe_ep_all_gather_sparse_core_id": 1,
     "moe_tc_ragged_gather_block_size": 1024,
     "moe_tc_ragged_reduce_block_size": 896,
-    "moe_tc_ragged_flatten_block_size": 0,
     "moe_tc_combine_block_tokens": 256,
     "moe_tc_combine_expert_chunks": 1,
     "moe_tc_combine_col_chunks": 1,
@@ -279,6 +277,12 @@ class MoEConfig(BaseModel):
       "moe_dropless_buffer_factor",
       "use_ragged_sort",
       "moe_bwd_wgrad_overlap",
+      "moe_ep_allgather_tc",
+      "moe_fp8",
+      "moe_ep_combine_mode",
+      "moe_row_scale_placement",
+      "moe_tc_ragged_3d_gmm",
+      "moe_tc_ragged_flatten_block_size",
   )
 
   kernel: MoEKernel | None = Field(
@@ -317,6 +321,31 @@ class MoEConfig(BaseModel):
       False,
       description="Tie routed-expert dx and dw cotangents in backward so FSDP wgrad reduce-scatter overlaps earlier.",
   )
+  ep_allgather_tc: bool = Field(
+      False,
+      description="Use EP token all_gather + TensorCore ring_ragged_sort_tc + psum_scatter combine.",
+  )
+  fp8: bool = Field(
+      False,
+      description="Enable per-token dynamic FP8 QArray dispatch and per-(expert, out_channel) STE weights.",
+  )
+  ep_combine_mode: Literal["auto", "tensorcore"] = Field(
+      "auto",
+      description="EP combine/backward-gather placement: 'auto' (SparseCore) or 'tensorcore'.",
+  )
+  row_scale_placement: Literal["tc", "auto", "sc"] = Field(
+      "tc",
+      description="1D row-weight/scale placement: 'tc', 'auto', or 'sc' (explicit SparseCore).",
+  )
+  tc_ragged_3d_gmm: bool = Field(
+      False,
+      description="Keep sorted buffer in (buffer, emb // 128, 128) 3D layout through TC-ragged GMMs.",
+  )
+  tc_ragged_flatten_block_size: int = Field(
+      0,
+      ge=0,
+      description="If > 0, relayout (N, D/128, 128) <-> (N, D) with a Pallas kernel of this block size.",
+  )
 
   @field_validator("capacity_factor", "ragged_buffer_factor", "dropless_buffer_factor", mode="before")
   @classmethod
@@ -337,6 +366,15 @@ class MoEConfig(BaseModel):
       raise ValueError(f"use_ragged_sort=True requires a sharded kernel (gmm_v2 or tokamax); got kernel={self.kernel!r}.")
     if self.bwd_wgrad_overlap and self.kernel == "dense":
       raise ValueError("bwd_wgrad_overlap=True requires a non-dense kernel (sparse_matmul=True).")
+    if (self.ep_allgather_tc or self.fp8) and self.kernel is not None and self.kernel != "gmm_v2":
+      raise ValueError(
+          "ep_allgather_tc / fp8 requires sparse_matmul=True with use_tokamax_gmm=True and "
+          f"use_gmm_v2=True; got kernel={self.kernel!r}."
+      )
+    if self.tc_ragged_3d_gmm and not self.ep_allgather_tc:
+      raise ValueError("tc_ragged_3d_gmm=True requires ep_allgather_tc=True in m3 MoE.")
+    if self.tc_ragged_flatten_block_size > 0 and not self.ep_allgather_tc:
+      raise ValueError("tc_ragged_flatten_block_size > 0 requires ep_allgather_tc=True in m3 MoE.")
     return self
 
   @classmethod
@@ -373,4 +411,10 @@ class MoEConfig(BaseModel):
         dropless_buffer_factor=_factor(config.moe_dropless_buffer_factor, off_below_zero=False),
         use_ragged_sort=bool(config.use_ragged_sort),
         bwd_wgrad_overlap=bool(getattr(config, "moe_bwd_wgrad_overlap", False)),
+        ep_allgather_tc=bool(getattr(config, "moe_ep_allgather_tc", False)),
+        fp8=bool(getattr(config, "moe_fp8", False)),
+        ep_combine_mode=str(getattr(config, "moe_ep_combine_mode", "auto") or "auto"),
+        row_scale_placement=str(getattr(config, "moe_row_scale_placement", "tc") or "tc"),
+        tc_ragged_3d_gmm=bool(getattr(config, "moe_tc_ragged_3d_gmm", False)),
+        tc_ragged_flatten_block_size=max(0, int(getattr(config, "moe_tc_ragged_flatten_block_size", 0) or 0)),
     )

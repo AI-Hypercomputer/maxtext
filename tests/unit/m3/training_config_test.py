@@ -447,11 +447,17 @@ class TrainingConfigTest(absltest.TestCase):
         "bwd_wgrad_overlap",  # `moe_bwd_wgrad_overlap` in `base.yml`.
         "dropless_buffer_factor",  # `moe_dropless_buffer_factor` in `base.yml`.
         "enable_pathways_persistence",
+        "ep_allgather_tc",  # `moe_ep_allgather_tc` in `base.yml`.
+        "ep_combine_mode",  # `moe_ep_combine_mode` in `base.yml`.
+        "fp8",  # `moe_fp8` in `base.yml`.
         "kernel",  # The four `base.yml` kernel booleans.
         "named_scopes",
         "pad_id",
         "remat_save_names",
+        "row_scale_placement",  # `moe_row_scale_placement` in `base.yml`.
         "skip_step_on_nan",
+        "tc_ragged_3d_gmm",  # `moe_tc_ragged_3d_gmm` in `base.yml`.
+        "tc_ragged_flatten_block_size",  # `moe_tc_ragged_flatten_block_size` in `base.yml`.
     }
     missing = set()
     tc = TrainingConfig()
