@@ -116,17 +116,20 @@ RECIPES: dict[str, Recipe] = {
 
 @dataclasses.dataclass(frozen=True)
 class Plan:
-  """Paths to quantize, routers left alone, and weights we can't quantize."""
+  """Paths to quantize, routers/model-skipped modules left alone, and weights we can't quantize."""
 
   quantized: tuple[str, ...]
   routers: tuple[str, ...]
   uncovered: tuple[str, ...]
+  skipped: tuple[str, ...] = ()
 
   def describe(self) -> str:
     leaves = sorted({path.rsplit("/", 1)[-1] for path in self.quantized})
     text = f"{len(self.quantized)} projections under decoder/layers ({', '.join(leaves)})"
     if self.routers:
       text += f"; {len(self.routers)} routers kept in full precision"
+    if self.skipped:
+      text += f"; {len(self.skipped)} model-skipped submodules kept in full precision"
     return text
 
 
@@ -158,21 +161,37 @@ def plan(model: nnx.Module, quantize_routers: bool = True) -> Plan:
   Uncovered are modules holding weights that aren't NNX projections, e.g. a
   hand-rolled `DenseGeneral` or router. Call after scan.
   """
+
+  def _is_stacked(mod: nnx.Module) -> bool:
+    return isinstance(mod, m3_scan.ScannedLayers) or bool(getattr(mod, "_m3_stacked_layers", False))
+
   modules = [("/".join(map(str, path)), path, module) for path, module in nnx.iter_modules(model)]
-  scanned = tuple(name + "/" for name, _, module in modules if isinstance(module, m3_scan.ScannedLayers))
-  quantized, routers, uncovered = [], [], []
+  scanned = tuple(name + "/" for name, _, module in modules if _is_stacked(module))
+  extra_stack_prefixes = tuple(getattr(model, "_m3_layer_stack_prefixes", ()))
+  layer_stack = (
+      re.compile(rf"decoder/(layers(_\d+)?|{'|'.join(map(re.escape, extra_stack_prefixes))})(/|$)")
+      if extra_stack_prefixes
+      else _LAYER_STACK
+  )
+  skip_submodules = frozenset(getattr(model, "_m3_quantization_skip_submodules", ()))
+  quantized, routers, uncovered, skipped = [], [], [], []
   for name, path, module in modules:
-    if not _LAYER_STACK.match(name):
+    if not layer_stack.match(name):
       continue
-    if not quantize_routers and _ROUTERS.intersection(map(str, path)):
+    str_path = tuple(map(str, path))
+    if skip_submodules and skip_submodules.intersection(str_path):
+      if str_path[-1] in skip_submodules:
+        skipped.append(name)
+      continue
+    if not quantize_routers and _ROUTERS.intersection(str_path):
       if path[-1] in _ROUTERS:
         routers.append(name)
       continue  # A router, or a layer inside one (e.g. `gate/linear`).
     if isinstance(module, _PROJECTIONS):
       quantized.append(name)
-    elif _owns_weights(module, layer_axes=int(isinstance(module, m3_scan.ScannedLayers) or name.startswith(scanned))):
+    elif _owns_weights(module, layer_axes=int(_is_stacked(module) or name.startswith(scanned))):
       uncovered.append(name)
-  return Plan(tuple(quantized), tuple(routers), tuple(uncovered))
+  return Plan(tuple(quantized), tuple(routers), tuple(uncovered), tuple(skipped))
 
 
 def rules(the_plan: Plan, the_recipe: Recipe) -> list[qwix.QtRule]:
