@@ -16,6 +16,7 @@
 
 import dataclasses
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -1033,6 +1034,50 @@ class TestCreateNnxModel(unittest.TestCase):
     cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/nnx_ckpt")
     model = model_creation_utils.from_pretrained(cfg, self.mesh)
     self.assertIsInstance(model, models.Transformer)
+
+  @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_load_parameters_path_forwards_multiprocessing_options(self, mock_ocp):
+    """`multiprocessing_options` reaches the checkpointer restoring `load_parameters_path`."""
+    self._mock_ocp_for_restore(mock_ocp, self._make_nnx_metadata_mock(), _restore_as_zeros)
+    mp_options = ocp.options.MultiprocessingOptions(primary_host=0, active_processes={0})
+
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/nnx_ckpt")
+    model_creation_utils.from_pretrained(cfg, self.mesh, multiprocessing_options=mp_options)
+
+    self.assertEqual(mock_ocp.PyTreeCheckpointHandler.call_args.kwargs["multiprocessing_options"], mp_options)
+    self.assertEqual(mock_ocp.Checkpointer.call_args.kwargs["multiprocessing_options"], mp_options)
+
+  @patch("maxtext.utils.model_creation_utils.jax.experimental.multihost_utils.sync_global_devices")
+  @patch("maxtext.utils.model_creation_utils.subprocess.run")
+  @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_convert_checkpoint_uses_scoped_primary_host_and_barrier(
+      self, mock_ocp, mock_subprocess_run, mock_sync_global_devices
+  ):
+    """On-the-fly conversion uses `primary_host` and an `active_processes`-scoped barrier."""
+    self._mock_ocp_for_restore(mock_ocp, self._make_nnx_metadata_mock(), _restore_as_zeros)
+    mock_ocp.multihost.is_primary_host.return_value = True
+    mock_ocp.multihost.unique_barrier_key.return_value = "trainer_from_pretrained_convert_checkpoint"
+    mp_options = ocp.options.MultiprocessingOptions(
+        primary_host=4, active_processes={4, 5}, barrier_sync_key_prefix="trainer"
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cfg = _make_config(
+          enable_checkpointing=True,
+          load_parameters_path="",
+          convert_checkpoint_if_possible=True,
+          hf_access_token="fake_token",
+          base_output_directory=tmpdir,
+      )
+      model_creation_utils.from_pretrained(cfg, self.mesh, multiprocessing_options=mp_options)
+
+    mock_ocp.multihost.is_primary_host.assert_called_once_with(4)
+    mock_subprocess_run.assert_called_once()
+    mock_sync_global_devices.assert_not_called()
+    mock_ocp.multihost.unique_barrier_key.assert_called_once_with("from_pretrained_convert_checkpoint", prefix="trainer")
+    mock_ocp.multihost.sync_global_processes.assert_called_once_with(
+        "trainer_from_pretrained_convert_checkpoint", processes={4, 5}
+    )
 
   def test_checkpoint_uses_value_wrapper(self):
     fn = model_creation_utils._checkpoint_uses_value_wrapper  # pylint: disable=protected-access
