@@ -678,6 +678,52 @@ class SequenceShardingTest(absltest.TestCase):
       drv_arr = maxtext_utils.create_device_mesh(cfg_mock, devices=mock_devs)
       self.assertEqual([d.id for d in drv_arr.ravel()], [d.id for d in dev_arr.ravel()])
 
+    # Quantized 2D decoder projections trim 'expert' for 32-row FP8 alignment; unquantized weights keep full sharding.
+    abs_mesh = jax.sharding.AbstractMesh((16, 8), ("fsdp", "expert"))
+    shd = EPasCP()
+    with (
+        m3_sharding.enter_mesh_scope(abs_mesh),
+        mock.patch.object(modeling_qwen3_8_flash_next.m3_kernels, "is_tpu_mesh", return_value=True),
+    ):
+      with modeling_qwen3_8_flash_next._align_embed_32_scope(SimpleNamespace(quantization="")):  # pylint: disable=protected-access
+        bf16_meta = modeling_qwen3_8_flash_next._fp8_param_metadata(  # pylint: disable=protected-access
+            shd, "q_proj", ("embed", "heads"), (2560, 6144)
+        )
+      self.assertEqual(bf16_meta["out_sharding"], P(("fsdp", "expert"), None))
+
+      with modeling_qwen3_8_flash_next._align_embed_32_scope(  # pylint: disable=protected-access
+          SimpleNamespace(quantization="fp8_full", quantize_router_proj=False)
+      ):
+        fp8_meta = modeling_qwen3_8_flash_next._fp8_param_metadata(  # pylint: disable=protected-access
+            shd, "q_proj", ("embed", "heads"), (2560, 6144)
+        )
+      self.assertEqual(fp8_meta["out_sharding"], P("fsdp", None))
+
+    # Model-level check: token_embedder, lm_head, skipped linear projections, and routers stay untrimmed.
+    tiny_mesh = jax.sharding.AbstractMesh((2, 2), ("fsdp", "expert"))
+    cfg_fp8 = _mini_config(quantization="fp8_full", quantize_router_proj=False, base_emb_dim=64)
+    with (
+        m3_sharding.enter_mesh_scope(tiny_mesh),
+        mock.patch.object(modeling_qwen3_8_flash_next.m3_kernels, "is_tpu_mesh", return_value=True),
+    ):
+      abs_model = nnx.eval_shape(
+          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg_fp8, sharding=shd, rngs=nnx.Rngs(0))
+      )
+    gdn0 = abs_model.decoder.first_cycle.gdn_0
+    self.assertEqual(gdn0.linear_attn.in_proj_qkv.kernel.get_metadata()["out_sharding"], P("fsdp", None))
+    self.assertEqual(
+        abs_model.decoder.token_embedder.embedding.get_metadata()["out_sharding"], P(None, ("fsdp", "expert"))
+    )
+    self.assertEqual(abs_model.lm_head.kernel.get_metadata()["out_sharding"], P(("fsdp", "expert"), None))
+    self.assertEqual(gdn0.linear_attn.in_proj_a.kernel.get_metadata()["out_sharding"], P(("fsdp", "expert"), None))
+    self.assertEqual(gdn0.linear_attn.in_proj_b.kernel.get_metadata()["out_sharding"], P(("fsdp", "expert"), None))
+    self.assertEqual(gdn0.mlp.gate.linear.kernel.get_metadata()["out_sharding"], P(("fsdp", "expert"), None))
+    self.assertEqual(gdn0.mlp.shared_expert_gate.kernel.get_metadata()["out_sharding"], P(("fsdp", "expert"), None))
+    self.assertEqual(
+        gdn0.attn_hyper_connection.input_mix_weight_down.kernel.get_metadata()["out_sharding"],
+        P(("fsdp", "expert"), None),
+    )
+
   def test_checkpoint_names_emitted_and_gdn_context_tag(self):
     """Both GDN and QSA sublayers emit savepoint tags including `moe_disp_ep_qtr`/`moe_disp_ep_half`."""
     cfg = _mini_config(scan_layers=True, base_num_decoder_layers=8)
