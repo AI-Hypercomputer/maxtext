@@ -8,7 +8,7 @@ src/maxtext/layers @parambole @shuningjin @RissyRan @jiangjy1982 @gobbleturk @bv
 src/maxtext/models @parambole @shuningjin @RissyRan @jiangjy1982 @gobbleturk @bvandermoon @gagika @shralex @jesselu-google @NuojCheng @xibinliu @aireenmei @igorts-git @darisoy
 
 # m3
-src/maxtext/m3/ @bvandermoon @hengtaoguo
+src/maxtext/m3/ @bvandermoon @hengtaoguo @SurbhiJainUSC
 src/maxtext/m3/diffuser_pipelines/ @liyinn
 
 # Features
