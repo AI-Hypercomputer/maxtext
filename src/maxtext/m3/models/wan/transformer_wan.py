@@ -17,7 +17,7 @@
 import contextlib
 import dataclasses
 import math
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from flax import nnx
 import jax
@@ -29,6 +29,7 @@ from jax.sharding import PartitionSpec as P
 import tokamax
 
 from maxtext.common import common_types
+from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core.sharding import Sharding, TensorType
 from maxtext.utils import max_logging
 from .utils_wan import (
@@ -1837,7 +1838,6 @@ class WanModel(nnx.Module):
       weights_dtype: jnp.dtype = jnp.float32,
       precision: jax.lax.Precision = None,
       attention: str = "dot_product",
-      remat_policy: Optional[Callable] = None,
       mask_padding_tokens: bool = True,
       scan_layers: bool = True,
       enable_jax_named_scopes: bool = False,
@@ -1920,9 +1920,9 @@ class WanModel(nnx.Module):
           attention_config=attention_config,
       )
 
-    # A `jax.checkpoint` policy from the driver (e.g. `m3/train/loop_diffusers.remat_policy(config.remat_policy)`),
-    # or None for no remat. Applied path-transparently to the per-layer forward in `__call__`.
-    self.remat_policy = remat_policy
+    # The per-layer `jax.checkpoint` policy, or None for no remat. Set after construction by
+    # `m3.infra.remat.maybe_apply_remat` (via `set_remat`); applied path-transparently in `__call__`.
+    self.remat_policy = None
     if scan_layers:
       self.blocks = init_block(rngs)
     else:
@@ -1995,8 +1995,17 @@ class WanModel(nnx.Module):
     """Return a JAX named scope if enabled, otherwise a null context."""
     return jax.named_scope(name) if self.enable_jax_named_scopes else contextlib.nullcontext()
 
+  def set_remat(self, remat) -> None:
+    """Sets the per-layer activation checkpointing policy in place (`m3.infra.remat.apply_remat` calls this hook).
+
+    `remat` is an `m3.core.remat.Remat`, a `jax.checkpoint` policy, or None (no remat). The layer loop in `__call__`
+    (scanned or unscanned) is Wan's own, so the model applies the policy there (`_maybe_remat`), as GLM-5.3 and
+    Qwen3.8-Next do; parameter paths do not change.
+    """
+    self.remat_policy = m3_core_remat.policy_callable(remat)
+
   def _maybe_remat(self, layer_forward):
-    """Wraps the per-layer forward with `nnx.remat` under the driver-chosen policy (no-op without one)."""
+    """Wraps the per-layer forward with `nnx.remat` under the policy from `set_remat` (no-op without one)."""
     if self.remat_policy is None:
       return layer_forward
     return nnx.remat(layer_forward, prevent_cse=not self.scan_layers, policy=self.remat_policy)
