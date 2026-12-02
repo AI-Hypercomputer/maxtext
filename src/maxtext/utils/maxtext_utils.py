@@ -1529,6 +1529,20 @@ def calculate_tflops_training_per_device(config, log=True):
     # Attention TFLOPs:
     total_attn = (attention_flops_per_layer * num_full_attn_layers) + (gdn_attn_flops_per_layer * num_linear_attn_layers)
     attention_tflops = total_attn * 3 / 10**12
+  elif config.decoder_block == DecoderBlockType.MUIR:
+    r_tot = 2 * config.muir_rank_fb + 3 * config.muir_rank_gwq
+    b_tok = config.per_device_batch_size * config.max_target_length
+    proj_dim = config.num_query_heads * config.head_dim
+    # QKV + gate_down + 5 low-rank gate_up projections + out_proj + causal depthwise conv
+    muir_weight_flops_per_layer = (
+        2 * b_tok * config.emb_dim * (3 * proj_dim + r_tot + proj_dim)
+        + 2 * b_tok * r_tot * proj_dim
+        + 2 * b_tok * config.muir_conv_kernel_size * 3 * proj_dim
+    )
+    muir_attn_flops_per_layer = 8 * b_tok * config.num_query_heads * (config.head_dim**2)
+    total_weights = total_ffn_flops_all_layers + embedding_flops + muir_weight_flops_per_layer * config.num_decoder_layers
+    learnable_weight_tflops = total_weights * 3 / 10**12
+    attention_tflops = (muir_attn_flops_per_layer * config.num_decoder_layers) * 3 / 10**12
   else:
     # multiply by 3 for both feed forward and back propagation flops
     learnable_weight_tflops = (
