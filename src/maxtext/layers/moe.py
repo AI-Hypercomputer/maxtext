@@ -3380,10 +3380,20 @@ class RoutedMoE(nnx.Module):
     else:
       has_ep_fn = hasattr(self, "get_expert_parallelism_size")
       ep_size = self.get_expert_parallelism_size() if has_ep_fn else 1
+      # Reshaping [tokens * k, emb] to [tokens, k, emb] splits TPU 8-sublane
+      # tiles into materialized HBM relayouts when k % 8 != 0 (e.g. k=4 in
+      # gpt-oss-120b), whereas [k, tokens, emb] keeps `tokens` sublane-aligned
+      # as a zero-copy bitcast. Although 8-sublane tiling is TPU-specific, the
+      # gate is intentionally not conditioned on `config.hardware`, so other
+      # backends take the same transposed path when k % 8 != 0. Both layouts
+      # are numerically identical, and the transposed layout was the only one on
+      # every backend between PR #6091 and the EP=1 gate (no new path for GPU).
+      tpu_sublane_size = 8
       use_transposed_combine = (
           ep_size > 1
           or getattr(self.config, "prefetch_fsdp_weights", False)
           or getattr(self.config, "moe_use_direct_token_gather", False)
+          or self.num_experts_per_tok % tpu_sublane_size != 0
       )
       if use_transposed_combine:
         reshaped_weights = jnp.reshape(weights, (-1, self.num_experts_per_tok))

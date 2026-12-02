@@ -124,32 +124,62 @@ class UnpermuteReferenceTest(unittest.TestCase):
       np.testing.assert_allclose(np.asarray(g), np.asarray(w), rtol=1e-5, atol=1e-5)
 
   def test_custom_sort_vjp(self):
-    for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
-      with self.subTest(prefetch_fsdp_weights=prefetch, ep_size=ep_size):
-        self._check(
-            batch=2,
-            seq=8,
-            k=4,
-            num_experts=16,
-            emb=8,
-            use_custom_sort_vjp=True,
-            prefetch_fsdp_weights=prefetch,
-            ep_size=ep_size,
-        )
+    for k in (4, 8):
+      for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
+        with self.subTest(k=k, prefetch_fsdp_weights=prefetch, ep_size=ep_size):
+          self._check(
+              batch=2,
+              seq=8,
+              k=k,
+              num_experts=16,
+              emb=8,
+              use_custom_sort_vjp=True,
+              prefetch_fsdp_weights=prefetch,
+              ep_size=ep_size,
+          )
 
   def test_default_vjp(self):
-    for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
-      with self.subTest(prefetch_fsdp_weights=prefetch, ep_size=ep_size):
-        self._check(
-            batch=2,
-            seq=8,
-            k=4,
-            num_experts=16,
-            emb=8,
-            use_custom_sort_vjp=False,
-            prefetch_fsdp_weights=prefetch,
-            ep_size=ep_size,
+    for k in (4, 8):
+      for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
+        with self.subTest(k=k, prefetch_fsdp_weights=prefetch, ep_size=ep_size):
+          self._check(
+              batch=2,
+              seq=8,
+              k=k,
+              num_experts=16,
+              emb=8,
+              use_custom_sort_vjp=False,
+              prefetch_fsdp_weights=prefetch,
+              ep_size=ep_size,
+          )
+
+  def test_unpermute_combine_layout_by_k(self):
+    """EP=1 without prefetch uses (K, B, E) if k % 8 != 0, else (B, K, E)."""
+    rng = np.random.default_rng(7)
+    cases = (
+        (4, "tensor<4x16x32xbf16>"),
+        (8, "tensor<16x8x32xbf16>"),
+    )
+    for k, want_lhs_type in cases:
+      with self.subTest(k=k):
+        selected = _routing(rng, 16, k, 16)
+        order = np.argsort(selected.reshape(-1), kind="stable")
+        sort_idx = jnp.asarray(order.astype(np.int32))
+        inter = jnp.zeros((16 * k, 32), dtype=jnp.bfloat16)
+        w = jnp.ones((2, 8, k), dtype=jnp.bfloat16)
+        fake = _fake_moe(
+            k,
+            float32_weight_sum=False,
+            prefetch_fsdp_weights=False,
+            ep_size=1,
         )
+        fake.dtype = jnp.bfloat16
+
+        def unpermute_fn(i, wt, fk=fake, si=sort_idx):
+          return moe.RoutedMoE.unpermute(fk, i, si, wt, 2, 8)
+
+        stablehlo = jax.jit(unpermute_fn).lower(inter, w).as_text()
+        self.assertIn(want_lhs_type, stablehlo)
 
   def test_k1_and_k8(self):
     for k in (1, 8):
