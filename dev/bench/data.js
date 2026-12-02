@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796158230371,
+  "lastUpdate": 1796172356592,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -81362,6 +81362,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1469.1930000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 394,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Alexander Shraer CA",
+            "username": "shralex",
+            "email": "shralex@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "2dc9f4d450f1714c7b216f6f54c2845df5101a8e",
+          "message": "Optimize MaxText CI workflows, PR coverage, TPU XLA caching, and CPU xdist scheduling\n\nThis change removes workflow queuing/overhead bottlenecks on PR CI, cuts Python coverage overhead on PRs while keeping full branch coverage on scheduled `main` runs, enables persistent TPU compilation caching, and eliminates CPU xdist straggler tails and thread oversubscription—all without adding runners or shards:\n\n1. **Fast PR line coverage with `COVERAGE_CORE=sysmon` and `.coveragerc` omit sync (`.coveragerc`, `.github/workflows/run_tests_against_package.yml`).**\n   - Remove default `branch = True` from `.coveragerc` and mirror `codecov.yml`'s 7 `ignore` directories into `[run] omit`.\n   - On PR runs (`regular` Codecov flag), export `COVERAGE_CORE=sysmon` on Python 3.12 for near-zero line-coverage tracing overhead.\n   - On scheduled `main` runs (`scheduled` Codecov flag), pass `--cov-branch` so full line + branch coverage on `main` is preserved.\n\n2. **Eliminate `gate_test_run` and 10× per-flavor `Setup Parameters` jobs (`.github/workflows/ci_pipeline.yml`, `.github/workflows/run_tests_coordinator.yml`, `tools/dev/prepare_ci_test_plan.py`, `tests/dev/prepare_ci_test_plan_test.py`).**\n   - Add `tools/dev/prepare_ci_test_plan.py` to compute `total_workers`, `worker_groups`, `cloud_runner`, and converted `<flavor>.test_durations` files for all 14 flavors in one pass inside `analyze_code_changes` and upload them once in `ci-test-metadata-<run_id>`.\n   - Remove the intermediate `gate_test_run` job and wire test jobs directly to their prerequisites (`analyze_code_changes`, `code_quality_check`, `dev_tests`, `build_and_upload_maxtext_package`, and deps images where needed).\n   - Skip `setup-parameters` in `run_tests_coordinator.yml` when precomputed inputs (`worker_groups_json`, `total_workers`, `cloud_runner`) are supplied, while keeping full backwards compatibility for standalone callers (`run_ci_tests.yml`, `update_reference_hlo.yml`).\n\n3. **Precompute `changed_tests.json` for shallow checkouts and remove unused GCS asset downloads (`tests/utils/newly_added_detection.py`, `tests/dev/newly_added_detection_test.py`, `.github/workflows/ci_pipeline.yml`, `.github/workflows/run_tests_against_package.yml`, `.github/workflows/run_pathways_tests.yml`, `.github/workflows/code_quality.yml`, `.github/workflows/check_docs_build.yml`, `.github/workflows/build_package.yml`).**\n   - Add `--write-json` and `MAXTEXT_CHANGED_TESTS_FILE` to `newly_added_detection.py` so `analyze_code_changes` precomputes changed tests once and PR test shards use `fetch-depth: 1` (with automatic fallback to local `git diff` if unset, missing, or invalid).\n   - Remove the unused `gcloud storage cp gs://maxtext-test-assets/* tests/assets` step from pytest jobs (pytest fixtures are checked into git or fetched on demand; `gs://maxtext-test-assets/*` is only used by shell e2e scripts).\n   - Add `NODE_OPTIONS=\"--dns-result-order=ipv4first\"` on self-hosted runner jobs to avoid IPv6 connect stalls on artifact/Codecov steps, add `filter: blob:none` to `ubuntu-latest` checkouts, streamline `build_package.yml` (`uv`-only install, guarded `apt-get`), and skip `uv pip install` for pytest plugins already installed in the image.\n\n4. **Eliminate `cpu-unit` xdist straggler tails and thread oversubscription, and enable TPU persistent XLA cache (`tests/utils/class_split.py`, `tests/dev/class_split_test.py`, `tests/conftest.py`, `tests/unit/conftest_test.py`, `.github/workflows/run_tests_against_package.yml`, `.github/workflows/ci_pipeline.yml`).**\n   - Add `--class-order={collection,longest_first}` to `class_split.py` and pass `--class-order=longest_first --no-loadscope-reorder` on multi-worker CPU shards so the heaviest tests start at `t=0` instead of forming a late tail.\n   - Add `--xla_cpu_multi_thread_eigen=false` and `OMP_NUM_THREADS=1` / `OPENBLAS_NUM_THREADS=1` / `MKL_NUM_THREADS=1` on CPU pytest runs (preventing 12 xdist workers from oversubscribing 32 vCPUs).\n   - Export `JAX_COMPILATION_CACHE_DIR=/tmp/jax_cache` on TPU shards and save/restore `jax_enable_compilation_cache` + `jax_compilation_cache_dir` in `tests/conftest.py` so tests that disable the cache do not affect later tests on the shard.\n\nPiperOrigin-RevId: 1033894418",
+          "timestamp": "2026-12-01T23:03:39Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/2dc9f4d450f1714c7b216f6f54c2845df5101a8e"
+        },
+        "date": 1796172355677,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 225.68699999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 41.441,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1613.217,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 152.3069999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.55400000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1447.5649999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 360,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1385.652,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.8059999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 84,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1471.491,
             "unit": "sec"
           },
           {
