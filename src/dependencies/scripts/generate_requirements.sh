@@ -69,9 +69,12 @@ fi
 ARTIFACT_DIR="$OUTPUT_DIR/python${PYTHON_VERSION//./_}"
 
 SEED_LOCAL_REQUIREMENTS="$BASE_REQUIREMENTS"
-if [[ -n "$OVERRIDE_REQUIREMENTS" ]]; then
+if [[ -n "$OVERRIDE_REQUIREMENTS" && "$BASE_REQUIREMENTS" != *post-train* ]]; then
   # Apply exact (==) pins from OVERRIDE_REQUIREMENTS ahead of seed-env so
   # pins that conflict with the JAX seed lock resolve without promoting >= floors.
+  # Skip for post-training: its overrides pin torch/torchvision against the
+  # pytorch-cpu index and triton via [tool.uv] override-dependencies, which are
+  # added to pyproject.toml after seed-env below (uv.toml does not apply them).
   _exact_pins_re="$(grep -E '^[^#[:space:];]+==' "$OVERRIDE_REQUIREMENTS" | sed 's/\[.*//; s/[[:space:]]*==.*//' | paste -sd'|' - || true)"
   if [[ -n "$_exact_pins_re" ]]; then
     SEED_LOCAL_REQUIREMENTS="$(mktemp)"
