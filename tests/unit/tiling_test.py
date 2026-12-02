@@ -620,18 +620,11 @@ class VocabTilingNNXTest(parameterized.TestCase):
     assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
     assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
     self._assert_pytrees_close(ref_p_grad, tile_p_grad, "2D (data, fsdp) param gradients differ.")
-    # Verify zero hidden_states collectives (all-gather / all-to-all / collective-permute)
-    # on any 3D hidden-state or tiled hidden-state shape.
-    vocab_tile_size = (global_bs * self.seq_len) // cfg.num_vocab_tiling
-    forbidden_suffixes = (
-        f",{self.seq_len},{cfg.emb_dim}]",
-        f",{vocab_tile_size},{cfg.emb_dim}]",
-    )
+    # Verify zero hidden/label/segmentation collectives across the compiled HLO
+    # (the unfixed reshape path emits 4 cross-shard all-to-all ops here).
     coll_ops = ("all-gather(", "all-gather-start(", "all-to-all(", "all-to-all-start(", "collective-permute")
-    for line in hlo_text.splitlines():
-      if any(op in line for op in coll_ops):
-        for suffix in forbidden_suffixes:
-          assert suffix not in line, f"Unexpected hidden_states collective ({suffix}): {line}"
+    unexpected = [line.strip() for line in hlo_text.splitlines() if any(op in line for op in coll_ops)]
+    assert not unexpected, "Unexpected collectives under 2D (data, fsdp) vocab tiling:\n" + "\n".join(unexpected)
 
   @parameterized.named_parameters(
       ("cp4_auto", "auto", 4, 1),
@@ -681,3 +674,51 @@ class VocabTilingNNXTest(parameterized.TestCase):
     assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
     assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
     self._assert_pytrees_close(ref_p_grad, tile_p_grad, "CP/EP param gradients differ.")
+
+  @parameterized.named_parameters(
+      ("cp4_bs4", 1, 4, 1.0),
+      ("cp4_bs2", 1, 4, 0.5),
+      ("fsdp2_cp2_bs4", 2, 2, 1.0),
+  )
+  @pytest.mark.cpu_only
+  def test_nnx_vocab_tiling_no_collectives_under_cp_multi_local_batch(self, fsdp, cp, per_device_bs):
+    """Grouping (batch_shards, seq_shards) outermost keeps CP > 1 with B_local > 1 at zero collectives."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 devices for CP multi-batch collective tests.")
+    cfg = pyconfig.initialize(
+        self.base_config,
+        run_name=f"vt_nnx_fsdp{fsdp}_cp{cp}_bs{per_device_bs}",
+        enable_checkpointing=False,
+        enable_dropout=False,
+        max_target_length=self.seq_len,
+        per_device_batch_size=per_device_bs,
+        logits_via_embedding=False,
+        base_num_decoder_layers=0,
+        dtype="float32",
+        matmul_precision="high",
+        num_vocab_tiling=4,
+        z_loss_multiplier=1e-4,
+        ici_fsdp_parallelism=fsdp,
+        ici_context_parallelism=cp,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+      hidden_states, labels, segmentation = self._make_inputs(cfg)
+      graphdef, params, rest = self._split_and_axes(cfg, model)
+      ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      vg_tile = self._vg(tile_loss_fn, argnums=(0, 1))
+      hlo_text = vg_tile.lower(params, hidden_states).compile().as_text()
+      ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
+      tile_loss, (tile_p_grad, tile_h_grad) = vg_tile(params, hidden_states)
+
+    assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
+    assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
+    self._assert_pytrees_close(ref_p_grad, tile_p_grad, "CP multi-batch param gradients differ.")
+    coll_ops = ("all-gather(", "all-gather-start(", "all-to-all(", "all-to-all-start(", "collective-permute")
+    unexpected = [line.strip() for line in hlo_text.splitlines() if any(op in line for op in coll_ops)]
+    assert not unexpected, f"Unexpected collectives under fsdp={fsdp}, cp={cp}, pbs={per_device_bs}:\n" + "\n".join(
+        unexpected
+    )
