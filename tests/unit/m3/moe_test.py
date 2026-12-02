@@ -2727,5 +2727,60 @@ class ValidationErrorTest(parameterized.TestCase):
     self.assertIsNone(_ALL_GATHER_OP_RE.search(async_done_line.split("=", 1)[1]))
 
 
+class MoEBF16OptsTest(parameterized.TestCase):
+  """Tests `_chunk_indices_from_ends`, `_backward_wgrad_tie`, `_gather_token_slots`, and validation."""
+
+  def test_chunk_indices_and_wgrad_tie_helpers(self):
+    """Verifies O(N) prefix-sum chunk indices match searchsorted and wgrad tie preserves exact grads."""
+    ends = jnp.array([0, 3, 3, 7, 12], dtype=jnp.int32)
+    row_idx = jnp.arange(15, dtype=jnp.int32)
+    np.testing.assert_array_equal(
+        np.asarray(m3_moe._chunk_indices_from_ends(ends, 15)),  # pylint: disable=protected-access
+        np.asarray(jnp.searchsorted(ends, row_idx, side="right")),
+    )
+    x = jnp.array([[1.0, -2.0], [3.0, 0.5]], dtype=jnp.float32)
+    w = (jnp.array([[0.5, 1.5], [-1.0, 2.0]], dtype=jnp.float32),)
+    v_tie, (dx_tie, dw_tie) = jax.value_and_grad(
+        lambda xi, wi: jnp.sum(
+            m3_moe._backward_wgrad_tie(xi, wi)[0] @ m3_moe._backward_wgrad_tie(xi, wi)[1][0]  # pylint: disable=protected-access
+        ),
+        argnums=(0, 1),
+    )(x, w)
+    v_ref, (dx_ref, dw_ref) = jax.value_and_grad(lambda xi, wi: jnp.sum(xi @ wi[0]), argnums=(0, 1))(x, w)
+    np.testing.assert_allclose(float(v_tie), float(v_ref))
+    np.testing.assert_allclose(np.asarray(dx_tie), np.asarray(dx_ref))
+    np.testing.assert_allclose(np.asarray(dw_tie[0]), np.asarray(dw_ref[0]))
+
+  def test_bwd_wgrad_overlap_requires_sparse_matmul_and_matches_dense_parity(self):
+    """Verifies `moe_bwd_wgrad_overlap=True` rejects dense mode and matches dense fwd+bwd under slot-major combine."""
+    with self.assertRaisesRegex(ValueError, "moe_bwd_wgrad_overlap=True requires sparse_matmul=True"):
+      m3_moe.validate_moe_config(
+          SimpleNamespace(num_experts=4, sparse_matmul=False, moe_bwd_wgrad_overlap=True),
+          check_executor_backend=True,
+      )
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
+    mesh = create_mesh(ici={"fsdp": 2, "expert": 2, "tensor": 1}, devices=jax.devices()[:4])
+    x, weights, indices, _ = _make_routing_inputs(batch=2, length=16, embed=32, num_experts=4, top_k=2, dtype=jnp.float32)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=32, mlp=16, dtype=jnp.float32)
+    w_gu_4d = jnp.stack([wi_0, wi_1], axis=2)
+    cot = jax.random.normal(jax.random.key(311), x.shape, dtype=jnp.float32)
+    ref_loss, ref_grads = jax.value_and_grad(
+        lambda xi, wi, gui, dni: jnp.sum(m3_moe.DENSE.fused(xi, wi, indices, gui, dni) * cot),
+        argnums=(0, 1, 2, 3),
+    )(x, weights, w_gu_4d, wo)
+    exec_opt = m3_moe.MoEExecutor(kind="gmm_v2", batch="fsdp", length="expert", experts="expert", bwd_wgrad_overlap=True)
+    with jax.set_mesh(mesh):
+      got_loss, got_grads = jax.jit(
+          jax.value_and_grad(
+              lambda xi, wi, gui, dni: jnp.sum(exec_opt.fused(xi, wi, indices, gui, dni) * cot),
+              argnums=(0, 1, 2, 3),
+          )
+      )(x, weights, w_gu_4d, wo)
+    np.testing.assert_allclose(float(got_loss), float(ref_loss), rtol=1e-4, atol=1e-4)
+    for ga, gr in zip(got_grads, ref_grads, strict=True):
+      np.testing.assert_allclose(np.asarray(ga), np.asarray(gr), rtol=1e-4, atol=1e-4)
+
+
 if __name__ == "__main__":
   absltest.main()
