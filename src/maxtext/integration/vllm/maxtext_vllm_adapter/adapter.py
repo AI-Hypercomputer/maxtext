@@ -40,7 +40,9 @@ from maxtext.integration.vllm.hybrid_cache_utils import (
     maybe_install_tpu_hybrid_coordinator,
     normalize_vllm_input_positions,
     register_maxtext_hybrid_model_config,
+    resolve_kv_cache_layout_api,
     resolve_layer_kv_cache_indices,
+    rewrite_hybrid_kv_cache_layout,
     scatter_layer_kv_caches,
     validate_hybrid_detection,
 )
@@ -520,7 +522,9 @@ class MaxTextForCausalLM(nnx.Module):
     return positions, 0
 
 
-# Monkey-patch KVCacheManager.get_kv_cache_spec to support GDN/Mamba layers in Pure JAX path.
+# Monkey-patch KVCacheManager's per-layer KV cache layout builder
+# (`get_kv_cache_spec` on tpu-inference <= 0.33, `get_kv_cache_layer_configs`
+# on >= 0.34) to support GDN/Mamba layers in Pure JAX path.
 def patch_kv_cache_manager():
   """Monkey-patches KVCacheManager to support hybrid Attention + GDN/Mamba models."""
   # pylint: disable=import-outside-toplevel,protected-access
@@ -533,23 +537,19 @@ def patch_kv_cache_manager():
     max_logging.log(f"Skipping KVCacheManager patch (tpu_inference or dependencies not installed): {e}")
     return
 
-  try:
-    original_get_kv_cache_spec = KVCacheManager.get_kv_cache_spec
-  except AttributeError as e:
-    # Raise a clear error if packages exist but patch target is missing (indicating API change or mismatch)
-    raise RuntimeError(
-        "Failed to apply KVCacheManager patch: KVCacheManager.get_kv_cache_spec not found. "
-        "This usually indicates a vLLM / tpu-inference API change or version mismatch."
-    ) from e
+  # Raises a clear error if packages exist but the patch target is missing
+  # (indicating an API change or mismatch).
+  layout_api = resolve_kv_cache_layout_api(KVCacheManager, MambaSpec)
+  original_build_layout = getattr(KVCacheManager, layout_api.method_name)
 
-  def patched_get_kv_cache_spec(self):
+  def patched_build_layout(self):
     runner = self.runner
     if not hasattr(runner, "model"):
-      return original_get_kv_cache_spec(self)
+      return original_build_layout(self)
 
     model = runner.model
     if not hasattr(model, "maxtext_config"):
-      return original_get_kv_cache_spec(self)
+      return original_build_layout(self)
 
     cfg = model.maxtext_config
     decoder_block = getattr(cfg, "decoder_block", "")
@@ -642,32 +642,28 @@ def patch_kv_cache_manager():
       )
       maybe_install_tpu_hybrid_coordinator(getattr(self.runner, "vllm_config", None))
 
-    kv_cache_spec = original_get_kv_cache_spec(self)
+    kv_cache_layout = original_build_layout(self)
 
     if decoder_block_str in ("qwen3_next", "qwen3_5"):
-      for i in range(cfg.base_num_decoder_layers):
-        layer_name = f"layer.{i}"
-        if (i + 1) % interval != 0:
-          if layer_name in kv_cache_spec:
-            kv_cache_spec[layer_name] = MambaSpec(
-                block_size=kv_cache_spec[layer_name].block_size,
-                shapes=mamba_shapes,
-                dtypes=mamba_dtypes,
-                page_size_padded=self._hybrid_uniform_page_size_bytes,
-                mamba_cache_mode=mamba_cache_mode,
-            )
-        elif layer_name in kv_cache_spec:
-          kv_cache_spec[layer_name] = self._create_attention_spec(
-              kv_cache_spec[layer_name].block_size,
-              num_kv_heads,
-              head_size,
-              sliding_window=getattr(kv_cache_spec[layer_name], "sliding_window", None),
-          )
+      rewrite_hybrid_kv_cache_layout(
+          kv_cache_layout,
+          manager=self,
+          api=layout_api,
+          num_layers=cfg.base_num_decoder_layers,
+          interval=interval,
+          mamba_shapes=mamba_shapes,
+          mamba_dtypes=mamba_dtypes,
+          page_size_padded=self._hybrid_uniform_page_size_bytes,
+          mamba_cache_mode=mamba_cache_mode,
+          num_kv_heads=num_kv_heads,
+          head_size=head_size,
+          vllm_config=getattr(self.runner, "vllm_config", None),
+      )
 
-    return kv_cache_spec
+    return kv_cache_layout
 
-  KVCacheManager.get_kv_cache_spec = patched_get_kv_cache_spec
-  max_logging.log("Successfully applied KVCacheManager patch for hybrid GDN models.")
+  setattr(KVCacheManager, layout_api.method_name, patched_build_layout)
+  max_logging.log(f"Successfully applied KVCacheManager.{layout_api.method_name} patch for hybrid GDN models.")
 
 
 def patch_vllm_hybrid_model_config():

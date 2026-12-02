@@ -14,6 +14,8 @@
 
 """Model-specific helpers shared by MaxText's vLLM adapter."""
 
+from collections.abc import Callable, MutableMapping, Sequence
+import dataclasses
 import importlib
 import inspect
 import math
@@ -22,6 +24,218 @@ from typing import Any
 import jax.numpy as jnp
 
 from maxtext.utils import max_logging
+
+# tpu-inference <= 0.33 builds per-layer KV cache layouts with
+# `KVCacheManager.get_kv_cache_spec() -> {layer: KVCacheSpec}`. tpu-inference
+# >= 0.34 renamed it to `get_kv_cache_layer_configs() -> {layer: KVCacheLayerConfig}`,
+# where each `KVCacheLayerConfig` pairs the layer's `KVCacheSpec` (`.spec`) with
+# the vLLM manager policy that allocates its blocks (`.manager_config`).
+KV_CACHE_LAYER_CONFIGS_METHOD = "get_kv_cache_layer_configs"
+KV_CACHE_SPEC_METHOD = "get_kv_cache_spec"
+
+
+@dataclasses.dataclass(frozen=True)
+class KvCacheLayoutApi:
+  """Version-resolved tpu-inference / vLLM KV cache layout contract.
+
+  Attributes:
+    method_name: Name of the `KVCacheManager` method to wrap
+      (`get_kv_cache_layer_configs` on >= 0.34, `get_kv_cache_spec` on <= 0.33).
+    uses_layer_configs: True when `method_name` returns `KVCacheLayerConfig`
+      objects instead of bare `KVCacheSpec` objects.
+    mamba_spec_cls: vLLM's `MambaSpec` class.
+    mamba_manager_cls: vLLM's `MambaManager` class when `uses_layer_configs` is
+      True, or None on the legacy `KVCacheSpec` API.
+    wrap_mamba_layer_config: Optional tpu-inference hook
+      (`maybe_runner_slot_mamba_layer_config`) applied to Mamba layer configs
+      when `uses_layer_configs` is True, or None when unavailable.
+  """
+
+  method_name: str
+  uses_layer_configs: bool
+  mamba_spec_cls: Any
+  mamba_manager_cls: Any | None = None
+  wrap_mamba_layer_config: Callable[[Any, Any], Any] | None = None
+
+  def extract_spec(self, entry: Any) -> Any:
+    """Returns the underlying `KVCacheSpec` from a layout entry."""
+    return entry.spec if self.uses_layer_configs else entry
+
+  def build_mamba_entry(
+      self,
+      mamba_spec: Any,
+      *,
+      mamba_cache_mode: str,
+      vllm_config: Any,
+  ) -> Any:
+    """Wraps `mamba_spec` into the entry type expected by this API version."""
+    if not self.uses_layer_configs:
+      return mamba_spec
+    layer_config = make_manager_layer_config(
+        self.mamba_manager_cls,
+        mamba_spec,
+        mamba_cache_mode=mamba_cache_mode,
+    )
+    if self.wrap_mamba_layer_config is not None:
+      return self.wrap_mamba_layer_config(layer_config, vllm_config)
+    return layer_config
+
+  def build_attention_entry(
+      self,
+      manager: Any,
+      *,
+      block_size: int,
+      num_kv_heads: int,
+      head_size: int,
+      sliding_window: int | None,
+  ) -> Any:
+    """Builds an attention entry via `manager`'s version-appropriate factory."""
+    # pylint: disable=protected-access
+    factory = manager._create_attention_layer_config if self.uses_layer_configs else manager._create_attention_spec
+    # pylint: enable=protected-access
+    return factory(block_size, num_kv_heads, head_size, sliding_window=sliding_window)
+
+
+def resolve_kv_cache_layout_api(
+    kv_cache_manager_cls: Any,
+    mamba_spec_cls: Any,
+    import_module_fn: Callable[[str], Any] = importlib.import_module,
+) -> KvCacheLayoutApi:
+  """Detects the installed tpu-inference KV cache layout API version.
+
+  Args:
+    kv_cache_manager_cls: tpu-inference's `KVCacheManager` class.
+    mamba_spec_cls: vLLM's `MambaSpec` class.
+    import_module_fn: Module importer callable (injectable for unit tests).
+
+  Returns:
+    A `KvCacheLayoutApi` configured for tpu-inference >= 0.34 or <= 0.33.
+
+  Raises:
+    RuntimeError: If `kv_cache_manager_cls` defines neither
+      `get_kv_cache_layer_configs` nor `get_kv_cache_spec`.
+  """
+  if callable(getattr(kv_cache_manager_cls, KV_CACHE_LAYER_CONFIGS_METHOD, None)):
+    mamba_manager_cls = import_module_fn("vllm.v1.core.single_type_kv_cache_manager").MambaManager
+    try:
+      wrap_mamba = import_module_fn("tpu_inference.core.runner_slot_mamba").maybe_runner_slot_mamba_layer_config
+    except (ImportError, AttributeError):
+      wrap_mamba = None
+    return KvCacheLayoutApi(
+        method_name=KV_CACHE_LAYER_CONFIGS_METHOD,
+        uses_layer_configs=True,
+        mamba_spec_cls=mamba_spec_cls,
+        mamba_manager_cls=mamba_manager_cls,
+        wrap_mamba_layer_config=wrap_mamba,
+    )
+
+  if callable(getattr(kv_cache_manager_cls, KV_CACHE_SPEC_METHOD, None)):
+    return KvCacheLayoutApi(
+        method_name=KV_CACHE_SPEC_METHOD,
+        uses_layer_configs=False,
+        mamba_spec_cls=mamba_spec_cls,
+    )
+
+  raise RuntimeError(
+      "Failed to apply KVCacheManager patch: KVCacheManager defines neither "
+      f"{KV_CACHE_LAYER_CONFIGS_METHOD} nor {KV_CACHE_SPEC_METHOD}. "
+      "This usually indicates a vLLM / tpu-inference API change or version mismatch."
+  )
+
+
+def make_manager_layer_config(manager_cls: Any, spec: Any, **params: Any) -> Any:
+  """Returns `manager_cls.layer_config(spec, **params)` for the installed vLLM.
+
+  vLLM's manager policies (`manager_cls.Params`) gain and lose fields between
+  revisions (e.g. `MambaManager.Params.mamba_cache_mode`), and `layer_config`
+  forwards `**params` straight into `Params(...)`. Only the fields the
+  installed `Params` declares are forwarded.
+
+  Args:
+    manager_cls: A vLLM `SingleTypeKVCacheManager` subclass, e.g. `MambaManager`.
+    spec: The layer's `KVCacheSpec`.
+    **params: Candidate manager policy parameters.
+
+  Returns:
+    The `KVCacheLayerConfig` built by `manager_cls.layer_config`.
+  """
+  params_cls = getattr(manager_cls, "Params", None)
+  if dataclasses.is_dataclass(params_cls):
+    declared = {field.name for field in dataclasses.fields(params_cls)}
+    dropped = sorted(set(params) - declared)
+    if dropped:
+      max_logging.log(f"{manager_cls.__name__}.Params does not declare {dropped}; omitting them.")
+    params = {name: value for name, value in params.items() if name in declared}
+  return manager_cls.layer_config(spec, **params)
+
+
+def rewrite_hybrid_kv_cache_layout(
+    layout: MutableMapping[str, Any],
+    *,
+    manager: Any,
+    api: KvCacheLayoutApi,
+    num_layers: int,
+    interval: int,
+    mamba_shapes: Sequence[tuple[int, ...]],
+    mamba_dtypes: Sequence[Any],
+    page_size_padded: int,
+    mamba_cache_mode: str,
+    num_kv_heads: int,
+    head_size: int,
+    vllm_config: Any,
+) -> MutableMapping[str, Any]:
+  """Rewrites per-layer KV cache entries for hybrid Attention + GDN/Mamba models.
+
+  Args:
+    layout: Per-layer mapping returned by `KVCacheManager`, mutated in place.
+    manager: Active `KVCacheManager` instance.
+    api: Version-resolved `KvCacheLayoutApi`.
+    num_layers: Total number of decoder layers.
+    interval: Full-attention cadence (every `interval`-th layer is attention;
+      all other layers are GDN/Mamba).
+    mamba_shapes: Per-state shapes for each GDN/Mamba layer.
+    mamba_dtypes: Per-state dtypes for each GDN/Mamba layer.
+    page_size_padded: Uniform padded page size in bytes for hybrid allocation.
+    mamba_cache_mode: Resolved Mamba cache mode (`"none"`, `"align"`, etc.).
+    num_kv_heads: Padded KV head count for attention layers.
+    head_size: Padded head dimension for attention layers.
+    vllm_config: Active vLLM config forwarded to tpu-inference Mamba hooks.
+
+  Returns:
+    The updated `layout` mapping.
+  """
+  mamba_spec_template = None
+  for layer_idx in range(num_layers):
+    layer_name = f"layer.{layer_idx}"
+    existing_entry = layout.get(layer_name)
+    if existing_entry is None:
+      continue
+    existing_spec = api.extract_spec(existing_entry)
+    if (layer_idx + 1) % interval != 0:
+      if mamba_spec_template is None:
+        mamba_spec_template = call_with_supported_kwargs(
+            api.mamba_spec_cls,
+            block_size=existing_spec.block_size,
+            shapes=mamba_shapes,
+            dtypes=mamba_dtypes,
+            page_size_padded=page_size_padded,
+            mamba_cache_mode=mamba_cache_mode,
+        )
+      mamba_spec = dataclasses.replace(mamba_spec_template, block_size=existing_spec.block_size)
+      layout[layer_name] = api.build_mamba_entry(
+          mamba_spec,
+          mamba_cache_mode=mamba_cache_mode,
+          vllm_config=vllm_config,
+      )
+    else:
+      layout[layer_name] = api.build_attention_entry(
+          manager,
+          block_size=existing_spec.block_size,
+          num_kv_heads=num_kv_heads,
+          head_size=head_size,
+          sliding_window=getattr(existing_spec, "sliding_window", None),
+      )
+  return layout
 
 
 def call_with_supported_kwargs(func: Any, **kwargs) -> Any:
@@ -386,7 +600,8 @@ def maybe_install_tpu_hybrid_coordinator(
   ``check_and_update_config`` ran only in the parent process and neither
   ``UniProcExecutor`` nor vLLM's default ``Scheduler`` re-installs
   ``TPUHybridKVCacheCoordinator`` in ``EngineCore``. Calling this during
-  ``get_kv_cache_spec`` (after ``_mamba_num_blocks`` is populated and before
+  ``get_kv_cache_spec`` / ``get_kv_cache_layer_configs`` (after
+  ``_mamba_num_blocks`` is populated and before
   ``EngineCore`` constructs ``Scheduler``) activates the dual attention/Mamba
   block pools in ``EngineCore`` instead of falling back to upstream vLLM's
   single-pool ``HybridKVCacheCoordinator``.
