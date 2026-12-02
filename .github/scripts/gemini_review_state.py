@@ -45,6 +45,7 @@ import calendar
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -98,16 +99,41 @@ NO_DELTA_TEXT = "No incremental delta: this is a full review."
 GEMINI_STDERR_LOG = os.path.join("gemini-artifacts", "stderr.log")
 GEMINI_STDOUT_LOG = os.path.join("gemini-artifacts", "stdout.log")
 MAX_ERROR_CHARS = 200_000
+SUBPROCESS_TIMEOUT_SECONDS = 60
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-# Failure types of the model step. Only rate limiting and unavailability are transient enough to retry.
+LARGE_PR_MAX_LINES = 2500
+LARGE_PR_MAX_FILES = 25
+DEFAULT_REVIEW_GUIDES_DIR = os.path.join(".agents", "review")
+FOCUS_AREA_GUIDES = ("workflows.md", "config-checkpoint.md", "kernels.md", "m3.md", "performance.md", "testing.md")
+NO_FOCUS_AREAS_TEXT = (
+    "No path-specific focus areas apply to the changed files in this pull request. "
+    "Apply the general MaxText review protocol and AGENTS.md standards."
+)
+MAX_PR_TITLE_CHARS, MAX_PR_BODY_CHARS, MAX_PR_SUMMARY_FILES, PILLAR7_PROD_MAX_LINES = 500, 4_000, 50, 500
+_TEST_PATH_RE = re.compile(r"(?:^|/)tests/|_(?:test|tests)\.py$|(?:^|/)test_[^/]+\.py$")
+_UNCOLLECTED_TEST_RE = re.compile(r"(?:^|/)test_[^/]+\.py$")
+_GITHUB_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d+)\b|github\.com/[^/\s]+/[^/\s]+/issues/(\d+)")
+_BUGANIZER_RE = re.compile(r"(?<![A-Za-z0-9_-])b/(\d+)\b|(?:issuetracker|b\.corp)\.google\.com/issues/(\d+)")
+_PLACEHOLDER_PATTERNS = (
+    ("b/123456", re.compile(r"(?<![A-Za-z0-9_-])b/123456\b")),
+    ("#123456", re.compile(r"(?<![A-Za-z0-9_/])#123456\b")),
+    ("Start with a short description of what the PR does", None),
+    ("Please describe how you tested this change", None),
+)
+
+# Failure types of the model step. Only transient rate limits, unavailability, and API transport errors retry.
 FAILURE_RATE_LIMITED = "rate_limited"
 FAILURE_UNAVAILABLE = "unavailable"
+FAILURE_NETWORK = "network_error"
 FAILURE_TURN_LIMIT = "turn_limit"
+FAILURE_TIMED_OUT = "timed_out"
 FAILURE_OTHER = "other"
-RETRYABLE_FAILURES = frozenset({FAILURE_RATE_LIMITED, FAILURE_UNAVAILABLE})
+RETRYABLE_FAILURES = frozenset({FAILURE_RATE_LIMITED, FAILURE_UNAVAILABLE, FAILURE_NETWORK})
 # Status codes only count next to an HTTP/status/code label (or their reason phrase), so that a stray number in a long
 # debug log (a line number, a token count) does not make a failure retryable. Status names are case-sensitive.
 _FAILURE_PATTERNS = (
+    (FAILURE_TURN_LIMIT, re.compile(r"(?i:max(?:imum)?[ _]?session[ _]?turns|turn limit)|\bFatalTurnLimitedError\b")),
     (
         FAILURE_RATE_LIMITED,
         re.compile(
@@ -121,7 +147,13 @@ _FAILURE_PATTERNS = (
             r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*503\b|service unavailable|model is overloaded)|\bUNAVAILABLE\b"
         ),
     ),
-    (FAILURE_TURN_LIMIT, re.compile(r"(?i:max(imum)?[ _]?session[ _]?turns|turn limit)")),
+    (
+        FAILURE_NETWORK,
+        re.compile(
+            r"(?i:TypeError:\s*fetch failed sending request"
+            r"|Error when talking to Gemini API[\s\S]{0,200}?(?:fetch failed|ECONNRESET|ETIMEDOUT|socket hang up))"
+        ),
+    ),
 )
 
 THREADS_QUERY = """
@@ -189,14 +221,21 @@ def gh_api(path, method="GET", fields=None, paginate=False):
   cmd = ["gh", "api", "--method", method, path]
   if paginate:
     cmd += ["--paginate", "--slurp"]
-  for name, value in (fields or {}).items():
-    if value is None:
-      continue
-    if isinstance(value, str):
-      cmd += ["-f", f"{name}={value}"]
+  input_text = None
+  payload = {name: value for name, value in (fields or {}).items() if value is not None}
+  if payload:
+    if path == "graphql" or method == "GET":
+      for name, value in payload.items():
+        cmd += ["-f", f"{name}={value}"] if isinstance(value, str) else ["-F", f"{name}={json.dumps(value)}"]
     else:
-      cmd += ["-F", f"{name}={json.dumps(value)}"]
-  result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+      cmd += ["--input", "-"]
+      input_text = json.dumps(payload)
+  try:
+    result = subprocess.run(
+        cmd, input=input_text, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT_SECONDS
+    )
+  except subprocess.TimeoutExpired as error:
+    raise GitHubError(f"gh api {method} {path} timed out after {SUBPROCESS_TIMEOUT_SECONDS}s") from error
   if result.returncode != 0:
     stderr = result.stderr.strip()
     raise GitHubError(f"gh api {method} {path} failed: {stderr}", not_found="HTTP 404" in stderr)
@@ -534,19 +573,146 @@ def extract_verdicts(text):
   return [v for v in verdicts if isinstance(v, dict)]
 
 
-def classify_failure(error_text):
-  """Classifies the model step's error output.
+_FOCUS_RULES = (
+    ("workflows.md", re.compile(r"(?:^|/)\.github/")),
+    ("config-checkpoint.md", re.compile(r"(?:^|/)configs/|checkpoint", re.IGNORECASE)),
+    ("kernels.md", re.compile(r"(?:^|/)kernels/")),
+    ("m3.md", re.compile(r"(?:^|/)src/maxtext/m3/")),
+    (
+        "performance.md",
+        re.compile(
+            r"(?:^|/)(?:layers|models|m3|trainers|training_engine|optimizers|inference|multimodal)/"
+            r"|^src/maxtext/utils/(?:sharding|maxtext_utils|max_utils)\.py$"
+        ),
+    ),
+)
 
-  Args:
-    error_text: The `error` output of the run-gemini-cli step (possibly empty).
 
-  Returns:
-    One of `rate_limited`, `unavailable`, `turn_limit`, or `other`; the first matching pattern wins.
-  """
+def select_focus_areas(paths):
+  """Returns the ordered `.agents/review/*.md` filenames applicable to `paths`."""
+  matched = set()
+  for raw_path in paths or ():
+    path = re.sub(r"^(?:\./)+", "", str(raw_path or "").strip())
+    if not path:
+      continue
+    if re.search(r"(?:^|/)tests/", path):
+      matched.add("testing.md")
+      continue
+    for guide, pattern in _FOCUS_RULES:
+      if pattern.search(path):
+        matched.add(guide)
+  return [guide for guide in FOCUS_AREA_GUIDES if guide in matched]
+
+
+def render_focus_areas(paths, guides_dir=DEFAULT_REVIEW_GUIDES_DIR):
+  """Renders the concatenated applicable review guides, or a fallback note if none match."""
+  selected = list(FOCUS_AREA_GUIDES) if paths is None else select_focus_areas(paths)
+  parts = []
+  for filename in selected:
+    guide_path = os.path.join(guides_dir, filename)
+    try:
+      with open(guide_path, encoding="utf-8") as f:
+        text = f.read().strip()
+      if text:
+        parts.append(text)
+    except OSError as error:
+      print(f"::warning::Could not read review focus guide {guide_path}: {error}")
+  return ("\n\n-----\n\n".join(parts) if parts else NO_FOCUS_AREAS_TEXT) + "\n"
+
+
+def _as_int(value):
+  return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _file_change_counts(file):
+  adds, dels, raw_chg = _as_int(file.get("additions")), _as_int(file.get("deletions")), file.get("changes")
+  chg = max(0, raw_chg) if isinstance(raw_chg, int) and not isinstance(raw_chg, bool) else adds + dels
+  return adds, dels, chg
+
+
+def build_pr_summary(pull, files):
+  """Builds PR metadata, prod/test stats, linked issues, and static hints for `.gemini/pr_summary.json`."""
+  p = pull if isinstance(pull, dict) else {}
+  full_title = p.get("title") if isinstance(p.get("title"), str) else ""
+  full_body = p.get("body") if isinstance(p.get("body"), str) else ""
+  issue_text = f"{full_title}\n{full_body}"
+  gh_issues = sorted({int(a or b) for a, b in _GITHUB_ISSUE_RE.findall(issue_text)} - {0, 123456})
+  tickets = [f"b/{n}" for n in sorted({int(a or b) for a, b in _BUGANIZER_RE.findall(issue_text)} - {0, 123456})]
+  prod_files = test_files = prod_lines = test_lines = 0
+  entries, uncollected = [], []
+  for f in files or ():
+    if not isinstance(f, dict) or not isinstance(f.get("filename"), str) or not f["filename"].strip():
+      continue
+    name, status = f["filename"], f.get("status") if isinstance(f.get("status"), str) else ""
+    adds, dels, chg = _file_change_counts(f)
+    is_t = bool(_TEST_PATH_RE.search(name))
+    if is_t:
+      test_files, test_lines = test_files + 1, test_lines + chg
+    else:
+      prod_files, prod_lines = prod_files + 1, prod_lines + chg
+    if status != "removed" and _UNCOLLECTED_TEST_RE.search(name):
+      uncollected.append(name)
+    entry = {"filename": name, "status": status, "additions": adds, "deletions": dels, "changes": chg, "is_test": is_t}
+    if isinstance(f.get("previous_filename"), str) and f["previous_filename"].strip():
+      entry["previous_filename"] = f["previous_filename"]
+    entries.append(entry)
+  truncated = len(entries) > MAX_PR_SUMMARY_FILES
+  kept = sorted(entries, key=lambda e: (-e["changes"], e["filename"]))[:MAX_PR_SUMMARY_FILES] if truncated else entries
+  placeholders = [s for s, pat in _PLACEHOLDER_PATTERNS if (pat.search(full_body) if pat else s in full_body)]
+  stats = {"prod_files": prod_files, "test_files": test_files, "prod_changed_lines": prod_lines}
+  stats.update({"test_changed_lines": test_lines, "files_truncated": truncated, "files": kept})
+  hints = {"exceeds_pillar7_prod_budget": prod_lines > PILLAR7_PROD_MAX_LINES, "uncollected_test_files": uncollected}
+  hints["template_placeholders"] = placeholders
+  issues = {"github_issues": gh_issues, "buganizer_tickets": tickets}
+  res = {"title": full_title[:MAX_PR_TITLE_CHARS], "body": full_body[:MAX_PR_BODY_CHARS], "linked_issues": issues}
+  res.update({"body_truncated": len(full_body) > MAX_PR_BODY_CHARS, "stats": stats, "static_hints": hints})
+  return res
+
+
+def compute_pr_stats(files, pull=None):
+  """Computes PR size and pure-rename counters for `review_mode.json`."""
+  if files is not None:
+    valid = [e for e in files if isinstance(e, dict)]
+    total_files, total_lines, pure_renames = len(valid), 0, 0
+    for f in valid:
+      _, _, chg = _file_change_counts(f)
+      total_lines += chg
+      pure_renames += int(f.get("status") == "renamed" and chg == 0)
+  else:
+    p = pull if isinstance(pull, dict) else {}
+    total_files = _as_int(p.get("changed_files"))
+    total_lines = _as_int(p.get("additions")) + _as_int(p.get("deletions"))
+    pure_renames = 0
+  return {
+      "total_files": total_files,
+      "total_changed_lines": total_lines,
+      "pure_rename_count": pure_renames,
+      "large_pr": total_lines > LARGE_PR_MAX_LINES or total_files > LARGE_PR_MAX_FILES,
+  }
+
+
+def classify_failure(error_text, *, elapsed_seconds=None, timeout_minutes=None):
+  """Classifies Gemini CLI failure stderr and optional step-timeout duration."""
   for failure_type, pattern in _FAILURE_PATTERNS:
     if pattern.search(error_text or ""):
       return failure_type
+  if (
+      elapsed_seconds is not None
+      and timeout_minutes is not None
+      and timeout_minutes > 0
+      and elapsed_seconds >= (timeout_minutes * 60) - 15
+  ):
+    return FAILURE_TIMED_OUT
   return FAILURE_OTHER
+
+
+def compute_backoff_seconds(attempt=1, *, rng=None):
+  """Computes bounded jittered backoff in seconds, capped at 120s."""
+  if attempt < 1:
+    raise ValueError(f"attempt must be >= 1, got {attempt!r}")
+  generator = rng if rng is not None else random.SystemRandom()
+  base = 45.0 if attempt == 1 else 90.0
+  return min(120, int(round(base + generator.uniform(0.0, 30.0))))
 
 
 def count_delta_lines(delta):
@@ -899,8 +1065,7 @@ def gather_review_state(args):
   mode, reason = decide_mode(args.mode, reviews, head_sha, args.max_auto_reviews)
   delta_text = NO_DELTA_TEXT
   previous_sha = reviews[-1].get("commit_id") if reviews else None
-  changed_files = []
-  delta_lines = 0
+  changed_files, delta_lines, new_files = [], 0, None
 
   if mode == "compare":
     old_files = fetch_compare_files(repository, base_ref, previous_sha)
@@ -920,6 +1085,14 @@ def gather_review_state(args):
           delta_text = NO_DELTA_TEXT
         else:
           mode, reason = MODE_INCREMENTAL, f"{len(delta)} file(s) changed since {previous_sha}"
+  elif mode == MODE_FULL:
+    new_files = fetch_compare_files(repository, base_ref, head_sha)
+
+  pr_stats = compute_pr_stats(new_files, pull=pull)
+  pr_file_paths = None
+  if new_files is not None:
+    paths = (f.get(k) for f in new_files if isinstance(f, dict) for k in ("filename", "previous_filename"))
+    pr_file_paths = list(dict.fromkeys(p for p in paths if isinstance(p, str) and p.strip()))
 
   if mode != MODE_SKIP:
     delete_pending_reviews(repository, number, all_reviews, args.bot_login)
@@ -940,6 +1113,9 @@ def gather_review_state(args):
       "delta_text": delta_text,
       "threads": [summarize_thread(t, args.bot_login, pr_author) for t in threads],
       "other_findings": other_bot_findings(all_threads, args.bot_login),
+      "pr_file_paths": pr_file_paths,
+      "pr_summary": build_pr_summary(pull, new_files),
+      **pr_stats,
   }
 
 
@@ -968,6 +1144,12 @@ def fallback_review_state(requested_mode, error):
       "delta_text": NO_DELTA_TEXT,
       "threads": [],
       "other_findings": [],
+      "pr_file_paths": None,
+      "pr_summary": build_pr_summary(None, None),
+      "total_files": 0,
+      "total_changed_lines": 0,
+      "pure_rename_count": 0,
+      "large_pr": False,
   }
 
 
@@ -990,6 +1172,10 @@ def prepare(args):
           "head_sha": result["head_sha"],
           "previous_review_sha": result["previous_review_sha"],
           "changed_files": result["changed_files"],
+          "total_files": result["total_files"],
+          "total_changed_lines": result["total_changed_lines"],
+          "pure_rename_count": result["pure_rename_count"],
+          "large_pr": result["large_pr"],
           # For telemetry only; the prompt ignores these.
           "delta_lines": result["delta_lines"],
           "prior_review_count": result["prior_review_count"],
@@ -998,6 +1184,9 @@ def prepare(args):
   )
   with open(os.path.join(args.output_dir, "review_delta.md"), "w", encoding="utf-8") as f:
     f.write(result["delta_text"] + "\n")
+  with open(os.path.join(args.output_dir, "focus_areas.md"), "w", encoding="utf-8") as f:
+    f.write(render_focus_areas(result["pr_file_paths"], guides_dir=args.review_guides_dir))
+  write_json(os.path.join(args.output_dir, "pr_summary.json"), result["pr_summary"])
   write_json(os.path.join(args.output_dir, "previous_threads.json"), result["threads"])
   write_json(os.path.join(args.output_dir, "other_findings.json"), result["other_findings"])
   write_output("mode", result["mode"])
@@ -1072,15 +1261,34 @@ def _read_tail(path, max_chars):
     return ""
 
 
-def classify(_args):
-  """Classifies the model step's failure and writes the `failure_type` and `retryable` step outputs.
+def _parse_env_int(name):
+  raw = os.environ.get(name, "").strip()
+  if not raw:
+    return None
+  try:
+    return int(raw)
+  except ValueError:
+    print(f"::warning::Ignoring invalid integer in {name}: {raw!r}", file=sys.stderr)
+    return None
 
-  The error text comes from the stderr log that run-gemini-cli saves, which can be large; it is read from the file
-  rather than passed in an environment variable.
-  """
-  failure_type = classify_failure(_read_tail(GEMINI_STDERR_LOG, MAX_ERROR_CHARS))
+
+def classify(args):
+  """Classifies the model step's failure and writes `failure_type`, `retryable`, and `backoff_seconds`."""
+  elapsed = args.elapsed_seconds
+  if elapsed is None:
+    started = args.attempt_started_at if args.attempt_started_at is not None else _parse_env_int("ATTEMPT_STARTED_AT")
+    if started is None:
+      started = _parse_env_int("STARTED_AT")
+    if started is not None:
+      elapsed = max(0, int(time.time()) - started)
+  timeout = args.timeout_minutes if args.timeout_minutes is not None else _parse_env_int("ATTEMPT_TIMEOUT_MINUTES")
+  failure_type = classify_failure(
+      _read_tail(args.stderr_log, MAX_ERROR_CHARS), elapsed_seconds=elapsed, timeout_minutes=timeout
+  )
+  retryable = failure_type in RETRYABLE_FAILURES
   write_output("failure_type", failure_type)
-  write_output("retryable", str(failure_type in RETRYABLE_FAILURES).lower())
+  write_output("retryable", str(retryable).lower())
+  write_output("backoff_seconds", compute_backoff_seconds(1) if retryable else 0)
 
 
 def before_retry(args):
@@ -1106,6 +1314,13 @@ def before_retry(args):
     write_output("already_posted", "true")
     return
   delete_pending_reviews(args.repository, args.pull_number, reviews, args.bot_login)
+  for path in (args.stderr_log, args.stdout_log):
+    try:
+      os.remove(path)
+    except FileNotFoundError:
+      pass
+    except OSError as error:
+      print(f"::warning::Could not remove stale file {path}: {error}")
   write_output("already_posted", "false")
 
 
@@ -1179,13 +1394,20 @@ def main(argv=None):
   subparsers.choices["prepare"].add_argument(
       "--max-auto-reviews", type=parse_max_auto_reviews, default=os.environ.get("MAX_AUTO_REVIEWS") or ""
   )
+  subparsers.choices["prepare"].add_argument("--review-guides-dir", default=DEFAULT_REVIEW_GUIDES_DIR)
   subparsers.choices["apply"].add_argument("--head-sha", required=True)
+  subparsers.choices["classify"].add_argument("--stderr-log", default=GEMINI_STDERR_LOG)
+  subparsers.choices["classify"].add_argument("--attempt-started-at", type=int, default=None)
+  subparsers.choices["classify"].add_argument("--elapsed-seconds", type=int, default=None)
+  subparsers.choices["classify"].add_argument("--timeout-minutes", type=int, default=None)
   subparsers.choices["before-retry"].add_argument("--head-sha", required=True)
   subparsers.choices["before-retry"].add_argument("--since", type=int, required=True, help="Run start (epoch seconds).")
+  subparsers.choices["before-retry"].add_argument("--stderr-log", default=GEMINI_STDERR_LOG)
+  subparsers.choices["before-retry"].add_argument("--stdout-log", default=GEMINI_STDOUT_LOG)
   subparsers.choices["telemetry"].add_argument("--output", required=True, help="Path of the telemetry JSON file.")
   args = parser.parse_args(argv)
 
-  if not args.repository or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository):
+  if not args.repository or ".." in args.repository or "\n" in args.repository or not _REPO_RE.fullmatch(args.repository):
     parser.error(f"invalid --repository: {args.repository!r}")
   if not args.pull_number or args.pull_number <= 0:
     parser.error(f"invalid --pull-number: {args.pull_number!r}")
