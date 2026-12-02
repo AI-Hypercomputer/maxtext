@@ -18,6 +18,9 @@ from typing import Any, Protocol
 
 from flax.core.spmd import logical_axis_rules
 import jax
+import jax.numpy as jnp
+from maxtext.multimodal import processor_qwen3_omni
+import numpy as np
 from tpu_inference.models.jax.utils.multi_modal_utils import convert_torch_tensor_to_jax, normalize_mm_grid_thw
 
 
@@ -39,10 +42,25 @@ class MultimodalHandler(Protocol):
       mesh: jax.sharding.Mesh,
       **processor_outputs: Any,
   ) -> list[jax.Array]:
-    """Runs the MaxText modality encoder on processor output tensors."""
+    """Runs the MaxText modality encoder on processor output tensors.
+
+    Each item has shape (num_tokens, emb_dim * (1 + num_deepstack_layers)). The first emb_dim columns are
+    the token embeddings. Each following block of emb_dim columns holds the deepstack features of one layer.
+    """
+
+  def num_deepstack_layers(self, maxtext_config: Any) -> int:
+    """Returns how many decoder layers receive deepstack visual features."""
 
   def placeholder_token_ids(self, hf_config: Any) -> list[int]:
     """Returns token IDs whose embeddings are replaced by modality values."""
+
+  def mrope_input_positions(
+      self,
+      maxtext_config: Any,
+      input_tokens: list[int],
+      mm_features: list[Any],
+  ) -> tuple[np.ndarray, int]:
+    """Returns the MRoPE positions of a prompt, shape (3, seq_len), and its position delta."""
 
 
 class Qwen3VLMultimodalHandler:
@@ -94,11 +112,17 @@ class Qwen3VLMultimodalHandler:
       )
 
       with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
-        image_embeddings, _ = model.vision_encoder(input_images=input_images, deterministic=True)
-      embeddings.append(image_embeddings.squeeze(0))
+        image_embeddings, deepstack_features = model.vision_encoder(input_images=input_images, deterministic=True)
+      # vLLM carries one array per image from here to the decoder, so the deepstack features of each layer ride
+      # in extra columns next to the token embeddings.
+      embeddings.append(jnp.concatenate([image_embeddings, *(deepstack_features or ())], axis=-1).squeeze(0))
       current_idx += image_size
 
     return embeddings
+
+  def num_deepstack_layers(self, maxtext_config: Any) -> int:
+    """Returns the number of Qwen3-VL deepstack layers."""
+    return len(maxtext_config.deepstack_visual_indexes_for_vit)
 
   def placeholder_token_ids(self, hf_config: Any) -> list[int]:
     """Returns Qwen3-VL image and video placeholder token IDs."""
@@ -107,6 +131,64 @@ class Qwen3VLMultimodalHandler:
         for name in ("image_token_id", "video_token_id")
         if (token_id := getattr(hf_config, name, None)) is not None
     ]
+
+  def mrope_input_positions(
+      self,
+      maxtext_config: Any,
+      input_tokens: list[int],
+      mm_features: list[Any],
+  ) -> tuple[np.ndarray, int]:
+    """Returns Qwen3-VL MRoPE positions, shape (3, seq_len), and the position delta of the prompt."""
+    image_grid_thw: list[tuple[int, int, int]] = []
+    for mm_feature in sorted(mm_features, key=lambda f: f.mm_position.offset):
+      if mm_feature.data is None:
+        raise ValueError("Multimodal feature is missing data (image_grid_thw) required for Qwen3-VL MRoPE positions.")
+      mm_input = mm_feature.data.get_data()
+      if mm_input.get("video_grid_thw") is not None:
+        raise ValueError("The Qwen3-VL vLLM handler does not support video inputs.")
+      grid = normalize_mm_grid_thw(mm_input.get("image_grid_thw"))
+      if not grid:
+        raise ValueError("Multimodal feature is missing data (image_grid_thw) required for Qwen3-VL MRoPE positions.")
+      image_grid_thw.extend(grid)
+
+    # The same function builds the positions for MaxText training and decode, so vLLM sees identical positions.
+    position_ids, position_deltas = processor_qwen3_omni.get_rope_index(
+        input_ids=np.asarray(input_tokens, dtype=np.int64)[np.newaxis, :],
+        image_grid_thw=np.asarray(image_grid_thw, dtype=np.int64).reshape(-1, 3) if image_grid_thw else None,
+        spatial_merge_size=maxtext_config.spatial_merge_size_for_vit,
+        position_id_per_seconds=maxtext_config.position_id_per_seconds,
+        config=maxtext_config,
+    )
+    # get_rope_index returns (batch, seq_len, 3) and vLLM expects (3, seq_len).
+    return position_ids[0].T.astype(np.int32), int(position_deltas[0, 0])
+
+
+def pad_embeddings_for_deepstack(inputs_embeds: jax.Array, num_deepstack_layers: int) -> jax.Array:
+  """Appends zero deepstack columns to token embeddings so they match the modality embedding width."""
+  pad_width = ((0, 0),) * (inputs_embeds.ndim - 1) + ((0, num_deepstack_layers * inputs_embeds.shape[-1]),)
+  return jnp.pad(inputs_embeds, pad_width)
+
+
+def split_deepstack_embeddings(
+    inputs_embeds: jax.Array, num_deepstack_layers: int
+) -> tuple[jax.Array, list[jax.Array], jax.Array]:
+  """Splits merged embeddings into token embeddings, per-layer deepstack features and their token mask.
+
+  Note: The non-zero row mask assumes an aligned per-token layout (``[N, 1, E]``), not packed
+  ``num_visual_tokens < seq_len`` layouts.
+
+  Args:
+    inputs_embeds: Merged embeddings, shape (num_tokens, emb_dim * (1 + num_deepstack_layers)).
+    num_deepstack_layers: Number of deepstack feature blocks after the token embeddings.
+
+  Returns:
+    The token embeddings, shape (num_tokens, emb_dim), one (num_tokens, emb_dim) array of deepstack features
+    per layer, and a boolean (num_tokens,) mask of the tokens that have deepstack features.
+  """
+  token_embeds, *deepstack_features = jnp.split(inputs_embeds, 1 + num_deepstack_layers, axis=-1)
+  # Text tokens were padded with zeros, so a token has deepstack features exactly when some column is non-zero.
+  has_deepstack = jnp.any(jnp.concatenate(deepstack_features, axis=-1) != 0, axis=-1)
+  return token_embeds, deepstack_features, has_deepstack
 
 
 _MULTIMODAL_HANDLERS: tuple[tuple[str, MultimodalHandler], ...] = (("qwen3-vl", Qwen3VLMultimodalHandler()),)
