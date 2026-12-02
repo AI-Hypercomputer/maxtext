@@ -43,6 +43,8 @@ import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
+import qwix
+from qwix import pallas as qpl
 
 from maxtext.m3.core import kernels
 from maxtext.m3.core.sharding import MeshAxes, Sharding, TensorType, sharding_from_config
@@ -51,6 +53,43 @@ ExecutorKind = Literal["dense", "ragged_dot", "gmm_v2", "tokamax"]
 SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
 
 _COMBINE_DTYPE = jnp.float32
+_TOKAMAX_M_ALIGN = 256
+_DRHS_RAGGED_DOT_DIM_NUMS = jax.lax.RaggedDotDimensionNumbers(
+    dot_dimension_numbers=(((0,), (0,)), ((), ())),
+    lhs_ragged_dimensions=(0,),
+    rhs_group_dimensions=(),
+)
+
+
+def _align_up(value: int, multiple: int) -> int:
+  """Rounds `value` up to a positive multiple of `multiple`."""
+  return max(multiple, ((int(value) + multiple - 1) // multiple) * multiple)
+
+
+def on_tensor_core(fn: Callable[..., Any], enabled: bool = True) -> Callable[..., Any]:
+  """Pins `fn` to TensorCore (`compute_type='device'`) so XLA does not auto-offload tiny ops to SparseCore."""
+  if not enabled:
+    return fn
+  from jax.experimental.compute_on import compute_on  # pylint: disable=import-outside-toplevel
+
+  return compute_on(
+      fn,
+      compute_type="device",
+      out_memory_spaces=jax.memory.Space.Device,
+  )
+
+
+def on_any_sparse_core(fn: Callable[..., Any], enabled: bool = True) -> Callable[..., Any]:
+  """Offloads `fn` to TPU SparseCore (`compute_type='tpu_sparsecore'`)."""
+  if not enabled:
+    return fn
+  from jax.experimental.compute_on import compute_on  # pylint: disable=import-outside-toplevel
+
+  return compute_on(
+      fn,
+      compute_type="tpu_sparsecore",
+      out_memory_spaces=jax.memory.Space.Device,
+  )
 
 
 @jax.custom_vjp
@@ -178,6 +217,474 @@ def _chunk_indices_from_ends(chunk_ends: jax.Array, out_len: int) -> jax.Array:
   return jnp.cumsum(delta[:-1])
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+def _ste_quantize_tokens(
+    x_f32: jax.Array,
+    qtype: Any,
+    channelwise_axes: tuple[int, ...],
+    calibration_method: str,
+) -> qpl.QArray:
+  """Quantizes `float32` token activations to `qpl.QArray` with exact STE backward (`g_qa.qvalue / scale`)."""
+  return qpl.quantize(
+      x_f32,
+      qtype=qtype,
+      channelwise_axes=channelwise_axes,
+      calibration_method=calibration_method,
+  )
+
+
+def _ste_quantize_tokens_fwd(
+    x_f32: jax.Array,
+    qtype: Any,
+    channelwise_axes: tuple[int, ...],
+    calibration_method: str,
+) -> tuple[qpl.QArray, jax.Array]:
+  """Forward rule for `_ste_quantize_tokens`."""
+  qa = _ste_quantize_tokens(x_f32, qtype, channelwise_axes, calibration_method)
+  return qa, checkpoint_name(qa.scale, "moe_routing")
+
+
+def _ste_quantize_tokens_bwd(
+    qtype: Any,
+    channelwise_axes: tuple[int, ...],
+    calibration_method: str,
+    scale: jax.Array,
+    g_qa: qpl.QArray,
+) -> tuple[jax.Array]:
+  """STE backward rule dividing quantized cotangents by `scale`."""
+  del qtype, channelwise_axes, calibration_method
+  scale_f32 = scale.astype(jnp.float32)
+  safe_scale = jnp.where(scale_f32 != 0.0, scale_f32, 1.0)
+  g_x = jnp.where(scale_f32 != 0.0, g_qa.qvalue.astype(jnp.float32) / safe_scale, 0.0)
+  return (g_x,)
+
+
+_ste_quantize_tokens.defvjp(_ste_quantize_tokens_fwd, _ste_quantize_tokens_bwd)
+
+
+def _window_token_scale(
+    scale_1d: jax.Array,
+    token_ids_sorted: jax.Array,
+    count: jax.Array,
+    cap: int,
+    start: jax.Array | None = None,
+) -> jax.Array:
+  """Gathers per-token scales into a truncated `[cap]` ragged buffer (`0` past `count`)."""
+  if start is not None:
+    token_ids_sorted = jax.lax.dynamic_slice_in_dim(jnp.pad(token_ids_sorted, (0, cap)), start, cap, axis=0)
+  valid = jnp.arange(cap, dtype=jnp.int32) < count
+  safe_ids = jnp.where(valid, jnp.clip(token_ids_sorted, 0, scale_1d.shape[0] - 1), 0)
+  return jnp.where(valid, scale_1d[safe_ids], jnp.zeros((), scale_1d.dtype))
+
+
+@jax.custom_vjp
+def _ste_quantize_routed_weight(w_local: jax.Array) -> qpl.QArray:
+  """Quantizes local `[e_loc, K, N]` weights to `float8_e4m3fn` via per-`(expert, out_channel)` STE."""
+  qa = qpl.quantize(
+      w_local.astype(jnp.float32),
+      qtype=jnp.float8_e4m3fn,
+      channelwise_axes=(0, 2),
+      calibration_method="absmax",
+  )
+  return qpl.QArray(qvalue=qa.qvalue, scale=jax.lax.stop_gradient(qa.scale))
+
+
+def _ste_quantize_routed_weight_fwd(w_local: jax.Array) -> tuple[qpl.QArray, jax.Array]:
+  """Forward rule for `_ste_quantize_routed_weight`."""
+  return _ste_quantize_routed_weight(w_local), jnp.zeros((), dtype=w_local.dtype)
+
+
+def _ste_quantize_routed_weight_bwd(dtype_proto: jax.Array, g_qa: qpl.QArray) -> tuple[jax.Array]:
+  """Backward rule passing through unscaled `drhs` from `megablox.ops._gmm_bwd`."""
+  return (g_qa.qvalue.astype(dtype_proto.dtype),)
+
+
+_ste_quantize_routed_weight.defvjp(_ste_quantize_routed_weight_fwd, _ste_quantize_routed_weight_bwd)
+
+
+def _ep_all_gather_aligned128(arr: jax.Array, ep_axis: str, *, is_tpu: bool = False) -> jax.Array:
+  """All-gathers `arr` along axis 0 over `ep_axis` on TensorCore ICI in 128-lane minor tiles."""
+
+  def _impl(x_in: jax.Array) -> jax.Array:
+    flat = jnp.reshape(x_in, (-1,))
+    n = flat.shape[0]
+    n_pad = _align_up(n, 128)
+    flat_pad = jnp.pad(flat, (0, n_pad - n)) if n_pad > n else flat
+    ag_3d = jax.lax.all_gather(jnp.reshape(flat_pad, (n_pad // 128, 128)), ep_axis, axis=0, tiled=False)
+    ep_count = ag_3d.shape[0]
+    ag_2d = jnp.reshape(ag_3d, (ep_count, n_pad))
+    if n_pad > n:
+      ag_2d = ag_2d[:, :n]
+    return jnp.reshape(ag_2d, (ep_count * x_in.shape[0], *x_in.shape[1:]))
+
+  return on_tensor_core(_impl, is_tpu)(arr)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
+def _ep_all_gather_weights_aligned128(
+    arr: jax.Array,
+    ep_axis: str,
+    is_tpu: bool = False,
+) -> jax.Array:
+  """All-gathers routing weights on TensorCore in forward; `psum_scatter`s cotangents in 128-lane tiles in backward."""
+  return _ep_all_gather_aligned128(arr, ep_axis, is_tpu=is_tpu)
+
+
+def _ep_all_gather_weights_aligned128_fwd(
+    arr: jax.Array,
+    ep_axis: str,
+    is_tpu: bool = False,
+) -> tuple[jax.Array, tuple[tuple[int, ...], jax.Array]]:
+  """Forward rule for `_ep_all_gather_weights_aligned128`."""
+  return _ep_all_gather_weights_aligned128(arr, ep_axis, is_tpu), (arr.shape, jnp.zeros((), dtype=arr.dtype))
+
+
+def _ep_all_gather_weights_aligned128_bwd(
+    ep_axis: str,
+    is_tpu: bool,
+    res: tuple[tuple[int, ...], jax.Array],
+    g_ag: jax.Array,
+) -> tuple[jax.Array]:
+  """Backward rule `psum_scatter`ing weight cotangents in 128-lane tiles."""
+  del is_tpu
+  orig_shape, dtype_proto = res
+  orig_dtype = dtype_proto.dtype
+  n_loc = math.prod(orig_shape)
+  if n_loc == 0:
+    return (jnp.zeros(orig_shape, dtype=orig_dtype),)
+  ep_count = g_ag.size // n_loc
+  n_pad = _align_up(n_loc, 1024)
+  rs_dtype = g_ag.dtype if g_ag.dtype in (jnp.bfloat16, jnp.float32) else jnp.float32
+  g_2d = jnp.reshape(g_ag.astype(rs_dtype), (ep_count, n_loc))
+  g_pad = jnp.pad(g_2d, ((0, 0), (0, n_pad - n_loc))) if n_pad > n_loc else g_2d
+  g_aligned = jnp.reshape(g_pad, (ep_count * (n_pad // 128), 128))
+  g_loc_2d = jax.lax.psum_scatter(g_aligned, ep_axis, scatter_dimension=0, tiled=True)
+  g_loc_flat = jnp.reshape(g_loc_2d, (n_pad,))[:n_loc]
+  return (jnp.reshape(g_loc_flat, orig_shape).astype(orig_dtype),)
+
+
+_ep_all_gather_weights_aligned128.defvjp(
+    _ep_all_gather_weights_aligned128_fwd,
+    _ep_all_gather_weights_aligned128_bwd,
+)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+def _ep_gather_tokens(
+    x_loc: jax.Array,
+    ep_axis: str,
+    bwd_dtype: Any,
+    bwd_on_tc: bool = False,
+    after: Any = None,
+) -> jax.Array:
+  """All-gathers token payload (FP8 or BF16) over `ep_axis` in forward; `psum_scatter`s in `bwd_dtype` in backward."""
+  del bwd_dtype, bwd_on_tc
+  if after is not None:
+    x_loc, _ = jax.lax.optimization_barrier((x_loc, jax.lax.stop_gradient(after)))
+  return jax.lax.all_gather(x_loc, ep_axis, axis=0, tiled=True)
+
+
+def _ep_gather_tokens_fwd(
+    x_loc: jax.Array,
+    ep_axis: str,
+    bwd_dtype: Any,
+    bwd_on_tc: bool = False,
+    after: Any = None,
+) -> tuple[jax.Array, None]:
+  """Forward rule for `_ep_gather_tokens`."""
+  return _ep_gather_tokens(x_loc, ep_axis, bwd_dtype, bwd_on_tc, after), None
+
+
+def _ep_gather_tokens_bwd(
+    ep_axis: str,
+    bwd_dtype: Any,
+    bwd_on_tc: bool,
+    _: None,
+    g_ag: jax.Array,
+) -> tuple[jax.Array, None]:
+  """Backward rule `psum_scatter`ing gathered token cotangents."""
+  g_cast = g_ag.astype(bwd_dtype)
+
+  def _rs_fn(arr: jax.Array) -> jax.Array:
+    return jax.lax.psum_scatter(arr, ep_axis, scatter_dimension=0, tiled=True)
+
+  if bwd_on_tc:
+    return on_tensor_core(_rs_fn, True)(g_cast), None
+  return _rs_fn(g_cast), None
+
+
+_ep_gather_tokens.defvjp(_ep_gather_tokens_fwd, _ep_gather_tokens_bwd)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
+def _ep_combine_tokens(
+    y_ag: jax.Array,
+    ep_axis: str,
+    use_fp8_bwd: bool,
+    is_tpu: bool = False,
+    fwd_on_tc: bool = False,
+) -> jax.Array:
+  """Reduce-scatters EP partial token sums in forward; rowwise-`e5m2` (or BF16) `all_gather`s cotangents in backward."""
+  del use_fp8_bwd
+
+  def _rs_fn(arr: jax.Array) -> jax.Array:
+    return jax.lax.psum_scatter(arr, ep_axis, scatter_dimension=0, tiled=True)
+
+  if fwd_on_tc and is_tpu:
+    return on_tensor_core(_rs_fn, True)(y_ag)
+  return _rs_fn(y_ag)
+
+
+def _ep_combine_tokens_fwd(
+    y_ag: jax.Array,
+    ep_axis: str,
+    use_fp8_bwd: bool,
+    is_tpu: bool = False,
+    fwd_on_tc: bool = False,
+) -> tuple[jax.Array, None]:
+  """Forward rule for `_ep_combine_tokens`."""
+  return _ep_combine_tokens(y_ag, ep_axis, use_fp8_bwd, is_tpu, fwd_on_tc), None
+
+
+def _ep_combine_tokens_bwd(
+    ep_axis: str,
+    use_fp8_bwd: bool,
+    is_tpu: bool,
+    fwd_on_tc: bool,
+    _: None,
+    g_loc: jax.Array,
+) -> tuple[jax.Array]:
+  """Backward rule all-gathering combined token cotangents in FP8 `e5m2` or BF16."""
+  del fwd_on_tc
+  if not use_fp8_bwd:
+    return (jax.lax.all_gather(g_loc, ep_axis, axis=0, tiled=True),)
+  g_qa = qpl.quantize(
+      g_loc.astype(jnp.float32),
+      qtype=jnp.float8_e5m2,
+      channelwise_axes=(0,),
+      calibration_method="absmax",
+  )
+  qval_ag = jax.lax.all_gather(g_qa.qvalue, ep_axis, axis=0, tiled=True)
+  scale_ag_1d = _ep_all_gather_aligned128(jnp.reshape(g_qa.scale, (-1,)), ep_axis, is_tpu=is_tpu)
+  scale_ag = jnp.reshape(scale_ag_1d, (qval_ag.shape[0],) + (1,) * (qval_ag.ndim - 1))
+  return ((qval_ag.astype(jnp.float32) * scale_ag).astype(g_loc.dtype),)
+
+
+_ep_combine_tokens.defvjp(_ep_combine_tokens_fwd, _ep_combine_tokens_bwd)
+
+
+def _cpu_qarray_gmm(
+    lhs: jax.Array | qpl.QArray,
+    rhs: jax.Array | qpl.QArray,
+    group_sizes: jax.Array,
+    preferred_element_type: Any,
+    *,
+    moe_fp8: bool,
+    out_is_3d: bool,
+) -> jax.Array:
+  """CPU reference mirroring `megablox.ops.gmm` (`use_gmm_v2=True`) QArray scale & `e5m2` backward semantics."""
+  lhs_is_qa = isinstance(lhs, qpl.QArray)
+  rhs_is_qa = isinstance(rhs, qpl.QArray)
+
+  @jax.custom_vjp
+  def _impl(l_in: Any, r_in: Any, gs: jax.Array) -> jax.Array:
+    lv = l_in.qvalue if lhs_is_qa else l_in
+    rv = r_in.qvalue if rhs_is_qa else r_in
+    m = lv.shape[0]
+    k = rv.shape[1]
+    n = rv.shape[2]
+    l_mat = jnp.reshape(lv, (m, k)).astype(jnp.float32)
+    l_scale_dyn = None
+    if not lhs_is_qa and moe_fp8:
+      lq_fwd = qpl.quantize(l_mat, qtype=jnp.float8_e4m3fn, channelwise_axes=(0,), calibration_method="absmax")
+      l_mat = lq_fwd.qvalue.astype(jnp.float32)
+      l_scale_dyn = lq_fwd.scale.astype(jnp.float32)
+    out = jax.lax.ragged_dot(l_mat, rv.astype(jnp.float32), gs.astype(jnp.int32))
+    if rhs_is_qa:
+      rs_row = jnp.repeat(jnp.squeeze(r_in.scale, axis=1).astype(jnp.float32), gs, axis=0, total_repeat_length=m)
+      out = out * rs_row
+    elif moe_fp8:
+      rq = qpl.quantize(
+          rv.astype(jnp.float32), qtype=jnp.float8_e4m3fn, channelwise_axes=(0, 2), calibration_method="absmax"
+      )
+      out = jax.lax.ragged_dot(l_mat, rq.qvalue.astype(jnp.float32), gs.astype(jnp.int32))
+      out = out * jnp.repeat(jnp.squeeze(rq.scale, axis=1).astype(jnp.float32), gs, axis=0, total_repeat_length=m)
+    if lhs_is_qa:
+      out = out * jnp.reshape(l_in.scale.astype(jnp.float32), (m, 1))
+    elif l_scale_dyn is not None:
+      out = out * l_scale_dyn
+    out_cast = out.astype(preferred_element_type)
+    if out_is_3d:
+      return jnp.reshape(out_cast, (m, n // 128, 128))
+    return out_cast
+
+  def _fwd(l_in: Any, r_in: Any, gs: jax.Array):
+    return _impl(l_in, r_in, gs), (l_in, r_in, gs)
+
+  def _bwd(res: Any, grad: jax.Array):
+    l_in, r_in, gs = res
+    lv = l_in.qvalue if lhs_is_qa else l_in
+    rv = r_in.qvalue if rhs_is_qa else r_in
+    m = lv.shape[0]
+    k = rv.shape[1]
+    n = rv.shape[2]
+    g2d = jnp.reshape(grad, (m, n)).astype(jnp.float32)
+    dlhs_dout = g2d
+    drhs_dout = g2d
+    if rhs_is_qa:
+      rs_row = jnp.repeat(jnp.squeeze(r_in.scale, axis=1).astype(jnp.float32), gs, axis=0, total_repeat_length=m)
+      dlhs_dout = dlhs_dout * rs_row
+    if lhs_is_qa:
+      drhs_dout = drhs_dout * jnp.reshape(l_in.scale.astype(jnp.float32), (m, 1))
+    elif moe_fp8:
+      lq = qpl.quantize(
+          jnp.reshape(lv, (m, k)).astype(jnp.float32),
+          qtype=jnp.float8_e4m3fn,
+          channelwise_axes=(0,),
+          calibration_method="absmax",
+      )
+      lv = jnp.reshape(lq.qvalue, lv.shape)
+      drhs_dout = drhs_dout * lq.scale
+    if moe_fp8:
+      dlq = qpl.quantize(dlhs_dout, qtype=jnp.float8_e5m2, channelwise_axes=(0,), calibration_method="absmax")
+      drq = qpl.quantize(drhs_dout, qtype=jnp.float8_e5m2, channelwise_axes=(1,), calibration_method="absmax")
+      dlhs_dout = dlq.qvalue.astype(jnp.float32) * dlq.scale
+      drhs_dout = drq.qvalue.astype(jnp.float32) * drq.scale
+    dlhs_2d = jax.lax.ragged_dot(dlhs_dout, jnp.swapaxes(rv.astype(jnp.float32), 1, 2), gs.astype(jnp.int32))
+    dlhs = jnp.reshape(dlhs_2d.astype(preferred_element_type), lv.shape)
+    drhs = jax.lax.ragged_dot_general(
+        jnp.reshape(lv, (m, k)).astype(jnp.float32),
+        drhs_dout,
+        gs.astype(jnp.int32),
+        _DRHS_RAGGED_DOT_DIM_NUMS,
+    ).astype(preferred_element_type)
+    if lhs_is_qa:
+      dlhs = dlhs * jnp.reshape(l_in.scale, (m, *([1] * (dlhs.ndim - 1)))).astype(dlhs.dtype)
+      dlhs_out: Any = qpl.QArray(
+          qvalue=dlhs,
+          scale=jnp.zeros_like(l_in.scale),
+          zero_point=jnp.zeros_like(l_in.zero_point) if l_in.zero_point is not None else None,
+          qtype=l_in.qtype,
+      )
+    else:
+      dlhs_out = dlhs
+    if rhs_is_qa:
+      drhs_out: Any = qpl.QArray(
+          qvalue=drhs,
+          scale=jnp.zeros_like(r_in.scale),
+          zero_point=jnp.zeros_like(r_in.zero_point) if r_in.zero_point is not None else None,
+          qtype=r_in.qtype,
+      )
+    else:
+      drhs_out = drhs
+    return dlhs_out, drhs_out, None
+
+  _impl.defvjp(_fwd, _bwd)
+  return _impl(lhs, rhs, group_sizes)
+
+
+def _gmm_fp8_or_ref(
+    lhs: jax.Array | qpl.QArray,
+    rhs: jax.Array | qpl.QArray,
+    group_sizes: jax.Array,
+    preferred_element_type: Any,
+    *,
+    moe_fp8: bool,
+    is_tpu: bool,
+    out_is_3d: bool = False,
+) -> jax.Array:
+  """Dispatches pre-quantized `QArray` (or BF16) grouped matmul to `megablox.ops.gmm` (`gmm_v2`) on TPU or CPU ref."""
+  if not is_tpu:
+    return _cpu_qarray_gmm(lhs, rhs, group_sizes, preferred_element_type, moe_fp8=moe_fp8, out_is_3d=out_is_3d)
+  from maxtext.kernels.megablox import ops as megablox_ops  # pylint: disable=import-outside-toplevel
+
+  orig_m = (lhs.qvalue if isinstance(lhs, qpl.QArray) else lhs).shape[0]
+  padded_m = _align_up(orig_m, _TOKAMAX_M_ALIGN)
+  pad_rows = padded_m - orig_m
+  if pad_rows > 0:
+    if isinstance(lhs, qpl.QArray):
+      pq = jnp.pad(lhs.qvalue, ((0, pad_rows), *([(0, 0)] * (lhs.qvalue.ndim - 1))))
+      ps = jnp.pad(lhs.scale, ((0, pad_rows), *([(0, 0)] * (lhs.scale.ndim - 1)))) if lhs.scale.size > 1 else lhs.scale
+      lhs_in: jax.Array | qpl.QArray = dataclasses.replace(lhs, qvalue=pq, scale=ps)
+    else:
+      lhs_in = jnp.pad(lhs, ((0, pad_rows), *([(0, 0)] * (lhs.ndim - 1))))
+  else:
+    lhs_in = lhs
+
+  quant_rule = (
+      qwix.QtRule(
+          module_path=".*",
+          weight_qtype=jnp.float8_e4m3fn,
+          act_qtype=jnp.float8_e4m3fn,
+          bwd_qtype=jnp.float8_e5m2,
+          weight_calibration_method="absmax",
+          act_calibration_method="absmax",
+          bwd_calibration_method="absmax",
+          disable_channelwise_axes=False,
+          op_names=("gmm",),
+      )
+      if moe_fp8
+      else None
+  )
+  out = megablox_ops.gmm(
+      lhs_in,
+      rhs,
+      group_sizes.astype(jnp.int32),
+      preferred_element_type=preferred_element_type,
+      use_qwix_quantization=moe_fp8,
+      qwix_rule=quant_rule,
+      use_tokamax_backend=True,
+      use_gmm_v2=True,
+      use_gmm_v2_heuristic_tiling=True,
+      use_dlhs_transpose_rhs=True,
+      out_is_3d=out_is_3d,
+  )
+  return out[:orig_m] if pad_rows > 0 else out
+
+
+@jax.custom_vjp
+def _window_gather_rows(
+    x_ag: jax.Array,
+    token_ids_win: jax.Array,
+    valid_mask: jax.Array,
+) -> jax.Array:
+  """Gathers `x_ag[token_ids_win]` on valid window rows, propagating full-precision cotangents for FP8 primals."""
+  safe_tok = jnp.where(valid_mask, token_ids_win, 0)
+  bcast = valid_mask.reshape(valid_mask.shape[0], *([1] * (x_ag.ndim - 1)))
+  return jnp.where(bcast, x_ag[safe_tok], jnp.zeros((), x_ag.dtype))
+
+
+def _window_gather_rows_fwd(
+    x_ag: jax.Array,
+    token_ids_win: jax.Array,
+    valid_mask: jax.Array,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, int]]:
+  return _window_gather_rows(x_ag, token_ids_win, valid_mask), (token_ids_win, valid_mask, x_ag.shape[0])
+
+
+def _window_gather_rows_bwd(
+    res: tuple[jax.Array, jax.Array, int],
+    g_sorted: jax.Array,
+) -> tuple[jax.Array, None, None]:
+  token_ids_win, valid_mask, n_tok = res
+  safe_tok = jnp.where(valid_mask, token_ids_win, 0)
+  bcast = valid_mask.reshape(valid_mask.shape[0], *([1] * (g_sorted.ndim - 1)))
+  g_valid = jnp.where(bcast, g_sorted, jnp.zeros((), g_sorted.dtype))
+  dx_ag = jnp.zeros((n_tok, *g_sorted.shape[1:]), dtype=g_sorted.dtype).at[safe_tok].add(g_valid)
+  return dx_ag, None, None
+
+
+_window_gather_rows.defvjp(_window_gather_rows_fwd, _window_gather_rows_bwd)
+
+
+def _clamp_group_sizes_to_cap(gs: jax.Array, cap: int) -> jax.Array:
+  """Clamps cumulative per-expert counts to buffer capacity `cap`."""
+  cumsum = jnp.cumsum(gs.astype(jnp.int32))
+  clamped_end = jnp.minimum(cumsum, cap)
+  clamped_start = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), clamped_end[:-1]])
+  return (clamped_end - clamped_start).astype(jnp.int32)
+
+
 def _tag_disp_ep(arr: jax.Array, disp_ep_tags: tuple[str, ...]) -> jax.Array:
   """Applies each configured post-dispatch checkpoint tag in `disp_ep_tags`."""
   for tag in disp_ep_tags:
@@ -215,6 +722,12 @@ class MoEExecutor:
   length: MeshAxes = None
   disp_ep_tags: tuple[str, ...] = ("moe_disp_ep",)
   bwd_wgrad_overlap: bool = False
+  ep_allgather_tc: bool = False
+  moe_fp8: bool = False
+  ep_combine_mode: str = "auto"
+  row_scale_placement: str = "tc"
+  tc_3d_gmm: bool = False
+  tc_ragged_flatten_block_size: int = 0
 
   def __call__(
       self,
@@ -316,7 +829,6 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "moe_topk_before_ep_all_gather",
     "moe_tc_ragged_sort",
     "moe_tc_ragged_weights_on_activation",
-    "moe_tc_ragged_3d_gmm",
     "moe_tc_ragged_3d_dispatch",
     "moe_tc_window_routing",
     "moe_use_direct_token_gather",
@@ -386,7 +898,6 @@ _UNSUPPORTED_INT_MOE_FIELDS: dict[str, int] = {
     "moe_ep_all_gather_sparse_core_id": 1,
     "moe_tc_ragged_gather_block_size": 1024,
     "moe_tc_ragged_reduce_block_size": 896,
-    "moe_tc_ragged_flatten_block_size": 0,
     "moe_tc_combine_block_tokens": 256,
     "moe_tc_combine_expert_chunks": 1,
     "moe_tc_combine_col_chunks": 1,
@@ -576,10 +1087,17 @@ def _require_sharded_gmm_for_ep_or_tp(
 
 
 def _validate_executor_backend_config(config: Any, *, mesh: Any = None) -> ExecutorKind:
-  """Validates resolved MoE backend flags against `use_ragged_sort` and EP/TP."""
+  """Validates resolved MoE backend flags against `use_ragged_sort`, `moe_fp8`, `moe_ep_allgather_tc`, and EP/TP."""
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
   bwd_wgrad_overlap = bool(getattr(config, "moe_bwd_wgrad_overlap", False))
+  ep_allgather_tc = bool(getattr(config, "moe_ep_allgather_tc", False))
+  moe_fp8 = bool(getattr(config, "moe_fp8", False))
   kind = _resolve_executor_kind(config)
+  if (ep_allgather_tc or moe_fp8) and kind != "gmm_v2":
+    raise ValueError(
+        "moe_ep_allgather_tc / moe_fp8 requires sparse_matmul=True with use_tokamax_gmm=True and "
+        f"use_gmm_v2=True (kind='gmm_v2'); got kind={kind!r}."
+    )
   if use_ragged_sort and kind not in SHARDED_EXECUTOR_KINDS:
     raise ValueError("use_ragged_sort=True requires sparse_matmul=True with a sharded GMM backend (gmm_v2 or tokamax).")
   if bwd_wgrad_overlap and kind == "dense":
@@ -603,6 +1121,23 @@ def validate_moe_config(
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
   use_ring_of_experts = bool(getattr(config, "use_ring_of_experts", False))
   bwd_wgrad_overlap = bool(getattr(config, "moe_bwd_wgrad_overlap", False))
+  ep_allgather_tc = bool(getattr(config, "moe_ep_allgather_tc", False))
+  moe_fp8 = bool(getattr(config, "moe_fp8", False))
+  tc_3d_gmm = bool(getattr(config, "moe_tc_ragged_3d_gmm", False))
+  ep_combine_mode = str(getattr(config, "moe_ep_combine_mode", "auto") or "auto")
+  row_scale_placement = str(getattr(config, "moe_row_scale_placement", "tc") or "tc")
+  tc_flat_blk = int(getattr(config, "moe_tc_ragged_flatten_block_size", 0) or 0)
+
+  if ep_combine_mode not in ("auto", "tensorcore"):
+    raise ValueError(f"moe_ep_combine_mode must be 'auto' or 'tensorcore'; got {ep_combine_mode!r}.")
+  if row_scale_placement not in ("tc", "auto", "sc"):
+    raise ValueError(f"moe_row_scale_placement must be 'tc', 'auto', or 'sc'; got {row_scale_placement!r}.")
+  if tc_flat_blk < 0:
+    raise ValueError(f"moe_tc_ragged_flatten_block_size must be >= 0; got {tc_flat_blk}.")
+  if tc_3d_gmm and not ep_allgather_tc:
+    raise ValueError("moe_tc_ragged_3d_gmm=True requires moe_ep_allgather_tc=True in m3 MoE.")
+  if tc_flat_blk > 0 and not ep_allgather_tc:
+    raise ValueError("moe_tc_ragged_flatten_block_size > 0 requires moe_ep_allgather_tc=True in m3 MoE.")
 
   if capacity_factor == 0.0:
     raise ValueError("capacity_factor cannot be 0.0; set < 0 for dropless routing or > 0 for capacity dropping.")
@@ -616,7 +1151,16 @@ def validate_moe_config(
   if bool(getattr(config, "use_gmm_v2", False)) and not bool(getattr(config, "use_tokamax_gmm", False)):
     raise ValueError("use_gmm_v2=True requires use_tokamax_gmm=True.")
 
-  if not require_moe and num_experts <= 1 and not bwd_wgrad_overlap and not use_ragged_sort and not use_ring_of_experts:
+  if (
+      not require_moe
+      and num_experts <= 1
+      and not bwd_wgrad_overlap
+      and not use_ragged_sort
+      and not use_ring_of_experts
+      and not ep_allgather_tc
+      and not moe_fp8
+      and not tc_3d_gmm
+  ):
     return
 
   if use_ring_of_experts:
@@ -626,7 +1170,15 @@ def validate_moe_config(
   if not check_executor_backend:
     unwired = {
         field: getattr(config, field)
-        for field in ("use_tokamax_gmm", "use_gmm_v2", "use_ragged_sort", "moe_bwd_wgrad_overlap")
+        for field in (
+            "use_tokamax_gmm",
+            "use_gmm_v2",
+            "use_ragged_sort",
+            "moe_bwd_wgrad_overlap",
+            "moe_ep_allgather_tc",
+            "moe_fp8",
+            "moe_tc_ragged_3d_gmm",
+        )
         if bool(getattr(config, field, False))
     }
     if unwired:
@@ -649,6 +1201,12 @@ def moe_from_config(config: Any, sharding: Sharding | None = None) -> MoEExecuto
   ragged_buffer_factor = float(getattr(config, "ragged_buffer_factor", -1.0))
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
   bwd_wgrad_overlap = bool(getattr(config, "moe_bwd_wgrad_overlap", False))
+  ep_allgather_tc = bool(getattr(config, "moe_ep_allgather_tc", False))
+  moe_fp8 = bool(getattr(config, "moe_fp8", False))
+  ep_combine_mode = str(getattr(config, "moe_ep_combine_mode", "auto") or "auto")
+  row_scale_placement = str(getattr(config, "moe_row_scale_placement", "tc") or "tc")
+  tc_3d_gmm = bool(getattr(config, "moe_tc_ragged_3d_gmm", False))
+  tc_ragged_flatten_block_size = max(0, int(getattr(config, "moe_tc_ragged_flatten_block_size", 0) or 0))
 
   cap = capacity_factor if capacity_factor > 0.0 else -1.0
   rbf = ragged_buffer_factor if ragged_buffer_factor > 0.0 else -1.0
@@ -682,6 +1240,12 @@ def moe_from_config(config: Any, sharding: Sharding | None = None) -> MoEExecuto
       use_ragged_sort=use_ragged_sort,
       length=tokens_spec[1],
       bwd_wgrad_overlap=bwd_wgrad_overlap,
+      ep_allgather_tc=ep_allgather_tc,
+      moe_fp8=moe_fp8,
+      ep_combine_mode=ep_combine_mode,
+      row_scale_placement=row_scale_placement,
+      tc_3d_gmm=tc_3d_gmm,
+      tc_ragged_flatten_block_size=tc_ragged_flatten_block_size,
   )
 
 
@@ -1210,17 +1774,46 @@ def _sharded_grouped(
   length_shards = kernels.mesh_axis_size(mesh, cand_length_ax)
   length_ax = cand_length_ax if (length_shards > 1 and x.shape[1] > 1 and x.shape[1] % length_shards == 0) else None
   tokens_spec = P(batch_ax, length_ax, None)
-  matmul_fn = functools.partial(grouped_matmul, backend=executor.kind, is_tpu=is_tpu)
+  d_embed = x.shape[2]
   e_loc = num_experts // ep_size
   m_tp = mlp_dim // tp_size
+  if executor.moe_fp8:
+    if tp_size > 1:
+      raise NotImplementedError("moe_fp8 currently requires expert tensor parallelism == 1.")
+    use_fp8_tc_gmm = is_tpu and (d_embed % 128 == 0) and (m_tp % 128 == 0)
 
-  def _slice_local_projections(proj_local: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+    def _fp8_matmul_fn(lhs: Any, rhs: Any, gs: jax.Array, *, preferred_element_type: Any = None) -> jax.Array:
+      out = _gmm_fp8_or_ref(
+          lhs,
+          rhs,
+          gs,
+          x.dtype,
+          moe_fp8=True,
+          is_tpu=use_fp8_tc_gmm,
+          out_is_3d=False,
+      )
+      return out if preferred_element_type is None else out.astype(preferred_element_type)
+
+    matmul_fn: Callable[..., jax.Array] = _fp8_matmul_fn
+  else:
+    matmul_fn = functools.partial(grouped_matmul, backend=executor.kind, is_tpu=is_tpu)
+
+  def _slice_local_projections(proj_local: tuple[jax.Array, ...]) -> tuple[Any, ...]:
     if not fused:
-      return proj_local
-    w_gu, w_dn = proj_local
-    if is_4d_fused:
-      return (jnp.reshape(w_gu, (e_loc, w_gu.shape[1], 2 * m_tp)), w_dn)
-    return (w_gu, w_dn)
+      wi_0_loc, wi_1_loc, wo_loc = proj_local
+      if executor.ep_allgather_tc or executor.moe_fp8:
+        out_projs: tuple[Any, ...] = (jnp.concatenate([wi_0_loc, wi_1_loc], axis=-1), wo_loc)
+      else:
+        out_projs = proj_local
+    else:
+      w_gu, w_dn = proj_local
+      if is_4d_fused:
+        out_projs = (jnp.reshape(w_gu, (e_loc, w_gu.shape[1], 2 * m_tp)), w_dn)
+      else:
+        out_projs = (w_gu, w_dn)
+    if executor.moe_fp8:
+      return tuple(_ste_quantize_routed_weight(p) for p in out_projs)
+    return out_projs
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
     proj_tuple: tuple[jax.Array, ...] = tuple(proj_sh)
@@ -1241,16 +1834,21 @@ def _sharded_grouped(
     slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
     safe_idx = jnp.where(slot_valid, flat_idx, 0)
 
+    ep_on_tokens = ep_size > 1 and ep_axes[0] in (kernels.mesh_axis_names(batch_ax) + kernels.mesh_axis_names(length_ax))
     if executor.capacity_factor > 0.0:
-      expert_cap = max(1, int(math.ceil((num_slots / e_loc) * executor.capacity_factor)))
-      prior_exp = None
-      if ep_size > 1:
-        local_counts_pre = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(
-            jnp.int32
-        )
-        all_counts_pre = jax.lax.all_gather(local_counts_pre, ep_axes[0], axis=0, tiled=False)
-        ep_id_pre = jax.lax.axis_index(ep_axes[0])
-        prior_exp = (jnp.cumsum(all_counts_pre, axis=0) - all_counts_pre)[ep_id_pre]
+      if executor.ep_allgather_tc and ep_size > 1 and not ep_on_tokens:
+        expert_cap = max(1, int(math.ceil((num_slots / num_experts) * executor.capacity_factor)))
+        prior_exp = None
+      else:
+        expert_cap = max(1, int(math.ceil((num_slots / e_loc) * executor.capacity_factor)))
+        prior_exp = None
+        if ep_size > 1:
+          local_counts_pre = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(
+              jnp.int32
+          )
+          all_counts_pre = jax.lax.all_gather(local_counts_pre, ep_axes[0], axis=0, tiled=False)
+          ep_id_pre = jax.lax.axis_index(ep_axes[0])
+          prior_exp = (jnp.cumsum(all_counts_pre, axis=0) - all_counts_pre)[ep_id_pre]
       slot_valid = _truncate_slots_by_capacity(
           safe_idx,
           slot_valid,
@@ -1258,6 +1856,250 @@ def _sharded_grouped(
           expert_cap=expert_cap,
           prior_expert_counts=prior_exp,
       )
+
+    if executor.ep_allgather_tc:
+      if tp_size > 1:
+        raise NotImplementedError("moe_ep_allgather_tc / moe_fp8 currently requires expert tensor parallelism == 1.")
+      w_gu_use, w_dn_use = local_projs
+      use_tc_kernels = is_tpu and (d_dim % 128 == 0) and (m_tp % 128 == 0)
+      gather_ep = ep_size > 1 and ep_on_tokens
+      ep_axis_tc = ep_axes[0] if ep_size > 1 else ""
+      total_ag_tokens = (ep_size * num_tokens) if gather_ep else num_tokens
+      total_ag_slots = total_ag_tokens * top_k
+      cap = total_ag_slots
+      if executor.capacity_factor > 0.0:
+        expert_cap_tc = max(1, int(math.ceil((total_ag_slots / num_experts) * executor.capacity_factor)))
+        cap = min(cap, e_loc * expert_cap_tc)
+      if executor.ragged_buffer_factor > 0.0:
+        rbf_cap_tc = max(1, int(math.ceil((total_ag_slots / ep_size) * executor.ragged_buffer_factor)))
+        cap = min(cap, rbf_cap_tc)
+      if use_tc_kernels and cap < total_ag_slots:
+        cap = min(total_ag_slots, _align_up(cap, _TOKAMAX_M_ALIGN))
+
+      gmm_3d_align = 4096 if executor.moe_fp8 else 2048
+      use_3d_gmm = executor.tc_3d_gmm and use_tc_kernels and (d_dim % gmm_3d_align == 0)
+      x_tok = jnp.reshape(x_sh, (num_tokens, d_dim // 128, 128) if use_3d_gmm else (num_tokens, d_dim))
+
+      # Route invalid/dropped slots to bucket `num_experts` (past all shards' [start, end) windows) so they
+      # never consume `cap` of real experts or corrupt FP8 absmax scales with zeroed activations.
+      route_idx_loc = jnp.reshape(jnp.where(slot_valid, safe_idx, num_experts), (num_tokens, top_k))
+      route_w_loc = jnp.reshape(jnp.where(slot_valid, flat_w, jnp.zeros_like(flat_w)), (num_tokens, top_k))
+      tc_combine_bwd = is_tpu and executor.ep_combine_mode == "tensorcore"
+
+      if executor.moe_fp8:
+        qa_loc = _ste_quantize_tokens(x_tok.astype(jnp.float32), jnp.float8_e4m3fn, (0,), "absmax")
+        scale_loc_1d = jax.lax.stop_gradient(jnp.reshape(qa_loc.scale, (num_tokens,)))
+        if gather_ep:
+          packed_meta_1d = jnp.concatenate(
+              [jax.lax.bitcast_convert_type(scale_loc_1d, jnp.int32), jnp.ravel(route_idx_loc)],
+              axis=0,
+          )
+          packed_meta_ag = jax.lax.stop_gradient(
+              jnp.reshape(
+                  _ep_all_gather_aligned128(packed_meta_1d, ep_axis_tc, is_tpu=is_tpu),
+                  (ep_size, num_tokens + num_slots),
+              )
+          )
+          route_w_ag = _ep_all_gather_weights_aligned128(route_w_loc, ep_axis_tc, is_tpu)
+          qval_ag = _ep_gather_tokens(
+              qa_loc.qvalue,
+              ep_axis_tc,
+              x_sh.dtype,
+              tc_combine_bwd,
+              after=(jax.lax.bitcast_convert_type(packed_meta_ag, jnp.float32), route_w_ag),
+          )
+          scale_ag_1d: jax.Array | None = jax.lax.bitcast_convert_type(
+              jnp.reshape(packed_meta_ag[:, :num_tokens], (ep_size * num_tokens,)),
+              jnp.float32,
+          )
+          route_idx_ag = jnp.reshape(packed_meta_ag[:, num_tokens:], (ep_size * num_tokens, top_k))
+        else:
+          qval_ag = qa_loc.qvalue
+          scale_ag_1d = scale_loc_1d
+          route_idx_ag = route_idx_loc
+          route_w_ag = route_w_loc
+      else:
+        scale_ag_1d = None
+        if gather_ep:
+          route_idx_ag = jax.lax.stop_gradient(_ep_all_gather_aligned128(route_idx_loc, ep_axis_tc, is_tpu=is_tpu))
+          route_w_ag = _ep_all_gather_weights_aligned128(route_w_loc, ep_axis_tc, is_tpu)
+          qval_ag = _ep_gather_tokens(
+              x_tok,
+              ep_axis_tc,
+              x_sh.dtype,
+              tc_combine_bwd,
+              after=(jax.lax.bitcast_convert_type(route_idx_ag, jnp.float32), route_w_ag),
+          )
+        else:
+          qval_ag = x_tok
+          route_idx_ag = route_idx_loc
+          route_w_ag = route_w_loc
+
+      raw_flat_blk = 0 if use_3d_gmm else max(0, int(executor.tc_ragged_flatten_block_size))
+      eff_flat_blk = math.gcd(raw_flat_blk, math.gcd(total_ag_tokens, cap)) if raw_flat_blk > 0 else 0
+      if eff_flat_blk < 128 or (eff_flat_blk * d_dim * 2 * 4 > 56 * 1024 * 1024):
+        eff_flat_blk = 0
+      if raw_flat_blk > 0 and use_tc_kernels:
+        kernels.log_kernel_dispatch(
+            f"moe_tc_flat_blk_{raw_flat_blk}_{eff_flat_blk}_{total_ag_tokens}_{cap}",
+            f"m3.moe: ring_ragged_sort_tc flatten_block_size={eff_flat_blk} "
+            f"(requested={raw_flat_blk}, total_ag_tokens={total_ag_tokens}, cap={cap})",
+        )
+
+      shard_idx = jax.lax.axis_index(ep_axis_tc) if ep_size > 1 else jnp.int32(0)
+
+      def _tag_routing(t: jax.Array) -> jax.Array:
+        return checkpoint_name(t, "moe_routing")
+
+      if use_tc_kernels:
+        from maxtext.kernels.ragged import ragged_sort_tc  # pylint: disable=import-outside-toplevel
+
+        sorted_qval, global_gs, _, tc_routing = ragged_sort_tc.ring_ragged_sort_tc(
+            qval_ag,
+            route_idx_ag,
+            num_experts,
+            top_k,
+            ep_axis_tc,
+            ep_size,
+            cap,
+            gather_block_size=1024,
+            reduce_block_size=896,
+            mask_padding=True,
+            flatten_block_size=eff_flat_blk,
+            keep_3d=use_3d_gmm,
+            window_routing=True,
+            max_key=num_experts,
+            tag_routing_fn=_tag_routing,
+        )
+        raw_local_gs = jax.lax.dynamic_slice_in_dim(global_gs, shard_idx * e_loc, e_loc, axis=0)
+        local_gs = _tag_routing(_clamp_group_sizes_to_cap(raw_local_gs, cap))
+        pin_tc_scales = use_tc_kernels and executor.row_scale_placement == "tc"
+        pin_sc_scales = use_tc_kernels and executor.row_scale_placement == "sc"
+
+        def _wrap_row_scale(fn: Any) -> Any:
+          if pin_sc_scales:
+            return on_any_sparse_core(fn, True)
+          return on_tensor_core(fn, pin_tc_scales)
+
+        w_rows = _tag_routing(
+            _wrap_row_scale(lambda rw: ragged_sort_tc.tc_buffer_row_weights(tc_routing, jnp.ravel(rw), cap))(route_w_ag)
+        )
+        if scale_ag_1d is not None:
+          sorted_scale_1d = _wrap_row_scale(
+              lambda s_1d, tids, cnt: _window_token_scale(
+                  s_1d,
+                  tids,
+                  cnt,
+                  cap,
+                  start=None if tc_routing.windowed else tc_routing.start,
+              )
+          )(scale_ag_1d, tc_routing.token_ids_sorted, tc_routing.count)
+          scale_shape = (cap,) + (1,) * (sorted_qval.ndim - 1)
+          sorted_lhs: jax.Array | qpl.QArray = qpl.QArray(
+              qvalue=_tag_disp_ep(sorted_qval, executor.disp_ep_tags),
+              scale=_tag_routing(jax.lax.stop_gradient(jnp.reshape(sorted_scale_1d, scale_shape))),
+          )
+        else:
+          sorted_lhs = _tag_disp_ep(sorted_qval, executor.disp_ep_tags)
+        token_ids_win = jnp.zeros((1,), dtype=jnp.int32)
+        valid_win = jnp.zeros((1,), dtype=jnp.bool_)
+      else:
+        flat_idx_ag = jnp.ravel(route_idx_ag).astype(jnp.int32)
+        valid_ag = flat_idx_ag < num_experts
+        safe_ag = jnp.where(valid_ag, flat_idx_ag, 0)
+        order_ag = _tag_routing(jnp.argsort(flat_idx_ag, stable=True).astype(jnp.int32))
+        global_gs = _tag_routing(
+            jnp.bincount(safe_ag, weights=valid_ag.astype(jnp.int32), length=num_experts).astype(jnp.int32)
+        )
+        offsets_ag = jnp.cumulative_sum(global_gs, include_initial=True)
+        win_start = offsets_ag[shard_idx * e_loc].astype(jnp.int32)
+        win_end = offsets_ag[(shard_idx + 1) * e_loc].astype(jnp.int32)
+        win_count = jnp.minimum(win_end - win_start, cap).astype(jnp.int32)
+        slot_win = jax.lax.dynamic_slice_in_dim(jnp.pad(order_ag, (0, cap)), win_start, cap, axis=0)
+        token_ids_win = _tag_routing(jax.lax.stop_gradient(slot_win // top_k))
+        valid_win = jnp.arange(cap, dtype=jnp.int32) < win_count
+        raw_local_gs = jax.lax.dynamic_slice_in_dim(global_gs, shard_idx * e_loc, e_loc, axis=0)
+        local_gs = _tag_routing(_clamp_group_sizes_to_cap(raw_local_gs, cap))
+        sorted_qval = _window_gather_rows(qval_ag, token_ids_win, valid_win)
+        w_flat_ag = jnp.ravel(route_w_ag).astype(jnp.float32)
+        safe_slot_win = jnp.where(valid_win, slot_win, total_ag_slots + jnp.arange(cap, dtype=jnp.int32))
+        w_rows = _tag_routing(w_flat_ag.at[safe_slot_win].get(mode="fill", fill_value=0.0, unique_indices=True))
+        if scale_ag_1d is not None:
+          sorted_scale_1d = _window_token_scale(scale_ag_1d, token_ids_win, win_count, cap, start=None)
+          sorted_lhs = qpl.QArray(
+              qvalue=_tag_disp_ep(sorted_qval, executor.disp_ep_tags),
+              scale=_tag_routing(jax.lax.stop_gradient(jnp.reshape(sorted_scale_1d, (cap, 1)))),
+          )
+        else:
+          sorted_lhs = _tag_disp_ep(sorted_qval, executor.disp_ep_tags)
+        tc_routing = None
+
+      gate_up_out = checkpoint_name(
+          _gmm_fp8_or_ref(
+              sorted_lhs,
+              w_gu_use,
+              local_gs,
+              x_sh.dtype,
+              moe_fp8=executor.moe_fp8,
+              is_tpu=use_tc_kernels,
+              out_is_3d=False,
+          ),
+          "moe_gate_up",
+      )
+      gate_part, up_part = jnp.split(gate_up_out, 2, axis=-1)
+      act_hidden = _apply_gated_activation(
+          gate_part,
+          up_part,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+          out_dtype=x_sh.dtype,
+      )
+      act_prescaled = (act_hidden.astype(jnp.float32) * w_rows[:, None]).astype(x_sh.dtype)
+      expert_out_tc = _gmm_fp8_or_ref(
+          act_prescaled,
+          w_dn_use,
+          local_gs,
+          x_sh.dtype,
+          moe_fp8=executor.moe_fp8,
+          is_tpu=use_tc_kernels,
+          out_is_3d=use_3d_gmm,
+      )
+
+      if use_tc_kernels:
+        from maxtext.kernels.ragged import ragged_sort_tc  # pylint: disable=import-outside-toplevel
+
+        combined_ag = ragged_sort_tc.ring_ragged_unsort_tc(
+            expert_out_tc,
+            tc_routing,
+            top_k,
+            jnp.ravel(route_w_ag).astype(jnp.float32),
+            gather_block_size=1024,
+            mask_padding=True,
+            flatten_block_size=eff_flat_blk,
+            prescaled=True,
+            out_3d=use_3d_gmm,
+        ).astype(x_sh.dtype)
+      else:
+        safe_tok_out = jnp.where(valid_win, token_ids_win, 0)
+        valid_out = jnp.where(valid_win[:, None], expert_out_tc.astype(_COMBINE_DTYPE), 0.0)
+        combined_ag = (
+            jnp.zeros((total_ag_tokens, d_dim), dtype=_COMBINE_DTYPE).at[safe_tok_out].add(valid_out).astype(x_sh.dtype)
+        )
+
+      if gather_ep:
+        tc_combine = is_tpu and executor.ep_combine_mode == "tensorcore"
+        combined_loc = _ep_combine_tokens(combined_ag, ep_axis_tc, executor.moe_fp8, is_tpu, tc_combine)
+      elif ep_size > 1:
+        # Tokens are replicated across `ep_axis_tc` (e.g. decode S=1); sum disjoint shard expert outputs.
+        tc_combine = is_tpu and executor.ep_combine_mode == "tensorcore"
+
+        def _psum_fn(arr: jax.Array) -> jax.Array:
+          return jax.lax.psum(arr.astype(_COMBINE_DTYPE), ep_axis_tc).astype(x_sh.dtype)
+
+        combined_loc = on_tensor_core(_psum_fn, tc_combine)(combined_ag)
+      else:
+        combined_loc = combined_ag
+      return jnp.reshape(combined_loc, (b_loc, seq_len, d_dim))
 
     if ep_size == 1:
       if executor.ragged_buffer_factor > 0.0:
@@ -1302,7 +2144,7 @@ def _sharded_grouped(
           sorted_x,
           local_projs,
           group_sizes,
-          fused=fused,
+          fused=fused or executor.moe_fp8,
           matmul_fn=matmul_fn,
           activation=activation,
           swiglu_limit=swiglu_limit,
@@ -1358,6 +2200,8 @@ def _sharded_grouped(
     if executor.ragged_buffer_factor > 0.0:
       rbf_cap = max(1, int(math.ceil(num_slots * executor.ragged_buffer_factor)))
       recv_buf_len = min(recv_buf_len, rbf_cap)
+    if executor.moe_fp8 and is_tpu and recv_buf_len < ep_size * num_slots:
+      recv_buf_len = min(ep_size * num_slots, _align_up(recv_buf_len, _TOKAMAX_M_ALIGN))
 
     local_exp_counts = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32)
     all_exp_counts = jax.lax.all_gather(local_exp_counts, ep_axis, axis=0, tiled=False)
@@ -1429,7 +2273,7 @@ def _sharded_grouped(
         sorted_recv_x,
         local_projs,
         local_group_sizes,
-        fused=fused,
+        fused=fused or executor.moe_fp8,
         matmul_fn=matmul_fn,
         activation=activation,
         swiglu_limit=swiglu_limit,
