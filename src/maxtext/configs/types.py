@@ -3469,6 +3469,18 @@ class RematAndOffload(BaseModel):
       RematPolicy.FULL.value,
       description="The rematerialization policy, trading off speed and memory.",
   )
+  scan_remat_prevent_cse: bool = Field(
+      False,
+      description=(
+          "Pass prevent_cse=True to the jax.checkpoint of the scanned decoder layer stack (the lax.scan body of "
+          "_run_layers_sequentially and the prefetch_fsdp_weights scan); by default scanned layers use "
+          "prevent_cse=False. Requires scan_layers=True. Other remat call sites (unscanned layers, nested or "
+          "per-sublayer remats) keep should_prevent_cse_in_remat. Values are unchanged (it only adds optimization "
+          "barriers). With while-loop double buffering XLA peels layer iterations out of the loop and can CSE their "
+          "backward recompute with the forward values, keeping those alive from the forward to the backward; this "
+          "flag stops that. Can lower peak memory; may change step time."
+      ),
+  )
   remat_policy_for_vit: str | None = Field("minimal", description="Remat policy for multimodal model's vision encoder.")
   decoder_layer_input: RematLocation = Field(
       RematLocation.DEVICE, description="Remat policy for the decoder layer's input."
@@ -7536,6 +7548,15 @@ class MaxTextConfig(
       )
 
   @staticmethod
+  def validate_scan_remat_prevent_cse(cfg: Any) -> None:
+    """Fails a config where `scan_remat_prevent_cse=True` would silently do nothing."""
+    if cfg.scan_remat_prevent_cse and not cfg.scan_layers:
+      raise ValueError(
+          "scan_remat_prevent_cse=True requires scan_layers=True: it only applies to the remat of the scanned decoder"
+          " layer stack (unscanned layers already follow should_prevent_cse_in_remat)."
+      )
+
+  @staticmethod
   def validate_gather_scanned_kernels_once(cfg: Any) -> None:
     """Fails a config where `gather_scanned_kernels_once=True` is unsupported or would silently do nothing."""
     if not getattr(cfg, "gather_scanned_kernels_once", False):
@@ -9909,6 +9930,7 @@ class MaxTextConfig(
       )
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
+    self.validate_scan_remat_prevent_cse(self)
     return self
 
 
@@ -10440,4 +10462,5 @@ class RLConfig(
 
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
+    MaxTextConfig.validate_scan_remat_prevent_cse(self)
     return self

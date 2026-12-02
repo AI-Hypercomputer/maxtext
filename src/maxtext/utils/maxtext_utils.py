@@ -214,6 +214,17 @@ def should_prevent_cse_in_remat(config):
   return True
 
 
+def should_prevent_cse_in_scanned_layer_remat(config):
+  """`prevent_cse` for the remat of the scanned decoder layer stack (the lax.scan body over layers).
+
+  `scan_remat_prevent_cse=True` turns it on for this remat only. XLA peels iterations out of the layer while loop
+  (double buffering); without prevent_cse their backward recompute can be CSE'd with the forward values, which then
+  stay live from the forward to the backward instead of being recomputed. Other remat call sites keep
+  `should_prevent_cse_in_remat`.
+  """
+  return config.scan_remat_prevent_cse or should_prevent_cse_in_remat(config)
+
+
 _GDN_REMAT_EXPANSIONS: dict[str, tuple[str, ...]] = {
     "gdn": (
         "gdn_qkv",
