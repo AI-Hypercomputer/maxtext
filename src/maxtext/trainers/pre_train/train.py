@@ -1247,7 +1247,7 @@ def training_loop_iteration(
           sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval),
           eval_batch,
       )
-      eval_batch = jax.device_put(eval_batch, eval_batch_sharding)
+      eval_batch = sharding.device_put_batch(eval_batch, eval_batch_sharding)
       with jax.set_mesh(mesh), logical_axis_rules(logical_axis_rules_for_eval):
         eval_metrics = p_eval_step(state, eval_batch, *step_rng_args)
         if (

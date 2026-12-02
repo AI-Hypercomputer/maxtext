@@ -18,6 +18,7 @@
 import collections
 from collections.abc import Iterable, Mapping
 import contextlib
+import functools
 import inspect  # for debugging only
 import math
 from pathlib import Path
@@ -168,6 +169,112 @@ def get_batch_sharding_for_batch(config, data_sharding, batch):
   if not isinstance(batch, dict):
     return data_sharding
   return get_input_batch_sharding(config, data_sharding, batch_keys=batch.keys())
+
+
+def _reshard_leaves(leaves):
+  return leaves
+
+
+@functools.lru_cache(maxsize=16)
+def _on_device_reshard_fn(shardings):
+  """Returns a jitted identity over a tuple of arrays whose outputs have `shardings`, one per array.
+
+  No donation: `DataLoader.last_batch` (reused with `reuse_example_batch`) and
+  `RampUpDataLoader.batch_buffer` keep the input batch alive.
+  """
+  return jax.jit(_reshard_leaves, out_shardings=shardings)
+
+
+def _reshards_through_host(x, sharding) -> bool:
+  """Whether `jax.device_put(x, sharding)` may copy `x` through host memory.
+
+  On one host, `jax.device_put` builds the shards of the new sharding from the
+  existing ones only when each new shard equals an old shard. Otherwise it copies
+  the whole array to host memory (`jax.Array._value`) and back to the devices.
+  This happens when an array sharded over several devices moves to a sharding on
+  the same mesh devices whose shards differ, e.g. a batch split over
+  ('fsdp', 'context') on dim 0 moving to P('fsdp', 'context') (context
+  parallelism), or over ('fsdp', 'tensor') moving to P('fsdp') (tensor
+  parallelism). Returns True for every such change of shards on the same device
+  order, which also covers a few cases (e.g. a pure permutation of shards) that
+  `jax.device_put` copies device to device.
+
+  Arrays that are not fully addressable (several JAX processes) return False:
+  `jax.device_put` already reshards them on device. With one controller
+  (Pathways) every array is fully addressable, so multi-host arrays return True,
+  as in `reshard_train_state`.
+  """
+  if isinstance(x, Tracer) or not isinstance(x, jax.Array):
+    return False
+  if not isinstance(sharding, NamedSharding) or not isinstance(x.sharding, NamedSharding):
+    return False
+  if not isinstance(sharding.mesh, jax.sharding.Mesh) or len(sharding.spec) > x.ndim:
+    return False  # Let `jax.device_put` report invalid targets.
+  if not x.is_fully_addressable or x.sharding.num_devices < 2:
+    return False
+  if x.sharding.memory_kind != sharding.memory_kind:
+    return False
+  if x.sharding.mesh != sharding.mesh and tuple(x.sharding.mesh.devices.flat) != tuple(sharding.mesh.devices.flat):
+    return False  # Another device order or device set: not this path.
+  return not x.sharding.is_equivalent_to(sharding, x.ndim)
+
+
+def _leaf_shardings(batch, sharding) -> list:
+  """Returns the target sharding of each leaf of `batch`, in `jax.tree.leaves(batch)` order.
+
+  `sharding` is one target for every leaf, or a PyTree of targets whose
+  structure is a prefix of `batch` (e.g. one per batch key), as `jax.device_put`
+  accepts. A target applies to every leaf below its position. As in
+  `jax.device_put`, a target can be None, which leaves a device array where it is.
+  """
+  targets = []
+  try:
+    jax.tree.map(
+        lambda target, subtree: targets.extend([target] * len(jax.tree.leaves(subtree))),
+        sharding,
+        batch,
+        is_leaf=lambda target: target is None,  # None is a target here, not an empty subtree.
+    )
+  except ValueError as e:
+    raise ValueError("`sharding` must be one sharding or a PyTree of shardings that is a prefix of `batch`.") from e
+  return targets
+
+
+def device_put_batch(batch: Any, sharding: Any) -> Any:
+  """Places every leaf of `batch` with its sharding, resharding device arrays on device.
+
+  Returns the same values and shardings as `jax.device_put(batch, sharding)`.
+  Leaves for which `_reshards_through_host` holds go through one jitted identity
+  call instead, which moves the data between devices (one all-to-all for
+  context parallelism). If no leaf needs that, this is exactly
+  `jax.device_put(batch, sharding)`: host arrays are transferred as before, and
+  a leaf that already has the target shards is not copied.
+
+  Args:
+    batch: PyTree of NumPy arrays or `jax.Array`s.
+    sharding: One `jax.sharding.Sharding` for every leaf, or a PyTree of
+      shardings whose structure is a prefix of `batch` (e.g. one per batch key).
+
+  Returns:
+    PyTree with the structure of `batch` whose leaves have their sharding.
+  """
+  leaves, treedef = jax.tree.flatten(batch)
+  targets = _leaf_shardings(batch, sharding)
+  on_device = [_reshards_through_host(x, target) for x, target in zip(leaves, targets, strict=True)]
+  if not any(on_device):
+    return jax.device_put(batch, sharding)
+  placements = list(zip(leaves, targets, on_device, strict=True))
+  to_reshard = tuple(x for x, _, m in placements if m)
+  reshard_targets = tuple(target for _, target, m in placements if m)
+  # Under jax.disable_jit(), a jitted function runs as plain Python and ignores
+  # out_shardings. Run compiled, matching jax.device_put (dispatch.apply_primitive).
+  with jax.disable_jit(False):
+    resharded = iter(_on_device_reshard_fn(reshard_targets)(to_reshard))
+  rest = [x for x, _, m in placements if not m]
+  rest_targets = [target for _, target, m in placements if not m]
+  put = iter(jax.device_put(rest, rest_targets) if rest else [])
+  out = [next(resharded) if m else next(put) for m in on_device]
+  return jax.tree.unflatten(treedef, out)
 
 
 def get_logical_axis_rules():

@@ -4293,16 +4293,17 @@ class TrainingLoop(BaseModel):
   warm_input_reshard_before_run_start: bool = Field(
       False,
       description=(
-          "Before init_stop/run_start: device_put an all-zero synthetic batch through the same host->global->input "
-          "sharding path as the data loader, so the reshard program is compiled outside the timer. No dataset access."
+          "Before init_stop/run_start: reshard an all-zero synthetic batch through the same host->global->input "
+          "sharding path as the data loader (sharding.device_put_batch), so the reshard program is compiled outside "
+          "the timer. No dataset access."
       ),
   )
   warm_eval_input_reshard_before_run_start: bool = Field(
       False,
       description=(
-          "Before init_stop/run_start: device_put an all-zero synthetic eval batch through the eval loop's "
-          "host->global->eval-input sharding path (the same jax.device_put the eval loop performs), so the eval "
-          "reshard program is compiled outside the timer. No dataset access."
+          "Before init_stop/run_start: reshard an all-zero synthetic eval batch through the eval loop's "
+          "host->global->eval-input sharding path (the same sharding.device_put_batch call the eval loop makes), so "
+          "the eval reshard program is compiled outside the timer. No dataset access."
       ),
   )
   eval_cache_prefill_in_background: bool = Field(
