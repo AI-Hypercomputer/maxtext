@@ -1932,6 +1932,10 @@ class MoEGeneral(BaseModel):
       "tc",
       description="m3 MoE 1D row-weight/scale placement: 'tc', 'auto', or 'sc' (explicit SparseCore).",
   )
+  moe_fused_bwd_quant: bool = Field(
+      False,
+      description="Fuse Megablox gmm_v2 backward rhs/lhs scaling + float8_e5m2 quantization in Pallas VMEM.",
+  )
   moe_use_direct_token_gather: bool = Field(
       False,
       description="Whether to gather tokens directly in expert order instead of materializing Top-K copies.",
@@ -2713,6 +2717,14 @@ class Qwen3_8FlashNext(BaseModel):
           " tokamax.ops.gated_delta_net is available and falls back to pure-JAX chunked GDN elsewhere;"
           " 'tokamax' fails closed if Tokamax TPU GDN cannot run; 'jax' forces the pure-JAX chunked GDN path."
       ),
+  )
+  use_hc_pallas: bool = Field(
+      False,
+      description="Enable VMEM-fused Pallas Mosaic TPU 4-stream HyperConnection kernels in m3 Qwen3.8.",
+  )
+  use_gdn_conv_pallas: bool = Field(
+      False,
+      description="Enable VMEM-fused Pallas Mosaic TPU 4-tap causal Conv1D + SiLU + Q/K L2Norm in m3 Qwen3.8 GDN.",
   )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",

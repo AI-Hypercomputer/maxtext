@@ -70,6 +70,9 @@ class Qwen38Tpu7xRecipesTest(parameterized.TestCase):
     cfg = pyconfig.initialize(argv)
 
     self.assertTrue(cfg.compound_fsdp_ep)
+    self.assertTrue(cfg.moe_fused_bwd_quant)
+    self.assertTrue(cfg.use_hc_pallas)
+    self.assertTrue(cfg.use_gdn_conv_pallas)
     # Note: `pyconfig` disables `megablox` on `hardware='cpu'`, while `use_tokamax_gmm=True` stays active.
     m3_moe.validate_moe_config(cfg, require_moe=True)
 

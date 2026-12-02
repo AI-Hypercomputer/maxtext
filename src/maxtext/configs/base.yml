@@ -403,6 +403,7 @@ moe_ep_allgather_tc: false # use EP token all_gather + TensorCore ring_ragged_so
 moe_fp8: false # enable per-token dynamic FP8 QArray dispatch and STE weight quantization in m3 MoE.
 moe_ep_combine_mode: "auto" # m3 MoE EP combine/bwd-gather placement: "auto" (SparseCore) or "tensorcore".
 moe_row_scale_placement: "tc" # m3 MoE 1D row-weight/scale placement: "tc", "auto", or "sc" (explicit SparseCore).
+moe_fused_bwd_quant: false # fuse Megablox GMM backward rhs/lhs scaling + e5m2 quantization in Pallas VMEM.
 moe_use_direct_token_gather: false # whether to gather tokens directly in expert order instead of materializing Top-K copies
 moe_use_fused_gmm3d: false # EP=1 only: Lineage fused 3D-layout GMMv2 expert kernels (in-kernel token gather, SwiGLU + fp8 quantization,
                            # top-k combine); the gate weight becomes one flat fused param wi [E * emb, 2 * mlp]. See configs/types.py.
@@ -1633,6 +1634,8 @@ eval_sa_q_layout: "HEAD_DIM_MINOR"
 eval_sa_k_layout: "HEAD_DIM_MINOR"
 eval_sa_v_layout: "HEAD_DIM_MINOR"
 sa_gqa_head_stacking: false # fold pairs of head_dim=64 GQA query heads in m3 Splash attention.
+use_hc_pallas: false # enable VMEM-fused Pallas Mosaic TPU 4-stream HyperConnection kernels in m3 Qwen3.8.
+use_gdn_conv_pallas: false # enable VMEM-fused Pallas Mosaic TPU 4-tap causal Conv1D + SiLU + Q/K L2Norm in m3 Qwen3.8 GDN.
 qsa_pallas_bkv: 0 # KV tile size override for m3 Qwen3.8 Pallas QSA forward (0 uses kernel default 512).
 qsa_pallas_bkv_dkv: 0 # KV tile size override for m3 Qwen3.8 Pallas QSA backward (0 uses kernel default 512).
 qsa_indexer_approx_topk: false # use approximate top-k (approx_max_k, recall_target=0.87) in m3 Qwen3.8 QSA indexer.
