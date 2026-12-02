@@ -1452,13 +1452,9 @@ class Attention(nnx.Module):
 
     has_q_scalar = bool(self.query_pre_attn_scalar) and self.query_pre_attn_scalar != 1.0
     is_splash_attn = self.attention_kernel in ("flash", "autoselected")
-    quant_q_fp8 = is_splash_attn and bool(getattr(self.config, "experimental_sa_quant_q_fp8", False))
-    quant_k_fp8 = is_splash_attn and bool(getattr(self.config, "experimental_sa_quant_k_fp8", False))
     q_scalar = float(self.query_pre_attn_scalar) if has_q_scalar else 1.0
     if getattr(self.config, "sa_q_prescaled_log2e", False) and is_splash_attn:
       q_scalar = q_scalar * math.log2(math.e)
-    q_out_dtype = jnp.float8_e4m3fn if quant_q_fp8 else None
-    k_out_dtype = jnp.float8_e4m3fn if quant_k_fp8 else None
 
     q_seq_minor = str(getattr(self.config, "sa_q_layout", "")).upper() == "SEQ_MINOR"
     k_seq_minor = str(getattr(self.config, "sa_k_layout", "")).upper() == "SEQ_MINOR"
@@ -1520,8 +1516,6 @@ class Attention(nnx.Module):
         bwd_scale=float(bwd_scale) if bwd_scale is not None else None,
         q_seq_minor=q_seq_minor,
         k_seq_minor=k_seq_minor,
-        q_out_dtype=q_out_dtype,
-        k_out_dtype=k_out_dtype,
         weight_gather_axes=weight_gather_axes,
         extra_w_psum_axes=extra_w_psum_axes,
         defer_norm_grad_psum=defer_norm,
@@ -1732,27 +1726,13 @@ class Attention(nnx.Module):
           key = l2_norm(key)
 
       has_q_scalar = bool(self.query_pre_attn_scalar) and self.query_pre_attn_scalar != 1.0
-      # Optional fp8 (e4m3, static scale 1) Q/K for the Tokamax Splash kernel, train mode only (the
-      # KV cache and decode paths keep bf16). Mirrors the MLA path in attention_mla.py: Q is cast once
-      # after qk-norm, RoPE and the softmax scale (with LOG2E folded in f32 when sa_q_prescaled_log2e so
-      # the kernel skips its own in-kernel rescale and q is rounded to fp8 exactly once).
       is_splash_attn = self.attention_kernel in ("flash", "autoselected")
-      quant_q_fp8 = (
-          model_mode == MODEL_MODE_TRAIN
-          and is_splash_attn
-          and bool(getattr(self.config, "experimental_sa_quant_q_fp8", False))
-      )
-      quant_k_fp8 = (
-          model_mode == MODEL_MODE_TRAIN
-          and is_splash_attn
-          and bool(getattr(self.config, "experimental_sa_quant_k_fp8", False))
-      )
       prescale_log2e = (
           bool(getattr(self.config, "sa_q_prescaled_log2e", False))
           and is_splash_attn
           and model_mode != MODEL_MODE_AUTOREGRESSIVE
       )
-      if not quant_q_fp8 and not prescale_log2e and has_q_scalar:
+      if not prescale_log2e and has_q_scalar:
         query = query * self.query_pre_attn_scalar
 
       if self.temperature_tuning and not use_rope:
@@ -1763,16 +1743,9 @@ class Attention(nnx.Module):
         )
         query = (query * attn_scales[:, :, jnp.newaxis, jnp.newaxis]).astype(self.dtype)
 
-      if quant_q_fp8:
-        q_scale = float(self.query_pre_attn_scalar) if has_q_scalar else 1.0
-        if prescale_log2e:
-          q_scale = q_scale * math.log2(math.e)
-        query = (query.astype(jnp.float32) * q_scale).astype(jnp.float8_e4m3fn)
-      elif prescale_log2e:
+      if prescale_log2e:
         q_scale = (float(self.query_pre_attn_scalar) if has_q_scalar else 1.0) * math.log2(math.e)
         query = (query.astype(jnp.float32) * q_scale).astype(self.dtype)
-      if quant_k_fp8:
-        key = key.astype(jnp.float8_e4m3fn)
 
       if model_mode == MODEL_MODE_PREFILL:
         query = self._maybe_shard_with_logical(query, self.prefill_query_axis_names)

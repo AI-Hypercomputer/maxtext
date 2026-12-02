@@ -1037,9 +1037,10 @@ class BlockCausalMaskTest(unittest.TestCase):
       sa_qk_diag_skip=False,
       sa_sv_diag_skip=False,
       sa_qk_diag_grid=2,
+      **config_overrides,
   ):
     """Builds a minimal flash-attention operator for dispatch tests."""
-    config = types.SimpleNamespace(
+    config_kwargs = dict(
         causal_block_size=4,
         context_parallel_strategy="all_gather",
         context_parallel_load_balance=context_parallel_load_balance,
@@ -1078,6 +1079,8 @@ class BlockCausalMaskTest(unittest.TestCase):
         dq_reduction_steps=-1,
         local_sliding_window_size=4,
     )
+    config_kwargs.update(config_overrides)
+    config = types.SimpleNamespace(**config_kwargs)
     device = types.SimpleNamespace(platform="cpu")
     mesh = types.SimpleNamespace(
         devices=np.asarray([device], dtype=object),
@@ -1363,6 +1366,81 @@ class BlockCausalMaskTest(unittest.TestCase):
         else:
           self.assertNotIn("qk_diag_skip", kw)
           self.assertNotIn("sv_diag_skip", kw)
+
+  def test_tpu_tokamax_splash_wires_quant_mode_flags(self):
+    query = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    key = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="cast",
+        sa_fwd_pv_quant_mode="per_tensor",
+        sa_bwd_dq_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(jax.devices()[:1], ["context"])
+    captured_kernel_calls = []
+
+    @jax.tree_util.register_pytree_node_class
+    class FakeKernel:
+
+      def __call__(self, q, k, v, d, sinks=None, **kwargs):
+        del d, sinks
+        captured_kernel_calls.append(
+            (
+                q.dtype,
+                k.dtype,
+                v.dtype,
+                {name: None if val is None else (val.dtype, val.shape) for name, val in kwargs.items()},
+            )
+        )
+        return jnp.zeros_like(q, dtype=jnp.bfloat16)
+
+      def tree_flatten(self):
+        return (), None
+
+      @classmethod
+      def tree_unflatten(cls, aux_data, children):
+        del aux_data, children
+        return cls()
+
+    with (
+        mock.patch.object(
+            AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+        ),
+        mock.patch.object(
+            attention_op.tokamax_splash_kernel,
+            "make_splash_mha",
+            return_value=FakeKernel(),
+        ) as make_splash_mha,
+    ):
+      out, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None)
+
+    self.assertEqual(out.shape, query.shape)
+    sa_config = make_splash_mha.call_args.kwargs["config"]
+    qs_enum = attention_op.tokamax_splash_kernel.QuantizationStrategy
+    self.assertTrue(sa_config.q_prescaled_log2e)
+    self.assertEqual(sa_config.quant_config.p_fwd, qs_enum.PER_TENSOR)
+    self.assertEqual(sa_config.quant_config.p_bwd, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.do_dp, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.do_dv, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.ds_dq, qs_enum.PER_AXIS)
+    self.assertEqual(sa_config.quant_config.ds_dk, qs_enum.CAST)
+    self.assertEqual(len(captured_kernel_calls), 1)
+    q_dtype, k_dtype, v_dtype, kw_info = captured_kernel_calls[0]
+    self.assertEqual(q_dtype, jnp.float8_e4m3fn)
+    self.assertEqual(k_dtype, jnp.float8_e4m3fn)
+    self.assertEqual(v_dtype, jnp.float8_e4m3fn)
+    self.assertIsNone(kw_info["q_scales"])
+    self.assertIsNone(kw_info["k_scales"])
+    self.assertEqual(kw_info["v_scales"], (jnp.bfloat16, (2, 1, 1)))
+    self.assertEqual(kw_info["q_dk"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertEqual(kw_info["v_dp"], (jnp.float8_e4m3fn, (2, 16, 8)))
 
   def _capture_splash_mask(self, op, query, q_axis="context"):
     """Runs `tpu_flash_attention` far enough to see which mask it built."""
@@ -8323,9 +8401,9 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
 
   def test_incompatible_fp8_options(self):
-    """Asserts ValueError when use_mla_absorbed_mqa is combined with experimental fp8 quant (catching A7 / D6)."""
+    """Asserts ValueError when use_mla_absorbed_mqa is combined with splash quantization (catching A7 / D6)."""
     cfg_args = self.config_arguments.copy()
-    cfg_args.update({"use_mla_absorbed_mqa": True, "experimental_sa_quant_k_fp8": True})
+    cfg_args.update({"use_mla_absorbed_mqa": True, "sa_fwd_qk_quant_mode": "cast"})
     with self.assertRaisesRegex(ValueError, "incompatible with quantization or FP8"):
       pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
 

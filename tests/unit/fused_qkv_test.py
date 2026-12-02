@@ -1313,7 +1313,7 @@ class FusedQkvAttentionModuleTest(parameterized.TestCase):
       )
 
   def test_attention_fp8_qk_log2e_and_config_guards(self):
-    """Verifies `experimental_sa_quant_q/k_fp8`, `sa_q_prescaled_log2e`, `sa_context_device_fp8`, and TP guard."""
+    """Verifies `sa_q_prescaled_log2e`, `sa_fwd_qk_quant_mode`, `sa_context_device_fp8`, and TP guard."""
     from flax import nnx  # pylint: disable=import-outside-toplevel
     from flax.linen import partitioning as nn_partitioning  # pylint: disable=import-outside-toplevel
     from jax.sharding import Mesh  # pylint: disable=import-outside-toplevel
@@ -1426,8 +1426,8 @@ class FusedQkvAttentionModuleTest(parameterized.TestCase):
             model_mode=MODEL_MODE_TRAIN,
         )
 
-    # 3. `experimental_sa_quant_q/k_fp8` and `sa_q_prescaled_log2e` parity between fused and unfused `Attention`,
-    # plus `MODEL_MODE_PREFILL` `log2(e)` prescaling!
+    # 3. `sa_q_prescaled_log2e` parity between fused and unfused `Attention` (including `MODEL_MODE_PREFILL`),
+    # and `sa_fwd_qk_quant_mode="cast"` leaves `Attention` Q/K in bfloat16 for `AttentionOp.apply_quantization`.
     q_unfused_train = k_unfused_train = v_unfused_train = None
     for fused_flag in (False, True):
       cfg_qk = init_cfg(
@@ -1435,8 +1435,6 @@ class FusedQkvAttentionModuleTest(parameterized.TestCase):
           use_tokamax_splash=True,
           sa_use_base2_exp=True,
           sa_q_prescaled_log2e=True,
-          experimental_sa_quant_q_fp8=True,
-          experimental_sa_quant_k_fp8=True,
           sa_q_layout="SEQ_MINOR",
           sa_k_layout="SEQ_MINOR",
           use_fused_qkv_kernel=fused_flag,
@@ -1469,28 +1467,28 @@ class FusedQkvAttentionModuleTest(parameterized.TestCase):
         x_in = jax.random.normal(jax.random.PRNGKey(55), (4, seq_len, emb), jnp.bfloat16)
         pos_in = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (4, seq_len))
         attn_qk(x_in, x_in, inputs_positions=pos_in, model_mode=MODEL_MODE_TRAIN)
-        self.assertEqual(captured["q"].dtype, jnp.float8_e4m3fn)
-        self.assertEqual(captured["k"].dtype, jnp.float8_e4m3fn)
+        self.assertEqual(captured["q"].dtype, jnp.bfloat16)
+        self.assertEqual(captured["k"].dtype, jnp.bfloat16)
         if not fused_flag:
           q_unfused_train = np.asarray(captured["q"], np.float32)
           k_unfused_train = np.asarray(captured["k"], np.float32)
           v_unfused_train = np.asarray(captured["v"], np.float32)
           attn_qk(x_in, x_in, inputs_positions=pos_in, model_mode=MODEL_MODE_PREFILL)
           q_unfused_prefill = np.asarray(captured["q"], np.float32)
-          # Prefill must also include the log2(e) prescale (matching train up to fp8 vs bf16 rounding)!
-          self.assertLess(_errors(q_unfused_prefill, q_unfused_train)[1], 0.05)
+          self.assertLess(_errors(q_unfused_prefill, q_unfused_train)[1], 1e-3)
           attn_qk.config = init_cfg(
               attention="flash",
               use_tokamax_splash=True,
               ici_fsdp_parallelism=4,
-              experimental_sa_quant_q_fp8=True,
-              experimental_sa_quant_k_fp8=True,
+              sa_fwd_qk_quant_mode="cast",
               sa_q_prescaled_log2e=False,
               use_fused_qkv_kernel=False,
           )
           attn_qk(x_in, x_in, inputs_positions=pos_in, model_mode=MODEL_MODE_PREFILL)
           q_unscaled_prefill = np.asarray(captured["q"], np.float32)
-          self.assertLess(_errors(q_unfused_prefill, q_unscaled_prefill * float(np.log2(np.e)))[1], 3e-2)
+          self.assertEqual(captured["q"].dtype, jnp.bfloat16)
+          self.assertEqual(captured["k"].dtype, jnp.bfloat16)
+          self.assertLess(_errors(q_unfused_prefill, q_unscaled_prefill * float(np.log2(np.e)))[1], 1e-2)
         else:
           assert q_unfused_train is not None
           self.assertLess(_errors(captured["q"], q_unfused_train)[1], 0.03)

@@ -110,6 +110,25 @@ class KvQuantAxis(str, Enum):
   HEADS_AND_DKV = "heads_and_dkv"
 
 
+class SplashQuantMode(str, Enum):
+  """Supported quantization strategies for Tokamax Splash Attention."""
+
+  UNQUANTIZED = "unquantized"
+  CAST = "cast"
+  PER_TENSOR = "per_tensor"
+  PER_AXIS = "per_axis"
+
+
+_SA_QUANT_OVERRIDE_ATTRS = (
+    "sa_fwd_qk_quant_mode",
+    "sa_fwd_pv_quant_mode",
+    "sa_bwd_dp_quant_mode",
+    "sa_bwd_dv_quant_mode",
+    "sa_bwd_dq_quant_mode",
+    "sa_bwd_dk_quant_mode",
+)
+
+
 class RematLocation(str, Enum):
   """Specifies where to store activations for rematerialization."""
 
@@ -1301,40 +1320,22 @@ class SplashAttention(BaseModel):
   local_use_splash_scheduler: bool | None = Field(None, description="Use experimental local splash attention scheduler.")
   local_sa_fuse_reciprocal: bool | None = Field(None, description="Maps to local fuse_reciprocal in SplashConfig.")
   local_sa_use_base2_exp: bool | None = Field(None, description="Maps to local use_base2_exp in SplashConfig.")
-  experimental_sa_quant_q_fp8: bool = Field(
-      False,
-      description=(
-          "Experimental flag: If enabled, the Q tensor in splash attention is"
-          " quantized to jnp.float8_e4m3fn, without scaling factors."
-      ),
-  )
-  experimental_sa_quant_k_fp8: bool = Field(
-      False,
-      description=(
-          "Experimental flag: If enabled, the K tensor in splash attention is"
-          " quantized to jnp.float8_e4m3fn, without scaling factors."
-      ),
-  )
   sa_dkv_reuse_scaled_q: bool = Field(
       False,
       description=(
           "Experimental flag (maps to SplashConfig.dkv_reuse_scaled_q). With sa_use_base2_exp=True, the"
           " fused dkv backward kernel normally keeps two copies of q live (LOG2E-scaled q for logits and"
           " unscaled q for dK). When True, dkv reuses the LOG2E-scaled q for the dK matmul and divides dK"
-          " by LOG2E, keeping only one live q copy. Works with bf16 or fp8 q across all attention types."
-          " Subsumed by sa_q_prescaled_log2e; prefer sa_dkv_reuse_scaled_q when q is bf16 or on paths where"
-          " sa_q_prescaled_log2e is not supported (non-MLA or use_mla_absorbed_mqa=True)."
+          " by LOG2E, keeping only one live q copy. Subsumed by sa_q_prescaled_log2e / sa_fwd_qk_quant_mode."
       ),
   )
   sa_q_prescaled_log2e: bool = Field(
       False,
       description=(
-          "Experimental flag (maps to SplashConfig.q_prescaled_log2e). With sa_use_base2_exp=True and"
-          " experimental_sa_quant_q_fp8=True, in-kernel LOG2E scaling rounds q to fp8 a second time after"
-          " MaxText's softmax_scale cast. When True, attention_mla.py folds LOG2E into the f32"
-          " softmax_scale multiply before the fp8 cast (single fp8 rounding), and the kernel skips internal"
-          " q scaling in fwd/dq/dkv and divides dq and dk by LOG2E. Strictly subsumes sa_dkv_reuse_scaled_q"
-          " (sa_q_prescaled_log2e > sa_dkv_reuse_scaled_q > both False for non-absorbed MLA with fp8 q)."
+          "Experimental flag (maps to SplashConfig.q_prescaled_log2e). With sa_use_base2_exp=True, folds LOG2E into"
+          " the f32 query softmax scale in Attention/AttentionMLA so the kernel skips internal q scaling and divides"
+          " dq and dk by LOG2E. Incompatible with quantized sa_fwd_qk_quant_mode / sa_quant_mode, where"
+          " apply_quantization handles LOG2E scaling."
       ),
   )
   sa_ignore_segment_ids: bool = Field(
@@ -1366,6 +1367,44 @@ class SplashAttention(BaseModel):
       0,
       description="the number of reduction steps. For now, only 3 or all the kv steps are supported.",
   )
+  sa_quant_mode: SplashQuantMode = Field(
+      SplashQuantMode.UNQUANTIZED,
+      description="Default Splash Attention quantization strategy (unquantized, cast, per_tensor, per_axis).",
+  )
+  sa_fwd_qk_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for S = Q @ K^T (and bwd QK^T remat); empty inherits sa_quant_mode.",
+  )
+  sa_fwd_pv_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for O = P @ V; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dp_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dP = dO @ V^T; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dv_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dV = P^T @ dO; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dq_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dQ = dS @ K; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dk_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dK = dS^T @ Q; empty inherits sa_quant_mode.",
+  )
+
+  @field_validator(
+      "sa_quant_mode",
+      *_SA_QUANT_OVERRIDE_ATTRS,
+      mode="before",
+  )
+  @classmethod
+  def _normalize_sa_quant_mode(cls, v: Any) -> Any:
+    """Normalizes string Splash quantization strategies to lowercase."""
+    return v.strip().lower() if isinstance(v, str) else v
 
 
 class MoEGeneral(BaseModel):
@@ -8620,12 +8659,15 @@ class MaxTextConfig(
         )
       if self.mla_naive_kvcache:
         raise ValueError("`use_mla_absorbed_mqa=True` is incompatible with `mla_naive_kvcache=True`.")
+      _has_sa_quant = any(
+          (getattr(self, _attr) or self.sa_quant_mode) != SplashQuantMode.UNQUANTIZED
+          for _attr in _SA_QUANT_OVERRIDE_ATTRS
+      )
       has_quant = (
           self.quantize_kvcache
           or self.use_qwix_quantization
           or self.use_manual_quantization
-          or self.experimental_sa_quant_q_fp8
-          or self.experimental_sa_quant_k_fp8
+          or _has_sa_quant
           or (self.quantization and self.quantization not in (QuantizationType.NONE, QuantizationType.TE_NO_QUANT))
       )
       if has_quant:
@@ -9431,30 +9473,19 @@ class MaxTextConfig(
           "Please disable attn_logits_soft_cap when using use_qk_clip."
       )
 
-    # fp8 Q/K for the Tokamax Splash kernel: MLA (attention_mla.py) and the GQA 'global' path
-    # (attentions.py, train mode only; cast after qk-norm, RoPE and query_pre_attn_scalar).
-    _sa_fp8_qk_attention_types = ("mla", "global")
-    if self.experimental_sa_quant_q_fp8 and self.attention_type not in _sa_fp8_qk_attention_types:
-      raise ValueError(
-          "Q quantization is currently only supported with"
-          f" attention_type in {_sa_fp8_qk_attention_types}. Found attention_type='{self.attention_type}'"
-      )
-    if self.experimental_sa_quant_k_fp8 and self.attention_type not in _sa_fp8_qk_attention_types:
-      raise ValueError(
-          "K quantization is currently only supported with"
-          f" attention_type in {_sa_fp8_qk_attention_types}. Found attention_type='{self.attention_type}'"
-      )
-    if (self.experimental_sa_quant_q_fp8 or self.experimental_sa_quant_k_fp8) and self.attention_type == "global":
+    _resolved_sa_quant_modes = {
+        _sa_mode_attr: getattr(self, _sa_mode_attr) or self.sa_quant_mode for _sa_mode_attr in _SA_QUANT_OVERRIDE_ATTRS
+    }
+    if any(_mode != SplashQuantMode.UNQUANTIZED for _mode in _resolved_sa_quant_modes.values()):
       if not (self.use_tokamax_splash and self.attention == "flash"):
+        raise ValueError("Splash Attention sa_*_quant_mode flags require use_tokamax_splash=True and attention='flash'.")
+      if self.context_parallel_strategy.lower() in ("ring", "usp", "ulysses"):
         raise ValueError(
-            "experimental_sa_quant_q_fp8/experimental_sa_quant_k_fp8 with attention_type='global' require"
-            " use_tokamax_splash=True and attention='flash'."
+            "Splash Attention sa_*_quant_mode flags are not supported with context_parallel_strategy"
+            f" '{self.context_parallel_strategy}'; use 'all_gather'."
         )
-      if self.context_parallel_strategy.lower() in ("ring", "usp"):
-        raise ValueError(
-            "experimental_sa_quant_q_fp8/experimental_sa_quant_k_fp8 with attention_type='global' are not"
-            f" supported with context_parallel_strategy '{self.context_parallel_strategy}'."
-        )
+      if self.use_indexer:
+        raise ValueError("Splash Attention sa_*_quant_mode flags are not supported with use_indexer=True.")
     if self.sa_diag_band_skip:
       if not (self.use_tokamax_splash and self.attention == "flash" and self.sa_qk_diag_skip):
         raise ValueError(
@@ -9473,18 +9504,17 @@ class MaxTextConfig(
           " use_batch_split_schedule=False."
       )
     if self.sa_q_prescaled_log2e:
-      if not (
-          self.experimental_sa_quant_q_fp8
-          and self.sa_use_base2_exp
-          and self.use_tokamax_splash
-          and self.attention == "flash"
-      ):
+      if not (self.sa_use_base2_exp and self.use_tokamax_splash and self.attention == "flash"):
         raise ValueError(
-            "sa_q_prescaled_log2e requires experimental_sa_quant_q_fp8=True, sa_use_base2_exp=True,"
-            " use_tokamax_splash=True and attention='flash'."
+            "sa_q_prescaled_log2e requires sa_use_base2_exp=True, use_tokamax_splash=True and attention='flash'."
+        )
+      if _resolved_sa_quant_modes["sa_fwd_qk_quant_mode"] != SplashQuantMode.UNQUANTIZED:
+        raise ValueError(
+            "sa_q_prescaled_log2e cannot be combined with sa_fwd_qk_quant_mode / sa_quant_mode; "
+            "apply_quantization handles LOG2E scaling."
         )
       # The LOG2E fold lives in the MLA query path (attention_mla.py) and in the GQA 'global' path
-      # (attentions.py: folded into query_pre_attn_scalar before the single fp8 rounding).
+      # (attentions.py: folded into query_pre_attn_scalar).
       if self.attention_type not in ("mla", "global"):
         raise ValueError(
             f"sa_q_prescaled_log2e only supports attention_type in ('mla', 'global'); got '{self.attention_type}'."
