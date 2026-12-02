@@ -318,6 +318,27 @@ class TestSplashVsXlaParity:
     for g_sp, g_xl in zip(grads_splash, grads_xla):
       np.testing.assert_allclose(np.asarray(g_sp), np.asarray(g_xl), rtol=3e-4, atol=3e-4)
 
+  def test_splash_sinks_grad_dtype_with_bf16_activations(self):
+    """bf16 activations with float32 `sinks` give a float32 `sinks` gradient, also with a second consumer."""
+    mesh = _make_test_mesh()
+    batch = max(4, len(jax.devices()))
+    seq_len, n_q, n_kv, head_dim = 128, 4, 2, 128
+    kq, kk, kv, ks = jax.random.split(jax.random.key(59), 4)
+    q = jax.random.normal(kq, (batch, seq_len, n_q, head_dim), dtype=jnp.bfloat16)
+    k = jax.random.normal(kk, (batch, seq_len, n_kv, head_dim), dtype=jnp.bfloat16)
+    v = jax.random.normal(kv, (batch, seq_len, n_kv, head_dim), dtype=jnp.bfloat16)
+    sinks = jax.random.normal(ks, (n_q,), dtype=jnp.float32)
+    splash_kern = _splash_kernel_for_test(causal=True)
+
+    def loss(si):
+      """Uses `sinks` in the kernel and in a second term, so the two cotangents must be summed."""
+      return jnp.sum(splash_kern(q, k, v, sinks=si).astype(jnp.float32)) + jnp.sum(si**2)
+
+    with jax.set_mesh(mesh):
+      dsinks = jax.jit(jax.grad(loss))(sinks)
+    assert dsinks.dtype == jnp.float32
+    assert np.all(np.isfinite(np.asarray(dsinks)))
+
 
 class TestLiveQwen3AdoptionAndScan:
   """Verifies live `Qwen3Model` adoption under `ShardMode.AUTO` + `ScannedLayers` + `MODEL_FLOPS_REGISTRY`."""
