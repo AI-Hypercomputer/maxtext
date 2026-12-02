@@ -13,3 +13,25 @@
 # limitations under the License.
 
 """Consolidated weight conversion: rules, planner, and converters shared by every use case."""
+
+from maxtext.weights.errors import PlanError
+from maxtext.weights.layout import (
+    Layout,
+    LeafSpec,
+    Names,
+    ScanInfo,
+    flatten_leaves,
+    leaf_specs,
+    spec_mismatches,
+)
+
+__all__ = [
+    "Layout",
+    "LeafSpec",
+    "Names",
+    "PlanError",
+    "ScanInfo",
+    "flatten_leaves",
+    "leaf_specs",
+    "spec_mismatches",
+]

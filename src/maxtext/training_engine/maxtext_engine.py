@@ -56,6 +56,7 @@ from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
+from maxtext import weights
 import numpy as np
 from orbax.checkpoint import v1 as ocp
 
@@ -721,6 +722,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._target_state: Any = None
     self._use_weight_converter = bool(self._config.use_weight_converter)
     self._rollout_backend = self._config.rollout_backend
+    self._weight_sync_manifest_check = bool(self._config.weight_sync_manifest_check)
+    self._manifest_check_skipped_logged = False
     rollout_tp = resolve_rollout_tp(self._config)
     kv_tp = self._config.kv_tp_size or rollout_tp
     moe_tp = self._config.moe_mlp_tp_size or rollout_tp
@@ -2539,6 +2542,25 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     self._target_state = target_state
 
+  def _check_weight_sync_spec(self, converted_state: Any, timer: _StepTimer) -> list[str]:
+    """Returns weight spec mismatches against `_target_state`, or `[]` when disabled or skipped."""
+    timer.timings["manifest_check_s"] = 0.0
+    if not self._weight_sync_manifest_check:
+      return []
+    if self._target_state is None:
+      if not self._manifest_check_skipped_logged:
+        logging.warning(
+            "weight_sync_manifest_check is enabled, but target_state is None; skipping sampler weight spec check."
+        )
+        self._manifest_check_skipped_logged = True
+      return []
+    with timer.measure("manifest_check_s"):
+      ns = weights.Names.MAXTEXT if self._rollout_backend == "maxtext" else weights.Names.HF
+      return weights.spec_mismatches(
+          weights.leaf_specs(converted_state, names=ns),
+          weights.leaf_specs(self._target_state, names=ns),
+      )
+
   def prepare_weight_sync(
       self,
       *,
@@ -2624,6 +2646,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
           del params_state
 
+        problems = self._check_weight_sync_spec(converted_state, timer)
+        if problems:
+          # Drop local reference before raising so traceback frames do not pin the converted tree.
+          del converted_state
+          raise weights.PlanError("weight_spec_mismatch", problems)
+
         # 3. Bind parameters to the Raiden transport. Construct the synchronizer
         # once, matching the persistent-instance-per-cycle pattern the rebind
         # optimization depends on.
@@ -2662,13 +2690,14 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         )
         logging.info(
             "TRAINER_WEIGHT_SYNC_TIMING step=prepare_weight_sync train_step=%d transport=%s"
-            " throttler_wait_s=%.3f purge_buffers_s=%.3f convert_s=%.3f bind_s=%.3f d2h_s=%.3f"
+            " throttler_wait_s=%.3f purge_buffers_s=%.3f convert_s=%.3f manifest_check_s=%.3f bind_s=%.3f d2h_s=%.3f"
             " checksum_s=%.3f metadata_s=%.3f total_s=%.3f work_units=%d variables=%d",
             self.train_step,
             staging_transport,
             timer.timings["throttler_wait_s"],
             timer.timings["purge_buffers_s"],
             timer.timings["convert_s"],
+            timer.timings["manifest_check_s"],
             timer.timings["bind_s"],
             timer.timings["d2h_s"],
             timer.timings["checksum_s"],
