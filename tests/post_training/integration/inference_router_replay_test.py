@@ -27,6 +27,8 @@ os.environ["SKIP_JAX_PRECOMPILE"] = "1"
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 import sys
 import unittest
+from flax import nnx
+from flax.linen import partitioning as nn_partitioning
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
@@ -80,6 +82,11 @@ class InferenceRouterReplayExtractionTest(unittest.TestCase):
         "partial_rotary_factor": 0.25,
         "base_mlp_dim": 1024,
         "base_moe_mlp_dim": 1024,
+        "gdn_num_key_heads": 4,
+        "gdn_num_value_heads": 8,
+        "gdn_key_head_dim": 32,
+        "gdn_value_head_dim": 32,
+        "gdn_chunk_size": 16,
         "vocab_size": 1000,
         "max_target_length": seq_len,
         "max_prefill_predict_length": seq_len,
@@ -109,27 +116,28 @@ class InferenceRouterReplayExtractionTest(unittest.TestCase):
     decoder_positions = jnp.tile(jnp.expand_dims(jnp.arange(seq_len, dtype=jnp.int32), axis=0), (batch_size, 1))
     segment_ids = jnp.zeros((batch_size, seq_len), dtype=jnp.int32) + DECODING_ACTIVE_SEQUENCE_INDICATOR
 
-    model_infer = models.transformer_as_linen(config=cfg_infer, mesh=mesh, quant=None, model_mode=MODEL_MODE_PREFILL)
     init_params_rng, init_dropout_rng = jax.random.split(rng)
-    vars_dict_init = model_infer.init(
-        {"params": init_params_rng, "dropout": init_dropout_rng},
-        ids,
-        decoder_positions,
-        segment_ids,
-        enable_dropout=False,
-    )
-    vars_infer = dict(vars_dict_init)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_infer.logical_axis_rules):
+      model_infer = nnx.jit(
+          lambda params_rng, dropout_rng: models.Transformer(
+              config=cfg_infer,
+              mesh=mesh,
+              quant=None,
+              model_mode=MODEL_MODE_PREFILL,
+              rngs=nnx.Rngs(params=params_rng, dropout=dropout_rng),
+          )
+      )(init_params_rng, init_dropout_rng)
 
-    # Run inference prefill
-    out, _ = model_infer.apply(
-        vars_infer,
-        ids,
-        decoder_positions,
-        segment_ids,
-        enable_dropout=False,
-        model_mode=MODEL_MODE_PREFILL,
-        mutable=["cache", "intermediates"],
-    )
+      # Run inference prefill
+      out = nnx.jit(
+          lambda model, token_ids, positions, segments: model(
+              token_ids,
+              positions,
+              decoder_segment_ids=segments,
+              enable_dropout=False,
+              model_mode=MODEL_MODE_PREFILL,
+          )
+      )(model_infer, ids, decoder_positions, segment_ids)
 
     self.assertIsInstance(out, tuple, "Inference output must be a tuple")
     self.assertEqual(len(out), 3, "Inference output must be (hidden_state, kv_caches, expert_indices)")
