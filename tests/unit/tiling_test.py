@@ -119,6 +119,7 @@ class VocabTilingNNXTest(parameterized.TestCase):
   """
 
   def setUp(self):
+    """Initialize shared test fixtures."""
     self.base_config = [
         None,
         get_test_config_path(),
