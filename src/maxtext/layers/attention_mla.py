@@ -141,7 +141,7 @@ def resolve_head_chunk_plan(
       num_head_shards = 1
 
   local_heads = num_heads // num_head_shards
-  target_chunk = head_chunk_size // num_head_shards if head_chunk_size % num_head_shards == 0 else head_chunk_size
+  target_chunk = max(1, head_chunk_size // num_head_shards)
   local_chunk_size = math.gcd(local_heads, target_chunk)
   num_chunks = local_heads // local_chunk_size
   return HeadChunkPlan(
@@ -169,13 +169,13 @@ def reshape_head_chunks(tensor: Array, plan: HeadChunkPlan) -> Array:
     spec = getattr(getattr(jax.typeof(tensor), "sharding", None), "spec", None)
     in_head_ax = spec[2] if spec is not None and len(spec) > 2 else None
     in_bl_axes = (spec[0], spec[1]) if spec is not None and len(spec) >= 2 else (None, None)
-    in_spec = PartitionSpec(in_head_ax, None, None, *in_bl_axes, *tail_axes)
-    grouped = jax.lax.reshape(transposed, grouped_shape, out_sharding=NamedSharding(plan.active_mesh, in_spec))
-    swapped = jnp.swapaxes(grouped, 0, 1)
     if in_head_ax != plan.head_axes:
-      target_spec = PartitionSpec(None, plan.head_axes, None, *in_bl_axes, *tail_axes)
-      swapped = jax.sharding.reshard(swapped, NamedSharding(plan.active_mesh, target_spec))
-    return swapped
+      transposed = jax.sharding.reshard(
+          transposed, NamedSharding(plan.active_mesh, PartitionSpec(plan.head_axes, *in_bl_axes, *tail_axes))
+      )
+    out_spec = PartitionSpec(plan.head_axes, None, None, *in_bl_axes, *tail_axes)
+    grouped = jax.lax.reshape(transposed, grouped_shape, out_sharding=NamedSharding(plan.active_mesh, out_spec))
+    return jnp.swapaxes(grouped, 0, 1)
 
   swapped = jnp.swapaxes(transposed.reshape(grouped_shape), 0, 1)
   if plan.active_mesh is not None and plan.head_axes is not None:

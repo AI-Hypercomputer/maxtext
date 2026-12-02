@@ -214,10 +214,11 @@ class GroupedCarryHeadChunkingTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("tp1_h16_c4", ((4, 1), ("fsdp", "tensor")), 16, 4, (1, 4, 4)),
       ("tp2_h12_c4_divisible_tp", ((2, 2), ("fsdp", "tensor")), 12, 4, (2, 3, 2)),
-      ("tp2_h12_c3_nondivisible_tp", ((2, 2), ("fsdp", "tensor")), 12, 3, (2, 2, 3)),
+      ("tp2_h12_c3_nondivisible_tp", ((2, 2), ("fsdp", "tensor")), 12, 3, (2, 6, 1)),
+      ("tp2_h12_c5_nondivisible_tp", ((2, 2), ("fsdp", "tensor")), 12, 5, (2, 3, 2)),
       ("tp4_h16_c4_divisible_tp", ((1, 4), ("data", "tensor")), 16, 4, (4, 4, 1)),
       ("tp4_h16_c8_divisible_tp", ((1, 4), ("data", "tensor")), 16, 8, (4, 2, 2)),
-      ("tp4_h16_c2_nondivisible_tp", ((1, 4), ("data", "tensor")), 16, 2, (4, 2, 2)),
+      ("tp4_h16_c2_nondivisible_tp", ((1, 4), ("data", "tensor")), 16, 2, (4, 4, 1)),
       ("tp4_h6_indivisible_fallback", ((1, 4), ("data", "tensor")), 6, 3, (1, 2, 3)),
   )
   def test_resolve_head_chunk_plan(self, mesh_spec, num_heads, chunk, expected):
@@ -343,8 +344,10 @@ class GroupedCarryHeadChunkingTest(parameterized.TestCase):
       lc = comp(q, k)
 
     np.testing.assert_allclose(float(lc), float(l0), rtol=1e-5, atol=1e-6)
-    ags = re.findall(r"= \S+ all-gather(?:-start)?\(", comp.as_text())
-    self.assertEmpty(ags, f"Unexpected all-gathers in Explicit MLA teacher HLO: {ags}")
+    ag_count, ag_bytes = _all_gather_stats(comp.as_text())
+    self.assertEqual(
+        ag_count, 0, f"Unexpected all-gathers in Explicit MLA teacher HLO: count={ag_count}, bytes={ag_bytes}"
+    )
 
   def test_explicit_mode_reshape_head_chunks_aligns_replicated_key(self):
     """Reusing query's HeadChunkPlan in EXPLICIT mode aligns a head-replicated key for grouped einsum."""
@@ -379,7 +382,17 @@ class GroupedCarryHeadChunkingTest(parameterized.TestCase):
       got = comp(q, k_repl)
 
     np.testing.assert_allclose(np.asarray(got), np.asarray(ref), rtol=1e-5, atol=1e-6)
-    self.assertEmpty(re.findall(r"= \S+ all-gather(?:-start)?\(", comp.as_text()))
+    ag_count, ag_bytes = _all_gather_stats(comp.as_text())
+    self.assertEqual(
+        ag_count, 0, f"Unexpected all-gathers when aligning replicated key: count={ag_count}, bytes={ag_bytes}"
+    )
+
+    # Also verify the inverse: head-replicated query (num_head_shards=1) with head-sharded key
+    # reshards before jax.lax.reshape without raising a shard-divisibility ValueError.
+    q_repl = jax.device_put(jnp.array(q_np), NamedSharding(mesh, P(None, None, None, None)))
+    with jax.set_mesh(mesh):
+      got_inv = jax.jit(run_fn)(q_repl, k_sharded)
+    np.testing.assert_allclose(np.asarray(got_inv), np.asarray(ref), rtol=1e-5, atol=1e-6)
 
 
 if __name__ == "__main__":
