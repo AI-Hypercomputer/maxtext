@@ -14,15 +14,18 @@
 
 """Unit tests for `grpo_loss_fn_nnx` and `compute_log_probs_nnx`."""
 
+import re
 import types
 import unittest
 
+from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from flax import nnx
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 pytestmark = [pytest.mark.decoupled_target]
 
@@ -79,6 +82,20 @@ def _make_grpo_batch(B=2, G=2, S=6):
       "ar_completions_segmentation": jnp.array([[0, 0, 1, 1, 1, 0]] * total, dtype=jnp.int32),
       "completions_logprobs": None,  # off-policy
   }
+
+
+def _make_loader_grpo_batch(B=2, G=2, S=6):
+  """`_make_grpo_batch` plus the loader fields `generate_offline_completions` passes through.
+
+  `prompt` and `prompt_true_length` are repeated per generation (`B * G` rows). `PadOrTrimToMaxLength` also
+  adds `prompt_segmentation` and `prompt_position`, which stay at prompt level (`B` rows).
+  """
+  data = _make_grpo_batch(B=B, G=G, S=S)
+  data["prompt"] = jnp.zeros((B * G, S), dtype=jnp.int32)
+  data["prompt_true_length"] = jnp.full((B * G, 1), 2, dtype=jnp.int32)
+  data["prompt_segmentation"] = jnp.ones((B, S), dtype=jnp.int32)
+  data["prompt_position"] = jnp.tile(jnp.arange(S, dtype=jnp.int32), (B, 1))
+  return data
 
 
 class TestGrpoLossFnNnx(unittest.TestCase):
@@ -166,12 +183,11 @@ class TestComputeLogProbsNnx(unittest.TestCase):
     self.assertEqual(log_probs.shape, (data["prompt_completions"].shape[0], data["prompt_completions"].shape[1] - 1))
 
 
-class TestGrpoTrainStepNnxGradAccum(unittest.TestCase):
+class TestGrpoTrainStepNnxGradAccum(parameterized.TestCase):
   """Gradient accumulation on the NNX GRPO step must match a single full-batch step."""
 
-  def _step(self, ga_steps):
-    """Run one `_train_step_nnx` from a fixed init; return (loss, updated policy params)."""
-    # pylint: disable=protected-access  # the test drives the internal _train_step_nnx
+  def _init(self, ga_steps, num_generations=2):
+    """Returns `(graphdef, flat_state, config)` of a fixed-init policy/reference GRPO train state."""
     policy = _MockTransformer(vocab_size=8, embed_dim=4, rngs=nnx.Rngs(0))
     # Different seed from the policy so KL(policy||reference) != 0 and the step
     # produces a real (non-zero) gradient — otherwise the equivalence check is vacuous.
@@ -184,15 +200,95 @@ class TestGrpoTrainStepNnxGradAccum(unittest.TestCase):
         gradient_accumulation_steps=ga_steps,
         gradient_clipping_threshold=0.0,
         optimizer_memory_host_offload=False,
+        num_generations=num_generations,
     )
+    return graphdef, flat_state, config
+
+  def _step(self, ga_steps, data=None, num_generations=2):
+    """Run one `_train_step_nnx` from a fixed init; return (loss, updated policy params)."""
+    # pylint: disable=protected-access  # the test drives the internal _train_step_nnx
+    graphdef, flat_state, config = self._init(ga_steps, num_generations)
     # B=2, G=2 -> 4 rows; GA=2 splits into 2 microbatches that each hold one
     # complete generation-group, so per-group advantages are unchanged and the
     # accumulated gradient must equal the full-batch gradient.
-    data = _make_grpo_batch(B=2, G=2, S=6)
+    if data is None:
+      data = _make_grpo_batch(B=2, G=2, S=6)
     new_flat, metrics = grpo_trainer._train_step_nnx(graphdef, config, None, flat_state, data)
     updated = nnx.merge(graphdef, new_flat)
     params = jax.tree_util.tree_leaves(nnx.to_pure_dict(nnx.state(updated.model, nnx.Param)))
     return float(metrics["scalar"]["learning/loss"]), params
+
+  @parameterized.named_parameters(
+      ("data_fsdp", (2, 2), ("data", "fsdp")),
+      ("fsdp", (4,), ("fsdp",)),
+  )
+  def test_batch_sharded_train_step_does_not_gather_the_batch(self, mesh_shape, mesh_axes):
+    """With GA=2 and a batch-sharded GRPO batch, the compiled `_train_step_nnx` moves no input rows."""
+    # pylint: disable=protected-access  # the test drives the internal _train_step_nnx
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices; set XLA_FLAGS=--xla_force_host_platform_device_count=4.")
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(mesh_shape), mesh_axes)
+    graphdef, flat_state, config = self._init(ga_steps=2)
+    # 8 prompts x 2 generations = 16 rows: 4 rows (2 generation groups) per device, 1 group per microbatch.
+    data = _make_loader_grpo_batch(B=8, G=2, S=6)
+    batch_sharding = NamedSharding(mesh, PartitionSpec(mesh_axes, None))
+    data = {k: None if v is None else jax.device_put(v, batch_sharding) for k, v in data.items()}
+    step = jax.jit(lambda state, batch: grpo_trainer._train_step_nnx(graphdef, config, None, state, batch))
+    with jax.set_mesh(mesh):
+      hlo = step.lower(flat_state, data).compile().as_text()
+    # Replicated params only need all-reduces of the gradients and metrics.
+    self.assertIsNone(re.search(r"all-gather|all-to-all|collective-permute", hlo))
+
+  @parameterized.named_parameters(
+      ("prompts4_g4_ga2", 4, 4, 2),
+      ("prompts2_g8_ga2", 2, 8, 2),
+      ("prompts4_g2_ga4", 4, 2, 4),
+  )
+  def test_gradient_accumulation_with_loader_prompt_level_fields(self, num_prompts, num_generations, ga_steps):
+    """GA runs on the loader batch, whose prompt-level fields have one row per prompt, and matches GA=1."""
+    data = _make_loader_grpo_batch(B=num_prompts, G=num_generations, S=6)
+    loss_full, params_full = self._step(ga_steps=1, data=data, num_generations=num_generations)
+    loss_ga, params_ga = self._step(ga_steps=ga_steps, data=data, num_generations=num_generations)
+    np.testing.assert_allclose(loss_ga, loss_full, rtol=1e-5, atol=1e-5)
+    for pf, pg in zip(params_full, params_ga):
+      np.testing.assert_allclose(np.asarray(pg), np.asarray(pf), rtol=1e-2, atol=1e-5)
+
+  @parameterized.named_parameters(
+      ("empty_prompt_fields", 0),
+      ("prompt_fields_not_a_multiple_of_prompts", 6),
+  )
+  def test_gradient_accumulation_with_buffer_sliced_prompt_fields(self, prompt_field_rows):
+    """Prompt-level fields whose row count is 0 or not a multiple of the prompt count keep the contiguous split.
+
+    The training loop slices every leaf of the generation buffer to the batch size on its own, so prompt-level
+    fields can arrive with any row count.
+    """
+    data = _make_loader_grpo_batch(B=4, G=2, S=6)
+    data["prompt_segmentation"] = jnp.ones((prompt_field_rows, 6), dtype=jnp.int32)
+    data["prompt_position"] = jnp.zeros((prompt_field_rows, 6), dtype=jnp.int32)
+    loss_full, params_full = self._step(ga_steps=1, data=data)
+    loss_ga, params_ga = self._step(ga_steps=2, data=data)
+    np.testing.assert_allclose(loss_ga, loss_full, rtol=1e-5, atol=1e-5)
+    for pf, pg in zip(params_full, params_ga):
+      np.testing.assert_allclose(np.asarray(pg), np.asarray(pf), rtol=1e-2, atol=1e-5)
+
+  def test_gradient_accumulation_matches_single_shot_with_distinct_rewards(self):
+    """GA=2 over 4 prompts with distinct completion lengths (so distinct rewards) matches the full batch.
+
+    With equal rewards every advantage is 0 and a microbatch split that mixes generation groups would go
+    unnoticed. Here the length reward differs within each group, so mixing groups changes the advantages.
+    Group lengths are (1, 2), (1, 3), (1, 3), (1, 2): groups {0, 1} | {2, 3} and {0, 2} | {1, 3} both put 7
+    completion tokens in each microbatch, so the token-weighted accumulation equals the full-batch mean of
+    per-example losses, while a row interleave would flip 6 of the 8 advantages.
+    """
+    data = _make_grpo_batch(B=4, G=2, S=6)
+    lengths = (1, 2, 1, 3, 1, 3, 1, 2)
+    data["ar_completions_segmentation"] = jnp.array([[0, 0] + [1] * n + [0] * (4 - n) for n in lengths], dtype=jnp.int32)
+    loss_full, params_full = self._step(ga_steps=1, data=data)
+    loss_ga, params_ga = self._step(ga_steps=2, data=data)
+    np.testing.assert_allclose(loss_ga, loss_full, rtol=1e-5, atol=1e-5)
+    for pf, pg in zip(params_full, params_ga):
+      np.testing.assert_allclose(np.asarray(pg), np.asarray(pf), rtol=1e-2, atol=1e-5)
 
   def test_gradient_accumulation_matches_single_shot(self):
     loss_full, params_full = self._step(ga_steps=1)
@@ -214,6 +310,67 @@ class TestGrpoTrainStepNnxGradAccum(unittest.TestCase):
     # (wrong normalization) would be a gross mismatch, so this tolerance still catches it.
     for pf, pg in zip(params_full, params_ga):
       np.testing.assert_allclose(np.asarray(pg), np.asarray(pf), rtol=1e-2, atol=1e-5)
+
+
+class TestReshapeToGrpoMicrobatches(parameterized.TestCase):
+  """`reshape_to_grpo_microbatches` keeps generation groups whole and the batch-sharded scan local."""
+
+  @parameterized.named_parameters(
+      ("g2_m2", 8, 2, 2),
+      ("g4_m2", 8, 4, 2),
+      ("g2_m3", 6, 2, 3),
+      ("g4_m4", 16, 4, 4),
+  )
+  def test_microbatches_hold_whole_generation_groups(self, num_prompts, num_generations, num_microbatches):
+    """Every microbatch is a set of whole, in-order groups and together they cover every row once."""
+    rows = jnp.arange(num_prompts * num_generations)
+    microbatches = np.asarray(grpo_trainer.reshape_to_grpo_microbatches(rows, num_microbatches, num_generations))
+    self.assertEqual(microbatches.shape, (num_microbatches, rows.shape[0] // num_microbatches))
+    groups = microbatches.reshape(num_microbatches, -1, num_generations)
+    # Each group is G consecutive rows of one prompt, starting at a group boundary.
+    np.testing.assert_array_equal(groups % num_generations, np.broadcast_to(np.arange(num_generations), groups.shape))
+    np.testing.assert_array_equal(np.diff(groups, axis=-1), 1)
+    np.testing.assert_array_equal(np.sort(microbatches.ravel()), np.asarray(rows))
+
+  def test_prompt_level_rows_follow_their_generation_group(self):
+    """With one row per prompt, prompt `j` lands in the same microbatch as its completions."""
+    num_prompts, num_generations, num_microbatches = 8, 4, 2
+    completions = grpo_trainer.reshape_to_grpo_microbatches(
+        jnp.arange(num_prompts * num_generations), num_microbatches, num_generations
+    )
+    prompts = grpo_trainer.reshape_to_grpo_microbatches(jnp.arange(num_prompts), num_microbatches, 1)
+    np.testing.assert_array_equal(np.asarray(completions)[:, ::num_generations] // num_generations, np.asarray(prompts))
+
+  def test_trailing_axes_are_preserved(self):
+    """Non-batch axes ride along unchanged with their rows."""
+    batch = jnp.arange(8 * 3).reshape(8, 3)
+    microbatches = grpo_trainer.reshape_to_grpo_microbatches(batch, 2, 2)
+    row_ids = grpo_trainer.reshape_to_grpo_microbatches(jnp.arange(8), 2, 2)
+    np.testing.assert_array_equal(np.asarray(microbatches), np.asarray(batch)[np.asarray(row_ids)])
+
+  @parameterized.named_parameters(
+      ("data_fsdp", (2, 2), ("data", "fsdp")),
+      ("fsdp", (4,), ("fsdp",)),
+  )
+  def test_batch_sharded_microbatch_scan_has_no_all_gather(self, mesh_shape, mesh_axes):
+    """Scanning over microbatches of a batch-sharded GRPO batch must not gather the batch."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices; set XLA_FLAGS=--xla_force_host_platform_device_count=4.")
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(mesh_shape), mesh_axes)
+    num_generations, num_microbatches = 2, 2
+    batch = 2 * num_microbatches * num_generations * 4  # 2 prompts per microbatch per device
+    tokens = jax.device_put(
+        jnp.arange(batch * 8, dtype=jnp.int32).reshape(batch, 8),
+        NamedSharding(mesh, PartitionSpec(mesh_axes, None)),
+    )
+
+    def scan_microbatches(x):
+      """Sums each microbatch, as the GRPO step scans over `reshape_to_grpo_microbatches` output."""
+      microbatches = grpo_trainer.reshape_to_grpo_microbatches(x, num_microbatches, num_generations)
+      return jax.lax.scan(lambda c, mb: (c + jnp.sum(mb), None), jnp.int32(0), microbatches)[0]
+
+    hlo = jax.jit(scan_microbatches).lower(tokens).compile().as_text()
+    self.assertIsNone(re.search(r"all-gather|all-to-all|collective-permute", hlo))
 
 
 class TestPathwaysReshardNnxScanLayersFalse(unittest.TestCase):
