@@ -22,6 +22,7 @@ import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.core import qsa_pallas as m3_qsa_pallas
 from maxtext.m3.core.sharding import DefaultSharding, Sharding, TensorType
 
 
@@ -125,10 +126,67 @@ def compute_qsa_doc_start(segment_ids: jax.Array) -> jax.Array:
   return jax.vmap(_row_doc_start)(segment_ids)
 
 
-def pack_qsa_block_mask_32bit(selected_block_indices: jax.Array, num_words: int) -> jax.Array:
+def pack_qsa_block_mask_32bit_vpu(selected_block_indices: jax.Array, num_words: int) -> jax.Array:
+  """Packs `(..., topk)` block indices into `(..., num_words)` `uint32` bitmaps on TensorCore VPU (zero scatter)."""
+  orig_shape = selected_block_indices.shape
+  if selected_block_indices.size == 0 or num_words <= 0:
+    return jnp.zeros((*orig_shape[:-1], max(0, num_words)), dtype=jnp.uint32)
+  max_block = num_words * 32
+  n_total = math.prod(orig_shape[:-1])
+  topk_dim = orig_shape[-1]
+
+  rows_2d = jnp.reshape(jax.lax.stop_gradient(selected_block_indices), (n_total, topk_dim))
+  row_chunk = min(512, n_total)
+  pad_rows = (row_chunk - (n_total % row_chunk)) % row_chunk
+  if pad_rows > 0:
+    rows_2d = jnp.pad(rows_2d, ((0, pad_rows), (0, 0)), constant_values=-1)
+  n_padded = rows_2d.shape[0]
+  num_row_chunks = n_padded // row_chunk
+  rows_3d = jnp.reshape(rows_2d, (num_row_chunks, row_chunk, topk_dim))
+
+  def _pack_row_chunk(_: None, chunk_idx: jax.Array) -> tuple[None, jax.Array]:
+    # Transpose (row_chunk, topk_dim) -> (topk_dim, row_chunk) so `row_chunk` sits on the
+    # 128-lane VPU minor axis and `bitwise_or.reduce` contracts the major axis (`axis=0`)
+    # vertically instead of emitting a cross-lane reduction (`select_reduce_fusion`).
+    idx_t = jnp.transpose(chunk_idx, (1, 0))
+    valid = (idx_t >= 0) & (idx_t < max_block)
+    safe_idx = jnp.where(valid, idx_t.astype(jnp.int32), -1)
+    word_off = jnp.where(valid, safe_idx >> 5, -1)
+    bit_u32 = jnp.where(valid, jnp.uint32(1) << (safe_idx & 31).astype(jnp.uint32), jnp.uint32(0))
+    word_parts = []
+    for w_start in range(0, num_words, 256):
+      w_len = min(256, num_words - w_start)
+      w_ids = jnp.arange(w_start, w_start + w_len, dtype=jnp.int32)[None, :, None]
+      part_wr = jnp.bitwise_or.reduce(
+          jnp.where(word_off[:, None, :] == w_ids, bit_u32[:, None, :], jnp.uint32(0)),
+          axis=0,
+      )
+      word_parts.append(jnp.transpose(part_wr, (1, 0)))
+    return None, (word_parts[0] if len(word_parts) == 1 else jnp.concatenate(word_parts, axis=-1))
+
+  if num_row_chunks == 1:
+    _, out_2d = _pack_row_chunk(None, rows_3d[0])
+  else:
+    _, out_3d = jax.lax.scan(_pack_row_chunk, None, rows_3d)
+    out_2d = jnp.reshape(out_3d, (n_padded, num_words))
+  return jnp.reshape(out_2d[:n_total], (*orig_shape[:-1], num_words))
+
+
+def pack_qsa_block_mask_32bit(
+    selected_block_indices: jax.Array,
+    num_words: int,
+    *,
+    assume_unique: bool = False,
+) -> jax.Array:
   """Packs document-local selected_block_indices (B, S, topk) into a carry-free 32-bit uint32 bitmap (B, S, num_words)."""
+  del assume_unique
   if num_words <= 0:
     raise ValueError(f"Expected num_words > 0, got {num_words}.")
+  if selected_block_indices.size == 0:
+    return jnp.zeros((*selected_block_indices.shape[:-1], num_words), dtype=jnp.uint32)
+  if num_words <= 2048 and m3_kernels.is_tpu_mesh():
+    return pack_qsa_block_mask_32bit_vpu(selected_block_indices, num_words)
+
   idx = jax.lax.stop_gradient(selected_block_indices).astype(jnp.int32)
   max_block = num_words * 32
   valid = (idx >= 0) & (idx < max_block)
@@ -173,6 +231,9 @@ def flash_block_sparse_attention(
     block_kv: int | None = None,
     sharding: Sharding | None = None,
     kv_sharded_on_length: bool = False,
+    attention_kernel: str = "jax",
+    pallas_bkv: int = 0,
+    pallas_bkv_dkv: int = 0,
 ) -> jax.Array:
   """Runs tiled online-softmax FlashAttention with a packed 32-bit block bitmap and LSE custom_vjp."""
   b, s, h_q, d = query_states.shape
@@ -207,14 +268,12 @@ def flash_block_sparse_attention(
 
   fast_unpacked = unpacked and (pad_len == 0) and (s % c == 0) and (b_kv % (32 * c) == 0)
   num_words = max(1, (s_pad // c) // 32) if fast_unpacked else max(1, (num_blocks + 31) // 32)
-  packed_mask = pack_qsa_block_mask_32bit(selected_block_indices, num_words)
 
   q, k, v = query_states, key_states, value_states
   if pad_len > 0:
     q = jnp.pad(q, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
     k = jnp.pad(k, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
     v = jnp.pad(v, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
-    packed_mask = jnp.pad(packed_mask, ((0, 0), (0, pad_len), (0, 0)))
     seg = jnp.pad(seg, ((0, 0), (0, pad_len)), constant_values=0)
     local_pos = jnp.pad(local_pos, ((0, 0), (0, pad_len)), constant_values=0)
 
@@ -237,11 +296,39 @@ def flash_block_sparse_attention(
       v = jnp.repeat(v, rep, axis=2)
       tp_spec = head_axes
 
+  shmap_mesh = ctx.shmap_mesh
+  is_tpu_qsa = m3_kernels.is_tpu_mesh(shmap_mesh)
+  pallas_eligible = (
+      attention_kernel == "pallas"
+      and is_tpu_qsa
+      and unpacked
+      and pad_len == 0
+      and c == 4
+      and s_pad >= 128
+      and s_pad % 128 == 0
+      and d % 128 == 0
+      and (h_q % k.shape[2] == 0)
+      and tp_spec is None
+  )
   length_axes = get_length_mesh_axes(sharding_obj) if use_sharding else ()
   q_seq_shards = math.prod(mesh.shape[ax] for ax in length_axes) if length_axes else 1
-  use_q_seq_shard_map = bool(length_axes) and s_pad % (q_seq_shards * b_q) == 0
+  min_q_shard_tile = 128 if (pallas_eligible and block_q is None) else b_q
+  use_q_seq_shard_map = bool(length_axes) and s_pad % (q_seq_shards * min_q_shard_tile) == 0
   length_spec: tuple[str, ...] | None = length_axes if use_q_seq_shard_map else None
-  shmap_mesh = ctx.shmap_mesh
+
+  s_q_loc_expected = s_pad // (q_seq_shards if use_q_seq_shard_map else 1)
+  batch_shards = math.prod(mesh.shape[ax] for ax in b_spec) if b_spec is not None else 1
+  b_loc_expected = b // batch_shards
+  pallas_bkv_q = m3_qsa_pallas.choose_bkv(s_pad, int(pallas_bkv or 0))
+  pallas_bkv_dkv = m3_qsa_pallas.choose_bkv(s_pad, int(pallas_bkv_dkv or 0))
+  min_pallas_bkv = min(pallas_bkv_q, pallas_bkv_dkv)
+  use_pallas_qsa = (
+      pallas_eligible
+      and s_q_loc_expected >= 128
+      and s_q_loc_expected % 128 == 0
+      and b_loc_expected * (s_q_loc_expected // 128) * (s_pad // min_pallas_bkv) <= 131072
+  )
+  run_in_shard_map = use_q_seq_shard_map or (use_pallas_qsa and use_sharding)
 
   def _constrain_outer(x: jax.Array, *axes: tuple[str, ...] | None) -> jax.Array:
     if not use_sharding or (b_spec is None and tp_spec is None and length_spec is None):
@@ -249,9 +336,24 @@ def flash_block_sparse_attention(
     return ctx.constrain(x, jax.sharding.PartitionSpec(*axes))
 
   def _constrain(x: jax.Array, *axes: tuple[str, ...] | None) -> jax.Array:
-    if use_q_seq_shard_map or not use_sharding or (b_spec is None and tp_spec is None):
+    if run_in_shard_map or not use_sharding or (b_spec is None and tp_spec is None):
       return x
     return ctx.constrain(x, jax.sharding.PartitionSpec(*axes))
+
+  pspec = jax.sharding.PartitionSpec
+  if use_q_seq_shard_map and pad_len == 0:
+    sbi_sh = _constrain_outer(selected_block_indices, b_spec, length_spec, None)
+    packed_mask = jax.shard_map(
+        lambda idx_sh: pack_qsa_block_mask_32bit(idx_sh, num_words, assume_unique=True),
+        mesh=shmap_mesh,
+        in_specs=pspec(b_spec, length_spec, None),
+        out_specs=pspec(b_spec, length_spec, None),
+        check_vma=False,
+    )(sbi_sh)
+  else:
+    packed_mask = pack_qsa_block_mask_32bit(selected_block_indices, num_words, assume_unique=True)
+    if pad_len > 0:
+      packed_mask = jnp.pad(packed_mask, ((0, 0), (0, pad_len), (0, 0)))
 
   use_sharded_kv = kv_sharded_on_length and use_q_seq_shard_map and pad_len == 0
   kv_seq_spec: tuple[str, ...] | None = length_spec if use_sharded_kv else None
@@ -260,7 +362,10 @@ def flash_block_sparse_attention(
   q = _constrain_outer(q, b_spec, length_spec, tp_spec, None)
   k = _constrain_outer(k, b_spec, kv_seq_spec, tp_spec, None)
   v = _constrain_outer(v, b_spec, kv_seq_spec, tp_spec, None)
-  packed_mask = checkpoint_name(_constrain_outer(packed_mask, b_spec, length_spec, None), "qsa_packed_mask")
+  packed_mask = checkpoint_name(
+      jax.lax.stop_gradient(_constrain_outer(packed_mask, b_spec, length_spec, None)),
+      "qsa_packed_mask",
+  )
   seg_q = _constrain_outer(seg, b_spec, length_spec)
   local_pos_q = _constrain_outer(local_pos, b_spec, length_spec)
   seg_k = _constrain_outer(seg, b_spec, None)
@@ -270,6 +375,14 @@ def flash_block_sparse_attention(
     local_pos_k = checkpoint_name(local_pos_k, "qsa_local_pos")
 
   words_per_kv_tile = max(1, (b_kv // c) // 32)
+  if use_pallas_qsa:
+    m3_kernels.log_kernel_dispatch(
+        f"qsa_pallas_sq{s_q_loc_expected}_skv{s_pad}_bkv{pallas_bkv_q}_{pallas_bkv_dkv}"
+        f"_cp{q_seq_shards if use_q_seq_shard_map else 1}",
+        f"QSA Pallas FlashAttention(s_q_loc={s_q_loc_expected}, s_kv={s_pad}, "
+        f"bkv={pallas_bkv_q}, bkv_dkv={pallas_bkv_dkv}, "
+        f"cp_shards={q_seq_shards if use_q_seq_shard_map else 1})",
+    )
 
   def _q_tile_offset(num_q_tiles: int) -> jax.Array:
     if not use_q_seq_shard_map:
@@ -512,8 +625,35 @@ def flash_block_sparse_attention(
         tp_spec,
         None,
     )
-    lse = _constrain(lse_tiled.transpose(1, 0, 2, 3, 4), b_spec, None, tp_spec, None, None)
+    lse = _constrain(lse_tiled.transpose(1, 0, 2, 3, 4), b_spec, None, None, tp_spec, None)
     return out, lse
+
+  def _gather_pallas_kv_bhkd(k_sh: jax.Array, v_sh: jax.Array) -> tuple[jax.Array, jax.Array]:
+    if not use_sharded_kv:
+      return jnp.transpose(k_sh, (0, 2, 1, 3)), jnp.transpose(v_sh, (0, 2, 1, 3))
+    b_l, s_l, h_l, d_l = k_sh.shape
+    kv_b2hsd = jnp.transpose(jnp.stack([k_sh, v_sh], axis=1), (0, 1, 3, 2, 4))
+    kv_ag = jax.lax.all_gather(jnp.reshape(kv_b2hsd, (b_l * 2 * h_l * s_l, d_l)), length_axes, axis=0, tiled=False)
+    kv_6d = jnp.reshape(kv_ag, (q_seq_shards, b_l, 2, h_l, s_l, d_l))
+    kv_bhksd = jnp.reshape(jnp.transpose(kv_6d, (1, 2, 3, 0, 4, 5)), (b_l, 2, h_l, q_seq_shards * s_l, d_l))
+    return kv_bhksd[:, 0], kv_bhksd[:, 1]
+
+  def _scatter_pallas_dkv_bhkd(
+      dk_bhkd: jax.Array,
+      dv_bhkd: jax.Array,
+      s_l: int,
+  ) -> tuple[jax.Array, jax.Array]:
+    if not use_sharded_kv:
+      return jnp.transpose(dk_bhkd, (0, 2, 1, 3)), jnp.transpose(dv_bhkd, (0, 2, 1, 3))
+    b_l, h_l, _, d_l = dk_bhkd.shape
+    dkv_6d = jnp.reshape(jnp.stack([dk_bhkd, dv_bhkd], axis=1), (b_l, 2, h_l, q_seq_shards, s_l, d_l))
+    dkv_3d = jnp.reshape(jnp.transpose(dkv_6d, (3, 0, 1, 2, 4, 5)), (q_seq_shards, b_l * 2 * h_l * s_l, d_l))
+    dkv_sh = jax.lax.psum_scatter(dkv_3d, length_axes, scatter_dimension=0, tiled=False)
+    dkv_b2shd = jnp.transpose(jnp.reshape(dkv_sh, (b_l, 2, h_l, s_l, d_l)), (0, 1, 3, 2, 4))
+    return dkv_b2shd[:, 0], dkv_b2shd[:, 1]
+
+  pallas_cp_axis = length_axes[0] if (use_q_seq_shard_map and len(length_axes) == 1 and q_seq_shards >= 2) else None
+  pallas_cp_size = q_seq_shards if pallas_cp_axis is not None else 1
 
   @jax.custom_vjp
   def _kernel(
@@ -526,6 +666,22 @@ def flash_block_sparse_attention(
       seg_k_in: jax.Array,
       lpos_k_in: jax.Array,
   ) -> jax.Array:
+    if use_pallas_qsa:
+      k_bhkd, v_bhkd = _gather_pallas_kv_bhkd(k_in, v_in)
+      out, _ = m3_qsa_pallas.qsa_pallas_fwd(
+          q_in,
+          k_bhkd,
+          v_bhkd,
+          pmask,
+          _q_tile_offset(q_in.shape[1]),
+          scale=scale,
+          interpret=False,
+          cp_axis=pallas_cp_axis,
+          cp_size=pallas_cp_size,
+          kv_is_bhkd=True,
+          bkv=pallas_bkv_q,
+      )
+      return _constrain(out, b_spec, None, tp_spec, None)
     out, _ = _fwd_impl(q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in)
     return out
 
@@ -539,7 +695,25 @@ def flash_block_sparse_attention(
       seg_k_in: jax.Array,
       lpos_k_in: jax.Array,
   ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    out, lse = _fwd_impl(q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in)
+    if use_pallas_qsa:
+      k_bhkd, v_bhkd = _gather_pallas_kv_bhkd(k_in, v_in)
+      out, lse = m3_qsa_pallas.qsa_pallas_fwd(
+          q_in,
+          k_bhkd,
+          v_bhkd,
+          pmask,
+          _q_tile_offset(q_in.shape[1]),
+          scale=scale,
+          interpret=False,
+          cp_axis=pallas_cp_axis,
+          cp_size=pallas_cp_size,
+          kv_is_bhkd=True,
+          bkv=pallas_bkv_q,
+      )
+      out = _constrain(out, b_spec, None, tp_spec, None)
+      lse = _constrain(lse, b_spec, tp_spec, None)
+    else:
+      out, lse = _fwd_impl(q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in)
     out = checkpoint_name(out, "context")
     lse = checkpoint_name(lse, "context")
     return out, (q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in, out, lse)
@@ -549,6 +723,32 @@ def flash_block_sparse_attention(
       do: jax.Array,
   ) -> tuple[jax.Array, jax.Array, jax.Array, None, None, None, None, None]:
     q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in, out, lse = res
+    if use_pallas_qsa:
+      k_bhkd, v_bhkd = _gather_pallas_kv_bhkd(k_in, v_in)
+      dq, dk_bhkd, dv_bhkd = m3_qsa_pallas.qsa_pallas_bwd(
+          q_in,
+          k_bhkd,
+          v_bhkd,
+          out,
+          lse,
+          do,
+          pmask,
+          _q_tile_offset(q_in.shape[1]),
+          scale=scale,
+          interpret=False,
+          cp_axis=pallas_cp_axis,
+          cp_size=pallas_cp_size,
+          kv_is_bhkd=True,
+          bkv=pallas_bkv_q,
+          bkv_dkv=pallas_bkv_dkv,
+      )
+      dq = _constrain(dq, b_spec, None, tp_spec, None)
+      dk, dv = _scatter_pallas_dkv_bhkd(
+          dk_bhkd.astype(k_in.dtype),
+          dv_bhkd.astype(v_in.dtype),
+          q_in.shape[1],
+      )
+      return dq, dk, dv, None, None, None, None, None
     (
         b_loc,
         s_q_loc,
@@ -705,22 +905,22 @@ def flash_block_sparse_attention(
     return dq, dk, dv, None, None, None, None, None
 
   _kernel.defvjp(_fwd, _bwd)
-  if use_q_seq_shard_map:
-    pspec = jax.sharding.PartitionSpec
+  if run_in_shard_map:
+    shmap_len = length_spec if use_q_seq_shard_map else None
     out_pad = jax.shard_map(
         _kernel,
         mesh=shmap_mesh,
         in_specs=(
-            pspec(b_spec, length_spec, tp_spec, None),
+            pspec(b_spec, shmap_len, tp_spec, None),
             pspec(b_spec, kv_seq_spec, tp_spec, None),
             pspec(b_spec, kv_seq_spec, tp_spec, None),
-            pspec(b_spec, length_spec, None),
-            pspec(b_spec, length_spec),
-            pspec(b_spec, length_spec),
+            pspec(b_spec, shmap_len, None),
+            pspec(b_spec, shmap_len),
+            pspec(b_spec, shmap_len),
             pspec(b_spec, None),
             pspec(b_spec, None),
         ),
-        out_specs=pspec(b_spec, length_spec, tp_spec, None),
+        out_specs=pspec(b_spec, shmap_len, tp_spec, None),
         check_vma=False,
     )(q, k, v, packed_mask, seg_q, local_pos_q, seg_k, local_pos_k)
   else:
