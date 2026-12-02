@@ -46,7 +46,6 @@ DEFAULT_CLOUD_RUNNERS = {
 }
 
 SPLIT_CPU_RUNNERS = {
-    "cpu-integration": "linux-x86-n2-32",
     "cpu-post-training-unit": "linux-x86-n4-16",
     "cpu-post-training-integration": "linux-x86-n4-16",
 }
