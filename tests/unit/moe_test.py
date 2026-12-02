@@ -13,6 +13,7 @@
 # limitations under the License.
 """Mixture of Experts (MoE) tests."""
 
+import contextlib
 import functools
 import hashlib
 import re
@@ -38,6 +39,7 @@ from maxtext.common.common_types import Config, DType, DecoderBlockType, MODEL_M
 from maxtext.configs import pyconfig
 from maxtext.configs import types as maxtext_types
 from maxtext.kernels.megablox import ops as mblx_ops
+from maxtext.layers import attentions
 from maxtext.layers import linears
 from maxtext.layers import moe
 from maxtext.layers import nnx_wrappers
@@ -45,6 +47,7 @@ from maxtext.layers import quantizations
 from maxtext.layers.moe import _all_gather_quantized_payload, _moe_combine_psum_scatter
 from maxtext.layers.initializers import NdInitializer, nd_dense_init, variable_to_logically_partitioned
 from maxtext.layers.quantizations import Fp8Quantization, WeightQuantConfig, configure_quantization
+from maxtext.trainers.pre_train import train
 from maxtext.utils import max_logging, maxtext_utils, sharding
 from maxtext.utils.sharding import remove_expert_from_partition_spec
 from tests.unit.moe_megatron_aux_loss_test import _tiny_deepseek_config
@@ -8322,6 +8325,596 @@ class MoeFsdpBackwardReduceScatterTpuTest(_MoeFsdpBackwardReduceScatterBase):
     for sub_name, emb_dim in (("non16_bf16_scan_tpu", 36 * n_dev), ("aligned128_bf16_scan_tpu", 128 * n_dev)):
       with self.subTest(case=sub_name):
         self._run_scan_case(sub_name, emb_dim, extra_cfg=tokamax)
+
+
+class LiveMoeDroppedFracPipelineTest(parameterized.TestCase):
+  """Tests live moe.py -> train.py `moe_dropped_frac` telemetry and pytree consistency."""
+
+  def test_live_moe_dropped_frac_pipeline_producer_to_consumer(self):
+    """Proves non-mocked live moe.py -> train.py 'moe_dropped_frac' telemetry pipeline."""
+    mesh = Mesh(np.array(jax.devices()[:1]), ("fsdp",))
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        model_name="deepseek4.1-flash",
+        override_model_config=True,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_mlp_dim=32,
+        base_moe_mlp_dim=32,
+        base_emb_dim=64,
+        sparse_matmul=False,
+        skip_jax_distributed_system=True,
+    )
+    object.__setattr__(cfg, "ragged_buffer_factor", 1.0)
+    with mesh:
+      moe_block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=attentions.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("expert", "embed", "mlp"),
+          rngs=nnx.Rngs(params=0),
+          intermediate_dim=32,
+      )
+      b, s = 2, 8
+      inputs = jnp.ones((b, s, 64), dtype=jnp.float32)
+
+      # Positive test: with log_moe_dropped_frac=True, moe_dropped_frac is sowed and logged at step 0.
+      object.__setattr__(cfg, "log_moe_dropped_frac", True)
+      moe_block(inputs)
+      intermediates = nnx.state(moe_block, nnx.Intermediate).to_pure_dict()
+      dropped_values = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertGreater(len(dropped_values), 0, "moe_dropped_frac should be sowed by RoutedMoE")
+      dropped_frac = jnp.concatenate([x.astype(jnp.float32) for x in dropped_values])
+      metrics = {"moe_dropped_frac": dropped_frac}
+      log_line = train._maybe_log_step0_moe_dropped_frac(cfg, step=0, start_step=0, metrics=metrics)  # pylint: disable=protected-access
+      self.assertIsNotNone(log_line)
+      self.assertIn("MOE_DROPPED_FRAC step=0", log_line)
+      self.assertIn("ragged_buffer_factor=1.0", log_line)
+
+      # Negative Control 1: step != start_step emits None (strictly step-0 only).
+      self.assertIsNone(train._maybe_log_step0_moe_dropped_frac(cfg, step=1, start_step=0, metrics=metrics))  # pylint: disable=protected-access
+
+      # Negative Control 2: with log_moe_dropped_frac=False, moe_dropped_frac is NOT sowed.
+      moe_block_clean = moe.RoutedMoE(
+          config=cfg,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=attentions.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("expert", "embed", "mlp"),
+          rngs=nnx.Rngs(params=0),
+          intermediate_dim=32,
+      )
+      object.__setattr__(cfg, "log_moe_dropped_frac", False)
+      moe_block_clean(inputs)
+      intermediates_clean = nnx.state(moe_block_clean, nnx.Intermediate).to_pure_dict()
+      dropped_clean = maxtext_utils.collect_intermediates_by_suffix(intermediates_clean, "moe_dropped_frac")
+      self.assertEqual(len(dropped_clean), 0)
+
+  @parameterized.product(
+      use_ring_of_experts=[True],
+      log_moe_dropped_frac=[False, True],
+      num_moe_token_chunks=[1],
+  )
+  def test_sparse_matmul_dropped_frac_pytree_across_ring_and_chunks(
+      self,
+      use_ring_of_experts: bool,
+      log_moe_dropped_frac: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Verifies RouteOutput.dropped_frac pytree/shape across probe flag on ring_of_experts."""
+    self._run_sparse_matmul_dropped_frac_pytree_case(
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=log_moe_dropped_frac,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  @parameterized.parameters(
+      (False, False, 1),
+      (False, False, 2),
+      (False, True, 1),
+      (False, True, 2),
+      (True, False, 2),
+      (True, True, 2),
+  )
+  @pytest.mark.scheduled_only
+  def test_sparse_matmul_dropped_frac_pytree_across_ring_and_chunks_scheduled(
+      self,
+      use_ring_of_experts: bool,
+      log_moe_dropped_frac: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Scheduled: non-ring and multi-chunk variants of dropped_frac pytree verification."""
+    self._run_sparse_matmul_dropped_frac_pytree_case(
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=log_moe_dropped_frac,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  def _run_sparse_matmul_dropped_frac_pytree_case(
+      self,
+      *,
+      use_ring_of_experts: bool,
+      log_moe_dropped_frac: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Helper verifying RouteOutput.dropped_frac pytree/shape for one parameter tuple."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to sweep EP and chunked dropped_frac pytrees.")
+    n_fsdp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        f"dropped_frac_ring_{use_ring_of_experts}_log_{log_moe_dropped_frac}_chunks_{num_moe_token_chunks}",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=use_ring_of_experts,
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=log_moe_dropped_frac,
+        num_moe_token_chunks=num_moe_token_chunks,
+        ragged_buffer_factor=0.5,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    ra2a_ctx = (
+        contextlib.nullcontext()
+        if use_ring_of_experts
+        else mock.patch.object(
+            jax.lax,
+            "ragged_all_to_all",
+            side_effect=RequiredRaggedBufferFactorTest._cpu_ragged_all_to_all,  # pylint: disable=protected-access
+        )
+    )
+    with (
+        jax.set_mesh(mesh),
+        nn_partitioning.axis_rules(cfg.logical_axis_rules),
+        ra2a_ctx,
+    ):
+      out, _, _ = block(x)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      if log_moe_dropped_frac:
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0].shape, (1,))
+        val = float(dropped[0][0])
+        self.assertGreaterEqual(val, 0.0)
+        self.assertLessEqual(val, 1.0)
+      else:
+        self.assertEqual(len(dropped), 0)
+
+  @parameterized.product(
+      use_ring_of_experts=[True],
+      num_moe_token_chunks=[1],
+  )
+  def test_sparse_matmul_dropped_frac_skewed_routing_positive_analytic(
+      self,
+      use_ring_of_experts: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Asserts exact positive analytical drop fraction (0.75) under skewed routing."""
+    self._run_sparse_matmul_dropped_frac_skewed_analytic_case(
+        use_ring_of_experts=use_ring_of_experts,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  @parameterized.parameters((False, 1), (False, 2), (True, 2))
+  @pytest.mark.scheduled_only
+  def test_sparse_matmul_dropped_frac_skewed_routing_positive_analytic_scheduled(
+      self,
+      use_ring_of_experts: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Scheduled: non-ring and multi-chunk skewed analytical drop-fraction variants."""
+    self._run_sparse_matmul_dropped_frac_skewed_analytic_case(
+        use_ring_of_experts=use_ring_of_experts,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  def _run_sparse_matmul_dropped_frac_skewed_analytic_case(
+      self,
+      *,
+      use_ring_of_experts: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Helper asserting exact 0.75 drop fraction under skewed routing."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to exercise skewed EP drop fraction.")
+    n_fsdp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        f"dropped_frac_skew_{use_ring_of_experts}_chunks_{num_moe_token_chunks}",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=use_ring_of_experts,
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=True,
+        num_moe_token_chunks=num_moe_token_chunks,
+        ragged_buffer_factor=0.5,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    ra2a_ctx = (
+        contextlib.nullcontext()
+        if use_ring_of_experts
+        else mock.patch.object(
+            jax.lax,
+            "ragged_all_to_all",
+            side_effect=RequiredRaggedBufferFactorTest._cpu_ragged_all_to_all,  # pylint: disable=protected-access
+        )
+    )
+    with (
+        jax.set_mesh(mesh),
+        nn_partitioning.axis_rules(cfg.logical_axis_rules),
+        ra2a_ctx,
+    ):
+      out, _, _ = block(x, forced_routed_experts=forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      # Routing all tokens to {0, 1} across 4 experts yields load=1.0 per active expert;
+      # ragged_buffer_factor=0.5 caps capacity at 0.25, dropping 3/4 = 0.75 of assignments.
+      self.assertAlmostEqual(float(dropped[0][0]), 0.75, places=5)
+
+  def test_sparse_matmul_dropped_frac_cp_as_ep_multiaxis(self):
+    """Verifies global_dropped_frac handles multi-axis tuple EP names (`cp-as-ep`)."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to exercise cp-as-ep multi-axis EP.")
+    n_fsdp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        "dropped_frac_cp_as_ep",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=True,
+        use_ring_of_experts=True,
+        log_moe_dropped_frac=True,
+        custom_mesh_and_rule="cp-as-ep",
+        ragged_buffer_factor=0.5,
+        ici_context_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp"), "context", None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out, _, _ = block(x, forced_routed_experts=forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      self.assertAlmostEqual(float(dropped[0][0]), 0.75, places=5)
+
+  @parameterized.product(use_ring_of_experts=[True])
+  def test_sparse_matmul_dropped_frac_skewed_dp_shards(self, use_ring_of_experts: bool):
+    """Verifies global_dropped_frac reduces across data-parallel shards with different drop rates."""
+    self._run_sparse_matmul_dropped_frac_skewed_dp_shards_case(use_ring_of_experts=use_ring_of_experts)
+
+  @parameterized.product(use_ring_of_experts=[False])
+  @pytest.mark.scheduled_only
+  def test_sparse_matmul_dropped_frac_skewed_dp_shards_scheduled(self, use_ring_of_experts: bool):
+    """Scheduled: non-ring ragged_all_to_all variant of DP-skewed global_dropped_frac reduction."""
+    self._run_sparse_matmul_dropped_frac_skewed_dp_shards_case(use_ring_of_experts=use_ring_of_experts)
+
+  def _run_sparse_matmul_dropped_frac_skewed_dp_shards_case(self, *, use_ring_of_experts: bool):
+    """Helper verifying DP-skewed global_dropped_frac reduction."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to exercise DP=2 x EP=2 skewed drop rates.")
+    n_dp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        f"dropped_frac_dp_skew_{use_ring_of_experts}",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=use_ring_of_experts,
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=True,
+        ragged_buffer_factor=0.5,
+        ici_data_parallelism=n_dp,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    half = bsz // 2
+    balanced_pair = jnp.array(
+        [[0, 1], [2, 3], [0, 1], [2, 3], [0, 1], [2, 3], [0, 1], [2, 3]],
+        dtype=jnp.int32,
+    )
+    f_dp0 = jnp.broadcast_to(balanced_pair, (half, cfg.max_target_length, 2))
+    f_dp1 = jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz - half, cfg.max_target_length, 2))
+    forced = jax.device_put(jnp.concatenate([f_dp0, f_dp1], axis=0), batch_sharding)
+    ra2a_ctx = (
+        contextlib.nullcontext()
+        if use_ring_of_experts
+        else mock.patch.object(
+            jax.lax,
+            "ragged_all_to_all",
+            side_effect=RequiredRaggedBufferFactorTest._cpu_ragged_all_to_all,  # pylint: disable=protected-access
+        )
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules), ra2a_ctx:
+      out, _, _ = block(x, forced_routed_experts=forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      # DP shard 0 drops 0.50 (buffer_size=4 vs load=8/expert) and DP shard 1 drops 0.75 (24/32); global = 0.625.
+      self.assertAlmostEqual(float(dropped[0][0]), 0.625, places=5)
+
+  def test_global_dropped_frac_check_vma_ep1(self):
+    """Verifies global_dropped_frac does not fail check_vma=True on size-1 EP axes."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to test check_vma=True with FSDP.")
+    cfg = _tiny_deepseek_config(
+        "dropped_frac_check_vma_ep1",
+        sparse_matmul=True,
+        megablox=False,
+        use_ragged_sort=False,
+        use_ring_of_experts=False,
+        log_moe_dropped_frac=True,
+        check_vma=True,
+        ici_fsdp_parallelism=jax.device_count(),
+        ici_expert_parallelism=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    object.__setattr__(cfg, "ragged_buffer_factor", 0.5)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P("fsdp", None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out, _, _ = block(x)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      self.assertAlmostEqual(float(dropped[0][0]), 0.0, places=5)
+
+  def test_moe_dropless_fallback_layer_with_dropped_frac(self):
+    """Verifies moe_dropless_fallback='layer' + log_moe_dropped_frac across both lax.cond branches."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to test EP=2 x FSDP=2 layer fallback with dropped_frac.")
+    cfg = _tiny_deepseek_config(
+        "dropped_frac_layer_fallback",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=True,
+        use_ring_of_experts=True,
+        moe_dropless_fallback="layer",
+        ragged_buffer_factor=0.5,
+        log_moe_dropped_frac=True,
+        ici_fsdp_parallelism=jax.device_count() // 2,
+        ici_expert_parallelism=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=16,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("fsdp", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    overflow_forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out_fb, _, _ = block(x, forced_routed_experts=overflow_forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_fb))))
+      fb_inter = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      fb_flags = maxtext_utils.collect_intermediates_by_suffix(fb_inter, "moe_dropless_fallback")
+      fb_dropped = maxtext_utils.collect_intermediates_by_suffix(fb_inter, "moe_dropped_frac")
+      self.assertEqual(len(fb_flags), 1)
+      self.assertTrue(bool(fb_flags[0][0]))
+      self.assertEqual(len(fb_dropped), 1)
+      self.assertEqual(fb_dropped[0].shape, (1,))
+      self.assertAlmostEqual(float(fb_dropped[0][0]), 0.0, places=5)
+
+    object.__setattr__(cfg, "ragged_buffer_factor", 1.5)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block_capped = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    balanced_pair = jnp.array([[0, 1], [2, 3]], dtype=jnp.int32)
+    balanced_seq = jnp.tile(balanced_pair, (cfg.max_target_length // 2, 1))
+    balanced_forced = jax.device_put(
+        jnp.broadcast_to(balanced_seq, (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out_cap, _, _ = block_capped(x, forced_routed_experts=balanced_forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_cap))))
+      cap_inter = nnx.state(block_capped, nnx.Intermediate).to_pure_dict()
+      cap_flags = maxtext_utils.collect_intermediates_by_suffix(cap_inter, "moe_dropless_fallback")
+      cap_dropped = maxtext_utils.collect_intermediates_by_suffix(cap_inter, "moe_dropped_frac")
+      self.assertEqual(len(cap_flags), 1)
+      self.assertFalse(bool(cap_flags[0][0]))
+      self.assertEqual(len(cap_dropped), 1)
+      self.assertEqual(cap_dropped[0].shape, (1,))
+      self.assertAlmostEqual(float(cap_dropped[0][0]), 0.0, places=5)
 
 
 if __name__ == "__main__":
