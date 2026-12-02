@@ -5772,6 +5772,44 @@ def _validate_moe_packed_routing_maps(config: "MaxTextConfig | RLConfig") -> Non
     raise ValueError("moe_packed_routing_maps does not support use_random_routing=True.")
 
 
+def _resolve_custom_remat_tensor_lists(cfg: Any, tensors: list[str]) -> None:
+  """Resolves `tensors_on_device` and `tensors_to_offload` for `remat_policy='custom'`.
+
+  When either explicit list is passed, defaults the other to `[]` and rejects overlapping entries
+  or mixed per-tensor flags (exempting `base.yml`'s default `decoder_layer_input='device'`, because
+  `pyconfig.initialize` passes all merged YAML defaults before populating `__pydantic_fields_set__`).
+  """
+  explicit_dev = cfg.tensors_on_device
+  explicit_off = cfg.tensors_to_offload
+  derived_dev = [t for t in tensors if getattr(cfg, t) == "device"]
+  derived_off = [t for t in tensors if getattr(cfg, t) == "offload"]
+  if explicit_dev is None and explicit_off is None:
+    cfg.tensors_on_device = derived_dev
+    cfg.tensors_to_offload = derived_off
+    return
+  dev_list = [] if explicit_dev is None else list(explicit_dev)
+  off_list = [] if explicit_off is None else list(explicit_off)
+  overlap = sorted(set(dev_list) & set(off_list))
+  if overlap:
+    raise ValueError(f"Tensors cannot appear in both tensors_on_device and tensors_to_offload: {overlap}.")
+  # Allow idempotent `Config(**cfg.model_dump())` round-trips (e.g. RLConfig offload defaults).
+  if explicit_dev is not None and explicit_off is not None and dev_list == derived_dev and off_list == derived_off:
+    cfg.tensors_on_device = dev_list
+    cfg.tensors_to_offload = off_list
+    return
+  mixed = [
+      f"{t}={getattr(cfg, t)!r}"
+      for t in tensors
+      if getattr(cfg, t) in ("device", "offload") and not (t == "decoder_layer_input" and getattr(cfg, t) == "device")
+  ]
+  if mixed:
+    raise ValueError(
+        "Cannot mix explicit tensors_on_device/tensors_to_offload lists with per-tensor remat flags: " + ", ".join(mixed)
+    )
+  cfg.tensors_on_device = dev_list
+  cfg.tensors_to_offload = off_list
+
+
 def _validate_remat_policy(
     remat_policy: str | None,
     *,
@@ -7988,8 +8026,7 @@ class MaxTextConfig(
             f"(got gdn={self.gdn!r}, gdn_states={self.gdn_states!r}) because both include "
             "['gdn_core_attn_out', 'gdn_t_inv', 'gdn_chunk_states']."
         )
-      self.tensors_on_device = [t for t in tensors if getattr(self, t) == "device"]
-      self.tensors_to_offload = [t for t in tensors if getattr(self, t) == "offload"]
+      _resolve_custom_remat_tensor_lists(self, tensors)
     if self.sa_context_split_device_heads > 0 or self.sa_context_offload_fp8 or self.sa_context_device_fp8:
       if self.remat_policy != "custom":
         raise ValueError(
@@ -10205,8 +10242,7 @@ class RLConfig(
             f"(got gdn={self.gdn!r}, gdn_states={self.gdn_states!r}) because both include "
             "['gdn_core_attn_out', 'gdn_t_inv', 'gdn_chunk_states']."
         )
-      self.tensors_on_device = [t for t in tensors if getattr(self, t) == "device"]
-      self.tensors_to_offload = [t for t in tensors if getattr(self, t) == "offload"]
+      _resolve_custom_remat_tensor_lists(self, tensors)
     if self.sa_context_split_device_heads > 0 or self.sa_context_offload_fp8 or self.sa_context_device_fp8:
       if self.remat_policy != "custom":
         raise ValueError(
