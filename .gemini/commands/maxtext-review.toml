@@ -61,6 +61,9 @@ The workflow has already decided the review mode and gathered the state of earli
 - **`mode: "full"`:** review the whole pull request as described below.
 - **`mode: "incremental"`:** this bot already reviewed the pull request at `previous_review_sha`, and the author has pushed changes since. Review **only what changed since that review**, listed below (`changed_files` above names the files). Use `pull_request_read.get_diff` and `get_file_contents` (with `ref: head_sha`) for context, but restrict findings to code that the changes below added or modified. Apply the pillars to the changes only; raise the Description Alert or a size finding only if these changes newly cause one. Inline comments: **at most 3** (plus any `🔴` critical findings), and summary "Top issues": at most 3 items. Use the short incremental summary in Step 3 (no "Inferred spec & validation" section).
 - **`head_sha`** is the commit this review is for. Review the pull request at that commit even if newer commits are pushed while you work; a later run reviews them. `pull_request_read.get_diff` and `get_files` always show the latest head: if they disagree with the files at `head_sha`, comment only on lines you confirmed with `get_file_contents` at `head_sha`.
+- **Pure zero-diff renames (`pure_rename_count > 0`):** Do **NOT** call `get_file_contents` on files whose status is `renamed` with `changes == 0`. Only check that imports, file paths, and references to the moved path are updated consistently.
+- **Large PRs (`large_pr: true`, i.e., `total_changed_lines > 2500` or `total_files > 25`):** Prioritize high-risk logic, sharding/kernel, security, config/checkpoint, and workflow files over boilerplate, generated artifacts, or mechanical edits, and avoid exhaustive file-by-file `get_file_contents` reads.
+- **Turn budget:** You have a maximum budget of **60** tool-execution turns. Track your turns closely and **wrap up analysis and submit your GitHub review by turn 45** so the review is never lost to a turn limit or step timeout.
 
 Changes since the last review (a placeholder in full mode):
 
@@ -105,17 +108,9 @@ Follow this three-step process sequentially: Step 1 (analysis) and Step 2 (selec
 
 ## Path-Specific Focus Areas
 
-Each focus area below states which paths it applies to. Apply a focus area only if the pull request changes files under those paths (check with `pull_request_read.get_files`); otherwise ignore it. Findings from focus areas are part of the same review: rank them together with all other findings and keep within the same Output Budget.
+The workflow has already selected only the path-specific focus areas that match the files changed in this pull request. Findings from focus areas are part of the same review: rank them together with all other findings and keep within the same Output Budget.
 
-!{cat .agents/review/workflows.md}
-
-!{cat .agents/review/config-checkpoint.md}
-
-!{cat .agents/review/kernels.md}
-
-!{cat .agents/review/performance.md}
-
-!{cat .agents/review/testing.md}
+!{cat .gemini/focus_areas.md}
 
 -----
 

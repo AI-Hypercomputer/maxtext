@@ -57,8 +57,8 @@ defaults:
 jobs:
   review:
     runs-on: 'ubuntu-latest'
-    # Room for two model attempts (each capped below) plus the wait between them.
-    timeout-minutes: 45
+    # Room for two model attempts (2 x 15m) plus bounded backoff wait (<= 120s) and setup/telemetry = 32m < 35m.
+    timeout-minutes: 35
     permissions:
       contents: 'read'
       id-token: 'write'
@@ -109,7 +109,7 @@ jobs:
           ADDITIONAL_CONTEXT: '${{ inputs.additional_context }}'
 
       - name: 'Decide review mode and gather earlier review state'
-        # Writes .gemini/review_mode.json, review_delta.md,
+        # Writes .gemini/review_mode.json, review_delta.md, focus_areas.md,
         # previous_threads.json, and other_findings.json for the prompt.
         # Reads the PR only through the GitHub API; the script comes from the
         # checked-out base for `pull_request_target` runs. If the GitHub API
@@ -135,7 +135,7 @@ jobs:
         # A failure is classified below and retried once if transient; the
         # last step fails the job if the review still failed.
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 15
         env: &gemini_env
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
           GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
@@ -160,11 +160,23 @@ jobs:
           settings: |-
             {
               "model": {
-                "maxSessionTurns": 100
+                "maxSessionTurns": 60
               },
               "telemetry": {
                 "enabled": false,
                 "target": "gcp"
+              },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "ISSUE_TITLE",
+                    "ISSUE_BODY",
+                    "PULL_REQUEST_NUMBER",
+                    "REPOSITORY",
+                    "ADDITIONAL_CONTEXT"
+                  ]
+                }
               },
               "mcpServers": {
                 "github": {
@@ -192,16 +204,26 @@ jobs:
                 }
               },
               "tools": {
-                "shell": {
-                  "allowEnv": [
-                    "ISSUE_TITLE",
-                    "ISSUE_BODY",
-                    "PULL_REQUEST_NUMBER",
-                    "REPOSITORY",
-                    "ADDITIONAL_CONTEXT"
-                  ],
-                  "allowCommands": ["cat", "echo", "grep", "head", "tail"]
-                }
+                "core": [
+                  "read_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory",
+                  "run_shell_command(cat)",
+                  "run_shell_command(echo)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)"
+                ],
+                "allowed": [
+                  "mcp_github_add_comment_to_pending_review",
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_pull_request_review_write",
+                  "mcp_github_search_code"
+                ]
               }
             }
           # Not named gemini-review: run-gemini-cli copies its own commands,
@@ -210,13 +232,15 @@ jobs:
           prompt: '/maxtext-review'
 
       - name: 'Classify review failure'
-        # Only HTTP 429 (rate limited) and 503 (unavailable) are retried, once.
+        # Only HTTP 429 (rate limited), 503 (unavailable), and Gemini API transport errors are retried, once.
         id: 'classify'
         if: |-
           ${{ steps.gemini_pr_review.outcome == 'failure' }}
         env:
           REPOSITORY: '${{ github.repository }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          ATTEMPT_TIMEOUT_MINUTES: '15'
+          STARTED_AT: '${{ steps.start.outputs.started_at }}'
         run: |-
           # Reads gemini-artifacts/stderr.log, written by run-gemini-cli.
           python3 .github/scripts/gemini_review_state.py classify
@@ -225,7 +249,7 @@ jobs:
         # Waits, then skips the retry if the failed attempt already posted its
         # review (already_posted=true) or the reviews cannot be read
         # (already_posted=unknown, which still fails the job below), and
-        # otherwise deletes the attempt's pending review.
+        # otherwise deletes the attempt's pending review and stale stderr log.
         id: 'before_retry'
         if: |-
           ${{ steps.classify.outputs.retryable == 'true' }}
@@ -236,8 +260,12 @@ jobs:
           BOT_LOGIN: '${{ steps.mint_identity_token.outputs.app-slug && format(''{0}[bot]'', steps.mint_identity_token.outputs.app-slug) || ''github-actions[bot]'' }}'
           HEAD_SHA: '${{ steps.prepare.outputs.head_sha }}'
           STARTED_AT: '${{ steps.start.outputs.started_at }}'
+          BACKOFF_SECONDS: '${{ steps.classify.outputs.backoff_seconds || 60 }}'
         run: |-
-          sleep 60
+          backoff="${BACKOFF_SECONDS:-60}"
+          [[ "${backoff}" =~ ^[0-9]+$ ]] || backoff=60
+          if (( backoff < 1 )); then backoff=1; elif (( backoff > 120 )); then backoff=120; fi
+          sleep "${backoff}"
           python3 .github/scripts/gemini_review_state.py before-retry --head-sha "${HEAD_SHA}" --since "${STARTED_AT}"
 
       - name: 'Retry Gemini pull request review'
@@ -247,7 +275,7 @@ jobs:
         uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
         id: 'gemini_pr_review_retry'
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 15
         env: *gemini_env
         with: *gemini_with
 
