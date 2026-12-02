@@ -10,8 +10,10 @@ header{background:rgba(255,255,255,0.94);border-bottom:1px solid var(--border);p
 .brand b{font-size:16px;letter-spacing:-0.02em}
 .tag{font:600 12px var(--mono);background:var(--elevated);color:var(--ink2);padding:2px 8px;border-radius:4px;border:1px solid var(--border)}
 .sdot{width:8px;height:8px;border-radius:50%;display:inline-block}
-.filters{display:flex;gap:8px;align-items:center;margin-left:auto}
+.filters{display:flex;gap:8px;align-items:center;margin-left:auto;flex-wrap:wrap}
+.hsub{max-width:1200px;margin:0 auto;padding:6px 20px 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-top:1px solid var(--grid);font-size:12px;color:var(--muted)}
 .fchip{appearance:none;border:1px solid var(--border);background:#FFFFFF;color:var(--ink2);font:600 14px/1 var(--font);padding:6px 12px;border-radius:15px;cursor:pointer;box-shadow:0 1px 0 rgba(15,23,42,0.04)}
+.fchip.sm{font:600 12px/1 var(--font);padding:4px 10px;border-radius:13px}
 .fchip:hover{color:var(--ink);border-color:rgba(14,165,233,0.35)}
 .fchip.on{border-color:var(--accent);color:#ffffff;background:linear-gradient(180deg,#38BDF8 0%,#0EA5E9 100%);font-weight:700;box-shadow:0 2px 8px rgba(14,165,233,0.2)}
 .fchip.on::before{content:"✓ ";color:#ffffff}
@@ -152,7 +154,18 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <button class="fchip" data-hw="tpu">TPU</button>
 <button class="fchip" data-hw="gpu">GPU</button>
 <button class="fchip" data-hw="cpu">CPU</button>
-</div></div></header>
+</div></div>
+<div class="hsub">
+<span style="font-weight:600;color:var(--muted)">Author:</span>
+<button type="button" class="fchip sm on" data-author="all">All PRs</button>
+<button type="button" class="fchip sm" data-author="human">Human</button>
+<button type="button" class="fchip sm" data-author="copybara">Copybara</button>
+<span style="width:1px;height:16px;background:var(--grid);margin:0 4px"></span>
+<span style="font-weight:600;color:var(--muted)">Hours:</span>
+<button type="button" class="fchip sm on" data-tod="all">All hours</button>
+<button type="button" class="fchip sm" data-tod="us_peak">US peak (16–02 UTC)</button>
+<span id="filter-status" style="margin-left:auto;font-size:12px;color:var(--muted)"></span>
+</div></header>
 
 <main>
 <!-- How old the numbers are. Filled from meta.json when real data loads; empty on the sample data. -->
@@ -162,7 +175,7 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <div id="page-main">
 <div class="card hero">
 <div class="ct">Main branch · run time per merged pull request</div>
-<div style="font-size:13px;color:var(--ink2);margin-bottom:8px" data-guide="timeline">This chart shows how long CI took on every merged pull request on main, and which phase of the run — build, queue wait, setup, or a device's tests — took the time. <span class="g-more">Overlapping runs, in the hover card, counts how many other runs of this pipeline were in flight at the same moment as this one, whatever started them. More runs at once means more jobs competing for the same runners. Bars are ordered by CI run start time (UTC), oldest on the left to newest on the right. The pull request number under each bar opens that pull request on GitHub in a new tab; the date its CI run started (UTC) is under it. The chart below breaks the same runs down by worker suite. Each device column is that device's slowest job, drawn phase by phase, because the jobs of a device run at the same time and the slowest one is what the run waits for. A mark above a bar repeats its state: ▲ means the run was slower than recent runs, ✕ means it failed, ↻ means a job passed only when re-run. Hover a mark for its numbers; zoom in and it grows into a two-line label.</span></div>
+<div style="font-size:13px;color:var(--ink2);margin-bottom:8px" data-guide="timeline">This chart shows how long CI took on every merged pull request on main, and which phase of the run — build, queue wait, setup, or a device's tests — took the time. <span class="g-more">Overlapping runs, in the hover card, counts how many other runs of this pipeline were in flight at the same moment as this one, whatever started them. More runs at once means more jobs competing for the same runners. Bars are ordered by CI run start time (UTC), oldest on the left to newest on the right. The pull request number under each bar opens that pull request on GitHub in a new tab; the date its CI run started (UTC) is under it. The chart below breaks the same runs down by worker suite. Each device column's height equals that device's slowest job elapsed time (setup is never double-counted), and its gray queue segment equals the longest runner wait across that device's jobs (including jobs cancelled while queued). The dashed wall-clock line and hover tooltip also include pre-job workflow queuing and serial Hosted (ubuntu-latest) gate waits. A mark above a bar repeats its state: ▲ means the run was slower than recent runs, ✕ means it failed, ↻ means a job passed only when re-run. Hover a mark for its numbers; zoom in and it grows into a two-line label.</span></div>
 <div class="leg">
 <span><i style="background:var(--bld)"></i>Build package</span>
 <span><i style="background:var(--q)"></i>Queue wait</span>
@@ -339,8 +352,6 @@ let TESTS={
     'tpu-pre-i':{tests:[],note:'Cancelled while waiting for a runner — no tests executed'},
   },
 };
-// Longest queue wait seen by the 4-hourly scheduled probe runs nearest each merge (same code on a timer)
-let PROBE_Q={'4908':{tpu:3,gpu:1,cpu:0},'4910':{tpu:2,gpu:1,cpu:0},'4912':{tpu:3,gpu:1,cpu:0},'4914':{tpu:3,gpu:1,cpu:1},'4916':{tpu:2,gpu:1,cpu:0},'4918':{tpu:12,gpu:3,cpu:1},'4920':{tpu:15,gpu:4,cpu:1},'4922':{tpu:4,gpu:1,cpu:0},'4924':{tpu:3,gpu:1,cpu:0},'4926':{tpu:2,gpu:1,cpu:0},'4928':{tpu:3,gpu:1,cpu:1},'4930':{tpu:3,gpu:1,cpu:0},'4940':{tpu:18,gpu:2,cpu:1}};
 const REPO='AI-Hypercomputer/maxtext';
 // Mock run IDs per commit
 let RUN_IDS={'4908':39125644000,'4910':39123507000,'4912':39121370000,'4914':39119233000,'4916':39117096000,'4918':39114959000,'4920':39112822000,'4922':39110685000,'4924':39108548000,'4926':39106411000,'4928':39104274000,'4930':39102137000,'4940':39100000000};
@@ -370,7 +381,6 @@ let TIMES={'4908':'Aug 20 12:04','4910':'Aug 20 08:03','4912':'Aug 19 23:41','49
     {hash:'4876',time:'Jul 24 13:58',title:'perf: xla flags',concurrent:1,o:{}},
     {hash:'4874',time:'Jul 23 10:31',title:'chore: initial ci pipeline tune',concurrent:2,o:{}},
   ];
-  const probeBump={'4888':{tpu:11,gpu:3,cpu:1}};
   older.forEach((c,k)=>{
     const seed=parseInt(c.hash,10);
     JOBS.forEach((j,ji)=>{
@@ -382,7 +392,6 @@ let TIMES={'4908':'Aug 20 12:04','4910':'Aug 20 08:03','4912':'Aug 19 23:41','49
     TIMES[c.hash]=c.time;
     RUN_IDS[c.hash]=39100000000-(k+1)*2137000;  // older runs carry smaller ids than every run above
     TRIGGERS[c.hash]='pull_request';
-    PROBE_Q[c.hash]=probeBump[c.hash]||{tpu:2+((seed>>1)%3),gpu:1,cpu:(seed%4===0)?1:0};
   });
 })();
 let LIVE_DATA=false;
@@ -410,6 +419,39 @@ function timeAgo(t,iso){
 const $=s=>document.querySelector(s);
 const $$=s=>document.querySelectorAll(s);
 let HW='all';
+let AUTHOR_FILTER='all';   // 'all' | 'human' | 'copybara'
+let TIME_FILTER='all';     // 'all' | 'us_peak'
+function isCopybaraAuthor(a){return /copybara/i.test(String(a||''))}
+function isUsPeakDate(d){if(!d||isNaN(d))return false;const h=d.getUTCHours();return h>=16||h<2}
+function matchAuthor(author,isPr){
+  if(AUTHOR_FILTER==='all')return true;
+  const isCb=isCopybaraAuthor(author);
+  if(AUTHOR_FILTER==='copybara')return isCb;
+  if(!isPr&&!author)return false;
+  return !isCb;
+}
+function matchTimeOfDay(d){
+  if(TIME_FILTER==='all')return true;
+  return isUsPeakDate(d);
+}
+function matchCommitFilters(c){
+  const d=commitDate(c);
+  return matchAuthor(c.author,true)&&matchTimeOfDay(d);
+}
+function activeFilterParts(){
+  const parts=[];
+  if(AUTHOR_FILTER==='human')parts.push('Human PRs');
+  else if(AUTHOR_FILTER==='copybara')parts.push('Copybara PRs');
+  if(TIME_FILTER==='us_peak')parts.push('US peak (16–02 UTC)');
+  return parts;
+}
+function updateFilterStatus(){
+  const el=$('#filter-status');if(!el)return;
+  const parts=activeFilterParts();
+  if(!parts.length){el.textContent='';return}
+  const n=getWindows().current.length;
+  el.textContent=`Showing ${n} merged PR${n===1?'':'s'} · ${parts.join(' · ')}`;
+}
 
 // Date filter: splits COMMITS into current window + baseline (prior period of same length)
 // ---- One date range for the whole page (UTC). Mock today is 2026-08-20T00:00:00Z.
@@ -439,9 +481,9 @@ function getRange(){
 // days immediately before the range. Both may be empty for custom ranges; callers must say so.
 function getWindows(){
   const r=getRange();
-  const current=COMMITS.filter(c=>r.has(commitDate(c)));
+  const current=COMMITS.filter(c=>r.has(commitDate(c))&&matchCommitFilters(c));
   const bFrom=r.from?new Date(r.from.getTime()-r.spanMs):null;
-  const baseline=r.from?COMMITS.filter(c=>{const d=commitDate(c);return !!d&&d>=bFrom&&d<r.from}):[];
+  const baseline=r.from?COMMITS.filter(c=>{const d=commitDate(c);return !!d&&d>=bFrom&&d<r.from&&matchCommitFilters(c)}):[];
   return{current,baseline,days:r.days,label:r.label,inRange:r.inRange,custom:r.custom,range:r};
 }
 
@@ -473,7 +515,7 @@ function runMedian(ws,hw){
 // the range ran anything. wcsAll holds wallClock(c,'all') for every commit, in COMMITS order.
 function rangeMedian(wcsAll){
   const r=getRange();
-  const inRange=wcsAll.filter((w,i)=>r.has(commitDate(COMMITS[i])));
+  const inRange=wcsAll.filter((w,i)=>r.has(commitDate(COMMITS[i]))&&matchCommitFilters(COMMITS[i]));
   const med=runMedian(inRange,'all');
   return med!==null?med:runMedian(wcsAll,'all');
 }
@@ -561,10 +603,10 @@ function jtSort(id,key){
 function jd(commit,jobId){
   const j=JOBS.find(x=>x.id===jobId);
   const ov=commit.o[jobId];
-  if(commit.exact&&!ov)return{id:jobId,name:j.name,cat:j.cat,lane:j.lane,q:0,s:0,r:0,status:'skip',ran:false,held:false,label:'',total:function(){return 0}};
+  if(commit.exact&&!ov)return{id:jobId,name:j.name,cat:j.cat,lane:j.lane,q:0,s:0,r:0,status:'skip',ran:false,held:false,cq:false,label:'',total:function(){return 0}};
   const o=ov||{};
   return{id:jobId,name:j.name,cat:j.cat,lane:j.lane,q:o.q??j.b.q,s:o.s??j.b.s,r:o.r??j.b.r,status:o.st||'pass',ran:true,
-    held:o.h!==false,label:o.lb||RUNNER_LABELS[jobId]||'',total:function(){return this.q+this.s+this.r}};
+    held:o.h!==false,cq:Boolean(o.cq),label:o.lb||RUNNER_LABELS[jobId]||'',total:function(){return this.q+this.s+this.r}};
 }
 // The jobs a run really had (for the sample data: every catalogue job).
 function allJobs(c){return JOBS.filter(j=>!c.exact||c.o[j.id]).map(j=>jd(c,j.id))}
@@ -606,20 +648,26 @@ function wallClock(c,hwFilter){
   const jobs=allJobs(c);
   const buildJobs=jobs.filter(j=>j.cat==='infra'||j.cat==='build');
   const buildTime=buildJobs.length?Math.max(...buildJobs.map(j=>j.total())):0;
-  const catMax={},catQueue={},catSetup={},catRun={},catLead={};
+  const wfQueue=c.wfQueue||0;
+  const hostedQueue=c.hostedQueue||0;
+  const hostedRun=c.hostedRun||0;
+  const catMax={},catQueue={},catSetup={},catRun={},catLead={},catCq={};
   ['tpu','gpu','cpu'].forEach(cat=>{
     const cj=jobs.filter(j=>j.cat===cat);
     catMax[cat]=cj.length?Math.max(...cj.map(j=>j.total())):0;
     catQueue[cat]=cj.length?Math.max(...cj.map(j=>j.q)):0;
     catSetup[cat]=cj.length?Math.max(...cj.map(j=>j.s)):0;
     catRun[cat]=cj.length?Math.max(...cj.map(j=>j.r)):0;
-    // The one job that sets this lane's elapsed time, with its own phases. The bar draws this,
-    // so the bar's height is catMax - a run that really happened - and not a sum of maxima
-    // taken from three different jobs, which is what used to be drawn.
+    catCq[cat]=cj.filter(j=>j.cq).length;
+    // The one job that sets this lane's elapsed time, with its own phases.
     let lead=null;
-    cj.forEach(j=>{const t=j.total();if(!lead||t>lead.total)lead={q:j.q,s:j.s,r:j.r,total:t,id:j.id,name:j.name}});
-    catLead[cat]=lead||{q:0,s:0,r:0,total:0,id:'',name:''};
+    cj.forEach(j=>{const t=j.total();if(!lead||t>lead.total)lead={q:j.q,s:j.s,r:j.r,total:t,id:j.id,name:j.name,cq:j.cq}});
+    catLead[cat]=lead||{q:0,s:0,r:0,total:0,id:'',name:'',cq:false};
   });
+  const cqJobs=jobs.filter(j=>j.cq);
+  const cqCount=cqJobs.length;
+  const cqMaxWait=cqCount?Math.max(...cqJobs.map(j=>j.q)):0;
+  const extraWait=wfQueue+hostedQueue;
 
   if(hw==='all'){
     const testTime=Math.max(catMax.tpu,catMax.gpu,catMax.cpu);
@@ -629,7 +677,10 @@ function wallClock(c,hwFilter){
     let bottleneck=testTime>0?'tpu':'';
     if(catMax.gpu>catMax.tpu&&catMax.gpu>catMax.cpu)bottleneck='gpu';
     if(catMax.cpu>catMax.tpu&&catMax.cpu>catMax.gpu)bottleneck='cpu';
-    return{build:buildTime,queue:maxQ,tests:testTime-maxQ,total:buildTime+testTime,bottleneck,catMax,catQueue,catSetup,catRun,catLead};
+    return{build:buildTime,queue:maxQ,tests:Math.max(0,testTime-maxQ),
+      wfQueue,hostedQueue,hostedRun,extraWait,
+      laneTotal:buildTime+testTime,total:buildTime+testTime+extraWait,
+      bottleneck,catMax,catQueue,catSetup,catRun,catLead,catCq,cqCount,cqMaxWait};
   }
   // Filtered: one device lane, but the run still starts with the package build, and a device
   // that ran nothing still waited for a runner. Both are real elapsed time, so the bar stays.
@@ -637,8 +688,10 @@ function wallClock(c,hwFilter){
   const noTests=!filteredJobs.length||filteredJobs.every(j=>j.r===0);
   const maxFiltered=filteredJobs.length?Math.max(...filteredJobs.map(j=>j.total())):0;
   const maxQ=filteredJobs.length?Math.max(...filteredJobs.map(j=>j.q)):0;
-  return{build:buildTime,queue:maxQ,tests:maxFiltered-maxQ,total:buildTime+maxFiltered,
-    bottleneck:hw,catMax,catQueue,catSetup,catRun,catLead,noTests};
+  return{build:buildTime,queue:maxQ,tests:Math.max(0,maxFiltered-maxQ),
+    wfQueue,hostedQueue,hostedRun,extraWait,
+    laneTotal:buildTime+maxFiltered,total:buildTime+maxFiltered+extraWait,
+    bottleneck:hw,catMax,catQueue,catSetup,catRun,catLead,catCq,cqCount,cqMaxWait,noTests};
 }
 
 // ============ DEVICE TILES ============
@@ -784,20 +837,27 @@ function renderTimeline(){
       devs.forEach((cat,di)=>{
         const dx=x+di*(subW+gap);
         const lead=(wc.catLead&&wc.catLead[cat])||{q:0,s:0,r:0,total:0};
-        const dq=lead.q,ds=lead.s,dr=lead.r;
+        const laneTot=(wc.catMax&&wc.catMax[cat])||0;
+        const laneQ=(wc.catQueue&&wc.catQueue[cat])||0;
+        // Draw gray queue segment using true lane max queue wait catQueue[cat] (including cancelled-while-queued),
+        // keeping total lane height equal to catMax[cat].
+        const dq=Math.min(laneQ,laneTot);
+        const rem=Math.max(0,laneTot-dq);
+        const ds=Math.min(lead.s,rem);
+        const dr=Math.max(0,rem-ds);
         const dTotal=dq+ds+dr;
         if(dTotal<=0&&wc.build<=0.5)return;  // nothing at all to draw for this lane
         let cy=0;
         // Build package segment at the base of every lane (the run starts with it)
         if(wc.build>0.5){
           const h=wc.build/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+wc.build),width:subW,height:h,fill:'var(--bld)',opacity:0.85});
+          el('rect',{x:dx,y:py(cy+wc.build),width:subW,height:h,fill:'var(--bld)',opacity:0.85,'data-pr':c.hash,'data-cat':cat,'data-seg':'build','data-mins':wc.build.toFixed(2)});
           cy+=wc.build;
         }
         // Queue segment (gray)
-        if(dq>0.5){
+        if(dq>0){
           const h=dq/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dq),width:subW,height:h,fill:'var(--q)',opacity:0.7});
+          el('rect',{x:dx,y:py(cy+dq),width:subW,height:h,fill:'var(--q)',opacity:0.7,'data-pr':c.hash,'data-cat':cat,'data-seg':'queue','data-mins':dq.toFixed(2)});
           cy+=dq;
         }
         // Setup split: image pull first, then environment setup (two shades of the build purple)
@@ -807,18 +867,18 @@ function renderTimeline(){
         const dEnv=ds-dImg;
         if(dImg>0.3){
           const h=dImg/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dImg),width:subW,height:h,fill:'var(--bld)',opacity:0.55});
+          el('rect',{x:dx,y:py(cy+dImg),width:subW,height:h,fill:'var(--bld)',opacity:0.55,'data-pr':c.hash,'data-cat':cat,'data-seg':'img','data-mins':dImg.toFixed(2)});
           cy+=dImg;
         }
         if(dEnv>0.3){
           const h=dEnv/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dEnv),width:subW,height:h,fill:'var(--bld)',opacity:0.28});
+          el('rect',{x:dx,y:py(cy+dEnv),width:subW,height:h,fill:'var(--bld)',opacity:0.28,'data-pr':c.hash,'data-cat':cat,'data-seg':'env','data-mins':dEnv.toFixed(2)});
           cy+=dEnv;
         }
         // Test run segment (device color)
         if(dr>0.5){
           const h=dr/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dr),width:subW,height:h,fill:CAT_COLORS[cat],opacity:0.85,rx:3});
+          el('rect',{x:dx,y:py(cy+dr),width:subW,height:h,fill:CAT_COLORS[cat],opacity:0.85,rx:3,'data-pr':c.hash,'data-cat':cat,'data-seg':'run','data-mins':dr.toFixed(2)});
           cy+=dr;
         }
         // The thresholds above drop slivers, so the tallest lane is measured from what was
@@ -1016,17 +1076,18 @@ function showTip(c,ci,wcs,med,e){
 
   // Compute percentages for mini bar
   const wT=wc.total||1;
+  const exP=Math.round((wc.extraWait||0)/wT*100);
   const bP=Math.round(wc.build/wT*100);
   const qP=Math.round(wc.queue/wT*100);
-  const tpuP=Math.round(wc.catMax.tpu/wT*100);
-  const gpuP=Math.round(wc.catMax.gpu/wT*100);
-  const cpuP=Math.round(wc.catMax.cpu/wT*100);
+  const tP=Math.max(0,Math.round(wc.tests/wT*100));
   // Jobs per category
   const tpuCount=tpuJobs.length,gpuCount=gpuJobs.length,cpuCount=cpuJobs.length;
 
+  const authorTxt=c.author?`<span style="white-space:nowrap">by ${esc(c.author)}</span>`:'';
   const runStartTxt=TIMES[c.hash]?`<span style="white-space:nowrap">Run started ${esc(TIMES[c.hash])} UTC</span>`:'';
   const mergedTxt=MERGED_TIMES[c.hash]?`<span style="white-space:nowrap">Merged ${esc(MERGED_TIMES[c.hash])} UTC</span>`:'';
-  const datesLine=[runStartTxt,mergedTxt].filter(Boolean).join(' · ');
+  const datesLine=[authorTxt,runStartTxt,mergedTxt].filter(Boolean).join(' · ');
+  const attTxt=c.attempts>1?(c.selectedAttempt?`attempt #${esc(c.selectedAttempt)} of ${esc(c.attempts)}`:`${esc(c.attempts)} attempts`)+' · ':'';
   let testCountTxt='';
   if(c.exact){
     const rtc=RUN_TEST_COUNTS[String(RUN_IDS[c.hash]||'')];
@@ -1035,27 +1096,45 @@ function showTip(c,ci,wcs,med,e){
     let t=0;jobs.filter(j=>['tpu','gpu','cpu'].includes(j.cat)).forEach(j=>{const tc=TEST_COUNTS[j.id];if(tc)t+=tc.total});
     if(t>0)testCountTxt=`${t} tests across all jobs`;
   }
+  const laneSub=(cat,cnt)=>{
+    const m=machineOfRun(c,cat);
+    const cqN=(wc.catCq&&wc.catCq[cat])||0;
+    const qV=(wc.catQueue&&wc.catQueue[cat])||0;
+    const bits=[];
+    if(m)bits.push(esc(m));
+    if(qV>=1)bits.push(`queue ${qV.toFixed(1)}m`);
+    if(cqN>0)bits.push(`<span style="color:var(--crit)">${cqN} cancelled while queued</span>`);
+    return bits.length?`<span style="display:block;font-size:11px;color:var(--muted)" class="mono">${bits.join(' · ')}</span>`:'';
+  };
+  const extraRows=(wc.wfQueue>=0.1?`<div class="trow"><span style="color:var(--muted)">■ Pre-job workflow wait</span><span class="tv">${wc.wfQueue.toFixed(1)}m</span></div>`:'')
+    +(wc.hostedQueue>=0.1||wc.hostedRun>=0.5?`<div class="trow"><span style="color:var(--muted)">■ Hosted serial gate wait${wc.hostedRun>=0.5?` <span style="font-size:11px">(+${wc.hostedRun.toFixed(1)}m run)</span>`:''}</span><span class="tv">${wc.hostedQueue.toFixed(1)}m</span></div>`:'');
+  const waitNotes=(wc.hostedQueue>=1?`<div style="font-size:12px;color:var(--warn);margin-top:4px">Includes ${wc.hostedQueue.toFixed(1)}m serial Hosted (ubuntu-latest) gate wait</div>`:'')
+    +(wc.wfQueue>=1?`<div style="font-size:12px;color:var(--warn);margin-top:2px">Includes ${wc.wfQueue.toFixed(1)}m pre-job workflow queuing before first job created</div>`:'')
+    +(wc.cqCount>0?`<div style="font-size:12px;color:var(--crit);margin-top:2px">${wc.cqCount} job${wc.cqCount===1?'':'s'} cancelled while queued (up to ${wc.cqMaxWait.toFixed(1)}m wait)</div>`:'');
 
   tip.innerHTML=`<div class="th">${esc(c.pr)} ${esc(c.title)}</div>
 ${datesLine?`<div style="font-size:12px;color:var(--muted);margin-bottom:3px">${datesLine}</div>`:''}
-<div style="font-size:13px;color:var(--muted);margin-bottom:8px">${c.attempts>1?esc(c.attempts)+' attempts · ':''}${esc(c.concurrent)} pipeline runs overlapped it</div>
+<div style="font-size:13px;color:var(--muted);margin-bottom:8px">${attTxt}${esc(c.concurrent)} pipeline runs overlapped it</div>
 <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
-<span style="font-size:13px;color:var(--ink2)">Wall-clock time</span>
-<span class="tv" style="font-size:16px;font-weight:700">${Math.round(wc.total)}m</span>
+<span style="font-size:13px;color:var(--ink2)">Wall-clock time${wc.extraWait>=0.1?' (end-to-end)':''}</span>
+<span class="tv" style="font-size:16px;font-weight:700">${wc.total.toFixed(1)}m</span>
 </div>
 <div style="display:flex;height:10px;border-radius:5px;overflow:hidden;margin-bottom:10px;background:var(--elevated)">
+${exP>0?`<div style="width:${exP}%;background:#475569"></div>`:''}
 <div style="width:${bP}%;background:var(--bld)"></div>
 <div style="width:${qP}%;background:var(--q)"></div>
-<div style="width:${Math.round(wc.tests/wT*100)}%;background:${CAT_COLORS[wc.bottleneck]||'var(--muted)'}"></div>
+<div style="width:${tP}%;background:${CAT_COLORS[wc.bottleneck]||'var(--muted)'}"></div>
 </div>
-<div class="trow"><span style="color:var(--bld)">■ Build & infra</span><span class="tv">${Math.round(wc.build)}m</span></div>
-<div class="trow"><span style="color:var(--q)">■ Queue wait</span><span class="tv">${wc.queue}m</span></div>
+${extraRows}
+<div class="trow"><span style="color:var(--bld)">■ Build & infra</span><span class="tv">${wc.build.toFixed(1)}m</span></div>
+<div class="trow"><span style="color:var(--q)">■ Queue wait</span><span class="tv">${wc.queue.toFixed(1)}m</span></div>
 <div style="border-top:1px solid var(--grid);margin:4px 0;padding-top:4px"></div>
 <div style="font-size:12px;color:var(--muted);margin-bottom:4px;text-transform:uppercase;letter-spacing:.05em">Test execution (parallel)</div>
-<div class="trow"><span style="color:var(--tpu)">■ TPU <span style="color:var(--muted)">(${tpuCount} jobs)</span><span style="display:block;font-size:12px;color:var(--muted)" class="mono">${esc(machineOfRun(c,'tpu'))}</span></span><span class="tv">${Math.round(wc.catMax.tpu)}m</span></div>
-<div class="trow"><span style="color:var(--gpu)">■ GPU <span style="color:var(--muted)">(${gpuCount} jobs)</span><span style="display:block;font-size:12px;color:var(--muted)" class="mono">${esc(machineOfRun(c,'gpu'))}</span></span><span class="tv">${Math.round(wc.catMax.gpu)}m</span></div>
-<div class="trow"><span style="color:var(--cpu)">■ CPU <span style="color:var(--muted)">(${cpuCount} jobs)</span><span style="display:block;font-size:12px;color:var(--muted)" class="mono">${esc(machineOfRun(c,'cpu'))}</span></span><span class="tv">${Math.round(wc.catMax.cpu)}m</span></div>
+<div class="trow"><span style="color:var(--tpu)">■ TPU <span style="color:var(--muted)">(${tpuCount} jobs)</span>${laneSub('tpu',tpuCount)}</span><span class="tv">${wc.catMax.tpu.toFixed(1)}m</span></div>
+<div class="trow"><span style="color:var(--gpu)">■ GPU <span style="color:var(--muted)">(${gpuCount} jobs)</span>${laneSub('gpu',gpuCount)}</span><span class="tv">${wc.catMax.gpu.toFixed(1)}m</span></div>
+<div class="trow"><span style="color:var(--cpu)">■ CPU <span style="color:var(--muted)">(${cpuCount} jobs)</span>${laneSub('cpu',cpuCount)}</span><span class="tv">${wc.catMax.cpu.toFixed(1)}m</span></div>
 ${wc.bottleneck?`<div style="font-size:12px;color:var(--muted);margin-top:4px">Bottleneck: <span style="color:${CAT_COLORS[wc.bottleneck]};font-weight:700">${wc.bottleneck.toUpperCase()}</span> — sets the run time</div>`:'<div style="font-size:12px;color:var(--muted);margin-top:4px">No TPU, GPU or CPU test ran in this run</div>'}
+${waitNotes}
 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--grid)">
 <div style="display:flex;gap:8px">
 ${laneMark('TPU',tpuJobs)}
@@ -1167,7 +1246,9 @@ function openModal(c,ci,wcs,med){
         stepHtml+=`<div style="margin-top:6px;padding:6px 8px;background:var(--elevated);border-radius:6px;font-size:13px">
 <span style="color:var(--good)">${tc.pass} ✓</span> <span style="color:${tc.fail?'var(--crit)':'var(--muted)'}">${tc.fail} ✕</span> <span style="color:var(--muted)">${tc.skip} skip</span> · ${tc.total} tests${scopeNote}</div>`;
       }
-      if(j.r===0&&j.status==='fail'){
+      if(j.cq){
+        stepHtml+=`<div style="margin-top:6px;padding:6px 8px;background:var(--tint-crit);border-radius:6px;font-size:13px;color:var(--crit)">Cancelled while queued — waited ${j.q.toFixed(1)}m for a runner, no tests executed</div>`;
+      }else if(j.r===0&&j.status==='fail'){
         stepHtml+=`<div style="margin-top:6px;padding:6px 8px;background:var(--tint-crit);border-radius:6px;font-size:13px;color:var(--crit)">Job timed out in queue — no tests executed</div>`;
       }
       // Test-level detail from JUnit data
@@ -1206,7 +1287,7 @@ ${split?`<td class="mono" style="font-size:13px">${sImg}m</td><td class="mono" s
 <td class="mono" style="font-size:13px">${j.r}m</td>
 <td class="mono" style="font-size:13px;font-weight:700">${t.toFixed(1)}m</td>
 <td style="min-width:100px"><div class="wf-track">${wfSegs}</div></td>
-<td><span class="chip ${sChp}">${j.status.toUpperCase()}</span></td>
+<td><span class="chip ${sChp}">${j.cq?'CANCELLED (QUEUED)':j.status.toUpperCase()}</span></td>
 </tr><tr style="opacity:${dim?0.25:1}"><td colspan="${split?10:9}" style="padding:0">${stepHtml}</td></tr>`;
       tableRows+=jobHtml;
       jobUnits.push({cat:cat,vals:{q:j.q,img:sImg,env:sEnv,setup:j.s,r:j.r,total:t},html:jobHtml});
@@ -1220,11 +1301,17 @@ ${split?`<td class="mono" style="font-size:13px">${sImg}m</td><td class="mono" s
   JT[jid]={rows:jobUnits,pick:u=>u.vals,row:u=>u.html,key:'total',dir:'desc',defaultHTML:tableRows,
     group:u=>u.cat,groupOrder:catOrder,groupHead:jobHeads};
   const jobBody=jtRender(JT[jid]);
+  const modalWaitBits=[];
+  if(wc.wfQueue>=0.5)modalWaitBits.push(`${wc.wfQueue.toFixed(1)}m pre-job workflow wait`);
+  if(wc.hostedQueue>=0.5)modalWaitBits.push(`${wc.hostedQueue.toFixed(1)}m Hosted gate wait`);
+  if(wc.cqCount>0)modalWaitBits.push(`${wc.cqCount} cancelled while queued`);
+  const modalAtt=c.attempts>1?(c.selectedAttempt?`attempt #${esc(c.selectedAttempt)} of ${esc(c.attempts)}`:`${esc(c.attempts)} attempts`):'';
   $('#modal').innerHTML=`<div class="modal-head"><div>
 <h2>${esc(c.pr)} ${esc(c.title)}</h2>
 <div class="sub">
-${stChip} · <span class="mono">${Math.round(wc.total)}m total</span> · ${delta===null?'':`${delta>0?'+':''}${delta}m vs median · `}${esc(c.concurrent)} pipeline runs overlapped it · ${wc.bottleneck?`bottleneck: <span style="color:${CAT_COLORS[wc.bottleneck]};font-weight:700">${wc.bottleneck.toUpperCase()}</span>`:'no TPU, GPU or CPU test ran'}
-<br><span style="color:var(--muted)">${trigger==='pull_request'?'Run of a merged pull request':'Scheduled run'} · ${time?`started ${esc(time)} UTC (${esc(ago)})`:''}${mergedTime?` · merged ${esc(mergedTime)} UTC`:''} · run #${esc(runId)}</span>
+${stChip} · <span class="mono">${wc.total.toFixed(1)}m total</span> · ${delta===null?'':`${delta>0?'+':''}${delta}m vs median · `}${esc(c.concurrent)} pipeline runs overlapped it · ${wc.bottleneck?`bottleneck: <span style="color:${CAT_COLORS[wc.bottleneck]};font-weight:700">${wc.bottleneck.toUpperCase()}</span>`:'no TPU, GPU or CPU test ran'}
+${modalWaitBits.length?`<br><span style="color:var(--warn)">${modalWaitBits.join(' · ')}</span>`:''}
+<br><span style="color:var(--muted)">${trigger==='pull_request'?'Run of a merged pull request':'Scheduled run'}${c.author?` by ${esc(c.author)}`:''}${modalAtt?` · ${modalAtt}`:''} · ${time?`started ${esc(time)} UTC (${esc(ago)})`:''}${mergedTime?` · merged ${esc(mergedTime)} UTC`:''} · run #${esc(runId)}</span>
 </div>
 <div style="display:flex;gap:8px;margin-top:6px">
 <a href="${esc(safeUrl(runUrl))}" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent);text-decoration:none;border:1px solid rgba(6,182,212,0.3);padding:3px 8px;border-radius:5px">View run ↗</a>
@@ -1266,7 +1353,7 @@ let DEV_PHASE='run';
 let DEV_ZOOM=null;
 let DEV_PHASES=[
   {key:'run',chip:'Test run',plain:'running their tests',metric:'minutes running pytest, summed across every test job of the device'},
-  {key:'queue',chip:'Queue wait',plain:'waiting for a free runner',metric:'minutes waiting for a runner, summed across every test job of the device'},
+  {key:'queue',chip:'Queue wait',plain:'waiting for a free runner (wall-clock max per device)',metric:'wall-clock longest runner wait across the device’s test jobs in that run (max, not summed)'},
   {key:'setup',chip:'Setup',plain:'getting set up',metric:'minutes pulling the image and setting up the environment, summed across every test job of the device'},
   {key:'img',chip:'Image pull',plain:'pulling the Docker image',metric:'minutes pulling the docker image, summed across every test job of the device'},
   {key:'env',chip:'Env setup',plain:'setting up the environment after the image pull',metric:'minutes of environment setup after the image pull, summed across every test job of the device'},
@@ -1286,6 +1373,19 @@ function devJobVal(j){
   if(DEV_PHASE==='setup'||!stepsKnown())return j.s;
   const frac=DOCKER_FRAC[j.cat]||0;
   return DEV_PHASE==='img'?j.s*frac:j.s*(1-frac);
+}
+function devPhaseJobs(c,cat){
+  const jobs=allJobs(c).filter(j=>j.cat===cat);
+  if(DEV_PHASE==='run'||DEV_PHASE==='setup'||DEV_PHASE==='img'||DEV_PHASE==='env'){
+    return jobs.filter(j=>!j.cq);
+  }
+  return jobs;
+}
+function devAggVal(c,cat){
+  const jobs=devPhaseJobs(c,cat);
+  if(!jobs.length)return 0;
+  if(DEV_PHASE==='queue')return Math.max(...jobs.map(j=>j.q));
+  return jobs.reduce((a,j)=>a+devJobVal(j),0);
 }
 // ============ SUMMARY BLOCKS (the problems first, the chart second) ============
 // One ranked list per card: worst first, at most 5 rows, facts only. rows = [{tone, cells, onclick, attrs, dim}].
@@ -1313,7 +1413,7 @@ function renderDevLines(){
   if(!phases.some(p=>p.key===DEV_PHASE))DEV_PHASE=phases[0].key;   // a chip that is gone cannot stay selected
   const phase=phases.find(p=>p.key===DEV_PHASE)||phases[0];
   const fmt=v=>v>=10?String(Math.round(v)):String(Math.round(v*10)/10);
-  if(meta)meta.innerHTML=`<div style="font-size:13px;color:var(--ink2);margin-bottom:4px" data-guide="devlines">This chart shows how many minutes the TPU, GPU and CPU test jobs spent ${phase.plain} on each merged pull request. One line per device, one point per pull request. <span class="g-more">Each point adds up every test job of that device in that run, so a device with more jobs shows more minutes. The chips below switch the phase: ${phases.map(p=>p.chip).join(', ')}. Hover a chip for what it counts. Click a point to open that run. The pull request number under each point opens it on GitHub; the date its CI run started (UTC) is under it. Drag across the chart to zoom into a range and double-click to reset.</span></div>
+  if(meta)meta.innerHTML=`<div style="font-size:13px;color:var(--ink2);margin-bottom:4px" data-guide="devlines">This chart shows how many minutes the TPU, GPU and CPU test jobs spent ${phase.plain} on each merged pull request. One line per device, one point per pull request. <span class="g-more">${DEV_PHASE==='queue'?'For Queue wait, each point is the longest runner wait across that device\'s jobs in that run (wall-clock max, including jobs cancelled while queued, matching the timeline above).':'Each point adds up every test job of that device in that run, so a device with more jobs shows more minutes.'} The chips below switch the phase: ${phases.map(p=>p.chip).join(', ')}. Hover a chip for what it counts. Click a point to open that run. The pull request number under each point opens it on GitHub; the date its CI run started (UTC) is under it. Drag across the chart to zoom into a range and double-click to reset.</span></div>
 ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></div>
 <div style="margin-top:4px"><span style="color:var(--tpu)">■</span> TPU <span style="color:var(--gpu);margin-left:8px">■</span> GPU <span style="color:var(--cpu);margin-left:8px">■</span> CPU <span style="color:#EF4444;margin-left:12px;font-weight:700">✕</span> Failed before tests started <span style="color:#F59E0B;margin-left:12px">○</span> Slower than usual</div>`:''}`;
   host.innerHTML='';
@@ -1334,21 +1434,22 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
     {key:'cpu',label:'CPU',color:'#22C55E'},
   ];
 
-  // Per commit, per device: SUM of the chosen phase across all of that device's test jobs
+  // Per commit, per device: wall-clock max for Queue wait, SUM across device jobs for other phases
   const series={};
   DEVS.forEach(d=>{
     series[d.key]=wCommits.map(c=>{
-      const jobs=allJobs(c).filter(j=>j.cat===d.key);
-      const parts=jobs.map(j=>({name:j.name,v:devJobVal(j),status:j.status})).sort((a,b)=>b.v-a.v);
-      const v=parts.reduce((a,p)=>a+p.v,0);
-      const failedOut=jobs.length>0&&jobs.every(j=>j.status==='fail'&&j.r===0);
+      const allCat=allJobs(c).filter(j=>j.cat===d.key);
+      const jobs=devPhaseJobs(c,d.key);
+      const parts=jobs.map(j=>({name:j.name,v:devJobVal(j),status:j.status,cq:j.cq})).sort((a,b)=>b.v-a.v);
+      const v=devAggVal(c,d.key);
+      const failedOut=allCat.length>0&&allCat.every(j=>(j.status==='fail'||j.cq)&&j.r===0);
       return{v,parts,failedOut};
     });
   });
 
   // "Usual" for a run = median of the runs merged BEFORE it in the FULL stored history (not only the
   // ones inside the range), so narrowing the range never changes a flag. COMMITS is newest-first.
-  const allSer={};DEVS.forEach(d=>{allSer[d.key]=COMMITS.map(c=>allJobs(c).filter(j=>j.cat===d.key).reduce((a,j)=>a+devJobVal(j),0))});
+  const allSer={};DEVS.forEach(d=>{allSer[d.key]=COMMITS.map(c=>devAggVal(c,d.key))});
   const storeIdx=wCommits.map(c=>COMMITS.indexOf(c));
   const anomInfo={};
   DEVS.forEach(d=>{
@@ -1434,7 +1535,7 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
 
   // Lines per device
   DEVS.forEach(d=>{
-    const pts=VIEW.map((c,vi)=>{const ai=off+vi;const p=series[d.key][ai];return{x:xOf(vi),y:py(p.v),...p,anom:anomFlags[d.key][ai]}});
+    const pts=VIEW.map((c,vi)=>{const ai=off+vi;const p=series[d.key][ai];return{x:xOf(vi),y:py(p.v),hash:c.hash,...p,anom:anomFlags[d.key][ai]}});
     const dimmed=HW!=='all'&&HW!==d.key;
     const op=dimmed?0.15:1;
 
@@ -1448,7 +1549,7 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
 
     // Dots + anomaly rings + failure marks
     pts.forEach(pt=>{
-      el('circle',{cx:pt.x,cy:pt.y,r:pt.anom?3.5:2.5,fill:pt.failedOut?'#EF4444':d.color,stroke:'var(--surface)','stroke-width':1.5,opacity:op});
+      el('circle',{cx:pt.x,cy:pt.y,r:pt.anom?3.5:2.5,fill:pt.failedOut?'#EF4444':d.color,stroke:'var(--surface)','stroke-width':1.5,opacity:op,'data-dev':d.key,'data-pr':pt.hash,'data-val':pt.v.toFixed(2)});
       if(pt.anom)el('circle',{cx:pt.x,cy:pt.y,r:6.5,fill:'none',stroke:'#F59E0B','stroke-width':1.5,opacity:op});
       if(pt.failedOut){
         el('text',{x:pt.x,y:Math.max(10,pt.y-10),'text-anchor':'middle','font-size':'13','font-weight':'700',fill:'#EF4444','font-family':'var(--font)',opacity:op}).textContent='✕';
@@ -1486,15 +1587,15 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
       const rows=DEVS.map(d=>({...d,...series[d.key][ai],anom:anomFlags[d.key][ai]})).sort((a,b)=>b.v-a.v);
       const tipEl=$('#tip');
       tipEl.innerHTML=`<div style="font-weight:700;font-size:15px;margin-bottom:2px">#${esc(c.hash)} ${esc(c.title)}</div>
-<div style="font-size:13px;color:var(--muted);margin-bottom:8px">${esc(c.pr)}${TIMES[c.hash]?' · '+esc(TIMES[c.hash])+' UTC':''} · ${phase.chip} minutes per device, every test job listed</div>
+<div style="font-size:13px;color:var(--muted);margin-bottom:8px">${esc(c.pr)}${TIMES[c.hash]?' · '+esc(TIMES[c.hash])+' UTC':''} · ${DEV_PHASE==='queue'?'Wall-clock max queue wait per device (jobs listed longest first)':phase.chip+' minutes per device, every test job listed'}</div>
 ${rows.map((r,ri)=>{
   const expand=HW==='all'||HW===r.key;
   return `<div style="display:flex;justify-content:space-between;gap:14px;padding:3px 0;border-top:1px solid var(--grid)">
 <span style="font-size:13px"><span style="color:${r.color};font-weight:700">${r.label}</span> <span style="font-size:12px;color:var(--muted)" class="mono">${esc(machineOfRun(c,r.key))}</span> <span style="font-size:11px;color:var(--muted)">${r.parts.length} jobs</span>${ri===0&&r.v>0?' <span style="font-size:11px;color:var(--warn)">sets the pace</span>':''}${r.failedOut?' <span style="font-size:11px;color:var(--crit)">no tests ran</span>':''}${r.anom?' <span style="font-size:11px;color:var(--warn)">above recent level</span>':''}</span>
 <span class="mono" style="font-weight:700;font-size:14px;color:${r.failedOut?'var(--crit)':'var(--ink)'}">${fmt(r.v)}m</span></div>`
     +(expand?r.parts.map(p=>`<div style="display:flex;justify-content:space-between;gap:14px;padding:1px 0 1px 12px">
-<span style="font-size:12px;color:${p.status==='fail'?'var(--crit)':'var(--muted)'}">${esc(p.name)}${p.status==='fail'?' — failed':''}</span>
-<span class="mono" style="font-size:12px;color:${p.status==='fail'?'var(--crit)':'var(--ink2)'}">${fmt(p.v)}m</span></div>`).join(''):'');
+<span style="font-size:12px;color:${p.status==='fail'||p.cq?'var(--crit)':'var(--muted)'}">${esc(p.name)}${p.cq?' — cancelled while queued':p.status==='fail'?' — failed':''}</span>
+<span class="mono" style="font-size:12px;color:${p.status==='fail'||p.cq?'var(--crit)':'var(--ink2)'}">${fmt(p.v)}m</span></div>`).join(''):'');
 }).join('')}
 <div style="font-size:12px;color:var(--accent);text-align:center;margin-top:6px">click the point to see full commit details →</div>`;
       tipEl.style.display='block';
@@ -1580,13 +1681,19 @@ function prTime(h){
 const MONTH_NUM={Jan:'01',Feb:'02',Mar:'03',Apr:'04',May:'05',Jun:'06',Jul:'07',Aug:'08',Sep:'09',Oct:'10',Nov:'11',Dec:'12'};
 function dayNum(s){const p=String(s||'').split(' ');const m=MONTH_NUM[p[0]];return m?m+'/'+String(p[1]||'').padStart(2,'0'):String(s||'')}
 function prDay(h){return dayNum((TIMES[h]||'').split(' ').slice(0,2).join(' '))}  // '08/17'
-function rangeCovers(w,list){return list.length?`${w.label} covers ${list.length} merged pull request${list.length===1?'':'s'}, #${esc(list[list.length-1].hash)} (${prDay(list[list.length-1].hash)}) to #${esc(list[0].hash)} (${prDay(list[0].hash)}) UTC`:`${w.label} holds no merged pull requests`}
+function rangeCovers(w,list){
+  const fp=activeFilterParts();
+  const filt=fp.length?` (${fp.join(', ')})`:'';
+  return list.length?`${w.label}${filt} covers ${list.length} merged pull request${list.length===1?'':'s'}, #${esc(list[list.length-1].hash)} (${prDay(list[list.length-1].hash)}) to #${esc(list[0].hash)} (${prDay(list[0].hash)}) UTC`:`${w.label}${filt} holds no merged pull requests`;
+}
 
 
 // ============ PAGE SWITCH ============
 
-// ============ HW FILTER ============
+// ============ HW, AUTHOR & TIME-OF-DAY FILTERS ============
 $$('.fchip[data-hw]').forEach(btn=>{btn.addEventListener('click',()=>{HW=btn.dataset.hw;$$('.fchip[data-hw]').forEach(b=>b.classList.toggle('on',b===btn));renderAll()})});
+$$('.fchip[data-author]').forEach(btn=>{btn.addEventListener('click',()=>{AUTHOR_FILTER=btn.dataset.author;$$('.fchip[data-author]').forEach(b=>b.classList.toggle('on',b===btn));TL_ZOOM=null;DEV_ZOOM=null;renderAll()})});
+$$('.fchip[data-tod]').forEach(btn=>{btn.addEventListener('click',()=>{TIME_FILTER=btn.dataset.tod;$$('.fchip[data-tod]').forEach(b=>b.classList.toggle('on',b===btn));TL_ZOOM=null;DEV_ZOOM=null;renderAll()})});
 
 // ============ TEST SUITE HEALTH (integrated from bench analysis) ============
 let TH_COMMITS = [
@@ -1874,10 +1981,13 @@ function wkWorkers(c,ent){
   if(ent.split){
     const d=jd(c,ent.jobs[0]);
     if(d.ran===false)return [];
-    return ent.split.map((f,i)=>({name:'Execute Tests ('+(i+1)+')',id:ent.jobs[0],q:d.q,s:d.s,r:+(d.r*f).toFixed(1),status:d.status}));
+    return ent.split.map((f,i)=>({name:'Execute Tests ('+(i+1)+')',id:ent.jobs[0],q:d.q,s:d.s,r:+(d.r*f).toFixed(1),status:d.status,cq:d.cq}));
   }
   return ent.jobs.map((id,i)=>({i,id,d:jd(c,id)})).filter(x=>x.d.ran!==false)
-    .map(({i,id,d})=>({name:'Execute Tests ('+(i+1)+')',id,q:d.q,s:d.s,r:d.r,status:d.status}));
+    .map(({i,id,d},k)=>{
+      const wNum=id.includes('#')?id.split('#')[1]:String(k+1);
+      return{name:'Execute Tests ('+wNum+')',id,q:d.q,s:d.s,r:d.r,status:d.status,cq:d.cq};
+    });
 }
 function wkEntTime(c,ent){return ent.jobs.reduce((a,id)=>{const d=jd(c,id);return a+d.q+d.s+d.r},0)}
 function wkEntStatus(c,ent){const ss=ent.jobs.map(id=>jd(c,id).status);return ss.includes('fail')?'fail':ss.includes('flaky')?'flaky':ss.length&&ss.every(s=>s==='skip')?'skip':'pass'}
@@ -1890,7 +2000,7 @@ function wkWorkerRows(c,ent){
     const d=jd(c,wk.id);
     const q=ent.split?+(d.q/n).toFixed(2):d.q;
     const s=ent.split?+(d.s/n).toFixed(2):d.s;
-    return{name:wk.name,q,s,r:wk.r,status:wk.status,tot:+(q+s+wk.r).toFixed(2),machine:d.label};
+    return{name:wk.name,q,s,r:wk.r,status:wk.status,cq:wk.cq,tot:+(q+s+wk.r).toFixed(2),machine:d.label};
   });
 }
 // Path with rounded top corners only (columns get a soft cap, joints stay square)
@@ -1979,7 +2089,7 @@ function openWkSuitePop(hash,gid){
 <div style="font-size:13px;color:var(--ink2);margin-bottom:10px">${esc(ent.name)} on this run — ${n?`one row per worker, with its runner wait, setup, and test minutes.${ent.split?' The worker split is estimated from the suite total.':''} Together the ${n>1?n+' workers':'worker'} used <span class="mono" style="font-weight:700;color:var(--ink)">${suiteTot.toFixed(1)}m</span> of machine time${n>1?`, and because they run at the same time the suite added <span class="mono" style="font-weight:700;color:var(--ink)">${suiteWall.toFixed(1)}m</span> to the run`:''}.`:'none of its workers ran on this run.'}</div>
 ${rows.map((r,k)=>`<div style="display:grid;grid-template-columns:16px 1fr 190px 56px;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--grid)">
 <span style="width:12px;height:12px;border-radius:3px;background:${wkShade(col,k,n)};display:inline-block"></span>
-<span style="font-size:14px;${r.status==='fail'?'color:var(--crit)':''}">${r.name}${r.status==='fail'?' — failed':r.status==='flaky'?' — passed on retry':''}<br><span style="font-size:12px;color:var(--muted)">${r.q.toFixed(1)}m wait · ${r.s.toFixed(1)}m setup · ${r.r.toFixed(1)}m tests</span></span>
+<span style="font-size:14px;${r.status==='fail'?'color:var(--crit)':''}">${r.name}${r.cq?' — cancelled while queued':r.status==='fail'?' — failed':r.status==='flaky'?' — passed on retry':''}<br><span style="font-size:12px;color:var(--muted)">${r.q.toFixed(1)}m wait · ${r.s.toFixed(1)}m setup · ${r.r.toFixed(1)}m tests</span></span>
 <span style="height:8px;background:var(--elevated);border-radius:4px;overflow:hidden;display:flex">${r.q>0?`<span style="width:${(r.q/mx*100).toFixed(1)}%;background:var(--q)"></span>`:''}${r.s>0?`<span style="width:${(r.s/mx*100).toFixed(1)}%;background:var(--bld)"></span>`:''}${r.r>0?`<span style="width:${(r.r/mx*100).toFixed(1)}%;background:${wkShade(col,k,n)}"></span>`:''}</span>
 <span class="mono" style="font-size:14px;font-weight:700;text-align:right">${r.tot.toFixed(1)}m</span>
 </div>`).join('')}
@@ -2035,15 +2145,15 @@ function wkLanePart(c,key){
   }
   // lb: the machine the lead job asked for in this run
   let best=null;
-  ran.forEach(id=>{const p=wkPhases(c,id);const t=p.q+p.s+p.r;
-    if(!best||t>best.tot)best={key,q:p.q,s:p.s,r:p.r,tot:+t.toFixed(2),n:ran.length,lead:id,lb:jd(c,id).label}});
-  return best||{key,q:0,s:0,r:0,tot:0,n:0,lead:'',lb:''};
+  ran.forEach(id=>{const d=jd(c,id);const p=wkPhases(c,id);const t=p.q+p.s+p.r;
+    if(!best||t>best.tot)best={key,q:p.q,s:p.s,r:p.r,tot:+t.toFixed(2),n:ran.length,lead:id,lb:d.label,cq:d.cq}});
+  return best||{key,q:0,s:0,r:0,tot:0,n:0,lead:'',lb:'',cq:false};
 }
 // Per-worker rows with the phase switch applied. The popups keep the unfiltered rows, because
 // a drill-down that hid the runner wait would be hiding the thing you opened it to find.
 function wkRowsShown(c,ent){
   return wkWorkerRows(c,ent).map(r=>{const q=WK_PHASE==='all'?r.q:0,s=WK_PHASE==='all'?r.s:0;
-    return{name:r.name,q,s,r:r.r,status:r.status,machine:r.machine,tot:+(q+s+r.r).toFixed(2)}});
+    return{name:r.name,q,s,r:r.r,status:r.status,cq:r.cq,machine:r.machine,tot:+(q+s+r.r).toFixed(2)}});
 }
 function wkMeasureWord(){return 'total minutes'}
 function wkPhaseWord(){return WK_PHASE==='all'?'runner wait, setup and tests':'test minutes'}
@@ -2091,7 +2201,7 @@ ${['tpu','gpu','cpu','build','infra'].map(cat=>`<optgroup label="${catLabel[cat]
     const data=LIST.map(c=>{const rows=wkRowsShown(c,ent);
       return{rows,v:wkRoll(rows.map(r=>r.tot)),status:wkEntStatus(c,ent)}});
     const nW=Math.max(1,...data.map(d=>d.rows.length));
-    if(meta)meta.innerHTML=`<div data-wklegend style="margin-top:4px">${WK_PHASE==='all'?`<span style="color:var(--q)">■</span> Runner wait <span style="color:var(--bld);margin-left:8px">■</span> Setup <span style="color:${col};margin-left:8px">■</span> Worker tests`:`<span style="color:${col}">■</span> Worker tests`}${nW>1?' <span style="color:var(--muted)">(shaded dark to light = worker 1 to '+nW+')</span>':''} <span style="color:#EF4444;margin-left:12px;font-weight:700">✕</span> a worker in this suite failed on that run</div>`;
+    if(meta)meta.innerHTML=`<div style="font-size:12px;color:var(--ink2);font-weight:600;margin-bottom:2px">Mode: ${WK_PHASE==='all'?'All time (runner wait + setup + tests)':'Tests only (excludes runner wait &amp; setup — switch to “All time” above to include queue waits)'}</div><div data-wklegend style="margin-top:4px">${WK_PHASE==='all'?`<span style="color:var(--q)">■</span> Runner wait <span style="color:var(--bld);margin-left:8px">■</span> Setup <span style="color:${col};margin-left:8px">■</span> Worker tests`:`<span style="color:${col}">■</span> Worker tests`}${nW>1?' <span style="color:var(--muted)">(shaded dark to light = worker 1 to '+nW+')</span>':''} <span style="color:#EF4444;margin-left:12px;font-weight:700">✕</span> a worker in this suite failed on that run</div>`;
     const slotPx=WK_MEASURE==='wall'?Math.max(CHART_SLOT,16*nW):CHART_SLOT;
     const W=Math.max(CHART_BOX,LP+RP+LIST.length*slotPx);
     const plotH=244,B=axisBottomPad((W-LP-RP)/LIST.length),H=TP+plotH+B;
@@ -2138,7 +2248,7 @@ ${wk&&wk.machine?`<div class="mono" style="font-size:12px;color:var(--muted);mar
 ${breakdown(wk,sl.label)}
 <div style="display:flex;justify-content:space-between;gap:14px;font-size:14px;font-weight:700;border-top:1px solid var(--grid);margin-top:4px;padding-top:4px"><span>This worker</span><span class="mono" style="color:${wk.status==='fail'?'var(--crit)':'var(--ink)'}">${wk.tot.toFixed(1)}m</span></div>
 ${n>1?`<div style="display:flex;justify-content:space-between;gap:14px;font-size:13px;color:var(--ink2)"><span>${WK_MEASURE==='wall'?'Slowest of the '+n+' workers':'All '+n+' workers added up'}</span><span class="mono">${dpt.v.toFixed(1)}m</span></div>`:''}
-${wk.status==='fail'?'<div style="font-size:12px;color:var(--crit);margin-top:4px">This worker failed on this run.</div>':dpt.status==='fail'?'<div style="font-size:12px;color:var(--crit);margin-top:4px">Another worker in this suite failed on this run.</div>':''}
+${wk.cq?'<div style="font-size:12px;color:var(--crit);margin-top:4px">This worker was cancelled while queued (no tests ran).</div>':wk.status==='fail'?'<div style="font-size:12px;color:var(--crit);margin-top:4px">This worker failed on this run.</div>':dpt.status==='fail'?'<div style="font-size:12px;color:var(--crit);margin-top:4px">Another worker in this suite failed on this run.</div>':''}
 <div style="font-size:12px;color:var(--accent);text-align:center;margin-top:6px">click the bar to see this suite's worker details →</div>`;
             tEl.style.display='block';place(ev);
           });
@@ -2161,7 +2271,7 @@ ${wk.status==='fail'?'<div style="font-size:12px;color:var(--crit);margin-top:4p
   const parts=LIST.map(c=>{const o={};WK_LANES.forEach(L=>{const p=wkLanePart(c,L.key);if(p)o[L.key]=p});return o});
   const lanes=WK_LANES.filter(L=>parts.some(p=>p[L.key]&&p[L.key].tot>0));
   const groupVal=parts.map(p=>wkRoll(lanes.map(L=>(p[L.key]||{tot:0}).tot)));
-  if(meta)meta.innerHTML=`<div data-wklegend style="margin-top:4px">${WK_PHASE==='all'?`<span style="color:var(--q)">■</span> Runner wait <span style="color:var(--bld);margin-left:8px">■</span> Setup <span style="margin-left:8px"></span>`:''}${lanes.map((L,i)=>`<span style="color:${WK_LANE_HEX[L.key]};${i?'margin-left:8px':''}">■</span> ${L.label}`).join(' ')} <span style="color:#EF4444;margin-left:12px;font-weight:700">✕</span> this run failed</div>`;
+  if(meta)meta.innerHTML=`<div style="font-size:12px;color:var(--ink2);font-weight:600;margin-bottom:2px">Mode: ${WK_PHASE==='all'?'All time (runner wait + setup + tests)':'Tests only (excludes runner wait &amp; setup — switch to “All time” above to include queue waits)'}</div><div data-wklegend style="margin-top:4px">${WK_PHASE==='all'?`<span style="color:var(--q)">■</span> Runner wait <span style="color:var(--bld);margin-left:8px">■</span> Setup <span style="margin-left:8px"></span>`:''}${lanes.map((L,i)=>`<span style="color:${WK_LANE_HEX[L.key]};${i?'margin-left:8px':''}">■</span> ${L.label}`).join(' ')} <span style="color:#EF4444;margin-left:12px;font-weight:700">✕</span> this run failed</div>`;
   const slotPx=WK_MEASURE==='wall'?Math.max(CHART_SLOT,18*lanes.length):CHART_SLOT;
   const W=Math.max(CHART_BOX,LP+RP+LIST.length*slotPx);
   const plotH=274,B=axisBottomPad((W-LP-RP)/LIST.length),H=TP+plotH+B;
@@ -2320,7 +2430,7 @@ function thDateOf(s){const p=String(s||'').trim().split(/\s+/);const mm=MONTH_ID
 function flakyCalc(){
   const sel=$('#date-range');
   const R=getRange();const from=R.from,to=R.to,label=R.label;
-  const idxs=[];TH_COMMITS.forEach((c,i)=>{const d=TIME_ISO[c.hash]?new Date(TIME_ISO[c.hash]):thDateOf(c.date);if(R.has(d))idxs.push(i)});
+  const idxs=[];TH_COMMITS.forEach((c,i)=>{const d=TIME_ISO[c.hash]?new Date(TIME_ISO[c.hash]):thDateOf(c.date);if(R.has(d)&&matchAuthor(c.author,true)&&matchTimeOfDay(d))idxs.push(i)});
   const iset=new Set(idxs);
   const rows=RESCUES.map(j=>{
     const evIn=j.events.filter(e=>iset.has(thIdxOf(e.pr)));
@@ -2338,11 +2448,12 @@ let FLAKY_MODE='pr';
 let DOCKER_ALL=false;
 function dockerShowAll(v){DOCKER_ALL=v;renderFlaky()}
 let SCHED_COMMITS=[],SCHED_RESCUES=[],SCHED_FLAKY_TESTS=[],DOCKER_WORKFLOWS=[],DOCKER_RESCUES=[],RAW_QUEUE=[],INSIGHTS_VIEW=null;
+let PR_AUTHORS=dict(),MERGED_PRS=new Set();
 function setFlakyMode(m){FLAKY_MODE=m;renderFlaky()}
 function renderFlakyModeBar(){
   const bar=$('#flaky-mode-bar');if(!bar)return;
   const R=getRange();
-  const sRuns=SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)});
+  const sRuns=SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)&&matchTimeOfDay(d)});
   const sRed=SCHED_RESCUES.reduce((a,j)=>a+(j.fails||[]).filter(f=>sRuns.some(c=>c.key===f.pr)).length,0);
   const dFails=DOCKER_RESCUES.filter(r=>{const d=r.iso?new Date(r.iso):null;return R.has(d)&&!r.rescued}).length;
   bar.innerHTML=`<button type="button" class="fchip ${FLAKY_MODE==='pr'?'on':''}" onclick="setFlakyMode('pr')">Merged PRs</button>`
@@ -2652,7 +2763,7 @@ function renderFlakyGuideGhost(){
 }
 function renderFlakySched(host){
   const R=getRange();
-  const runs=SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)});
+  const runs=SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)&&matchTimeOfDay(d)});
   const n=runs.length;
   if(!n){host.innerHTML=renderFlakyGuideGhost()+`<div style="font-size:14px;color:var(--muted)">No scheduled main runs fall inside this date range.</div>`;return}
   const keyIdx=dict();runs.forEach((c,i)=>{keyIdx[c.key]=i});
@@ -2728,7 +2839,7 @@ function renderFlakySched(host){
 function openSchedPop(jobId,runKey){
   const j=SCHED_RESCUES.find(r=>r.id===jobId);if(!j)return;
   const R=getRange();
-  const runs=SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)});
+  const runs=SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)&&matchTimeOfDay(d)});
   const keySet=new Set(runs.map(c=>c.key));
   const evs=j.events.filter(e=>runKey?e.pr===runKey:keySet.has(e.pr));
   const fls=(j.fails||[]).filter(f=>runKey?f.pr===runKey:keySet.has(f.pr));
@@ -2855,8 +2966,10 @@ function computeInsights(){
   const shardRows=[];
   Object.entries(WK_GROUPS||{}).forEach(([flavor,g])=>{
     if(!matchHw(g.lane)||!g.jobs||g.jobs.length<2||/^jupyter/i.test(flavor))return;
-    const perJob=g.jobs.map(jid=>{
-      const vals=cur.map(c=>(c.o[jid]&&c.o[jid].r)||0).filter(v=>v>0);
+    const numbered=g.jobs.filter(id=>id.includes('#'));
+    const jobIds=numbered.length>=2?numbered:g.jobs;
+    const perJob=jobIds.map(jid=>{
+      const vals=cur.map(c=>(c.o[jid]&&!c.o[jid].cq&&c.o[jid].r)||0).filter(v=>v>0);
       return{jid,med:median(vals)};
     }).filter(x=>x.med>0).sort((a,b)=>b.med-a.med);
     if(perJob.length<2)return;
@@ -2869,28 +2982,114 @@ function computeInsights(){
   });
   shardRows.sort((a,b)=>b.gap-a.gap);
 
-  // 4. Runner Queue Watchdog
+  // 4. Runner Queue Watchdog (reads RAW_QUEUE split by exact runner pool; falls back to COMMITS only if empty/mock).
+  // Only test + Hosted gate lanes (TPU, GPU, CPU, Hosted) are monitored here; Build pools (buildkit) are excluded.
+  // Surviving-job pct5/median/p90 exclude all-cancelled-while-queued runs (falling back to CWQ only if no held runs exist)
+  // so right-censored early aborts never dilute surviving waits.
+  const WATCHDOG_LANES=new Set(['TPU','GPU','CPU','Hosted']);
   const queueRows=[];
-  ['tpu','gpu','cpu'].forEach(cat=>{
-    if(!matchHw(cat))return;
-    let maxQ=0,maxPr=null;
-    const waits=[];
-    cur.forEach(c=>{
-      // A run with no job on this device neither waited for one nor used one: leave it out instead of
-      // counting a zero wait (or, for the sample data, a filled-in usual wait). The same goes for a run
-      // whose jobs on the device were all cancelled before they got a runner: no wait was recorded.
-      if(!allJobs(c).some(j=>j.cat===cat&&j.ran!==false&&j.held!==false))return;
-      const wc=wallClock(c,'all');
-      const q=(wc.catQueue&&wc.catQueue[cat])||0;
-      waits.push(q);
-      if(q>maxQ){maxQ=q;maxPr=c.hash}
+  const useRawQueue=Array.isArray(RAW_QUEUE)&&RAW_QUEUE.length>0;
+  if(useRawQueue){
+    const byPool=dict();
+    RAW_QUEUE.forEach(q=>{
+      const d=q.created_at?new Date(q.created_at):null;
+      if(!R.has(d)||!matchTimeOfDay(d))return;
+      const isPr=q.pr!=null;
+      const qAuthor=q.author||(isPr?(PR_AUTHORS[String(q.pr)]||''):'');
+      if(!matchAuthor(qAuthor,isPr))return;
+      const lane=resolveLane({lane:q.lane,runner_label:q.pool});
+      if(!WATCHDOG_LANES.has(lane)||!matchHw(lane))return;
+      if(q.longest_wait_seconds==null)return;
+      const pool=q.pool||lane||'Unknown';
+      const wMin=mins(q.longest_wait_seconds);
+      const jobsCounted=Number(q.jobs_counted||0);
+      const cwqJobs=Number(q.cancelled_jobs_counted||0);
+      const isAllCwq=jobsCounted>0&&cwqJobs>=jobsCounted;
+      const g=byPool[pool]=byPool[pool]||{pool,lane,heldWaits:[],cwqWaits:[],runs:0,allCwqRuns:0,
+        mergedRuns:0,openRuns:0,schedRuns:0,cancelledJobs:0,maxQ:-1,maxHeld:-1,maxCwq:-1,
+        pr:null,runId:null,isMerged:false,event:''};
+      g.runs++;
+      if(isAllCwq){
+        g.allCwqRuns++;
+        g.cwqWaits.push(wMin);
+        if(wMin>g.maxCwq)g.maxCwq=wMin;
+      }else{
+        g.heldWaits.push(wMin);
+        if(wMin>g.maxHeld)g.maxHeld=wMin;
+      }
+      const isSched=q.event==='schedule'||q.pr==null;
+      const isMerged=!isSched&&(q.is_merged_pr!=null?Boolean(q.is_merged_pr):MERGED_PRS.has(String(q.pr)));
+      if(isSched)g.schedRuns++;
+      else if(isMerged)g.mergedRuns++;
+      else g.openRuns++;
+      g.cancelledJobs+=cwqJobs;
+      if(wMin>g.maxQ){
+        g.maxQ=wMin;
+        g.pr=q.pr!=null?String(q.pr):null;
+        g.runId=q.run_id??null;
+        g.isMerged=isMerged;
+        g.event=q.event||'';
+      }
     });
-    const medQ=median(waits);
-    if(maxQ>=8){
-      queueRows.push({lane:cat.toUpperCase(),machine:machineOfCat(cat)||cat.toUpperCase(),maxQ:+maxQ.toFixed(1),medQ:+medQ.toFixed(1),pr:maxPr});
-    }
-  });
-  queueRows.sort((a,b)=>b.maxQ-a.maxQ);
+    Object.values(byPool).forEach(g=>{
+      if(!g.runs)return;
+      const hasHeld=g.heldWaits.length>0;
+      const statWaits=hasHeld?g.heldWaits:g.cwqWaits;
+      const over5=statWaits.filter(v=>v>=5).length;
+      queueRows.push({
+        pool:g.pool,lane:g.lane,machine:g.pool,
+        runs:g.runs,heldRuns:g.heldWaits.length,allCwqRuns:g.allCwqRuns,allCwqOnly:!hasHeld&&g.cwqWaits.length>0,
+        mergedRuns:g.mergedRuns,openRuns:g.openRuns,schedRuns:g.schedRuns,
+        cancelledJobs:g.cancelledJobs,
+        maxHeld:g.maxHeld>=0?+g.maxHeld.toFixed(1):null,
+        maxCwq:g.maxCwq>=0?+g.maxCwq.toFixed(1):null,
+        pct5:statWaits.length?(over5/statWaits.length)*100:0,
+        medQ:+median(statWaits).toFixed(1),
+        p90Q:+percentile(statWaits,0.9).toFixed(1),
+        maxQ:+Math.max(0,g.maxQ).toFixed(1),
+        pr:g.pr,runId:g.runId,isMerged:g.isMerged,event:g.event
+      });
+    });
+  }else{
+    ['tpu','gpu','cpu'].forEach(cat=>{
+      if(!matchHw(cat))return;
+      let maxQ=0,maxHeld=-1,maxCwq=-1,maxPr=null,cancelledJobs=0,allCwqRuns=0;
+      const heldWaits=[],cwqWaits=[];
+      cur.forEach(c=>{
+        const cj=allJobs(c).filter(j=>j.cat===cat&&j.ran!==false&&(j.held!==false||j.cq));
+        if(!cj.length)return;
+        const cqN=cj.filter(j=>j.cq).length;
+        cancelledJobs+=cqN;
+        const isAllCwq=cqN>=cj.length;
+        const wc=wallClock(c,'all');
+        const q=(wc.catQueue&&wc.catQueue[cat])||0;
+        if(isAllCwq){allCwqRuns++;cwqWaits.push(q);if(q>maxCwq)maxCwq=q}
+        else{heldWaits.push(q);if(q>maxHeld)maxHeld=q}
+        if(q>maxQ){maxQ=q;maxPr=c.hash}
+      });
+      const totalRuns=heldWaits.length+cwqWaits.length;
+      if(totalRuns&&maxQ>=8){
+        const hasHeld=heldWaits.length>0;
+        const statWaits=hasHeld?heldWaits:cwqWaits;
+        const pool=machineOfCat(cat)||cat.toUpperCase();
+        const over5=statWaits.filter(v=>v>=5).length;
+        queueRows.push({
+          pool,lane:cat.toUpperCase(),machine:pool,
+          runs:totalRuns,heldRuns:heldWaits.length,allCwqRuns,allCwqOnly:!hasHeld&&cwqWaits.length>0,
+          mergedRuns:totalRuns,openRuns:0,schedRuns:0,cancelledJobs,
+          maxHeld:maxHeld>=0?+maxHeld.toFixed(1):null,
+          maxCwq:maxCwq>=0?+maxCwq.toFixed(1):null,
+          pct5:statWaits.length?(over5/statWaits.length)*100:0,
+          medQ:+median(statWaits).toFixed(1),
+          p90Q:+percentile(statWaits,0.9).toFixed(1),
+          maxQ:+maxQ.toFixed(1),
+          pr:maxPr,runId:maxPr?(RUN_IDS[maxPr]||null):null,isMerged:true,event:'pull_request'
+        });
+      }
+    });
+  }
+  queueRows.sort((a,b)=>b.maxQ-a.maxQ||b.p90Q-a.p90Q||a.pool.localeCompare(b.pool));
+  const queueFlagCount=queueRows.filter(q=>q.maxQ>=8).length;
 
   // 5. Suite & Check Alerts (cross-PR failing checks + rescue spikes in range)
   const cal=flakyCalc();
@@ -2901,7 +3100,11 @@ function computeInsights(){
     .map(r=>({id:r.j.id,name:r.j.name,lane:r.j.lane,fails:r.failIn.length,rescues:r.prIn.length,
       lastPr:(r.failIn[r.failIn.length-1]||r.evIn[r.evIn.length-1]||{}).pr||''}));
 
-  return{W,perTestAvailable,slowTests,newTests,shardRows,queueRows,alertRows};
+  return{W,perTestAvailable,slowTests,newTests,shardRows,queueRows,queueFlagCount,queueFromRaw:useRawQueue,alertRows};
+}
+function openQueueRef(pr,runId){
+  if(pr!=null&&pr!==''){inspectPR(String(pr));return}
+  if(runId!=null&&runId!==''){window.open(safeUrl('https://github.com/'+REPO+'/actions/runs/'+runId),'_blank','noopener')}
 }
 function renderInsights(){
   const host=$('#insights-host');if(!host)return;
@@ -2910,17 +3113,17 @@ function renderInsights(){
     {key:'slow',icon:'🐢',label:'Slowed Tests',rows:ins.slowTests,noData:!ins.perTestAvailable,tone:!ins.perTestAvailable?'none':ins.slowTests.length?'warn':'good'},
     {key:'new',icon:'🆕',label:'New Heavy Tests',rows:ins.newTests,noData:!ins.perTestAvailable,tone:!ins.perTestAvailable?'none':ins.newTests.length?'warn':'good'},
     {key:'shard',icon:'⚖️',label:'Worker Shard Imbalance',rows:ins.shardRows,noData:false,tone:ins.shardRows.length?'warn':'good'},
-    {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,noData:false,tone:ins.queueRows.some(q=>q.maxQ>=15)?'crit':ins.queueRows.length?'warn':'good'},
+    {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,badgeCount:ins.queueFlagCount,noData:false,tone:ins.queueRows.some(q=>q.maxQ>=15)?'crit':ins.queueFlagCount?'warn':'good'},
     {key:'suite',icon:'🚨',label:'Suite & Check Alerts',rows:ins.alertRows,noData:false,tone:ins.alertRows.some(a=>a.fails>=2)?'crit':ins.alertRows.length?'warn':'good'},
   ];
-  const totSignals=cats.reduce((a,c)=>a+c.rows.length,0);
   const pillsH=cats.map(c=>{
     const on=INSIGHT_TAB===c.key;
+    const cnt=c.badgeCount!=null?c.badgeCount:c.rows.length;
     const badgeCol=c.noData
       ?'color:var(--muted);background:var(--elevated);border:1px solid var(--border)'
-      :c.rows.length===0?'color:var(--good);background:var(--tint-good)':c.tone==='crit'?'color:var(--crit);background:var(--tint-crit)':'color:var(--warn);background:var(--tint-warn)';
-    const badgeTxt=c.noData?'No data':String(c.rows.length);
-    return `<button type="button" class="fchip ${on?'on':''}" onclick="toggleInsightTab('${c.key}')" style="display:inline-flex;align-items:center;gap:6px;padding:5px 11px">
+      :cnt===0?'color:var(--good);background:var(--tint-good)':c.tone==='crit'?'color:var(--crit);background:var(--tint-crit)':'color:var(--warn);background:var(--tint-warn)';
+    const badgeTxt=c.noData?'No data':String(cnt);
+    return `<button type="button" class="fchip ${on?'on':''}" data-insight="${c.key}" onclick="toggleInsightTab('${c.key}')" style="display:inline-flex;align-items:center;gap:6px;padding:5px 11px">
       <span>${c.icon} ${esc(c.label)}</span>
       <span class="mono" style="font-size:12px;font-weight:700;padding:1px 6px;border-radius:99px;${badgeCol}">${badgeTxt}</span>
     </button>`;
@@ -2983,20 +3186,38 @@ function renderInsights(){
           `<span class="mono" style="color:var(--warn);font-weight:700">+${r.gap.toFixed(1)}m</span>`
         ]}))});
   }else if(INSIGHT_TAB==='queue'){
-    drawerH=sumBlock({key:'ins-queue',title:'Runner queue wait spikes',
-      lead:'Device lanes where a merged pull request waited at least 8 minutes for an available self-hosted runner.',
-      empty:'No runner queue spikes (>= 8m) occurred in the selected range.',
-      cols:'120px minmax(200px,1.2fr) 120px 120px 130px',
-      head:['Lane','Machine Label','Peak Wait','Median Wait','Peak PR'],
+    const fp=activeFilterParts();
+    const fNote=fp.length?` Filtered to: ${fp.join(' · ')}.`:'';
+    const scopeTxt=r=>{
+      const bits=[];
+      if(r.mergedRuns)bits.push(`${r.mergedRuns} merged`);
+      if(r.openRuns)bits.push(`${r.openRuns} open`);
+      if(r.schedRuns)bits.push(`${r.schedRuns} sched`);
+      return bits.join(' · ');
+    };
+    const refTxt=r=>{
+      if(r.pr)return `#${esc(r.pr)}${r.isMerged===false?' <span style="color:var(--warn)">(open)</span>':''}`;
+      if(r.runId)return `sched #${esc(r.runId)}`;
+      return '—';
+    };
+    drawerH=sumBlock({key:'ins-queue',title:'Runner queue wait by pool',
+      lead:(ins.queueFromRaw
+        ?'All CI runs in the selected range (merged PRs, open/superseded PRs, and scheduled runs) from queue views across test & Hosted pools, split by exact runner pool. 5+ min, median, and p90 are computed on runner-held runs (falling back to cancelled-in-queue waits only if all runs were cancelled) so early aborts never dilute surviving waits. Click a row to inspect the peak PR or GitHub run.'
+        :'Merged pull requests in the selected range grouped by runner pool. Click a row to inspect the peak PR.')+fNote,
+      empty:'No runner queue data matches the selected range and filters.',
+      cols:'minmax(220px,1.4fr) minmax(135px,0.95fr) 72px 72px 72px 135px',
+      head:['Runner Pool','Runs (Scope)','5+ min','Median','p90','Max Wait'],
       rows:ins.queueRows.map(r=>({
-        tone:r.maxQ>=15?'crit':'warn',
-        onclick:r.pr?`inspectPR(${jsArg(String(r.pr))})`:'',
+        tone:r.maxQ>=15?'crit':r.maxQ>=8?'warn':'none',
+        attrs:`data-qpool="${esc(r.pool)}" data-qlane="${esc(r.lane)}" data-heldruns="${r.heldRuns??r.runs}" data-allcwq="${r.allCwqRuns||0}"`,
+        onclick:`openQueueRef(${jsArg(r.pr)},${jsArg(r.runId)})`,
         cells:[
-          `<span style="color:${LANE_COLORS[r.lane]||'var(--ink)'};font-weight:700">${esc(r.lane)}</span>`,
-          `<span class="mono" style="font-size:12px;color:var(--ink2)">${esc(r.machine)}</span>`,
-          `<span class="mono" style="color:${r.maxQ>=15?'var(--crit)':'var(--warn)'};font-weight:700">${r.maxQ}m</span>`,
-          `<span class="mono" style="color:var(--muted)">${r.medQ}m</span>`,
-          `<span class="mono" style="color:var(--accent)">#${esc(r.pr)}</span>`
+          `<div class="mono" style="font-size:12px;font-weight:700;color:var(--ink)">${esc(r.pool)}</div><div style="font-size:12px;color:var(--muted)"><span style="color:${LANE_COLORS[r.lane]||'var(--muted)'};font-weight:600">${esc(r.lane)}</span>${r.allCwqOnly?` &middot; <span style="color:var(--crit)">all cancelled in queue (${r.cancelledJobs})</span>`:r.cancelledJobs?` &middot; <span style="color:var(--crit)">incl. ${r.cancelledJobs} cancelled in queue</span>`:''}</div>`,
+          `<div class="mono" style="font-weight:600;color:var(--ink)">${r.runs} run${r.runs===1?'':'s'}</div><div style="font-size:11px;color:var(--muted)">${scopeTxt(r)}</div>`,
+          `<span class="mono" style="font-weight:700;color:${r.pct5>=50?'var(--crit)':r.pct5>=20?'var(--warn)':'var(--ink2)'}">${Math.round(r.pct5)}%</span>`,
+          `<span class="mono" style="color:var(--ink2)">${r.medQ.toFixed(1)}m</span>`,
+          `<span class="mono" style="color:${r.p90Q>=15?'var(--crit)':r.p90Q>=8?'var(--warn)':'var(--ink2)'};font-weight:600">${r.p90Q.toFixed(1)}m</span>`,
+          `<div class="mono" style="color:${r.maxQ>=15?'var(--crit)':r.maxQ>=8?'var(--warn)':'var(--ink)'};font-weight:700">${r.maxQ.toFixed(1)}m</div><div class="mono" style="font-size:11px;color:var(--accent)">${refTxt(r)}</div>`
         ]}))});
   }else if(INSIGHT_TAB==='suite'){
     drawerH=sumBlock({key:'ins-suite',title:'Failing checks & repeated retries across runs',
@@ -3016,10 +3237,12 @@ function renderInsights(){
         ]}))});
   }
 
+  const fParts=activeFilterParts();
+  const fSuffix=fParts.length?` &middot; ${esc(fParts.join(' · '))}`:'';
   host.innerHTML=`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <span style="font-size:15px;font-weight:700;color:var(--ink)">CI health &amp; test duration insights</span>
-      <span style="font-size:12px;color:var(--muted)">${esc(ins.W.label)} &middot; click a category pill to expand</span>
+      <span style="font-size:12px;color:var(--muted)">${esc(ins.W.label)}${fSuffix} &middot; click a category pill to expand</span>
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${pillsH}${INSIGHT_TAB?`<button type="button" class="fchip" onclick="toggleInsightTab(null)" style="font-size:12px;color:var(--muted)">Hide &#10005;</button>`:''}</div>
   </div>${drawerH?`<div style="margin-top:10px">${drawerH}</div>`:''}`;
@@ -3105,7 +3328,7 @@ function renderHdot(){const hd=$('#hdot');if(!hd)return;const c0=getWindows().cu
 // Zoom seams: the charts zoom by dragging, and these let a test drive the same state.
 function tlZoomTo(a,b){const n=getWindows().current.length;TL_ZOOM={a:Math.max(0,a),b:Math.min(n-1,b)};renderTimeline()}
 function devZoomTo(a,b){const n=getWindows().current.length;DEV_ZOOM={a:Math.max(0,Math.min(a,n-1)),b:Math.max(0,Math.min(b,n-1))};renderDevLines()}
-function renderAll(){renderHdot();renderInsights();renderWorker();renderTimeline();renderDevLines();renderFlaky()}
+function renderAll(){updateFilterStatus();renderHdot();renderInsights();renderWorker();renderTimeline();renderDevLines();renderFlaky()}
 
 // ==========================================================================
 // REAL DATA
@@ -3177,11 +3400,11 @@ const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov',
 
 function resolveLane(row){
   if(row&&row.lane&&row.lane!=='Unknown'&&row.lane!=='No runner')return row.lane;
-  const lbl=String((row&&row.runner_label)||'');
+  const lbl=String((row&&(row.runner_label||row.pool))||'');
+  if(/buildkit/i.test(lbl))return'Build';
   if(/ct6e|tpu/i.test(lbl))return'TPU';
   if(/a100|h100|gpu/i.test(lbl))return'GPU';
-  if(/n[24]-32/i.test(lbl))return'CPU';
-  if(/buildkit/i.test(lbl))return'Build';
+  if(/n[24]-(?:16|32)/i.test(lbl))return'CPU';
   if(/ubuntu/i.test(lbl))return'Hosted';
   return(row&&row.lane)||'Hosted';
 }
@@ -3201,24 +3424,44 @@ function median(list){
   const s=list.filter(n=>typeof n==='number'&&!isNaN(n)).sort((a,b)=>a-b);
   return s.length?s[Math.floor(s.length/2)]:0;
 }
+function percentile(list,p){
+  const s=list.filter(n=>typeof n==='number'&&!isNaN(n)).sort((a,b)=>a-b);
+  if(!s.length)return 0;
+  const idx=Math.min(s.length-1,Math.max(0,Math.ceil(s.length*p)-1));
+  return s[idx];
+}
 
-// One job identity, stable across runs. The GitHub job name carries the run's
-// own numbering, so it cannot be the key; flavor plus worker can.
+// Extract worker shard number from explicit column or Pathways job names like
+// "TPU Pathways Unit Tests (1) / tpu-pathways-unit" when legacy JSON has worker=null.
+function inferWorker(row){
+  if(row&&row.worker!=null)return row.worker;
+  const nm=String((row&&(row.name||row.job_name))||'');
+  const m=nm.match(/(?:Unit|Integration) Tests \((\d+)\)/i);
+  return m?Number(m[1]):null;
+}
+
+// One job identity, stable across runs. Build jobs keep distinct slugs (e.g. Build Wheel vs
+// Resolve Dependency Images), and flavor jobs include their worker shard number.
 function jobSlug(row){
-  if(resolveLane(row)==='Build')return'pkg';
-  if(row.flavor)return row.worker==null?row.flavor:`${row.flavor}#${row.worker}`;
+  if(row&&row.flavor){
+    const w=inferWorker(row);
+    return w==null?row.flavor:`${row.flavor}#${w}`;
+  }
   // The jobs view calls it name, the rescues view calls it job_name. Reading only one of them
   // made every flavourless rescue row slug to the literal string "job", so hundreds of unrelated
   // jobs merged into one row that took its title from whichever arrived first.
-  return String(row.name||row.job_name||'job').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
+  return String((row&&(row.name||row.job_name))||'job').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 }
 
 // "CPU Pretrain Tests (cpu-unit) / Execute Tests (2) / cpu-unit" is the job's
 // real name. The charts have no room for it, so keep the part before the first
-// slash and say which worker it was.
+// slash and say which worker it was (keeping full name for distinct Build jobs).
 function jobTitle(row){
-  const head=String(row.name||'').split(' / ')[0].trim()||row.flavor||'Job';
-  return row.worker==null?head:`${head} (worker ${row.worker})`;
+  const w=inferWorker(row);
+  const full=String((row&&(row.name||row.job_name))||'').trim();
+  const rawHead=resolveLane(row)==='Build'&&full?full:(full.split(' / ')[0].trim()||(row&&row.flavor)||'Job');
+  const head=w!=null?rawHead.replace(new RegExp(`\\s*\\(${w}\\)$`),''):rawHead;
+  return w==null?head:`${head} (worker ${w})`;
 }
 
 function adaptViews(v){
@@ -3243,9 +3486,10 @@ function adaptViews(v){
     // linux-x86-n4-32 on Oct 22), and the first row read is not the newest.
     const at=runAt.get(r.run_id)||'';
     if(r.runner_label&&at>=j.labelAt){j.label=r.runner_label;j.labelAt=at}
-    // A job cancelled before it got a runner has no times at all: its zeros are not its usual minutes.
-    if(r.queued_seconds==null)return;
-    j.q.push(mins(r.queued_seconds));j.s.push(mins(r.setup_seconds));j.r.push(mins(r.run_seconds));
+    // A job cancelled before it got a runner has no setup/test execution times: exclude from baselines.
+    if(r.queued_seconds==null||r.cancelled_while_queued)return;
+    const testSec=r.test_seconds!=null?r.test_seconds:(r.run_seconds!=null?Math.max(0,r.run_seconds-(r.setup_seconds||0)):0);
+    j.q.push(mins(r.queued_seconds));j.s.push(mins(r.setup_seconds));j.r.push(mins(testSec));
   });
   const jobs=[...seen.values()].map(j=>({id:j.id,name:j.name,cat:j.cat,lane:j.lane,
     b:{q:median(j.q),s:median(j.s),r:median(j.r)}}));
@@ -3274,6 +3518,16 @@ function adaptViews(v){
     byRun.get(r.run_id).push(r);
   });
 
+  // Lookup maps for RAW_QUEUE author/merged scope enrichment on legacy queue views.
+  const prAuthors=dict();
+  const mergedPrs=new Set();
+  runs.forEach(run=>{
+    if(run.pr==null)return;
+    const k=String(run.pr);
+    mergedPrs.add(k);
+    if(run.author)prAuthors[k]=run.author;
+  });
+
   // One bar per merged pull request, which means one RUN per pull request. A
   // pull request that was pushed to again has several runs, and only the last
   // one is the state it merged in; the earlier ones were superseded. Keeping
@@ -3295,32 +3549,38 @@ function adaptViews(v){
   const ordered=[...newestPerPr.values()].sort((a,b)=>
     new Date(b.created_at||b.merged_at)-new Date(a.created_at||a.merged_at));
 
-  const commits=[],times=dict(),timeIso=dict(),mergedTimes=dict(),runIds=dict(),triggers=dict(),probeQ=dict();
+  const commits=[],times=dict(),timeIso=dict(),mergedTimes=dict(),runIds=dict(),triggers=dict();
   ordered.forEach(run=>{
     const hash=String(run.pr);
     const o=dict();
     (byRun.get(run.run_id)||[]).forEach(r=>{
-      // h: the job held a runner (a job cancelled while it waited has no queued_seconds); lb: its label.
-      o[jobSlug(r)]={q:mins(r.queued_seconds),s:mins(r.setup_seconds),r:mins(r.run_seconds),
-                     st:r.conclusion==='success'?'pass':'fail',h:r.queued_seconds!=null,lb:r.runner_label||''};
+      // Pure test duration (never double-counting setup_seconds even on legacy JSON views).
+      // Cancelled-while-queued jobs retain their queued_seconds wait with h:false, cq:true.
+      const cq=Boolean(r.cancelled_while_queued);
+      const held=!cq&&r.queued_seconds!=null;
+      const testSec=cq?0:(r.test_seconds!=null?r.test_seconds:(r.run_seconds!=null?Math.max(0,r.run_seconds-(r.setup_seconds||0)):0));
+      o[jobSlug(r)]={q:mins(r.queued_seconds),s:cq?0:mins(r.setup_seconds),r:mins(testSec),
+                     st:r.conclusion==='success'?'pass':'fail',h:held,cq,lb:r.runner_label||''};
     });
     const rescued=rescues.some(x=>x.run_id===run.run_id&&x.rescued);
+    const wfQueueSec=run.workflow_queue_seconds!=null
+      ? run.workflow_queue_seconds
+      : (run.created_at&&run.first_created_at
+          ? Math.max(0,(new Date(run.first_created_at)-new Date(run.created_at))/1000)
+          : 0);
     // counted: every job GitHub listed for the run, the GitHub-hosted checks included (o holds only the
     // TPU, GPU, CPU and build jobs).
-    commits.push({hash,pr:'#'+run.pr,title:run.title||'',
+    commits.push({hash,pr:'#'+run.pr,title:run.title||'',author:run.author||'',
       status:run.conclusion==='success'?(rescued?'flaky':'pass'):'fail',
-      attempts:run.attempts||1,concurrent:run.overlapping_runs||0,o,exact:true,counted:run.jobs_counted??null});
+      attempts:run.attempts||1,selectedAttempt:run.selected_attempt??null,
+      wfQueue:mins(wfQueueSec),
+      hostedQueue:mins(run.hosted_queue_seconds),
+      hostedRun:mins(run.hosted_run_seconds),
+      concurrent:run.overlapping_runs||0,o,exact:true,counted:run.jobs_counted??null});
     const when=run.created_at||run.merged_at;
     times[hash]=stamp(when);timeIso[hash]=when;
     if(run.merged_at)mergedTimes[hash]=stamp(run.merged_at);
     runIds[hash]=run.run_id;triggers[hash]=run.event||'';
-    // The queue view reports one wait per device lane per run.
-    const q=dict({tpu:0,gpu:0,cpu:0});
-    queue.filter(x=>x.run_id===run.run_id).forEach(x=>{
-      const k=String(x.lane||'').toLowerCase();
-      if(k in q)q[k]=Math.round(mins(x.median_wait_seconds));
-    });
-    probeQ[hash]=q;
   });
 
   // ---- test counts per run (and non-zero average per job), from the suites view ----
@@ -3410,7 +3670,7 @@ function adaptViews(v){
       maxY:Math.ceil(top*1.2),yInterval:Math.max(1,Math.ceil(top*1.2/5)),
       data,anomalyRange:null,pills:[]};
   });
-  const thCommits=thOrder.map(c=>({hash:c.hash,pr:c.pr,date:(times[c.hash]||'').split(' ').slice(0,2).join(' ')}));
+  const thCommits=thOrder.map(c=>({hash:c.hash,pr:c.pr,author:c.author||'',date:(times[c.hash]||'').split(' ').slice(0,2).join(' ')}));
 
   // ---- rescued jobs and the tests that failed inside them ----
   // The view carries both outcomes under one shape and tells them apart with `rescued`: true is
@@ -3423,7 +3683,7 @@ function adaptViews(v){
     const rk=`${r.run_id}|${r.job_name}|${r.failed_attempt}`;
     rescueState.set(rk,Boolean(rescueState.get(rk)||r.rescued));
     if(r.pr==null)return;
-    const id=r.flavor?(r.worker==null?r.flavor:`${r.flavor}#${r.worker}`):jobSlug(r);
+    const id=jobSlug(r);
     const g=rescueByJob[id]=rescueByJob[id]||{id,name:r.job_name||id,lane:resolveLane(r)||'',events:[],fails:[]};
     if(!r.rescued){
       if(!g.fails.some(f=>f.pr==='#'+r.pr))g.fails.push({pr:'#'+r.pr,url:r.html_url||null,runId:r.run_id});
@@ -3446,7 +3706,7 @@ function adaptViews(v){
     const key=x.classname?`${x.classname}.${x.name}`:x.name;
     // jobSlug prefers `name`, and in this table `name` is the TEST's name, not the job's. Hand it
     // the job name on its own so a flavourless row slugs to the id its rescue group uses.
-    const id=x.flavor?(x.worker==null?x.flavor:`${x.flavor}#${x.worker}`):jobSlug({job_name:x.job_name});
+    const id=jobSlug({flavor:x.flavor,worker:x.worker,job_name:x.job_name});
     const f=flakyByTest[key]=flakyByTest[key]||{test:x.name,job:id,prs:[],rescuedPrs:[],failedPrs:[],
       cause:(x.failure_message||'').split('\n')[0].slice(0,120)};
     const prTag='#'+x.pr;
@@ -3470,12 +3730,13 @@ function adaptViews(v){
     }
   });
   queue.forEach(q=>{
-    if(q.pr==null&&q.event==='schedule'){
+    if(q.pr==null&&q.event==='schedule'&&q.is_representative!==false){
       noteSchedRun(q.run_id,q.created_at);
-      if(q.lane){
+      const ql=resolveLane({lane:q.lane,runner_label:q.pool});
+      if(ql){
         let ls=schedRunLanes.get(q.run_id);
         if(!ls){ls=new Set();schedRunLanes.set(q.run_id,ls)}
-        ls.add(q.lane);
+        ls.add(ql);
       }
     }
   });
@@ -3527,7 +3788,7 @@ function adaptViews(v){
   rescues.forEach(r=>{
     if(r.pr!=null||!mainSchedRids.has(r.run_id))return;
     schedFailedKeys.add(`${r.run_id}|${r.job_name}|${r.failed_attempt}`);
-    const id=r.flavor?(r.worker==null?r.flavor:`${r.flavor}#${r.worker}`):jobSlug(r);
+    const id=jobSlug(r);
     const lane=resolveLane(r);
     const g=schedRescueByJob[id]=schedRescueByJob[id]||{id,name:r.job_name||id,lane:lane||'',events:[],fails:[]};
     const rKey='run:'+r.run_id,dt=stamp(r.created_at);
@@ -3544,7 +3805,7 @@ function adaptViews(v){
   rescueTests.forEach(x=>{
     if(x.pr!=null||!schedFailedKeys.has(`${x.run_id}|${x.job_name}|${x.failed_attempt}`))return;
     const key=x.classname?`${x.classname}.${x.name}`:x.name;
-    const id=x.flavor?(x.worker==null?x.flavor:`${x.flavor}#${x.worker}`):jobSlug({job_name:x.job_name});
+    const id=jobSlug({flavor:x.flavor,worker:x.worker,job_name:x.job_name});
     const f=schedFlakyByTest[key]=schedFlakyByTest[key]||{test:x.name,job:id,prs:[],
       cause:(x.failure_message||'').split('\n')[0].slice(0,120)};
     const rKey='run:'+x.run_id;
@@ -3561,8 +3822,8 @@ function adaptViews(v){
       pipeline:dockerRunPipeline.get(r.run_id)||'',
       iso:r.created_at,day:utcDay(r.created_at),date:stamp(r.created_at),url:r.html_url||null}));
 
-  return{jobs,labels,catLabels,commits,times,timeIso,mergedTimes,runIds,triggers,probeQ,counts,runTestCounts,
-    wkGroups,thCategories,thCommits,
+  return{jobs,labels,catLabels,commits,times,timeIso,mergedTimes,runIds,triggers,counts,runTestCounts,
+    wkGroups,thCategories,thCommits,prAuthors,mergedPrs,
     rescues:Object.values(rescueByJob),flaky:Object.values(flakyByTest),
     schedCommits,schedRescues:Object.values(schedRescueByJob),schedFlakyTests:Object.values(schedFlakyByTest),
     dockerWorkflows,dockerRescues,rawQueue:queue,insights:v.insights||null};
@@ -3573,9 +3834,10 @@ function applyModel(m,generatedAt){
   LIVE_DATA=true;
   JOBS=m.jobs;RUNNER_LABELS=m.labels;CAT_LABELS=m.catLabels||dict();
   COMMITS=m.commits;TIMES=m.times;TIME_ISO=m.timeIso;MERGED_TIMES=m.mergedTimes||dict();
-  RUN_IDS=m.runIds;TRIGGERS=m.triggers;PROBE_Q=m.probeQ;
+  RUN_IDS=m.runIds;TRIGGERS=m.triggers;
   TEST_COUNTS=m.counts;RUN_TEST_COUNTS=m.runTestCounts||dict();WK_GROUPS=m.wkGroups;
   TH_CATEGORIES=m.thCategories;TH_COMMITS=m.thCommits;
+  PR_AUTHORS=m.prAuthors||dict();MERGED_PRS=m.mergedPrs||new Set();
   RESCUES=m.rescues;FLAKY_TESTS=m.flaky||[];
   SCHED_COMMITS=m.schedCommits||[];SCHED_RESCUES=m.schedRescues||[];SCHED_FLAKY_TESTS=m.schedFlakyTests||[];
   DOCKER_WORKFLOWS=m.dockerWorkflows||[];DOCKER_RESCUES=m.dockerRescues||[];
