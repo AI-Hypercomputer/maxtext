@@ -683,8 +683,8 @@ class VocabTilingNNXTest(parameterized.TestCase):
   @pytest.mark.cpu_only
   def test_nnx_vocab_tiling_no_collectives_under_cp_multi_local_batch(self, fsdp, cp, per_device_bs):
     """Grouping (batch_shards, seq_shards) outermost keeps CP > 1 with B_local > 1 at zero collectives."""
-    if jax.device_count() < 4:
-      self.skipTest("Requires >= 4 devices for CP multi-batch collective tests.")
+    if jax.device_count() != 4:
+      self.skipTest("Requires 4 devices for CP multi-batch collective tests.")
     cfg = pyconfig.initialize(
         self.base_config,
         run_name=f"vt_nnx_fsdp{fsdp}_cp{cp}_bs{per_device_bs}",
@@ -705,7 +705,11 @@ class VocabTilingNNXTest(parameterized.TestCase):
     rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
       model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
-      hidden_states, labels, segmentation = self._make_inputs(cfg)
+      global_bs = int(round(per_device_bs * jax.device_count()))
+      rng_h, rng_t = jax.random.split(self.rng)
+      hidden_states = jax.random.normal(rng_h, (global_bs, self.seq_len, cfg.emb_dim), dtype=jnp.float32)
+      labels = jax.random.randint(rng_t, (global_bs, self.seq_len), 0, cfg.vocab_size)
+      segmentation = jnp.ones((global_bs, self.seq_len), dtype=jnp.int32)
       graphdef, params, rest = self._split_and_axes(cfg, model)
       ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
       tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)

@@ -15,6 +15,7 @@
 """Functions for vocabulary tiling (VT)"""
 
 import functools
+import logging
 import math
 
 from flax import nnx
@@ -27,9 +28,12 @@ from maxtext.utils.sharding import (
     get_logical_axis_rules,
     get_physical_spec_without_axes,
     FSDP_MESH_AXES,
+    mesh_axes_for_dim,
 )
 from maxtext.common.common_types import ShardMode
 from maxtext.utils import max_utils
+
+logger = logging.getLogger(__name__)
 
 
 # Submodule names whose params are used by logits_from_hidden_states_for_vocab_tiling:
@@ -149,15 +153,9 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(hidden_chunk, deterministic, model_mode)
     return _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
 
-  def _mesh_axes(axis_spec):
-    if axis_spec is None:
-      return ()
-    axes = (axis_spec,) if isinstance(axis_spec, str) else axis_spec
-    return tuple(ax for ax in axes if ax is not None)
-
-  batch_axes = _mesh_axes(label_spec.spec[0])
+  batch_axes = mesh_axes_for_dim(label_spec.spec[0])
   batch_shard_factor = math.prod(model.mesh.shape[ax] for ax in batch_axes)
-  seq_axes = _mesh_axes(label_spec.spec[1])
+  seq_axes = mesh_axes_for_dim(label_spec.spec[1])
   seq_shard_factor = math.prod(model.mesh.shape[ax] for ax in seq_axes)
 
   # Tiling directly via reshape((B, S, E) -> (T, B*S//T, E)) splits the sharded
@@ -170,7 +168,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # of seq_len instead so every reshape/transpose is 100% device-local.
   seq_tile_div = config.num_vocab_tiling * seq_shard_factor
   axes_order_compatible = (
-      batch_axes + seq_axes == _mesh_axes(reshaped_data_spec.spec[1])
+      batch_axes + seq_axes == mesh_axes_for_dim(reshaped_data_spec.spec[1])
       and tuple(hidden_spec.spec[:2]) == tuple(label_spec.spec)
       and tuple(reshaped_hidden_spec.spec[:2]) == tuple(reshaped_data_spec.spec)
   )
@@ -181,6 +179,16 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # batch rows across sequence shards and triggers an all-to-all. Factor
   # (batch_shards, seq_shards) outermost so every shard's tokens stay contiguous.
   group_cp_batch_shards = tile_along_seq and (seq_shard_factor > 1) and (hidden_states.shape[0] > batch_shard_factor)
+  if not tile_along_seq and batch_shard_factor > 1:
+    logger.warning(
+        "Vocabulary tiling falling back to cross-shard 2D reshape (seq_len=%d, num_vocab_tiling=%d, "
+        "batch_axes=%s, seq_axes=%s, merged_axes=%s).",
+        hidden_states.shape[1],
+        config.num_vocab_tiling,
+        batch_axes,
+        seq_axes,
+        mesh_axes_for_dim(reshaped_data_spec.spec[1]),
+    )
 
   seq_split_hidden_spec = create_sharding(
       model.mesh,
