@@ -109,7 +109,9 @@ class RaggedGatherReduceSpmemCapTest(parameterized.TestCase):
         mock.patch.object(ragged_gather_reduce_v2.pl, "kernel", side_effect=_fake_kernel),
     ):
       out = jax.eval_shape(
-          lambda: ragged_gather_reduce_v2.ragged_gather_reduce.__wrapped__(x, indices, weights, valid, reduce_group_size=8)
+          lambda: ragged_gather_reduce_v2.ragged_gather_reduce.__wrapped__(
+              x, indices, weights, valid, reduce_group_size=8
+          )
       )
 
     self.assertEqual(out.shape, (1310728 // 8, 2048))
