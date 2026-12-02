@@ -16,6 +16,7 @@
 
 Modules:
   * `scan.py` — layer stacking via `jax.lax.scan` + `maybe_apply_scan`.
+  * `remat.py` — path-transparent remat policies, `maybe_apply_remat`, and `check_tags`.
   * `quantization.py` — `maybe_quantize`: qwix int4 / int8 / fp4 / fp8 and OCP MX
     (`jax_mxfp8` / `jax_mxfp4` via `jax.nn.scaled_dot_general`) by interception, over
     the projection layers of the decoder stack.
@@ -23,12 +24,11 @@ Modules:
     dumps read `decoder/layers/3/mlp/wi_0`.
 
 Planned modules:
-  * `remat.py` — path-transparent remat wrapper + `maybe_apply_remat`.
   * `offload.py` — `to_host` for optimizer/parameter offloading.
 
 Composition order is fixed, and `maxtext.m3.train.loop.setup_model` is the
 reference for it:
-`construct -> remat -> scan -> quantize -> named scopes -> optimizer -> host offload`.
+`construct -> scan -> remat -> quantize -> named scopes -> optimizer -> host offload`.
 
 None of these wrap the model in another module, and quantization leaves the
 variable tree untouched (asserted). Model files contain only zero-cost
