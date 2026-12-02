@@ -32,7 +32,6 @@ handles model parameter resharding between the two, and manages the
 entire training loop, including checkpointing and metric logging.
 """
 
-
 import pathwaysutils
 
 import datetime
@@ -328,6 +327,11 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
     # microbatch's total_weights, then normalized once after the scan.
     num_microbatches = config.gradient_accumulation_steps
     num_groups = data[f"{config.train_data_columns}_completions"].shape[0] // config.num_generations
+    if num_groups % num_microbatches != 0:
+      raise ValueError(
+          f"GRPO requires the number of prompt groups ({num_groups}) to be a multiple of "
+          f"gradient_accumulation_steps ({num_microbatches})."
+      )
 
     def to_microbatches(batch_arr):
       """Splits one batch leaf into microbatches, keeping every prompt's rows in one microbatch.
@@ -337,7 +341,7 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
       that is not a multiple of the prompt count; the loss reads neither, and the latter keep the contiguous split.
       """
       num_rows = batch_arr.shape[0]
-      if num_rows and num_rows % num_groups == 0:
+      if num_groups > 0 and num_rows and num_rows % num_groups == 0:
         return reshape_to_grpo_microbatches(batch_arr, num_microbatches, num_rows // num_groups)
       return jnp.reshape(batch_arr, (num_microbatches, num_rows // num_microbatches) + batch_arr.shape[1:])
 

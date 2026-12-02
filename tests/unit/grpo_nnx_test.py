@@ -311,6 +311,12 @@ class TestGrpoTrainStepNnxGradAccum(parameterized.TestCase):
     for pf, pg in zip(params_full, params_ga):
       np.testing.assert_allclose(np.asarray(pg), np.asarray(pf), rtol=1e-2, atol=1e-5)
 
+  def test_gradient_accumulation_rejects_indivisible_prompt_groups(self):
+    """_train_step_nnx raises ValueError when prompt groups are not divisible by GA steps."""
+    data = _make_grpo_batch(B=4, G=2, S=6)  # 4 prompt groups, indivisible by ga_steps=3
+    with self.assertRaisesRegex(ValueError, "multiple of gradient_accumulation_steps"):
+      self._step(ga_steps=3, data=data, num_generations=2)
+
 
 class TestReshapeToGrpoMicrobatches(parameterized.TestCase):
   """`reshape_to_grpo_microbatches` keeps generation groups whole and the batch-sharded scan local."""
