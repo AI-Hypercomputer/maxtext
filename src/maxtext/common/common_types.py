@@ -24,7 +24,6 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 from flax import struct
-from flax.nnx import variablelib
 
 Config = Any
 
@@ -50,19 +49,27 @@ def _stop_gradient(leaf):
   return leaf
 
 
-class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
+class _EqualsParam(type(nnx.Param)):
+  """Makes the class equal to `nnx.Param`, so Flax names its collection `params`."""
+
+  def __eq__(cls, other):
+    return other is nnx.Param or cls is other
+
+  # Identity hash keeps the class a separate key in dicts and sets.
+  __hash__ = type.__hash__
+
+
+class UntrainableParam(nnx.Param, metaclass=_EqualsParam):  # pylint: disable=abstract-method
   """A model weight saved and loaded like `nnx.Param`, with no gradient, optimizer update or weight decay."""
+
+  def __init__(self, value, **metadata):
+    # The marker makes the graphdef differ from a model with a plain Param here.
+    metadata["trainable"] = False
+    super().__init__(value, **metadata)
 
   def get_value(self, **kwargs):
     value = super().get_value(**kwargs)
     return jax.tree.map(_stop_gradient, value)
-
-
-def variable_collection_name(variable_type: type[nnx.Variable]) -> str:
-  """Returns the checkpoint collection of a Variable type; UntrainableParam is stored with the regular params."""
-  if issubclass(variable_type, UntrainableParam):
-    return "params"
-  return variablelib.variable_name_from_type(variable_type, allow_register=True)
 
 
 def is_fp8_dtype(dtype: Any) -> bool:

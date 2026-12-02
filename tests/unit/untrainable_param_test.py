@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from flax import nnx
+from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -29,7 +30,7 @@ import optax
 
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
-from maxtext.common.common_types import UntrainableParam, variable_collection_name
+from maxtext.common.common_types import UntrainableParam
 from maxtext.layers import nnx_wrappers
 from maxtext.layers.initializers import variable_to_logically_partitioned
 from maxtext.optimizers import optimizers
@@ -168,13 +169,45 @@ class UntrainableParamCheckpointTest(unittest.TestCase):
 
 class UntrainableParamNamingTest(unittest.TestCase):
 
-  def test_collection_name_matches_regular_params(self):
-    class _Custom(nnx.Variable):  # pylint: disable=abstract-method
-      pass
+  def test_flax_names_its_collection_params(self):
+    self.assertEqual(variablelib.variable_name_from_type(UntrainableParam), "params")
+    self.assertIs(variablelib.variable_type_from_name("params"), nnx.Param)
+    self.assertNotIn("UntrainableParam", variablelib.VariableTypeCache)
 
-    self.assertEqual(variable_collection_name(UntrainableParam), "params")
-    self.assertEqual(variable_collection_name(nnx.Param), "params")
-    self.assertEqual(variable_collection_name(_Custom), "_Custom")
+  def test_equals_param_and_stays_a_separate_class(self):
+    self.assertEqual(UntrainableParam, nnx.Param)
+    self.assertIsNot(UntrainableParam, nnx.Param)
+    self.assertEqual(len({UntrainableParam, nnx.Param}), 2)
+
+    model = _Model(nnx.Rngs(0))
+    self.assertEqual(list(nnx.state(model, UntrainableParam)), ["bound"])
+    self.assertNotIsInstance(model.linear.kernel, UntrainableParam)
+
+  def test_regular_params_keep_their_type_through_jax_and_nnx(self):
+    model = _Model(nnx.Rngs(0))
+    graphdef, state = nnx.split(model)
+    merged = nnx.merge(graphdef, jax.tree.map(jnp.copy, state))
+
+    self.assertIs(type(merged.linear.kernel), nnx.Param)
+    self.assertIs(type(merged.bound), UntrainableParam)
+
+  def test_one_compiled_function_tells_the_two_classes_apart(self):
+    class _Pair(nnx.Module):
+
+      def __init__(self, cls):
+        self.kernel = nnx.Param(jnp.ones(3))
+        self.scale = cls(jnp.full(3, 2.0))
+
+    def loss(model):
+      return jnp.sum(model.scale[...] * model.kernel[...])
+
+    @nnx.jit
+    def scale_gradient(model):
+      return nnx.grad(loss)(model)["scale"][...]
+
+    np.testing.assert_array_equal(scale_gradient(_Pair(nnx.Param)), np.ones(3))
+    np.testing.assert_array_equal(scale_gradient(_Pair(UntrainableParam)), np.zeros(3))
+    np.testing.assert_array_equal(scale_gradient(_Pair(nnx.Param)), np.ones(3))
 
   def test_checkpoint_dtype_key_matches_regular_params(self):
     path = ("decoder", "scale")
