@@ -132,6 +132,7 @@ def compute_loss(
     vocab_size: int,
     wrap: models.Wrapper,
     pregathered_params: dict[str, Any] | None = None,
+    defer_bwd_rs: bool | None = None,
 ) -> jax.Array:
   """Returns the mean cross-entropy over the unpadded tokens of `batch`.
 
@@ -153,6 +154,7 @@ def compute_loss(
       batch,
       wrap=wrap,
       pregathered_params=pregathered_params,
+      defer_bwd_rs=defer_bwd_rs,
   )
   targets = batch["targets"]
   segmentation = batch.get("targets_segmentation")
@@ -205,35 +207,44 @@ def make_train_step(
       micro_size = array.shape[0] // num_microbatches
       return array.reshape((micro_size, num_microbatches) + array.shape[1:])
 
-    def loss_fn(params, pregathered, microbatch):
-      return compute_loss(
-          graphdef,
-          params,
-          microbatch,
-          vocab_size=vocab_size,
-          wrap=wrap,
-          pregathered_params=pregathered,
-      )
-
-    def fwd_with_carry_passthrough(params, pregathered, microbatch):
-      return loss_fn(params, pregathered, microbatch), params
-
-    def accumulate(carry, params, pregathered, microbatch):
-      loss, grads = jax.value_and_grad(loss_fn)(params, pregathered, microbatch)
-      return jax.tree.map(jax.lax.add, carry, (loss, grads))
-
     microbatched = jax.tree.map(to_microbatches, batch)
+    microbatches = [jax.tree.map(lambda x, i=index: x[:, i], microbatched) for index in range(num_microbatches)]
+    microbatch_rows = microbatched["inputs"].shape[0]
     params = state.params
     pregathered_params = None
     if mode is ExecutionMode.MPMD and graphdef.data_parallel_size > 1:
       pregathered_params = models.pregather_params(
           graphdef,
           params,
-          microbatch_rows=microbatched["inputs"].shape[0],
+          microbatch_rows=microbatch_rows,
           wrap=wrap,
       )
+    defer_bwd_rs = models.should_defer_bwd_reduce_scatter(
+        graphdef,
+        params,
+        pregathered_params,
+        microbatch_rows=microbatch_rows,
+    )
 
-    with models.defer_fsdp_shard_map_psum(graphdef, pregathered_params, params):
+    def loss_fn(params_arg, pregathered, microbatch):
+      return compute_loss(
+          graphdef,
+          params_arg,
+          microbatch,
+          vocab_size=vocab_size,
+          wrap=wrap,
+          pregathered_params=pregathered,
+          defer_bwd_rs=defer_bwd_rs,
+      )
+
+    def fwd_with_carry_passthrough(params_arg, pregathered, microbatch):
+      return loss_fn(params_arg, pregathered, microbatch), params_arg
+
+    def accumulate(carry, params_arg, pregathered, microbatch):
+      loss, grads = jax.value_and_grad(loss_fn)(params_arg, pregathered, microbatch)
+      return jax.tree.map(jax.lax.add, carry, (loss, grads))
+
+    with models.defer_fsdp_shard_map_psum(graphdef, pregathered_params, params, enabled=defer_bwd_rs):
       if mode is ExecutionMode.MPMD:
         # Trace all forward microbatches before backward microbatches so that in
         # the unscheduled MPMD block every forward computation F_s(m+1) precedes
@@ -246,10 +257,9 @@ def make_train_step(
         # JAX's VJP transpose to accumulate `total_grads + mb_grads` inside
         # each `bwd_call` fragment without allocating a zero-init accumulator on
         # microbatch 0.
-        grad_carry = models.build_grad_carry(graphdef, params, pregathered_params)
+        grad_carry = models.build_grad_carry(graphdef, params, pregathered_params, defer_bwd_rs=defer_bwd_rs)
         vjp_steps = []
-        for index in range(num_microbatches):
-          microbatch = jax.tree.map(lambda x: x[:, index], microbatched)  # pylint: disable=cell-var-from-loop
+        for index, microbatch in enumerate(microbatches):
           if index == 0:
             step_fn = microbatch_call(loss_fn, call_counter=index)
             mb_loss, vjp_fn = jax.vjp(step_fn, grad_carry, pregathered_params, microbatch)
@@ -268,8 +278,7 @@ def make_train_step(
             total_grads, _, _ = vjp_fn((jnp.ones_like(mb_loss), total_grads))
       else:
         carry = (jnp.zeros(()), jax.tree.map(jnp.zeros_like, params))
-        for index in range(num_microbatches):
-          microbatch = jax.tree.map(lambda x: x[:, index], microbatched)  # pylint: disable=cell-var-from-loop
+        for microbatch in microbatches:
           carry = accumulate(carry, params, pregathered_params, microbatch)
         total_loss, total_grads = carry
 
@@ -280,6 +289,7 @@ def make_train_step(
         total_grads,
         num_microbatches=num_microbatches,
         wrap=wrap,
+        defer_bwd_rs=defer_bwd_rs,
     )
     loss = total_loss / num_microbatches
     return state.apply_gradients(grads=grads), loss

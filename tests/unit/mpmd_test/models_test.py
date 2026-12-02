@@ -465,6 +465,104 @@ class DeferredExpertGradTest(unittest.TestCase):
 
     self.assertEqual((defers(2), defers(4)), (False, True))
 
+  def test_decoupled_weight_only_pregather_matches_spmd_grads(self):
+    """When stage weights fit the pre-gather budget but exceed the deferred-grad budget, 3D MoE weights still
+    pre-gather once per step while their gradients reduce-scatter per microbatch and match SPMD."""
+    h = deepseek3_tiny(num_layers=2, num_stages=1, fsdp=4, num_microbatches=2, per_device_batch_size=2.0)
+    _, _, graphdef, params = build(h, cpu_devices(4))
+    params = models.shard_tree_on_fsdp(graphdef.mesh, params, graphdef.fsdp_size, device_put=True)
+    state = ts.create_train_state(params, h.learning_rate)
+    batch = jax.device_put(batch_of(8, h.max_target_length, 512), NamedSharding(graphdef.mesh, P("fsdp")))
+    with (
+        mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1 << 30),
+        mock.patch.object(models, "_MAX_UNIT_DEFER_GRAD_BYTES", 0),
+    ):
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(graphdef, p, microbatch_rows=4, wrap=IDENTITY), params
+      )
+      self.assertIsNotNone(pregathered)
+      moe_units = [name for name in params if "DeepSeekMoeBlock_0" in params[name]]
+      self.assertTrue(moe_units)
+      for unit in moe_units:
+        moe_preg = pregathered[unit]["DeepSeekMoeBlock_0"]["MoeBlock_0"]
+        for kernel in ("wi_0", "wi_1", "wo"):
+          self.assertIsNotNone(moe_preg[kernel].get_value(), (unit, kernel))
+      self.assertFalse(models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=4))
+
+      with (
+          mock.patch.object(models, "NAMED_COMPUTATION", IDENTITY),
+          mock.patch.object(ts, "microbatch_call", lambda fn, call_counter: fn),
+      ):
+        mpmd, spmd = (
+            jax.jit(ts.make_train_step(graphdef, vocab_size=512, num_microbatches=2, mode=mode))(state, batch)[0]
+            .opt_state[0]
+            .mu
+            for mode in (ts.ExecutionMode.MPMD, ts.ExecutionMode.SPMD)
+        )
+    theirs = dict(jax.tree_util.tree_flatten_with_path(spmd)[0])
+    for path, mine in jax.tree_util.tree_flatten_with_path(mpmd)[0]:
+      self.assertLess(rel_l2(mine, theirs[path]), 1e-4, jax.tree_util.keystr(path))
+
+  def test_partial_stage_still_pregathers_fitting_moe_weights(self):
+    """When stage 0 fits the budget and stage 1 does not, stage 0 still pre-gathers its 3D MoE weights while
+    deferred reduce-scatter stays off globally."""
+    h = deepseek3_tiny(
+        num_layers=4, num_stages=2, fsdp=2, num_microbatches=1, per_device_batch_size=1.0, stage_layer_counts=(2, 2)
+    )
+    _, _, graphdef, params = build(h, cpu_devices(4))
+    unit_bytes = {
+        name: models._unit_pregather_bytes(  # pylint: disable=protected-access
+            graphdef.mesh, unit_params, graphdef.fsdp_size, graphdef.config
+        )
+        for name, unit_params in params.items()
+    }
+    stage0_budget = unit_bytes["embed"] + unit_bytes["layer0"] + unit_bytes["layer1"]
+    with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", stage0_budget):
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(graphdef, p, microbatch_rows=2, wrap=IDENTITY), params
+      )
+      self.assertIsNotNone(pregathered["layer1"])
+      moe_preg = pregathered["layer1"]["DeepSeekMoeBlock_0"]["MoeBlock_0"]
+      for kernel in ("wi_0", "wi_1", "wo"):
+        self.assertIsNotNone(moe_preg[kernel].get_value(), kernel)
+      self.assertIsNone(pregathered["layer2"])
+      self.assertFalse(models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=2))
+
+  def test_pregather_and_defer_grad_budgets_scale_by_device_kind(self):
+    """TPU7x and TPU v5p allow 56 GiB weight-only pre-gathering while capping deferred grad RS at 24 GiB."""
+
+    def fake_mesh(kind: str):
+      return type("_FakeMesh", (), {"devices": np.asarray([type("D", (), {"device_kind": kind})()])})()
+
+    for kind in ("TPU7x", "TPU v5p"):
+      self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh(kind)), 56 * 1024**3)  # pylint: disable=protected-access
+      self.assertEqual(models._stage_defer_grad_budget_bytes(fake_mesh(kind)), 24 * 1024**3)  # pylint: disable=protected-access
+    for kind in ("TPU v6e", "Trillium"):
+      self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh(kind)), 8 * 1024**3)  # pylint: disable=protected-access
+      self.assertEqual(models._stage_defer_grad_budget_bytes(fake_mesh(kind)), 8 * 1024**3)  # pylint: disable=protected-access
+    self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh("cpu")), 2 * 1024**3)  # pylint: disable=protected-access
+    self.assertEqual(models._stage_defer_grad_budget_bytes(fake_mesh("cpu")), 2 * 1024**3)  # pylint: disable=protected-access
+
+  def test_mla_lora_axes_shard_over_fsdp_and_expert_with_fsdp_fallback(self):
+    """MLA q_lora/kv_lora kernels shard over (fsdp, expert), falling back to fsdp when indivisible by both."""
+    mesh = Mesh(np.asarray(cpu_devices(4)).reshape((2, 2)), ("fsdp", "expert"))
+    wq_b = jax.ShapeDtypeStruct((1536, 16, 32), jnp.bfloat16)
+    wq_b_sharding = models.leaf_shardings(mesh, wq_b, fsdp_size=2, logical_axes=("q_lora", "q_heads", "kv"))
+    self.assertEqual(wq_b_sharding.sharded.spec, P(("fsdp", "expert"), None, None))
+    self.assertEqual(wq_b_sharding.gathered.spec, P(None, None, None))
+    self.assertTrue(wq_b_sharding.needs_gather)
+
+    wkv_b = jax.ShapeDtypeStruct((512, 16, 32), jnp.bfloat16)
+    wkv_b_sharding = models.leaf_shardings(mesh, wkv_b, fsdp_size=2, logical_axes=("kv_lora", "kv_heads", "dim"))
+    self.assertEqual(wkv_b_sharding.sharded.spec, P(("fsdp", "expert"), None, None))
+    self.assertTrue(wkv_b_sharding.needs_gather)
+
+    # Divisible by fsdp=2 but not fsdp*expert=4: fall back to fsdp alone.
+    wkv_odd = jax.ShapeDtypeStruct((6, 16, 32), jnp.bfloat16)
+    wkv_odd_sharding = models.leaf_shardings(mesh, wkv_odd, fsdp_size=2, logical_axes=("kv_lora", "kv_heads", "dim"))
+    self.assertEqual(wkv_odd_sharding.sharded.spec, P("fsdp", None, None))
+    self.assertTrue(wkv_odd_sharding.needs_gather)
+
 
 class InitSplitTest(unittest.TestCase):
 
