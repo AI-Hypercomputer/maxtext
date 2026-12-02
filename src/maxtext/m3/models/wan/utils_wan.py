@@ -306,7 +306,11 @@ def get_gcs_output_path(config):
 
 
 def load_prompts(prompt_file_path: str, default_prompt: str = "") -> list:
-  """Load non-empty, non-comment prompts from a local file or http(s) URL."""
+  """Load non-empty, non-comment prompts from a local file or http(s) URL.
+
+  A `.json` file is one structured prompt: its whole text is the prompt (as the Ming-Image reference CLI passes
+  `assets/t2i_four_seasons_cabin_prompt.json`); other files hold one prompt per line.
+  """
   if not prompt_file_path:
     if not default_prompt:
       raise ValueError("Neither prompt_file nor prompt was specified.")
@@ -316,12 +320,17 @@ def load_prompts(prompt_file_path: str, default_prompt: str = "") -> list:
 
     response = requests.get(prompt_file_path, timeout=60)
     response.raise_for_status()
-    raw_lines = response.text.splitlines()
+    text = response.text
   else:
     if not os.path.isfile(prompt_file_path):
       raise FileNotFoundError(f"Prompt file not found at local path: {prompt_file_path}")
     with open(prompt_file_path, "r", encoding="utf-8") as f:
-      raw_lines = f.readlines()
+      text = f.read()
+  if prompt_file_path.endswith(".json"):
+    if not text.strip():
+      raise ValueError(f"Prompt file '{prompt_file_path}' is empty.")
+    return [text]
+  raw_lines = text.splitlines()
   prompts = [line.strip() for line in raw_lines if line.strip() and not line.strip().startswith("#")]
   if not prompts:
     if default_prompt:

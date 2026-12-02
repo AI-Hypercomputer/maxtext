@@ -14,6 +14,7 @@
 
 """Ming-Image VAE: diffusers `AutoencoderKLQwenImage` (RGBA) converted to the Wan VAE (`input_channels=4` alias)."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -68,6 +69,34 @@ class MingImageVaeMappingTest(unittest.TestCase):
   def test_registered(self):
     self.assertIs(DIFFUSERS_PARAM_MAPPING["ming-image"], MING_IMAGE_HF_TO_MAXTEXT)
     self.assertEqual(set(MING_IMAGE_HF_TO_MAXTEXT.COMPONENTS), {"transformer", "vae", "mllm", "connector", "mlp"})
+
+  def test_tinyv3_registered(self):
+    tinyv3 = DIFFUSERS_PARAM_MAPPING["ming-image-tinyv3"]
+    self.assertTrue(issubclass(tinyv3, MING_IMAGE_HF_TO_MAXTEXT))
+    self.assertEqual(tinyv3.COMPONENTS["mllm"], "maxtext.m3.models.ming_image.text_encoder_ming_v3.MingTextEncoderV3")
+    # Everything but the text encoder is shared with Ming-Image-0.1-Design.
+    for component in ("transformer", "vae", "connector", "mlp"):
+      self.assertEqual(tinyv3.COMPONENTS[component], MING_IMAGE_HF_TO_MAXTEXT.COMPONENTS[component])
+    self.assertEqual(MING_IMAGE_HF_TO_MAXTEXT.MLLM_MODULE, "text_encoder_ming")
+    self.assertEqual(tinyv3.MLLM_MODULE, "text_encoder_ming_v3")
+
+  def test_conditioner_config_reads_mllm_and_connector_widths(self):
+    """`mlp/config.json` lacks the MLLM / connector widths; they come from the sibling component configs."""
+    mlp = {"img_gen_scales": [16], "selected_hidden_states_layers": [6, 14, 24]}
+    for mllm, expected in (
+        ({"llm_config": {"hidden_size": 2048}}, 2048),  # Design: BailingMoeV2
+        ({"text_config": {"hidden_size": 1536}, "mrope_section": [8, 12, 12]}, 1536),  # TinyV3: BailingMoeV3VL
+    ):
+      with tempfile.TemporaryDirectory() as repo_dir:
+        for component, config in (("mllm", mllm), ("connector", {"hidden_size": 1536})):
+          os.makedirs(os.path.join(repo_dir, component))
+          with open(os.path.join(repo_dir, component, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        out = MING_IMAGE_HF_TO_MAXTEXT.update_component_config("mlp", mlp, repo_dir)
+        self.assertEqual((out["llm_hidden_size"], out["connector_hidden_size"]), (expected, 1536))
+        self.assertNotIn("llm_hidden_size", mlp)  # The input config is not mutated.
+        # Other components pass through unchanged.
+        self.assertIs(MING_IMAGE_HF_TO_MAXTEXT.update_component_config("vae", mlp, repo_dir), mlp)
 
   def test_init_config_keeps_input_channels(self):
     config = model_init_config(AutoencoderKLWan, _VAE_CONFIG)

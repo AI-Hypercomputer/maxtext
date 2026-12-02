@@ -32,6 +32,7 @@ Port of the reference `ImageGenerator.sample` / `ImageGenerationPipeline.__call_
 # pylint: disable=too-many-positional-arguments
 
 from functools import partial
+import importlib
 import math
 import os
 import time
@@ -53,13 +54,19 @@ from maxtext.m3.diffuser_pipelines.wan_pipeline import (
     state_shardings,
     vae_decode_pass,
 )
-from maxtext.m3.models.ming_image import connector_ming, text_encoder_ming
+from maxtext.m3.models.ming_image import connector_ming
 from maxtext.m3.models.ming_image.connector_ming import MingConditioner, MingConnector
-from maxtext.m3.models.ming_image.text_encoder_ming import MingTextEncoder
 from maxtext.m3.models.ming_image.transformer_ming import MingImageTransformer
 from maxtext.m3.models.wan import VAE_MESH_AXES, WAN_MESH_AXES, WanSharding
 from maxtext.m3.models.wan.utils_wan import create_wan_mesh, get_flash_block_sizes, get_precision
 from maxtext.utils import max_logging
+
+# model_name -> (text-encoder module under `maxtext.m3.models.ming_image`, model class). Each module provides the
+# model class plus `load_tokenizer`, `format_t2i_prompt` and `build_t2i_inputs` with the same contract.
+TEXT_ENCODER_MODULES = {
+    "ming-image": ("text_encoder_ming", "MingTextEncoder"),  # Ming-Image-0.1-Design: BailingMoeV2
+    "ming-image-tinyv3": ("text_encoder_ming_v3", "MingTextEncoderV3"),  # Ming-Image-0.1-TinyV3: BailingMoeV3VL
+}
 
 # Reference `ImageGenerationPipeline.__call__` dynamic shift (diffusers FlowMatchEulerDiscreteScheduler defaults).
 _BASE_IMAGE_SEQ_LEN = 256
@@ -211,7 +218,7 @@ class MingImagePipeline(DiffusionPipeline):
       mesh: Mesh,
       vae_mesh: Mesh,
       vae=None,
-      text_encoder: Optional[MingTextEncoder] = None,
+      text_encoder: Optional[nnx.Module] = None,  # MingTextEncoder (Design) or MingTextEncoderV3 (TinyV3)
       connector: Optional[MingConnector] = None,
       conditioner: Optional[MingConditioner] = None,
       tokenizer=None,
@@ -238,14 +245,31 @@ class MingImagePipeline(DiffusionPipeline):
 
   @classmethod
   def _snapshot_dir(cls, config) -> str:
-    """Local HF snapshot (tokenizer files live in `mllm/`)."""
+    """Local HF snapshot (tokenizer files and chat template live in `mllm/`)."""
     path = config.pretrained_model_name_or_path
     if os.path.isdir(path):
       return path
     cache_dir = os.environ.get("HF_HUB_CACHE") or os.path.join(
         os.environ.get("HF_HOME", "/dev/shm/hf_cache"), "maxdiffusion"
     )
-    return snapshot_download(path, cache_dir=cache_dir, allow_patterns=["mllm/*.json", "mllm/*.py", "mllm/*.txt"])
+    token = getattr(config, "hf_access_token", None) or None  # None -> huggingface_hub falls back to $HF_TOKEN
+    return snapshot_download(
+        path,
+        cache_dir=cache_dir,
+        token=token,
+        allow_patterns=["mllm/*.json", "mllm/*.py", "mllm/*.txt", "mllm/*.jinja"],
+    )
+
+  @staticmethod
+  def text_encoder_module(config):
+    """The text-encoder module (model class + tokenizer / input helpers) for `config.model_name`."""
+    if config.model_name not in TEXT_ENCODER_MODULES:
+      raise ValueError(f"No Ming-Image text encoder for model_name '{config.model_name}': {sorted(TEXT_ENCODER_MODULES)}")
+    return importlib.import_module(f"maxtext.m3.models.ming_image.{TEXT_ENCODER_MODULES[config.model_name][0]}")
+
+  @classmethod
+  def text_encoder_class(cls, config):
+    return getattr(cls.text_encoder_module(config), TEXT_ENCODER_MODULES[config.model_name][1])
 
   @classmethod
   def load_text_components(cls, config, mesh: Mesh, rngs: nnx.Rngs, restored_checkpoint):
@@ -262,7 +286,7 @@ class MingImagePipeline(DiffusionPipeline):
     connector_sharding = WanSharding.from_rules(config.connector_logical_axis_rules, WAN_MESH_AXES)
     components = {}
     for name, model_cls, sharding in (
-        ("mllm", MingTextEncoder, llm_sharding),
+        ("mllm", cls.text_encoder_class(config), llm_sharding),
         ("connector", MingConnector, connector_sharding),
         ("mlp", MingConditioner, connector_sharding),
     ):
@@ -275,8 +299,8 @@ class MingImagePipeline(DiffusionPipeline):
         )
 
       components[name] = _place_params(factory, params, mesh, dtype, rngs, name)
-      if name == "mllm":
-        components["llm_config"] = dict(model_config.get("llm_config", {}))
+      if name == "mllm":  # BailingMoeV2 (Design) stores `llm_config`, BailingMoeV3VL (TinyV3) `text_config`.
+        components["llm_config"] = dict(model_config.get("llm_config") or model_config.get("text_config") or {})
     return components
 
   @classmethod
@@ -330,7 +354,7 @@ class MingImagePipeline(DiffusionPipeline):
     tokenizer = None
     if load_text_encoder:
       max_logging.log("Loading tokenizer, MLLM text encoder, connector and conditioning head")
-      tokenizer = text_encoder_ming.load_tokenizer(os.path.join(cls._snapshot_dir(config), "mllm"))
+      tokenizer = cls.text_encoder_module(config).load_tokenizer(os.path.join(cls._snapshot_dir(config), "mllm"))
       text = cls.load_text_components(config, mesh, rngs, restored_checkpoint)
     transformer = None
     if load_transformer:
@@ -370,10 +394,11 @@ class MingImagePipeline(DiffusionPipeline):
     if cache_key in self._prompt_embeds_cache:
       return self._prompt_embeds_cache[cache_key]
 
-    token_ids = [text_encoder_ming.format_t2i_prompt(p, self.tokenizer) for p in prompts]
+    text_module = self.text_encoder_module(self.config)
+    token_ids = [text_module.format_t2i_prompt(p, self.tokenizer) for p in prompts]
     num_query = self.conditioner.query_tokens.shape[0]
     length = self._text_length(max(len(t) for t in token_ids) + num_query + 2)
-    samples = [text_encoder_ming.build_t2i_inputs(t, length, self.llm_config) for t in token_ids]
+    samples = [text_module.build_t2i_inputs(t, length, self.llm_config) for t in token_ids]
     batch = {k: np.stack([s[k] for s in samples], axis=0) for k in samples[0]}
     batch["position_ids"] = np.moveaxis(batch["position_ids"], 0, 1)  # [B, 3, L] -> [3, B, L]
 

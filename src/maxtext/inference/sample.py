@@ -89,6 +89,7 @@ MODEL_NAME_TO_PIPELINE = {
     # Wan 2.2 TI2V-5B, T2V only (TI2V image conditioning is a follow-up): same pipeline, only the VAE config differs.
     "wan2.2": "wan_pipeline.WanPipeline2_1",
     "ming-image": "ming_image_pipeline.MingImagePipeline",
+    "ming-image-tinyv3": "ming_image_pipeline.MingImagePipeline",
 }
 
 
