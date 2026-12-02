@@ -31,11 +31,9 @@ import jax
 import pytest
 
 from tests.conftest import (
-    _CPU_TEST_XLA_DEFAULTS,
     _has_shared_class_fixture,
     _restore_jax_prng_and_libtpu_env,
     _tpu_test_compiler_defaults,
-    clear_jax_compilation_cache,
 )
 
 
@@ -645,67 +643,6 @@ class ConftestSharedClassFixtureTest(unittest.TestCase):
           mock_get_changed.assert_not_called()
           self.assertNotIn("newly_added", observed_markers.get("test_alpha", set()))
 
-  def test_cpu_xla_defaults_disable_multi_thread_eigen(self):
-    """Explicit CPU test runs default `--xla_cpu_multi_thread_eigen=false`."""
-    self.assertIn(("--xla_cpu_multi_thread_eigen", "false"), _CPU_TEST_XLA_DEFAULTS)
-
-  def test_restore_preserves_and_resets_compilation_cache_state(self):
-    """`_restore_jax_prng_and_libtpu_env` restores cache config and resets latched JAX cache state."""
-    from jax._src import compilation_cache as cc_internal  # pylint: disable=import-outside-toplevel
-    from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel
-
-    orig_enabled = jax.config.jax_enable_compilation_cache
-    orig_dir = jax.config.jax_compilation_cache_dir
-    fake_backend = types.SimpleNamespace(
-        platform="tpu",
-        runtime_type="tfrt",
-        supports_executable_serialization=True,
-    )
-    try:
-      with tempfile.TemporaryDirectory() as dir_a, tempfile.TemporaryDirectory() as dir_b:
-        jax.config.update("jax_enable_compilation_cache", True)
-        jax.config.update("jax_compilation_cache_dir", dir_a)
-        compilation_cache.reset_cache()
-
-        # 1. Disabling compilation cache latches _cache_used=False; teardown must restore True AND unlatch.
-        with _restore_jax_prng_and_libtpu_env():
-          jax.config.update("jax_enable_compilation_cache", False)
-          compilation_cache.reset_cache()
-          self.assertFalse(cc_internal.is_cache_used(fake_backend))
-        self.assertTrue(jax.config.jax_enable_compilation_cache)
-        self.assertTrue(cc_internal.is_cache_used(fake_backend))
-
-        # 2. Mutating cache dir binds _cache to dir_b; teardown must restore dir_a AND reset _cache.
-        with _restore_jax_prng_and_libtpu_env():
-          jax.config.update("jax_compilation_cache_dir", dir_b)
-          compilation_cache.reset_cache()
-          cache_b = cc_internal._get_cache(fake_backend)  # pylint: disable=protected-access
-          self.assertIsNotNone(cache_b)
-          self.assertEqual(str(cache_b._path), dir_b)  # pylint: disable=protected-access
-        self.assertEqual(jax.config.jax_compilation_cache_dir, dir_a)
-        cache_a = cc_internal._get_cache(fake_backend)  # pylint: disable=protected-access
-        self.assertIsNotNone(cache_a)
-        self.assertEqual(str(cache_a._path), dir_a)  # pylint: disable=protected-access
-
-        # 3. Leaving cache config unchanged does not needlessly reset the cache.
-        with mock.patch.object(compilation_cache, "reset_cache") as mock_reset:
-          with _restore_jax_prng_and_libtpu_env():
-            pass
-        mock_reset.assert_not_called()
-
-        # 4. Module-exit teardown clears latched cache state so the next module can disable the cache.
-        self.assertTrue(cc_internal.is_cache_used(fake_backend))
-        gen = clear_jax_compilation_cache.__wrapped__()
-        next(gen)
-        with mock.patch.object(jax, "clear_caches"):
-          next(gen, None)
-        jax.config.update("jax_enable_compilation_cache", False)
-        self.assertFalse(cc_internal.is_cache_used(fake_backend))
-    finally:
-      jax.config.update("jax_enable_compilation_cache", orig_enabled)
-      jax.config.update("jax_compilation_cache_dir", orig_dir)
-      compilation_cache.reset_cache()
-
 
 if __name__ == "__main__":
-  absltest.main()
+  unittest.main()

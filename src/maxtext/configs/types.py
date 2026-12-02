@@ -1651,6 +1651,14 @@ class MoEGeneral(BaseModel):
           " Requires use_tokamax_gmm=True and use_gmm_v2=True."
       ),
   )
+  moe_wi_gather_transposed: bool = Field(
+      False,
+      description=(
+          "All-gather the routed wi_0/wi_1 kernels as [experts, mlp, embed] (local shards swapped before the FSDP"
+          " gather) and run the wi GMMs on that layout. Avoids a per-layer relayout copy of the gathered weights"
+          " when mlp is not lane-aligned (e.g. 704). Requires unquantized use_tokamax_gmm=True and use_gmm_v2=True."
+      ),
+  )
   moe_bwd_prequant_before_unsort: bool = Field(
       False,
       description=(
@@ -9664,6 +9672,27 @@ class MaxTextConfig(
       raise ValueError(
           "moe_accumulate_wi_dlhs=True requires use_tokamax_gmm=True, use_gmm_v2=True and prefuse_moe_weights=False."
       )
+
+    if self.moe_wi_gather_transposed:
+      if not (self.sparse_matmul and self.use_tokamax_gmm and self.use_gmm_v2):
+        raise ValueError(
+            "moe_wi_gather_transposed=True requires sparse_matmul=True, use_tokamax_gmm=True and use_gmm_v2=True."
+        )
+      unsupported = [
+          name
+          for name, on in (
+              ("quantization", bool(self.quantization)),
+              ("prefuse_moe_weights", self.prefuse_moe_weights),
+              ("moe_flat_fsdp_weights", self.moe_flat_fsdp_weights),
+              ("num_moe_emb_chunks > 0", self.num_moe_emb_chunks > 0),
+              ("prefetch_fsdp_weights", self.prefetch_fsdp_weights),
+              ("moe_accumulate_wi_dlhs", self.moe_accumulate_wi_dlhs),
+              ("moe_use_fused_gmm3d", self.moe_use_fused_gmm3d),
+          )
+          if on
+      ]
+      if unsupported:
+        raise ValueError(f"moe_wi_gather_transposed=True does not support: {', '.join(unsupported)}.")
 
     if self.moe_bwd_prequant_before_unsort and not (
         self.moe_tc_ragged_3d_dispatch and self.moe_tc_ragged_weights_on_activation

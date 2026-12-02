@@ -177,22 +177,15 @@ def _weights_and_members(nodeids, durations, key_fn=group_key, zero_weight_nodei
   return weights, members
 
 
-def deal_groups(nodeids, durations, splits, key_fn=group_key, zero_weight_nodeids=(), order="collection"):
+def deal_groups(nodeids, durations, splits, key_fn=group_key, zero_weight_nodeids=()):
   """Deals whole group keys into `splits` shards, heaviest key first.
 
   Deterministic: keys are ordered by (-weight, key), each key goes to the currently lightest shard
-  with ties broken by fewest items then lowest shard index. Inside each shard:
-    - `order="collection"` (default): restores full collection order across groups (required on TPU
-      so class order and compile sharing stay stable between PR and scheduled runs).
-    - `order="longest_first"`: keeps groups in descending weight order (`(-weight, key)`), while
-      preserving collection order within each group. Used on CPU with `pytest-xdist --dist loadgroup
-      --no-loadscope-reorder` so 100s+ tests start at t=0 instead of forming a late-shard tail.
-  Returns one list of nodeids per shard.
+  with ties broken by fewest items then lowest shard index, and inside a shard the items keep their
+  collection order. Returns one list of nodeids per shard.
   """
   if splits < 1:
     raise ValueError(f"splits must be >= 1, got {splits}")
-  if order not in ("collection", "longest_first"):
-    raise ValueError(f"order must be 'collection' or 'longest_first', got {order!r}")
   weights, members = _weights_and_members(nodeids, durations, key_fn=key_fn, zero_weight_nodeids=zero_weight_nodeids)
   totals = [0.0] * splits
   shards = [[] for _ in range(splits)]
@@ -200,8 +193,6 @@ def deal_groups(nodeids, durations, splits, key_fn=group_key, zero_weight_nodeid
     target = min(range(splits), key=lambda i: (totals[i], len(shards[i]), i))
     totals[target] += weights[key]
     shards[target].extend(members[key])
-  if order == "longest_first":
-    return [[nodeid for _, nodeid in shard] for shard in shards]
   return [[nodeid for _, nodeid in sorted(shard)] for shard in shards]
 
 
@@ -212,7 +203,6 @@ class ClassSplitPlugin:
     self.splits = config.getoption("class_splits")
     self.group = config.getoption("class_group")
     self.split_by = config.getoption("class_split_by") or "class"
-    self.order = config.getoption("class_order") or "collection"
     self.durations_path = durations_path
     if self.splits is None or self.group is None:
       raise pytest.UsageError("--class-splits and --class-group must be given together")
@@ -222,8 +212,6 @@ class ClassSplitPlugin:
       raise pytest.UsageError(f"--class-group must be between 1 and {self.splits}, got {self.group}")
     if self.split_by not in ("class", "xdist_group"):
       raise pytest.UsageError(f"--class-split-by must be 'class' or 'xdist_group', got {self.split_by!r}")
-    if self.order not in ("collection", "longest_first"):
-      raise pytest.UsageError(f"--class-order must be 'collection' or 'longest_first', got {self.order!r}")
     self._report_lines = []
 
   def _report(self, config, text):
@@ -261,18 +249,9 @@ class ClassSplitPlugin:
         self.splits,
         key_fn=key_fn,
         zero_weight_nodeids=zero_weight,
-        order=self.order,
     )
-    ordered_keep = shards[self.group - 1]
-    keep = set(ordered_keep)
-    if self.order == "longest_first":
-      # Duplicate nodeids cannot occur in standard pytest, but map to queues defensively.
-      by_nodeid = {}
-      for item in items:
-        by_nodeid.setdefault(item.nodeid, []).append(item)
-      kept = [by_nodeid[nodeid].pop(0) for nodeid in ordered_keep if by_nodeid.get(nodeid)]
-    else:
-      kept = [item for item in items if item.nodeid in keep]
+    keep = set(shards[self.group - 1])
+    kept = [item for item in items if item.nodeid in keep]
     dropped = [item for item in items if item.nodeid not in keep]
     items[:] = kept
     if dropped:
@@ -308,15 +287,6 @@ def pytest_addoption(parser):
       choices=("class", "xdist_group"),
       default="class",
       help="Grouping unit: 'class' keeps whole classes together; 'xdist_group' keeps only xdist_group items together.",
-  )
-  group.addoption(
-      "--class-order",
-      choices=("collection", "longest_first"),
-      default="collection",
-      help=(
-          "Item ordering inside a shard: 'collection' keeps pytest collection order; "
-          "'longest_first' orders groups heaviest-first (preserving order within each group)."
-      ),
   )
 
 

@@ -25,7 +25,6 @@ import os
 import unittest
 import shutil
 import jax
-from jax.experimental.compilation_cache import compilation_cache
 import pytest
 from maxtext.trainers.pre_train import train_compile
 from absl import flags
@@ -75,9 +74,8 @@ class TestHloDiff:
   """Tests for HLO Graph Diff Verification."""
 
   def setup_method(self):
-    # Disable cache and reset latched JAX compilation cache state so compilation occurs every time
+    # Disable cache to ensure compilation occurs every time
     jax.config.update("jax_enable_compilation_cache", False)
-    compilation_cache.reset_cache()
 
   def check_files_equal_ignoring_sections(self, file_path1, file_path2):
     """Asserts that two text files are identical, ignoring specific sections."""

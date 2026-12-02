@@ -24,7 +24,6 @@ import pytest
 import os
 import shutil
 import jax
-from jax.experimental.compilation_cache import compilation_cache
 from tests.utils.test_helpers import get_test_base_output_directory, get_test_config_path
 from maxtext.trainers.pre_train import train_compile
 from maxtext.trainers.pre_train import train
@@ -41,7 +40,6 @@ class CompileThenLoadTest(unittest.TestCase):
 
     # Ensure JAX cache doesn't interfere with clean test runs
     jax.config.update("jax_enable_compilation_cache", False)
-    compilation_cache.reset_cache()
 
   def tearDown(self):
     """Clean up the temporary directory."""

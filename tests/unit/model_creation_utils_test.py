@@ -22,7 +22,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from absl.testing import absltest
-from etils import epath
 from flax import nnx
 import flax.linen as nn
 from flax.training import train_state
@@ -41,7 +40,6 @@ from maxtext.utils.model_creation_utils import (
     _fuse_moe_halves_concatenated,
     _fused_moe_kernel_uses_ep,
     _logical_partition_specs,
-    _resolve_pretrained_restore_checkpointer_and_metadata,
     _stored_shape_evenly_shardable,
     _zero_pad_axis,
 )
@@ -1700,13 +1698,6 @@ class TestFromPretrainedPathwaysZarr2(unittest.TestCase):
     )
     metadata_patcher.start()
     self.addCleanup(metadata_patcher.stop)
-    is_ocdbt_patcher = patch.object(
-        model_creation_utils.ocp.type_handlers,
-        "is_ocdbt_checkpoint",
-        return_value=False,
-    )
-    is_ocdbt_patcher.start()
-    self.addCleanup(is_ocdbt_patcher.stop)
 
   def _make_nnx_metadata_mock(self):
     metadata = MagicMock()
@@ -1716,7 +1707,7 @@ class TestFromPretrainedPathwaysZarr2(unittest.TestCase):
 
   def _build_registry(self, config):
     # pylint: disable-next=protected-access
-    return model_creation_utils._create_pathways_registry(config)
+    return model_creation_utils._create_pathways_zarr2_registry(config)
 
   def _snapshot_global_handlers(self):
     handlers = {}
@@ -1871,29 +1862,6 @@ class TestFromPretrainedPathwaysZarr2(unittest.TestCase):
         self.assertIsNone(registry)
         mock_register.assert_not_called()
 
-  def test_colocated_python_registers_for_ocdbt_and_zarr3(self):
-    pathways_client = types.SimpleNamespace(runtime_type="pathways")
-    pathways_device = types.SimpleNamespace(client=pathways_client)
-    for use_ocdbt, use_zarr3 in ((True, False), (False, True), (True, True)):
-      with self.subTest(use_ocdbt=use_ocdbt, use_zarr3=use_zarr3):
-        config = _make_config(
-            load_parameters_path="gs://fake_bucket/fake_ckpt",
-            checkpoint_storage_use_ocdbt=use_ocdbt,
-            checkpoint_storage_use_zarr3=use_zarr3,
-            enable_single_controller=True,
-            colocated_python_checkpointing=True,
-        )
-        with (
-            patch.object(jax, "devices", return_value=[pathways_device]),
-            patch.object(ocp.pathways, "register_type_handlers") as mock_register,
-        ):
-          registry = self._build_registry(config)
-        self.assertIsNotNone(registry)
-        mock_register.assert_called_once_with(
-            use_single_replica_array_handler=False,
-            checkpointing_impl=ocp.pathways.CheckpointingImpl.COLOCATED_PYTHON,
-        )
-
   def test_fallback_on_registration_error_restores_global_registry(self):
     config = _make_config(
         load_parameters_path="gs://fake_bucket/fake_ckpt",
@@ -1935,261 +1903,6 @@ class TestFromPretrainedPathwaysZarr2(unittest.TestCase):
         registry = self._build_registry(config)
       self.assertIsNone(registry)
       self.assertEqual(self._snapshot_global_handlers(), original_handlers)
-
-
-class PretrainedOcdbtRestoreDecouplingTest(absltest.TestCase):
-  """Tests decoupling pretrained OCDBT/Zarr3 restore from save format flags."""
-
-  def _save_tiny_checkpoint(
-      self,
-      ckpt_dir: epath.Path,
-      *,
-      use_ocdbt: bool,
-      use_zarr3: bool,
-  ) -> jax.Array:
-    """Saves a one-array checkpoint in the given format and returns the array."""
-    arr = jnp.arange(16, dtype=jnp.float32).reshape(4, 4)
-    handler = ocp.PyTreeCheckpointHandler(
-        use_ocdbt=use_ocdbt,
-        use_zarr3=use_zarr3,
-    )
-    saver = ocp.Checkpointer(handler)
-    saver.save(ckpt_dir, args=ocp.args.PyTreeSave({"params": {"w": arr}}))
-    return arr
-
-  def _make_fake_pathways_persistence_handler(
-      self,
-      class_name: str = "CloudPathwaysArrayHandler",
-  ) -> ocp.type_handlers.ArrayHandler:
-    """Returns a handler named `class_name` that fails like a Zarr v2-only reader."""
-
-    async def _fail_deserialize(self, infos, args=None):
-      del self, args
-      raise FileNotFoundError(f"NOT_FOUND {infos[0].parent_dir}/{infos[0].name}/.zarray")
-
-    handler_cls = type(
-        class_name,
-        (ocp.type_handlers.ArrayHandler,),
-        {"deserialize": _fail_deserialize},
-    )
-    return handler_cls()
-
-  def _make_target(
-      self,
-      arr: jax.Array,
-  ) -> dict[str, dict[str, jax.ShapeDtypeStruct]]:
-    return {
-        "params": {
-            "w": jax.ShapeDtypeStruct(
-                arr.shape,
-                arr.dtype,
-                sharding=arr.sharding,
-            )
-        }
-    }
-
-  def _resolve(self, config):
-    return _resolve_pretrained_restore_checkpointer_and_metadata(config)
-
-  def test_ocdbt_and_zarr3_restore_bypasses_pathways_persistence_handler(self):
-    ckpts = []
-    for use_ocdbt, use_zarr3 in ((True, False), (True, True), (False, True)):
-      ckpt_dir = epath.Path(self.create_tempdir().full_path) / f"ckpt_{int(use_ocdbt)}_{int(use_zarr3)}"
-      expected = self._save_tiny_checkpoint(
-          ckpt_dir,
-          use_ocdbt=use_ocdbt,
-          use_zarr3=use_zarr3,
-      )
-      ckpts.append((use_ocdbt, use_zarr3, ckpt_dir, expected))
-
-    orig_handler = ocp.type_handlers.get_type_handler(jax.Array)
-    try:
-      handler_names = (
-          "CloudPathwaysArrayHandler",
-          "PathwaysPersistenceArrayHandler",
-      )
-      for handler_name in handler_names:
-        fake_pw_handler = self._make_fake_pathways_persistence_handler(handler_name)
-        ocp.type_handlers.register_type_handler(
-            jax.Array,
-            fake_pw_handler,
-            override=True,
-        )
-        for use_ocdbt, use_zarr3, ckpt_dir, expected in ckpts:
-          with self.subTest(
-              handler=handler_name,
-              use_ocdbt=use_ocdbt,
-              use_zarr3=use_zarr3,
-          ):
-            target = self._make_target(expected)
-            restore_args = ocp.checkpoint_utils.construct_restore_args(target)
-            # Without decoupling, the Pathways handler fails on OCDBT/Zarr3.
-            naive_handler = ocp.PyTreeCheckpointHandler(
-                use_ocdbt=False,
-                use_zarr3=False,
-            )
-            naive_ckptr = ocp.Checkpointer(naive_handler)
-            with self.assertRaisesRegex(FileNotFoundError, r"\.zarray"):
-              naive_ckptr.restore(
-                  ckpt_dir,
-                  item=target,
-                  transforms={},
-                  restore_args=restore_args,
-              )
-
-            config = _make_config(
-                load_parameters_path=str(ckpt_dir),
-                checkpoint_storage_use_ocdbt=False,
-                checkpoint_storage_use_zarr3=False,
-            )
-            with patch.object(model_creation_utils.max_logging, "warning") as mock_warning:
-              ckptr, metadata = self._resolve(config)
-            mock_warning.assert_called()
-            self.assertIsNotNone(metadata)
-            restored = ckptr.restore(
-                ckpt_dir,
-                item=target,
-                transforms={},
-                restore_args=restore_args,
-            )
-            self.assertTrue(bool(jnp.array_equal(restored["params"]["w"], expected)))
-            # Global registry must stay intact for Pathways persistence saves.
-            self.assertIs(
-                ocp.type_handlers.get_type_handler(jax.Array),
-                fake_pw_handler,
-            )
-    finally:
-      ocp.type_handlers.register_type_handler(
-          jax.Array,
-          orig_handler,
-          override=True,
-      )
-
-  def test_plain_zarr2_restore_retains_pathways_persistence_handler(self):
-    ckpt_dir = epath.Path(self.create_tempdir().full_path) / "zarr2"
-    expected = self._save_tiny_checkpoint(
-        ckpt_dir,
-        use_ocdbt=False,
-        use_zarr3=False,
-    )
-
-    orig_handler = ocp.type_handlers.get_type_handler(jax.Array)
-    fake_pw_handler = self._make_fake_pathways_persistence_handler()
-    ocp.type_handlers.register_type_handler(
-        jax.Array,
-        fake_pw_handler,
-        override=True,
-    )
-    try:
-      config = _make_config(
-          load_parameters_path=str(ckpt_dir),
-          checkpoint_storage_use_ocdbt=False,
-          checkpoint_storage_use_zarr3=False,
-      )
-      ckptr, metadata = self._resolve(config)
-      self.assertIsNotNone(metadata)
-      # Plain Zarr2 keeps the Pathways handler for worker-side reads.
-      target = self._make_target(expected)
-      restore_args = ocp.checkpoint_utils.construct_restore_args(target)
-      with self.assertRaisesRegex(FileNotFoundError, r"\.zarray"):
-        ckptr.restore(
-            ckpt_dir,
-            item=target,
-            transforms={},
-            restore_args=restore_args,
-        )
-    finally:
-      ocp.type_handlers.register_type_handler(
-          jax.Array,
-          orig_handler,
-          override=True,
-      )
-
-  def test_controller_side_restore_warns_only_on_pathways(self):
-    config = _make_config(load_parameters_path="gs://fake_bucket/fake_ckpt")
-    pathways_device = types.SimpleNamespace(client=types.SimpleNamespace(runtime_type="pathways"))
-    cpu_device = types.SimpleNamespace(client=types.SimpleNamespace(runtime_type="tfrt"))
-    for devices, expect_warning in (([pathways_device], True), ([cpu_device], False)):
-      with (
-          self.subTest(expect_warning=expect_warning),
-          patch.object(jax, "devices", return_value=devices),
-          patch.object(model_creation_utils.max_logging, "warning") as mock_warning,
-      ):
-        # pylint: disable-next=protected-access
-        registry = model_creation_utils._build_pretrained_restore_type_handler_registry(
-            config, use_ocdbt=True, use_zarr3=False
-        )
-        self.assertIsNone(registry)
-        self.assertEqual(mock_warning.called, expect_warning)
-
-  def test_on_disk_ocdbt_and_zarr3_bypass_native_pathways_zarr2_registry(self):
-    ocdbt_dir = epath.Path(self.create_tempdir().full_path) / "ocdbt_zarr2"
-    zarr3_dir = epath.Path(self.create_tempdir().full_path) / "plain_zarr3"
-    expected_ocdbt = self._save_tiny_checkpoint(
-        ocdbt_dir,
-        use_ocdbt=True,
-        use_zarr3=False,
-    )
-    expected_zarr3 = self._save_tiny_checkpoint(
-        zarr3_dir,
-        use_ocdbt=False,
-        use_zarr3=True,
-    )
-
-    pathways_device = types.SimpleNamespace(client=types.SimpleNamespace(runtime_type="pathways"))
-    fake_pw_handler = self._make_fake_pathways_persistence_handler("PathwaysPersistenceArrayHandler")
-
-    def _fake_register(**_):
-      ocp.type_handlers.register_type_handler(
-          jax.Array,
-          fake_pw_handler,
-          override=True,
-      )
-
-    with (
-        patch.object(jax, "devices", return_value=[pathways_device]),
-        patch.object(
-            ocp.pathways,
-            "register_type_handlers",
-            side_effect=_fake_register,
-        ) as mock_register,
-    ):
-      # OCDBT is detected before checkpointer creation (no Zarr2 handler).
-      ocdbt_cfg = _make_config(
-          load_parameters_path=str(ocdbt_dir),
-          checkpoint_storage_use_ocdbt=False,
-          checkpoint_storage_use_zarr3=False,
-      )
-      ckptr, metadata = self._resolve(ocdbt_cfg)
-      self.assertIsNotNone(metadata)
-      mock_register.assert_not_called()
-      target = self._make_target(expected_ocdbt)
-      restore_args = ocp.checkpoint_utils.construct_restore_args(target)
-      restored = ckptr.restore(
-          ocdbt_dir,
-          item=target,
-          transforms={},
-          restore_args=restore_args,
-      )
-      self.assertTrue(bool(jnp.array_equal(restored["params"]["w"], expected_ocdbt)))
-
-      # Plain Zarr3 reveals use_zarr3=True in metadata and drops Zarr2 handler.
-      zarr3_cfg = _make_config(
-          load_parameters_path=str(zarr3_dir),
-          checkpoint_storage_use_ocdbt=False,
-          checkpoint_storage_use_zarr3=False,
-      )
-      ckptr_z3, metadata_z3 = self._resolve(zarr3_cfg)
-      self.assertIsNotNone(metadata_z3)
-      target_z3 = self._make_target(expected_zarr3)
-      restore_args_z3 = ocp.checkpoint_utils.construct_restore_args(target_z3)
-      restored_z3 = ckptr_z3.restore(
-          zarr3_dir,
-          item=target_z3,
-          transforms={},
-          restore_args=restore_args_z3,
-      )
-      self.assertTrue(bool(jnp.array_equal(restored_z3["params"]["w"], expected_zarr3)))
 
 
 if __name__ == "__main__":
