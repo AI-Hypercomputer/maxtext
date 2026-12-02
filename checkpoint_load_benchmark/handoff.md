@@ -1,74 +1,69 @@
-# Handoff: Checkpoint Load-Time Benchmark (`v2` 4-Platform Suite: `v7x`, `v6e`, `v5p`, `v5e` + `tpu7x` Legacy Archive)
+# Handoff: Checkpoint Load-Time Benchmark (`v2` 4-Platform Suite + PRs #6398, #6353, #6354 + Reproducibility Package)
 
 > **Turnkey Team Reproduction (`REPRODUCE.md`):** For copy-paste commands to reproduce the local CPU test suite (`bash checkpoint_load_benchmark/scripts/repro/run_cpu_repro.sh`), real GCS DeepSeek shard streaming checks, live GKE TPU parity JobSets, and Benchmark `v2` + **PR #6398 / #6353 / #6354** runs, see **[`REPRODUCE.md`](REPRODUCE.md)**.
 
-> **Snapshot:** 2026-11-17 09:08 UTC · **Branch:** `docs/checkpoint-load-benchmark` · **Executive Summary:** [`reports/benchmark_v2_summary.md`](reports/benchmark_v2_summary.md) · **Customer & Buganizer Reports:** [`reports/deepseek_chat_message_short.md`](reports/deepseek_chat_message_short.md), [`reports/deepseek_bug_followup_message.md`](reports/deepseek_bug_followup_message.md) & [`reports/b586746548_deepseek_dequant_issue.md`](reports/b586746548_deepseek_dequant_issue.md) · **Live Progress Log:** [`PROGRESS_LOG.md`](PROGRESS_LOG.md) · **Design Plan:** [`plans/benchmark_v2_plan.md`](plans/benchmark_v2_plan.md) · **Live Google Sheet v2:** [`1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`](https://docs.google.com/spreadsheets/d/1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I/edit) · **Pre-Edit Full Backup Sheet (Never Touch):** `1xZ0ifZW5yD0gPT8CpcsxQ1Q8ndYKnJosJRgVCJ_rh0M`
+> **Snapshot:** 2026-12-02 01:30 UTC · **Branch:** `docs/checkpoint-load-benchmark` (synced with `origin/main` `023295c2e` + PRs `#6398`, `#6353`, `#6354`; latest `origin/main` is `de4b99148`) · **Executive Summary:** [`reports/benchmark_v2_summary.md`](reports/benchmark_v2_summary.md) · **Emma & Kevin Comparison:** [`reports/emma_kevin_vs_our_experiments.md`](reports/emma_kevin_vs_our_experiments.md) · **Customer & Buganizer Reports:** [`reports/deepseek_chat_message_short.md`](reports/deepseek_chat_message_short.md), [`reports/deepseek_bug_followup_message.md`](reports/deepseek_bug_followup_message.md) & [`reports/b586746548_deepseek_dequant_issue.md`](reports/b586746548_deepseek_dequant_issue.md) · **Live Progress Log:** [`PROGRESS_LOG.md`](PROGRESS_LOG.md) · **Design Plan:** [`plans/benchmark_v2_plan.md`](plans/benchmark_v2_plan.md) · **Live Google Sheet v2:** [`1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`](https://docs.google.com/spreadsheets/d/1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I/edit) · **Pre-Edit Full Backup Sheet (Never Touch):** `1xZ0ifZW5yD0gPT8CpcsxQ1Q8ndYKnJosJRgVCJ_rh0M`
 
 ---
 
-## 0. Benchmark `v2` TL;DR (Current Session State — 2026-11-17 09:08 UTC)
+## 0. Current Session State TL;DR (2026-12-02 01:30 UTC)
 
-| Workstream | Current Status (2026-11-17 09:08 UTC) |
+| Workstream | Current Status (2026-12-02 01:30 UTC) |
 | :--- | :--- |
-| **4-Platform Codebase (`v7x`, `v6e`, `v5p`, `v5e`) & Unit Tests** | ✅ **100% Done, Linted & Tested (`110 passed`, `pylint 10.00/10`).**<br>• Added full TPU `v5p` support across `bench/platforms.py`, `bench/schema_v2.py` (`PLATFORMS = ("v7x", "v6e", "v5p", "v5e")`), `configs/models_v2.json` (**`516` planned `v2` rows** = `164` `v7x` + `140` `v6e` + `164` `v5p` + `48` `v5e`), `bench/manifests_v2.py` (`cpu_kueue_queue="default"` for `bodaborg-v5p-nap`), `scripts/build_sheet_v2.py` (same-region `europe-west4` `step1` / `step1b` lookup), and `benchmark_ckpt_load_time.py` (`9afa3523f`, `d3bb128cd`).<br>• Fixed 2 harness issues discovered during `v5p` Tier C audit (`a2b6d3b4d`, §7.8): (1) wired `_configure_orbax_barrier_timeout()` (`ORBAX_BARRIER_TIMEOUT_S`, default `1800s`) into `run_worker_safetensors_dynamic` as well as `to_maxtext` Step 3; (2) prevented CLI `--skip-to-maxtext` / `--skip-safetensors` `SKIPPED` placeholders from masking subsequent `--skip-completed` runs or overwriting real GCS results.<br>• Rebased & pushed `bench/v5p-with-pr6319` (`8990136d7` = `docs/checkpoint-load-benchmark` + Lance's PR `#6319` `95cc75471`) and uploaded committed bundle + `site_packages_overlay.tar.gz` to **`gs://mesa-maxtext/mesa-bench-v2/code-v5p-r2/`**. |
-| **Cold Regional Step 1 (`HF -> GCS`)** | ✅ **`63 / 63` (`100%`) Done & Verified Cold.** `21` models in `us-central1` (`v7x`), `21` in `southamerica-west1` (`v6e`), and **`21 / 21` in `europe-west4`** (`12` measured on `v5e` + **`9` Tier B models measured cold on `v5p`** `n2-standard-64` in `bodaborg-v5p-nap`, all `step1_files_already_in_gcs_count = 0`). |
-| **Real-Weight DeepSeek Step 1b (`FP8/FP4 -> BF16`)** | ✅ **`12 / 12` (`100%`) Done & Provenance Audited.** `284B` (`581.9 GB`), `671B` (`1,369.0 GB`), and `3.2-671B` (`1,370.7 GB`) copied from `gs://maxtext-deepseek/` (`copied_from_maxtext_team_bucket`). **`deepseek4-1600b` (`DeepSeek-V4-Pro`, `3,197.7 GB` BF16 / 64 shards)** dequantized by us on CPU via `deepseek_dequantize.py` ([gpaste](https://paste.googleplex.com/6755399437104149), `converted_by_this_benchmark`) in **`10,675.89s`** (`us-central1`) and copied cold to `southamerica-west1` (**`5,803.30s`**) and `europe-west4` (**`5,300.98s`**). |
-| **Completed Platforms (`v7x`, `v5p` & `v5e`)** | ✅ **All 3 Platforms 100% Complete, Synced to Sheet & Cleaned Up (`0` active `mesa-*` K8s resources).**<br>• **`v7x` (`us-central1`):** `164/164` `v2` rows (`142 OK`, `22 OOM-HOST`) + **`14 / 14` real-weight GCS DeepSeek `v2real` phases `OK`** (`284B` `855.16–985.29s`, `671B` `1,209.69–1,543.10s`, `3.2-671B` `1,235.74–1,606.99s`, `1600B` `1×2x4x4` `scanned` **`2,493.02s`** / `unscanned` **`2,203.11s`**).<br>• **`v5p` (`europe-west4`, `bodaborg-v5p-nap`):** **`164 / 164` `v2` rows (`136 OK`, `28 OOM-HOST` on single-host `to_maxtext`, `82 / 82` `safetensors_dynamic` `OK`, `0` OOMs, `0` `SKIPPED`, `0` `ERROR`/`TIMEOUT`)**, including `100%` real-weight GCS `BF16` DeepSeek `284B–1600B` loads (`ORBAX_BARRIER_TIMEOUT_S=3600`, PR `#6319`).<br>• **`v5e` (`europe-west4`):** `48/48` `v2` rows + `8/8` baseline `v2real` `OOM-HOST` (`tf.io.gfile` 64 MiB read-ahead) + **`8/8` `v2real-gcsfs` (with PR `#6319`)**: `284B` **`390.59s / 313.77s`**, `671B` **`620.69s / 452.39s`**, `3.2-671B` **`638.18s / 474.81s`**, `1600B` `2×16x16` `unscanned` **`1,245.19s` `OK`** & `scanned` genuine **`OOM-HBM`** (`16.77 GB > 16 GiB/chip`). |
-| **Active Run: TPU `v6e` `1×16x16` DeepSeek Re-Run (`bodaborg-v6e-nap`)** | 🔄 **`4 / 8` `v6e` Real-Weight DeepSeek Phases `OK` (`1×8x8` `284B` `2/2 OK` + `1×16x16` `671B` `2/2 OK`, Synced); Last `4` Phases (`3.2-671B`, `1600B`) Actively Running in `mesa-q-v6e-16x16-1s-g1`.** Once `v2realgcsfs/done/` reaches `6/6`, delete `mesa-q-v6e-16x16-1s-g1` and sync the final 4 `v2real|v6e|...` rows. |
-| **Buganizer, Customer Updates & Upstream PRs** | ✅ **Tracked, Implemented & Published.**<br>• **Buganizer http://b/586746548 → Draft PR [`#6398`](https://github.com/AI-Hypercomputer/maxtext/pull/6398):** Implemented on-the-fly `FP8` & `MXFP4` → `BF16` dequantization in `safetensors_dynamic` (`safetensors_reader.py`, `dequantize.py`, `hf_streaming_load.py`, `load_dynamic.py`; `223 passed` unit/streaming tests + real GCS `671B`/`284B` bit-exact verification).<br>• **Other Upstream PRs:** Draft PR [`#6353`](https://github.com/AI-Hypercomputer/maxtext/pull/6353) (HBM peak), Draft PR [`#6354`](https://github.com/AI-Hypercomputer/maxtext/pull/6354) (`to_maxtext` Orbax save cap), Lance's PR [`#6319`](https://github.com/AI-Hypercomputer/maxtext/pull/6319) (`gcsfs` reader), and Docs PR [`#6350`](https://github.com/AI-Hypercomputer/maxtext/pull/6350) (`cl/1022390706`, `safetensors_dynamic.md` — `TPU v5p Benchmarks` Markdown section generated & ready!). |
-| **Google Sheet `v2` (`1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`)** | ✅ **`615` `Summary` Rows Live (`516/516` Planned `v2|` Rows = `100%` Done, `0` Formula Errors, `17/17` Lance `wl*` Rows Preserved, `Runs` Expanded to `3,000` Grid Rows & Validated Byte-for-Byte).** |
+| **PR [`#6398`](https://github.com/AI-Hypercomputer/maxtext/pull/6398)**<br>`feat/safetensors-dynamic-deepseek-dequant` | ✅ **OPEN · `GREEN_NEEDS_APPROVAL` (`147492584`, `commits=1`, `0/3` unanswered comments, http://b/586746548).**<br>• On-the-fly block-scaled `FP8` (`*_scale_inv` / `*.scale`) & packed `MXFP4` (`I8` + `F8_E8M0` `*.scale`) → `BF16` dequantization in both default (`streaming=False`) and streaming (`streaming=True`) `safetensors_dynamic`, with bounded `<= 4 GiB/host` `SafetensorsReader` fallback (`F8_E8M0`) and thread-safe `no_gcs_read_ahead()`.<br>• Addressed all 3 `@YixuanWang-99` review comments (`4685627115`, `4685654468`, `4685661644`) + 5 adversarial review findings (bidirectional `_tuple_has_scale_for` for NVFP4 `float8_e4m3fn` scales, HF Hub `config.json` caching in both modes, shared `dequantize.checkpoint_quantization_config`, 1-device CPU shard compatibility).<br>• **Tests:** `270 passed` (`device_count=4`), `115 passed` (`device_count=1`), `27 passed` (`DECOUPLE_GCLOUD=TRUE`), `pylint 10.00/10`, `deepseek4-284b` forward-pass logits bit-exact.<br>• **Live `tpu7x` hardware verification:** 1-host (`8` devices) 4/4 bit-exact (`qwen3-0.6b` `29.2s`/`8.2s`, `gemma3-4b` `52.8s`/`16.2s`, `deepseek2-16b` `298.2s`/`48.3s`, `gpt-oss-20b` `352.1s`/`55.7s`); 4-host (`32` devices) full **`284B` `deepseek4-284b`** (`46` shards, `FP8`+`MXFP4`+`F8_E8M0`) loaded in **`480.05s`** (`23.6 GB` peak HBM/dev vs `449.78s` / `23.6 GB` offline `BF16`) with **`224/224` weight leaves 100% byte-exact** (`blake2b`) and exact `FP32` `gate.bias` preservation. |
+| **PR [`#6353`](https://github.com/AI-Hypercomputer/maxtext/pull/6353)**<br>`fix/safetensors-dynamic-composite-hbm-peak` | ✅ **OPEN · `PULL_READY` (`9cd181591`, `commits=1`, `APPROVED` by `@YixuanWang-99` & `@hengtaoguo`, `pull ready` label, `0/4` unanswered comments, all CI green — ready to merge!).**<br>• Per-leaf composite stacking (`num_parts`), pairwise `_reshard` concatenation (`_concatenate_pieces`), `_shares_buffer` (`unsafe_buffer_pointer()` aliasing) + `deferred_popped` + `active_entries` pre-filtering.<br>• Addressed all 3 `@YixuanWang-99` comments (`4685440760`, `4685482975`, `4685494608`) + 7 adversarial review findings (incl. `gemma4-26b` scanned norm `last_popped` fix and tuple `hf_source` shared buffer fix).<br>• **Tests:** `262 passed` (`device_count=4`), `216 passed` (`device_count=1`), `127 passed` (`DECOUPLE_GCLOUD=TRUE`), `pylint 10.00/10`, plus `gemma4-26b` & `glm5.2-744b` (`IndexShare`) bit-exact parity (`0` deleted arrays). |
+| **PR [`#6354`](https://github.com/AI-Hypercomputer/maxtext/pull/6354)**<br>`fix/to-maxtext-orbax-save-concurrent-gb` | 🟡 **OPEN · `1/2` Approvals (`d264f476d`, `commits=1`, `APPROVED` by `@YixuanWang-99`, `0/3` unanswered comments; currently has `skip-ci-tests` label).**<br>• Forwards `checkpoint_storage_concurrent_gb` in `save_weights_to_checkpoint` (`utils.py`), keeping `base.yml`'s global `96` GB default.<br>• Addressed `@YixuanWang-99` comment `4684993993`, upgraded `SaveWeightsToCheckpointTest` to run real end-to-end Orbax saves (`118 passed`, `pylint 10.00/10`).<br>• **Next action:** Get 2nd CODEOWNER approval and remove `skip-ci-tests` label so `MaxText Package Tests / All Required Tests Passed` turns green. |
+| **Turnkey Team Reproducibility Branch (`docs/checkpoint-load-benchmark`)** | ✅ **Pushed & Verified (`e368037ac`, clean fast-forward on `origin/docs/checkpoint-load-benchmark`).**<br>• Integrates `origin/main` (`023295c2e`) + PR `#6398` + PR `#6353` + PR `#6354` + complete 4-platform Benchmark `v2` suite + [`REPRODUCE.md`](REPRODUCE.md) + 7 parameterized scripts in `checkpoint_load_benchmark/scripts/repro/`.<br>• Full `bash checkpoint_load_benchmark/scripts/repro/run_cpu_repro.sh` passed (`295` PR unit tests + `110` Benchmark `v2` tests + `7/7` E2E model parity checks + `132` `PARAM_MAPPING` audits) + live Tier 2 GCS shard streaming (`6/6` leaves bit-exact). |
+| **Benchmark `v2` 4-Platform Suite (`v7x`, `v6e`, `v5p`, `v5e`) & Sheet** | ✅ **`516 / 516` (`100%`) Planned `v2` Rows Complete (`427 OK`, `87 OOM-HOST`, `1 OOM-HBM`, `1 SKIPPED`, `0 ERROR/TIMEOUT`), `0` Active GKE JobSets.**<br>• **`safetensors_dynamic` vs `to_maxtext` (`175` paired `OK` configs):** Faster in **`168 / 175`** pairs — **`4.14x` median faster** without HF download (`v7x` `4.61x`, `v6e` `5.53x`, `v5e` `3.11x`, `v5p` `2.63x`) and **`1.81x` median faster** end-to-end incl. cold HF download. Warm Orbax Step 3 is faster on `<30B` / `unscanned` repeat loads (`0.35x` ratio), while `safetensors_dynamic` wins `2x–10.4x` on `30B–120B` scanned and is the only loader fitting `235B–1600B` (`0` OOMs on `v7x`/`v6e`/`v5p` vs `81` `OOM-HOST` on `to_maxtext`).<br>• **Live Google Sheet `v2` (`1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`):** `615` `Summary` rows live, `0` formula errors, `17/17` Lance `wl*` rows preserved, `Runs` grid expanded to `3,000` rows. |
+| **Emma & Kevin's `ml-auto-solutions` DAG Audit** | ✅ **Documented in [`reports/emma_kevin_vs_our_experiments.md`](reports/emma_kevin_vs_our_experiments.md).**<br>• Diagnosed Kevin's `qwen3-30b-a3b` `v6e` `2,638.9s` read bottleneck in `CIeNET-International/ml-auto-solutions-3` (`maxtext/user/kevin/safetensors-dynamic-e2e` @ `c3941109e`): (1) `gs://ml-auto-solutions` is `US` multi-region vs `bodaborg-v6e-nap` in `southamerica-west1` (`10.2x` speedup from regional GCS alone: `2,638.9s -> 259.2s`); (2) missing `export EPATH_USE_TF=false`; (3) stale `2026-11-09` Docker image (`b89527949`, predating `hf_streaming_load` `#5590`). |
+| **Companion Google3 / CitC Docs CL (`cl/1023545302`)** | ⏳ **Optional / Pending User Request:** Workspace `/google/src/cloud/mesakh/safetensors_dynamic_docs/google3`. Abhinav Singh's initial `safetensors_dynamic.md` already landed on `main` (`e9d3eed33`); rebase/sync `cl/1023545302` if/when requested. |
 
 ---
 
 ## 1. New Session Pickup Prompt, Immediate Action Plan & Guardrails
 
 ### 1.1 Copy-Paste Prompt for Opening a New Jetski Session
-> Read `checkpoint_load_benchmark/handoff.md` on branch `docs/checkpoint-load-benchmark` in `/usr/local/google/home/mesakh/Documents/mesakh/maxtext-project/maxtext-3`. Follow the exact step-by-step action plan in §1.3 and guardrails in §1.2:
-> 1. Check live cluster status on `bodaborg-v5p-nap` (last 13 `2x2x1` Tier S/A tasks finishing) and `bodaborg-v6e-nap` (`mesa-q-v6e-16x16-1s-g1`), and delete finished `mesa-*` JobSets.
-> 2. Using the already-uploaded fixed bundle `gs://mesa-maxtext/mesa-bench-v2/code-v5p-r2` (`bench/v5p-with-pr6319` @ `8990136d7`), launch the targeted `v5p` fix queue (`ORBAX_BARRIER_TIMEOUT_S=3600`, `SKIP_FAILED_RESULTS=0`) for the 6 DeepSeek `safetensors_dynamic` barrier-timeout phases, the `qwen3-235b-a22b` `2×2x2x1` `safetensors_dynamic` overwrite fix, and the `<2s` `to_maxtext` Host RAM `OOM-HOST` prechecks on `235B` + Tier C.
-> 3. Once `v5p` reaches `164/164` clean rows (and `v6e` `16x16` if completed), mirror `logs/` only (never `to_maxtext/` weights!), upload missing `gpaste` logs, sync Google Sheet `1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I` (preserving 100% of Lance Wang's `wl*` rows and expanding `Runs` grid >2,000 rows first), and prepare the `TPU v5p Benchmarks` Markdown section for `safetensors_dynamic.md` (PR `#6350` / cl/1022390706).
+> Read `checkpoint_load_benchmark/handoff.md` and `checkpoint_load_benchmark/REPRODUCE.md` on branch `docs/checkpoint-load-benchmark` in `/usr/local/google/home/mesakh/Documents/mesakh/maxtext-project/maxtext-3`.
+>
+> First, check the current GitHub status, CI checks, and any new reviewer comments on our 3 open MaxText PRs:
+> - PR #6398 (`feat/safetensors-dynamic-deepseek-dequant`, worktree `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/86205553/pr-deepseek-dequant`)
+> - PR #6353 (`fix/safetensors-dynamic-composite-hbm-peak`, worktree `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/pr-hbm`)
+> - PR #6354 (`fix/to-maxtext-orbax-save-concurrent-gb`, worktree `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/pr-orbax`)
+>
+> Report their live mergeability/CI/review status against current `origin/main`, note any new comments or merge conflicts (remember the cross-PR test note in §1.3 when both #6353 and #6398 land), and ask me which action to take next.
 
 ### 1.2 Mandatory Rules & Guardrails
-1. **Never alter or delete Lance Wang's `wl*` rows or cluster jobs:**
-   - On Google Sheet `1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`, preserve 100% of Lance's `wl*` rows (`11` on `Summary`, `5` on `Step 1 downloads`, `11–12` on `Stages: safetensors_dynamic`, `3` on `Stages: to_maxtext`, `129–140` on `Runs`). On tabs `400`, `500`, `600`, `700`, **append** new `v5p` rows below existing rows rather than clearing `A2:end`!
-   - Never touch Lance's `wanglance-*` / `*-wl*` JobSets on `v5p` or `v5e`, and **never touch backup sheet `1xZ0ifZW5yD0gPT8CpcsxQ1Q8ndYKnJosJRgVCJ_rh0M`**.
-2. **Never modify `src/maxtext/`** on `docs/checkpoint-load-benchmark` unless explicitly requested, and **never stage unrelated untracked root files** (`benchmark_v2_design_plan.md`, `docs/plans/`, `run_e2e_matrix_xpk.py`, `run_e2e_matrix_xpk.sh`, `vllm_decoder_issue.md`).
-3. **Never mirror `runs/*/*/to_maxtext/` Orbax weight directories to local disk (`68+ GiB`):** Only mirror `step1/`, `step1b/`, and `runs/*/run_v2-v5p-*/logs/` (`~200 MB` total; see exact `xargs` command in §9).
-4. **Pods run only committed, pushed code bundles:** Always commit & push (`bench/v5p-with-pr6319` in worktree `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/bench-gcsfs` when PR `#6319` is included) and build with `scripts/build_code_tarball.py` + copy `site_packages_overlay.tar.gz` into the `code-*` prefix.
-5. **Formatting, lint & CLI conventions:**
-   - MaxText Python formatting uses **2-space indentation**: `pyink --pyink --pyink-indentation=2 --line-length=120` and `pylint --rcfile=pylintrc` (`/usr/local/google/home/mesakh/Documents/mesakh/py312/bin/`).
-   - `gsheets` CLI (`/google/bin/releases/gemini-agents-gsheets/gsheets`) now uses nested subcommands: `gsheets readonly {info,list-sheets,read,...}` and `gsheets mutate {batch,raw-batch,...}`.
-   - Buganizer CLI (`/google/bin/releases/issues-cli/issues`): always ask explicit user confirmation before any `issues mutate ...` command.
+1. **MaxText PR Invariants (for `#6398`, `#6353`, `#6354`):**
+   - **One-commit rule:** Maintain `git rev-list --count origin/main..HEAD == 1` on every PR (`git commit --amend`, never fixup commits).
+   - **Public GitHub hygiene:** Never include `.googleplex.com` URLs, `cl/...`, `go/...`, `#6350`, internal cluster/bucket names (`bodaborg-*`, `gs://mesa-maxtext*`), or `/usr/local/google/...` paths in public PR diffs, commit messages, PR bodies, or GitHub comments.
+   - **Local pre-push gates:** Always run `pyink --pyink --pyink-indentation=2 --line-length=122 --check`, `codespell -L ND,nd,sems,TE,te,als,ROUGE,rouge,astroid,ags,dout`, `pylint --rcfile=pylintrc --disable=R0401,R0917,W0201,W0613`, and serial `pytest` (`XLA_FLAGS=--xla_force_host_platform_device_count=4` AND `=1` + `DECOUPLE_GCLOUD=TRUE`) via `/usr/local/google/home/mesakh/.venvs/maxtext-main/bin/`.
+2. **CitC Hygiene:** Never write scratch/temp files into `/google/src/cloud/...`; keep scratch files under `~/.gemini/jetski/brain/<conv-id>/scratch/`.
+3. **Never alter or delete Lance Wang's `wl*` rows or cluster jobs:**
+   - On Google Sheet `1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`, preserve 100% of Lance's `wl*` rows, and **never touch backup sheet `1xZ0ifZW5yD0gPT8CpcsxQ1Q8ndYKnJosJRgVCJ_rh0M`**.
+   - Never stage unrelated untracked root files in `maxtext-3` (`benchmark_v2_design_plan.md`, `docs/plans/`, `run_e2e_matrix_xpk.py`, `run_e2e_matrix_xpk.sh`, `vllm_decoder_issue.md`, `checkpoint_load_benchmark/reports/safetensors_dynamic_*.md`).
+4. **Never mirror `runs/*/*/to_maxtext/` Orbax weight directories to local disk (`68+ GiB`):** Only mirror `step1/`, `step1b/`, and `runs/*/logs/`.
+5. **CLI conventions:**
+   - `gsheets` / `gchat` / `gdrive` CLIs use nested `readonly` / `mutate` subcommands; **always require explicit user approval before any `mutate` command** (and before any Buganizer `issues mutate`).
 
-### 1.3 Exact Step-by-Step Action Plan for the Next Session
-1. **Drain & Clean Up Remaining Wave 1/3 `v5p` `2x2x1` Workers (`bodaborg-v5p-nap`):**
-   - Run `/usr/local/google/home/mesakh/.gemini/jetski/brain/6ae29b9d-fa48-468c-b718-3190159e2336/scratch/v2real/monitor.sh` to verify `2x2x1_1s_sa` (`19/19`) and `2x2x1_2s_sa` (`31/31`) reach `124/124`, and delete all finished `mesa-q-v5p-*` JobSets.
-   - Mirror `runs/S` and `runs/A` `logs/` (excluding `to_maxtext/`!) into `/usr/local/google/home/mesakh/.gemini/jetski/brain/6ae29b9d-fa48-468c-b718-3190159e2336/scratch/v5p_mirror/` and audit every `v5p` row with `build_sheet_v2.build_v2_dataset`.
-2. **Launch Targeted `v5p` Fix Queue Using Already-Uploaded `gs://mesa-maxtext/mesa-bench-v2/code-v5p-r2` (`8990136d7`):**
-   - **Why (§7.8):**
-     1. **6 DeepSeek `safetensors_dynamic` phases** hit Orbax v1's hardcoded `300s` `[op=1] _load_impl` barrier timeout when per-host GCS read skew across 4–16 hosts exceeded 5 minutes (`Peak RAM` was only `130–175 GB / 473 GB`):
-        - `deepseek4-284b` `2×2x2x2` `unscanned` (`run_v2-v5p-deepseek4-284b-2x2x2x2-r1`)
-        - `deepseek3-671b` `2×2x2x4` `unscanned` (`run_v2-v5p-deepseek3-671b-2x2x2x4-r1`)
-        - `deepseek3.2-671b` `1×2x4x4` `scanned` & `unscanned` (`run_v2-v5p-deepseek3.2-671b-1x2x4x4-r1`)
-        - `deepseek4-1600b` `1×4x4x4` `scanned` & `unscanned` (`run_v2-v5p-deepseek4-1600b-1x4x4x4-r1`)
-     2. **`qwen3-235b-a22b` `2×2x2x1` (`r1..r3`):** Check if `safetensors_dynamic_result.json` is still `SKIPPED (--skip-safetensors)` after the running `2ssaw*` workers finish; re-run any missing `235B` `2×2x2x1` `safetensors_dynamic` reps.
-     3. **`to_maxtext` `OOM-HOST` prechecks (`<2s` each on 1 host):** Re-run `--skip-safetensors` on `qwen3-235b-a22b` (`1×2x2x2` `r1..r3`, `2×2x2x1` `r1..r3`) and the 6 Tier C models (`11` `run_id`s) with `code-v5p-r2` so `_is_completed_result_to_skip` replaces `SKIPPED (--skip-to-maxtext)` with canonical `FAILED / OOM-HOST` (`total_gb + 40 > usable_ram_gb`, matching `v7x`/`v6e`/`v5e`!). Because `to_maxtext` Step 1/2 runs on 1 host before Step 3, all 17 `--skip-safetensors` precheck tasks can run in **<2 minutes total on a single `1×2x2x1` worker** (passing each target `--slice-topology` & `--devices-per-slice` / `--num-hosts-per-slice`)!
-   - Set env `ORBAX_BARRIER_TIMEOUT_S=3600` and `SKIP_FAILED_RESULTS=0` on the 6 DeepSeek `safetensors_dynamic` retry tasks, run them on 1 worker each for `2×2x2x2`, `2×2x2x4`, `1×2x4x4`, `1×4x4x4`, and delete each JobSet upon completion.
-3. **Check `v6e` `1×16x16` DeepSeek Real-Weight Queue (`bodaborg-v6e-nap`):**
-   - Monitor `mesa-q-v6e-16x16-1s-g1` (`gs://mesa-maxtext-southamerica-west1/mesa-bench-v2/queue/v2realgcsfs/`, `6` phases: `671B`, `3.2-671B`, `1600B` `scanned`/`unscanned`). Once `done=6/6`, delete `mesa-q-v6e-16x16-1s-g1` and mirror `runs/C/run_v2realgcsfs*/logs/` to `scratch/v2real_mirror/v6e_gcsfs/`.
-4. **Sync Google Sheet `1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I` & Validate (`0` Errors):**
-   - Adapt `/usr/local/google/home/mesakh/.gemini/jetski/brain/6ae29b9d-fa48-468c-b718-3190159e2336/scratch/sync_v2real_sheet.py` into `sync_v5p_sheet.py`:
-     - **Expand `Runs` (`sheetId=700`) grid rows first** via `appendDimension` (`+1,000` rows -> `3,000` total rows; currently `92x2000` with `1,532` used rows, and `v5p` adds `~550` phase rows!).
-     - Merge `164` `v2|v5p|...` rows into `Summary` (`396` `11-14` base + `164` `v5p` + `11` Lance `wl*` + `30` `v2real|` + `8` [+`6` `v6e`] `v2real-gcsfs|` = `609` [or `615`] rows).
-     - Append `v5p` rows below existing rows on `Step 1 downloads` (start after row `60`), `Stages: safetensors_dynamic` (start after row `245`), `Stages: to_maxtext` (start after row `192`), and `Runs` (start after row `1532`) so **zero existing / `wl*` rows are touched**.
-     - Add `v5p` row to `Platforms` (`sheetId=900`), `v5p topologies` column/notes to `Models` (`sheetId=800`) if desired, and `v5p` (`164/164`) + `T7` implementation rows to `Progress` (`sheetId=200`) & `README` (`sheetId=100`).
-     - Upload all missing `v5p` logs to `gpaste` (`configs/gpaste_log_urls.json`) and run full forensic validation (`0` `#REF!`/`#VALUE!`/`#DIV/0!`, `0` duplicate Row IDs, `100%` `wl*` byte-for-byte parity).
-5. **Prepare `TPU v5p Benchmarks` Section for `safetensors_dynamic.md` & Update `reports/benchmark_v2_summary.md`:**
-   - Generate the ready-to-paste `TPU v5p Benchmarks` Markdown table/summary for Docs PR `#6350` (cl/1022390706) and refresh [`reports/benchmark_v2_summary.md`](reports/benchmark_v2_summary.md) + [`PROGRESS_LOG.md`](PROGRESS_LOG.md) across all 4 TPU generations (`516` planned `v2` rows).
+### 1.3 Immediate Next Steps for the New Session
+1. **Shepherd PRs `#6353`, `#6354`, and `#6398` to Merge:**
+   - **PR `#6353` (`PULL_READY`):** Already has 2 approvals (`YixuanWang-99`, `hengtaoguo`) and `pull ready` + green CI — check if it can be merged or needs rebase onto latest `origin/main` (`de4b99148`).
+   - **PR `#6354`:** Needs 2nd CODEOWNER approval and removal of `skip-ci-tests` label so `MaxText Package Tests / All Required Tests Passed` runs and passes.
+   - **PR `#6398` (`GREEN_NEEDS_APPROVAL`):** CI is green and all 3 `@YixuanWang-99` comments are answered; monitor for approvals/comments and rebase onto `origin/main` if needed.
+   - **Important cross-PR interaction note (caught during unified branch merge):** Once **PR `#6353`** merges onto `main`, rebasing **PR `#6398`** onto `main` will require:
+     1. Combining PR `#6353`'s `num_parts` / `deferred_popped` / `pinned` / `_shares_buffer` with PR `#6398`'s `dequantizing_getter` in `load_dynamic.py` (exact reference implementation is already verified on `docs/checkpoint-load-benchmark` commit `221ded268`!).
+     2. In `tests/unit/deepseek_dequantize_dynamic_test.py` (`test_rename_legacy_hf_keys_renames_companion_scales`), move `_save_raw_safetensors(legacy_hf, ...)` two lines above `transform_hf_state_to_mt_state(renamed, ...)` so PR `#6353`'s buffer deletion doesn't free `norm.weight` before saving `legacy_hf`.
+2. **Share & Support Teammate Reproduction:**
+   - Point teammates to branch `docs/checkpoint-load-benchmark` + [`REPRODUCE.md`](REPRODUCE.md) (`bash checkpoint_load_benchmark/scripts/repro/run_cpu_repro.sh` for Tier 1 CPU; `scripts/repro/build_tpu_verify_jobsets.py` with `--job-prefix "${USER}-repro"` for Tier 3 TPU).
+   - Share [`reports/emma_kevin_vs_our_experiments.md`](reports/emma_kevin_vs_our_experiments.md) findings with Emma & Kevin if helpful (regional GCS bucket, `export EPATH_USE_TF=false`, newer MaxText image + `safetensors_dynamic_streaming=true`).
+3. **Optional — Companion CitC Docs CL (`cl/1023545302`):**
+   - If the user requests it, sync `/google/src/cloud/mesakh/safetensors_dynamic_docs/google3` with upstream `docs/guides/checkpointing_solutions/safetensors_dynamic.md` (`e9d3eed33`).
+4. **Optional — Clean Up Old Unused Worktrees:**
+   - Remove stale `workflow-self-*` worktrees from `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/f1a7974d-...` when convenient (keep `pr-deepseek-dequant`, `pr-hbm`, `pr-orbax`, and `bench-gcsfs` until the 3 PRs merge).
 
 ---
 
-## 2. Benchmark `v2` Architecture, Codebase & Test Suite (`110` Unit Tests)
+## 2. Benchmark `v2` Architecture, Codebase & Test Suite (`110` Benchmark + `295` PR Unit Tests)
 
 Built on top of `origin/main` (`5b6773c9b` = `maxtext-v0.2.6`, which includes Lance Wang's merged `safetensors_dynamic` PRs `#5706`, `#5828` / cl/1017682327, `#5705`, `#5610`, `#6113`, `#6116` and is **prior** to the 3 `HF streaming` regression CLs cl/1020481604, cl/1020513918, cl/1023046858) plus branch fixes (`207cabecc` -> Draft PR `#6353`; `96329637f` -> Draft PR `#6354`; and Lance's PR `#6319` `95cc75471` in `bench/v5p-with-pr6319`):
 
@@ -153,67 +148,63 @@ Before & after syncing `v5p` (and `v6e` `16x16`) to `1dOUCtUNgbmJMBf4Jc1AcwF71_6
 
 ---
 
-## 8. Patches vs. Upstream `main`, Upstream PRs & Buganizer Tracker
+## 8. Upstream PRs, Buganizer Tracker & Companion CLs (2026-12-02)
 
-1. **Draft PR [`#6353`](https://github.com/AI-Hypercomputer/maxtext/pull/6353)** (`fix/safetensors-dynamic-composite-hbm-peak` @ `d6b6a0bf2`, from `207cabecc`): Single-leaf composite stacking (`num_parts`) + pairwise reshard concat (`_concatenate_pieces`), fixing `397B` & `gpt-oss-120b` `scanned` HBM OOMs (`97 passed`, `pylint 9.99/10`).
-2. **Draft PR [`#6354`](https://github.com/AI-Hypercomputer/maxtext/pull/6354)** (`fix/to-maxtext-orbax-save-concurrent-gb` @ `f917034f3`, from `96329637f`): Wires `config.checkpoint_storage_concurrent_gb` into `to_maxtext` Orbax save, preventing `397B` `unscanned` Host RAM OOM during Step 2 save (`19 passed`, `pylint 9.98/10`).
-3. **PR [`#6319`](https://github.com/AI-Hypercomputer/maxtext/pull/6319)** (Lance Wang, `95cc75471`): Reads `safetensors_dynamic` `gs://` checkpoints via `gcsfs` instead of `tf.io.gfile` (`64 MiB` read-ahead), included in `bench/v2real-with-pr6319` (`a8326596c`) and `bench/v5p-with-pr6319` (`8990136d7`).
-4. **Docs PR [`#6350`](https://github.com/AI-Hypercomputer/maxtext/pull/6350)** (cl/1022390706, `safetensors_dynamic.md`): Ready to receive the `TPU v5p Benchmarks` section once the 6 `v5p` DeepSeek re-runs finish.
-5. **Buganizer http://b/586746548 (`Multipod`, component `1174383`):** Feature request to support in-memory, on-the-fly `FP8` / `MXFP4` → `BF16` dequantization inside `safetensors_dynamic` (`2.0x–3.7x` less GCS I/O, eliminating `582 GB–3.2 TB` offline `BF16` copies; full copy in [`reports/b586746548_deepseek_dequant_issue.md`](reports/b586746548_deepseek_dequant_issue.md)).
+1. **PR [`#6398`](https://github.com/AI-Hypercomputer/maxtext/pull/6398)** (`feat/safetensors-dynamic-deepseek-dequant` @ `147492584`, `commits=1`, `GREEN_NEEDS_APPROVAL`, http://b/586746548): Automatic on-the-fly `FP8` & `MXFP4` (`F8_E8M0` / `F32`) → `BF16` dequantization in both `safetensors_dynamic` modes (`streaming=False` and `streaming=True`), bounded `<= 4 GiB/host` `SafetensorsReader` fallback, bidirectional `_tuple_has_scale_for`, lazy `resolve_fp8_block_size` honoring `ckpt_dir/config.json`, `270 passed` (`device_count=4`) + `115 passed` (`device_count=1`) + `27 passed` (`DECOUPLE_GCLOUD=TRUE`) + `pylint 10.00/10` + live 32-device `tpu7x` `284B` `224/224` byte-exact verification. All 3 `@YixuanWang-99` comments answered.
+2. **PR [`#6353`](https://github.com/AI-Hypercomputer/maxtext/pull/6353)** (`fix/safetensors-dynamic-composite-hbm-peak` @ `9cd181591`, `commits=1`, `PULL_READY`, `APPROVED` by `@YixuanWang-99` & `@hengtaoguo`): Per-leaf composite stacking (`num_parts`), pairwise reshard concat (`_concatenate_pieces`), `_shares_buffer`, `deferred_popped`, and `active_entries` pre-filtering; fixes `397B` & `gpt-oss-120b` `scanned` HBM OOMs (`262 passed`, `pylint 10.00/10`, `gemma4-26b` & `glm5.2-744b` parity). All 4 comments answered.
+3. **PR [`#6354`](https://github.com/AI-Hypercomputer/maxtext/pull/6354)** (`fix/to-maxtext-orbax-save-concurrent-gb` @ `d264f476d`, `commits=1`, `APPROVED` by `@YixuanWang-99`, needs 2nd approver + removal of `skip-ci-tests`): Forwards `config.checkpoint_storage_concurrent_gb` into `save_weights_to_checkpoint` (keeping global `base.yml` `96` GB default), preventing `397B` `unscanned` Host RAM OOM during Step 2 save (`118 passed`, real end-to-end Orbax save tests, `pylint 10.00/10`). All 3 comments answered.
+4. **PR [`#6319`](https://github.com/AI-Hypercomputer/maxtext/pull/6319)** (Lance Wang, `CLOSED` — superseded by `#5590` `hf_streaming_load` on `main`): Historical `gcsfs` reader used in `bench/v5p-with-pr6319` (`8990136d7`).
+5. **Companion Google3 / CitC Docs CL (`cl/1023545302`):** Workspace `/google/src/cloud/mesakh/safetensors_dynamic_docs/google3` (note: Abhinav Singh's initial `docs/guides/checkpointing_solutions/safetensors_dynamic.md` already landed on `main` at `e9d3eed33`; Docs PR `#6350` was closed/superseded).
+6. **Buganizer http://b/586746548 (`Multipod`, component `1174383`):** Linked via `FIXES: b/586746548` in PR `#6398` (full problem write-up in [`reports/b586746548_deepseek_dequant_issue.md`](reports/b586746548_deepseek_dequant_issue.md)).
 
 ---
 
-## 9. Command Cheat Sheet (`v2` 4-Cluster Ops, Logs-Only Mirror & Sheet Sync)
+## 9. Command Cheat Sheet (PR Gates, Turnkey Repro & 4-Cluster Ops)
 
 ```bash
 cd /usr/local/google/home/mesakh/Documents/mesakh/maxtext-project/maxtext-3
-PY=/usr/local/google/home/mesakh/Documents/mesakh/py312/bin
-SCRATCH_6AE=/usr/local/google/home/mesakh/.gemini/jetski/brain/6ae29b9d-fa48-468c-b718-3190159e2336/scratch
+export PATH="/usr/local/google/home/mesakh/.venvs/maxtext-main/bin:$PATH"
 
-# 1. Fast live status across all 4 GKE clusters (v7x, v6e, v5p, v5e)
-bash "$SCRATCH_6AE/v2real/monitor.sh"
+# 1. One-command Tier 1 local CPU reproduction (295 PR tests + 110 bench tests + 7 E2E models + 132 audits)
+bash checkpoint_load_benchmark/scripts/repro/run_cpu_repro.sh
 
-# 2. Mirror ONLY v5p logs/ & JSONs (NEVER copy runs/*/*/to_maxtext/ Orbax weights!)
-MIRROR="$SCRATCH_6AE/v5p_mirror"
-gcloud storage rsync -r gs://mesa-maxtext-europe-west4/mesa-bench-v2/step1 "$MIRROR/step1"
-gcloud storage rsync -r gs://mesa-maxtext-europe-west4/mesa-bench-v2/step1b "$MIRROR/step1b"
-for tier in S A B C; do
-  gcloud storage ls "gs://mesa-maxtext-europe-west4/mesa-bench-v2/runs/${tier}/" \
-    | grep '/run_v2-v5p-[^/]*/$' \
-    | xargs -P 8 -I {} bash -c '
-        u="$1"; rname=$(basename "${u%/}")
-        dest="'"$MIRROR"'/runs/'"$tier"'/${rname}/logs"
-        mkdir -p "$dest" && gcloud storage rsync -q -r "${u}logs" "$dest"
-      ' _ {}
+# 2. Check live GitHub PR status, CI, and unanswered comments for #6398, #6353, #6354
+for pr in 6398 6353 6354; do
+  python3 .agents/skills/maxtext-pr-upload/scripts/pr_comments.py $pr
+  python3 .agents/skills/maxtext-pr-upload/scripts/ci_status.py $pr
 done
 
-# 3. Format, lint (10.00/10), and run all 110 unit tests
-$PY/pyink --pyink --pyink-indentation=2 --line-length=120 --check checkpoint_load_benchmark/bench/*.py checkpoint_load_benchmark/scripts/build_sheet_v2.py checkpoint_load_benchmark/benchmark_ckpt_load_time.py
-PYTHONPATH=checkpoint_load_benchmark $PY/pylint --rcfile=pylintrc checkpoint_load_benchmark/bench/*.py checkpoint_load_benchmark/scripts/build_sheet_v2.py checkpoint_load_benchmark/tests/harness_v2_test.py
-$PY/pytest -q checkpoint_load_benchmark/tests/
+# 3. Standard MaxText PR pre-push linter & hygiene gates (run inside each PR worktree)
+pyink --pyink --pyink-indentation=2 --line-length=122 --check <py_files>
+codespell -L ND,nd,sems,TE,te,als,ROUGE,rouge,astroid,ags,dout <files>
+pylint --rcfile=pylintrc --disable=R0401,R0917,W0201,W0613 --ignore-patterns='.pytype,.*pyi$' <py_files>
+! git diff origin/main..HEAD | grep -E "googleplex\.com|cl/[0-9]+|6350|bodaborg|mesa-maxtext|/usr/local/google"
 
-# 4. Inspect Google Sheet v2 (note new `readonly` / `mutate` subcommands)
+# 4. Inspect Google Sheet v2 (note nested `readonly` / `mutate` subcommands)
 /google/bin/releases/gemini-agents-gsheets/gsheets readonly info 1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I
 ```
 
 ---
 
-## 10. Where Everything Lives (`v2` Locations & Local Caches)
+## 10. Where Everything Lives (Worktrees, Repos, GCS Buckets & Reports)
 
 | Resource | Exact Location |
 | :--- | :--- |
-| **Git Repository & Branch** | `/usr/local/google/home/mesakh/Documents/mesakh/maxtext-project/maxtext-3` (`docs/checkpoint-load-benchmark` @ `a2b6d3b4d`) |
-| **`v5p` + PR `#6319` Worktree & Branch** | `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/bench-gcsfs` (`bench/v5p-with-pr6319` @ `8990136d7`) |
-| **GCS Committed Code Bundles** | `gs://mesa-maxtext/mesa-bench-v2/code-v5p-r2/` (`8990136d7`, **use for `v5p` fix pass**), `code-v5p/` (`fea07bef5`), `code-gcsfs/` (`a8326596c`), `code/` (`f2bdfe636`) |
+| **Main Workspace & Repro Branch** | `/usr/local/google/home/mesakh/Documents/mesakh/maxtext-project/maxtext-3` (`docs/checkpoint-load-benchmark`) |
+| **PR `#6398` Worktree & Branch** | `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/86205553/pr-deepseek-dequant` (`feat/safetensors-dynamic-deepseek-dequant` @ `147492584`) |
+| **PR `#6353` Worktree & Branch** | `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/pr-hbm` (`fix/safetensors-dynamic-composite-hbm-peak` @ `9cd181591`) |
+| **PR `#6354` Worktree & Branch** | `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/pr-orbax` (`fix/to-maxtext-orbax-save-concurrent-gb` @ `d264f476d`) |
+| **`v5p` + PR `#6319` Historical Worktree** | `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/bench-gcsfs` (`bench/v5p-with-pr6319` @ `8990136d7`) |
+| **Turnkey Repro Guide & Scripts** | [`checkpoint_load_benchmark/REPRODUCE.md`](REPRODUCE.md) & [`checkpoint_load_benchmark/scripts/repro/`](scripts/repro/) |
+| **Emma & Kevin Comparison Report** | [`checkpoint_load_benchmark/reports/emma_kevin_vs_our_experiments.md`](reports/emma_kevin_vs_our_experiments.md) (comparing against `CIeNET-International/ml-auto-solutions-3` branch `maxtext/user/kevin/safetensors-dynamic-e2e`) |
+| **Companion CitC Docs Workspace** | `/google/src/cloud/mesakh/safetensors_dynamic_docs/google3` (`cl/1023545302`) |
+| **GCS Committed Code Bundles** | `gs://mesa-maxtext/mesa-bench-v2/code-v5p-r2/` (`8990136d7`), `code-v5p/` (`fea07bef5`), `code-gcsfs/` (`a8326596c`), `code/` (`f2bdfe636`) |
 | **GCS Regional Data & Result Buckets** | `gs://mesa-maxtext-{us-central1,southamerica-west1,europe-west4}/mesa-bench-v2/{hf_cache,hf_cache_bf16,step1,step1b,runs,queue}/` |
-| **Pre-Mirrored Local `v5p` & `v2real` Artifacts** | `/usr/local/google/home/mesakh/.gemini/jetski/brain/6ae29b9d-fa48-468c-b718-3190159e2336/scratch/{v5p_mirror,v5p,v2real,v2real_mirror,sheet_pre_v5p,sync_v2real_sheet.py,lance_summary_formulas.tsv}` |
-| **Canonical `11-14` Sheet Snapshot (`396` Rows)** | `/usr/local/google/home/mesakh/.gemini/jetski/brain/f1a7974d-a23a-4dd5-b86c-79af1a906d19/scratch/sheet_v2_sync/` |
 | **Persistent `gpaste` URL Cache** | [`checkpoint_load_benchmark/configs/gpaste_log_urls.json`](configs/gpaste_log_urls.json) (`deepseek_dequantize.py`: `https://paste.googleplex.com/6755399437104149`) |
 | **Live Google Sheet `v2` (`11` Tabs, `37`-Col `Summary`)** | [`1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I`](https://docs.google.com/spreadsheets/d/1dOUCtUNgbmJMBf4Jc1AcwF71_6THB3Zt9mYUVQrGP9I/edit) |
 | **Pre-Edit Full 11-Tab Backup Sheet (Never Touch)** | `1xZ0ifZW5yD0gPT8CpcsxQ1Q8ndYKnJosJRgVCJ_rh0M` |
 | **Customer & Buganizer Reports (`b/586746548`)** | [`reports/deepseek_chat_message_short.md`](reports/deepseek_chat_message_short.md), [`reports/deepseek_bug_followup_message.md`](reports/deepseek_bug_followup_message.md), [`reports/b586746548_deepseek_dequant_issue.md`](reports/b586746548_deepseek_dequant_issue.md), [`reports/benchmark_v2_summary.md`](reports/benchmark_v2_summary.md) |
-| **Upstream PR Worktrees (`#6353`, `#6354`)** | `/usr/local/google/home/mesakh/.gemini/jetski/worktrees/6ae29b9d/{pr-hbm,pr-orbax}` |
-| **Python 3.12 Toolchain (`pyink`, `pylint`, `pytest`)** | `/usr/local/google/home/mesakh/Documents/mesakh/py312/bin/` |
+| **Python 3.12 MaxText Venv (`pyink`, `pylint`, `pytest`)** | `/usr/local/google/home/mesakh/.venvs/maxtext-main/bin/` |
 
 ---
 
