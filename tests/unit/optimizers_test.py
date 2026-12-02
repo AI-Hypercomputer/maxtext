@@ -23,7 +23,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
-from maxtext.common.common_types import UntrainableParam
+from maxtext.common.common_types import UntrainableParam, freeze_module
 from maxtext.configs import pyconfig
 from maxtext.layers import encoders
 from maxtext.optimizers import optimizers
@@ -1013,34 +1013,43 @@ class UntrainableParamWeightDecayTest(parameterized.TestCase):
 
 
 class _Encoder(nnx.Module):
-  """Laid out like `VisionEncoder` and `AudioEncoder`: the tower under `encoder_name`, plus a projector."""
+  """A tower and a projector, like `VisionEncoder` and `AudioEncoder`."""
 
-  def __init__(self):
-    self.encoder_name = "Tower_0"
-    setattr(self, "Tower_0", nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2)))))
-    setattr(self, "Projector_0", nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2)))))
+  def __init__(self, freeze):
+    self.tower = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
+    self.projector = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
 
-
-class _MultimodalModel(nnx.Module):
-
-  def __init__(self):
-    # Same tower name in both encoders, so each flag must only freeze its own encoder.
-    self.vision_encoder = _Encoder()
-    self.audio_encoder = _Encoder()
-    self.decoder = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
+    if freeze:
+      self.tower = freeze_module(self.tower)
 
 
 class FreezeEncodersTest(parameterized.TestCase):
-  """`freeze_vision_encoder_params` and `freeze_audio_encoder_params` also keep weight decay off their towers."""
+  """A frozen encoder makes its tower untrainable, so the optimizer leaves the tower alone."""
 
-  @parameterized.product(freeze_vision=(True, False), freeze_audio=(True, False), wrapped=(False, True))
-  def test_weight_decay_respects_the_encoder_freeze(self, freeze_vision, freeze_audio, wrapped):
+  def test_freeze_module_converts_every_param(self):
+    tower = nnx.Dict(layers=nnx.List([nnx.Linear(2, 2, rngs=nnx.Rngs(0))]), stats=nnx.BatchStat(jnp.zeros(2)))
+    tower.scale = nnx.Param(jnp.full(2, 3.0), tag="kept")
+    tower.tied = tower.layers[0].kernel
+
+    frozen = freeze_module(tower)
+
+    self.assertIsInstance(frozen.layers[0].kernel, UntrainableParam)
+    self.assertIsInstance(frozen.layers[0].bias, UntrainableParam)
+    self.assertIs(frozen.tied, frozen.layers[0].kernel)
+    self.assertIs(type(frozen.stats), nnx.BatchStat)
+
+    self.assertIsInstance(frozen.scale, UntrainableParam)
+    self.assertEqual(frozen.scale.get_metadata()["tag"], "kept")
+    np.testing.assert_array_equal(frozen.scale[...], jnp.full(2, 3.0))
+
+  @parameterized.product(freeze=(True, False), wrapped=(False, True))
+  def test_weight_decay_respects_the_encoder_freeze(self, freeze, wrapped):
     argv = ["", get_test_config_path(), "run_name=test_freeze_encoders", "opt_type=adamw", "adam_weight_decay=0.5"]
-    flags = [f"freeze_vision_encoder_params={freeze_vision}", f"freeze_audio_encoder_params={freeze_audio}"]
-    config = pyconfig.initialize(argv + flags)
-    model = _MultimodalModel()
+    config = pyconfig.initialize(argv)
+    model = nnx.Dict(vision_encoder=_Encoder(freeze), decoder=nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2)))))
     # RL wraps the model in TunixMaxTextAdapter, which keeps it under `base`.
     root = nnx.Dict(base=model) if wrapped else model
+
     tx = optimizers.get_optimizer(config, lambda step: 1.0, root)
     optimizer = nnx.Optimizer(root, tx, wrt=nnx.Param)
     optimizer.update(root, jax.tree_util.tree_map(jnp.zeros_like, nnx.state(root, nnx.Param)))
@@ -1048,26 +1057,25 @@ class FreezeEncodersTest(parameterized.TestCase):
     def moved(module):
       return not jnp.array_equal(module.kernel[...], jnp.ones((2, 2)))
 
-    frozen = {"vision_encoder": freeze_vision, "audio_encoder": freeze_audio}
-    for name, freeze in frozen.items():
-      self.assertEqual(moved(getattr(getattr(model, name), "Tower_0")), not freeze)
-      self.assertTrue(moved(getattr(getattr(model, name), "Projector_0")))
+    self.assertEqual(moved(model.vision_encoder.tower), not freeze)
+    self.assertTrue(moved(model.vision_encoder.projector))
     self.assertTrue(moved(model.decoder))
-    prefix = "base/" if wrapped else ""
-    expected = {f"{prefix}{name}/Tower_0/kernel" for name, freeze in frozen.items() if freeze}
-    self.assertEqual(optimizers.frozen_param_paths(root, config), expected)
-    slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(optimizer))]
-    for name, freeze in frozen.items():
-      self.assertEqual(not freeze, bool([s for s in slots if f"['{name}']['Tower_0']" in s]), slots)
-      self.assertTrue([s for s in slots if f"['{name}']['Projector_0']" in s], slots)
 
-  @parameterized.named_parameters(
-      ("vision", "vision_encoder", encoders.VisionEncoder, "Qwen3OmniMoeVisionEncoder_0", "freeze_vision_encoder_params"),
-      ("audio", "audio_encoder", encoders.AudioEncoder, "Qwen3OmniAudioEncoder_0", "freeze_audio_encoder_params"),
+    slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(optimizer))]
+    self.assertEqual(not freeze, bool([s for s in slots if "['tower']" in s]), slots)
+    self.assertTrue([s for s in slots if "['projector']" in s], slots)
+
+  @parameterized.product(
+      encoder=(
+          ("vision_encoder", encoders.VisionEncoder, "Qwen3OmniMoeVisionEncoder_0", "freeze_vision_encoder_params"),
+          ("audio_encoder", encoders.AudioEncoder, "Qwen3OmniAudioEncoder_0", "freeze_audio_encoder_params"),
+      ),
+      freeze=(True, False),
   )
-  def test_freezes_only_the_tower_of_a_real_encoder(self, name, encoder_cls, tower_name, flag):
+  def test_flag_makes_only_the_tower_of_a_real_encoder_untrainable(self, encoder, freeze):
+    name, encoder_cls, tower_name, flag = encoder
     argv = ["", get_test_config_path(), "run_name=test_freeze_real_encoder", "model_name=qwen3-omni-30b-a3b"]
-    config = pyconfig.initialize(argv + [f"{flag}=true"])
+    config = pyconfig.initialize(argv + [f"{flag}={freeze}"])
     mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
     model = nnx.eval_shape(lambda: nnx.Dict(**{name: encoder_cls(config, mesh, rngs=nnx.Rngs(0))}))
 
@@ -1075,7 +1083,7 @@ class FreezeEncodersTest(parameterized.TestCase):
     tower = {path for path in params if path.startswith(f"{name}/{tower_name}/")}
     self.assertTrue(tower)
     self.assertTrue(params - tower)
-    self.assertEqual(optimizers.frozen_param_paths(model, config), tower)
+    self.assertEqual(optimizers.untrainable_paths(model), tower if freeze else frozenset())
 
 
 class SkipStepOnSpikesTest(parameterized.TestCase):
