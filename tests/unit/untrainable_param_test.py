@@ -33,6 +33,7 @@ from maxtext.common.common_types import UntrainableParam, variable_collection_na
 from maxtext.layers import nnx_wrappers
 from maxtext.layers.initializers import variable_to_logically_partitioned
 from maxtext.optimizers import optimizers
+from maxtext.utils import checkpoint_dtype_utils
 
 _BOUND = np.asarray([1.5, 2.5, 3.5], np.float32)
 
@@ -160,6 +161,14 @@ class UntrainableParamNamingTest(unittest.TestCase):
     self.assertEqual(variable_collection_name(UntrainableParam), "params")
     self.assertEqual(variable_collection_name(nnx.Param), "params")
     self.assertEqual(variable_collection_name(_Custom), "_Custom")
+
+  def test_checkpoint_dtype_key_matches_regular_params(self):
+    path = ("decoder", "scale")
+    regular = checkpoint_dtype_utils.format_nnx_path_as_param_key(path, nnx.Param(jnp.ones(1)))
+    untrainable = checkpoint_dtype_utils.format_nnx_path_as_param_key(path, UntrainableParam(jnp.ones(1)))
+
+    self.assertEqual(untrainable, "params-decoder-scale")
+    self.assertEqual(untrainable, regular)
 
   def test_scanned_sharding_matches_regular_params(self):
     metadata = {"out_sharding": ("x",), "param_scan_axis": 1, nnx.PARTITION_NAME: "layers"}
