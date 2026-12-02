@@ -2433,16 +2433,33 @@ def _compute_tiled_cross_entropy(
     logits = model.logits_from_hidden_states_for_vocab_tiling(hidden_states)
     return compute_glm5_cross_entropy_loss(logits, decoder_target_tokens, decoder_target_mask)
 
-  b, s, emb_dim = hidden_states.shape
+  b, s, _ = hidden_states.shape
   total_tokens = b * s
   if total_tokens % num_vocab_tiling != 0:
     raise ValueError(
         f"Batch tokens ({b} * {s} = {total_tokens}) must be divisible by" f" num_vocab_tiling={num_vocab_tiling}."
     )
   tile_size = total_tokens // num_vocab_tiling
-  hidden_tiles = hidden_states.reshape((num_vocab_tiling, tile_size, emb_dim))
-  targets_tiles = jnp.asarray(decoder_target_tokens).reshape((num_vocab_tiling, tile_size))
-  mask_tiles = (jnp.asarray(decoder_target_mask) != 0).astype(jnp.float32).reshape((num_vocab_tiling, tile_size))
+
+  def _to_tiles(x: jax.Array) -> jax.Array:
+    """Splits flattened tokens into strided tiles: tile `t` holds tokens `t, t + T, t + 2T, ...`.
+
+    A contiguous `(T, tile_size)` split moves the batch sharding onto the scanned tile axis: the hidden
+    states are then all-gathered or all-to-all'd once in each of fwd and bwd, and every scan step
+    all-reduces a full global tile of logits across the batch shards. Keeping the batch-major token axis
+    second keeps each tile batch-sharded and the scanned axis unsharded, as long as `tile_size` is a
+    multiple of the batch shard count; otherwise the tiles fall back to gathered hidden states. The
+    cross-entropy sum does not depend on the token order.
+    """
+    return jnp.swapaxes(x.reshape((tile_size, num_vocab_tiling) + x.shape[2:]), 0, 1)
+
+  hidden_tiles = _to_tiles(hidden_states)
+  targets_tiles = _to_tiles(jnp.asarray(decoder_target_tokens))
+  mask_tiles = _to_tiles((jnp.asarray(decoder_target_mask) != 0).astype(jnp.float32))
+  if model.sharding is not None:
+    hidden_tiles = model.sharding.constrain(hidden_tiles, "vocab_tile_hidden", (None, "batch", "embed"))
+    targets_tiles = model.sharding.constrain(targets_tiles, "vocab_tile_tokens", (None, "batch"))
+    mask_tiles = model.sharding.constrain(mask_tiles, "vocab_tile_tokens", (None, "batch"))
 
   total_weights = jnp.sum(mask_tiles).astype(jnp.float32)
 
