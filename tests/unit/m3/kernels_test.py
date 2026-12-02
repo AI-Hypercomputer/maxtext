@@ -1121,6 +1121,151 @@ def test_linear_cross_entropy_fsdp_shard_map_grad_parity_and_guards():
     assert not kernels.model_supports_tokamax_linear_ce(dummy_model, dummy_cfg, require_defer_lm_head=True)
 
 
+def test_gated_delta_net_cpu_fallback_and_mocked_tpu_cp_contract():
+  """`gated_delta_net` delegates to `tokamax_gdn.tokamax_chunk_gated_delta_rule` with pre-sigmoid `beta_logits`."""
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  q = jax.random.normal(jax.random.key(0), (4, 128, 2, 128), dtype=jnp.float32)
+  k = jax.random.normal(jax.random.key(1), (4, 128, 2, 128), dtype=jnp.float32)
+  v = jax.random.normal(jax.random.key(2), (4, 128, 4, 128), dtype=jnp.float32)
+  g = -jax.nn.softplus(jax.random.normal(jax.random.key(3), (4, 128, 4), dtype=jnp.float32))
+  b_logits = jax.random.normal(jax.random.key(4), (4, 128, 4), dtype=jnp.float32)
+
+  assert kernels.gated_delta_net(q, k, v, g, b_logits, backend="auto") is None
+  assert kernels.gated_delta_net(q, k, v, g, b_logits, backend="jax") is None
+  with pytest.raises(ValueError, match="TPU gen >= 6"):
+    kernels.gated_delta_net(q, k, v, g, b_logits, backend="tokamax")
+
+  if jax.device_count() < 4:
+    pytest.skip("Requires >= 4 devices for 2x2 FSDP+CP mesh test.")
+  mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=jax.devices()[:4])
+
+  # Older Tokamax without `gated_delta_net` returns False/None under auto and raises ImportError under tokamax.
+  legacy_tk = types.SimpleNamespace(ops=types.SimpleNamespace())
+  with mock.patch.object(kernels, "_import_tokamax", return_value=legacy_tk):
+    assert kernels.tokamax_gdn_available() is False
+    assert (
+        kernels.gated_delta_net(q, k, v, g, b_logits, chunk_size=64, backend="auto", _implementation="xla", mesh=mesh)
+        is None
+    )
+    with pytest.raises(ImportError, match="gated_delta_net"):
+      kernels.gated_delta_net(q, k, v, g, b_logits, chunk_size=64, backend="tokamax", _implementation="xla", mesh=mesh)
+
+  # Route end-to-end through `tokamax_gdn.tokamax_chunk_gated_delta_rule` for non-CP GQA and multi-batch CP.
+  native_calls: list[dict[str, object]] = []
+
+  class _FakeCpMeta:
+
+    def __init__(self, mesh, axis_name="context", cp_residual_checkpoint_name=None):
+      self.mesh = mesh
+      self.axis_name = axis_name
+      self.cp_residual_checkpoint_name = cp_residual_checkpoint_name
+
+  def _fake_native_gdn(
+      query=None,
+      key=None,
+      value=None,
+      gate=None,
+      beta=None,
+      *,
+      initial_state=None,
+      output_final_state=False,
+      use_qk_l2norm=True,
+      use_gate_in_kernel=False,
+      use_beta_sigmoid_in_kernel=True,
+      chunk_size=None,
+      segment_ids=None,
+      context_parallel_metadata=None,
+      residual_checkpoint_name=None,
+      implementation=None,
+  ):
+    del initial_state, output_final_state, segment_ids
+    native_calls.append(
+        {
+            "q_shape": query.shape,
+            "k_shape": key.shape,
+            "v_shape": value.shape,
+            "g_shape": gate.shape,
+            "beta_shape": beta.shape,
+            "use_qk_l2norm": use_qk_l2norm,
+            "use_gate_in_kernel": use_gate_in_kernel,
+            "use_beta_sigmoid_in_kernel": use_beta_sigmoid_in_kernel,
+            "chunk_size": chunk_size,
+            "cp_meta": context_parallel_metadata,
+            "residual_checkpoint_name": residual_checkpoint_name,
+            "implementation": implementation,
+        }
+    )
+    return value, None
+
+  native_tk = types.SimpleNamespace(ops=types.SimpleNamespace(gated_delta_net=_fake_native_gdn))
+  with (
+      mock.patch.object(kernels, "_tpu_gdn_supported", return_value=True),
+      mock.patch.object(kernels, "_import_tokamax", return_value=native_tk),
+      mock.patch.object(tokamax_gdn, "_tokamax_gdn_op", return_value=_fake_native_gdn),
+      mock.patch.object(tokamax_gdn, "_tokamax_cp_metadata_cls", return_value=_FakeCpMeta),
+      jax.set_mesh(mesh),
+  ):
+    assert kernels.tokamax_gdn_available() is True
+    out_nc = kernels.gated_delta_net(
+        q, k, v, g, b_logits, chunk_size=128, batch_axes=("fsdp",), length_axes=(), backend="tokamax", mesh=mesh
+    )
+    assert out_nc is not None
+    np.testing.assert_allclose(np.asarray(out_nc), np.asarray(v), rtol=0, atol=0)
+
+    out_cp = kernels.gated_delta_net(
+        q, k, v, g, b_logits, chunk_size=64, batch_axes=("fsdp",), length_axes=("expert",), backend="tokamax", mesh=mesh
+    )
+    assert out_cp is not None
+    np.testing.assert_allclose(np.asarray(out_cp), np.asarray(v), rtol=0, atol=0)
+
+    # CP rejects chunk_size=256 (only (16, 32, 64, 128) allowed for sequence-CP).
+    q_long = jnp.zeros((4, 512, 2, 128), dtype=jnp.float32)
+    v_long = jnp.zeros((4, 512, 4, 128), dtype=jnp.float32)
+    g_long = jnp.zeros((4, 512, 4), dtype=jnp.float32)
+    assert (
+        kernels.gated_delta_net(
+            q_long,
+            q_long,
+            v_long,
+            g_long,
+            g_long,
+            chunk_size=256,
+            batch_axes=("fsdp",),
+            length_axes=("expert",),
+            backend="auto",
+            mesh=mesh,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="chunk_size"):
+      kernels.gated_delta_net(
+          q_long,
+          q_long,
+          v_long,
+          g_long,
+          g_long,
+          chunk_size=256,
+          batch_axes=("fsdp",),
+          length_axes=("expert",),
+          backend="tokamax",
+          mesh=mesh,
+      )
+
+  assert len(native_calls) == 2
+  assert native_calls[0]["q_shape"] == (2, 128, 2, 128)
+  assert native_calls[0]["v_shape"] == (2, 128, 4, 128)
+  assert native_calls[0]["chunk_size"] == 128
+  assert native_calls[0]["cp_meta"] is None
+  assert native_calls[0]["use_gate_in_kernel"] is False
+  assert native_calls[0]["use_beta_sigmoid_in_kernel"] is True
+  assert native_calls[0]["residual_checkpoint_name"] == "gdn_chunk_states"
+  assert native_calls[0]["implementation"] == "mosaic"
+  assert native_calls[1]["q_shape"] == (2, 64, 2, 128)
+  assert native_calls[1]["cp_meta"].axis_name == "expert"
+  assert native_calls[1]["cp_meta"].cp_residual_checkpoint_name == "context"
+
+
 if __name__ == "__main__":
   import os  # pylint: disable=import-outside-toplevel
   import sys  # pylint: disable=import-outside-toplevel

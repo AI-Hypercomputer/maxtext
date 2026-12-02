@@ -40,6 +40,7 @@ import dataclasses
 import enum
 import functools
 import importlib
+import inspect
 import logging
 import math
 import re
@@ -319,6 +320,57 @@ def _tpu_generation_at_least(min_gen: int, mesh: Any = None) -> bool:
       if parsed is not None:
         return parsed >= min_gen
   return True
+
+
+_REQUIRED_NATIVE_GDN_PARAMS = frozenset(
+    {
+        "query",
+        "key",
+        "value",
+        "gate",
+        "beta",
+        "use_qk_l2norm",
+        "use_gate_in_kernel",
+        "use_beta_sigmoid_in_kernel",
+        "chunk_size",
+        "context_parallel_metadata",
+        "implementation",
+    }
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _native_gdn_supports_signature(gdn_fn: Any) -> bool:
+  """Returns True when `gdn_fn` matches natural-layout `tokamax.ops.gated_delta_net`."""
+  try:
+    params = inspect.signature(gdn_fn).parameters
+  except (TypeError, ValueError):
+    return False
+  if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+    return True
+  return _REQUIRED_NATIVE_GDN_PARAMS.issubset(params)
+
+
+def tokamax_gdn_available() -> bool:
+  """Returns True when upstream exposes `tokamax.ops.gated_delta_net`."""
+  if _any_module_disabled(("tokamax", "tokamax.ops", "tokamax._src.ops.kda", "tokamax._src.ops.kda.api")):
+    return False
+  tk = _import_tokamax(required=False)
+  if tk is None:
+    return False
+  gdn_fn = getattr(getattr(tk, "ops", None), "gated_delta_net", None)
+  return callable(gdn_fn) and _native_gdn_supports_signature(gdn_fn)
+
+
+def _tokamax_gdn_cp_supported() -> bool:
+  """Returns True when `tokamax_gdn` can resolve `ContextParallelMetadata` for sequence-CP."""
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  try:
+    tokamax_gdn._tokamax_cp_metadata_cls()  # pylint: disable=protected-access
+    return True
+  except ImportError:
+    return False
 
 
 def tokamax_gmm_v2_available() -> bool:
@@ -2990,3 +3042,189 @@ def linear_cross_entropy(
   if reduction == "sum":
     return loss_sum.astype(jnp.float32)
   return (loss_sum / jnp.array(float(targets.size), dtype=jnp.float32)).astype(jnp.float32)
+
+
+# ==============================================================================
+# Unified Tokamax Gated DeltaNet (delegates to shared `kernels/attention/tokamax_gdn.py`)
+# ==============================================================================
+
+
+def _tpu_gdn_supported(mesh: Any = None) -> bool:
+  """Returns True on a live TPU gen >= 6 backend (`tokamax_gdn` does not support CPU->TPU cross-compile)."""
+  if not is_tpu_mesh(mesh) or jax.default_backend() != "tpu":
+    return False
+  return _tpu_generation_at_least(6, mesh)
+
+
+def gated_delta_net(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta_logits: jax.Array,
+    *,
+    chunk_size: int = 64,
+    use_qk_l2norm: bool = True,
+    batch_axes: tuple[str, ...] = (),
+    length_axes: tuple[str, ...] = (),
+    backend: str = "auto",
+    mesh: Any = None,
+    _implementation: str = "mosaic",
+) -> jax.Array | None:
+  """Executes Gated DeltaNet via `maxtext.kernels.attention.tokamax_gdn.tokamax_chunk_gated_delta_rule`.
+
+  Delegates directly to the shared adapter around public `tokamax.ops.gated_delta_net` with
+  `use_gate_in_kernel=False` and `use_beta_sigmoid_in_kernel=True` (skipping `base.GatedDeltaNet`'s
+  effectful post-sigmoid `checkify.debug_check` under remat). Grouped query/key heads
+  (`num_v_heads % num_k_heads == 0`) are accepted without prior `jnp.repeat`.
+
+  Args:
+    query: `(B, S, H_QK, K)` query tensor.
+    key: `(B, S, H_QK, K)` key tensor.
+    value: `(B, S, H_V, V)` value tensor.
+    g: `(B, S, H_V)` pre-activated natural-log decay (`<= 0`).
+    beta_logits: `(B, S, H_V)` pre-sigmoid beta logits (sigmoid is computed inside the kernel).
+    chunk_size: Recurrence chunk size (`(16, 32, 64, 128, 256, 512)` unpacked; `(16, 32, 64, 128)` for CP).
+    use_qk_l2norm: Whether to apply L2 normalization to `query` and `key` inside the kernel.
+    batch_axes: Mesh axis names sharding the batch dimension (`B`).
+    length_axes: Mesh axis names sharding the sequence dimension (`S`, sequence context parallel).
+    backend: `'auto'` (returns `None` if ineligible so caller falls back to pure-JAX),
+      `'tokamax'` (fails closed with an exception if ineligible), or `'jax'` (always returns `None`).
+    mesh: Optional JAX mesh; defaults to the active mesh in scope.
+
+  Returns:
+    `(B, S, H_V, V)` attention output cast to `value.dtype`, or `None` when pure-JAX fallback should be used.
+  """
+  if backend not in ("auto", "tokamax", "jax"):
+    raise ValueError(f"Unknown GDN kernel backend {backend!r}; expected 'auto', 'tokamax', or 'jax'.")
+  if backend == "jax":
+    return None
+
+  fail_closed = backend == "tokamax"
+
+  def _reject(msg: str, exc_cls: type[Exception] = ValueError) -> None:
+    if fail_closed:
+      raise exc_cls(msg)
+
+  active_mesh = _active_mesh_or_none(mesh)
+  if _implementation == "mosaic" and not _tpu_gdn_supported(active_mesh):
+    return _reject(
+        "GDN backend 'tokamax' requires a live TPU gen >= 6 backend (offline CPU->TPU cross-compilation is unsupported).",
+        ValueError,
+    )
+  if not tokamax_gdn_available():
+    return _reject(
+        "GDN backend 'tokamax' requested, but `tokamax.ops.gated_delta_net` is unavailable in this Tokamax build.",
+        ImportError,
+    )
+
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  b, s, num_k_heads, head_k_dim = query.shape
+  num_v_heads, head_v_dim = value.shape[2], value.shape[-1]
+  if head_k_dim < 1 or head_k_dim > 256:
+    return _reject(f"Tokamax GDN requires head_k_dim in [1, 256]; got {head_k_dim}.")
+  if query.dtype not in (jnp.bfloat16, jnp.float32) or value.dtype not in (jnp.bfloat16, jnp.float32):
+    return _reject(f"Tokamax GDN requires bfloat16 or float32 inputs; got query={query.dtype}, value={value.dtype}.")
+  if query.shape[2] != key.shape[2]:
+    return _reject(f"Tokamax GDN requires query and key head counts to match; got {query.shape[2]} vs {key.shape[2]}.")
+  if num_k_heads <= 0 or num_v_heads <= 0 or num_v_heads % num_k_heads != 0:
+    return _reject(
+        f"Tokamax GDN requires num_v_heads ({num_v_heads}) to be a positive multiple of num_k_heads ({num_k_heads})."
+    )
+
+  eff_batch_axes = tuple(
+      ax
+      for ax in batch_axes
+      if active_mesh is not None and ax in active_mesh.axis_names and int(active_mesh.shape[ax]) > 1
+  )
+  eff_length_axes = tuple(
+      ax
+      for ax in length_axes
+      if active_mesh is not None and ax in active_mesh.axis_names and int(active_mesh.shape[ax]) > 1
+  )
+  if eff_batch_axes and b % math.prod(int(active_mesh.shape[ax]) for ax in eff_batch_axes) != 0:
+    eff_batch_axes = ()
+
+  cp_size = math.prod(int(active_mesh.shape[ax]) for ax in eff_length_axes) if (active_mesh and eff_length_axes) else 1
+  allowed_chunks = (
+      tokamax_gdn.TOKAMAX_GDN_PACKED_OR_SEQ_CP_CHUNK_SIZES
+      if cp_size > 1
+      else tokamax_gdn.TOKAMAX_GDN_UNPACKED_CHUNK_SIZES
+  )
+  if isinstance(chunk_size, bool) or chunk_size not in allowed_chunks:
+    return _reject(f"Tokamax GDN requires chunk_size in {allowed_chunks}; got {chunk_size}.")
+
+  if cp_size > 1:
+    if len(eff_length_axes) != 1:
+      return _reject(f"Tokamax GDN context parallelism requires a single length mesh axis; got {eff_length_axes}.")
+    if not _tokamax_gdn_cp_supported():
+      return _reject(
+          "Tokamax GDN sequence context parallelism requires `ContextParallelMetadata` in this Tokamax build.",
+          ImportError,
+      )
+    if _implementation == "mosaic" and (head_k_dim % 128 != 0 or head_v_dim % 128 != 0):
+      return _reject(
+          f"Tokamax GDN context parallelism requires K, V divisible by 128; got K={head_k_dim}, V={head_v_dim}."
+      )
+    if s % (cp_size * chunk_size) != 0:
+      return _reject(f"Sequence length {s} must be divisible by cp_size * chunk_size ({cp_size * chunk_size}).")
+  elif s % chunk_size != 0:
+    return _reject(f"Sequence length {s} must be divisible by chunk_size ({chunk_size}).")
+
+  _log_kernel_dispatch(
+      f"gdn_tokamax_native_cp{cp_size}_{_implementation}",
+      f"GDN resolved to tokamax_gdn.tokamax_chunk_gated_delta_rule(implementation={_implementation!r}, "
+      f"use_qk_l2norm={use_qk_l2norm}, cp_size={cp_size}, chunk_size={chunk_size})",
+  )
+
+  out_dtype = value.dtype
+  cp_axis_name = eff_length_axes[0] if cp_size > 1 else None
+
+  def _run_local(
+      q_l: jax.Array,
+      k_l: jax.Array,
+      v_l: jax.Array,
+      g_l: jax.Array,
+      b_l: jax.Array,
+  ) -> jax.Array:
+    out_l, _ = tokamax_gdn.tokamax_chunk_gated_delta_rule(
+        query=q_l,
+        key=k_l,
+        value=v_l,
+        g=g_l,
+        b=b_l,
+        chunk_size=chunk_size,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_norm_in_gdn=use_qk_l2norm,
+        compute_dtype=out_dtype,
+        mesh=active_mesh if cp_axis_name is not None else None,
+        cp_axis=cp_axis_name,
+        residual_checkpoint_name=tokamax_gdn.TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME,
+        cp_residual_checkpoint_name="context",
+        implementation=_implementation,
+    )
+    return out_l.astype(out_dtype)
+
+  if active_mesh is None or (not eff_batch_axes and not eff_length_axes):
+    return _run_local(query, key, value, g, beta_logits)
+
+  b_entry: MeshAxes = eff_batch_axes[0] if len(eff_batch_axes) == 1 else (eff_batch_axes or None)
+  l_entry: MeshAxes = eff_length_axes[0] if len(eff_length_axes) == 1 else (eff_length_axes or None)
+  spec4 = P(b_entry, l_entry, None, None)
+  spec3 = P(b_entry, l_entry, None)
+
+  q_in = ensure_explicit_spec(query, spec4, active_mesh)
+  k_in = ensure_explicit_spec(key, spec4, active_mesh)
+  v_in = ensure_explicit_spec(value, spec4, active_mesh)
+  g_in = ensure_explicit_spec(g, spec3, active_mesh)
+  b_in = ensure_explicit_spec(beta_logits, spec3, active_mesh)
+
+  return jax.shard_map(
+      _run_local,
+      mesh=active_mesh,
+      in_specs=(spec4, spec4, spec4, spec3, spec3),
+      out_specs=spec4,
+      check_vma=False,
+  )(q_in, k_in, v_in, g_in, b_in)
