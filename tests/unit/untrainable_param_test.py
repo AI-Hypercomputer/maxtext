@@ -97,6 +97,20 @@ class UntrainableParamGradientTest(unittest.TestCase):
         self.assertEqual(float(jax.grad(lambda x, r=read: r(UntrainableParam(x)) ** 2)(2.0)), 0.0)
         self.assertEqual(float(jax.grad(lambda x, r=read: r(nnx.Param(x)) ** 2)(2.0)), 4.0)
 
+  def test_gradient_is_zero_for_every_leaf_of_a_pytree_value(self):
+    def loss(leaves, variable_type):
+      value = variable_type(leaves).get_value()
+      return value["qvalue"] * 3.0 + value["scale"] * 2.0
+
+    leaves = {"qvalue": 1.0, "scale": 1.0}
+    untrainable = jax.grad(loss)(leaves, UntrainableParam)
+    regular = jax.grad(loss)(leaves, nnx.Param)
+
+    self.assertEqual(float(untrainable["qvalue"]), 0.0)
+    self.assertEqual(float(untrainable["scale"]), 0.0)
+    self.assertEqual(float(regular["qvalue"]), 3.0)
+    self.assertEqual(float(regular["scale"]), 2.0)
+
   def test_reads_an_abstract_value_without_failing(self):
     abstract = nnx.eval_shape(lambda: UntrainableParam(jnp.ones(2)))
     self.assertEqual(abstract.get_value().shape, (2,))

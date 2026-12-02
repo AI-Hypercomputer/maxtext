@@ -43,12 +43,19 @@ FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION = ("fp8", "nanoo_fp8", "fp8_gpu"
 DEEPSEEK_V3_ROUTING_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4", "kimi-k3")
 
 
+def _stop_gradient(leaf):
+  """Stops the gradient of an array leaf; abstract leaves pass through."""
+  if isinstance(leaf, jax.Array):
+    return jax.lax.stop_gradient(leaf)
+  return leaf
+
+
 class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
   """A model weight saved and loaded like `nnx.Param`, with no gradient, optimizer update or weight decay."""
 
   def get_value(self, **kwargs):
     value = super().get_value(**kwargs)
-    return jax.lax.stop_gradient(value) if isinstance(value, jax.Array) else value
+    return jax.tree.map(_stop_gradient, value)
 
 
 def variable_collection_name(variable_type: type[nnx.Variable]) -> str:
