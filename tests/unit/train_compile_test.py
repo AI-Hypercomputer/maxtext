@@ -414,6 +414,9 @@ class TrainCompile(parameterized.TestCase):
           "moe_x_sorted=device",
       )
 
+  # Scheduled only: moe_test.py::RoutedMoeReferenceParityTest::test_ragged_dot checks ragged_dot numerics on TPU, and
+  # test_moe_deepseek_scanned_bf16 still compiles the sparse_matmul + megablox=False path on PRs.
+  @pytest.mark.scheduled_only
   def test_moe_ragged_dot_bf16(self):
     self._aot(
         "compile_topology=v6e-16",
@@ -428,6 +431,9 @@ class TrainCompile(parameterized.TestCase):
         "dtype=bfloat16",
     )
 
+  # Scheduled only: moe_test.py::RoutedMoeTest::test_dense checks dense_matmul numerics, and
+  # test_moe_gpt_oss_20b_dense_matmul still compiles a dropless dense_matmul MoE on PRs.
+  @pytest.mark.scheduled_only
   def test_moe_dense_bf16(self):
     self._aot(
         "compile_topology=v5p-16",

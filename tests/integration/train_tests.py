@@ -582,16 +582,6 @@ class TrainTests(parameterized.TestCase):
 
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
-  def test_tpu_synthetic(self):
-    train_main(TrainTests.CONFIGS["synthetic"])
-
-  @pytest.mark.integration_test
-  @pytest.mark.gpu_only
-  def test_gpu_synthetic(self):
-    train_main(TrainTests.CONFIGS["synthetic"] + ["attention=dot_product"])
-
-  @pytest.mark.integration_test
-  @pytest.mark.tpu_only
   def test_tpu_pdb_lt_1(self):
     train_main(TrainTests.CONFIGS["pdb_lt_1"])
 

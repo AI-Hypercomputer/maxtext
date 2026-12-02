@@ -42,6 +42,8 @@ from maxtext.utils import maxtext_utils
 from tests.utils import hlo_test_utils
 from tests.utils import test_helpers
 
+# Pairwise (not full product) coverage of cp degree x load_balance x packing: every pair of values
+# for any two of the three factors appears in at least one case.
 _HALO_CP_TEST_CASES = (
     {
         "testcase_name": "cp2_no_load_balance",
@@ -49,6 +51,28 @@ _HALO_CP_TEST_CASES = (
         "context_parallel_load_balance": False,
         "packing": False,
     },
+    {
+        "testcase_name": "cp2_packed_load_balance",
+        "ici_context_parallelism": 2,
+        "context_parallel_load_balance": True,
+        "packing": True,
+    },
+    {
+        "testcase_name": "cp4_load_balance",
+        "ici_context_parallelism": 4,
+        "context_parallel_load_balance": True,
+        "packing": False,
+    },
+    {
+        "testcase_name": "cp4_packed",
+        "ici_context_parallelism": 4,
+        "context_parallel_load_balance": False,
+        "packing": True,
+    },
+)
+
+# The other half of the cp degree x load_balance x packing grid (three-way combinations); scheduled CI only.
+_HALO_CP_SCHEDULED_TEST_CASES = (
     {
         "testcase_name": "cp2_load_balance",
         "ici_context_parallelism": 2,
@@ -62,28 +86,10 @@ _HALO_CP_TEST_CASES = (
         "packing": True,
     },
     {
-        "testcase_name": "cp2_packed_load_balance",
-        "ici_context_parallelism": 2,
-        "context_parallel_load_balance": True,
-        "packing": True,
-    },
-    {
         "testcase_name": "cp4_no_load_balance",
         "ici_context_parallelism": 4,
         "context_parallel_load_balance": False,
         "packing": False,
-    },
-    {
-        "testcase_name": "cp4_load_balance",
-        "ici_context_parallelism": 4,
-        "context_parallel_load_balance": True,
-        "packing": False,
-    },
-    {
-        "testcase_name": "cp4_packed",
-        "ici_context_parallelism": 4,
-        "context_parallel_load_balance": False,
-        "packing": True,
     },
     {
         "testcase_name": "cp4_packed_load_balance",
@@ -601,12 +607,22 @@ class CpHaloAttentionTest(parameterized.TestCase):
   @parameterized.named_parameters(*_HALO_CP_TEST_CASES)
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_halo_context_parallel(
-      self,
-      ici_context_parallelism,
-      context_parallel_load_balance,
-      packing,
+      self, ici_context_parallelism, context_parallel_load_balance, packing
   ):
     """Tests forward output and input-gradient parity between dot_product and flash halo CP."""
+    self._check_halo_context_parallel(ici_context_parallelism, context_parallel_load_balance, packing)
+
+  @parameterized.named_parameters(*_HALO_CP_SCHEDULED_TEST_CASES)
+  @pytest.mark.tpu_only
+  @pytest.mark.scheduled_only
+  def test_tpu_flash_attention_halo_context_parallel_scheduled(
+      self, ici_context_parallelism, context_parallel_load_balance, packing
+  ):
+    """Same check on the other half of the grid; the pairwise half above runs on PRs."""
+    self._check_halo_context_parallel(ici_context_parallelism, context_parallel_load_balance, packing)
+
+  def _check_halo_context_parallel(self, ici_context_parallelism, context_parallel_load_balance, packing):
+    """Checks forward output and input-gradient parity between dot_product and flash halo CP."""
     cfg_cp = self._halo_test_config(
         ici_context_parallelism,
         context_parallel_load_balance=context_parallel_load_balance,
