@@ -35,11 +35,14 @@ and 2x GQA head stacking until those experimental `_src` features are exposed in
 PyPI `tokamax`'s public API.
 """
 
+import contextlib
 import dataclasses
 import enum
 import functools
 import importlib
+import logging
 import math
+import re
 import sys
 from typing import Any, Literal
 
@@ -88,11 +91,49 @@ def _cfg_attr(source: Any, name: str, default: Any = None) -> Any:
   return default if val is None else val
 
 
-@functools.lru_cache(maxsize=1)
-def _import_splash() -> tuple[Any, Any, type[Any]]:
-  """Lazily imports Tokamax Pallas Splash attention modules and builds `_StackedGQAMask`."""
-  from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as mtk_splash  # pylint: disable=import-outside-toplevel
-  from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as mtk_mask  # pylint: disable=import-outside-toplevel
+_logger = logging.getLogger(__name__)
+_LOGGED_KERNEL_DISPATCHES: set[str] = set()
+
+_ROOT_PKG = (__package__ or __name__.rpartition(".")[0]).rsplit(".m3.", 1)[0]
+_UPSTREAM_SPLASH_KERNEL_MOD = "tokamax._src.ops.splash_attention.splash_attention_kernel"
+_UPSTREAM_SPLASH_MASK_MOD = "tokamax._src.ops.splash_attention.splash_attention_mask"
+_VENDORED_SPLASH_KERNEL_MOD = f"{_ROOT_PKG}.kernels.tokamax_splash_attention.splash_attention_kernel"
+_VENDORED_SPLASH_MASK_MOD = f"{_ROOT_PKG}.kernels.tokamax_splash_attention.splash_attention_mask"
+
+_UPSTREAM_SPLASH_GUARD_MODS = (
+    "tokamax",
+    "tokamax._src.ops.splash_attention",
+    _UPSTREAM_SPLASH_KERNEL_MOD,
+    _UPSTREAM_SPLASH_MASK_MOD,
+)
+_VENDORED_SPLASH_GUARD_MODS = (
+    f"{_ROOT_PKG}.kernels.tokamax_splash_attention",
+    _VENDORED_SPLASH_KERNEL_MOD,
+    _VENDORED_SPLASH_MASK_MOD,
+    "maxtext.kernels.tokamax_splash_attention",
+    "maxtext.kernels.tokamax_splash_attention.splash_attention_kernel",
+    "maxtext.kernels.tokamax_splash_attention.splash_attention_mask",
+)
+
+
+def log_kernel_dispatch(key: str, message: str) -> None:
+  """Logs a resolved kernel backend once per process at trace time."""
+  if key not in _LOGGED_KERNEL_DISPATCHES:
+    _LOGGED_KERNEL_DISPATCHES.add(key)
+    _logger.info("[m3.kernels] %s", message)
+
+
+_log_kernel_dispatch = log_kernel_dispatch
+
+
+def _any_module_disabled(mod_names: tuple[str, ...]) -> bool:
+  """Returns True if any module name in `mod_names` is explicitly disabled via `sys.modules[name] = None`."""
+  return any(name in sys.modules and sys.modules[name] is None for name in mod_names)
+
+
+@functools.lru_cache(maxsize=4)
+def _build_stacked_gqa_mask_cls(mtk_mask: Any) -> type[Any]:
+  """Constructs and caches `_StackedGQAMask` bound to a specific Splash mask module."""
 
   class _StackedGQAMask(mtk_mask._ComputableMask):  # pylint: disable=protected-access
     """Computable mask for 2x query-head sequence folding (`q_idx // group_size` token mapping)."""
@@ -151,7 +192,57 @@ def _import_splash() -> tuple[Any, Any, type[Any]]:
           )
       )
 
-  return mtk_splash, mtk_mask, _StackedGQAMask
+  return _StackedGQAMask
+
+
+def _import_splash_pair() -> tuple[Any, Any, bool]:
+  """Imports Splash `(kernel_mod, mask_mod, is_upstream)`, preferring upstream Tokamax."""
+  if not _any_module_disabled(_UPSTREAM_SPLASH_GUARD_MODS):
+    try:
+      mtk_splash = importlib.import_module(_UPSTREAM_SPLASH_KERNEL_MOD)
+      mtk_mask = importlib.import_module(_UPSTREAM_SPLASH_MASK_MOD)
+      _log_kernel_dispatch("splash_upstream", f"Splash Attention resolved to upstream {_UPSTREAM_SPLASH_KERNEL_MOD}")
+      return mtk_splash, mtk_mask, True
+    except ImportError:
+      pass
+  if _any_module_disabled(_VENDORED_SPLASH_GUARD_MODS):
+    raise ImportError("Tokamax Splash attention modules are disabled in sys.modules.")
+  mtk_splash = importlib.import_module(_VENDORED_SPLASH_KERNEL_MOD)
+  mtk_mask = importlib.import_module(_VENDORED_SPLASH_MASK_MOD)
+  _log_kernel_dispatch("splash_vendored", f"Splash Attention fell back to vendored {_VENDORED_SPLASH_KERNEL_MOD}")
+  return mtk_splash, mtk_mask, False
+
+
+def _import_splash() -> tuple[Any, Any, type[Any]]:
+  """Lazily imports Tokamax Pallas Splash attention modules and builds `_StackedGQAMask`."""
+  mtk_splash, mtk_mask, _ = _import_splash_pair()
+  return mtk_splash, mtk_mask, _build_stacked_gqa_mask_cls(mtk_mask)
+
+
+def splash_modules() -> tuple[Any, Any]:
+  """Returns the active `(splash_attention_kernel, splash_attention_mask)` modules, preferring upstream Tokamax."""
+  mtk_splash, mtk_mask, _ = _import_splash_pair()
+  return mtk_splash, mtk_mask
+
+
+def splash_is_upstream() -> bool:
+  """Returns True when `splash_modules()` resolves to upstream `tokamax._src.ops.splash_attention`."""
+  try:
+    _, _, is_upstream = _import_splash_pair()
+    return is_upstream
+  except ImportError:
+    return False
+
+
+def largest_splash_block(seq_len: int, max_block: int = 512) -> int:
+  """Returns the largest 128-aligned block size <= `max_block` that evenly divides `seq_len`."""
+  if seq_len < _SPLASH_TILE_ALIGNMENT or seq_len % _SPLASH_TILE_ALIGNMENT != 0:
+    raise ValueError(f"Splash sequence length must be a positive multiple of {_SPLASH_TILE_ALIGNMENT}; got {seq_len}.")
+  cap = min(int(max_block), int(seq_len))
+  for candidate in range((cap // _SPLASH_TILE_ALIGNMENT) * _SPLASH_TILE_ALIGNMENT, 0, -_SPLASH_TILE_ALIGNMENT):
+    if seq_len % candidate == 0:
+      return candidate
+  return _SPLASH_TILE_ALIGNMENT
 
 
 def _import_tokamax(*, required: bool = False) -> Any | None:
@@ -169,15 +260,9 @@ def _import_tokamax(*, required: bool = False) -> Any | None:
 
 
 def splash_available() -> bool:
-  """Returns True when the Tokamax Splash attention package can be imported."""
-  root_pkg = (__package__ or __name__.rpartition(".")[0]).rsplit(".m3.", 1)[0]
-  splash_pkg = f"{root_pkg}.kernels.tokamax_splash_attention"
-  for suffix in ("", ".splash_attention_kernel", ".splash_attention_mask"):
-    mod_name = f"{splash_pkg}{suffix}"
-    if mod_name in sys.modules and sys.modules[mod_name] is None:
-      return False
+  """Returns True when either upstream or vendored Tokamax Splash attention can be imported."""
   try:
-    _import_splash()
+    _import_splash_pair()
     return True
   except ImportError:
     return False
@@ -186,6 +271,68 @@ def splash_available() -> bool:
 def tokamax_available() -> bool:
   """Returns True when the `tokamax` package can be imported."""
   return _import_tokamax(required=False) is not None
+
+
+def _tokamax_cross_compile_enabled() -> bool:
+  """Returns True when Tokamax cross-compilation is explicitly enabled for AOT lowering on non-TPU hosts."""
+  if not tokamax_available():
+    return False
+  try:
+    cfg = importlib.import_module("tokamax._src.config")
+    return bool(cfg.cross_compile.value)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+def _tokamax_tpu_op_supported(mesh: Any = None) -> bool:
+  """Returns True when Tokamax Op TPU lowering can run (TPU mesh with live TPU backend or cross_compile)."""
+  if not is_tpu_mesh(mesh):
+    return False
+  return jax.default_backend() == "tpu" or _tokamax_cross_compile_enabled()
+
+
+def _parse_tpu_generation(device_kind: str) -> int | None:
+  """Parses a TPU generation integer from a JAX `device_kind` string (e.g. 'TPU v4', 'TPU7x')."""
+  match = re.search(r"tpu[\s_-]*v?(\d+)", device_kind.lower())
+  return int(match.group(1)) if match else None
+
+
+def _tpu_generation_at_least(min_gen: int, mesh: Any = None) -> bool:
+  """Returns True when the live TPU or virtual AOT TPU mesh generation is at least `min_gen`."""
+  if jax.default_backend() == "tpu":
+    try:
+      from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
+
+      return int(pltpu.get_tpu_info().generation) >= min_gen
+    except Exception:  # pylint: disable=broad-exception-caught
+      return False
+  active_mesh = _active_mesh_or_none(mesh)
+  if active_mesh is not None:
+    devices = active_mesh.devices if isinstance(active_mesh, jax.sharding.Mesh) else None
+    if devices is not None and getattr(devices, "size", 0) > 0:
+      sample = devices.flat[0]
+    else:
+      sample = getattr(active_mesh, "abstract_device", None)
+    kind = getattr(sample, "device_kind", None)
+    if isinstance(kind, str) and kind:
+      parsed = _parse_tpu_generation(kind)
+      if parsed is not None:
+        return parsed >= min_gen
+  return True
+
+
+def tokamax_gmm_v2_available() -> bool:
+  """Returns True when upstream `tokamax.ragged_dot` exposes `mosaic_tpu_v2`."""
+  if _any_module_disabled(("tokamax", "tokamax._src.ops.ragged_dot", "tokamax._src.ops.ragged_dot.api")):
+    return False
+  tk = _import_tokamax(required=False)
+  if tk is None or not hasattr(tk, "ragged_dot") or not hasattr(tk, "RaggedDotGroupSizes"):
+    return False
+  try:
+    rd_api = importlib.import_module("tokamax._src.ops.ragged_dot.api")
+    return "mosaic_tpu_v2" in getattr(rd_api, "IMPLEMENTATIONS", {})
+  except ImportError:
+    return False
 
 
 def parse_kernel_backend(
@@ -653,26 +800,34 @@ class SplashConfig:
     block_kv_dkv_compute = _clamp_splash_block(
         min(self.block_kv_dkv_compute, block_kv_dkv), kv_length, "block_kv_dkv_compute"
     )
-    return mtk_splash.SplashConfig(
-        block_q=block_q,
-        block_kv=block_kv,
-        block_kv_compute=block_kv_compute,
-        block_q_dkv=block_q_dkv,
-        block_kv_dkv=block_kv_dkv,
-        block_kv_dkv_compute=block_kv_dkv_compute,
-        use_fused_bwd_kernel=True,
-        q_layout=_parse_qkv_layout(self.q_layout, "q_layout"),
-        k_layout=_parse_qkv_layout(self.k_layout, "k_layout"),
-        v_layout=_parse_qkv_layout(self.v_layout, "v_layout"),
-        residual_checkpoint_name=self.residual_checkpoint_name,
-        attn_logits_soft_cap=attn_logits_soft_cap,
-        fuse_reciprocal=self.fuse_reciprocal,
-        use_base2_exp=self.use_base2_exp,
-        max_logit_const=self.max_logit_const,
-        interpret=interpret,
-        use_experimental_scheduler=self.use_experimental_scheduler,
-        bwd_dkv_megacore=self.bwd_dkv_megacore,
-    )
+    kwargs: dict[str, Any] = {
+        "block_q": block_q,
+        "block_kv": block_kv,
+        "block_kv_compute": block_kv_compute,
+        "block_q_dkv": block_q_dkv,
+        "block_kv_dkv": block_kv_dkv,
+        "block_kv_dkv_compute": block_kv_dkv_compute,
+        "use_fused_bwd_kernel": True,
+        "q_layout": _parse_qkv_layout(self.q_layout, "q_layout"),
+        "k_layout": _parse_qkv_layout(self.k_layout, "k_layout"),
+        "v_layout": _parse_qkv_layout(self.v_layout, "v_layout"),
+        "residual_checkpoint_name": self.residual_checkpoint_name,
+        "attn_logits_soft_cap": attn_logits_soft_cap,
+        "fuse_reciprocal": self.fuse_reciprocal,
+        "use_base2_exp": self.use_base2_exp,
+        "max_logit_const": self.max_logit_const,
+        "interpret": interpret,
+        "use_experimental_scheduler": self.use_experimental_scheduler,
+        "bwd_dkv_megacore": self.bwd_dkv_megacore,
+    }
+    supported_fields = {f.name for f in dataclasses.fields(mtk_splash.SplashConfig)}
+    if self.bwd_dkv_megacore and "bwd_dkv_megacore" not in supported_fields:
+      raise ValueError(
+          "SplashConfig.bwd_dkv_megacore=True is not supported by the active Tokamax SplashConfig "
+          f"({mtk_splash.__name__})."
+      )
+    filtered_kwargs = {k: v for k, v in kwargs.items() if k in supported_fields}
+    return mtk_splash.SplashConfig(**filtered_kwargs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2249,3 +2404,309 @@ def context_parallel_causal_conv1d(
       out_specs=x_spec,
       check_vma=False,
   )(x, kernel)
+
+
+# ==============================================================================
+# Unified Tokamax MoE Grouped MatMul (GMM v2 / TGMM v2)
+# ==============================================================================
+
+_TOKAMAX_GMM_M_ALIGN = 256
+_TOKAMAX_GMM_KN_ALIGN = 128
+
+
+def _align_up(value: int, multiple: int) -> int:
+  """Rounds `value` up to a positive multiple of `multiple`."""
+  return max(multiple, ((int(value) + multiple - 1) // multiple) * multiple)
+
+
+def _matmul_precision(dtype: Any) -> jax.lax.Precision:
+  """Returns single-pass MXU `DEFAULT` for `bfloat16` and `HIGHEST` otherwise."""
+  if jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16):
+    return jax.lax.Precision.DEFAULT
+  return jax.lax.Precision.HIGHEST
+
+
+def _pallas_matmul_precision_context(dtype: Any) -> contextlib.AbstractContextManager[Any]:
+  """Enables `float32` MXU passes inside Pallas `gmm_v2`/`tgmm_v2` on `float32` inputs."""
+  if jnp.dtype(dtype) == jnp.dtype(jnp.float32):
+    return jax.default_matmul_precision("float32")
+  return contextlib.nullcontext()
+
+
+def _run_tokamax_ragged_dot(
+    lhs_safe: jax.Array,
+    rhs: jax.Array,
+    group_sizes_i32: jax.Array,
+    *,
+    out_dtype: Any,
+    valid_rows: jax.Array,
+    implementation: str,
+) -> jax.Array:
+  """Pads inputs to Tokamax tile alignment, invokes `tokamax.ragged_dot`, and masks padding rows."""
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  m, k = lhs_safe.shape
+  _, _, n = rhs.shape
+  m_pad = _align_up(m, _TOKAMAX_GMM_M_ALIGN)
+  k_pad = _align_up(k, _TOKAMAX_GMM_KN_ALIGN)
+  n_pad = _align_up(n, _TOKAMAX_GMM_KN_ALIGN)
+  lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
+  rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
+  out_pad = tk.ragged_dot(
+      lhs=lhs_pad,
+      rhs=rhs_pad,
+      group_sizes=tk.RaggedDotGroupSizes(group_sizes_i32, m_pad),
+      preferred_element_type=out_dtype,
+      precision=_matmul_precision(jnp.result_type(lhs_safe.dtype, rhs.dtype)),
+      implementation=implementation,
+  )
+  out = out_pad[:m, :n].astype(out_dtype)
+  return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _vendored_pallas_grouped_matmul(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    backend_kind: str,
+    is_tpu: bool,
+    out_dtype: Any = None,
+) -> jax.Array:
+  """Vendored MegaBlox GMM v2 (used for `float32` precision preservation, AOT lowering, or older Tokamax)."""
+  eff_out_dtype = jnp.dtype(lhs.dtype if out_dtype is None else out_dtype)
+  group_sizes_i32 = group_sizes.astype(jnp.int32)
+  valid_count = jnp.sum(group_sizes_i32)
+  valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+
+  if backend_kind in ("gmm_v2", "tokamax"):
+    if not is_tpu:
+      out = jax.lax.ragged_dot(
+          lhs_safe,
+          rhs,
+          group_sizes_i32,
+          precision=_matmul_precision(jnp.result_type(lhs.dtype, rhs.dtype)),
+          preferred_element_type=jnp.float32,
+      ).astype(eff_out_dtype)
+      return jnp.where(valid_rows, out, jnp.zeros((), dtype=eff_out_dtype))
+
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
+
+    m, k = lhs.shape
+    _, _, n = rhs.shape
+    m_pad = _align_up(m, _TOKAMAX_GMM_M_ALIGN)
+    k_pad = _align_up(k, _TOKAMAX_GMM_KN_ALIGN)
+    n_pad = _align_up(n, _TOKAMAX_GMM_KN_ALIGN)
+    lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
+    rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
+    with _pallas_matmul_precision_context(jnp.result_type(lhs.dtype, rhs.dtype)):
+      out_pad = gmm_v2.gmm_v2(
+          lhs=lhs_pad,
+          rhs=rhs_pad,
+          group_sizes=group_sizes_i32,
+          rhs_scale=None,
+          tile_info=gmm_v2.calculate_tiling,
+          preferred_element_type=eff_out_dtype,
+          maybe_quantize_lhs=False,
+      )
+    out = out_pad[:m, :n].astype(eff_out_dtype)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=eff_out_dtype))
+
+  raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
+
+
+def _vendored_pallas_grouped_matmul_fwd(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    backend_kind: str,
+    is_tpu: bool,
+    out_dtype: Any = None,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+  out = _vendored_pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype)
+  return out, (lhs, rhs, group_sizes.astype(jnp.int32))
+
+
+def _vendored_pallas_grouped_matmul_bwd(
+    backend_kind: str,
+    is_tpu: bool,
+    out_dtype: Any,
+    residuals: tuple[jax.Array, jax.Array, jax.Array],
+    grad: jax.Array,
+) -> tuple[jax.Array, jax.Array, None]:
+  """Backward pass for the vendored MegaBlox `gmm_v2` / `tgmm_v2` fallback."""
+  eff_out_dtype = jnp.dtype(residuals[0].dtype if out_dtype is None else out_dtype)
+  lhs, rhs, group_sizes = residuals
+  m, k = lhs.shape
+  num_groups, _, n = rhs.shape
+  valid_count = jnp.sum(group_sizes)
+  valid_rows = (jnp.arange(m, dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  compute_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+
+  if backend_kind in ("gmm_v2", "tokamax"):
+    if not is_tpu:
+      prec = _matmul_precision(compute_dtype)
+      _, vjp_fn = jax.vjp(
+          lambda l, r: jax.lax.ragged_dot(
+              l,
+              r,
+              group_sizes,
+              precision=prec,
+              preferred_element_type=jnp.float32,
+          ).astype(eff_out_dtype),
+          lhs_safe,
+          rhs,
+      )
+      grad_safe = jnp.where(valid_rows, grad.astype(eff_out_dtype), jnp.zeros((), dtype=eff_out_dtype))
+      dlhs, drhs = vjp_fn(grad_safe)
+      dlhs = jnp.where(valid_rows, dlhs, jnp.zeros((), dtype=lhs.dtype))
+      return dlhs, drhs, None
+
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2  # pylint: disable=import-outside-toplevel
+
+    m_pad = _align_up(m, _TOKAMAX_GMM_M_ALIGN)
+    k_pad = _align_up(k, _TOKAMAX_GMM_KN_ALIGN)
+    n_pad = _align_up(n, _TOKAMAX_GMM_KN_ALIGN)
+    lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
+    rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
+    grad_safe = jnp.where(valid_rows, grad.astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    grad_pad = jnp.pad(grad_safe, ((0, m_pad - m), (0, n_pad - n)))
+    kernel_transpose_rhs = jax.dtypes.itemsize_bits(rhs_pad.dtype) >= 8
+    dlhs_rhs = rhs_pad if kernel_transpose_rhs else rhs_pad.swapaxes(1, 2)
+    with _pallas_matmul_precision_context(compute_dtype):
+      dlhs_pad = gmm_v2.gmm_v2(
+          lhs=grad_pad,
+          rhs=dlhs_rhs,
+          group_sizes=group_sizes,
+          rhs_scale=None,
+          tile_info=gmm_v2.calculate_tiling,
+          preferred_element_type=lhs_pad.dtype,
+          maybe_quantize_lhs=False,
+          transpose_rhs=kernel_transpose_rhs,
+      )
+      drhs_pad = tgmm_v2.tgmm_v2(
+          lhs=lhs_pad,
+          rhs=grad_pad,
+          group_sizes=group_sizes,
+          num_actual_groups=num_groups,
+          rhs_scale=None,
+          precision=jax.lax.Precision.DEFAULT,
+          preferred_element_type=rhs_pad.dtype,
+          tile_info=tgmm_v2.calculate_tgmm_tiling,
+      )
+    dlhs = jnp.where(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None
+
+  raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
+
+
+_vendored_pallas_grouped_matmul.defvjp(_vendored_pallas_grouped_matmul_fwd, _vendored_pallas_grouped_matmul_bwd)
+
+
+def grouped_matmul(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    backend: str = "ragged_dot",
+    is_tpu: bool = False,
+    preferred_element_type: Any = None,
+) -> jax.Array:
+  """Unified grouped matmul dispatcher across `ragged_dot`, `tokamax` (`mosaic`), and `gmm_v2` (`mosaic_tpu_v2`).
+
+  Strictly honors `backend`:
+    - `'ragged_dot'` (or `is_tpu=False`): `jax.lax.ragged_dot`.
+    - `'tokamax'`: `tokamax.ragged_dot(..., implementation='mosaic')`.
+    - `'gmm_v2'`: public `tokamax.ragged_dot(..., implementation='mosaic_tpu_v2')` on TPU gen >= 5 for
+      non-`float32` inputs when live TPU or `tokamax_cross_compile` is active. `float32` inputs stay on
+      `_vendored_pallas_grouped_matmul` so both forward and VJP backward run under
+      `jax.default_matmul_precision('float32')` (`mosaic_tpu_v2` ignores `precision=`). On TPU gen < 5
+      (e.g. v4, where `mosaic_tpu_v2` VJP raises `NotImplementedError`), falls back to Tokamax `'mosaic'`
+      (when available on live TPU / cross-compile) or `jax.lax.ragged_dot`.
+  """
+  if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
+    raise ValueError(f"Unknown grouped matmul backend {backend!r}; expected 'ragged_dot', 'gmm_v2', or 'tokamax'.")
+
+  out_dtype = jnp.dtype(lhs.dtype if preferred_element_type is None else preferred_element_type)
+  group_sizes_i32 = group_sizes.astype(jnp.int32)
+  valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes_i32))[:, None]
+  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  compute_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+
+  if backend == "ragged_dot" or not is_tpu:
+    out = jax.lax.ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        precision=_matmul_precision(compute_dtype),
+        preferred_element_type=jnp.float32,
+    ).astype(out_dtype)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+
+  if backend == "tokamax":
+    _log_kernel_dispatch(
+        "gmm_tokamax_mosaic",
+        "MoE grouped_matmul(backend='tokamax') resolved to public tokamax.ragged_dot(implementation='mosaic')",
+    )
+    return _run_tokamax_ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        out_dtype=out_dtype,
+        valid_rows=valid_rows,
+        implementation="mosaic",
+    )
+
+  # backend == "gmm_v2" on TPU.
+  can_run_tokamax_tpu = jax.default_backend() == "tpu" or _tokamax_cross_compile_enabled()
+  if not _tpu_generation_at_least(5):
+    if can_run_tokamax_tpu and tokamax_available():
+      _log_kernel_dispatch(
+          "gmm_v2_v4_mosaic",
+          "MoE grouped_matmul(backend='gmm_v2') fell back to tokamax.ragged_dot(implementation='mosaic') on TPU gen < 5",
+      )
+      return _run_tokamax_ragged_dot(
+          lhs_safe,
+          rhs,
+          group_sizes_i32,
+          out_dtype=out_dtype,
+          valid_rows=valid_rows,
+          implementation="mosaic",
+      )
+    _log_kernel_dispatch(
+        "gmm_v2_v4_ragged_dot",
+        "MoE grouped_matmul(backend='gmm_v2') fell back to jax.lax.ragged_dot on TPU gen < 5",
+    )
+    out = jax.lax.ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        precision=_matmul_precision(compute_dtype),
+        preferred_element_type=jnp.float32,
+    ).astype(out_dtype)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+
+  is_f32 = jnp.dtype(compute_dtype) == jnp.dtype(jnp.float32)
+  if not is_f32 and can_run_tokamax_tpu and tokamax_gmm_v2_available():
+    _log_kernel_dispatch(
+        "gmm_tokamax_v2",
+        "MoE grouped_matmul(backend='gmm_v2') resolved to public tokamax.ragged_dot(implementation='mosaic_tpu_v2')",
+    )
+    return _run_tokamax_ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        out_dtype=out_dtype,
+        valid_rows=valid_rows,
+        implementation="mosaic_tpu_v2",
+    )
+
+  reason = "float32 precision" if is_f32 else "AOT or no mosaic_tpu_v2"
+  _log_kernel_dispatch(
+      f"gmm_vendored_{reason}",
+      f"MoE grouped_matmul(backend='gmm_v2') routed to vendored megablox GMM v2 ({reason})",
+  )
+  return _vendored_pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype)

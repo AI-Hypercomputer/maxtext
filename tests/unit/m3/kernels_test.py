@@ -15,6 +15,7 @@
 """Unit and multi-device parity tests for `maxtext.m3.core.kernels`."""
 
 import types
+from unittest import mock
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -876,6 +877,134 @@ def test_dot_product_attention_eager_grad_under_abstract_mesh_single_device_inpu
     )(q, k, v)
   assert np.isfinite(float(loss))
   assert dq.shape == q.shape and dk.shape == k.shape and dv.shape == v.shape
+
+
+def test_upstream_splash_resolution_and_block_divisibility():
+  """Upstream Tokamax Splash is preferred when available, filters SplashConfig fields, and resolves lazily."""
+  from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=import-outside-toplevel
+
+  assert not hasattr(modeling_qwen3_8_flash_next, "tokamax_splash_kernel")
+  assert not hasattr(modeling_qwen3_8_flash_next, "tokamax_splash_mask")
+  assert kernels.splash_available()
+  splash_mod, _ = kernels.splash_modules()
+  if kernels.splash_is_upstream():
+    assert splash_mod.__name__.startswith("tokamax._src.ops.splash_attention.")
+  else:
+    assert splash_mod.__name__.startswith("maxtext.kernels.tokamax_splash_attention.")
+
+  cfg = kernels.SplashConfig(bwd_dkv_megacore=False)
+  resolved = cfg.resolve(512, 512, attn_logits_soft_cap=None, interpret=True)
+  assert resolved.block_q == 512
+  assert resolved.block_kv == 512
+
+  if kernels.splash_is_upstream():
+    with pytest.raises(ValueError, match="bwd_dkv_megacore"):
+      kernels.SplashConfig(bwd_dkv_megacore=True).resolve(512, 512, attn_logits_soft_cap=None, interpret=True)
+  else:
+    import dataclasses  # pylint: disable=import-outside-toplevel
+
+    @dataclasses.dataclass(frozen=True)
+    class _SlimSplashConfig:
+      block_q: int = 512
+      block_kv: int = 512
+
+    fake_splash = types.SimpleNamespace(
+        __name__="tokamax._src.ops.splash_attention.fake",
+        SplashConfig=_SlimSplashConfig,
+        QKVLayout=splash_mod.QKVLayout,
+    )
+    with mock.patch.object(kernels, "_import_splash", return_value=(fake_splash, object(), object)):
+      with pytest.raises(ValueError, match="bwd_dkv_megacore"):
+        kernels.SplashConfig(bwd_dkv_megacore=True).resolve(512, 512, attn_logits_soft_cap=None, interpret=True)
+
+  assert kernels.largest_splash_block(1024, 512) == 512
+  assert kernels.largest_splash_block(768, 512) == 384
+  assert kernels.largest_splash_block(640, 512) == 128
+  assert kernels.largest_splash_block(256, 512) == 256
+  assert kernels.largest_splash_block(128, 512) == 128
+
+
+def test_tpu_generation_parsing_and_grouped_matmul_v4_f32_guards():
+  """Verifies TPU gen detection, v4 fallback, strict backend naming, and float32 precision routing."""
+  assert kernels._parse_tpu_generation("TPU v4") == 4  # pylint: disable=protected-access
+  assert kernels._parse_tpu_generation("TPU v5 lite") == 5  # pylint: disable=protected-access
+  assert kernels._parse_tpu_generation("TPU v6 lite") == 6  # pylint: disable=protected-access
+  assert kernels._parse_tpu_generation("TPU7x") == 7  # pylint: disable=protected-access
+  assert kernels._parse_tpu_generation("cpu") is None  # pylint: disable=protected-access
+
+  v4_mesh = types.SimpleNamespace(
+      empty=False,
+      devices=None,
+      abstract_device=types.SimpleNamespace(device_kind="TPU v4"),
+  )
+  assert not kernels._tpu_generation_at_least(5, v4_mesh)  # pylint: disable=protected-access
+  v5_mesh = types.SimpleNamespace(
+      empty=False,
+      devices=None,
+      abstract_device=types.SimpleNamespace(device_kind="TPU v5 lite"),
+  )
+  assert kernels._tpu_generation_at_least(5, v5_mesh)  # pylint: disable=protected-access
+  assert not kernels._tpu_generation_at_least(6, v5_mesh)  # pylint: disable=protected-access
+
+  lhs_bf = jnp.ones((8, 16), dtype=jnp.bfloat16)
+  rhs_bf = jnp.ones((2, 16, 16), dtype=jnp.bfloat16)
+  lhs_f32 = jnp.ones((8, 16), dtype=jnp.float32)
+  rhs_f32 = jnp.ones((2, 16, 16), dtype=jnp.float32)
+  gs = jnp.array([4, 4], dtype=jnp.int32)
+
+  seen_impls: list[str] = []
+
+  def _fake_tok_rd(*, lhs, rhs, group_sizes, preferred_element_type, precision, implementation):
+    del precision
+    seen_impls.append(implementation)
+    return jax.lax.ragged_dot(
+        lhs, rhs, jnp.asarray(group_sizes, dtype=jnp.int32), preferred_element_type=jnp.float32
+    ).astype(preferred_element_type)
+
+  fake_tk = types.SimpleNamespace(ragged_dot=_fake_tok_rd, RaggedDotGroupSizes=lambda g, _: g)
+
+  # On TPU gen < 5 (v4), gmm_v2 falls back to Tokamax 'mosaic' when available (never mosaic_tpu_v2 or vendored gmm_v2).
+  with (
+      mock.patch.object(kernels, "_tpu_generation_at_least", return_value=False),
+      mock.patch.object(kernels, "_tokamax_cross_compile_enabled", return_value=True),
+      mock.patch.object(kernels, "tokamax_available", return_value=True),
+      mock.patch.object(kernels, "_import_tokamax", return_value=fake_tk),
+  ):
+    out_v4_tok = kernels.grouped_matmul(lhs_bf, rhs_bf, gs, backend="gmm_v2", is_tpu=True)
+    assert out_v4_tok.shape == (8, 16)
+  assert seen_impls == ["mosaic"]
+
+  # On TPU gen < 5 without Tokamax available, gmm_v2 falls back to jax.lax.ragged_dot (not vendored gmm_v2).
+  with (
+      mock.patch.object(kernels, "_tpu_generation_at_least", return_value=False),
+      mock.patch.object(kernels, "_tokamax_cross_compile_enabled", return_value=False),
+      mock.patch.object(kernels, "tokamax_available", return_value=False),
+      mock.patch.object(
+          kernels, "_vendored_pallas_grouped_matmul", side_effect=AssertionError("must not call vendored gmm_v2 on v4")
+      ),
+  ):
+    out_v4_rd = kernels.grouped_matmul(lhs_bf, rhs_bf, gs, backend="gmm_v2", is_tpu=True)
+    assert out_v4_rd.shape == (8, 16)
+
+  # On TPU gen >= 5, float32 gmm_v2 stays on _vendored_pallas_grouped_matmul so fwd+bwd preserve float32 precision.
+  vendored_calls = 0
+
+  def _fake_vendored(l, r, g, bk, is_t, od):
+    nonlocal vendored_calls
+    del bk, is_t
+    vendored_calls += 1
+    return jax.lax.ragged_dot(l, r, g, preferred_element_type=jnp.float32).astype(od)
+
+  with (
+      mock.patch.object(kernels, "_tpu_generation_at_least", return_value=True),
+      mock.patch.object(kernels, "_tokamax_cross_compile_enabled", return_value=True),
+      mock.patch.object(kernels, "tokamax_gmm_v2_available", return_value=True),
+      mock.patch.object(kernels, "_import_tokamax", side_effect=AssertionError("f32 gmm_v2 must not call mosaic_tpu_v2")),
+      mock.patch.object(kernels, "_vendored_pallas_grouped_matmul", side_effect=_fake_vendored),
+  ):
+    out_f32 = kernels.grouped_matmul(lhs_f32, rhs_f32, gs, backend="gmm_v2", is_tpu=True)
+    assert out_f32.shape == (8, 16)
+  assert vendored_calls == 1
 
 
 if __name__ == "__main__":
