@@ -49,7 +49,7 @@ from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tpu_inference.models.jax.utils.multi_modal_utils import merge_multimodal_embeddings
-from .multimodal import get_multimodal_handler
+from .multimodal import get_multimodal_handler, pad_embeddings_for_deepstack, split_deepstack_embeddings
 
 
 try:
@@ -241,6 +241,11 @@ class MaxTextForCausalLM(nnx.Module):
     self.maxtext_config = generate_maxtext_config(vllm_config)
     validate_hybrid_detection(self.maxtext_config.decoder_block, get_hf_text_config(self.cfg))
     self.multimodal_handler = get_multimodal_handler(self.maxtext_config.model_name)
+    self.num_deepstack_layers = (
+        self.multimodal_handler.num_deepstack_layers(self.maxtext_config)
+        if self.multimodal_handler is not None and self.maxtext_config.use_multimodal
+        else 0
+    )
 
     # Model configuration
     self.mesh = mesh
@@ -330,7 +335,18 @@ class MaxTextForCausalLM(nnx.Module):
     # MaxText decode treats vLLM's flattened tokens as a batch with seq_len=1.
     # MRoPE positions arrive channel-first and must also move their 3 channels
     # to MaxText's trailing dimension.
+    deepstack_kwargs = {}
     if inputs_embeds is not None:
+      if self.num_deepstack_layers:
+        inputs_embeds, deepstack_features, has_deepstack = split_deepstack_embeddings(
+            inputs_embeds, self.num_deepstack_layers
+        )
+        deepstack_kwargs = {
+            "deepstack_visual_embeds": [
+                features[:, None, :].astype(self.maxtext_config.dtype) for features in deepstack_features
+            ],
+            "deepstack_visual_mask": has_deepstack[:, None],
+        }
       decoder_input_embeddings = inputs_embeds[:, None, :].astype(self.maxtext_config.dtype)
       # tpu-inference passes input_ids=None with precomputed embeddings. The
       # decoder still requires a shape-compatible token array, but does not use
@@ -374,6 +390,7 @@ class MaxTextForCausalLM(nnx.Module):
           kv_caches=layer_kv_caches,
           attention_metadata=attention_metadata,
           model_mode=self.model_mode,
+          **deepstack_kwargs,
           **model_kwargs,
       )
 
@@ -450,6 +467,8 @@ class MaxTextForCausalLM(nnx.Module):
 
     with self.mesh, logical_axis_rules(self.maxtext_config.logical_axis_rules):
       inputs_embeds = self.model.token_embedder(input_ids)
+      if self.num_deepstack_layers:
+        inputs_embeds = pad_embeddings_for_deepstack(inputs_embeds, self.num_deepstack_layers)
 
       if multimodal_embeddings is not None:
         if self.multimodal_handler is None:
@@ -511,7 +530,13 @@ class MaxTextForCausalLM(nnx.Module):
       input_tokens: list[int],
       mm_features: list = None,
   ) -> tuple[np.ndarray, int]:
-    """Get dummy mrope input positions and delta value for text-only MaxText."""
+    """Gets the MRoPE positions, shape (3, seq_len), and the position delta of a prompt."""
+    if mm_features:
+      if self.multimodal_handler is None:
+        raise ValueError(f"No vLLM multimodal handler is registered for {self.maxtext_config.model_name!r}.")
+      return self.multimodal_handler.mrope_input_positions(self.maxtext_config, input_tokens, mm_features)
+
+    # A text-only prompt uses the same sequential position on all three axes.
     seq_len = len(input_tokens)
     # Use NumPy rather than JAX (jnp) to avoid triggering XLA compilations on every distinct seq_len.
     pos_range = np.arange(seq_len, dtype=np.int32)
