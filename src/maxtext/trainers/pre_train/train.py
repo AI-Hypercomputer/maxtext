@@ -1097,7 +1097,7 @@ def training_loop_iteration(
     # pylint: disable=not-callable
     for eval_batch in eval_data_iterator:
       # Shard input eval data
-      eval_batch = jax.device_put(
+      eval_batch = sharding.device_put_batch(
           eval_batch, sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
       )
       with jax.set_mesh(mesh), logical_axis_rules(logical_axis_rules_for_eval):

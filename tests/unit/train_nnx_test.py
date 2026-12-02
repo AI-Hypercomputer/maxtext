@@ -1102,6 +1102,10 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
       with_first_phase=False,
       first_phase_overflow=False,
       required_rbf=None,
+      mesh=None,
+      eval_batches=None,
+      eval_input_sharding=None,
+      seen_eval_batches=None,
   ):
     """Runs training_loop_iteration with fake step fns and returns (eval loss used, dropless call count).
 
@@ -1109,6 +1113,8 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
     "normal", "first_phase" or "dropless" to it. with_first_phase adds a fake p_train_step_first_phase whose
     metrics report has_moe_overflow=first_phase_overflow. required_rbf (a list) turns on
     log_required_ragged_buffer_factor and makes every fake train step return it as metrics["moe_required_rbf"].
+    mesh, eval_batches and eval_input_sharding replace the single-device mesh, the one dummy eval batch and the
+    None eval input sharding. When seen_eval_batches is a list, each batch the eval step receives is appended to it.
     """
 
     def _train_metrics(overflow=False):
@@ -1134,7 +1140,9 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
       return state, _train_metrics(overflow=first_phase_overflow)
 
     def p_eval_step(state, batch, *rng_args):
-      del state, batch, rng_args
+      del state, rng_args
+      if seen_eval_batches is not None:
+        seen_eval_batches.append(batch)
       metrics = {"scalar": {"evaluation/total_loss": jnp.array(self._PRIMARY_LOSS)}}
       if step_fallback:
         metrics["has_moe_overflow"] = jnp.bool_(has_overflow)
@@ -1147,7 +1155,8 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
       dropless_calls.append(1)
       return {"scalar": {"evaluation/total_loss": jnp.array(self._DROPLESS_LOSS)}}
 
-    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1), ("data",))
+    if mesh is None:
+      mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1), ("data",))
     cfg = pytypes.SimpleNamespace(
         elastic_enabled=False,
         enable_diloco=False,
@@ -1179,7 +1188,7 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
         "recorder": None,
         "checkpoint_manager": None,
         "data_iterator": None,
-        "eval_data_iterator": [jnp.zeros((1,))],
+        "eval_data_iterator": [jnp.zeros((1,))] if eval_batches is None else eval_batches,
         "metric_logger_instance": metric_logger_instance,
         "prof": prof,
     }
@@ -1199,7 +1208,7 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
         "dump_hlo_delete_local_after": False,
         "dump_hlo_upload_all": False,
     }
-    with mock.patch.object(pre_train.sharding, "get_input_data_sharding", return_value=None):
+    with mock.patch.object(pre_train.sharding, "get_input_data_sharding", return_value=eval_input_sharding):
       pre_train.training_loop_iteration(jax_device_state, python_vars, immutable_data)
 
     eval_call = next(
@@ -1227,6 +1236,34 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
     used_loss, dropless_call_count = self._run(step_fallback=False, has_overflow=True, with_dropless=True)
     self.assertEqual(used_loss, self._PRIMARY_LOSS)
     self.assertEqual(dropless_call_count, 0)
+
+  def test_eval_loop_reshards_device_batches_on_device(self):
+    """The eval loop places device-resident eval batches with sharding.device_put_batch, not jax.device_put."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "context"))
+    # Batch dim split over every mesh axis, as MultiHostDataLoadIterator loads an eval batch.
+    loaded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(("fsdp", "context")))
+    # Batch over fsdp and sequence over context, as the eval input sharding with context parallelism.
+    target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context"))
+    host_batch = {"inputs": np.arange(8 * 16, dtype=np.int32).reshape(8, 16)}
+    eval_batches = [jax.device_put(host_batch, loaded) for _ in range(2)]
+    seen_eval_batches = []
+    # On one host, jax.device_put would copy such a batch through host memory; the eval loop must not use it.
+    with mock.patch.object(jax, "device_put", autospec=True, side_effect=AssertionError("device_put must not be called")):
+      self._run(
+          step_fallback=False,
+          has_overflow=False,
+          with_dropless=False,
+          mesh=mesh,
+          eval_batches=eval_batches,
+          eval_input_sharding=target,
+          seen_eval_batches=seen_eval_batches,
+      )
+    self.assertEqual(len(seen_eval_batches), 2)
+    for batch in seen_eval_batches:
+      self.assertTrue(batch["inputs"].sharding.is_equivalent_to(target, 2))
+      np.testing.assert_array_equal(np.asarray(batch["inputs"]), host_batch["inputs"])
 
   def test_first_steps_run_dropless_train_program(self):
     # step 0, start_step -1: step - start_step = 1 < retry_dropless_first_steps = 2.
