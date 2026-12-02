@@ -3684,6 +3684,43 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
     reprojected = model.lm_head(deferred)
     np.testing.assert_allclose(np.array(reprojected), np.array(logits), rtol=1e-5, atol=1e-5)
 
+  def test_fp8_full_exempts_gdn_gates_and_shared_expert_gate(self):
+    """Verifies Qwix `fp8_full` skips `in_proj_a`/`in_proj_b` and `shared_expert_gate` while quantizing QKV."""
+    mesh_1 = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    with jax.set_mesh(mesh_1):
+      cfg = _create_mini_config(
+          num_layers=8,
+          scan_layers=True,
+          dtype="bfloat16",
+          weight_dtype="bfloat16",
+          quantization="fp8_full",
+      )
+      model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
+      qcfg = SimpleNamespace(
+          quantization="fp8_full",
+          use_qwix_quantization=True,
+          quantize_router_proj=False,
+          micro_batch_size_to_train_on=1,
+          max_target_length=16,
+      )
+      ex_args = m3_quantization.example_inputs(qcfg)
+      qmodel = m3_quantization.maybe_quantize(model, qcfg, *ex_args)
+      unquantized_paths = (
+          "decoder/first_cycle/gdn_0/linear_attn/in_proj_a",
+          "decoder/first_cycle/gdn_0/linear_attn/in_proj_b",
+          "decoder/first_cycle/gdn_0/mlp/shared_expert_gate",
+          "decoder/cycles/gdn_0/linear_attn/in_proj_a",
+          "decoder/cycles/gdn_0/linear_attn/in_proj_b",
+          "decoder/cycles/gdn_0/mlp/shared_expert_gate",
+      )
+      fp8_counts = m3_quantization.quantized_matmuls_by_module(qmodel, unquantized_paths, jnp.float8_e4m3fn, *ex_args)
+      for path, cnt in fp8_counts.items():
+        self.assertEqual(cnt, 0, msg=f"Expected 0 FP8 matmuls on {path}, got {cnt}")
+      quant_counts = m3_quantization.quantized_matmuls_by_module(
+          qmodel, ("decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv",), jnp.float8_e4m3fn, *ex_args
+      )
+      self.assertGreater(quant_counts["decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv"], 0)
+
 
 if __name__ == "__main__":
   absltest.main()

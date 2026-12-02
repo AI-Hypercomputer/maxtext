@@ -33,6 +33,8 @@ Sections (in dependency order):
 
 from collections.abc import Callable
 from collections.abc import Sequence
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -72,6 +74,24 @@ pack_qsa_block_mask_32bit = _qsa_bsa.pack_qsa_block_mask_32bit
 # Sharding helpers
 # =================================================================================================
 
+_ALIGN_EMBED_32: contextvars.ContextVar[bool] = contextvars.ContextVar("_ALIGN_EMBED_32", default=False)
+_ALIGN_ROUTER_EMBED_32: contextvars.ContextVar[bool] = contextvars.ContextVar("_ALIGN_ROUTER_EMBED_32", default=False)
+
+
+@contextlib.contextmanager
+def _align_embed_32_scope(config: Any):
+  """Enables 32-row TPU FP8 tile alignment on quantized 2D `embed` projections when quantization is active."""
+  quant = getattr(config, "quantization", None)
+  active = bool(quant and str(quant).strip().lower() not in ("", "none"))
+  router_active = active and bool(getattr(config, "quantize_router_proj", True))
+  tok = _ALIGN_EMBED_32.set(active)
+  rtok = _ALIGN_ROUTER_EMBED_32.set(router_active)
+  try:
+    yield
+  finally:
+    _ALIGN_ROUTER_EMBED_32.reset(rtok)
+    _ALIGN_EMBED_32.reset(tok)
+
 
 def _mesh_axis_names(entry: Any) -> tuple[str, ...]:
   """Mesh axis names carried by one `PartitionSpec` entry."""
@@ -80,16 +100,53 @@ def _mesh_axis_names(entry: Any) -> tuple[str, ...]:
   return (entry,) if isinstance(entry, str) else tuple(entry)
 
 
+def _fp8_param_metadata(
+    sharding: Sharding | None,
+    tensor_name: str,
+    axes: tuple[str | None, str | None],
+    shape: tuple[int, int],
+) -> dict[str, Any]:
+  """Returns `param_metadata`, trimming `'expert'` on quantized 2D TPU FP8 `embed` weights unless 32-aligned."""
+  meta = param_metadata(sharding or DefaultSharding(), tensor_name, axes)
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or not _ALIGN_EMBED_32.get() or not m3_kernels.is_tpu_mesh(mesh):
+    return meta
+  entries = []
+  for ax_name, dim, entry in zip(axes, shape, meta["out_sharding"]):
+    names = _mesh_axis_names(entry)
+    shards = math.prod(int(mesh.shape.get(name, 1)) for name in names)
+    if (
+        ax_name == "embed"
+        and "expert" in names
+        and len(names) > 1
+        and shards > 0
+        and dim % shards == 0
+        and (dim // shards) % 32 != 0
+    ):
+      trimmed = tuple(n for n in names if n != "expert")
+      trim_shards = math.prod(int(mesh.shape.get(n, 1)) for n in trimmed)
+      if trim_shards > 0 and dim % trim_shards == 0 and (dim // trim_shards) % 32 == 0:
+        entry = trimmed[0] if len(trimmed) == 1 else trimmed
+    entries.append(entry)
+  meta["out_sharding"] = jax.sharding.PartitionSpec(*entries)
+  return meta
+
+
 def _linear(
     in_features: int,
     out_features: int,
     sharding: Sharding | None,
     tensor_name: str,
     axes: tuple[str | None, str | None],
+    *,
+    align_fp8_embed: bool = True,
     **kwargs: Any,
 ) -> nnx.Linear:
   """Builds a bias-free `nnx.Linear` whose `(in_features, out_features)` kernel carries logical `axes`."""
-  meta = param_metadata(sharding or DefaultSharding(), tensor_name, axes)
+  if align_fp8_embed:
+    meta = _fp8_param_metadata(sharding, tensor_name, axes, (in_features, out_features))
+  else:
+    meta = param_metadata(sharding or DefaultSharding(), tensor_name, axes)
   return nnx.Linear(in_features, out_features, use_bias=False, kernel_metadata=meta, **kwargs)
 
 
@@ -281,10 +338,16 @@ class Qwen3_8GatedResidual(nnx.Module):
     hc_dim = hc_count * emb_dim
     self.hc_norm = Qwen3_8RMSNorm(hc_dim, group_size=emb_dim, eps=eps, sharding=sharding, rngs=rngs)
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
-    self.input_mix_weight_down = _linear(hc_dim, hc_lowrank, sharding, "input_mix_weight_down", ("embed", None), **kw)
-    self.input_mix_weight_up = _linear(hc_lowrank, hc_dim, sharding, "input_mix_weight_up", (None, "embed"), **kw)
+    self.input_mix_weight_down = _linear(
+        hc_dim, hc_lowrank, sharding, "input_mix_weight_down", ("embed", None), align_fp8_embed=False, **kw
+    )
+    self.input_mix_weight_up = _linear(
+        hc_lowrank, hc_dim, sharding, "input_mix_weight_up", (None, "embed"), align_fp8_embed=False, **kw
+    )
     self.block_inject_weight = (
-        _linear(hc_dim, hc_count, sharding, "block_inject_weight", ("embed", None), **kw) if use_combine else None
+        _linear(hc_dim, hc_count, sharding, "block_inject_weight", ("embed", None), align_fp8_embed=False, **kw)
+        if use_combine
+        else None
     )
 
   def _mix_from_down(self, normed: jax.Array, raw_down: jax.Array, out_dtype: Any) -> jax.Array:
@@ -496,8 +559,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
     self.in_proj_qkv = _linear(emb_dim, conv_dim, sharding, "in_proj_qkv", ("embed", None), **kw)
     self.in_proj_z = _linear(emb_dim, self.value_dim, sharding, "in_proj_z", ("embed", None), **kw)
-    self.in_proj_b = _linear(emb_dim, num_v_heads, sharding, "in_proj_b", ("embed", None), **kw)
-    self.in_proj_a = _linear(emb_dim, num_v_heads, sharding, "in_proj_a", ("embed", None), **kw)
+    self.in_proj_b = _linear(emb_dim, num_v_heads, sharding, "in_proj_b", ("embed", None), align_fp8_embed=False, **kw)
+    self.in_proj_a = _linear(emb_dim, num_v_heads, sharding, "in_proj_a", ("embed", None), align_fp8_embed=False, **kw)
 
     self.conv1d = _depthwise_conv1d(conv_dim, conv_kernel_size, sharding, "conv1d", padding="CAUSAL", **kw)
     u = jax.random.uniform(rngs.params(), (num_v_heads,), minval=0.01, maxval=16.0)
@@ -779,7 +842,9 @@ class Qwen3_8QSAIndexer(nnx.Module):
     # Query heads and the single key head share the output dimension, so only the model dimension is sharded.
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
     index_dim = (index_n_heads + index_kv_heads) * index_head_dim
-    self.index_qk_proj = _linear(emb_dim, index_dim, sharding, "index_qk_proj", ("embed", None), **kw)
+    self.index_qk_proj = _linear(
+        emb_dim, index_dim, sharding, "index_qk_proj", ("embed", None), align_fp8_embed=False, **kw
+    )
     self.q_layernorm = Qwen3_8RMSNorm(index_head_dim, eps=eps, sharding=sharding, rngs=rngs)
     self.k_layernorm = Qwen3_8RMSNorm(index_head_dim, eps=eps, sharding=sharding, rngs=rngs)
 
@@ -1619,7 +1684,15 @@ class Qwen3_8TopKRouter(nnx.Module):
     self.dtype = dtype
     # The expert dimension stays replicated: `embed` and `experts` both land on the `expert` mesh axis.
     self.linear = _linear(
-        emb_dim, num_experts, sharding, "router", ("embed", None), dtype=dtype, param_dtype=weight_dtype, rngs=rngs
+        emb_dim,
+        num_experts,
+        sharding,
+        "router",
+        ("embed", None),
+        align_fp8_embed=_ALIGN_ROUTER_EMBED_32.get(),
+        dtype=dtype,
+        param_dtype=weight_dtype,
+        rngs=rngs,
     )
 
   def __call__(self, hidden_states: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1696,7 +1769,9 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         rngs=rngs,
     )
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
-    self.shared_expert_gate = _linear(emb_dim, 1, sharding, "shared_expert_gate", ("embed", None), **kw)
+    self.shared_expert_gate = _linear(
+        emb_dim, 1, sharding, "shared_expert_gate", ("embed", None), align_fp8_embed=_ALIGN_ROUTER_EMBED_32.get(), **kw
+    )
 
   def __call__(
       self,
@@ -2900,12 +2975,13 @@ class Qwen3_8Decoder(nnx.Module):
       raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {config.ple_layer_id}.")
     self.num_cycles = self.num_layers // 4
     self.num_stacked_cycles = self.num_cycles - 1
-    self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs)
-    self.cycles = (
-        create_scanned_cycles(config, self.num_stacked_cycles, sharding=self.sharding, rngs=rngs)
-        if self.num_stacked_cycles > 0
-        else None
-    )
+    with _align_embed_32_scope(config):
+      self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs)
+      self.cycles = (
+          create_scanned_cycles(config, self.num_stacked_cycles, sharding=self.sharding, rngs=rngs)
+          if self.num_stacked_cycles > 0
+          else None
+      )
     if self.cycles is not None:
       object.__setattr__(self.cycles, "_m3_stacked_layers", True)
     self.hyper_connection_mixer = Qwen3_8GatedResidual(
@@ -3014,6 +3090,8 @@ class Qwen3_8FlashNextModel(nnx.Module):
           "ple_embedding",
           "conv1d",
           "experts",
+          "in_proj_a",
+          "in_proj_b",
       }
   )
 
@@ -3031,20 +3109,27 @@ class Qwen3_8FlashNextModel(nnx.Module):
       self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
       self.sharding = sharding or sharding_from_config(config)
       self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs)
-      self.lm_head = _linear(
-          self.decoder.emb_dim,
-          self.decoder.vocab_size,
-          self.sharding,
-          "lm_head",
-          ("embed", "vocab"),
-          dtype=self.decoder.dtype,
-          param_dtype=self.decoder.weight_dtype,
-          rngs=rngs,
+      lm_head_ctx = (
+          _align_embed_32_scope(config) if getattr(config, "quantize_logits_proj", False) else contextlib.nullcontext()
       )
+      with lm_head_ctx:
+        self.lm_head = _linear(
+            self.decoder.emb_dim,
+            self.decoder.vocab_size,
+            self.sharding,
+            "lm_head",
+            ("embed", "vocab"),
+            align_fp8_embed=bool(getattr(config, "quantize_logits_proj", False)),
+            dtype=self.decoder.dtype,
+            param_dtype=self.decoder.weight_dtype,
+            rngs=rngs,
+        )
       mtp_layers = int(getattr(config, "mtp_num_layers", 0))
       if mtp_layers not in (0, 1):
         raise ValueError(f"mtp_num_layers must be 0 or 1, got {mtp_layers}.")
-      self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs) if mtp_layers > 0 else None
+      mtp_ctx = _align_embed_32_scope(config) if getattr(config, "quantize_mtp", False) else contextlib.nullcontext()
+      with mtp_ctx:
+        self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs) if mtp_layers > 0 else None
     if entered_mesh:
       end_eager_placement(self)
 
