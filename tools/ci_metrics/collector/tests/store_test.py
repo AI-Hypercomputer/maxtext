@@ -1886,6 +1886,7 @@ class RunnerLabelLaneTest(unittest.TestCase):
     from collector import derive  # pylint: disable=import-outside-toplevel
 
     self.assertEqual(derive.device_lane({"labels": ["linux-x86-n2-32"]}), derive.LANE_CPU)
+    self.assertEqual(derive.device_lane({"labels": ["linux-x86-n4-16"]}), derive.LANE_CPU)
     self.assertEqual(derive.device_lane({"labels": ["linux-x86-n4-32"]}), derive.LANE_CPU)
     self.assertEqual(derive.device_lane({"labels": ["linux-x86-n2-16-buildkit"]}), derive.LANE_BUILD)
     self.assertEqual(derive.device_lane({"labels": ["linux-x86-n4-16-buildkit"]}), derive.LANE_BUILD)

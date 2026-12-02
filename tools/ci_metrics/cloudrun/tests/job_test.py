@@ -888,9 +888,7 @@ class EmailReportTest(unittest.TestCase):
     pr_runs = [
         (i, 200 + i, f"2026-11-26T{10 + i:02d}:00:00Z") for i in range(1, 7)
     ]  # 6 PRs all within 48h of Nov 26 20:00
-    self._setup_insights_store(
-        store, pr_runs, imbalance_pr=206, slow_test_pr=206, rescue_ts="2026-11-26T18:00:00Z"
-    )
+    self._setup_insights_store(store, pr_runs, imbalance_pr=206, slow_test_pr=206, rescue_ts="2026-11-26T18:00:00Z")
     meta = {"generated_at": "2026-11-26T20:00:00Z", "pull_requests": {"206": {}}, "totals": {}}
     fetcher = lambda url: json.dumps({"cpu-unit::pkg.Mod.test_slow": 60.0}) if url.endswith("baseline.json") else None
 
@@ -921,7 +919,9 @@ class EmailReportTest(unittest.TestCase):
     titles = [title for title, _ in groups]
     self.assertIn("Slowed Tests (last 8 merged PRs with test jobs, vs. per_test_baseline.json)", titles)
     self.assertIn("New Heavy Tests (last 8 merged PRs with test jobs; >=30s, not yet in baseline)", titles)
-    self.assertIn("Worker Shard Imbalance (last 8 merged PRs with test jobs; slowest worker sets suite wall time)", titles)
+    self.assertIn(
+        "Worker Shard Imbalance (last 8 merged PRs with test jobs; slowest worker sets suite wall time)", titles
+    )
     self.assertIn("Failures, Flaky Rescues & Benchmark Suite Shifts (48h retries & benchmarks)", titles)
 
     _, body = email_report.build_report_email(store, meta, meta, {"exit_code": 0}, fetcher=fetcher)
@@ -952,6 +952,84 @@ class EmailReportTest(unittest.TestCase):
     _, body = email_report.build_report_email(store, meta, meta, {"exit_code": 0}, fetcher=lambda url: None)
     self.assertIn("PR insights: last 1 merged PR with test jobs; queue &amp; health: last 48h", body)
     self.assertIn("Worker Shard Imbalance (last 1 merged PR with test jobs;", body)
+
+  def test_shard_imbalance_prefers_test_seconds_over_run_seconds(self):
+    # Worker 1 had a 10-minute setup spike (run_seconds=900, test_seconds=300), while all workers spent 300s
+    # in actual tests: using test_seconds must NOT falsely report a shard imbalance.
+    setup_spike_rows = [
+        {
+            "run_id": 1,
+            "pr": 601,
+            "flavor": "tpu-unit",
+            "worker": 1,
+            "run_seconds": 900.0,
+            "test_seconds": 300.0,
+            "conclusion": "success",
+        },
+        {
+            "run_id": 1,
+            "pr": 601,
+            "flavor": "tpu-unit",
+            "worker": 2,
+            "run_seconds": 350.0,
+            "test_seconds": 300.0,
+            "conclusion": "success",
+        },
+        {
+            "run_id": 1,
+            "pr": 601,
+            "flavor": "tpu-unit",
+            "worker": 3,
+            "run_seconds": 340.0,
+            "test_seconds": 290.0,
+            "conclusion": "success",
+        },
+    ]
+    self.assertEqual(email_report._shard_imbalance_lines(setup_spike_rows, {601}, {}), [])
+
+    # Real test-time straggler (test_seconds=960 vs 300) IS flagged using pure test duration.
+    real_straggler_rows = [
+        {
+            "run_id": 2,
+            "pr": 602,
+            "flavor": "tpu-unit",
+            "worker": 1,
+            "run_seconds": 1020.0,
+            "test_seconds": 960.0,
+            "conclusion": "success",
+        },
+        {
+            "run_id": 2,
+            "pr": 602,
+            "flavor": "tpu-unit",
+            "worker": 2,
+            "run_seconds": 360.0,
+            "test_seconds": 300.0,
+            "conclusion": "success",
+        },
+        {
+            "run_id": 2,
+            "pr": 602,
+            "flavor": "tpu-unit",
+            "worker": 3,
+            "run_seconds": 360.0,
+            "test_seconds": 300.0,
+            "conclusion": "success",
+        },
+    ]
+    lines = email_report._shard_imbalance_lines(real_straggler_rows, {602}, {})
+    self.assertEqual(len(lines), 1)
+    self.assertIn("worker 1 median 16.0m vs. others 5.0m (+11.0m", lines[0])
+
+    # Backward compatibility: when test_seconds is absent, falls back to run_seconds.
+    legacy_rows = [
+        {"run_id": 3, "pr": 603, "flavor": "cpu-unit", "worker": 1, "run_seconds": 900.0, "conclusion": "success"},
+        {"run_id": 3, "pr": 603, "flavor": "cpu-unit", "worker": 2, "run_seconds": 300.0, "conclusion": "success"},
+        {"run_id": 3, "pr": 603, "flavor": "cpu-unit", "worker": 3, "run_seconds": 300.0, "conclusion": "success"},
+    ]
+    legacy_lines = email_report._shard_imbalance_lines(legacy_rows, {603}, {})
+    self.assertEqual(len(legacy_lines), 1)
+    self.assertIn("worker 1 median 15.0m vs. others 5.0m", legacy_lines[0])
 
   def test_run_sends_8h_digest_saves_email_state_and_skips_4h_tick(self):
     self.objects.put(
@@ -1295,7 +1373,9 @@ class QueueWatchdogTest(unittest.TestCase):
     self.add_jobs(self.GENERATED - timedelta(hours=8), V6E, total=5, long_ones=0)
     lines = self.watchdog()
     self.assertTrue(lines[-2].startswith("Wait = time from a job being ready to a runner starting it."), lines)
+    self.assertIn("Jobs cancelled while still queued are reported separately", lines[-2])
     self.assertIn("Runs still in progress at the last update are counted next time", lines[-2])
+    self.assertIn("skipped jobs are not counted", lines[-2])
     self.assertTrue(lines[-1].startswith("WORSE = the share of 5+ min waits is 10+ points above"), lines)
     self.assertIn("20+ jobs in both periods", lines[-1])
 
@@ -1405,6 +1485,91 @@ class QueueWatchdogTest(unittest.TestCase):
     for _ in range(4):
       self.add_job(other, V6E, t, 1)
     self.assertIn("longest 40.0m (an unknown run)", self.pool_line(self.watchdog(), V6E))
+
+  def test_cancelled_while_queued_reported_separately_without_diluting_p90_and_skipped_ignored(self):
+    t = self.GENERATED - timedelta(hours=6)
+    run_id = self.add_run(t, pr=5746)
+    # 10 held jobs with waits 10..100m -> p90 = 90.0m, 100% >= 5m.
+    for wait in range(10, 110, 10):
+      self.add_job(run_id, V6E, t, wait)
+    # 3 early-aborted CWQ jobs (15m, 30m, 92m) must NOT dilute held-job p90 (still 90.0m) or held count (still 10),
+    # and must appear transparently alongside held stats.
+    for cwq_min in (15, 30, 92):
+      self._append(
+          "job",
+          self.run_created[run_id],
+          collector_rows.JobRow(
+              job_id=self._new_id(),
+              run_id=run_id,
+              attempt=1,
+              name="TPU Pathways Unit Tests (1) / tpu-pathways-unit",
+              status="completed",
+              conclusion="cancelled",
+              created_at=iso(t),
+              started_at=iso(t),
+              completed_at=iso(t + timedelta(minutes=cwq_min)),
+              labels=[V6E],
+              steps=[],
+          ),
+      )
+    # Skipped job: must NOT be counted even if timestamps differ.
+    self._append(
+        "job",
+        self.run_created[run_id],
+        collector_rows.JobRow(
+            job_id=self._new_id(),
+            run_id=run_id,
+            attempt=1,
+            name="TPU Pretrain Tests / Execute Tests (1) / tpu-unit",
+            status="completed",
+            conclusion="skipped",
+            created_at=iso(t),
+            started_at=iso(t),
+            completed_at=iso(t + timedelta(minutes=30)),
+            labels=[V6E],
+            steps=[],
+        ),
+    )
+    line = self.pool_line(self.watchdog(), V6E)
+    self.assertIn("100% of 10 jobs waited 5+ min", line)
+    self.assertIn("p90 90.0m - longest 100.0m", line)
+    self.assertIn("| +3 cancelled in queue (median 30.0m, longest 92.0m, #5746, not merged)", line)
+
+  def test_all_cancelled_pool_outage_is_still_reported(self):
+    t = self.GENERATED - timedelta(hours=6)
+    run_id = self.add_run(t, pr=5646)
+    for cwq_min in (60, 90, 120, 180, 256):
+      self._append(
+          "job",
+          self.run_created[run_id],
+          collector_rows.JobRow(
+              job_id=self._new_id(),
+              run_id=run_id,
+              attempt=1,
+              name="TPU Pretrain Tests / Execute Tests (1) / tpu-unit",
+              status="completed",
+              conclusion="cancelled",
+              created_at=iso(t),
+              started_at=iso(t),
+              completed_at=iso(t + timedelta(minutes=cwq_min)),
+              labels=[V6E],
+              steps=[],
+          ),
+      )
+    line = self.pool_line(self.watchdog(), V6E)
+    self.assertEqual(
+        line,
+        f"`{V6E}` (TPU): 0 started; 5 cancelled in queue (median 120.0m, longest 256.0m, #5646, not merged)",
+    )
+
+  def test_n4_16_runner_label_is_classified_as_cpu_not_unlisted(self):
+    t = self.GENERATED - timedelta(hours=6)
+    run_id = self.add_run(t, pr=6594)
+    for _ in range(5):
+      self.add_job(run_id, "linux-x86-n4-16", t, 1)
+    line = self.pool_line(self.watchdog(), "linux-x86-n4-16")
+    self.assertIn("`linux-x86-n4-16` (CPU): 0% of 5 jobs", line)
+    self.assertNotIn("unlisted label", line)
 
 
 if __name__ == "__main__":

@@ -117,6 +117,10 @@ RUNS_COLUMNS = (
     "jobs_counted",
     "jobs_with_tests",
     "overlapping_runs",
+    "selected_attempt",
+    "workflow_queue_seconds",
+    "hosted_queue_seconds",
+    "hosted_run_seconds",
 )
 
 # The per-job table of the runs view carries what the aggregate charts add up, and nothing
@@ -137,6 +141,8 @@ RUN_JOBS_COLUMNS = (
     "queued_seconds",
     "setup_seconds",
     "run_seconds",
+    "test_seconds",
+    "cancelled_while_queued",
 )
 
 SUITES_COLUMNS = (
@@ -218,6 +224,9 @@ QUEUE_COLUMNS = (
     "probe_run_id",
     "probe_created_at",
     "probe_wait_seconds",
+    "cancelled_jobs_counted",
+    "author",
+    "is_merged_pr",
 )
 
 WORKFLOWS_COLUMNS = (
@@ -254,6 +263,9 @@ PR_ATTEMPTS_COLUMNS = (
     "machine_seconds",
     "jobs_counted",
     "jobs_with_tests",
+    "workflow_queue_seconds",
+    "hosted_queue_seconds",
+    "hosted_run_seconds",
 )
 
 PR_JOBS_COLUMNS = (
@@ -274,6 +286,8 @@ PR_JOBS_COLUMNS = (
     "setup_seconds",
     "run_seconds",
     "carried_over",
+    "test_seconds",
+    "cancelled_while_queued",
 )
 
 PR_STEPS_COLUMNS = (
@@ -594,14 +608,45 @@ class RunAttempt:
     return self.run.attempt
 
   @property
+  def attempt_anchor_at(self) -> str | None:
+    """Timestamp when this attempt entered GitHub's workflow queue.
+
+    Attempt 1 anchors at `run.created_at`; later attempts anchor at `run.run_started_at` so a
+    multi-day gap before removing `skip-ci-tests` or re-running is never counted as workflow wait.
+    """
+    if self.attempt <= 1:
+      return self.run.created_at
+    return self.run.run_started_at
+
+  @property
   def split(self) -> derive.PhaseSplit:
     """The attempt's phase split, from `derive.phase_split` over its jobs."""
-    return derive.phase_split(self.jobs)
+    return derive.phase_split(self.jobs, run_created_at=self.attempt_anchor_at)
 
   @property
   def machine_seconds(self) -> float:
     """Runner time the attempt consumed, from `derive.machine_seconds`."""
     return derive.machine_seconds(self.jobs)
+
+
+def _attempt_selection_key(entry: RunAttempt) -> tuple[int, int, int, int]:
+  """Ranks a run's attempts so the full test attempt beats skipped runs and single-job retries."""
+  test_active = 0
+  test_held = 0
+  any_active = 0
+  for job in entry.jobs:
+    if derive.is_carried_over(job):
+      continue
+    held = derive.held_a_runner(job)
+    cwq = derive.is_cancelled_while_queued(job)
+    if not (held or cwq):
+      continue
+    any_active += 1
+    if derive.device_lane(job) in TEST_LANES:
+      test_active += 1
+      if held:
+        test_held += 1
+  return (test_active, test_held, any_active, entry.attempt)
 
 
 @dataclass
@@ -621,7 +666,7 @@ class MonthData:
     return sorted(found, key=lambda entry: entry.attempt)
 
   def first_attempt(self, run_id: int) -> RunAttempt | None:
-    """Returns the run's lowest stored attempt, the one every trend chart is drawn from."""
+    """Returns the run's lowest stored attempt."""
     found = self.attempts_of(run_id)
     return found[0] if found else None
 
@@ -629,6 +674,13 @@ class MonthData:
     """Returns the run's highest stored attempt, the one that carries the final conclusion."""
     found = self.attempts_of(run_id)
     return found[-1] if found else None
+
+  def selected_attempt(self, run_id: int) -> RunAttempt | None:
+    """Returns the attempt best representing a run's test suite, breaking ties to the latest."""
+    found = self.attempts_of(run_id)
+    if not found:
+      return None
+    return max(found, key=_attempt_selection_key)
 
   def pr_of(self, run_id: int) -> int | None:
     """Returns the merged pull request number a run belongs to, or None."""
@@ -753,12 +805,12 @@ def _ran_tests(entry: RunAttempt | None) -> bool:
 
 
 def _tested_with_result(data: MonthData, run_id: int) -> bool:
-  """True when a run's first attempt ran tests and the run ended in success or failure."""
+  """True when a run's selected attempt ran tests and the run ended in success or failure."""
   last = data.last_attempt(run_id)
   if last is None or last.run.conclusion not in RESULT_CONCLUSIONS:
     return False
-  # The charts draw a run from its first attempt, so that is the one that must have run tests.
-  return _ran_tests(data.first_attempt(run_id))
+  # The charts draw a run from its selected attempt, so that is the one that must have run tests.
+  return _ran_tests(data.selected_attempt(run_id))
 
 
 def _is_submit_push_run(run: rows.RunRow, final_head: str, merged_at: str | None) -> bool:
@@ -807,7 +859,7 @@ def _prefer_runs_that_tested(data: MonthData) -> None:
     final_head = held.run.pr_head_sha
     siblings = runs_by_pr.get(number, [])
     chosen = held.run
-    if chosen.head_sha == final_head and not _ran_tests(data.first_attempt(chosen.run_id)):
+    if chosen.head_sha == final_head and not _ran_tests(data.selected_attempt(chosen.run_id)):
       tested = [run for run in siblings if run.head_sha == final_head and _tested_with_result(data, run.run_id)]
       if tested:
         chosen = _newest_run(tested)
@@ -851,9 +903,11 @@ def _job_record(job: Mapping[str, Any], flavors: set[str]) -> dict[str, Any]:
       "created_at": job.get("created_at"),
       "started_at": job.get("started_at"),
       "completed_at": job.get("completed_at"),
-      "queued_seconds": derive.queue_seconds(job),
+      "queued_seconds": derive.wait_seconds(job),
       "setup_seconds": derive.setup_seconds(job),
       "run_seconds": derive.run_seconds(job),
+      "test_seconds": derive.test_seconds(job),
+      "cancelled_while_queued": derive.is_cancelled_while_queued(job),
   }
 
 
@@ -920,12 +974,12 @@ def build_runs_view(data: MonthData) -> dict[str, Any]:
 
   for number in sorted(data.merged_pr_runs):
     run_id = data.merged_pr_runs[number]
-    first = data.first_attempt(run_id)
+    selected = data.selected_attempt(run_id)
     last = data.last_attempt(run_id)
-    if first is None or last is None:
+    if selected is None or last is None:
       continue
     attempts = data.attempts_of(run_id)
-    split = first.split
+    split = selected.split
     run_records.append(
         {
             "pr": number,
@@ -952,16 +1006,24 @@ def build_runs_view(data: MonthData) -> dict[str, Any]:
             "tail_seconds": split.tail_seconds,
             "total_seconds": split.total_seconds,
             "wall_seconds": split.wall_seconds,
-            "machine_seconds": first.machine_seconds,
-            "rerun_machine_seconds": sum(entry.machine_seconds for entry in attempts if entry.attempt > first.attempt),
+            "machine_seconds": selected.machine_seconds,
+            "rerun_machine_seconds": sum(
+                entry.machine_seconds for entry in attempts if entry.attempt != selected.attempt
+            ),
             "jobs_counted": split.jobs_counted,
             "jobs_with_tests": split.jobs_with_tests,
             "overlapping_runs": overlaps.get(run_id),
+            "selected_attempt": selected.attempt,
+            "workflow_queue_seconds": split.workflow_queue_seconds,
+            "hosted_queue_seconds": derive.hosted_queue_seconds(selected.jobs),
+            "hosted_run_seconds": derive.hosted_run_seconds(selected.jobs),
         }
     )
 
-    flavors = set(derive.test_flavors(first.jobs))
-    for job in first.jobs:
+    flavors = set(derive.test_flavors(selected.jobs))
+    for job in selected.jobs:
+      if derive.is_carried_over(job):
+        continue
       shared = _job_record(job, flavors)
       if shared["lane"] in UNCHARTED_LANES:
         continue
@@ -969,7 +1031,7 @@ def build_runs_view(data: MonthData) -> dict[str, Any]:
           {
               "run_id": run_id,
               "pr": number,
-              "attempt": first.attempt,
+              "attempt": selected.attempt,
               "job_id": shared["job_id"],
               "name": shared["name"],
               "lane": shared["lane"],
@@ -980,6 +1042,8 @@ def build_runs_view(data: MonthData) -> dict[str, Any]:
               "queued_seconds": shared["queued_seconds"],
               "setup_seconds": shared["setup_seconds"],
               "run_seconds": shared["run_seconds"],
+              "test_seconds": shared["test_seconds"],
+              "cancelled_while_queued": shared["cancelled_while_queued"],
           }
       )
 
@@ -1170,31 +1234,53 @@ def _failed_tests(entry: RunAttempt | None, flavor: str | None, worker: int | No
 
 
 def build_queue_view(data: MonthData) -> dict[str, Any]:
-  """Builds the queue view: how long each runner pool made each run wait."""
-  measured: dict[int, dict[str, dict[str, Any]]] = {}
-  for run_id in sorted(data.kept_run_ids):
-    first = data.first_attempt(run_id)
-    if first is None:
+  """Builds the queue view: how long each runner pool made every stored run wait across all attempts."""
+  all_run_ids = sorted({key[0] for key in data.attempts})
+  merged_prs: set[int] = set()
+  pr_authors: dict[int, str] = {}
+  for entry in data.attempts.values():
+    number = entry.run.pr_number
+    if number is None:
       continue
-    pools: dict[str, list[float]] = {}
+    if entry.run.is_merged_pr:
+      merged_prs.add(number)
+    if entry.run.pr_user and number not in pr_authors:
+      pr_authors[number] = entry.run.pr_user
+
+  measured: dict[int, dict[str, dict[str, Any]]] = {}
+  for run_id in all_run_ids:
+    held_pools: dict[str, list[float]] = {}
+    cancelled_pools: dict[str, list[float]] = {}
     lanes: dict[str, str] = {}
-    for job in first.jobs:
-      label = pool_label(job)
-      if label is None:
-        continue
-      waited = derive.queue_seconds(job)
-      lanes.setdefault(label, derive.device_lane(job))
-      if waited is not None:
-        pools.setdefault(label, []).append(waited)
-    measured[run_id] = {
-        label: {
-            "lane": lanes.get(label, derive.LANE_UNKNOWN),
-            "jobs_counted": len(waits),
-            "longest_wait_seconds": max(waits) if waits else None,
-            "median_wait_seconds": _median(waits),
-        }
-        for label, waits in pools.items()
-    }
+    for entry in data.attempts_of(run_id):
+      for job in entry.jobs:
+        if derive.is_carried_over(job):
+          continue
+        label = pool_label(job)
+        if label is None:
+          continue
+        waited = derive.wait_seconds(job)
+        lanes.setdefault(label, derive.device_lane(job))
+        if waited is not None:
+          if derive.is_cancelled_while_queued(job):
+            cancelled_pools.setdefault(label, []).append(waited)
+          else:
+            held_pools.setdefault(label, []).append(waited)
+    pool_labels = set(held_pools) | set(cancelled_pools)
+    measured[run_id] = {}
+    for label in pool_labels:
+      held_waits = held_pools.get(label, [])
+      cancelled_waits = cancelled_pools.get(label, [])
+      all_waits = held_waits + cancelled_waits
+      # Keep median_wait_seconds anchored on surviving (held) jobs when present so early
+      # cancelled-while-queued aborts on another attempt do not dilute surviving-job medians.
+      measured[run_id][label] = {
+          "lane": lanes.get(label, derive.LANE_UNKNOWN),
+          "jobs_counted": len(all_waits),
+          "cancelled_jobs_counted": len(cancelled_waits),
+          "longest_wait_seconds": max(all_waits) if all_waits else None,
+          "median_wait_seconds": _median(held_waits) if held_waits else _median(cancelled_waits),
+      }
 
   probes = _probe_index(data, measured)
   records: list[dict[str, Any]] = []
@@ -1202,7 +1288,14 @@ def build_queue_view(data: MonthData) -> dict[str, Any]:
     last = data.last_attempt(run_id)
     if last is None:
       continue
-    pr_number = data.pr_of(run_id)
+    pr_number = last.run.pr_number
+    is_merged_pr = bool(last.run.is_merged_pr or (pr_number is not None and pr_number in merged_prs))
+    author = last.run.pr_user
+    if author is None and pr_number is not None:
+      author = pr_authors.get(pr_number)
+    if author is None and last.run.event == EVENT_PULL_REQUEST:
+      author = last.run.actor
+    is_rep = bool(_is_kept(last.run) and data.is_representative(run_id))
     created = parse_timestamp(last.run.created_at)
     for label in sorted(measured[run_id]):
       pool = measured[run_id][label]
@@ -1211,7 +1304,7 @@ def build_queue_view(data: MonthData) -> dict[str, Any]:
           {
               "run_id": run_id,
               "pr": pr_number,
-              "is_representative": data.is_representative(run_id),
+              "is_representative": is_rep,
               "event": last.run.event,
               "created_at": last.run.created_at,
               "pool": label,
@@ -1222,6 +1315,9 @@ def build_queue_view(data: MonthData) -> dict[str, Any]:
               "probe_run_id": probe[1] if probe else None,
               "probe_created_at": probe[2] if probe else None,
               "probe_wait_seconds": probe[3] if probe else None,
+              "cancelled_jobs_counted": pool["cancelled_jobs_counted"],
+              "author": author,
+              "is_merged_pr": is_merged_pr,
           }
       )
   return _view_file(GROUP_QUEUE, data.month, {"queue": to_columnar(records, QUEUE_COLUMNS)})
@@ -1234,7 +1330,7 @@ def _probe_index(
   index: dict[str, list[tuple[datetime, int, str, float]]] = {}
   for run_id, pools in measured.items():
     last = data.last_attempt(run_id)
-    if last is None or last.run.event != EVENT_SCHEDULE:
+    if last is None or last.run.event != EVENT_SCHEDULE or last.run.superseded:
       continue
     created = parse_timestamp(last.run.created_at)
     if created is None:
@@ -1270,9 +1366,9 @@ def build_workflows_view(data: MonthData) -> dict[str, Any]:
   """Builds the workflows view: one row per workflow per day."""
   days: dict[tuple[str, str], dict[str, Any]] = {}
   for run_id in sorted({key[0] for key in data.attempts}):
-    first = data.first_attempt(run_id)
+    selected = data.selected_attempt(run_id)
     last = data.last_attempt(run_id)
-    if first is None or last is None or last.run.superseded:
+    if selected is None or last is None or last.run.superseded:
       continue
     created = parse_timestamp(last.run.created_at)
     if created is None:
@@ -1284,7 +1380,7 @@ def build_workflows_view(data: MonthData) -> dict[str, Any]:
         {"workflow_name": last.run.workflow_name, "walls": [], "lanes": {}, "runs": 0},
     )
     bucket["runs"] += 1
-    wall = derive.run_wall_seconds(first.jobs)
+    wall = derive.run_wall_seconds(selected.jobs)
     if wall is not None:
       bucket["walls"].append(wall)
     for entry in data.attempts_of(run_id):
@@ -1361,6 +1457,9 @@ def build_pr_view(pr_number: int, data: MonthData) -> dict[str, Any]:
             "machine_seconds": entry.machine_seconds,
             "jobs_counted": split.jobs_counted,
             "jobs_with_tests": split.jobs_with_tests,
+            "workflow_queue_seconds": split.workflow_queue_seconds,
+            "hosted_queue_seconds": derive.hosted_queue_seconds(entry.jobs),
+            "hosted_run_seconds": derive.hosted_run_seconds(entry.jobs),
         }
     )
 

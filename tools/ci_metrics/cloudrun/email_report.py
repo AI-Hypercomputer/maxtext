@@ -276,14 +276,17 @@ def _shard_imbalance_lines(
   """Finds worker shards that run much longer than their sibling workers."""
   by_run_flavor: dict[tuple[Any, Any, str], list[tuple[Any, float]]] = defaultdict(list)
   for job_row in j_rows:
+    duration = job_row.get("test_seconds")
+    if duration is None:
+      duration = job_row.get("run_seconds")
     if (
         job_row.get("pr") in recent_prs
         and job_row.get("worker") is not None
-        and job_row.get("run_seconds") is not None
+        and duration is not None
         and job_row.get("conclusion") == "success"
     ):
       by_run_flavor[(job_row["run_id"], job_row["pr"], str(job_row["flavor"]))].append(
-          (job_row["worker"], float(job_row["run_seconds"]))
+          (job_row["worker"], float(duration))
       )
 
   flavor_gaps: dict[tuple[str, Any], list[tuple[float, float, float, int]]] = defaultdict(list)
@@ -329,8 +332,9 @@ QUEUE_BASELINE_TEXT = f"{QUEUE_BASELINE.days} days before"
 QUEUE_LONG_TEXT = f"{QUEUE_LONG_WAIT_SECONDS / 60:.0f}+ min"
 QUEUE_HOW_TO_READ = (
     "Wait = time from a job being ready to a runner starting it. Counts every run of the CI workflows: open and "
-    "merged PRs, scheduled, manual, cancelled and re-run. Runs still in progress at the last update are counted "
-    "next time; jobs cancelled before getting a runner are not counted."
+    "merged PRs, scheduled, manual, cancelled and re-run. Jobs cancelled while still queued are reported separately "
+    "(right-censored wait until cancellation) so early aborts do not dilute surviving-job p90. Runs still in "
+    "progress at the last update are counted next time; skipped jobs are not counted."
 )
 QUEUE_HOW_TO_FLAG = (
     f"WORSE = the share of {QUEUE_LONG_TEXT} waits is {QUEUE_WORSE_POINTS}+ points above the {QUEUE_BASELINE_TEXT}, "
@@ -346,7 +350,7 @@ _RUN_KINDS = {
 
 @dataclass(frozen=True)
 class _JobWait:
-  """One job that held a runner on a test pool: when it became ready and how long it waited."""
+  """One job that waited on a test pool: when it became ready and how long it waited."""
 
   pool: str
   lane: str
@@ -354,6 +358,7 @@ class _JobWait:
   seconds: float
   job_id: int
   run_id: int
+  cancelled: bool = False
 
 
 def _nearest_rank(values: Sequence[float], fraction: float) -> float:
@@ -424,9 +429,19 @@ def _read_job_waits(store_dir: Path, months: Sequence[str], since: datetime) -> 
     lane = ci_derive.RUNNER_LABEL_LANES.get(pool, QUEUE_UNLISTED_LANE)
     if lane not in QUEUE_TEST_LANES and lane != QUEUE_UNLISTED_LANE:
       continue
-    seconds = ci_derive.queue_seconds(job)
+    seconds = ci_derive.wait_seconds(job)
     if seconds is not None:
-      waits.append(_JobWait(pool, lane, ready, seconds, int(job.get("job_id") or 0), int(job.get("run_id") or 0)))
+      waits.append(
+          _JobWait(
+              pool,
+              lane,
+              ready,
+              seconds,
+              int(job.get("job_id") or 0),
+              int(job.get("run_id") or 0),
+              cancelled=ci_derive.is_cancelled_while_queued(job),
+          )
+      )
   return waits, _run_labels(list(newest.values()))
 
 
@@ -440,22 +455,43 @@ def _queue_window_end(store_dir: Path, generated: datetime) -> datetime:
 def _pool_line(
     pool: str, items: Sequence[_JobWait], before: Sequence[float], labels: Mapping[int, str]
 ) -> tuple[bool, float, str]:
-  """Builds one pool's watchdog line; returns `(worse, share, line)`."""
-  seconds = [item.seconds for item in items]
+  """Builds one pool's watchdog line; returns `(worse, share, line)`.
+
+  Surviving-job stats (`5+ min` share, `p90`, `WORSE:`) are computed strictly from jobs that
+  acquired a runner; right-censored cancelled-while-queued waits are reported alongside them so
+  early aborts never silently dilute surviving-job percentiles.
+  """
+  held = [item for item in items if not item.cancelled]
+  cancelled = [item for item in items if item.cancelled]
+  cwq_clause = ""
+  if cancelled:
+    cwq_seconds = [item.seconds for item in cancelled]
+    cwq_longest = max(cancelled, key=lambda item: (item.seconds, -item.job_id))
+    cwq_clause = (
+        f"{len(cancelled):,} cancelled in queue "
+        f"(median {statistics.median(cwq_seconds) / 60:.1f}m, longest {cwq_longest.seconds / 60:.1f}m, "
+        f"{labels.get(cwq_longest.run_id, 'an unknown run')})"
+    )
+  if not held:
+    cwq_share = _share_long([item.seconds for item in cancelled])
+    return False, cwq_share, f"`{pool}` ({items[0].lane}): 0 started; {cwq_clause}"
+
+  seconds = [item.seconds for item in held]
   share = _share_long(seconds)
   percent = round(share * 100)
   base_percent = round(_share_long(before) * 100) if len(before) >= QUEUE_MIN_JOBS_SHOWN else None
   worse = (
       base_percent is not None
-      and min(len(items), len(before)) >= QUEUE_MIN_JOBS_FOR_TREND
+      and min(len(held), len(before)) >= QUEUE_MIN_JOBS_FOR_TREND
       and percent - base_percent >= QUEUE_WORSE_POINTS
   )
-  longest = max(items, key=lambda item: (item.seconds, -item.job_id))
+  longest = max(held, key=lambda item: (item.seconds, -item.job_id))
   base_text = "too few jobs" if base_percent is None else f"{base_percent}%"
+  cwq_suffix = f" | +{cwq_clause}" if cwq_clause else ""
   line = (
-      f"{'WORSE: ' if worse else ''}`{pool}` ({items[0].lane}): {percent}% of {len(items):,} jobs waited "
-      f"{QUEUE_LONG_TEXT} ({QUEUE_BASELINE_TEXT}: {base_text}) - p90 {_nearest_rank(seconds, 0.9) / 60:.1f}m - "
-      f"longest {longest.seconds / 60:.1f}m ({labels.get(longest.run_id, 'an unknown run')})"
+      f"{'WORSE: ' if worse else ''}`{pool}` ({items[0].lane}): {percent}% of {len(held):,} jobs "
+      f"waited {QUEUE_LONG_TEXT} ({QUEUE_BASELINE_TEXT}: {base_text}) - p90 {_nearest_rank(seconds, 0.9) / 60:.1f}m - "
+      f"longest {longest.seconds / 60:.1f}m ({labels.get(longest.run_id, 'an unknown run')}){cwq_suffix}"
   )
   return worse, share, line
 
@@ -482,7 +518,7 @@ def _queue_watchdog(store_dir: Path, generated: datetime) -> tuple[str, list[str
   for wait in waits:
     if start <= wait.ready <= end:
       current[wait.pool].append(wait)
-    elif wait.ready < start:
+    elif wait.ready < start and not wait.cancelled:
       before[wait.pool].append(wait.seconds)
 
   ranked = []

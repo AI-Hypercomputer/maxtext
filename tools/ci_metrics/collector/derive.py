@@ -31,6 +31,8 @@ RUN_TESTS_STEP = "Run Tests"
 
 # A step with this conclusion never executed, whatever timestamps it carries.
 SKIPPED_CONCLUSION = "skipped"
+# A job cancelled before a runner picked it up still waited in queue until `completed_at`.
+CANCELLED_CONCLUSION = "cancelled"
 
 # Job conclusions that make a rescue pair.
 FAILURE_CONCLUSION = "failure"
@@ -58,16 +60,20 @@ RUNNER_LABEL_LANES = {
     "linux-x86-a2-48-a100-4gpu": LANE_GPU,
     "linux-x86-n2-32": LANE_CPU,
     "linux-x86-n2-16-buildkit": LANE_BUILD,
+    "linux-x86-n4-16": LANE_CPU,
     "linux-x86-n4-32": LANE_CPU,
     "linux-x86-n4-16-buildkit": LANE_BUILD,
     "ubuntu-latest": LANE_HOSTED,
 }
 
-# "TPU Pretrain Tests (tpu-unit) / Execute Tests (2) / tpu-unit". The worker number is the
-# one in "Execute Tests (N)", never the one in the caller's name: the Pathways jobs put a
-# number in the caller's parentheses and the "Setup Parameters" jobs would otherwise be
-# counted as workers of their flavor.
+# "TPU Pretrain Tests (tpu-unit) / Execute Tests (2) / tpu-unit". For standard matrix test
+# jobs, the worker number is the one in "Execute Tests (N)" so "Setup Parameters" jobs are
+# never counted as workers of their flavor.
 EXECUTE_TESTS_NAME = re.compile(r"^(?P<caller>.+?) / Execute Tests \((?P<worker>\d+)\) / (?P<flavor>[^/]+)$")
+# "TPU Pathways Unit Tests (1) / tpu-pathways-unit" or
+# "TPU Pathways Integration Tests (2) / tpu-pathways-integration". Pathways workflows put
+# the worker index in the caller's parentheses and have no intermediate "Execute Tests" segment.
+PATHWAYS_TESTS_NAME = re.compile(r"^TPU Pathways .+ Tests \((?P<worker>\d+)\) / (?P<flavor>[^/]+)$")
 
 # How many of a flavor's slowest tests the collector keeps for every run.
 DEFAULT_SLOWEST_PER_FLAVOR = 25
@@ -91,6 +97,7 @@ class PhaseSplit:
   jobs_counted: int
   jobs_with_tests: int
   jobs_ignored: int
+  workflow_queue_seconds: float | None = None
 
   @property
   def parts_sum_to_total(self) -> bool:
@@ -201,11 +208,34 @@ def held_a_runner(job: Job) -> bool:
   return True
 
 
+def is_cancelled_while_queued(job: Job) -> bool:
+  """True when a job waited for a runner and was cancelled before one started it."""
+  if job.get("conclusion") != CANCELLED_CONCLUSION:
+    return False
+  if _steps(job):
+    return False
+  created = parse_timestamp(job.get("created_at"))
+  started = parse_timestamp(job.get("started_at"))
+  completed = parse_timestamp(job.get("completed_at"))
+  if created is None or started is None or completed is None:
+    return False
+  return started == created and completed > created
+
+
 def queue_seconds(job: Job) -> float | None:
   """How long a job waited for a runner: `started_at - created_at`."""
   if not held_a_runner(job):
     return None
   return _seconds_between(job.get("created_at"), job.get("started_at"))
+
+
+def wait_seconds(job: Job) -> float | None:
+  """How long a job waited for a runner, including jobs cancelled while still queued."""
+  if held_a_runner(job):
+    return _seconds_between(job.get("created_at"), job.get("started_at"))
+  if is_cancelled_while_queued(job):
+    return _seconds_between(job.get("created_at"), job.get("completed_at"))
+  return None
 
 
 def run_seconds(job: Job) -> float | None:
@@ -265,14 +295,29 @@ def setup_seconds(job: Job) -> float | None:
   return (window[0] - started).total_seconds()
 
 
+def test_seconds(job: Job) -> float | None:
+  """Runner execution time excluding pre-test setup: `max(0.0, run_seconds - (setup_seconds or 0.0))`."""
+  total = run_seconds(job)
+  if total is None:
+    return None
+  setup = setup_seconds(job)
+  return max(0.0, total - (setup or 0.0))
+
+
 def parse_execute_tests_name(name: Any) -> tuple[str, int] | None:
   """Reads the flavor and worker number out of a test worker's job name."""
   if not isinstance(name, str):
     return None
-  match = EXECUTE_TESTS_NAME.match(name.strip())
+  stripped = name.strip()
+  match = EXECUTE_TESTS_NAME.match(stripped)
+  if match is None:
+    match = PATHWAYS_TESTS_NAME.match(stripped)
   if match is None:
     return None
-  return match.group("flavor"), int(match.group("worker"))
+  flavor = match.group("flavor").strip()
+  if not flavor or flavor == "Setup Parameters":
+    return None
+  return flavor, int(match.group("worker"))
 
 
 def flavor_of(job: Job) -> str | None:
@@ -366,7 +411,78 @@ def machine_seconds(jobs: Iterable[Job]) -> float:
   return total
 
 
-def phase_split(jobs: Iterable[Job]) -> PhaseSplit:
+def _merged_interval_seconds(intervals: Sequence[tuple[datetime, datetime]]) -> float:
+  """Returns the total union duration in seconds of closed `[start, end]` intervals."""
+  valid = sorted((start, end) for start, end in intervals if end >= start)
+  if not valid:
+    return 0.0
+  total = 0.0
+  cur_start, cur_end = valid[0]
+  for start, end in valid[1:]:
+    if start <= cur_end:
+      cur_end = max(cur_end, end)
+    else:
+      total += (cur_end - cur_start).total_seconds()
+      cur_start, cur_end = start, end
+  total += (cur_end - cur_start).total_seconds()
+  return total
+
+
+def hosted_queue_seconds(jobs: Iterable[Job]) -> float | None:
+  """Merged-interval union of queue windows across executed (or cancelled-in-queue) Hosted jobs."""
+  intervals: list[tuple[datetime, datetime]] = []
+  for job in jobs:
+    if device_lane(job) != LANE_HOSTED:
+      continue
+    created = parse_timestamp(job.get("created_at"))
+    if created is None:
+      continue
+    if held_a_runner(job):
+      started = parse_timestamp(job.get("started_at"))
+      if started is not None and started >= created:
+        intervals.append((created, started))
+    elif is_cancelled_while_queued(job):
+      completed = parse_timestamp(job.get("completed_at"))
+      if completed is not None and completed > created:
+        intervals.append((created, completed))
+  if not intervals:
+    return None
+  return _merged_interval_seconds(intervals)
+
+
+def hosted_run_seconds(jobs: Iterable[Job]) -> float | None:
+  """Merged-interval union of `[started_at, job_end]` across executed Hosted jobs."""
+  intervals: list[tuple[datetime, datetime]] = []
+  for job in jobs:
+    if device_lane(job) != LANE_HOSTED or not held_a_runner(job):
+      continue
+    started = parse_timestamp(job.get("started_at"))
+    end = _job_end(job)
+    if started is not None and end is not None and end >= started:
+      intervals.append((started, end))
+  if not intervals:
+    return None
+  return _merged_interval_seconds(intervals)
+
+
+def workflow_queue_seconds(jobs: Iterable[Job], run_anchor_at: Any) -> float | None:
+  """Pre-job workflow queuing: `max(0.0, first_job_created_at - run_anchor_at)` for this attempt."""
+  anchor = parse_timestamp(run_anchor_at)
+  if anchor is None:
+    return None
+  created_moments = [
+      moment
+      for job in jobs
+      if not is_carried_over(job)
+      for moment in (parse_timestamp(job.get("created_at")),)
+      if moment is not None
+  ]
+  if not created_moments:
+    return None
+  return max(0.0, (min(created_moments) - anchor).total_seconds())
+
+
+def phase_split(jobs: Iterable[Job], *, run_created_at: Any = None) -> PhaseSplit:
   """Splits a run's clock time into queued, setup, tests and tail."""
   attempt_jobs = list(jobs)
   this_attempt = [job for job in attempt_jobs if not is_carried_over(job)]
@@ -396,6 +512,10 @@ def phase_split(jobs: Iterable[Job]) -> PhaseSplit:
   tests_started = min(test_starts) if test_starts else None
   tests_completed = max(test_ends) if test_ends else None
   last_completed = max(completed_moments) if completed_moments else None
+  anchor = parse_timestamp(run_created_at)
+  wf_queue = (
+      max(0.0, (first_created - anchor).total_seconds()) if anchor is not None and first_created is not None else None
+  )
 
   return PhaseSplit(
       queued_seconds=_gap(first_created, first_started),
@@ -412,6 +532,7 @@ def phase_split(jobs: Iterable[Job]) -> PhaseSplit:
       jobs_counted=len(completed_moments),
       jobs_with_tests=len(test_starts),
       jobs_ignored=ignored,
+      workflow_queue_seconds=wf_queue,
   )
 
 
