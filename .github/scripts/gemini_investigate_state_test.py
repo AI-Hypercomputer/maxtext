@@ -443,22 +443,22 @@ class ClassifyAndBeforeRetryTest(unittest.TestCase):
     cases = [
         (
             'Attempt 1 failed with status 429\n[ERROR] {"error": {"type": "FatalTurnLimitedError", "code": 53}}\n',
-            "failure_type=turn_limit\nretryable=false\n",
+            "failure_type=turn_limit\nretryable=false\nbackoff_seconds=0\n",
         ),
         (
             '{"error": {"message": "This model is currently experiencing high demand.", "code": 503}}\n',
-            "failure_type=unavailable\nretryable=true\n",
+            "failure_type=unavailable\nretryable=true\nbackoff_seconds=60\n",
         ),
         (
             '{"error": {"status": "RESOURCE_EXHAUSTED", "code": 429}}\n',
-            "failure_type=rate_limited\nretryable=true\n",
+            "failure_type=rate_limited\nretryable=true\nbackoff_seconds=60\n",
         ),
         (
             'Attempt 1 failed with status 429\n{"error": {"message": "Invalid argument", "code": 400}}\n',
-            "failure_type=other\nretryable=false\n",
+            "failure_type=other\nretryable=false\nbackoff_seconds=0\n",
         ),
-        (None, "failure_type=other\nretryable=false\n"),
-        ("HTTP 503 Service Unavailable\n", "failure_type=unavailable\nretryable=true\n"),
+        (None, "failure_type=other\nretryable=false\nbackoff_seconds=0\n"),
+        ("HTTP 503 Service Unavailable\n", "failure_type=unavailable\nretryable=true\nbackoff_seconds=60\n"),
     ]
     for stderr_text, expected in cases:
       with tempfile.TemporaryDirectory() as tmp:
@@ -470,7 +470,10 @@ class ClassifyAndBeforeRetryTest(unittest.TestCase):
         cwd = os.getcwd()
         os.chdir(tmp)
         try:
-          with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": gh_out}):
+          with (
+              mock.patch.dict(os.environ, {"GITHUB_OUTPUT": gh_out}),
+              mock.patch.object(review_state, "compute_backoff_seconds", return_value=60),
+          ):
             investigate_state.main(["classify"])
         finally:
           os.chdir(cwd)

@@ -76,7 +76,8 @@ jobs:
       - name: 'Run Gemini Failure Investigator'
         id: 'investigate'
         # A failure is classified below and retried once if transient (HTTP 429
-        # or 503); the last step fails the job if no attempt succeeded or posted.
+        # or 503, or a Gemini API transport error); the last step fails the job
+        # if no attempt succeeded or posted.
         continue-on-error: true
         uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
         timeout-minutes: 25
@@ -156,7 +157,7 @@ jobs:
           prompt: '/gemini-investigate'
 
       - name: 'Classify investigation failure'
-        # Only HTTP 429 (rate limited) and 503 (unavailable) are retried, once.
+        # Only HTTP 429 (rate limited), 503 (unavailable), and Gemini API transport errors are retried, once.
         id: 'classify'
         if: |-
           ${{ steps.investigate.outcome == 'failure' }}
@@ -187,9 +188,9 @@ jobs:
         with: *gemini_with
 
       - name: 'Fail if investigation failed'
-        # The model steps continue on error so that transient 429/503 failures can
-        # be classified and retried once; fail the job here if no attempt succeeded
-        # or posted a report.
+        # The model steps continue on error so that transient failures (429/503 or
+        # transport errors) can be classified and retried once; fail the job here
+        # if no attempt succeeded or posted a report.
         if: |-
           ${{ steps.investigate.outcome == 'failure' && steps.investigate_retry.outcome != 'success' && steps.before_retry.outputs.already_posted != 'true' }}
         env:
