@@ -148,13 +148,13 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(hidden_chunk, deterministic, model_mode)
     return _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
 
-  def _nontrivial_axes(axis_spec):
+  def _mesh_axes(axis_spec):
     if axis_spec is None:
       return ()
     axes = (axis_spec,) if isinstance(axis_spec, str) else axis_spec
-    return tuple(ax for ax in axes if ax is not None and model.mesh.shape[ax] > 1)
+    return tuple(ax for ax in axes if ax is not None)
 
-  seq_axes = _nontrivial_axes(label_spec.spec[1])
+  seq_axes = _mesh_axes(label_spec.spec[1])
   seq_shard_factor = 1
   for ax in seq_axes:
     seq_shard_factor *= model.mesh.shape[ax]
@@ -168,9 +168,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # inversion under simultaneous EP > 1 and CP > 1), factor num_vocab_tiling out
   # of seq_len instead so every reshape/transpose is 100% device-local.
   seq_tile_div = config.num_vocab_tiling * seq_shard_factor
-  axes_order_compatible = (
-      _nontrivial_axes(label_spec.spec[0]) + seq_axes == _nontrivial_axes(reshaped_data_spec.spec[1])
-  )
+  axes_order_compatible = _mesh_axes(label_spec.spec[0]) + seq_axes == _mesh_axes(reshaped_data_spec.spec[1])
   tile_along_seq = (hidden_states.shape[1] % seq_tile_div == 0) and axes_order_compatible
 
   seq_split_hidden_spec = create_sharding(

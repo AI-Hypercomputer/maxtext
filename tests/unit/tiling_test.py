@@ -19,6 +19,7 @@ Tests for verifying losses and gradients match using/without using tiling method
 """
 
 import unittest
+from absl.testing import parameterized
 import pytest
 
 from flax import nnx
@@ -105,7 +106,7 @@ class LossAndGradientCorrectnessTest(unittest.TestCase):
     ), f"NNX vocab tiling loss {xent_sum_tiled} does not match non-tiled reference {xent_sum_ref}."
 
 
-class VocabTilingNNXTest(unittest.TestCase):
+class VocabTilingNNXTest(parameterized.TestCase):
   """Loss + gradient parity for the NNX vocab-tiling `custom_vjp` path.
 
   Compares two computations against the same NNX model:
@@ -631,54 +632,51 @@ class VocabTilingNNXTest(unittest.TestCase):
         for suffix in forbidden_suffixes:
           assert suffix not in line, f"Unexpected hidden_states collective ({suffix}): {line}"
 
+  @parameterized.named_parameters(
+      ("cp4_auto", "auto", 4, 1),
+      ("cp4_explicit", "explicit", 4, 1),
+      ("ep2_cp2_auto", "auto", 2, 2),
+      ("ep2_cp2_explicit", "explicit", 2, 2),
+  )
   @pytest.mark.cpu_only
-  def test_nnx_vocab_tiling_context_parallelism_and_explicit_sharding(self):
+  def test_nnx_vocab_tiling_context_parallelism_and_explicit_sharding(self, shard_mode, cp, ep):
     """Sequence-axis tiling preserves loss/grad parity under CP=4 and EP=2+CP=2 in auto & explicit modes."""
     if jax.device_count() < 4:
       self.skipTest("Requires >= 4 devices for CP/EP sharding tests.")
-    cases = [
-        ("cp4_auto", "auto", 4, 1, jax.device_count() // 4),
-        ("cp4_explicit", "explicit", 4, 1, jax.device_count() // 4),
-        ("ep2_cp2_auto", "auto", 2, 2, jax.device_count() // 4),
-        ("ep2_cp2_explicit", "explicit", 2, 2, jax.device_count() // 4),
-    ]
-    for case_name, shard_mode, cp, ep, fsdp in cases:
-      cfg = pyconfig.initialize(
-          self.base_config,
-          run_name=f"vt_nnx_{case_name}",
-          enable_checkpointing=False,
-          enable_dropout=False,
-          max_target_length=self.seq_len,
-          per_device_batch_size=1,
-          logits_via_embedding=False,
-          base_num_decoder_layers=0,
-          dtype="float32",
-          matmul_precision="high",
-          num_vocab_tiling=4,
-          z_loss_multiplier=1e-4,
-          ici_context_parallelism=cp,
-          ici_expert_parallelism=ep,
-          ici_fsdp_parallelism=fsdp,
-          shard_mode=shard_mode,
-      )
-      mesh = maxtext_utils.get_mesh_from_config(cfg)
-      rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
-      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
-        hidden_states, labels, segmentation = self._make_inputs(cfg)
-        if shard_mode == "explicit":
-          h_sharding = create_sharding(
-              mesh, ("activation_embed_and_logits_batch", "activation_length", "activation_embed")
-          )
-          d_sharding = create_sharding(mesh, ("activation_embed_and_logits_batch", "activation_length"))
-          hidden_states = jax.device_put(hidden_states, h_sharding)
-          labels = jax.device_put(labels, d_sharding)
-          segmentation = jax.device_put(segmentation, d_sharding)
-        graphdef, params, rest = self._split_and_axes(cfg, model)
-        ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
-        tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
-        ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
-        tile_loss, (tile_p_grad, tile_h_grad) = self._vg(tile_loss_fn, argnums=(0, 1))(params, hidden_states)
-      assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol), f"{case_name} loss mismatch"
-      assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol), f"{case_name} h_grad mismatch"
-      self._assert_pytrees_close(ref_p_grad, tile_p_grad, f"{case_name} param gradients differ.")
+    cfg = pyconfig.initialize(
+        self.base_config,
+        run_name=f"vt_nnx_cp{cp}_ep{ep}_{shard_mode}",
+        enable_checkpointing=False,
+        enable_dropout=False,
+        max_target_length=self.seq_len,
+        per_device_batch_size=1,
+        logits_via_embedding=False,
+        base_num_decoder_layers=0,
+        dtype="float32",
+        matmul_precision="high",
+        num_vocab_tiling=4,
+        z_loss_multiplier=1e-4,
+        ici_context_parallelism=cp,
+        ici_expert_parallelism=ep,
+        ici_fsdp_parallelism=jax.device_count() // 4,
+        shard_mode=shard_mode,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+      hidden_states, labels, segmentation = self._make_inputs(cfg)
+      if shard_mode == "explicit":
+        h_sharding = create_sharding(mesh, ("activation_embed_and_logits_batch", "activation_length", "activation_embed"))
+        d_sharding = create_sharding(mesh, ("activation_embed_and_logits_batch", "activation_length"))
+        hidden_states = jax.device_put(hidden_states, h_sharding)
+        labels = jax.device_put(labels, d_sharding)
+        segmentation = jax.device_put(segmentation, d_sharding)
+      graphdef, params, rest = self._split_and_axes(cfg, model)
+      ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
+      tile_loss, (tile_p_grad, tile_h_grad) = self._vg(tile_loss_fn, argnums=(0, 1))(params, hidden_states)
+    assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
+    assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
+    self._assert_pytrees_close(ref_p_grad, tile_p_grad, "CP/EP param gradients differ.")
