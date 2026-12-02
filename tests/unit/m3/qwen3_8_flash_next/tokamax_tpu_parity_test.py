@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TPU parity tests for m3 Tokamax kernels (Splash Attention and MoE GMM v2)."""
+"""TPU parity tests for m3 Tokamax kernels (Splash Attention, MoE GMM v2, Linear CE)."""
 
 from absl.testing import absltest
 from flax import nnx
@@ -170,6 +170,50 @@ class TokamaxTpuParityTest(absltest.TestCase):
       )(qsa_d, x_qsa)
       _, rel_qsa = _rel_err(dx_f, dx_d)
       self.assertLess(rel_qsa, 0.05)
+
+  def test_fused_linear_cross_entropy_mosaic_tpu_fsdp_expert_sharded(self):
+    """Verifies fused linear cross-entropy fwd + bwd parity on TPU gen >= 5."""
+    if not m3_kernels._tpu_generation_at_least(5, self.mesh):  # pylint: disable=protected-access
+      self.skipTest("Tokamax mosaic_tpu linear CE requires TPU gen >= 5.")
+    if not m3_kernels.tokamax_linear_ce_available():
+      self.skipTest("tokamax.linear_softmax_cross_entropy_loss is not available.")
+    rng = np.random.default_rng(45)
+    b_ce = len(self.devs)
+    s_ce, h_ce, v_ce = 1024, 512, 4096  # local_tokens = 1024 >= 1024 -> mosaic_tpu
+    h_in = jnp.array(rng.standard_normal((b_ce, s_ce, h_ce)) * 0.1, dtype=jnp.bfloat16)
+    w_in = jnp.array(rng.standard_normal((h_ce, v_ce)) * 0.05, dtype=jnp.bfloat16)
+    t_in = jnp.array(rng.integers(0, v_ce, size=(b_ce, s_ce)), dtype=jnp.int32)
+    m_in = jnp.ones((b_ce, s_ce), dtype=bool).at[:, -128:].set(False)
+    t_oob = jnp.where(m_in, t_in, -1)
+
+    with jax.set_mesh(self.mesh):
+
+      @jax.jit
+      def _ce_tk(hi, wi):
+        return jax.value_and_grad(
+            lambda x, w: m3_kernels.linear_cross_entropy(
+                x, t_oob, w, mask=m_in, sharding=self.sharding, mesh=self.mesh, reduction="sum", backend="tokamax"
+            ),
+            argnums=(0, 1),
+        )(hi, wi)
+
+      @jax.jit
+      def _ce_ref(hi, wi):
+        return jax.value_and_grad(
+            lambda x, w: m3_kernels.linear_cross_entropy(
+                x, t_oob, w, mask=m_in, sharding=self.sharding, mesh=self.mesh, reduction="sum", backend="jax"
+            ),
+            argnums=(0, 1),
+        )(hi, wi)
+
+      l_tk, (dh_tk, dw_tk) = _ce_tk(h_in, w_in)
+      l_ref, (dh_ref, dw_ref) = _ce_ref(h_in, w_in)
+      _, rel_l = _rel_err(l_tk, l_ref)
+      _, rel_dh = _rel_err(dh_tk, dh_ref)
+      _, rel_dw = _rel_err(dw_tk, dw_ref)
+      self.assertLess(rel_l, 1e-3)
+      self.assertLess(rel_dh, 0.05)
+      self.assertLess(rel_dw, 0.05)
 
 
 if __name__ == "__main__":

@@ -1103,6 +1103,8 @@ num_vocab_tiling: 1
 # reuses it instead of re-gathering per chunk. Faster when steps are short enough to expose
 # the gathers; holds the gathered head in memory for the backward.
 vocab_tiling_ag_once: false
+# Use Tokamax Pallas fused linear softmax cross-entropy loss in m3 models on TPU when eligible.
+use_tokamax_linear_ce: false
 
 # Tokenizer
 vocab_size: 32_000 # powers of 2 for sharding

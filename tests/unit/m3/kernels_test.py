@@ -1007,6 +1007,120 @@ def test_tpu_generation_parsing_and_grouped_matmul_v4_f32_guards():
   assert vendored_calls == 1
 
 
+def test_linear_cross_entropy_fsdp_shard_map_grad_parity_and_guards():
+  """`linear_cross_entropy` matches dense CE in fwd + (dx, dw), supports explicit sharding, and guards TPU gen >= 5."""
+  if jax.device_count() < 4:
+    pytest.skip("Requires >= 4 devices for 2x2 FSDP+expert mesh test.")
+  mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=jax.devices()[:4])
+  sharding = DefaultSharding()
+
+  b, s, h_dim, v_dim = 4, 8, 128, 256
+  h = jax.random.normal(jax.random.key(10), (b, s, h_dim), dtype=jnp.float32) * 0.2
+  w = jax.random.normal(jax.random.key(11), (h_dim, v_dim), dtype=jnp.float32) * 0.2
+  targets = jax.random.randint(jax.random.key(12), (b, s), 0, v_dim, dtype=jnp.int32)
+  mask = jnp.ones((b, s), dtype=jnp.float32).at[:, -2:].set(0.0)
+  targets_oob = jnp.where(mask != 0, targets, -1)
+
+  if kernels.tokamax_linear_ce_available():
+    for reduction in ("mean", "sum"):
+      ref_val, (ref_dh, ref_dw) = jax.value_and_grad(
+          lambda x_in, w_in, red=reduction: kernels.linear_cross_entropy(
+              x_in, targets_oob, w_in, mask=mask, reduction=red, backend="jax"
+          ),
+          argnums=(0, 1),
+      )(h, w)
+
+      with jax.set_mesh(mesh):
+        got_val, (got_dh, got_dw) = jax.value_and_grad(
+            lambda x_in, w_in, red=reduction: kernels.linear_cross_entropy(
+                x_in,
+                targets_oob,
+                w_in,
+                mask=mask,
+                sharding=sharding,
+                mesh=mesh,
+                reduction=red,
+                backend="tokamax",
+                _implementation="xla",
+            ),
+            argnums=(0, 1),
+        )(h, w)
+
+      np.testing.assert_allclose(np.asarray(got_val), np.asarray(ref_val), rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(got_dh), np.asarray(ref_dh), rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(got_dw), np.asarray(ref_dw), rtol=1e-4, atol=1e-4)
+
+    # Explicit sharding regression: un-resharded replicated `mask` must not raise ShardingTypeError against `per_tok`.
+    explicit_mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:4]).reshape(2, 2),
+        ("fsdp", "expert"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+    )
+    h_exp = jax.device_put(h, jax.sharding.NamedSharding(explicit_mesh, jax.sharding.PartitionSpec(("fsdp", "expert"))))
+    t_exp = jax.device_put(
+        targets_oob, jax.sharding.NamedSharding(explicit_mesh, jax.sharding.PartitionSpec(("fsdp", "expert")))
+    )
+    m_rep = jax.device_put(mask, jax.sharding.NamedSharding(explicit_mesh, jax.sharding.PartitionSpec(None, None)))
+    w_exp = jax.device_put(w, jax.sharding.NamedSharding(explicit_mesh, jax.sharding.PartitionSpec(("fsdp", "expert"))))
+    with jax.set_mesh(explicit_mesh):
+      exp_loss = jax.jit(
+          lambda hi, ti, mi, wi: kernels.linear_cross_entropy(
+              hi, ti, wi, mask=mi, sharding=sharding, mesh=explicit_mesh, backend="tokamax", _implementation="xla"
+          )
+      )(h_exp, t_exp, m_rep, w_exp)
+    ref_mean = kernels.linear_cross_entropy(h, targets_oob, w, mask=mask, reduction="mean", backend="jax")
+    np.testing.assert_allclose(np.asarray(exp_loss), np.asarray(ref_mean), rtol=1e-4, atol=1e-4)
+
+  # Guard tests: CPU mesh and TPU v4 (gen < 5) rejected; opt-in default is False.
+  assert not kernels.can_use_tokamax_linear_ce(
+      (2560, 248320), dtype=jnp.bfloat16, weight_dtype=jnp.bfloat16, sharding=sharding, mesh=mesh
+  )
+  with (
+      mock.patch.object(kernels, "_tokamax_tpu_op_supported", return_value=True),
+      mock.patch.object(kernels, "tokamax_linear_ce_available", return_value=True),
+  ):
+    with mock.patch.object(kernels, "_tpu_generation_at_least", return_value=False):
+      assert not kernels.can_use_tokamax_linear_ce(
+          (2560, 248320), dtype=jnp.bfloat16, weight_dtype=jnp.bfloat16, sharding=sharding, mesh=mesh
+      )
+    assert kernels.can_use_tokamax_linear_ce(
+        (2560, 248320), dtype=jnp.bfloat16, weight_dtype=jnp.bfloat16, sharding=sharding, mesh=mesh
+    )
+    assert not kernels.can_use_tokamax_linear_ce(
+        (2560, 248320),
+        dtype=jnp.bfloat16,
+        weight_dtype=jnp.bfloat16,
+        sharding=sharding,
+        mesh=mesh,
+        z_loss_multiplier=1e-4,
+    )
+    assert not kernels.can_use_tokamax_linear_ce(
+        (64, 256), dtype=jnp.bfloat16, weight_dtype=jnp.bfloat16, sharding=sharding, mesh=mesh
+    )
+
+    dummy_model = types.SimpleNamespace(
+        lm_head=types.SimpleNamespace(kernel=jnp.zeros((128, 256), dtype=jnp.bfloat16), bias=None),
+        sharding=sharding,
+        mesh=mesh,
+    )
+    dummy_cfg_default = types.SimpleNamespace(
+        num_vocab_tiling=1,
+        z_loss_multiplier=0.0,
+        final_logits_soft_cap=None,
+        parameter_memory_host_offload=False,
+        dtype=jnp.bfloat16,
+        weight_dtype=jnp.bfloat16,
+    )
+    assert not kernels.model_supports_tokamax_linear_ce(dummy_model, dummy_cfg_default)
+    dummy_cfg = types.SimpleNamespace(**vars(dummy_cfg_default), use_tokamax_linear_ce=True)
+    assert kernels.model_supports_tokamax_linear_ce(dummy_model, dummy_cfg, require_defer_lm_head=False)
+    assert not kernels.model_supports_tokamax_linear_ce(dummy_model, dummy_cfg, require_defer_lm_head=True)
+    dummy_model.SUPPORTS_DEFER_LM_HEAD_TO_LOSS = True
+    assert kernels.model_supports_tokamax_linear_ce(dummy_model, dummy_cfg, require_defer_lm_head=True)
+    dummy_cfg.parameter_memory_host_offload = True
+    assert not kernels.model_supports_tokamax_linear_ce(dummy_model, dummy_cfg, require_defer_lm_head=True)
+
+
 if __name__ == "__main__":
   import os  # pylint: disable=import-outside-toplevel
   import sys  # pylint: disable=import-outside-toplevel
