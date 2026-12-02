@@ -222,6 +222,8 @@ class Transformer(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings: jax.Array | None = None,
       skip_lm_head: bool = False,
+      deepstack_visual_embeds: list[jax.Array] | None = None,
+      deepstack_visual_mask: jax.Array | None = None,
   ):
     """Applies the Zero-1 FSDP wrapped Transformer model.
 
@@ -244,6 +246,10 @@ class Transformer(nnx.Module):
       nnx_method: Method to call on the NNX module (optional).
       kv_caches: List of KV caches for each attention layer, used when invoking from vLLM (optional).
       attention_metadata: Mapping to store attention metadata, used when invoking from vLLM (optional).
+      deepstack_visual_embeds: Deepstack visual features of each layer, for callers that run the vision encoder
+        themselves and pass decoder_input_embeddings (optional). Each is [batch, num_visual_tokens, emb_dim].
+      deepstack_visual_mask: [batch, seq_len] mask of the tokens that deepstack_visual_embeds belong to
+        (optional).
 
     Returns:
       Logits from the Transformer model. Logits, hidden_state, kv_caches if called by vLLM.
@@ -254,12 +260,17 @@ class Transformer(nnx.Module):
           f" which is always {DECODING_ACTIVE_SEQUENCE_INDICATOR}."
       )
 
+    if deepstack_visual_embeds is not None:
+      if encoder_images is not None or encoder_videos is not None:
+        raise ValueError("Cannot pass both precomputed deepstack_visual_embeds and raw encoder_images/encoder_videos.")
+      if deepstack_visual_mask is None:
+        raise ValueError("deepstack_visual_mask is required when passing precomputed deepstack_visual_embeds.")
+
     bidirectional_mask_image = None
     bidirectional_mask_video = None
     image_embeddings = None
     video_embeddings = None
     audio_embeddings = None
-    deepstack_visual_embeds = None
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
       image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
           input_images=encoder_images, deterministic=not enable_dropout
@@ -300,6 +311,10 @@ class Transformer(nnx.Module):
           bidirectional_mask=bidirectional_mask_image,
           bidirectional_mask_video=bidirectional_mask_video,
       )
+    elif deepstack_visual_mask is not None:
+      # The caller already merged the modality embeddings, so the decoder only needs to know where to add the
+      # deepstack features.
+      multimodal_input = MultimodalInput(bidirectional_mask=deepstack_visual_mask)
 
     # With mtp_reuse_input_embedding, look up the token embeddings once here; the MTP block shifts them instead of
     # looking up the shifted tokens again, and the embedding table gets a single gradient.
