@@ -52,6 +52,9 @@ parameter from the source checkpoint and build the target checkpoint.
 """
 
 import functools
+import importlib
+import json
+import os
 import re
 from typing import Optional
 import warnings
@@ -5583,18 +5586,41 @@ class MING_IMAGE_HF_TO_MAXTEXT:
       "connector": "maxtext.m3.models.ming_image.connector_ming.MingConnector",
       "mlp": "maxtext.m3.models.ming_image.connector_ming.MingConditioner",
   }
+  # Module (under `maxtext.m3.models.ming_image`) providing `mllm_param_mapping` for the `mllm` component.
+  MLLM_MODULE = "text_encoder_ming"
   # Transformer params kept in float32 when the rest is cast to `weights_dtype`.
   FP32_PARAM_KEYWORDS = ("norm", "t_embedder", "adaln_modulation", "pad_token")
 
-  @staticmethod
-  def param_mapping(component, hf_config, scan_layers=False):
+  @classmethod
+  def param_mapping(cls, component, hf_config, scan_layers=False):
     """Returns `{maxtext_key: hf_key | [hf_key per layer]}` for one component."""
-    return MING_IMAGE_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+    return cls._build(component, hf_config, scan_layers)[0]
+
+  @classmethod
+  def hook_fns(cls, component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
+    return cls._build(component, hf_config, scan_layers)[1]
 
   @staticmethod
-  def hook_fns(component, hf_config, scan_layers=False):
-    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
-    return MING_IMAGE_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+  def update_component_config(component, hf_config, repo_dir):
+    """Completes the `mlp/` (conditioning head) config with the dimensions only the other components state.
+
+    `mlp/config.json` does not record the MLLM / connector hidden sizes that size `proj_in` and `proj_directvlm`
+    (Design: 2048 / 1536, TinyV3: 1536 / 1536), so they are read from `mllm/config.json` and `connector/config.json`.
+    """
+    if component != "mlp":
+      return hf_config
+    hf_config = dict(hf_config)
+    with open(os.path.join(repo_dir, "mllm", "config.json"), "r", encoding="utf-8") as f:
+      mllm_config = json.load(f)
+    llm_config = mllm_config.get("llm_config") or mllm_config.get("text_config") or {}
+    if "hidden_size" in llm_config:
+      hf_config.setdefault("llm_hidden_size", llm_config["hidden_size"])
+    connector_path = os.path.join(repo_dir, "connector", "config.json")
+    if os.path.isfile(connector_path):
+      with open(connector_path, "r", encoding="utf-8") as f:
+        hf_config.setdefault("connector_hidden_size", json.load(f)["hidden_size"])
+    return hf_config
 
   @staticmethod
   def param_dtype(component, maxtext_key, weights_dtype):
@@ -5607,8 +5633,8 @@ class MING_IMAGE_HF_TO_MAXTEXT:
     keep_fp32 = any(k in maxtext_key.lower() for k in MING_IMAGE_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
     return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
 
-  @staticmethod
-  def _build(component, hf_config, scan_layers):
+  @classmethod
+  def _build(cls, component, hf_config, scan_layers):
     """Builds (param_mapping, hook_fns) for `component`."""
     # pylint: disable=import-outside-toplevel
     if component == "vae":
@@ -5618,9 +5644,8 @@ class MING_IMAGE_HF_TO_MAXTEXT:
 
       return transformer_ming.transformer_param_mapping(hf_config, scan_layers)
     if component == "mllm":
-      from maxtext.m3.models.ming_image import text_encoder_ming
-
-      return text_encoder_ming.mllm_param_mapping(hf_config)
+      mllm_module = importlib.import_module(f"maxtext.m3.models.ming_image.{cls.MLLM_MODULE}")
+      return mllm_module.mllm_param_mapping(hf_config)
     if component == "connector":
       from maxtext.m3.models.ming_image import connector_ming
 
@@ -5630,6 +5655,23 @@ class MING_IMAGE_HF_TO_MAXTEXT:
 
       return connector_ming.conditioner_param_mapping(hf_config)
     raise ValueError(f"Unknown Ming-Image component: {component}")
+
+
+class MING_IMAGE_TINYV3_HF_TO_MAXTEXT(MING_IMAGE_HF_TO_MAXTEXT):
+  """Ming-Image-0.1-TinyV3-Preview: same DiT / VAE / connector / conditioning head as Design, but the `mllm/` text
+  encoder is BailingMoeV3VL (hybrid Kimi-Delta-Attention / MLA MoE, `MingTextEncoderV3`).
+
+  Only the `model.layers.*` / `model.word_embeddings` / `model.norm` text weights are converted; the vision tower
+  (`model.visual.*`), `lm_head` and the conditioning head's vision projector (`mlp/linear_proj.*`) are unused for
+  text-to-image. The DiT's `x_pad_token` / `cap_pad_token` exist only for `alignment_padding_mode: learned`
+  (TinyV3 uses `zero_masked`) and are not converted.
+  """
+
+  COMPONENTS = dict(
+      MING_IMAGE_HF_TO_MAXTEXT.COMPONENTS,
+      mllm="maxtext.m3.models.ming_image.text_encoder_ming_v3.MingTextEncoderV3",
+  )
+  MLLM_MODULE = "text_encoder_ming_v3"
 
 
 def _qwen3_8_flash_next_hf_config_dict(config):
@@ -6749,4 +6791,5 @@ DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
     "ming-image": MING_IMAGE_HF_TO_MAXTEXT,
+    "ming-image-tinyv3": MING_IMAGE_TINYV3_HF_TO_MAXTEXT,
 }

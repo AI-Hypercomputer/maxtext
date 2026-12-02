@@ -315,7 +315,12 @@ def convert_diffusers_component(
   component_dir = os.path.join(repo_dir, component)
   model_cls = _import_class(mapping_cls.COMPONENTS[component])
   with open(os.path.join(component_dir, "config.json"), "r", encoding="utf-8") as f:
-    model_config = model_init_config(model_cls, json.load(f))
+    hf_config = json.load(f)
+  # Optional hook: complete a component config from the rest of the repo (e.g. a dimension that only another
+  # component's config states).
+  if hasattr(mapping_cls, "update_component_config"):
+    hf_config = mapping_cls.update_component_config(component, hf_config, repo_dir)
+  model_config = model_init_config(model_cls, hf_config)
   target_shapes = _abstract_param_shapes(model_cls, model_config, scan_layers)
 
   param_map = mapping_cls.param_mapping(component, model_config, scan_layers)

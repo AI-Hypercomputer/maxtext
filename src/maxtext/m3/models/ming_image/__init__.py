@@ -23,3 +23,4 @@ from .connector_ming import (
     connector_param_mapping,
     get_condition_embeds,
 )
+from .text_encoder_ming_v3 import MingTextEncoderV3
