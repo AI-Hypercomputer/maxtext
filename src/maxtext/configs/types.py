@@ -3354,6 +3354,28 @@ class LayoutAndSharding(BaseModel):
           " single-stage reduction path."
       ),
   )
+  enable_batch_split: bool = Field(
+      False,
+      description=(
+          "Enable generalized 2-microbatch interleaved batch-split scheduling on supported scanned MoE decoder"
+          " layers (isolated in layers/batch_split.py). Splits each device's local batch into two microbatches"
+          " and overlaps SparseCore-0 EP token dispatch/combine collectives with TensorCore attention and expert"
+          " compute, while overlapping SparseCore-1 FSDP weight all-gathers and deferred weight-gradient"
+          " reduce-scatters across full layers when prefetch_fsdp_weights=True. Requires scan_layers=True,"
+          " remat_policy!='none', and use_ring_of_experts=True for MoE layers. Mutually exclusive with legacy"
+          " use_batch_split_schedule and use_lineage."
+      ),
+  )
+  batch_split_ep_sparse_core_id: int = Field(
+      -1,
+      ge=-1,
+      le=1,
+      description=(
+          "SparseCore that enable_batch_split pins its EP token dispatch/combine collectives to. -1 (auto) uses the"
+          " SparseCore not used by FSDP prefetch (SC0 on chips with two SparseCores, such as TPU7x). 0 or 1 pins to"
+          " that SparseCore. Ignored (collectives stay unpinned) on chips without two SparseCores."
+      ),
+  )
 
 
 class DcnParallelism(BaseModel):
@@ -5973,6 +5995,7 @@ def _validate_remat_policy(
     *,
     prefetch_fsdp_weights: bool,
     using_pipeline_parallelism: bool,
+    enable_batch_split: bool = False,
 ) -> None:
   """Rejects `remat_policy=none` with execution paths that require checkpointing."""
   if not _is_remat_disabled(remat_policy):
@@ -5982,6 +6005,11 @@ def _validate_remat_policy(
         "remat_policy='none' is not supported with prefetch_fsdp_weights=True; the FSDP weight-prefetch"
         " custom_vjp pipeline requires per-layer gradient checkpointing so gathered weights are not"
         " retained between the forward and backward pass."
+    )
+  if enable_batch_split:
+    raise ValueError(
+        "remat_policy='none' is not supported with enable_batch_split=True; the batch-split"
+        " custom_vjp pipeline requires per-layer gradient checkpointing."
     )
   if using_pipeline_parallelism:
     raise ValueError(
@@ -8209,9 +8237,27 @@ class MaxTextConfig(
         self.remat_policy,
         prefetch_fsdp_weights=self.prefetch_fsdp_weights,
         using_pipeline_parallelism=bool(self.using_pipeline_parallelism),
+        enable_batch_split=self.enable_batch_split,
     )
     _resolve_prune_shared_indexers(self)
     _validate_index_share(self)
+    if self.enable_batch_split:
+      if not self.scan_layers:
+        raise ValueError("enable_batch_split=True requires scan_layers=True.")
+      if self.use_batch_split_schedule:
+        raise ValueError("enable_batch_split=True is mutually exclusive with legacy use_batch_split_schedule=True.")
+      if getattr(self, "use_lineage", False):
+        raise ValueError("enable_batch_split=True is mutually exclusive with use_lineage=True.")
+      # Configs the engine cannot split warn instead of failing, so the flag can be set on any recipe; the decoder
+      # also logs the reason for every stack that falls back.
+      if self.num_experts <= 1:
+        max_logging.warning("enable_batch_split=True has no effect on dense models (num_experts <= 1).")
+      elif not self.use_ring_of_experts:
+        max_logging.warning(
+            "enable_batch_split=True requires use_ring_of_experts=True; the MoE layers run the regular scan."
+        )
+      if self.using_pipeline_parallelism:
+        max_logging.warning("enable_batch_split=True does not batch-split the pipeline-parallel stages.")
     if self.using_pipeline_parallelism:
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
       if self.num_pipeline_repeats == -1:
@@ -10405,6 +10451,7 @@ class RLConfig(
         self.remat_policy,
         prefetch_fsdp_weights=self.prefetch_fsdp_weights,
         using_pipeline_parallelism=self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1,
+        enable_batch_split=self.enable_batch_split,
     )
     MaxTextConfig._validate_context_parallel_attention_load_balance(self)  # pylint: disable=protected-access
     MaxTextConfig.validate_moe_quantize_combine_bwd_method(self)
