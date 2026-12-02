@@ -153,7 +153,7 @@ class RaggedGatherReduceSpmemCapTest(parameterized.TestCase):
       unsorted_x = ragged_sort.a2a_ragged_unsort(sorted_x * 2.0, inv, valid_end, enforce_gather_reduce_fallback=True)
       return jnp.sum(unsorted_x.astype(jnp.float32))
 
-    gx = jax.grad(loss_fn)(x)
+    gx = jax.jit(jax.grad(loss_fn))(x)
     self.assertEqual(gx.dtype, dtype)
     self.assertTrue(bool(jnp.all(jnp.isfinite(gx))))
 
