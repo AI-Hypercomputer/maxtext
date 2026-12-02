@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796214688488,
+  "lastUpdate": 1796228975283,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -81810,6 +81810,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1473.2939999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 394,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Alexander Shraer CA",
+            "username": "shralex",
+            "email": "shralex@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "0fb82391a0e7e53e1949be63caaba500fe8d5b9b",
+          "message": "Reduces TPU CI wall time across the heaviest `tpu-integration` and `tpu-unit`\ntest suites while preserving end-to-end training, sharding, kernel, and\ngradient parity coverage:\n\nIntegration tests:\n- `tests/integration/train_tests.py`: Shrink leaked production dimensions\n  (`vocab_size`, `base_mlp_dim`, `base_moe_mlp_dim`, `max_target_length`, and\n  layer counts) on smoke ZeRO-1+GA and fractional-eval tests, reduce decoder\n  layer cycle counts on `llama4`/`qwen3_5`/`qwen3_next` and MLP widths on\n  explicit-sharding/ZeRO-1+GA parity tests (preserving `megablox=True`,\n  `vocab_size=2048`, and `max_target_length=256` on parity overrides); use the\n  checked-in local `qwen3-tokenizer` and `per_device_batch_size=1` in\n  `hf_input_pipeline`; move redundant dense/sibling ZeRO-1+GA cases to\n  `@pytest.mark.scheduled_only` with documented PR coverage.\n- `tests/integration/pipeline_parallelism_test.py`: Replace the 8-layer Python\n  unroll in `regular_sequential_layers` with `jax.lax.scan`; shrink synthetic\n  MLA and dense pipeline dimensions (`head_dim=64` across\n  `test_explicit_sharding_matches_auto`) while keeping TPU Splash Attention and\n  Megablox GMM coverage under `shard_mode=explicit`.\n- `tests/integration/elastic_constant_padded_test.py`: Shrink tiny-model dims\n  and train the two distinct physical factorings (`legacy`, `grad_accum`) on\n  the three MoE modes while verifying identical batch-planner resolution for\n  `bounded` and `fixed_b` (all four modes remain trained end-to-end on the\n  dense test).\n- `tests/integration/tokamax_test.py`: Shrink smoke-train MLA dims, vocab, and\n  layer count (`base_num_decoder_layers=1` MoE layer) with `dot_product`\n  attention.\n\nUnit tests:\n- `tests/unit/attention_test.py`, `tests/unit/context_parallelism_test.py`, and\n  `tests/unit/cp_halo_attention_test.py`: Merge duplicate forward + backward\n  context-parallel tests via `jax.value_and_grad(..., has_aux=True)` (keeping\n  eager-vs-jitted `use_indexer` references separated), shrink default test dims\n  and CompressedAttention LoRA ranks, cache/JIT dot-product references and GDN\n  autoregression calls (`@nnx.jit`), and drop `@pytest.mark.tpu_only` from\n  pure-JAX `dot_product`/GDN tests so they run on CPU CI.\n- `tests/unit/moe_test.py`: Move the accelerator reference-parity tests sharing\n  `_expected_output_cache` into `RoutedMoeReferenceParityTest` (with\n  `tearDownClass` cleanup) while leaving `RoutedMoeTest` stateless for full\n  `pytest-xdist` CPU parallelism; JIT `linen_wrappers.init_variables`, include\n  `max_target_length` in `\"no_retry_fwd\"` cache keys, drop\n  `@pytest.mark.tpu_only` on `RoutedMoeTest.test_dense`, shrink\n  `RoutedMoeSparseCoreRaggedSortTest`, `RoutedMoeTcRaggedSortTest` (preserving\n  TPU7x FP8 bit-identity dims), and `QuantizedMoeTest` dims with aligned tile\n  sizes, and move redundant sort variants to `@pytest.mark.scheduled_only`.\n- `tests/unit/moe_ra2a_token_chunks_test.py`: Share 1-chunk dropless\n  references via `nnx.eval_shape`, unify `_run_one` return arity, and reuse\n  compiled HLO text for collective-count checks with a standalone fallback.\n- `tests/unit/megablox_gmm_3d_test.py`: Shrink `D=3072` / `F=1024` with\n  `1536/768` window tiles (preserving sub-word FP8 3D load boundaries) and\n  cache the VMEM poison helper.\n- `tests/unit/ragged_sort_tc_test.py`: Shrink default `num_tokens`/`hidden` to\n  `256` with `64`-row block sizes to keep multi-block Pallas grids active on\n  4- and 8-device TPUs, and align `buffer_factor` for reference cache reuse.\n\nPiperOrigin-RevId: 1034470372",
+          "timestamp": "2026-12-02T16:06:35Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/0fb82391a0e7e53e1949be63caaba500fe8d5b9b"
+        },
+        "date": 1796228974387,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 226.70499999999987,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 40.270999999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1613.8560000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 155.13799999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 308.214,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1458.263,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 360,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1395.618,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 147,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 320.6309999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1476.5770000000002,
             "unit": "sec"
           },
           {
