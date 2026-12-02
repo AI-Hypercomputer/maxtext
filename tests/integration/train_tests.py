@@ -40,7 +40,7 @@ def _small_model_base_emb_dim(device_count):
   return ((28 + device_count - 1) // device_count) * device_count
 
 
-_MOE_OVERRIDES = ["base_moe_mlp_dim=512", "num_experts=8", "num_experts_per_tok=2"]
+_MOE_OVERRIDES = ["base_moe_mlp_dim=256", "num_experts=8", "num_experts_per_tok=2"]
 
 # One tiny model per Qwen3 decoder block that supports explicit sharding.
 _QWEN3_MODELS = {
@@ -165,7 +165,7 @@ class TrainTests(parameterized.TestCase):
       "override_model_config=True",
       "base_num_decoder_layers=2",
       "base_emb_dim=256",
-      "base_mlp_dim=512",
+      "base_mlp_dim=256",
       "base_num_query_heads=8",
       "base_num_kv_heads=8",
       "head_dim=128",
@@ -181,7 +181,7 @@ class TrainTests(parameterized.TestCase):
       "override_model_config=True",
       "base_num_decoder_layers=2",
       "base_emb_dim=256",
-      "base_mlp_dim=512",
+      "base_mlp_dim=256",
       "base_num_query_heads=8",
       "base_num_kv_heads=8",
       "head_dim=128",
@@ -194,7 +194,7 @@ class TrainTests(parameterized.TestCase):
       "override_model_config=True",
       "base_num_decoder_layers=2",
       "base_emb_dim=256",
-      "base_mlp_dim=512",
+      "base_mlp_dim=256",
       "base_num_query_heads=8",
       "base_num_kv_heads=8",
       "head_dim=128",
@@ -209,7 +209,7 @@ class TrainTests(parameterized.TestCase):
       "override_model_config=True",
       "base_num_decoder_layers=6",
       "base_emb_dim=256",
-      "base_mlp_dim=512",
+      "base_mlp_dim=256",
       "base_num_query_heads=8",
       "base_num_kv_heads=8",
       "head_dim=128",
@@ -231,7 +231,7 @@ class TrainTests(parameterized.TestCase):
       "override_model_config=True",
       "base_num_decoder_layers=2",
       "base_emb_dim=256",
-      "base_mlp_dim=512",
+      "base_mlp_dim=256",
       "base_num_query_heads=8",
       "base_num_kv_heads=8",
       "head_dim=128",
@@ -246,13 +246,14 @@ class TrainTests(parameterized.TestCase):
   _llama4_overrides = [
       "model_name=llama4-17b-16e",
       "override_model_config=True",
-      # Four layers with a MoE step of 2 covers every Llama4 layer variant exactly once:
-      # chunked+dense, chunked+MoE, chunked+dense and global (NoPE) + MoE. The NoPE
-      # interval and the layer cycle interval are both 4 in the model config already.
-      "base_num_decoder_layers=4",
+      # Two layers with a cycle/NoPE/MoE interval of 2 covers both attention types
+      # (chunked RoPE, global NoPE) and both FFN types (dense, MoE) without 4-layer unroll overhead.
+      "inhomogeneous_layer_cycle_interval=2",
+      "nope_layer_interval=2",
       "interleave_moe_layer_step=2",
+      "base_num_decoder_layers=2",
       "base_emb_dim=256",
-      "base_mlp_dim=512",
+      "base_mlp_dim=256",
       "base_moe_mlp_dim=256",
       "base_num_query_heads=8",
       "base_num_kv_heads=8",
@@ -297,13 +298,14 @@ class TrainTests(parameterized.TestCase):
       rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
   ]
 
-  # Four layers is one whole `inhomogeneous_layer_cycle_interval`, so both the
+  # Two layers is one whole `inhomogeneous_layer_cycle_interval=2`, so both the
   # gated-delta-net and the full-attention layer run. head_dim has to stay at 256
   # because `mrope_section` sums to head_dim * partial_rotary_factor / 2.
   _qwen3_5_overrides = [
       "model_name=qwen3.5-35b-a3b",
       "override_model_config=True",
-      "base_num_decoder_layers=4",
+      "inhomogeneous_layer_cycle_interval=2",
+      "base_num_decoder_layers=2",
       "base_emb_dim=256",
       "base_mlp_dim=256",
       "base_moe_mlp_dim=256",
@@ -327,12 +329,13 @@ class TrainTests(parameterized.TestCase):
       (rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}"),
   ]
 
-  # Same sublayers as Qwen3.5, wired together by Qwen3NextScannableBlock rather than a
-  # Python loop. No MRoPE, so head_dim is free.
+  # Same sublayers as Qwen3.5, wired together by Qwen3NextScannableBlock with an inner
+  # scan of length 2 (2 GDN + 1 full-attention layer per cycle=3). No MRoPE, so head_dim is free.
   _qwen3_next_overrides = [
       "model_name=qwen3-next-80b-a3b",
       "override_model_config=True",
-      "base_num_decoder_layers=4",
+      "inhomogeneous_layer_cycle_interval=3",
+      "base_num_decoder_layers=3",
       "base_emb_dim=256",
       "base_mlp_dim=256",
       "base_moe_mlp_dim=256",
@@ -534,13 +537,15 @@ class TrainTests(parameterized.TestCase):
           f"base_output_directory={_base_output_directory}",
           "run_name=runner_test",
           "steps=2",
+          "per_device_batch_size=1",
+          "enable_data_shuffling=False",
           "enable_checkpointing=False",
           "enable_goodput_recording=False",
           "enable_tensorboard=False",
           "dataset_type=hf",
           "hf_path=parquet",
           f"hf_train_files={dataset_path}/hf/c4/c4-train-00000-of-01637.parquet",
-          "tokenizer_path=google-t5/t5-large",
+          f"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'qwen3-tokenizer')}",
       ]
       + _small_model_overrides,
   }
@@ -993,7 +998,14 @@ class TrainTests(parameterized.TestCase):
         "enable_goodput_recording=False",
         "dataset_type=synthetic",
         "remat_policy=minimal",
-        "max_target_length=256",
+        "base_emb_dim=256",
+        "base_mlp_dim=256",
+        "base_num_query_heads=4",
+        "base_num_kv_heads=4",
+        "base_num_decoder_layers=2",
+        "head_dim=64",
+        "vocab_size=256",
+        "max_target_length=128",
         "per_device_batch_size=2",
         "ici_data_parallelism=-1",
         "dcn_data_parallelism=1",
@@ -1113,18 +1125,8 @@ class TrainTests(parameterized.TestCase):
     # the two runs pulling apart.
     np.testing.assert_allclose(explicit_losses, auto_losses, rtol=1e-4, atol=0.0)
 
-  @parameterized.named_parameters(("qwen3", "qwen3"), ("qwen3_moe", "qwen3_moe"))
-  @pytest.mark.integration_test
-  @pytest.mark.tpu_only
-  # TODO(b/517509898): Skip ZeRo-1 compiler Segfault on TPU7x SparseCore platforms
-  @pytest.mark.skip_on_tpu7x
-  def test_tpu_qwen3_zero1_gradient_accumulation(self, decoder_block):
-    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
-
-    Under explicit sharding this routes the accumulated gradients through the
-    `reduced`/`unreduced` PartitionSpec labels applied in
-    `maxtext.utils.gradient_accumulation`.
-    """
+  def _run_qwen3_zero1_ga(self, decoder_block):
+    """Runs ZeRO-1 + gradient accumulation parity for a Qwen3 decoder block."""
     zero1_ga = [
         "remat_policy=minimal",
         "per_device_batch_size=2",
@@ -1148,6 +1150,32 @@ class TrainTests(parameterized.TestCase):
     self.assertTrue(baseline, "baseline run produced no metrics")
     # ZeRO-1 reassociates the gradient all-reduce, so allow a little float slack.
     np.testing.assert_allclose(sharded, baseline, rtol=1e-4, atol=0.0)
+
+  @parameterized.named_parameters(("qwen3_moe", "qwen3_moe"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  def test_tpu_qwen3_zero1_gradient_accumulation(self, decoder_block):
+    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
+
+    Under explicit sharding this routes the accumulated gradients through the
+    `reduced`/`unreduced` PartitionSpec labels applied in
+    `maxtext.utils.gradient_accumulation`.
+    """
+    self._run_qwen3_zero1_ga(decoder_block)
+
+  @parameterized.named_parameters(("qwen3", "qwen3"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  # PR coverage: `test_tpu_zero1_gradient_accumulation` (dense ZeRO-1+GA) and
+  # `test_tpu_qwen3_explicit_sharding_matches_auto[qwen3]` (Qwen3 explicit sharding).
+  @pytest.mark.scheduled_only
+  def test_tpu_qwen3_zero1_gradient_accumulation_scheduled(self, decoder_block):
+    """Scheduled dense Qwen3 sibling of `test_tpu_qwen3_zero1_gradient_accumulation`."""
+    self._run_qwen3_zero1_ga(decoder_block)
 
   def _gpt_losses(self, run_name, extra_args):
     """Trains a tiny gpt3/gpt-oss model for a few steps and returns its per-step losses."""
@@ -1220,6 +1248,9 @@ class TrainTests(parameterized.TestCase):
   @pytest.mark.tpu_only
   # TODO(b/517509898): Skip ZeRo-1 compiler Segfault on TPU7x SparseCore platforms
   @pytest.mark.skip_on_tpu7x
+  # PR coverage: `test_tpu_zero1_gradient_accumulation` (dense), `test_tpu_qwen3_zero1_gradient_accumulation`
+  # (scanned MoE), and `test_tpu_mistral_explicit_sharding_matches_auto` (Mistral/Mixtral explicit sharding).
+  @pytest.mark.scheduled_only
   def test_tpu_mistral_zero1_gradient_accumulation(self, decoder_block):
     """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
 
@@ -1320,19 +1351,8 @@ class TrainTests(parameterized.TestCase):
     self.assertTrue(auto_losses, "auto run produced no metrics")
     np.testing.assert_allclose(explicit_losses, auto_losses, rtol=rtol[name], atol=0.0)
 
-  @parameterized.named_parameters(("qwen2", "qwen2"), ("kimi_k2", "kimi-k2"))
-  @pytest.mark.integration_test
-  @pytest.mark.tpu_only
-  # TODO(b/517509898): Skip ZeRo-1 compiler Segfault on TPU7x SparseCore platforms
-  @pytest.mark.skip_on_tpu7x
-  def test_tpu_qwen2_kimi_zero1_gradient_accumulation(self, case):
-    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
-
-    Under explicit sharding this routes the accumulated gradients through the
-    `reduced`/`unreduced` PartitionSpec labels applied in
-    `maxtext.utils.gradient_accumulation`, and casts the parameters to bf16 before the
-    accumulation scan so the all-gather happens once in low precision.
-    """
+  def _run_qwen2_kimi_zero1_ga(self, case):
+    """Runs ZeRO-1 + gradient accumulation parity for Qwen2 or Kimi-K2."""
     zero1_ga = [
         "remat_policy=minimal",
         "per_device_batch_size=2",
@@ -1358,6 +1378,33 @@ class TrainTests(parameterized.TestCase):
     self.assertTrue(baseline, "baseline run produced no metrics")
     # ZeRO-1 reassociates the gradient all-reduce, so allow a little float slack.
     np.testing.assert_allclose(sharded, baseline, rtol=1e-4, atol=0.0)
+
+  @parameterized.named_parameters(("kimi_k2", "kimi-k2"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  def test_tpu_qwen2_kimi_zero1_gradient_accumulation(self, case):
+    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
+
+    Under explicit sharding this routes the accumulated gradients through the
+    `reduced`/`unreduced` PartitionSpec labels applied in
+    `maxtext.utils.gradient_accumulation`, and casts the parameters to bf16 before the
+    accumulation scan so the all-gather happens once in low precision.
+    """
+    self._run_qwen2_kimi_zero1_ga(case)
+
+  @parameterized.named_parameters(("qwen2", "qwen2"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  # PR coverage: `test_tpu_zero1_gradient_accumulation` (dense ZeRO-1+GA) and
+  # `test_tpu_qwen2_explicit_sharding_matches_auto` (Qwen2 explicit sharding).
+  @pytest.mark.scheduled_only
+  def test_tpu_qwen2_kimi_zero1_gradient_accumulation_scheduled(self, case):
+    """Scheduled dense Qwen2 sibling of `test_tpu_qwen2_kimi_zero1_gradient_accumulation`."""
+    self._run_qwen2_kimi_zero1_ga(case)
 
   @parameterized.named_parameters(*((name, name) for name in _QWEN3_HYBRID_MODELS))
   @pytest.mark.integration_test
@@ -1409,22 +1456,8 @@ class TrainTests(parameterized.TestCase):
     # sign, i.e. it is float noise rather than the two runs pulling apart.
     np.testing.assert_allclose(explicit_losses, auto_losses, rtol=1e-4, atol=0.0)
 
-  @parameterized.named_parameters(*((name, name) for name in _QWEN3_HYBRID_MODELS))
-  @pytest.mark.integration_test
-  @pytest.mark.tpu_only
-  # TODO(b/517509898): Skip ZeRo-1 compiler Segfault on TPU7x SparseCore platforms
-  @pytest.mark.skip_on_tpu7x
-  def test_tpu_qwen3_hybrid_zero1_gradient_accumulation(self, decoder_block):
-    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
-
-    Under explicit sharding this routes the accumulated gradients through the
-    `reduced`/`unreduced` PartitionSpec labels applied in
-    `maxtext.utils.gradient_accumulation`, and casts the parameters to bf16
-    before the
-    accumulation scan so the all-gather happens once in low precision rather
-    than once
-    per microbatch.
-    """
+  def _run_qwen3_hybrid_zero1_ga(self, decoder_block):
+    """Runs ZeRO-1 + gradient accumulation parity for a Qwen3 hybrid decoder block."""
     zero1_ga = [
         "remat_policy=minimal",
         "per_device_batch_size=2",
@@ -1453,6 +1486,34 @@ class TrainTests(parameterized.TestCase):
     self.assertTrue(baseline, "baseline run produced no metrics")
     # ZeRO-1 reassociates the gradient all-reduce, so allow a little float slack.
     np.testing.assert_allclose(sharded, baseline, rtol=1e-4, atol=0.0)
+
+  @parameterized.named_parameters(("qwen3_next", "qwen3_next"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  def test_tpu_qwen3_hybrid_zero1_gradient_accumulation(self, decoder_block):
+    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
+
+    Under explicit sharding this routes the accumulated gradients through the
+    `reduced`/`unreduced` PartitionSpec labels applied in
+    `maxtext.utils.gradient_accumulation`, and casts the parameters to bf16
+    before the accumulation scan so the all-gather happens once in low precision
+    rather than once per microbatch.
+    """
+    self._run_qwen3_hybrid_zero1_ga(decoder_block)
+
+  @parameterized.named_parameters(("qwen3_5", "qwen3_5"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  # PR coverage: `test_tpu_qwen3_hybrid_zero1_gradient_accumulation[qwen3_next]` (same
+  # Qwen3NextScannableBlock base) and `test_tpu_qwen3_hybrid_explicit_sharding_matches_auto[qwen3_5]`.
+  @pytest.mark.scheduled_only
+  def test_tpu_qwen3_hybrid_zero1_gradient_accumulation_scheduled(self, decoder_block):
+    """Scheduled Qwen3.5 sibling of `test_tpu_qwen3_hybrid_zero1_gradient_accumulation`."""
+    self._run_qwen3_hybrid_zero1_ga(decoder_block)
 
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
@@ -1487,14 +1548,53 @@ class TrainTests(parameterized.TestCase):
     # ZeRO-1 reassociates the gradient all-reduce, so allow a little float slack.
     np.testing.assert_allclose(sharded, baseline, rtol=1e-4, atol=0.0)
 
+  def _run_gemma_zero1_ga_explicit(self, decoder_block, tokenizer, extra_args):
+    """Runs Gemma under ZeRO-1 + gradient accumulation + explicit sharding."""
+    gemma_zero1_ga = [
+        None,
+        get_test_config_path(),
+        f"base_output_directory={self._base_output_directory}",
+        "enable_tensorboard=False",
+        "run_name=runner_test",
+        f"dataset_path={self.dataset_path}",
+        "steps=3",
+        "enable_checkpointing=False",
+        "enable_goodput_recording=False",
+        "dataset_type=synthetic",
+        "remat_policy=minimal",
+        "max_target_length=128",
+        "per_device_batch_size=2",
+        "base_emb_dim=256",
+        "base_mlp_dim=256",
+        "base_num_query_heads=4",
+        "base_num_kv_heads=4",
+        "base_num_decoder_layers=2",
+        "head_dim=64",
+        "vocab_size=256",
+        # The splash kernel cannot build a mask for a downscaled Gemma (its sliding
+        # window leaves empty blocks); dot product attention keeps the focus on sharding.
+        "attention=dot_product",
+        # Data-parallel only, matching the llama2 test above: ZeRO-1 needs a "data"
+        # axis to shard the moments over, and MaxTextConfig rejects combining it with
+        # FSDP (the gradients and the moments would end up in different layouts).
+        "ici_data_parallelism=-1",
+        "dcn_data_parallelism=1",
+        "ici_fsdp_parallelism=1",
+        "dcn_fsdp_parallelism=1",
+        "gradient_accumulation_steps=2",
+        "shard_optimizer_over_data=True",
+        "shard_mode=explicit",
+        f"decoder_block={decoder_block}",
+        rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', tokenizer)}",
+    ] + list(extra_args)
+    train_main(gemma_zero1_ga)
+
   # Gemma 3 reads its local/global attention pattern and rope scaling off the named
   # model config, so it cannot run under the placeholder "default" model name.
   # Host offload keeps the parameters in pinned_host and moves the gradients back to
   # device memory before the optimizer update, which is a second place the layer
   # annotations have to line up with what the trainer asks for.
   @parameterized.named_parameters(
-      ("gemma", "gemma", "tokenizer.gemma", ()),
-      ("gemma2", "gemma2", "tokenizer.gemma", ()),
       ("gemma3", "gemma3", "tokenizer.gemma3", ("model_name=gemma3-4b", "override_model_config=True")),
       (
           "gemma_host_offload",
@@ -1517,43 +1617,22 @@ class TrainTests(parameterized.TestCase):
     shardings on top, which is where annotations that look fine in a plain forward pass
     tend to come apart.
     """
-    gemma_zero1_ga = [
-        None,
-        get_test_config_path(),
-        f"base_output_directory={self._base_output_directory}",
-        "enable_tensorboard=False",
-        "run_name=runner_test",
-        f"dataset_path={self.dataset_path}",
-        "steps=3",
-        "enable_checkpointing=False",
-        "enable_goodput_recording=False",
-        "dataset_type=synthetic",
-        "remat_policy=minimal",
-        "max_target_length=256",
-        "per_device_batch_size=2",
-        "base_emb_dim=256",
-        "base_mlp_dim=512",
-        "base_num_query_heads=4",
-        "base_num_kv_heads=4",
-        "base_num_decoder_layers=2",
-        "head_dim=64",
-        # The splash kernel cannot build a mask for a downscaled Gemma (its sliding
-        # window leaves empty blocks); dot product attention keeps the focus on sharding.
-        "attention=dot_product",
-        # Data-parallel only, matching the llama2 test above: ZeRO-1 needs a "data"
-        # axis to shard the moments over, and MaxTextConfig rejects combining it with
-        # FSDP (the gradients and the moments would end up in different layouts).
-        "ici_data_parallelism=-1",
-        "dcn_data_parallelism=1",
-        "ici_fsdp_parallelism=1",
-        "dcn_fsdp_parallelism=1",
-        "gradient_accumulation_steps=2",
-        "shard_optimizer_over_data=True",
-        "shard_mode=explicit",
-        f"decoder_block={decoder_block}",
-        rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', tokenizer)}",
-    ] + list(extra_args)
-    train_main(gemma_zero1_ga)
+    self._run_gemma_zero1_ga_explicit(decoder_block, tokenizer, extra_args)
+
+  @parameterized.named_parameters(
+      ("gemma", "gemma", "tokenizer.gemma", ()),
+      ("gemma2", "gemma2", "tokenizer.gemma", ()),
+  )
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  # PR coverage: `test_tpu_gemma_zero1_gradient_accumulation_explicit[gemma3, gemma_host_offload]`
+  # and `test_tpu_zero1_gradient_accumulation`.
+  @pytest.mark.scheduled_only
+  def test_tpu_gemma_zero1_gradient_accumulation_explicit_scheduled(self, decoder_block, tokenizer, extra_args):
+    """Scheduled Gemma/Gemma2 siblings of `test_tpu_gemma_zero1_gradient_accumulation_explicit`."""
+    self._run_gemma_zero1_ga_explicit(decoder_block, tokenizer, extra_args)
 
   def _gemma4_losses(self, run_name, extra_args):
     """Trains a tiny Gemma 4 model for a few steps and returns its per-step losses."""
@@ -1608,19 +1687,8 @@ class TrainTests(parameterized.TestCase):
     # check outright or moves the loss by percent.
     np.testing.assert_allclose(explicit_losses, auto_losses, rtol=3e-3, atol=0.0)
 
-  @parameterized.named_parameters(*((name, name) for name in _GEMMA4_MODELS))
-  @pytest.mark.integration_test
-  @pytest.mark.tpu_only
-  # TODO(b/517509898): Skip ZeRo-1 compiler Segfault on TPU7x SparseCore platforms
-  @pytest.mark.skip_on_tpu7x
-  def test_tpu_gemma4_zero1_gradient_accumulation(self, decoder_block):
-    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
-
-    Under explicit sharding this routes the accumulated gradients through the
-    `reduced`/`unreduced` PartitionSpec labels applied in
-    `maxtext.utils.gradient_accumulation`, which the Gemma 4 layers have to keep intact
-    across the scan carry and, for the MoE block, across the router scale.
-    """
+  def _run_gemma4_zero1_ga(self, decoder_block):
+    """Runs ZeRO-1 + gradient accumulation parity for a Gemma 4 decoder block."""
     zero1_ga = [
         "remat_policy=minimal",
         "per_device_batch_size=2",
@@ -1647,6 +1715,33 @@ class TrainTests(parameterized.TestCase):
     # bf16 sensitivity described in the parity test above. gemma4_moe is the loosest
     # at a few parts in a thousand by the third step.
     np.testing.assert_allclose(sharded, baseline, rtol=5e-3, atol=0.0)
+
+  @parameterized.named_parameters(("gemma4_moe", "gemma4_moe"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  def test_tpu_gemma4_zero1_gradient_accumulation(self, decoder_block):
+    """ZeRO-1 only shards the optimizer state, so it must not change the loss trajectory.
+
+    Under explicit sharding this routes the accumulated gradients through the
+    `reduced`/`unreduced` PartitionSpec labels applied in
+    `maxtext.utils.gradient_accumulation`, which the Gemma 4 layers have to keep intact
+    across the scan carry and, for the MoE block, across the router scale.
+    """
+    self._run_gemma4_zero1_ga(decoder_block)
+
+  @parameterized.named_parameters(("gemma4", "gemma4"), ("gemma4_small", "gemma4_small"))
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # Skip ZeRO-1 compiler segfault on TPU7x SparseCore platforms.
+  @pytest.mark.skip_on_tpu7x
+  # PR coverage: `test_tpu_gemma4_zero1_gradient_accumulation[gemma4_moe]` (scanned Gemma 4 ZeRO-1+GA)
+  # and `test_tpu_gemma4_explicit_sharding_matches_auto[gemma4, gemma4_small]` (unscanned + PLE explicit sharding).
+  @pytest.mark.scheduled_only
+  def test_tpu_gemma4_zero1_gradient_accumulation_scheduled(self, decoder_block):
+    """Scheduled dense/small Gemma 4 siblings of `test_tpu_gemma4_zero1_gradient_accumulation`."""
+    self._run_gemma4_zero1_ga(decoder_block)
 
   @pytest.mark.integration_test
   @pytest.mark.gpu_only
@@ -1802,17 +1897,17 @@ class TrainTests(parameterized.TestCase):
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
   def test_fractional_eval_batch_size(self):
-    frac_eval = [  # tests Zero-1 optimizer sharding with gradient accumulation
+    frac_eval = [  # tests fractional eval_per_device_batch_size with ep-as-cp eval mesh
         None,
         get_test_config_path(),
         f"base_output_directory={self._base_output_directory}",
         "enable_tensorboard=False",
         "run_name=runner_test",
         f"dataset_path={self.dataset_path}",
-        "steps=5",
+        "steps=2",
         "enable_checkpointing=False",
         "enable_goodput_recording=False",
-        "max_target_length=4096",
+        "max_target_length=512",
         "dataset_type=synthetic",
         "remat_policy=minimal",
         "per_device_batch_size=1",
@@ -1820,26 +1915,37 @@ class TrainTests(parameterized.TestCase):
         "ici_fsdp_parallelism=-1",
         "use_ring_of_experts=True",
         "model_name=deepseek3-test",
+        "override_model_config=true",
+        "base_num_decoder_layers=2",
+        "first_num_dense_layers=1",
+        "num_experts=8",
+        "num_experts_per_tok=2",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "base_emb_dim=256",
+        "base_mlp_dim=256",
+        "base_moe_mlp_dim=256",
+        "q_lora_rank=32",
+        "kv_lora_rank=16",
+        "vocab_size=256",
         "eval_per_device_batch_size=0.25",
-        "eval_interval=3",
+        "eval_interval=2",
         "eval_steps=1",
         "custom_mesh_and_rule_for_eval=ep-as-cp",
         "use_tokamax_splash=true",
-        "sa_block_q=1024",
-        "sa_block_kv=1024",
-        "sa_block_kv_compute=1024",
-        "eval_sa_block_q=512",
-        "eval_sa_block_kv=512",
-        "eval_sa_block_kv_compute=512",
-        "eval_wi_tile_fwd_batch_seq=256",
-        "eval_wo_tile_fwd_batch_seq=256",
-        "sa_block_q_dkv=1024",
-        "sa_block_kv_dkv=1024",
-        "sa_block_kv_dkv_compute=1024",
-        "sa_block_q_dq=1024",
-        "sa_block_kv_dq=1024",
-        "override_model_config=true",
-        "base_num_decoder_layers=7",
+        "sa_block_q=128",
+        "sa_block_kv=128",
+        "sa_block_kv_compute=128",
+        "eval_sa_block_q=128",
+        "eval_sa_block_kv=128",
+        "eval_sa_block_kv_compute=128",
+        "eval_wi_tile_fwd_batch_seq=128",
+        "eval_wo_tile_fwd_batch_seq=128",
+        "sa_block_q_dkv=128",
+        "sa_block_kv_dkv=128",
+        "sa_block_kv_dkv_compute=128",
+        "sa_block_q_dq=128",
+        "sa_block_kv_dq=128",
         rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
     ]
     train_main(frac_eval)

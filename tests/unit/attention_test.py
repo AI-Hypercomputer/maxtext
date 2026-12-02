@@ -2408,6 +2408,9 @@ class AttentionTest(parameterized.TestCase):
       "per_device_batch_size": 1.0,
       "run_name": "test",
       "enable_checkpointing": False,
+      "base_emb_dim": 512,
+      "base_num_query_heads": 4,
+      "base_num_kv_heads": 4,
       "max_target_length": 512,
       "sa_block_q": 128,
       "sa_block_kv": 128,
@@ -2514,7 +2517,6 @@ class AttentionTest(parameterized.TestCase):
 
     return lnx, decoder_segment_ids, decoder_positions
 
-  @pytest.mark.tpu_only
   def test_autoregression(self):
     prefill_length = self.cfg.max_prefill_predict_length
     decode_total_length = self.cfg.max_target_length
@@ -2558,11 +2560,9 @@ class AttentionTest(parameterized.TestCase):
       self.assertTrue(mha_full_this_idx.shape == mha_idx.shape)
       self.assertTrue(jax.numpy.allclose(mha_full_this_idx, mha_idx, rtol=1e-02, atol=1e-02, equal_nan=False))
 
-  @pytest.mark.tpu_only
   def test_model_mode_prefill_dtype_float32(self):
     self._test_model_mode_prefill_dtype(jnp.float32)
 
-  @pytest.mark.tpu_only
   def test_model_mode_prefill_dtype_bfloat16(self):
     """test model mode prefill for dtype bfloat16"""
     self._test_model_mode_prefill_dtype(jnp.bfloat16)
@@ -2952,15 +2952,23 @@ class AttentionTest(parameterized.TestCase):
     positions = jnp.tile(jnp.arange(tokens_per_segment, dtype=jnp.int32), 4)
     decoder_segment_ids = jnp.broadcast_to(segment_ids, (self.global_batch_size, self.max_target_length))
     decoder_positions = jnp.broadcast_to(positions, (self.global_batch_size, self.max_target_length))
-    mha_generic_output, _ = self._attention_as_mha_generic(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
-    generic_state = nnx.state(self._attention_as_mha_generic)
+    ref_cache = getattr(self.__class__, "_cp_generic_cache", {})
+    packed_ref_key = ("packed_all_gather", str(self.dtype), self.max_target_length)
+    if packed_ref_key not in ref_cache:
+      gdef, st = nnx.split(self._attention_as_mha_generic)
+      out, _ = jax.jit(
+          lambda s, x, seg, pos: nnx.merge(gdef, s)(
+              x,
+              x,
+              decoder_segment_ids=seg,
+              inputs_positions=pos,
+              deterministic=True,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+      )(st, lnx, decoder_segment_ids, decoder_positions)
+      ref_cache[packed_ref_key] = (jax.device_get(out), st)
+      setattr(self.__class__, "_cp_generic_cache", ref_cache)
+    mha_generic_output, generic_state = ref_cache[packed_ref_key]
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -3001,7 +3009,7 @@ class AttentionTest(parameterized.TestCase):
 
     self.assertTrue(
         jax.numpy.allclose(
-            jax.device_get(mha_generic_output),
+            mha_generic_output,
             jax.device_get(mha_generic_flash_cp_output),
             rtol=1e-01,
             atol=1e-01,
@@ -3013,7 +3021,6 @@ class AttentionTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       {"testcase_name": "no_load_balance", "context_parallel_load_balance": False, "packing": False},
-      {"testcase_name": "packed_load_balance", "context_parallel_load_balance": True, "packing": True},
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_ring_context_parallel(self, context_parallel_load_balance, packing):
@@ -3100,7 +3107,7 @@ class AttentionTest(parameterized.TestCase):
       ring_scan_unroll,
       packing,
   ):
-    """Test gradient equivalence between dot_product and flash attention + ring context parallelism"""
+    """Test forward logit and gradient equivalence between dot_product and flash attention + ring context parallelism."""
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -3118,7 +3125,7 @@ class AttentionTest(parameterized.TestCase):
     )
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_cp_generic_ref(
+    lnx, decoder_segment_ids, decoder_positions, generic_state, generic_output, generic_grad = self._get_cp_generic_ref(
         cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True
     )
 
@@ -3160,12 +3167,24 @@ class AttentionTest(parameterized.TestCase):
           deterministic=True,
           model_mode=MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ring_grad = jax.jit(jax.grad(ring_loss, argnums=1))(ring_state, lnx, decoder_segment_ids, decoder_positions)
+      (_, ring_output), ring_grad = jax.jit(jax.value_and_grad(ring_loss, argnums=1, has_aux=True))(
+          ring_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      ring_output = max_utils.reorder_sequence(
+          tensor=ring_output, cp_size=cfg_cp.ici_context_parallelism, seq_dim=1, to_contiguous=True
+      )
+    ring_output = jax.device_get(ring_output)
     ring_grad = jax.device_get(ring_grad)
 
+    self.assertTrue(
+        jax.numpy.allclose(generic_output, ring_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="Logits from generic dot product and flash attention + ring context parallelism are not close. "
+        f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
+    )
     self.assertTrue(
         jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + ring context parallelism are not close. "
@@ -3176,7 +3195,7 @@ class AttentionTest(parameterized.TestCase):
   def _ulysses_test_config(self, ici_context_parallelism, packing=False, attention_type="global", **heads):
     return pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
-        **self.config_arguments,
+        **{**self.config_arguments, **heads},
         attention="flash",
         attention_type=attention_type,
         context_parallel_strategy="ulysses",
@@ -3186,7 +3205,6 @@ class AttentionTest(parameterized.TestCase):
         use_jax_splash=False,
         packing=packing,
         dtype="float32",
-        **heads,
     )
 
   def _ulysses_test_modules(self, cfg_cp, mesh_cp, lnx, build_generic=False):
@@ -3266,82 +3284,15 @@ class AttentionTest(parameterized.TestCase):
       kv_heads=None,
       attention_type="global",
   ):
-    """Test equivalence between dot_product and flash attention + Ulysses context parallelism"""
+    """Tests forward logits and input-gradient parity between dot_product and Ulysses flash CP."""
 
     heads = {} if kv_heads is None else {"base_num_query_heads": 8, "base_num_kv_heads": kv_heads}
     cfg_cp = self._ulysses_test_config(ici_context_parallelism, packing=packing, attention_type=attention_type, **heads)
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
     ref_overrides = {**heads, **({} if attention_type == "global" else {"attention_type": attention_type})}
-    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, _ = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=False, **ref_overrides
-    )
-    _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
-    nnx.update(attention_as_mha_flash_cp, generic_state)
-
-    mha_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mha_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    mha_generic_flash_cp_output = jax.device_get(mha_generic_flash_cp_output)
-
-    self.assertTrue(
-        jax.numpy.allclose(mha_generic_output, mha_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
-        msg="Logits from generic dot product and flash attention + Ulysses context parallelism are not close. "
-        f"ici_context_parallelism={ici_context_parallelism}, packing={packing}, attention_type={attention_type}.",
-    )
-
-  @parameterized.named_parameters(
-      {"testcase_name": "ulysses_size_2", "ici_context_parallelism": 2, "packing": False},
-      {"testcase_name": "ulysses_size_4", "ici_context_parallelism": 4, "packing": False},
-      {"testcase_name": "ulysses_size_4_packed", "ici_context_parallelism": 4, "packing": True},
-      {
-          "testcase_name": "ulysses_size_4_packed_kv_repeated",
-          "ici_context_parallelism": 4,
-          "packing": True,
-          "kv_heads": 2,
-      },
-      {
-          "testcase_name": "ulysses_size_4_packed_mqa",
-          "ici_context_parallelism": 4,
-          "packing": True,
-          "kv_heads": 1,
-      },
-      {
-          "testcase_name": "ulysses_size_4_full",
-          "ici_context_parallelism": 4,
-          "packing": False,
-          "attention_type": "full",
-      },
-      {
-          "testcase_name": "ulysses_size_4_full_packed",
-          "ici_context_parallelism": 4,
-          "packing": True,
-          "attention_type": "full",
-      },
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_ulysses_context_parallel_grad(
-      self,
-      ici_context_parallelism,
-      packing,
-      kv_heads=None,
-      attention_type="global",
-  ):
-    """Test input-gradient equivalence between dot_product and flash attention + Ulysses context parallelism"""
-
-    heads = {} if kv_heads is None else {"base_num_query_heads": 8, "base_num_kv_heads": kv_heads}
-    cfg_cp = self._ulysses_test_config(ici_context_parallelism, packing=packing, attention_type=attention_type, **heads)
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    ref_overrides = {**heads, **({} if attention_type == "global" else {"attention_type": attention_type})}
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True, **ref_overrides
+    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, generic_grad = (
+        self._get_cp_generic_ref(cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True, **ref_overrides)
     )
     _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
     nnx.update(attention_as_mha_flash_cp, generic_state)
@@ -3357,14 +3308,20 @@ class AttentionTest(parameterized.TestCase):
           deterministic=True,
           model_mode=MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ulysses_grad = jax.jit(jax.grad(ulysses_loss, argnums=1))(
+      (_, mha_generic_flash_cp_output), ulysses_grad = jax.jit(jax.value_and_grad(ulysses_loss, argnums=1, has_aux=True))(
           ulysses_state, lnx, decoder_segment_ids, decoder_positions
       )
+    mha_generic_flash_cp_output = jax.device_get(mha_generic_flash_cp_output)
     ulysses_grad = jax.device_get(ulysses_grad)
 
+    self.assertTrue(
+        jax.numpy.allclose(mha_generic_output, mha_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="Logits from generic dot product and flash attention + Ulysses context parallelism are not close. "
+        f"ici_context_parallelism={ici_context_parallelism}, packing={packing}, attention_type={attention_type}.",
+    )
     self.assertTrue(
         jax.numpy.allclose(generic_grad, ulysses_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + Ulysses context parallelism are not close. "
@@ -3449,47 +3406,13 @@ class AttentionTest(parameterized.TestCase):
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_usp_context_parallel(self, context_parallel_load_balance, packing):
-    """Test equivalence between dot_product and flash attention + USP context parallelism"""
+    """Tests forward logits and input-gradient parity between dot_product and USP flash CP."""
 
     cfg_cp = self._usp_test_config(packing=packing, context_parallel_load_balance=context_parallel_load_balance)
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, _ = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=False
-    )
-    _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
-    nnx.update(attention_as_mha_flash_cp, generic_state)
-
-    mha_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mha_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    mha_generic_flash_cp_output = jax.device_get(mha_generic_flash_cp_output)
-
-    self.assertTrue(
-        jax.numpy.allclose(mha_generic_output, mha_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
-        msg="Logits from generic dot product and flash attention + USP context parallelism are not close. "
-        f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
-    )
-
-  @parameterized.named_parameters(
-      {"testcase_name": "usp_2x2", "context_parallel_load_balance": False, "packing": False},
-      {"testcase_name": "usp_2x2_packed_load_balance", "context_parallel_load_balance": True, "packing": True},
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_usp_context_parallel_grad(self, context_parallel_load_balance, packing):
-    """Test input-gradient equivalence between dot_product and flash attention + USP context parallelism"""
-
-    cfg_cp = self._usp_test_config(packing=packing, context_parallel_load_balance=context_parallel_load_balance)
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True
+    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, generic_grad = (
+        self._get_cp_generic_ref(cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True)
     )
     _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
     nnx.update(attention_as_mha_flash_cp, generic_state)
@@ -3513,12 +3436,27 @@ class AttentionTest(parameterized.TestCase):
           deterministic=True,
           model_mode=MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      usp_grad = jax.jit(jax.grad(usp_loss, argnums=1))(usp_state, lnx, decoder_segment_ids, decoder_positions)
+      (_, mha_generic_flash_cp_output), usp_grad = jax.jit(jax.value_and_grad(usp_loss, argnums=1, has_aux=True))(
+          usp_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      mha_generic_flash_cp_output = max_utils.reorder_sequence(
+          tensor=mha_generic_flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
+    mha_generic_flash_cp_output = jax.device_get(mha_generic_flash_cp_output)
     usp_grad = jax.device_get(usp_grad)
 
+    self.assertTrue(
+        jax.numpy.allclose(mha_generic_output, mha_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="Logits from generic dot product and flash attention + USP context parallelism are not close. "
+        f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
+    )
     self.assertTrue(
         jax.numpy.allclose(generic_grad, usp_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + USP context parallelism are not close. "
@@ -3594,7 +3532,6 @@ class AttentionTest(parameterized.TestCase):
           hlo_test_utils.attention_sequence_all_gather_lines(hlo_text, (full_sequence_length,), dtypes=("s32",)), 0
       )
 
-  @pytest.mark.tpu_only
   def test_dot_product_cache_axis_order(self):
     all_axis_orders = tuple(itertools.permutations(range(4)))
     for axis_order in random.choices(all_axis_orders, k=2):
@@ -3652,22 +3589,26 @@ class AttentionTest(parameterized.TestCase):
         model_mode=MODEL_MODE_PREFILL,
         rngs=self.nnx_rng,
     )
-    attention_w_layout_full, _ = attention_w_layout(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
 
-    attention_w_layout_prefill, _ = attention_w_layout(
+    @nnx.jit(static_argnames=("model_mode",))
+    def run_attn(mod, x, seg, pos, model_mode):
+      return mod(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )[0]
+
+    attention_w_layout_full = run_attn(attention_w_layout, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN)
+
+    attention_w_layout_prefill = run_attn(
+        attention_w_layout,
         lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+        decoder_segment_ids_prefill,
+        decoder_positions_prefill,
+        MODEL_MODE_PREFILL,
     )
     self.assertTrue(
         jax.numpy.allclose(
@@ -3683,12 +3624,8 @@ class AttentionTest(parameterized.TestCase):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
 
-      attention_w_layout_idx, _ = attention_w_layout(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      attention_w_layout_idx = run_attn(
+          attention_w_layout, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE
       )
 
       attention_w_layout_full_this_idx = attention_w_layout_full[:, idx : idx + 1, :]
@@ -3699,7 +3636,6 @@ class AttentionTest(parameterized.TestCase):
           )
       )
 
-  @pytest.mark.tpu_only
   def test_dot_product_reshape_q(self):
     for compute_axis_order in [(0, 1, 2, 3), (0, 2, 1, 3)]:
       self._dot_product_attention_reshape_q(
@@ -3767,31 +3703,31 @@ class AttentionTest(parameterized.TestCase):
     attention_wo_reshape_q_state = nnx.state(attention_wo_reshape_q)
     nnx.update(attention_w_reshape_q, attention_wo_reshape_q_state)
 
-    attention_wo_reshape_q_full, _ = attention_wo_reshape_q(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    @nnx.jit(static_argnames=("model_mode",))
+    def run_attn(mod, x, seg, pos, model_mode):
+      return mod(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )[0]
+
+    attention_wo_reshape_q_full = run_attn(
+        attention_wo_reshape_q, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN
     )
 
-    attention_w_reshape_q_full, _ = attention_w_reshape_q(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    attention_w_reshape_q_full = run_attn(
+        attention_w_reshape_q, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN
     )
 
-    attention_wo_reshape_q_prefill, _ = attention_wo_reshape_q(
+    attention_wo_reshape_q_prefill = run_attn(
+        attention_wo_reshape_q,
         lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+        decoder_segment_ids_prefill,
+        decoder_positions_prefill,
+        MODEL_MODE_PREFILL,
     )
     self.assertTrue(
         jax.numpy.allclose(
@@ -3803,13 +3739,12 @@ class AttentionTest(parameterized.TestCase):
         )
     )
 
-    attention_w_reshape_q_prefill, _ = attention_w_reshape_q(
+    attention_w_reshape_q_prefill = run_attn(
+        attention_w_reshape_q,
         lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+        decoder_segment_ids_prefill,
+        decoder_positions_prefill,
+        MODEL_MODE_PREFILL,
     )
     self.assertTrue(
         jax.numpy.allclose(
@@ -3844,12 +3779,8 @@ class AttentionTest(parameterized.TestCase):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
 
-      attention_wo_reshape_q_idx, _ = attention_wo_reshape_q(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      attention_wo_reshape_q_idx = run_attn(
+          attention_wo_reshape_q, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE
       )
 
       attention_wo_reshape_q_full_this_idx = attention_wo_reshape_q_full[:, idx : idx + 1, :]
@@ -3860,12 +3791,8 @@ class AttentionTest(parameterized.TestCase):
           )
       )
 
-      attention_w_reshape_q_idx, _ = attention_w_reshape_q(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      attention_w_reshape_q_idx = run_attn(
+          attention_w_reshape_q, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE
       )
 
       attention_w_reshape_q_full_this_idx = attention_w_reshape_q_full[:, idx : idx + 1, :]
@@ -4256,6 +4183,9 @@ class MLATest(attention_test_util.MLATestBase):
       "per_device_batch_size": 1.0,
       "run_name": "test",
       "enable_checkpointing": False,
+      "base_emb_dim": 256,
+      "base_num_query_heads": 4,
+      "base_num_kv_heads": 4,
       "max_target_length": 32,
       "max_prefill_predict_length": 16,
       "attention_type": AttentionType.MLA.value,
@@ -4312,12 +4242,13 @@ class MLATest(attention_test_util.MLATestBase):
           "graphdef": generic_graphdef,
           "state": generic_state,
           "output": None,
+          "output_jit": None,
           "grad": None,
       }
       cache[key] = entry
     generic_graphdef = entry["graphdef"]
-    if need_grad and entry["grad"] is None:
-      if entry["output"] is None and not use_indexer:
+    if need_grad:
+      if entry["grad"] is None:
 
         def generic_loss_with_aux(x, st, seg, pos):
           """Computes mean-squared MLA dot-product loss and returns the output as aux."""
@@ -4334,28 +4265,15 @@ class MLATest(attention_test_util.MLATestBase):
         (_, generic_output), generic_grad = jax.jit(jax.value_and_grad(generic_loss_with_aux, argnums=0, has_aux=True))(
             entry["lnx"], entry["state"], entry["decoder_segment_ids"], entry["decoder_positions"]
         )
-        entry["output"] = jax.device_get(generic_output)
+        entry["output_jit"] = jax.device_get(generic_output)
         entry["grad"] = jax.device_get(generic_grad)
-      else:
+        if not use_indexer and entry["output"] is None:
+          entry["output"] = entry["output_jit"]
+      # Return the jitted forward output so jitted CP value_and_grad callers match execution mode
+      # (for use_indexer=True, bf16 top_k ties can differ between eager and jitted lowering).
+      return {**entry, "output": entry["output_jit"]}
 
-        def generic_loss(x, st, seg, pos):
-          """Computes mean-squared MLA dot-product loss for input-gradient reference."""
-          output, _ = nnx.merge(generic_graphdef, st)(
-              x,
-              x,
-              decoder_segment_ids=seg,
-              inputs_positions=pos,
-              deterministic=True,
-              model_mode=MODEL_MODE_TRAIN,
-          )
-          return jnp.mean(output.astype(jnp.float32) ** 2)
-
-        entry["grad"] = jax.device_get(
-            jax.jit(jax.grad(generic_loss, argnums=0))(
-                entry["lnx"], entry["state"], entry["decoder_segment_ids"], entry["decoder_positions"]
-            )
-        )
-    elif not need_grad and entry["output"] is None:
+    if entry["output"] is None:
       if use_indexer:
         generic_output, _ = nnx.merge(generic_graphdef, entry["state"])(
             entry["lnx"],
@@ -4383,7 +4301,6 @@ class MLATest(attention_test_util.MLATestBase):
       {"testcase_name": "RoPE_Yarn_Autoregression", "rope_type": "yarn"},
       {"testcase_name": "Default_Autoregression", "rope_type": "default"},
   )
-  @pytest.mark.tpu_only
   def test_mla_autoregression(self, rope_type):
     cfg, mla = self.init_mla(self.config_arguments, rope_type)
     prefill_length = cfg.max_prefill_predict_length
@@ -4428,7 +4345,6 @@ class MLATest(attention_test_util.MLATestBase):
       {"testcase_name": "prefill_less_than_topk", "prefill_len": 4, "target_len": 12},
       {"testcase_name": "prefill_greater_than_topk", "prefill_len": 12, "target_len": 16},
   )
-  @pytest.mark.tpu_only
   def test_indexer_autoregression(self, prefill_len, target_len):
     config_arguments = self.config_arguments.copy()
     config_arguments.update(
@@ -4653,6 +4569,9 @@ class MLATest(attention_test_util.MLATestBase):
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -4740,104 +4659,15 @@ class MLATest(attention_test_util.MLATestBase):
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_ring_context_parallel(self, context_parallel_load_balance):
-    """Test equivalence between dot_product and flash attention + ring context parallelism"""
+    """Tests forward logits and input-gradient parity between dot_product and MLA ring flash CP."""
 
     config_arguments = {
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
-        "max_target_length": 512,
-        "sa_block_q": 128,
-        "sa_block_kv": 128,
-        "sa_block_kv_compute": 128,
-        "sa_block_q_dkv": 128,
-        "sa_block_kv_dkv": 128,
-        "sa_block_kv_dkv_compute": 128,
-        "attention_type": AttentionType.MLA.value,
-        "q_lora_rank": 4,
-        "kv_lora_rank": 4,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "dtype": "float32",
-    }
-
-    ref = self._get_mla_cp_generic_ref(config_arguments, structured_data=False, need_grad=False)
-    cfg = ref["cfg"]
-    lnx = ref["lnx"]
-    decoder_segment_ids = ref["decoder_segment_ids"]
-    decoder_positions = ref["decoder_positions"]
-    mla_generic_output = ref["output"]
-    generic_state = ref["state"]
-
-    cfg_cp = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **config_arguments,
-        attention="flash",
-        rope_type=cfg.rope_type,
-        context_parallel_strategy="ring",
-        context_parallel_load_balance=context_parallel_load_balance,
-        ici_context_parallelism=2,
-        use_tokamax_splash=True,
-        use_jax_splash=False,
-        packing=False,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      attention_as_mla_flash_cp = MLA(
-          config=cfg_cp,
-          num_query_heads=cfg_cp.num_query_heads,
-          num_kv_heads=cfg_cp.num_kv_heads,
-          head_dim=cfg_cp.head_dim,
-          inputs_q_shape=lnx.shape,
-          inputs_kv_shape=lnx.shape,
-          max_target_length=cfg_cp.max_target_length,
-          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
-          mesh=mesh_cp,
-          attention_kernel="flash",
-          dtype=cfg_cp.dtype,
-          dropout_rate=cfg_cp.dropout_rate,
-          attention_type=AttentionType(cfg_cp.attention_type),
-          q_lora_rank=cfg_cp.q_lora_rank,
-          kv_lora_rank=cfg_cp.kv_lora_rank,
-          qk_nope_head_dim=cfg_cp.qk_nope_head_dim,
-          qk_rope_head_dim=cfg_cp.qk_rope_head_dim,
-          v_head_dim=cfg_cp.v_head_dim,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=self.nnx_rng,
-      )
-    nnx.update(attention_as_mla_flash_cp, generic_state)
-
-    mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mla_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
-
-    self.assertTrue(
-        jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
-        msg="MLA logits from generic dot product and flash attention + ring context parallelism are not close. "
-        f"context_parallel_load_balance={context_parallel_load_balance}.",
-    )
-
-  @parameterized.named_parameters(
-      {"testcase_name": "no_load_balance", "context_parallel_load_balance": False},
-      {"testcase_name": "load_balance", "context_parallel_load_balance": True},
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_ring_context_parallel_grad(self, context_parallel_load_balance):
-    """Test gradient equivalence between dot_product and flash attention + ring context parallelism"""
-
-    config_arguments = {
-        "per_device_batch_size": 1.0,
-        "run_name": "test",
-        "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -4859,6 +4689,7 @@ class MLATest(attention_test_util.MLATestBase):
     lnx = ref["lnx"]
     decoder_segment_ids = ref["decoder_segment_ids"]
     decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
     generic_grad = ref["grad"]
 
     cfg_cp = pyconfig.initialize(
@@ -4916,12 +4747,27 @@ class MLATest(attention_test_util.MLATestBase):
           deterministic=True,
           model_mode=MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ring_grad = jax.jit(jax.grad(ring_loss, argnums=0))(lnx, ring_state, decoder_segment_ids, decoder_positions)
+      (_, mla_generic_flash_cp_output), ring_grad = jax.jit(jax.value_and_grad(ring_loss, argnums=0, has_aux=True))(
+          lnx, ring_state, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      mla_generic_flash_cp_output = max_utils.reorder_sequence(
+          tensor=mla_generic_flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
+    mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
     ring_grad = jax.device_get(ring_grad)
 
+    self.assertTrue(
+        jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="MLA logits from generic dot product and flash attention + ring context parallelism are not close. "
+        f"context_parallel_load_balance={context_parallel_load_balance}.",
+    )
     self.assertTrue(
         jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="MLA input gradients from generic dot product and flash attention + ring context parallelism are not close. "
@@ -4951,6 +4797,9 @@ class MLATest(attention_test_util.MLATestBase):
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "attention_type": AttentionType.MLA.value,
         "use_indexer": True,
@@ -5036,12 +4885,14 @@ class MLATest(attention_test_util.MLATestBase):
           "context_parallel_load_balance": False,
           "ici_context_parallelism": 2,
           "indexer_topk": 256,
+          "check_grad": True,
       },
       {
           "testcase_name": "lb_cp4_smallk",
           "context_parallel_load_balance": True,
           "ici_context_parallelism": 4,
           "indexer_topk": 32,
+          "check_grad": True,
       },
       {
           "testcase_name": "no_lb_cp2_seq384",
@@ -5049,17 +4900,26 @@ class MLATest(attention_test_util.MLATestBase):
           "ici_context_parallelism": 2,
           "indexer_topk": 256,
           "max_target_length": 384,
+          "check_grad": False,
       },
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_context_parallel_with_indexer(
-      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256, max_target_length=512
+      self,
+      context_parallel_load_balance,
+      ici_context_parallelism=2,
+      indexer_topk=256,
+      max_target_length=512,
+      check_grad=True,
   ):
-    """Test equivalence between dot_product MLA + Indexer and all-gather flash attention + context parallelism + Indexer"""
+    """Tests forward logits (and input gradients) for all-gather flash CP MLA + Indexer."""
     config_arguments = {
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": max_target_length,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -5080,127 +4940,13 @@ class MLATest(attention_test_util.MLATestBase):
     }
 
     ref = self._get_mla_cp_generic_ref(
-        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=False
+        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=check_grad
     )
     cfg = ref["cfg"]
     lnx = ref["lnx"]
     decoder_segment_ids = ref["decoder_segment_ids"]
     decoder_positions = ref["decoder_positions"]
     mla_generic_output = ref["output"]
-    generic_state = ref["state"]
-
-    cfg_cp = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **config_arguments,
-        attention="flash",
-        rope_type=cfg.rope_type,
-        context_parallel_strategy="all_gather",
-        context_parallel_load_balance=context_parallel_load_balance,
-        ici_context_parallelism=ici_context_parallelism,
-        use_tokamax_splash=True,
-        use_jax_splash=False,
-        packing=False,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      attention_as_mla_flash_cp = MLA(
-          config=cfg_cp,
-          num_query_heads=cfg_cp.num_query_heads,
-          num_kv_heads=cfg_cp.num_kv_heads,
-          head_dim=cfg_cp.head_dim,
-          inputs_q_shape=lnx.shape,
-          inputs_kv_shape=lnx.shape,
-          max_target_length=cfg_cp.max_target_length,
-          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
-          mesh=mesh_cp,
-          attention_kernel="flash",
-          dtype=cfg_cp.dtype,
-          dropout_rate=cfg_cp.dropout_rate,
-          attention_type=AttentionType(cfg_cp.attention_type),
-          q_lora_rank=cfg_cp.q_lora_rank,
-          kv_lora_rank=cfg_cp.kv_lora_rank,
-          qk_nope_head_dim=cfg_cp.qk_nope_head_dim,
-          qk_rope_head_dim=cfg_cp.qk_rope_head_dim,
-          v_head_dim=cfg_cp.v_head_dim,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=self.nnx_rng,
-      )
-    nnx.update(attention_as_mla_flash_cp, generic_state)
-
-    mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mla_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
-
-    tol = 1e-02 if context_parallel_load_balance else 2e-02
-    self.assertTrue(
-        jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=tol, atol=tol, equal_nan=False),
-        msg=(
-            "MLA+Indexer logits from generic dot product and flash attention + all-gather context parallelism are not"
-            f" close. context_parallel_load_balance={context_parallel_load_balance}."
-        ),
-    )
-
-  @parameterized.named_parameters(
-      {
-          "testcase_name": "no_lb_cp2",
-          "context_parallel_load_balance": False,
-          "ici_context_parallelism": 2,
-          "indexer_topk": 256,
-      },
-      {
-          "testcase_name": "lb_cp4_smallk",
-          "context_parallel_load_balance": True,
-          "ici_context_parallelism": 4,
-          "indexer_topk": 32,
-      },
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_context_parallel_grad_with_indexer(
-      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256
-  ):
-    """Test gradient equivalence between dot_product and flash attention + all-gather context parallelism with Indexer.
-
-    This path uses the custom VJP of flash_attention_block_masked, so the
-    forward test above does not cover its backward pass.
-    """
-    config_arguments = {
-        "per_device_batch_size": 1.0,
-        "run_name": "test",
-        "enable_checkpointing": False,
-        "max_target_length": 512,
-        "sa_block_q": 128,
-        "sa_block_kv": 128,
-        "sa_block_kv_compute": 128,
-        "sa_block_q_dkv": 128,
-        "sa_block_kv_dkv": 128,
-        "sa_block_kv_dkv_compute": 128,
-        "attention_type": AttentionType.MLA.value,
-        "use_indexer": True,
-        "indexer_loss_scaling_factor": 0.1,
-        "indexer_topk": indexer_topk,
-        "q_lora_rank": 4,
-        "kv_lora_rank": 4,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "dtype": "float32",
-    }
-
-    ref = self._get_mla_cp_generic_ref(
-        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=True
-    )
-    cfg = ref["cfg"]
-    lnx = ref["lnx"]
-    decoder_segment_ids = ref["decoder_segment_ids"]
-    decoder_positions = ref["decoder_positions"]
     generic_grad = ref["grad"]
 
     cfg_cp = pyconfig.initialize(
@@ -5241,34 +4987,65 @@ class MLATest(attention_test_util.MLATestBase):
           rngs=self.nnx_rng,
       )
     nnx.update(attention_as_mla_flash_cp, ref["state"])
-    cp_graphdef, cp_state = nnx.split(attention_as_mla_flash_cp)
+    tol = 1e-02 if context_parallel_load_balance else 2e-02
 
-    def cp_loss(x, st, seg, pos):
-      if context_parallel_load_balance:
-        context_parallel_size = cfg_cp.ici_context_parallelism
-        x = max_utils.reorder_sequence(x, cp_size=context_parallel_size)
-        seg = max_utils.reorder_sequence(seg, cp_size=context_parallel_size)
-        pos = max_utils.reorder_sequence(pos, cp_size=context_parallel_size)
-      cp_merged = nnx.merge(cp_graphdef, st)
-      output, _ = cp_merged(
-          x,
-          x,
-          decoder_segment_ids=seg,
-          inputs_positions=pos,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
+    if check_grad:
+      cp_graphdef, cp_state = nnx.split(attention_as_mla_flash_cp)
+
+      def cp_loss(x, st, seg, pos):
+        """Computes mean-squared MLA CP loss and returns the forward output as aux."""
+        if context_parallel_load_balance:
+          context_parallel_size = cfg_cp.ici_context_parallelism
+          x = max_utils.reorder_sequence(x, cp_size=context_parallel_size)
+          seg = max_utils.reorder_sequence(seg, cp_size=context_parallel_size)
+          pos = max_utils.reorder_sequence(pos, cp_size=context_parallel_size)
+        cp_merged = nnx.merge(cp_graphdef, st)
+        output, _ = cp_merged(
+            x,
+            x,
+            decoder_segment_ids=seg,
+            inputs_positions=pos,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+        return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+      with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+        (_, mla_generic_flash_cp_output), cp_grad = jax.jit(jax.value_and_grad(cp_loss, argnums=0, has_aux=True))(
+            lnx, cp_state, decoder_segment_ids, decoder_positions
+        )
+      if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+        mla_generic_flash_cp_output = max_utils.reorder_sequence(
+            tensor=mla_generic_flash_cp_output,
+            cp_size=cfg_cp.ici_context_parallelism,
+            seq_dim=1,
+            to_contiguous=True,
+        )
+      mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
+      cp_grad = jax.device_get(cp_grad)
+      self.assertTrue(
+          jax.numpy.allclose(generic_grad, cp_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
+          msg=(
+              "MLA+Indexer input gradients from generic dot product and flash attention + all-gather context"
+              f" parallelism are not close. context_parallel_load_balance={context_parallel_load_balance}."
+          ),
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      cp_grad = jax.jit(jax.grad(cp_loss, argnums=0))(lnx, cp_state, decoder_segment_ids, decoder_positions)
-    cp_grad = jax.device_get(cp_grad)
+    else:
+      mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
+          cfg_cp,
+          mesh_cp,
+          attention_as_mla_flash_cp,
+          lnx,
+          decoder_segment_ids,
+          decoder_positions,
+      )
+      mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
 
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, cp_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
+        jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=tol, atol=tol, equal_nan=False),
         msg=(
-            "MLA+Indexer input gradients from generic dot product and flash attention + all-gather context"
-            f" parallelism are not close. context_parallel_load_balance={context_parallel_load_balance}."
+            "MLA+Indexer logits from generic dot product and flash attention + all-gather context parallelism are not"
+            f" close. context_parallel_load_balance={context_parallel_load_balance}."
         ),
     )
 
@@ -5290,120 +5067,14 @@ class MLATest(attention_test_util.MLATestBase):
   def test_tpu_flash_attention_ring_context_parallel_with_indexer(
       self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256
   ):
-    """Test equivalence between dot_product MLA + Indexer and flash attention + ring context parallelism + Indexer"""
+    """Tests forward logits and input gradients for ring flash CP MLA + Indexer."""
     config_arguments = {
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
-        "max_target_length": 512,
-        "sa_block_q": 128,
-        "sa_block_kv": 128,
-        "sa_block_kv_compute": 128,
-        "sa_block_q_dkv": 128,
-        "sa_block_kv_dkv": 128,
-        "sa_block_kv_dkv_compute": 128,
-        "attention_type": AttentionType.MLA.value,
-        "use_indexer": True,
-        "indexer_loss_scaling_factor": 0.1,
-        "indexer_topk": indexer_topk,
-        "q_lora_rank": 4,
-        "kv_lora_rank": 4,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "dtype": "float32",
-    }
-
-    ref = self._get_mla_cp_generic_ref(
-        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=False
-    )
-    cfg = ref["cfg"]
-    lnx = ref["lnx"]
-    decoder_segment_ids = ref["decoder_segment_ids"]
-    decoder_positions = ref["decoder_positions"]
-    mla_generic_output = ref["output"]
-    generic_state = ref["state"]
-
-    cfg_cp = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **config_arguments,
-        attention="flash",
-        rope_type=cfg.rope_type,
-        context_parallel_strategy="ring",
-        context_parallel_load_balance=context_parallel_load_balance,
-        ici_context_parallelism=ici_context_parallelism,
-        use_tokamax_splash=True,
-        use_jax_splash=False,
-        packing=False,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      attention_as_mla_flash_cp = MLA(
-          config=cfg_cp,
-          num_query_heads=cfg_cp.num_query_heads,
-          num_kv_heads=cfg_cp.num_kv_heads,
-          head_dim=cfg_cp.head_dim,
-          inputs_q_shape=lnx.shape,
-          inputs_kv_shape=lnx.shape,
-          max_target_length=cfg_cp.max_target_length,
-          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
-          mesh=mesh_cp,
-          attention_kernel="flash",
-          dtype=cfg_cp.dtype,
-          dropout_rate=cfg_cp.dropout_rate,
-          attention_type=AttentionType(cfg_cp.attention_type),
-          q_lora_rank=cfg_cp.q_lora_rank,
-          kv_lora_rank=cfg_cp.kv_lora_rank,
-          qk_nope_head_dim=cfg_cp.qk_nope_head_dim,
-          qk_rope_head_dim=cfg_cp.qk_rope_head_dim,
-          v_head_dim=cfg_cp.v_head_dim,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=self.nnx_rng,
-      )
-    nnx.update(attention_as_mla_flash_cp, generic_state)
-
-    mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mla_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
-
-    tol = 1e-02 if context_parallel_load_balance else 2e-02
-    self.assertTrue(
-        jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=tol, atol=tol, equal_nan=False),
-        msg="MLA+Indexer logits from generic dot product and flash attention + ring context parallelism are not close. "
-        f"context_parallel_load_balance={context_parallel_load_balance}.",
-    )
-
-  @parameterized.named_parameters(
-      {
-          "testcase_name": "no_lb_cp2",
-          "context_parallel_load_balance": False,
-          "ici_context_parallelism": 2,
-          "indexer_topk": 256,
-      },
-      {
-          "testcase_name": "lb_cp4_smallk",
-          "context_parallel_load_balance": True,
-          "ici_context_parallelism": 4,
-          "indexer_topk": 32,
-      },
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_ring_context_parallel_grad_with_indexer(
-      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256
-  ):
-    """Test gradient equivalence between dot_product and flash attention + ring context parallelism with Indexer"""
-    config_arguments = {
-        "per_device_batch_size": 1.0,
-        "run_name": "test",
-        "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -5430,6 +5101,7 @@ class MLATest(attention_test_util.MLATestBase):
     lnx = ref["lnx"]
     decoder_segment_ids = ref["decoder_segment_ids"]
     decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
     generic_grad = ref["grad"]
 
     cfg_cp = pyconfig.initialize(
@@ -5487,12 +5159,28 @@ class MLATest(attention_test_util.MLATestBase):
           deterministic=True,
           model_mode=MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ring_grad = jax.jit(jax.grad(ring_loss, argnums=0))(lnx, ring_state, decoder_segment_ids, decoder_positions)
+      (_, mla_generic_flash_cp_output), ring_grad = jax.jit(jax.value_and_grad(ring_loss, argnums=0, has_aux=True))(
+          lnx, ring_state, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      mla_generic_flash_cp_output = max_utils.reorder_sequence(
+          tensor=mla_generic_flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
+    mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
     ring_grad = jax.device_get(ring_grad)
 
+    tol = 1e-02 if context_parallel_load_balance else 2e-02
+    self.assertTrue(
+        jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=tol, atol=tol, equal_nan=False),
+        msg="MLA+Indexer logits from generic dot product and flash attention + ring context parallelism are not close. "
+        f"context_parallel_load_balance={context_parallel_load_balance}.",
+    )
     self.assertTrue(
         jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg=(
@@ -6412,7 +6100,6 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
     self.assertEqual(new_cache[0].shape, conv_state.shape)
     self.assertEqual(new_cache[1].shape, recurrent_state.shape)
 
-  @pytest.mark.tpu_only
   def test_autoregression(self):
     cfg = self.cfg
     prefill_length = cfg.max_prefill_predict_length
@@ -6431,19 +6118,17 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
         rngs=self.nnx_rng,
     )
 
+    @nnx.jit(static_argnames=("model_mode",))
+    def run_gdn(mod, x, model_mode):
+      return mod(x, model_mode=model_mode)[0]
+
     # 3. Full / Train mode
-    gdn_full, _ = gdn(
-        lnx,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    gdn_full = run_gdn(gdn, lnx, MODEL_MODE_TRAIN)
 
     # 4. Prefill mode
     lnx_prefill = lnx[:, 0:prefill_length, :]
 
-    gdn_prefill, _ = gdn(
-        lnx_prefill,
-        model_mode=MODEL_MODE_PREFILL,
-    )
+    gdn_prefill = run_gdn(gdn, lnx_prefill, MODEL_MODE_PREFILL)
 
     self.assertTrue(
         jax.numpy.allclose(gdn_prefill, gdn_full[:, :prefill_length, :], rtol=1e-02, atol=1e-02, equal_nan=False)
@@ -6453,10 +6138,7 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
     for idx in range(prefill_length, min(prefill_length + 4, decode_total_length)):
       lnx_idx = lnx[:, idx : idx + 1, :]
 
-      gdn_idx, _ = gdn(
-          lnx_idx,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
+      gdn_idx = run_gdn(gdn, lnx_idx, MODEL_MODE_AUTOREGRESSIVE)
 
       gdn_full_this_idx = gdn_full[:, idx : idx + 1, :]
       self.assertEqual(gdn_full_this_idx.shape, gdn_idx.shape)
@@ -7120,12 +6802,12 @@ class CompressedAttentionTest(parameterized.TestCase):
         "max_prefill_predict_length": max_target_length,
         "attention_type": AttentionType.COMPRESSED.value,
         "head_dim": 128,
-        "q_lora_rank": 256,
-        "kv_lora_rank": 256,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 32,
         "dtype": "float32",
         "use_tokamax_splash": True,
         "o_groups": 2,
-        "o_lora_rank": 256,
+        "o_lora_rank": 32,
         "compressed_rope_max_timescale": 160000,
         "rope_max_timescale": 10000,
         "qk_rope_head_dim": 64,
@@ -7171,18 +6853,24 @@ class CompressedAttentionTest(parameterized.TestCase):
           "l2": 32,
       },
       {
-          "testcase_name": "csa_flash",
-          "compress_ratio": 4,
-          "attention_kernel": "flash",
-          "l1": 64,
-          "l2": 64,
-      },
-      {
           "testcase_name": "hca_dot_product",
           "compress_ratio": 128,
           "attention_kernel": "dot_product",
           "l1": 128,
           "l2": 128,
+      },
+  )
+  def test_packed_vs_unpacked_equivalence_dot_product(self, compress_ratio, attention_kernel, l1, l2):
+    """Asserts numerical equivalence between packed and unpacked dot_product CompressedAttention."""
+    self._assert_packed_vs_unpacked_equivalence(compress_ratio, attention_kernel, l1, l2)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "csa_flash",
+          "compress_ratio": 4,
+          "attention_kernel": "flash",
+          "l1": 64,
+          "l2": 64,
       },
       {
           "testcase_name": "hca_flash",
@@ -7194,7 +6882,11 @@ class CompressedAttentionTest(parameterized.TestCase):
   )
   @pytest.mark.tpu_only
   def test_packed_vs_unpacked_equivalence(self, compress_ratio, attention_kernel, l1, l2):
-    """Asserts bitwise/numerical equivalence between packed and independent unpacked forward passes."""
+    """Asserts numerical equivalence between packed and unpacked flash CompressedAttention."""
+    self._assert_packed_vs_unpacked_equivalence(compress_ratio, attention_kernel, l1, l2)
+
+  def _assert_packed_vs_unpacked_equivalence(self, compress_ratio, attention_kernel, l1, l2):
+    """Runs packed vs independent unpacked forward passes and checks document isolation."""
     total_len = l1 + l2
 
     cfg = self._get_test_config(
@@ -7298,12 +6990,12 @@ class CompressedAttentionTest(parameterized.TestCase):
         "max_prefill_predict_length": target_length,
         "attention_type": AttentionType.COMPRESSED.value,
         "head_dim": 128,
-        "q_lora_rank": 256,
-        "kv_lora_rank": 256,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 32,
         "dtype": "float32",
         "use_tokamax_splash": True,
         "o_groups": 2,
-        "o_lora_rank": 256,
+        "o_lora_rank": 32,
         "compressed_rope_max_timescale": 160000,
         "rope_max_timescale": 10000,
         "qk_rope_head_dim": 64,

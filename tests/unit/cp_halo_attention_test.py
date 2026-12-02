@@ -39,7 +39,6 @@ from maxtext.layers import attention_op
 from maxtext.layers import attentions
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
-from tests.utils import attention_test_util
 from tests.utils import hlo_test_utils
 from tests.utils import test_helpers
 
@@ -415,6 +414,9 @@ class CpHaloAttentionTest(parameterized.TestCase):
       "per_device_batch_size": 1.0,
       "run_name": "test_cp_halo",
       "enable_checkpointing": False,
+      "base_emb_dim": 512,
+      "base_num_query_heads": 4,
+      "base_num_kv_heads": 4,
       "max_target_length": 1024,
       "sliding_window_size": 128,
       "sa_block_q": 128,
@@ -530,7 +532,7 @@ class CpHaloAttentionTest(parameterized.TestCase):
       )
     return attention_flash_cp
 
-  def _get_halo_generic_ref(self, cfg_cp, packing, need_grad=False):
+  def _get_halo_generic_ref(self, cfg_cp, packing):
     """Returns cached (lnx, seg, pos, generic_state, output, grad) for the sliding-window dot_product reference."""
     cache = getattr(self.__class__, "_halo_generic_cache", {})
     key = (str(cfg_cp.dtype), packing)
@@ -569,21 +571,7 @@ class CpHaloAttentionTest(parameterized.TestCase):
       cache[key] = entry
       setattr(self.__class__, "_halo_generic_cache", cache)
 
-    if not need_grad and entry["output"] is None:
-      gdef, state = nnx.split(entry["module"])
-      out, _ = jax.jit(
-          lambda st, x, seg, pos: nnx.merge(gdef, st)(
-              x,
-              x,
-              decoder_segment_ids=seg,
-              inputs_positions=pos,
-              deterministic=True,
-              model_mode=common_types.MODEL_MODE_TRAIN,
-          )
-      )(state, entry["lnx"], entry["seg"], entry["pos"])
-      entry["output"] = jax.device_get(out)
-
-    if need_grad and entry["grad"] is None:
+    if entry["grad"] is None:
       gdef, state = nnx.split(entry["module"])
 
       @jax.jit
@@ -618,7 +606,7 @@ class CpHaloAttentionTest(parameterized.TestCase):
       context_parallel_load_balance,
       packing,
   ):
-    """Tests forward parity between dot_product and flash attention + halo CP."""
+    """Tests forward output and input-gradient parity between dot_product and flash halo CP."""
     cfg_cp = self._halo_test_config(
         ici_context_parallelism,
         context_parallel_load_balance=context_parallel_load_balance,
@@ -626,56 +614,8 @@ class CpHaloAttentionTest(parameterized.TestCase):
     )
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, generic_output, _ = self._get_halo_generic_ref(
-        cfg_cp, packing=packing, need_grad=False
-    )
-    attention_flash_cp = self._halo_test_modules(cfg_cp, mesh_cp, lnx)
-    nnx.update(attention_flash_cp, generic_state)
-
-    flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    flash_cp_output = jax.device_get(flash_cp_output)
-
-    np.testing.assert_allclose(
-        generic_output,
-        flash_cp_output,
-        rtol=1e-02,
-        atol=1e-02,
-        equal_nan=False,
-        err_msg=(
-            "Logits from generic dot product and flash attention + halo context"
-            " parallelism are not close."
-            f" ici_context_parallelism={ici_context_parallelism},"
-            f" context_parallel_load_balance={context_parallel_load_balance},"
-            f" packing={packing}."
-        ),
-    )
-
-  @parameterized.named_parameters(*_HALO_CP_TEST_CASES)
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_halo_context_parallel_grad(
-      self,
-      ici_context_parallelism,
-      context_parallel_load_balance,
-      packing,
-  ):
-    """Tests input-gradient parity between dot_product and flash halo CP."""
-    cfg_cp = self._halo_test_config(
-        ici_context_parallelism,
-        context_parallel_load_balance=context_parallel_load_balance,
-        packing=packing,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_halo_generic_ref(
-        cfg_cp, packing=packing, need_grad=True
+    lnx, decoder_segment_ids, decoder_positions, generic_state, generic_output, generic_grad = self._get_halo_generic_ref(
+        cfg_cp, packing=packing
     )
     attention_flash_cp = self._halo_test_modules(cfg_cp, mesh_cp, lnx)
     nnx.update(attention_flash_cp, generic_state)
@@ -698,15 +638,39 @@ class CpHaloAttentionTest(parameterized.TestCase):
           deterministic=True,
           model_mode=common_types.MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with (
         jax.set_mesh(mesh_cp),
         nn_partitioning.axis_rules(cfg_cp.logical_axis_rules),
     ):
-      halo_grad = jax.jit(jax.grad(halo_loss, argnums=1))(halo_state, lnx, decoder_segment_ids, decoder_positions)
+      (_, flash_cp_output), halo_grad = jax.jit(jax.value_and_grad(halo_loss, argnums=1, has_aux=True))(
+          halo_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      flash_cp_output = max_utils.reorder_sequence(
+          tensor=flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
+    flash_cp_output = jax.device_get(flash_cp_output)
     halo_grad = jax.device_get(halo_grad)
 
+    np.testing.assert_allclose(
+        generic_output,
+        flash_cp_output,
+        rtol=1e-02,
+        atol=1e-02,
+        equal_nan=False,
+        err_msg=(
+            "Logits from generic dot product and flash attention + halo context"
+            " parallelism are not close."
+            f" ici_context_parallelism={ici_context_parallelism},"
+            f" context_parallel_load_balance={context_parallel_load_balance},"
+            f" packing={packing}."
+        ),
+    )
     np.testing.assert_allclose(
         generic_grad,
         halo_grad,

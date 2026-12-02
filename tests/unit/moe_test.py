@@ -14,6 +14,7 @@
 """Mixture of Experts (MoE) tests."""
 
 import functools
+import hashlib
 import re
 from types import SimpleNamespace
 import unittest
@@ -1193,6 +1194,104 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
 _GMM_V2_SMALL_MLP_TILES = {f"{w}_tile_{p}_mlp_dim": 256 for w in ("wi", "wo") for p in ("fwd", "dlhs", "drhs")}
 
 
+def _get_routed_moe_expected_output(rng, hidden_states, cfg, mesh, cache=None):
+  """Retrieves expected output from Routed Mixture of Experts (optionally cached across identical configs)."""
+  key = None
+  if cache is not None:
+    key = (
+        jax.device_count(),
+        tuple(mesh.shape.items()),
+        tuple(np.asarray(rng).tolist()),
+        hidden_states.shape,
+        str(hidden_states.dtype),
+        hashlib.sha256(np.asarray(hidden_states).tobytes()).digest(),
+        cfg.num_experts,
+        cfg.num_experts_per_tok,
+        cfg.base_emb_dim,
+        cfg.base_mlp_dim,
+        cfg.mlp_dim,
+        str(cfg.dtype),
+        str(cfg.weight_dtype),
+        cfg.float32_gate_logits,
+        cfg.model_name,
+        tuple(cfg.mlp_activations),
+        cfg.routed_scaling_factor,
+        cfg.routed_score_func,
+        cfg.routed_bias,
+        cfg.shard_mode,
+        cfg.custom_mesh_and_rule,
+        cfg.dropout_rate,
+        cfg.fused_mlp,
+        cfg.matmul_precision,
+    )
+    if key in cache:
+      return cache[key]
+
+  model = get_moe_loop(
+      config=cfg,
+      mesh=mesh,
+      inputs_shape=hidden_states.shape,
+      num_experts=cfg.num_experts,
+      num_experts_per_tok=cfg.num_experts_per_tok,
+      kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+      kernel_axes=("embed", "mlp"),
+      dtype=jnp.float32,
+      weight_dtype=cfg.weight_dtype,
+  )
+  hidden_states_f32 = hidden_states.astype(jnp.float32)
+  variables = jax.jit(lambda: linen_wrappers.init_variables(model, {"params": rng, "dropout": rng}))()
+  output = jax.jit(model.apply)(variables, hidden_states_f32)  # pylint: disable=not-callable
+  result = (variables, jax.device_get(output.astype(cfg.dtype)))
+  if cache is not None:
+    cache[key] = result
+  return result
+
+
+def _get_routed_moe_output(variables, hidden_states, cfg, mesh):
+  """Retrieves output from RoutedMoE using weights converted from the reference loop."""
+  model = linen_wrappers.to_linen(
+      moe.RoutedMoE,
+      name="MoeBlock",
+      config=cfg,
+      num_experts=cfg.num_experts,
+      num_experts_per_tok=cfg.num_experts_per_tok,
+      mesh=mesh,
+      kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+      kernel_axes=("embed", "mlp"),
+      intermediate_dim=cfg.mlp_dim,
+      dtype=cfg.dtype,
+  )
+
+  # convert format of parameters
+  kernel = variables["params"]["gate"]["kernel"].value
+  kernel = kernel.astype(cfg.weight_dtype)
+
+  exp_wi_0 = []
+  exp_wi_1 = []
+  exp_wo = []
+
+  for i in range(cfg.num_experts):
+    tmp_wi_0 = variables["params"][f"mlp_{i}"]["wi_0"]["kernel"].value
+    tmp_wi_0 = jnp.reshape(tmp_wi_0, (1, cfg.base_emb_dim, cfg.base_mlp_dim))
+    tmp_wi_1 = variables["params"][f"mlp_{i}"]["wi_1"]["kernel"].value
+    tmp_wi_1 = jnp.reshape(tmp_wi_1, (1, cfg.base_emb_dim, cfg.base_mlp_dim))
+    tmp_wo = variables["params"][f"mlp_{i}"]["wo"]["kernel"].value
+    tmp_wo = jnp.reshape(tmp_wo, (1, cfg.base_mlp_dim, cfg.base_emb_dim))
+
+    exp_wi_0.append(tmp_wi_0)
+    exp_wi_1.append(tmp_wi_1)
+    exp_wo.append(tmp_wo)
+
+  wi_0 = jnp.concatenate(exp_wi_0, axis=0, dtype=cfg.weight_dtype)
+  wi_1 = jnp.concatenate(exp_wi_1, axis=0, dtype=cfg.weight_dtype)
+  wo = jnp.concatenate(exp_wo, axis=0, dtype=cfg.weight_dtype)
+
+  moe_variables = {"params": {"gate": {"kernel": kernel}, "wi_0": wi_0, "wi_1": wi_1, "wo": wo}}
+
+  output = jax.jit(model.apply)(moe_variables, hidden_states)  # pylint: disable=not-callable
+  return output
+
+
 class RoutedMoeTest(parameterized.TestCase):
   """Routed Mixture of Experts test."""
 
@@ -1576,112 +1675,6 @@ class RoutedMoeTest(parameterized.TestCase):
         )
     )
 
-  def get_expected_output(self, rng, hidden_states, cfg, mesh):
-    """Retrieve expected output from Routed Mixture of Experts."""
-    model = get_moe_loop(
-        config=cfg,
-        mesh=mesh,
-        inputs_shape=hidden_states.shape,
-        num_experts=cfg.num_experts,
-        num_experts_per_tok=cfg.num_experts_per_tok,
-        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-        kernel_axes=("embed", "mlp"),
-        dtype=jnp.float32,
-        weight_dtype=cfg.weight_dtype,
-    )
-    hidden_states_f32 = hidden_states.astype(jnp.float32)
-    variables = linen_wrappers.init_variables(model, {"params": rng, "dropout": rng})
-
-    output = jax.jit(model.apply)(variables, hidden_states_f32)  # pylint: disable=not-callable
-    return variables, output.astype(cfg.dtype)
-
-  def get_moe_output(self, variables, hidden_states, cfg, mesh):
-    """retrieve expected output from MoE"""
-    model = linen_wrappers.to_linen(
-        moe.RoutedMoE,
-        name="MoeBlock",
-        config=cfg,
-        num_experts=cfg.num_experts,
-        num_experts_per_tok=cfg.num_experts_per_tok,
-        mesh=mesh,
-        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-        kernel_axes=("embed", "mlp"),
-        intermediate_dim=cfg.mlp_dim,
-        dtype=cfg.dtype,
-    )
-
-    # convert format of parameters
-    kernel = variables["params"]["gate"]["kernel"].value
-    kernel = kernel.astype(cfg.weight_dtype)
-
-    exp_wi_0 = []
-    exp_wi_1 = []
-    exp_wo = []
-
-    for i in range(cfg.num_experts):
-      tmp_wi_0 = variables["params"][f"mlp_{i}"]["wi_0"]["kernel"].value
-      tmp_wi_0 = jnp.reshape(tmp_wi_0, (1, cfg.base_emb_dim, cfg.base_mlp_dim))
-      tmp_wi_1 = variables["params"][f"mlp_{i}"]["wi_1"]["kernel"].value
-      tmp_wi_1 = jnp.reshape(tmp_wi_1, (1, cfg.base_emb_dim, cfg.base_mlp_dim))
-      tmp_wo = variables["params"][f"mlp_{i}"]["wo"]["kernel"].value
-      tmp_wo = jnp.reshape(tmp_wo, (1, cfg.base_mlp_dim, cfg.base_emb_dim))
-
-      exp_wi_0.append(tmp_wi_0)
-      exp_wi_1.append(tmp_wi_1)
-      exp_wo.append(tmp_wo)
-
-    wi_0 = jnp.concatenate(exp_wi_0, axis=0, dtype=cfg.weight_dtype)
-    wi_1 = jnp.concatenate(exp_wi_1, axis=0, dtype=cfg.weight_dtype)
-    wo = jnp.concatenate(exp_wo, axis=0, dtype=cfg.weight_dtype)
-
-    moe_variables = {"params": {"gate": {"kernel": kernel}, "wi_0": wi_0, "wi_1": wi_1, "wo": wo}}
-
-    output = jax.jit(model.apply)(moe_variables, hidden_states)  # pylint: disable=not-callable
-    return output
-
-  @pytest.mark.tpu_only
-  @parameterized.named_parameters(
-      ("default", False),
-      # 64 top-k indices per device are far below the SparseCore kernel's minimum (16384 on TPU7x), so this covers the
-      # layer with the TensorCore top-k sum, not the kernel.
-      ("sc_gather_reduce_tensorcore_fallback", True),
-  )
-  def test_megablox(self, moe_sc_gather_reduce):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_megablox_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        moe_sc_gather_reduce=moe_sc_gather_reduce,
-        per_device_batch_size=1,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(1234)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-    actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-    assert_moe_close(actual_output, expected_output, cfg.dtype)
-
   @parameterized.named_parameters(
       # Routing weights move before wo, so the combine is a plain sum on unsort_and_sum.
       ("weights_before_wo", {}),
@@ -1771,136 +1764,6 @@ class RoutedMoeTest(parameterized.TestCase):
           g_on, g_off, rtol=0, atol=3e-2 * np.max(np.abs(g_off)) + 1e-8, err_msg=jax.tree_util.keystr(path)
       )
 
-  @pytest.mark.tpu_only
-  def test_ragged_dot(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_ragged_dot_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=False,
-        sparse_matmul=True,
-        per_device_batch_size=1,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(1234)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-    actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-    assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.gpu_only
-  def test_te_grouped_gemm(self):
-    """TransformerEngine grouped_dense matches dense MoE and ragged_dot.
-
-    8-expert top-2 SwiGLU routing (no expert bias) rather than GPT-OSS. TE v1
-    copies group_sizes D2H inside its FFI, so this requires one local device;
-    shrink Qwen3-MoE dims so the case stays a unit test on GPU.
-    """
-    _skip_unless_te_single_local_device(self)
-
-    def _build_cfg(use_te_grouped_gemm, run_name):
-      return pyconfig.initialize(
-          [None, get_test_config_path()],
-          run_name=run_name,
-          enable_checkpointing=False,
-          model_name="qwen3-30b-a3b",
-          num_experts=8,
-          num_experts_per_tok=2,
-          hardware="gpu",
-          override_model_config=True,
-          dtype="bfloat16",
-          megablox=False,
-          sparse_matmul=True,
-          use_te_grouped_gemm=use_te_grouped_gemm,
-          per_device_batch_size=2,
-          max_target_length=64,
-          base_emb_dim=256,
-          base_mlp_dim=256,
-          base_moe_mlp_dim=256,
-          float32_gate_logits=True,
-          skip_jax_distributed_system=True,
-      )
-
-    cfg_te = _build_cfg(True, "moe_block_te_grouped_gemm_test")
-    cfg_ragged = _build_cfg(False, "moe_block_te_grouped_gemm_ragged_ref")
-
-    rng = jax.random.PRNGKey(1234)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg_te.per_device_batch_size) * device_count, cfg_te.max_target_length, cfg_te.base_emb_dim),
-        dtype=cfg_te.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg_te)
-    mesh = Mesh(devices_array, cfg_te.mesh_axes)
-
-    # Forward against the same dense per-expert loop used by test_ragged_dot / test_megablox.
-    with nn_partitioning.axis_rules(cfg_te.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg_te, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg_te, mesh)
-    assert_moe_close(actual_output, expected_output, cfg_te.dtype)
-
-    def make_model(cfg):
-      return linen_wrappers.to_linen(
-          moe.RoutedMoE,
-          name="MoeBlock",
-          config=cfg,
-          num_experts=cfg.num_experts,
-          num_experts_per_tok=cfg.num_experts_per_tok,
-          mesh=mesh,
-          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-          kernel_axes=("embed", "mlp"),
-          intermediate_dim=cfg.mlp_dim,
-          dtype=cfg.dtype,
-      )
-
-    def loss_and_grad(model, stacked_vars, x):
-      def loss_fn(params, hidden):
-        out, lb_loss, _ = model.apply({"params": params}, hidden)
-        loss = jnp.mean(out.astype(jnp.float32) ** 2)
-        if lb_loss is not None:
-          loss = loss + lb_loss.astype(jnp.float32)
-        return loss, out
-
-      return jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(stacked_vars["params"], x)
-
-    model_ragged = make_model(cfg_ragged)
-    model_te = make_model(cfg_te)
-    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_te.logical_axis_rules):
-      stacked = linen_wrappers.init_variables(model_ragged, {"params": rng_model, "dropout": rng_model})
-      (_, out_ragged), (grads_ragged, dx_ragged) = loss_and_grad(model_ragged, stacked, hidden_states)
-      (_, out_te), (grads_te, dx_te) = loss_and_grad(model_te, stacked, hidden_states)
-
-    # Isolates the GEMM: same sparse MoE, TE vs jax.lax.ragged_dot. GPU bf16 is looser than
-    # the TPU megablox vs dense threshold in test_gmm_grad_equivalence.
-    diff_summary = compare_tree(
-        {"output": out_ragged, "state_grad": dx_ragged, "var_grad": grads_ragged},
-        {"output": out_te, "state_grad": dx_te, "var_grad": grads_te},
-        relative_norm_diff_threshold=5e-2,
-    )
-    max_logging.log("\n" + diff_summary)
-
   @pytest.mark.gpu_only
   def test_te_grouped_dense_zeros_leftover_rows(self):
     """MaxText passes true group sizes; TE must zero rows past sum(group_sizes).
@@ -1933,7 +1796,6 @@ class RoutedMoeTest(parameterized.TestCase):
     for name, grad in zip(("dx", "dw", "db"), grads):
       self.assertTrue(bool(jnp.isfinite(grad.astype(jnp.float32)).all()), msg=f"{name} has NaN/Inf")
 
-  @pytest.mark.tpu_only
   def test_dense(self):
     cfg = pyconfig.initialize(
         [None, get_test_config_path()],
@@ -1965,8 +1827,8 @@ class RoutedMoeTest(parameterized.TestCase):
 
     devices_array = maxtext_utils.create_device_mesh(cfg)
     mesh = Mesh(devices_array, cfg.mesh_axes)
-    variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-    actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+    variables, expected_output = _get_routed_moe_expected_output(rng_model, hidden_states, cfg, mesh)
+    actual_output, _, _ = _get_routed_moe_output(variables, hidden_states, cfg, mesh)
     assert_moe_close(actual_output, expected_output, cfg.dtype)
 
   @pytest.mark.tpu_only
@@ -2074,175 +1936,6 @@ class RoutedMoeTest(parameterized.TestCase):
 
     self.assertTrue(jax.numpy.allclose(chunked_out, non_chunked_out, rtol=1e-01, atol=1e-01, equal_nan=False))
 
-  @pytest.mark.tpu_only
-  @pytest.mark.skip(reason="Correctness fails after adding EP. (b/540041424)")
-  def test_moe_emb_chunking_gmm_v2(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_chunking_gmm_v2_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=1024,
-        base_mlp_dim=1024,
-        base_moe_mlp_dim=1024,
-        dtype="bfloat16",
-        weight_dtype="bfloat16",
-        megablox=False,
-        sparse_matmul=True,
-        use_tokamax_gmm=True,
-        use_gmm_v2=True,
-        ici_expert_parallelism=4,
-        num_moe_emb_chunks=4,
-        use_ring_of_experts=True,
-        mlp_bias=True,
-        per_device_batch_size=1,
-        max_target_length=128,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(1234)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.tpu_only
-  def test_megablox_expert_parallelism(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_megablox_ep_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        per_device_batch_size=4,  # TODO(b/450900273): sharding error if pdbs=1
-        ici_expert_parallelism=4,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.tpu_only
-  def test_ring_of_expert_and_tensor_parallelism(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_ring_ep_tp_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        per_device_batch_size=4,  # TODO(b/450900273): sharding error if pdbs=1
-        ici_expert_parallelism=2,
-        use_ring_of_experts=True,
-        ici_tensor_parallelism=2,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.tpu_only
-  def test_moe_fsdp_two_stage_parallelism_tpu_only(self):
-    # Use an imperative skip inside the test method instead of a static decorator.
-    # Calling jax.device_count() in @unittest.skipIf would force JAX initialization
-    # during PyTest's collection phase, locking the TPU or conflicting with CUDA.
-    if jax.device_count() != 4:
-      self.skipTest("FSDP two stage parallelism test requires exactly 4 devices")
-
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_megablox_ep_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        per_device_batch_size=4,  # TODO(b/450900273): sharding error if pdbs=1
-        ici_fsdp_parallelism=2,
-        ici_fsdp_transpose_parallelism=2,
-        moe_fsdp_use_two_stage_all_gather=True,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
   @parameterized.named_parameters(
       ("embed_fixed", {"shard_embed_moe_on_fsdp": True}, "fixed,-224,224"),
       ("embed_absmax", {"shard_embed_moe_on_fsdp": True}, "absmax"),
@@ -2328,166 +2021,11 @@ class RoutedMoeTest(parameterized.TestCase):
     model_qag = qwix.quantize_model(model_qag, quantization_provider)
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables_qag = linen_wrappers.init_variables(model_qag, {"params": rng_model, "dropout": rng_model})
+      variables_qag = jax.jit(
+          lambda: linen_wrappers.init_variables(model_qag, {"params": rng_model, "dropout": rng_model})
+      )()
       output_qag, _, _ = jax.jit(model_qag.apply)(variables_qag, hidden_states.astype(jnp.float32))
       self.assertEqual(output_qag.shape, hidden_states.shape)
-
-  @pytest.mark.tpu_only
-  def test_megablox_context_parallelism(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_megablox_cp_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        per_device_batch_size=1,
-        ici_context_parallelism=4,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.tpu_only
-  def test_megablox_expert_context_parallelism(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_megablox_ep_cp_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        per_device_batch_size=4,
-        ici_context_parallelism=2,
-        ici_expert_parallelism=2,
-        packing=False,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.tpu_only
-  def test_megablox_expert_tensor_parallelism(self):
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_megablox_ep_tp_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        megablox=True,
-        sparse_matmul=True,
-        per_device_batch_size=4,
-        ici_tensor_parallelism=2,
-        ici_expert_parallelism=2,
-        max_target_length=32,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
-
-  @pytest.mark.tpu_only
-  def test_tp_as_ep_matches_dense_reference(self):
-    """tp-as-ep (tensor axis as expert parallelism) gives the same output as the dense reference."""
-    cfg = pyconfig.initialize(
-        [None, get_test_config_path()],
-        run_name="moe_block_tp_as_ep_test",
-        enable_checkpointing=False,
-        model_name="qwen3-30b-a3b",
-        num_experts=8,
-        num_experts_per_tok=2,
-        override_model_config=True,
-        base_emb_dim=512,
-        base_mlp_dim=256,
-        base_moe_mlp_dim=256,
-        dtype="bfloat16",
-        sparse_matmul=True,
-        per_device_batch_size=4,
-        ici_tensor_parallelism=2,
-        ici_expert_parallelism=2,
-        custom_mesh_and_rule="tp-as-ep",
-        max_target_length=128,
-        float32_gate_logits=True,
-    )
-
-    rng = jax.random.PRNGKey(2345)
-    rng_model, rng_hidden_states = jax.random.split(rng)
-    device_count = jax.device_count()
-    hidden_states = jax.random.uniform(
-        rng_hidden_states,
-        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
-        dtype=cfg.dtype,
-    )
-
-    devices_array = maxtext_utils.create_device_mesh(cfg)
-    mesh = Mesh(devices_array, cfg.mesh_axes)
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
-      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
-      assert_moe_close(actual_output, expected_output, cfg.dtype)
 
   def _tp_as_ep_test_config(self, rule, **overrides):
     """Small float32 Qwen3-MoE (8-expert top-2) on an expert=2 x tensor=2 mesh, with default rules (rule="") or tp-as-ep."""
@@ -2975,6 +2513,526 @@ class RoutedMoeTest(parameterized.TestCase):
     self.assertEqual(expected_ragged_buffer, actual_ragged_buffer)
 
 
+class RoutedMoeReferenceParityTest(parameterized.TestCase):
+  """Accelerator RoutedMoE parity tests sharing a class-scoped dense reference cache."""
+
+  @classmethod
+  def tearDownClass(cls):
+    if hasattr(cls, "_expected_output_cache"):
+      delattr(cls, "_expected_output_cache")
+    super().tearDownClass()
+
+  def get_expected_output(self, rng, hidden_states, cfg, mesh):
+    """Retrieve expected output from Routed Mixture of Experts (cached across identical configs)."""
+    cache = getattr(self.__class__, "_expected_output_cache", {})
+    result = _get_routed_moe_expected_output(rng, hidden_states, cfg, mesh, cache=cache)
+    setattr(self.__class__, "_expected_output_cache", cache)
+    return result
+
+  def get_moe_output(self, variables, hidden_states, cfg, mesh):
+    """Retrieve expected output from MoE."""
+    return _get_routed_moe_output(variables, hidden_states, cfg, mesh)
+
+  @pytest.mark.tpu_only
+  @parameterized.named_parameters(
+      ("default", False),
+      # 64 top-k indices per device are far below the SparseCore kernel's minimum (16384 on TPU7x), so this covers the
+      # layer with the TensorCore top-k sum, not the kernel.
+      ("sc_gather_reduce_tensorcore_fallback", True),
+  )
+  def test_megablox(self, moe_sc_gather_reduce):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_megablox_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        moe_sc_gather_reduce=moe_sc_gather_reduce,
+        per_device_batch_size=1,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(1234)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+    actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+    assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_ragged_dot(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_ragged_dot_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=False,
+        sparse_matmul=True,
+        per_device_batch_size=1,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(1234)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+    actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+    assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.gpu_only
+  def test_te_grouped_gemm(self):
+    """TransformerEngine grouped_dense matches dense MoE and ragged_dot.
+
+    8-expert top-2 SwiGLU routing (no expert bias) rather than GPT-OSS. TE v1
+    copies group_sizes D2H inside its FFI, so this requires one local device;
+    shrink Qwen3-MoE dims so the case stays a unit test on GPU.
+    """
+    _skip_unless_te_single_local_device(self)
+
+    def _build_cfg(use_te_grouped_gemm, run_name):
+      return pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name=run_name,
+          enable_checkpointing=False,
+          model_name="qwen3-30b-a3b",
+          num_experts=8,
+          num_experts_per_tok=2,
+          hardware="gpu",
+          override_model_config=True,
+          dtype="bfloat16",
+          megablox=False,
+          sparse_matmul=True,
+          use_te_grouped_gemm=use_te_grouped_gemm,
+          per_device_batch_size=2,
+          max_target_length=64,
+          base_emb_dim=256,
+          base_mlp_dim=256,
+          base_moe_mlp_dim=256,
+          float32_gate_logits=True,
+          skip_jax_distributed_system=True,
+      )
+
+    cfg_te = _build_cfg(True, "moe_block_te_grouped_gemm_test")
+    cfg_ragged = _build_cfg(False, "moe_block_te_grouped_gemm_ragged_ref")
+
+    rng = jax.random.PRNGKey(1234)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg_te.per_device_batch_size) * device_count, cfg_te.max_target_length, cfg_te.base_emb_dim),
+        dtype=cfg_te.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg_te)
+    mesh = Mesh(devices_array, cfg_te.mesh_axes)
+
+    # Forward against the same dense per-expert loop used by test_ragged_dot / test_megablox.
+    with nn_partitioning.axis_rules(cfg_te.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg_te, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg_te, mesh)
+    assert_moe_close(actual_output, expected_output, cfg_te.dtype)
+
+    def make_model(cfg):
+      return linen_wrappers.to_linen(
+          moe.RoutedMoE,
+          name="MoeBlock",
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.mlp_dim,
+          dtype=cfg.dtype,
+      )
+
+    def loss_and_grad(model, stacked_vars, x):
+      def loss_fn(params, hidden):
+        out, lb_loss, _ = model.apply({"params": params}, hidden)
+        loss = jnp.mean(out.astype(jnp.float32) ** 2)
+        if lb_loss is not None:
+          loss = loss + lb_loss.astype(jnp.float32)
+        return loss, out
+
+      return jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(stacked_vars["params"], x)
+
+    model_ragged = make_model(cfg_ragged)
+    model_te = make_model(cfg_te)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_te.logical_axis_rules):
+      stacked = linen_wrappers.init_variables(model_ragged, {"params": rng_model, "dropout": rng_model})
+      (_, out_ragged), (grads_ragged, dx_ragged) = loss_and_grad(model_ragged, stacked, hidden_states)
+      (_, out_te), (grads_te, dx_te) = loss_and_grad(model_te, stacked, hidden_states)
+
+    # Isolates the GEMM: same sparse MoE, TE vs jax.lax.ragged_dot. GPU bf16 is looser than
+    # the TPU megablox vs dense threshold in test_gmm_grad_equivalence.
+    diff_summary = compare_tree(
+        {"output": out_ragged, "state_grad": dx_ragged, "var_grad": grads_ragged},
+        {"output": out_te, "state_grad": dx_te, "var_grad": grads_te},
+        relative_norm_diff_threshold=5e-2,
+    )
+    max_logging.log("\n" + diff_summary)
+
+  @pytest.mark.tpu_only
+  @pytest.mark.skip(reason="Correctness fails after adding EP. (b/540041424)")
+  def test_moe_emb_chunking_gmm_v2(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_chunking_gmm_v2_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        megablox=False,
+        sparse_matmul=True,
+        use_tokamax_gmm=True,
+        use_gmm_v2=True,
+        ici_expert_parallelism=4,
+        num_moe_emb_chunks=4,
+        use_ring_of_experts=True,
+        mlp_bias=True,
+        per_device_batch_size=1,
+        max_target_length=128,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(1234)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_megablox_expert_parallelism(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_megablox_ep_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        per_device_batch_size=4,  # TODO(b/450900273): sharding error if pdbs=1
+        ici_expert_parallelism=4,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_ring_of_expert_and_tensor_parallelism(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_ring_ep_tp_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        per_device_batch_size=4,  # TODO(b/450900273): sharding error if pdbs=1
+        ici_expert_parallelism=2,
+        use_ring_of_experts=True,
+        ici_tensor_parallelism=2,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_moe_fsdp_two_stage_parallelism_tpu_only(self):
+    # Use an imperative skip inside the test method instead of a static decorator.
+    # Calling jax.device_count() in @unittest.skipIf would force JAX initialization
+    # during PyTest's collection phase, locking the TPU or conflicting with CUDA.
+    if jax.device_count() != 4:
+      self.skipTest("FSDP two stage parallelism test requires exactly 4 devices")
+
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_megablox_ep_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        per_device_batch_size=4,  # TODO(b/450900273): sharding error if pdbs=1
+        ici_fsdp_parallelism=2,
+        ici_fsdp_transpose_parallelism=2,
+        moe_fsdp_use_two_stage_all_gather=True,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_megablox_context_parallelism(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_megablox_cp_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        per_device_batch_size=1,
+        ici_context_parallelism=4,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_megablox_expert_context_parallelism(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_megablox_ep_cp_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        per_device_batch_size=4,
+        ici_context_parallelism=2,
+        ici_expert_parallelism=2,
+        packing=False,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_megablox_expert_tensor_parallelism(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_megablox_ep_tp_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        megablox=True,
+        sparse_matmul=True,
+        per_device_batch_size=4,
+        ici_tensor_parallelism=2,
+        ici_expert_parallelism=2,
+        max_target_length=32,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+  @pytest.mark.tpu_only
+  def test_tp_as_ep_matches_dense_reference(self):
+    """tp-as-ep (tensor axis as expert parallelism) gives the same output as the dense reference."""
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="moe_block_tp_as_ep_test",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        num_experts=8,
+        num_experts_per_tok=2,
+        override_model_config=True,
+        base_emb_dim=512,
+        base_mlp_dim=256,
+        base_moe_mlp_dim=256,
+        dtype="bfloat16",
+        sparse_matmul=True,
+        per_device_batch_size=4,
+        ici_tensor_parallelism=2,
+        ici_expert_parallelism=2,
+        custom_mesh_and_rule="tp-as-ep",
+        max_target_length=128,
+        float32_gate_logits=True,
+    )
+
+    rng = jax.random.PRNGKey(2345)
+    rng_model, rng_hidden_states = jax.random.split(rng)
+    device_count = jax.device_count()
+    hidden_states = jax.random.uniform(
+        rng_hidden_states,
+        (int(cfg.per_device_batch_size) * device_count, cfg.max_target_length, cfg.base_emb_dim),
+        dtype=cfg.dtype,
+    )
+
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      variables, expected_output = self.get_expected_output(rng_model, hidden_states, cfg, mesh)
+      actual_output, _, _ = self.get_moe_output(variables, hidden_states, cfg, mesh)
+      assert_moe_close(actual_output, expected_output, cfg.dtype)
+
+
 class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
   """RoutedMoE SparseCore ragged sort, topk-before-EP-all-gather, and routing-map remat tests."""
 
@@ -3021,7 +3079,7 @@ class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
           per_device_batch_size=2,  # Avoids a sharding error at per_device_batch_size=1.
           ici_expert_parallelism=2,
           use_ring_of_experts=use_ring_of_experts,
-          max_target_length=64,
+          max_target_length=32,
           float32_gate_logits=True,
           use_ragged_sort=use_ragged_sort,
           ragged_buffer_factor=effective_buffer_factor,
@@ -3181,9 +3239,11 @@ class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
 
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
         if variables is None:
-          variables = linen_wrappers.init_variables(
-              model, {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(0)}
-          )
+          variables = jax.jit(
+              lambda: linen_wrappers.init_variables(
+                  model, {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(0)}
+              )
+          )()
         (loss, lb_loss), grads = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(
             variables["params"], hidden_states
         )
@@ -3296,9 +3356,11 @@ class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
 
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
         if variables is None:
-          variables = linen_wrappers.init_variables(
-              model, {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(0)}
-          )
+          variables = jax.jit(
+              lambda: linen_wrappers.init_variables(
+                  model, {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(0)}
+              )
+          )()
         step = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
         (loss, lb_loss), grads = step(variables["params"], hidden_states)
       return variables, loss, lb_loss, grads
@@ -3427,10 +3489,10 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
           "dtype": "bfloat16",
           "megablox": True,
           "sparse_matmul": True,
-          "per_device_batch_size": 2,
+          "per_device_batch_size": 1,
           "ici_expert_parallelism": 2,
           "use_ring_of_experts": True,
-          "max_target_length": 64,
+          "max_target_length": 32,
           "float32_gate_logits": True,
           "use_ragged_sort": True,
           "ragged_buffer_factor": ragged_buffer_factor,
@@ -3620,14 +3682,20 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
     self._run_tc_ragged_sort_loss_and_grad(ragged_buffer_factor=0.75)
 
   @pytest.mark.tpu_only
+  # PR coverage: `test_tc_ragged_sort_weights_on_activation_truncated_flatten` and `ragged_sort_tc_test.py`.
+  @pytest.mark.scheduled_only
   def test_tc_ragged_sort_loss_and_grad_flatten(self):
     self._run_tc_ragged_sort_loss_and_grad(moe_tc_ragged_flatten_block_size=256)
 
   @pytest.mark.tpu_only
+  # PR coverage: `ragged_sort_tc_test.py::test_sort_unsort_no_mask_padding` and `test_tc_ragged_sort_loss_and_grad`.
+  @pytest.mark.scheduled_only
   def test_tc_ragged_sort_loss_and_grad_no_mask_padding(self):
     self._run_tc_ragged_sort_loss_and_grad(moe_tc_ragged_mask_padding=False)
 
   @pytest.mark.tpu_only
+  # PR coverage: `test_tc_ragged_sort_3d_dispatch_bwd_fusions` (gather/reduce=128) and `ragged_sort_tc_test.py`.
+  @pytest.mark.scheduled_only
   def test_tc_ragged_sort_loss_and_grad_small_blocks(self):
     self._run_tc_ragged_sort_loss_and_grad(moe_tc_ragged_gather_block_size=128, moe_tc_ragged_reduce_block_size=128)
 
@@ -3778,6 +3846,8 @@ class RoutedMoeTcRaggedSortTest(parameterized.TestCase):
     """3D TC dispatch overrides plus an fp8 qwix rule (fixed weight / bwd scales) for the fused-unsort tests."""
     common = {
         # Not _TC_3D_SMALL_SHAPES: on TPU7x the prequant bit-identity fails at emb 1024 or per-device batch 1.
+        "per_device_batch_size": 2,
+        "max_target_length": 64,
         **_GMM_V2_SMALL_MLP_TILES,
         "use_tokamax_gmm": True,
         "use_gmm_v2": True,
@@ -3955,14 +4025,16 @@ class RoutedMoeDroplessFallbackTest(parameterized.TestCase):
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
       if init_key not in ref_cache:
-        ref_cache[init_key] = linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})
+        ref_cache[init_key] = jax.jit(
+            lambda: linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})
+        )()
         setattr(self.__class__, cache_attr, ref_cache)
       variables = ref_cache[init_key]
       (out_overflow, _, _), mutated = jax.jit(functools.partial(model.apply, mutable=["intermediates"]))(
           {"params": variables["params"]}, hidden_states
       )
       if ragged_buffer_factor == 0.125:
-        ref_cache[("no_retry_fwd", device_count, True, 0.125)] = jax.device_get(out_overflow)
+        ref_cache[("no_retry_fwd", device_count, True, 0.125, cfg.max_target_length)] = jax.device_get(out_overflow)
         setattr(self.__class__, cache_attr, ref_cache)
 
     has_overflow = maxtext_utils.collect_intermediates_by_suffix(mutated, "moe_has_overflow")
@@ -4016,6 +4088,7 @@ class RoutedMoeDroplessFallbackTest(parameterized.TestCase):
         per_device_batch_size=2,
         ici_expert_parallelism=2,
         use_ring_of_experts=use_ring_of_experts,
+        # 64 tokens -> 8 tokens/chunk across the 8-chunk fallback split (SparseCore sublane bitcast requires >= 8).
         max_target_length=64,
         float32_gate_logits=True,
         use_ragged_sort=True,
@@ -4074,7 +4147,9 @@ class RoutedMoeDroplessFallbackTest(parameterized.TestCase):
           dtype=cfg_dropless.dtype,
       )
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_dropless.logical_axis_rules):
-        variables = linen_wrappers.init_variables(model_dropless, {"params": rng_model, "dropout": rng_model})
+        variables = jax.jit(
+            lambda: linen_wrappers.init_variables(model_dropless, {"params": rng_model, "dropout": rng_model})
+        )()
         out_dropless, _, grads_dropless, _ = self._out_loss_and_grad(model_dropless, variables["params"], hidden_states)
       ref_cache[cache_key] = (variables, hidden_states, *jax.device_get((out_dropless, grads_dropless)))
       setattr(self.__class__, cache_attr, ref_cache)
@@ -4107,7 +4182,9 @@ class RoutedMoeDroplessFallbackTest(parameterized.TestCase):
           hidden_states.shape[:2] + (cfg_dropless.num_experts_per_tok,),
       )
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_dropless.logical_axis_rules):
-        variables = linen_wrappers.init_variables(model_dropless, {"params": rng_model, "dropout": rng_model})
+        variables = jax.jit(
+            lambda: linen_wrappers.init_variables(model_dropless, {"params": rng_model, "dropout": rng_model})
+        )()
         out_dropless, _, _ = jax.jit(model_dropless.apply)(
             {"params": variables["params"]}, hidden_states, forced_routed_experts=forced_routed_experts
         )
@@ -4131,7 +4208,7 @@ class RoutedMoeDroplessFallbackTest(parameterized.TestCase):
       out_retry, _, grads_retry, _ = self._out_loss_and_grad(model_retry, variables["params"], hidden_states)
 
     ref_cache = getattr(self.__class__, "_retry_test_ref_cache", {})
-    no_retry_key = ("no_retry_fwd", jax.device_count(), True, 0.125)
+    no_retry_key = ("no_retry_fwd", jax.device_count(), True, 0.125, cfg_dropless.max_target_length)
     if no_retry_key not in ref_cache:
       _, model_no_retry = self._build_retry_test_model(mesh, ragged_buffer_factor=0.125)
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_dropless.logical_axis_rules):
@@ -4801,12 +4878,13 @@ class QuantizedMoeTest(parameterized.TestCase):
           num_experts=8,
           num_experts_per_tok=2,
           override_model_config=True,
-          base_emb_dim=1024,
-          base_mlp_dim=1024,
-          base_moe_mlp_dim=1024,
+          base_emb_dim=512,
+          base_mlp_dim=512,
+          base_moe_mlp_dim=512,
           weight_dtype="float32",
           dtype="bfloat16",
-          per_device_batch_size=2,
+          per_device_batch_size=1,
+          # 256 tokens * topk=2 = 512 rows/shard so tokamax v1 tgmm keeps subchannel_iters == 1.
           max_target_length=256,
           float32_gate_logits=True,
           quantize_router_proj=False,
@@ -4822,14 +4900,23 @@ class QuantizedMoeTest(parameterized.TestCase):
           act_quantization_calibration_method=calibration_method,
           bwd_quantization_calibration_method="absmax",
           wi_tile_fwd_batch_seq=128,
+          wi_tile_fwd_embed_dim=512,
+          wi_tile_fwd_mlp_dim=512,
           wi_tile_dlhs_batch_seq=128,
           wi_tile_dlhs_embed_dim=256,
+          wi_tile_dlhs_mlp_dim=512,
           wi_tile_drhs_batch_seq=128,
+          wi_tile_drhs_embed_dim=256,
+          wi_tile_drhs_mlp_dim=256,
           wo_tile_fwd_batch_seq=128,
           wo_tile_fwd_embed_dim=256,
+          wo_tile_fwd_mlp_dim=512,
           wo_tile_dlhs_batch_seq=128,
+          wo_tile_dlhs_embed_dim=512,
           wo_tile_dlhs_mlp_dim=256,
           wo_tile_drhs_batch_seq=128,
+          wo_tile_drhs_embed_dim=256,
+          wo_tile_drhs_mlp_dim=256,
       )
 
     # Reference run: dense matmul, no quantization, EP=1, no weight all-gather sharding.
@@ -4878,23 +4965,7 @@ class QuantizedMoeTest(parameterized.TestCase):
 
     compare_tree(tree_ref, tree_tgt, 0.22 if quantization else 0.012)
 
-  @parameterized.named_parameters(
-      {
-          "testcase_name": f"{sort_name}_{cal_name}",
-          "sort_mode": sort_name,
-          "calibration_method": cal_val,
-      }
-      for sort_name in [
-          "default_sort",
-          "ragged_sort_full",
-          "ragged_sort_truncated",
-          "tc_ragged_sort_3d",
-          "tc_ragged_sort_3d_unwindowed",
-      ]
-      for cal_name, cal_val in [("fixed", "fixed,-224,224"), ("absmax", "absmax")]
-  )
-  @pytest.mark.tpu_only
-  def test_moe_quantize_token_all_gather(
+  def _run_moe_quantize_token_all_gather(
       self,
       sort_mode: str,
       calibration_method: str,
@@ -4907,7 +4978,7 @@ class QuantizedMoeTest(parameterized.TestCase):
     use_tc_3d = sort_mode.startswith("tc_ragged_sort_3d")
     truncated = sort_mode == "ragged_sort_truncated" or use_tc_3d
     ragged_buffer_factor = 0.75 if truncated else -1.0
-    seq_len = 256 if truncated else 64
+    seq_len = 128 if truncated else 64
     is_tpu7x = jax.devices()[0].device_kind == "TPU7x"
     # TensorCore 3D sort and TPU7x SparseCore only need emb_dim=1024; v6e SparseCore needs >= 2048.
     emb_dim = 1024 if (use_tc_3d or (use_ragged_sort and is_tpu7x)) else (2048 if use_ragged_sort else 512)
@@ -4936,8 +5007,8 @@ class QuantizedMoeTest(parameterized.TestCase):
           num_experts_per_tok=2,
           override_model_config=True,
           base_emb_dim=emb_dim,
-          base_mlp_dim=512,
-          base_moe_mlp_dim=512,
+          base_mlp_dim=256,
+          base_moe_mlp_dim=256,
           weight_dtype="float32",
           dtype="bfloat16",
           per_device_batch_size=1,
@@ -4959,6 +5030,7 @@ class QuantizedMoeTest(parameterized.TestCase):
           weight_quantization_calibration_method=calibration_method,
           act_quantization_calibration_method=calibration_method,
           bwd_quantization_calibration_method="absmax",
+          **_GMM_V2_SMALL_MLP_TILES,
           wi_tile_fwd_batch_seq=128,
           wi_tile_dlhs_batch_seq=128,
           wi_tile_dlhs_embed_dim=256,
@@ -4966,7 +5038,6 @@ class QuantizedMoeTest(parameterized.TestCase):
           wo_tile_fwd_batch_seq=128,
           wo_tile_fwd_embed_dim=256,
           wo_tile_dlhs_batch_seq=128,
-          wo_tile_dlhs_mlp_dim=256,
           wo_tile_drhs_batch_seq=128,
           **extra_kwargs,
       )
@@ -5005,6 +5076,55 @@ class QuantizedMoeTest(parameterized.TestCase):
     tree_tgt = self._run_moe_loss_and_grad(cfg_tgt, rng_model, hidden_states, variables=variables_ref)
 
     compare_tree(tree_ref, tree_tgt, relative_norm_diff_threshold=0.22)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": f"{sort_name}_{cal_name}",
+          "sort_mode": sort_name,
+          "calibration_method": cal_val,
+      }
+      for sort_name, cal_name, cal_val in [
+          ("default_sort", "absmax", "absmax"),
+          ("ragged_sort_full", "absmax", "absmax"),
+          ("ragged_sort_truncated", "fixed", "fixed,-224,224"),
+          ("ragged_sort_truncated", "absmax", "absmax"),
+          ("tc_ragged_sort_3d", "fixed", "fixed,-224,224"),
+          ("tc_ragged_sort_3d", "absmax", "absmax"),
+          ("tc_ragged_sort_3d_unwindowed", "absmax", "absmax"),
+      ]
+  )
+  @pytest.mark.tpu_only
+  def test_moe_quantize_token_all_gather(
+      self,
+      sort_mode: str,
+      calibration_method: str,
+  ):
+    """Tests numerical equivalence of MoeBlock with moe_quantize_token_all_gather (fixed & absmax)."""
+    self._run_moe_quantize_token_all_gather(sort_mode, calibration_method)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": f"{sort_name}_fixed",
+          "sort_mode": sort_name,
+          "calibration_method": "fixed,-224,224",
+      }
+      for sort_name in [
+          "default_sort",
+          "ragged_sort_full",
+          "tc_ragged_sort_3d_unwindowed",
+      ]
+  )
+  @pytest.mark.tpu_only
+  # PR coverage: `test_moe_quantize_token_all_gather` covers all 5 sort modes with per-token `absmax`
+  # scales (including `_window_token_scale`) plus `fixed` scalar calibration on both SparseCore and TC-3D.
+  @pytest.mark.scheduled_only
+  def test_moe_quantize_token_all_gather_scheduled(
+      self,
+      sort_mode: str,
+      calibration_method: str,
+  ):
+    """Scheduled scalar-fixed sort-mode siblings of `test_moe_quantize_token_all_gather`."""
+    self._run_moe_quantize_token_all_gather(sort_mode, calibration_method)
 
   def test_ste_quantize_tokens_absmax_grad(self):
     """Verifies _ste_quantize_tokens recovers exact STE gradients on argmax, large-magnitude, tiny, and zero rows."""
