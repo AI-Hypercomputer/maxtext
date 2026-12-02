@@ -39,6 +39,7 @@ from maxtext.common.common_types import (
     DECODING_ACTIVE_SEQUENCE_INDICATOR,
     MODEL_MODE_PREFILL,
 )
+from tests.utils import linen_wrappers
 from tests.utils.test_helpers import get_test_config_path
 
 pytestmark = [pytest.mark.post_training, pytest.mark.integration_test, pytest.mark.tpu_only]
@@ -80,6 +81,11 @@ class InferenceRouterReplayExtractionTest(unittest.TestCase):
         "partial_rotary_factor": 0.25,
         "base_mlp_dim": 1024,
         "base_moe_mlp_dim": 1024,
+        "gdn_num_key_heads": 4,
+        "gdn_num_value_heads": 8,
+        "gdn_key_head_dim": 32,
+        "gdn_value_head_dim": 32,
+        "gdn_chunk_size": 16,
         "vocab_size": 1000,
         "max_target_length": seq_len,
         "max_prefill_predict_length": seq_len,
@@ -111,25 +117,28 @@ class InferenceRouterReplayExtractionTest(unittest.TestCase):
 
     model_infer = models.transformer_as_linen(config=cfg_infer, mesh=mesh, quant=None, model_mode=MODEL_MODE_PREFILL)
     init_params_rng, init_dropout_rng = jax.random.split(rng)
-    vars_dict_init = model_infer.init(
-        {"params": init_params_rng, "dropout": init_dropout_rng},
-        ids,
-        decoder_positions,
-        segment_ids,
-        enable_dropout=False,
+    init_fn = jax.jit(
+        lambda params_rng, dropout_rng: linen_wrappers.init_variables(
+            model_infer,
+            {"params": params_rng, "dropout": dropout_rng},
+        )
     )
+    vars_dict_init = init_fn(init_params_rng, init_dropout_rng)
     vars_infer = dict(vars_dict_init)
 
     # Run inference prefill
-    out, _ = model_infer.apply(
-        vars_infer,
-        ids,
-        decoder_positions,
-        segment_ids,
-        enable_dropout=False,
-        model_mode=MODEL_MODE_PREFILL,
-        mutable=["cache", "intermediates"],
+    apply_fn = jax.jit(
+        lambda variables, token_ids, positions, segments: model_infer.apply(
+            variables,
+            token_ids,
+            positions,
+            segments,
+            enable_dropout=False,
+            model_mode=MODEL_MODE_PREFILL,
+            mutable=["cache", "intermediates"],
+        )
     )
+    out, _ = apply_fn(vars_infer, ids, decoder_positions, segment_ids)
 
     self.assertIsInstance(out, tuple, "Inference output must be a tuple")
     self.assertEqual(len(out), 3, "Inference output must be (hidden_state, kv_caches, expert_indices)")
