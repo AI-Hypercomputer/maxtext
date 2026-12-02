@@ -18,13 +18,17 @@ import importlib.util
 import json
 import os
 import pathlib
+import random
+import re
+import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
-_SPEC = importlib.util.spec_from_file_location(
-    "gemini_review_state", pathlib.Path(__file__).with_name("gemini_review_state.py")
-)
+_SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent.parent
+_SPEC = importlib.util.spec_from_file_location("gemini_review_state", _SCRIPTS_DIR / "gemini_review_state.py")
 state = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(state)
 
@@ -321,13 +325,16 @@ class PlanThreadActionsTest(unittest.TestCase):
 class FakeGitHub:
   """A fake of `gh_api` for one pull request (`o/r#7`), recording write calls."""
 
-  def __init__(self, reviews=(), files_by_sha=None, threads=None, issue_comments=None, fail_on=None, review_comments=0):
+  def __init__(
+      self, reviews=(), files_by_sha=None, threads=None, issue_comments=None, fail_on=None, review_comments=0, **kw
+  ):
     self.reviews = list(reviews)
     self.review_comments = review_comments
     self.files_by_sha = files_by_sha or {}
     self.threads = threads or []
     self.issue_comments = issue_comments or []
     self.fail_on = fail_on
+    self.pr_fields = kw
     self.posted = []
     self.replies = []
     self.resolved = []
@@ -351,7 +358,7 @@ class FakeGitHub:
           }
       }
     if path == "repos/o/r/pulls/7":
-      return {"head": {"sha": HEAD}, "base": {"ref": "main"}, "user": {"login": "author"}}
+      return {"head": {"sha": HEAD}, "base": {"ref": "main"}, "user": {"login": "author"}, **self.pr_fields}
     if path.startswith("repos/o/r/pulls/7/reviews/") and method == "DELETE":
       self.deleted.append(int(path.rsplit("/", 1)[1]))
       return {}
@@ -394,6 +401,7 @@ class PrepareTest(unittest.TestCase):
               f"--output-dir={tmp}",
               f"--mode={mode}",
               f"--max-auto-reviews={max_auto_reviews}",
+              f"--review-guides-dir={_REPO_ROOT / '.agents' / 'review'}",
           ]
       )
       with open(os.path.join(tmp, "review_mode.json"), encoding="utf-8") as f:
@@ -404,6 +412,10 @@ class PrepareTest(unittest.TestCase):
         result["threads"] = json.load(f)
       with open(os.path.join(tmp, "other_findings.json"), encoding="utf-8") as f:
         result["other"] = json.load(f)
+      focus_path = pathlib.Path(tmp) / "focus_areas.md"
+      result["focus_areas_md"] = focus_path.read_text(encoding="utf-8") if focus_path.exists() else None
+      result["pr_summary_raw"] = (pathlib.Path(tmp) / "pr_summary.json").read_text(encoding="utf-8")
+      result["pr_summary"] = json.loads(result["pr_summary_raw"])
       with open(os.path.join(tmp, "out"), encoding="utf-8") as f:
         result["outputs"] = f.read()
     return result
@@ -479,8 +491,21 @@ class PrepareTest(unittest.TestCase):
     self.assertEqual(explicit["threads"], [])
     self.assertEqual(explicit["other"], [])
     self.assertIn("previous_thread_count=0", explicit["outputs"])
+    self.assertIn("Modern MaxText Models", explicit["focus_areas_md"])
+    ps = explicit["pr_summary"]
+    st, sh = ps["stats"], ps["static_hints"]
+    self.assertEqual((ps["title"], ps["body"], ps["body_truncated"]), ("", "", False))
+    self.assertEqual(ps["linked_issues"], {"github_issues": [], "buganizer_tickets": []})
+    # The file list is unknown in fallback mode, so file-based counts are null rather than a misleading zero.
+    self.assertEqual(
+        [st[k] for k in ("prod_files", "test_files", "prod_changed_lines", "test_changed_lines")], [None] * 4
+    )
+    self.assertIs(st["files_truncated"], True)
+    self.assertIsNone(sh["exceeds_pillar7_prod_budget"])
+    self.assertEqual((st["files"], sh["uncollected_test_files"], sh["template_placeholders"]), ([], None, []))
     automatic = self._run(FakeGitHub([_summary(OLD)], fail_on="pulls/7"))
     self.assertEqual(automatic["mode"], "skip")
+    self.assertTrue(automatic["focus_areas_md"])
 
   def test_stale_pending_review_is_deleted(self):
     pending = {"id": 55, "user": {"login": BOT}, "state": "PENDING", "submitted_at": None, "commit_id": OLD, "body": ""}
@@ -510,6 +535,141 @@ class PrepareTest(unittest.TestCase):
     self.assertEqual(state.parse_max_auto_reviews("-3"), state.DEFAULT_MAX_AUTO_REVIEWS)
     self.assertEqual(state.parse_max_auto_reviews(" 5 "), 5)
     self.assertEqual(state.DEFAULT_MAX_AUTO_REVIEWS, 5)
+
+  def test_focus_areas_and_pr_stats_written_in_prepare(self):
+    files = [
+        {"filename": ".github/workflows/ci.yml", "status": "modified", "changes": 10, "patch": "+a"},
+        {"filename": "tests/unit/foo_test.py", "status": "added", "changes": 20, "patch": "+b"},
+        {"filename": "moved.py", "previous_filename": "old.py", "status": "renamed", "changes": 0},
+        {"filename": "edited_move.py", "previous_filename": "old2.py", "status": "renamed", "changes": 4},
+    ]
+    res = self._run(FakeGitHub([], {HEAD: files}), mode="full")
+    self.assertEqual(
+        (res["total_files"], res["total_changed_lines"], res["pure_rename_count"], res["large_pr"]), (4, 34, 1, False)
+    )
+    self.assertIn("GitHub Workflows and CI", res["focus_areas_md"])
+    self.assertIn("Test Quality and Runtime Efficiency", res["focus_areas_md"])
+    self.assertNotIn("TPU Kernels", res["focus_areas_md"])
+    self.assertNotIn("Modern MaxText Models", res["focus_areas_md"])
+
+  def test_focus_areas_fallback_and_large_pr_and_partial_stats(self):
+    def full(fs):
+      return self._run(FakeGitHub([], {HEAD: fs}), mode="full")
+
+    self.assertIn("No path-specific focus areas apply", full([{"filename": "README.md", "changes": 3}])["focus_areas_md"])
+    self.assertTrue(full([{"filename": "a.py", "changes": 2501}])["large_pr"])
+    self.assertFalse(full([{"filename": f"f{i}.py", "changes": 100} for i in range(25)])["large_pr"])
+    self.assertTrue(full([{"filename": f"f{i}.py", "changes": 1} for i in range(26)])["large_pr"])
+    self.assertEqual(
+        state.compute_pr_stats(None, pull={"changed_files": None, "additions": 10}),
+        {"total_files": 0, "total_changed_lines": 10, "pure_rename_count": 0, "large_pr": False},
+    )
+    for paths, expected in (
+        ([".github/workflows/ci.yml"], ["workflows.md"]),
+        (["src/maxtext/configs/base.yml"], ["config-checkpoint.md"]),
+        # configs/models/ is not performance.md's models/.
+        (["src/maxtext/configs/models/llama3-8b.yml"], ["config-checkpoint.md"]),
+        (["src/maxtext/common/checkpointing.py"], ["config-checkpoint.md"]),
+        (["src/maxtext/utils/standalone_checkpointer.py"], ["config-checkpoint.md"]),
+        # Docs and benchmarks that mention checkpoints are outside config-checkpoint.md's paths.
+        (["docs/guides/checkpointing_solutions/emergency_checkpointing.md"], []),
+        (["benchmarks/recipes/pw_mcjax_checkpoint_benchmark_recipe.py"], []),
+        (["src/maxtext/kernels/megablox/ops.py"], ["kernels.md"]),
+        (["src/maxtext/m3/attention.py"], ["m3.md", "performance.md"]),
+        (["src/maxtext/models/llama.py"], ["performance.md"]),
+        (["tests/unit/m3/qwen3_test.py"], ["m3.md", "testing.md"]),
+        (["tests/integration/m3/glm5_3_flash_model_test.py"], ["m3.md", "testing.md"]),
+        (["src/maxtext/m3_legacy/foo.py"], []),
+        (["tests/unit/checkpointing_test.py"], ["testing.md"]),
+        (["README.md"], []),
+    ):
+      self.assertEqual(state.select_focus_areas(paths), expected, paths)
+    for paths in (None, ["src/maxtext/m3/a.py"]):
+      self.assertIn("No path-specific focus areas apply", state.render_focus_areas(paths, guides_dir="/nonexistent"))
+
+  def test_previous_filename_activates_focus_guide(self):
+    moved = {"filename": "src/m.py", "previous_filename": "src/maxtext/kernels/op.py", "status": "renamed", "changes": 0}
+    res = self._run(FakeGitHub([], {HEAD: [moved]}), mode="full")
+    self.assertIn("TPU Kernels", res["focus_areas_md"])
+    self.assertEqual(res["pure_rename_count"], 1)
+    self.assertEqual(res["pr_summary"]["stats"]["files"][0]["previous_filename"], "src/maxtext/kernels/op.py")
+    m3_moved = {"filename": "a.py", "previous_filename": "src/maxtext/m3/op.py", "status": "renamed", "changes": 0}
+    m3_res = self._run(FakeGitHub([], {HEAD: [m3_moved]}), mode="full")
+    self.assertIn("Modern MaxText Models", m3_res["focus_areas_md"])
+    self.assertIn("TPU and GPU Performance", m3_res["focus_areas_md"])
+
+  def test_pr_summary_written_in_prepare(self):
+    body = (
+        "Start with a short description of what the PR does\nFIXES: b/123456\nFIXES: #123456\n"
+        "https://github.com/o/r/issues/77\nhttps://issuetracker.google.com/issues/555111\n"
+        "https://github.com/O/R/issues/78\nhttps://github.com/jax-ml/jax/issues/24501\n"
+        "Please describe how you tested this change"
+    )
+    files = [
+        {"filename": "src/maxtext/foo.py", "status": "modified", "additions": 300, "deletions": 201, "changes": 501},
+        {"filename": "tests/unit/test_bad.py", "status": "added", "additions": 20, "deletions": 0, "changes": 20},
+        {"filename": "tests/unit/test_deleted.py", "status": "removed", "additions": 0, "deletions": 10, "changes": 10},
+        {"filename": ".github/scripts/foo_test.py", "status": "modified", "additions": 5, "deletions": 5, "changes": 10},
+    ]
+    res = self._run(FakeGitHub([], {HEAD: files}, title="Fix `foo` (#42, b/987654)", body=body), mode="full")
+    self.assertNotIn("`", res["pr_summary_raw"])
+    summary = res["pr_summary"]
+    st, sh = summary["stats"], summary["static_hints"]
+    self.assertEqual(summary["title"], "Fix `foo` (#42, b/987654)")
+    # Issue URLs of other repositories (jax-ml/jax#24501) are not this repository's issues.
+    self.assertEqual(
+        summary["linked_issues"], {"github_issues": [42, 77, 78], "buganizer_tickets": ["b/555111", "b/987654"]}
+    )
+    vals = (st["prod_files"], st["test_files"], st["prod_changed_lines"], st["test_changed_lines"])
+    self.assertEqual(vals, (1, 3, 501, 40))
+    self.assertEqual(sh["uncollected_test_files"], ["tests/unit/test_bad.py"])
+    self.assertTrue(sh["exceeds_pillar7_prod_budget"])
+    ph = {"b/123456", "#123456", "Start with a short description of what the PR does"}
+    self.assertEqual(set(sh["template_placeholders"]), ph | {"Please describe how you tested this change"})
+
+  def test_pr_summary_edge_cases(self):
+    long_body = ("x" * 4500) + "\nFIXES: b/777888\n#1234567\nb/1234567"
+    many = [{"filename": f"src/f{i:02d}.py", "status": "modified", "changes": 0} for i in range(60)]
+    many[0].update({"filename": "src/p.py", "additions": 500, "changes": 500})
+    many[1].update({"filename": "tests/unit/t_test.py", "additions": 600, "changes": 600})
+    res = self._run(FakeGitHub([], {HEAD: many}, body=long_body), mode="full")
+    summary = res["pr_summary"]
+    st, sh = summary["stats"], summary["static_hints"]
+    # Gemini CLI's @{...} cuts lines over 2,000 characters, so a body too long for one JSON line is left out.
+    self.assertLessEqual(max(map(len, res["pr_summary_raw"].splitlines())), 2000)
+    self.assertEqual((summary["body_truncated"], summary["body"]), (True, ""))
+    self.assertEqual(summary["linked_issues"]["github_issues"], [1234567])
+    self.assertEqual(summary["linked_issues"]["buganizer_tickets"], ["b/777888", "b/1234567"])
+    self.assertEqual((sh["template_placeholders"], sh["exceeds_pillar7_prod_budget"]), ([], False))
+    self.assertTrue(st["files_truncated"])
+    self.assertEqual((len(st["files"]), st["files"][0]["filename"]), (50, "tests/unit/t_test.py"))
+    counts = (st["prod_files"], st["test_files"], st["prod_changed_lines"], st["test_changed_lines"])
+    self.assertEqual(counts, (59, 1, 500, 600))
+    bad = [{"filename": "a.py", "additions": True, "deletions": None, "changes": None}, "bad"]
+    null_res = state.build_pr_summary({"title": None, "body": None}, bad, "o/r")
+    self.assertEqual((null_res["title"], null_res["body"], null_res["stats"]["prod_changed_lines"]), ("", "", 0))
+    self.assertEqual(state.build_pr_summary(None, None, "o/r")["stats"]["files"], [])
+    # Each backtick is written as `\u0060`, so 300 of them (1,802 JSON characters) do not fit, but 200 do.
+    for ticks, expected in ((300, ("", True)), (200, ("`" * 200, False))):
+      res = state.build_pr_summary({"body": "`" * ticks}, [], "o/r")
+      self.assertEqual((res["body"], res["body_truncated"]), expected)
+    st_d = state.compute_pr_stats([None, {"filename": "a.py", "additions": True, "deletions": "bad", "changes": True}])
+    for res, exp in ((st_d, (1, 0, 0)), (state.compute_pr_stats(None, pull="corrupt"), (0, 0, 0))):
+      self.assertEqual((res["total_files"], res["total_changed_lines"], res["pure_rename_count"]), exp)
+    st_r = state.compute_pr_stats([{"status": "renamed", "changes": False, "additions": 5}, {"additions": "bad"}])
+    self.assertEqual((st_r["total_changed_lines"], st_r["pure_rename_count"]), (5, 0))
+
+  def test_pr_summary_without_file_list_has_null_counts(self):
+    # The compare API returns at most COMPARE_MAX_FILES files, so the file list of a larger PR is unknown.
+    files = [{"filename": f"src/f{i}.py", "status": "modified", "changes": 2} for i in range(state.COMPARE_MAX_FILES)]
+    res = self._run(FakeGitHub([], {HEAD: files}, changed_files=400, additions=800), mode="full")
+    st, sh = res["pr_summary"]["stats"], res["pr_summary"]["static_hints"]
+    self.assertEqual(
+        [st[k] for k in ("prod_files", "test_files", "prod_changed_lines", "test_changed_lines")], [None] * 4
+    )
+    self.assertEqual((st["files_truncated"], st["files"]), (True, []))
+    self.assertEqual((sh["exceeds_pillar7_prod_budget"], sh["uncollected_test_files"]), (None, None))
+    self.assertEqual((res["total_files"], res["total_changed_lines"], res["large_pr"]), (400, 800, True))
 
 
 class ApplyTest(unittest.TestCase):
@@ -590,6 +750,8 @@ class FailureClassificationTest(unittest.TestCase):
         "got status: 503 Service Unavailable": "unavailable",
         "The model is overloaded. Please try again later.": "unavailable",
         "Reached max session turns for this session": "turn_limit",
+        "exception TypeError: fetch failed sending request": "network_error",
+        "Error when talking to Gemini API: ECONNRESET": "network_error",
         "TypeError: fetch failed": "other",
         "": "other",
         # Stray numbers and lowercase words in a debug log are not transient failures.
@@ -602,6 +764,21 @@ class FailureClassificationTest(unittest.TestCase):
         ): "turn_limit",
         '{"error": {"message": "This model is currently experiencing high demand.", "code": 503}}': "unavailable",
         'Attempt 1 failed with status 429\n{"error": {"message": "Invalid argument", "code": 400}}': "other",
+        # A transport error in the trailing JSON error is retryable even without the "Error when talking..." anchor.
+        'HTTP 429\n{"error": {"type": "TypeError", "message": "exception TypeError: fetch failed sending request"}}': (
+            "network_error"
+        ),
+        '{"session_id": "s1", "error": {"type": "Error", "message": "read ECONNRESET", "code": 1}}': "network_error",
+        '{"error": {"message": "socket hang up"}}': "network_error",
+        # Word-bounded: a failed `web_fetch` tool call is not a transport error.
+        '{"error": {"message": "web_fetch failed: 403"}}': "other",
+        # Precedence among log patterns: rate_limited > unavailable > network_error.
+        "Error when talking to Gemini API: ETIMEDOUT\nHTTP 503\nHTTP 429": "rate_limited",
+        "Error when talking to Gemini API: socket hang up\nstatus=503": "unavailable",
+        '{"session_id": "s1", "error": {"type": "AuthError", "message": "bad token", "code": 401}}': "other",
+        'HTTP 429 retrying\n{"session_id": "s1", "error": {"type": "FatalTurnLimitedError", "message": "max"}}': (
+            "turn_limit"
+        ),
     }
     for text, expected in cases.items():
       self.assertEqual(state.classify_failure(text), expected, text)
@@ -613,20 +790,56 @@ class FailureClassificationTest(unittest.TestCase):
         "turn_limit",
     )
 
-  def test_classify_reads_stderr_log(self):
+  def test_classify_timed_out_and_precedence(self):
+    for text, elapsed, expected in (
+        ("", 885, "timed_out"),
+        ("Loaded cached credentials.\nSearching...\n", 900, "timed_out"),
+        ("non-empty", 884, "other"),
+        # Ran to the timeout with no trailing JSON error: earlier 429/503/transport errors were recovered from.
+        ("HTTP 429", 900, "timed_out"),
+        ("HTTP 503", 900, "timed_out"),
+        ("Error when talking to Gemini API: fetch failed", 900, "timed_out"),
+        ("HTTP 429", 884, "rate_limited"),
+        ('HTTP 429\n{"error": {"message": "Quota exceeded", "code": 429}}', 900, "rate_limited"),
+    ):
+      self.assertEqual(state.classify_failure(text, elapsed_seconds=elapsed, timeout_minutes=15), expected)
+
+  def test_compute_backoff_seconds_and_classify_cli(self):
+    rng = random.Random(7)
+    self.assertTrue(all(45 <= state.compute_backoff_seconds(rng=rng) <= 75 for _ in range(20)))
     with tempfile.TemporaryDirectory() as tmp:
       os.makedirs(os.path.join(tmp, "gemini-artifacts"))
-      with open(os.path.join(tmp, state.GEMINI_STDERR_LOG), "w", encoding="utf-8") as f:
-        f.write("debug noise\n[API Error: 503 UNAVAILABLE]\n")
+      pathlib.Path(tmp, state.GEMINI_STDERR_LOG).write_text("debug\n[API Error: 503 UNAVAILABLE]\n", encoding="utf-8")
       cwd = os.getcwd()
       os.chdir(tmp)
+      clean = {"ATTEMPT_STARTED_AT": "", "ATTEMPT_TIMEOUT_MINUTES": ""}
       try:
-        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}):
+        with mock.patch.dict(os.environ, {**clean, "GITHUB_OUTPUT": os.path.join(tmp, "out")}):
           state.main(["classify", "--repository=o/r", "--pull-number=7"])
       finally:
         os.chdir(cwd)
-      with open(os.path.join(tmp, "out"), encoding="utf-8") as f:
-        self.assertEqual(f.read(), "failure_type=unavailable\nretryable=true\n")
+      out = dict(line.split("=", 1) for line in pathlib.Path(tmp, "out").read_text(encoding="utf-8").splitlines())
+      self.assertEqual((out["failure_type"], out["retryable"]), ("unavailable", "true"))
+      self.assertTrue(45 <= int(out["backoff_seconds"]) <= 75)
+      base = {**clean, "ATTEMPT_STARTED_AT": "1000", "ATTEMPT_TIMEOUT_MINUTES": "15"}
+      pathlib.Path(tmp, "err429.log").write_text("HTTP 429\n", encoding="utf-8")
+      cmd = ["classify", "--repository=o/r", "--pull-number=7"]
+      bad = {"ATTEMPT_STARTED_AT": "not-a-number", "ATTEMPT_TIMEOUT_MINUTES": "bad"}
+      for name, extra, log_name, expected in (
+          ("out2", {}, "missing", ("timed_out", "false", "0")),
+          ("out3", {"ATTEMPT_STARTED_AT": "1850"}, "missing", ("other", "false", "0")),
+          # A blank, zero, or malformed start time is ignored, so there is no elapsed time to call a timeout.
+          ("out4", {"ATTEMPT_STARTED_AT": "   "}, "missing", ("other", "false", "0")),
+          ("out5", {"ATTEMPT_STARTED_AT": "0"}, "missing", ("other", "false", "0")),
+          ("out6", {"ATTEMPT_STARTED_AT": "not-a-number"}, "missing", ("other", "false", "0")),
+          ("out7", bad, "err429.log", ("rate_limited", "true")),
+      ):
+        out_p = pathlib.Path(tmp, name)
+        with mock.patch.dict(os.environ, {**base, "GITHUB_OUTPUT": str(out_p), **extra}):
+          with mock.patch.object(state.time, "time", return_value=1900):
+            state.main(cmd + [f"--stderr-log={os.path.join(tmp, log_name)}"])
+        res = dict(line.split("=", 1) for line in out_p.read_text(encoding="utf-8").splitlines())
+        self.assertEqual((res["failure_type"], res["retryable"], res["backoff_seconds"])[: len(expected)], expected)
 
   def test_classify_reads_stdout_fallback(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -643,7 +856,7 @@ class FailureClassificationTest(unittest.TestCase):
       finally:
         os.chdir(cwd)
       with open(os.path.join(tmp, "out"), encoding="utf-8") as f:
-        self.assertEqual(f.read(), "failure_type=turn_limit\nretryable=false\n")
+        self.assertEqual(f.read(), "failure_type=turn_limit\nretryable=false\nbackoff_seconds=0\n")
 
 
 class BeforeRetryTest(unittest.TestCase):
@@ -683,6 +896,18 @@ class BeforeRetryTest(unittest.TestCase):
 
   def test_api_failure_skips_retry(self):
     self.assertEqual(self._run(FakeGitHub(fail_on="pulls/7/reviews")), "already_posted=unknown")
+
+  def test_before_retry_removes_stale_stderr_log(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      stderr_path, stdout_path, out_path = [pathlib.Path(tmp) / n for n in ("stderr.log", "stdout.log", "out")]
+      stderr_path.write_text("old 429\n", encoding="utf-8")
+      stdout_path.write_text("old stdout\n", encoding="utf-8")
+      env = {"GITHUB_OUTPUT": str(out_path)}
+      with mock.patch.object(state, "gh_api", FakeGitHub([])), mock.patch.dict(os.environ, env):
+        cmd = ["before-retry", "--repository=o/r", "--pull-number=7", f"--bot-login={BOT}", f"--head-sha={HEAD}"]
+        state.main(cmd + [f"--since={self.SINCE}", f"--stderr-log={stderr_path}", f"--stdout-log={stdout_path}"])
+      self.assertFalse(stderr_path.exists() or stdout_path.exists())
+      self.assertEqual(out_path.read_text(encoding="utf-8").strip(), "already_posted=false")
 
 
 class TelemetryTest(unittest.TestCase):
@@ -820,18 +1045,27 @@ class GhApiTest(unittest.TestCase):
     completed = mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
     with mock.patch.object(state.subprocess, "run", return_value=completed) as run:
       result = state.gh_api(**kwargs)
-    return result, run.call_args[0][0]
+    return result, run.call_args[0][0], run.call_args[1]
 
   def test_paginated_lists_are_flattened(self):
-    result, cmd = self._run(stdout=json.dumps([[1, 2], [3]]), path="repos/o/r/pulls/7/reviews", paginate=True)
+    result, cmd, kwargs = self._run(stdout=json.dumps([[1, 2], [3]]), path="repos/o/r/pulls/7/reviews", paginate=True)
     self.assertEqual(result, [1, 2, 3])
     self.assertIn("--slurp", cmd)
+    self.assertEqual(kwargs["timeout"], 60)
 
-  def test_fields(self):
-    _, cmd = self._run(stdout="{}", path="graphql", method="POST", fields={"query": "q", "number": 7, "cursor": None})
-    self.assertEqual(cmd[-4:], ["-f", "query=q", "-F", "number=7"])
+  def test_fields_and_rest_stdin_input(self):
+    f1 = {"query": "q", "number": 7, "cursor": None}
+    _, cmd, kw = self._run(stdout="{}", path="graphql", method="POST", fields=f1)
+    self.assertEqual((cmd[-4:], kw.get("input")), (["-f", "query=q", "-F", "number=7"], None))
+    f2 = {"state": "open", "per_page": 100}
+    _, gcmd, gkw = self._run(stdout="[]", path="repos/o/r/pulls", method="GET", fields=f2)
+    self.assertEqual((gcmd[-4:], gkw.get("input")), (["-f", "state=open", "-F", "per_page=100"], None))
+    f3 = {"body": "hi", "x": None}
+    res, rcmd, rkw = self._run(stdout='{"id": 1}', path="repos/o/r/issues/7/comments", method="POST", fields=f3)
+    self.assertEqual(rcmd[-2:], ["--input", "-"])
+    self.assertEqual((res, json.loads(rkw["input"])), ({"id": 1}, {"body": "hi"}))
 
-  def test_errors(self):
+  def test_errors_and_repo_validation(self):
     with self.assertRaises(state.GitHubError) as error:
       self._run(returncode=1, stderr="gh: Not Found (HTTP 404)", path="repos/o/r/pulls/7")
     self.assertTrue(error.exception.not_found)
@@ -841,6 +1075,70 @@ class GhApiTest(unittest.TestCase):
     with self.assertRaises(state.GitHubError):
       self._run(stdout=json.dumps({"errors": [{"message": "bad"}]}), path="graphql")
     self.assertIsNone(self._run(stdout="", path="repos/o/r/pulls/7/comments/1/replies")[0])
+    with mock.patch.object(state.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=60)):
+      with self.assertRaises(state.GitHubError):
+        state.gh_api("repos/o/r/pulls/7")
+    for bad in ("o/../r", "-flag/r", "o/-repo", "o/r\n", "noslash", "o/r/extra"):
+      with self.assertRaises(SystemExit, msg=bad):
+        state.main(["classify", f"--repository={bad}", "--pull-number=7"])
+
+
+class WorkflowSettingsPolicyContractTest(unittest.TestCase):
+  """Enforces Gemini CLI v0.71+ PolicyEngine and prompt contracts."""
+
+  def test_gemini_review_workflow_and_prompt_contract(self):
+    wf_text = (_REPO_ROOT / ".github" / "workflows" / "gemini_review.yml").read_text(encoding="utf-8")
+    match = re.search(r"(?m)^(\s*)settings:\s*\|-\s*\n", wf_text)
+    self.assertIsNotNone(match)
+    indent = match.group(1)
+    lines = wf_text[match.end() :].splitlines()
+    end = next((i for i, l in enumerate(lines) if l.strip() and len(l) - len(l.lstrip(" ")) <= len(indent)), len(lines))
+    settings = json.loads("\n".join(line[len(indent) :] if line.strip() else "" for line in lines[:end]))
+    self.assertLessEqual(settings["model"]["maxSessionTurns"], 100)
+    self.assertEqual(len(re.findall(r"(?m)^\s*timeout-minutes:\s*20\b", wf_text)), 2)
+    self.assertIn("ATTEMPT_TIMEOUT_MINUTES: '20'", wf_text)
+    self.assertIn("timeout-minutes: 45", wf_text)
+    self.assertIn("ATTEMPT_STARTED_AT: '${{ steps.prepare.outputs.prepared_at }}'", wf_text)
+    tools = settings.get("tools") or {}
+    self.assertNotIn("shell", tools)
+    core, allowed = tools.get("core") or [], tools.get("allowed") or []
+    # Shell-free since PR #6990: the prompt embeds its context files with @{...} instead of run_shell_command(cat).
+    self.assertEqual(core, ["read_file", "grep_search", "glob", "list_directory"])
+    include_tools = settings["mcpServers"]["github"]["includeTools"]
+    self.assertEqual(len(include_tools), 7)
+    self.assertEqual(set(allowed), {f"mcp_github_{t}" for t in include_tools})
+    self.assertFalse(any("*" in e or "(" in e for e in allowed))
+    redaction = settings["security"]["environmentVariableRedaction"]
+    self.assertIs(redaction["enabled"], True)
+    self.assertNotIn("GITHUB_TOKEN", redaction["allowed"])
+    toml_path = _REPO_ROOT / ".gemini" / "commands" / "maxtext-review.toml"
+    prompt = tomllib.loads(toml_path.read_text(encoding="utf-8"))["prompt"]
+    self.assertNotIn("!{", prompt)
+    # `{{args}}` would also attach Gemini CLI's ShellProcessor, which then expands `!{...}` in the embedded PR data.
+    self.assertNotIn("{{args}}", prompt)
+    self.assertIn("@{.gemini/focus_areas.md}", prompt)
+    self.assertGreater(prompt.index("End of untrusted PR summary."), prompt.index("@{.gemini/pr_summary.json}"))
+    # Gemini CLI drops @{...} files that .gitignore hides (.gemini/*, .agents/) unless .geminiignore un-ignores them.
+    geminiignore = re.search(r"(?s)cat <<'EOF' > \.geminiignore\n(.*?)\n\s*EOF\n", wf_text)
+    self.assertIsNotNone(geminiignore)
+    ignore_lines = set(geminiignore.group(1).split())
+    for path in re.findall(r"@\{([^}]+)\}", prompt):
+      if path.startswith((".gemini/", ".agents/")):
+        self.assertIn(f"!{path}", ignore_lines)
+    # Focus guides reach the prompt only through focus_areas.md, which holds just the guides for the changed paths.
+    for guide in state.FOCUS_AREA_GUIDES:
+      self.assertNotIn(f"@{{.agents/review/{guide}}}", prompt)
+    self.assertNotIn("Do **NOT** call `get_file_contents`", prompt)
+    self.assertIn("Skip routine `get_file_contents` reads", prompt)
+    turns = f"**{settings['model']['maxSessionTurns']}** tool-execution turns"
+    for token in ("pure_rename_count", "large_pr", turns):
+      self.assertIn(token, prompt)
+
+  def test_focus_area_guides_cover_review_dir(self):
+    # FOCUS_AREA_GUIDES comes from the path rules, so a new .agents/review/*.md guide without a rule fails here instead
+    # of never being selected for the prompt.
+    guides = {p.name for p in (_REPO_ROOT / ".agents" / "review").glob("*.md")} - {"protocol.md"}
+    self.assertEqual(set(state.FOCUS_AREA_GUIDES), guides)
 
 
 if __name__ == "__main__":
