@@ -1419,7 +1419,7 @@ deepseek41_flash_dict = {
     "norm_topk_prob": True,
     "routed_scaling_factor": 1.5,
     "sliding_window": 128,
-    "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
+    "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
     "compress_rope_theta": 160000,
     "kv_source_layer_ids": [2, 8, 14, 20],
     "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
@@ -1440,6 +1440,13 @@ deepseek41_flash_dict = {
     "engram_head_dim": 256,
     "engram_pad_token_id": 2,
     "engram_compressed_vocab_size": 99092,
+    "num_nextn_predict_layers": 3,
+    "dspark_block_size": 5,
+    "dspark_noise_token_id": 128799,
+    "dspark_target_layer_ids": [37, 38, 39],
+    "dspark_markov_rank": 256,
+    "dspark_n_routed_experts": 128,
+    "dspark_num_experts_per_tok": 3,
     "torch_dtype": "bfloat16",
     "vision_config": {
         "hidden_size": 1024,
@@ -1475,6 +1482,11 @@ deepseek41_flash_mini_dict = {
     "engram_layer_ids": [1, 6],
     "engram_num_embeddings": [242682, 247712],
     "engram_vocab_size": 10000,
+    "num_nextn_predict_layers": 0,
+    "dspark_block_size": 0,
+    "dspark_target_layer_ids": [],
+    "dspark_n_routed_experts": 0,
+    "dspark_num_experts_per_tok": 0,
 }
 
 

@@ -72,10 +72,14 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
       path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
       abs_val = _get_leaf_value(abs_leaf)
       val_shape = getattr(abs_val, "shape", None)
+      scan_axes = muon_utils.get_scan_axes(abs_leaf)
+      # Unscanned blocks inside a scanned model (e.g. DSpark `dspark_block`) have empty scan_axes.
+      param_scan_layers = bool(scan_axes) if transform_kwargs["scan_layers"] else transform_kwargs["scan_layers"]
+      leaf_transform_kwargs = {**transform_kwargs, "scan_layers": param_scan_layers}
       dim_num = muon_utils.to_stacked_layout(
-          muon_utils.transform_logic(path_strings, shape=val_shape, **transform_kwargs),
+          muon_utils.transform_logic(path_strings, shape=val_shape, **leaf_transform_kwargs),
           len(val_shape or ()),
-          muon_utils.get_scan_axes(abs_leaf),
+          scan_axes,
       )
       if dim_num is not None:
         sharding = _extract_sharding(leaf)

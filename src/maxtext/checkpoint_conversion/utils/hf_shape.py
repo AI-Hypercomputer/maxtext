@@ -2018,6 +2018,57 @@ def DEEPSEEK_V41_HF_WEIGHTS_TO_SHAPE(config):
               f"{vblk}.mlp.w2.weight": [vis_hidden, vis_inter],
           }
       )
+
+  n_mtp_layers = int(config["num_nextn_predict_layers"]) if config.get("num_nextn_predict_layers") is not None else 0
+  dspark_block_size = int(config["dspark_block_size"]) if config.get("dspark_block_size") is not None else 0
+  if n_mtp_layers > 0 and dspark_block_size > 0:
+    dspark_target_layer_ids = list(config["dspark_target_layer_ids"])
+    dspark_markov_rank = int(config["dspark_markov_rank"]) if config.get("dspark_markov_rank") is not None else 256
+    raw_dspark_experts = (
+        int(config["dspark_n_routed_experts"]) if config.get("dspark_n_routed_experts") is not None else 0
+    )
+    dspark_experts = raw_dspark_experts if raw_dspark_experts > 0 else n_routed_experts
+    for s in range(n_mtp_layers):
+      pfx = f"mtp.{s}"
+      if s == 0:
+        mapping[f"{pfx}.main_proj.weight"] = [hidden_size, len(dspark_target_layer_ids) * hidden_size]
+        mapping[f"{pfx}.main_norm.weight"] = [hidden_size]
+      mapping.update(
+          {
+              f"{pfx}.attn_norm.weight": [hidden_size],
+              f"{pfx}.ffn_norm.weight": [hidden_size],
+              f"{pfx}.hc_attn_fn": [hc_dim, hidden_size * hc_mult],
+              f"{pfx}.hc_attn_base": [hc_dim],
+              f"{pfx}.hc_attn_scale": [3],
+              f"{pfx}.hc_ffn_fn": [hc_dim, hidden_size * hc_mult],
+              f"{pfx}.hc_ffn_base": [hc_dim],
+              f"{pfx}.hc_ffn_scale": [3],
+              f"{pfx}.attn.wq_a.weight": [q_lora_rank, hidden_size],
+              f"{pfx}.attn.q_norm.weight": [q_lora_rank],
+              f"{pfx}.attn.wq_b.weight": [num_attention_heads * head_dim, q_lora_rank],
+              f"{pfx}.attn.wkv.weight": [head_dim, hidden_size],
+              f"{pfx}.attn.kv_norm.weight": [head_dim],
+              f"{pfx}.attn.wo_a.weight": [o_groups * o_lora_rank, num_attention_heads * head_dim // o_groups],
+              f"{pfx}.attn.wo_b.weight": [hidden_size, o_groups * o_lora_rank],
+              f"{pfx}.attn.attn_sink": [num_attention_heads],
+              f"{pfx}.ffn.gate.weight": [dspark_experts, hidden_size],
+              f"{pfx}.ffn.gate.bias": [dspark_experts],
+              f"{pfx}.ffn.shared_experts.w1.weight": [moe_intermediate_size, hidden_size],
+              f"{pfx}.ffn.shared_experts.w2.weight": [hidden_size, moe_intermediate_size],
+              f"{pfx}.ffn.shared_experts.w3.weight": [moe_intermediate_size, hidden_size],
+          }
+      )
+      if has_vision:
+        mapping[f"{pfx}.ffn.gate.bias_vl"] = [dspark_experts]
+      for e in range(dspark_experts):
+        mapping[f"{pfx}.ffn.experts.{e}.w1.weight"] = [moe_intermediate_size, hidden_size]
+        mapping[f"{pfx}.ffn.experts.{e}.w2.weight"] = [hidden_size, moe_intermediate_size]
+        mapping[f"{pfx}.ffn.experts.{e}.w3.weight"] = [moe_intermediate_size, hidden_size]
+      if s == n_mtp_layers - 1:
+        mapping[f"{pfx}.norm.weight"] = [hidden_size]
+        mapping[f"{pfx}.markov_head.embed.weight"] = [vocab_size, dspark_markov_rank]
+        mapping[f"{pfx}.markov_head.head.weight"] = [vocab_size, dspark_markov_rank]
+        mapping[f"{pfx}.confidence_head.proj.weight"] = [1, hidden_size + dspark_markov_rank]
   return mapping
 
 

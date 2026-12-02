@@ -2049,6 +2049,27 @@ def reduce_scatter_gathered_grads(params, shardings: dict):
 class RoutedMoE(nnx.Module):
   """Implements a routed MoE block."""
 
+  @property
+  def num_experts(self) -> int:
+    # Keep live-config fallback when un-overridden (e.g., tests mutating layer.config.num_experts).
+    return self._num_experts_override if self._num_experts_override is not None else self.config.num_experts
+
+  @num_experts.setter
+  def num_experts(self, value: Optional[int]) -> None:
+    self._num_experts_override = value
+
+  @property
+  def num_experts_per_tok(self) -> int:
+    return (
+        self._num_experts_per_tok_override
+        if self._num_experts_per_tok_override is not None
+        else self.config.num_experts_per_tok
+    )
+
+  @num_experts_per_tok.setter
+  def num_experts_per_tok(self, value: Optional[int]) -> None:
+    self._num_experts_per_tok_override = value
+
   def required_ragged_buffer_factor(
       self, group_sizes, bsz_times_seq_len, num_ep, expert_shard_id, local_num_experts=None
   ):
@@ -2063,7 +2084,8 @@ class RoutedMoE(nnx.Module):
     over `expert`, no buffer can truncate and `ra2a_and_route` leaves `required_rbf = None`.
     """
     if local_num_experts is None:
-      local_num_experts = self.config.num_experts // num_ep
+      num_experts = getattr(self, "num_experts", self.config.num_experts)
+      local_num_experts = num_experts // num_ep
     local_group_sizes = jax.lax.dynamic_slice_in_dim(
         group_sizes, expert_shard_id * local_num_experts, local_num_experts, axis=0
     )
@@ -2076,8 +2098,8 @@ class RoutedMoE(nnx.Module):
   def __init__(
       self,
       config: ctypes.Config,
-      num_experts: int,
-      num_experts_per_tok: int,
+      num_experts: Optional[int],
+      num_experts_per_tok: Optional[int],
       mesh: jax.sharding.Mesh,
       kernel_init: attentions.NdInitializer,
       kernel_axes: Tuple[Optional[str], ...],
@@ -2118,8 +2140,14 @@ class RoutedMoE(nnx.Module):
 
     self.config = config
     self.force_dropless = force_dropless
-    self.num_experts = num_experts
-    self.num_experts_per_tok = num_experts_per_tok
+    self._num_experts_override = (
+        None if (num_experts is None or num_experts == getattr(config, "num_experts", None)) else num_experts
+    )
+    self._num_experts_per_tok_override = (
+        None
+        if (num_experts_per_tok is None or num_experts_per_tok == getattr(config, "num_experts_per_tok", None))
+        else num_experts_per_tok
+    )
     self.mesh = mesh
     self.kernel_init = kernel_init
     self.kernel_axes = kernel_axes
@@ -2773,15 +2801,13 @@ class RoutedMoE(nnx.Module):
     )
     if self.config.routed_bias_update_rate > 0.0:
       if return_counts:
-        text_updates = calculate_expert_counts(
-            top_k_indices, self.config.num_experts, axis_names=None, token_mask=text_mask
-        )
+        text_updates = calculate_expert_counts(top_k_indices, self.num_experts, axis_names=None, token_mask=text_mask)
         if defer_ars:
           text_updates = text_updates[None, None, :]
       else:
         text_updates = calculate_load_balance_updates(
             top_k_indices,
-            self.config.num_experts,
+            self.num_experts,
             self.config.routed_bias_update_rate,
             axis_names=None,
             token_mask=text_mask,
@@ -2791,13 +2817,13 @@ class RoutedMoE(nnx.Module):
     vl_rate = resolve_vl_bias_update_rate(self.config)
     if self.use_bias_vl and vl_rate > 0.0:
       if return_counts:
-        vl_updates = calculate_expert_counts(top_k_indices, self.config.num_experts, axis_names=None, token_mask=img_mask)
+        vl_updates = calculate_expert_counts(top_k_indices, self.num_experts, axis_names=None, token_mask=img_mask)
         if defer_ars:
           vl_updates = vl_updates[None, None, :]
       else:
         vl_updates = calculate_load_balance_updates(
             top_k_indices,
-            self.config.num_experts,
+            self.num_experts,
             vl_rate,
             axis_names=None,
             token_mask=img_mask,
@@ -3264,17 +3290,17 @@ class RoutedMoE(nnx.Module):
 
     if self.should_update_load_balance():
       if defer_reductions:
-        bias_updates = calculate_expert_counts(selected_experts, self.config.num_experts)
+        bias_updates = calculate_expert_counts(selected_experts, self.num_experts)
       elif return_expert_counts or getattr(self.config, "using_pipeline_parallelism", False):
         bias_updates = calculate_expert_counts(
             selected_experts,
-            self.config.num_experts,
+            self.num_experts,
             axis_names=mesh_axis_names,
         )
       else:
         bias_updates = calculate_load_balance_updates(
             selected_experts,
-            self.config.num_experts,
+            self.num_experts,
             self.config.routed_bias_update_rate,
             axis_names=mesh_axis_names,
         )
@@ -3307,9 +3333,9 @@ class RoutedMoE(nnx.Module):
         # sorts by argsort but counts with one_hot, so -1 would sort before
         # expert 0 while counting as nothing and offset every shard's window.
         topk_indices_2d = jnp.where(
-            valid_expert_mask(topk_indices_2d, self.config.num_experts),
+            valid_expert_mask(topk_indices_2d, self.num_experts),
             topk_indices_2d,
-            self.config.num_experts,
+            self.num_experts,
         )
       # roll_to_expert_id is not directly used in the kernel, ep axis id is directly called
       ragged_buffer_factor = self.get_ragged_buffer_factor()
@@ -3318,7 +3344,7 @@ class RoutedMoE(nnx.Module):
         buffer_size = self.get_ragged_buffer_size(
             balanced_size,
             num_expert_parallelism,
-            self.config.num_experts,
+            self.num_experts,
             self.num_experts_per_tok,
             ragged_buffer_factor,
         )
@@ -3346,7 +3372,7 @@ class RoutedMoE(nnx.Module):
       sorted_inputs, group_size, sorted_selected_experts, tc_routing = ring_ragged_sort_tc(
           inputs_2d,
           topk_indices_2d,
-          self.config.num_experts,
+          self.num_experts,
           self.num_experts_per_tok,
           self._expert_parallelism_name,
           num_expert_parallelism,
@@ -3372,7 +3398,7 @@ class RoutedMoE(nnx.Module):
       sorted_inputs, group_size, sorted_selected_experts, topk_argsort_indices = ring_ragged_sort(
           inputs_2d,
           topk_indices_2d,
-          self.config.num_experts,
+          self.num_experts,
           self.num_experts_per_tok,
           self._expert_parallelism_name,
           num_expert_parallelism,
@@ -3392,7 +3418,7 @@ class RoutedMoE(nnx.Module):
         total_slots = bsz_times_seq_len * self.num_experts_per_tok
         token_ids_sorted = topk_argsort_indices // self.num_experts_per_tok
         shard_idx = jax.lax.axis_index(self._expert_parallelism_name) if num_expert_parallelism > 1 else 0
-        local_num_experts = self.config.num_experts // num_expert_parallelism
+        local_num_experts = self.num_experts // num_expert_parallelism
         group_offsets = jnp.cumulative_sum(group_size, include_initial=True)
         start = group_offsets[shard_idx * local_num_experts]
         end = group_offsets[(shard_idx + 1) * local_num_experts]
@@ -3522,7 +3548,7 @@ class RoutedMoE(nnx.Module):
       if self.mesh is not None and self.mesh.axis_names:
         max_load_ratio = jax.lax.pmax(max_load_ratio, tuple(self.mesh.axis_names))
     if use_truncated_buffer:
-      local_num_experts = self.config.num_experts // num_expert_parallelism
+      local_num_experts = self.num_experts // num_expert_parallelism
       shard_idx = jax.lax.axis_index(self._expert_parallelism_name) if num_expert_parallelism > 1 else 0
       experts_start = shard_idx * local_num_experts
       local_group_size = jax.lax.dynamic_slice_in_dim(
@@ -3617,7 +3643,7 @@ class RoutedMoE(nnx.Module):
         # Rows cover the EP-gathered batch (batch_size is the local batch), so the leading dim is inferred.
         return output.reshape(-1, sequence_length, *output.shape[1:]).astype(self.dtype)
     elif self.config.use_ragged_sort and self.config.use_ring_of_experts:
-      local_num_experts = self.config.num_experts // self.get_expert_parallelism_size()
+      local_num_experts = self.num_experts // self.get_expert_parallelism_size()
       # Build the flat routing weights in the same layout as
       # topk_argsort_revert_indices (i.e. the flat token×topk order before
       # sorting by expert). `weights` has shape (batch, seq, topk); flatten it.
@@ -4091,7 +4117,8 @@ class RoutedMoE(nnx.Module):
     """
     ep = self.get_expert_parallelism_size()
     factor = self.get_ragged_buffer_factor()
-    if factor <= 0.0 or factor >= min(ep, self.config.num_experts / self.num_experts_per_tok):
+    num_experts = getattr(self, "num_experts", self.config.num_experts)
+    if factor <= 0.0 or factor >= min(ep, num_experts / self.num_experts_per_tok):
       return None
     target = min(math.ceil(n_chunks * ep / factor), seq_len)
     return next(d for d in range(target, seq_len + 1) if seq_len % d == 0)
@@ -4126,13 +4153,13 @@ class RoutedMoE(nnx.Module):
     )
     batch, seq_len, top_k = selected_experts.shape
     # Forced-routing and token_mask padding (-1) maps to no shard, so one_hot gives it an all-zero row.
-    target_shard = selected_experts // (self.config.num_experts // num_ep)
+    target_shard = selected_experts // (self.num_experts // num_ep)
     counts = jax.nn.one_hot(target_shard, num_ep, dtype=jnp.int32)
     counts = counts.reshape(batch, n_chunks, -1, num_ep).sum(axis=(0, 2))  # [n_chunks, EP]
     if num_ep > 1:
       counts = jax.lax.psum(counts, self._expert_parallelism_name)
     buffer_size = self.get_ragged_buffer_size(
-        batch * (seq_len // n_chunks) * top_k, num_ep, self.config.num_experts, top_k, self.get_ragged_buffer_factor()
+        batch * (seq_len // n_chunks) * top_k, num_ep, self.num_experts, top_k, self.get_ragged_buffer_factor()
     )
     overflow = jnp.any(counts > buffer_size).astype(jnp.int32)
     return jax.lax.psum(overflow, tuple(self.mesh.axis_names)) > 0
@@ -4774,9 +4801,7 @@ class RoutedMoE(nnx.Module):
         # gradient_accumulation_loss_and_grad sums counts across microbatches
         # before taking a single sign() over the global batch.
         return summed_expert_counts
-      return load_balance_updates_from_counts(
-          summed_expert_counts, self.config.num_experts, self.config.routed_bias_update_rate
-      )
+      return load_balance_updates_from_counts(summed_expert_counts, self.num_experts, self.config.routed_bias_update_rate)
 
     # defer_small_all_reduces: the ring-of-experts layer emits local partial counts (leading axis sharded over the
     # axes the per-layer psum would have used) and loss_fn reduces the stacked arrays once after the layer loop.
@@ -5026,7 +5051,7 @@ class RoutedMoE(nnx.Module):
           token_mask = _ep_all_gather(token_mask)
 
       # "Route" tokens within each shard.
-      num_experts_per_shard = self.config.num_experts // num_ep
+      num_experts_per_shard = self.num_experts // num_ep
       (
           x,
           sorted_selected_experts,
@@ -5133,12 +5158,12 @@ class RoutedMoE(nnx.Module):
               f"expert_replicas_per_device={num_replicas} requires batch sharded across expert "
               "(is_batch_sharded_by_expert=True; batch size 1 decode is unsupported)."
           )
-        if self.config.num_experts % num_ep != 0:
+        if self.num_experts % num_ep != 0:
           raise ValueError(
-              f"num_experts ({self.config.num_experts}) must be divisible by num_ep ({num_ep}) for expert replication."
+              f"num_experts ({self.num_experts}) must be divisible by num_ep ({num_ep}) for expert replication."
           )
 
-        local_num_home_experts = self.config.num_experts // num_ep
+        local_num_home_experts = self.num_experts // num_ep
 
         def _physical_route_fn(flat_logical, valid_mask=None):
           # Build the replica plan inside permute() once flattened top-k expert IDs are available,
@@ -5148,9 +5173,7 @@ class RoutedMoE(nnx.Module):
           # out of the planner's [EP, E] counts and keep them in home slots [0, L) (never replicas).
           nonlocal replica_plan
           count_weights = None if valid_mask is None else valid_mask.astype(jnp.int32)
-          local_counts = jnp.bincount(flat_logical, weights=count_weights, length=self.config.num_experts).astype(
-              jnp.int32
-          )
+          local_counts = jnp.bincount(flat_logical, weights=count_weights, length=self.num_experts).astype(jnp.int32)
           if replica_gather_axes:
             varying_axes = extract_vma(local_counts) if self.config.check_vma else varying_route_axes
             sync_axes = tuple(ax for ax in replica_gather_axes if ax in varying_axes)
@@ -5218,7 +5241,7 @@ class RoutedMoE(nnx.Module):
           raise NotImplementedError("moe_use_fused_gmm3d requires expert parallelism 1 (no ragged all-to-all).")
         batch_axis = self._expert_parallelism_name if is_batch_sharded_by_expert else "data"
         # get group sizes for all shards
-        local_expert_size = self.config.num_experts // num_ep + (num_replicas if use_replication else 0)
+        local_expert_size = self.num_experts // num_ep + (num_replicas if use_replication else 0)
         reshaped_group_sizes = jnp.sum(group_sizes.reshape(-1, local_expert_size), axis=1)
         global_group_sizes = group_sizes
 
@@ -5227,8 +5250,8 @@ class RoutedMoE(nnx.Module):
           buffer_size = self.get_ragged_buffer_size(
               jnp.shape(x)[0],
               num_ep,
-              self.config.num_experts,
-              self.config.num_experts_per_tok,
+              self.num_experts,
+              self.num_experts_per_tok,
               ragged_buffer_factor,
           )
           if log_dropped_frac and not force_dropless and self.get_ragged_buffer_factor() > 0.0:
@@ -5577,7 +5600,7 @@ class RoutedMoE(nnx.Module):
     def local_gmm_groups(x, routing, route_metadata):
       """Returns the group sizes and group offset of this shard's experts in `x`."""
       num_ep = self.get_expert_parallelism_size()
-      num_experts_per_shard = self.config.num_experts // num_ep
+      num_experts_per_shard = self.num_experts // num_ep
       if self.config.use_ring_of_experts and x.shape[0] < routing.sorted_selected_experts.shape[0]:
         return routing.local_group_sizes, 0
       if self.config.use_ragged_sort and self.config.use_ring_of_experts:
@@ -5587,7 +5610,7 @@ class RoutedMoE(nnx.Module):
     def local_rows_mask(x, routing, route_metadata):
       """Returns a mask for the rows of `x` that belong to this shard's experts."""
       group_sizes, group_offset = local_gmm_groups(x, routing, route_metadata)
-      num_experts_per_shard = self.config.num_experts // self.get_expert_parallelism_size()
+      num_experts_per_shard = self.num_experts // self.get_expert_parallelism_size()
       group_ends = jnp.cumulative_sum(group_sizes, include_initial=True)
       rows = jnp.arange(x.shape[0])
       return (rows >= group_ends[group_offset]) & (rows < group_ends[group_offset + num_experts_per_shard])
@@ -5595,7 +5618,7 @@ class RoutedMoE(nnx.Module):
     def local_expert_ids(x, routing, route_metadata):
       """Returns per-row local expert ids for `x`. Values outside `local_rows_mask` are unused."""
       _, group_offset = local_gmm_groups(x, routing, route_metadata)
-      num_experts_per_shard = self.config.num_experts // self.get_expert_parallelism_size()
+      num_experts_per_shard = self.num_experts // self.get_expert_parallelism_size()
       return jnp.clip(routing.selected_experts - group_offset, 0, num_experts_per_shard - 1)
 
     def get_gmm_for_local_experts(x, routing, route_metadata):
@@ -6258,14 +6281,14 @@ class RoutedMoE(nnx.Module):
             raise NotImplementedError("expert replication does not support moe_accumulate_chunk_wgrad yet.")
           plan = route_metadata.replica_plan
           ep_size = self.get_expert_parallelism_size()
-          expected_local = self.config.num_experts // ep_size
+          expected_local = self.num_experts // ep_size
           for w_name, w_arr in (("w0", w0), ("w1", w1), ("wo", wo)):
             if w_name == "w1" and w_arr is None:
               continue
             if w_arr.ndim != 3 or w_arr.shape[0] != expected_local:
               raise ValueError(
                   f"expert replication expects 3D local {w_name} weights with leading dim {expected_local} "
-                  f"(num_experts={self.config.num_experts} // num_ep={ep_size}), got shape {w_arr.shape}."
+                  f"(num_experts={self.num_experts} // num_ep={ep_size}), got shape {w_arr.shape}."
               )
           gmm_rule = qpl.get_current_rule("gmm") if self.config.use_qwix_quantization else None
           if gmm_rule is not None and gmm_rule.weight_qtype is not None:
@@ -6393,7 +6416,7 @@ class RoutedMoE(nnx.Module):
         )
 
       if self.get_expert_parallelism_size() > 1:
-        original_inputs_first_dim = batch_size * sequence_length * self.config.num_experts_per_tok
+        original_inputs_first_dim = batch_size * sequence_length * self.num_experts_per_tok
         if routing.sorted_selected_experts.shape[0] != original_inputs_first_dim:
           raise ValueError("original_inputs_first_dim does not match the original tensor" " shape!")
         # Rows of tokens dropped by a capped ragged buffer are never written by the
@@ -7700,13 +7723,13 @@ class RoutedMoE(nnx.Module):
       ):
         bias_updates = calculate_expert_counts(
             top_k_indices,
-            self.config.num_experts,
+            self.num_experts,
             axis_names=None,
         )
       else:
         bias_updates = calculate_load_balance_updates(
             top_k_indices,
-            self.config.num_experts,
+            self.num_experts,
             self.config.routed_bias_update_rate,
             axis_names=None,
         )
@@ -8655,6 +8678,8 @@ class RoutedAndSharedMoE(nnx.Module):
       quant: Optional[quantizations.AqtQuantization] = None,
       is_hash_routing: bool = False,
       use_bias_vl: bool = False,
+      num_experts: Optional[int] = None,
+      num_experts_per_tok: Optional[int] = None,
   ):
     """Initializes the RoutedAndSharedMoE module.
 
@@ -8679,6 +8704,8 @@ class RoutedAndSharedMoE(nnx.Module):
     self.rngs = rngs
     self.is_hash_routing = is_hash_routing
     self.use_bias_vl = use_bias_vl
+    self.num_experts = self.config.num_experts if num_experts is None else num_experts
+    self.num_experts_per_tok = self.config.num_experts_per_tok if num_experts_per_tok is None else num_experts_per_tok
     self.moe_expert_input_dim = (
         self.config.emb_dim if self.config.moe_expert_input_dim <= 0 else self.config.moe_expert_input_dim
     )
@@ -8689,8 +8716,8 @@ class RoutedAndSharedMoE(nnx.Module):
     # existing checkpoints for routed experts.
     self.MoeBlock_0 = RoutedMoE(
         config=self.config,
-        num_experts=self.config.num_experts,
-        num_experts_per_tok=self.config.num_experts_per_tok,
+        num_experts=self.num_experts,
+        num_experts_per_tok=self.num_experts_per_tok,
         mesh=self.mesh,
         kernel_init=self.kernel_init,
         kernel_axes=("embed_router", None),

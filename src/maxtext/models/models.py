@@ -27,7 +27,7 @@ from flax.core import FrozenDict
 from flax.core.spmd import logical_axis_rules as flax_logical_axis_rules
 from flax import nnx
 
-from maxtext.common.common_types import AudioDecoderBlockType, Config, DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN, MultimodalInput, VisionEncoderBlockType
+from maxtext.common.common_types import AudioDecoderBlockType, Config, DECODING_ACTIVE_SEQUENCE_INDICATOR, DecoderBlockType, MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN, MultimodalInput, VisionEncoderBlockType
 from maxtext.layers.nnx_decoders import NNXDecoder
 from maxtext.layers import initializers
 from maxtext.layers import nnx_wrappers
@@ -172,6 +172,24 @@ class Transformer(nnx.Module):
             rngs=rngs,
         )
 
+    if cfg.decoder_block == DecoderBlockType.DEEPSEEK41 and cfg.ds41_dspark_num_layers > 0:
+      from maxtext.models import deepseek41_dspark  # pylint: disable=import-outside-toplevel
+
+      self.dspark_block = deepseek41_dspark.DeepSeek41DSparkBlock(
+          config=cfg,
+          mesh=mesh,
+          quant=self.quant,
+          rngs=rngs,
+      )
+    else:
+      self.dspark_block = None
+      if cfg.decoder_block == DecoderBlockType.DEEPSEEK41:
+        max_logging.log(
+            "DeepSeek-V4.1 DSpark (mtp.*) draft head is disabled by default (ds41_dspark_num_layers=0). "
+            "Pass ds41_dspark_num_layers=3 ds41_dspark_block_size=5 "
+            "to enable it and load all 2,401 mtp.* weights."
+        )
+
   def no_op(self, *args, **kwargs):
     """A no-op method to allow the model to be used in a lazy context."""
     return
@@ -255,56 +273,17 @@ class Transformer(nnx.Module):
           f" which is always {DECODING_ACTIVE_SEQUENCE_INDICATOR}."
       )
 
-    bidirectional_mask_image = None
-    bidirectional_mask_video = None
-    image_embeddings = None
-    video_embeddings = None
-    audio_embeddings = None
-    deepstack_visual_embeds = None
-    if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
-      image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
-          input_images=encoder_images,
-          input_masks=encoder_image_masks,
-          deterministic=not enable_dropout,
-          image_grids=encoder_image_grids,
-      )
-      bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
-          self.config, decoder_input_tokens, is_video=False
-      )
-
-    if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_videos is not None:
-      video_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
-          input_images=encoder_videos,
-          input_masks=encoder_video_masks,
-          video_grid_thw=encoder_video_grid_thw,
-          deterministic=not enable_dropout,
-      )
-      encoder_video_masks = mm_processor.downsample_video_mask_to_tokens(encoder_video_masks, self.config)
-      bidirectional_mask_video = mm_processor.get_bidirectional_mask_vision(
-          self.config, decoder_input_tokens, is_video=True
-      )
-
-    if getattr(self.config, "use_multimodal", False) and encoder_audios is not None and self.audio_encoder is not None:
-      audio_embeddings = self.audio_encoder(input_audio=encoder_audios, deterministic=not enable_dropout)
-
-    # Create audio mask for placeholder tokens (qwen3-omni models)
-    audio_masks = None
-    if audio_embeddings is not None:
-      audio_masks = mm_processor.get_bidirectional_mask_audio(self.config, decoder_input_tokens)
-
-    multimodal_input = None
-    if image_embeddings is not None or video_embeddings is not None or audio_embeddings is not None:
-      multimodal_input = MultimodalInput(
-          image_embeddings=image_embeddings,
-          image_masks=encoder_image_masks,
-          image_grids=encoder_image_grids,
-          video_embeddings=video_embeddings,
-          video_masks=encoder_video_masks,
-          audio_embeddings=audio_embeddings,
-          audio_masks=audio_masks,
-          bidirectional_mask=bidirectional_mask_image,
-          bidirectional_mask_video=bidirectional_mask_video,
-      )
+    multimodal_input, deepstack_visual_embeds = self._prepare_multimodal_input(
+        decoder_input_tokens=decoder_input_tokens,
+        encoder_images=encoder_images,
+        encoder_image_masks=encoder_image_masks,
+        encoder_image_grids=encoder_image_grids,
+        encoder_videos=encoder_videos,
+        encoder_video_masks=encoder_video_masks,
+        encoder_video_grid_thw=encoder_video_grid_thw,
+        encoder_audios=encoder_audios,
+        enable_dropout=enable_dropout,
+    )
 
     # With mtp_reuse_input_embedding, look up the token embeddings once here; the MTP block shifts them instead of
     # looking up the shifted tokens again, and the embedding table gets a single gradient.
@@ -390,3 +369,150 @@ class Transformer(nnx.Module):
       return hidden_state
 
     return logits
+
+  def _prepare_multimodal_input(
+      self,
+      *,
+      decoder_input_tokens: jnp.ndarray,
+      encoder_images: jax.Array | None = None,
+      encoder_image_masks: jax.Array | None = None,
+      encoder_image_grids: jax.Array | None = None,
+      encoder_videos: jax.Array | None = None,
+      encoder_video_masks: jax.Array | None = None,
+      encoder_video_grid_thw: jax.Array | None = None,
+      encoder_audios: jax.Array | None = None,
+      enable_dropout: bool = True,
+  ):
+    """Encodes optional image/video/audio inputs into a `MultimodalInput` bundle."""
+    bidirectional_mask_image = None
+    bidirectional_mask_video = None
+    image_embeddings = None
+    video_embeddings = None
+    audio_embeddings = None
+    deepstack_visual_embeds = None
+    if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
+      image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+          input_images=encoder_images,
+          input_masks=encoder_image_masks,
+          deterministic=not enable_dropout,
+          image_grids=encoder_image_grids,
+      )
+      bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
+          self.config, decoder_input_tokens, is_video=False
+      )
+
+    if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_videos is not None:
+      video_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+          input_images=encoder_videos,
+          input_masks=encoder_video_masks,
+          video_grid_thw=encoder_video_grid_thw,
+          deterministic=not enable_dropout,
+      )
+      encoder_video_masks = mm_processor.downsample_video_mask_to_tokens(encoder_video_masks, self.config)
+      bidirectional_mask_video = mm_processor.get_bidirectional_mask_vision(
+          self.config, decoder_input_tokens, is_video=True
+      )
+
+    if getattr(self.config, "use_multimodal", False) and encoder_audios is not None and self.audio_encoder is not None:
+      audio_embeddings = self.audio_encoder(input_audio=encoder_audios, deterministic=not enable_dropout)
+
+    audio_masks = None
+    if audio_embeddings is not None:
+      audio_masks = mm_processor.get_bidirectional_mask_audio(self.config, decoder_input_tokens)
+
+    multimodal_input = None
+    if image_embeddings is not None or video_embeddings is not None or audio_embeddings is not None:
+      multimodal_input = MultimodalInput(
+          image_embeddings=image_embeddings,
+          image_masks=encoder_image_masks,
+          image_grids=encoder_image_grids,
+          video_embeddings=video_embeddings,
+          video_masks=encoder_video_masks,
+          audio_embeddings=audio_embeddings,
+          audio_masks=audio_masks,
+          bidirectional_mask=bidirectional_mask_image,
+          bidirectional_mask_video=bidirectional_mask_video,
+      )
+    return multimodal_input, deepstack_visual_embeds
+
+  def init_dspark_cache(self, batch_size: int, dtype=None):
+    """Initializes the functional per-stage KV ring-buffer cache for DeepSeek-V4.1 DSpark."""
+    if self.dspark_block is None:
+      raise ValueError("init_dspark_cache requires DeepSeek-V4.1 DSpark to be enabled (ds41_dspark_num_layers > 0).")
+    return self.dspark_block.init_cache(batch_size=batch_size, dtype=dtype)
+
+  def forward_with_dspark_targets(
+      self,
+      decoder_input_tokens: jnp.ndarray,
+      decoder_positions: jnp.ndarray,
+      decoder_segment_ids=None,
+      encoder_images: jax.Array | None = None,
+      encoder_image_masks: jax.Array | None = None,
+      encoder_image_grids: jax.Array | None = None,
+      enable_dropout: bool = False,
+      model_mode: str = MODEL_MODE_TRAIN,
+      forced_routed_experts: jnp.ndarray | None = None,
+      decoder_input_embeddings: jax.Array | None = None,
+      skip_lm_head: bool = False,
+  ):
+    """Runs the DeepSeek-V4.1 backbone and returns `(logits, main_hidden)` for DSpark."""
+    multimodal_input, deepstack_visual_embeds = self._prepare_multimodal_input(
+        decoder_input_tokens=decoder_input_tokens,
+        encoder_images=encoder_images,
+        encoder_image_masks=encoder_image_masks,
+        encoder_image_grids=encoder_image_grids,
+        enable_dropout=enable_dropout,
+    )
+    logits, hidden_state, main_hidden = self.decoder(
+        shared_embedding=self.token_embedder,
+        decoder_input_tokens=decoder_input_tokens,
+        decoder_input_embeddings=decoder_input_embeddings,
+        decoder_positions=decoder_positions,
+        decoder_segment_ids=decoder_segment_ids,
+        deterministic=not enable_dropout,
+        model_mode=model_mode,
+        multimodal_input=multimodal_input,
+        deepstack_visual_embeds=deepstack_visual_embeds,
+        forced_routed_experts=forced_routed_experts,
+        skip_lm_head=skip_lm_head,
+        capture_dspark_targets=True,
+    )
+    return (hidden_state if skip_lm_head else logits), main_hidden
+
+  def forward_dspark(
+      self,
+      input_ids: jnp.ndarray,
+      main_hidden: jnp.ndarray,
+      start_pos: int | jax.Array,
+      dspark_cache,
+      *,
+      temperature: float = 0.0,
+      rng_key: jax.Array | None = None,
+      forced_draft_ids: jnp.ndarray | None = None,
+      valid_cache_len: jnp.ndarray | None = None,
+      forced_routed_experts: jnp.ndarray | None = None,
+      is_prefill: bool | None = None,
+  ):
+    """Runs DeepSeek-V4.1 DSpark speculative drafting (`(None, cache)` on prefill, `(DSparkOutput, cache)` on decode)."""
+    if self.dspark_block is None:
+      raise ValueError("forward_dspark requires DeepSeek-V4.1 DSpark to be enabled (ds41_dspark_num_layers > 0).")
+    lm_head_weight = (
+        self.token_embedder.embedding[...].T
+        # getattr keeps compatibility with SimpleNamespace mock Transformer configs in unit tests.
+        if getattr(self.config, "logits_via_embedding", False)
+        else self.decoder.logits_dense.kernel[...]
+    )
+    return self.dspark_block(
+        input_ids=input_ids,
+        main_hidden=main_hidden,
+        start_pos=start_pos,
+        dspark_cache=dspark_cache,
+        token_embedder=self.token_embedder,
+        lm_head_weight=lm_head_weight,
+        temperature=temperature,
+        rng_key=rng_key,
+        forced_draft_ids=forced_draft_ids,
+        valid_cache_len=valid_cache_len,
+        forced_routed_experts=forced_routed_experts,
+        is_prefill=is_prefill,
+    )
