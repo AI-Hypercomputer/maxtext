@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Qwen3 family of model decoder layers."""
+
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
@@ -1601,14 +1602,26 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     # =========================================================================
     A_log = jnp.asarray(self.A_log[...], dtype=jnp.float32)
     dt_bias = jnp.asarray(self.dt_bias[...], dtype=jnp.float32)
-    if cfg.shard_mode == ShardMode.EXPLICIT:
+    # Batch split can trace this layer without an ambient abstract mesh; only then fall back to `self.mesh`.
+    bs_needs_concrete_mesh = getattr(cfg, "enable_batch_split", False) and jax.sharding.get_abstract_mesh().empty
+    a_sharding = getattr(jax.typeof(a), "sharding", None)
+    has_active_mesh = isinstance(a_sharding, jax.sharding.NamedSharding) and (
+        not bs_needs_concrete_mesh
+        or (self.mesh is not None and not getattr(a_sharding, "mesh", jax.sharding.AbstractMesh((), ())).empty)
+    )
+
+    def _reshard_pspec(arr, spec):
+      target = jax.sharding.NamedSharding(self.mesh, spec) if bs_needs_concrete_mesh else spec
+      return jax.sharding.reshard(arr, target)
+
+    if cfg.shard_mode == ShardMode.EXPLICIT and has_active_mesh:
       # Both are stored replicated but broadcast against (B, S, H_v) activations whose
       # head axis is sharded, and explicit sharding requires broadcast operands to
       # agree -- the same fix `align_scale_with_normalized_axis` applies to the norm
       # scales.
       head_spec = jax.sharding.PartitionSpec(jax.typeof(a).sharding.spec[-1])
-      A_log = jax.sharding.reshard(A_log, head_spec)
-      dt_bias = jax.sharding.reshard(dt_bias, head_spec)
+      A_log = _reshard_pspec(A_log, head_spec)
+      dt_bias = _reshard_pspec(dt_bias, head_spec)
     is_ar_decode = seq_len == 1 and model_mode == MODEL_MODE_AUTOREGRESSIVE
     use_tokamax = False
     if cfg.use_tokamax_gdn and model_mode != MODEL_MODE_AUTOREGRESSIVE:
@@ -1671,7 +1684,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
           compute_dtype=cfg.dtype,
       )
-    elif self.mesh is not None:
+    elif self.mesh is not None and (cfg.shard_mode != ShardMode.EXPLICIT or has_active_mesh):
       logical_rules, cp_axes_active, cp_axis_for_pspec, cp_len = get_gdn_cp_sharding_info(cfg, self.mesh)
       cp_size = math.prod(self.mesh.shape[ax] for ax in cp_axes_active) if cp_axes_active else 1
       use_head_cp, _ = resolve_gdn_cp_mode(cfg, cp_size, self.num_k_heads, model_mode, prefer_head_cp=use_tokamax)
@@ -1793,15 +1806,15 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
         )
 
         if cfg.shard_mode == ShardMode.EXPLICIT:
-          query = jax.sharding.reshard(query, qkv_pspec)
-          key = jax.sharding.reshard(key, qkv_pspec)
-          value = jax.sharding.reshard(value, qkv_pspec)
-          g = jax.sharding.reshard(g, g_beta_pspec)
-          b_sharded = jax.sharding.reshard(b, g_beta_pspec)
+          query = _reshard_pspec(query, qkv_pspec)
+          key = _reshard_pspec(key, qkv_pspec)
+          value = _reshard_pspec(value, qkv_pspec)
+          g = _reshard_pspec(g, g_beta_pspec)
+          b_sharded = _reshard_pspec(b, g_beta_pspec)
           if recurrent_state_arg is not None:
-            recurrent_state_arg = jax.sharding.reshard(recurrent_state_arg, state_pspec)
+            recurrent_state_arg = _reshard_pspec(recurrent_state_arg, state_pspec)
           if packed_segment_ids is not None:
-            packed_segment_ids = jax.sharding.reshard(packed_segment_ids, seg_pspec)
+            packed_segment_ids = _reshard_pspec(packed_segment_ids, seg_pspec)
 
         if not has_initial_state:
 
@@ -1907,14 +1920,14 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           # shard_map manualises the mesh axes it is given and will not insert a reshard
           # for an operand whose layout differs from `in_specs`, so hand it arrays that
           # already match.
-          query = jax.sharding.reshard(query, qkv_pspec)
-          key = jax.sharding.reshard(key, qkv_pspec)
-          value = jax.sharding.reshard(value, qkv_pspec)
-          g = jax.sharding.reshard(g, g_beta_pspec)
-          beta = jax.sharding.reshard(beta, g_beta_pspec)
-          recurrent_state_arg = jax.sharding.reshard(recurrent_state_arg, state_pspec)
+          query = _reshard_pspec(query, qkv_pspec)
+          key = _reshard_pspec(key, qkv_pspec)
+          value = _reshard_pspec(value, qkv_pspec)
+          g = _reshard_pspec(g, g_beta_pspec)
+          beta = _reshard_pspec(beta, g_beta_pspec)
+          recurrent_state_arg = _reshard_pspec(recurrent_state_arg, state_pspec)
           if packed_segment_ids is not None:
-            packed_segment_ids = jax.sharding.reshard(packed_segment_ids, seg_pspec)
+            packed_segment_ids = _reshard_pspec(packed_segment_ids, seg_pspec)
 
         @functools.partial(
             jax.shard_map,

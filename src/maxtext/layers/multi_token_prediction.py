@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """JAX implementation of the Multi Token Prediction https://arxiv.org/pdf/2412.19437"""
+
 # pylint: disable=no-name-in-module
 
 from typing import Type
@@ -572,6 +573,25 @@ class MultiTokenPredictionBlock(nnx.Module):
       # Rolled-in positions hold token id 0, so they take the embedding of token 0.
       token_zero_embedding = shared_embedding.embed_single_token(0)
       not_filled = jnp.ones(input_ids.shape, dtype=jnp.int32)
+      batch_split_on = getattr(cfg, "enable_batch_split", False)
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        # Slicing row 0 retains `embed_vocab` sharding (often sharded over batch/FSDP axes);
+        # reshard to `rolled_token_embeddings`'s trailing axis so `jnp.where` broadcast below
+        # does not collide with the token-sharded `is_filled` mask. Outside batch split this
+        # only reshards when the layouts differ, leaving already-compatible programs unchanged.
+        emb_sharding = getattr(jax.typeof(rolled_token_embeddings), "sharding", None)
+        zero_sharding = getattr(jax.typeof(token_zero_embedding), "sharding", None)
+        if isinstance(emb_sharding, jax.sharding.NamedSharding) and isinstance(zero_sharding, jax.sharding.NamedSharding):
+          emb_spec = emb_sharding.spec
+          emb_axis = emb_spec[2] if len(emb_spec) > 2 else None
+          zero_spec = tuple(zero_sharding.spec) or (None,)
+          if batch_split_on or zero_spec != (emb_axis,):
+            token_zero_embedding = jax.reshard(
+                token_zero_embedding,
+                jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(emb_axis)),
+            )
+        if batch_split_on:
+          not_filled = jnp.ones_like(input_ids, dtype=jnp.int32)
 
     for k in range(1, cfg.mtp_num_layers + 1):
       if main_token_embeddings is not None:
