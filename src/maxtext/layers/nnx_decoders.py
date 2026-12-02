@@ -946,15 +946,37 @@ class NNXDecoder(nnx.Module):
       decoder_segment_ids=None,
       image_mask=None,
       forced_routed_experts=None,
+      capture_dspark_targets: bool = False,
   ):
     """Runs the DeepSeek-V4.1 layers on the embeddings and collapses the hyper-connection copies."""
     cfg = self.config
     carry = deepseek41.initial_carry(y, cfg.mhc_expansion_rate)
+    y_parts = jax.typeof(y).sharding.spec.partitions if cfg.shard_mode == ShardMode.EXPLICIT else None
+    if y_parts is not None:
+      carry["pre_mix"] = jax.sharding.reshard(
+          carry["pre_mix"], jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(y_parts[0], None, None))
+      )
     per_layer = (
         None
         if forced_routed_experts is None
         else forced_routed_experts_per_layer(forced_routed_experts, cfg.num_decoder_layers)
     )
+    dspark_targets = None
+    target_to_slot = {}
+    num_targets = 0
+    if capture_dspark_targets:
+      target_ids = list(cfg.ds41_dspark_target_layer_ids)
+      if not target_ids:
+        raise ValueError("capture_dspark_targets=True requires non-empty ds41_dspark_target_layer_ids.")
+      num_targets = len(target_ids)
+      target_to_slot = {lid: idx for idx, lid in enumerate(target_ids)}
+      dspark_targets = jnp.zeros((y.shape[0], y.shape[1], num_targets, y.shape[2]), dtype=y.dtype)
+      if y_parts is not None:
+        target_sharding = jax.sharding.NamedSharding(
+            self.mesh, jax.sharding.PartitionSpec(y_parts[0], y_parts[1], None, y_parts[2])
+        )
+        dspark_targets = jax.sharding.reshard(dspark_targets, target_sharding)
+
     scan_kwargs = {"image_mask": image_mask} if image_mask is not None else {}
     if cfg.scan_layers:
       segments = deepseek41.build_segments(cfg)
@@ -972,6 +994,14 @@ class NNXDecoder(nnx.Module):
               (segment.repeats, segment.block_size) + per_layer.shape[1:],
           )
         layer_offset += seg_len
+        seg_dspark_slots = None
+        if capture_dspark_targets and any(lid in target_to_slot for g in segment.groups for lid in g):
+          # Positive out-of-bounds sentinel `num_targets` (never -1) so non-target writes are dropped cleanly.
+          seg_dspark_slots = jnp.asarray(
+              [[target_to_slot.get(lid, num_targets) for lid in g] for g in segment.groups],
+              dtype=jnp.int32,
+          )
+          carry["dspark_targets"] = dspark_targets
         carry, stack, _ = self._apply_layers_sequentially(
             stack,
             carry,
@@ -982,9 +1012,12 @@ class NNXDecoder(nnx.Module):
             metadata_axis_name="layers",
             skip_block_remat=True,
             forced_routed_experts_scanned=seg_fre,
+            dspark_target_slots_scanned=seg_dspark_slots,
             **scan_kwargs,
         )
         setattr(self, f"segments_{k}", stack)
+        if seg_dspark_slots is not None:
+          dspark_targets = carry.pop("dspark_targets")
         carry = {key: carry[key] for key in ("h", "pre_mix") + plan.keep_after}
     else:
       use_remat = self.model_mode == MODEL_MODE_TRAIN and self._remat_enabled()
@@ -996,6 +1029,10 @@ class NNXDecoder(nnx.Module):
           call_kwargs["image_mask"] = image_mask
         if per_layer is not None:
           call_kwargs["forced_routed_experts"] = per_layer[i]
+        is_target = capture_dspark_targets and i in target_to_slot
+        if is_target:
+          carry["dspark_targets"] = dspark_targets
+          call_kwargs["dspark_target_slot"] = target_to_slot[i]
         if use_remat:
           carry = deepseek4._run_deepseek4_layer_remat(  # pylint: disable=protected-access
               layer,
@@ -1010,7 +1047,28 @@ class NNXDecoder(nnx.Module):
           )
         else:
           carry = layer(carry, decoder_positions, decoder_input_tokens, **call_kwargs)
-    return deepseek41.DeepSeek41DecoderLayer.hc_pre(carry["h"], carry["pre_mix"])
+        if is_target:
+          dspark_targets = carry.pop("dspark_targets")
+    out = deepseek41.DeepSeek41DecoderLayer.hc_pre(carry["h"], carry["pre_mix"])
+    if capture_dspark_targets:
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        dt_parts = jax.typeof(dspark_targets).sharding.spec.partitions
+        if dt_parts[3] is not None:
+          dspark_targets = jax.sharding.reshard(
+              dspark_targets,
+              jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(dt_parts[0], dt_parts[1], None, None)),
+          )
+        main_hidden = jax.lax.reshape(
+            dspark_targets,
+            (y.shape[0], y.shape[1], num_targets * y.shape[2]),
+            out_sharding=jax.sharding.NamedSharding(
+                self.mesh, jax.sharding.PartitionSpec(dt_parts[0], dt_parts[1], None)
+            ),
+        )
+      else:
+        main_hidden = dspark_targets.reshape(y.shape[0], y.shape[1], num_targets * y.shape[2])
+      return out, main_hidden
+    return out
 
   def _init_scanned_deepseek(self, decoder_block_classes, rngs):
     """Initializes scanned DeepSeek layers with optional Engram support."""
@@ -1496,6 +1554,7 @@ class NNXDecoder(nnx.Module):
       unroll: int = 1,
       metadata_axis_name: str = "layers",
       forced_routed_experts_scanned=None,
+      dspark_target_slots_scanned=None,
       per_iteration_kwargs=None,
       qwag_amax_fn=None,
       **kwargs,
@@ -1558,6 +1617,7 @@ class NNXDecoder(nnx.Module):
         unroll=unroll,
         metadata_axis_name=metadata_axis_name,
         forced_routed_experts_scanned=forced_routed_experts_scanned,
+        dspark_target_slots_scanned=dspark_target_slots_scanned,
         per_iteration_kwargs=per_iteration_kwargs,
         qwag_amax_fn=qwag_amax_fn,
         track_indexer_state=False,
@@ -1576,6 +1636,7 @@ class NNXDecoder(nnx.Module):
       unroll: int = 1,
       metadata_axis_name: str = "layers",
       forced_routed_experts_scanned=None,
+      dspark_target_slots_scanned=None,
       per_iteration_kwargs=None,
       qwag_amax_fn=None,
       track_indexer_state: bool = False,
@@ -1602,6 +1663,7 @@ class NNXDecoder(nnx.Module):
         and self.config.prefetch_fsdp_weights
         and kv_caches_stacked is None
         and forced_routed_experts_scanned is None
+        and dspark_target_slots_scanned is None
         and not self.config.parameter_memory_host_offload
         and not getattr(self, "disable_quant_stats_update", False)
     ):
@@ -1637,6 +1699,9 @@ class NNXDecoder(nnx.Module):
 
     use_kv = kv_caches_stacked is not None
     use_forced_routing = forced_routed_experts_scanned is not None
+    use_dspark_slots = dspark_target_slots_scanned is not None
+    if use_kv and use_dspark_slots:
+      raise ValueError("dspark_target_slots_scanned cannot be combined with external kv_caches_stacked.")
     # The call-time model_mode (layer_args[3]), like Attention._try_fused_qkv_kernel, not the construction-time one.
     call_model_mode = args[3] if len(args) > 3 else kwargs.get("model_mode", self.model_mode)
 
@@ -1709,10 +1774,14 @@ class NNXDecoder(nnx.Module):
       # Ensure metadata rank matches the sliced values
       scanned_vars = maxtext_utils_nnx.nnx_remove_scan_axis(scanned_vars, "layers")
 
-      # The QWAG amax, when present, is the last scanned input.
+      # The QWAG amax and DSpark target slots, when present, sit at the tail of scanned_vars.
       moe_qwag_weight_amax = None
       if use_qwag_amax:
         *scanned_vars, moe_qwag_weight_amax = scanned_vars
+        scanned_vars = tuple(scanned_vars)
+      dspark_target_slots_layer = None
+      if use_dspark_slots:
+        *scanned_vars, dspark_target_slots_layer = scanned_vars
         scanned_vars = tuple(scanned_vars)
 
       # Unpack the sliced variables for THIS layer
@@ -1757,6 +1826,8 @@ class NNXDecoder(nnx.Module):
         call_kwargs["kv_cache"] = kv_cache_layer
       if use_forced_routing:
         call_kwargs["forced_routed_experts"] = forced_routed_experts_layer
+      if use_dspark_slots:
+        call_kwargs["dspark_target_slots"] = dspark_target_slots_layer
       if iteration_kwargs:
         call_kwargs.update(iteration_kwargs)
       if use_qwag_amax:
@@ -1860,6 +1931,8 @@ class NNXDecoder(nnx.Module):
         scan_xs = (params, state, forced_routed_experts_scanned)
       else:
         scan_xs = (params, state)
+      if use_dspark_slots:
+        scan_xs = scan_xs + (dspark_target_slots_scanned,)
       if use_qwag_amax:
         scan_xs = scan_xs + (qwag_amax_fn(params),)
       scan_res_carry, scanned_state = jax.lax.scan(layer_fn_wrapped, init_scan_carry, scan_xs, unroll=unroll)
@@ -2658,6 +2731,7 @@ class NNXDecoder(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings=None,
       skip_lm_head: bool = False,
+      capture_dspark_targets: bool = False,
   ):
     cfg = self.config
     assert decoder_input_tokens.ndim == 2  # [batch, len]
@@ -2736,7 +2810,10 @@ class NNXDecoder(nnx.Module):
     if forced_routed_experts is not None:
       layer_kwargs["forced_routed_experts"] = forced_routed_experts
 
+    dspark_main_hidden = None
     if getattr(cfg, "using_pipeline_parallelism", False):
+      if capture_dspark_targets:
+        raise ValueError("capture_dspark_targets=True is not supported with pipeline parallelism.")
       logical_partition_spec = (
           self.pipeline_module.get_weight_sharding()
           if (cfg.pipeline_fsdp_ag_once or cfg.pipeline_fsdp_ag_per_repeat)
@@ -2853,14 +2930,21 @@ class NNXDecoder(nnx.Module):
           # attend only to its own tokens.
           raise NotImplementedError("deepseek41 supports training and single-shot prefill only (no KV cache yet).")
         ds41_image_mask = bidirectional_mask if cfg.use_multimodal else None
-        y = self._apply_deepseek41_layers(
+        ds41_out = self._apply_deepseek41_layers(
             y,
             decoder_positions,
             decoder_input_tokens,
             decoder_segment_ids,
             image_mask=ds41_image_mask,
             forced_routed_experts=forced_routed_experts,
+            capture_dspark_targets=capture_dspark_targets,
         )
+        if capture_dspark_targets:
+          y, dspark_main_hidden = ds41_out
+        else:
+          y = ds41_out
+      elif capture_dspark_targets:
+        raise ValueError("capture_dspark_targets=True is only supported for decoder_block='deepseek41'.")
       elif self.is_gemma4_small:
         y, kv_caches = self._apply_gemma4_small_layers(
             y,
@@ -3340,6 +3424,8 @@ class NNXDecoder(nnx.Module):
     except Exception:  # pylint: disable=broad-exception-caught
       expert_indices = None
 
+    if capture_dspark_targets:
+      return logits, hidden_state, dspark_main_hidden
     if expert_indices is not None:
       return logits, hidden_state, kv_caches, expert_indices
     return logits, hidden_state, kv_caches

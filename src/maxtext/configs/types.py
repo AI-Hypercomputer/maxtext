@@ -1174,6 +1174,41 @@ class DeepSeek41(BaseModel):
           "< 0 inherits routed_bias_update_rate)."
       ),
   )
+  ds41_dspark_num_layers: NonNegativeInt = Field(
+      0,
+      description=("Number of DeepSeek-V4.1 DSpark speculative draft stages (`mtp.*`; 0 disables DSpark, 3 in release)."),
+  )
+  ds41_dspark_block_size: NonNegativeInt = Field(
+      0,
+      description=(
+          "Draft token block length for DeepSeek-V4.1 DSpark (0 disables DSpark; 5 in release: 1 seed + 4 noise)."
+      ),
+  )
+  ds41_dspark_noise_token_id: NonNegativeInt = Field(
+      0,
+      description="Mask/noise token ID filling DeepSeek-V4.1 DSpark draft slots 1..block_size-1 (128799 in release).",
+  )
+  ds41_dspark_target_layer_ids: list[int] = Field(
+      default_factory=list,
+      description=(
+          "Backbone decoder layer IDs whose post-engram, pre-attention hidden states feed DSpark stage 0 "
+          "([37, 38, 39] in release)."
+      ),
+  )
+  ds41_dspark_markov_rank: PositiveInt = Field(
+      256,
+      description="Low-rank bottleneck dimension of the final DSpark stage Markov head (256 in release).",
+  )
+  ds41_dspark_n_routed_experts: NonNegativeInt = Field(
+      0,
+      description=("Number of routed experts per DSpark stage (0 inherits num_experts; 128 in release)."),
+  )
+  ds41_dspark_num_experts_per_tok: NonNegativeInt = Field(
+      0,
+      description=(
+          "Number of active routed experts per token in DSpark stages (0 inherits num_experts_per_tok; 3 in release)."
+      ),
+  )
 
 
 class AttentionIndexer(BaseModel):
@@ -5960,6 +5995,86 @@ def validate_deepseek41(cfg) -> None:
           " different compress ratio."
       )
 
+  if cfg.ds41_dspark_num_layers > 0 or cfg.ds41_dspark_block_size > 0:
+    if cfg.ds41_dspark_num_layers <= 0 or cfg.ds41_dspark_block_size <= 0:
+      raise ValueError(
+          "deepseek41: ds41_dspark_num_layers and ds41_dspark_block_size must both be positive when enabling DSpark, "
+          f"got ds41_dspark_num_layers={cfg.ds41_dspark_num_layers}, "
+          f"ds41_dspark_block_size={cfg.ds41_dspark_block_size}."
+      )
+    if cfg.ds41_dspark_block_size > cfg.sliding_window_size:
+      raise ValueError(
+          f"deepseek41: ds41_dspark_block_size ({cfg.ds41_dspark_block_size}) must not exceed "
+          f"sliding_window_size ({cfg.sliding_window_size})."
+      )
+    if cfg.mtp_num_layers > 0:
+      raise ValueError("deepseek41: ds41_dspark_num_layers cannot be combined with legacy mtp_num_layers > 0.")
+    target_ids = list(cfg.ds41_dspark_target_layer_ids)
+    if not target_ids:
+      raise ValueError("deepseek41: ds41_dspark_target_layer_ids must be non-empty when DSpark is enabled.")
+    if any(not 0 <= i < num_layers for i in target_ids):
+      raise ValueError(f"deepseek41: ds41_dspark_target_layer_ids {target_ids} must be layer ids in [0, {num_layers}).")
+    if any(a >= b for a, b in zip(target_ids, target_ids[1:])):
+      raise ValueError(f"deepseek41: ds41_dspark_target_layer_ids {target_ids} must be unique and strictly increasing.")
+    if not 0 <= cfg.ds41_dspark_noise_token_id < cfg.vocab_size:
+      raise ValueError(
+          f"deepseek41: ds41_dspark_noise_token_id ({cfg.ds41_dspark_noise_token_id}) must be in [0, {cfg.vocab_size})."
+      )
+    dspark_experts = cfg.ds41_dspark_n_routed_experts or cfg.num_experts
+    dspark_topk = cfg.ds41_dspark_num_experts_per_tok or cfg.num_experts_per_tok
+    if dspark_experts <= 0 or not 1 <= dspark_topk <= dspark_experts:
+      raise ValueError(
+          f"deepseek41: DSpark requires 1 <= topk <= experts, got topk={dspark_topk}, experts={dspark_experts}."
+      )
+    validate_deepseek41_dspark_parallelism(cfg)
+
+
+def validate_deepseek41_dspark_parallelism(cfg) -> None:
+  """Checks DSpark expert divisibility across all mapped `exp` physical axes and `-1` resolution."""
+  if cfg.decoder_block != DecoderBlockType.DEEPSEEK41 or cfg.ds41_dspark_num_layers <= 0:
+    return
+  dspark_experts = cfg.ds41_dspark_n_routed_experts or cfg.num_experts
+  exp_axes = infer_ep_axes(cfg.logical_axis_rules)
+  if not exp_axes:
+    return
+  if getattr(cfg, "ici_parallelism", None) and getattr(cfg, "dcn_parallelism", None):
+    num_devices = getattr(cfg, "num_target_devices", None) or 0
+    num_slices = max(getattr(cfg, "num_slices", 1) or 1, 1)
+    ici_per_slice = num_devices // num_slices if num_devices > 0 else 0
+    exp_shards = _resolved_axis_product(
+        cfg.mesh_axes, cfg.ici_parallelism, ici_per_slice, exp_axes
+    ) * _resolved_axis_product(cfg.mesh_axes, cfg.dcn_parallelism, num_slices, exp_axes)
+  else:
+    axis_parallelism = {
+        "diloco": (cfg.ici_diloco_parallelism, cfg.dcn_diloco_parallelism),
+        "data": (cfg.ici_data_parallelism, cfg.dcn_data_parallelism),
+        "stage": (cfg.ici_pipeline_parallelism, cfg.dcn_pipeline_parallelism),
+        "fsdp": (cfg.ici_fsdp_parallelism, cfg.dcn_fsdp_parallelism),
+        "fsdp_transpose": (cfg.ici_fsdp_transpose_parallelism, cfg.dcn_fsdp_transpose_parallelism),
+        "sequence": (cfg.ici_sequence_parallelism, cfg.dcn_sequence_parallelism),
+        "context": (cfg.ici_context_parallelism, cfg.dcn_context_parallelism),
+        "context_usp_ulysses": (cfg.ici_context_usp_ulysses_parallelism, cfg.dcn_context_usp_ulysses_parallelism),
+        "context_autoregressive": (
+            cfg.ici_context_autoregressive_parallelism,
+            cfg.dcn_context_autoregressive_parallelism,
+        ),
+        "tensor": (cfg.ici_tensor_parallelism, cfg.dcn_tensor_parallelism),
+        "tensor_sequence": (cfg.ici_tensor_sequence_parallelism, cfg.dcn_tensor_sequence_parallelism),
+        "model": (cfg.ici_tensor_parallelism, cfg.dcn_tensor_parallelism),
+        "expert": (cfg.ici_expert_parallelism, cfg.dcn_expert_parallelism),
+        "autoregressive": (cfg.ici_autoregressive_parallelism, cfg.dcn_autoregressive_parallelism),
+    }
+    exp_shards = 1
+    for ax in exp_axes:
+      ici_val, dcn_val = axis_parallelism.get(ax, (1, 1))
+      if ici_val > 0 and dcn_val > 0:
+        exp_shards *= ici_val * dcn_val
+  if exp_shards > 1 and dspark_experts % exp_shards != 0:
+    raise ValueError(
+        f"deepseek41: DSpark n_routed_experts ({dspark_experts}) must be divisible by resolved expert "
+        f"parallelism ({exp_shards}) over axes {exp_axes}."
+    )
+
 
 def _normalize_axes(axes: Any) -> tuple[str, ...]:
   """Normalize a logical-rule mapping value to a tuple of axis name strings.
@@ -10260,6 +10375,7 @@ class MaxTextConfig(
         "pcp": (1),
     }
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
+    validate_deepseek41_dspark_parallelism(self)
 
     # Zero-1 (`shard_optimizer_over_data`) shards the optimizer moments over the "data"
     # axis on top of whatever layout the parameters already have. FSDP shards the
@@ -10924,6 +11040,7 @@ class RLConfig(
 
     dcn_map = get_parallelism_map("dcn")
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
+    validate_deepseek41_dspark_parallelism(self)
 
     MaxTextConfig.validate_ce_bf16_logits_residual(self)
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
