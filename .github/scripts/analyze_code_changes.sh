@@ -429,6 +429,7 @@ EXCLUDED_FILES=(
   '^\.github/workflows/docs_link_check\.yml$'
   '^\.github/workflows/gemini_.*\.yml$'
   '^\.github/workflows/require_checklist\.yml$'
+  '^\.github/workflows/rerun_ci_on_infra_failure\.yml$'
   '^\.github/workflows/stale_pr_cleanup\.yml$'
   '^\.github/scripts/'
   '^tools/'
