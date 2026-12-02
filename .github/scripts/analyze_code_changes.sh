@@ -408,7 +408,7 @@ while IFS= read -r file; do
   fi
 
   # Pathways workflow changes
-  if matches_pattern "$file" "\.github/workflows/run_pathways_tests.yml$"; then
+  if matches_pattern "$file" "^\.github/workflows/run_pathways_tests\.yml$|^\.github/scripts/(extract_pathways\.py|start_pathways_daemons\.sh)$"; then
     echo "Pathways workflow changed, enabling all pathways tests."
     enable_flags run_tests run_pathways_tests
     matched=true
