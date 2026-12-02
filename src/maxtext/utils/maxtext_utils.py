@@ -2116,33 +2116,20 @@ def get_abstract_state(config, mesh, init_state_fn, is_training=True):
   return get_abstract_state_nnx(config, mesh, init_state_fn, is_training)
 
 
-def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=True):
-  """Calculates the abstract sharded state and memory placement for an NNX TrainState.
-
-  This function performs an abstract trace of the NNX model and optimizer using
-  `nnx.get_abstract_model`. It resolves logical sharding annotations into physical
-  JAX shardings and applies memory placement optimizations such as optimizer
-  sharding and host memory offloading (pinning to CPU RAM).
+def get_abstract_state_nnx_with_graphdef(config, mesh, nnx_init_trainstate_fn, is_training=True):
+  """Calculates the abstract sharded state, annotations, shardings, and NNX graphdef in one trace.
 
   Args:
-    config: Configuration object containing sharding and offloading hyperparameters
-      (e.g., shard_optimizer_over_data, optimizer_memory_host_offload).
+    config: Configuration object containing sharding and offloading hyperparameters.
     mesh: JAX physical mesh used to resolve logical axis names to physical devices.
     nnx_init_trainstate_fn: A zero-argument factory function that produces a
       TrainStateNNX instance during the abstract trace.
-    is_training: Boolean indicating if the state is for training. If True,
-      optimizer state is processed and memory offloading strategies are applied.
+    is_training: Boolean indicating if the state is for training.
 
   Returns:
-    A tuple containing (abstract_sharded_state, None, state_mesh_shardings):
-      abstract_sharded_state: An nnx.State containing ShapeDtypeStructs with
-        fully resolved physical sharding and memory_kind metadata.
-      state_mesh_annotations: An nnx.State tree consisting of the raw PartitionSpec
-        objects corresponding to each parameter/variable.
-      state_mesh_shardings: An nnx.State tree consisting of the raw JAX
-        Sharding objects corresponding to each parameter/variable.
+    A 4-tuple `(abstract_sharded_state, state_mesh_annotations, state_mesh_shardings, graphdef)`.
   """
-  assert nnx_init_trainstate_fn is not None, "get_abstract_state_nnx: init function must be given."
+  assert nnx_init_trainstate_fn is not None, "get_abstract_state_nnx_with_graphdef: init function must be given."
 
   with axis_rules(config.logical_axis_rules):
     # Use nnx.eval_shape + nnx.split instead of nnx.get_abstract_model, so we can apply
@@ -2156,7 +2143,7 @@ def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=Tru
     # which has no .shape and would raise AttributeError. We handle sharding
     # ourselves via nnx_construct_named_sharding, so auto-assignment is not needed here.
     abs_model = nnx.eval_shape(nnx_init_trainstate_fn)
-    _, abs_var_state = nnx.split(abs_model)
+    graphdef, abs_var_state = nnx.split(abs_model)
     named_sharding_state = sharding.nnx_construct_named_sharding(abs_var_state, mesh)
     if getattr(config, "use_m3_model", False) and mesh is not None and getattr(mesh, "size", 1) > 1:
       named_sharding_state = sharding.apply_m3_default_named_sharding(abs_var_state, named_sharding_state, mesh)
@@ -2237,6 +2224,43 @@ def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=Tru
 
   abstract_sharded_state = maxtext_utils_nnx.set_named_sharding_nnx(abstract_state, state_mesh_shardings)
   state_mesh_annotations = maxtext_utils_nnx.get_partition_spec_nnx(state_mesh_shardings)
+  return (
+      abstract_sharded_state,
+      state_mesh_annotations,
+      state_mesh_shardings,
+      graphdef,
+  )
+
+
+def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=True):
+  """Calculates the abstract sharded state and memory placement for an NNX TrainState.
+
+  This function performs an abstract trace of the NNX model and optimizer using
+  `nnx.get_abstract_model`. It resolves logical sharding annotations into physical
+  JAX shardings and applies memory placement optimizations such as optimizer
+  sharding and host memory offloading (pinning to CPU RAM).
+
+  Args:
+    config: Configuration object containing sharding and offloading hyperparameters
+      (e.g., shard_optimizer_over_data, optimizer_memory_host_offload).
+    mesh: JAX physical mesh used to resolve logical axis names to physical devices.
+    nnx_init_trainstate_fn: A zero-argument factory function that produces a
+      TrainStateNNX instance during the abstract trace.
+    is_training: Boolean indicating if the state is for training. If True,
+      optimizer state is processed and memory offloading strategies are applied.
+
+  Returns:
+    A tuple containing (abstract_sharded_state, state_mesh_annotations, state_mesh_shardings):
+      abstract_sharded_state: An nnx.State containing ShapeDtypeStructs with
+        fully resolved physical sharding and memory_kind metadata.
+      state_mesh_annotations: An nnx.State tree consisting of the raw PartitionSpec
+        objects corresponding to each parameter/variable.
+      state_mesh_shardings: An nnx.State tree consisting of the raw JAX
+        Sharding objects corresponding to each parameter/variable.
+  """
+  abstract_sharded_state, state_mesh_annotations, state_mesh_shardings, _ = get_abstract_state_nnx_with_graphdef(
+      config, mesh, nnx_init_trainstate_fn, is_training
+  )
   return (
       abstract_sharded_state,
       state_mesh_annotations,

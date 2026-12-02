@@ -27,7 +27,7 @@ from flax.linen import partitioning as nn_partitioning
 
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
-from maxtext.utils import maxtext_utils, model_creation_utils
+from maxtext.utils import model_creation_utils
 from tests.utils.test_helpers import get_test_config_path
 
 pytestmark = pytest.mark.cpu_only
@@ -40,9 +40,13 @@ _V4_SMALL = {
     "base_num_decoder_layers": 4,
     "compress_ratios": [0, 4, 128, 4],
     "mhc_expansion_rate": 2,
+    "sinkhorn_iterations": 2,
+    "base_emb_dim": 32,
+    "base_mlp_dim": 32,
+    "base_moe_mlp_dim": 32,
     "num_experts": 4,
     "num_experts_per_tok": 2,
-    "vocab_size": 128,
+    "vocab_size": 32,
     "max_target_length": 16,
     "per_device_batch_size": 1,
     "scan_layers": True,
@@ -61,24 +65,45 @@ _V4_SMALL = {
 }
 
 
+def _single_device_mesh(cfg):
+  """Builds a 1-device mesh so single-chip remat parity avoids 4-device CPU SPMD overhead."""
+  return jax.sharding.Mesh(np.asarray(jax.devices()[:1]).reshape((1,) * len(cfg.mesh_axes)), cfg.mesh_axes)
+
+
 @functools.lru_cache(maxsize=None)
-def _lowered_step(remat_policy, dropout=False):
-  """Lowers one train-mode loss/grad step. Returns (cfg, mesh, lowered step, model state)."""
+def _initial_state(dropout=False):
+  """Initializes concrete model weights once per dropout setting (shared across remat policies)."""
   overrides = {**_V4_SMALL, "enable_dropout": True, "dropout_rate": 0.3} if dropout else _V4_SMALL
-  cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], remat_policy=remat_policy, **overrides)
-  mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+  cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], remat_policy="full", **overrides)
+  mesh = _single_device_mesh(cfg)
   with nn_partitioning.axis_rules(cfg.logical_axis_rules), mesh:
-    # Initialize under one jit: eager init dispatches every parameter op separately on CPU.
     model = nnx.jit(
         lambda: model_creation_utils.create_model(
             cfg, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1)
         )
     )()
-  batch, seq = cfg.micro_batch_size_to_train_on, cfg.max_target_length
+  _, state = nnx.split(model)
+  return state
+
+
+@functools.lru_cache(maxsize=None)
+def _lowered_step(remat_policy, dropout=False):
+  """Lowers one train-mode loss/grad step. Returns (cfg, mesh, lowered step, model state)."""
+  overrides = {**_V4_SMALL, "enable_dropout": True, "dropout_rate": 0.3} if dropout else _V4_SMALL
+  cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], remat_policy=remat_policy, **overrides)
+  mesh = _single_device_mesh(cfg)
+  state = _initial_state(dropout)
+  with nn_partitioning.axis_rules(cfg.logical_axis_rules), mesh:
+    abs_model = nnx.eval_shape(
+        lambda: model_creation_utils.create_model(
+            cfg, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1)
+        )
+    )
+  graphdef, _ = nnx.split(abs_model)
+  batch, seq = 1, cfg.max_target_length
   ids = jax.random.randint(jax.random.PRNGKey(1), (batch, seq), 1, cfg.vocab_size)
   positions = jnp.tile(jnp.arange(seq)[None], (batch, 1))
   segment_ids = jnp.ones((batch, seq), jnp.int32)
-  graphdef, state = nnx.split(model)
 
   def loss_fn(m):
     logits = m(ids, positions, decoder_segment_ids=segment_ids, enable_dropout=dropout, model_mode=MODEL_MODE_TRAIN)
@@ -128,6 +153,7 @@ class DeepSeekV4RematTest(unittest.TestCase):
   def tearDownClass(cls):
     _train_step.cache_clear()
     _lowered_step.cache_clear()
+    _initial_state.cache_clear()
     super().tearDownClass()
 
   # Slow (two extra compiled programs). On every PR, test_remat_advances_dropout_rngs checks the same loss, sown aux

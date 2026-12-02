@@ -65,12 +65,19 @@ _SMALL_MIXTRAL = (
     "base_moe_mlp_dim=2048",
 )
 
-# deepseek3-test keeps a 129k vocabulary and an 18432-wide dense MLP; neither matters to the MoE paths tested with it.
+# deepseek3-test keeps a 129k vocabulary, 128 MLA heads, 256 experts, and an 18432-wide dense MLP;
+# none of those production widths matter to the MoE paths tested with it.
 _SMALL_DEEPSEEK3_TEST = (
     "model_name=deepseek3-test",
     "override_model_config=True",
-    "vocab_size=32768",
-    "base_mlp_dim=2048",
+    "base_num_query_heads=8",
+    "base_num_kv_heads=8",
+    "q_lora_rank=128",
+    "kv_lora_rank=64",
+    "vocab_size=4096",
+    "base_mlp_dim=512",
+    "num_experts=16",
+    "num_experts_per_tok=2",
 )
 
 _LLAMA2_TOKENIZER = (
@@ -486,8 +493,8 @@ class TrainCompile(parameterized.TestCase):
         "first_num_dense_layers=2",
         "sparse_matmul=True",
         "megablox=False",
-        "per_device_batch_size=2",
-        "max_target_length=1024",
+        "per_device_batch_size=1",
+        "max_target_length=512",
         "attention=flash",
         "dtype=bfloat16",
         "weight_dtype=bfloat16",
@@ -573,8 +580,8 @@ class TrainCompile(parameterized.TestCase):
         "num_moe_emb_chunks=4",
         "use_ring_of_experts=True",
         f"mlp_bias={mlp_bias}",
-        "per_device_batch_size=2",
-        "max_target_length=1024",
+        "per_device_batch_size=1",
+        "max_target_length=512",
         "attention=flash",
         "dtype=bfloat16",
         "weight_dtype=bfloat16",
@@ -606,14 +613,16 @@ class TrainCompile(parameterized.TestCase):
         "compile_topology=v5p-16",
         "use_iota_embed=true",
         "compile_topology_num_slices=1",
-        # Keeps all 256 experts, which the 8 routing groups below split into groups of 32.
         *_SMALL_DEEPSEEK3_TEST,
+        # 32 experts split cleanly across 8 routing groups (4 experts/group) with top-4 groups.
+        "num_experts=32",
+        "num_experts_per_tok=4",
         "base_num_decoder_layers=5",
         "first_num_dense_layers=2",
         "sparse_matmul=True",
         "megablox=False",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "attention=flash",
         "dtype=bfloat16",
         "weight_dtype=bfloat16",
@@ -654,19 +663,21 @@ class TrainCompile(parameterized.TestCase):
 
   def test_moe_llama4_17b_16e(self):
     self._aot(
-        # FSDP 2 x TP 4; the 40 query and 8 KV heads still split four ways.
+        # FSDP 2 x TP 4; the 8 query and 4 KV heads still split four ways.
         "compile_topology=v5p-16",
         "compile_topology_num_slices=1",
         "model_name=llama4-17b-16e",
         "override_model_config=True",
         # Two [RoPE x3, NoPE] cycles, so the scanned block runs more than one iteration.
         "base_num_decoder_layers=8",
-        "base_emb_dim=1024",
-        "base_mlp_dim=2048",
-        "base_moe_mlp_dim=2048",
-        "vocab_size=32768",
+        "base_emb_dim=512",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=4",
+        "base_mlp_dim=512",
+        "base_moe_mlp_dim=512",
+        "vocab_size=4096",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "dtype=bfloat16",
         "weight_dtype=bfloat16",
         "scan_layers=True",
@@ -674,13 +685,20 @@ class TrainCompile(parameterized.TestCase):
         "ici_tensor_parallelism=4",
     )
 
-  # gpt-oss-20b's 201k vocabulary does not matter to the MoE and attention-sink paths these tests check. Four layers are
-  # two sliding-window/full-attention cycles, so the scanned block runs more than one iteration.
+  # gpt-oss-20b's production widths and 201k vocabulary do not matter to the MoE and attention-sink paths
+  # these tests check. Four layers are two sliding-window/full-attention cycles, and 16 query / 8 kv heads
+  # preserve GQA while 16 experts and 8 kv heads still divide EP=8 and TP=8.
   _SMALL_GPT_OSS = (
       "model_name=gpt-oss-20b",
       "override_model_config=True",
       "base_num_decoder_layers=4",
-      "vocab_size=32768",
+      "base_emb_dim=512",
+      "base_mlp_dim=512",
+      "base_moe_mlp_dim=1024",
+      "base_num_query_heads=16",
+      "base_num_kv_heads=8",
+      "num_experts=16",
+      "vocab_size=4096",
   )
 
   # test_moe_gpt_oss_20b_explicit_sharding_expert_parallelism compiles the same model on the same sparse_matmul path
@@ -707,7 +725,7 @@ class TrainCompile(parameterized.TestCase):
         "compile_topology_num_slices=1",
         *self._SMALL_GPT_OSS,
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "dtype=bfloat16",
         "weight_dtype=bfloat16",
         "scan_layers=True",
@@ -732,7 +750,7 @@ class TrainCompile(parameterized.TestCase):
         "compile_topology_num_slices=1",
         *self._SMALL_GPT_OSS,
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "dtype=bfloat16",
         "weight_dtype=bfloat16",
         "scan_layers=True",
@@ -768,6 +786,12 @@ class TrainCompile(parameterized.TestCase):
         "shard_mode=explicit",
         "override_model_config=true",
         "base_num_decoder_layers=2",
+        "base_emb_dim=512",
+        "base_mlp_dim=1024",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "vocab_size=4096",
+        "max_target_length=512",
         f"fused_qkv={fused_qkv}",
         "ici_fsdp_parallelism=1",
         "ici_tensor_parallelism=4",
@@ -787,33 +811,35 @@ class TrainCompile(parameterized.TestCase):
   # widths. `head_dim=128` with `partial_rotary_factor=0.5` keeps rotary_dim=64 so qwen3.5's mrope_section [11, 11, 10]
   # still matches rotary_dim / 2.
   _SMALL_QWEN_MOE = (
-      "base_emb_dim=1024",
+      "base_emb_dim=512",
       "base_num_query_heads=8",
       "base_num_kv_heads=2",
       "head_dim=128",
       "partial_rotary_factor=0.5",
       "gdn_num_key_heads=4",
       "gdn_num_value_heads=8",
-      "gdn_key_head_dim=64",
-      "gdn_value_head_dim=64",
+      "gdn_key_head_dim=32",
+      "gdn_value_head_dim=32",
       "base_mlp_dim=256",
       "base_moe_mlp_dim=256",
       "num_experts=16",
       "num_experts_per_tok=2",
-      "max_target_length=512",
-      "vocab_size=32768",
+      "max_target_length=256",
+      "vocab_size=4096",
   )
 
   def test_qwen3_next(self):
     """AOT test for qwen3-next and GatedDeltaNet implementation"""
     self._aot(
-        "compile_topology=v5p-16",
+        "compile_topology=v5p-8",
+        "use_iota_embed=true",
         "compile_topology_num_slices=1",
         "model_name=qwen3-next-80b-a3b",
         "override_model_config=True",
         # Two [GDN x3, full-attention] cycles, so the scanned block runs more than one iteration.
         "base_num_decoder_layers=8",
         *self._SMALL_QWEN_MOE,
+        "num_experts=8",
         "per_device_batch_size=1",
     )
 
@@ -824,21 +850,33 @@ class TrainCompile(parameterized.TestCase):
         "use_iota_embed=true",
         "compile_topology_num_slices=1",
         "model_name=deepseek3.2-671b",
-        # Shrinks the 671b widths; keeps MLA, the 64-head indexer, and two dense and three MoE layers so that both scans
+        # Shrinks the 671b widths; keeps MLA, the indexer, and two dense and three MoE layers so that both scans
         # run more than one iteration.
         "override_model_config=True",
         "base_num_decoder_layers=5",
         "first_num_dense_layers=2",
-        "base_emb_dim=1024",
-        "base_mlp_dim=2048",
-        "base_moe_mlp_dim=512",
+        "base_emb_dim=512",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "q_lora_rank=128",
+        "kv_lora_rank=64",
+        # Keep qk_nope_head_dim + qk_rope_head_dim == 128 for tokamax splash and indexer_head_dim > qk_rope_head_dim.
+        "qk_nope_head_dim=96",
+        "qk_rope_head_dim=32",
+        "v_head_dim=64",
+        "indexer_n_heads=4",
+        "indexer_head_dim=64",
+        "indexer_topk=64",
+        "base_mlp_dim=512",
+        "base_moe_mlp_dim=256",
         "num_experts=16",
-        "vocab_size=32768",
+        "num_experts_per_tok=2",
+        "vocab_size=4096",
         # megablox
         "sparse_matmul=True",
         "megablox=True",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "attention=flash",
         "use_tokamax_splash=True",
         "dtype=bfloat16",
@@ -867,7 +905,7 @@ class TrainCompile(parameterized.TestCase):
         "compile_topology_num_slices=1",
         "model_name=deepseek4-tiny",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         f"scan_layers={scan_layers}",
         f"attention={attention}",
         "use_tokamax_splash=True",
@@ -887,9 +925,12 @@ class TrainCompile(parameterized.TestCase):
         # ratios (0, 128, 4), both hash and standard MoE routing, and a multi-trip scan.
         "first_num_hash_layers=1",
         "base_num_decoder_layers=5",
+        "sinkhorn_iterations=2",
+        "num_experts=8",
+        "num_experts_per_tok=2",
         # The splash kernels tile the head dim in lanes of 128.
         "head_dim=128",
-        "vocab_size=32768",
+        "vocab_size=4096",
     )
 
   # Full-size HBM-fit check: cpu-integration also runs on every PR, so keep it to scheduled CI.
@@ -924,13 +965,23 @@ class TrainCompile(parameterized.TestCase):
         full_opt=True,
     )
 
-  # deepseek-custom keeps DeepSeek-V3's 129k vocabulary; 32k is enough for the indexer, mHC and engram paths. 512 tokens
-  # stay above its indexer_topk of 256.
+  # deepseek-custom keeps DeepSeek-V3's production widths, 129k vocabulary, and 20 unrolled Sinkhorn steps;
+  # shrinking them preserves the indexer, mHC and engram code paths while cutting AOT compile time.
   _SMALL_DEEPSEEK_CUSTOM = (
       "model_name=deepseek-custom",
       "override_model_config=True",
-      "vocab_size=32768",
-      "max_target_length=512",
+      "sinkhorn_iterations=2",
+      "base_emb_dim=512",
+      "base_mlp_dim=512",
+      "base_num_query_heads=4",
+      "base_num_kv_heads=4",
+      "q_lora_rank=128",
+      "kv_lora_rank=64",
+      "indexer_n_heads=4",
+      "indexer_head_dim=32",
+      "indexer_topk=64",
+      "vocab_size=4096",
+      "max_target_length=256",
   )
 
   def test_indexer_dense_warmup(self):
@@ -982,11 +1033,14 @@ class TrainCompile(parameterized.TestCase):
         # Two [sliding-window x3, global] cycles, so the scanned block runs more than one iteration.
         "override_model_config=True",
         "base_num_decoder_layers=8",
-        "base_emb_dim=1024",
-        "vocab_size=32768",
+        "base_emb_dim=512",
+        "base_mlp_dim=1024",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "vocab_size=4096",
         "per_device_batch_size=1",
         "scan_layers=True",
-        "max_target_length=1024",
+        "max_target_length=512",
     )
 
   def test_mhc_integration(self):
@@ -1208,7 +1262,7 @@ class TrainCompile(parameterized.TestCase):
     )
 
   def test_qwen3_5_explicit_sharding(self):
-    """AOT test for qwen3-5 under explicit sharding, at FSDP 2 x expert 8.
+    """AOT test for qwen3-5 under explicit sharding, at FSDP 2 x expert 4.
 
     Explicit sharding type-checks every operation's layout instead of letting
     GSPMD
@@ -1217,15 +1271,16 @@ class TrainCompile(parameterized.TestCase):
     costing a collective at a scale a real test cannot reach.
     """
     self._aot(
-        "compile_topology=v5p-32",
+        "compile_topology=v5p-16",
         "compile_topology_num_slices=1",
         "model_name=qwen3.5-397b-a17b",
         "override_model_config=True",
         "base_num_decoder_layers=8",
         *self._SMALL_QWEN_MOE,
+        "num_experts=8",
         "per_device_batch_size=1.0",
         "ici_fsdp_parallelism=2",
-        "ici_expert_parallelism=8",
+        "ici_expert_parallelism=4",
         "sparse_matmul=True",
         "megablox=True",
         "attention=flash",
@@ -1329,34 +1384,43 @@ class TrainCompile(parameterized.TestCase):
     silently costing a collective at a scale we cannot reach in a test.
     """
     self._aot(
-        "compile_topology=v5p-16",
+        "compile_topology=v5p-8",
         "compile_topology_num_slices=1",
         "model_name=qwen2.5-7b",
         "override_model_config=True",
         "base_num_decoder_layers=2",
-        "vocab_size=32768",
+        "base_emb_dim=512",
+        "base_mlp_dim=1024",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=4",
+        "vocab_size=4096",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "attention=flash",
         "shard_mode=explicit",
         # ZeRO-1 needs a "data" axis to shard the moments over, and MaxTextConfig
         # rejects combining it with FSDP.
         "ici_data_parallelism=-1",
         "ici_fsdp_parallelism=1",
-        "gradient_accumulation_steps=4",
+        "gradient_accumulation_steps=2",
         "shard_optimizer_over_data=True",
         # The Qwen2.5 configs default to a HuggingFace tokenizer that is not vendored.
         *_LLAMA2_TOKENIZER,
     )
 
-  # Shrinks the gemma4 widths and its 262k vocabulary for the explicit-sharding tests. 2048 tokens stay above the
-  # 1024-token sliding window, so the local layers still mask.
+  # Shrinks the gemma4 widths and its 262k vocabulary for the explicit-sharding tests. 512 tokens stay above the
+  # 256-token sliding window, so the local layers still mask, while global_head_dim=256 stays wider than head_dim=128.
   _SMALL_GEMMA4 = (
       "override_model_config=True",
-      "base_emb_dim=1024",
-      "vocab_size=32768",
+      "base_emb_dim=512",
+      "base_num_query_heads=8",
+      "base_num_kv_heads=4",
+      "head_dim=128",
+      "global_head_dim=256",
+      "sliding_window_size=256",
+      "vocab_size=4096",
       "per_device_batch_size=1",
-      "max_target_length=2048",
+      "max_target_length=512",
   )
 
   def test_gemma4_dense_explicit_sharding(self):
@@ -1372,7 +1436,7 @@ class TrainCompile(parameterized.TestCase):
         "model_name=gemma4-31b",
         *self._SMALL_GEMMA4,
         "base_num_decoder_layers=6",
-        "base_mlp_dim=2048",
+        "base_mlp_dim=1024",
         "ici_fsdp_parallelism=2",
         "ici_tensor_parallelism=4",
         "attention=flash",
@@ -1445,24 +1509,29 @@ class TrainCompile(parameterized.TestCase):
     """AOT test for Kimi-K2's decoder block under explicit sharding.
 
     Kimi-K2 runs on the deepseek decoder block, so this is the explicit-sharding
-    check for MLA attention and the shared-expert, sigmoid-routed MoE at FSDP 2 x expert 8.
+    check for MLA attention and the shared-expert, sigmoid-routed MoE at FSDP 2 x expert 4.
     """
     self._aot(
-        "compile_topology=v5p-32",
+        "compile_topology=v5p-16",
         "compile_topology_num_slices=1",
         "model_name=kimi-k2-1t",
         "override_model_config=True",
         "base_num_decoder_layers=2",
         "first_num_dense_layers=1",
-        "base_emb_dim=1024",
-        "base_mlp_dim=2048",
-        "base_moe_mlp_dim=512",
-        "num_experts=64",
-        "vocab_size=32768",
+        "base_emb_dim=512",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "q_lora_rank=128",
+        "kv_lora_rank=64",
+        "base_mlp_dim=512",
+        "base_moe_mlp_dim=256",
+        "num_experts=16",
+        "num_experts_per_tok=2",
+        "vocab_size=4096",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "ici_fsdp_parallelism=2",
-        "ici_expert_parallelism=8",
+        "ici_expert_parallelism=4",
         "sparse_matmul=True",
         "megablox=True",
         "attention=flash",
@@ -1523,13 +1592,15 @@ class TrainCompile(parameterized.TestCase):
         # Needed so the layer count, widths and the tokenizer below can override the model config.
         "override_model_config=True",
         "base_num_decoder_layers=4",
-        "base_emb_dim=1024",
-        "base_mlp_dim=2048",
-        "base_moe_mlp_dim=2048",
-        "num_experts=16",
-        "vocab_size=32768",
+        "base_emb_dim=512",
+        "base_num_query_heads=4",
+        "base_num_kv_heads=2",
+        "base_mlp_dim=512",
+        "base_moe_mlp_dim=512",
+        "num_experts=8",
+        "vocab_size=4096",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         "ici_fsdp_parallelism=2",
         "ici_expert_parallelism=4",
         "sparse_matmul=True",
@@ -1594,7 +1665,7 @@ class TrainCompile(parameterized.TestCase):
     get_topology_mesh(config)
     self.assertTrue(jax.config.jax_use_shardy_partitioner)
 
-  # Shared GLM-5 settings. The shrunk tests keep MLA, the indexer with its loss and IndexShare, at FSDP 4 x expert 8.
+  # Shared GLM-5 settings. The shrunk tests keep MLA, the indexer with its loss and IndexShare, at FSDP 2 x expert 4.
   _GLM5_COMMON = (
       "compile_topology_num_slices=1",
       "use_iota_embed=true",
@@ -1660,19 +1731,29 @@ class TrainCompile(parameterized.TestCase):
   def _glm5_compile(self, model_name, scan_layers, extra_args):
     """Shared AOT compilation helper for GLM-5.1 and GLM-5.2 variants."""
     self._aot(
-        "compile_topology=v5p-64",
+        "compile_topology=v5p-16",
         f"model_name={model_name}",
         *self._GLM5_COMMON,
-        "base_emb_dim=1024",
-        "base_mlp_dim=2048",
-        "base_moe_mlp_dim=512",
-        "num_experts=32",
-        "vocab_size=32768",
-        "max_target_length=1024",
+        "base_emb_dim=512",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "q_lora_rank=128",
+        "kv_lora_rank=64",
+        "qk_nope_head_dim=64",
+        "qk_rope_head_dim=16",
+        "v_head_dim=64",
+        "indexer_n_heads=4",
+        "indexer_head_dim=32",
+        "base_mlp_dim=512",
+        "base_moe_mlp_dim=256",
+        "num_experts=16",
+        "num_experts_per_tok=2",
+        "vocab_size=4096",
+        "max_target_length=256",
         # Must stay below max_target_length for the indexer loss.
-        "indexer_topk=512",
-        "ici_fsdp_parallelism=4",
-        "ici_expert_parallelism=8",
+        "indexer_topk=64",
+        "ici_fsdp_parallelism=2",
+        "ici_expert_parallelism=4",
         f"scan_layers={scan_layers}",
         *extra_args,
     )

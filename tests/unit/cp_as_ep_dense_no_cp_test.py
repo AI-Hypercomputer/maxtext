@@ -19,11 +19,11 @@ weights' gradients through a reduce-scatter over every token axis ('embed_grad',
 Only the sharding changes, so the model must compute the same function.
 
 The model is a tiny hybrid Qwen3.5 (GatedDeltaNet kernel path, gated full attention, routed and shared-expert MoE) on
-16 CPU devices, fsdp2 x context4 x expert2, with sequence-sharded GatedDeltaNet context parallelism and ring of experts
-over the expert-parallel group context x expert, as in the Qwen3.5-397B configuration. Every arm runs with the same
-parameter values (the cp-as-ep initialization, placed on each rule's shardings). The checks run in phases, each in a
-child process (unless the test process already has the 16 devices) so the forced device count takes effect before JAX
-initializes, with JAX's persistent compilation cache off.
+8 CPU devices, fsdp2 x context2 x expert2 (16 devices for the scheduled `moe_wo` phase), with sequence-sharded
+GatedDeltaNet context parallelism and ring of experts over the expert-parallel group context x expert, as in the
+Qwen3.5-397B configuration. Every arm runs with the same parameter values (the cp-as-ep initialization, placed on each
+rule's shardings). The checks run in phases, each in a child process (unless the test process already has the required
+devices) so the forced device count takes effect before JAX initializes, with JAX's persistent compilation cache off.
 
   - Shardings: exactly the parameters whose embed dimension is 'embed', 'embed_attn', 'q_lora', or 'kv_lora' move
     (attention, MLA latent up-projections, shared-expert projections, the shared-expert gate, and routers that use
@@ -31,7 +31,7 @@ initializes, with JAX's persistent compilation cache off.
     under cp-as-ep-dense-fsdp) and nothing else; the GatedDeltaNet projections ('embed_gdn') and every other parameter
     keep their cp-as-ep sharding.
   - Collectives: the compiled program all-gathers over fsdp x expert (4 devices) or fsdp (2) where cp-as-ep gathers
-    over all 16.
+    over all 8.
   - Numerics: the loss is bit-identical to cp-as-ep, and every parameter gradient agrees to reduction order,
     max|new - old| <= 2**-6 * max|old| per leaf: the activations and the gradient partial sums are bfloat16 (the ragged
     sort supports no other activation dtype), so a changed reduction order moves a gradient by bfloat16 roundings. A
@@ -69,11 +69,20 @@ from tests.utils import cpu_mesh_child
 _BASE_CONFIG_PATH = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "base.yml")
 _FSDP, _CONTEXT, _EXPERT = 2, 4, 2
 _NUM_DEVICES = _FSDP * _CONTEXT * _EXPERT
-# Four context ranks of two 64-token GatedDeltaNet kernel chunks each.
-_SEQ = 512
+# rules_bfloat16 and float32_dense run on an 8-device (2, 2, 2) mesh (distinct 8/4/2 collective groups), while
+# _NUM_DEVICES=16 stays the default for moe_wo and external callers such as dense_grad_reduce_test.py.
+_PR_CONTEXT = 2
+_PR_NUM_DEVICES = _FSDP * _PR_CONTEXT * _EXPERT
+_PR_MESH_OVERRIDES = {
+    "ici_context_parallelism": _PR_CONTEXT,
+    "num_experts": 8,
+    "per_device_batch_size": 0.5,
+}
+# Two context ranks of four 16-token GatedDeltaNet kernel chunks each (two 16-token chunks per rank on 4-context meshes).
+_SEQ = 128
 # Reduction-order gate on every gradient leaf: max|new - old| <= tolerance * max|old|. The gradient partial sums are
 # bfloat16, so a changed reduction order moves an element by bfloat16 roundings of the partial sums: four bfloat16
-# ulps (2**-6) at the leaf's largest magnitude, log2 of the 16 summands (1.5 measured). The float32 variant gets a
+# ulps (2**-6) at the leaf's largest magnitude (accommodating up to 16 summands on moe_wo). The float32 variant gets a
 # float32 reduction-order tolerance.
 _BF16_TOL = 2.0**-6
 _F32_TOL = 1e-5
@@ -178,7 +187,8 @@ def _config(rule, **overrides):
       "enable_checkpointing=false",
       "enable_dropout=false",
       "dataset_type=synthetic",
-      "base_num_decoder_layers=8",  # two blocks of [3 GatedDeltaNet + 1 full attention]
+      "inhomogeneous_layer_cycle_interval=2",
+      "base_num_decoder_layers=4",  # two blocks of [1 GatedDeltaNet + 1 full attention]
       "base_emb_dim=64",
       "base_num_query_heads=4",
       "base_num_kv_heads=2",
@@ -189,11 +199,12 @@ def _config(rule, **overrides):
       "num_experts=16",
       "num_experts_per_tok=2",
       "shared_experts=1",
-      "gdn_key_head_dim=128",
-      "gdn_value_head_dim=128",
+      "gdn_key_head_dim=16",
+      "gdn_value_head_dim=16",
       "gdn_num_key_heads=2",
       "gdn_num_value_heads=4",
-      "vocab_size=384",
+      "gdn_chunk_size=16",
+      "vocab_size=64",
       f"max_target_length={_SEQ}",
       # Global batch 4: one row per fsdp x expert batch shard.
       "per_device_batch_size=0.25",
@@ -395,7 +406,7 @@ _COLLECTIVE = re.compile(r"=\s*(?:\([^=]*?\)|\S+)\s+(all-gather|reduce-scatter|a
 def _group_size(line) -> int:
   """The replica-group size of one HLO collective instruction (explicit, iota or mesh form)."""
   if "replica_groups={}" in line:  # one group of every device
-    return _NUM_DEVICES
+    return jax.device_count()
   match = re.search(r"replica_groups=\{(\{[^}]*\})", line)
   if match:
     return len(match.group(1).strip("{}").split(","))
@@ -461,7 +472,8 @@ def _check_wo_divisibility_and_shard_embed_moe(data, cotangent, reference) -> bo
       ici_context_parallelism=2,
       ici_expert_parallelism=2,
       base_moe_mlp_dim=42,
-      max_target_length=256,
+      max_target_length=128,
+      per_device_batch_size=0.25,
   )
   mesh_42 = maxtext_utils.get_mesh_from_config(cfg_42)
   with nn_partitioning.axis_rules(cfg_42.logical_axis_rules):
@@ -487,7 +499,8 @@ def _check_wo_divisibility_and_shard_embed_moe(data, cotangent, reference) -> bo
       ici_context_parallelism=2,
       ici_expert_parallelism=2,
       base_moe_mlp_dim=42,
-      max_target_length=256,
+      max_target_length=128,
+      per_device_batch_size=0.25,
   )
   mesh_auto = maxtext_utils.get_mesh_from_config(cfg_auto)
   caught_auto = False
@@ -503,7 +516,12 @@ def _check_wo_divisibility_and_shard_embed_moe(data, cotangent, reference) -> bo
     return False
 
   # 3. Opt-in moe_wo_fsdp_on_mlp=True moves wo's FSDP shard from dim -1 (embed) to dim -2 (mlp) and matches numerics.
-  wo_mlp_res = _run(_config("cp-as-ep", moe_wo_fsdp_on_mlp=True), data, cotangent, values=reference.values)
+  wo_mlp_res = _run(
+      _config("cp-as-ep", moe_wo_fsdp_on_mlp=True),
+      data,
+      cotangent,
+      values=reference.values,
+  )
   wo_names = [n for n in reference.specs if "routed_experts']['wo" in n]
   if not wo_names:
     return False
@@ -727,11 +745,11 @@ def _check_vocab_tiling_spec(reference_cfg) -> bool:
   return True
 
 
-def _reference():
+def _reference(num_devices: int = _NUM_DEVICES, **overrides):
   """The cp-as-ep reference config, inputs and run that every phase compares against."""
-  assert jax.device_count() == _NUM_DEVICES, jax.devices()
+  assert jax.device_count() == num_devices, jax.devices()
   jax.config.update("jax_enable_compilation_cache", False)
-  reference_cfg = _config(_REFERENCE_RULE)
+  reference_cfg = _config(_REFERENCE_RULE, **overrides)
   data, cotangent = _inputs(reference_cfg)
   reference = _run(reference_cfg, data, cotangent)
   print(
@@ -758,22 +776,22 @@ def _report(checks, controls=None):
 
 def _run_rule_checks():
   """Both rules against cp-as-ep in bfloat16 (shardings, collectives, numerics), and the positive controls."""
-  reference_cfg, data, cotangent, reference = _reference()
+  reference_cfg, data, cotangent, reference = _reference(num_devices=_PR_NUM_DEVICES, **_PR_MESH_OVERRIDES)
   checks, results = {}, {}
   # Config only (no compile), so it runs here, on every PR, rather than in the scheduled moe_wo phase.
   checks["cp-as-ep*: activation_embed_and_logits_batch_sequence shards across context for vocab tiling"] = (
       _check_vocab_tiling_spec(reference_cfg)
   )
   for rule, dense_axes in _RULES.items():
-    result = results[rule] = _run(_config(rule), data, cotangent, values=reference.values)
+    result = results[rule] = _run(_config(rule, **_PR_MESH_OVERRIDES), data, cotangent, values=reference.values)
     gathers = _collectives(result.hlo)
     print(f"{rule}: collectives {sorted(gathers.items())}", flush=True)
     dense_group = int(np.prod([{"fsdp": _FSDP, "expert": _EXPERT}[a] for a in dense_axes]))
     checks[f"{rule}: exactly the dense weights move, off context"] = _sharding_moves(rule, result, reference)
     # Every all-gather over all devices that goes away comes back over the dense weights' smaller group.
     ref_gathers = _collectives(reference.hlo)
-    gone = ref_gathers[("all-gather", _NUM_DEVICES)] - gathers[("all-gather", _NUM_DEVICES)]
-    checks[f"{rule}: {_NUM_DEVICES}-device all-gathers become {dense_group}-device ones"] = (
+    gone = ref_gathers[("all-gather", _PR_NUM_DEVICES)] - gathers[("all-gather", _PR_NUM_DEVICES)]
+    checks[f"{rule}: {_PR_NUM_DEVICES}-device all-gathers become {dense_group}-device ones"] = (
         0 < gone <= gathers[("all-gather", dense_group)] - ref_gathers[("all-gather", dense_group)]
         # No all-gather this test cannot size beyond those of cp-as-ep.
         and gathers[("all-gather", -1)] <= ref_gathers[("all-gather", -1)]
@@ -785,7 +803,7 @@ def _run_rule_checks():
   rule = "cp-as-ep-dense-no-cp"
   try:
     wrong = _run(
-        _config(rule),
+        _config(rule, **_PR_MESH_OVERRIDES),
         data,
         cotangent,
         values=reference.values,
@@ -808,12 +826,13 @@ def _run_rule_checks():
 
 def _run_float32_checks():
   """The bfloat16 differences are reduction order: with float32 activations they shrink to float32 roundings."""
-  assert jax.device_count() == _NUM_DEVICES, jax.devices()
+  assert jax.device_count() == _PR_NUM_DEVICES, jax.devices()
   jax.config.update("jax_enable_compilation_cache", False)
-  data, cotangent = _inputs(_config(_REFERENCE_RULE))
-  reference32 = _run(_config(_REFERENCE_RULE, **_F32_DENSE), data, cotangent)
+  f32_overrides = _PR_MESH_OVERRIDES | _F32_DENSE
+  data, cotangent = _inputs(_config(_REFERENCE_RULE, **_PR_MESH_OVERRIDES))
+  reference32 = _run(_config(_REFERENCE_RULE, **f32_overrides), data, cotangent)
   result32 = _run(
-      _config("cp-as-ep-dense-no-cp", **_F32_DENSE),
+      _config("cp-as-ep-dense-no-cp", **f32_overrides),
       data,
       cotangent,
       values=reference32.values,
@@ -837,11 +856,15 @@ def _run_moe_wo_checks():
   _report(checks)
 
 
-# The checks that need 16 CPU devices, one test case (and one child process) per phase, so they can run in parallel.
+# The checks that need an 8- or 16-device CPU mesh, one test case (and child process) per phase so they run in parallel.
 _PHASES = {
     "rules_bfloat16": _run_rule_checks,
     "float32_dense": _run_float32_checks,
     "moe_wo": _run_moe_wo_checks,
+}
+_PHASE_NUM_DEVICES = {
+    "rules_bfloat16": _PR_NUM_DEVICES,
+    "float32_dense": _PR_NUM_DEVICES,
 }
 _SCHEDULED_PHASES = ("float32_dense", "moe_wo")
 _PR_PHASES = tuple(phase for phase in _PHASES if phase not in _SCHEDULED_PHASES)
@@ -849,11 +872,11 @@ _PR_PHASES = tuple(phase for phase in _PHASES if phase not in _SCHEDULED_PHASES)
 
 @pytest.mark.cpu_only
 class CpAsEpDenseNoCpCpuMeshTest(parameterized.TestCase):
-  """`_PHASES` on 16 CPU devices: in this process if it has them, else in a child process per phase."""
+  """`_PHASES` on 8 (or 16 for `moe_wo`) CPU devices: in-process if available, else in a child process per phase."""
 
   @parameterized.named_parameters(*((phase, phase) for phase in _PR_PHASES))
   def test_on_cpu_mesh(self, phase):
-    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_NUM_DEVICES)
+    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_PHASE_NUM_DEVICES.get(phase, _NUM_DEVICES))
 
   # float32_dense repeats the rules_bfloat16 numerics gate for cp-as-ep-dense-no-cp on a dense-MLP variant at a
   # float32 tolerance. moe_wo checks the default wo sharding at base_moe_mlp_dim=42, the opt-in moe_wo_fsdp_on_mlp's
@@ -863,7 +886,7 @@ class CpAsEpDenseNoCpCpuMeshTest(parameterized.TestCase):
   @parameterized.named_parameters(*((phase, phase) for phase in _SCHEDULED_PHASES))
   @pytest.mark.scheduled_only
   def test_on_cpu_mesh_scheduled(self, phase):
-    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_NUM_DEVICES)
+    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_PHASE_NUM_DEVICES.get(phase, _NUM_DEVICES))
 
 
 if __name__ == "__main__":

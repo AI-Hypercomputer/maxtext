@@ -338,6 +338,23 @@ def _cached_pure_value_and_grad(
   return jax.value_and_grad(_loss_fn, argnums=0, has_aux=True)(inexact_pure, other_arr_pure, batch, weight_arrays)
 
 
+def _jit_eval_forward(
+    module: nnx.Module,
+    spec_obj: spec.ConformanceSpec,
+    batch: Mapping[str, jax.Array],
+) -> spec.ForwardOutput:
+  """Runs one `@jax.jit` forward pass without mutating `module`."""
+  graphdef, inexact_state, other_arr, static_rest = nnx.split(module, _is_inexact_leaf, _is_jax_array_leaf, ...)
+  ctx = _StaticEvalCtx(graphdef, spec_obj, static_rest)
+  prim, aux_d, _, _ = _cached_pure_forward(
+      ctx,
+      _to_pure_state(inexact_state),
+      _to_pure_state(other_arr),
+      batch,
+  )
+  return spec.ForwardOutput(primary=prim, aux_losses=aux_d)
+
+
 def _jit_eval_value_and_grad(
     module: nnx.Module,
     diff_filter: Any,
@@ -1200,8 +1217,7 @@ def check_bf16_forward_parity(
     batch = spec_obj.build_batch(jax.random.PRNGKey(0), mesh)
 
     with jax.default_matmul_precision("highest"):
-      fp32_out = spec_obj.forward_fn(fp32_model, batch)
-      _validate_forward_output(spec_obj, fp32_out)
+      fp32_out = _jit_eval_forward(fp32_model, spec_obj, batch)
       fp32_loss = spec_obj.loss_fn(fp32_out, batch, weights)
 
     gdef_bf16, params_bf16, arr_bf16, static_bf16 = nnx.split(bf16_model, nnx.Param, _is_jax_array_leaf, ...)
@@ -1214,8 +1230,7 @@ def check_bf16_forward_parity(
 
     with jax.default_matmul_precision("default"):
       bf16_closed = jax.make_jaxpr(_bf16_pure_fwd)(params_bf16_pure, arr_bf16_pure, batch)
-      bf16_out = spec_obj.forward_fn(bf16_model, batch)
-      _validate_forward_output(spec_obj, bf16_out)
+      bf16_out = _jit_eval_forward(bf16_model, spec_obj, batch)
       bf16_loss = spec_obj.loss_fn(bf16_out, batch, weights)
 
     if bf16_out.primary.dtype != jnp.bfloat16 and not _has_bfloat16_in_jaxpr(bf16_closed.jaxpr):
@@ -1271,17 +1286,12 @@ def check_packing_and_padding_isolation(
   name = spec_obj.model_name
   with jax.sharding.set_mesh(mesh), nnx.use_eager_sharding(True):
     fp32_model = spec_obj.build_model(mesh, nnx.Rngs(0), True, "none")
-    fp32_non_param_init = nnx.clone(nnx.state(fp32_model, nnx.Not(nnx.Param)))
     batch = spec_obj.build_batch(jax.random.PRNGKey(0), mesh)
     batch_base, batch_pert_doc1, batch_pert_pad, seg_np = _build_packed_batch_variants(name, batch)
-    nnx.update(fp32_model, nnx.clone(fp32_non_param_init))
-    out_base = spec_obj.forward_fn(fp32_model, batch_base)
-    _validate_forward_output(spec_obj, out_base)
-    nnx.update(fp32_model, nnx.clone(fp32_non_param_init))
-    out_pert_doc1 = spec_obj.forward_fn(fp32_model, batch_pert_doc1)
-    nnx.update(fp32_model, nnx.clone(fp32_non_param_init))
-    out_pert_pad = spec_obj.forward_fn(fp32_model, batch_pert_pad)
-    nnx.update(fp32_model, nnx.clone(fp32_non_param_init))
+    # `_jit_eval_forward` merges with `copy=True`, so `fp32_model` is never mutated and all 3 variants reuse 1 compile.
+    out_base = _jit_eval_forward(fp32_model, spec_obj, batch_base)
+    out_pert_doc1 = _jit_eval_forward(fp32_model, spec_obj, batch_pert_doc1)
+    out_pert_pad = _jit_eval_forward(fp32_model, spec_obj, batch_pert_pad)
 
     base_np = np.asarray(out_base.primary, dtype=np.float32)
     pert_doc1_np = np.asarray(out_pert_doc1.primary, dtype=np.float32)
@@ -1319,7 +1329,7 @@ def check_packing_and_padding_isolation(
         out_x = spec_obj.forward_fn(merged_x, b_x)
         return jnp.sum(out_x.primary.astype(jnp.float32) * doc2_mask_arr)
 
-      pos_grad_np = np.asarray(jax.grad(_doc2_loss_from_x)(batch_base["x"]), dtype=np.float32)
+      pos_grad_np = np.asarray(jax.jit(jax.grad(_doc2_loss_from_x))(batch_base["x"]), dtype=np.float32)
     else:
       bsz, seq_len = seg_np.shape
       max_probe_id = bsz * seq_len
@@ -1339,7 +1349,7 @@ def check_packing_and_padding_isolation(
         sliced = out_f.primary.astype(jnp.float32)[..., max_probe_id + 1 :]
         return jnp.sum(sliced * doc2_mask_arr)
 
-      grads_f_pure = jax.grad(_doc2_loss_from_params)(params_f_pure)
+      grads_f_pure = jax.jit(jax.grad(_doc2_loss_from_params))(params_f_pure)
       grad_mod = nnx.merge(gdef_f, grads_f_pure, arr_f, static_f, copy=True)
       grad_vars = _flatten_vars(nnx.state(grad_mod, nnx.Param))
       embed_candidates = [
@@ -1378,8 +1388,7 @@ def check_expert_parallel_parity(spec_obj: spec.ConformanceSpec) -> None:
     ref_model = spec_obj.build_model(driver_mesh, nnx.Rngs(0), True, "none")
     ref_batch = spec_obj.build_batch(jax.random.PRNGKey(0), driver_mesh)
     with jax.default_matmul_precision("highest"):
-      ref_out = spec_obj.forward_fn(ref_model, ref_batch)
-      _validate_forward_output(spec_obj, ref_out)
+      ref_out = _jit_eval_forward(ref_model, spec_obj, ref_batch)
       ref_loss = spec_obj.loss_fn(ref_out, ref_batch, weights)
 
   with jax.sharding.set_mesh(ep_mesh), nnx.use_eager_sharding(True):
@@ -1418,8 +1427,7 @@ def check_expert_parallel_parity(spec_obj: spec.ConformanceSpec) -> None:
           )
 
     with jax.default_matmul_precision("highest"):
-      ep_out = spec_obj.forward_fn(ep_model, ep_batch)
-      _validate_forward_output(spec_obj, ep_out)
+      ep_out = _jit_eval_forward(ep_model, spec_obj, ep_batch)
       ep_loss = spec_obj.loss_fn(ep_out, ep_batch, weights)
 
     _assert_fp32_parity(ep_out.primary, ref_out.primary, f"{name}.ep.primary")

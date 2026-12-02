@@ -85,6 +85,11 @@ _GLM5_FULL_SCALE_CFG = glm5_3_flash.Glm5Config(
 )
 
 
+def _has_traced_leaf(tree: object) -> bool:
+  """Returns True if any leaf in `tree` is currently a JAX tracer."""
+  return any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves(tree))
+
+
 def _build_glm5_with_cfg(
     base_cfg: glm5_3_flash.Glm5Config,
     mesh: jax.sharding.Mesh,
@@ -209,6 +214,22 @@ def _build_glm5_batch(
   }
 
 
+@nnx.jit
+def _jit_forward_glm5(
+    model: modeling_glm5_3_flash.Glm5Model,
+    input_ids: jax.Array,
+    segment_ids: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+  """Compiled forward pass for eager conformance checks (e.g., Check 11)."""
+  out = model.forward_with_aux(
+      input_ids,
+      decoder_segment_ids=segment_ids,
+  )
+  if out.logits is None:
+    raise RuntimeError("out.logits is None in _forward_glm5.")
+  return out.logits, out.aux["moe_lb_loss"]
+
+
 def _forward_glm5(
     model: nnx.Module,
     batch: Mapping[str, jax.Array],
@@ -216,6 +237,12 @@ def _forward_glm5(
   """Executes `Glm5Model.forward_with_aux` (`m3/README.md` (2), (4), (7))."""
   if not isinstance(model, modeling_glm5_3_flash.Glm5Model):
     raise TypeError(f"Expected Glm5Model, got {type(model).__name__}.")
+  if not _has_traced_leaf((batch, nnx.state(model))):
+    logits, moe_lb_loss = _jit_forward_glm5(model, batch["input_ids"], batch["segment_ids"])
+    return spec.ForwardOutput(
+        primary=logits,
+        aux_losses={"moe_lb_loss": moe_lb_loss},
+    )
   out = model.forward_with_aux(
       batch["input_ids"],
       decoder_segment_ids=batch["segment_ids"],

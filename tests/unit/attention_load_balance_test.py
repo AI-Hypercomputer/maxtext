@@ -246,10 +246,10 @@ def _dense_causal_attention(q, k, v, segment_ids):
 def _run_ring_kernel_checks(mesh, seq: int, block: int, expect_staged_dq: bool):
   """Balanced ring (reorder -> load-balanced mask -> inverse) == plain ring == dense, forward and backward."""
   cp = mesh.shape["context"]
-  # The Pallas TPU interpreter simulates every grid step, so its cost scales with the heads: two query heads on one
-  # KV head is the smallest GQA case (group 2, so dK/dV still accumulate across revisited grid steps). head_dim
-  # stays at the 128-lane width.
-  batch, q_heads, kv_heads, head_dim = 2, 2, 1, 128
+  # The Pallas TPU interpreter simulates every grid step, so its cost scales with batch * heads: batch=1 on fsdp=1
+  # with two query heads on one KV head is the smallest GQA case (group 2, so dK/dV still accumulate across revisited
+  # grid steps). head_dim stays at the 128-lane width.
+  batch, q_heads, kv_heads, head_dim = mesh.shape["fsdp"], 2, 1, 128
   rng = np.random.default_rng(1)
   q = rng.standard_normal((batch, q_heads, seq, head_dim)).astype(np.float32) / np.sqrt(head_dim)
   k = rng.standard_normal((batch, kv_heads, seq, head_dim)).astype(np.float32)
@@ -365,12 +365,13 @@ def _tiny_qwen3_5_config(attention_load_balance: bool, seq: int):
       "enable_checkpointing=false",
       "enable_dropout=false",
       "dataset_type=synthetic",
-      "base_num_decoder_layers=8",  # two blocks of [3 GatedDeltaNet + 1 full attention]
-      "base_emb_dim=64",
+      "inhomogeneous_layer_cycle_interval=2",
+      "base_num_decoder_layers=4",  # two blocks of [1 GatedDeltaNet + 1 full attention]
+      "base_emb_dim=32",
       "base_num_query_heads=4",
       "base_num_kv_heads=2",
-      "head_dim=64",
-      "mrope_section=[3,3,2]",  # rotary_dim / 2 = 64 * 0.25 / 2
+      "head_dim=32",
+      "mrope_section=[2,1,1]",  # rotary_dim / 2 = 32 * 0.25 / 2
       "base_mlp_dim=32",
       "base_moe_mlp_dim=32",
       "num_experts=8",
@@ -381,7 +382,7 @@ def _tiny_qwen3_5_config(attention_load_balance: bool, seq: int):
       "gdn_num_key_heads=2",
       "gdn_num_value_heads=4",
       "gdn_chunk_size=16",
-      "vocab_size=384",
+      "vocab_size=64",
       f"max_target_length={seq}",
       "per_device_batch_size=0.5",
       "use_multimodal=false",
@@ -475,7 +476,7 @@ def _model_errors(logits, grads, ref_logits, ref_grads) -> dict[str, float]:
 def _run_model_checks(seq: int):
   """Tiny hybrid Qwen3.5: attention-local balance on == off, in the logits and in every gradient.
 
-  The 8-layer hybrid model (GatedDeltaNet recurrence + MoE top-k routing) amplifies float32 attention
+  The 4-layer hybrid model (GatedDeltaNet recurrence + MoE top-k routing) amplifies float32 attention
   reduction-order differences up to ~2e-5 on logits and ~3e-4 on gradients, whereas the dense model
   (`_run_dense_model_checks`) stays within 1e-6. Fixed hybrid gates (`logits`: 1e-4, `grads_rel_l2`:
   1e-3, `embedding_grad`: 1e-3) bound reduction-order drift while requiring the positive control to
@@ -568,12 +569,12 @@ def _tiny_dense_config(attention_load_balance: bool, seq: int, global_load_balan
       "enable_dropout=false",
       "dataset_type=synthetic",
       "base_num_decoder_layers=2",
-      "base_emb_dim=64",
+      "base_emb_dim=32",
       "base_num_query_heads=4",
       "base_num_kv_heads=2",
       "head_dim=16",
-      "base_mlp_dim=64",
-      "vocab_size=384",
+      "base_mlp_dim=32",
+      "vocab_size=64",
       f"max_target_length={seq}",
       "per_device_batch_size=0.25",
       "skip_jax_distributed_system=True",
@@ -617,25 +618,10 @@ def _natural_order_mutant(field: str):
   return unittest.mock.patch.object(attentions.Attention, "_to_load_balanced_order", to_load_balanced_order)
 
 
-def _run_dense_model_checks(seq: int):
-  """Tiny dense decoder: balanced == natural at a fixed 1e-6, and == the existing global path bit for bit.
-
-  Without GatedDeltaNet layers to amplify float32 rounding, a fixed tolerance separates exact from inexact.
-  The sharper comparison is against `context_parallel_load_balance`, which permutes the whole batch up
-  front. Both paths then run the same attention on the same permuted tokens with the same mask, and every
-  other op acts token by token, so the forward must be bit-identical and the gradients may differ only in
-  the order of the weight-gradient sums over tokens. Five deliberately wrong plumbings of the switch must
-  each miss the gate by 1e4x.
-  """
-  # pylint: disable=import-outside-toplevel
-  from maxtext.layers import attention_op as attention_op_lib
-
-  off_cfg = _tiny_dense_config(False, seq)
-  on_cfg = _tiny_dense_config(True, seq)
-  global_cfg = _tiny_dense_config(False, seq, global_load_balance=True)
-  cp = on_cfg.ici_context_parallelism
-  batch = off_cfg.micro_batch_size_to_train_on
-  tokens = jax.random.randint(jax.random.PRNGKey(7), (batch, seq + 1), 0, off_cfg.vocab_size)
+def _dense_model_inputs(cfg, seq: int):
+  """Builds packed two-segment inputs and a random logit cotangent for `_tiny_dense_config`."""
+  batch = cfg.micro_batch_size_to_train_on
+  tokens = jax.random.randint(jax.random.PRNGKey(7), (batch, seq + 1), 0, cfg.vocab_size)
   # Two packed segments per row, with a boundary that is not chunk aligned.
   boundary = (seq * 11) // 16
   segmentation = jnp.where(jnp.arange(seq) < boundary, 1, 2).astype(jnp.int32)
@@ -647,7 +633,25 @@ def _run_dense_model_checks(seq: int):
       "inputs_segmentation": jnp.broadcast_to(segmentation, (batch, seq)),
       "targets_segmentation": jnp.broadcast_to(segmentation, (batch, seq)),
   }
-  cotangent = jax.random.normal(jax.random.PRNGKey(3), (batch, seq, off_cfg.vocab_size), jnp.float32)
+  cotangent = jax.random.normal(jax.random.PRNGKey(3), (batch, seq, cfg.vocab_size), jnp.float32)
+  return batch, data, cotangent
+
+
+def _run_dense_model_checks(seq: int):
+  """Tiny dense decoder: balanced == natural at a fixed 1e-6, and == the existing global path bit for bit.
+
+  Without GatedDeltaNet layers to amplify float32 rounding, a fixed tolerance separates exact from inexact.
+  The sharper comparison is against `context_parallel_load_balance`, which permutes the whole batch up
+  front. Both paths then run the same attention on the same permuted tokens with the same mask, and every
+  other op acts token by token, so the forward must be bit-identical and the gradients may differ only in
+  the order of the weight-gradient sums over tokens. The five mutant positive controls run in parallel in
+  `_run_dense_model_mutant_checks`.
+  """
+  off_cfg = _tiny_dense_config(False, seq)
+  on_cfg = _tiny_dense_config(True, seq)
+  global_cfg = _tiny_dense_config(False, seq, global_load_balance=True)
+  cp = on_cfg.ici_context_parallelism
+  batch, data, cotangent = _dense_model_inputs(off_cfg, seq)
   off_logits, off_grads, off_hlo = _model_outputs_and_grads(off_cfg, data, cotangent)
   on_logits, on_grads, on_hlo = _model_outputs_and_grads(on_cfg, data, cotangent)
   off_permutes, on_permutes = (_count_hlo_ops(h, "collective-permute") for h in (off_hlo, on_hlo))
@@ -676,6 +680,17 @@ def _run_dense_model_checks(seq: int):
   assert forward_bitwise, "the balanced forward is not bit-identical to the global path on the same permuted batch"
   for name, error in global_errors.items():
     assert error <= _DENSE_TOLERANCE, f"{name} differs from the global path: {error} > {_DENSE_TOLERANCE}"
+
+
+def _run_dense_model_mutant_checks(seq: int):
+  """Five deliberately wrong plumbings of attention-local load balance must each miss `_DENSE_TOLERANCE` by 1e4x."""
+  # pylint: disable=import-outside-toplevel
+  from maxtext.layers import attention_op as attention_op_lib
+
+  off_cfg = _tiny_dense_config(False, seq)
+  on_cfg = _tiny_dense_config(True, seq)
+  _, data, cotangent = _dense_model_inputs(off_cfg, seq)
+  off_logits, off_grads, _ = _model_outputs_and_grads(off_cfg, data, cotangent)
 
   real_predicate = attention_op_lib.AttentionOp._load_balanced_context_parallel
   mutants = {
@@ -851,14 +866,15 @@ def _run_all_reorder_checks():
 
 
 def _ring_mesh():
-  return Mesh(_devices().reshape(2, 4), ("fsdp", "context"))
+  return Mesh(np.array(jax.devices()[:4]).reshape(1, 4), ("fsdp", "context"))
 
 
-# The checks that need 8 CPU devices, one test case (and one child process) per phase, so they can run in parallel.
+# The checks that need an 8-device (or 4-device for ring_kernel_*) CPU mesh, one child process per phase.
 _PHASES = {
     "reorder": _run_all_reorder_checks,
     "vision_layer": _run_vision_layer_checks,
-    "dense_model": functools.partial(_run_dense_model_checks, seq=256),
+    "dense_model": functools.partial(_run_dense_model_checks, seq=128),
+    "dense_model_mutants": functools.partial(_run_dense_model_mutant_checks, seq=128),
     # Blocks inside the DUAL_CHUNK_SWAP chunks (128 = half a chunk of 2048 / 8), with the staged dq reduction
     # (512-token shards of four kv blocks).
     "ring_kernel_staged_dq": lambda: _run_ring_kernel_checks(_ring_mesh(), seq=2048, block=128, expect_staged_dq=True),
@@ -869,7 +885,11 @@ _PHASES = {
     ),
     # The only check that the load-balanced hybrid model (GatedDeltaNet layers in natural order) matches natural
     # order: the order and hoist_ids tests compare two load-balanced programs with each other. So it runs on PRs.
-    "hybrid_model": functools.partial(_run_model_checks, seq=256),
+    "hybrid_model": functools.partial(_run_model_checks, seq=128),
+}
+_PHASE_NUM_DEVICES = {
+    "ring_kernel_straddling_blocks": 4,
+    "ring_kernel_staged_dq": 4,
 }
 _SCHEDULED_PHASES = ("ring_kernel_staged_dq",)
 _PR_PHASES = tuple(phase for phase in _PHASES if phase not in _SCHEDULED_PHASES)
@@ -877,18 +897,18 @@ _PR_PHASES = tuple(phase for phase in _PHASES if phase not in _SCHEDULED_PHASES)
 
 @pytest.mark.cpu_only
 class AttentionLoadBalanceCpuMeshTest(parameterized.TestCase):
-  """The checks above on 8 CPU devices: in this process if it has them, else in a child process per phase."""
+  """The checks above on an 8- or 4-device CPU mesh: in-process if available, else in a child process per phase."""
 
   @parameterized.named_parameters(*((phase, phase) for phase in _PR_PHASES))
   def test_matches_natural_order_on_cpu_mesh(self, phase):
-    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_NUM_DEVICES)
+    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_PHASE_NUM_DEVICES.get(phase, _NUM_DEVICES))
 
   # ring_kernel_straddling_blocks checks the load-balanced ring kernel's numerics on every PR; ring_kernel_staged_dq
   # adds the staged dq reduction (multi-block kv shards). It runs in scheduled CI and on PRs that change this file.
   @parameterized.named_parameters(*((phase, phase) for phase in _SCHEDULED_PHASES))
   @pytest.mark.scheduled_only
   def test_matches_natural_order_on_cpu_mesh_scheduled(self, phase):
-    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_NUM_DEVICES)
+    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_PHASE_NUM_DEVICES.get(phase, _NUM_DEVICES))
 
 
 class LoadBalancePermutationTest(absltest.TestCase):

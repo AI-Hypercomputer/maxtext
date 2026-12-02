@@ -3433,7 +3433,16 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
     }
     cfg_kwargs.update(overrides)
     cfg = _make_config(**cfg_kwargs)
-    mesh = _make_mesh(cfg)
+    needs_multi_device = any(
+        k.startswith(("ici_", "dcn_")) and k.endswith("_parallelism") and (v or 1) > 1 for k, v in overrides.items()
+    )
+    if needs_multi_device:
+      mesh = _make_mesh(cfg)
+      batch = cfg.global_batch_size_to_train_on
+    else:
+      # Mocked-FSDP tests run on a 1-device mesh (batch=1) to avoid 4-device CPU SPMD overhead.
+      mesh = Mesh(np.asarray(jax.devices()[:1]).reshape((1,) * len(cfg.mesh_axes)), cfg.mesh_axes)
+      batch = 1
 
     def _init():
       """Initializes the decoder and shared embedding."""
@@ -3462,7 +3471,7 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
       nnx.pop(decoder, nnx.RngState)
       graphdef = nnx.graphdef(decoder)
 
-    batch, seq_len = cfg.global_batch_size_to_train_on, cfg.max_target_length
+    seq_len = cfg.max_target_length
     ids = jax.random.randint(jax.random.PRNGKey(0), (batch, seq_len), 0, cfg.vocab_size)
     segment_ids = jnp.full((batch, seq_len), DECODING_ACTIVE_SEQUENCE_INDICATOR)
     positions = jnp.broadcast_to(jnp.arange(seq_len)[None], (batch, seq_len))
@@ -3692,22 +3701,22 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
 # sub-layers mixing Gated DeltaNet and global attention, so the stack is inhomogeneous inside a block.
 _QWEN3_5_TINY = {
     "model_name": "qwen3.5-35b-a3b",
-    "base_emb_dim": 64,
+    "base_emb_dim": 32,
     "base_num_query_heads": 2,
     "base_num_kv_heads": 1,
-    "head_dim": 32,
-    "base_mlp_dim": 64,
-    "base_moe_mlp_dim": 64,
+    "head_dim": 16,
+    "base_mlp_dim": 32,
+    "base_moe_mlp_dim": 32,
     "num_experts": 4,
     "num_experts_per_tok": 2,
     "shared_experts": 1,
-    "gdn_key_head_dim": 16,
-    "gdn_value_head_dim": 16,
+    "gdn_key_head_dim": 8,
+    "gdn_value_head_dim": 8,
     "gdn_num_key_heads": 2,
     "gdn_num_value_heads": 2,
     "gdn_chunk_size": 4,
     "max_target_length": 8,
-    "vocab_size": 128,
+    "vocab_size": 32,
     "use_mrope": False,
     "sparse_matmul": False,
     "capacity_factor": -1,
@@ -3785,11 +3794,12 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
   # Two blocks with the default cycle and policy: see test_qwen3_5_same_group_scans_unroll_by_two, which runs
   # that exact parity and also checks the unroll.
 
-  # Scheduled only: one_block, same_group_scans_unroll_by_two (2 blocks) and four_blocks cover the block counts on PRs.
-  @pytest.mark.scheduled_only
   def test_qwen3_5_three_blocks(self):
+    # Odd >2 block count; scans all blocks without a peeled prologue/epilogue.
     self._assert_qwen3_5_parity(num_blocks=3)
 
+  # Scheduled only: one_block, same_group_scans_unroll_by_two (2 blocks) and three_blocks cover block counts on PRs.
+  @pytest.mark.scheduled_only
   def test_qwen3_5_four_blocks(self):
     # Two or more scanned blocks, so the scan body orders the sub-layers' prefetches.
     self._assert_qwen3_5_parity(num_blocks=4)
@@ -3828,10 +3838,11 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
             "inhomogeneous_layer_cycle_interval": 4,
         }
     )
-    decoder = nnx.jit(
-        lambda: NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
-    )()
-    stages = fsdp_prefetch_inhomogeneous.sublayer_stages(decoder.layers)
+    stages = nnx.eval_shape(
+        lambda: fsdp_prefetch_inhomogeneous.sublayer_stages(
+            NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0)).layers
+        )
+    )
     self.assertEqual(len(stages), 4)
     axis_sizes = {axis: 1 for axis in cfg.mesh_axes} | {"fsdp": 4, "expert": 2}
     mesh = AbstractMesh(tuple(axis_sizes.values()), tuple(axis_sizes), axis_types=(AxisType.Explicit,) * len(axis_sizes))
@@ -3904,10 +3915,11 @@ class TestNNXDecoderPrefetchInhomogeneous(unittest.TestCase):
             "moe_flat_fsdp_weights": True,
         }
     )
-    decoder = nnx.jit(
-        lambda: NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
-    )()
-    stages = fsdp_prefetch_inhomogeneous.sublayer_stages(decoder.layers)
+    stages = nnx.eval_shape(
+        lambda: fsdp_prefetch_inhomogeneous.sublayer_stages(
+            NNXDecoder(config=cfg, mesh=_make_mesh(cfg), model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0)).layers
+        )
+    )
     self.assertEqual(len(stages), 4)
     axis_sizes = {axis: 1 for axis in cfg.mesh_axes} | {"fsdp": 4, "expert": 2}
     mesh = AbstractMesh(tuple(axis_sizes.values()), tuple(axis_sizes), axis_types=(AxisType.Explicit,) * len(axis_sizes))
