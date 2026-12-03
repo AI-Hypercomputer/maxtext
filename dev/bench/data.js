@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796315420618,
+  "lastUpdate": 1796319709363,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -82509,6 +82509,118 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/AI-Hypercomputer/maxtext/commit/df793bbdea3d182c292f4ce620adedc48a635ab4"
         },
         "date": 1796315419560,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 229.48599999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 40.291,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1470.454,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 157.3389999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.234,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1847.7259999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 330,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1307.7339999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.84200000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1875.6510000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 364,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Jan Bernlöhr",
+            "username": "janbernloehr",
+            "email": "jan@bernloehrs.de"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "df793bbdea3d182c292f4ce620adedc48a635ab4",
+          "message": "PR #5917: Fix DeepSeek-V4 remat initialization with Qwix FP8\n\nImported from GitHub PR https://github.com/AI-Hypercomputer/maxtext/pull/5917\n\n# Description\n\nFix DeepSeek-V4 model initialization with Qwix FP8 and rematerialization enabled. Qwix creates FP8 statistics submodules during its initialization forward pass; creating them inside a rematerialized copy of a layer fails because `nnx.update` cannot attach new graph nodes to the original layer.\n\nUse Qwix's `disable_quant_stats_update` flag to execute that initialization pass directly on the original layer. Qwix clears the flag afterward, so training retains the existing checkpoint and length-one scan. This replaces the earlier state-traversal fallback and avoids executing initialization twice.\n\nRegression coverage exercises Qwix's real flag lifecycle, single-execution initialization, state/RNG preservation, gradients, JIT, and subsequent rematerialization with recreated intermediates under module, list, and dictionary containers (including a mapping-method key).\n\nFixes #5914.\n\n# Tests\n\nValidated the initialization-guard revision at [`11859f569`](https://github.com/janbernloehr/maxtext/commit/11859f56917e11135b0d1b2b1e88b4768f34d42c) with DeepSeek-V4-Flash-284B on 8 nodes × 4 GB300 GPUs, using synthetic data, sequence length 2048 and per-device batch size 1.\n\n| Configuration | Completed steps | Final loss |\n| --- | ---: | ---: |\n| FP8 with Qwix | 31/31 | 5.902 |\n| BF16 control | 31/31 | 4.935 |\n\nAll reported step losses were finite. FP8 passed Qwix initialization and completed training with `remat_policy=full` and `scan_layers=true`. Both runs used the exact PR source without supplemental fixes or the superseded downstream initialization workaround.\n\nCommon router overrides were `quantize_router_proj=false`, `float32_gate_logits=false` and `override_model_config=true`. FP8 additionally used `quantization=fp8_gpu` and `use_qwix_quantization=true`; the BF16 control ran without quantization. Both used JAX `0.12.1.dev20261113+17cf493400`, Flax `0.12.12` and Qwix `0.1.10`.\n\nEach run completed two train-step compilations and finished within a 60-minute allocation. This validation covers GB300; the separate GB200 OOM remains tracked in [#6006](https://github.com/AI-Hypercomputer/maxtext/issues/6006).\n\n# Checklist\n\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable. The earlier implementation's validation is linked above\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files). No user-facing configuration changes are introduced.\n\nCopybara import of the project:\n\n--\ne9e28e7487966a00856672ec58f4f7948d0a6c59 by jbernloehr <jbernloehr@nvidia.com>:\n\nFix DeepSeek-V4 remat initialization with Qwix FP8\n\nRun Qwix initialization directly while disable_quant_stats_update is set,\nso lazy statistics submodules are created on the original layer once.\nKeep checkpointing and the length-one scan for subsequent training calls.\n\nCover the real Qwix flag lifecycle, state/RNG preservation, gradients,\nJIT, and recreated intermediates under mapping-method keys.\n\nFixes #5914\n\nMerging this change closes #5917\n\nCOPYBARA_INTEGRATE_REVIEW=https://github.com/AI-Hypercomputer/maxtext/pull/5917 from janbernloehr:jbernloehr/fix-deepseek4-qwix-remat e9e28e7487966a00856672ec58f4f7948d0a6c59\nPiperOrigin-RevId: 1035367565",
+          "timestamp": "2026-12-03T14:24:25Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/df793bbdea3d182c292f4ce620adedc48a635ab4"
+        },
+        "date": 1796319707801,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
