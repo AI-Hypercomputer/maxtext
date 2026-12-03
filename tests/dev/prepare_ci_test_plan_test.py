@@ -56,8 +56,8 @@ def test_build_test_plan_computes_all_flavors_and_writes_durations(tmp_path):
   # tpu7x flavors collapse to 1 worker when newly_added_only is true.
   assert plan["tpu7x-unit"]["total_workers"] == 1
   assert plan["tpu7x-unit"]["worker_groups"] == [1]
-  # cpu_runner_split moves post-training CPU to n4-16 (4 xdist workers) and integration to n2-32.
-  assert plan["cpu-integration"]["cloud_runner"] == "linux-x86-n2-32"
+  # cpu_runner_split moves post-training CPU to n4-16 (4 xdist workers); integration stays on n4-32.
+  assert plan["cpu-integration"]["cloud_runner"] == "linux-x86-n4-32"
   assert plan["cpu-post-training-unit"]["cloud_runner"] == "linux-x86-n4-16"
   assert plan["cpu-post-training-unit"]["total_workers"] == 2
 

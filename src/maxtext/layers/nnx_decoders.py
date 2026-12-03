@@ -1534,7 +1534,7 @@ class NNXDecoder(nnx.Module):
     policy = self.get_remat_policy()
     if self.config.save_fsdp_gathered_weights:
       policy = save_gathered_fsdp_weights_policy(policy)
-    prevent_cse = maxtext_utils.should_prevent_cse_in_remat(self.config)
+    prevent_cse = maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config)
     graphdef, params, state = nnx.split(layers, nnx.Param, ...)
 
     scan_axis = self.config.param_scan_axis
@@ -1817,7 +1817,7 @@ class NNXDecoder(nnx.Module):
         "mesh": self.mesh,
         "config": self.config,
         "remat_policy": self.get_remat_policy(),
-        "prevent_cse": maxtext_utils.should_prevent_cse_in_remat(self.config),
+        "prevent_cse": maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config),
     }
     stages = fsdp_prefetch_inhomogeneous.sublayer_stages(layers)
     if stages is not None:

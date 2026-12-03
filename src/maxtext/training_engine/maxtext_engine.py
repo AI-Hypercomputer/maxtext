@@ -56,6 +56,7 @@ from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
+from maxtext import weights
 import numpy as np
 from orbax.checkpoint import v1 as ocp
 
@@ -452,7 +453,7 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutpu
   )
 
 
-def _to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) -> Any:
+def to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) -> Any:
   """Returns `value` as a `jax.ShapeDtypeStruct` on `target_sharding` or its own, or unchanged if it has no shape."""
   if not hasattr(value, "shape") or not hasattr(value, "dtype"):
     return value
@@ -721,6 +722,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._target_state: Any = None
     self._use_weight_converter = bool(self._config.use_weight_converter)
     self._rollout_backend = self._config.rollout_backend
+    self._weight_sync_manifest_check = bool(self._config.weight_sync_manifest_check)
+    self._manifest_check_skipped_logged = False
     rollout_tp = resolve_rollout_tp(self._config)
     kv_tp = self._config.kv_tp_size or rollout_tp
     moe_tp = self._config.moe_mlp_tp_size or rollout_tp
@@ -1029,6 +1032,10 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       return f"state[{_MODEL_STATE_KEY!r}] is not the model's own state"
     return None
 
+  def _active_model(self) -> Any:
+    """Returns the model bound to `self._state` when present, else `self._model`."""
+    return getattr(self._state, _MODEL_STATE_KEY, self._model) if self._state is not None else self._model
+
   def _refresh_pure_state(self) -> None:
     """Re-reads the model and train state as pure `nnx.State`, and caches both.
 
@@ -1040,7 +1047,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = getattr(self._state, _MODEL_STATE_KEY, self._model)
+    model = self._active_model()
     self._state_graphdef, state_pure = nnx.split(self._state)
     self._model_graphdef, params_pure, rest_pure = nnx.split(model, nnx.Param, ...)
 
@@ -1430,10 +1437,11 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
       local_state = nnx.merge(self._state_graphdef, state_pure, copy=True)
       if isinstance(local_state, train_state_nnx.TrainStateNNX):
+        sr_seed = self._config.init_weights_seed if self._config.param_update_stochastic_rounding else None
         if self._config.skip_step_on_spikes:
-          local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm)
+          local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
         else:
-          local_state.apply_gradients(grads)
+          local_state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
       _, new_state_pure = nnx.split(local_state)
       if self._config.skip_step_on_spikes and _OPTIMIZER_STATE_KEY in new_state_pure:
         opt_state = nnx.to_pure_dict(new_state_pure[_OPTIMIZER_STATE_KEY])["opt_state"]
@@ -1676,7 +1684,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._settle_state()
     self._refresh_pure_state()
     state_pure = self._read_state_pure()
-    params_pure, rest_pure = self._read_model_pure(getattr(self._state, _MODEL_STATE_KEY, self._model))
+    params_pure, rest_pure = self._read_model_pure(self._active_model())
     self._freeze_mask_for(params_pure)
 
     def fwd_bwd(params, rest, dynamic):
@@ -1916,8 +1924,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   def _mesh_avals(self, tree: Any) -> Any:
     """Turns array leaves into `ShapeDtypeStruct`s on their mesh shardings."""
     if self._mesh is None:
-      return jax.tree.map(_to_aval, tree)
-    return jax.tree.map(lambda leaf: _to_aval(leaf, self._mesh_sharding(leaf)), tree)
+      return jax.tree.map(to_aval, tree)
+    return jax.tree.map(lambda leaf: to_aval(leaf, self._mesh_sharding(leaf)), tree)
 
   def _batch_avals(self, dynamic_batch: Any) -> Any:
     """Turns dynamic batch leaves into `ShapeDtypeStruct`s on the engine's input data shardings.
@@ -1927,8 +1935,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     mesh shardings explicitly.
     """
     if self._mesh is None:
-      return jax.tree.map(_to_aval, dynamic_batch)
-    return jax.tree.map(_to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
+      return jax.tree.map(to_aval, dynamic_batch)
+    return jax.tree.map(to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
 
   def _compile_eval(self, dummy_data: abstract_engine.TrainerPayload, compiler_options: dict[str, Any] | None) -> None:
     """Compiles the forward-only eval kernel, so the first `eval_step` does not stall on XLA.
@@ -1940,7 +1948,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     dynamic_batch, static_batch = _split_static_and_dynamic(self._prepare_batch(dummy_data))
     self._compile_eval_for_batch(dynamic_batch, static_batch)
-    params_pure, rest_pure = self._read_model_pure(getattr(self._state, _MODEL_STATE_KEY, self._model))
+    params_pure, rest_pure = self._read_model_pure(self._active_model())
     with self._sharding_ctx():
       # `_compile_eval_for_batch` leaves the jitted wrapper here; lowering it replaces it with
       # what it compiles to, which is what `eval_step` then dispatches through.
@@ -1978,7 +1986,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._compile_for_batch(dynamic_batch, static_batch)
 
     state_aval = self._mesh_avals(self._read_state_pure())
-    params_pure, rest_pure = self._read_model_pure(getattr(self._state, _MODEL_STATE_KEY, self._model))
+    params_pure, rest_pure = self._read_model_pure(self._active_model())
     params_aval = self._mesh_avals(params_pure)
     rest_aval = self._mesh_avals(rest_pure)
     batch_aval = self._batch_avals(dynamic_batch)
@@ -2029,7 +2037,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = getattr(self._state, _MODEL_STATE_KEY, self._model)
+    model = self._active_model()
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
 
@@ -2201,7 +2209,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     batch = self._prepare_batch(payload)
 
-    model = getattr(self._state, "model", self._model) if self._state is not None else self._model
+    model = self._active_model()
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
 
@@ -2249,7 +2257,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = getattr(self._state, _MODEL_STATE_KEY, self._model)
+    model = self._active_model()
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
     return model
@@ -2526,7 +2534,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _get_trainable_params_state(self) -> Any:
     """Extracts pure parameter weights from the model, excluding optimizer and RNG state."""
-    model = getattr(self._state, "model", None) if self._state is not None else self._model
+    model = self._active_model()
     if isinstance(model, nnx.Module):
       return nnx.state(model, nnx.Param)
     return self.model
@@ -2538,6 +2546,25 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       target_state: The target state pytree from the rollout worker.
     """
     self._target_state = target_state
+
+  def _check_weight_sync_spec(self, converted_state: Any, timer: _StepTimer) -> list[str]:
+    """Returns weight spec mismatches against `_target_state`, or `[]` when disabled or skipped."""
+    timer.timings["manifest_check_s"] = 0.0
+    if not self._weight_sync_manifest_check:
+      return []
+    if self._target_state is None:
+      if not self._manifest_check_skipped_logged:
+        logging.warning(
+            "weight_sync_manifest_check is enabled, but target_state is None; skipping sampler weight spec check."
+        )
+        self._manifest_check_skipped_logged = True
+      return []
+    with timer.measure("manifest_check_s"):
+      ns = weights.Names.MAXTEXT if self._rollout_backend == "maxtext" else weights.Names.HF
+      return weights.spec_mismatches(
+          weights.leaf_specs(converted_state, names=ns),
+          weights.leaf_specs(self._target_state, names=ns),
+      )
 
   def prepare_weight_sync(
       self,
@@ -2624,6 +2651,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
           del params_state
 
+        problems = self._check_weight_sync_spec(converted_state, timer)
+        if problems:
+          # Drop local reference before raising so traceback frames do not pin the converted tree.
+          del converted_state
+          raise weights.PlanError("weight_spec_mismatch", problems)
+
         # 3. Bind parameters to the Raiden transport. Construct the synchronizer
         # once, matching the persistent-instance-per-cycle pattern the rebind
         # optimization depends on.
@@ -2662,13 +2695,14 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         )
         logging.info(
             "TRAINER_WEIGHT_SYNC_TIMING step=prepare_weight_sync train_step=%d transport=%s"
-            " throttler_wait_s=%.3f purge_buffers_s=%.3f convert_s=%.3f bind_s=%.3f d2h_s=%.3f"
+            " throttler_wait_s=%.3f purge_buffers_s=%.3f convert_s=%.3f manifest_check_s=%.3f bind_s=%.3f d2h_s=%.3f"
             " checksum_s=%.3f metadata_s=%.3f total_s=%.3f work_units=%d variables=%d",
             self.train_step,
             staging_transport,
             timer.timings["throttler_wait_s"],
             timer.timings["purge_buffers_s"],
             timer.timings["convert_s"],
+            timer.timings["manifest_check_s"],
             timer.timings["bind_s"],
             timer.timings["d2h_s"],
             timer.timings["checksum_s"],

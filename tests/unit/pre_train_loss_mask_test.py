@@ -41,6 +41,7 @@ class _Config:
   indexer_sparse_training: bool = False
   indexer_loss_scaling_factor: float = 0.0
   num_vocab_tiling: int = 1
+  ce_bf16_logits_residual: bool = False
   num_experts: int = 1
   routed_bias: bool = False
   routed_bias_update_rate: float = 0.0

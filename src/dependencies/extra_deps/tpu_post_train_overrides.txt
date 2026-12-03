@@ -30,6 +30,10 @@ tokamax==0.0.16
 torch==2.13.0
 torchax==0.0.14.dev20261028
 torchvision==0.28.0
+# tpu-inference pins tpu-info==0.7.1, which imports tpu_info.cli on package import
+# and triggers a fatal protobuf descriptor collision in post-training.
+# tpu-info>=0.14.2 removes that import.
+tpu-info>=0.14.2
 # triton>=3.7 segfaults when libtriton.so is loaded after TensorFlow (LLVM symbol
 # clash), which crashes train_sft_native in the multimodal SFT E2E tests. torch's
 # PyPI (CUDA) wheel pins triton==3.7.0, but TPU images use the CPU torch wheel.

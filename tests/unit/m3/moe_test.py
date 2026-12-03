@@ -1584,11 +1584,13 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
       calls["ra2a"] += 1
       return _cpu_ragged_all_to_all_ref(operand, output, in_off, send_sz, out_off, recv_sz, axis_name=axis_name)
 
-    ref_out = m3_moe.DENSE(x, weights, indices, wi_0, wi_1, wo)
-    _, ref_grads = jax.value_and_grad(
-        lambda x_in, w0, w1, w_out: jnp.sum(m3_moe.DENSE(x_in, weights, indices, w0, w1, w_out) * cotangent),
-        argnums=(0, 1, 2, 3),
-    )(x, wi_0, wi_1, wo)
+    def _ref_loss(x_in, w0, w1, w_out):
+      out = m3_moe.DENSE(x_in, weights, indices, w0, w1, w_out)
+      return jnp.sum(out * cotangent), out
+
+    (_, ref_out), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+        x, wi_0, wi_1, wo
+    )
 
     exec_tpu = m3_moe.MoEExecutor(
         kind="gmm_v2",
@@ -1621,11 +1623,13 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
       wi1_d = jax.device_put(wi_1, w0_s)
       wo_d = jax.device_put(wo, wo_s)
 
-      out, grads = jax.value_and_grad(
-          lambda x_in, w0, w1, w_out: jnp.sum(exec_tpu(x_in, w_d, idx_d, w0, w1, w_out) * cot_d),
-          argnums=(0, 1, 2, 3),
-      )(x_d, wi0_d, wi1_d, wo_d)
-      out_val = exec_tpu(x_d, w_d, idx_d, wi0_d, wi1_d, wo_d)
+      def _exec_loss(x_in, w0, w1, w_out):
+        y = exec_tpu(x_in, w_d, idx_d, w0, w1, w_out)
+        return jnp.sum(y * cot_d), y
+
+      (out, out_val), grads = jax.jit(jax.value_and_grad(_exec_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+          x_d, wi0_d, wi1_d, wo_d
+      )
 
       self.assertTrue(jnp.isfinite(out))
       np.testing.assert_allclose(np.asarray(out_val), np.asarray(ref_out), rtol=1e-4, atol=1e-4)
@@ -1634,9 +1638,10 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
 
     self.assertGreaterEqual(len(calls["gmm_shapes"]), 6)
     self.assertEqual(len(calls["tgmm_shapes"]), 3)
-    self.assertGreaterEqual(calls["sort"], 2)
-    self.assertGreaterEqual(calls["unsort"], 2)
-    self.assertGreaterEqual(calls["ra2a"], 4)
+    # Fused value_and_grad traces the forward pass once (1 sort, 1 unsort, 2 ra2a); backward transposes them in JAX AD.
+    self.assertGreaterEqual(calls["sort"], 1)
+    self.assertGreaterEqual(calls["unsort"], 1)
+    self.assertGreaterEqual(calls["ra2a"], 2)
 
     # Verify backend="tokamax" dispatches to tokamax.ragged_dot even when jax.default_backend() == "cpu" (AOT).
     import tokamax  # pylint: disable=import-outside-toplevel
@@ -1853,7 +1858,8 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     np.testing.assert_allclose(np.asarray(d_op), np.asarray(expected_d_op), rtol=0.0, atol=0.0)
     np.testing.assert_allclose(np.asarray(d_out), np.asarray(expected_d_out), rtol=0.0, atol=0.0)
 
-  def test_sparsecore_ragged_sort_guard_and_fallback_parity(self):
+  def test_sparsecore_ragged_sort_guard(self):
+    """Validates SparseCore ragged-sort eligibility guards across TPU generations and dtypes."""
     from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
 
     def _check_guard(num_rows, hidden_size, dtype, *, sc_info, num_lanes=128):
@@ -1894,96 +1900,96 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     self.assertFalse(_check_guard(32, 3072, jnp.bfloat16, sc_info=sc_v5p))
     self.assertTrue(_check_guard(32, 4096, jnp.bfloat16, sc_info=sc_v5p))
 
-    # Verify fallback execution preserves dtype (`float32` and `bfloat16`) and gradients for both EP=1 and EP=2.
-    n = jax.device_count()
-    if n < 4:
-      return
-    for ici in ({"fsdp": 2, "expert": 1, "tensor": 2}, {"fsdp": 1, "expert": 2, "tensor": 2}):
-      mesh = create_mesh(ici=ici, devices=jax.devices()[:4])
-      for dt, tol in ((jnp.float32, 1e-4), (jnp.bfloat16, 2e-2)):
-        x, weights, indices, _ = _make_routing_inputs(
-            batch=4, length=4, embed=16, num_experts=4, top_k=2, dtype=dt, seed=81
-        )
-        wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=16, mlp=12, dtype=dt, seed=82)
-        cot = jax.random.normal(jax.random.key(83), x.shape, dtype=dt)
-        ref_out = m3_moe.DENSE(x, weights, indices, wi_0, wi_1, wo)
+  @parameterized.named_parameters(
+      ("ep1_f32", {"fsdp": 2, "expert": 1, "tensor": 2}, jnp.float32, 1e-4),
+      ("ep1_bf16", {"fsdp": 2, "expert": 1, "tensor": 2}, jnp.bfloat16, 2e-2),
+      ("ep2_f32", {"fsdp": 1, "expert": 2, "tensor": 2}, jnp.float32, 1e-4),
+      ("ep2_bf16", {"fsdp": 1, "expert": 2, "tensor": 2}, jnp.bfloat16, 2e-2),
+  )
+  def test_sparsecore_ragged_sort_fallback_parity(self, ici, dt, tol):
+    """Fallback execution preserves dtype and gradients for both EP=1 and EP=2 when SparseCore is unavailable."""
+    from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
 
-        def _loss_with(fn, a, w0, w1, w2, w_in=weights, i_in=indices, c_in=cot):
-          return jnp.sum(fn(a, w_in, i_in, w0, w1, w2).astype(jnp.float32) * c_in.astype(jnp.float32))
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
+    mesh = create_mesh(ici=ici, devices=jax.devices()[:4])
+    x, weights, indices, _ = _make_routing_inputs(batch=4, length=4, embed=16, num_experts=4, top_k=2, dtype=dt, seed=81)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=16, mlp=12, dtype=dt, seed=82)
+    cot = jax.random.normal(jax.random.key(83), x.shape, dtype=dt)
 
-        _, ref_grads = jax.value_and_grad(
-            functools.partial(_loss_with, m3_moe.DENSE),
-            argnums=(0, 1, 2, 3),
-        )(x, wi_0, wi_1, wo)
+    def _loss_with(fn, a, w0, w1, w2):
+      out = fn(a, weights, indices, w0, w1, w2)
+      return jnp.sum(out.astype(jnp.float32) * cot.astype(jnp.float32)), out
 
-        def fake_gmm_f(
-            *,
-            lhs,
-            rhs,
-            group_sizes,
-            rhs_scale,
-            tile_info,
-            preferred_element_type,
-            maybe_quantize_lhs,
-            transpose_rhs=False,
-        ):
-          del rhs_scale, tile_info, maybe_quantize_lhs
-          rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
-          return jax.lax.ragged_dot(lhs, rhs_eff, group_sizes, preferred_element_type=jnp.float32).astype(
-              preferred_element_type
-          )
+    (_, ref_out), ref_grads = jax.jit(
+        jax.value_and_grad(functools.partial(_loss_with, m3_moe.DENSE), argnums=(0, 1, 2, 3), has_aux=True)
+    )(x, wi_0, wi_1, wo)
 
-        def fake_tgmm_f(
-            *,
-            lhs,
-            rhs,
-            group_sizes,
-            num_actual_groups=None,
-            rhs_scale=None,
-            precision=None,
-            preferred_element_type,
-            tile_info,
-        ):
-          del num_actual_groups, rhs_scale, precision, tile_info
-          g = group_sizes.shape[0]
-          ends = jnp.cumsum(group_sizes)
-          gid = jnp.searchsorted(ends, jnp.arange(lhs.shape[0], dtype=jnp.int32), side="right")
-          valid = jnp.arange(lhs.shape[0], dtype=jnp.int32) < ends[-1]
-          one_hot = jax.nn.one_hot(jnp.minimum(gid, g - 1), g, dtype=jnp.float32) * valid[:, None]
-          return jnp.einsum("mg,mk,mn->gkn", one_hot, lhs.astype(jnp.float32), rhs.astype(jnp.float32)).astype(
-              preferred_element_type
-          )
+    def fake_gmm_f(
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale,
+        tile_info,
+        preferred_element_type,
+        maybe_quantize_lhs,
+        transpose_rhs=False,
+    ):
+      del rhs_scale, tile_info, maybe_quantize_lhs
+      rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
+      return jax.lax.ragged_dot(lhs, rhs_eff, group_sizes, preferred_element_type=jnp.float32).astype(
+          preferred_element_type
+      )
 
-        def fake_ra2a_f(operand, output, in_off, send_sz, out_off, recv_sz, *, axis_name):
-          return _cpu_ragged_all_to_all_ref(operand, output, in_off, send_sz, out_off, recv_sz, axis_name=axis_name)
+    def fake_tgmm_f(
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        num_actual_groups=None,
+        rhs_scale=None,
+        precision=None,
+        preferred_element_type,
+        tile_info,
+    ):
+      del rhs_scale, precision, tile_info
+      num_groups = group_sizes.shape[0] if num_actual_groups is None else num_actual_groups
+      _, vjp_fn = jax.vjp(
+          lambda r_w: jax.lax.ragged_dot(lhs, r_w, group_sizes, preferred_element_type=jnp.float32),
+          jnp.zeros((num_groups, lhs.shape[1], rhs.shape[1]), dtype=lhs.dtype),
+      )
+      (drhs,) = vjp_fn(rhs.astype(jnp.float32))
+      return drhs.astype(preferred_element_type)
 
-        exec_fb = m3_moe.MoEExecutor(
-            kind="gmm_v2",
-            batch=("data", "fsdp", "expert"),
-            experts="expert",
-            mlp="tensor",
-            use_ragged_sort=True,
-        )
-        with (
-            mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
-            mock.patch.object(pltpu, "is_tpu_device", return_value=True),
-            mock.patch.object(pltpu, "get_tpu_info", return_value=SimpleNamespace(num_lanes=128, sparse_core=None)),
-            mock.patch.object(gmm_v2, "gmm_v2", side_effect=fake_gmm_f),
-            mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=fake_tgmm_f),
-            mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=fake_ra2a_f),
-            mock.patch.object(ragged_sort, "a2a_ragged_sort", side_effect=AssertionError("sort must not run")),
-            mock.patch.object(ragged_sort, "a2a_ragged_unsort", side_effect=AssertionError("unsort must not run")),
-            jax.set_mesh(mesh),
-        ):
-          got_out = exec_fb(x, weights, indices, wi_0, wi_1, wo)
-          self.assertEqual(got_out.dtype, dt)
-          _, got_grads = jax.value_and_grad(
-              functools.partial(_loss_with, exec_fb),
-              argnums=(0, 1, 2, 3),
-          )(x, wi_0, wi_1, wo)
-          np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=tol, atol=tol)
-          for g_got, g_ref in zip(got_grads, ref_grads):
-            np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=tol, atol=tol)
+    def fake_ra2a_f(operand, output, in_off, send_sz, out_off, recv_sz, *, axis_name):
+      return _cpu_ragged_all_to_all_ref(operand, output, in_off, send_sz, out_off, recv_sz, axis_name=axis_name)
+
+    exec_fb = m3_moe.MoEExecutor(
+        kind="gmm_v2",
+        batch=("data", "fsdp", "expert"),
+        experts="expert",
+        mlp="tensor",
+        use_ragged_sort=True,
+    )
+    with (
+        mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+        mock.patch.object(pltpu, "is_tpu_device", return_value=True),
+        mock.patch.object(pltpu, "get_tpu_info", return_value=SimpleNamespace(num_lanes=128, sparse_core=None)),
+        mock.patch.object(gmm_v2, "gmm_v2", side_effect=fake_gmm_f),
+        mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=fake_tgmm_f),
+        mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=fake_ra2a_f),
+        mock.patch.object(ragged_sort, "a2a_ragged_sort", side_effect=AssertionError("sort must not run")),
+        mock.patch.object(ragged_sort, "a2a_ragged_unsort", side_effect=AssertionError("unsort must not run")),
+        jax.set_mesh(mesh),
+    ):
+      (_, got_out), got_grads = jax.jit(
+          jax.value_and_grad(functools.partial(_loss_with, exec_fb), argnums=(0, 1, 2, 3), has_aux=True)
+      )(x, wi_0, wi_1, wo)
+      self.assertEqual(got_out.dtype, dt)
+      np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=tol, atol=tol)
+      for g_got, g_ref in zip(got_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=tol, atol=tol)
 
 
 @pytest.mark.tpu_only
@@ -2146,12 +2152,12 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
   def _mini_qwen3_8_cfg(self, *, scan_layers: bool, use_tokamax_gmm: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
         model_name="qwen3.8-flash-next",
-        vocab_size=128,
-        emb_dim=32,
+        vocab_size=32,
+        emb_dim=16,
         num_decoder_layers=4,
         inhomogeneous_layer_cycle_interval=4,
-        hc_count=4,
-        hc_lowrank=8,
+        hc_count=2,
+        hc_lowrank=4,
         normalization_layer_epsilon=1e-6,
         dtype=jnp.float32,
         weight_dtype=jnp.float32,
@@ -2177,8 +2183,8 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         index_select_block_size=2,
         qsa_indexer_mask="gather",
         qsa_attention_kernel="dense",
-        mlp_dim=16,
-        moe_mlp_dim=16,
+        mlp_dim=8,
+        moe_mlp_dim=8,
         num_experts=4,
         num_experts_per_tok=2,
         norm_topk_prob=True,
@@ -2187,10 +2193,10 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         ple_layer_id=1,
         eos_token_id=0,
         ple_eos_token_id=0,
-        ple_embed_dim=32,
+        ple_embed_dim=16,
         ngram_size=2,
         heads_per_ngram=2,
-        ngram_vocab_size_base=64,
+        ngram_vocab_size_base=16,
         make_ngram_vocab_size_divisible_by=16,
         split_ngram_parts=2,
         ple_conv_kernel_size=2,
@@ -2198,7 +2204,7 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         scan_layers=scan_layers,
         remat_policy="none",
         mtp_num_layers=1,
-        mtp_num_streams=4,
+        mtp_num_streams=2,
         mtp_loss_scaling_factor=0.1,
         load_balance_loss_weight=0.01,
         sparse_matmul=True,
@@ -2258,13 +2264,13 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
 
     mesh_1 = create_mesh(devices=jax.devices()[:1])
     with jax.set_mesh(mesh_1):
-      ref_stack = _build_stack()
+      ref_stack = nnx.jit(_build_stack)()
       ref_paths = {path for path, _ in nnx.to_flat_state(nnx.state(ref_stack, nnx.Param))}
       ref_loss, (ref_grads, ref_dx) = nnx.jit(nnx.value_and_grad(_stack_loss, argnums=(0, 1)))(ref_stack, x)
 
     mesh_dist = create_mesh(ici=ici, devices=jax.devices()[:dev_count])
     with jax.set_mesh(mesh_dist):
-      dist_stack = _build_stack()
+      dist_stack = nnx.jit(_build_stack)()
       dist_paths = {path for path, _ in nnx.to_flat_state(nnx.state(dist_stack, nnx.Param))}
       self.assertEqual(dist_paths, ref_paths)
 
@@ -2291,12 +2297,16 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
       x_s = jax.device_put(x, NamedSharding(mesh_dist, P(("data", "fsdp", "expert"), None, None)))
       step_fn = nnx.jit(nnx.value_and_grad(_stack_loss, argnums=(0, 1)))
       hlo = step_fn.lower(dist_stack, x_s).compile().as_text()
+      full_gu = f"f32[{cfg.num_experts},{cfg.emb_dim},{2 * cfg.moe_mlp_dim}]"
+      full_dn = f"f32[{cfg.num_experts},{cfg.moe_mlp_dim},{cfg.emb_dim}]"
+      full_gu_scan = f"f32[2,{cfg.num_experts},{cfg.emb_dim},{2 * cfg.moe_mlp_dim}]"
+      full_dn_scan = f"f32[2,{cfg.num_experts},{cfg.moe_mlp_dim},{cfg.emb_dim}]"
       for line in hlo.splitlines():
         if _ALL_GATHER_OP_RE.search(line):
-          self.assertNotIn("f32[4,32,32]", line)
-          self.assertNotIn("f32[4,16,32]", line)
-          self.assertNotIn("f32[2,4,32,32]", line)
-          self.assertNotIn("f32[2,4,16,32]", line)
+          self.assertNotIn(full_gu, line)
+          self.assertNotIn(full_dn, line)
+          self.assertNotIn(full_gu_scan, line)
+          self.assertNotIn(full_dn_scan, line)
 
       dist_loss, (dist_grads, dist_dx) = step_fn(dist_stack, x_s)
       np.testing.assert_allclose(float(dist_loss), float(ref_loss), rtol=2e-4, atol=2e-4)
@@ -2324,13 +2334,16 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
       self.skipTest(f"Requires >= 4 devices; got {n}.")
 
     cfg = self._mini_qwen3_8_cfg(scan_layers=scan_layers, use_tokamax_gmm=use_tokamax_gmm)
-    tokens = jax.random.randint(jax.random.key(5), (8, 8), 1, cfg.vocab_size, dtype=jnp.int32)
-    targets = jax.random.randint(jax.random.key(6), (8, 8), 1, cfg.vocab_size, dtype=jnp.int32)
-    seg_ids = jnp.array([[1, 1, 1, 1, 2, 2, 0, 0]] * 8, dtype=jnp.int32)
+    batch = 8 if n >= 8 else 4
+    tokens = jax.random.randint(jax.random.key(5), (batch, 8), 1, cfg.vocab_size, dtype=jnp.int32)
+    targets = jax.random.randint(jax.random.key(6), (batch, 8), 1, cfg.vocab_size, dtype=jnp.int32)
+    seg_ids = jnp.array([[1, 1, 1, 1, 2, 2, 0, 0]] * batch, dtype=jnp.int32)
 
     mesh_1 = create_mesh(devices=jax.devices()[:1])
     with jax.set_mesh(mesh_1):
-      ref_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_1, rngs=nnx.Rngs(params=0))
+      ref_model = nnx.jit(
+          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_1, rngs=nnx.Rngs(params=0))
+      )()
       ref_paths = {path for path, _ in nnx.to_flat_state(nnx.state(ref_model, nnx.Param))}
       ref_loss, ref_grads = nnx.jit(
           nnx.value_and_grad(
@@ -2343,7 +2356,9 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
     tp_devs = ici_tp["fsdp"] * ici_tp["expert"] * ici_tp["tensor"]
     mesh_tp = create_mesh(ici=ici_tp, devices=jax.devices()[:tp_devs])
     with jax.set_mesh(mesh_tp):
-      tp_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_tp, rngs=nnx.Rngs(params=0))
+      tp_model = nnx.jit(
+          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_tp, rngs=nnx.Rngs(params=0))
+      )()
       if scan_layers:
         gu_var = tp_model.decoder.cycles.gdn_0.mlp.experts.gate_up_proj
         dn_var = tp_model.decoder.cycles.gdn_0.mlp.experts.down_proj
@@ -2411,7 +2426,9 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
     ep_devs = ici_ep["fsdp"] * ici_ep["expert"] * ici_ep["tensor"]
     mesh_ep = create_mesh(ici=ici_ep, devices=jax.devices()[:ep_devs])
     with jax.set_mesh(mesh_ep):
-      dist_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_ep, rngs=nnx.Rngs(params=0))
+      dist_model = nnx.jit(
+          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_ep, rngs=nnx.Rngs(params=0))
+      )()
       dist_paths = {path for path, _ in nnx.to_flat_state(nnx.state(dist_model, nnx.Param))}
       self.assertEqual(dist_paths, ref_paths)
       ep_conv = (

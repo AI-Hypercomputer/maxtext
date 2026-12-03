@@ -1263,11 +1263,12 @@ class TestGetShapedBatch(unittest.TestCase):
 class TestShouldPreventCseInRemat(unittest.TestCase):
   """Tests for should_prevent_cse_in_remat."""
 
-  def _make_cfg(self, scan_layers=False, gradient_accumulation_steps=1, hardware="tpu"):
+  def _make_cfg(self, scan_layers=False, gradient_accumulation_steps=1, hardware="tpu", scan_remat_prevent_cse=False):
     cfg = MagicMock()
     cfg.scan_layers = scan_layers
     cfg.gradient_accumulation_steps = gradient_accumulation_steps
     cfg.hardware = hardware
+    cfg.scan_remat_prevent_cse = scan_remat_prevent_cse
     return cfg
 
   def test_scan_layers_returns_false(self):
@@ -1287,6 +1288,19 @@ class TestShouldPreventCseInRemat(unittest.TestCase):
 
   def test_default_case_returns_true(self):
     self.assertTrue(maxtext_utils.should_prevent_cse_in_remat(self._make_cfg()))
+
+  def test_scan_remat_prevent_cse_only_affects_the_scanned_layer_remat(self):
+    cfg = self._make_cfg(scan_layers=True, gradient_accumulation_steps=4, hardware="gpu", scan_remat_prevent_cse=True)
+    self.assertFalse(maxtext_utils.should_prevent_cse_in_remat(cfg))
+    self.assertTrue(maxtext_utils.should_prevent_cse_in_scanned_layer_remat(cfg))
+
+  def test_scanned_layer_remat_defaults_to_should_prevent_cse_in_remat(self):
+    for scan_layers, ga, hardware in ((True, 1, "tpu"), (True, 4, "gpu"), (False, 1, "tpu"), (False, 4, "gpu")):
+      cfg = self._make_cfg(scan_layers=scan_layers, gradient_accumulation_steps=ga, hardware=hardware)
+      with self.subTest(scan_layers=scan_layers, ga=ga, hardware=hardware):
+        self.assertEqual(
+            maxtext_utils.should_prevent_cse_in_scanned_layer_remat(cfg), maxtext_utils.should_prevent_cse_in_remat(cfg)
+        )
 
 
 class TestCalculateTokensTrainingPerDevice(unittest.TestCase):
@@ -1756,6 +1770,32 @@ class TestNNXAbstractState(unittest.TestCase):
     """Ensures function raises error if no init function is provided."""
     with self.assertRaises(AssertionError):
       maxtext_utils.get_abstract_state_nnx(self.config, self.mesh, None)
+
+  def test_get_abstract_state_nnx_with_graphdef_single_trace(self):
+    """Verifies get_abstract_state_nnx_with_graphdef returns graphdef in a single eval_shape trace."""
+    call_count = 0
+
+    def counting_init():
+      nonlocal call_count
+      call_count += 1
+      return self.nnx_init_trainstate_wrapper()
+
+    abstract_state, annotations, shardings, graphdef = maxtext_utils.get_abstract_state_nnx_with_graphdef(
+        self.config, self.mesh, counting_init
+    )
+    self.assertEqual(call_count, 1)
+    self.assertIsInstance(graphdef, nnx.GraphDef)
+    reconstructed = nnx.merge(graphdef, abstract_state)
+    self.assertIsInstance(reconstructed, self.MockTrainState)
+    ref_state, ref_annotations, ref_shardings = maxtext_utils.get_abstract_state_nnx(
+        self.config, self.mesh, self.nnx_init_trainstate_wrapper
+    )
+    self.assertEqual(
+        jax.tree_util.tree_structure(abstract_state),
+        jax.tree_util.tree_structure(ref_state),
+    )
+    self.assertEqual(annotations.params.kernel.get_value(), ref_annotations.params.kernel.get_value())
+    self.assertEqual(shardings.params.kernel.get_value(), ref_shardings.params.kernel.get_value())
 
 
 class TestKVCacheScanHelpers(unittest.TestCase):

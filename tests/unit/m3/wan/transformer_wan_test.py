@@ -96,6 +96,45 @@ class WanModelTest(parameterized.TestCase):
     self.assertFalse(np.allclose(np.asarray(model(latents, timestep + 100.0, text)), out))
     self.assertFalse(np.allclose(np.asarray(model(latents, timestep, text + 1.0)), out))
 
+  @parameterized.named_parameters(("scanned", True), ("unscanned", False))
+  def test_remat_policy_keeps_output_and_gradients(self, scan_layers):
+    """`remat_policy` (per-layer `nnx.remat`) changes memory, not math, and keeps the parameter paths."""
+    latents, timestep, text = _inputs()
+    plain = WanModel(rngs=nnx.Rngs(0), scan_layers=scan_layers, **_CONFIG)
+    rematted = WanModel(
+        rngs=nnx.Rngs(0), scan_layers=scan_layers, remat_policy=jax.checkpoint_policies.nothing_saveable, **_CONFIG
+    )
+
+    def loss(model):
+      return jnp.sum(model(latents, timestep, text) ** 2)
+
+    plain_loss, plain_grads = nnx.value_and_grad(loss)(plain)
+    remat_loss, remat_grads = nnx.value_and_grad(loss)(rematted)
+    np.testing.assert_allclose(np.asarray(remat_loss), np.asarray(plain_loss), rtol=1e-6)
+    plain_flat, remat_flat = nnx.to_flat_state(plain_grads), nnx.to_flat_state(remat_grads)
+    self.assertEqual([path for path, _ in plain_flat], [path for path, _ in remat_flat])
+    for (path, a), (_, b) in zip(plain_flat, remat_flat):
+      # Recomputation reorders float ops: ~1e-5 noise relative to the gradients' scale (up to ~1e2 here).
+      np.testing.assert_allclose(np.asarray(b[...]), np.asarray(a[...]), rtol=1e-4, atol=1e-4, err_msg=str(path))
+
+  @parameterized.named_parameters(("scanned", True), ("unscanned", False))
+  def test_remat_policy_with_dropout(self, scan_layers):
+    """Remat + dropout in training mode: the per-layer `rngs` are lifted into the checkpoint (same masks as no remat)."""
+    latents, timestep, text = _inputs()
+
+    def loss(model, seed):
+      out = model(latents, timestep, text, deterministic=False, rngs=nnx.Rngs(dropout=seed))
+      return jnp.sum(out**2)
+
+    def model(remat_policy):
+      return WanModel(rngs=nnx.Rngs(0), scan_layers=scan_layers, dropout=0.5, remat_policy=remat_policy, **_CONFIG)
+
+    rematted = model(jax.checkpoint_policies.nothing_saveable)
+    remat_loss, remat_grads = nnx.value_and_grad(loss)(rematted, 3)
+    self.assertTrue(all(np.all(np.isfinite(np.asarray(g[...]))) for _, g in nnx.to_flat_state(remat_grads)))
+    np.testing.assert_allclose(np.asarray(remat_loss), np.asarray(loss(model(None), 3)), rtol=1e-6)
+    self.assertNotEqual(float(remat_loss), float(loss(rematted, 4)))  # dropout is active
+
 
 class EmbeddingTest(unittest.TestCase):
 
@@ -110,6 +149,36 @@ class EmbeddingTest(unittest.TestCase):
     self.assertEqual(emb.shape, (3, 16))
     self.assertTrue(np.all(np.abs(np.asarray(emb)) <= 1.0 + 1e-6))
     self.assertFalse(np.allclose(np.asarray(emb[0]), np.asarray(emb[1])))
+
+  def test_image_tokens_len(self):
+    """Wan 2.1 I2V's 257 CLIP tokens are padded for flash attention only; the attention split uses the same length."""
+    self.assertEqual(transformer_wan.image_tokens_len(257, 128, 0), 384)
+    self.assertEqual(transformer_wan.image_tokens_len(257, 256, 0), 512)
+    self.assertEqual(transformer_wan.image_tokens_len(256, 256, 0), 256)
+    self.assertEqual(transformer_wan.image_tokens_len(257, 128, 4096), 257)  # below flash_min_seq_length: unpadded
+
+  def test_image_embedding_pads_to_image_tokens_len(self):
+    """`WanImageEmbedding` emits exactly `image_tokens_len` tokens, masking the padding only when it pads."""
+    for flash_min_seq_length, expected_len in ((0, 128), (4096, 5)):
+      with self.subTest(flash_min_seq_length=flash_min_seq_length):
+        embedder = transformer_wan.WanImageEmbedding(
+            rngs=nnx.Rngs(0),
+            in_features=8,
+            out_features=16,
+            dtype=jnp.float32,
+            weights_dtype=jnp.float32,
+            precision=None,
+            alignment=128,
+            flash_min_seq_length=flash_min_seq_length,
+        )
+        tokens, mask = embedder(jax.random.normal(jax.random.key(0), (2, 5, 8)))
+        self.assertEqual(tokens.shape, (2, expected_len, 16))
+        self.assertEqual(expected_len, transformer_wan.image_tokens_len(5, 128, flash_min_seq_length))
+        if expected_len == 5:
+          self.assertIsNone(mask)
+        else:
+          np.testing.assert_array_equal(np.asarray(mask[0]), np.array([1] * 5 + [0] * 123))
+          np.testing.assert_array_equal(np.asarray(tokens[:, 5:]), 0.0)
 
 
 def _reference_wan_rope(head_dim, max_seq_len, frames, height, width, theta=10000.0):

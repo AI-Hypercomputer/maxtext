@@ -35,7 +35,8 @@ import pytest
 pytestmark = pytest.mark.tpu_only  # Pallas TPU kernels.
 
 FP8 = jnp.float8_e4m3fn
-M, D, F, E = 1024, 7168, 512, 4
+# D=3072 (d0=24 > 16, 24 % 8 == 0) is the smallest width exercising the chunked 3D-lhs K-tile path (3 chunks of d0=8).
+M, D, F, E = 1024, 3072, 512, 4
 GROUP_SIZES = np.array([150, 0, 537, 130], np.int32)  # sum 817 < M: empty group, multi-tile (>512), padding rows.
 
 
@@ -52,7 +53,7 @@ def _f32(x):
 
 
 def _assert_close_chunked_k(got, want, rtol=2e-2, max_mismatch_frac=None):
-  """For outputs of the chunked 3D-lhs path (8-bit operands, 3D lhs K tile 7168).
+  """For outputs of the chunked 3D-lhs path (8-bit operands, 3D lhs K tile D=3072).
 
   The kernel relayouts that K tile in D0 chunks and accumulates the chunk matmuls;
   on some TPU generations this rounds differently from one K-wide matmul (about one
@@ -71,7 +72,7 @@ class Gmm3dTest(parameterized.TestCase):
     self.assertEqual(jax.devices()[0].platform, "tpu")
     self.gs = jnp.asarray(GROUP_SIZES)
 
-  @parameterized.parameters(("bfloat16", 1024), ("float8_e4m3fn", 7168))
+  @parameterized.parameters(("bfloat16", 1024), ("float8_e4m3fn", D))
   def test_gmm_3d_lhs(self, lhs_dtype, tile_k):
     """wi fwd (fp8 tokens x fp8 weight) / wo dlhs: 3D lhs, 2D out."""
     lhs_dtype = jnp.dtype(lhs_dtype)
@@ -92,7 +93,7 @@ class Gmm3dTest(parameterized.TestCase):
       np.testing.assert_array_equal(_f32(got), _f32(want))
     self.assertTrue(np.all(_f32(got)[GROUP_SIZES.sum() :] == 0))
 
-  @parameterized.parameters(("bfloat16", 1024, True), ("float8_e4m3fn", 3584, False))
+  @parameterized.parameters(("bfloat16", 1024, True), ("float8_e4m3fn", 1536, False))
   def test_gmm_3d_out(self, lhs_dtype, tile_n, quantize_lhs):
     """wo fwd (bf16 act, quantized in-kernel) / wi dlhs (fp8 grad): 2D lhs, 3D bf16 out."""
     lhs_dtype = jnp.dtype(lhs_dtype)
@@ -126,28 +127,28 @@ class Gmm3dTest(parameterized.TestCase):
     np.testing.assert_array_equal(_f32(got.reshape(M, d_1024)), _f32(want))
 
   def test_gmm_3d_lhs_full_k_wi_fwd(self):
-    """wi fwd tiles 512 / 7168 / 2048 (fp8): the 3D lhs K tile is relayouted in chunks."""
+    """wi fwd tiles 512 / 3072 / 1024 (fp8): the 3D lhs K tile is relayouted in chunks."""
     k0, k1, k2 = jax.random.split(jax.random.key(7), 3)
-    f_mlp = 2048
+    f_mlp = 1024
     lhs = _rand(k0, (M, D), FP8, 4.0)
     rhs = _rand(k1, (E, D, f_mlp), FP8, 4.0)
     rhs_scale = jnp.abs(_rand(k2, (E, 1, 1, f_mlp), jnp.float32)) * 0.01
-    tiles = gmm_v2.TileSizes(tile_m=512, tile_k=7168, tile_n=2048)
+    tiles = gmm_v2.TileSizes(tile_m=512, tile_k=D, tile_n=f_mlp)
     f = functools.partial(gmm_v2.gmm_v2, tile_info=tiles, preferred_element_type=jnp.bfloat16, maybe_quantize_lhs=False)
     want = jax.jit(f)(lhs, rhs, self.gs, rhs_scale)
     got = jax.jit(f)(_to3d(lhs), rhs, self.gs, rhs_scale)
     _assert_close_chunked_k(got, want, max_mismatch_frac=1e-3)
     self.assertTrue(np.all(_f32(got)[GROUP_SIZES.sum() :] == 0))
 
-  @parameterized.parameters(("bfloat16", "lhs", 1024), ("float8_e4m3fn", "rhs", 3584))
+  @parameterized.parameters(("bfloat16", "lhs", 1024), ("float8_e4m3fn", "rhs", 1536))
   def test_tgmm_3d(self, dtype, which, tile):
     """dWi (3D lhs tokens) / dWo (3D rhs grad)."""
     dtype = jnp.dtype(dtype)
     k0, k1 = jax.random.split(jax.random.key(3))
     x = _rand(k0, (M, D), dtype, 4.0)
     y = _rand(k1, (M, F), dtype, 4.0)
-    # Keep the (double-buffered f32) output tile within VMEM for tile=7168.
-    tm, tf = (512, F) if tile < 7168 else (256, 256)
+    # Keep the (double-buffered f32) output tile within VMEM for full-D tiles.
+    tm, tf = (512, F) if tile < D else (256, 256)
     if which == "lhs":
       lhs, rhs = x, y
       tiles = gmm_v2.TileSizes(tile_m=tm, tile_k=tile, tile_n=tf)
@@ -161,7 +162,7 @@ class Gmm3dTest(parameterized.TestCase):
     got = jax.jit(f)(lhs3, rhs3, self.gs)
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
-  @parameterized.parameters(("bfloat16", 1024), ("float8_e4m3fn", 7168))
+  @parameterized.parameters(("bfloat16", 1024), ("float8_e4m3fn", D))
   def test_gmm_3d_lhs_transpose_rhs(self, lhs_dtype, tile_k):
     """wo dlhs with native transpose_rhs: 3D lhs (the 3D grad), rhs [g, n, k] contracted on its last dim."""
     lhs_dtype = jnp.dtype(lhs_dtype)
@@ -179,7 +180,7 @@ class Gmm3dTest(parameterized.TestCase):
     else:
       np.testing.assert_array_equal(_f32(got), _f32(want))
 
-  @parameterized.parameters((1024, "bfloat16", False), (3584, "float32", True))
+  @parameterized.parameters((1024, "bfloat16", False), (1536, "float32", True))
   def test_gmm_3d_out_partial_sum(self, tile_n, ps_dtype, transpose_rhs):
     """wi_0 dlhs accumulated onto the wi_1 dlhs (3D partial_sum), optionally with native transpose_rhs."""
     ps_dtype = jnp.dtype(ps_dtype)
@@ -227,11 +228,11 @@ class Gmm3dTest(parameterized.TestCase):
     wo = _rand(k2, (E, F, D), jnp.bfloat16, 0.05)
     douts = [_rand(k, (M, D), jnp.bfloat16, 1e-3) for k in jax.random.split(k3, 2)]
     if tiles == "window":
-      # Embed tiles 3584 / 1792 (tile_d0 28 / 14): full-D0 window blocks.
-      tiling = (512, 7168, 512, 512, 512, 3584, 512, 1792, 512)
-      tiling_o = (512, 512, 3584, 512, 1792, 512, 512, 512, 1792)
+      # Embed tiles 1536 / 768 (tile_d0 12 / 6): full-D0 window blocks (6 hits sub-word fp8 load boundaries).
+      tiling = (512, D, 512, 512, 512, 1536, 512, 768, 512)
+      tiling_o = (512, 512, 1536, 512, 768, 512, 512, 512, 768)
     else:
-      tiling = (512, 7168, 512, 512, 512, 1024, 512, 1024, 512)
+      tiling = (512, D, 512, 512, 512, 1024, 512, 1024, 512)
       tiling_o = (512, 512, 1024, 512, 1024, 512, 512, 512, 1024)
     xq2 = qpl.quantize(x, FP8, channelwise_axes=[], calibration_method="fixed,-224,224")
     xq3 = qpl.QArray(qvalue=_to3d(xq2.qvalue), scale=xq2.scale, zero_point=None, qtype=xq2.qtype)
@@ -281,7 +282,7 @@ class Gmm3dTest(parameterized.TestCase):
     for out3, out2 in zip(outs3, outs2):
       self.assertEqual(out3.shape, (M, D // 128, 128))
       _assert_close_chunked_k(out3.reshape(M, D), out2)
-    # The wi fwd (tile_k 7168, fp8 x fp8) takes the chunked path; its rounding propagates to all outputs.
+    # The wi fwd (tile_k D=3072, fp8 x fp8) takes the chunked path; its rounding propagates to all outputs.
     dx3_deq = dx3.qvalue.reshape(M, D).astype(jnp.float32) * dx3.scale
     dx2_deq = dx2.qvalue.astype(jnp.float32) * dx2.scale
     _assert_close_chunked_k(dx3_deq, dx2_deq, rtol=0.15)  # fp8 qvalue: ~1 e4m3 ulp.
@@ -321,8 +322,8 @@ class Gmm3dTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(gs3), np.asarray(gs2))
     np.testing.assert_array_equal(_f32(out3), _f32(out2))
     np.testing.assert_array_equal(_f32(dh3), _f32(dh2))
-    # dw reduces ct * x over the hidden dim, which XLA orders differently for [cap, 56, 128] vs
-    # [cap, 7168] (in moe the weights multiply the 2D (cap, mlp) activation, so this is test-only).
+    # dw reduces ct * x over the hidden dim, which XLA orders differently for [cap, 24, 128] vs
+    # [cap, 3072] (in moe the weights multiply the 2D (cap, mlp) activation, so this is test-only).
     np.testing.assert_allclose(np.asarray(dw3), np.asarray(dw2), rtol=1e-5, atol=1e-6)
     self.assertGreater(float(jnp.max(jnp.abs(out2.astype(jnp.float32)))), 0.0)
 
@@ -389,8 +390,9 @@ def _poison_hbm():
   del xs
 
 
-def _poison_vmem():
-  """Fills 3/4 of VMEM with NaN. VMEM is not cleared between kernels, so VMEM a later kernel reads unfilled is NaN."""
+@functools.cache
+def _get_poison_vmem_fn():
+  """Builds and caches the jitted Pallas kernel that fills 3/4 of VMEM with NaN."""
   vmem_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
   chunk = 512
   rows = vmem_bytes * 3 // 4 // (128 * 4) // chunk * chunk
@@ -403,14 +405,19 @@ def _poison_vmem():
     jax.lax.fori_loop(0, rows // chunk, fill, 0)
     out_ref[...] = scratch_ref[:8, :]
 
-  jax.block_until_ready(
+  return jax.jit(
       pl.pallas_call(
           kernel,
           out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
           scratch_shapes=[pltpu.VMEM((rows, 128), jnp.float32)],
           compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_bytes * 7 // 8),
-      )()
+      )
   )
+
+
+def _poison_vmem():
+  """Fills 3/4 of VMEM with NaN. VMEM is not cleared between kernels, so VMEM a later kernel reads unfilled is NaN."""
+  jax.block_until_ready(_get_poison_vmem_fn()())
 
 
 def _k_tail_reference(lhs, rhs, transpose_rhs):

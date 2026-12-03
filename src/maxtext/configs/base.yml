@@ -253,6 +253,7 @@ logits_via_embedding: false
 normalize_embedding_logits: true  # whether to normalize pre-softmax logits if logits_via_embedding is true
 logits_dot_in_fp32: false  # whether to use fp32 in logits_dense or shared_embedding dot product for stability
 cast_logits_to_fp32: true # whether to cast the logits to fp32. the higher precision is generally beneficial, but it can vary slightly.
+ce_bf16_logits_residual: false
 # Release the LM head's input and weight cotangents together in the backward pass (an optimization barrier), so the
 # [batch, length, vocab] dlogits is not kept alive until the weight-gradient matmul. Enabling it may increase
 # step time while potentially reducing peak memory.
@@ -646,6 +647,7 @@ set_remat_policy_on_layers_per_stage: false
 # 'save_qkv_proj', 'qkv_proj_offloaded', 'custom', 'minimal_offloaded', 'save_out_proj' and 'full'.
 # These options offer a trade-off between speed (fastest to slowest) and HBM usage (highest to lowest)
 remat_policy: 'full'
+scan_remat_prevent_cse: false
 # If "custom" remat_policy is chosen, you can select tensors from the following list to offload on host memory, rematerialize or save on device memory.
 # Pick one of these options for following tensors: ['remat','device','offload']
 decoder_layer_input: 'device' # this tensor cannot be rematerialized - it serves as periodic checkpoints that act as the remat start points
@@ -1436,6 +1438,7 @@ gradient_clipping_threshold: 1.0
 gradient_accumulation_steps: 1
 
 opt_type: "adamw"  # one of "adamw", "adam_pax", "sgd", or "muon"
+param_update_stochastic_rounding: false # Stochastically round optimizer updates into bf16 params (no fp32 master copy otherwise loses small updates).
 
 # If true, skip the training step when loss or gradient spike is detected
 # No updates for both weights and momentums (if applies)
@@ -1472,6 +1475,7 @@ muon_weight_decay: 0 # Strength of the weight decay regularization. This is mult
 muon_consistent_rms: None # If None, apply width scaling to updates. If float, apply consistent rms scaling (recommend 0.2).
 muon_include_routers: true # Whether to apply Muon updates to MoE router matrices. If False, routers are optimized with AdamW.
 muon_use_all_to_all: false # Whether to use all-to-all communication during Newton-Schulz iterations in maxtext_muon.
+muon_per_head_qkv: false # Whether to orthogonalize head-expanded (3D+) attention QKV projections per head (leaves `out` flattened; changes update direction/scaling, recommend `use_qk_norm`).
 
 
 # Use iota operator in Embed

@@ -855,6 +855,17 @@ class LogitsAndLoss(BaseModel):
   )
   logits_dot_in_fp32: bool = Field(False, description="Use fp32 for the logits dot product for stability.")
   cast_logits_to_fp32: bool = Field(True, description="Whether to cast the final logits to fp32.")
+  ce_bf16_logits_residual: bool = Field(
+      False,
+      description=(
+          "Main training loss (train.py loss_fn): save the logits in the model dtype (config.dtype) plus the fp32 "
+          "per-token max / sum-exp for the cross-entropy backward and recompute exp(logits - max) there, instead of "
+          "saving the fp32 exp_shifted [batch, length, vocab]. Loss and gradients are bitwise identical. "
+          "Lowers peak memory where the loss backward is the peak. "
+          "Requires cast_logits_to_fp32=True, logits_dot_in_fp32=False and num_vocab_tiling=1; MTP and other losses "
+          "are unchanged."
+      ),
+  )
   tie_lm_head_cotangents: bool = Field(
       False,
       description=(
@@ -3469,6 +3480,18 @@ class RematAndOffload(BaseModel):
       RematPolicy.FULL.value,
       description="The rematerialization policy, trading off speed and memory.",
   )
+  scan_remat_prevent_cse: bool = Field(
+      False,
+      description=(
+          "Pass prevent_cse=True to the jax.checkpoint of the scanned decoder layer stack (the lax.scan body of "
+          "_run_layers_sequentially and the prefetch_fsdp_weights scan); by default scanned layers use "
+          "prevent_cse=False. Requires scan_layers=True. Other remat call sites (unscanned layers, nested or "
+          "per-sublayer remats) keep should_prevent_cse_in_remat. Values are unchanged (it only adds optimization "
+          "barriers). With while-loop double buffering XLA peels layer iterations out of the loop and can CSE their "
+          "backward recompute with the forward values, keeping those alive from the forward to the backward; this "
+          "flag stops that. Can lower peak memory; may change step time."
+      ),
+  )
   remat_policy_for_vit: str | None = Field("minimal", description="Remat policy for multimodal model's vision encoder.")
   decoder_layer_input: RematLocation = Field(
       RematLocation.DEVICE, description="Remat policy for the decoder layer's input."
@@ -4326,6 +4349,14 @@ class Optimizer(BaseModel):
   """Configuration for the optimizer and learning rate schedule."""
 
   opt_type: OptimizerType = Field(OptimizerType.ADAMW, description="The type of optimizer to use.")
+  param_update_stochastic_rounding: bool = Field(
+      False,
+      description=(
+          "Apply optimizer updates to low-precision (bf16) params with stochastic rounding instead of"
+          " round-to-nearest. Without an fp32 master copy, updates far below the bf16 ulp of a weight"
+          " (e.g. Muon's ~lr/sqrt(d) per-element updates) are otherwise rounded away."
+      ),
+  )
   skip_step_on_spikes: bool = Field(
       False,
       description="If True, skip the training step when loss or gradient spike is detected.",
@@ -4444,6 +4475,15 @@ class Muon(BaseModel):
       False,
       description=(
           "Whether to use all-to-all communication during Newton-Schulz" " iterations in the maxtext_muon optimizer."
+      ),
+  )
+  muon_per_head_qkv: bool = Field(
+      False,
+      description=(
+          "Whether to orthogonalize head-expanded (3D+) attention QKV"
+          " projections independently per head (leaves `out` flattened;"
+          " changes QKV update direction and scaling, so enabling"
+          " `use_qk_norm` is recommended)."
       ),
   )
 
@@ -6396,17 +6436,35 @@ class MaxTextConfig(
     ):
       if getattr(self, flag_name):
         raise ValueError(f"expert_replicas_per_device > 0 does not support {flag_name}=True.")
-    if (
-        self.fp8_moe
-        or self.fp8_moe_fake_quant
-        or self.quantization not in (None, QuantizationType.NONE, QuantizationType.TE_NO_QUANT)
-        or self.te_gmm_quantization
-        not in (None, TEGroupedGemmQuantizationType.EMPTY, TEGroupedGemmQuantizationType.TE_NO_QUANT)
+    if self.fp8_moe or self.te_gmm_quantization not in (
+        None,
+        TEGroupedGemmQuantizationType.EMPTY,
+        TEGroupedGemmQuantizationType.TE_NO_QUANT,
     ):
       raise ValueError(
-          "expert_replicas_per_device > 0 does not yet support FP8 or quantized MoE GEMMs "
-          "(fp8_moe, fp8_moe_fake_quant, quantization, or te_gmm_quantization)."
+          f"expert_replicas_per_device > 0 does not support fp8_moe={self.fp8_moe} or "
+          f"te_gmm_quantization={self.te_gmm_quantization!r}."
       )
+    if self.quantization not in (None, QuantizationType.NONE, QuantizationType.TE_NO_QUANT):
+      # fp8_moe_fake_quant arrives at sparse_matmul as dense fake-dequantized weights; fp8_full
+      # replicates home-quantized codes and per-group scales for tokamax gmm_v2.
+      if not (self.quantization == QuantizationType.FP8_FULL and self.use_qwix_quantization):
+        raise ValueError(
+            "expert_replicas_per_device > 0 only supports quantization='fp8_full' with "
+            f"use_qwix_quantization=True, got quantization={self.quantization!r}, "
+            f"use_qwix_quantization={self.use_qwix_quantization}."
+        )
+      if not (self.use_tokamax_gmm and self.use_gmm_v2):
+        raise ValueError(
+            "expert_replicas_per_device > 0 with quantization='fp8_full' requires "
+            "use_tokamax_gmm=True and use_gmm_v2=True (per-group replica weight scales)."
+        )
+      if self.prefuse_moe_weights:
+        raise ValueError(
+            "expert_replicas_per_device > 0 with quantization='fp8_full' does not support prefuse_moe_weights."
+        )
+      if self.weight_sparsity_n and self.weight_sparsity_m:
+        raise ValueError("expert_replicas_per_device > 0 with quantization='fp8_full' does not support weight sparsity.")
     if not self.override_logical_axis_rules and not ep_enabled(self):
       raise ValueError("expert_replicas_per_device > 0 requires expert parallelism > 1.")
 
@@ -7295,6 +7353,8 @@ class MaxTextConfig(
       if self.moe_use_fused_gmm3d:
         # The fused gmm3d kernels take only a static weight scale.
         unsupported.append("moe_use_fused_gmm3d")
+      if self.expert_replicas_per_device > 0:
+        unsupported.append("expert_replicas_per_device > 0")
       if self.moe_weight_quantization_granularity == "per_expert_channel":
         # Flat shards split experts; the gmm v1 dlhs takes only [1, 1, N] rhs scales, and with ring of experts the
         # gmm can get group sizes for all E experts, which the per-expert dlhs scaling does not handle.
@@ -7459,6 +7519,18 @@ class MaxTextConfig(
     return bool(getattr(lora, "enable_lora", False) or getattr(cfg, "enable_lora", False))
 
   @staticmethod
+  def validate_ce_bf16_logits_residual(cfg: Any) -> None:
+    """Fails a config where `ce_bf16_logits_residual=True` would be inexact or silently do nothing."""
+    if not cfg.ce_bf16_logits_residual:
+      return
+    if not cfg.cast_logits_to_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires cast_logits_to_fp32=True.")
+    elif cfg.logits_dot_in_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires logits_dot_in_fp32=False.")
+    elif cfg.num_vocab_tiling != 1:
+      raise ValueError("ce_bf16_logits_residual=True requires num_vocab_tiling=1.")
+
+  @staticmethod
   def validate_query_proj_kernel_gather_once(cfg: Any) -> None:
     """Fails a config on which query_proj_kernel_gather_once would not remove an all-gather from the backward.
 
@@ -7533,6 +7605,15 @@ class MaxTextConfig(
           f" 'save_out_proj', or 'custom' with query_proj='remat'), got remat_policy={cfg.remat_policy!r}"
           f" (query_proj={cfg.query_proj!r}): when the projection is saved or not rematerialized the backward already"
           " gathers the kernel once, and the option would only keep the gathered kernel alive longer."
+      )
+
+  @staticmethod
+  def validate_scan_remat_prevent_cse(cfg: Any) -> None:
+    """Fails a config where `scan_remat_prevent_cse=True` would silently do nothing."""
+    if cfg.scan_remat_prevent_cse and not cfg.scan_layers:
+      raise ValueError(
+          "scan_remat_prevent_cse=True requires scan_layers=True: it only applies to the remat of the scanned decoder"
+          " layer stack (unscanned layers already follow should_prevent_cse_in_remat)."
       )
 
   @staticmethod
@@ -9907,8 +9988,10 @@ class MaxTextConfig(
       raise ValueError(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
+    self.validate_ce_bf16_logits_residual(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
+    self.validate_scan_remat_prevent_cse(self)
     return self
 
 
@@ -10438,6 +10521,8 @@ class RLConfig(
     dcn_map = get_parallelism_map("dcn")
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
 
+    MaxTextConfig.validate_ce_bf16_logits_residual(self)
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
+    MaxTextConfig.validate_scan_remat_prevent_cse(self)
     return self

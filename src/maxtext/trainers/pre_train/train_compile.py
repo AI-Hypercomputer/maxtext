@@ -48,7 +48,6 @@ from maxtext.utils import accelerator_to_spec_map
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
-from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 
@@ -106,7 +105,7 @@ def get_topology_mesh(config):
 def _collect_nnx_activation_shardings(create_model_fn, config, mesh):
   """Runs an abstract NNX forward pass to populate `_ACTIVATION_SHARDINGS_DUMP`.
 
-  `get_abstract_state_nnx` only traces `__init__`; activation shardings need
+  `get_abstract_state_nnx_with_graphdef` only traces `__init__`; activation shardings need
   a forward pass to be collected.
   """
   input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
@@ -146,17 +145,10 @@ def get_shaped_inputs(topology_mesh, config):
 
   init_state_fn = create_train_state_fn
 
-  # Shaped state
-  abstract_state, _, state_mesh_shardings = maxtext_utils.get_abstract_state(config, topology_mesh, init_state_fn, True)
-
-  # NNX doesn't use Linen logical annotations; derive PartitionSpecs from the physical shardings.
-  logical_annotations = maxtext_utils_nnx.get_partition_spec_nnx(state_mesh_shardings)
-  # For NNX, get_functional_train_with_signature expects the graphdef (static structure),
-  # not the raw model — mirroring how the training loop does nnx.split(train_state).
-  with axis_rules(config.logical_axis_rules):
-    abs_train_state = nnx.eval_shape(init_state_fn)
-    graphdef, _ = nnx.split(abs_train_state)
-  model = graphdef
+  # Shaped state + NNX graphdef (for get_functional_train_with_signature) in a single eval_shape trace.
+  abstract_state, logical_annotations, state_mesh_shardings, model = maxtext_utils.get_abstract_state_nnx_with_graphdef(
+      config, topology_mesh, init_state_fn, True
+  )
 
   # Shaped batch
   data_sharding = sharding.get_input_data_sharding(config, topology_mesh)
@@ -169,7 +161,7 @@ def get_shaped_inputs(topology_mesh, config):
   shaped_train_kwargs = {}
 
   # Collect NNX activation shardings via an abstract forward pass (must run
-  # after get_abstract_state, which only traces __init__).
+  # after get_abstract_state_nnx_with_graphdef, which only traces __init__).
   if config.debug_sharding:
     _collect_nnx_activation_shardings(_create_model_partial, config, topology_mesh)
 
@@ -204,6 +196,8 @@ def jit_and_compile(
         out_shardings=out_shardings,
         static_argnums=static_argnums,
         donate_argnums=donate_argnums,
+        # Match jit_train_step: retain overwritten state inputs so their buffers can be donated.
+        keep_unused=True,
     )
     maxtext_utils.maybe_dump_jaxpr(config, jitted, func_input_args)
     lowered = jitted.lower(*func_input_args, **func_input_kwargs)

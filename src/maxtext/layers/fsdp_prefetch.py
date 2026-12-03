@@ -29,6 +29,7 @@ See `_custom_vjp_prefetch_pipeline` for the design.
 import collections
 import functools
 import inspect
+import math
 
 from flax import nnx
 import jax
@@ -389,7 +390,19 @@ def _explicit_fsdp_reduce_scatter(
       x = _pad_unreduced(x, pad_width, tuple(ax) + tuple(extra))
       x = _pin_scatter_dim_major(x, dim)
     ax_name = ax if len(ax) > 1 else ax[0]
-    if sc_id is not None and x.ndim >= 2:
+    use_sc = sc_id is not None and x.ndim >= 2
+    reshape_2d_minor = None
+    if use_sc and x.ndim == 2 and (x.shape[dim] // math.prod(mesh.shape[a] for a in ax)) % 8 != 0:
+      # SparseCore `compute_on` reduce-scatter can corrupt 2D tensors whose per-core scattered
+      # sublane dimension is not a multiple of 8 (e.g. `[6144, 2048]` over 512 cores -> `[12, 2048]`).
+      # Reshape `[D0, M]` to 3D `[D0, 8, M // 8]` so the sublane dimension is 8-aligned while keeping
+      # SparseCore overlap; fall back to unpinned `psum_scatter` when `M` is not divisible by 8.
+      other_dim = 1 - dim
+      if x.shape[other_dim] > 0 and x.shape[other_dim] % 8 == 0:
+        reshape_2d_minor = x.shape[other_dim]
+      else:
+        use_sc = False
+    if use_sc:
       # `compute_on` outlines its body into an HLO `call` whose boundary defaults to row-major
       # layout, ignoring `_pin_scatter_dim_major` outside the call and turning a non-dim-0
       # scatter into a minor-dimension SparseCore reduce-scatter (which XLA can rewrite into an
@@ -400,6 +413,8 @@ def _explicit_fsdp_reduce_scatter(
       # dimension (< 128) keeps every 2D+ gradient on the dedicated SparseCore.
       if dim != 0:
         x = jnp.moveaxis(x, dim, 0)
+      if reshape_2d_minor is not None:
+        x = x.reshape((x.shape[0], 8, reshape_2d_minor // 8))
       orig_last = x.shape[-1]
       pad_last = 128 - orig_last if orig_last < 128 else 0
       if pad_last:
@@ -415,6 +430,8 @@ def _explicit_fsdp_reduce_scatter(
       x = _on_sparse_core(_rs, sc_id, x)(x)
       if pad_last:
         x = jax.lax.slice_in_dim(x, 0, orig_last, axis=-1)
+      if reshape_2d_minor is not None:
+        x = x.reshape((x.shape[0], reshape_2d_minor))
       if dim != 0:
         x = jnp.moveaxis(x, 0, dim)
     else:

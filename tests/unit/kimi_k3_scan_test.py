@@ -47,7 +47,11 @@ _NUM_LAYERS = 13
 # Prefix 0..3 (layer 0 dense), scanned cycles [KDA,KDA,KDA,MLA] at 4..7 and 8..11, suffix [12].
 _FULL_ATTN_LAYERS = [3, 7, 11, 12]
 _SEQ_LEN = 8
-_EMB_DIM = 64
+_EMB_DIM = 32
+_VOCAB_SIZE = 32
+# Module-level cache for scheduled_only reuse without setUpClass (which would force auto-xdist_group
+# serialization across the two PR parity cases that have disjoint cache keys).
+_UNSCANNED_CACHE = {}
 
 
 def _toy_config(**overrides):
@@ -60,22 +64,22 @@ def _toy_config(**overrides):
       "base_num_query_heads": 4,
       "base_num_kv_heads": 4,
       "head_dim": 16,
-      "vocab_size": 128,
-      "q_lora_rank": 32,
+      "vocab_size": _VOCAB_SIZE,
+      "q_lora_rank": 16,
       "kv_lora_rank": 16,
       "qk_nope_head_dim": 16,
       "qk_rope_head_dim": 8,
       "v_head_dim": 16,
-      "base_mlp_dim": 64,
+      "base_mlp_dim": 32,
       "base_moe_mlp_dim": 32,
       "moe_intermediate_size": 32,
       "shared_intermediate_size": 32,
       "shared_experts": 1,
       "num_shared_experts": 1,
-      "routed_expert_hidden_size": 32,
+      "routed_expert_hidden_size": 16,
       "num_experts": 4,
       "num_experts_per_tok": 2,
-      "moe_expert_input_dim": 32,
+      "moe_expert_input_dim": 16,
       "moe_router_input_dim": _EMB_DIM,
       "megablox": False,
       "max_target_length": _SEQ_LEN,
@@ -93,8 +97,13 @@ def _toy_config(**overrides):
   return pyconfig.initialize([sys.argv[0], get_test_config_path()], model_name="kimi-k3", **kwargs)
 
 
+def _single_device_mesh(cfg):
+  """Builds a 1-device mesh so scan-vs-unscanned parity avoids 4-device CPU SPMD overhead."""
+  return maxtext_utils.get_mesh_from_config(cfg, jax.devices()[:1])
+
+
 def _build_model(cfg):
-  mesh = maxtext_utils.get_mesh_from_config(cfg, jax.devices())
+  mesh = _single_device_mesh(cfg)
   # Jit construction so multi-layer weight init does not dispatch op by op on CPU.
   with jax.set_mesh(mesh):
     return nnx.jit(
@@ -104,14 +113,16 @@ def _build_model(cfg):
 
 def _abstract_model(cfg):
   """Shape-only model (no weights) for tests that only inspect the module structure."""
-  mesh = maxtext_utils.get_mesh_from_config(cfg, jax.devices())
+  mesh = _single_device_mesh(cfg)
   return nnx.eval_shape(
       lambda: model_creation_utils.from_config(cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
   )
 
 
 def _inputs(batch):
-  tokens = (jnp.arange(batch * _SEQ_LEN, dtype=jnp.int32).reshape(batch, _SEQ_LEN) * 5 % 97 + 1).astype(jnp.int32)
+  tokens = (jnp.arange(batch * _SEQ_LEN, dtype=jnp.int32).reshape(batch, _SEQ_LEN) * 5 % (_VOCAB_SIZE - 1) + 1).astype(
+      jnp.int32
+  )
   positions = jnp.broadcast_to(jnp.arange(_SEQ_LEN), tokens.shape)
   return tokens, positions
 
@@ -261,15 +272,10 @@ class KimiScanLayoutTest(unittest.TestCase):
 class KimiK3ScannedParityTest(parameterized.TestCase):
   """Scanned vs unscanned Kimi-K3 logits on the same weights."""
 
-  @classmethod
-  def setUpClass(cls):
-    super().setUpClass()
-    cls._unscanned = {}
-
   def _unscanned_model(self, block_size, remat_policy):
     """Cached unscanned toy model with a randomized (nonzero) MoE router bias."""
     key = (block_size, remat_policy)
-    if key not in self._unscanned:
+    if key not in _UNSCANNED_CACHE:
       cfg = _toy_config(scan_layers=False, attn_res_block_size=block_size, remat_policy=remat_policy)
       model = _build_model(cfg)
       # The router bias (`moe.MoEBiasVar`) initializes to zeros; randomize it so the parity
@@ -284,8 +290,8 @@ class KimiK3ScannedParityTest(parameterized.TestCase):
               jax.tree.structure(biases), [jax.random.normal(k, x.shape, x.dtype) for k, x in zip(keys, leaves)]
           ),
       )
-      self._unscanned[key] = model
-    return self._unscanned[key]
+      _UNSCANNED_CACHE[key] = model
+    return _UNSCANNED_CACHE[key]
 
   def _scanned_model(self, block_size, remat_policy):
     cfg = _toy_config(scan_layers=True, attn_res_block_size=block_size, remat_policy=remat_policy)
@@ -317,7 +323,7 @@ class KimiK3ScannedParityTest(parameterized.TestCase):
     scanned = self._scanned_model(block_size, remat_policy)
     self.assertTrue(hasattr(scanned.decoder, "scanned_blocks"))
     self.assertFalse(hasattr(scanned.decoder, "layers_4"))
-    tokens, positions = _inputs(batch=4)
+    tokens, positions = _inputs(batch=1)
     ref = _forward(unscanned, tokens, positions)
     out = _forward(scanned, tokens, positions)
     self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
@@ -345,7 +351,7 @@ class KimiK3ScannedParityTest(parameterized.TestCase):
     """The backward pass through the scanned cycles traces and yields one gradient per param, shape for shape."""
     # Shape-only (no weights, no compile), so it stays on every PR; test_grad_parity checks the values.
     scanned = _abstract_model(_toy_config(scan_layers=True, attn_res_block_size=5))
-    tokens, positions = _inputs(batch=4)
+    tokens, positions = _inputs(batch=1)
     grads = nnx.eval_shape(nnx.grad(_loss), scanned, tokens, positions)
     params = {p: v.get_value() for p, v in nnx.to_flat_state(nnx.state(scanned, nnx.Param))}
     got = {p: v.get_value() for p, v in nnx.to_flat_state(grads)}
@@ -361,7 +367,7 @@ class KimiK3ScannedParityTest(parameterized.TestCase):
     block_size = 5
     unscanned = self._unscanned_model(block_size, "full")
     scanned = self._scanned_model(block_size, "full")
-    tokens, positions = _inputs(batch=4)
+    tokens, positions = _inputs(batch=1)
     g_ref = nnx.jit(nnx.grad(_loss))(unscanned, tokens, positions)
     g_scan = nnx.jit(nnx.grad(_loss))(scanned, tokens, positions)
     # Map the scanned grads back onto the unscanned layout and compare leaf by leaf.

@@ -145,12 +145,11 @@ jobs:
           BASELINE_DOWNLOADED: ${{ steps.download-baseline.outputs.downloaded }}
           NEWLY_ADDED_ONLY: ${{ inputs.newly_added_only }}
           # Runner pool for each flavor. A job can target only one pool, so CPU flavors are spread over pools
-          # statically. Setting the repository variable MAXTEXT_CPU_RUNNER_SPLIT to 'true' moves the lighter
-          # CPU flavors off the busy linux-x86-n4-32 pool: cpu-integration to linux-x86-n2-32 (same 128 GB,
-          # older CPUs) and the post-training flavors to linux-x86-n4-16 (64 GB, so fewer xdist workers).
+          # statically. Setting the repository variable MAXTEXT_CPU_RUNNER_SPLIT to 'true' moves the
+          # post-training CPU flavors off the busy linux-x86-n4-32 pool to linux-x86-n4-16 (64 GB, so fewer
+          # xdist workers). cpu-integration stays on linux-x86-n4-32; the linux-x86-n2-32 runners are retired.
           CLOUD_RUNNER: >-
             ${{ vars.MAXTEXT_CPU_RUNNER_SPLIT == 'true' && fromJSON('{
-              "cpu-integration": "linux-x86-n2-32",
               "cpu-post-training-unit": "linux-x86-n4-16",
               "cpu-post-training-integration": "linux-x86-n4-16"
             }')[inputs.flavor] || fromJSON('{

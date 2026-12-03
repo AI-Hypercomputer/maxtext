@@ -311,6 +311,132 @@ class FsdpPrefetchSparseCoreTest(unittest.TestCase):
         self.assertRegex(hlo, r"core_ids.{0,8}\[1\]")
         self.assertIn("dimension = 0", hlo)
 
+  def test_pinned_2d_unaligned_sublane_reduce_scatter_reshapes_to_3d_or_falls_back(self):
+    mesh = _abstract_mesh((64, 8), ("fsdp", "context"))
+    unreduced = frozenset({"fsdp", "context"})
+
+    def lower_rs(shape, spec, active_mesh=mesh, gathered_spec=PartitionSpec(None, None)):
+      g = jax.ShapeDtypeStruct(
+          shape, jnp.bfloat16, sharding=NamedSharding(active_mesh, PartitionSpec(*gathered_spec, unreduced=unreduced))
+      )
+
+      def fn(x):
+        return fsdp_prefetch._explicit_fsdp_reduce_scatter(  # pylint: disable=protected-access
+            x, active_mesh, spec, gathered_spec, sparse_core_id=1
+        )
+
+      out = jax.eval_shape(fn, g)
+      self.assertEqual(out.shape, shape)
+      self.assertEqual(tuple(out.sharding.spec), tuple(spec))
+      return jax.jit(fn).trace(g).lower(lowering_platforms=("tpu",)).as_text()
+
+    with jax.sharding.use_abstract_mesh(mesh):
+      # Per-core scattered dim 6144 / 512 = 12 (12 % 8 != 0): reshapes [6144, M] -> [6144, 8, M // 8] on SC1.
+      hlo_dim0 = lower_rs((6144, 2048), PartitionSpec(("fsdp", "context"), None))
+      hlo_dim1 = lower_rs((2048, 6144), PartitionSpec(None, ("fsdp", "context")))
+      # Narrow minor dim after reshape (576 / 8 = 72 < 128) pads minor dim up to 128 on SC1.
+      hlo_narrow = lower_rs((6144, 576), PartitionSpec(("fsdp", "context"), None))
+      # Minor dim zero or not divisible by 8 falls back to unpinned psum_scatter (no sparseoffload).
+      hlo_fallback_dim0 = lower_rs((6144, 580), PartitionSpec(("fsdp", "context"), None))
+      hlo_fallback_dim1 = lower_rs((580, 6144), PartitionSpec(None, ("fsdp", "context")))
+      hlo_fallback_zero = lower_rs((6144, 0), PartitionSpec(("fsdp", "context"), None))
+      # Negative control: 8-aligned scattered dim (8192 / 512 = 16) stays 2D on SC1.
+      hlo_aligned = lower_rs((8192, 2048), PartitionSpec(("fsdp", "context"), None))
+
+    # Pre-sharded non-FSDP axis: global 12288 / 512 = 24 (8-aligned), but shard-local 6144 / 512 = 12 (unaligned).
+    ep_mesh = _abstract_mesh((2, 64, 8), ("expert", "fsdp", "context"))
+    with jax.sharding.use_abstract_mesh(ep_mesh):
+      hlo_presharded = lower_rs(
+          (12288, 2048),
+          PartitionSpec(("expert", "fsdp", "context"), None),
+          active_mesh=ep_mesh,
+          gathered_spec=PartitionSpec("expert", None),
+      )
+
+    for hlo, expected_in_type, expected_out_type in [
+        (hlo_dim0, "tensor<6144x8x256xbf16>", "tensor<12x8x256xbf16>"),
+        (hlo_dim1, "tensor<6144x8x256xbf16>", "tensor<12x8x256xbf16>"),
+        (hlo_narrow, "tensor<6144x8x128xbf16>", "tensor<12x8x128xbf16>"),
+        (hlo_presharded, "tensor<6144x8x256xbf16>", "tensor<12x8x256xbf16>"),
+    ]:
+      self.assertIn('_xla_compute_type = "sparseoffload"', hlo)
+      self.assertRegex(hlo, r"core_ids.{0,8}\[1\]")
+      self.assertIn("dimension = 0", hlo)
+      self.assertIn(expected_in_type, hlo)
+      self.assertIn(expected_out_type, hlo)
+
+    self.assertNotIn("sparseoffload", hlo_fallback_dim0)
+    self.assertIn("dimension = 0", hlo_fallback_dim0)
+    self.assertNotIn("sparseoffload", hlo_fallback_dim1)
+    self.assertIn("dimension = 1", hlo_fallback_dim1)
+    self.assertNotIn("sparseoffload", hlo_fallback_zero)
+
+    self.assertIn('_xla_compute_type = "sparseoffload"', hlo_aligned)
+    self.assertRegex(hlo_aligned, r"core_ids.{0,8}\[1\]")
+    self.assertIn("tensor<8192x2048xbf16>", hlo_aligned)
+    self.assertIn("tensor<16x2048xbf16>", hlo_aligned)
+    self.assertNotIn("tensor<8192x8x256xbf16>", hlo_aligned)
+
+  def test_pinned_2d_unaligned_sublane_reduce_scatter_numerical_parity(self):
+    devices = jax.devices()[:4]
+    if len(devices) < 4:
+      self.skipTest("Requires 4 devices")
+    mesh = Mesh(np.array(devices), ("fsdp",), axis_types=(AxisType.Explicit,))
+    rng = np.random.default_rng(0)
+
+    def run_rs(partials, spec, core_id):
+      sharded = jax.device_put(partials, NamedSharding(mesh, PartitionSpec("fsdp", None, None)))
+
+      @jax.jit
+      def fn(x):
+        x_unreduced = jax.shard_map(
+            lambda t: jax.lax.pcast(t[0], "fsdp", to="unreduced"),
+            mesh=mesh,
+            in_specs=PartitionSpec("fsdp", None, None),
+            out_specs=PartitionSpec(None, None, unreduced=frozenset({"fsdp"})),
+        )(x)
+        return fsdp_prefetch._explicit_fsdp_reduce_scatter(  # pylint: disable=protected-access
+            x_unreduced, mesh, spec, PartitionSpec(None, None), sparse_core_id=core_id
+        )
+
+      with jax.set_mesh(mesh):
+        return np.asarray(fn(sharded))
+
+    # 48 / 4 = 12 (12 % 8 != 0): exercise dim=0, dim=1, and narrow M // 8 < 128 padding paths.
+    seen_shapes = []
+
+    def _passthrough(fn, core_id, x=None):
+      del core_id
+      seen_shapes.append(x.shape)
+      return fn
+
+    with mock.patch.object(fsdp_prefetch, "_on_sparse_core", side_effect=_passthrough):
+      for shape, spec in [
+          ((48, 1024), PartitionSpec("fsdp", None)),
+          ((1024, 48), PartitionSpec(None, "fsdp")),
+          ((48, 576), PartitionSpec("fsdp", None)),
+      ]:
+        partials = rng.standard_normal((4, *shape)).astype(np.float32)
+        ref_sum = partials.sum(axis=0)
+        expected = run_rs(partials, spec, core_id=None)
+        actual = run_rs(partials, spec, core_id=1)
+        np.testing.assert_allclose(expected, ref_sum, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+    self.assertEqual(seen_shapes, [(48, 8, 128)] * 3)
+
+    # M % 8 != 0 fallback must bypass `_on_sparse_core` and execute cleanly without stubbing it out.
+    with mock.patch.object(fsdp_prefetch, "_on_sparse_core", side_effect=AssertionError("should not pin to SC")):
+      for shape, spec in [
+          ((48, 36), PartitionSpec("fsdp", None)),
+          ((36, 48), PartitionSpec(None, "fsdp")),
+      ]:
+        partials = rng.standard_normal((4, *shape)).astype(np.float32)
+        ref_sum = partials.sum(axis=0)
+        expected = run_rs(partials, spec, core_id=None)
+        actual = run_rs(partials, spec, core_id=1)
+        np.testing.assert_allclose(expected, ref_sum, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
   def test_cross_slice_fsdp_axes_skip_sparse_core_pinning_and_two_stage_dcn_lowers_cleanly(self):
     # 1. `_dcn_mesh_axes` detects cross-slice axes from device `slice_index` and config parallelism.
     devs = np.array(

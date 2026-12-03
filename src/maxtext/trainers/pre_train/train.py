@@ -286,7 +286,12 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
           data["targets_segmentation"] != 0,
       )
     one_hot_targets = _one_hot_targets(data["targets"], config, model.mesh)
-    xent, z_loss = max_utils.cross_entropy_with_logits(logits, one_hot_targets, z_loss=config.z_loss_multiplier)
+    xent, z_loss = max_utils.cross_entropy_with_logits(
+        logits,
+        one_hot_targets,
+        z_loss=config.z_loss_multiplier,
+        residual_dtype=jnp.dtype(config.dtype) if config.ce_bf16_logits_residual else None,
+    )
 
     xent = sharding.maybe_shard_with_logical(
         xent,
@@ -736,14 +741,15 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     opt_state = nnx.state(state.optimizer)
     new_opt_state = jax.device_put(opt_state, device_opt_shardings)
     nnx.update(state.optimizer, new_opt_state)
+  sr_seed = config.init_weights_seed if config.param_update_stochastic_rounding else None
   if config.skip_step_on_spikes:
     # The skip-step optimizer is a GradientTransformationExtraArgs that reads
     # loss/grad_norm to decide whether to zero the update on a spike. nnx
     # Optimizer.update forwards these kwargs to tx.update.
     grad_norm = max_utils.l2norm_pytree(grads)
-    state.apply_gradients(grads, loss=loss, grad_norm=grad_norm)
+    state.apply_gradients(grads, loss=loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
   else:
-    state.apply_gradients(grads)
+    state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
   new_state = state
 
   # Apply updates for Auxiliary-Loss-Free load balancing for DeepSeek family
@@ -776,7 +782,9 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
             name_prefix = "-".join(map(str, prefix))
             if getattr(config, "log_moe_bias_norms", False):
               bias_metrics[f"learning/moe_bias_before_norm_{name_prefix}"] = jnp.linalg.norm(node.bias.value)
-            node.bias.value = node.bias.value + jnp.array(update_val)
+            # Match the generic bias update path: dtype promotion would change the
+            # train state's input types and trigger recompilation on the next step.
+            node.bias.value = node.bias.value + update_val.astype(node.bias.value.dtype)
             diag_bias_values.append(node.bias.value)
             diag_bias_updates.append(update_val)
             if getattr(config, "log_moe_bias_norms", False):
