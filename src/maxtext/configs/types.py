@@ -3850,8 +3850,9 @@ class GrainDataset(BaseModel):
   grain_use_elastic_iterator: bool = Field(
       False,
       description=(
-          "Whether to use grain's `ElasticIterator` for data loading. When True, the iterator"
-          "checkpoint can be restored after a change in the number of data-loading shards."
+          "Whether to use grain's `ElasticIterator` for training data loading. When True, the iterator "
+          "checkpoint can be restored after a change in the number of data-loading shards. "
+          "Applies to training only; eval always uses a standard (non-elastic) iterator."
       ),
   )
   grain_worker_count: int = Field(1, description="Number of workers for Grain data loading.")
