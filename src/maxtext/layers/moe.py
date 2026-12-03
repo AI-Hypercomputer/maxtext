@@ -1061,7 +1061,7 @@ DEEPSEEK_V3_ROUTING_MODEL_PREFIXES = ctypes.DEEPSEEK_V3_ROUTING_MODEL_PREFIXES
 # selection, so it has no gradient; keeping it out of `nnx.Param` also keeps it out of the optimizer, so AdamW
 # weight decay cannot pull it toward zero and no Adam moments are allocated for it. The variable path
 # (`.../gate/bias`) is unchanged, and checkpoints that store it under `params` are aliased on restore.
-MOE_BIAS_VAR_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4", "kimi-k3")
+MOE_BIAS_VAR_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4", "kimi-k3", "inkling2")
 
 
 class MoEBiasVar(nnx.Variable):
@@ -1965,6 +1965,7 @@ class RoutedMoE(nnx.Module):
       is_hash_routing: bool = False,
       force_dropless: bool = False,
       weight_quant: Optional[quantizations.WeightQuantConfig] = None,
+      gate_weight_dtype: Optional[ctypes.DType] = None,
   ):
     """Initializes the RoutedMoE module.
 
@@ -1982,6 +1983,7 @@ class RoutedMoE(nnx.Module):
       quant: The quantization configuration. If None, no quantization is applied.
       is_hash_routing: Whether this layer uses deterministic hash routing instead of top-K routing.
       weight_quant: Optional WeightQuantConfig decoupling weight quantization settings.
+      gate_weight_dtype: Optional storage dtype override for the router gate kernel.
     """
     if weight_quant is not None:
       weight_dtype = weight_quant.weight_dtype
@@ -2136,7 +2138,9 @@ class RoutedMoE(nnx.Module):
     else:
       self.quant_einsums = None
 
-    gate_weight_dtype = ctypes.get_weight_dtype(self.config, "gate")
+    gate_weight_dtype = (
+        gate_weight_dtype if gate_weight_dtype is not None else ctypes.get_weight_dtype(self.config, "gate")
+    )
     self.use_gate_bias = self.config.routed_bias and not self.is_hash_routing
     # The router may read a different (wider) input than the experts, e.g. Kimi-K3's latent MoE routes on the
     # full hidden state but runs the experts on a down-projected latent; that input arrives as `gate_inputs`.
@@ -2637,7 +2641,9 @@ class RoutedMoE(nnx.Module):
       if self.config.decoder_block == ctypes.DecoderBlockType.GEMMA4:
         router_probs = jax.nn.softmax(gate_logits.astype(jnp.float32), axis=-1)
         top_k_weights = _gather_weights(router_probs).astype(self.dtype)
-      elif fallback_capacity > 0 and pre_bias_logits is not None and (self.is_hash_routing or is_deepseek_v3_routing):
+      elif pre_bias_logits is not None and is_deepseek_v3_routing:
+        top_k_weights = _gather_weights(pre_bias_logits)
+      elif fallback_capacity > 0 and pre_bias_logits is not None and self.is_hash_routing:
         forced_weights = _gather_weights(gate_logits)
         fallback_weights = _gather_weights(pre_bias_logits)
         top_k_weights = jnp.where(token_is_forced, forced_weights, fallback_weights)
@@ -2705,6 +2711,7 @@ class RoutedMoE(nnx.Module):
         ctypes.DecoderBlockType.MING,
         ctypes.DecoderBlockType.HY4,
         ctypes.DecoderBlockType.GLM5,
+        ctypes.DecoderBlockType.INKLING2,
     ) or (
         self.config.decoder_block == ctypes.DecoderBlockType.KIMI_LINEAR
         and self.config.model_name.startswith(DEEPSEEK_V3_ROUTING_MODEL_PREFIXES)

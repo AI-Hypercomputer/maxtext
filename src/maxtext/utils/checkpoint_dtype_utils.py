@@ -44,6 +44,19 @@ FULL_PRECISION_SUFFIXES_BY_MODEL: dict[str, tuple[str, ...]] = {
         "-self_attention-v_conv1d-kernel",
         "-self_attention-o_norm-scale",
     ),
+    "inkling2-mini": (
+        "-moe_block-gate-kernel",
+        "-post_attention_convolution-kernel",
+        "-post_mlp_convolution-kernel",
+        "-k_sconv-kernel",
+        "-v_sconv-kernel",
+        "-attention_input-query",
+        "-mlp_input-query",
+        "-final_input-query",
+        "-message_input-query",
+        "-forget_gate_proj-kernel",
+        "-message_gate_proj-kernel",
+    ),
 }
 
 

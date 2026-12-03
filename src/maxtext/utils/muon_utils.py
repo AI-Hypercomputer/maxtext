@@ -60,6 +60,12 @@ EXCLUDED_SUBSTRINGS = (
     "dt_bias",
     "conv1d",
     "shared_expert_gate",
+    "post_attention_convolution",
+    "post_mlp_convolution",
+    "attention_input",
+    "mlp_input",
+    "final_input",
+    "message_input",
 )
 
 EXCLUDED_EXACT_SEGMENTS = {
@@ -94,10 +100,10 @@ ATTENTION_QKV_NAMES = (
 
 ATTENTION_OUT_NAMES = ("out",)
 
-# Output-gate projections. Head-expanded (3D unscanned / 4D scanned) in MLA, e.g. Kimi-K3
-# `[emb_dim, num_heads, v_head_dim]`; flat 2D in linear-attention blocks (KDA), which keep the
-# standard mapping.
-ATTENTION_GATE_NAMES = ("g_proj",)
+# Output-gate and auxiliary head-expanded projections. Head-expanded (3D unscanned / 4D scanned) in
+# MLA and Inkling 2 (e.g. Kimi-K3 `g_proj`, Inkling 2 `gate_attn`/`rel_proj`/`weight_proj`); flat
+# 2D in linear-attention blocks (KDA), which keep the standard mapping.
+ATTENTION_GATE_NAMES = ("g_proj", "gate_attn", "rel_proj", "weight_proj")
 
 # Path entries of scanned decoder stacks (the scanned layer axis sits at `param_scan_axis`).
 SCANNED_LAYER_NAMES = ("layers", "scanned_blocks", "dense_layers", "moe_layers")
@@ -218,6 +224,11 @@ def transform_logic(
 
   # Exclude non-matrix parameters, embeddings, biases, and normalization
   if _is_excluded_path(path):
+    return None
+
+  # Exclude Inkling 2 depthwise short-conv kernels/static weights (k_sconv/v_sconv) while keeping
+  # dynamic conv `weight_proj` 3D linear projections eligible for head-aware Muon below.
+  if _is_path_contain_any(("k_sconv", "v_sconv"), path) and "weight_proj" not in path:
     return None
 
   # MoE routed expert weights: [num_experts, (num_layers), in_features, out_features]

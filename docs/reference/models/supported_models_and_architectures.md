@@ -76,6 +76,11 @@ MaxText is an open-source, high-performance LLM framework written in Python/JAX.
 - **Variants**: GLM-5.1 (`glm5.1-744b`, 744B), GLM-5.2 (`glm5.2-744b`, 744B)
 - **Notes**: 78 layers (3 dense + 75 MoE with 256 routed + 1 shared expert, top-8 sigmoid routing with loss-free `MoEBiasVar`); Multi-Head Latent Attention (MLA) with Dynamic Sparse Attention (DSA) Lightning Indexer; Cross-Layer IndexShare (`use_index_share`, `index_share_pattern`, `prune_shared_indexers` in GLM-5.2); interleaved RoPE up to 202K (GLM-5.1) and 1M (GLM-5.2) context.
 
+### Inkling 2
+
+- **Variants**: Inkling 2 Mini (26B total / 5.4B effective active, text; 24 physical layers / 48 logical layer visits)
+- **Notes**: Looped MoE transformer (3-pass middle core with cross-pass rank-64 message gates); Block Attention Residuals; hybrid sliding-window (1024) & full attention (5:1); NoPE with hidden-state-conditioned relative position bias, L2-clipped Q/K/R, unweighted V-norm, per-token attention sinks, sigmoid output gate; static & dynamic depthwise causal short convolutions; 128 routed experts (top-8) with Softcapped SwiGLU (SiTU) and auxiliary-loss-free sigmoid routing.
+
 ## Parallelism building blocks
 
 MaxText supports a wide range of parallelism strategies for scaling training and inference across TPUs and GPUs:
@@ -115,6 +120,7 @@ The following summarizes observed runtime efficiency and scaling behaviors of Ma
   - **GPT-OSS**: [Guide](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/gpt_oss/run_gpt_oss.md) | [GPT-OSS Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/gpt_oss.py)
   - **Kimi**: [Guide](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/kimi/Run_Kimi.md) | [K2 reuses DeepSeek Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/deepseek.py)
   - **GLM**: [Model Card](glm5.md) | [GLM5 Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/glm5.py) | [E2E Conversion Script](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/glm5/glm5.2-744b/1_test_glm5.sh) | [E2E TPU Script](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/glm5/glm5.2-744b/2_test_glm5.sh)
+  - **Inkling 2**: [Inkling 2 Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/inkling2.py)
 
 - **Technical Explanations:**
 
