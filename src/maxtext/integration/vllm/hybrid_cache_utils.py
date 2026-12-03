@@ -57,6 +57,31 @@ def call_with_supported_kwargs(func: Any, **kwargs) -> Any:
   return func(**supported)
 
 
+
+def mamba_prefix_caching_enabled(cache_config: Any) -> bool:
+  """Whether Mamba/GDN prefix caching (vLLM's former ``"align"`` mode) is on.
+
+  Up to vllm-project/vllm#63830 vLLM recorded this as
+  ``CacheConfig.mamba_cache_mode == "align"``; #63830 removed the field and
+  vLLM now keys it on ``cache_config.enable_prefix_caching`` for hybrid models.
+  Callers only use this for hybrid (attention + GDN) models.
+  """
+  if cache_config is None:
+    return False
+  fields = getattr(type(cache_config), "__dataclass_fields__", {})
+  if "mamba_cache_mode" in fields or isinstance(getattr(cache_config, "mamba_cache_mode", None), str):
+    return getattr(cache_config, "mamba_cache_mode", "none") == "align"
+  return getattr(cache_config, "enable_prefix_caching", False) is True
+
+
+def dataclass_supported_kwargs(cls: Any, **kwargs) -> dict[str, Any]:
+  """Drops kwargs that dataclass ``cls`` does not declare (fields vary across vLLM versions)."""
+  fields = getattr(cls, "__dataclass_fields__", None)
+  if fields is None:
+    return kwargs
+  return {k: v for k, v in kwargs.items() if k in fields}
+
+
 def normalize_vllm_input_positions(input_positions: Any):
   """Converts vLLM's position layout to MaxText decode/prefill layout.
 
@@ -386,7 +411,7 @@ def maybe_install_tpu_hybrid_coordinator(
   ``check_and_update_config`` ran only in the parent process and neither
   ``UniProcExecutor`` nor vLLM's default ``Scheduler`` re-installs
   ``TPUHybridKVCacheCoordinator`` in ``EngineCore``. Calling this during
-  ``get_kv_cache_spec`` (after ``_mamba_num_blocks`` is populated and before
+  ``get_kv_cache_spec`` / ``get_kv_cache_layer_configs`` (after ``_mamba_num_blocks`` is populated and before
   ``EngineCore`` constructs ``Scheduler``) activates the dual attention/Mamba
   block pools in ``EngineCore`` instead of falling back to upstream vLLM's
   single-pool ``HybridKVCacheCoordinator``.
