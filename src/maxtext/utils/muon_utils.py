@@ -27,7 +27,7 @@ numbers for a specific model. Example:
 import collections.abc
 import os
 import sys
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from flax import nnx
 import jax
@@ -153,6 +153,7 @@ def transform_logic(
     shape: Optional[Tuple[int, ...]] = None,
     include_routers: bool = True,
     scan_layers: Optional[bool] = None,
+    per_head_qkv: bool = False,
 ) -> Optional[mdn]:
   """Determines Muon dimension numbers based on parameter path and shape.
 
@@ -173,19 +174,23 @@ def transform_logic(
     - Attention QKV: [in_features, (num_layers), num_heads, head_dim]
     - Attention Out: [num_heads, (num_layers), head_dim, out_features]
     - MoE routed experts: [num_experts, (num_layers), in_features, out_features]
-    - Grouped linear (o_a_proj): [o_groups, (num_layers), in_features_per_group, out_features_per_group]
+    - Grouped linear (o_a_proj): [o_groups, (num_layers), in_features_per_group,
+      out_features_per_group]
 
   Strategy:
     1. Exclusions: Non-matrix, 1D, scalar, embedding, or state-space parameters
        are excluded (returns None) and optimized via AdamW.
     2. MoE Routed Experts: [num_experts, ..., in_features, out_features]
        map to reduction axis (-2,) and output axis (-1,).
-       Note: gate.kernel is [in_features, (num_layers), num_experts] and uses standard (0,) and (-1,).
-    3. Grouped Linear: [n_groups, ..., in_features_per_group, out_features_per_group]
-       maps to reduction axis (-2,) and output axis (-1,).
-    4. Head-expanded Attention: QKV and Output projections with 3D/4D shapes
+       Note: gate.kernel is [in_features, (num_layers), num_experts] and uses
+       standard (0,) and (-1,).
+    3. Grouped Linear: [n_groups, ..., in_features_per_group,
+       out_features_per_group] maps to reduction axis (-2,) and output axis
+       (-1,).
+    4. Head-expanded Attention: QKV and Output projections with 3D+ shapes
        map to head-aware reduction and output axes:
-       - QKV and MLA output gate (g_proj): reduction (0,), output (-2, -1)
+       - QKV: reduction (0,), output (-1,) if per_head_qkv else (-2, -1)
+       - MLA output gate (g_proj): reduction (0,), output (-2, -1)
        - Out (unflattened): reduction (0, -2), output (-1,)
     5. Standard Weights: Default 2D matrix mapping (0,) and (-1,) for MLPs,
        GDN, shared experts, MHC alpha projections, and dense projections.
@@ -197,6 +202,11 @@ def transform_logic(
       False, router weights return None and are optimized with AdamW.
     scan_layers: Whether `shape` includes a layer-scan axis, if known (see
       `layers_all_stacked`); None keeps the shape-only heuristics.
+    per_head_qkv: Whether to orthogonalize head-expanded (3D+) attention QKV
+      projections independently per attention head (leaving `out` flattened
+      across heads). Fused-last-axis projections (e.g. MLA `wkv_b`/`wq_b` or
+      gated Qwen3-hybrid `query`) are orthogonalized per head over their fused
+      last axis.
 
   Returns:
     An instance of `optax.contrib.MuonDimensionNumbers` if a valid mapping is
@@ -223,14 +233,15 @@ def transform_logic(
   if "o_a_proj" in path:
     return mdn((-2,), (-1,))
 
-  # Head-expanded attention projections (3D unscanned or 4D scanned). With `scan_layers` known (see
-  # `layers_all_stacked`), the layer axis is not counted, so a single-head projection (e.g. DeepSeek-V4.1 `wkv`,
+  # Head-expanded attention projections (3D unscanned, 4D scanned, or 5D nested-scanned). With `scan_layers` known
+  # (see `layers_all_stacked`), the layer axis is not counted, so a single-head projection (e.g. DeepSeek-V4.1 `wkv`,
   # [in, (num_layers), out]) stays a 2D matrix instead of folding the layer axis into its output.
   per_layer_ndim = None if shape is None else len(shape) - (1 if scan_layers else 0)
   if _is_path_contain_any(ATTENTION_BLOCK_NAMES, path) and (per_layer_ndim is None or per_layer_ndim > 2):
     if _is_path_contain_any(ATTENTION_QKV_NAMES, path):
-      # [in_features, (num_layers), num_heads, head_dim] -> reduce (0,), output (-2, -1)
-      return mdn((0,), (-2, -1))
+      # [in_features, (num_layers), num_heads, head_dim] -> reduce (0,),
+      # output (-1,) if per_head_qkv else (-2, -1)
+      return mdn((0,), (-1,)) if per_head_qkv else mdn((0,), (-2, -1))
     if (
         shape is not None
         and _is_path_contain_any(ATTENTION_GATE_NAMES, path)
@@ -302,6 +313,19 @@ def to_stacked_layout(dim_num: Optional[mdn], ndim: int, scan_axes: Tuple[int, .
   return mdn(remap(dim_num.reduction_axis), remap(dim_num.output_axis))
 
 
+def get_transform_kwargs(config=None) -> dict[str, Any]:
+  """Extracts `transform_logic` keyword arguments from a MaxText config."""
+  if config is None:
+    return {"include_routers": True, "scan_layers": None, "per_head_qkv": False}
+  include_routers = getattr(config, "muon_include_routers", True)
+  per_head_qkv = getattr(config, "muon_per_head_qkv", False)
+  return {
+      "include_routers": (include_routers if isinstance(include_routers, bool) else True),
+      "scan_layers": layers_all_stacked(config),
+      "per_head_qkv": isinstance(per_head_qkv, bool) and per_head_qkv,
+  }
+
+
 def get_transform_tree(tree, path=(), include_routers: bool = True):
   """Recursively extracts `MuonDimensionNumbers` for Linen abstract parameters."""
   if isinstance(tree, (dict, collections.abc.Mapping)) or hasattr(tree, "items"):
@@ -314,15 +338,14 @@ def get_transform_tree(tree, path=(), include_routers: bool = True):
 
 def get_muon_weight_dimension_numbers(model, config=None, verbose=False):
   """Extracts a matching pytree of `MuonDimensionNumbers` from a model."""
-  include_routers = getattr(config, "muon_include_routers", True) if config is not None else True
-  scan_layers = layers_all_stacked(config)
+  transform_kwargs = get_transform_kwargs(config)
   _, abstract_param, _ = nnx.split(model, nnx.Param, ...)
 
   def apply_transform_nnx(path: Tuple[jax.tree_util.KeyEntry, ...], variable):
     # Convert jax.tree_util.KeyEntry path to Tuple[str, ...]
     path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
     val_shape = getattr(variable.get_value(), "shape", None)
-    dim_num = transform_logic(path_strings, shape=val_shape, include_routers=include_routers, scan_layers=scan_layers)
+    dim_num = transform_logic(path_strings, shape=val_shape, **transform_kwargs)
     return to_stacked_layout(dim_num, len(val_shape or ()), get_scan_axes(variable))
 
   # Map over whole variables so each one's scan metadata is at hand; the result is an nnx.State
@@ -373,11 +396,19 @@ def _print_structure_debug(abstract_param, muon_weight_dimension_numbers):
   print("\nIs this reasonable?")
 
 
-def get_model_mdn(model_name, scan_layers=True, verbose=False, include_routers=True, param_scan_axis=None):
+def get_model_mdn(
+    model_name,
+    scan_layers=True,
+    verbose=False,
+    include_routers=True,
+    param_scan_axis=None,
+    per_head_qkv=False,
+):
   """Initializes a model and retrieves its Muon dimension numbers.
 
   This function sets up the configuration for a given model, initializes the
-  transformer model, and then extracts the Muon dimension numbers for the model's
+  transformer model, and then extracts the Muon dimension numbers for the
+  model's
   weights. It can optionally print verbose debug information.
 
   Args:
@@ -386,7 +417,10 @@ def get_model_mdn(model_name, scan_layers=True, verbose=False, include_routers=T
     verbose: If True, prints detailed debugging information about the model
       structure and Muon dimension numbers.
     include_routers: Whether to apply Muon updates to MoE router matrices.
-    param_scan_axis: The layer axis of scanned parameters; the config default if None.
+    param_scan_axis: The layer axis of scanned parameters; the config default if
+      None.
+    per_head_qkv: Whether to orthogonalize head-expanded (3D+) attention QKV
+      projections independently per attention head.
 
   Returns:
     A tree structure containing the Muon dimension numbers for the model's
@@ -400,6 +434,7 @@ def get_model_mdn(model_name, scan_layers=True, verbose=False, include_routers=T
       f"scan_layers={scan_layers}",
       "attention=dot_product",
       f"muon_include_routers={include_routers}",
+      f"muon_per_head_qkv={per_head_qkv}",
       "skip_jax_distributed_system=True",
   ]
   if param_scan_axis is not None:
@@ -415,10 +450,20 @@ def get_model_mdn(model_name, scan_layers=True, verbose=False, include_routers=T
 
 
 if __name__ == "__main__":
-  if len(sys.argv) not in (3, 4):
-    print("Usage: python3 -m maxtext.utils.muon_utils <model_name> <scan_layers:True/False> [include_routers:True/False]")
+  if len(sys.argv) not in (3, 4, 5):
+    print(
+        "Usage: python3 -m maxtext.utils.muon_utils <model_name> <scan_layers:True/False>"
+        " [include_routers:True/False] [per_head_qkv:True/False]"
+    )
     sys.exit(1)
   model_name_arg = sys.argv[1]
   scan_layers_arg = sys.argv[2].lower() == "true"
-  include_routers_arg = sys.argv[3].lower() == "true" if len(sys.argv) == 4 else True
-  get_model_mdn(model_name_arg, scan_layers_arg, verbose=True, include_routers=include_routers_arg)
+  include_routers_arg = sys.argv[3].lower() == "true" if len(sys.argv) >= 4 else True
+  per_head_qkv_arg = sys.argv[4].lower() == "true" if len(sys.argv) == 5 else False
+  get_model_mdn(
+      model_name_arg,
+      scan_layers_arg,
+      verbose=True,
+      include_routers=include_routers_arg,
+      per_head_qkv=per_head_qkv_arg,
+  )

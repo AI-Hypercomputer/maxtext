@@ -272,6 +272,35 @@ class TestTransformLogic(unittest.TestCase):
         mdn((0,), (-2, -1)),
     )
 
+  def test_self_attention_per_head_qkv_projections(self):
+    for proj_name in muon_utils.ATTENTION_QKV_NAMES:
+      path = ("decoder", "self_attention", proj_name)
+      self.assertEqual(
+          muon_utils.transform_logic(path, shape=(512, 8, 64), per_head_qkv=False),
+          mdn((0,), (-2, -1)),
+      )
+      self.assertEqual(
+          muon_utils.transform_logic(path, shape=(512, 8, 64), per_head_qkv=True),
+          mdn((0,), (-1,)),
+      )
+    # 2D QKV stays standard and `out` stays flattened across heads.
+    self.assertEqual(
+        muon_utils.transform_logic(
+            ("decoder", "self_attention", "query"),
+            shape=(512, 512),
+            per_head_qkv=True,
+        ),
+        mdn((0,), (-1,)),
+    )
+    self.assertEqual(
+        muon_utils.transform_logic(
+            ("decoder", "self_attention", "out"),
+            shape=(8, 64, 512),
+            per_head_qkv=True,
+        ),
+        mdn((0, -2), (-1,)),
+    )
+
   def test_self_attention_mla_wq_a_is_standard(self):
     # wq_a / wkv_a are MLA down-projections; they fall through the self_attention branch
     # to standard mdn((0,), (-1,)).
@@ -748,7 +777,7 @@ class TestScannedNNXModel(unittest.TestCase):
     self.assertEqual(result["layers"]["self_attention"]["out"], mdn((1, -2), (-1,)))
 
 
-def _dimension_numbers_by_path(model_name, param_scan_axis, sharded=False):
+def _dimension_numbers_by_path(model_name, param_scan_axis, sharded=False, per_head_qkv=False):
   """Returns {path: (shape, scan axes, Muon dimension numbers)} for every parameter of `model_name`.
 
   `sharded` selects MaxText's Muon (`ShardedMuonDimensionNumbers`) over Optax's (`MuonDimensionNumbers`).
@@ -759,6 +788,7 @@ def _dimension_numbers_by_path(model_name, param_scan_axis, sharded=False):
           os.path.join(MAXTEXT_PKG_DIR, "configs", "base.yml"),
           f"model_name={model_name}",
           f"param_scan_axis={param_scan_axis}",
+          f"muon_per_head_qkv={per_head_qkv}",
           "attention=dot_product",
           "skip_jax_distributed_system=True",
           # A layer count unlike any feature dim, so that indexing a layer axis cannot pass for a feature axis.
@@ -816,6 +846,50 @@ class TestScannedLayoutDimensionNumbers(parameterized.TestCase):
         remapped += (dim.reduction_axis, dim.output_axis) != (reference_dim.reduction_axis, reference_dim.output_axis)
     # The scanned parameters' dimension numbers do move with the layer axis.
     self.assertGreater(remapped, 0)
+
+  @parameterized.product(model_name=("llama3.1-8b", "deepseek3-test"), sharded=(False, True))
+  def test_per_head_qkv_on_real_models(self, model_name, sharded):
+    """muon_per_head_qkv=True drops the head axis from QKV outputs, leaves `out` flattened, and is scan-axis invariant."""
+    default_ax0 = _dimension_numbers_by_path(model_name, param_scan_axis=0, sharded=sharded, per_head_qkv=False)
+    per_head_ax0 = _dimension_numbers_by_path(model_name, param_scan_axis=0, sharded=sharded, per_head_qkv=True)
+    per_head_ax1 = _dimension_numbers_by_path(model_name, param_scan_axis=1, sharded=sharded, per_head_qkv=True)
+
+    changed_qkv = 0
+    checked_out = 0
+    for path, (shape, _, dim_default) in default_ax0.items():
+      _, _, dim_ph0 = per_head_ax0[path]
+      shape1, _, dim_ph1 = per_head_ax1[path]
+      if dim_default is None:
+        self.assertIsNone(dim_ph0)
+        continue
+      self.assertIsNotNone(dim_ph0)
+      self.assertIsNotNone(dim_ph1)
+      # Feature sizes must match across param_scan_axis=0 and 1.
+      self.assertEqual(
+          tuple(shape[ax] for ax in dim_ph0.reduction_axis),
+          tuple(shape1[ax] for ax in dim_ph1.reduction_axis),
+      )
+      self.assertEqual(
+          tuple(shape[ax] for ax in dim_ph0.output_axis),
+          tuple(shape1[ax] for ax in dim_ph1.output_axis),
+      )
+      is_attn = any(block in path for block in muon_utils.ATTENTION_BLOCK_NAMES)
+      is_qkv = is_attn and any(name in path for name in muon_utils.ATTENTION_QKV_NAMES) and len(shape) > 2
+      if is_qkv:
+        # Per-head QKV drops the head axis from output_axis, leaving only the last axis (head_dim).
+        self.assertEqual(len(dim_default.output_axis), 2)
+        self.assertEqual(dim_ph0.output_axis, (-1,))
+        self.assertEqual(dim_ph0.reduction_axis, dim_default.reduction_axis)
+        changed_qkv += 1
+      else:
+        # All non-QKV parameters (including attention `out`) are unchanged.
+        self.assertEqual(dim_ph0.reduction_axis, dim_default.reduction_axis)
+        self.assertEqual(dim_ph0.output_axis, dim_default.output_axis)
+        if is_attn and "out" in path and len(shape) > 2:
+          checked_out += 1
+
+    self.assertGreater(changed_qkv, 0)
+    self.assertGreater(checked_out, 0)
 
 
 class _PrefusedMoeNNXModel(nnx.Module):

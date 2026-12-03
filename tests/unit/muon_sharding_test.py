@@ -756,6 +756,31 @@ class MuonShardingTest(parameterized.TestCase):
     )
     self.assertEqual(flat_sharding.spec, expected_spec)
 
+  @parameterized.parameters(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Auto)
+  def test_per_head_qkv_scanned_scale_by_muon_matches_optax_contrib(self, axis_type):
+    """Per-head QKV on a scanned 4D tensor with sharded heads matches optax.contrib."""
+    devices = jax.devices("cpu")
+    mesh = jax.sharding.Mesh(
+        np.array(devices).reshape((2, 2, 2)),
+        axis_names=("layers", "fsdp", "tensor"),
+        axis_types=(axis_type, axis_type, axis_type),
+    )
+    # Scanned QKV [layers=2, embed=8, heads=4, head_dim=16] with per-head reduction=(1,), output=(-1,).
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("layers", "fsdp", "tensor", None))
+    w = jax.device_put(jax.random.normal(jax.random.key(51), (2, 8, 4, 16)), sharding)
+
+    local_opt = _muon.scale_by_muon(
+        weight_dimension_numbers={"qkv": _muon.ShardedMuonDimensionNumbers((1,), (-1,), sharding=sharding)}
+    )
+    optax_opt = optax_muon.scale_by_muon(weight_dimension_numbers={"qkv": optax_muon.MuonDimensionNumbers((1,), (-1,))})
+
+    local_updates, _ = jax.jit(local_opt.update)({"qkv": w}, local_opt.init({"qkv": w}), {"qkv": w})
+    unsharded = {"qkv": jax.device_get(w)}
+    optax_updates, _ = optax_opt.update(unsharded, optax_opt.init(unsharded), unsharded)
+    chex.assert_trees_all_close(local_updates, optax_updates, rtol=1e-5, atol=1e-5)
+    if axis_type == jax.sharding.AxisType.Explicit:
+      self.assertEqual(local_updates["qkv"].sharding, sharding)
+
 
 if __name__ == "__main__":
   suite = unittest.defaultTestLoader.loadTestsFromTestCase(MuonShardingTest)

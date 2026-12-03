@@ -4477,6 +4477,15 @@ class Muon(BaseModel):
           "Whether to use all-to-all communication during Newton-Schulz" " iterations in the maxtext_muon optimizer."
       ),
   )
+  muon_per_head_qkv: bool = Field(
+      False,
+      description=(
+          "Whether to orthogonalize head-expanded (3D+) attention QKV"
+          " projections independently per head (leaves `out` flattened;"
+          " changes QKV update direction and scaling, so enabling"
+          " `use_qk_norm` is recommended)."
+      ),
+  )
 
 
 class PositionalEmbedding(BaseModel):
