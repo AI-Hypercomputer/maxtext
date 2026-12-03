@@ -150,6 +150,36 @@ class EmbeddingTest(unittest.TestCase):
     self.assertTrue(np.all(np.abs(np.asarray(emb)) <= 1.0 + 1e-6))
     self.assertFalse(np.allclose(np.asarray(emb[0]), np.asarray(emb[1])))
 
+  def test_image_tokens_len(self):
+    """Wan 2.1 I2V's 257 CLIP tokens are padded for flash attention only; the attention split uses the same length."""
+    self.assertEqual(transformer_wan.image_tokens_len(257, 128, 0), 384)
+    self.assertEqual(transformer_wan.image_tokens_len(257, 256, 0), 512)
+    self.assertEqual(transformer_wan.image_tokens_len(256, 256, 0), 256)
+    self.assertEqual(transformer_wan.image_tokens_len(257, 128, 4096), 257)  # below flash_min_seq_length: unpadded
+
+  def test_image_embedding_pads_to_image_tokens_len(self):
+    """`WanImageEmbedding` emits exactly `image_tokens_len` tokens, masking the padding only when it pads."""
+    for flash_min_seq_length, expected_len in ((0, 128), (4096, 5)):
+      with self.subTest(flash_min_seq_length=flash_min_seq_length):
+        embedder = transformer_wan.WanImageEmbedding(
+            rngs=nnx.Rngs(0),
+            in_features=8,
+            out_features=16,
+            dtype=jnp.float32,
+            weights_dtype=jnp.float32,
+            precision=None,
+            alignment=128,
+            flash_min_seq_length=flash_min_seq_length,
+        )
+        tokens, mask = embedder(jax.random.normal(jax.random.key(0), (2, 5, 8)))
+        self.assertEqual(tokens.shape, (2, expected_len, 16))
+        self.assertEqual(expected_len, transformer_wan.image_tokens_len(5, 128, flash_min_seq_length))
+        if expected_len == 5:
+          self.assertIsNone(mask)
+        else:
+          np.testing.assert_array_equal(np.asarray(mask[0]), np.array([1] * 5 + [0] * 123))
+          np.testing.assert_array_equal(np.asarray(tokens[:, 5:]), 0.0)
+
 
 def _reference_wan_rope(head_dim, max_seq_len, frames, height, width, theta=10000.0):
   """NumPy port of diffusers' `WanRotaryPosEmbed`: complex freqs, (t, h, w) channel split, (f, h, w) token order."""

@@ -613,6 +613,7 @@ def process_config(
       "vae_dtype",
       "scheduler_dtype",
       "text_encoder_dtype",
+      "image_encoder_dtype",
   ):
     if dtype_field in raw_dict and isinstance(raw_dict[dtype_field], str):
       try:

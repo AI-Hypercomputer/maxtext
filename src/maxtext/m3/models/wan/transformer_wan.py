@@ -435,6 +435,18 @@ def _activation_spec(sharding: Sharding | None, tensor_name: str, axes: AxisName
   return sharding(tensor_name, axes, TensorType.ACTIVATION)
 
 
+def image_tokens_len(image_seq_len: int, alignment: int, flash_min_seq_length: int) -> int:
+  """Number of image tokens `WanImageEmbedding` emits for `image_seq_len` CLIP tokens (Wan 2.1 I2V).
+
+  For flash attention (`image_seq_len >= flash_min_seq_length`) the tokens are zero-padded up to a multiple of
+  `alignment` (257 -> 384 at 128 / 256 alignment) and masked; otherwise they are left as is. The image embedder pads
+  with it and the I2V cross-attention splits image from text tokens with it, so both always agree on the length.
+  """
+  if image_seq_len >= flash_min_seq_length:
+    return -(-image_seq_len // alignment) * alignment
+  return image_seq_len
+
+
 class AttentionOp(nnx.Module):
   """NNX attention op dispatching to the configured attention kernel.
 
@@ -583,6 +595,7 @@ class WanAttention(nnx.Module):
       )
     self.added_kv_proj_dim = added_kv_proj_dim  # New for I2V
     self.image_seq_len = image_seq_len  # New for I2V
+    self.flash_min_seq_length = flash_min_seq_length
     tpu_type = get_tpu_type()
     self.alignment = 256 if tpu_type in [TpuType.TPU_V6_LITE, TpuType.TPU_7X] else 128
 
@@ -819,15 +832,10 @@ class WanAttention(nnx.Module):
       with self.conditional_named_scope("proj_query"):
         query_proj_raw = self.query(hidden_states)
 
-      # Image embeddings are padded to multiples of 128 (v5p and below) or 256 (v6e and above) for TPU flash attention
-      # Calculate the padded length to correctly split image and text embeddings
+      # Image tokens come first, padded for TPU flash attention (see `image_tokens_len`); split them from the text.
       if self.added_kv_proj_dim is not None:
-        alignment = self.alignment
-        if self.image_seq_len is not None:
-          image_seq_len_actual = self.image_seq_len
-        else:
-          image_seq_len_actual = 257
-        padded_img_len = ((image_seq_len_actual + alignment - 1) // alignment) * alignment  # 257 -> 384
+        image_seq_len_actual = self.image_seq_len if self.image_seq_len is not None else 257
+        padded_img_len = image_tokens_len(image_seq_len_actual, self.alignment, self.flash_min_seq_length)
         encoder_hidden_states_img = encoder_hidden_states[:, :padded_img_len, :]
         encoder_hidden_states_text = encoder_hidden_states[:, padded_img_len:, :]
 
@@ -873,7 +881,7 @@ class WanAttention(nnx.Module):
             key_proj_img = self.norm_added_k(key_proj_img)
           with self.conditional_named_scope("add_proj_v"):
             value_proj_img = self.add_v_proj(encoder_hidden_states_img)
-        query_proj_img = query_proj_raw
+        query_proj_img = query_proj_text
         # Check norm_added_k too
         # Checkpointing
         query_proj_text = checkpoint_name(query_proj_text, "query_proj")
@@ -934,16 +942,9 @@ class WanAttention(nnx.Module):
 
       return {"text": (key_proj, value_proj)}
     else:
-      # Image embeddings are padded to multiples of 128 (v5p and below) or 256 (v6e and above) for TPU flash attention
-      alignment = self.alignment
-      if self.image_seq_len is not None:
-        image_seq_len_actual = self.image_seq_len
-      else:
-        image_seq_len_actual = 257
-      padded_img_len = ((image_seq_len_actual + alignment - 1) // alignment) * alignment
-
-      if encoder_attention_mask is None:
-        padded_img_len = image_seq_len_actual
+      # Image tokens come first, padded for TPU flash attention (see `image_tokens_len`).
+      image_seq_len_actual = self.image_seq_len if self.image_seq_len is not None else 257
+      padded_img_len = image_tokens_len(image_seq_len_actual, self.alignment, self.flash_min_seq_length)
 
       encoder_hidden_states_img = encoder_hidden_states[:, :padded_img_len, :]
       encoder_hidden_states_text = encoder_hidden_states[:, padded_img_len:, :]
@@ -1167,7 +1168,7 @@ class WanImageEmbedding(nnx.Module):
       flash_min_seq_length: int = 4096,
       sharding: Sharding | None = None,
   ):
-    self.norm1 = FP32LayerNorm(rngs=rngs, dim=in_features, elementwise_affine=True, eps=1e-6)
+    self.norm1 = FP32LayerNorm(rngs=rngs, dim=in_features, elementwise_affine=True, eps=1e-5)
     self.ff = SimpleFeedForward(
         rngs=rngs,
         dim=in_features,
@@ -1179,7 +1180,7 @@ class WanImageEmbedding(nnx.Module):
         precision=precision,
         sharding=sharding,
     )
-    self.norm2 = FP32LayerNorm(rngs=rngs, dim=out_features, elementwise_affine=True, eps=1e-6)
+    self.norm2 = FP32LayerNorm(rngs=rngs, dim=out_features, elementwise_affine=True, eps=1e-5)
     if alignment is None:
       tpu_type = get_tpu_type()
       self.alignment = 256 if tpu_type in [TpuType.TPU_V6_LITE, TpuType.TPU_7X] else 128
@@ -1209,13 +1210,7 @@ class WanImageEmbedding(nnx.Module):
     # hidden_states shape: (B, current_seq_len, out_features)
     B, current_seq_len, D_out = hidden_states.shape
     use_flash_attn = current_seq_len >= self.flash_min_seq_length
-
-    if use_flash_attn:
-      # --- Dynamic Padding to nearest multiple of self.alignment ---
-      num_blocks = (current_seq_len + self.alignment - 1) // self.alignment
-      target_seq_len = num_blocks * self.alignment
-    else:
-      target_seq_len = current_seq_len
+    target_seq_len = image_tokens_len(current_seq_len, self.alignment, self.flash_min_seq_length)
 
     # Create attention mask: 1 for real tokens, 0 for padded tokens
     attention_mask = jnp.ones((B, current_seq_len), dtype=jnp.int32)

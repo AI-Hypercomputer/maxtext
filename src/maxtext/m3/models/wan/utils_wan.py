@@ -173,8 +173,9 @@ _ACTIVATIONS = {
     "swish": jax.nn.silu,
     "silu": jax.nn.silu,
     "relu": jax.nn.relu,
-    "gelu": jax.nn.gelu,
-    "gelu_tanh": jax.nn.gelu,
+    # Same names as diffusers / PyTorch: "gelu" is exact (erf), "gelu_tanh" is the tanh approximation.
+    "gelu": lambda x: jax.nn.gelu(x, approximate=False),
+    "gelu_tanh": lambda x: jax.nn.gelu(x, approximate=True),
     "mish": jax.nn.mish,
 }
 
