@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796286766510,
+  "lastUpdate": 1796301175612,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -82370,6 +82370,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1868.3720000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 364,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Zachary Charles",
+            "username": "zcharles8",
+            "email": "zachcharles@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "ae49d1bdae557811dc222400b5ad3465eea0ee93",
+          "message": "Add `muon_per_head_qkv` flag for per-head Muon orthogonalization on attention QKV projections.\n\n# Description\n\nBy default, MaxText flattens `num_heads` into the matrix dimension of head-expanded (3D+) attention QKV projections (`MuonDimensionNumbers(reduction_axis=(0,), output_axis=(-2, -1))`), coupling all attention heads into a single large Newton-Schulz matrix.\n\nThis change adds an opt-in `muon_per_head_qkv` config flag (default `False`) to orthogonalize head-expanded (3D+) QKV projections independently per attention head (`reduction_axis=(0,), output_axis=(-1,)`), yielding smaller per-head Newton-Schulz matrices and a larger batch dimension for sharded all-to-all execution.\n\nKey design choices:\n- **Attention `out` projections remain flattened across heads** (`reduction_axis=(0, -2), output_axis=(-1,)`) so `fan_in` is not reduced by `num_heads` in `scale_by_shape`.\n- **Numerics / scaling note:** Enabling `muon_per_head_qkv` changes QKV update direction and scaling (`fan_out` becomes `head_dim` in `scale_by_shape`), so enabling `use_qk_norm` alongside it is recommended. For fused-last-axis projections (such as MLA `wkv_b`/`wq_b` or gated Qwen3-hybrid `query`), orthogonalization runs per head over the fused last axis.\n- **Shared config flag extraction:** Centralize `transform_logic` flag extraction in `muon_utils.get_transform_kwargs` (using explicit `bool` checks matching `is_prefuse_moe_weights_enabled`) and reuse it from `maxtext_muon_utils.py` so `optax_muon` and `maxtext_muon` stay in sync; wire `per_head_qkv` into `get_model_mdn` and the `maxtext.utils.muon_utils` CLI.\n\n# Tests\n\n- `tests/unit/muon_utils_test.py`:\n  - Unit test covering `transform_logic` across all `ATTENTION_QKV_NAMES`, 2D QKV fallback, and `out` unchanged.\n  - Real-model tests on `llama3.1-8b` and `deepseek3-test` (`param_scan_axis=0` and `1`, both `muon_utils` and `maxtext_muon_utils`, via `pyconfig.initialize`) verifying that head-expanded QKV parameters drop the head axis from `output_axis`, all non-QKV parameters (including `out`) stay unchanged, and feature sizes match across scan axes.\n- `tests/unit/muon_sharding_test.py` (with `XLA_FLAGS=--xla_force_host_platform_device_count=8`):\n  - End-to-end sharded `scale_by_muon` parity test on a scanned 4D QKV tensor `(layers, embed, heads, head_dim)` with sharded `layers`/`fsdp`/`tensor` axes in both `Explicit` and `Auto` modes against `optax.contrib.scale_by_muon`.\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [X] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [X] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [X] I have run end-to-end tests and provided workload links above if applicable.\n- [X] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1035207501",
+          "timestamp": "2026-12-03T09:26:10Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/ae49d1bdae557811dc222400b5ad3465eea0ee93"
+        },
+        "date": 1796301174637,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 233.98099999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 40.823,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1504.5429999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 156.6109999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.582,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1841.1080000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 330,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1306.6530000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.04800000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1867.2440000000001,
             "unit": "sec"
           },
           {
