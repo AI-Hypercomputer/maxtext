@@ -32,11 +32,18 @@ def register(config=None):
   """
   logger.info("Registering MaxTextForCausalLM model with tpu_inference and vllm.")
   model_name = os.environ.get("MAXTEXT_MODEL_NAME")
+  use_multimodal = os.environ.get("MAXTEXT_USE_MULTIMODAL", "1") == "1"
   if config is not None:
     model_name = config.model_name
+    use_multimodal = config.use_multimodal
+    # vLLM calls register() again without a config when it loads its plugins, so both values go through the
+    # environment.
     os.environ["MAXTEXT_MODEL_NAME"] = model_name
+    os.environ["MAXTEXT_USE_MULTIMODAL"] = "1" if use_multimodal else "0"
 
-  multimodal_handler = get_multimodal_handler(model_name)
+  # A text-only run of a model that has a handler must stay a text model in vLLM. tpu-inference rejects
+  # prompt_logprobs for multimodal models, and the model has no vision encoder to run.
+  multimodal_handler = get_multimodal_handler(model_name) if use_multimodal else None
   MaxTextForCausalLM.supports_multimodal = multimodal_handler is not None
   if multimodal_handler is not None:
     logger.info("Setting supports_multimodal = True for %s", model_name)
