@@ -481,10 +481,10 @@ class MoePrefuseAndFallbackTest(parameterized.TestCase):
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
       with mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=_cpu_ragged_all_to_all):
+        # ToLinen.__call__ saves NNX variables before invoking nnx_method, so a no-op skips the discarded forward.
         variables = model_ref.init(
             {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(1)},
-            x,
-            forced_routed_experts=forced,
+            nnx_method=lambda _: None,
         )
         params = variables["params"]
 

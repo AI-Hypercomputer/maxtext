@@ -135,11 +135,11 @@ def test_base_configs(config_file):
 # --- Test Group 2: Gemma Model Family ---
 
 GEMMA_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "gemma-2b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma-7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma2-2b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma2-9b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma2-27b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma-2b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma-7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma2-2b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma2-9b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma2-27b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gemma3-4b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gemma3-12b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gemma3-27b.yml"),
@@ -161,12 +161,12 @@ LLAMA_CONFIGS = [
     os.path.join(CONFIGS_DIR, "gpu", "models", "llama3_8b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "llama3_70b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "llama3.1_405b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama2-7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama2-13b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama2-70b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama3-8b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama3-70b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama3-405b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama2-7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama2-13b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama2-70b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama3-8b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama3-70b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama3-405b.yml"),
     os.path.join(CONFIGS_DIR, "models", "llama3.1-8b.yml"),
     os.path.join(CONFIGS_DIR, "models", "llama3.1-70b.yml"),
     os.path.join(CONFIGS_DIR, "models", "llama3.1-405b.yml"),
@@ -184,10 +184,10 @@ def test_llama_configs(config_file):
 # --- Test Group 4: GPT Model Family ---
 
 GPT_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "gpt3-52k.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gpt3-6b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gpt3-22b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gpt3-175b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-52k.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-6b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-22b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-175b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gpt-oss-20b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gpt-oss-120b.yml"),
 ]
@@ -201,8 +201,8 @@ def test_gpt_configs(config_file):
 # --- Test Group 5: DeepSeek Model Family ---
 
 DEEPSEEK_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "deepseek2-16b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "deepseek2-236b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "deepseek2-16b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "deepseek2-236b.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-test.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-671b.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-671b-2dfsdp.yml"),
@@ -221,9 +221,9 @@ def test_deepseek_configs(config_file):
 # --- Test Group 6: Mistral & Mixtral Model Family ---
 
 MISTRAL_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "mistral-7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "mixtral-8x7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "mixtral-8x22b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "mistral-7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "mixtral-8x7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "mixtral-8x22b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "mixtral_8x1b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "mixtral_8x2b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "mixtral_8x7b.yml"),

@@ -17,7 +17,7 @@
 import contextlib
 import dataclasses
 import math
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from flax import nnx
 import jax
@@ -435,6 +435,18 @@ def _activation_spec(sharding: Sharding | None, tensor_name: str, axes: AxisName
   return sharding(tensor_name, axes, TensorType.ACTIVATION)
 
 
+def image_tokens_len(image_seq_len: int, alignment: int, flash_min_seq_length: int) -> int:
+  """Number of image tokens `WanImageEmbedding` emits for `image_seq_len` CLIP tokens (Wan 2.1 I2V).
+
+  For flash attention (`image_seq_len >= flash_min_seq_length`) the tokens are zero-padded up to a multiple of
+  `alignment` (257 -> 384 at 128 / 256 alignment) and masked; otherwise they are left as is. The image embedder pads
+  with it and the I2V cross-attention splits image from text tokens with it, so both always agree on the length.
+  """
+  if image_seq_len >= flash_min_seq_length:
+    return -(-image_seq_len // alignment) * alignment
+  return image_seq_len
+
+
 class AttentionOp(nnx.Module):
   """NNX attention op dispatching to the configured attention kernel.
 
@@ -583,6 +595,7 @@ class WanAttention(nnx.Module):
       )
     self.added_kv_proj_dim = added_kv_proj_dim  # New for I2V
     self.image_seq_len = image_seq_len  # New for I2V
+    self.flash_min_seq_length = flash_min_seq_length
     tpu_type = get_tpu_type()
     self.alignment = 256 if tpu_type in [TpuType.TPU_V6_LITE, TpuType.TPU_7X] else 128
 
@@ -819,15 +832,10 @@ class WanAttention(nnx.Module):
       with self.conditional_named_scope("proj_query"):
         query_proj_raw = self.query(hidden_states)
 
-      # Image embeddings are padded to multiples of 128 (v5p and below) or 256 (v6e and above) for TPU flash attention
-      # Calculate the padded length to correctly split image and text embeddings
+      # Image tokens come first, padded for TPU flash attention (see `image_tokens_len`); split them from the text.
       if self.added_kv_proj_dim is not None:
-        alignment = self.alignment
-        if self.image_seq_len is not None:
-          image_seq_len_actual = self.image_seq_len
-        else:
-          image_seq_len_actual = 257
-        padded_img_len = ((image_seq_len_actual + alignment - 1) // alignment) * alignment  # 257 -> 384
+        image_seq_len_actual = self.image_seq_len if self.image_seq_len is not None else 257
+        padded_img_len = image_tokens_len(image_seq_len_actual, self.alignment, self.flash_min_seq_length)
         encoder_hidden_states_img = encoder_hidden_states[:, :padded_img_len, :]
         encoder_hidden_states_text = encoder_hidden_states[:, padded_img_len:, :]
 
@@ -873,7 +881,7 @@ class WanAttention(nnx.Module):
             key_proj_img = self.norm_added_k(key_proj_img)
           with self.conditional_named_scope("add_proj_v"):
             value_proj_img = self.add_v_proj(encoder_hidden_states_img)
-        query_proj_img = query_proj_raw
+        query_proj_img = query_proj_text
         # Check norm_added_k too
         # Checkpointing
         query_proj_text = checkpoint_name(query_proj_text, "query_proj")
@@ -934,16 +942,9 @@ class WanAttention(nnx.Module):
 
       return {"text": (key_proj, value_proj)}
     else:
-      # Image embeddings are padded to multiples of 128 (v5p and below) or 256 (v6e and above) for TPU flash attention
-      alignment = self.alignment
-      if self.image_seq_len is not None:
-        image_seq_len_actual = self.image_seq_len
-      else:
-        image_seq_len_actual = 257
-      padded_img_len = ((image_seq_len_actual + alignment - 1) // alignment) * alignment
-
-      if encoder_attention_mask is None:
-        padded_img_len = image_seq_len_actual
+      # Image tokens come first, padded for TPU flash attention (see `image_tokens_len`).
+      image_seq_len_actual = self.image_seq_len if self.image_seq_len is not None else 257
+      padded_img_len = image_tokens_len(image_seq_len_actual, self.alignment, self.flash_min_seq_length)
 
       encoder_hidden_states_img = encoder_hidden_states[:, :padded_img_len, :]
       encoder_hidden_states_text = encoder_hidden_states[:, padded_img_len:, :]
@@ -1167,7 +1168,7 @@ class WanImageEmbedding(nnx.Module):
       flash_min_seq_length: int = 4096,
       sharding: Sharding | None = None,
   ):
-    self.norm1 = FP32LayerNorm(rngs=rngs, dim=in_features, elementwise_affine=True, eps=1e-6)
+    self.norm1 = FP32LayerNorm(rngs=rngs, dim=in_features, elementwise_affine=True, eps=1e-5)
     self.ff = SimpleFeedForward(
         rngs=rngs,
         dim=in_features,
@@ -1179,7 +1180,7 @@ class WanImageEmbedding(nnx.Module):
         precision=precision,
         sharding=sharding,
     )
-    self.norm2 = FP32LayerNorm(rngs=rngs, dim=out_features, elementwise_affine=True, eps=1e-6)
+    self.norm2 = FP32LayerNorm(rngs=rngs, dim=out_features, elementwise_affine=True, eps=1e-5)
     if alignment is None:
       tpu_type = get_tpu_type()
       self.alignment = 256 if tpu_type in [TpuType.TPU_V6_LITE, TpuType.TPU_7X] else 128
@@ -1209,13 +1210,7 @@ class WanImageEmbedding(nnx.Module):
     # hidden_states shape: (B, current_seq_len, out_features)
     B, current_seq_len, D_out = hidden_states.shape
     use_flash_attn = current_seq_len >= self.flash_min_seq_length
-
-    if use_flash_attn:
-      # --- Dynamic Padding to nearest multiple of self.alignment ---
-      num_blocks = (current_seq_len + self.alignment - 1) // self.alignment
-      target_seq_len = num_blocks * self.alignment
-    else:
-      target_seq_len = current_seq_len
+    target_seq_len = image_tokens_len(current_seq_len, self.alignment, self.flash_min_seq_length)
 
     # Create attention mask: 1 for real tokens, 0 for padded tokens
     attention_mask = jnp.ones((B, current_seq_len), dtype=jnp.int32)
@@ -1837,6 +1832,7 @@ class WanModel(nnx.Module):
       weights_dtype: jnp.dtype = jnp.float32,
       precision: jax.lax.Precision = None,
       attention: str = "dot_product",
+      remat_policy: Optional[Callable] = None,
       mask_padding_tokens: bool = True,
       scan_layers: bool = True,
       enable_jax_named_scopes: bool = False,
@@ -1919,6 +1915,9 @@ class WanModel(nnx.Module):
           attention_config=attention_config,
       )
 
+    # A `jax.checkpoint` policy from the driver (e.g. `m3/train/loop_diffusers.remat_policy(config.remat_policy)`),
+    # or None for no remat. Applied path-transparently to the per-layer forward in `__call__`.
+    self.remat_policy = remat_policy
     if scan_layers:
       self.blocks = init_block(rngs)
     else:
@@ -1990,6 +1989,12 @@ class WanModel(nnx.Module):
   def conditional_named_scope(self, name: str):
     """Return a JAX named scope if enabled, otherwise a null context."""
     return jax.named_scope(name) if self.enable_jax_named_scopes else contextlib.nullcontext()
+
+  def _maybe_remat(self, layer_forward):
+    """Wraps the per-layer forward with `nnx.remat` under the driver-chosen policy (no-op without one)."""
+    if self.remat_policy is None:
+      return layer_forward
+    return nnx.remat(layer_forward, prevent_cse=not self.scan_layers, policy=self.remat_policy)
 
   def compute_kv_cache(
       self,
@@ -2162,6 +2167,7 @@ class WanModel(nnx.Module):
           new_carry = (hidden_states, rngs_carry)
           return new_carry, None
 
+        rematted_block_forward = self._maybe_remat(scan_fn)
         initial_carry = (h, rngs)
 
         if kv_cache is not None:
@@ -2170,7 +2176,7 @@ class WanModel(nnx.Module):
           scan_input = self.blocks
 
         final_carry, _ = nnx.scan(
-            scan_fn,
+            rematted_block_forward,
             length=self.num_layers,
             in_axes=(nnx.Carry, 0),
             out_axes=(nnx.Carry, 0),
@@ -2178,27 +2184,29 @@ class WanModel(nnx.Module):
 
         h_out, _ = final_carry
       else:
+
+        # `block` and `rngs` are explicit args (not closure captures) so `nnx.remat` lifts them into its trace:
+        # dropout advances the `rngs` counters, which a captured `rngs` cannot do inside the checkpointed function.
+        def layer_forward(layer, hidden_states, l_kv, layer_rngs):
+          return layer(
+              hidden_states,
+              encoder_hidden_states,
+              timestep_proj,
+              rotary_emb,
+              deterministic,
+              layer_rngs,
+              encoder_attention_mask=encoder_attention_mask,
+              cached_kv=l_kv,
+          )
+
+        rematted_layer_forward = self._maybe_remat(layer_forward)
         h_out = h
         for i, block in enumerate(self.blocks):
           layer_kv_cache = None
           if kv_cache is not None:
             # Lambda is applied immediately within this iteration.
             layer_kv_cache = jax.tree.map(lambda x: x[i], kv_cache)  # pylint: disable=cell-var-from-loop
-
-          def layer_forward(hidden_states, l_kv):
-            # Called within this iteration, so `block` is bound correctly.
-            return block(  # pylint: disable=cell-var-from-loop
-                hidden_states,
-                encoder_hidden_states,
-                timestep_proj,
-                rotary_emb,
-                deterministic,
-                rngs,
-                encoder_attention_mask=encoder_attention_mask,
-                cached_kv=l_kv,
-            )
-
-          h_out = layer_forward(h_out, layer_kv_cache)
+          h_out = rematted_layer_forward(block, h_out, layer_kv_cache, rngs)
       return h_out
 
     hidden_states_before_blocks = hidden_states

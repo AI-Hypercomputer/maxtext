@@ -18,7 +18,7 @@ from abc import abstractmethod
 import os
 from typing import List, Tuple, Union
 
-from diffusers.utils import BaseOutput
+from diffusers.utils import BaseOutput, load_image
 import flax
 import jax
 import numpy as np
@@ -29,6 +29,11 @@ from maxtext.multimodal.processor_vae import VaeImageProcessor
 from maxtext.utils import max_logging
 
 INDEX_FILE = "diffusion_flax_model.bin"
+
+
+def load_conditioning_image(config) -> Image.Image | None:
+  """The I2V conditioning image from `config.image_path` (local path or URL), or None when it is empty."""
+  return load_image(config.image_path) if config.image_path else None
 
 
 # --- Profiler ---

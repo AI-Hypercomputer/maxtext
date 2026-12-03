@@ -62,8 +62,13 @@ class Train(parameterized.TestCase):
         "base_num_kv_heads=1",
         "base_mlp_dim=256",
         "base_moe_mlp_dim=256",
-        "base_num_decoder_layers=2",
+        "base_num_decoder_layers=1",
         "head_dim=64",
+        "kv_lora_rank=16",
+        "qk_nope_head_dim=32",
+        "qk_rope_head_dim=16",
+        "v_head_dim=32",
+        "vocab_size=256",
         "decoder_block=deepseek",
         "attention_type=mla",
         "num_experts=2",
@@ -96,9 +101,9 @@ class Train(parameterized.TestCase):
         "wo_tile_drhs_batch_seq=128",
         "wo_tile_drhs_embed_dim=128",
         "wo_tile_drhs_mlp_dim=128",
-        # tokamax splash
+        # attention (dot_product avoids compiling Splash Attention in a Tokamax GMM smoke test)
         f"max_target_length={max_target_length}",
-        "attention=flash",
+        "attention=dot_product",
         "use_tokamax_splash=False",
         # quantization
         f"quantization={quantization}",

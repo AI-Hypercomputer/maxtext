@@ -311,6 +311,132 @@ class FsdpPrefetchSparseCoreTest(unittest.TestCase):
         self.assertRegex(hlo, r"core_ids.{0,8}\[1\]")
         self.assertIn("dimension = 0", hlo)
 
+  def test_pinned_2d_unaligned_sublane_reduce_scatter_reshapes_to_3d_or_falls_back(self):
+    mesh = _abstract_mesh((64, 8), ("fsdp", "context"))
+    unreduced = frozenset({"fsdp", "context"})
+
+    def lower_rs(shape, spec, active_mesh=mesh, gathered_spec=PartitionSpec(None, None)):
+      g = jax.ShapeDtypeStruct(
+          shape, jnp.bfloat16, sharding=NamedSharding(active_mesh, PartitionSpec(*gathered_spec, unreduced=unreduced))
+      )
+
+      def fn(x):
+        return fsdp_prefetch._explicit_fsdp_reduce_scatter(  # pylint: disable=protected-access
+            x, active_mesh, spec, gathered_spec, sparse_core_id=1
+        )
+
+      out = jax.eval_shape(fn, g)
+      self.assertEqual(out.shape, shape)
+      self.assertEqual(tuple(out.sharding.spec), tuple(spec))
+      return jax.jit(fn).trace(g).lower(lowering_platforms=("tpu",)).as_text()
+
+    with jax.sharding.use_abstract_mesh(mesh):
+      # Per-core scattered dim 6144 / 512 = 12 (12 % 8 != 0): reshapes [6144, M] -> [6144, 8, M // 8] on SC1.
+      hlo_dim0 = lower_rs((6144, 2048), PartitionSpec(("fsdp", "context"), None))
+      hlo_dim1 = lower_rs((2048, 6144), PartitionSpec(None, ("fsdp", "context")))
+      # Narrow minor dim after reshape (576 / 8 = 72 < 128) pads minor dim up to 128 on SC1.
+      hlo_narrow = lower_rs((6144, 576), PartitionSpec(("fsdp", "context"), None))
+      # Minor dim zero or not divisible by 8 falls back to unpinned psum_scatter (no sparseoffload).
+      hlo_fallback_dim0 = lower_rs((6144, 580), PartitionSpec(("fsdp", "context"), None))
+      hlo_fallback_dim1 = lower_rs((580, 6144), PartitionSpec(None, ("fsdp", "context")))
+      hlo_fallback_zero = lower_rs((6144, 0), PartitionSpec(("fsdp", "context"), None))
+      # Negative control: 8-aligned scattered dim (8192 / 512 = 16) stays 2D on SC1.
+      hlo_aligned = lower_rs((8192, 2048), PartitionSpec(("fsdp", "context"), None))
+
+    # Pre-sharded non-FSDP axis: global 12288 / 512 = 24 (8-aligned), but shard-local 6144 / 512 = 12 (unaligned).
+    ep_mesh = _abstract_mesh((2, 64, 8), ("expert", "fsdp", "context"))
+    with jax.sharding.use_abstract_mesh(ep_mesh):
+      hlo_presharded = lower_rs(
+          (12288, 2048),
+          PartitionSpec(("expert", "fsdp", "context"), None),
+          active_mesh=ep_mesh,
+          gathered_spec=PartitionSpec("expert", None),
+      )
+
+    for hlo, expected_in_type, expected_out_type in [
+        (hlo_dim0, "tensor<6144x8x256xbf16>", "tensor<12x8x256xbf16>"),
+        (hlo_dim1, "tensor<6144x8x256xbf16>", "tensor<12x8x256xbf16>"),
+        (hlo_narrow, "tensor<6144x8x128xbf16>", "tensor<12x8x128xbf16>"),
+        (hlo_presharded, "tensor<6144x8x256xbf16>", "tensor<12x8x256xbf16>"),
+    ]:
+      self.assertIn('_xla_compute_type = "sparseoffload"', hlo)
+      self.assertRegex(hlo, r"core_ids.{0,8}\[1\]")
+      self.assertIn("dimension = 0", hlo)
+      self.assertIn(expected_in_type, hlo)
+      self.assertIn(expected_out_type, hlo)
+
+    self.assertNotIn("sparseoffload", hlo_fallback_dim0)
+    self.assertIn("dimension = 0", hlo_fallback_dim0)
+    self.assertNotIn("sparseoffload", hlo_fallback_dim1)
+    self.assertIn("dimension = 1", hlo_fallback_dim1)
+    self.assertNotIn("sparseoffload", hlo_fallback_zero)
+
+    self.assertIn('_xla_compute_type = "sparseoffload"', hlo_aligned)
+    self.assertRegex(hlo_aligned, r"core_ids.{0,8}\[1\]")
+    self.assertIn("tensor<8192x2048xbf16>", hlo_aligned)
+    self.assertIn("tensor<16x2048xbf16>", hlo_aligned)
+    self.assertNotIn("tensor<8192x8x256xbf16>", hlo_aligned)
+
+  def test_pinned_2d_unaligned_sublane_reduce_scatter_numerical_parity(self):
+    devices = jax.devices()[:4]
+    if len(devices) < 4:
+      self.skipTest("Requires 4 devices")
+    mesh = Mesh(np.array(devices), ("fsdp",), axis_types=(AxisType.Explicit,))
+    rng = np.random.default_rng(0)
+
+    def run_rs(partials, spec, core_id):
+      sharded = jax.device_put(partials, NamedSharding(mesh, PartitionSpec("fsdp", None, None)))
+
+      @jax.jit
+      def fn(x):
+        x_unreduced = jax.shard_map(
+            lambda t: jax.lax.pcast(t[0], "fsdp", to="unreduced"),
+            mesh=mesh,
+            in_specs=PartitionSpec("fsdp", None, None),
+            out_specs=PartitionSpec(None, None, unreduced=frozenset({"fsdp"})),
+        )(x)
+        return fsdp_prefetch._explicit_fsdp_reduce_scatter(  # pylint: disable=protected-access
+            x_unreduced, mesh, spec, PartitionSpec(None, None), sparse_core_id=core_id
+        )
+
+      with jax.set_mesh(mesh):
+        return np.asarray(fn(sharded))
+
+    # 48 / 4 = 12 (12 % 8 != 0): exercise dim=0, dim=1, and narrow M // 8 < 128 padding paths.
+    seen_shapes = []
+
+    def _passthrough(fn, core_id, x=None):
+      del core_id
+      seen_shapes.append(x.shape)
+      return fn
+
+    with mock.patch.object(fsdp_prefetch, "_on_sparse_core", side_effect=_passthrough):
+      for shape, spec in [
+          ((48, 1024), PartitionSpec("fsdp", None)),
+          ((1024, 48), PartitionSpec(None, "fsdp")),
+          ((48, 576), PartitionSpec("fsdp", None)),
+      ]:
+        partials = rng.standard_normal((4, *shape)).astype(np.float32)
+        ref_sum = partials.sum(axis=0)
+        expected = run_rs(partials, spec, core_id=None)
+        actual = run_rs(partials, spec, core_id=1)
+        np.testing.assert_allclose(expected, ref_sum, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+    self.assertEqual(seen_shapes, [(48, 8, 128)] * 3)
+
+    # M % 8 != 0 fallback must bypass `_on_sparse_core` and execute cleanly without stubbing it out.
+    with mock.patch.object(fsdp_prefetch, "_on_sparse_core", side_effect=AssertionError("should not pin to SC")):
+      for shape, spec in [
+          ((48, 36), PartitionSpec("fsdp", None)),
+          ((36, 48), PartitionSpec(None, "fsdp")),
+      ]:
+        partials = rng.standard_normal((4, *shape)).astype(np.float32)
+        ref_sum = partials.sum(axis=0)
+        expected = run_rs(partials, spec, core_id=None)
+        actual = run_rs(partials, spec, core_id=1)
+        np.testing.assert_allclose(expected, ref_sum, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
   def test_cross_slice_fsdp_axes_skip_sparse_core_pinning_and_two_stage_dcn_lowers_cleanly(self):
     # 1. `_dcn_mesh_axes` detects cross-slice axes from device `slice_index` and config parallelism.
     devs = np.array(
@@ -2070,6 +2196,193 @@ class FsdpPrefetchTwoStageDcnPipelineTest(unittest.TestCase):
     self.assertEqual(hlo_opt_out, hlo_dcn1_off)
     for g, r in zip(jax.tree.leaves(got_opt_out), jax.tree.leaves(ref)):
       np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+
+
+class _CustomIntermediate(nnx.Intermediate):
+  """Subclass of `nnx.Intermediate` to verify subclass propagation through `fsdp_prefetch`."""
+
+
+class _ToySowingLayer(nnx.Module):
+  """Layer that sows differentiable floats, non-differentiated vectors, bool/int flags, and a subclass."""
+
+  def __init__(self, dim, rngs):
+    self.kernel = nnx.Param(jax.random.normal(rngs.params(), (dim, dim)) / dim**0.5)
+    self.bias = nnx.Param(0.1 * jax.random.normal(rngs.params(), (dim,)))
+
+  def __call__(self, x):
+    x = ad_checkpoint.checkpoint_name(x, "decoder_layer_input")
+    h = ad_checkpoint.checkpoint_name(jnp.tanh(x @ self.kernel[...] + self.bias[...]), "mlpwi")
+    # Differentiable scalar aux loss (e.g. `moe_lb_loss`).
+    self.sow(nnx.Intermediate, "moe_lb_loss", jnp.mean(h * h))
+    # Non-differentiated floating vector (e.g. `moe_bias_updates`).
+    self.sow(nnx.Intermediate, "moe_bias_updates", jax.lax.stop_gradient(jnp.mean(h, axis=0)))
+    # Non-differentiable bool and int32 leaves (`float0` cotangents in custom_vjp backward).
+    self.sow(nnx.Intermediate, "moe_has_overflow", jnp.any(h > 0.5))
+    self.selected_experts = nnx.Intermediate(jnp.argmax(h, axis=-1).astype(jnp.int32))
+    # Subclass of `nnx.Intermediate` (e.g. `mtp_losses`).
+    self.sow(_CustomIntermediate, "custom_aux", jnp.mean(jnp.abs(h)))
+    return jnp.tanh(h), None
+
+
+class FsdpPrefetchSownIntermediatesTest(unittest.TestCase):
+  """Sown `nnx.Intermediate` state propagates, stacks along the scan axis, and differentiates cleanly."""
+
+  def _run(
+      self,
+      length,
+      *,
+      defer=True,
+      remat_policy=None,
+      decoder_layer_input="device",
+      dcn_dp=None,
+      lb_weight=0.25,
+      main_weight=1.0,
+  ):
+    """Runs prefetch and reference layer loops and returns `(loss, intermediates, grads)` for each."""
+    if dcn_dp is None:
+      mesh = jax.make_mesh((4,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:4])
+      batch_spec = PartitionSpec("fsdp", None)
+    else:
+      mesh = jax.make_mesh(
+          (2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit, AxisType.Explicit), devices=jax.devices()[:4]
+      )
+      batch_spec = PartitionSpec(("data", "fsdp"), None)
+    # Use `batch != dim` so the saved `mlpwi` activation `(batch, dim)` cannot share a shape with `kernel` `(dim, dim)`.
+    dim, batch = 8, 16
+    layers = [_ToySowingLayer(dim, nnx.Rngs(params=i)) for i in range(length)]
+    graphdef = nnx.graphdef(layers[0])
+    params = jax.tree.map(lambda *xs: jnp.stack(xs), *[nnx.state(l, nnx.Param) for l in layers])
+    x_np = np.random.default_rng(17).standard_normal((batch, dim)).astype(np.float32)
+    config = types.SimpleNamespace(
+        param_scan_axis=0,
+        shard_mode=ShardMode.EXPLICIT,
+        debug_sharding=False,
+        prefetch_fsdp_defer_grad_reduce_scatter=defer,
+        decoder_layer_input=decoder_layer_input,
+        dcn_data_parallelism=dcn_dp or 1,
+        prefetch_fsdp_two_stage_dcn=True,
+    )
+
+    def prefetch_loss_and_aux(p, x):
+      m = nnx.merge(graphdef, p)
+      y, _, _ = fsdp_prefetch.apply_layers_with_fsdp_prefetch(
+          m, x, length=length, mesh=mesh, config=config, remat_policy=remat_policy
+      )
+      inter = nnx.pop(m, nnx.Intermediate).to_pure_dict()
+      lb = inter["moe_lb_loss"][0]
+      custom_aux = inter["custom_aux"][0]
+      weights = jnp.arange(1, length + 1, dtype=lb.dtype)
+      loss = main_weight * (y * y).sum() + lb_weight * (
+          jnp.mean(lb * weights) + 0.5 * jnp.mean(custom_aux * weights[::-1])
+      )
+      return loss, inter
+
+    def ref_loss_and_aux(p, x):
+      inter_list = []
+      y = x
+      for i in range(length):
+        m = nnx.merge(graphdef, jax.tree.map(lambda v, i=i: v[i], p))
+        y, _ = m(y)
+        inter_list.append(nnx.pop(m, nnx.Intermediate).to_pure_dict())
+      inter = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *inter_list)
+      lb = inter["moe_lb_loss"][0]
+      custom_aux = inter["custom_aux"][0]
+      weights = jnp.arange(1, length + 1, dtype=lb.dtype)
+      loss = main_weight * (y * y).sum() + lb_weight * (
+          jnp.mean(lb * weights) + 0.5 * jnp.mean(custom_aux * weights[::-1])
+      )
+      return loss, inter
+
+    with jax.set_mesh(mesh):
+      p_sharded = jax.tree.map(
+          lambda v: jax.device_put(v, PartitionSpec(None, "fsdp", None) if v.ndim == 3 else PartitionSpec()), params
+      )
+      x = jax.device_put(x_np, batch_spec)
+      (got_loss, got_inter), got_grads = jax.jit(jax.value_and_grad(prefetch_loss_and_aux, has_aux=True))(p_sharded, x)
+    (ref_loss, ref_inter), ref_grads = jax.value_and_grad(ref_loss_and_aux, has_aux=True)(params, x_np)
+    return (got_loss, got_inter, got_grads), (ref_loss, ref_inter, ref_grads)
+
+  def _assert_sown_parity(self, length, **kwargs):
+    """Asserts prefetch loss, sown intermediates, and gradients match the sequential reference."""
+    (got_loss, got_inter, got_grads), (ref_loss, ref_inter, ref_grads) = self._run(length, **kwargs)
+    np.testing.assert_allclose(np.asarray(got_loss), np.asarray(ref_loss), rtol=1e-5, atol=1e-5)
+    self.assertEqual(set(got_inter.keys()), set(ref_inter.keys()))
+    self.assertEqual(got_inter["moe_lb_loss"][0].shape, (length,))
+    self.assertEqual(got_inter["moe_bias_updates"][0].shape, (length, 8))
+    self.assertEqual(got_inter["moe_has_overflow"][0].shape, (length,))
+    self.assertEqual(got_inter["selected_experts"].shape, (length, 16))
+    self.assertEqual(got_inter["custom_aux"][0].shape, (length,))
+    for key in ("moe_lb_loss", "moe_bias_updates", "custom_aux"):
+      np.testing.assert_allclose(np.asarray(got_inter[key][0]), np.asarray(ref_inter[key][0]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(
+        np.asarray(got_inter["moe_has_overflow"][0]), np.asarray(ref_inter["moe_has_overflow"][0])
+    )
+    np.testing.assert_array_equal(np.asarray(got_inter["selected_experts"]), np.asarray(ref_inter["selected_experts"]))
+    for g, r in zip(jax.tree.leaves(got_grads), jax.tree.leaves(ref_grads)):
+      np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+    return got_grads
+
+  def test_sown_intermediates_and_gradients_match_reference_across_layer_counts(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    # Covers peeled-only (1, 2), single-trip scan (3), odd scan (5), and multi-trip ordered unroll=2 scan (6).
+    for length in (1, 2, 3, 5, 6):
+      with self.subTest(length=length, remat="full"):
+        self._assert_sown_parity(length, defer=True, remat_policy=None)
+
+    # Verify non-zero gradient contribution from sown `moe_lb_loss` / `custom_aux`.
+    grads_with_lb = self._assert_sown_parity(4, defer=True, lb_weight=0.5)
+    (_, _, grads_no_lb), _ = self._run(4, defer=True, lb_weight=0.0)
+    self.assertFalse(
+        all(
+            np.allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+            for a, b in zip(jax.tree.leaves(grads_with_lb), jax.tree.leaves(grads_no_lb))
+        )
+    )
+
+    # Custom remat policy (device and host-offloaded inputs), non-deferred RS, and 2-stage DCN.
+    custom_policy = jax.checkpoint_policies.save_only_these_names("mlpwi", "decoder_layer_input")
+    self._assert_sown_parity(6, defer=False, remat_policy=custom_policy)
+    self._assert_sown_parity(6, defer=True, remat_policy=custom_policy)
+    offload_policy = jax.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=["mlpwi"],
+        names_which_can_be_offloaded=["decoder_layer_input"],
+        offload_src="device",
+        offload_dst="pinned_host",
+    )
+    self._assert_sown_parity(6, defer=True, remat_policy=offload_policy, decoder_layer_input="offload")
+    for length in (2, 6):
+      with self.subTest(length=length, dcn_dp=2):
+        self._assert_sown_parity(length, defer=True, remat_policy=custom_policy, dcn_dp=2)
+
+  def test_differentiate_only_sown_intermediate_without_output_loss(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    self._assert_sown_parity(5, defer=True, remat_policy=None, main_weight=0.0, lb_weight=1.0)
+
+  def test_no_gathered_weights_leak_into_saved_residuals_when_sowing(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    # Full remat must save zero residuals even when sowing float/bool/int intermediates.
+    observed_saved = []
+    orig_layout = fsdp_prefetch._vjp_residual_layout  # pylint: disable=protected-access
+
+    def capture_layout(*args, **kwargs):
+      layout = orig_layout(*args, **kwargs)
+      observed_saved.append(layout.saved_avals)
+      return layout
+
+    with mock.patch.object(fsdp_prefetch, "_vjp_residual_layout", side_effect=capture_layout):
+      self._run(4, defer=True, remat_policy=None)
+    self.assertEqual(observed_saved, [()])
+
+    # Custom remat must save only the named `mlpwi` activation, never gathered weights.
+    custom_policy = jax.checkpoint_policies.save_only_these_names("mlpwi", "decoder_layer_input")
+    with mock.patch.object(fsdp_prefetch.max_logging, "info") as log_info:
+      self._run(4, defer=True, remat_policy=custom_policy)
+    msgs = [str(c) for c in log_info.call_args_list]
+    self.assertTrue(any("remat policy saves 1 residual(s) per layer" in m for m in msgs), msgs)
+    self.assertFalse(any("shaped like gathered weights" in m for m in msgs), msgs)
 
 
 if __name__ == "__main__":

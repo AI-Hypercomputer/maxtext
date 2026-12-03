@@ -89,6 +89,9 @@ HF_IDS = {
     "deepseek4-284b": "deepseek-ai/DeepSeek-V4-Flash",
     "deepseek4-1600b": "deepseek-ai/DeepSeek-V4-Pro",
     "kimi-k3": "moonshotai/Kimi-K3",
+    "deepseek4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash",
+    # The mini (parity-test) model has no HF repo of its own: this is only for its (shared) tokenizer.
+    "deepseek4.1-flash-mini": "deepseek-ai/DeepSeek-V4.1-Flash",
     "gpt-oss-20b": "unsloth/gpt-oss-20b-BF16",
     "gpt-oss-120b": "unsloth/gpt-oss-120b-BF16",
     "qwen3-omni-30b-a3b": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
@@ -110,6 +113,8 @@ HF_IDS = {
     "olmo3-32b": "allenai/Olmo-3-32B-Think",
     "weaver-mini": "Qwen/Qwen3-VL-4B-Instruct",
     "weaver-max": "Qwen/Qwen3-VL-8B-Instruct",
+    "glm5.1-744b": "zai-org/GLM-5.1",
+    "glm5.2-744b": "zai-org/GLM-5.2",
     "glm5.3-flash": "zai-org/GLM-5.3-Flash",
     "granite-3.0-1b-a400m": "ibm-granite/granite-3.0-1b-a400m-instruct",
     "ming-3.0-audio-tiny": "inclusionAI/Ming-3.0-audio-tiny",

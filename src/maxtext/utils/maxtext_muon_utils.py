@@ -56,14 +56,9 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
       raise ValueError("Either mesh or config must be provided to get_maxtext_muon_weight_dimension_numbers.")
     mesh = maxtext_utils.get_mesh_from_config(config)
 
-  if config is not None:
-    logical_rules = getattr(config, "logical_axis_rules", ())
-    include_routers = getattr(config, "muon_include_routers", True)
-    prefuse_moe_weights = muon_utils.is_prefuse_moe_weights_enabled(config)
-  else:
-    logical_rules = ()
-    include_routers = True
-    prefuse_moe_weights = False
+  logical_rules = getattr(config, "logical_axis_rules", ()) if config is not None else ()
+  transform_kwargs = muon_utils.get_transform_kwargs(config)
+  prefuse_moe_weights = muon_utils.is_prefuse_moe_weights_enabled(config) if config is not None else False
 
   with jax.set_mesh(mesh), logical_axis_rules(logical_rules):
     # Extract abstract parameters from the NNX model hierarchy
@@ -78,7 +73,7 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
       abs_val = _get_leaf_value(abs_leaf)
       val_shape = getattr(abs_val, "shape", None)
       dim_num = muon_utils.to_stacked_layout(
-          muon_utils.transform_logic(path_strings, shape=val_shape, include_routers=include_routers),
+          muon_utils.transform_logic(path_strings, shape=val_shape, **transform_kwargs),
           len(val_shape or ()),
           muon_utils.get_scan_axes(abs_leaf),
       )

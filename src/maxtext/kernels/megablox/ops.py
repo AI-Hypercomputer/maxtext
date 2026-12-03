@@ -16,10 +16,12 @@
 
 # pylint: disable=too-many-positional-arguments
 
+from collections.abc import Callable
 import dataclasses
 import functools
-from typing import List, Literal, NamedTuple, Tuple
+from typing import Any, List, Literal, NamedTuple, Tuple
 import jax
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from maxtext.kernels.megablox import backend
 from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
@@ -29,6 +31,16 @@ from maxtext.layers import quantizations
 import qwix
 import qwix.pallas as qpl
 import tokamax
+
+# Upstream routes activate only on tokamax >= 0.0.18 (first release with gmm_fuser / op_fusion);
+# older versions (e.g. decoupled-requirements.txt pinning tokamax==0.0.12) fall back to the fork.
+try:
+  from tokamax._src.ops.gmm_v2 import gmm_fuser  # pylint: disable=g-import-not-at-top
+  from tokamax._src.ops.gmm_v2 import gmm_v2 as tokamax_gmm_v2  # pylint: disable=g-import-not-at-top
+  from tokamax._src.ops.gmm_v2 import tgmm_v2 as tokamax_tgmm_v2  # pylint: disable=g-import-not-at-top
+  from tokamax.ops import op_fusion  # pylint: disable=g-import-not-at-top
+except ImportError:
+  gmm_fuser, tokamax_gmm_v2, tokamax_tgmm_v2, op_fusion = None, None, None, None
 
 
 DLHS_RAGGED_DOT_DIM_NUMS = jax.lax.RaggedDotDimensionNumbers(
@@ -558,6 +570,187 @@ def _fwd_prepare_lhs_scale(quantization_rule: qwix.QtRule | None) -> jax.Array |
   return jnp.full((1, 1), scale_val, jnp.float32)
 
 
+def _to_2d(x: jnp.ndarray) -> jnp.ndarray:
+  return x.reshape(x.shape[0], -1) if x.ndim == 3 else x
+
+
+def _group_offset_1d(group_offset: jnp.ndarray | None) -> jnp.ndarray | None:
+  return jnp.atleast_1d(jnp.asarray(group_offset, dtype=jnp.int32)) if group_offset is not None else None
+
+
+def _tpu_vmem_limit_bytes() -> int | None:
+  try:
+    # Exceeds Tokamax's 0.90 default: upstream gmm_v2 triple-buffers rhs (~59 MiB total for
+    # FP8 512x7168x2048 vs 57.6 MiB at 0.90 on 64 MiB TPU7x).
+    return int(0.96 * pltpu.get_tpu_info().vmem_capacity_bytes)
+  except ValueError:
+    # CPU unit tests without an abstract TPU mesh cannot query TPU VMEM capacity.
+    return None
+
+
+def _is_fuser_aligned_tile(tile_size: int, full_dim: int | None = None, num_lanes: int = 128) -> bool:
+  """Returns whether Mosaic accepts fused 3D HBM slices on (M, D0, 128) for `tile_size`."""
+  if tile_size <= 0 or (full_dim is not None and full_dim <= 0):
+    return False
+  return tile_size == full_dim or (tile_size % (8 * num_lanes) == 0 and (full_dim is None or full_dim % tile_size == 0))
+
+
+def _upstream_tiles(tile_info: gmm_v2.TileSizes, up_gmm: Any):
+  return up_gmm.TileSizes(
+      tile_m=tile_info.tile_m,
+      tile_k=tile_info.tile_k,
+      tile_n=tile_info.tile_n,
+      bucket_base=tile_info.tile_m,
+  )
+
+
+def _gmm_route(
+    lhs_ndim: int,
+    out_is_3d: bool,
+    has_partial_sum: bool,
+    tile_info: gmm_v2.TileSizes | Callable[..., gmm_v2.TileSizes],
+    tail_chunks: bool,
+    *,
+    k_dim: int | None = None,
+) -> Literal["fuser", "upstream", "fork"]:
+  """Selects the GMM v2 execution backend route.
+
+  | Condition                                                        | Route      |
+  |------------------------------------------------------------------|------------|
+  | tail_chunks=True or heuristic (callable) tile_info               | "fork"     |
+  | 3D lhs, not partial_sum, explicit full_dim or aligned divisor    | "fuser"    |
+  | Remaining 3D calls (out_is_3d, 3D partial_sum, unaligned tile_k) | "upstream" |
+  | Plain 2D calls (lhs_ndim == 2, not out_is_3d, incl. 2D ps)       | "fork"     |
+  """
+  if tail_chunks or callable(tile_info):
+    return "fork"
+  if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
+    return "fuser"
+  if lhs_ndim == 3 or out_is_3d:
+    return "upstream"
+  # Plain 2D calls (including 2D partial_sum) stay on the fork until the forked kernels are removed (b/560195193).
+  return "fork"
+
+
+@functools.lru_cache(maxsize=64)
+def _jitted_fused_gmm(
+    module_ids: tuple[int, int, int],
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+    vmem_limit_bytes: int | None,
+    out_dtype: jnp.dtype,
+    maybe_quantize_lhs: bool,
+    zero_initialize: bool,
+    transpose_rhs: bool,
+):
+  """Returns a cached jax.jit-wrapped fused GMM callable so eager calls reuse the JIT cache."""
+  del module_ids
+  assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
+  fuser_tiles = tokamax_gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m)
+
+  def _fused_gmm(lhs_arr, rhs_arr, gs, r_scale, g_offset, l_scale):
+    assert gmm_fuser is not None
+    return gmm_fuser.gmm_v2_fusible(
+        lhs=lhs_arr.reshape(lhs_arr.shape[0], -1),
+        rhs=rhs_arr,
+        group_sizes=gs,
+        rhs_scale=r_scale,
+        group_offset=g_offset,
+        lhs_scale=l_scale,
+        tile_info=fuser_tiles,
+        vmem_limit_bytes=vmem_limit_bytes,
+        preferred_element_type=out_dtype,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        zero_initialize=zero_initialize,
+        transpose_rhs=transpose_rhs,
+    )
+
+  return jax.jit(op_fusion.fuse(_fused_gmm))
+
+
+@quantizations.without_qwix_interception
+def _call_gmm_v2(
+    *,
+    lhs: jnp.ndarray,
+    rhs: Any,
+    group_sizes: jnp.ndarray,
+    rhs_scale: jnp.ndarray | None = None,
+    group_offset: jnp.ndarray | None = None,
+    lhs_scale: jnp.ndarray | None = None,
+    partial_sum: jnp.ndarray | None = None,
+    tile_info: gmm_v2.TileSizes | Callable[..., gmm_v2.TileSizes],
+    preferred_element_type: jax.typing.DTypeLike,
+    maybe_quantize_lhs: bool = True,
+    zero_initialize: bool = True,
+    transpose_rhs: bool = False,
+    out_is_3d: bool = False,
+    tail_chunks: bool = False,
+) -> jnp.ndarray:
+  """Routes 3D GMM paths through upstream Tokamax gmm_fuser / gmm_v2 when available."""
+  if (fuser := gmm_fuser) is not None and (up_gmm := tokamax_gmm_v2) is not None and (fusion := op_fusion) is not None:
+    route = _gmm_route(
+        lhs.ndim,
+        out_is_3d,
+        partial_sum is not None,
+        tile_info,
+        tail_chunks,
+        k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
+    )
+    if route == "fuser":
+      assert not callable(tile_info)
+      fn = _jitted_fused_gmm(
+          (id(fuser), id(up_gmm), id(fusion)),
+          int(tile_info.tile_m),
+          int(tile_info.tile_k),
+          int(tile_info.tile_n),
+          _tpu_vmem_limit_bytes(),
+          jnp.dtype(preferred_element_type),
+          bool(maybe_quantize_lhs),
+          bool(zero_initialize),
+          bool(transpose_rhs),
+      )
+      out = fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset), lhs_scale)
+      return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
+    if route == "upstream":
+      assert not callable(tile_info)
+      ps_2d = _to_2d(partial_sum) if partial_sum is not None else None
+      out = up_gmm.gmm_v2(
+          lhs=_to_2d(lhs),
+          rhs=rhs,
+          group_sizes=group_sizes,
+          rhs_scale=rhs_scale,
+          partial_sum=ps_2d,
+          tile_info=_upstream_tiles(tile_info, up_gmm),
+          vmem_limit_bytes=_tpu_vmem_limit_bytes(),
+          preferred_element_type=jnp.dtype(preferred_element_type),
+          group_offset=_group_offset_1d(group_offset),
+          lhs_scale=lhs_scale,
+          maybe_quantize_lhs=maybe_quantize_lhs,
+          zero_initialize=zero_initialize,
+          transpose_rhs=transpose_rhs,
+      )
+      return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
+
+  fallback_tiles = gmm_v2.calculate_tiling if callable(tile_info) else tile_info
+  return gmm_v2.gmm_v2(
+      lhs=lhs,
+      rhs=rhs,
+      group_sizes=group_sizes,
+      rhs_scale=rhs_scale,
+      partial_sum=partial_sum,
+      tile_info=fallback_tiles,
+      preferred_element_type=preferred_element_type,
+      group_offset=group_offset,
+      lhs_scale=lhs_scale,
+      maybe_quantize_lhs=maybe_quantize_lhs,
+      zero_initialize=zero_initialize,
+      transpose_rhs=transpose_rhs,
+      out_is_3d=out_is_3d,
+      tail_chunks=tail_chunks,
+  )
+
+
 def _fwd_run_tokamax_v2(
     lhs: jnp.ndarray | qpl.QArray,
     rhs: jnp.ndarray | qpl.QArray,
@@ -600,7 +793,7 @@ def _fwd_run_tokamax_v2(
   else:
     fwd_tiling = gmm_v2.TileSizes(tile_m=tiling[0], tile_k=tiling[1], tile_n=tiling[2])
 
-  out = gmm_v2.gmm_v2(
+  out = _call_gmm_v2(
       lhs=lhs_operand,
       rhs=rhs_operand,
       group_sizes=group_sizes,
@@ -1168,7 +1361,7 @@ def _dlhs_run_tokamax_v2(
     lhs_scale_applied = lhs_scale is not None
     kernel_partial_sum = partial_sum
 
-  dlhs = gmm_v2.gmm_v2(
+  dlhs = _call_gmm_v2(
       lhs=dlhs_lhs,
       rhs=dlhs_rhs,
       group_sizes=group_sizes,
@@ -1339,6 +1532,136 @@ def _drhs_prepare_bwd_scale(drhs_dout: qpl.QArray) -> jnp.ndarray:
   return rhs_scale
 
 
+def _tgmm_route(
+    lhs_ndim: int,
+    rhs_ndim: int,
+    has_partial_sum: bool,
+    tile_info: gmm_v2.TileSizes | Callable[..., Any],
+    *,
+    k_dim: int | None = None,
+    n_dim: int | None = None,
+) -> Literal["fuser", "upstream", "fork"]:
+  """Selects the TGMM v2 execution backend route.
+
+  | Condition                                                        | Route      |
+  |------------------------------------------------------------------|------------|
+  | heuristic (callable) tile_info, or 2D lhs & 2D rhs               | "fork"     |
+  | 3D lhs or rhs, not partial_sum, explicit aligned tiles           | "fuser"    |
+  | 3D lhs or rhs with explicit tiles + partial_sum / unaligned      | "upstream" |
+  """
+  if callable(tile_info) or (lhs_ndim != 3 and rhs_ndim != 3):
+    # Plain 2D and heuristic calls stay on the fork until the forked kernels are removed (b/560195193).
+    return "fork"
+  if not has_partial_sum:
+    lhs_ok = lhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_k, k_dim)
+    rhs_ok = rhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_n, n_dim)
+    if lhs_ok and rhs_ok:
+      return "fuser"
+  return "upstream"
+
+
+@functools.lru_cache(maxsize=64)
+def _jitted_fused_tgmm(
+    module_ids: tuple[int, int, int],
+    num_actual_groups: int,
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+    vmem_limit_bytes: int | None,
+    out_dtype: jnp.dtype,
+):
+  """Returns a cached jax.jit-wrapped fused TGMM callable so eager calls reuse the JIT cache."""
+  del module_ids
+  assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
+  fuser_tiles = tokamax_gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m)
+
+  def _fused_tgmm(lhs_arr, rhs_arr, gs, r_scale, g_offset):
+    assert gmm_fuser is not None
+    return gmm_fuser.tgmm_v2_fusible(
+        lhs=_to_2d(lhs_arr),
+        rhs=_to_2d(rhs_arr),
+        group_sizes=gs,
+        num_actual_groups=num_actual_groups,
+        rhs_scale=r_scale,
+        group_offset=g_offset,
+        tile_info=fuser_tiles,
+        vmem_limit_bytes=vmem_limit_bytes,
+        preferred_element_type=out_dtype,
+    )
+
+  return jax.jit(op_fusion.fuse(_fused_tgmm))
+
+
+@quantizations.without_qwix_interception
+def _call_tgmm_v2(
+    *,
+    lhs: jnp.ndarray,
+    rhs: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    num_actual_groups: int,
+    rhs_scale: jnp.ndarray | None,
+    group_offset: jnp.ndarray | None,
+    partial_sum: jnp.ndarray | None,
+    preferred_element_type: jax.typing.DTypeLike,
+    tiling: tuple,
+    use_gmm_v2_heuristic_tiling: bool,
+) -> jnp.ndarray:
+  """Routes 3D DRHS TGMM through upstream Tokamax gmm_fuser / tgmm_v2 when available."""
+  explicit_tiles = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
+  tile_info = tgmm_v2.calculate_tgmm_tiling if use_gmm_v2_heuristic_tiling else explicit_tiles
+  if (
+      (fuser := gmm_fuser) is not None
+      and (up_gmm := tokamax_gmm_v2) is not None
+      and (up_tgmm := tokamax_tgmm_v2) is not None
+      and (fusion := op_fusion) is not None
+  ):
+    route = _tgmm_route(
+        lhs.ndim,
+        rhs.ndim,
+        partial_sum is not None,
+        tile_info,
+        k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
+        n_dim=rhs.shape[1] * rhs.shape[2] if rhs.ndim == 3 else None,
+    )
+    if route == "fuser":
+      fn = _jitted_fused_tgmm(
+          (id(fuser), id(up_gmm), id(fusion)),
+          int(num_actual_groups),
+          int(explicit_tiles.tile_m),
+          int(explicit_tiles.tile_k),
+          int(explicit_tiles.tile_n),
+          _tpu_vmem_limit_bytes(),
+          jnp.dtype(preferred_element_type),
+      )
+      return fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset))
+    if route == "upstream":
+      return up_tgmm.tgmm_v2(
+          lhs=_to_2d(lhs),
+          rhs=_to_2d(rhs),
+          group_sizes=group_sizes,
+          num_actual_groups=num_actual_groups,
+          rhs_scale=rhs_scale,
+          partial_sum=partial_sum,
+          preferred_element_type=jnp.dtype(preferred_element_type),
+          group_offset=_group_offset_1d(group_offset),
+          tile_info=_upstream_tiles(explicit_tiles, up_gmm),
+          vmem_limit_bytes=_tpu_vmem_limit_bytes(),
+      )
+
+  return tgmm_v2.tgmm_v2(
+      lhs=lhs,
+      rhs=rhs,
+      group_sizes=group_sizes,
+      num_actual_groups=num_actual_groups,
+      rhs_scale=rhs_scale,
+      partial_sum=partial_sum,
+      precision=jax.lax.Precision.DEFAULT,
+      preferred_element_type=preferred_element_type,
+      group_offset=group_offset,
+      tile_info=tile_info,
+  )
+
+
 def _drhs_run_tokamax_v2(
     drhs_dout: jnp.ndarray | qpl.QArray,
     lhs: jnp.ndarray,
@@ -1358,22 +1681,17 @@ def _drhs_run_tokamax_v2(
   if isinstance(drhs_dout, qpl.QArray):
     rhs_scale = _drhs_prepare_bwd_scale(drhs_dout)
 
-  if use_gmm_v2_heuristic_tiling:
-    drhs_tiling = tgmm_v2.calculate_tgmm_tiling
-  else:
-    drhs_tiling = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
-
-  return tgmm_v2.tgmm_v2(
+  return _call_tgmm_v2(
       lhs=drhs_lhs,
       rhs=drhs_rhs,
       group_sizes=group_sizes,
       num_actual_groups=num_actual_groups,
       rhs_scale=rhs_scale,
-      partial_sum=partial_sum,
-      precision=jax.lax.Precision.DEFAULT,
-      preferred_element_type=rhs_dtype,
       group_offset=group_offset,
-      tile_info=drhs_tiling,
+      partial_sum=partial_sum,
+      preferred_element_type=rhs_dtype,
+      tiling=tiling,
+      use_gmm_v2_heuristic_tiling=use_gmm_v2_heuristic_tiling,
   )
 
 

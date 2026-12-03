@@ -41,6 +41,7 @@ class _Config:
   indexer_sparse_training: bool = False
   indexer_loss_scaling_factor: float = 0.0
   num_vocab_tiling: int = 1
+  ce_bf16_logits_residual: bool = False
   num_experts: int = 1
   routed_bias: bool = False
   routed_bias_update_rate: float = 0.0
@@ -166,6 +167,13 @@ class PreTrainLossMaskTest(unittest.TestCase):
     model = _UniformNnxDecoder(self.config.vocab_size)
 
     with self.assertRaisesRegex(ValueError, "would leak"):
+      pre_train.loss_fn(model, self.config, _make_data(), None, None, is_train=True)
+
+  def test_causal_loss_rejects_full_bidirectional_attention(self):
+    self.config.attention_type = "full"
+    model = _UniformNnxDecoder(self.config.vocab_size)
+
+    with self.assertRaisesRegex(ValueError, "bidirectional.*would leak"):
       pre_train.loss_fn(model, self.config, _make_data(), None, None, is_train=True)
 
   def test_block_diffusion_requires_all_explicit_masks(self):

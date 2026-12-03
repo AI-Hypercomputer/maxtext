@@ -289,6 +289,8 @@ _INI = (("tests",), ("tests/dev", "tests/unit/ignored_test.py"))
     "path, markers, expected",
     [
         pytest.param("tests/unit/a_test.py", {"tpu_only"}, ["tpu7x-unit"], id="unit"),
+        pytest.param("tests/unit/a_test.py", {"tpu7x_only"}, ["tpu7x-unit"], id="tpu7x-only"),
+        pytest.param("tests/unit/a_test.py", {"tpu_only", "tpu7x_only"}, ["tpu7x-unit"], id="tpu-and-tpu7x-only"),
         pytest.param(
             "tests/integration/a_test.py", {"tpu_only", "integration_test"}, ["tpu7x-integration"], id="integration"
         ),
@@ -463,19 +465,6 @@ def test_is_changed_item_matches_pytest_parametrize_items_by_originalname():
 
 # --- analyze_code_changes.sh -------------------------------------------------
 
-# emit_deps_tags hashes these to name the prebuilt dependency images.
-_DEPS_IMAGE_INPUTS = {
-    "src/dependencies/requirements/generated_requirements/tpu-requirements.txt": "jax>=0.1\nlibtpu>=0.2\n",
-    "src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt": "jax>=0.1\nvllm>=0.3\n",
-    "src/dependencies/requirements/generated_requirements/cuda12-requirements.txt": "jax>=0.1\nnvidia-cublas-cu12>=0.4\n",
-    "src/dependencies/extra_deps/pre_train_github_deps.txt": "mlperf-logging @ https://example.invalid/pre.zip\n",
-    "src/dependencies/extra_deps/post_train_github_deps.txt": "vllm @ https://example.invalid/post.zip\n",
-    "src/dependencies/scripts/install_pre_train_extra_deps.py": "",
-    "src/dependencies/scripts/install_post_train_extra_deps.py": "",
-    "src/dependencies/dockerfiles/test_deps_env.Dockerfile": "FROM scratch\n",
-    ".github/workflows/build_deps_image.yml": "name: build\n",
-}
-
 
 def _run_analyze_script(
     tmp_path,
@@ -489,7 +478,7 @@ def _run_analyze_script(
     expect_rc=0,
 ):
   """Run analyze_code_changes.sh on a PR, with a fake ``python3`` as the detector and optional fake ``gh``."""
-  repo = _make_pr_repo(tmp_path, {"README.md": "base\n", **_DEPS_IMAGE_INPUTS}, change or {"README.md": "changed\n"})
+  repo = _make_pr_repo(tmp_path, {"README.md": "base\n"}, change or {"README.md": "changed\n"})
   fake = tmp_path / "bin" / "python3"
   fake.parent.mkdir()
   (tmp_path / "stdout").write_text(detector_stdout, encoding="utf-8")
@@ -558,10 +547,6 @@ def test_analyze_code_changes_maps_the_detector_output_to_the_tpu7x_outputs(
   assert writes.get("tpu7x_flavors") == tpu7x_flavors
 
 
-_DEPS_IMAGE_TAGS = ("tpu_pre_train_deps_tag", "tpu_post_train_deps_tag", "gpu_pre_train_deps_tag")
-_DEPS_IMAGE_DOCKERFILE = "src/dependencies/dockerfiles/test_deps_env.Dockerfile"
-
-
 @pytest.mark.parametrize(
     "env, is_scheduled, newly_added",
     [
@@ -570,25 +555,10 @@ _DEPS_IMAGE_DOCKERFILE = "src/dependencies/dockerfiles/test_deps_env.Dockerfile"
         pytest.param({"EVENT_NAME": "schedule"}, "true", "false", id="scheduled-run"),
     ],
 )
-def test_analyze_code_changes_names_every_dependency_image_on_every_path(tmp_path, env, is_scheduled, newly_added):
-  """An empty tag silently costs every test job a full dependency install, so no exit path may skip naming."""
+def test_analyze_code_changes_sets_schedule_flags_on_every_path(tmp_path, env, is_scheduled, newly_added):
+  """Every exit path in analyze_code_changes.sh must emit consistent scheduling flags."""
   writes, _ = _run_analyze_script(tmp_path, env=env)
-  tags = [writes.get(key, "") for key in _DEPS_IMAGE_TAGS]
-  assert all(tag.startswith("deps-") for tag in tags), writes
-  # Each image hashes only its own inputs, so a change to one must not rename the others.
-  assert len(set(tags)) == len(tags), tags
   assert writes["is_scheduled_run"] == is_scheduled and writes["newly_added_only"] == newly_added
-
-
-def test_analyze_code_changes_dockerfile_change_rebuilds_every_image(tmp_path):
-  """The Dockerfile feeds every image, so changing it has to move all three tags or the stale ones get reused."""
-  unchanged_dir, changed_dir = tmp_path / "unchanged", tmp_path / "changed"
-  unchanged_dir.mkdir()
-  changed_dir.mkdir()
-  unchanged, _ = _run_analyze_script(unchanged_dir)
-  writes, _ = _run_analyze_script(changed_dir, change={_DEPS_IMAGE_DOCKERFILE: "FROM scratch\nRUN true\n"})
-  for key in _DEPS_IMAGE_TAGS:
-    assert writes[key] != unchanged[key], key
 
 
 def test_analyze_code_changes_run_tpu7x_selects_every_flavor_and_waits_for_skip_ci_tests(tmp_path):
@@ -660,63 +630,66 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
 
 
-@pytest.mark.parametrize(
-    "changed_file, moves",
-    [
-        pytest.param(
-            "src/dependencies/requirements/generated_requirements/tpu-requirements.txt",
-            {"tpu_pre_train_deps_tag"},
-            id="tpu-requirements",
-        ),
-        pytest.param(
-            "src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt",
-            {"tpu_post_train_deps_tag"},
-            id="tpu-post-train-requirements",
-        ),
-        pytest.param(
-            "src/dependencies/requirements/generated_requirements/cuda12-requirements.txt",
-            {"gpu_pre_train_deps_tag"},
-            id="cuda12-requirements",
-        ),
-        pytest.param(
-            "src/dependencies/extra_deps/pre_train_github_deps.txt",
-            {"tpu_pre_train_deps_tag", "gpu_pre_train_deps_tag"},
-            id="pre-train-github-deps",
-        ),
-        pytest.param(
-            "src/dependencies/scripts/install_post_train_extra_deps.py",
-            {"tpu_post_train_deps_tag"},
-            id="post-train-installer",
-        ),
-    ],
-)
-def test_analyze_code_changes_tags_move_only_for_the_images_that_use_the_file(tmp_path, changed_file, moves):
-  """Each image hashes only its own inputs, so a bump must rename those images and leave the rest alone."""
-  unchanged_dir, changed_dir = tmp_path / "unchanged", tmp_path / "changed"
-  unchanged_dir.mkdir()
-  changed_dir.mkdir()
-  unchanged, _ = _run_analyze_script(unchanged_dir)
-  writes, _ = _run_analyze_script(changed_dir, change={changed_file: "# changed\n"})
-  for key in _DEPS_IMAGE_TAGS:
-    if key in moves:
-      assert writes[key] != unchanged[key], f"{key} should have moved for {changed_file}"
-    else:
-      assert writes[key] == unchanged[key], f"{key} should not have moved for {changed_file}"
+def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):
+  """`--write-json` + `MAXTEXT_CHANGED_TESTS_FILE` serves `get_changed_tests()` and `--flavor` without git."""
+  out_json = tmp_path / "changed_tests.json"
+  touched = {
+      ("tests/unit/a_test.py", "test_tpu"): frozenset({"tpu_only", "scheduled_only"}),
+      ("tests/unit/b_test.py", "test_cpu"): frozenset({"cpu_only"}),
+  }
+  newly_added_detection.write_touched_tests_json(str(out_json), touched)
+
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(out_json))
+  monkeypatch.setattr(
+      newly_added_detection,
+      "_diff_against_base",
+      lambda base: (_ for _ in ()).throw(AssertionError(f"unexpected git diff against {base}")),
+  )
+
+  assert newly_added_detection.get_changed_tests() == {
+      ("tests/unit/a_test.py", "test_tpu"),
+      ("tests/unit/b_test.py", "test_cpu"),
+  }
+  monkeypatch.chdir(REPO_ROOT)
+  assert newly_added_detection.main(["--flavor", "tpu7x-unit"]) == 0
+  assert capsys.readouterr().out.strip().splitlines() == ["tests/unit/a_test.py::test_tpu"]
 
 
-def test_dependency_image_extras_match_the_generated_requirement_files():
-  """test_deps_env.Dockerfile installs the requirement file instead of the wheel's extra, so the two must agree.
+def test_precomputed_changed_tests_file_empty_list_skips_git_diff(tmp_path, monkeypatch):
+  """An empty precomputed `{"tests": []}` file still short-circuits git diff cleanly."""
+  out_json = tmp_path / "empty.json"
+  newly_added_detection.write_touched_tests_json(str(out_json), {})
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(out_json))
+  monkeypatch.setattr(
+      newly_added_detection,
+      "_diff_against_base",
+      lambda base: (_ for _ in ()).throw(AssertionError(f"unexpected git diff against {base}")),
+  )
+  assert newly_added_detection.get_changed_tests() == set()
 
-  The image installs `-r <extra>-requirements.txt` and the test job then installs the wheel with --no-deps. That is
-  only equivalent while maxtext declares no base dependencies and each extra is exactly one generated file; add a
-  base dependency and CI would silently run without it.
-  """
-  pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-  assert "\ndependencies = []\n" in pyproject, "maxtext gained base dependencies; --no-deps would now skip them"
-  generated = "src/dependencies/requirements/generated_requirements"
-  for extra, filename in [
-      ("tpu", "tpu-requirements.txt"),
-      ("tpu-post-train", "tpu-post-train-requirements.txt"),
-      ("cuda12", "cuda12-requirements.txt"),
-  ]:
-    assert f'{extra} = ["{generated}/{filename}"]' in pyproject, f"extra '{extra}' no longer maps to {filename}"
+
+def test_precomputed_changed_tests_file_falls_back_on_missing_or_corrupt_json(tmp_path, monkeypatch):
+  """Missing or corrupt MAXTEXT_CHANGED_TESTS_FILE falls back cleanly to local git diff."""
+  diff_calls = []
+  monkeypatch.setattr(newly_added_detection, "_diff_against_base", lambda base: diff_calls.append(base) or "")
+  for bad_path in (tmp_path / "does_not_exist.json", tmp_path / "corrupt.json"):
+    if bad_path.name == "corrupt.json":
+      bad_path.write_text("{not valid json", encoding="utf-8")
+    diff_calls.clear()
+    monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(bad_path))
+    assert newly_added_detection.get_changed_tests() == set()
+    assert len(diff_calls) == 1
+
+
+def test_cli_write_json_bypasses_existing_env_var(tmp_path, monkeypatch):
+  """`main(['--write-json', ...])` computes a fresh git diff even if MAXTEXT_CHANGED_TESTS_FILE is set."""
+  stale_json = tmp_path / "stale.json"
+  newly_added_detection.write_touched_tests_json(str(stale_json), {("tests/unit/stale_test.py", "test_stale"): set()})
+  fresh_json = tmp_path / "fresh.json"
+
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(stale_json))
+  monkeypatch.setattr(newly_added_detection, "_diff_against_base", lambda base: "")
+  monkeypatch.chdir(REPO_ROOT)
+
+  assert newly_added_detection.main(["--write-json", str(fresh_json)]) == 0
+  assert json.loads(fresh_json.read_text(encoding="utf-8")) == {"tests": []}

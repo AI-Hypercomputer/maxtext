@@ -16,7 +16,7 @@
 
 import functools
 import math
-from typing import Callable, Literal, NamedTuple, Sequence
+from typing import Any, Callable, Literal, NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -384,25 +384,6 @@ def scale_by_muon(
     else:
       mu_hat = optax.tree.bias_correction(mu, beta, count_inc)
 
-    def orthogonalize_leaf(
-        leaf: jax.Array | optax.MaskedNode,
-        dim_nums: ShardedMuonDimensionNumbers | optax.MaskedNode | None,
-    ) -> jax.Array | optax.MaskedNode:
-      """Orthogonalize a single leaf tensor."""
-      if isinstance(leaf, optax.MaskedNode) or isinstance(dim_nums, optax.MaskedNode):
-        return optax.MaskedNode()
-      if dim_nums is None:
-        dim_nums = ShardedMuonDimensionNumbers()
-      return orthogonalize(
-          x=leaf,
-          ns_coeffs=state.ns_coeffs,
-          ns_steps=ns_steps,
-          precond_fn=precond_fn,
-          ns_step_fn=ns_step_fn,
-          dim_nums=dim_nums,
-          use_all_to_all=use_all_to_all,
-      )
-
     if callable(weight_dimension_numbers):
       resolved_dim_nums = weight_dimension_numbers(updates)
     elif weight_dimension_numbers is None:
@@ -410,15 +391,20 @@ def scale_by_muon(
     else:
       resolved_dim_nums = weight_dimension_numbers
 
-    def is_leaf(x):
-      return x is None or isinstance(x, (ShardedMuonDimensionNumbers, optax.MaskedNode))
-
-    updates = jax.tree.map(
-        orthogonalize_leaf,
-        mu_hat,
-        resolved_dim_nums,
-        is_leaf=is_leaf,
-    )
+    packed_items, unpack_fn = _pack_leaves(mu_hat, resolved_dim_nums, use_all_to_all=use_all_to_all)
+    orthogonalized = [
+        orthogonalize(
+            x=x,
+            ns_coeffs=state.ns_coeffs,
+            ns_steps=ns_steps,
+            precond_fn=precond_fn,
+            ns_step_fn=ns_step_fn,
+            dim_nums=dim_nums,
+            use_all_to_all=use_all_to_all,
+        )
+        for x, dim_nums in packed_items
+    ]
+    updates = unpack_fn(orthogonalized)
 
     if adaptive:
       # Scale the orthogonalized updates by the dual norm of the original
@@ -445,7 +431,7 @@ def scale_by_muon(
           return reshape_utils.reshard_or_constrain(res, sharding) if sharding is not None else res
         return jnp.sum(x * y) * y
 
-      updates = jax.tree.map(scale_by_dual_norm, mu_hat, updates, resolved_dim_nums, is_leaf=is_leaf)
+      updates = jax.tree.map(scale_by_dual_norm, mu_hat, updates, resolved_dim_nums, is_leaf=_is_muon_leaf)
 
     # Downcast mu to the desired dtype
     mu = jax.tree.map(lambda x: x.astype(mu_dtype), mu)
@@ -456,6 +442,59 @@ def scale_by_muon(
     )
 
   return optax.GradientTransformation(init_fn, update_fn)
+
+
+def _is_muon_leaf(x: Any) -> bool:
+  return x is None or isinstance(x, (ShardedMuonDimensionNumbers, optax.MaskedNode))
+
+
+def _pack_leaves(
+    tree: optax.Updates,
+    resolved_dim_nums: Any,
+    use_all_to_all: bool = True,
+) -> tuple[
+    list[tuple[jax.Array, ShardedMuonDimensionNumbers]],
+    Callable[[Sequence[jax.Array]], optax.Updates],
+]:
+  """Flattens `tree` and delegates padded-leaf packing to `reshape_utils`."""
+  leaves, treedef = jax.tree.flatten(tree, is_leaf=_is_muon_leaf)
+  dim_nums_list = treedef.flatten_up_to(resolved_dim_nums)
+
+  out_template: list[jax.Array | optax.MaskedNode | None] = [None] * len(leaves)
+  packable_indices: list[int] = []
+  packable_raw: list[reshape_utils.TensorWithAxes] = []
+  passthrough_indices: list[int] = []
+  passthrough_items: list[tuple[jax.Array, ShardedMuonDimensionNumbers]] = []
+
+  for idx, (leaf, dim_nums) in enumerate(zip(leaves, dim_nums_list)):
+    if isinstance(leaf, optax.MaskedNode) or isinstance(dim_nums, optax.MaskedNode):
+      out_template[idx] = optax.MaskedNode()
+      continue
+    if dim_nums is None:
+      dim_nums = ShardedMuonDimensionNumbers()
+    if use_all_to_all and not isinstance(dim_nums.split_output_chunks, bool) and dim_nums.split_output_chunks == 1:
+      packable_indices.append(idx)
+      packable_raw.append((leaf, *_normalize_axes(leaf, dim_nums), dim_nums.sharding))
+    else:
+      passthrough_indices.append(idx)
+      passthrough_items.append((leaf, dim_nums))
+
+  packed_raw, unpack_packable = reshape_utils.pack_compatible_tensors(packable_raw)
+  packed_items = [
+      (x, ShardedMuonDimensionNumbers(reduction_axis=red_ax, output_axis=out_ax, sharding=sharding))
+      for x, red_ax, out_ax, sharding in packed_raw
+  ] + passthrough_items
+  num_packed = len(packed_raw)
+
+  def unpack_fn(orthogonalized: Sequence[jax.Array]) -> optax.Updates:
+    out_leaves = list(out_template)
+    for idx, leaf_out in zip(packable_indices, unpack_packable(orthogonalized[:num_packed])):
+      out_leaves[idx] = leaf_out
+    for idx, leaf_out in zip(passthrough_indices, orthogonalized[num_packed:]):
+      out_leaves[idx] = leaf_out
+    return jax.tree.unflatten(treedef, out_leaves)
+
+  return packed_items, unpack_fn
 
 
 def get_reshape_fns(

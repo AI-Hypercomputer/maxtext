@@ -37,6 +37,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 from typing import Any, Callable, overload
 from etils import epath
 from flax import nnx
@@ -60,6 +61,8 @@ from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils, maxtext_utils_nnx, sharding
 import numpy as np
 from orbax import checkpoint as ocp
+
+_OrbaxStepMetadata = ocp.metadata.StepMetadata
 
 try:
   from orbax.checkpoint.metadata import ArrayMetadata as _OrbaxArrayMetadata
@@ -735,16 +738,21 @@ def create_model(
   """Instantiates and returns the model object, sharded across the mesh."""
   if config.use_m3_model:
     from maxtext.m3 import models as m3_models  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import remat as m3_remat  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra import scan as m3_scan  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra.named_scopes import add_named_scopes  # pylint: disable=import-outside-toplevel
 
     m3_models.validate_attention_config(config, mesh=mesh)
+    m3_models.validate_model_moe_config(config, mesh=mesh)
     with m3_models.enter_mesh_scope(
         mesh if jax.sharding.get_abstract_mesh().empty else None,
         shard_mode=getattr(config, "shard_mode", "auto"),
     ):
       model = m3_models.create_model(config, mesh, rngs=rngs, quant_mode_str=quant_mode_str)
       model = m3_scan.maybe_apply_scan(model, config)
+      model = m3_remat.maybe_apply_remat(model, config, model_mode=model_mode)
+      if model_mode == MODEL_MODE_TRAIN:
+        m3_remat.check_model_tags(model, config, mesh=mesh)
       if getattr(config, "quantization", "") and m3_models.ambient_mesh_is_explicit():
         raise ValueError(
             "quantization is not supported with shard_mode='explicit' yet: qwix drops out_sharding on quantized "
@@ -1124,6 +1132,248 @@ def _load_safetensors_dynamic(model, sharded_state, config):
   nnx.update(model, restored_state.filter(lambda path, var: not isinstance(var.get_value(), jax.ShapeDtypeStruct)))
 
 
+_PATHWAYS_REGISTRY_LOCK = threading.Lock()
+_PATHWAYS_PERSISTENCE_ARRAY_HANDLER_NAMES = frozenset(
+    {
+        "CloudPathwaysArrayHandler",
+        "PathwaysPersistenceArrayHandler",
+    }
+)
+
+
+def _snapshot_global_type_handlers() -> list[tuple[Any, Any]]:
+  """Returns a snapshot of all handlers in Orbax's global type registry."""
+  handlers = []
+  for handler_type in ocp.type_handlers.supported_types():
+    handlers.append(
+        (handler_type, ocp.type_handlers.get_type_handler(handler_type)),
+    )
+  return handlers
+
+
+def _is_pathways_backend() -> bool:
+  """Returns whether any JAX device runs on a Pathways client or runtime."""
+  clients = [getattr(device, "client", None) for device in jax.devices()]
+  return any(hasattr(client, "pathways") or getattr(client, "runtime_type", None) == "pathways" for client in clients)
+
+
+def _create_pathways_registry(
+    config: Any,
+    *,
+    use_ocdbt: bool | None = None,
+    use_zarr3: bool | None = None,
+) -> ocp.type_handlers.TypeHandlerRegistry | None:
+  """Builds a scoped Pathways TypeHandlerRegistry that restores on the workers.
+
+  Colocated Python (`colocated_python_checkpointing`) reads OCDBT, Zarr3 and
+  plain Zarr v2 checkpoints. Pathways persistence only reads plain Zarr v2.
+
+  Args:
+    config: MaxText configuration containing checkpoint storage flags.
+    use_ocdbt: Effective OCDBT setting for the checkpoint being restored, or
+      ``None`` to fall back to ``config.checkpoint_storage_use_ocdbt``.
+    use_zarr3: Effective Zarr3 setting for the checkpoint being restored, or
+      ``None`` to fall back to ``config.checkpoint_storage_use_zarr3``.
+
+  Returns:
+    A checkpointer-scoped ``TypeHandlerRegistry`` configured with Pathways
+    handlers, or ``None`` when the checkpoint is OCDBT or Zarr3 and colocated
+    Python is off, when no Pathways client/runtime is active, or when Pathways
+    handler registration fails.
+  """
+  effective_use_ocdbt = config.checkpoint_storage_use_ocdbt if use_ocdbt is None else use_ocdbt
+  effective_use_zarr3 = config.checkpoint_storage_use_zarr3 if use_zarr3 is None else use_zarr3
+  use_colocated = getattr(config, "colocated_python_checkpointing", False)
+  if (effective_use_ocdbt or effective_use_zarr3) and not use_colocated:
+    return None
+  if not _is_pathways_backend():
+    return None
+  with _PATHWAYS_REGISTRY_LOCK:
+    previous_handlers = _snapshot_global_type_handlers()
+    try:
+      checkpointing_impl = ocp.pathways.CheckpointingImpl.from_options(
+          use_colocated_python=use_colocated,
+          use_persistence_array_handler=True,
+      )
+      # Keep `use_single_replica_array_handler=False`: `from_pretrained` builds
+      # `ArrayRestoreArgs` via `construct_restore_args`, whereas
+      # `SingleReplicaArrayHandler` requires `SingleReplicaArrayRestoreArgs`.
+      ocp.pathways.register_type_handlers(
+          use_single_replica_array_handler=False,
+          checkpointing_impl=checkpointing_impl,
+      )
+      pathways_handlers = _snapshot_global_type_handlers()
+      return ocp.type_handlers.create_type_handler_registry(*pathways_handlers)
+    except (ImportError, NotImplementedError, ValueError, RuntimeError) as exc:
+      max_logging.log(
+          f"Falling back to default Orbax array handler on Pathways: {exc}",
+      )
+      return None
+    finally:
+      for handler_type, handler in previous_handlers:
+        ocp.type_handlers.register_type_handler(
+            handler_type,
+            handler,
+            override=True,
+        )
+
+
+def _is_conversion_host(multiprocessing_options: ocp.options.MultiprocessingOptions | None) -> bool:
+  """Returns whether this process should run on-the-fly HF->Orbax conversion."""
+  if multiprocessing_options is None or multiprocessing_options.active_processes is None:
+    return jax.process_index() == 0
+  active_processes = multiprocessing_options.active_processes
+  if not active_processes:
+    raise ValueError("active_processes must be non-empty.")
+  primary_host = multiprocessing_options.primary_host
+  if primary_host is not None and primary_host not in active_processes:
+    raise ValueError(f"primary_host={primary_host} must be in active_processes={sorted(active_processes)}.")
+  converter_host = primary_host if primary_host is not None else min(active_processes)
+  return ocp.multihost.is_primary_host(converter_host)
+
+
+def _sync_conversion_processes(multiprocessing_options: ocp.options.MultiprocessingOptions | None) -> None:
+  """Waits for all processes participating in on-the-fly conversion to reach the barrier."""
+  barrier_name = "from_pretrained_convert_checkpoint"
+  if multiprocessing_options is not None and multiprocessing_options.active_processes is not None:
+    ocp.multihost.sync_global_processes(
+        ocp.multihost.unique_barrier_key(barrier_name, prefix=multiprocessing_options.barrier_sync_key_prefix),
+        processes=multiprocessing_options.active_processes,
+    )
+  else:
+    jax.experimental.multihost_utils.sync_global_devices(barrier_name)
+
+
+def _build_pretrained_restore_type_handler_registry(
+    config: Any,
+    *,
+    use_ocdbt: bool,
+    use_zarr3: bool,
+) -> ocp.type_handlers.TypeHandlerRegistry | None:
+  """Builds a scoped TypeHandlerRegistry for `load_parameters_path`.
+
+  - Colocated Python (`colocated_python_checkpointing=True`) with any format,
+    or plain Zarr v2 with Pathways persistence: attaches a scoped Pathways
+    registry so TPU workers read shards directly from storage without staging
+    through controller host RAM.
+  - OCDBT or Zarr3 without colocated Python: Pathways persistence handlers
+    (`CloudPathwaysArrayHandler`, `PathwaysPersistenceArrayHandler`) only read
+    plain Zarr v2 `.zarray` files and fail on OCDBT/Zarr3. If one is registered
+    globally (e.g. via `ENABLE_PATHWAYS_PERSISTENCE=1`), returns a scoped
+    registry substituting standard `ArrayHandler` for `jax.Array` without
+    mutating the global registry used by training saves. On Pathways this
+    restores through the controller, so it logs a warning.
+
+  Args:
+    config: MaxText configuration containing checkpoint storage flags.
+    use_ocdbt: Effective OCDBT flag detected for `load_parameters_path`.
+    use_zarr3: Effective Zarr3 flag detected for `load_parameters_path`.
+
+  Returns:
+    A checkpointer-scoped ``TypeHandlerRegistry`` for the detected checkpoint
+    format, or ``None`` to use Orbax's global registry unchanged.
+  """
+  registry = _create_pathways_registry(config, use_ocdbt=use_ocdbt, use_zarr3=use_zarr3)
+  if registry is not None or not (use_ocdbt or use_zarr3):
+    return registry
+
+  handler_name = type(ocp.type_handlers.get_type_handler(jax.Array)).__name__
+  has_persistence_handler = handler_name in _PATHWAYS_PERSISTENCE_ARRAY_HANDLER_NAMES
+  if has_persistence_handler or _is_pathways_backend():
+    max_logging.warning(
+        f"load_parameters_path uses use_ocdbt={use_ocdbt}, use_zarr3={use_zarr3}, which Pathways persistence cannot"
+        " read. Restoring it with the standard Orbax ArrayHandler, which reads through the controller: this is slow"
+        " and can exhaust controller memory for large models. Set colocated_python_checkpointing=True to restore on"
+        " the workers."
+    )
+  if not has_persistence_handler:
+    return None
+  handlers = [
+      (ty, ocp.type_handlers.ArrayHandler() if ty is jax.Array else handler)
+      for ty, handler in _snapshot_global_type_handlers()
+  ]
+  return ocp.type_handlers.create_type_handler_registry(*handlers)
+
+
+def _create_pretrained_restore_checkpointer(
+    config: Any,
+    *,
+    use_ocdbt: bool,
+    use_zarr3: bool,
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
+) -> ocp.Checkpointer:
+  """Creates an Orbax checkpointer for `load_parameters_path`."""
+  restore_registry = _build_pretrained_restore_type_handler_registry(
+      config,
+      use_ocdbt=use_ocdbt,
+      use_zarr3=use_zarr3,
+  )
+  handler_kwargs: dict[str, Any] = {
+      "restore_concurrent_gb": config.checkpoint_storage_concurrent_gb,
+      "save_concurrent_gb": config.checkpoint_storage_concurrent_gb,
+      "use_ocdbt": use_ocdbt,
+      "use_zarr3": use_zarr3,
+  }
+  if restore_registry is not None:
+    handler_kwargs["type_handler_registry"] = restore_registry
+  checkpointer_kwargs: dict[str, Any] = {}
+  if multiprocessing_options is not None:
+    handler_kwargs["multiprocessing_options"] = multiprocessing_options
+    checkpointer_kwargs["multiprocessing_options"] = multiprocessing_options
+  return ocp.Checkpointer(ocp.PyTreeCheckpointHandler(**handler_kwargs), **checkpointer_kwargs)
+
+
+def _resolve_pretrained_restore_checkpointer_and_metadata(
+    config: Any,
+    *,
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
+) -> tuple[ocp.Checkpointer, Any]:
+  """Resolves an Orbax checkpointer for `load_parameters_path`.
+
+  Training runs with `ENABLE_PATHWAYS_PERSISTENCE=1` set
+  `checkpoint_storage_use_ocdbt=False` and `checkpoint_storage_use_zarr3=False`
+  for training saves, while the read-only pretrained checkpoint at
+  `load_parameters_path` may use OCDBT and/or Zarr3. Detecting OCDBT from
+  `manifest.ocdbt` and Zarr3 from `_METADATA` decouples pretrained restore from
+  training save settings.
+
+  Args:
+    config: MaxText configuration containing `load_parameters_path` and
+      checkpoint storage settings.
+    multiprocessing_options: Optional Orbax multiprocessing options for
+      restoring `load_parameters_path`.
+
+  Returns:
+    A ``(checkpointer, metadata)`` tuple configured for the on-disk format of
+    ``config.load_parameters_path``.
+  """
+  ckpt_path = epath.Path(config.load_parameters_path)
+  detected_ocdbt = ocp.type_handlers.is_ocdbt_checkpoint(ckpt_path)
+  restore_use_ocdbt = detected_ocdbt if isinstance(detected_ocdbt, bool) else config.checkpoint_storage_use_ocdbt
+  restore_use_zarr3 = config.checkpoint_storage_use_zarr3
+  ckptr = _create_pretrained_restore_checkpointer(
+      config,
+      use_ocdbt=restore_use_ocdbt,
+      use_zarr3=restore_use_zarr3,
+      multiprocessing_options=multiprocessing_options,
+  )
+  metadata = ckptr.metadata(config.load_parameters_path)
+  if (
+      isinstance(metadata, _OrbaxStepMetadata)
+      and metadata.item_metadata is not None
+      and not isinstance(metadata.item_metadata, dict)
+  ):
+    meta_zarr3 = metadata.item_metadata.use_zarr3
+    if meta_zarr3 is not None and meta_zarr3 != restore_use_zarr3:
+      ckptr = _create_pretrained_restore_checkpointer(
+          config,
+          use_ocdbt=restore_use_ocdbt,
+          use_zarr3=meta_zarr3,
+          multiprocessing_options=multiprocessing_options,
+      )
+  return ckptr, metadata
+
+
 # pylint: disable=too-many-positional-arguments
 def from_pretrained(
     config,
@@ -1135,12 +1385,18 @@ def from_pretrained(
     tokenizer_pad_id=None,
     *,
     quant_mode_str: str = "train",
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
 ):
   """Creates a NNX model with sharded parameters, possibly loading from a checkpoint.
 
   `quant_mode_str` is forwarded to model construction. Pass `"serve"` when
   loading a pre-quantized checkpoint so AQT layers materialize the on-disk
   scale factors instead of full-precision kernels.
+
+  `multiprocessing_options` configures Orbax checkpoint restoration for
+  `load_parameters_path` and on-the-fly `convert_checkpoint_if_possible`
+  conversion (running conversion on `primary_host` and scoping the barrier to
+  `active_processes`). None keeps all-process defaults.
   """
   original_mesh = mesh
   loads_safetensors_dynamic = config.source_checkpoint_layout == "safetensors_dynamic"
@@ -1154,10 +1410,10 @@ def from_pretrained(
             " huggingface-cli) when not providing a pre-existing checkpoint"
         )
 
-      # Only process 0 performs the conversion; other processes wait at the barrier below.
+      # Only one process performs the conversion; other participating processes wait at the barrier below.
       # Otherwise every host would race to download from HF and concurrently write the same
       # GCS checkpoint, wasting work and risking corruption.
-      if jax.process_index() == 0:
+      if _is_conversion_host(multiprocessing_options):
         max_logging.warning("Checkpoint path is not provided, converting checkpoint to orbax format for MaxText")
 
         # This is an empirically derived value. This simulated devices is needed such that orbax creates multiple
@@ -1194,7 +1450,7 @@ def from_pretrained(
         except subprocess.CalledProcessError as e:
           raise RuntimeError(f"Checkpoint conversion failed with exit code {e.returncode}") from e
 
-      jax.experimental.multihost_utils.sync_global_devices("from_pretrained_convert_checkpoint")
+      _sync_conversion_processes(multiprocessing_options)
     load_parameters_path = epath.Path(config.base_output_directory) / "0" / "items"
     # Create a copied Pydantic model with the updated values
     pydantic_config = getattr(config, "_pydantic_config", config)
@@ -1230,22 +1486,13 @@ def from_pretrained(
     if loads_safetensors_dynamic:
       _load_safetensors_dynamic(model, sharded_state, config)
     elif config.load_parameters_path:
-      ckptr = ocp.Checkpointer(
-          ocp.PyTreeCheckpointHandler(
-              restore_concurrent_gb=config.checkpoint_storage_concurrent_gb,
-              save_concurrent_gb=config.checkpoint_storage_concurrent_gb,
-              use_ocdbt=config.checkpoint_storage_use_ocdbt,
-              use_zarr3=config.checkpoint_storage_use_zarr3,
-          )
+      # Decouple read-only pretrained restore from training save format flags
+      # (e.g. ENABLE_PATHWAYS_PERSISTENCE=1 forces save use_ocdbt/use_zarr3 to
+      # False and uses a Zarr v2-only Pathways persistence handler).
+      ckptr, metadata = _resolve_pretrained_restore_checkpointer_and_metadata(
+          config,
+          multiprocessing_options=multiprocessing_options,
       )
-
-      # This is a memory optimization. We don't want to restore the entire checkpoint - only the params.
-      # Rather than passing the entire abstract state, which could unnecessarily restore opt_state and
-      # waste memory, we instead restore the params field of the checkpoint (which itself may be a dictionary
-      #  containing a key named 'params').
-
-      # Get the structure of checkpoint in `config.load_parameters_path`
-      metadata = ckptr.metadata(config.load_parameters_path)
       if metadata is None or metadata.item_metadata is None:
         max_logging.log(
             f"ERROR: No valid Orbax checkpoint found at '{config.load_parameters_path}'. "

@@ -36,12 +36,14 @@ import pathlib
 import random
 import string
 import tempfile
-import unittest
 
+from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 import numpy as np
 import pytest
 
+from maxtext.configs import pyconfig
 from maxtext.trainers.pre_train.train import main as train_main
 from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT
 from tests.utils.test_helpers import get_test_base_output_directory, get_test_config_path
@@ -55,34 +57,41 @@ def _suffix():
   return "".join(random.choice(string.ascii_letters) for _ in range(8))
 
 
-class ElasticConstantPaddedTest(unittest.TestCase):
+class ElasticConstantPaddedTest(parameterized.TestCase):
   """Trains the same logical batch under every constant-global-batch factoring and compares the metrics."""
 
+  def _base_train_args(self, name, extra_args, metrics_file=""):
+    """Builds the shared tiny-model CLI arguments for `pyconfig.initialize` and `train_main`."""
+    return [
+        None,
+        get_test_config_path(),
+        f"base_output_directory={get_test_base_output_directory()}",
+        f"run_name={name}",
+        f"metrics_file={metrics_file}",
+        "dataset_type=synthetic",
+        "packing=false",
+        "gradient_clipping_threshold=0",
+        "enable_checkpointing=False",
+        "enable_goodput_recording=False",
+        "decoder_block=simple",
+        "base_emb_dim=256",
+        "base_mlp_dim=256",
+        "base_num_query_heads=4",
+        "base_num_kv_heads=4",
+        "head_dim=64",
+        "vocab_size=256",
+        "base_num_decoder_layers=2",
+        f"max_target_length={_SEQ_LEN}",
+        rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
+        f"steps={_STEPS}",
+        *extra_args,
+    ]
+
   def _run(self, name, extra_args):
-    """Trains `_STEPS` steps of a tiny dense model and returns its per-step metrics keyed by step."""
+    """Trains `_STEPS` steps of a tiny model and returns its per-step metrics keyed by step."""
     metrics_file = os.path.join(tempfile.gettempdir(), f"{name}_{_suffix()}.txt")
     self.addCleanup(pathlib.Path(metrics_file).unlink, missing_ok=True)
-    train_main(
-        [
-            None,
-            get_test_config_path(),
-            f"base_output_directory={get_test_base_output_directory()}",
-            f"run_name={name}",
-            f"metrics_file={metrics_file}",
-            "dataset_type=synthetic",
-            "packing=false",
-            "gradient_clipping_threshold=0",
-            "enable_checkpointing=False",
-            "enable_goodput_recording=False",
-            "decoder_block=simple",
-            "base_emb_dim=256",
-            "base_num_decoder_layers=2",
-            f"max_target_length={_SEQ_LEN}",
-            rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
-            f"steps={_STEPS}",
-            *extra_args,
-        ]
-    )
+    train_main(self._base_train_args(name, extra_args, metrics_file=metrics_file))
     with open(metrics_file, "rt", encoding="utf8") as metrics:
       rows = [json.loads(line) for line in metrics if line.strip()]
     return {int(row["step"]): row for row in rows if "step" in row}
@@ -91,31 +100,35 @@ class ElasticConstantPaddedTest(unittest.TestCase):
   @pytest.mark.tpu_only
   def test_every_factoring_trains_the_same_logical_batch(self):
     """Every factoring of the padded batch trains on the same real tokens and matches the legacy run's metrics."""
-    self._compare_factorings("padded")
+    self._compare_factorings("padded", train_modes=("legacy", "fixed_b", "bounded", "grad_accum"))
 
+  @parameterized.named_parameters(
+      ("dense", "padded_moe_dense", ("sparse_matmul=false", "megablox=false")),
+      (
+          "dense_capacity",
+          "padded_moe_capacity",
+          ("sparse_matmul=false", "megablox=false", "capacity_factor=1.25"),
+      ),
+      ("sparse", "padded_moe_sparse", ("sparse_matmul=true", "megablox=true")),
+  )
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
-  def test_every_factoring_trains_the_same_logical_batch_moe(self):
+  def test_every_factoring_trains_the_same_logical_batch_moe(self, prefix, path_args):
     """MoE: the padded rows stay out of routing, capacity, the aux loss and the routed-bias update (`token_mask`)."""
     moe_args = [
         "decoder_block=mixtral",
-        "base_mlp_dim=256",
         "base_moe_mlp_dim=256",
         "num_experts=4",
         "num_experts_per_tok=2",
         "load_balance_loss_weight=0.01",
     ]
-    with self.subTest(path="dense"):
-      self._compare_factorings("padded_moe_dense", moe_args + ["sparse_matmul=false", "megablox=false"])
-    with self.subTest(path="dense_capacity"):
-      self._compare_factorings(
-          "padded_moe_capacity", moe_args + ["sparse_matmul=false", "megablox=false", "capacity_factor=1.25"]
-      )
-    with self.subTest(path="sparse"):
-      self._compare_factorings("padded_moe_sparse", moe_args + ["sparse_matmul=true", "megablox=true"])
+    # Train the two distinct physical factorings (B'=5, K'=1 via "legacy" and B'=3, K'=2 via "grad_accum")
+    # and config-verify that "bounded" and "fixed_b" resolve to those exact same (B', K') plans
+    # (all 4 modes are trained end-to-end in `test_every_factoring_trains_the_same_logical_batch`).
+    self._compare_factorings(prefix, moe_args + list(path_args), train_modes=("legacy", "grad_accum"))
 
-  def _compare_factorings(self, prefix, model_args=()):
-    """Trains every factoring of the simulated resize with `model_args` and compares their metrics."""
+  def _compare_factorings(self, prefix, model_args=(), train_modes=("legacy", "fixed_b", "bounded", "grad_accum")):
+    """Trains the requested factorings of the simulated resize and verifies planner equivalence for all 4 modes."""
     live_devices = len(jax.devices())
     # Pretend a job of 1.5x the present devices with per-device batch 3: the logical batch is 4.5 * live_devices
     # rows, which no factoring on the live devices covers exactly, so every run below pads. With 4 devices: 18
@@ -129,16 +142,31 @@ class ElasticConstantPaddedTest(unittest.TestCase):
     ]
     padded = shared + ["elastic_global_batch_size_mode=constant_padded"]
     logical_rows = 3 * job_devices
-    runs = {
+    mode_args = {
         # B' = ceil(4.5) = 5, K' = 1: physical 5 * live_devices rows (20 with 4 devices, 2 padded).
-        "legacy": self._run(f"{prefix}_legacy", padded + ["elastic_max_per_device_batch_size=-1"]),
+        "legacy": padded + ["elastic_max_per_device_batch_size=-1"],
         # B' = 3, K' = 2: physical 6 * live_devices rows (24, 6 padded); the per-device batch is unchanged.
-        "fixed_b": self._run(f"{prefix}_fixed_b", padded + ["elastic_max_per_device_batch_size=3"]),
+        "fixed_b": padded + ["elastic_max_per_device_batch_size=3"],
         # Least padding within [3, 8] is B' = 5, K' = 1 again, found by the search rather than the legacy rule.
-        "bounded": self._run(f"{prefix}_bounded", padded + ["elastic_max_per_device_batch_size=8"]),
+        "bounded": padded + ["elastic_max_per_device_batch_size=8"],
         # The recommended mode: B' = 3, K' = 2 like "fixed_b", with no bound flag.
-        "grad_accum": self._run(f"{prefix}_grad_accum", shared + ["elastic_global_batch_size_mode=constant_grad_accum"]),
+        "grad_accum": shared + ["elastic_global_batch_size_mode=constant_grad_accum"],
     }
+    if set(train_modes) != set(mode_args):
+      # Verify the untrained alias modes resolve to identical batch-planner dimensions.
+      resolved = {}
+      for mode_name, extra in mode_args.items():
+        cfg = pyconfig.initialize(self._base_train_args(f"{prefix}_{mode_name}_cfg", extra))
+        resolved[mode_name] = (
+            cfg.per_device_batch_size,
+            cfg.gradient_accumulation_steps,
+            cfg.global_batch_size_to_train_on,
+            cfg.logical_global_batch_size_to_train_on,
+        )
+      self.assertEqual(resolved["bounded"], resolved["legacy"])
+      self.assertEqual(resolved["fixed_b"], resolved["grad_accum"])
+
+    runs = {mode_name: self._run(f"{prefix}_{mode_name}", mode_args[mode_name]) for mode_name in train_modes}
     reference = runs["legacy"]
     for step in range(_STEPS):
       for name, run in runs.items():
@@ -159,4 +187,4 @@ class ElasticConstantPaddedTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()

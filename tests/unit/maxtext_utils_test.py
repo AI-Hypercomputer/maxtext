@@ -1263,11 +1263,12 @@ class TestGetShapedBatch(unittest.TestCase):
 class TestShouldPreventCseInRemat(unittest.TestCase):
   """Tests for should_prevent_cse_in_remat."""
 
-  def _make_cfg(self, scan_layers=False, gradient_accumulation_steps=1, hardware="tpu"):
+  def _make_cfg(self, scan_layers=False, gradient_accumulation_steps=1, hardware="tpu", scan_remat_prevent_cse=False):
     cfg = MagicMock()
     cfg.scan_layers = scan_layers
     cfg.gradient_accumulation_steps = gradient_accumulation_steps
     cfg.hardware = hardware
+    cfg.scan_remat_prevent_cse = scan_remat_prevent_cse
     return cfg
 
   def test_scan_layers_returns_false(self):
@@ -1287,6 +1288,19 @@ class TestShouldPreventCseInRemat(unittest.TestCase):
 
   def test_default_case_returns_true(self):
     self.assertTrue(maxtext_utils.should_prevent_cse_in_remat(self._make_cfg()))
+
+  def test_scan_remat_prevent_cse_only_affects_the_scanned_layer_remat(self):
+    cfg = self._make_cfg(scan_layers=True, gradient_accumulation_steps=4, hardware="gpu", scan_remat_prevent_cse=True)
+    self.assertFalse(maxtext_utils.should_prevent_cse_in_remat(cfg))
+    self.assertTrue(maxtext_utils.should_prevent_cse_in_scanned_layer_remat(cfg))
+
+  def test_scanned_layer_remat_defaults_to_should_prevent_cse_in_remat(self):
+    for scan_layers, ga, hardware in ((True, 1, "tpu"), (True, 4, "gpu"), (False, 1, "tpu"), (False, 4, "gpu")):
+      cfg = self._make_cfg(scan_layers=scan_layers, gradient_accumulation_steps=ga, hardware=hardware)
+      with self.subTest(scan_layers=scan_layers, ga=ga, hardware=hardware):
+        self.assertEqual(
+            maxtext_utils.should_prevent_cse_in_scanned_layer_remat(cfg), maxtext_utils.should_prevent_cse_in_remat(cfg)
+        )
 
 
 class TestCalculateTokensTrainingPerDevice(unittest.TestCase):
@@ -1446,6 +1460,22 @@ class TestCalculatePrefillTflops(unittest.TestCase):
     )
     # Attention scales quadratically with prefill length
     self.assertGreater(attn_long, attn_short * 3)
+
+  def test_full_attention_doubles_prefill_attention_tflops(self):
+    causal_cfg = self._make_cfg()
+    causal_cfg.attention_type = "global"
+    full_cfg = self._make_cfg()
+    full_cfg.attention_type = "full"
+    total_c, lw_c, attn_c = maxtext_utils.calculate_prefill_tflops_per_device(
+        num_model_parameters=1_000_000, prefill_length=128, config=causal_cfg, log=False
+    )
+    total_f, lw_f, attn_f = maxtext_utils.calculate_prefill_tflops_per_device(
+        num_model_parameters=1_000_000, prefill_length=128, config=full_cfg, log=False
+    )
+    self.assertAlmostEqual(lw_f, lw_c, places=10)
+    self.assertAlmostEqual(attn_f, 2.0 * attn_c, places=10)
+    self.assertAlmostEqual(total_f, lw_f + attn_f, places=10)
+    self.assertGreater(total_f, total_c)
 
 
 class TestSetupTrainingState(unittest.TestCase):
@@ -1741,6 +1771,32 @@ class TestNNXAbstractState(unittest.TestCase):
     with self.assertRaises(AssertionError):
       maxtext_utils.get_abstract_state_nnx(self.config, self.mesh, None)
 
+  def test_get_abstract_state_nnx_with_graphdef_single_trace(self):
+    """Verifies get_abstract_state_nnx_with_graphdef returns graphdef in a single eval_shape trace."""
+    call_count = 0
+
+    def counting_init():
+      nonlocal call_count
+      call_count += 1
+      return self.nnx_init_trainstate_wrapper()
+
+    abstract_state, annotations, shardings, graphdef = maxtext_utils.get_abstract_state_nnx_with_graphdef(
+        self.config, self.mesh, counting_init
+    )
+    self.assertEqual(call_count, 1)
+    self.assertIsInstance(graphdef, nnx.GraphDef)
+    reconstructed = nnx.merge(graphdef, abstract_state)
+    self.assertIsInstance(reconstructed, self.MockTrainState)
+    ref_state, ref_annotations, ref_shardings = maxtext_utils.get_abstract_state_nnx(
+        self.config, self.mesh, self.nnx_init_trainstate_wrapper
+    )
+    self.assertEqual(
+        jax.tree_util.tree_structure(abstract_state),
+        jax.tree_util.tree_structure(ref_state),
+    )
+    self.assertEqual(annotations.params.kernel.get_value(), ref_annotations.params.kernel.get_value())
+    self.assertEqual(shardings.params.kernel.get_value(), ref_shardings.params.kernel.get_value())
+
 
 class TestKVCacheScanHelpers(unittest.TestCase):
   """Tests for KV cache scan helper functions."""
@@ -1784,11 +1840,12 @@ class TestGetSaveAndOffloadNames(unittest.TestCase):
   """Tests for maxtext_utils.get_save_and_offload_names (pure config logic, no device needed)."""
 
   @staticmethod
-  def _cfg(remat_policy, tensors_on_device=None, tensors_to_offload=None):
+  def _cfg(remat_policy, tensors_on_device=None, tensors_to_offload=None, moe_ring_pipeline_mode="none"):
     return SimpleNamespace(
         remat_policy=remat_policy,
         tensors_on_device=tensors_on_device,
         tensors_to_offload=tensors_to_offload,
+        moe_ring_pipeline_mode=moe_ring_pipeline_mode,
     )
 
   def test_named_preset_matches_equivalent_custom(self):
@@ -1828,6 +1885,45 @@ class TestGetSaveAndOffloadNames(unittest.TestCase):
     """Policies that don't use the save/offload split contribute no names to it."""
     for policy in ("full", "minimal", "save_out_proj", "save_qkv_proj", "none"):
       self.assertEqual(maxtext_utils.get_save_and_offload_names(self._cfg(policy)), ([], []))
+
+  def test_combine_per_chunk_adds_moe_combine_order_without_mutating_config(self):
+    """moe_ring_pipeline_mode='combine_per_chunk' injects 'moe_combine_order' via get_save_and_offload_names only."""
+    for preset in ("qkv_proj_offloaded", "minimal_offloaded"):
+      save, offload = maxtext_utils.get_save_and_offload_names(
+          self._cfg(preset, moe_ring_pipeline_mode="combine_per_chunk")
+      )
+      self.assertEqual(save, ["moe_combine_order"])
+      self.assertTrue(offload)
+
+    on_device = ["context"]
+    save_custom, offload_custom = maxtext_utils.get_save_and_offload_names(
+        self._cfg(
+            "custom",
+            tensors_on_device=on_device,
+            tensors_to_offload=["out_proj"],
+            moe_ring_pipeline_mode="combine_per_chunk",
+        )
+    )
+    self.assertEqual(save_custom, ["context", "moe_combine_order"])
+    self.assertEqual(offload_custom, ["out_proj"])
+    self.assertEqual(on_device, ["context"])
+
+    save_explicit_offload, offload_explicit = maxtext_utils.get_save_and_offload_names(
+        self._cfg(
+            "custom",
+            tensors_on_device=["context"],
+            tensors_to_offload=["moe_combine_order"],
+            moe_ring_pipeline_mode="combine_per_chunk",
+        )
+    )
+    self.assertEqual(save_explicit_offload, ["context"])
+    self.assertEqual(offload_explicit, ["moe_combine_order"])
+
+    for policy in ("full", "minimal", "save_out_proj", "save_qkv_proj", "none"):
+      self.assertEqual(
+          maxtext_utils.get_save_and_offload_names(self._cfg(policy, moe_ring_pipeline_mode="combine_per_chunk")),
+          ([], []),
+      )
 
 
 if __name__ == "__main__":

@@ -128,6 +128,60 @@ class MaxUtilsT5XCrossEntropy(unittest.TestCase):
     self.assertEqual(jax.grad(loss)(logits.astype(jnp.bfloat16)).dtype, jnp.bfloat16)
 
 
+class MaxUtilsCrossEntropyResidualDtype(unittest.TestCase):
+  """`cross_entropy_with_logits(..., residual_dtype=bf16)` (`ce_bf16_logits_residual`) vs the default residual."""
+
+  def _inputs(self, smoothing):
+    k1, k2, k3 = random.split(random.PRNGKey(0), 3)
+    # bf16 logits as the decoder produces them; the loss sees their fp32 cast (cast_logits_to_fp32=True).
+    logits_bf16 = (4.0 * random.normal(k1, (2, 8, 1000))).astype(jnp.bfloat16)
+    targets = jax.nn.one_hot(random.randint(k2, (2, 8), 0, 1000), 1000)
+    if smoothing:
+      targets = (1.0 - smoothing) * targets + smoothing / 1000
+    weights = random.uniform(k3, (2, 8))
+    return logits_bf16, targets, weights
+
+  def _loss_and_grad_fn(self, residual_dtype, targets, weights, z_loss):
+    def loss(x):
+      xent, total_z_loss = max_utils.cross_entropy_with_logits(
+          x.astype(jnp.float32), targets, z_loss=z_loss, residual_dtype=residual_dtype
+      )
+      return jnp.sum(xent * weights), (xent, total_z_loss)
+
+    return jax.jit(jax.value_and_grad(loss, has_aux=True))
+
+  def test_loss_and_grad_bitwise_equal(self):
+    for z_loss in (0.0, 1e-4):
+      for smoothing in (0.0, 0.1):
+        with self.subTest(z_loss=z_loss, smoothing=smoothing):
+          logits_bf16, targets, weights = self._inputs(smoothing)
+          (ref, (ref_xent, ref_z)), ref_grad = self._loss_and_grad_fn(None, targets, weights, z_loss)(logits_bf16)
+          (out, (xent, z)), grad = self._loss_and_grad_fn(jnp.bfloat16, targets, weights, z_loss)(logits_bf16)
+          self.assertEqual(grad.dtype, jnp.bfloat16)
+          np.testing.assert_array_equal(out, ref)
+          np.testing.assert_array_equal(xent, ref_xent)
+          np.testing.assert_array_equal(z, ref_z)
+          np.testing.assert_array_equal(grad, ref_grad)
+
+  def test_rejects_non_fp32_logits(self):
+    logits_bf16, targets, _ = self._inputs(0.0)
+    with self.assertRaisesRegex(ValueError, "expects float32 logits"):
+      jax.grad(lambda x: jnp.sum(max_utils.cross_entropy_with_logits(x, targets, 0.0, residual_dtype=jnp.bfloat16)[0]))(
+          logits_bf16
+      )
+
+  def test_config_rejects_inexact_or_ignored_combinations(self):
+    for overrides in ({"cast_logits_to_fp32": False}, {"logits_dot_in_fp32": True}, {"num_vocab_tiling": 2}):
+      with self.subTest(**overrides), self.assertRaisesRegex(ValueError, "ce_bf16_logits_residual=True requires"):
+        pyconfig.initialize(
+            [sys.argv[0], get_test_config_path()],
+            run_name="ce_bf16_logits_residual_test",
+            enable_checkpointing=False,
+            ce_bf16_logits_residual=True,
+            **overrides,
+        )
+
+
 class MaxUtilsTieCotangents(unittest.TestCase):
   """Tests for tie_cotangents in max_utils.py"""
 

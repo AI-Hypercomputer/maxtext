@@ -91,6 +91,60 @@ class DummyPayload(abstract_engine.TrainerPayload):
   metadata: dict[str, Any] = struct.field(pytree_node=False, default_factory=dict)
 
 
+@struct.dataclass
+class _StructuredWeightedMetric(abstract_engine.WeightedMetric):
+  """WeightedMetric subclass storing Chan Pearson statistics of shape (3,)."""
+
+  @classmethod
+  def from_arrays(cls, x: np.ndarray, y: np.ndarray, *, min_denom: float = 1e-12) -> "_StructuredWeightedMetric":
+    """Builds the Chan sufficient statistics of one micro-batch of `(x, y)` pairs."""
+    n = float(len(x))
+    if n == 0.0:
+      return cls(  # pylint: disable=unexpected-keyword-arg
+          unreduced_sum=jnp.zeros((3,), dtype=jnp.float32),
+          denominator=jnp.zeros((3,), dtype=jnp.float32),
+          min_denom=min_denom,
+      )
+    mx = float(np.mean(x))
+    my = float(np.mean(y))
+    dx = x - mx
+    dy = y - my
+    return cls(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.asarray(
+            [
+                float(np.sum(dx * dy)),
+                float(np.sum(dx * dx)),
+                float(np.sum(dy * dy)),
+            ],
+            jnp.float32,
+        ),
+        denominator=jnp.asarray([n, mx, my], jnp.float32),
+        min_denom=min_denom,
+    )
+
+  def reduce_stacked(self) -> float:
+    """Combines per-microbatch (M, 3) statistics via Chan's parallel formula."""
+    sums = np.atleast_2d(np.asarray(self.unreduced_sum, dtype=np.float64))
+    denoms = np.atleast_2d(np.asarray(self.denominator, dtype=np.float64))
+    ns, mean_xs, mean_ys = denoms[:, 0], denoms[:, 1], denoms[:, 2]
+    total_n = float(ns.sum())
+    if total_n <= 0.0:
+      return 0.0
+    gx = float((ns * mean_xs).sum() / total_n)
+    gy = float((ns * mean_ys).sum() / total_n)
+    dx = mean_xs - gx
+    dy = mean_ys - gy
+    total_c_xy = float(sums[:, 0].sum() + (ns * dx * dy).sum())
+    total_c_xx = float(sums[:, 1].sum() + (ns * dx * dx).sum())
+    total_c_yy = float(sums[:, 2].sum() + (ns * dy * dy).sum())
+    denom = float(np.sqrt(max(total_c_xx * total_c_yy, 0.0)))
+    if self.eps is not None:
+      denom += self.eps
+    if self.min_denom is not None:
+      denom = max(denom, self.min_denom)
+    return total_c_xy / denom if denom else 0.0
+
+
 def _nested_tuples(value):
   """A logical axis rule set with every list turned into a tuple, so two spellings of it compare equal."""
   return tuple(_nested_tuples(v) for v in value) if isinstance(value, (list, tuple)) else value
@@ -189,6 +243,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
   def test_raises_value_error_for_missing_model_name(self):
     with self.assertRaises(ValueError):
       self.setup_config(model_name="")
+
+  def test_raises_value_error_when_model_builder_returns_no_mesh(self):
+    self.mock_from_pretrained.return_value = (DummyNNXModel(), None)
+    with self.assertRaisesRegex(ValueError, r"Model builder must provide or derive a device mesh\."):
+      maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
   def test_max_text_trainer_instantiation_with_pyconfig(self):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
@@ -455,6 +514,55 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertIsNone(kwargs["preservation_policy"].n)
 
   @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
+  def test_max_text_trainer_checkpoint_multiprocessing_options(self, mock_checkpointer):
+    mp_options = ocp.options.MultiprocessingOptions(
+        primary_host=0, active_processes={0}, barrier_sync_key_prefix="trainer"
+    )
+
+    _ = maxtext_engine.MaxTextTrainingEngine(
+        self.setup_config(enable_checkpointing=True), checkpoint_multiprocessing_options=mp_options
+    )
+
+    self.assertEqual(mock_checkpointer.call_args.kwargs["context"].multiprocessing, mp_options)
+    self.assertEqual(self.mock_from_pretrained.call_args.kwargs["multiprocessing_options"], mp_options.v0())
+
+  def test_checkpoint_manager_round_trip_with_active_processes(self):
+    config = self.setup_config(enable_checkpointing=True)
+    # Orbax creates the root directory from the primary host of `active_processes`.
+    checkpoint_dir = os.path.join(config.checkpoint_dir, "trainer_only")
+    mp_options = ocp.options.MultiprocessingOptions(primary_host=0, active_processes={0})
+    try:
+      manager = checkpointing.CheckpointManager(checkpoint_dir, config, multiprocessing_options=mp_options)
+    except NotImplementedError:
+      self.skipTest("Requires orbax-checkpoint with google/orbax@82a088d702 (google/orbax#3827).")
+    model = DummyNNXModel()
+
+    self.assertTrue(os.path.isdir(checkpoint_dir))
+    self.assertTrue(manager.save_checkpoint(1, checkpointing.CheckpointState(model=model)))
+    manager.wait_until_finished()
+    model.weights.set_value(jnp.zeros_like(model.weights.get_value()))
+    step, _ = manager.restore_checkpoint(checkpointing.CheckpointState(model=model))
+    manager.close()
+
+    self.assertEqual(step, 1)
+    np.testing.assert_array_equal(model.weights.get_value(), [1.0, 2.0])
+
+  def test_checkpoint_manager_rejects_invalid_multiprocessing_options(self):
+    config = self.setup_config(enable_checkpointing=True)
+    with self.assertRaisesRegex(ValueError, "must be in active_processes"):
+      checkpointing.CheckpointManager(
+          config.checkpoint_dir,
+          config,
+          multiprocessing_options=ocp.options.MultiprocessingOptions(primary_host=0, active_processes={4, 5}),
+      )
+    with self.assertRaisesRegex(ValueError, "must be non-empty"):
+      checkpointing.CheckpointManager(
+          config.checkpoint_dir,
+          config,
+          multiprocessing_options=ocp.options.MultiprocessingOptions(primary_host=None, active_processes=set()),
+      )
+
+  @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
   def test_checkpoint_manager_omits_initial_save_policy_when_save_checkpoint_on_start_is_false(self, mock_checkpointer):
     mock_config = self.setup_config(
         enable_checkpointing=True,
@@ -615,6 +723,76 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         mock_checkpointer.call_args.kwargs["context"].pathways.checkpointing_impl,
         ocp_pathways.CheckpointingImpl.PERSISTENCE,
     )
+
+  def _colocated_checkpoint_config(self, **overrides):
+    fields = {
+        "async_checkpointing": True,
+        "colocated_python_checkpointing": True,
+        "enable_single_controller": True,
+        "checkpoint_storage_device_host_concurrent_gb": 8,
+    }
+    fields.update(overrides)
+    return self.setup_config(enable_checkpointing=True, **fields)
+
+  def _fuse_mounts_file(self) -> str:
+    return self.create_tempfile(content="my-rapid-bucket /gcs/ckpt fuse.gcsfuse rw 0 0\n").full_path
+
+  @mock.patch.dict("os.environ", {"ENABLE_PATHWAYS_PERSISTENCE": "1"})
+  @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
+  def test_colocated_python_takes_precedence_over_pathways_persistence(self, mock_checkpointer):
+    """Colocated Python allows OCDBT and Zarr3, and still needs shared storage."""
+    cfg = self._colocated_checkpoint_config(
+        checkpoint_storage_use_ocdbt=True,
+        checkpoint_storage_use_zarr3=True,
+        checkpoint_storage_device_host_concurrent_gb=16,
+    )
+    fake_handler = type("_FakeColocatedHandler", (), {"has_dispatcher": lambda self: True})()
+    with mock.patch.object(checkpointing, "_MOUNTS_FILE", self._fuse_mounts_file()):
+      with mock.patch(_GET_ARRAY_HANDLER, return_value=fake_handler) as mock_get_array_handler:
+        with self.assertRaisesRegex(ValueError, "colocated_python_checkpointing=True writes.*FUSE mount"):
+          checkpointing.CheckpointManager("/var/checkpoints", cfg)
+        mock_checkpointer.assert_not_called()
+        mock_get_array_handler.assert_not_called()
+
+        with self.assertLogs(level="WARNING") as logs:
+          manager = checkpointing.CheckpointManager("/gcs/ckpt/run/checkpoints", cfg)
+
+    mock_get_array_handler.assert_called_once()
+    mock_checkpointer.assert_called_once()
+    # Restore reads this to keep host-offloaded optimizer state in host memory.
+    self.assertTrue(manager._uses_colocated_python)
+    # The transfer budget defers the device-to-host copies, so the save may not outlive the call.
+    self.assertFalse(manager._use_async)
+    self.assertRegex("\n".join(logs.output), "saves synchronously; async_checkpointing is ignored")
+    self.assertEqual(mock_checkpointer.call_args.args[0], "/gcs/ckpt/run/checkpoints")
+    ctx = mock_checkpointer.call_args.kwargs["context"]
+    self.assertEqual(ctx.pathways.checkpointing_impl, ocp_pathways.CheckpointingImpl.COLOCATED_PYTHON)
+    self.assertEqual(ctx.memory.transfer_concurrent_bytes, 16 * 10**9)
+    self.assertEqual(
+        ctx.memory.serialization_status_callback.key_priority(("model_params",)).name,
+        "ASYNCHRONOUS_DEPRIORITIZED",
+    )
+
+  @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
+  def test_colocated_python_saves_stay_async_without_a_transfer_budget(self, _):
+    cfg = self._colocated_checkpoint_config(checkpoint_storage_device_host_concurrent_gb=None)
+    fake_handler = type("_FakeColocatedHandler", (), {"has_dispatcher": lambda self: True})()
+    with mock.patch(_GET_ARRAY_HANDLER, return_value=fake_handler):
+      manager = checkpointing.CheckpointManager("gs://bucket/checkpoints", cfg)
+    self.assertTrue(manager._use_async)
+
+  @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
+  def test_colocated_python_without_a_dispatcher_fails_when_the_manager_is_built(self, mock_checkpointer):
+    """The controller-side fallback handler fails at construction, before any save."""
+    cfg = self._colocated_checkpoint_config()
+    controller_handler = type("ArrayHandler", (), {"has_dispatcher": lambda self: False})()
+    with mock.patch(_GET_ARRAY_HANDLER, return_value=controller_handler):
+      with self.assertRaisesRegex(checkpointing.PathwaysCheckpointingUnavailableError, "ArrayHandler without one"):
+        checkpointing.CheckpointManager("gs://bucket/checkpoints", cfg)
+    with mock.patch(_GET_ARRAY_HANDLER, side_effect=ImportError("pathwaysutils missing")):
+      with self.assertRaisesRegex(checkpointing.PathwaysCheckpointingUnavailableError, "pathwaysutils missing"):
+        checkpointing.CheckpointManager("gs://bucket/checkpoints", cfg)
+    mock_checkpointer.assert_not_called()
 
   def test_checkpoint_dir_derived_unless_set(self):
     cfg = pyconfig.initialize(
@@ -1082,9 +1260,14 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     mock_orbax_mgr.checkpointables_metadata.assert_not_called()
     mock_orbax_mgr.load_checkpointables.assert_not_called()
 
-  def test_restore_targets_device_memory_for_host_offloaded_optimizer_state(self):
-    """A `pinned_host` optimizer leaf is restored into device memory with the same sharding otherwise."""
+  @parameterized.named_parameters(
+      ("pathways_persistence", False, "device"),
+      ("colocated_python", True, "pinned_host"),
+  )
+  def test_restore_memory_kind_for_host_offloaded_optimizer_state(self, colocated_python, expected_memory_kind):
+    """A `pinned_host` optimizer leaf is restored into device memory, or host memory under colocated Python."""
     t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True))
+    t._checkpoint_manager._uses_colocated_python = colocated_python
     mock_orbax_mgr = self._mock_orbax_manager(t, latest_step=7)
     self._mock_saved_checkpoint(mock_orbax_mgr)
 
@@ -1115,8 +1298,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertNotEmpty(targets)
     for target, source in zip(targets, jax.tree.leaves(offloaded)):
       if getattr(source.sharding, "memory_kind", None) == "pinned_host":
-        self.assertIsInstance(target, jax.ShapeDtypeStruct)
-        self.assertEqual(target.sharding.memory_kind, "device")
+        self.assertEqual(target.sharding.memory_kind, expected_memory_kind)
         self.assertEqual((target.shape, target.dtype), (source.shape, source.dtype))
 
   def test_step_boundary_checkpoint_round_trips_through_real_orbax(self):
@@ -1256,7 +1438,10 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     step0_metrics: Any = t.get_metrics(clear_cache=True)
     self.assertIsInstance(step0_metrics, abstract_engine.MetricsBuffer)
+    self.assertIs(type(step0_metrics.mode), str)
     self.assertIn("loss", step0_metrics.weighted_metrics)
+    self.assertIsInstance(step0_metrics.weighted_metrics["loss"].unreduced_sum, np.ndarray)
+    self.assertIsInstance(step0_metrics.weighted_metrics["loss"].denominator, np.ndarray)
     np.testing.assert_array_equal(
         step0_metrics.weighted_metrics["loss"].unreduced_sum,
         jnp.array([20.0, 30.0]),
@@ -1266,6 +1451,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         jnp.array([4.0, 6.0]),
     )
     self.assertIn("lr", step0_metrics.scalar_metrics)
+    self.assertIsInstance(step0_metrics.scalar_metrics["lr"], np.ndarray)
     np.testing.assert_array_equal(step0_metrics.scalar_metrics["lr"], jnp.array([0.002]))
     self.assertIn("lr", step0_metrics.aggregation_fns)
     self.assertEqual(step0_metrics.aggregation_fns["lr"](jnp.array([0.002])), 0.002)
@@ -1398,6 +1584,130 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(train_step=1, name="grad_norm", metric=jnp.array(0.5))
     step_buf = recorder.get_step_metrics(1)
     self.assertEqual(step_buf.scalar_metrics["grad_norm"].shape, (1,))
+
+  def test_metrics_recorder_preserves_weighted_metric_subclass_and_stacks_axis0(
+      self,
+  ):
+    """Subclasses retain their type and stack along axis 0 across flushes."""
+    recorder = metrics_module.MetricsRecorder()
+    x0 = np.array([0.1, 0.4, 0.7, 0.9], dtype=np.float64)
+    y0 = np.array([0.12, 0.38, 0.72, 0.85], dtype=np.float64)
+    recorder.buffer_metrics(
+        train_step=0,
+        name="corr",
+        metric=_StructuredWeightedMetric.from_arrays(x0, y0),
+    )
+
+    step0 = recorder.get_step_metrics(0)
+    self.assertIsNotNone(step0)
+    stored0 = step0.weighted_metrics["corr"]
+    self.assertIs(type(stored0), _StructuredWeightedMetric)
+    self.assertEqual(stored0.unreduced_sum.shape, (1, 3))
+    self.assertEqual(stored0.denominator.shape, (1, 3))
+    self.assertEqual(stored0.min_denom, 1e-12)
+    self.assertAlmostEqual(stored0.reduce_stacked(), float(np.corrcoef(x0, y0)[0, 1]), places=6)
+
+    # Unequal micro-batches (including an empty 0-count micro-batch): single
+    # flush and incremental mid-step flush produce identical (4, 3) statistics
+    # matching global np.corrcoef.
+    rng = np.random.default_rng(42)
+    xs = [rng.uniform(0.01, 0.99, size=n) for n in (3, 17, 0, 11)]
+    ys = [np.clip(x + rng.normal(0.0, 0.05, size=len(x)), 0.001, 0.999) for x in xs]
+    items = [_StructuredWeightedMetric.from_arrays(x, y) for x, y in zip(xs, ys)]
+
+    rec_all = metrics_module.MetricsRecorder()
+    for item in items:
+      rec_all.buffer_metrics(train_step=1, name="corr", metric=item)
+    stored_all = rec_all.get_step_metrics(1).weighted_metrics["corr"]
+    self.assertIs(type(stored_all), _StructuredWeightedMetric)
+    self.assertEqual(stored_all.unreduced_sum.shape, (4, 3))
+    self.assertEqual(stored_all.denominator.shape, (4, 3))
+
+    rec_inc = metrics_module.MetricsRecorder()
+    for item in items[:2]:
+      rec_inc.buffer_metrics(train_step=1, name="corr", metric=item)
+    mid = rec_inc.get_step_metrics(1).weighted_metrics["corr"]
+    self.assertEqual(mid.unreduced_sum.shape, (2, 3))
+    for item in items[2:]:
+      rec_inc.buffer_metrics(train_step=1, name="corr", metric=item)
+    stored_inc = rec_inc.get_step_metrics(1).weighted_metrics["corr"]
+    self.assertIs(type(stored_inc), _StructuredWeightedMetric)
+    self.assertEqual(stored_inc.unreduced_sum.shape, (4, 3))
+    np.testing.assert_allclose(stored_inc.unreduced_sum, stored_all.unreduced_sum)
+    np.testing.assert_allclose(stored_inc.denominator, stored_all.denominator)
+
+    expected_r = float(np.corrcoef(np.concatenate(xs), np.concatenate(ys))[0, 1])
+    self.assertAlmostEqual(stored_all.reduce_stacked(), expected_r, places=6)
+    self.assertAlmostEqual(stored_inc.reduce_stacked(), expected_r, places=6)
+
+  def test_metrics_recorder_rejects_mixing_weighted_metric_types_when_recorded(self):
+    sample = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+    plain = abstract_engine.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0))
+    recorder = metrics_module.MetricsRecorder()
+    recorder.buffer_metrics(train_step=0, name="m", metric=sample, aggregation_fn=np.max)
+    recorder.buffer_metrics(train_step=0, name="other", metric=plain)
+    pending_key = id(recorder._metrics_buffer[-1])
+
+    # A pending item of another type rejects the new item at the offending
+    # `buffer_metrics` call, in both directions.
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as _StructuredWeightedMetric, cannot record as WeightedMetric",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=plain, aggregation_fn=np.min)
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as WeightedMetric, cannot record as _StructuredWeightedMetric",
+    ):
+      recorder.buffer_metrics(train_step=0, name="other", metric=sample)
+
+    # The rejected items left no trace, so the step's valid metrics still flush.
+    self.assertLen(recorder._pending_weighted[pending_key]["m"], 1)
+    self.assertLen(recorder._pending_weighted[pending_key]["other"], 1)
+    step0 = recorder.get_step_metrics(0)
+    self.assertIs(step0.aggregation_fns["m"], np.max)
+    self.assertIs(type(step0.weighted_metrics["m"]), _StructuredWeightedMetric)
+    self.assertEqual(step0.weighted_metrics["m"].unreduced_sum.shape, (1, 3))
+    self.assertIs(type(step0.weighted_metrics["other"]), abstract_engine.WeightedMetric)
+    committed = step0.weighted_metrics["m"]
+
+    # An already-flushed item of another type rejects the new item as well.
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as _StructuredWeightedMetric, cannot record as WeightedMetric",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=plain)
+    self.assertEmpty(recorder._pending_weighted)
+    self.assertIs(recorder.get_step_metrics(0).weighted_metrics["m"], committed)
+
+  def test_metrics_recorder_rejects_subclass_shape_change_when_recorded(self):
+    sample = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+    reshaped = _StructuredWeightedMetric(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.zeros((2,), dtype=jnp.float32),
+        denominator=jnp.zeros((2,), dtype=jnp.float32),
+    )
+    recorder = metrics_module.MetricsRecorder()
+    recorder.buffer_metrics(train_step=0, name="m", metric=sample)
+
+    # Against a pending item, shapes are compared per micro-batch.
+    with self.assertRaisesRegex(
+        ValueError,
+        r"unreduced_sum shape \(2,\) does not match the per-micro-batch shape \(3,\)",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=reshaped)
+    stored = recorder.get_step_metrics(0).weighted_metrics["m"]
+    self.assertEqual(stored.unreduced_sum.shape, (1, 3))
+
+    # Against the flushed entry, the leading micro-batch axis is ignored.
+    with self.assertRaisesRegex(
+        ValueError,
+        r"unreduced_sum shape \(2,\) does not match the per-micro-batch shape \(3,\)",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=reshaped)
+    recorder.buffer_metrics(train_step=0, name="m", metric=sample)
+    stored = recorder.get_step_metrics(0).weighted_metrics["m"]
+    self.assertEqual(stored.unreduced_sum.shape, (2, 3))
+    self.assertEqual(stored.denominator.shape, (2, 3))
 
   def test_metrics_recorder_keeps_same_id_buffers_apart(self):
     """Two history buffers with the same step id never share pending items.
@@ -1973,20 +2283,40 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertTrue(t._compiled)
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
 
+  def test_strip_metadata(self):
+    """`_strip_metadata` clears dataclass `metadata` fields and leaves plain dicts untouched."""
+    plain_batch = {"inputs": np.zeros((2, 4), dtype=np.int32)}
+    self.assertIs(maxtext_engine._strip_metadata(plain_batch), plain_batch)
+    self.assertEqual(maxtext_engine._strip_metadata(DummyPayload(metadata={"tag": object()})).metadata, {})
+
   def test_compile_expands_routed_experts_placeholder_from_config(self):
-    """`compile()` expands a `(B, S, 0, 0)` `routed_experts` placeholder using config."""
-    # pyconfig objects are read-only, so build a config with the routing dims instead
-    # of mutating `self.mock_config`.
-    config = self.setup_config(override_model_config=True, base_num_decoder_layers=3, num_experts_per_tok=4)
+    """`compile()` expands and encodes `(B, S, 0, 0)` `routed_experts` placeholders.
+
+    `DummyNNXModel` defines no `.config` attribute, exercising `resolve_dummy_routed_experts`'s
+    fallback to `self._config` alongside `routed_experts_encode_fn`.
+    """
+    config = self.setup_config(
+        override_model_config=True,
+        base_num_decoder_layers=3,
+        num_experts_per_tok=4,
+        num_experts=16,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+    )
     t = maxtext_engine.MaxTextTrainingEngine(config)
-    seen_shapes = []
+    seen_avals = []
 
     def _loss_fn(model, routed_experts):
-      seen_shapes.append(routed_experts.shape)
+      seen_avals.append((routed_experts.shape, routed_experts.dtype))
       return abstract_engine.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0 + jnp.sum(routed_experts) * 0.0,
           denominator=jnp.array(4.0),
       )
+
+    def _encode_fn(arr, *, num_experts):
+      self.assertEqual(arr.shape, (2, 8, 3, 4))
+      self.assertEqual(num_experts, 16)
+      return arr.astype(np.uint8)
 
     t.with_loss_fn(_loss_fn)
     t.with_gen_model_input_fn(lambda payload: {"routed_experts": payload.routed_experts})
@@ -1998,14 +2328,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         completion_mask=np.ones((2, 5), dtype=np.int32),
         advantages=np.zeros((2,), dtype=np.float32),
         routed_experts=np.empty((2, 8, 0, 0), dtype=np.int16),
+        metadata={"routed_experts_encode_fn": _encode_fn, "step_tag": object()},
     )
     t.compile(dummy_payload)
     self.assertTrue(t._compiled)
-    self.assertIn((2, 8, 3, 4), seen_shapes)
+    self.assertIn(((2, 8, 3, 4), jnp.dtype(jnp.uint8)), seen_avals)
 
     real_payload = dataclasses.replace(
         dummy_payload,
-        routed_experts=np.zeros((2, 8, 3, 4), dtype=np.int16),
+        routed_experts=np.zeros((2, 8, 3, 4), dtype=np.uint8),
+        metadata={"step_tag": object()},
     )
     with mock.patch.object(t, "_compile_for_batch", wraps=t._compile_for_batch) as mock_compile:
       t.fwd_bwd(real_payload)
@@ -3487,8 +3819,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         current_step = t.train_step
         self.assertEqual(t.update(), current_step)
 
-  def test_state_setter_clears_model_and_optimizer_when_lacking_them(self):
-    """Assigning `engine.state` to None or an object lacking model/optimizer does not retain old ones."""
+  def test_setters_reject_invalid_types(self):
+    """Assigning invalid objects or None to `model`, `optimizer`, or `state` raises TypeError."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     self.assertIsNotNone(t.model)
     self.assertIsNotNone(t.optimizer)
@@ -3496,13 +3828,18 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     class IncompleteState:
       pass
 
-    t.state = IncompleteState()
-    self.assertIsNone(t.model)
-    self.assertIsNone(t.optimizer)
-
-    t.state = None
-    self.assertIsNone(t.model)
-    self.assertIsNone(t.optimizer)
+    with self.assertRaises(TypeError):
+      t.model = None
+    with self.assertRaises(TypeError):
+      t.optimizer = None
+    with self.assertRaises(TypeError):
+      t.state = IncompleteState()
+    with self.assertRaises(TypeError):
+      t.state = None
+    with self.assertRaises(TypeError):
+      t.state = train_state_nnx.TrainStateNNX(t.model, None)
+    with self.assertRaises(TypeError):
+      t.state = train_state_nnx.TrainStateNNX(object(), t.optimizer)
 
   def test_settle_state_places_and_shards_in_a_single_pass(self):
     """`_settle_state` places unplaced leaves on the mesh and shards optimizer state in a single pass."""
@@ -3940,7 +4277,8 @@ class MaxTextMoeRoutedExpertsPrecompileE2ETest(parameterized.TestCase):
     params_before = jax.tree.map(np.asarray, nnx.state(engine.model, nnx.Param))
 
     with mock.patch.object(engine, "_compile_for_batch", wraps=engine._compile_for_batch) as mock_compile:
-      engine.fwd_bwd(real_payload)
+      tok = engine.fwd_bwd(real_payload)
+      self.assertIsInstance(tok, jax.Array)
       step = engine.update()
       mock_compile.assert_not_called()
 
