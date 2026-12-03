@@ -78,12 +78,15 @@ def _assert_distinct_hlo(runner, *args):
   lower_new = runner.lower(True, *args)
   lower_fork = runner.lower(False, *args)
   assert lower_new.as_text() != lower_fork.as_text(), "Expected upstream and forked routes to lower distinct HLO"
-  cc_new = _custom_call_blocks(lower_new.compile().as_text())
-  cc_fork = _custom_call_blocks(lower_fork.compile().as_text())
+  comp_new = lower_new.compile()
+  comp_fork = lower_fork.compile()
+  cc_new = _custom_call_blocks(comp_new.as_text())
+  cc_fork = _custom_call_blocks(comp_fork.as_text())
   logging.info("HLO custom-call count upstream=%d | fork=%d", len(cc_new), len(cc_fork))
   assert (
       cc_new and cc_fork and cc_new != cc_fork
   ), f"Expected upstream and forked routes to lower distinct custom calls: upstream={cc_new} vs fork={cc_fork}"
+  return comp_new, comp_fork
 
 
 class UpstreamTokamaxDispatchTest(parameterized.TestCase):
@@ -492,8 +495,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
               fuse_3d_dlhs_ps=True,
           )[0]
 
-      _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
-      y_new, y_fork = runner(True, lhs_in, rhs_in, ps_in), runner(False, lhs_in, rhs_in, ps_in)
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in, ps_in), comp_fork(lhs_in, rhs_in, ps_in)
     else:
 
       @functools.partial(jax.jit, static_argnames=("use_upstream",))
@@ -503,8 +506,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
               a, b, gs, jnp.bfloat16, tiling, use_tokamax_backend=True, use_gmm_v2=True, out_is_3d=(path == "3d_out")
           )
 
-      _assert_distinct_hlo(runner, lhs_in, rhs_in)
-      y_new, y_fork = runner(True, lhs_in, rhs_in), runner(False, lhs_in, rhs_in)
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in), comp_fork(lhs_in, rhs_in)
 
     got, want = y_new.astype(jnp.float32), y_fork.astype(jnp.float32)
     self.assertEqual(y_new.shape, y_fork.shape)
@@ -564,9 +567,9 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
         out, vjp = jax.vjp(fwd, x_in, w0_in, w1_in, wo_in)
         return out, vjp(dout)
 
-    _assert_distinct_hlo(runner, xq3, w0, w1, wo)
-    out_new, grads_new = runner(True, xq3, w0, w1, wo)
-    out_fork, grads_fork = runner(False, xq3, w0, w1, wo)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, xq3, w0, w1, wo)
+    out_new, grads_new = comp_new(xq3, w0, w1, wo)
+    out_fork, grads_fork = comp_fork(xq3, w0, w1, wo)
     np.testing.assert_array_equal(out_new.astype(jnp.float32), out_fork.astype(jnp.float32))
     if use_qwix:
       dx_n = grads_new[0].qvalue.astype(jnp.float32) * grads_new[0].scale
@@ -599,8 +602,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
             c, a, gs, None, g, jnp.float32, tiling, False, partial_sum=p
         )
 
-    _assert_distinct_hlo(runner, dout_in, lhs3_in, ps_in)
-    y_new, y_fork = runner(True, dout_in, lhs3_in, ps_in), runner(False, dout_in, lhs3_in, ps_in)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, dout_in, lhs3_in, ps_in)
+    y_new, y_fork = comp_new(dout_in, lhs3_in, ps_in), comp_fork(dout_in, lhs3_in, ps_in)
     if dtype == "bf16":
       np.testing.assert_array_equal(y_new, y_fork)
     else:
@@ -658,9 +661,9 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
         outs, vjp = jax.vjp(fwd, x_in, wi_in, wo_in)
         return outs, vjp(tuple(_to3d(c) for c in douts))
 
-    _assert_distinct_hlo(runner, xq3, wi, wo)
-    outs_new, grads_new = runner(True, xq3, wi, wo)
-    outs_fork, grads_fork = runner(False, xq3, wi, wo)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, xq3, wi, wo)
+    outs_new, grads_new = comp_new(xq3, wi, wo)
+    outs_fork, grads_fork = comp_fork(xq3, wi, wo)
     for o_n, o_f in zip(outs_new, outs_fork):
       np.testing.assert_array_equal(o_n.astype(jnp.float32), o_f.astype(jnp.float32))
     if use_qwix:
@@ -795,8 +798,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
         with _route_ctx(use_upstream, "tokamax_gmm_v2"):
           return ops.gmm(a, b, gs, jnp.bfloat16, tiling, use_tokamax_backend=True, use_gmm_v2=True)
 
-      _assert_distinct_hlo(runner, lhs_in, rhs_in)
-      y_new, y_fork = runner(True, lhs_in, rhs_in), runner(False, lhs_in, rhs_in)
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in), comp_fork(lhs_in, rhs_in)
     else:
       ps_in = _rand(k2, (m, k), jnp.bfloat16, 0.1) if path == "2d_dlhs_ps" else None
 
@@ -817,8 +820,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
               use_dlhs_transpose_rhs=True,
           )[0]
 
-      _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
-      y_new, y_fork = runner(True, lhs_in, rhs_in, ps_in), runner(False, lhs_in, rhs_in, ps_in)
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in, ps_in), comp_fork(lhs_in, rhs_in, ps_in)
 
     got, want = y_new.astype(jnp.float32), y_fork.astype(jnp.float32)
     self.assertEqual(y_new.shape, y_fork.shape)
@@ -849,8 +852,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
             c, a, gs, None, g, jnp.float32, tiling, False, partial_sum=p
         )
 
-    _assert_distinct_hlo(runner, dout_in, lhs_in, ps_in)
-    y_new, y_fork = runner(True, dout_in, lhs_in, ps_in), runner(False, dout_in, lhs_in, ps_in)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, dout_in, lhs_in, ps_in)
+    y_new, y_fork = comp_new(dout_in, lhs_in, ps_in), comp_fork(dout_in, lhs_in, ps_in)
     if dtype == "bf16":
       np.testing.assert_array_equal(y_new, y_fork)
     else:
@@ -910,9 +913,9 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
         outs, vjp = jax.vjp(fwd, a_in, w0_in, w1_in, wo_in)
         return outs, vjp(tuple(douts))
 
-    _assert_distinct_hlo(runner, x_in, w0, w1, wo)
-    outs_new, grads_new = runner(True, x_in, w0, w1, wo)
-    outs_fork, grads_fork = runner(False, x_in, w0, w1, wo)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, x_in, w0, w1, wo)
+    outs_new, grads_new = comp_new(x_in, w0, w1, wo)
+    outs_fork, grads_fork = comp_fork(x_in, w0, w1, wo)
     for o_n, o_f in zip(outs_new, outs_fork):
       np.testing.assert_array_equal(o_n.astype(jnp.float32), o_f.astype(jnp.float32))
     if use_qwix:
@@ -972,9 +975,9 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
       with _route_ctx(use_upstream, "tokamax_gmm_v2"):
         return shmap(x_arr, w_arr, dout_arr)
 
-    _assert_distinct_hlo(runner, x, w, dout)
-    out_new, dx_new, dw_new = runner(True, x, w, dout)
-    out_fork, dx_fork, dw_fork = runner(False, x, w, dout)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, x, w, dout)
+    out_new, dx_new, dw_new = comp_new(x, w, dout)
+    out_fork, dx_fork, dw_fork = comp_fork(x, w, dout)
     np.testing.assert_array_equal(out_new, out_fork)
     np.testing.assert_array_equal(dx_new, dx_fork)
     np.testing.assert_array_equal(dw_new, dw_fork)

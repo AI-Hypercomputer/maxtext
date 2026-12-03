@@ -880,7 +880,7 @@ class GmmV2TailChunksTpuTest(parameterized.TestCase):
     )
     # gmm_v2 runs the forward and the input gradient. tgmm_v2 runs the weight gradient; tail chunks leave it alone.
     self.assertEqual([c.tail_chunks for c in on_configs], [True, True])
-    self.assertEqual([c.tail_chunks for c in off_configs], [False, False])
+    self.assertEqual([c.tail_chunks for c in off_configs], [] if _has_upstream_tokamax() else [False, False])
     self.assertTrue(all(_runs_tail_chunks(sizes, 0, groups, 1024, transpose) for transpose in (False, True)))
     for name, actual, expected in zip(("out", "dlhs", "drhs"), on, off):
       self._assert_same_bits(actual, expected, f"{which} {pattern} {name}")
