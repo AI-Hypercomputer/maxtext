@@ -606,9 +606,10 @@ class Glm5ScanTest(parameterized.TestCase):
       def __call__(self, name: str, logical_axes: tuple[object, ...]) -> None:
         return None
 
-    with self.assertRaises(ValueError):
+    # Dense MoE keeps `moe_from_config` from resolving executor specs through the stub, which returns no specs.
+    with self.assertRaisesRegex(ValueError, "Expected sharding metadata on stacked variable"):
       modeling_glm5_3_flash.create_stacked_super_block(
-          cfg,
+          dataclasses.replace(cfg, sparse_matmul=False),
           2,
           rngs=nnx.Rngs(0),
           sharding=UnshardedSharding(),  # type: ignore[arg-type]
