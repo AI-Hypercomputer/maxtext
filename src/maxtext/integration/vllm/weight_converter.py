@@ -40,7 +40,69 @@ from maxtext.integration.vllm.convert_utils import (
     pad_to_tpu_lanes,
     resolve_rollout_tp,
 )
+from maxtext.integration.vllm.maxtext_manifest_generator import (
+    flatten_maxtext_state,
+    generate_maxtext_to_hf_manifest_dict,
+)
+from maxtext.integration.vllm.weight_mapping import (
+    from_hf_impl,
+    to_hf_impl,
+    validate_manifest,
+)
 from maxtext.layers.quantizations import quantize_weight_per_channel
+
+
+def _pick_trainer_mesh_spec(
+    shape: Tuple[int, ...],
+    trainer_mesh: Any,
+    active_axes: List[str],
+) -> List[Any]:
+  """Build a PartitionSpec list placing active mesh axes across divisible dims."""
+  spec: List[Any] = [None] * len(shape)
+  used_dims: set[int] = set()
+  remaining_axes: List[str] = []
+  for ax in active_axes:
+    sz = trainer_mesh.shape[ax]
+    dim = next((d for d in range(len(shape)) if d not in used_dims and shape[d] % sz == 0), None)
+    if dim is not None:
+      spec[dim] = ax
+      used_dims.add(dim)
+    else:
+      remaining_axes.append(ax)
+  if not remaining_axes:
+    return spec
+  # Fold remaining axes onto any dim divisible by the combined factor.
+  for d, dim_size in enumerate(shape):
+    cur = (spec[d],) if isinstance(spec[d], str) else ()
+    factor = 1
+    for a in (*cur, *remaining_axes):
+      factor *= trainer_mesh.shape[a]
+    if dim_size % factor == 0:
+      spec[d] = (*cur, *remaining_axes) if cur or len(remaining_axes) > 1 else remaining_axes[0]
+      break
+  return spec
+
+
+def _shard_tensors_for_mesh(result: Dict[str, Any], trainer_mesh: Any) -> Dict[str, Any]:
+  """Keep converted tensors sharded across ``trainer_mesh`` to bound trainer HBM."""
+  active_axes = [ax for ax, sz in trainer_mesh.shape.items() if sz > 1]
+  sharded_result: Dict[str, Any] = {}
+  local_bytes = 0
+  for k, v in result.items():
+    if v.ndim >= 2:
+      spec = _pick_trainer_mesh_spec(v.shape, trainer_mesh, active_axes)
+      if any(s is not None for s in spec):
+        v = jax.device_put(v, jax.sharding.NamedSharding(trainer_mesh, jax.sharding.PartitionSpec(*spec)))
+    sharded_result[k] = v
+    if hasattr(v, "addressable_shards") and v.addressable_shards:
+      local_bytes += v.addressable_shards[0].data.nbytes
+  logging.info(
+      "WeightConverter(vllm_torch): sharded %d tensors across trainer mesh %s (%.2f GiB/device).",
+      len(sharded_result),
+      {a: trainer_mesh.shape[a] for a in active_axes},
+      local_bytes / (1024**3),
+  )
+  return sharded_result
 
 
 # ==========================================
@@ -274,6 +336,9 @@ class WeightConverter:
       debug: bool = False,
       prefuse_moe_weights: Optional[bool] = None,
       target_dtype: Optional[Any] = None,
+      dst_rule: Optional[Union[str, Mapping[str, Any]]] = None,
+      hf_prefix: str = "model",
+      hf_vocab_size: Optional[int] = None,
   ):
     config = trainer_config if config is None else config
     if rules is not None and not rules:
@@ -283,14 +348,36 @@ class WeightConverter:
           "MaxText-to-MaxText path, or a non-empty rule list."
       )
     self.rules = rules
+    self.config = config
+    self.tp = resolve_rollout_tp(config, tp)
+    self.kv_tp_size = kv_tp_size if kv_tp_size is not None else (getattr(config, "kv_tp_size", None) or self.tp)
+    self.moe_mlp_tp_size = (
+        moe_mlp_tp_size if moe_mlp_tp_size is not None else (getattr(config, "moe_mlp_tp_size", None) or self.tp)
+    )
 
     # Read by the rollout engine to decide whether to trace the reshard
     # step that runs after conversion.
     self.debug = debug
     self.rollout_backend = rollout_backend
 
+    self._dst_rule: Optional[Dict[str, Any]] = None
+    self._src_rule: Optional[Dict[str, Any]] = None
+    self._hf_prefix = hf_prefix
+    self._hf_vocab_size = hf_vocab_size
     self._direct: Optional["MaxTextToMaxTextConverter"] = None
-    if rollout_backend == "maxtext" and rules is None:
+
+    if dst_rule is not None:
+      if config is None:
+        raise ValueError("WeightConverter(dst_rule=...) requires `config` to generate MaxText src_rule.")
+      self._dst_rule = validate_manifest(dst_rule)
+      logging.info(
+          "WeightConverter: declarative weight_mapping mode (%d dst rules, expert_axis_grouped=%s).",
+          len(self._dst_rule["rules"]),
+          self._dst_rule["expert_axis_grouped"],
+      )
+    elif rollout_backend == "vllm_torch" and rules is None:
+      logging.info("WeightConverter: vllm_torch declarative mode (awaiting dst_rule manifest via set_target_state).")
+    elif rollout_backend == "maxtext" and rules is None:
       if config is None:
         raise ValueError(
             "WeightConverter(rules=None) needs `config` to derive the "
@@ -346,6 +433,67 @@ class WeightConverter:
 
   def convert(self, src_pytree: Any, target_state: Any = None) -> Any:
     """Converts source weights pytree into target format using rules or direct converter."""
+    if isinstance(target_state, str) and '"weight_mapping"' in target_state:
+      if self._dst_rule is None:
+        self._dst_rule = validate_manifest(target_state)
+        self._src_rule = None
+      target_state = None
+
+    if self._dst_rule is not None:
+      flat_src = flatten_maxtext_state(src_pytree)
+      # Cast master weights to match TorchTPU HBM dtypes (bf16, except A_log which is fp32).
+      flat_src = {
+          k: (
+              v.astype(jnp.float32)
+              if k.endswith(".A_log") and v.dtype != jnp.float32
+              else (
+                  v.astype(jnp.bfloat16)
+                  if jnp.issubdtype(v.dtype, jnp.floating) and v.dtype != jnp.bfloat16 and not k.endswith(".A_log")
+                  else v
+              )
+          )
+          for k, v in flat_src.items()
+      }
+      if self._src_rule is None:
+        hf_prefix = self._hf_prefix
+        if hf_prefix == "model" and any(
+            sk.startswith("model.language_model.") for r in self._dst_rule["rules"] for sk in r["source_keys"]
+        ):
+          hf_prefix = "model.language_model"
+        self._src_rule = generate_maxtext_to_hf_manifest_dict(
+            self.config,
+            flat_src,
+            hf_prefix=hf_prefix,
+            hf_vocab_size=self._hf_vocab_size,
+            expert_axis_grouped=self._dst_rule["expert_axis_grouped"],
+        )
+      # Capture trainer mesh before deleting flat_src so we can ensure converted
+      # tensors stay fully sharded across trainer HBM (avoiding accidental
+      # replication from reshape/concat ops when mesh=None).
+      trainer_mesh = next(
+          (
+              getattr(getattr(v, "sharding", None), "mesh", None)
+              for v in flat_src.values()
+              if getattr(getattr(v, "sharding", None), "mesh", None) is not None
+          ),
+          None,
+      )
+      # Execute per-op eagerly rather than caching a giant 40-layer monolithic
+      # jax.jit executable on TPU HBM (which adds ~40s compile + hundreds of MB
+      # of persistent HBM footprint during trainer fwd_bwd).
+      hf_weights = to_hf_impl(self._src_rule, flat_src)
+      del flat_src
+      result = from_hf_impl(self._dst_rule, hf_weights, mesh=None)
+      del hf_weights
+      if self.rollout_backend == "vllm_torch":
+        # Raiden binds only unique physical TPU buffers (deduplicated by
+        # parameter identity / data_ptr) using exact manifest target keys.
+        tied_dsts = {dst for _, dst in self._dst_rule.get("tied_keys", ())}
+        result = {k: v for k, v in result.items() if k not in tied_dsts}
+        if trainer_mesh is not None and trainer_mesh.size > 1:
+          result = _shard_tensors_for_mesh(result, trainer_mesh)
+      return _rekey_to_target(result, target_state) if target_state is not None else result
+
     if self.rollout_backend == "maxtext" and self.rules is None:
       return self._direct.convert(src_pytree, target_state=target_state)
 
