@@ -22,7 +22,7 @@ import jax
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import layout
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 Layout = layout.Format
 if jax.__version_info__ >= (0, 6, 3):
@@ -57,6 +57,7 @@ from maxtext.common.common_types import (
     LENGTH,
     MODEL_MODE_PREFILL,
     MODEL_MODE_TRAIN,
+    ShardMode,
     PREFILL_KV_BATCH,
     PREFILL_LENGTH,
     AttentionType,
@@ -70,11 +71,137 @@ from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.inference import kvcache
 from maxtext.inference.kvcache import KVQuant
-from maxtext.utils.sharding import create_sharding
+from maxtext.utils.sharding import create_sharding, logical_to_mesh_axes
 from maxtext.utils.globals import EPS
 from maxtext.utils import index_share_utils
 
 PLACEHOLDER_SEQ_LEN = 1
+
+
+class HeadChunkPlan(NamedTuple):
+  """Trace-time sharding and local chunk dimensions for grouped-carry head chunking."""
+
+  active_mesh: Optional[Mesh]
+  head_axes: Any
+  batch_len_axes: tuple[Any, Any]
+  shard_mode: Any
+  num_head_shards: int
+  num_chunks: int
+  local_chunk_size: int
+
+
+def resolve_head_chunk_plan(
+    tensor: Array,
+    config: Any,
+    mesh: Optional[Mesh],
+    logical_head_axis: str,
+    head_chunk_size: int,
+) -> HeadChunkPlan:
+  """Resolves head-shard count and local chunking dims for grouped-carry head chunking.
+
+  Args:
+    tensor: `[batch, q_len, heads, ...]` tensor whose axis 2 is chunked.
+    config: Model/training config holding `logical_axis_rules` and `shard_mode`.
+    mesh: Optional explicit `Mesh`; falls back to the ambient abstract mesh.
+    logical_head_axis: Logical axis name for `tensor.shape[2]` (e.g. `HEAD` or `KV_HEAD`).
+    head_chunk_size: Configured global head chunk size (`> 0`).
+
+  Returns:
+    A `HeadChunkPlan` describing active mesh, axes, `shard_mode`, `num_head_shards`,
+    `num_chunks`, and `local_chunk_size`.
+  """
+  num_heads = tensor.shape[2]
+  active_mesh = mesh if mesh is not None else jax.sharding.get_abstract_mesh()
+  if active_mesh is not None and getattr(active_mesh, "empty", False):
+    active_mesh = None
+
+  shard_mode = getattr(config, "shard_mode", ShardMode.AUTO)
+  head_axes = None
+  batch_len_axes: tuple[Any, Any] = (
+      (None, None) if shard_mode == ShardMode.EXPLICIT else (PartitionSpec.UNCONSTRAINED, PartitionSpec.UNCONSTRAINED)
+  )
+
+  if active_mesh is not None:
+    if shard_mode == ShardMode.EXPLICIT:
+      spec = getattr(getattr(jax.typeof(tensor), "sharding", None), "spec", None)
+      if spec is not None and len(spec) > 2:
+        head_axes = spec[2]
+        batch_len_axes = (spec[0], spec[1])
+    else:
+      rules = getattr(config, "logical_axis_rules", None)
+      resolved = logical_to_mesh_axes((logical_head_axis,), active_mesh, rules=rules)
+      head_axes = resolved[0] if resolved is not None else None
+
+  num_head_shards = 1
+  if head_axes is not None and active_mesh is not None:
+    axes = (head_axes,) if isinstance(head_axes, str) else tuple(head_axes)
+    num_head_shards = math.prod(active_mesh.shape.get(a, 1) for a in axes)
+    if num_head_shards <= 1 or num_heads % num_head_shards != 0:
+      head_axes = None
+      num_head_shards = 1
+
+  local_heads = num_heads // num_head_shards
+  target_chunk = max(1, head_chunk_size // num_head_shards)
+  local_chunk_size = math.gcd(local_heads, target_chunk)
+  num_chunks = local_heads // local_chunk_size
+  return HeadChunkPlan(
+      active_mesh=active_mesh,
+      head_axes=head_axes,
+      batch_len_axes=batch_len_axes,
+      shard_mode=shard_mode,
+      num_head_shards=num_head_shards,
+      num_chunks=num_chunks,
+      local_chunk_size=local_chunk_size,
+  )
+
+
+def reshape_head_chunks(tensor: Array, plan: HeadChunkPlan) -> Array:
+  """Reshapes `[b, t, h, ...]` into `[num_chunks, num_head_shards, local_chunk_size, b, t, ...]`.
+
+  Placing `num_chunks` outside `num_head_shards` keeps the scanned axis unsharded while preserving
+  head-shard locality on `num_head_shards` in both `AUTO` and `EXPLICIT` sharding modes.
+  """
+  perm = (2, 0, 1) + tuple(range(3, tensor.ndim))
+  transposed = jnp.transpose(tensor, perm)
+  grouped_shape = (plan.num_head_shards, plan.num_chunks, plan.local_chunk_size) + transposed.shape[1:]
+  tail_axes = (None,) * (tensor.ndim - 3)
+  if plan.shard_mode == ShardMode.EXPLICIT and plan.active_mesh is not None:
+    spec = getattr(getattr(jax.typeof(tensor), "sharding", None), "spec", None)
+    in_head_ax = spec[2] if spec is not None and len(spec) > 2 else None
+    in_bl_axes = (spec[0], spec[1]) if spec is not None and len(spec) >= 2 else (None, None)
+    if in_head_ax != plan.head_axes:
+      transposed = jax.sharding.reshard(
+          transposed, NamedSharding(plan.active_mesh, PartitionSpec(plan.head_axes, *in_bl_axes, *tail_axes))
+      )
+    out_spec = PartitionSpec(plan.head_axes, None, None, *in_bl_axes, *tail_axes)
+    grouped = jax.lax.reshape(transposed, grouped_shape, out_sharding=NamedSharding(plan.active_mesh, out_spec))
+    return jnp.swapaxes(grouped, 0, 1)
+
+  swapped = jnp.swapaxes(transposed.reshape(grouped_shape), 0, 1)
+  if plan.active_mesh is not None and plan.head_axes is not None:
+    out_spec = PartitionSpec(None, plan.head_axes, None, *plan.batch_len_axes, *tail_axes)
+    swapped = jax.lax.with_sharding_constraint(swapped, NamedSharding(plan.active_mesh, out_spec))
+  return swapped
+
+
+def init_grouped_head_carry(batch: int, q_len: int, kv_len: int, plan: HeadChunkPlan) -> Array:
+  """Allocates a float32 `[num_head_shards, batch, q_len, kv_len]` carry sharded on `plan.head_axes`."""
+  carry = jnp.zeros((plan.num_head_shards, batch, q_len, kv_len), dtype=jnp.float32)
+  if plan.active_mesh is not None and (plan.head_axes is not None or plan.shard_mode == ShardMode.EXPLICIT):
+    sharding = NamedSharding(plan.active_mesh, PartitionSpec(plan.head_axes, *plan.batch_len_axes, None))
+    if plan.shard_mode == ShardMode.EXPLICIT:
+      carry = jax.sharding.reshard(carry, sharding)
+    else:
+      carry = jax.lax.with_sharding_constraint(carry, sharding)
+  return carry
+
+
+def finalize_grouped_head_carry(carry: Array, plan: HeadChunkPlan) -> Array:
+  """Reduces `[num_head_shards, batch, q_len, kv_len]` partial sums once after the chunk scan."""
+  reduced = jnp.sum(carry, axis=0)
+  if plan.shard_mode == ShardMode.EXPLICIT and plan.active_mesh is not None and plan.head_axes is not None:
+    reduced = jax.sharding.reshard(reduced, NamedSharding(plan.active_mesh, PartitionSpec(*plan.batch_len_axes, None)))
+  return reduced
 
 
 class indexer_losses(nnx.Variable):  # pylint: disable=invalid-name,abstract-method
@@ -112,8 +239,11 @@ class Indexer(nnx.Module):
       quant: Optional[Quant] = None,
       model_mode: str = MODEL_MODE_TRAIN,
       rngs: Optional[nnx.Rngs] = None,
+      *,
+      mesh: Optional[Mesh] = None,
   ):
     self.config = config
+    self.mesh = mesh
     self.rotary_embedding = rotary_embedding
     self.quant = quant
     self.kernel_init = kernel_init
@@ -403,37 +533,34 @@ class Indexer(nnx.Module):
     # When qk_head_chunk_size > 0, compute Index Scores by chunking the 'heads' dimension to reduce memory
     # The naive evaluation materializes [b, t, s, h].
     # We use jax.lax.scan to compute the score iteratively over head chunks.
-    b, t, h, d = q.shape
+    b, t, _, _ = q.shape
     # Control the HBM footprint of QK tensor: [batch, q_len, s_len, heads]
     # If set to 0 (defaults), it falls back to native materialization.
     head_chunk_size = getattr(self.config, "mla_qk_head_chunk_size", 0)
 
     def chunked_head_loop(chunk_size):
-
-      num_chunks = h // chunk_size
-      # q: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
-      q_h = q.transpose(2, 0, 1, 3).reshape(num_chunks, chunk_size, b, t, d)
-      # weights: [b, t, h] -> [h, b, t] -> [num_chunks, head_chunk_size, b, t]
-      w_h = weights.transpose(2, 0, 1).reshape(num_chunks, chunk_size, b, t)
+      plan = resolve_head_chunk_plan(q, self.config, self.mesh, HEAD, chunk_size)
+      q_h = reshape_head_chunks(q, plan)
+      w_h = reshape_head_chunks(weights, plan)
 
       def scan_body_indexer(carry, xs):
-        q_c = xs["q"]  # [h_chunk, b, t, d]
-        w_c = xs["w"]  # [h_chunk, b, t]
+        q_c = xs["q"]  # [num_head_shards, local_chunk, b, t, d]
+        w_c = xs["w"]  # [num_head_shards, local_chunk, b, t]
 
-        # Directly use the chunked shapes in einsum to avoid transposes inside the loop
-        logits_inner = jnp.einsum("hbtd, bsd -> btsh", q_c, k, precision=self.config.matmul_precision)
+        logits_inner = jnp.einsum("ghbtd, bsd -> gbtsh", q_c, k, precision=self.config.matmul_precision)
         logits_inner = jax.nn.relu(logits_inner)
 
         score_chunk = jnp.einsum(
-            "btsh, hbt -> bts",
+            "gbtsh, ghbt -> gbts",
             logits_inner,
             w_c,
             precision=self.config.matmul_precision,
         )
         return carry + score_chunk.astype(jnp.float32), None
 
-      init_score = jnp.zeros((b, t, k.shape[1]), dtype=jnp.float32)
+      init_score = init_grouped_head_carry(b, t, k.shape[1], plan)
       idx_score, _ = jax.lax.scan(jax.checkpoint(scan_body_indexer), init_score, {"q": q_h, "w": w_h})
+      idx_score = finalize_grouped_head_carry(idx_score, plan)
       return idx_score.astype(q.dtype)
 
     if head_chunk_size > 0:
@@ -666,6 +793,7 @@ class MLA(Attention):
           kernel_init=kernel_init,
           quant=quant,
           model_mode=model_mode,
+          mesh=self.mesh,
       )
       self.IndexerKVCache_0 = self.init_indexer_cache(inputs_kv_shape) if model_mode != MODEL_MODE_TRAIN else None
     else:
@@ -1166,7 +1294,7 @@ class MLA(Attention):
       indexer_score = indexer_score + indexer_mask
     indexer_probs = jax.nn.softmax(indexer_score.astype(jnp.float32), axis=-1)
 
-    batch, q_len, heads, dim = query.shape
+    batch, q_len, _, _ = query.shape
     # is_1_kv_head is True when:
     # 1. use_mla_absorbed_mqa is active: the key is the 1-head compressed latent [B, S, 1, D_c + D_rope].
     # 2. Any single-KV-head configuration (e.g. num_query_heads == 1).
@@ -1179,51 +1307,48 @@ class MLA(Attention):
     # If set to 0, it falls back to native implementation.
     head_chunk_size = getattr(self.config, "mla_qk_head_chunk_size", 0)
     if head_chunk_size > 0:
-
-      num_chunks = heads // head_chunk_size
-
-      # Transpose and reshape to put chunk dimension first for jax.lax.scan
-      # query: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
-      q_h = query.transpose(2, 0, 1, 3).reshape(num_chunks, head_chunk_size, batch, q_len, dim)
+      plan = resolve_head_chunk_plan(query, self.config, self.mesh, KV_HEAD, head_chunk_size)
+      q_h = reshape_head_chunks(query, plan)
 
       if is_1_kv_head:
         k_squeezed = key.squeeze(2)  # [b, s, d]
         scan_inputs = {"q": q_h}
       else:
-        k_h = key.transpose(2, 0, 1, 3).reshape(num_chunks, head_chunk_size, batch, key.shape[1], dim)
+        # Reuse query's chunk plan so q_c and k_c share identical (shards, chunks, local_chunk, head_axes).
+        k_h = reshape_head_chunks(key, plan)
         scan_inputs = {"q": q_h, "k": k_h}
 
       def scan_body_heads(carry, xs):
-        q_c = xs["q"]  # [h_chunk, b, t, d]
+        q_c = xs["q"]  # [num_head_shards, local_chunk, b, t, d]
         if is_1_kv_head:
           attn_chunk = jnp.einsum(
-              "hbtd, bsd -> bhts",
+              "ghbtd, bsd -> gbhts",
               q_c,
               k_squeezed,
               precision=self.config.matmul_precision,
           )
         else:
-          k_c = xs["k"]  # [h_chunk, b, s, d]
-          # Directly use the chunked shapes in einsum to avoid transposes inside the loop
+          k_c = xs["k"]  # [num_head_shards, local_chunk, b, s, d]
           attn_chunk = jnp.einsum(
-              "hbtd, hbsd -> bhts",
+              "ghbtd, ghbsd -> gbhts",
               q_c,
               k_c,
               precision=self.config.matmul_precision,
           )
 
         if sparse_loss:
-          attn_chunk = attn_chunk + indexer_mask[:, None, :, :]
+          attn_chunk = attn_chunk + indexer_mask[None, :, None, :, :]
         elif attention_mask is not None:
-          attn_chunk = attn_chunk + attention_mask[:, None, :, :]
+          attn_chunk = attn_chunk + attention_mask[None, :, None, :, :]
 
         probs_chunk = jax.nn.softmax(attn_chunk.astype(jnp.float32), axis=-1)
-        probs_chunk_sum = jnp.sum(probs_chunk, axis=1)  # [b, t, s]
+        probs_chunk_sum = jnp.sum(probs_chunk, axis=2)  # [num_head_shards, b, t, s]
 
         return carry + probs_chunk_sum, None
 
-      init_probs = jnp.zeros((batch, q_len, key.shape[1]), dtype=jnp.float32)
+      init_probs = init_grouped_head_carry(batch, q_len, key.shape[1], plan)
       attention_probs, _ = jax.lax.scan(scan_body_heads, init_probs, scan_inputs)
+      attention_probs = finalize_grouped_head_carry(attention_probs, plan)
 
     else:
       # Native implementation (default) if chunking is disabled

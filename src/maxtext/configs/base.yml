@@ -280,8 +280,13 @@ lm_head_weight_grad_in_kernel_order: None  # on for an untied model under shard_
 lm_head_fsdp_as_vocab_tp: false
 float32_qk_product: false # in dot_product attention, whether to cast to fp32 the inputs to qk product
 float32_logits: false # in dot_product attention, whether to cast to fp32 the inputs to softmax
-mla_qk_head_chunk_size: 0 # Limits HBM footprint by sequentially evaluating the QK matrix in the MLA Indexer (DeepSeek-V3 / DeepSeek-V3.2) across the unsharded local heads dimension natively.
-csa_qk_head_chunk_size: 0 # Limits HBM footprint by sequentially evaluating the QK matrix in the CSA Indexer (DeepSeek-V4) across the unsharded local heads dimension natively.
+# Limits HBM footprint by scanning QK head chunks in MLA Indexer and teacher KL loss over local heads per TP shard
+# (gcd(local_heads, max(1, chunk // head_shards))), reducing partial sums once after the scan.
+mla_qk_head_chunk_size: 0
+# Limits HBM footprint by scanning QK head chunks in CSA teacher KL loss over local heads per TP shard
+# (gcd(local_heads, max(1, chunk // head_shards))), reducing partial sums once after the scan,
+# and in DeepseekV4Indexer (unsharded heads by default) when use_csa_streamindex_kernel is false.
+csa_qk_head_chunk_size: 0
 csa_teacher_two_pass: false # CSA indexer-loss teacher: two-pass [b,t,h,w] form (no 4-D f32 probs, no hoisted 4-D constant broadcasts).
 # float32_weight_sum - whether to use fp32 accumulation for the MoE combine reduction after GMM for numerical stability (weighted sum of expert outputs by routing weights).
 float32_weight_sum: true
