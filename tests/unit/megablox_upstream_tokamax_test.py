@@ -364,6 +364,78 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     self.assertEqual(dw_fuser_2.shape, (2, 1024, 256))
     self.assertEqual(jit_spy.call_count, 2)
 
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "64mib_faster_fp8_stays_128",
+          "vmem_mib": 64,
+          "bf16_ops": 100,
+          "fp8_ops": 200,
+          "mxu_col": 256,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_no_fp8_stays_128",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 0,
+          "mxu_col": 128,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_equal_fp8_stays_128",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 100,
+          "mxu_col": 256,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_faster_fp8_uses_256",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 200,
+          "mxu_col": 256,
+          "expected_tile_m": 256,
+      },
+  )
+  def test_calculate_tiling_scales_tile_m_by_vmem_and_fp8_capability(
+      self, vmem_mib, bf16_ops, fp8_ops, mxu_col, expected_tile_m
+  ):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=vmem_mib * 1024 * 1024,
+        bf16_ops_per_second=bf16_ops,
+        fp8_ops_per_second=fp8_ops,
+        mxu_column_size=mxu_col,
+        num_lanes=128,
+    )
+    dims = forked_gmm_v2.Dimensions(
+        size_m=4096, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=8
+    )
+    bf16_cfg = forked_gmm_v2.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=jnp.bfloat16)
+    fp8_cfg = forked_gmm_v2.InputConfigs(quant_dtype=jnp.float8_e4m3fn, quant_block_size=None, dtype=jnp.float8_e4m3fn)
+    vmem_limit = int(vmem_mib * 1024 * 1024 * 0.9)
+    with mock.patch.object(forked_gmm_v2.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      bf16_tiles = forked_gmm_v2.calculate_tiling(dims, bf16_cfg, bf16_cfg, vmem_limit)
+      fp8_tiles = forked_gmm_v2.calculate_tiling(dims, fp8_cfg, fp8_cfg, vmem_limit)
+    self.assertEqual(bf16_tiles.tile_m, expected_tile_m)
+    self.assertEqual(fp8_tiles.tile_m, expected_tile_m)
+
+  def test_calculate_tiling_non_int_tpu_info_falls_back_to_128(self):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=None,
+        bf16_ops_per_second=None,
+        fp8_ops_per_second=None,
+        mxu_column_size=256,
+        num_lanes=128,
+    )
+    dims = forked_gmm_v2.Dimensions(
+        size_m=4096, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=8
+    )
+    bf16_cfg = forked_gmm_v2.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=jnp.bfloat16)
+    with mock.patch.object(forked_gmm_v2.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      tiles = forked_gmm_v2.calculate_tiling(dims, bf16_cfg, bf16_cfg, 64 * 1024 * 1024)
+    self.assertEqual(tiles.tile_m, 128)
+
 
 @pytest.mark.tpu_only
 class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
