@@ -779,11 +779,20 @@ def sft_preprocessing_pipeline(
   return dataset
 
 
+def _sft_media_columns(config, image_column, audio_column):
+  """Resolves `(image_column, audio_column)` for multimodal SFT based on the model's towers."""
+  has_vision = mm_processor._get_vision_block(config) is not None  # pylint: disable=protected-access
+  resolved_image = image_column if has_vision else None
+  resolved_audio = audio_column if config.use_audio and not has_vision else None
+  return resolved_image, resolved_audio
+
+
 def vision_sft_preprocessing_pipeline(
     dataset,
     config,
     data_columns,
     image_column=None,
+    audio_column=None,
     tokenize: bool = True,
     grain_worker_count: int = 0,
     grain_per_worker_buffer_size: int = 1,
@@ -799,28 +808,40 @@ def vision_sft_preprocessing_pipeline(
   assert len(data_columns) == 2, f"Need two data_columns for query and response, received {data_columns=}"
   text_columns = list(data_columns)
 
-  if image_column is None:
+  if image_column is None and audio_column is None:
     image_column = getattr(config, "train_image_column", "image")
 
-  if isinstance(image_column, (list, tuple)):
-    columns_to_parse = text_columns + list(image_column)
-  else:
-    columns_to_parse = text_columns + [image_column]
+  if config.default_prompt and config.grain_file_type not in ("arrayrecord", "tfrecord"):
+    dataset = dataset.map(
+        input_pipeline_utils.AddDefaultPromptIfMissing(
+            prompt_column=text_columns[0],
+            default_prompt=config.default_prompt,
+        )
+    )
+
+  columns_to_parse = list(text_columns)
+  if image_column:
+    columns_to_parse += list(image_column) if isinstance(image_column, (list, tuple)) else [image_column]
+  if audio_column:
+    columns_to_parse.append(audio_column)
 
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, columns_to_parse, tokenize=tokenize)
 
   # If multiple image columns are provided, merge them into a single 'images' column.
-  if isinstance(image_column, (list, tuple)):
-    dataset = dataset.map(
-        functools.partial(
-            input_pipeline_utils.merge_image_columns,
-            image_columns=list(image_column),
-            max_num_images_per_example=config.max_num_images_per_example,
-        )
-    )
-    image_column = "images"
-  elif image_column != "images":
-    dataset = dataset.map(input_pipeline_utils.Rekey({"images": image_column}))
+  if image_column:
+    if isinstance(image_column, (list, tuple)):
+      dataset = dataset.map(
+          functools.partial(
+              input_pipeline_utils.merge_image_columns,
+              image_columns=list(image_column),
+              max_num_images_per_example=config.max_num_images_per_example,
+          )
+      )
+      image_column = "images"
+    elif image_column != "images":
+      dataset = dataset.map(input_pipeline_utils.Rekey({"images": image_column}))
+  if audio_column and audio_column != "audios":
+    dataset = dataset.map(input_pipeline_utils.Rekey({"audios": audio_column}))
 
   dataset = dataset.map(
       functools.partial(
@@ -828,6 +849,7 @@ def vision_sft_preprocessing_pipeline(
           column=text_columns[0],
           image_placeholder=config.image_placeholder,
           model_name=config.model_name,
+          audio_placeholder=config.audio_placeholder,
       )
   )
   dataset = dataset.map(
@@ -838,13 +860,21 @@ def vision_sft_preprocessing_pipeline(
       )
   )
 
-  dataset = dataset.map(
-      functools.partial(
-          input_pipeline_utils.pre_process_image_sft,
-          image_column="images",
-          config=config,
-      )
-  )
+  if image_column:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.pre_process_image_sft,
+            image_column="images",
+            config=config,
+        )
+    )
+  if audio_column:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.pre_process_audio_sft,
+            config=config,
+        )
+    )
 
   # In multimodal SFT, prompt and response reformatting steps already handle special tokens (BOS/EOS).
   # Therefore, we explicitly disable add_bos and add_eos in the tokenizer to avoid duplicate tokens.
@@ -863,13 +893,16 @@ def vision_sft_preprocessing_pipeline(
         )
     )
 
-  dataset = dataset.map(
-      functools.partial(
-          input_pipeline_utils.prepare_text_for_image_fusion,
-          column_name=text_columns[0],
-          config=config,
-      )
-  )
+  media_columns = tuple(col for col, enabled in (("images", image_column), ("audios", audio_column)) if enabled)
+  for media_column in media_columns:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.prepare_text_for_image_fusion,
+            column_name=text_columns[0],
+            config=config,
+            media_column=media_column,
+        )
+    )
 
   dataset = dataset.map(
       input_pipeline_utils.SFTPromptMaskingVision(
@@ -877,6 +910,7 @@ def vision_sft_preprocessing_pipeline(
           response_column=text_columns[1],
           max_target_length=config.max_target_length,
           pad_id=pad_id,
+          media_columns=media_columns,
       )
   )
 
@@ -889,14 +923,18 @@ def vision_sft_preprocessing_pipeline(
       )
   )
 
-  dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
+  if image_column:
+    dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
+  if audio_column:
+    dataset = dataset.map(input_pipeline_utils.ExtractAudios())
 
   batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
-  if config.use_tunix_gradient_accumulation:
+  if not is_eval and config.use_tunix_gradient_accumulation:
     batch_size = batch_size // config.gradient_accumulation_steps
 
   dataset = dataset.batch(batch_size, drop_remainder=True)
-  dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name))
+  if image_column:
+    dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name))
   if config.use_mrope:
     dataset = dataset.map(
         input_pipeline_utils.ComputeQwen3OmniPositions(
@@ -1087,7 +1125,9 @@ def make_grain_train_iterator(
       "elastic": config.grain_use_elastic_iterator,
   }
   if config.use_sft and config.use_multimodal:
-    preprocessing_fn_kwargs["image_column"] = config.train_image_column
+    image_col, audio_col = _sft_media_columns(config, config.train_image_column, config.train_audio_column)
+    preprocessing_fn_kwargs["image_column"] = image_col
+    preprocessing_fn_kwargs["audio_column"] = audio_col
 
   preprocessing_fn = functools.partial(
       pipeline_fn,
@@ -1251,7 +1291,10 @@ def make_grain_eval_iterator(
       "is_eval": True,
   }
   if config.use_sft and config.use_multimodal:
-    eval_preprocessing_fn_kwargs["image_column"] = config.eval_image_column
+    image_col, audio_col = _sft_media_columns(config, config.eval_image_column, config.eval_audio_column)
+    eval_preprocessing_fn_kwargs["image_column"] = image_col
+    eval_preprocessing_fn_kwargs["audio_column"] = audio_col
+    eval_preprocessing_fn_kwargs["is_eval"] = True
 
   preprocessing_fn = functools.partial(
       pipeline_fn,
