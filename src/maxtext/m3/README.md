@@ -139,7 +139,7 @@ path regexes or heuristics, and nothing re-shards a parameter after it is create
 | :---- | :---- | :---- |
 | Which logical axis each tensor dimension carries | the model, as `*_metadata={"out_sharding": s(name, axes)}` on every parameter and `s.constrain(x, name, axes)` on key activations | — |
 | Which mesh axis a logical axis lands on | one strategy class per parallelism scheme: `core.sharding.DefaultSharding` (`fsdp` × `fsdp_transpose` × `context` × `expert` over `embed`, where `fsdp_transpose` is an extra FSDP factor; `tensor` and `tensor_sequence` over `heads`, `kv_heads`, `mlp`, `vocab`; `context` over `length`; `context` and `tensor_sequence` over `norm_length`, using `tensor_sequence` instead of `tensor` for Megatron SP; batch over `data` × `fsdp` × `fsdp_transpose` × `expert`) | — |
-| Mesh shape | `core.sharding.mesh_from_config` → `create_mesh` | `ici_{data,fsdp,fsdp_transpose,context,tensor,tensor_sequence,expert}_parallelism`, `dcn_*`, `custom_mesh` (`hybrid_ring_64x4`, `hybrid_ring_32x8`), `allow_split_physical_axes`, `optimize_mesh_for_tpu_v6e` |
+| Mesh shape | `core.sharding.mesh_from_config` → `create_mesh` | `ici_{data,fsdp,fsdp_transpose,context,tensor,tensor_sequence,expert}_parallelism`, `dcn_*`, `custom_mesh` (`hybrid_ring_64x4`, `hybrid_ring_32x8`, `single_tc_snake_y_xz`), `allow_split_physical_axes`, `optimize_mesh_for_tpu_v6e` |
 | Auto vs explicit sharding | `create_mesh(explicit=)`; `constrain` and `out_sharding` dispatch on the mesh in scope | `shard_mode` (`auto`, the default, or `explicit` on models that wire `out_sharding` — `qwen3` today) |
 | Input batch layout | the driver asks the strategy (`train/loop.py::batch_spec`) | — |
 

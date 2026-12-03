@@ -54,6 +54,7 @@ from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRE
 initialize_multi_tier_checkpointing = initialization.initialize_multi_tier_checkpointing
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
 HYBRID_RING_32X8 = "hybrid_ring_32x8"
+SINGLE_TC_SNAKE_Y_XZ = "single_tc_snake_y_xz"
 
 # pylint: disable=too-many-positional-arguments
 

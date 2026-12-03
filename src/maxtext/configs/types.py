@@ -3143,7 +3143,10 @@ class HardwareAndMesh(BaseModel):
       ReorderStrategy.AUTO,
       description="Reorder strategy for load-balanced context parallelism.",
   )
-  custom_mesh: str = Field("", description="Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8']")
+  custom_mesh: str = Field(
+      "",
+      description="Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'single_tc_snake_y_xz']",
+  )
   custom_mesh_and_rule: CustomRule = Field(
       CustomRule.DEFAULT,
       description="Customized mesh and logical rules for granularity.",

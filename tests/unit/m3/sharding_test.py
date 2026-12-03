@@ -1124,5 +1124,96 @@ class DefaultShardingMoERulesTest(parameterized.TestCase):
       self.assertEqual(sharding.out_sharding("act", ("experts", "expert_embed", "expert_mlp")), P("expert", None, None))
 
 
+class _Fake3DDevice:
+  """Minimal hashable fake device with 3D mesh coordinates."""
+
+  def __init__(self, coords, *, slice_index=0, device_id=0, core_on_chip=0, device_kind="TPU"):
+    self.coords = coords
+    self.core_on_chip = core_on_chip
+    self.slice_index = slice_index
+    self.process_index = slice_index
+    self.device_kind = device_kind
+    self.id = device_id
+
+
+class SingleTcSnakeMeshTest(parameterized.TestCase):
+  """Verifies closed no-wrap 1-hop Hamiltonian `(Y, snake(X, Z))` mesh construction."""
+
+  @staticmethod
+  def _make_fake_3d_devices(dims, *, offset=(0, 0, 0), slice_index=0, id_offset=0):
+    dx, dy, dz = dims
+    ox, oy, oz = offset
+    return [
+        _Fake3DDevice(
+            coords=(ox + x, oy + y, oz + z),
+            slice_index=slice_index,
+            device_id=id_offset + (x * dy + y) * dz + z,
+        )
+        for x in range(dx)
+        for y in range(dy)
+        for z in range(dz)
+    ]
+
+  @parameterized.named_parameters(
+      {"testcase_name": "2x2x2", "dims": (2, 2, 2), "offset": (0, 0, 0)},
+      {"testcase_name": "2x2x4", "dims": (2, 2, 4), "offset": (0, 0, 0)},
+      {"testcase_name": "4x2x4", "dims": (4, 2, 4), "offset": (0, 0, 0)},
+      {"testcase_name": "6x2x3_offset", "dims": (6, 2, 3), "offset": (2, 1, 4)},
+  )
+  def test_single_slice_closed_nowrap_1hop_rings(self, dims, offset):
+    dx, dy, dz = dims
+    fake_devs = self._make_fake_3d_devices(dims, offset=offset)
+    ici_shape = (1, 1, dy, 1, 1, 1, 1, dx * dz)
+    mesh_arr, stats = sharding_lib.build_single_tc_snake_device_mesh(ici_shape, None, fake_devs)
+    self.assertEqual(mesh_arr.shape, ici_shape)
+    self.assertEqual(len({d.id for d in mesh_arr.ravel()}), dx * dy * dz)
+    self.assertEqual(stats["grid"], dims)
+    self.assertEqual(stats["ring_shape"], (dy, dx * dz))
+    self.assertEqual(stats["outer_max_hops"], 1)
+    self.assertEqual(stats["inner_max_hops"], 1)
+    self.assertEqual(stats["outer_diag_jumps"], 0)
+    self.assertEqual(stats["inner_diag_jumps"], 0)
+
+  def test_multi_slice_dcn_interleaving_and_create_mesh_dispatch(self):
+    s0 = self._make_fake_3d_devices((2, 2, 4), slice_index=0, id_offset=0)
+    s1 = self._make_fake_3d_devices((2, 2, 4), slice_index=1, id_offset=16)
+    ici_shape = (1, 1, 2, 1, 1, 1, 1, 8)
+    dcn_shape = (2, 1, 1, 1, 1, 1, 1, 1)
+    mesh_arr, stats = sharding_lib.build_single_tc_snake_device_mesh(ici_shape, dcn_shape, s0 + s1)
+    self.assertEqual(mesh_arr.shape, (2, 1, 2, 1, 1, 1, 1, 8))
+    self.assertEqual(len({d.id for d in mesh_arr.ravel()}), 32)
+    self.assertEqual({d.slice_index for d in mesh_arr[0].ravel()}, {0})
+    self.assertEqual({d.slice_index for d in mesh_arr[1].ravel()}, {1})
+    self.assertEqual(stats["outer_max_hops"], 1)
+    self.assertEqual(stats["inner_max_hops"], 1)
+    mesh_1s = create_mesh(ici={"fsdp": 2, "expert": 8}, devices=s0, custom_mesh=sharding_lib.SINGLE_TC_SNAKE_Y_XZ)
+    self.assertEqual(mesh_1s.shape["fsdp"], 2)
+    self.assertEqual(mesh_1s.shape["expert"], 8)
+    mesh_2s = create_mesh(
+        ici={"fsdp": 2, "expert": 8}, dcn={"data": 2}, devices=s0 + s1, custom_mesh=sharding_lib.SINGLE_TC_SNAKE_Y_XZ
+    )
+    self.assertTrue(np.array_equal(mesh_2s.devices, mesh_arr))
+
+  def test_validation_rejects_unsupported_grids_and_shapes(self):
+    # Odd X cannot form a closed 1-hop Hamiltonian cycle with odd Z, and fails the even-X contract.
+    with self.assertRaisesRegex(ValueError, "even X>=2"):
+      sharding_lib.build_single_tc_snake_device_mesh((1, 2, 9), None, self._make_fake_3d_devices((3, 2, 3)))
+    # Y > 2 has a (Y-1)-hop wrap edge on an open-edge slice.
+    with self.assertRaisesRegex(ValueError, r"Y==2"):
+      sharding_lib.build_single_tc_snake_device_mesh((1, 4, 8), None, self._make_fake_3d_devices((2, 4, 4)))
+    # Wrong number of non-unit ICI axes through public create_mesh entry point.
+    with self.assertRaisesRegex(ValueError, "exactly 2 non-unit"):
+      create_mesh(
+          ici={"data": 2, "fsdp": 2, "expert": 4},
+          devices=self._make_fake_3d_devices((2, 2, 4)),
+          custom_mesh=sharding_lib.SINGLE_TC_SNAKE_Y_XZ,
+      )
+    # Duplicate 3D coordinate.
+    dup = self._make_fake_3d_devices((2, 2, 2))
+    dup[-1] = _Fake3DDevice(coords=(0, 0, 0), slice_index=0, device_id=99)
+    with self.assertRaisesRegex(ValueError, "Duplicate 3D device coordinate"):
+      sharding_lib.build_single_tc_snake_device_mesh((2, 4), None, dup)
+
+
 if __name__ == "__main__":
   absltest.main()

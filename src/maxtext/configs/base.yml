@@ -1620,7 +1620,7 @@ enable_checkpoint_cloud_logger: false
 # Single-controller
 enable_single_controller: false
 
-custom_mesh: "" # Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8']
+custom_mesh: "" # Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'single_tc_snake_y_xz']
 # Split physical axes for https://jax.readthedocs.io/en/latest/_autosummary/jax.experimental.mesh_utils.create_device_mesh.html
 allow_split_physical_axes: false
 # Apply transformations to the mesh to optimize for TPU v6e
