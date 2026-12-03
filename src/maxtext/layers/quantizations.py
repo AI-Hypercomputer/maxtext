@@ -1203,7 +1203,31 @@ def make_dot_general(quant, kernel_axes: Tuple[str, ...], rngs: nnx.Rngs) -> tup
   return name, dot_general
 
 
-def apply_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, mutable: Sequence[str], *args):
+def init_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, *args, quant: Any = None) -> None:
+  """Pre-initializes a bridged Linen einsum on `parent` without running apply.
+
+  Mirrors `DenseGeneral.__init__` and `create_fp8_einsum`: registering
+  `quant_einsum_<op_id>` during module construction keeps the `GraphDef` fixed
+  before scanned/remat decoder loops (`nnx.update`) and provisions the
+  `qrhs.frozen` variable shape needed by `from_pretrained(quant_mode_str="serve")`.
+  """
+  linen_einsum = einsum.func if isinstance(einsum, functools.partial) else einsum
+  if not isinstance(linen_einsum, nn.Module):
+    return
+
+  # The name must not start with an underscore: NNX treats such attributes as static,
+  # which cannot hold the bridged module's variables.
+  attr_name = f"quant_einsum_{op_id}"
+  if getattr(parent, attr_name, None) is None:
+    wrapper = nnx_wrappers.ToNNX(linen_einsum, rngs=parent.rngs)
+    wrapper.lazy_init(*args)
+    resolved_quant = quant if quant is not None else getattr(parent, "quant", None)
+    if not getattr(resolved_quant, "needs_apply_rngs", True):
+      wrapper.release_rngs()
+    setattr(parent, attr_name, wrapper)
+
+
+def apply_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, mutable: Sequence[str], *args, quant: Any = None):
   """Applies a quantized Linen einsum from within an NNX parent module.
 
   A Linen module cannot be called unbound, which is all an `nnx.Module` can offer it, so the
@@ -1218,20 +1242,16 @@ def apply_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, mutable: Sequenc
     einsum: The einsum returned by a `Quantization`, either a Linen module or a callable.
     mutable: Variable collections the einsum writes to.
     *args: Arguments forwarded to the einsum.
+    quant: Optional quantization config providing `needs_apply_rngs`.
   """
   linen_einsum = einsum.func if isinstance(einsum, functools.partial) else einsum
   if not isinstance(linen_einsum, nn.Module):
     return einsum(*args)
 
-  # The name must not start with an underscore: NNX treats such attributes as static,
-  # which cannot hold the bridged module's variables.
   attr_name = f"quant_einsum_{op_id}"
-  wrapper = getattr(parent, attr_name, None)
-  if wrapper is None:
-    wrapper = nnx_wrappers.ToNNX(linen_einsum, rngs=parent.rngs)
-    wrapper.lazy_init(*args)
-    setattr(parent, attr_name, wrapper)
-  return wrapper(*args, mutable=list(mutable))
+  if getattr(parent, attr_name, None) is None:
+    init_einsum_in_nnx(parent, op_id, einsum, *args, quant=quant)
+  return getattr(parent, attr_name)(*args, mutable=list(mutable))
 
 
 class NvidaFp8Provider(qwix.QtProvider):
