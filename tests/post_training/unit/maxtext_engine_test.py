@@ -244,6 +244,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self.setup_config(model_name="")
 
+  def test_raises_value_error_when_model_builder_returns_no_mesh(self):
+    self.mock_from_pretrained.return_value = (DummyNNXModel(), None)
+    with self.assertRaisesRegex(ValueError, r"Model builder must provide or derive a device mesh\."):
+      maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
   def test_max_text_trainer_instantiation_with_pyconfig(self):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
@@ -3814,8 +3819,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         current_step = t.train_step
         self.assertEqual(t.update(), current_step)
 
-  def test_state_setter_clears_model_and_optimizer_when_lacking_them(self):
-    """Assigning `engine.state` to None or an object lacking model/optimizer does not retain old ones."""
+  def test_setters_reject_invalid_types(self):
+    """Assigning invalid objects or None to `model`, `optimizer`, or `state` raises TypeError."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     self.assertIsNotNone(t.model)
     self.assertIsNotNone(t.optimizer)
@@ -3823,13 +3828,18 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     class IncompleteState:
       pass
 
-    t.state = IncompleteState()
-    self.assertIsNone(t.model)
-    self.assertIsNone(t.optimizer)
-
-    t.state = None
-    self.assertIsNone(t.model)
-    self.assertIsNone(t.optimizer)
+    with self.assertRaises(TypeError):
+      t.model = None
+    with self.assertRaises(TypeError):
+      t.optimizer = None
+    with self.assertRaises(TypeError):
+      t.state = IncompleteState()
+    with self.assertRaises(TypeError):
+      t.state = None
+    with self.assertRaises(TypeError):
+      t.state = train_state_nnx.TrainStateNNX(t.model, None)
+    with self.assertRaises(TypeError):
+      t.state = train_state_nnx.TrainStateNNX(object(), t.optimizer)
 
   def test_settle_state_places_and_shards_in_a_single_pass(self):
     """`_settle_state` places unplaced leaves on the mesh and shards optimizer state in a single pass."""
