@@ -1853,6 +1853,13 @@ class FlatMoeWeightsLoadTest(parameterized.TestCase):
     flat_wo = checkpointing._flat_moe_convert(wo_arr, want["wo"])  # pylint: disable=protected-access
     np.testing.assert_array_equal(np.asarray(flat_wo), wo_ref.transpose(0, 2, 1, 3).reshape(e * mlp, l, emb))
 
+    plan_mlp = checkpointing._flat_moe_restore_plan(  # pylint: disable=protected-access
+        want, stored, wo_shard_on_embed=False
+    )
+    self.assertEqual(plan_mlp[("wo",)][1].sharding.spec, PartitionSpec("expert", None, "fsdp", None))
+    self.assertEqual(plan_mlp[("mtp", "wo")][1].sharding.spec, PartitionSpec("expert", "fsdp", None))
+    self.assertEqual(plan_mlp[("single_axis", "wo")][1].sharding.spec, PartitionSpec(None, None, "fsdp", None))
+
 
 if __name__ == "__main__":
   absltest.main()
