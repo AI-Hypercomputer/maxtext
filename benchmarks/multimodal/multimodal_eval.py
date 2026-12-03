@@ -29,6 +29,15 @@ adapter would not apply, and a load_parameters_path without the MaxTextForCausal
 no effect for Qwen3-VL, whose tokenizer has no BOS token. vLLM reads the Hugging Face token from the
 HF_TOKEN environment variable, not from hf_access_token.
 
+--image_resize sets how this script resizes the images. A positive N makes it resize them to N x N on
+both backends; on --backend=jetstream, the Qwen3-VL processor then resizes them again, to
+config.image_size_for_vit when it is set. 0 turns off this script's resize on both backends, so the vLLM
+backend runs at the native resolution, where large images can push prompts past max_target_length,
+which vLLM rejects; the JetStream Qwen3-VL processor still resizes images to config.image_size_for_vit.
+With the default -1, the vLLM backend resizes them to config.image_size_for_vit (when set) to match the
+JetStream processor, and the JetStream backend leaves resizing to the JetStream processor. With
+image_size_for_vit unset, the two backends' processors round image sizes differently.
+
 Usage:
 # Qwen3-VL-2B on vLLM
 python3 -m benchmarks.multimodal.multimodal_eval src/maxtext/configs/base.yml \
@@ -148,7 +157,37 @@ class ParsedDatasetExample:
   answer: Optional[str] = None
 
 
-def parse_dataset_example(example, hf_dataset_name, local_args):
+def resolve_image_resize_size(
+    backend: str,
+    image_resize: int,
+    image_size_for_vit: int | Sequence[int] | None,
+) -> tuple[int, int] | None:
+  """Returns the PIL (width, height) size that this script resizes images to, or None to leave them unchanged.
+
+  A positive image_resize gives that square size on both backends; on JetStream, the Qwen3-VL processor then resizes
+  the images again, to config.image_size_for_vit when it is set. 0 turns off this script's resize on both backends, so
+  the vLLM backend runs at the native resolution; the JetStream Qwen3-VL processor still resizes images to
+  config.image_size_for_vit. With -1, the vLLM backend resizes to image_size_for_vit (when set) and the JetStream
+  backend leaves resizing to its processor.
+  """
+  if image_resize > 0:
+    return (image_resize, image_resize)
+  if image_resize < -1:
+    raise ValueError(f"image_resize must be -1, 0 or a positive integer, got {image_resize}.")
+  if image_resize == 0 or backend == "jetstream" or image_size_for_vit is None:
+    return None
+  if isinstance(image_size_for_vit, int):
+    return (image_size_for_vit, image_size_for_vit)
+  # config.image_size_for_vit is [height, width], while PIL.Image.resize expects (width, height).
+  height, width = image_size_for_vit
+  return (width, height)
+
+
+def parse_dataset_example(
+    example,
+    hf_dataset_name: str,
+    image_resize_size: tuple[int, int] | None = None,
+) -> ParsedDatasetExample:
   """Parse a single example from the HuggingFace dataset."""
   parsed_example = ParsedDatasetExample()
   if hf_dataset_name == "HuggingFaceM4/ChartQA":
@@ -158,10 +197,10 @@ def parse_dataset_example(example, hf_dataset_name, local_args):
   else:
     raise ValueError(f"Unsupported dataset: {hf_dataset_name}")
 
-  # Resize the image if specified. This helps simplify the llama4's tiling, so we have a fixed input size
-  if local_args.image_resize != -1:
+  # Resize the image if requested. PIL expects (width, height).
+  if image_resize_size is not None:
     pil_img = Image.fromarray(parsed_example.image_np)
-    pil_img = pil_img.resize((local_args.image_resize, local_args.image_resize))
+    pil_img = pil_img.resize(image_resize_size)
     parsed_example.image_np = np.asarray(pil_img.convert("RGB"))
 
   return parsed_example
@@ -482,8 +521,13 @@ def evaluate(
     generator: AnswerGenerator,
     dataset: Sequence[dict],
     tmvp_config: TmvpConfig,
+    *,
+    image_resize_size: tuple[int, int] | None,
 ) -> list[dict]:
-  """Scores the generator on the dataset and returns one result row per example."""
+  """Scores the generator on the dataset and returns one result row per example.
+
+  image_resize_size is the PIL (width, height) size from resolve_image_resize_size, or None to leave images unchanged.
+  """
   hf_path = config.hf_path
 
   # Config for saving csv results
@@ -502,7 +546,9 @@ def evaluate(
   with tqdm(total=num_examples, desc=f"Evaluating {hf_path} dataset") as progress:
     for chunk_start in range(0, num_examples, _EXAMPLES_PER_CHUNK):
       chunk_end = min(chunk_start + _EXAMPLES_PER_CHUNK, num_examples)
-      examples = [parse_dataset_example(dataset[idx], hf_path, local_args) for idx in range(chunk_start, chunk_end)]
+      examples = [
+          parse_dataset_example(dataset[idx], hf_path, image_resize_size) for idx in range(chunk_start, chunk_end)
+      ]
       prompts = [construct_prompt(example, config, local_args) for example in examples]
       outputs = generator.generate(prompts, [example.image_np for example in examples])
 
@@ -549,10 +595,12 @@ def evaluate(
 
 
 def main(config, local_args):
+  # Resolve the resize once, before the model and the dataset load, so that an invalid value fails fast.
+  image_resize_size = resolve_image_resize_size(local_args.backend, local_args.image_resize, config.image_size_for_vit)
   tmvp_config = TmvpConfig()
   generator = create_generator(local_args.backend, config, tmvp_config)
   test_ds = datasets.load_dataset(config.hf_path, "default", split=config.hf_eval_split)
-  evaluate(config, local_args, generator, test_ds, tmvp_config)
+  evaluate(config, local_args, generator, test_ds, tmvp_config, image_resize_size=image_resize_size)
 
 
 def validate_config(config):
@@ -621,7 +669,14 @@ if __name__ == "__main__":
       type=int,
       required=False,
       default=-1,
-      help="Resize images to this square size before processing. -1 disables resizing.",
+      help=(
+          "Resize images to this square size before processing; on --backend=jetstream, the Qwen3-VL processor then"
+          " resizes them again, to config.image_size_for_vit when it is set. 0 turns off this script's resize on both"
+          " backends, so the vLLM backend runs at the native resolution, where large images can push prompts past"
+          " max_target_length, which vLLM rejects; the JetStream Qwen3-VL processor still resizes images to"
+          " config.image_size_for_vit. With -1 (default), --backend=vllm resizes to config.image_size_for_vit (when"
+          " set) to match the JetStream processor, and --backend=jetstream leaves resizing to the JetStream processor."
+      ),
   )
 
   _local_args, remaining_args = parser.parse_known_args()
