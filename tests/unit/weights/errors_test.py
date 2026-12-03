@@ -14,6 +14,7 @@
 
 """Tests for structured weight conversion PlanError formatting and attributes."""
 
+import typing
 import unittest
 
 from maxtext.weights import errors
@@ -65,6 +66,21 @@ class PlanErrorTest(unittest.TestCase):
     self.assertIn("weight_39: dtype mismatch", rendered)
     self.assertNotIn("weight_40: dtype mismatch", rendered)
     self.assertIn("... and 10 more (50 total)", rendered)
+
+  def test_m2_error_kinds_declared_and_constructible(self):
+    expected_kinds: tuple[errors.PlanErrorKind, ...] = (
+        "invalid_rule",
+        "sharding_indivisible",
+        "quant_block_indivisible",
+        "dtype_mismatch",
+        "weight_spec_mismatch",
+    )
+    self.assertEqual(set(typing.get_args(errors.PlanErrorKind)), set(expected_kinds))
+    for kind in expected_kinds:
+      err = errors.PlanError(kind, [f"detail for {kind}"])
+      self.assertEqual(err.kind, kind)
+      self.assertIn(kind, str(err))
+      self.assertIn(f"detail for {kind}", str(err))
 
 
 if __name__ == "__main__":
