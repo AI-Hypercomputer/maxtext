@@ -364,6 +364,104 @@ class Qwen3_8GDNTest(absltest.TestCase):
     np.testing.assert_allclose(np.array(decode_out), np.array(full_out[:, s : s + 1, :]), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.array(decode_state), np.array(full_state), rtol=1e-5, atol=1e-5)
 
+  def test_gdn_call_gqa_chunk_and_recurrent_paths(self):
+    """Verifies Qwen3_8GatedDeltaNet.__call__ with H_k < H_v across multi-chunk, s=1 chunk, and s=1 recurrent paths."""
+    b, s_prefix, emb_dim = 2, 12, 32
+    mod = modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet(
+        emb_dim=emb_dim,
+        num_k_heads=2,
+        num_v_heads=6,
+        head_k_dim=8,
+        head_v_dim=8,
+        conv_kernel_size=1,
+        chunk_size=8,
+        output_gate_activation="sigmoid",
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(0),
+    )
+    rng = np.random.default_rng(17)
+    x = jnp.array(rng.standard_normal((b, s_prefix + 1, emb_dim), dtype=np.float32))
+    w_out = jnp.array(rng.standard_normal((b, s_prefix + 1, emb_dim), dtype=np.float32))
+    w_state = jnp.array(rng.standard_normal((b, 6, 8, 8), dtype=np.float32))
+
+    prefix_out, prefix_state = mod(x[:, :s_prefix, :], output_final_state=True)
+    decode_out, decode_state = mod(x[:, s_prefix:, :], initial_state=prefix_state, output_final_state=True)
+    split_out = jnp.concatenate([prefix_out, decode_out], axis=1)
+    full_out, full_state = mod(x, output_final_state=True)
+    self.assertIsNotNone(decode_state)
+    self.assertIsNotNone(full_state)
+    np.testing.assert_allclose(np.array(split_out), np.array(full_out), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(decode_state), np.array(full_state), rtol=1e-5, atol=1e-5)
+
+    def split_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      p_out, p_state = m(inp[:, :s_prefix, :], output_final_state=True)
+      d_out, d_state = m(inp[:, s_prefix:, :], initial_state=p_state, output_final_state=True)
+      assert d_state is not None
+      return jnp.sum(jnp.concatenate([p_out, d_out], axis=1) * w_out) + jnp.sum(d_state * w_state)
+
+    def full_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      f_out, f_state = m(inp, output_final_state=True)
+      assert f_state is not None
+      return jnp.sum(f_out * w_out) + jnp.sum(f_state * w_state)
+
+    def assert_grads_close(actual: Any, desired: Any) -> None:
+      desired_arr = np.asarray(desired)
+      np.testing.assert_allclose(
+          np.asarray(actual),
+          desired_arr,
+          rtol=1e-4,
+          atol=max(1e-5, 1e-5 * float(np.abs(desired_arr).max())),
+      )
+
+    _, (grads_split, dx_split) = nnx.jit(nnx.value_and_grad(split_loss, argnums=(0, 1)))(mod, x)
+    _, (grads_full, dx_full) = nnx.jit(nnx.value_and_grad(full_loss, argnums=(0, 1)))(mod, x)
+    assert_grads_close(dx_split, dx_full)
+    for g_split, g_full in zip(jax.tree.leaves(grads_split), jax.tree.leaves(grads_full), strict=True):
+      assert_grads_close(g_split, g_full)
+
+    # s=1 with initial_state=None (chunk path) vs explicit zero initial_state (recurrent path).
+    x1 = x[:, :1, :]
+    w_out1 = w_out[:, :1, :]
+    zero_state = jnp.zeros((b, 6, 8, 8), dtype=jnp.float32)
+    out_s1_chunk, state_s1_chunk = mod(x1, initial_state=None, output_final_state=True)
+    out_s1_rec, state_s1_rec = mod(x1, initial_state=zero_state, output_final_state=True)
+    np.testing.assert_allclose(np.array(out_s1_chunk), np.array(out_s1_rec), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(state_s1_chunk), np.array(state_s1_rec), rtol=1e-5, atol=1e-5)
+
+    def s1_chunk_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      out, st = m(inp, initial_state=None, output_final_state=True)
+      assert st is not None
+      return jnp.sum(out * w_out1) + jnp.sum(st * w_state)
+
+    def s1_rec_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      out, st = m(inp, initial_state=zero_state, output_final_state=True)
+      assert st is not None
+      return jnp.sum(out * w_out1) + jnp.sum(st * w_state)
+
+    _, (grads_c1, dx_c1) = nnx.jit(nnx.value_and_grad(s1_chunk_loss, argnums=(0, 1)))(mod, x1)
+    _, (grads_r1, dx_r1) = nnx.jit(nnx.value_and_grad(s1_rec_loss, argnums=(0, 1)))(mod, x1)
+    assert_grads_close(dx_c1, dx_r1)
+    for g_c1, g_r1 in zip(jax.tree.leaves(grads_c1), jax.tree.leaves(grads_r1), strict=True):
+      assert_grads_close(g_c1, g_r1)
+
+    with self.assertRaisesRegex(ValueError, r"Expected query heads \(3\) to match key heads \(2\)"):
+      modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          jnp.zeros((1, 4, 3, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 2, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 6, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 6), dtype=jnp.float32),
+          jnp.zeros((1, 4, 6), dtype=jnp.float32),
+      )
+    with self.assertRaisesRegex(ValueError, r"Expected value heads \(5\) divisible by key heads \(2\)"):
+      modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          jnp.zeros((1, 4, 2, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 2, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 5, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 5), dtype=jnp.float32),
+          jnp.zeros((1, 4, 5), dtype=jnp.float32),
+      )
+
   @unittest.skipUnless(_HAS_QWEN4_EXP, "requires internal transformers qwen4_exp")
   def test_chunk_gated_delta_rule_pytorch_parity(self):
     """Verifies JAX chunked gated delta rule matches PyTorch reference kernel."""
@@ -621,6 +719,90 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
     for g_solve, g_block_doubling in zip(grads_solve, grads_block_doubling):
       self.assertTrue(np.all(np.isfinite(np.array(g_block_doubling))))
       np.testing.assert_allclose(np.array(g_block_doubling), np.array(g_solve), rtol=1e-5, atol=1e-5)
+
+  def test_block_doubling_inverse_analytical_vjp_matches_solve_triangular(self):
+    """Checks the 2-matmul VJP of the block-doubling inverse against solve_triangular, and its bfloat16 cotangent."""
+    rng = np.random.default_rng(2028)
+    for c_size in (1, 12, 64):
+      keys = rng.standard_normal((2, 3, c_size, 16)).astype(np.float32)
+      keys = 0.7 * rng.standard_normal((2, 3, 1, 16)).astype(np.float32) + 0.3 * keys
+      keys = jnp.array(keys / np.linalg.norm(keys, axis=-1, keepdims=True))
+      s_mat = jnp.tril(jnp.matmul(0.5 * keys, jnp.swapaxes(keys, -1, -2), precision=jax.lax.Precision.HIGHEST), k=-1)
+      cotangent = jnp.array(rng.standard_normal(s_mat.shape).astype(np.float32))
+      eye = jnp.broadcast_to(jnp.eye(c_size, dtype=jnp.float32), s_mat.shape)
+
+      def solve(s: jax.Array, eye: jax.Array = eye) -> jax.Array:
+        return jax.scipy.linalg.solve_triangular(eye + s.astype(jnp.float32), eye, lower=True, unit_diagonal=True)
+
+      def block_doubling(s: jax.Array, c_size: int = c_size) -> jax.Array:
+        return modeling_qwen3_8_flash_next._block_doubling_unit_lower_inverse(s, c_size)  # pylint: disable=protected-access
+
+      def value_and_grad(fn: Any, s: jax.Array, cotangent: jax.Array = cotangent) -> tuple[jax.Array, jax.Array]:
+        return jax.jit(jax.value_and_grad(lambda x: jnp.sum(fn(x) * cotangent)))(s)
+
+      val, grad = value_and_grad(block_doubling, s_mat)
+      ref_val, ref_grad = value_and_grad(solve, s_mat)
+      np.testing.assert_allclose(np.array(val), np.array(ref_val), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(grad), np.array(ref_grad), rtol=1e-5, atol=1e-5)
+
+      s_bf16 = s_mat.astype(jnp.bfloat16)
+      _, grad_bf16 = value_and_grad(block_doubling, s_bf16)
+      _, ref_grad_bf16 = value_and_grad(solve, s_bf16)
+      self.assertEqual(grad_bf16.dtype, jnp.bfloat16)
+      np.testing.assert_allclose(
+          np.array(grad_bf16, np.float32), np.array(ref_grad_bf16, np.float32), rtol=2e-2, atol=2e-2
+      )
+
+  def test_chunk_gated_delta_rule_gqa_matches_repeated_key_heads(self):
+    """Checks H_k < H_v query/key heads match explicitly repeated heads in the chunk rule and its gradients."""
+    rng = np.random.default_rng(2029)
+    b, s, h_k, rep, d_k, d_v, chunk = 2, 40, 2, 2, 16, 16, 16
+    h_v = h_k * rep
+    q, k = (jnp.array(rng.standard_normal((b, s, h_k, d_k), dtype=np.float32) * 0.1) for _ in range(2))
+    v = jnp.array(rng.standard_normal((b, s, h_v, d_v), dtype=np.float32) * 0.1)
+    beta = jnp.array(rng.uniform(0.1, 0.9, size=(b, s, h_v)).astype(np.float32))
+    g = jnp.array(-rng.uniform(0.01, 0.2, size=(b, s, h_v)).astype(np.float32))
+    state = jnp.array(rng.standard_normal((b, h_v, d_k, d_v), dtype=np.float32) * 0.1)
+    cotangent = jnp.array(rng.standard_normal((b, s, h_v, d_v), dtype=np.float32))
+
+    for chunk_inverse in ("block_doubling", "solve"):
+      with self.subTest(chunk_inverse=chunk_inverse):
+
+        def loss_fn(
+            q_in: jax.Array,
+            k_in: jax.Array,
+            v_in: jax.Array,
+            g_in: jax.Array,
+            b_in: jax.Array,
+            chunk_inverse: str = chunk_inverse,
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None]]:
+          out, final_state = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+              q_in,
+              k_in,
+              v_in,
+              g_in,
+              b_in,
+              chunk_size=chunk,
+              initial_state=state,
+              output_final_state=True,
+              chunk_inverse=chunk_inverse,
+          )
+          assert final_state is not None
+          return jnp.sum(out * cotangent) + jnp.sum(final_state), (out, final_state)
+
+        def repeated_loss_fn(
+            q_in: jax.Array, k_in: jax.Array, v_in: jax.Array, g_in: jax.Array, b_in: jax.Array, loss_fn: Any = loss_fn
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None]]:
+          return loss_fn(jnp.repeat(q_in, rep, axis=2), jnp.repeat(k_in, rep, axis=2), v_in, g_in, b_in)
+
+        grad_fn = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True))
+        ref_grad_fn = jax.jit(jax.value_and_grad(repeated_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True))
+        (_, (out, final_state)), grads = grad_fn(q, k, v, g, beta)
+        (_, (ref_out, ref_final_state)), ref_grads = ref_grad_fn(q, k, v, g, beta)
+        np.testing.assert_allclose(np.array(out), np.array(ref_out), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.array(final_state), np.array(ref_final_state), rtol=1e-5, atol=1e-5)
+        for grad, ref_grad in zip(grads, ref_grads):
+          np.testing.assert_allclose(np.array(grad), np.array(ref_grad), rtol=1e-5, atol=1e-5)
 
   def test_block_doubling_chunk_inverse_correlated_keys_weak_decay(self):
     """Checks the MXU chunk inverse matches solve_triangular for correlated keys with weak decay.

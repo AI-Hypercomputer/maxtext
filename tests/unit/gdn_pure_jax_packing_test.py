@@ -13,7 +13,9 @@
 # limitations under the License.
 """Unit tests for Pure-JAX GatedDeltaNet sequence packing and block-doubling inverse."""
 
+import contextlib
 import functools
+import io
 import os
 import unittest
 
@@ -72,6 +74,97 @@ class GdnPureJaxPackingTest(unittest.TestCase):
 
       prod = jnp.matmul(eye + s_mat, got, precision=jax.lax.Precision.HIGHEST)
       np.testing.assert_allclose(prod, eye, rtol=1e-5, atol=1e-5)
+
+  def test_block_doubling_unit_lower_inverse_vjp_matches_solve_triangular_and_autodiff(self):
+    """The analytical 2-matmul VJP matches the VJP of solve_triangular and of the block-doubling stages."""
+    for chunk_size in (1, 12, 64):
+      # Correlated keys, as within a GDN chunk: the regime where the inverse is far from the identity.
+      keys = jax.random.normal(jax.random.PRNGKey(0), (2, 3, 4, chunk_size, 16), dtype=jnp.float32)
+      shared = jax.random.normal(jax.random.PRNGKey(1), (2, 3, 4, 1, 16), dtype=jnp.float32)
+      keys = 0.7 * shared / jnp.linalg.norm(shared, axis=-1, keepdims=True) + 0.3 * keys / jnp.linalg.norm(
+          keys, axis=-1, keepdims=True
+      )
+      keys = keys / jnp.linalg.norm(keys, axis=-1, keepdims=True)
+      s_mat = jnp.tril(jnp.matmul(0.5 * keys, keys.swapaxes(-1, -2), precision=jax.lax.Precision.HIGHEST), k=-1)
+      cotangent = jax.random.normal(jax.random.PRNGKey(2), s_mat.shape, dtype=jnp.float32)
+      eye = jnp.broadcast_to(jnp.eye(chunk_size, dtype=jnp.float32), s_mat.shape)
+
+      def solve(s, eye=eye):
+        return jax.scipy.linalg.solve_triangular(eye + s.astype(jnp.float32), eye, lower=True, unit_diagonal=True)
+
+      def stages(s, chunk_size=chunk_size):
+        return gdn_packing._block_doubling_unit_lower_inverse_impl(s.astype(jnp.float32), chunk_size)  # pylint: disable=protected-access
+
+      def custom(s, chunk_size=chunk_size):
+        return gdn_packing.block_doubling_unit_lower_inverse(s, chunk_size)
+
+      def value_and_grad(fn, s, cotangent=cotangent):
+        return jax.jit(jax.value_and_grad(lambda x: jnp.sum(fn(x) * cotangent)))(s)
+
+      val, grad = value_and_grad(custom, s_mat)
+      for reference in (solve, stages):
+        ref_val, ref_grad = value_and_grad(reference, s_mat)
+        np.testing.assert_allclose(val, ref_val, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(grad, ref_grad, rtol=1e-5, atol=1e-5)
+      # Only the strictly lower triangle of s_mat is an input of the inverse.
+      np.testing.assert_array_equal(np.triu(np.asarray(grad)), 0.0)
+
+      # A bfloat16 input gets a bfloat16 cotangent (custom_vjp contract); the inverse itself stays float32.
+      s_bf16 = s_mat.astype(jnp.bfloat16)
+      self.assertEqual(jax.jit(custom)(s_bf16).dtype, jnp.float32)
+      _, grad_bf16 = value_and_grad(custom, s_bf16)
+      _, ref_grad_bf16 = value_and_grad(solve, s_bf16)
+      self.assertEqual(grad_bf16.dtype, jnp.bfloat16)
+      np.testing.assert_allclose(
+          np.asarray(grad_bf16, np.float32), np.asarray(ref_grad_bf16, np.float32), rtol=2e-2, atol=2e-2
+      )
+
+  def test_gdn_t_inv_is_saved_once_under_remat_for_both_chunk_inverses(self):
+    """`gdn_t_inv` names the chunk inverse once, on its output, so save/offload policies see both inverse paths."""
+    keys = jax.random.split(jax.random.PRNGKey(3), 5)
+    b, s, h, d, chunk_size = 2, 48, 4, 16, 16
+    q, k, v = (jax.random.normal(key, (b, s, h, d), dtype=jnp.float32) for key in keys[:3])
+    g = -jax.nn.softplus(jax.random.normal(keys[3], (b, s, h), dtype=jnp.float32))
+    beta = jax.nn.sigmoid(jax.random.normal(keys[4], (b, s, h), dtype=jnp.float32))
+    inverse_shape = f"[{b},{s // chunk_size},{h},{chunk_size},{chunk_size}]"
+
+    for chunk_inverse in ("block_doubling", "solve"):
+      with self.subTest(chunk_inverse=chunk_inverse):
+
+        def loss_fn(q_, k_, v_, g_, b_, chunk_inverse=chunk_inverse):
+          out, _ = qwen3.jax_chunk_gated_delta_rule(
+              q_,
+              k_,
+              v_,
+              g_,
+              b_,
+              chunk_size=chunk_size,
+              use_qk_norm_in_gdn=True,
+              compute_dtype=jnp.float32,
+              chunk_inverse=chunk_inverse,
+          )
+          return jnp.sum(out**2)
+
+        remat_loss_fn = jax.checkpoint(loss_fn, policy=jax.checkpoint_policies.save_only_these_names("gdn_t_inv"))
+        saved = io.StringIO()
+        with contextlib.redirect_stdout(saved):
+          jax.ad_checkpoint.print_saved_residuals(remat_loss_fn, q, k, v, g, beta)
+        named = [line for line in saved.getvalue().splitlines() if "gdn_t_inv" in line]
+        self.assertEqual(len(named), 1, saved.getvalue())
+        self.assertIn(inverse_shape, named[0])
+
+        # Without the name nothing of the inverse's shape is saved: the policy, not the custom VJP, keeps it.
+        unsaved = io.StringIO()
+        with contextlib.redirect_stdout(unsaved):
+          jax.ad_checkpoint.print_saved_residuals(
+              jax.checkpoint(loss_fn, policy=jax.checkpoint_policies.nothing_saveable), q, k, v, g, beta
+          )
+        self.assertNotIn(inverse_shape, unsaved.getvalue())
+
+        grads = jax.jit(jax.grad(remat_loss_fn, argnums=(0, 1, 2, 3, 4)))(q, k, v, g, beta)
+        ref_grads = jax.jit(jax.grad(loss_fn, argnums=(0, 1, 2, 3, 4)))(q, k, v, g, beta)
+        for grad, ref_grad in zip(grads, ref_grads):
+          np.testing.assert_allclose(grad, ref_grad, rtol=1e-5, atol=1e-5)
 
   def test_chunk_inverse_block_doubling_matches_solve_fwd_and_bwd(self):
     keys = jax.random.split(jax.random.PRNGKey(1), 5)
