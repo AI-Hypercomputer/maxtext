@@ -100,9 +100,9 @@ from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 
 
-def make_optimizer(config) -> optax.GradientTransformation:
+def make_optimizer(config, model=None) -> optax.GradientTransformation:
   """`optimizers.get_optimizer` plus global-norm clipping, which it leaves to the caller."""
-  tx = optimizers.get_optimizer(config, config.learning_rate)
+  tx = optimizers.get_optimizer(config, config.learning_rate, model)
   if config.gradient_clipping_threshold > 0:
     return optax.chain(optax.clip_by_global_norm(config.gradient_clipping_threshold), tx)
   return tx
@@ -129,7 +129,7 @@ def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[n
     )
   model = quantization.maybe_quantize(model, config, *quantization.example_inputs(config))
   model = add_named_scopes(model)
-  optimizer = nnx.Optimizer(model, make_optimizer(config), wrt=nnx.Param)
+  optimizer = nnx.Optimizer(model, make_optimizer(config, model), wrt=nnx.Param)
   return model, optimizer
 
 
