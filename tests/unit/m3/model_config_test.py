@@ -27,6 +27,7 @@ from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, 
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
+from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
@@ -178,6 +179,10 @@ class ModelConfigTest(absltest.TestCase):
         "qwen3-0.6b": Qwen3Config,
         "qwen3-vl-2b": Qwen3VLConfig,
         "qwen3.8-flash-next": Qwen3_8FlashNextConfig,
+        "llama3.1-8b": Llama3Config,
+        "llama3.1-70b": Llama3Config,
+        "llama3.1-405b": Llama3Config,
+        "llama3.3-70b": Llama3Config,
     }
     for name, expected_cls in expected_types.items():
       self.assertIs(type(ModelConfig.from_model_name(name)), expected_cls)
@@ -200,6 +205,10 @@ class ModelConfigTest(absltest.TestCase):
         ("granite-3.0-1b-a400m", "granite-3.0-1b-a400m.yml"),
         ("granitemoe", "granite-3.0-1b-a400m.yml"),
         ("qwen3.8-flash-next", "qwen3.8-flash-next.yml"),
+        ("llama3.1-8b", "llama3.1-8b.yml"),
+        ("llama3.1-70b", "llama3.1-70b.yml"),
+        ("llama3.1-405b", "llama3.1-405b.yml"),
+        ("llama3.3-70b", "llama3.3-70b.yml"),
     ]
     with open(_MODEL_YAML_DIR.parent / "base.yml", encoding="utf-8") as f:
       base_yml = yaml.safe_load(f)
@@ -298,6 +307,12 @@ class ModelConfigTest(absltest.TestCase):
       _with(Qwen3VLConfig.qwen3_vl_2b(), deepstack_visual_indexes=(0, 24))
     with self.assertRaisesRegex(ValidationError, "vision_out_hidden_size"):
       _with(Qwen3VLConfig.qwen3_vl_2b(), vision_out_hidden_size=32)
+
+  def test_llama3_validators(self):
+    with self.assertRaisesRegex(ValidationError, "divisible"):
+      _with(Llama3Config.llama3_1_8b(), num_attention_heads=30, num_key_value_heads=8)
+    with self.assertRaisesRegex(ValidationError, "even for RoPE"):
+      _with(Llama3Config.llama3_1_8b(), head_dim=127)
 
   def test_glm5_granitemoe_and_qwen3_8_validators(self):
     with self.assertRaisesRegex(ValidationError, "layer_types"):
