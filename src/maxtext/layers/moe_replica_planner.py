@@ -105,9 +105,19 @@ def _pallas_vmem_lut(row, flat_logical, num_experts):
       acc = vals if k == 0 else jnp.where(chunk == k, vals, acc)
     out_ref[...] = acc
 
+  fl_mat = getattr(jax.typeof(fl_2d), "manual_axis_type", None)
+  tbl_mat = getattr(jax.typeof(tbl_tiled), "manual_axis_type", None)
+  if fl_mat is not None or tbl_mat is not None:
+    varying = (fl_mat.varying if fl_mat is not None else frozenset()) | (
+        tbl_mat.varying if tbl_mat is not None else frozenset()
+    )
+    out_mat = jax.sharding.ManualAxisType(varying=varying)
+  else:
+    out_mat = None
+
   out_2d = pl.pallas_call(
       kernel,
-      out_shape=jax.ShapeDtypeStruct(fl_2d.shape, jnp.int32),
+      out_shape=jax.ShapeDtypeStruct(fl_2d.shape, jnp.int32, manual_axis_type=out_mat),
       grid=(n_blocks,),
       in_specs=[
           pl.BlockSpec((k_chunks * 8, 128), lambda _: (0, 0)),
@@ -130,10 +140,12 @@ def map_logical_to_physical(plan, expert_shard_id, flat_logical, num_experts, va
   safe_logical = jnp.clip(flat_logical, 0, num_experts - 1).astype(jnp.int32)
   if valid_mask is not None:
     safe_logical = jnp.where(valid_mask, safe_logical, 0)
-  if jax.default_backend() == "tpu":
-    phys = _pallas_vmem_lut(row, safe_logical, num_experts)
-  else:
-    phys = row[safe_logical]
+  phys = jax.lax.platform_dependent(
+      row,
+      safe_logical,
+      tpu=lambda r, idx: _pallas_vmem_lut(r, idx, num_experts),
+      default=lambda r, idx: r[idx],
+  )
   if valid_mask is not None:
     home_phys = ((flat_logical // local) * plan.num_slots + (flat_logical % local)).astype(jnp.int32)
     phys = jnp.where(valid_mask, phys, home_phys)

@@ -634,7 +634,7 @@ class PlannerDrivenReplicaWeightsTpuTest(parameterized.TestCase):
       ("e256_tk32768", 16, 256, 2, 4, 32768, False),
       ("e512_tk32768", 32, 512, 4, 4, 32768, False),
   )
-  def test_physical_route_fn_compiles_without_token_gather_tpu(
+  def test_map_logical_to_physical_compiles_without_token_gather_tpu(
       self, num_ep, num_experts, num_replicas, max_send, tk, use_mask
   ):
     """Verifies Pallas VMEM LUT matches `[EP, E]` LUT bitwise and eliminates HBM `gather_fusion` on TPU."""
@@ -679,6 +679,37 @@ class PlannerDrivenReplicaWeightsTpuTest(parameterized.TestCase):
         ref = np.where(np.asarray(valid_mask), ref, home)
       np.testing.assert_array_equal(got, ref)
 
+
+  def test_map_logical_to_physical_shard_map_check_vma(self):
+    """Verifies `map_logical_to_physical` traces and matches reference inside `shard_map(check_vma=True)`."""
+    devs = jax.devices()
+    if len(devs) < 4:
+      self.skipTest(f"Requires 4 devices, got {len(devs)}.")
+    num_ep, num_experts, num_replicas, max_send, tk = 4, 32, 1, 1, 64
+    rng = np.random.default_rng(42)
+    counts = rng.integers(0, 10, size=(num_ep, num_experts), dtype=np.int32)
+    counts[:, : num_experts // num_ep] += 200
+    plan = mrp.compute_plan_iter(jnp.asarray(counts), num_ep, num_replicas, max_send)
+    flat_logical = jnp.asarray(rng.integers(0, num_experts, size=(num_ep, tk), dtype=np.int32))
+    mesh = jax.sharding.Mesh(np.array(devs[:num_ep]), ("ep",))
+
+    @jax.jit
+    def run(fl):
+      def _body(fl_local):
+        ep_id = jax.lax.axis_index("ep")
+        return mrp.map_logical_to_physical(plan, ep_id, fl_local[0], num_experts)[None, :]
+
+      return jax.shard_map(
+          _body,
+          mesh=mesh,
+          in_specs=jax.sharding.PartitionSpec("ep", None),
+          out_specs=jax.sharding.PartitionSpec("ep", None),
+          check_vma=True,
+      )(fl)
+
+    got = np.asarray(run(flat_logical))
+    expected = np.stack([np.asarray(plan.route_table[e])[np.asarray(flat_logical[e])] for e in range(num_ep)])
+    np.testing.assert_array_equal(got, expected)
 
 if __name__ == "__main__":
   absltest.main()

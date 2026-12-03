@@ -19,6 +19,7 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from maxtext.layers import moe_replica_planner as mrp
 
@@ -316,6 +317,7 @@ class ReplicaPlannerTest(parameterized.TestCase):
     loads_big_after = _device_loads(counts_big, plan_big.route_table, plan_big.num_slots)
     self.assertLess(loads_big_after[0], 1390.0 - 200.0)
 
+  @pytest.mark.tpu_only
   @parameterized.named_parameters(
       ("ep4_e32_r1_tk17_masked", 4, 32, 1, 1, 17, True),
       ("ep8_e64_r2_tk1000_masked", 8, 64, 2, 2, 1000, True),
