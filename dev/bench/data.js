@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796319709363,
+  "lastUpdate": 1796330007968,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -82706,6 +82706,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1875.6510000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 364,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "aireenmei",
+            "username": "aireenmei",
+            "email": "aireenmei@gmail.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "589333e2a58ac0bfbc1a004776e6d402ad8b1d20",
+          "message": "PR #6680: Fix unbatched eval pipeline when grain_use_elastic_iterator=True\n\nImported from GitHub PR https://github.com/AI-Hypercomputer/maxtext/pull/6680\n\n# Description\n\nFixes a bug where enabling `grain_use_elastic_iterator=True` caused the Grain eval iterator to yield unbatched single examples instead of batches.\n\n- **Problem:** Previously, `format_and_batch`, `apply_multiprocessing_and_prefetch`, `dpo_preprocessing_pipeline`, and `vision_sft_preprocessing_pipeline` checked `config.grain_use_elastic_iterator` directly and skipped batching and multiprocessing because Grain's `ElasticIterator` handles both for the training iterator. However, `config.grain_use_elastic_iterator` is intended for training only, and eval does not use `ElasticIterator` even when `config.grain_use_elastic_iterator` set to true. This results in unbatched eval examples with shape `(max_target_length,)` instead of `(batch, max_target_length)`.\n- **Changes:**\n  - Add an explicit `elastic: bool = False` parameter (matching `get_datasets`) to `format_and_batch`, `apply_multiprocessing_and_prefetch`, and the four Grain preprocessing pipelines in `src/maxtext/input_pipeline/data_processing_utils.py` and `src/maxtext/input_pipeline/grain_data_processing.py`.\n  - Pass `\"elastic\": config.grain_use_elastic_iterator` from `make_grain_train_iterator` and `\"elastic\": False` from `make_grain_eval_iterator`. Training behavior is unchanged.\n  - Clarify in `src/maxtext/configs/types.py` that `grain_use_elastic_iterator` applies to training only and eval always uses a standard (non-elastic) iterator.\n  - Fix pre-existing eval local batch sizing exposed on post-resize eval in constant-batch modes (`constant_grad_accum`, `constant_padded`): `elastic_utils.get_local_batch_size(config, *, is_eval=False)` now casts to `int` (matching its return annotation after constant-batch resize sets `per_device_batch_size` to `float`) and uses `eval_per_device_batch_size` when `is_eval=True`; `data_processing_utils.get_local_batch_size` forwards `is_eval` (and uses `global_batch_size_to_load_eval` when non-elastic), and `make_grain_eval_iterator` passes `\"is_eval\": True`.\n  - Pass `elastic=True` in `tests/unit/grain_sft_test.py` for the vision SFT elastic rejection test, and add unit tests in `tests/unit/grain_data_processing_test.py` and `tests/unit/elastic_utils_test.py` covering batched eval with `grain_use_elastic_iterator=True` and post-resize `float` / `eval_per_device_batch_size` batching.\n\n# Tests\n\n- **Unit tests:**\n  ```bash\n  DECOUPLE_GCLOUD=TRUE JAX_PLATFORMS=cpu pytest -q \\\n    tests/unit/elastic_utils_test.py \\\n    tests/unit/grain_data_processing_test.py \\\n    tests/unit/grain_sft_test.py \\\n    tests/unit/deepseek_v4_sft_masking_test.py \\\n    tests/unit/mmap_data_processing_test.py \\\n    tests/unit/configs_value_test.py\n  ```\n  (all passed)\n- **Multislice TPU v5e E2E elasticity tests** (2 × v5e-32 `4x8` = 64 chips on Pathways, JAX `0.12.0.1`, Grain `0.2.19`, single-source unpacked C4 ArrayRecord, 4-layer model, `max_target_length=256`, `per_device_batch_size=1`, `eval_steps=2`, pod-delete fault injection):\n\n  | Case | Mode / Config | Pre-Event (2 slices) | Fault Recovery & Post-Event | Result |\n  | :--- | :--- | :--- | :--- | :--- |\n  | Pause-resume | `min=-1`, `checkpoint`, `colocated=False`, `eval_interval=5` | Train `10.90 -> 10.80`; eval `10.91 -> 10.83` (`eval_tw=25481`) | 46s recovery (`RESTARTS=0`); post eval s15/s20/s25 `10.68 -> 10.62` (`eval_tw=25481`) | **PASS** |\n  | Colocated train (no eval) | `min=-1`, `checkpoint`, `colocated=True`, `eval_interval=-1` | 40 steps clean (`loss 10.90 -> 10.48`) | Zero regression on colocated Python train | **PASS** |\n  | Resize `scaled` + `checkpoint` | `min=1`, `scaled`, `checkpoint`, `colocated=False`, `eval_interval=5` | 2s train & eval (`eval_tw=25481`) | Full **2 -> 1 -> 2** in-process (`RESTARTS=0`; 30s down, 11s up); train `tw` halved on 1s and restored on 2s; post eval `10.49 -> 10.48` | **PASS** |\n  | Resize `scaled` + `snapshot` | `min=1`, `scaled`, `snapshot`, `colocated=False`, `eval_interval=2` | 2s train & eval (`eval_tw=25481`) | 2 -> 1 in 26s (**0.42s** snapshot restore); **1-slice batched eval verified** s82–s118 (`loss 9.75 -> 9.63`, `eval_tw=12945`) | **PASS** |\n  | Resize `constant_grad_accum` | `min=1`, `constant_grad_accum`, `checkpoint`, `colocated=False`, `eval_interval=2` | 30 steps + 15 evals (`eval_tw=25481`) | Full **2 -> 1 -> 2** (`RESTARTS=0`); `GA 1 -> 2`, constant train `tw=12928/12296`, **1-slice eval passed** (`loss=10.409`, `eval_tw=12945`), scaled back up (2.57s) to step 89 | **PASS** |\n  | Resize `constant_padded` | `min=1`, `constant_padded`, `max_pdbs=-1`, `snapshot`, `colocated=False`, `eval_interval=2` | 42 steps + 21 evals (`eval_tw=25481`) | Full **2 -> 1 -> 2** (`RESTARTS=0`); `pdbs 1 -> 2`, **0.43s** snapshot restore, constant train `tw`, **5 × 1-slice evals passed** (`loss 10.25 -> 10.12`, `eval_tw=12945` confirming `eval_per_device_batch_size=1` held), scaled back up (0.55s) to step 119 | **PASS** |\n  | Non-elastic control | `elastic_enabled=False`, `grain_use_elastic_iterator=False`, `eval_interval=5` | Train `10.85 -> 10.52`; eval `10.87 -> 10.54` (`eval_tw=25481`) | Clean baseline | **PASS** |\n\n  *(Note: `colocated_python_data_input=True` with `eval_interval > 0` hits the pre-existing `RemoteIteratorWrapper.reset()` limitation documented in `docs/run_maxtext/run_maxtext_snapshotting.md`.)*\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [X] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [X] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [X] I have run end-to-end tests and provided workload links above if applicable.\n- [X] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\nCopybara import of the project:\n\n--\n8d8d476f3828ccf254669d168043094d2e110076 by aireenmei <aireenmei@gmail.com>:\n\nBatch the grain eval pipeline when the elastic train iterator is on\n\nWith grain_use_elastic_iterator=True, the grain pipeline functions previously checked config.grain_use_elastic_iterator directly and skipped batching and multiprocessing, because grain's ElasticIterator does both for the train iterator. The eval iterator is never wrapped in an ElasticIterator, so it received single unbatched examples (shape (max_target_length,) instead of (batch, max_target_length)).\n\nThe pipeline functions, format_and_batch, and apply_multiprocessing_and_prefetch now take an explicit elastic: bool = False argument (matching get_datasets). make_grain_train_iterator passes elastic=config.grain_use_elastic_iterator and make_grain_eval_iterator passes elastic=False.\n\nAlso fixes eval local batch sizing when elastic_enabled=True (exposed on post-resize eval in constant_grad_accum and constant_padded modes): elastic_utils.get_local_batch_size now casts to int (matching its return type, since constant-batch resize sets per_device_batch_size to float) and accepts is_eval=True to use eval_per_device_batch_size (and global_batch_size_to_load_eval when non-elastic). make_grain_eval_iterator passes is_eval=True.\n\nMerging this change closes #6680\n\nCOPYBARA_INTEGRATE_REVIEW=https://github.com/AI-Hypercomputer/maxtext/pull/6680 from AI-Hypercomputer:aireenmei/grain-elastic-eval-batching 8d8d476f3828ccf254669d168043094d2e110076\nPiperOrigin-RevId: 1035610988",
+          "timestamp": "2026-12-03T19:54:44Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/589333e2a58ac0bfbc1a004776e6d402ad8b1d20"
+        },
+        "date": 1796330006820,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.4349999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 39.692,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1471.724,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 154.56499999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.301,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1837.8869999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 330,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1308.8269999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 318.962,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1866.7529999999997,
             "unit": "sec"
           },
           {
