@@ -1439,7 +1439,7 @@ gradient_clipping_threshold: 1.0
 # batch by accumulating the gradient over a set of steps.
 gradient_accumulation_steps: 1
 
-opt_type: "adamw"  # one of "adamw", "adam_pax", "sgd", or "muon"
+opt_type: "adamw"  # one of "adamw", "adam_pax", "adam_pax_low_memory", "sgd", or "muon"
 param_update_stochastic_rounding: false # Stochastically round optimizer updates into bf16 params (no fp32 master copy otherwise loses small updates).
 
 # If true, skip the training step when loss or gradient spike is detected
@@ -1466,6 +1466,18 @@ adamw_mask: [] # List of parameter names/patterns to exclude from weight decay i
 mu_dtype: "" # data type to store "mu" of AdamW tracking the first moment. Inherits from  weight_dtype if unset.
 # Setting nu_dtype is not yet supported by optax, instead nu_dtype is always inherited from weights.
 # See b/399961932 for more.
+
+# opt_type "adam_pax_low_memory" only: rounding of bf16 parameter updates.
+# "nearest": round to nearest (no extra state); "kahan": deterministic Kahan-compensated updates (a residual with the
+# bf16 params' shape and dtype in optimizer state); "stochastic": unbiased stochastic rounding seeded by
+# stochastic_rounding_seed. The rounding happens inside the optimizer, so it applies wherever optimizers.get_optimizer
+# builds the optimizer, independently of the training loop. Caveats: with scan_layers=True, get_optimizer needs the NNX
+# model to find each parameter's layer-scan axes, and the distillation trainer calls it without one, so distillation
+# needs scan_layers=False; the RL trainer builds its own AdamW optimizer, so in RL this option is only validated and
+# has no effect. param_update_stochastic_rounding instead rounds at apply time for any optimizer, on the pre-training
+# and training-engine paths only (seeded by init_weights_seed). The two cannot be combined.
+bf16_update_rounding: "nearest"
+stochastic_rounding_seed: 0
 
 # Muon optimizer parameters
 # https://github.com/google-deepmind/optax/blob/main/optax/contrib/_muon.py
