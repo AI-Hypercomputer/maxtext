@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796330007968,
+  "lastUpdate": 1796336549971,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -82733,6 +82733,118 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/AI-Hypercomputer/maxtext/commit/589333e2a58ac0bfbc1a004776e6d402ad8b1d20"
         },
         "date": 1796330006820,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.4349999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 39.692,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 36,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1471.724,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 154.56499999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.301,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1837.8869999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 330,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1308.8269999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 318.962,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1866.7529999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 364,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Doruk Arisoy",
+            "username": "darisoy",
+            "email": "darisoy@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "8a7c280898e7728da0653d5dc87b2ca2898d1653",
+          "message": "Fix packed sequence masking and pre-Hopper fallback in cuDNN JAX attention.\n\nExtract packed `decoder_segment_ids` bounds and `FULL`/`GLOBAL` masks (`NO_MASK`, `PADDING`, `CAUSAL`, `PADDING_CAUSAL`) for Hopper+ GPUs, fall back with a warning to dot-product attention for unsupported attention modes and pre-Hopper packed inputs before strict `max_segments_per_seq` validation, reject unsupported block-diffusion masks, lift the `AttentionType.FULL` config and runtime guard for `cudnn_flash_jax`, and add unit tests.\n\nFixes #4476\n\nPiperOrigin-RevId: 1035722805",
+          "timestamp": "2026-12-03T22:10:56Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/8a7c280898e7728da0653d5dc87b2ca2898d1653"
+        },
+        "date": 1796336549364,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
