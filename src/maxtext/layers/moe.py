@@ -55,7 +55,7 @@ from maxtext.layers import fsdp_prefetch
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers import moe_replica_planner
 from maxtext.layers import moe_replica_weights
-from maxtext.layers.initializers import NdInitializer, default_bias_init, nd_dense_init
+from maxtext.layers.initializers import BatchedNdInitializer, NdInitializer, default_bias_init, nd_dense_init
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
@@ -2488,7 +2488,7 @@ class RoutedMoE(nnx.Module):
       num_experts: Optional[int],
       num_experts_per_tok: Optional[int],
       mesh: jax.sharding.Mesh,
-      kernel_init: attentions.NdInitializer,
+      kernel_init: BatchedNdInitializer,
       kernel_axes: Tuple[Optional[str], ...],
       rngs: nnx.Rngs,
       intermediate_dim: int = 2048,
@@ -2786,8 +2786,11 @@ class RoutedMoE(nnx.Module):
           " (mlp_activations_limit > 0) expert activations, which ignore mlp_activations[1]."
       )
 
-    kernel_in_axis = np.arange(1)
-    kernel_out_axis = np.arange(1, 2)
+    # Kernels are `[experts, input, output]`. `experts` is marked as a batch
+    # axis to exclude it from initializer scale calculation.
+    kernel_batch_axis = 0
+    kernel_in_axis = 1
+    kernel_out_axis = 2
     # Pad the MoE input weight kernels for GMM_v2 execution when configured.
     moe_intermediate_dim = (
         self.config.padded_base_moe_mlp_dim if self.config.padded_base_moe_mlp_dim is not None else self.intermediate_dim
@@ -2806,6 +2809,7 @@ class RoutedMoE(nnx.Module):
               weight_dtype,
               kernel_in_axis,
               kernel_out_axis,
+              batch_axis=kernel_batch_axis,
           ),
           out_sharding=self.wi_kernel_axes,
       )
@@ -2820,6 +2824,7 @@ class RoutedMoE(nnx.Module):
               self.weight_dtype,
               kernel_in_axis,
               kernel_out_axis,
+              batch_axis=kernel_batch_axis,
           ),
           out_sharding=self.wo_kernel_axes,
       )
@@ -2828,7 +2833,9 @@ class RoutedMoE(nnx.Module):
       def _init_expert_kernel(shape, dtype):
         # Always init in 3D [E, rows, cols] so the fan-in/out (and RNG draw) match the 3D layout, then view it
         # as the flat [E * rows, cols] matrix under moe_flat_fsdp_weights (see wi_kernel_axes above).
-        kernel = self.kernel_init(self.rngs.params(), shape, dtype, kernel_in_axis, kernel_out_axis)
+        kernel = self.kernel_init(
+            self.rngs.params(), shape, dtype, kernel_in_axis, kernel_out_axis, batch_axis=kernel_batch_axis
+        )
         if self.config.moe_flat_fsdp_weights:
           kernel = kernel.reshape(shape[0] * shape[1], shape[2])
         return kernel
@@ -2839,8 +2846,12 @@ class RoutedMoE(nnx.Module):
         # the unfused wi_0 / wi_1 (same fan-in/out and RNG order), so a from-scratch init matches the unfused
         # model up to the concatenation. Checkpoints with wi_0 / wi_1 need a one-off concat to load.
         wi_shape = (num_experts, self.moe_expert_input_dim, moe_intermediate_dim)
-        wi_0 = self.kernel_init(self.rngs.params(), wi_shape, weight_dtype, kernel_in_axis, kernel_out_axis)
-        wi_1 = self.kernel_init(self.rngs.params(), wi_shape, weight_dtype, kernel_in_axis, kernel_out_axis)
+        wi_0 = self.kernel_init(
+            self.rngs.params(), wi_shape, weight_dtype, kernel_in_axis, kernel_out_axis, batch_axis=kernel_batch_axis
+        )
+        wi_1 = self.kernel_init(
+            self.rngs.params(), wi_shape, weight_dtype, kernel_in_axis, kernel_out_axis, batch_axis=kernel_batch_axis
+        )
         wi_fused = jnp.concatenate([wi_0, wi_1], axis=-1).reshape(
             num_experts * self.moe_expert_input_dim, 2 * moe_intermediate_dim
         )
@@ -10632,7 +10643,7 @@ class RoutedAndSharedMoE(nnx.Module):
       self,
       config: ctypes.Config,
       mesh: jax.sharding.Mesh,
-      kernel_init: NdInitializer,
+      kernel_init: BatchedNdInitializer,
       kernel_axes: Tuple[Optional[str], ...],
       rngs: nnx.Rngs,
       weight_dtype: ctypes.DType = jnp.float32,

@@ -23,7 +23,7 @@ from jax.sharding import Mesh, NamedSharding
 
 from maxtext.common.common_types import Array, Config, DType, ShardMode
 from maxtext.layers import moe
-from maxtext.layers.initializers import NdInitializer, nd_dense_init
+from maxtext.layers.initializers import BatchedNdInitializer, NdInitializer, nd_dense_init
 from maxtext.layers.linears import DenseGeneral, situ_and_mul
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.quantizations import AqtQuantization as Quant
@@ -145,7 +145,7 @@ class KimiLatentMoEBlock(nnx.Module):
       rms_norm_eps: float = 1e-5,
       dtype: DType = jnp.float32,
       weight_dtype: DType = jnp.float32,
-      kernel_init: NdInitializer = nd_dense_init(1.0, "fan_in", "truncated_normal"),
+      kernel_init: BatchedNdInitializer = nd_dense_init(1.0, "fan_in", "truncated_normal"),
       quant: Optional[Quant] = None,
       shard_mode: Optional[ShardMode] = None,
       matmul_precision: Optional[str] = None,
