@@ -870,6 +870,15 @@ class Attention(BaseModel):
   ragged_block_size: int = Field(256, description="Block size for ragged attention.")
   enable_padding_causal_mask: bool = Field(True, description="Temporary flag for Transformer Engine padding.")
   use_tokamax_splash: bool = Field(False, description="Whether to use tokamax splash attention.")
+  use_tokamax_splash_op: bool = Field(
+      False,
+      description=(
+          "Call tokamax.ops.tpu.SplashAttention directly instead of"
+          " make_splash_mha so Tokamax's autotuning cache and heuristics select"
+          " kernel configs automatically. Requires attention='flash' and"
+          " use_tokamax_splash=True."
+      ),
+  )
   use_jax_splash: bool = Field(False, description="Whether to use jax splash attention.")
   force_q_layout: bool = Field(False, description="Force the Q layout")
   ulysses_pin_row_major_layout: Literal["auto", "always", "never"] = Field(
