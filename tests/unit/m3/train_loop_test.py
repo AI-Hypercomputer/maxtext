@@ -27,6 +27,7 @@ import jax.extend as jex
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.common.common_types import UntrainableParam
 from maxtext.configs import pyconfig
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh
 from maxtext.m3.infra import quantization
@@ -86,6 +87,26 @@ class TrainLoopTest(absltest.TestCase):
   def test_train_loop_returns_finite_loss(self):
     loss = loop.train_loop(_tiny_config(self.output_dir))
     self.assertTrue(math.isfinite(loss), f"loss={loss}")
+
+  def test_setup_model_builds_the_optimizer_with_the_model(self):
+    config = _tiny_config(self.output_dir)
+    mesh = create_mesh()
+
+    with mock.patch.object(loop, "make_optimizer", wraps=loop.make_optimizer) as make_optimizer:
+      with jax.set_mesh(mesh):
+        model, _ = loop.setup_model(config, mesh)
+
+    make_optimizer.assert_called_once_with(config, model)
+
+  def test_optimizer_leaves_untrainable_weights_alone(self):
+    config = _tiny_config(self.output_dir, opt_type="adamw", adam_weight_decay=0.5, learning_rate=1.0)
+    model = nnx.Dict(kernel=nnx.Param(jnp.ones(2)), fixed=UntrainableParam(jnp.ones(2)))
+
+    optimizer = nnx.Optimizer(model, loop.make_optimizer(config, model), wrt=nnx.Param)
+    optimizer.update(model, jax.tree.map(jnp.zeros_like, nnx.state(model, nnx.Param)))
+
+    np.testing.assert_array_equal(model.fixed[...], jnp.ones(2))
+    self.assertFalse(jnp.array_equal(model.kernel[...], jnp.ones(2)))
 
   def test_train_loop_writes_xplane_profile(self):
     config = _tiny_config(self.output_dir, profiler="xplane", skip_first_n_steps_for_profiler=1, profiler_steps=1)
