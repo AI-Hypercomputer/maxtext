@@ -602,11 +602,21 @@ class Glm5ScanTest(parameterized.TestCase):
 
     # Negative test: missing sharding metadata when sharding is passed raises ValueError
     class UnshardedSharding:
+      """Returns no parameter specs; MoE executor specs stay replicated."""
 
-      def __call__(self, name: str, logical_axes: tuple[object, ...]) -> None:
+      def __call__(
+          self,
+          name: str,
+          logical_axes: tuple[object, ...],
+          tensor_type: m3_sharding.TensorType = m3_sharding.TensorType.WEIGHT,
+      ) -> jax.sharding.PartitionSpec | None:
+        del tensor_type
+        # `m3_moe.moe_from_config` indexes these specs to pick executor mesh axes.
+        if name in ("moe_tokens", "wi_0"):
+          return jax.sharding.PartitionSpec(*([None] * len(logical_axes)))
         return None
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "Expected sharding metadata on stacked variable"):
       modeling_glm5_3_flash.create_stacked_super_block(
           cfg,
           2,
