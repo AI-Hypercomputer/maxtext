@@ -8766,14 +8766,12 @@ class MaxTextConfig(
         not isinstance(self.sliding_window_size, int) or self.sliding_window_size <= 0
     ):
       raise ValueError("`sliding_window_size` must be an integer > 0 for 'local_sliding' attention.")
-    if self.attention_type == AttentionType.FULL.value and self.attention in (
-        "cudnn_flash_te",
-        "cudnn_flash_jax",
-    ):
+    if self.attention_type == AttentionType.FULL.value and self.attention == "cudnn_flash_te":
       raise ValueError(
           "attention_type='full' (bidirectional non-causal attention) is not supported with "
-          f"attention={self.attention!r}, which always applies a causal mask. "
-          "Use attention='dot_product' or attention='flash' (or attention_type='global' for causal attention)."
+          "attention='cudnn_flash_te', which always applies a causal mask. "
+          "Use attention='dot_product', attention='flash', or attention='cudnn_flash_jax' "
+          "(or attention_type='global' for causal attention)."
       )
     if self.attention_type == AttentionType.BLOCK_DIFFUSION.value:
       if self.packing:

@@ -1081,21 +1081,33 @@ class ConfigTest(absltest.TestCase):
         with self.assertRaises((ValueError, pydantic.ValidationError)):
           pyconfig.initialize(argv)
 
-  def test_full_attention_rejects_cudnn_flash_kernels(self):
-    for kernel in ("cudnn_flash_te", "cudnn_flash_jax"):
-      with self.subTest(attention=kernel):
-        argv = [
-            "",
-            _BASE_CONFIG_PATH,
-            "run_name=test",
-            "steps=1",
-            "attention_type=full",
-            f"attention={kernel}",
-            "hardware=gpu",
-            "skip_jax_distributed_system=True",
-        ]
-        with self.assertRaisesRegex(pydantic.ValidationError, f"attention={kernel!r}"):
-          pyconfig.initialize(argv)
+  def test_full_attention_rejects_cudnn_flash_te_and_accepts_cudnn_flash_jax(self):
+    te_argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "attention_type=full",
+        "attention=cudnn_flash_te",
+        "hardware=gpu",
+        "skip_jax_distributed_system=True",
+    ]
+    with self.assertRaisesRegex(pydantic.ValidationError, "attention='cudnn_flash_te'"):
+      pyconfig.initialize(te_argv)
+
+    jax_argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "attention_type=full",
+        "attention=cudnn_flash_jax",
+        "hardware=gpu",
+        "skip_jax_distributed_system=True",
+    ]
+    config = pyconfig.initialize(jax_argv)
+    self.assertEqual(config.attention_type, "full")
+    self.assertEqual(config.attention, "cudnn_flash_jax")
 
   def test_default_attention_remains_global(self):
     config = pyconfig.initialize(["", _BASE_CONFIG_PATH, "run_name=test", "steps=1"])
