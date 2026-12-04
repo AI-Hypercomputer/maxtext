@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sampler topology, dtype policy, and `maxtext` layout rules for RL rollout weight sync."""
+"""Long-term `maxtext` sampler layout rules and interim `vllm_torchax` RL serving rules."""
 
 from __future__ import annotations
 
@@ -518,6 +518,240 @@ def _maxtext_moe_rules(
   return rules_out
 
 
+def _validate_torchax_qwen35(spec: ModelSpec, topology: Topology) -> tuple[int, int]:
+  """Validates the interim TorchAX scope and divisibility; returns `(attn_shards, moe_shards)`."""
+  if spec.decoder_block != "qwen3_5" or spec.num_experts <= 1 or topology.fp8_moe:
+    raise PlanError(
+        "invalid_rule",
+        [f"Interim vllm_torchax supports Qwen3.5 MoE without fp8_moe only (got {spec.decoder_block!r})"],
+    )
+  if spec.weight_dtype == ops.np_dtype("float8_e4m3fn"):
+    raise PlanError("dtype_mismatch", ["Interim vllm_torchax targets bfloat16; FP8 trainer weights require dst_rule RPC"])
+  if topology.vllm_enable_dp_attention and topology.vllm_attn_dp is None:
+    raise PlanError("invalid_rule", ["vllm_attn_dp must be set when vllm_enable_dp_attention=True"])
+  attn_dp = 1 if topology.vllm_attn_dp is None else int(topology.vllm_attn_dp)
+  if attn_dp <= 0 or topology.tp % attn_dp != 0:
+    raise PlanError("sharding_indivisible", [f"tp={topology.tp} not divisible by vllm_attn_dp={attn_dp}"])
+  attn_shards = topology.tp // attn_dp
+  moe_shards = 1 if topology.vllm_use_ep else topology.tp
+  div_pairs: list[tuple[int, int, str]] = [
+      (spec.num_query_heads, attn_shards, "num_query_heads"),
+      (max(attn_shards, spec.num_kv_heads), min(attn_shards, spec.num_kv_heads), "kv_heads/attn_shards"),
+      (spec.gdn_num_key_heads, attn_shards, "gdn_num_key_heads"),
+      (spec.gdn_num_value_heads, attn_shards, "gdn_num_value_heads"),
+      (spec.moe_mlp_dim, moe_shards, "moe_mlp_dim/moe_shards"),
+  ]
+  if spec.shared_experts > 0:
+    div_pairs.append((spec.moe_mlp_dim, attn_shards, "shared_expert_dim/attn_shards"))
+  bad = [f"{lbl}: {a} % {b} != 0" for a, b, lbl in div_pairs if a % b != 0]
+  if bad:
+    raise PlanError("sharding_indivisible", bad)
+  return attn_shards, moe_shards
+
+
+def _torchax_full_attn_rules(i: int, hf_p: str, vx_p: str, spec: ModelSpec, attn_shards: int) -> list[LayoutRule]:
+  """HF -> TorchAX rules for one full-attention layer: per-shard `[q | k | v]` fuse with KV replication."""
+  emb, nq, nkv, hd = spec.emb_dim, spec.num_query_heads, spec.num_kv_heads, spec.head_dim
+  q_out, kv_out = 2 * nq * hd, nkv * hd
+  kv_rep = attn_shards // nkv if attn_shards > nkv else 1
+  eff_kv_out = kv_out * kv_rep
+  q_shard, kv_shard = q_out // attn_shards, eff_kv_out // attn_shards
+  tq, tk, tv = f"{ops.TMP_KEY_PREFIX}vx_l{i}:q", f"{ops.TMP_KEY_PREFIX}vx_l{i}:k", f"{ops.TMP_KEY_PREFIX}vx_l{i}:v"
+  kv_ops: tuple[ops.Op, ...] = (
+      (
+          {"reshape": {"src_shape": [kv_out, emb], "dst_shape": [nkv, hd, emb]}},
+          {"repeat": {"axis": 0, "times": kv_rep}},
+          {"reshape": {"src_shape": [nkv * kv_rep, hd, emb], "dst_shape": [attn_shards, kv_shard, emb]}},
+      )
+      if kv_rep > 1
+      else ({"reshape": {"src_shape": [kv_out, emb], "dst_shape": [attn_shards, kv_shard, emb]}},)
+  )
+  return [
+      LayoutRule(
+          (f"{hf_p}.self_attn.q_proj.weight",),
+          (tq,),
+          ({"reshape": {"src_shape": [q_out, emb], "dst_shape": [attn_shards, q_shard, emb]}},),
+      ),
+      LayoutRule((f"{hf_p}.self_attn.k_proj.weight",), (tk,), kv_ops),
+      LayoutRule((f"{hf_p}.self_attn.v_proj.weight",), (tv,), kv_ops),
+      LayoutRule(
+          (tq, tk, tv),
+          (f"{vx_p}.self_attn.qkv_proj.weight",),
+          (
+              {"concat": {"axis": 1, "sizes": [q_shard, kv_shard, kv_shard]}},
+              {
+                  "reshape": {
+                      "src_shape": [attn_shards, q_shard + 2 * kv_shard, emb],
+                      "dst_shape": [q_out + 2 * eff_kv_out, emb],
+                  }
+              },
+              {"transpose": {"axes": [1, 0]}},
+          ),
+      ),
+      LayoutRule(
+          (f"{hf_p}.self_attn.o_proj.weight",), (f"{vx_p}.self_attn.o_proj.weight",), ({"transpose": {"axes": [1, 0]}},)
+      ),
+      LayoutRule((f"{hf_p}.self_attn.q_norm.weight",), (f"{vx_p}.self_attn.q_norm.weight",), ()),
+      LayoutRule((f"{hf_p}.self_attn.k_norm.weight",), (f"{vx_p}.self_attn.k_norm.weight",), ()),
+  ]
+
+
+def _torchax_gdn_rules(i: int, hf_p: str, vx_p: str, spec: ModelSpec, attn_shards: int) -> list[LayoutRule]:
+  emb = spec.emb_dim
+  h_k, h_v, d_k, d_v = spec.gdn_num_key_heads, spec.gdn_num_value_heads, spec.gdn_key_head_dim, spec.gdn_value_head_dim
+  k_dim, v_dim = h_k * d_k, h_v * d_v
+  k_sh, v_sh, ba_sh = k_dim // attn_shards, v_dim // attn_shards, h_v // attn_shards
+  p = f"{ops.TMP_KEY_PREFIX}vx_l{i}_gdn"
+  tq, tk, tv = f"{p}:q", f"{p}:k", f"{p}:v"
+  tqs, tks, tvs, tzs = f"{p}:qs", f"{p}:ks", f"{p}:vs", f"{p}:zs"
+  return [
+      LayoutRule(
+          (f"{hf_p}.linear_attn.in_proj_qkv.weight",),
+          (tq, tk, tv),
+          ({"split": {"axis": 0, "sizes": [k_dim, k_dim, v_dim]}},),
+      ),
+      LayoutRule(
+          (tq, tk), (tqs, tks), ({"reshape": {"src_shape": [k_dim, emb], "dst_shape": [attn_shards, k_sh, emb]}},)
+      ),
+      LayoutRule((tv,), (tvs,), ({"reshape": {"src_shape": [v_dim, emb], "dst_shape": [attn_shards, v_sh, emb]}},)),
+      LayoutRule(
+          (f"{hf_p}.linear_attn.in_proj_z.weight",),
+          (tzs,),
+          ({"reshape": {"src_shape": [v_dim, emb], "dst_shape": [attn_shards, v_sh, emb]}},),
+      ),
+      LayoutRule(
+          (tqs, tks, tvs, tzs),
+          (f"{vx_p}.linear_attn.in_proj_qkvz.weight",),
+          (
+              {"concat": {"axis": 1, "sizes": [k_sh, k_sh, v_sh, v_sh]}},
+              {
+                  "reshape": {
+                      "src_shape": [attn_shards, 2 * k_sh + 2 * v_sh, emb],
+                      "dst_shape": [2 * k_dim + 2 * v_dim, emb],
+                  }
+              },
+              {"transpose": {"axes": [1, 0]}},
+          ),
+      ),
+      LayoutRule(
+          (f"{hf_p}.linear_attn.in_proj_b.weight", f"{hf_p}.linear_attn.in_proj_a.weight"),
+          (f"{vx_p}.linear_attn.in_proj_ba.weight",),
+          (
+              {"reshape": {"src_shape": [h_v, emb], "dst_shape": [attn_shards, ba_sh, emb]}},
+              {"concat": {"axis": 1, "sizes": [ba_sh, ba_sh]}},
+              {"reshape": {"src_shape": [attn_shards, 2 * ba_sh, emb], "dst_shape": [2 * h_v, emb]}},
+              {"transpose": {"axes": [1, 0]}},
+          ),
+      ),
+      LayoutRule(
+          (f"{hf_p}.linear_attn.out_proj.weight",),
+          (f"{vx_p}.linear_attn.out_proj.weight",),
+          ({"transpose": {"axes": [1, 0]}},),
+      ),
+      LayoutRule((f"{hf_p}.linear_attn.conv1d.weight",), (f"{vx_p}.linear_attn.conv1d.weight",), ()),
+      LayoutRule((f"{hf_p}.linear_attn.A_log",), (f"{vx_p}.linear_attn.A_log",), ()),
+      LayoutRule((f"{hf_p}.linear_attn.dt_bias",), (f"{vx_p}.linear_attn.dt_bias",), ()),
+      LayoutRule((f"{hf_p}.linear_attn.norm.weight",), (f"{vx_p}.linear_attn.norm.weight",), ()),
+  ]
+
+
+def _torchax_moe_rules(hf_p: str, vx_p: str, spec: ModelSpec, attn_shards: int, moe_shards: int) -> list[LayoutRule]:
+  """HF -> TorchAX rules for one layer's router, routed `w13`/`w2`, and shared experts."""
+  e, emb, moe = spec.num_experts, spec.emb_dim, spec.moe_mlp_dim
+  chunk = moe // moe_shards
+  padded_chunk = convert_utils.pad_to_tpu_lanes(chunk)
+  w13_ops: list[ops.Op] = [
+      {"transpose": {"axes": [0, 2, 1]}},
+      {"reshape": {"src_shape": [e, emb, moe], "dst_shape": [e, emb, moe_shards, chunk]}},
+  ]
+  if padded_chunk > chunk:
+    w13_ops.append({"pad": {"axis": 3, "sizes": [0, padded_chunk - chunk]}})
+  w13_ops.extend(
+      [
+          {"concat": {"axis": 3, "sizes": [padded_chunk, padded_chunk]}},
+          {
+              "reshape": {
+                  "src_shape": [e, emb, moe_shards, 2 * padded_chunk],
+                  "dst_shape": [e, emb, 2 * moe_shards * padded_chunk],
+              }
+          },
+      ]
+  )
+  out: list[LayoutRule] = [
+      LayoutRule((f"{hf_p}.mlp.gate.weight",), (f"{vx_p}.mlp.gate.weight",), ()),
+      LayoutRule(
+          (f"{hf_p}.mlp.experts.gate_proj.weight", f"{hf_p}.mlp.experts.up_proj.weight"),
+          (f"{vx_p}.mlp.experts.routed_experts.w13_weight",),
+          tuple(w13_ops),
+      ),
+      LayoutRule(
+          (f"{hf_p}.mlp.experts.down_proj.weight",),
+          (f"{vx_p}.mlp.experts.routed_experts.w2_weight",),
+          ({"transpose": {"axes": [0, 2, 1]}},),
+      ),
+  ]
+  if spec.shared_experts > 0:
+    sh_tp = moe // attn_shards
+    out.extend(
+        [
+            LayoutRule(
+                (f"{hf_p}.mlp.shared_expert.gate_proj.weight", f"{hf_p}.mlp.shared_expert.up_proj.weight"),
+                (f"{vx_p}.mlp.shared_expert.gate_up_proj.weight",),
+                (
+                    {"reshape": {"src_shape": [moe, emb], "dst_shape": [attn_shards, sh_tp, emb]}},
+                    {"concat": {"axis": 1, "sizes": [sh_tp, sh_tp]}},
+                    {"reshape": {"src_shape": [attn_shards, 2 * sh_tp, emb], "dst_shape": [2 * moe, emb]}},
+                    {"transpose": {"axes": [1, 0]}},
+                ),
+            ),
+            LayoutRule(
+                (f"{hf_p}.mlp.shared_expert.down_proj.weight",),
+                (f"{vx_p}.mlp.shared_expert.down_proj.weight",),
+                ({"transpose": {"axes": [1, 0]}},),
+            ),
+            LayoutRule((f"{hf_p}.mlp.shared_expert_gate.weight",), (f"{vx_p}.mlp.shared_expert_gate.weight",), ()),
+        ]
+    )
+  return out
+
+
+def _torchax_rollout_layout(spec: ModelSpec, topology: Topology, policy: DtypePolicy) -> Layout:
+  """Builds the interim `vllm_torchax` Layout for Qwen3.5 MoE from canonical HF keys."""
+  attn_shards, moe_shards = _validate_torchax_qwen35(spec, topology)
+  hf_prefix = spec.hf_prefix
+  rules_out: list[LayoutRule] = [
+      LayoutRule((f"{hf_prefix}.embed_tokens.weight",), ("vllm_model.language_model.model.embed_tokens.weight",), ()),
+      LayoutRule((f"{hf_prefix}.norm.weight",), ("vllm_model.language_model.model.norm.weight",), ()),
+  ]
+  tied_keys: tuple[tuple[str, str], ...] = ()
+  if spec.tie_word_embeddings:
+    tied_keys = (("vllm_model.language_model.model.embed_tokens.weight", "vllm_model.language_model.lm_head.weight"),)
+  else:
+    rules_out.append(LayoutRule(("lm_head.weight",), ("vllm_model.language_model.lm_head.weight",), ()))
+
+  cycle = spec.inhomogeneous_layer_cycle_interval
+  for i in range(spec.num_decoder_layers):
+    hf_p, vx_p = f"{hf_prefix}.layers.{i}", f"vllm_model.language_model.model.layers.{i}"
+    rules_out.append(LayoutRule((f"{hf_p}.input_layernorm.weight",), (f"{vx_p}.input_layernorm.weight",), ()))
+    rules_out.append(
+        LayoutRule((f"{hf_p}.post_attention_layernorm.weight",), (f"{vx_p}.post_attention_layernorm.weight",), ())
+    )
+    if (i % cycle + 1) % cycle == 0:
+      rules_out.extend(_torchax_full_attn_rules(i, hf_p, vx_p, spec, attn_shards))
+    else:
+      rules_out.extend(_torchax_gdn_rules(i, hf_p, vx_p, spec, attn_shards))
+    rules_out.extend(_torchax_moe_rules(hf_p, vx_p, spec, attn_shards, moe_shards))
+
+  return Layout(
+      names=Names.HF,
+      leaves=None,
+      rules=tuple(rules_out),
+      tied_keys=tied_keys,
+      dtype_policy=policy,
+      expert_axis_grouped=True,
+  )
+
+
 def rollout_layout(
     cfg: Any,
     spec: ModelSpec,
@@ -526,9 +760,11 @@ def rollout_layout(
     backend: str | None = None,
     src: Layout | None = None,
 ) -> Layout:
-  """Builds the target RL sampler `Layout` for the `maxtext` backend."""
+  """Builds the target RL sampler `Layout` for `maxtext` (long-term) or `vllm_torchax` (interim)."""
   resolved_backend = backend or getattr(cfg, "rollout_backend", "maxtext")
   policy = rl_dtype_policy(cfg, spec, topology, backend=resolved_backend)
+  if resolved_backend == "vllm_torchax":
+    return _torchax_rollout_layout(spec, topology, policy)
   if resolved_backend != "maxtext":
     raise PlanError("invalid_rule", [f"Unsupported rollout backend {resolved_backend!r} in serving_rules"])
 

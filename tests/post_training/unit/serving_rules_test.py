@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for Topology, rl_dtype_policy, and the maxtext rollout_layout."""
+"""Tests for Topology, rl_dtype_policy, and rollout_layout (maxtext and vllm_torchax)."""
 
 import json
 import types
@@ -81,6 +81,12 @@ def _run_layout_rules(layout_rules, state):
     for k, v in zip(r.target_keys, outs, strict=True):
       env[k] = v
   return {k: v for k, v in env.items() if not k.startswith(ops.TMP_KEY_PREFIX)}
+
+
+def _interleave_rows(parts, shards):
+  """Per-shard row interleave `[p0[s] | p1[s] | ...]` over `shards`, returned in `(in, out)` kernel layout."""
+  chunks = [np.split(p, shards, axis=0) for p in parts]
+  return np.concatenate([c[s] for s in range(shards) for c in chunks], axis=0).T
 
 
 class TopologyAndHelpersTest(unittest.TestCase):
@@ -404,6 +410,199 @@ class MaxtextRolloutLayoutTest(unittest.TestCase):
           cfg, spec, serving_rules.Topology.from_config(cfg, kv_tp=3, moe_tp=2), backend="maxtext", src=src
       )
     self.assertEqual(ctx.exception.kind, "sharding_indivisible")
+
+
+class VllmTorchaxRolloutLayoutTest(unittest.TestCase):
+
+  def test_qwen35_moe_torchax_rules_execution_and_error_guards(self):
+    cfg = _make_cfg(
+        num_decoder_layers=4,
+        emb_dim=48,
+        num_query_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        moe_mlp_dim=64,
+        num_experts=4,
+        shared_experts=1,
+        gdn_num_key_heads=4,
+        gdn_num_value_heads=8,
+        gdn_key_head_dim=16,
+        gdn_value_head_dim=16,
+        rollout_tensor_parallelism=4,
+    )
+    spec = rules.ModelSpec.from_maxtext_config(cfg)
+    topo = serving_rules.Topology.from_config(cfg, backend="vllm_torchax", tp=4, vllm_attn_dp=1)
+    dst = serving_rules.rollout_layout(cfg, spec, topo, backend="vllm_torchax")
+    self.assertEqual(dst.names, layout.Names.HF)
+    self.assertTrue(dst.expert_axis_grouped)
+
+    # Validate rules form a valid Showcase 3 manifest.
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "rules": [
+            {"source_keys": list(r.source_keys), "target_keys": list(r.target_keys), "ops": list(r.ops)}
+            for r in dst.rules
+        ],
+        "tied_keys": [list(p) for p in dst.tied_keys],
+        "dropped_keys": list(dst.dropped_keys),
+    }
+    ops.validate_manifest(manifest)
+
+    # Execute on asymmetric HF weights (emb=48 differs from every out dim) and compare values per shard.
+    rng = np.random.default_rng(29)
+    emb, shards = 48, 4
+    hf_p, vx_p = "model.language_model", "vllm_model.language_model.model"
+
+    def arr(*shape):
+      return rng.standard_normal(shape).astype(np.float32)
+
+    hf_w = {
+        f"{hf_p}.embed_tokens.weight": arr(128, emb),
+        f"{hf_p}.norm.weight": arr(emb),
+        "lm_head.weight": arr(128, emb),
+    }
+    for i in range(4):
+      p = f"{hf_p}.layers.{i}"
+      hf_w[f"{p}.input_layernorm.weight"] = arr(emb)
+      hf_w[f"{p}.post_attention_layernorm.weight"] = arr(emb)
+      if i == 3:
+        hf_w[f"{p}.self_attn.q_proj.weight"] = arr(128, emb)
+        hf_w[f"{p}.self_attn.k_proj.weight"] = arr(32, emb)
+        hf_w[f"{p}.self_attn.v_proj.weight"] = arr(32, emb)
+        hf_w[f"{p}.self_attn.o_proj.weight"] = arr(emb, 64)
+        hf_w[f"{p}.self_attn.q_norm.weight"] = arr(16)
+        hf_w[f"{p}.self_attn.k_norm.weight"] = arr(16)
+      else:
+        hf_w[f"{p}.linear_attn.in_proj_qkv.weight"] = arr(256, emb)
+        hf_w[f"{p}.linear_attn.in_proj_z.weight"] = arr(128, emb)
+        hf_w[f"{p}.linear_attn.in_proj_b.weight"] = arr(8, emb)
+        hf_w[f"{p}.linear_attn.in_proj_a.weight"] = arr(8, emb)
+        hf_w[f"{p}.linear_attn.out_proj.weight"] = arr(emb, 128)
+        hf_w[f"{p}.linear_attn.conv1d.weight"] = arr(256, 1, 4)
+        hf_w[f"{p}.linear_attn.A_log"] = arr(8)
+        hf_w[f"{p}.linear_attn.dt_bias"] = arr(8)
+        hf_w[f"{p}.linear_attn.norm.weight"] = arr(16)
+      hf_w[f"{p}.mlp.gate.weight"] = arr(4, emb)
+      hf_w[f"{p}.mlp.experts.gate_proj.weight"] = arr(4, 64, emb)
+      hf_w[f"{p}.mlp.experts.up_proj.weight"] = arr(4, 64, emb)
+      hf_w[f"{p}.mlp.experts.down_proj.weight"] = arr(4, emb, 64)
+      hf_w[f"{p}.mlp.shared_expert.gate_proj.weight"] = arr(64, emb)
+      hf_w[f"{p}.mlp.shared_expert.up_proj.weight"] = arr(64, emb)
+      hf_w[f"{p}.mlp.shared_expert.down_proj.weight"] = arr(emb, 64)
+      hf_w[f"{p}.mlp.shared_expert_gate.weight"] = arr(1, emb)
+
+    vx_out = _run_layout_rules(dst.rules, hf_w)
+
+    # Full attention: KV heads repeat consecutively 2 -> 4 (one per shard), then per-shard [q | k | v].
+    l3, v3 = f"{hf_p}.layers.3", f"{vx_p}.layers.3"
+    k_rep, v_rep = (
+        np.repeat(hf_w[f"{l3}.self_attn.{name}_proj.weight"].reshape(2, 16, emb), 2, axis=0).reshape(64, emb)
+        for name in ("k", "v")
+    )
+    np.testing.assert_array_equal(
+        vx_out[f"{v3}.self_attn.qkv_proj.weight"],
+        _interleave_rows([hf_w[f"{l3}.self_attn.q_proj.weight"], k_rep, v_rep], shards),
+    )
+    np.testing.assert_array_equal(vx_out[f"{v3}.self_attn.o_proj.weight"], hf_w[f"{l3}.self_attn.o_proj.weight"].T)
+
+    # GDN: in_proj_qkv splits into [q=64, k=64, v=128] rows, then per-shard [q | k | v | z] and [b | a].
+    l0, v0 = f"{hf_p}.layers.0", f"{vx_p}.layers.0"
+    gdn_qkv = hf_w[f"{l0}.linear_attn.in_proj_qkv.weight"]
+    gdn_q, gdn_k, gdn_v = gdn_qkv[:64], gdn_qkv[64:128], gdn_qkv[128:]
+    np.testing.assert_array_equal(
+        vx_out[f"{v0}.linear_attn.in_proj_qkvz.weight"],
+        _interleave_rows([gdn_q, gdn_k, gdn_v, hf_w[f"{l0}.linear_attn.in_proj_z.weight"]], shards),
+    )
+    np.testing.assert_array_equal(
+        vx_out[f"{v0}.linear_attn.in_proj_ba.weight"],
+        _interleave_rows(
+            [hf_w[f"{l0}.linear_attn.in_proj_b.weight"], hf_w[f"{l0}.linear_attn.in_proj_a.weight"]], shards
+        ),
+    )
+    np.testing.assert_array_equal(
+        vx_out[f"{v0}.linear_attn.out_proj.weight"], hf_w[f"{l0}.linear_attn.out_proj.weight"].T
+    )
+
+    # Routed w13: each of 4 TP shards holds [gate chunk | up chunk], every 16-wide chunk zero-padded to 128 lanes.
+    gate = hf_w[f"{l0}.mlp.experts.gate_proj.weight"].transpose(0, 2, 1)
+    up = hf_w[f"{l0}.mlp.experts.up_proj.weight"].transpose(0, 2, 1)
+    w13_ref = np.zeros((4, emb, 1024), dtype=np.float32)
+    for s in range(shards):
+      w13_ref[:, :, 256 * s : 256 * s + 16] = gate[:, :, 16 * s : 16 * (s + 1)]
+      w13_ref[:, :, 256 * s + 128 : 256 * s + 144] = up[:, :, 16 * s : 16 * (s + 1)]
+    np.testing.assert_array_equal(vx_out[f"{v0}.mlp.experts.routed_experts.w13_weight"], w13_ref)
+    np.testing.assert_array_equal(
+        vx_out[f"{v0}.mlp.experts.routed_experts.w2_weight"],
+        hf_w[f"{l0}.mlp.experts.down_proj.weight"].transpose(0, 2, 1),
+    )
+    np.testing.assert_array_equal(
+        vx_out[f"{v0}.mlp.shared_expert.gate_up_proj.weight"],
+        _interleave_rows(
+            [hf_w[f"{l0}.mlp.shared_expert.gate_proj.weight"], hf_w[f"{l0}.mlp.shared_expert.up_proj.weight"]], shards
+        ),
+    )
+    np.testing.assert_array_equal(
+        vx_out[f"{v0}.mlp.shared_expert.down_proj.weight"], hf_w[f"{l0}.mlp.shared_expert.down_proj.weight"].T
+    )
+
+    # Untransposed weights stay exact.
+    for name in (
+        "linear_attn.conv1d.weight",
+        "linear_attn.A_log",
+        "linear_attn.dt_bias",
+        "mlp.gate.weight",
+        "mlp.shared_expert_gate.weight",
+    ):
+      np.testing.assert_array_equal(vx_out[f"{v0}.{name}"], hf_w[f"{l0}.{name}"])
+    np.testing.assert_array_equal(vx_out[f"{vx_p}.embed_tokens.weight"], hf_w[f"{hf_p}.embed_tokens.weight"])
+    np.testing.assert_array_equal(vx_out["vllm_model.language_model.lm_head.weight"], hf_w["lm_head.weight"])
+
+    # Tied embeddings emit tied_keys pair instead of lm_head rule.
+    cfg_tied = _make_cfg(**{**cfg.__dict__, "logits_via_embedding": True})
+    dst_tied = serving_rules.rollout_layout(
+        cfg_tied, rules.ModelSpec.from_maxtext_config(cfg_tied), topo, backend="vllm_torchax"
+    )
+    self.assertEqual(
+        dst_tied.tied_keys,
+        (("vllm_model.language_model.model.embed_tokens.weight", "vllm_model.language_model.lm_head.weight"),),
+    )
+
+    # Error rejections: B3 FP8 -> dtype_mismatch; fp8_moe / dense / dp_attn without attn_dp -> invalid_rule.
+    cfg_fp8 = _make_cfg(
+        weight_dtype="float8_e4m3fn",
+        weight_block_size=128,
+        emb_dim=256,
+        mlp_dim=256,
+        moe_mlp_dim=256,
+        head_dim=256,
+        gdn_key_head_dim=128,
+        gdn_value_head_dim=128,
+    )
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(cfg_fp8, rules.ModelSpec.from_maxtext_config(cfg_fp8), topo, backend="vllm_torchax")
+    self.assertEqual(ctx.exception.kind, "dtype_mismatch")
+
+    for bad_cfg, bad_topo in (
+        (cfg, serving_rules.Topology.from_config(cfg, backend="vllm_torchax", fp8_moe=True)),
+        (_make_cfg(num_experts=1), topo),
+        (_make_cfg(decoder_block="llama2"), topo),
+        (
+            cfg,
+            serving_rules.Topology.from_config(
+                cfg, backend="vllm_torchax", vllm_enable_dp_attention=True, vllm_attn_dp=None
+            ),
+        ),
+    ):
+      with self.assertRaises(errors.PlanError) as ctx:
+        serving_rules.rollout_layout(
+            bad_cfg, rules.ModelSpec.from_maxtext_config(bad_cfg), bad_topo, backend="vllm_torchax"
+        )
+      self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # vllm_torch requires dst_rule RPC and is never served by serving_rules.rollout_layout.
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(cfg, spec, topo, backend="vllm_torch")
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
 
 
 if __name__ == "__main__":
