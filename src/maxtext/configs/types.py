@@ -123,6 +123,7 @@ class OptimizerType(str, Enum):
 
   ADAMW = "adamw"
   ADAM_PAX = "adam_pax"
+  ADAM_PAX_LOW_MEMORY = "adam_pax_low_memory"
   SGD = "sgd"
   MUON = "muon"
 
