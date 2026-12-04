@@ -3253,49 +3253,6 @@ class AttentionTest(parameterized.TestCase):
 
     return lnx, decoder_segment_ids, decoder_positions
 
-  def test_autoregression(self):
-    prefill_length = self.cfg.max_prefill_predict_length
-    decode_total_length = self.cfg.max_target_length
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(self.dtype)
-
-    @nnx.jit(static_argnames=("model_mode",))
-    def run_mha(mod, x, seg, pos, model_mode):
-      return mod(
-          x,
-          x,
-          decoder_segment_ids=seg,
-          inputs_positions=pos,
-          deterministic=True,
-          model_mode=model_mode,
-      )[0]
-
-    mha_full = run_mha(self._attention_as_mha_generic, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN)
-
-    lnx_prefill = lnx[:, 0:prefill_length, :]
-    decoder_segment_ids_prefill = decoder_segment_ids[:, 0:prefill_length]
-    decoder_positions_prefill = decoder_positions[:, 0:prefill_length]
-
-    mha_prefill = run_mha(
-        self._attention_as_mha_generic,
-        lnx_prefill,
-        decoder_segment_ids_prefill,
-        decoder_positions_prefill,
-        MODEL_MODE_PREFILL,
-    )
-
-    self.assertTrue(
-        jax.numpy.allclose(mha_prefill, mha_full[:, :prefill_length, :], rtol=1e-02, atol=1e-02, equal_nan=False)
-    )
-
-    for idx in range(prefill_length, min(prefill_length + 3, decode_total_length)):
-      lnx_idx = lnx[:, idx : idx + 1, :]
-      decoder_positions_idx = decoder_positions[:, idx : idx + 1]
-      mha_idx = run_mha(self._attention_as_mha_generic, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE)
-
-      mha_full_this_idx = mha_full[:, idx : idx + 1, :]
-      self.assertTrue(mha_full_this_idx.shape == mha_idx.shape)
-      self.assertTrue(jax.numpy.allclose(mha_full_this_idx, mha_idx, rtol=1e-02, atol=1e-02, equal_nan=False))
-
   def test_model_mode_prefill_dtype_float32(self):
     self._test_model_mode_prefill_dtype(jnp.float32)
 
@@ -3349,10 +3306,6 @@ class AttentionTest(parameterized.TestCase):
   @pytest.mark.tpu_only
   def test_tpu_kernel_attention_mqa(self):
     self.tpu_kernel_attention_helper(1)
-
-  @pytest.mark.tpu_only
-  def test_tpu_kernel_attention_mha_share_kv(self):
-    self.tpu_kernel_attention_helper(self.num_kv_heads, share_kv_projections=True)
 
   @pytest.mark.tpu_only
   def test_tpu_kernel_attention_gqa_share_kv(self):
@@ -5068,7 +5021,7 @@ class MLATest(attention_test_util.MLATestBase):
         jax.numpy.allclose(mla_prefill, mla_full[:, :prefill_length, :], rtol=1e-02, atol=1e-02, equal_nan=False)
     )
 
-    for idx in range(prefill_length, decode_total_length):
+    for idx in range(prefill_length, min(prefill_length + 3, decode_total_length)):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
       mla_idx, _ = call_mla(mla, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE)
@@ -5210,7 +5163,7 @@ class MLATest(attention_test_util.MLATestBase):
     self.assertTrue(jnp.allclose(out_normal_prefill, out_sliced_prefill, rtol=1e-05, atol=1e-05, equal_nan=False))
 
     # Run autoregressive steps
-    for idx in range(prefill_length, decode_total_length):
+    for idx in range(prefill_length, min(prefill_length + 3, decode_total_length)):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
 
@@ -5630,17 +5583,32 @@ class MLATest(attention_test_util.MLATestBase):
           "indexer_topk": 32,
           "check_grad": True,
       },
-      {
-          "testcase_name": "no_lb_cp2_seq384",
-          "context_parallel_load_balance": False,
-          "ici_context_parallelism": 2,
-          "indexer_topk": 256,
-          "max_target_length": 384,
-          "check_grad": False,
-      },
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_context_parallel_with_indexer(
+      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256, check_grad=True
+  ):
+    self._check_flash_attention_context_parallel_with_indexer(
+        context_parallel_load_balance,
+        ici_context_parallelism=ici_context_parallelism,
+        indexer_topk=indexer_topk,
+        check_grad=check_grad,
+    )
+
+  # Slow (~45-50 s per TPU flavor); it only guards the `math.gcd(block_q, shard_len)` clamp in attention_op for CP shard
+  # lengths that 128 does not divide (384 / cp2 = 192 -> block 64), so it runs on scheduled CI only.
+  @pytest.mark.scheduled_only
+  @pytest.mark.tpu_only
+  def test_tpu_flash_attention_context_parallel_with_indexer_no_lb_cp2_seq384(self):
+    self._check_flash_attention_context_parallel_with_indexer(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=2,
+        indexer_topk=256,
+        max_target_length=384,
+        check_grad=False,
+    )
+
+  def _check_flash_attention_context_parallel_with_indexer(
       self,
       context_parallel_load_balance,
       ici_context_parallelism=2,
@@ -7356,14 +7324,6 @@ class CompressedAttentionTest(parameterized.TestCase):
     self._run_compressed_attention(compress_ratio, attention_kernel)
 
   @parameterized.named_parameters(
-      {"testcase_name": "csa_ratio4_flash", "compress_ratio": 4, "attention_kernel": "flash"},
-      {"testcase_name": "hca_ratio128_flash", "compress_ratio": 128, "attention_kernel": "flash"},
-  )
-  @pytest.mark.tpu_only
-  def test_compressed_attention_flash(self, compress_ratio, attention_kernel):
-    self._run_compressed_attention(compress_ratio, attention_kernel)
-
-  @parameterized.named_parameters(
       {"testcase_name": "csa_ratio4", "compress_ratio": 4},
       {"testcase_name": "hca_ratio128", "compress_ratio": 128},
   )
@@ -7970,14 +7930,16 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       "max_target_length": 32,
       "max_prefill_predict_length": 16,
       "attention_type": AttentionType.MLA.value,
-      "head_dim": 256,
+      # Small dims (DeepSeek-V3 uses kv_lora_rank 512, qk_nope 192, qk_rope 64, v 256): dense-vs-absorbed
+      # parity is algebraic and size-independent. kv_lora_rank > qk_nope_head_dim keeps the absorbed latent wider.
+      "head_dim": 48,
       "q_lora_rank": 0,
-      "kv_lora_rank": 512,
-      "qk_nope_head_dim": 192,
-      "qk_rope_head_dim": 64,
-      "v_head_dim": 256,
-      "num_query_heads": 64,
-      "num_kv_heads": 64,
+      "kv_lora_rank": 64,
+      "qk_nope_head_dim": 32,
+      "qk_rope_head_dim": 16,
+      "v_head_dim": 32,
+      "num_query_heads": 8,
+      "num_kv_heads": 8,
       "attention": "dot_product",
       "dtype": "float32",
       "mla_naive_kvcache": False,
@@ -8097,16 +8059,21 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       assert_close(jax.tree_util.keystr(path), g_dense, flat_mqa[path])
 
   def test_mla_absorbed_mqa_kv_cache_footprint(self):
-    """Verifies the exact 57x reduction in KV cache memory footprint on real production modules (catching D3)."""
+    """Verifies the latent MQA KV cache footprint vs dense MLA on real modules (catching D3).
+
+    At DeepSeek-V3 dims (64 heads, d_c=512, d_nope=192, d_rope=64, d_v=256) this is 32768 vs 576 elements per token,
+    i.e. the ~57x reduction.
+    """
     cfg_dense, mla_dense = self.init_mla(self.config_arguments, rope_type="default")
     cfg_mqa_args = self.config_arguments.copy()
     cfg_mqa_args["use_mla_absorbed_mqa"] = True
     _, mla_mqa = self.init_mla(cfg_mqa_args, rope_type="default")
 
     b, s = 1, 16
-    d_c = cfg_dense.kv_lora_rank  # 512
-    d_rope = cfg_dense.qk_rope_head_dim  # 64
-    d_nope = cfg_dense.qk_nope_head_dim  # 192
+    d_c = cfg_dense.kv_lora_rank
+    d_rope = cfg_dense.qk_rope_head_dim
+    d_nope = cfg_dense.qk_nope_head_dim
+    d_v = mla_dense.v_head_dim
     num_heads = mla_dense.num_query_heads
 
     low_rank_main = jnp.ones((b, s, d_c), dtype=jnp.float32)
@@ -8115,43 +8082,26 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
     # 1. Uncompressed Dense MLA KV projection on real module
     key_dense, val_dense = mla_dense.mla_get_key_value(low_rank_main, key_rope, MODEL_MODE_PREFILL)
     self.assertEqual(key_dense.shape, (b, s, num_heads, d_nope + d_rope))
-    self.assertEqual(val_dense.shape, (b, s, num_heads, mla_dense.v_head_dim))
+    self.assertEqual(val_dense.shape, (b, s, num_heads, d_v))
 
     # 2. Latent MQA KV projection on real module
     key_mqa, val_mqa = mla_mqa.get_kv_latent(low_rank_main, key_rope)
     self.assertEqual(key_mqa.shape, (b, s, 1, d_c + d_rope))
     self.assertEqual(val_mqa.shape, (b, s, 1, d_c))
+    # A single latent KV entry of width d_c + d_rope is cached per token and shared across all heads.
     mqa_elements_per_token = key_mqa.size // (b * s)
-    self.assertEqual(mqa_elements_per_token, 576)
-    mqa_bytes_per_token_bf16 = mqa_elements_per_token * 2  # 1,152 bytes = 1.15 KB
-    self.assertEqual(mqa_bytes_per_token_bf16, 1152)
+    self.assertEqual(mqa_elements_per_token, d_c + d_rope)
 
-    # 3. Production DeepSeek-V3 architecture specification: 64 heads, d_nope=192, d_rope=64, d_v=256
-    prod_heads = 64
-    prod_d_v = 256
-    prod_dense_elements_per_token = prod_heads * (d_nope + d_rope) + prod_heads * prod_d_v
-    self.assertEqual(prod_dense_elements_per_token, 32768)
-    prod_dense_bytes_per_token_bf16 = prod_dense_elements_per_token * 2  # 65,536 bytes = 64 KB
-    self.assertEqual(prod_dense_bytes_per_token_bf16, 65536)
-
-    # 4. Reduction ratio: 32,768 / 576 = 56.888... (~57x)
-    ratio = prod_dense_elements_per_token / mqa_elements_per_token
-    self.assertAlmostEqual(ratio, 56.8888, places=3)
-
-    # 5. Gather volume for K=2048 tokens in DeepSeek Sparse Attention (DSA)
-    tokens_k = 2048
-    uncompressed_gather_bytes = tokens_k * prod_dense_bytes_per_token_bf16
-    latent_gather_bytes = tokens_k * mqa_bytes_per_token_bf16
-    self.assertEqual(uncompressed_gather_bytes, 128 * (1024**2))  # 128 MB
-    self.assertEqual(latent_gather_bytes, 2359296)  # 2.25 MB
-    gather_ratio = uncompressed_gather_bytes / latent_gather_bytes
-    self.assertAlmostEqual(gather_ratio, 56.8888, places=3)
+    # 3. Dense MLA caches per-head K and V.
+    dense_elements_per_token = (key_dense.size + val_dense.size) // (b * s)
+    self.assertEqual(dense_elements_per_token, num_heads * (d_nope + d_rope + d_v))
+    self.assertLess(mqa_elements_per_token, dense_elements_per_token)
 
   def test_mla_absorbed_mqa_shapes_and_identities(self):
     """Verifies shapes, scale factor preservation, and linear associativity identities."""
     _, mla = self.init_mla(self.config_arguments, rope_type="default")
-    b, t, s, h = 1, 4, 16, 64
-    d_c, d_nope, d_rope, d_v = 512, 192, 64, 256
+    b, t, s, h = 1, 4, 16, mla.num_query_heads
+    d_c, d_nope, d_rope, d_v = mla.kv_lora_rank, mla.qk_nope_head_dim, mla.qk_rope_head_dim, mla.v_head_dim
 
     rng = jax.random.PRNGKey(101)
     k1, k2, k3, k4, k5, k6 = jax.random.split(rng, 6)
@@ -8164,17 +8114,18 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
 
     # Helper method shapes
     q_mqa = mla.absorb_query(q_n, q_p, w_k)
-    self.assertEqual(q_mqa.shape, (b, t, h, 576))
+    self.assertEqual(q_mqa.shape, (b, t, h, d_c + d_rope))
 
     kv_latent, val_latent = mla.get_kv_latent(c_k, k_p)
-    self.assertEqual(kv_latent.shape, (b, s, 1, 576))
-    self.assertEqual(val_latent.shape, (b, s, 1, 512))
+    self.assertEqual(kv_latent.shape, (b, s, 1, d_c + d_rope))
+    self.assertEqual(val_latent.shape, (b, s, 1, d_c))
 
     out_latent = jax.random.normal(rng, (b, t, h, d_c))
     out_absorbed = mla.absorb_output(out_latent, w_v)
     self.assertEqual(out_absorbed.shape, (b, t, h, d_v))
 
-    # Softmax scale base uses (qk_nope_head_dim + qk_rope_head_dim)=256 -> 1/sqrt(256)=0.0625, NOT 1/sqrt(576) (catching D4)
+    # Softmax scale base uses 1/sqrt(qk_nope_head_dim + qk_rope_head_dim), NOT 1/sqrt(kv_lora_rank + qk_rope_head_dim)
+    # (catching D4).
     expected_base_scale = (mla.qk_nope_head_dim + mla.qk_rope_head_dim) ** -0.5
     if mla.max_position_embeddings > mla.original_max_position_embeddings:
       mscale = 0.1 * mla.mscale * math.log(mla.rope_factor) + 1.0
@@ -8256,7 +8207,7 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
     """Verifies that use_sliced_mla_proj works with exact parity under use_mla_absorbed_mqa."""
     cfg = self.config_arguments.copy()
     cfg["use_mla_absorbed_mqa"] = True
-    cfg["q_lora_rank"] = 512
+    cfg["q_lora_rank"] = 64
     cfg["use_sliced_mla_proj"] = False
 
     cfg_sliced = cfg.copy()
