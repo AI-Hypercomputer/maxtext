@@ -709,6 +709,13 @@ prefetch_fsdp_two_stage_dcn: true
 # layer's query kernel live at a time. Incompatible with scan_layers: false, prefetch_fsdp_weights: true,
 # parameter_memory_host_offload: true, and lora.enable_lora: true.
 gather_scanned_kernels_once: false
+# Generalized 2-microbatch interleaved batch-split scheduling for scanned MoE decoder layers (isolated in
+# layers/batch_split.py). Overlaps EP token dispatch/combine (SparseCore-0 on TPU7x) with TensorCore attention/expert
+# compute, and composes with prefetch_fsdp_weights=true (SparseCore-1 on TPU7x).
+enable_batch_split: false
+# SparseCore for batch-split EP dispatch/combine collectives: -1 (auto) picks the SparseCore not used by FSDP prefetch
+# (SC0 on TPU7x); 0 or 1 pins explicitly. Chips without two SparseCores never pin.
+batch_split_ep_sparse_core_id: -1
 
 # The attention parameter dictates the specific algorithm/methodology used to compute the attention scores
 # The attention_type parameter determines the variants of attention:
