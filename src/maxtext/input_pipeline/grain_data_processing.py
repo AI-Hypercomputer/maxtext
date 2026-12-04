@@ -1345,6 +1345,7 @@ def make_grain_train_iterator(
         checkpoint_path=config.checkpoint_dir,
         elastic=config.grain_use_elastic_iterator,
         count_shards=count_shards,
+        per_shard_state=uses_elastic_iter_dataset(config),
     )
 
   if 0 < config.expansion_factor_real_data < 1:

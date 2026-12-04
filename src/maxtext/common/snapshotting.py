@@ -140,18 +140,27 @@ def _elastic_iterator(
   """Returns the `ElasticIterator` or elastic `RemoteIteratorWrapper` inside `data_iterator`, or None for synthetic data.
 
   Raises:
-    ValueError: If `data_iterator` is a non-synthetic iterator that does not wrap `grain.experimental.ElasticIterator`.
+    ValueError: If `data_iterator` is a non-synthetic iterator that does not wrap `grain.experimental.ElasticIterator`,
+      or wraps one over an IterDataset (packing, mixtures), which has no global position to snapshot.
   """
   if data_iterator is None or isinstance(
       data_iterator,
       (synthetic_data_processing.SyntheticDataIterator, synthetic_data_processing.PlaceHolderDataIterator),
   ):
     return None
+  no_global_position = (
+      "Snapshot mode needs one global data position, which grain's ElasticIterator over an IterDataset (packing or a"
+      " dataset mixture) does not have: it is checkpointed per data shard. Set elastic_backup_kind='checkpoint'."
+  )
   if isinstance(data_iterator, multihost_dataloading.RemoteIteratorWrapper) and data_iterator.elastic:
+    if data_iterator.per_shard_state:
+      raise ValueError(no_global_position)
     return data_iterator
   if isinstance(data_iterator, multihost_dataloading.MultiHostDataLoadIterator):
     for candidate in (data_iterator.local_iterator, getattr(data_iterator, "dataloader", None)):
       if isinstance(candidate, grain_experimental.ElasticIterator):
+        if multihost_dataloading.has_per_shard_state(candidate):
+          raise ValueError(no_global_position)
         return candidate
   raise ValueError(
       "Snapshot mode requires a MultiHostDataLoadIterator or RemoteIteratorWrapper wrapping grain's ElasticIterator"

@@ -19,7 +19,9 @@ import threading
 from unittest import mock
 
 from absl.testing import absltest
+import grain
 from grain import experimental as grain_experimental
+import grain.sharding
 import jax
 import jax.numpy as jnp
 from maxtext.common import checkpointing
@@ -46,6 +48,8 @@ class FakeConfig:
 class FakeElasticIterator(grain_experimental.ElasticIterator):
   """An `ElasticIterator` with just the state API, without a dataset behind it."""
 
+  base_iterator = None  # Not grain's iterator over an IterDataset: the state is one global position.
+
   def __init__(self, index=0):  # pylint: disable=super-init-not-called
     self.state = {"global_next_index": index}
 
@@ -66,9 +70,10 @@ def fake_data_iterator(local_iterator):
 class FakeRemoteIteratorWrapper(FakeElasticIterator, multihost_dataloading.RemoteIteratorWrapper):
   """A `RemoteIteratorWrapper` with just the state API, without colocated Python behind it."""
 
-  def __init__(self, index=0, elastic=True):
+  def __init__(self, index=0, elastic=True, per_shard_state=False):
     super().__init__(index)
     self.elastic = elastic
+    self.per_shard_state = per_shard_state
 
 
 def fake_checkpointer(latest_step=None, saving=False):
@@ -230,7 +235,7 @@ class SnapshottingTest(absltest.TestCase):
     self.assertEqual(snapshotting.load_snapshot(snapshotter, "abstract", self.config, iterator), "restored")
     self.assertEqual(iterator.state, {"global_next_index": 42})
 
-  def test_save_snapshot_rejects_non_elastic_iterator(self):
+  def test_save_snapshot_rejects_iterators_without_a_global_position(self):
     self._patch_checkpoint_dict()
 
     with self.assertRaisesRegex(ValueError, "ElasticIterator"):
@@ -241,6 +246,16 @@ class SnapshottingTest(absltest.TestCase):
 
     with self.assertRaisesRegex(ValueError, "ElasticIterator"):
       snapshotting.save_snapshot(FakeSnapshotter(), "state", 7, FakeRemoteIteratorWrapper(elastic=False))
+
+    # An ElasticIterator over an IterDataset (packing, mixtures) is checkpointed per data shard.
+    iter_dataset = grain_experimental.InterleaveIterDataset([grain.MapDataset.range(4).to_iter_dataset()], cycle_length=1)
+    iterator = grain_experimental.ElasticIterator(
+        iter_dataset, global_batch_size=1, shard_options=grain.sharding.ShardOptions(shard_index=0, shard_count=1)
+    )
+    self.addCleanup(iterator.base_iterator.close)
+    for data_iterator in (fake_data_iterator(iterator), FakeRemoteIteratorWrapper(per_shard_state=True)):
+      with self.assertRaisesRegex(ValueError, "elastic_backup_kind='checkpoint'"):
+        snapshotting.save_snapshot(FakeSnapshotter(), "state", 7, data_iterator)
 
   def test_should_save_snapshot_on_interval_unless_checkpoint_saving(self):
     self.assertFalse(snapshotting.should_save_snapshot(self.config, 11, None))
