@@ -12,15 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for typed bidirectional conversion steps and rule types."""
+"""Tests for typed bidirectional rules, builders, ModelSpec, and Family."""
 
+import dataclasses
+import enum
+import types
 import unittest
 
 from absl.testing import absltest
+import jax.numpy as jnp
 import numpy as np
 
+from maxtext.weights import errors
 from maxtext.weights import ops
 from maxtext.weights import rules
+
+
+class _FakeDType(str, enum.Enum):
+  BF16 = "bfloat16"
+  FP8 = "float8_e4m3fn"
 
 
 class BuildersAndMetadataTest(unittest.TestCase):
@@ -60,6 +70,13 @@ class BuildersAndMetadataTest(unittest.TestCase):
     a = rules.Add(-1.0)
     self.assertEqual(a.to_hf, ({"add": {"value": -1.0}},))
     self.assertEqual(a.to_maxtext, ({"add": {"value": 1.0}},))
+    u = rules.Unpad(0, (0, 2))
+    self.assertEqual(u.to_hf, ({"unpad": {"axis": 0, "sizes": [0, 2]}},))
+    self.assertEqual(u.to_maxtext, ({"pad": {"axis": 0, "sizes": [0, 2]}},))
+    padded = np.concatenate([x, np.zeros((2, 2, 6), dtype=np.float32)], axis=0)
+    unpadded = ops.execute(u.to_hf, np, (padded,))[0]
+    np.testing.assert_array_equal(unpadded, x)
+    np.testing.assert_array_equal(ops.execute(u.to_maxtext, np, (unpadded,))[0], padded)
 
   def test_rule_normalization_tower_and_optional(self):
     wr = rules.WeightRenaming("a", "b", tower="vision", optional=True)
@@ -71,6 +88,120 @@ class BuildersAndMetadataTest(unittest.TestCase):
     self.assertEqual(wc.hf, ("b",))
     self.assertEqual(wc.tower, "mtp")
     self.assertTrue(wc.optional)
+
+  def test_family_requires_callable_rules(self):
+    fam = rules.Family(name="demo", rules=lambda _s: [], model_names=("demo-1b",), test_configs=("demo-1b",))
+    self.assertEqual(fam.name, "demo")
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.Family(name="bad", rules=None, model_names=(), test_configs=())  # type: ignore[arg-type]
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+
+class ModelSpecTest(unittest.TestCase):
+
+  def _base_cfg(self, **overrides):
+    """Returns a scaled-down Qwen3.5 MoE config namespace with `overrides` applied."""
+    defaults = dict(  # pylint: disable=use-dict-literal
+        model_name="qwen3.5-35b-a3b",
+        decoder_block="qwen3_5",
+        num_decoder_layers=4,
+        emb_dim=256,
+        num_query_heads=4,
+        num_kv_heads=2,
+        head_dim=256,
+        mlp_dim=256,
+        moe_mlp_dim=256,
+        vocab_size=1000,
+        num_experts=4,
+        shared_experts=1,
+        logits_via_embedding=False,
+        inhomogeneous_layer_cycle_interval=4,
+        weight_dtype=_FakeDType.BF16,
+        weight_block_size=None,
+        gdn_num_key_heads=2,
+        gdn_num_value_heads=4,
+        gdn_key_head_dim=128,
+        gdn_value_head_dim=128,
+        gdn_conv_kernel_dim=4,
+        use_multimodal=False,
+        num_hidden_layers_for_vit=27,
+        hidden_size_for_vit=1152,
+        intermediate_size_for_vit=4304,
+        num_attention_heads_for_vit=16,
+        out_hidden_size_for_vit=256,
+    )
+    defaults.update(overrides)
+    return types.SimpleNamespace(**defaults)
+
+  def test_from_maxtext_config_and_from_configs_precedence(self):
+    spec = rules.ModelSpec.from_maxtext_config(self._base_cfg())
+    self.assertTrue(spec.hf_expert_axis_grouped)
+    self.assertTrue(spec.hf_disk_fused_gate_up)
+    self.assertEqual(spec.hf_prefix, "model.language_model")
+    self.assertIsNone(spec.hf_vocab_size)
+    self.assertEqual(spec.weight_dtype, np.dtype(jnp.bfloat16))
+    self.assertIsNone(spec.hf_vision_layers)
+    self.assertEqual(spec.vision_num_layers, 0)
+
+    spec_other = rules.ModelSpec.from_maxtext_config(self._base_cfg(decoder_block="qwen3_moe"))
+    self.assertEqual(spec_other.hf_prefix, "model")
+    self.assertFalse(spec_other.hf_disk_fused_gate_up)
+
+    spec_mm = rules.ModelSpec.from_maxtext_config(self._base_cfg(use_multimodal=True))
+    self.assertEqual(spec_mm.vision_num_layers, 27)
+    self.assertIsNone(spec_mm.hf_vision_layers)
+
+    hf_cfg = {"vision_config": {"depth": 12}, "text_config": {"num_nextn_predict_layers": 1, "vocab_size": 900}}
+    spec_hf = rules.ModelSpec.from_configs(self._base_cfg(use_multimodal=False), hf_cfg=hf_cfg)
+    self.assertEqual(spec_hf.hf_vision_layers, 12)
+    self.assertEqual(spec_hf.hf_mtp_num_layers, 1)
+    self.assertEqual(spec_hf.hf_vocab_size, 900)
+
+    for bad_vocab in (0, -1, 1001, True):
+      with self.assertRaises(errors.PlanError) as ctx:
+        rules.ModelSpec.from_configs(self._base_cfg(), hf_cfg={"text_config": {"vocab_size": bad_vocab}})
+      self.assertEqual(ctx.exception.kind, "invalid_rule")
+    with self.assertRaises(errors.PlanError) as ctx:
+      dataclasses.replace(spec, hf_prefix="")
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # A flat text-only HF config keeps its text keys but must not leak depths into absent towers.
+    flat_cfg = {"num_hidden_layers": 32, "encoder_layers": 6, "num_nextn_predict_layers": 2}
+    spec_flat = rules.ModelSpec.from_configs(self._base_cfg(), hf_cfg=flat_cfg)
+    self.assertIsNone(spec_flat.hf_vision_layers)
+    self.assertIsNone(spec_flat.hf_audio_layers)
+    self.assertEqual(spec_flat.hf_mtp_num_layers, 2)
+    spec_ns = rules.ModelSpec.from_configs(self._base_cfg(), hf_cfg=types.SimpleNamespace(num_hidden_layers=32))
+    self.assertIsNone(spec_ns.hf_vision_layers)
+
+    spec_dense = rules.ModelSpec.from_maxtext_config(self._base_cfg(num_experts=1, logits_via_embedding=True))
+    self.assertIsNone(spec_dense.hf_expert_axis_grouped)
+    self.assertFalse(spec_dense.hf_disk_fused_gate_up)
+    self.assertTrue(spec_dense.tie_word_embeddings)
+
+  def test_fp8_block_size_normalization_and_quant_block_indivisible(self):
+    for raw_bs in (128, [128], [128, 128]):
+      spec = rules.ModelSpec.from_maxtext_config(self._base_cfg(weight_dtype=_FakeDType.FP8, weight_block_size=raw_bs))
+      self.assertEqual(spec.weight_block_size, 128)
+      self.assertFalse(spec.hf_expert_axis_grouped)
+      self.assertFalse(spec.hf_disk_fused_gate_up)
+
+    for bad_bs in ([128, 64], [128, 128, 128], 0, -16):
+      with self.assertRaises(errors.PlanError) as ctx:
+        rules.ModelSpec.from_maxtext_config(self._base_cfg(weight_dtype=_FakeDType.FP8, weight_block_size=bad_bs))
+      self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # Indivisible emb_dim and small/indivisible gdn_key_head_dim fail with quant_block_indivisible.
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.ModelSpec.from_maxtext_config(
+          self._base_cfg(weight_dtype="float8_e4m3fn", weight_block_size=128, emb_dim=192)
+      )
+    self.assertEqual(ctx.exception.kind, "quant_block_indivisible")
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.ModelSpec.from_maxtext_config(
+          self._base_cfg(weight_dtype="float8_e4m3fn", weight_block_size=128, gdn_key_head_dim=64)
+      )
+    self.assertEqual(ctx.exception.kind, "quant_block_indivisible")
 
 
 if __name__ == "__main__":
