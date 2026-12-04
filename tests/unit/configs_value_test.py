@@ -497,7 +497,7 @@ class ConfigTest(absltest.TestCase):
     self.assertTrue(config.use_indexer)
     self.assertEqual(config.attention_type, "mla")
 
-  def test_indexer_all_gather_context_parallelism_rejects_attention_sink(self):
+  def test_indexer_all_gather_context_parallelism_accepts_attention_sink(self):
     argv = [
         "",
         _BASE_CONFIG_PATH,
@@ -518,8 +518,11 @@ class ConfigTest(absltest.TestCase):
     ]
     mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
     with unittest.mock.patch("jax.devices", return_value=mock_devices):
-      with self.assertRaisesRegex(ValueError, "does not support attention sinks"):
-        pyconfig.initialize(argv)
+      config = pyconfig.initialize(argv)
+
+    self.assertTrue(config.use_indexer)
+    self.assertTrue(config.attention_sink)
+    self.assertEqual(config.context_parallel_strategy, "all_gather")
 
   def test_tpu_tokamax_ring_config_validation_rejects_unsupported_configs(self):
     base_args = [

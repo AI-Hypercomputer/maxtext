@@ -2837,14 +2837,6 @@ class AttentionOp(nnx.Module):
           # mask, which is unsupported under sharding; the native block-sparse
           # implementation consumes the runtime mask without a data-dependent
           # device-local grid.
-          if sinks is not None:
-            # cp_size comes from the mesh axis named by context_sharding, which
-            # custom mesh rules can point at an axis the config validation does
-            # not cover.
-            raise ValueError(
-                "Sparse indexer with all-gather context parallelism for flash attention does not support"
-                " attention sinks."
-            )
           indexer_mask = indexer_mask == 0.0
           # sa_config blocks are clamped to the global sequence lengths; inside
           # the shard map the query is a sequence shard, and the blocks must
@@ -2863,6 +2855,7 @@ class AttentionOp(nnx.Module):
               block_kv,
               DEFAULT_MASK_VALUE,
               attn_logits_soft_cap,
+              sinks,
           )
           return attention_output, (stats["max_logits"] if record_max_logits else None)
 
@@ -2955,6 +2948,7 @@ class AttentionOp(nnx.Module):
             mask=materialized_mask,
             mask_value=DEFAULT_MASK_VALUE,
             cap=attn_logits_soft_cap,
+            sinks=sinks,
         )
         if record_max_logits:
           # The native JAX splash attention implementation does not currently expose the softmax statistics

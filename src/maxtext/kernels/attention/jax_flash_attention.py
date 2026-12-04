@@ -108,6 +108,53 @@ def _prepare_mask_and_block_predicate(
   return mask_full, should_compute_block
 
 
+def _init_online_softmax_stats(
+    batch_size: int,
+    num_kv_heads: int,
+    q_groups: int,
+    q_seq_len: int,
+    mask_value: float,
+    sinks: jnp.ndarray | None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+  """Initializes online softmax denominator `l` and running max `m` in float32.
+
+  Both are kept in float32 whatever the input dtype. The backward pass
+  recomputes p = exp(s - logsumexp) from these statistics, so a bfloat16
+  logsumexp gives a percent-level error in every recomputed probability.
+
+  Args:
+    batch_size: Batch size.
+    num_kv_heads: Number of key/value heads.
+    q_groups: Query heads per key/value head.
+    q_seq_len: Query sequence length.
+    mask_value: Fill value for masked-out logits.
+    sinks: Optional per-query-head sink logits of shape `(num_q_heads,)`.
+
+  Returns:
+    Tuple `(l, m)` of float32 arrays with shape
+    `(batch_size, num_kv_heads, q_groups, q_seq_len)`.
+  """
+  shape = (batch_size, num_kv_heads, q_groups, q_seq_len)
+  if sinks is None:
+    # `l` starts at 0 and `m` at mask_value so the first active block sets the
+    # running maximum.
+    l = jnp.zeros(shape, dtype=jnp.float32)
+    m = jnp.full(shape, mask_value, dtype=jnp.float32)
+    return l, m
+  num_q_heads = num_kv_heads * q_groups
+  if sinks.ndim != 1 or sinks.shape[0] != num_q_heads:
+    raise ValueError(f"sinks must have shape ({num_q_heads},), got {sinks.shape}.")
+  # A learnable sink acts as one virtual key with logit `sinks[h]` and value 0:
+  # starting at m = sinks[h], l = 1.0 (= exp(sink - sink)) folds it into the
+  # online softmax denominator with zero contribution to the output numerator.
+  l = jnp.ones(shape, dtype=jnp.float32)
+  m = jnp.broadcast_to(
+      sinks.astype(jnp.float32).reshape((1, num_kv_heads, q_groups, 1)),
+      shape,
+  )
+  return l, m
+
+
 def _compute_residual_stats(
     l: jnp.ndarray,
     m: jnp.ndarray,
@@ -131,6 +178,7 @@ def _flash_attention_block_masked_short_seq(
     logits_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     loop_unroll: int | bool = True,
     fuse_logits: bool = True,
+    sinks: Optional[jnp.ndarray] = None,
 ) -> Union[jnp.ndarray, Tuple[jnp.ndarray, Dict[str, jnp.ndarray]]]:
   """Computes masked flash attention for short sequences (q_seq_len <= 4096)."""
   batch_size, num_q_heads, q_seq_len, qk_head_dim_size = q.shape
@@ -162,20 +210,7 @@ def _flash_attention_block_masked_short_seq(
       segment_ids=segment_ids,
   )
 
-  # Initialize `l` (logsumexp) and `m` (max_logits) for the online softmax.
-  # Both are kept in float32 whatever the input dtype. The backward pass
-  # recomputes p = exp(s - logsumexp) from these statistics, so a bfloat16
-  # logsumexp gives a percent-level error in every recomputed probability.
-  # `l` is initialized to 0 since no blocks have been processed yet and the sum
-  # is 0.
-  l = jnp.zeros((batch_size, num_kv_heads, q_groups, q_seq_len), dtype=jnp.float32)
-  # `m` is initialized to the mask_value so that the first block's maximum logit
-  # correctly becomes the running maximum.
-  m = jnp.full(
-      (batch_size, num_kv_heads, q_groups, q_seq_len),
-      mask_value,
-      dtype=jnp.float32,
-  )
+  l, m = _init_online_softmax_stats(batch_size, num_kv_heads, q_groups, q_seq_len, mask_value, sinks)
 
   output = jnp.zeros(
       (
@@ -341,6 +376,7 @@ def _flash_attention_block_masked_long_seq(
     logits_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     loop_unroll: int | bool = True,
     fuse_logits: bool = True,
+    sinks: Optional[jnp.ndarray] = None,
 ) -> Union[jnp.ndarray, Tuple[jnp.ndarray, Dict[str, jnp.ndarray]]]:
   """Computes masked flash attention for long sequences (q_seq_len > 4096)."""
   batch_size, num_q_heads, q_seq_len, qk_head_dim_size = q.shape
@@ -372,13 +408,7 @@ def _flash_attention_block_masked_long_seq(
       segment_ids=segment_ids,
   )
 
-  # Keep `l` and `m` in float32; see _flash_attention_block_masked_short_seq.
-  l = jnp.zeros((batch_size, num_kv_heads, q_groups, q_seq_len), dtype=jnp.float32)
-  m = jnp.full(
-      (batch_size, num_kv_heads, q_groups, q_seq_len),
-      mask_value,
-      dtype=jnp.float32,
-  )
+  l, m = _init_online_softmax_stats(batch_size, num_kv_heads, q_groups, q_seq_len, mask_value, sinks)
   output = jnp.zeros(
       (
           batch_size,
@@ -519,7 +549,8 @@ def _flash_attention_block_masked_long_seq(
   # for both MHA (q_groups=1) and GQA (q_groups > 1).
   output = output.reshape((batch_size, num_q_heads, q_seq_len, v_head_dim_size))
   l = l.reshape((batch_size, num_q_heads, q_seq_len))
-  output = (output / l[..., None]).astype(data_type)
+  divider = jnp.where(l == 0.0, 1.0, l)[..., None]
+  output = (output / divider).astype(data_type)
   if not save_residuals:
     # To avoid remat of the output, we can use context=hbm remat policy as in
     # maxtext/configs/types.py
@@ -549,6 +580,7 @@ def flash_attention_block_masked(
     logits_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     loop_unroll: int | bool = True,
     fuse_logits: bool = True,
+    sinks: Optional[jnp.ndarray] = None,
 ) -> Union[jnp.ndarray, Tuple[jnp.ndarray, Dict[str, jnp.ndarray]]]:
   """Computes masked flash attention using block-sparse masking.
 
@@ -589,6 +621,8 @@ def flash_attention_block_masked(
     fuse_logits: Wrap the logits computation in a must-fuse XLA metadata call.
       The wrapper does not support reverse-mode differentiation inside a sharded
       computation; pass False when gradients are required.
+    sinks: Optional learnable per-query-head attention sink logits of shape
+      (num_q_heads,).
 
   Returns:
     If save_residuals is True, returns a tuple containing:
@@ -619,6 +653,7 @@ def flash_attention_block_masked(
         logits_dtype=logits_dtype,
         loop_unroll=loop_unroll,
         fuse_logits=fuse_logits,
+        sinks=sinks,
     )
   return _flash_attention_block_masked_long_seq(
       q=q,
@@ -634,6 +669,7 @@ def flash_attention_block_masked(
       logits_dtype=logits_dtype,
       loop_unroll=loop_unroll,
       fuse_logits=fuse_logits,
+      sinks=sinks,
   )
 
 
@@ -1576,6 +1612,7 @@ def flash_attention_block_masked_custom_vjp(
     block_kv: int,
     mask_value: float,
     cap: Optional[float] = None,
+    sinks: Optional[jax.Array] = None,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
   """Block-masked flash attention with a memory-efficient backward pass.
 
@@ -1598,13 +1635,15 @@ def flash_attention_block_masked_custom_vjp(
     block_kv: Block size for the key/value sequence dimension.
     mask_value: The value to use for masked-out attention scores.
     cap: Optional cap for attention logits.
+    sinks: Optional learnable per-query-head attention sink logits of shape
+      (num_q_heads,).
 
   Returns:
     The attention output and a dict of non-differentiable (logsumexp,
     max_logits) statistics.
   """
   out_and_stats, _ = _flash_attention_block_masked_custom_vjp_fwd(
-      q, k, v, segment_ids, mask, block_q, block_kv, mask_value, cap
+      q, k, v, segment_ids, mask, block_q, block_kv, mask_value, cap, sinks
   )
   return out_and_stats
 
@@ -1619,6 +1658,7 @@ def _flash_attention_block_masked_custom_vjp_fwd(
     block_kv: int,
     mask_value: float,
     cap: Optional[float],
+    sinks: Optional[jax.Array],
 ) -> Tuple[Tuple[jax.Array, Dict[str, jax.Array]], Tuple[Any, ...]]:
   """Custom VJP forward rule for flash_attention_block_masked_custom_vjp."""
   out, stats = flash_attention_block_masked(
@@ -1643,12 +1683,14 @@ def _flash_attention_block_masked_custom_vjp_fwd(
       # sequences, and the must-fuse wrapper is not needed without autodiff.
       loop_unroll=False,
       fuse_logits=False,
+      sinks=sinks,
   )
   assert isinstance(stats, dict)
   # The boolean mask is the largest residual: batch * q_seq_len * kv_seq_len
   # bytes per layer (about 128 MiB for a 1K query shard of a 128K sequence).
   # Count it when you change the sequence length or the remat policy.
-  return (out, stats), (q, k, v, segment_ids, mask, out, stats["logsumexp"])
+  residuals = (q, k, v, segment_ids, mask, sinks, out, stats["logsumexp"])
+  return (out, stats), residuals
 
 
 def _flash_attention_block_masked_custom_vjp_bwd(
@@ -1658,12 +1700,13 @@ def _flash_attention_block_masked_custom_vjp_bwd(
     cap: Optional[float],
     res: Tuple[Any, ...],
     g: Tuple[jax.Array, Dict[str, jax.Array]],
-) -> Tuple[jax.Array, jax.Array, jax.Array, None, None]:
+) -> Tuple[jax.Array, jax.Array, jax.Array, None, None, Optional[jax.Array]]:
   """Custom VJP backward rule for flash_attention_block_masked_custom_vjp."""
-  q, k, v, segment_ids, mask, out, logsumexp = res
+  q, k, v, segment_ids, mask, sinks, out, logsumexp = res
   do, _ = g  # The statistics are not differentiable.
+  di = jnp.sum(out.astype(jnp.float32) * do.astype(jnp.float32), axis=-1)
 
-  def bwd_one_example(q, k, v, segment_ids, mask, out, do, logsumexp):
+  def bwd_one_example(q, k, v, segment_ids, mask, out, do, logsumexp, di):
     return flash_attention_bwd(
         q=q,
         k=k,
@@ -1678,20 +1721,32 @@ def _flash_attention_block_masked_custom_vjp_bwd(
         block_q=block_q,
         block_kv=block_kv,
         dtype=jnp.float32,
-        di=jnp.sum(out.astype(jnp.float32) * do.astype(jnp.float32), axis=-1),
+        di=di,
     )
 
   # Map over the batch so that every example sees a rank-2 mask, which the
   # backward kernels support for both MHA and GQA.
   mask_axis = 0 if mask.ndim == 3 else None
-  dq, dk, dv = jax.vmap(bwd_one_example, in_axes=(0, 0, 0, 0, mask_axis, 0, 0, 0))(
-      q, k, v, segment_ids, mask, out, do, logsumexp
-  )
+  in_axes = (0, 0, 0, 0, mask_axis, 0, 0, 0, 0)
+  dq, dk, dv = jax.vmap(bwd_one_example, in_axes=in_axes)(q, k, v, segment_ids, mask, out, do, logsumexp, di)
+  if sinks is not None:
+    # Virtual sink key has value 0: dL/d(sink) = -exp(sink - logsumexp) * di.
+    sink_prob = jnp.exp(sinks[None, :, None].astype(jnp.float32) - logsumexp.astype(jnp.float32))
+    dsinks = -jnp.sum(sink_prob * di, axis=(0, 2)).astype(sinks.dtype)
+  else:
+    dsinks = None
   # The backward kernels accumulate in float32. Return the cotangents in the
   # dtype of the primal inputs: JAX accepts a float32 cotangent for a bfloat16
   # input only through a temporary exception, and float32 cotangents would
   # otherwise flow into, and enlarge, the backward pass of the projections.
-  return dq.astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype), None, None
+  return (
+      dq.astype(q.dtype),
+      dk.astype(k.dtype),
+      dv.astype(v.dtype),
+      None,
+      None,
+      dsinks,
+  )
 
 
 flash_attention_block_masked_custom_vjp.defvjp(
