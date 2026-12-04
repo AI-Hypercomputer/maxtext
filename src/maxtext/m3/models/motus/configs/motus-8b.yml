@@ -1,0 +1,226 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Motus 8B Trimodal Mixture-of-Transformers (motus-robotics/Motus):
+# Wan2.2-5B Video Expert + Qwen3-VL Understanding Expert + 641M Action Expert.
+
+# Model Identity and Architecture
+pretrained_model_name_or_path: 'motus-robotics/Motus'
+model_name: motus
+model_type: 'JOINT'
+# Supported UniDiffuser inference modes:
+#   JOINT: joint video + action denoising (tau_v, tau_a evolve together)
+#   WORLD_MODEL: video generation conditioned on actions (tau_a = 0)
+#   VLA: action generation conditioned on observation (tau_v = 0 / fixed)
+supported_types: ['JOINT', 'WORLD_MODEL', 'VLA']
+
+# Modules (import paths) and their architecture.
+transformer_class: maxtext.m3.models.motus.modeling_motus.MotusMoTTransformer
+vae_class: maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan
+transformer_config:
+  # Video expert (Wan2.2-TI2V-5B)
+  patch_size: [1, 2, 2]
+  in_channels: 48
+  out_channels: 48
+  wan_dim: 3072
+  wan_ffn_dim: 14336
+  wan_num_heads: 24
+  num_layers: 30
+  freq_dim: 256
+  text_dim: 4096
+  qk_norm: True
+  cross_attn_norm: True
+  wan_eps: 1.0e-6
+  # Action expert (~641M)
+  action_expert_dim: 1024
+  action_expert_ffn_dim: 4096
+  state_dim: 14
+  action_dim: 14
+  action_chunk_size: 16
+  num_registers: 4
+  action_eps: 1.0e-5
+  training_mode: 'finetune'
+  # Understanding expert (Qwen3-VL-2B adapter + MoT blocks)
+  und_expert_dim: 512
+  und_expert_ffn_dim: 2048
+  vlm_input_dim: 2048
+  vlm_projector_type: 'mlp3x_silu'
+  und_eps: 1.0e-5
+vae_config:
+  base_dim: 160
+  decoder_base_dim: 256
+  z_dim: 48
+  dim_mult: [1, 2, 4, 4]
+  num_res_blocks: 2
+  attn_scales: []
+  temperal_downsample: [False, True, True]
+  is_residual: True
+  in_channels: 12
+  out_channels: 12
+  patch_size: 2
+  scale_factor_temporal: 4
+  scale_factor_spatial: 16
+  # Per-channel latent statistics (z_dim=48 entries) from Wan2.2-TI2V-5B VAE.
+  latents_mean: [
+    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557, -0.1382, 0.0542, 0.2813, 0.0891,
+    0.157, -0.0098, 0.0375, -0.1825, -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
+    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.123, -0.0313, -0.1649, 0.0117, 0.0723,
+    -0.2839, -0.2083, -0.052, 0.3748, 0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+  ]
+  latents_std: [
+    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.499, 0.4818, 0.5013, 0.8158, 1.0344, 0.5894, 1.0901,
+    0.6885, 0.6165, 0.8454, 0.4978, 0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093, 0.5709, 0.6065, 0.6415, 0.4944,
+    0.5726, 1.2042, 0.5458, 1.6887, 0.3971, 1.06, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+  ]
+
+# Model dtypes (time embedders, norms, and AdaLN modulation tables stay float32)
+weights_dtype: 'bfloat16'
+activations_dtype: 'bfloat16'
+
+# VAE parameters
+vae_weights_dtype: 'float32'
+vae_dtype: 'float32'
+replicate_vae: False
+vae_decode_chunk: 1
+vae_encode_chunk: 4
+vae_spatial: -1
+
+# Noise Scheduler parameters
+scheduler_dtype: 'float32'
+use_experimental_scheduler: True
+flow_shift: 5.0
+prediction_type: "flow_prediction"
+guidance_scale: 1.0
+guidance_rescale: 0.0
+
+# Execution & Attention parameters
+precision: "DEFAULT"
+scan_layers: False
+scan_diffusion_loop: False
+jit_initializers: True
+from_pt: True
+split_head_dim: True
+attention: 'flash'
+use_base2_exp: True
+ulysses_shards: -1
+ulysses_attention_chunks: 1
+flash_min_seq_length: 4096
+dropout: 0.0
+mask_padding_tokens: True
+attention_sharding_uniform: True
+norm_num_groups: 32
+remat_policy: "NONE"
+names_which_can_be_saved: []
+names_which_can_be_offloaded: []
+enable_jax_named_scopes: False
+use_batched_text_encoder: False
+quantization: ''
+
+flash_block_sizes:
+  block_q: 512
+  block_kv_compute: 512
+  block_kv: 512
+  block_q_dkv: 512
+  block_kv_dkv: 512
+  block_kv_dkv_compute: 512
+  block_q_dq: 512
+  block_kv_dq: 512
+  use_fused_bwd_kernel: False
+
+# Inference & Generation parameters (Motus RobotWin defaults: 384x320, 8 predicted frames, 10 steps)
+prompt_file: ""
+prompt: "Pick up the bottle and place it on the table."
+negative_prompt: ""
+do_classifier_free_guidance: False
+height: 384
+width: 320
+num_frames: 9
+num_inference_steps: 10
+fps: 10
+seed: 0
+
+# Device, Mesh Topology & SPMD Partitioning
+hardware: 'tpu'
+skip_jax_distributed_system: False
+jax_cache_dir: ''
+mesh_axes: ['data', 'fsdp', 'context', 'tensor']
+logical_axis_rules: [
+  ['batch', ['data', 'fsdp']],
+  ['activation_batch', ['data', 'fsdp']],
+  ['activation_self_attn_heads', ['context', 'tensor']],
+  ['activation_self_attn_q_length', null],
+  ['activation_self_attn_kv_length', null],
+  ['activation_cross_attn_heads', null],
+  ['activation_cross_attn_q_length', ['context', 'tensor']],
+  ['activation_cross_attn_kv_length', null],
+  ['activation_length', 'context'],
+  ['activation_kv_length', null],
+  ['activation_heads', 'tensor'],
+  ['activation_kv', null],
+  ['activation_embed', null],
+  ['mlp', 'tensor'],
+  ['embed', ['context', 'fsdp']],
+  ['heads', 'tensor'],
+  ['norm', 'tensor'],
+  ['conv_batch', ['data', 'context', 'fsdp']],
+  ['out_channels', 'tensor'],
+  ['conv_out', 'context'],
+]
+vae_logical_axis_rules: [
+  ['activation_batch', 'redundant'],
+  ['activation_length', 'vae_spatial'],
+  ['activation_heads', null],
+  ['activation_kv_length', null],
+  ['embed', null],
+  ['heads', null],
+  ['norm', null],
+  ['conv_batch', 'redundant'],
+  ['out_channels', 'vae_spatial'],
+  ['conv_out', 'vae_spatial'],
+  ['conv_in', 'vae_spatial'],
+]
+
+data_sharding: [['data', 'fsdp', 'context', 'tensor']]
+dcn_data_parallelism: 1
+dcn_fsdp_parallelism: 1
+dcn_context_parallelism: -1
+dcn_tensor_parallelism: 1
+ici_data_parallelism: 1
+ici_fsdp_parallelism: 1
+ici_context_parallelism: -1
+ici_tensor_parallelism: 1
+allow_split_physical_axes: False
+compile_topology_num_slices: -1
+num_slices: 1
+quantization_local_shard_count: 1
+per_device_batch_size: 1.0
+
+# Checkpoint, Paths & Orbax
+run_name: ''
+base_output_directory: ""
+checkpoint_directory: ""
+output_dir: ""
+checkpoint_every: -1
+checkpoint_dir: ""
+save_final_checkpoint: False
+save_config_to_gcs: False
+enable_single_replica_ckpt_restoring: False
+aot_cache_dir: ""
+revision: ""
+
+# Profiling
+enable_profiler: False
+skip_first_n_steps_for_profiler: 1
+profiler_steps: 1
