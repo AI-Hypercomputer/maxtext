@@ -293,16 +293,26 @@ class LeafSpecsAndMismatchesTest(unittest.TestCase):
     self.assertTrue(mismatches[2].startswith("shape/dtype mismatch: both"))
     self.assertTrue(mismatches[3].startswith("shape mismatch: shared"))
 
-  def test_weights_public_exports_match_m1_contract(self):
+  def test_weights_public_exports_match_m2_contract(self):
     expected_exports = {
+        "Family",
         "Layout",
+        "LayoutRule",
         "LeafSpec",
+        "ModelSpec",
         "Names",
         "PlanError",
         "ScanInfo",
+        "canonicalize_scanned_key",
         "flatten_leaves",
+        "flatten_leaves_with_paths",
+        "has_rules",
         "leaf_specs",
+        "ops",
+        "rules",
+        "rules_for",
         "spec_mismatches",
+        "src_rule",
     }
     self.assertEqual(set(weights.__all__), expected_exports)
 

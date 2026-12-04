@@ -14,24 +14,44 @@
 
 """Consolidated weight conversion: rules, planner, and converters shared by every use case."""
 
+from maxtext.weights import models
+from maxtext.weights import ops
+from maxtext.weights import rules
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import (
     Layout,
+    LayoutRule,
     LeafSpec,
     Names,
     ScanInfo,
+    canonicalize_scanned_key,
     flatten_leaves,
+    flatten_leaves_with_paths,
     leaf_specs,
     spec_mismatches,
 )
+from maxtext.weights.rules import Family, ModelSpec, src_rule
+
+has_rules = models.has_rules
+rules_for = models.rules_for
 
 __all__ = [
+    "Family",
     "Layout",
+    "LayoutRule",
     "LeafSpec",
+    "ModelSpec",
     "Names",
     "PlanError",
     "ScanInfo",
+    "canonicalize_scanned_key",
     "flatten_leaves",
+    "flatten_leaves_with_paths",
+    "has_rules",
     "leaf_specs",
+    "ops",
+    "rules",
+    "rules_for",
     "spec_mismatches",
+    "src_rule",
 ]
