@@ -410,6 +410,34 @@ class DotProductAttentionTest(parameterized.TestCase):
     out = np.asarray(_attend(q, k, v, "dot_product", attention_mask=jnp.asarray(keep)))
     np.testing.assert_array_equal(out[1], 0)
 
+  def test_wan_flash_fallback_with_prescaled_key(self):
+    """`key_prescaled` k (softmax scale folded into the k norm) is not scaled again when wan_flash falls back."""
+    q, k, v = _attn_qkv(64, head_dim=16, kv_len=48)
+    scale = q.shape[-1] ** -0.5
+    # use_memory_efficient_attention routes "wan_flash" to the dot-product fallback (runs on CPU).
+    out = _attend(q, k * scale, v, "wan_flash", use_memory_efficient_attention=True, key_prescaled=True)
+    np.testing.assert_allclose(np.asarray(out), _attn_reference(q, k, v), rtol=1e-4, atol=1e-4)
+
+
+class TrainingHelpersTest(unittest.TestCase):
+  """Model pieces used by the training-perf path that run on CPU."""
+
+  def test_bf16_cotangent_barrier_is_identity(self):
+    x = jax.random.normal(jax.random.key(0), (2, 8, 16), jnp.bfloat16)
+    barrier = transformer_wan._bf16_cotangent_barrier  # pylint: disable=protected-access
+    np.testing.assert_array_equal(np.asarray(barrier(x)), np.asarray(x))
+    w = jax.random.normal(jax.random.key(1), x.shape, jnp.float32)
+    grad = jax.grad(lambda x: jnp.sum(barrier(x).astype(jnp.float32) * w))(x)
+    np.testing.assert_array_equal(np.asarray(grad), np.asarray(w.astype(jnp.bfloat16)))
+
+  def test_ffn_seq_chunks_match_unchunked(self):
+    x = jax.random.normal(jax.random.key(0), (2, 12, 16))
+    whole = transformer_wan.WanFeedForward(rngs=nnx.Rngs(0), dim=16, inner_dim=32, activation_fn="gelu-approximate")
+    chunked = transformer_wan.WanFeedForward(
+        rngs=nnx.Rngs(0), dim=16, inner_dim=32, activation_fn="gelu-approximate", seq_chunks=3
+    )
+    np.testing.assert_allclose(np.asarray(chunked(x)), np.asarray(whole(x)), rtol=1e-6, atol=1e-6)
+
 
 @pytest.mark.tpu_only
 class TpuFlashAttentionTest(parameterized.TestCase):

@@ -103,6 +103,8 @@ attention: 'flash'
 use_base2_exp: True
 ulysses_shards: -1
 ulysses_attention_chunks: 1
+ffn_seq_chunks: 1
+pad_tokens_for_wan_flash: True
 flash_min_seq_length: 4096
 dropout: 0.0
 mask_padding_tokens: True
