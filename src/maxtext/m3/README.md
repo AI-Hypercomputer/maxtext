@@ -34,7 +34,7 @@ For the motivation, design rationale, and alternatives considered, see the
 ```text
 m3/
   core/      # RoPE, sharding, interfaces, checkpoint, data — only what NNX lacks
-  infra/     # remat, scan, quantization, offload — applied after construction
+  infra/     # remat, pipeline, scan, quantization, offload — applied after construction
   configs/   # slim Pydantic config types, model configs (e.g. glm5_3_flash_config) + base.yml
   models/    # one directory per model family + create_model dispatch
   train/     # m3's own training loop (one of two supported drivers)
@@ -139,8 +139,9 @@ path regexes or heuristics, and nothing re-shards a parameter after it is create
 | :---- | :---- | :---- |
 | Which logical axis each tensor dimension carries | the model, as `*_metadata={"out_sharding": s(name, axes)}` on every parameter and `s.constrain(x, name, axes)` on key activations | — |
 | Which mesh axis a logical axis lands on | one strategy class per parallelism scheme: `core.sharding.DefaultSharding` (`fsdp` × `fsdp_transpose` × `context` × `expert` over `embed`, where `fsdp_transpose` is an extra FSDP factor; `tensor` and `tensor_sequence` over `heads`, `kv_heads`, `mlp`, `vocab`; `context` over `length`; `context` and `tensor_sequence` over `norm_length`, using `tensor_sequence` instead of `tensor` for Megatron SP; batch over `data` × `fsdp` × `fsdp_transpose` × `expert`) | — |
-| Mesh shape | `core.sharding.mesh_from_config` → `create_mesh` | `ici_{data,fsdp,fsdp_transpose,context,tensor,tensor_sequence,expert}_parallelism`, `dcn_*`, `custom_mesh` (`hybrid_ring_64x4`, `hybrid_ring_32x8`), `allow_split_physical_axes`, `optimize_mesh_for_tpu_v6e` |
-| Auto vs explicit sharding | `create_mesh(explicit=)`; `constrain` and `out_sharding` dispatch on the mesh in scope | `shard_mode` (`auto`, the default, or `explicit` on models that wire `out_sharding` — `qwen3` today) |
+| Mesh shape | `core.sharding.mesh_from_config` → `create_mesh` | `ici_{data,fsdp,fsdp_transpose,context,tensor,tensor_sequence,expert}_parallelism`, `ici_pipeline_parallelism` (the `stage` axis), `dcn_*`, `custom_mesh` (`hybrid_ring_64x4`, `hybrid_ring_32x8`), `allow_split_physical_axes`, `optimize_mesh_for_tpu_v6e` |
+| Pipeline parallelism over `stage` | `infra.pipeline.maybe_apply_pipeline`, a post-construction transform (below) | `num_pipeline_microbatches`, `num_pipeline_repeats`, `num_layers_per_pipeline_stage`, `pipeline_fsdp_ag_once`, ... |
+| Auto vs explicit sharding | `create_mesh(explicit=)`; `constrain` and `out_sharding` dispatch on the mesh in scope | `shard_mode` (`auto`, the default, or `explicit` on models that wire `out_sharding` — `qwen3` today when `stage == 1`) |
 | Input batch layout | the driver asks the strategy (`train/loop.py::batch_spec`) | — |
 
 Parameters are placed by Flax from their metadata the moment they are created, under whatever mesh
@@ -165,11 +166,42 @@ because stock `nnx.RMSNorm` does not accept `reduced`-tagged scale operands).
 A model with a novel axis subclasses `DefaultSharding` and delegates the rest; a driver that wants
 another scheme passes `sharding=` to `create_model` (or `sharding_from_config(config)`). m3 does not
 read `logical_axis_rules`: the strategy class is the rule table, typed and conflict-checked. Legacy
-parallelism settings m3 does not implement (`pipeline`, `sequence`, `context_usp_ulysses`,
+parallelism settings m3 does not implement (`sequence`, `context_usp_ulysses`,
 `context_autoregressive`, `autoregressive`, `diloco`, `custom_mesh_and_rule*`, non-`all_gather`
 `context_parallel_strategy`, and `context_parallel_load_balance=True` when `context > 1`) and mesh
 axes a selected model's `Sharding` does not partition are refused with the field named rather than
 ignored.
+
+### Pipeline parallelism
+
+A layer-stacking concern, so a transform rather than a rule (design doc: "the model defines layers;
+the training infrastructure decides whether to stack them sequentially, scan them, or pipeline
+them"). `mesh_from_config` sizes the `stage` axis from `ici_pipeline_parallelism` ×
+`dcn_pipeline_parallelism`, and when it is larger than one `infra.pipeline.maybe_apply_pipeline`
+replaces the model's `nnx.Sequential` of decoder layers with `PipelinedLayers`: the layers grouped
+into stage bodies (scanned per stage under `scan_layers`), stacked on a leading `[stages]` axis
+(`[repeats, stages]` for a circular pipeline) sharded over `stage`, and run with the GPipe
+(`num_pipeline_repeats=1`) or circular schedule ported from legacy `layers/pipeline.py`: microbatches
+flow through the stages one iteration at a time, each iteration a `jax.vmap` over the stages, with
+`ppermute` shifting activations between them and per-stage buffers (`state_io`, `shift`,
+`circ_storage`) carrying the microbatches. Each stage runs the model's own layer class unchanged,
+and the layer's `batch` constraints apply inside the stage, so `DefaultSharding` names `stage` in no
+rule. Parameter paths keep one stage body's layout under the leading axes, as legacy pipelined
+checkpoints have them.
+
+The schedule reads legacy's fields (`num_pipeline_microbatches`, `num_pipeline_repeats`,
+`num_layers_per_pipeline_stage`, `pipeline_delay_activation_forwarding`, `scan_pipeline_iterations`,
+`set_remat_policy_on_pipeline_iterations`) with legacy's defaults. `pipeline_fsdp_ag_once` all-gathers
+the stage weights over `fsdp` and `fsdp_transpose` once before the iteration loop instead of inside
+every iteration. Not yet: the per-repeat weight prefetch of legacy's `NNXCircularPipeline`
+(`pipeline_fsdp_ag_per_repeat` and its `pipeline_bsw_*` options), nested stage/repeat scan/remat
+knobs (`scan_layers_per_stage`, `scan_pipeline_repeats`, `set_remat_policy_on_layers_per_stage`),
+pipelining only a prefix of the stack (`pipeline_parallel_layers`), stage bodies with non-parameter
+state (RNG streams), and combining `stage > 1` with `shard_mode=explicit`, `context > 1`, or
+`tensor_sequence > 1` — all refused with the field named. Outside the pipelined stack -- embedding,
+final norm, logits -- the batch follows the `batch` rule, which does not name `stage`, so those run
+replicated across the stages; giving them `stage` as data parallelism without clashing with the
+per-stage `vmap` is future work.
 
 Today `qwen3` is fully annotated; Qwen3-VL inherits the decoder, MLP and embedding annotations but
 its hand-rolled attention and vision tower are not yet sharded; GLM-5.3-Flash and Wan carry their

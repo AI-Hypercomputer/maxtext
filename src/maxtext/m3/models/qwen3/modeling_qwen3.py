@@ -432,7 +432,7 @@ def check_construction_mesh() -> None:
   """
   mesh = jax.sharding.get_abstract_mesh()
   if not mesh.empty:
-    check_mesh(mesh, m3_sharding.DEFAULT_SHARDING_AXES)
+    check_mesh(mesh, m3_sharding.MESH_AXIS_NAMES)
 
 
 class Qwen3Model(nnx.Module):

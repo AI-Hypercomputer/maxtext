@@ -279,7 +279,11 @@ def _replace_child(model: nnx.Module, path: tuple, replacement: nnx.Module) -> N
 
 def apply_scan(model: nnx.Module, *, param_scan_axis: int) -> nnx.Module:
   """Replaces every `nnx.Sequential` in `model` with its scanned form, in place."""
-  containers = [(path, node) for path, node in nnx.iter_graph(model) if isinstance(node, nnx.Sequential)]
+  containers = [
+      (path, node)
+      for path, node in nnx.iter_graph(model)
+      if isinstance(node, nnx.Sequential) and not getattr(node, "_is_pipelined", False)
+  ]
   for path, container in containers:
     replacement = scan_layers(container, param_scan_axis=param_scan_axis)
     if not path:

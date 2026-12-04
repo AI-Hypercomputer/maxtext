@@ -26,7 +26,9 @@ fields consumed by `maxtext.optimizers.optimizers.get_optimizer`,
 `gradient_clipping_threshold`, `init_weights_seed`, the precision fields
 `matmul_precision` and `quantization`, the mesh and sharding fields consumed
 by `maxtext.m3.core.sharding.mesh_from_config` and `sharding_from_config`
-(`ici_*_parallelism`, `dcn_*_parallelism`, `shard_mode`),
+(`ici_*_parallelism`, `dcn_*_parallelism`, `shard_mode`), the pipeline fields
+consumed by `maxtext.m3.infra.pipeline.schedule_from_config` when the mesh has
+more than one `stage` (`num_pipeline_microbatches`, `num_pipeline_repeats`, ...),
 and the profiler fields consumed by `maxtext.common.profiler.Profiler`
 (`profiler`, `skip_first_n_steps_for_profiler`, `profiler_steps`, ...). The
 trace is written under `config.tensorboard_dir`. `gradient_accumulation_steps > 1`,
@@ -36,11 +38,11 @@ over the mesh are rejected rather than emulated.
 `setup_model` is where infrastructure is composed, in the order every m3
 driver follows:
 
-    construct -> scan -> remat -> quantize -> named scopes -> optimizer -> host offload
+    construct -> pipeline -> scan -> remat -> quantize -> named scopes -> optimizer -> host offload
 
 Each transform is a function from `maxtext.m3.infra`. Named scopes always
-apply; the others read one config field and are a no-op when that field is
-off. Models never see any of it.
+apply; the others read one config field (the mesh's `stage` axis, for the
+pipeline) and are a no-op when that field is off. Models never see any of it.
 
 Precision follows legacy MaxText: `weight_dtype` (float32 master weights)
 and `dtype` (bfloat16 compute) are applied by the model at construction;
@@ -92,6 +94,7 @@ from maxtext.m3.core.sharding import (
     project_spec_to_mesh,
     sharding_from_config,
 )
+from maxtext.m3.infra import pipeline as m3_pipeline
 from maxtext.m3.infra import quantization
 from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.infra import scan as m3_scan
@@ -114,14 +117,17 @@ def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[n
 
   Must run inside `jax.set_mesh(mesh)`. The model places its parameters from
   `sharding` (or its own default strategy when `sharding` is `None`) as it is
-  constructed. Scan comes before quantization, which records module paths and
-  so must see the final structure; quantization traces one forward pass of the
-  training shape. Named scopes come after both: they only label ops, and scan
-  needs identical layer classes. The optimizer comes last, as it must see the
-  final model.
+  constructed. The pipeline comes first: it groups the layers into stages,
+  scanning each stage's layers itself when `scan_layers` is set, so scan has
+  nothing left to do after it. Scan and remat come before quantization, which
+  records module paths and so must see the final structure; quantization traces
+  one forward pass of the training shape. Named scopes come after all of them:
+  they only label ops, and pipeline and scan need identical layer classes. The
+  optimizer comes last, as it must see the final model.
   """
   create_kw = {"sharding": sharding} if sharding is not None else {}
   model = m3_models.create_model(config, mesh, rngs=nnx.Rngs(config.init_weights_seed), **create_kw)
+  model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=getattr(model, "sharding", None) or sharding)
   model = m3_scan.maybe_apply_scan(model, config)
   model = m3_remat.maybe_apply_remat(model, config)
   sharding_obj = sharding or sharding_from_config(config)
