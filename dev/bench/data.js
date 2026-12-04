@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796347528698,
+  "lastUpdate": 1796358293849,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -83154,6 +83154,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1859.4890000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 364,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Leilei Wu",
+            "username": "uwlei",
+            "email": "lewu@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "0c5752f51ceef0d31e2b06c5efbe7e41675adef7",
+          "message": "Subclass indexer_losses from nnx.Intermediate for fsdp_prefetch support.\n\n`indexer_losses` previously inherited directly from `nnx.Variable` to work around an older `_apply_layers_sequentially` filter that dropped `nnx.Intermediate` (later fixed to exclude only `nnx.RngState`). Because `fsdp_prefetch` splits only `nnx.Intermediate` (and its subclasses) inside `layer_pure`, scanned MLA/CSA models with `prefetch_fsdp_weights=True` silently dropped `indexer_losses`, yielding zero indexer loss and zero Indexer gradients.\n\nMake `indexer_losses` subclass `nnx.Intermediate` (matching `mtp_losses` and `mtp_acceptance`). `train.py` already pops `indexer_losses` before the generic `nnx.pop(model, nnx.Intermediate)` call, and pipeline/cleanup `nnx.Intermediate` filters now handle `indexer_losses` uniformly.\n\nPiperOrigin-RevId: 1035872163",
+          "timestamp": "2026-12-04T01:37:34Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/0c5752f51ceef0d31e2b06c5efbe7e41675adef7"
+        },
+        "date": 1796358292483,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 234.30699999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 52.06999999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1470.923,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 156.92199999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.154,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1839.9080000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 330,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1300.8300000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.542,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1865.0760000000005,
             "unit": "sec"
           },
           {
