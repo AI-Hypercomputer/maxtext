@@ -81,6 +81,7 @@ from maxtext.common.gcloud_stub import vertex_tensorboard_modules
 from maxtext.common import metric_logger
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
@@ -1815,8 +1816,13 @@ def main(argv: Sequence[str]) -> None:
   config, recorder = initialize(argv)
   record_goodput(recorder, RECORD_JOB_START_TIME)
   train_func = get_train_func(config, recorder, argv)
-  with maybe_monitor_goodput(config):
-    train_func()
+  try:
+    with maybe_monitor_goodput(config):
+      train_func()
+  finally:
+    # Explicitly close data iterators before interpreter shutdown so worker
+    # processes do not fall back to exit hooks.
+    multihost_dataloading.cleanup_all_iterators()
 
 
 if __name__ == "__main__":

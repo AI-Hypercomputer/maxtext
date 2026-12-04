@@ -681,6 +681,108 @@ class MultihostDataloadingTest(parameterized.TestCase):
     multihost_dataloading._terminate_iterator_workers(grain_it)
     self.assertTrue(grain_it._workers[0].terminated)
 
+  def test_multihost_iterator_close_is_idempotent_and_reset_rearms(self):
+    """Closing a MultiHostDataLoadIterator twice only closes its inner iterator once."""
+
+    class CountingClosableIterator:
+
+      def __init__(self):
+        self.close_calls = 0
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return np.zeros((len(jax.devices()), 1), dtype=np.int32)
+
+      def close(self):
+        self.close_calls += 1
+
+    class CountingDataloader:
+
+      def __init__(self):
+        self.iterators = []
+
+      def __iter__(self):
+        it = CountingClosableIterator()
+        self.iterators.append(it)
+        return it
+
+    loader = CountingDataloader()
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator(loader, self.mesh)
+    self.assertIn(mh_iter, multihost_dataloading._GLOBAL_MULTIHOST_ITERATORS)
+
+    # First close shuts down the underlying iterator and unregisters the wrapper.
+    mh_iter.close()
+    self.assertEqual(loader.iterators[0].close_calls, 1)
+    self.assertNotIn(mh_iter, multihost_dataloading._GLOBAL_MULTIHOST_ITERATORS)
+
+    # Second direct close and global cleanup are no-ops.
+    mh_iter.close()
+    multihost_dataloading.cleanup_all_iterators()
+    self.assertEqual(loader.iterators[0].close_calls, 1)
+
+    # Reset rebuilds the inner iterator and re-registers for future cleanup.
+    mh_iter.reset()
+    self.assertIn(mh_iter, multihost_dataloading._GLOBAL_MULTIHOST_ITERATORS)
+    multihost_dataloading.cleanup_all_iterators()
+    self.assertEqual(loader.iterators[1].close_calls, 1)
+    self.assertNotIn(mh_iter, multihost_dataloading._GLOBAL_MULTIHOST_ITERATORS)
+
+  def test_remote_iterator_and_wrapper_close_are_idempotent(self):
+    """Calling close() twice on RemoteIterator or RemoteIteratorWrapper closes only once."""
+
+    class CountingIterator:
+
+      def __init__(self):
+        self.close_calls = 0
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return np.zeros((4, 1), dtype=np.int32)
+
+      def close(self):
+        self.close_calls += 1
+
+    class CountingLoader:
+
+      def __init__(self):
+        self.iterators = []
+
+      def __iter__(self):
+        it = CountingIterator()
+        self.iterators.append(it)
+        return it
+
+    loader = CountingLoader()
+    remote_it = multihost_dataloading.RemoteIterator(
+        get_ds_fn=lambda dataloading_host_index, dataloading_host_count: loader,
+        preprocessing_fn=lambda dataset: dataset,
+        global_shape=(4, 1),
+        checkpoint_path="",
+    )
+    remote_it.build(_fake_mesh_array([0], local_process=0))
+    self.assertIn(remote_it, multihost_dataloading._GLOBAL_REMOTE_ITERATORS)
+
+    remote_it.close()
+    remote_it.close()
+    self.assertEqual(loader.iterators[0].close_calls, 1)
+    self.assertNotIn(remote_it, multihost_dataloading._GLOBAL_REMOTE_ITERATORS)
+
+    wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)
+    wrapper._closed = False
+    wrapper.dummy_array = mock.Mock()
+    wrapper.local_iterator = mock.Mock()
+    multihost_dataloading._GLOBAL_REMOTE_ITERATORS.add(wrapper)
+
+    wrapper.close()
+    wrapper.close()
+    multihost_dataloading.cleanup_all_iterators()
+    wrapper.local_iterator.close.assert_called_once_with(wrapper.dummy_array)
+    self.assertNotIn(wrapper, multihost_dataloading._GLOBAL_REMOTE_ITERATORS)
+
 
 if __name__ == "__main__":
   absltest.main()
