@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for typed bidirectional rules, builders, ModelSpec, and Family."""
+"""Tests for typed bidirectional rules, builders, ModelSpec, Family, and src_rule."""
 
 import dataclasses
 import enum
@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from maxtext.weights import errors
+from maxtext.weights import layout
 from maxtext.weights import ops
 from maxtext.weights import rules
 
@@ -31,6 +32,17 @@ from maxtext.weights import rules
 class _FakeDType(str, enum.Enum):
   BF16 = "bfloat16"
   FP8 = "float8_e4m3fn"
+
+
+def _run_manifest(manifest, state):
+  tmp: dict[str, ops.Array] = {}
+  out: dict[str, ops.Array] = {}
+  for r in manifest["rules"]:
+    inputs = tuple(tmp.pop(k) if k.startswith(ops.TMP_KEY_PREFIX) else state[k] for k in r["source_keys"])
+    for k, v in zip(r["target_keys"], ops.execute(r["ops"], np, inputs), strict=True):
+      (tmp if k.startswith(ops.TMP_KEY_PREFIX) else out)[k] = v
+  assert not tmp, f"Dangling tmp keys: {tmp.keys()}"
+  return out
 
 
 class BuildersAndMetadataTest(unittest.TestCase):
@@ -202,6 +214,188 @@ class ModelSpecTest(unittest.TestCase):
           self._base_cfg(weight_dtype="float8_e4m3fn", weight_block_size=128, gdn_key_head_dim=64)
       )
     self.assertEqual(ctx.exception.kind, "quant_block_indivisible")
+
+
+class SrcRuleTest(unittest.TestCase):
+
+  def test_one_axis_fusion_without_tmp_and_expert_axis_grouped(self):
+    src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={
+            "params-decoder-layers-norm-scale": layout.LeafSpec((2, 8), np.dtype(np.float32)),
+            "params-extra": layout.LeafSpec((4,), np.dtype(np.float32)),
+        },
+        rules=(
+            layout.LayoutRule(
+                ("params-decoder-layers_0-norm-scale", "params-decoder-layers_1-norm-scale"),
+                ("params-decoder-layers-norm-scale",),
+                ({"stack": {"axis": 0}},),
+            ),
+        ),
+        expert_axis_grouped=True,
+    )
+    fam_rules = [
+        rules.WeightRenaming("params-decoder-layers_0-norm-scale", "model.layers.0.norm.weight"),
+        rules.WeightRenaming("params-decoder-layers_1-norm-scale", "model.layers.1.norm.weight"),
+        rules.Drop(layout.Names.MAXTEXT, "params-extra", "unused"),
+        rules.Drop(layout.Names.MAXTEXT, "params-absent", "optional absent", optional=True),
+        rules.Drop(layout.Names.HF, "lm_head.weight", "tied to embed", optional=True),
+    ]
+    manifest = rules.src_rule(fam_rules, src, allow_extensions=False)
+    self.assertTrue(manifest["expert_axis_grouped"])
+    self.assertEqual(manifest["dropped_keys"], ["params-extra"])
+    self.assertEqual(len(manifest["rules"]), 1)
+    self.assertEqual(manifest["rules"][0]["source_keys"], ["params-decoder-layers-norm-scale"])
+    self.assertEqual(manifest["rules"][0]["target_keys"], ["model.layers.0.norm.weight", "model.layers.1.norm.weight"])
+    self.assertFalse(any(k.startswith(ops.TMP_KEY_PREFIX) for k in manifest["rules"][0]["target_keys"]))
+
+  def test_optional_maxtext_drop_is_omitted_without_source_leaves(self):
+    fam_rules = [
+        rules.WeightRenaming("params-a", "hf.a"),
+        rules.Drop(layout.Names.MAXTEXT, "params-inactive", "inactive tower", optional=True),
+        rules.Drop(layout.Names.MAXTEXT, "params-unused", "unused"),
+    ]
+    manifest = rules.src_rule(fam_rules, layout.Layout(names=layout.Names.MAXTEXT, leaves=None))
+    self.assertEqual(manifest["dropped_keys"], ["params-unused"])
+
+  def test_scanned_m_to_1_and_two_axis_chains_pass_allow_extensions_false(self):
+    rng = np.random.default_rng(23)
+    wi_0_key = "params-decoder-layers-global_layer-mlp-routed_experts-wi_0"
+    wi_1_key = "params-decoder-layers-global_layer-mlp-routed_experts-wi_1"
+    local_key = "params-decoder-layers-local_layers-norm-scale"
+    # scan_axis=1 layouts: global_layer is (E, blocks, emb, moe); 2-axis local_layers is (D, blocks, slots).
+    stored = {
+        wi_0_key: rng.standard_normal((2, 2, 4, 6)).astype(np.float32),
+        wi_1_key: rng.standard_normal((2, 2, 4, 6)).astype(np.float32),
+        local_key: rng.standard_normal((8, 2, 3)).astype(np.float32),
+    }
+    leaves = {k: layout.LeafSpec(v.shape, v.dtype) for k, v in stored.items()}
+    scan = layout.ScanInfo(num_layers=8, cycle=4, scan_axis=1)
+    src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves=leaves,
+        rules=scan.layout_rules(leaves),
+        expert_axis_grouped=True,
+    )
+    fam_rules: list[rules.Rule] = [
+        rules.WeightConverter(
+            (
+                f"params-decoder-layers_{i}-mlp-routed_experts-wi_0",
+                f"params-decoder-layers_{i}-mlp-routed_experts-wi_1",
+            ),
+            f"model.layers.{i}.mlp.experts.gate_up_proj",
+            [rules.Concat(axis=2, sizes=(6, 6)), rules.Transpose((0, 2, 1))],
+        )
+        for i in (3, 7)
+    ]
+    fam_rules.extend(
+        rules.WeightRenaming(f"params-decoder-layers_{i}-norm-scale", f"model.layers.{i}.norm.weight")
+        for i in (0, 1, 2, 4, 5, 6)
+    )
+    manifest = rules.src_rule(fam_rules, src, allow_extensions=False)
+    self.assertTrue(any(k.startswith(ops.TMP_KEY_PREFIX) for r in manifest["rules"] for k in r["target_keys"]))
+
+    hf_out = _run_manifest(manifest, stored)
+    self.assertEqual(len(hf_out), 8)
+    for block, layer in enumerate((3, 7)):
+      fused = np.concatenate([stored[wi_0_key][:, block], stored[wi_1_key][:, block]], axis=2)
+      np.testing.assert_array_equal(hf_out[f"model.layers.{layer}.mlp.experts.gate_up_proj"], fused.transpose(0, 2, 1))
+    for block in range(2):
+      for slot in range(3):
+        np.testing.assert_array_equal(
+            hf_out[f"model.layers.{4 * block + slot}.norm.weight"], stored[local_key][:, block, slot]
+        )
+
+    restored = _run_manifest(ops.invert_manifest(manifest), hf_out)
+    self.assertEqual(set(restored), set(stored))
+    for key, value in stored.items():
+      np.testing.assert_array_equal(restored[key], value, err_msg=key)
+
+  def test_tie_semantics_and_extension_gating(self):
+    src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={
+            "params-a": layout.LeafSpec((4, 4), np.dtype(np.float32)),
+            "params-dup": layout.LeafSpec((4, 4), np.dtype(np.float32)),
+        },
+    )
+    fam_rules = [
+        rules.WeightRenaming("params-a", "hf.a"),
+        rules.Tie(layout.Names.MAXTEXT, "params-dup", "params-a"),
+        rules.Tie(layout.Names.MAXTEXT, "params-missing-tie", "params-a"),
+        rules.Tie(layout.Names.HF, "hf.a_copy", "hf.a"),
+    ]
+    manifest = rules.src_rule(fam_rules, src, allow_extensions=False)
+    self.assertEqual(manifest["tied_keys"], [])
+    self.assertEqual(manifest["dropped_keys"], ["params-dup"])
+    self.assertEqual([r["target_keys"] for r in manifest["rules"]], [["hf.a"], ["hf.a_copy"]])
+
+    # Add op gated by allow_extensions=False.
+    add_rules = [rules.WeightConverter("params-a", "hf.a", [rules.Add(-1.0)])]
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.src_rule(add_rules, src, allow_extensions=False)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    self.assertEqual(len(rules.src_rule(add_rules, src, allow_extensions=True)["rules"]), 1)
+
+    # Partial-rule drop gated by allow_extensions=False.
+    scanned_src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={"params-decoder-layers-w": layout.LeafSpec((2, 4), np.dtype(np.float32))},
+        rules=(
+            layout.LayoutRule(
+                ("params-decoder-layers_0-w", "params-decoder-layers_1-w"),
+                ("params-decoder-layers-w",),
+                ({"stack": {"axis": 0}},),
+            ),
+        ),
+    )
+    partial_rules = [
+        rules.WeightRenaming("params-decoder-layers_0-w", "hf.0"),
+        rules.Drop(layout.Names.MAXTEXT, "params-decoder-layers_1-w", "drop layer 1"),
+    ]
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.src_rule(partial_rules, scanned_src, allow_extensions=False)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    partial_ok = rules.src_rule(partial_rules, scanned_src, allow_extensions=True)
+    self.assertIn("params-decoder-layers_1-w", partial_ok["dropped_keys"])
+
+  def test_src_rule_expert_axis_grouped_false_expands_2d_and_round_trips(self):
+    rng = np.random.default_rng(7)
+    wi_0 = rng.standard_normal((3, 2, 4, 6)).astype(np.float32)  # (experts, blocks, emb, moe)
+    wi_key = "params-decoder-layers-global_layer-mlp-routed_experts-wi_0"
+    leaves = {wi_key: layout.LeafSpec(wi_0.shape, wi_0.dtype)}
+    scan = layout.ScanInfo(num_layers=8, cycle=4, scan_axis=1)
+    src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves=leaves,
+        rules=scan.layout_rules(leaves),
+        expert_axis_grouped=True,
+    )
+    fam_rules = [
+        rules.WeightConverter(
+            f"params-decoder-layers_{i}-mlp-routed_experts-wi_0",
+            f"model.layers.{i}.mlp.experts.gate_proj.weight",
+            [rules.Transpose((0, 2, 1))],
+        )
+        for i in (3, 7)
+    ]
+    manifest = rules.src_rule(fam_rules, src, allow_extensions=False, expert_axis_grouped=False)
+    self.assertFalse(manifest["expert_axis_grouped"])
+    hf_out = _run_manifest(manifest, {wi_key: wi_0})
+    self.assertEqual(len(hf_out), 6)
+    for b_idx, layer in enumerate((3, 7)):
+      for e_idx in range(3):
+        np.testing.assert_array_equal(
+            hf_out[f"model.layers.{layer}.mlp.experts.{e_idx}.gate_proj.weight"],
+            wi_0[e_idx, b_idx].T,
+        )
+    restored = _run_manifest(ops.invert_manifest(manifest), hf_out)
+    np.testing.assert_array_equal(restored[wi_key], wi_0)
+
+    no_leaves_src = layout.Layout(names=layout.Names.MAXTEXT, leaves=None, rules=src.rules, expert_axis_grouped=True)
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.src_rule(fam_rules, no_leaves_src, expert_axis_grouped=False)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
 
 
 if __name__ == "__main__":
