@@ -44,6 +44,7 @@ from maxtext.integration.vllm.hybrid_cache_utils import (
     is_mamba_prefix_caching_enabled,
     maybe_install_tpu_hybrid_coordinator,
     normalize_vllm_input_positions,
+    override_draft_arch_for_maxtext_mtp,
     register_maxtext_hybrid_model_config,
     resolve_layer_kv_cache_indices,
     scatter_layer_kv_caches,
@@ -89,7 +90,7 @@ def next_power_of_two(x: int) -> int:
   return 1 << (x - 1).bit_length()
 
 
-def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters:
+def generate_maxtext_config(vllm_config: VllmConfig, *, is_draft_model: bool = False) -> pyconfig.HyperParameters:
   """Generates a MaxText configuration from a vLLM configuration.
 
   This function takes a vLLM configuration object and translates relevant
@@ -108,7 +109,8 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
     ValueError: If `hf_config_path` is not provided in the vLLM model config.
   """
   if "maxtext_config" in vllm_config.additional_config:
-    overrides = vllm_config.additional_config["maxtext_config"]
+    overrides = dict(vllm_config.additional_config["maxtext_config"])
+    overrides.pop("mtp_hf_checkpoint_path", None)
   else:
     overrides = {}
 
@@ -215,6 +217,17 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
   if is_mamba_prefix_caching_enabled(cache_config, getattr(vllm_config, "model_config", None)):
     overrides["gdn_mamba_block_size"] = cache_config.block_size
 
+  # Propagate speculative token count so GDN and batched RPA size verify windows properly.
+  spec_config = getattr(vllm_config, "speculative_config", None)
+  num_spec_tokens = getattr(spec_config, "num_speculative_tokens", 0) if spec_config is not None else 0
+  if isinstance(num_spec_tokens, int) and num_spec_tokens > 0:
+    overrides.setdefault("vllm_num_spec_tokens", num_spec_tokens)
+
+  if is_draft_model:
+    # Standalone MTP draft model builds only MultiTokenPredictionBlock (never restores trunk weights).
+    overrides["mtp_num_layers"] = 1
+    overrides["load_parameters_path"] = ""
+
   maxtext_config = pyconfig.initialize(argv_list, **overrides)
   return maxtext_config
 
@@ -317,6 +330,7 @@ class MaxTextForCausalLM(nnx.Module):
     """
     self.vllm_config = vllm_config
     self.cfg = vllm_config.model_config
+    override_draft_arch_for_maxtext_mtp(vllm_config)
     self.maxtext_config = _maxtext_config_for(vllm_config)
     validate_hybrid_detection(self.maxtext_config.decoder_block, get_hf_text_config(self.cfg))
     self.multimodal_handler = get_multimodal_handler(self.maxtext_config.model_name)
@@ -473,6 +487,14 @@ class MaxTextForCausalLM(nnx.Module):
 
       # To be compatible with vLLM, we reshape to (batch * seq, dim).
       hidden = hidden.reshape((-1, hidden.shape[-1]))
+      if getattr(self.vllm_config, "speculative_config", None) is not None:
+        spec_method = getattr(self.vllm_config.speculative_config, "method", None)
+        decoder = getattr(self.model, "decoder", None)
+        if spec_method == "mtp" and decoder is not None and hasattr(decoder, "decoder_norm"):
+          normed_hidden = decoder.decoder_norm(hidden)
+          aux_hidden_states = [normed_hidden.reshape((-1, normed_hidden.shape[-1]))]
+        else:
+          aux_hidden_states = [hidden]
 
     return kv_caches, hidden, aux_hidden_states, expert_indices
 
@@ -798,10 +820,17 @@ def patch_pallas_tpu_reciprocal():
 
   TODO: Remove once post-training moves to JAX >= 0.11.2.
   """
-  if hasattr(pltpu, "reciprocal") or not hasattr(pl, "reciprocal"):
-    return
-  pltpu.reciprocal = pl.reciprocal
-  max_logging.log("Aliased pltpu.reciprocal to pl.reciprocal for JAX < 0.11.2 compatibility.")
+  import warnings  # pylint: disable=import-outside-toplevel
+
+  with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    for attr in ("reciprocal", "DeviceIdType", "semaphore_signal", "semaphore_wait"):
+      if not hasattr(pltpu, attr) and hasattr(pl, attr):
+        setattr(pltpu, attr, getattr(pl, attr))
+        max_logging.log(f"Aliased pltpu.{attr} to pl.{attr} for JAX < 0.11.2 compatibility.")
+    if not hasattr(pltpu, "annotate"):
+      pltpu.annotate = lambda ref, **kwargs: ref
+      max_logging.log("Added no-op pltpu.annotate shim for JAX < 0.11.2 compatibility.")
 
 
 def patch_raiden_worker_h2d():
