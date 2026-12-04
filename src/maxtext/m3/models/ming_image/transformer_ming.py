@@ -486,6 +486,7 @@ class MingImageTransformer(nnx.Module):
       cap_mask: Optional[Array],
       cap_feats_2: Optional[Array] = None,
       cap2_mask: Optional[Array] = None,
+      ref_latents: Optional[Array] = None,
   ) -> Array:
     """Predicts the flow (the reference output, not negated).
 
@@ -496,6 +497,9 @@ class MingImageTransformer(nnx.Module):
       cap_mask: [B, Lc] bool keep mask of `cap_feats` (valid tokens first).
       cap_feats_2: [B, Lc2, dim] connector features (appended after `cap_feats`, not embedded), or None.
       cap2_mask: [B, Lc2] bool keep mask of `cap_feats_2` (valid tokens first).
+      ref_latents: optional [B, H, W, C] reference-image latents (image editing). As the reference
+        `patchify_and_embed` with `ref_x`, they are a second frame: their tokens follow the noisy ones (same embedder
+        and timestep, RoPE frame index + 1) and only the noisy frame is predicted.
 
     Returns:
       [B, H, W, C].
@@ -511,8 +515,16 @@ class MingImageTransformer(nnx.Module):
 
     adaln = self.t_embedder(timestep * self.t_scale)
 
-    # "(h ph) (w pw) c -> (h w) (ph pw c)"
-    x = latents.reshape(b, ht, p, wt, p, c).transpose(0, 1, 3, 2, 4, 5).reshape(b, n_img, p * p * c)
+    # "(f h ph) (w pw) c -> (f h w) (ph pw c)"
+    frames = [latents] if ref_latents is None else [latents, ref_latents.astype(latents.dtype)]
+    x = jnp.concatenate(
+        [f.reshape(b, ht, p, wt, p, c).transpose(0, 1, 3, 2, 4, 5).reshape(b, n_img, p * p * c) for f in frames], axis=1
+    )
+    n_tok = x.shape[1]
+    # The reference pads the image tokens to a multiple of SEQ_MULTI_OF with masked tokens at position (0, 0, 0).
+    n_pad = _round_up(n_tok, SEQ_MULTI_OF) - n_tok
+    if n_pad:
+      x = jnp.concatenate([x, jnp.zeros((b, n_pad, x.shape[-1]), x.dtype)], axis=1)
     x = self.all_x_embedder(x.astype(self.dtype))
     adaln_input = adaln.astype(x.dtype)
 
@@ -520,30 +532,38 @@ class MingImageTransformer(nnx.Module):
     cap = cap.astype(x.dtype)
     lc = cap.shape[1]
 
-    # Position ids: caption (1 + i, 0, 0); image (round_up(cap_len, 32) + 1, h, w).
+    # Position ids: caption (1 + i, 0, 0); image frame f (round_up(cap_len, 32) + 1 + f, h, w).
     zeros_c = jnp.zeros((b, lc), jnp.int32)
     cap_ids = jnp.stack([1 + cap_pos, zeros_c, zeros_c], axis=-1)
     img_start = _round_up(cap_len, SEQ_MULTI_OF) + 1
     hh, ww = jnp.meshgrid(jnp.arange(ht, dtype=jnp.int32), jnp.arange(wt, dtype=jnp.int32), indexing="ij")
-    img_ids = jnp.stack(
+    img_ids = jnp.concatenate(
         [
-            jnp.broadcast_to(img_start[:, None], (b, n_img)),
-            jnp.broadcast_to(hh.reshape(1, n_img), (b, n_img)),
-            jnp.broadcast_to(ww.reshape(1, n_img), (b, n_img)),
-        ],
-        axis=-1,
+            jnp.stack(
+                [
+                    jnp.broadcast_to(img_start[:, None] + f, (b, n_img)),
+                    jnp.broadcast_to(hh.reshape(1, n_img), (b, n_img)),
+                    jnp.broadcast_to(ww.reshape(1, n_img), (b, n_img)),
+                ],
+                axis=-1,
+            )
+            for f in range(len(frames))
+        ]
+        + [jnp.zeros((b, n_pad, 3), jnp.int32)],
+        axis=1,
     )
     x_freqs = self._rope(img_ids)
     cap_freqs = self._rope(cap_ids)
+    x_valid = jnp.broadcast_to(jnp.arange(n_tok + n_pad) < n_tok, (b, n_tok + n_pad))
 
     for layer in self.noise_refiner:
-      x = layer(x, None, x_freqs, adaln_input)
+      x = layer(x, x_valid if n_pad else None, x_freqs, adaln_input)
     for layer in self.context_refiner:
       cap = layer(cap, cap_valid, cap_freqs)
 
     unified = jnp.concatenate([x, cap], axis=1)
     unified = constrain(self.sharding, unified, "unified_input", (BATCH, LENGTH, EMBED))
-    unified_mask = jnp.concatenate([jnp.ones((b, n_img), jnp.bool_), cap_valid], axis=1)
+    unified_mask = jnp.concatenate([x_valid, cap_valid], axis=1)
     unified_freqs = tuple(jnp.concatenate([xf, cf], axis=1) for xf, cf in zip(x_freqs, cap_freqs))
     unified = self._run_layers(unified, unified_mask, unified_freqs, adaln_input)
 

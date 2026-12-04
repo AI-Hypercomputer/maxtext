@@ -37,28 +37,32 @@ which is the reference for every layer here:
   embeddings, index i < num_layers the output of layer i - 1 (before any norm), index num_layers the final-normed
   output.
 
-Best-effort conventions (no public reference exists for the TinyV3 VL wrapper / T2I conditioning; all guessed):
+VL conventions. The public inclusionAI/Ling-3.2-air (`modeling_bailing_moe_v3_vl.py`, the same `bailing_moe_v3_vl` /
+`qwen3_moe_vit` architecture) is the reference for the VL wrapper (1 and the edit inputs); the T2I generation glue
+(2-4) has no public TinyV3 reference and follows Ming-Image-0.1-Design / the checkpoint's chat template:
 
-1. 3D RoPE: the MLA rotary channels use the Ming-Image-0.1-Design `video_rope` convention (`text_encoder_ming.py`) with
-   the top-level `mrope_section` ([8, 12, 12]) and `rope_theta` of `text_config`: rotary frequency i (= channel pair
-   (2i, 2i + 1) of V3's interleaved layout, = channels (i, i + 32) of the half-split layout, which share one axis in
-   video_rope) takes its position from axis `video_rope_axes(mrope_section)[i]`: pairs 0..23 alternate h / w, pairs
-   24..31 use t. Positions come from `build_t2i_inputs` (Design's `get_t_scale_rope_index`, scale_factor 2). Text
-   tokens have t = h = w, so for them this is exactly the reference 1D RoPE. KDA layers have no positional encoding.
+1. 3D RoPE: the MLA rotary channels use the `video_rope` layout (`BailingMoeV3VLRotaryEmbedding.apply_video_rope`, also
+   Design's `text_encoder_ming.py`) with the top-level `mrope_section` ([8, 12, 12]) and `rope_theta` of `text_config`:
+   rotary frequency i (= channel pair (2i, 2i + 1) of V3's interleaved layout) takes its position from axis
+   `video_rope_axes(mrope_section)[i]`: pairs 0..23 alternate h / w, pairs 24..31 use t. Positions: `get_t_scale_rope_index`
+   (scale_factor 2), which equals the reference `BailingMoeV3VLModel.get_rope_index` (body-diagonal image positions).
+   Text tokens have t = h = w, so for them this is exactly the 1D RoPE. KDA layers have no positional encoding.
 2. The generation query block is Design's: `<|vision_start|>` (157158) + 256 x `<|image_pad|>` (157157, the
    `image_token_id`) + `<|vision_end|>` (157159); the conditioner's `query_tokens` replace the `<|image_pad|>`
-   embeddings (`embed`).
-3. A single router (`mlp.gate`) for every token (the checkpoint has no `image_gate`); `image_mask` only selects the
-   query-embedding slots.
+   embeddings (`embed`), placed as a 1 x 256 image grid.
+3. A single router (`mlp.gate`) for every token (the checkpoint has no `image_gate`, as the reference VL model);
+   `image_mask` only selects the query-embedding slots.
 4. Prompt: the TinyV3 `mllm/chat_template.jinja` rendered for one user turn with `add_generation_prompt=True` and the
    template defaults (no system message -> the template still emits `<role>SYSTEM</role>detailed thinking off`;
    `enable_thinking=False` -> the generation prompt ends with `\\n<think></think>`):
    `<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>{prompt}<|role_end|><role>ASSISTANT</role>
    \\n<think></think>` (no BOS), then the query block, then right padding with `pad_token_id` (156892,
-   `<|endoftext|>`).
+   `<|endoftext|>`). For image editing the user turn is `[image, instruction]`, the image placeholder expanded to the
+   vision encoder's tokens + a newline as the reference processor (`edit_prompt_text`, `build_edit_inputs`).
 
-Also: the host-side T2I input builder (`build_t2i_inputs`), the prompt template (`format_t2i_prompt`,
-`load_tokenizer`) and the HF -> MaxText parameter mapping (`mllm_param_mapping`).
+Also: the host-side T2I / edit input builders (`build_t2i_inputs`, `build_edit_inputs`), the prompt templates
+(`format_t2i_prompt`, `format_edit_prompt`, `load_tokenizer`) and the HF -> MaxText parameter mapping
+(`mllm_param_mapping`).
 """
 
 from collections.abc import Sequence
@@ -139,6 +143,9 @@ PAD_TOKEN_ID = 156892
 IMAGE_PATCH_TOKEN_ID = 157157
 VISION_START_TOKEN_ID = 157158
 VISION_END_TOKEN_ID = 157159
+IMAGE_PAD_TOKEN = "<|image_pad|>"
+VISION_START_TOKEN = "<|vision_start|>"
+VISION_END_TOKEN = "<|vision_end|>"
 
 
 def text_cfg(config: dict) -> dict:
@@ -489,23 +496,32 @@ class MingTextEncoderV3(nnx.Module):
     self.norm = MingRMSNorm(self.hidden_size, cfg["rms_norm_eps"], weights_dtype, sharding)
 
   def embed(
-      self, input_ids: jax.Array, image_mask: Optional[jax.Array] = None, query_embeds: Optional[jax.Array] = None
+      self,
+      input_ids: jax.Array,
+      image_mask: Optional[jax.Array] = None,
+      query_embeds: Optional[jax.Array] = None,
+      vision_mask: Optional[jax.Array] = None,
+      vision_embeds: Optional[jax.Array] = None,
   ) -> jax.Array:
     """Word embeddings with the k-th `image_mask` position of each row replaced by `query_embeds[k]`.
 
-    `query_embeds` is `[Q, hidden]` (shared by every sample) or per-sample `[B, Q, hidden]`.
+    `query_embeds` is `[Q, hidden]` (shared by every sample) or per-sample `[B, Q, hidden]`. Likewise the k-th
+    `vision_mask` position takes `vision_embeds[k]` (`[N, hidden]` or `[B, N, hidden]`: an input image's
+    `MingVisionEncoderV3` embeddings, as the reference `masked_scatter` into the `<|image_pad|>` slots).
     """
     input_ids = jnp.clip(input_ids, 0, self.vocab_size - 1)
     x = self.word_embeddings(input_ids)
-    if query_embeds is not None and image_mask is not None:
-      image_mask = image_mask.astype(jnp.bool_)
-      num_query = query_embeds.shape[-2]
-      slot = jnp.clip(jnp.cumsum(image_mask, axis=-1) - 1, 0, num_query - 1)
-      if query_embeds.ndim == 2:
-        injected = query_embeds[slot]
+    for mask, values in ((image_mask, query_embeds), (vision_mask, vision_embeds)):
+      if values is None or mask is None:
+        continue
+      mask = mask.astype(jnp.bool_)
+      num = values.shape[-2]
+      slot = jnp.clip(jnp.cumsum(mask, axis=-1) - 1, 0, num - 1)
+      if values.ndim == 2:
+        injected = values[slot]
       else:
-        injected = jnp.take_along_axis(query_embeds, slot[..., None], axis=1)
-      x = jnp.where(image_mask[..., None], injected.astype(x.dtype), x)
+        injected = jnp.take_along_axis(values, slot[..., None], axis=1)
+      x = jnp.where(mask[..., None], injected.astype(x.dtype), x)
     return x
 
   def __call__(
@@ -517,11 +533,13 @@ class MingTextEncoderV3(nnx.Module):
       query_embeds: Optional[jax.Array] = None,
       output_layers: Sequence[int] = (6, 14, 24),
       inputs_embeds: Optional[jax.Array] = None,
+      vision_mask: Optional[jax.Array] = None,
+      vision_embeds: Optional[jax.Array] = None,
   ) -> tuple[tuple[jax.Array, ...], jax.Array]:
     """Runs the LLM and returns `(tuple(hidden_states[i] for i in output_layers), hidden_states[-1])`.
 
     Args:
-      input_ids: `[B, L]` token ids (from `build_t2i_inputs`).
+      input_ids: `[B, L]` token ids (from `build_t2i_inputs` / `build_edit_inputs`).
       position_ids: `[3, B, L]` (t, h, w) positions (from `build_t2i_inputs`); only the MLA layers use them.
       attention_mask: `[B, L]`, nonzero for real tokens; key-padding + causal mask of the MLA layers (KDA is causal and
         ignores it, like the reference). Defaults to all ones.
@@ -530,13 +548,18 @@ class MingTextEncoderV3(nnx.Module):
       output_layers: HF `hidden_states` indices to return (0 = embeddings, i = output of layer i - 1, num_layers =
         output after the final norm; negative indices count from the end like python).
       inputs_embeds: optional precomputed `[B, L, hidden]` embeddings (skips `embed`).
+      vision_mask: `[B, L]` bool, positions of an input image's `<|image_pad|>` tokens (image editing).
+      vision_embeds: `[N, hidden]` or `[B, N, hidden]` input-image embeddings (`MingVisionEncoderV3`).
 
     Returns:
       (selected hidden states, last hidden state after the final norm), each `[B, L, hidden]`.
     """
     if attention_mask is None:
       attention_mask = jnp.ones(input_ids.shape, dtype=jnp.bool_)
-    x = self.embed(input_ids, image_mask, query_embeds) if inputs_embeds is None else inputs_embeds.astype(self.dtype)
+    if inputs_embeds is None:
+      x = self.embed(input_ids, image_mask, query_embeds, vision_mask, vision_embeds)
+    else:
+      x = inputs_embeds.astype(self.dtype)
     x = constrain(self.sharding, x, "residual", (BATCH, LENGTH, EMBED))
     inv_freq = default_inv_freq(self.rope_theta, self.rope_dim)
     cos, sin = video_rope_cos_sin(position_ids, inv_freq, self.mrope_section, self.dtype)
@@ -621,6 +644,73 @@ def t2i_prompt_text(prompt: str) -> str:
   return T2I_TEMPLATE.format(prompt=prompt)
 
 
+def edit_prompt_text(prompt: str, num_image_tokens: int) -> str:
+  """The image-edit chat text: one user turn with the input image first, then the instruction.
+
+  As the BailingMoeV3VL processor (`processing_bailingmm2.BailingMM2Processor` of inclusionAI/LingSante-3.1-air-VL):
+  the template's `<|vision_start|><|image_pad|><|vision_end|>` placeholder is expanded to `num_image_tokens` (merged
+  ViT tokens) `<|image_pad|>` followed by a newline.
+  """
+  image = VISION_START_TOKEN + IMAGE_PAD_TOKEN * num_image_tokens + VISION_END_TOKEN + "\n"
+  return T2I_TEMPLATE.format(prompt=image + prompt)
+
+
+def build_edit_inputs(
+    token_ids: Sequence[int],
+    max_length: int,
+    config: dict,
+    image_grid_thw: Sequence[int],
+    img_gen_scales=(16,),
+    spatial_merge_size: int = 2,
+) -> dict:
+  """`build_t2i_inputs` for an edit prompt (`format_edit_prompt`) holding one input image's `<|image_pad|>` tokens.
+
+  Positions: `get_t_scale_rope_index` over [input image grid, query grids], i.e. the BailingMoeV3VL `get_rope_index`
+  body-diagonal layout for the input image (inclusionAI/Ling-3.2-air `modeling_bailing_moe_v3_vl.py`). Masks:
+  `vision_mask` marks the input-image slots (filled with the vision encoder's embeddings), `image_mask` / `gen_mask`
+  the query slots, and `prompt_mask` every token before the query block, image tokens included (the directvlm
+  condition of the Ming-Image edit path reads all of them).
+  """
+  patch, start, end, pad_id = _special_tokens(config)
+  token_ids = [int(t) for t in token_ids]
+  n = len(token_ids)
+  num_image_tokens = int(np.prod(image_grid_thw)) // spatial_merge_size**2
+  vision = [t == patch for t in token_ids]
+  if sum(vision) != num_image_tokens:
+    raise ValueError(
+        f"The prompt has {sum(vision)} image tokens, the image grid {image_grid_thw} needs {num_image_tokens}."
+    )
+  gen_ids, gen = [], []
+  for s in img_gen_scales:
+    gen_ids += [start] + [patch] * (s * s) + [end]
+    gen += [False] + [True] * (s * s) + [False]
+  valid = n + len(gen_ids)
+  if valid > max_length:
+    raise ValueError(f"Prompt of {n} tokens + {len(gen_ids)} generation tokens exceeds max_length={max_length}.")
+  pad = max_length - valid
+  input_ids = np.asarray(token_ids + gen_ids + [pad_id] * pad, dtype=np.int32)
+  attention_mask = np.asarray([1] * valid + [0] * pad, dtype=np.int32)
+  gen_mask = np.asarray([False] * n + gen + [False] * pad)
+  grids = [list(image_grid_thw)] + [[1, 2, s * s * 2] for s in img_gen_scales]
+  position_ids = get_t_scale_rope_index(
+      input_ids[None],
+      attention_mask[None],
+      grids,
+      image_start_token=start,
+      image_patch_token=patch,
+      spatial_merge_size=spatial_merge_size,
+  )[:, 0]
+  return {
+      "input_ids": input_ids,
+      "attention_mask": attention_mask,
+      "position_ids": position_ids,
+      "image_mask": gen_mask.copy(),
+      "gen_mask": gen_mask,
+      "prompt_mask": np.asarray([True] * n + [False] * (max_length - n)),
+      "vision_mask": np.asarray(vision + [False] * (max_length - n)),
+  }
+
+
 def load_tokenizer(mllm_dir: str):
   """The TinyV3 tokenizer (`PreTrainedTokenizerFast`, no added BOS / EOS) from `mllm/tokenizer.json`."""
   import transformers  # pylint: disable=import-outside-toplevel
@@ -637,6 +727,11 @@ def load_tokenizer(mllm_dir: str):
 def format_t2i_prompt(prompt: str, tokenizer: Any) -> list[int]:
   """Token ids of `prompt` after the T2I chat template (without the generation query block)."""
   return list(tokenizer(t2i_prompt_text(prompt), add_special_tokens=False)["input_ids"])
+
+
+def format_edit_prompt(prompt: str, num_image_tokens: int, tokenizer: Any) -> list[int]:
+  """Token ids of the edit chat text (`edit_prompt_text`), without the generation query block."""
+  return list(tokenizer(edit_prompt_text(prompt, num_image_tokens), add_special_tokens=False)["input_ids"])
 
 
 # ==============================================================================

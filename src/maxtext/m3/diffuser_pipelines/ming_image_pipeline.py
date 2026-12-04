@@ -26,6 +26,15 @@ Port of the reference `ImageGenerator.sample` / `ImageGenerationPipeline.__call_
    diffusion transformer; the model predicts `-velocity`. CFG only when `guidance_scale > 1` (default 1.0: off), with
    all-zero negative conditioning as the reference.
 5. VAE decode (`AutoencoderKLQwenImage` == Wan VAE with 4 RGBA channels) of `latents / scaling + shift`.
+
+Image editing (`model_type: I2I`, Ming-Image-0.1-TinyV3; reference `infer.py --task image-edit` of the Ming-Image
+repo, with the BailingMoeV3VL vision path of inclusionAI/Ling-3.2-air):
+
+* The input image (`image_path`) goes through the vision tower (`MingVisionEncoderV3`); its embeddings fill the
+  `<|image_pad|>` slots of the chat prompt `[image, instruction]`, and `cap_feats_2` covers the image tokens too.
+* The image, as RGBA resized (bilinear) to the closest `ASPECT_RATIO_1024` bucket in [-1, 1], is VAE-encoded (mode,
+  `(z - shift) * scaling`) into reference latents that the DiT sees as a second frame at every step.
+* The output has the bucket's size, resized (Lanczos) back to the input's aspect ratio as the reference does.
 """
 
 # The jitted stage functions take graphdefs / states / arrays as flat positional args (like wan_pipeline.py).
@@ -33,6 +42,7 @@ Port of the reference `ImageGenerator.sample` / `ImageGenerationPipeline.__call_
 
 from functools import partial
 import importlib
+import json
 import math
 import os
 import time
@@ -45,6 +55,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
+from PIL import Image
 
 from maxtext.inference import aot_cache
 from maxtext.m3.diffuser_pipelines.pipeline_utils import DiffusionPipeline, _restored_component, _to_int_path
@@ -55,9 +66,11 @@ from maxtext.m3.diffuser_pipelines.wan_pipeline import (
     vae_decode_pass,
 )
 from maxtext.m3.models.ming_image import connector_ming
+from maxtext.m3.models.ming_image import vision_encoder_ming_v3
 from maxtext.m3.models.ming_image.connector_ming import MingConditioner, MingConnector
 from maxtext.m3.models.ming_image.transformer_ming import MingImageTransformer
 from maxtext.m3.models.wan import VAE_MESH_AXES, WAN_MESH_AXES, WanSharding
+from maxtext.m3.models.wan.autoencoder_kl_wan import AutoencoderKLWanCache
 from maxtext.m3.models.wan.utils_wan import create_wan_mesh, get_flash_block_sizes, get_precision
 from maxtext.utils import max_logging
 
@@ -80,6 +93,74 @@ _RUNTIME_KWARGS = ("dtype", "weights_dtype", "precision", "sharding", "mesh", "s
 
 def _architecture_config(model_config: dict) -> dict:
   return {k: v for k, v in model_config.items() if k not in _RUNTIME_KWARGS}
+
+
+# Reference `process_ratio(highres=1024)` buckets `{h / w: [h, w]}` (Ming-Image `bailingmm_utils.py`): the size of the
+# edit output and of the reference latents.
+ASPECT_RATIO_1024 = {
+    "0.25": [512, 2048], "0.26": [512, 1984], "0.27": [512, 1920], "0.28": [512, 1856],
+    "0.32": [576, 1792], "0.33": [576, 1728], "0.35": [576, 1664], "0.4": [640, 1600],
+    "0.42": [640, 1536], "0.48": [704, 1472], "0.5": [704, 1408], "0.52": [704, 1344],
+    "0.5581": [768, 1376], "0.5625": [720, 1280], "0.5647": [768, 1360], "0.57": [768, 1344],
+    "0.6": [768, 1280], "0.622": [816, 1312], "0.625": [800, 1280], "0.65": [832, 1280],
+    "0.6582": [832, 1264], "0.6667": [832, 1248], "0.6709": [848, 1264], "0.68": [832, 1216],
+    "0.7013": [864, 1232], "0.72": [832, 1152], "0.7467": [896, 1200], "0.75": [864, 1152],
+    "0.7568": [896, 1184], "0.78": [896, 1152], "0.8": [896, 1120], "0.8056": [928, 1152],
+    "0.82": [896, 1088], "0.88": [960, 1088], "0.94": [960, 1024], "0.9846": [1024, 1040],
+    "1.0": [1024, 1024], "1.07": [1024, 960], "1.13": [1088, 960], "1.21": [1088, 896],
+    "1.2414": [1152, 928], "1.25": [1120, 896], "1.2807": [1168, 912], "1.29": [1152, 896],
+    "1.3333": [1152, 864], "1.3393": [1200, 896], "1.38": [1152, 832], "1.46": [1216, 832],
+    "1.4906": [1264, 848], "1.5": [1248, 832], "1.6": [1280, 800], "1.67": [1280, 768],
+    "1.75": [1344, 768], "1.7708": [1360, 768], "1.7778": [1280, 720], "2.0": [1408, 704],
+    "2.09": [1472, 704], "2.4": [1536, 640], "2.5": [1600, 640], "2.89": [1664, 576],
+    "3.0": [1728, 576], "3.11": [1792, 576], "3.62": [1856, 512], "3.75": [1920, 512],
+    "3.88": [1984, 512], "4.0": [2048, 512],
+}  # fmt: skip
+
+
+def edit_sizes(height: int, width: int) -> tuple[tuple[int, int], tuple[int, int]]:
+  """Reference `process_ratio(h, w, 1024)`: (bucket (H, W) closest in aspect ratio, output resize (H, W))."""
+  key = min(ASPECT_RATIO_1024, key=lambda r: abs(float(r) - height / width))
+  bucket_h, bucket_w = ASPECT_RATIO_1024[key]
+  if bucket_h / height > bucket_w / width:
+    resize = (bucket_h, int(width * bucket_h / height))
+  else:
+    resize = (int(height * bucket_w / width), bucket_w)
+  return (bucket_h, bucket_w), resize
+
+
+def reference_image_pixels(image: Image.Image, size: tuple[int, int]) -> np.ndarray:
+  """Reference `transform_reference_images` (4 channels): RGBA, bilinear resize to `size` (H, W), in [-1, 1].
+
+  Returns `[H, W, 4]` float32 (channel-last).
+  """
+  image = image.convert("RGBA").resize((size[1], size[0]), Image.Resampling.BILINEAR)
+  return (np.asarray(image, dtype=np.float32) / np.float32(255.0) - np.float32(0.5)) * np.float32(2.0)
+
+
+def load_edit_image(path: str) -> Image.Image:
+  """The edit input image; local files keep their alpha channel (the reference opens them with PIL)."""
+  if os.path.isfile(path):
+    with Image.open(path) as image:
+      image.load()
+      return image.copy()
+  from diffusers.utils import load_image  # pylint: disable=import-outside-toplevel
+
+  return load_image(path)
+
+
+# Plain jits (not `aot_cache.cached_jit`, whose warmup mode returns all-zero outputs) for the edit conditioning.
+@partial(jax.jit, static_argnums=(0,))
+def vision_encoder_forward_pass(graphdef, state, pixel_values, pos_index, pos_weight, rope_pos):
+  """Input image patches -> `[N / 4, llm hidden]` float32 LLM-space embeddings."""
+  return nnx.merge(graphdef, state)(pixel_values, pos_index, pos_weight, rope_pos).astype(jnp.float32)
+
+
+def vae_encode_mode(graphdef, state, rest_of_state, images):
+  """`[B, T=1, H, W, 4]` images in [-1, 1] -> deterministic (mode) latents `[B, 1, h, w, z]` (jit with `graphdef` bound:
+  the VAE graphdef is not hashable, so it cannot be a static argument)."""
+  vae = nnx.merge(graphdef, state, rest_of_state)
+  return vae.encode(images, AutoencoderKLWanCache(vae), return_dict=False)[0].mode()
 
 
 def calculate_shift(image_seq_len: int) -> float:
@@ -122,11 +203,17 @@ def text_encoder_forward_pass(
     image_mask,
     gen_mask,
     prompt_mask,
+    vision_mask=None,
+    vision_embeds=None,
 ):
-  """MLLM + conditioning head -> (cap_feats [B, Q, 2560], cap_feats_2 [B, L, 3840]) in float32."""
+  """MLLM + conditioning head -> (cap_feats [B, Q, 2560], cap_feats_2 [B, L, 3840]) in float32.
+
+  `vision_mask` / `vision_embeds`: an edit input image's `<|image_pad|>` slots and embeddings (None for T2I).
+  """
   llm = nnx.merge(llm_graphdef, llm_state)
   conditioner = nnx.merge(cond_graphdef, cond_state)
   connector = nnx.merge(conn_graphdef, conn_state)
+  vision_kwargs = {} if vision_embeds is None else {"vision_mask": vision_mask, "vision_embeds": vision_embeds}
   selected, last_hidden = llm(
       input_ids,
       position_ids,
@@ -134,6 +221,7 @@ def text_encoder_forward_pass(
       image_mask,
       query_embeds=conditioner.query_tokens[...],
       output_layers=tuple(conditioner.selected_hidden_states_layers),
+      **vision_kwargs,
   )
   cap_feats_2 = conditioner.directvlm(jnp.concatenate(selected, axis=-1), prompt_mask)
   num_query = conditioner.query_tokens.shape[0]
@@ -155,13 +243,19 @@ def transformer_euler_step(
     cap_feats_2,
     cap2_mask,
     guidance_scale,
+    ref_latents=None,
     do_cfg: bool = False,
 ):
-  """One Euler step `x <- x + (sigma_next - sigma) * v` with `v = -transformer(x, 1 - sigma)` (float32 latents)."""
+  """One Euler step `x <- x + (sigma_next - sigma) * v` with `v = -transformer(x, 1 - sigma)` (float32 latents).
+
+  `ref_latents` ([B, h, w, C], image editing) condition both CFG halves, as the reference `ref.repeat(2)`.
+  """
   transformer = nnx.merge(graphdef, state, rest_of_state)
   batch = latents.shape[0]
   timestep = jnp.full((batch,), 1.0 - sigma, dtype=jnp.float32)  # reference: (1000 - t) / 1000, t = 1000 * sigma
   model_latents = latents.astype(transformer.dtype)
+  if ref_latents is not None:
+    ref_latents = ref_latents.astype(transformer.dtype)
   if do_cfg:
     # Negative conditioning is all zeros (same lengths) as in the reference `ImageGenerator.sample`.
     out = transformer(
@@ -171,11 +265,13 @@ def transformer_euler_step(
         jnp.concatenate([cap_mask, cap_mask], axis=0),
         jnp.concatenate([cap_feats_2, jnp.zeros_like(cap_feats_2)], axis=0),
         jnp.concatenate([cap2_mask, cap2_mask], axis=0),
+        None if ref_latents is None else jnp.concatenate([ref_latents, ref_latents], axis=0),
     ).astype(jnp.float32)
     pos, neg = out[:batch], out[batch:]
     out = pos + guidance_scale * (pos - neg)  # reference formula (not neg + s * (pos - neg))
   else:
-    out = transformer(model_latents, timestep, cap_feats, cap_mask, cap_feats_2, cap2_mask).astype(jnp.float32)
+    out = transformer(model_latents, timestep, cap_feats, cap_mask, cap_feats_2, cap2_mask, ref_latents)
+    out = out.astype(jnp.float32)
   return latents + (sigma_next - sigma) * (-out)
 
 
@@ -223,6 +319,8 @@ class MingImagePipeline(DiffusionPipeline):
       conditioner: Optional[MingConditioner] = None,
       tokenizer=None,
       llm_config: Optional[dict] = None,
+      vision_encoder: Optional[nnx.Module] = None,  # MingVisionEncoderV3 (TinyV3 image editing)
+      image_processor_config: Optional[dict] = None,
   ):
     self.config = config
     self.transformer = transformer
@@ -234,10 +332,14 @@ class MingImagePipeline(DiffusionPipeline):
     self.conditioner = conditioner
     self.tokenizer = tokenizer
     self.llm_config = llm_config or {}
+    self.vision_encoder = vision_encoder
+    self.image_processor_config = image_processor_config or {}
     self.vae_scaling_factor = float(getattr(config, "vae_scaling_factor", 8.0064))
     self.vae_shift_factor = float(getattr(config, "vae_shift_factor", 0.0))
     self.vae_scale_factor_spatial = 8  # 2 ** len(temperal_downsample)
     self._prompt_embeds_cache = {}
+    self._edit_image_cache = {}
+    self._vae_encode_fn = None
 
   # --------------------------------------------------------------------------------------------------------------------
   # Loading
@@ -303,6 +405,29 @@ class MingImagePipeline(DiffusionPipeline):
         components["llm_config"] = dict(model_config.get("llm_config") or model_config.get("text_config") or {})
     return components
 
+  @staticmethod
+  def is_edit(config) -> bool:
+    return getattr(config, "model_type", "T2I") == "I2I"
+
+  @classmethod
+  def load_vision_encoder(cls, config, mesh: Mesh, rngs: nnx.Rngs, restored_checkpoint):
+    """The edit vision tower (`vision` component), like the MLLM in `text_encoder_dtype` / `text_encoder_precision`."""
+    if config.model_name not in ("ming-image-tinyv3",):
+      raise NotImplementedError(f"Image editing is only implemented for ming-image-tinyv3, got '{config.model_name}'.")
+    dtype = jnp.dtype(getattr(config, "text_encoder_dtype", "float32"))
+    precision = jax.lax.Precision[str(getattr(config, "text_encoder_precision", "HIGHEST")).upper()]
+    sharding = WanSharding.from_rules(config.text_encoder_logical_axis_rules, WAN_MESH_AXES)
+    model_cls = vision_encoder_ming_v3.MingVisionEncoderV3
+    params, model_config = _restored_component(restored_checkpoint, "vision", model_cls)
+    model_config = _architecture_config(model_config)
+
+    def factory(rngs):
+      return model_cls(
+          **model_config, dtype=dtype, weights_dtype=dtype, precision=precision, sharding=sharding, rngs=rngs
+      )
+
+    return _place_params(factory, params, mesh, dtype, rngs, "vision")
+
   @classmethod
   def load_transformer(cls, config, mesh: Mesh, rngs: nnx.Rngs, restored_checkpoint):
     """The diffusion transformer, sharded by `logical_axis_rules`."""
@@ -352,10 +477,19 @@ class MingImagePipeline(DiffusionPipeline):
       vae, _ = WanPipeline.load_vae(mesh.devices, vae_mesh, rngs, config, restored_checkpoint=restored_checkpoint)
     text = {}
     tokenizer = None
+    vision_encoder, image_processor_config = None, None
     if load_text_encoder:
       max_logging.log("Loading tokenizer, MLLM text encoder, connector and conditioning head")
-      tokenizer = cls.text_encoder_module(config).load_tokenizer(os.path.join(cls._snapshot_dir(config), "mllm"))
+      mllm_dir = os.path.join(cls._snapshot_dir(config), "mllm")
+      tokenizer = cls.text_encoder_module(config).load_tokenizer(mllm_dir)
       text = cls.load_text_components(config, mesh, rngs, restored_checkpoint)
+      if cls.is_edit(config):
+        max_logging.log("Loading vision encoder (image editing)")
+        vision_encoder = cls.load_vision_encoder(config, mesh, rngs, restored_checkpoint)
+        processor_path = os.path.join(mllm_dir, "preprocessor_config.json")
+        if os.path.isfile(processor_path):
+          with open(processor_path, "r", encoding="utf-8") as f:
+            image_processor_config = json.load(f)
     transformer = None
     if load_transformer:
       max_logging.log("Loading diffusion transformer")
@@ -372,6 +506,8 @@ class MingImagePipeline(DiffusionPipeline):
         conditioner=text.get("mlp"),
         tokenizer=tokenizer,
         llm_config=text.get("llm_config"),
+        vision_encoder=vision_encoder,
+        image_processor_config=image_processor_config,
     )
     return pipeline, transformer
 
@@ -387,20 +523,34 @@ class MingImagePipeline(DiffusionPipeline):
         return bucket
     return buckets[-1]
 
-  def encode_prompt(self, prompt: Union[str, List[str]]):
-    """Returns `(cap_feats, cap_mask, cap_feats_2, cap2_mask)` for a batch of prompts (cached per prompt tuple)."""
+  def encode_prompt(self, prompt: Union[str, List[str]], image: Optional[Image.Image] = None, image_key=None):
+    """Returns `(cap_feats, cap_mask, cap_feats_2, cap2_mask)` for a batch of prompts (cached per prompt tuple).
+
+    With an `image` (editing; `image_key` identifies it in the cache), each prompt is an instruction about it.
+    """
     prompts = [prompt] if isinstance(prompt, str) else list(prompt)
-    cache_key = tuple(prompts)
+    cache_key = (tuple(prompts), image_key)
     if cache_key in self._prompt_embeds_cache:
       return self._prompt_embeds_cache[cache_key]
 
     text_module = self.text_encoder_module(self.config)
-    token_ids = [text_module.format_t2i_prompt(p, self.tokenizer) for p in prompts]
     num_query = self.conditioner.query_tokens.shape[0]
-    length = self._text_length(max(len(t) for t in token_ids) + num_query + 2)
-    samples = [text_module.build_t2i_inputs(t, length, self.llm_config) for t in token_ids]
+    vision_mask = vision_embeds = None
+    if image is None:
+      token_ids = [text_module.format_t2i_prompt(p, self.tokenizer) for p in prompts]
+      length = self._text_length(max(len(t) for t in token_ids) + num_query + 2)
+      samples = [text_module.build_t2i_inputs(t, length, self.llm_config) for t in token_ids]
+    else:
+      vision_embeds, grid_thw = self.encode_image(image)
+      num_image_tokens = vision_embeds.shape[0]
+      token_ids = [text_module.format_edit_prompt(p, num_image_tokens, self.tokenizer) for p in prompts]
+      num_tokens = max(len(t) for t in token_ids) + num_query + 2
+      length = max(self._text_length(num_tokens), -(-num_tokens // 256) * 256)  # images can exceed the buckets
+      samples = [text_module.build_edit_inputs(t, length, self.llm_config, grid_thw) for t in token_ids]
     batch = {k: np.stack([s[k] for s in samples], axis=0) for k in samples[0]}
     batch["position_ids"] = np.moveaxis(batch["position_ids"], 0, 1)  # [B, 3, L] -> [3, B, L]
+    if image is not None:
+      vision_mask = jnp.asarray(batch["vision_mask"])
 
     llm_graphdef, llm_state = nnx.split(self.text_encoder)
     cond_graphdef, cond_state = nnx.split(self.conditioner)
@@ -419,6 +569,8 @@ class MingImagePipeline(DiffusionPipeline):
           jnp.asarray(batch["image_mask"]),
           jnp.asarray(batch["gen_mask"]),
           jnp.asarray(batch["prompt_mask"]),
+          vision_mask,
+          vision_embeds,
       )
     cap_mask = jnp.ones(cap_feats.shape[:2], dtype=bool)
     # Reference: directvlm states are cut at the batch's last prompt token (`directvlm_max_valid_ind`); every position
@@ -432,6 +584,59 @@ class MingImagePipeline(DiffusionPipeline):
         self._prompt_embeds_cache.pop(next(iter(self._prompt_embeds_cache)))
       self._prompt_embeds_cache[cache_key] = out
     return out
+
+  # --------------------------------------------------------------------------------------------------------------------
+  # Image editing inputs
+  # --------------------------------------------------------------------------------------------------------------------
+
+  def edit_image(self) -> tuple[Image.Image, str]:
+    """The edit input image from `config.image_path` (loaded once) and its cache key."""
+    path = getattr(self.config, "image_path", "")
+    if not path:
+      raise ValueError("model_type 'I2I' (image editing) needs `image_path`.")
+    if path not in self._edit_image_cache:
+      self._edit_image_cache[path] = load_edit_image(path)
+    return self._edit_image_cache[path], path
+
+  def encode_image(self, image: Image.Image) -> tuple[jax.Array, tuple[int, int, int]]:
+    """Input image -> (`[N, llm hidden]` vision-encoder embeddings, ViT grid_thw), as the reference processor."""
+    if self.vision_encoder is None:
+      raise ValueError("Image editing needs the vision encoder (load the pipeline with model_type 'I2I').")
+    cfg = self.image_processor_config
+    merge_size = int(cfg.get("merge_size", 2))
+    pixel_values, grid_thw = vision_encoder_ming_v3.preprocess_image(
+        image,
+        patch_size=int(cfg.get("patch_size", 16)),
+        temporal_patch_size=int(cfg.get("temporal_patch_size", 2)),
+        merge_size=merge_size,
+        min_pixels=int(cfg.get("min_pixels", vision_encoder_ming_v3.MIN_PIXELS)),
+        max_pixels=int(cfg.get("max_pixels", vision_encoder_ming_v3.MAX_PIXELS)),
+        image_mean=cfg.get("image_mean", vision_encoder_ming_v3.IMAGE_MEAN),
+        image_std=cfg.get("image_std", vision_encoder_ming_v3.IMAGE_STD),
+    )
+    side = math.isqrt(self.vision_encoder.visual.pos_embed.shape[0])
+    pos = vision_encoder_ming_v3.vision_position_inputs(grid_thw, side, merge_size)
+    graphdef, state = nnx.split(self.vision_encoder)
+    with jax.set_mesh(self.mesh):
+      embeds = vision_encoder_forward_pass(
+          graphdef,
+          state,
+          jnp.asarray(pixel_values),
+          jnp.asarray(pos["pos_index"]),
+          jnp.asarray(pos["pos_weight"]),
+          jnp.asarray(pos["rope_pos"]),
+      )
+    return embeds, grid_thw
+
+  def encode_reference_latents(self, image: Image.Image, size: tuple[int, int]) -> jax.Array:
+    """Reference latents `[1, H/8, W/8, C]` (float32) of the edit input resized to `size` (the output bucket)."""
+    pixels = reference_image_pixels(image, size)[None, None]  # [1, T=1, H, W, 4]
+    with jax.set_mesh(self.vae_mesh):
+      graphdef, state, rest_of_state = nnx.split(self.vae, nnx.Param, ...)
+      if self._vae_encode_fn is None:
+        self._vae_encode_fn = jax.jit(partial(vae_encode_mode, graphdef))
+      latents = self._vae_encode_fn(state, rest_of_state, jnp.asarray(pixels, jnp.dtype(self.config.vae_dtype)))
+    return (latents[:, 0].astype(jnp.float32) - self.vae_shift_factor) * self.vae_scaling_factor
 
   # --------------------------------------------------------------------------------------------------------------------
   # Sampling
@@ -469,9 +674,15 @@ class MingImagePipeline(DiffusionPipeline):
   ):
     """Generates images; returns `(uint8 images (B, H, W, 4), trace)`.
 
-    `negative_prompt` is ignored: the reference negative conditioning is all zeros.
+    `negative_prompt` is ignored: the reference negative conditioning is all zeros. With `model_type: I2I` the prompt is
+    an edit instruction for `config.image_path`; height / width then follow the input image (reference buckets).
     """
     del negative_prompt, unused_kwargs
+    edit = self.is_edit(self.config)
+    image = image_key = resize = None
+    if edit:
+      image, image_key = self.edit_image()
+      (height, width), resize = edit_sizes(image.height, image.width)
     height = height or self.config.height
     width = width or self.config.width
     num_inference_steps = num_inference_steps or self.config.num_inference_steps
@@ -482,13 +693,20 @@ class MingImagePipeline(DiffusionPipeline):
     trace = {}
 
     t_start = time.perf_counter()
-    cap_feats, cap_mask, cap_feats_2, cap2_mask = self.encode_prompt(prompt)
+    cap_feats, cap_mask, cap_feats_2, cap2_mask = self.encode_prompt(prompt, image, image_key)
     jax.block_until_ready(cap_feats)
     trace["conditioning"] = time.perf_counter() - t_start
 
     batch_size = cap_feats.shape[0]
+    ref_latents = None
+    if edit:
+      t_start = time.perf_counter()
+      ref_latents = self.encode_reference_latents(image, (height, width))
+      ref_latents = jnp.broadcast_to(ref_latents, (batch_size, *ref_latents.shape[1:])).astype(self.transformer.dtype)
+      jax.block_until_ready(ref_latents)
+      trace["vae_encode"] = time.perf_counter() - t_start
     latents = self.prepare_latents(batch_size, height, width)
-    image_seq_len = (latents.shape[1] // 2) * (latents.shape[2] // 2)
+    image_seq_len = (latents.shape[1] // 2) * (latents.shape[2] // 2)  # noisy tokens only, as the reference
     sigmas = flow_match_sigmas(num_inference_steps, image_seq_len)
     do_cfg = guidance_scale > 1.0
 
@@ -508,10 +726,21 @@ class MingImagePipeline(DiffusionPipeline):
             cap_feats_2.astype(self.transformer.dtype),
             cap2_mask,
             jnp.float32(guidance_scale),
+            ref_latents,
             do_cfg=do_cfg,
         )
       latents.block_until_ready()
     trace["denoise_total"] = time.perf_counter() - t_start
 
     images = self._decode(latents, trace)
+    if edit:
+      images = self._resize_edit_output(images, resize)
     return images, trace
+
+  @staticmethod
+  def _resize_edit_output(images: np.ndarray, resize: tuple[int, int]) -> np.ndarray:
+    """Reference edit output: LANCZOS resize of the bucket-sized RGBA images to `resize` (H, W)."""
+    if tuple(images.shape[1:3]) == tuple(resize):
+      return images
+    size = (resize[1], resize[0])
+    return np.stack([np.asarray(Image.fromarray(im).resize(size, Image.Resampling.LANCZOS)) for im in images])

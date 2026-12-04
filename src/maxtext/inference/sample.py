@@ -33,8 +33,8 @@ jax.config.update("jax_use_shardy_partitioner", True)
 
 
 def _is_image_model(config) -> bool:
-  """Text-to-image models (`model_type: T2I`) save PNG images instead of videos."""
-  return getattr(config, "model_type", "") == "T2I"
+  """Image models (`model_type: T2I`, or `I2I` image editing) save PNG images instead of videos."""
+  return getattr(config, "model_type", "") in ("T2I", "I2I")
 
 
 def _upload_video(gcs_output_path: str, video_path: str, subdir: str = "videos"):
