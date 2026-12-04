@@ -18,7 +18,7 @@ import jax
 from flax import nnx
 from jax.sharding import Mesh
 
-from maxtext.common.common_types import AudioDecoderBlockType, Config, VisionEncoderBlockType
+from maxtext.common.common_types import AudioDecoderBlockType, Config, VisionEncoderBlockType, freeze_module
 from maxtext.layers import linears
 
 
@@ -30,6 +30,9 @@ class VisionEncoder(nnx.Module):
     self.mesh = mesh
     self.rngs = rngs
     self.encoder_name, self.projector_name = self._setup_vision_encoder_layers()
+
+    if config.freeze_vision_encoder_params:
+      setattr(self, self.encoder_name, freeze_module(getattr(self, self.encoder_name)))
 
   def _setup_vision_encoder_layers(self):
     """Setup vision encoder layers specific to the model, instantiate NNX modules."""
@@ -217,6 +220,9 @@ class AudioEncoder(nnx.Module):
     self.mesh = mesh
     self.rngs = rngs
     self.encoder_name, self.projector_name = self._setup_audio_encoder_layers()
+
+    if config.freeze_audio_encoder_params:
+      setattr(self, self.encoder_name, freeze_module(getattr(self, self.encoder_name)))
 
   def _setup_audio_encoder_layers(self):
     """Setup audio encoder layers specific to the model, instantiate NNX modules."""

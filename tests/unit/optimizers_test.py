@@ -22,7 +22,10 @@ from absl.testing import absltest, parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from jax.sharding import Mesh
+from maxtext.common.common_types import UntrainableParam, freeze_module
 from maxtext.configs import pyconfig
+from maxtext.layers import encoders
 from maxtext.optimizers import optimizers
 from maxtext.optimizers.muon import ShardedMuonDimensionNumbers as smdn
 from maxtext.utils import maxtext_utils, model_creation_utils, muon_utils
@@ -912,6 +915,173 @@ class TrainableParametersMaskTest(parameterized.TestCase):
       opt_all_frozen.init(params)
       mock_warning.assert_called_once()
       self.assertIn("froze EVERY parameter", mock_warning.call_args[0][0])
+
+
+class _WeightDecayModel(nnx.Module):
+  """Names follow the Muon rules: `kernel` is a matrix, `scale` is excluded from Muon."""
+
+  def __init__(self):
+    layer = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))), frozen_kernel=UntrainableParam(jnp.ones((2, 2))))
+    self.decoder = nnx.Dict(layer=layer)
+    self.bound_scale = UntrainableParam(jnp.asarray(3.0, jnp.float32))
+
+
+class UntrainableParamWeightDecayTest(parameterized.TestCase):
+  """Zero gradients leave weight decay as the only force on a weight, so only a real freeze holds it in place."""
+
+  def _config(self, *extra):
+    argv = ["", get_test_config_path(), "run_name=test_untrainable_decay", "adam_weight_decay=0.5", *extra]
+    return pyconfig.initialize(argv)
+
+  def _apply_zero_grads(self, model, tx):
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+    optimizer.update(model, jax.tree_util.tree_map(jnp.zeros_like, nnx.state(model, nnx.Param)))
+    return optimizer
+
+  def _assert_untrainable_unchanged(self, model, optimizer, kernel_moved=True):
+    self.assertEqual(kernel_moved, not jnp.array_equal(model.decoder.layer.kernel[...], jnp.ones((2, 2))))
+    self.assertTrue(jnp.array_equal(model.decoder.layer.frozen_kernel[...], jnp.ones((2, 2))))
+    self.assertEqual(float(model.bound_scale[...]), 3.0)
+    slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(optimizer))]
+    self.assertEqual(kernel_moved, bool([s for s in slots if "'kernel'" in s]), slots)
+    self.assertFalse([s for s in slots if "frozen_kernel" in s or "bound_scale" in s], slots)
+
+  @parameterized.named_parameters(
+      ("adamw", "opt_type=adamw"),
+      ("adam_pax", "opt_type=adam_pax"),
+  )
+  def test_adam_weight_decay_skips_untrainable(self, opt_type):
+    model = _WeightDecayModel()
+    tx = optimizers.get_optimizer(self._config(opt_type), lambda step: 1.0, model)
+    self._assert_untrainable_unchanged(model, self._apply_zero_grads(model, tx))
+
+  def test_muon_weight_decay_skips_untrainable(self):
+    model = _WeightDecayModel()
+    config = self._config("opt_type=muon", "muon_type=maxtext_muon", "muon_weight_decay=0.5")
+    tx = optimizers.get_optimizer(config, lambda step: 1.0, model)
+    self._assert_untrainable_unchanged(model, self._apply_zero_grads(model, tx))
+
+  @parameterized.named_parameters(
+      ("whitelist_names_untrainable", "trainable_parameters_mask=['kernel','bound_scale']", True),
+      ("whitelist_excludes_everything_else", "trainable_parameters_mask=['bound_scale']", False),
+  )
+  def test_trainable_parameters_mask_cannot_unfreeze(self, mask, kernel_moved):
+    model = _WeightDecayModel()
+    tx = optimizers.get_optimizer(self._config("opt_type=adamw", mask), lambda step: 1.0, model)
+    self._assert_untrainable_unchanged(model, self._apply_zero_grads(model, tx), kernel_moved)
+
+  def test_frozen_paths_survive_inject_hyperparams(self):
+    model = _WeightDecayModel()
+    config = self._config("opt_type=adamw")
+    frozen_paths = optimizers.untrainable_paths(model)
+
+    def factory(learning_rate):
+      return optimizers.get_optimizer(config, learning_rate, frozen_paths=frozen_paths)
+
+    tx = optax.inject_hyperparams(factory)(learning_rate=1.0)
+    self._assert_untrainable_unchanged(model, self._apply_zero_grads(model, tx))
+
+  def test_freeze_covers_a_weight_whose_value_is_a_pytree(self):
+    model = nnx.Dict(quantized=nnx.Param({"qvalue": jnp.ones(2), "scale": jnp.ones(1)}), kernel=nnx.Param(jnp.ones(2)))
+    tx = optimizers.freeze_params(optax.adamw(1.0, weight_decay=0.5), frozenset({"quantized"}))
+    optimizer = self._apply_zero_grads(model, tx)
+
+    self.assertTrue(jnp.array_equal(model.kernel[...], jnp.full(2, 0.5)))
+    for value in model.quantized.get_value().values():
+      self.assertTrue(jnp.array_equal(value, jnp.ones_like(value)))
+    slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(optimizer))]
+    self.assertFalse([s for s in slots if "quantized" in s], slots)
+
+  def test_no_untrainable_params_leaves_optimizer_state_unchanged(self):
+    params = {"kernel": jnp.ones((2, 2))}
+    config = self._config("opt_type=adamw")
+    wrapped = optimizers.get_optimizer(config, lambda step: 1.0, nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2)))))
+    plain = optimizers.get_optimizer(config, lambda step: 1.0)
+    self.assertEqual(jax.tree_util.tree_structure(wrapped.init(params)), jax.tree_util.tree_structure(plain.init(params)))
+
+  def test_untrainable_param_without_freeze_raises_at_init(self):
+    model = _WeightDecayModel()
+    tx = optimizers.get_optimizer(self._config("opt_type=adamw"), lambda step: 1.0)
+    with self.assertRaisesRegex(ValueError, "UntrainableParam weights would be trained"):
+      nnx.Optimizer(model, tx, wrt=nnx.Param)
+
+  def test_untrainable_paths_is_empty_for_none_and_models_without_them(self):
+    self.assertEqual(optimizers.untrainable_paths(None), frozenset())
+    self.assertEqual(optimizers.untrainable_paths(nnx.Dict(kernel=nnx.Param(jnp.ones(1)))), frozenset())
+
+
+class _Encoder(nnx.Module):
+  """A tower and a projector, like `VisionEncoder` and `AudioEncoder`."""
+
+  def __init__(self, freeze):
+    self.tower = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
+    self.projector = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
+
+    if freeze:
+      self.tower = freeze_module(self.tower)
+
+
+class FreezeEncodersTest(parameterized.TestCase):
+  """A frozen encoder makes its tower untrainable, so the optimizer leaves the tower alone."""
+
+  def test_freeze_module_converts_every_param(self):
+    tower = nnx.Dict(layers=nnx.List([nnx.Linear(2, 2, rngs=nnx.Rngs(0))]), stats=nnx.BatchStat(jnp.zeros(2)))
+    tower.scale = nnx.Param(jnp.full(2, 3.0), tag="kept")
+    tower.tied = tower.layers[0].kernel
+
+    frozen = freeze_module(tower)
+
+    self.assertIsInstance(frozen.layers[0].kernel, UntrainableParam)
+    self.assertIsInstance(frozen.layers[0].bias, UntrainableParam)
+    self.assertIs(frozen.tied, frozen.layers[0].kernel)
+    self.assertIs(type(frozen.stats), nnx.BatchStat)
+
+    self.assertIsInstance(frozen.scale, UntrainableParam)
+    self.assertEqual(frozen.scale.get_metadata()["tag"], "kept")
+    np.testing.assert_array_equal(frozen.scale[...], jnp.full(2, 3.0))
+
+  @parameterized.product(freeze=(True, False), wrapped=(False, True))
+  def test_weight_decay_respects_the_encoder_freeze(self, freeze, wrapped):
+    argv = ["", get_test_config_path(), "run_name=test_freeze_encoders", "opt_type=adamw", "adam_weight_decay=0.5"]
+    config = pyconfig.initialize(argv)
+    model = nnx.Dict(vision_encoder=_Encoder(freeze), decoder=nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2)))))
+    # RL wraps the model in TunixMaxTextAdapter, which keeps it under `base`.
+    root = nnx.Dict(base=model) if wrapped else model
+
+    tx = optimizers.get_optimizer(config, lambda step: 1.0, root)
+    optimizer = nnx.Optimizer(root, tx, wrt=nnx.Param)
+    optimizer.update(root, jax.tree_util.tree_map(jnp.zeros_like, nnx.state(root, nnx.Param)))
+
+    def moved(module):
+      return not jnp.array_equal(module.kernel[...], jnp.ones((2, 2)))
+
+    self.assertEqual(moved(model.vision_encoder.tower), not freeze)
+    self.assertTrue(moved(model.vision_encoder.projector))
+    self.assertTrue(moved(model.decoder))
+
+    slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(optimizer))]
+    self.assertEqual(not freeze, bool([s for s in slots if "['tower']" in s]), slots)
+    self.assertTrue([s for s in slots if "['projector']" in s], slots)
+
+  @parameterized.product(
+      encoder=(
+          ("vision_encoder", encoders.VisionEncoder, "Qwen3OmniMoeVisionEncoder_0", "freeze_vision_encoder_params"),
+          ("audio_encoder", encoders.AudioEncoder, "Qwen3OmniAudioEncoder_0", "freeze_audio_encoder_params"),
+      ),
+      freeze=(True, False),
+  )
+  def test_flag_makes_only_the_tower_of_a_real_encoder_untrainable(self, encoder, freeze):
+    name, encoder_cls, tower_name, flag = encoder
+    argv = ["", get_test_config_path(), "run_name=test_freeze_real_encoder", "model_name=qwen3-omni-30b-a3b"]
+    config = pyconfig.initialize(argv + [f"{flag}={freeze}"])
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    model = nnx.eval_shape(lambda: nnx.Dict(**{name: encoder_cls(config, mesh, rngs=nnx.Rngs(0))}))
+
+    params = {"/".join(map(str, path)) for path, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))}
+    tower = {path for path in params if path.startswith(f"{name}/{tower_name}/")}
+    self.assertTrue(tower)
+    self.assertTrue(params - tower)
+    self.assertEqual(optimizers.untrainable_paths(model), tower if freeze else frozenset())
 
 
 class SkipStepOnSpikesTest(parameterized.TestCase):
