@@ -80,6 +80,6 @@ reviewing MaxText changes.
   use 2-space indentation with max line length 122 (`pyink`, `pylintrc`).
 * **Domain Guides, Skills & Self-Review:** Follow matching checklists in
   `.agents/review/` (`workflows.md`, `config-checkpoint.md`, `kernels.md`,
-  `performance.md`, `testing.md`), check `.agents/skills/` for task workflows (see
+  `m3.md`, `performance.md`, `testing.md`), check `.agents/skills/` for task workflows (see
   `.agents/README.md`), and run a read-only self-review against
   `.agents/review/protocol.md` before requesting review.
