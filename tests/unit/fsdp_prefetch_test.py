@@ -32,6 +32,7 @@ from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionS
 import numpy as np
 
 from maxtext.common.common_types import ShardMode
+from maxtext.layers import attention_mla
 from maxtext.layers import fsdp_prefetch
 from maxtext.layers import fsdp_prefetch_inhomogeneous
 from maxtext.layers import fsdp_prefetch_overlap_transform
@@ -2383,6 +2384,110 @@ class FsdpPrefetchSownIntermediatesTest(unittest.TestCase):
     msgs = [str(c) for c in log_info.call_args_list]
     self.assertTrue(any("remat policy saves 1 residual(s) per layer" in m for m in msgs), msgs)
     self.assertFalse(any("shaped like gathered weights" in m for m in msgs), msgs)
+
+  def test_indexer_losses_propagate_and_differentiate_through_fsdp_prefetch(
+      self,
+  ):
+    """`indexer_losses` propagates and differentiates through fsdp_prefetch."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    self.assertTrue(issubclass(attention_mla.indexer_losses, nnx.Intermediate))
+
+    class _ToyIndexerLayer(nnx.Module):
+      """Layer assigning `indexer_losses` with stop-gradient input isolation."""
+
+      def __init__(self, dim, rngs):
+        self.kernel = nnx.Param(jax.random.normal(rngs.params(), (dim, dim)) / dim**0.5)
+        self.indexer_w = nnx.Param(jax.random.normal(rngs.params(), (dim, dim)) / dim**0.5)
+
+      def __call__(self, x):
+        h = jnp.tanh(x @ self.kernel[...])
+        idx_proj = jax.lax.stop_gradient(x) @ self.indexer_w[...]
+        self.indexer_loss = attention_mla.indexer_losses(jnp.mean(idx_proj * idx_proj))
+        self.sow(nnx.Intermediate, "moe_lb_loss", jnp.mean(h * h))
+        return h, None
+
+    length, dim, batch = 4, 8, 16
+    mesh = jax.make_mesh(
+        (4,),
+        ("fsdp",),
+        axis_types=(AxisType.Explicit,),
+        devices=jax.devices()[:4],
+    )
+    layers = [_ToyIndexerLayer(dim, nnx.Rngs(params=i)) for i in range(length)]
+    graphdef = nnx.graphdef(layers[0])
+    params = jax.tree.map(lambda *xs: jnp.stack(xs), *[nnx.state(l, nnx.Param) for l in layers])
+    x_np = np.random.default_rng(29).standard_normal((batch, dim)).astype(np.float32)
+    config = types.SimpleNamespace(
+        param_scan_axis=0,
+        shard_mode=ShardMode.EXPLICIT,
+        debug_sharding=False,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        decoder_layer_input="device",
+        dcn_data_parallelism=1,
+        prefetch_fsdp_two_stage_dcn=True,
+    )
+
+    def prefetch_loss(p, x):
+      m = nnx.merge(graphdef, p)
+      y, _, _ = fsdp_prefetch.apply_layers_with_fsdp_prefetch(
+          m, x, length=length, mesh=mesh, config=config, remat_policy=None
+      )
+      # Mirrors train.py: pop indexer_losses before generic nnx.Intermediate.
+      idx_state = nnx.pop(m, attention_mla.indexer_losses).to_pure_dict()
+      inter = nnx.pop(m, nnx.Intermediate).to_pure_dict()
+      idx_loss = jnp.mean(idx_state["indexer_loss"])
+      lb_loss = jnp.mean(inter["moe_lb_loss"][0])
+      return (y * y).sum() + idx_loss + 0.25 * lb_loss, (idx_state, inter)
+
+    def ref_loss(p, x):
+      idx_vals, lb_vals = [], []
+      y = x
+      for i in range(length):
+        m = nnx.merge(graphdef, jax.tree.map(lambda v, i=i: v[i], p))
+        y, _ = m(y)
+        idx_vals.append(nnx.pop(m, attention_mla.indexer_losses).to_pure_dict()["indexer_loss"])
+        lb_vals.append(nnx.pop(m, nnx.Intermediate).to_pure_dict()["moe_lb_loss"][0])
+      idx_stack = jnp.stack(idx_vals, axis=0)
+      lb_stack = jnp.stack(lb_vals, axis=0)
+      return (y * y).sum() + jnp.mean(idx_stack) + 0.25 * jnp.mean(lb_stack), (
+          idx_stack,
+          lb_stack,
+      )
+
+    with jax.set_mesh(mesh):
+      p_sharded = jax.tree.map(lambda v: jax.device_put(v, PartitionSpec(None, "fsdp", None)), params)
+      x = jax.device_put(x_np, PartitionSpec("fsdp", None))
+      (got_loss, (got_idx, got_inter)), got_grads = jax.jit(jax.value_and_grad(prefetch_loss, has_aux=True))(p_sharded, x)
+    (ref_val, (ref_idx, ref_lb)), ref_grads = jax.value_and_grad(ref_loss, has_aux=True)(params, x_np)
+
+    self.assertIn("indexer_loss", got_idx)
+    self.assertNotIn("indexer_loss", got_inter)
+    self.assertEqual(got_idx["indexer_loss"].shape, (length,))
+    np.testing.assert_allclose(np.asarray(got_loss), np.asarray(ref_val), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(got_idx["indexer_loss"]),
+        np.asarray(ref_idx),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(got_inter["moe_lb_loss"][0]),
+        np.asarray(ref_lb),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    indexer_w_grad = np.asarray(got_grads["indexer_w"][...])
+    self.assertGreater(float(np.linalg.norm(indexer_w_grad)), 0.0)
+    for g, r in zip(jax.tree.leaves(got_grads), jax.tree.leaves(ref_grads)):
+      np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+
+    # Generic `nnx.pop(model, nnx.Intermediate)` also clears `indexer_losses`.
+    single = _ToyIndexerLayer(dim, nnx.Rngs(params=0))
+    single(jnp.asarray(x_np))
+    popped = nnx.pop(single, nnx.Intermediate).to_pure_dict()
+    self.assertIn("indexer_loss", popped)
+    self.assertFalse(nnx.state(single, attention_mla.indexer_losses))
 
 
 if __name__ == "__main__":

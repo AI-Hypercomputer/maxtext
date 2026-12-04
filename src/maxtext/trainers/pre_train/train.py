@@ -241,9 +241,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       decoder_target_mask=data["targets_segmentation"],
       **forced_routing_kwargs,
   )
-  # mtp_losses and mtp_acceptance subclass nnx.Intermediate, and nnx type filters match
-  # subclasses. Pop them before the generic Intermediate pop below, which would otherwise
-  # take them too and leave the MTP loss silently reading as 0.
+  # mtp_losses, mtp_acceptance, and indexer_losses subclass nnx.Intermediate,
+  # and nnx type filters match subclasses. Pop them before the generic
+  # Intermediate pop below so they are harvested under their own collections.
   mtp_losses_state, mtp_acceptance_state = None, None
   if config.mtp_num_layers > 0:
     mtp_losses_state = nnx.pop(model, mtp_losses)
@@ -251,7 +251,6 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
 
   indexer_losses_state = None
   if config.use_indexer:
-    # Pop dedicated indexer_losses to harvest auxiliary KL loss and prevent model state PyTree mismatches.
     indexer_losses_state = nnx.pop(model, indexer_losses)
 
   intermediates = nnx.pop(model, nnx.Intermediate)
@@ -894,9 +893,9 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if getattr(config, "record_internal_nn_metrics", False):
     record_activation_metrics(metrics, intermediate_outputs, config)
 
-  # Drop Intermediates (e.g. sowed max_logits for QK-Clip) and the MTP sown
-  # vars (mtp_losses/mtp_acceptance) before returning. They're absent from
-  # state_mesh_shardings and would cause a leaf-count / structure mismatch.
+  # Drop Intermediates (e.g. sowed max_logits for QK-Clip) and subclassed loss
+  # vars (mtp_losses/mtp_acceptance/indexer_losses) before returning. They are
+  # absent from state_mesh_shardings and would cause a structure mismatch.
   out_state = nnx.state(new_state, nnx.Not(nnx.Intermediate))
   if input_state_leaves is not None and has_moe_overflow is not None:
     out_state = _rollback_on_overflow(out_state, input_state_leaves, has_moe_overflow)

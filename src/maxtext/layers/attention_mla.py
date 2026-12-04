@@ -77,8 +77,8 @@ from maxtext.utils import index_share_utils
 PLACEHOLDER_SEQ_LEN = 1
 
 
-class indexer_losses(nnx.Variable):  # pylint: disable=invalid-name,abstract-method
-  """Variable type for storing Indexer loss components -> bypasses nnx.Intermediate scan filters."""
+class indexer_losses(nnx.Intermediate):  # pylint: disable=invalid-name
+  """Variable type for storing Indexer loss components."""
 
 
 class IndexerShareState(NamedTuple):
