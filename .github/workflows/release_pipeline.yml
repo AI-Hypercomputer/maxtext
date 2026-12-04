@@ -97,6 +97,11 @@ jobs:
           - name: 'TPU Post-Training'
             image_name: tpu_post_training
             check_perf: false
+          - name: 'GPU Pre-Training'
+            image_name: gpu_pre_training
+            # The RC GPU image is amd64 only, and all of its tags carry the amd64- prefix.
+            tag_prefix: 'amd64-'
+            check_perf: false
     steps:
       - name: Configure Docker
         run: gcloud auth configure-docker us-docker.pkg.dev -q
@@ -106,6 +111,7 @@ jobs:
           PROJECT_NAME: ${{ vars.PROJECT_NAME }}
           DOCKER_IMAGE_NAME: ${{ matrix.image_name }}
           RC_SHA: ${{ needs.get_maxtext_sha.outputs.rc_sha }}
+          TAG_PREFIX: ${{ matrix.tag_prefix || '' }}
           CHECK_PERF: ${{ matrix.check_perf }}
         run: |
           set -euo pipefail
@@ -116,17 +122,19 @@ jobs:
           fi
 
           SOURCE_IMAGE="us-docker.pkg.dev/${PROJECT_NAME}/maxtext-images/${DOCKER_IMAGE_NAME}"
+          # TPU images are tagged <sha>, the amd64-only GPU image amd64-<sha>.
+          RC_TAG="${TAG_PREFIX}${RC_SHA}"
 
-          # Resolve RC_SHA to its exact image digest. Keep stderr visible so auth/API errors are never masked.
-          if ! RC_DIGEST="$(gcloud container images describe "${SOURCE_IMAGE}:${RC_SHA}" --format='value(image_summary.digest)')"; then
-            echo "::error::Failed to resolve ${SOURCE_IMAGE}:${RC_SHA} in Artifact Registry."
+          # Resolve RC_TAG to its exact image digest. Keep stderr visible so auth/API errors are never masked.
+          if ! RC_DIGEST="$(gcloud container images describe "${SOURCE_IMAGE}:${RC_TAG}" --format='value(image_summary.digest)')"; then
+            echo "::error::Failed to resolve ${SOURCE_IMAGE}:${RC_TAG} in Artifact Registry."
             exit 1
           fi
           if [[ ! "${RC_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Unexpected digest '${RC_DIGEST}' returned for ${SOURCE_IMAGE}:${RC_SHA}."
+            echo "::error::Unexpected digest '${RC_DIGEST}' returned for ${SOURCE_IMAGE}:${RC_TAG}."
             exit 1
           fi
-          echo "Resolved ${SOURCE_IMAGE}:${RC_SHA} -> ${RC_DIGEST}"
+          echo "Resolved ${SOURCE_IMAGE}:${RC_TAG} -> ${RC_DIGEST}"
 
           # Fetch all tags attached to this exact digest so stale tags on older digests cannot satisfy the gate.
           if ! DIGEST_TAGS="$(gcloud container images list-tags "${SOURCE_IMAGE}" \
@@ -142,8 +150,8 @@ jobs:
             grep -Fxq -- "$1" <<< "${DIGEST_TAGS}"
           }
 
-          if ! has_tag "${RC_SHA}"; then
-            echo "::error::Tag '${RC_SHA}' was not found on ${SOURCE_IMAGE}@${RC_DIGEST} (possible concurrent re-tag)."
+          if ! has_tag "${RC_TAG}"; then
+            echo "::error::Tag '${RC_TAG}' was not found on ${SOURCE_IMAGE}@${RC_DIGEST} (possible concurrent re-tag)."
             exit 1
           fi
 
@@ -154,11 +162,11 @@ jobs:
             fi
           done <<< "${DIGEST_TAGS}"
 
-          FAIL_TAGS=("failed-e2e-${RC_SHA}" "unknown-e2e-${RC_SHA}")
-          REQ_TAGS=("verified-ci-${RC_SHA}" "verified-e2e-${RC_SHA}")
+          FAIL_TAGS=("failed-e2e-${RC_TAG}" "unknown-e2e-${RC_TAG}")
+          REQ_TAGS=("verified-ci-${RC_TAG}" "verified-e2e-${RC_TAG}")
           if [[ "${CHECK_PERF}" == "true" ]]; then
-            FAIL_TAGS+=("failed-perf-${RC_SHA}" "failed-run-${RC_SHA}")
-            REQ_TAGS+=("verified-perf-${RC_SHA}")
+            FAIL_TAGS+=("failed-perf-${RC_TAG}" "failed-run-${RC_TAG}")
+            REQ_TAGS+=("verified-perf-${RC_TAG}")
           fi
 
           PRESENT_FAIL_TAGS=()
@@ -168,7 +176,7 @@ jobs:
             fi
           done
           if [[ ${#PRESENT_FAIL_TAGS[@]} -ne 0 ]]; then
-            echo "::error::Failure tag(s) present on ${SOURCE_IMAGE}:${RC_SHA} (${RC_DIGEST}): ${PRESENT_FAIL_TAGS[*]}"
+            echo "::error::Failure tag(s) present on ${SOURCE_IMAGE}:${RC_TAG} (${RC_DIGEST}): ${PRESENT_FAIL_TAGS[*]}"
             exit 1
           fi
 
@@ -179,11 +187,11 @@ jobs:
             fi
           done
           if [[ ${#MISSING_TAGS[@]} -ne 0 ]]; then
-            echo "::error::${SOURCE_IMAGE}:${RC_SHA} (${RC_DIGEST}) is missing required certification tag(s): ${MISSING_TAGS[*]}"
+            echo "::error::${SOURCE_IMAGE}:${RC_TAG} (${RC_DIGEST}) is missing required certification tag(s): ${MISSING_TAGS[*]}"
             exit 1
           fi
 
-          echo "All required certification tags are present on ${SOURCE_IMAGE}:${RC_SHA} (${RC_DIGEST})."
+          echo "All required certification tags are present on ${SOURCE_IMAGE}:${RC_TAG} (${RC_DIGEST})."
 
   publish_to_pypi:
     name: Publish MaxText to PyPI
@@ -256,6 +264,9 @@ jobs:
             image_name: tpu_pre_training
           - name: 'TPU Post-Training'
             image_name: tpu_post_training
+          - name: 'GPU Pre-Training'
+            image_name: gpu_pre_training
+            tag_prefix: 'amd64-'
     steps:
       - name: Configure Docker
         run: gcloud auth configure-docker us-docker.pkg.dev -q
@@ -265,12 +276,15 @@ jobs:
           PROJECT_NAME: ${{ vars.PROJECT_NAME }}
           IMAGE_NAME: ${{ matrix.image_name }}
           RC_SHA: ${{ needs.get_maxtext_sha.outputs.rc_sha }}
+          TAG_PREFIX: ${{ matrix.tag_prefix || '' }}
           PYPI_VERSION: ${{ needs.get_maxtext_sha.outputs.package_version }}
         run: |
           set -euo pipefail
           SOURCE_IMAGE="us-docker.pkg.dev/${PROJECT_NAME}/maxtext-images/${IMAGE_NAME}"
-          if ! gcloud container images describe "${SOURCE_IMAGE}:${RC_SHA}" >/dev/null; then
-            echo "::error::Failed to verify ${SOURCE_IMAGE}:${RC_SHA} in Artifact Registry."
+          RC_TAG="${TAG_PREFIX}${RC_SHA}"
+          if ! gcloud container images describe "${SOURCE_IMAGE}:${RC_TAG}" >/dev/null; then
+            echo "::error::Failed to verify ${SOURCE_IMAGE}:${RC_TAG} in Artifact Registry."
             exit 1
           fi
-          gcloud container images add-tag "${SOURCE_IMAGE}:${RC_SHA}" "${SOURCE_IMAGE}:${PYPI_VERSION}" --quiet
+          # Every image is promoted as <image>:<version>, also the amd64-only GPU image.
+          gcloud container images add-tag "${SOURCE_IMAGE}:${RC_TAG}" "${SOURCE_IMAGE}:${PYPI_VERSION}" --quiet
