@@ -1,0 +1,128 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pi0.5 (lerobot/pi05_base) Vision-Language-Action Configuration.
+# 2-expert Mixture-of-Transformers: PaliGemma-2B VLM Expert + Gemma-300M Flow-Matching Action Expert.
+
+# Model Identity and Architecture
+pretrained_model_name_or_path: 'lerobot/pi05_base'
+model_name: pi05
+model_type: 'VLA'
+supported_types: ['VLA']
+
+# Module import path and default architecture (matches `lerobot/pi05_base`).
+transformer_class: maxtext.m3.models.pi05.modeling_pi05.PI05ForConditionalGeneration
+transformer_config:
+  vlm_config:
+    text_config:
+      hidden_size: 2048
+      num_hidden_layers: 18
+      intermediate_size: 16384
+      num_attention_heads: 8
+      num_key_value_heads: 1
+      head_dim: 256
+      vocab_size: 257152
+      rms_norm_eps: 1.0e-6
+      rope_theta: 10000.0
+    vision_config:
+      hidden_size: 1152
+      intermediate_size: 4304
+      patch_size: 14
+      image_size: 224
+      num_hidden_layers: 27
+      num_attention_heads: 16
+      num_channels: 3
+      layer_norm_eps: 1.0e-6
+    projection_dim: 2048
+    image_token_id: 257152
+  dit_config:
+    hidden_size: 1024
+    num_hidden_layers: 18
+    intermediate_size: 4096
+    num_attention_heads: 8
+    num_key_value_heads: 1
+    head_dim: 256
+    rms_norm_eps: 1.0e-6
+    rope_theta: 10000.0
+  chunk_size: 50
+  max_action_dim: 32
+  num_inference_steps: 10
+  min_period: 0.004
+  max_period: 4.0
+
+# Model dtypes
+weights_dtype: 'bfloat16'
+activations_dtype: 'bfloat16'
+
+# Inference parameters
+num_inference_steps: 10
+seed: 0
+
+# Execution parameters
+precision: 'DEFAULT'
+scan_layers: False
+jit_initializers: True
+from_pt: True
+dropout: 0.0
+remat_policy: 'NONE'
+names_which_can_be_saved: []
+names_which_can_be_offloaded: []
+enable_jax_named_scopes: False
+quantization: ''
+
+# Device, Mesh Topology & SPMD Partitioning
+hardware: 'tpu'
+skip_jax_distributed_system: False
+jax_cache_dir: ''
+mesh_axes: ['data', 'fsdp', 'context', 'tensor']
+logical_axis_rules: [
+  ['batch', ['data', 'fsdp']],
+  ['embed', ['fsdp']],
+  ['heads', 'tensor'],
+  ['kv', null],
+  ['mlp', 'tensor'],
+  ['norm', null],
+]
+data_sharding: [['data', 'fsdp', 'context', 'tensor']]
+dcn_data_parallelism: 1
+dcn_fsdp_parallelism: 1
+dcn_context_parallelism: 1
+dcn_tensor_parallelism: 1
+ici_data_parallelism: 1
+ici_fsdp_parallelism: -1
+ici_context_parallelism: 1
+ici_tensor_parallelism: 1
+allow_split_physical_axes: False
+compile_topology_num_slices: -1
+num_slices: 1
+quantization_local_shard_count: 1
+per_device_batch_size: 1.0
+
+# Checkpoint, Paths & Orbax
+run_name: ''
+base_output_directory: ''
+checkpoint_directory: ''
+output_dir: ''
+checkpoint_every: -1
+checkpoint_dir: ''
+save_final_checkpoint: False
+save_config_to_gcs: False
+enable_single_replica_ckpt_restoring: False
+aot_cache_dir: ''
+revision: ''
+
+# Profiling
+enable_profiler: False
+skip_first_n_steps_for_profiler: 1
+profiler_steps: 1

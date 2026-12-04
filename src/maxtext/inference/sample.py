@@ -66,6 +66,8 @@ MODEL_NAME_TO_PIPELINE = {
     "wan2.1": "wan_pipeline.WanPipeline2_1",
     # Wan 2.2 TI2V-5B, T2V only (TI2V image conditioning is a follow-up): same pipeline, only the VAE config differs.
     "wan2.2": "wan_pipeline.WanPipeline2_1",
+    # Pi0.5 VLA flow-matching action generation pipeline.
+    "pi05": "pi05_pipeline.Pi05Pipeline",
 }
 
 

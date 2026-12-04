@@ -5555,6 +5555,158 @@ class WAN2_1_HF_TO_MAXTEXT:
     return mapping, hooks
 
 
+class PI05_HF_TO_MAXTEXT:
+  """Parameter mapping and hooks for converting Pi0.5 (PI05) checkpoints to MaxText NNX.
+
+  Supports both Hugging Face `transformers.PI05ForConditionalGeneration` checkpoints
+  (`key_style="transformers"`) and native LeRobot `lerobot/pi05_base` safetensors
+  (`key_style="lerobot"`). When `key_style="auto"`, selects `"lerobot"` if
+  `hf_config.get("type") == "pi05"` or `hf_config.get("checkpoint_format") == "lerobot"`,
+  otherwise `"transformers"`.
+  """
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.pi05.modeling_pi05.PI05ForConditionalGeneration",
+  }
+  FP32_PARAM_KEYWORDS = ("norm", "embed_action_time", "action_out_proj")
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False, key_style="auto"):
+    """Returns `{maxtext_key: hf_key}` for the Pi0.5 component."""
+    return PI05_HF_TO_MAXTEXT._build(component, hf_config, scan_layers, key_style)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False, key_style="auto"):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for the Pi0.5 component."""
+    return PI05_HF_TO_MAXTEXT._build(component, hf_config, scan_layers, key_style)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    """Storage dtype of a converted param: `weights_dtype` except FP32_PARAM_KEYWORDS."""
+    if component != "transformer":
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in PI05_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers=False, key_style="auto"):
+    """Builds `(param_mapping, hook_fns)` for Pi0.5."""
+    if component != "transformer":
+      raise ValueError(f"Unknown Pi0.5 component: {component}")
+    if scan_layers:
+      raise NotImplementedError("scan_layers=True is not yet supported for Pi0.5.")
+
+    if hasattr(hf_config, "to_dict"):
+      hf_config = hf_config.to_dict()
+    hf_config = hf_config or {}
+
+    if key_style == "auto":
+      is_lerobot = hf_config.get("type") == "pi05" or hf_config.get("checkpoint_format") == "lerobot"
+    elif key_style in ("transformers", "lerobot"):
+      is_lerobot = key_style == "lerobot"
+    else:
+      raise ValueError(f"Unknown Pi0.5 key_style '{key_style}'; expected 'auto', 'transformers', or 'lerobot'.")
+
+    vlm_cfg = hf_config.get("vlm_config") or {}
+    text_cfg = vlm_cfg.get("text_config") or {}
+    vision_cfg = vlm_cfg.get("vision_config") or {}
+    dit_cfg = hf_config.get("dit_config") or {}
+
+    num_vlm_layers = int(text_cfg.get("num_hidden_layers", 18))
+    num_vision_layers = int(vision_cfg.get("num_hidden_layers", 27))
+    num_dit_layers = int(dit_cfg.get("num_hidden_layers", 18))
+
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      """PyTorch linear weight (out, in) -> Flax kernel (in, out)."""
+      return x.T
+
+    def conv(x, target_shape):
+      """PyTorch conv weight (out, in, kH, kW) -> Flax kernel (kH, kW, in, out)."""
+      return np.transpose(x, (2, 3, 1, 0))
+
+    def add(maxtext_key, hf_key, hook=None):
+      mapping[maxtext_key] = hf_key
+      if hook is not None:
+        hooks[maxtext_key] = hook
+
+    if is_lerobot:
+      dit_prefix = "paligemma_with_expert.gemma_expert.model"
+      vlm_prefix = "paligemma_with_expert.paligemma.model"
+      vision_prefix = f"{vlm_prefix}.vision_tower.vision_model"
+      embed_tokens_hf = "paligemma_with_expert.paligemma.lm_head.weight"
+      action_time_prefix = ""
+    else:
+      dit_prefix = "model.dit"
+      vlm_prefix = "model.vlm"
+      vision_prefix = f"{vlm_prefix}.vision_tower"
+      embed_tokens_hf = f"{vlm_prefix}.language_model.embed_tokens.weight"
+      action_time_prefix = "embed_action_time."
+
+    # 1. Action Expert (DiT / Gemma-300M with adaRMSNorm)
+    for i in range(num_dit_layers):
+      mt = f"model-dit-layers-{i}"
+      hf = f"{dit_prefix}.layers.{i}"
+      for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        add(f"{mt}-self_attn-{proj}-kernel", f"{hf}.self_attn.{proj}.weight", transpose)
+      for proj in ("gate_proj", "up_proj", "down_proj"):
+        add(f"{mt}-mlp-{proj}-kernel", f"{hf}.mlp.{proj}.weight", transpose)
+      for norm in ("input_layernorm", "post_attention_layernorm"):
+        add(f"{mt}-{norm}-dense-kernel", f"{hf}.{norm}.dense.weight", transpose)
+        add(f"{mt}-{norm}-dense-bias", f"{hf}.{norm}.dense.bias")
+    add("model-dit-norm-dense-kernel", f"{dit_prefix}.norm.dense.weight", transpose)
+    add("model-dit-norm-dense-bias", f"{dit_prefix}.norm.dense.bias")
+
+    # 2. Vision Tower (SigLIP)
+    add("model-vlm-vision_tower-embeddings-patch_embedding-kernel", f"{vision_prefix}.embeddings.patch_embedding.weight", conv)
+    add("model-vlm-vision_tower-embeddings-patch_embedding-bias", f"{vision_prefix}.embeddings.patch_embedding.bias")
+    add(
+        "model-vlm-vision_tower-embeddings-position_embedding-embedding",
+        f"{vision_prefix}.embeddings.position_embedding.weight",
+    )
+    for i in range(num_vision_layers):
+      mt = f"model-vlm-vision_tower-encoder-layers-{i}"
+      hf = f"{vision_prefix}.encoder.layers.{i}"
+      for norm in ("layer_norm1", "layer_norm2"):
+        add(f"{mt}-{norm}-scale", f"{hf}.{norm}.weight")
+        add(f"{mt}-{norm}-bias", f"{hf}.{norm}.bias")
+      for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+        add(f"{mt}-self_attn-{proj}-kernel", f"{hf}.self_attn.{proj}.weight", transpose)
+        add(f"{mt}-self_attn-{proj}-bias", f"{hf}.self_attn.{proj}.bias")
+      for fc in ("fc1", "fc2"):
+        add(f"{mt}-mlp-{fc}-kernel", f"{hf}.mlp.{fc}.weight", transpose)
+        add(f"{mt}-mlp-{fc}-bias", f"{hf}.mlp.{fc}.bias")
+    add("model-vlm-vision_tower-post_layernorm-scale", f"{vision_prefix}.post_layernorm.weight")
+    add("model-vlm-vision_tower-post_layernorm-bias", f"{vision_prefix}.post_layernorm.bias")
+
+    # 3. Multimodal Projector
+    add("model-vlm-multi_modal_projector-linear-kernel", f"{vlm_prefix}.multi_modal_projector.linear.weight", transpose)
+    add("model-vlm-multi_modal_projector-linear-bias", f"{vlm_prefix}.multi_modal_projector.linear.bias")
+
+    # 4. VLM Language Backbone (Gemma-2B)
+    add("model-vlm-language_model-embed_tokens-embedding", embed_tokens_hf)
+    for i in range(num_vlm_layers):
+      mt = f"model-vlm-language_model-layers-{i}"
+      hf = f"{vlm_prefix}.language_model.layers.{i}"
+      for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        add(f"{mt}-self_attn-{proj}-kernel", f"{hf}.self_attn.{proj}.weight", transpose)
+      for proj in ("gate_proj", "up_proj", "down_proj"):
+        add(f"{mt}-mlp-{proj}-kernel", f"{hf}.mlp.{proj}.weight", transpose)
+      for norm in ("input_layernorm", "post_attention_layernorm"):
+        add(f"{mt}-{norm}-weight", f"{hf}.{norm}.weight")
+    add("model-vlm-language_model-norm-weight", f"{vlm_prefix}.language_model.norm.weight")
+
+    # 5. Action / Timestep Projections & Output Head
+    for name in ("action_in_proj", "time_mlp_in", "time_mlp_out"):
+      add(f"embed_action_time-{name}-kernel", f"{action_time_prefix}{name}.weight", transpose)
+      add(f"embed_action_time-{name}-bias", f"{action_time_prefix}{name}.bias")
+    add("action_out_proj-kernel", "action_out_proj.weight", transpose)
+    add("action_out_proj-bias", "action_out_proj.bias")
+
+    return mapping, hooks
+
+
 def _qwen3_8_flash_next_hf_config_dict(config):
   """Returns the HF config as a dict, accepting a `PreTrainedConfig` (e.g. `HF_MODEL_CONFIGS[...]`) or a dict."""
   if hasattr(config, "to_dict"):
@@ -6671,4 +6823,5 @@ VLLM_HOOK_FNS = {
 DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
+    "pi05": PI05_HF_TO_MAXTEXT,
 }
