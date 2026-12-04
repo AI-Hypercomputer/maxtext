@@ -81,6 +81,7 @@ from maxtext.common.gcloud_stub import vertex_tensorboard_modules
 from maxtext.common import metric_logger
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
@@ -1808,7 +1809,15 @@ def get_train_func(config, recorder, argv):
     def train_func():
       run(config, recorder)
 
-  return train_func
+  def train_func_with_cleanup():
+    try:
+      train_func()
+    finally:
+      # Explicitly close data iterators before interpreter shutdown so worker
+      # processes do not fall back to exit hooks.
+      multihost_dataloading.cleanup_all_iterators()
+
+  return train_func_with_cleanup
 
 
 def main(argv: Sequence[str]) -> None:

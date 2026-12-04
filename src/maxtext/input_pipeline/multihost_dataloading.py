@@ -243,11 +243,13 @@ class MultiHostDataLoadIterator:
     self.out_of_data = False
     self.last_local_data = None
     self._reset_and_unread = False
+    self._closed = False
     self.generate_padding_batch = generate_padding_batch
     self.expansion_loading_factor_for_grain = expansion_loading_factor_for_grain
     _GLOBAL_MULTIHOST_ITERATORS.add(self)
 
   def reset(self):
+    """Rebuilds the local iterator from the underlying dataloader."""
     if hasattr(self.dataloader, "as_numpy_iterator"):
       self.local_iterator = self.dataloader.as_numpy_iterator()
     elif isinstance(self.dataloader, Iterable):
@@ -257,12 +259,17 @@ class MultiHostDataLoadIterator:
     self.out_of_data = False
     self.last_local_data = None
     self._reset_and_unread = True
+    self._closed = False
 
   def close(self):
+    """Closes the underlying iterator and dataloader at most once."""
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
     if hasattr(self, "local_iterator"):
       _close_iterator(self.local_iterator)
       _terminate_iterator_workers(self.local_iterator)
-    if hasattr(self, "dataloader"):
+    if hasattr(self, "dataloader") and self.dataloader is not getattr(self, "local_iterator", None):
       _close_iterator(self.dataloader)
       _terminate_iterator_workers(self.dataloader)
     _cleanup_orphaned_multiprocessing_processes()
@@ -416,6 +423,7 @@ class RemoteIterator:
     self.global_shape = global_shape
     self.checkpoint_path = checkpoint_path
     self.elastic = elastic
+    self._closed = False
     _GLOBAL_REMOTE_ITERATORS.add(self)
     max_logging.log("RemoteIterator initiated")
 
@@ -480,12 +488,17 @@ class RemoteIterator:
       self.iterator = iter(self.dataloader)
     else:
       raise ValueError("Type error: dataloader should be Iterable.")
+    self._closed = False
 
   def close(self, dummy_array=None):
+    """Closes the colocated iterator and dataloader at most once."""
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
     if hasattr(self, "iterator"):
       _close_iterator(self.iterator)
       _terminate_iterator_workers(self.iterator)
-    if hasattr(self, "dataloader"):
+    if hasattr(self, "dataloader") and self.dataloader is not getattr(self, "iterator", None):
       _close_iterator(self.dataloader)
       _terminate_iterator_workers(self.dataloader)
     _cleanup_orphaned_multiprocessing_processes()
@@ -562,6 +575,7 @@ class RemoteIteratorWrapper:
       elastic=False,
       count_shards: bool = False,
   ):
+    self._closed = False
     self.elastic = elastic
     self.cpu_devices = _colocated_cpu_devices(tuple(global_mesh.devices.flat))
     self.cpu_mesh = _colocated_cpu_mesh(global_mesh)
@@ -631,6 +645,10 @@ class RemoteIteratorWrapper:
     return jax.device_put(words, NamedSharding(self.cpu_mesh, PartitionSpec()))
 
   def close(self):
+    """Closes the remote colocated iterator at most once."""
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
     if hasattr(self, "local_iterator") and hasattr(self.local_iterator, "close") and callable(self.local_iterator.close):
       try:
         self.local_iterator.close(self.dummy_array)
@@ -645,6 +663,7 @@ class RemoteIteratorWrapper:
 
   def reset(self):
     self.local_iterator.reset()  # pyrefly: ignore[missing-attribute]
+    self._closed = False
 
   def __next__(self):
     out = self.local_iterator.get_next(self.dummy_array)  # pyrefly: ignore[missing-attribute]

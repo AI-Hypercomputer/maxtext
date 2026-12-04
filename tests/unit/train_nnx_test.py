@@ -1653,5 +1653,21 @@ class TestNNXNamedScopeContext(unittest.TestCase):
     self.assertIn("_Attn/query_norm/rsqrt", hlo)
 
 
+class TrainFuncExitCleanupTest(unittest.TestCase):
+  """Verifies get_train_func() closes registered data iterators on exit."""
+
+  def test_train_func_cleans_up_iterators_on_exception(self):
+    fake_config = pytypes.SimpleNamespace(elastic_enabled=False)
+
+    with (
+        mock.patch.object(pre_train, "run", side_effect=RuntimeError("boom")),
+        mock.patch.object(pre_train.multihost_dataloading, "cleanup_all_iterators") as mock_cleanup,
+        self.assertRaisesRegex(RuntimeError, "boom"),
+    ):
+      pre_train.get_train_func(fake_config, None, ["train.py"])()
+
+    mock_cleanup.assert_called_once()
+
+
 if __name__ == "__main__":
   unittest.main()
