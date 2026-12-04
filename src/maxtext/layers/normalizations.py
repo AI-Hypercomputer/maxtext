@@ -15,7 +15,7 @@
 """Normalization Layers."""
 
 import functools
-from typing import Any
+from typing import Any, Literal
 
 from flax import nnx
 import jax
@@ -435,13 +435,17 @@ class Qwen3NextRMSNormGated(nnx.Module):
       dtype: DType,
       weight_dtype: DType,
       shard_mode: ShardMode = ShardMode.AUTO,
+      activation: Literal["silu", "sigmoid"] = "silu",
       *,
       rngs: nnx.Rngs,
   ):
+    if activation not in ("silu", "sigmoid"):
+      raise ValueError(f"Unsupported gated RMSNorm activation: {activation!r}. Expected 'silu' or 'sigmoid'.")
     self.num_features = num_features
     self.epsilon = epsilon
     self.dtype = dtype
     self.weight_dtype = weight_dtype
+    self.activation = activation
     self.rms_norm = nnx.data(
         RMSNorm(
             num_features=num_features,
@@ -474,8 +478,9 @@ class Qwen3NextRMSNormGated(nnx.Module):
     """
     normalized_states = self.rms_norm(hidden_states, out_sharding=out_sharding)
 
-    # Gated Activation using SiLU (Sigmoid-weighted Linear Unit)
-    gated_states = normalized_states * jax.nn.silu(gate.astype(jnp.float32))
+    # Gated Activation (SiLU for Qwen3-Next/3.5, Sigmoid for Qwen4)
+    gate_fn = jax.nn.sigmoid if self.activation == "sigmoid" else jax.nn.silu
+    gated_states = normalized_states * gate_fn(gate.astype(jnp.float32))
 
     return gated_states.astype(self.dtype)
 

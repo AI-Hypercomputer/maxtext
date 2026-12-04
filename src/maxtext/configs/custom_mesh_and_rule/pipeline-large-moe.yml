@@ -64,6 +64,7 @@ logical_axis_rules: [
                       ['embed', ['fsdp', 'expert']], # remove context from embed sharding
                       ['embed_attn', ['fsdp', 'expert']], # remove context from embed sharding
                       ['embed_vocab', ['fsdp', 'expert']],
+                      ['ple_vocab', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'expert', 'tensor', 'tensor_sequence']],
                       ['embed_moe', ['fsdp']],
                       ['embed_router', ['fsdp']],
                       ['q_lora', ['fsdp']],

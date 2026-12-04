@@ -28,6 +28,7 @@ logical_axis_rules: [
                       ['embed', ['fsdp']],
                       ['embed_attn', ['fsdp']],
                       ['embed_vocab', ['fsdp']],
+                      ['ple_vocab', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'expert', 'tensor', 'tensor_sequence']],
                       ['embed_moe', ['fsdp']],
                       ['embed_router', ['fsdp']],
                       ['q_lora', ['fsdp']],

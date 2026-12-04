@@ -44,6 +44,7 @@ logical_axis_rules: [
                       # Vocab Weights
                       ['vocab', []],
                       ['embed_vocab', ['fsdp', 'context', 'expert']],
+                      ['ple_vocab', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'expert', 'tensor', 'tensor_sequence']],
                       # ==========================================
                       # Attention
                       # ==========================================
