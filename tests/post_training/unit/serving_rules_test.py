@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for Topology and rl_dtype_policy."""
+"""Tests for Topology, rl_dtype_policy, and the maxtext rollout_layout."""
 
 import json
 import types
@@ -22,7 +22,11 @@ from absl.testing import absltest
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.integration.vllm import convert_utils
 from maxtext.integration.vllm import serving_rules
+from maxtext.weights import errors
+from maxtext.weights import layout
+from maxtext.weights import ops
 from maxtext.weights import rules
 
 
@@ -68,6 +72,15 @@ def _make_cfg(**overrides):
   )
   defaults.update(overrides)
   return types.SimpleNamespace(**defaults)
+
+
+def _run_layout_rules(layout_rules, state):
+  env: dict[str, ops.Array] = dict(state)
+  for r in layout_rules:
+    outs = ops.execute(r.ops, np, tuple(env[k] for k in r.source_keys))
+    for k, v in zip(r.target_keys, outs, strict=True):
+      env[k] = v
+  return {k: v for k, v in env.items() if not k.startswith(ops.TMP_KEY_PREFIX)}
 
 
 class TopologyAndHelpersTest(unittest.TestCase):
@@ -202,6 +215,195 @@ class TopologyAndHelpersTest(unittest.TestCase):
         np.dtype(np.float16),
     )
     self.assertIsNone(pol_sizes(("params-g",), ("model.layers.0.mlp.gate.weight",), np.dtype(np.int32)))
+
+
+class MaxtextRolloutLayoutTest(unittest.TestCase):
+
+  def _synthetic_moe_src(self, *, num_experts=4, emb=64, moe=64, nkv=2, hd=16, is_fp8=False, b=128):
+    """Returns a source Layout with one layer of non-Qwen-named KV and routed-expert leaves."""
+
+    def sdim(d):
+      return d if d < b else d // b
+
+    dt = ops.np_dtype("float8_e4m3fn") if is_fp8 else np.dtype(jnp.bfloat16)
+    leaves = {
+        "params-decoder-layers_0-attn-key-kernel": layout.LeafSpec((emb, nkv, hd), dt),
+        "params-decoder-layers_0-attn-value-kernel": layout.LeafSpec((emb, nkv, hd), dt),
+        "params-decoder-layers_0-custom_moe-wi_0": layout.LeafSpec((num_experts, emb, moe), dt),
+        "params-decoder-layers_0-custom_moe-wi_1": layout.LeafSpec((num_experts, emb, moe), dt),
+        "params-decoder-layers_0-custom_moe-wo": layout.LeafSpec((num_experts, moe, emb), dt),
+    }
+    if is_fp8:
+      f32 = np.dtype(np.float32)
+      leaves["params-decoder-layers_0-attn-key-kernel_scale"] = layout.LeafSpec((sdim(emb), sdim(nkv), sdim(hd)), f32)
+      leaves["params-decoder-layers_0-attn-value-kernel_scale"] = layout.LeafSpec((sdim(emb), sdim(nkv), sdim(hd)), f32)
+      leaves["params-decoder-layers_0-custom_moe-wi_0_scale"] = layout.LeafSpec((num_experts, sdim(emb), sdim(moe)), f32)
+      leaves["params-decoder-layers_0-custom_moe-wi_1_scale"] = layout.LeafSpec((num_experts, sdim(emb), sdim(moe)), f32)
+      leaves["params-decoder-layers_0-custom_moe-wo_scale"] = layout.LeafSpec((num_experts, sdim(moe), sdim(emb)), f32)
+    return layout.Layout(names=layout.Names.MAXTEXT, leaves=leaves, expert_axis_grouped=True)
+
+  def test_family_agnostic_derivation_per_shard_vs_concat_and_fp8_moe_split(self):
+    # Synthetic non-Qwen decoder_block derives identical rule shapes structurally from src.
+    cfg = _make_cfg(decoder_block="default", moe_mlp_dim=64, padded_base_moe_mlp_dim=128)
+    spec = rules.ModelSpec.from_maxtext_config(cfg)
+    src = self._synthetic_moe_src()
+
+    topo_interleave = serving_rules.Topology.from_config(
+        cfg, sharding_hints={"tensor_parallel_size": 2, "kv_tp_size": 4, "moe_mlp_tp_size": 2}
+    )
+    dst_i = serving_rules.rollout_layout(cfg, spec, topo_interleave, backend="maxtext", src=src)
+    self.assertEqual(dst_i.names, layout.Names.MAXTEXT)
+    self.assertTrue(dst_i.expert_axis_grouped)
+
+    # A vision-tower key/value kernel whose head count equals num_kv_heads is not KV-replicated.
+    assert src.leaves is not None
+    vision_key = "params-vision_encoder-Qwen3_5MoeVisionEncoder_0-blocks_0-attn-attn-key-kernel"
+    src_mm = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={**src.leaves, vision_key: layout.LeafSpec((32, 2, 8), np.dtype(jnp.bfloat16))},
+        expert_axis_grouped=True,
+    )
+    dst_mm = serving_rules.rollout_layout(cfg, spec, topo_interleave, backend="maxtext", src=src_mm)
+    self.assertEqual(dst_mm.rules, dst_i.rules)
+    self.assertEqual(sum(any("repeat" in op for op in r.ops) for r in dst_i.rules), 2)
+
+    # Execute wi_0/wi_1 -> wi under PER_SHARD_INTERLEAVE and verify per-shard padding vs global CONCAT.
+    rng = np.random.default_rng(13)
+    w0 = rng.standard_normal((4, 64, 64)).astype(np.float32)
+    w1 = rng.standard_normal((4, 64, 64)).astype(np.float32)
+    wo = rng.standard_normal((4, 64, 64)).astype(np.float32)
+    k = rng.standard_normal((64, 2, 16)).astype(np.float32)
+    v = rng.standard_normal((64, 2, 16)).astype(np.float32)
+    state = {
+        "params-decoder-layers_0-attn-key-kernel": k,
+        "params-decoder-layers_0-attn-value-kernel": v,
+        "params-decoder-layers_0-custom_moe-wi_0": w0,
+        "params-decoder-layers_0-custom_moe-wi_1": w1,
+        "params-decoder-layers_0-custom_moe-wo": wo,
+    }
+    out_i = _run_layout_rules(dst_i.rules, state)
+    self.assertEqual(out_i["params-decoder-layers_0-attn-key-kernel"].shape, (64, 4, 16))
+    wi_got = out_i["params-decoder-layers_0-custom_moe-wi"]
+    interleave = convert_utils._interleave_moe_weights  # pylint: disable=protected-access
+    wi_ref = interleave(w0, w1, (4, 64, 256), n_shards=2, axis=2)
+    np.testing.assert_array_equal(wi_got, np.asarray(wi_ref))
+    # Shard 0 has non-zero at [0:32], zeros at [32:64]; shard 1 gate starts at 128.
+    np.testing.assert_array_equal(wi_got[:, :, 32:64], 0.0)
+    np.testing.assert_array_equal(wi_got[:, :, 128:160], w0[:, :, 32:64])
+
+    # CONCAT mode pads globally on tail.
+    topo_concat = serving_rules.Topology.from_config(cfg, moe_fused_layout=convert_utils.MoEFusedLayout.CONCAT, moe_tp=2)
+    dst_c = serving_rules.rollout_layout(cfg, spec, topo_concat, backend="maxtext", src=src)
+    out_c = _run_layout_rules(dst_c.rules, state)
+    np.testing.assert_array_equal(out_c["params-decoder-layers_0-custom_moe-wi"][:, :, :64], w0)
+    np.testing.assert_array_equal(out_c["params-decoder-layers_0-custom_moe-wi"][:, :, 64:128], 0.0)
+    np.testing.assert_array_equal(out_c["params-decoder-layers_0-custom_moe-wi"][:, :, 128:192], w1)
+
+    # fp8_moe emits quantize_fp8 into all-"__tmp__:" intermediates followed by 1-output LayoutRules.
+    topo_fp8 = serving_rules.Topology.from_config(cfg, fp8_moe=True, moe_tp=2)
+    dst_fp8 = serving_rules.rollout_layout(cfg, spec, topo_fp8, backend="maxtext", src=src)
+    q_rules = [r for r in dst_fp8.rules if any("quantize_fp8" in op for op in r.ops)]
+    self.assertEqual(len(q_rules), 2)
+    for qr in q_rules:
+      self.assertIsNone(qr.sharding)
+      self.assertTrue(all(t.startswith(ops.TMP_KEY_PREFIX) for t in qr.target_keys))
+
+    # Missing src raises invalid_rule; dense without KV replication returns empty rules without src.
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(cfg, spec, topo_interleave, backend="maxtext", src=None)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    # A misspelled moe_fused_layout is rejected instead of falling through to the interleave ops.
+    topo_typo = serving_rules.Topology.from_config(cfg, moe_fused_layout="Concat", moe_tp=2)
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(cfg, spec, topo_typo, backend="maxtext", src=src)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    cfg_dense = _make_cfg(decoder_block="llama2", num_experts=1)
+    dst_dense = serving_rules.rollout_layout(
+        cfg_dense,
+        rules.ModelSpec.from_maxtext_config(cfg_dense),
+        serving_rules.Topology.from_config(cfg_dense, kv_tp=1),
+        backend="maxtext",
+        src=None,
+    )
+    self.assertEqual(dst_dense.rules, ())
+
+  def test_b3_blockwise_fp8_scales_and_error_guards(self):
+    cfg = _make_cfg(
+        weight_dtype="float8_e4m3fn",
+        weight_block_size=128,
+        emb_dim=256,
+        mlp_dim=256,
+        moe_mlp_dim=256,
+        head_dim=256,
+        gdn_key_head_dim=128,
+        gdn_value_head_dim=128,
+        padded_base_moe_mlp_dim=512,
+    )
+    spec = rules.ModelSpec.from_maxtext_config(cfg)
+    src = self._synthetic_moe_src(emb=256, moe=256, hd=256, is_fp8=True, b=128)
+    topo = serving_rules.Topology.from_config(cfg, kv_tp=4, moe_tp=2, target_dtype="float8_e4m3fn", prefuse_moe=True)
+    dst = serving_rules.rollout_layout(cfg, spec, topo, backend="maxtext", src=src)
+    assert dst.dtype_policy is not None
+    # B3 pass-through preserves native dtypes for all leaves (returns None).
+    self.assertIsNone(dst.dtype_policy(("params-x",), ("params-x",), np.dtype(jnp.bfloat16)))
+    target_names = {t for r in dst.rules for t in r.target_keys}
+    self.assertIn("params-decoder-layers_0-attn-key-kernel_scale", target_names)
+    self.assertIn("params-decoder-layers_0-custom_moe-wi_scale", target_names)
+    self.assertIn("params-decoder-layers_0-custom_moe-wo_scale", target_names)
+
+    # unquantized_modules=("routed_experts",) omits MoE *_scale rules.
+    cfg_unq = _make_cfg(**{**cfg.__dict__, "unquantized_modules": ("routed_experts",)})
+    dst_unq = serving_rules.rollout_layout(cfg_unq, spec, topo, backend="maxtext", src=src)
+    unq_targets = {t for r in dst_unq.rules for t in r.target_keys}
+    self.assertNotIn("params-decoder-layers_0-custom_moe-wi_scale", unq_targets)
+
+    # weight_block_size=None rejected with invalid_rule.
+    cfg_noblock = _make_cfg(**{**cfg.__dict__, "weight_block_size": None})
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(
+          cfg_noblock, rules.ModelSpec.from_maxtext_config(cfg_noblock), topo, backend="maxtext", src=src
+      )
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # A mixed FP8 trainer -> fp8_moe sampler is not B3 pass-through: no native scale rules, unique targets.
+    topo_mixed = serving_rules.Topology.from_config(cfg, kv_tp=4, moe_tp=2, fp8_moe=True, prefuse_moe=True)
+    dst_mixed = serving_rules.rollout_layout(cfg, spec, topo_mixed, backend="maxtext", src=src)
+    mixed_targets = [t for r in dst_mixed.rules for t in r.target_keys]
+    self.assertEqual(len(mixed_targets), len(set(mixed_targets)))
+    self.assertEqual(mixed_targets.count("params-decoder-layers_0-custom_moe-wi_scale"), 1)
+    self.assertNotIn("params-decoder-layers_0-attn-key-kernel_scale", mixed_targets)
+    # The blockwise-only rejection applies to B3 pass-through only; a bfloat16 target is left to build_plan.
+    topo_bf16 = serving_rules.Topology.from_config(cfg_noblock, kv_tp=4, moe_tp=2, target_dtype="bfloat16")
+    dst_bf16 = serving_rules.rollout_layout(
+        cfg_noblock, rules.ModelSpec.from_maxtext_config(cfg_noblock), topo_bf16, backend="maxtext", src=src
+    )
+    self.assertFalse(any(t.endswith("_scale") for r in dst_bf16.rules for t in r.target_keys))
+
+    # moe_mlp_dim=64 < b=128 <= 2*padded_dim=128 crosses unblocked->blocked threshold -> quant_block_indivisible.
+    cfg_cross = _make_cfg(**{**cfg.__dict__, "moe_mlp_dim": 64, "padded_base_moe_mlp_dim": 64})
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(
+          cfg_cross,
+          rules.ModelSpec.from_maxtext_config(cfg_cross),
+          serving_rules.Topology.from_config(cfg_cross, moe_tp=1, prefuse_moe=True),
+          backend="maxtext",
+          src=src,
+      )
+    self.assertEqual(ctx.exception.kind, "quant_block_indivisible")
+
+    # Per-shard chunk indivisible by block_size (256 // 4 = 64 % 128 != 0) -> quant_block_indivisible.
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(
+          cfg, spec, serving_rules.Topology.from_config(cfg, moe_tp=4), backend="maxtext", src=src
+      )
+    self.assertEqual(ctx.exception.kind, "quant_block_indivisible")
+
+    # kv_tp indivisible by num_kv_heads -> sharding_indivisible.
+    with self.assertRaises(errors.PlanError) as ctx:
+      serving_rules.rollout_layout(
+          cfg, spec, serving_rules.Topology.from_config(cfg, kv_tp=3, moe_tp=2), backend="maxtext", src=src
+      )
+    self.assertEqual(ctx.exception.kind, "sharding_indivisible")
 
 
 if __name__ == "__main__":
