@@ -208,6 +208,38 @@ its hand-rolled attention and vision tower are not yet sharded; GLM-5.3-Flash an
 own `Sharding` subclasses and mesh construction, which should converge on `DefaultSharding` and
 `mesh_from_config`.
 
+## Attention and custom kernels
+
+Standard attention routes through a frozen `AttentionKernel` (`core/kernels.py`) resolved once at
+construction via `kernels.attention_from_config(config, sharding, mesh=mesh)` (`auto`, `jax`,
+`tokamax`, `splash`, or `cudnn`). Resolving logical axes to `MeshAxes` in `__init__` keeps the
+descriptor static across `nnx.split`, `nnx.merge`, `jax.jit`, and layer `scan` without reading
+`jax.typeof(x).sharding` at trace time.
+
+Model-specific attention or recurrence kernels (such as block-sparse or linear/delta attention)
+belong in a sibling module inside `m3/models/<family>/` rather than bloating `core/kernels.py`,
+while following the same structure as `core/kernels.py` and `core/moe.py`:
+
+* **Frozen init-time descriptor and module-level `custom_vjp`.** Resolve sharding specs once at
+  construction into a frozen dataclass, place `@functools.partial(jax.custom_vjp, nondiff_argnums=...)`
+  at module level rather than inside a per-call closure, and pass typed `NamedTuple` or dataclass
+  bundles instead of wide untyped tuples for intermediate tiles or residuals.
+* **Always-`shard_map` on multi-device meshes.** Keep the inner kernel completely shard-agnostic
+  and wrap multi-device execution in `jax.shard_map` rather than mixing `shard_map` for one axis
+  with inner `with_sharding_constraint` calls for others. Reuse `core/kernels.py` mesh helpers
+  (`resolve_mesh_axes`, `mesh_axis_size`, `normalize_broadcast_spec`, `ensure_explicit_spec`)
+  instead of bespoke Auto-only mesh wrappers so `shard_mode=auto` and `shard_mode=explicit` work
+  uniformly, and fail fast on incompatible sharding layouts instead of silently dropping axes.
+* **Context-parallel KV, low-KV-head GQA, and remat-saved masks.** Under sequence sharding (CP or
+  `EP=CP`), prefer keeping `K, V` sharded across the `custom_vjp` boundary, gathering them inside
+  forward/backward with `jax.lax.all_gather`, and reducing `(dK, dV)` with `jax.lax.psum_scatter`
+  instead of saving replicated KV and emitting a backward `all-reduce` (a pattern to adopt into
+  `core/kernels.py` as well). When `head_shards > num_kv_heads`, repeating `K, V` before
+  head-sharding lets autodiff sum gradients cleanly. Detach non-differentiable integer
+  routing/indexing subgraphs with `jax.lax.stop_gradient`, and keep `infra/remat.py` free of
+  model-specific tag names (prefer a model-agnostic always-saveable tag convention when compact
+  masks must survive remat).
+
 ## MoE
 
 Routed-expert blocks (`MoEExecutor` in `core/moe.py`) share dispatch across models: routers stay
