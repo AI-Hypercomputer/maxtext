@@ -45,11 +45,71 @@ from maxtext.integration.vllm.maxtext_manifest_generator import (
     generate_maxtext_to_hf_manifest_dict,
 )
 from maxtext.integration.vllm.weight_mapping import (
+    SCHEMA_VERSION,
+    TMP_KEY_PREFIX,
     from_hf_impl,
     to_hf_impl,
     validate_manifest,
 )
 from maxtext.layers.quantizations import quantize_weight_per_channel
+
+
+def is_weight_mapping_manifest(obj: Any) -> bool:
+  """Return True if ``obj`` is a serialized or dict ``weight_mapping`` manifest."""
+  if isinstance(obj, str):
+    return '"weight_mapping"' in obj
+  return isinstance(obj, Mapping) and obj.get("schema_version") == SCHEMA_VERSION
+
+
+def validate_weight_sync_against_manifest(
+    converted_state: Mapping[str, Any],
+    dst_rule: Union[str, Mapping[str, Any]],
+    *,
+    drop_tied_dsts: bool = False,
+) -> List[str]:
+  """Compare converted state keys against expected target keys of ``dst_rule``."""
+  spec = validate_manifest(dst_rule)
+  dropped = set(spec["dropped_keys"])
+  expected: set[str] = set()
+  for rule in spec["rules"]:
+    if dropped.intersection((*rule["source_keys"], *rule["target_keys"])):
+      dropped.update(rule["target_keys"])
+      continue
+    for tk in rule["target_keys"]:
+      if not tk.startswith(TMP_KEY_PREFIX):
+        expected.add(tk)
+  if not drop_tied_dsts:
+    for src_k, dst_k in spec["tied_keys"]:
+      if src_k in expected and dst_k not in dropped:
+        expected.add(dst_k)
+  actual = set(converted_state.keys())
+  problems: List[str] = []
+  for k in sorted(expected - actual):
+    problems.append(f"missing_target_key: {k}")
+  for k in sorted(actual - expected):
+    problems.append(f"unexpected_converted_key: {k}")
+  return problems
+
+
+def _resolve_hf_vocab_size(config: Any, explicit: Optional[int]) -> Optional[int]:
+  """Resolve canonical unpadded HuggingFace ``vocab_size`` when available."""
+  if explicit is not None:
+    return int(explicit)
+  model_name = getattr(config, "model_name", None)
+  if not model_name:
+    return None
+  # Deferred import avoids instantiating all 69 HF model configs on module import.
+  # pylint: disable=import-outside-toplevel
+  from maxtext.checkpoint_conversion.utils.hf_model_configs import HF_MODEL_CONFIGS
+
+  hf_cfg = HF_MODEL_CONFIGS.get(model_name)
+  if hf_cfg is None:
+    return None
+  text_cfg = getattr(hf_cfg, "text_config", None)
+  vocab = getattr(text_cfg, "vocab_size", None) if text_cfg is not None else getattr(hf_cfg, "vocab_size", None)
+  if vocab is None and isinstance(text_cfg, Mapping):
+    vocab = text_cfg.get("vocab_size")
+  return int(vocab) if isinstance(vocab, int) and not isinstance(vocab, bool) else None
 
 
 def _pick_trainer_mesh_spec(
@@ -69,17 +129,17 @@ def _pick_trainer_mesh_spec(
       used_dims.add(dim)
     else:
       remaining_axes.append(ax)
-  if not remaining_axes:
-    return spec
-  # Fold remaining axes onto any dim divisible by the combined factor.
-  for d, dim_size in enumerate(shape):
-    cur = (spec[d],) if isinstance(spec[d], str) else ()
-    factor = 1
-    for a in (*cur, *remaining_axes):
-      factor *= trainer_mesh.shape[a]
-    if dim_size % factor == 0:
-      spec[d] = (*cur, *remaining_axes) if cur or len(remaining_axes) > 1 else remaining_axes[0]
-      break
+  # Greedily fold remaining axes one-by-one onto any dim divisible by the updated factor.
+  for ax in remaining_axes:
+    for d, dim_size in enumerate(shape):
+      cur = spec[d]
+      axes_on_d = (cur,) if isinstance(cur, str) else (tuple(cur) if isinstance(cur, tuple) else ())
+      factor = trainer_mesh.shape[ax]
+      for existing in axes_on_d:
+        factor *= trainer_mesh.shape[existing]
+      if dim_size % factor == 0:
+        spec[d] = (*axes_on_d, ax) if axes_on_d else ax
+        break
   return spec
 
 
@@ -88,7 +148,9 @@ def _shard_tensors_for_mesh(result: Dict[str, Any], trainer_mesh: Any) -> Dict[s
   active_axes = [ax for ax, sz in trainer_mesh.shape.items() if sz > 1]
   sharded_result: Dict[str, Any] = {}
   local_bytes = 0
-  for k, v in result.items():
+  # Pop entries as they are re-sharded so un-resharded copies are released immediately.
+  for k in list(result.keys()):
+    v = result.pop(k)
     if v.ndim >= 2:
       spec = _pick_trainer_mesh_spec(v.shape, trainer_mesh, active_axes)
       if any(s is not None for s in spec):
@@ -361,15 +423,18 @@ class WeightConverter:
     self.rollout_backend = rollout_backend
 
     self._dst_rule: Optional[Dict[str, Any]] = None
+    self._dst_rule_raw: Any = None
     self._src_rule: Optional[Dict[str, Any]] = None
     self._hf_prefix = hf_prefix
-    self._hf_vocab_size = hf_vocab_size
+    self._hf_vocab_size = _resolve_hf_vocab_size(config, hf_vocab_size)
+    self._target_dtype = normalize_dtype(target_dtype) if target_dtype is not None else None
     self._direct: Optional["MaxTextToMaxTextConverter"] = None
 
     if dst_rule is not None:
       if config is None:
         raise ValueError("WeightConverter(dst_rule=...) requires `config` to generate MaxText src_rule.")
       self._dst_rule = validate_manifest(dst_rule)
+      self._dst_rule_raw = dst_rule
       logging.info(
           "WeightConverter: declarative weight_mapping mode (%d dst rules, expert_axis_grouped=%s).",
           len(self._dst_rule["rules"]),
@@ -433,39 +498,46 @@ class WeightConverter:
 
   def convert(self, src_pytree: Any, target_state: Any = None) -> Any:
     """Converts source weights pytree into target format using rules or direct converter."""
-    if isinstance(target_state, str) and '"weight_mapping"' in target_state:
-      if self._dst_rule is None:
+    if is_weight_mapping_manifest(target_state):
+      if self._dst_rule is None or target_state != self._dst_rule_raw:
         self._dst_rule = validate_manifest(target_state)
+        self._dst_rule_raw = target_state
         self._src_rule = None
       target_state = None
 
     if self._dst_rule is not None:
       flat_src = flatten_maxtext_state(src_pytree)
-      # Cast master weights to match TorchTPU HBM dtypes (bf16, except A_log which is fp32).
+      eff_dtype = self._target_dtype if self._target_dtype is not None else jnp.bfloat16
+      # Cast master weights to serving HBM dtype (preserving A_log in fp32 for 16-bit rollouts).
       flat_src = {
           k: (
               v.astype(jnp.float32)
               if k.endswith(".A_log") and v.dtype != jnp.float32
               else (
-                  v.astype(jnp.bfloat16)
-                  if jnp.issubdtype(v.dtype, jnp.floating) and v.dtype != jnp.bfloat16 and not k.endswith(".A_log")
+                  v.astype(eff_dtype)
+                  if jnp.issubdtype(v.dtype, jnp.floating) and v.dtype != eff_dtype and not k.endswith(".A_log")
                   else v
               )
           )
           for k, v in flat_src.items()
       }
       if self._src_rule is None:
+        dst_sources = [sk for r in self._dst_rule["rules"] for sk in r["source_keys"]]
         hf_prefix = self._hf_prefix
-        if hf_prefix == "model" and any(
-            sk.startswith("model.language_model.") for r in self._dst_rule["rules"] for sk in r["source_keys"]
-        ):
+        if hf_prefix == "model" and any(sk.startswith("model.language_model.") for sk in dst_sources):
           hf_prefix = "model.language_model"
+        split_gdn: Optional[bool] = None
+        if any(sk.endswith(".linear_attn.in_proj_qkv.weight") for sk in dst_sources):
+          split_gdn = True
+        elif any(sk.endswith(".linear_attn.in_proj_qkvz.weight") for sk in dst_sources):
+          split_gdn = False
         self._src_rule = generate_maxtext_to_hf_manifest_dict(
             self.config,
             flat_src,
             hf_prefix=hf_prefix,
             hf_vocab_size=self._hf_vocab_size,
             expert_axis_grouped=self._dst_rule["expert_axis_grouped"],
+            split_gdn_projections=split_gdn,
         )
       # Capture trainer mesh before deleting flat_src so we can ensure converted
       # tensors stay fully sharded across trainer HBM (avoiding accidental
@@ -488,11 +560,17 @@ class WeightConverter:
       if self.rollout_backend == "vllm_torch":
         # Raiden binds only unique physical TPU buffers (deduplicated by
         # parameter identity / data_ptr) using exact manifest target keys.
-        tied_dsts = {dst for _, dst in self._dst_rule.get("tied_keys", ())}
-        result = {k: v for k, v in result.items() if k not in tied_dsts}
+        for _, dst_k in self._dst_rule.get("tied_keys", ()):
+          result.pop(dst_k, None)
         if trainer_mesh is not None and trainer_mesh.size > 1:
           result = _shard_tensors_for_mesh(result, trainer_mesh)
       return _rekey_to_target(result, target_state) if target_state is not None else result
+
+    if self.rollout_backend == "vllm_torch" and self.rules is None:
+      raise ValueError(
+          "WeightConverter in vllm_torch mode requires a weight_mapping dst_rule manifest "
+          "via WeightConverter(dst_rule=...) or convert(..., target_state=manifest_json)."
+      )
 
     if self.rollout_backend == "maxtext" and self.rules is None:
       return self._direct.convert(src_pytree, target_state=target_state)

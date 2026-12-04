@@ -39,7 +39,7 @@ from maxtext.integration.vllm.weight_mapping import (
 )
 
 _ALLOWED_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)})
-_SUPPORTED_DECODER_BLOCKS = frozenset({"qwen2", "qwen3", "qwen3_5", "qwen3_next"})
+_SUPPORTED_DECODER_BLOCKS = frozenset({"qwen2", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_next"})
 _SKIPPED_ROOTS = ("vision_encoder", "visual", "audio_encoder", "mtp", "mtp_block")
 _LAYER_IDX_RE = re.compile(r"^layers_(\d+)\.(.+)$")
 _SLOT_LAYER_RE = re.compile(r"^layers\.layer_(\d+)\.(.+)$")
@@ -77,8 +77,10 @@ def flatten_maxtext_state(state: Any) -> dict[str, Any]:
     if not (hasattr(arr, "shape") and hasattr(arr, "dtype")):
       continue
     clean_k = k[:-6] if k.endswith(".value") else k
-    parts = clean_k.split(".")
-    if any(p in _SKIPPED_ROOTS for p in parts[:2]):
+    rel = clean_k
+    while rel.startswith(("params.", "base.")):
+      rel = rel.split(".", 1)[1]
+    if rel.split(".", 1)[0] in _SKIPPED_ROOTS:
       continue
     out[clean_k] = arr
   return out
@@ -125,6 +127,49 @@ def _kernel_to_hf_ops(shape: tuple[int, ...]) -> list[OpSpec]:
   raise ValueError(f"Unexpected kernel rank {len(shape)} for shape {shape}")
 
 
+def _resolve_gdn_dims(config: Any, *, require_head_dims: bool = False) -> tuple[int, int, int, int]:
+  """Resolve and validate GDN head counts and head dims from ``config``."""
+  h_k = int(
+      getattr(
+          config,
+          "gdn_num_key_heads",
+          getattr(config, "gdn_conv_num_key_heads", getattr(config, "linear_num_key_heads", 0)),
+      )
+      or 0
+  )
+  h_v = int(
+      getattr(
+          config,
+          "gdn_num_value_heads",
+          getattr(config, "gdn_conv_num_value_heads", getattr(config, "linear_num_value_heads", 0)),
+      )
+      or 0
+  )
+  if h_k <= 0 or h_v <= 0 or h_v % h_k != 0:
+    raise ValueError(
+        f"Invalid GDN head counts in config: gdn_num_key_heads={h_k}, gdn_num_value_heads={h_v} "
+        "(expected positive ints with h_v divisible by h_k)."
+    )
+  d_k = int(getattr(config, "gdn_key_head_dim", getattr(config, "linear_key_head_dim", 0)) or 0)
+  d_v = int(getattr(config, "gdn_value_head_dim", getattr(config, "linear_value_head_dim", 0)) or 0)
+  if require_head_dims and (d_k <= 0 or d_v <= 0):
+    raise ValueError(f"Invalid GDN head dims in config: gdn_key_head_dim={d_k}, gdn_value_head_dim={d_v}.")
+  return h_k, h_v, d_k, d_v
+
+
+def _resolve_scan_axes(shape: tuple[int, ...], scan_axis: int, depth: int) -> list[int]:
+  """Return exact scan axis positions following ``nnx_scan.create_scanned_layers``."""
+  if depth == 1:
+    return [scan_axis if len(shape) > scan_axis else 0]
+  if depth == 2:
+    outer_ax = scan_axis if len(shape) > scan_axis else 0
+    inner_ndim = len(shape) - 1
+    inner_pre = scan_axis if inner_ndim > scan_axis else 0
+    inner_ax = inner_pre + 1 if inner_pre >= outer_ax else inner_pre
+    return [outer_ax, inner_ax]
+  raise ValueError(f"Unsupported scan depth {depth}")
+
+
 def _emit_single_layer_rules(
     src_key: str,
     subpath: str,
@@ -134,6 +179,7 @@ def _emit_single_layer_rules(
     config: Any,
     *,
     expert_axis_grouped: bool,
+    split_gdn_projections: bool,
 ) -> list[dict[str, Any]]:
   """Emit MaxText -> HF rule(s) for one unrolled layer parameter."""
   subpath = _normalize_subpath(subpath)
@@ -196,22 +242,11 @@ def _emit_single_layer_rules(
   if subpath == "attention.conv1d.kernel":
     return [_rule([src_key], [f"{lp}.linear_attn.conv1d.weight"], [{"transpose": {"axes": [2, 1, 0]}}])]
 
-  # GDN in_proj_ba: [D, H_k * 2 * V_per_K] -> (in_proj_b [H_v, D], in_proj_a [H_v, D])
+  # GDN in_proj_ba: split into (in_proj_b, in_proj_a) for Qwen3.5 or fused for Qwen3-Next.
   if subpath == "attention.in_proj_ba.kernel":
-    h_k = int(
-        getattr(
-            config,
-            "gdn_num_key_heads",
-            getattr(config, "gdn_conv_num_key_heads", getattr(config, "linear_num_key_heads", 0)),
-        )
-    )
-    h_v = int(
-        getattr(
-            config,
-            "gdn_num_value_heads",
-            getattr(config, "gdn_conv_num_value_heads", getattr(config, "linear_num_value_heads", 0)),
-        )
-    )
+    if not split_gdn_projections:
+      return [_rule([src_key], [f"{lp}.linear_attn.in_proj_ba.weight"], [{"transpose": {"axes": [1, 0]}}])]
+    h_k, h_v, _, _ = _resolve_gdn_dims(config, require_head_dims=False)
     v_per_k = h_v // h_k
     d_in = shape[0]
     ops = [
@@ -229,24 +264,11 @@ def _emit_single_layer_rules(
         )
     ]
 
-  # GDN in_proj_qkvz: [D, H_k * (2*D_k + 2*V_per_K*D_v)] -> (in_proj_qkv, in_proj_z)
+  # GDN in_proj_qkvz: split into (in_proj_qkv, in_proj_z) for Qwen3.5 or fused for Qwen3-Next.
   if subpath == "attention.in_proj_qkvz.kernel":
-    h_k = int(
-        getattr(
-            config,
-            "gdn_num_key_heads",
-            getattr(config, "gdn_conv_num_key_heads", getattr(config, "linear_num_key_heads", 0)),
-        )
-    )
-    h_v = int(
-        getattr(
-            config,
-            "gdn_num_value_heads",
-            getattr(config, "gdn_conv_num_value_heads", getattr(config, "linear_num_value_heads", 0)),
-        )
-    )
-    d_k = int(getattr(config, "gdn_key_head_dim", getattr(config, "linear_key_head_dim", 0)))
-    d_v = int(getattr(config, "gdn_value_head_dim", getattr(config, "linear_value_head_dim", 0)))
+    if not split_gdn_projections:
+      return [_rule([src_key], [f"{lp}.linear_attn.in_proj_qkvz.weight"], [{"transpose": {"axes": [1, 0]}}])]
+    h_k, h_v, d_k, d_v = _resolve_gdn_dims(config, require_head_dims=True)
     v_per_k = h_v // h_k
     d_in = shape[0]
     blk = 2 * d_k + 2 * v_per_k * d_v
@@ -354,14 +376,18 @@ def generate_maxtext_to_hf_manifest_dict(
     hf_prefix: str = "model",
     hf_vocab_size: int | None = None,
     expert_axis_grouped: bool = True,
+    split_gdn_projections: bool | None = None,
 ) -> dict[str, Any]:
   """Generate a validated MaxText -> HF ``weight_mapping`` manifest dict (M3)."""
   flat_state = flatten_maxtext_state(state)
   _check_supported(config, flat_state)
 
-  scan_axis = int(getattr(config, "param_scan_axis", 0))
+  # MaxText base.yml defaults param_scan_axis to 1.
+  scan_axis = int(getattr(config, "param_scan_axis", 1))
   num_layers = int(getattr(config, "num_decoder_layers", 0))
   cycle = int(getattr(config, "inhomogeneous_layer_cycle_interval", 1) or 1)
+  if split_gdn_projections is None:
+    split_gdn_projections = _decoder_block_name(config) != "qwen3_next"
 
   rules: list[dict[str, Any]] = []
   has_moe = False
@@ -382,22 +408,21 @@ def generate_maxtext_to_hf_manifest_dict(
     if len(unroll_axes) == 2:
       # Inhomogeneous local_layers: flatten (B, C-1) scan axes into B*(C-1), then unstack.
       ax0, ax1 = unroll_axes
-      if ax1 != ax0 + 1:
-        perm = [i for i in range(len(cur_shape)) if i not in (ax0, ax1)]
-        perm = perm[:ax0] + [ax0, ax1] + perm[ax0:]
+      if ax0 != 0 or ax1 != 1:
+        perm = [ax0, ax1] + [i for i in range(len(cur_shape)) if i not in (ax0, ax1)]
         pre_ops: list[OpSpec] = [{"transpose": {"axes": perm}}]
         cur_shape = [cur_shape[i] for i in perm]
       else:
         pre_ops = []
-      n_total = cur_shape[ax0] * cur_shape[ax0 + 1]
-      flat_shape = cur_shape[:ax0] + [n_total] + cur_shape[ax0 + 2 :]
+      n_total = cur_shape[0] * cur_shape[1]
+      flat_shape = [n_total] + cur_shape[2:]
       pre_ops.extend(
           [
               {"reshape": {"src_shape": list(cur_shape), "dst_shape": flat_shape}},
-              {"unstack": {"axis": ax0}},
+              {"unstack": {"axis": 0}},
           ]
       )
-      per_layer_shape = tuple(flat_shape[:ax0] + flat_shape[ax0 + 1 :])
+      per_layer_shape = tuple(flat_shape[1:])
       tmp_keys = [f"__tmp__:{src_key}:l{li}" for li in layer_indices]
       rules.append(_rule([src_key], tmp_keys, pre_ops))
       cur_keys = tmp_keys
@@ -413,7 +438,14 @@ def generate_maxtext_to_hf_manifest_dict(
     for tk, li in zip(cur_keys, layer_indices, strict=True):
       rules.extend(
           _emit_single_layer_rules(
-              tk, subpath, per_layer_shape, li, hf_prefix, config, expert_axis_grouped=expert_axis_grouped
+              tk,
+              subpath,
+              per_layer_shape,
+              li,
+              hf_prefix,
+              config,
+              expert_axis_grouped=expert_axis_grouped,
+              split_gdn_projections=split_gdn_projections,
           )
       )
 
@@ -460,29 +492,23 @@ def generate_maxtext_to_hf_manifest_dict(
     if dec_rel.startswith("layers.local_layers."):
       claimed.add(key)
       sub = dec_rel[len("layers.local_layers.") :]
-      is_exp = _normalize_subpath(sub).startswith(("mlp.routed_experts.wi", "mlp.routed_experts.wo"))
-      ax0 = 1 if is_exp else scan_axis
       indices = [b * cycle + p for b in range(num_blocks) for p in range(cycle - 1)]
-      _unroll_and_emit(key, sub, shape, indices, [ax0, ax0 + 1])
+      _unroll_and_emit(key, sub, shape, indices, _resolve_scan_axes(shape, scan_axis, 2))
       continue
 
     if dec_rel.startswith("layers.global_layer."):
       claimed.add(key)
       sub = dec_rel[len("layers.global_layer.") :]
-      is_exp = _normalize_subpath(sub).startswith(("mlp.routed_experts.wi", "mlp.routed_experts.wo"))
-      ax = 1 if is_exp else scan_axis
       indices = [b * cycle + (cycle - 1) for b in range(num_blocks)]
-      _unroll_and_emit(key, sub, shape, indices, [ax])
+      _unroll_and_emit(key, sub, shape, indices, _resolve_scan_axes(shape, scan_axis, 1))
       continue
 
     if dec_rel.startswith("layers_remainder.local_layers."):
       claimed.add(key)
       sub = dec_rel[len("layers_remainder.local_layers.") :]
-      is_exp = _normalize_subpath(sub).startswith(("mlp.routed_experts.wi", "mlp.routed_experts.wo"))
-      ax = 1 if is_exp else scan_axis
       rem_start = num_blocks * cycle
       indices = list(range(rem_start, num_layers))
-      _unroll_and_emit(key, sub, shape, indices, [ax])
+      _unroll_and_emit(key, sub, shape, indices, _resolve_scan_axes(shape, scan_axis, 1))
       continue
 
     # 2b. Slot-scanned inhomogeneous layers: decoder.layers.layer_{slot}.<subpath>
@@ -491,19 +517,20 @@ def generate_maxtext_to_hf_manifest_dict(
       claimed.add(key)
       slot = int(m_slot.group(1))
       sub = m_slot.group(2)
-      is_exp = _normalize_subpath(sub).startswith(("mlp.routed_experts.wi", "mlp.routed_experts.wo"))
-      ax = 1 if is_exp else scan_axis
       indices = list(range(slot, num_layers, cycle))
-      _unroll_and_emit(key, sub, shape, indices, [ax] if len(indices) > 1 or shape[ax] == len(indices) else [])
+      slot_axes = (
+          _resolve_scan_axes(shape, scan_axis, 1)
+          if len(indices) > 1 or bool(getattr(config, "scan_layers", False))
+          else []
+      )
+      _unroll_and_emit(key, sub, shape, indices, slot_axes)
       continue
 
     # 3. Homogeneous scanned layers: decoder.layers.<subpath>
     if dec_rel.startswith("layers."):
       claimed.add(key)
       sub = dec_rel[len("layers.") :]
-      is_exp = _normalize_subpath(sub).startswith(("mlp.routed_experts.wi", "mlp.routed_experts.wo"))
-      ax = 1 if is_exp else scan_axis
-      _unroll_and_emit(key, sub, shape, list(range(num_layers)), [ax])
+      _unroll_and_emit(key, sub, shape, list(range(num_layers)), _resolve_scan_axes(shape, scan_axis, 1))
       continue
 
   unclaimed = sorted(set(flat_state.keys()) - claimed)
@@ -529,6 +556,7 @@ def generate_maxtext_to_hf_manifest(
     hf_prefix: str = "model",
     hf_vocab_size: int | None = None,
     expert_axis_grouped: bool = True,
+    split_gdn_projections: bool | None = None,
 ) -> str:
   """Generate a serialized JSON MaxText -> HF ``weight_mapping`` manifest (M3)."""
   return json.dumps(
@@ -538,5 +566,6 @@ def generate_maxtext_to_hf_manifest(
           hf_prefix=hf_prefix,
           hf_vocab_size=hf_vocab_size,
           expert_axis_grouped=expert_axis_grouped,
+          split_gdn_projections=split_gdn_projections,
       )
   )
