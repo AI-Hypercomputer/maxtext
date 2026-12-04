@@ -59,6 +59,7 @@ from maxtext.common.common_types import (
     PREFILL_LENGTH,
 )
 from maxtext.inference import kvcache
+from maxtext.layers import attention_kda
 from maxtext.layers import attention_mla
 from maxtext.layers import initializers
 from maxtext.layers import linears
@@ -364,6 +365,18 @@ class MingKimiDeltaAttention(nnx.Module):
     if seq_len == 1 and model_mode == MODEL_MODE_AUTOREGRESSIVE:
       new_state, o = kda_step(recurrent_state, q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0])
       o = o[:, None]
+    elif cfg.ming_kda_kernel == "factored_chunk" and model_mode == MODEL_MODE_TRAIN:
+      # Training only: inference keeps the token-by-token recurrence (the reference path).
+      o, new_state = attention_kda.jax_factored_chunk_kimi_delta_rule(
+          q,
+          k,
+          v,
+          g,
+          beta,
+          chunk_size=cfg.ming_kda_chunk_size,
+          initial_state=recurrent_state,
+          g_lower_bound=self.lower_bound,
+      )
     else:
       o, new_state = kda_recurrence(q, k, v, g, beta, recurrent_state)
 

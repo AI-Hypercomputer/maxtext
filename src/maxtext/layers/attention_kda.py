@@ -374,6 +374,148 @@ def jax_chunk_kimi_delta_rule(
 
 
 # ==============================================================================
+# Factored small-chunk KDA (matmul-only intra-chunk terms)
+# ==============================================================================
+# Largest |exponent| the factored decay may reach: exp(+-85) is ~1e+-37, inside the float32 normal range.
+_FACTORED_KDA_MAX_LOG_DECAY = 85.0
+
+
+def _unit_lower_triangular_inverse(l_strict: Array, precision) -> Array:
+  """Exact `(I + L)^-1` for strictly-lower `L` `[..., C, C]` (C a power of two) by block doubling.
+
+  Uses `inv([[A, 0], [X, D]]) = [[A^-1, 0], [-D^-1 X A^-1, D^-1]]`, doubling the block size from 1 to C:
+  `2 * log2(C)` batched matmuls and no triangular solve. Unlike the Neumann product
+  `(I - L)(I + L^2)(I + L^4)...`, it never forms high powers of `L`, whose entries grow
+  combinatorially (and then cancel) when consecutive keys are strongly correlated.
+  """
+  c = l_strict.shape[-1]
+  idx = jnp.arange(c)
+  inv = jnp.broadcast_to(jnp.eye(c, dtype=l_strict.dtype), l_strict.shape)
+  m = 1
+  while m < c:
+    same_block = (idx[:, None] // (2 * m)) == (idx[None, :] // (2 * m))
+    lower_left = same_block & ((idx[:, None] % (2 * m)) >= m) & ((idx[None, :] % (2 * m)) < m)
+    update = jnp.matmul(jnp.matmul(inv, l_strict, precision=precision), inv, precision=precision)
+    inv = inv - jnp.where(lower_left, update, 0.0)
+    m *= 2
+  return inv
+
+
+def jax_factored_chunk_kimi_delta_rule(
+    query: Array,
+    key: Array,
+    value: Array,
+    g: Array,
+    beta: Array,
+    chunk_size: int = 16,
+    initial_state: Optional[Array] = None,
+    *,
+    g_lower_bound: float,
+) -> Tuple[Array, Array]:
+  """Chunked KDA whose intra-chunk terms are plain matmuls, computed for all chunks in parallel.
+
+  `jax_chunk_kimi_delta_rule` builds the per-channel relative decays `exp(G_i - G_j)` as
+  `[B, H, C, C, D]` tensors inside its scan. Here they are factored around the chunk midpoint `r`:
+
+      sum_d a_i[d] b_j[d] exp(G_i[d] - G_j[d]) = (a_i * exp(G_i - G_r)) . (b_j * exp(G_r - G_j))
+
+  so the WY system and the intra-chunk attention are `[C, D] x [D, C]` matmuls. The factors reach
+  `exp(|g_lower_bound| * C / 2)`, which is only representable for a bounded gate and a small chunk
+  (checked below); every product on or below the diagonal is still <= 1 in magnitude and is formed
+  from factors of full relative precision. All intra-chunk work (including the WY inverse) is
+  batched over the chunk axis; only the `[B, H, D, V]` state recurrence runs in a `lax.scan`, over
+  `T / C` steps. Autodiff of that scan saves one state per chunk (`T / C` states, not `T`).
+
+  There is no segment-id support, as in `jax_chunk_kimi_delta_rule`: zero `key` (or `beta`) and `g`
+  on padding positions to leave the state untouched there.
+
+  Args:
+    query: `[B, T, H, D]`, already L2-normalized and scaled.
+    key: `[B, T, H, D]`, already L2-normalized.
+    value: `[B, T, H, V]`.
+    g: Per-channel log decay `[B, T, H, D]`, in `[g_lower_bound, 0]`.
+    beta: Step size `[B, T, H]`.
+    chunk_size: Chunk length (power of two).
+    initial_state: Optional recurrent state `[B, H, D, V]`.
+    g_lower_bound: Lower bound of `g` (negative), e.g. the bounded-sigmoid gate's `lower_bound`.
+
+  Returns:
+    Tuple of (output `[B, T, H, V]`, final state `[B, H, D, V]`), both float32.
+  """
+  c = chunk_size
+  if c < 2 or c & (c - 1):
+    raise ValueError(f"chunk_size must be a power of two >= 2, got {c}.")
+  if g_lower_bound is None or not g_lower_bound < 0:
+    raise ValueError("The factored KDA kernel needs a bounded gate (negative g_lower_bound).")
+  if abs(g_lower_bound) * (c // 2) > _FACTORED_KDA_MAX_LOG_DECAY:
+    raise ValueError(
+        f"chunk_size={c} with g_lower_bound={g_lower_bound} needs exp(+-{abs(g_lower_bound) * (c // 2)}), outside"
+        f" the float32 range of the factored decay (limit {_FACTORED_KDA_MAX_LOG_DECAY}); use a smaller chunk."
+    )
+  prec = lax.Precision.HIGHEST
+  f32 = jnp.float32
+  b, seq_len, h, d = key.shape
+  v_dim = value.shape[-1]
+  query, key, value, g, beta = (x.astype(f32) for x in (query, key, value, g, beta))
+
+  pad_len = (-seq_len) % c
+  if pad_len:
+
+    def pad_fn(x):
+      return jnp.pad(x, ((0, 0), (0, pad_len)) + ((0, 0),) * (x.ndim - 2))
+
+    query, key, value, g, beta = pad_fn(query), pad_fn(key), pad_fn(value), pad_fn(g), pad_fn(beta)
+  num_chunks = (seq_len + pad_len) // c
+
+  def to_chunks(x):  # [B, T, H, X] -> [B, H, N, C, X]
+    return x.reshape(b, num_chunks, c, h, -1).transpose(0, 3, 1, 2, 4)
+
+  q, k, v, g = to_chunks(query), to_chunks(key), to_chunks(value), to_chunks(g)
+  beta = to_chunks(beta[..., None])  # [B, H, N, C, 1]
+
+  g_cumsum = jnp.cumsum(g, axis=3)  # [B, H, N, C, D], <= 0
+  g_ref = g_cumsum[..., c // 2 - 1 : c // 2, :]  # chunk midpoint: |g_cumsum - g_ref| <= |g_lower_bound| * C / 2
+  row_decay = jnp.exp(g_cumsum - g_ref)
+  col_decay = jnp.exp(g_ref - g_cumsum)
+  decay = jnp.exp(g_cumsum)  # decay from the chunk start, <= 1
+
+  # Entries above the diagonal can overflow (their factors both exceed 1); they are masked, and the masked
+  # entries get a zero cotangent, so neither the forward nor the backward pass sees them.
+  k_col_t = (k * col_decay).swapaxes(-1, -2)  # [B, H, N, D, C]
+  strict_mask = jnp.tril(jnp.ones((c, c), dtype=bool), k=-1)
+  causal_mask = jnp.tril(jnp.ones((c, c), dtype=bool), k=0)
+  kk = jnp.where(strict_mask, jnp.matmul(k * row_decay, k_col_t, precision=prec), 0.0)  # [B, H, N, C, C]
+  qk = jnp.where(causal_mask, jnp.matmul(q * row_decay, k_col_t, precision=prec), 0.0)
+
+  # WY factors: u = u0 - w @ state are the per-token delta-rule writes of a chunk entered with `state`.
+  a_mat = _unit_lower_triangular_inverse(beta * kk, prec)
+  u0 = jnp.matmul(a_mat, beta * v, precision=prec)  # [B, H, N, C, V]
+  w = jnp.matmul(a_mat, beta * k * decay, precision=prec)  # [B, H, N, C, D]
+
+  q_decay = q * decay
+  g_last = g_cumsum[..., -1:, :]  # [B, H, N, 1, D]
+  k_end_t = (k * jnp.exp(g_last - g_cumsum)).swapaxes(-1, -2)  # [B, H, N, D, C]
+  state_decay = jnp.exp(g_last).swapaxes(-1, -2)  # [B, H, N, D, 1]
+
+  if initial_state is None:
+    state = jnp.zeros((b, h, d, v_dim), dtype=f32)
+  else:
+    state = initial_state.astype(f32)
+
+  def scan_body(state, xs):
+    u0_i, w_i, q_decay_i, qk_i, k_end_t_i, state_decay_i = xs
+    u = u0_i - jnp.matmul(w_i, state, precision=prec)  # [B, H, C, V]
+    o_i = jnp.matmul(q_decay_i, state, precision=prec) + jnp.matmul(qk_i, u, precision=prec)
+    state = state_decay_i * state + jnp.matmul(k_end_t_i, u, precision=prec)
+    return state, o_i
+
+  xs = tuple(jnp.moveaxis(x, 2, 0) for x in (u0, w, q_decay, qk, k_end_t, state_decay))
+  final_state, o_chunks = lax.scan(scan_body, state, xs)  # o_chunks [N, B, H, C, V]
+  o = o_chunks.transpose(1, 0, 3, 2, 4).reshape(b, num_chunks * c, h, v_dim)
+  return o[:, :seq_len], final_state
+
+
+# ==============================================================================
 # tokamax KDA kernel
 # ==============================================================================
 TOKAMAX_KDA_CHUNK_SIZE = 64  # The only chunk size the tokamax KDA backends support.

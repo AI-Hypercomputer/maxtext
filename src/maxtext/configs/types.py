@@ -2532,6 +2532,22 @@ class Ming(BaseModel):
       -5.0,
       description="Lower bound of the KDA forget gate in log space: g = lower_bound * sigmoid(exp(A_log) * (f + dt_bias)).",
   )
+  ming_kda_kernel: Literal["recurrent", "factored_chunk"] = Field(
+      "recurrent",
+      description=(
+          "KDA core of the Ming decoder in training. 'recurrent' is the token-by-token lax.scan (also always used "
+          "for inference); 'factored_chunk' is attention_kda.jax_factored_chunk_kimi_delta_rule (float32, "
+          "matmul-only chunks of ming_kda_chunk_size tokens)."
+      ),
+  )
+  ming_kda_chunk_size: int = Field(
+      16,
+      gt=1,
+      description=(
+          "Chunk length (power of two) of ming_kda_kernel='factored_chunk'. |kda_lower_bound| * chunk / 2 must stay "
+          "<= 85 so the factored decay fits float32 (16 for the default lower bound of -5)."
+      ),
+  )
   ming_audio_chunk_size: int = Field(
       3000, description="Number of mel frames per independent whisper audio-encoder chunk (30 s at 100 frames/s)."
   )
