@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This workflow builds MaxText package, builds and tags TPU Release Candidate
-# Docker images (:maxtext_${SHA_RC}_${YYYYMMDD}, :${SHA_RC}, and :latest-rc),
-# and triggers Airflow E2E functional tests.
+# This workflow builds MaxText package, builds and tags Release Candidate Docker
+# images (:maxtext_${SHA_RC}_${YYYYMMDD}, :${SHA_RC}, and :latest-rc; the GPU
+# image is amd64 only and its tags carry an amd64- prefix), runs CI tests on
+# them, and triggers Airflow E2E functional tests.
 # The workflow is designed to run on a schedule (every Sunday at 19:00 Pacific
 # time) or on-demand via workflow_dispatch.
 
@@ -100,6 +101,14 @@ jobs:
             image_name: tpu_post_training
             workflow: post-training
             dockerfile: maxtext_tpu_dependencies.Dockerfile
+          - name: 'GPU Pre-Training'
+            device: gpu
+            image_name: gpu_pre_training
+            workflow: pre-training
+            dockerfile: maxtext_gpu_dependencies.Dockerfile
+            # amd64 only, the platform of the E2E GPU cluster. The platform adds an
+            # amd64- prefix to every tag, e.g. gpu_pre_training:amd64-${SHA_RC}.
+            platform: amd64
     uses: ./.github/workflows/build_and_push_docker_image.yml
     with:
       image_name: ${{ matrix.image_name }}
@@ -112,6 +121,7 @@ jobs:
       image_date: ${{ needs.build_maxtext_package.outputs.image_date }}
       include_test_assets: true
       is_rc: true
+      platform: ${{ matrix.platform || '' }}
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
@@ -131,11 +141,16 @@ jobs:
             device: tpu
             image_name: tpu_post_training
             workflow: post-training
+          - name: "GPU Pre-Training"
+            device: gpu
+            image_name: gpu_pre_training
+            workflow: pre-training
+            tag_prefix: amd64-
     uses: ./.github/workflows/run_ci_tests.yml
     with:
       image_name: ${{ matrix.image_name }}
       repository_name: 'maxtext-images'
-      image_tag: ${{ needs.get_maxtext_sha.outputs.short_sha }}
+      image_tag: ${{ matrix.tag_prefix || '' }}${{ needs.get_maxtext_sha.outputs.short_sha }}
       device: ${{ matrix.device }}
       workflow: ${{ matrix.workflow }}
 
@@ -146,8 +161,7 @@ jobs:
     uses: ./.github/workflows/run_e2e_tests.yml
     with:
       mode: release_candidate
-      # Release candidates have no GPU image yet, so test the TPU suites only.
-      test_scope: tpu
+      test_scope: all
       run_id: ${{ github.run_id }}
       maxtext_sha: ${{ needs.get_maxtext_sha.outputs.short_sha }}
     secrets:
