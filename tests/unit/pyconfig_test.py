@@ -1694,5 +1694,79 @@ class ShouldSkipDefaultJaxCacheTest(unittest.TestCase):
     self.assertEqual(set_cache_dir.call_args_list, [mock.call(os.path.expanduser(self._DEFAULT_CACHE))])
 
 
+class Qwen4ConfigValidationTest(unittest.TestCase):
+  """Tests Qwen4 config validation shared across MaxTextConfig and RLConfig, plus ple_vocab rules."""
+
+  def _init_qwen4(self, **overrides):
+    """Initializes a valid Qwen4 MaxTextConfig with optional overrides."""
+    kwargs = {
+        "skip_jax_distributed_system": True,
+        "decoder_block": "qwen4",
+        "hc_count": 4,
+        "mhc_expansion_rate": 4,
+        "logits_via_embedding": False,
+        "mtp_num_layers": 0,
+        "use_tokamax_gdn": False,
+        "gdn_num_key_heads": 4,
+        "gdn_num_value_heads": 8,
+    }
+    kwargs.update(overrides)
+    return pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        **kwargs,
+    )
+
+  def test_qwen4_valid_config_and_default_rules(self):
+    cfg = self._init_qwen4()
+    self.assertEqual(cfg.decoder_block, DecoderBlockType.QWEN4)
+    self.assertIn("ple_vocab", dict(cfg.logical_axis_rules))
+
+  def test_qwen4_maxtext_config_rejects_invalid_settings(self):
+    with self.assertRaisesRegex(ValueError, "hc_count"):
+      self._init_qwen4(mhc_expansion_rate=2)
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      self._init_qwen4(logits_via_embedding=True)
+    with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+      self._init_qwen4(ici_pipeline_parallelism=2, num_layers_per_pipeline_stage=1)
+    with self.assertRaisesRegex(ValueError, "mtp_num_layers=0"):
+      self._init_qwen4(mtp_num_layers=1)
+    with self.assertRaisesRegex(ValueError, "not supported with 'explicit' sharding"):
+      self._init_qwen4(shard_mode="explicit")
+
+  def test_qwen4_rl_config_enforces_shared_validators(self):
+    base_kwargs = {
+        "model_name": "qwen4-35b-a3b",
+        "decoder_block": "qwen4",
+        "hc_count": 4,
+        "mhc_expansion_rate": 4,
+        "logits_via_embedding": False,
+        "mtp_num_layers": 0,
+    }
+    rl_cfg = types.RLConfig(**base_kwargs)
+    self.assertEqual(rl_cfg.decoder_block, DecoderBlockType.QWEN4)
+    with self.assertRaisesRegex(ValueError, "hc_count"):
+      types.RLConfig(**{**base_kwargs, "mhc_expansion_rate": 1})
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      types.RLConfig(**{**base_kwargs, "logits_via_embedding": True})
+    with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+      types.RLConfig(**{**base_kwargs, "ici_pipeline_parallelism": 2})
+    with self.assertRaisesRegex(ValueError, "mtp_num_layers=0"):
+      types.RLConfig(**{**base_kwargs, "mtp_num_layers": 1})
+
+  def test_ple_vocab_present_in_rl_and_custom_mesh_rules(self):
+    rule_files = [os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "rl.yml")]
+    custom_dir = os.path.join(MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    for fname in sorted(os.listdir(custom_dir)):
+      if fname.endswith(".yml"):
+        rule_files.append(os.path.join(custom_dir, fname))
+    self.assertGreaterEqual(len(rule_files), 13)
+    for path in rule_files:
+      with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+      rules = dict(data["logical_axis_rules"])
+      self.assertIn("ple_vocab", rules, f"Missing ple_vocab rule in {path}")
+      self.assertTrue(rules["ple_vocab"], f"Empty ple_vocab rule in {path}")
+
+
 if __name__ == "__main__":
   unittest.main()
