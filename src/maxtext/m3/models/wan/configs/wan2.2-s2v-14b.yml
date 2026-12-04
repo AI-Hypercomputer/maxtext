@@ -111,21 +111,23 @@ flash_block_sizes:
 
 # Inference & Generation parameters
 prompt_file: ""
-# Conditioning reference image and audio (local path or URL), required for S2V; set on the CLI, e.g.
+# Conditioning reference image and audio (local path or URL), required for S2V.
+# Defaults match the official Wan-AI/Wan2.2-S2V-14B example; for an offline run pass
 # image_path=tests/assets/test_image.jpg audio_path=tests/assets/test_audio.wav
-image_path: ''
-audio_path: ''
-prompt: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard, speaking expressively to the camera."
-prompt_2: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard, speaking expressively to the camera."
+image_path: 'https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/i2v_input.JPG'
+audio_path: 'https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/talk.wav'
+prompt: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard."
+prompt_2: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard."
 negative_prompt: "画面模糊，最差质量，画面模糊，细节模糊不清，情绪激动剧烈，手快速抖动，字幕，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
 do_classifier_free_guidance: True
-# FramePackMotioner requires height and width divisible by 64 (e.g. 448x832, 512x832, 704x1024).
-height: 512
-width: 832
+# FramePackMotioner requires height and width divisible by 64 (e.g. 1024x704 portrait, 512x832 landscape).
+height: 1024
+width: 704
 num_frames: 80
 infer_frames: 80
 motion_frames: 73
-num_repeat: 1
+# 0 = auto-adjust number of clips to cover the full input audio length.
+num_repeat: 0
 drop_first_motion: True
 init_first_frame: False
 num_inference_steps: 40

@@ -147,8 +147,11 @@ def test_wan_s2v_config_and_pipeline_registration():
   assert cfg.supported_types == ["S2V"]
   assert cfg.audio_encoder_class == "maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model"
   assert cfg.audio_encoder_dtype == jnp.float32
-  assert cfg.image_path == ""
-  assert cfg.audio_path == ""
+  assert cfg.image_path == "https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/i2v_input.JPG"
+  assert cfg.audio_path == "https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/talk.wav"
+  assert cfg.height == 1024
+  assert cfg.width == 704
+  assert cfg.num_repeat == 0
 
   assert sample.get_pipeline_class(cfg) is WanS2VPipeline
 

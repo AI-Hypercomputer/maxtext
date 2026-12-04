@@ -28,6 +28,10 @@ import jax.numpy as jnp
 from maxtext.m3.core.sharding import Sharding
 import numpy as np
 
+# Reuse Wan's attention/FFN/norm/timestep primitives while keeping S2V in its own module (matching upstream
+# Wan2.2 `model_s2v.py` and diffusers' per-variant `transformer_wan_*.py` split): S2V adds audio/motion/FramePack
+# submodules, layer-subset audio injection (unscanned), split-segment zero-timestep AdaLN, and negative-time RoPE,
+# and leaving `transformer_wan.py` untouched keeps T2V/I2V/TI2V isolated.
 from .transformer_wan import (
     FP32LayerNorm,
     TimestepEmbedding,
