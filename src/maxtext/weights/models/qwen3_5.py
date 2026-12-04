@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-Python Qwen3.5 family weight-conversion rules (dense, MoE, FP8)."""
+"""Pure-Python Qwen3.5 family weight-conversion rules (dense, MoE, FP8, multimodal vision)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ from maxtext.weights.rules import (
 )
 
 _HF_TEXT_PREFIX = "model.language_model"
+_VISION_ENC = "params-vision_encoder-Qwen3_5MoeVisionEncoder_0"
+_VISION_PROJ = "params-vision_encoder-Qwen3_5MoeVisionProjector_0"
 
 
 def _scale_dim(dim: int, block_size: int) -> int:
@@ -277,8 +279,148 @@ def _mlp_rules(mt: str, hf: str, spec: ModelSpec, *, is_fp8: bool) -> list[Rule]
   return out
 
 
+def _vision_rules(spec: ModelSpec) -> list[Rule]:
+  """Rules for the vision tower: patch embed, per-block attention and MLP, and the merger."""
+  v_hs, v_heads = spec.vision_hidden_size, spec.vision_num_heads
+  v_hd = v_hs // v_heads
+  out: list[Rule] = [
+      WeightConverter(
+          f"{_VISION_ENC}-patch_embed-proj-kernel",
+          "model.visual.patch_embed.proj.weight",
+          [PermuteConv((4, 3, 0, 1, 2))],
+          tower="vision",
+      ),
+      WeightRenaming(f"{_VISION_ENC}-patch_embed-proj-bias", "model.visual.patch_embed.proj.bias", tower="vision"),
+      WeightRenaming(f"{_VISION_ENC}-pos_embed_interpolate-pos_embed", "model.visual.pos_embed.weight", tower="vision"),
+  ]
+  for j in range(spec.vision_num_layers):
+    mt_b, hf_b = f"{_VISION_ENC}-blocks_{j}", f"model.visual.blocks.{j}"
+    out.extend(
+        [
+            WeightRenaming(f"{mt_b}-ln1-scale", f"{hf_b}.norm1.weight", tower="vision"),
+            WeightRenaming(f"{mt_b}-ln1-bias", f"{hf_b}.norm1.bias", tower="vision"),
+            WeightRenaming(f"{mt_b}-ln2-scale", f"{hf_b}.norm2.weight", tower="vision"),
+            WeightRenaming(f"{mt_b}-ln2-bias", f"{hf_b}.norm2.bias", tower="vision"),
+            WeightConverter(
+                (f"{mt_b}-attn-attn-query-kernel", f"{mt_b}-attn-attn-key-kernel", f"{mt_b}-attn-attn-value-kernel"),
+                f"{hf_b}.attn.qkv.weight",
+                [Reshape((v_hs, v_heads, v_hd), (v_hs, v_hs)), Transpose((1, 0)), Concat(0, (v_hs, v_hs, v_hs))],
+                tower="vision",
+            ),
+            WeightConverter(
+                (f"{mt_b}-attn-attn-query-bias", f"{mt_b}-attn-attn-key-bias", f"{mt_b}-attn-attn-value-bias"),
+                f"{hf_b}.attn.qkv.bias",
+                [Reshape((v_heads, v_hd), (v_hs,)), Concat(0, (v_hs, v_hs, v_hs))],
+                tower="vision",
+            ),
+            WeightConverter(
+                f"{mt_b}-attn-attn-out-kernel",
+                f"{hf_b}.attn.proj.weight",
+                [Reshape((v_heads, v_hd, v_hs), (v_hs, v_hs)), Transpose((1, 0))],
+                tower="vision",
+            ),
+            WeightRenaming(f"{mt_b}-attn-attn-out-bias", f"{hf_b}.attn.proj.bias", tower="vision"),
+            WeightConverter(f"{mt_b}-mlp-kernel", f"{hf_b}.mlp.linear_fc1.weight", [Transpose((1, 0))], tower="vision"),
+            WeightRenaming(f"{mt_b}-mlp-bias", f"{hf_b}.mlp.linear_fc1.bias", tower="vision"),
+            WeightConverter(
+                f"{mt_b}-mlp_out-kernel", f"{hf_b}.mlp.linear_fc2.weight", [Transpose((1, 0))], tower="vision"
+            ),
+            WeightRenaming(f"{mt_b}-mlp_out-bias", f"{hf_b}.mlp.linear_fc2.bias", tower="vision"),
+        ]
+    )
+  out.extend(
+      [
+          WeightRenaming(f"{_VISION_PROJ}-merger-ln_q-scale", "model.visual.merger.norm.weight", tower="vision"),
+          WeightRenaming(f"{_VISION_PROJ}-merger-ln_q-bias", "model.visual.merger.norm.bias", tower="vision"),
+          WeightConverter(
+              f"{_VISION_PROJ}-merger-mlp_0-kernel",
+              "model.visual.merger.linear_fc1.weight",
+              [Transpose((1, 0))],
+              tower="vision",
+          ),
+          WeightRenaming(f"{_VISION_PROJ}-merger-mlp_0-bias", "model.visual.merger.linear_fc1.bias", tower="vision"),
+          WeightConverter(
+              f"{_VISION_PROJ}-merger-mlp_2-kernel",
+              "model.visual.merger.linear_fc2.weight",
+              [Transpose((1, 0))],
+              tower="vision",
+          ),
+          WeightRenaming(f"{_VISION_PROJ}-merger-mlp_2-bias", "model.visual.merger.linear_fc2.bias", tower="vision"),
+      ]
+  )
+  return out
+
+
+def _inactive_vision_drops(num_vision_layers: int) -> list[Rule]:
+  """Emits paired optional Drops on HF and MaxText namespaces for an inactive vision tower."""
+  hf_keys = [
+      "model.visual.patch_embed.proj.weight",
+      "model.visual.patch_embed.proj.bias",
+      "model.visual.pos_embed.weight",
+      "model.visual.merger.norm.weight",
+      "model.visual.merger.norm.bias",
+      "model.visual.merger.linear_fc1.weight",
+      "model.visual.merger.linear_fc1.bias",
+      "model.visual.merger.linear_fc2.weight",
+      "model.visual.merger.linear_fc2.bias",
+  ]
+  mt_keys = [
+      f"{_VISION_ENC}-patch_embed-proj-kernel",
+      f"{_VISION_ENC}-patch_embed-proj-bias",
+      f"{_VISION_ENC}-pos_embed_interpolate-pos_embed",
+      f"{_VISION_PROJ}-merger-ln_q-scale",
+      f"{_VISION_PROJ}-merger-ln_q-bias",
+      f"{_VISION_PROJ}-merger-mlp_0-kernel",
+      f"{_VISION_PROJ}-merger-mlp_0-bias",
+      f"{_VISION_PROJ}-merger-mlp_2-kernel",
+      f"{_VISION_PROJ}-merger-mlp_2-bias",
+  ]
+  for j in range(num_vision_layers):
+    hf_b, mt_b = f"model.visual.blocks.{j}", f"{_VISION_ENC}-blocks_{j}"
+    hf_keys.extend(
+        [
+            f"{hf_b}.norm1.weight",
+            f"{hf_b}.norm1.bias",
+            f"{hf_b}.norm2.weight",
+            f"{hf_b}.norm2.bias",
+            f"{hf_b}.attn.qkv.weight",
+            f"{hf_b}.attn.qkv.bias",
+            f"{hf_b}.attn.proj.weight",
+            f"{hf_b}.attn.proj.bias",
+            f"{hf_b}.mlp.linear_fc1.weight",
+            f"{hf_b}.mlp.linear_fc1.bias",
+            f"{hf_b}.mlp.linear_fc2.weight",
+            f"{hf_b}.mlp.linear_fc2.bias",
+        ]
+    )
+    mt_keys.extend(
+        [
+            f"{mt_b}-ln1-scale",
+            f"{mt_b}-ln1-bias",
+            f"{mt_b}-ln2-scale",
+            f"{mt_b}-ln2-bias",
+            f"{mt_b}-attn-attn-query-kernel",
+            f"{mt_b}-attn-attn-query-bias",
+            f"{mt_b}-attn-attn-key-kernel",
+            f"{mt_b}-attn-attn-key-bias",
+            f"{mt_b}-attn-attn-value-kernel",
+            f"{mt_b}-attn-attn-value-bias",
+            f"{mt_b}-attn-attn-out-kernel",
+            f"{mt_b}-attn-attn-out-bias",
+            f"{mt_b}-mlp-kernel",
+            f"{mt_b}-mlp-bias",
+            f"{mt_b}-mlp_out-kernel",
+            f"{mt_b}-mlp_out-bias",
+        ]
+    )
+  return [
+      *(Drop(Names.HF, k, "inactive vision tower", optional=True) for k in hf_keys),
+      *(Drop(Names.MAXTEXT, k, "inactive vision tower", optional=True) for k in mt_keys),
+  ]
+
+
 def qwen3_5_rules(spec: ModelSpec) -> list[Rule]:
-  """Builds the flat canonical bidirectional rule list for Qwen3.5 dense, MoE, and FP8 text variants."""
+  """Builds the flat canonical bidirectional rule list for Qwen3.5 dense, MoE, FP8, and vision variants."""
   is_fp8 = spec.weight_dtype == ops.np_dtype("float8_e4m3fn")
   if is_fp8 and spec.weight_block_size is None:
     raise PlanError("invalid_rule", ["Qwen3.5 FP8 rules cover blockwise scales only (weight_block_size is None)"])
@@ -303,6 +445,10 @@ def qwen3_5_rules(spec: ModelSpec) -> list[Rule]:
       out.extend(_gdn_rules(i, mt, hf, spec, is_fp8=is_fp8))
     out.extend(_mlp_rules(mt, hf, spec, is_fp8=is_fp8))
 
+  if spec.use_multimodal and spec.vision_num_layers > 0:
+    out.extend(_vision_rules(spec))
+  elif not spec.use_multimodal and spec.hf_vision_layers is not None:
+    out.extend(_inactive_vision_drops(spec.hf_vision_layers))
   return out
 
 

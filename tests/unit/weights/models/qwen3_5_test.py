@@ -205,6 +205,38 @@ def _make_unscanned_mt_weights(cfg, rng):
       w[f"{p}-mlp-wi_1-kernel"] = arr(emb, cfg.mlp_dim)
       w[f"{p}-mlp-wo-kernel"] = arr(cfg.mlp_dim, emb)
 
+  if cfg.use_multimodal:
+    v_enc = "params-vision_encoder-Qwen3_5MoeVisionEncoder_0"
+    v_proj = "params-vision_encoder-Qwen3_5MoeVisionProjector_0"
+    v_hs, v_heads, v_inter = cfg.hidden_size_for_vit, cfg.num_attention_heads_for_vit, cfg.intermediate_size_for_vit
+    v_hd = v_hs // v_heads
+    w[f"{v_enc}-patch_embed-proj-kernel"] = arr(
+        cfg.temporal_patch_size_for_vit, cfg.patch_size_for_vit, cfg.patch_size_for_vit, cfg.num_channels_for_vit, v_hs
+    )
+    w[f"{v_enc}-patch_embed-proj-bias"] = arr(v_hs)
+    w[f"{v_enc}-pos_embed_interpolate-pos_embed"] = arr(16, v_hs)
+    for j in range(cfg.num_hidden_layers_for_vit):
+      b_p = f"{v_enc}-blocks_{j}"
+      w[f"{b_p}-ln1-scale"] = arr(v_hs)
+      w[f"{b_p}-ln1-bias"] = arr(v_hs)
+      w[f"{b_p}-ln2-scale"] = arr(v_hs)
+      w[f"{b_p}-ln2-bias"] = arr(v_hs)
+      for proj in ("query", "key", "value"):
+        w[f"{b_p}-attn-attn-{proj}-kernel"] = arr(v_hs, v_heads, v_hd)
+        w[f"{b_p}-attn-attn-{proj}-bias"] = arr(v_heads, v_hd)
+      w[f"{b_p}-attn-attn-out-kernel"] = arr(v_heads, v_hd, v_hs)
+      w[f"{b_p}-attn-attn-out-bias"] = arr(v_hs)
+      w[f"{b_p}-mlp-kernel"] = arr(v_hs, v_inter)
+      w[f"{b_p}-mlp-bias"] = arr(v_inter)
+      w[f"{b_p}-mlp_out-kernel"] = arr(v_inter, v_hs)
+      w[f"{b_p}-mlp_out-bias"] = arr(v_hs)
+    merge_in = v_hs * (cfg.spatial_merge_size_for_vit**2)
+    w[f"{v_proj}-merger-ln_q-scale"] = arr(v_hs)
+    w[f"{v_proj}-merger-ln_q-bias"] = arr(v_hs)
+    w[f"{v_proj}-merger-mlp_0-kernel"] = arr(merge_in, merge_in)
+    w[f"{v_proj}-merger-mlp_0-bias"] = arr(merge_in)
+    w[f"{v_proj}-merger-mlp_2-kernel"] = arr(merge_in, cfg.out_hidden_size_for_vit)
+    w[f"{v_proj}-merger-mlp_2-bias"] = arr(cfg.out_hidden_size_for_vit)
   return w
 
 
@@ -333,6 +365,59 @@ class Qwen35RegistryAndParityTest(unittest.TestCase):
         np.testing.assert_array_equal(
             hf_out["model.language_model.layers.0.linear_attn.in_proj_z.weight_scale_inv"], qkvz_s_ref[1]
         )
+
+  def test_multimodal_vision_parity_and_inactive_vision_drops(self):
+    cfg = _scaled_qwen35_cfg("qwen3.5-35b-a3b", num_experts=4, use_multimodal=True)
+    spec = rules.ModelSpec.from_maxtext_config(cfg)
+    fam_rules = weights.rules_for("qwen3.5-35b-a3b", spec)
+    vision_rules = [r for r in fam_rules if getattr(r, "tower", "language") == "vision"]
+    self.assertGreater(len(vision_rules), 0)
+
+    rng = np.random.default_rng(77)
+    mt_weights = _make_unscanned_mt_weights(cfg, rng)
+    src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={k: layout.LeafSpec(v.shape, v.dtype) for k, v in mt_weights.items()},
+        expert_axis_grouped=True,
+    )
+    manifest = weights.src_rule(fam_rules, src, allow_extensions=False)
+    inv = ops.invert_manifest(manifest)
+    hf_out = _run_manifest(manifest, mt_weights)
+    mt_back = _run_manifest(inv, hf_out)
+    for k, orig in mt_weights.items():
+      np.testing.assert_array_equal(mt_back[k], orig, err_msg=k)
+
+    # Verify legacy to_maxtext split_qkv_* parity on HF -> MaxText direction.
+    legacy_to_mt = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        _hf_cfg_dict(cfg), cfg, scan_layers=False, saving_to_hf=False
+    )
+    v_enc = "params-vision_encoder-Qwen3_5MoeVisionEncoder_0"
+    qkv_hf = hf_out["model.visual.blocks.0.attn.qkv.weight"]
+    for proj in ("query", "key", "value"):
+      mt_k = f"{v_enc}-blocks_0-attn-attn-{proj}-kernel"
+      ref = legacy_to_mt[mt_k](qkv_hf, mt_weights[mt_k].shape)
+      np.testing.assert_array_equal(mt_back[mt_k], ref)
+
+    # Inactive vision drops when use_multimodal=False and hf_vision_layers is populated.
+    cfg_text = _scaled_qwen35_cfg("qwen3.5-35b-a3b", num_experts=4, use_multimodal=False)
+    spec_inactive = rules.ModelSpec.from_configs(cfg_text, hf_cfg={"vision_config": {"depth": 2}})
+    inactive_rules = weights.rules_for("qwen3.5-35b-a3b", spec_inactive)
+    drops = [r for r in inactive_rules if isinstance(r, rules.Drop)]
+    self.assertTrue(any(d.side is layout.Names.HF and d.name == "model.visual.blocks.1.attn.qkv.weight" for d in drops))
+    self.assertTrue(any(d.side is layout.Names.MAXTEXT and d.name == f"{v_enc}-blocks_1-mlp-kernel" for d in drops))
+    self.assertTrue(all(d.optional for d in drops))
+    # Inactive drops must name exactly the keys the active vision rules map, so the two templates cannot drift.
+    active_mt: set[str] = set()
+    active_hf: set[str] = set()
+    for r in vision_rules:
+      if isinstance(r, rules.WeightRenaming):
+        active_mt.add(r.maxtext)
+        active_hf.add(r.hf)
+      elif isinstance(r, rules.WeightConverter):
+        active_mt.update(r.maxtext)
+        active_hf.update(r.hf)
+    self.assertEqual({d.name for d in drops if d.side is layout.Names.MAXTEXT}, active_mt)
+    self.assertEqual({d.name for d in drops if d.side is layout.Names.HF}, active_hf)
 
   def test_golden_src_rule_manifests_match_committed_testdata(self):
     testdata_dir = os.path.join(os.path.dirname(__file__), "testdata")
