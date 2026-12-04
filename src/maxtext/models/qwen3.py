@@ -1122,61 +1122,6 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     z = jnp.reshape(z, (batch, seq_len, self.num_v_heads, self.head_v_dim), out_sharding=head_sharding)
     return qkv, z
 
-  @staticmethod
-  def _mamba_block_table_slots(
-      attention_metadata,
-      seq_lens,
-      query_start_loc,
-      mamba_block_size: int,
-      padded_num_reqs_per_dp: int,
-      dp_size: int,
-      local_rows: int,
-  ):
-    """Resolves the write and read mamba slots from the mamba block table.
-
-    Used under mamba prefix caching, where vLLM checkpoints the recurrent state
-    per block rather than keeping one resident slot per request: a request
-    resumes from the block covering its last already-computed token and writes
-    to the block covering its last token, so the two differ whenever a step
-    crosses a block boundary.
-
-    Args:
-      attention_metadata: vLLM attention metadata for this step.
-      seq_lens: Per-request total sequence lengths, truncated to the active
-        request bucket.
-      query_start_loc: Per-request token offsets, truncated to the active
-        request bucket.
-      mamba_block_size: Tokens per mamba block.
-      padded_num_reqs_per_dp: Active request bucket size per DP rank.
-      dp_size: Number of DP ranks.
-      local_rows: Rows of mamba state resident on one DP rank.
-
-    Returns:
-      A `(write_state_indices, read_state_indices)` pair, both rank-local.
-    """
-    block_tables = attention_metadata.block_tables
-    num_reqs_total = attention_metadata.seq_lens.shape[0]
-    block_tables = jnp.reshape(block_tables, (num_reqs_total, -1))
-    max_num_reqs_per_dp = num_reqs_total // dp_size
-    block_tables_sliced = jnp.reshape(
-        jnp.reshape(block_tables, (dp_size, max_num_reqs_per_dp, -1))[:, :padded_num_reqs_per_dp, :],
-        (-1, block_tables.shape[-1]),
-    )
-
-    query_start_loc_reshaped = jnp.reshape(query_start_loc, (dp_size, padded_num_reqs_per_dp + 1))
-    query_lens = jnp.reshape(query_start_loc_reshaped[:, 1:] - query_start_loc_reshaped[:, :-1], (-1,))
-    num_computed = seq_lens - query_lens
-
-    read_col = jnp.maximum(num_computed - 1, 0) // mamba_block_size
-    write_col = jnp.maximum(seq_lens - 1, 0) // mamba_block_size
-    batch_idx = jnp.arange(seq_lens.shape[0])
-
-    # The kernel DMAs these ids with bounds checks disabled, so clamp them here
-    # to keep an out-of-range id from halting the core.
-    write_state_indices = jnp.clip(block_tables_sliced[batch_idx, write_col], 0, local_rows - 1)
-    read_state_indices = jnp.clip(block_tables_sliced[batch_idx, read_col], 0, local_rows - 1)
-    return write_state_indices.astype(jnp.int32), read_state_indices.astype(jnp.int32)
-
   def __call__(
       self,
       hidden_states: Array,
@@ -1339,7 +1284,10 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
       # vLLM PAGED STATE PATH: use tpu_inference fused conv + ragged delta-rule.
       # =========================================================================
       try:
-        from tpu_inference.layers.common.gdn_attention import run_jax_gdn_attention  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+        from tpu_inference.layers.common.gdn_attention import (  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+            resolve_gdn_state_slots,
+            run_jax_gdn_attention,
+        )
         from tpu_inference.layers.common.sharding import ShardingAxisName  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
         from tpu_inference.layers.common.utils import (  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
             reorder_concatenated_tensor_for_sharding,
@@ -1400,24 +1348,17 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           dp_size,
       )
 
-      if mamba_state_indices is not None:
-        # Resident per-request slot: the same slot is read and written.
-        state_indices = truncate_sharded_tensor(
-            mamba_state_indices.astype(jnp.int32),
-            padded_num_reqs_per_dp,
-            dp_size,
-        )
-        read_state_indices = state_indices
-      else:
-        state_indices, read_state_indices = self._mamba_block_table_slots(
-            attention_metadata,
-            seq_lens,
-            query_start_loc,
-            mamba_block_size,
-            padded_num_reqs_per_dp,
-            dp_size,
-            local_rows=max(conv_state_paged.shape[0] // dp_size, 1),
-        )
+      num_spec_tokens = int(getattr(cfg, "vllm_num_spec_tokens", 0) or 0)
+      slots = resolve_gdn_state_slots(
+          attention_metadata,
+          seq_lens=seq_lens,
+          query_start_loc=query_start_loc,
+          padded_num_reqs_per_dp=padded_num_reqs_per_dp,
+          dp_size=dp_size,
+          num_local_rows=max(conv_state_paged.shape[0] // dp_size, 1),
+          mamba_block_size=mamba_block_size or 0,
+          num_spec_tokens=num_spec_tokens,
+      )
 
       (
           new_conv_state_paged,
@@ -1432,7 +1373,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           None,  # conv_bias: MaxText conv1d uses use_bias=False.
           jnp.asarray(self.A_log[...], dtype=cfg.dtype),
           jnp.asarray(self.dt_bias[...], dtype=cfg.dtype),
-          state_indices,
+          slots.state_indices,
           query_start_loc,
           attention_metadata.request_distribution,  # pyrefly: ignore[missing-attribute]
           seq_lens,
@@ -1442,7 +1383,10 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           self.head_v_dim,
           cfg.gdn_conv_kernel_dim,
           mesh=self.mesh,
-          read_state_indices=read_state_indices,
+          **slots.kernel_kwargs(),
+      )
+      new_conv_state_paged, new_recurrent_state_paged = slots.apply_boundary_copies(
+          new_conv_state_paged, new_recurrent_state_paged, self.mesh
       )
 
       # Reshape GDN output and apply gated norm + out projection.
