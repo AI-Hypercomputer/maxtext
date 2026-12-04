@@ -1,0 +1,1601 @@
+{
+  "dropped_keys": [],
+  "expert_axis_grouped": true,
+  "rules": [
+    {
+      "ops": [],
+      "source_keys": [
+        "params-token_embedder-embedding"
+      ],
+      "target_keys": [
+        "model.language_model.embed_tokens.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-decoder_norm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.norm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-logits_dense-kernel"
+      ],
+      "target_keys": [
+        "lm_head.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_0-input_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.input_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_0-post_attention_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.post_attention_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              2,
+              96,
+              64
+            ],
+            "src_shape": [
+              192,
+              64
+            ]
+          }
+        },
+        {
+          "split": {
+            "axis": 1,
+            "sizes": [
+              16,
+              16,
+              32,
+              32
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-attention-in_proj_qkvz-kernel"
+      ],
+      "target_keys": [
+        "__tmp__:l0_qkvz:q",
+        "__tmp__:l0_qkvz:k",
+        "__tmp__:l0_qkvz:v",
+        "__tmp__:l0_qkvz:z"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              32,
+              64
+            ],
+            "src_shape": [
+              2,
+              16,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l0_qkvz:q",
+        "__tmp__:l0_qkvz:k"
+      ],
+      "target_keys": [
+        "__tmp__:l0_qkvz:qf",
+        "__tmp__:l0_qkvz:kf"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              64
+            ],
+            "src_shape": [
+              2,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l0_qkvz:v"
+      ],
+      "target_keys": [
+        "__tmp__:l0_qkvz:vf"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "concat": {
+            "axis": 0,
+            "sizes": [
+              32,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l0_qkvz:qf",
+        "__tmp__:l0_qkvz:kf",
+        "__tmp__:l0_qkvz:vf"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              64
+            ],
+            "src_shape": [
+              2,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l0_qkvz:z"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.in_proj_z.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              2,
+              4,
+              64
+            ],
+            "src_shape": [
+              8,
+              64
+            ]
+          }
+        },
+        {
+          "split": {
+            "axis": 1,
+            "sizes": [
+              2,
+              2
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              4,
+              64
+            ],
+            "src_shape": [
+              2,
+              2,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-attention-in_proj_ba-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              2,
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-attention-conv1d-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.conv1d.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_0-attention-A_log"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.A_log"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_0-attention-dt_bias"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.dt_bias"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_0-attention-norm-rms_norm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.norm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-attention-out_proj-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.linear_attn.out_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-routed_experts-gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-shared_expert-wi_0-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-shared_expert-wi_1-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.shared_expert.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-shared_expert-wo-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.shared_expert.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-shared_expert_gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-routed_experts-wi_0"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.experts.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-routed_experts-wi_1"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.experts.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_0-mlp-routed_experts-wo"
+      ],
+      "target_keys": [
+        "model.language_model.layers.0.mlp.experts.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_1-input_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.input_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_1-post_attention_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.post_attention_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              2,
+              96,
+              64
+            ],
+            "src_shape": [
+              192,
+              64
+            ]
+          }
+        },
+        {
+          "split": {
+            "axis": 1,
+            "sizes": [
+              16,
+              16,
+              32,
+              32
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-attention-in_proj_qkvz-kernel"
+      ],
+      "target_keys": [
+        "__tmp__:l1_qkvz:q",
+        "__tmp__:l1_qkvz:k",
+        "__tmp__:l1_qkvz:v",
+        "__tmp__:l1_qkvz:z"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              32,
+              64
+            ],
+            "src_shape": [
+              2,
+              16,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l1_qkvz:q",
+        "__tmp__:l1_qkvz:k"
+      ],
+      "target_keys": [
+        "__tmp__:l1_qkvz:qf",
+        "__tmp__:l1_qkvz:kf"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              64
+            ],
+            "src_shape": [
+              2,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l1_qkvz:v"
+      ],
+      "target_keys": [
+        "__tmp__:l1_qkvz:vf"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "concat": {
+            "axis": 0,
+            "sizes": [
+              32,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l1_qkvz:qf",
+        "__tmp__:l1_qkvz:kf",
+        "__tmp__:l1_qkvz:vf"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.in_proj_qkv.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              64
+            ],
+            "src_shape": [
+              2,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l1_qkvz:z"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.in_proj_z.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              2,
+              4,
+              64
+            ],
+            "src_shape": [
+              8,
+              64
+            ]
+          }
+        },
+        {
+          "split": {
+            "axis": 1,
+            "sizes": [
+              2,
+              2
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              4,
+              64
+            ],
+            "src_shape": [
+              2,
+              2,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-attention-in_proj_ba-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.1.linear_attn.in_proj_a.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              2,
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-attention-conv1d-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.conv1d.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_1-attention-A_log"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.A_log"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_1-attention-dt_bias"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.dt_bias"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_1-attention-norm-rms_norm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.norm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-attention-out_proj-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.linear_attn.out_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-routed_experts-gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-shared_expert-wi_0-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.shared_expert.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-shared_expert-wi_1-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.shared_expert.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-shared_expert-wo-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.shared_expert.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-shared_expert_gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.shared_expert_gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-routed_experts-wi_0"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.experts.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-routed_experts-wi_1"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.experts.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_1-mlp-routed_experts-wo"
+      ],
+      "target_keys": [
+        "model.language_model.layers.1.mlp.experts.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_2-input_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.input_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_2-post_attention_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.post_attention_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              2,
+              96,
+              64
+            ],
+            "src_shape": [
+              192,
+              64
+            ]
+          }
+        },
+        {
+          "split": {
+            "axis": 1,
+            "sizes": [
+              16,
+              16,
+              32,
+              32
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-attention-in_proj_qkvz-kernel"
+      ],
+      "target_keys": [
+        "__tmp__:l2_qkvz:q",
+        "__tmp__:l2_qkvz:k",
+        "__tmp__:l2_qkvz:v",
+        "__tmp__:l2_qkvz:z"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              32,
+              64
+            ],
+            "src_shape": [
+              2,
+              16,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l2_qkvz:q",
+        "__tmp__:l2_qkvz:k"
+      ],
+      "target_keys": [
+        "__tmp__:l2_qkvz:qf",
+        "__tmp__:l2_qkvz:kf"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              64
+            ],
+            "src_shape": [
+              2,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l2_qkvz:v"
+      ],
+      "target_keys": [
+        "__tmp__:l2_qkvz:vf"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "concat": {
+            "axis": 0,
+            "sizes": [
+              32,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l2_qkvz:qf",
+        "__tmp__:l2_qkvz:kf",
+        "__tmp__:l2_qkvz:vf"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.in_proj_qkv.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              64
+            ],
+            "src_shape": [
+              2,
+              32,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "__tmp__:l2_qkvz:z"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.in_proj_z.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              2,
+              4,
+              64
+            ],
+            "src_shape": [
+              8,
+              64
+            ]
+          }
+        },
+        {
+          "split": {
+            "axis": 1,
+            "sizes": [
+              2,
+              2
+            ]
+          }
+        },
+        {
+          "reshape": {
+            "dst_shape": [
+              4,
+              64
+            ],
+            "src_shape": [
+              2,
+              2,
+              64
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-attention-in_proj_ba-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.2.linear_attn.in_proj_a.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              2,
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-attention-conv1d-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.conv1d.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_2-attention-A_log"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.A_log"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_2-attention-dt_bias"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.dt_bias"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_2-attention-norm-rms_norm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.norm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-attention-out_proj-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.linear_attn.out_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-routed_experts-gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-shared_expert-wi_0-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.shared_expert.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-shared_expert-wi_1-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.shared_expert.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-shared_expert-wo-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.shared_expert.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-shared_expert_gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.shared_expert_gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-routed_experts-wi_0"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.experts.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-routed_experts-wi_1"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.experts.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_2-mlp-routed_experts-wo"
+      ],
+      "target_keys": [
+        "model.language_model.layers.2.mlp.experts.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_3-input_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.input_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_3-post_attention_layernorm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.post_attention_layernorm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              2048
+            ],
+            "src_shape": [
+              64,
+              4,
+              512
+            ]
+          }
+        },
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-attention-attention-query-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.self_attn.q_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              512
+            ],
+            "src_shape": [
+              64,
+              2,
+              256
+            ]
+          }
+        },
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-attention-attention-key-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.self_attn.k_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "reshape": {
+            "dst_shape": [
+              64,
+              512
+            ],
+            "src_shape": [
+              64,
+              2,
+              256
+            ]
+          }
+        },
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-attention-attention-value-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.self_attn.v_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-attention-attention-out-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.self_attn.o_proj.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_3-attention-attention-query_norm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.self_attn.q_norm.weight"
+      ]
+    },
+    {
+      "ops": [],
+      "source_keys": [
+        "params-decoder-layers_3-attention-attention-key_norm-scale"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.self_attn.k_norm.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-routed_experts-gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-shared_expert-wi_0-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.shared_expert.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-shared_expert-wi_1-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.shared_expert.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-shared_expert-wo-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.shared_expert.down_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              1,
+              0
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-shared_expert_gate-kernel"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.shared_expert_gate.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-routed_experts-wi_0"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.experts.gate_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-routed_experts-wi_1"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.experts.up_proj.weight"
+      ]
+    },
+    {
+      "ops": [
+        {
+          "transpose": {
+            "axes": [
+              0,
+              2,
+              1
+            ]
+          }
+        }
+      ],
+      "source_keys": [
+        "params-decoder-layers_3-mlp-routed_experts-wo"
+      ],
+      "target_keys": [
+        "model.language_model.layers.3.mlp.experts.down_proj.weight"
+      ]
+    }
+  ],
+  "schema_version": "weight_mapping",
+  "tied_keys": []
+}
