@@ -1540,7 +1540,9 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
   elif config:
     # Save in the Linen on-disk layout so NNX and Linen checkpoints are interchangeable.
     if isinstance(state, nnx.State):
-      state = train_state_nnx.to_checkpoint_dict(state)
+      # Full-state resume already restores custom non-Param model variables (e.g. `MoEBiasVar`) from
+      # `nnx_aux`; `to_checkpoint_dict_for_save` also mirrors them under `params/<col>` for params-only loaders.
+      state = train_state_nnx.to_checkpoint_dict_for_save(state)
 
   if config and getattr(config, "enable_checkpointing", False):
     if (
