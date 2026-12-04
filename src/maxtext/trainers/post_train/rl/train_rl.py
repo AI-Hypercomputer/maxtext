@@ -357,6 +357,36 @@ def _kwargs_supported_by(cls: Any, **kwargs: Any) -> dict[str, Any]:
   return {k: v for k, v in kwargs.items() if k in params}
 
 
+def host_local_rollout_config(trainer_config: Any) -> Any | None:
+  """Builds tunix's HostLocalRolloutConfig from `trainer_config.host_local_rollout`.
+
+  Returns None when the key is unset, so tunix keeps its single global rollout
+  engine. Unlike other forwarded knobs this one is not dropped silently for a
+  tunix that predates it: the run would quietly fall back to the global engine.
+
+  Raises:
+    ValueError: If the key is set but the installed tunix has no
+      HostLocalRolloutConfig, or the mapping has keys it does not declare.
+  """
+  fields = trainer_config.host_local_rollout
+  if fields is None:
+    return None
+  config_cls = getattr(rl_cluster_lib, "HostLocalRolloutConfig", None)
+  if config_cls is None:
+    raise ValueError(
+        "host_local_rollout is set, but the installed tunix has no HostLocalRolloutConfig; "
+        "upgrade tunix or unset host_local_rollout."
+    )
+  if dataclasses.is_dataclass(config_cls):
+    allowed = sorted(f.name for f in dataclasses.fields(config_cls))
+    unknown = sorted(set(fields) - set(allowed))
+    if unknown:
+      raise ValueError(
+          f"host_local_rollout has unknown keys {unknown}; tunix's HostLocalRolloutConfig accepts {allowed}."
+      )
+  return config_cls(**fields)
+
+
 def build_metrics_logging_options(
     trainer_config: Any,
 ) -> metrics_logger.MetricsLoggerOptions:
@@ -488,6 +518,11 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
     # engine shape, so unrelated engine changes can move it.
     rollout_vllm_kwargs["block_size"] = trainer_config.vllm_block_size
 
+  cluster_config_kwargs = {"gc_collect_after_weight_sync": trainer_config.gc_collect_after_weight_sync}
+  host_local_rollout = host_local_rollout_config(trainer_config)
+  if host_local_rollout is not None:
+    cluster_config_kwargs["host_local_rollout"] = host_local_rollout
+
   cluster_config = rl_cluster_lib.ClusterConfig(
       role_to_mesh={
           rl_cluster_lib.Role.ACTOR: actor_mesh,
@@ -501,10 +536,7 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
       },
       rollout_engine=rl_rollout_engine,
       offload_to_cpu=False,
-      **_kwargs_supported_by(
-          rl_cluster_lib.ClusterConfig,
-          gc_collect_after_weight_sync=trainer_config.gc_collect_after_weight_sync,
-      ),
+      **_kwargs_supported_by(rl_cluster_lib.ClusterConfig, **cluster_config_kwargs),
       training_config=rl_cluster_lib.RLTrainingConfig(
           actor_optimizer=optimizer,
           eval_every_n_steps=trainer_config.eval_interval,
