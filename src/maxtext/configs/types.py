@@ -123,6 +123,7 @@ class OptimizerType(str, Enum):
 
   ADAMW = "adamw"
   ADAM_PAX = "adam_pax"
+  ADAM_PAX_LOW_MEMORY = "adam_pax_low_memory"
   SGD = "sgd"
   MUON = "muon"
 
@@ -4323,6 +4324,32 @@ class Optimizer(BaseModel):
   )
 
 
+class AdamPaxLowMemory(BaseModel):
+  """Configuration specific to the `adam_pax_low_memory` optimizer (shares `adam_*` settings with AdamW)."""
+
+  bf16_update_rounding: Literal["nearest", "kahan", "stochastic"] = Field(
+      "nearest",
+      description=(
+          "Rounding of bf16 parameter updates for opt_type='adam_pax_low_memory': 'nearest' (round to nearest), "
+          "'kahan' (deterministic Kahan-compensated summation; keeps a residual with the bf16 params' shape "
+          "and dtype in optimizer state), or 'stochastic' (unbiased stochastic rounding). Non-default values require "
+          "opt_type='adam_pax_low_memory'. The rounding happens inside the optimizer built by "
+          "optimizers.get_optimizer, independently of the training loop. With scan_layers=True, get_optimizer needs "
+          "the NNX model, which the distillation trainer doesn't pass (so distillation needs scan_layers=False); the "
+          "RL trainer builds its own AdamW optimizer, so RLConfig only validates this option. "
+          "param_update_stochastic_rounding instead stochastically rounds at apply time, for any optimizer, on the "
+          "pre-training and training-engine paths. The two cannot be combined."
+      ),
+  )
+  stochastic_rounding_seed: int = Field(
+      0,
+      description=(
+          "PRNG seed for bf16_update_rounding='stochastic' (param_update_stochastic_rounding is seeded from "
+          "init_weights_seed instead)."
+      ),
+  )
+
+
 class Muon(BaseModel):
   """Configuration specific to the Muon optimizer."""
 
@@ -6027,6 +6054,26 @@ def _validate_moe_tc_kernels(config) -> None:
       raise ValueError(f"`{flag}=True` requires `moe_use_fused_gmm3d=False`.")
 
 
+def _validate_adam_pax_low_memory_options(config: "MaxTextConfig | RLConfig") -> None:
+  """Validates the options that only `opt_type=adam_pax_low_memory` honors.
+
+  Also rejects combining `bf16_update_rounding` with `param_update_stochastic_rounding`.
+  Shared by `MaxTextConfig` and `RLConfig`.
+  """
+  if config.bf16_update_rounding != "nearest" and config.opt_type != OptimizerType.ADAM_PAX_LOW_MEMORY:
+    raise ValueError(
+        f"bf16_update_rounding={config.bf16_update_rounding!r} requires opt_type='adam_pax_low_memory', "
+        f"got opt_type={config.opt_type!r}."
+    )
+  if config.param_update_stochastic_rounding and config.bf16_update_rounding != "nearest":
+    raise ValueError(
+        f"param_update_stochastic_rounding=True cannot be combined with bf16_update_rounding="
+        f"{config.bf16_update_rounding!r}: the update would be rounded twice, and apply-time rounding breaks the "
+        "Kahan residual's record of the weight actually reached. Use bf16_update_rounding='stochastic' (works with "
+        "every trainer) or param_update_stochastic_rounding=True with bf16_update_rounding='nearest'."
+    )
+
+
 class MaxTextConfig(
     # Run and Checkpointing
     RunInfo,
@@ -6072,6 +6119,7 @@ class MaxTextConfig(
     DilocoParams,
     Optimizer,
     AdamW,
+    AdamPaxLowMemory,
     Muon,
     FineTuning,
     Distillation,
@@ -7698,6 +7746,8 @@ class MaxTextConfig(
     if self.distill_beta > 0.0:
       if not self.scan_layers:
         raise ValueError("a value of self.distill_beta > 0.0 requires self.scan_layers = True")
+
+    _validate_adam_pax_low_memory_options(self)
 
     # Validate distillation schedule parameters
     if self.distill_alpha_end is not None and not 0.0 <= self.distill_alpha_end <= 1.0:
@@ -9923,6 +9973,7 @@ class RLConfig(
     DataTypes,
     Tokenizer,
     AdamW,
+    AdamPaxLowMemory,
     Optimizer,
     TrainingLoop,
     Quantization,
@@ -10102,6 +10153,7 @@ class RLConfig(
     if model_name is None:
       raise ValueError("model_name is not set. Please pass model_name in your command.")
     _validate_moe_unsliced_prefused_wi(self)
+    _validate_adam_pax_low_memory_options(self)
     _validate_moe_tc_kernels(self)
     MaxTextConfig.validate_moe_roe_packed_routing_gather(self)
     MaxTextConfig.validate_moe_ring_pipeline_and_row_major_rs(self)
