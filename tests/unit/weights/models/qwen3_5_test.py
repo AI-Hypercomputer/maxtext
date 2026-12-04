@@ -12,18 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for Qwen3.5 family rules against golden src_rule JSONs."""
+"""Tests for Qwen3.5 family rules, static registry, legacy parity, and golden src_rule JSONs."""
 
 import json
 import os
+import re
 import types
 import unittest
 
 from absl.testing import absltest
+import numpy as np
 
+from maxtext import weights
+from maxtext.checkpoint_conversion.utils import param_mapping
+from maxtext.weights import errors
 from maxtext.weights import layout
 from maxtext.weights import models
+from maxtext.weights import ops
 from maxtext.weights import rules
+from maxtext.weights.models import qwen3_5
 
 
 def _scaled_qwen35_cfg(
@@ -75,7 +82,257 @@ def _scaled_qwen35_cfg(
   )
 
 
+def _hf_cfg_dict(cfg):
+  """Returns the minimal HF config dict that the legacy param_mapping hooks read."""
+  d = {
+      "text_config": {
+          "hidden_size": cfg.emb_dim,
+          "num_hidden_layers": cfg.num_decoder_layers,
+          "num_experts": cfg.num_experts,
+          "linear_num_key_heads": cfg.gdn_num_key_heads,
+          "linear_num_value_heads": cfg.gdn_num_value_heads,
+          "linear_key_head_dim": cfg.gdn_key_head_dim,
+          "linear_value_head_dim": cfg.gdn_value_head_dim,
+      },
+      "quantization_config": {"weight_block_size": cfg.weight_block_size or 128},
+  }
+  if cfg.use_multimodal:
+    d["vision_config"] = {"depth": cfg.num_hidden_layers_for_vit, "hidden_size": cfg.hidden_size_for_vit}
+  return d
+
+
+def _run_manifest(manifest, state):
+  """Executes manifest rules on `state` with NumPy and returns the non-temporary outputs."""
+  tmp: dict[str, ops.Array] = {}
+  out: dict[str, ops.Array] = {}
+  for r in manifest["rules"]:
+    inputs = tuple(tmp.pop(k) if k.startswith(ops.TMP_KEY_PREFIX) else state[k] for k in r["source_keys"])
+    outs = ops.execute(r["ops"], np, inputs)
+    for k, v in zip(r["target_keys"], outs, strict=True):
+      if k.startswith(ops.TMP_KEY_PREFIX):
+        tmp[k] = v
+      else:
+        out[k] = v
+  assert not tmp, f"Dangling tmp keys: {tmp.keys()}"
+  return out
+
+
+def _scan_stack(layers):
+  """Stacks per-layer arrays as nnx_scan does: stack on axis 0, then move it to param_scan_axis=1 if rank allows."""
+  stacked = np.stack(layers, axis=0)
+  return np.moveaxis(stacked, 0, 1) if stacked.ndim > 1 else stacked
+
+
+def _nest(flat):
+  """Rebuilds the nested parameter tree from `-`-delimited flat MaxText keys."""
+  tree: dict = {}
+  for key, value in flat.items():
+    *parents, leaf = key.split("-")
+    node = tree
+    for part in parents:
+      node = node.setdefault(part, {})
+    node[leaf] = value
+  return tree
+
+
+def _make_unscanned_mt_weights(cfg, rng):
+  """Returns random per-layer (unscanned) MaxText weights for every key the Qwen3.5 rules map."""
+  emb, nq, nkv, hd = cfg.emb_dim, cfg.num_query_heads, cfg.num_kv_heads, cfg.head_dim
+  hk, hv, dk, dv = cfg.gdn_num_key_heads, cfg.gdn_num_value_heads, cfg.gdn_key_head_dim, cfg.gdn_value_head_dim
+  qkvz_out = 2 * hk * dk + 2 * hv * dv
+  conv_c = 2 * hk * dk + hv * dv
+  is_fp8 = cfg.weight_dtype == "float8_e4m3fn"
+  b = cfg.weight_block_size or 128
+
+  def sdim(d):
+    return d if d < b else d // b
+
+  def arr(*shape):
+    return rng.standard_normal(shape).astype(np.float32)
+
+  w = {
+      "params-token_embedder-embedding": arr(cfg.vocab_size, emb),
+      "params-decoder-decoder_norm-scale": arr(emb),
+      "params-decoder-logits_dense-kernel": arr(emb, cfg.vocab_size),
+  }
+  for i in range(cfg.num_decoder_layers):
+    p = f"params-decoder-layers_{i}"
+    w[f"{p}-input_layernorm-scale"] = arr(emb)
+    w[f"{p}-post_attention_layernorm-scale"] = arr(emb)
+    if (i + 1) % cfg.inhomogeneous_layer_cycle_interval == 0:
+      w[f"{p}-attention-attention-query-kernel"] = arr(emb, nq, 2 * hd)
+      w[f"{p}-attention-attention-key-kernel"] = arr(emb, nkv, hd)
+      w[f"{p}-attention-attention-value-kernel"] = arr(emb, nkv, hd)
+      w[f"{p}-attention-attention-out-kernel"] = arr(nq * hd, emb)
+      w[f"{p}-attention-attention-query_norm-scale"] = arr(hd)
+      w[f"{p}-attention-attention-key_norm-scale"] = arr(hd)
+      if is_fp8:
+        w[f"{p}-attention-attention-query-kernel_scale"] = arr(sdim(emb), sdim(nq), sdim(2 * hd))
+        w[f"{p}-attention-attention-key-kernel_scale"] = arr(sdim(emb), sdim(nkv), sdim(hd))
+        w[f"{p}-attention-attention-value-kernel_scale"] = arr(sdim(emb), sdim(nkv), sdim(hd))
+        w[f"{p}-attention-attention-out-kernel_scale"] = arr(sdim(nq * hd), sdim(emb))
+    else:
+      w[f"{p}-attention-in_proj_qkvz-kernel"] = arr(emb, qkvz_out)
+      w[f"{p}-attention-in_proj_ba-kernel"] = arr(emb, 2 * hv)
+      w[f"{p}-attention-conv1d-kernel"] = arr(cfg.gdn_conv_kernel_dim, 1, conv_c)
+      w[f"{p}-attention-A_log"] = arr(hv)
+      w[f"{p}-attention-dt_bias"] = arr(hv)
+      w[f"{p}-attention-norm-rms_norm-scale"] = arr(dv)
+      w[f"{p}-attention-out_proj-kernel"] = arr(hv * dv, emb)
+      if is_fp8:
+        w[f"{p}-attention-in_proj_qkvz-kernel_scale"] = arr(sdim(emb), qkvz_out // b)
+        w[f"{p}-attention-out_proj-kernel_scale"] = arr(sdim(hv * dv), sdim(emb))
+
+    if cfg.num_experts > 1:
+      e, moe = cfg.num_experts, cfg.moe_mlp_dim
+      w[f"{p}-mlp-routed_experts-gate-kernel"] = arr(emb, e)
+      w[f"{p}-mlp-shared_expert-wi_0-kernel"] = arr(emb, moe)
+      w[f"{p}-mlp-shared_expert-wi_1-kernel"] = arr(emb, moe)
+      w[f"{p}-mlp-shared_expert-wo-kernel"] = arr(moe, emb)
+      w[f"{p}-mlp-shared_expert_gate-kernel"] = arr(emb, 1)
+      w[f"{p}-mlp-routed_experts-wi_0"] = arr(e, emb, moe)
+      w[f"{p}-mlp-routed_experts-wi_1"] = arr(e, emb, moe)
+      w[f"{p}-mlp-routed_experts-wo"] = arr(e, moe, emb)
+      if is_fp8:
+        w[f"{p}-mlp-shared_expert-wi_0-kernel_scale"] = arr(sdim(emb), sdim(moe))
+        w[f"{p}-mlp-shared_expert-wi_1-kernel_scale"] = arr(sdim(emb), sdim(moe))
+        w[f"{p}-mlp-shared_expert-wo-kernel_scale"] = arr(sdim(moe), sdim(emb))
+        w[f"{p}-mlp-routed_experts-wi_0_scale"] = arr(e, sdim(emb), sdim(moe))
+        w[f"{p}-mlp-routed_experts-wi_1_scale"] = arr(e, sdim(emb), sdim(moe))
+        w[f"{p}-mlp-routed_experts-wo_scale"] = arr(e, sdim(moe), sdim(emb))
+    else:
+      w[f"{p}-mlp-wi_0-kernel"] = arr(emb, cfg.mlp_dim)
+      w[f"{p}-mlp-wi_1-kernel"] = arr(emb, cfg.mlp_dim)
+      w[f"{p}-mlp-wo-kernel"] = arr(cfg.mlp_dim, emb)
+
+  return w
+
+
 class Qwen35RegistryAndParityTest(unittest.TestCase):
+
+  def test_static_registry_and_alias_test_configs(self):
+    expected_models = (
+        "qwen3.5-9b",
+        "qwen3.5-35b-a3b",
+        "qwen3.5-35b-a3b-fp8",
+        "qwen3.5-35b-fp8",
+        "qwen3.5-397b-a17b",
+        "qwen3.5-397b-a17b-fp8",
+    )
+    for name in expected_models:
+      self.assertTrue(weights.has_rules(name), name)
+    self.assertFalse(weights.has_rules("unknown-model"))
+    self.assertNotIn("qwen3.5-35b-fp8", qwen3_5.QWEN3_5_MOE_FAMILY.test_configs)
+    with self.assertRaisesRegex(KeyError, "qwen3.5-9b"):
+      weights.rules_for("unknown-model", rules.ModelSpec.from_maxtext_config(_scaled_qwen35_cfg("qwen3.5-9b")))
+    # Per-tensor FP8 (no weight_block_size) has no blockwise scale layout and is rejected up front.
+    per_tensor_fp8 = rules.ModelSpec.from_maxtext_config(
+        _scaled_qwen35_cfg("qwen3.5-35b-a3b-fp8", num_experts=4, weight_dtype="float8_e4m3fn")
+    )
+    with self.assertRaises(errors.PlanError) as ctx:
+      weights.rules_for("qwen3.5-35b-a3b-fp8", per_tensor_fp8)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+  def test_scanned_from_params_src_rule_matches_unscanned_hf_output(self):
+    cycle, blocks = 4, 2
+    cfg = _scaled_qwen35_cfg("qwen3.5-35b-a3b", num_experts=4, scan_layers=True, num_decoder_layers=cycle * blocks)
+    fam_rules = weights.rules_for("qwen3.5-35b-a3b", rules.ModelSpec.from_maxtext_config(cfg))
+    per_layer = _make_unscanned_mt_weights(cfg, np.random.default_rng(5))
+    unscanned_src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={k: layout.LeafSpec(v.shape, v.dtype) for k, v in per_layer.items()},
+        expert_axis_grouped=True,
+    )
+    hf_ref = _run_manifest(weights.src_rule(fam_rules, unscanned_src, allow_extensions=False), per_layer)
+
+    # Re-store the same weights as scanned containers: slots 0..2 under local_layers, slot 3 under global_layer.
+    layer_re = re.compile(r"^params-decoder-layers_(\d+)-(.+)$")
+    stored = {k: v for k, v in per_layer.items() if layer_re.match(k) is None}
+    by_layer: dict[int, dict[str, np.ndarray]] = {}
+    for key, value in per_layer.items():
+      if (m := layer_re.match(key)) is not None:
+        by_layer.setdefault(int(m.group(1)), {})[m.group(2)] = value
+    for sub in by_layer[cycle - 1]:
+      stored[f"params-decoder-layers-global_layer-{sub}"] = _scan_stack(
+          [by_layer[b * cycle + cycle - 1][sub] for b in range(blocks)]
+      )
+    for sub in by_layer[0]:
+      stored[f"params-decoder-layers-local_layers-{sub}"] = _scan_stack(
+          [_scan_stack([by_layer[b * cycle + s][sub] for s in range(cycle - 1)]) for b in range(blocks)]
+      )
+
+    src = layout.Layout.from_params(cfg, _nest(stored))
+    assert src.leaves is not None
+    self.assertEqual(set(src.leaves), set(stored))
+    self.assertGreater(len(src.rules), 0)
+    hf_scanned = _run_manifest(weights.src_rule(fam_rules, src, allow_extensions=False), stored)
+    self.assertEqual(set(hf_scanned), set(hf_ref))
+    for key, ref in hf_ref.items():
+      np.testing.assert_array_equal(hf_scanned[key], ref, err_msg=key)
+
+  def test_dense_moe_fp8_round_trip_and_legacy_hook_parity(self):
+    cases = [
+        ("qwen3.5-9b", 1, "bfloat16", None),
+        ("qwen3.5-35b-a3b", 4, "bfloat16", None),
+        ("qwen3.5-35b-a3b-fp8", 4, "float8_e4m3fn", 128),
+    ]
+    for model_name, num_experts, wd, bs in cases:
+      cfg = _scaled_qwen35_cfg(model_name, num_experts=num_experts, weight_dtype=wd, weight_block_size=bs)
+      spec = rules.ModelSpec.from_maxtext_config(cfg)
+      fam_rules = weights.rules_for(model_name, spec)
+      rng = np.random.default_rng(42)
+      mt_weights = _make_unscanned_mt_weights(cfg, rng)
+      src = layout.Layout(
+          names=layout.Names.MAXTEXT,
+          leaves={k: layout.LeafSpec(v.shape, v.dtype) for k, v in mt_weights.items()},
+          expert_axis_grouped=True if num_experts > 1 else None,
+      )
+      manifest = weights.src_rule(fam_rules, src, allow_extensions=False)
+      ops.validate_manifest(manifest)
+      inv = ops.invert_manifest(manifest)
+
+      hf_out = _run_manifest(manifest, mt_weights)
+      mt_roundtrip = _run_manifest(inv, hf_out)
+      self.assertEqual(set(mt_roundtrip), set(mt_weights), model_name)
+      for k, orig in mt_weights.items():
+        np.testing.assert_array_equal(mt_roundtrip[k], orig, err_msg=f"{model_name}:{k}")
+
+      # Parity against legacy param_mapping hooks on key transforms.
+      legacy_hooks = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+          _hf_cfg_dict(cfg), cfg, scan_layers=False, saving_to_hf=True
+      )
+      qkvz_ref = legacy_hooks["params-decoder-layers_0-attention-in_proj_qkvz-kernel"](
+          mt_weights["params-decoder-layers_0-attention-in_proj_qkvz-kernel"]
+      )
+      np.testing.assert_array_equal(hf_out["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"], qkvz_ref[0])
+      np.testing.assert_array_equal(hf_out["model.language_model.layers.0.linear_attn.in_proj_z.weight"], qkvz_ref[1])
+
+      ba_ref = legacy_hooks["params-decoder-layers_0-attention-in_proj_ba-kernel"](
+          mt_weights["params-decoder-layers_0-attention-in_proj_ba-kernel"]
+      )
+      np.testing.assert_array_equal(hf_out["model.language_model.layers.0.linear_attn.in_proj_b.weight"], ba_ref[0])
+      np.testing.assert_array_equal(hf_out["model.language_model.layers.0.linear_attn.in_proj_a.weight"], ba_ref[1])
+
+      if num_experts > 1 and wd != "float8_e4m3fn":
+        gate_up_ref = legacy_hooks[
+            ("params-decoder-layers_0-mlp-routed_experts-wi_0", "params-decoder-layers_0-mlp-routed_experts-wi_1")
+        ](
+            (
+                mt_weights["params-decoder-layers_0-mlp-routed_experts-wi_0"],
+                mt_weights["params-decoder-layers_0-mlp-routed_experts-wi_1"],
+            )
+        )
+        np.testing.assert_array_equal(hf_out["model.language_model.layers.0.mlp.experts.gate_up_proj"], gate_up_ref)
+      if wd == "float8_e4m3fn":
+        qkvz_s_ref = legacy_hooks["params-decoder-layers_0-attention-in_proj_qkvz-kernel_scale"](
+            mt_weights["params-decoder-layers_0-attention-in_proj_qkvz-kernel_scale"]
+        )
+        np.testing.assert_array_equal(
+            hf_out["model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv"], qkvz_s_ref[0]
+        )
+        np.testing.assert_array_equal(
+            hf_out["model.language_model.layers.0.linear_attn.in_proj_z.weight_scale_inv"], qkvz_s_ref[1]
+        )
 
   def test_golden_src_rule_manifests_match_committed_testdata(self):
     testdata_dir = os.path.join(os.path.dirname(__file__), "testdata")
