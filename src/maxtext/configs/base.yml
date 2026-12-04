@@ -816,6 +816,9 @@ ds41_candidate_block_size: 0 # Compressed positions per candidate block.
 ds41_compressed_rope_yarn: false # Apply YaRN to the RoPE of compressed layers.
 ds41_hc_sinkhorn_iters: 20 # Sinkhorn iterations of the hyper-connection mixes.
 ds41_hc_eps: 1.0e-6 # Epsilon of the hyper-connection mixes.
+ds41_attention_chunk: 512 # Query chunk size for DeepSeek-V4.1 sliding-window + compressed attention (0: unchunked).
+ds41_engram_lookup: "all_to_all" # How row-sharded engram tables are read ('all_to_all', 'psum_scatter', or 'gather').
+ds41_engram_a2a_capacity_factor: 2.0 # all_to_all engram lookup capacity as a multiple of the uniform per-owner share.
 ds41_engram_layers: [] # Layers with an engram n-gram lookup.
 ds41_engram_vocab_size: 0 # Base bucket size for the engram hash primes.
 ds41_engram_max_ngram_size: 1 # Largest n-gram hashed by the engram.
