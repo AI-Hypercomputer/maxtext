@@ -5078,6 +5078,7 @@ class MLATest(attention_test_util.MLATestBase):
       self.assertTrue(jax.numpy.allclose(mla_full_this_idx, mla_idx, rtol=2e-02, atol=2e-02, equal_nan=False))
 
   @parameterized.named_parameters(
+      {"testcase_name": "target_le_topk", "prefill_len": 4, "target_len": 8},
       {"testcase_name": "prefill_less_than_topk", "prefill_len": 4, "target_len": 12},
       {"testcase_name": "prefill_greater_than_topk", "prefill_len": 12, "target_len": 16},
   )
@@ -6393,6 +6394,71 @@ class MLATest(attention_test_util.MLATestBase):
     self.assertIsNone(mask)
     self.assertIsNone(indices)
     self.assertIsNone(score)
+
+  def test_indexer_short_sequence_mask_contract_by_mode(self):
+    """Verifies short-sequence Indexer returns None in AR mode while keeping attention_mask in train/prefill."""
+    mla_config_args = self.config_arguments.copy()
+    mla_config_args.update(
+        {
+            "use_indexer": True,
+            "use_index_share": False,
+            "indexer_n_heads": 4,
+            "indexer_head_dim": 32,
+            "indexer_topk": 16,
+            "attention": "dot_product",
+            "max_prefill_predict_length": 4,
+            "max_target_length": 8,
+            "per_device_batch_size": 1,
+        }
+    )
+    cfg, mla = self.init_mla(mla_config_args, rope_type="default")
+    batch = cfg.global_batch_size_to_train_on
+    dtype = jnp.float32
+
+    # Train mode keeps attention_mask non-None (required by tpu_tokamax_ring).
+    train_mask = jnp.zeros((batch, 5, 5), dtype=dtype)
+    mask_train, _, score_train = mla.indexer(
+        inputs_q=jnp.zeros((batch, 5, cfg.emb_dim), dtype=dtype),
+        low_rank_q=jnp.zeros((batch, 5, cfg.q_lora_rank), dtype=dtype),
+        inputs_kv=jnp.zeros((batch, 5, cfg.emb_dim), dtype=dtype),
+        inputs_positions=jnp.broadcast_to(jnp.arange(5, dtype=jnp.int32), (batch, 5)),
+        attention_mask=train_mask,
+        model_mode=MODEL_MODE_TRAIN,
+    )
+    self.assertIs(mask_train, train_mask)
+    self.assertIs(score_train, train_mask)
+
+    # Prefill mode keeps attention_mask non-None and populates IndexerKVCache_0.
+    prefill_mask = jnp.zeros((batch, 4, 4), dtype=dtype)
+    mask_prefill, cached_s_prefill, score_prefill = mla.indexer(
+        inputs_q=jnp.zeros((batch, 4, cfg.emb_dim), dtype=dtype),
+        low_rank_q=jnp.zeros((batch, 4, cfg.q_lora_rank), dtype=dtype),
+        inputs_kv=jnp.zeros((batch, 4, cfg.emb_dim), dtype=dtype),
+        inputs_positions=jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), (batch, 4)),
+        attention_mask=prefill_mask,
+        decoder_segment_ids=jnp.ones((batch, 4), dtype=jnp.int32),
+        kv_cache=mla.IndexerKVCache_0,
+        model_mode=MODEL_MODE_PREFILL,
+    )
+    self.assertIs(mask_prefill, prefill_mask)
+    self.assertIs(score_prefill, prefill_mask)
+    self.assertEqual(cached_s_prefill.shape, (batch, 4))
+
+    # AR mode receives a width-1 attention_mask; returning None avoids an empty AR slice in AttentionOp.
+    ar_mask = jnp.zeros((batch, 1, 1), dtype=dtype)
+    mask_ar, cached_s_ar, score_ar = mla.indexer(
+        inputs_q=jnp.zeros((batch, 1, cfg.emb_dim), dtype=dtype),
+        low_rank_q=jnp.zeros((batch, 1, cfg.q_lora_rank), dtype=dtype),
+        inputs_kv=jnp.zeros((batch, 1, cfg.emb_dim), dtype=dtype),
+        inputs_positions=jnp.full((batch, 1), 4, dtype=jnp.int32),
+        attention_mask=ar_mask,
+        decoder_segment_ids=jnp.ones((batch, 1), dtype=jnp.int32),
+        kv_cache=mla.IndexerKVCache_0,
+        model_mode=MODEL_MODE_AUTOREGRESSIVE,
+    )
+    self.assertIsNone(mask_ar)
+    self.assertIsNone(score_ar)
+    self.assertEqual(cached_s_ar.shape, (batch, 8))
 
   def test_mla_indexer_loss_chunking_parity(self):
     """Tests that MLA calculate_indexer_loss produces identically the same loss regardless of head_chunk_size."""
