@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796358293849,
+  "lastUpdate": 1796372765534,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -83266,6 +83266,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1865.0760000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 364,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "9dd8ead78ab91dc9d7000e28ffae626d1f563cbd",
+          "message": "Load fewer padding rows for fractional batches with gradient accumulation\n\n# Description\n\nLoad fewer padding rows in `calculate_global_batch_sizes` (`src/maxtext/configs/types.py`) when\n`per_device_batch_size < 1` is combined with MaxText's in-step gradient accumulation (`gradient_accumulation_steps > 1`)\nand non-batch parallelism (context, tensor, ...).\n\n## Problem\n\nWhen `per_device_batch_size < 1`, `calculate_global_batch_sizes` currently loads `num_devices * scale` rows\n*per microbatch* and multiplies by `gradient_accumulation_steps`. The host loader (`_form_global_array`) puts the same\nnumber of whole rows on every device (`global_batch_size_to_load % mesh.size == 0`), and `loss_fn` keeps only the first\n`micro_batch_size_to_train_on` rows of each microbatch.\n\nWith in-step gradient accumulation, only the whole step must be a multiple of `num_devices * scale`; each microbatch\nonly needs to split evenly over the input batch axes (`context`, `context_usp_ulysses`, and `tensor_sequence` split\npositions inside a row, and `tensor` replicates the row). Examples on 8 devices (`scale = 1`):\n\n- FSDP=4, CP=2, `per_device_batch_size=0.5`, `gradient_accumulation_steps=2`: loads 16 rows/step to train 8 (drops 8).\n- FSDP=2, CP=4, `per_device_batch_size=0.25`, `gradient_accumulation_steps=4`: loads 32 rows/step to train 8 (drops 24).\n\nOn 16-host TPU v7x `4x4x4` (`128` devices, `grain_worker_count=1`) with a 32K multimodal loader repro (`pdbs=0.25/0.5`,\n`GA=2`), reducing loaded rows from 256 to 128 halved slowest-host `next(it)` median time (`1.76-1.77 s -> 0.88-0.89 s`)\nand reduced peak host RSS by ~700 MiB (`8,786-8,817 MiB -> 8,091-8,103 MiB`).\n\n## Changes\n\n- Compute the smallest microbatch size that covers `micro_batch_to_train * scale` while keeping:\n  1. the whole step divisible by `num_devices * scale`;\n  2. each microbatch divisible by `_mesh_axes_size(batch_axes, num_devices) * scale`;\n  3. the trained-row prefix ending on a `data_sharding[0]` row-block boundary of `get_process_loading_real_data` so a\n     host holding trained rows never receives a `PlaceHolderDataIterator`.\n- Deduplicate `_axis_parallelism` / `_resolved_axis_product` into a shared `_mesh_axes_size` helper reused by the\n  `constant_global_batch_active` block right below `calculate_global_batch_sizes`.\n- Keep `_input_batch_axes()` in `types.py` (mirroring `sharding.logical_to_spec` rule resolution): `types.py` cannot\n  import `sharding.logical_to_spec` directly due to a circular dependency (`config_types <- pyconfig <- sharding`), and\n  existing `axes_for_logical` does not track mesh axes already claimed by earlier dimensions.\n- Preserve existing behavior for:\n  - `gradient_accumulation_steps == 1`, no non-batch parallelism, `per_device_batch_size >= 1`, `micro_batch_to_train < 1`,\n    evaluation, unknown/empty input batch axes, or non-integral `expansion_factor_real_data`;\n  - paths that load, split, or shard each microbatch independently or compute ramp-up schedules:\n    `use_tunix_gradient_accumulation`, `enable_diloco`, `te_moe_block`, `enable_rampup_batch_size`, and pipeline\n    parallelism (`ici_pipeline_parallelism > 1` / `dcn_pipeline_parallelism > 1`).\n\n## Real-dataset behavior change & relation to #5158\n\n- **Real datasets (`grain`/`tfds`/`hf`):** On `main`, real-data hosts decode and discard trailing padding rows every\n  step, silently skipping real dataset samples (for example, on 8 devices with FSDP=4, CP=2, `pdbs=0.5`, `GA=2`,\n  unpacked C4, `main` trains samples `0-7`, `16-23`, `32-39` and skips `8-15`, `24-31`, `40-47`). This change stops\n  skipping those samples (`0-7`, `8-15`, `16-23`), which is strictly better data utilization but changes the sample stream\n  after step 0 compared to `main` (and on multi-host setups where real-data host count changes, changes Grain file\n  sharding and iterator checkpoint shard count). Synthetic-data training is bitwise identical.\n- **Difference from AI-Hypercomputer/maxtext#5158:** `#5158` edits `calculate_global_batch_sizes` with the opposite\n  semantics — it keeps loading `num_devices * GA` rows and trains on all of them via implicit GA, inflating trained\n  global batch size by `1 / per_device_batch_size` (which breaks long-context `GBS < num_devices` configs). This change\n  preserves the configured trained global batch size and reduces wasted loaded rows instead.\n- **Design question for reviewers:** Should this stay default-on for standard in-step GA (with the guards above), or\n  would you prefer gating it behind an opt-in config flag / tighter allowlist?\n\n# Tests\n\n- `pytest -q tests/unit/configs_value_test.py -k fractional_batch`: 4 unit tests (`24` subtests covering 21 main-matrix\n  configurations including `micro_batch_to_train == 0` and `enable_rampup_batch_size=True`, 3 DCN multi-slice variants,\n  a 16-device boundary case, and `test_fractional_batch_rampup_keeps_schedule`).\n- `tests/unit/configs_value_test.py` and `tests/unit/elastic_utils_test.py` pass locally.\n- Verified on 8-device CPU end-to-end training (synthetic bitwise parity over 4 steps; unpacked C4 sample accounting),\n  `train_compile` on `tpu7x-128`, and 16-host TPU v7x `4x4x4` multimodal loader repro + 2-layer text 8K flash training.\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [X] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [X] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [X] I have run end-to-end tests and provided workload links above if applicable.\n- [X] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1036048120",
+          "timestamp": "2026-12-04T07:26:02Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/9dd8ead78ab91dc9d7000e28ffae626d1f563cbd"
+        },
+        "date": 1796372764794,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.04299999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.984,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1468.692,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 154.3469999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 308.031,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1837.4099999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 330,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1296.783,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 319.582,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1860.1660000000006,
             "unit": "sec"
           },
           {
