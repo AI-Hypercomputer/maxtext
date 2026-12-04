@@ -90,11 +90,46 @@ class RegisterTest(unittest.TestCase):
         mock.patch.object(maxtext_vllm_adapter, "get_multimodal_handler", return_value=None),
         mock.patch.object(maxtext_vllm_adapter, "register_model"),
         mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "supports_multimodal", False),
+        mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "is_hybrid", False),
         mock.patch.object(adapter, "patch_kv_cache_manager"),
+        mock.patch.object(adapter, "patch_vllm_hybrid_model_config"),
         mock.patch.object(adapter, "patch_pallas_tpu_reciprocal") as mock_patch_reciprocal,
     ):
       maxtext_vllm_adapter.register()
     mock_patch_reciprocal.assert_called_once_with()
+
+  def test_register_sets_is_hybrid_before_register_model(self):
+    seen_is_hybrid: list[bool] = []
+
+    def capture_register_model(_name, model_cls):
+      seen_is_hybrid.append(bool(getattr(model_cls, "is_hybrid", False)))
+
+    with (
+        mock.patch.dict("os.environ", {"MAXTEXT_MODEL_NAME": "qwen3.5-35b-a3b"}),
+        mock.patch.object(maxtext_vllm_adapter, "get_multimodal_handler", return_value=None),
+        mock.patch.object(maxtext_vllm_adapter, "register_model", side_effect=capture_register_model),
+        mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "supports_multimodal", False),
+        mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "is_hybrid", False),
+        mock.patch.object(adapter, "patch_kv_cache_manager"),
+        mock.patch.object(adapter, "patch_vllm_hybrid_model_config"),
+        mock.patch.object(adapter, "patch_pallas_tpu_reciprocal"),
+    ):
+      maxtext_vllm_adapter.register()
+      self.assertEqual(seen_is_hybrid, [True])
+
+    seen_is_hybrid.clear()
+    with (
+        mock.patch.dict("os.environ", {"MAXTEXT_MODEL_NAME": "qwen3-8b"}),
+        mock.patch.object(maxtext_vllm_adapter, "get_multimodal_handler", return_value=None),
+        mock.patch.object(maxtext_vllm_adapter, "register_model", side_effect=capture_register_model),
+        mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "supports_multimodal", False),
+        mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "is_hybrid", False),
+        mock.patch.object(adapter, "patch_kv_cache_manager"),
+        mock.patch.object(adapter, "patch_vllm_hybrid_model_config"),
+        mock.patch.object(adapter, "patch_pallas_tpu_reciprocal"),
+    ):
+      maxtext_vllm_adapter.register()
+      self.assertEqual(seen_is_hybrid, [False])
 
 
 if __name__ == "__main__":
