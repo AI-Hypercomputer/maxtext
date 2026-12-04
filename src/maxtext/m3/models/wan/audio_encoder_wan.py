@@ -109,6 +109,15 @@ class Wav2Vec2FeatureEncoder(nnx.Module):
   ):
     if feat_extract_norm != "layer":
       raise ValueError(f"Only feat_extract_norm='layer' is supported, got {feat_extract_norm!r}.")
+    if not conv_dim or not (len(conv_dim) == len(conv_kernel) == len(conv_stride)):
+      raise ValueError(
+          f"conv_dim ({len(conv_dim)}), conv_kernel ({len(conv_kernel)}), and conv_stride ({len(conv_stride)}) "
+          "must be non-empty and have equal length."
+      )
+    if feat_extract_activation not in _ACTIVATIONS:
+      raise ValueError(
+          f"Unsupported feat_extract_activation {feat_extract_activation!r}; supported: {sorted(_ACTIVATIONS)}"
+      )
     layers = []
     in_dim = 1
     for out_dim, k, s in zip(conv_dim, conv_kernel, conv_stride):
@@ -187,6 +196,11 @@ class Wav2Vec2PositionalConvEmbedding(nnx.Module):
       precision: Optional[jax.lax.Precision],
       rngs: nnx.Rngs,
   ):
+    if hidden_size % num_conv_pos_embedding_groups != 0:
+      raise ValueError(
+          f"hidden_size ({hidden_size}) must be divisible by "
+          f"num_conv_pos_embedding_groups ({num_conv_pos_embedding_groups})."
+      )
     pad = num_conv_pos_embeddings // 2
     self.remove_last = num_conv_pos_embeddings % 2 == 0
     self.conv = nnx.Conv(

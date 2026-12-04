@@ -28,7 +28,6 @@ from maxtext.m3.configs.diffusers_config import DiffusionConfig
 from maxtext.m3.diffuser_pipelines.pipeline_utils import (
     _restored_component,
     load_conditioning_audio,
-    load_conditioning_image,
 )
 from maxtext.m3.diffuser_pipelines.wan_pipeline import (
     WanPipeline,
@@ -89,6 +88,9 @@ _DEFAULT_S2V_SCHEDULER_CONFIG = {
 
 # FramePackMotioner's 4x conv has spatial stride 8 on VAE latents (stride 8 on pixels) -> pixel multiple of 64.
 _S2V_SPATIAL_DIVISOR = 64
+
+# S2V-specific transformer params kept in float32 (mirrors WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS).
+_S2V_CAST_EXCLUSION_KEYWORDS = ("causal_audio_encoder", "adain", "time_embedder", "time_proj")
 
 
 @jax.jit
@@ -216,13 +218,10 @@ def _create_sharded_s2v_transformer(
   logical_sharding = dict(nnx.to_flat_state(state_shardings(state, mesh)))
   state = dict(nnx.to_flat_state(state))
 
-  # Keep norm / time / scale_shift / causal_audio_encoder / adain params in float32.
-  s2v_fp32_keywords = ("causal_audio_encoder", "adain", "time_embedder", "time_proj")
-
   def _cast_s2v(path, x):
     x = np.asarray(x)
     path_str = ".".join(str(k.key) if isinstance(k, jax.tree_util.DictKey) else str(k) for k in path).lower()
-    if _is_cast_excluded(path_str) or any(kw in path_str for kw in s2v_fp32_keywords):
+    if _is_cast_excluded(path_str) or any(kw in path_str for kw in _S2V_CAST_EXCLUSION_KEYWORDS):
       return x if x.dtype == np.dtype(jnp.float32) else x.astype(jnp.float32)
     return cast_with_exclusion(path, x, config.weights_dtype)
 
@@ -272,7 +271,15 @@ class WanS2VPipeline(WanPipeline):
     self.transformer = transformer
     self.audio_processor = audio_processor
     self.audio_encoder = audio_encoder
-    self._conditioning_audio_cache = None
+    # `config.audio_path` -> loaded 16 kHz mono waveform, mirroring `_conditioning_image_cache`.
+    self._conditioning_audio_cache = {}
+
+  def _conditioning_audio(self) -> Optional[np.ndarray]:
+    """The S2V conditioning audio from `config.audio_path` (None when empty), loaded once per pipeline."""
+    audio_path = self.config.audio_path
+    if audio_path and audio_path not in self._conditioning_audio_cache:
+      self._conditioning_audio_cache[audio_path] = load_conditioning_audio(self.config)
+    return self._conditioning_audio_cache.get(audio_path)
 
   @classmethod
   def load_tokenizer(cls, config: DiffusionConfig):
@@ -377,8 +384,8 @@ class WanS2VPipeline(WanPipeline):
     aligned_w = max(_S2V_SPATIAL_DIVISOR, (int(width) // _S2V_SPATIAL_DIVISOR) * _S2V_SPATIAL_DIVISOR)
     if (aligned_h, aligned_w) != (height, width):
       max_logging.log(
-          f"Aligning S2V video size from {height}x{width} to {aligned_h}x{aligned_w} "
-          f"(multiples of {_S2V_SPATIAL_DIVISOR} for FramePackMotioner)."
+          f"Requested {height}x{width} (HxW) is not divisible by {_S2V_SPATIAL_DIVISOR} (FramePackMotioner); "
+          f"generating {aligned_h}x{aligned_w} instead, so the output video size differs from the request."
       )
     return aligned_h, aligned_w
 
@@ -448,10 +455,8 @@ class WanS2VPipeline(WanPipeline):
 
     if image is None:
       image = self._conditioning_image()
-    if audio is None and self.config.audio_path:
-      if self._conditioning_audio_cache is None:
-        self._conditioning_audio_cache = load_conditioning_audio(self.config)
-      audio = self._conditioning_audio_cache
+    if audio is None:
+      audio = self._conditioning_audio()
 
     height, width = self._align_video_size(height, width)
     self.check_inputs(prompt=prompt, height=height, width=width, image=image, audio=audio)
@@ -466,7 +471,9 @@ class WanS2VPipeline(WanPipeline):
 
     infer_frames = infer_frames or self.config.infer_frames or num_frames
     if infer_frames % 4 != 0:
-      infer_frames = max(4, (infer_frames // 4) * 4)
+      rounded = max(4, (infer_frames // 4) * 4)
+      max_logging.log(f"`infer_frames` ({infer_frames}) must be divisible by 4; rounding to {rounded}.")
+      infer_frames = rounded
     motion_frames = int(self.config.motion_frames)
     lat_motion_frames = (motion_frames + 3) // 4
     lat_target_frames = (infer_frames + 3 + motion_frames) // 4 - lat_motion_frames

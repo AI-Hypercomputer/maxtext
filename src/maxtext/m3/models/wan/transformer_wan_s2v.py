@@ -24,7 +24,9 @@ from typing import Optional, Sequence, Tuple
 
 from flax import nnx
 import jax
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
+from maxtext.common import common_types
 from maxtext.m3.core.sharding import Sharding
 import numpy as np
 
@@ -39,7 +41,12 @@ from .transformer_wan import (
     WanFeedForward,
     get_sinusoidal_embeddings,
 )
-from .utils_wan import BlockSizes, param_metadata
+from .utils_wan import BlockSizes, constrain, param_metadata
+
+BATCH = common_types.BATCH
+LENGTH = common_types.LENGTH
+HEAD = common_types.HEAD
+D_KV = common_types.D_KV
 
 
 def _rope_params_np(max_seq_len: int, dim: int, theta: float = 10000.0) -> np.ndarray:
@@ -517,6 +524,7 @@ class WanS2VTransformerBlock(nnx.Module):
         precision=precision,
         sharding=sharding,
     )
+    self.sharding = sharding
     self.adaln_scale_shift_table = nnx.Param(
         jax.random.normal(rngs.params(), (1, 6, dim), dtype=jnp.float32) / dim**0.5,
     )
@@ -559,6 +567,9 @@ class WanS2VTransformerBlock(nnx.Module):
     table = self.adaln_scale_shift_table[...].astype(jnp.float32)
     s0_a, sc0_a, g0_a, s1_a, sc1_a, g1_a = jnp.split(table + e_noisy.astype(jnp.float32), 6, axis=1)
     s0_b, sc0_b, g0_b, s1_b, sc1_b, g1_b = jnp.split(table + e_zero.astype(jnp.float32), 6, axis=1)
+    hidden_states = constrain(self.sharding, hidden_states, "block_hidden", (BATCH, LENGTH, HEAD))
+    hidden_states = checkpoint_name(hidden_states, "hidden_states")
+    encoder_hidden_states = constrain(self.sharding, encoder_hidden_states, "block_encoder_hidden", (BATCH, LENGTH, D_KV))
 
     # 1. Self-attention
     norm_x = self.norm1(hidden_states.astype(jnp.float32))
@@ -624,6 +635,11 @@ class WanS2VModel(nnx.Module):
       raise ValueError(f"Only adain_mode='attn_norm' is supported, got {adain_mode!r}.")
     if not enable_framepack:
       raise ValueError("Only enable_framepack=True is supported for WanS2VModel.")
+    if dim % num_heads != 0 or (dim // num_heads) % 2 != 0:
+      raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads}) with even head_dim.")
+    bad_layers = [idx for idx in audio_inject_layers if idx < 0 or idx >= num_layers]
+    if bad_layers:
+      raise ValueError(f"audio_inject_layers {bad_layers} out of range for num_layers={num_layers}.")
     self.dim = dim
     self.num_heads = num_heads
     self.head_dim = dim // num_heads
@@ -861,6 +877,11 @@ class WanS2VModel(nnx.Module):
 
     # 4. Motion tokens via FramePackMotioner (negative temporal RoPE indices)
     if not drop_motion_frames:
+      if lat_h % 8 != 0 or lat_w % 8 != 0:
+        raise ValueError(
+            f"FramePackMotioner requires latent height/width divisible by 8 (pixel size divisible by 64); "
+            f"got latent {lat_h}x{lat_w}."
+        )
       mot_tok = self.frame_packer(motion_latents, add_last_motion=effective_add_last)
       seq_parts.append(mot_tok)
       mask_parts.append(jnp.full((b, mot_tok.shape[1]), 2, dtype=jnp.int32))

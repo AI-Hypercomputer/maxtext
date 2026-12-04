@@ -101,16 +101,57 @@ def test_wav2vec2_torch_parity(tmp_path):
     pt_last = pt_model.wav2vec2(torch.from_numpy(audio_np), output_hidden_states=False).last_hidden_state.numpy()
     pt_hs = [h.numpy() for h in pt_out.hidden_states]
 
+  @nnx.jit
+  def _forward(m, x):
+    out = m(x, output_hidden_states=True)
+    return out.last_hidden_state, out.hidden_states
+
   with jax.default_matmul_precision("float32"):
-    jax_out = nnx_model(jnp.asarray(audio_np), output_hidden_states=True)
+    jax_last, jax_hs = _forward(nnx_model, jnp.asarray(audio_np))
 
-  assert len(jax_out.hidden_states) == len(pt_hs)
-  for idx, (jh, ph) in enumerate(zip(jax_out.hidden_states, pt_hs)):
+  assert len(jax_hs) == len(pt_hs)
+  for idx, (jh, ph) in enumerate(zip(jax_hs, pt_hs)):
     np.testing.assert_allclose(np.asarray(jh), ph, atol=1e-4, rtol=1e-4, err_msg=f"hidden_states[{idx}] mismatch")
-  np.testing.assert_allclose(np.asarray(jax_out.last_hidden_state), pt_last, atol=1e-4, rtol=1e-4)
+  np.testing.assert_allclose(np.asarray(jax_last), pt_last, atol=1e-4, rtol=1e-4)
 
 
-def test_linear_interpolation_and_bucketing():
+def test_wav2vec2_forward_shapes_no_torch():
+  """Torch-free CI test covering Wav2Vec2Model forward pass under @nnx.jit and config validation."""
+  cfg = {k: v for k, v in _TINY_WAV2VEC2_CONFIG.items() if k != "vocab_size"}
+  model = Wav2Vec2Model(**cfg, dtype=jnp.float32, weights_dtype=jnp.float32, rngs=nnx.Rngs(0))
+
+  @nnx.jit
+  def _forward(m, x):
+    out = m(x, output_hidden_states=True)
+    return out.last_hidden_state, out.hidden_states
+
+  x = jnp.ones((1, 3200), dtype=jnp.float32)
+  last_h, all_h = _forward(model, x)
+  assert len(all_h) == cfg["num_hidden_layers"] + 1
+  assert last_h.shape == (1, 9, cfg["hidden_size"])
+  assert all(h.shape == (1, 9, cfg["hidden_size"]) for h in all_h)
+  assert np.all(np.isfinite(np.asarray(last_h)))
+
+  with pytest.raises(ValueError, match="equal length"):
+    Wav2Vec2Model(**{**cfg, "conv_dim": [16, 16]}, rngs=nnx.Rngs(0))
+  with pytest.raises(ValueError, match="divisible"):
+    Wav2Vec2Model(**{**cfg, "num_conv_pos_embedding_groups": 3}, rngs=nnx.Rngs(0))
+
+
+def test_linear_interpolation_and_bucketing_no_torch():
+  """Torch-free CI test checking exact linear interpolation values and audio frame bucketing."""
+  feat = np.array([[[0.0, 2.0], [10.0, 6.0]]], dtype=np.float32)
+  interp = linear_interpolation(feat, output_len=3)
+  np.testing.assert_allclose(interp, [[[0.0, 2.0], [5.0, 4.0], [10.0, 6.0]]], atol=1e-6)
+
+  audio_30fps = np.ones((5, 150, 16), dtype=np.float32)
+  bucket, num_repeat = get_audio_embed_bucket_fps(audio_30fps, fps=16.0, batch_frames=80, m=0)
+  assert num_repeat == 2
+  assert bucket.shape == (160, 5, 16)
+  assert np.all(bucket[-1] == 0.0)
+
+
+def test_linear_interpolation_matches_torch():
   torch = pytest.importorskip("torch")
   feat = np.random.default_rng(0).standard_normal((5, 50, 16)).astype(np.float32)
   jax_interp = linear_interpolation(feat, input_fps=50.0, output_fps=30.0)
@@ -120,7 +161,3 @@ def test_linear_interpolation_and_bucketing():
       .numpy()
   )
   np.testing.assert_allclose(jax_interp, pt_interp, atol=1e-5, rtol=1e-5)
-
-  bucket, num_repeat = get_audio_embed_bucket_fps(jax_interp, fps=16.0, batch_frames=80, m=0)
-  assert num_repeat == 1
-  assert bucket.shape == (80, 5, 16)

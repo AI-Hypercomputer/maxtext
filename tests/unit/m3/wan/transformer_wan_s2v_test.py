@@ -16,6 +16,9 @@
 
 import os
 
+from types import SimpleNamespace
+from unittest import mock
+
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -24,8 +27,10 @@ from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MA
 from maxtext.checkpoint_conversion.utils.utils import validate_and_filter_param_map_keys
 from maxtext.inference import sample
 from maxtext.m3.configs import config as config_lib
+from maxtext.m3.diffuser_pipelines import wan_s2v_pipeline
 from maxtext.m3.diffuser_pipelines.wan_s2v_pipeline import WanS2VPipeline
 from maxtext.m3.models.wan import AutoencoderKLWan, UMT5EncoderModel, WanS2VModel, Wav2Vec2Model
+from maxtext.m3.models.wan.transformer_wan_s2v import _rope_precompute_np
 import numpy as np
 import pytest
 
@@ -68,17 +73,21 @@ def test_wan_s2v_forward_shapes(drop_motion_frames):
   cond = jnp.zeros((b, 16, f, h, w), dtype=jnp.float32)
   audio = jnp.ones((b, 5, 16, 8), dtype=jnp.float32)
 
-  out = model(
-      hidden_states=hidden,
-      timestep=timestep,
-      encoder_hidden_states=text,
-      ref_latents=ref,
-      motion_latents=motion,
-      cond_states=cond,
-      audio_input=audio,
-      motion_frames=(5, 2),
-      drop_motion_frames=drop_motion_frames,
-  )
+  @nnx.jit
+  def _forward(m):
+    return m(
+        hidden_states=hidden,
+        timestep=timestep,
+        encoder_hidden_states=text,
+        ref_latents=ref,
+        motion_latents=motion,
+        cond_states=cond,
+        audio_input=audio,
+        motion_frames=(5, 2),
+        drop_motion_frames=drop_motion_frames,
+    )
+
+  out = _forward(model)
   assert out.shape == (b, 16, f, h, w)
   assert np.all(np.isfinite(np.asarray(out)))
 
@@ -166,3 +175,29 @@ def test_wan_s2v_config_and_pipeline_registration():
     pipe.check_inputs(prompt="hi", height=512, width=832, image="img", audio=None)
   with pytest.raises(ValueError, match="image"):
     pipe.check_inputs(prompt="hi", height=512, width=832, image=None, audio=np.zeros(1600))
+
+
+def test_rope_precompute_negative_time_and_ref_grid():
+  """Torch-free CI test: negative temporal RoPE uses complex conjugate of positive frequencies."""
+  pos = _rope_precompute_np([((1, 0, 0), (2, 2, 2), (1, 2, 2))], head_dim=24, max_seq_len=64)
+  neg = _rope_precompute_np([((-1, 0, 0), (0, 2, 2), (1, 2, 2))], head_dim=24, max_seq_len=64)
+  # Temporal RoPE occupies the first `d//2 - 2*(d//6) = 12 - 8 = 4` complex dims; spatial dims stay identical.
+  np.testing.assert_allclose(neg[:, :4], np.conj(pos[:, :4]), atol=1e-6)
+  np.testing.assert_allclose(neg[:, 4:], pos[:, 4:], atol=1e-6)
+
+
+def test_wan_s2v_validation_and_audio_cache():
+  with pytest.raises(ValueError, match="out of range"):
+    WanS2VModel(rngs=nnx.Rngs(0), **{**_TINY_S2V_CONFIG, "audio_inject_layers": [0, 5]})
+
+  pipe = object.__new__(WanS2VPipeline)
+  pipe.config = SimpleNamespace(audio_path="tests/assets/test_audio.wav")
+  pipe._conditioning_audio_cache = {}
+  with mock.patch.object(
+      wan_s2v_pipeline, "load_conditioning_audio", wraps=wan_s2v_pipeline.load_conditioning_audio
+  ) as spy:
+    a1 = pipe._conditioning_audio()
+    a2 = pipe._conditioning_audio()
+    assert spy.call_count == 1
+    assert a1 is a2
+    assert a1.dtype == np.float32 and a1.ndim == 1 and len(a1) > 0
