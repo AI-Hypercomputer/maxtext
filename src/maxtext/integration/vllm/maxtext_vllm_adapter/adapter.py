@@ -33,10 +33,12 @@ from maxtext.integration.vllm.convert_utils import (
     get_moe_intermediate_size,
 )
 from maxtext.integration.vllm.hybrid_cache_utils import (
+    HYBRID_DECODER_BLOCKS,
     build_qwen_gdn_cache_layout,
     call_with_supported_kwargs,
     gather_layer_kv_caches,
     get_hf_text_config,
+    is_mamba_prefix_caching_enabled,
     maybe_install_tpu_hybrid_coordinator,
     normalize_vllm_input_positions,
     register_maxtext_hybrid_model_config,
@@ -102,7 +104,7 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
     ValueError: If `hf_config_path` is not provided in the vLLM model config.
   """
   if "maxtext_config" in vllm_config.additional_config:
-    overrides = vllm_config.additional_config["maxtext_config"]
+    overrides = dict(vllm_config.additional_config["maxtext_config"])
   else:
     overrides = {}
 
@@ -206,7 +208,7 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
 
   # Align mode pins the mamba block size to the attention one.
   cache_config = vllm_config.cache_config
-  if getattr(cache_config, "mamba_cache_mode", "none") == "align":
+  if is_mamba_prefix_caching_enabled(cache_config, getattr(vllm_config, "model_config", None)):
     overrides["gdn_mamba_block_size"] = cache_config.block_size
 
   maxtext_config = pyconfig.initialize(argv_list, **overrides)
@@ -227,6 +229,11 @@ class MaxTextForCausalLM(nnx.Module):
   # When True, model_loader skips wrapping __init__ in an outer bare @jax.jit,
   _self_manages_sharding: bool = True
   supports_multimodal: bool = False
+  # vLLM's `IsHybrid` flag (attention + mamba-style recurrent state). vLLM
+  # reads it from the registered class to enable mamba prefix caching
+  # ("align" cache mode) and the dual-pool hybrid KV cache coordinator. Set per
+  # model by `register()`, since one class serves every MaxText model.
+  is_hybrid: bool = False
 
   def __init__(self, vllm_config: VllmConfig, rng_key: jax.Array, mesh: Mesh):
     """Initializes the MaxTextForCausalLM model.
@@ -520,7 +527,7 @@ class MaxTextForCausalLM(nnx.Module):
     return positions, 0
 
 
-# Monkey-patch KVCacheManager.get_kv_cache_spec to support GDN/Mamba layers in Pure JAX path.
+# Monkey-patch KVCacheManager to support GDN/Mamba layers in Pure JAX path.
 def patch_kv_cache_manager():
   """Monkey-patches KVCacheManager to support hybrid Attention + GDN/Mamba models."""
   # pylint: disable=import-outside-toplevel,protected-access
@@ -533,118 +540,162 @@ def patch_kv_cache_manager():
     max_logging.log(f"Skipping KVCacheManager patch (tpu_inference or dependencies not installed): {e}")
     return
 
-  try:
-    original_get_kv_cache_spec = KVCacheManager.get_kv_cache_spec
-  except AttributeError as e:
-    # Raise a clear error if packages exist but patch target is missing (indicating API change or mismatch)
+  use_layer_configs = hasattr(KVCacheManager, "get_kv_cache_layer_configs")
+  if use_layer_configs:
+    original_fn = KVCacheManager.get_kv_cache_layer_configs
+  elif hasattr(KVCacheManager, "get_kv_cache_spec"):
+    original_fn = KVCacheManager.get_kv_cache_spec
+  else:
     raise RuntimeError(
-        "Failed to apply KVCacheManager patch: KVCacheManager.get_kv_cache_spec not found. "
-        "This usually indicates a vLLM / tpu-inference API change or version mismatch."
-    ) from e
+        "Failed to apply KVCacheManager patch: neither KVCacheManager.get_kv_cache_layer_configs "
+        "nor KVCacheManager.get_kv_cache_spec was found."
+    )
 
-  def patched_get_kv_cache_spec(self):
+  def _prepare_hybrid_kv_metadata(self):
     runner = self.runner
-    if not hasattr(runner, "model"):
-      return original_get_kv_cache_spec(self)
+    if not hasattr(runner, "model") or not hasattr(runner.model, "maxtext_config"):
+      return None
 
-    model = runner.model
-    if not hasattr(model, "maxtext_config"):
-      return original_get_kv_cache_spec(self)
-
-    cfg = model.maxtext_config
+    cfg = runner.model.maxtext_config
     decoder_block = getattr(cfg, "decoder_block", "")
+    decoder_block_str = decoder_block if isinstance(decoder_block, str) else getattr(decoder_block, "value", "")
+    if decoder_block_str not in HYBRID_DECODER_BLOCKS:
+      return None
 
-    decoder_block_str = ""
-    if isinstance(decoder_block, str):
-      decoder_block_str = decoder_block
-    elif hasattr(decoder_block, "value"):
-      decoder_block_str = decoder_block.value
+    is_align = is_mamba_prefix_caching_enabled(runner.cache_config, runner.model_config)
+    mamba_cache_mode = "align" if is_align else getattr(runner.cache_config, "mamba_cache_mode", "none")
+    interval = cfg.inhomogeneous_layer_cycle_interval
 
-    if decoder_block_str in ("qwen3_next", "qwen3_5"):
-      mamba_cache_mode = getattr(self.runner.cache_config, "mamba_cache_mode", "none")
-      interval = cfg.inhomogeneous_layer_cycle_interval
+    # Qwen GDN keeps its short convolution history in BF16, but recurrence is
+    # accumulated and persisted in FP32. Declaring both caches as the model
+    # dtype silently quantizes the recurrent state after every generated token.
+    mamba_shapes, mamba_dtypes, unpadded_mamba_page_size = build_qwen_gdn_cache_layout(cfg, torch)
 
-      # Qwen GDN keeps its short convolution history in BF16, but recurrence is
-      # accumulated and persisted in FP32. Declaring both caches as the model
-      # dtype silently quantizes the recurrent state after every generated token.
-      mamba_shapes, mamba_dtypes, unpadded_mamba_page_size = build_qwen_gdn_cache_layout(cfg, torch)
+    from tpu_inference.layers.common.sharding import ShardingAxisName
+    from tpu_inference import utils as common_utils
+    from tpu_inference.runner.kv_cache import get_attention_page_size_bytes
 
-      # Calculate attn_page_size_bytes
-      from tpu_inference.layers.common.sharding import ShardingAxisName
-      from tpu_inference import utils as common_utils
+    tp_axis_name = getattr(ShardingAxisName, "KV_HEAD", ShardingAxisName.ATTN_HEAD)
+    model_cnt = common_utils.get_mesh_shape_product(runner.mesh, tp_axis_name)
 
-      tp_axis_name = getattr(ShardingAxisName, "KV_HEAD", ShardingAxisName.ATTN_HEAD)
-      model_cnt = common_utils.get_mesh_shape_product(self.runner.mesh, tp_axis_name)
+    model_config = runner.model_config
+    text_config = getattr(model_config, "hf_text_config", getattr(model_config, "hf_config", None))
+    base_num_kv_heads = model_config.get_total_num_kv_heads()
+    base_head_size = model_config.get_head_size()
 
-      model_config = self.runner.model_config
-      text_config = getattr(model_config, "hf_text_config", getattr(model_config, "hf_config", None))
-      base_num_kv_heads = model_config.get_total_num_kv_heads()
-      base_head_size = model_config.get_head_size()
+    num_kv_heads = getattr(text_config, "num_global_key_value_heads", None) or base_num_kv_heads
+    head_size = getattr(text_config, "global_head_dim", None) or base_head_size
 
-      num_kv_heads = getattr(text_config, "num_global_key_value_heads", None) or base_num_kv_heads
-      head_size = getattr(text_config, "global_head_dim", None) or base_head_size
+    num_kv_heads = common_utils.get_padded_num_heads(num_kv_heads, model_cnt)
+    head_size = common_utils.get_padded_head_dim(head_size)
 
-      num_kv_heads = common_utils.get_padded_num_heads(num_kv_heads, model_cnt)
-      head_size = common_utils.get_padded_head_dim(head_size)
+    block_size = runner.cache_config.block_size
+    attn_page_size_bytes = call_with_supported_kwargs(
+        get_attention_page_size_bytes,
+        mesh=runner.mesh,
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=runner.kv_cache_dtype,
+        use_mla=False,
+        attention_backend=getattr(runner, "attention_backend", None),
+    )
 
-      from tpu_inference.runner.kv_cache import get_attention_page_size_bytes
+    num_layers = cfg.base_num_decoder_layers
+    num_attn = num_layers // interval
+    num_mamba = num_layers - num_attn
 
-      block_size = self.runner.cache_config.block_size
+    min_count = min(num_attn, num_mamba)
+    max_count = max(num_attn, num_mamba)
+    if max_count < min_count * _HYBRID_LAYER_IMBALANCE_THRESHOLD:
+      group_size = max_count
+    else:
+      group_size = min_count
+    num_attn_groups = (num_attn + group_size - 1) // group_size
+    num_mamba_groups = (num_mamba + group_size - 1) // group_size
 
-      attn_page_size_bytes = get_attention_page_size_bytes(
-          self.runner.mesh, block_size, num_kv_heads, head_size, self.runner.kv_cache_dtype, False
-      )
+    uniform_page_size_bytes = num_attn_groups * attn_page_size_bytes + num_mamba_groups * unpadded_mamba_page_size
+    self._hybrid_uniform_page_size_bytes = int(uniform_page_size_bytes)
+    runner.cache_config.mamba_page_size_padded = int(uniform_page_size_bytes)
 
-      # Calculate groups
-      num_layers = cfg.base_num_decoder_layers
-      num_attn = num_layers // interval
-      num_mamba = num_layers - num_attn
+    call_with_supported_kwargs(
+        self._maybe_set_compact_mamba_num_blocks_override,
+        attn_page_size_bytes=attn_page_size_bytes,
+        unpadded_mamba_page_size_bytes=int(unpadded_mamba_page_size),
+        num_attn_groups=num_attn_groups,
+        num_mamba_groups=num_mamba_groups,
+        num_attn_layers=num_attn,
+        num_mamba_layers=num_mamba,
+        group_size=group_size,
+    )
+    maybe_install_tpu_hybrid_coordinator(getattr(runner, "vllm_config", None))
+    return (cfg, interval, is_align, mamba_cache_mode, mamba_shapes, mamba_dtypes, num_kv_heads, head_size)
 
-      # To allocate memory uniformly for a hybrid model's KV/recurrent cache page table,
-      # we group layers together. The uniform page size must support both attention and
-      # mamba layers.
-      # If the ratio of attention to mamba layers is relatively balanced (less than _HYBRID_LAYER_IMBALANCE_THRESHOLD),
-      # we use the larger count as the group size to minimize the total number of groups.
-      # If they are highly imbalanced (>= _HYBRID_LAYER_IMBALANCE_THRESHOLD), we group by the smaller count to prevent
-      # the page size from being inflated by excessive padding for the minority layer type.
-      min_count = min(num_attn, num_mamba)
-      max_count = max(num_attn, num_mamba)
-      if max_count < min_count * _HYBRID_LAYER_IMBALANCE_THRESHOLD:
-        group_size = max_count
-      else:
-        group_size = min_count
-      num_attn_groups = (num_attn + group_size - 1) // group_size
-      num_mamba_groups = (num_mamba + group_size - 1) // group_size
+  if use_layer_configs:
 
-      uniform_page_size_bytes = num_attn_groups * attn_page_size_bytes + num_mamba_groups * unpadded_mamba_page_size
+    def patched_get_kv_cache_layer_configs(self):
+      meta = _prepare_hybrid_kv_metadata(self)
+      layer_configs = original_fn(self)
+      if meta is None:
+        return layer_configs
 
-      # Set the padded page size on manager and config
-      self._hybrid_uniform_page_size_bytes = int(uniform_page_size_bytes)
-      self.runner.cache_config.mamba_page_size_padded = int(uniform_page_size_bytes)
+      try:
+        from tpu_inference.core.hybrid_coordinator import uses_gdn_spec_scratch
+      except ImportError:
 
-      # Size the mamba/attention block pools. The signature of this
-      # tpu-inference private helper has changed across versions: older
-      # revisions also take the vLLM kv-cache group layout
-      # (`num_attn_groups`, `num_mamba_groups`, `group_size`), newer ones
-      # re-derive it internally and only take the page sizes and layer
-      # counts. Pass by keyword and keep only the parameters the installed
-      # version declares, so the adapter works with either revision instead
-      # of dying with a TypeError before the KV cache spec is built.
-      call_with_supported_kwargs(
-          self._maybe_set_compact_mamba_num_blocks_override,
-          attn_page_size_bytes=attn_page_size_bytes,
-          unpadded_mamba_page_size_bytes=int(unpadded_mamba_page_size),
-          num_attn_groups=num_attn_groups,
-          num_mamba_groups=num_mamba_groups,
-          num_attn_layers=num_attn,
-          num_mamba_layers=num_mamba,
-          group_size=group_size,
-      )
-      maybe_install_tpu_hybrid_coordinator(getattr(self.runner, "vllm_config", None))
+        def uses_gdn_spec_scratch(_vllm_cfg):
+          return False
 
-    kv_cache_spec = original_get_kv_cache_spec(self)
+      try:
+        from tpu_inference.core.runner_slot_mamba import maybe_runner_slot_mamba_layer_config
+      except ImportError:
 
-    if decoder_block_str in ("qwen3_next", "qwen3_5"):
+        def maybe_runner_slot_mamba_layer_config(layer_cfg, _vllm_cfg):
+          return layer_cfg
+
+      from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
+      from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+      cfg, interval, is_align, _, mamba_shapes, mamba_dtypes, num_kv_heads, head_size = meta
+      vllm_cfg = self.runner.vllm_config
+      for i in range(cfg.base_num_decoder_layers):
+        layer_name = f"layer.{i}"
+        if (i + 1) % interval != 0:
+          if layer_name in layer_configs:
+            mamba_block_size = vllm_cfg.cache_config.mamba_block_size or layer_configs[layer_name].spec.block_size
+            mamba_spec = MambaSpec(
+                block_size=mamba_block_size,
+                shapes=tuple(mamba_shapes),
+                dtypes=tuple(mamba_dtypes),
+                page_size_padded=self._hybrid_uniform_page_size_bytes,
+            )
+            num_spec_blocks = 0 if uses_gdn_spec_scratch(vllm_cfg) else get_mamba_num_speculative_blocks(vllm_cfg)
+            mamba_layer_cfg = MambaManager.layer_config(
+                mamba_spec,
+                enable_prefix_caching=is_align,
+                num_speculative_blocks=num_spec_blocks,
+            )
+            layer_configs[layer_name] = maybe_runner_slot_mamba_layer_config(mamba_layer_cfg, vllm_cfg)
+        elif layer_name in layer_configs:
+          layer_configs[layer_name] = self._create_attention_layer_config(
+              layer_configs[layer_name].spec.block_size,
+              num_kv_heads,
+              head_size,
+              sliding_window=getattr(layer_configs[layer_name].spec, "sliding_window", None),
+          )
+      return layer_configs
+
+    KVCacheManager.get_kv_cache_layer_configs = patched_get_kv_cache_layer_configs
+    max_logging.log("Successfully applied KVCacheManager.get_kv_cache_layer_configs patch for hybrid GDN models.")
+  else:
+
+    def patched_get_kv_cache_spec(self):
+      meta = _prepare_hybrid_kv_metadata(self)
+      kv_cache_spec = original_fn(self)
+      if meta is None:
+        return kv_cache_spec
+
+      cfg, interval, _, mamba_cache_mode, mamba_shapes, mamba_dtypes, num_kv_heads, head_size = meta
       for i in range(cfg.base_num_decoder_layers):
         layer_name = f"layer.{i}"
         if (i + 1) % interval != 0:
@@ -663,11 +714,10 @@ def patch_kv_cache_manager():
               head_size,
               sliding_window=getattr(kv_cache_spec[layer_name], "sliding_window", None),
           )
+      return kv_cache_spec
 
-    return kv_cache_spec
-
-  KVCacheManager.get_kv_cache_spec = patched_get_kv_cache_spec
-  max_logging.log("Successfully applied KVCacheManager patch for hybrid GDN models.")
+    KVCacheManager.get_kv_cache_spec = patched_get_kv_cache_spec
+    max_logging.log("Successfully applied KVCacheManager patch for hybrid GDN models.")
 
 
 def patch_vllm_hybrid_model_config():

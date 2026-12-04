@@ -17,11 +17,14 @@
 import importlib
 import inspect
 import math
+import os
 from typing import Any
 
 import jax.numpy as jnp
+import yaml
 
 from maxtext.utils import max_logging
+from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 
 def call_with_supported_kwargs(func: Any, **kwargs) -> Any:
@@ -290,6 +293,54 @@ def is_hybrid_hf_config(hf_text_config: Any) -> bool:
 # MaxText decoder blocks whose recurrent layers the vLLM adapter gives Mamba
 # KV cache specs.
 HYBRID_DECODER_BLOCKS = frozenset({"qwen3_next", "qwen3_5"})
+
+
+def is_hybrid_maxtext_model(model_name: str | None) -> bool:
+  """Whether the MaxText model ``model_name`` is a hybrid attention + GDN model.
+
+  Reads ``decoder_block`` from the model's config (``configs/models/<name>.yml``)
+  without building the full MaxText config, since vLLM needs the answer when
+  the model class is registered, before any ``VllmConfig`` exists.
+  """
+  if not model_name:
+    return False
+  # -Instruct variants share the base model's architecture (as in pyconfig).
+  model_name = model_name.replace("-Instruct", "")
+  model_config_path = os.path.join(MAXTEXT_CONFIGS_DIR, "models", f"{model_name}.yml")
+  if not os.path.isfile(model_config_path):
+    return False
+  with open(model_config_path, "r", encoding="utf-8") as f:
+    decoder_block = (yaml.safe_load(f) or {}).get("decoder_block", "")
+  return str(decoder_block) in HYBRID_DECODER_BLOCKS
+
+
+def is_mamba_prefix_caching_enabled(
+    cache_config: Any,
+    model_config: Any = None,
+    import_module_fn: Any = importlib.import_module,
+) -> bool:
+  """Whether vLLM Mamba prefix caching (former ``align`` mode) is enabled.
+
+  vLLM #63830 removed ``CacheConfig.mamba_cache_mode``; Mamba prefix caching is
+  now indicated by ``cache_config.enable_prefix_caching`` on a hybrid model
+  (``model_config.is_hybrid``). Delegates to ``tpu_inference`` when available
+  and mirrors the same logic otherwise so the adapter works across vLLM and
+  tpu-inference versions.
+  """
+  if cache_config is None:
+    return False
+  try:
+    mod = import_module_fn("tpu_inference.core.mamba_prefix_caching")
+    fn = getattr(mod, "mamba_prefix_caching_enabled", None)
+    if callable(fn):
+      return bool(fn(cache_config, model_config))
+  except ImportError:
+    pass
+  if hasattr(cache_config, "mamba_cache_mode"):
+    return getattr(cache_config, "mamba_cache_mode", "none") == "align"
+  if getattr(cache_config, "enable_prefix_caching", False) is not True:
+    return False
+  return model_config is None or getattr(model_config, "is_hybrid", False) is True
 
 
 def validate_hybrid_detection(decoder_block: Any, hf_text_config: Any) -> None:
