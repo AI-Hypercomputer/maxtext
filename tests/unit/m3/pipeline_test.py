@@ -129,21 +129,29 @@ class WanPipelineHelpersTest(unittest.TestCase):
   def test_wan_yml_supported_types(self):
     """Each Wan model YAML declares the `model_type`s its checkpoint can run; others fail in `get_pipeline_class`.
 
-    Only the I2V YAML declares an `image_encoder_class`, which makes the pipeline load the CLIP image encoder.
+    Only the I2V YAMLs declare an `image_encoder_class`, which makes the pipeline load the CLIP image encoder. Every
+    YAML in the directory must be listed here, with the checkpoint's resolution and scheduler `flow_shift`.
     """
     clip = "maxtext.m3.models.wan.image_encoder_wan.CLIPVisionModel"
+    # name: (model_type, supported_types, image_encoder_class, (height, width), flow_shift, HF repo)
     expected = {
-        "wan2.1-t2v-14b.yml": ("T2V", ["T2V"], ""),
-        "wan2.1-i2v-14b-480p.yml": ("I2V", ["I2V"], clip),
-        "wan2.2-t2v-5b.yml": ("T2V", ["T2V"], ""),
+        "wan2.1-t2v-14b.yml": ("T2V", ["T2V"], "", (720, 1280), 5.0, "Wan-AI/Wan2.1-T2V-14B-Diffusers"),
+        "wan2.1-t2v-1.3b.yml": ("T2V", ["T2V"], "", (480, 832), 3.0, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
+        "wan2.1-i2v-14b-480p.yml": ("I2V", ["I2V"], clip, (480, 832), 3.0, "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"),
+        "wan2.1-i2v-14b-720p.yml": ("I2V", ["I2V"], clip, (720, 1280), 5.0, "Wan-AI/Wan2.1-I2V-14B-720P-Diffusers"),
+        "wan2.2-t2v-5b.yml": ("T2V", ["T2V"], "", (704, 1280), 5.0, "Wan-AI/Wan2.2-TI2V-5B-Diffusers"),
     }
-    for name, (model_type, supported_types, image_encoder_class) in expected.items():
+    self.assertEqual(sorted(os.listdir(_WAN_CONFIG_DIR)), sorted(expected))
+    for name, (model_type, supported_types, image_encoder_class, size, flow_shift, repo) in expected.items():
       with self.subTest(name):
         path = os.path.join(_WAN_CONFIG_DIR, name)
         cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
         self.assertEqual(cfg.model_type, model_type)
         self.assertEqual(list(cfg.supported_types), supported_types)
         self.assertEqual(cfg.image_encoder_class, image_encoder_class)
+        self.assertEqual((cfg.height, cfg.width), size)
+        self.assertEqual(cfg.flow_shift, flow_shift)
+        self.assertEqual(cfg.pretrained_model_name_or_path, repo)
         self.assertEqual(cfg.image_path, "")  # the I2V conditioning image is always passed on the CLI
         self.assertIs(sample.get_pipeline_class(cfg), wan_pipeline.WanPipeline2_1)
         other = "T2V" if model_type == "I2V" else "I2V"
