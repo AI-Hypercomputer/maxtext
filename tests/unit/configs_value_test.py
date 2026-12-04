@@ -1801,18 +1801,13 @@ class ConfigTest(absltest.TestCase):
       with self.subTest(extra=extra), self.assertRaisesRegex(pydantic.ValidationError, error_regex):
         pyconfig.initialize(argv + packed + [extra])
 
-    # Elastic training: snapshots and the constant global batch modes need the MapDataset iterator.
+    # Elastic training: snapshots need the MapDataset iterator's global position; every global batch mode works.
     packed.append("per_device_batch_size=5")
-    for extra, error_regex in (
-        (["elastic_backup_kind=snapshot"], "requires `elastic_backup_kind='checkpoint'`"),
-        (
-            ["elastic_backup_kind=checkpoint", "elastic_global_batch_size_mode=constant_grad_accum"],
-            "does not support `elastic_global_batch_size_mode=constant_grad_accum`",
-        ),
-    ):
-      with self.subTest(extra=extra), self.assertRaisesRegex(pydantic.ValidationError, error_regex):
-        self._elastic_config(*packed, *extra)
-    self.assertEqual(self._elastic_config(*packed, "elastic_backup_kind=checkpoint").global_batch_size_to_load, 80)
+    with self.assertRaisesRegex(pydantic.ValidationError, "requires `elastic_backup_kind='checkpoint'`"):
+      self._elastic_config(*packed, "elastic_backup_kind=snapshot")
+    for mode, physical in (("scaled", 80), ("constant_padded", 112), ("constant_grad_accum", 160)):
+      cfg = self._elastic_config(*packed, "elastic_backup_kind=checkpoint", f"elastic_global_batch_size_mode={mode}")
+      self.assertEqual(cfg.global_batch_size_to_load, physical)
 
   def test_moe_exclude_padding_from_routing_rejects_unsupported_configs(self):
     """The flag needs routed experts and an MoE implementation that takes RoutedMoE's token_mask."""
