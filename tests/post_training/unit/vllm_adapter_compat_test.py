@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the JAX compatibility patches applied by the MaxText vLLM adapter."""
+"""Unit tests for the JAX compatibility patches and hybrid hooks of the MaxText vLLM adapter."""
 
+import gc
+import sys
+import types
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -29,6 +33,7 @@ from jax import numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import numpy as np
+import torch
 from maxtext.integration.vllm import maxtext_vllm_adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import adapter
 
@@ -83,18 +88,166 @@ class PatchPallasTpuReciprocalTest(unittest.TestCase):
 
 
 class RegisterTest(unittest.TestCase):
-  """Tests for `register`."""
+  """Tests for `register` and native-vs-fallback hybrid hook dispatch."""
 
-  def test_register_applies_reciprocal_patch(self):
+  def _run_register(self, *, supports_native_hooks: bool):
+    """Runs `register()` under mocked hook availability and returns patch mocks."""
     with (
         mock.patch.object(maxtext_vllm_adapter, "get_multimodal_handler", return_value=None),
         mock.patch.object(maxtext_vllm_adapter, "register_model"),
         mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "supports_multimodal", False),
-        mock.patch.object(adapter, "patch_kv_cache_manager"),
+        mock.patch.object(
+            maxtext_vllm_adapter, "tpu_inference_supports_jax_hybrid_models", return_value=supports_native_hooks
+        ),
+        mock.patch.object(adapter, "patch_vllm_hybrid_model_config") as mock_patch_hybrid_cfg,
+        mock.patch.object(adapter, "patch_kv_cache_manager") as mock_patch_kcm,
         mock.patch.object(adapter, "patch_pallas_tpu_reciprocal") as mock_patch_reciprocal,
     ):
       maxtext_vllm_adapter.register()
+    return mock_patch_hybrid_cfg, mock_patch_kcm, mock_patch_reciprocal
+
+  def test_register_uses_native_hooks_when_supported(self):
+    mock_patch_hybrid_cfg, mock_patch_kcm, mock_patch_reciprocal = self._run_register(supports_native_hooks=True)
+    mock_patch_hybrid_cfg.assert_called_once_with()
+    mock_patch_kcm.assert_not_called()
     mock_patch_reciprocal.assert_called_once_with()
+
+  def test_register_falls_back_to_kv_cache_patch_when_unsupported(self):
+    mock_patch_hybrid_cfg, mock_patch_kcm, mock_patch_reciprocal = self._run_register(supports_native_hooks=False)
+    mock_patch_hybrid_cfg.assert_called_once_with()
+    mock_patch_kcm.assert_called_once_with()
+    mock_patch_reciprocal.assert_called_once_with()
+
+  def test_patch_kv_cache_manager_skips_when_native_hooks_exist(self):
+    def original_spec(_self):
+      return {}
+
+    class NativeKVCacheManager:
+
+      def _jax_hybrid_mamba_layer_configs(self):
+        return {}
+
+      get_kv_cache_spec = original_spec
+
+    fake_kcm_mod = types.ModuleType("tpu_inference.runner.kv_cache_manager")
+    fake_kcm_mod.KVCacheManager = NativeKVCacheManager
+    with mock.patch.dict(sys.modules, {"tpu_inference.runner.kv_cache_manager": fake_kcm_mod}):
+      adapter.patch_kv_cache_manager()
+
+    self.assertIs(NativeKVCacheManager.get_kv_cache_spec, original_spec)
+
+
+class HybridHooksTest(unittest.TestCase):
+  """`MaxTextForCausalLM` classmethods used by tpu-inference's JAX hybrid hooks."""
+
+  def setUp(self):
+    super().setUp()
+    self.vllm_config = object()
+    maxtext_config = SimpleNamespace(
+        decoder_block="qwen3_5",
+        base_num_decoder_layers=8,
+        inhomogeneous_layer_cycle_interval=4,
+        gdn_num_value_heads=2,
+        gdn_num_key_heads=1,
+        gdn_key_head_dim=4,
+        gdn_value_head_dim=8,
+        gdn_conv_kernel_dim=4,
+    )
+    patcher = mock.patch.object(adapter, "_maxtext_config_for", return_value=maxtext_config)
+    self.mock_config_for = patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def test_is_hybrid_config(self):
+    cls = adapter.MaxTextForCausalLM
+    self.assertTrue(cls.is_hybrid_config(SimpleNamespace(layer_types=["linear_attention", "full_attention"])))
+    self.assertFalse(cls.is_hybrid_config(SimpleNamespace(model_type="llama")))
+
+  def test_layer_types_and_state_layout(self):
+    cls = adapter.MaxTextForCausalLM
+    self.assertEqual(cls.get_hybrid_layer_types(self.vllm_config), ["mamba", "mamba", "mamba", "attention"] * 2)
+    # conv_dim = 2 * key_dim + value_dim = 2 * 4 + 16 = 24.
+    self.assertEqual(cls.get_mamba_state_shape_from_config(self.vllm_config), ((3, 24), (2, 4, 8)))
+    self.assertEqual(cls.get_mamba_state_dtype_from_config(self.vllm_config), (torch.bfloat16, torch.float32))
+    self.mock_config_for.assert_called_with(self.vllm_config)
+
+
+class MaxTextConfigCachingAndWiringTest(unittest.TestCase):
+  """Tests `_maxtext_config_for` eviction and `generate_maxtext_config` wiring."""
+
+  # pylint: disable=protected-access
+
+  def test_maxtext_config_for_caches_per_vllm_config_and_evicts_on_gc(self):
+    class WeakrefableConfig:
+      """Minimal weakrefable config stub (types.SimpleNamespace has no __weakref__)."""
+
+    cfg_a = WeakrefableConfig()
+    cfg_b = WeakrefableConfig()
+    id_a = id(cfg_a)
+    id_b = id(cfg_b)
+    self.addCleanup(adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG.pop, id_a, None)
+    self.addCleanup(adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG.pop, id_b, None)
+
+    with mock.patch.object(adapter, "generate_maxtext_config", side_effect=lambda _cfg: SimpleNamespace()) as mock_gen:
+      res_a1 = adapter._maxtext_config_for(cfg_a)
+      res_a2 = adapter._maxtext_config_for(cfg_a)
+      res_b = adapter._maxtext_config_for(cfg_b)
+      call_count = mock_gen.call_count
+      mock_gen.reset_mock()
+
+    self.assertIs(res_a1, res_a2)
+    self.assertIsNot(res_a1, res_b)
+    self.assertEqual(call_count, 2)
+
+    del mock_gen
+    del cfg_a
+    gc.collect()
+    self.assertNotIn(id_a, adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG)
+    self.assertIn(id_b, adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG)
+
+    del cfg_b
+    gc.collect()
+    self.assertNotIn(id_b, adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG)
+
+  def test_maxtext_config_for_handles_non_weakrefable_config(self):
+    stub = object()
+    self.addCleanup(adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG.pop, id(stub), None)
+
+    with mock.patch.object(
+        adapter, "generate_maxtext_config", side_effect=lambda cfg: SimpleNamespace(source=cfg)
+    ) as mock_gen:
+      first = adapter._maxtext_config_for(stub)
+      second = adapter._maxtext_config_for(stub)
+
+    self.assertIs(first, second)
+    self.assertEqual(mock_gen.call_count, 1)
+
+  def test_generate_maxtext_config_wires_gdn_mamba_block_size(self):
+    def make_vllm_config(enable_prefix_caching: bool):
+      return SimpleNamespace(
+          additional_config={"maxtext_config": {}},
+          load_config=SimpleNamespace(load_format="auto"),
+          sharding_config=SimpleNamespace(tp_size=1, expert_size=1, attn_dp_size=1, attn_dp_expert_size=1),
+          parallel_config=SimpleNamespace(enable_expert_parallel=False),
+          model_config=SimpleNamespace(
+              is_hybrid=False,
+              hf_config=SimpleNamespace(num_key_value_heads=4, layer_types=["linear_attention", "full_attention"]),
+          ),
+          cache_config=SimpleNamespace(
+              enable_prefix_caching=enable_prefix_caching,
+              block_size=256,
+              mamba_block_size=None,
+          ),
+      )
+
+    sentinel = object()
+    with mock.patch.object(adapter.pyconfig, "initialize", return_value=sentinel) as mock_init:
+      out_enabled = adapter.generate_maxtext_config(make_vllm_config(True))
+      self.assertIs(out_enabled, sentinel)
+      self.assertEqual(mock_init.call_args.kwargs["gdn_mamba_block_size"], 256)
+
+      out_disabled = adapter.generate_maxtext_config(make_vllm_config(False))
+      self.assertIs(out_disabled, sentinel)
+      self.assertNotIn("gdn_mamba_block_size", mock_init.call_args.kwargs)
 
 
 if __name__ == "__main__":

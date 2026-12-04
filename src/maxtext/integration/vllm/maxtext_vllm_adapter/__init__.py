@@ -17,6 +17,7 @@
 import os
 from tpu_inference.logger import init_logger
 from tpu_inference.models.common.model_loader import register_model
+from maxtext.integration.vllm.hybrid_cache_utils import tpu_inference_supports_jax_hybrid_models
 from .adapter import MaxTextForCausalLM
 from .multimodal import get_multimodal_handler
 
@@ -48,7 +49,10 @@ def register(config=None):
   from .adapter import patch_kv_cache_manager, patch_pallas_tpu_reciprocal, patch_vllm_hybrid_model_config
 
   patch_vllm_hybrid_model_config()
-  patch_kv_cache_manager()
+  if tpu_inference_supports_jax_hybrid_models():
+    logger.info("Using tpu-inference native JAX hybrid KV cache hooks; skipping KVCacheManager monkey-patch.")
+  else:
+    patch_kv_cache_manager()
   patch_pallas_tpu_reciprocal()
 
   if multimodal_handler is not None:

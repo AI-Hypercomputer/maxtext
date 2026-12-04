@@ -287,18 +287,56 @@ def is_hybrid_hf_config(hf_text_config: Any) -> bool:
   return False
 
 
+# Layer kinds reported to tpu-inference's JAX hybrid hooks
+# (`KVCacheManager._jax_hybrid_mamba_layer_configs`).
+ATTENTION_LAYER_KIND = "attention"
+MAMBA_LAYER_KIND = "mamba"
+
+
+def _decoder_block_name(cfg: Any) -> str:
+  """Returns ``cfg.decoder_block`` as a string (it may be an enum)."""
+  decoder_block = getattr(cfg, "decoder_block", "")
+  return getattr(decoder_block, "value", decoder_block) or ""
+
+
+def _qwen_gdn_layer_kinds(cfg: Any) -> list[str]:
+  """Qwen3-Next / Qwen3.5: every ``inhomogeneous_layer_cycle_interval``-th layer is full attention."""
+  interval = cfg.inhomogeneous_layer_cycle_interval
+  return [
+      ATTENTION_LAYER_KIND if (i + 1) % interval == 0 else MAMBA_LAYER_KIND for i in range(cfg.base_num_decoder_layers)
+  ]
+
+
+# Per MaxText decoder block: (layer-kinds fn, recurrent-state layout fn). To
+# serve a new hybrid model family through vLLM, add its decoder block here.
+_HYBRID_DECODER_BLOCKS = {
+    "qwen3_next": (_qwen_gdn_layer_kinds, build_qwen_gdn_cache_layout),
+    "qwen3_5": (_qwen_gdn_layer_kinds, build_qwen_gdn_cache_layout),
+}
+
 # MaxText decoder blocks whose recurrent layers the vLLM adapter gives Mamba
 # KV cache specs.
-HYBRID_DECODER_BLOCKS = frozenset({"qwen3_next", "qwen3_5"})
+HYBRID_DECODER_BLOCKS = frozenset(_HYBRID_DECODER_BLOCKS)
+
+
+def _hybrid_decoder_block_entry(cfg: Any):
+  name = _decoder_block_name(cfg)
+  if name not in _HYBRID_DECODER_BLOCKS:
+    raise ValueError(
+        f"decoder_block={name!r} has no hybrid KV cache layout registered in "
+        f"hybrid_cache_utils._HYBRID_DECODER_BLOCKS (known: {sorted(_HYBRID_DECODER_BLOCKS)})."
+    )
+  return _HYBRID_DECODER_BLOCKS[name]
 
 
 def validate_hybrid_detection(decoder_block: Any, hf_text_config: Any) -> None:
   """Fails if the HF config and the MaxText decoder block disagree on hybrid-ness.
 
-  vLLM's hybrid cache config (``mamba_cache_mode``, ``mamba_block_size``) is
-  derived from the HF config (``is_hybrid_hf_config``), but the KV cache specs
-  come from the MaxText decoder block. If they disagree, vLLM would serve the
-  model with the wrong cache mode, so raise with an actionable message instead.
+  vLLM's hybrid cache config (``mamba_block_size`` and, on pre-vllm#63830,
+  ``mamba_cache_mode``) is derived from the HF config (``is_hybrid_hf_config``),
+  but the KV cache layout comes from the MaxText decoder block
+  (``_HYBRID_DECODER_BLOCKS``). If they disagree, vLLM would serve the model with
+  the wrong caches, so raise with an actionable message instead.
 
   Args:
     decoder_block: The MaxText ``decoder_block`` (string or enum).
@@ -308,7 +346,7 @@ def validate_hybrid_detection(decoder_block: Any, hf_text_config: Any) -> None:
     ValueError: if exactly one of the two describes a hybrid model.
   """
   name = getattr(decoder_block, "value", decoder_block) or ""
-  maxtext_hybrid = name in HYBRID_DECODER_BLOCKS
+  maxtext_hybrid = name in _HYBRID_DECODER_BLOCKS
   hf_hybrid = is_hybrid_hf_config(hf_text_config)
   if maxtext_hybrid and not hf_hybrid:
     raise ValueError(
@@ -320,9 +358,63 @@ def validate_hybrid_detection(decoder_block: Any, hf_text_config: Any) -> None:
   if hf_hybrid and not maxtext_hybrid:
     raise ValueError(
         f"The HF config (model_type={getattr(hf_text_config, 'model_type', None)!r}) describes a hybrid "
-        f"attention + recurrent model, but MaxText decoder_block={name!r} has no hybrid KV cache support in the vLLM "
-        f"adapter (supported: {sorted(HYBRID_DECODER_BLOCKS)})."
+        f"attention + recurrent model, but MaxText decoder_block={name!r} has no hybrid KV cache layout registered "
+        f"in hybrid_cache_utils._HYBRID_DECODER_BLOCKS (known: {sorted(_HYBRID_DECODER_BLOCKS)})."
     )
+
+
+def get_hybrid_layer_kinds(cfg: Any) -> list[str]:
+  """Returns ``"attention"`` or ``"mamba"`` for every decoder layer of a hybrid MaxText model."""
+  layer_kinds_fn, _ = _hybrid_decoder_block_entry(cfg)
+  return layer_kinds_fn(cfg)
+
+
+def get_hybrid_state_layout(cfg: Any, torch_module: Any):
+  """Returns ``(shapes, dtypes, unpadded_page_size_bytes)`` of one recurrent layer's state.
+
+  The states are ordered (conv state, recurrent/SSM state), which is the order
+  tpu-inference shards them in when it allocates the mamba cache.
+  """
+  _, layout_fn = _hybrid_decoder_block_entry(cfg)
+  return layout_fn(cfg, torch_module)
+
+
+def is_mamba_prefix_caching_enabled(cache_config: Any, model_config: Any = None) -> bool:
+  """Returns True when Mamba prefix caching (align mode) is active for the model.
+
+  Supports both pre-vllm#63830 (``CacheConfig.mamba_cache_mode == "align"``) and
+  post-vllm#63830 (``enable_prefix_caching`` with a hybrid model or populated
+  ``mamba_block_size``).
+  """
+  if cache_config is None:
+    return False
+  if "mamba_cache_mode" in getattr(type(cache_config), "__dataclass_fields__", {}) or isinstance(
+      getattr(cache_config, "mamba_cache_mode", None), str
+  ):
+    return cache_config.mamba_cache_mode == "align"
+  if getattr(cache_config, "enable_prefix_caching", False) is not True:
+    return False
+  if model_config is not None:
+    if getattr(model_config, "is_hybrid", False) is True or is_hybrid_hf_config(get_hf_text_config(model_config)):
+      return True
+  mamba_block_size = getattr(cache_config, "mamba_block_size", None)
+  return isinstance(mamba_block_size, int) and not isinstance(mamba_block_size, bool) and mamba_block_size > 0
+
+
+def tpu_inference_supports_jax_hybrid_models() -> bool:
+  """True if the installed tpu-inference provides JAX hybrid-model hooks.
+
+  Hybrid MaxText models (attention + Mamba/GDN layers) use
+  ``KVCacheManager._jax_hybrid_mamba_layer_configs`` when available; older
+  tpu-inference versions fall back to ``patch_kv_cache_manager()``.
+  """
+  try:
+    # pylint: disable=import-outside-toplevel
+    from tpu_inference.runner.kv_cache_manager import KVCacheManager
+  except ImportError:
+    return False
+  # pylint: disable=protected-access
+  return callable(getattr(KVCacheManager, "_jax_hybrid_mamba_layer_configs", None))
 
 
 def register_maxtext_hybrid_model_config(
