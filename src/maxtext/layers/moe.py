@@ -2262,12 +2262,10 @@ class RoutedMoE(nnx.Module):
     )
 
     if quantizations.in_serve_mode(self.quant):
-      # During aqt convert state we delete kernel weight from params to save
-      # memory. Instead they are retrieved from the tensors stored in the 'aqt'
-      # collection.
-      self.wi_0 = jnp.zeros((num_experts, self.moe_expert_input_dim, intermediate_dim))
-      self.wi_1 = jnp.zeros((num_experts, self.moe_expert_input_dim, intermediate_dim))
-      self.wo = jnp.zeros((num_experts, intermediate_dim, self.moe_expert_input_dim))
+      # During aqt serve mode we omit kernel weights from the module so they are
+      # not in nnx.state; they are retrieved from the 'aqt' collection and dummy
+      # zeros are materialized locally in __call__ (matching DenseGeneral).
+      pass
     elif self.config.prefuse_moe_weights:
       self.wi = nnx.Param(
           self.kernel_init(
@@ -2471,7 +2469,87 @@ class RoutedMoE(nnx.Module):
         and self.config.model_call_mode == "inference"
         and self.config.fuse_expert_scales
     ):
+      if quantizations.in_serve_mode(self.quant):
+        raise ValueError("fuse_expert_scales=True is not supported with serve-mode quantization.")
       self.wo.value = self.wo.value * self.per_expert_scale.value[:, None, None]
+
+    # Pre-initialize bridged AqtEinsum wrappers on the dense_matmul path so
+    # quant_einsum_* exists in the module graph from construction (matching
+    # DenseGeneral and create_fp8_einsum, avoiding graph growth inside scanned
+    # or remat nnx.update loops, and provisioning qrhs.frozen in SERVE mode).
+    is_fused_moe_path = self.config.attention in ("vllm_rpa", "vllm_batched_rpa") and not self.is_hash_routing
+    if (
+        isinstance(self.quant, quantizations.AqtQuantization)
+        and not self.config.sparse_matmul
+        and not self.config.te_moe_block
+        and not is_fused_moe_path
+        and not getattr(self.config, "moe_use_fused_gmm3d", False)
+        and not self.config.moe_flat_fsdp_weights
+        and not (self.config.prefuse_moe_weights and self.config.moe_unsliced_prefused_wi)
+    ):
+      if quantizations.in_serve_mode(self.quant):
+        w0_sample = jnp.zeros((num_experts, self.moe_expert_input_dim, moe_intermediate_dim), dtype=self.dtype)
+        w1_sample = jnp.zeros((num_experts, self.moe_expert_input_dim, moe_intermediate_dim), dtype=self.dtype)
+        wo_sample = jnp.zeros((self.num_experts, moe_intermediate_dim, self.moe_expert_input_dim), dtype=self.dtype)
+      elif self.config.prefuse_moe_weights:
+        wi_sample = jnp.asarray(self.wi[...], self.dtype)
+        w0_sample = wi_sample[..., :moe_intermediate_dim]
+        w1_sample = wi_sample[..., moe_intermediate_dim:]
+        wo_sample = jnp.asarray(self.wo[...], self.dtype)
+      else:
+        w0_sample = jnp.asarray(self.wi_0[...], self.dtype)
+        w1_sample = jnp.asarray(self.wi_1[...], self.dtype)
+        wo_sample = jnp.asarray(self.wo[...], self.dtype)
+
+      if self.config.capacity_factor > 0:
+        wi_axes = ("exp", None, "mlp")
+        wo_axes = ("exp", "mlp", None)
+        if self.config.model_call_mode == "inference":
+          up_eqn, down_eqn = "EBNCM,EMH -> EBNCH", "EBNCH,EHM -> EBNCM"
+          dummy_x = jnp.zeros((num_experts, 1, 1, 1, self.moe_expert_input_dim), dtype=self.dtype)
+          dummy_h = jnp.zeros((num_experts, 1, 1, 1, moe_intermediate_dim), dtype=self.dtype)
+        else:
+          up_eqn, down_eqn = "EBCM,EMH -> EBCH", "EBCH,EHM -> EBCM"
+          dummy_x = jnp.zeros((num_experts, 1, 1, self.moe_expert_input_dim), dtype=self.dtype)
+          dummy_h = jnp.zeros((num_experts, 1, 1, moe_intermediate_dim), dtype=self.dtype)
+          if not quantizations.in_convert_mode(self.quant) and not quantizations.in_serve_mode(self.quant):
+            mask_axes = ("activation_batch_moe", "activation_norm_length_moe", None, None)
+            dummy_in = jnp.zeros((1, 1, self.moe_expert_input_dim), dtype=self.dtype)
+            dummy_mask = jnp.zeros((1, 1, num_experts, 1), dtype=self.dtype)
+            quantizations.init_einsum_in_nnx(
+                self,
+                DISPATCH,
+                self.quant.einsum(mesh_axes=mask_axes),
+                "BSM,BSEC -> EBCM",
+                dummy_in,
+                dummy_mask,
+                quant=self.quant,
+            )
+            quantizations.init_einsum_in_nnx(
+                self,
+                COMBINE,
+                self.quant.einsum(mesh_axes=mask_axes),
+                "EBCM,BSEC -> BSM",
+                dummy_x,
+                dummy_mask,
+                quant=self.quant,
+            )
+      else:
+        wi_axes = self.wi_kernel_axes
+        wo_axes = self.wo_kernel_axes
+        up_eqn, down_eqn = "BSM,EMH -> BSEH", "BSEH,EHM -> BSEM"
+        dummy_x = jnp.zeros((1, 1, self.moe_expert_input_dim), dtype=self.dtype)
+        dummy_h = jnp.zeros((1, 1, num_experts, moe_intermediate_dim), dtype=self.dtype)
+
+      quantizations.init_einsum_in_nnx(
+          self, WI_0, self.quant.einsum(mesh_axes=wi_axes), up_eqn, dummy_x, w0_sample, quant=self.quant
+      )
+      quantizations.init_einsum_in_nnx(
+          self, WI_1, self.quant.einsum(mesh_axes=wi_axes), up_eqn, dummy_x, w1_sample, quant=self.quant
+      )
+      quantizations.init_einsum_in_nnx(
+          self, WO, self.quant.einsum(mesh_axes=wo_axes), down_eqn, dummy_h, wo_sample, quant=self.quant
+      )
 
   def _fold_expert_scale_into_wo(self) -> bool:
     """moe_fold_expert_scale_into_wo: sparse_matmul scales wo by per_expert_scale instead of the top-k weights.
@@ -7170,7 +7248,11 @@ class RoutedMoE(nnx.Module):
     # the check is to prevent aqteinsum as einsum op for dispatch and combine
     # einsums in ase when capacity_factor > 0
     # this is necessary to load pre-quantized weights in case of inference
-    if self.config.model_call_mode == "inference" and einsum_name in (
+    if (
+        self.config.model_call_mode == "inference"
+        or quantizations.in_convert_mode(self.quant)
+        or quantizations.in_serve_mode(self.quant)
+    ) and einsum_name in (
         DISPATCH,
         COMBINE,
     ):
@@ -7190,7 +7272,7 @@ class RoutedMoE(nnx.Module):
             )
           return self.quant_einsums[op_id](*args)
         einsum = self.quant.einsum(mesh_axes=rhs_mesh_axes)  # pytype: disable=attribute-error
-        return quantizations.apply_einsum_in_nnx(self, op_id, einsum, ["aqt"], *args)
+        return quantizations.apply_einsum_in_nnx(self, op_id, einsum, ["aqt"], *args, quant=self.quant)
 
       einsum_op = quant_einsum
     else:
@@ -8030,12 +8112,19 @@ class RoutedMoE(nnx.Module):
       return linears.dequantize_weight(kernel, scale, self.dtype), None
 
     wo_scale = self.wo_scale[...] if self.wo_scale is not None else None
+    moe_intermediate_dim = (
+        cfg.padded_base_moe_mlp_dim if cfg.padded_base_moe_mlp_dim is not None else self.intermediate_dim
+    )
+    if quantizations.in_serve_mode(self.quant):
+      wo_raw = jnp.zeros((self.num_experts, moe_intermediate_dim, self.moe_expert_input_dim), dtype=self.dtype)
+    else:
+      wo_raw = self.wo[...]
     if is_fused_moe_path:
-      wo_kernel, wo_native_scale = _maybe_native_fused_weight(self.wo[...], wo_scale)
+      wo_kernel, wo_native_scale = _maybe_native_fused_weight(wo_raw, wo_scale)
     elif fold_expert_scale:
       # Scale the sharded f32 weight (~1 expert per device under shard_exp_on_fsdp) before the cast, instead of a
       # per-token gather of the scale in get_topk.
-      wo = self.wo[...]
+      wo = wo_raw
       scale = self.per_expert_scale[...].astype(wo.dtype)
       if cfg.shard_mode == ShardMode.EXPLICIT:
         # Explicit mode does not reshard a broadcast operand. The scale is sharded on "exp", but wo's expert dim
@@ -8045,7 +8134,7 @@ class RoutedMoE(nnx.Module):
       wo = wo * scale[:, None, None]
       wo_kernel, wo_native_scale = _maybe_native_gmm_weight(wo, None), None
     else:
-      wo_kernel, wo_native_scale = _maybe_native_gmm_weight(self.wo[...], wo_scale), None
+      wo_kernel, wo_native_scale = _maybe_native_gmm_weight(wo_raw, wo_scale), None
 
     fused_kernel = None
     w0_kernel = None
@@ -8055,21 +8144,27 @@ class RoutedMoE(nnx.Module):
       wi_scale = self.wi_scale[...] if self.wi_scale is not None else None
       fused_kernel, wi_native_scale = _maybe_native_fused_weight(self.wi[...], wi_scale)
     elif cfg.prefuse_moe_weights:
-      wi_scale = self.wi_scale[...] if self.wi_scale is not None else None
-      wi = quantizations.dequantize_weight(self.wi[...], wi_scale, self.dtype)
-      if cfg.moe_unsliced_prefused_wi:
-        if quantizations.in_serve_mode(self.quant) or self.wi_0_sparsity_module is not None:
-          raise ValueError(
-              "moe_unsliced_prefused_wi=True is not supported with serve-mode quantization or weight sparsity."
-          )
-        # Keep the fused [E, emb, 2N] wi as a single operand: slicing it into w0 / w1
-        # here and re-concatenating inside gmm_up (and the mirror in backward) costs
-        # full-weight copies; gmm_up consumes the fused weight directly (w1 is None).
-        w0_kernel = wi
+      if cfg.moe_unsliced_prefused_wi and (
+          quantizations.in_serve_mode(self.quant) or self.wi_0_sparsity_module is not None
+      ):
+        raise ValueError(
+            "moe_unsliced_prefused_wi=True is not supported with serve-mode quantization or weight sparsity."
+        )
+      if quantizations.in_serve_mode(self.quant):
+        w0_kernel = jnp.zeros((self.num_experts, self.moe_expert_input_dim, moe_intermediate_dim), dtype=self.dtype)
+        w1_kernel = jnp.zeros((self.num_experts, self.moe_expert_input_dim, moe_intermediate_dim), dtype=self.dtype)
       else:
-        n = wi.shape[-1] // 2
-        w0_kernel = wi[..., :n]
-        w1_kernel = wi[..., n:]
+        wi_scale = self.wi_scale[...] if self.wi_scale is not None else None
+        wi = quantizations.dequantize_weight(self.wi[...], wi_scale, self.dtype)
+        if cfg.moe_unsliced_prefused_wi:
+          # Keep the fused [E, emb, 2N] wi as a single operand: slicing it into w0 / w1
+          # here and re-concatenating inside gmm_up (and the mirror in backward) costs
+          # full-weight copies; gmm_up consumes the fused weight directly (w1 is None).
+          w0_kernel = wi
+        else:
+          n = wi.shape[-1] // 2
+          w0_kernel = wi[..., :n]
+          w1_kernel = wi[..., n:]
     elif getattr(cfg, "moe_use_fused_gmm3d", False):
       # The flat fused gate weight [E * emb, 2 * mlp] goes to sparse_matmul whole as w0_kernel (w1_kernel is
       # None); the fused gate GMM consumes both halves in one pass.
@@ -8080,14 +8175,20 @@ class RoutedMoE(nnx.Module):
     else:
       wi_0_scale = self.wi_0_scale[...] if self.wi_0_scale is not None else None
       wi_1_scale = self.wi_1_scale[...] if self.wi_1_scale is not None else None
+      if quantizations.in_serve_mode(self.quant):
+        wi_0_raw = jnp.zeros((self.num_experts, self.moe_expert_input_dim, moe_intermediate_dim), dtype=self.dtype)
+        wi_1_raw = jnp.zeros((self.num_experts, self.moe_expert_input_dim, moe_intermediate_dim), dtype=self.dtype)
+      else:
+        wi_0_raw = self.wi_0[...]
+        wi_1_raw = self.wi_1[...]
       if is_fused_moe_path:
-        w0_kernel, w0_native_scale = _maybe_native_fused_weight(self.wi_0[...], wi_0_scale)
-        w1_kernel, w1_native_scale = _maybe_native_fused_weight(self.wi_1[...], wi_1_scale)
+        w0_kernel, w0_native_scale = _maybe_native_fused_weight(wi_0_raw, wi_0_scale)
+        w1_kernel, w1_native_scale = _maybe_native_fused_weight(wi_1_raw, wi_1_scale)
         if w0_native_scale is not None and w1_native_scale is not None:
           wi_native_scale = jnp.concatenate([w0_native_scale, w1_native_scale], axis=-1)
       else:
-        w0_kernel = _maybe_native_gmm_weight(self.wi_0[...], wi_0_scale)
-        w1_kernel = _maybe_native_gmm_weight(self.wi_1[...], wi_1_scale)
+        w0_kernel = _maybe_native_gmm_weight(wi_0_raw, wi_0_scale)
+        w1_kernel = _maybe_native_gmm_weight(wi_1_raw, wi_1_scale)
 
     if cfg.fp8_moe_fake_quant and not is_fused_moe_path:
       # Axis 2 is the output dim of wi_0/wi_1 (mlp) and wo (embed). An fp8_moe rollout quantizes the
