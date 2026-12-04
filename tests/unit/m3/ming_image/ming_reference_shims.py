@@ -112,3 +112,109 @@ def load_with_mapping(model, mapping_and_hooks, hf_state: dict) -> set:
 def torch_state(module, prefix: str = "") -> dict:
   """`{prefix + name: float32 numpy}` of a torch module's state dict."""
   return {prefix + k: v.detach().float().cpu().numpy() for k, v in module.state_dict().items()}
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# BailingMoeV3 (Ming-Image-0.1-TinyV3 text decoder) reference: `modeling_bailing_moe_v3.py` +
+# `configuration_bailing_moe_v3.py` of the public `inclusionAI/Ming-3.0-audio-tiny` repo, in `MING_V3_REF_DIR`.
+# Its fla GPU kernels are rebound to CPU PyTorch implementations (as in tests/unit/ming_layers_test.py).
+# ------------------------------------------------------------------------------------------------------------------
+
+V3_REF_DIR = os.environ.get("MING_V3_REF_DIR", os.path.expanduser("~/workspace/diffusion/ming_scratch/ref_v3"))
+
+
+def _v3_cpu_kernels():
+  """CPU replacements for fla `ShortConvolution`, `FusedRMSNormGated` and `chunk_kda` / `fused_recurrent_kda`."""
+  import torch  # pylint: disable=import-outside-toplevel
+  from torch import nn  # pylint: disable=import-outside-toplevel
+
+  class TorchShortConvolution(nn.Conv1d):
+    """Causal depthwise conv1d + SiLU with zero history (no cache / varlen)."""
+
+    def __init__(self, hidden_size, kernel_size, bias=False, activation="silu", **kwargs):
+      del kwargs
+      super().__init__(hidden_size, hidden_size, kernel_size, groups=hidden_size, bias=bias)
+      self.activation = activation
+
+    def forward(self, x, cache=None, output_final_state=False, cu_seqlens=None):  # pylint: disable=arguments-renamed
+      assert cache is None and cu_seqlens is None, "the CPU reference supports full-sequence prefill only"
+      inputs = x.transpose(1, 2)
+      padded = torch.cat((inputs.new_zeros(*inputs.shape[:2], self.kernel_size[0] - 1), inputs), dim=-1)
+      out = super().forward(padded).transpose(1, 2)
+      if self.activation in ("silu", "swish"):
+        out = torch.nn.functional.silu(out)
+      return out, None if not output_final_state else padded[..., -self.kernel_size[0] :]
+
+  class TorchRMSNormGated(nn.Module):
+    """`FusedRMSNormGated`: rmsnorm(x) * weight * act(g), float32 math."""
+
+    def __init__(self, hidden_size, elementwise_affine=True, eps=1e-5, activation="swish", **kwargs):
+      del kwargs
+      super().__init__()
+      self.eps, self.activation = eps, activation
+      self.weight = nn.Parameter(torch.ones(hidden_size)) if elementwise_affine else None
+
+    def forward(self, x, g, residual=None, prenorm=False, residual_in_fp32=False):
+      del residual, prenorm, residual_in_fp32
+      xf, gf = x.float(), g.float()
+      y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+      if self.weight is not None:
+        y = y * self.weight.float()
+      y = y * torch.sigmoid(gf) if self.activation == "sigmoid" else y * gf * torch.sigmoid(gf)
+      return y.to(x.dtype)
+
+  def torch_kda(  # pylint: disable=too-many-positional-arguments
+      q,
+      k,
+      v,
+      g,
+      beta,
+      A_log=None,  # pylint: disable=invalid-name
+      dt_bias=None,
+      initial_state=None,
+      output_final_state=False,
+      use_qk_l2norm_in_kernel=False,
+      use_gate_in_kernel=False,
+      lower_bound=None,
+      cu_seqlens=None,
+      scale=None,
+      **kwargs,
+  ):
+    from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate  # pylint: disable=import-outside-toplevel
+    from fla.ops.kda.naive import naive_recurrent_kda  # pylint: disable=import-outside-toplevel
+
+    del kwargs  # safe_gate only selects a kernel variant.
+    assert cu_seqlens is None, "varlen is not supported by the CPU reference"
+    if use_gate_in_kernel:
+      if lower_bound is not None:
+        g = naive_kda_lowerbound_gate(g, A_log, dt_bias, lower_bound=lower_bound)
+      else:
+        g = naive_kda_gate(g, A_log, dt_bias)
+    if use_qk_l2norm_in_kernel:  # fla l2norm: x / sqrt(sum(x^2) + 1e-6)
+      q, k = (x.float() * torch.rsqrt(x.float().pow(2).sum(-1, keepdim=True) + 1e-6) for x in (q, k))
+    return naive_recurrent_kda(
+        q, k, v, g, beta, scale=scale, initial_state=initial_state, output_final_state=output_final_state
+    )
+
+  return TorchShortConvolution, TorchRMSNormGated, torch_kda
+
+
+def import_reference_v3():
+  """The `modeling_bailing_moe_v3` module with CPU kernels, or None when the reference / torch / fla are unavailable."""
+  if not os.path.isfile(os.path.join(V3_REF_DIR, "modeling_bailing_moe_v3.py")):
+    return None
+  try:
+    import torch  # pylint: disable=import-outside-toplevel,unused-import
+    import transformers  # pylint: disable=import-outside-toplevel,unused-import
+    import einops  # pylint: disable=import-outside-toplevel,unused-import
+    import fla.ops.kda.naive  # pylint: disable=import-outside-toplevel,unused-import
+  except ImportError:
+    return None
+  _install_shims()
+  from transformers.dynamic_module_utils import get_class_from_dynamic_module  # pylint: disable=import-outside-toplevel
+
+  cls = get_class_from_dynamic_module("modeling_bailing_moe_v3.BailingMoeV3ForCausalLM", V3_REF_DIR)
+  mod = sys.modules[cls.__module__]
+  mod.ShortConvolution, mod.FusedRMSNormGated, kda = _v3_cpu_kernels()
+  mod.chunk_kda = mod.fused_recurrent_kda = kda
+  return mod
