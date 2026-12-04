@@ -1923,6 +1923,10 @@ vllm_hf_config_path: ""
 vllm_hf_overrides: {}
 # JSON string containing additional configuration for the vLLM model (e.g. '{"maxtext_config": {...}}')
 vllm_additional_config: {}
+# Number of speculative draft tokens configured in vLLM (populated by the vLLM adapter)
+vllm_num_spec_tokens: 0
+# Optional HuggingFace checkpoint path containing `mtp.*` safetensors weights for MaxText MTP drafting
+mtp_hf_checkpoint_path: ""
 # Whether to use the streaming target-free weight converter for trainer-side conversion
 use_weight_converter: true
 # Route trainer->rollout weight sync through the consolidated weight planner (overrides use_weight_converter)

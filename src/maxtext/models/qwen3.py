@@ -1132,28 +1132,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
       dp_size: int,
       local_rows: int,
   ):
-    """Resolves the write and read mamba slots from the mamba block table.
-
-    Used under mamba prefix caching, where vLLM checkpoints the recurrent state
-    per block rather than keeping one resident slot per request: a request
-    resumes from the block covering its last already-computed token and writes
-    to the block covering its last token, so the two differ whenever a step
-    crosses a block boundary.
-
-    Args:
-      attention_metadata: vLLM attention metadata for this step.
-      seq_lens: Per-request total sequence lengths, truncated to the active
-        request bucket.
-      query_start_loc: Per-request token offsets, truncated to the active
-        request bucket.
-      mamba_block_size: Tokens per mamba block.
-      padded_num_reqs_per_dp: Active request bucket size per DP rank.
-      dp_size: Number of DP ranks.
-      local_rows: Rows of mamba state resident on one DP rank.
-
-    Returns:
-      A `(write_state_indices, read_state_indices)` pair, both rank-local.
-    """
+    """Fallback slot resolver for older tpu-inference pins lacking `resolve_gdn_state_slots`."""
     block_tables = attention_metadata.block_tables
     num_reqs_total = attention_metadata.seq_lens.shape[0]
     block_tables = jnp.reshape(block_tables, (num_reqs_total, -1))
@@ -1171,8 +1150,6 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     write_col = jnp.maximum(seq_lens - 1, 0) // mamba_block_size
     batch_idx = jnp.arange(seq_lens.shape[0])
 
-    # The kernel DMAs these ids with bounds checks disabled, so clamp them here
-    # to keep an out-of-range id from halting the core.
     write_state_indices = jnp.clip(block_tables_sliced[batch_idx, write_col], 0, local_rows - 1)
     read_state_indices = jnp.clip(block_tables_sliced[batch_idx, read_col], 0, local_rows - 1)
     return write_state_indices.astype(jnp.int32), read_state_indices.astype(jnp.int32)
@@ -1339,17 +1316,20 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
       # vLLM PAGED STATE PATH: use tpu_inference fused conv + ragged delta-rule.
       # =========================================================================
       try:
-        from tpu_inference.layers.common.gdn_attention import run_jax_gdn_attention  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+        from tpu_inference.layers.common import gdn_attention as tpu_gdn_attention  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
         from tpu_inference.layers.common.sharding import ShardingAxisName  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
         from tpu_inference.layers.common.utils import (  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
             reorder_concatenated_tensor_for_sharding,
             truncate_sharded_tensor,
         )
         from tpu_inference.utils import get_mesh_shape_product  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
-      except ImportError as e:
+
+        run_jax_gdn_attention = tpu_gdn_attention.run_jax_gdn_attention
+      except (ImportError, AttributeError) as e:
         raise ImportError(
             "GDN attention kernel require the vllm-tpu package. Please install it with `pip install vllm-tpu`."
         ) from e
+      resolve_gdn_state_slots = getattr(tpu_gdn_attention, "resolve_gdn_state_slots", None)
 
       attn_data = ShardingAxisName.ATTN_DATA
       # Head axis for the GDN kernel + the producer-side reshapes. Default ATTN_HEAD
@@ -1400,24 +1380,43 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           dp_size,
       )
 
-      if mamba_state_indices is not None:
-        # Resident per-request slot: the same slot is read and written.
-        state_indices = truncate_sharded_tensor(
-            mamba_state_indices.astype(jnp.int32),
-            padded_num_reqs_per_dp,
-            dp_size,
-        )
-        read_state_indices = state_indices
-      else:
-        state_indices, read_state_indices = self._mamba_block_table_slots(
+      num_spec_tokens = cfg.vllm_num_spec_tokens
+      local_rows = max(conv_state_paged.shape[0] // dp_size, 1)
+      if resolve_gdn_state_slots is not None:
+        slots = resolve_gdn_state_slots(
             attention_metadata,
-            seq_lens,
-            query_start_loc,
-            mamba_block_size,
-            padded_num_reqs_per_dp,
-            dp_size,
-            local_rows=max(conv_state_paged.shape[0] // dp_size, 1),
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            padded_num_reqs_per_dp=padded_num_reqs_per_dp,
+            dp_size=dp_size,
+            num_local_rows=local_rows,
+            mamba_block_size=mamba_block_size or 0,
+            num_spec_tokens=num_spec_tokens,
         )
+        state_indices = slots.state_indices
+        kernel_kwargs = slots.kernel_kwargs()
+      else:
+        if num_spec_tokens > 0:
+          raise ImportError("GDN speculative decoding requires tpu-inference with `resolve_gdn_state_slots`.")
+        slots = None
+        if mamba_state_indices is not None:
+          state_indices = truncate_sharded_tensor(
+              mamba_state_indices.astype(jnp.int32),
+              padded_num_reqs_per_dp,
+              dp_size,
+          )
+          read_state_indices = state_indices
+        else:
+          state_indices, read_state_indices = self._mamba_block_table_slots(
+              attention_metadata,
+              seq_lens,
+              query_start_loc,
+              mamba_block_size,
+              padded_num_reqs_per_dp,
+              dp_size,
+              local_rows=local_rows,
+          )
+        kernel_kwargs = {"read_state_indices": read_state_indices}
 
       (
           new_conv_state_paged,
@@ -1442,8 +1441,12 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           self.head_v_dim,
           cfg.gdn_conv_kernel_dim,
           mesh=self.mesh,
-          read_state_indices=read_state_indices,
+          **kernel_kwargs,
       )
+      if slots is not None:
+        new_conv_state_paged, new_recurrent_state_paged = slots.apply_boundary_copies(
+            new_conv_state_paged, new_recurrent_state_paged, self.mesh
+        )
 
       # Reshape GDN output and apply gated norm + out projection.
       gdn_output = gdn_output.reshape(batch, seq_len, self.num_v_heads, self.head_v_dim)

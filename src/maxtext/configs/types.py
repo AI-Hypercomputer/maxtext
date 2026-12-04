@@ -5139,6 +5139,22 @@ class VLLM(BaseModel):
   )
   stop_strings: Optional[list[str]] = Field(None, description="List of stop strings for vLLM decoding.")
   vllm_additional_config: dict[str, Any] = Field(default_factory=dict, description="Additional vLLM config options.")
+  vllm_num_spec_tokens: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Number of speculative draft tokens configured in vLLM (`speculative_config.num_speculative_tokens`). "
+          "Set by the vLLM adapter so GDN and batched RPA layers size verify windows accordingly."
+      ),
+  )
+  mtp_hf_checkpoint_path: str = Field(
+      "",
+      description=(
+          "Optional HuggingFace checkpoint path (local dir, HF repo ID, or gs:// URI) containing `mtp.*` "
+          "safetensors weights for standalone MaxText MTP drafting when the target model uses a dummy or "
+          "separate checkpoint."
+      ),
+  )
   vllm_hf_overrides: dict[str, Any] = Field(
       default_factory=dict,
       description="Overrides for HuggingFace model config for MaxText model.",

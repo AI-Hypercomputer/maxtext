@@ -19,6 +19,7 @@ from tpu_inference.logger import init_logger
 from tpu_inference.models.common.model_loader import register_model
 from maxtext.integration.vllm.hybrid_cache_utils import tpu_inference_supports_jax_hybrid_models
 from .adapter import MaxTextForCausalLM
+from .mtp import MaxTextMTPForCausalLM
 from .multimodal import get_multimodal_handler
 
 
@@ -43,6 +44,7 @@ def register(config=None):
     logger.info("Setting supports_multimodal = True for %s", model_name)
 
   register_model("MaxTextForCausalLM", MaxTextForCausalLM)
+  register_model("MaxTextMTPForCausalLM", MaxTextMTPForCausalLM)
 
   # Dynamically apply runtime compatibility patches when registering the adapter
   # pylint: disable=import-outside-toplevel

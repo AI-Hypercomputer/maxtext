@@ -89,7 +89,7 @@ def next_power_of_two(x: int) -> int:
   return 1 << (x - 1).bit_length()
 
 
-def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters:
+def generate_maxtext_config(vllm_config: VllmConfig, *, is_draft_model: bool = False) -> pyconfig.HyperParameters:
   """Generates a MaxText configuration from a vLLM configuration.
 
   This function takes a vLLM configuration object and translates relevant
@@ -215,6 +215,17 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
   if is_mamba_prefix_caching_enabled(cache_config, getattr(vllm_config, "model_config", None)):
     overrides["gdn_mamba_block_size"] = cache_config.block_size
 
+  # Propagate speculative token count so GDN and batched RPA size verify windows properly.
+  spec_config = getattr(vllm_config, "speculative_config", None)
+  num_spec_tokens = getattr(spec_config, "num_speculative_tokens", 0) if spec_config is not None else 0
+  if isinstance(num_spec_tokens, int) and num_spec_tokens > 0:
+    overrides.setdefault("vllm_num_spec_tokens", num_spec_tokens)
+
+  if is_draft_model:
+    # Standalone MTP draft model builds only MultiTokenPredictionBlock (never restores trunk weights).
+    overrides["mtp_num_layers"] = 1
+    overrides["load_parameters_path"] = ""
+
   maxtext_config = pyconfig.initialize(argv_list, **overrides)
   return maxtext_config
 
@@ -252,6 +263,21 @@ def _maxtext_config_for(vllm_config: VllmConfig) -> pyconfig.HyperParameters:
   except TypeError:
     _MAXTEXT_CONFIG_BY_VLLM_CONFIG[config_id] = (None, vllm_config, maxtext_config)
   return maxtext_config
+
+
+def _should_normalize_hidden_in_call(
+    model: nnx.Module | None,
+    maxtext_config: pyconfig.HyperParameters,
+    vllm_config: VllmConfig | None,
+) -> bool:
+  """Returns whether ``MaxTextForCausalLM.__call__`` applies final decoder_norm to ``hidden``."""
+  spec_config = getattr(vllm_config, "speculative_config", None)
+  if getattr(spec_config, "method", None) != "mtp":
+    return False
+  if getattr(maxtext_config, "use_m3_model", False):
+    return False
+  decoder = getattr(model, "decoder", None)
+  return decoder is not None and (hasattr(decoder, "apply_decoder_norm") or hasattr(decoder, "decoder_norm"))
 
 
 class MaxTextForCausalLM(nnx.Module):
@@ -472,7 +498,29 @@ class MaxTextForCausalLM(nnx.Module):
         kv_caches = scatter_layer_kv_caches(kv_caches, layer_kv_caches, physical_indices)
 
       # To be compatible with vLLM, we reshape to (batch * seq, dim).
-      hidden = hidden.reshape((-1, hidden.shape[-1]))
+      spec_config = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
+      spec_method = getattr(spec_config, "method", None) if spec_config is not None else None
+      if _should_normalize_hidden_in_call(self.model, self.maxtext_config, getattr(self, "vllm_config", None)):
+        # Normalize once here so `hidden` matches tpu-inference's post-norm MTP
+        # contract without allocating a duplicate aux tensor; compute_logits
+        # passes normalize_y=False to avoid double normalization.
+        decoder = self.model.decoder
+        if hasattr(decoder, "apply_decoder_norm"):
+          hidden = decoder.apply_decoder_norm(hidden)
+        else:
+          hidden = decoder.decoder_norm(hidden)
+        hidden = hidden.reshape((-1, hidden.shape[-1]))
+      else:
+        hidden = hidden.reshape((-1, hidden.shape[-1]))
+        if spec_method == "mtp":
+          decoder = getattr(self.model, "decoder", None)
+          if decoder is not None and hasattr(decoder, "decoder_norm"):
+            normed_hidden = decoder.decoder_norm(hidden)
+            aux_hidden_states = [normed_hidden.reshape((-1, normed_hidden.shape[-1]))]
+          else:
+            aux_hidden_states = [hidden]
+        elif spec_method in ("eagle", "eagle3", "dflash", "dspark"):
+          aux_hidden_states = [hidden]
 
     return kv_caches, hidden, aux_hidden_states, expert_indices
 
@@ -560,7 +608,12 @@ class MaxTextForCausalLM(nnx.Module):
       y = jnp.expand_dims(hidden_states, axis=1)
 
       # Compute logits using the MaxText decoder's output head
-      logits = self.model.decoder.apply_output_head(self.model.token_embedder, y, True, self.model_mode)
+      if _should_normalize_hidden_in_call(self.model, self.maxtext_config, getattr(self, "vllm_config", None)):
+        logits = self.model.decoder.apply_output_head(
+            self.model.token_embedder, y, True, self.model_mode, normalize_y=False
+        )
+      else:
+        logits = self.model.decoder.apply_output_head(self.model.token_embedder, y, True, self.model_mode)
 
       # Reshape back to (num_tokens, vocab_size)
       return logits.squeeze(1)
@@ -786,22 +839,29 @@ def patch_vllm_hybrid_model_config():
 
 
 def patch_pallas_tpu_reciprocal():
-  """Exposes `pl.reciprocal` as `pltpu.reciprocal` on JAX versions that lack it.
+  """Shims JAX >= 0.11.2 `jax.experimental.pallas.tpu` symbols on older JAX releases.
 
-  tpu-inference switched its Pallas kernels from `pl.reciprocal` to `pltpu.reciprocal`
-  (vllm-project/tpu-inference#3810), which JAX only exports starting from v0.11.2. With the
-  JAX 0.11.0 pinned for post-training, kernels that reach that call (e.g. the head_dim=64
-  ragged paged attention kernel used by gpt-oss) fail at trace time with
-  `AttributeError: module 'jax.experimental.pallas.tpu' has no attribute 'reciprocal'`.
-  In both JAX versions the function is `jax._src.pallas.primitives.reciprocal`; only its
-  public export moved, so the alias does not change kernel behavior.
+  tpu-inference switched its Pallas kernels to `pltpu.{reciprocal, DeviceIdType,
+  semaphore_signal, semaphore_wait, annotate}` (e.g. vllm-project/tpu-inference#3810),
+  which JAX only exports on `jax.experimental.pallas.tpu` starting from v0.11.2. With
+  JAX 0.11.0 pinned for post-training, kernels that reference these attributes fail at
+  trace time with `AttributeError`. This aliases `reciprocal`, `DeviceIdType`,
+  `semaphore_signal`, and `semaphore_wait` from `jax.experimental.pallas` onto `pltpu`
+  when absent, and installs a no-op `pltpu.annotate(ref, **kwargs) -> ref` shim.
 
   TODO: Remove once post-training moves to JAX >= 0.11.2.
   """
-  if hasattr(pltpu, "reciprocal") or not hasattr(pl, "reciprocal"):
-    return
-  pltpu.reciprocal = pl.reciprocal
-  max_logging.log("Aliased pltpu.reciprocal to pl.reciprocal for JAX < 0.11.2 compatibility.")
+  import warnings  # pylint: disable=import-outside-toplevel
+
+  with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    for attr in ("reciprocal", "DeviceIdType", "semaphore_signal", "semaphore_wait"):
+      if not hasattr(pltpu, attr) and hasattr(pl, attr):
+        setattr(pltpu, attr, getattr(pl, attr))
+        max_logging.log(f"Aliased pltpu.{attr} to pl.{attr} for JAX < 0.11.2 compatibility.")
+    if not hasattr(pltpu, "annotate"):
+      pltpu.annotate = lambda ref, **kwargs: ref
+      max_logging.log("Added no-op pltpu.annotate shim for JAX < 0.11.2 compatibility.")
 
 
 def patch_raiden_worker_h2d():

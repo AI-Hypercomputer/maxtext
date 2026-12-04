@@ -7093,7 +7093,10 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
     )
     attention_metadata = types.SimpleNamespace(
         padded_num_reqs=1,
-        mamba_state_indices=jnp.array([1, 101, 102], dtype=jnp.int32),
+        mamba=types.SimpleNamespace(
+            state_indices=jnp.array([1, 101, 102], dtype=jnp.int32),
+            read_offsets=None,
+        ),
         query_start_loc=jnp.array([0, 1, 101, 201], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0, 1], dtype=jnp.int32),
         seq_lens=jnp.array([1, 101, 102], dtype=jnp.int32),

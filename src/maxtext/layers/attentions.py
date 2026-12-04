@@ -1276,6 +1276,11 @@ class Attention(nnx.Module):
       )
       return output, kv_cache
 
+    num_spec_tokens = self.config.vllm_num_spec_tokens
+    rpa_kwargs: dict[str, Any] = {"update_kv_cache": update_kv_cache}
+    if num_spec_tokens > 0:
+      rpa_kwargs["decode_query_size"] = num_spec_tokens + 1
+
     output, kv_cache = rpa_ops(
         self.mesh,
         query,
@@ -1292,7 +1297,7 @@ class Attention(nnx.Module):
         q_scale,
         k_scale,
         v_scale,
-        update_kv_cache=update_kv_cache,
+        **rpa_kwargs,
     )
     return output, kv_cache
 
