@@ -1588,6 +1588,18 @@ def _identity_preprocessing(dataset):
   return dataset
 
 
+def _token_pipeline(cfg, tokens=lambda i: np.full((3,), i + 1, dtype=np.int32)):
+  """A pretraining-style `preprocessing_fn`: element `i` becomes `tokens(i)` (inputs and targets), packed per `cfg`."""
+
+  def pipeline(dataset, local_batch_size=None):
+    dataset = dataset.map(lambda i: {"inputs": tokens(i), "targets": tokens(i)})
+    return data_processing_utils.format_and_batch(
+        dataset, cfg, local_batch_size, 0, ("inputs", "targets"), None, elastic=True
+    )
+
+  return pipeline
+
+
 def _make_colocated_remote_iterators(testcase, get_ds_fn, preprocessing_fn, global_shape):
   """Builds one `RemoteIterator` per colocated process over a simulated 3-host mesh."""
   devices = [mock.Mock(process_index=p) for p in (1, 2, 3, 1, 2, 3)]
@@ -1741,10 +1753,15 @@ class GrainElasticVirtualShardTest(parameterized.TestCase):
       grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
           ds, _elastic_cfg(4), _identity_preprocessing, 0, 1, mp_opts=grain.MultiprocessingOptions(num_workers=1)
       )
-    with self.assertRaisesRegex(ValueError, "constant_padded"):
-      grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
-          ds, _elastic_cfg(4, logical_global_batch_size_to_load=2), _identity_preprocessing, 0, 1
-      )
+    # A padded logical batch over 4 shards: P divisible by 4 and 4 <= L <= P, so every shard has a real row per step.
+    ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+        grain.MapDataset.range(16), 4, 4, 1, 1
+    )
+    for physical, logical in ((8, 2), (6, 4), (8, 12)):
+      with self.assertRaisesRegex(ValueError, r"number of data-loading shards \(4\)"):
+        grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
+            ds, _elastic_cfg(physical, logical_global_batch_size_to_load=logical), _identity_preprocessing, 0, 4
+        )
 
   def test_finite_restore_and_short_last_batch(self):
     def make(shard_count):
@@ -1767,21 +1784,91 @@ class GrainElasticVirtualShardTest(parameterized.TestCase):
     )
     (it,) = self._make_hosts(short_ds, shard_count=1, global_batch=4)
     self.assertEqual([len(b) for b in it], [4, 4])
+    # Padded: 3 real rows and 1 zero row per step; the last step, with 1 of its 3 rows left, is dropped.
+    (it,) = self._make_hosts(short_ds, 1, 4, cfg=_elastic_cfg(4, logical_global_batch_size_to_load=3))
+    batches = list(it)
+    self.assertEqual([b.tolist()[3:] for b in batches], [[0], [0], [0]])
+    self.assertLen({x for b in batches for x in b[:3].tolist()}, 9)
+
+  def test_padded_logical_batch_rotates_real_rows_and_pads_zero_rows(self):
+    """Each host reads its share of the logical batch (packed into ceil(L / S) bins) and pads with zero rows."""
+    logical, physical, shard_count = 10, 16, 4  # The 4 hosts read 3, 3, 2, 2 rows, rotating each step.
+    cfg = _elastic_cfg(
+        physical,
+        logical_global_batch_size_to_load=logical,
+        packing=True,
+        grain_packing_type="first_fit",
+        max_target_length=8,
+        max_segments_per_seq=None,
+    )
+    ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+        grain.MapDataset.range(1000), shard_count, shard_count, 1, 2
+    )
+    pack = grain.experimental.FirstFitPackIterDataset
+    with mock.patch.object(data_processing_utils.grain.experimental, "FirstFitPackIterDataset", wraps=pack) as packer:
+      hosts = self._make_hosts(ds, shard_count, physical, preprocessing_fn=_token_pipeline(cfg), cfg=cfg)
+    self.assertEqual({c.kwargs["num_packing_bins"] for c in packer.call_args_list}, {3})
+    host_rows, row_ids = [0] * shard_count, []
+    for _ in range(shard_count):
+      step_rows = 0
+      for h, it in enumerate(hosts):
+        batch = next(it)
+        real = np.any(batch["inputs_segmentation"] > 0, axis=1)
+        n = int(real.sum())
+        self.assertEqual(batch["inputs"].shape, (physical // shard_count, 8))
+        np.testing.assert_array_equal(real, np.arange(len(real)) < n)  # Real rows first, then zero rows.
+        self.assertFalse(any(np.any(v[n:]) for v in batch.values()))
+        host_rows[h] += n
+        step_rows += n
+        row_ids += [set(row[row > 0].tolist()) for row in batch["inputs"][:n]]
+      self.assertEqual(step_rows, logical)
+    self.assertEqual(host_rows, [logical] * shard_count)  # Over shard_count steps, every host reads as many rows.
+    all_ids = [i for ids in row_ids for i in ids]
+    self.assertLen(set(all_ids), len(all_ids))  # No example is read twice.
+
+  def test_padded_shard_states_restore_with_another_host_count(self):
+    """3 -> 2 -> 3 hosts, each count with its own physical batch for a logical batch of 10, without duplicates."""
+    logical = 10
+
+    def make(shard_count, physical):
+      ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+          grain.MapDataset.range(1, 10_000), 6, shard_count, 1, 2
+      )
+      cfg = _elastic_cfg(physical, logical_global_batch_size_to_load=logical)
+      return self._make_hosts(ds, shard_count, physical, cfg=cfg)
+
+    def read(hosts, steps):
+      seen = []
+      for _ in range(steps):
+        batches = [next(it) for it in hosts]
+        # The hosts rotate in lockstep, so each step holds exactly the logical batch (9 if a host were a step off).
+        self.assertEqual(sum(int(np.count_nonzero(b)) for b in batches), logical)
+        seen += [int(x) for b in batches for x in b if x]
+      return seen
+
+    def move_shard_states(old_hosts, new_hosts):
+      shard_states = {k: v for it in old_hosts for k, v in it.get_shard_states().items()}
+      for h, it in enumerate(new_hosts):
+        it.set_shard_states({k: v for k, v in shard_states.items() if k % len(new_hosts) == h})
+
+    three = make(3, 12)
+    seen = read(three, 2)
+    two = make(2, 14)
+    move_shard_states(three, two)
+    seen += read(two, 3)
+    three_again = make(3, 15)
+    next(three_again[0])  # Past the checkpoint, as before a rollback: the restore puts host 0 back at step 0.
+    move_shard_states(two, three_again)
+    seen += read(three_again, 2)
+    self.assertLen(seen, 7 * logical)
+    self.assertLen(set(seen), len(seen))
 
   def test_packed_colocated_hosts_use_their_mesh_host_count(self):
     cfg = _elastic_cfg(12, packing=True, grain_packing_type="first_fit", max_target_length=8, max_segments_per_seq=None)
-
-    def packing_pipeline(dataset, local_batch_size=None):
-      dataset = dataset.map(lambda i: {"inputs": np.arange(1, 2 + i % 5, dtype=np.int32)})
-      dataset = dataset.map(lambda x: {"inputs": x["inputs"], "targets": x["inputs"]})
-      return data_processing_utils.format_and_batch(
-          dataset, cfg, local_batch_size, 0, ("inputs", "targets"), None, elastic=True
-      )
-
     preprocessing_fn = functools.partial(
         grain_data_processing._make_elastic_iterator,  # pylint: disable=protected-access
         config=cfg,
-        preprocessing_fn=packing_pipeline,
+        preprocessing_fn=_token_pipeline(cfg, lambda i: np.arange(1, 2 + i % 5, dtype=np.int32)),
     )
 
     def get_ds_fn(dataloading_host_index, dataloading_host_count):
@@ -1806,13 +1893,7 @@ class GrainElasticVirtualShardTest(parameterized.TestCase):
   )
   def test_packed_shard_states_restore_with_another_host_count(self, packing_type, before, after):
     cfg = _elastic_cfg(8, packing=True, grain_packing_type=packing_type, max_target_length=8, max_segments_per_seq=None)
-
-    def packing_pipeline(dataset, local_batch_size=None):
-      dataset = dataset.map(lambda i: {"inputs": np.full((3,), int(i) + 1, dtype=np.int32)})
-      dataset = dataset.map(lambda x: {"inputs": x["inputs"], "targets": x["inputs"]})
-      return data_processing_utils.format_and_batch(
-          dataset, cfg, local_batch_size, 0, ("inputs", "targets"), None, elastic=True
-      )
+    packing_pipeline = _token_pipeline(cfg)
 
     def read_tokens(hosts, steps):
       tokens = []

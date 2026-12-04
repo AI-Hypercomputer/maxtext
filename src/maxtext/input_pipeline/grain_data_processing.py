@@ -697,8 +697,8 @@ def pretrain_preprocessing_pipeline(
   """Use grain pipeline to pre-process the dataset and return iterators for pretrain
 
   When `elastic` is True, leaves the output unbatched and without multiprocessing for grain's `ElasticIterator`.
-  `local_batch_size` overrides the per-host batch size; `_make_elastic_iterator` passes the batch each host gets from
-  `ElasticIterator`, which sets the number of packing bins.
+  `local_batch_size` overrides the per-host batch size; `_make_elastic_iterator` passes the most real rows each host
+  reads per step from `ElasticIterator`, which sets the number of packing bins.
   """
   if config.grain_file_type in ("mmap", "mmap_npy"):
     assert len(data_columns) == 1, (
@@ -1146,9 +1146,19 @@ class _PaddedElasticIterator(ElasticIterator):
     super().set_state({"global_next_index": steps * self._global_batch_size})
 
 
+# TODO(aireenmei): Remove _IterDatasetElasticIterator once Grain fixes ElasticIterator.close().
+class _IterDatasetElasticIterator(ElasticIterator):
+  """`ElasticIterator` over an IterDataset whose `close` closes the base iterator."""
+
+  def close(self) -> None:
+    # Grain's `ElasticIterator.close` looks for the wrong attribute name and leaves the base iterator open.
+    if (it := self.__dict__.pop("base_iterator", None)) is not None:
+      it.close()
+
+
 # TODO(aireenmei): Remove _DropRemainderElasticIterator once Grain supports drop_remainder=True on
-# ElasticIterDatasetIterator and fixes ElasticIterator.close().
-class _DropRemainderElasticIterator(ElasticIterator):
+# ElasticIterDatasetIterator.
+class _DropRemainderElasticIterator(_IterDatasetElasticIterator):
   """`ElasticIterator` over an IterDataset that ends at a partial batch, as the MapDataset form does.
 
   Over an IterDataset, Grain batches with `drop_remainder=False`, so the last batch of a finite run can be short and
@@ -1166,10 +1176,52 @@ class _DropRemainderElasticIterator(ElasticIterator):
       raise StopIteration
     return batch
 
-  def close(self) -> None:
-    # Grain's `ElasticIterator.close` looks for the wrong attribute name and leaves the base iterator open.
-    if (it := self.__dict__.pop("base_iterator", None)) is not None:
-      it.close()
+
+class _PaddedIterDatasetElasticIterator(_IterDatasetElasticIterator):
+  """`ElasticIterator` over an IterDataset that pads `logical_batch_size` steps up to `physical_batch_size`.
+
+  Grain batches nothing (`global_batch_size=0`) and keeps its per-virtual-shard state. Row `n` of the logical row stream
+  goes to host `n % shard_count`, so at step `t` host `h` reads `len(range((h - t * L) % S, L, S))` real rows: `L` in
+  total per step, and the same number per host over any `S` steps. Its batch is those rows followed by zero rows (zero
+  segmentation, so they carry no loss) up to `physical_batch_size // S`. All hosts restart the rotation at step 0 when
+  their shard states are restored.
+  """
+
+  def __init__(
+      self,
+      ds: grain.IterDataset,
+      *,
+      logical_batch_size: int,
+      physical_batch_size: int,
+      shard_options: grain.ShardOptions,
+      **kwargs,
+  ):
+    shard_count = shard_options.shard_count
+    if physical_batch_size % shard_count or not shard_count <= logical_batch_size <= physical_batch_size:
+      raise ValueError(
+          f"The physical global batch ({physical_batch_size}) must be divisible by the number of data-loading shards"
+          f" ({shard_count}), and the logical global batch ({logical_batch_size}) between the two: every shard needs"
+          " a real row in each step to shape its padding."
+      )
+    self._logical_batch_size = logical_batch_size
+    self._host_batch_size = physical_batch_size // shard_count
+    self._step = 0
+    # Grain skips batching in ElasticIterDatasetIterator when global_batch_size <= 0; unit tests guard this.
+    super().__init__(ds, global_batch_size=0, shard_options=shard_options, **kwargs)
+
+  def __next__(self):
+    shard_index, shard_count = self.shard_options.shard_index, self.shard_options.shard_count
+    first = (shard_index - self._step * self._logical_batch_size) % shard_count
+    read = super().__next__
+    # A finite epoch that ends within the step raises StopIteration here and drops the partial step.
+    rows = [read() for _ in range(first, self._logical_batch_size, shard_count)]
+    rows += [jax.tree.map(np.zeros_like, rows[0])] * (self._host_batch_size - len(rows))
+    self._step += 1
+    return jax.tree.map(lambda *xs: np.stack(xs), *rows)
+
+  def set_shard_states(self, shard_states) -> None:
+    super().set_shard_states(shard_states)
+    self._step = 0
 
 
 def _elastic_multiprocessing_options(config):
@@ -1223,7 +1275,7 @@ def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, 
   cover every data replica, so its global batch is that of all replicas.
 
   If `preprocessing_fn` returns an IterDataset (packing or a mixture over virtual shards), the iterator keeps one
-  state per virtual shard; Grain does not support multiprocessing or a padded logical batch for it.
+  state per virtual shard; Grain does not support multiprocessing for it, and a padded logical batch is padded per host.
   """
   physical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, config.global_batch_size_to_load)
   logical_batch_size = (
@@ -1237,8 +1289,8 @@ def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, 
   )
   preprocessing_kwargs = {}
   if config.packing:
-    # Pack into as many bins as the rows this host reads per step, for the host count it is given.
-    preprocessing_kwargs["local_batch_size"] = physical_batch_size // shard_options.shard_count
+    # Pack into as many bins as the most real rows this host reads per step, for the host count it is given.
+    preprocessing_kwargs["local_batch_size"] = math.ceil(logical_batch_size / shard_options.shard_count)
   ds = preprocessing_fn(dataset=dataset, **preprocessing_kwargs)
   read_options = grain.ReadOptions(
       num_threads=config.grain_num_threads,
@@ -1251,9 +1303,12 @@ def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, 
           " processes yet; set grain_worker_count=0."
       )
     if logical_batch_size != physical_batch_size:
-      raise ValueError(
-          "grain's ElasticIterator over an IterDataset (packing or a dataset mixture) does not support a padded"
-          " logical batch (elastic_global_batch_size_mode='constant_padded')."
+      return _PaddedIterDatasetElasticIterator(
+          ds,
+          logical_batch_size=logical_batch_size,
+          physical_batch_size=physical_batch_size,
+          shard_options=shard_options,
+          read_options=read_options,
       )
     return _DropRemainderElasticIterator(
         ds, global_batch_size=physical_batch_size, shard_options=shard_options, read_options=read_options
