@@ -20,6 +20,7 @@ import contextlib
 import dataclasses
 import functools
 import os
+import sys
 import types
 from typing import Any
 from unittest import mock
@@ -80,6 +81,20 @@ class DummyStatefulNNXModel(nnx.Module):
   def __init__(self):
     self.weights = nnx.Param(jnp.array([1.0, 2.0]))
     self.calls = nnx.BatchStat(jnp.array(0.0))
+
+
+class _TestRouterBiasVar(nnx.Variable):
+  """Custom non-Param variable mirroring MoE router bias state."""
+
+
+class _DropoutStatefulNNXModel(nnx.Module):
+  """Minimal NNX model carrying Param, RngState (dropout), BatchStat, and a custom Variable."""
+
+  def __init__(self, seed: int = 0):
+    self.weights = nnx.Param(jnp.array([1.0, -2.0, 0.5, 1.5], dtype=jnp.float32))
+    self.dropout = nnx.Dropout(rate=0.5, rngs=nnx.Rngs(dropout=seed))
+    self.calls = nnx.BatchStat(jnp.array(0.0, dtype=jnp.float32))
+    self.router_bias = _TestRouterBiasVar(jnp.array([0.1, -0.2, 0.3, -0.4], dtype=jnp.float32))
 
 
 @struct.dataclass(frozen=True, kw_only=True)
@@ -914,6 +929,157 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     mock_orbax_mgr.save_checkpointables_async.assert_not_called()
     self.assertIsNone(t._checkpoint_manager._in_flight_step)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+  def test_async_save_pins_non_param_refs_until_on_complete(self):
+    model = _DropoutStatefulNNXModel(seed=7)
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    callbacks = []
+    fake_response = mock.MagicMock()
+    fake_response.on_complete.side_effect = callbacks.append
+    mock_orbax_mgr.save_checkpointables_async.return_value = fake_response
+
+    _, non_params_before = nnx.split_state(nnx.state(model), nnx.Param, ...)
+    old_non_param_refs = jax.tree.leaves(non_params_before)
+    param_array = model.weights.get_value()
+    # Expect 4 non-Param leaves: dropout RNG key, dropout RNG counter, BatchStat, and custom bias.
+    self.assertLen(old_non_param_refs, 4)
+
+    self.assertTrue(t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model)))
+    pinned = t._checkpoint_manager._in_flight_non_param_refs
+    self.assertLen(pinned, 4)
+    self.assertEqual({id(x) for x in pinned}, {id(x) for x in old_non_param_refs})
+    self.assertNotIn(id(param_array), {id(x) for x in pinned})
+    self.assertLen(callbacks, 1)
+
+    # Simulate fwd_bwd replacing every non-Param buffer on the live model.
+    replacement = _DropoutStatefulNNXModel(seed=99)
+    _, new_non_params = nnx.split_state(nnx.state(replacement), nnx.Param, ...)
+    nnx.update(model, new_non_params)
+
+    refcounts_while_pinned = [sys.getrefcount(x) for x in old_non_param_refs]
+    callbacks[0](True)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+    refcounts_after_complete = [sys.getrefcount(x) for x in old_non_param_refs]
+    for before, after in zip(refcounts_while_pinned, refcounts_after_complete):
+      self.assertEqual(after, before - 1)
+
+  def test_async_save_releases_refs_on_failure_and_ignores_stale_callback(self):
+    model = _DropoutStatefulNNXModel(seed=3)
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    callbacks = []
+
+    def _fake_async_save(*args, **kwargs):
+      del args, kwargs
+      resp = mock.MagicMock()
+      resp.on_complete.side_effect = callbacks.append
+      return resp
+
+    mock_orbax_mgr.save_checkpointables_async.side_effect = _fake_async_save
+
+    t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model))
+    self.assertLen(t._checkpoint_manager._in_flight_non_param_refs, 4)
+
+    # Background save failure: on_complete does not fire, so wait_until_finished must release refs.
+    mock_orbax_mgr.wait.side_effect = RuntimeError("storage error")
+    with self.assertRaisesRegex(RuntimeError, "storage error"):
+      t._checkpoint_manager.wait_until_finished()
+    self.assertIsNone(t._checkpoint_manager._in_flight_step)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+    # Start a second save with fresh non-Param buffers; firing step 1's stale callback must not clear step 2.
+    mock_orbax_mgr.wait.side_effect = None
+    _, step2_non_params = nnx.split_state(nnx.state(_DropoutStatefulNNXModel(seed=11)), nnx.Param, ...)
+    nnx.update(model, step2_non_params)
+    step2_refs = jax.tree.leaves(step2_non_params)
+    t._checkpoint_manager.save_checkpoint(step=2, checkpoint_state=checkpointing.CheckpointState(model))
+    self.assertEqual({id(x) for x in t._checkpoint_manager._in_flight_non_param_refs}, {id(x) for x in step2_refs})
+
+    callbacks[0](True)
+    self.assertLen(t._checkpoint_manager._in_flight_non_param_refs, 4)
+    callbacks[1](True)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+  def test_async_save_param_only_model_skips_pinning(self):
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    fake_response = mock.MagicMock()
+    mock_orbax_mgr.save_checkpointables_async.return_value = fake_response
+
+    self.assertTrue(
+        t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(DummyNNXModel()))
+    )
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+    fake_response.on_complete.assert_not_called()
+
+  def test_async_checkpoint_exact_resume_preserves_dropout_and_non_param_state(self):
+    ckpt_dir = self.create_tempdir().full_path
+    dummy_mesh = self.mock_from_pretrained.return_value[1]
+    payload = DummyPayload(token_ids=jnp.ones((2, 2)), token_mask=jnp.ones((2, 2)))
+
+    def dropout_loss_fn(mdl, cfg, batch, *_, is_train=True):
+      del cfg, batch, is_train
+      dropped = mdl.dropout(mdl.weights[...] + mdl.router_bias[...], deterministic=False)
+      mdl.calls[...] = mdl.calls[...] + 1.0
+      mdl.router_bias[...] = mdl.router_bias[...] + 0.05
+      return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(dropped**2), denominator=jnp.array(1.0)), {}
+
+    # Uninterrupted run: step 1 -> async save at step 1 -> step 2 immediately.
+    self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
+    cfg_a = self.setup_config(
+        enable_checkpointing=True,
+        async_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        save_checkpoint_on_completion=False,
+    )
+    engine_a = maxtext_engine.MaxTextTrainingEngine(cfg_a)
+    self.addCleanup(engine_a.close)
+    engine_a.with_loss_fn(dropout_loss_fn)
+    engine_a.compile(payload)
+
+    engine_a.fwd_bwd(payload)
+    engine_a.update()
+    w_step1 = np.array(engine_a.model.weights[...])
+    count_step1 = int(engine_a.model.dropout.rngs.count[...])
+    self.assertGreater(count_step1, 0)
+
+    engine_a.save_checkpoint(step=1, force=True)
+    # Step 2 replaces all non-Param state immediately while step 1's async save may still be in flight.
+    engine_a.fwd_bwd(payload)
+    engine_a.update()
+    engine_a._checkpoint_manager.wait_until_finished()
+
+    w_uninterrupted = np.array(engine_a.model.weights[...])
+    calls_uninterrupted = float(engine_a.model.calls[...])
+    bias_uninterrupted = np.array(engine_a.model.router_bias[...])
+    count_uninterrupted = int(engine_a.model.dropout.rngs.count[...])
+    self.assertFalse(np.allclose(w_uninterrupted, w_step1))
+
+    # Resumed run: fresh model -> restore step 1 -> step 2 must match uninterrupted run bit-for-bit.
+    self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
+    cfg_b = self.setup_config(
+        enable_checkpointing=True,
+        async_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        save_checkpoint_on_completion=False,
+    )
+    engine_b = maxtext_engine.MaxTextTrainingEngine(cfg_b)
+    self.addCleanup(engine_b.close)
+    engine_b.with_loss_fn(dropout_loss_fn)
+    engine_b.restore_checkpoint(step=1)
+    self.assertEqual(int(engine_b.model.dropout.rngs.count[...]), count_step1)
+    self.assertEqual(float(engine_b.model.calls[...]), 1.0)
+
+    engine_b.compile(payload)
+    engine_b.fwd_bwd(payload)
+    engine_b.update()
+
+    np.testing.assert_array_equal(np.array(engine_b.model.weights[...]), w_uninterrupted)
+    self.assertEqual(float(engine_b.model.calls[...]), calls_uninterrupted)
+    np.testing.assert_array_equal(np.array(engine_b.model.router_bias[...]), bias_uninterrupted)
+    self.assertEqual(int(engine_b.model.dropout.rngs.count[...]), count_uninterrupted)
 
   def test_save_checkpoint_skips_if_already_saved(self):
     mock_config = self.setup_config(enable_checkpointing=True)
