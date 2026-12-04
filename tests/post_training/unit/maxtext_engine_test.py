@@ -314,7 +314,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       t.fwd_bwd(payload)
       t.update()
 
-    self.assertIsNotNone(t._params_pure, "the pure-state cache fell back to re-splitting the graph")
+    self.assertIsNotNone(t._params_pure, "the pure-state cache was unexpectedly cleared")
     # `nnx.update` is the publish barrier: the live module must track the cache.
     self.assertEqual(float(t.model.calls.value), 2.0)
     self.assertGreater(float(np.abs(np.asarray(t.model.weights.value) - before).max()), 0.0)
@@ -2376,14 +2376,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.fwd_bwd(DummyPayload())
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([24.0, 24.0]), rtol=1e-5)
 
-  def test_uncomparable_static_arguments_warn_once(self):
-    """An uncomparable static argument recompiles every step, and says so once.
-
-    Failing towards recompilation is right for correctness, but its cost is unbounded: if
-    the comparison always raises, every fwd_bwd recompiles. XLA's cache can disguise that
-    as merely a slow run, so it must be diagnosable -- and warning per step would itself
-    be the noise.
-    """
+  def test_uncomparable_static_arguments_raise_type_error(self):
+    """An uncomparable static loss argument fails fast instead of triggering per-step recompiles."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
     def _loss_fn(model, tokens, algo_config):
@@ -2394,9 +2388,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       )
 
     t.with_loss_fn(_loss_fn)
-    # A fresh object per call holding an array: equality compares elementwise, so bool()
-    # is ambiguous. Reusing one instance would short-circuit on identity and stay
-    # comparable, which is why today's functools.partial adapter is unaffected.
     t.with_gen_model_input_fn(
         lambda payload: {
             "tokens": payload.token_ids,
@@ -2405,26 +2396,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     t.compile(DummyPayload())
 
-    with self.assertLogs(level="WARNING") as logs:
-      for _ in range(3):
-        t.fwd_bwd(DummyPayload())
+    with self.assertRaisesRegex(TypeError, "Static loss arguments") as fwd_ctx:
+      t.fwd_bwd(DummyPayload())
+    self.assertIsInstance(fwd_ctx.exception.__cause__, ValueError)
 
-    matching = [line for line in logs.output if "Could not compare" in line]
-    self.assertLen(matching, 1, f"expected exactly one warning, got {len(matching)}")
-    self.assertIn("recompile on EVERY fwd_bwd", matching[0])
-    # Names the culprit. The halves are compared separately precisely so that a
-    # badly-behaved treedef cannot be reported as the caller's static arguments.
-    self.assertIn("static loss arguments", matching[0])
-    # Correctness is unaffected: it still recompiles rather than reusing a stale kernel.
-    self.assertTrue(t._compiled)
+    with self.assertRaisesRegex(TypeError, "Static loss arguments") as eval_ctx:
+      t.eval_step(DummyPayload())
+    self.assertIsInstance(eval_ctx.exception.__cause__, ValueError)
 
-  def test_uncomparable_batch_structure_is_reported_as_structure(self):
-    """A structural comparison failure must not be blamed on static loss arguments.
-
-    The signature is one tuple, so comparing it whole would funnel any misbehaving
-    treedef or shape entry into the static-argument message and send a reader looking at
-    their `gen_model_input_fn` for a fault that is not there.
-    """
+  def test_uncomparable_batch_structure_propagates_without_static_arg_message(self):
+    """A structural signature comparison error propagates directly without blaming static arguments."""
 
     class _Hostile:
       # `__eq__`, not `__ne__`: tuple comparison probes its elements with `==`.
@@ -2436,16 +2417,101 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     t = self._engine_with_mixed_batch(types.SimpleNamespace(beta=0.0))
     t.compile(DummyPayload())
-    # Corrupt only the structural half; the static half stays perfectly comparable.
     t._compiled_signature = (_Hostile(), (), t._compiled_signature[2])
 
-    with self.assertLogs(level="WARNING") as logs:
+    with self.assertRaisesRegex(ValueError, "hostile structural comparison"):
       t.fwd_bwd(DummyPayload())
 
-    matching = [line for line in logs.output if "Could not compare" in line]
-    self.assertLen(matching, 1)
-    self.assertIn("batch structure", matching[0])
-    self.assertNotIn("static loss arguments", matching[0])
+  def test_sown_intermediates_do_not_widen_cached_model_rest(self):
+    """Ephemeral `sow(nnx.Intermediate, ...)` outputs are stripped so cached pure state stays valid."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    def loss_fn(model, *_args, **_kwargs):
+      model.sow(nnx.Intermediate, "probe", jnp.array(1.0))
+      model.calls.value = model.calls.value + 1.0
+      return (
+          abstract_engine.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights.value),
+              denominator=jnp.array(1.0),
+          ),
+          {},
+      )
+
+    t.with_loss_fn(loss_fn)
+    # Seed a stale intermediate before compile() so `_refresh_pure_state`'s pop is covered too.
+    t.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+    t.compile(DummyPayload())
+    self.assertEmpty(jax.tree.leaves(nnx.state(t.model, nnx.Intermediate)))
+    before = np.asarray(t.model.weights.value).copy()
+    for _ in range(2):
+      t.fwd_bwd(DummyPayload())
+      t.update()
+
+    self.assertIsNotNone(t._params_pure)  # pylint: disable=protected-access
+    self.assertIsNotNone(t._rest_pure)  # pylint: disable=protected-access
+    self.assertEqual(float(t.model.calls.value), 2.0)
+    self.assertFalse(np.allclose(np.asarray(t.model.weights.value), before))
+
+  def test_preexisting_intermediates_stay_consistent_across_fwd_only_eval_and_train(self):
+    """Pre-existing `nnx.Intermediate` variables are stripped across `fwd_only`, `eval_step`, and training."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+
+    def loss_fn(model, *_args, **_kwargs):
+      model.calls.value = model.calls.value + 1.0
+      return (
+          abstract_engine.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights.value),
+              denominator=jnp.array(1.0),
+          ),
+          {},
+      )
+
+    payload = DummyPayload(
+        token_ids=np.ones((2, 2), dtype=np.float32),
+        token_mask=np.ones((2, 2), dtype=np.float32),
+    )
+
+    # Path 1: `fwd_only` before `compile()` must not bake a stale intermediate into `_compiled_fwd_only`.
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t_fwd = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t_fwd.with_loss_fn(loss_fn)
+    t_fwd.with_fwd_only_fn(lambda model, p: jnp.sum(model.weights.value) + jnp.sum(p.token_ids))
+    t_fwd.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+
+    out_before = t_fwd.fwd_only(payload)
+    compiled_fwd_only = t_fwd._compiled_fwd_only
+    self.assertEmpty(jax.tree.leaves(nnx.state(t_fwd.model, nnx.Intermediate)))
+
+    t_fwd.compile(payload)
+    t_fwd.fwd_bwd(payload)
+    t_fwd.update()
+    out_after = t_fwd.fwd_only(payload)
+    self.assertIs(t_fwd._compiled_fwd_only, compiled_fwd_only)
+    self.assertNotAlmostEqual(float(out_after), float(out_before))
+
+    # Path 2: deferred `compile(None)` -> `eval_step` -> `fwd_bwd` -> `eval_step` must share one `rest` structure.
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t_eval = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t_eval.with_loss_fn(loss_fn)
+    t_eval.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+
+    t_eval.compile(None)
+    t_eval.eval_step(payload)
+    compiled_eval = t_eval._compiled_eval
+    self.assertEmpty(jax.tree.leaves(nnx.state(t_eval.model, nnx.Intermediate)))
+
+    t_eval.fwd_bwd(payload)
+    t_eval.update()
+    t_eval.eval_step(payload)
+    self.assertIs(t_eval._compiled_eval, compiled_eval)
 
   def test_compiled_kernel_is_rebuilt_when_the_batch_shape_changes(self):
     """A differently-shaped batch recompiles rather than raising a sharding mismatch.

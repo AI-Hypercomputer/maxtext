@@ -1172,45 +1172,6 @@ class GradCastTest(_MULTI_DEVICE_BASE):
       on_engine.close()
       off_engine.close()
 
-  def test_pure_state_fallback_keeps_uncast_grad_mask_in_sync_with_compiled_kernels(self):
-    """Verifies `_disable_pure_state` keeps `_uncast_grad_mask` synced with compiled kernels and bf16 sums."""
-    engine, cfg = _gc_engine(cast_grads_after_all_reduce=True)
-    try:
-      self.assertIsNotNone(engine._uncast_grad_mask)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._cast_uncast_grads)  # pylint: disable=protected-access
-      self.assertTrue(any(jax.tree_util.tree_leaves(engine._uncast_grad_mask)))  # pylint: disable=protected-access
-
-      b0, b1 = _batch(cfg, 0), _batch(cfg, 1)
-      initial_bits = _gc_bits(nnx.state(engine.state.model, nnx.Param))
-
-      engine.fwd_bwd(b0)
-      engine.fwd_bwd(b1)
-      expected_grad_bits = _gc_bits(engine._accumulated_grads)  # pylint: disable=protected-access
-      engine.reset_accumulation()
-
-      engine._disable_pure_state("test")  # pylint: disable=protected-access
-      self.assertIsNone(engine._params_pure)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._uncast_grad_mask)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._cast_uncast_grads)  # pylint: disable=protected-access
-
-      engine.fwd_bwd(b0)
-      engine.fwd_bwd(b1)
-      actual_grads = engine._accumulated_grads  # pylint: disable=protected-access
-      self.assertTrue(
-          all(leaf.dtype == jnp.bfloat16 for leaf in jax.tree_util.tree_leaves(actual_grads)),
-          "Accumulated grads must stay in grad_dtype (bfloat16) after pure-state fallback.",
-      )
-      self._assert_bitwise_equal(_gc_bits(actual_grads), expected_grad_bits, "fallback accumulated grads")
-
-      engine.update()
-      updated_bits = _gc_bits(nnx.state(engine.state.model, nnx.Param))
-      self.assertTrue(
-          any(not np.array_equal(initial_val, updated_bits[k]) for k, initial_val in initial_bits.items()),
-          "update() after pure-state fallback must modify parameters.",
-      )
-    finally:
-      engine.close()
-
 
 _SUITE = (
     GateTest,
