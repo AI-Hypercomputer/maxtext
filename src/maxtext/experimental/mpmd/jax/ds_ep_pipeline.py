@@ -6142,6 +6142,23 @@ def init_distributed():
   if not os.environ.get("JAX_COORDINATOR_ADDRESS") and os.environ.get("MAXTEXT_MPMD_COORD_HOST"):
     port = os.environ.get("JAX_COORDINATOR_PORT") or os.environ.get("MPMD_COORD_PORT") or "8482"
     os.environ["JAX_COORDINATOR_ADDRESS"] = f"{os.environ['MAXTEXT_MPMD_COORD_HOST']}:{port}"
+  # On MNNVL hosts (GB200/GB300 NVL72 with IMEX channels), NCCL's default auto
+  # mode (NCCL_MNNVL_ENABLE=2) uses CU_MEM_HANDLE_TYPE_FABRIC (MNNVL=1) for
+  # inter-node communicators and CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+  # (MNNVL=0) for intra-node ones. In 1-process-per-GPU mode when a stage
+  # boundary falls within a node, mixing MNNVL=1 and MNNVL=0 across
+  # communicators in the same process crashes libcuda's
+  # cuMemExportToShareableHandle (SIGSEGV in ncclProxyServiceUDS, b/593116268).
+  # Setting NCCL_MNNVL_ENABLE=1 makes all communicators use fabric handles
+  # uniformly while preserving full MNNVL bandwidth (and respects any explicit
+  # caller override).
+  try:
+    with os.scandir("/dev/nvidia-caps-imex-channels") as it:
+      has_imex = any(it)
+  except OSError:
+    has_imex = False
+  if has_imex:
+    os.environ.setdefault("NCCL_MNNVL_ENABLE", "1")
   # Pods of a fresh slice start minutes apart (each pulls the image): wait
   # for all of them, not jax's default 300 s.
   kw["initialization_timeout"] = int(os.environ.get("MPMD_INIT_TIMEOUT", "1800"))

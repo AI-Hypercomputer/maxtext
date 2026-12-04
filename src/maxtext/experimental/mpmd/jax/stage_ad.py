@@ -303,24 +303,49 @@ def _nbytes(aval):
   return math.prod(aval.shape) * aval.dtype.itemsize
 
 
-def _closure(eqns, producer, roots):
-  """The positions of the equations `roots` depend on, each equation whole: all of its operands' producers too."""
-  need, stack, seen = set(), [v for v in roots if isinstance(v, jcore.Var)], set()
-  while stack:
-    v = stack.pop()
-    if v in seen:
-      continue
-    seen.add(v)
-    k = producer.get(v)
-    if k is None or k in need:
+def _is_local_ref_effect(x, e, local_refs):
+  ref = getattr(x, "input", None)
+  if isinstance(ref, jcore.Var) and ref in local_refs:
+    return True
+  idx = getattr(x, "input_index", None)
+  return isinstance(idx, int) and 0 <= idx < len(e.invars) and isinstance(e.invars[idx], jcore.Var) and e.invars[idx] in local_refs
+
+
+def _movable_effect(x, e, local_refs):
+  name = type(x).__name__
+  return name in MOVABLE_EFFECTS or name == "InternalMutableArrayEffect" or _is_local_ref_effect(x, e, local_refs)
+
+
+def _closure(eqns, producer, roots, ref_eqns=None):
+  """The positions of the equations `roots` depend on, each equation whole: all of its operands' producers too, and
+  every equation touching any local Ref it uses or defines (so in-place mutations stay coupled with their new_ref and
+  reads)."""
+  need, stack, seen, eqn_queue = set(), [v for v in roots if isinstance(v, jcore.Var)], set(), []
+  while stack or eqn_queue:
+    if eqn_queue:
+      k = eqn_queue.pop()
+    else:
+      v = stack.pop()
+      if v in seen:
+        continue
+      seen.add(v)
+      k = producer.get(v)
+      if k is None:
+        continue
+    if k in need:
       continue
     need.add(k)
-    stack.extend(u for u in eqns[k].invars if isinstance(u, jcore.Var))
+    e = eqns[k]
+    stack.extend(u for u in e.invars if isinstance(u, jcore.Var))
+    if ref_eqns:
+      for u in (*e.invars, *e.outvars):
+        if isinstance(u, jcore.Var) and u in ref_eqns:
+          eqn_queue.extend(ref_eqns[u])
   return need
 
 
-def _effects(eqns):
-  return frozenset().union(*(e.effects for e in eqns))
+def _effects(eqns, local_refs=frozenset()):
+  return frozenset(x for e in eqns for x in e.effects if not _is_local_ref_effect(x, e, local_refs))
 
 
 def split_jaxpr(jaxpr, i_out):
@@ -344,17 +369,35 @@ def split_jaxpr(jaxpr, i_out):
     raise ValueError(
         f"split_jaxpr: I keeps {len(i_out)} of the {len(outvars)} outputs and W {len(w_out)}: nothing to split"
     )
+  ext_refs = [v for v in (*jaxpr.invars, *jaxpr.constvars) if type(v.aval).__name__ == "AbstractRef"]
+  if ext_refs:
+    raise ValueError(f"split_jaxpr: external ref(s) {ext_refs} in jaxpr inputs")
   eqns = list(jaxpr.eqns)
+  local_refs = frozenset(
+      v
+      for e in eqns
+      for v in e.outvars
+      if not isinstance(v, jcore.DropVar) and type(v.aval).__name__ == "AbstractRef"
+  )
+  escaped = [v for v in outvars if isinstance(v, jcore.Var) and v in local_refs]
+  if escaped:
+    raise ValueError(f"split_jaxpr: local ref(s) {escaped} escape as jaxpr outputs")
   for k, e in enumerate(eqns):
-    bad = sorted(str(x) for x in e.effects if type(x).__name__ not in MOVABLE_EFFECTS)
+    bad = sorted(str(x) for x in e.effects if not _movable_effect(x, e, local_refs))
     if bad:
       raise ValueError(
           f"split_jaxpr: equation {k} ({e.primitive.name}) has effects {bad}: split, it would run at another "
           "time, or not at all"
       )
+  ref_eqns = {}
+  if local_refs:
+    for k, e in enumerate(eqns):
+      for v in (*e.invars, *e.outvars):
+        if isinstance(v, jcore.Var) and v in local_refs:
+          ref_eqns.setdefault(v, []).append(k)
   producer = {v: k for k, e in enumerate(eqns) for v in e.outvars if not isinstance(v, jcore.DropVar)}
-  need_i = _closure(eqns, producer, [outvars[k] for k in i_out])
-  need_w = _closure(eqns, producer, [outvars[k] for k in w_out])
+  need_i = _closure(eqns, producer, [outvars[k] for k in i_out], ref_eqns)
+  need_w = _closure(eqns, producer, [outvars[k] for k in w_out], ref_eqns)
   i_eqns, w_eqns = sorted(need_i), sorted(need_w - need_i)
   if not i_eqns:
     raise ValueError(f"split_jaxpr: I would compute nothing: no equation of the {len(eqns)} computes the outputs kept")
@@ -385,16 +428,18 @@ def split_jaxpr(jaxpr, i_out):
   i_vars = [v for k in i_eqns for v in eqns[k].invars] + [outvars[k] for k in i_out]
   i_inputs = tuple(sorted({invar_pos[v] for v in i_vars if isinstance(v, jcore.Var) and v in invar_pos}))
   w_inputs = tuple(sorted(w_reads))
+  if any(v in local_refs for v in crossing):
+    raise ValueError("split_jaxpr: local ref would cross from I to W")
   i_jaxpr = jaxpr.replace(
       eqns=[eqns[k] for k in i_eqns],
       outvars=[outvars[k] for k in i_out] + crossing,
-      effects=_effects(eqns[k] for k in i_eqns),
+      effects=_effects([eqns[k] for k in i_eqns], local_refs),
   )
   w_jaxpr = jaxpr.replace(
       invars=crossing + [jaxpr.invars[i] for i in w_inputs],
       eqns=[eqns[k] for k in w_eqns],
       outvars=[outvars[k] for k in w_out],
-      effects=_effects(eqns[k] for k in w_eqns),
+      effects=_effects([eqns[k] for k in w_eqns], local_refs),
   )
   stats = {
       "eqns": len(eqns),

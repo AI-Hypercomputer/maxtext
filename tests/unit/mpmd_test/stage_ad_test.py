@@ -394,5 +394,44 @@ class SplitJaxpr(unittest.TestCase):
         stage_ad.split_jaxpr(body.jaxpr, 1)
 
 
+  @pytest.mark.scheduled_only
+  def test_local_mutable_ref_in_w(self):
+    """A local mutable Ref (jax.new_ref + in-place update + read, as in gpu_kernels.ragged_dw) stays coupled as one
+    unit in W rather than raising on InternalMutableArrayEffect or dropping the mutator."""
+
+    def bwd_inplace(w, x, dy, gacc):
+      dx, dw = bwd_of(mlp)(w, x, dy)
+      ref1 = jax.new_ref(gacc["w1"])
+      ref1.addupdate(dw["w1"])
+      ref2 = jax.new_ref(gacc["w2"])
+      ref2[...] = ref2[...] + dw["w2"]
+      return dx, {"w1": ref1[...], "w2": ref2[...]}
+
+    avals, in_specs, out_specs = self.mlp_case
+    case = (avals + (self.g_av,), in_specs + (self.gspec,), out_specs)
+    _, split, _, _ = self.check(bwd_inplace, case)
+    self.assertIn("new_ref", prims(split.w_jaxpr))
+    self.assertNotIn("new_ref", prims(split.i_jaxpr))
+    self.assertTrue(any(p in prims(split.w_jaxpr) for p in ("addupdate", "swap")))
+    # External Refs passed as invars must be refused, whether mutated or frozen.
+    ext = jax.make_jaxpr(lambda x, r: (x * 2.0, r.addupdate(x) or x + 1.0))(
+        jnp.ones((2, 2), jnp.float32), jax.new_ref(jnp.zeros((2, 2), jnp.float32))
+    )
+    with self.assertRaisesRegex(ValueError, "external ref"):
+      stage_ad.split_jaxpr(ext.jaxpr, 1)
+    ext_freeze = jax.make_jaxpr(lambda x, r: (x * 2.0, jax.ref.freeze(r) + x))(
+        jnp.ones((2, 2), jnp.float32), jax.new_ref(jnp.zeros((2, 2), jnp.float32))
+    )
+    with self.assertRaisesRegex(ValueError, "external ref"):
+      stage_ad.split_jaxpr(ext_freeze.jaxpr, 1)
+    # An escaping local Ref returned as an output must be refused.
+    base = jax.make_jaxpr(lambda x, y: (x * 2.0, jax.new_ref(y)[...]))(
+        jnp.ones((2, 2), jnp.float32), jnp.ones((2, 2), jnp.float32)
+    )
+    ref_v = next(v for e in base.jaxpr.eqns if e.primitive.name == "new_ref" for v in e.outvars)
+    with self.assertRaisesRegex(ValueError, "escape"):
+      stage_ad.split_jaxpr(base.jaxpr.replace(outvars=[base.jaxpr.outvars[0], ref_v]), 1)
+
+
 if __name__ == "__main__":
   unittest.main()
