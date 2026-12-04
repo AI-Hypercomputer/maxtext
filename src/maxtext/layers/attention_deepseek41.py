@@ -370,7 +370,11 @@ class DeepSeek41Attention(nnx.Module):
         kernel_axes=("o_lora_up_proj", "embed_attn"),
         **common,
     )
-    self.sinks = nnx.Param(jnp.zeros((self.num_heads,), dtype=jnp.float32), out_sharding=(None,))
+    self.sinks = nnx.Param(
+        jnp.zeros((self.num_heads,), dtype=jnp.float32),
+        out_sharding=(None,),
+        keep_fp32_master=True,
+    )
 
     # Compressed layers rotate at `compressed_rope_max_timescale` with YaRN (no attention-temperature / mscale, as
     # the reference `precompute_freqs_cis`); sliding-window-only layers use the base theta without YaRN.
