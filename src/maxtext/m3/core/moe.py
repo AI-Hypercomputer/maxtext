@@ -485,6 +485,8 @@ _UNSUPPORTED_EMPTY_STR_MOE_FIELDS: tuple[str, ...] = (
 _UNSUPPORTED_ENUM_STR_MOE_FIELDS: dict[str, str] = {
     "moe_weight_quantization_granularity": "per_channel",
     "moe_routing_index_math": "sort",
+    "moe_quant_dtype": "bf16",
+    "moe_fake_quant_dtype": "bf16",
 }
 
 _UNSUPPORTED_FLOAT_MOE_FIELDS: dict[str, float] = {

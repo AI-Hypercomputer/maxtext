@@ -532,6 +532,7 @@ def _load(
     split_keys: Callable[..., Iterable[tuple[Any, ...]]],
     tp: int,
     fp8_moe: bool,
+    fp4_moe: bool | None = None,
     unstack_local_layers: bool = False,
 ) -> None:
   """Restores the scanned checkpoint and converts it into `target`.
@@ -545,6 +546,7 @@ def _load(
       `_split_prefused_wi_then_build_plan`.
     tp: The converter's `tp`.
     fp8_moe: Whether to quantize the MoE expert weights to FP8.
+    fp4_moe: Whether to quantize the MoE expert weights to FP4; None derives it from the config.
     unstack_local_layers: Whether to unstack nested `(local_layers, global_layer)`
       blocks into flat `layer_<i>` modules for restore.
   """
@@ -569,6 +571,8 @@ def _load(
       prefuse_moe_weights=True,
       target_dtype=None,
       fp8_moe=fp8_moe,
+      # None leaves FP4 to the converter's config-derived default.
+      **({} if fp4_moe is None else {"fp4_moe": fp4_moe}),
   )
   # TODO: Remove the `_build_plan`/`_execute_group` hook bridge once MaxText's
   # consolidated weight conversion API lands with native source freeing and
@@ -713,6 +717,7 @@ def load_scanned_checkpoint(
           "prefuse_moe_weights": bool(prefused_keys),
           # Restore in the stored precision; the converter quantizes.
           "fp8_moe": False,
+          "moe_quant_dtype": "bf16",
           # Restore at the stored MoE width; padding here would tail-pad a
           # pre-fused `wi` (`[gate | up | zeros]`) or pad on the restore mesh,
           # whereas the converter pads `wi` and `wo` per rollout shard.
@@ -726,6 +731,7 @@ def load_scanned_checkpoint(
       # resolves `tp` from the config or environment as for `tp=1`.
       tp=1,
       fp8_moe=probe_cfg.fp8_moe,
+      fp4_moe=getattr(probe_cfg, "moe_quant_dtype", "bf16") == "fp4",
       unstack_local_layers=unstack_local_layers,
   )
 

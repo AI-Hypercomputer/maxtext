@@ -1868,8 +1868,10 @@ class NNXDecoder(nnx.Module):
     # are on the host (the scan moves them to the device one layer at a time).
     if (
         cfg.fp8_moe
+        or getattr(cfg, "moe_quant_dtype", "bf16") != "bf16"
         or is_fp8_dtype(get_weight_dtype(cfg, "routed_experts"))
         or cfg.fp8_moe_fake_quant
+        or getattr(cfg, "moe_fake_quant_dtype", "bf16") != "bf16"
         or (cfg.weight_sparsity_n and cfg.weight_sparsity_m)
         or cfg.mhc_expansion_rate > 1
         or cfg.parameter_memory_host_offload

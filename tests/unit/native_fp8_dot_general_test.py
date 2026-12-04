@@ -25,6 +25,7 @@ Validates two things per tensor family:
      directly.
 """
 
+import types
 import unittest
 import pytest
 
@@ -783,6 +784,29 @@ class ServeFp8ActCalibrationModesTest(unittest.TestCase):
     quant = quantizations.ServeFp8WeightQuantization(act_calibration_method="fixed,-224,224")
     with self.assertRaisesRegex(ValueError, "w1_lhs_scale"):
       moe.fused_moe_lhs_scale_kwargs(quant, self._fused_moe_without_lhs_scales)
+
+  @staticmethod
+  def _fused_moe_with_quantize_lhs(hidden_states, quantize_lhs=True):
+    """Stands in for a tpu-inference fused_moe_func with the quantize_lhs option."""
+    del quantize_lhs
+    return hidden_states
+
+  def test_fused_moe_quantize_lhs_false_keeps_unquantized_expert_activations(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=False)
+    # MoE-only weight quantization (moe_quant_dtype 'fp8' / 'fp4') has no quant object; serve_fp8_weight has one.
+    for quant in (None, quantizations.ServeFp8WeightQuantization(act_calibration_method="fixed,-224,224")):
+      self.assertEqual(
+          moe.fused_moe_lhs_scale_kwargs(quant, self._fused_moe_with_quantize_lhs, config), {"quantize_lhs": False}
+      )
+
+  def test_fused_moe_quantize_lhs_default_keeps_kernel_default(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=True)
+    self.assertEqual(moe.fused_moe_lhs_scale_kwargs(None, self._fused_moe_with_quantize_lhs, config), {})
+
+  def test_fused_moe_quantize_lhs_false_with_old_tpu_inference_fails_loudly(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=False)
+    with self.assertRaisesRegex(ValueError, "quantize_lhs"):
+      moe.fused_moe_lhs_scale_kwargs(None, self._fused_moe_without_lhs_scales, config)
 
 
 if __name__ == "__main__":
