@@ -374,9 +374,7 @@ class TrainRLTest(unittest.TestCase):
       tensor_parallel_size: int | None = None
       device_order: str = "auto"
 
-    with mock.patch.object(
-        train_rl.rl_cluster_lib, "HostLocalRolloutConfig", FakeHostLocalRolloutConfig, create=True
-    ):
+    with mock.patch.object(train_rl.rl_cluster_lib, "HostLocalRolloutConfig", FakeHostLocalRolloutConfig, create=True):
       built = train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout={"tensor_parallel_size": 4}))
       self.assertEqual(built, FakeHostLocalRolloutConfig(tensor_parallel_size=4))
       self.assertEqual(
