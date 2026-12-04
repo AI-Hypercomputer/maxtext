@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Protocol primitive tensor ops, extensions, validation, and execution."""
+"""Protocol primitive tensor ops, extensions, execution, inversion, and simplification."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import itertools
+import json
 import math
 from typing import Any, Final, TypeAlias
 
@@ -58,6 +59,8 @@ EXTENSION_OP_SIGNATURES: Final[Mapping[str, tuple[frozenset[str], frozenset[str]
     ),
 }
 
+ONE_WAY_OPS: Final[frozenset[str]] = frozenset({"quantize_fp8"})
+
 FLOATING_DTYPES: Final[frozenset[str]] = frozenset(
     {
         "float32",
@@ -74,6 +77,17 @@ SUPPORTED_DTYPES: Final[frozenset[str]] = FLOATING_DTYPES | frozenset({"int32", 
 
 Array: TypeAlias = jax.Array | np.ndarray
 Op: TypeAlias = Mapping[str, Mapping[str, Any]]
+
+_INV_OPS: Final[Mapping[str, str]] = {
+    "stack": "unstack",
+    "unstack": "stack",
+    "concat": "split",
+    "split": "concat",
+    "pad": "unpad",
+    "unpad": "pad",
+    "repeat": "unrepeat",
+    "unrepeat": "repeat",
+}
 
 _JAX_DTYPES: Final[Mapping[str, Any]] = {
     "float32": jnp.float32,
@@ -301,3 +315,217 @@ def execute(ops: Sequence[Op], xp: Any, xs: tuple[Array, ...]) -> tuple[Array, .
       raise ValueError(f"Runtime shape/dtype mismatch for {op_name!r} with {dict(kw)}: {[t.shape for t in ts]}")
     ts = _OP_IMPLS[op_name](xp, ts, kw)
   return ts
+
+
+def _invert_one(op: Op) -> dict[str, dict[str, Any]]:
+  """Returns the inverse wire op, raising PlanError('invalid_rule') for one-way ops."""
+  validate(op)
+  op_name, kw = _unpack_op(op)
+  if op_name in ONE_WAY_OPS:
+    raise PlanError("invalid_rule", [f"Cannot invert one-way op {op_name!r}"])
+  if op_name in _INV_OPS:
+    return {_INV_OPS[op_name]: {k: list(v) if _is_seq(v) else v for k, v in kw.items()}}
+  if op_name == "reshape":
+    return {"reshape": {"src_shape": list(kw["dst_shape"]), "dst_shape": list(kw["src_shape"])}}
+  if op_name == "transpose":
+    axes = list(kw["axes"])
+    return {"transpose": {"axes": [axes.index(i) for i in range(len(axes))]}}
+  if op_name == "scale":
+    return {"scale": {"factor": 1.0 / float(kw["factor"])}}
+  if op_name == "add":
+    return {"add": {"value": -float(kw["value"])}}
+  return {"cast": {"src_dtype": str(kw["dst_dtype"]), "dst_dtype": str(kw["src_dtype"])}}
+
+
+def invert(ops: Sequence[Op]) -> list[Op]:
+  """Returns the reversed algebraic inverse of an op sequence, rejecting one-way ops."""
+  return [_invert_one(op) for op in reversed(ops)]
+
+
+def _cancels(prev: Op, curr: Op) -> bool:
+  """Returns whether `curr` exactly undoes the adjacent `prev` op."""
+  p_name, p_kw = _unpack_op(prev)
+  c_name, c_kw = _unpack_op(curr)
+  if p_name == "unstack" and c_name == "stack":
+    return int(p_kw["axis"]) == int(c_kw["axis"])
+  if p_name == "split" and c_name == "concat":
+    return int(p_kw["axis"]) == int(c_kw["axis"]) and list(p_kw["sizes"]) == list(c_kw["sizes"])
+  if p_name == "transpose" and c_name == "transpose":
+    p_axes, c_axes = list(p_kw["axes"]), list(c_kw["axes"])
+    return len(p_axes) == len(c_axes) and [p_axes[i] for i in c_axes] == list(range(len(p_axes)))
+  if p_name == "add" and c_name == "add":
+    return float(p_kw["value"]) + float(c_kw["value"]) == 0.0
+  return False
+
+
+def simplify(ops: Sequence[Op]) -> list[Op]:
+  """Cancels adjacent inverse unstack->stack, split->concat, transpose, and add pairs."""
+  out: list[Op] = []
+  for op in ops:
+    validate(op)
+    if out and _cancels(out[-1], op):
+      out.pop()
+    else:
+      out.append(op)
+  return out
+
+
+def _is_str_seq(val: Any, *, allow_empty: bool = False) -> bool:
+  return _is_seq(val) and (allow_empty or bool(val)) and all(isinstance(s, str) and bool(s) for s in val)
+
+
+def _is_sharding_spec(val: Any) -> bool:
+  return val is None or (_is_seq(val) and all(a is None or _is_str_seq([a] if isinstance(a, str) else a) for a in val))
+
+
+def _validate_manifest_header(spec: Mapping[str, Any]) -> tuple[list[list[str]], list[str]]:
+  """Validates top-level manifest fields and returns `(tied_keys, dropped_keys)`."""
+  if spec["schema_version"] != SCHEMA_VERSION:
+    raise PlanError("invalid_rule", [f"Unsupported schema_version: {spec['schema_version']!r}"])
+  model_type = spec.get("model_type", "")
+  if not isinstance(model_type, str):
+    raise PlanError("invalid_rule", [f"Invalid model_type: {model_type!r}"])
+  default_dt = spec.get("default_float_dtype")
+  if default_dt is not None and (not isinstance(default_dt, str) or default_dt not in FLOATING_DTYPES):
+    raise PlanError("invalid_rule", [f"Invalid default_float_dtype: {default_dt!r}"])
+  dropped_keys = spec["dropped_keys"]
+  if not _is_str_seq(dropped_keys, allow_empty=True):
+    raise PlanError("invalid_rule", [f"Invalid dropped_keys: {dropped_keys!r}"])
+  if any(k.startswith(TMP_KEY_PREFIX) for k in dropped_keys):
+    raise PlanError("invalid_rule", [f"dropped_keys must not reference {TMP_KEY_PREFIX!r} keys"])
+  tied_keys = spec["tied_keys"]
+  if not _is_seq(tied_keys) or not all(_is_str_seq(p) and len(p) == 2 for p in tied_keys):
+    raise PlanError("invalid_rule", [f"Invalid tied_keys: {tied_keys!r}"])
+  if any(a.startswith(TMP_KEY_PREFIX) or b.startswith(TMP_KEY_PREFIX) for a, b in tied_keys):
+    raise PlanError("invalid_rule", [f"tied_keys must not reference {TMP_KEY_PREFIX!r} keys"])
+  return [[str(a), str(b)] for a, b in tied_keys], [str(k) for k in dropped_keys]
+
+
+def _validate_rule_entry(rule: Any) -> tuple[list[str], list[str]]:
+  """Validates one rule's schema, keys, sharding, and ops; returns `(source_keys, target_keys)`."""
+  if not isinstance(rule, Mapping) or (set(rule) | {"sharding"}) != RULE_KEYS:
+    raise PlanError("invalid_rule", [f"Invalid rule schema: {rule!r}"])
+  src_keys = rule["source_keys"]
+  tgt_keys = rule["target_keys"]
+  sharding = rule.get("sharding")
+  if not (_is_str_seq(src_keys) and _is_str_seq(tgt_keys) and _is_seq(rule["ops"]) and _is_sharding_spec(sharding)):
+    raise PlanError("invalid_rule", [f"Invalid rule keys, ops, or sharding: {rule!r}"])
+  src_list, tgt_list = [str(k) for k in src_keys], [str(k) for k in tgt_keys]
+  if any(k == TMP_KEY_PREFIX for k in (*src_list, *tgt_list)):
+    raise PlanError("invalid_rule", [f"Bare temporary key {TMP_KEY_PREFIX!r} is forbidden"])
+  if len(src_list) != len(set(src_list)):
+    raise PlanError("invalid_rule", [f"Duplicate source_keys in rule: {src_list!r}"])
+  tmp_flags = [k.startswith(TMP_KEY_PREFIX) for k in tgt_list]
+  if any(tmp_flags) and not all(tmp_flags):
+    raise PlanError("invalid_rule", [f"Rule target_keys cannot mix real and {TMP_KEY_PREFIX!r} keys: {tgt_list!r}"])
+  if all(tmp_flags) and sharding is not None:
+    raise PlanError("invalid_rule", [f"Temporary rule must not specify sharding: {tgt_list!r}"])
+  for op in rule["ops"]:
+    validate(op)
+  return src_list, tgt_list
+
+
+def _check_tmp_sources(src_list: Sequence[str], produced_tmp: set[str], consumed_tmp: set[str]) -> None:
+  for key in src_list:
+    if not key.startswith(TMP_KEY_PREFIX):
+      continue
+    if key not in produced_tmp:
+      raise PlanError("invalid_rule", [f"Temporary key consumed before production: {key!r}"])
+    if key in consumed_tmp:
+      raise PlanError("invalid_rule", [f"Temporary key fan-out (consumed more than once): {key!r}"])
+    consumed_tmp.add(key)
+
+
+def _record_targets(tgt_list: Sequence[str], seen_targets: set[str], produced_tmp: set[str]) -> None:
+  for key in tgt_list:
+    if key in seen_targets:
+      raise PlanError("invalid_rule", [f"Duplicate target_key in manifest: {key!r}"])
+    seen_targets.add(key)
+    if key.startswith(TMP_KEY_PREFIX):
+      produced_tmp.add(key)
+
+
+def _validate_manifest_dataflow(
+    rules: Sequence[Any], tied_keys: Sequence[Sequence[str]], dropped_keys: Sequence[str]
+) -> None:
+  """Checks unique targets and linear single-use `__tmp__:*` chains across all rules."""
+  produced_tmp: set[str] = set()
+  consumed_tmp: set[str] = set()
+  seen_targets: set[str] = set()
+  for rule in rules:
+    src_list, tgt_list = _validate_rule_entry(rule)
+    _check_tmp_sources(src_list, produced_tmp, consumed_tmp)
+    _record_targets(tgt_list, seen_targets, produced_tmp)
+
+  dangling = sorted(produced_tmp - consumed_tmp)
+  if dangling:
+    raise PlanError("invalid_rule", [f"Dangling temporary keys never consumed: {dangling!r}"])
+
+  dropped_set = set(dropped_keys)
+  for _, dst in tied_keys:
+    if dst in dropped_set:
+      continue
+    if dst in seen_targets:
+      raise PlanError("invalid_rule", [f"Duplicate target_key via tied_keys: {dst!r}"])
+    seen_targets.add(dst)
+
+
+def validate_manifest(manifest: Mapping[str, Any] | str) -> dict[str, Any]:
+  """Validates a Protocol weight_mapping manifest including Showcase 3 linear __tmp__:* invariants."""
+  if isinstance(manifest, str):
+    try:
+      raw = json.loads(manifest)
+    except json.JSONDecodeError as exc:
+      raise PlanError("invalid_rule", [f"Malformed JSON manifest: {exc}"]) from exc
+  else:
+    raw = manifest
+  if not isinstance(raw, Mapping) or "rules" not in raw:
+    raise PlanError("invalid_rule", ["Manifest must be a mapping containing 'rules'"])
+  spec: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "tied_keys": [], "dropped_keys": [], **raw}
+  tied_keys, dropped_keys = _validate_manifest_header(spec)
+  if not _is_seq(spec["rules"]):
+    raise PlanError("invalid_rule", [f"Manifest rules must be a sequence, got {type(spec['rules']).__name__}"])
+  _validate_manifest_dataflow(spec["rules"], tied_keys, dropped_keys)
+  spec["tied_keys"] = tied_keys
+  spec["dropped_keys"] = dropped_keys
+  return spec
+
+
+def invert_manifest(manifest: Mapping[str, Any] | str) -> dict[str, Any]:
+  """Inverts a validated manifest, including its linear single-use `__tmp__:*` chains."""
+  spec = validate_manifest(manifest)
+  dropped = set(spec["dropped_keys"])
+  skipped_tmp: set[str] = set()
+  extra_dropped: list[str] = []
+  inv_rules: list[dict[str, Any]] = []
+
+  for rule in spec["rules"]:
+    via_tmp = bool(skipped_tmp.intersection(rule["source_keys"]))
+    if not (via_tmp or dropped.intersection(rule["source_keys"]) or dropped.intersection(rule["target_keys"])):
+      continue
+    for tgt in rule["target_keys"]:
+      if tgt.startswith(TMP_KEY_PREFIX):
+        skipped_tmp.add(tgt)
+      # Only chain-propagated skips add targets; a chain-free manifest keeps just its own drops and tied targets.
+      elif via_tmp and tgt not in dropped:
+        extra_dropped.append(tgt)
+
+  for rule in reversed(spec["rules"]):
+    inv_rules.append(
+        {
+            "source_keys": list(rule["target_keys"]),
+            "target_keys": list(rule["source_keys"]),
+            "ops": invert(rule["ops"]),
+        }
+    )
+
+  tied_dst = [dst for _, dst in spec["tied_keys"]]
+  inv_dropped = list(dict.fromkeys([*spec["dropped_keys"], *tied_dst, *extra_dropped]))
+  out: dict[str, Any] = {
+      **spec,
+      "rules": inv_rules,
+      "tied_keys": [],
+      "dropped_keys": inv_dropped,
+  }
+  out.pop("default_float_dtype", None)
+  return validate_manifest(out)
