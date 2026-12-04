@@ -14,6 +14,8 @@
 
 """Tests for weight layout metadata: namespace flattening, leaf specs, and spec_mismatches."""
 
+import json
+import types
 import unittest
 
 from absl.testing import absltest
@@ -24,6 +26,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from maxtext import weights
+from maxtext.weights import errors
+from maxtext.weights import layout
+from maxtext.weights import ops
 
 EMB, VOCAB, EXPERTS, MOE_DIM, BLOCKS = 8, 16, 4, 6, 2
 
@@ -199,6 +204,7 @@ class FlattenLeavesTest(unittest.TestCase):
   def test_vllm_flat_dict_inference_only_segments_filtered_and_value_stripped(self):
     runner_state = {
         "model.layers.0.self_attn.q_proj.weight.value": _zeros((4, 4), jnp.bfloat16),
+        "model.layers.0.self_attn.cache_proj.weight": _zeros((4, 4), jnp.bfloat16),
         "model.layers.0.self_attn.rotary_emb.cos_sin_cache": _zeros((16, 4), jnp.float32),
         "model.layers.0.self_attn.cached_prefill_key": _zeros((2, 4), jnp.bfloat16),
         "model.layers.0.self_attn.cached_prefill_value": _zeros((2, 4), jnp.bfloat16),
@@ -207,7 +213,14 @@ class FlattenLeavesTest(unittest.TestCase):
         "model.lm_head.weight": _zeros((VOCAB, EMB), jnp.bfloat16),
     }
     flat = weights.flatten_leaves(runner_state, names=weights.Names.HF)
-    self.assertEqual(sorted(flat), ["model.layers.0.self_attn.q_proj.weight", "model.lm_head.weight"])
+    self.assertEqual(
+        sorted(flat),
+        [
+            "model.layers.0.self_attn.cache_proj.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.lm_head.weight",
+        ],
+    )
 
   def test_mixed_int_and_str_sibling_keys_in_nnx_state_and_invalid_namespace(self):
     mixed = nnx.State({0: nnx.Param(jnp.zeros((2,), jnp.float32)), "scale": nnx.Param(jnp.zeros((3,), jnp.float32))})
@@ -292,6 +305,172 @@ class LeafSpecsAndMismatchesTest(unittest.TestCase):
         "spec_mismatches",
     }
     self.assertEqual(set(weights.__all__), expected_exports)
+
+
+class ScanInfoAndLayoutFactoriesTest(unittest.TestCase):
+
+  def test_leaf_spec_none_dtype_skips_dtype_check_and_paths_preserved(self):
+    produced = {"a": layout.LeafSpec((4, 4), np.dtype(jnp.bfloat16))}
+    expected = {"a": layout.LeafSpec((4, 4), None)}
+    self.assertEqual(layout.spec_mismatches(produced, expected), [])
+
+    tree = {"base": {"layers": {0: {"w": {"value": _zeros((2,), jnp.float32)}}}}}
+    with_paths = layout.flatten_leaves_with_paths(tree, names=layout.Names.MAXTEXT)
+    self.assertEqual(with_paths["params-layers_0-w"][0], ("base", "layers", 0, "w"))
+    self.assertEqual(
+        list(layout.flatten_leaves(tree, names=layout.Names.MAXTEXT, fold_indices=False)),
+        ["params-layers-0-w"],
+    )
+
+  def test_scan_info_two_axis_fp8_experts_axis0_collections_and_slot_lt_block_axis(self):
+    # Case 1: FP8 routed expert (E=4, B=2, S=3, D=8, F=6) with scan_axis=1 preserves axis 0 experts.
+    leaves = {
+        "params-decoder-layers-local_layers-mlp-routed_experts-wi_0": layout.LeafSpec(
+            (4, 2, 3, 8, 6), np.dtype(jnp.float8_e4m3fn)
+        ),
+        "MoEBiasVar-decoder-layers-local_layers-gate_bias": layout.LeafSpec((2, 3, 4), np.dtype(np.float32)),
+        "params-decoder-layers-global_layer-norm-scale": layout.LeafSpec((8, 2), np.dtype(np.float32)),
+        "params-decoder-layers_remainder-local_layers-norm-scale": layout.LeafSpec((8, 1), np.dtype(np.float32)),
+        "params-decoder-layers_remainder-layers_0-extra": layout.LeafSpec((8,), np.dtype(np.float32)),
+    }
+    scan = layout.ScanInfo(num_layers=9, cycle=4, scan_axis=1, remainder_layers=1)
+    rules = scan.layout_rules(leaves)
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "rules": [
+            {"source_keys": list(r.source_keys), "target_keys": list(r.target_keys), "ops": list(r.ops)} for r in rules
+        ],
+    }
+    ops.validate_manifest(manifest)
+    inv = ops.invert_manifest(manifest)
+
+    # Execute forward stack -> inverse unstack round-trip on FP8 expert tensor & MoEBiasVar.
+    rng = np.random.default_rng(5)
+    wi0_stored = rng.standard_normal((4, 2, 3, 8, 6)).astype(np.float32)
+    bias_stored = rng.standard_normal((2, 3, 4)).astype(np.float32)
+    global_stored = rng.standard_normal((8, 2)).astype(np.float32)
+    rem_stored = rng.standard_normal((8, 1)).astype(np.float32)
+    rem_unscanned = rng.standard_normal((8,)).astype(np.float32)
+    env: dict[str, ops.Array] = {
+        "params-decoder-layers-local_layers-mlp-routed_experts-wi_0": wi0_stored,
+        "MoEBiasVar-decoder-layers-local_layers-gate_bias": bias_stored,
+        "params-decoder-layers-global_layer-norm-scale": global_stored,
+        "params-decoder-layers_remainder-local_layers-norm-scale": rem_stored,
+        "params-decoder-layers_remainder-layers_0-extra": rem_unscanned,
+    }
+    for r in inv["rules"]:
+      outs = ops.execute(r["ops"], np, tuple(env[k] for k in r["source_keys"]))
+      for k, v in zip(r["target_keys"], outs, strict=True):
+        env[k] = v
+    np.testing.assert_array_equal(env["params-decoder-layers_5-mlp-routed_experts-wi_0"], wi0_stored[:, 1, 1, :, :])
+    np.testing.assert_array_equal(env["MoEBiasVar-decoder-layers_6-gate_bias"], bias_stored[1, 2, :])
+    np.testing.assert_array_equal(env["params-decoder-layers_7-norm-scale"], global_stored[:, 1])
+    np.testing.assert_array_equal(env["params-decoder-layers_8-norm-scale"], rem_stored[:, 0])
+    np.testing.assert_array_equal(env["params-decoder-layers_8-extra"], rem_unscanned)
+
+    # Case 2: slot_axis < block_axis (per-layer rank 1, scan_axis=2 -> shape (slot=3, D=8, block=2)).
+    leaves_shift = {"params-decoder-layers-local_layers-norm": layout.LeafSpec((3, 8, 2), np.dtype(np.float32))}
+    shift_rules = layout.ScanInfo(num_layers=8, cycle=4, scan_axis=2).layout_rules(leaves_shift)
+    # Stage 1 stacks on axis 1 (block_axis=2 shifted down by 1 because slot_axis=0 < block_axis=2).
+    self.assertEqual(shift_rules[0].ops, ({"stack": {"axis": 1}},))
+    self.assertEqual(shift_rules[-1].ops, ({"stack": {"axis": 0}},))
+    shift_stored = np.arange(3 * 8 * 2, dtype=np.float32).reshape(3, 8, 2)
+    shift_inv = ops.invert_manifest(
+        {
+            "schema_version": ops.SCHEMA_VERSION,
+            "rules": [
+                {"source_keys": list(r.source_keys), "target_keys": list(r.target_keys), "ops": list(r.ops)}
+                for r in shift_rules
+            ],
+        }
+    )
+    s_env: dict[str, ops.Array] = {"params-decoder-layers-local_layers-norm": shift_stored}
+    for r in shift_inv["rules"]:
+      for k, v in zip(r["target_keys"], ops.execute(r["ops"], np, tuple(s_env[k] for k in r["source_keys"]))):
+        s_env[k] = v
+    np.testing.assert_array_equal(s_env["params-decoder-layers_6-norm"], shift_stored[2, :, 1])
+
+  def test_from_params_and_canonicalize_scanned_key(self):
+    cfg_scanned = types.SimpleNamespace(
+        scan_layers=True,
+        num_decoder_layers=8,
+        inhomogeneous_layer_cycle_interval=4,
+        param_scan_axis=1,
+        num_experts=4,
+    )
+    lyt = layout.Layout.from_params(cfg_scanned, {"base": _model_tree(_zeros)})
+    self.assertEqual(lyt.names, layout.Names.MAXTEXT)
+    self.assertTrue(lyt.expert_axis_grouped)
+    self.assertIsNotNone(lyt.target_paths)
+    assert lyt.target_paths is not None
+    self.assertEqual(lyt.target_paths["params-token_embedder-embedding"], ("base", "token_embedder", "embedding"))
+    # Two local_layers leaves, each produces 3 stage-1 + 1 stage-2 rules = 8 rules total.
+    self.assertEqual(len(lyt.rules), 8)
+
+    cfg_unscanned = types.SimpleNamespace(scan_layers=False, num_decoder_layers=4, num_experts=1)
+    lyt_un = layout.Layout.from_params(cfg_unscanned, {"base": _model_tree(_zeros)})
+    self.assertEqual(lyt_un.rules, ())
+    self.assertIsNone(lyt_un.expert_axis_grouped)
+
+    self.assertEqual(
+        layout.canonicalize_scanned_key("MoEBiasVar-decoder-layers-local_layers-gate_bias"),
+        "MoEBiasVar-decoder-layers_0-gate_bias",
+    )
+    self.assertEqual(
+        layout.canonicalize_scanned_key("params-decoder-layers-global_layer-attn-q"),
+        "params-decoder-layers_0-attn-q",
+    )
+
+  def test_from_rule_parses_defaults_caps_dtype_policy_and_showcase3_rejections(self):
+    manifest = {
+        "schema_version": "weight_mapping",
+        "unknown_future_field": 123,
+        "expert_axis_grouped": True,
+        "default_float_dtype": "bfloat16",
+        "rules": [
+            {
+                "source_keys": ["a"],
+                "target_keys": ["b"],
+                "ops": [{"transpose": {"axes": [1, 0]}}],
+                "sharding": [["model", "fsdp"], None],
+            }
+        ],
+        "tied_keys": [["b", "c"]],
+        "dropped_keys": ["drop_me"],
+    }
+    lyt = layout.Layout.from_rule(json.dumps(manifest))
+    self.assertEqual(lyt.names, layout.Names.HF)
+    self.assertIsNone(lyt.leaves)
+    self.assertTrue(lyt.expert_axis_grouped)
+    self.assertEqual(lyt.tied_keys, (("b", "c"),))
+    self.assertEqual(lyt.dropped_keys, ("drop_me",))
+    self.assertEqual(lyt.rules[0].sharding, (("model", "fsdp"), None))
+    assert lyt.dtype_policy is not None
+    self.assertEqual(lyt.dtype_policy(("a",), ("b",), np.dtype(np.float32)), np.dtype(jnp.bfloat16))
+    self.assertEqual(lyt.dtype_policy(("a",), ("b",), np.dtype(jnp.bfloat16)), np.dtype(jnp.bfloat16))
+    self.assertIsNone(lyt.dtype_policy(("a",), ("b",), np.dtype(np.int32)))
+
+    # Caller-supplied dtype_policy is authoritative even when returning None.
+    def custom(_src_keys, _dst_keys, _dtype):
+      return None
+
+    lyt_custom = layout.Layout.from_rule(manifest, dtype_policy=custom)
+    self.assertIs(lyt_custom.dtype_policy, custom)
+    self.assertIsNone(lyt_custom.dtype_policy(("a",), ("b",), np.dtype(np.float32)))
+
+    # Caps and invalid default_float_dtype / Showcase 3 violations raise PlanError("invalid_rule").
+    with self.assertRaises(errors.PlanError) as ctx:
+      layout.Layout.from_rule(json.dumps(manifest), max_manifest_bytes=10)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    with self.assertRaises(errors.PlanError) as ctx:
+      layout.Layout.from_rule(manifest, max_rules=0)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    with self.assertRaises(errors.PlanError) as ctx:
+      layout.Layout.from_rule({**manifest, "default_float_dtype": "int8"})
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    with self.assertRaises(errors.PlanError) as ctx:
+      layout.Layout.from_rule({"rules": [{"source_keys": ["a"], "target_keys": ["__tmp__:dangling"], "ops": []}]})
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
 
 
 if __name__ == "__main__":
