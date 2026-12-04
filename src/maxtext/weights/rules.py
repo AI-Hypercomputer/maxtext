@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typed bidirectional weight-conversion rules, ModelSpec, and Family."""
+"""Typed bidirectional weight-conversion rules, ModelSpec, Family, and Protocol src_rule compiler."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import numpy as np
 
 from maxtext.weights import ops
 from maxtext.weights.errors import PlanError
-from maxtext.weights.layout import LayoutRule, Names
+from maxtext.weights.layout import Layout, LayoutRule, Names
 
 __all__ = [
     "Add",
@@ -48,9 +48,13 @@ __all__ = [
     "Transpose",
     "WeightConverter",
     "WeightRenaming",
+    "src_rule",
 ]
 
 Tower: TypeAlias = Literal["language", "vision", "audio", "mtp"]
+
+_OMITTED_SRC_RULE_OPS = frozenset({"quantize_fp8", "assert_zero_tail"})
+_CORE_OP_NAMES = frozenset(name for name, _ in ops.VALID_OP_SIGNATURES)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -417,3 +421,206 @@ class ModelSpec:
         hf_mtp_num_layers=hf_mtp_num_layers,
         hf_audio_layers=hf_audio_layers,
     )
+
+
+def _invert_layout_rules(layout_rules: Sequence[LayoutRule]) -> list[dict[str, Any]]:
+  """Inverts canonical->stored LayoutRules into stored->canonical wire rule dicts."""
+  return [
+      {
+          "source_keys": list(r.target_keys),
+          "target_keys": list(r.source_keys),
+          "ops": ops.invert(r.ops),
+      }
+      for r in reversed(layout_rules)
+  ]
+
+
+def _lower_converter_rule(rule: WeightConverter, *, allow_extensions: bool) -> dict[str, Any] | None:
+  flat_ops = [op for step in rule.steps for op in step.to_hf]
+  op_names = [next(iter(op)) for op in flat_ops]
+  if any(name in _OMITTED_SRC_RULE_OPS for name in op_names):
+    return None
+  if not allow_extensions:
+    bad_exts = [name for name in op_names if name not in _CORE_OP_NAMES]
+    if bad_exts:
+      raise PlanError("invalid_rule", [f"Extension op(s) {sorted(set(bad_exts))!r} require allow_extensions=True"])
+  return {"source_keys": list(rule.maxtext), "target_keys": list(rule.hf), "ops": flat_ops}
+
+
+def _append_hf_ties(fwd_rules: list[dict[str, Any]], hf_ties: Sequence[Tie]) -> None:
+  producer_by_hf = {r["target_keys"][0]: r for r in fwd_rules if len(r["target_keys"]) == 1}
+  for tie in hf_ties:
+    prod = producer_by_hf.get(tie.same_as)
+    if prod is None:
+      raise PlanError("invalid_rule", [f"Tie(HF, {tie.name!r}, {tie.same_as!r}) references unknown target"])
+    fwd_rules.append({"source_keys": list(prod["source_keys"]), "target_keys": [tie.name], "ops": list(prod["ops"])})
+
+
+def _should_drop_rule(r: Drop | Tie, present_mt: set[str]) -> bool:
+  if r.side is not Names.MAXTEXT:
+    return False
+  if isinstance(r, Tie):
+    return r.name in present_mt
+  return not r.optional or r.name in present_mt
+
+
+def _extract_family_forward(
+    rules: Sequence[Rule],
+    present_mt: set[str],
+    *,
+    allow_extensions: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+  """Lowers family rules into forward MAXTEXT->HF rule dicts and MaxText dropped_keys."""
+  fwd_rules: list[dict[str, Any]] = []
+  dropped: list[str] = []
+  hf_ties: list[Tie] = []
+  for r in rules:
+    if isinstance(r, WeightRenaming):
+      fwd_rules.append({"source_keys": [r.maxtext], "target_keys": [r.hf], "ops": []})
+    elif isinstance(r, WeightConverter):
+      if (lowered := _lower_converter_rule(r, allow_extensions=allow_extensions)) is not None:
+        fwd_rules.append(lowered)
+    elif isinstance(r, (Drop, Tie)) and _should_drop_rule(r, present_mt):
+      dropped.append(r.name)
+    elif isinstance(r, Tie) and r.side is Names.HF:
+      hf_ties.append(r)
+
+  _append_hf_ties(fwd_rules, hf_ties)
+  return fwd_rules, dropped
+
+
+def _can_fuse_single_hop(
+    s_rule: Mapping[str, Any],
+    family_by_src: Mapping[str, list[int]],
+    fwd_rules: Sequence[Mapping[str, Any]],
+    dropped_set: set[str],
+) -> list[int] | None:
+  """Returns indices of L identical 1->1 family rules fusible into a 1-axis unstack, or None."""
+  srcs, tgts, s_ops = s_rule["source_keys"], s_rule["target_keys"], s_rule["ops"]
+  is_plain_unstack = (
+      len(srcs) == 1
+      and len(s_ops) == 1
+      and "unstack" in s_ops[0]
+      and not srcs[0].startswith(ops.TMP_KEY_PREFIX)
+      and not any(k.startswith(ops.TMP_KEY_PREFIX) or k in dropped_set for k in tgts)
+  )
+  if not is_plain_unstack:
+    return None
+  indices: list[int] = []
+  for tgt in tgts:
+    matches = family_by_src.get(tgt, [])
+    if len(matches) != 1:
+      return None
+    f_rule = fwd_rules[matches[0]]
+    if len(f_rule["source_keys"]) != 1 or len(f_rule["target_keys"]) != 1:
+      return None
+    if f_rule["target_keys"][0].startswith(ops.TMP_KEY_PREFIX):
+      return None
+    indices.append(matches[0])
+  first_ops = fwd_rules[indices[0]]["ops"]
+  if any(fwd_rules[i]["ops"] != first_ops for i in indices[1:]):
+    return None
+  return indices
+
+
+def _emit_src_rule_entry(
+    s_rule: dict[str, Any],
+    family_by_src: Mapping[str, list[int]],
+    fwd_rules: Sequence[dict[str, Any]],
+    dropped_set: set[str],
+    consumed_family: set[int],
+    remap_to_tmp: dict[str, str],
+    *,
+    allow_extensions: bool,
+) -> list[dict[str, Any]]:
+  """Emits manifest rules for one inverted source rule: kept, fused with family rules, or tmp-chained."""
+  tgts = s_rule["target_keys"]
+  if all(t.startswith(ops.TMP_KEY_PREFIX) for t in tgts):
+    return [s_rule]
+  dropped_tgts = [t for t in tgts if t in dropped_set]
+  if dropped_tgts and len(dropped_tgts) < len(tgts) and not allow_extensions:
+    raise PlanError("invalid_rule", [f"Partial-rule dropped_keys {dropped_tgts!r} require allow_extensions=True"])
+  if dropped_tgts and len(dropped_tgts) == len(tgts):
+    return [s_rule]
+  fused_idxs = _can_fuse_single_hop(s_rule, family_by_src, fwd_rules, dropped_set)
+  if fused_idxs is not None:
+    consumed_family.update(fused_idxs)
+    first_ops = fwd_rules[fused_idxs[0]]["ops"]
+    return [
+        {
+            "source_keys": list(s_rule["source_keys"]),
+            "target_keys": [fwd_rules[i]["target_keys"][0] for i in fused_idxs],
+            "ops": ops.simplify([*s_rule["ops"], *first_ops]),
+        }
+    ]
+  if not any(t in family_by_src for t in tgts):
+    return [s_rule]
+  tmp_tgts = [f"{ops.TMP_KEY_PREFIX}canon:{t}" for t in tgts]
+  for real_t, tmp_t in zip(tgts, tmp_tgts, strict=True):
+    remap_to_tmp[real_t] = tmp_t
+  out = [{"source_keys": list(s_rule["source_keys"]), "target_keys": tmp_tgts, "ops": list(s_rule["ops"])}]
+  out.extend({"source_keys": [remap_to_tmp[t]], "target_keys": [t], "ops": []} for t in dropped_tgts)
+  return out
+
+
+def _compose_src_and_family(
+    src_inv: list[dict[str, Any]],
+    fwd_rules: list[dict[str, Any]],
+    dropped: list[str],
+    *,
+    allow_extensions: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+  """Composes inverted source layout rules with forward family rules into Showcase-3 manifest rules."""
+  dropped_set = set(dropped)
+  family_by_src: dict[str, list[int]] = {}
+  for idx, r in enumerate(fwd_rules):
+    for key in r["source_keys"]:
+      family_by_src.setdefault(key, []).append(idx)
+
+  emitted: list[dict[str, Any]] = []
+  consumed_family: set[int] = set()
+  remap_to_tmp: dict[str, str] = {}
+  for s_rule in src_inv:
+    emitted.extend(
+        _emit_src_rule_entry(
+            s_rule,
+            family_by_src,
+            fwd_rules,
+            dropped_set,
+            consumed_family,
+            remap_to_tmp,
+            allow_extensions=allow_extensions,
+        )
+    )
+  for idx, f_rule in enumerate(fwd_rules):
+    if idx not in consumed_family:
+      emitted.append(
+          {
+              "source_keys": [remap_to_tmp.get(k, k) for k in f_rule["source_keys"]],
+              "target_keys": list(f_rule["target_keys"]),
+              "ops": list(f_rule["ops"]),
+          }
+      )
+  return emitted, list(dict.fromkeys(dropped))
+
+
+def src_rule(rules: Sequence[Rule], src: Layout, *, allow_extensions: bool = True) -> dict[str, Any]:
+  """Compiles family rules and a source `Layout` into a validated Protocol `weight_mapping` JSON dict."""
+  if src.names is not Names.MAXTEXT:
+    raise PlanError("invalid_rule", [f"src_rule requires Names.MAXTEXT source layout, got {src.names}"])
+  src_inv = _invert_layout_rules(src.rules)
+  canonical_from_src = {t for r in src_inv for t in r["target_keys"] if not t.startswith(ops.TMP_KEY_PREFIX)}
+  src_leaf_keys = set(src.leaves) if src.leaves is not None else set()
+  present_mt = src_leaf_keys | canonical_from_src
+
+  fwd_rules, dropped = _extract_family_forward(rules, present_mt, allow_extensions=allow_extensions)
+  emitted_rules, emitted_dropped = _compose_src_and_family(src_inv, fwd_rules, dropped, allow_extensions=allow_extensions)
+  manifest: dict[str, Any] = {
+      "schema_version": ops.SCHEMA_VERSION,
+      "rules": emitted_rules,
+      "tied_keys": [],
+      "dropped_keys": emitted_dropped,
+  }
+  if src.expert_axis_grouped is True:
+    manifest["expert_axis_grouped"] = True
+  return ops.validate_manifest(manifest)
