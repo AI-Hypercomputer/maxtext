@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sampler topology and dtype policy for RL rollout weight sync."""
+"""Sampler topology, dtype policy, and `maxtext` layout rules for RL rollout weight sync."""
 
 from __future__ import annotations
 
@@ -24,10 +24,12 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.common import common_types
 from maxtext.integration.vllm import convert_utils
 from maxtext.utils import checkpoint_dtype_utils
 from maxtext.weights import ops
-from maxtext.weights.layout import DtypePolicy
+from maxtext.weights.errors import PlanError
+from maxtext.weights.layout import DtypePolicy, Layout, LayoutRule, Names
 from maxtext.weights.rules import ModelSpec
 
 _TRUE_STRS = frozenset({"true", "1", "yes", "t", "y"})
@@ -242,4 +244,293 @@ def rl_dtype_policy(
       target_np,
       _is_b3_passthrough(spec, topology),
       resolved_backend == "vllm_torchax",
+  )
+
+
+def _scale_dim(dim: int, block_size: int) -> int:
+  return dim if dim < block_size else dim // block_size
+
+
+def _canonical_leaf_shapes(src: Layout) -> dict[str, tuple[int, ...]]:
+  """Infers canonical (post-invert(src.rules)) per-layer key shapes from `src.leaves` and `src.rules`."""
+  if src.leaves is None:
+    raise PlanError("invalid_rule", ["maxtext rollout_layout requires populated src.leaves"])
+  shapes: dict[str, tuple[int, ...]] = {k: v.shape for k, v in src.leaves.items()}
+  consumed: set[str] = set()
+  for rule in reversed(src.rules):
+    if len(rule.target_keys) != 1 or rule.target_keys[0] not in shapes:
+      continue
+    in_key = rule.target_keys[0]
+    in_shape = shapes[in_key]
+    consumed.add(in_key)
+    inv_ops = ops.invert(rule.ops)
+    if len(inv_ops) == 1 and "unstack" in inv_ops[0]:
+      axis = int(inv_ops[0]["unstack"]["axis"]) % len(in_shape)
+      out_shape = in_shape[:axis] + in_shape[axis + 1 :]
+      for out_k in rule.source_keys:
+        shapes[out_k] = out_shape
+    elif not inv_ops and len(rule.source_keys) == 1:
+      shapes[rule.source_keys[0]] = in_shape
+  return {k: v for k, v in shapes.items() if k not in consumed and not k.startswith(ops.TMP_KEY_PREFIX)}
+
+
+def _per_shard_pad_ops(
+    shape: tuple[int, ...], axis: int, padded_dim: int, n_shards: int, layout_mode: str
+) -> list[ops.Op]:
+  """Ops that zero-pad `axis` to `padded_dim`: per shard when interleaved, on the tail otherwise."""
+  dim = shape[axis]
+  if padded_dim <= dim:
+    return []
+  if layout_mode == convert_utils.MoEFusedLayout.CONCAT or n_shards <= 1:
+    return [{"pad": {"axis": axis, "sizes": [0, padded_dim - dim]}}]
+  chunk, padded_chunk = dim // n_shards, padded_dim // n_shards
+  split_shape = [*shape[:axis], n_shards, chunk, *shape[axis + 1 :]]
+  padded_shape = [*shape[:axis], n_shards, padded_chunk, *shape[axis + 1 :]]
+  final_shape = [*shape[:axis], padded_dim, *shape[axis + 1 :]]
+  return [
+      {"reshape": {"src_shape": list(shape), "dst_shape": split_shape}},
+      {"pad": {"axis": axis + 1, "sizes": [0, padded_chunk - chunk]}},
+      {"reshape": {"src_shape": padded_shape, "dst_shape": final_shape}},
+  ]
+
+
+def _fuse_wi_ops(shape: tuple[int, ...], padded_dim: int, n_shards: int, layout_mode: str) -> list[ops.Op]:
+  """Ops that pad and fuse `(wi_0, wi_1)` into `wi`: per-shard interleaved or `[gate | up]` concatenated."""
+  e, emb, dim = shape
+  if layout_mode == convert_utils.MoEFusedLayout.CONCAT:
+    pad = [{"pad": {"axis": 2, "sizes": [0, padded_dim - dim]}}] if padded_dim > dim else []
+    return [*pad, {"concat": {"axis": 2, "sizes": [padded_dim, padded_dim]}}]
+  chunk, padded_chunk = dim // n_shards, padded_dim // n_shards
+  out_ops: list[ops.Op] = [{"reshape": {"src_shape": [e, emb, dim], "dst_shape": [e, emb, n_shards, chunk]}}]
+  if padded_chunk > chunk:
+    out_ops.append({"pad": {"axis": 3, "sizes": [0, padded_chunk - chunk]}})
+  out_ops.append({"concat": {"axis": 3, "sizes": [padded_chunk, padded_chunk]}})
+  out_ops.append({"reshape": {"src_shape": [e, emb, n_shards, 2 * padded_chunk], "dst_shape": [e, emb, 2 * padded_dim]}})
+  return out_ops
+
+
+def _emit_maybe_fp8_moe_rules(
+    src_keys: tuple[str, ...],
+    dst_key: str,
+    base_ops: list[ops.Op],
+    topology: Topology,
+) -> list[LayoutRule]:
+  """Emits the MoE rule for `dst_key`, routed through `quantize_fp8` tmp keys under `fp8_moe`."""
+  if not topology.fp8_moe:
+    return [LayoutRule(src_keys, (dst_key,), tuple(base_ops))] if (base_ops or src_keys != (dst_key,)) else []
+  q_kw: dict[str, Any] = {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn"}
+  if topology.compute_dtype is not None:
+    q_kw["input_dtype"] = np.dtype(topology.compute_dtype).name
+  q_tmp, s_tmp = f"{ops.TMP_KEY_PREFIX}{dst_key}:q", f"{ops.TMP_KEY_PREFIX}{dst_key}:s"
+  return [
+      LayoutRule(src_keys, (q_tmp, s_tmp), (*base_ops, {"quantize_fp8": q_kw}), sharding=None),
+      LayoutRule((q_tmp,), (dst_key,), (), sharding=None),
+      LayoutRule((s_tmp,), (f"{dst_key}_scale",), (), sharding=None),
+  ]
+
+
+def _validate_maxtext_fp8_moe(spec: ModelSpec, topology: Topology, padded_dim: int) -> None:
+  """Raises `quant_block_indivisible` when MoE padding or sharding breaks block alignment."""
+  b = spec.weight_block_size
+  if b is None:
+    return
+  moe_dim = spec.moe_mlp_dim
+  crossed = (moe_dim < b <= 2 * padded_dim) if topology.prefuse_moe else (moe_dim < b <= padded_dim)
+  if crossed:
+    raise PlanError(
+        "quant_block_indivisible", [f"MoE dim crosses weight_block_size={b} (src={moe_dim}, padded={padded_dim})"]
+    )
+  if padded_dim >= b and padded_dim % b != 0:
+    raise PlanError("quant_block_indivisible", [f"padded_dim={padded_dim} not divisible by weight_block_size={b}"])
+  is_interleave = topology.moe_fused_layout == convert_utils.MoEFusedLayout.PER_SHARD_INTERLEAVE
+  if (
+      is_interleave
+      and moe_dim >= b
+      and ((moe_dim // topology.moe_tp) % b != 0 or (padded_dim // topology.moe_tp) % b != 0)
+  ):
+    raise PlanError("quant_block_indivisible", [f"Per-shard MoE chunk indivisible by weight_block_size={b}"])
+
+
+def _validate_maxtext_kv(spec: ModelSpec, topology: Topology, *, is_b3_fp8: bool) -> None:
+  if topology.kv_tp % spec.num_kv_heads != 0:
+    raise PlanError("sharding_indivisible", [f"kv_tp={topology.kv_tp} not divisible by num_kv_heads={spec.num_kv_heads}"])
+  b = spec.weight_block_size
+  if is_b3_fp8 and b is not None and (spec.num_kv_heads >= b or topology.kv_tp >= b):
+    raise PlanError("quant_block_indivisible", [f"KV scale repeat requires num_kv_heads and kv_tp < {b}"])
+
+
+def _validate_maxtext_rollout(
+    cfg: Any,
+    spec: ModelSpec,
+    topology: Topology,
+    *,
+    is_b3_fp8: bool,
+    needs_kv: bool,
+    needs_moe: bool,
+) -> tuple[int, bool]:
+  """Validates KV and MoE divisibility upfront and returns `(padded_dim, routed_scales)`."""
+  if is_b3_fp8 and spec.weight_block_size is None:
+    raise PlanError("invalid_rule", ["B3 RL sync requires blockwise FP8 (weight_block_size must not be None)"])
+  if needs_kv:
+    _validate_maxtext_kv(spec, topology, is_b3_fp8=is_b3_fp8)
+
+  moe_dim = spec.moe_mlp_dim
+  padded_dim = max(moe_dim, topology.padded_base_moe_mlp_dim or moe_dim)
+  routed_scales = is_b3_fp8 and not common_types.is_module_unquantized(cfg, "routed_experts")
+  if not needs_moe:
+    return padded_dim, routed_scales
+  is_interleave = topology.moe_fused_layout == convert_utils.MoEFusedLayout.PER_SHARD_INTERLEAVE
+  if not is_interleave and topology.moe_fused_layout != convert_utils.MoEFusedLayout.CONCAT:
+    raise PlanError("invalid_rule", [f"Unknown moe_fused_layout: {topology.moe_fused_layout!r}"])
+  if is_interleave and (moe_dim % topology.moe_tp != 0 or padded_dim % topology.moe_tp != 0):
+    raise PlanError("sharding_indivisible", [f"moe_mlp_dim={moe_dim} or padded={padded_dim} % moe_tp={topology.moe_tp}"])
+  if routed_scales:
+    _validate_maxtext_fp8_moe(spec, topology, padded_dim)
+  return padded_dim, routed_scales
+
+
+def _maxtext_kv_rules(
+    canonical_shapes: Mapping[str, tuple[int, ...]],
+    spec: ModelSpec,
+    topology: Topology,
+    *,
+    is_b3_fp8: bool,
+) -> list[LayoutRule]:
+  """Rules that repeat decoder key/value heads (and their B3 FP8 scales) up to `kv_tp`."""
+  rep = topology.kv_tp // spec.num_kv_heads
+  rules_out: list[LayoutRule] = []
+  for key, shape in sorted(canonical_shapes.items()):
+    # Vision/audio tower attention shares the `-key-kernel` suffix but is never KV-replicated.
+    if not key.startswith("params-decoder-") or not key.endswith(("-key-kernel", "-value-kernel")):
+      continue
+    if len(shape) < 2 or shape[-2] != spec.num_kv_heads:
+      continue
+    axis = len(shape) - 2
+    rules_out.append(LayoutRule((key,), (key,), ({"repeat": {"axis": axis, "times": rep}},)))
+    scale_k = f"{key}_scale"
+    if is_b3_fp8 and scale_k in canonical_shapes:
+      rules_out.append(LayoutRule((scale_k,), (scale_k,), ({"repeat": {"axis": axis, "times": rep}},)))
+  if not rules_out:
+    raise PlanError("invalid_rule", ["KV replication applies but no matching key/value kernel keys found in src"])
+  return rules_out
+
+
+def _moe_wi_pair_rules(
+    wi_0: str,
+    wi_1: str,
+    prefix: str,
+    canonical_shapes: Mapping[str, tuple[int, ...]],
+    topology: Topology,
+    padded_dim: int,
+    scale_padded: int,
+    routed_scales: bool,
+) -> list[LayoutRule]:
+  """Rules for one `(wi_0, wi_1)` pair: fused into `wi` when prefused, else padded in place."""
+  out: list[LayoutRule] = []
+  if topology.prefuse_moe:
+    ops_wi = _fuse_wi_ops(canonical_shapes[wi_0], padded_dim, topology.moe_tp, topology.moe_fused_layout)
+    out.extend(_emit_maybe_fp8_moe_rules((wi_0, wi_1), f"{prefix}-wi", ops_wi, topology))
+    if routed_scales and f"{wi_0}_scale" in canonical_shapes and f"{wi_1}_scale" in canonical_shapes:
+      s_ops = _fuse_wi_ops(canonical_shapes[f"{wi_0}_scale"], scale_padded, topology.moe_tp, topology.moe_fused_layout)
+      out.append(LayoutRule((f"{wi_0}_scale", f"{wi_1}_scale"), (f"{prefix}-wi_scale",), tuple(s_ops)))
+    return out
+  for wk in (wi_0, wi_1):
+    pad_ops = _per_shard_pad_ops(canonical_shapes[wk], 2, padded_dim, topology.moe_tp, topology.moe_fused_layout)
+    out.extend(_emit_maybe_fp8_moe_rules((wk,), wk, pad_ops, topology))
+    if routed_scales and f"{wk}_scale" in canonical_shapes:
+      s_ops = _per_shard_pad_ops(
+          canonical_shapes[f"{wk}_scale"], 2, scale_padded, topology.moe_tp, topology.moe_fused_layout
+      )
+      if s_ops:
+        out.append(LayoutRule((f"{wk}_scale",), (f"{wk}_scale",), tuple(s_ops)))
+  return out
+
+
+def _moe_wo_rules(
+    key: str,
+    shape: tuple[int, ...],
+    canonical_shapes: Mapping[str, tuple[int, ...]],
+    topology: Topology,
+    padded_dim: int,
+    scale_padded: int,
+    routed_scales: bool,
+) -> list[LayoutRule]:
+  """Rules that pad one routed `wo` (and its B3 FP8 scale) on the MoE hidden axis."""
+  pad_ops = _per_shard_pad_ops(shape, 1, padded_dim, topology.moe_tp, topology.moe_fused_layout)
+  out = _emit_maybe_fp8_moe_rules((key,), key, pad_ops, topology)
+  scale_k = f"{key}_scale"
+  if routed_scales and scale_k in canonical_shapes:
+    s_ops = _per_shard_pad_ops(canonical_shapes[scale_k], 1, scale_padded, topology.moe_tp, topology.moe_fused_layout)
+    if s_ops:
+      out.append(LayoutRule((scale_k,), (scale_k,), tuple(s_ops)))
+  return out
+
+
+def _maxtext_moe_rules(
+    canonical_shapes: Mapping[str, tuple[int, ...]],
+    spec: ModelSpec,
+    topology: Topology,
+    padded_dim: int,
+    routed_scales: bool,
+) -> list[LayoutRule]:
+  """Rules for every routed-expert `wi_0`/`wi_1`/`wo` key found structurally in the source."""
+  rules_out: list[LayoutRule] = []
+  matched = False
+  b = spec.weight_block_size
+  scale_padded = _scale_dim(padded_dim, b) if (routed_scales and b is not None) else padded_dim
+  for key, shape in sorted(canonical_shapes.items()):
+    if len(shape) != 3:
+      continue
+    if key.endswith("-wi_0") and f"{key[: -len('-wi_0')]}-wi_1" in canonical_shapes:
+      prefix = key[: -len("-wi_0")]
+      matched = True
+      rules_out.extend(
+          _moe_wi_pair_rules(
+              key, f"{prefix}-wi_1", prefix, canonical_shapes, topology, padded_dim, scale_padded, routed_scales
+          )
+      )
+    elif key.endswith("-wo"):
+      matched = True
+      rules_out.extend(_moe_wo_rules(key, shape, canonical_shapes, topology, padded_dim, scale_padded, routed_scales))
+  if not matched:
+    raise PlanError("invalid_rule", ["MoE transforms apply but no routed-expert wi_0/wi_1/wo keys matched src"])
+  return rules_out
+
+
+def rollout_layout(
+    cfg: Any,
+    spec: ModelSpec,
+    topology: Topology,
+    *,
+    backend: str | None = None,
+    src: Layout | None = None,
+) -> Layout:
+  """Builds the target RL sampler `Layout` for the `maxtext` backend."""
+  resolved_backend = backend or getattr(cfg, "rollout_backend", "maxtext")
+  policy = rl_dtype_policy(cfg, spec, topology, backend=resolved_backend)
+  if resolved_backend != "maxtext":
+    raise PlanError("invalid_rule", [f"Unsupported rollout backend {resolved_backend!r} in serving_rules"])
+
+  is_b3_fp8 = _is_b3_passthrough(spec, topology)
+  needs_kv = topology.kv_tp > spec.num_kv_heads
+  needs_moe = spec.num_experts > 1
+  padded_dim, routed_scales = _validate_maxtext_rollout(
+      cfg, spec, topology, is_b3_fp8=is_b3_fp8, needs_kv=needs_kv, needs_moe=needs_moe
+  )
+  if not needs_kv and not needs_moe:
+    return Layout(names=Names.MAXTEXT, leaves=None, rules=(), dtype_policy=policy, expert_axis_grouped=None)
+  if src is None:
+    raise PlanError("invalid_rule", ["maxtext rollout_layout requires src Layout when KV or MoE transforms apply"])
+  canonical_shapes = _canonical_leaf_shapes(src)
+  rules_out: list[LayoutRule] = []
+  if needs_kv:
+    rules_out.extend(_maxtext_kv_rules(canonical_shapes, spec, topology, is_b3_fp8=is_b3_fp8))
+  if needs_moe:
+    rules_out.extend(_maxtext_moe_rules(canonical_shapes, spec, topology, padded_dim, routed_scales))
+  return Layout(
+      names=Names.MAXTEXT,
+      leaves=None,
+      rules=tuple(rules_out),
+      dtype_policy=policy,
+      expert_axis_grouped=True if needs_moe else None,
   )
