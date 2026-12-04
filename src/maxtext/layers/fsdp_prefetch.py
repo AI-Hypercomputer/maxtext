@@ -1210,6 +1210,8 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
   )
 
   last = length - 1
+  ordered = length > 2 and (length - 2) // 2 >= 2
+  offload_mid = ctx.offload_layer_inputs and ordered  # As in the forward pass.
   g_inter_last_diff = _slice_at(g_inter_diff, last)
   g_inter_0 = rebuild_g_inter(_slice_at(g_inter_diff, 0)) if length > 1 else None
   # Tie peeled backward slices to `g` and `g_inter_last_diff` so XLA cannot CSE backward
@@ -1217,7 +1219,19 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
   # pass, without placing an optimization_barrier on the full layer parameter stack.
   params_last = _slice_at(params, last)
   params_prev_init = _slice_at(params, last - 1) if length > 1 else None
-  if length > 1:
+  y_prev_idx_init = None
+  if offload_mid:
+    y_prev_idx_init = jnp.asarray(last - 2, jnp.int32)
+    g, g_inter_last_diff, params_last, params_prev_init, y_prev_idx_init = jax.lax.optimization_barrier(
+        (
+            g,
+            g_inter_last_diff,
+            params_last,
+            params_prev_init,
+            y_prev_idx_init,
+        )
+    )
+  elif length > 1:
     g, g_inter_last_diff, params_last, params_prev_init = jax.lax.optimization_barrier(
         (g, g_inter_last_diff, params_last, params_prev_init)
     )
@@ -1226,6 +1240,9 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
   w_last = gather_fn(params_last)
   layout = layout_fn(y_last_in, w_last, _slice_at(state, last))
   w_prev = gather_fn(params_prev_init) if length > 1 else None  # AG(L-2) || bwd(L-1).
+  # Prefetch layer (L-2)'s offloaded input concurrently with bwd(L-1) so the PCIe H2D copy
+  # finishes before layer (L-2) begins instead of blocking on dynamic-slice-done.
+  y_prev_init = _host_stack_read(ys_mid, y_prev_idx_init) if offload_mid else None
   g, dw = layer_vjp_fn(
       y_last_in, w_last, _slice_at(state, last), (g, rebuild_g_inter(g_inter_last_diff)), saved_last, layout
   )
@@ -1272,22 +1289,23 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
       # extra backward layer is peeled out of the loop (where its collectives would not overlap).
       # `pend_dcn` starts as typed zeros: the first step all-reduces them and writes them to row
       # `min(k + 2, last)` = `last`, which the next step overwrites with the real `AR_DCN(last)`.
-      ordered = (length - 2) // 2 >= 2
-      offload_mid = ctx.offload_layer_inputs and ordered  # As in the forward pass.
       pend_dcn = jax.tree.map(
           lambda s: jnp.zeros(s.shape, s.dtype, out_sharding=s.sharding), jax.eval_shape(rs_fn.ici, pend_ici)
       )
 
       def body_dcn(carry, xs):
-        g_k, w_k, d_acc, pend_ici_k, pend_dcn_k = carry
+        g_k, w_k, y_carry, d_acc, pend_ici_k, pend_dcn_k = carry
         y_k, saved_k, g_inter_k, state_k, k_idx = xs
         if offload_mid:
-          y_k = _host_stack_read(ys_mid, k_idx - 1)
+          y_k = y_carry
         params_prev = _slice_at(params, k_idx - 1)
         if ordered:
-          g_k, g_inter_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier(
-              (g_k, g_inter_k, y_k, saved_k, params_prev)
+          g_k, g_inter_k, y_k, saved_k, params_prev, k_idx = jax.lax.optimization_barrier(
+              (g_k, g_inter_k, y_k, saved_k, params_prev, k_idx)
           )
+        # On the final scan step (k=1), `maximum(k_idx - 2, 0)` performs a harmless dummy read of
+        # slot 0 (overlapped with bwd(1)) whose result is discarded since peeled layer 0 uses `x_in`.
+        y_km1 = _host_stack_read(ys_mid, jnp.maximum(k_idx - 2, 0)) if offload_mid else None  # H2D(k-1) || bwd(k).
         dcn_row = jnp.minimum(k_idx + 2, last)
         d_acc = write(d_acc, rs_fn.dcn(pend_dcn_k), dcn_row, "tagged")  # AR_DCN(k+2) || bwd(k).
         next_pend_dcn = rs_fn.ici(pend_ici_k)  # RS_ICI(k+1) || bwd(k).
@@ -1297,14 +1315,14 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
         if ordered:
           g_km1, dw_k = jax.lax.optimization_barrier((g_km1, dw_k))
         d_acc = write(d_acc, dw_k, k_idx, "untagged")
-        return (g_km1, w_km1, d_acc, deferred(dw_k), next_pend_dcn), None
+        return (g_km1, w_km1, y_km1, d_acc, deferred(dw_k), next_pend_dcn), None
 
       # Iterates k = length-2 .. 1; element j of xs is layer k = j + 1.
       ys_xs = jnp.zeros((length - 2, 0), jnp.int8) if offload_mid else ys_mid
       g_inter_mid = _slice_range(g_inter_diff, 1, length - 1)
-      (g, w_prev, d_params, pend_ici, pend_dcn), _ = jax.lax.scan(
+      (g, w_prev, _, d_params, pend_ici, pend_dcn), _ = jax.lax.scan(
           body_dcn,
-          (g, w_prev, d_params, pend_ici, pend_dcn),
+          (g, w_prev, y_prev_init, d_params, pend_ici, pend_dcn),
           (
               ys_xs,
               saved_mid,
@@ -1324,22 +1342,23 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
     d_params = write(d_params, rs_fn(dw, "untagged"), last, "untagged")
     pending = deferred(dw)
     if length > 2:
-      ordered = (length - 2) // 2 >= 2
-      offload_mid = ctx.offload_layer_inputs and ordered  # As in the forward pass.
 
       def body(carry, xs):
-        g_k, w_k, d_acc, pending = carry
+        g_k, w_k, y_carry, d_acc, pending = carry
         y_k, saved_k, g_inter_k, state_k, k_idx = xs
         if offload_mid:
-          # Layer k's input from the host buffer: an async host-to-device copy of one slice.
-          y_k = _host_stack_read(ys_mid, k_idx - 1)
+          y_k = y_carry
         params_prev = _slice_at(params, k_idx - 1)
         if ordered:
           # In the 2nd unrolled step of each iteration, waits for the 1st step's g_k (which is
           # barrier-tied to dw_k) so W(k) and dW(k) are dead before AG(k-2) and recompute(k-1) start.
-          g_k, g_inter_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier(
-              (g_k, g_inter_k, y_k, saved_k, params_prev)
+          g_k, g_inter_k, y_k, saved_k, params_prev, k_idx = jax.lax.optimization_barrier(
+              (g_k, g_inter_k, y_k, saved_k, params_prev, k_idx)
           )
+        # Prefetch layer (k-1)'s offloaded input concurrently with bwd(k) (H2D(k-1) || bwd(k)).
+        # On the final scan step (k=1), `maximum(k_idx - 2, 0)` performs a harmless dummy read of
+        # slot 0 (overlapped with bwd(1)) whose result is discarded since peeled layer 0 uses `x_in`.
+        y_km1 = _host_stack_read(ys_mid, jnp.maximum(k_idx - 2, 0)) if offload_mid else None
         d_acc = write(d_acc, rs_fn(pending, "tagged"), k_idx + 1, "tagged")  # RS(k+1) || bwd(k).
         w_km1 = gather_fn(params_prev)  # AG(k-1) || bwd(k).
         g_km1, dw_k = layer_vjp_fn(y_k, w_k, state_k, (g_k, rebuild_g_inter(g_inter_k)), saved_k, layout)
@@ -1347,14 +1366,14 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
         if ordered:
           g_km1, dw_k = jax.lax.optimization_barrier((g_km1, dw_k))
         d_acc = write(d_acc, dw_k, k_idx, "untagged")
-        return (g_km1, w_km1, d_acc, deferred(dw_k)), None
+        return (g_km1, w_km1, y_km1, d_acc, deferred(dw_k)), None
 
       # Iterates k = length-2 .. 1; element j of xs is layer k = j + 1.
       ys_xs = jnp.zeros((length - 2, 0), jnp.int8) if offload_mid else ys_mid  # Unused placeholder when offloaded.
       g_inter_mid = _slice_range(g_inter_diff, 1, length - 1)
-      (g, w_prev, d_params, pending), _ = jax.lax.scan(
+      (g, w_prev, _, d_params, pending), _ = jax.lax.scan(
           body,
-          (g, w_prev, d_params, pending),
+          (g, w_prev, y_prev_init, d_params, pending),
           (
               ys_xs,
               saved_mid,

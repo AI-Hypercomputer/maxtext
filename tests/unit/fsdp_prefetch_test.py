@@ -1535,18 +1535,23 @@ class FsdpPrefetchLayerInputOffloadTest(unittest.TestCase):
   def test_offloaded_inputs_match_reference_and_on_device(self):
     if jax.device_count() < 4:
       self.skipTest("Needs 4 devices.")
-    # 6 layers: the middle layers' loop (4 layers, unroll=2) has 2 trips, so their inputs are offloaded.
-    got, ref, jaxpr = self._grads("offload", length=6)
-    for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
-      np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
-    on_device, _, device_jaxpr = self._grads("device", length=6)
-    for g, d in zip(jax.tree.leaves(got), jax.tree.leaves(on_device)):
-      np.testing.assert_allclose(np.asarray(g), np.asarray(d), rtol=1e-6, atol=1e-6)
-    # 3 device_puts: the host buffer for the middle layers' inputs, each input's move into it (one
-    # dynamic_update_slice per layer in the forward loop body) and its move back (backward loop body).
-    # The per-layer remat does not offload a second copy of the input (which would add 2 per remat site).
-    self.assertEqual(len(re.findall(r"= device_put\b", jaxpr)), 3, jaxpr)
-    self.assertNotRegex(device_jaxpr, r"= device_put\b")
+    # Cover both even (6 layers -> 4 middle layers, 2 full unroll=2 trips) and odd (7 layers -> 5 middle
+    # layers, 2 trips + 1 peeled unroll=2 remainder step) lengths with `y_carry` prefetch.
+    for length in (6, 7):
+      with self.subTest(length=length):
+        got, ref, jaxpr = self._grads("offload", length=length)
+        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
+          np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+        on_device, _, device_jaxpr = self._grads("device", length=length)
+        for g, d in zip(jax.tree.leaves(got), jax.tree.leaves(on_device)):
+          np.testing.assert_allclose(np.asarray(g), np.asarray(d), rtol=1e-6, atol=1e-6)
+        # 4 device_puts: the host buffer for the middle layers' inputs, each input's move into it (one
+        # dynamic_update_slice per layer in the forward loop body), the peeled H2D prefetch of layer
+        # (length-2)'s input overlapping bwd(length-1), and each subsequent H2D prefetch of layer (k-1)'s
+        # input overlapping bwd(k) in the backward loop body.
+        # The per-layer remat does not offload a second copy of the input (which would add 2 per remat site).
+        self.assertEqual(len(re.findall(r"= device_put\b", jaxpr)), 4, jaxpr)
+        self.assertNotRegex(device_jaxpr, r"= device_put\b")
 
   def test_single_trip_loop_keeps_inputs_on_device(self):
     if jax.device_count() < 4:
