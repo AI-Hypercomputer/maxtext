@@ -2642,7 +2642,18 @@ class AttentionOp(nnx.Module):
       segment_axis_names_splash_kernel = self._logical_to_mesh_axes((Q_LENGTH,))
       if indexer_mask is None and mask is not None:
         splash_kernel = wrap_tokamax_splash_kernel(single_head_mask)
-        splash_kernel = self._maybe_shard_with_pspec(splash_kernel, segment_axis_names_splash_kernel)
+        # `manual_sharding_spec` splits the mask metadata over the query sequence shards but keeps
+        # `partial_mask_blocks` replicated: masks without a `mask_function` (e.g. `CausalMask & LocalMask`)
+        # deduplicate the partial blocks of the whole mask into that one array, and `mask_next` indexes it globally.
+        segment_axis_names_splash_kernel = splash_kernel.manual_sharding_spec(
+            jax.sharding.NamedSharding(self.mesh, segment_axis_names_splash_kernel)
+        )
+        splash_kernel = jax.tree.map(
+            lambda arr, spec: None if arr is None else self._maybe_shard_with_pspec(arr, spec),
+            splash_kernel,
+            segment_axis_names_splash_kernel,
+            is_leaf=lambda x: x is None,
+        )
       else:
         splash_kernel = None
     elif not use_tokamax_ring and not use_ulysses and not use_usp and self.config.use_jax_splash:
