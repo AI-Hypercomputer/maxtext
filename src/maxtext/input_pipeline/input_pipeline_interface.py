@@ -19,6 +19,7 @@ import jax
 from jax.sharding import PartitionSpec as P
 
 from maxtext.configs import pyconfig
+from maxtext.input_pipeline import grain_data_processing
 from maxtext.input_pipeline.grain_data_processing import make_grain_train_iterator
 from maxtext.input_pipeline.grain_data_processing import make_grain_eval_iterator
 from maxtext.input_pipeline.hf_data_processing import make_hf_train_iterator
@@ -61,6 +62,16 @@ def create_process_specific_iterator(
   return output_iterator
 
 
+def _shards_arrayrecord_counting(config: pyconfig.HyperParameters) -> bool:
+  """Whether the processes split ArrayRecord record counting before splitting into loading and placeholder hosts."""
+  return (
+      config.dataset_type == "grain"
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+      and jax.process_count() > 1
+  )
+
+
 def create_data_iterator(config: pyconfig.HyperParameters, mesh):
   """Create train and eval data iterators given configs and mesh."""
 
@@ -101,12 +112,7 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
       config.max_target_length,
       mesh,
   )
-  output_train_iterator = create_process_specific_iterator(config, mesh, process_indices_train, train_iterator)
-  if config.expansion_factor_real_data > 1:  # assert number of hosts loading real data
-    assert len(process_indices_train) == jax.process_count() // config.expansion_factor_real_data
-
-  # Generate output eval iterator
-  output_eval_iterator = None
+  process_indices_eval = None
   if config.eval_interval > 0:
     process_indices_eval = get_process_loading_real_data(
         config.data_sharding,
@@ -115,7 +121,32 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
         config.max_target_length,
         mesh,
     )
+  if _shards_arrayrecord_counting(config):
+    # Collectives: every process takes part, also the ones that get a PlaceHolderDataIterator. Both run before any
+    # iterator is built, so that a loading process that fails to build one leaves no process waiting in them.
+    train_file_instructions = grain_data_processing.resolve_arrayrecord_file_instructions(
+        config.grain_train_files,
+        process_indices_train,
+        mixture_config_path=config.grain_train_mixture_config_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+    )
+    train_iterator = functools.partial(train_iterator, file_instructions=train_file_instructions)
+    if process_indices_eval is not None:
+      eval_file_instructions = grain_data_processing.resolve_arrayrecord_file_instructions(
+          config.grain_eval_files,
+          process_indices_eval,
+          hf_access_token=config.hf_access_token,
+          max_workers=config.grain_data_source_max_workers,
+      )
+      eval_iterator = functools.partial(eval_iterator, file_instructions=eval_file_instructions)
+  output_train_iterator = create_process_specific_iterator(config, mesh, process_indices_train, train_iterator)
+  if config.expansion_factor_real_data > 1:  # assert number of hosts loading real data
+    assert len(process_indices_train) == jax.process_count() // config.expansion_factor_real_data
 
+  # Generate output eval iterator
+  output_eval_iterator = None
+  if process_indices_eval is not None:
     if config.expansion_factor_real_data > 1:
       assert len(process_indices_eval) == jax.process_count() // config.expansion_factor_real_data
     output_eval_iterator = create_process_specific_iterator(
