@@ -26,8 +26,10 @@ from maxtext.utils import elastic_utils
 
 
 def parse_and_keep_features(dataset, config, data_columns, tokenize):
-  """Parse arrayrecord features or keep specified columns for other formats."""
-  if config.grain_file_type in ("arrayrecord", "tfrecord"):
+  """Parse serialized (arrayrecord / tfrecord) features, or keep the specified columns of already-decoded rows."""
+  # Synthetic rows are generated decoded; `grain_file_type` describes files and does not apply to them.
+  serialized = config.dataset_type != "synthetic" and config.grain_file_type in ("arrayrecord", "tfrecord")
+  if serialized:
     dataset = dataset.map(input_pipeline_utils.ParseFeatures(data_columns, tokenize))
     dataset = dataset.map(input_pipeline_utils.NormalizeFeatures(data_columns, tokenize))
   else:

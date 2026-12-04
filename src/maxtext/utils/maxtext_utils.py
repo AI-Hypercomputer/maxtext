@@ -975,6 +975,68 @@ def calculate_gemma3_vision_layers_tflops_per_device(config):
   return total_tflops, learnable_weight_tflops, total_attn_tflops
 
 
+def calculate_gemma4_vision_layers_tflops_per_device(config):
+  """
+  Estimate TFLOPs for the Gemma4 vision encoder (`Gemma4VisionEncoderLayer` + `Gemma4VisionProjector`).
+
+  Every image is resized to `image_size_for_vit` (H, W), patchified into `(H // patch) * (W // patch)` patches, run
+  through `num_hidden_layers_for_vit` full-attention blocks (separate q/k/v + output projection, gated MLP),
+  average-pooled down to `vision_output_length` soft tokens and projected to the text embedding dim. The factorized
+  position embedding lookup, RMSNorms and the pooling carry no learnable matmul and are not counted.
+
+  Assumes `max_num_images_per_example` images per example (1 when it is unset, i.e. <= 0).
+
+  Returns:
+      total_tflops: Total TFLOPs (counts for fwd + bwd + optimizer)
+      learnable_weight_tflops: TFLOPs from learnable weights (patch embedding, qkv, MLP, projections)
+      attention_tflops: TFLOPs from attention multiplications
+  """
+  B = config.per_device_batch_size
+  num_images = config.max_num_images_per_example if config.max_num_images_per_example > 0 else 1
+  B = B * num_images
+  C = config.num_channels_for_vit
+  if isinstance(config.image_size_for_vit, (list, tuple)):
+    H, W = config.image_size_for_vit
+  else:
+    H = W = config.image_size_for_vit
+  patch_size = config.patch_size_for_vit
+  hidden_dim = config.hidden_size_for_vit
+  intermediate_dim = config.intermediate_size_for_vit
+  num_layers = config.num_hidden_layers_for_vit
+  embed_dim = config.emb_dim  # text embedding dim after projection
+
+  # 1. VisionEntry: one linear projection of the flattened patches
+  seq_len = (H // patch_size) * (W // patch_size)  # 42 * 60 = 2520 for 672x960
+  patch_embed_flops = 2 * B * seq_len * (C * patch_size * patch_size) * hidden_dim
+
+  # 2. Gemma4EncoderBlock * num_layers
+  qkv_flops_per_layer = 3 * (2 * B * seq_len * hidden_dim * hidden_dim)
+  attn_flops_per_layer = 4 * B * seq_len * seq_len * hidden_dim  # full (bidirectional) attention
+  projection_flops_per_layer = 2 * B * seq_len * hidden_dim * hidden_dim
+  # Gated MLP (`MlpBlock` with two activations): two input projections (wi_0, wi_1) and one output projection (wo)
+  mlp_flops_per_layer = 3 * (2 * B * seq_len * hidden_dim * intermediate_dim)
+  total_attn_flops = attn_flops_per_layer * num_layers
+  encoder_flops = (qkv_flops_per_layer + projection_flops_per_layer + mlp_flops_per_layer) * num_layers
+
+  # 3. Gemma4VisionProjector: one linear projection of the pooled soft tokens
+  seq_len_after_pooling = config.vision_output_length if config.vision_output_length > 0 else seq_len
+  projector_flops = 2 * B * seq_len_after_pooling * hidden_dim * embed_dim
+
+  learnable_weight_flops = patch_embed_flops + encoder_flops + projector_flops
+
+  if config.freeze_vision_encoder_params:
+    learnable_weight_flops += 2 * projector_flops  # only projector is learnable, add bwd + optimizer
+  else:
+    learnable_weight_flops *= 3  # multiply by 3 for fwd + bwd + optimizer
+    total_attn_flops *= 3  # multiply by 3 for fwd + bwd pass
+
+  learnable_weight_tflops = learnable_weight_flops / 1e12
+  total_attn_tflops = total_attn_flops / 1e12
+  total_tflops = learnable_weight_tflops + total_attn_tflops
+
+  return total_tflops, learnable_weight_tflops, total_attn_tflops
+
+
 def calculate_llama4_vision_layers_tflops_per_device(config):
   """
   Estimate TFLOPs for Llama4 vision encoder (ViT-style).
@@ -1078,6 +1140,10 @@ def calculate_vision_encoder_tflops(config):
     )
   elif config.model_name.startswith("llama4"):
     mm_total_tflops, mm_learnable_weight_tflops, mm_attention_tflops = calculate_llama4_vision_layers_tflops_per_device(
+        config
+    )
+  elif config.model_name.startswith("gemma4"):
+    mm_total_tflops, mm_learnable_weight_tflops, mm_attention_tflops = calculate_gemma4_vision_layers_tflops_per_device(
         config
     )
   else:

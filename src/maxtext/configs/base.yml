@@ -1798,7 +1798,9 @@ posemb_type_for_vit: "learn"
 # Set it to avoid unnecessary padding if you know the maximum number of images per example.
 max_num_images_per_example: -1
 # Synthetic multimodal data (SyntheticMultimodalDataSource in input_pipeline/synthetic_data_processing.py): rows of
-# random text and random media in the raw form a real dataset provides. Images are generated when use_multimodal is set
+# random text and random media in the raw form a real dataset provides. Multimodal SFT (use_sft and use_multimodal)
+# trains on them with dataset_type=synthetic, through the same preprocessing as a real dataset, so it needs a
+# tokenizer_path; other runs keep the static batch of random token ids. Images are generated when use_multimodal is set
 # and the count range allows them: source height and width (pixels, sampled independently, so any aspect ratio in
 # between) and the count per example are drawn uniformly from these inclusive ranges.
 synthetic_image_height_range: [224, 2160]

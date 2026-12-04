@@ -746,6 +746,40 @@ class FlopCalculation(parameterized.TestCase):
 
     self.assertAlmostEqual(learnable_weight_tflops, expected_learnable_tflops, places=5)
 
+  def test_calculate_gemma4_vision_layers_tflops_per_device(self):
+    """Gemma4 vision tower: 672x960 image -> 2520 patches -> 27 full-attention blocks -> 280 soft tokens."""
+    cfg = MagicMock()
+    cfg.per_device_batch_size = 2
+    cfg.max_num_images_per_example = 1
+    cfg.num_channels_for_vit = 3
+    cfg.image_size_for_vit = [672, 960]
+    cfg.patch_size_for_vit = 16
+    cfg.hidden_size_for_vit = 1152
+    cfg.intermediate_size_for_vit = 4304
+    cfg.num_hidden_layers_for_vit = 27
+    cfg.vision_output_length = 280
+    cfg.emb_dim = 5376
+    cfg.freeze_vision_encoder_params = True
+
+    B, S, D, M, L = 2, 2520, 1152, 4304, 27
+    patch = 2 * B * S * 768 * D
+    # Per block: q, k, v and output projections, and the three matrices of the gated MLP.
+    encoder = (4 * 2 * B * S * D * D + 3 * 2 * B * S * D * M) * L
+    projector = 2 * B * 280 * D * 5376
+    attn = 4 * B * S * S * D * L
+
+    total, weight, attention = maxtext_utils.calculate_gemma4_vision_layers_tflops_per_device(cfg)
+    self.assertAlmostEqual(weight, (patch + encoder + 3 * projector) / 1e12, places=6)
+    self.assertAlmostEqual(attention, attn / 1e12, places=6)
+    self.assertAlmostEqual(total, weight + attention, places=6)
+
+    # Unfrozen: everything is fwd + bwd + optimizer; two images per example double it.
+    cfg.freeze_vision_encoder_params = False
+    cfg.max_num_images_per_example = 2
+    total, weight, attention = maxtext_utils.calculate_gemma4_vision_layers_tflops_per_device(cfg)
+    self.assertAlmostEqual(weight, 2 * 3 * (patch + encoder + projector) / 1e12, places=6)
+    self.assertAlmostEqual(attention, 2 * 3 * attn / 1e12, places=6)
+
   def test_calculate_llama4_attention_tflops(self):
     """Test calculate_llama4_attention_tflops."""
     config = MagicMock()
