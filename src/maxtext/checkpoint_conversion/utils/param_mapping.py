@@ -5555,6 +5555,147 @@ class WAN2_1_HF_TO_MAXTEXT:
     return mapping, hooks
 
 
+class MOTUS_HF_TO_MAXTEXT:
+  """Parameter mapping and hooks for converting `motus-robotics/Motus` checkpoints to MaxText.
+
+  Same interface as `WAN2_1_HF_TO_MAXTEXT`:
+  - `transformer`: maps the PyTorch `Motus` state dict (`video_model.wan_model.*`,
+    `action_expert.*`, `und_expert.*`) to `maxtext.m3.models.motus.MotusMoTTransformer`.
+  - `vae`: reuses `WAN2_1_HF_TO_MAXTEXT` for the Wan 2.2 residual `AutoencoderKLWan`.
+  """
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.motus.modeling_motus.MotusMoTTransformer",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+  }
+  FP32_PARAM_KEYWORDS = ("norm", "time_embedding", "time_projection", "modulation")
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hf_key}` for one component."""
+    return MOTUS_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
+    return MOTUS_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    """Transformer -> `weights_dtype` except FP32_PARAM_KEYWORDS; VAE keeps source dtype."""
+    if component != "transformer":
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in MOTUS_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    """Builds `(param_mapping, hook_fns)` for `component`."""
+    if component == "vae":
+      return WAN2_1_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)  # pylint: disable=protected-access
+    if component != "transformer":
+      raise ValueError(f"Unknown Motus component: {component}")
+    if scan_layers:
+      raise ValueError("MotusMoTTransformer has no scanned layout; convert with scan_layers=false.")
+
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return x.T
+
+    def conv(x, target_shape):
+      del target_shape
+      return np.transpose(x, (*range(2, x.ndim), 1, 0))
+
+    def linear(mt, hf, bias=True):
+      mapping[f"{mt}-kernel"] = f"{hf}.weight"
+      hooks[f"{mt}-kernel"] = transpose
+      if bias:
+        mapping[f"{mt}-bias"] = f"{hf}.bias"
+
+    num_layers = hf_config["num_layers"]
+    wan_prefix = hf_config.get("wan_state_dict_prefix", "video_model.wan_model")
+
+    # --- Video Expert (Wan 2.2) ---
+    mapping["wan_model-patch_embedding-kernel"] = f"{wan_prefix}.patch_embedding.weight"
+    hooks["wan_model-patch_embedding-kernel"] = conv
+    mapping["wan_model-patch_embedding-bias"] = f"{wan_prefix}.patch_embedding.bias"
+    linear("wan_model-text_embedding_0", f"{wan_prefix}.text_embedding.0")
+    linear("wan_model-text_embedding_2", f"{wan_prefix}.text_embedding.2")
+    linear("wan_model-time_embedding_0", f"{wan_prefix}.time_embedding.0")
+    linear("wan_model-time_embedding_2", f"{wan_prefix}.time_embedding.2")
+    linear("wan_model-time_projection", f"{wan_prefix}.time_projection.1")
+
+    for i in range(num_layers):
+      mt_b = f"wan_model-blocks-{i}"
+      hf_b = f"{wan_prefix}.blocks.{i}"
+      for attn in ("self_attn", "cross_attn"):
+        for proj in ("q", "k", "v", "o"):
+          linear(f"{mt_b}-{attn}-{proj}", f"{hf_b}.{attn}.{proj}")
+        for norm in ("norm_q", "norm_k"):
+          mapping[f"{mt_b}-{attn}-{norm}-scale"] = f"{hf_b}.{attn}.{norm}.weight"
+      mapping[f"{mt_b}-norm3-scale"] = f"{hf_b}.norm3.weight"
+      mapping[f"{mt_b}-norm3-bias"] = f"{hf_b}.norm3.bias"
+      linear(f"{mt_b}-ffn_0", f"{hf_b}.ffn.0")
+      linear(f"{mt_b}-ffn_2", f"{hf_b}.ffn.2")
+      mapping[f"{mt_b}-modulation"] = f"{hf_b}.modulation"
+
+    linear("wan_model-head-head", f"{wan_prefix}.head.head")
+    mapping["wan_model-head-modulation"] = f"{wan_prefix}.head.modulation"
+
+    # --- Action Expert ---
+    training_mode = hf_config.get("training_mode", "finetune")
+    enc_names = ("state_encoder", "action_encoder") if training_mode == "finetune" else ("action_encoder",)
+    for enc_name in enc_names:
+      for j in range(3):
+        linear(
+            f"action_expert-input_encoder-{enc_name}-layers-{j}",
+            f"action_expert.input_encoder.{enc_name}.{2 * j}",
+        )
+    if hf_config.get("num_registers", 4) > 0:
+      mapping["action_expert-registers"] = "action_expert.registers"
+    linear("action_expert-time_embedding_0", "action_expert.time_embedding.0")
+    linear("action_expert-time_embedding_2", "action_expert.time_embedding.2")
+    linear("action_expert-time_projection", "action_expert.time_projection.1")
+
+    for i in range(num_layers):
+      mt_b = f"action_expert-blocks-{i}"
+      hf_b = f"action_expert.blocks.{i}"
+      mapping[f"{mt_b}-wan_action_qkv"] = f"{hf_b}.wan_action_qkv"
+      linear(f"{mt_b}-wan_action_o", f"{hf_b}.wan_action_o", bias=False)
+      mapping[f"{mt_b}-wan_action_norm_q-scale"] = f"{hf_b}.wan_action_norm_q.weight"
+      mapping[f"{mt_b}-wan_action_norm_k-scale"] = f"{hf_b}.wan_action_norm_k.weight"
+      linear(f"{mt_b}-ffn_0", f"{hf_b}.ffn.0")
+      linear(f"{mt_b}-ffn_2", f"{hf_b}.ffn.2")
+      mapping[f"{mt_b}-modulation"] = f"{hf_b}.modulation"
+
+    linear("action_expert-decoder-action_head-layers-0", "action_expert.decoder.action_head.0")
+    mapping["action_expert-decoder-modulation"] = "action_expert.decoder.modulation"
+
+    # --- Understanding Expert ---
+    vlm_projector_type = hf_config.get("vlm_projector_type", "mlp3x_silu")
+    if vlm_projector_type == "linear":
+      linear("und_expert-vlm_adapter-layers-0", "und_expert.vlm_adapter")
+    else:
+      depth_str = vlm_projector_type.removeprefix("mlp").removesuffix("x_silu")
+      depth = int(depth_str) if depth_str.isdigit() else 3
+      for j in range(depth):
+        linear(f"und_expert-vlm_adapter-layers-{j}", f"und_expert.vlm_adapter.{2 * j}")
+
+    for i in range(num_layers):
+      mt_b = f"und_expert-blocks-{i}"
+      hf_b = f"und_expert.blocks.{i}"
+      mapping[f"{mt_b}-wan_und_qkv"] = f"{hf_b}.wan_und_qkv"
+      linear(f"{mt_b}-wan_und_o", f"{hf_b}.wan_und_o", bias=False)
+      mapping[f"{mt_b}-wan_und_norm_q-scale"] = f"{hf_b}.wan_und_norm_q.weight"
+      mapping[f"{mt_b}-wan_und_norm_k-scale"] = f"{hf_b}.wan_und_norm_k.weight"
+      linear(f"{mt_b}-ffn_0", f"{hf_b}.ffn.0")
+      linear(f"{mt_b}-ffn_2", f"{hf_b}.ffn.2")
+
+    return mapping, hooks
+
+
 def _qwen3_8_flash_next_hf_config_dict(config):
   """Returns the HF config as a dict, accepting a `PreTrainedConfig` (e.g. `HF_MODEL_CONFIGS[...]`) or a dict."""
   if hasattr(config, "to_dict"):
@@ -6671,4 +6812,5 @@ VLLM_HOOK_FNS = {
 DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
+    "motus": MOTUS_HF_TO_MAXTEXT,
 }
