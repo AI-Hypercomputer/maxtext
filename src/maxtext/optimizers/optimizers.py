@@ -153,7 +153,10 @@ def skip_step_on_spikes(
 
     def skip_update():
       # b/500923599: Investigate logging compatible with jax.jit, jax.lax.cond, and Pathway
-      inner_updates = jax.tree_util.tree_map(jnp.zeros_like, updates)
+      # Match the dtypes `do_update` returns (e.g. bf16 updates from bf16 params while
+      # gradients are float32), since both `jax.lax.cond` branches must agree.
+      update_avals = jax.eval_shape(lambda: do_update()[0])
+      inner_updates = jax.tree_util.tree_map(lambda u, a: jnp.zeros_like(u, dtype=a.dtype), updates, update_avals)
       return inner_updates, state["inner_state"]
 
     inner_updates, new_inner_state = jax.lax.cond(is_ok, do_update, skip_update)

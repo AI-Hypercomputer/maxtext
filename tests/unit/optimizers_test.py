@@ -1025,6 +1025,25 @@ class SkipStepOnSpikesTest(parameterized.TestCase):
     self.assertTrue(opt_state["is_skipped"])
     self.assertTrue(jnp.all(updates["x"] == 0.0))
 
+  def test_skipped_step_matches_inner_update_dtype(self):
+    # The inner optimizer returns bf16 updates for float32 gradients (as when updates are cast to bf16 params);
+    # both `jax.lax.cond` branches must then produce bf16 updates.
+    def inner_update(updates, state, params=None):
+      del params
+      return jax.tree_util.tree_map(lambda g: (-0.1 * g).astype(jnp.bfloat16), updates), state
+
+    inner_opt = optax.GradientTransformation(lambda params: optax.EmptyState(), inner_update)
+    opt = optimizers.skip_step_on_spikes(inner_opt, interval=4, scaling_factor=1.0)
+    params = {"x": jnp.ones((2,), jnp.bfloat16)}
+    grads = {"x": jnp.ones((2,), jnp.float32)}
+    opt_state = opt.init(params)
+    update = jax.jit(opt.update)
+    for loss in (1.0, 1.0, 100.0):  # The last step is a loss spike and is skipped.
+      updates, opt_state = update(grads, opt_state, params, loss=jnp.float32(loss), grad_norm=jnp.float32(1.0))
+      self.assertEqual(updates["x"].dtype, jnp.bfloat16)
+    self.assertTrue(opt_state["is_skipped"])
+    self.assertTrue(jnp.all(updates["x"] == 0.0))
+
 
 class TestMuonLogic(parameterized.TestCase):
   """Tests the granular path transformation functions."""
