@@ -108,16 +108,16 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
     ValueError: If `hf_config_path` is not provided in the vLLM model config.
   """
   if "maxtext_config" in vllm_config.additional_config:
-    overrides = vllm_config.additional_config["maxtext_config"]
+    overrides = dict(vllm_config.additional_config["maxtext_config"])
   else:
     overrides = {}
 
   if vllm_config.load_config.load_format == "dummy":
-    if overrides.get("load_parameters_path") is not None:
+    if overrides.get("load_parameters_path"):
       max_logging.log(
           "Warning: load_parameters_path is set when using dummy load format. Checkpoint loading will be skipped."
       )
-      overrides["load_parameters_path"] = None
+      overrides["load_parameters_path"] = ""
 
   if overrides.get("attention") == "vllm_batched_rpa" or overrides.get("use_batched_rpa", False):
     os.environ["USE_BATCHED_RPA_KERNEL"] = "1"

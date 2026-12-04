@@ -16,6 +16,7 @@
 
 import gc
 import sys
+import tempfile
 import types
 from types import SimpleNamespace
 import unittest
@@ -248,6 +249,96 @@ class MaxTextConfigCachingAndWiringTest(unittest.TestCase):
       out_disabled = adapter.generate_maxtext_config(make_vllm_config(False))
       self.assertIs(out_disabled, sentinel)
       self.assertNotIn("gdn_mamba_block_size", mock_init.call_args.kwargs)
+
+  def test_generate_maxtext_config_does_not_mutate_additional_config(self):
+    caller_maxtext_config = {"load_parameters_path": "gs://bucket/ckpt", "log_config": False}
+    snapshot = dict(caller_maxtext_config)
+    vllm_config = SimpleNamespace(
+        additional_config={"maxtext_config": caller_maxtext_config},
+        load_config=SimpleNamespace(load_format="dummy"),
+        sharding_config=SimpleNamespace(tp_size=4, expert_size=1, attn_dp_size=1, attn_dp_expert_size=1),
+        parallel_config=SimpleNamespace(enable_expert_parallel=False),
+        model_config=SimpleNamespace(
+            is_hybrid=False,
+            hf_config=SimpleNamespace(
+                num_key_value_heads=2,
+                num_global_key_value_heads=2,
+                moe_intermediate_size=128,
+                layer_types=["linear_attention", "full_attention"],
+            ),
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True,
+            block_size=256,
+            mamba_block_size=None,
+        ),
+    )
+
+    sentinel = object()
+    with (
+        mock.patch.object(adapter.pltpu, "get_tpu_info", side_effect=RuntimeError("no tpu")),
+        mock.patch.object(adapter.pyconfig, "initialize", return_value=sentinel) as mock_init,
+    ):
+      out = adapter.generate_maxtext_config(vllm_config)
+
+    self.assertIs(out, sentinel)
+    self.assertIs(vllm_config.additional_config["maxtext_config"], caller_maxtext_config)
+    self.assertEqual(caller_maxtext_config, snapshot)
+    self.assertEqual(
+        mock_init.call_args.kwargs,
+        {
+            "load_parameters_path": "",
+            "log_config": False,
+            "base_num_kv_heads": 4,
+            "global_num_kv_heads": 4,
+            "padded_base_moe_mlp_dim": 1024,
+            "gdn_mamba_block_size": 256,
+        },
+    )
+
+  def test_generate_maxtext_config_dummy_load_format_load_parameters_path(self):
+    cases = (
+        ("dummy_non_empty", "dummy", "gs://bucket/ckpt", "", True),
+        ("dummy_empty", "dummy", "", "", False),
+        ("dummy_omitted", "dummy", _MISSING, "", False),
+        ("auto_non_empty", "auto", "gs://bucket/ckpt", "gs://bucket/ckpt", False),
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      for name, load_format, input_path, expected_path, expect_warning in cases:
+        with self.subTest(name=name):
+          caller_maxtext_config = {
+              "log_config": False,
+              "jax_cache_dir": "",
+              "base_output_directory": tmpdir,
+          }
+          if input_path is not _MISSING:
+            caller_maxtext_config["load_parameters_path"] = input_path
+          snapshot = dict(caller_maxtext_config)
+          vllm_config = SimpleNamespace(
+              additional_config={"maxtext_config": caller_maxtext_config},
+              load_config=SimpleNamespace(load_format=load_format),
+              sharding_config=SimpleNamespace(tp_size=1, expert_size=1, attn_dp_size=1, attn_dp_expert_size=1),
+              parallel_config=SimpleNamespace(enable_expert_parallel=False),
+              model_config=SimpleNamespace(
+                  is_hybrid=False,
+                  hf_config=SimpleNamespace(num_key_value_heads=4),
+              ),
+              cache_config=SimpleNamespace(
+                  enable_prefix_caching=False,
+                  block_size=16,
+                  mamba_block_size=None,
+              ),
+          )
+
+          with mock.patch.object(adapter.max_logging, "log") as mock_log:
+            cfg = adapter.generate_maxtext_config(vllm_config)
+
+          self.assertEqual(cfg.load_parameters_path, expected_path)
+          self.assertEqual(caller_maxtext_config, snapshot)
+          warned = any(
+              "load_parameters_path is set when using dummy load format" in str(call) for call in mock_log.call_args_list
+          )
+          self.assertEqual(warned, expect_warning)
 
 
 if __name__ == "__main__":
