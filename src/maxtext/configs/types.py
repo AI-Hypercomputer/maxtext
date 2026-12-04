@@ -240,6 +240,7 @@ ModelName = Literal[
     "qwen3-next-80b-a3b",
     "qwen3.8-flash-next",
     "qwen3.8-flash-next-mini",
+    "qwen4-35b-a3b",
     "qwen3-omni-30b-a3b",
     "qwen3-custom-30b-a3b",
     "qwen3.5-9b",
@@ -2672,6 +2673,10 @@ class Qwen3_8FlashNext(BaseModel):
   index_head_dim: int = Field(128, description="Head dimension for QSA Indexer.")
   index_select_block_size: int = Field(4, description="Block compression size for QSA Indexer.")
   index_select_budget: int = Field(2048, description="Token budget for QSA Indexer.")
+  qsa_q_chunk_size: PositiveInt = Field(
+      256,
+      description="Query chunk size for chunked sparse QSA when seq_len > index_select_budget.",
+  )
   gdn_output_gate_activation: str = Field(
       "sigmoid", description="Output gate activation function for GDN linear attention."
   )
@@ -2944,6 +2949,7 @@ DEFAULT_LOGICAL_AXIS_RULES: list[list] = [
     ["layers", "stage"],
     ["diloco", "diloco"],
     ["engram_dim", ["tensor"]],
+    ["ple_vocab", ["fsdp", "fsdp_transpose", "context", "context_usp_ulysses", "expert", "tensor", "tensor_sequence"]],
     ["dense_layers", []],
     ["moe_layers", []],
     ["local_layers", []],
@@ -5522,6 +5528,7 @@ def resolve_tokenizer_path(tokenizer_path: str) -> str:
 # Requires the pure-NNX decoder. GEMMA4 is unscanned-only (see nnx_decoders.py).
 FORCED_ROUTING_SUPPORTED_DECODER_BLOCKS = (
     DecoderBlockType.QWEN3_5,
+    DecoderBlockType.QWEN4,
     DecoderBlockType.MIXTRAL,
     DecoderBlockType.GEMMA4,
 )
@@ -6563,11 +6570,15 @@ class MaxTextConfig(
       is_packed: bool | None = None,
   ) -> None:
     """Validates Tokamax GatedDeltaNet (`use_tokamax_gdn` / `gdn_two_pass_bf16`) configuration constraints."""
-    if cfg.decoder_block not in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+    if cfg.decoder_block not in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5, DecoderBlockType.QWEN4):
       if cfg.use_tokamax_gdn:
-        raise ValueError("use_tokamax_gdn=True requires a GatedDeltaNet decoder_block ('qwen3_next' or 'qwen3_5').")
+        raise ValueError(
+            "use_tokamax_gdn=True requires a GatedDeltaNet decoder_block ('qwen3_next', 'qwen3_5', or 'qwen4')."
+        )
       if cfg.gdn_two_pass_bf16:
-        raise ValueError("gdn_two_pass_bf16=True requires a GatedDeltaNet decoder_block ('qwen3_next' or 'qwen3_5').")
+        raise ValueError(
+            "gdn_two_pass_bf16=True requires a GatedDeltaNet decoder_block ('qwen3_next', 'qwen3_5', or 'qwen4')."
+        )
       return
     if not cfg.use_tokamax_gdn:
       if cfg.gdn_two_pass_bf16:
@@ -8952,6 +8963,7 @@ class MaxTextConfig(
           "qwen3_custom_moe",
           "qwen3_5",
           "qwen3_next",
+          "qwen4",
           "gemma",
           "gemma2",
           "gemma3",
@@ -8973,6 +8985,7 @@ class MaxTextConfig(
       if self.decoder_block in (
           DecoderBlockType.QWEN3_5,
           DecoderBlockType.QWEN3_NEXT,
+          DecoderBlockType.QWEN4,
       ):
         decoder_name = self.decoder_block.value
         if self.num_experts > 1 and not self.sparse_matmul:
@@ -9255,6 +9268,7 @@ class MaxTextConfig(
     if self.decoder_block in (
         DecoderBlockType.QWEN3_NEXT,
         DecoderBlockType.QWEN3_5,
+        DecoderBlockType.QWEN4,
     ):
       if int(self.gdn_num_value_heads) % int(self.gdn_num_key_heads) != 0:
         raise ValueError("gdn_num_value_heads must be divisible by gdn_num_key_heads")
@@ -9859,6 +9873,18 @@ class MaxTextConfig(
       raise ValueError(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
+    if self.decoder_block == DecoderBlockType.QWEN4:
+      if self.hc_count != self.mhc_expansion_rate or self.mhc_expansion_rate < 2:
+        raise ValueError(
+            f"For qwen4, hc_count ({self.hc_count}) must equal mhc_expansion_rate ({self.mhc_expansion_rate}) "
+            "and be >= 2."
+        )
+      if self.logits_via_embedding:
+        raise ValueError("For qwen4, logits_via_embedding must be False (untied LM head).")
+      if self.using_pipeline_parallelism:
+        raise ValueError("qwen4 does not support pipeline parallelism.")
+      if self.mtp_num_layers != 0:
+        raise ValueError(f"qwen4 classic bring-up currently requires mtp_num_layers=0, got {self.mtp_num_layers}.")
     self.validate_ce_bf16_logits_residual(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
@@ -10115,7 +10141,7 @@ class RLConfig(
           f"max_seq_token_per_tpu ({self.max_seq_token_per_tpu}) must be at least "
           f"max_target_length ({self.max_target_length}) when sequence packing is enabled."
       )
-    if self.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+    if self.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5, DecoderBlockType.QWEN4):
       gdn_context_parallel_size = (
           self.ici_context_parallelism
           * self.dcn_context_parallelism

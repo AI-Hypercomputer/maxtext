@@ -197,6 +197,7 @@ class DecoderBlockType(enum.Enum):
   HY4 = "hy4"
   KIMI_LINEAR = "kimi_linear"
   GLM5 = "glm5"
+  QWEN4 = "qwen4"
 
 
 class VisionEncoderBlockType(enum.Enum):
