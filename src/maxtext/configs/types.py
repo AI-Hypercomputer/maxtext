@@ -2207,6 +2207,19 @@ class MoEGeneral(BaseModel):
           " 'mlp_moe_out' and 'embed_moe_out', and moe_mlp_dim divisible by the 'mlp_moe_out' shard count."
       ),
   )
+  moe_fsdp_grad_reduce_scatter: bool = Field(
+      True,
+      description=(
+          "TPU only. When the per-shard FSDP slice of a RoutedMoE expert weight (wi_0, wi_1, wo) is not aligned to"
+          " the TPU tile (dtype-scaled on dimension 1: 8 for float32, 16 for bfloat16/float16, 32 for 8-bit; 128 on"
+          " dimension 2), all-gather the weight over FSDP inside the sparse_matmul shard_map and reduce-scatter its"
+          " gradient with the FSDP dimension laid out major-most, instead of an all-reduce plus dynamic-slice of the"
+          " full gathered gradient. No effect on tile-aligned weights, on GPU/CPU, or when QWAG,"
+          " moe_fsdp_use_two_stage_all_gather, moe_pin_sparse_core_all_gathers or"
+          " moe_pin_sparse_core_fsdp_all_gathers own the FSDP all-gather. Set False to restore the all-gather at the"
+          " shard_map boundary."
+      ),
+  )
   use_2d_fsdp_sharding: bool = Field(
       False,
       description="Use `fsdp` and `fsdp_transpose` axes for 2D FSDP sharding.",
