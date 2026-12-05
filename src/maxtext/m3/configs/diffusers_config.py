@@ -98,6 +98,10 @@ class DiffusionPipelineConfig(BaseModel):
   pretrained_model_name_or_path: str = ""
   model_name: str = ""
   model_type: str = "T2V"
+  # Fully-qualified import path of the diffusion pipeline class (e.g.
+  # `maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1`). Declared in each model YAML so `sample.py`
+  # does not need a central model-to-pipeline registry.
+  pipeline_class: str = ""
   # `model_type`s this model config implements; empty means no restriction.
   supported_types: list[str] = Field(default_factory=list)
   prompt: str = ""

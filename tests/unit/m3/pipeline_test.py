@@ -100,18 +100,24 @@ class WanPipelineHelpersTest(unittest.TestCase):
     np.testing.assert_array_equal(mag_ratios, base)  # already the right length
 
   def test_get_pipeline_class(self):
+    wan_cls = "maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1"
+
     class _Cfg:
 
-      def __init__(self, model_name, model_type="T2V", supported_types=()):
+      def __init__(self, model_name, pipeline_class=wan_cls, model_type="T2V", supported_types=()):
         self.model_name = model_name
+        self.pipeline_class = pipeline_class
         self.model_type = model_type
         self.supported_types = list(supported_types)
 
     self.assertIs(sample.get_pipeline_class(_Cfg("wan2.1")), wan_pipeline.WanPipeline2_1)
-    self.assertIs(sample.get_pipeline_class(_Cfg("wan2.2", "T2V", ["T2V"])), wan_pipeline.WanPipeline2_1)
-    self.assertIs(sample.get_pipeline_class(_Cfg("wan2.1", "I2V", ["T2V", "I2V"])), wan_pipeline.WanPipeline2_1)
+    self.assertIs(sample.get_pipeline_class(_Cfg("wan2.2", wan_cls, "T2V", ["T2V"])), wan_pipeline.WanPipeline2_1)
+    self.assertIs(sample.get_pipeline_class(_Cfg("wan2.1", wan_cls, "I2V", ["T2V", "I2V"])), wan_pipeline.WanPipeline2_1)
     with self.assertRaises(NotImplementedError):  # TI2V image conditioning is not implemented for wan2.2
-      sample.get_pipeline_class(_Cfg("wan2.2", "I2V", ["T2V"]))
+      sample.get_pipeline_class(_Cfg("wan2.2", wan_cls, "I2V", ["T2V"]))
+    for bad in ("", None, "WanPipeline2_1", ".WanPipeline2_1", "maxtext."):
+      with self.subTest(bad=bad), self.assertRaises(ValueError):
+        sample.get_pipeline_class(_Cfg("wan2.1", pipeline_class=bad))
 
   def test_align_video_size(self):
     def _pipe(scale_factor_spatial):
@@ -127,13 +133,15 @@ class WanPipelineHelpersTest(unittest.TestCase):
     self.assertEqual(wan21._align_video_size(721, 1290), (720, 1280))  # pylint: disable=protected-access
 
   def test_wan_yml_supported_types(self):
-    """Each Wan model YAML declares the `model_type`s its checkpoint can run; others fail in `get_pipeline_class`.
+    """Each Wan model YAML declares `pipeline_class` and the `model_type`s its checkpoint can run.
 
     Only the I2V YAML declares an `image_encoder_class`, which makes the pipeline load the CLIP image encoder.
     """
+    wan_cls = "maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1"
     clip = "maxtext.m3.models.wan.image_encoder_wan.CLIPVisionModel"
     expected = {
         "wan2.1-t2v-14b.yml": ("T2V", ["T2V"], ""),
+        "wan2.1-t2v-1.3b.yml": ("T2V", ["T2V"], ""),
         "wan2.1-i2v-14b-480p.yml": ("I2V", ["I2V"], clip),
         "wan2.2-t2v-5b.yml": ("T2V", ["T2V"], ""),
     }
@@ -141,6 +149,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
       with self.subTest(name):
         path = os.path.join(_WAN_CONFIG_DIR, name)
         cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
+        self.assertEqual(cfg.pipeline_class, wan_cls)
         self.assertEqual(cfg.model_type, model_type)
         self.assertEqual(list(cfg.supported_types), supported_types)
         self.assertEqual(cfg.image_encoder_class, image_encoder_class)
