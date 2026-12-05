@@ -832,6 +832,10 @@ def create_nnx_abstract_model(
     named_sharding_state = sharding.nnx_construct_named_sharding(abs_var_state, mesh)
     if getattr(config, "use_m3_model", False) and mesh is not None and getattr(mesh, "size", 1) > 1:
       named_sharding_state = _apply_m3_default_named_sharding(abs_var_state, named_sharding_state, mesh)
+    if bool(getattr(config, "selective_host_offload", False)):
+      from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+      named_sharding_state = m3_offload.apply_selective_memory_kind_to_shardings(abs_var_state, named_sharding_state)
     abstract_state = jax.tree.map(
         lambda a, s: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s),
         abs_var_state,
@@ -1658,12 +1662,13 @@ def from_pretrained(
           # `v[...]` (a.k.a. `v.get_value(index=...)`) descends into the inner
           # value with `value[Ellipsis]`. AQT serve-mode `qrhs.frozen` variables
           # wrap a QTensor whose `__getitem__` calls `qvalue[idx]` on a
-          # `LogicallyPartitioned` wrapper — that fails. For QTensor (and any
-          # composite pytree value), use the unwrapped value directly so the
-          # restore target preserves the QTensor's qvalue/scale sub-structure.
+          # `LogicallyPartitioned` wrapper — that fails, and `HostOffloadedParam`
+          # stages `pinned_host` weights onto `Space.Device` on `[...]`. Use the
+          # unwrapped `inner` directly so restore targets keep `pinned_host`
+          # shardings off HBM and preserve QTensor sub-structure.
           inner = v.get_value() if hasattr(v, "get_value") else v[...]
           if hasattr(inner, "shape"):
-            return {"value": v[...]} if use_value_wrapper else v[...]
+            return {"value": inner} if use_value_wrapper else inner
           # AQT QTensor: qvalue/scale leaves come back wrapped in flax
           # `Partitioned` (a logical-axis sharding box). The on-disk save in
           # `_load_and_quantize_nnx` flushes the QTensor as plain arrays —
