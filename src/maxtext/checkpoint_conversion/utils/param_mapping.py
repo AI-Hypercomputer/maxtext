@@ -5110,6 +5110,7 @@ def dequantize_block_scaled(pair, target_shape=None):
 # suffixes of the full `layers.{i}.` key, so each entry must include enough of the module path to be unambiguous
 # (e.g. `attn.wkv.weight` must not match `attn.compressor.wkv.weight`).
 _DEEPSEEK_V41_QUANTIZED = (
+    "main_proj.weight",
     "attn.wq_a.weight",
     "attn.wq_b.weight",
     "attn.wkv.weight",
@@ -5229,6 +5230,42 @@ def DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
       mapping[f"{prefix}-engram-q_weight"] = hf("engram.q_weight")
       mapping[f"{prefix}-engram-k_weight"] = hf("engram.k_weight")
 
+  dspark_layers = maxtext_config.ds41_dspark_num_layers
+  if dspark_layers > 0:
+    dspark_experts = maxtext_config.ds41_dspark_n_routed_experts or num_experts
+    for s in range(dspark_layers):
+      prefix = f"params-dspark_block-stages_{s}"
+      attn = f"{prefix}-self_attention"
+      if s == 0:
+        mapping[f"{prefix}-main_proj-kernel"] = "mtp.0.main_proj.weight"
+        mapping[f"{prefix}-main_norm-scale"] = "mtp.0.main_norm.weight"
+      mapping[f"{prefix}-pre_self_attention_layer_norm-scale"] = f"mtp.{s}.attn_norm.weight"
+      mapping[f"{prefix}-post_self_attention_layer_norm-scale"] = f"mtp.{s}.ffn_norm.weight"
+      for name in ("hc_attn", "hc_ffn"):
+        for part in ("fn", "base", "scale"):
+          mapping[f"{prefix}-{name}_{part}"] = f"mtp.{s}.{name}_{part}"
+      mapping[f"{attn}-wq_a-kernel"] = f"mtp.{s}.attn.wq_a.weight"
+      mapping[f"{attn}-q_norm-scale"] = f"mtp.{s}.attn.q_norm.weight"
+      mapping[f"{attn}-wq_b-kernel"] = f"mtp.{s}.attn.wq_b.weight"
+      mapping[f"{attn}-wkv-kernel"] = f"mtp.{s}.attn.wkv.weight"
+      mapping[f"{attn}-kv_norm-scale"] = f"mtp.{s}.attn.kv_norm.weight"
+      mapping[f"{attn}-o_a_proj-kernel"] = f"mtp.{s}.attn.wo_a.weight"
+      mapping[f"{attn}-o_b_proj-kernel"] = f"mtp.{s}.attn.wo_b.weight"
+      mapping[f"{attn}-sinks"] = f"mtp.{s}.attn.attn_sink"
+      mapping[f"{prefix}-mlp-MoeBlock_0-gate-kernel"] = f"mtp.{s}.ffn.gate.weight"
+      mapping[f"MoEBiasVar-dspark_block-stages_{s}-mlp-MoeBlock_0-gate-bias"] = f"mtp.{s}.ffn.gate.bias"
+      mapping[f"{prefix}-mlp-MoeBlock_0-wi_0"] = [f"mtp.{s}.ffn.experts.{e}.w1.weight" for e in range(dspark_experts)]
+      mapping[f"{prefix}-mlp-MoeBlock_0-wi_1"] = [f"mtp.{s}.ffn.experts.{e}.w3.weight" for e in range(dspark_experts)]
+      mapping[f"{prefix}-mlp-MoeBlock_0-wo"] = [f"mtp.{s}.ffn.experts.{e}.w2.weight" for e in range(dspark_experts)]
+      mapping[f"{prefix}-mlp-shared_experts-wi_0-kernel"] = f"mtp.{s}.ffn.shared_experts.w1.weight"
+      mapping[f"{prefix}-mlp-shared_experts-wi_1-kernel"] = f"mtp.{s}.ffn.shared_experts.w3.weight"
+      mapping[f"{prefix}-mlp-shared_experts-wo-kernel"] = f"mtp.{s}.ffn.shared_experts.w2.weight"
+      if s == dspark_layers - 1:
+        mapping[f"{prefix}-norm-scale"] = f"mtp.{s}.norm.weight"
+        mapping[f"{prefix}-markov_head-embed"] = f"mtp.{s}.markov_head.embed.weight"
+        mapping[f"{prefix}-markov_head-head-kernel"] = f"mtp.{s}.markov_head.head.weight"
+        mapping[f"{prefix}-confidence_head-proj-kernel"] = f"mtp.{s}.confidence_head.proj.weight"
+
   out = {key: with_scales(source) for key, source in mapping.items()}
   if maxtext_config.use_multimodal:
     # Multimodal release tensors (vision.*, aligner.*, image_*, bias_vl) are stored unquantized without .scale pairs.
@@ -5262,6 +5299,9 @@ def DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           if isinstance(layer_ids, list)
           else f"layers.{layer_ids}.ffn.gate.bias_vl"
       )
+    if dspark_layers > 0:
+      for s in range(dspark_layers):
+        out[f"MoEBiasVar-dspark_block-stages_{s}-mlp-MoeBlock_0-gate-bias_vl"] = f"mtp.{s}.ffn.gate.bias_vl"
   return out
 
 
@@ -5357,6 +5397,37 @@ def DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers
       ]
     for key in mm_kernels:
       mapping[key] = to_mt_kernel
+
+  dspark_layers = maxtext_config.ds41_dspark_num_layers
+  if dspark_layers > 0:
+    for s in range(dspark_layers):
+      prefix = f"params-dspark_block-stages_{s}"
+      attn = f"{prefix}-self_attention"
+      dspark_kernels = [
+          f"{prefix}-hc_attn_fn",
+          f"{prefix}-hc_ffn_fn",
+          f"{attn}-wq_a-kernel",
+          f"{attn}-wq_b-kernel",
+          f"{attn}-wkv-kernel",
+          f"{attn}-o_b_proj-kernel",
+          f"{prefix}-mlp-MoeBlock_0-gate-kernel",
+          f"{prefix}-mlp-MoeBlock_0-wi_0",
+          f"{prefix}-mlp-MoeBlock_0-wi_1",
+          f"{prefix}-mlp-MoeBlock_0-wo",
+          f"{prefix}-mlp-shared_experts-wi_0-kernel",
+          f"{prefix}-mlp-shared_experts-wi_1-kernel",
+          f"{prefix}-mlp-shared_experts-wo-kernel",
+      ]
+      if s == 0:
+        dspark_kernels.append(f"{prefix}-main_proj-kernel")
+      if s == dspark_layers - 1:
+        dspark_kernels.append(f"{prefix}-confidence_head-proj-kernel")
+      for key in dspark_kernels:
+        mapping[key] = to_mt_kernel
+      mapping[f"{attn}-o_a_proj-kernel"] = o_a_proj
+      if s == dspark_layers - 1:
+        mapping[f"{prefix}-markov_head-embed"] = embedding
+        mapping[f"{prefix}-markov_head-head-kernel"] = logits
 
   if quantized and not saving_to_hf:
     # Dequantize first; the sources of these weights are (weight, scale) pairs (see the param mapping).

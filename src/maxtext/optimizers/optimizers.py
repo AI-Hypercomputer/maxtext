@@ -445,7 +445,10 @@ def apply_trainable_parameters_mask(base_opt, config):
       and bool(getattr(config, "freeze_vision_encoder_params", False))
       and vis_block_val == VisionEncoderBlockType.DEEPSEEK41.value
   )
-  if freeze_mask_fn is None and not freeze_ds41_vit:
+  dec_block = config.decoder_block
+  dec_block_val = getattr(dec_block, "value", dec_block)
+  freeze_ds41_dspark = dec_block_val == DecoderBlockType.DEEPSEEK41.value and config.ds41_dspark_num_layers > 0
+  if freeze_mask_fn is None and not freeze_ds41_vit and not freeze_ds41_dspark:
     return base_opt
 
   has_logged = False
@@ -473,16 +476,26 @@ def apply_trainable_parameters_mask(base_opt, config):
         return bool(is_frozen or is_vit)
 
       mask_tree = jax.tree_util.tree_map_with_path(_mark_ds41_vit_frozen, mask_tree)
+    if freeze_ds41_dspark:
+
+      def _mark_ds41_dspark_frozen(path, is_frozen):
+        is_dspark = any(getattr(k, "key", None) == "dspark_block" for k in path)
+        return bool(is_frozen or is_dspark)
+
+      mask_tree = jax.tree_util.tree_map_with_path(_mark_ds41_dspark_frozen, mask_tree)
     labels = jax.tree_util.tree_map(lambda x: "frozen" if x else "trainable", mask_tree)
     if not has_logged:
       has_logged = True
       leaves = jax.tree_util.tree_flatten_with_path(labels)[0]
       frozen = [p for p, v in leaves if v == "frozen"]
-      mask_desc = (
-          f"trainable_parameters_mask={trainable_patterns}"
-          if freeze_mask_fn is not None
-          else "freeze_vision_encoder_params=True"
-      )
+      reasons = []
+      if freeze_mask_fn is not None:
+        reasons.append(f"trainable_parameters_mask={trainable_patterns}")
+      if freeze_ds41_vit:
+        reasons.append("freeze_vision_encoder_params=True")
+      if freeze_ds41_dspark:
+        reasons.append("ds41_dspark_auto_freeze=True")
+      mask_desc = " + ".join(reasons)
       max_logging.log(f"{mask_desc}: freezing {len(frozen)} of {len(leaves)} parameter arrays")
       if not frozen:
         max_logging.warning("trainable_parameters_mask froze nothing -- did the pattern match everything?")

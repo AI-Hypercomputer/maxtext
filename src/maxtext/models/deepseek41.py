@@ -38,9 +38,9 @@ from typing import Any, Optional
 import jax
 import jax.numpy as jnp
 from flax import nnx
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from maxtext.common.common_types import Config
+from maxtext.common.common_types import Config, ShardMode
 from maxtext.layers import attention_deepseek41
 from maxtext.layers import engram_deepseek41
 from maxtext.layers import initializers
@@ -164,6 +164,66 @@ def _sinkhorn(t: jax.Array, iters: int, eps: float) -> jax.Array:
   return t
 
 
+def init_hc_params(module: nnx.Module, emb_dim: int, hc_mult: int, rngs: nnx.Rngs) -> None:
+  """Attaches `hc_attn_{fn,base,scale}` and `hc_ffn_{fn,base,scale}` float32 parameters to `module`."""
+  mix_hc = (2 + hc_mult) * hc_mult
+  hc_dim = hc_mult * emb_dim
+  init = jax.nn.initializers.normal(stddev=0.02)
+  for name in ("hc_attn", "hc_ffn"):
+    setattr(
+        module, f"{name}_fn", nnx.Param(init(rngs.params(), (hc_dim, mix_hc), jnp.float32), out_sharding=("embed", None))
+    )
+    setattr(module, f"{name}_base", nnx.Param(jnp.zeros((mix_hc,), jnp.float32), out_sharding=(None,)))
+    setattr(module, f"{name}_scale", nnx.Param(jnp.ones((3,), jnp.float32), out_sharding=(None,)))
+
+
+def compute_hc_mixes(
+    module: nnx.Module,
+    h: jax.Array,
+    prefix: str,
+    *,
+    hc_mult: int,
+    norm_eps: float,
+    sinkhorn_iters: int,
+    hc_eps: float,
+):
+  """Computes `(pre, post, comb)` float32 hyper-connection mixes from `h` `[B, S, hc, D]`."""
+  fn, scale, base = (getattr(module, f"{prefix}_{n}")[...] for n in ("fn", "scale", "base"))
+  flat_shape = h.shape[:2] + (h.shape[2] * h.shape[3],)
+  is_explicit = module.config.shard_mode == ShardMode.EXPLICIT
+  if is_explicit:
+    b_spec = jax.typeof(h).sharding.spec[0]
+    x = jax.lax.reshape(h, flat_shape, out_sharding=NamedSharding(module.mesh, P(b_spec, None, None))).astype(jnp.float32)
+    fn_r = jax.sharding.reshard(fn, NamedSharding(module.mesh, P(None, None)))
+    rsqrt = jax.lax.rsqrt(jnp.mean(x**2, axis=-1, keepdims=True) + norm_eps)
+    # float32 contraction (as upstream): HIGHEST so TPU does not round the operands to bf16 under the default precision.
+    mixes = (
+        jnp.einsum(
+            "bsk,km->bsm",
+            x,
+            fn_r,
+            precision=jax.lax.Precision.HIGHEST,
+            out_sharding=NamedSharding(module.mesh, P(b_spec, None, None)),
+        )
+        * rsqrt
+    )
+  else:
+    x = h.reshape(flat_shape).astype(jnp.float32)
+    rsqrt = jax.lax.rsqrt(jnp.mean(x**2, axis=-1, keepdims=True) + norm_eps)
+    # float32 contraction (as upstream): HIGHEST so TPU does not round the operands to bf16 under the default precision.
+    mixes = jnp.einsum("bsk,km->bsm", x, fn, precision=jax.lax.Precision.HIGHEST) * rsqrt
+  pre = jax.nn.sigmoid(mixes[..., :hc_mult] * scale[0] + base[:hc_mult]) + hc_eps
+  post = 2 * jax.nn.sigmoid(mixes[..., hc_mult : 2 * hc_mult] * scale[1] + base[hc_mult : 2 * hc_mult])
+  comb_raw = mixes[..., 2 * hc_mult :] * scale[2] + base[2 * hc_mult :]
+  comb_shape = mixes.shape[:2] + (hc_mult, hc_mult)
+  if is_explicit:
+    comb = jax.lax.reshape(comb_raw, comb_shape, out_sharding=NamedSharding(module.mesh, P(b_spec, None, None, None)))
+  else:
+    comb = comb_raw.reshape(comb_shape)
+  comb = _sinkhorn(comb, sinkhorn_iters, hc_eps)
+  return pre, post, comb
+
+
 class DeepSeek41DecoderLayer(nnx.Module):
   """One DeepSeek-V4.1 layer: optional engram, hyper-connected attention and MoE sub-blocks."""
 
@@ -216,15 +276,7 @@ class DeepSeek41DecoderLayer(nnx.Module):
         use_bias_vl=config.use_multimodal,
         rngs=rngs,
     )
-    mix_hc = (2 + self.hc_mult) * self.hc_mult
-    hc_dim = self.hc_mult * config.emb_dim
-    init = jax.nn.initializers.normal(stddev=0.02)
-    for name in ("hc_attn", "hc_ffn"):
-      setattr(
-          self, f"{name}_fn", nnx.Param(init(rngs.params(), (hc_dim, mix_hc), jnp.float32), out_sharding=("embed", None))
-      )
-      setattr(self, f"{name}_base", nnx.Param(jnp.zeros((mix_hc,), jnp.float32), out_sharding=(None,)))
-      setattr(self, f"{name}_scale", nnx.Param(jnp.ones((3,), jnp.float32), out_sharding=(None,)))
+    init_hc_params(self, config.emb_dim, self.hc_mult, rngs)
 
     if spec.has_engram:
       token_map, compressed_vocab_size = compressed_token_map(config)
@@ -234,18 +286,15 @@ class DeepSeek41DecoderLayer(nnx.Module):
 
   def hc_mixes(self, h: jax.Array, prefix: str):
     """h: [B, S, hc, D] -> pre [B, S, hc], post [B, S, hc], comb [B, S, hc, hc] (all float32)."""
-    hc = self.hc_mult
-    fn, scale, base = (getattr(self, f"{prefix}_{n}")[...] for n in ("fn", "scale", "base"))
-    x = h.reshape(h.shape[:2] + (-1,)).astype(jnp.float32)
-    rsqrt = jax.lax.rsqrt(jnp.mean(x**2, axis=-1, keepdims=True) + self.norm_eps)
-    # float32 contraction (as upstream): HIGHEST so TPU does not round the operands to bf16 under the default precision.
-    mixes = jnp.einsum("bsk,km->bsm", x, fn, precision=jax.lax.Precision.HIGHEST) * rsqrt
-    eps = self.config.ds41_hc_eps
-    pre = jax.nn.sigmoid(mixes[..., :hc] * scale[0] + base[:hc]) + eps
-    post = 2 * jax.nn.sigmoid(mixes[..., hc : 2 * hc] * scale[1] + base[hc : 2 * hc])
-    comb = (mixes[..., 2 * hc :] * scale[2] + base[2 * hc :]).reshape(mixes.shape[:2] + (hc, hc))
-    comb = _sinkhorn(comb, self.config.ds41_hc_sinkhorn_iters, eps)
-    return pre, post, comb
+    return compute_hc_mixes(
+        self,
+        h,
+        prefix,
+        hc_mult=self.hc_mult,
+        norm_eps=self.norm_eps,
+        sinkhorn_iters=self.config.ds41_hc_sinkhorn_iters,
+        hc_eps=self.config.ds41_hc_eps,
+    )
 
   @staticmethod
   def hc_pre(h: jax.Array, mix: jax.Array) -> jax.Array:
@@ -272,6 +321,7 @@ class DeepSeek41DecoderLayer(nnx.Module):
       decoder_segment_ids: jax.Array | None = None,
       image_mask: jax.Array | None = None,
       forced_routed_experts: jax.Array | None = None,
+      dspark_target_slot: jax.Array | int | None = None,
   ) -> dict:
     h, pre_mix = carry["h"], carry["pre_mix"]
     shared = {k: v for k, v in carry.items() if k in SHARED_STATE_KEYS}
@@ -280,6 +330,20 @@ class DeepSeek41DecoderLayer(nnx.Module):
           decoder_input_tokens, decoder_segment_ids=decoder_segment_ids, image_mask=image_mask
       )
       h = self.engram(h, hash_ids, decoder_segment_ids=decoder_segment_ids, image_mask=image_mask)
+    if "dspark_targets" in carry and dspark_target_slot is not None:
+      # DSpark taps the post-engram, pre-attention stream mean in FP32; non-target layers pass
+      # out-of-bounds positive sentinel `K` (never -1), which mode="drop" safely ignores.
+      tap = jnp.mean(h.astype(jnp.float32), axis=2).astype(h.dtype)
+      if self.config.shard_mode == ShardMode.EXPLICIT:
+        dt_parts = jax.typeof(carry["dspark_targets"]).sharding.spec.partitions
+        tap = jax.sharding.reshard(
+            tap,
+            NamedSharding(self.mesh, P(dt_parts[0], dt_parts[1], dt_parts[3])),
+        )
+      carry = {
+          **carry,
+          "dspark_targets": carry["dspark_targets"].at[:, :, dspark_target_slot, :].set(tap, mode="drop"),
+      }
 
     residual = h
     attn_pre, attn_post, attn_comb = self.hc_mixes(h, "hc_attn")
@@ -340,11 +404,17 @@ class DeepSeek41Block(nnx.Module):
       decoder_segment_ids: jax.Array | None = None,
       image_mask: jax.Array | None = None,
       forced_routed_experts: jax.Array | None = None,
+      dspark_target_slots: jax.Array | None = None,
   ):
     if forced_routed_experts is not None and forced_routed_experts.shape[0] != self.num_layers:
       raise ValueError(
           f"forced_routed_experts must carry one slice per sub-layer of the block: expected leading axis "
           f"{self.num_layers}, got {forced_routed_experts.shape[0]} (shape {forced_routed_experts.shape})."
+      )
+    if dspark_target_slots is not None and dspark_target_slots.shape[0] != self.num_layers:
+      raise ValueError(
+          f"dspark_target_slots must carry one slot per sub-layer of the block: expected leading axis "
+          f"{self.num_layers}, got {dspark_target_slots.shape[0]} (shape {dspark_target_slots.shape})."
       )
     use_remat, policy_fn = deepseek4.resolve_block_remat_policy(self, self.model_mode)
     out = carry
@@ -355,6 +425,8 @@ class DeepSeek41Block(nnx.Module):
         call_kwargs["image_mask"] = image_mask
       if forced_routed_experts is not None:
         call_kwargs["forced_routed_experts"] = forced_routed_experts[j]
+      if dspark_target_slots is not None:
+        call_kwargs["dspark_target_slot"] = dspark_target_slots[j]
       if use_remat:
         out = deepseek4._run_deepseek4_layer_remat(  # pylint: disable=protected-access
             layer,
