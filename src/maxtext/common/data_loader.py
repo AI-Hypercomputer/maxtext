@@ -26,7 +26,7 @@ from maxtext.common.goodput import (
 from maxtext.utils import diloco_sharding
 from maxtext.utils import elastic_utils
 from maxtext.utils import exceptions
-from maxtext.utils.sharding import get_input_data_sharding
+from maxtext.utils.sharding import device_put_batch, get_input_data_sharding
 
 
 @contextlib.contextmanager
@@ -94,7 +94,7 @@ class DataLoader:
     example_batch = self.load_next_batch_pre_sharding()
     if self.config.enable_diloco:
       example_batch = diloco_sharding.reshape_first_axis_with_diloco(self.config.num_diloco_replicas, example_batch)
-    return jax.device_put(example_batch, self.input_data_shardings)
+    return device_put_batch(example_batch, self.input_data_shardings)
 
   def check_example_batch(self):
     if self.config.max_checkify:
@@ -176,7 +176,7 @@ class RampUpDataLoader(DataLoader):
     self.rampup_active = rampup_manager.update()
     if self.config.enable_diloco:
       output = diloco_sharding.reshape_first_axis_with_diloco(self.config.num_diloco_replicas, output)
-    return jax.device_put(output, self.input_data_shardings)
+    return device_put_batch(output, self.input_data_shardings)
 
 
 def create_dataloader(config, mesh, data_iterator, goodput_recorder, rampup_manager):

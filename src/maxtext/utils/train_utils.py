@@ -67,8 +67,9 @@ def prepare_before_run_start(
 
   if config.warm_input_reshard_before_run_start:
     # The loader builds each host batch as a global array sharded over all mesh axes
-    # (multihost_dataloading._form_global_array) and then device_puts it to the input sharding, which compiles a
-    # reshard program on first use. Warm that path with an all-zero synthetic batch (no training data).
+    # (multihost_dataloading._form_global_array) and then places it with sharding.device_put_batch, which on one host
+    # compiles an on-device reshard program on first use. Warm that path with an all-zero synthetic batch (no training
+    # data).
     t = time.perf_counter()
     local_rows = config.global_batch_size_to_load // jax.process_count()
 
@@ -76,15 +77,16 @@ def prepare_before_run_start(
       local = np.zeros((local_rows,) + tuple(leaf.shape[1:]), dtype=leaf.dtype)
       return multihost_dataloading._form_global_array((), local, mesh)  # pylint: disable=protected-access
 
-    warm = jax.device_put(jax.tree.map(_synthetic_global, shaped_batch), data_loader.input_data_shardings)
+    warm = sharding.device_put_batch(jax.tree.map(_synthetic_global, shaped_batch), data_loader.input_data_shardings)
     jax.block_until_ready(warm)
     del warm
     timings.append(f"input reshard warm {time.perf_counter() - t:.3f} s")
 
   if config.warm_eval_input_reshard_before_run_start and shaped_eval_batch is not None:
     # The eval loop forms each host batch as a global array over all mesh axes
-    # (MultiHostDataLoadIterator._get_next_batch_sharded -> _form_global_array) and then device_puts it to the eval
-    # input sharding (train.py eval loop). Warm that path with an all-zero synthetic eval batch (no eval data).
+    # (MultiHostDataLoadIterator._get_next_batch_sharded -> _form_global_array) and then places it with
+    # sharding.device_put_batch on the eval input sharding (train.py eval loop). Warm that path with an all-zero synthetic
+    # eval batch (no eval data).
     t = time.perf_counter()
     local_rows_eval = config.global_batch_size_to_load_eval // jax.process_count()
 
@@ -93,7 +95,7 @@ def prepare_before_run_start(
       return multihost_dataloading._form_global_array((), local, mesh)  # pylint: disable=protected-access
 
     eval_input_sharding = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
-    warm_eval = jax.device_put(jax.tree.map(_synthetic_global_eval, shaped_eval_batch), eval_input_sharding)
+    warm_eval = sharding.device_put_batch(jax.tree.map(_synthetic_global_eval, shaped_eval_batch), eval_input_sharding)
     jax.block_until_ready(warm_eval)
     del warm_eval
     timings.append(f"eval input reshard warm {time.perf_counter() - t:.3f} s")
