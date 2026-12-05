@@ -1,0 +1,60 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Auto-reruns `MaxText Package Tests` failed jobs once on pure self-hosted infra drops.
+name: Retry CI on Infrastructure Failure
+on:
+  # zizmor: ignore[dangerous-triggers] Sparse-checks out `.github/scripts` from default branch
+  # only and reads Actions API metadata/logs as plain text (never PR code or artifacts).
+  workflow_run:
+    workflows: ["MaxText Package Tests"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id: {description: "Workflow run ID of MaxText Package Tests", required: true, type: string}
+      dry_run: {description: "Classify without calling rerun-failed-jobs", required: false, type: boolean, default: true}
+concurrency:
+  group: ci-infra-retry-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  retry_infra_failure:
+    name: Retry Failed Jobs on Infrastructure Drop
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'failure' &&
+        (github.event.workflow_run.run_attempt == 1 ||
+          (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.run_attempt == 2)) &&
+        (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'schedule') &&
+        github.event.workflow_run.head_repository != null &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        vars.DISABLE_CI_INFRA_RETRY != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: read, pull-requests: read, actions: write}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: {sparse-checkout: .github/scripts, persist-credentials: false}
+      - name: Classify failed jobs and rerun on pure infrastructure drops
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.run_id || github.event.workflow_run.id }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: python3 .github/scripts/ci_infra_retry.py

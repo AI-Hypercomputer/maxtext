@@ -598,3 +598,4 @@ jobs:
           path: ${{ inputs.maxtext_installed && '/deps/test-results-*.xml' || 'test-results-*.xml' }}
           retention-days: 1
           if-no-files-found: ignore
+          overwrite: true
