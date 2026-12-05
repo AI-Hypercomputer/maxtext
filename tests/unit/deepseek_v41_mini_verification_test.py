@@ -25,6 +25,7 @@ Covers:
    and multi-step monotonic loss decrease via real train.py functions.
 """
 
+import contextlib
 import math
 import shutil
 import sys
@@ -48,6 +49,7 @@ from maxtext.models import deepseek41
 from maxtext.trainers.pre_train import train
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils
+from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import model_creation_utils
 import ml_dtypes
 import numpy as np
@@ -55,6 +57,7 @@ import optax
 import pytest
 from typing import Any
 import dataclasses
+import functools
 import json
 import os
 from safetensors.numpy import save_file as save_numpy_safetensors
@@ -128,15 +131,35 @@ REF_ARGS["engram_num_embeddings"] = tuple(
     )
 )
 
-MINI_COMPRESS_RATIOS = [0, 0, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1]
+# Trimmed deepseek4.1-flash-mini layout: the fewest layers that keep every layer type and still scan two structurally
+# identical groups at both compress ratios. Layers: 0 sliding window; 1 sliding window + engram; [2, 3] and [4, 5]
+# ratio-2 KV/index source + follower (one scanned segment, 2 repeats); [6, 7] ratio-1 KV/index/candidate source with
+# engram + candidate follower; [8, 9] and [10, 11] ratio-1 index-only source reusing KV and candidates + follower (one
+# scanned segment, 2 repeats).
+MINI_COMPRESS_RATIOS = [0, 0, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1]
 MINI_LAYOUT = {
     "n_layers": len(MINI_COMPRESS_RATIOS),
     "compress_ratios": tuple(MINI_COMPRESS_RATIOS),
-    "ds41_kv_source_layers": (2, 4, 6, 8),
-    "ds41_index_source_layers": (2, 4, 6, 8, 10, 12),
-    "ds41_candidate_source_layer": 8,
+    "ds41_kv_source_layers": (2, 4, 6),
+    "ds41_index_source_layers": (2, 4, 6, 8, 10),
+    "ds41_candidate_source_layer": 6,
     "engram_layer_ids": (1, 6),
 }
+# Hyper-connection Sinkhorn iterations for tests that compare two runs of the same model: the loop is unrolled, so
+# fewer iterations keep the traced graphs small without changing which code paths are exercised.
+FAST_HC_SINKHORN_ITERS = 2
+
+
+def _mini_layout_overrides() -> dict[str, Any]:
+  """Config overrides selecting the trimmed MINI_LAYOUT."""
+  return {
+      "base_num_decoder_layers": MINI_LAYOUT["n_layers"],
+      "compress_ratios": list(MINI_LAYOUT["compress_ratios"]),
+      "ds41_kv_source_layers": list(MINI_LAYOUT["ds41_kv_source_layers"]),
+      "ds41_index_source_layers": list(MINI_LAYOUT["ds41_index_source_layers"]),
+      "ds41_candidate_source_layer": MINI_LAYOUT["ds41_candidate_source_layer"],
+      "ds41_engram_layers": list(MINI_LAYOUT["engram_layer_ids"]),
+  }
 
 
 def _t2j(t: Any) -> jnp.ndarray:
@@ -195,22 +218,50 @@ def _maxtext_config(**overrides: Any) -> Any:
   return pyconfig.initialize([sys.argv[0], "src/maxtext/configs/base.yml"], **args)
 
 
+def _eager_create_nnx_sharded_model(abstract_model, init_fn, mesh=None, named_sharding=None, *, python_scan=False):
+  """Eager stand-in for `maxtext_utils_nnx.create_nnx_sharded_model` (same state and shardings, no init compile)."""
+  graphdef, abstract_state = nnx.split(abstract_model)
+  if named_sharding is None:
+    named_sharding = maxtext_utils_nnx.nnx_extract_named_sharding(abstract_state)
+  if mesh is None:
+    mesh = abstract_model.mesh
+  with jax.set_mesh(mesh), jax.disable_jit() if python_scan else contextlib.nullcontext():
+    state = nnx.state(init_fn())
+  return nnx.merge(graphdef, jax.device_put(state, named_sharding))
+
+
+def _from_pretrained(cfg: Any, mesh: Any) -> Any:
+  """Runs `model_creation_utils.from_pretrained` with eager model initialization.
+
+  Compiling the random initialization of a whole model is far slower than running it eagerly on CPU, and every value
+  it produces is either written out as test weights or overwritten by the checkpoint load, which is unchanged. For
+  scanned models jit is disabled during initialization so each segment's stacking scan runs as a Python loop of
+  eager ops instead of compiling one initialization program per segment.
+  """
+  eager_create = functools.partial(_eager_create_nnx_sharded_model, python_scan=cfg.scan_layers)
+  with mock.patch.object(maxtext_utils_nnx, "create_nnx_sharded_model", eager_create):
+    return model_creation_utils.from_pretrained(cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN)
+
+
+def _single_device_mesh(cfg: Any) -> jax.sharding.Mesh:
+  """Builds the config's mesh over a single CPU device.
+
+  Sharding is not under test here, and partitioning for several devices makes every compile of the mini model markedly
+  slower.
+  """
+  return jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg, devices=jax.devices()[:1]), cfg.mesh_axes)
+
+
 def write_numpy_mini_checkpoint(ckpt_dir: str, seed: int = 1) -> tuple[Any, list[np.ndarray]]:
-  """Writes a pure-NumPy 14-layer MINI_LAYOUT safetensors checkpoint without PyTorch."""
+  """Writes a pure-NumPy MINI_LAYOUT safetensors checkpoint without PyTorch."""
   cfg = _maxtext_config(
       vocab_size=MINI_VOCAB_SIZE,
-      base_num_decoder_layers=MINI_LAYOUT["n_layers"],
-      compress_ratios=MINI_COMPRESS_RATIOS,
-      ds41_kv_source_layers=list(MINI_LAYOUT["ds41_kv_source_layers"]),
-      ds41_index_source_layers=list(MINI_LAYOUT["ds41_index_source_layers"]),
-      ds41_candidate_source_layer=MINI_LAYOUT["ds41_candidate_source_layer"],
-      ds41_engram_layers=list(MINI_LAYOUT["engram_layer_ids"]),
+      **_mini_layout_overrides(),
       ds41_engram_compressed_vocab_size=0,
       tokenizer_path=OFFLINE_TOKENIZER,
       scan_layers=False,
   )
-  mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-  model = model_creation_utils.from_pretrained(cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN)
+  model = _from_pretrained(cfg, _single_device_mesh(cfg))
   rng = np.random.default_rng(seed)
 
   engram_unpadded = {
@@ -763,6 +814,7 @@ class DeepSeek41ConfigAndQuantTest(unittest.TestCase):
         ds41_engram_head_dim=16,
         tokenizer_path=OFFLINE_TOKENIZER,
         ds41_engram_compressed_vocab_size=0,
+        ds41_hc_sinkhorn_iters=FAST_HC_SINKHORN_ITERS,
     )
     cfg_noquant = _maxtext_config(
         dtype="float32",
@@ -776,6 +828,7 @@ class DeepSeek41ConfigAndQuantTest(unittest.TestCase):
         ds41_engram_head_dim=16,
         tokenizer_path=OFFLINE_TOKENIZER,
         ds41_engram_compressed_vocab_size=0,
+        ds41_hc_sinkhorn_iters=FAST_HC_SINKHORN_ITERS,
     )
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("fsdp",))
     specs = deepseek41.build_layer_specs(cfg_quant)
@@ -812,14 +865,13 @@ class DeepSeek41ConfigAndQuantTest(unittest.TestCase):
         out = m(carry_nq, pos, tokens, decoder_segment_ids=seg_ids)
         return jnp.sum(out["h"])
 
-      loss_q = f_q(params_q, other_q)
-      loss_nq = f_nq(params_synced, other_nq)
+      # One jitted value-and-grad per variant yields both the forward loss and the gradients.
+      loss_q, grad_q = jax.jit(jax.value_and_grad(f_q))(params_q, other_q)
+      loss_nq, grad_nq = jax.jit(jax.value_and_grad(f_nq))(params_synced, other_nq)
       self.assertTrue(jnp.isfinite(loss_q))
       self.assertTrue(jnp.isfinite(loss_nq))
       self.assertGreater(float(jnp.abs(loss_q - loss_nq)), 1e-4)
 
-      grad_q = jax.grad(f_q)(params_q, other_q)
-      grad_nq = jax.grad(f_nq)(params_synced, other_nq)
       max_grad_diff = max(
           float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree.leaves(grad_q), jax.tree.leaves(grad_nq))
       )
@@ -970,6 +1022,14 @@ class DeepSeek41OddSeqLenReferenceTest(unittest.TestCase):
       np.testing.assert_allclose(mt_collapsed, bad_w2_collapsed, rtol=2e-3, atol=2e-3)
 
 
+@nnx.jit
+def _run_layer_stack(layers, carry, positions, tokens, segment_ids):
+  """Runs unscanned decoder layers in sequence (compiled once per input shape) and collapses the residual streams."""
+  for layer in layers:
+    carry = layer(carry, positions, tokens, decoder_segment_ids=segment_ids)
+  return deepseek41.DeepSeek41DecoderLayer.hc_pre(carry["h"], carry["pre_mix"])
+
+
 @pytest.mark.cpu_only
 class DeepSeek41ChallengingInputsTest(unittest.TestCase):
   """Torch-free tests for odd sequence lengths, right-padding isolation, and packed document isolation."""
@@ -980,6 +1040,7 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
     cls.embed_table = rng.standard_normal((MINI_VOCAB_SIZE, REF_ARGS["dim"])).astype(np.float32)
 
   def _cfg(self, max_target_length: int, **overrides):
+    overrides.setdefault("ds41_hc_sinkhorn_iters", FAST_HC_SINKHORN_ITERS)
     return _maxtext_config(
         vocab_size=MINI_VOCAB_SIZE,
         max_target_length=max_target_length,
@@ -1019,32 +1080,32 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
     for scan_layers in (False, True):
       cfg = self._cfg(
           seq_odd,
-          base_num_decoder_layers=MINI_LAYOUT["n_layers"],
-          compress_ratios=MINI_COMPRESS_RATIOS,
-          ds41_kv_source_layers=list(MINI_LAYOUT["ds41_kv_source_layers"]),
-          ds41_index_source_layers=list(MINI_LAYOUT["ds41_index_source_layers"]),
-          ds41_candidate_source_layer=MINI_LAYOUT["ds41_candidate_source_layer"],
-          ds41_engram_layers=list(MINI_LAYOUT["engram_layer_ids"]),
+          **_mini_layout_overrides(),
           scan_layers=scan_layers,
           load_parameters_path=ckpt_dir,
           source_checkpoint_layout="safetensors_dynamic",
       )
-      mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-      model = model_creation_utils.from_pretrained(cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN)
-      logits = model(
-          decoder_input_tokens=tokens,
-          decoder_positions=positions,
-          decoder_segment_ids=seg_ids,
-          enable_dropout=False,
-      )
-      outs.append(_j2np(logits))
+      model = _from_pretrained(cfg, _single_device_mesh(cfg))
+      graphdef, state = nnx.split(model)
+
+      @jax.jit
+      def forward(state_in, graphdef=graphdef):
+        return nnx.merge(graphdef, state_in, copy=True)(
+            decoder_input_tokens=tokens,
+            decoder_positions=positions,
+            decoder_segment_ids=seg_ids,
+            enable_dropout=False,
+        )
+
+      outs.append(_j2np(forward(state)))
     np.testing.assert_allclose(outs[1], outs[0], rtol=1e-5, atol=1e-5)
 
   def test_right_padding_isolation(self):
     valid_len = 24
     padded_len = 40
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("fsdp",))
-    cfg_valid = self._cfg(valid_len)
+    # Layer construction does not depend on max_target_length, so the unpadded run uses the same (identically seeded)
+    # layers as the padded runs.
     cfg_padded = self._cfg(padded_len)
 
     rng = np.random.default_rng(21)
@@ -1055,17 +1116,15 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
     ids_pad_b = np.concatenate([ids_valid, pad_tokens_b], axis=1)
 
     with mesh:
-      layers_valid = self._build_unscanned_layers(cfg_valid, mesh)
       layers_padded = self._build_unscanned_layers(cfg_padded, mesh)
+      layers_valid = layers_padded
 
       # 1. Unpadded forward
       tok_v = jnp.asarray(ids_valid, jnp.int32)
       pos_v = jnp.arange(valid_len, dtype=jnp.int32)[None, :]
       seg_v = jnp.ones((1, valid_len), dtype=jnp.int32)
       carry_v = deepseek41.initial_carry(self._embed(ids_valid), REF_ARGS["hc_mult"])
-      for layer in layers_valid:
-        carry_v = layer(carry_v, pos_v, tok_v, decoder_segment_ids=seg_v)
-      out_v = _j2np(deepseek41.DeepSeek41DecoderLayer.hc_pre(carry_v["h"], carry_v["pre_mix"]))
+      out_v = _j2np(_run_layer_stack(layers_valid, carry_v, pos_v, tok_v, seg_v))
 
       # 2. Padded forward with two different random pad tails
       pos_p = jnp.concatenate(
@@ -1078,9 +1137,7 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
       for ids_p in (ids_pad_a, ids_pad_b):
         tok_p = jnp.asarray(ids_p, jnp.int32)
         carry_p = deepseek41.initial_carry(self._embed(ids_p), REF_ARGS["hc_mult"])
-        for layer in layers_padded:
-          carry_p = layer(carry_p, pos_p, tok_p, decoder_segment_ids=seg_p)
-        outs_p.append(_j2np(deepseek41.DeepSeek41DecoderLayer.hc_pre(carry_p["h"], carry_p["pre_mix"])))
+        outs_p.append(_j2np(_run_layer_stack(layers_padded, carry_p, pos_p, tok_p, seg_p)))
 
     np.testing.assert_allclose(outs_p[0][:, :valid_len], out_v, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(outs_p[0][:, :valid_len], outs_p[1][:, :valid_len], rtol=1e-6, atol=1e-6)
@@ -1096,8 +1153,8 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
     len1, len2 = 16, 24
     packed_len = len1 + len2
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("fsdp",))
-    cfg1 = self._cfg(len1)
-    cfg2 = self._cfg(len2)
+    # Layer construction does not depend on max_target_length, so the standalone documents run through the same
+    # (identically seeded) layers as the packed sequence.
     cfg_packed = self._cfg(packed_len)
 
     rng = np.random.default_rng(29)
@@ -1108,18 +1165,15 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
     ids_packed_alt = np.concatenate([ids1_alt, ids2], axis=1)
 
     with mesh:
-      layers1 = self._build_unscanned_layers(cfg1, mesh)
-      layers2 = self._build_unscanned_layers(cfg2, mesh)
       layers_packed = self._build_unscanned_layers(cfg_packed, mesh)
+      layers1 = layers2 = layers_packed
 
       def run_standalone(layers, ids_np, length):
         tok = jnp.asarray(ids_np, jnp.int32)
         pos = jnp.arange(length, dtype=jnp.int32)[None, :]
         seg = jnp.ones((1, length), dtype=jnp.int32)
         carry = deepseek41.initial_carry(self._embed(ids_np), REF_ARGS["hc_mult"])
-        for layer in layers:
-          carry = layer(carry, pos, tok, decoder_segment_ids=seg)
-        return _j2np(deepseek41.DeepSeek41DecoderLayer.hc_pre(carry["h"], carry["pre_mix"]))
+        return _j2np(_run_layer_stack(layers, carry, pos, tok, seg))
 
       out1 = run_standalone(layers1, ids1, len1)
       out2 = run_standalone(layers2, ids2, len2)
@@ -1130,9 +1184,7 @@ class DeepSeek41ChallengingInputsTest(unittest.TestCase):
       def run_packed(ids_p):
         tok = jnp.asarray(ids_p, jnp.int32)
         carry = deepseek41.initial_carry(self._embed(ids_p), REF_ARGS["hc_mult"])
-        for layer in layers_packed:
-          carry = layer(carry, pos_packed, tok, decoder_segment_ids=seg_packed)
-        return _j2np(deepseek41.DeepSeek41DecoderLayer.hc_pre(carry["h"], carry["pre_mix"]))
+        return _j2np(_run_layer_stack(layers_packed, carry, pos_packed, tok, seg_packed))
 
       out_packed = run_packed(ids_packed)
       out_packed_alt = run_packed(ids_packed_alt)
@@ -1188,15 +1240,12 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
 
   def _make_config(self, scan_layers: bool, **overrides):
     """Constructs a MaxTextConfig for DeepSeek-V4.1 mini training."""
+    overrides.setdefault("remat_policy", "none")
     cfg = _maxtext_config(
         vocab_size=MINI_VOCAB_SIZE,
-        base_num_decoder_layers=MINI_LAYOUT["n_layers"],
-        compress_ratios=MINI_COMPRESS_RATIOS,
-        ds41_kv_source_layers=list(MINI_LAYOUT["ds41_kv_source_layers"]),
-        ds41_index_source_layers=list(MINI_LAYOUT["ds41_index_source_layers"]),
-        ds41_candidate_source_layer=MINI_LAYOUT["ds41_candidate_source_layer"],
-        ds41_engram_layers=list(MINI_LAYOUT["engram_layer_ids"]),
+        **_mini_layout_overrides(),
         ds41_engram_compressed_vocab_size=0,
+        ds41_hc_sinkhorn_iters=FAST_HC_SINKHORN_ITERS,
         tokenizer_path=OFFLINE_TOKENIZER,
         scan_layers=scan_layers,
         load_parameters_path=self.ckpt_dir,
@@ -1213,15 +1262,34 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
 
   def _build_train_state(self, config):
     """Builds TrainStateNNX and shardings on the target mesh."""
-    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(config), config.mesh_axes)
-    model = model_creation_utils.from_pretrained(config, mesh=mesh, model_mode=MODEL_MODE_TRAIN)
-    tx = optax.adamw(learning_rate=config.learning_rate)
+    mesh = _single_device_mesh(config)
+    model = _from_pretrained(config, mesh)
+    # On one device, `optax.flatten` runs the same AdamW math on a single concatenated vector instead of once per
+    # parameter leaf, which keeps the compiled train_step much smaller.
+    tx = optax.flatten(optax.adamw(learning_rate=config.learning_rate))
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     state = train_state_nnx.TrainStateNNX(model, optimizer)
     graphdef, pure_state = nnx.split(state)
+    # Commit eagerly created leaves (e.g. optimizer moments) to the mesh so the jitted train_step sees the same input
+    # shardings on every step.
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    pure_state = jax.tree.map(
+        lambda x: x if isinstance(x.sharding, jax.sharding.NamedSharding) else jax.device_put(x, replicated), pure_state
+    )
     state_shardings = jax.tree.map(lambda x: None, pure_state)
     params_shardings = jax.tree.map(lambda x: None, nnx.state(model, nnx.Param))
     return graphdef, pure_state, state_shardings, params_shardings, mesh
+
+  def _jit_train_step(self, graphdef, config, state_shardings, params_shardings, state, mesh):
+    """Jits the real train.py train_step; outputs keep the input state's shardings so later steps reuse one compile."""
+    out_shardings = (
+        jax.tree.map(lambda x: x.sharding, state),
+        jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+    )
+    return jax.jit(
+        functools.partial(train.train_step, graphdef, config, state_shardings, params_shardings),
+        out_shardings=out_shardings,
+    )
 
   def test_scan_vs_unscanned_train_step_and_aux_losses(self):
     rng = np.random.default_rng(42)
@@ -1239,7 +1307,9 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
     }
 
     cfg_unscanned = self._make_config(scan_layers=False)
-    cfg_scanned = self._make_config(scan_layers=True)
+    # The scanned side keeps the base.yml default remat_policy="full" so train_step covers scan + remat + segment carry
+    # end to end; remat recomputation is value-identical, so parity with the remat-free unscanned run must still hold.
+    cfg_scanned = self._make_config(scan_layers=True, remat_policy="full")
     self.assertTrue(moe.uses_megatron_seq_aux_loss(cfg_unscanned))
     self.assertTrue(moe.uses_megatron_seq_aux_loss(cfg_scanned))
 
@@ -1247,9 +1317,10 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
     g_sc, s_sc, ss_sc, ps_sc, mesh_sc = self._build_train_state(cfg_scanned)
 
     with mesh_un:
-      s_un_next, metrics_un = train.train_step(g_un, cfg_unscanned, ss_un, ps_un, s_un, batch)
+      s_un_next, metrics_un = self._jit_train_step(g_un, cfg_unscanned, ss_un, ps_un, s_un, mesh_un)(s_un, batch)
+    step_sc = self._jit_train_step(g_sc, cfg_scanned, ss_sc, ps_sc, s_sc, mesh_sc)
     with mesh_sc:
-      s_sc_next, metrics_sc = train.train_step(g_sc, cfg_scanned, ss_sc, ps_sc, s_sc, batch)
+      s_sc_next, metrics_sc = step_sc(s_sc, batch)
 
     loss_un = float(metrics_un["scalar"]["learning/loss"])
     loss_sc = float(metrics_sc["scalar"]["learning/loss"])
@@ -1291,8 +1362,8 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
 
     # 4. Run 2 more steps on the scanned model and verify monotonic loss reduction on the fixed batch.
     with mesh_sc:
-      s_sc_2, m2 = train.train_step(g_sc, cfg_scanned, ss_sc, ps_sc, s_sc_next, batch)
-      _, m3 = train.train_step(g_sc, cfg_scanned, ss_sc, ps_sc, s_sc_2, batch)
+      s_sc_2, m2 = step_sc(s_sc_next, batch)
+      _, m3 = step_sc(s_sc_2, batch)
     loss_2 = float(m2["scalar"]["learning/loss"])
     loss_3 = float(m3["scalar"]["learning/loss"])
     self.assertLess(loss_2, loss_sc)
@@ -1520,7 +1591,7 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
     """Verifies DS4.1 shared remat honors `remat_policy_override`, logs offload conversion once, and keeps LoRAParam."""
     cfg = self._make_config(scan_layers=True, remat_policy="none")
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-    model = model_creation_utils.from_pretrained(cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN)
+    model = _from_pretrained(cfg, mesh)
     tokens = jnp.ones((int(cfg.global_batch_size_to_train_on), 16), dtype=jnp.int32)
     positions = jnp.broadcast_to(jnp.arange(16, dtype=jnp.int32)[None, :], tokens.shape)
     seg_ids = jnp.ones_like(tokens)
@@ -1668,6 +1739,7 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
     object.__setattr__(cfg, "load_balance_loss_weight", 0.01)
     object.__setattr__(cfg, "routed_bias_update_rate", 0.01)
     gdef, base_state, ss, ps, mesh = self._build_train_state(cfg)
+    step = self._jit_train_step(gdef, cfg, ss, ps, base_state, mesh)
     rng = np.random.default_rng(7)
     real_row = rng.integers(0, MINI_VOCAB_SIZE, size=(1, SEQ), dtype=np.int32)
     pos = jnp.broadcast_to(jnp.arange(SEQ, dtype=jnp.int32), (2, SEQ))
@@ -1688,7 +1760,7 @@ class DeepSeek41TrainingAndMiniVerificationTest(unittest.TestCase):
       }
       state_copy = jax.tree.map(lambda x: x, base_state)
       with mesh:
-        next_state, metrics = train.train_step(gdef, cfg, ss, ps, state_copy, batch)
+        next_state, metrics = step(state_copy, batch)
       metrics_pair.append(float(metrics["scalar"]["learning/moe_lb_loss"]))
       model_next = nnx.merge(gdef, next_state).model
       biases_pair.append(
