@@ -45,8 +45,8 @@ from maxtext.common.common_types import (
 from maxtext.configs.types import check_forced_routing_support
 from maxtext.layers import attention_mla, linears, mhc, moe, normalizations, quantizations
 from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
-from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.attentions import Attention
+from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.pipeline import create_nnx_pipeline
@@ -73,6 +73,7 @@ from maxtext.models import (
     ming,
     mistral,
     mixtral,
+    muir,
     olmo3,
     qwen2,
     qwen3,
@@ -81,7 +82,6 @@ from maxtext.models import (
     simple_layer,
     weaver,
 )
-
 from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import index_share_utils, max_logging, max_utils, maxtext_utils, maxtext_utils_nnx, pipeline_utils, sharding
 from maxtext.utils.sharding import create_sharding
@@ -1921,6 +1921,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MING: get_scannable(ming.MingDecoderLayer, ming.MingScannableBlock),
         DecoderBlockType.HY4: get_scannable(hy4.Hy4DecoderLayer, hy4.Hy4ScannableBlock),
         DecoderBlockType.KIMI_LINEAR: [kimi_k3.KimiK3DecoderLayer],
+        DecoderBlockType.MUIR: [muir.MuirDecoderLayer],
     }
 
     if cfg.decoder_block not in layer_map:
@@ -2119,6 +2120,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MING,
         DecoderBlockType.HY4,
         DecoderBlockType.KIMI_LINEAR,
+        DecoderBlockType.MUIR,
     }:
       return functools.partial(
           RMSNorm,
