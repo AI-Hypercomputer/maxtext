@@ -1637,7 +1637,7 @@ class TrainCompile(parameterized.TestCase):
         "compile_topology_num_slices=1",
         "model_name=envy-switch-base",
         "per_device_batch_size=1",
-        "max_target_length=1024",
+        "max_target_length=512",
         f"scan_layers={scan_layers}",
         "attention=dot_product",
         "dtype=bfloat16",
@@ -1646,6 +1646,13 @@ class TrainCompile(parameterized.TestCase):
         # Two dense/MoE cycles (interleave_moe_layer_step=2), so the scanned block runs more than one iteration.
         "base_num_decoder_layers=4",
         "num_experts=16",
+        # envy-switch-base's 1536 x 6144 widths and 32k vocabulary do not matter to the envy block's code path.
+        "base_emb_dim=512",
+        "base_num_query_heads=8",
+        "base_num_kv_heads=8",
+        "base_mlp_dim=1024",
+        "base_moe_mlp_dim=1024",
+        "vocab_size=4096",
     )
 
   def test_get_topology_mesh_updates_shardy_partitioner(self):

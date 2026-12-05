@@ -697,12 +697,18 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
     beta = jnp.array(rng.uniform(0.1, 0.9, size=(b, seq_len, h)).astype(np.float32))
     g = jnp.array(-rng.uniform(0.01, 0.2, size=(b, seq_len, h)).astype(np.float32))
 
-    solve_out, solve_state = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
-        q, k, v, g, beta, chunk_size=64, output_final_state=True, chunk_inverse="solve"
-    )
-    block_doubling_out, block_doubling_state = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
-        q, k, v, g, beta, chunk_size=64, output_final_state=True, chunk_inverse="block_doubling"
-    )
+    def jit_forward(inv_mode: str):
+      return jax.jit(
+          functools.partial(
+              modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule,
+              chunk_size=64,
+              output_final_state=True,
+              chunk_inverse=inv_mode,
+          )
+      )
+
+    solve_out, solve_state = jit_forward("solve")(q, k, v, g, beta)
+    block_doubling_out, block_doubling_state = jit_forward("block_doubling")(q, k, v, g, beta)
     np.testing.assert_allclose(np.array(block_doubling_out), np.array(solve_out), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.array(block_doubling_state), np.array(solve_state), rtol=1e-5, atol=1e-5)
 
@@ -720,8 +726,10 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
 
       return _loss
 
-    grads_solve = jax.grad(make_loss("solve"), argnums=(0, 1, 2, 3, 4))(q_s, k_s, v_s, g_s, beta_s)
-    grads_block_doubling = jax.grad(make_loss("block_doubling"), argnums=(0, 1, 2, 3, 4))(q_s, k_s, v_s, g_s, beta_s)
+    grads_solve = jax.jit(jax.grad(make_loss("solve"), argnums=(0, 1, 2, 3, 4)))(q_s, k_s, v_s, g_s, beta_s)
+    grads_block_doubling = jax.jit(jax.grad(make_loss("block_doubling"), argnums=(0, 1, 2, 3, 4)))(
+        q_s, k_s, v_s, g_s, beta_s
+    )
     for g_solve, g_block_doubling in zip(grads_solve, grads_block_doubling):
       self.assertTrue(np.all(np.isfinite(np.array(g_block_doubling))))
       np.testing.assert_allclose(np.array(g_block_doubling), np.array(g_solve), rtol=1e-5, atol=1e-5)
@@ -834,20 +842,31 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
 
       return _loss
 
+    # Jitted once per inverse mode and reused across both key cases (same shapes); eager dispatch would compile
+    # every primitive of the chunked recurrence separately.
+    inv_modes = ("solve", "block_doubling")
+    fwd = {
+        inv_mode: jax.jit(
+            functools.partial(
+                modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule,
+                chunk_size=64,
+                output_final_state=True,
+                chunk_inverse=inv_mode,
+            )
+        )
+        for inv_mode in inv_modes
+    }
+    grad_fn = {inv_mode: jax.jit(jax.grad(make_loss(inv_mode), argnums=(0, 1, 2, 3, 4))) for inv_mode in inv_modes}
+
     for case_name, key_noise in (("identical_keys", 0.0), ("correlated_keys", 0.3)):
       with self.subTest(case_name=case_name):
         k = jnp.array(base_key + key_noise * rng.standard_normal((b, s, h, d_k)).astype(np.float32))
-        results = {
-            inv_mode: modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
-                q, k, v, g, beta, chunk_size=64, output_final_state=True, chunk_inverse=inv_mode
-            )
-            for inv_mode in ("solve", "block_doubling")
-        }
+        results = {inv_mode: fwd[inv_mode](q, k, v, g, beta) for inv_mode in inv_modes}
         for got, want in zip(results["block_doubling"], results["solve"]):
           self.assertTrue(np.all(np.isfinite(np.array(got))))
           np.testing.assert_allclose(np.array(got), np.array(want), rtol=1e-4, atol=1e-4)
-        grads_solve = jax.grad(make_loss("solve"), argnums=(0, 1, 2, 3, 4))(q, k, v, g, beta)
-        grads_block_doubling = jax.grad(make_loss("block_doubling"), argnums=(0, 1, 2, 3, 4))(q, k, v, g, beta)
+        grads_solve = grad_fn["solve"](q, k, v, g, beta)
+        grads_block_doubling = grad_fn["block_doubling"](q, k, v, g, beta)
         for g_solve, g_block_doubling in zip(grads_solve, grads_block_doubling):
           self.assertTrue(np.all(np.isfinite(np.array(g_block_doubling))))
           # Two different fp32 inverse algorithms through a 256-step recurrence differ by accumulation-order noise
@@ -1221,6 +1240,26 @@ class Qwen3_8QSAAttentionTest(absltest.TestCase):
     mask_2d = jnp.ones((b, s), dtype=jnp.int32).at[0, 26:].set(0).at[1, 29:].set(0)
     seg_2d = jnp.ones((b, s), dtype=jnp.int32).at[0, 12:24].set(2).at[0, 24:].set(0).at[1, 20:].set(2)
 
+    # Forward (with selected blocks) and backward run as one jitted program per module and case; eager dispatch
+    # compiles every primitive of the indexer and attention separately.
+    @nnx.jit
+    def fwd_and_grad(
+        mod: modeling_qwen3_8_flash_next.Qwen3_8SparseAttention,
+        inp: jax.Array,
+        mask_in: jax.Array | None,
+        seg_in: jax.Array | None,
+        valid: jax.Array,
+    ):
+      out, blk = mod(inp, position_ids=pos, attention_mask=mask_in, segment_ids=seg_in, return_selected_blocks=True)
+
+      def loss_fn(m: modeling_qwen3_8_flash_next.Qwen3_8SparseAttention, i: jax.Array) -> jax.Array:
+        o = m(i, position_ids=pos, attention_mask=mask_in, segment_ids=seg_in)
+        assert isinstance(o, jax.Array)
+        return jnp.sum(jnp.where(valid[:, :, None], o, 0.0) * jnp.arange(1, emb_dim + 1, dtype=jnp.float32))
+
+      _, (grads, dx) = nnx.value_and_grad(loss_fn, argnums=(0, 1))(mod, inp)
+      return out, blk, grads, dx
+
     for case_name, mask_in, seg_in in (
         ("unpacked", None, None),
         ("mask_2d", mask_2d, None),
@@ -1233,31 +1272,13 @@ class Qwen3_8QSAAttentionTest(absltest.TestCase):
           valid &= mask_in != 0
         if seg_in is not None:
           valid &= seg_in != 0
-        out_d, blk_d = dense_attn(
-            x, position_ids=pos, attention_mask=mask_in, segment_ids=seg_in, return_selected_blocks=True
-        )
-        out_f, blk_f = flash_attn(
-            x, position_ids=pos, attention_mask=mask_in, segment_ids=seg_in, return_selected_blocks=True
-        )
+        out_d, blk_d, grads_d, dx_d = fwd_and_grad(dense_attn, x, mask_in, seg_in, valid)
+        out_f, blk_f, grads_f, dx_f = fwd_and_grad(flash_attn, x, mask_in, seg_in, valid)
         np.testing.assert_array_equal(np.array(blk_f), np.array(blk_d))
         self.assertTrue(np.all(np.isfinite(np.array(out_f))))
         np.testing.assert_allclose(
             np.array(out_f)[np.array(valid)], np.array(out_d)[np.array(valid)], rtol=1e-4, atol=1e-4
         )
-
-        def loss_fn(
-            mod: modeling_qwen3_8_flash_next.Qwen3_8SparseAttention,
-            inp: jax.Array,
-            mask_in: jax.Array | None = mask_in,
-            seg_in: jax.Array | None = seg_in,
-            valid: jax.Array = valid,
-        ) -> jax.Array:
-          out = mod(inp, position_ids=pos, attention_mask=mask_in, segment_ids=seg_in)
-          assert isinstance(out, jax.Array)
-          return jnp.sum(jnp.where(valid[:, :, None], out, 0.0) * jnp.arange(1, emb_dim + 1, dtype=jnp.float32))
-
-        _, (grads_d, dx_d) = nnx.value_and_grad(loss_fn, argnums=(0, 1))(dense_attn, x)
-        _, (grads_f, dx_f) = nnx.value_and_grad(loss_fn, argnums=(0, 1))(flash_attn, x)
         self.assertTrue(np.all(np.isfinite(np.array(dx_f))))
         _assert_allclose_to_scale(dx_f, dx_d)
         _assert_allclose_to_scale(grads_f.q_proj.kernel[...], grads_d.q_proj.kernel[...])
@@ -3357,11 +3378,14 @@ class Qwen3_8MTPLossTest(absltest.TestCase):
     cfg = _create_mini_config()
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
     inp, tgt = (jax.random.randint(jax.random.PRNGKey(k), (2, 16), 0, 128) for k in (4, 5))
-    (total_l, metrics), grads = nnx.value_and_grad(
-        lambda m: modeling_qwen3_8_flash_next.compute_total_loss(
-            m, inp, tgt, router_aux_coeff=0.001, mtp_loss_coeff=0.1, use_mtp=True
-        ),
-        has_aux=True,
+    # The backward pass compiles as one program; eager dispatch would compile each of its primitives separately.
+    (total_l, metrics), grads = nnx.jit(
+        nnx.value_and_grad(
+            lambda m: modeling_qwen3_8_flash_next.compute_total_loss(
+                m, inp, tgt, router_aux_coeff=0.001, mtp_loss_coeff=0.1, use_mtp=True
+            ),
+            has_aux=True,
+        )
     )(model)
     self.assertTrue(jnp.isfinite(total_l))
     self.assertTrue({"total_loss", "primary_loss", "router_loss", "mtp_loss"}.issubset(metrics))

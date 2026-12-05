@@ -155,6 +155,9 @@ def _qwen3_8_mini_config(*, scan_layers: bool = True, remat_policy: str = "none"
       "weight_dtype": "float32",
       "matmul_precision": "highest",
       "base_num_decoder_layers": 4,
+      # Small seq/batch keeps the qwix calibration forward pass and the abstract `check_model_tags` trace cheap.
+      "max_target_length": 32,
+      "per_device_batch_size": 1,
       "run_name": "qwen3_8_remat_test",
   }
   kw.update(overrides)
@@ -188,6 +191,8 @@ def _make_glm5_mini_cfg(
     cfg_dict["layer_types"] = glm5_config.default_layer_types(num_hidden_layers)
     cfg_dict["indexer_types"] = glm5_config.default_indexer_types(num_hidden_layers)
   cfg_dict["kda_implementation"] = "xla"
+  # Two Sinkhorn iterations still run the unrolled normalization loop body while keeping the CPU graph small.
+  cfg_dict["mhc_sinkhorn_iters"] = 2
   cfg_dict["remat_policy"] = remat_policy
   if importlib.util.find_spec("tokamax._src.ops.kda") is None:
     cfg_dict["num_hidden_layers"] = 2
@@ -201,6 +206,30 @@ def _make_glm5_mini_cfg(
   object.__setattr__(cfg, "tensors_to_offload", [])
   object.__setattr__(cfg, "quantization", "")
   return cfg
+
+
+# Qwen3.8 mini settings for virtual `tpu7x-8` AOT host-offload tests (`fsdp=2 x expert=4`). 512 tokens per device keep
+# activations well above the sharded weights and optimizer state.
+_Q38_TPU7X_COMMON = (
+    "model_name=qwen3.8-flash-next-mini",
+    "override_model_config=true",
+    "max_target_length=512",
+    "per_device_batch_size=1",
+    "ici_fsdp_parallelism=2",
+    "ici_expert_parallelism=4",
+)
+
+# The same Qwen3.8 settings compiled for the local CPU devices. Remat and CSE decisions are made before backend code
+# generation, so the compiled train step's temp memory shows the remat savings without a virtual TPU compile.
+_Q38_CPU_MEMORY_COMMON = (
+    "model_name=qwen3.8-flash-next-mini",
+    "max_target_length=512",
+    "per_device_batch_size=1",
+    "ici_fsdp_parallelism=-1",
+    "ici_expert_parallelism=1",
+    "mtp_num_layers=0",
+    "num_experts=4",
+)
 
 
 class _ToyLayerA(nnx.Module):
@@ -931,6 +960,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       ref_state = nnx.state(m_none)
       ref_loss, ref_grads = loss_and_grad(m_none, toks, targets, pos)
 
+      models_by_policy = {}
       for pol in ("full", "minimal_with_context", "save_qkv_proj"):
         cfg_p = _qwen3_mini_config(self.output_dir, scan_layers=str(scan_layers).lower(), remat_policy=pol)
         m_p = model_creation_utils.create_model(cfg_p, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(1))
@@ -938,22 +968,33 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
         got_loss, got_grads = loss_and_grad(m_p, toks, targets, pos)
         np.testing.assert_allclose(got_loss, ref_loss, atol=1e-5, rtol=1e-5)
         _assert_grad_trees_close(got_grads, ref_grads, atol=1e-5, rtol=1e-5)
+        models_by_policy[pol] = m_p
 
-      # Weight perturbation negative control: perturbing a parameter must break gradient parity.
-      m_pert = model_creation_utils.create_model(
-          _qwen3_mini_config(self.output_dir, scan_layers=str(scan_layers).lower(), remat_policy="full"),
-          mesh,
-          model_mode=MODEL_MODE_TRAIN,
-          rngs=nnx.Rngs(0),
-      )
+      # Weight perturbation negative control: perturbing a parameter must break gradient parity. Reuses the
+      # `remat_policy=full` model (already holding `ref_state`) so the compiled step is reused.
+      m_pert = models_by_policy["full"]
       nnx.update(m_pert, ref_state)
       m_pert.token_embedder.embedding[...] = m_pert.token_embedder.embedding[...] + 0.05
       _, pert_grads = loss_and_grad(m_pert, toks, targets, pos)
       with self.assertRaises(AssertionError):
         _assert_grad_trees_close(pert_grads, ref_grads, atol=1e-5, rtol=1e-5)
 
-  @parameterized.parameters(False, True)
-  def test_qwen3_8_numerical_grad_parity_with_mtp_and_negative_control(self, scan_layers: bool):
+  @parameterized.named_parameters(
+      (f"_{'scanned' if scan else 'unscanned'}_{pol}", scan, pol, moe_loc)
+      for scan in (False, True)
+      for pol, moe_loc in (("full", "remat"), ("minimal_with_context", "remat"), ("custom", "device"))
+  )
+  def test_qwen3_8_numerical_grad_parity_with_mtp_and_negative_control(self, scan_layers: bool, pol: str, moe_loc: str):
+    """Checks Qwen3.8 loss/grad parity (with MTP) vs `remat_policy=none` for one policy.
+
+    Each policy is its own case so the per-policy compiles run in parallel; the `custom` case also runs the
+    `lm_head` perturbation negative control.
+
+    Args:
+      scan_layers: Whether decoder cycles are scanned.
+      pol: Remat policy under test.
+      moe_loc: Placement of the `moe_routed_output` savepoint.
+    """
     mesh = create_mesh(devices=jax.devices()[:1])
     rep = NamedSharding(mesh, P())
     toks = jax.device_put(jnp.array([[3, 17, 42, 88, 3, 50, 61, 99]], dtype=jnp.int32), rep)
@@ -976,21 +1017,19 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       ref_state = nnx.state(m_none)
       ref_loss, ref_grads = loss_and_grad(m_none, toks, targets, seg)
 
-      for pol, moe_loc in (("full", "remat"), ("minimal_with_context", "remat"), ("custom", "device")):
-        cfg_p = _qwen3_8_mini_config(scan_layers=scan_layers, remat_policy=pol, moe_routed_output=moe_loc)
-        m_p = model_creation_utils.create_model(cfg_p, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(1))
-        nnx.update(m_p, ref_state)
-        got_loss, got_grads = loss_and_grad(m_p, toks, targets, seg)
-        np.testing.assert_allclose(got_loss, ref_loss, atol=1e-5, rtol=1e-5)
-        _assert_grad_trees_close(got_grads, ref_grads, atol=1e-5, rtol=1e-5)
+      cfg_p = _qwen3_8_mini_config(scan_layers=scan_layers, remat_policy=pol, moe_routed_output=moe_loc)
+      m_p = model_creation_utils.create_model(cfg_p, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(1))
+      nnx.update(m_p, ref_state)
+      got_loss, got_grads = loss_and_grad(m_p, toks, targets, seg)
+      np.testing.assert_allclose(got_loss, ref_loss, atol=1e-5, rtol=1e-5)
+      _assert_grad_trees_close(got_grads, ref_grads, atol=1e-5, rtol=1e-5)
 
-      # Negative control: scaling `lm_head` weights breaks softmax shift-invariance and must fail parity.
-      m_pert = model_creation_utils.create_model(
-          _qwen3_8_mini_config(scan_layers=scan_layers, remat_policy="custom", moe_routed_output="device"),
-          mesh,
-          model_mode=MODEL_MODE_TRAIN,
-          rngs=nnx.Rngs(0),
-      )
+      if pol != "custom":
+        return
+
+      # Negative control: scaling `lm_head` weights breaks softmax shift-invariance and must fail parity. Reuses the
+      # `custom` model (`moe_routed_output=device`) so the compiled step is reused.
+      m_pert = m_p
       nnx.update(m_pert, ref_state)
       m_pert.lm_head.kernel[...] = m_pert.lm_head.kernel[...] * 2.0
       _, pert_grads = loss_and_grad(m_pert, toks, targets, seg)
@@ -1008,7 +1047,10 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
           dtype="bfloat16",
           weight_dtype="bfloat16",
       )
-      model = model_creation_utils.create_model(cfg, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+      # Only shapes are needed (the backward is lowered, not run), so build the 12-layer model abstractly.
+      model = nnx.eval_shape(
+          lambda: model_creation_utils.create_model(cfg, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+      )
       ple_shape = model.decoder.ple.ple_embedding.ngram_embedding.embedding.shape
       num_cycles = model.decoder.num_cycles
       stacked_sig = f"{num_cycles}x{ple_shape[0]}x{ple_shape[1]}"
@@ -1017,18 +1059,37 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       for pol_name in ("full", "minimal_with_context", "custom"):
         pol = m3_remat.remat_policy(pol_name, names_which_can_be_saved=["moe_routed_output"])
 
-        def loss_fn(p, r_pol=pol):
-          m = nnx.merge(gdef, p, rest)
+        def loss_fn(p, r, r_pol=pol):
+          m = nnx.merge(gdef, p, r)
           m.decoder.set_remat(m3_remat.Remat(policy=r_pol))
           out = m(toks)
           logits = out[0] if isinstance(out, tuple) else out
           return jnp.sum(logits.astype(jnp.float32) ** 2)
 
-        mlir = jax.jit(jax.grad(loss_fn)).lower(params).as_text()
+        mlir = jax.jit(jax.grad(loss_fn)).lower(params, rest).as_text()
         self.assertNotIn(stacked_sig, mlir, f"PLE weights stacked across cycles under {pol_name}: {stacked_sig}")
 
-  @parameterized.parameters(False, True)
-  def test_glm5_3_set_remat_tags_eval_gate_and_grad_parity(self, scan_layers: bool):
+  @parameterized.named_parameters(
+      (f"_{'scanned' if scan else 'unscanned'}_{pol}", scan, pol, saved)
+      for scan in (False, True)
+      for pol, saved in (
+          ("full", ()),
+          ("minimal", ()),
+          ("save_dot_except_mlp", ()),
+          ("custom", ("moe_routed_output",)),
+      )
+  )
+  def test_glm5_3_set_remat_tags_eval_gate_and_grad_parity(self, scan_layers: bool, pol: str, saved: tuple[str, ...]):
+    """Checks GLM-5.3 remat tags and gradient parity vs `remat_policy=none` for one policy.
+
+    Each policy is its own case so the per-policy compiles run in parallel. The `custom` case also checks the
+    non-train eval gate and the weight-perturbation negative control.
+
+    Args:
+      scan_layers: Whether decoder layers are scanned.
+      pol: Remat policy under test.
+      saved: Tensors kept on device for the `custom` policy.
+    """
     mesh = create_mesh(devices=jax.devices()[:1])
     rep = NamedSharding(mesh, P())
     toks = jax.device_put(jnp.array([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=jnp.int32), rep)
@@ -1054,52 +1115,45 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       ref_state = nnx.state(m_none)
       ref_loss, ref_grads = loss_and_grad(m_none, toks, targets, mask)
 
-      for pol, saved in (
-          ("full", ()),
-          ("minimal", ()),
-          ("save_dot_except_mlp", ()),
-          ("custom", ("moe_routed_output",)),
-      ):
-        cfg_p = _make_glm5_mini_cfg(
-            scan_layers=scan_layers,
-            remat_policy=pol,
-            tensors_on_device=saved,
+      cfg_p = _make_glm5_mini_cfg(
+          scan_layers=scan_layers,
+          remat_policy=pol,
+          tensors_on_device=saved,
+      )
+      m_p = model_creation_utils.create_model(cfg_p, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(1))
+      nnx.update(m_p, ref_state)
+      self.assertIsNotNone(m_p.remat_policy)
+      tags = m3_remat.check_tags(m_p, cfg_p, toks)
+      if pol == "full":
+        self.assertEqual(tags, frozenset())
+      else:
+        self.assertTrue(
+            {
+                "moe_routed_output",
+                "query_proj",
+                "kv_proj",
+                "context",
+                "out_proj",
+                "mlpwi_0",
+                "mlpwi_1",
+                "mlpwo",
+            }.issubset(tags),
+            f"Missing GLM-5.3 savepoint tags: {tags}",
         )
-        m_p = model_creation_utils.create_model(cfg_p, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(1))
-        nnx.update(m_p, ref_state)
-        self.assertIsNotNone(m_p.remat_policy)
-        tags = m3_remat.check_tags(m_p, cfg_p, toks)
-        if pol == "full":
-          self.assertEqual(tags, frozenset())
-        else:
-          self.assertTrue(
-              {
-                  "moe_routed_output",
-                  "query_proj",
-                  "kv_proj",
-                  "context",
-                  "out_proj",
-                  "mlpwi_0",
-                  "mlpwi_1",
-                  "mlpwo",
-              }.issubset(tags),
-              f"Missing GLM-5.3 savepoint tags: {tags}",
-          )
-        got_loss, got_grads = loss_and_grad(m_p, toks, targets, mask)
-        np.testing.assert_allclose(got_loss, ref_loss, atol=1e-5, rtol=1e-5)
-        _assert_grad_trees_close(got_grads, ref_grads, atol=1e-5, rtol=1e-5)
+      got_loss, got_grads = loss_and_grad(m_p, toks, targets, mask)
+      np.testing.assert_allclose(got_loss, ref_loss, atol=1e-5, rtol=1e-5)
+      _assert_grad_trees_close(got_grads, ref_grads, atol=1e-5, rtol=1e-5)
+
+      if pol != "custom":
+        return
 
       # Non-train mode clears `Glm5Model.remat_policy`.
-      cfg_custom = _make_glm5_mini_cfg(
-          scan_layers=scan_layers,
-          remat_policy="custom",
-          tensors_on_device=("moe_routed_output",),
-      )
-      m_eval = model_creation_utils.create_model(cfg_custom, mesh, model_mode=MODEL_MODE_PREFILL, rngs=nnx.Rngs(0))
+      m_eval = model_creation_utils.create_model(cfg_p, mesh, model_mode=MODEL_MODE_PREFILL, rngs=nnx.Rngs(0))
       self.assertIsNone(m_eval.remat_policy)
 
-      # Negative control: scaling `lm_head` weights breaks softmax shift-invariance and must fail parity.
-      m_pert = model_creation_utils.create_model(cfg_custom, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+      # Negative control: scaling `lm_head` weights breaks softmax shift-invariance and must fail parity. Reuses the
+      # `custom` model so the compiled step is reused.
+      m_pert = m_p
       nnx.update(m_pert, ref_state)
       m_pert.lm_head.kernel[...] = m_pert.lm_head.kernel[...] * 2.0
       _, pert_grads = loss_and_grad(m_pert, toks, targets, mask)
@@ -1150,11 +1204,15 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
     with jax.set_mesh(mesh):
       m_none = model_creation_utils.create_model(cfg_none, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
       m_full = model_creation_utils.create_model(cfg_full, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
-      m_scan = model_creation_utils.create_model(cfg_scan, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+      # The scanned model is only traced to a jaxpr, so it is built abstractly.
+      m_scan = nnx.eval_shape(
+          lambda: model_creation_utils.create_model(cfg_scan, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+      )
       nnx.update(m_full, nnx.state(m_none, nnx.Param))
       toks = jax.random.randint(jax.random.PRNGKey(3), (1, 16), 0, cfg_none.vocab_size)
       jaxpr_unscanned = str(jax.make_jaxpr(m_full)(toks))
-      jaxpr_scanned = str(jax.make_jaxpr(m_scan)(toks))
+      gd_scan, st_scan = nnx.split(m_scan)
+      jaxpr_scanned = str(jax.make_jaxpr(lambda s, t: nnx.merge(gd_scan, s)(t))(st_scan, toks))
       self.assertIn("prevent_cse=True", jaxpr_unscanned)
       self.assertNotIn("prevent_cse=False", jaxpr_unscanned)
       self.assertIn("prevent_cse=True", jaxpr_scanned)
@@ -1183,7 +1241,27 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
         *extra_argv,
     ]
     cfg = pyconfig.initialize(argv)
-    topo_mesh = train_compile.get_topology_mesh(cfg)
+    return self._compile_train_step_memory(cfg, train_compile.get_topology_mesh(cfg))
+
+  def _compile_cpu_memory(self, extra_argv: Sequence[str]):
+    """Compiles one `train_step` for the local CPU devices and returns `memory_analysis()`."""
+    argv = [
+        "train_compile.py",
+        get_test_config_path(),
+        f"base_output_directory={self.output_dir}",
+        "use_m3_model=true",
+        "override_model_config=true",
+        "hardware=cpu",
+        "skip_jax_distributed_system=true",
+        "enable_checkpointing=false",
+        *extra_argv,
+    ]
+    cfg = pyconfig.initialize(argv)
+    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg, jax.devices()), cfg.mesh_axes)
+    return self._compile_train_step_memory(cfg, mesh)
+
+  def _compile_train_step_memory(self, cfg, topo_mesh):
+    """Compiles `train.train_step` for `cfg` on `topo_mesh` and returns `memory_analysis()`."""
     shaped_args, shaped_kw, state_sh, _, model = train_compile.get_shaped_inputs(topo_mesh, cfg)
     p_sh, state_sh = maxtext_sharding.maybe_update_params_sharding_with_opt(cfg, state_sh)
     in_state_sh = maxtext_sharding.build_zero1_input_state_mesh_shardings(cfg, state_sh, p_sh)
@@ -1205,9 +1283,10 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
     )
     return compiled.memory_analysis()
 
+  @parameterized.product(num_layers=(1, 2), pol=("qkv_proj_offloaded", "minimal_offloaded"))
   @pytest.mark.tpu_backend
-  def test_tpu7x_aot_qwen3_offload_policies_memory(self):
-    """Compiles 1L and 2L Qwen3 offload policies on virtual `tpu7x-8` and checks host residual placement."""
+  def test_tpu7x_aot_qwen3_offload_policies_memory(self, num_layers: int, pol: str):
+    """Compiles a 1L or 2L Qwen3 offload policy on virtual `tpu7x-8` and checks host residual placement."""
     q3_common = (
         "model_name=qwen3-0.6b",
         "base_emb_dim=128",
@@ -1221,83 +1300,72 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
         "ici_fsdp_parallelism=8",
         "scan_layers=true",
     )
-    # 1-layer scanned offload policies keep residuals on device across the trip-count-one barrier.
-    for pol in ("qkv_proj_offloaded", "minimal_offloaded"):
-      ma_1l = self._compile_tpu7x8_memory((*q3_common, "base_num_decoder_layers=1", f"remat_policy={pol}"))
-      self.assertGreater(ma_1l.peak_memory_in_bytes, 0)
-      self.assertEqual(ma_1l.host_temp_size_in_bytes, 0)
+    ma = self._compile_tpu7x8_memory((*q3_common, f"base_num_decoder_layers={num_layers}", f"remat_policy={pol}"))
+    self.assertGreater(ma.peak_memory_in_bytes, 0)
+    if num_layers == 1:
+      # 1-layer scanned offload policies keep residuals on device across the trip-count-one barrier.
+      self.assertEqual(ma.host_temp_size_in_bytes, 0)
+    else:
+      # 2-layer scanned offload policies compile cleanly and place offloaded residuals in pinned host memory.
+      self.assertGreater(ma.host_temp_size_in_bytes, 0)
 
-    # 2-layer scanned offload policies compile cleanly and place offloaded residuals in pinned host memory.
-    for pol in ("qkv_proj_offloaded", "minimal_offloaded"):
-      ma_2l = self._compile_tpu7x8_memory((*q3_common, "base_num_decoder_layers=2", f"remat_policy={pol}"))
-      self.assertGreater(ma_2l.peak_memory_in_bytes, 0)
-      self.assertGreater(ma_2l.host_temp_size_in_bytes, 0)
+  @pytest.mark.cpu_only
+  def test_qwen3_8_unscanned_remat_cuts_memory(self):
+    """Verifies unscanned Qwen3.8 `remat_policy=full` (`prevent_cse=True`) cuts compiled train-step temp memory."""
+    q38_common = (*_Q38_CPU_MEMORY_COMMON, "scan_layers=false")
+    ma_none = self._compile_cpu_memory((*q38_common, "remat_policy=none"))
+    ma_full = self._compile_cpu_memory((*q38_common, "remat_policy=full"))
+    self.assertLess(ma_full.temp_size_in_bytes, int(0.75 * ma_none.temp_size_in_bytes))
 
+  @parameterized.named_parameters(("vs_none", "none"), ("vs_no_cse", "no_cse"))
+  @pytest.mark.cpu_only
+  def test_scanned_qwen3_8_remat_cuts_memory(self, baseline: str):
+    """Verifies 2-cycle scanned Qwen3.8 `remat_policy=full` (`prevent_cse=True`) cuts compiled train-step temp memory.
+
+    The `none` and `prevent_cse=False` baselines are separate cases so their compiles can run in parallel.
+
+    Args:
+      baseline: `none` compares against `remat_policy=none`; `no_cse` compares against `remat_policy=full` with
+        `jax.checkpoint(prevent_cse=False)`.
+    """
+    q38_2cyc = (*_Q38_CPU_MEMORY_COMMON, "base_num_decoder_layers=8", "scan_layers=true")
+    ma_full = self._compile_cpu_memory((*q38_2cyc, "remat_policy=full"))
+    if baseline == "none":
+      ma_none = self._compile_cpu_memory((*q38_2cyc, "remat_policy=none"))
+      self.assertLess(ma_full.temp_size_in_bytes, int(0.5 * ma_none.temp_size_in_bytes))
+    else:
+      orig_checkpoint = jax.checkpoint
+      with mock.patch.object(
+          jax,
+          "checkpoint",
+          side_effect=lambda fn, *a, **kw: orig_checkpoint(fn, *a, **{**kw, "prevent_cse": False}),
+      ):
+        ma_no_cse = self._compile_cpu_memory((*q38_2cyc, "remat_policy=full"))
+      self.assertLess(ma_full.temp_size_in_bytes, int(0.8 * ma_no_cse.temp_size_in_bytes))
+
+  # Qwen3.8 cycle-scan offload compiles take minutes each on a CPU host, so they run on scheduled runs. PR runs cover
+  # the same 1-layer (device) vs 2-layer (host) scanned offload placement with Qwen3 in
+  # `test_tpu7x_aot_qwen3_offload_policies_memory`.
+  @pytest.mark.scheduled_only
   @pytest.mark.tpu_backend
-  def test_tpu7x_aot_unscanned_qwen3_8_remat_cuts_memory(self):
-    """Verifies unscanned Qwen3.8 `remat_policy=full` (`prevent_cse=True`) cuts virtual `tpu7x-8` peak HBM vs `none`."""
-    q38_common = (
-        "model_name=qwen3.8-flash-next-mini",
-        "max_target_length=1024",
-        "per_device_batch_size=2",
-        "ici_fsdp_parallelism=2",
-        "ici_expert_parallelism=4",
+  def test_tpu7x_aot_scanned_qwen3_8_one_cycle_offload_keeps_residuals_on_device(self):
+    """Verifies 1-cycle scanned Qwen3.8 `minimal_offloaded` keeps residuals on device on `tpu7x-8`."""
+    ma = self._compile_tpu7x8_memory(
+        (*_Q38_TPU7X_COMMON, "base_num_decoder_layers=4", "scan_layers=true", "remat_policy=minimal_offloaded")
     )
-    ma_none = self._compile_tpu7x8_memory((*q38_common, "scan_layers=false", "remat_policy=none"))
-    ma_full = self._compile_tpu7x8_memory((*q38_common, "scan_layers=false", "remat_policy=full"))
-    self.assertLess(ma_full.peak_memory_in_bytes, int(0.75 * ma_none.peak_memory_in_bytes))
+    self.assertGreater(ma.peak_memory_in_bytes, 0)
+    # The trip-count-one cycle scan keeps its while-loop barrier, so nothing is offloaded.
+    self.assertEqual(ma.host_temp_size_in_bytes, 0)
 
+  @pytest.mark.scheduled_only
   @pytest.mark.tpu_backend
-  def test_tpu7x_aot_scanned_qwen3_8_remat_cuts_memory(self):
-    """Verifies 2-cycle scanned Qwen3.8 `remat_policy=full` (`prevent_cse=True`) cuts `tpu7x-8` peak HBM vs `none`."""
-    q38_2cyc = (
-        "model_name=qwen3.8-flash-next-mini",
-        "override_model_config=true",
-        "base_num_decoder_layers=8",
-        "scan_layers=true",
-        "max_target_length=1024",
-        "per_device_batch_size=2",
-        "ici_fsdp_parallelism=2",
-        "ici_expert_parallelism=4",
+  def test_tpu7x_aot_scanned_qwen3_8_two_cycle_offload_places_residuals_on_host(self):
+    """Verifies 2-cycle scanned Qwen3.8 `minimal_offloaded` places offloaded residuals in host memory on `tpu7x-8`."""
+    ma = self._compile_tpu7x8_memory(
+        (*_Q38_TPU7X_COMMON, "base_num_decoder_layers=8", "scan_layers=true", "remat_policy=minimal_offloaded")
     )
-    ma_none = self._compile_tpu7x8_memory((*q38_2cyc, "remat_policy=none"))
-    ma_full = self._compile_tpu7x8_memory((*q38_2cyc, "remat_policy=full"))
-    self.assertLess(ma_full.peak_memory_in_bytes, int(0.5 * ma_none.peak_memory_in_bytes))
-
-    orig_checkpoint = jax.checkpoint
-    with mock.patch.object(
-        jax,
-        "checkpoint",
-        side_effect=lambda fn, *a, **kw: orig_checkpoint(fn, *a, **{**kw, "prevent_cse": False}),
-    ):
-      ma_no_cse = self._compile_tpu7x8_memory((*q38_2cyc, "remat_policy=full"))
-    self.assertLess(ma_full.peak_memory_in_bytes, int(0.8 * ma_no_cse.peak_memory_in_bytes))
-
-  @pytest.mark.tpu_backend
-  def test_tpu7x_aot_scanned_qwen3_8_offload_cycles_memory(self):
-    """Verifies 1-cycle and 2-cycle scanned Qwen3.8 `minimal_offloaded` host residual placement on `tpu7x-8`."""
-    q38_common = (
-        "model_name=qwen3.8-flash-next-mini",
-        "max_target_length=1024",
-        "per_device_batch_size=2",
-        "ici_fsdp_parallelism=2",
-        "ici_expert_parallelism=4",
-    )
-    ma_1cyc_off = self._compile_tpu7x8_memory((*q38_common, "scan_layers=true", "remat_policy=minimal_offloaded"))
-    self.assertGreater(ma_1cyc_off.peak_memory_in_bytes, 0)
-    self.assertEqual(ma_1cyc_off.host_temp_size_in_bytes, 0)
-
-    ma_2cyc_off = self._compile_tpu7x8_memory(
-        (
-            *q38_common,
-            "override_model_config=true",
-            "base_num_decoder_layers=8",
-            "scan_layers=true",
-            "remat_policy=minimal_offloaded",
-        )
-    )
-    self.assertGreater(ma_2cyc_off.peak_memory_in_bytes, 0)
-    self.assertGreater(ma_2cyc_off.host_temp_size_in_bytes, 0)
+    self.assertGreater(ma.peak_memory_in_bytes, 0)
+    self.assertGreater(ma.host_temp_size_in_bytes, 0)
 
   def test_create_model_scan_remat_quantize_with_qwix(self):
     """Verifies model_creation_utils.create_model applies scan -> remat -> quantize cleanly with Qwix quantization."""
@@ -1310,7 +1378,10 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
           use_qwix_quantization="true",
       )
       with jax.set_mesh(mesh):
-        model = model_creation_utils.create_model(cfg, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+        # Abstract construction runs the same scan -> remat -> quantize pipeline without eager per-op execution.
+        model = nnx.eval_shape(
+            lambda c=cfg: model_creation_utils.create_model(c, mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+        )
         self.assertTrue(hasattr(type(model), "_unquantized_type"))
         self.assertTrue(model.decoder.remat)
         self.assertIsNotNone(model.decoder.remat_policy)

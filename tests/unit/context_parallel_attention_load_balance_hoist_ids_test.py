@@ -31,7 +31,7 @@ remat_policy=custom and scan_layers:
     the same in every region. With the key the remat save list gains the name, and only then does the program name
     it.
   - Positive controls, each of which must fail one of those checks: a hoist that saves the natural-order positions
-    (values), and a remat policy that never saves the name (program).
+    (values, on the dense model), and a remat policy that never saves the name (program, on the hybrid model).
 In this process: the save lists of maxtext_utils.get_save_and_offload_names, and the config validator, which rejects
 the key where it would do nothing.
 """
@@ -60,7 +60,7 @@ from tests.utils import cpu_mesh_child
 _KEY = "context_parallel_attention_load_balance_hoist_ids"
 _NUM_DEVICES = 8
 _BASE_CONFIG_PATH = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "base.yml")
-_SEQ = 256
+_SEQ = 128
 
 
 def _hybrid_argv(hoist: bool, **overrides):
@@ -88,14 +88,16 @@ def _hybrid_argv(hoist: bool, **overrides):
       "enable_checkpointing": "false",
       "enable_dropout": "false",
       "dataset_type": "synthetic",
-      # One block of [3 GatedDeltaNet + 1 full attention]: the program checks count jaxpr equations, which do not
-      # depend on the scan length, and the dense case below keeps a layer scan of length 2.
-      "base_num_decoder_layers": "4",
-      "base_emb_dim": "64",
+      # One block of [1 GatedDeltaNet + 1 full attention]: the program checks count jaxpr equations, which do not
+      # depend on the scan length or on how many GatedDeltaNet layers precede the attention, and the dense case below
+      # keeps a layer scan of length 2.
+      "inhomogeneous_layer_cycle_interval": "2",
+      "base_num_decoder_layers": "2",
+      "base_emb_dim": "32",
       "base_num_query_heads": "4",
       "base_num_kv_heads": "2",
-      "head_dim": "64",
-      "mrope_section": "[3,3,2]",
+      "head_dim": "32",
+      "mrope_section": "[2,1,1]",  # rotary_dim / 2 = 32 * 0.25 / 2
       "base_mlp_dim": "32",
       "base_moe_mlp_dim": "32",
       "num_experts": "8",
@@ -106,7 +108,7 @@ def _hybrid_argv(hoist: bool, **overrides):
       "gdn_num_key_heads": "2",
       "gdn_num_value_heads": "4",
       "gdn_chunk_size": "16",
-      "vocab_size": "384",
+      "vocab_size": "64",
       "max_target_length": str(_SEQ),
       "per_device_batch_size": "0.5",
       "use_multimodal": "false",
@@ -139,12 +141,12 @@ def _dense_argv(hoist: bool, **overrides):
       "enable_dropout": "false",
       "dataset_type": "synthetic",
       "base_num_decoder_layers": "2",
-      "base_emb_dim": "64",
+      "base_emb_dim": "32",
       "base_num_query_heads": "4",
       "base_num_kv_heads": "2",
       "head_dim": "16",
-      "base_mlp_dim": "64",
-      "vocab_size": "384",
+      "base_mlp_dim": "32",
+      "vocab_size": "64",
       "max_target_length": str(_SEQ),
       "per_device_batch_size": "0.25",
       "skip_jax_distributed_system": "True",
@@ -425,6 +427,34 @@ def _batch(cfg, segments: bool):
   return data, cotangent
 
 
+def _initial_model(cfg):
+  """The mesh and the split (graphdef, params, rest) of the model `cfg` builds, built once per config object.
+
+  The positive controls patch only what runs at trace time, never construction, so they reuse the model of the
+  config they perturb instead of initializing it again.
+  """
+  # pylint: disable=import-outside-toplevel
+  from flax import nnx
+  from flax.linen import partitioning as nn_partitioning
+  from maxtext.common.common_types import MODEL_MODE_TRAIN
+  from maxtext.utils import maxtext_utils_nnx, model_creation_utils
+
+  cached = _MODEL_CACHE.get(id(cfg))
+  if cached is not None and cached[0] is cfg:
+    return cached[1:]
+  mesh = maxtext_utils.get_mesh_from_config(cfg)
+  with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg, rng_key=jax.random.PRNGKey(0))
+    model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+  graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+  _MODEL_CACHE[id(cfg)] = (cfg, mesh, graphdef, params, rest)
+  return mesh, graphdef, params, rest
+
+
+# id(cfg) -> (cfg, mesh, graphdef, params, rest); the cfg is kept so that a reused id cannot alias another config.
+_MODEL_CACHE = {}
+
+
 def _vjp(cfg, data, cotangent, patch=None, run=True):
   """Logits, parameter gradients of <logits, cotangent>, and the jaxpr of one tiny model's jitted VJP.
 
@@ -433,14 +463,8 @@ def _vjp(cfg, data, cotangent, patch=None, run=True):
   # pylint: disable=import-outside-toplevel
   from flax import nnx
   from flax.linen import partitioning as nn_partitioning
-  from maxtext.common.common_types import MODEL_MODE_TRAIN
-  from maxtext.utils import maxtext_utils_nnx, model_creation_utils
 
-  mesh = maxtext_utils.get_mesh_from_config(cfg)
-  with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg, rng_key=jax.random.PRNGKey(0))
-    model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
-  graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+  mesh, graphdef, params, rest = _initial_model(cfg)
 
   def logits_of(params):
     merged = nnx.merge(graphdef, params, rest, copy=True)
@@ -505,12 +529,11 @@ def _check(label, ok, detail=""):
   return ok
 
 
-def _run_case(name, argv_fn, segments, permuted_int_arrays, controls=False):
-  """Key off vs on for one model: values bit for bit, the program by its ppermute census, the save list."""
-  # pylint: disable=import-outside-toplevel
-  from jax.ad_checkpoint import checkpoint_name
-  from maxtext.layers import attentions
+def _run_case(name, argv_fn, segments, permuted_int_arrays, values_control=False, program_control=False):
+  """Key off vs on for one model: values bit for bit, the program by its ppermute census, the save list.
 
+  `values_control` / `program_control` also run the positive control of the values / program check on this model.
+  """
   off_cfg, on_cfg = pyconfig.initialize(argv_fn(False)), pyconfig.initialize(argv_fn(True))
   data, cotangent = _batch(off_cfg, segments)
   off_logits, off_grads, off_jaxpr = _vjp(off_cfg, data, cotangent)
@@ -541,10 +564,19 @@ def _run_case(name, argv_fn, segments, permuted_int_arrays, controls=False):
       named[0] == 0 and named[1] > 0,
       f"name equations off/on {named}",
   )
-  if not controls:
-    return ok
+  if values_control:
+    ok &= _natural_positions_control(name, on_cfg, data, cotangent, (off_logits, off_grads))
+  if program_control:
+    ok &= _dropped_name_control(name, on_cfg, data, cotangent, off_census, permuted_int_arrays)
+  return ok
 
-  # Positive control 1: a hoist that saves the natural-order positions must fail the values check.
+
+def _natural_positions_control(name, on_cfg, data, cotangent, off_values):
+  """Positive control 1: a hoist that saves the natural-order positions must fail the values check."""
+  # pylint: disable=import-outside-toplevel
+  from jax.ad_checkpoint import checkpoint_name
+  from maxtext.layers import attentions
+
   real_order = attentions.Attention._to_load_balanced_order  # pylint: disable=protected-access
 
   def natural_positions(
@@ -573,14 +605,16 @@ def _run_case(name, argv_fn, segments, permuted_int_arrays, controls=False):
 
   patch = unittest.mock.patch.object(attentions.Attention, "_to_load_balanced_order", natural_positions)
   bad_logits, bad_grads, _ = _vjp(on_cfg, data, cotangent, patch=patch)
-  bad = _bitwise_mismatches((off_logits, off_grads), (bad_logits, bad_grads))
-  ok &= _check(
+  bad = _bitwise_mismatches(off_values, (bad_logits, bad_grads))
+  return _check(
       f"{name} control natural-order positions",
-      len(bad) == 1 + len(off_grads),
+      len(bad) == 1 + len(off_values[1]),
       f"{len(bad)} arrays differ",
   )
 
-  # Positive control 2: a policy that never saves the name must fail the program check, which reads only the jaxpr.
+
+def _dropped_name_control(name, on_cfg, data, cotangent, off_census, permuted_int_arrays):
+  """Positive control 2: a policy that never saves the name must fail the program check, which reads only the jaxpr."""
   real_names = maxtext_utils.get_save_and_offload_names
 
   def drop_name(config):
@@ -590,25 +624,27 @@ def _run_case(name, argv_fn, segments, permuted_int_arrays, controls=False):
   patch = unittest.mock.patch.object(maxtext_utils, "get_save_and_offload_names", drop_name)
   _, _, dropped_jaxpr = _vjp(on_cfg, data, cotangent, patch=patch, run=False)
   dropped = _program_failures(off_census, _ppermute_census(dropped_jaxpr), permuted_int_arrays)
-  ok &= _check(f"{name} control policy without the name", bool(dropped), f"{dropped}")
-  return ok
+  return _check(f"{name} control policy without the name", bool(dropped), f"{dropped}")
 
 
-def _phase(name, argv_fn, segments, permuted_int_arrays, controls=False):
+def _phase(name, argv_fn, segments, permuted_int_arrays, **controls):
   """One `_run_case` as a test phase on 8 CPU devices: it fails if any of its checks fails."""
 
   def run():
     assert len(jax.devices()) >= _NUM_DEVICES and jax.devices()[0].platform == "cpu", jax.devices()
-    assert _run_case(name, argv_fn, segments, permuted_int_arrays, controls), f"{name}: a check failed (see FAIL above)"
+    ok = _run_case(name, argv_fn, segments, permuted_int_arrays, **controls)
+    assert ok, f"{name}: a check failed (see FAIL above)"
 
   return run
 
 
-# Packed: positions and segment ids are permuted (2 int32 arrays); unpacked: positions only.
+# Packed: positions and segment ids are permuted (2 int32 arrays); unpacked: positions only. The values control
+# compiles and runs one more VJP, so it runs on the dense model, whose compile is a fraction of the hybrid's; the
+# program control only traces, so it stays on the hybrid model.
 _PHASES = {
-    "hybrid_packed": _phase("hybrid packed", _hybrid_argv, segments=True, permuted_int_arrays=2, controls=True),
+    "hybrid_packed": _phase("hybrid packed", _hybrid_argv, segments=True, permuted_int_arrays=2, program_control=True),
     "hybrid_unpacked": _phase("hybrid unpacked", _hybrid_argv, segments=False, permuted_int_arrays=1),
-    "dense_packed": _phase("dense packed", _dense_argv, segments=True, permuted_int_arrays=2),
+    "dense_packed": _phase("dense packed", _dense_argv, segments=True, permuted_int_arrays=2, values_control=True),
 }
 _SCHEDULED_PHASES = ("hybrid_unpacked",)
 _PR_PHASES = tuple(phase for phase in _PHASES if phase not in _SCHEDULED_PHASES)
@@ -623,8 +659,8 @@ class ValuesAndProgramCpuMeshTest(parameterized.TestCase):
     cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_NUM_DEVICES)
 
   # The hybrid model without segment ids: the same model, checks and hoist as hybrid_packed (which also runs the
-  # positive controls), with one permuted int32 array (positions) instead of two. It runs in scheduled CI and on PRs
-  # that change this file.
+  # program's positive control), with one permuted int32 array (positions) instead of two. It runs in scheduled CI
+  # and on PRs that change this file.
   @parameterized.named_parameters(*((phase, phase) for phase in _SCHEDULED_PHASES))
   @pytest.mark.scheduled_only
   def test_values_and_program_scheduled(self, phase):

@@ -662,7 +662,8 @@ def _sharded_toy_spec(
 
 
 # Checks 1-4, 9a, 9b and 10 run on a 1-device mesh; every other check runs on the multi-device driver mesh or inspects
-# parameter shardings (new checks default to the latter, so `test_all_8_checks_and_dispatcher` covers them).
+# parameter shardings (new checks default to the latter, so `test_all_8_checks_ignore_ambient_eager_sharding_false`
+# covers them).
 _SINGLE_DEVICE_CHECK_IDS = (
     spec.CheckId.SCAN_REMAT_EQUIVALENCE,
     spec.CheckId.PARAM_AND_GRAD_HEALTH,
@@ -921,21 +922,6 @@ class ConformanceTest(parameterized.TestCase):
     good_spec = _sharded_toy_spec()
     for check_id in spec.CheckId:
       self.assertTrue(checks.run_conformance_check(good_spec, check_id))
-    # Every check forces `nnx.use_eager_sharding(True)` internally; re-run the driver-mesh / sharding checks under an
-    # ambient `False` to guard that override. The single-device checks (1-4, 9a, 9b, 10) run on a 1-device mesh where
-    # eager sharding has no observable effect, so re-running them here only repeats the pass above.
-    with nnx.use_eager_sharding(False):
-      for check_id in _SHARDING_SENSITIVE_CHECK_IDS:
-        self.assertTrue(checks.run_conformance_check(good_spec, check_id))
-    rng_sharded_spec = _sharded_toy_spec("rng_and_str_state")
-    with jax.sharding.set_mesh(driver_mesh):
-      hashable_gdef = nnx.graphdef(good_spec.build_model(driver_mesh, nnx.Rngs(0), True, "none"))
-      unhashable_gdef = nnx.graphdef(rng_sharded_spec.build_model(driver_mesh, nnx.Rngs(0), True, "none"))
-    self.assertIsInstance(hash(hashable_gdef), int)
-    with self.assertRaisesRegex(TypeError, "unhashable type"):
-      hash(unhashable_gdef)
-    for check_id in spec.CheckId:
-      self.assertTrue(checks.run_conformance_check(rng_sharded_spec, check_id))
     skip_id = spec.CheckId.NO_EXPERT_WEIGHT_ALL_GATHER
     ok_skip = spec.SkipDeclaration(spec.SkipStatus.NOT_APPLICABLE, "Dense model.")
     skipped = _sharded_toy_spec("unsharded_expert", skips={skip_id: ok_skip})
@@ -945,6 +931,33 @@ class ConformanceTest(parameterized.TestCase):
       checks.run_conformance_check(_sharded_toy_spec(skips={skip_id: bad_skip}), skip_id)
     with self.assertRaisesRegex(ValueError, "unsupported check_id"):
       checks.run_conformance_check(good_spec, cast(Any, "not_a_check"))
+
+  # The two dispatcher variants below are separate tests (rather than more loops in
+  # `test_all_8_checks_and_dispatcher`) so parallel test runners can execute them concurrently.
+  def test_all_8_checks_ignore_ambient_eager_sharding_false(self):
+    """Verifies the driver-mesh / sharding checks pass under an ambient `nnx.use_eager_sharding(False)`."""
+    # Every check forces `nnx.use_eager_sharding(True)` internally; re-run the driver-mesh / sharding checks under an
+    # ambient `False` to guard that override. The single-device checks (1-4, 9a, 9b, 10) run on a 1-device mesh where
+    # eager sharding has no observable effect, so re-running them here only repeats the pass in
+    # `test_all_8_checks_and_dispatcher`.
+    good_spec = _sharded_toy_spec()
+    with nnx.use_eager_sharding(False):
+      for check_id in _SHARDING_SENSITIVE_CHECK_IDS:
+        self.assertTrue(checks.run_conformance_check(good_spec, check_id))
+
+  def test_all_8_checks_with_rngs_and_unhashable_static_state(self):
+    """Verifies all checks pass on a model holding `nnx.Rngs`, string state, and an unhashable `GraphDef`."""
+    driver_mesh = checks.create_conformance_driver_mesh()
+    good_spec = _sharded_toy_spec()
+    rng_sharded_spec = _sharded_toy_spec("rng_and_str_state")
+    with jax.sharding.set_mesh(driver_mesh):
+      hashable_gdef = nnx.graphdef(good_spec.build_model(driver_mesh, nnx.Rngs(0), True, "none"))
+      unhashable_gdef = nnx.graphdef(rng_sharded_spec.build_model(driver_mesh, nnx.Rngs(0), True, "none"))
+    self.assertIsInstance(hash(hashable_gdef), int)
+    with self.assertRaisesRegex(TypeError, "unhashable type"):
+      hash(unhashable_gdef)
+    for check_id in spec.CheckId:
+      self.assertTrue(checks.run_conformance_check(rng_sharded_spec, check_id))
 
   def test_check_5_negative_detection(self):
     """Verifies Check 5 (`m3/README.md` Invariants (5) & (6)) catches private Mesh, unsharded leaves, and bad axes."""

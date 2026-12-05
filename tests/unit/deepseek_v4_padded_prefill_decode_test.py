@@ -32,6 +32,7 @@ same token sequence.
 
 import sys
 import unittest
+import unittest.mock
 
 import jax
 import jax.numpy as jnp
@@ -41,7 +42,7 @@ from flax.linen import partitioning as nn_partitioning
 
 from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
-from maxtext.utils import maxtext_utils, model_creation_utils
+from maxtext.utils import maxtext_utils, maxtext_utils_nnx, model_creation_utils
 
 from maxtext.inference.maxengine import maxengine
 from tests.utils.test_helpers import get_test_config_path
@@ -71,9 +72,14 @@ REL_TOL = 1e-3
 _V4_SMALL = {
     "model_name": "deepseek4-tiny",
     "override_model_config": True,
-    "base_num_decoder_layers": 4,
-    "compress_ratios": [0, 0, 4, 8],
+    # A hash-routed sliding-window layer, then one CSA and one HCA layer (standard routing): each layer is compiled
+    # separately (unscanned) in the prefill, decode and forward programs, so no layer is repeated.
+    "base_num_decoder_layers": 3,
+    "compress_ratios": [0, 4, 8],
     "first_num_hash_layers": 1,
+    # mHC's Sinkhorn loop is unrolled into every layer of every program; decode and forward share it, so two
+    # iterations exercise the same code as deepseek4's 20 at a fraction of the compile time.
+    "sinkhorn_iterations": 2,
     "num_experts": 4,
     "num_experts_per_tok": 2,
     "vocab_size": 128,
@@ -118,16 +124,16 @@ class DeepseekV4PaddedPrefillDecodeTest(unittest.TestCase):
     cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], **overrides)
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), mesh:
-      # Initialize under one jit: eager init dispatches every parameter op separately on CPU.
-      model = nnx.jit(
-          lambda: model_creation_utils.create_model(
-              cfg, mesh, model_mode=MODEL_MODE_PREFILL, rngs=nnx.Rngs(params=0, dropout=0)
-          )
-      )()
+      # The PREFILL model MaxEngine builds itself. Built eagerly: under one jit, XLA compiles every parameter's
+      # initializer into one large program, which takes longer on CPU than dispatching the (cached) init ops.
+      model = model_creation_utils.get_nnx_create_model_fn(cfg, mesh=mesh, model_mode=MODEL_MODE_PREFILL)()
     _, params_state, _ = nnx.split(model, nnx.Param, ...)
 
     engine = maxengine.MaxEngine(cfg, jax.devices())
-    params = engine.load_params(params=params_state)
+    # load_params builds (and compiles the init of) the same PREFILL model again only to take its graph and
+    # non-parameter state before it reshards the given params; hand it the model built above instead.
+    with unittest.mock.patch.object(maxtext_utils_nnx, "create_nnx_sharded_model", lambda *args, **kwargs: model):
+      params = engine.load_params(params=params_state)
     padded = jnp.asarray(PROMPT + [0] * (cfg.max_prefill_predict_length - len(PROMPT)), dtype=jnp.int32)
     prefix, first_token = engine.prefill(params=params, padded_tokens=padded, true_length=len(PROMPT))
     decode_logits_dev = [jnp.reshape(prefix["logits"], (-1,))[-cfg.vocab_size :]]
