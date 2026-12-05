@@ -27,6 +27,10 @@ FULL_PRECISION_PREFIXES: tuple[str, ...] = ("MoEBiasVar-", "Tid2EidVar-")
 FULL_PRECISION_SUBSTRINGS: tuple[str, ...] = (
     "-attn_hc-",
     "-ffn_hc-",
+    "-hc_attn_",
+    "-hc_ffn_",
+    "-hc_attn-",
+    "-hc_ffn-",
     "-hc_head-",
     "-self_attention-sinks",
     "-self_attention-indexer-k_norm-",
@@ -55,22 +59,42 @@ FULL_PRECISION_SUFFIXES_BY_MODEL: dict[str, tuple[str, ...]] = {
 }
 
 
+# DeepSeek-V4.1 HF safetensors store `attn.indexer.{k_norm,weights_proj}` in bfloat16 (unlike GLM-5 / DS-V3.2).
+_DS41_STANDARD_PRECISION_SUBSTRINGS: tuple[str, ...] = (
+    "-self_attention-indexer-k_norm-",
+    "-self_attention-indexer-weights_proj-",
+)
+STANDARD_PRECISION_SUBSTRINGS_BY_MODEL: dict[str, tuple[str, ...]] = {
+    "deepseek4.1-flash": _DS41_STANDARD_PRECISION_SUBSTRINGS,
+    "deepseek4.1-flash-mini": _DS41_STANDARD_PRECISION_SUBSTRINGS,
+}
+
+
 def is_full_precision_param_key(mt_param_key: str, model_name: str | None = None) -> bool:
   """Returns True when a `-`-delimited MaxText parameter key must remain float32."""
+  excluded = STANDARD_PRECISION_SUBSTRINGS_BY_MODEL.get(model_name, ()) if model_name is not None else ()
+  if excluded and any(sub in mt_param_key for sub in excluded):
+    return False
   if mt_param_key.startswith(FULL_PRECISION_PREFIXES) or any(sub in mt_param_key for sub in FULL_PRECISION_SUBSTRINGS):
     return True
   suffixes = FULL_PRECISION_SUFFIXES_BY_MODEL.get(model_name, ()) if model_name is not None else ()
   return bool(suffixes and mt_param_key.endswith(suffixes))
 
 
+def _is_bfloat16_dtype(save_dtype: Any) -> bool:
+  """Returns True when `save_dtype` represents bfloat16 (string, DType enum, or NumPy/JAX dtype)."""
+  raw = getattr(save_dtype, "value", save_dtype)
+  if raw == "bfloat16" or getattr(raw, "name", None) == "bfloat16" or getattr(raw, "__name__", None) == "bfloat16":
+    return True
+  try:
+    return jnp.dtype(raw) == jnp.bfloat16
+  except TypeError:
+    return False
+
+
 def param_save_dtype(mt_param_key_or_keys: str | tuple[str, ...], save_dtype: Any, model_name: str | None = None) -> Any:
   """Returns `'float32'` for full-precision router/HC/sink/indexer or per-model F32 state when saving `'bfloat16'`."""
-  raw_dtype = getattr(save_dtype, "value", save_dtype)
-  try:
-    is_bf16 = raw_dtype == "bfloat16" or jnp.dtype(raw_dtype) == jnp.bfloat16
-  except TypeError:
-    is_bf16 = False
-  if not is_bf16:
+  if not _is_bfloat16_dtype(save_dtype):
     return save_dtype
   keys = mt_param_key_or_keys if isinstance(mt_param_key_or_keys, tuple) else (mt_param_key_or_keys,)
   if any(is_full_precision_param_key(k, model_name=model_name) for k in keys):
