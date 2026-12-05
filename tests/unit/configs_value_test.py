@@ -171,6 +171,37 @@ class ConfigTest(absltest.TestCase):
         else:
           self.assertTrue(any(expected in m for m in messages), messages)
 
+  def test_splash_quant_mode_validation(self):
+    common = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "attention=flash",
+        "use_tokamax_splash=True",
+    ]
+    cfg = pyconfig.initialize(common + ["sa_quant_mode=cast", "sa_fwd_pv_quant_mode=per_tensor"])
+    self.assertEqual(cfg.sa_quant_mode, "cast")
+    self.assertEqual(cfg.sa_fwd_pv_quant_mode, "per_tensor")
+
+    invalid_cases = (
+        (["sa_quant_mode=bogus"], "sa_quant_mode"),
+        (["sa_bwd_dq_quant_mode=bogus"], "sa_bwd_dq_quant_mode"),
+        (["attention=dot_product", "sa_quant_mode=cast"], "use_tokamax_splash=True and attention='flash'"),
+        (["use_tokamax_splash=False", "sa_fwd_qk_quant_mode=per_axis"], "use_tokamax_splash=True and attention='flash'"),
+        (
+            ["sa_q_prescaled_log2e=True", "sa_fwd_qk_quant_mode=cast"],
+            "sa_q_prescaled_log2e cannot be combined",
+        ),
+    )
+    for overrides, regex in invalid_cases:
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex((ValueError, pydantic.ValidationError), regex):
+          pyconfig.initialize(common + overrides)
+
+    # Unquantized fwd_qk with sa_q_prescaled_log2e=True is allowed (BF16 prescaling path).
+    cfg_bf16 = pyconfig.initialize(common + ["sa_q_prescaled_log2e=True", "sa_bwd_dv_quant_mode=per_tensor"])
+    self.assertTrue(cfg_bf16.sa_q_prescaled_log2e)
+
   def test_enable_mllog_accepted_with_eval(self):
     argv = ["", _BASE_CONFIG_PATH, "run_name=test", "steps=1", "enable_mllog=true", "eval_interval=1"]
     config = pyconfig.initialize(argv)
