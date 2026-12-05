@@ -5555,6 +5555,314 @@ class WAN2_1_HF_TO_MAXTEXT:
     return mapping, hooks
 
 
+_WAN2_1_NATIVE_VAE_CONFIG = {
+    "base_dim": 96,
+    "z_dim": 16,
+    "dim_mult": [1, 2, 4, 4],
+    "num_res_blocks": 2,
+    "temperal_downsample": [False, True, True],
+    "latents_mean": [
+        -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+        0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+    ],
+    "latents_std": [
+        2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+        3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.916,
+    ],
+}
+
+_WAN2_1_NATIVE_T5_CONFIG = {
+    "vocab_size": 256384,
+    "d_model": 4096,
+    "d_kv": 64,
+    "d_ff": 10240,
+    "num_layers": 24,
+    "num_heads": 64,
+    "relative_attention_num_buckets": 32,
+    "relative_attention_max_distance": 128,
+    "layer_norm_epsilon": 1e-6,
+    "is_gated_act": True,
+    "dense_act_fn": "gelu_new",
+}
+
+
+class WAN2_2_S2V_HF_TO_MAXTEXT:
+  """Parameter mapping and hooks for converting `Wan-AI/Wan2.2-S2V-14B` native checkpoints to MaxText.
+
+  `Wan-AI/Wan2.2-S2V-14B` ships native Wan weights rather than a diffusers `model_index.json` layout:
+  root `config.json` + `diffusion_pytorch_model*.safetensors` (`WanModel_S2V`), `Wan2.1_VAE.pth`,
+  `models_t5_umt5-xxl-enc-bf16.pth`, and `wav2vec2-large-xlsr-53-english/model.safetensors`.
+  """
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.wan.transformer_wan_s2v.WanS2VModel",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+      "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+      "audio_encoder": "maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model",
+  }
+  # Layout of each component inside the native `Wan-AI/Wan2.2-S2V-14B` repo (used when `model_index.json` is absent).
+  NATIVE_COMPONENT_LAYOUT = {
+      "transformer": {"subfolder": "", "config_file": "config.json"},
+      "vae": {"subfolder": "", "weights_file": "Wan2.1_VAE.pth", "default_config": _WAN2_1_NATIVE_VAE_CONFIG},
+      "text_encoder": {
+          "subfolder": "",
+          "weights_file": "models_t5_umt5-xxl-enc-bf16.pth",
+          "default_config": _WAN2_1_NATIVE_T5_CONFIG,
+      },
+      "audio_encoder": {"subfolder": "wav2vec2-large-xlsr-53-english", "config_file": "config.json"},
+  }
+  NATIVE_DOWNLOAD_PATTERNS = (
+      "config.json",
+      "diffusion_pytorch_model*.safetensors*",
+      "Wan2.1_VAE.pth",
+      "models_t5_umt5-xxl-enc-bf16.pth",
+      "google/umt5-xxl/*",
+      "wav2vec2-large-xlsr-53-english/config.json",
+      "wav2vec2-large-xlsr-53-english/preprocessor_config.json",
+      "wav2vec2-large-xlsr-53-english/vocab.json",
+      "wav2vec2-large-xlsr-53-english/special_tokens_map.json",
+      "wav2vec2-large-xlsr-53-english/model.safetensors",
+  )
+  FP32_PARAM_KEYWORDS = (
+      "norm",
+      "time_embedder",
+      "time_proj",
+      "scale_shift_table",
+      "causal_audio_encoder",
+      "adain",
+  )
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    return WAN2_2_S2V_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    return WAN2_2_S2V_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    if component != "transformer":
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    del scan_layers  # WanS2VModel uses unscanned blocks (audio injection runs on a subset of layers).
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return x.T
+
+    def conv(x, target_shape):
+      del target_shape
+      return np.transpose(x, (*range(2, x.ndim), 1, 0))
+
+    def reshape(x, target_shape):
+      return x.reshape(target_shape)
+
+    def wav2vec2_weight_norm_conv(tensors, target_shape):
+      """Folds PyTorch weight_norm `(weight_g, weight_v)` (dim=2) into a Flax 1D conv kernel `(K, in_c/g, out_c)`."""
+      del target_shape
+      g, v = tensors
+      v_f32 = v.astype(np.float32)
+      norm = np.sqrt(np.sum(v_f32 * v_f32, axis=(0, 1), keepdims=True))
+      w = (g.astype(np.float32) * (v_f32 / np.maximum(norm, 1e-12))).astype(v.dtype)
+      return np.transpose(w, (2, 1, 0))
+
+    def add(maxtext_key, hf_key, hook=None):
+      mapping[maxtext_key] = hf_key
+      if hook is not None:
+        hooks[maxtext_key] = hook
+
+    if component == "transformer":
+      num_layers = hf_config["num_layers"]
+      for i in range(num_layers):
+        for mt_attn, hf_attn in (("attn1", "self_attn"), ("attn2", "cross_attn")):
+          for mt_p, hf_p in (("query", "q"), ("key", "k"), ("value", "v"), ("proj_attn", "o")):
+            add(f"blocks-{i}-{mt_attn}-{mt_p}-kernel", f"blocks.{i}.{hf_attn}.{hf_p}.weight", transpose)
+            add(f"blocks-{i}-{mt_attn}-{mt_p}-bias", f"blocks.{i}.{hf_attn}.{hf_p}.bias")
+          for norm in ("norm_q", "norm_k"):
+            add(f"blocks-{i}-{mt_attn}-{norm}-scale", f"blocks.{i}.{hf_attn}.{norm}.weight")
+        add(f"blocks-{i}-norm2-layer_norm-scale", f"blocks.{i}.norm3.weight")
+        add(f"blocks-{i}-norm2-layer_norm-bias", f"blocks.{i}.norm3.bias")
+        add(f"blocks-{i}-ffn-act_fn-proj-kernel", f"blocks.{i}.ffn.0.weight", transpose)
+        add(f"blocks-{i}-ffn-act_fn-proj-bias", f"blocks.{i}.ffn.0.bias")
+        add(f"blocks-{i}-ffn-proj_out-kernel", f"blocks.{i}.ffn.2.weight", transpose)
+        add(f"blocks-{i}-ffn-proj_out-bias", f"blocks.{i}.ffn.2.bias")
+        add(f"blocks-{i}-adaln_scale_shift_table", f"blocks.{i}.modulation")
+
+      # Patch, pose-condition, time, text, modality mask, and output head.
+      add("patch_embedding-kernel", "patch_embedding.weight", conv)
+      add("patch_embedding-bias", "patch_embedding.bias")
+      add("cond_encoder-kernel", "cond_encoder.weight", conv)
+      add("cond_encoder-bias", "cond_encoder.bias")
+      for mt, hf in (
+          ("time_embedder-linear_1", "time_embedding.0"),
+          ("time_embedder-linear_2", "time_embedding.2"),
+          ("time_proj", "time_projection.1"),
+          ("text_embedder-linear_1", "text_embedding.0"),
+          ("text_embedder-linear_2", "text_embedding.2"),
+          ("proj_out", "head.head"),
+      ):
+        add(f"{mt}-kernel", f"{hf}.weight", transpose)
+        add(f"{mt}-bias", f"{hf}.bias")
+      add("trainable_cond_mask-embedding", "trainable_cond_mask.weight")
+      add("scale_shift_table", "head.modulation")
+
+      # CausalAudioEncoder (note HF checkpoint spelling `casual_audio_encoder`).
+      add("causal_audio_encoder-weights", "casual_audio_encoder.weights")
+      add("causal_audio_encoder-encoder-padding_tokens", "casual_audio_encoder.encoder.padding_tokens")
+      for conv_name in ("conv1_local", "conv1_global", "conv2", "conv3"):
+        add(
+            f"causal_audio_encoder-encoder-{conv_name}-conv-kernel",
+            f"casual_audio_encoder.encoder.{conv_name}.conv.weight",
+            conv,
+        )
+        add(
+            f"causal_audio_encoder-encoder-{conv_name}-conv-bias",
+            f"casual_audio_encoder.encoder.{conv_name}.conv.bias",
+        )
+      add(
+          "causal_audio_encoder-encoder-final_linear-kernel",
+          "casual_audio_encoder.encoder.final_linear.weight",
+          transpose,
+      )
+      add(
+          "causal_audio_encoder-encoder-final_linear-bias",
+          "casual_audio_encoder.encoder.final_linear.bias",
+      )
+
+      # AudioInjector_WAN.
+      num_inject = len(hf_config.get("audio_inject_layers", (0, 4, 8, 12, 16, 20, 24, 27, 30, 33, 36, 39)))
+      for j in range(num_inject):
+        for mt_p, hf_p in (("query", "q"), ("key", "k"), ("value", "v"), ("proj_attn", "o")):
+          add(f"audio_injector-injector-{j}-{mt_p}-kernel", f"audio_injector.injector.{j}.{hf_p}.weight", transpose)
+          add(f"audio_injector-injector-{j}-{mt_p}-bias", f"audio_injector.injector.{j}.{hf_p}.bias")
+        for norm in ("norm_q", "norm_k"):
+          add(f"audio_injector-injector-{j}-{norm}-scale", f"audio_injector.injector.{j}.{norm}.weight")
+        add(
+            f"audio_injector-injector_adain_layers-{j}-linear-kernel",
+            f"audio_injector.injector_adain_layers.{j}.linear.weight",
+            transpose,
+        )
+        add(
+            f"audio_injector-injector_adain_layers-{j}-linear-bias",
+            f"audio_injector.injector_adain_layers.{j}.linear.bias",
+        )
+
+      # FramePackMotioner.
+      for proj_name in ("proj", "proj_2x", "proj_4x"):
+        add(f"frame_packer-{proj_name}-kernel", f"frame_packer.{proj_name}.weight", conv)
+        add(f"frame_packer-{proj_name}-bias", f"frame_packer.{proj_name}.bias")
+
+    elif component == "vae":
+      # Native `Wan2.1_VAE.pth` keys -> `AutoencoderKLWan`.
+      def conv_layer(mt, hf):
+        add(f"{mt}-kernel", f"{hf}.weight", conv)
+        add(f"{mt}-bias", f"{hf}.bias")
+
+      def resnet(mt, hf):
+        add(f"{mt}-norm1-gamma", f"{hf}.residual.0.gamma", reshape)
+        conv_layer(f"{mt}-conv1-conv", f"{hf}.residual.2")
+        add(f"{mt}-norm2-gamma", f"{hf}.residual.3.gamma", reshape)
+        conv_layer(f"{mt}-conv2-conv", f"{hf}.residual.6")
+        conv_layer(f"{mt}-conv_shortcut-conv", f"{hf}.shortcut")
+
+      levels, num_res_blocks = len(hf_config["dim_mult"]), hf_config["num_res_blocks"]
+      idx = 0
+      for level in range(levels):
+        for _ in range(num_res_blocks):
+          resnet(f"encoder-down_blocks-{idx}", f"encoder.downsamples.{idx}")
+          idx += 1
+        if level < levels - 1:
+          conv_layer(f"encoder-down_blocks-{idx}-resample-conv", f"encoder.downsamples.{idx}.resample.1")
+          conv_layer(f"encoder-down_blocks-{idx}-time_conv-conv", f"encoder.downsamples.{idx}.time_conv")
+          idx += 1
+
+      up_idx = 0
+      for level in range(levels):
+        for j in range(num_res_blocks + 1):
+          resnet(f"decoder-up_blocks-{level}-resnets-{j}", f"decoder.upsamples.{up_idx}")
+          up_idx += 1
+        if level < levels - 1:
+          conv_layer(f"decoder-up_blocks-{level}-upsamplers-0-resample-layers-1", f"decoder.upsamples.{up_idx}.resample.1")
+          conv_layer(f"decoder-up_blocks-{level}-upsamplers-0-time_conv-conv", f"decoder.upsamples.{up_idx}.time_conv")
+          up_idx += 1
+
+      for coder in ("encoder", "decoder"):
+        resnet(f"{coder}-mid_block-resnets-0", f"{coder}.middle.0")
+        resnet(f"{coder}-mid_block-resnets-1", f"{coder}.middle.2")
+        attn_mt, attn_hf = f"{coder}-mid_block-attentions-0", f"{coder}.middle.1"
+        add(f"{attn_mt}-norm-gamma", f"{attn_hf}.norm.gamma", reshape)
+        conv_layer(f"{attn_mt}-to_qkv", f"{attn_hf}.to_qkv")
+        conv_layer(f"{attn_mt}-proj", f"{attn_hf}.proj")
+        conv_layer(f"{coder}-conv_in-conv", f"{coder}.conv1")
+        add(f"{coder}-norm_out-gamma", f"{coder}.head.0.gamma", reshape)
+        conv_layer(f"{coder}-conv_out-conv", f"{coder}.head.2")
+      conv_layer("quant_conv-conv", "conv1")
+      conv_layer("post_quant_conv-conv", "conv2")
+
+    elif component == "text_encoder":
+      # Native `models_t5_umt5-xxl-enc-bf16.pth` keys -> `UMT5EncoderModel`.
+      add("token_embedding-embedding", "token_embedding.weight")
+      for i in range(hf_config["num_layers"]):
+        mt, hf = f"blocks-{i}", f"blocks.{i}"
+        for name, hf_name in (("query", "q"), ("key", "k"), ("value", "v"), ("proj_attn", "o")):
+          add(f"{mt}-attn-{name}-kernel", f"{hf}.attn.{hf_name}.weight", transpose)
+        add(f"{mt}-attn-relative_attention_bias-embedding", f"{hf}.pos_embedding.embedding.weight")
+        add(f"{mt}-attn_norm-scale", f"{hf}.norm1.weight")
+        add(f"{mt}-ffn-wi_0-kernel", f"{hf}.ffn.gate.0.weight", transpose)
+        add(f"{mt}-ffn-wi_1-kernel", f"{hf}.ffn.fc1.weight", transpose)
+        add(f"{mt}-ffn-wo-kernel", f"{hf}.ffn.fc2.weight", transpose)
+        add(f"{mt}-ffn_norm-scale", f"{hf}.norm2.weight")
+      add("final_norm-scale", "norm.weight")
+
+    elif component == "audio_encoder":
+      # HF `Wav2Vec2ForCTC` (`wav2vec2-large-xlsr-53-english/model.safetensors`) -> `Wav2Vec2Model`.
+      num_conv = len(hf_config.get("conv_dim", (512,) * 7))
+      for i in range(num_conv):
+        mt = f"feature_extractor-conv_layers-{i}"
+        hf = f"wav2vec2.feature_extractor.conv_layers.{i}"
+        add(f"{mt}-conv-kernel", f"{hf}.conv.weight", conv)
+        add(f"{mt}-conv-bias", f"{hf}.conv.bias")
+        add(f"{mt}-layer_norm-scale", f"{hf}.layer_norm.weight")
+        add(f"{mt}-layer_norm-bias", f"{hf}.layer_norm.bias")
+      add("feature_projection-layer_norm-scale", "wav2vec2.feature_projection.layer_norm.weight")
+      add("feature_projection-layer_norm-bias", "wav2vec2.feature_projection.layer_norm.bias")
+      add("feature_projection-projection-kernel", "wav2vec2.feature_projection.projection.weight", transpose)
+      add("feature_projection-projection-bias", "wav2vec2.feature_projection.projection.bias")
+      add(
+          "encoder-pos_conv_embed-conv-kernel",
+          (
+              "wav2vec2.encoder.pos_conv_embed.conv.weight_g",
+              "wav2vec2.encoder.pos_conv_embed.conv.weight_v",
+          ),
+          wav2vec2_weight_norm_conv,
+      )
+      add("encoder-pos_conv_embed-conv-bias", "wav2vec2.encoder.pos_conv_embed.conv.bias")
+      add("encoder-layer_norm-scale", "wav2vec2.encoder.layer_norm.weight")
+      add("encoder-layer_norm-bias", "wav2vec2.encoder.layer_norm.bias")
+      for i in range(hf_config["num_hidden_layers"]):
+        mt, hf = f"encoder-layers-{i}", f"wav2vec2.encoder.layers.{i}"
+        for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+          add(f"{mt}-attention-{proj}-kernel", f"{hf}.attention.{proj}.weight", transpose)
+          add(f"{mt}-attention-{proj}-bias", f"{hf}.attention.{proj}.bias")
+        add(f"{mt}-layer_norm-scale", f"{hf}.layer_norm.weight")
+        add(f"{mt}-layer_norm-bias", f"{hf}.layer_norm.bias")
+        for fc in ("intermediate_dense", "output_dense"):
+          add(f"{mt}-feed_forward-{fc}-kernel", f"{hf}.feed_forward.{fc}.weight", transpose)
+          add(f"{mt}-feed_forward-{fc}-bias", f"{hf}.feed_forward.{fc}.bias")
+        add(f"{mt}-final_layer_norm-scale", f"{hf}.final_layer_norm.weight")
+        add(f"{mt}-final_layer_norm-bias", f"{hf}.final_layer_norm.bias")
+
+    else:
+      raise ValueError(f"Unknown Wan S2V component: {component}")
+    return mapping, hooks
+
+
 def _qwen3_8_flash_next_hf_config_dict(config):
   """Returns the HF config as a dict, accepting a `PreTrainedConfig` (e.g. `HF_MODEL_CONFIGS[...]`) or a dict."""
   if hasattr(config, "to_dict"):
@@ -6671,4 +6979,5 @@ VLLM_HOOK_FNS = {
 DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
+    "wan2.2-s2v": WAN2_2_S2V_HF_TO_MAXTEXT,
 }

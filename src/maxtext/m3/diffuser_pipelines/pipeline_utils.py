@@ -36,6 +36,30 @@ def load_conditioning_image(config) -> Image.Image | None:
   return load_image(config.image_path) if config.image_path else None
 
 
+def load_conditioning_audio(config, sampling_rate: int = 16000) -> np.ndarray | None:
+  """Loads mono float32 audio at `sampling_rate` Hz from `config.audio_path` (local path or URL), or None if empty."""
+  audio_path = config.audio_path
+  if not audio_path:
+    return None
+  import io  # pylint: disable=import-outside-toplevel
+  import math  # pylint: disable=import-outside-toplevel
+  import urllib.request  # pylint: disable=import-outside-toplevel
+  from scipy import signal  # pylint: disable=import-outside-toplevel
+  import soundfile as sf  # pylint: disable=import-outside-toplevel
+
+  if audio_path.startswith(("http://", "https://")):
+    with urllib.request.urlopen(audio_path) as resp:
+      data, sr = sf.read(io.BytesIO(resp.read()), dtype="float32")
+  else:
+    data, sr = sf.read(audio_path, dtype="float32")
+  if data.ndim > 1:
+    data = np.mean(data, axis=-1)
+  if sr != sampling_rate:
+    gcd = math.gcd(int(sr), int(sampling_rate))
+    data = signal.resample_poly(data, int(sampling_rate) // gcd, int(sr) // gcd).astype(np.float32)
+  return np.asarray(data, dtype=np.float32)
+
+
 # --- Profiler ---
 def profiler_enabled(config):
   return bool(getattr(config, "enable_profiler", False)) and jax.process_index() == 0

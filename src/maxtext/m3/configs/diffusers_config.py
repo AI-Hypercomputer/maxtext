@@ -111,6 +111,18 @@ class DiffusionPipelineConfig(BaseModel):
   # Import path of the image encoder (e.g. Wan 2.1 I2V's CLIP vision tower). Set only for models with one; the
   # pipeline loads the image encoder from the checkpoint exactly when this is set.
   image_encoder_class: str = ""
+  # S2V conditioning audio: a local path or URL to a wav/audio file. Empty for T2V / I2V.
+  audio_path: str = ""
+  # dtype of the S2V Wav2Vec2 audio encoder (Wan 2.2 S2V).
+  audio_encoder_dtype: Any = "float32"
+  # Import path of the audio encoder (e.g. Wan 2.2 S2V's Wav2Vec2 tower).
+  audio_encoder_class: str = ""
+  # S2V multi-clip generation settings (matching `Wan-Video/Wan2.2` defaults).
+  infer_frames: int = 80
+  motion_frames: int = 73
+  num_repeat: int = 1
+  drop_first_motion: bool = True
+  init_first_frame: bool = False
   do_classifier_free_guidance: bool = True
   height: int = 720
   width: int = 1280

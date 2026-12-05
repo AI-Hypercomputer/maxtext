@@ -1,0 +1,221 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Wan 2.2 Speech-to-Video (S2V) 14B Configuration.
+
+# Model Identity and Architecture
+pretrained_model_name_or_path: 'Wan-AI/Wan2.2-S2V-14B'
+model_name: wan2.2-s2v
+model_type: 'S2V'
+supported_types: ['S2V']
+wan_transformer_pretrained_model_name_or_path: ${pretrained_model_name_or_path}
+
+# Modules (import paths) and their architecture.
+transformer_class: maxtext.m3.models.wan.transformer_wan_s2v.WanS2VModel
+vae_class: maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan
+audio_encoder_class: maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model
+transformer_config:
+  patch_size: [1, 2, 2]
+  dim: 5120
+  ffn_dim: 13824
+  freq_dim: 256
+  in_dim: 16
+  out_dim: 16
+  text_dim: 4096
+  num_heads: 40
+  num_layers: 40
+  eps: 1.0e-6
+  cond_dim: 16
+  audio_dim: 1024
+  num_audio_token: 4
+  num_audio_layers: 25
+  enable_adain: True
+  adain_mode: 'attn_norm'
+  audio_inject_layers: [0, 4, 8, 12, 16, 20, 24, 27, 30, 33, 36, 39]
+  zero_timestep: True
+  enable_framepack: True
+  framepack_drop_mode: 'padd'
+  add_last_motion: True
+  rope_max_seq_len: 1024
+vae_config:
+  z_dim: 16
+  temperal_downsample: [False, True, True]
+
+# Model dtypes
+weights_dtype: 'bfloat16'
+activations_dtype: 'bfloat16'
+text_encoder_dtype: 'float32'
+audio_encoder_dtype: 'float32'
+max_sequence_length: 512
+
+# VAE parameters
+vae_weights_dtype: 'float32'
+vae_dtype: 'float32'
+replicate_vae: False
+vae_decode_chunk: 1
+vae_encode_chunk: 4
+vae_spatial: -1
+
+# Noise Scheduler parameters
+scheduler_dtype: 'float32'
+use_experimental_scheduler: True
+flow_shift: 3.0
+prediction_type: "flow_prediction"
+guidance_scale: 4.5
+guidance_rescale: 0.0
+
+# Execution & Attention parameters
+precision: "DEFAULT"
+scan_layers: False
+scan_diffusion_loop: False
+jit_initializers: True
+from_pt: True
+split_head_dim: True
+attention: 'flash'
+use_base2_exp: True
+ulysses_shards: -1
+ulysses_attention_chunks: 1
+flash_min_seq_length: 4096
+dropout: 0.0
+mask_padding_tokens: True
+attention_sharding_uniform: True
+norm_num_groups: 32
+remat_policy: "NONE"
+names_which_can_be_saved: []
+names_which_can_be_offloaded: []
+enable_jax_named_scopes: False
+use_batched_text_encoder: False
+quantization: ''
+
+flash_block_sizes:
+  block_q: 512
+  block_kv_compute: 512
+  block_kv: 512
+  block_q_dkv: 512
+  block_kv_dkv: 512
+  block_kv_dkv_compute: 512
+  block_q_dq: 512
+  block_kv_dq: 512
+  use_fused_bwd_kernel: False
+
+# Inference & Generation parameters
+prompt_file: ""
+# Conditioning reference image and audio (local path or URL), required for S2V.
+# Defaults match the official Wan-AI/Wan2.2-S2V-14B example; for an offline run pass
+# image_path=tests/assets/test_image.jpg audio_path=tests/assets/test_audio.wav
+image_path: 'https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/i2v_input.JPG'
+audio_path: 'https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/talk.wav'
+prompt: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard."
+prompt_2: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard."
+negative_prompt: "画面模糊，最差质量，画面模糊，细节模糊不清，情绪激动剧烈，手快速抖动，字幕，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+do_classifier_free_guidance: True
+# FramePackMotioner requires height and width divisible by 64 (e.g. 1024x704 portrait, 512x832 landscape).
+height: 1024
+width: 704
+num_frames: 80
+infer_frames: 80
+motion_frames: 73
+# 0 = auto-adjust number of clips to cover the full input audio length.
+num_repeat: 0
+drop_first_motion: True
+init_first_frame: False
+num_inference_steps: 40
+fps: 16
+seed: 0
+
+# Device, Mesh Topology & SPMD Partitioning
+hardware: 'tpu'
+skip_jax_distributed_system: False
+jax_cache_dir: ''
+mesh_axes: ['data', 'fsdp', 'context', 'tensor']
+logical_axis_rules: [
+  ['batch', ['data', 'fsdp']],
+  ['activation_batch', ['data', 'fsdp']],
+  ['activation_self_attn_heads', ['context', 'tensor']],
+  ['activation_self_attn_q_length', null],
+  ['activation_self_attn_kv_length', null],
+  ['activation_cross_attn_heads', null],
+  ['activation_cross_attn_q_length', ['context', 'tensor']],
+  ['activation_cross_attn_kv_length', null],
+  ['activation_length', 'context'],
+  ['activation_kv_length', null],
+  ['activation_heads', 'tensor'],
+  ['activation_kv', null],
+  ['activation_embed', null],
+  ['mlp', 'tensor'],
+  ['embed', ['context', 'fsdp']],
+  ['heads', 'tensor'],
+  ['norm', 'tensor'],
+  ['conv_batch', ['data', 'context', 'fsdp']],
+  ['out_channels', 'tensor'],
+  ['conv_out', 'context'],
+]
+vae_logical_axis_rules: [
+  ['activation_batch', 'redundant'],
+  ['activation_length', 'vae_spatial'],
+  ['activation_heads', null],
+  ['activation_kv_length', null],
+  ['embed', null],
+  ['heads', null],
+  ['norm', null],
+  ['conv_batch', 'redundant'],
+  ['out_channels', 'vae_spatial'],
+  ['conv_out', 'vae_spatial'],
+  ['conv_in', 'vae_spatial'],
+]
+text_encoder_logical_axis_rules: [
+  ['vocab', ['data', 'fsdp', 'context', 'tensor']],
+  ['heads', ['data', 'fsdp', 'context', 'tensor']],
+  ['mlp', ['data', 'fsdp', 'context', 'tensor']],
+  ['activation_heads', ['data', 'fsdp', 'context', 'tensor']],
+  ['activation_mlp', ['data', 'fsdp', 'context', 'tensor']],
+  ['embed', null],
+  ['norm', null],
+  ['activation_batch', null],
+  ['activation_length', null],
+  ['activation_embed', null],
+]
+
+data_sharding: [['data', 'fsdp', 'context', 'tensor']]
+dcn_data_parallelism: 1
+dcn_fsdp_parallelism: 1
+dcn_context_parallelism: -1
+dcn_tensor_parallelism: 1
+ici_data_parallelism: 1
+ici_fsdp_parallelism: 1
+ici_context_parallelism: -1
+ici_tensor_parallelism: 1
+allow_split_physical_axes: False
+compile_topology_num_slices: -1
+num_slices: 1
+quantization_local_shard_count: 1
+per_device_batch_size: 1.0
+
+# Checkpoint, Paths & Orbax
+run_name: ''
+base_output_directory: ""
+checkpoint_directory: ""
+output_dir: ""
+checkpoint_every: -1
+checkpoint_dir: ""
+save_final_checkpoint: False
+save_config_to_gcs: False
+enable_single_replica_ckpt_restoring: False
+aot_cache_dir: ""
+revision: ""
+
+# Profiling
+enable_profiler: False
+skip_first_n_steps_for_profiler: 1
+profiler_steps: 1
