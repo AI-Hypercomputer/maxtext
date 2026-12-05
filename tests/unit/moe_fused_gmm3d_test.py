@@ -1046,6 +1046,80 @@ class FusedGmm3dRoutedMoeTest(parameterized.TestCase):
         else:
           self.assertEqual(puts1, puts0)
 
+  def test_ring_of_experts_ep_fused_gmm3d_parity_and_validation(self):
+    """`moe_use_fused_gmm3d` under Ring-of-Experts (`EP=2, FSDP=2`) matches unfused ROE and rejects bad configs."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    ep_overrides = {
+        "ici_expert_parallelism": 2,
+        "ici_fsdp_parallelism": 2,
+        "use_ring_of_experts": True,
+        "use_ragged_sort": True,
+        "moe_tc_ragged_sort": True,
+        "moe_tc_window_routing": True,
+        "ragged_buffer_factor": 1.75,
+        "moe_tc_ragged_gather_block_size": 16,
+        "moe_tc_ragged_reduce_block_size": 16,
+    }
+    ref_overrides = {
+        "ici_expert_parallelism": 2,
+        "ici_fsdp_parallelism": 2,
+        "use_ring_of_experts": True,
+        "use_ragged_sort": False,
+        "moe_flat_fsdp_weights": False,
+    }
+    for dtype, fused_quantized, tol_y, tol_grad, tag in (
+        ("float32", False, 1e-4, 1e-4, "roe ep f32"),
+        ("bfloat16", True, 0.15, 0.2, "roe ep fp8 vs f32"),
+    ):
+      with self.subTest(tag=tag):
+        cfg_ref = _make_config(False, "float32", False, **ref_overrides)
+        cfg_fused = _make_config(True, dtype, fused_quantized, **ep_overrides)
+        mesh = Mesh(maxtext_utils.create_device_mesh(cfg_ref), cfg_ref.mesh_axes)
+        ref = self._build(cfg_ref, mesh, False)
+        fused = self._build(cfg_fused, mesh, fused_quantized)
+        wi_0 = np.asarray(ref.wi_0.value, np.float32).reshape(_E, _D, _F)
+        wi_1 = np.asarray(ref.wi_1.value, np.float32).reshape(_E, _D, _F)
+        fused.wi.value = jnp.asarray(np.concatenate([wi_0, wi_1], axis=-1).reshape(_E * _D, 2 * _F), fused.wi.value.dtype)
+        fused.wo.value = jnp.asarray(np.asarray(ref.wo.value, np.float32).reshape(_E * _F, _D), fused.wo.value.dtype)
+        fused.gate.kernel.value = jnp.asarray(ref.gate.kernel.value)
+
+        batch = int(cfg_ref.per_device_batch_size) * jax.device_count()
+        key_x, key_c = jax.random.split(jax.random.PRNGKey(13))
+        x = jax.random.normal(key_x, (batch, cfg_ref.max_target_length, _D), jnp.float32)
+        cot = jax.random.normal(key_c, x.shape, jnp.float32)
+
+        y_ref, g_ref, gx_ref = self._run(cfg_ref, mesh, ref, x.astype(cfg_ref.dtype), cot)
+        y_fused, g_fused, gx_fused = self._run(cfg_fused, mesh, fused, x.astype(cfg_fused.dtype), cot)
+
+        dwi_ref = np.concatenate(
+            [
+                np.asarray(_find(g_ref, "wi_0"), np.float32).reshape(_E, _D, _F),
+                np.asarray(_find(g_ref, "wi_1"), np.float32).reshape(_E, _D, _F),
+            ],
+            axis=-1,
+        ).reshape(_E * _D, 2 * _F)
+        dwo_ref = np.asarray(_find(g_ref, "wo"), np.float32).reshape(_E * _F, _D)
+        for name, a, b, tol in (
+            ("y", y_fused, y_ref, tol_y),
+            ("dx", gx_fused, gx_ref, tol_grad),
+            ("dwi", np.asarray(_find(g_fused, "wi"), np.float32).reshape(_E * _D, 2 * _F), dwi_ref, tol_grad),
+            ("dwo", np.asarray(_find(g_fused, "wo"), np.float32).reshape(_E * _F, _D), dwo_ref, tol_grad),
+            (
+                "dgate",
+                np.asarray(_find(g_fused, "gate", "kernel"), np.float32),
+                np.asarray(_find(g_ref, "gate", "kernel"), np.float32),
+                tol_grad,
+            ),
+        ):
+          rel = _rel_err(a, b)
+          self.assertTrue(np.isfinite(a).all(), f"[{tag}] {name} has non-finite values")
+          self.assertLess(rel, tol, f"[{tag}] {name}: rel_l2={rel:.3e} >= tol={tol}")
+
+    # Missing moe_tc_window_routing under ROE must raise ValueError at config validation time.
+    with self.assertRaises(ValueError):
+      _make_config(True, "float32", False, **{**ep_overrides, "moe_tc_window_routing": False})
+
 
 if __name__ == "__main__":
   absltest.main()

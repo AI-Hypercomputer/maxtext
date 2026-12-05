@@ -286,6 +286,7 @@ def ring_ragged_sort_tc(
     tag_routing_fn=None,
     keep_3d=False,
     window_routing=False,
+    skip_gather=False,
 ):
   """TC version of `ring_ragged_sort` for the truncated-buffer case.
 
@@ -302,7 +303,7 @@ def ring_ragged_sort_tc(
     (sorted buffer [buffer_size, hidden], group_sizes [num_experts],
      topk_argsort_revert_indices [N * topk], TcRouting).
   """
-  num_tokens_local = hidden_states_local.shape[0]
+  num_tokens_local = topk_indices_local.shape[0]
   topk_indices_flat = topk_indices_local.flatten().astype(jnp.int32)
   n = topk_indices_flat.shape[0]
   if window_routing:
@@ -353,6 +354,8 @@ def ring_ragged_sort_tc(
     routing = jax.tree.map(tag_routing_fn, routing)
     group_sizes_local = tag_routing_fn(group_sizes_local)
     topk_argsort_revert_indices = tag_routing_fn(topk_argsort_revert_indices)
+  if skip_gather:
+    return hidden_states_local, group_sizes_local, topk_argsort_revert_indices, routing
   # A 3D (N, D // 128, 128) input (moe_tc_ragged_3d_dispatch) is gathered without a relayout, and its
   # cotangent is produced in the same layout.
   tokens_3d = hidden_states_local.ndim == 3

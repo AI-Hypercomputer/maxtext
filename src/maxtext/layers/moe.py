@@ -3041,10 +3041,10 @@ class RoutedMoE(nnx.Module):
     raw_inputs = inputs.qvalue if is_qarray else inputs
     # reshape inputs (batch, sequence, emb) to (batch * sequence, emb)
     inputs_shape = raw_inputs.shape
-    bsz_times_seq_len = inputs_shape[0] * inputs_shape[1]
-    scale_1d = jax.lax.stop_gradient(jnp.reshape(inputs.scale, (bsz_times_seq_len,))) if has_per_token_scale else None
+    inputs_bsz_seq = inputs_shape[0] * inputs_shape[1]
+    scale_1d = jax.lax.stop_gradient(jnp.reshape(inputs.scale, (inputs_bsz_seq,))) if has_per_token_scale else None
     # moe_tc_ragged_3d_dispatch: inputs arrive as (batch, seq, emb // 128, 128) and stay 3D for the TC sort.
-    inputs_2d = jnp.reshape(raw_inputs, (bsz_times_seq_len, *inputs_shape[2:]))
+    inputs_2d = jnp.reshape(raw_inputs, (inputs_bsz_seq, *inputs_shape[2:]))
     # Forced routing and token_mask both leave unused (expert id -1) slots in selected_experts.
     has_invalid_slots = has_invalid_slots or forced_routed_experts is not None or token_mask is not None
     if precomputed_topk is not None:
@@ -3060,6 +3060,7 @@ class RoutedMoE(nnx.Module):
           token_mask=token_mask,
           fold_expert_scale=fold_expert_scale,
       )
+    bsz_times_seq_len = selected_experts.shape[0] * selected_experts.shape[1]
     # Unused slots (expert id -1, from forced routing or token_mask padding) and physical_route_fn's replica bins are
     # counted by the bincount group sizes below but not by summed_expert_mask, so those calls keep that path.
     tc_offload_free = (
@@ -3178,7 +3179,7 @@ class RoutedMoE(nnx.Module):
         )
     if inputs_2d.ndim == 3 and not use_tc_sort:
       # 3D dispatch layout but this call does not use the TC sort (e.g. dropless fallback): back to 2D.
-      inputs_2d = jnp.reshape(inputs_2d, (bsz_times_seq_len, -1))
+      inputs_2d = jnp.reshape(inputs_2d, (inputs_bsz_seq, -1))
     sorted_scale_1d = None
     sorted_weights = None
     if use_ragged_in_permute and use_tc_sort:
@@ -3197,6 +3198,7 @@ class RoutedMoE(nnx.Module):
           tag_routing_fn=routing_tag_fn(self.config),
           keep_3d=self.config.moe_tc_ragged_3d_gmm,
           window_routing=self.config.moe_tc_window_routing,
+          skip_gather=skip_token_gather,
       )
       if has_per_token_scale:
         sorted_scale_1d = _window_token_scale(
@@ -4741,9 +4743,23 @@ class RoutedMoE(nnx.Module):
         forced_routed_experts=None,
         force_dropless=False,
         per_expert_scale=None,
+        skip_token_gather=False,
         token_mask=None,
         gathered_topk=None,
     ):
+      if skip_token_gather:
+        if (
+            num_ep <= 1
+            or not self.config.use_ragged_sort
+            or not getattr(self.config, "moe_tc_ragged_sort", False)
+            or not getattr(self.config, "moe_tc_window_routing", False)
+            or x.shape[-1] % 128 != 0
+        ):
+          raise NotImplementedError(
+              "moe_use_fused_gmm3d with use_ring_of_experts requires expert_parallelism > 1, "
+              "use_ragged_sort=True, moe_tc_ragged_sort=True, moe_tc_window_routing=True, "
+              "and embed_dim divisible by 128."
+          )
       if use_tc_3d_dispatch():
         # moe_tc_ragged_3d_dispatch: all-gather the tokens in the TC kernels' (emb // 128, 128) layout; the
         # reshape is on the local tokens, so the gathered tensor needs no relayout before the TC sort.
@@ -4753,8 +4769,10 @@ class RoutedMoE(nnx.Module):
       else:
         token_all_gather = _ep_all_gather
 
-      # Duplicate token inputs across all expert shards.
-      if self.config.moe_quantize_token_all_gather:
+      # Duplicate token inputs across all expert shards (skipped when fused_moe_experts_ep handles quant+AG).
+      if skip_token_gather:
+        x = x.reshape(*x.shape[:-1], x.shape[-1] // 128, 128)
+      elif self.config.moe_quantize_token_all_gather:
         # If enabled, tokens are quantized to FP8 before all-gather to minimize bandwidth.
         # Quantization runs on TensorCore/Device memory; the all-gather collective itself is pinned.
         x = quantize_and_all_gather_tokens(
@@ -4855,9 +4873,14 @@ class RoutedMoE(nnx.Module):
           precomputed_density_prob=precomputed_density_prob,
           per_expert_scale=per_expert_scale,
           fold_expert_scale=fold_expert_scale,
+          skip_token_gather=skip_token_gather,
           token_mask=token_mask,
           has_invalid_slots=has_invalid_slots_override,
       )
+      if skip_token_gather and tc_routing is None:
+        raise NotImplementedError(
+            "moe_use_fused_gmm3d with use_ring_of_experts requires a truncated TC ragged buffer (tc_routing is None)."
+        )
       required_rbf = None
       if getattr(self.config, "log_required_ragged_buffer_factor", False):
         required_rbf = self.required_ragged_buffer_factor(group_sizes, local_tokens * num_ep, num_ep, expert_shard_id)
@@ -5129,8 +5152,6 @@ class RoutedMoE(nnx.Module):
           raise NotImplementedError(
               "expert replication is only supported on the ragged all-to-all path (use_ring_of_experts=False)."
           )
-        if skip_token_gather:
-          raise NotImplementedError("moe_use_fused_gmm3d does not support use_ring_of_experts.")
         return roe_ag_and_route(
             x,
             logits,
@@ -5142,6 +5163,7 @@ class RoutedMoE(nnx.Module):
             forced_routed_experts=forced_routed_experts,
             force_dropless=force_dropless,
             per_expert_scale=per_expert_scale,
+            skip_token_gather=skip_token_gather,
             token_mask=token_mask,
             gathered_topk=gathered_topk,
         )
@@ -5560,8 +5582,14 @@ class RoutedMoE(nnx.Module):
       routing coefficients and the top-k combine are fused into the expert GMMs (see moe_fused_gmm3d.py), so no
       sorted token buffer is materialized in HBM and the SparseCore sort / gather / scatter disappear.
       """
-      if self.get_expert_parallelism_size() != 1 or self.get_tensor_parallelism_size() != 1:
-        raise NotImplementedError("moe_use_fused_gmm3d requires expert and tensor parallelism 1.")
+      use_ep = self.config.use_ring_of_experts and routing.tc_routing is not None
+      if self.get_tensor_parallelism_size() != 1 or (not use_ep and self.get_expert_parallelism_size() != 1):
+        raise NotImplementedError(
+            "moe_use_fused_gmm3d requires tensor parallelism 1 and either expert parallelism 1 or "
+            "use_ring_of_experts=True."
+        )
+      if self.config.mlp_bias:
+        raise NotImplementedError("moe_use_fused_gmm3d does not support mlp_bias.")
       if (
           self.config.decoder_block in (ctypes.DecoderBlockType.LLAMA4, ctypes.DecoderBlockType.GPT_OSS)
           or self.config.mlp_activations_limit > 0.0
@@ -5615,7 +5643,7 @@ class RoutedMoE(nnx.Module):
         if any(dim != 0 for _, dim in axes):
           raise ValueError(f"moe_use_fused_gmm3d expects flat weights gathered on dim 0, got {axes}.")
       params = moe_fused_gmm3d.FusedGmm3dParams(
-          num_experts=self.num_experts,
+          num_experts=self.num_experts // self.get_expert_parallelism_size() if use_ep else self.num_experts,
           top_k=self.num_experts_per_tok,
           emb_dim=emb_dim,
           mlp_dim=mlp_dim,
@@ -5644,7 +5672,7 @@ class RoutedMoE(nnx.Module):
           prequant_dy=bool(getattr(self.config, "moe_fused_gmm3d_prequant_dy", False)),
           early_dwo_rs=bool(getattr(self.config, "moe_fused_gmm3d_early_dwo_rs", False)),
           sc_routed_gather=bool(getattr(self.config, "moe_fused_gmm3d_sc_routed_gather", False)),
-          exact_topk_combine=bool(getattr(self.config, "moe_fused_gmm3d_exact_topk_combine", False)),
+          exact_topk_combine=False if use_ep else bool(getattr(self.config, "moe_fused_gmm3d_exact_topk_combine", False)),
           exact_topk_out_2d=bool(getattr(self.config, "moe_fused_gmm3d_exact_topk_out_2d", False)),
           inv_perm_combine=bool(getattr(self.config, "moe_fused_gmm3d_inv_perm_combine", False)),
           relayout_x_2d_to_3d=bool(getattr(self.config, "moe_fused_gmm3d_relayout_x_2d_to_3d", False)),
@@ -5652,9 +5680,46 @@ class RoutedMoE(nnx.Module):
           overlap_dcoeffs_scatter=bool(getattr(self.config, "moe_fused_gmm3d_overlap_dcoeffs_scatter", False)),
           wgrad_schedule_mode=int(getattr(self.config, "moe_fused_gmm3d_wgrad_schedule_mode", 0) or 0),
           wi_ag_latency_ns=int(getattr(self.config, "moe_wi_ag_latency_ns", 0) or 0),
-          save_reduce_meta=_save_packed_routing_maps(self.config),
+          save_reduce_meta=False if use_ep else _save_packed_routing_maps(self.config),
           use_reference=use_reference,
       )
+      if use_ep:
+        tc_routing = routing.tc_routing
+        cap = tc_routing.token_ids_sorted.shape[0]
+        w_rows = tc_buffer_row_weights(tc_routing, jnp.ravel(routing.weights), cap)
+        x_local_3d = jnp.reshape(x_tokens, (-1, emb_dim // 128, 128)).astype(self.dtype)
+        y3d = quantizations.without_qwix_interception(moe_fused_gmm3d.fused_moe_experts_ep)(
+            params,
+            x_local_3d,
+            wi_fused.astype(self.dtype),
+            wo.astype(self.dtype),
+            w_rows[:, None],
+            tc_routing.token_ids_sorted,
+            routing.local_group_sizes.astype(jnp.int32),
+            tc_routing.count,
+            ep_axis_name=self._expert_parallelism_name,
+            ep_ag_fn=_ep_all_gather,
+            precomputed_reduce_meta=tc_routing.reduce_meta,
+        )
+        output = jnp.reshape(y3d, (-1, sequence_length, *y3d.shape[1:]))
+        combine_bwd_method = self.config.moe_quantize_combine_bwd_method
+        if combine_bwd_method:
+          output = _moe_combine_psum_scatter(
+              output,
+              self._expert_parallelism_name,
+              scatter_dimension=0,
+              tiled=True,
+              bwd_method=combine_bwd_method,
+          )
+        else:
+          output = jax.lax.psum_scatter(
+              output,
+              self._expert_parallelism_name,
+              scatter_dimension=0,
+              tiled=True,
+          )
+        output = jnp.reshape(output, (batch_size, sequence_length, emb_dim)).astype(self.dtype)
+        return adc.checkpoint_name(adc.checkpoint_name(output, "mlpwo"), "moe_mlpwo")
       sort_indices = routing.sorted_selected_experts.astype(jnp.int32)
       # Routing coefficients in sorted-slot order (fused into the GLU epilogue). A [C, 1] gather with unique
       # indices: its transpose is a [C, 1] scatter-add of the coefficient gradient (no second argsort).
