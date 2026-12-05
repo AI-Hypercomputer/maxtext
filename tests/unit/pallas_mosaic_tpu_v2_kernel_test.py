@@ -217,6 +217,15 @@ def assert_arrays_all_close(actual, desired, *, atol=None, rtol=None):
   chex.assert_trees_all_close(actual, desired, atol=atol, rtol=rtol)
 
 
+def _has_upstream_tokamax() -> bool:
+  return (
+      megablox_ops.gmm_fuser is not None
+      and megablox_ops.tokamax_gmm_v2 is not None
+      and megablox_ops.tokamax_tgmm_v2 is not None
+      and megablox_ops.op_fusion is not None
+  )
+
+
 class GmmDispatchTest(parameterized.TestCase):
   """CPU-compatible routing tests; the TPU kernels are mocked."""
 
@@ -237,7 +246,14 @@ class GmmDispatchTest(parameterized.TestCase):
 
     # None exercises the public helper default for backward compatibility.
     kwargs = {} if use_dlhs_transpose_rhs is None else {"use_dlhs_transpose_rhs": use_dlhs_transpose_rhs}
-    with mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", return_value=expected) as gmm_v2_mock:
+    use_upstream = not use_gmm_v2_heuristic_tiling and _has_upstream_tokamax()
+    with contextlib.ExitStack() as stack:
+      fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", return_value=expected))
+      up_mock = (
+          stack.enter_context(mock.patch.object(megablox_ops.tokamax_gmm_v2, "gmm_v2", return_value=expected))
+          if _has_upstream_tokamax()
+          else None
+      )
       actual, lhs_scale_applied = megablox_ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
           dlhs_dout=dlhs_dout,
           rhs=rhs,
@@ -249,16 +265,25 @@ class GmmDispatchTest(parameterized.TestCase):
           **kwargs,
       )
 
-    call_kwargs = gmm_v2_mock.call_args.kwargs
+    active_mock = up_mock if use_upstream else fork_mock
+    inactive_mock = fork_mock if use_upstream else up_mock
+    assert active_mock is not None
+    active_mock.assert_called_once()
+    if inactive_mock is not None:
+      inactive_mock.assert_not_called()
+    call_kwargs = active_mock.call_args.kwargs
     expected_transpose_rhs = bool(use_dlhs_transpose_rhs) and jax.dtypes.itemsize_bits(rhs_dtype) >= 8
     expected_rhs = rhs if expected_transpose_rhs else rhs.swapaxes(1, 2)
     self.assertIs(actual, expected)
     self.assertFalse(lhs_scale_applied)
     self.assertEqual(call_kwargs["transpose_rhs"], expected_transpose_rhs)
     self.assertTrue(bool(jnp.array_equal(call_kwargs["rhs"], expected_rhs)))
-    expected_tiling = (
-        gmm_backend.calculate_tiling if use_gmm_v2_heuristic_tiling else gmm_backend.TileSizes(512, 1024, 512)
-    )
+    if use_upstream:
+      expected_tiling = megablox_ops.tokamax_gmm_v2.TileSizes(512, 1024, 512, bucket_base=512)
+    else:
+      expected_tiling = (
+          gmm_backend.calculate_tiling if use_gmm_v2_heuristic_tiling else gmm_backend.TileSizes(512, 1024, 512)
+      )
     self.assertEqual(call_kwargs["tile_info"], expected_tiling)
     self.assertTrue(call_kwargs["maybe_quantize_lhs"])
 
@@ -310,12 +335,23 @@ class GmmDispatchTest(parameterized.TestCase):
     def reference_loss(lhs, rhs, partial_sum):
       return jnp.sum(mock_gmm(lhs, rhs, partial_sum=partial_sum) ** 2)
 
-    with mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm) as gmm_mock:
-      with mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm):
-        actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(lhs, rhs, partial_sum)
+    use_upstream = not use_gmm_v2_heuristic_tiling and _has_upstream_tokamax()
+    with contextlib.ExitStack() as stack:
+      fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm))
+      stack.enter_context(mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      up_mock = None
+      if _has_upstream_tokamax():
+        up_mock = stack.enter_context(mock.patch.object(megablox_ops.tokamax_gmm_v2, "gmm_v2", side_effect=mock_gmm))
+        stack.enter_context(mock.patch.object(megablox_ops.tokamax_tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(lhs, rhs, partial_sum)
     expected = jax.jit(jax.value_and_grad(reference_loss, argnums=(0, 1, 2)))(lhs, rhs, partial_sum)
     chex.assert_trees_all_close(actual, expected, atol=1e-4, rtol=1e-5)
-    self.assertEqual(gmm_mock.call_args.kwargs["transpose_rhs"], bool(use_dlhs_transpose_rhs))
+    active_mock = up_mock if use_upstream else fork_mock
+    inactive_mock = fork_mock if use_upstream else up_mock
+    assert active_mock is not None
+    self.assertEqual(active_mock.call_args.kwargs["transpose_rhs"], bool(use_dlhs_transpose_rhs))
+    if inactive_mock is not None:
+      inactive_mock.assert_not_called()
 
 
 # gmm_v2's tail chunks (`gmm_v2(tail_chunks=True)`; MaxText's moe_gmm_v2_tail_chunks). On TPU7x, a gmm_v2 tile whose
@@ -614,13 +650,26 @@ class TailChunksDispatchTest(parameterized.TestCase):
       out = megablox_ops.gmm(lhs, rhs, group_sizes, use_tokamax_backend=True, use_gmm_v2=True, **kwargs)
       return jnp.sum(out**2)
 
-    with mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm) as gmm_mock:
-      with mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm):
-        jax.jit(jax.grad(loss, argnums=(0, 1)))(lhs, rhs)
+    use_fork = bool(tail_chunks) or not _has_upstream_tokamax()
+    with contextlib.ExitStack() as stack:
+      fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm))
+      stack.enter_context(mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      up_mock = None
+      if _has_upstream_tokamax():
+        up_mock = stack.enter_context(mock.patch.object(megablox_ops.tokamax_gmm_v2, "gmm_v2", side_effect=mock_gmm))
+        stack.enter_context(mock.patch.object(megablox_ops.tokamax_tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      jax.jit(jax.grad(loss, argnums=(0, 1)))(lhs, rhs)
     # The forward and the input gradient.
-    calls = gmm_mock.call_args_list
-    self.assertGreaterEqual(len(calls), 2)
-    self.assertEqual({c.kwargs["tail_chunks"] for c in calls}, {bool(tail_chunks)})
+    if use_fork:
+      calls = fork_mock.call_args_list
+      self.assertGreaterEqual(len(calls), 2)
+      self.assertEqual({c.kwargs["tail_chunks"] for c in calls}, {bool(tail_chunks)})
+      if up_mock is not None:
+        up_mock.assert_not_called()
+    else:
+      assert up_mock is not None
+      self.assertGreaterEqual(len(up_mock.call_args_list), 2)
+      fork_mock.assert_not_called()
 
 
 # MaxText's gmm tiling (forward, input gradient, weight gradient; each tile_m, tile_k, tile_n) at gemma4-26b's v7x
@@ -831,7 +880,7 @@ class GmmV2TailChunksTpuTest(parameterized.TestCase):
     )
     # gmm_v2 runs the forward and the input gradient. tgmm_v2 runs the weight gradient; tail chunks leave it alone.
     self.assertEqual([c.tail_chunks for c in on_configs], [True, True])
-    self.assertEqual([c.tail_chunks for c in off_configs], [False, False])
+    self.assertEqual([c.tail_chunks for c in off_configs], [] if _has_upstream_tokamax() else [False, False])
     self.assertTrue(all(_runs_tail_chunks(sizes, 0, groups, 1024, transpose) for transpose in (False, True)))
     for name, actual, expected in zip(("out", "dlhs", "drhs"), on, off):
       self._assert_same_bits(actual, expected, f"{which} {pattern} {name}")

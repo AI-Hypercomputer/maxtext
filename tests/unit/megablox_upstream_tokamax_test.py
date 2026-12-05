@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU dispatch and TPU parity tests for routing 3D GMM paths through upstream Tokamax."""
+"""CPU dispatch and TPU parity tests for routing GMM/TGMM v2 paths through upstream Tokamax."""
 
 import contextlib
 import functools
@@ -54,15 +54,39 @@ def _route_ctx(use_upstream: bool, attr: str = "gmm_fuser"):
   return contextlib.nullcontext() if use_upstream else mock.patch.object(ops, attr, None)
 
 
+def _custom_call_blocks(hlo_text: str) -> list[str]:
+  """Extracts complete (possibly multi-line) custom-call ops from XLA HLO text."""
+  calls, buf, depth = [], [], 0
+  for line in hlo_text.splitlines():
+    if not buf:
+      if "custom-call" not in line:
+        continue
+      buf.append(line)
+      depth = line.count("{") - line.count("}")
+    else:
+      buf.append(line)
+      depth += line.count("{") - line.count("}")
+    if depth <= 0:
+      calls.append("\n".join(buf))
+      buf, depth = [], 0
+  if buf:
+    calls.append("\n".join(buf))
+  return calls
+
+
 def _assert_distinct_hlo(runner, *args):
-  hlo_new = runner.lower(True, *args).compile().as_text()
-  hlo_fork = runner.lower(False, *args).compile().as_text()
-  cc_new = [line for line in hlo_new.splitlines() if "custom-call" in line]
-  cc_fork = [line for line in hlo_fork.splitlines() if "custom-call" in line]
-  logging.info("HLO custom-call upstream=%s | fork=%s", cc_new, cc_fork)
+  lower_new = runner.lower(True, *args)
+  lower_fork = runner.lower(False, *args)
+  assert lower_new.as_text() != lower_fork.as_text(), "Expected upstream and forked routes to lower distinct HLO"
+  comp_new = lower_new.compile()
+  comp_fork = lower_fork.compile()
+  cc_new = _custom_call_blocks(comp_new.as_text())
+  cc_fork = _custom_call_blocks(comp_fork.as_text())
+  logging.info("HLO custom-call count upstream=%d | fork=%d", len(cc_new), len(cc_fork))
   assert (
       cc_new and cc_fork and cc_new != cc_fork
   ), f"Expected upstream and forked routes to lower distinct custom calls: upstream={cc_new} vs fork={cc_fork}"
+  return comp_new, comp_fork
 
 
 class UpstreamTokamaxDispatchTest(parameterized.TestCase):
@@ -110,8 +134,11 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       },
       {"testcase_name": "3d_fused_heuristic", "args": (3, False, False, _HEUR, False), "want": "fork"},
       {"testcase_name": "tail_chunks", "args": (3, False, False, _TILES, True), "want": "fork"},
-      {"testcase_name": "2d_only", "args": (2, False, False, _TILES, False), "want": "fork"},
-      {"testcase_name": "2d_only_2d_ps", "args": (2, False, True, _TILES, False), "want": "fork"},
+      {"testcase_name": "2d_only", "args": (2, False, False, _TILES, False), "want": "upstream"},
+      {"testcase_name": "2d_only_2d_ps", "args": (2, False, True, _TILES, False), "want": "upstream"},
+      {"testcase_name": "2d_heuristic", "args": (2, False, False, _HEUR, False), "want": "fork"},
+      {"testcase_name": "2d_ps_heuristic", "args": (2, False, True, _HEUR, False), "want": "fork"},
+      {"testcase_name": "2d_tail_chunks", "args": (2, False, False, _TILES, True), "want": "fork"},
   )
   def test_gmm_route(self, args, want: str, k_dim: int | None = None):
     self.assertEqual(ops._gmm_route(*args, k_dim=k_dim), want)  # pylint: disable=protected-access
@@ -131,7 +158,11 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       {"testcase_name": "fuser", "lhs_shape": (512, 8, 128), "want": "fuser"},
       {"testcase_name": "upstream", "lhs_shape": (512, 8, 128), "out_is_3d": True, "ps_3d": True, "want": "upstream"},
       {"testcase_name": "heuristic", "lhs_shape": (512, 8, 128), "out_is_3d": True, "tile_info": _HEUR, "want": "fork"},
-      {"testcase_name": "fork_2d", "lhs_shape": (512, 1024), "want": "fork"},
+      {"testcase_name": "upstream_2d", "lhs_shape": (512, 1024), "want": "upstream"},
+      {"testcase_name": "upstream_2d_ps", "lhs_shape": (512, 1024), "has_ps": True, "want": "upstream"},
+      {"testcase_name": "heuristic_2d", "lhs_shape": (512, 1024), "tile_info": _HEUR, "want": "fork"},
+      {"testcase_name": "tail_chunks_2d", "lhs_shape": (512, 1024), "tail_chunks": True, "want": "fork"},
+      {"testcase_name": "hide_upstream_2d", "lhs_shape": (512, 1024), "hide_fuser": True, "want": "fork"},
       {"testcase_name": "hide_fuser", "lhs_shape": (512, 8, 128), "hide_fuser": True, "want": "fork"},
   )
   def test_call_gmm_v2_wiring(
@@ -140,13 +171,15 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       want: str,
       out_is_3d: bool = False,
       ps_3d: bool = False,
+      has_ps: bool = False,
       hide_fuser: bool = False,
+      tail_chunks: bool = False,
       tile_info=_TILES,
   ):
     out_shape = (512, 2, 128) if out_is_3d else (512, 256)
     lhs, rhs = jnp.ones(lhs_shape, jnp.bfloat16), jnp.ones((2, 1024, 256), jnp.bfloat16)
     gs = jnp.array([256, 256], jnp.int32)
-    ps = jnp.ones(out_shape, jnp.bfloat16) if ps_3d else None
+    ps = jnp.ones(out_shape, jnp.bfloat16) if (ps_3d or has_ps) else None
     zero_2d = jnp.zeros((512, 256), jnp.bfloat16)
     # Stand-in Tokamax modules: tests the routing and argument wiring on any tokamax version (GitHub CPU CI
     # pins tokamax==0.0.12, which predates gmm_fuser). Kernel numerics are covered by the TPU parity tests.
@@ -170,6 +203,7 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
           tile_info=tile_info,
           preferred_element_type=jnp.bfloat16,
           out_is_3d=out_is_3d,
+          tail_chunks=tail_chunks,
       )
     self.assertEqual(out.shape, out_shape)
     if want == "fuser":
@@ -181,7 +215,11 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     elif want == "upstream":
       up_gmm.gmm_v2.assert_called_once()
       self.assertEqual(up_gmm.gmm_v2.call_args.kwargs["lhs"].shape, (512, 1024))
-      self.assertEqual(up_gmm.gmm_v2.call_args.kwargs["partial_sum"].shape, (512, 256))
+      ps_kw = up_gmm.gmm_v2.call_args.kwargs["partial_sum"]
+      if ps is not None:
+        self.assertEqual(ps_kw.shape, (512, 256))
+      else:
+        self.assertIsNone(ps_kw)
       fork.assert_not_called()
     else:
       fork.assert_called_once()
@@ -218,8 +256,10 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       },
       {"testcase_name": "3d_heuristic", "args": (3, 2, False, _HEUR), "want": "fork"},
       {"testcase_name": "3d_ps_heuristic", "args": (3, 2, True, _HEUR), "want": "fork"},
-      {"testcase_name": "2d_only", "args": (2, 2, False, _TILES), "want": "fork"},
-      {"testcase_name": "2d_only_2d_ps", "args": (2, 2, True, _TILES), "want": "fork"},
+      {"testcase_name": "2d_only", "args": (2, 2, False, _TILES), "want": "upstream"},
+      {"testcase_name": "2d_only_2d_ps", "args": (2, 2, True, _TILES), "want": "upstream"},
+      {"testcase_name": "2d_heuristic", "args": (2, 2, False, _HEUR), "want": "fork"},
+      {"testcase_name": "2d_ps_heuristic", "args": (2, 2, True, _HEUR), "want": "fork"},
   )
   def test_tgmm_route(self, args, want: str, k_dim: int | None = None, n_dim: int | None = None):
     self.assertEqual(ops._tgmm_route(*args, k_dim=k_dim, n_dim=n_dim), want)  # pylint: disable=protected-access
@@ -228,7 +268,10 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       {"testcase_name": "fuser", "lhs_3d": True, "want": "fuser"},
       {"testcase_name": "upstream", "lhs_3d": True, "has_ps": True, "want": "upstream"},
       {"testcase_name": "heuristic", "lhs_3d": True, "heuristic": True, "want": "fork"},
-      {"testcase_name": "fork_2d", "want": "fork"},
+      {"testcase_name": "upstream_2d", "want": "upstream"},
+      {"testcase_name": "upstream_2d_ps", "has_ps": True, "want": "upstream"},
+      {"testcase_name": "heuristic_2d", "heuristic": True, "want": "fork"},
+      {"testcase_name": "hide_upstream_2d", "hide_fuser": True, "want": "fork"},
       {"testcase_name": "hide_fuser", "lhs_3d": True, "hide_fuser": True, "want": "fork"},
   )
   def test_call_tgmm_v2_wiring(
@@ -275,6 +318,11 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     elif want == "upstream":
       up_tgmm.tgmm_v2.assert_called_once()
       self.assertEqual(up_tgmm.tgmm_v2.call_args.kwargs["lhs"].shape, (512, 1024))
+      ps_kw = up_tgmm.tgmm_v2.call_args.kwargs["partial_sum"]
+      if has_ps:
+        self.assertEqual(ps_kw.shape, (2, 1024, 256))
+      else:
+        self.assertIsNone(ps_kw)
       fork.assert_not_called()
     else:
       fork.assert_called_once()
@@ -282,6 +330,7 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
   def test_call_gmm_and_tgmm_jit_fuser_and_disable_qwix_interception(self):
     """Verifies CPU-side that fuser calls are wrapped in jax.jit and Qwix interception is disabled."""
     lhs_3d = jnp.ones((64, 8, 128), jnp.bfloat16)
+    lhs_2d = jnp.ones((64, 1024), jnp.bfloat16)
     rhs_gmm = jnp.ones((2, 1024, 256), jnp.bfloat16)
     rhs_tgmm = jnp.ones((64, 256), jnp.bfloat16)
     gs = jnp.array([32, 32], jnp.int32)
@@ -316,7 +365,7 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
           preferred_element_type=jnp.bfloat16,
       )
       y_up = ops._call_gmm_v2(  # pylint: disable=protected-access
-          lhs=lhs_3d,
+          lhs=lhs_2d,
           rhs=rhs_gmm,
           group_sizes=gs,
           partial_sum=jnp.zeros((64, 256), jnp.bfloat16),
@@ -335,7 +384,19 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
           tiling=tiling,
           use_gmm_v2_heuristic_tiling=False,
       )
-      return y_fuser, y_up, dw_fuser
+      dw_up = ops._call_tgmm_v2(  # pylint: disable=protected-access
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          rhs_scale=None,
+          group_offset=None,
+          partial_sum=None,
+          preferred_element_type=jnp.bfloat16,
+          tiling=tiling,
+          use_gmm_v2_heuristic_tiling=False,
+      )
+      return y_fuser, y_up, dw_fuser, dw_up
 
     intercepted = qwix_interception.wrap_func_intercepted(
         _run,
@@ -353,21 +414,22 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
         mock.patch.object(ops, "op_fusion", fusion),
         mock.patch.object(ops.jax, "jit", wraps=jax.jit) as jit_spy,
     ):
-      y_fuser, y_up, dw_fuser = intercepted()
+      y_fuser, y_up, dw_fuser, dw_up = intercepted()
       # Second eager call with identical static args must hit the lru_cache instead of re-jitting.
-      y_fuser_2, _, dw_fuser_2 = intercepted()
+      y_fuser_2, _, dw_fuser_2, _ = intercepted()
 
     self.assertEqual(y_fuser.shape, (64, 256))
     self.assertEqual(y_fuser_2.shape, (64, 256))
     self.assertEqual(y_up.shape, (64, 256))
     self.assertEqual(dw_fuser.shape, (2, 1024, 256))
     self.assertEqual(dw_fuser_2.shape, (2, 1024, 256))
+    self.assertEqual(dw_up.shape, (2, 1024, 256))
     self.assertEqual(jit_spy.call_count, 2)
 
 
 @pytest.mark.tpu_only
 class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
-  """TPU parity tests: PR A upstream GMM routes vs forked pallas_mosaic_tpu_v2_gmm_kernel."""
+  """TPU parity tests: upstream Tokamax GMM/TGMM routes vs forked pallas_mosaic_tpu_v2 kernels."""
 
   def setUp(self):
     super().setUp()
@@ -433,8 +495,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
               fuse_3d_dlhs_ps=True,
           )[0]
 
-      _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
-      y_new, y_fork = runner(True, lhs_in, rhs_in, ps_in), runner(False, lhs_in, rhs_in, ps_in)
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in, ps_in), comp_fork(lhs_in, rhs_in, ps_in)
     else:
 
       @functools.partial(jax.jit, static_argnames=("use_upstream",))
@@ -444,8 +506,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
               a, b, gs, jnp.bfloat16, tiling, use_tokamax_backend=True, use_gmm_v2=True, out_is_3d=(path == "3d_out")
           )
 
-      _assert_distinct_hlo(runner, lhs_in, rhs_in)
-      y_new, y_fork = runner(True, lhs_in, rhs_in), runner(False, lhs_in, rhs_in)
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in), comp_fork(lhs_in, rhs_in)
 
     got, want = y_new.astype(jnp.float32), y_fork.astype(jnp.float32)
     self.assertEqual(y_new.shape, y_fork.shape)
@@ -505,9 +567,9 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
         out, vjp = jax.vjp(fwd, x_in, w0_in, w1_in, wo_in)
         return out, vjp(dout)
 
-    _assert_distinct_hlo(runner, xq3, w0, w1, wo)
-    out_new, grads_new = runner(True, xq3, w0, w1, wo)
-    out_fork, grads_fork = runner(False, xq3, w0, w1, wo)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, xq3, w0, w1, wo)
+    out_new, grads_new = comp_new(xq3, w0, w1, wo)
+    out_fork, grads_fork = comp_fork(xq3, w0, w1, wo)
     np.testing.assert_array_equal(out_new.astype(jnp.float32), out_fork.astype(jnp.float32))
     if use_qwix:
       dx_n = grads_new[0].qvalue.astype(jnp.float32) * grads_new[0].scale
@@ -540,8 +602,8 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
             c, a, gs, None, g, jnp.float32, tiling, False, partial_sum=p
         )
 
-    _assert_distinct_hlo(runner, dout_in, lhs3_in, ps_in)
-    y_new, y_fork = runner(True, dout_in, lhs3_in, ps_in), runner(False, dout_in, lhs3_in, ps_in)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, dout_in, lhs3_in, ps_in)
+    y_new, y_fork = comp_new(dout_in, lhs3_in, ps_in), comp_fork(dout_in, lhs3_in, ps_in)
     if dtype == "bf16":
       np.testing.assert_array_equal(y_new, y_fork)
     else:
@@ -599,9 +661,9 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
         outs, vjp = jax.vjp(fwd, x_in, wi_in, wo_in)
         return outs, vjp(tuple(_to3d(c) for c in douts))
 
-    _assert_distinct_hlo(runner, xq3, wi, wo)
-    outs_new, grads_new = runner(True, xq3, wi, wo)
-    outs_fork, grads_fork = runner(False, xq3, wi, wo)
+    comp_new, comp_fork = _assert_distinct_hlo(runner, xq3, wi, wo)
+    outs_new, grads_new = comp_new(xq3, wi, wo)
+    outs_fork, grads_fork = comp_fork(xq3, wi, wo)
     for o_n, o_f in zip(outs_new, outs_fork):
       np.testing.assert_array_equal(o_n.astype(jnp.float32), o_f.astype(jnp.float32))
     if use_qwix:
@@ -650,8 +712,10 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
     self.assertEqual(dx_out.shape, (m, d))
     self.assertEqual(dw_out.shape, (g, d, f))
 
-  def test_qwix_interception_disabled_inside_tokamax_v2(self):
+  @parameterized.parameters(("3d", True), ("2d", False))
+  def test_qwix_interception_disabled_inside_tokamax_v2(self, layout: str, use_3d: bool):
     """Qwix must not intercept dot_general/matmul inside Tokamax pl.kernel GMM/TGMM."""
+    del layout
     m, d, f, g = 256, 2048, 512, 4
     gs = jnp.array([64, 64, 64, 64], jnp.int32)
     k0, k1 = jax.random.split(jax.random.key(61), 2)
@@ -675,7 +739,7 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
 
     def loss_fn(a, b):
       y = ops.gmm(
-          _to3d(a),
+          _to3d(a) if use_3d else a,
           b,
           gs,
           tiling=tiling,
@@ -694,7 +758,7 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
                 "jax.lax.dot_general": bad_dot_general,
                 "jax.numpy.matmul": bad_dot_general,
             },
-            id="bad_qwix_dot",
+            id=f"bad_qwix_dot_{use_3d}",
         ),
         disable_jit=False,
     )
@@ -702,6 +766,221 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
     self.assertTrue(np.isfinite(float(val)))
     self.assertEqual(dx.shape, (m, d))
     self.assertEqual(dw.shape, (g, d, f))
+
+  @parameterized.product(path=("2d_fwd", "2d_dlhs", "2d_dlhs_ps"), dtype=("bf16", "fp8"))
+  def test_gmm_2d_parity_vs_forked(self, path: str, dtype: str):
+    m, k, n, g = 2048, 2048, 1024, 4
+    gs = jnp.array([300, 0, 517, 700], jnp.int32)
+    tiling = (512, 1024, 1024) * 3
+    k0, k1, k2 = jax.random.split(jax.random.key(71), 3)
+    lhs_shape = (m, n) if path != "2d_fwd" else (m, k)
+    x_raw, w_raw = _rand(k0, lhs_shape, jnp.bfloat16), _rand(k1, (g, k, n), jnp.bfloat16, 0.05)
+
+    if dtype == "fp8":
+      xq = _q_fp8(x_raw, [])
+      wq = _q_fp8(w_raw, [] if path != "2d_fwd" else [0, 2])
+      lhs_in = (
+          x_raw if path == "2d_fwd" else qpl.QArray(qvalue=xq.qvalue, scale=xq.scale, zero_point=None, qtype=xq.qtype)
+      )
+      rhs_in = (
+          qpl.QArray(qvalue=wq.qvalue, scale=wq.scale, zero_point=None, qtype=jnp.float8_e4m3fn)
+          if path == "2d_fwd"
+          else wq.qvalue
+      )
+      dlhs_scale = wq.scale
+    else:
+      lhs_in, rhs_in, dlhs_scale = x_raw, w_raw, None
+
+    if path == "2d_fwd":
+
+      @functools.partial(jax.jit, static_argnames=("use_upstream",))
+      def runner(use_upstream: bool, a, b):
+        with _route_ctx(use_upstream, "tokamax_gmm_v2"):
+          return ops.gmm(a, b, gs, jnp.bfloat16, tiling, use_tokamax_backend=True, use_gmm_v2=True)
+
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in), comp_fork(lhs_in, rhs_in)
+    else:
+      ps_in = _rand(k2, (m, k), jnp.bfloat16, 0.1) if path == "2d_dlhs_ps" else None
+
+      @functools.partial(jax.jit, static_argnames=("use_upstream",))
+      def runner(use_upstream: bool, a, b, p):
+        with _route_ctx(use_upstream, "tokamax_gmm_v2"):
+          return ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
+              a,
+              b,
+              gs,
+              None,
+              jnp.bfloat16,
+              tiling,
+              False,
+              p,
+              lhs_scale=dlhs_scale,
+              fuse_dlhs_scale=True,
+              use_dlhs_transpose_rhs=True,
+          )[0]
+
+      comp_new, comp_fork = _assert_distinct_hlo(runner, lhs_in, rhs_in, ps_in)
+      y_new, y_fork = comp_new(lhs_in, rhs_in, ps_in), comp_fork(lhs_in, rhs_in, ps_in)
+
+    got, want = y_new.astype(jnp.float32), y_fork.astype(jnp.float32)
+    self.assertEqual(y_new.shape, y_fork.shape)
+    if dtype == "bf16":
+      np.testing.assert_array_equal(got, want)
+    else:
+      np.testing.assert_allclose(got, want, rtol=2e-2, atol=2e-2 * float(np.max(np.abs(want))))
+      self.assertLessEqual(float(np.mean(np.asarray(got) != np.asarray(want))), 1e-3)
+
+  @parameterized.product(has_ps=(False, True), dtype=("bf16", "fp8"))
+  def test_tgmm_2d_parity_vs_forked(self, has_ps: bool, dtype: str):
+    m, d, f, g = 2048, 2048, 1024, 4
+    gs, tiling = jnp.array([300, 0, 517, 700], jnp.int32), (512, 1024, 1024) * 3
+    k0, k1, k2 = jax.random.split(jax.random.key(81), 3)
+    dout_raw, lhs_raw = _rand(k0, (m, f), jnp.bfloat16), _rand(k1, (m, d), jnp.bfloat16)
+    if dtype == "fp8":
+      dq, xq = _q_fp8(dout_raw, []), _q_fp8(lhs_raw, [])
+      dout_in = qpl.QArray(qvalue=dq.qvalue, scale=dq.scale, zero_point=None, qtype=dq.qtype)
+      lhs_in = xq.qvalue
+    else:
+      dout_in, lhs_in = dout_raw, lhs_raw
+    ps_in = _rand(k2, (g, d, f), jnp.float32, 0.1) if has_ps else None
+
+    @functools.partial(jax.jit, static_argnames=("use_upstream",))
+    def runner(use_upstream: bool, c, a, p):
+      with _route_ctx(use_upstream, "tokamax_tgmm_v2"):
+        return ops._drhs_run_tokamax_v2(  # pylint: disable=protected-access
+            c, a, gs, None, g, jnp.float32, tiling, False, partial_sum=p
+        )
+
+    comp_new, comp_fork = _assert_distinct_hlo(runner, dout_in, lhs_in, ps_in)
+    y_new, y_fork = comp_new(dout_in, lhs_in, ps_in), comp_fork(dout_in, lhs_in, ps_in)
+    if dtype == "bf16":
+      np.testing.assert_array_equal(y_new, y_fork)
+    else:
+      np.testing.assert_allclose(y_new, y_fork, rtol=2e-2, atol=2e-2 * float(np.max(np.abs(y_fork))))
+
+  @parameterized.parameters("bf16", "fp8_accum_chunk")
+  def test_ops_gmm_2d_vjp_matches_forked(self, mode: str):
+    m, d, f, g = 2048, 2048, 1024, 4
+    gs = jnp.array([300, 0, 517, 700], jnp.int32)
+    k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(91), 5)
+    x = _rand(k0, (m, d), jnp.bfloat16)
+    w0 = _rand(k1, (g, d, f), jnp.bfloat16, 0.05)
+    w1 = _rand(k4, (g, d, f), jnp.bfloat16, 0.05)
+    wo = _rand(k2, (g, f, d), jnp.bfloat16, 0.05)
+    douts = [_rand(k, (m, d), jnp.bfloat16, 1e-2) for k in jax.random.split(k3, 2)]
+    tiling, use_qwix = (512, 1024, 1024) * 3, mode == "fp8_accum_chunk"
+    rule = None
+    x_in = x
+    if use_qwix:
+      rule = qwix.QtRule(
+          weight_qtype=jnp.float8_e4m3fn,
+          act_qtype=jnp.float8_e4m3fn,
+          bwd_qtype=jnp.float8_e4m3fn,
+          weight_calibration_method="fixed,-224,224",
+          act_calibration_method="fixed,-224,224",
+          bwd_calibration_method="fixed,0.00125",
+          disable_channelwise_axes=True,
+      )
+      x_in = _q_fp8(x, [])
+    common = {
+        "preferred_element_type": jnp.bfloat16,
+        "use_qwix_quantization": use_qwix,
+        "qwix_rule": rule,
+        "use_gmm_v2": True,
+        "use_tokamax_backend": True,
+        "use_dlhs_transpose_rhs": True,
+        "fuse_dlhs_scale": True,
+    }
+
+    @functools.partial(jax.jit, static_argnames=("use_upstream",))
+    def runner(use_upstream: bool, a_in, w0_in, w1_in, wo_in):
+      def chunk(a, b0, b1, bo, ret_rhs):
+        res0 = ops.gmm(a, b0, gs, tiling=tiling, return_lhs=True, return_rhs=ret_rhs, **common)
+        h0, a1, w0_q = res0 if ret_rhs else (*res0, b0)
+        res1 = ops.gmm(a1, b1, gs, tiling=tiling, return_rhs=ret_rhs, **common)
+        h1, w1_q = res1 if ret_rhs else (res1, b1)
+        act = (jax.nn.silu(h0.astype(jnp.float32)) * h1.astype(jnp.float32)).astype(jnp.bfloat16)
+        res2 = ops.gmm(act, bo, gs, tiling=tiling, return_rhs=ret_rhs, **common)
+        out, wo_q = res2 if ret_rhs else (res2, bo)
+        return out, (w0_q, w1_q, wo_q)
+
+      def fwd(a, b0, b1, bo):
+        out_a, (b0_q, b1_q, bo_q) = chunk(a, b0, b1, bo, True)
+        return out_a, chunk(a, b0_q, b1_q, bo_q, False)[0]
+
+      with _route_ctx(use_upstream, "tokamax_gmm_v2"):
+        outs, vjp = jax.vjp(fwd, a_in, w0_in, w1_in, wo_in)
+        return outs, vjp(tuple(douts))
+
+    comp_new, comp_fork = _assert_distinct_hlo(runner, x_in, w0, w1, wo)
+    outs_new, grads_new = comp_new(x_in, w0, w1, wo)
+    outs_fork, grads_fork = comp_fork(x_in, w0, w1, wo)
+    for o_n, o_f in zip(outs_new, outs_fork):
+      np.testing.assert_array_equal(o_n.astype(jnp.float32), o_f.astype(jnp.float32))
+    if use_qwix:
+      dx_n = grads_new[0].qvalue.astype(jnp.float32) * grads_new[0].scale
+      dx_f = grads_fork[0].qvalue.astype(jnp.float32) * grads_fork[0].scale
+      np.testing.assert_allclose(dx_n, dx_f, rtol=1e-2, atol=1e-2)
+      for g_n, g_f in zip(grads_new[1:], grads_fork[1:]):
+        np.testing.assert_allclose(g_n.astype(jnp.float32), g_f.astype(jnp.float32), rtol=1e-2, atol=1e-2)
+    else:
+      for g_n, g_f in zip(grads_new, grads_fork):
+        np.testing.assert_array_equal(g_n.astype(jnp.float32), g_f.astype(jnp.float32))
+
+  def test_ops_gmm_2d_ep_shard_map_parity(self):
+    devs = jax.devices()
+    mesh = jax.sharding.Mesh(np.array(devs), ("ep",))
+    local_g, m, d, f = 2, 1024, 1024, 512
+    global_g = len(devs) * local_g
+    per_group = m // global_g
+    gs = jnp.full((global_g,), per_group, jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(101), 3)
+    x = _rand(k0, (len(devs), m, d), jnp.bfloat16)
+    w = _rand(k1, (global_g, d, f), jnp.bfloat16, 0.05)
+    dout = _rand(k2, (len(devs), m, f), jnp.bfloat16, 1e-2)
+    tiling = (512, 1024, 512) * 3
+    x_spec = jax.sharding.PartitionSpec("ep", None, None)
+    w_spec = jax.sharding.PartitionSpec("ep", None, None)
+    dout_spec = jax.sharding.PartitionSpec("ep", None, None)
+
+    @functools.partial(jax.jit, static_argnames=("use_upstream",))
+    def runner(use_upstream: bool, x_arr, w_arr, dout_arr):
+      def step(a, b, c):
+        goff = jnp.atleast_1d(jax.lax.axis_index("ep") * local_g).astype(jnp.int32)
+
+        def fwd(a_in, b_in):
+          return ops.gmm(
+              a_in[0],
+              b_in,
+              gs,
+              jnp.bfloat16,
+              tiling,
+              group_offset=goff,
+              use_tokamax_backend=True,
+              use_gmm_v2=True,
+          )
+
+        y, vjp = jax.vjp(fwd, a, b)
+        da, db = vjp(c[0])
+        return y[None], da, db
+
+      shmap = jax.shard_map(
+          step,
+          mesh=mesh,
+          in_specs=(x_spec, w_spec, dout_spec),
+          out_specs=(x_spec, x_spec, w_spec),
+          check_vma=False,
+      )
+      with _route_ctx(use_upstream, "tokamax_gmm_v2"):
+        return shmap(x_arr, w_arr, dout_arr)
+
+    comp_new, comp_fork = _assert_distinct_hlo(runner, x, w, dout)
+    out_new, dx_new, dw_new = comp_new(x, w, dout)
+    out_fork, dx_fork, dw_fork = comp_fork(x, w, dout)
+    np.testing.assert_array_equal(out_new, out_fork)
+    np.testing.assert_array_equal(dx_new, dx_fork)
+    np.testing.assert_array_equal(dw_new, dw_fork)
 
 
 if __name__ == "__main__":

@@ -619,17 +619,14 @@ def _gmm_route(
   |------------------------------------------------------------------|------------|
   | tail_chunks=True or heuristic (callable) tile_info               | "fork"     |
   | 3D lhs, not partial_sum, explicit full_dim or aligned divisor    | "fuser"    |
-  | Remaining 3D calls (out_is_3d, 3D partial_sum, unaligned tile_k) | "upstream" |
-  | Plain 2D calls (lhs_ndim == 2, not out_is_3d, incl. 2D ps)       | "fork"     |
+  | Explicit-tile 2D, 3D out/partial_sum, or unaligned tile_k        | "upstream" |
   """
+  del out_is_3d  # Only tail_chunks, heuristic tiling, and fuser eligibility affect the route.
   if tail_chunks or callable(tile_info):
     return "fork"
   if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
     return "fuser"
-  if lhs_ndim == 3 or out_is_3d:
-    return "upstream"
-  # Plain 2D calls (including 2D partial_sum) stay on the fork until the forked kernels are removed (b/560195193).
-  return "fork"
+  return "upstream"
 
 
 @functools.lru_cache(maxsize=64)
@@ -687,7 +684,7 @@ def _call_gmm_v2(
     out_is_3d: bool = False,
     tail_chunks: bool = False,
 ) -> jnp.ndarray:
-  """Routes 3D GMM paths through upstream Tokamax gmm_fuser / gmm_v2 when available."""
+  """Routes GMM v2 paths through upstream Tokamax gmm_fuser / gmm_v2 when available."""
   if (fuser := gmm_fuser) is not None and (up_gmm := tokamax_gmm_v2) is not None and (fusion := op_fusion) is not None:
     route = _gmm_route(
         lhs.ndim,
@@ -1545,14 +1542,14 @@ def _tgmm_route(
 
   | Condition                                                        | Route      |
   |------------------------------------------------------------------|------------|
-  | heuristic (callable) tile_info, or 2D lhs & 2D rhs               | "fork"     |
+  | heuristic (callable) tile_info                                   | "fork"     |
   | 3D lhs or rhs, not partial_sum, explicit aligned tiles           | "fuser"    |
-  | 3D lhs or rhs with explicit tiles + partial_sum / unaligned      | "upstream" |
+  | Explicit-tile 2D calls, 3D partial_sum, or unaligned tiles       | "upstream" |
   """
-  if callable(tile_info) or (lhs_ndim != 3 and rhs_ndim != 3):
-    # Plain 2D and heuristic calls stay on the fork until the forked kernels are removed (b/560195193).
+  if callable(tile_info):
+    # Heuristic tiling stays on the fork until the forked kernels are removed (b/589764835).
     return "fork"
-  if not has_partial_sum:
+  if (lhs_ndim == 3 or rhs_ndim == 3) and not has_partial_sum:
     lhs_ok = lhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_k, k_dim)
     rhs_ok = rhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_n, n_dim)
     if lhs_ok and rhs_ok:
@@ -1606,7 +1603,7 @@ def _call_tgmm_v2(
     tiling: tuple,
     use_gmm_v2_heuristic_tiling: bool,
 ) -> jnp.ndarray:
-  """Routes 3D DRHS TGMM through upstream Tokamax gmm_fuser / tgmm_v2 when available."""
+  """Routes DRHS TGMM v2 paths through upstream Tokamax gmm_fuser / tgmm_v2 when available."""
   explicit_tiles = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
   tile_info = tgmm_v2.calculate_tgmm_tiling if use_gmm_v2_heuristic_tiling else explicit_tiles
   if (
