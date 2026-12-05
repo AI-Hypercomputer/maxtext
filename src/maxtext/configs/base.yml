@@ -1264,6 +1264,11 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 grain_index_storage_option: null
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 grain_use_elastic_iterator: false # For elastic training, set to this true and packing=false
+# Virtual shards (K) for Grain's IterDataset ElasticIterator (packing or mixtures; unused otherwise). Checkpoints
+# restore onto at most K hosts (= chips / chips_per_host, or 1 if head-node Pathways). 0 (auto) uses the full
+# JobSet host count (Pathways elastic) or current hosts; set K >= max hosts if resuming later on more hosts/slices.
+# Keep K near max hosts: each host runs ceil(K / hosts) reader threads per mixture dataset.
+grain_elastic_num_shards: 0
 # Megatron-LM indexed datasets (grain_file_type=mmap or mmap_npy).
 mmap_eod_id: 0 # must match the EOD token written during Megatron preprocessing
 blend_cache_dir: '' # optional runtime cache for multi-dataset mmap_npy global blend indices

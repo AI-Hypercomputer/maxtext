@@ -3766,6 +3766,16 @@ class GrainDataset(BaseModel):
           "Applies to training only; eval always uses a standard (non-elastic) iterator."
       ),
   )
+  grain_elastic_num_shards: NonNegativeInt = Field(
+      0,
+      description=(
+          "Virtual shards (`K`) for Grain's `IterDataset` `ElasticIterator` (packing or mixtures; unused otherwise)."
+          " Checkpoints restore onto at most `K` data-loading hosts (`chips / chips_per_host` for McJAX and colocated"
+          " Pathways, `1` for head-node Pathways). `0` (auto) uses the JobSet's full host count on Pathways elastic"
+          " runs or current hosts otherwise; set `K >= max hosts` when starting small and resuming later on more"
+          " hosts/slices. Keep `K` near max hosts: each host runs `ceil(K / hosts)` threads per mixture dataset."
+      ),
+  )
   grain_worker_count: int = Field(1, description="Number of workers for Grain data loading.")
   grain_per_worker_buffer_size: int = Field(1, description="Per-worker buffer size for Grain train data loading.")
   grain_worker_count_eval: int = Field(1, description="Number of workers for Grain eval data loading.")
