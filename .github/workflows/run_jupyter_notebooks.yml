@@ -54,6 +54,7 @@ jobs:
         with:
           ref: ${{ inputs.maxtext_sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Determine Notebook List
         id: list
@@ -72,7 +73,6 @@ jobs:
 
           SELECTED=()
           if [ "${GITHUB_EVENT_NAME}" == "pull_request" ] && [ -n "${GITHUB_BASE_REF}" ]; then
-            git fetch origin "${GITHUB_BASE_REF}" --depth=50 2>/dev/null || true
             while IFS= read -r file; do
               if [[ -n "$file" && -f "$file" ]]; then
                 name=$(basename "$file")
