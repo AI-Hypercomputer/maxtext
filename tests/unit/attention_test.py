@@ -1660,8 +1660,10 @@ class HCAStaticMaskTest(unittest.TestCase):
     query = jnp.zeros((1, 512, 1, 128))
     key = jnp.zeros((1, 640, 1, 128))
     with (
+        # The kernel's shard_map spec comes from `manual_sharding_spec`, which takes a sharding on a real mesh.
+        unittest.mock.patch.object(op, "mesh", Mesh(np.array(jax.devices()[:1]), ("context",))),
         unittest.mock.patch.object(op, "_maybe_shard_with_pspec", side_effect=lambda x, p: x),
-        unittest.mock.patch.object(op, "_logical_to_mesh_axes", return_value=(None,)),
+        unittest.mock.patch.object(op, "_logical_to_mesh_axes", return_value=PartitionSpec(None)),
         unittest.mock.patch.object(
             jax, "shard_map", side_effect=lambda f, **kwargs: (lambda *args, **kw: (jnp.zeros_like(query), None))
         ),
@@ -1750,6 +1752,75 @@ class HCAStaticMaskTest(unittest.TestCase):
       op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, compress_ratio=None)
     with self.assertRaisesRegex(ValueError, "compress_ratio must be provided for AttentionType.COMPRESSED"):
       op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, compress_ratio=0)
+
+
+class TokamaxAllGatherKernelSpecTest(parameterized.TestCase):
+  """Checks the shard_map spec of the Tokamax Splash kernel on the all-gather context-parallel path."""
+
+  @parameterized.named_parameters(
+      ("local_sliding", AttentionType.LOCAL_SLIDING, False),
+      ("local_sliding_load_balance", AttentionType.LOCAL_SLIDING, True),
+      ("chunk", AttentionType.CHUNK, False),
+      ("chunk_load_balance", AttentionType.CHUNK, True),
+  )
+  def test_partial_mask_blocks_stay_replicated(self, attention_type, load_balance):
+    """`partial_mask_blocks` stays replicated while the rest of the mask metadata follows the query shards.
+
+    `CausalMask & LocalMask` and `CausalMask & ChunkedCausalMask` have no `mask_function`, so the kernel carries the
+    deduplicated partial blocks of the whole mask, and `mask_next` indexes them globally.
+    """
+    if len(jax.devices()) < 2:
+      self.skipTest("Requires at least 2 devices for a context mesh.")
+    block_names = ("q", "kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute", "q_dq", "kv_dq")
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_tokamax_all_gather_kernel_spec",
+        enable_checkpointing=False,
+        per_device_batch_size=1.0,
+        attention="flash",
+        use_tokamax_splash=True,
+        context_parallel_strategy="all_gather",
+        ici_context_parallelism=2,
+        context_parallel_load_balance=load_balance,
+        max_target_length=1024,
+        sliding_window_size=128,
+        chunk_attn_window_size=192,
+        **{f"sa_block_{name}": 128 for name in block_names},
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    shard_map_kwargs = {}
+
+    def fake_shard_map(f, **kwargs):
+      del f
+      shard_map_kwargs.update(kwargs)
+      return lambda query, *args: (jnp.zeros_like(query), None)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      op = AttentionOp(
+          config=cfg,
+          mesh=mesh,
+          attention_kernel="flash",
+          max_target_length=cfg.max_target_length,
+          num_query_heads=4,
+          num_kv_heads=4,
+          attention_type=attention_type,
+          sliding_window_size=cfg.sliding_window_size,
+          chunk_attn_window_size=cfg.chunk_attn_window_size,
+      )
+      q_seq_spec = op._logical_to_mesh_axes((Q_LENGTH,))  # pylint: disable=protected-access
+      query = jnp.zeros((cfg.global_batch_size_to_train_on, cfg.max_target_length, 4, 128), jnp.bfloat16)
+      with mock.patch.object(jax, "shard_map", side_effect=fake_shard_map):
+        op.tpu_flash_attention(query, query, query, None, model_mode=MODEL_MODE_TRAIN)
+
+    kernel_specs = [
+        spec
+        for spec in shard_map_kwargs["in_specs"]
+        if isinstance(spec, attention_op.tokamax_splash_kernel.SplashAttentionKernel)
+    ]
+    self.assertLen(kernel_specs, 1, msg="The kernel's in_spec must come from `manual_sharding_spec`, one per leaf.")
+    for mask_info in (kernel_specs[0].fwd_mask_info, kernel_specs[0].dkv_mask_info):
+      self.assertEqual(mask_info.partial_mask_blocks, PartitionSpec())
+      self.assertEqual(mask_info.block_mask, q_seq_spec)
 
 
 class AttentionTypeResolutionTest(unittest.TestCase):
@@ -3495,14 +3566,16 @@ class AttentionTest(parameterized.TestCase):
 
     self.assertTrue(jax.numpy.allclose(output_shared, output_no_share, rtol=1e-04, atol=1e-04, equal_nan=False))
 
-  def _get_cp_generic_ref(self, dtype, max_target_length, packing, need_grad=False, **overrides):
+  def _get_cp_generic_ref(self, dtype, max_target_length, packing, need_grad=False, layer_kwargs=None, **overrides):
     """Returns cached (lnx, decoder_segment_ids, decoder_positions, generic_state, output, grad) for dot_product.
 
     `overrides` (e.g. head counts or attention_type) are applied to the reference config so its weights match the CP
-    module's.
+    module's. `layer_kwargs` (e.g. `attention_type` and `sliding_window_size` for a sliding-window layer) are passed
+    to the reference `Attention` layer.
     """
+    layer_kwargs = layer_kwargs or {}
     cache = getattr(self.__class__, "_cp_generic_cache", {})
-    key = (str(dtype), max_target_length, packing, tuple(sorted(overrides.items())))
+    key = (str(dtype), max_target_length, packing, tuple(sorted(layer_kwargs.items())), tuple(sorted(overrides.items())))
     entry = cache.get(key)
     if entry is None:
       cfg_ref = (
@@ -3536,6 +3609,7 @@ class AttentionTest(parameterized.TestCase):
           dtype=dtype,
           dropout_rate=cfg_ref.dropout_rate,
           rngs=nnx.Rngs(params=0, dropout=jax.random.PRNGKey(42)),
+          **layer_kwargs,
       )
       generic_state = nnx.state(attention_as_mha_generic)
       entry = {
@@ -3753,6 +3827,150 @@ class AttentionTest(parameterized.TestCase):
         ),
         msg="Logits from packed generic dot product and packed flash attention + all-gather context parallelism "
         f"are not close. context_parallel_load_balance={context_parallel_load_balance}.",
+    )
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "local_sliding_cp2",
+          "attention_type": AttentionType.LOCAL_SLIDING,
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": False,
+          "packing": False,
+      },
+      {
+          "testcase_name": "local_sliding_cp2_load_balance",
+          "attention_type": AttentionType.LOCAL_SLIDING,
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": True,
+          "packing": False,
+      },
+      {
+          "testcase_name": "local_sliding_cp4_load_balance_packed",
+          "attention_type": AttentionType.LOCAL_SLIDING,
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "packing": True,
+      },
+      {
+          "testcase_name": "chunk_cp2",
+          "attention_type": AttentionType.CHUNK,
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": False,
+          "packing": False,
+      },
+      {
+          "testcase_name": "chunk_cp4_load_balance",
+          "attention_type": AttentionType.CHUNK,
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "packing": False,
+      },
+  )
+  @pytest.mark.tpu_only
+  def test_tpu_flash_attention_all_gather_context_parallel_local_masks_grad(
+      self,
+      attention_type,
+      ici_context_parallelism,
+      context_parallel_load_balance,
+      packing,
+  ):
+    """Tests output and input-gradient parity with dot_product for sliding-window and chunk layers on the Tokamax
+    all-gather CP path.
+
+    Their masks (`CausalMask & LocalMask`, `CausalMask & ChunkedCausalMask`) have no `mask_function`, so the kernel
+    carries `partial_mask_blocks`, which must stay replicated across the context shards.
+    """
+    if attention_type == AttentionType.LOCAL_SLIDING:
+      window_overrides = {"sliding_window_size": 128}
+    else:
+      window_overrides = {"chunk_attn_window_size": 192}
+    cfg_cp = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        **self.config_arguments,
+        **window_overrides,
+        attention="flash",
+        context_parallel_strategy="all_gather",
+        context_parallel_load_balance=context_parallel_load_balance,
+        ici_context_parallelism=ici_context_parallelism,
+        use_tokamax_splash=True,
+        use_jax_splash=False,
+        packing=packing,
+        dtype="float32",
+    )
+    layer_kwargs = {"attention_type": attention_type, "sliding_window_size": cfg_cp.sliding_window_size or None}
+    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
+    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
+    lnx, decoder_segment_ids, decoder_positions, generic_state, generic_output, generic_grad = self._get_cp_generic_ref(
+        cfg_cp.dtype,
+        cfg_cp.max_target_length,
+        packing=packing,
+        need_grad=True,
+        layer_kwargs=layer_kwargs,
+        **window_overrides,
+    )
+
+    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      attention_flash_cp = Attention(
+          config=cfg_cp,
+          num_query_heads=cfg_cp.num_query_heads,
+          num_kv_heads=cfg_cp.num_kv_heads,
+          head_dim=cfg_cp.head_dim,
+          max_target_length=cfg_cp.max_target_length,
+          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
+          inputs_q_shape=lnx.shape,
+          inputs_kv_shape=lnx.shape,
+          mesh=mesh_cp,
+          attention_kernel="flash",
+          dtype=cfg_cp.dtype,
+          dropout_rate=cfg_cp.dropout_rate,
+          model_mode=MODEL_MODE_PREFILL,
+          rngs=self.nnx_rng,
+          **layer_kwargs,
+      )
+    nnx.update(attention_flash_cp, generic_state)
+    flash_gdef, flash_state = nnx.split(attention_flash_cp)
+
+    def flash_loss(state_in, x_in, seg_in, pos_in):
+      if context_parallel_load_balance:
+        x_in, seg_in, pos_in = (
+            max_utils.reorder_sequence(t, cp_size=ici_context_parallelism) for t in (x_in, seg_in, pos_in)
+        )
+      output, _ = nnx.merge(flash_gdef, state_in)(
+          x_in,
+          x_in,
+          decoder_segment_ids=seg_in,
+          inputs_positions=pos_in,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      (_, flash_output), flash_grad = jax.jit(jax.value_and_grad(flash_loss, argnums=1, has_aux=True))(
+          flash_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance:
+      flash_output = max_utils.reorder_sequence(
+          tensor=flash_output, cp_size=ici_context_parallelism, seq_dim=1, to_contiguous=True
+      )
+    flash_output = jax.device_get(flash_output)
+    flash_grad = jax.device_get(flash_grad)
+
+    test_case = (
+        f"attention_type={attention_type}, ici_context_parallelism={ici_context_parallelism}, "
+        f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}."
+    )
+    self.assertTrue(
+        jax.numpy.allclose(generic_output, flash_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="Logits from generic dot product and flash attention + all-gather context parallelism are not close. "
+        + test_case,
+    )
+    # The input gradients peak near 3e-5, and Tokamax's default f32 matmul precision leaves errors around 1e-7 on them
+    # even without context parallelism, so atol=1e-7 trips on single small entries.
+    self.assertTrue(
+        jax.numpy.allclose(generic_grad, flash_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
+        msg="Input gradients from generic dot product and flash attention + all-gather context parallelism are not "
+        "close. " + test_case,
     )
 
   @parameterized.named_parameters(
