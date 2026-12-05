@@ -22,7 +22,7 @@ import jax
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import layout
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 Layout = layout.Format
 if jax.__version_info__ >= (0, 6, 3):
@@ -36,6 +36,7 @@ from maxtext.common.common_types import (
     Array,
     AxisIdxes,
     AxisNames,
+    BATCH,
     BATCH_ATTN,
     CACHE_BATCH,
     CACHE_BATCH_PREFILL,
@@ -49,6 +50,7 @@ from maxtext.common.common_types import (
     DType,
     EMBED,
     HEAD,
+    Q_LENGTH,
     Q_LORA_UP_PROJ,
     KV_BATCH,
     KV_HEAD,
@@ -71,11 +73,148 @@ from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.inference import kvcache
 from maxtext.inference.kvcache import KVQuant
-from maxtext.utils.sharding import create_sharding
+from maxtext.utils.sharding import (
+    create_sharding,
+    get_logical_axis_rules,
+    logical_to_mesh_axes,
+    mesh_axes_for_dim,
+)
 from maxtext.utils.globals import EPS
 from maxtext.utils import index_share_utils
 
 PLACEHOLDER_SEQ_LEN = 1
+
+# KV sequence axis is partitioned into 128-token (power-of-2) tiles matching TPU's 128-lane width.
+_INDEXER_KV_TILE_SIZE = 128
+_INDEXER_KV_TILE_SHIFT = _INDEXER_KV_TILE_SIZE.bit_length() - 1
+_INDEXER_KV_TILE_MASK = _INDEXER_KV_TILE_SIZE - 1
+# Soft TPU VMEM target for bf16 tile/offset one-hot indicators per query chunk; falls back to
+# block_q=1 when a single query's indicators exceed this budget (e.g. kv_len > 245,760 at K=2048).
+_INDEXER_MASK_VMEM_TARGET_BYTES = 8 * 1024 * 1024
+_INDEXER_MASK_Q_BLOCK_CANDIDATES = (64, 32, 16, 8, 4, 2, 1)
+
+
+def _select_query_block_size(num_kv_tiles: int, k_len: int) -> int:
+  """Picks the largest query chunk size whose bf16 indicators fit the TPU VMEM target (min 1)."""
+  bytes_per_query = jnp.dtype(jnp.bfloat16).itemsize * k_len * (num_kv_tiles + _INDEXER_KV_TILE_SIZE)
+  for candidate in _INDEXER_MASK_Q_BLOCK_CANDIDATES:
+    if candidate * bytes_per_query <= _INDEXER_MASK_VMEM_TARGET_BYTES:
+      return candidate
+  return _INDEXER_MASK_Q_BLOCK_CANDIDATES[-1]
+
+
+def _reconstruct_indexer_mask_radix_mxu(
+    topk_indices: Array,
+    kv_len: int,
+    *,
+    dtype: DType,
+    batch_shards: int = 1,
+    q_shards: int = 1,
+) -> Array:
+  """Reconstructs a dense `[batch, q_len, kv_len]` sparse attention mask via 2D KV-tile MXU matmul.
+
+  Partitions the KV axis into tiles of `_INDEXER_KV_TILE_SIZE` (128) tokens so each index `s` maps to
+  `(tile_idx, offset_idx) = (s // 128, s % 128)`. Contracting K-minor one-hot indicators
+  `[..., num_kv_tiles, K]` and `[..., 128, K]` on the MXU counts hits per `(tile, offset)` without
+  slow VPU scatter. Queries are chunked via `jax.lax.map` targeting `_INDEXER_MASK_VMEM_TARGET_BYTES`
+  (8 MiB; falls back to `block_q=1` for very long contexts) while keeping `(batch_shards, q_shards)`
+  inside the mapped body so reconstruction stays device-local with zero cross-device collectives.
+
+  Args:
+    topk_indices: Integer selected KV indices of shape `[batch, q_len, k_len]`. Negative indices in
+      `[-kv_len, -1]` wrap once by `+kv_len` (matching JAX scatter semantics); out-of-range indices
+      are ignored.
+    kv_len: Key/value sequence length.
+    dtype: Output mask dtype (`0.0` at selected positions, `DEFAULT_MASK_VALUE` elsewhere).
+    batch_shards: Number of mesh shards partitioning the `batch` axis (resolved from active
+      `logical_axis_rules`). Must be positive and divide `batch`.
+    q_shards: Number of mesh shards partitioning the `q_len` axis (resolved from active
+      `logical_axis_rules`). Must be positive and divide `q_len`.
+
+  Returns:
+    Mask array of shape `[batch, q_len, kv_len]` and `dtype`.
+  """
+  batch, q_len, k_len = topk_indices.shape
+  if batch_shards <= 0 or q_shards <= 0:
+    raise ValueError(f"batch_shards and q_shards must be positive, got {batch_shards=}, {q_shards=}.")
+  if batch % batch_shards != 0 or q_len % q_shards != 0:
+    raise ValueError(
+        f"Expected batch ({batch}) and q_len ({q_len}) to be divisible by "
+        f"batch_shards ({batch_shards}) and q_shards ({q_shards})."
+    )
+  selected_value = jnp.array(0.0, dtype=dtype)
+  masked_value = jnp.array(DEFAULT_MASK_VALUE, dtype=dtype)
+  if batch == 0 or q_len == 0 or kv_len == 0 or k_len == 0:
+    return jnp.full((batch, q_len, kv_len), masked_value, dtype=dtype)
+
+  num_kv_tiles = math.ceil(kv_len / _INDEXER_KV_TILE_SIZE)
+  block_q = _select_query_block_size(num_kv_tiles, k_len)
+
+  tile_ids = jnp.arange(num_kv_tiles, dtype=jnp.int32)
+  tile_offsets = jnp.arange(_INDEXER_KV_TILE_SIZE, dtype=jnp.int32)
+  padded_kv_len = num_kv_tiles * _INDEXER_KV_TILE_SIZE
+
+  def _chunk_to_mask(idx_chunk: Array) -> Array:
+    # Wrap negative indices once to match JAX scatter semantics (INT32_MIN stays negative/invalid).
+    idx = idx_chunk if idx_chunk.dtype == jnp.int32 else idx_chunk.astype(jnp.int32)
+    idx = jnp.where(idx < 0, idx + kv_len, idx)
+
+    # Signed arithmetic right shift maps idx < 0 to tile_idx <= -1 and idx >= padded_kv_len to
+    # tile_idx >= num_kv_tiles, neither matching tile_ids in [0, num_kv_tiles). Entries in
+    # [kv_len, padded_kv_len) land only in the tail padding that is sliced off below.
+    tile_idx = idx >> _INDEXER_KV_TILE_SHIFT
+    offset_idx = idx & _INDEXER_KV_TILE_MASK
+
+    # K-minor layout ([..., num_kv_tiles, K] and [..., 128, K]) aligns K with TPU's 128-lane minor dim.
+    tile_one_hot = (tile_idx[..., None, :] == tile_ids[:, None]).astype(jnp.bfloat16)
+    offset_one_hot = (offset_idx[..., None, :] == tile_offsets[:, None]).astype(jnp.bfloat16)
+    # bf16 inputs -> fp32 accumulation runs natively on MXU and counts duplicate hits exactly.
+    hit_counts = jnp.einsum(
+        "...tk,...ok->...to",
+        tile_one_hot,
+        offset_one_hot,
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    hit_counts = hit_counts.reshape(*idx_chunk.shape[:-1], padded_kv_len)
+    if padded_kv_len > kv_len:
+      hit_counts = hit_counts[..., :kv_len]
+    return jnp.where(hit_counts > 0.0, selected_value, masked_value)
+
+  local_batch = batch // batch_shards
+  local_q_len = q_len // q_shards
+
+  if local_batch == 1 and local_q_len <= block_q:
+    return _chunk_to_mask(topk_indices)
+
+  q_block_size = min(block_q, local_q_len)
+  num_q_chunks = math.ceil(local_q_len / q_block_size)
+  padded_local_q_len = num_q_chunks * q_block_size
+  q_pad = padded_local_q_len - local_q_len
+
+  if local_batch == 1 and q_shards == 1:
+    # Keep rank-4 scan layout for single-local-batch / pure-FSDP inputs (avoids unit q_shards dim in loop).
+    idx_padded = jnp.pad(topk_indices, ((0, 0), (0, q_pad), (0, 0))) if q_pad else topk_indices
+    idx_chunks = idx_padded.reshape(batch, num_q_chunks, q_block_size, k_len).swapaxes(0, 1)
+    mask_chunks = jax.lax.map(_chunk_to_mask, idx_chunks)
+    mask = mask_chunks.swapaxes(0, 1).reshape(batch, padded_local_q_len, kv_len)
+    return mask[:, :q_len, :] if q_pad else mask
+
+  # Factor out sharded (batch_shards, q_shards) dims before padding so chunking stays strictly
+  # device-local (zero cross-device collectives), and map over (local_batch, num_q_chunks) so
+  # each step processes one local batch slice of `q_block_size` queries within the VMEM target.
+  idx = topk_indices.reshape(batch_shards, local_batch, q_shards, local_q_len, k_len)
+  if q_pad:
+    idx = jnp.pad(idx, ((0, 0), (0, 0), (0, 0), (0, q_pad), (0, 0)))
+  idx = idx.reshape(batch_shards, local_batch, q_shards, num_q_chunks, q_block_size, k_len)
+  # Move (local_batch, num_q_chunks) to the leading map axis; (batch_shards, q_shards) stay inside.
+  idx = jnp.moveaxis(idx, (1, 3), (0, 1)).reshape(local_batch * num_q_chunks, batch_shards, q_shards, q_block_size, k_len)
+  mask_chunks = jax.lax.map(_chunk_to_mask, idx)
+  mask = mask_chunks.reshape(local_batch, num_q_chunks, batch_shards, q_shards, q_block_size, kv_len)
+  mask = jnp.moveaxis(mask, (0, 1), (1, 3)).reshape(batch_shards, local_batch, q_shards, padded_local_q_len, kv_len)
+  if q_pad:
+    mask = mask[:, :, :, :local_q_len, :]
+  return mask.reshape(batch, q_len, kv_len)
 
 
 class indexer_losses(nnx.Intermediate):  # pylint: disable=invalid-name
@@ -1262,18 +1401,68 @@ class MLA(Attention):
 
     return indexer_loss * scaling_factor
 
+  def _resolve_indexer_mask_shards(self, batch: int, q_len: int, model_mode: str) -> tuple[int, int]:
+    """Resolves `(batch_shards, q_shards)` for `[batch, q_len, k_len]` from active logical axis rules."""
+    if self.mesh is None:
+      return 1, 1
+    rules = get_logical_axis_rules() or self.config.logical_axis_rules
+    if not rules:
+      return 1, 1
+    rule_names = {rule[0] for rule in rules}
+    if model_mode == MODEL_MODE_PREFILL:
+      batch_axis = (
+          self.prefill_input_axis_names[0]
+          if self.prefill_input_axis_names[0] in rule_names
+          else (BATCH_ATTN if BATCH_ATTN in rule_names else BATCH)
+      )
+      q_axis = self.prefill_input_axis_names[1]
+    elif model_mode == MODEL_MODE_AUTOREGRESSIVE:
+      batch_axis = (
+          self.decode_input_axis_names[0]
+          if self.decode_input_axis_names[0] in rule_names
+          else (BATCH_ATTN if BATCH_ATTN in rule_names else BATCH)
+      )
+      q_axis = self.decode_input_axis_names[1]
+    else:
+      batch_axis = self.input_axis_names[0] if self.input_axis_names[0] in rule_names else BATCH
+      q_axis = Q_LENGTH if Q_LENGTH in rule_names else self.input_axis_names[1]
+
+    spec = logical_to_mesh_axes((batch_axis, q_axis), mesh=self.mesh, rules=rules)
+    if spec is None:
+      return 1, 1
+
+    def _dim_shards(dim_axes: Any, dim_size: int) -> int:
+      if dim_axes is None or dim_axes == PartitionSpec.UNCONSTRAINED:
+        return 1
+      shards = math.prod(self.mesh.shape[axis] for axis in mesh_axes_for_dim(dim_axes) if axis in self.mesh.shape)
+      return shards if shards > 1 and dim_size % shards == 0 else 1
+
+    batch_part = spec.partitions[0] if len(spec.partitions) > 0 else None
+    q_part = spec.partitions[1] if len(spec.partitions) > 1 else None
+    return _dim_shards(batch_part, batch), _dim_shards(q_part, q_len)
+
   def _reconstruct_indexer_mask(
       self,
       topk_indices: Array,
       kv_len: int,
       attention_mask: Optional[Array],
       internal_padding_mask: Optional[Array],
+      model_mode: str = MODEL_MODE_TRAIN,
   ) -> Optional[Array]:
     """Reconstructs [batch, q_len, kv_len] sparse attention mask from compact top-k indices."""
     if kv_len <= self.config.indexer_topk:
       if attention_mask is None and internal_padding_mask is None:
         return None
       indexer_mask = jnp.zeros((topk_indices.shape[0], topk_indices.shape[1], kv_len), dtype=self.dtype)
+    elif self.config.use_fast_index_share_mask and self.config.hardware == "tpu":
+      batch_shards, q_shards = self._resolve_indexer_mask_shards(topk_indices.shape[0], topk_indices.shape[1], model_mode)
+      indexer_mask = _reconstruct_indexer_mask_radix_mxu(
+          topk_indices,
+          kv_len,
+          dtype=self.dtype,
+          batch_shards=batch_shards,
+          q_shards=q_shards,
+      )
     else:
       val_true = jnp.array(0.0, dtype=self.dtype)
       val_false = jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype)
@@ -1485,6 +1674,7 @@ class MLA(Attention):
         kv_len=kv_len,
         attention_mask=attention_mask,
         internal_padding_mask=internal_padding_mask,
+        model_mode=model_mode,
     )
     new_indexer_state = IndexerShareState(
         topk_indices=topk_indices,

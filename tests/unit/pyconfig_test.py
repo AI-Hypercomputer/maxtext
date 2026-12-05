@@ -1469,6 +1469,79 @@ assert train._TF_AVAILABLE is False
     )
     self.assertFalse(cfg_52_unscan_keep.prune_shared_indexers)
 
+  def test_use_fast_index_share_mask_defaults_and_overrides(self):
+    """Verifies use_fast_index_share_mask defaults in base/glm5.1/glm5.2 and CLI override behavior."""
+    base_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()]
+    rl_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), os.path.join(MAXTEXT_CONFIGS_DIR, "post_train/rl.yml")]
+
+    cfg_base = pyconfig.initialize(base_args, skip_jax_distributed_system=True)
+    self.assertFalse(cfg_base.use_fast_index_share_mask)
+
+    cfg_51 = pyconfig.initialize(
+        base_args, skip_jax_distributed_system=True, model_name="glm5.1-744b", override_model_config=True
+    )
+    self.assertFalse(cfg_51.use_fast_index_share_mask)
+
+    cfg_52 = pyconfig.initialize(
+        base_args, skip_jax_distributed_system=True, model_name="glm5.2-744b", override_model_config=True
+    )
+    self.assertTrue(cfg_52.use_fast_index_share_mask)
+
+    cfg_52_off = pyconfig.initialize(
+        base_args,
+        skip_jax_distributed_system=True,
+        model_name="glm5.2-744b",
+        override_model_config=True,
+        use_fast_index_share_mask=False,
+    )
+    self.assertFalse(cfg_52_off.use_fast_index_share_mask)
+
+    cfg_51_share_on = pyconfig.initialize(
+        base_args,
+        skip_jax_distributed_system=True,
+        model_name="glm5.1-744b",
+        override_model_config=True,
+        use_index_share=True,
+        index_share_pattern="FS",
+        use_fast_index_share_mask=True,
+    )
+    self.assertTrue(cfg_51_share_on.use_index_share)
+    self.assertTrue(cfg_51_share_on.use_fast_index_share_mask)
+
+    # Non-TPU hardware configs keep glm5.2-744b loadable (runtime falls back to scatter off TPU).
+    for hw in ("cpu", "gpu"):
+      with self.subTest(hardware=hw):
+        cfg_52_non_tpu = pyconfig.initialize(
+            base_args,
+            skip_jax_distributed_system=True,
+            model_name="glm5.2-744b",
+            override_model_config=True,
+            hardware=hw,
+        )
+        self.assertEqual(cfg_52_non_tpu.hardware, hw)
+        self.assertTrue(cfg_52_non_tpu.use_fast_index_share_mask)
+
+    cfg_rl_52 = pyconfig.initialize(
+        rl_args,
+        config_class=pyconfig.types.RLConfig,
+        skip_jax_distributed_system=True,
+        model_name="glm5.2-744b",
+        override_model_config=True,
+        tokenizer_path="tests/assets/tokenizers/tokenizer.llama2",
+    )
+    self.assertTrue(cfg_rl_52.use_fast_index_share_mask)
+
+    cfg_rl_52_off = pyconfig.initialize(
+        rl_args,
+        config_class=pyconfig.types.RLConfig,
+        skip_jax_distributed_system=True,
+        model_name="glm5.2-744b",
+        override_model_config=True,
+        use_fast_index_share_mask=False,
+        tokenizer_path="tests/assets/tokenizers/tokenizer.llama2",
+    )
+    self.assertFalse(cfg_rl_52_off.use_fast_index_share_mask)
+
   def test_glm5_index_share_fast_fail_validations(self):
     """Verifies every fast-fail ValueError invariant for GLM-5 and IndexShare."""
     base_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()]
@@ -1559,6 +1632,35 @@ assert train._TF_AVAILABLE is False
 
     with self.assertRaisesRegex(ValueError, "First layer \\(Layer 0\\) must always be 'F'"):
       init_glm52(base_num_decoder_layers=4, first_num_dense_layers=1, index_share_pattern="SFFF")
+
+    fast_mask_err = r"`use_fast_index_share_mask=True` requires `use_index_share=True`"
+    with self.assertRaisesRegex(ValueError, fast_mask_err):
+      pyconfig.initialize(
+          base_args,
+          skip_jax_distributed_system=True,
+          model_name="glm5.1-744b",
+          override_model_config=True,
+          use_fast_index_share_mask=True,
+      )
+
+    with self.assertRaisesRegex(ValueError, fast_mask_err):
+      init_glm52(use_index_share=False)
+
+    cfg_52_no_share = init_glm52(use_index_share=False, use_fast_index_share_mask=False)
+    self.assertFalse(cfg_52_no_share.use_index_share)
+    self.assertFalse(cfg_52_no_share.use_fast_index_share_mask)
+
+    rl_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), os.path.join(MAXTEXT_CONFIGS_DIR, "post_train/rl.yml")]
+    with self.assertRaisesRegex(ValueError, fast_mask_err):
+      pyconfig.initialize(
+          rl_args,
+          config_class=pyconfig.types.RLConfig,
+          skip_jax_distributed_system=True,
+          model_name="glm5.1-744b",
+          override_model_config=True,
+          use_fast_index_share_mask=True,
+          tokenizer_path="tests/assets/tokenizers/tokenizer.llama2",
+      )
 
   def test_glm5_explicit_sharding_fast_fail(self):
     """Verifies `shard_mode='explicit'` fails fast for GLM-5 and IndexShare across MaxTextConfig and RLConfig."""

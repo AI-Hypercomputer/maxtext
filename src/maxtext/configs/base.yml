@@ -784,6 +784,9 @@ use_index_share: false
 index_share_pattern: "FSSS"
 # If null, resolves to (not scan_layers) when use_index_share=true, else false.
 prune_shared_indexers: null
+# Reconstruct IndexShare sparse masks via K-minor 2D base-128 radix MXU contraction (targeting an 8 MiB TPU VMEM
+# budget; falls back to block_q=1 on very long contexts). Requires use_index_share=true; TPU-only (scatter on CPU/GPU).
+use_fast_index_share_mask: false
 
 # MLA parameters
 q_lora_rank: 0
