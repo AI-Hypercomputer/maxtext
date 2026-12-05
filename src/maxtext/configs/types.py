@@ -4163,8 +4163,13 @@ class ManifoldConstrainedHyperConnections(BaseModel):
 
   @model_validator(mode="after")
   def validate_mhc_kernel(self) -> "ManifoldConstrainedHyperConnections":
-    if self.use_mhc_pallas_kernel and not self.enable_mhc_lite:
-      raise ValueError("use_mhc_pallas_kernel=True requires enable_mhc_lite=True.")
+    """Validates mHC / HY4 iHC Pallas and TE kernel compatibility."""
+    if (
+        self.use_mhc_pallas_kernel
+        and not self.enable_mhc_lite
+        and getattr(self, "decoder_block", None) != DecoderBlockType.HY4
+    ):
+      raise ValueError("use_mhc_pallas_kernel=True requires enable_mhc_lite=True (or decoder_block='hy4').")
     if self.te_mhc:
       if self.mhc_expansion_rate != 4:
         raise ValueError(f"`te_mhc=True` requires `mhc_expansion_rate=4`, got {self.mhc_expansion_rate}.")
