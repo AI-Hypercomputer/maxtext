@@ -292,7 +292,7 @@ gemma3_4b_config = transformers.Gemma3Config(
         "cache_implementation": "hybrid",
         "final_logit_softcapping": None,
         "head_dim": 256,
-        "hidden_activation": "gelu",
+        "hidden_activation": "gelu_pytorch_tanh",
         "hidden_size": 2560,
         "initializer_range": 0.02,
         "intermediate_size": 10240,
@@ -305,7 +305,7 @@ gemma3_4b_config = transformers.Gemma3Config(
         "rms_norm_eps": 1e-06,
         "rope_local_base_freq": 10000.0,
         "rope_scaling": {"factor": 8.0, "rope_type": "linear"},
-        "rope_theta": 10000.0,
+        "rope_theta": 1000000.0,
         "sliding_window": 1024,
         "sliding_window_pattern": 6,
         "use_cache": True,
@@ -344,7 +344,7 @@ gemma3_12b_config = transformers.Gemma3Config(
         "cache_implementation": "hybrid",
         "final_logit_softcapping": None,
         "head_dim": 256,
-        "hidden_activation": "gelu",
+        "hidden_activation": "gelu_pytorch_tanh",
         "hidden_size": 3840,
         "initializer_range": 0.02,
         "intermediate_size": 15360,
@@ -357,7 +357,7 @@ gemma3_12b_config = transformers.Gemma3Config(
         "rms_norm_eps": 1e-06,
         "rope_local_base_freq": 10000.0,
         "rope_scaling": {"factor": 8.0, "rope_type": "linear"},
-        "rope_theta": 10000.0,
+        "rope_theta": 1000000.0,
         "sliding_window": 1024,
         "sliding_window_pattern": 6,
         "use_cache": True,
@@ -396,7 +396,7 @@ gemma3_27b_config = transformers.Gemma3Config(
         "cache_implementation": "hybrid",
         "final_logit_softcapping": None,
         "head_dim": 128,
-        "hidden_activation": "gelu",
+        "hidden_activation": "gelu_pytorch_tanh",
         "hidden_size": 5376,
         "initializer_range": 0.02,
         "intermediate_size": 21504,
@@ -409,7 +409,7 @@ gemma3_27b_config = transformers.Gemma3Config(
         "rms_norm_eps": 1e-06,
         "rope_local_base_freq": 10000.0,
         "rope_scaling": {"factor": 8.0, "rope_type": "linear"},
-        "rope_theta": 10000.0,
+        "rope_theta": 1000000.0,
         "sliding_window": 1024,
         "sliding_window_pattern": 6,
         "use_cache": True,
@@ -451,7 +451,7 @@ gemma2_9b_config = transformers.Gemma2Config(
     attn_logit_softcapping=50.0,
     head_dim=256,
     sliding_window=4096,
-    query_pre_attn_scalar=224,
+    query_pre_attn_scalar=256,
 )
 
 gemma2_27b_config = transformers.Gemma2Config(
@@ -562,6 +562,24 @@ qwen3_4b_config = transformers.Qwen3Config(
     max_position_embeddings=40960,
     rms_norm_eps=1.0e-6,
     rope_theta=1000000.0,
+    tie_word_embeddings=True,
+    torch_dtype="bfloat16",
+)
+
+# https://huggingface.co/Qwen/Qwen3-4B-Thinking-2507/blob/main/config.json
+# Same weights layout as Qwen3-4B, but 256K context with rope_theta=5e6.
+qwen3_4b_thinking_2507_config = transformers.Qwen3Config(
+    vocab_size=151936,
+    hidden_size=2560,
+    intermediate_size=9728,
+    num_hidden_layers=36,
+    num_attention_heads=32,
+    num_key_value_heads=8,
+    head_dim=128,
+    hidden_act="silu",
+    max_position_embeddings=262144,
+    rms_norm_eps=1.0e-6,
+    rope_theta=5000000.0,
     tie_word_embeddings=True,
     torch_dtype="bfloat16",
 )
@@ -681,6 +699,14 @@ llama31_405b_config = transformers.LlamaConfig(
     rms_norm_eps=1e-05,
     bos_token_id=128000,
     eos_token_id=128001,
+    rope_scaling={
+        "factor": 8.0,
+        "high_freq_factor": 4.0,
+        "low_freq_factor": 1.0,
+        "original_max_position_embeddings": 8192,
+        "rope_type": "llama3",
+    },
+    rope_theta=500000.0,
 )
 
 qwen3_30b_a3b_thinking_2507_config = transformers.Qwen3MoeConfig(
@@ -2937,7 +2963,7 @@ HF_MODEL_CONFIGS = {
     "qwen3-1.7b-base": qwen3_1_7b_config,
     "qwen3-4b": qwen3_4b_config,
     "qwen3-4b-base": qwen3_4b_config,
-    "qwen3-4b-thinking-2507": qwen3_4b_config,
+    "qwen3-4b-thinking-2507": qwen3_4b_thinking_2507_config,
     "qwen3-8b": qwen3_8b_config,
     "qwen3-8b-base": qwen3_8b_config,
     "qwen3-14b": qwen3_14b_config,
