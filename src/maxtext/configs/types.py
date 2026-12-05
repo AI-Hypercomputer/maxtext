@@ -1541,6 +1541,14 @@ class MoEGeneral(BaseModel):
           " layout on load; full-state resumes must come from a flat checkpoint."
       ),
   )
+  moe_flat_restore_wo_on_embed: bool = Field(
+      True,
+      description=(
+          "When restoring 3D/4D MoE `wo` checkpoints into `moe_flat_fsdp_weights`, shard FSDP on the last (`embed`)"
+          " dim to match MaxText's standard 3D checkpoint layout and avoid read amplification. Set to False for"
+          " checkpoints chunked along the `mlp` dim."
+      ),
+  )
   moe_gmm_v2_dlhs_transpose_rhs: bool = Field(
       False,
       description="Use native transpose_rhs in GMM v2 backward DLHS instead of an explicit RHS transpose.",
