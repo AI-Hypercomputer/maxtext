@@ -231,6 +231,28 @@ class ConfigTest(absltest.TestCase):
     self.assertTrue(config.te_moe_block)
     self.assertTrue(config.use_random_routing)
 
+  def test_te_moe_block_accepts_deepseek4_routing(self):
+    config = types.MaxTextConfig(
+        run_name="test",
+        num_experts=2,
+        base_moe_mlp_dim=7168,
+        first_num_dense_layers=1,
+        sparse_matmul=True,
+        prefuse_moe_weights=True,
+        te_moe_block=True,
+        te_gmm_quantization="te_no_quant",
+        override_logical_axis_rules=True,
+        decoder_block=types.DecoderBlockType.DEEPSEEK4,
+        attention="dot_product",
+        routed_score_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        routed_bias=True,
+        routed_bias_update_rate=0.001,
+    )
+    self.assertTrue(config.te_moe_block)
+    self.assertTrue(config.norm_topk_prob)
+    self.assertEqual(config.routed_bias_update_rate, 0.001)
+
   def test_te_moe_disable_cudnn_gmm_fusion_requires_te_moe_block(self):
     common_config = {
         "run_name": "test",
