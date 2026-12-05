@@ -998,3 +998,44 @@ jobs:
       id-token: write
       pull-requests: write
 
+  publish_slow_test_report:
+    # Not named "Slow Test Report": that is the name of the check run this job creates, which Copybara mirrors into
+    # internal code review, and a job's own check run of the same name would be mistaken for it.
+    name: Publish Slow Test Report
+    needs: [track_performance]
+    # Runs on every PR run, also when track_performance is skipped and when the run is cancelled, because Copybara waits
+    # for the check run (like all_tests_passed, it must not be skipped). Fork and Dependabot PRs get a read-only token
+    # and are imported (not exported) by Copybara, so they are left out.
+    if: >-
+      ${{ always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
+      github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+
+      - name: Download slow-test report
+        if: ${{ needs.track_performance.outputs.has_report == 'true' }}
+        # A failed download must not stop the job before the check run is created; the script reports it.
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: slow-test-report-${{ github.run_id }}
+          path: slow-test-report
+
+      - name: Publish slow-test report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPORT_FILE: slow-test-report/slow_tests_report.md
+          TRACK_RESULT: ${{ needs.track_performance.result }}
+          HAS_REPORT: ${{ needs.track_performance.outputs.has_report == 'true' }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash .github/scripts/publish_slow_test_report.sh

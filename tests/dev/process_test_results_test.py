@@ -30,8 +30,17 @@ process_testcase = process_test_results.process_testcase
 extract_shard_layout = process_test_results.extract_shard_layout
 find_missing_shards = process_test_results.find_missing_shards
 
+_ONE_TEST_SUITE_500S = '<testsuite><testcase name="t" classname="m.D" time="500.0"/></testsuite>'
+
 
 class ProcessTestResultsTest(unittest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    # The real budgets would trip on the made-up durations below; budget tests set their own.
+    budgets = mock.patch.dict(process_test_results.SUITE_BUDGET_SEC, {}, clear=True)
+    budgets.start()
+    self.addCleanup(budgets.stop)
 
   def test_extract_job_name(self):
     self.assertEqual(extract_job_name("test-results-gpu-unit-1.xml"), "gpu-unit")
@@ -746,6 +755,236 @@ class ProcessTestResultsTest(unittest.TestCase):
             "cpu-unit::tests.unit.foo_test.Foo.test_b[user@host]": 4.2,
         },
     )
+
+  def _run_report_case(self, baseline, files, extra_args=("--warn-only",)):
+    """Like _run_suite_case, with --report-md; returns (exit code, report text or None when not written, output)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      report_path = pathlib.Path(tmpdir) / "report.md"
+      code, out = self._run_suite_case(baseline, files, extra_args=["--report-md", str(report_path), *extra_args])
+      report = report_path.read_text(encoding="utf-8") if report_path.exists() else None
+    return code, report, out
+
+  def test_report_lists_new_slow_tests_on_every_flavor_and_slowdowns_off_cpu(self):
+    code, report, _ = self._run_report_case(
+        {"cpu-unit::m.C.t_old": 100.0, "tpu-unit::m.C.t_old": 10.0},
+        {
+            "test-results-cpu-unit-1of1.xml": "<testsuite>"
+            '<testcase name="t_old" classname="m.C" time="125.0"/>'
+            '<testcase name="t_new_slow" classname="m.D" time="45.0"/>'
+            '<testcase name="t_new_fast" classname="m.D" time="19.0"/>'
+            "</testsuite>",
+            "test-results-tpu-unit-1of1.xml": "<testsuite>"
+            '<testcase name="t_old" classname="m.C" time="25.0"/>'
+            '<testcase name="t_new_slow" classname="m.D" time="30.0"/>'
+            "</testsuite>",
+        },
+    )
+
+    self.assertEqual(code, 0)
+    self.assertTrue(report.startswith(process_test_results.REPORT_MARKER))
+    self.assertIn("1 new test(s) taking more than 20s (75s in total on PR runs)", report)
+    self.assertIn("| `D.t_new_slow` | cpu-unit<br>tpu-unit | 45.0s<br>30.0s |", report)
+    self.assertNotIn("t_new_fast", report)
+    # Both t_old runs are +15s or more and 1.2x or more, but slowdowns on CPU flavors are not reported.
+    self.assertIn("| `C.t_old` | tpu-unit | 10.0s → 25.0s (+15.0s) |", report)
+    self.assertNotIn("cpu-unit | 100.0s", report)
+
+  def test_report_leaves_out_small_ratio_slowdowns_and_failed_tests(self):
+    code, report, _ = self._run_report_case(
+        {"cpu-unit::m.C.t_long": 300.0, "cpu-unit::m.C.t_failed": 1.0},
+        {
+            "test-results-cpu-unit-1of1.xml": "<testsuite>"
+            # +15s but only 1.05x: run-to-run noise on a long test.
+            '<testcase name="t_long" classname="m.C" time="315.0"/>'
+            '<testcase name="t_failed" classname="m.C" time="90.0"><failure/></testcase>'
+            "</testsuite>"
+        },
+    )
+
+    self.assertEqual(code, 0)
+    self.assertIsNone(report)
+
+  def test_report_tags_scheduled_only_tests_lists_them_last_and_never_marks_them_red(self):
+    _, report, _ = self._run_report_case(
+        {},
+        {
+            "test-results-cpu-unit-1of1.xml": "<testsuite>"
+            '<testcase name="t_sweep" classname="m.D" time="900.0"><properties>'
+            '<property name="marker" value="scheduled_only"/></properties></testcase>'
+            '<testcase name="t_new" classname="m.D" time="25.0"/>'
+            "</testsuite>"
+        },
+    )
+
+    self.assertIn("2 new test(s) taking more than 20s (25s in total on PR runs)", report)
+    self.assertIn(f"| `D.t_sweep`{process_test_results.REPORT_SCHEDULED_ONLY_TAG} | cpu-unit | 900.0s |", report)
+    self.assertLess(report.index("`D.t_new`"), report.index("`D.t_sweep`"))
+    self.assertNotIn("\U0001f534", report)
+    self.assertNotIn("color{red}", report)
+
+  def test_report_marks_egregious_new_tests_and_slowdowns_in_red(self):
+    _, report, _ = self._run_report_case(
+        {"tpu-unit::m.C.t_old": 10.0},
+        {
+            "test-results-tpu-unit-1of1.xml": "<testsuite>"
+            '<testcase name="t_old" classname="m.C" time="45.0"/>'
+            '<testcase name="t_huge" classname="m.D" time="120.0"/>'
+            '<testcase name="t_mild" classname="m.D" time="30.0"/>'
+            "</testsuite>"
+        },
+    )
+
+    self.assertIn("\U0001f534 marks the worst offenders", report)
+    self.assertIn("| \U0001f534 `D.t_huge` | tpu-unit | $\\color{red}{\\textbf{120.0s}}$ |", report)
+    self.assertIn("| `D.t_mild` | tpu-unit | 30.0s |", report)
+    self.assertIn("| \U0001f534 `C.t_old` | tpu-unit | 10.0s → 45.0s $\\color{red}{\\textbf{+35.0s}}$ |", report)
+
+  def test_report_caps_rows(self):
+    cases = "".join(f'<testcase name="t_{i}" classname="m.D" time="{30 + i}.0"/>' for i in range(30))
+    _, report, _ = self._run_report_case({}, {"test-results-cpu-unit-1of1.xml": f"<testsuite>{cases}</testsuite>"})
+
+    self.assertIn("30 new test(s) taking more than 20s", report)
+    self.assertIn("`D.t_29`", report)  # Slowest first.
+    self.assertNotIn("`D.t_0`", report)
+    self.assertIn("...and 5 more", report)
+
+  def test_new_test_limit_warns_without_failing_while_not_enforced(self):
+    code, report, out = self._run_report_case(
+        {},
+        {"test-results-tpu-unit-1of1.xml": '<testsuite><testcase name="t_new" classname="m.D" time="90.0"/></testsuite>'},
+        extra_args=(),
+    )
+
+    self.assertEqual(code, 0)
+    self.assertIn("::warning::[NEW TEST LIMIT] New test m.D.t_new takes 90.0s on tpu-unit (limit 60s).", out)
+    self.assertIn("\U0001f534 `D.t_new`", report)
+
+  def test_pr_run_counts_only_new_tests_in_files_that_the_pr_changed(self):
+    """A new test outside the PR's changed files landed on main after the latest scheduled run."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      changed_files = pathlib.Path(tmpdir) / "changed.txt"
+      changed_files.write_text("src/maxtext/layers/moe.py\ntests/unit/touched_test.py\nREADME.md\n", encoding="utf-8")
+      with mock.patch.dict(process_test_results.SUITE_BUDGET_SEC, {"tpu-unit": 100.0}, clear=True):
+        code, report, out = self._run_report_case(
+            {"tpu-unit::m.C.t_1": 90.0},
+            {
+                "test-results-tpu-unit-1of1.xml": "<testsuite>"
+                '<testcase name="t_1" classname="m.C" time="90.0"/>'
+                '<testcase name="t_landed" classname="tests.unit.other_test.OtherTest" time="95.0"/>'
+                '<testcase name="t_touched" classname="tests.unit.touched_test.TouchedTest" time="25.0"/>'
+                '<testcase name="t_function" classname="tests.unit.touched_test" time="21.0"/>'
+                "</testsuite>"
+            },
+            extra_args=["--pr-changed-files", str(changed_files)],
+        )
+
+    self.assertEqual(code, 0)  # Over budget, but the PR's own new tests add only 46s.
+    self.assertIn("`TouchedTest.t_touched`", report)
+    self.assertIn("`touched_test.t_function`", report)
+    self.assertNotIn("t_landed", report)
+    self.assertNotIn("[NEW TEST LIMIT]", out)
+    self.assertIn("[SUITE BUDGET] Flavor tpu-unit takes 231s, over its 100s budget; its new tests take 46s.", out)
+
+  def test_short_test_name_keeps_class_or_module_and_parameters(self):
+    short = process_test_results._short_test_name  # pylint: disable=protected-access
+    self.assertEqual(short("tests.unit.moe_test.RoutedMoeTest.test_permute"), "RoutedMoeTest.test_permute")
+    self.assertEqual(short("tests.unit.compile_cache_test.test_hit"), "compile_cache_test.test_hit")
+    self.assertEqual(short("tests.unit.moe_test.test_topk[Type.MIXTRAL-False]"), "moe_test.test_topk[Type.MIXTRAL-False]")
+
+  def test_changed_test_modules_keeps_only_python_files(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      path = pathlib.Path(tmpdir) / "changed.txt"
+      path.write_text("tests/unit/a_test.py\ndocs/index.md\n\nsrc/maxtext/b.py\n", encoding="utf-8")
+      self.assertEqual(process_test_results.changed_test_modules(str(path)), {"tests.unit.a_test", "src.maxtext.b"})
+
+  def test_budget_only_warns_when_the_pr_adds_little_to_an_over_budget_flavor(self):
+    """tpu-unit is over its 100s budget, but its new tests take only 30s (scheduled_only tests do not count)."""
+    with mock.patch.dict(process_test_results.SUITE_BUDGET_SEC, {"tpu-unit": 100.0}, clear=True):
+      code, report, out = self._run_report_case(
+          {"tpu-unit::m.C.t_1": 120.0},
+          {
+              "test-results-tpu-unit-1of1.xml": "<testsuite>"
+              '<testcase name="t_1" classname="m.C" time="120.0"/>'
+              '<testcase name="t_new" classname="m.D" time="30.0"/>'
+              '<testcase name="t_sweep" classname="m.D" time="900.0"><properties>'
+              '<property name="marker" value="scheduled_only"/></properties></testcase>'
+              "</testsuite>"
+          },
+          extra_args=(),
+      )
+
+    self.assertEqual(code, 0)
+    self.assertIn(
+        "::warning::[SUITE BUDGET] Flavor tpu-unit takes 150s, over its 100s budget; its new tests take 30s.", out
+    )
+    self.assertNotIn("over their time budget", report)
+
+  def test_budget_fails_a_pr_whose_new_tests_grow_an_over_budget_flavor(self):
+    with mock.patch.dict(process_test_results.SUITE_BUDGET_SEC, {"tpu-unit": 100.0}, clear=True):
+      code, report, out = self._run_report_case(
+          {"tpu-unit::m.C.t_1": 80.0},
+          {
+              "test-results-tpu-unit-1of1.xml": "<testsuite>"
+              '<testcase name="t_1" classname="m.C" time="80.0"/>'
+              '<testcase name="t_new" classname="m.D" time="61.0"/>'
+              "</testsuite>"
+          },
+          extra_args=(),
+      )
+
+    self.assertEqual(code, 1)
+    self.assertIn("::error::[SUITE BUDGET] Flavor tpu-unit takes 141s, over its 100s budget", out)
+    self.assertIn("### \U0001f534 1 flavor(s) over their time budget", report)
+    self.assertIn("| tpu-unit | $\\color{red}{\\textbf{141s}}$ / 100s | 61s |", report)
+
+  def test_budget_skips_flavors_with_a_missing_shard_and_flavors_without_a_budget(self):
+    with mock.patch.dict(process_test_results.SUITE_BUDGET_SEC, {"tpu-unit": 10.0}, clear=True):
+      code, _, out = self._run_report_case(
+          {},
+          {
+              "test-results-tpu-unit-1of2.xml": _ONE_TEST_SUITE_500S,
+              "test-results-gpu-unit-1of1.xml": _ONE_TEST_SUITE_500S,
+          },
+          extra_args=(),
+      )
+
+    self.assertEqual(code, 0)
+    self.assertNotIn("SUITE BUDGET", out)
+
+  def test_report_tags_a_slowed_down_scheduled_only_test_and_never_marks_it_red(self):
+    _, report, _ = self._run_report_case(
+        {"tpu-unit::m.C.t_sweep": 100.0},
+        {
+            "test-results-tpu-unit-1of1.xml": "<testsuite>"
+            '<testcase name="t_sweep" classname="m.C" time="200.0"><properties>'
+            '<property name="marker" value="scheduled_only"/></properties></testcase>'
+            "</testsuite>"
+        },
+    )
+
+    self.assertIn(
+        f"| `C.t_sweep`{process_test_results.REPORT_SCHEDULED_ONLY_TAG} | tpu-unit | 100.0s \u2192 200.0s (+100.0s) |",
+        report,
+    )
+    self.assertNotIn("\U0001f534", report)
+
+  def test_budget_failure_does_not_fail_a_warn_only_run(self):
+    with mock.patch.dict(process_test_results.SUITE_BUDGET_SEC, {"tpu-unit": 100.0}, clear=True):
+      code, _, out = self._run_report_case(
+          {},
+          {"test-results-tpu-unit-1of1.xml": '<testsuite><testcase name="t" classname="m.D" time="200.0"/></testsuite>'},
+      )
+
+    self.assertEqual(code, 0)
+    self.assertIn("::error::[SUITE BUDGET] Flavor tpu-unit takes 200s", out)
+
+  def test_log_lists_every_row_that_the_capped_report_leaves_out(self):
+    cases = "".join(f'<testcase name="t_{i}" classname="m.D" time="{30 + i}.0"/>' for i in range(30))
+    _, report, out = self._run_report_case({}, {"test-results-cpu-unit-1of1.xml": f"<testsuite>{cases}</testsuite>"})
+
+    self.assertNotIn("`D.t_0`", report)
+    self.assertIn("`D.t_0`", out)
+    self.assertIn("the Track Test Duration job log lists them all", report)
 
 
 if __name__ == "__main__":
