@@ -351,6 +351,20 @@ class MllogUtilsTest(unittest.TestCase):
     mllog_utils.init_print(config_k)
     self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")
 
+  def test_init_print_attn_precision_includes_sa_quant_mode(self):
+    config = self.setup_local(sa_quant_mode="cast")
+    mllog_utils.init_print(config)
+    self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")
+
+    self.mllogger.events.clear()
+    config_k = make_config(
+        mllog_file=config.mllog_file,
+        sa_quant_mode="unquantized",
+        sa_fwd_qk_quant_mode="per_tensor",
+    )
+    mllog_utils.init_print(config_k)
+    self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")
+
   def test_init_print_eval_samples_is_capped_at_eval_set_size(self):
     config = self.setup_local(global_batch_size_to_eval_on=16384)
     mllog_utils.init_print(config)
