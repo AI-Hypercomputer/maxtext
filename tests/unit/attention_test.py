@@ -5768,8 +5768,11 @@ class MLATest(attention_test_util.MLATestBase):
         "dtype": "float32",
     }
 
+    # Jit both sides to avoid ~300 per-op eager TPU compiles; `need_grad=True` returns the jitted reference forward
+    # (shared with the flash all-gather CP cases). Jitting can perturb borderline `top_k` ties (the flash
+    # `no_lb_cp2_seq384` case fails parity under jit), but these configs match under jit.
     ref = self._get_mla_cp_generic_ref(
-        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=False
+        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=True
     )
     cfg = ref["cfg"]
     lnx = ref["lnx"]
@@ -5821,6 +5824,7 @@ class MLATest(attention_test_util.MLATestBase):
         lnx,
         decoder_segment_ids,
         decoder_positions,
+        jit_indexer=True,
     )
 
     mla_cp_output = jax.device_get(mla_cp_output)
