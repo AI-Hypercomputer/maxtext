@@ -27,6 +27,7 @@ import re
 import sys
 import zlib
 
+from etils import epath
 import ml_collections
 
 import jax
@@ -120,8 +121,8 @@ class _FileInstruction:
 def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
   """Parses ArrayRecord dataset names, file patterns, and mixture weights."""
   if mixture_config_path:
-    with open(mixture_config_path, "r", encoding="utf-8") as f:
-      mixture_config = json.load(f)
+    # Use epath so gs:// paths work directly without a FUSE mount (e.g. Pathways colocated hosts).
+    mixture_config = json.loads(epath.Path(mixture_config_path).read_text(encoding="utf-8"))
     names = list(mixture_config.keys())
     patterns = [component["path"] for component in mixture_config.values()]
     weights = [float(component["weight"]) for component in mixture_config.values()]

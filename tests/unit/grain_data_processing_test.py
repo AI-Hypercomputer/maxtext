@@ -1527,6 +1527,14 @@ class GrainMixtureReadOptionsBudgetTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "must be > 0"):
         grain_data_processing._parse_arrayrecord_patterns(bad)  # pylint: disable=protected-access
 
+  def test_reads_gs_mixture_config_from_cloud_storage(self):
+    # pylint: disable=protected-access
+    raw = json.dumps({"a": {"path": "gs://b/a*", "weight": 0.25}, "b": {"path": "gs://b/b*", "weight": 0.75}})
+    with mock.patch.object(grain_data_processing.epath.Path, "read_text", autospec=True, return_value=raw) as read_text:
+      parsed = grain_data_processing._parse_arrayrecord_patterns("", "gs://b/mix.json")
+      read_text.assert_called_once_with(grain_data_processing.epath.Path("gs://b/mix.json"), encoding="utf-8")
+      self.assertEqual(parsed, (["a", "b"], ["gs://b/a*", "gs://b/b*"], [0.25, 0.75]))
+
 
 if __name__ == "__main__":
   absltest.main()
