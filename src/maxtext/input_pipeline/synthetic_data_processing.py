@@ -18,6 +18,9 @@
 is its multimodal counterpart at the dataset level: rows of random text and random media (images of random size and
 count) in the raw form a real multimodal SFT dataset provides, so the same model-specific processing turns them into
 training batches.
+
+`make_synthetic_data_iterator` picks between the two: multimodal SFT (`use_sft` and `use_multimodal`) trains on
+`SyntheticMultimodalDataSource` rows, everything else on `SyntheticDataIterator`.
 """
 
 from collections.abc import Callable
@@ -30,6 +33,7 @@ import jax
 import jax.numpy as jnp
 
 
+from maxtext.input_pipeline import grain_data_processing
 from maxtext.input_pipeline import input_pipeline_utils
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.configs import pyconfig
@@ -328,3 +332,38 @@ class SyntheticMultimodalDataSource(grain.RandomAccessDataSource):
 
   def __getitem__(self, index):
     return self.generate(np.random.default_rng([self.seed, int(index)]))
+
+
+def uses_synthetic_multimodal_data(config) -> bool:
+  """Whether `dataset_type=synthetic` means synthetic multimodal SFT rows rather than the static batch of token ids."""
+  return bool(config.use_sft and synthetic_modalities(config))
+
+
+def make_synthetic_multimodal_iterator(config, mesh, is_training: bool = True):
+  """Iterates over multimodal SFT batches of `SyntheticMultimodalDataSource` rows.
+
+  The rows go through `vision_sft_preprocessing_pipeline`, the pipeline of real multimodal SFT datasets, so batches
+  have the model's own chat format, tokenization and media preprocessing. The dataset is infinite: each host reads its
+  own share of the rows, and train and eval read different rows.
+  """
+  source = SyntheticMultimodalDataSource(config, seed=config.data_shuffle_seed + (0 if is_training else 1))
+  dataset = grain.MapDataset.source(source)[jax.process_index() :: jax.process_count()]
+  dataloader = grain_data_processing.vision_sft_preprocessing_pipeline(
+      dataset,
+      config,
+      data_columns=source.TEXT_COLUMNS,
+      image_column="image" if "image" in source.modalities else None,
+      grain_worker_count=config.grain_worker_count if is_training else config.grain_worker_count_eval,
+      grain_per_worker_buffer_size=(
+          config.grain_per_worker_buffer_size if is_training else config.grain_per_worker_buffer_size_eval
+      ),
+      is_eval=not is_training,
+  )
+  return multihost_dataloading.MultiHostDataLoadIterator(dataloader, mesh)
+
+
+def make_synthetic_data_iterator(config, mesh, is_training: bool = True):
+  """The iterator of `dataset_type=synthetic`: multimodal SFT rows when the config trains on them, else token ids."""
+  if uses_synthetic_multimodal_data(config):
+    return make_synthetic_multimodal_iterator(config, mesh, is_training=is_training)
+  return SyntheticDataIterator(config, mesh, is_training=is_training)

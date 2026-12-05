@@ -225,6 +225,23 @@ python3 -m maxtext.trainers.post_train.sft.train_sft_native \
     dataset_type=grain profiler=xplane
 ```
 
+To benchmark or smoke test text+image SFT without a dataset, use [sft-vision-synthetic.yml](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/post_train/sft-vision-synthetic.yml). It trains on rows of random text and random images that go through the same preprocessing as a real dataset, so it only needs a tokenizer:
+
+```shell
+python3 -m maxtext.trainers.post_train.sft.train_sft_native \
+    src/maxtext/configs/post_train/sft-vision-synthetic.yml \
+    run_name=${RUN_NAME?} \
+    model_name=${MODEL?} \
+    tokenizer_path=${TOKENIZER_PATH?} \
+    base_output_directory=${BASE_OUTPUT_DIRECTORY?} \
+    per_device_batch_size=1 \
+    steps=${STEPS?} \
+    max_target_length=2048 \
+    enable_checkpointing=False
+```
+
+The image size and count come from `synthetic_image_height_range`, `synthetic_image_width_range` and `synthetic_num_images_per_example_range`.
+
 ## Other Recommendations
 
 - **Setting appropriate prefill length**: To prevent truncation and ensure your full input (text + image) is processed, the prefill length should be set longer than the total combined length of your text tokens and image tokens. This combined length makes up the final sequence fed to the decoder. We recommend to estimate the combined sequence length from your full input and then add a buffer when setting your `max_prefill_predict_length` for decoding. Token estimation rules:
