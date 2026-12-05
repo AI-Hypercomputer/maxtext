@@ -5694,9 +5694,11 @@ class SparseMatmulQuantizationTest(parameterized.TestCase):
       self.assertEqual(kwargs["rhs_quantize_dtype"], expected_dtype)
 
 
-def make_moe(cfg, mesh, intermediate_dim: int | None = None, weight_quant=None):
+def make_moe(cfg, mesh, intermediate_dim: int | None = None, weight_quant=None, quant=None, weight_dtype=None):
   if intermediate_dim is None:
     intermediate_dim = cfg.mlp_dim if cfg.override_model_config else 2048
+  if weight_dtype is None:
+    weight_dtype = cfg.weight_dtype
   return moe.RoutedMoE(
       config=cfg,
       num_experts=cfg.num_experts,
@@ -5705,11 +5707,26 @@ def make_moe(cfg, mesh, intermediate_dim: int | None = None, weight_quant=None):
       kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
       kernel_axes=("embed", "mlp"),
       intermediate_dim=intermediate_dim,
-      weight_dtype=cfg.weight_dtype,
+      weight_dtype=weight_dtype,
       dtype=cfg.dtype,
+      quant=quant,
       weight_quant=weight_quant,
       rngs=nnx.Rngs(params=0),
   )
+
+
+def _init_moe_jit(make_fn):
+  """Initializes a RoutedMoE under jax.jit without hashing non-hashable quant configs."""
+  abstract = nnx.eval_shape(make_fn)
+  graphdef, _ = nnx.split(abstract)
+  state = jax.jit(lambda: nnx.state(make_fn()))()
+  return nnx.merge(graphdef, state)
+
+
+def _run_moe_jit(model, inputs):
+  """Runs a RoutedMoE forward pass under jax.jit by closing over its graphdef."""
+  graphdef, state = nnx.split(model)
+  return jax.jit(lambda s, x: nnx.merge(graphdef, s)(x))(state, inputs)
 
 
 def copy_weights(src_model, dst_model):
@@ -5738,11 +5755,11 @@ class FusedMoeTPUTest(unittest.TestCase):
 
   _B = 1  # per-device batch size
   _S = 16  # sequence length
+  _fused_moe_cache = {}
 
   @classmethod
   def tearDownClass(cls):
-    if hasattr(cls, "_fused_moe_cache"):
-      delattr(cls, "_fused_moe_cache")
+    cls._fused_moe_cache.clear()
     super().tearDownClass()
 
   @staticmethod
@@ -5760,15 +5777,7 @@ class FusedMoeTPUTest(unittest.TestCase):
   @staticmethod
   def _jit_forward(model, cfg, inputs):
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      return nnx.jit(lambda m, x: m(x))(model, inputs)
-
-  @classmethod
-  def _get_cache(cls):
-    cache = getattr(cls, "_fused_moe_cache", None)
-    if cache is None:
-      cache = {}
-      setattr(cls, "_fused_moe_cache", cache)
-    return cache
+      return _run_moe_jit(model, inputs)
 
   def setUp(self):
     super().setUp()
@@ -5780,9 +5789,8 @@ class FusedMoeTPUTest(unittest.TestCase):
 
   def _get_base_models(self):
     """Lazily builds and caches read-only (dense_cfg, dense_model, fused_cfg, fused_model, inputs)."""
-    cache = self._get_cache()
     key = ("base", jax.device_count())
-    if key not in cache:
+    if key not in self._fused_moe_cache:
       # Dense reference config (no vllm, einsum-based)
       dense_cfg = pyconfig.initialize(
           [None, get_test_config_path()],
@@ -5792,8 +5800,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           sparse_matmul=False,
@@ -5804,7 +5813,7 @@ class FusedMoeTPUTest(unittest.TestCase):
           per_device_batch_size=self._B,
       )
       dense_mesh = Mesh(maxtext_utils.create_device_mesh(dense_cfg), dense_cfg.mesh_axes)
-      dense_model = nnx.jit(lambda: make_moe(dense_cfg, dense_mesh))()
+      dense_model = _init_moe_jit(lambda: make_moe(dense_cfg, dense_mesh))
 
       # vllm_rpa fused config
       fused_cfg = pyconfig.initialize(
@@ -5815,8 +5824,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           ici_expert_parallelism=jax.device_count(),
@@ -5828,32 +5838,29 @@ class FusedMoeTPUTest(unittest.TestCase):
       fused_model = self._build_with_weights(fused_cfg, fused_mesh, dense_model)
 
       inputs = jax.random.normal(self.rng, (self._B, self._S, dense_cfg.base_emb_dim), dtype=jnp.bfloat16)
-      cache[key] = (dense_cfg, dense_model, fused_cfg, fused_model, inputs)
-    return cache[key]
+      self._fused_moe_cache[key] = (dense_cfg, dense_model, fused_cfg, fused_model, inputs)
+    return self._fused_moe_cache[key]
 
   def _get_dense_out(self):
-    cache = self._get_cache()
     key = ("dense_out", jax.device_count())
-    if key not in cache:
+    if key not in self._fused_moe_cache:
       dense_cfg, dense_model, _, _, inputs = self._get_base_models()
       dense_out, _, _ = self._jit_forward(dense_model, dense_cfg, inputs)
-      cache[key] = jax.device_get(dense_out)
-    return cache[key]
+      self._fused_moe_cache[key] = jax.device_get(dense_out)
+    return self._fused_moe_cache[key]
 
   def _get_fused_res(self):
-    cache = self._get_cache()
     key = ("fused_res", jax.device_count())
-    if key not in cache:
+    if key not in self._fused_moe_cache:
       _, _, fused_cfg, fused_model, inputs = self._get_base_models()
       fused_out, lb_loss, bias_updates = self._jit_forward(fused_model, fused_cfg, inputs)
-      cache[key] = (jax.device_get(fused_out), lb_loss, bias_updates)
-    return cache[key]
+      self._fused_moe_cache[key] = (jax.device_get(fused_out), lb_loss, bias_updates)
+    return self._fused_moe_cache[key]
 
   def _get_sparse_out(self):
     """Lazily builds and caches the sparse Megablox MoE reference output on host."""
-    cache = self._get_cache()
     key = ("sparse_out", jax.device_count())
-    if key not in cache:
+    if key not in self._fused_moe_cache:
       _, dense_model, _, _, inputs = self._get_base_models()
       sparse_cfg = pyconfig.initialize(
           [None, get_test_config_path()],
@@ -5863,8 +5870,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           sparse_matmul=True,
@@ -5877,14 +5885,13 @@ class FusedMoeTPUTest(unittest.TestCase):
       sparse_mesh = Mesh(maxtext_utils.create_device_mesh(sparse_cfg), sparse_cfg.mesh_axes)
       sparse_model = self._build_with_weights(sparse_cfg, sparse_mesh, dense_model)
       sparse_out, _, _ = self._jit_forward(sparse_model, sparse_cfg, inputs)
-      cache[key] = jax.device_get(sparse_out)
-    return cache[key]
+      self._fused_moe_cache[key] = jax.device_get(sparse_out)
+    return self._fused_moe_cache[key]
 
   def _get_prefused_res(self):
     """Lazily builds and caches the prefused vLLM MoE output and auxiliary losses."""
-    cache = self._get_cache()
     key = ("prefused_res", jax.device_count())
-    if key not in cache:
+    if key not in self._fused_moe_cache:
       _, dense_model, _, _, inputs = self._get_base_models()
       prefused_cfg = pyconfig.initialize(
           [None, get_test_config_path("inference/vllm.yml")],
@@ -5894,8 +5901,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           ici_expert_parallelism=jax.device_count(),
@@ -5907,8 +5915,8 @@ class FusedMoeTPUTest(unittest.TestCase):
       prefused_mesh = Mesh(maxtext_utils.create_device_mesh(prefused_cfg), prefused_cfg.mesh_axes)
       prefused_model = self._build_with_weights(prefused_cfg, prefused_mesh, dense_model, prefused=True)
       prefused_out, lb_loss, bias_updates = self._jit_forward(prefused_model, prefused_cfg, inputs)
-      cache[key] = (jax.device_get(prefused_out), lb_loss, bias_updates)
-    return cache[key]
+      self._fused_moe_cache[key] = (jax.device_get(prefused_out), lb_loss, bias_updates)
+    return self._fused_moe_cache[key]
 
   def test_fused_vs_dense_softmax(self):
     """fused_moe_matmul agrees with dense_matmul under softmax routing."""
@@ -5960,8 +5968,9 @@ class FusedMoeTPUTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         dtype="bfloat16",
         sparse_matmul=False,
         megablox=False,
@@ -5982,8 +5991,9 @@ class FusedMoeTPUTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         dtype="bfloat16",
         norm_topk_prob=True,
         ici_expert_parallelism=jax.device_count(),
@@ -6063,8 +6073,9 @@ class SparseMoeNativeGmmPerChannelAxisTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         norm_topk_prob=False,
         dtype="bfloat16",
         weight_dtype="float8_e4m3fn",
@@ -6081,17 +6092,14 @@ class SparseMoeNativeGmmPerChannelAxisTest(unittest.TestCase):
     )
     devices = maxtext_utils.create_device_mesh(cfg)
     mesh = Mesh(devices, cfg.mesh_axes)
-    model = moe.RoutedMoE(
-        config=cfg,
-        num_experts=cfg.num_experts,
-        num_experts_per_tok=cfg.num_experts_per_tok,
-        mesh=mesh,
-        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-        kernel_axes=("embed", "mlp"),
-        dtype=cfg.dtype,
-        weight_dtype=jnp.float8_e4m3fn,
-        quant=configure_quantization(cfg),
-        rngs=nnx.Rngs(params=0),
+    model = _init_moe_jit(
+        lambda: make_moe(
+            cfg,
+            mesh,
+            intermediate_dim=cfg.moe_mlp_dim,
+            weight_dtype=jnp.float8_e4m3fn,
+            quant=configure_quantization(cfg),
+        )
     )
 
     e, embed, moe_mlp = model.num_experts, model.moe_expert_input_dim, model.intermediate_dim
@@ -6110,9 +6118,9 @@ class SparseMoeNativeGmmPerChannelAxisTest(unittest.TestCase):
     inputs = jax.random.normal(jax.random.PRNGKey(11), (1, 16, embed), dtype=jnp.bfloat16)
     native_quant = model.quant
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      native_out, _, _ = model(inputs)
+      native_out, _, _ = _run_moe_jit(model, inputs)
       model.quant = None  # native_gmm requires isinstance(self.quant, ServeFp8WeightQuantization)
-      dequant_out, _, _ = model(inputs)
+      dequant_out, _, _ = _run_moe_jit(model, inputs)
     model.quant = native_quant
 
     native_np = np.array(native_out, dtype=np.float32)
@@ -6139,8 +6147,9 @@ class SparseMoeNativeGmmPerTensorTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         norm_topk_prob=False,
         dtype="bfloat16",
         weight_dtype="float8_e4m3fn",
@@ -6157,17 +6166,14 @@ class SparseMoeNativeGmmPerTensorTest(unittest.TestCase):
     )
     devices = maxtext_utils.create_device_mesh(cfg)
     mesh = Mesh(devices, cfg.mesh_axes)
-    model = moe.RoutedMoE(
-        config=cfg,
-        num_experts=cfg.num_experts,
-        num_experts_per_tok=cfg.num_experts_per_tok,
-        mesh=mesh,
-        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-        kernel_axes=("embed", "mlp"),
-        dtype=cfg.dtype,
-        weight_dtype=jnp.float8_e4m3fn,
-        quant=configure_quantization(cfg),
-        rngs=nnx.Rngs(params=0),
+    model = _init_moe_jit(
+        lambda: make_moe(
+            cfg,
+            mesh,
+            intermediate_dim=cfg.moe_mlp_dim,
+            weight_dtype=jnp.float8_e4m3fn,
+            quant=configure_quantization(cfg),
+        )
     )
 
     e, embed, moe_mlp = model.num_experts, model.moe_expert_input_dim, model.intermediate_dim
@@ -6194,9 +6200,9 @@ class SparseMoeNativeGmmPerTensorTest(unittest.TestCase):
     inputs = jax.random.normal(jax.random.PRNGKey(11), (1, 16, embed), dtype=jnp.bfloat16)
     native_quant = model.quant
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      native_out, _, _ = model(inputs)
+      native_out, _, _ = _run_moe_jit(model, inputs)
       model.quant = None
-      dequant_out, _, _ = model(inputs)
+      dequant_out, _, _ = _run_moe_jit(model, inputs)
     model.quant = native_quant
 
     native_np = np.array(native_out, dtype=np.float32)
@@ -6221,19 +6227,16 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
     # 2-axis mesh real rollout uses.
     devices = np.array(jax.devices()).reshape(-1, 1)  # (data=N, model=1)
     mesh = Mesh(devices, ("data", "model"))
-    model = moe.RoutedMoE(
-        config=cfg,
-        num_experts=cfg.num_experts,
-        num_experts_per_tok=cfg.num_experts_per_tok,
-        mesh=mesh,
-        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-        kernel_axes=("embed", "mlp"),
-        dtype=cfg.dtype,
-        # RoutedMoE.__init__'s weight_dtype is a separate constructor arg from
-        # cfg.weight_dtype -- omitting it silently builds a non-fp8 model.
-        weight_dtype=jnp.float8_e4m3fn,
-        quant=configure_quantization(cfg),
-        rngs=nnx.Rngs(params=0),
+    model = _init_moe_jit(
+        lambda: make_moe(
+            cfg,
+            mesh,
+            intermediate_dim=cfg.moe_mlp_dim,
+            # RoutedMoE.__init__'s weight_dtype is a separate constructor arg from
+            # cfg.weight_dtype -- omitting it silently builds a non-fp8 model.
+            weight_dtype=jnp.float8_e4m3fn,
+            quant=configure_quantization(cfg),
+        )
     )
     return model, mesh
 
@@ -6279,8 +6282,9 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         norm_topk_prob=False,
         dtype="bfloat16",
         weight_dtype="float8_e4m3fn",
@@ -6307,9 +6311,9 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
     inputs = jax.random.normal(jax.random.PRNGKey(11), (1, 16, embed), dtype=jnp.bfloat16)
     native_quant = model.quant
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      native_out, _, _ = model(inputs)
+      native_out, _, _ = _run_moe_jit(model, inputs)
       model.quant = None
-      dequant_out, _, _ = model(inputs)
+      dequant_out, _, _ = _run_moe_jit(model, inputs)
     model.quant = native_quant
 
     native_np = np.array(native_out, dtype=np.float32)
@@ -6333,9 +6337,9 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
     inputs = jax.random.normal(jax.random.PRNGKey(13), (1, 16, embed), dtype=jnp.bfloat16)
     native_quant = model.quant
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      native_out, _, _ = model(inputs)
+      native_out, _, _ = _run_moe_jit(model, inputs)
       model.quant = None
-      dequant_out, _, _ = model(inputs)
+      dequant_out, _, _ = _run_moe_jit(model, inputs)
     model.quant = native_quant
 
     native_np = np.array(native_out, dtype=np.float32)
@@ -6361,38 +6365,34 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
     mesh = Mesh(devices, ("data", "model"))
 
     def make(c):
-      return moe.RoutedMoE(
-          config=c,
-          num_experts=c.num_experts,
-          num_experts_per_tok=c.num_experts_per_tok,
-          mesh=mesh,
-          kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
-          kernel_axes=("embed", "mlp"),
-          dtype=c.dtype,
-          weight_dtype=c.weight_dtype,
-          quant=quantizations.configure_quantization(c),
-          rngs=nnx.Rngs(params=0),
-      )
+      return make_moe(c, mesh, intermediate_dim=c.moe_mlp_dim, quant=quantizations.configure_quantization(c))
 
-    model, ref = make(cfg), make(ref_cfg)
-    self.assertEqual(model.wi[...].dtype, jnp.float8_e4m3fn)
-    self.assertEqual(model.wo[...].dtype, jnp.float8_e4m3fn)
-    self.assertEqual(model.gate.kernel[...].dtype, ref.gate.kernel[...].dtype)
+    ref = _init_moe_jit(lambda: make(ref_cfg))
+    model = nnx.eval_shape(lambda: make(cfg))
+    nnx.pop(model, nnx.RngState)
+    self.assertEqual(model.wi.get_value().dtype, jnp.float8_e4m3fn)
+    self.assertEqual(model.wo.get_value().dtype, jnp.float8_e4m3fn)
+    self.assertEqual(model.gate.kernel.get_value().dtype, ref.gate.kernel[...].dtype)
     self.assertEqual(ref.wi[...].dtype, jnp.bfloat16)
     self.assertIsNone(getattr(ref, "wi_scale", None))
 
+    @jax.jit
+    def quant_and_dequant(w):
+      q, scale = quantizations.quantize_weight_per_channel(w)
+      return q, scale, quantizations.dequantize_weight(q, scale, jnp.bfloat16)
+
     for name in ("wi", "wo"):
-      q, scale = quantizations.quantize_weight_per_channel(getattr(ref, name)[...])
-      self.assertEqual(scale.shape, getattr(model, f"{name}_scale")[...].shape)
-      getattr(model, name)[...] = q
-      getattr(model, f"{name}_scale")[...] = scale
-      getattr(ref, name)[...] = quantizations.dequantize_weight(q, scale, jnp.bfloat16)
-    model.gate.kernel[...] = ref.gate.kernel[...]
+      q, scale, dequantized = quant_and_dequant(getattr(ref, name)[...])
+      self.assertEqual(scale.shape, getattr(model, f"{name}_scale").get_value().shape)
+      getattr(model, name).set_value(q)
+      getattr(model, f"{name}_scale").set_value(scale)
+      getattr(ref, name).set_value(dequantized)
+    model.gate.kernel.set_value(ref.gate.kernel[...])
 
     inputs = jax.random.normal(jax.random.PRNGKey(14), (1, 16, model.moe_expert_input_dim), dtype=jnp.bfloat16)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      out, _, _ = model(inputs)
-      ref_out, _, _ = ref(inputs)
+      out, _, _ = _run_moe_jit(model, inputs)
+      ref_out, _, _ = _run_moe_jit(ref, inputs)
     out_np = np.array(out, dtype=np.float32)
     ref_np = np.array(ref_out, dtype=np.float32)
     np.testing.assert_allclose(out_np, ref_np, rtol=2e-2, atol=2e-2)
@@ -6413,7 +6413,7 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
     embed = self._assign_synthetic_fp8_weights(model, block_size)
     inputs = jax.random.normal(jax.random.PRNGKey(12), (1, 16, embed), dtype=jnp.bfloat16)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      out, lb_loss, bias_updates = model(inputs)  # must not raise
+      out, lb_loss, bias_updates = _run_moe_jit(model, inputs)  # must not raise
     self.assertTrue(np.all(np.isfinite(np.array(out, dtype=np.float32))))
     self.assertIsNone(lb_loss)
     self.assertIsNone(bias_updates)

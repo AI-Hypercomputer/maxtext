@@ -37,7 +37,7 @@ def init_variables(model, rngs):
   for modules whose forward pass lazily creates additional collections (for example `quant_stats`
   under static-scale quantization).
   """
-  return model.init(rngs, nnx_method=lambda _: None)
+  return model.init(rngs, nnx_method=lambda *_, **__: None)
 
 
 SimpleDecoderLayerToLinen = nnx_wrappers.to_linen_class(

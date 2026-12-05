@@ -241,21 +241,26 @@ def _emulated_fused_moe_func(
   return jnp.einsum("tkd,tk->td", selected, weights).astype(hidden_states.dtype)
 
 
+def _build_moe(cfg, mesh):
+  """Constructs a GPT-OSS-style RoutedMoE without modifying the active JAX mesh."""
+  return moe.RoutedMoE(
+      config=cfg,
+      num_experts=cfg.num_experts,
+      num_experts_per_tok=cfg.num_experts_per_tok,
+      mesh=mesh,
+      kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+      kernel_axes=("embed", None),
+      intermediate_dim=cfg.mlp_dim,
+      weight_dtype=cfg.weight_dtype,
+      dtype=cfg.dtype,
+      rngs=nnx.Rngs(params=0),
+  )
+
+
 def _make_moe(cfg, mesh):
   """A RoutedMoE built like GPT-OSS's decoder layer builds it."""
   with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-    return moe.RoutedMoE(
-        config=cfg,
-        num_experts=cfg.num_experts,
-        num_experts_per_tok=cfg.num_experts_per_tok,
-        mesh=mesh,
-        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-        kernel_axes=("embed", None),
-        intermediate_dim=cfg.mlp_dim,
-        weight_dtype=cfg.weight_dtype,
-        dtype=cfg.dtype,
-        rngs=nnx.Rngs(params=0),
-    )
+    return _build_moe(cfg, mesh)
 
 
 def _mesh(cfg, **axis_sizes):
@@ -286,12 +291,12 @@ def _load_like_vllm(src, dst, dst_cfg, dst_mesh):
       return NamedSharding(dst_mesh, dst._logical_to_mesh_axes(logical_axes))  # pylint: disable=protected-access
 
     def target(name, logical_axes):
-      value = getattr(dst, name)[...]
+      value = getattr(dst, name).get_value()
       return jax.ShapeDtypeStruct(value.shape, value.dtype, sharding=sharding(logical_axes))
 
     def restore(name, logical_axes):
       # Like a checkpoint saved in the serving weight dtype.
-      return jax.device_put(getattr(src, name)[...].astype(dst.wo[...].dtype), sharding(logical_axes))
+      return jax.device_put(getattr(src, name)[...].astype(dst.wo.get_value().dtype), sharding(logical_axes))
 
     def align(name, logical_axes):
       return model_creation_utils._align_checkpoint_to_model_shapes(  # pylint: disable=protected-access
@@ -311,7 +316,7 @@ def _load_like_vllm(src, dst, dst_cfg, dst_mesh):
     dst.wo.set_value(align("wo", dst.wo_kernel_axes))
 
   def copy(src_variable, dst_variable):
-    value = src_variable[...].astype(dst_variable[...].dtype)
+    value = src_variable[...].astype(dst_variable.get_value().dtype)
     dst_variable.set_value(jax.device_put(value, NamedSharding(dst_mesh, P())))
 
   for name in ("wi_0_bias", "wi_1_bias", "wo_bias"):
@@ -629,6 +634,13 @@ class FusedMoeMatmulTest(parameterized.TestCase):
 class GptOssFusedMoeTPUTest(parameterized.TestCase):
   """GPT-OSS through the real tpu-inference kernel matches the dense MaxText implementation."""
 
+  _dense_ref_cache = {}
+
+  @classmethod
+  def tearDownClass(cls):
+    cls._dense_ref_cache.clear()
+    super().tearDownClass()
+
   def setUp(self):
     super().setUp()
     try:
@@ -636,7 +648,8 @@ class GptOssFusedMoeTPUTest(parameterized.TestCase):
     except ImportError:
       self.skipTest("Fused MoE tests require tpu-inference package to be installed.")
 
-  def _config(self, config_file, **overrides):
+  @classmethod
+  def _config(cls, config_file, **overrides):
     # A smaller GPT-OSS MoE. Its MLP dim (360, an eighth of 2880) still needs padding on every shard.
     return pyconfig.initialize(
         [None, get_test_config_path(config_file)],
@@ -656,12 +669,26 @@ class GptOssFusedMoeTPUTest(parameterized.TestCase):
         **overrides,
     )
 
+  @classmethod
+  def _get_dense_ref(cls):
+    """Lazily builds and caches read-only (dense_cfg, dense, inputs, expected_np)."""
+    key = jax.device_count()
+    if key not in cls._dense_ref_cache:
+      dense_cfg = cls._config("base.yml", sparse_matmul=False, megablox=False)
+      dense_mesh = _mesh(dense_cfg, fsdp=1)
+      with jax.set_mesh(dense_mesh), nn_partitioning.axis_rules(dense_cfg.logical_axis_rules):
+        dense = nnx.jit(lambda: _build_moe(dense_cfg, dense_mesh))()
+      _randomize_biases(dense, seed=1)
+      inputs = jax.random.normal(jax.random.key(2), (1, 16, dense_cfg.emb_dim), jnp.bfloat16)
+      with nn_partitioning.axis_rules(dense_cfg.logical_axis_rules):
+        expected, _, _ = nnx.jit(lambda m, x: m(x))(dense, inputs)
+      cls._dense_ref_cache[key] = (dense_cfg, dense, inputs, np.asarray(expected, np.float32))
+    return cls._dense_ref_cache[key]
+
   @parameterized.named_parameters(("expert_parallel", "expert", False), ("tensor_parallel", "model", True))
   def test_matches_dense(self, axis, prefuse):
     num_devices = jax.device_count()
-    dense_cfg = self._config("base.yml", sparse_matmul=False, megablox=False)
-    dense = _make_moe(dense_cfg, _mesh(dense_cfg, fsdp=1))
-    _randomize_biases(dense, seed=1)
+    dense_cfg, dense, inputs, expected = self._get_dense_ref()
 
     tp = num_devices if axis == "model" else 1
     fused_cfg = self._config(
@@ -672,18 +699,19 @@ class GptOssFusedMoeTPUTest(parameterized.TestCase):
         prefuse_moe_weights=prefuse,
     )
     fused_mesh = _mesh(fused_cfg, **{axis: num_devices})
-    fused = _make_moe(fused_cfg, fused_mesh)
+    with nn_partitioning.axis_rules(fused_cfg.logical_axis_rules):
+      fused = nnx.eval_shape(lambda: _build_moe(fused_cfg, fused_mesh))
+    # Pop abstract RNG state before loading concrete weights from dense via _load_like_vllm.
+    nnx.pop(fused, nnx.RngState)
     _load_like_vllm(dense, fused, fused_cfg, fused_mesh)
 
-    inputs = jax.random.normal(jax.random.key(2), (1, 16, dense_cfg.emb_dim), jnp.bfloat16)
-    with nn_partitioning.axis_rules(dense_cfg.logical_axis_rules):
-      expected, _, _ = dense(inputs)
     with jax.set_mesh(fused_mesh), nn_partitioning.axis_rules(fused_cfg.logical_axis_rules):
-      actual, _, _ = fused(jax.device_put(inputs, NamedSharding(fused_mesh, P())))
+      sharded_inputs = jax.device_put(inputs, NamedSharding(fused_mesh, P()))
+      actual, _, _ = nnx.jit(lambda m, x: m(x))(fused, sharded_inputs)
 
     # bf16 everywhere: compare the whole output rather than element by element. A missing bias or the
     # wrong activation is off by O(1) relative error.
-    actual, expected = np.asarray(actual, np.float32), np.asarray(expected, np.float32)
+    actual = np.asarray(actual, np.float32)
     self.assertLess(np.linalg.norm(actual - expected) / np.linalg.norm(expected), 2e-2)
 
 
