@@ -3575,8 +3575,9 @@ class AttentionOp(nnx.Module):
           sinks_logits = self._maybe_shard_with_pspec(sinks_logits, sinks_spec)
       logits = jnp.concatenate([logits, sinks_logits], axis=-1)
 
-    # softmax
-    local_max = jnp.max(logits, axis=-1, keepdims=True)
+    # softmax (stop_gradient on local_max matches jax.nn.softmax and prevents
+    # rematerialization rounding drift from producing 0/0 NaNs in max's tie-count VJP)
+    local_max = jnp.max(jax.lax.stop_gradient(logits), axis=-1, keepdims=True)
     local_exps_combined = jnp.exp(logits - local_max)
     local_sum = jnp.sum(local_exps_combined, axis=-1, keepdims=True)
 

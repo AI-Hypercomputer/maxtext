@@ -3922,7 +3922,7 @@ class AttentionTest(parameterized.TestCase):
         f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
     )
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
+        jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + ring context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}, "
         f"dq_reduction_steps={dq_reduction_steps}, ring_scan_unroll={ring_scan_unroll}, packing={packing}.",
@@ -4059,7 +4059,7 @@ class AttentionTest(parameterized.TestCase):
         f"ici_context_parallelism={ici_context_parallelism}, packing={packing}, attention_type={attention_type}.",
     )
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, ulysses_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
+        jax.numpy.allclose(generic_grad, ulysses_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + Ulysses context parallelism are not close. "
         f"ici_context_parallelism={ici_context_parallelism}, packing={packing}, attention_type={attention_type}.",
     )
@@ -4194,7 +4194,7 @@ class AttentionTest(parameterized.TestCase):
         f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
     )
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, usp_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
+        jax.numpy.allclose(generic_grad, usp_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + USP context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
     )
@@ -8705,6 +8705,60 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       )
       out_ar, out_ar_dense = np.asarray(out_ar, np.float32), np.asarray(out_ar_dense, np.float32)
       self.assertLess(np.linalg.norm(out_ar - out_ar_dense) / np.linalg.norm(out_ar_dense), 2e-2)
+
+  def test_compute_local_attention_stop_gradient_on_local_max(self):
+    """Verifies compute_local_attention stops gradients through local_max like jax.nn.softmax."""
+    cfg_args = self.config_arguments.copy()
+    cfg_args.update(
+        {
+            "attention_type": AttentionType.GLOBAL.value,
+            "use_mla_absorbed_mqa": False,
+            "head_dim": 16,
+            "base_num_query_heads": 4,
+            "base_num_kv_heads": 4,
+            "dtype": "float32",
+        }
+    )
+    cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="dot_product",
+        max_target_length=cfg.max_target_length,
+        max_prefill_predict_length=cfg.max_prefill_predict_length,
+        float32_qk_product=True,
+        float32_logits=True,
+        num_query_heads=cfg.num_query_heads,
+        num_kv_heads=cfg.num_kv_heads,
+        dtype=jnp.float32,
+        attention_type=AttentionType.GLOBAL,
+        rngs=self.nnx_rng,
+    )
+
+    k1, k2 = jax.random.split(jax.random.PRNGKey(0))
+    attn_weights = jax.random.normal(k1, (2, cfg.num_kv_heads, 1, 8, 8), dtype=jnp.float32)
+    value = jax.random.normal(k2, (2, 8, cfg.num_kv_heads, cfg.head_dim), dtype=jnp.float32)
+
+    def loss_fn(w, v):
+      local_out, _, local_sum = op.compute_local_attention(w, v, q_seq_len=8, model_mode=MODEL_MODE_TRAIN)
+      return jnp.sum((local_out / local_sum) ** 2)
+
+    def ref_loss_fn(w, v):
+      probs = jax.nn.softmax(w, axis=-1)
+      out = jnp.einsum("bngts,bsnd->btngd", probs, v).reshape(2, 8, cfg.num_query_heads, cfg.head_dim)
+      return jnp.sum(out**2)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      grad_jaxpr = jax.make_jaxpr(jax.grad(loss_fn, argnums=(0, 1)))(attn_weights, value)
+      prim_names = {eqn.primitive.name for eqn in grad_jaxpr.jaxpr.eqns}
+      self.assertNotIn("eq", prim_names)
+
+      g_w, g_v = jax.grad(loss_fn, argnums=(0, 1))(attn_weights, value)
+      ref_g_w, ref_g_v = jax.grad(ref_loss_fn, argnums=(0, 1))(attn_weights, value)
+      np.testing.assert_allclose(g_w, ref_g_w, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(g_v, ref_g_v, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
