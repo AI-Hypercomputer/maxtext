@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796417808329,
+  "lastUpdate": 1796430524370,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -83714,6 +83714,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1931.995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 367,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Sanbao Su",
+            "username": "susanbao",
+            "email": "sanbao@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "bf9043fc20af138bb9375b98716cb321939d66ea",
+          "message": "`generate_maxtext_config` previously aliased `vllm_config.additional_config[\"maxtext_config\"]` directly, mutating the caller's dict in place with adapter-derived keys (`load_parameters_path`, `base_num_kv_heads`, `global_num_kv_heads`, `padded_base_moe_mlp_dim`, `gdn_mamba_block_size`). In addition, under `load_format == \"dummy\"`, checking `overrides.get(\"load_parameters_path\") is not None` and assigning `None` logged a spurious warning on `\"\"` and passed `None` to `pyconfig.initialize`, failing Pydantic `PathStr` (`str`) validation whenever a non-null `load_parameters_path` was set under the dummy load format.\n\nMake a shallow copy of `vllm_config.additional_config[\"maxtext_config\"]` before applying adapter overrides so caller configs remain intact. Under `load_format == \"dummy\"`, check truthiness (`overrides.get(\"load_parameters_path\")`) and clear non-empty values to `\"\"` instead of `None`, preserving `PathStr` compatibility and overriding any YAML default.\n\nPiperOrigin-RevId: 1036712238",
+          "timestamp": "2026-12-04T23:43:19Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/bf9043fc20af138bb9375b98716cb321939d66ea"
+        },
+        "date": 1796430523268,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.39799999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.989999999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1470.991,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 155.0719999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 323.89199999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1894.459,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 333,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1295.333,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 338.475,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1958.6500000000005,
             "unit": "sec"
           },
           {
