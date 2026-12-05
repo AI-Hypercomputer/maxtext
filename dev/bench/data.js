@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796458966781,
+  "lastUpdate": 1796473537201,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -84050,6 +84050,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1961.5640000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "ceb88bb51a9b47c39e7b519d2216ec95b9740509",
+          "message": "Prefetch offloaded sub-layer inputs one sub-layer ahead in fsdp_prefetch_inhomogeneous backward.\n\nFollow-up to the homogeneous `fsdp_prefetch` backward H2D input prefetching change. When `decoder_layer_input=\"offload\"` is enabled in `fsdp_prefetch_inhomogeneous`, each backward sub-layer previously issued `_host_stack_read(ys[i], ...)` right before `bwd(...)`, placing the async host-to-device copy on the critical path of that sub-layer's recomputation and backward pass.\n\nThis change pipelines offloaded sub-layer input reads one sub-layer ahead (`H2D(j-1) || bwd(j)`), matching how `gather` already pipelines FSDP weight all-gathers across both sub-layer and block boundaries:\n\n- Barrier-tie the initial offloaded-input index `(length * sizes[-1] - 1)` to `g` and prefetch the last block's last sub-layer input before entering the reverse block scan in both `_custom_vjp_nested_prefetch_pipeline_bwd` and `_nested_prefetch_pipeline_bwd_deferred`.\n- Carry the prefetched input `y_cur` across the block scan, `same_group` scans (barrier-tying `y_prev_idx` when `ordered=True` for `unroll=2` buffer reuse), and single-trip boundary loops (`first` / `boundary_step`, including 1-stage and 2-stage DCN), prefetching sub-layer `j-1`'s input from `ys[i]` or the previous group's `ys_prv` concurrently with `bwd(j)`.\n- Keep non-offload paths (`offload_ys=False`) unchanged (`None` carry leaves).\n- Expand `FsdpPrefetchInhomogeneousDeferredTest` offload tests to cover single-block wrap-around `(1, 3)`, group sizes `1`, `2`, `3`, and `5` (unrolled `same_group` with odd remainder) across plain, deferred 1-stage, and deferred 2-stage DCN backward.\n\nPiperOrigin-RevId: 1037032496",
+          "timestamp": "2026-12-05T12:10:55Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/ceb88bb51a9b47c39e7b519d2216ec95b9740509"
+        },
+        "date": 1796473536332,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 233.90999999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 50.12,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1470.682,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 155.3159999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 323.55499999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1910.2630000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1292.836,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 337.721,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1942.7130000000002,
             "unit": "sec"
           },
           {
