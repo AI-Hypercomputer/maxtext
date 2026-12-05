@@ -497,6 +497,7 @@ def _kernel_fwd(
     need_bank: bool = True,
     sort_indices: jax.Array | None = None,
     precomputed_reduce_meta: jax.Array | None = None,
+    valid_count: jax.Array | None = None,
 ):
   """gather_gate_gmm + (linear_gmm_fp8 + ragged_gather_reduce_tc | linear_combine_fwd).
 
@@ -583,10 +584,17 @@ def _kernel_fwd(
             out_2d=p.exact_topk_out_2d,
         )
       else:
-        reduce_meta = lineage_ops.ragged_gather_reduce_tc_metadata(
-            token_indices, 0, size_c, top_k=p.top_k, max_num_tokens=size_c
-        )
-        y3d = lineage_ops.ragged_gather_reduce_tc(out3d, reduce_meta, num_out_tokens=num_tokens, top_k=p.top_k)
+        from maxtext.kernels.ragged import ragged_gather_tc as _tc_gather  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+        if isinstance(precomputed_reduce_meta, _tc_gather.RaggedGatherReduceMetadata):
+          reduce_meta = precomputed_reduce_meta
+          y3d = _tc_gather.ragged_gather_reduce_tc(out3d, reduce_meta, num_out_tokens=num_tokens, top_k=p.top_k)
+        else:
+          cnt = valid_count if valid_count is not None else size_c
+          reduce_meta = lineage_ops.ragged_gather_reduce_tc_metadata(
+              token_indices, 0, cnt, top_k=p.top_k, max_num_tokens=size_c
+          )
+          y3d = lineage_ops.ragged_gather_reduce_tc(out3d, reduce_meta, num_out_tokens=num_tokens, top_k=p.top_k)
     else:
       reduce_meta = None
       y3d = linear_combine_fwd.linear_combine_fwd(
@@ -662,6 +670,10 @@ def _kernel_bwd(
           top_k=p.top_k,
           out_2d=p.exact_topk_out_2d,
       )
+    from maxtext.kernels.ragged import ragged_gather_tc as _tc_gather  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+    if isinstance(reduce_meta, _tc_gather.RaggedGatherReduceMetadata):
+      return _tc_gather.ragged_gather_reduce_tc(dx_routed, reduce_meta, num_out_tokens=num_tokens, top_k=p.top_k)
     meta = (
         reduce_meta
         if isinstance(reduce_meta, lineage_ops.RaggedGatherReduceMetadata)
@@ -1333,3 +1345,178 @@ def _fused_bwd(p: FusedGmm3dParams, residuals, dy2d):
 
 
 _fused_moe_experts_vjp.defvjp(_fused_fwd, _fused_bwd, optimize_remat=True)
+
+
+# -----------------------------------------------------------------------------
+# EP (Ring-of-Experts) custom_vjp wrapper.
+# -----------------------------------------------------------------------------
+
+
+def _prepare_ep(p: FusedGmm3dParams, x_local_3d, wi_local, wo_local, ep_ag_fn):
+  """Quantizes local 3D tokens, all-gathers over EP, and FSDP-gathers flat weights."""
+  p.validate()
+  size_e, size_d, size_f = p.num_experts, p.emb_dim, p.mlp_dim
+  if p.quantized:
+    x_q_local = static_quantize(x_local_3d, p.act_qtype, p.act_scale)
+  else:
+    x_q_local = x_local_3d.astype(p.compute_dtype)
+  x_q3d = ep_ag_fn(x_q_local)
+  w_gate_q = quantize_and_gather_weight(
+      wi_local,
+      p.weight_qtype,
+      p.weight_scale,
+      p.wi_gather_axes,
+      (size_e, size_d, 2 * size_f),
+      latency_ns=p.wi_ag_latency_ns,
+  )
+  wo_q = quantize_and_gather_weight(
+      wo_local,
+      p.weight_qtype,
+      p.weight_scale,
+      p.wo_gather_axes,
+      (size_e, size_f, size_d),
+      latency_ns=p.wi_ag_latency_ns // 2,
+  )
+  return x_q3d, w_gate_q, wo_q
+
+
+def fused_moe_experts_ep(
+    p: FusedGmm3dParams,
+    x_local_3d: jax.Array,  # [N_local, D // 128, 128]
+    wi_local: jax.Array,  # [E_local * D / fsdp, 2F]
+    wo_local: jax.Array,  # [E_local * F / fsdp, D]
+    coeffs: jax.Array,  # [size_c, 1] float32 (sorted-slot order, 0 for padding)
+    token_indices: jax.Array,  # int32 [size_c] in [0, N_ep)
+    group_sizes: jax.Array,  # int32 [E_local]
+    valid_count: jax.Array,  # scalar int32
+    *,
+    ep_axis_name: str | tuple[str, ...],
+    ep_ag_fn: Any,
+    precomputed_reduce_meta: Any = None,
+) -> jax.Array:  # [N_ep, D // 128, 128]
+  """Fused 3D-layout GMMv2 routed experts under EP (Ring-of-Experts)."""
+  return _fused_moe_experts_ep_vjp(
+      p,
+      ep_axis_name,
+      ep_ag_fn,
+      x_local_3d,
+      wi_local,
+      wo_local,
+      coeffs,
+      token_indices,
+      group_sizes,
+      valid_count,
+      precomputed_reduce_meta,
+  )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2))
+def _fused_moe_experts_ep_vjp(
+    p: FusedGmm3dParams,
+    ep_axis_name: str | tuple[str, ...],
+    ep_ag_fn: Any,
+    x_local_3d: jax.Array,
+    wi_local: jax.Array,
+    wo_local: jax.Array,
+    coeffs: jax.Array,
+    token_indices: jax.Array,
+    group_sizes: jax.Array,
+    valid_count: jax.Array,
+    precomputed_reduce_meta: Any = None,
+) -> jax.Array:
+  """Primal implementation of `fused_moe_experts_ep`."""
+  group_sizes = group_sizes.astype(jnp.int32)
+  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, ep_ag_fn)
+  coeffs_f32 = coeffs.reshape(-1, 1).astype(jnp.float32)
+  if p.use_reference:
+    y2d, _, _ = _ref_fwd(p, x_q3d.reshape(-1, p.emb_dim), w_gate_q, wo_q, coeffs_f32, token_indices, group_sizes)
+  else:
+    y2d, _, _ = _kernel_fwd(
+        p,
+        x_q3d,
+        w_gate_q,
+        wo_q,
+        coeffs_f32,
+        token_indices,
+        group_sizes,
+        need_bank=False,
+        precomputed_reduce_meta=precomputed_reduce_meta,
+        valid_count=valid_count,
+    )
+  return y2d.reshape(-1, p.emb_dim // LANES, LANES).astype(x_local_3d.dtype)
+
+
+def _ep_fwd(
+    p,
+    ep_axis_name,
+    ep_ag_fn,
+    x_local_3d,
+    wi_local,
+    wo_local,
+    coeffs,
+    token_indices,
+    group_sizes,
+    valid_count,
+    precomputed_reduce_meta,
+):
+  """Forward pass of `_fused_moe_experts_ep_vjp`."""
+  del ep_axis_name
+  group_sizes = group_sizes.astype(jnp.int32)
+  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, ep_ag_fn)
+  coeffs_f32 = coeffs.reshape(-1, 1).astype(jnp.float32)
+  if p.use_reference:
+    y2d, bank, reduce_meta = _ref_fwd(
+        p, x_q3d.reshape(-1, p.emb_dim), w_gate_q, wo_q, coeffs_f32, token_indices, group_sizes
+    )
+  else:
+    y2d, bank, reduce_meta = _kernel_fwd(
+        p,
+        x_q3d,
+        w_gate_q,
+        wo_q,
+        coeffs_f32,
+        token_indices,
+        group_sizes,
+        need_bank=True,
+        precomputed_reduce_meta=precomputed_reduce_meta,
+        valid_count=valid_count,
+    )
+  y3d = y2d.reshape(-1, p.emb_dim // LANES, LANES).astype(x_local_3d.dtype)
+  res = (x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, bank, reduce_meta)
+  return y3d, res
+
+
+def _ep_bwd(p, ep_axis_name, ep_ag_fn, res, dy3d):
+  """Backward pass of `_fused_moe_experts_ep_vjp`."""
+  x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, bank, reduce_meta = res
+  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, ep_ag_fn)
+  coeffs_f32 = coeffs.reshape(-1, 1).astype(jnp.float32)
+  dy2d = dy3d.reshape(-1, p.emb_dim)
+  if p.use_reference:
+    dx2d, dw_gate, dwo, dcoeffs = _ref_bwd(
+        p, x_q3d.reshape(-1, p.emb_dim), w_gate_q, wo_q, coeffs_f32, token_indices, group_sizes, bank, dy2d
+    )
+    dwi_local = reduce_scatter_weight_grad(dw_gate, p.wi_gather_axes, wi_local)
+    dwo_local = reduce_scatter_weight_grad(dwo, p.wo_gather_axes, wo_local)
+  else:
+    dx2d, dwi_local, dwo_local, dcoeffs = _kernel_bwd(
+        p,
+        x_q3d,
+        w_gate_q,
+        wo_q,
+        coeffs_f32,
+        token_indices,
+        group_sizes,
+        bank,
+        reduce_meta,
+        dy2d,
+        wi_local=wi_local,
+        wo_local=wo_local,
+    )
+  dx3d = dx2d.reshape(-1, p.emb_dim // LANES, LANES).astype(x_local_3d.dtype)
+  dx_local_3d = jax.lax.psum_scatter(dx3d, ep_axis_name, scatter_dimension=0, tiled=True)
+  dcoeffs_out = dcoeffs.reshape(coeffs.shape).astype(coeffs.dtype)
+  return (dx_local_3d, dwi_local, dwo_local, dcoeffs_out, None, None, None, None)
+
+
+_fused_moe_experts_ep_vjp.defvjp(_ep_fwd, _ep_bwd, optimize_remat=True)
