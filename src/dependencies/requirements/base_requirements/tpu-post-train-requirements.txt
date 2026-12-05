@@ -7,7 +7,8 @@ cbor2
 fastapi>=0.139.0
 gepa
 gguf
-google-tunix
+# train_rl.py needs tunix's RLProfileConfig and MLDiagScalarBackend, first released in google-tunix 0.1.8.
+google-tunix>=0.1.8
 gspread
 ipykernel
 ipywidgets
