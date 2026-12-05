@@ -910,6 +910,9 @@ def _allgather_train_logits(raw_logits: Any, seq_len: int, max_target_length: in
 # pylint: disable=too-many-locals,too-many-branches,too-many-statements,redefined-outer-name
 def _run_golden_comparison(config, test_args, model, mesh, tokenizer) -> dict[str, Any]:
   """Executes golden-file forward parity checks, threshold evaluation, and summary persistence."""
+  run_ds41_mm_audit = bool(getattr(test_args, "run_ds41_mm_audit", False))
+  hf_ckpt_for_audit = str(getattr(test_args, "hf_checkpoint_dir_for_audit", ""))
+  export_orbax_dir = str(getattr(test_args, "export_orbax_dir", ""))
   mm_golden_logits_path = str(getattr(test_args, "mm_golden_logits_path", ""))
   thresholds_json_path = str(getattr(test_args, "thresholds_json", ""))
   max_images_per_sample = int(getattr(test_args, "max_images_per_sample", 4))
@@ -935,6 +938,38 @@ def _run_golden_comparison(config, test_args, model, mesh, tokenizer) -> dict[st
     if not isinstance(loaded_thresholds, Mapping):
       raise ValueError(f"--thresholds_json must contain a JSON object, got {type(loaded_thresholds).__name__}")
     thresholds_cfg = dict(loaded_thresholds)
+
+  audit_result = None
+  if run_ds41_mm_audit or export_orbax_dir:
+    from tests.utils import deepseek_v41_mm_audit  # pylint: disable=import-outside-toplevel
+
+    audit_dir = hf_ckpt_for_audit if hf_ckpt_for_audit else str(config.load_parameters_path)
+    try:
+      audit_result = deepseek_v41_mm_audit.audit_loaded_model_against_hf(
+          model=model,
+          config=config,
+          hf_checkpoint_dir=audit_dir,
+          mesh=mesh,
+          verify_all_text_leaves=True,
+          export_orbax_dir=export_orbax_dir if export_orbax_dir else None,
+      )
+    except RuntimeError as exc:
+      if "HF-to-MaxText audit failed" not in str(exc):
+        raise
+      audit_result = {"passed": False, "error": str(exc)}
+    max_logging.log(f"DS41_MM_AUDIT_RESULT: {json.dumps(audit_result)}")
+    if not audit_result["passed"]:
+      fail_summary = {
+          "passed": False,
+          "all_passed": False,
+          "failure_reason": f"HF-to-MaxText pre-forward audit failed: {audit_result}",
+          "audit_result": audit_result,
+          "num_samples": 0,
+          "num_passed": 0,
+          "samples": [],
+      }
+      _write_summary_json_file(summary_json_path, fail_summary)
+      raise DeterministicGateError(f"HF-to-MaxText pre-forward audit failed: {audit_result}")
 
   golden_data: list[dict[str, Any]] = []
   if test_args.golden_logits_path == "" and mm_golden_logits_path == "":
@@ -1589,6 +1624,7 @@ def _run_golden_comparison(config, test_args, model, mesh, tokenizer) -> dict[st
       "long_text_sample_3_status": long_text_sample_3_status,
       "text_gates_passed": bool(all_text_passed),
       "mm_gates_passed": bool(all_mm_passed),
+      "audit_result": audit_result,
       "num_samples": len(sample_reports),
       "num_gated_samples": len(gated_sample_reports),
       "num_deferred_samples": len(deferred_sample_reports),
@@ -1674,7 +1710,7 @@ def _run_golden_comparison(config, test_args, model, mesh, tokenizer) -> dict[st
 
 
 def main(config, test_args, *, preloaded_model: Any = None):  # pylint: disable=redefined-outer-name
-  """Verifies DeepSeek-V4.1 forward logits against pre-loaded goldens and thresholds."""
+  """Verifies DeepSeek-V4.1 forward logits against pre-loaded goldens, thresholds, and optional HF audit."""
   if not test_args.run_hf_model:
     devices_array = maxtext_utils.create_device_mesh(config)
     mesh = jax.sharding.Mesh(devices_array, config.mesh_axes)
@@ -1717,6 +1753,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
       default=deepseek_v41_frozen_topk.DEFAULT_ROUTER_AGREEMENT_ULP_MULTIPLIER,
   )
   arg_parser.add_argument("--max_images_per_sample", type=int, required=False, default=4)
+  arg_parser.add_argument("--run_ds41_mm_audit", type=str2bool, required=False, default=False)
+  arg_parser.add_argument("--hf_checkpoint_dir_for_audit", type=str, required=False, default="")
+  arg_parser.add_argument("--export_orbax_dir", type=str, required=False, default="")
   arg_parser.add_argument("--summary_json", type=str, required=False, default="")
   return arg_parser
 
