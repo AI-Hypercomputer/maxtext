@@ -4986,6 +4986,15 @@ class RLCluster(BaseModel):
           "disable it only when there is enough HBM headroom."
       ),
   )
+  host_local_rollout: Optional[dict[str, Any]] = Field(
+      None,
+      description=(
+          "Per-host rollout engines under multi-controller JAX (tunix ClusterConfig.host_local_rollout). "
+          "A mapping of tunix HostLocalRolloutConfig fields, e.g. {tensor_parallel_size: 4, device_order: auto}; "
+          "{} uses tunix's defaults. None (the default) keeps tunix's single global rollout engine. Setting it "
+          "with a tunix that has no HostLocalRolloutConfig is an error."
+      ),
+  )
 
 
 class VLLM(BaseModel):

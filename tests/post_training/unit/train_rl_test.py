@@ -359,6 +359,39 @@ class TrainRLTest(unittest.TestCase):
     self.assertNotIn(field, received)
     self.assertIn("max_tokens_to_generate", received)
 
+  def test_rl_config_host_local_rollout_defaults_to_none(self):
+    """Unset keeps tunix's single global rollout engine; a mapping is kept as given."""
+    self.assertIsNone(types.RLConfig(model_name="gemma4-26b").host_local_rollout)
+
+    config = types.RLConfig(model_name="gemma4-26b", host_local_rollout={"tensor_parallel_size": 4})
+    self.assertEqual(config.host_local_rollout, {"tensor_parallel_size": 4})
+
+  def test_host_local_rollout_config_builds_the_tunix_config(self):
+    """The mapping becomes tunix's HostLocalRolloutConfig; unset gives None."""
+
+    @dataclasses.dataclass(frozen=True)
+    class FakeHostLocalRolloutConfig:
+      tensor_parallel_size: int | None = None
+      device_order: str = "auto"
+
+    with mock.patch.object(train_rl.rl_cluster_lib, "HostLocalRolloutConfig", FakeHostLocalRolloutConfig, create=True):
+      built = train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout={"tensor_parallel_size": 4}))
+      self.assertEqual(built, FakeHostLocalRolloutConfig(tensor_parallel_size=4))
+      self.assertEqual(
+          train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout={})), FakeHostLocalRolloutConfig()
+      )
+      self.assertIsNone(train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout=None)))
+      # A typo names the keys tunix accepts instead of failing with a bare TypeError.
+      with self.assertRaisesRegex(ValueError, r"unknown keys \['tensor_paralel_size'\].*device_order"):
+        train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout={"tensor_paralel_size": 4}))
+
+  def test_host_local_rollout_config_needs_a_tunix_that_has_it(self):
+    """Setting it against an older tunix fails loudly instead of silently using the global engine."""
+    with mock.patch.object(train_rl, "rl_cluster_lib", SimpleNamespace()):
+      with self.assertRaisesRegex(ValueError, "HostLocalRolloutConfig"):
+        train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout={"tensor_parallel_size": 4}))
+      self.assertIsNone(train_rl.host_local_rollout_config(SimpleNamespace(host_local_rollout=None)))
+
   def test_kwargs_supported_by_keeps_declared_fields_only(self):
     """Knobs the installed tunix does not declare are dropped, with a log line."""
     # pylint: disable=protected-access  # the test targets the internal filter helper
