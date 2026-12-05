@@ -1803,5 +1803,84 @@ class TestNNXNamedScopeContext(unittest.TestCase):
     self.assertIn("_Attn/query_norm/rsqrt", hlo)
 
 
+class MainExitCleanupTest(unittest.TestCase):
+  """Verifies train.main() closes registered data iterators on normal and error exits."""
+
+  def _make_registered_iterator(self):
+    """Creates a MultiHostDataLoadIterator wrapping a counting closable iterator."""
+    from maxtext.input_pipeline import multihost_dataloading  # pylint: disable=import-outside-toplevel
+
+    class CountingIterator:
+      """Minimal iterator that counts close() invocations."""
+
+      def __init__(self):
+        self.close_calls = 0
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return np.zeros((1, 1), dtype=np.int32)
+
+      def close(self):
+        self.close_calls += 1
+
+    inner = CountingIterator()
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator(inner, mock.Mock())
+    self.addCleanup(mh_iter.close)
+    return mh_iter, inner
+
+  def test_main_closes_iterators_on_normal_exit(self):
+    _, inner = self._make_registered_iterator()
+    fake_config = mock.Mock()
+
+    with (
+        mock.patch.object(pre_train, "initialize", return_value=(fake_config, None)),
+        mock.patch.object(pre_train, "record_goodput"),
+        mock.patch.object(pre_train, "maybe_monitor_goodput"),
+        mock.patch.object(pre_train, "get_train_func", return_value=lambda: None),
+    ):
+      pre_train.main(["train.py"])
+
+    self.assertEqual(inner.close_calls, 1)
+
+  def test_main_closes_iterators_on_exception(self):
+    _, inner = self._make_registered_iterator()
+    fake_config = mock.Mock()
+
+    def failing_train():
+      raise RuntimeError("boom")
+
+    with (
+        mock.patch.object(pre_train, "initialize", return_value=(fake_config, None)),
+        mock.patch.object(pre_train, "record_goodput"),
+        mock.patch.object(pre_train, "maybe_monitor_goodput"),
+        mock.patch.object(pre_train, "get_train_func", return_value=failing_train),
+        self.assertRaisesRegex(RuntimeError, "boom"),
+    ):
+      pre_train.main(["train.py"])
+
+    self.assertEqual(inner.close_calls, 1)
+
+  def test_main_exit_cleanup_is_safe_after_prior_cleanup(self):
+    from maxtext.input_pipeline import multihost_dataloading  # pylint: disable=import-outside-toplevel
+
+    _, inner = self._make_registered_iterator()
+    fake_config = mock.Mock()
+
+    def elastic_cleanup_then_exit():
+      multihost_dataloading.cleanup_all_iterators()
+
+    with (
+        mock.patch.object(pre_train, "initialize", return_value=(fake_config, None)),
+        mock.patch.object(pre_train, "record_goodput"),
+        mock.patch.object(pre_train, "maybe_monitor_goodput"),
+        mock.patch.object(pre_train, "get_train_func", return_value=elastic_cleanup_then_exit),
+    ):
+      pre_train.main(["train.py"])
+
+    self.assertEqual(inner.close_calls, 1)
+
+
 if __name__ == "__main__":
   unittest.main()
