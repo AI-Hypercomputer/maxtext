@@ -43,7 +43,11 @@ from maxtext.integration.vllm.convert_utils import (
     resolve_prefuse_moe_weights,
     resolve_rollout_tp,
 )
-from maxtext.integration.vllm.weight_converter import WeightConverter
+from maxtext.integration.vllm.weight_converter import (
+    WeightConverter,
+    is_weight_mapping_manifest,
+    validate_weight_sync_against_manifest,
+)
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import abstract_engine
@@ -2396,6 +2400,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         self._manifest_check_skipped_logged = True
       return []
     with timer.measure("manifest_check_s"):
+      if is_weight_mapping_manifest(self._target_state):
+        return validate_weight_sync_against_manifest(
+            converted_state,
+            self._target_state,
+            drop_tied_dsts=(self._rollout_backend == "vllm_torch"),
+        )
       ns = weights.Names.MAXTEXT if self._rollout_backend == "maxtext" else weights.Names.HF
       return weights.spec_mismatches(
           weights.leaf_specs(converted_state, names=ns),
