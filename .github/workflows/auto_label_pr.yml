@@ -18,7 +18,8 @@
 # its head commit, it removes `skip-ci-tests` with GITHUB_TOKEN (which starts no duplicate label workflow) and
 # dispatches `ci_label_trigger.yml` (`workflow_dispatch` is exempted from GITHUB_TOKEN recursion blocking) to re-run
 # full CI. It does the same when someone adds "pull ready" by hand, e.g. a maintainer on a PR from a fork. After a
-# push, it removes a "pull ready" label that no longer applies.
+# push, it removes a "pull ready" label that no longer applies. A PR that changes a dependency file of the TPU images
+# also gets the `run-e2e-test` label with "pull ready".
 
 name: Add Pull Ready Label
 
@@ -73,6 +74,7 @@ jobs:
                     headRefOid
                     commits { totalCount }
                     labels(first: 100) { nodes { name } }
+                    files(first: 100) { nodes { path } }
                     reviews(last: 100) {
                       nodes {
                         state
@@ -153,12 +155,30 @@ jobs:
               }
             }
 
+            // Dependency files that the TPU images install. A PR that changes one gets "run-e2e-test" with "pull ready".
+            const tpuDepsFiles = [
+              'src/dependencies/requirements/generated_requirements/tpu-requirements.txt',
+              'src/dependencies/extra_deps/pre_train_github_deps.txt',
+              'src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt',
+              'src/dependencies/extra_deps/post_train_github_deps.txt',
+            ]
+            const addRunE2eTestIfNeeded = async () => {
+              if (labels.has('run-e2e-test') || !pullRequest.files.nodes.some(f => tpuDepsFiles.includes(f.path))) return
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pull_number,
+                labels: ['run-e2e-test'],
+              })
+            }
+
             // 1. Manual "pull ready" added (collaborator or maintainer on a fork PR):
             //    run full CI first if not already green; Copybara waits on required_check_runs.
             if (context.eventName === 'pull_request_target' && context.payload.action === 'labeled') {
               if (!pullRequest.isDraft && await needsFullCi()) {
                 await removeSkipCiAndTriggerFullCi()
               }
+              if (!pullRequest.isDraft) await addRunE2eTestIfNeeded()
               return
             }
 
@@ -208,3 +228,4 @@ jobs:
             if (await needsFullCi()) {
               await removeSkipCiAndTriggerFullCi()
             }
+            await addRunE2eTestIfNeeded()
