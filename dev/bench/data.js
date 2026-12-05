@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796487812074,
+  "lastUpdate": 1796502197359,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -84274,6 +84274,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1944.3949999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Alexander Shraer CA",
+            "username": "shralex",
+            "email": "shralex@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "2ad24ae6d77275919d078f2970a07ff29c3c5c46",
+          "message": "Cuts the slowest `cpu-unit` tests in\n`tests/unit/deepseek_v41_mini_verification_test.py` (test-only change; no\nassertions, negative controls, or tolerances changed):\n\n- Trim `MINI_LAYOUT` from 14 to 12 layers while keeping every DeepSeek-V4.1\n  layer type (sliding window, sliding window with engram, ratio-2 and ratio-1\n  KV/index/candidate sources and followers, index-only source, engram on a\n  compressed layer) and two repeats of each scanned segment.\n- Use 2 hyper-connection Sinkhorn iterations where a test compares two runs of\n  the same config.\n- Build models eagerly in `from_pretrained` instead of compiling the random\n  initialization (each value is written out as test weights or overwritten by\n  the unchanged checkpoint load).\n- Jit `train_step` once with output shardings equal to the input state's, so\n  later steps reuse one executable; jit the odd-length forwards and the\n  activation-quantization value-and-grad.\n- Run the training and odd-length tests on a 1-device mesh with\n  `optax.flatten(adamw)` (sharding is not under test; the dense MoE path has no\n  collectives), and leave remat at `none` in tests that do not cover remat,\n  except the scanned side of the scan-vs-unscanned train-step test, which keeps\n  `full` for end-to-end scan + remat + carry coverage (block remat stays\n  covered by the dedicated remat tests).\n- Reuse one identically seeded layer stack across the packed and right-padding\n  isolation runs.\n\nPiperOrigin-RevId: 1037158297",
+          "timestamp": "2026-12-05T19:24:17Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/2ad24ae6d77275919d078f2970a07ff29c3c5c46"
+        },
+        "date": 1796502196355,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 229.13599999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 48.99099999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1465.101,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 154.7729999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 320.568,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1917.5670000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1292.766,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 337.50300000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1949.9289999999992,
             "unit": "sec"
           },
           {
