@@ -55,6 +55,7 @@ from maxtext.common.common_types import (
     KV_HEAD_DIM,
     KV_LORA_UP_PROJ,
     LENGTH,
+    MODEL_MODE_AUTOREGRESSIVE,
     MODEL_MODE_PREFILL,
     MODEL_MODE_TRAIN,
     PREFILL_KV_BATCH,
@@ -378,6 +379,9 @@ class Indexer(nnx.Module):
     # NOTE: If the total available sequence length <= topk, indexer always selects all tokens.
     if k.shape[1] <= self.indexer_topk:
       if not self.config.use_index_share:
+        # AR attention_mask has last dim 1 (single query token); AttentionOp applies KV-cache masks directly.
+        if model_mode == MODEL_MODE_AUTOREGRESSIVE:
+          return None, cached_s, None
         return attention_mask, cached_s, attention_mask
       if self.config.indexer_loss_scaling_factor <= 0.0 or model_mode != MODEL_MODE_TRAIN:
         batch, q_len = inputs_q.shape[0], inputs_q.shape[1]

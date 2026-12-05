@@ -85,6 +85,12 @@ _DEEPSEEK = {
 # MoE and dense DeepSeek layers take different paths to attention, so cover both.
 _DEEPSEEK_MOE = _DEEPSEEK | {"first_num_dense_layers": 1}
 _DEEPSEEK_DENSE = _DEEPSEEK | {"first_num_dense_layers": 3}
+_DEEPSEEK_V32 = _DEEPSEEK_MOE | {
+    "use_indexer": True,
+    "indexer_n_heads": 4,
+    "indexer_head_dim": 64,
+    "indexer_topk": 32,  # >= max_target_length (16), exercising short-sequence AR decode
+}
 
 # Qwen3-Next interleaves three linear-attention (GatedDeltaNet) layers with one
 # full-attention layer, and scanned it runs those as a stacked scan nested inside
@@ -218,6 +224,7 @@ class DecodeConsistencyTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("deepseek_moe", _DEEPSEEK_MOE),
       ("deepseek_dense", _DEEPSEEK_DENSE),
+      ("deepseek_v32_short_seq", _DEEPSEEK_V32),
       ("qwen3_next_unscanned", _QWEN3_NEXT),
       ("qwen3_next_scanned", _QWEN3_NEXT_SCANNED),
       ("qwen3_next_scanned_remainder", _QWEN3_NEXT_SCANNED_REMAINDER),
