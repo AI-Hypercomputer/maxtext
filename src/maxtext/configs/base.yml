@@ -1882,6 +1882,10 @@ use_tokamax_gdn: false
 partial_rotary_factor: 1.0
 
 use_tokamax_splash: false
+# Call the public Tokamax SplashAttention op (tokamax.ops.tpu.SplashAttention) instead of the low-level
+# make_splash_mha kernel directly, so autotuning caches and Tokamax tile heuristics are used automatically.
+# Requires attention=flash and use_tokamax_splash=true.
+use_tokamax_splash_op: false
 # Setting this flag will use a non-pallas implementation.
 use_jax_splash: false
 
