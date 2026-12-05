@@ -597,7 +597,7 @@ class MaxTextForCausalLM(nnx.Module):
     return positions, 0
 
 
-# Monkey-patch KVCacheManager.get_kv_cache_spec to support GDN/Mamba layers in Pure JAX path.
+# Monkey-patch KVCacheManager to support GDN/Mamba layers in Pure JAX path.
 def patch_kv_cache_manager():
   """Monkey-patches KVCacheManager to support hybrid Attention + GDN/Mamba models."""
   # pylint: disable=import-outside-toplevel,protected-access
@@ -614,20 +614,36 @@ def patch_kv_cache_manager():
     max_logging.log("Skipping legacy KVCacheManager patch (tpu-inference provides native JAX hybrid hooks).")
     return
 
-  try:
-    original_get_kv_cache_spec = KVCacheManager.get_kv_cache_spec
-  except AttributeError as e:
+  # tpu-inference v0.34.0 (vLLM >= 5ec99956) replaced KVCacheManager.get_kv_cache_spec
+  # with get_kv_cache_layer_configs, which returns KVCacheLayerConfig entries, and moved
+  # mamba_cache_mode from MambaSpec to MambaManager.Params. Support both APIs until the
+  # pre-v0.34.0 API is no longer used.
+  mamba_manager_cls = None
+  if hasattr(KVCacheManager, "get_kv_cache_layer_configs"):
+    method_name = "get_kv_cache_layer_configs"
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    mamba_manager_cls = MambaManager
+  elif hasattr(KVCacheManager, "get_kv_cache_spec"):
+    method_name = "get_kv_cache_spec"
+  else:
     # Raise a clear error if packages exist but patch target is missing (indicating API change or mismatch)
     raise RuntimeError(
-        "Failed to apply KVCacheManager patch: KVCacheManager.get_kv_cache_spec not found. "
+        "Failed to apply KVCacheManager patch: neither KVCacheManager.get_kv_cache_layer_configs "
+        "nor KVCacheManager.get_kv_cache_spec found. "
         "This usually indicates a vLLM / tpu-inference API change or version mismatch."
-    ) from e
+    )
 
-  KVCacheManager.get_kv_cache_spec = make_patched_get_kv_cache_spec(
-      original_get_kv_cache_spec,
-      MambaSpec,
-      torch,
-      imbalance_threshold=_HYBRID_LAYER_IMBALANCE_THRESHOLD,
+  setattr(
+      KVCacheManager,
+      method_name,
+      make_patched_get_kv_cache_spec(
+          getattr(KVCacheManager, method_name),
+          MambaSpec,
+          torch,
+          imbalance_threshold=_HYBRID_LAYER_IMBALANCE_THRESHOLD,
+          mamba_manager_cls=mamba_manager_cls,
+      ),
   )
   max_logging.log("Successfully applied KVCacheManager patch for hybrid GDN models.")
 
