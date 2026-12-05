@@ -1381,6 +1381,36 @@ class TestQwen3Next(unittest.TestCase):
   def test_full_attention_flash(self):
     return self._run_full_attention_jax_vs_pytorch_attention("flash")
 
+  def test_gated_rms_norm_sigmoid_and_invalid_activation(self):
+    num_features = 16
+    eps = 1e-6
+    rngs = nnx.Rngs(0)
+    norm_sigmoid = Qwen3NextRMSNormGated(
+        num_features=num_features,
+        epsilon=eps,
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        activation="sigmoid",
+        rngs=rngs,
+    )
+    x = jnp.asarray(np.random.RandomState(0).randn(2, 5, num_features), dtype=jnp.float32)
+    gate = jnp.asarray(np.random.RandomState(1).randn(2, 5, num_features), dtype=jnp.float32)
+    scale = jnp.asarray(np.random.RandomState(2).randn(num_features) * 0.1 + 1.0, dtype=jnp.float32)
+    norm_sigmoid.rms_norm.scale.value = scale
+    actual = norm_sigmoid(x, gate)
+    variance = jnp.mean(jnp.square(x), axis=-1, keepdims=True)
+    expected = x * jax.lax.rsqrt(variance + eps) * scale * jax.nn.sigmoid(gate)
+    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-6, atol=1e-6)
+    with self.assertRaisesRegex(ValueError, "Unsupported gated RMSNorm activation"):
+      Qwen3NextRMSNormGated(
+          num_features=num_features,
+          epsilon=eps,
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          activation="relu",  # type: ignore[arg-type]
+          rngs=rngs,
+      )
+
 
 if __name__ == "__main__":
   unittest.main()
