@@ -733,7 +733,13 @@ class TestSamplingFunctions(unittest.TestCase):
 
   def test_zero_temperature_is_greedy(self):
     """Tests that temperature 0 selects the argmax for every sampling algorithm."""
-    for logits in (self.logits, -self.logits, jnp.array([[1.0, 2.0]])):
+    for logits in (
+        self.logits,
+        -self.logits,
+        jnp.array([[1.0, 2.0]]),
+        jnp.array([[1.0, 2.0]], dtype=jnp.float16),  # logits / 1e-6 would overflow float16
+        jnp.array([[0.0, 1e-8]]),  # near-tie: any finite temperature would sample both
+    ):
       greedy_token = jnp.argmax(logits, axis=-1).item()
       vocab_size = logits.shape[-1]
       for algorithm, kwargs in (
@@ -742,7 +748,7 @@ class TestSamplingFunctions(unittest.TestCase):
           ("topk", {"topk": vocab_size}),
           ("composite", {"topk": vocab_size, "nucleus_topp": 1.0}),
       ):
-        for r in jax.random.split(self.rng, 5):
+        for r in jax.random.split(self.rng, 16):
           token = inference_utils.sampling(logits, r, algorithm, temperature=0.0, **kwargs)
           self.assertEqual(token.item(), greedy_token, msg=f"{algorithm=} {logits=}")
 

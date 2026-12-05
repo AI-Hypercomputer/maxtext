@@ -131,22 +131,25 @@ def sampling(logits, rng, algorithm, topk=0, nucleus_topp=0, temperature=1.0):
   nucleus_topp: restricting to p probability mass before sampling
   temperature: temperature parameter for scaling probability
   """
-  # Temperature 0 would divide the logits by zero: every positive logit becomes +inf and
-  # categorical sampling picks the first of them instead of the argmax. Clamp it like the
-  # composite sampler does, so temperature 0 behaves like greedy decoding.
-  temperature = jnp.maximum(temperature, 1e-6)
   if algorithm == "greedy":
     return jnp.argmax(logits, axis=-1)
-  elif algorithm == "weighted":
-    return jax.random.categorical(rng, logits / temperature)
+  # Temperature 0 means greedy decoding. Dividing by it (or by a small epsilon, which overflows
+  # float16 logits) turns the largest logits into ties at +inf, and categorical sampling then
+  # returns the first of them rather than the argmax. temperature may be traced, so select the
+  # argmax with jnp.where and sample with a safe temperature.
+  is_greedy = temperature <= 0
+  safe_temperature = jnp.where(is_greedy, 1.0, temperature)
+  if algorithm == "weighted":
+    sampled = jax.random.categorical(rng, logits / safe_temperature)
   elif algorithm == "nucleus":
-    return sample_nucleus_topp_logits(logits, nucleus_topp, temperature, rng)
+    sampled = sample_nucleus_topp_logits(logits, nucleus_topp, safe_temperature, rng)
   elif algorithm == "topk":
-    return sample_topk_logits(logits, topk, temperature, rng)
+    sampled = sample_topk_logits(logits, topk, safe_temperature, rng)
   elif algorithm == "composite":
-    return sample_topk_topp_weighted(logits, topk, nucleus_topp, temperature, rng)
+    sampled = sample_topk_topp_weighted(logits, topk, nucleus_topp, safe_temperature, rng)
   else:
     raise ValueError(f"Sampling {algorithm=} not supported!")
+  return jnp.where(is_greedy, jnp.argmax(logits, axis=-1).astype(sampled.dtype), sampled)
 
 
 def sample_nucleus_topp_logits(logits, nucleus_topp, temperature, rng):
