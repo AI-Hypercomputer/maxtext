@@ -165,6 +165,29 @@ class PyconfigTest(unittest.TestCase):
       with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):
         initialize(**overrides)
 
+  def test_mesh_ring_axis_rejects_incompatible_options(self):
+    def initialize(**kwargs):
+      return pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          **{"mesh_ring_axis": "tensor", **kwargs},
+      )
+
+    self.assertEqual(initialize().mesh_ring_axis, "tensor")
+    for overrides, message in (
+        ({"hardware": "gpu"}, "TPU only"),
+        ({"mesh_ring_axis": "not_an_axis"}, "is not one of the mesh axes"),
+        ({"custom_mesh": "hybrid_ring_64x4"}, "not compatible with custom_mesh"),
+        ({"allow_split_physical_axes": True}, "not compatible with allow_split_physical_axes"),
+        ({"optimize_mesh_for_tpu_v6e": True}, "not compatible with optimize_mesh_for_tpu_v6e"),
+        (
+            {"use_lineage": True, "model_name": "deepseek3-test", "capacity_factor": 1.0},
+            "not supported with use_lineage",
+        ),
+    ):
+      with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):
+        initialize(**overrides)
+
   def test_replace_returns_updated_copy(self):
     config = pyconfig.initialize(
         [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()], skip_jax_distributed_system=True

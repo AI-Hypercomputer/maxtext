@@ -3075,6 +3075,16 @@ class HardwareAndMesh(BaseModel):
   )
   allow_split_physical_axes: bool = Field(False, description="Allow splitting physical axes for device mesh creation.")
   optimize_mesh_for_tpu_v6e: bool = Field(False, description="Apply transformations to the mesh for TPU v6e.")
+  mesh_ring_axis: str = Field(
+      "",
+      description=(
+          "Logical mesh axis to lay out as physical TPU rings of (size/2)x2 chips; empty disables. TPU only: a"
+          " single 2D slice with one device per chip and an even axis size whose blocks tile the slice."
+          " Not compatible with custom_mesh, allow_split_physical_axes or optimize_mesh_for_tpu_v6e. The other mesh axes"
+          " lose locality and any wraparound, so use it only when the ring axis would otherwise lack wraparound"
+          " (e.g. v6e-128); it is counterproductive on full-torus slices such as v6e-256."
+      ),
+  )
   shardy: bool = Field(True, description="Whether to use shardy XLA backend.")
   prng_impl: Literal["unsafe_rbg", "rbg", "threefry2x32"] = Field(
       "unsafe_rbg", description="JAX default PRNG implementation used for training."
@@ -3159,6 +3169,20 @@ class HardwareAndMesh(BaseModel):
             ),
         ],
     )
+    return self
+
+  @model_validator(mode="after")
+  def validate_mesh_ring_axis(self):
+    """Rejects options that mesh_ring_axis cannot honor."""
+    if not self.mesh_ring_axis:
+      return self
+    if self.hardware != "tpu":
+      raise ValueError(f"mesh_ring_axis is TPU only, got hardware={self.hardware}.")
+    if self.mesh_ring_axis not in self.mesh_axes:
+      raise ValueError(f"mesh_ring_axis={self.mesh_ring_axis} is not one of the mesh axes {self.mesh_axes}.")
+    for name in ("custom_mesh", "allow_split_physical_axes", "optimize_mesh_for_tpu_v6e"):
+      if getattr(self, name):
+        raise ValueError(f"mesh_ring_axis is not compatible with {name}.")
     return self
 
 
@@ -9698,6 +9722,8 @@ class MaxTextConfig(
         raise ValueError(f"use_lineage=True requires rope_type='yarn', got rope_type={self.rope_type!r}.")
       if self.capacity_factor <= 0:
         raise ValueError(f"use_lineage=True requires capacity_factor > 0, got capacity_factor={self.capacity_factor}.")
+      if self.mesh_ring_axis:
+        raise ValueError("mesh_ring_axis is not supported with use_lineage, which builds its own device mesh.")
 
     # The freqs_cis table lookup clamps positions >= max_position_embeddings to the last row, while
     # rope_direct_position_freqs uses the true angle; keep positions in range so both settings agree.
