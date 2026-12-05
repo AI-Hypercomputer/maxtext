@@ -3935,6 +3935,25 @@ class RoutedMoE(nnx.Module):
     target = min(math.ceil(n_chunks * ep / factor), seq_len)
     return next(d for d in range(target, seq_len + 1) if seq_len % d == 0)
 
+  def _local_expert_counts(self, expert_ids, valid_mask=None):
+    """Counts valid `[0, num_experts)` assignments in `expert_ids` into `[num_experts]` int32."""
+    flat = expert_ids.ravel()
+    if valid_mask is None:
+      return jnp.bincount(flat, length=self.config.num_experts).astype(jnp.int32)
+    valid = valid_mask.ravel()
+    return jnp.bincount(
+        jnp.where(valid, flat, 0), weights=valid.astype(jnp.int32), length=self.config.num_experts
+    ).astype(jnp.int32)
+
+  def _build_replica_plan(self, local_counts, num_ep, non_ep_batch_axes=()):
+    """Builds a `ReplicaPlan` from local `[num_experts]` counts, reducing across non-EP batch axes if needed."""
+    if non_ep_batch_axes:
+      local_counts = jax.lax.psum(local_counts, axis_name=non_ep_batch_axes)
+    counts_src = jax.lax.all_gather(local_counts, axis_name=self._expert_parallelism_name)
+    return moe_replica_planner.compute_plan_iter(
+        counts_src, num_ep, self.config.expert_replicas_per_device, self.config.expert_replica_max_send
+    )
+
   def _check_ragged_overflow(
       self,
       logits,
@@ -3946,11 +3965,16 @@ class RoutedMoE(nnx.Module):
       per_expert_scale=None,
       token_mask=None,
       fold_expert_scale=False,
+      non_ep_batch_axes=(),
+      precomputed_plan=None,
   ):
-    """Returns True if permute()'s ragged buffer would overflow for any chunk on any EP shard.
+    """Returns `(took_fallback, precomputed_plans)` for `permute()`'s ragged buffer across `n_chunks`.
 
     Counts this device's (token, k) pairs per chunk per destination EP shard, all-reduces the counts
     over EP (what each shard receives after the all-gather) and compares them with the buffer size.
+    When hot-expert replication is enabled on the ragged all-to-all path, destination shards are
+    computed from post-replication physical slots and the per-chunk plans are returned so `_capped_branch`
+    reuses them instead of running a second in-layer `all_gather` and planner.
     """
     num_ep = self.get_expert_parallelism_size()
     _, selected_experts = self.get_topk(
@@ -3964,17 +3988,32 @@ class RoutedMoE(nnx.Module):
         fold_expert_scale=fold_expert_scale,
     )
     batch, seq_len, top_k = selected_experts.shape
-    # Forced-routing and token_mask padding (-1) maps to no shard, so one_hot gives it an all-zero row.
-    target_shard = selected_experts // (self.config.num_experts // num_ep)
-    counts = jax.nn.one_hot(target_shard, num_ep, dtype=jnp.int32)
-    counts = counts.reshape(batch, n_chunks, -1, num_ep).sum(axis=(0, 2))  # [n_chunks, EP]
-    if num_ep > 1:
-      counts = jax.lax.psum(counts, self._expert_parallelism_name)
+    plans = None
+    if getattr(self.config, "expert_replicas_per_device", 0) > 0 and num_ep > 1 and not self.config.use_ring_of_experts:
+      shard_id = jax.lax.axis_index(self._expert_parallelism_name)
+      plans, chunk_counts = [], []
+      for sel_c in jnp.split(selected_experts, n_chunks, axis=1):
+        raw = self._local_expert_counts(sel_c, valid_expert_mask(sel_c, self.config.num_experts))
+        plan = (
+            precomputed_plan if precomputed_plan is not None else self._build_replica_plan(raw, num_ep, non_ep_batch_axes)
+        )
+        plans.append(plan)
+        dst = plan.route_table[shard_id] // plan.num_slots
+        chunk_counts.append(jnp.bincount(dst, weights=raw, length=num_ep).astype(jnp.int32))
+      plans = tuple(plans)
+      counts = jax.lax.psum(jnp.stack(chunk_counts, axis=0), self._expert_parallelism_name)
+    else:
+      # Forced-routing and token_mask padding (-1) maps to no shard, so one_hot gives it an all-zero row.
+      target_shard = selected_experts // (self.config.num_experts // num_ep)
+      counts = jax.nn.one_hot(target_shard, num_ep, dtype=jnp.int32)
+      counts = counts.reshape(batch, n_chunks, -1, num_ep).sum(axis=(0, 2))  # [n_chunks, EP]
+      if num_ep > 1:
+        counts = jax.lax.psum(counts, self._expert_parallelism_name)
     buffer_size = self.get_ragged_buffer_size(
         batch * (seq_len // n_chunks) * top_k, num_ep, self.config.num_experts, top_k, self.get_ragged_buffer_factor()
     )
     overflow = jnp.any(counts > buffer_size).astype(jnp.int32)
-    return jax.lax.psum(overflow, tuple(self.mesh.axis_names)) > 0
+    return jax.lax.psum(overflow, tuple(self.mesh.axis_names)) > 0, plans
 
   def sparse_matmul(
       self,
@@ -4899,10 +4938,12 @@ class RoutedMoE(nnx.Module):
         skip_token_gather=False,
         token_mask=None,
         replica_gather_axes=(),
+        precomputed_plan=None,
     ):
       local_sorted_indices = None
       all_shards_group_sizes = None
       reshaped_group_sizes = None
+      has_overflow = False
       required_rbf = None
       replica_plan = None
       local_tokens = math.prod(x.shape[:-1])
@@ -4923,32 +4964,36 @@ class RoutedMoE(nnx.Module):
           )
 
         local_num_home_experts = self.config.num_experts // num_ep
+        non_ep_axes = roe_bias_axis_names if (self.config.shard_embed_moe_on_fsdp and weight_gather) else ()
 
         def _physical_route_fn(flat_logical, valid_mask=None):
-          # Build the replica plan inside permute() once flattened top-k expert IDs are available,
-          # and capture it in ra2a_and_route's scope so RouteMetadata can thread it to _moe_body.
-          # When has_invalid_slots is True (forced_routed_experts or token_mask), permute() has
-          # already replaced -1 slots with round-robin dummy indices in [0, num_experts); mask them
-          # out of the planner's [EP, E] counts and keep them in home slots [0, L) (never replicas).
+          # Build (or reuse precomputed) replica plan inside permute() once flattened top-k expert IDs are
+          # available, and capture it in ra2a_and_route's scope so RouteMetadata can thread it to _moe_body.
+          # When has_invalid_slots is True (forced_routed_experts or token_mask), permute() has already replaced
+          # -1 slots with round-robin dummy indices in [0, num_experts); mask them out of the planner's [EP, E]
+          # counts and keep them in home slots [0, L) (never replicas).
           nonlocal replica_plan
-          count_weights = None if valid_mask is None else valid_mask.astype(jnp.int32)
-          local_counts = jnp.bincount(flat_logical, weights=count_weights, length=self.config.num_experts).astype(
-              jnp.int32
-          )
-          if replica_gather_axes:
-            varying_axes = extract_vma(local_counts) if self.config.check_vma else varying_route_axes
-            sync_axes = tuple(ax for ax in replica_gather_axes if ax in varying_axes)
-            if sync_axes:
-              # Sum counts across non-EP weight-gather axes (e.g. QAG over "fsdp") so every shard that gathers
-              # or reduce-scatters replica slots [L, L + R) computes the exact same ReplicaPlan.
-              local_counts = jax.lax.psum(local_counts, axis_name=sync_axes[0] if len(sync_axes) == 1 else sync_axes)
-          counts_src = jax.lax.all_gather(local_counts, axis_name=self._expert_parallelism_name)
-          replica_plan = moe_replica_planner.compute_plan_iter(
-              counts_src,
-              num_ep,
-              num_replicas,
-              self.config.expert_replica_max_send,
-          )
+          if precomputed_plan is not None:
+            replica_plan = precomputed_plan
+          else:
+            count_weights = None if valid_mask is None else valid_mask.astype(jnp.int32)
+            local_counts = jnp.bincount(flat_logical, weights=count_weights, length=self.config.num_experts).astype(
+                jnp.int32
+            )
+            if replica_gather_axes:
+              varying_axes = extract_vma(local_counts) if self.config.check_vma else varying_route_axes
+              sync_axes = tuple(ax for ax in replica_gather_axes if ax in varying_axes)
+              if sync_axes:
+                # Sum counts across non-EP weight-gather axes (e.g. QAG over "fsdp") so every shard that gathers
+                # or reduce-scatters replica slots [L, L + R) computes the exact same ReplicaPlan.
+                local_counts = jax.lax.psum(local_counts, axis_name=sync_axes[0] if len(sync_axes) == 1 else sync_axes)
+            counts_src = jax.lax.all_gather(local_counts, axis_name=self._expert_parallelism_name)
+            replica_plan = moe_replica_planner.compute_plan_iter(
+                counts_src,
+                num_ep,
+                num_replicas,
+                self.config.expert_replica_max_send,
+            )
           phys = replica_plan.route_table[expert_shard_id][flat_logical]
           if valid_mask is not None:
             home_phys = (
@@ -5013,6 +5058,8 @@ class RoutedMoE(nnx.Module):
               self.config.num_experts_per_tok,
               ragged_buffer_factor,
           )
+          if ragged_buffer_factor > 0.0:
+            has_overflow = jnp.sum(all_shards_group_sizes[:, expert_shard_id]) > buffer_size
           input_offsets, send_sizes, output_offsets, recv_sizes = RoutedMoE.get_all_to_all_params(
               all_shards_group_sizes,
               expert_shard_id,
@@ -5094,6 +5141,7 @@ class RoutedMoE(nnx.Module):
               lb_loss=lb_loss,
               bias_updates=bias_updates,
               local_group_sizes=local_group_sizes,
+              has_overflow=has_overflow,
               required_rbf=required_rbf,
               sorted_weights=sorted_weights,
           ),
@@ -5119,6 +5167,7 @@ class RoutedMoE(nnx.Module):
         token_mask=None,
         gathered_topk=None,
         replica_gather_axes=(),
+        precomputed_plan=None,
     ):
       """Performs both across device and within device token routing/sorting"""
       num_ep = self.get_expert_parallelism_size()
@@ -5160,6 +5209,7 @@ class RoutedMoE(nnx.Module):
             skip_token_gather=skip_token_gather,
             token_mask=token_mask,
             replica_gather_axes=replica_gather_axes,
+            precomputed_plan=precomputed_plan,
         )
 
     def non_expert_axes(pspec_dim_axes):
@@ -5944,6 +5994,7 @@ class RoutedMoE(nnx.Module):
         moe_qwag_weight_amax=None,
         gathered_topk=None,
         combine_after=None,
+        precomputed_plan=None,
     ):
       def _unpermute_inputs(intermediate_output, routing):
         """moe_ring_pipeline_mode='combine_per_chunk': orders this chunk's unpermute after the previous chunk's
@@ -6011,6 +6062,7 @@ class RoutedMoE(nnx.Module):
             token_mask=token_mask,
             gathered_topk=gathered_topk,
             replica_gather_axes=replica_gather_axes,
+            precomputed_plan=precomputed_plan,
         )
         x, routing, route_metadata = _tag_routed(x, routing, route_metadata)
         if route_metadata.replica_plan is not None:
@@ -6549,7 +6601,7 @@ class RoutedMoE(nnx.Module):
         max_load_ratio = None if max_load_ratios[0] is None else jnp.max(jnp.stack(max_load_ratios))
         return output, lb_loss, bias_updates, has_overflow, required_rbf, max_load_ratio
 
-      def _route_and_compute(force_dropless, n_chunks=n_chunks, barrier_enabled=barrier_enabled):
+      def _route_and_compute(force_dropless, n_chunks=n_chunks, barrier_enabled=barrier_enabled, precomputed_plans=None):
         """Runs route+compute once; force_dropless=True redoes all n_chunks, not just the overflowing one(s)."""
         packed_topk = maybe_pack_and_all_gather_routing(
             logits,
@@ -6581,6 +6633,7 @@ class RoutedMoE(nnx.Module):
               token_mask=token_mask,
               moe_qwag_weight_amax=moe_qwag_weight_amax,
               gathered_topk=packed_topk,
+              precomputed_plan=None if not precomputed_plans else precomputed_plans[0],
           )
           if not defer_small_ars:
             bias_updates = finalize_bias_updates(bias_updates)
@@ -6647,6 +6700,7 @@ class RoutedMoE(nnx.Module):
               moe_qwag_weight_amax=moe_qwag_weight_amax,
               gathered_topk=chunk_gathered_topk,
               combine_after=outs[-1] if (combine_per_chunk_enabled and outs) else None,
+              precomputed_plan=None if precomputed_plans is None else precomputed_plans[c],
           )
           if accum_chunk_wgrad:
             cur_w0, cur_w1, cur_wo = chunk_weights
@@ -6694,7 +6748,7 @@ class RoutedMoE(nnx.Module):
 
       # In-layer dropless fallback: calculate the overflow, then run either the
       # normal capped path or a chunked dropless path for this layer only (no step replay).
-      took_fallback = self._check_ragged_overflow(
+      took_fallback, precomputed_plans = self._check_ragged_overflow(
           logits,
           pre_bias_logits,
           rngs,
@@ -6704,13 +6758,16 @@ class RoutedMoE(nnx.Module):
           per_expert_scale,
           token_mask=token_mask,
           fold_expert_scale=fold_expert_scale,
+          non_ep_batch_axes=roe_bias_axis_names if (self.config.shard_embed_moe_on_fsdp and weight_gather) else (),
       )
 
       # Both branches return required_rbf with the same structure: None when the
       # log_required_ragged_buffer_factor probe is off, a float32 scalar otherwise. The dropless
       # branch returns the probe value of its own (fallback_chunks) chunking.
       def _capped_branch():
-        out, lb_loss, bias_updates, has_overflow, required_rbf, max_load_ratio = _route_and_compute(False)
+        out, lb_loss, bias_updates, has_overflow, required_rbf, max_load_ratio = _route_and_compute(
+            False, precomputed_plans=precomputed_plans
+        )
         return out, lb_loss, bias_updates, jnp.asarray(has_overflow, dtype=jnp.bool_), required_rbf, max_load_ratio
 
       def _dropless_chunks(n_chunks):
