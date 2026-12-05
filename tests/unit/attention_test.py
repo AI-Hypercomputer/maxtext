@@ -5962,8 +5962,8 @@ class MLATest(attention_test_util.MLATestBase):
     attention_mask = self.get_causal_mask_for_indexer(batch_size, q_len, kv_len)
     indexer_score += attention_mask
 
-    topk_values, _ = jax.lax.top_k(indexer_score, k=2)
-    indexer_mask = mla.indexer.generate_mask(indexer_score, topk_values) + attention_mask
+    topk_values, topk_indices = jax.lax.top_k(indexer_score, k=2)
+    indexer_mask = mla.indexer.generate_mask(indexer_score, topk_values, topk_indices) + attention_mask
 
     loss_dense = mla.calculate_indexer_loss(
         indexer_score=indexer_score,
@@ -6012,8 +6012,8 @@ class MLATest(attention_test_util.MLATestBase):
     # Indexer score matches the shape and is uniform
     indexer_score = jnp.zeros((batch_size, q_len, kv_len)) + attention_mask
 
-    topk_values, _ = jax.lax.top_k(indexer_score, k=2)
-    indexer_mask = mla.indexer.generate_mask(indexer_score, topk_values) + attention_mask
+    topk_values, topk_indices = jax.lax.top_k(indexer_score, k=2)
+    indexer_mask = mla.indexer.generate_mask(indexer_score, topk_values, topk_indices) + attention_mask
 
     loss = mla.calculate_indexer_loss(
         indexer_score=indexer_score,
@@ -6213,12 +6213,12 @@ class MLATest(attention_test_util.MLATestBase):
     mask_original = self.old_generate_mask(topk_indices, s, dtype=dtype)
 
     # Call actual optimized Indexer logic
-    mask_threshold = mla.indexer.generate_mask(scores, topk_values)
+    mask_threshold = mla.indexer.generate_mask(scores, topk_values, topk_indices)
 
     self.assertTrue(jnp.allclose(mask_original, mask_threshold, atol=1e-5))
 
   def test_generate_mask_threshold_ties_exact_k(self):
-    """Verifies that prefix-sum pruning guarantees exactly k unmasked tokens even with boundary ties."""
+    """Verifies that index-based masking guarantees exactly k unmasked tokens even with boundary ties."""
     mla_config_args = self.config_arguments.copy()
     mla_config_args["use_indexer"] = True
     mla_config_args["indexer_topk"] = 3
@@ -6240,7 +6240,7 @@ class MLATest(attention_test_util.MLATestBase):
     )
 
     topk_values, topk_indices = jax.lax.top_k(scores, k=k)
-    mask = mla.indexer.generate_mask(scores, topk_values)
+    mask = mla.indexer.generate_mask(scores, topk_values, topk_indices)
     mask_original = self.old_generate_mask(topk_indices, s=scores.shape[-1], dtype=dtype)
 
     val_true = jnp.array(0.0, dtype=dtype)
@@ -6278,7 +6278,6 @@ class MLATest(attention_test_util.MLATestBase):
         [
             [
                 # 0.9 is strictly greater but appears after three 0.5s.
-                # If cumsum was used unconditionally on (score >= cutoff), 0.9 would get rank 4 and be masked out!
                 # Correct behavior: keep 0.9, and the first two 0.5s to reach exactly k=3.
                 [0.5, 0.5, 0.5, 0.9, 0.1, 0.0, -1.0, -2.0, -3.0, -4.0],
             ]
@@ -6287,7 +6286,7 @@ class MLATest(attention_test_util.MLATestBase):
     )
 
     topk_values, topk_indices = jax.lax.top_k(scores, k=k)
-    mask = mla.indexer.generate_mask(scores, topk_values)
+    mask = mla.indexer.generate_mask(scores, topk_values, topk_indices)
     mask_original = self.old_generate_mask(topk_indices, s=scores.shape[-1], dtype=dtype)
 
     val_true = jnp.array(0.0, dtype=dtype)
@@ -6304,7 +6303,7 @@ class MLATest(attention_test_util.MLATestBase):
     )
 
   def test_generate_mask_approx_k_overflow(self):
-    """Verifies exact-k guarantee when approx_top_k underestimates the threshold."""
+    """Verifies exact-k guarantee even when approx_top_k underestimates the cutoff value."""
     mla_config_args = self.config_arguments.copy()
     mla_config_args["use_indexer"] = True
     mla_config_args["indexer_topk"] = 3
@@ -6317,27 +6316,26 @@ class MLATest(attention_test_util.MLATestBase):
     scores = jnp.array(
         [
             [
-                # Simulating approx_max_k returning an underestimated threshold of 0.5.
-                # However, 0.9, 0.8, 0.7, 0.6 (4 elements) are strictly > 0.5.
+                # 4 elements are strictly > 0.5, so thresholding would overflow.
                 [0.9, 0.8, 0.7, 0.6, 0.5, 0.0, -1.0, -2.0, -3.0, -4.0],
             ]
         ],
         dtype=dtype,
     )
 
-    # Artificially supply a threshold of 0.5 at the end
-    topk_values = jnp.array([[[1.0, 1.0, 0.5]]], dtype=dtype)
-    mask = mla.indexer.generate_mask(scores, topk_values)
+    # Supply an underestimated cutoff value alongside matching selected indices.
+    topk_values = jnp.array([[[0.9, 0.8, 0.5]]], dtype=dtype)
+    topk_indices = jnp.array([[[0, 1, 4]]], dtype=jnp.int32)
+    mask = mla.indexer.generate_mask(scores, topk_values, topk_indices)
 
     val_true = jnp.array(0.0, dtype=dtype)
 
     self.assertFalse(jnp.isnan(mask).any())
     self.assertEqual(jnp.sum(mask[0, 0] == val_true), 3)  # Exactly 3 tokens unmasked
 
-    # It should keep the first 3 elements that are > 0.5 which are 0.9, 0.8, 0.7
     np.testing.assert_array_equal(
         mask[0, 0] == val_true,
-        [True, True, True, False, False, False, False, False, False, False],
+        [True, True, False, False, True, False, False, False, False, False],
     )
 
   def test_generate_mask_threshold_ties_raw(self):

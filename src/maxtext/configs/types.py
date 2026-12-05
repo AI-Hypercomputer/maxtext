@@ -1117,9 +1117,11 @@ class AttentionIndexer(BaseModel):
   indexer_mask_exact_topk: bool = Field(
       True,
       description=(
-          "When True, enforces that exactly k elements are unmasked by the indexer under boundary ties."
-          " When False, uses raw thresholding which is faster but may unmask > k elements"
-          " during ties."
+          "When True, scatters exact top-k indices so exactly k elements are unmasked under"
+          " boundary ties (and `indexer_cutoff_threshold` saves `int32[batch, seq_len,"
+          " indexer_topk]` when set to `device` or `offload`). When False, uses raw"
+          " thresholding (saving scalar `[batch, seq_len]` cutoffs) which may unmask > k"
+          " elements during ties."
       ),
   )
   use_index_share: bool = Field(
@@ -3409,7 +3411,13 @@ class RematAndOffload(BaseModel):
       " backward host prefetch (`dynamic-slice-start`) has no end-of-layer WAR hazard.",
   )
   indexer_cutoff_threshold: RematLocation = Field(
-      RematLocation.REMAT, description="Remat policy for the indexer cutoff threshold (shape: [batch, seq_len])."
+      RematLocation.REMAT,
+      description=(
+          "Remat policy for the indexer top-k selection residual "
+          "(`int32` `topk_indices` of shape [batch, seq_len, indexer_topk] under exact "
+          "top-k, `indexer_topk`x larger than the scalar cutoff [batch, seq_len] used when "
+          "`indexer_mask_exact_topk=False`)."
+      ),
   )
   context: RematLocation = Field(RematLocation.REMAT, description="Remat policy for the attention context.")
   ulysses_qkv: RematLocation = Field(
