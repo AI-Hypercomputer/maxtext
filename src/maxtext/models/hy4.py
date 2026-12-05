@@ -33,7 +33,7 @@ Text decoder layer `i`:
 # pylint: disable=no-name-in-module
 
 import functools
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from flax import nnx
 import jax
@@ -57,6 +57,7 @@ from maxtext.common.common_types import (
     PREFILL_LENGTH,
     ShardMode,
 )
+from maxtext.kernels.mhc import ihc_kernels
 from maxtext.layers import attention_mla
 from maxtext.layers import initializers
 from maxtext.layers import linears
@@ -219,6 +220,67 @@ class Hy4HyperConnection(nnx.Module):
 
     branch_in = jnp.sum(pre[:, :, :, None] * hidden_streams.astype(jnp.float32), axis=2).astype(hidden_streams.dtype)
     return branch_in, post
+
+  def _axis_shard_prod(self, axis_spec) -> int:
+    if axis_spec is None:
+      return 1
+    if isinstance(axis_spec, str):
+      return int(self.mesh.shape.get(axis_spec, 1))
+    prod = 1
+    for a in axis_spec:
+      if a is not None:
+        prod *= int(self.mesh.shape.get(a, 1))
+    return prod
+
+  def fused_pre_post(
+      self,
+      hidden_streams: Array,
+      *,
+      model_mode: Optional[str] = None,
+      interpret: bool = False,
+  ) -> Optional[tuple[Array, Callable[[Array], Array]]]:
+    """Runs fused Pallas iHC pre/post kernels when `use_mhc_pallas_kernel=True` and eligible.
+
+    Returns `(branch_input, apply_post_fn)` or `None` when the fused kernel is
+    disabled or input shape/dtype/sharding is ineligible (falling back to the
+    pure-JAX `compute_pre_post` / `apply_residual` path).
+    """
+    if (
+        not self.config.use_mhc_pallas_kernel
+        or hidden_streams.dtype != jnp.bfloat16
+        or hidden_streams.ndim != 4
+        or self.emb_dim % ihc_kernels.IHC_DIM_CHUNK != 0
+        or self.mesh is None
+    ):
+      return None
+    length_name = "prefill_activation_norm_length" if model_mode == MODEL_MODE_PREFILL else "activation_norm_length"
+    full_pspec = create_sharding(
+        self.mesh,
+        ("activation_batch", length_name, "activation_embed"),
+        rules=get_logical_axis_rules(),
+    ).spec
+    if full_pspec[2] is not None:
+      return None
+    b_shards = self._axis_shard_prod(full_pspec[0])
+    s_shards = self._axis_shard_prod(full_pspec[1])
+    local_tokens = (hidden_streams.shape[0] // b_shards) * (hidden_streams.shape[1] // s_shards)
+    if local_tokens < ihc_kernels.IHC_FWD_BLOCK_TOKENS or local_tokens % ihc_kernels.IHC_FWD_BLOCK_TOKENS != 0:
+      return None
+    return ihc_kernels.ihc_pre_and_post_sharded(
+        hidden_streams,
+        self.fn[...],
+        self.scale[...],
+        self.base[...],
+        mesh=self.mesh,
+        token_pspec=full_pspec,
+        streams=self.k,
+        dim=self.emb_dim,
+        norm_eps=self.rms_norm_eps,
+        eps=self.hc_eps,
+        post_magnitude=self.hc_magnitude,
+        report_cost_estimate=False,
+        interpret=interpret,
+    )
 
   def apply_residual(self, residual: Array, branch_out: Array, post: Array) -> Array:
     """Updates `residual [B, S, K, D]` with `branch_out [B, S, D]` and `post [B, S, K]`."""
@@ -775,7 +837,13 @@ class Hy4DecoderLayer(nnx.Module):
     residual = checkpoint_name(residual, "decoder_layer_input")
 
     # 1. Attention Hyper-Connection + Pre-Norm + Gated MLA
-    attn_in, attn_post = self.attn_hc.compute_pre_post(residual)
+    fused_attn_hc = self.attn_hc.fused_pre_post(residual, model_mode=model_mode)
+    if fused_attn_hc is not None:
+      attn_in, apply_attn_post = fused_attn_hc
+      attn_post = None
+    else:
+      attn_in, attn_post = self.attn_hc.compute_pre_post(residual)
+      apply_attn_post = None
     lnx = self._shard(self.pre_self_attention_layer_norm(self._shard(attn_in)))
     attn_out, _, indexer_mask = self.self_attention(
         lnx,
@@ -788,11 +856,20 @@ class Hy4DecoderLayer(nnx.Module):
         slot=slot,
         prev_indexer_mask=prev_indexer_mask,
     )
-    hidden_states = self._shard(self.attn_hc.apply_residual(residual, self._shard(attn_out), attn_post))
+    if apply_attn_post is not None:
+      hidden_states = self._shard(apply_attn_post(self._shard(attn_out)))
+    else:
+      hidden_states = self._shard(self.attn_hc.apply_residual(residual, self._shard(attn_out), attn_post))
 
     # 2. FFN Hyper-Connection + Post-Norm + Dense MLP / Sparse MoE
     residual = hidden_states
-    ffn_in, ffn_post = self.ffn_hc.compute_pre_post(residual)
+    fused_ffn_hc = self.ffn_hc.fused_pre_post(residual, model_mode=model_mode)
+    if fused_ffn_hc is not None:
+      ffn_in, apply_ffn_post = fused_ffn_hc
+      ffn_post = None
+    else:
+      ffn_in, ffn_post = self.ffn_hc.compute_pre_post(residual)
+      apply_ffn_post = None
     hx = self._shard(self.post_self_attention_layer_norm(self._shard(ffn_in)))
 
     load_balance_loss = None
@@ -811,7 +888,10 @@ class Hy4DecoderLayer(nnx.Module):
           intermediate_sharding=self.mlp_intermediate_sharding,
           out_sharding=self.out_sharding,
       )
-    out = self._shard(self.ffn_hc.apply_residual(residual, self._shard(mlp_out), ffn_post))
+    if apply_ffn_post is not None:
+      out = self._shard(apply_ffn_post(self._shard(mlp_out)))
+    else:
+      out = self._shard(self.ffn_hc.apply_residual(residual, self._shard(mlp_out), ffn_post))
 
     if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
       self.sow(nnx.Intermediate, "moe_lb_loss", load_balance_loss)
