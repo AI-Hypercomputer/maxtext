@@ -71,7 +71,7 @@ from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.inference import kvcache
 from maxtext.inference.kvcache import KVQuant
-from maxtext.utils.sharding import create_sharding
+from maxtext.utils.sharding import create_sharding, maybe_shard_with_name
 from maxtext.utils.globals import EPS
 from maxtext.utils import index_share_utils
 
@@ -966,6 +966,19 @@ class MLA(Attention):
     query = self._maybe_shard_with_logical(query, query_logical_name)
     return query, low_rank_q
 
+  def _hybrid_ulysses_active(self, model_mode) -> bool:
+    """Returns True when MLA-Aware Hybrid Ulysses CP is active for this call."""
+    if not getattr(self.config, "mla_hybrid_ulysses", False) or model_mode != MODEL_MODE_TRAIN:
+      return False
+    ctx_axis = self.config.context_sharding
+    return self.mesh is not None and self.mesh.shape.get(ctx_axis, 1) > 1
+
+  def _hybrid_ulysses_head_sharding(self, batch_logical: str) -> NamedSharding:
+    """Sharding `[B, S_full, H_sharded_on_context, D]` for MLA-Aware Hybrid Ulysses."""
+    batch_spec = create_sharding(self.mesh, (batch_logical,)).spec[0]
+    ctx_axis = self.config.context_sharding
+    return jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(batch_spec, None, ctx_axis, None))
+
   def mla_get_key_value(self, low_rank_main, key_rope, model_mode):
     """get (key,value) pair from mla"""
     if model_mode == MODEL_MODE_PREFILL:
@@ -975,7 +988,11 @@ class MLA(Attention):
       key_logical_name = self.key_axis_names
       value_logical_name = self.value_axis_names
 
-    wkva_out_sharding = create_sharding(self.mesh, key_logical_name)
+    use_hybrid_ulysses = self._hybrid_ulysses_active(model_mode)
+    if use_hybrid_ulysses:
+      wkva_out_sharding = self._hybrid_ulysses_head_sharding(KV_BATCH)
+    else:
+      wkva_out_sharding = create_sharding(self.mesh, key_logical_name)
     if self.config.use_sliced_mla_proj and self.wkv_b.quant is None:
       key_nope = self.wkv_b(
           low_rank_main,
@@ -995,16 +1012,24 @@ class MLA(Attention):
       # Split kv_out into key_nope and value parts.
       key_nope, value = jnp.split(kv_out, [self.qk_nope_head_dim], axis=-1)
     key_rope = jnp.broadcast_to(key_rope, (key_nope.shape[0], key_nope.shape[1], self.num_query_heads, key_rope.shape[3]))
-    key_nope = self._maybe_shard_with_logical(key_nope, key_logical_name)
-    key_rope = self._maybe_shard_with_logical(key_rope, key_logical_name)
+    if use_hybrid_ulysses:
+      key_nope = maybe_shard_with_name(key_nope, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+      key_rope = maybe_shard_with_name(key_rope, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+    else:
+      key_nope = self._maybe_shard_with_logical(key_nope, key_logical_name)
+      key_rope = self._maybe_shard_with_logical(key_rope, key_logical_name)
 
     key = jnp.concatenate([key_nope, key_rope], axis=-1)
 
     if self.config.experimental_sa_quant_k_fp8:
       key = key.astype(jnp.float8_e4m3fn)
 
-    key = self._maybe_shard_with_logical(key, key_logical_name)
-    value = self._maybe_shard_with_logical(value, value_logical_name)
+    if use_hybrid_ulysses:
+      key = maybe_shard_with_name(key, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+      value = maybe_shard_with_name(value, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+    else:
+      key = self._maybe_shard_with_logical(key, key_logical_name)
+      value = self._maybe_shard_with_logical(value, value_logical_name)
     return key, value
 
   def init_mla_kv_caches(self, inputs_kv_shape: Tuple):
@@ -1108,6 +1133,23 @@ class MLA(Attention):
     key_rope = jnp.expand_dims(low_rank_rope, axis=2)
     if not self.is_nope_layer:
       key_rope = self.apply_rotary_embedding(key_rope, inputs_positions=inputs_positions)
+
+    if self._hybrid_ulysses_active(model_mode):
+      # MLA-Aware Hybrid Ulysses: gather compressed [c_kv, k_rope] latents across the context axis
+      # before head-sharded wkv_b expansion instead of gathering expanded K/V.
+      batch_spec = create_sharding(self.mesh, (KV_BATCH,)).spec[0]
+      low_rank_main = maybe_shard_with_name(
+          low_rank_main,
+          jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(batch_spec, None, None)),
+          self.config.shard_mode,
+          self.config.debug_sharding,
+      )
+      key_rope = maybe_shard_with_name(
+          key_rope,
+          jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(batch_spec, None, None, None)),
+          self.config.shard_mode,
+          self.config.debug_sharding,
+      )
 
     key, value = self._build_key_value(low_rank_main, key_rope, model_mode)
     cached_values = [None, None]
@@ -1576,6 +1618,11 @@ class MLA(Attention):
       decoder_segment_ids = jnp.ones(inputs_q.shape[:2], dtype=jnp.int32)
 
     query, low_rank_q = self.mla_query_projection(inputs_q, inputs_positions, model_mode)
+    if self._hybrid_ulysses_active(model_mode):
+      # Single AllToAll (seq <-> heads) across context axis so each CP rank holds full seq for H/CP heads.
+      query = maybe_shard_with_name(
+          query, self._hybrid_ulysses_head_sharding(BATCH_ATTN), self.config.shard_mode, self.config.debug_sharding
+      )
     if self.config.force_q_layout:
       query = layout.with_layout_constraint(query, DLL(major_to_minor=(0, 2, 3, 1)))
     key, value, cached_values = self.mla_kv_projection(

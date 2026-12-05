@@ -953,6 +953,14 @@ class MlaAttention(BaseModel):
           " instead of running full projection + jnp.split."
       ),
   )
+  mla_hybrid_ulysses: bool = Field(
+      False,
+      description=(
+          "MLA-Aware Hybrid Ulysses CP: all-gather compressed [c_kv, k_rope] latents across the context axis, "
+          "shard wkv_b/Q/K/V/O across heads on the context axis, and run local full-sequence attention "
+          "(compatible with attention_sink, record_max_logits/QK-Clip, and segment_ids)."
+      ),
+  )
   use_mla_absorbed_mqa: bool = Field(
       False,
       description=(
@@ -8669,6 +8677,33 @@ class MaxTextConfig(
       )
       if has_quant:
         raise ValueError("`use_mla_absorbed_mqa=True` is incompatible with quantization or FP8 options.")
+    if self.mla_hybrid_ulysses:
+      if self.attention_type != AttentionType.MLA.value:
+        raise ValueError(
+            f"`mla_hybrid_ulysses=True` requires `attention_type='{AttentionType.MLA.value}'`, "
+            f"but found attention_type='{self.attention_type}'."
+        )
+      if self.use_mla_absorbed_mqa:
+        raise ValueError("`mla_hybrid_ulysses=True` is incompatible with `use_mla_absorbed_mqa=True`.")
+      if self.use_indexer:
+        raise ValueError("`mla_hybrid_ulysses=True` is not supported with `use_indexer=True`.")
+      if self.context_parallel_strategy != "all_gather":
+        raise ValueError(
+            "`mla_hybrid_ulysses=True` requires `context_parallel_strategy='all_gather'`, "
+            f"got {self.context_parallel_strategy!r}."
+        )
+      cp_size = self.ici_context_parallelism * self.dcn_context_parallelism
+      if cp_size > 1 and self.context_parallel_load_balance:
+        raise ValueError(
+            "`mla_hybrid_ulysses=True` requires `context_parallel_load_balance=False`: each device attends over the "
+            "full sequence for its local heads in natural order, so load-balancing token reorder would corrupt "
+            "sequence ordering."
+        )
+      if cp_size > 1 and self.num_query_heads % cp_size != 0:
+        raise ValueError(
+            f"`mla_hybrid_ulysses=True` requires `num_query_heads` ({self.num_query_heads}) to be divisible "
+            f"by context parallelism ({cp_size})."
+        )
     if self.attention_type == AttentionType.CHUNK.value and (
         not isinstance(self.chunk_attn_window_size, int) or self.chunk_attn_window_size <= 0
     ):
