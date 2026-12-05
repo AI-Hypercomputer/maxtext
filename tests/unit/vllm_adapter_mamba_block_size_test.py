@@ -427,8 +427,25 @@ class ComputeHybridKvCacheGroupsTest(unittest.TestCase):
 class PatchedGetKvCacheSpecTest(unittest.TestCase):
   """Tests patched get_kv_cache_spec behavior for pure-recurrent and hybrid layouts."""
 
-  def _make_stub_manager(self, num_layers: int, interval: int, decoder_block: object = "qwen3_next"):
-    """Creates a stub KVCacheManager and patched get_kv_cache_spec."""
+  def _make_stub_manager(
+      self,
+      num_layers: int,
+      interval: int,
+      decoder_block: object = "qwen3_next",
+      layer_configs: bool = False,
+  ):
+    """Creates a stub KVCacheManager and patched get_kv_cache_spec.
+
+    Args:
+      num_layers: Number of decoder layers.
+      interval: Hybrid layer cycle interval.
+      decoder_block: MaxText decoder block name (or enum-like object).
+      layer_configs: If True, stubs the tpu-inference v0.34.0 API
+        (get_kv_cache_layer_configs / KVCacheLayerConfig entries).
+
+    Returns:
+      The stub manager, patched method and recorded calls.
+    """
     torch_stub = SimpleNamespace(
         bfloat16=SimpleNamespace(itemsize=2),
         float32=SimpleNamespace(itemsize=4),
@@ -494,6 +511,17 @@ class PatchedGetKvCacheSpecTest(unittest.TestCase):
       def _create_attention_spec(self, block_size, num_kv_heads, head_size, sliding_window=None):
         return ("attn_spec", block_size, num_kv_heads, head_size, sliding_window)
 
+      def _create_attention_layer_config(
+          self, block_size, num_kv_heads, head_size, sliding_window=None, is_draft=False
+      ):
+        return ("attn_layer_config", block_size, num_kv_heads, head_size, sliding_window, is_draft)
+
+    class FakeMambaManager:
+
+      @staticmethod
+      def layer_config(spec, **params):
+        return ("mamba_layer_config", spec, params)
+
     def fake_import(name: str):
       """Stubs optional tpu_inference module imports."""
       if name == "tpu_inference.layers.common.sharding":
@@ -517,6 +545,15 @@ class PatchedGetKvCacheSpecTest(unittest.TestCase):
 
     def orig_spec(manager):
       del manager
+      if layer_configs:
+        return {
+            f"layer.{i}": SimpleNamespace(
+                spec=SimpleNamespace(block_size=16),
+                manager_config=SimpleNamespace(params=SimpleNamespace(sliding_window=None)),
+                is_draft=False,
+            )
+            for i in range(num_layers)
+        }
       return {f"layer.{i}": SimpleNamespace(block_size=16, sliding_window=None) for i in range(num_layers)}
 
     patched = hybrid_cache_utils.make_patched_get_kv_cache_spec(
@@ -525,6 +562,7 @@ class PatchedGetKvCacheSpecTest(unittest.TestCase):
         torch_stub,
         imbalance_threshold=1.5,
         import_module=fake_import,
+        mamba_manager_cls=FakeMambaManager if layer_configs else None,
     )
     return FakeKVCacheManager(), patched, FakeMambaSpec, compact_calls, attn_page_calls, coord_calls, torch_stub, cfg
 
@@ -569,6 +607,26 @@ class PatchedGetKvCacheSpecTest(unittest.TestCase):
       self.assertIsInstance(spec[f"layer.{i}"], fake_mamba_spec)
       self.assertEqual(spec[f"layer.{i}"].kwargs["page_size_padded"], expected_uniform)
     self.assertEqual(spec["layer.3"], ("attn_spec", 16, 2, 64, None))
+
+  def test_layer_configs_api_wraps_mamba_and_attention_layers(self):
+    manager, patched, fake_mamba_spec, compact_calls, _, _, torch_stub, cfg = self._make_stub_manager(
+        num_layers=4, interval=4, layer_configs=True
+    )
+    _, _, expected_mamba_bytes = hybrid_cache_utils.build_qwen_gdn_cache_layout(cfg, torch_stub)
+
+    configs = patched(manager)
+
+    self.assertEqual(len(compact_calls), 1)
+    expected_uniform = 4096 + 3 * expected_mamba_bytes
+    for i in range(3):
+      kind, spec, params = configs[f"layer.{i}"]
+      self.assertEqual(kind, "mamba_layer_config")
+      self.assertIsInstance(spec, fake_mamba_spec)
+      self.assertEqual(spec.kwargs["page_size_padded"], expected_uniform)
+      # mamba_cache_mode moved from MambaSpec to MambaManager.Params.
+      self.assertNotIn("mamba_cache_mode", spec.kwargs)
+      self.assertEqual(params, {"mamba_cache_mode": "none"})
+    self.assertEqual(configs["layer.3"], ("attn_layer_config", 16, 2, 64, None, False))
 
   def test_fallbacks_for_non_maxtext_runners_and_enum_decoder_block(self):
     manager, patched, fake_mamba_spec, compact_calls, _, _, _, _ = self._make_stub_manager(

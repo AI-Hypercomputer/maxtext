@@ -398,6 +398,7 @@ def make_patched_get_kv_cache_spec(
     *,
     imbalance_threshold: float = 1.5,
     import_module: Callable[[str], Any] = importlib.import_module,
+    mamba_manager_cls: Any = None,
 ) -> Callable[[Any], dict[str, Any]]:
   """Builds a patched ``KVCacheManager.get_kv_cache_spec`` for recurrent/hybrid models.
 
@@ -407,16 +408,27 @@ def make_patched_get_kv_cache_spec(
   interval``), skips attention page sizing and dual-pool TPU coordinator hooks
   that divide by ``num_attn_layers * attn_page_size_bytes``.
 
+  tpu-inference v0.34.0 (vLLM >= 5ec99956) replaces ``get_kv_cache_spec`` with
+  ``get_kv_cache_layer_configs``, which returns ``KVCacheLayerConfig`` entries
+  (``spec``, ``manager_config``, ``is_draft``), and moves ``mamba_cache_mode``
+  from ``MambaSpec`` to ``MambaManager.Params``. When ``mamba_manager_cls`` is
+  given, the same patch can wrap ``get_kv_cache_layer_configs``: recurrent layers
+  become ``MambaManager.layer_config(MambaSpec(...), mamba_cache_mode=...)`` and
+  attention layers use ``_create_attention_layer_config``.
+
   Args:
-    original_get_kv_cache_spec: Unpatched ``KVCacheManager.get_kv_cache_spec``.
+    original_get_kv_cache_spec: Unpatched ``KVCacheManager.get_kv_cache_spec``
+      (or ``get_kv_cache_layer_configs`` when ``mamba_manager_cls`` is set).
     mamba_spec_cls: vLLM ``MambaSpec`` class.
     torch_mod: ``torch`` module used to compute Mamba cache dtype item sizes.
     imbalance_threshold: Layer-count imbalance ratio passed to
       ``compute_hybrid_kv_cache_groups``.
     import_module: Module importer callable (injectable for unit tests).
+    mamba_manager_cls: vLLM ``MambaManager`` class. Set it only when patching
+      ``get_kv_cache_layer_configs``; None keeps the ``get_kv_cache_spec`` API.
 
   Returns:
-    Replacement ``get_kv_cache_spec`` method for ``KVCacheManager``.
+    Replacement method for ``KVCacheManager`` (same API as the original).
   """
 
   def patched_get_kv_cache_spec(self: Any) -> dict[str, Any]:
@@ -519,21 +531,43 @@ def make_patched_get_kv_cache_spec(
     if is_hybrid_block:
       for i in range(cfg.base_num_decoder_layers):
         layer_name = f"layer.{i}"
-        if (i + 1) % interval != 0:
-          if layer_name in kv_cache_spec:
-            kv_cache_spec[layer_name] = mamba_spec_cls(
-                block_size=kv_cache_spec[layer_name].block_size,
-                shapes=mamba_shapes,
-                dtypes=mamba_dtypes,
-                page_size_padded=self._hybrid_uniform_page_size_bytes,
+        if layer_name not in kv_cache_spec:
+          continue
+        entry = kv_cache_spec[layer_name]
+        if mamba_manager_cls is not None:
+          # KVCacheLayerConfig entries (tpu-inference v0.34.0+).
+          if (i + 1) % interval != 0:
+            kv_cache_spec[layer_name] = mamba_manager_cls.layer_config(
+                mamba_spec_cls(
+                    block_size=entry.spec.block_size,
+                    shapes=mamba_shapes,
+                    dtypes=mamba_dtypes,
+                    page_size_padded=self._hybrid_uniform_page_size_bytes,
+                ),
                 mamba_cache_mode=mamba_cache_mode,
             )
-        elif layer_name in kv_cache_spec:
+          else:
+            kv_cache_spec[layer_name] = self._create_attention_layer_config(
+                entry.spec.block_size,
+                num_kv_heads,
+                head_size,
+                sliding_window=getattr(entry.manager_config.params, "sliding_window", None),
+                is_draft=entry.is_draft,
+            )
+        elif (i + 1) % interval != 0:
+          kv_cache_spec[layer_name] = mamba_spec_cls(
+              block_size=entry.block_size,
+              shapes=mamba_shapes,
+              dtypes=mamba_dtypes,
+              page_size_padded=self._hybrid_uniform_page_size_bytes,
+              mamba_cache_mode=mamba_cache_mode,
+          )
+        else:
           kv_cache_spec[layer_name] = self._create_attention_spec(
-              kv_cache_spec[layer_name].block_size,
+              entry.block_size,
               num_kv_heads,
               head_size,
-              sliding_window=getattr(kv_cache_spec[layer_name], "sliding_window", None),
+              sliding_window=getattr(entry, "sliding_window", None),
           )
 
     return kv_cache_spec
