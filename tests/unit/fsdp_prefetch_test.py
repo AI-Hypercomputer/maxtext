@@ -1766,14 +1766,17 @@ class FsdpPrefetchInhomogeneousDeferredTest(unittest.TestCase):
   def test_offloaded_sublayer_inputs_match_reference(self):
     if jax.device_count() < 4:
       self.skipTest("Needs 4 devices.")
-    for defer in (False, True):
-      with self.subTest(defer=defer):
-        got, ref, _ = self._grads(num_blocks=2, num_a=3, defer=defer, decoder_layer_input="offload")
-        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
-          np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
-        on_device, _, _ = self._grads(num_blocks=2, num_a=3, defer=defer, decoder_layer_input="device")
-        for g, d in zip(jax.tree.leaves(got), jax.tree.leaves(on_device)):
-          np.testing.assert_allclose(np.asarray(g), np.asarray(d), rtol=1e-6, atol=1e-6)
+    # Cover single-block wrap-around (1, 3), single-sublayer group (2, 1), 2-sublayer group (2, 2),
+    # 3-block non-zero cross-block index (3, 3), and unrolled same-group with odd remainder (2, 5).
+    for num_blocks, num_a in ((1, 3), (2, 1), (2, 2), (3, 3), (2, 5)):
+      for defer in (False, True):
+        with self.subTest(num_blocks=num_blocks, num_a=num_a, defer=defer):
+          got, ref, _ = self._grads(num_blocks=num_blocks, num_a=num_a, defer=defer, decoder_layer_input="offload")
+          for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+          on_device, _, _ = self._grads(num_blocks=num_blocks, num_a=num_a, defer=defer, decoder_layer_input="device")
+          for g, d in zip(jax.tree.leaves(got), jax.tree.leaves(on_device)):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(d), rtol=1e-6, atol=1e-6)
 
   def test_two_stage_dcn_matches_reference(self):
     """2-stage DCN reduction (`RS_ICI(j+1)` + `AR_DCN(j+2)`) across group and block boundaries."""
@@ -1792,9 +1795,11 @@ class FsdpPrefetchInhomogeneousDeferredTest(unittest.TestCase):
         one_stage, _, _ = self._grads(num_blocks, num_a, defer=True, dcn_dp=1)
         for g, o in zip(jax.tree.leaves(got), jax.tree.leaves(one_stage)):
           np.testing.assert_allclose(np.asarray(g), np.asarray(o), rtol=1e-6, atol=1e-6)
-    got, ref, _ = self._grads(2, 3, defer=True, decoder_layer_input="offload", dcn_dp=2)
-    for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
-      np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+    for num_blocks, num_a in ((3, 3), (2, 5)):
+      with self.subTest(offload=True, num_blocks=num_blocks, num_a=num_a):
+        got, ref, _ = self._grads(num_blocks, num_a, defer=True, decoder_layer_input="offload", dcn_dp=2)
+        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
+          np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
 
   def test_two_stage_dcn_opt_out_flag_and_single_slice_hlo_parity(self):
     """Single-slice HLO is unchanged, and `prefetch_fsdp_two_stage_dcn=False` falls back to 1-stage."""
