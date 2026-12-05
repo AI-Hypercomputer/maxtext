@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796473537201,
+  "lastUpdate": 1796487812074,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -84162,6 +84162,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1942.7130000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "9e838d3a6705dfb3094c8c3a841ea239b888042e",
+          "message": "Support cross-layer static FP8 weight QAG and zero-copy FP8 carry in fsdp_prefetch.\n\nWhen `prefetch_fsdp_weights=True`, `quantization=\"fp8_full\"`, and `weight_quantization_calibration_method` uses static (`fixed,...`) scaling, `fsdp_prefetch` previously gathered FSDP-sharded weights in their full storage dtype (bf16/fp32) and relied on per-layer Qwix quantization inside the layer body, transmitting 2x-4x more bytes over ICI and leaving unfused `convert_element_type` casts across the `while_loop` carry.\n\nThis change adds an opt-in `prefetch_fsdp_fp8_weights` config flag (default `False`):\n\n- **Pre-AG static FP8 quantization (`fsdp_prefetch.py`):** Quantize eligible FSDP-sharded 2D+ floating-point weight leaves (excluding 1D/norm/bias/scale/sink/router `gate` leaves) to `float8_e4m3fn` in `gather_fn` before `_apply_sharding_hint`, halving ICI all-gather bytes.\n- **Zero-copy `float8_e4m3fn` scan carry & in-layer unpack:** Keep gathered weights in `float8_e4m3fn` across the `jax.lax.scan` carry and unpack `(x.astype(f32) * scale).astype(orig_dtype)` inside `layout_fn`, `fwd_layer`, and `layer_vjp_fn`. XLA folds dequantize+quantize with in-layer static FP8 matmuls while `jax.vjp` preserves original gradient dtypes (`fp32`/`bf16`).\n- **Config & unit tests (`types.py`, `base.yml`, `fsdp_prefetch_test.py`):** Register `prefetch_fsdp_fp8_weights: bool = False` and add `FsdpPrefetchFp8WeightQagTest` verifying default-off no-op, `float8_e4m3fn` jaxpr lowering, gradient dtype/numerical parity against a quantized-weight reference, and exclusion of sensitive leaves.\n\nPiperOrigin-RevId: 1037040843",
+          "timestamp": "2026-12-05T12:40:17Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/9e838d3a6705dfb3094c8c3a841ea239b888042e"
+        },
+        "date": 1796487810785,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.15499999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.87500000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1470.214,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 157.10499999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 321.6019999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1912.2679999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1299.327,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 338.28,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1944.3949999999995,
             "unit": "sec"
           },
           {
