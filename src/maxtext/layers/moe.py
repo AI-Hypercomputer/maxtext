@@ -320,13 +320,15 @@ def _sort_activations(
     inputs: jax.Array,
     sort_indices: jax.Array,
     use_custom_vjp: bool,
+    inv_sort_indices: jax.Array | None = None,
 ) -> jax.Array:
   """Sort activations by `sort_indices`.
 
   If `use_custom_vjp=True`, then we use a custom backward pass that
   reverses the sort order. Specifically, this unsort operation is simply a sort
-  with `jnp.argsort(sort_indices)` as the sort indices. This is only needed in
-  the case where the compiler generates a less efficient backward pass op.
+  with `jnp.argsort(sort_indices)` as the sort indices (or `inv_sort_indices`
+  when precomputed). This is only needed in the case where the compiler
+  generates a less efficient backward pass op.
 
   Note that `use_custom_vjp=True` assumes that `sort_indices` is a permutation
   of `jnp.arange(inputs.shape[0])`.
@@ -335,6 +337,7 @@ def _sort_activations(
     inputs: `(tokens, ...)`-shaped array of input activations to sort.
     sort_indices: `(tokens,)`-shaped array containing the sort order.
     use_custom_vjp: Whether to use the explicit backward pass.
+    inv_sort_indices: Optional precomputed inverse permutation of `sort_indices`.
 
   Returns:
     `(tokens, ...)`-shaped array of input activations sorted by `sort_indices`.
@@ -343,7 +346,9 @@ def _sort_activations(
 
   with jax.named_scope("sort_activations"):
     if use_custom_vjp:
-      return _sort_activations_custom(inputs, sort_indices)
+      if inv_sort_indices is None:
+        return _sort_activations_custom(inputs, sort_indices)
+      return _sort_activations_custom_with_inv(inputs, sort_indices, inv_sort_indices)
     return inputs[sort_indices, ...]
 
 
@@ -375,6 +380,95 @@ def _sort_activations_custom_bwd(residuals: jax.Array, grads: jax.Array) -> tupl
 
 
 _sort_activations_custom.defvjp(_sort_activations_custom_fwd, _sort_activations_custom_bwd)
+
+
+@jax.custom_vjp
+def _sort_activations_custom_with_inv(
+    inputs: jax.Array, sort_indices: jax.Array, inv_sort_indices: jax.Array
+) -> jax.Array:
+  """Sort activations with precomputed inverse permutation for custom vjp."""
+  del inv_sort_indices
+  return inputs[sort_indices, ...]
+
+
+def _sort_activations_custom_with_inv_fwd(
+    inputs: jax.Array, sort_indices: jax.Array, inv_sort_indices: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+  """Forward pass saving `(sort_indices, inv_sort_indices)`."""
+  return _sort_activations_custom_with_inv(inputs, sort_indices, inv_sort_indices), (sort_indices, inv_sort_indices)
+
+
+def _sort_activations_custom_with_inv_bwd(
+    residuals: tuple[jax.Array, jax.Array], grads: jax.Array
+) -> tuple[jax.Array, None, None]:
+  """Backward pass reusing precomputed inverse permutation without argsort."""
+  sort_indices, inv_sort_indices = residuals
+  return _sort_activations_custom_with_inv(grads, inv_sort_indices, sort_indices), None, None
+
+
+_sort_activations_custom_with_inv.defvjp(_sort_activations_custom_with_inv_fwd, _sort_activations_custom_with_inv_bwd)
+
+
+def _gather_repeat_activations(
+    inputs: jax.Array,
+    sort_indices: jax.Array,
+    num_experts_per_tok: int,
+    use_custom_vjp: bool,
+    inv_sort_indices: jax.Array | None = None,
+) -> jax.Array:
+  """Gathers and sorts `inputs` for `num_experts_per_tok` without `jnp.repeat`.
+
+  Equivalent to `_sort_activations(jnp.repeat(inputs, num_experts_per_tok, axis=0),
+  sort_indices, use_custom_vjp)` without materializing the `(tokens * K, ...)`
+  repeated activation tensor in HBM.
+  """
+  assert inputs.shape[0] * num_experts_per_tok == sort_indices.shape[0]
+  if num_experts_per_tok == 1:
+    return _sort_activations(inputs, sort_indices, use_custom_vjp, inv_sort_indices=inv_sort_indices)
+  with jax.named_scope("sort_activations"):
+    if use_custom_vjp:
+      return _gather_repeat_activations_custom(inputs, sort_indices, num_experts_per_tok, inv_sort_indices)
+    return inputs[sort_indices // num_experts_per_tok, ...]
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _gather_repeat_activations_custom(
+    inputs: jax.Array,
+    sort_indices: jax.Array,
+    num_experts_per_tok: int,
+    inv_sort_indices: jax.Array | None,
+) -> jax.Array:
+  """Forward gather for `_gather_repeat_activations`."""
+  del inv_sort_indices
+  return inputs[sort_indices // num_experts_per_tok, ...]
+
+
+def _gather_repeat_activations_custom_fwd(
+    inputs: jax.Array,
+    sort_indices: jax.Array,
+    num_experts_per_tok: int,
+    inv_sort_indices: jax.Array | None,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None]]:
+  """Forward pass of custom vjp for `_gather_repeat_activations`."""
+  out = _gather_repeat_activations_custom(inputs, sort_indices, num_experts_per_tok, inv_sort_indices)
+  return out, (sort_indices, inv_sort_indices)
+
+
+def _gather_repeat_activations_custom_bwd(
+    num_experts_per_tok: int,
+    residuals: tuple[jax.Array, jax.Array | None],
+    grads: jax.Array,
+) -> tuple[jax.Array, None, None]:
+  """Backward pass: unsort grads and sum across `num_experts_per_tok`."""
+  sort_indices, inv_sort_indices = residuals
+  inv_indices = jnp.argsort(sort_indices) if inv_sort_indices is None else inv_sort_indices
+  unsorted = _sort_activations(grads, inv_indices, use_custom_vjp=True, inv_sort_indices=sort_indices)
+  num_tokens = sort_indices.shape[0] // num_experts_per_tok
+  grad_inputs = jnp.sum(unsorted.reshape(num_tokens, num_experts_per_tok, *grads.shape[1:]), axis=1)
+  return grad_inputs, None, None
+
+
+_gather_repeat_activations_custom.defvjp(_gather_repeat_activations_custom_fwd, _gather_repeat_activations_custom_bwd)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
@@ -3338,10 +3432,18 @@ class RoutedMoE(nnx.Module):
             )
         else:
           sorted_inputs = _route_activations(inputs_2d, flatten_selected_experts_safe)
-      else:
-        # sort inputs for number of selected experts
+      elif is_qarray:
+        # QArray inputs go through Qwix interception on repeat/sort.
         replicated_inputs_2d = jnp.repeat(inputs_2d, self.num_experts_per_tok, axis=0)
         sorted_inputs = _sort_activations(replicated_inputs_2d, sorted_selected_experts, use_custom_sort_vjp)
+      else:
+        # Gather and sort inputs directly without materializing `jnp.repeat(inputs_2d, K, axis=0)`.
+        sorted_inputs = _gather_repeat_activations(
+            inputs_2d,
+            sorted_selected_experts,
+            self.num_experts_per_tok,
+            use_custom_sort_vjp,
+        )
       if has_per_token_scale:
         sorted_scale_1d = scale_1d[sorted_selected_experts // self.num_experts_per_tok]
 
@@ -3521,18 +3623,23 @@ class RoutedMoE(nnx.Module):
       if use_transposed_combine:
         reshaped_weights = jnp.reshape(weights, (-1, self.num_experts_per_tok))
         reshaped_weights = reshaped_weights.T
+        num_combine_tokens = reshaped_weights.shape[1]
         revert_indices = jnp.reshape(
             jnp.argsort(sorted_selected_experts),
             (-1, self.num_experts_per_tok),
         ).T.reshape(-1)
+        inv_revert_indices = (sorted_selected_experts % self.num_experts_per_tok) * num_combine_tokens + (
+            sorted_selected_experts // self.num_experts_per_tok
+        )
         unsort_intermediate = _sort_activations(
             intermediate,
             revert_indices,
             use_custom_sort_vjp,
+            inv_sort_indices=inv_revert_indices,
         )
         reshaped_intermediate = jnp.reshape(
             unsort_intermediate,
-            (self.num_experts_per_tok, reshaped_weights.shape[1], -1),
+            (self.num_experts_per_tok, num_combine_tokens, -1),
         )
         einsum_subscripts = "KBE,KB -> BE"
       else:
@@ -3540,6 +3647,7 @@ class RoutedMoE(nnx.Module):
             intermediate,
             jnp.argsort(sorted_selected_experts),
             use_custom_sort_vjp,
+            inv_sort_indices=sorted_selected_experts,
         )
         reshaped_weights = jnp.reshape(weights, (-1, self.num_experts_per_tok))
         reshaped_intermediate = jnp.reshape(
