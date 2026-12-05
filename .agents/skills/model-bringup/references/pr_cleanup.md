@@ -6,6 +6,7 @@
 
 Inspect the cumulative diff against the intended PR base, including earlier commits and uncommitted bring-up work. Preserve unrelated user changes; record the validated revision and reproduction commands before editing.
 
+- Keep local `{model_name}_handover.md` out of the committed model PR; before removing temporary artifacts or excluding/deleting the handover, check its Section 4 `Wiki Distillation` status and run [wiki_distillation.md](wiki_distillation.md) first if it is `PENDING`.
 - Remove obsolete comparison/inspection scripts, activation dumps, one-off conversion helpers, and local fixtures after checking callers. Keep maintained tests, reusable validation tools, and fixtures needed to reproduce correctness.
 - Before removing tools, preserve evidence/reproduction instructions in the handover or project docs; update commands referencing removed scripts.
 - Remove unused debug prints/logging, breakpoints, commented-out experiments, stale comments/docstrings, pseudocode, and temporary shortcuts. Keep architectural explanations, public API docs, and maintained diagnostics.
@@ -35,6 +36,8 @@ Split by dependency and review purpose, not file count/equal size. Each layer ne
 | 5 | End-to-end integration and documentation, if distinct | Remaining runnable integration, maintained logits/decode regression coverage, model support documentation, and reproduction instructions. Put documentation that belongs to an earlier layer there instead. |
 
 Do not force five PRs: combine small scaffolding/config changes and reorder config after blocks if needed. Keep blocks and tests together. Shared framework changes may form a prerequisite with regression tests. Every intermediate state must avoid dangling imports, missing hooks, and configs selecting unimplemented decoders.
+
+Keep approved `.agents/skills/model-bringup/references/wiki/` updates out of the model code stack; package them in a separate standalone PR/commit (in OSS git checkouts, stage any newly created wiki file explicitly with `git add -f .agents/skills/model-bringup/references/wiki/<topic>.md` because `.agents/` is gitignored).
 
 Before rearranging commits, write a stack manifest: each layer's title, purpose, files/hunks, predecessor, and validation commands/results. Assign shared-file hunks by dependency; cover every intended change exactly once.
 
