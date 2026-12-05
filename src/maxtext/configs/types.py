@@ -3272,6 +3272,16 @@ class LayoutAndSharding(BaseModel):
           " single-stage reduction path."
       ),
   )
+  prefetch_fsdp_fp8_weights: bool = Field(
+      False,
+      description=(
+          "With prefetch_fsdp_weights=True, shard_mode='explicit', quantization='fp8_full',"
+          " use_qwix_quantization=True, and static ('fixed,...') weight_quantization_calibration_method,"
+          " quantize FSDP-sharded 2D+ floating-point weights to float8_e4m3fn before the cross-layer all-gather"
+          " and carry them in float8_e4m3fn across the scan loop, unpacking inside each layer so ICI all-gather"
+          " bytes are halved and original gradient dtypes are preserved."
+      ),
+  )
 
 
 class DcnParallelism(BaseModel):
@@ -8168,6 +8178,26 @@ class MaxTextConfig(
             "qwix_disable_channelwise_axes=True requires fixed weight_quantization_calibration_method,"
             f" got {self.weight_quantization_calibration_method!r}."
         )
+    if self.prefetch_fsdp_fp8_weights:
+      w_calib = str(self.weight_quantization_calibration_method)
+      if w_calib.lower().startswith("fixed"):
+        parts = [p.strip() for p in w_calib.split(",")]
+        try:
+          if len(parts) == 2:
+            max_val = float(parts[1])
+            valid = math.isfinite(max_val) and max_val > 0.0
+          elif len(parts) == 3:
+            min_val, max_val = float(parts[1]), float(parts[2])
+            valid = math.isfinite(max_val) and max_val > 0.0 and min_val == -max_val
+          else:
+            valid = False
+        except ValueError:
+          valid = False
+        if not valid:
+          raise ValueError(
+              "prefetch_fsdp_fp8_weights=True requires symmetric positive 'fixed,max' or 'fixed,-max,max'"
+              f" weight_quantization_calibration_method, got {w_calib!r}."
+          )
 
     if self.pipeline_parallel_layers == -1:
       if self.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5):

@@ -2500,5 +2500,142 @@ class FsdpPrefetchSownIntermediatesTest(unittest.TestCase):
     self.assertFalse(nnx.state(single, attention_mla.indexer_losses))
 
 
+class FsdpPrefetchFp8WeightQagTest(unittest.TestCase):
+  """`prefetch_fsdp_fp8_weights` quantizes FSDP weights to float8_e4m3fn before AG and carries them in FP8."""
+
+  def test_config_default_and_override(self):
+    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+
+    cfg_default = pyconfig.initialize(["", "base_output_directory=gs://unused", "run_name=test"])
+    self.assertFalse(cfg_default.prefetch_fsdp_fp8_weights)
+    cfg_on = pyconfig.initialize(
+        ["", "base_output_directory=gs://unused", "run_name=test", "prefetch_fsdp_fp8_weights=True"]
+    )
+    self.assertTrue(cfg_on.prefetch_fsdp_fp8_weights)
+    for bad_calib in ("fixed", "fixed,0", "fixed,-1,2", "fixed,abc", "fixed,inf", "fixed,-inf,inf", "fixed,nan"):
+      with self.subTest(bad_calib=bad_calib), self.assertRaises(ValueError):
+        pyconfig.initialize(
+            [
+                "",
+                "base_output_directory=gs://unused",
+                "run_name=test",
+                "prefetch_fsdp_fp8_weights=True",
+                f"weight_quantization_calibration_method={bad_calib}",
+            ]
+        )
+
+  def test_fp8_qag_all_gather_and_grad_parity(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    mesh = jax.make_mesh((4,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:4])
+    length, dim, batch = 6, 8, 8
+    layers = [_ToyLayer(dim, nnx.Rngs(params=i)) for i in range(length)]
+    graphdef = nnx.graphdef(layers[0])
+    base_params = jax.tree.map(lambda *xs: jnp.stack(xs), *[nnx.state(l, nnx.Param) for l in layers])
+    x_np = np.random.default_rng(0).standard_normal((batch, dim)).astype(np.float32)
+
+    def run(
+        params,
+        *,
+        enable_fp8_qag,
+        use_qwix=True,
+        calib="FIXED,-224,224",
+        remat_policy=None,
+        unquantized_modules=(),
+    ):
+      config = types.SimpleNamespace(
+          param_scan_axis=0,
+          shard_mode=ShardMode.EXPLICIT,
+          debug_sharding=False,
+          prefetch_fsdp_defer_grad_reduce_scatter=True,
+          prefetch_fsdp_fp8_weights=enable_fp8_qag,
+          quantization="fp8_full",
+          use_qwix_quantization=use_qwix,
+          weight_quantization_calibration_method=calib,
+          unquantized_modules=unquantized_modules,
+      )
+
+      def loss(p, x):
+        y, _, _ = fsdp_prefetch.apply_layers_with_fsdp_prefetch(
+            nnx.merge(graphdef, p), x, length=length, mesh=mesh, config=config, remat_policy=remat_policy
+        )
+        return (y * y).sum()
+
+      with jax.set_mesh(mesh):
+        p_sharded = jax.tree.map(lambda v: jax.device_put(v, PartitionSpec(None, "fsdp", None)), params)
+        x = jax.device_put(x_np, PartitionSpec("fsdp", None))
+        lowered = jax.jit(jax.grad(loss)).lower(p_sharded, x)
+        hlo = lowered.as_text("hlo")
+        grads = lowered.compile()(p_sharded, x)
+      return grads, hlo
+
+    # Verify both float32 and bfloat16 master weights, plus non-full remat policy.
+    save_policy = jax.checkpoint_policies.save_only_these_names("mlpwi")
+    for dtype, remat_policy, tol in (
+        (jnp.float32, None, 1e-5),
+        (jnp.bfloat16, save_policy, 2e-2),
+    ):
+      with self.subTest(dtype=dtype, remat=remat_policy is not None):
+        params = jax.tree.map(lambda w, dt=dtype: w.astype(dt), base_params)
+        grads_off, hlo_off = run(params, enable_fp8_qag=False, remat_policy=remat_policy)
+        grads_on, hlo_on = run(params, enable_fp8_qag=True, remat_policy=remat_policy)
+
+        self.assertNotIn("f8e4m3fn", hlo_off)
+        # Assert that f8e4m3fn directly enters all-gather and rides in the multi-trip while-loop carry.
+        self.assertRegex(hlo_on, r"f8e4m3fn\[[^\]]+\].*all-gather")
+        self.assertRegex(hlo_on, r"f8e4m3fn\[[^\]]+\][^\n]*\bwhile\(")
+        for g_on, g_off in zip(jax.tree.leaves(grads_on), jax.tree.leaves(grads_off)):
+          self.assertEqual(g_on.dtype, g_off.dtype)
+
+        fmax = float(jnp.finfo(jnp.float8_e4m3fn).max)
+        scale = 224.0 / fmax
+
+        def _round_fp8(w, dt=dtype, fmax=fmax, scale=scale):
+          q = jnp.clip(w.astype(jnp.float32) / scale, -fmax, fmax).astype(jnp.float8_e4m3fn)
+          return (q.astype(jnp.float32) * scale).astype(dt)
+
+        q_params = jax.tree.map(_round_fp8, params)
+
+        def ref_loss(p, x):
+          for i in range(length):
+            x, _ = nnx.merge(graphdef, jax.tree.map(lambda v, i=i: v[i], p))(x)
+          return (x * x).sum()
+
+        ref_grads = jax.grad(ref_loss)(q_params, x_np)
+        for g_on, g_ref in zip(jax.tree.leaves(grads_on), jax.tree.leaves(ref_grads)):
+          np.testing.assert_allclose(np.asarray(g_on, np.float32), np.asarray(g_ref, np.float32), rtol=tol, atol=tol)
+
+    # Activation gate fallback: use_qwix_quantization=False or non-static calib leaves HLO unquantized.
+    _, hlo_no_qwix = run(base_params, enable_fp8_qag=True, use_qwix=False)
+    self.assertNotIn("f8e4m3fn", hlo_no_qwix)
+    _, hlo_absmax = run(base_params, enable_fp8_qag=True, calib="absmax")
+    self.assertNotIn("f8e4m3fn", hlo_absmax)
+
+    # Sensitive, already-8-bit, 1D, and user-excluded leaves are skipped.
+    s_2d = jax.sharding.NamedSharding(mesh, PartitionSpec("fsdp", None))
+    w_3d = jax.ShapeDtypeStruct((length, dim, dim), jnp.float32)
+    w_2d = jax.ShapeDtypeStruct((length, dim), jnp.float32)
+    w_fp8 = jax.ShapeDtypeStruct((length, dim, dim), jnp.float8_e4m3fn)
+    eligible = fsdp_prefetch._fp8_qag_eligible  # pylint: disable=protected-access
+    self.assertTrue(eligible(("mlp", "wi_0"), w_3d, s_2d, mesh))
+    self.assertTrue(eligible(("self_attention", "linear_gate"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("moe_block", "gate"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("moe_block", "shared_expert_gate"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("attn_hc", "fn"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("ffn_hc", "fn"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("mhc_attention", "phi_pre"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("hc_attn_fn", "kernel"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("hc_ffn_fn", "kernel"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("self_attention_res_proj", "kernel"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("mamba", "conv1d"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("indexer", "weights_proj"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("pre_norm", "scale"), w_3d, s_2d, mesh))
+    self.assertFalse(eligible(("mlp", "bias"), w_2d, s_2d, mesh))
+    self.assertFalse(eligible(("mlp", "wi_0"), w_fp8, s_2d, mesh))
+    self.assertFalse(eligible(("self_attention", "in_proj_ba"), w_3d, s_2d, mesh, ("in_proj_ba",)))
+    self.assertFalse(eligible(("DeepSeekMoeBlock_0", "A_log"), w_3d, s_2d, mesh, ("A_log",)))
+    self.assertFalse(eligible(("DeepSeekMoeBlock_0", "wi_0"), w_3d, s_2d, mesh, ("DeepSeekMoeBlock_0",)))
+
+
 if __name__ == "__main__":
   absltest.main()
