@@ -3315,9 +3315,10 @@ class Qwen3OmniMoeVisionPatchMerger(nnx.Module):
       hidden_unmerged = self.ln_q(hidden_unmerged)
       hidden = hidden_unmerged.reshape(batch_size, num_blocks, tokens_per_block * base_hidden_size)
 
-    # MLP: Linear -> GELU -> Linear
+    # MLP: Linear -> GELU -> Linear. The HF patch mergers use nn.GELU() (exact erf form), unlike the vision MLP
+    # (gelu_pytorch_tanh).
     hidden = self.mlp_0(hidden)
-    hidden = jax.nn.gelu(hidden)
+    hidden = jax.nn.gelu(hidden, approximate=False)
     hidden = self.mlp_2(hidden)
 
     return hidden
@@ -3671,6 +3672,9 @@ class Qwen3OmniMoeVisionEncoder(nnx.Module):
         num_position_embeddings=num_pos,
         hidden_size=hs,
         spatial_merge_size=self.spatial_merge_size,
+        # Keep the interpolated table in float32: it is added to the float32 patch embedding (HF adds it in the
+        # patch-embedding dtype); the bf16 default fprop cast would round it.
+        cast_as_fprop_dtype=False,
         rngs=rngs,
     )
 
@@ -3738,6 +3742,22 @@ class Qwen3OmniMoeVisionEncoder(nnx.Module):
     x = x + pos
     valid_grid = video_grid_thw
 
+    # Videos: like HF (cu_seqlens per temporal grid step), every frame is its own attention segment. Segment id =
+    # frame index + 1 for valid patches, 0 for padded patches (padded patches only attend to each other).
+    block_mask = attention_mask
+    if num_frames > 1:
+      seq_len = num_frames * height * width
+      patch_idx = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
+      if valid_grid is not None:
+        grid = jnp.asarray(valid_grid, dtype=jnp.int32).reshape(-1, 3)
+        frame_idx = patch_idx // jnp.maximum(grid[:, 1:2] * grid[:, 2:3], 1)
+      else:
+        frame_idx = jnp.broadcast_to(patch_idx // (height * width), (batch_size, seq_len))
+      block_mask = frame_idx + 1
+      if attention_mask is not None:
+        block_mask = jnp.where(attention_mask > 0, block_mask, 0)
+      block_mask = block_mask.astype(jnp.int32)
+
     h_traj = []
     for i in range(self.depth):
       block_name = f"blocks_{i}"
@@ -3747,7 +3767,7 @@ class Qwen3OmniMoeVisionEncoder(nnx.Module):
           num_frames=num_frames,
           height=height,
           width=width,
-          attention_mask=attention_mask,
+          attention_mask=block_mask,
           valid_grid=valid_grid,
       )
       h_traj.append(x)

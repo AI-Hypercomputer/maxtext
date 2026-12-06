@@ -104,6 +104,44 @@ def normalize_images(images, mean, std):
   return images
 
 
+def align_deepstack_features(image_feats, image_mask, video_feats, video_mask, video_token_masks=None):
+  """Aligns Qwen3-VL deepstack features with the visual tokens of each text row.
+
+  Per deepstack layer, the image features are placed at the image-pad tokens and the video features at the
+  video-pad tokens exactly as `merge_mm_embeddings` places the projector outputs (flattening several images per row,
+  valid video tokens first), then the visual tokens of each row are packed to the front in sequence order. The result
+  is what `deepstack_process` expects for the union mask `image_mask | video_mask` (HF `visual_pos_masks`).
+
+  Args:
+    image_feats: list (one per deepstack layer) of (B * N_img, T, D) arrays, or None.
+    image_mask: (B, S) image-pad mask, or None.
+    video_feats: list of (B * N_vid, T, D) arrays, or None.
+    video_mask: (B, S) video-pad mask, or None.
+    video_token_masks: optional valid-token mask of the (padded) video tokens.
+
+  Returns:
+    list of (B, S, D) arrays, or None when there are no deepstack features.
+  """
+  if image_feats is None and video_feats is None:
+    return None
+  ref = image_feats if image_feats is not None else video_feats
+  ref_mask = image_mask if image_mask is not None else video_mask
+  union = jnp.zeros(ref_mask.shape, dtype=bool)
+  for m in (image_mask if image_feats is not None else None, video_mask if video_feats is not None else None):
+    if m is not None:
+      union = union | (m != 0)
+  order = jnp.argsort(~union, axis=1, stable=True)
+  out = []
+  for k, feat in enumerate(ref):
+    tok = jnp.zeros(ref_mask.shape + (feat.shape[-1],), dtype=feat.dtype)
+    if image_feats is not None:
+      tok = merge_mm_embeddings(tok, image_feats[k], image_mask)
+    if video_feats is not None:
+      tok = merge_mm_embeddings(tok, video_feats[k], video_mask, token_masks=video_token_masks)
+    out.append(jnp.take_along_axis(tok, order[:, :, None], axis=1))
+  return out
+
+
 def merge_mm_embeddings(
     text_embeddings: np.ndarray | jnp.ndarray,
     multimodal_embeddings: np.ndarray | jnp.ndarray,

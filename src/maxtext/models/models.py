@@ -36,6 +36,7 @@ from maxtext.layers.encoders import AudioDecoder, AudioEncoder, VisionEncoder
 from maxtext.layers.multi_token_prediction import MultiTokenPredictionBlock
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.multimodal import processor as mm_processor
+from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import max_logging
 from maxtext.utils import sharding
 
@@ -271,8 +272,11 @@ class Transformer(nnx.Module):
     image_embeddings = None
     video_embeddings = None
     audio_embeddings = None
+    # deepstack_visual_embeds stays as passed: callers that run the vision encoder themselves (vLLM) provide it.
+    deepstack_image = None
+    deepstack_video = None
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
-      image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+      image_embeddings, deepstack_image = self.vision_encoder(  # pyrefly: ignore[not-callable]
           input_images=encoder_images, deterministic=not enable_dropout
       )
       bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
@@ -280,7 +284,7 @@ class Transformer(nnx.Module):
       )
 
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_videos is not None:
-      video_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+      video_embeddings, deepstack_video = self.vision_encoder(  # pyrefly: ignore[not-callable]
           input_images=encoder_videos,
           input_masks=encoder_video_masks,
           video_grid_thw=encoder_video_grid_thw,
@@ -289,6 +293,13 @@ class Transformer(nnx.Module):
       encoder_video_masks = mm_processor.downsample_video_mask_to_tokens(encoder_video_masks, self.config)
       bidirectional_mask_video = mm_processor.get_bidirectional_mask_vision(
           self.config, decoder_input_tokens, is_video=True
+      )
+
+    if deepstack_image is not None or deepstack_video is not None:
+      # Deepstack features of all images and videos, aligned with the visual tokens of each text row (several
+      # images per row, image + video rows and padded video tokens included), as HF builds `visual_pos_masks`.
+      deepstack_visual_embeds = mm_utils.align_deepstack_features(
+          deepstack_image, bidirectional_mask_image, deepstack_video, bidirectional_mask_video, encoder_video_masks
       )
 
     if getattr(self.config, "use_multimodal", False) and encoder_audios is not None and self.audio_encoder is not None:
