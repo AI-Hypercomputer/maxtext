@@ -827,15 +827,17 @@ def _checkpoint_config():
 
 
 class AdamPaxLowMemoryTest(parameterized.TestCase):
-  """Tests for opt_type='adam_pax_low_memory'."""
+  """Tests for opt_type='adam_pax_low_memory' and its bf16 update rounding modes."""
 
-  def _make_opt(self, lr=1e-3, beta1=0.0, weight_decay=0.0, epsilon=1e-8, epsilon_root=0.0):
+  def _make_opt(self, update_rounding="nearest", lr=1e-3, beta1=0.0, weight_decay=0.0, epsilon=1e-8, epsilon_root=0.0):
     return optimizers.adam_pax_low_memory(
         learning_rate_fn=lambda step: lr,
         beta1=beta1,  # 0.0 uses the RMS-normalized gradient directly.
         epsilon=epsilon,
         epsilon_root=epsilon_root,
         weight_decay=weight_decay,
+        update_rounding=update_rounding,
+        stochastic_rounding_seed=0,
     )
 
   def _run(self, opt, params, grads, steps):
@@ -853,22 +855,139 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     self.assertEqual(state.mu["w"].shape, (4, 8))
     self.assertEqual(state.mu["w"].dtype, jnp.bfloat16)
 
+  def test_kahan_keeps_sub_ulp_updates(self):
+    # lr * normalized_grad (1e-3) is far below half a bf16 ulp at 1.0 (~3.9e-3),
+    # so round-to-nearest drops every update while Kahan accumulates them.
+    params = {"w": jnp.ones((2, 4), jnp.bfloat16)}
+    grads = {"w": -jnp.ones((2, 4), jnp.bfloat16)}
+    steps = 100
+    nearest, _ = self._run(self._make_opt("nearest"), params, grads, steps)
+    kahan, _ = self._run(self._make_opt("kahan"), params, grads, steps)
+
+    self.assertTrue(jnp.all(nearest["w"] == 1.0))
+    expected = 1.0 + steps * 1e-3
+    self.assertTrue(jnp.allclose(kahan["w"].astype(jnp.float32), expected, atol=8e-3))
+
+  def test_stochastic_rounding_is_unbiased(self):
+    params = {"w": jnp.ones((64, 64), jnp.bfloat16)}
+    grads = {"w": -jnp.ones((64, 64), jnp.bfloat16)}
+    steps = 20
+    sr, _ = self._run(self._make_opt("stochastic"), params, grads, steps)
+    mean = float(jnp.mean(sr["w"].astype(jnp.float32)))
+    self.assertAlmostEqual(mean, 1.0 + steps * 1e-3, delta=2e-3)
+
   def test_zero_weights_with_zero_grads_stay_zero(self):
     # N:M-masked entries (zero weight, zero gradient) must remain exactly zero.
     params = {"w": jnp.array([[0.0, 1.0, 0.0, 1.0]], jnp.bfloat16)}
     grads = {"w": jnp.array([[0.0, -1.0, 0.0, -1.0]], jnp.bfloat16)}
-    out, _ = self._run(self._make_opt(), params, grads, steps=5)
-    self.assertEqual(float(out["w"][0, 0]), 0.0)
-    self.assertEqual(float(out["w"][0, 2]), 0.0)
+    for rounding in ("nearest", "kahan", "stochastic"):
+      out, _ = self._run(self._make_opt(rounding), params, grads, steps=5)
+      self.assertEqual(float(out["w"][0, 0]), 0.0, rounding)
+      self.assertEqual(float(out["w"][0, 2]), 0.0, rounding)
 
-  def test_scalar_and_vector_params(self):
+  def test_invalid_rounding_raises(self):
+    with self.assertRaises(ValueError):
+      self._make_opt("bogus")
+
+  @parameterized.parameters("nearest", "kahan", "stochastic")
+  def test_scalar_and_vector_params(self, rounding):
     # 0-d and 1-d params (e.g. scalars, norm scales) must not crash the RMS normalization.
     params = {"s": jnp.array(1.0, jnp.bfloat16), "v": jnp.ones((4,), jnp.bfloat16)}
     grads = {"s": jnp.array(-0.5, jnp.bfloat16), "v": -jnp.ones((4,), jnp.bfloat16)}
-    out, _ = self._run(self._make_opt(lr=0.1), params, grads, steps=2)
+    out, _ = self._run(self._make_opt(rounding, lr=0.1), params, grads, steps=2)
     self.assertEqual(out["s"].shape, ())
     self.assertGreater(float(out["s"]), 1.0)
     self.assertTrue(jnp.all(out["v"] > 1.0))
+
+  def test_kahan_residual_only_for_bf16_params(self):
+    params = {"w": jnp.ones((4, 8), jnp.bfloat16), "b": jnp.ones((8,), jnp.float32)}
+    state = self._make_opt("kahan").init(params)
+    # bf16 params get a residual with their shape and dtype; others never use it and get a 0-d placeholder.
+    self.assertEqual(state.nu["w"].shape, (4, 8))
+    self.assertEqual(state.nu["w"].dtype, jnp.bfloat16)
+    self.assertEqual(state.nu["b"].shape, ())
+    _, state = self._run(self._make_opt("kahan"), params, params, steps=1)
+    self.assertEqual(state.nu["w"].shape, (4, 8))
+    self.assertEqual(state.nu["w"].dtype, jnp.bfloat16)
+
+  def test_kahan_nnx_optimizer_under_mesh_with_sharded_float32_param(self):
+    # nnx.Optimizer wraps each optimizer-state leaf with the metadata of the Variable it sits in. Under eager
+    # sharding (jax.set_mesh) the 0-d Kahan placeholder of a non-bf16 param must not inherit that param's
+    # rank-2 sharding, while a bf16 residual stays sharded like its param.
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+
+    class Toy(nnx.Module):
+
+      def __init__(self):
+        self.w32 = nnx.Param(jnp.ones((4, 8), jnp.float32), out_sharding=("data", None))
+        self.w16 = nnx.Param(jnp.ones((4, 8), jnp.bfloat16), out_sharding=("data", None))
+
+    with jax.set_mesh(mesh), nnx.use_eager_sharding(True):
+      model = Toy()
+      optimizer = nnx.Optimizer(model, self._make_opt("kahan"), wrt=nnx.Param)
+      grads = jax.tree.map(lambda x: -jnp.ones(x.shape, jnp.float32), nnx.state(model, nnx.Param))
+      nnx.jit(lambda m, o, g: o.update(m, g))(model, optimizer, grads)
+    nu = {path: x for path, x in _opt_state_leaves(optimizer) if "nu" in path}
+    self.assertEqual(sorted(x.shape for x in nu.values()), [(), (4, 8)])
+    opt_variables = jax.tree_util.tree_leaves_with_path(
+        nnx.state(optimizer, nnx.OptState), is_leaf=lambda x: isinstance(x, nnx.Variable)
+    )
+    residuals = [v for p, v in opt_variables if "nu" in jax.tree_util.keystr(p) and v.get_value().ndim]
+    self.assertLen(residuals, 1)  # Only the bf16 param has a residual, and it keeps the param's sharding.
+    self.assertEqual(residuals[0].get_value().dtype, jnp.bfloat16)
+    self.assertEqual(tuple(residuals[0].get_metadata()["out_sharding"]), ("data", None))
+    self.assertEqual(model.w32[...].dtype, jnp.float32)
+    self.assertTrue(bool(jnp.all(model.w32[...] > 1.0)))
+
+  def test_kahan_nnx_optimizer_with_trainable_parameters_mask(self):
+    # `trainable_parameters_mask` wraps the optimizer in `optax.multi_transform` / `optax.masked`, which replaces
+    # frozen `nnx.Param` values with `optax.MaskedNode()` -> `nnx.Param(MaskedNode())`. Kahan init/update must keep
+    # those slots as bare `optax.MaskedNode()` placeholders without crashing or inheriting sharding metadata.
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+
+    class Toy(nnx.Module):
+
+      def __init__(self):
+        self.trainable = nnx.Param(jnp.ones((4, 8), jnp.bfloat16), out_sharding=("data", None))
+        self.frozen = nnx.Param(jnp.ones((4, 8), jnp.bfloat16), out_sharding=("data", None))
+
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test_kahan_masked",
+        "opt_type=adam_pax_low_memory",
+        "bf16_update_rounding=kahan",
+        "scan_layers=False",
+        "weight_dtype=bfloat16",
+        "learning_rate=1e-2",
+        "warmup_steps_fraction=0.0",
+        "trainable_parameters_mask=['.*trainable.*']",
+    ]
+    config = pyconfig.initialize(argv)
+    lr_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with jax.set_mesh(mesh), nnx.use_eager_sharding(True):
+      model = Toy()
+      tx = optimizers.get_optimizer(config, lr_schedule, model=model)
+      optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      grads = jax.tree.map(lambda x: -jnp.ones(x.shape, jnp.float32), nnx.state(model, nnx.Param))
+      nnx.jit(lambda m, o, g: o.update(m, g))(model, optimizer, grads)
+    with self.subTest("trainable_updated_and_frozen_unchanged"):
+      self.assertTrue(bool(jnp.all(model.trainable[...] > 1.0)))
+      self.assertEqual(model.trainable[...].dtype, jnp.bfloat16)
+      self.assertTrue(bool(jnp.all(model.frozen[...] == 1.0)))
+    with self.subTest("only_trainable_has_kahan_residual"):
+      nu_leaves = [x for path, x in _opt_state_leaves(optimizer) if "nu" in path]
+      self.assertEqual([(x.shape, x.dtype) for x in nu_leaves], [((4, 8), jnp.bfloat16)])
+
+  def test_rounding_requires_low_memory_opt_type(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax", "bf16_update_rounding=kahan"]
+    with self.assertRaisesRegex(ValueError, "requires opt_type='adam_pax_low_memory'"):
+      pyconfig.initialize(argv)
+
+  def test_invalid_rounding_rejected_by_config(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "bf16_update_rounding=bogus"]
+    with self.assertRaisesRegex(ValueError, "bf16_update_rounding"):
+      pyconfig.initialize(argv)
 
   def test_get_optimizer(self):
     argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "scan_layers=False"]
@@ -887,6 +1006,22 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     updates, new_state = opt.update(params, state, params)
     self.assertEqual(updates["w"].shape, (2, 4))
     self.assertEqual(int(new_state.count), 1)
+
+  @parameterized.parameters("nearest", "kahan", "stochastic")
+  def test_non_bf16_params_across_rounding_modes(self, rounding):
+    params = {
+        "w_bf16": jnp.ones((2, 4), jnp.bfloat16),
+        "w_f32": jnp.ones((4,), jnp.float32),
+    }
+    grads = {
+        "w_bf16": -jnp.ones((2, 4), jnp.bfloat16),
+        "w_f32": -jnp.ones((4,), jnp.float32),
+    }
+    out, state = self._run(self._make_opt(rounding, lr=0.1), params, grads, steps=2)
+    self.assertTrue(jnp.allclose(out["w_f32"], jnp.full((4,), 1.2, jnp.float32), atol=1e-5))
+    self.assertEqual(out["w_f32"].dtype, jnp.float32)
+    if rounding == "kahan":
+      self.assertTrue(jnp.all(state.nu["w_f32"] == 0.0))
 
   def test_momentum_and_scalar_learning_rate(self):
     lr_value = 0.1
@@ -965,6 +1100,168 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     opt_wd = self._make_opt(weight_decay=0.1)
     with self.assertRaises(AssertionError):
       opt_wd.update(params, opt_wd.init(params), params=None)
+
+  @parameterized.parameters("kahan", "stochastic")
+  def test_params_required_for_non_nearest_rounding(self, rounding):
+    params = {"w": jnp.ones((2,), jnp.bfloat16)}
+    opt = self._make_opt(rounding)
+    with self.assertRaises(AssertionError):
+      opt.update(params, opt.init(params), params=None)
+
+  def test_stochastic_round_update_non_bf16_passthrough(self):
+    # pylint: disable=protected-access
+    # Covers the optimizers._stochastic_round_update early return:
+    # When p.dtype != jnp.bfloat16, _stochastic_round_update bypasses the bf16
+    # bitcast/noise path and returns (step_size * u).astype(u.dtype) directly.
+    step_size = jnp.array(-0.05, dtype=jnp.float32)
+    for dtype in (jnp.float32, jnp.float16):
+      p = jnp.array([1.0, -2.5, 0.0, 4.25], dtype=dtype)
+      u = jnp.array([0.25, -0.5, 0.0, 1.5], dtype=dtype)
+      d_key0 = optimizers._stochastic_round_update(u, p, step_size, jax.random.PRNGKey(0))
+      d_key1 = optimizers._stochastic_round_update(u, p, step_size, jax.random.PRNGKey(99))
+      expected = (step_size * u).astype(dtype)
+      self.assertEqual(d_key0.dtype, dtype)
+      self.assertTrue(jnp.array_equal(d_key0, expected))
+      # Non-bf16 updates must be completely deterministic and independent of the PRNG key.
+      self.assertTrue(jnp.array_equal(d_key0, d_key1))
+
+  def test_stochastic_round_update_bf16_exact_identity_and_sub_ulp_brackets(self):
+    # pylint: disable=protected-access
+    # Covers the optimizers._stochastic_round_update bf16 bit-manipulation body:
+    # At p = 1.0 in bfloat16, 1 ULP is 2^-7 = 0.0078125. With step_size = -1.0 and
+    # u = -2^-8 = -0.00390625 (exactly +0.5 ULP update), the exact fp32 target
+    # new32 = 1.0 + 2^-8 sits halfway between adjacent bf16 values 1.0 and 1.0078125.
+    # Adding 16-bit uniform noise to the fp32 uint32 bits and masking with 0xFFFF0000
+    # rounds up to 1.0078125 (d = 2^-7) or down to 1.0 (d = 0.0) with probability 0.5.
+    ulp = 2.0**-7
+    p = jnp.ones((2048,), dtype=jnp.bfloat16)
+    u = jnp.full((2048,), -0.5 * ulp, dtype=jnp.bfloat16)
+    step_size = jnp.array(-1.0, dtype=jnp.float32)
+
+    d = optimizers._stochastic_round_update(u, p, step_size, jax.random.PRNGKey(42))
+    self.assertEqual(d.dtype, jnp.bfloat16)
+
+    # Every update d must land in {0.0, ulp} so that p + d is in {1.0, 1.0 + ulp}.
+    d_f32 = d.astype(jnp.float32)
+    self.assertTrue(jnp.all((d_f32 == 0.0) | (d_f32 == ulp)))
+    new_p_bf16 = p + d
+    self.assertTrue(jnp.array_equal(new_p_bf16.astype(jnp.float32), p.astype(jnp.float32) + d_f32))
+
+    # Both rounding brackets must be exercised with ~50% probability.
+    frac_rounded_up = float(jnp.mean((d_f32 == ulp).astype(jnp.float32)))
+    self.assertAlmostEqual(frac_rounded_up, 0.5, delta=0.05)
+
+    # Zero bf16 weights with zero updates (0x00000000 in fp32) stay identically zero
+    # after adding 16-bit noise (& 0xFFFF) and masking (& 0xFFFF0000).
+    p_zero = jnp.zeros((64,), dtype=jnp.bfloat16)
+    u_zero = jnp.zeros((64,), dtype=jnp.bfloat16)
+    d_zero = optimizers._stochastic_round_update(u_zero, p_zero, step_size, jax.random.PRNGKey(7))
+    self.assertTrue(jnp.all(d_zero == 0.0))
+
+  def test_stochastic_round_update_matches_train_state_helper(self):
+    # pylint: disable=protected-access
+    # The bf16 delta reaches exactly the weight `train_state_nnx.stochastic_round_to` (the helper behind
+    # param_update_stochastic_rounding) rounds the float32 target to, for the same key. Weights stay well above the
+    # step size, where the bf16 delta is exact (see `_stochastic_round_update`).
+    n = jax.random.normal(jax.random.PRNGKey(0), (4096,), jnp.float32)
+    p = (jnp.sign(n) * (0.25 + jnp.abs(n))).astype(jnp.bfloat16)
+    u = jax.random.normal(jax.random.PRNGKey(1), (4096,), jnp.float32).astype(jnp.bfloat16)
+    step_size = jnp.array(-1e-3, jnp.float32)
+    key = jax.random.PRNGKey(3)
+    d = optimizers._stochastic_round_update(u, p, step_size, key)
+    target = p.astype(jnp.float32) + step_size * u.astype(jnp.float32)
+    expected = train_state_nnx.stochastic_round_to(target, jnp.bfloat16, key)
+    np.testing.assert_array_equal(np.asarray((p + d).astype(jnp.float32)), np.asarray(expected.astype(jnp.float32)))
+
+  def test_stochastic_round_update_never_overflows_to_inf(self):
+    # pylint: disable=protected-access
+    # At the largest finite bf16, a sub-ULP step that stochastically rounds up would overflow to inf; the shared
+    # helper falls back to round-to-nearest, so the weight stays finite.
+    p = jnp.full((4096,), jnp.finfo(jnp.bfloat16).max, jnp.bfloat16)
+    u = jnp.ones((4096,), jnp.bfloat16)
+    d = optimizers._stochastic_round_update(u, p, jnp.array(1e35, jnp.float32), jax.random.PRNGKey(0))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(p + d))))
+
+  def test_stochastic_rounding_pytree_leaf_and_step_key_folding(self):
+    # Covers adam_pax_low_memory update_fn's update_rounding == 'stochastic' branch:
+    # verifies that base_key folds in both step count and per-leaf
+    # enumeration index i across a multi-leaf PyTree with mixed bf16 and fp32 leaves.
+    params = {
+        "leaf_a": jnp.ones((128,), dtype=jnp.bfloat16),
+        "leaf_b": jnp.ones((128,), dtype=jnp.bfloat16),
+        "leaf_f32": jnp.ones((16,), dtype=jnp.float32),
+    }
+    # Identical gradients on leaf_a and leaf_b produce identical RMS-normalized mu,
+    # so any difference between their updates comes solely from fold_in(base_key, i).
+    grads = {
+        "leaf_a": -jnp.ones((128,), dtype=jnp.bfloat16),
+        "leaf_b": -jnp.ones((128,), dtype=jnp.bfloat16),
+        "leaf_f32": -jnp.ones((16,), dtype=jnp.float32),
+    }
+
+    opt_seed0 = optimizers.adam_pax_low_memory(
+        learning_rate_fn=1e-3,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        update_rounding="stochastic",
+        stochastic_rounding_seed=0,
+    )
+    opt_seed0_dup = optimizers.adam_pax_low_memory(
+        learning_rate_fn=1e-3,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        update_rounding="stochastic",
+        stochastic_rounding_seed=0,
+    )
+    opt_seed1 = optimizers.adam_pax_low_memory(
+        learning_rate_fn=1e-3,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        update_rounding="stochastic",
+        stochastic_rounding_seed=1,
+    )
+
+    state0 = opt_seed0.init(params)
+    updates_step1, state1 = opt_seed0.update(grads, state0, params)
+    updates_step2, _ = opt_seed0.update(grads, state1, params)
+
+    # 1. Distinct leaf indices (i=0 vs i=1) receive distinct folded keys on the same step.
+    self.assertFalse(jnp.array_equal(updates_step1["leaf_a"], updates_step1["leaf_b"]))
+    # 2. Distinct step counts (count=0 vs count=1) fold distinct base_keys for the same leaf.
+    self.assertFalse(jnp.array_equal(updates_step1["leaf_a"], updates_step2["leaf_a"]))
+    # 3. The float32 leaf in the same PyTree takes the non-bf16 passthrough branch on every step.
+    self.assertTrue(jnp.allclose(updates_step1["leaf_f32"], jnp.full((16,), 1e-3, dtype=jnp.float32), atol=1e-6))
+    self.assertTrue(jnp.array_equal(updates_step1["leaf_f32"], updates_step2["leaf_f32"]))
+
+    # 4. Same stochastic_rounding_seed reproduces identical PyTree updates; a different seed diverges.
+    updates_dup, _ = opt_seed0_dup.update(grads, opt_seed0_dup.init(params), params)
+    updates_seed1, _ = opt_seed1.update(grads, opt_seed1.init(params), params)
+    for k in params:
+      self.assertTrue(jnp.array_equal(updates_step1[k], updates_dup[k]))
+    self.assertFalse(jnp.array_equal(updates_step1["leaf_a"], updates_seed1["leaf_a"]))
+
+    # 5. End-to-end config wiring for bf16_update_rounding=stochastic via get_optimizer.
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "bf16_update_rounding=stochastic",
+        "scan_layers=False",
+    ]
+    config = pyconfig.initialize(argv)
+    lr_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    opt_from_config = optimizers.get_optimizer(config, lr_schedule)
+    cfg_state = opt_from_config.init(params)
+    cfg_updates, cfg_state = opt_from_config.update(grads, cfg_state, params)
+    self.assertEqual(cfg_updates["leaf_a"].dtype, jnp.bfloat16)
+    self.assertEqual(int(cfg_state.count), 1)
 
   @parameterized.parameters((0.0,), (0.25,))
   def test_rms_normalization_values(self, epsilon_root):
@@ -1241,6 +1538,92 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
       _, kwargs = mock_opt.call_args
       self.assertEqual(jnp.dtype(kwargs["mu_dtype"]), jnp.float32)
 
+  def test_get_optimizer_forwards_rounding_and_seed(self):
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "bf16_update_rounding=stochastic",
+        "stochastic_rounding_seed=7",
+        "scan_layers=False",
+        "weight_dtype=bfloat16",
+    ]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+      _, kwargs = mock_opt.call_args
+      self.assertEqual(kwargs["update_rounding"], "stochastic")
+      self.assertEqual(kwargs["stochastic_rounding_seed"], 7)
+
+  def test_get_optimizer_warns_rounding_without_bf16_weights(self):
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "bf16_update_rounding=kahan",
+        "scan_layers=False",
+        "weight_dtype=float32",
+    ]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with patch.object(optimizers.max_logging, "warning") as mock_warning:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+      messages = [call.args[0] for call in mock_warning.call_args_list]
+      self.assertTrue(any("only affects bfloat16 parameters" in m for m in messages), messages)
+
+  @parameterized.parameters("kahan", "stochastic")
+  def test_rounding_conflicts_with_param_update_stochastic_rounding(self, rounding):
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        f"bf16_update_rounding={rounding}",
+        "param_update_stochastic_rounding=True",
+    ]
+    with self.assertRaisesRegex(ValueError, "param_update_stochastic_rounding=True cannot be combined"):
+      pyconfig.initialize(argv)
+
+  def test_nearest_rounding_allows_param_update_stochastic_rounding(self):
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "param_update_stochastic_rounding=True",
+    ]
+    config = pyconfig.initialize(argv)
+    self.assertTrue(config.param_update_stochastic_rounding)
+    self.assertEqual(config.bf16_update_rounding, "nearest")
+
+  @parameterized.named_parameters(
+      ("wrong_opt_type", {"opt_type": "adam_pax", "bf16_update_rounding": "kahan"}, "requires opt_type="),
+      (
+          "double_rounding",
+          {
+              "opt_type": "adam_pax_low_memory",
+              "bf16_update_rounding": "stochastic",
+              "param_update_stochastic_rounding": True,
+          },
+          "param_update_stochastic_rounding=True cannot be combined",
+      ),
+  )
+  def test_rl_config_rejects_invalid_rounding(self, overrides, error):
+    # RL training builds an RLConfig, which does not inherit MaxTextConfig's validator.
+    with self.assertRaisesRegex(ValueError, error):
+      pyconfig.types.RLConfig(run_name="test", model_name="qwen3-4b", **overrides)
+
+  def test_rl_config_accepts_valid_rounding(self):
+    config = pyconfig.types.RLConfig(
+        run_name="test", model_name="qwen3-4b", opt_type="adam_pax_low_memory", bf16_update_rounding="kahan"
+    )
+    self.assertEqual(config.bf16_update_rounding, "kahan")
+    config = pyconfig.types.RLConfig(run_name="test", model_name="qwen3-4b", param_update_stochastic_rounding=True)
+    self.assertEqual(config.bf16_update_rounding, "nearest")
+
   def test_mu_dtype_overrides_param_dtype(self):
     params = {"w": jnp.ones((2, 4), jnp.bfloat16)}
     opt = optimizers.adam_pax_low_memory(
@@ -1248,6 +1631,47 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     )
     _, state = opt.update(params, opt.init(params), params)
     self.assertEqual(state.mu["w"].dtype, jnp.float32)
+
+  @parameterized.product(rounding=("kahan", "stochastic"), start=(1.0, -1.0), direction=(1.0, -1.0))
+  def test_rounding_sign_and_direction(self, rounding, start, direction):
+    # Negative weights and downward steps (crossing the exponent boundary at |p| = 1, where the ULP halves).
+    params = {"w": jnp.full((32, 32), start, jnp.bfloat16)}
+    grads = {"w": jnp.full((32, 32), -direction, jnp.bfloat16)}
+    steps = 20
+    out, state = self._run(self._make_opt(rounding), params, grads, steps)
+    reached = out["w"].astype(jnp.float32)
+    if rounding == "kahan":
+      reached += state.nu["w"].astype(jnp.float32)  # The weight plus the residual it is still owed.
+    self.assertAlmostEqual(float(jnp.mean(reached)), start + direction * steps * 1e-3, delta=2e-3)
+
+  def test_kahan_residual_tracks_weight_actually_reached(self):
+    # p = 2^-18 and a step of ~130.1 * 2^-17: the old and new weights differ by far more than 2x, so the
+    # bf16 delta cannot represent the exact step. p + r must still equal the exact target.
+    p0 = 2.0**-18
+    lr = 130.6 * 2.0**-17 - p0
+    params = {"w": jnp.array([p0], jnp.bfloat16)}
+    grads = {"w": jnp.array([-1.0], jnp.bfloat16)}
+    out, state = self._run(self._make_opt("kahan", lr=lr), params, grads, steps=1)
+    reached = float(out["w"][0]) + float(state.nu["w"][0])
+    self.assertAlmostEqual(reached, p0 + lr, delta=0.01 * 2.0**-17)
+
+  def test_kahan_zero_update_guard_with_nonzero_residual(self):
+    # Build up a non-zero residual with sub-ULP steps.
+    params = {"w": jnp.ones((1, 4), jnp.bfloat16)}
+    opt = self._make_opt("kahan")
+    params, state = self._run(opt, params, {"w": -jnp.ones((1, 4), jnp.bfloat16)}, steps=3)
+    self.assertTrue(jnp.all(state.nu["w"] != 0))
+    residual = state.nu["w"]
+    # Entry 0 is newly masked (zero weight, zero update); entry 1 is active with a momentarily zero update.
+    params = {"w": params["w"].at[0, 0].set(0.0)}
+    grads = {"w": jnp.array([[0.0, 0.0, -1.0, -1.0]], jnp.bfloat16)}
+    updates, new_state = opt.update(grads, state, params)
+    out = optax.apply_updates(params, updates)
+    self.assertEqual(float(out["w"][0, 0]), 0.0)
+    self.assertEqual(float(new_state.nu["w"][0, 0]), 0.0)
+    # The active weight keeps carrying its residual (nothing is applied while it is sub-ULP).
+    self.assertEqual(float(out["w"][0, 1]), float(params["w"][0, 1]))
+    self.assertEqual(float(new_state.nu["w"][0, 1]), float(residual[0, 1]))
 
   def test_momentum_ema_runs_in_float32(self):
     # beta1 = 0.99: the step-1 bias-corrected decay 0.4975 would round to 0.498 in bf16 (~22% error in mu).
@@ -1259,18 +1683,36 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     decay = 0.99 * (1.0 - 0.99) / (1.0 - 0.99**2)
     self.assertAlmostEqual(float(state.mu["w"][0, 0]), 2.0 * decay - 1.0, delta=1e-4)
 
-  def test_bf16_momentum_and_weight_decay(self):
+  @parameterized.parameters("nearest", "kahan", "stochastic")
+  def test_bf16_momentum_and_weight_decay(self, rounding):
     # Multi-step bf16 run with momentum and weight decay, against a float32-param reference.
     params = {"w": jnp.full((16, 16), 2.0, jnp.bfloat16)}
     grads = {"w": -jnp.ones((16, 16), jnp.bfloat16)}
     kwargs = {"lr": 1e-3, "beta1": 0.9, "weight_decay": 0.1}
     reference, _ = self._run(self._make_opt(**kwargs), {"w": params["w"].astype(jnp.float32)}, grads, 30)
-    out, _ = self._run(self._make_opt(**kwargs), params, grads, 30)
+    out, state = self._run(self._make_opt(rounding, **kwargs), params, grads, 30)
     mean_ref = float(jnp.mean(reference["w"]))
     mean_out = float(jnp.mean(out["w"].astype(jnp.float32)))
+    if rounding == "kahan":
+      mean_out += float(jnp.mean(state.nu["w"].astype(jnp.float32)))  # Include the residual still owed.
     self.assertNotAlmostEqual(mean_ref, 2.0, delta=1e-2)  # The reference moved by several bf16 ULPs.
-    # Each step (~8e-4) is below half a bf16 ULP at 2.0 (7.8e-3), so round-to-nearest stays put.
-    self.assertEqual(mean_out, 2.0)
+    if rounding == "nearest":
+      # Each step (~8e-4) is below half a bf16 ULP at 2.0 (7.8e-3), so round-to-nearest stays put.
+      self.assertEqual(mean_out, 2.0)
+    else:
+      self.assertAlmostEqual(mean_out, mean_ref, delta=4e-3)
+
+  def test_skip_step_on_spikes_with_bf16_updates(self):
+    # bf16 params give bf16 updates while gradients are float32; both lax.cond branches must agree on dtype.
+    params = {"w": jnp.ones((2, 4), jnp.bfloat16)}
+    grads = {"w": jnp.ones((2, 4), jnp.float32)}
+    opt = optimizers.skip_step_on_spikes(self._make_opt("kahan"), interval=4, scaling_factor=3.0)
+    state = opt.init(params)
+    for loss in (1.0, 1.0, 1.0, 100.0):  # The last step is a spike and is skipped.
+      updates, state = jax.jit(opt.update)(grads, state, params, loss=jnp.array(loss), grad_norm=jnp.array(1.0))
+      self.assertEqual(updates["w"].dtype, jnp.bfloat16)
+    self.assertTrue(bool(state["is_skipped"]))
+    self.assertTrue(jnp.all(updates["w"] == 0))
 
 
 class TrainableParametersMaskTest(parameterized.TestCase):
