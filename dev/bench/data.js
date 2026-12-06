@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796559811033,
+  "lastUpdate": 1796574207136,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -84834,6 +84834,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1411.8000000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "James Nesbitt",
+            "username": "james04nesbitt",
+            "email": "nesbittjames@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "fee0e36e77edd053d36d90b35ee7e21491ad1cd9",
+          "message": "[MaxText] Fix post-training eval KeyError for MoE and MTP models\n\nRunning MaxText SFT/DPO post-training (`maxtext.trainers.post_train.sft.train_sft`) on any MoE model (`num_experts > 1`, e.g. Gemma 4 26B-A4B) or MTP model (`mtp_num_layers > 0`) crashes at the first eval, before any training progress:\n\n```\nKeyError: 'eval/avg_moe_lb_loss'\n```\n\n(or `KeyError: 'eval/avg_mtp_loss'` for MTP models).\n\nRoot cause: `MetricLogger._log_eval_metrics` indexes `eval/avg_moe_lb_loss`, `eval/avg_mtp_loss` and `eval/avg_mtp_acceptance_rate_percent` directly whenever the config enables MoE / MTP. These keys are only set by `_finalize_eval_metrics` in the pre-training loop. The post-training eval hook (`BaseTrainingHooks.on_eval_step_end` in `trainers/post_train/hooks.py`) writes only `eval/total_loss`, `eval/avg_loss`, `eval/total_weights`, `eval/avg_perplexity` and optional Tunix metrics, then calls `write_metrics(..., metric_type=\"eval\")`.\n\nFix: only log the MoE and MTP eval losses when they are present in `scalars`, mirroring the existing `if \"eval/avg_dpo_reward_accuracy\" in scalars` guard in the same function. This skips metrics that post-training does not compute instead of logging a misleading `0.000`. Pre-training always sets these keys, so its eval log line is unchanged.\n\nTesting: added `PostTrainEvalLogTest` to `tests/unit/metric_logger_abort_test.py`, which logs exactly the scalars written by the post-training eval hook for an MoE config and an MTP config. Both cases fail with the `KeyError` above before this change and pass after it. A third case checks that the pre-training eval line, where these keys are set, still logs them unchanged. All existing tests are unchanged.\nBUGS: b/548685903\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [X] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [X] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [X] I have run end-to-end tests and provided workload links above if applicable. (Not applicable: logging-only change, covered by the unit tests above.)\n- [X] I have made or will make corresponding changes to the doc if needed (no doc changes needed).\n\nPiperOrigin-RevId: 1037402134",
+          "timestamp": "2026-12-06T09:07:13Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/fee0e36e77edd053d36d90b35ee7e21491ad1cd9"
+        },
+        "date": 1796574206036,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 232.56099999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.510999999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1467.778,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 155.38599999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 321.24500000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1403.665,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1301.2179999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 339.42300000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1404.3000000000004,
             "unit": "sec"
           },
           {
