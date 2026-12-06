@@ -90,9 +90,18 @@ class Qwen3VLMultimodalHandler:
       mesh: jax.sharding.Mesh,
       **processor_outputs: Any,
   ) -> list[jax.Array]:
-    """Runs the MaxText vision encoder on vLLM Qwen3-VL processor outputs."""
-    pixel_values = convert_torch_tensor_to_jax(processor_outputs["pixel_values"], dtype=maxtext_config.dtype)
-    image_grid_thw = normalize_mm_grid_thw(processor_outputs["image_grid_thw"])
+    """Runs the MaxText vision encoder on vLLM Qwen3-VL processor outputs.
+
+    vLLM calls this once per modality, with either the image outputs (pixel_values, image_grid_thw) or the video
+    outputs (pixel_values_videos, video_grid_thw). A video is encoded as one clip; the vision encoder attends
+    within each temporal grid step.
+    """
+    if processor_outputs.get("pixel_values_videos") is not None:
+      pixel_values, grid_thw = processor_outputs["pixel_values_videos"], processor_outputs["video_grid_thw"]
+    else:
+      pixel_values, grid_thw = processor_outputs["pixel_values"], processor_outputs["image_grid_thw"]
+    pixel_values = convert_torch_tensor_to_jax(pixel_values, dtype=maxtext_config.dtype)
+    grid_thw = normalize_mm_grid_thw(grid_thw)
 
     embeddings = []
     current_idx = 0
@@ -100,7 +109,7 @@ class Qwen3VLMultimodalHandler:
     temporal_patch_size = maxtext_config.temporal_patch_size_for_vit
     channels = maxtext_config.num_channels_for_vit
 
-    for grid_t, grid_h, grid_w in image_grid_thw:
+    for grid_t, grid_h, grid_w in grid_thw:
       image_size = grid_t * grid_h * grid_w
       image_pixels = pixel_values[current_idx : current_idx + image_size, :]
       input_images = image_pixels.reshape(
@@ -140,19 +149,26 @@ class Qwen3VLMultimodalHandler:
   ) -> tuple[np.ndarray, int]:
     """Returns Qwen3-VL MRoPE positions, shape (3, seq_len), and the position delta of the prompt."""
     image_grid_thw = []
+    video_step_grid_thw = []
     for mm_feature in sorted(mm_features, key=lambda f: f.mm_position.offset):
       if mm_feature.data is None:
-        raise ValueError("Multimodal feature is missing data (image_grid_thw) required for Qwen3-VL MRoPE positions.")
+        raise ValueError("Multimodal feature is missing data (grid_thw) required for Qwen3-VL MRoPE positions.")
       mm_input = mm_feature.data.get_data()
       if mm_input.get("video_grid_thw") is not None:
-        raise ValueError("The Qwen3-VL vLLM handler does not support video inputs.")
+        # The Qwen3-VL prompt has one timestamped <|vision_start|>...<|vision_end|> block per temporal grid step
+        # and positions restart at each block, i.e. one (1, h, w) grid per step.
+        grid_t, grid_h, grid_w = (int(dim) for dim in np.asarray(mm_input["video_grid_thw"]).reshape(-1))
+        video_step_grid_thw.extend([[1, grid_h, grid_w]] * grid_t)
       if mm_input.get("image_grid_thw") is not None:
         image_grid_thw.append(mm_input["image_grid_thw"].tolist())
 
     # The same function builds the positions for MaxText training and decode, so vLLM sees identical positions.
+    # The video grids carry a leading batch axis so that the step axis is never read as the batch.
     position_ids, position_deltas = processor_qwen3_omni.get_rope_index(
         input_ids=np.asarray(input_tokens, dtype=np.int64)[np.newaxis, :],
         image_grid_thw=np.asarray(image_grid_thw, dtype=np.int64).reshape(-1, 3) if image_grid_thw else None,
+        video_grid_thw=np.asarray(video_step_grid_thw, dtype=np.int64)[np.newaxis] if video_step_grid_thw else None,
+        second_per_grids=np.ones((1, len(video_step_grid_thw)), dtype=np.float32) if video_step_grid_thw else None,
         spatial_merge_size=maxtext_config.spatial_merge_size_for_vit,
         position_id_per_seconds=maxtext_config.position_id_per_seconds,
         config=maxtext_config,

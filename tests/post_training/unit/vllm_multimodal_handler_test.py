@@ -103,11 +103,29 @@ class MropeInputPositionsTest(unittest.TestCase):
       np.testing.assert_array_equal(positions, np.tile(np.arange(5, dtype=np.int32), (3, 1)))
       self.assertEqual(delta, 0)
 
-  def test_video_input_is_rejected(self):
+  def test_video_steps_get_per_step_grid_positions(self):
+    """A clip of two temporal steps in the HF Qwen3-VL layout: positions restart at every timestamped block."""
     config = _config()
+    tokens = processor_qwen3_omni.QwenTokens(config)
+    timestamp = [_TEXT_TOKEN, _TEXT_TOKEN]  # e.g. "<0.3 seconds>"
+    step = [tokens.vision_start] + [tokens.video_pad] * 4 + [tokens.vision_end]
+    # The HF processor expands only <|video_pad|>, so the chat template's outer start/end pair stays in the prompt.
+    prompt = [_TEXT_TOKEN, tokens.vision_start] + timestamp + step + timestamp + step + [tokens.vision_end, _TEXT_TOKEN]
     video = _FakeMultiModalFeature({"video_grid_thw": np.array([2, 4, 4])})
-    with self.assertRaisesRegex(ValueError, "does not support video inputs"):
-      multimodal.Qwen3VLMultimodalHandler().mrope_input_positions(config, _prompt_with_one_image(config), [video])
+    positions, delta = multimodal.Qwen3VLMultimodalHandler().mrope_input_positions(config, prompt, [video])
+    # Text, the outer start token, the timestamp and the block start count up to 4. The four tokens of a step share
+    # one temporal position and span a 2x2 grid from it; the block end follows the largest position.
+    expected = np.array(
+        [
+            [0, 1, 2, 3, 4, 5, 5, 5, 5, 7, 8, 9, 10, 11, 11, 11, 11, 13, 14, 15],  # temporal
+            [0, 1, 2, 3, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 11, 12, 12, 13, 14, 15],  # height
+            [0, 1, 2, 3, 4, 5, 6, 5, 6, 7, 8, 9, 10, 11, 12, 11, 12, 13, 14, 15],  # width
+        ],
+        dtype=np.int32,
+    )
+    np.testing.assert_array_equal(positions, expected)
+    # The largest position is 15 and the prompt has 20 tokens.
+    self.assertEqual(delta, -4)
 
   def test_unsorted_multi_image_features_are_ordered_by_offset(self):
     config = _config()
