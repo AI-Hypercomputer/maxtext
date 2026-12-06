@@ -253,6 +253,10 @@ The image size and count come from `synthetic_image_height_range`, `synthetic_im
 
     $\text{Total Tokens} \approx \text{Text Tokens} + \text{Number of Images} * 256$.
 
+  - For Gemma4, each image is resized to fit a budget of 2520 patches of 16\*16 pixels while keeping its aspect ratio (as the HuggingFace Gemma 4 processor does), so it contributes at most 280 tokens, plus 2 tokens that mark the image; the exact number depends on the aspect ratio (e.g. 280 for 672\*960, 256 for a square image):
+
+    $\text{Total Tokens} \lesssim \text{Text Tokens} + \text{Number of Images} * 282$.
+
   - For Llama4 models, each image is dynamically tiled based on its size, with each resulting tile contributing 144 tokens:
 
     $\text{Total Tokens} \approx \text{Text Tokens} + 144 \times \sum_{i=1}^{N} \text{Number of Tiles of Image}_i$.

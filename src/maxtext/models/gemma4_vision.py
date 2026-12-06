@@ -26,6 +26,9 @@ from maxtext.layers import attentions
 from maxtext.layers import linears
 from maxtext.layers import normalizations
 
+# (x, y) position of the padding patches.
+POSITIONS_PAD_VALUE = -1
+
 
 def factorized_posemb(posemb: jax.Array, positions_xy: jax.Array, precision) -> jax.Array:
   """Computes factorized position embedding from (x, y) coordinates.
@@ -44,6 +47,25 @@ def factorized_posemb(posemb: jax.Array, positions_xy: jax.Array, precision) -> 
   pos_oh = jnp.where(nan, jnp.nan, one_hot)
   pe_seq = jnp.einsum("...is,sid->i...d", pos_oh, posemb, precision=precision).astype(posemb.dtype)
   return jnp.sum(pe_seq, axis=0)
+
+
+def soft_token_mask(positions_xy: jax.Array, output_length: int) -> jax.Array:
+  """Which soft tokens of each image hold image content, from the patch positions.
+
+  The soft tokens of an image pool its patches window by window in row-major order, so an image with `n` patches
+  fills the first `n / pooling_window` of the `output_length` soft tokens, and padding patches fill none.
+
+  Args:
+    positions_xy: (x, y) patch positions [..., num_patches, 2], with (-1, -1) for padding patches.
+    output_length: Number of soft tokens the vision encoder outputs per image.
+
+  Returns:
+    An int32 mask [..., output_length]: 1 for the soft tokens of the image, 0 for the rest.
+  """
+  pooling_window = positions_xy.shape[-2] // output_length
+  num_patches = jnp.logical_not((positions_xy == POSITIONS_PAD_VALUE).all(axis=-1)).sum(axis=-1)
+  num_soft_tokens = num_patches // pooling_window
+  return (jnp.arange(output_length) < num_soft_tokens[..., None]).astype(jnp.int32)
 
 
 def patchify(images: jax.Array, patch_size: int) -> tuple[jax.Array, jax.Array]:
@@ -318,8 +340,6 @@ class VisionExit(nnx.Module):
     """Downsamples the vision features if required by the output length."""
     cur_length = x.shape[1]
 
-    POSITIONS_PAD_VALUE = -1
-
     if cur_length == length:
       if positions_xy is None:
         mask = jnp.ones(x.shape[:-1], dtype=jnp.bool_)
@@ -515,11 +535,27 @@ class Gemma4EncoderBlock(nnx.Module):
         rngs=self.rngs,
     )
 
-  def __call__(self, x: jax.Array, positions: jax.Array | None = None, deterministic: bool = False) -> jax.Array:
-    """Applies the encoder block (MHSA + MLP) to the inputs."""
+  def __call__(
+      self,
+      x: jax.Array,
+      positions: jax.Array | None = None,
+      deterministic: bool = False,
+      segment_ids: jax.Array | None = None,
+  ) -> jax.Array:
+    """Applies the encoder block (MHSA + MLP) to the inputs.
+
+    `segment_ids` [batch, length] is 1 for the patches and 0 for the padding patches, which the patches do not
+    attend to. None when there is no padding.
+    """
     x_normed = self.pre_attention_norm(x)
     # Pass positions to attention for RoPE
-    x_attn, _ = self.attention(x_normed, x_normed, inputs_positions=positions, deterministic=deterministic)
+    x_attn, _ = self.attention(
+        x_normed,
+        x_normed,
+        inputs_positions=positions,
+        decoder_segment_ids=segment_ids,
+        deterministic=deterministic,
+    )
     x_attn = self.post_attention_norm(x_attn)
     x_after_attn = x_attn + x
 
@@ -570,32 +606,76 @@ class Gemma4VisionEncoderLayer(nnx.Module):
         nnx.initializers.ones(self.rngs.params(), (config.hidden_size_for_vit,), config.weight_dtype), sharding=(None,)
     )
 
-  def __call__(self, inputs: jax.Array, deterministic: bool = False) -> jax.Array:
-    """Applies the vision encoder layer."""
-    if inputs.ndim == 4:
-      inputs = jnp.expand_dims(inputs, 1)
-    b, n, h, w, c = inputs.shape
-    inputs_flat = jnp.reshape(inputs, (b * n, h, w, c))
+  def _default_positions(self, num_patches: int) -> jax.Array:
+    """The (x, y) patch positions [num_patches, 2] of an image of the default size `image_size_for_vit`."""
+    image_size = self.config.image_size_for_vit
+    height, width = image_size if isinstance(image_size, (list, tuple)) else (image_size, image_size)
+    patches_h, patches_w = height // self.config.patch_size_for_vit, width // self.config.patch_size_for_vit
+    if patches_h * patches_w != num_patches:
+      raise ValueError(
+          f"Got {num_patches} patches without positions, but an image of the default size {height}x{width} has"
+          f" {patches_h * patches_w}. Pass `positions_xy` for patches of any other image size."
+      )
+    xy = jnp.meshgrid(jnp.arange(patches_w), jnp.arange(patches_h))
+    return jnp.reshape(jnp.stack(xy, axis=-1), (-1, 2))
 
-    x, positions_xy = self.vision_entry(inputs_flat)
+  def __call__(self, inputs: jax.Array, positions_xy: jax.Array | None = None, deterministic: bool = False) -> jax.Array:
+    """Applies the vision encoder layer.
+
+    Args:
+      inputs: Either images [batch, height, width, channels] or [batch, num_images, height, width, channels], or
+        patches [batch, ..., num_patches, patch_size * patch_size * channels] (any number of dimensions between the
+        batch and the patches, e.g. the images of an example).
+      positions_xy: For patches, the (x, y) position of each patch [batch, ..., num_patches, 2], with (-1, -1) for
+        padding patches. This is how images of different sizes share one shape: the patches do not attend to the
+        padding patches, which do not contribute to the output either. Without positions, patches are those of an
+        image of the default size `image_size_for_vit`.
+
+    Returns:
+      Soft tokens [batch, num_images, vision_output_length, hidden_size_for_vit]. The soft tokens of an image come
+      first, and the rest (see `soft_token_mask`) are zeros.
+    """
+    patch_dim = self.config.patch_size_for_vit**2 * self.config.num_channels_for_vit
+    if positions_xy is None and inputs.shape[-1] != patch_dim:
+      # Images: every patch is valid.
+      if inputs.ndim == 4:
+        inputs = jnp.expand_dims(inputs, 1)
+      b, _, h, w, c = inputs.shape
+      x, positions_xy = self.vision_entry(jnp.reshape(inputs, (-1, h, w, c)))
+      segment_ids = None
+    else:
+      b = inputs.shape[0]
+      patches = jnp.reshape(inputs, (-1,) + inputs.shape[-2:])
+      if positions_xy is None:
+        positions_xy = jnp.broadcast_to(
+            self._default_positions(patches.shape[1]), (patches.shape[0], patches.shape[1], 2)
+        )
+        segment_ids = None
+      else:
+        positions_xy = jnp.reshape(positions_xy, (-1,) + positions_xy.shape[-2:])
+        segment_ids = jnp.logical_not((positions_xy == POSITIONS_PAD_VALUE).all(axis=-1)).astype(jnp.int32)
+      x, positions_xy = self.vision_entry(patches, positions_xy)
 
     for i in range(self.config.num_hidden_layers_for_vit):
       layer = getattr(self, f"layer_{i}")
-      x = layer(x, positions=positions_xy, deterministic=deterministic)
+      x = layer(x, positions=positions_xy, deterministic=deterministic, segment_ids=segment_ids)
 
     vision_exit_results = self.vision_exit(x, positions_xy=positions_xy)
 
     # Return embeddings from VisionExit tuple
     # vision_exit_results is a tuple of (embeddings, mask) tuples, one for each output length.
     # We take the first result.
-    (embeddings, _) = vision_exit_results[0]
+    (embeddings, mask) = vision_exit_results[0]
 
     embeddings = (embeddings - self.std_bias.value.astype(embeddings.dtype)) * self.std_scale.value.astype(
         embeddings.dtype
     )
+    if segment_ids is not None:
+      # Soft tokens that pool only padding patches hold no image content.
+      embeddings = jnp.where(mask[..., None], embeddings, 0)
 
     # Unflatten batch and num_images
-    final_x = jnp.reshape(embeddings, (b, n, embeddings.shape[1], embeddings.shape[2]))
+    final_x = jnp.reshape(embeddings, (b, -1, embeddings.shape[1], embeddings.shape[2]))
 
     return final_x
 

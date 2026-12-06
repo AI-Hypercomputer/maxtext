@@ -57,7 +57,9 @@ from jax.sharding import Mesh
 from maxtext.configs import pyconfig
 from maxtext.common import common_types
 from maxtext.utils.globals import MAXTEXT_REPO_ROOT
+from maxtext.multimodal import processor_gemma4
 from maxtext.models.gemma4_vision import (
+    soft_token_mask,
     VisionEntry as JaxVisionEntry,
     Gemma4VisionRotaryEmbedding as JaxGemma4VisionRotaryEmbedding,
     Gemma4Attention as JaxGemma4VisionAttention,
@@ -498,6 +500,41 @@ class TestGemma4VisionEncoderEndToEnd(BaseGemma4VisionTestCaseWithMesh):
         atol=5e-2,
         error_msg="Gemma4VisionEncoderLayer end-to-end outputs differ",
     )
+
+  def test_vision_encoder_padded_patches_match_torch(self):
+    """Images of other sizes are padded patch sequences with patch positions, like in HuggingFace."""
+    torch_model = TorchGemma4VisionModel(torch_vision_config)
+    torch_model.eval()
+
+    jax_model = JaxGemma4VisionEncoderLayer(self.config, self.mesh, rngs=nnx.Rngs(42))
+
+    copy_gemma4_vision_encoder_weights(torch_model, jax_model)
+
+    rng = np.random.default_rng(0)
+    images = [rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8) for h, w in ((300, 500), (640, 200))]
+    processor_output = processor_gemma4.preprocess_mm_data_gemma4(images)
+    patches, positions = processor_output.pixel_values, processor_output.positions_xy
+    self.assertTrue((positions == processor_gemma4.GEMMA4_POSITION_PAD_VALUE).any())
+
+    # PyTorch returns the soft tokens of all the images, without the padding ones.
+    with torch.no_grad():
+      torch_lhs = torch_model(torch.from_numpy(patches), torch.from_numpy(positions).long()).last_hidden_state
+    self.assertEqual(torch_lhs.shape[0], sum(processor_output.num_soft_tokens_per_image))
+
+    # [num_images, 1, length, dim]
+    jax_output = jax_model(jnp.asarray(patches), positions_xy=jnp.asarray(positions), deterministic=True)
+    mask = np.asarray(soft_token_mask(jnp.asarray(positions), self.config.vision_output_length)).astype(bool)
+    self.assertEqual(mask.sum(axis=-1).tolist(), processor_output.num_soft_tokens_per_image)
+    jax_output = np.asarray(jax_output.squeeze(1))
+
+    assert_all_close_jax_torch(
+        jnp.asarray(jax_output[mask]),
+        torch_lhs,
+        rtol=5e-2,
+        atol=5e-2,
+        error_msg="Gemma4VisionEncoderLayer outputs differ on padded patches",
+    )
+    np.testing.assert_array_equal(jax_output[~mask], 0)
 
 
 class TestGemma4VisionProjector(BaseGemma4VisionTestCaseWithMesh):

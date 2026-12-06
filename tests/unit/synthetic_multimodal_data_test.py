@@ -143,30 +143,39 @@ class SyntheticMultimodalIteratorTest(absltest.TestCase):
   MAX_TARGET_LENGTH = 512
 
   def _make_sft_config(self, **overrides):
-    return _make_config(
-        model_name="gemma4-31b",
+    """Builds a synthetic multimodal SFT configuration with optional overrides."""
+    kwargs = {
+        "model_name": "gemma4-31b",
         **_MULTIMODAL_SFT,
-        tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer_gemma4.model"),
-        per_device_batch_size=2,
-        max_target_length=self.MAX_TARGET_LENGTH,
-        max_num_images_per_example=1,
-        grain_worker_count=0,
-        grain_worker_count_eval=0,
-        **overrides,
-    )
+        "tokenizer_path": os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer_gemma4.model"),
+        "per_device_batch_size": 2,
+        "max_target_length": self.MAX_TARGET_LENGTH,
+        "max_num_images_per_example": 1,
+        "grain_worker_count": 0,
+        "grain_worker_count_eval": 0,
+    }
+    kwargs.update(overrides)
+    return _make_config(**kwargs)
 
   def _mesh(self):
+    """Builds a mesh spanning all available devices."""
     # The global batch size follows the number of devices, so the mesh spans all of them.
     return Mesh(np.array(jax.devices()).reshape(1, -1), ("data", "fsdp"))
 
   def _assert_multimodal_batch(self, batch, batch_size):
     """Checks a Gemma4 multimodal SFT batch: one preprocessed image per row and a full sequence of tokens."""
-    height, width = processor_gemma4.GEMMA4_IMAGE_HEIGHT, processor_gemma4.GEMMA4_IMAGE_WIDTH
-    self.assertEqual(batch["images"].shape, (batch_size, 1, height, width, 3))
+    max_patches = processor_gemma4.GEMMA4_MAX_PATCHES
+    # The images have different sizes: each is a patch sequence padded to the same length, with patch positions.
+    self.assertEqual(batch["images"].shape, (batch_size, 1, max_patches, 16 * 16 * 3))
+    self.assertEqual(batch["image_position_ids"].shape, (batch_size, 1, max_patches, 2))
     self.assertEqual(batch["inputs"].shape, (batch_size, self.MAX_TARGET_LENGTH))
     self.assertEqual(batch["targets"].shape, (batch_size, self.MAX_TARGET_LENGTH))
+    # Each image has as many image tokens in the text as soft tokens: one per 3x3 window of its patches.
     soft_tokens = (np.asarray(batch["inputs"]) == processor_gemma4.GEMMA4_TOKEN_PLACEHOLDER).sum(axis=1)
-    np.testing.assert_array_equal(soft_tokens, [280] * batch_size)
+    is_patch = (np.asarray(batch["image_position_ids"]) != processor_gemma4.GEMMA4_POSITION_PAD_VALUE).all(axis=-1)
+    np.testing.assert_array_equal(soft_tokens, is_patch.sum(axis=(1, 2)) // 9)
+    self.assertTrue((soft_tokens > 0).all())
+    self.assertTrue((soft_tokens <= 280).all())
     # The completion fills the sequence, and only the completion is trained on.
     np.testing.assert_array_equal(np.asarray(batch["inputs_segmentation"]).sum(axis=1), self.MAX_TARGET_LENGTH)
     trained_tokens = np.asarray(batch["targets_segmentation"]).sum(axis=1)
@@ -182,6 +191,31 @@ class SyntheticMultimodalIteratorTest(absltest.TestCase):
     self._assert_multimodal_batch(first, config.global_batch_size_to_load)
     self._assert_multimodal_batch(second, config.global_batch_size_to_load)
     self.assertFalse(np.array_equal(np.asarray(first["targets"]), np.asarray(second["targets"])))
+
+  def test_examples_with_several_images_of_different_sizes(self):
+    max_target_length = 1024  # room for three images
+    config = self._make_sft_config(
+        synthetic_num_images_per_example_range=[1, 3], max_num_images_per_example=3, max_target_length=max_target_length
+    )
+    train_iterator, _ = input_pipeline_interface.create_data_iterator(config, self._mesh())
+    batch_size = config.global_batch_size_to_load
+    max_patches = processor_gemma4.GEMMA4_MAX_PATCHES
+    num_images = []
+    for _ in range(4):
+      batch = next(train_iterator)
+      # Every row holds its own (up to three) images: the image inputs keep the batch dimension of the text.
+      self.assertEqual(batch["images"].shape, (batch_size, 3, max_patches, 16 * 16 * 3))
+      self.assertEqual(batch["image_position_ids"].shape, (batch_size, 3, max_patches, 2))
+      self.assertEqual(batch["inputs"].shape, (batch_size, max_target_length))
+      is_patch = (np.asarray(batch["image_position_ids"]) != processor_gemma4.GEMMA4_POSITION_PAD_VALUE).all(axis=-1)
+      soft_tokens = (np.asarray(batch["inputs"]) == processor_gemma4.GEMMA4_TOKEN_PLACEHOLDER).sum(axis=1)
+      np.testing.assert_array_equal(soft_tokens, is_patch.sum(axis=(1, 2)) // 9)
+      # The images of a row come first, then the padding images, which have no patches.
+      has_image = is_patch.any(axis=-1)
+      np.testing.assert_array_equal(has_image, np.sort(has_image, axis=1)[:, ::-1])
+      num_images.extend(has_image.sum(axis=1).tolist())
+    self.assertGreaterEqual(min(num_images), 1)
+    self.assertGreater(len(set(num_images)), 1)
 
   def test_eval_iterator_reads_different_rows(self):
     config = self._make_sft_config(eval_interval=1, eval_per_device_batch_size=2)

@@ -1006,6 +1006,8 @@ class PadOrTrimToMaxLength(grain.MapTransform):
     Args:
         preprocessed_image (multimodal_utils.PreprocessorOutput): The input numpy arrays to pad.
             - For masks, the expected shape is (num_masks, num_tiles).
+            - For patch sequences (Gemma4), the shape is (num_images, num_patches, patch_dim), with the patch
+              positions (num_images, num_patches, 2) in `positions_xy`.
             - For standard images, the shape is (num_images, H, W, C).
             - For tiled images, the shape is (num_images, num_tiles, H, W, C).
 
@@ -1014,7 +1016,7 @@ class PadOrTrimToMaxLength(grain.MapTransform):
         items along the first axis.
 
     Raises:
-        ValueError: If the input tensor's dimension is not 2, 4, or 5.
+        ValueError: If the input tensor's dimension is not 2, 3, 4, or 5.
         ValueError: If the number of items in the input tensor exceeds the
         allowed maximum.
 
@@ -1049,8 +1051,13 @@ class PadOrTrimToMaxLength(grain.MapTransform):
       )
 
     # Determine the maximum number of images/masks allowed.
-    image_offsets = mm_processor.get_image_offsets(self.config, preprocessed_image)
-    single_image_offset = image_offsets // preprocessed_image.pixel_values.shape[0]
+    if vision_block == "gemma4":
+      # Gemma4 images take a variable number of soft tokens; count each image at the whole budget so that every
+      # example is padded to the same number of images.
+      single_image_offset = mm_processor.get_image_offsets(self.config, None)
+    else:
+      image_offsets = mm_processor.get_image_offsets(self.config, preprocessed_image)
+      single_image_offset = image_offsets // preprocessed_image.pixel_values.shape[0]
 
     # Reserve space for at least one text token.
     max_num_items = (self.max_length - 1) // single_image_offset
@@ -1060,15 +1067,16 @@ class PadOrTrimToMaxLength(grain.MapTransform):
     image_tensor = preprocessed_image.pixel_values
     mask_tensor = preprocessed_image.pixel_mask
 
-    def _pad(tensor: np.ndarray) -> np.ndarray:
+    def _pad(tensor: np.ndarray, pad_value: int = 0) -> np.ndarray:
       # Validate tensor dimensions.
-      if tensor.ndim in (4, 5):  # Standard or Tiled Image
+      if tensor.ndim in (3, 4, 5):  # Patch sequences, Standard or Tiled Image
         tensor_type = "images"
       elif tensor.ndim == 2:  # Mask
         tensor_type = "masks"
       else:
         raise ValueError(
-            "Input tensor must be 2D (mask), 4D (image), or 5D (tiled image), " f"but got {tensor.ndim} dimensions."
+            "Input tensor must be 2D (mask), 3D (patch sequences), 4D (image), or 5D (tiled image), "
+            f"but got {tensor.ndim} dimensions."
         )
 
       # Assert that the input tensor does not exceed the maximum size.
@@ -1080,7 +1088,7 @@ class PadOrTrimToMaxLength(grain.MapTransform):
         pad_size = max_num_items - tensor.shape[0]
         pad_shape_suffix = tensor.shape[1:]
         pad_shape = (pad_size,) + pad_shape_suffix
-        pad_tensor = np.zeros(pad_shape, dtype=tensor.dtype)
+        pad_tensor = np.full(pad_shape, pad_value, dtype=tensor.dtype)
 
         if tensor.size > 0:
           tensor = np.concatenate([tensor, pad_tensor], axis=0)
@@ -1094,6 +1102,11 @@ class PadOrTrimToMaxLength(grain.MapTransform):
 
     if mask_tensor is not None:
       preprocessed_image.pixel_mask = _pad(mask_tensor)
+
+    # Patch positions (Gemma4): the patches of a padding image are all padding patches (position -1).
+    positions_xy = getattr(preprocessed_image, "positions_xy", None)
+    if positions_xy is not None:
+      preprocessed_image.positions_xy = _pad(positions_xy, pad_value=-1)
 
     return preprocessed_image
 
@@ -1186,6 +1199,10 @@ class ExtractImagesAndMasks(grain.MapTransform):
     output["images"] = preprocessed_image.pixel_values  # pyrefly: ignore[unsupported-operation]
     if preprocessed_image.pixel_mask is not None:
       output["image_masks"] = preprocessed_image.pixel_mask
+    # Gemma4 images are patch sequences: the (x, y) position of each patch, -1 for the padding patches.
+    positions_xy = getattr(preprocessed_image, "positions_xy", None)
+    if positions_xy is not None:
+      output["image_position_ids"] = positions_xy
     # Qwen MRoPE needs per-image (t, h, w) grids to build 3D positions.
     pixel_grid_thw = getattr(preprocessed_image, "pixel_grid_thw", None)
     if pixel_grid_thw is not None:

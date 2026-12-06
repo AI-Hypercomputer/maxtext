@@ -28,7 +28,8 @@ learning_rate: 2.e-5
 # dataset. There is no dataset to download, only a tokenizer_path to set. For benchmarking and smoke tests.
 dataset_type: synthetic
 
-# One image of a fixed size per example, so every batch has the same shape
+# One image of a fixed size per example. Images of any size give batches of the same shape, but the number of image
+# tokens depends on the model and the image size; a 672x960 image is exactly 280 tokens for Gemma4.
 synthetic_num_images_per_example_range: [1, 1]
 max_num_images_per_example: 1
 synthetic_image_height_range: [672, 672]

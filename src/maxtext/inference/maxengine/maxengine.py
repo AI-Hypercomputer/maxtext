@@ -276,6 +276,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
       encoder_video_masks=None,
       encoder_video_grid_thw=None,
       encoder_audios=None,
+      encoder_image_position_ids=None,
   ):
     """NNX equivalent of `model.apply(..., mutable=["cache"])`. Returns (logits, new_cache_dict)."""
     cache_state = self._nnx_cache_state_template(mode=model_mode)
@@ -299,6 +300,8 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         encoder_video_masks=encoder_video_masks,
         encoder_video_grid_thw=encoder_video_grid_thw,
         encoder_audios=encoder_audios,
+        # Only forwarded when present, so models whose __call__ predates it keep working.
+        **({} if encoder_image_position_ids is None else {"encoder_image_position_ids": encoder_image_position_ids}),
         enable_dropout=enable_dropout,
         model_mode=model_mode,
         previous_chunk=previous_chunk,
@@ -649,6 +652,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
       mrope_deltas: jax.Array | None = None,
       images: jax.Array | None = None,
       image_masks: jax.Array | None = None,
+      image_position_ids: jax.Array | None = None,
       videos: jax.Array | None = None,
       video_masks: jax.Array | None = None,
       video_grid_thw: tuple[int, int, int] | None = None,
@@ -679,6 +683,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
       padded_tokens: The input token sequence, padded to a fixed length.
       images: Optional input images for multimodal models.
       image_masks: Optional image masks for multimodal models with tiled images.
+      image_position_ids: Optional (x, y) patch positions for images given as padded patch sequences (Gemma4).
       audio_values: Optional input audio for multimodal models.
       audio_masks: Optional audio masks for multimodal models (currently unused).
       true_length: The actual length of `padded_tokens` before padding.
@@ -732,6 +737,10 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         # add batch dimension
         images = images[jnp.newaxis, ...]
         image_masks = image_masks[jnp.newaxis, ...] if image_masks is not None else None
+      if image_position_ids is not None:
+        # Gemma4 images are patch sequences (num_images, num_patches, patch_dim) with the (x, y) position of each
+        # patch (num_images, num_patches, 2): give the positions the leading dimensions of the images.
+        image_position_ids = jnp.reshape(image_position_ids, images.shape[:-1] + (2,))
 
     # sequence_indicator will be concatenated to existing_prefix decoder_segment_ids
     start_to_n = jnp.arange(start_position, start_position + input_tokens.shape[1])
@@ -753,6 +762,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
           decoder_segment_ids=sequence_indicator,
           encoder_images=images,
           encoder_image_masks=image_masks,
+          encoder_image_position_ids=image_position_ids,
           encoder_videos=videos,
           encoder_video_masks=video_masks,
           encoder_video_grid_thw=video_grid_thw,
@@ -836,6 +846,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
       mrope_deltas: jax.Array | None = None,
       images: jax.Array | None = None,
       image_masks: jax.Array | None = None,
+      image_position_ids: jax.Array | None = None,
       videos: jax.Array | None = None,
       video_masks: jax.Array | None = None,
       video_grid_thw: jax.Array | None = None,
@@ -876,6 +887,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         mrope_deltas=mrope_deltas,
         images=images,
         image_masks=image_masks,
+        image_position_ids=image_position_ids,
         videos=videos,
         video_masks=video_masks,
         video_grid_thw=video_grid_thw,

@@ -193,6 +193,11 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
       # Other multimodal models (Gemma, Qwen, ...) leave masks unset.
       if "llama4" in config.model_name:
         shaped_batch["image_masks"] = jax.ShapeDtypeStruct(image_shape[:2], jnp.int32, sharding=batch_sharding)
+      # Gemma4 images are padded patch sequences that come with the (x, y) position of each patch.
+      if image_shape and str(getattr(config.vision_encoder_block, "value", config.vision_encoder_block)) == "gemma4":
+        shaped_batch["image_position_ids"] = jax.ShapeDtypeStruct(
+            image_shape[:-1] + (2,), jnp.int32, sharding=batch_sharding
+        )
   if config.use_audio:
     audio_shape = mm_processor.get_dummy_audio_shape_for_init(config, batch_size=global_batch_size)
     shaped_batch["audios"] = jax.ShapeDtypeStruct(audio_shape, jnp.float32, sharding=batch_sharding)

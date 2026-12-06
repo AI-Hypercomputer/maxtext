@@ -104,13 +104,16 @@ class VisionEncoder(nnx.Module):
 
     return encoder_name, projector_name
 
-  def __call__(self, input_images, input_masks=None, video_grid_thw=None, deterministic=False):
+  def __call__(self, input_images, input_masks=None, video_grid_thw=None, deterministic=False, input_position_ids=None):
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
     if self.vision_encoder_block.value.startswith("qwen3") and input_masks is not None:
       encoder_output = encoder(
           input_images, video_mask=input_masks, video_grid_thw=video_grid_thw, deterministic=deterministic
       )
+    elif input_position_ids is not None:
+      # Images as padded patch sequences with the (x, y) position of each patch (Gemma4).
+      encoder_output = encoder(input_images, positions_xy=input_position_ids, deterministic=deterministic)
     else:
       encoder_output = encoder(input_images, deterministic=deterministic)
     deep_feats = None

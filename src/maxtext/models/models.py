@@ -222,6 +222,7 @@ class Transformer(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings: jax.Array | None = None,
       skip_lm_head: bool = False,
+      encoder_image_position_ids: jax.Array | None = None,
   ):
     """Applies the Zero-1 FSDP wrapped Transformer model.
 
@@ -234,6 +235,8 @@ class Transformer(nnx.Module):
       decoder_input_embeddings: Precomputed token embeddings (optional).
       decoder_segment_ids: Segment IDs for the decoder inputs (optional).
       encoder_images: Encoder images for multimodal models (optional).
+      encoder_image_position_ids: For images given as padded patch sequences (Gemma4), the (x, y) position of each
+        patch, -1 for padding patches (optional).
       enable_dropout: Whether to enable dropout. Defaults to True.
       previous_chunk: Previous chunk for incremental decoding (optional).
       true_length: True length of the prompt before padding (optional).
@@ -262,8 +265,16 @@ class Transformer(nnx.Module):
     deepstack_visual_embeds = None
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
       image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
-          input_images=encoder_images, deterministic=not enable_dropout
+          input_images=encoder_images,
+          deterministic=not enable_dropout,
+          input_position_ids=encoder_image_position_ids,
       )
+      if encoder_image_position_ids is not None:
+        # Images of different sizes fill a different number of the soft tokens of the vision encoder: mark the
+        # filled ones, which are the ones merged into the text sequence.
+        from maxtext.models import gemma4_vision  # pylint: disable=import-outside-toplevel
+
+        encoder_image_masks = gemma4_vision.soft_token_mask(encoder_image_position_ids, self.config.vision_output_length)
       bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
           self.config, decoder_input_tokens, is_video=False
       )

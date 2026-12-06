@@ -305,8 +305,10 @@ def prepare_text_for_image_fusion(tokens, config, processor_output=None):
     from maxtext.multimodal.processor_gemma4 import add_extra_tokens_for_images_gemma4  # pylint: disable=import-outside-toplevel
 
     return add_extra_tokens_for_images_gemma4(
-        tokens, max_num_images=processor_output.num_images  # pyrefly: ignore[missing-attribute]
-    )  # pyrefly: ignore[missing-attribute]
+        tokens,
+        max_num_images=processor_output.num_images,  # pyrefly: ignore[missing-attribute]
+        num_soft_tokens_per_image=getattr(processor_output, "num_soft_tokens_per_image", None),
+    )
   elif vision_block in ["llama4"]:
     from maxtext.multimodal.processor_llama4 import add_extra_tokens_for_images_llama4  # pylint: disable=import-outside-toplevel
 
