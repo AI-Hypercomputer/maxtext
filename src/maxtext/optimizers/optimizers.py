@@ -26,8 +26,10 @@ from optax.contrib._muon import muon as optax_muon
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.optimizers.muon import muon as maxtext_muon
 from maxtext.utils import max_logging
+from maxtext.utils.muon_utils import NESTED_SCAN_AXIS_NAME
 from maxtext.utils.muon_utils import get_muon_weight_dimension_numbers
 from maxtext.utils.muon_utils import get_prefused_moe_wi_mask
+from maxtext.utils.muon_utils import get_scan_axes
 from maxtext.utils.maxtext_muon_utils import get_maxtext_muon_weight_dimension_numbers
 
 
@@ -344,6 +346,35 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         weight_decay=config.adam_weight_decay,
         mask=get_adamw_mask(config),
     )
+  elif config.opt_type == "adam_pax_low_memory":
+    if isinstance(model, nnx.Module):
+      param_scan_axes = get_param_scan_axes(model)
+      if getattr(config, "using_pipeline_parallelism", False) and not param_scan_axes:
+        max_logging.warning(
+            "opt_type='adam_pax_low_memory' with pipeline parallelism found no layer-scan axes in the model's"
+            " parameter metadata, so RMS normalization of stacked parameters may reduce across layers."
+        )
+    elif config.scan_layers:
+      raise ValueError(
+          "opt_type='adam_pax_low_memory' with scan_layers=True needs the NNX `model` passed to get_optimizer to"
+          " find each parameter's layer-scan axes, so that RMS normalization stays within a layer. Pass `model`"
+          " or set scan_layers=False."
+      )
+    else:
+      param_scan_axes = None
+    # `mu_dtype` defaults to `weight_dtype` (see types.py); only an explicit, different value overrides the
+    # params' dtype for the first moment.
+    mu_dtype = config.mu_dtype if jnp.dtype(config.mu_dtype) != jnp.dtype(config.weight_dtype) else None
+    base_opt = adam_pax_low_memory(
+        learning_rate_schedule,
+        beta1=config.adam_b1,
+        epsilon=config.adam_eps,
+        epsilon_root=config.adam_eps_root,
+        weight_decay=config.adam_weight_decay,
+        mask=get_adamw_mask(config),
+        mu_dtype=mu_dtype,
+        param_scan_axes=param_scan_axes,
+    )
   elif config.opt_type == "sgd":
     base_opt = optax.sgd(learning_rate_schedule)
   elif config.opt_type == "muon":
@@ -482,6 +513,70 @@ def apply_trainable_parameters_mask(base_opt, config):
   )
 
 
+def _dict_key_path(path) -> tuple[str, ...]:
+  """Returns the dict keys of a pytree key path, dropping attribute and sequence entries."""
+  return tuple(str(k.key) for k in path if isinstance(k, jax.tree_util.DictKey))
+
+
+# Logical axis names of the axes that stack layers rather than hold features: scanned layers and pipeline stages
+# ("layers"), the layers inside a pipeline stage ("layers_per_stage"), circular pipeline repeats
+# ("circular_repeats"), and nested block scans ("local_layers").
+_STACKED_LOGICAL_AXIS_NAMES = frozenset(("layers", "layers_per_stage", "circular_repeats", NESTED_SCAN_AXIS_NAME))
+
+
+def _logical_stack_axes(variable) -> tuple[int, ...]:
+  """Returns the axes of `variable` whose logical axis name marks a stack of layers.
+
+  `nnx.vmap` with `transform_metadata={nnx.PARTITION_NAME: ...}` (the pipeline's `NNXScannedPipelineStage` and its
+  stage / circular-repeat vmaps) inserts the partition name into the variable's logical axis names but, unlike
+  `nnx_scan`, records no `param_scan_axis`, so `get_scan_axes` misses those axes. They are found here by name. The
+  logical axis names are only trusted when there is one per array axis.
+  """
+  metadata = variable.get_metadata() if hasattr(variable, "get_metadata") else {}
+  ndim = getattr(variable.get_value(), "ndim", 0)
+  logical_axes = next(
+      (
+          axes
+          for key in ("sharding_names", "out_sharding", "sharding")
+          if isinstance(axes := metadata.get(key), (tuple, list))
+      ),
+      (),
+  )
+  if len(logical_axes) != ndim:
+    return ()
+  names = set(_STACKED_LOGICAL_AXIS_NAMES)
+  if partition_name := metadata.get(nnx.PARTITION_NAME):
+    names.add(partition_name)
+  return tuple(axis for axis, name in enumerate(logical_axes) if name in names)
+
+
+def get_param_scan_axes(model) -> dict[tuple[str, ...], tuple[int, ...]]:
+  """Maps the dict-key path of each scanned `nnx.Param` of `model` to its layer-scan axes.
+
+  The axes are the ones `get_scan_axes` reads from `param_scan_axis` metadata (`nnx_scan`) plus any axis whose
+  logical name marks a stack of layers (`nnx.vmap`, e.g. under pipeline parallelism).
+  """
+  _, abstract_params, _ = nnx.split(model, nnx.Param, ...)
+  leaves = jax.tree_util.tree_flatten_with_path(abstract_params, is_leaf=lambda x: isinstance(x, nnx.Variable))[0]
+  return {
+      _dict_key_path(path): axes
+      for path, variable in leaves
+      if (axes := tuple(sorted(set(get_scan_axes(variable)) | set(_logical_stack_axes(variable)))))
+  }
+
+
+def _rms_reduction_axis(ndim: int, scan_axes: tuple[int, ...]):
+  """Returns the axis the RMS is taken over: the last non-scan axis.
+
+  Scalars use their magnitude (None reduces over everything), and a stack of
+  scalars (only scan axes) normalizes each element by its own magnitude (`()`).
+  """
+  if ndim == 0:
+    return None
+  feature_axes = [axis for axis in range(ndim) if axis not in scan_axes]
+  return feature_axes[-1] if feature_axes else ()
+
+
 def adam_pax(
     learning_rate_fn: optax.Schedule,
     beta1: float,
@@ -582,6 +677,101 @@ def adam_pax(
     step_size = -1.0 * (learning_rate_fn(count) if callable(learning_rate_fn) else learning_rate_fn)
     # Finally, fold in step size.
     updates = jax.tree_util.tree_map(lambda x: step_size * x, updates)
+
+    updated_states = optax.ScaleByAdamState(count=count + 1, mu=mu, nu=nu)
+    return updates, updated_states
+
+  return optax.GradientTransformation(init_fn, update_fn)
+
+
+def adam_pax_low_memory(
+    learning_rate_fn: optax.ScalarOrSchedule,
+    beta1: float,
+    epsilon: float,
+    epsilon_root: float,
+    weight_decay: float,
+    mask=None,
+    mu_dtype=None,
+    param_scan_axes: dict[tuple[str, ...], tuple[int, ...]] | None = None,
+) -> optax.GradientTransformation:
+  """Low-memory single-moment variant of `adam_pax` for bf16 parameters.
+
+  Instead of a per-parameter second moment, each gradient is normalized on the
+  fly by its RMS over its last feature axis (for MaxText `[in, out]` kernels this
+  is the output dimension, i.e. one scale per input row; 1-D params use one scale
+  per layer and scalars their magnitude). Layer-scan axes are never reduced over,
+  so scanned and unscanned layers are normalized the same way. Only the first
+  moment of the normalized gradient is kept, so optimizer state is the first
+  moment only.
+
+  The state is an `optax.ScaleByAdamState` so it checkpoints like `adam_pax`;
+  `nu` is a 0-d placeholder rather than a second moment.
+
+  Args:
+    learning_rate_fn: the learning rate, either a scalar or a callable that given
+      the current training step returns it.
+    beta1: decay rate to track the first moment.
+    epsilon: Small constant added to the RMS denominator (outside the sqrt).
+    epsilon_root: Small constant added inside the square root of the RMS.
+    weight_decay: If > 0, weight decay to apply.
+    mask: Optional weight decay mask (tree or callable).
+    mu_dtype: Optional dtype for the first moment; defaults to each param's dtype.
+    param_scan_axes: Optional map from a param's dict-key path to its layer-scan
+      axes (see `get_param_scan_axes`); unlisted params have none.
+
+  Returns:
+    A `optax.GradientTransformation`.
+  """
+
+  def init_fn(params):
+    mu = jax.tree_util.tree_map(lambda p: jnp.zeros_like(p, dtype=mu_dtype), params)
+    nu = jnp.zeros([], jnp.float32)  # 0-d placeholder; no per-param state.
+    return optax.ScaleByAdamState(count=jnp.zeros([], jnp.int32), mu=mu, nu=nu)
+
+  def bias_corrected_decay(step: jnp.int32, decay: float):
+    t = step.astype(jnp.float32) + 1.0
+    return decay * (1.0 - jnp.power(decay, t - 1.0)) / (1.0 - jnp.power(decay, t))
+
+  def update_fn(updates, state, params=None):
+    if weight_decay > 0:
+      assert params is not None
+    count = state.count
+    num_scan_matches = 0
+
+    def _update_mu_rms(path, update, mu):
+      nonlocal num_scan_matches
+      scan_axes = ()
+      if param_scan_axes:
+        scan_axes = param_scan_axes.get(_dict_key_path(path), ())
+        num_scan_matches += bool(scan_axes)
+      u_f32 = update.astype(jnp.float32)
+      axis = _rms_reduction_axis(u_f32.ndim, scan_axes)
+      rms = jnp.sqrt(jnp.mean(jnp.square(u_f32), axis=axis, keepdims=True) + epsilon_root) + epsilon
+      # The EMA runs in float32 (a bf16 `beta1` is off by up to ~17% in `1 - beta1`); only `mu` is stored narrow.
+      beta1_decay = bias_corrected_decay(count, beta1)
+      return ((1.0 - beta1_decay) * (u_f32 / rms) + beta1_decay * mu.astype(jnp.float32)).astype(mu.dtype)
+
+    mu = jax.tree_util.tree_map_with_path(_update_mu_rms, updates, state.mu)
+    if param_scan_axes and not num_scan_matches:
+      max_logging.warning(
+          "adam_pax_low_memory: none of the model's scanned parameter paths (e.g."
+          f" {next(iter(param_scan_axes))}) match a trainable update, so no layer-scan axes were applied."
+      )
+    nu = state.nu
+    updates = mu
+
+    if weight_decay > 0:
+      if mask is not None:
+        mask_tree = mask(params) if callable(mask) else mask
+        updates = jax.tree_util.tree_map(
+            lambda x, v, m: x + weight_decay * v.astype(x.dtype) if m else x, updates, params, mask_tree
+        )
+      else:
+        updates = jax.tree_util.tree_map(lambda x, v: x + weight_decay * v.astype(x.dtype), updates, params)
+
+    step_size = -1.0 * (learning_rate_fn(count) if callable(learning_rate_fn) else learning_rate_fn)
+
+    updates = jax.tree_util.tree_map(lambda u: (step_size * u).astype(u.dtype), updates)
 
     updated_states = optax.ScaleByAdamState(count=count + 1, mu=mu, nu=nu)
     return updates, updated_states

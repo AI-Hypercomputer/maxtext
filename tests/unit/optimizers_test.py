@@ -14,7 +14,9 @@
 
 """Unit tests for all optimizers."""
 
+import os
 import re
+from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +24,8 @@ from absl.testing import absltest, parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from maxtext.common import checkpointing
+from maxtext.common import train_state_nnx
 from maxtext.configs import pyconfig
 from maxtext.optimizers import optimizers
 from maxtext.optimizers.muon import ShardedMuonDimensionNumbers as smdn
@@ -686,6 +690,7 @@ class AdamWMaskTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("adamw", "adamw", optimizers.optax, "adamw"),
       ("adam_pax", "adam_pax", optimizers, "adam_pax"),
+      ("adam_pax_low_memory", "adam_pax_low_memory", optimizers, "adam_pax_low_memory"),
   )
   def test_optimizer_with_mask(self, opt_type, mock_target, mock_attr):
     """Test that optimizer receives the mask function from config and it works as expected"""
@@ -696,6 +701,7 @@ class AdamWMaskTest(parameterized.TestCase):
         "run_name=test",
         "adamw_mask=['bias', 'layer_norm', 'layer1/.*kernel']",
         f"opt_type={opt_type}",
+        "scan_layers=False",
     ]
     config = pyconfig.initialize(argv)
     learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
@@ -730,10 +736,11 @@ class AdamWMaskTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("adamw", "adamw", optimizers.optax, "adamw"),
       ("adam_pax", "adam_pax", optimizers, "adam_pax"),
+      ("adam_pax_low_memory", "adam_pax_low_memory", optimizers, "adam_pax_low_memory"),
   )
   def test_optimizer_without_mask(self, opt_type, mock_target, mock_attr):
     """Test that optimizer receives None for mask when config is empty"""
-    argv = ["", get_test_config_path(), "run_name=test", f"opt_type={opt_type}"]
+    argv = ["", get_test_config_path(), "run_name=test", f"opt_type={opt_type}", "scan_layers=False"]
     config = pyconfig.initialize(argv)
     learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
 
@@ -784,6 +791,486 @@ class AdamPaxScalarLearningRateTest(parameterized.TestCase):
     self.assertTrue(jnp.allclose(updates_c["w"], updates_s["w"], rtol=1e-6))
     # Sanity: with positive grads + negative step_size, updates should be negative.
     self.assertLess(float(updates_c["w"][0]), 0.0)
+
+
+class _LowMemoryToy(nnx.Module):
+  """A bfloat16 kernel and scale for end-to-end `adam_pax_low_memory` tests through `nnx.Optimizer`."""
+
+  def __init__(self):
+    self.kernel = nnx.Param(jnp.ones((4, 8), jnp.bfloat16))
+    self.scale = nnx.Param(jnp.ones((8,), jnp.bfloat16))
+
+
+def _opt_state_leaves(optimizer):
+  """Returns (keystr path, value) pairs of an `nnx.Optimizer`'s optimizer state."""
+  pure = nnx.state(optimizer, nnx.OptState).to_pure_dict()
+  return [(jax.tree_util.keystr(p), x) for p, x in jax.tree_util.tree_leaves_with_path(pure)]
+
+
+def _checkpoint_config():
+  """Minimal config with the fields checkpoint save/restore reads for an NNX run."""
+  return SimpleNamespace(
+      enable_diloco=False,
+      enable_checkpointing=True,
+      enable_continuous_checkpointing=False,
+      enable_emergency_checkpoint=False,
+      enable_multi_tier_checkpointing=False,
+      enable_autocheckpoint=False,
+      checkpoint_period=1,
+      local_checkpoint_period=0,
+      async_checkpointing=False,
+      dataset_type="tfds",
+      lora=None,
+      checkpoint_storage_target_data_file_size_bytes=checkpointing.DEFAULT_OCDBT_TARGET_DATA_FILE_SIZE,
+      elastic_enabled=False,
+  )
+
+
+class AdamPaxLowMemoryTest(parameterized.TestCase):
+  """Tests for opt_type='adam_pax_low_memory'."""
+
+  def _make_opt(self, lr=1e-3, beta1=0.0, weight_decay=0.0, epsilon=1e-8, epsilon_root=0.0):
+    return optimizers.adam_pax_low_memory(
+        learning_rate_fn=lambda step: lr,
+        beta1=beta1,  # 0.0 uses the RMS-normalized gradient directly.
+        epsilon=epsilon,
+        epsilon_root=epsilon_root,
+        weight_decay=weight_decay,
+    )
+
+  def _run(self, opt, params, grads, steps):
+    state = opt.init(params)
+    for _ in range(steps):
+      updates, state = opt.update(grads, state, params)
+      params = optax.apply_updates(params, updates)
+    return params, state
+
+  def test_state_size(self):
+    params = {"w": jnp.ones((4, 8), jnp.bfloat16)}
+    _, state = self._run(self._make_opt(), params, params, steps=1)
+    # No per-parameter second moment: `nu` is a 0-d placeholder and `mu` has the params' shape and dtype.
+    self.assertEqual(state.nu.shape, ())
+    self.assertEqual(state.mu["w"].shape, (4, 8))
+    self.assertEqual(state.mu["w"].dtype, jnp.bfloat16)
+
+  def test_zero_weights_with_zero_grads_stay_zero(self):
+    # N:M-masked entries (zero weight, zero gradient) must remain exactly zero.
+    params = {"w": jnp.array([[0.0, 1.0, 0.0, 1.0]], jnp.bfloat16)}
+    grads = {"w": jnp.array([[0.0, -1.0, 0.0, -1.0]], jnp.bfloat16)}
+    out, _ = self._run(self._make_opt(), params, grads, steps=5)
+    self.assertEqual(float(out["w"][0, 0]), 0.0)
+    self.assertEqual(float(out["w"][0, 2]), 0.0)
+
+  def test_scalar_and_vector_params(self):
+    # 0-d and 1-d params (e.g. scalars, norm scales) must not crash the RMS normalization.
+    params = {"s": jnp.array(1.0, jnp.bfloat16), "v": jnp.ones((4,), jnp.bfloat16)}
+    grads = {"s": jnp.array(-0.5, jnp.bfloat16), "v": -jnp.ones((4,), jnp.bfloat16)}
+    out, _ = self._run(self._make_opt(lr=0.1), params, grads, steps=2)
+    self.assertEqual(out["s"].shape, ())
+    self.assertGreater(float(out["s"]), 1.0)
+    self.assertTrue(jnp.all(out["v"] > 1.0))
+
+  def test_get_optimizer(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "scan_layers=False"]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+      mock_opt.assert_called_once()
+      _, kwargs = mock_opt.call_args
+      self.assertEqual(kwargs["beta1"], config.adam_b1)
+      self.assertEqual(kwargs["weight_decay"], config.adam_weight_decay)
+
+    opt = optimizers.get_optimizer(config, learning_rate_schedule)
+    params = {"w": jnp.ones((2, 4), jnp.bfloat16)}
+    state = opt.init(params)
+    updates, new_state = opt.update(params, state, params)
+    self.assertEqual(updates["w"].shape, (2, 4))
+    self.assertEqual(int(new_state.count), 1)
+
+  def test_momentum_and_scalar_learning_rate(self):
+    lr_value = 0.1
+    params = {"w": jnp.array([[2.0, 2.0]], jnp.bfloat16)}
+    grads_step0 = {"w": jnp.array([[1.0, 1.0]], jnp.bfloat16)}
+    grads_step1 = {"w": jnp.array([[1.0, -1.0]], jnp.bfloat16)}
+
+    opt_callable = optimizers.adam_pax_low_memory(
+        learning_rate_fn=lambda step: lr_value,
+        beta1=0.9,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+    )
+    opt_scalar = optimizers.adam_pax_low_memory(
+        learning_rate_fn=jnp.array(lr_value),
+        beta1=0.9,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+    )
+    state_c = opt_callable.init(params)
+    state_s = opt_scalar.init(params)
+    for grads in (grads_step0, grads_step1):
+      updates_c, state_c = opt_callable.update(grads, state_c, params)
+      updates_s, state_s = opt_scalar.update(grads, state_s, params)
+      self.assertTrue(jnp.allclose(updates_c["w"], updates_s["w"], rtol=1e-6))
+      self.assertTrue(jnp.allclose(state_c.mu["w"], state_s.mu["w"], rtol=1e-6))
+    self.assertEqual(int(state_c.count), 2)
+    # On step 1, the second column gradient flipped sign, but positive momentum from step 0 keeps mu[0, 1] > -1.
+    self.assertGreater(float(state_c.mu["w"][0, 1]), -0.5)
+
+  def test_weight_decay_and_mask(self):
+    params = {
+        "w": jnp.full((2, 2), 2.0, jnp.float32),
+        "b": jnp.full((2,), 2.0, jnp.float32),
+    }
+    grads = {
+        "w": jnp.ones((2, 2), jnp.float32),
+        "b": jnp.ones((2,), jnp.float32),
+    }
+
+    def _step(weight_decay, mask=None):
+      opt = optimizers.adam_pax_low_memory(
+          learning_rate_fn=0.1,
+          beta1=0.0,
+          epsilon=1e-8,
+          epsilon_root=0.0,
+          weight_decay=weight_decay,
+          mask=mask,
+      )
+      state = opt.init(params)
+      updates, _ = opt.update(grads, state, params)
+      return updates
+
+    no_wd = _step(0.0)
+    full_wd = _step(0.5, mask=None)
+    callable_mask_wd = _step(0.5, mask=lambda p: {"w": True, "b": False})
+    tree_mask_wd = _step(0.5, mask={"w": True, "b": False})
+
+    # Weight decay adds -lr * wd * param = -0.1 * 0.5 * 2.0 = -0.1 to unmasked leaves.
+    self.assertTrue(jnp.allclose(full_wd["w"], no_wd["w"] - 0.1, atol=1e-5))
+    self.assertTrue(jnp.allclose(full_wd["b"], no_wd["b"] - 0.1, atol=1e-5))
+    self.assertTrue(jnp.allclose(callable_mask_wd["w"], full_wd["w"], atol=1e-5))
+    self.assertTrue(jnp.allclose(callable_mask_wd["b"], no_wd["b"], atol=1e-5))
+    self.assertTrue(jnp.allclose(tree_mask_wd["w"], callable_mask_wd["w"], atol=1e-5))
+    self.assertTrue(jnp.allclose(tree_mask_wd["b"], callable_mask_wd["b"], atol=1e-5))
+
+  def test_params_required_only_for_weight_decay(self):
+    params = {"w": jnp.ones((2,), jnp.bfloat16)}
+    opt_nearest = self._make_opt()
+    state = opt_nearest.init(params)
+    updates, _ = opt_nearest.update(params, state)
+    self.assertEqual(updates["w"].shape, (2,))
+
+    opt_wd = self._make_opt(weight_decay=0.1)
+    with self.assertRaises(AssertionError):
+      opt_wd.update(params, opt_wd.init(params), params=None)
+
+  @parameterized.parameters((0.0,), (0.25,))
+  def test_rms_normalization_values(self, epsilon_root):
+    # Rows with distinct magnitudes: each row is divided by its own RMS over the last axis.
+    params = {"w": jnp.zeros((3, 2), jnp.float32)}
+    grads = {"w": jnp.array([[3.0, 4.0], [30.0, 40.0], [0.0, 0.0]], jnp.float32)}
+    opt = self._make_opt(lr=1.0, epsilon=1e-6, epsilon_root=epsilon_root)
+    updates, _ = opt.update(grads, opt.init(params), params)
+    g = np.array(grads["w"])
+    rms = np.sqrt(np.mean(g**2, axis=-1, keepdims=True) + epsilon_root) + 1e-6
+    np.testing.assert_allclose(np.array(updates["w"]), -g / rms, rtol=1e-5, atol=1e-7)
+
+  def test_rms_reduction_axis_skips_scan_axes(self):
+    # pylint: disable=protected-access
+    self.assertIsNone(optimizers._rms_reduction_axis(0, ()))
+    self.assertEqual(optimizers._rms_reduction_axis(2, ()), 1)
+    # A scanned 1-D param `(features, layers)` reduces over features, one scale per layer.
+    self.assertEqual(optimizers._rms_reduction_axis(2, (1,)), 0)
+    # A scanned kernel `[in, layers, out]` still reduces over `out`.
+    self.assertEqual(optimizers._rms_reduction_axis(3, (1,)), 2)
+    # A stack of scalars normalizes each element by its own magnitude.
+    self.assertEqual(optimizers._rms_reduction_axis(1, (0,)), ())
+
+  def test_scanned_params_match_unscanned_layers(self):
+    # A scanned stack of 1-D params gets the same per-layer normalization as the unscanned layers.
+    layer_grads = [jnp.array([1.0, 2.0, 3.0]), jnp.array([10.0, -20.0, 5.0])]
+    unscanned_params = {"layers_0": {"scale": jnp.zeros(3)}, "layers_1": {"scale": jnp.zeros(3)}}
+    unscanned_grads = {"layers_0": {"scale": layer_grads[0]}, "layers_1": {"scale": layer_grads[1]}}
+    unscanned = self._make_opt(lr=1.0)
+    unscanned_updates, _ = unscanned.update(unscanned_grads, unscanned.init(unscanned_params), unscanned_params)
+
+    scanned_params = {"layers": {"scale": jnp.zeros((3, 2))}}  # (features, layers), param_scan_axis=1
+    scanned_grads = {"layers": {"scale": jnp.stack(layer_grads, axis=1)}}
+    scanned = optimizers.adam_pax_low_memory(
+        learning_rate_fn=1.0,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        param_scan_axes={("layers", "scale"): (1,)},
+    )
+    scanned_updates, _ = scanned.update(scanned_grads, scanned.init(scanned_params), scanned_params)
+    for i in range(2):
+      np.testing.assert_allclose(
+          np.array(scanned_updates["layers"]["scale"][:, i]),
+          np.array(unscanned_updates[f"layers_{i}"]["scale"]),
+          rtol=1e-6,
+      )
+
+  def test_get_param_scan_axes_from_nnx_model(self):
+    class Toy(nnx.Module):
+
+      def __init__(self):
+        scan_metadata = {nnx.PARTITION_NAME: "layers", "param_scan_axis": 1, "sharding_names": ("embed", "layers")}
+        self.scanned = nnx.Param(jnp.ones((4, 3)), **scan_metadata)
+        self.plain = nnx.Param(jnp.ones((4,)))
+
+    self.assertEqual(optimizers.get_param_scan_axes(Toy()), {("scanned",): (1,)})
+
+  def test_get_optimizer_requires_model_with_scan_layers(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "scan_layers=True"]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with self.assertRaisesRegex(ValueError, "scan_layers=True needs the NNX `model`"):
+      optimizers.get_optimizer(config, learning_rate_schedule)
+
+  def test_get_optimizer_uses_model_scan_axes(self):
+    class Toy(nnx.Module):
+
+      def __init__(self):
+        scan_metadata = {nnx.PARTITION_NAME: "layers", "param_scan_axis": 1, "sharding_names": ("embed", "layers")}
+        self.scanned = nnx.Param(jnp.ones((4, 3)), **scan_metadata)
+
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "scan_layers=True"]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule, model=Toy())
+      _, kwargs = mock_opt.call_args
+      self.assertEqual(kwargs["param_scan_axes"], {("scanned",): (1,)})
+
+  def test_get_param_scan_axes_infers_pipeline_vmap_axes(self):
+    # Mirrors how pipeline parallelism builds its weights: `NNXScannedPipelineStage` vmaps the layers of a stage
+    # onto `param_scan_axis` and `create_nnx_pipeline` vmaps the stages onto axis 0. `nnx.vmap` records each axis
+    # only through its partition name in the logical axis names, with no `param_scan_axis`.
+    class Layer(nnx.Module):
+
+      def __init__(self, rngs):
+        del rngs
+        self.kernel = nnx.Param(jnp.ones((4, 8)), out_sharding=("embed", "mlp"))
+        self.scale = nnx.Param(jnp.ones((8,)), out_sharding=("norm",))
+
+    def stage_fn(rngs):
+      return nnx.vmap(
+          Layer,
+          in_axes=0,
+          out_axes=nnx.StateAxes({nnx.Param: 1, ...: 0}),
+          axis_name="layers_per_stage",
+          transform_metadata={nnx.PARTITION_NAME: "layers_per_stage"},
+      )(rngs.fork(split=3))
+
+    def split_stage(rngs):
+      return nnx.split(stage_fn(rngs), nnx.Param, ...)
+
+    graphdef, params, rest = nnx.vmap(
+        split_stage, in_axes=0, out_axes=(None, 0, 0), transform_metadata={nnx.PARTITION_NAME: "layers"}
+    )(nnx.Rngs(0).fork(split=2))
+    pipeline = nnx.merge(graphdef, params, rest)
+    self.assertEqual(pipeline.kernel.shape, (2, 4, 3, 8))  # [stages, embed, layers_per_stage, mlp]
+    self.assertEqual(pipeline.scale.shape, (2, 8, 3))  # [stages, norm, layers_per_stage]
+    self.assertEqual(muon_utils.get_scan_axes(pipeline.kernel), ())  # No `param_scan_axis` metadata.
+    self.assertEqual(optimizers.get_param_scan_axes(pipeline), {("kernel",): (0, 2), ("scale",): (0, 2)})
+
+  def test_logical_stack_axes_from_partition_name_only(self):
+    # pylint: disable=protected-access
+    stacked = nnx.Param(
+        jnp.ones((3, 8)), **{nnx.PARTITION_NAME: "layers_per_stage", "out_sharding": ("layers_per_stage", "embed")}
+    )
+    self.assertEqual(optimizers._logical_stack_axes(stacked), (0,))
+    # The partition name itself marks the stacked axis, whatever it is called.
+    renamed = nnx.Param(
+        jnp.ones((8, 3)), **{nnx.PARTITION_NAME: "stage_layers", "out_sharding": ("embed", "stage_layers")}
+    )
+    self.assertEqual(optimizers._logical_stack_axes(renamed), (1,))
+    # Feature axes only, or logical names that don't line up with the array's axes, give no stacked axes.
+    self.assertEqual(optimizers._logical_stack_axes(nnx.Param(jnp.ones((4, 8)), out_sharding=("embed", "mlp"))), ())
+    self.assertEqual(optimizers._logical_stack_axes(nnx.Param(jnp.ones((4, 8)), out_sharding=("layers",))), ())
+    self.assertEqual(optimizers._logical_stack_axes(nnx.Param(jnp.ones((4, 8)))), ())
+
+  def test_logical_stack_axes_ignores_none_partition_name(self):
+    # pylint: disable=protected-access
+    unsharded = nnx.Param(jnp.ones((4, 8)), **{nnx.PARTITION_NAME: None, "out_sharding": (None, "embed")})
+    self.assertEqual(optimizers._logical_stack_axes(unsharded), ())
+
+  def test_get_optimizer_warns_without_scan_axes_under_pipeline_parallelism(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "scan_layers=True"]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+
+    class PipelineConfig:
+      using_pipeline_parallelism = True
+
+      def __getattr__(self, name):
+        return getattr(config, name)
+
+    class Toy(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(jnp.ones((4, 8)))
+
+    with patch.object(optimizers.max_logging, "warning") as mock_warning:
+      optimizers.get_optimizer(PipelineConfig(), learning_rate_schedule, model=Toy())
+      messages = [call.args[0] for call in mock_warning.call_args_list]
+      self.assertTrue(any("found no layer-scan axes" in m for m in messages), messages)
+
+  def _low_memory_config(self):
+    """Returns a config for an unmocked bfloat16 `adam_pax_low_memory` run (no warmup, so step 0 updates)."""
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "scan_layers=False",
+        "weight_dtype=bfloat16",
+        "learning_rate=1e-2",
+        "warmup_steps_fraction=0.0",
+    ]
+    return pyconfig.initialize(argv)
+
+  def test_nnx_optimizer_update_under_jit(self):
+    # Unmocked get_optimizer -> nnx.Optimizer.update under jit, with float32 gradients for bfloat16 params.
+    config = self._low_memory_config()
+    model = _LowMemoryToy()
+    tx = optimizers.get_optimizer(config, maxtext_utils.create_learning_rate_schedule(config), model=model)
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+    grads = jax.tree.map(lambda x: jnp.ones(x.shape, jnp.float32), nnx.state(model, nnx.Param))
+
+    @nnx.jit
+    def train_step(model, optimizer, grads):
+      optimizer.update(model, grads)
+
+    for _ in range(2):
+      train_step(model, optimizer, grads)
+    self.assertEqual(int(optimizer.step[...]), 2)
+    self.assertEqual(model.kernel[...].dtype, jnp.bfloat16)
+    self.assertEqual(model.scale[...].dtype, jnp.bfloat16)
+    self.assertTrue(bool(jnp.all(model.kernel[...] < 1.0)))  # Positive gradients move the weights down.
+    nu_leaves = [x for p, x in _opt_state_leaves(optimizer) if "nu" in p]
+    self.assertEqual([x.shape for x in nu_leaves], [()])  # The 0-d placeholder, not a second moment.
+
+  def test_checkpoint_round_trip_keeps_0d_nu_placeholder(self):
+    config = self._low_memory_config()
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+
+    def make_state():
+      model = _LowMemoryToy()
+      tx = optimizers.get_optimizer(config, learning_rate_schedule, model=model)
+      return train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, tx, wrt=nnx.Param))
+
+    state = make_state()
+    state.apply_gradients(jax.tree.map(lambda x: jnp.ones(x.shape, jnp.float32), nnx.state(state.model, nnx.Param)))
+    saved = nnx.state(state).to_pure_dict()
+    manager = checkpointing.create_orbax_checkpoint_manager(
+        os.path.join(self.create_tempdir().full_path, "ckpt"),
+        enable_checkpointing=True,
+        use_async=False,
+        save_interval_steps=1,
+        dataset_type="tfds",
+    )
+    checkpointing.maybe_save_checkpoint(manager, nnx.state(state), _checkpoint_config(), data_iterator=None, step=1)
+    checkpointing.wait_until_finished(manager)
+
+    sharding = jax.sharding.NamedSharding(jax.sharding.Mesh(jax.devices(), ("x",)), jax.sharding.PartitionSpec())
+    abstract = jax.tree.map(
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding) if hasattr(x, "shape") else x,
+        nnx.eval_shape(lambda: nnx.state(make_state())),
+    )
+    restored, _ = checkpointing.load_state_if_possible(
+        manager,
+        data_iterator=None,
+        load_parameters_from_path="",
+        load_full_state_from_path="",
+        checkpoint_storage_concurrent_gb=8,
+        abstract_unboxed_pre_state=abstract,
+        dataset_type="tfds",
+        maxtext_config=_checkpoint_config(),
+    )
+    restored = restored["items"].to_pure_dict()
+
+    self.assertEqual(jax.tree_util.tree_structure(saved), jax.tree_util.tree_structure(restored))
+    for (path, want), have in zip(jax.tree_util.tree_leaves_with_path(saved), jax.tree_util.tree_leaves(restored)):
+      with self.subTest(path=jax.tree_util.keystr(path)):
+        self.assertEqual((have.shape, have.dtype), (want.shape, want.dtype))
+        np.testing.assert_array_equal(np.asarray(have, np.float32), np.asarray(want, np.float32))
+    nu_shapes = [x.shape for p, x in jax.tree_util.tree_leaves_with_path(restored) if "nu" in jax.tree_util.keystr(p)]
+    self.assertEqual(nu_shapes, [()])
+
+  def test_warns_when_no_scan_axes_match(self):
+    params = {"w": jnp.ones((2, 4), jnp.float32)}
+    opt = optimizers.adam_pax_low_memory(
+        learning_rate_fn=0.1,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        param_scan_axes={("decoder", "layers", "kernel"): (1,)},
+    )
+    with patch.object(optimizers.max_logging, "warning") as mock_warning:
+      opt.update(params, opt.init(params), params)
+      mock_warning.assert_called_once()
+      self.assertIn("no layer-scan axes were applied", mock_warning.call_args[0][0])
+
+  def test_get_optimizer_forwards_mu_dtype(self):
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "scan_layers=False",
+        "weight_dtype=bfloat16",
+    ]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+      _, kwargs = mock_opt.call_args
+      # mu_dtype defaults to weight_dtype, which keeps each param's own dtype.
+      self.assertIsNone(kwargs["mu_dtype"])
+      self.assertIsNone(kwargs["param_scan_axes"])
+
+    config = pyconfig.initialize(argv + ["mu_dtype=float32"])
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+      _, kwargs = mock_opt.call_args
+      self.assertEqual(jnp.dtype(kwargs["mu_dtype"]), jnp.float32)
+
+  def test_mu_dtype_overrides_param_dtype(self):
+    params = {"w": jnp.ones((2, 4), jnp.bfloat16)}
+    opt = optimizers.adam_pax_low_memory(
+        learning_rate_fn=1e-3, beta1=0.9, epsilon=1e-8, epsilon_root=0.0, weight_decay=0.0, mu_dtype=jnp.float32
+    )
+    _, state = opt.update(params, opt.init(params), params)
+    self.assertEqual(state.mu["w"].dtype, jnp.float32)
+
+  def test_momentum_ema_runs_in_float32(self):
+    # beta1 = 0.99: the step-1 bias-corrected decay 0.4975 would round to 0.498 in bf16 (~22% error in mu).
+    params = {"w": jnp.zeros((1, 2), jnp.bfloat16)}
+    opt = self._make_opt(lr=1e-3, beta1=0.99)
+    state = opt.init(params)
+    _, state = opt.update({"w": jnp.ones((1, 2), jnp.bfloat16)}, state, params)
+    _, state = opt.update({"w": -jnp.ones((1, 2), jnp.bfloat16)}, state, params)
+    decay = 0.99 * (1.0 - 0.99) / (1.0 - 0.99**2)
+    self.assertAlmostEqual(float(state.mu["w"][0, 0]), 2.0 * decay - 1.0, delta=1e-4)
+
+  def test_bf16_momentum_and_weight_decay(self):
+    # Multi-step bf16 run with momentum and weight decay, against a float32-param reference.
+    params = {"w": jnp.full((16, 16), 2.0, jnp.bfloat16)}
+    grads = {"w": -jnp.ones((16, 16), jnp.bfloat16)}
+    kwargs = {"lr": 1e-3, "beta1": 0.9, "weight_decay": 0.1}
+    reference, _ = self._run(self._make_opt(**kwargs), {"w": params["w"].astype(jnp.float32)}, grads, 30)
+    out, _ = self._run(self._make_opt(**kwargs), params, grads, 30)
+    mean_ref = float(jnp.mean(reference["w"]))
+    mean_out = float(jnp.mean(out["w"].astype(jnp.float32)))
+    self.assertNotAlmostEqual(mean_ref, 2.0, delta=1e-2)  # The reference moved by several bf16 ULPs.
+    # Each step (~8e-4) is below half a bf16 ULP at 2.0 (7.8e-3), so round-to-nearest stays put.
+    self.assertEqual(mean_out, 2.0)
 
 
 class TrainableParametersMaskTest(parameterized.TestCase):
