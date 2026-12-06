@@ -364,6 +364,104 @@ class Qwen3_8GDNTest(absltest.TestCase):
     np.testing.assert_allclose(np.array(decode_out), np.array(full_out[:, s : s + 1, :]), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.array(decode_state), np.array(full_state), rtol=1e-5, atol=1e-5)
 
+  def test_gdn_call_gqa_chunk_and_recurrent_paths(self):
+    """Verifies Qwen3_8GatedDeltaNet.__call__ with H_k < H_v across multi-chunk, s=1 chunk, and s=1 recurrent paths."""
+    b, s_prefix, emb_dim = 2, 12, 32
+    mod = modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet(
+        emb_dim=emb_dim,
+        num_k_heads=2,
+        num_v_heads=6,
+        head_k_dim=8,
+        head_v_dim=8,
+        conv_kernel_size=1,
+        chunk_size=8,
+        output_gate_activation="sigmoid",
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(0),
+    )
+    rng = np.random.default_rng(17)
+    x = jnp.array(rng.standard_normal((b, s_prefix + 1, emb_dim), dtype=np.float32))
+    w_out = jnp.array(rng.standard_normal((b, s_prefix + 1, emb_dim), dtype=np.float32))
+    w_state = jnp.array(rng.standard_normal((b, 6, 8, 8), dtype=np.float32))
+
+    prefix_out, prefix_state = mod(x[:, :s_prefix, :], output_final_state=True)
+    decode_out, decode_state = mod(x[:, s_prefix:, :], initial_state=prefix_state, output_final_state=True)
+    split_out = jnp.concatenate([prefix_out, decode_out], axis=1)
+    full_out, full_state = mod(x, output_final_state=True)
+    self.assertIsNotNone(decode_state)
+    self.assertIsNotNone(full_state)
+    np.testing.assert_allclose(np.array(split_out), np.array(full_out), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(decode_state), np.array(full_state), rtol=1e-5, atol=1e-5)
+
+    def split_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      p_out, p_state = m(inp[:, :s_prefix, :], output_final_state=True)
+      d_out, d_state = m(inp[:, s_prefix:, :], initial_state=p_state, output_final_state=True)
+      assert d_state is not None
+      return jnp.sum(jnp.concatenate([p_out, d_out], axis=1) * w_out) + jnp.sum(d_state * w_state)
+
+    def full_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      f_out, f_state = m(inp, output_final_state=True)
+      assert f_state is not None
+      return jnp.sum(f_out * w_out) + jnp.sum(f_state * w_state)
+
+    def assert_grads_close(actual: Any, desired: Any) -> None:
+      desired_arr = np.asarray(desired)
+      np.testing.assert_allclose(
+          np.asarray(actual),
+          desired_arr,
+          rtol=1e-4,
+          atol=max(1e-5, 1e-5 * float(np.abs(desired_arr).max())),
+      )
+
+    _, (grads_split, dx_split) = nnx.jit(nnx.value_and_grad(split_loss, argnums=(0, 1)))(mod, x)
+    _, (grads_full, dx_full) = nnx.jit(nnx.value_and_grad(full_loss, argnums=(0, 1)))(mod, x)
+    assert_grads_close(dx_split, dx_full)
+    for g_split, g_full in zip(jax.tree.leaves(grads_split), jax.tree.leaves(grads_full), strict=True):
+      assert_grads_close(g_split, g_full)
+
+    # s=1 with initial_state=None (chunk path) vs explicit zero initial_state (recurrent path).
+    x1 = x[:, :1, :]
+    w_out1 = w_out[:, :1, :]
+    zero_state = jnp.zeros((b, 6, 8, 8), dtype=jnp.float32)
+    out_s1_chunk, state_s1_chunk = mod(x1, initial_state=None, output_final_state=True)
+    out_s1_rec, state_s1_rec = mod(x1, initial_state=zero_state, output_final_state=True)
+    np.testing.assert_allclose(np.array(out_s1_chunk), np.array(out_s1_rec), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(state_s1_chunk), np.array(state_s1_rec), rtol=1e-5, atol=1e-5)
+
+    def s1_chunk_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      out, st = m(inp, initial_state=None, output_final_state=True)
+      assert st is not None
+      return jnp.sum(out * w_out1) + jnp.sum(st * w_state)
+
+    def s1_rec_loss(m: modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet, inp: jax.Array) -> jax.Array:
+      out, st = m(inp, initial_state=zero_state, output_final_state=True)
+      assert st is not None
+      return jnp.sum(out * w_out1) + jnp.sum(st * w_state)
+
+    _, (grads_c1, dx_c1) = nnx.jit(nnx.value_and_grad(s1_chunk_loss, argnums=(0, 1)))(mod, x1)
+    _, (grads_r1, dx_r1) = nnx.jit(nnx.value_and_grad(s1_rec_loss, argnums=(0, 1)))(mod, x1)
+    assert_grads_close(dx_c1, dx_r1)
+    for g_c1, g_r1 in zip(jax.tree.leaves(grads_c1), jax.tree.leaves(grads_r1), strict=True):
+      assert_grads_close(g_c1, g_r1)
+
+    with self.assertRaisesRegex(ValueError, r"Expected query heads \(3\) to match key heads \(2\)"):
+      modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          jnp.zeros((1, 4, 3, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 2, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 6, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 6), dtype=jnp.float32),
+          jnp.zeros((1, 4, 6), dtype=jnp.float32),
+      )
+    with self.assertRaisesRegex(ValueError, r"Expected value heads \(5\) divisible by key heads \(2\)"):
+      modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          jnp.zeros((1, 4, 2, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 2, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 5, 8), dtype=jnp.float32),
+          jnp.zeros((1, 4, 5), dtype=jnp.float32),
+          jnp.zeros((1, 4, 5), dtype=jnp.float32),
+      )
+
   @unittest.skipUnless(_HAS_QWEN4_EXP, "requires internal transformers qwen4_exp")
   def test_chunk_gated_delta_rule_pytorch_parity(self):
     """Verifies JAX chunked gated delta rule matches PyTorch reference kernel."""
@@ -621,6 +719,90 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
     for g_solve, g_block_doubling in zip(grads_solve, grads_block_doubling):
       self.assertTrue(np.all(np.isfinite(np.array(g_block_doubling))))
       np.testing.assert_allclose(np.array(g_block_doubling), np.array(g_solve), rtol=1e-5, atol=1e-5)
+
+  def test_block_doubling_inverse_analytical_vjp_matches_solve_triangular(self):
+    """Checks the 2-matmul VJP of the block-doubling inverse against solve_triangular, and its bfloat16 cotangent."""
+    rng = np.random.default_rng(2028)
+    for c_size in (1, 12, 64):
+      keys = rng.standard_normal((2, 3, c_size, 16)).astype(np.float32)
+      keys = 0.7 * rng.standard_normal((2, 3, 1, 16)).astype(np.float32) + 0.3 * keys
+      keys = jnp.array(keys / np.linalg.norm(keys, axis=-1, keepdims=True))
+      s_mat = jnp.tril(jnp.matmul(0.5 * keys, jnp.swapaxes(keys, -1, -2), precision=jax.lax.Precision.HIGHEST), k=-1)
+      cotangent = jnp.array(rng.standard_normal(s_mat.shape).astype(np.float32))
+      eye = jnp.broadcast_to(jnp.eye(c_size, dtype=jnp.float32), s_mat.shape)
+
+      def solve(s: jax.Array, eye: jax.Array = eye) -> jax.Array:
+        return jax.scipy.linalg.solve_triangular(eye + s.astype(jnp.float32), eye, lower=True, unit_diagonal=True)
+
+      def block_doubling(s: jax.Array, c_size: int = c_size) -> jax.Array:
+        return modeling_qwen3_8_flash_next._block_doubling_unit_lower_inverse(s, c_size)  # pylint: disable=protected-access
+
+      def value_and_grad(fn: Any, s: jax.Array, cotangent: jax.Array = cotangent) -> tuple[jax.Array, jax.Array]:
+        return jax.jit(jax.value_and_grad(lambda x: jnp.sum(fn(x) * cotangent)))(s)
+
+      val, grad = value_and_grad(block_doubling, s_mat)
+      ref_val, ref_grad = value_and_grad(solve, s_mat)
+      np.testing.assert_allclose(np.array(val), np.array(ref_val), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(grad), np.array(ref_grad), rtol=1e-5, atol=1e-5)
+
+      s_bf16 = s_mat.astype(jnp.bfloat16)
+      _, grad_bf16 = value_and_grad(block_doubling, s_bf16)
+      _, ref_grad_bf16 = value_and_grad(solve, s_bf16)
+      self.assertEqual(grad_bf16.dtype, jnp.bfloat16)
+      np.testing.assert_allclose(
+          np.array(grad_bf16, np.float32), np.array(ref_grad_bf16, np.float32), rtol=2e-2, atol=2e-2
+      )
+
+  def test_chunk_gated_delta_rule_gqa_matches_repeated_key_heads(self):
+    """Checks H_k < H_v query/key heads match explicitly repeated heads in the chunk rule and its gradients."""
+    rng = np.random.default_rng(2029)
+    b, s, h_k, rep, d_k, d_v, chunk = 2, 40, 2, 2, 16, 16, 16
+    h_v = h_k * rep
+    q, k = (jnp.array(rng.standard_normal((b, s, h_k, d_k), dtype=np.float32) * 0.1) for _ in range(2))
+    v = jnp.array(rng.standard_normal((b, s, h_v, d_v), dtype=np.float32) * 0.1)
+    beta = jnp.array(rng.uniform(0.1, 0.9, size=(b, s, h_v)).astype(np.float32))
+    g = jnp.array(-rng.uniform(0.01, 0.2, size=(b, s, h_v)).astype(np.float32))
+    state = jnp.array(rng.standard_normal((b, h_v, d_k, d_v), dtype=np.float32) * 0.1)
+    cotangent = jnp.array(rng.standard_normal((b, s, h_v, d_v), dtype=np.float32))
+
+    for chunk_inverse in ("block_doubling", "solve"):
+      with self.subTest(chunk_inverse=chunk_inverse):
+
+        def loss_fn(
+            q_in: jax.Array,
+            k_in: jax.Array,
+            v_in: jax.Array,
+            g_in: jax.Array,
+            b_in: jax.Array,
+            chunk_inverse: str = chunk_inverse,
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None]]:
+          out, final_state = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+              q_in,
+              k_in,
+              v_in,
+              g_in,
+              b_in,
+              chunk_size=chunk,
+              initial_state=state,
+              output_final_state=True,
+              chunk_inverse=chunk_inverse,
+          )
+          assert final_state is not None
+          return jnp.sum(out * cotangent) + jnp.sum(final_state), (out, final_state)
+
+        def repeated_loss_fn(
+            q_in: jax.Array, k_in: jax.Array, v_in: jax.Array, g_in: jax.Array, b_in: jax.Array, loss_fn: Any = loss_fn
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None]]:
+          return loss_fn(jnp.repeat(q_in, rep, axis=2), jnp.repeat(k_in, rep, axis=2), v_in, g_in, b_in)
+
+        grad_fn = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True))
+        ref_grad_fn = jax.jit(jax.value_and_grad(repeated_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True))
+        (_, (out, final_state)), grads = grad_fn(q, k, v, g, beta)
+        (_, (ref_out, ref_final_state)), ref_grads = ref_grad_fn(q, k, v, g, beta)
+        np.testing.assert_allclose(np.array(out), np.array(ref_out), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.array(final_state), np.array(ref_final_state), rtol=1e-5, atol=1e-5)
+        for grad, ref_grad in zip(grads, ref_grads):
+          np.testing.assert_allclose(np.array(grad), np.array(ref_grad), rtol=1e-5, atol=1e-5)
 
   def test_block_doubling_chunk_inverse_correlated_keys_weak_decay(self):
     """Checks the MXU chunk inverse matches solve_triangular for correlated keys with weak decay.
@@ -1109,7 +1291,7 @@ class Qwen3_8MoETest(absltest.TestCase):
     mod = self._make_moe(emb_dim=64, moe_mlp_dim=32, shared_expert_intermediate_size=48, num_experts=16)
     for p, shape in [
         (mod.gate.linear.kernel.value, (64, 16)),
-        (mod.experts.gate_up_proj.value, (16, 64, 2 * 32)),
+        (mod.experts.gate_up_proj.value, (16, 64, 2, 32)),
         (mod.experts.down_proj.value, (16, 32, 64)),
         (mod.shared_expert.gate_proj.kernel.value, (64, 48)),
         (mod.shared_expert.up_proj.kernel.value, (64, 48)),
@@ -1173,6 +1355,32 @@ class Qwen3_8MoETest(absltest.TestCase):
     expected_skewed = experts.reference_forward(x, skewed_idx, top_k_w)
     np.testing.assert_allclose(actual_skewed, expected_skewed, rtol=1e-5, atol=1e-5)
 
+  def test_direct_in_mesh_init_uses_sharded_gmm_executor(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
+    n, d, m, e, k = 16, 32, 16, 8, 2
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("expert", "tensor"))
+    with jax.set_mesh(mesh):
+      moe_block = self._make_moe(
+          emb_dim=d, moe_mlp_dim=m, shared_expert_intermediate_size=m, num_experts=e, num_experts_per_tok=k
+      )
+      self.assertEqual(moe_block.experts.executor.kind, "gmm_v2")
+      self.assertEqual(moe_block.experts.executor.experts, "expert")
+      self.assertEqual(moe_block.experts.executor.mlp, "tensor")
+      x = jax.random.normal(jax.random.key(21), (n, d), dtype=jnp.float32)
+      top_k_idx = jax.random.randint(jax.random.key(22), (n, k), 0, e)
+      top_k_w = jax.random.uniform(jax.random.key(23), (n, k), dtype=jnp.float32)
+      top_k_w = top_k_w / jnp.sum(top_k_w, axis=-1, keepdims=True)
+      actual = jax.jit(lambda mod, inp, idx, w: mod(inp, idx, w))(moe_block.experts, x, top_k_idx, top_k_w)
+      expected = moe_block.experts.reference_forward(x, top_k_idx, top_k_w)
+      np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-4, atol=1e-4)
+
+    # Outside a mesh, direct init without sharding/executor keeps the unsharded ragged_dot default.
+    unsharded = modeling_qwen3_8_flash_next.Qwen3_8Experts(
+        num_experts=e, emb_dim=d, moe_mlp_dim=m, dtype=jnp.float32, weight_dtype=jnp.float32, rngs=nnx.Rngs(0)
+    )
+    self.assertEqual(unsharded.executor.kind, "ragged_dot")
+
   def test_experts_shard_map_matches_reference_forward_on_cpu_mesh(self):
     if len(jax.devices()) < 4:
       self.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
@@ -1193,13 +1401,14 @@ class Qwen3_8MoETest(absltest.TestCase):
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]), ("fsdp",))
     token_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None))
-    weight_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "fsdp", None))
 
     x_sharded = jax.device_put(x, token_sharding)
     idx_sharded = jax.device_put(top_k_idx, token_sharding)
     w_sharded = jax.device_put(top_k_w, token_sharding)
-    experts.gate_up_proj.value = jax.device_put(experts.gate_up_proj.value, weight_sharding)
-    experts.down_proj.value = jax.device_put(experts.down_proj.value, weight_sharding)
+    gu_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "fsdp", None, None))
+    dn_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None, "fsdp"))
+    experts.gate_up_proj.value = jax.device_put(experts.gate_up_proj.value, gu_sharding)
+    experts.down_proj.value = jax.device_put(experts.down_proj.value, dn_sharding)
 
     with jax.set_mesh(mesh):
       actual_out = jax.jit(lambda mod, inp, idx, w: mod(inp, idx, w))(experts, x_sharded, idx_sharded, w_sharded)
@@ -1254,12 +1463,12 @@ class Qwen3_8MoETest(absltest.TestCase):
     )
 
     # Weight copy with HF -> MaxText layout transpositions:
-    # gate_up_proj: HF (E, 2I, H) -> MaxText (E, H, 2I)
+    # gate_up_proj: HF (E, 2I, H) -> MaxText (E, H, 2, I)
     # down_proj: HF (E, H, I) -> MaxText (E, I, H)
     jax_moe.gate.linear.kernel.value = jnp.array(pt_moe.gate.weight.detach().cpu().numpy().T)
     jax_moe.experts.gate_up_proj.value = jnp.swapaxes(
         jnp.array(pt_moe.experts.gate_up_proj.detach().cpu().numpy()), -1, -2
-    )
+    ).reshape(e, h, 2, i)
     jax_moe.experts.down_proj.value = jnp.swapaxes(jnp.array(pt_moe.experts.down_proj.detach().cpu().numpy()), -1, -2)
     jax_moe.shared_expert.gate_proj.kernel.value = jnp.array(
         pt_moe.shared_expert.gate_proj.weight.detach().cpu().numpy().T
@@ -1334,63 +1543,6 @@ class Qwen3_8MoETest(absltest.TestCase):
         grads.shared_expert_gate.kernel,
     ):
       self.assertTrue(jnp.any(jnp.asarray(getattr(g, "value", g)) != 0.0))
-
-  def test_experts_tokamax_gmm_matches_reference_and_default(self):
-    """Verifies use_tokamax_gmm=True matches jax.lax.ragged_dot and the per-token reference, forward and backward."""
-    n, d, m, e, k = 12, 32, 16, 8, 2
-    experts_default = modeling_qwen3_8_flash_next.Qwen3_8Experts(
-        num_experts=e,
-        emb_dim=d,
-        moe_mlp_dim=m,
-        dtype=jnp.float32,
-        weight_dtype=jnp.float32,
-        use_tokamax_gmm=False,
-        rngs=nnx.Rngs(9),
-    )
-    experts_tokamax = modeling_qwen3_8_flash_next.Qwen3_8Experts(
-        num_experts=e,
-        emb_dim=d,
-        moe_mlp_dim=m,
-        dtype=jnp.float32,
-        weight_dtype=jnp.float32,
-        use_tokamax_gmm=True,
-        rngs=nnx.Rngs(9),
-    )
-    nnx.update(experts_tokamax, nnx.state(experts_default))
-
-    x = jax.random.normal(jax.random.key(21), (n, d))
-    top_k_idx = jax.random.randint(jax.random.key(22), (n, k), 0, e)
-    top_k_w = jax.random.uniform(jax.random.key(23), (n, k))
-    top_k_w = top_k_w / jnp.sum(top_k_w, axis=-1, keepdims=True)
-
-    ref_out = experts_default.reference_forward(x, top_k_idx, top_k_w)
-    def_out = experts_default(x, top_k_idx, top_k_w)
-    tok_out = experts_tokamax(x, top_k_idx, top_k_w)
-    np.testing.assert_allclose(tok_out, ref_out, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(tok_out, def_out, rtol=1e-5, atol=1e-5)
-
-    skewed_idx = jnp.zeros((n, k), dtype=jnp.int32).at[:, 1].set(1)
-    np.testing.assert_allclose(
-        experts_tokamax(x, skewed_idx, top_k_w),
-        experts_default.reference_forward(x, skewed_idx, top_k_w),
-        rtol=1e-5,
-        atol=1e-5,
-    )
-
-    def loss_fn(mod: modeling_qwen3_8_flash_next.Qwen3_8Experts, inp: jax.Array) -> jax.Array:
-      return jnp.sum(mod(inp, top_k_idx, top_k_w) * jnp.arange(1, d + 1, dtype=jnp.float32))
-
-    _, (grads_def, dx_def) = nnx.value_and_grad(loss_fn, argnums=(0, 1))(experts_default, x)
-    _, (grads_tok, dx_tok) = nnx.value_and_grad(loss_fn, argnums=(0, 1))(experts_tokamax, x)
-    np.testing.assert_allclose(dx_tok, dx_def, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(grads_tok.gate_up_proj.value, grads_def.gate_up_proj.value, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(grads_tok.down_proj.value, grads_def.down_proj.value, rtol=1e-5, atol=1e-5)
-
-    moe_def = self._make_moe(emb_dim=d, moe_mlp_dim=m, shared_expert_intermediate_size=m, use_tokamax_gmm=False)
-    moe_tok = self._make_moe(emb_dim=d, moe_mlp_dim=m, shared_expert_intermediate_size=m, use_tokamax_gmm=True)
-    nnx.update(moe_tok, nnx.state(moe_def))
-    x_3d = x.reshape(3, 4, d)
-    np.testing.assert_allclose(moe_tok(x_3d), moe_def(x_3d), rtol=1e-5, atol=1e-5)
 
 
 # =================================================================================================
@@ -1663,8 +1815,10 @@ def _copy_hf_weights_to_jax(hf_model, jax_model):
         (jl.mlp.shared_expert_gate, pl.mlp.shared_expert_gate.weight),
     ):
       d_l.kernel[...] = to_j(w, True)
-    for k in ("gate_up_proj", "down_proj"):
-      getattr(jl.mlp.experts, k)[...] = jnp.swapaxes(to_j(getattr(pl.mlp.experts, k)), -1, -2)
+    jl.mlp.experts.down_proj[...] = jnp.swapaxes(to_j(pl.mlp.experts.down_proj), -1, -2)
+    jl.mlp.experts.gate_up_proj[...] = jnp.swapaxes(to_j(pl.mlp.experts.gate_up_proj), -1, -2).reshape(
+        jl.mlp.experts.gate_up_proj.shape
+    )
     cp(jl.mlp.shared_expert, pl.mlp.shared_expert, "gate_proj", "up_proj", "down_proj")
 
 
@@ -1721,6 +1875,15 @@ def _make_matching_hf_config(c) -> Any:
   )
 
 
+def _jit_forward(**call_kwargs):
+  """Returns `nnx.jit((model, tokens, positions, segment_ids) -> model(...))` with static `call_kwargs`.
+
+  The backbone tests run 4-8 layer GDN + MoE + QSA models; eager calls dispatch every op separately (minutes per
+  forward on CPU), while a jitted forward compiles once per model graph.
+  """
+  return nnx.jit(lambda m, t, p, s: m(t, decoder_positions=p, decoder_segment_ids=s, **call_kwargs))
+
+
 @pytest.mark.cpu_only
 class Qwen3_8BackboneTest(absltest.TestCase):
   """Backbone tests for scanned/unscanned parity and PyTorch reference match."""
@@ -1734,14 +1897,15 @@ class Qwen3_8BackboneTest(absltest.TestCase):
     modeling_qwen3_8_flash_next.copy_unscanned_to_scanned(mu, ms)
     toks = jnp.array([[3, 17, 42, 88, 3, 50, 61, 99]], dtype=jnp.int32)
     pos, cmask = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (1, 8)), jnp.ones((1, 8), dtype=jnp.int32)
-    (lu, au), (ls, as_) = (m(toks, decoder_positions=pos, decoder_segment_ids=cmask, return_aux=True) for m in (mu, ms))
+    fwd_aux, fwd = _jit_forward(return_aux=True), _jit_forward()
+    (lu, au), (ls, as_) = (fwd_aux(m, toks, pos, cmask) for m in (mu, ms))
     # 8 fp32 layers of GDN + MoE + QSA accumulate rounding near 1e-5, so cross-path checks use atol=5e-5.
     np.testing.assert_allclose(lu, ls, atol=5e-5, rtol=1e-5)
     jax.tree.map(lambda u, s: np.testing.assert_allclose(u, s, atol=5e-5, rtol=1e-5), au, as_)
     s2 = cmask.at[:, 4:].set(2)
-    np.testing.assert_allclose(mu(toks, decoder_segment_ids=s2), ms(toks, decoder_segment_ids=s2), atol=5e-5, rtol=1e-5)
+    np.testing.assert_allclose(fwd(mu, toks, None, s2), fwd(ms, toks, None, s2), atol=5e-5, rtol=1e-5)
 
-    logits_hs, pre_mixer = mu(toks, decoder_positions=pos, decoder_segment_ids=cmask, return_hidden_states=True)
+    logits_hs, pre_mixer = _jit_forward(return_hidden_states=True)(mu, toks, pos, cmask)
     self.assertEqual(pre_mixer.shape, (1, 8, int(cu.hc_count) * int(cu.emb_dim)))
     np.testing.assert_allclose(
         mu.lm_head(mu.decoder.hyper_connection_mixer.mix_input(pre_mixer)), logits_hs, atol=1e-5, rtol=1e-5
@@ -1772,8 +1936,9 @@ class Qwen3_8BackboneTest(absltest.TestCase):
     modeling_qwen3_8_flash_next.copy_unscanned_to_scanned(mu, ms)
     toks = jnp.array([[3, 17, 42, 88]], dtype=jnp.int32)
     pos, cmask = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), (1, 4)), jnp.ones((1, 4), dtype=jnp.int32)
-    out_u = mu(toks, decoder_positions=pos, decoder_segment_ids=cmask)
-    out_s = ms(toks, decoder_positions=pos, decoder_segment_ids=cmask)
+    fwd = _jit_forward()
+    out_u = fwd(mu, toks, pos, cmask)
+    out_s = fwd(ms, toks, pos, cmask)
     self.assertEqual(out_u.dtype, jnp.bfloat16)
     self.assertEqual(out_s.dtype, jnp.bfloat16)
     self.assertTrue(jnp.all(jnp.isfinite(out_u)))
@@ -1818,6 +1983,7 @@ class Qwen3_8BackboneTest(absltest.TestCase):
     """Verifies the checkpointed scanned cycle (remat) matches the uncheckpointed one (loss and gradients)."""
     cfgs = [_get_mini_config(scan_layers=True, base_num_decoder_layers=8, remat_policy=p) for p in ("full", "none")]
     m_remat, m_plain = (m3_models.create_model(c, mesh=None) for c in cfgs)
+    m_remat.decoder.set_remat(jax.checkpoint_policies.nothing_saveable)
     nnx.update(m_plain, nnx.state(m_remat))
     self.assertTrue(m_remat.decoder.remat)
     self.assertFalse(m_plain.decoder.remat)
@@ -1833,7 +1999,8 @@ class Qwen3_8BackboneTest(absltest.TestCase):
 
     def loss_and_grad(model, expect_remat):
       with mock.patch.object(jax, "checkpoint", wraps=jax.checkpoint) as checkpoint:
-        out = nnx.value_and_grad(loss_fn)(model)
+        # A fresh nnx.jit per call so tracing (where jax.checkpoint is applied) happens inside this patch.
+        out = nnx.jit(nnx.value_and_grad(loss_fn))(model)
       # The scan body is the only jax.checkpoint in the model, so only the remat path may wrap it.
       self.assertEqual(checkpoint.called, expect_remat)
       return out
@@ -1879,7 +2046,8 @@ class Qwen3_8BackboneTest(absltest.TestCase):
           lambda _, __, o, i=idx: hf_masks.__setitem__(i, o)
       )
     pt_out = hf_model(torch.from_numpy(input_ids), output_router_logits=True)
-    (lu, au), (ls, as_) = (m(jnp.array(input_ids, dtype=jnp.int32), return_aux=True) for m in (mu, ms))
+    fwd_aux = _jit_forward(return_aux=True)
+    (lu, au), (ls, as_) = (fwd_aux(m, jnp.array(input_ids, dtype=jnp.int32), None, None) for m in (mu, ms))
     for out in (lu, ls):
       np.testing.assert_allclose(np.array(out), pt_out.logits.detach().cpu().numpy(), atol=5e-5, rtol=1e-5)
     for i, topk in enumerate(
@@ -1911,9 +2079,8 @@ class Qwen3_8BackboneTest(absltest.TestCase):
             cfg_default.gdn_chunk_inverse,
             cfg_default.qsa_indexer_mask,
             cfg_default.qsa_attention_kernel,
-            cfg_default.use_tokamax_gmm,
         ),
-        ("block_doubling", "gather", "dense", False),
+        ("block_doubling", "gather", "dense"),
     )
     # Reference paths (triangular solve, gather mask, dense attention, dense MoE) vs. the TPU kernel paths.
     cfg_base = _get_mini_config(**common_kw, gdn_chunk_inverse="solve")
@@ -1922,7 +2089,6 @@ class Qwen3_8BackboneTest(absltest.TestCase):
         gdn_chunk_inverse="block_doubling",
         qsa_indexer_mask="reshape",
         qsa_attention_kernel="flash",
-        use_tokamax_gmm=True,
     )
     mod_base = m3_models.create_model(cfg_base, mesh=None)
     mod_opt = m3_models.create_model(cfg_opt, mesh=None)
@@ -1932,8 +2098,9 @@ class Qwen3_8BackboneTest(absltest.TestCase):
     pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (1, 8))
     seg = jnp.array([[1, 1, 1, 1, 2, 2, 2, 2]], dtype=jnp.int32)
 
-    (logits_base, aux_base) = mod_base(toks, decoder_positions=pos, decoder_segment_ids=seg, return_aux=True)
-    (logits_opt, aux_opt) = mod_opt(toks, decoder_positions=pos, decoder_segment_ids=seg, return_aux=True)
+    fwd_aux = _jit_forward(return_aux=True)
+    logits_base, aux_base = fwd_aux(mod_base, toks, pos, seg)
+    logits_opt, aux_opt = fwd_aux(mod_opt, toks, pos, seg)
     np.testing.assert_allclose(np.array(logits_opt), np.array(logits_base), rtol=1e-4, atol=1e-4)
     jax.tree.map(
         lambda b, o: np.testing.assert_allclose(np.array(o), np.array(b), rtol=1e-4, atol=1e-4), aux_base, aux_opt
@@ -2034,8 +2201,10 @@ def _copy_layer_and_mixer_weights(pt_layer, pt_mixer, jx_layer, jx_mixer):
       (jx_layer.mlp.shared_expert_gate, pt_layer.mlp.shared_expert_gate.weight),
   ):
     d_l.kernel.value = to_j(w, True)
-  for k in ("gate_up_proj", "down_proj"):
-    getattr(jx_layer.mlp.experts, k).value = jnp.swapaxes(to_j(getattr(pt_layer.mlp.experts, k)), -1, -2)
+  jx_layer.mlp.experts.down_proj.value = jnp.swapaxes(to_j(pt_layer.mlp.experts.down_proj), -1, -2)
+  jx_layer.mlp.experts.gate_up_proj.value = jnp.swapaxes(to_j(pt_layer.mlp.experts.gate_up_proj), -1, -2).reshape(
+      jx_layer.mlp.experts.gate_up_proj.shape
+  )
   cp(jx_layer.mlp.shared_expert, pt_layer.mlp.shared_expert, "gate_proj", "up_proj", "down_proj")
   cp(jx_mixer, pt_mixer, "input_mix_weight_down", "input_mix_weight_up")
   cp(jx_mixer, pt_mixer, "hc_norm", tr=False, attr="scale")
@@ -2196,7 +2365,7 @@ class Qwen3_8MTPLossTest(absltest.TestCase):
             shapes.layers_0.mlp.shared_expert.down_proj.kernel.shape,
         ),
         (
-            (512, 2560, 1280),
+            (512, 2560, 2, 640),
             (512, 640, 2560),
             (2560, 512),
             (2560, 1),
@@ -2383,6 +2552,22 @@ class Qwen3_8MTPLossTest(absltest.TestCase):
     model_no_mtp = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg_no_mtp, rngs=nnx.Rngs(params=0))
     with self.assertRaises(ValueError):
       modeling_qwen3_8_flash_next.compute_total_loss(model_no_mtp, toks, toks, router_aux_coeff=0.001)
+
+  def test_qwen3_8_experts_lecun_normal_std_scales_by_fan_in_not_num_experts(self):
+    """Verifies 4D gate_up_proj and 3D down_proj initializers treat expert/split dims as batch axes."""
+    num_experts, emb_dim, moe_mlp_dim = 32, 256, 128
+    experts = modeling_qwen3_8_flash_next.Qwen3_8Experts(
+        num_experts=num_experts,
+        emb_dim=emb_dim,
+        moe_mlp_dim=moe_mlp_dim,
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(params=123),
+    )
+    gu_std = float(jnp.std(experts.gate_up_proj[...]))
+    dn_std = float(jnp.std(experts.down_proj[...]))
+    np.testing.assert_allclose(gu_std, 1.0 / np.sqrt(emb_dim), rtol=0.1)
+    np.testing.assert_allclose(dn_std, 1.0 / np.sqrt(moe_mlp_dim), rtol=0.1)
 
 
 if __name__ == "__main__":

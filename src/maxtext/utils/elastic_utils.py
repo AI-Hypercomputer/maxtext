@@ -214,9 +214,10 @@ def is_pause_resume(config) -> bool:
   return config.elastic_min_slice_count == elastic_manager.total_slice_count
 
 
-def get_local_batch_size(config) -> int:
+def get_local_batch_size(config, *, is_eval: bool = False) -> int:
   """Returns the local batch size based on the config."""
-  return config.per_device_batch_size * get_devices_per_host(config)
+  per_device_batch_size = config.eval_per_device_batch_size if is_eval else config.per_device_batch_size
+  return int(per_device_batch_size * get_devices_per_host(config))
 
 
 class HbmBudgetExceededError(Exception):
@@ -768,7 +769,7 @@ def elastic_retry(config, callback_fn=None, pre_callback_fn=None, retry_cache=No
     )
 
   pathways_retry = elastic_manager.elastic_retry(
-      max_retries=config.elastic_max_retries,
+      retry_policy=manager.ElasticRetryLimit(config.elastic_max_retries),
       timeout=config.elastic_timeout_seconds,
       minimum_slice_count=minimum_slice_count,
       pre_callback=effective_pre_callback,

@@ -75,7 +75,7 @@ moments, bfloat16 compute, float32 loss — and each concern lives in exactly on
 | Compute dtype | `dtype=` on every NNX layer at construction | `dtype` |
 | Float32 islands (softmax, logits, routing, MoE combine) | the model's own arithmetic | — |
 | Matmul precision for float32 operands | `jax.default_matmul_precision` around setup and the step (`train/loop.py`) | `matmul_precision` |
-| int8 / fp8 matmuls | `infra.quantization.maybe_quantize`, after construction | `quantization` |
+| Quantized (int4 / int8 / fp4 / fp8 / MX) matmuls | `infra.quantization.maybe_quantize`, after construction | `quantization` |
 
 `matmul_precision` matters only when matmul operands are float32: on TPU `default` runs them as
 one bfloat16 pass, `highest` as full float32. With bfloat16 compute it changes nothing, as in
@@ -92,19 +92,33 @@ stack. The converse is checked too: a module under the stack that holds a weight
 of those layers is refused by name rather than left in full precision silently. Today that is
 Qwen3-VL, whose language-model attention still uses a hand-rolled `DenseGeneral` (rule 1).
 
-| `quantization=` | weights, activations | gradients |
-| :---- | :---- | :---- |
-| `int8` | int8 | int8 |
-| `fp8`, `fp8_e4m3` | float8_e4m3fn | float8_e4m3fn |
-| `fp8_e5m2` | float8_e5m2 | float8_e5m2 |
-| `fp8_full` | float8_e4m3fn | float8_e5m2 |
+| `quantization=` | weights, activations | gradients | backend |
+| :---- | :---- | :---- | :---- |
+| `int4` | int4 | int4 | qwix |
+| `int8` | int8 | int8 | qwix |
+| `fp4` | float4_e2m1fn | float4_e2m1fn | qwix |
+| `fp8`, `fp8_e4m3` | float8_e4m3fn | float8_e4m3fn | qwix |
+| `fp8_e5m2` | float8_e5m2 | float8_e5m2 | qwix |
+| `fp8_full` | float8_e4m3fn | float8_e5m2 | qwix |
+| `jax_mxfp8` | float8_e4m3fn (E8M0, block 32) | same, or `jax_mx_gradient_mode` | `jax.nn.scaled_dot_general` |
+| `jax_mxfp4` | float4_e2m1fn (E8M0, block 32) | same, or `jax_mx_gradient_mode` | `jax.nn.scaled_dot_general` |
 
-The names mean what they mean in legacy's qwix path. Quantization requires
-`use_qwix_quantization=true`: with it false, legacy trains the same config with AQT, which m3
-doesn't have, so m3 refuses rather than switching recipe.
+The names mean what they mean in legacy MaxText. The qwix recipes (`int4` / `int8` / `fp4` / `fp8*`)
+require `use_qwix_quantization=true`: with it false, legacy trains the same config with AQT, which
+m3 doesn't have, so m3 refuses rather than switching recipe. On TPU7x, XLA compiles the `int4`
+matmuls with float8_e4m3fn operands, which hold every int4 value exactly.
 
-Scales are dynamic, calibration absmax. `quantization` and `quantize_router_proj` are the legacy
-quantization fields m3 reads. A config that turns on a legacy knob m3 does not implement — `quantize_logits_proj`,
+`jax_mxfp8` and `jax_mxfp4` (`mxfp4` needs JAX >= 0.12) use qwix's interception machinery to route
+the same planned projections to `jax.nn.scaled_dot_general`, with `use_qwix_quantization=false`
+(the default, matching legacy `pyconfig`). Set `jax_mx_gradient_mode=mxfp8` or `mxfp4` to override
+the gradient format; every contracting dimension across forward, input-gradient, and weight-gradient
+GEMMs must be a multiple of the block size (32). On GPU JAX lowers `scaled_dot_general` to native
+block-scaled GEMMs (cuDNN on Blackwell CUDA, `lax.scaled_dot` on ROCm); on CPU and single-chip TPU
+it dequantizes before the GEMM. Multi-chip TPU is refused because `scaled_dot_general` uses JAX
+`custom_partitioning`, which `libtpu` does not support (`jax-ml/jax#38196`).
+
+Scales are dynamic (absmax for qwix, per-block E8M0 for MX). `quantization`, `quantize_router_proj`,
+and `jax_mx_gradient_mode` are the legacy quantization fields m3 reads. A config that turns on a legacy knob m3 does not implement — `quantize_logits_proj`,
 `quantize_mtp`, `sa_qproj_bwd_bf16`, a non-absmax calibration method, weight-gradient tiling,
 block-scaled weights (`weight_block_size`), `unquantized_modules`, sparsity, batch-split — is refused rather than trained with a recipe other than the one it names;
 so is `grad_dtype` other than float32 in the loop. Rather than run qwix's eager initialization pass, the transform
@@ -112,7 +126,7 @@ traces one forward pass of the training shape and requires one matmul in the rec
 planned projection; a model with no projections under `decoder/layers` is refused, not trained
 unquantized. Not yet: MoE grouped matmuls (they will join the plan through `ragged_dot`; the
 Pallas executors need in-kernel quantization), fp8 attention (a kernel feature, not a qwix rule),
-int4 / fp4, static scales, and weight-only quantization for serving. The legacy drivers
+static scales, and weight-only quantization for serving. The legacy drivers
 (`model_creation_utils.create_model`) do not apply m3 transforms yet.
 
 ## Sharding
@@ -161,6 +175,50 @@ Today `qwen3` is fully annotated; Qwen3-VL inherits the decoder, MLP and embeddi
 its hand-rolled attention and vision tower are not yet sharded; GLM-5.3-Flash and Wan carry their
 own `Sharding` subclasses and mesh construction, which should converge on `DefaultSharding` and
 `mesh_from_config`.
+
+## MoE
+
+Routed-expert blocks (`MoEExecutor` in `core/moe.py`) share dispatch across models: routers stay
+inside each model (`softmax` / `sigmoid`, top-k, routing bias, shared experts), while `moe_from_config`
+resolves a static `MoEExecutor` once at model construction (`dense`, `ragged_dot`, `tokamax`, or `gmm_v2`).
+Under `EP > 1` or `TP > 1`, `gmm_v2` and `tokamax` exchange tokens across experts via
+`jax.lax.ragged_all_to_all` inside `jax.shard_map` so routed expert weights stay sharded across
+`("experts", "expert_embed", ..., "expert_mlp")` without weight all-gathers; on CPU hosts they execute
+via `jax.lax.ragged_dot` inside `shard_map`.
+
+| `sparse_matmul` | `use_tokamax_gmm` | `use_gmm_v2`                        | `megablox` | Resolved backend                                                |
+| :-------------- | :---------------- | :---------------------------------- | :--------- | :-------------------------------------------------------------- |
+| `false`         | `false` / `true`  | `false` (or `use_tokamax_gmm=true`) | ignored    | `dense` (`einsum`)                                              |
+| `true`          | `true`            | `true`                              | ignored    | `gmm_v2` (Tokamax GMM v2 Pallas kernel on TPU)                  |
+| `true`          | `true`            | `false`                             | ignored    | `tokamax` (Tokamax v1 `ragged_dot` Pallas kernel on TPU)        |
+| `true`          | `false`           | `false`                             | `false`    | `ragged_dot` (`jax.lax.ragged_dot`; requires `EP=1` and `TP=1`) |
+| `true`          | `false`           | `false`                             | `true`     | **refused** (legacy Megablox kernel is not implemented in m3)   |
+| any             | `false`           | `true`                              | any        | **refused** (`use_gmm_v2=true` requires `use_tokamax_gmm=true`) |
+
+Flag resolution follows legacy precedence (`use_tokamax_gmm` + `use_gmm_v2` overrides `megablox`).
+Model configs that run `MoEExecutor` on TPU (`qwen3.8-flash-next`, `qwen3.8-flash-next-mini`) set
+`megablox: false`, `use_tokamax_gmm: true`, `use_gmm_v2: true` so default runs do not inherit
+`base.yml`'s `megablox: true`. `use_ragged_sort=true` enables SparseCore ragged sorting on
+`gmm_v2` / `tokamax` and is refused otherwise.
+
+Unsupported legacy MoE settings and auto-filled unsharded EP/TP configs are refused by name rather
+than silently ignored: `megablox=true` (without `use_tokamax_gmm=true` on `MoEExecutor` models),
+`ragged_dot` with `expert > 1`, `tensor > 1`, or `-1` auto-fill on `expert`/`tensor`/`tensor_sequence`,
+`use_ring_of_experts=true`, `use_random_routing=true`, non-default `eval_ragged_buffer_factor` (`!= -1.0`),
+`moe_dropless_fallback` (`"step"` or `"layer"`), TE/FP8 MoE knobs (`te_moe_*`, `te_gmm_quantization`,
+`use_te_grouped_gemm`, `fp8_moe*`), legacy FSDP/chunking/replication/sort/tile knobs (`moe_flat_fsdp_weights`,
+`shard_exp_on_fsdp`, `shard_embed_moe_on_fsdp`, `use_2d_fsdp_sharding`, `moe_fsdp_use_two_stage_all_gather`,
+`moe_wo_fsdp_on_mlp`, `num_moe_token_chunks`, `moe_use_fused_gmm3d`, `expert_replicas_per_device`,
+`moe_dispatch_no_expert_sharding`, `moe_use_megatron_seq_aux_loss`, `moe_exclude_padding_from_routing`,
+`float32_weight_sum=false`, `float32_gate_logits`, `moe_quantize_*`, `moe_pin_sparse_core_*`,
+`use_custom_sort_vjp=false`, `merge_gating_gmm`, `ragged_sort_use_single_sparsecore`, `moe_tc_*`, `wi_tile_*`/`wo_tile_*`),
+`capacity_factor=0.0`, and `ragged_buffer_factor=0.0`.
+
+Router gating probabilities/softmax, `MoEExecutor` combine weights, and load-balancing losses run in
+`float32` (model routers own projection precision, e.g. compute `dtype` with `float32` `softmax` in Qwen3.8); grouped expert matmuls run in compute `dtype` with `float32` accumulation (`Precision.DEFAULT`
+for `bfloat16`; `float32` operands currently use `HIGHEST` until precision delegation is aligned with
+`matmul_precision`). Quantizing MoE grouped GEMMs (`qwix` does not intercept `gmm_v2`/`tokamax`
+custom Pallas calls yet) is left for a follow-up.
 
 ## Invariants for the training-engine and RL path
 

@@ -104,6 +104,13 @@ class DiffusionPipelineConfig(BaseModel):
   prompt_2: str = ""
   negative_prompt: str = ""
   prompt_file: str = ""
+  # I2V conditioning image: a local path or URL (anything `diffusers.utils.load_image` accepts). Empty for T2V.
+  image_path: str = ""
+  # dtype of the I2V CLIP image encoder (Wan 2.1 I2V).
+  image_encoder_dtype: Any = "float32"
+  # Import path of the image encoder (e.g. Wan 2.1 I2V's CLIP vision tower). Set only for models with one; the
+  # pipeline loads the image encoder from the checkpoint exactly when this is set.
+  image_encoder_class: str = ""
   do_classifier_free_guidance: bool = True
   height: int = 720
   width: int = 1280

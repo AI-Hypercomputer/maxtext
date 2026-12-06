@@ -218,36 +218,42 @@ def _flash_attention_block_masked_short_seq(
         # let's get the slice of Q in N dimension
         q_slice = jax.lax.dynamic_slice_in_dim(q, i * block_q, block_q, axis=-2)
 
-        s_i_j_dup = jnp.einsum(
-            "bxhqc,bxkc->bxhqk",
-            q_slice,
-            k_j_slice,
-            preferred_element_type=data_type,
-        )
-        if cap is not None:
-          s_i_j_dup = jnp.tanh(s_i_j_dup / cap)
-          s_i_j_dup = s_i_j_dup * cap
-        s_i_j_dup = jnp.where(broadcasted_mask, s_i_j_dup, mask_value)
-        m_i_j = s_i_j_dup.max(axis=-1)
-
-        def fuse_this(q_slice, k_j_slice, mask_value, broadcasted_mask, m_i_j):
-          s_i_j = jnp.einsum(
+        def masked_logits(q_slice, k_j_slice, broadcasted_mask, fill):
+          s = jnp.einsum(
               "bxhqc,bxkc->bxhqk",
               q_slice,
               k_j_slice,
               preferred_element_type=logits_dtype,
           )
           if cap is not None:
-            s_i_j = jnp.tanh(s_i_j / cap)
-            s_i_j = s_i_j * cap
-          s_i_j = jnp.where(broadcasted_mask, s_i_j, mask_value)
+            s = jnp.tanh(s / cap)
+            s = s * cap
+          return jnp.where(broadcasted_mask, s, fill)
+
+        def fuse_this(q_slice, k_j_slice, mask_value, broadcasted_mask, m_i_j):
+          s_i_j = masked_logits(q_slice, k_j_slice, broadcasted_mask, mask_value)
           p_i_j = jnp.exp(s_i_j - m_i_j[..., None])
           return p_i_j
 
         if fuse_logits:
+          # Both the row-maximum copy and the fused p_i_j computation must use
+          # `logits_dtype`. If `s_i_j_dup` used `data_type` while `s_i_j` used
+          # `logits_dtype`, the two dtypes round `mask_value` differently (by
+          # about 2.7e35 between bfloat16 and float32), so a query row with no
+          # active key in this tile produces `p = 0` -> `0 / 0 = NaN` (bfloat16
+          # inputs, float32 logits) or `p = +inf` (float32 inputs, bfloat16
+          # logits).
+          s_i_j_dup = masked_logits(q_slice, k_j_slice, broadcasted_mask, mask_value)
+          m_i_j = s_i_j_dup.max(axis=-1)
           p_i_j = must_fuse_call("1")(fuse_this)(q_slice, k_j_slice, mask_value, broadcasted_mask, m_i_j)
         else:
-          p_i_j = fuse_this(q_slice, k_j_slice, mask_value, broadcasted_mask, m_i_j)
+          # Compute the logits once, in `logits_dtype`, and take both the row
+          # maximum and p_i_j from them. Then the largest p_i_j in each row is
+          # exactly 1, and a row with no active key in this tile gets p_i_j = 1
+          # (which the next active tile scales away), so l is never 0.
+          s_i_j = masked_logits(q_slice, k_j_slice, broadcasted_mask, mask_value)
+          m_i_j = s_i_j.max(axis=-1)
+          p_i_j = jnp.exp(s_i_j - m_i_j[..., None])
         l_i_j = p_i_j.sum(axis=-1, dtype=jnp.float32)
         assert m_i_j.shape == m_i_slice.shape
         # p_i_j above uses the block maximum in the logits dtype; the running
@@ -258,7 +264,11 @@ def _flash_attention_block_masked_short_seq(
         m_i_j_difference = jnp.exp(m_i_j - m_i_new)
         l_i_new = m_i_difference * l_i_slice + m_i_j_difference * l_i_j
 
-        divider = l_i_new[..., None]
+        # With matching logits dtypes above, `l_i_new` is >= 1 inside an active
+        # block; guard the division anyway. Callers must still ensure every
+        # query row has at least one unmasked key (an all-masked query block is
+        # skipped and leaves `l = 0`).
+        divider = jnp.where(l_i_new == 0.0, 1.0, l_i_new)[..., None]
         # With float32 logits, p_i_j is float32. Cast it to the value dtype so
         # that P @ V stays a bfloat16 MXU matmul. This is a no-op when the
         # logits dtype equals the value dtype.

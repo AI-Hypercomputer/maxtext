@@ -174,6 +174,108 @@ class FlashAttentionBlockMaskedCustomVjpTest(parameterized.TestCase):
     for name, cotangent in zip("qkv", vjp_fn(jnp.float32(1.0))):
       self.assertEqual(cotangent.dtype, jnp.bfloat16, msg=f"d{name}")
 
+  def test_row_without_keys_in_first_active_tile_bf16(self):
+    """Query rows with no key in their first active tile must not produce NaN.
+
+    With sparse masks (such as an indexer mask), a tile can be active because
+    some rows attend to keys in it while other rows in the same block have none.
+    With bfloat16 inputs and float32 logits in the custom VJP forward, those
+    rows must still produce finite outputs and gradients matching the reference.
+    """
+    batch, num_heads, q_len, kv_len, head_dim, block = 1, 2, 32, 64, 16, 16
+    keys = jax.random.split(jax.random.key(2), 4)
+    q, k, v = (
+        jax.random.normal(keys[i], (batch, num_heads, length, head_dim), jnp.bfloat16).astype(jnp.float32)
+        for i, length in enumerate((q_len, kv_len, kv_len))
+    )
+    cotangent = jax.random.normal(keys[3], (batch, num_heads, q_len, head_dim), jnp.float32)
+    # Sparse, indexer-like mask. In query block 0, row 0 selects only key 20 (kv
+    # block 1) and rows 1..15 select only key 40 (kv block 2). kv block 0 is
+    # skipped, and kv block 1 is active only because of row 0. Rows 16..31 are
+    # causal.
+    mask = np.zeros((q_len, kv_len), np.bool_)
+    mask[0, 20] = True
+    mask[1:block, 40] = True
+    mask[block:, :] = np.tril(np.ones((q_len, kv_len), np.bool_))[block:, :]
+    mask = jnp.asarray(mask)
+
+    def flash(q, k, v):
+      out, _ = jax_flash_attention.flash_attention_block_masked_custom_vjp(
+          q.astype(jnp.bfloat16),
+          k.astype(jnp.bfloat16),
+          v.astype(jnp.bfloat16),
+          None,
+          mask,
+          block,
+          block,
+          _MASK_VALUE,
+          None,
+      )
+      return out.astype(jnp.float32)
+
+    def reference(q, k, v):
+      return _reference_attention(q, k, v, None, mask, None)
+
+    def loss(fn, q, k, v):
+      return jnp.sum(fn(q, k, v) * cotangent)
+
+    out = jax.jit(flash)(q, k, v)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out))), msg="NaN or Inf in the output")
+    flash_grads = jax.jit(jax.grad(lambda *a: loss(flash, *a), argnums=(0, 1, 2)))(q, k, v)
+    reference_grads = jax.grad(lambda *a: loss(reference, *a), argnums=(0, 1, 2))(q, k, v)
+    for name, grad in zip("qkv", flash_grads):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(grad))), msg=f"NaN or Inf in d{name}")
+    # Every row has at least one active key, so all rows must match the reference.
+    for name, actual, expected in [("out", out, reference(q, k, v))] + list(zip("qkv", flash_grads, reference_grads)):
+      rel_err = np.linalg.norm(np.asarray(actual) - np.asarray(expected)) / np.linalg.norm(np.asarray(expected))
+      self.assertLess(rel_err, 1e-2, msg=name)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "f32_inputs_bf16_logits",
+          "input_dtype": jnp.float32,
+          "logits_dtype": jnp.bfloat16,
+      },
+      {
+          "testcase_name": "bf16_inputs_f32_logits",
+          "input_dtype": jnp.bfloat16,
+          "logits_dtype": jnp.float32,
+      },
+  )
+  def test_row_without_keys_in_first_active_tile_fuse_logits(self, input_dtype, logits_dtype):
+    """Fused-logits forward must stay finite when input and logits dtypes differ."""
+    batch, num_heads, q_len, kv_len, head_dim, block = 1, 2, 32, 64, 16, 16
+    keys = jax.random.split(jax.random.key(3), 3)
+    q, k, v = (
+        jax.random.normal(keys[i], (batch, num_heads, length, head_dim), input_dtype).astype(jnp.float32)
+        for i, length in enumerate((q_len, kv_len, kv_len))
+    )
+    mask = np.zeros((q_len, kv_len), np.bool_)
+    mask[0, 20] = True
+    mask[1:block, 40] = True
+    mask[block:, :] = np.tril(np.ones((q_len, kv_len), np.bool_))[block:, :]
+    mask = jnp.asarray(mask)
+
+    out = jax.jit(
+        lambda q, k, v: jax_flash_attention.flash_attention_block_masked(
+            q.astype(input_dtype),
+            k.astype(input_dtype),
+            v.astype(input_dtype),
+            segment_ids=None,
+            block_kv=block,
+            block_q=block,
+            mask=mask,
+            mask_value=_MASK_VALUE,
+            logits_dtype=logits_dtype,
+            fuse_logits=True,
+        )
+    )(q, k, v)
+    out_f32 = out.astype(jnp.float32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_f32))), msg="NaN or Inf in the output")
+    expected = _reference_attention(q, k, v, None, mask, None)
+    rel_err = np.linalg.norm(np.asarray(out_f32) - np.asarray(expected)) / np.linalg.norm(np.asarray(expected))
+    self.assertLess(rel_err, 1e-2)
+
 
 if __name__ == "__main__":
   absltest.main()

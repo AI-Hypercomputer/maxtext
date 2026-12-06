@@ -14,6 +14,8 @@
 
 """Tests for the diffusion pipeline helpers (`pipeline_utils.py`, `wan_pipeline.py`)."""
 
+import os
+import tempfile
 import types
 import unittest
 
@@ -25,8 +27,10 @@ pytest.importorskip("diffusers")  # the pipelines need diffusers (TPU pre-traini
 import jax
 import jax.numpy as jnp
 import numpy as np
+import PIL.Image
 
 from maxtext.inference import sample
+from maxtext.m3.configs import config as config_lib
 from maxtext.m3.diffuser_pipelines import pipeline_utils
 from maxtext.m3.diffuser_pipelines import wan_pipeline
 from maxtext.m3.models.wan import WanModel
@@ -34,6 +38,9 @@ from maxtext.m3.models.wan import WanModel
 # pylint: enable=wrong-import-position
 
 _WAN_CONFIG = {"num_layers": 2, "num_attention_heads": 2, "attention_head_dim": 8}
+_WAN_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "src", "maxtext", "m3", "models", "wan", "configs"
+)
 
 
 class PipelineUtilsTest(unittest.TestCase):
@@ -118,6 +125,97 @@ class WanPipelineHelpersTest(unittest.TestCase):
     self.assertEqual(wan22._align_video_size(704, 1280), (704, 1280))  # pylint: disable=protected-access
     self.assertEqual(wan21._align_video_size(720, 1280), (720, 1280))  # pylint: disable=protected-access
     self.assertEqual(wan21._align_video_size(721, 1290), (720, 1280))  # pylint: disable=protected-access
+
+  def test_wan_yml_supported_types(self):
+    """Each Wan model YAML declares the `model_type`s its checkpoint can run; others fail in `get_pipeline_class`.
+
+    Only the I2V YAML declares an `image_encoder_class`, which makes the pipeline load the CLIP image encoder.
+    """
+    clip = "maxtext.m3.models.wan.image_encoder_wan.CLIPVisionModel"
+    expected = {
+        "wan2.1-t2v-14b.yml": ("T2V", ["T2V"], ""),
+        "wan2.1-i2v-14b-480p.yml": ("I2V", ["I2V"], clip),
+        "wan2.2-t2v-5b.yml": ("T2V", ["T2V"], ""),
+    }
+    for name, (model_type, supported_types, image_encoder_class) in expected.items():
+      with self.subTest(name):
+        path = os.path.join(_WAN_CONFIG_DIR, name)
+        cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
+        self.assertEqual(cfg.model_type, model_type)
+        self.assertEqual(list(cfg.supported_types), supported_types)
+        self.assertEqual(cfg.image_encoder_class, image_encoder_class)
+        self.assertEqual(cfg.image_path, "")  # the I2V conditioning image is always passed on the CLI
+        self.assertIs(sample.get_pipeline_class(cfg), wan_pipeline.WanPipeline2_1)
+        other = "T2V" if model_type == "I2V" else "I2V"
+        with self.assertRaises(NotImplementedError):
+          sample.get_pipeline_class(
+              config_lib.initialize(["prog", path, "run_name=t", f"model_type={other}"], unittest=True)
+          )
+
+  def test_load_conditioning_image(self):
+    """`image_path` is loaded once into a PIL image (local path here; URLs work the same); empty means no image."""
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "frame.png")
+      PIL.Image.new("RGB", (40, 24), (255, 0, 0)).save(path)
+      image = pipeline_utils.load_conditioning_image(types.SimpleNamespace(image_path=path))
+    self.assertEqual(image.size, (40, 24))
+    self.assertEqual(image.getpixel((0, 0)), (255, 0, 0))
+    self.assertIsNone(pipeline_utils.load_conditioning_image(types.SimpleNamespace(image_path="")))
+
+  def test_pipeline_loads_image_path_once(self):
+    """The pipeline loads `config.image_path` itself (sample.py passes no image), once per path; empty means None."""
+    pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed
+    pipe._conditioning_image_cache = {}  # pylint: disable=protected-access
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "frame.png")
+      PIL.Image.new("RGB", (40, 24), (0, 0, 255)).save(path)
+      pipe.config = types.SimpleNamespace(image_path=path)
+      first = pipe._conditioning_image()  # pylint: disable=protected-access
+      os.remove(path)  # a second load would fail now
+      self.assertIs(pipe._conditioning_image(), first)  # pylint: disable=protected-access
+    self.assertEqual(first.size, (40, 24))
+    self.assertEqual(first.getpixel((0, 0)), (0, 0, 255))
+    pipe.config = types.SimpleNamespace(image_path="")
+    self.assertIsNone(pipe._conditioning_image())  # pylint: disable=protected-access
+
+  def test_prepare_latents_t2v(self):
+    """T2V: seeded float32 noise [B, C, F', H', W'] and no condition; given latents are used as is (in float32)."""
+    pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed without an image
+    pipe.config = types.SimpleNamespace(seed=7)
+    pipe.vae_scale_factor_temporal, pipe.vae_scale_factor_spatial = 4, 8
+    latents, condition = pipe.prepare_latents(batch_size=2, height=64, width=96, num_frames=9, num_channels_latents=16)
+    self.assertIsNone(condition)
+    self.assertEqual(latents.shape, (2, 16, 3, 8, 12))
+    self.assertEqual(latents.dtype, jnp.float32)
+    np.testing.assert_array_equal(latents, jax.random.normal(jax.random.key(7), (2, 16, 3, 8, 12), jnp.float32))
+    given = jnp.ones((2, 16, 3, 8, 12), jnp.bfloat16)
+    latents, condition = pipe.prepare_latents(batch_size=2, height=64, width=96, num_frames=9, latents=given)
+    self.assertIsNone(condition)
+    self.assertEqual(latents.dtype, jnp.float32)
+    np.testing.assert_array_equal(latents, 1.0)
+
+  def test_check_inputs_validates_image(self):
+    """I2V needs `image` even with precomputed `image_embeds` (the VAE first-frame condition); T2V rejects both."""
+
+    def _pipe(model_type):
+      pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed
+      pipe.config = types.SimpleNamespace(model_type=model_type)
+      pipe.vae_scale_factor_spatial = 8
+      return pipe
+
+    image = PIL.Image.new("RGB", (832, 480))
+    i2v, t2v = _pipe("I2V"), _pipe("T2V")
+    i2v.check_inputs(prompt="p", image=image)
+    i2v.check_inputs(prompt="p", image=image, image_embeds=jnp.zeros((1, 257, 1280)))
+    t2v.check_inputs(prompt="p")
+    with self.assertRaisesRegex(ValueError, "needs `image`"):
+      i2v.check_inputs(prompt="p")
+    with self.assertRaisesRegex(ValueError, "needs `image`"):
+      i2v.check_inputs(prompt="p", image_embeds=jnp.zeros((1, 257, 1280)))
+    with self.assertRaisesRegex(ValueError, "only used for model_type 'I2V'"):
+      t2v.check_inputs(prompt="p", image=image)
+    with self.assertRaisesRegex(ValueError, "only used for model_type 'I2V'"):
+      t2v.check_inputs(prompt="p", image_embeds=jnp.zeros((1, 257, 1280)))
 
 
 if __name__ == "__main__":

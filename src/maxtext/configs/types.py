@@ -46,6 +46,7 @@ from maxtext.common.common_types import (
     moe_qwag_flag,
 )
 from maxtext.utils import gcs_utils
+from maxtext.utils import index_share_utils
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import elastic_utils
@@ -285,7 +286,11 @@ ModelName = Literal[
     "deepseek4-tiny",
     "deepseek4-284b",
     "deepseek4-1600b",
+    "deepseek4.1-flash",
+    "deepseek4.1-flash-mini",
     "deepseek-custom",
+    "glm5.1-744b",
+    "glm5.2-744b",
     "kimi-k2-1t",
     "kimi-k3",
     "gemma-7b",
@@ -570,6 +575,10 @@ class DataTypes(BaseModel):
       MatmulPrecision.DEFAULT,
       description="Precision level for matrix multiplications.",
   )
+  gate_matmul_precision: Literal[""] | MatmulPrecision = Field(
+      "",
+      description="Precision level for MoE router gate matrix multiplications; empty follows matmul_precision.",
+  )
   activations_in_float32: bool = Field(
       False,
       description="If True, sets activations to float32 before the nonlinearity.",
@@ -661,7 +670,9 @@ class Quantization(BaseModel):
       ),
   )
   kv_quant_axis: KvQuantAxis = Field(KvQuantAxis.HEADS_AND_DKV, description="Axes to quantize over for the KV cache.")
-  kv_quant_dtype: Literal["int8", "int4"] = Field("int8", description="Data type for KV cache quantization.")
+  kv_quant_dtype: Literal["int8", "int4", "fp8"] = Field(
+      "int8", description="Data type for KV cache quantization. 'fp8' stores the cache as float8_e4m3fn."
+  )
   quantization_local_shard_count: int = Field(
       -1,
       description="AQT int8 only: number of local shards along the contraction axis of weight-gradient matmuls, each"
@@ -844,6 +855,17 @@ class LogitsAndLoss(BaseModel):
   )
   logits_dot_in_fp32: bool = Field(False, description="Use fp32 for the logits dot product for stability.")
   cast_logits_to_fp32: bool = Field(True, description="Whether to cast the final logits to fp32.")
+  ce_bf16_logits_residual: bool = Field(
+      False,
+      description=(
+          "Main training loss (train.py loss_fn): save the logits in the model dtype (config.dtype) plus the fp32 "
+          "per-token max / sum-exp for the cross-entropy backward and recompute exp(logits - max) there, instead of "
+          "saving the fp32 exp_shifted [batch, length, vocab]. Loss and gradients are bitwise identical. "
+          "Lowers peak memory where the loss backward is the peak. "
+          "Requires cast_logits_to_fp32=True, logits_dot_in_fp32=False and num_vocab_tiling=1; MTP and other losses "
+          "are unchanged."
+      ),
+  )
   tie_lm_head_cotangents: bool = Field(
       False,
       description=(
@@ -897,7 +919,11 @@ class Attention(BaseModel):
       description="The attention algorithm to use (dot_product, flash, cudnn_flash_te, vllm_rpa, vllm_batched_rpa, etc).",
   )
   attention_type: Literal["global", "local_sliding", "chunk", "mla", "full", "compressed", "block_diffusion"] = Field(
-      "global", description="The variant of attention to use."
+      "global",
+      description=(
+          "The variant of attention to use. 'global' is global causal attention; "
+          "'full' is non-causal bidirectional full attention (unlike HuggingFace 'full_attention')."
+      ),
   )
   share_kv_projections: bool = Field(
       False,
@@ -1005,6 +1031,14 @@ class Attention(BaseModel):
           " not rematerialized, and the backward already gathers the kernel once."
       ),
   )
+  csa_teacher_two_pass: bool = Field(
+      False,
+      description=(
+          "DeepSeek-V4 CSA indexer loss (unchunked teacher): two-pass [b,t,h,w] teacher (per-row logsumexp, then "
+          "head-summed probabilities recomputed from the bf16 scores); avoids the 4-D f32 probability tensor and "
+          "hoisted 4-D constant broadcasts."
+      ),
+  )
 
 
 class MoBa(BaseModel):
@@ -1065,6 +1099,108 @@ class CompressedAttention(BaseModel):
   )
 
 
+def _resolve_prune_shared_indexers(cfg: Any) -> None:
+  """Resolves `prune_shared_indexers` when left unset (`None`)."""
+  if cfg.prune_shared_indexers is None:
+    cfg.prune_shared_indexers = (not cfg.scan_layers) if cfg.use_index_share else False
+
+
+def _validate_index_share(cfg: Any) -> None:
+  """Validates GLM5 and IndexShare invariants without mutating `cfg`."""
+  if cfg.prune_shared_indexers and cfg.scan_layers:
+    raise ValueError(
+        "`prune_shared_indexers=True` is incompatible with `scan_layers=True` because scanned layers require "
+        "identical PyTree structures across all layers. Set `scan_layers=False` to prune Shared-layer indexers "
+        "or `prune_shared_indexers=False` (or leave it unset) for scanned execution."
+    )
+
+  if cfg.prune_shared_indexers and cfg.stack_prefill_result_cache:
+    raise ValueError(
+        "`prune_shared_indexers=True` is incompatible with `stack_prefill_result_cache=True` because Shared layers "
+        "omit `IndexerKVCache_0` (`IndexerKVCache_0=None`), producing non-uniform per-layer cache PyTrees that cannot "
+        "be stacked across layers. Set `prune_shared_indexers=False` (or `stack_prefill_result_cache=False`) when "
+        "stacking prefill result caches."
+    )
+
+  if (cfg.decoder_block == DecoderBlockType.GLM5 or cfg.use_index_share) and cfg.mhc_expansion_rate > 1:
+    raise ValueError(
+        f"`mhc_expansion_rate > 1` (got {cfg.mhc_expansion_rate}) is not supported with "
+        "`decoder_block='glm5'` or `use_index_share=True`."
+    )
+
+  shard_mode_val = getattr(cfg.shard_mode, "value", cfg.shard_mode)
+  decoder_block_val = getattr(cfg.decoder_block, "value", cfg.decoder_block)
+  if (decoder_block_val == DecoderBlockType.GLM5.value or cfg.use_index_share) and (
+      shard_mode_val == ShardMode.EXPLICIT.value
+  ):
+    raise ValueError("`shard_mode='explicit'` is not supported with `decoder_block='glm5'` or `use_index_share=True`.")
+
+  if cfg.use_index_share:
+    if not cfg.use_indexer:
+      raise ValueError("`use_index_share=True` requires `use_indexer=True`.")
+    if cfg.decoder_block != DecoderBlockType.GLM5:
+      decoder_block_val = getattr(cfg.decoder_block, "value", cfg.decoder_block)
+      raise ValueError(
+          f"`use_index_share=True` requires `decoder_block='{DecoderBlockType.GLM5.value}'`, "
+          f"got `decoder_block='{decoder_block_val}'`."
+      )
+    if cfg.attention_type != AttentionType.MLA.value:
+      raise ValueError(
+          f"`use_index_share=True` requires `attention_type='{AttentionType.MLA.value}'`, "
+          f"got `attention_type='{cfg.attention_type}'`."
+      )
+    if cfg.indexer_topk <= 0:
+      raise ValueError(f"`use_index_share=True` requires `indexer_topk > 0`, got {cfg.indexer_topk}.")
+    if cfg.attention in ("vllm_rpa", "vllm_batched_rpa"):
+      raise ValueError(f"`use_index_share=True` is not supported with `attention='{cfg.attention}'`.")
+    if cfg.ici_pipeline_parallelism > 1 or cfg.dcn_pipeline_parallelism > 1:
+      raise ValueError(
+          "`use_index_share=True` is not supported with pipeline parallelism "
+          f"(`ici_pipeline_parallelism={cfg.ici_pipeline_parallelism}`, "
+          f"`dcn_pipeline_parallelism={cfg.dcn_pipeline_parallelism}`), because cross-layer indexer state "
+          "is not propagated across pipeline stages."
+      )
+    if cfg.engram_layers:
+      raise ValueError("`use_index_share=True` is not supported with `engram_layers`.")
+    if cfg.use_batch_split_schedule:
+      raise ValueError("`use_index_share=True` is not supported with `use_batch_split_schedule=True`.")
+    index_share_utils.parse_index_share_pattern(cfg.index_share_pattern, cfg.num_decoder_layers)
+
+
+class DeepSeek41(BaseModel):
+  """DeepSeek-V4.1 specific architecture settings (cross-layer KV / indexer sharing, engram, hyper-connections)."""
+
+  ds41_kv_source_layers: list[int] = Field(
+      default_factory=list,
+      description="Layers that compress their own KV; later layers with the same compress ratio reuse it.",
+  )
+  ds41_index_source_layers: list[int] = Field(
+      default_factory=list,
+      description="Layers that run the indexer; the layers after them reuse the selected top-k positions.",
+  )
+  ds41_candidate_source_layer: int = Field(
+      -1, description="Layer whose index scores pre-select candidate blocks for later index sources (-1: off)."
+  )
+  ds41_candidate_topk_blocks: NonNegativeInt = Field(0, description="Candidate blocks kept per query.")
+  ds41_candidate_block_size: NonNegativeInt = Field(0, description="Compressed positions per candidate block.")
+  ds41_compressed_rope_yarn: bool = Field(
+      False,
+      description="Apply YaRN (original_max_position_embeddings, rope_factor, beta_fast/slow) to the RoPE of"
+      " compressed layers.",
+  )
+  ds41_hc_sinkhorn_iters: PositiveInt = Field(20, description="Sinkhorn iterations of the hyper-connection mixes.")
+  ds41_hc_eps: float = Field(1e-6, description="Epsilon of the hyper-connection mixes.")
+  ds41_engram_layers: list[int] = Field(default_factory=list, description="Layers with an engram n-gram lookup.")
+  ds41_engram_vocab_size: NonNegativeInt = Field(0, description="Base bucket size for the engram hash primes.")
+  ds41_engram_max_ngram_size: PositiveInt = Field(1, description="Largest n-gram hashed by the engram.")
+  ds41_engram_n_heads: NonNegativeInt = Field(0, description="Engram hash heads per n-gram size.")
+  ds41_engram_head_dim: NonNegativeInt = Field(0, description="Engram table row size.")
+  ds41_engram_pad_id: int = Field(2, description="Token filling n-gram slots that have no history.")
+  ds41_engram_compressed_vocab_size: NonNegativeInt = Field(
+      0, description="Expected size of the compressed (normalized) tokenizer vocab (0: unchecked)."
+  )
+
+
 class AttentionIndexer(BaseModel):
   """Configuration for DeepSeek Sparse Attention (DSA): MLA or Compressed Attention with indexer."""
 
@@ -1075,6 +1211,10 @@ class AttentionIndexer(BaseModel):
   indexer_sparse_training: bool = Field(
       False,
       description="Determines the training strategy for the indexer: Dense Warm-up or Sparse Training stage.",
+  )
+  indexer_rope_interleave: bool = Field(
+      False,
+      description="Whether to interleave rotary embedding dimensions for the indexer. Defaults to False.",
   )
   indexer_loss_scaling_factor: float = Field(0.0, description="Multiplier for the indexer KL divergence loss.")
   indexer_use_approx_top_k: bool = Field(
@@ -1087,6 +1227,30 @@ class AttentionIndexer(BaseModel):
           "When True, enforces that exactly k elements are unmasked by the indexer under boundary ties."
           " When False, uses raw thresholding which is faster but may unmask > k elements"
           " during ties."
+      ),
+  )
+  use_index_share: bool = Field(
+      False,
+      description=(
+          "Whether to enable cross-layer index cache sharing (GLM-5.2 IndexShare). Note: with "
+          "`indexer_loss_scaling_factor > 0`, the scanned training path carries the donor's f32 "
+          "`[B, S, kv_len]` indexer score across layers and retains it per layer for the backward pass."
+      ),
+  )
+  index_share_pattern: str = Field(
+      "FSSS",
+      description=(
+          "Cross-layer pattern string of Full ('F') and Shared ('S') layers for IndexShare "
+          "(e.g. 'FSSS', 'F,S,S,S', 'FFFSSSFSSS...'). The pattern is tiled, so its length must "
+          "divide `num_decoder_layers`; a topology with a non-repeating prefix must be written out "
+          "in full, e.g. GLM-5.2's 78-character `'FF' + 19 * 'FSSS'` (or `'FFF' + 18 * 'SSSF' + 'SSS'`)."
+      ),
+  )
+  prune_shared_indexers: None | bool = Field(
+      None,
+      description=(
+          "Whether to prune indexer parameters on Shared (S) layers when use_index_share is enabled. "
+          "If None, resolves to (not scan_layers) when use_index_share=True, otherwise False."
       ),
   )
 
@@ -1328,6 +1492,41 @@ class MoEGeneral(BaseModel):
       -1.0,
       description="Ragged buffer factor. If < 0, ragged buffer is worst case size.",
   )
+  moe_dropless_buffer_factor: float = Field(
+      -1.0,
+      description=(
+          "Receive-buffer sizing factor for m3 MoE EP ragged_all_to_all dispatch: -1.0 auto-selects 2.0 when "
+          "ep_size >= 8 and single-round unbounded (ep_size * num_slots) when ep_size < 8; 0.0 (or >= ep_size) "
+          "forces single-round unbounded buffer at any ep_size; any explicit 0.0 < factor < ep_size activates "
+          "capacity-bounded multi-round overflow scan with zero token drops."
+      ),
+  )
+
+  @classmethod
+  def _check_moe_dropless_buffer_factor(cls, v: Any) -> float:
+    """Rejects bool coercion, non-finite values, and negative values other than -1.0."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+      raise ValueError(f"moe_dropless_buffer_factor must be a float (-1.0, 0.0, or > 0.0); got {v!r}.")
+    val = float(v)
+    if not math.isfinite(val) or (val < 0.0 and val != -1.0):
+      raise ValueError(f"moe_dropless_buffer_factor must be -1.0 (auto), 0.0, or > 0.0; got {v!r}.")
+    return val
+
+  _validate_moe_dropless_buffer_factor = field_validator("moe_dropless_buffer_factor", mode="before")(
+      _check_moe_dropless_buffer_factor
+  )
+
+  @model_validator(mode="after")
+  def validate_moe_dropless_buffer_exclusivity(self) -> "MoEGeneral":
+    """Rejects positive moe_dropless_buffer_factor combined with token-dropping buffer caps."""
+    if self.moe_dropless_buffer_factor > 0.0 and (self.ragged_buffer_factor > 0.0 or self.capacity_factor > 0.0):
+      raise ValueError(
+          "moe_dropless_buffer_factor > 0.0 cannot both be set with ragged_buffer_factor > 0.0 or "
+          f"capacity_factor > 0.0 (got moe_dropless_buffer_factor={self.moe_dropless_buffer_factor}, "
+          f"ragged_buffer_factor={self.ragged_buffer_factor}, capacity_factor={self.capacity_factor})."
+      )
+    return self
+
   eval_ragged_buffer_factor: float = Field(
       -1.0,
       description="Evaluation ragged buffer factor, applied under eval logical axis rules. If < 0, worst case size.",
@@ -1559,17 +1758,74 @@ class MoEGeneral(BaseModel):
           " that jnp.take_along_axis transposes to. Forward and gradient values are unchanged."
       ),
   )
+  moe_fallback_topk_capacity: int = Field(
+      0,
+      description=(
+          "Router replay (forced_routed_experts): 0 (default) keeps standard slot-level forced routing where ids"
+          " outside [0, num_experts) are unused slots. With a value > 0, tokens whose forced slots are not all valid"
+          " and distinct (excluding tokens masked out by token_mask) fall back to the router's own top-k selection,"
+          " computed on at most this many compacted rows via fallback_topk_indices_compacted (or on all rows via"
+          " jax.lax.cond when more tokens need fallback)."
+      ),
+  )
+  moe_roe_packed_routing_gather: bool = Field(
+      False,
+      description=(
+          "Ring of experts with moe_topk_before_ep_all_gather=True: route all local tokens of the layer once and"
+          " all-gather the top-k routing weights and expert ids over the expert-parallel axis as a single float32"
+          " [batch, seq, 2 * top_k] array (tagged moe_routing_maps when moe_routing_maps != 'remat') instead of two"
+          " all-gathers per token chunk. Requires sparse_matmul=True, te_moe_block=False, use_ring_of_experts=True,"
+          " moe_topk_before_ep_all_gather=True, use_random_routing=False and num_moe_emb_chunks <= 0."
+      ),
+  )
   moe_topk_before_ep_all_gather: bool = Field(
       False,
       description=(
           "Ring of experts: run top-k on the local tokens and all-gather the top-k weights and expert ids"
           " instead of the full router logits. The token sort still runs after the all-gather."
-          " Ignored with forced, hash or random routing."
+          " Ignored with hash or random routing."
       ),
   )
   use_ring_of_experts: bool = Field(
       False,
       description="Whether to use Ring of Experts for sparse matmul expert parallelism.",
+  )
+  moe_ring_pipeline_mode: Literal["none", "combine_per_chunk", "software_pipeline"] = Field(
+      "none",
+      description=(
+          "Chunked Ring-of-Experts execution schedule. 'none' runs the plain chunk loop."
+          " 'combine_per_chunk' orders chunk c's unpermute after chunk c-1's combine reduce-scatter"
+          " via a forward-only data dependency on the routing weights (saved under remat name"
+          " 'moe_combine_order' so backward recomputation does not replay the reduce-scatter)."
+          " 'software_pipeline' orders chunk c+1's token all-gather after chunk c's routed tokens,"
+          " chunk c's combine after chunk c+1's routed tokens, chunk c+1's combine after chunk c's"
+          " reduce-scatter, and chunk c's reduce-scatter after chunk c+1's first expert GEMM via"
+          " forward-only optimization barriers (skipped with a warning when"
+          " --xla_tpu_aggressive_opt_barrier_removal=true or ENABLED applies)."
+          " Requires sparse_matmul=True, te_moe_block=False, use_ring_of_experts=True, and"
+          " num_moe_token_chunks > 1 ('software_pipeline' also requires num_moe_emb_chunks <= 0)."
+      ),
+  )
+
+  @classmethod
+  def _moe_ring_pipeline_mode_none(cls, v: Any) -> Any:
+    """pyconfig converts the string 'none' to None; map it back."""
+    if v is None or (isinstance(v, str) and v.lower() == "none"):
+      return "none"
+    return v
+
+  _validate_moe_ring_pipeline_mode = field_validator("moe_ring_pipeline_mode", mode="before")(
+      _moe_ring_pipeline_mode_none
+  )
+  ring_of_experts_row_major_reduce_scatter: bool = Field(
+      False,
+      description=(
+          "Ring of Experts only. Constrain the input of the expert-parallel combine reduce-scatter"
+          " to row-major layout in the forward pass so XLA does not copy the combine output into"
+          " a sequence-minor layout and copy the reduce-scatter result back. Forward-only layout"
+          " constraint; backward cotangent layout is left unconstrained. Requires sparse_matmul=True,"
+          " te_moe_block=False, and use_ring_of_experts=True."
+      ),
   )
   te_moe_block: bool = Field(
       False,
@@ -1700,6 +1956,17 @@ class MoEGeneral(BaseModel):
       description=(
           "With moe_tc_ragged_sort: multiply routing weights into the expert activation (buffer, mlp)"
           " before the wo matmul instead of into the (buffer, emb) expert output before the unsort."
+      ),
+  )
+  moe_fold_expert_scale_into_wo: bool = Field(
+      False,
+      description=(
+          "Models with a per-expert router scale (Gemma 4), sparse_matmul training:"
+          " multiply per_expert_scale into the (still FSDP-sharded) wo weight"
+          " instead of gathering it per token into the top-k routing weights."
+          " The routed output is linear in the scale, so only the rounding order"
+          " changes. No effect on prefill/decode, or with mlp_bias, a quantized wo,"
+          " prefetch_fsdp_weights, te_moe_block or vLLM."
       ),
   )
   moe_tc_ragged_flatten_block_size: int = Field(
@@ -1896,9 +2163,64 @@ class MoEGeneral(BaseModel):
       " the decoder layer scan loop. Takes effect in the scanned layers of decoder blocks that support it"
       " (currently qwen3 / qwen3_moe); elsewhere it is a no-op with a warning.",
   )
+  moe_tc_combine: bool = Field(
+      False,
+      description=(
+          "Experimental: run the MoE combine (unpermute + Top-K weighted sum) on the TensorCore with the fused Pallas"
+          " kernel (kernels/moe_combine_tc.py). Requires sparse_matmul=True, use_ring_of_experts=False,"
+          " use_ragged_sort=False, moe_use_fused_gmm3d=False, bfloat16 activations, expert parallelism = 1 and tensor"
+          " parallelism = 1. Not used when model_call_mode=inference."
+      ),
+  )
+  moe_tc_combine_block_tokens: int = Field(
+      256,
+      description="Tokens per grid step for moe_tc_combine=True (power of two >= 128).",
+  )
+  moe_tc_combine_expert_chunks: int = Field(
+      1,
+      description="Number of expert chunks per token block for moe_tc_combine=True (1 = single pass).",
+  )
+  moe_tc_combine_col_chunks: int = Field(
+      1,
+      description="Number of hidden-dimension column chunks for moe_tc_combine=True (1 = single pass).",
+  )
+  moe_tc_permute: bool = Field(
+      False,
+      description=(
+          "Experimental: run the MoE token permute (gather into expert-sorted order) on the TensorCore with the fused"
+          " Pallas kernel (kernels/moe_combine_tc.py). Requires sparse_matmul=True,"
+          " moe_use_direct_token_gather=True, use_ring_of_experts=False, use_ragged_sort=False,"
+          " moe_use_fused_gmm3d=False, bfloat16 activations, expert parallelism = 1 and tensor parallelism = 1. Not used"
+          " when model_call_mode=inference."
+      ),
+  )
+  moe_tc_permute_block_tokens: int = Field(
+      512,
+      description="Tokens per grid step for moe_tc_permute=True (power of two >= 128).",
+  )
+  moe_tc_permute_expert_chunks: int = Field(
+      1,
+      description="Number of expert chunks per token block for moe_tc_permute=True (1 = single pass).",
+  )
+  moe_tc_permute_col_chunks: int = Field(
+      1,
+      description="Number of hidden-dimension column chunks for moe_tc_permute=True (1 = single pass).",
+  )
   use_gather_mosaic_kernel: bool = Field(
       False,
       description="Whether to use a custom mosaic kernel for token gather ops.",
+  )
+  moe_sc_gather_reduce: bool = Field(
+      False,
+      description=(
+          "sparse_matmul without the ring-of-experts ragged sort, moe_use_fused_gmm3d, moe_tc_permute or"
+          " moe_tc_combine: gather tokens straight into expert order (no top-k repeat) and run the top-k sums (dispatch"
+          " backward, and the combine when it is a plain sum) on the SparseCore gather-reduce kernel on TPU7x, with an"
+          " f32 TensorCore sum for shapes it cannot take and other chips. The kernel takes num_experts_per_tok 1, 2, 4"
+          " or 8; other top-k values always use the TensorCore sum. With expert parallelism 1 and a non-Llama4 model"
+          " (and no mlp_bias with use_te_grouped_gemm), the routing weights are applied to the (rows, mlp) activation"
+          " before wo, and to the wo bias, so the combine is a plain sum (not bit-identical)."
+      ),
   )
   ragged_gather_fallback: bool = Field(
       False,
@@ -2061,6 +2383,21 @@ class MoEGeneral(BaseModel):
   )
 
   @model_validator(mode="after")
+  def validate_moe_fallback_topk_capacity(self) -> "MoEGeneral":
+    """moe_fallback_topk_capacity is a row count: 0 (off) or positive."""
+    if self.moe_fallback_topk_capacity < 0:
+      raise ValueError(f"moe_fallback_topk_capacity must be >= 0, got {self.moe_fallback_topk_capacity}.")
+    if self.moe_fallback_topk_capacity > 0:
+      MoEGeneral._reject_unless(
+          f"moe_fallback_topk_capacity={self.moe_fallback_topk_capacity}",
+          [
+              (not self.te_moe_block, "te_moe_block=False"),
+              (not self.use_random_routing, "use_random_routing=False"),
+          ],
+      )
+    return self
+
+  @model_validator(mode="after")
   def validate_moe_sharding_strategy(self) -> "MoEGeneral":
     """Ensure that only one MoE FSDP sharding strategy is active at a time."""
     if (
@@ -2133,6 +2470,7 @@ class MoEKernels(BaseModel):
       description="Whether to use Megablox kernels for MoE. Automatically disabled when hardware='cpu'.",
   )
   sparse_matmul: bool = Field(True, description="Whether to use sparse matmul kernels for MoE.")
+
   wi_tile_fwd_batch_seq: int = Field(
       512,
       description="forward pass tiling dimension for batch/sequence in GMM for wi.",
@@ -2377,6 +2715,17 @@ class Qwen3Next(BaseModel):
           "Context parallelism mode for Gated Delta Net: 'seq' shards the sequence with cross-rank state "
           "composition, 'head' transposes via all-to-all to shard key/value head groups across context ranks, "
           "and 'auto' selects automatically."
+      ),
+  )
+  use_tokamax_gdn: bool = Field(
+      False,
+      description="Whether to use the Tokamax Gated Delta Net kernel for GDN layers.",
+  )
+  gdn_two_pass_bf16: bool = Field(
+      False,
+      description=(
+          "Whether to refine the bfloat16 triangular inverse with one Newton-Schulz residual step and keep "
+          "chunk WY/state intermediates in float32 in the Tokamax Mosaic TPU Gated Delta Net kernel."
       ),
   )
   gdn_pin_in_proj_output_layout: bool = Field(
@@ -3108,6 +3457,9 @@ class PipelineParallelism(BaseModel):
           " emitted in every microbatch iteration and left to XLA to move out of the loop. Numerically identical."
       ),
   )
+  # Maintainer note: New pipeline schedule options or loop-splitting flags should register with
+  # src/maxtext/utils/pipeline_trace_lens.py (register_pipeline_schedule) and update
+  # docs/guides/optimization/pipeline_parallelism_profiling.md.
   num_layers_per_pipeline_stage: int = Field(1, description="Number of layers to place on each pipeline stage.")
   num_pipeline_repeats: int = Field(
       -1,
@@ -3135,6 +3487,18 @@ class RematAndOffload(BaseModel):
   remat_policy: str | None = Field(
       RematPolicy.FULL.value,
       description="The rematerialization policy, trading off speed and memory.",
+  )
+  scan_remat_prevent_cse: bool = Field(
+      False,
+      description=(
+          "Pass prevent_cse=True to the jax.checkpoint of the scanned decoder layer stack (the lax.scan body of "
+          "_run_layers_sequentially and the prefetch_fsdp_weights scan); by default scanned layers use "
+          "prevent_cse=False. Requires scan_layers=True. Other remat call sites (unscanned layers, nested or "
+          "per-sublayer remats) keep should_prevent_cse_in_remat. Values are unchanged (it only adds optimization "
+          "barriers). With while-loop double buffering XLA peels layer iterations out of the loop and can CSE their "
+          "backward recompute with the forward values, keeping those alive from the forward to the backward; this "
+          "flag stops that. Can lower peak memory; may change step time."
+      ),
   )
   remat_policy_for_vit: str | None = Field("minimal", description="Remat policy for multimodal model's vision encoder.")
   decoder_layer_input: RematLocation = Field(
@@ -3178,6 +3542,17 @@ class RematAndOffload(BaseModel):
           "routing/metadata bundle. 'device' saves them across the remat boundary so the backward "
           "does not re-run the dispatch token all-gather and ragged sort; the expert GMMs re-run "
           "from the saved tensor. Default 'remat' recomputes (existing behavior)."
+      ),
+  )
+  moe_routed_output: RematLocation = Field(
+      RematLocation.REMAT,
+      description=(
+          "Remat policy for the routed MoE output after unpermute and the top-k combine (RoutedMoE sparse and"
+          " dense training paths). 'device' saves it where a consumer's backward needs it (e.g. Gemma4's"
+          " post-feedforward norm), so the backward does not replay the combine; with moe_sc_gather_reduce (weights"
+          " applied before wo) it also skips the wo matmul and unpermute, which the weighted combine still replays"
+          " for the routing-weight gradient. Default 'remat' recomputes (existing behavior). Not supported with"
+          " te_moe_block."
       ),
   )
   moe_routing_maps: RematLocation = Field(
@@ -3483,8 +3858,9 @@ class GrainDataset(BaseModel):
   grain_use_elastic_iterator: bool = Field(
       False,
       description=(
-          "Whether to use grain's `ElasticIterator` for data loading. When True, the iterator"
-          "checkpoint can be restored after a change in the number of data-loading shards."
+          "Whether to use grain's `ElasticIterator` for training data loading. When True, the iterator "
+          "checkpoint can be restored after a change in the number of data-loading shards. "
+          "Applies to training only; eval always uses a standard (non-elastic) iterator."
       ),
   )
   grain_worker_count: int = Field(1, description="Number of workers for Grain data loading.")
@@ -3982,6 +4358,14 @@ class Optimizer(BaseModel):
   """Configuration for the optimizer and learning rate schedule."""
 
   opt_type: OptimizerType = Field(OptimizerType.ADAMW, description="The type of optimizer to use.")
+  param_update_stochastic_rounding: bool = Field(
+      False,
+      description=(
+          "Apply optimizer updates to low-precision (bf16) params with stochastic rounding instead of"
+          " round-to-nearest. Without an fp32 master copy, updates far below the bf16 ulp of a weight"
+          " (e.g. Muon's ~lr/sqrt(d) per-element updates) are otherwise rounded away."
+      ),
+  )
   skip_step_on_spikes: bool = Field(
       False,
       description="If True, skip the training step when loss or gradient spike is detected.",
@@ -4100,6 +4484,15 @@ class Muon(BaseModel):
       False,
       description=(
           "Whether to use all-to-all communication during Newton-Schulz" " iterations in the maxtext_muon optimizer."
+      ),
+  )
+  muon_per_head_qkv: bool = Field(
+      False,
+      description=(
+          "Whether to orthogonalize head-expanded (3D+) attention QKV"
+          " projections independently per head (leaves `out` flattened;"
+          " changes QKV update direction and scaling, so enabling"
+          " `use_qk_norm` is recommended)."
       ),
   )
 
@@ -4326,6 +4719,14 @@ class Profiling(ProfilingCore):
   jax_profiler_port: int = Field(9999, description="Port for the JAX profiler.")
   enable_tpu_profiling_options: bool = Field(False, description="Enable TPU advanced profiling options.")
   tpu_num_chips_to_profile_per_task: int = Field(1, description="Specifies the number of TPU chips to profile per task.")
+  enable_pipeline_stage_profiling: bool = Field(
+      True,
+      description="When True and using SPMD pipeline parallelism with profiler='xplane', automatically profile one"
+      " representative process per pipeline stage, synchronize trace flush across processes, merge the decoded"
+      " cross-stage pipeline timeline in-place into Process 0's .xplane.pb for XProf (applies to SPMD pipeline"
+      " parallelism only; MPMD is automatically skipped), and raise tpu_num_chips_to_profile_per_task to all local"
+      " chips when a profiled process spans multiple stages. Set to False to restore legacy Process-0-only profiling.",
+  )
   tpu_num_sparse_cores_to_trace: int = Field(2, description="Specifies the number of TPU chips to profile per task.")
   tpu_num_sparse_core_tiles_to_trace: int = Field(
       1,
@@ -4586,6 +4987,18 @@ class MultimodalGeneral(BaseModel):
       -1,
       description="Maximum number of images per example for training with image lists. -1 means no limit.",
   )
+  synthetic_image_height_range: list[int] = Field(
+      [224, 2160],
+      description="Inclusive [min, max] source height in pixels of synthetic images (synthetic multimodal data).",
+  )
+  synthetic_image_width_range: list[int] = Field(
+      [224, 3840],
+      description="Inclusive [min, max] source width in pixels of synthetic images (synthetic multimodal data).",
+  )
+  synthetic_num_images_per_example_range: list[int] = Field(
+      [1, 1],
+      description="Inclusive [min, max] number of synthetic images per example (synthetic multimodal data).",
+  )
   video_path: PathStr = Field("", description="Path to a video for decoding.")
   audio_path: PathStr = Field("", description="Path to an audio file for decoding.")
   video_placeholder: str = Field("<|video|>", description="Placeholder string for video in text prompts.")
@@ -4612,6 +5025,18 @@ class MultimodalGeneral(BaseModel):
     max_grid = (self.video_max_grid_t, self.video_max_grid_h, self.video_max_grid_w)
     if any(dim is None for dim in max_grid) and not all(dim is None for dim in max_grid):
       raise ValueError("video_max_grid_t, video_max_grid_h, and video_max_grid_w must be set together.")
+    return self
+
+  @model_validator(mode="after")
+  def validate_synthetic_image_ranges(self) -> "MultimodalGeneral":
+    """The synthetic image ranges are inclusive `[min, max]` pairs: positive sizes, a count >= 0."""
+    for name, bounds, lowest in (
+        ("synthetic_image_height_range", self.synthetic_image_height_range, 1),
+        ("synthetic_image_width_range", self.synthetic_image_width_range, 1),
+        ("synthetic_num_images_per_example_range", self.synthetic_num_images_per_example_range, 0),
+    ):
+      if len(bounds) != 2 or not lowest <= bounds[0] <= bounds[1]:
+        raise ValueError(f"{name} must be [min, max] with {lowest} <= min <= max, got {bounds}.")
     return self
 
 
@@ -5297,6 +5722,110 @@ def check_forced_routing_support(decoder_block: DecoderBlockType) -> None:
     )
 
 
+_DEEPSEEK_ROUTING_BLOCKS = (
+    DecoderBlockType.DEEPSEEK,
+    DecoderBlockType.DEEPSEEK4,
+    DecoderBlockType.DEEPSEEK41,
+    DecoderBlockType.GLM5,
+)
+
+
+def validate_loss_free_load_balancing(cfg) -> None:
+  """Loss-free load balancing (routing bias updates) is implemented by the DeepSeek/GLM decoder blocks only."""
+  if cfg.routed_bias and cfg.routed_bias_update_rate > 0.0 and cfg.decoder_block not in _DEEPSEEK_ROUTING_BLOCKS:
+    raise ValueError("Loss-free load balancing is only supported for the DeepSeek/GLM decoder block.")
+
+
+def validate_compress_ratios(cfg) -> None:
+  """Compressed attention ratios: 0 (off) or >= 4, except DeepSeek-V4.1 (also 2-to-1 and 1-to-1)."""
+  for val in cfg.compress_ratios:
+    # DeepSeek-V4.1 compresses 2-to-1 and 1-to-1 (a per-token projection selected by its indexer).
+    if cfg.decoder_block != DecoderBlockType.DEEPSEEK41 and val != 0 and val < 4:
+      raise ValueError(f"compress_ratio must be 0 (disabled) or >= 4, got {val}")
+
+
+def validate_deepseek41(cfg) -> None:
+  """Checks the DeepSeek-V4.1 layer layout the decoder relies on (see `maxtext.models.deepseek41`).
+
+  Shared attention state holds one compressed KV / index-key / top-k / candidate entry at a time, so every layer
+  that reuses one must find a source with the same compression ratio before it.
+  """
+  if cfg.decoder_block != DecoderBlockType.DEEPSEEK41:
+    return
+  num_layers = getattr(cfg, "num_decoder_layers", None) or cfg.base_num_decoder_layers
+  ratios = list(cfg.compress_ratios)
+  if len(ratios) != num_layers:
+    raise ValueError(f"deepseek41: compress_ratios has {len(ratios)} entries for {num_layers} decoder layers.")
+  if any(r < 0 for r in ratios):
+    raise ValueError(f"deepseek41: compress_ratios must be >= 0, got {ratios}.")
+  if cfg.mhc_expansion_rate < 2:
+    raise ValueError("deepseek41 requires hyper-connections (mhc_expansion_rate >= 2).")
+  if getattr(cfg, "packing", False):
+    # The attention masks, compressed KV and engram n-grams assume one sequence per row with positions from 0.
+    raise ValueError("deepseek41 does not support packed sequences yet: set packing=False.")
+  if cfg.routed_bias_update_rate > 0.0 or cfg.load_balance_loss_weight > 0.0:
+    # The decoder layer does not sow `moe_bias_updates` / `moe_lb_loss` yet, so both would be silently ignored.
+    raise ValueError(
+        "deepseek41 does not support training-time routing bias updates or the load-balancing loss yet: set"
+        " routed_bias_update_rate=0 and load_balance_loss_weight=0."
+    )
+  if cfg.ds41_engram_layers and cfg.ds41_engram_max_ngram_size < 2:
+    raise ValueError("deepseek41: ds41_engram_max_ngram_size must be >= 2 when ds41_engram_layers is set.")
+
+  kv_sources, index_sources = set(cfg.ds41_kv_source_layers), set(cfg.ds41_index_source_layers)
+  for name, layers in (
+      ("ds41_kv_source_layers", kv_sources),
+      ("ds41_index_source_layers", index_sources),
+      ("ds41_engram_layers", set(cfg.ds41_engram_layers)),
+  ):
+    if any(not 0 <= i < num_layers for i in layers):
+      raise ValueError(f"deepseek41: {name} {sorted(layers)} must be layer ids in [0, {num_layers}).")
+  for name, layers in (("ds41_kv_source_layers", kv_sources), ("ds41_index_source_layers", index_sources)):
+    if any(ratios[i] == 0 for i in layers):
+      raise ValueError(f"deepseek41: every layer in {name} must have compress_ratio > 0.")
+
+  kv_ratio = index_ratio = None  # Ratio of the latest KV / index source.
+  kv_has_index_k = False  # Whether the latest KV source also published index keys.
+  for i, ratio in enumerate(ratios):
+    if ratio == 0:
+      continue
+    if i in kv_sources:
+      kv_ratio, kv_has_index_k = ratio, i in index_sources
+    elif kv_ratio != ratio:
+      raise ValueError(
+          f"deepseek41: layer {i} (compress ratio {ratio}) reuses compressed KV, but the latest earlier"
+          f" ds41_kv_source_layers layer has ratio {kv_ratio}."
+      )
+    if i in index_sources:
+      if i not in kv_sources and not kv_has_index_k:
+        raise ValueError(f"deepseek41: index source {i} reuses index keys its KV source does not compute.")
+      index_ratio = ratio
+    elif index_ratio != ratio:
+      raise ValueError(
+          f"deepseek41: layer {i} (compress ratio {ratio}) reuses top-k selections, but the latest earlier"
+          f" ds41_index_source_layers layer has ratio {index_ratio}."
+      )
+
+  candidate_source = cfg.ds41_candidate_source_layer
+  if candidate_source >= 0:
+    if candidate_source not in index_sources:
+      raise ValueError("deepseek41: ds41_candidate_source_layer must be one of ds41_index_source_layers.")
+    if cfg.ds41_candidate_topk_blocks <= 0 or cfg.ds41_candidate_block_size <= 0:
+      raise ValueError("deepseek41: ds41_candidate_topk_blocks and ds41_candidate_block_size must be positive.")
+    if cfg.ds41_candidate_topk_blocks * cfg.ds41_candidate_block_size < cfg.indexer_topk:
+      # Otherwise the top-k could pick (and keep) reachable positions outside the candidate blocks.
+      raise ValueError(
+          "deepseek41: ds41_candidate_topk_blocks * ds41_candidate_block_size must be >= indexer_topk, got"
+          f" {cfg.ds41_candidate_topk_blocks} * {cfg.ds41_candidate_block_size} < {cfg.indexer_topk}."
+      )
+    later = [i for i in index_sources if i > candidate_source and ratios[i] != ratios[candidate_source]]
+    if later:
+      raise ValueError(
+          f"deepseek41: index sources {sorted(later)} use the candidates of layer {candidate_source}, which has a"
+          " different compress ratio."
+      )
+
+
 def _normalize_axes(axes: Any) -> tuple[str, ...]:
   """Normalize a logical-rule mapping value to a tuple of axis name strings.
 
@@ -5476,7 +6005,10 @@ def _validate_moe_packed_routing_maps(config: "MaxTextConfig | RLConfig") -> Non
   # Only the default router's `top_k_dense_vjp` (`RoutedMoE.get_topk`) saves the top-k selection; these routers
   # would silently recompute it in the backward pass. (`moe_routing_index_math='count'` needs the ring-of-experts
   # ragged sort, rejected above.)
-  if config.model_name.startswith(DEEPSEEK_V3_ROUTING_MODEL_PREFIXES) or config.decoder_block == DecoderBlockType.GEMMA4:
+  if config.model_name.startswith(DEEPSEEK_V3_ROUTING_MODEL_PREFIXES) or config.decoder_block in (
+      DecoderBlockType.GEMMA4,
+      DecoderBlockType.GLM5,
+  ):
     raise ValueError(
         "moe_packed_routing_maps does not support DeepSeek-V3-style or Gemma 4 routing, got"
         f" model_name={config.model_name!r}, decoder_block={config.decoder_block!r}."
@@ -5650,6 +6182,36 @@ def _validate_moe_unsliced_prefused_wi(config) -> None:
     raise ValueError(f"moe_unsliced_prefused_wi=True requires {', '.join(unmet)}.")
 
 
+def _validate_moe_tc_kernels(config) -> None:
+  """moe_tc_combine / moe_tc_permute only replace the plain sparse_matmul unsort / token gather; reject them elsewhere."""
+  for block_field in ("moe_tc_combine_block_tokens", "moe_tc_permute_block_tokens"):
+    block_tokens = getattr(config, block_field)
+    if block_tokens < 128 or (block_tokens & (block_tokens - 1)) != 0:
+      raise ValueError(f"`{block_field}` must be a power of two >= 128, got {block_tokens}.")
+  for chunk_field in (
+      "moe_tc_combine_expert_chunks",
+      "moe_tc_combine_col_chunks",
+      "moe_tc_permute_expert_chunks",
+      "moe_tc_permute_col_chunks",
+  ):
+    if getattr(config, chunk_field) < 1:
+      raise ValueError(f"`{chunk_field}` must be >= 1, got {getattr(config, chunk_field)}.")
+  if (config.moe_tc_combine or config.moe_tc_permute) and config.hardware != "tpu":
+    raise ValueError("`moe_tc_combine` and `moe_tc_permute` are only supported on TPU (`hardware=tpu`).")
+  for flag, extra in (("moe_tc_combine", ()), ("moe_tc_permute", ("moe_use_direct_token_gather",))):
+    if not getattr(config, flag, False):
+      continue
+    if not getattr(config, "sparse_matmul", False):
+      raise ValueError(f"`{flag}=True` requires `sparse_matmul=True`.")
+    for required in extra:
+      if not getattr(config, required, False):
+        raise ValueError(f"`{flag}=True` requires `{required}=True`.")
+    if getattr(config, "use_ring_of_experts", False) or getattr(config, "use_ragged_sort", False):
+      raise ValueError(f"`{flag}=True` requires `use_ring_of_experts=False` and `use_ragged_sort=False`.")
+    if getattr(config, "moe_use_fused_gmm3d", False):
+      raise ValueError(f"`{flag}=True` requires `moe_use_fused_gmm3d=False`.")
+
+
 class MaxTextConfig(
     # Run and Checkpointing
     RunInfo,
@@ -5669,6 +6231,7 @@ class MaxTextConfig(
     Attention,
     MlaAttention,
     CompressedAttention,
+    DeepSeek41,
     MoBa,
     AttentionIndexer,
     Llama4Attention,
@@ -5877,17 +6440,35 @@ class MaxTextConfig(
     ):
       if getattr(self, flag_name):
         raise ValueError(f"expert_replicas_per_device > 0 does not support {flag_name}=True.")
-    if (
-        self.fp8_moe
-        or self.fp8_moe_fake_quant
-        or self.quantization not in (None, QuantizationType.NONE, QuantizationType.TE_NO_QUANT)
-        or self.te_gmm_quantization
-        not in (None, TEGroupedGemmQuantizationType.EMPTY, TEGroupedGemmQuantizationType.TE_NO_QUANT)
+    if self.fp8_moe or self.te_gmm_quantization not in (
+        None,
+        TEGroupedGemmQuantizationType.EMPTY,
+        TEGroupedGemmQuantizationType.TE_NO_QUANT,
     ):
       raise ValueError(
-          "expert_replicas_per_device > 0 does not yet support FP8 or quantized MoE GEMMs "
-          "(fp8_moe, fp8_moe_fake_quant, quantization, or te_gmm_quantization)."
+          f"expert_replicas_per_device > 0 does not support fp8_moe={self.fp8_moe} or "
+          f"te_gmm_quantization={self.te_gmm_quantization!r}."
       )
+    if self.quantization not in (None, QuantizationType.NONE, QuantizationType.TE_NO_QUANT):
+      # fp8_moe_fake_quant arrives at sparse_matmul as dense fake-dequantized weights; fp8_full
+      # replicates home-quantized codes and per-group scales for tokamax gmm_v2.
+      if not (self.quantization == QuantizationType.FP8_FULL and self.use_qwix_quantization):
+        raise ValueError(
+            "expert_replicas_per_device > 0 only supports quantization='fp8_full' with "
+            f"use_qwix_quantization=True, got quantization={self.quantization!r}, "
+            f"use_qwix_quantization={self.use_qwix_quantization}."
+        )
+      if not (self.use_tokamax_gmm and self.use_gmm_v2):
+        raise ValueError(
+            "expert_replicas_per_device > 0 with quantization='fp8_full' requires "
+            "use_tokamax_gmm=True and use_gmm_v2=True (per-group replica weight scales)."
+        )
+      if self.prefuse_moe_weights:
+        raise ValueError(
+            "expert_replicas_per_device > 0 with quantization='fp8_full' does not support prefuse_moe_weights."
+        )
+      if self.weight_sparsity_n and self.weight_sparsity_m:
+        raise ValueError("expert_replicas_per_device > 0 with quantization='fp8_full' does not support weight sparsity.")
     if not self.override_logical_axis_rules and not ep_enabled(self):
       raise ValueError("expert_replicas_per_device > 0 requires expert parallelism > 1.")
 
@@ -6039,6 +6620,32 @@ class MaxTextConfig(
           "do not pass several devices to a single process."
       )
 
+  def _validate_kvcache_quantization(self):
+    """Validates that quantize_kvcache is not combined with unsupported attention or cache settings."""
+    if not self.kv_quant_axis:
+      raise ValueError("`kv_quant_axis` cannot be empty when quantize_kvcache is True.")
+    unsupported = []
+    if self.use_chunked_prefill:
+      unsupported.append("use_chunked_prefill=True")
+    if self.use_ragged_attention:
+      unsupported.append("use_ragged_attention=True")
+    if self.attention_type == "mla" and not self.mla_naive_kvcache:
+      unsupported.append("attention_type='mla' with mla_naive_kvcache=False (latent KV cache)")
+    if self.moba:
+      unsupported.append("moba=True")
+    if self.attention_type == "compressed":
+      unsupported.append("attention_type='compressed'")
+    if self.dtype == DType.FLOAT16:
+      # Qwix computes K/V scales and QK^T in the activation dtype; in float16, small scales clamp to 1 and QK^T overflows.
+      unsupported.append("dtype='float16'")
+    if unsupported:
+      raise ValueError(f"quantize_kvcache=True does not support: {', '.join(unsupported)}.")
+    if self.attention in ("vllm_rpa", "vllm_batched_rpa"):
+      logger.warning(
+          "quantize_kvcache=True has no effect with attention=%s, which manages its own KV cache.",
+          self.attention,
+      )
+
   def _validate_te_comm_gemm_overlap(self):
     """Validates that te_comm_gemm_overlap is used with supported settings to enable TE Collective GEMM ops."""
     te_has_distributed_env = jax.local_device_count() == 1 and jax.distributed.is_initialized()
@@ -6127,6 +6734,133 @@ class MaxTextConfig(
       raise ValueError(f"{prefix} is not supported on GPU.")
     if self.shard_mode == ShardMode.EXPLICIT:
       raise ValueError(f"{prefix} does not support shard_mode='explicit'.")
+
+  @staticmethod
+  def _validate_tokamax_gdn(
+      cfg: Any,
+      gdn_context_parallel_size: int,
+      *,
+      is_packed: bool | None = None,
+  ) -> None:
+    """Validates Tokamax GatedDeltaNet (`use_tokamax_gdn` / `gdn_two_pass_bf16`) configuration constraints."""
+    if cfg.decoder_block not in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+      if cfg.use_tokamax_gdn:
+        raise ValueError("use_tokamax_gdn=True requires a GatedDeltaNet decoder_block ('qwen3_next' or 'qwen3_5').")
+      if cfg.gdn_two_pass_bf16:
+        raise ValueError("gdn_two_pass_bf16=True requires a GatedDeltaNet decoder_block ('qwen3_next' or 'qwen3_5').")
+      return
+    if not cfg.use_tokamax_gdn:
+      if cfg.gdn_two_pass_bf16:
+        raise ValueError("gdn_two_pass_bf16=True requires use_tokamax_gdn=True.")
+      return
+    if jax.numpy.dtype(cfg.dtype) not in (jax.numpy.bfloat16, jax.numpy.float32):
+      raise ValueError(f"use_tokamax_gdn=True requires dtype in ('bfloat16', 'float32'), got {cfg.dtype!r}.")
+    if int(cfg.gdn_key_head_dim) < 1 or int(cfg.gdn_key_head_dim) > 256 or int(cfg.gdn_value_head_dim) < 1:
+      raise ValueError(
+          "use_tokamax_gdn=True requires gdn_key_head_dim in [1, 256] and gdn_value_head_dim >= 1, "
+          f"got gdn_key_head_dim={cfg.gdn_key_head_dim}, gdn_value_head_dim={cfg.gdn_value_head_dim}."
+      )
+
+    cp_size = int(gdn_context_parallel_size)
+    num_k_heads = int(cfg.gdn_num_key_heads)
+    if cp_size > 1:
+      if cfg.gdn_cp_mode == "head":
+        use_head_cp, use_seq_cp = True, False
+      elif cfg.gdn_cp_mode == "seq":
+        use_head_cp, use_seq_cp = False, True
+      else:
+        use_head_cp = 1 < cp_size <= min(2, num_k_heads) and (num_k_heads % cp_size == 0)
+        use_seq_cp = not use_head_cp
+    else:
+      use_head_cp, use_seq_cp = False, False
+
+    packed_cfg = bool(cfg.packing) if is_packed is None else bool(is_packed)
+    allowed_chunk_sizes = (16, 32, 64, 128) if (packed_cfg or use_seq_cp) else (16, 32, 64, 128, 256, 512)
+    if cfg.gdn_chunk_size not in allowed_chunk_sizes:
+      mode_suffix = " when sequence packing or sequence-sharded CP is enabled" if (packed_cfg or use_seq_cp) else ""
+      raise ValueError(
+          f"use_tokamax_gdn=True requires gdn_chunk_size in {allowed_chunk_sizes}{mode_suffix}, "
+          f"got {cfg.gdn_chunk_size}."
+      )
+    if cfg.max_target_length > 0 and int(cfg.max_target_length) % int(cfg.gdn_chunk_size) != 0:
+      raise ValueError(
+          f"use_tokamax_gdn=True requires max_target_length ({cfg.max_target_length}) to be divisible by "
+          f"gdn_chunk_size ({cfg.gdn_chunk_size})."
+      )
+    if (
+        cfg.remat_policy == "custom"
+        and (cfg.scan_layers or cfg.scan_layers_per_stage)
+        and (
+            cfg.gdn == "offload"
+            or cfg.gdn_states == "offload"
+            or bool({"gdn", "gdn_states", "gdn_chunk_states"} & set(cfg.tensors_to_offload or ()))
+        )
+    ):
+      raise ValueError(
+          "use_tokamax_gdn=True does not yet support gdn='offload' or gdn_states='offload' when "
+          "remat_policy='custom' and scan_layers=True (or scan_layers_per_stage=True); "
+          "use 'remat' or 'device', or set scan_layers=False."
+      )
+    if use_head_cp:
+      if num_k_heads % cp_size != 0:
+        raise ValueError(
+            f"use_tokamax_gdn=True with head-sharded context parallelism requires gdn_num_key_heads "
+            f"({cfg.gdn_num_key_heads}) to be divisible by the GatedDeltaNet context-parallel size ({cp_size})."
+        )
+      tp_shards = (
+          max(1, int(cfg.ici_tensor_parallelism))
+          * max(1, int(cfg.dcn_tensor_parallelism))
+          * max(1, int(cfg.ici_tensor_sequence_parallelism))
+          * max(1, int(cfg.dcn_tensor_sequence_parallelism))
+      )
+      total_head_shards = tp_shards * cp_size
+      if num_k_heads % total_head_shards != 0:
+        raise ValueError(
+            f"use_tokamax_gdn=True with head-sharded context parallelism requires gdn_num_key_heads "
+            f"({cfg.gdn_num_key_heads}) to be divisible by total GatedDeltaNet head shards "
+            f"({total_head_shards} = tensor_parallelism {tp_shards} * context_parallelism {cp_size})."
+        )
+      if cfg.max_target_length > 0 and int(cfg.max_target_length) % cp_size != 0:
+        raise ValueError(
+            f"use_tokamax_gdn=True with head-sharded context parallelism requires max_target_length "
+            f"({cfg.max_target_length}) to be divisible by the GatedDeltaNet context-parallel size ({cp_size})."
+        )
+      if cfg.gdn_in_proj_kernel_order:
+        raise ValueError(
+            "gdn_in_proj_kernel_order=True is incompatible with head-sharded GDN context parallelism "
+            "(active when use_tokamax_gdn=True resolves to head-sharded CP)."
+        )
+    elif use_seq_cp:
+      active_cp_knobs = sum(
+          int(int(x) > 1)
+          for x in (
+              cfg.ici_context_parallelism,
+              cfg.dcn_context_parallelism,
+              cfg.ici_context_usp_ulysses_parallelism,
+              cfg.dcn_context_usp_ulysses_parallelism,
+          )
+      )
+      if active_cp_knobs > 1:
+        raise ValueError(
+            "use_tokamax_gdn=True with sequence-sharded context parallelism supports at most one active "
+            "context-parallel mesh axis among (ici_context_parallelism, dcn_context_parallelism, "
+            "ici_context_usp_ulysses_parallelism, dcn_context_usp_ulysses_parallelism), got "
+            f"({cfg.ici_context_parallelism}, {cfg.dcn_context_parallelism}, "
+            f"{cfg.ici_context_usp_ulysses_parallelism}, {cfg.dcn_context_usp_ulysses_parallelism})."
+        )
+      if int(cfg.gdn_key_head_dim) % 128 != 0 or int(cfg.gdn_value_head_dim) % 128 != 0:
+        raise ValueError(
+            "use_tokamax_gdn=True with sequence-sharded context parallelism requires gdn_key_head_dim and "
+            "gdn_value_head_dim to be multiples of 128, got "
+            f"gdn_key_head_dim={cfg.gdn_key_head_dim}, gdn_value_head_dim={cfg.gdn_value_head_dim}."
+        )
+      min_seq_multiple = cp_size * int(cfg.gdn_chunk_size)
+      if cfg.max_target_length > 0 and int(cfg.max_target_length) % min_seq_multiple != 0:
+        raise ValueError(
+            f"use_tokamax_gdn=True with sequence-sharded context parallelism requires max_target_length "
+            f"({cfg.max_target_length}) to be divisible by context_parallel_size * gdn_chunk_size "
+            f"({cp_size} * {cfg.gdn_chunk_size} = {min_seq_multiple})."
+        )
 
   def _validate_usp_context_parallelism(self):
     """Validates the USP (Ulysses over ring) context parallelism configuration."""
@@ -6294,6 +7028,27 @@ class MaxTextConfig(
             "use moe_x_sorted=remat."
         )
 
+  def validate_moe_sc_gather_reduce(self):
+    """Rejects moe_sc_gather_reduce on the MoE paths where it would have no effect."""
+    if self.moe_sc_gather_reduce:
+      if not self.sparse_matmul:
+        raise ValueError("moe_sc_gather_reduce=True requires sparse_matmul=True.")
+      if self.use_ring_of_experts and self.use_ragged_sort:
+        raise ValueError(
+            "moe_sc_gather_reduce=True has no effect with use_ring_of_experts=True and use_ragged_sort=True."
+        )
+      if self.moe_use_fused_gmm3d:
+        raise ValueError("moe_sc_gather_reduce=True has no effect with moe_use_fused_gmm3d=True.")
+      # moe.py takes the moe_sc_gather_reduce token gather and plain-sum combine before the TensorCore kernels.
+      if self.moe_tc_permute or self.moe_tc_combine:
+        raise ValueError("moe_sc_gather_reduce=True cannot be combined with moe_tc_permute or moe_tc_combine.")
+      # The kernel needs 2 * k to divide the SparseCore lane count (16 on TPU7x).
+      if self.num_experts_per_tok not in (1, 2, 4, 8):
+        max_logging.warning(
+            f"moe_sc_gather_reduce: num_experts_per_tok={self.num_experts_per_tok} is not supported by the SparseCore"
+            " gather-reduce kernel (top-k 1, 2, 4 or 8), so both top-k sums run on the TensorCore."
+        )
+
   def validate_moe_quantize_token_all_gather(self):
     """Validates that moe_quantize_token_all_gather is used with supported settings."""
     if self.moe_quantize_token_all_gather:
@@ -6397,7 +7152,7 @@ class MaxTextConfig(
     if not a2a_knobs:
       return
     for knob, method in a2a_knobs.items():
-      self._validate_a2a_quant_method(knob, method)
+      MaxTextConfig._validate_a2a_quant_method(knob, method)
     # The wire is dequantized right after the collective, so any gmm backend consumes it; te_moe_block has its own EP
     # path that never reaches these collectives.
     requirements = {
@@ -6422,6 +7177,49 @@ class MaxTextConfig(
             if k in ("moe_quantize_combine_bwd_method", "moe_quantize_dispatch_bwd_method")
         }
     )
+
+  def validate_moe_roe_packed_routing_gather(self: "MaxTextConfig | RLConfig"):
+    """Packed routing gather replaces the per-chunk local-routing all-gathers in Ring of Experts."""
+    if self.moe_roe_packed_routing_gather:
+      MoEGeneral._reject_unless(  # pylint: disable=protected-access
+          "moe_roe_packed_routing_gather=True",
+          [
+              (self.sparse_matmul, "sparse_matmul=True"),
+              (not self.te_moe_block, "te_moe_block=False"),
+              (self.use_ring_of_experts, "use_ring_of_experts=True"),
+              (self.moe_topk_before_ep_all_gather, "moe_topk_before_ep_all_gather=True"),
+              (not self.use_random_routing, "use_random_routing=False"),
+              (self.num_moe_emb_chunks <= 0, "num_moe_emb_chunks <= 0"),
+          ],
+      )
+
+  def validate_moe_ring_pipeline_and_row_major_rs(self: "MaxTextConfig | RLConfig"):
+    """Validates Ring-of-Experts chunk pipeline mode and row-major combine reduce-scatter options."""
+    if self.ring_of_experts_row_major_reduce_scatter:
+      MoEGeneral._reject_unless(  # pylint: disable=protected-access
+          "ring_of_experts_row_major_reduce_scatter=True",
+          [
+              (self.sparse_matmul, "sparse_matmul=True"),
+              (not self.te_moe_block, "te_moe_block=False"),
+              (self.use_ring_of_experts, "use_ring_of_experts=True"),
+              (not self.moe_combine_bwd_direct_qarray, "moe_combine_bwd_direct_qarray=False"),
+          ],
+      )
+    if self.moe_ring_pipeline_mode != "none":
+      reqs = [
+          (self.sparse_matmul, "sparse_matmul=True"),
+          (not self.te_moe_block, "te_moe_block=False"),
+          (self.use_ring_of_experts, "use_ring_of_experts=True"),
+          (self.num_moe_token_chunks > 1, "num_moe_token_chunks > 1"),
+          (not self.moe_chunk_barrier, "moe_chunk_barrier=False"),
+          (not self.moe_tc_ragged_weights_on_activation, "moe_tc_ragged_weights_on_activation=False"),
+          (not self.moe_bwd_prequant_before_unsort, "moe_bwd_prequant_before_unsort=False"),
+      ]
+      if self.moe_ring_pipeline_mode == "software_pipeline":
+        reqs.append((self.num_moe_emb_chunks <= 0, "num_moe_emb_chunks <= 0"))
+      MoEGeneral._reject_unless(  # pylint: disable=protected-access
+          f"moe_ring_pipeline_mode={self.moe_ring_pipeline_mode!r}", reqs
+      )
 
   @staticmethod
   def _apply_dense_grad_reduce(cfg: Any, *, require_rule: bool) -> None:
@@ -6527,6 +7325,13 @@ class MaxTextConfig(
       return yaml.safe_load(f) or {}
 
   @model_validator(mode="after")
+  def validate_moe_tier2_routing_options(self) -> "MaxTextConfig":
+    """Validates cross-mixin requirements for Ring-of-Experts and Tier-2 MoE routing options."""
+    self.validate_moe_roe_packed_routing_gather()
+    self.validate_moe_ring_pipeline_and_row_major_rs()
+    return self
+
+  @model_validator(mode="after")
   def validate_moe_qwag_sharding(self) -> "MaxTextConfig":
     """Validates the QWAG flags shard_embed_moe_on_fsdp / shard_exp_on_fsdp."""
     method = self.weight_quantization_calibration_method
@@ -6552,6 +7357,8 @@ class MaxTextConfig(
       if self.moe_use_fused_gmm3d:
         # The fused gmm3d kernels take only a static weight scale.
         unsupported.append("moe_use_fused_gmm3d")
+      if self.expert_replicas_per_device > 0:
+        unsupported.append("expert_replicas_per_device > 0")
       if self.moe_weight_quantization_granularity == "per_expert_channel":
         # Flat shards split experts; the gmm v1 dlhs takes only [1, 1, N] rhs scales, and with ring of experts the
         # gmm can get group sizes for all E experts, which the per-expert dlhs scaling does not handle.
@@ -6716,6 +7523,18 @@ class MaxTextConfig(
     return bool(getattr(lora, "enable_lora", False) or getattr(cfg, "enable_lora", False))
 
   @staticmethod
+  def validate_ce_bf16_logits_residual(cfg: Any) -> None:
+    """Fails a config where `ce_bf16_logits_residual=True` would be inexact or silently do nothing."""
+    if not cfg.ce_bf16_logits_residual:
+      return
+    if not cfg.cast_logits_to_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires cast_logits_to_fp32=True.")
+    elif cfg.logits_dot_in_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires logits_dot_in_fp32=False.")
+    elif cfg.num_vocab_tiling != 1:
+      raise ValueError("ce_bf16_logits_residual=True requires num_vocab_tiling=1.")
+
+  @staticmethod
   def validate_query_proj_kernel_gather_once(cfg: Any) -> None:
     """Fails a config on which query_proj_kernel_gather_once would not remove an all-gather from the backward.
 
@@ -6790,6 +7609,15 @@ class MaxTextConfig(
           f" 'save_out_proj', or 'custom' with query_proj='remat'), got remat_policy={cfg.remat_policy!r}"
           f" (query_proj={cfg.query_proj!r}): when the projection is saved or not rematerialized the backward already"
           " gathers the kernel once, and the option would only keep the gathered kernel alive longer."
+      )
+
+  @staticmethod
+  def validate_scan_remat_prevent_cse(cfg: Any) -> None:
+    """Fails a config where `scan_remat_prevent_cse=True` would silently do nothing."""
+    if cfg.scan_remat_prevent_cse and not cfg.scan_layers:
+      raise ValueError(
+          "scan_remat_prevent_cse=True requires scan_layers=True: it only applies to the remat of the scanned decoder"
+          " layer stack (unscanned layers already follow should_prevent_cse_in_remat)."
       )
 
   @staticmethod
@@ -7390,6 +8218,7 @@ class MaxTextConfig(
           "mlpwi",
           "moe_mlpwi_0",
           "moe_x_sorted",
+          "moe_routed_output",
           "moe_routing_maps",
           "moe_packed_routing_maps",
           "moe_tc_routing_checkpoint",
@@ -7454,7 +8283,7 @@ class MaxTextConfig(
         )
 
     if self.pipeline_parallel_layers == -1:
-      if self.decoder_block == DecoderBlockType.DEEPSEEK:
+      if self.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5):
         moe_layers = self.num_decoder_layers - self.first_num_dense_layers
         self.pipeline_parallel_layers = moe_layers
       else:
@@ -7466,6 +8295,8 @@ class MaxTextConfig(
         prefetch_fsdp_weights=self.prefetch_fsdp_weights,
         using_pipeline_parallelism=bool(self.using_pipeline_parallelism),
     )
+    _resolve_prune_shared_indexers(self)
+    _validate_index_share(self)
     if self.using_pipeline_parallelism:
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
       if self.num_pipeline_repeats == -1:
@@ -7938,6 +8769,15 @@ class MaxTextConfig(
         not isinstance(self.sliding_window_size, int) or self.sliding_window_size <= 0
     ):
       raise ValueError("`sliding_window_size` must be an integer > 0 for 'local_sliding' attention.")
+    if self.attention_type == AttentionType.FULL.value and self.attention in (
+        "cudnn_flash_te",
+        "cudnn_flash_jax",
+    ):
+      raise ValueError(
+          "attention_type='full' (bidirectional non-causal attention) is not supported with "
+          f"attention={self.attention!r}, which always applies a causal mask. "
+          "Use attention='dot_product' or attention='flash' (or attention_type='global' for causal attention)."
+      )
     if self.attention_type == AttentionType.BLOCK_DIFFUSION.value:
       if self.packing:
         # Document-local block origins inside a packed sequence are not tracked
@@ -7985,8 +8825,8 @@ class MaxTextConfig(
       if self.block_diffusion_canvas_policy == "seed_and_mask" and self.causal_block_size < 2:
         raise ValueError("`block_diffusion_canvas_policy='seed_and_mask'` requires `causal_block_size >= 2`.")
     _validate_weight_planner(self)
-    if self.quantize_kvcache and not self.kv_quant_axis:
-      raise ValueError("`kv_quant_axis` cannot be empty when quantize_kvcache is True.")
+    if self.quantize_kvcache:
+      self._validate_kvcache_quantization()
     if self.mtp_reuse_input_embedding and self.use_multimodal:
       raise ValueError("`mtp_reuse_input_embedding` does not support multimodal inputs.")
     if self.mtp_norm_main_hidden_state:
@@ -8098,14 +8938,16 @@ class MaxTextConfig(
           )
       if self.decoder_block == DecoderBlockType.GPT_OSS and not self.sparse_matmul and self.capacity_factor != -1:
         raise ValueError("GPT-OSS MoE only supports dropless (capacity_factor=-1) with dense matmul.")
-      if (
-          self.routed_bias
-          and self.routed_bias_update_rate > 0.0
-          and self.decoder_block not in (DecoderBlockType.DEEPSEEK, DecoderBlockType.DEEPSEEK4)
-      ):
-        raise ValueError("Loss-free load balancing is only supported for the DeepSeek decoder block.")
+      validate_loss_free_load_balancing(self)
       if self.te_moe_block and not self.sparse_matmul:
         raise ValueError("te_moe_block=True requires sparse_matmul=True.")
+      # te_moe_block returns from RoutedMoE.__call__ before the checkpoint_name("moe_routed_output") tag, so a
+      # non-remat moe_routed_output would be silently ignored there.
+      if self.te_moe_block and self.moe_routed_output != RematLocation.REMAT:
+        raise ValueError(
+            f"moe_routed_output={RematLocation(self.moe_routed_output).value} is not supported with te_moe_block=True,"
+            " whose output is not tagged; use moe_routed_output=remat."
+        )
       if self.te_moe_quantize_before_fsdp_all_gather:
         if not self.te_moe_block or self.te_gmm_quantization != TEGroupedGemmQuantizationType.TE_MXFP8:
           raise ValueError(
@@ -8149,6 +8991,7 @@ class MaxTextConfig(
     _validate_moe_unsliced_prefused_wi(self)
     self.validate_num_moe_emb_chunks()
     self.validate_moe_quantize_token_all_gather()
+    self.validate_moe_sc_gather_reduce()
     self.validate_moe_topk_before_ep_all_gather()
     self.validate_moe_tc_routing_offload_free()
     self.validate_moe_quantize_combine_bwd_method()
@@ -8247,6 +9090,7 @@ class MaxTextConfig(
           "gemma3",
           "gemma4",
           "gemma4_small",
+          "hy4",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(
@@ -8438,13 +9282,13 @@ class MaxTextConfig(
         raise ValueError("TPU Ulysses attention requires use_jax_splash=False.")
       if self.use_indexer:
         raise ValueError("TPU Ulysses attention does not support sparse indexer masks.")
-      if self.attention_type != "global":
-        raise ValueError("TPU Ulysses attention is initially supported only for global causal attention.")
+      if self.attention_type not in ("global", "full"):
+        raise ValueError("TPU Ulysses attention supports only global causal or full attention.")
       if self.context_parallel_load_balance:
         raise ValueError(
             "TPU Ulysses attention requires context_parallel_load_balance=False: after the all-to-all every device "
             "attends over the full sequence in natural order, so the load-balancing reorder is unnecessary and "
-            "would corrupt the causal mask."
+            "would corrupt sequence ordering."
         )
       if self.use_ragged_attention:
         raise ValueError("TPU Ulysses attention does not support ragged attention.")
@@ -8565,6 +9409,7 @@ class MaxTextConfig(
             "reorder because it rebuilds the causal mask from positions; a recurrence cannot. The run still trains "
             "and the loss still falls, so set this explicitly rather than relying on the failure being visible."
         )
+      self._validate_tokamax_gdn(self, gdn_context_parallel_size)
       if self.gdn_cp_mode == "head" and gdn_context_parallel_size > 1:
         if int(self.gdn_num_key_heads) % int(gdn_context_parallel_size) != 0:
           raise ValueError(
@@ -8592,6 +9437,7 @@ class MaxTextConfig(
             "and with packing=False GatedDeltaNet ignores their segment IDs in training."
         )
     else:
+      self._validate_tokamax_gdn(self, 1)
       if self.partial_rotary_factor is not None and self.partial_rotary_factor != 1.0:
         raise ValueError("`partial_rotary_factor` is only effective when `decoder_block` is set to 'qwen3_next'.")
       if (
@@ -8690,6 +9536,7 @@ class MaxTextConfig(
     if self.opt_type == "muon" and self.decoder_block not in [
         DecoderBlockType.DEEPSEEK,
         DecoderBlockType.DEEPSEEK4,
+        DecoderBlockType.DEEPSEEK41,
         DecoderBlockType.QWEN3,
         DecoderBlockType.QWEN3_MOE,
         DecoderBlockType.QWEN3_CUSTOM_MOE,
@@ -8872,9 +9719,10 @@ class MaxTextConfig(
     if self.use_gmm_v2_heuristic_tiling and not self.use_gmm_v2:
       raise ValueError("`use_gmm_v2_heuristic_tiling=True` requires `use_gmm_v2=True`.")
 
-    for val in self.compress_ratios:
-      if val != 0 and val < 4:
-        raise ValueError(f"compress_ratio must be 0 (disabled) or >= 4, got {val}")
+    _validate_moe_tc_kernels(self)
+
+    validate_compress_ratios(self)
+    validate_deepseek41(self)
 
     if self.num_kv_shared_layers > 0:
       if self.fused_qkv:
@@ -8909,6 +9757,8 @@ class MaxTextConfig(
           "moe_bwd_prequant_before_unsort=True requires moe_tc_ragged_3d_dispatch=True and"
           " moe_tc_ragged_weights_on_activation=True."
       )
+    if self.moe_fold_expert_scale_into_wo and not self.sparse_matmul:
+      raise ValueError("moe_fold_expert_scale_into_wo=True requires sparse_matmul=True.")
     if self.moe_combine_bwd_direct_qarray and not self.moe_bwd_prequant_before_unsort:
       raise ValueError("moe_combine_bwd_direct_qarray=True requires moe_bwd_prequant_before_unsort=True.")
     if self.moe_bwd_prequant_before_unsort and self.quantization:
@@ -9142,8 +9992,10 @@ class MaxTextConfig(
       raise ValueError(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
+    self.validate_ce_bf16_logits_residual(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
+    self.validate_scan_remat_prevent_cse(self)
     return self
 
 
@@ -9169,6 +10021,7 @@ class RLConfig(
     MoBa,
     MlaAttention,
     CompressedAttention,
+    DeepSeek41,
     AttentionIndexer,
     SplashAttention,
     Qwen3Next,
@@ -9382,6 +10235,9 @@ class RLConfig(
     if model_name is None:
       raise ValueError("model_name is not set. Please pass model_name in your command.")
     _validate_moe_unsliced_prefused_wi(self)
+    _validate_moe_tc_kernels(self)
+    MaxTextConfig.validate_moe_roe_packed_routing_gather(self)
+    MaxTextConfig.validate_moe_ring_pipeline_and_row_major_rs(self)
 
     # With sequence packing on, a maximal sequence (prompt cap + generation
     # cap = max_target_length) must fit in one packed row. Tunix checks this
@@ -9393,18 +10249,23 @@ class RLConfig(
           f"max_target_length ({self.max_target_length}) when sequence packing is enabled."
       )
     if self.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
-      if not self.packing and self.max_seq_token_per_tpu > 0:
-        raise ValueError(
-            f"GatedDeltaNet ({self.decoder_block.value}) with max_seq_token_per_tpu > 0 requires packing=True: "
-            "packed rows hold several sequences, and with packing=False GatedDeltaNet ignores their segment IDs "
-            "in training."
-        )
       gdn_context_parallel_size = (
           self.ici_context_parallelism
           * self.dcn_context_parallelism
           * self.ici_context_usp_ulysses_parallelism
           * self.dcn_context_usp_ulysses_parallelism
       )
+      MaxTextConfig._validate_tokamax_gdn(  # pylint: disable=protected-access
+          self,
+          gdn_context_parallel_size,
+          is_packed=bool(self.packing or self.max_seq_token_per_tpu > 0),
+      )
+      if not self.packing and self.max_seq_token_per_tpu > 0:
+        raise ValueError(
+            f"GatedDeltaNet ({self.decoder_block.value}) with max_seq_token_per_tpu > 0 requires packing=True: "
+            "packed rows hold several sequences, and with packing=False GatedDeltaNet ignores their segment IDs "
+            "in training."
+        )
       if self.gdn_cp_mode == "head" and gdn_context_parallel_size > 1:
         if int(self.gdn_num_key_heads) % int(gdn_context_parallel_size) != 0:
           raise ValueError(
@@ -9420,18 +10281,24 @@ class RLConfig(
             "gdn_in_proj_kernel_order=True is incompatible with gdn_cp_mode='head' when context parallelism > 1."
         )
       MaxTextConfig._validate_gdn_projection_quantization(self)  # pylint: disable=protected-access
-    elif (
-        self.gdn_in_proj_kernel_order
-        or self.gdn_out_proj_token_minor
-        or self.gdn_gated_norm_layout != "auto"
-        or self.gdn_fp8_projections
-        or not self.gdn_pin_in_proj_output_layout
-    ):
-      raise ValueError(
-          "GatedDeltaNet projection/norm layout options (gdn_in_proj_kernel_order, gdn_out_proj_token_minor, "
-          "gdn_gated_norm_layout, gdn_fp8_projections, gdn_pin_in_proj_output_layout) require a GatedDeltaNet "
-          "decoder_block ('qwen3_next' or 'qwen3_5')."
+    else:
+      MaxTextConfig._validate_tokamax_gdn(  # pylint: disable=protected-access
+          self,
+          1,
+          is_packed=bool(self.packing or self.max_seq_token_per_tpu > 0),
       )
+      if (
+          self.gdn_in_proj_kernel_order
+          or self.gdn_out_proj_token_minor
+          or self.gdn_gated_norm_layout != "auto"
+          or self.gdn_fp8_projections
+          or not self.gdn_pin_in_proj_output_layout
+      ):
+        raise ValueError(
+            "GatedDeltaNet projection/norm layout options (gdn_in_proj_kernel_order, gdn_out_proj_token_minor, "
+            "gdn_gated_norm_layout, gdn_fp8_projections, gdn_pin_in_proj_output_layout) require a GatedDeltaNet "
+            "decoder_block ('qwen3_next' or 'qwen3_5')."
+        )
 
     # Set tokenizer_path based on model_name if not explicitly provided.
     tokenizer_path = getattr(self, "tokenizer_path", None)
@@ -9444,6 +10311,11 @@ class RLConfig(
             "model_name not found in HF_IDS in maxtext/src/maxtext/utils/globals.py. \
           Please pass tokenizer_path in your command."
         )
+
+    # Shared with MaxTextConfig.set_derived_values_and_validate (this class does not inherit it).
+    validate_loss_free_load_balancing(self)
+    validate_compress_ratios(self)
+    validate_deepseek41(self)
 
     if self.optimizer_memory_host_offload:
       raise ValueError(
@@ -9551,6 +10423,9 @@ class RLConfig(
     self.num_decoder_layers = int((2**layer_scale) * self.base_num_decoder_layers)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access
+    _resolve_prune_shared_indexers(self)
+    _validate_index_share(self)
+    validate_loss_free_load_balancing(self)
 
     # Mirror into internal MaxText fields for backward compatibility.
     train_micro_batch_size = getattr(self.dataset, "train_micro_batch_size", -1)
@@ -9569,6 +10444,7 @@ class RLConfig(
           "mlpwi",
           "moe_mlpwi_0",
           "moe_x_sorted",
+          "moe_routed_output",
           "moe_routing_maps",
           "moe_packed_routing_maps",
           "moe_tc_routing_checkpoint",
@@ -9618,6 +10494,8 @@ class RLConfig(
         using_pipeline_parallelism=self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1,
     )
     MaxTextConfig._validate_context_parallel_attention_load_balance(self)  # pylint: disable=protected-access
+    MaxTextConfig.validate_moe_quantize_combine_bwd_method(self)
+    MaxTextConfig.validate_moe_quantize_a2a_methods(self)
 
     def get_parallelism_map(prefix: str) -> dict[str, int]:
       return {
@@ -9647,6 +10525,8 @@ class RLConfig(
     dcn_map = get_parallelism_map("dcn")
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
 
+    MaxTextConfig.validate_ce_bf16_logits_residual(self)
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
+    MaxTextConfig.validate_scan_remat_prevent_cse(self)
     return self

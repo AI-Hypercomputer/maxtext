@@ -34,6 +34,7 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import (
     Profiler,
     _restored_component,
     _to_int_path,
+    load_conditioning_image,
     profiler_enabled,
 )
 from maxtext.m3.models.diffuser_schedulers.scheduling_unipc_multistep import FlaxUniPCMultistepScheduler, UniPCMultistepSchedulerState
@@ -43,6 +44,7 @@ from maxtext.m3.models.wan import (
     WAN_MESH_AXES,
     AutoencoderKLWan,
     AutoencoderKLWanCache,
+    CLIPVisionModel,
     UMT5EncoderModel,
     WanModel,
     WanSharding,
@@ -58,14 +60,6 @@ from transformers import AutoTokenizer
 import html
 import re
 from transformers import CLIPImageProcessor
-
-try:
-  from transformers.models.clip.modeling_flax_clip import FlaxCLIPVisionModel
-except ModuleNotFoundError:
-  try:
-    from transformers import FlaxCLIPVisionModel
-  except ImportError:
-    FlaxCLIPVisionModel = None
 import PIL
 
 # Params whose path matches any of these keywords are kept in float32 by
@@ -409,6 +403,12 @@ def text_encoder_forward_pass(graphdef, state, input_ids, attention_mask):
   return jnp.where(valid[..., None], prompt_embeds, 0).astype(jnp.float32)
 
 
+@partial(jax.jit, static_argnums=(0,))
+def image_encoder_forward_pass(graphdef, state, pixel_values):
+  """CLIPVisionModel penultimate hidden state in float32 (as diffusers' `WanImageToVideoPipeline.encode_image`)."""
+  return nnx.merge(graphdef, state)(pixel_values, output_hidden_states=True).hidden_states[-2].astype(jnp.float32)
+
+
 class WanPipeline(DiffusionPipeline):
   r"""Pipeline for text-to-video generation using Wan.
 
@@ -437,7 +437,7 @@ class WanPipeline(DiffusionPipeline):
       mesh: Mesh,
       config: DiffusionConfig,
       image_processor: Optional[CLIPImageProcessor] = None,
-      image_encoder: Optional[FlaxCLIPVisionModel] = None,
+      image_encoder: Optional[CLIPVisionModel] = None,
       **kwargs,
   ):
     self.tokenizer = tokenizer
@@ -461,12 +461,22 @@ class WanPipeline(DiffusionPipeline):
     else:
       self.vae_scale_factor_temporal = 4
       self.vae_scale_factor_spatial = 8
-    self.video_processor = VaeVideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)  # For i2v tasks to be added.
+    self.video_processor = VaeVideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)  # Resizes I2V images.
 
     self.p_run_inference = None
     # encode_prompt result cache: same-prompt calls (warmup + real run,
     # repeated serving requests) skip the text encoder.
     self._prompt_embeds_cache = {}
+    # `config.image_path` -> loaded I2V conditioning image, so warmup, generation and profiling calls load (or
+    # download) it once per pipeline.
+    self._conditioning_image_cache = {}
+
+  def _conditioning_image(self) -> Optional[PIL.Image.Image]:
+    """The I2V conditioning image from `config.image_path` (None when it is empty), loaded once per pipeline."""
+    image_path = self.config.image_path
+    if image_path and image_path not in self._conditioning_image_cache:
+      self._conditioning_image_cache[image_path] = load_conditioning_image(self.config)
+    return self._conditioning_image_cache.get(image_path)
 
   def _align_video_size(self, height: int, width: int) -> Tuple[int, int]:
     """Rounds `height` / `width` down to multiples of `vae_scale_factor_spatial * transformer patch size`.
@@ -494,9 +504,19 @@ class WanPipeline(DiffusionPipeline):
       width: int = 832,
       prompt_embeds: Optional[jax.Array] = None,
       negative_prompt_embeds: Optional[jax.Array] = None,
+      image: Optional[PipelineImageInput] = None,
+      image_embeds: Optional[jax.Array] = None,
       **kwargs,
   ):
     """Validate user-facing pipeline inputs and shape contracts."""
+    if self.config.model_type == "I2V":
+      if image is None:
+        # `image_embeds` only replaces the CLIP encoding; the first-frame VAE condition still needs the image.
+        raise ValueError(
+            "model_type 'I2V' needs `image` (also when `image_embeds` is given): its VAE latents condition the first frame."
+        )
+    elif image is not None or image_embeds is not None:
+      raise ValueError(f"`image` / `image_embeds` are only used for model_type 'I2V', got '{self.config.model_type}'.")
     if prompt is not None and prompt_embeds is not None:
       raise ValueError(
           f"Cannot forward both `prompt`: {prompt} and `prompt_embeds`:"
@@ -535,7 +555,7 @@ class WanPipeline(DiffusionPipeline):
     pass.
     """
     te_params, te_config = _restored_component(restored_checkpoint, "text_encoder", UMT5EncoderModel)
-    dtype = jnp.dtype(getattr(config, "text_encoder_dtype", "float32"))
+    dtype = jnp.dtype(config.text_encoder_dtype)
 
     def create_model(rngs: nnx.Rngs):
       return UMT5EncoderModel(
@@ -547,35 +567,50 @@ class WanPipeline(DiffusionPipeline):
           rngs=rngs,
       )
 
-    # 1. eval shape (no weights allocated), 2. the params' shardings on `mesh`, 3. place the checkpoint params.
-    text_encoder = nnx.eval_shape(create_model, rngs=rngs)
-    graphdef, state, rest_of_state = nnx.split(text_encoder, nnx.Param, ...)
-    check_text_encoder_sharding(mesh, text_encoder)
+    text_encoder, num_bytes, seconds = cls._load_nnx_component(
+        "text_encoder", create_model, te_params, dtype, mesh, rngs, check_sharding=check_text_encoder_sharding
+    )
+    max_logging.log(
+        f"Text encoder ({num_bytes / 2**30:.1f} GiB {dtype.name}, heads sharded as"
+        f" {text_encoder.sharding('heads', ('heads',))}) on device in {seconds:.1f}s"
+    )
+    return text_encoder
+
+  @classmethod
+  def _load_nnx_component(
+      cls, component: str, create_model, params, dtype, mesh: Mesh, rngs: nnx.Rngs, check_sharding=None
+  ):
+    """Builds an NNX module from a converted checkpoint's `<component>_state` directly onto `mesh`.
+
+    1. `nnx.eval_shape(create_model)` (no weights allocated), 2. the params' shardings on `mesh` from the module's
+    logical annotations (replicated when it has none), 3. one batched `device_put` of the checkpoint params cast to
+    `dtype`. Raises if the checkpoint and the module disagree on any param. Returns (module, param bytes, seconds).
+    """
+    module = nnx.eval_shape(create_model, rngs=rngs)
+    graphdef, state, rest_of_state = nnx.split(module, nnx.Param, ...)
+    if check_sharding is not None:
+      check_sharding(mesh, module)
     shardings = dict(nnx.to_flat_state(state_shardings(state, mesh)))
     state = dict(nnx.to_flat_state(state))
 
     t_start = time.perf_counter()
     paths, values = [], []
-    for path, val in flax.traverse_util.flatten_dict(te_params).items():
+    for path, val in flax.traverse_util.flatten_dict(params).items():
       path = _to_int_path(path[:-1] if path[-1] == "value" else path)
       if path not in state:
-        raise ValueError(f"Checkpoint text_encoder param {path} is not a UMT5EncoderModel param.")
+        raise ValueError(f"Checkpoint {component} param {path} is not a {type(module).__name__} param.")
       paths.append(path)
       values.append(np.asarray(val).astype(dtype, copy=False))
     if len(paths) != len(state):
       missing = sorted(set(state) - set(paths))
-      raise ValueError(f"Checkpoint text_encoder_state misses {len(missing)} params, e.g. {missing[:3]}.")
+      raise ValueError(f"Checkpoint {component}_state misses {len(missing)} params, e.g. {missing[:3]}.")
     with _DEVICE_PUT_LOCK:  # Do not interleave with a concurrent transformer transfer.
       arrays = jax.device_put(values, [shardings[path].value for path in paths])
       jax.block_until_ready(arrays)
     for path, array in zip(paths, arrays):
       state[path].value = array
     num_bytes = sum(v.nbytes for v in values)
-    max_logging.log(
-        f"Text encoder ({num_bytes / 2**30:.1f} GiB {dtype.name}, heads sharded as"
-        f" {text_encoder.sharding('heads', ('heads',))}) on device in {time.perf_counter() - t_start:.1f}s"
-    )
-    return nnx.merge(graphdef, nnx.from_flat_state(state), rest_of_state)
+    return nnx.merge(graphdef, nnx.from_flat_state(state), rest_of_state), num_bytes, time.perf_counter() - t_start
 
   @classmethod
   def load_tokenizer(cls, config: DiffusionConfig):
@@ -587,20 +622,37 @@ class WanPipeline(DiffusionPipeline):
     return tokenizer
 
   @classmethod
-  def load_image_encoder(cls, config: DiffusionConfig):
-    """Load the CLIP image processor and Flax CLIP vision encoder (WAN 2.1 I2V)."""
+  def load_image_encoder(
+      cls,
+      mesh: Mesh,
+      rngs: nnx.Rngs,
+      config: DiffusionConfig,
+      restored_checkpoint=None,
+  ) -> Tuple[CLIPImageProcessor, CLIPVisionModel]:
+    """Load the CLIP image processor and NNX CLIP vision encoder (WAN 2.1 I2V) from the checkpoint onto `mesh`.
+
+    The encoder runs in `image_encoder_dtype` (float32 by default, like the text encoder) at `Precision.HIGHEST`.
+    """
     image_processor = CLIPImageProcessor.from_pretrained(
         config.pretrained_model_name_or_path, subfolder="image_processor"
     )
-    try:
-      image_encoder = FlaxCLIPVisionModel.from_pretrained(
-          config.pretrained_model_name_or_path,
-          subfolder="image_encoder",
-          dtype=jnp.float32,
+
+    ie_params, ie_config = _restored_component(restored_checkpoint, "image_encoder", CLIPVisionModel)
+    dtype = jnp.dtype(config.image_encoder_dtype)
+
+    def create_model(rngs: nnx.Rngs):
+      return CLIPVisionModel(
+          **ie_config,
+          dtype=dtype,
+          weights_dtype=dtype,
+          precision=jax.lax.Precision.HIGHEST,
+          rngs=rngs,
       )
-    except Exception as e:
-      max_logging.error(f"Failed to load FlaxCLIPVisionModel: {e}")
-      raise
+
+    image_encoder, num_bytes, seconds = cls._load_nnx_component(
+        "image_encoder", create_model, ie_params, dtype, mesh, rngs
+    )
+    max_logging.log(f"Image encoder ({num_bytes / 2**30:.1f} GiB {dtype.name}) on device in {seconds:.1f}s")
     return image_processor, image_encoder
 
   @classmethod
@@ -697,10 +749,11 @@ class WanPipeline(DiffusionPipeline):
     if not isinstance(image, list):
       image = [image]
     image_inputs = self.image_processor(images=image, return_tensors="np")
-    pixel_values = jnp.array(image_inputs.pixel_values)
+    pixel_values = jnp.asarray(image_inputs.pixel_values, dtype=jnp.float32)
 
-    image_encoder_output = self.image_encoder(pixel_values, output_hidden_states=True)
-    image_embeds = image_encoder_output.hidden_states[-2]
+    graphdef, state = nnx.split(self.image_encoder)
+    with jax.set_mesh(self.mesh):
+      image_embeds = image_encoder_forward_pass(graphdef, state, pixel_values)
 
     image_embeds = jnp.repeat(image_embeds, num_videos_per_prompt, axis=0)
     return image_embeds
@@ -818,87 +871,70 @@ class WanPipeline(DiffusionPipeline):
   def prepare_latents(
       self,
       batch_size: int,
-      vae_scale_factor_temporal: int,
-      vae_scale_factor_spatial: int,
       height: int = 480,
       width: int = 832,
       num_frames: int = 81,
       num_channels_latents: int = 16,
-  ):
-    """Sample initial Gaussian latents (B, C, T', H', W') from config.seed."""
-    rng = jax.random.key(self.config.seed)
-    num_latent_frames = (num_frames - 1) // vae_scale_factor_temporal + 1
-    shape = (
-        batch_size,
-        num_channels_latents,
-        num_latent_frames,
-        int(height) // vae_scale_factor_spatial,
-        int(width) // vae_scale_factor_spatial,
-    )
-    latents = jax.random.normal(rng, shape=shape, dtype=jnp.float32)
+      latents: Optional[jax.Array] = None,
+      image: Optional[jax.Array] = None,
+      last_image: Optional[jax.Array] = None,
+      dtype: Optional[jnp.dtype] = None,
+      trace: Optional[dict] = None,
+  ) -> Tuple[jax.Array, Optional[jax.Array]]:
+    """Initial latents and, for I2V, the conditioning latents.
 
-    return latents
+    Returns (latents, condition). `latents` is Gaussian noise [B, C, F', H', W'] from `config.seed` (or the given
+    `latents`, in float32). `condition` comes from `prepare_i2v_condition` when `image` is given (Wan 2.1 I2V), else
+    it is None (T2V).
+    """
+    num_latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1
+    latent_height = int(height) // self.vae_scale_factor_spatial
+    latent_width = int(width) // self.vae_scale_factor_spatial
+    shape = (batch_size, num_channels_latents, num_latent_frames, latent_height, latent_width)
+    if latents is None:
+      latents = jax.random.normal(jax.random.key(self.config.seed), shape=shape, dtype=jnp.float32)
+    else:
+      latents = latents.astype(jnp.float32)
+    condition = None
+    if image is not None:
+      condition = self.prepare_i2v_condition(image, batch_size, num_frames, dtype, last_image=last_image, trace=trace)
+    return latents, condition
 
-  def prepare_latents_i2v_base(
+  def prepare_i2v_condition(
       self,
       image: jax.Array,
+      batch_size: int,
       num_frames: int,
       dtype: jnp.dtype,
       last_image: Optional[jax.Array] = None,
       trace: Optional[dict] = None,
-  ) -> Tuple[jax.Array, jax.Array]:
-    """Encodes the initial image(s) into latents to be used as conditioning.
+  ) -> jax.Array:
+    """Wan 2.1 I2V condition [B, 4 + C, F', H', W'], concatenated with the noise latents as the transformer input.
 
-    Returns:
-        latent_condition: The VAE encoded latents of the image(s).
-        video_condition: The input to the VAE.
+    It is a 4-channel temporal mask (1 on the conditioning frame(s)) plus the VAE latents of a video that holds the
+    image as its first frame (and `last_image` as its last, if given) with zeros in between. `image` / `last_image`
+    are [B, 3, H, W] (or [1, 3, H, W], broadcast to `batch_size`), already resized to `_align_video_size(...)`
+    (`_prepare_model_inputs` does this).
+
+    Shape example in the comments: Wan 2.1 (temporal x4, spatial x8, C = 16), 480x832, 81 frames, B = 1.
     """
-    # TODO(i2v): not wired to an entry point yet; the I2V caller must resize `image` to `_align_video_size(...)`.
     height, width = image.shape[-2:]
-    image = image[:, :, jnp.newaxis, :, :]  # [B, C, 1, H, W]
+    image = image[:, :, jnp.newaxis, :, :]  # [1, 3, 480, 832] -> [1, 3, 1, 480, 832]
 
+    # Conditioning video: the image(s) at the ends, zeros in between -> [1, 3, 81, 480, 832].
     if last_image is None:
-      video_condition = jnp.concatenate(
-          [
-              image,
-              jnp.zeros(
-                  (
-                      image.shape[0],
-                      image.shape[1],
-                      num_frames - 1,
-                      height,
-                      width,
-                  ),
-                  dtype=image.dtype,
-              ),
-          ],
-          axis=2,
-      )
+      zeros = jnp.zeros((image.shape[0], image.shape[1], num_frames - 1, height, width), dtype=image.dtype)
+      video_condition = jnp.concatenate([image, zeros], axis=2)
     else:
-      last_image = last_image[:, :, jnp.newaxis, :, :]
-      video_condition = jnp.concatenate(
-          [
-              image,
-              jnp.zeros(
-                  (
-                      image.shape[0],
-                      image.shape[1],
-                      num_frames - 2,
-                      height,
-                      width,
-                  ),
-                  dtype=image.dtype,
-              ),
-              last_image,
-          ],
-          axis=2,
-      )
+      zeros = jnp.zeros((image.shape[0], image.shape[1], num_frames - 2, height, width), dtype=image.dtype)
+      video_condition = jnp.concatenate([image, zeros, last_image[:, :, jnp.newaxis, :, :]], axis=2)
 
     vae_dtype = getattr(self.vae, "dtype", jnp.float32)
     video_condition = video_condition.astype(vae_dtype)
     t_vae_encode_start = time.perf_counter()
     with jax.set_mesh(self.vae_mesh):
       graphdef, state, rest_of_state = nnx.split(self.vae, nnx.Param, ...)
+      # Channel-last VAE latents: [1, 21, 60, 104, 16] (frames 1 + 80 / 4, H / 8, W / 8, C).
       encoded_output = vae_encode_pass(graphdef, state, rest_of_state, video_condition)
       if hasattr(encoded_output, "block_until_ready"):
         encoded_output.block_until_ready()
@@ -906,14 +942,30 @@ class WanPipeline(DiffusionPipeline):
     if trace is not None:
       trace["vae_encode"] = time.perf_counter() - t_vae_encode_start
 
-    # Normalize latents
+    # Normalize with the VAE latent stats, then channel-first like the noise: -> [1, 16, 21, 60, 104].
     latents_mean = jnp.array(self.vae.latents_mean).reshape(1, 1, 1, 1, self.vae.z_dim)
     latents_std = jnp.array(self.vae.latents_std).reshape(1, 1, 1, 1, self.vae.z_dim)
-    latent_condition = encoded_output
-    latent_condition = latent_condition.astype(dtype)
+    latent_condition = encoded_output.astype(dtype)
     latent_condition = (latent_condition - latents_mean) / latents_std
+    latent_condition = jnp.transpose(latent_condition, (0, 4, 1, 2, 3))
+    if latent_condition.shape[0] == 1 and batch_size > 1:  # one image shared by the whole batch
+      latent_condition = jnp.repeat(latent_condition, batch_size, axis=0)
+    latent_height, latent_width = latent_condition.shape[-2:]
 
-    return latent_condition, video_condition
+    # Temporal mask per pixel frame: 1 on the conditioning frame(s), 0 elsewhere -> [1, 1, 81, 60, 104].
+    mask_lat_size = jnp.ones((batch_size, 1, num_frames, latent_height, latent_width), dtype=dtype)
+    if last_image is None:
+      mask_lat_size = mask_lat_size.at[:, :, 1:].set(0.0)
+    else:
+      mask_lat_size = mask_lat_size.at[:, :, 1:-1].set(0.0)
+    # The VAE packs frame 0 alone and every following 4 frames into one latent frame; repeat frame 0 x4 so that each
+    # latent frame gets 4 mask values: [1, 1, 81, ...] -> [1, 1, 84, ...] -> [1, 21, 4, 60, 104] -> [1, 4, 21, 60, 104].
+    first_frame_mask = jnp.repeat(mask_lat_size[:, :, 0:1], self.vae_scale_factor_temporal, axis=2)
+    mask_lat_size = jnp.concatenate([first_frame_mask, mask_lat_size[:, :, 1:]], axis=2)
+    mask_lat_size = mask_lat_size.reshape(batch_size, -1, self.vae_scale_factor_temporal, latent_height, latent_width)
+    mask_lat_size = jnp.transpose(mask_lat_size, (0, 2, 1, 3, 4))
+    # [1, 4, 21, 60, 104] mask + [1, 16, 21, 60, 104] latents -> [1, 20, 21, 60, 104].
+    return jnp.concatenate([mask_lat_size, latent_condition], axis=1)
 
   def _denormalize_latents(self, latents: jax.Array) -> jax.Array:
     """Denormalizes latents using VAE statistics."""
@@ -953,7 +1005,6 @@ class WanPipeline(DiffusionPipeline):
       load_vae=True,
       load_text_encoder=True,
       load_scheduler=True,
-      i2v=False,
   ):
     """Create the mesh and load the shared VAE, text encoder, tokenizer and scheduler components."""
     mesh = create_wan_mesh(config)
@@ -1009,11 +1060,14 @@ class WanPipeline(DiffusionPipeline):
       components["text_encoder"] = cls.load_text_encoder(
           mesh=mesh, rngs=rngs, config=config, restored_checkpoint=restored_checkpoint
       )
-      if cls._needs_image_encoder(config, i2v=i2v):
+      # The model yml declares an image encoder (Wan 2.1 I2V: `image_encoder_class`); T2V ymls don't. A checkpoint
+      # without `image_encoder_state` then fails in `_restored_component` instead of silently skipping the encoder.
+      if config.image_encoder_class:
+        max_logging.log("Loading Image Processor and Image Encoder")
         (
             components["image_processor"],
             components["image_encoder"],
-        ) = cls.load_image_encoder(config)
+        ) = cls.load_image_encoder(mesh=mesh, rngs=rngs, config=config, restored_checkpoint=restored_checkpoint)
 
     if load_scheduler:
       components["scheduler"], components["scheduler_state"] = cls.load_scheduler(
@@ -1021,10 +1075,6 @@ class WanPipeline(DiffusionPipeline):
       )
 
     return components
-
-  @classmethod
-  def _needs_image_encoder(cls, config: DiffusionConfig, i2v: bool = False) -> bool:
-    return i2v and config.model_name == "wan2.1"
 
   @abstractmethod
   def _get_num_channel_latents(self) -> int:
@@ -1117,8 +1167,17 @@ class WanPipeline(DiffusionPipeline):
       latents: jax.Array = None,
       prompt_embeds: jax.Array = None,
       negative_prompt_embeds: jax.Array = None,
+      image: Optional[PipelineImageInput] = None,
+      last_image: Optional[PipelineImageInput] = None,
+      image_embeds: Optional[jax.Array] = None,
+      trace: Optional[dict] = None,
   ):
-    """Encode prompts, prepare initial latents and scheduler state for T2V."""
+    """Encode prompts (and, for I2V, the conditioning image), prepare initial latents and scheduler state.
+
+    Returns (latents, prompt_embeds, negative_prompt_embeds, scheduler_state, num_frames, condition, image_embeds).
+    `condition` (mask + first-frame VAE latents) and `image_embeds` (CLIP tokens) are None for T2V.
+    """
+    # Align first: for I2V `image` is resized to this size, so the conditioning latents match the latent grid.
     height, width = self._align_video_size(height, width)
     self.check_inputs(
         prompt=prompt,
@@ -1127,7 +1186,10 @@ class WanPipeline(DiffusionPipeline):
         width=width,
         prompt_embeds=prompt_embeds,
         negative_prompt_embeds=negative_prompt_embeds,
+        image=image,
+        image_embeds=image_embeds,
     )
+    is_i2v = image is not None
     if max_sequence_length is None:
       max_sequence_length = getattr(self.config, "max_sequence_length", 512)
 
@@ -1146,29 +1208,50 @@ class WanPipeline(DiffusionPipeline):
 
     debug_timers = bool(os.environ.get("WAN_DEBUG_COND_TIMERS"))
     t_probe = time.perf_counter()
-    with jax.named_scope("Encode-Prompt"):
-      prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+    image_tensor = last_image_tensor = None
+    if is_i2v:
+      # Prompt + CLIP image embeddings; the image is VAE-encoded into the condition in `prepare_latents`.
+      prompt_embeds, negative_prompt_embeds, image_embeds, batch_size = self._prepare_model_inputs_i2v(
           prompt=prompt,
+          image=image,
           negative_prompt=negative_prompt,
+          num_videos_per_prompt=num_videos_per_prompt,
           max_sequence_length=max_sequence_length,
           prompt_embeds=prompt_embeds,
           negative_prompt_embeds=negative_prompt_embeds,
+          image_embeds=image_embeds,
+          last_image=last_image,
       )
+      image_tensor = jnp.asarray(self.video_processor.preprocess(image, height=height, width=width), dtype=jnp.float32)
+      if last_image is not None:
+        last_image_tensor = jnp.asarray(
+            self.video_processor.preprocess(last_image, height=height, width=width), dtype=jnp.float32
+        )
+    else:
+      with jax.named_scope("Encode-Prompt"):
+        prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            max_sequence_length=max_sequence_length,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
+        )
     if debug_timers:
       max_logging.log(f"[cond] encode_prompt {time.perf_counter() - t_probe:.1f}s")
       t_probe = time.perf_counter()
 
-    num_channel_latents = self._get_num_channel_latents()
-    if latents is None:
-      latents = self.prepare_latents(
-          batch_size=batch_size,
-          vae_scale_factor_temporal=self.vae_scale_factor_temporal,
-          vae_scale_factor_spatial=self.vae_scale_factor_spatial,
-          height=height,
-          width=width,
-          num_frames=num_frames,
-          num_channels_latents=num_channel_latents,
-      )
+    latents, condition = self.prepare_latents(
+        batch_size=batch_size,
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        num_channels_latents=self._get_num_channel_latents(),
+        latents=latents,
+        image=image_tensor,
+        last_image=last_image_tensor,
+        dtype=self.config.activations_dtype,
+        trace=trace,
+    )
     if debug_timers:
       max_logging.log(f"[cond] prepare_latents {time.perf_counter() - t_probe:.1f}s")
       t_probe = time.perf_counter()
@@ -1181,6 +1264,8 @@ class WanPipeline(DiffusionPipeline):
     latents = jax.device_put(latents, data_sharding)
     prompt_embeds = jax.device_put(prompt_embeds, data_sharding)
     negative_prompt_embeds = jax.device_put(negative_prompt_embeds, data_sharding)
+    if condition is not None:
+      condition = jax.device_put(condition, data_sharding)
     if debug_timers:
       jax.block_until_ready([latents, prompt_embeds, negative_prompt_embeds])
       max_logging.log(f"[cond] device_put {time.perf_counter() - t_probe:.1f}s")
@@ -1200,6 +1285,8 @@ class WanPipeline(DiffusionPipeline):
         negative_prompt_embeds,
         scheduler_state,
         num_frames,
+        condition,
+        image_embeds,
     )
 
   @abstractmethod
@@ -1597,18 +1684,24 @@ class WanPipeline2_1(WanPipeline):
         devices_array=common_components["devices_array"],
         mesh=common_components["mesh"],
         vae_mesh=common_components["vae_mesh"],
+        image_processor=common_components["image_processor"],
+        image_encoder=common_components["image_encoder"],
         config=config,
     )
 
     return pipeline, transformer
 
   def _get_num_channel_latents(self) -> int:
-    return self.transformer.in_channels
+    if getattr(self, "vae", None) is not None and hasattr(self.vae, "z_dim"):
+      return self.vae.z_dim
+    return self.transformer.out_channels if getattr(self, "transformer", None) is not None else 16
 
   def __call__(
       self,
       prompt: Union[str, List[str]] = None,
       negative_prompt: Union[str, List[str]] = None,
+      image: Optional[PipelineImageInput] = None,
+      last_image: Optional[PipelineImageInput] = None,
       height: int = 480,
       width: int = 832,
       num_frames: int = 81,
@@ -1619,6 +1712,7 @@ class WanPipeline2_1(WanPipeline):
       latents: Optional[jax.Array] = None,
       prompt_embeds: Optional[jax.Array] = None,
       negative_prompt_embeds: Optional[jax.Array] = None,
+      image_embeds: Optional[jax.Array] = None,
       use_cfg_cache: bool = False,
       use_magcache: bool = False,
       magcache_thresh: Optional[float] = None,
@@ -1649,12 +1743,16 @@ class WanPipeline2_1(WanPipeline):
     trace = {}
     t_cond_start = time.perf_counter()
 
+    if image is None:  # callers such as sample.py pass no image: use the config's `image_path` (I2V)
+      image = self._conditioning_image()
     (
         latents,
         prompt_embeds,
         negative_prompt_embeds,
         scheduler_state,
         num_frames,
+        condition,
+        image_embeds,
     ) = self._prepare_model_inputs(
         prompt,
         negative_prompt,
@@ -1667,6 +1765,10 @@ class WanPipeline2_1(WanPipeline):
         latents,
         prompt_embeds,
         negative_prompt_embeds,
+        image=image,
+        last_image=last_image,
+        image_embeds=image_embeds,
+        trace=trace,
     )
     latents.block_until_ready()
     prompt_embeds.block_until_ready()
@@ -1700,6 +1802,8 @@ class WanPipeline2_1(WanPipeline):
           latents=latents,
           prompt_embeds=prompt_embeds,
           negative_prompt_embeds=negative_prompt_embeds,
+          condition=condition,
+          image_embeds=image_embeds,
       )
       latents = self._denormalize_latents(latents)
       latents.block_until_ready()
@@ -1737,6 +1841,8 @@ def run_inference_2_1(
     mag_ratios_base: Optional[List[float]] = None,
     config=None,
     use_kv_cache: bool = False,
+    condition: Optional[jnp.array] = None,
+    image_embeds: Optional[jnp.array] = None,
 ):
   """Denoising loop for WAN 2.1 T2V with FasterCache CFG-Cache.
 
@@ -1792,8 +1898,11 @@ def run_inference_2_1(
   # Pre-split embeds once, outside the loop.
   prompt_cond_embeds = prompt_embeds
   prompt_embeds_combined = None
+  image_embeds_combined = None
   if do_cfg:
     prompt_embeds_combined = jnp.concatenate([prompt_embeds, negative_prompt_embeds], axis=0)
+    if image_embeds is not None:
+      image_embeds_combined = jnp.concatenate([image_embeds, image_embeds], axis=0)
 
   # Pre-compute cache schedule and phase-dependent weights.
   # t₀ = midpoint step; before t₀ boost low-freq, after boost high-freq.
@@ -1841,7 +1950,8 @@ def run_inference_2_1(
 
   if use_kv_cache:
     kv_cache, encoder_attention_mask = transformer_obj.compute_kv_cache(
-        prompt_embeds_combined if do_cfg else prompt_cond_embeds
+        prompt_embeds_combined if do_cfg else prompt_cond_embeds,
+        encoder_hidden_states_image=image_embeds_combined if do_cfg else image_embeds,
     )
 
   if use_magcache and do_cfg:
@@ -1870,6 +1980,9 @@ def run_inference_2_1(
 
     def scan_body(carry, t):
       current_latents, current_scheduler_state = carry
+      latent_model_input = (
+          jnp.concatenate([current_latents, condition], axis=1) if condition is not None else current_latents
+      )
 
       if do_cfg:
         timestep = jnp.broadcast_to(t, bsz * 2)
@@ -1877,11 +1990,12 @@ def run_inference_2_1(
             graphdef,
             sharded_state,
             rest_of_state,
-            current_latents,
+            latent_model_input,
             timestep,
             prompt_embeds_combined,
             do_classifier_free_guidance=True,
             guidance_scale=guidance_scale,
+            encoder_hidden_states_image=image_embeds_combined,
             kv_cache=kv_cache,
             rotary_emb=rotary_emb,
             encoder_attention_mask=encoder_attention_mask,
@@ -1892,11 +2006,12 @@ def run_inference_2_1(
             graphdef,
             sharded_state,
             rest_of_state,
-            current_latents,
+            latent_model_input,
             timestep,
             prompt_cond_embeds,
             do_classifier_free_guidance=False,
             guidance_scale=guidance_scale,
+            encoder_hidden_states_image=image_embeds,
             kv_cache=kv_cache,
             rotary_emb=rotary_emb,
             encoder_attention_mask=encoder_attention_mask,
@@ -1926,6 +2041,7 @@ def run_inference_2_1(
       profiler.start()
 
     t = timesteps[step]
+    latent_model_input = jnp.concatenate([latents, condition], axis=1) if condition is not None else latents
 
     if use_magcache and do_cfg:
       timestep = jnp.broadcast_to(t, bsz * 2 if do_cfg else bsz)
@@ -1943,11 +2059,12 @@ def run_inference_2_1(
           graphdef,
           sharded_state,
           rest_of_state,
-          latents,
+          latent_model_input,
           timestep,
           prompt_embeds_combined if do_cfg else prompt_cond_embeds,
           do_classifier_free_guidance=do_cfg,
           guidance_scale=guidance_scale,
+          encoder_hidden_states_image=image_embeds_combined if do_cfg else image_embeds,
           skip_blocks=bool(skip_blocks),
           cached_residual=cached_residual,
           return_residual=True,
@@ -1971,7 +2088,7 @@ def run_inference_2_1(
             graphdef,
             sharded_state,
             rest_of_state,
-            latents,
+            latent_model_input,
             timestep,
             prompt_cond_embeds,
             cached_noise_cond,
@@ -1979,13 +2096,14 @@ def run_inference_2_1(
             guidance_scale=guidance_scale,
             w1=jnp.float32(w1),
             w2=jnp.float32(w2),
+            encoder_hidden_states_image=image_embeds,
             kv_cache=kv_cache_cond,
             rotary_emb=rotary_emb,
             encoder_attention_mask=encoder_attention_mask_cond,
         )
 
       elif do_cfg:
-        latents_doubled = jnp.concatenate([latents] * 2)
+        latents_doubled = jnp.concatenate([latent_model_input] * 2)
         timestep = jnp.broadcast_to(t, bsz * 2)
         (
             noise_pred,
@@ -1999,6 +2117,7 @@ def run_inference_2_1(
             timestep,
             prompt_embeds_combined,
             guidance_scale=guidance_scale,
+            encoder_hidden_states_image=image_embeds_combined,
             kv_cache=kv_cache,
             rotary_emb=rotary_emb,
             encoder_attention_mask=encoder_attention_mask,
@@ -2010,11 +2129,12 @@ def run_inference_2_1(
             graphdef,
             sharded_state,
             rest_of_state,
-            latents,
+            latent_model_input,
             timestep,
             prompt_cond_embeds,
             do_classifier_free_guidance=False,
             guidance_scale=guidance_scale,
+            encoder_hidden_states_image=image_embeds,
             kv_cache=kv_cache,
             rotary_emb=rotary_emb,
             encoder_attention_mask=encoder_attention_mask,

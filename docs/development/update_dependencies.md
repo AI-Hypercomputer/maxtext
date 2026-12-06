@@ -88,7 +88,7 @@ overrides. You will need to do this separately for the TPU and GPU environments.
 
 ### TPU Pre-Training
 
-> **Note:** The current `src/dependencies/requirements/generated_requirements/tpu-requirements.txt` in the repository was generated using JAX build commit hash: [ab4c9b943c70bcb42baf4d379036a19c8aa2689d](https://github.com/jax-ml/jax/commit/ab4c9b943c70bcb42baf4d379036a19c8aa2689d). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
+> **Note:** The current `src/dependencies/requirements/generated_requirements/tpu-requirements.txt` in the repository was generated using JAX build commit hash: [74605ad12c1e8ddc718d7719512b1c43dec52472](https://github.com/jax-ml/jax/commit/74605ad12c1e8ddc718d7719512b1c43dec52472). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
 
 If you have made changes to TPU pre-training dependencies in `src/dependencies/requirements/base_requirements/tpu-requirements.txt`, you need to regenerate the pinned pre-training requirements in `generated_requirements/` directory. Run the following command, replacing `<jax-build-commit-hash>` with the hash you copied in the previous step:
 
@@ -125,7 +125,7 @@ mv generated_artifacts/python3_12/tpu-post-train-requirements.txt \
 
 ### GPU Pre-Training
 
-> **Note:** The current `src/dependencies/requirements/generated_requirements/cuda12-requirements.txt` in the repository was generated using JAX build commit hash: [ab4c9b943c70bcb42baf4d379036a19c8aa2689d](https://github.com/jax-ml/jax/commit/ab4c9b943c70bcb42baf4d379036a19c8aa2689d). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
+> **Note:** The current `src/dependencies/requirements/generated_requirements/cuda12-requirements.txt` in the repository was generated using JAX build commit hash: [74605ad12c1e8ddc718d7719512b1c43dec52472](https://github.com/jax-ml/jax/commit/74605ad12c1e8ddc718d7719512b1c43dec52472). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
 
 If you have made changes to the GPU pre-training dependencies in `src/dependencies/requirements/base_requirements/cuda12-requirements.txt`, you need to regenerate the pinned pre-training requirements in `generated_requirements/` directory. Run the following command, replacing `<jax-build-commit-hash>` with the hash you copied in the previous step:
 

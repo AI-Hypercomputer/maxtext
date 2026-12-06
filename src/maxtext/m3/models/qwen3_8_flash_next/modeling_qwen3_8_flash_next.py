@@ -33,16 +33,22 @@ Sections (in dependency order):
 
 from collections.abc import Callable
 from collections.abc import Sequence
+import dataclasses
+import functools
 import math
 from typing import Any
 
 from flax import nnx
 import jax
+from jax import checkpoint_policies as cp
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as tokamax_splash_kernel
 from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as tokamax_splash_mask
-import tokamax
-
+from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.core import moe as m3_moe
+from maxtext.m3.core import remat as m3_core_remat
+from maxtext.m3.core.sharding import DefaultSharding, Sharding, param_metadata
 
 # =================================================================================================
 # Normalization layers and 4-stream gated residual (hyper-connection)
@@ -245,7 +251,7 @@ def _init_state(shape: tuple[int, ...], state: jax.Array | None) -> jax.Array:
   return jnp.zeros(shape, jnp.float32) if state is None else state.astype(jnp.float32)
 
 
-def _block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int) -> jax.Array:
   """Computes the exact inverse of (I + s_mat) for strictly lower-triangular s_mat with MXU-friendly matmuls.
 
   Bottom-up block doubling: starting from 1x1 blocks (inverse = I), each level merges adjacent b x b diagonal
@@ -269,6 +275,41 @@ def _block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax
   return inv
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _block_doubling_unit_lower_inverse_f32(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+  """float32-only core of the block-doubling inverse with an analytical 2-matmul VJP."""
+  return _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size)
+
+
+def _block_doubling_unit_lower_inverse_fwd(s_mat: jax.Array, chunk_size: int) -> tuple[jax.Array, jax.Array]:
+  inv = _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size)
+  return inv, inv
+
+
+def _block_doubling_unit_lower_inverse_bwd(chunk_size: int, inv: jax.Array, d_inv: jax.Array) -> tuple[jax.Array]:
+  prec = jax.lax.Precision.HIGHEST
+  inv_t = jnp.swapaxes(inv, -1, -2)
+  d_s = -jnp.matmul(jnp.matmul(inv_t, d_inv, precision=prec), inv_t, precision=prec)
+  mask = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=bool), k=-1)
+  return (jnp.where(mask, d_s, 0.0),)
+
+
+_block_doubling_unit_lower_inverse_f32.defvjp(
+    _block_doubling_unit_lower_inverse_fwd,
+    _block_doubling_unit_lower_inverse_bwd,
+)
+
+
+def _block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+  """Computes (I + s_mat)^-1 with an analytical 2-matmul VJP instead of differentiating through log2(C) stages.
+
+  The inverse is always computed in float32. Casting here (outside the custom_vjp) lets JAX's own
+  convert_element_type VJP return the cotangent in the caller's dtype, so bfloat16 inputs differentiate
+  correctly without threading a dtype residual through the custom rule.
+  """
+  return _block_doubling_unit_lower_inverse_f32(s_mat.astype(jnp.float32), chunk_size)
+
+
 def jax_chunk_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -289,7 +330,13 @@ def jax_chunk_gated_delta_rule(
     query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
 
   query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
-  b, h, s, d_k = key.shape
+  b, h_k, s, d_k = key.shape
+  if query.shape[1] != h_k:
+    raise ValueError(f"Expected query heads ({query.shape[1]}) to match key heads ({h_k}).")
+  h = value.shape[1]
+  if h % h_k != 0:
+    raise ValueError(f"Expected value heads ({h}) divisible by key heads ({h_k}).")
+  rep = h // h_k
   d_v = value.shape[-1]
   pad_size = (chunk_size - s % chunk_size) % chunk_size
   if pad_size > 0:
@@ -299,15 +346,23 @@ def jax_chunk_gated_delta_rule(
   total_s = s + pad_size
   num_chunks = total_s // chunk_size
   beta_c = jnp.expand_dims(beta.reshape(b, h, num_chunks, chunk_size), -1)
-  query = (query * (1.0 / jnp.sqrt(d_k))).reshape(b, h, num_chunks, chunk_size, d_k)
-  key = key.reshape(b, h, num_chunks, chunk_size, d_k)
-  k_beta, v_beta = key * beta_c, value.reshape(b, h, num_chunks, chunk_size, d_v) * beta_c
+  query = (query * (1.0 / jnp.sqrt(d_k))).reshape(b, h_k, num_chunks, chunk_size, d_k)
+  key = key.reshape(b, h_k, num_chunks, chunk_size, d_k)
+  v_beta = value.reshape(b, h, num_chunks, chunk_size, d_v) * beta_c
   g = g.reshape(b, h, num_chunks, chunk_size)
 
   prec = jax.lax.Precision.HIGHEST
   g_cumsum = jnp.cumsum(g, axis=-1)
   decay_mask = jnp.tril(jnp.exp(jnp.tril(jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2))))
-  s_mat = (jnp.matmul(k_beta, jnp.swapaxes(key, -1, -2), precision=prec)) * jnp.tril(decay_mask, k=-1)
+  kk = jnp.matmul(key, jnp.swapaxes(key, -1, -2), precision=prec)
+  strict_decay = jnp.tril(decay_mask, k=-1)
+  if rep == 1:
+    k_beta = key * beta_c
+    s_mat = kk * beta_c * strict_decay
+  else:
+    beta_grp = beta_c.reshape(b, h_k, rep, num_chunks, chunk_size, 1)
+    k_beta = (key[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, d_k)
+    s_mat = (kk[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, chunk_size) * strict_decay
   rhs = jnp.concatenate([v_beta, k_beta * jnp.expand_dims(jnp.exp(g_cumsum), -1)], axis=-1)
   if chunk_inverse == "block_doubling":
     solved = jnp.matmul(_block_doubling_unit_lower_inverse(s_mat, chunk_size), rhs, precision=prec)
@@ -319,12 +374,19 @@ def jax_chunk_gated_delta_rule(
   init_state = _init_state((b, h, d_k, d_v), initial_state)
 
   def _chunk_step(carry, xs):
-    q_i, k_i, v_i, k_cd_i, dm_i, g_i = xs
+    q_in, k_in, v_i, k_cd_i, dm_i, g_i = xs
+    qk = jnp.matmul(q_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
+    if rep > 1:
+      qk = jnp.broadcast_to(qk[:, :, None, :, :], (b, h_k, rep, chunk_size, chunk_size)).reshape(
+          b, h, chunk_size, chunk_size
+      )
+      q_i = jnp.broadcast_to(q_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
+      k_i = jnp.broadcast_to(k_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
+    else:
+      q_i, k_i = q_in, k_in
     v_new = v_i - jnp.matmul(k_cd_i, carry, precision=prec)
     attn_inter = jnp.matmul(q_i * jnp.expand_dims(jnp.exp(g_i), -1), carry, precision=prec)
-    core_out = attn_inter + jnp.matmul(
-        (jnp.matmul(q_i, jnp.swapaxes(k_i, -1, -2), precision=prec)) * dm_i, v_new, precision=prec
-    )
+    core_out = attn_inter + jnp.matmul(qk * dm_i, v_new, precision=prec)
     decay_last = jnp.expand_dims(jnp.exp(g_i[..., -1:]), -1)
     k_decay = k_i * jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
     return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), core_out
@@ -381,6 +443,23 @@ def jax_recurrent_gated_delta_rule(
 # pylint: disable=no-name-in-module,too-many-positional-arguments
 
 
+def _conv1d_kernel_metadata(sharding_obj: Sharding, channels: int) -> dict[str, Any]:
+  """Returns `nnx.Conv` `kernel_metadata` sharding `channels` across TP when `tp_size > 1`."""
+  amb_mesh = jax.sharding.get_abstract_mesh()
+  if amb_mesh.empty:
+    return {}
+  conv_spec = sharding_obj("conv1d", (None, None, "mlp"))
+  tp_axes = m3_kernels.resolve_mesh_axes(amb_mesh, conv_spec[2])
+  tp_size = m3_kernels.mesh_axis_size(amb_mesh, tp_axes)
+  if tp_size <= 1:
+    return {}
+  if channels % tp_size != 0:
+    raise ValueError(
+        f"conv1d channels ({channels}) must be divisible by tensor parallelism size ({tp_size}) on {tp_axes!r}."
+    )
+  return {"kernel_metadata": param_metadata(sharding_obj, "conv1d", (None, None, "mlp"))}
+
+
 class Qwen3_8GatedDeltaNet(nnx.Module):
   """Gated DeltaNet (GDN) linear attention layer for Qwen3.8-Flash-Next."""
 
@@ -396,13 +475,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       eps: float = 1e-6,
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
-      sharding: Any | None = None,
+      sharding: Sharding | None = None,
       *,
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
       rngs: nnx.Rngs,
   ):
-    del sharding
+    sharding_obj = sharding or DefaultSharding()
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
@@ -433,6 +512,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
         dtype=dtype,
         param_dtype=weight_dtype,
         rngs=rngs,
+        **_conv1d_kernel_metadata(sharding_obj, conv_dim),
     )
     u = jax.random.uniform(rngs.params(), (num_v_heads,), minval=0.01, maxval=16.0)
     self.A_log = nnx.Param(jnp.log(u.astype(jnp.float32)))  # pylint: disable=invalid-name
@@ -451,7 +531,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       hidden_states = (hidden_states * jnp.expand_dims(attention_mask, -1)).astype(hidden_states.dtype)
 
     b, s, _ = hidden_states.shape
-    mixed_qkv = jax.nn.silu(self.conv1d(self.in_proj_qkv(hidden_states)))
+    qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
+    mixed_qkv = jax.nn.silu(self.conv1d(qkv))
     z = self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
 
     beta = jax.nn.sigmoid(self.in_proj_b(hidden_states))
@@ -470,11 +551,10 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       value = jnp.where(mask[:, :, None, None], value, 0.0)
       g = jnp.where(mask[:, :, None], g, 0.0)
 
-    if self.num_v_heads // self.num_k_heads > 1:
-      rep = self.num_v_heads // self.num_k_heads
-      query, key = jnp.repeat(query, rep, axis=2), jnp.repeat(key, rep, axis=2)
-
     if s == 1 and initial_state is not None:
+      if self.num_v_heads // self.num_k_heads > 1:
+        rep = self.num_v_heads // self.num_k_heads
+        query, key = jnp.repeat(query, rep, axis=2), jnp.repeat(key, rep, axis=2)
       core_attn_out, last_state = jax_recurrent_gated_delta_rule(
           query,
           key,
@@ -499,7 +579,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           chunk_inverse=self.chunk_inverse,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
-    out = self.out_proj(core_normed)
+    out = checkpoint_name(self.out_proj(core_normed), "out_proj")
     return (out, last_state) if output_final_state else out
 
 
@@ -916,11 +996,17 @@ class Qwen3_8SparseAttention(nnx.Module):
         return_token_mask=(self.attention_kernel == "dense"),
     )
 
-    q_and_gate = self.q_proj(hidden_states).reshape(b, s, self.num_query_heads, 2 * self.head_dim)
+    q_and_gate = checkpoint_name(self.q_proj(hidden_states), "query_proj").reshape(
+        b, s, self.num_query_heads, 2 * self.head_dim
+    )
     query_states = self.q_norm(q_and_gate[..., : self.head_dim])
     gate = q_and_gate[..., self.head_dim :].reshape(b, s, self.num_query_heads * self.head_dim)
-    key_states = self.k_norm(self.k_proj(hidden_states).reshape(b, s, self.num_kv_heads, self.head_dim))
-    value_states = self.v_proj(hidden_states).reshape(b, s, self.num_kv_heads, self.head_dim)
+    key_states = self.k_norm(
+        checkpoint_name(self.k_proj(hidden_states), "key_proj").reshape(b, s, self.num_kv_heads, self.head_dim)
+    )
+    value_states = checkpoint_name(self.v_proj(hidden_states), "value_proj").reshape(
+        b, s, self.num_kv_heads, self.head_dim
+    )
 
     res = apply_rotary_pos_emb(query_states, key_states, cos=cos, sin=sin, unsqueeze_dim=2)
     assert isinstance(res, tuple)
@@ -941,9 +1027,10 @@ class Qwen3_8SparseAttention(nnx.Module):
 
       probs = jax.nn.softmax(attn_weights.astype(jnp.float32), axis=-1).astype(value_states.dtype)
       attn_output = jnp.einsum("bhqk,bkhd->bqhd", probs, value_states).reshape(b, s, self.num_query_heads * self.head_dim)
+    attn_output = checkpoint_name(attn_output, "context")
     attn_output = (attn_output * jax.nn.sigmoid(gate.astype(jnp.float32))).astype(attn_output.dtype)
 
-    out = self.o_proj(attn_output)
+    out = checkpoint_name(self.o_proj(attn_output), "out_proj")
     return (out, selected_block_indices) if return_selected_blocks else out
 
 
@@ -974,15 +1061,17 @@ class Qwen3_8MLP(nnx.Module):
 
   def __call__(self, x: jax.Array) -> jax.Array:
     """Forward pass computing down_proj(silu(gate_proj(x)) * up_proj(x))."""
-    return self.down_proj(jax.nn.silu(self.gate_proj(x)) * self.up_proj(x))
+    gate = jax.nn.silu(checkpoint_name(self.gate_proj(x), "mlpwi_0"))
+    up = checkpoint_name(self.up_proj(x), "mlpwi_1")
+    return checkpoint_name(self.down_proj(gate * up), "mlpwo")
 
 
 class Qwen3_8Experts(nnx.Module):
-  """Collection of routed expert weights stored as 3D tensors.
+  """Collection of routed expert weights stored as 4D/3D tensors.
 
   Weight Layout Contract (for CL 9 checkpoint conversion):
-    - gate_up_proj: (num_experts, emb_dim, 2 * moe_mlp_dim) -> (E, H, 2I).
-      HuggingFace stores gate_up_proj as (E, 2I, H); transpose last two axes.
+    - gate_up_proj: (num_experts, emb_dim, 2, moe_mlp_dim) -> (E, H, 2, I), 0=gate, 1=up.
+      HuggingFace stores gate_up_proj as (E, 2I, H); transpose last two axes and reshape to (E, H, 2, I).
     - down_proj: (num_experts, moe_mlp_dim, emb_dim) -> (E, I, H).
       HuggingFace stores down_proj as (E, H, I); transpose last two axes.
   """
@@ -994,36 +1083,47 @@ class Qwen3_8Experts(nnx.Module):
       moe_mlp_dim: int = 640,
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
+      sharding: Sharding | None = None,
       *,
-      use_tokamax_gmm: bool = False,
+      executor: m3_moe.MoEExecutor | None = None,
       rngs: nnx.Rngs,
   ):
     self.num_experts = num_experts
     self.emb_dim = emb_dim
     self.moe_mlp_dim = moe_mlp_dim
     self.dtype = dtype
-    self.use_tokamax_gmm = use_tokamax_gmm
+    sharding_obj = sharding or DefaultSharding()
+    self.sharding = sharding_obj
 
+    use_meta = not jax.sharding.get_abstract_mesh().empty
+    if executor is not None:
+      self.executor = executor
+    elif sharding is not None or use_meta:
+      tok_spec = sharding_obj("moe_tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION)
+      wi_spec = sharding_obj("wi_0", ("experts", "expert_embed", "expert_mlp"), m3_moe.TensorType.WEIGHT)
+      self.executor = m3_moe.MoEExecutor(
+          kind="gmm_v2",
+          batch=tok_spec[0],
+          experts=wi_spec[0],
+          mlp=wi_spec[2],
+          length=tok_spec[1],
+      )
+    else:
+      self.executor = m3_moe.RAGGED_DOT
+
+    gu_shape = (num_experts, emb_dim, 2, moe_mlp_dim)
+    dn_shape = (num_experts, moe_mlp_dim, emb_dim)
+    gu_meta = (
+        param_metadata(sharding_obj, "gate_up_proj", ("experts", "expert_embed", None, "expert_mlp")) if use_meta else {}
+    )
+    dn_meta = param_metadata(sharding_obj, "down_proj", ("experts", "expert_mlp", "expert_embed")) if use_meta else {}
     self.gate_up_proj = nnx.Param(
-        nnx.initializers.lecun_normal()(rngs.params(), (num_experts, emb_dim, 2 * moe_mlp_dim), weight_dtype)
+        nnx.initializers.lecun_normal(in_axis=1, out_axis=3, batch_axis=(0, 2))(rngs.params(), gu_shape, weight_dtype),
+        **gu_meta,
     )
     self.down_proj = nnx.Param(
-        nnx.initializers.lecun_normal()(rngs.params(), (num_experts, moe_mlp_dim, emb_dim), weight_dtype)
-    )
-
-  def _ragged_dot(self, lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array) -> jax.Array:
-    """Executes ragged dot via jax.lax.ragged_dot or tokamax.ragged_dot."""
-    if not self.use_tokamax_gmm:
-      return jax.lax.ragged_dot(lhs, rhs, group_sizes)
-    impl = (
-        "mosaic" if jax.default_backend() == "tpu" and all(s >= 128 for s in lhs.shape[-2:] + rhs.shape[-2:]) else "xla"
-    )
-    return tokamax.ragged_dot(
-        lhs=lhs,
-        rhs=rhs,
-        group_sizes=tokamax.RaggedDotGroupSizes(group_sizes, lhs.shape[0]),
-        preferred_element_type=self.dtype,
-        implementation=impl,
+        nnx.initializers.lecun_normal(in_axis=1, out_axis=2, batch_axis=(0,))(rngs.params(), dn_shape, weight_dtype),
+        **dn_meta,
     )
 
   def __call__(
@@ -1032,59 +1132,57 @@ class Qwen3_8Experts(nnx.Module):
       top_k_index: jax.Array,
       top_k_weights: jax.Array,
   ) -> jax.Array:
-    """Dispatches tokens via sorted token-expert grouping and ragged_dot."""
+    """Dispatches tokens through shared `MoEExecutor` (`ragged_all_to_all` EP + grouped matmul)."""
+    orig_dtype = hidden_states.dtype
     orig_shape = hidden_states.shape
-    if hidden_states.ndim == 3:
-      hidden_states = hidden_states.reshape(-1, orig_shape[-1])
-      top_k_index = top_k_index.reshape(-1, top_k_index.shape[-1])
-      top_k_weights = top_k_weights.reshape(-1, top_k_weights.shape[-1])
-
-    w_gate_up = jnp.asarray(self.gate_up_proj.value, dtype=self.dtype)
-    w_down = jnp.asarray(self.down_proj.value, dtype=self.dtype)
-
-    def _dispatch_2d(
-        x_2d: jax.Array,
-        idx_2d: jax.Array,
-        w_2d: jax.Array,
-        w_gu: jax.Array,
-        w_dn: jax.Array,
-    ) -> jax.Array:
-      num_tokens, top_k = idx_2d.shape
-      flat_expert_ids = idx_2d.reshape(-1)
-      perm = jnp.argsort(flat_expert_ids)
-      group_sizes = jnp.bincount(flat_expert_ids, length=self.num_experts).astype(jnp.int32)
-      flat_token_ids = jnp.repeat(jnp.arange(num_tokens, dtype=jnp.int32), top_k)
-      sorted_x = x_2d[flat_token_ids[perm]]
-
-      gate_up = self._ragged_dot(sorted_x.astype(self.dtype), w_gu, group_sizes)
-      gate, up = jnp.split(gate_up, 2, axis=-1)
-      act = jax.nn.silu(gate) * up
-      sorted_out = self._ragged_dot(act, w_dn, group_sizes)
-
-      inv_perm = jnp.argsort(perm)
-      expert_outs = sorted_out[inv_perm].reshape(num_tokens, top_k, self.emb_dim)
-      out_2d = jnp.sum(expert_outs * w_2d[:, :, None].astype(expert_outs.dtype), axis=1)
-      return out_2d.astype(x_2d.dtype)
-
-    mesh = jax.sharding.get_abstract_mesh()
-    batch_axes = get_batch_mesh_axes()
-    batch_shards = math.prod(mesh.shape[ax] for ax in batch_axes) if batch_axes else 1
-    if batch_axes and hidden_states.shape[0] % batch_shards == 0:
-      token_spec = jax.sharding.PartitionSpec(batch_axes, None)
-      weight_spec = jax.sharding.PartitionSpec()
-      out = jax.shard_map(
-          _dispatch_2d,
-          mesh=mesh,
-          in_specs=(token_spec, token_spec, token_spec, weight_spec, weight_spec),
-          out_specs=token_spec,
-          check_vma=False,
-      )(hidden_states, top_k_index, top_k_weights, w_gate_up, w_down)
+    if hidden_states.ndim == 2:
+      x_3d = hidden_states[:, None, :].astype(self.dtype)
+      w_3d = top_k_weights[:, None, :].astype(self.dtype)
+      idx_3d = top_k_index[:, None, :]
+    elif hidden_states.ndim == 3:
+      x_3d = hidden_states.astype(self.dtype)
+      w_3d = top_k_weights.astype(self.dtype)
+      idx_3d = top_k_index
     else:
-      out = _dispatch_2d(hidden_states, top_k_index, top_k_weights, w_gate_up, w_down)
+      raise ValueError(f"Expected 2D or 3D hidden_states; got {hidden_states.shape}.")
 
-    if len(orig_shape) == 3:
-      out = out.reshape(orig_shape)
-    return out
+    w_gate_up = jnp.asarray(self.gate_up_proj[...], dtype=self.dtype)
+    w_down = jnp.asarray(self.down_proj[...], dtype=self.dtype)
+
+    def _run_with_mesh(active_mesh: Any) -> jax.Array:
+      exec_cfg = self.executor
+      x_in, w_in, idx_in = x_3d, w_3d, idx_3d
+      reshaped_to_tokens = False
+      if exec_cfg.kind in m3_moe.SHARDED_EXECUTOR_KINDS:
+        batch_ax = m3_kernels.resolve_mesh_axes(active_mesh, exec_cfg.batch)
+        batch_shards = m3_kernels.mesh_axis_size(active_mesh, batch_ax)
+        ep_size = m3_kernels.mesh_axis_size(active_mesh, m3_kernels.resolve_mesh_axes(active_mesh, exec_cfg.experts))
+        if x_in.shape[0] % batch_shards != 0:
+          total_tokens = x_in.shape[0] * x_in.shape[1]
+          if total_tokens % batch_shards == 0:
+            x_in = x_in.reshape(total_tokens, 1, x_in.shape[2])
+            w_in = w_in.reshape(total_tokens, 1, w_in.shape[2])
+            idx_in = idx_in.reshape(total_tokens, 1, idx_in.shape[2])
+            reshaped_to_tokens = True
+          elif ep_size == 1:
+            exec_cfg = dataclasses.replace(exec_cfg, batch=None)
+      y = exec_cfg.fused(x_in, w_in, idx_in, w_gate_up, w_down)
+      if reshaped_to_tokens:
+        y = y.reshape(x_3d.shape)
+      return y
+
+    amb_mesh = jax.sharding.get_abstract_mesh()
+    if amb_mesh.empty:
+      fallback_exec = (
+          dataclasses.replace(self.executor, kind="ragged_dot")
+          if self.executor.kind in m3_moe.SHARDED_EXECUTOR_KINDS
+          else self.executor
+      )
+      out_3d = fallback_exec.fused(x_3d, w_3d, idx_3d, w_gate_up, w_down)
+    else:
+      out_3d = _run_with_mesh(amb_mesh)
+
+    return out_3d.reshape(orig_shape).astype(orig_dtype)
 
   def reference_forward(
       self,
@@ -1099,13 +1197,13 @@ class Qwen3_8Experts(nnx.Module):
       top_k_index = top_k_index.reshape(-1, top_k_index.shape[-1])
       top_k_weights = top_k_weights.reshape(-1, top_k_weights.shape[-1])
 
-    w_gate_up = jnp.asarray(self.gate_up_proj.value, dtype=self.dtype)[top_k_index]
-    gate_up = jnp.einsum("nd,nkdf->nkf", hidden_states.astype(self.dtype), w_gate_up)
-    gate, up = jnp.split(gate_up, 2, axis=-1)
+    w_gate_up = jnp.asarray(self.gate_up_proj[...], dtype=self.dtype)[top_k_index]
+    gate = jnp.einsum("td,tkdm->tkm", hidden_states.astype(self.dtype), w_gate_up[:, :, :, 0, :])
+    up = jnp.einsum("td,tkdm->tkm", hidden_states.astype(self.dtype), w_gate_up[:, :, :, 1, :])
     act = jax.nn.silu(gate) * up
-    w_down = jnp.asarray(self.down_proj.value, dtype=self.dtype)[top_k_index]
-    expert_out = jnp.einsum("nkm,nkmd->nkd", act, w_down)
-    out = jnp.einsum("nkd,nk->nd", expert_out, top_k_weights.astype(expert_out.dtype))
+    w_down = jnp.asarray(self.down_proj[...], dtype=self.dtype)[top_k_index]
+    expert_out = jnp.einsum("tkm,tkmd->tkd", act, w_down)
+    out = jnp.einsum("tkd,tk->td", expert_out, top_k_weights.astype(expert_out.dtype))
     out = out.astype(hidden_states.dtype)
 
     if len(orig_shape) == 3:
@@ -1166,13 +1264,12 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       routed_scaling_factor: float = 1.0,
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
-      sharding: Any | None = None,
+      sharding: Sharding | None = None,
       *,
       shared_expert_intermediate_size: int,
-      use_tokamax_gmm: bool = False,
+      executor: m3_moe.MoEExecutor | None = None,
       rngs: nnx.Rngs,
   ):
-    del sharding
     if shared_expert_intermediate_size <= 0:
       raise ValueError(f"shared_expert_intermediate_size must be > 0, got {shared_expert_intermediate_size}.")
     self.emb_dim = emb_dim
@@ -1200,7 +1297,8 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         moe_mlp_dim=moe_mlp_dim,
         dtype=dtype,
         weight_dtype=weight_dtype,
-        use_tokamax_gmm=use_tokamax_gmm,
+        sharding=sharding,
+        executor=executor,
         rngs=rngs,
     )
     self.shared_expert = Qwen3_8MLP(
@@ -1219,21 +1317,22 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       return_router_topk: bool = False,
   ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Forward pass through routed experts and gated shared expert."""
-    b, s, d = hidden_states.shape
-    flat_states = hidden_states.reshape(-1, d)
+    orig_shape = hidden_states.shape
+    states_3d = hidden_states[:, None, :] if hidden_states.ndim == 2 else hidden_states
 
-    routing_weights, router_indices, router_probs = self.gate(flat_states)
-    routed_out = self.experts(flat_states, router_indices, routing_weights)
-    shared_out = self.shared_expert(flat_states)
-    shared_gate = jax.nn.sigmoid(self.shared_expert_gate(flat_states).astype(jnp.float32)).astype(shared_out.dtype)
+    routing_weights, router_indices, router_probs = self.gate(states_3d)
+    routed_out = self.experts(states_3d, router_indices, routing_weights)
+    shared_out = self.shared_expert(states_3d)
+    shared_gate = jax.nn.sigmoid(self.shared_expert_gate(states_3d).astype(jnp.float32)).astype(shared_out.dtype)
 
-    combined = (routed_out + shared_gate * shared_out).reshape(b, s, d)
+    combined = (routed_out + shared_gate * shared_out).reshape(orig_shape)
     if return_router_topk:
+      lead = orig_shape[:-1]
       return (
           combined,
-          routing_weights.reshape(b, s, self.num_experts_per_tok),
-          router_indices.reshape(b, s, self.num_experts_per_tok),
-          router_probs.reshape(b, s, self.num_experts),
+          routing_weights.reshape(*lead, self.num_experts_per_tok),
+          router_indices.reshape(*lead, self.num_experts_per_tok),
+          router_probs.reshape(*lead, self.num_experts),
       )
     return combined
 
@@ -1466,11 +1565,11 @@ class Qwen3_8PLELayer(nnx.Module):
       eps: float = 1e-6,
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
-      sharding: Any | None = None,
+      sharding: Sharding | None = None,
       *,
       rngs: nnx.Rngs,
   ):
-    del sharding
+    sharding_obj = sharding or DefaultSharding()
     super().__init__()
     self.emb_dim, self.hc_count = emb_dim, hc_count
     self.hc_hidden_size = emb_dim * hc_count
@@ -1513,6 +1612,7 @@ class Qwen3_8PLELayer(nnx.Module):
         dtype=dtype,
         param_dtype=weight_dtype,
         rngs=rngs,
+        **_conv1d_kernel_metadata(sharding_obj, self.hc_hidden_size),
     )
 
   def _short_conv(self, hidden_states: jax.Array) -> jax.Array:
@@ -1554,7 +1654,13 @@ class Qwen3_8PLELayer(nnx.Module):
 # =================================================================================================
 
 
-def build_ple_layer(config: Any, layer_idx: int = 1, *, rngs: nnx.Rngs) -> Qwen3_8PLELayer | None:
+def build_ple_layer(
+    config: Any,
+    layer_idx: int = 1,
+    *,
+    sharding: Sharding | None = None,
+    rngs: nnx.Rngs,
+) -> Qwen3_8PLELayer | None:
   """Instantiates a Qwen3_8PLELayer if configured at layer_idx, else None."""
   if not (bool(config.use_ple_layer) and layer_idx == int(config.ple_layer_id)):
     return None
@@ -1574,6 +1680,7 @@ def build_ple_layer(config: Any, layer_idx: int = 1, *, rngs: nnx.Rngs) -> Qwen3
       eps=float(c.normalization_layer_epsilon),
       dtype=dt,
       weight_dtype=wdt,
+      sharding=sharding,
       rngs=rngs,
   )
 
@@ -1581,10 +1688,19 @@ def build_ple_layer(config: Any, layer_idx: int = 1, *, rngs: nnx.Rngs) -> Qwen3
 class Qwen3_8DecoderLayer(nnx.Module):
   """Single decoder layer with Hyper-Connection residuals and MoE."""
 
-  def __init__(self, config: Any, layer_idx: int, *, include_ple: bool = True, rngs: nnx.Rngs):
+  def __init__(
+      self,
+      config: Any,
+      layer_idx: int,
+      *,
+      include_ple: bool = True,
+      sharding: Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
     c, emb, dt, wdt = config, int(config.emb_dim), jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
     ckw = {"eps": float(c.normalization_layer_epsilon), "dtype": dt, "weight_dtype": wdt, "rngs": rngs}
     hc_kw = {"emb_dim": emb, "hc_count": int(c.hc_count), "hc_lowrank": int(c.hc_lowrank), **ckw}
+    sharding_obj = sharding or DefaultSharding()
     cyc = int(c.inhomogeneous_layer_cycle_interval)
     self.layer_type = "linear_attention" if (layer_idx % cyc) != (cyc - 1) else "full_attention"
     self.attn_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
@@ -1594,6 +1710,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           num_k_heads=int(c.gdn_num_key_heads),
           num_v_heads=int(c.gdn_num_value_heads),
           **ckw,
+          sharding=sharding_obj,
           head_k_dim=int(c.gdn_key_head_dim),
           head_v_dim=int(c.gdn_value_head_dim),
           chunk_size=int(c.gdn_chunk_size),
@@ -1620,21 +1737,22 @@ class Qwen3_8DecoderLayer(nnx.Module):
           attention_kernel=str(c.qsa_attention_kernel),
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
-    use_tokamax_gmm = bool(getattr(c, "sparse_matmul", False) and getattr(c, "use_tokamax_gmm", False))
+    moe_executor = m3_moe.moe_from_config(c, sharding_obj)
     self.mlp = Qwen3_8SparseMoeBlock(
         emb_dim=emb,
         shared_expert_intermediate_size=int(c.mlp_dim),
         moe_mlp_dim=int(c.moe_mlp_dim),
         routed_scaling_factor=float(c.routed_scaling_factor),
         num_experts=int(c.num_experts),
+        sharding=sharding_obj,
         rngs=rngs,
         num_experts_per_tok=int(c.num_experts_per_tok),
         norm_topk_prob=bool(c.norm_topk_prob),
         dtype=dt,
         weight_dtype=wdt,
-        use_tokamax_gmm=use_tokamax_gmm,
+        executor=moe_executor,
     )
-    self.ple = build_ple_layer(c, layer_idx, rngs=rngs) if include_ple else None
+    self.ple = build_ple_layer(c, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 
   def __call__(
       self,
@@ -1647,6 +1765,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
       return_aux: bool = False,
   ) -> Any:
     """Executes single decoder layer forward pass."""
+    hidden_states = checkpoint_name(hidden_states, "decoder_layer_input")
     if self.ple is not None and ple_input_ids is not None:
       hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, conv_mask=conv_mask)
     mixed, inject = self.attn_hyper_connection.before_block(hidden_states)
@@ -1672,13 +1791,50 @@ class Qwen3_8DecoderLayer(nnx.Module):
 class Qwen3_8CycleBlock(nnx.Module):
   """4-layer cycle block composed of 3 GDN layers and 1 QSA layer."""
 
-  def __init__(self, config: Any, *, rngs: nnx.Rngs):
+  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs):
     self.gdn_0, self.gdn_1, self.gdn_2, self.qsa_3 = (
-        Qwen3_8DecoderLayer(config, i, include_ple=False, rngs=rngs) for i in range(4)
+        Qwen3_8DecoderLayer(config, i, include_ple=False, sharding=sharding, rngs=rngs) for i in range(4)
     )
 
 
-def create_scanned_cycles(config: Any, num_cycles: int, *, rngs: nnx.Rngs) -> Qwen3_8CycleBlock:
+def _is_nnx_var(node: Any) -> bool:
+  """Returns whether `node` is an `nnx.Variable` leaf for `jax.tree.map`."""
+  return isinstance(node, nnx.Variable)
+
+
+def _stack_cycle_vars(first: Any, *others: Any) -> Any:
+  """Stacks per-cycle `nnx.Variable` leaves along axis 0 while prepending `None` to `out_sharding`."""
+  if not isinstance(first, nnx.Variable):
+    return jnp.stack([first, *others], axis=0)
+  stacked = jnp.stack([first.get_value(), *(o.get_value() for o in others)], axis=0)
+  spec = first.get_metadata().get("out_sharding")
+  if isinstance(spec, jax.sharding.PartitionSpec):
+    new_spec = jax.sharding.PartitionSpec(None, *spec)
+    cur_sharding = getattr(first.get_value(), "sharding", None)
+    if isinstance(cur_sharding, jax.sharding.NamedSharding):
+      stacked = jax.device_put(stacked, jax.sharding.NamedSharding(cur_sharding.mesh, new_spec))
+    return first.replace(
+        stacked, out_sharding=new_spec, eager_sharding=bool(first.get_metadata().get("eager_sharding", False))
+    )
+  return first.replace(stacked)
+
+
+def _strip_cycle_axis(var: Any) -> Any:
+  """Drops the leading `None` scan axis from `out_sharding` metadata inside `apply_scanned_cycles`."""
+  if isinstance(var, nnx.Variable):
+    spec = var.get_metadata().get("out_sharding")
+    if isinstance(spec, jax.sharding.PartitionSpec) and len(spec) > 0:
+      return var.replace(out_sharding=jax.sharding.PartitionSpec(*spec[1:]))
+  return var
+
+
+def create_scanned_cycles(
+    config: Any,
+    num_cycles: int,
+    *,
+    sharding: Sharding | None = None,
+    rngs: nnx.Rngs,
+) -> Qwen3_8CycleBlock:
   """Creates scanned cycle block with stacked parameters along cycle axis."""
   if int(config.inhomogeneous_layer_cycle_interval) != 4:
     raise ValueError(
@@ -1689,8 +1845,52 @@ def create_scanned_cycles(config: Any, num_cycles: int, *, rngs: nnx.Rngs) -> Qw
     raise ValueError(f"Scanned cycles require num_decoder_layers to be a multiple of 4, got {config.num_decoder_layers}.")
   if bool(config.use_ple_layer) and int(config.ple_layer_id) != 1:
     raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {config.ple_layer_id}.")
-  sp = [nnx.split(Qwen3_8CycleBlock(config, rngs=rngs), nnx.Param, ...) for _ in range(num_cycles)]
-  return nnx.merge(sp[0][0], *(jax.tree.map(lambda *x: jnp.stack(x, 0), *(s[i] for s in sp)) for i in (1, 2)))
+  sp = [nnx.split(Qwen3_8CycleBlock(config, sharding=sharding, rngs=rngs), nnx.Param, ...) for _ in range(num_cycles)]
+  stacked_trees = [jax.tree.map(_stack_cycle_vars, *(s[i] for s in sp), is_leaf=_is_nnx_var) for i in (1, 2)]
+  return nnx.merge(sp[0][0], *stacked_trees)
+
+
+def _coerce_remat_callable(remat: Any) -> Callable[..., Any] | None:
+  """Extracts a `jax.checkpoint` policy callable from `remat` (`Remat`, callable, or `None`)."""
+  return m3_core_remat.policy_callable(remat)
+
+
+def _run_qwen3_8_sublayer(
+    layer: Qwen3_8DecoderLayer,
+    hidden_states: jax.Array,
+    *,
+    eff_policy: Callable[..., Any] | None,
+    return_aux: bool,
+    positions: jax.Array | None = None,
+    conv_mask: jax.Array | None = None,
+    ple_input_ids: jax.Array | None = None,
+    segment_ids: jax.Array | None = None,
+) -> Any:
+  """Executes one unscanned `Qwen3_8DecoderLayer`, wrapping in `jax.checkpoint(..., prevent_cse=True)` if active."""
+  dyn_kw = {
+      k: v
+      for k, v in (
+          ("positions", positions),
+          ("conv_mask", conv_mask),
+          ("ple_input_ids", ple_input_ids),
+          ("segment_ids", segment_ids),
+      )
+      if v is not None
+  }
+  if eff_policy is None:
+    return layer(hidden_states, return_aux=return_aux, **dyn_kw)
+  gd, lp, lr = nnx.split(layer, nnx.Param, ...)
+
+  def _eval_layer(h_in, p_in, r_in, kw_in):
+    mod = nnx.merge(gd, p_in, r_in)
+    out = mod(h_in, return_aux=return_aux, **kw_in)
+    _, _, updated_r = nnx.split(mod, nnx.Param, ...)
+    return out, updated_r
+
+  out, new_lr = jax.checkpoint(_eval_layer, policy=eff_policy, prevent_cse=True)(hidden_states, lp, lr, dyn_kw)
+  if jax.tree.leaves(new_lr):
+    nnx.update(layer, new_lr)
+  return out
 
 
 def apply_scanned_cycles(
@@ -1705,32 +1905,123 @@ def apply_scanned_cycles(
     segment_ids: jax.Array | None = None,
     return_aux: bool = False,
     remat: bool = False,
+    remat_policy: Any = None,
 ) -> Any:
-  """Executes scan over stacked cycle weights with conditional PLE at cycle 0."""
-  c_def, c_params, c_rest = nnx.split(cycles, nnx.Param, ...)
-  p_def, p_state = nnx.split(ple_layer) if ple_layer is not None else (None, None)
+  """Executes scan over stacked cycle weights with per-sublayer checkpoint barriers."""
+  eff_policy = _coerce_remat_callable(remat_policy)
+  if eff_policy is None and remat:
+    eff_policy = cp.nothing_saveable
+  if num_cycles == 1 and eff_policy is not None:
+    eff_policy = m3_core_remat.scan_safe_policy(eff_policy)
+  use_remat = eff_policy is not None
+  if not use_remat:
+    c_def, c_params, c_rest = nnx.split(cycles, nnx.Param, ...)
+    p_def, p_state = nnx.split(ple_layer) if ple_layer is not None else (None, None)
 
-  def ple_step(h, cyc_idx):
-    if p_def is not None and ple_input_ids is not None:
-      return jax.lax.cond(
-          cyc_idx == 0, lambda x: x + nnx.merge(p_def, p_state)(x, ple_input_ids, conv_mask=conv_mask), lambda x: x, h
-      )
-    return h
+    def ple_step(h, cyc_idx):
+      if p_def is not None and ple_input_ids is not None:
+        return jax.lax.cond(
+            cyc_idx == 0,
+            lambda x: x + nnx.merge(p_def, p_state)(x, ple_input_ids, conv_mask=conv_mask),
+            lambda x: x,
+            h,
+        )
+      return h
+
+    def _unremat_scan_fn(carry, xs):
+      carry = shard_batch(carry)
+      p_slice = jax.tree.map(_strip_cycle_axis, xs[0], is_leaf=_is_nnx_var)
+      r_slice = jax.tree.map(_strip_cycle_axis, xs[1], is_leaf=_is_nnx_var)
+      blk = nnx.merge(c_def, p_slice, r_slice)
+      kw = {"positions": positions, "conv_mask": conv_mask, "segment_ids": segment_ids}
+      if return_aux:
+        h, a0 = blk.gdn_0(carry, return_aux=True, **kw)
+        h, a1 = blk.gdn_1(ple_step(h, xs[2]), return_aux=True, **kw)
+        h, a2 = blk.gdn_2(h, return_aux=True, **kw)
+        h, a3 = blk.qsa_3(h, return_aux=True, **kw)
+        return shard_batch(h), (a0, a1, a2, a3)
+      h = ple_step(blk.gdn_0(carry, **kw), xs[2])
+      return shard_batch(blk.qsa_3(blk.gdn_2(blk.gdn_1(h, **kw), **kw), **kw)), None
+
+    res = jax.lax.scan(_unremat_scan_fn, hidden_states, (c_params, c_rest, jnp.arange(num_cycles)))
+    if return_aux:
+      return res[0], [jax.tree.map(lambda x, c=c: x[c], res[1][k]) for c in range(num_cycles) for k in range(4)]
+    return res[0]
+
+  sub_names = ("gdn_0", "gdn_1", "gdn_2", "qsa_3")
+  sub_defs: dict[str, Any] = {}
+  sub_params: dict[str, Any] = {}
+  sub_rests: dict[str, Any] = {}
+  for name in sub_names:
+    gd, lp, lr = nnx.split(getattr(cycles, name), nnx.Param, ...)
+    sub_defs[name] = gd
+    sub_params[name] = lp
+    sub_rests[name] = lr
+
+  p_def, p_params, p_rest = nnx.split(ple_layer, nnx.Param, ...) if ple_layer is not None else (None, None, None)
+  dyn_kw = {
+      k: v for k, v in (("positions", positions), ("conv_mask", conv_mask), ("segment_ids", segment_ids)) if v is not None
+  }
+  ple_kw = {"conv_mask": conv_mask} if conv_mask is not None else {}
+
+  def _run_slot(name: str, h_in: jax.Array, p_slice: Any, r_slice: Any, cyc_idx: jax.Array) -> Any:
+    gd = sub_defs[name]
+    lp = jax.tree.map(_strip_cycle_axis, p_slice, is_leaf=_is_nnx_var)
+    lr = jax.tree.map(_strip_cycle_axis, r_slice, is_leaf=_is_nnx_var)
+    # Keep `jax.lax.cond` inside `gdn_1`'s outer `jax.checkpoint` (matching unscanned `layers_1`) so
+    # `cond` linearization never pads the false branch with `p_params`-shaped residuals across cycles.
+    with_ple = name == "gdn_1" and p_def is not None and ple_input_ids is not None
+
+    def _eval_slot(x_in, p_in, r_in, kw_in, cyc_in, pp_in, pr_in, pids_in, pkw_in):
+      if with_ple:
+        x_in = jax.lax.cond(
+            cyc_in == 0,
+            lambda z: z + nnx.merge(p_def, pp_in, pr_in)(z, pids_in, **pkw_in),
+            lambda z: z,
+            x_in,
+        )
+        x_in = shard_batch(x_in)
+      lyr = nnx.merge(gd, p_in, r_in)
+      return lyr(x_in, return_aux=return_aux, **kw_in)
+
+    args = (
+        h_in,
+        lp,
+        lr,
+        dyn_kw,
+        cyc_idx if with_ple else None,
+        p_params if with_ple else None,
+        p_rest if with_ple else None,
+        ple_input_ids if with_ple else None,
+        ple_kw if with_ple else None,
+    )
+    if use_remat:
+      # Unlike `ScannedLayers` (`prevent_cse=False`, one layer per scan step), each cycle chains
+      # four heterogeneous sublayers (`3x GDN + 1x QSA`); the outer scan boundary only blocks
+      # cross-cycle CSE, so `prevent_cse=False` lets intra-cycle CSE keep cross-sublayer
+      # intermediates live across backward (0.51 -> 0.76 GiB peak HBM on 2-cycle mini at seq 1024).
+      return jax.checkpoint(_eval_slot, policy=eff_policy, prevent_cse=True)(*args)
+    return _eval_slot(*args)
 
   def scan_fn(carry, xs):
-    carry = shard_batch(carry)
-    blk, kw = nnx.merge(c_def, xs[0], xs[1]), {"positions": positions, "conv_mask": conv_mask, "segment_ids": segment_ids}
+    p_slices, r_slices, cyc_idx = xs
+    h = shard_batch(carry)
     if return_aux:
-      h, a0 = blk.gdn_0(carry, return_aux=True, **kw)
-      h, a1 = blk.gdn_1(ple_step(h, xs[2]), return_aux=True, **kw)
-      h, a2 = blk.gdn_2(h, return_aux=True, **kw)
-      h, a3 = blk.qsa_3(h, return_aux=True, **kw)
+      h, a0 = _run_slot("gdn_0", h, p_slices["gdn_0"], r_slices["gdn_0"], cyc_idx)
+      h, a1 = _run_slot("gdn_1", shard_batch(h), p_slices["gdn_1"], r_slices["gdn_1"], cyc_idx)
+      h, a2 = _run_slot("gdn_2", shard_batch(h), p_slices["gdn_2"], r_slices["gdn_2"], cyc_idx)
+      h, a3 = _run_slot("qsa_3", shard_batch(h), p_slices["qsa_3"], r_slices["qsa_3"], cyc_idx)
       return shard_batch(h), (a0, a1, a2, a3)
-    h = ple_step(blk.gdn_0(carry, **kw), xs[2])
-    return shard_batch(blk.qsa_3(blk.gdn_2(blk.gdn_1(h, **kw), **kw), **kw)), None
+    h = shard_batch(_run_slot("gdn_0", h, p_slices["gdn_0"], r_slices["gdn_0"], cyc_idx))
+    h = shard_batch(_run_slot("gdn_1", h, p_slices["gdn_1"], r_slices["gdn_1"], cyc_idx))
+    h = shard_batch(_run_slot("gdn_2", h, p_slices["gdn_2"], r_slices["gdn_2"], cyc_idx))
+    h = shard_batch(_run_slot("qsa_3", h, p_slices["qsa_3"], r_slices["qsa_3"], cyc_idx))
+    return h, None
 
-  step_fn = jax.checkpoint(scan_fn, prevent_cse=False) if remat else scan_fn
-  res = jax.lax.scan(step_fn, hidden_states, (c_params, c_rest, jnp.arange(num_cycles)))
+  # Retain the trip-count-1 while loop as a memory barrier when `num_cycles == 1` so XLA does not
+  # inline the single cycle and overlap activation temporaries across the remat boundary.
+  with m3_core_remat.trip_count_one_scan_barrier(num_cycles == 1):
+    res = jax.lax.scan(scan_fn, hidden_states, (sub_params, sub_rests, jnp.arange(num_cycles)))
   if return_aux:
     return res[0], [jax.tree.map(lambda x, c=c: x[c], res[1][k]) for c in range(num_cycles) for k in range(4)]
   return res[0]
@@ -1759,7 +2050,7 @@ def copy_unscanned_to_scanned(unscanned_decoder: Any, scanned_decoder: Any) -> N
   for k, name in enumerate(["gdn_0", "gdn_1", "gdn_2", "qsa_3"]):
     a = "linear_attn" if k < 3 else "self_attn"
     st = [nnx.state(get_sub(getattr(u, f"layers_{4 * c + k}"), a)) for c in range(s.num_cycles)]
-    nnx.update(get_sub(getattr(s.cycles, name), a), jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *st))
+    nnx.update(get_sub(getattr(s.cycles, name), a), jax.tree.map(_stack_cycle_vars, *st, is_leaf=_is_nnx_var))
   for m in ("token_embedder", "hyper_connection_mixer"):
     nnx.update(getattr(s, m), nnx.state(getattr(u, m)))
   if u.ple_layer_id is not None:
@@ -1774,9 +2065,11 @@ def copy_unscanned_to_scanned(unscanned_decoder: Any, scanned_decoder: Any) -> N
 class Qwen3_8MTPBlock(nnx.Module):
   """Single-layer MTP draft block fusing next-token embeddings and HC streams."""
 
-  def __init__(self, config: Any, *, rngs: nnx.Rngs):
+  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs):
     self.config, self.emb_dim = config, int(config.emb_dim)
     self.hc_count, self.hc_lowrank = int(config.hc_count), int(config.hc_lowrank)
+    self.remat_policy: Callable[..., Any] | None = None
+    self.remat = False
     dt, wdt, eps = jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype), float(config.normalization_layer_epsilon)
     self.pre_fc_norm_embedding = Qwen3_8RMSNorm(self.emb_dim, eps=eps, rngs=rngs)
     self.pre_fc_norm_hidden = Qwen3_8RMSNorm(self.hc_count * self.emb_dim, eps=eps, rngs=rngs)
@@ -1784,7 +2077,7 @@ class Qwen3_8MTPBlock(nnx.Module):
     self.fc_embedding = nnx.Linear(self.emb_dim, self.emb_dim, **l_kw)
     self.fc_hidden = nnx.Linear(self.emb_dim, self.emb_dim, **l_kw)
     cyc = int(config.inhomogeneous_layer_cycle_interval)
-    self.layers_0 = Qwen3_8DecoderLayer(config, layer_idx=cyc - 1, include_ple=False, rngs=rngs)
+    self.layers_0 = Qwen3_8DecoderLayer(config, layer_idx=cyc - 1, include_ple=False, sharding=sharding, rngs=rngs)
     self.hyper_connection_mixer = Qwen3_8GatedResidual(
         emb_dim=self.emb_dim,
         hc_count=self.hc_count,
@@ -1820,12 +2113,26 @@ class Qwen3_8MTPBlock(nnx.Module):
     h_norm = self.pre_fc_norm_hidden(hc_hidden_states).reshape(*hc_hidden_states.shape[:-1], self.hc_count, self.emb_dim)
     h_proj = self.fc_hidden(h_norm)
     h_mtp_in = (h_proj + jnp.expand_dims(e_proj, axis=-2)).reshape(hc_hidden_states.shape)
-    out = self.layers_0(
-        h_mtp_in, positions=positions, conv_mask=conv_mask, segment_ids=segment_ids, return_aux=return_aux
+    eff_policy = self.remat_policy if self.remat else None
+    if self.remat and eff_policy is None:
+      eff_policy = cp.nothing_saveable
+    out = _run_qwen3_8_sublayer(
+        self.layers_0,
+        h_mtp_in,
+        eff_policy=eff_policy,
+        return_aux=return_aux,
+        positions=positions,
+        conv_mask=conv_mask,
+        segment_ids=segment_ids,
     )
     h_layer, aux = out if return_aux else (out, None)
     h_out = self.hyper_connection_mixer.mix_input(h_layer)
     return (h_out, aux) if return_aux else h_out
+
+  def set_remat(self, remat: Any) -> None:
+    """Updates the MTP block's activation checkpointing policy in place."""
+    self.remat_policy = _coerce_remat_callable(remat)
+    self.remat = self.remat_policy is not None
 
 
 # =================================================================================================
@@ -1858,18 +2165,27 @@ def router_load_balancing_loss(
     num_experts: int,
     mask: jax.Array | None = None,
     mtp_mask: jax.Array | None = None,
+    segment_ids: jax.Array | None = None,
 ) -> jax.Array:
   """Computes MoE router load balancing auxiliary loss across decoder layers."""
   if aux_list is None:
     raise ValueError("aux_list cannot be None.")
+  eff_mask: jax.Array | None = None
+  if mask is not None:
+    eff_mask = mask != 0
+  if segment_ids is not None:
+    seg_valid = segment_ids != 0
+    eff_mask = seg_valid if eff_mask is None else (eff_mask & seg_valid)
+  eff_mtp_mask = (mtp_mask != 0) if mtp_mask is not None else eff_mask
+
   if isinstance(aux_list, dict):
     if "layer_aux" not in aux_list:
       raise ValueError("aux_list dict must contain 'layer_aux'.")
-    layer_items = [(layer, mask) for layer in aux_list["layer_aux"]]
+    layer_items = [(layer, eff_mask) for layer in aux_list["layer_aux"]]
     if aux_list.get("mtp_aux") is not None:
-      layer_items.append((aux_list["mtp_aux"], mtp_mask if mtp_mask is not None else mask))
+      layer_items.append((aux_list["mtp_aux"], eff_mtp_mask))
   elif isinstance(aux_list, (list, tuple)):
-    layer_items = [(layer, mask) for layer in aux_list]
+    layer_items = [(layer, eff_mask) for layer in aux_list]
   else:
     raise ValueError(f"Unsupported aux_list type: {type(aux_list)}.")
   if not layer_items:
@@ -1889,7 +2205,7 @@ def router_load_balancing_loss(
     oh_reduce_axes = tuple(range(oh.ndim - 1))
     prob_reduce_axes = tuple(range(r_probs.ndim - 1))
     if layer_mask is not None:
-      m = layer_mask.astype(jnp.float32)
+      m = (layer_mask != 0).astype(jnp.float32)
       tokens_per_expert_sum = tokens_per_expert_sum + jnp.sum(oh * jnp.expand_dims(m, (-1, -2)), axis=oh_reduce_axes)
       router_prob_sum = router_prob_sum + jnp.sum(r_probs * jnp.expand_dims(m, -1), axis=prob_reduce_axes)
       total_rows = total_rows + jnp.sum(m)
@@ -1930,7 +2246,11 @@ def compute_total_loss(
   aux = out[1] if (run_mtp or need_aux) else None
   mtp_logits = aux["mtp_logits"] if (run_mtp and need_aux) else (out[1] if run_mtp else None)
 
-  primary_loss = cross_entropy_loss(logits, target_tokens, mask=target_mask)
+  eff_target_mask = target_mask
+  if segment_ids is not None:
+    seg_valid = (segment_ids != 0).astype(jnp.float32)
+    eff_target_mask = seg_valid if eff_target_mask is None else (eff_target_mask.astype(jnp.float32) * seg_valid)
+  primary_loss = cross_entropy_loss(logits, target_tokens, mask=eff_target_mask)
 
   mtp_aux_mask = None
   mtp_loss = None
@@ -1955,6 +2275,7 @@ def compute_total_loss(
           int(model.config.num_experts),
           mask=target_mask,
           mtp_mask=mtp_aux_mask,
+          segment_ids=segment_ids,
       )
       if need_aux
       else jnp.array(0.0, dtype=jnp.float32)
@@ -1998,15 +2319,12 @@ def _positions_and_conv_mask(
 class Qwen3_8Decoder(nnx.Module):
   """Decoder stack with token embedding, 4-stream residual, and final mixer."""
 
-  def __init__(self, config: Any, *, rngs: nnx.Rngs):
+  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs):
     c, dt, wdt = config, jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
     self.emb_dim, self.vocab_size, self.eos_token_id = int(c.emb_dim), int(c.vocab_size), int(c.ple_eos_token_id)
     self.num_layers, self.hc_count, self.scan_layers = int(c.num_decoder_layers), int(c.hc_count), bool(c.scan_layers)
-    self.remat = str(getattr(c, "remat_policy", "none")) not in (
-        "none",
-        "",
-        "None",
-    )
+    self.remat_policy: Callable[..., Any] | None = None
+    self.remat = False
     self.dtype, self.weight_dtype = dt, wdt
     self.token_embedder = nnx.Embed(self.vocab_size, self.emb_dim, dtype=dt, param_dtype=wdt, rngs=rngs)
     self.ple_layer_id = int(c.ple_layer_id) if bool(c.use_ple_layer) else None
@@ -2021,11 +2339,11 @@ class Qwen3_8Decoder(nnx.Module):
       if bool(config.use_ple_layer) and int(config.ple_layer_id) != 1:
         raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {config.ple_layer_id}.")
       self.num_cycles = self.num_layers // 4
-      self.cycles = create_scanned_cycles(config, self.num_cycles, rngs=rngs)
-      self.ple = build_ple_layer(config, rngs=rngs)
+      self.cycles = create_scanned_cycles(config, self.num_cycles, sharding=sharding, rngs=rngs)
+      self.ple = build_ple_layer(config, sharding=sharding, rngs=rngs)
     else:
       for i in range(self.num_layers):
-        setattr(self, f"layers_{i}", Qwen3_8DecoderLayer(config, i, include_ple=True, rngs=rngs))
+        setattr(self, f"layers_{i}", Qwen3_8DecoderLayer(config, i, include_ple=True, sharding=sharding, rngs=rngs))
     self.hyper_connection_mixer = Qwen3_8GatedResidual(
         emb_dim=self.emb_dim,
         hc_count=self.hc_count,
@@ -2055,6 +2373,9 @@ class Qwen3_8Decoder(nnx.Module):
         init_hyper_connection_streams(tok_emb, hc_count=self.hc_count),
         [],
     )
+    eff_policy = self.remat_policy if self.remat else None
+    if self.remat and eff_policy is None:
+      eff_policy = cp.nothing_saveable
     if self.scan_layers:
       res = apply_scanned_cycles(
           self.cycles,
@@ -2067,12 +2388,20 @@ class Qwen3_8Decoder(nnx.Module):
           segment_ids=decoder_segment_ids,
           return_aux=return_aux,
           remat=self.remat,
+          remat_policy=eff_policy,
       )
       h, aux_list = res if return_aux else (res, [])
     else:
       for i in range(self.num_layers):
-        out = getattr(self, f"layers_{i}")(
-            h, positions=pos, conv_mask=cmask, ple_input_ids=pids, segment_ids=decoder_segment_ids, return_aux=return_aux
+        out = _run_qwen3_8_sublayer(
+            getattr(self, f"layers_{i}"),
+            h,
+            eff_policy=eff_policy,
+            return_aux=return_aux,
+            positions=pos,
+            conv_mask=cmask,
+            ple_input_ids=pids,
+            segment_ids=decoder_segment_ids,
         )
         h, _ = (out[0], aux_list.append(out[1])) if return_aux else (out, None)
     h_4stream, h_mixed = h, shard_batch(self.hyper_connection_mixer.mix_input(h))
@@ -2080,12 +2409,26 @@ class Qwen3_8Decoder(nnx.Module):
       return (h_mixed, h_4stream, aux_list) if return_aux else (h_mixed, h_4stream)
     return (h_mixed, aux_list) if return_aux else h_mixed
 
+  def set_remat(self, remat: Any) -> None:
+    """Updates the decoder's per-sublayer activation checkpointing policy in place."""
+    self.remat_policy = _coerce_remat_callable(remat)
+    self.remat = self.remat_policy is not None
+
 
 class Qwen3_8FlashNextModel(nnx.Module):
   """Top-level Qwen3.8-Flash-Next model with decoder and lm_head."""
 
-  def __init__(self, config: Any, mesh: Any = None, *, quant_mode: str = "train", rngs: nnx.Rngs):
-    self.config, self.mesh, self.quant_mode, self.decoder = config, mesh, quant_mode, Qwen3_8Decoder(config, rngs=rngs)
+  def __init__(
+      self,
+      config: Any,
+      mesh: Any = None,
+      *,
+      quant_mode: str = "train",
+      sharding: Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
+    self.decoder = Qwen3_8Decoder(config, sharding=sharding, rngs=rngs)
     self.lm_head = nnx.Linear(
         self.decoder.emb_dim,
         self.decoder.vocab_size,
@@ -2097,7 +2440,7 @@ class Qwen3_8FlashNextModel(nnx.Module):
     mtp_layers = int(getattr(config, "mtp_num_layers", 0))
     if mtp_layers not in (0, 1):
       raise ValueError(f"mtp_num_layers must be 0 or 1, got {mtp_layers}.")
-    self.mtp = Qwen3_8MTPBlock(config, rngs=rngs) if mtp_layers > 0 else None
+    self.mtp = Qwen3_8MTPBlock(config, sharding=sharding, rngs=rngs) if mtp_layers > 0 else None
 
   def __call__(
       self,
@@ -2163,7 +2506,19 @@ class Qwen3_8FlashNextModel(nnx.Module):
 
 
 def create_qwen3_8_flash_next_model(
-    config: Any, mesh: Any = None, *, rngs: nnx.Rngs | None = None, quant_mode_str: str = "train", **_: Any
+    config: Any,
+    mesh: Any = None,
+    *,
+    rngs: nnx.Rngs | None = None,
+    quant_mode_str: str = "train",
+    sharding: Sharding | None = None,
+    **_: Any,
 ) -> Qwen3_8FlashNextModel:
   """Factory function creating a Qwen3_8FlashNextModel instance."""
-  return Qwen3_8FlashNextModel(config=config, mesh=mesh, quant_mode=quant_mode_str, rngs=rngs or nnx.Rngs(params=0))
+  return Qwen3_8FlashNextModel(
+      config=config,
+      mesh=mesh,
+      quant_mode=quant_mode_str,
+      sharding=sharding,
+      rngs=rngs or nnx.Rngs(params=0),
+  )

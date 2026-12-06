@@ -58,7 +58,7 @@ except ImportError:
 # ==============================================================================
 
 # Diffusers sub-folders that can be stored; each becomes `<name>_state` + `<name>_config` items.
-_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder")
+_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder", "image_encoder")
 # Weight-free diffusers sub-folders stored as a `<name>_config` item only: {name: config file}.
 _CONFIG_ONLY_COMPONENTS = {"scheduler": "scheduler_config.json"}
 # Item names written by earlier versions of this converter (restore-only).
@@ -194,7 +194,7 @@ def restore_diffusers_checkpoint(checkpoint_dir: str, step: Optional[int] = None
 # ==============================================================================
 
 # Non-converted pipeline components loaded at inference time by their own libraries (transformers, ...).
-_AUXILIARY_COMPONENTS = ("tokenizer", "scheduler", "image_encoder", "image_processor")
+_AUXILIARY_COMPONENTS = ("tokenizer", "scheduler", "image_processor")
 
 
 def download_diffusers_components(
@@ -364,6 +364,17 @@ def _hf_cache_dir() -> str:
   return os.environ.get("CACHE_DIR", os.path.join(os.environ.get("HF_HOME", "/dev/shm/hf_cache"), "maxdiffusion"))
 
 
+def model_index_components(repo_dir: str) -> set[str]:
+  """Components a diffusers repo ships, from its model_index.json.
+
+  Entries look like `"vae": ["diffusers", "AutoencoderKLWan"]`; an optional component that is absent is either
+  missing or `[null, null]` (e.g. `transformer_2` in Wan 2.2 TI2V 5B). Scalar entries are pipeline settings.
+  """
+  with open(os.path.join(repo_dir, "model_index.json"), "r", encoding="utf-8") as f:
+    index = json.load(f)
+  return {name for name, entry in index.items() if isinstance(entry, list) and entry[0] is not None}
+
+
 def convert_diffusers_states(config) -> dict:
   """Downloads and converts every component of `config.pretrained_model_name_or_path` in memory.
 
@@ -385,8 +396,13 @@ def convert_diffusers_states(config) -> dict:
   )
   weights_dtype = np.dtype(jnp.dtype(getattr(config, "weights_dtype", "bfloat16")))
   scan_layers = bool(getattr(config, "scan_layers", False))
+  # The mapping covers the whole model family (e.g. `image_encoder` for Wan 2.1 I2V only); convert what this
+  # checkpoint's model_index.json lists. A listed component with missing files still fails in the conversion.
+  listed = model_index_components(repo_dir)
   outputs = {}
   for component in mapping_cls.COMPONENTS:
+    if component not in listed:
+      continue
     state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
     outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
   for component, config_file in _CONFIG_ONLY_COMPONENTS.items():

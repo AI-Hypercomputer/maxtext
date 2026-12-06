@@ -13,10 +13,16 @@
 # limitations under the License.
 
 """Transformer model definition."""
+
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
+import collections
 import functools
+import hashlib
+import hmac
+import os
+import threading
 from typing import Optional
 
 from flax import nnx
@@ -50,6 +56,72 @@ from maxtext.utils.sharding import maybe_shard_with_logical
 from maxtext.utils.sharding import get_logical_axis_rules
 
 import transformers
+
+
+_NGRAM_HASH_CACHE_MAXSIZE = 8
+_NGRAM_HASH_CACHE_SALT = os.urandom(32)
+_NGRAM_HASH_CACHE_LOCK = threading.Lock()
+_NGRAM_HASH_CACHE: collections.OrderedDict[tuple[object, ...], NgramHashMapping] = collections.OrderedDict()
+
+
+def _token_cache_digest(hf_access_token: Optional[str]) -> Optional[bytes]:
+  """Returns a per-process salted HMAC digest so cache keys do not retain plaintext tokens."""
+  if hf_access_token is None:
+    return None
+  return hmac.new(_NGRAM_HASH_CACHE_SALT, str(hf_access_token).encode("utf-8"), hashlib.sha256).digest()
+
+
+def _get_ngram_hash_mapping(
+    tokenizer_path: str,
+    hf_access_token: Optional[str],
+    engram_vocab_bases: tuple[int, ...],
+    max_ngram_size: int,
+    engram_num_heads: int,
+    layer_ids: tuple[int, ...],
+    seed: int,
+) -> NgramHashMapping:
+  """Returns the n-gram hash tables shared by every engram layer, built once per distinct config.
+
+  Building them loads the tokenizer and decodes and normalizes its whole vocabulary in Python, which takes tens of
+  seconds; uncached, that repeats for every engram layer on every model construction (one AOT compile alone builds the
+  model three times). `NgramHashMapping` only holds host NumPy tables that it never mutates after `__init__` (see
+  `CompressedTokenizer.lookup_table`), so one instance can be shared across layers and model builds.
+  """
+  cache_key = (
+      tokenizer_path,
+      _token_cache_digest(hf_access_token),
+      engram_vocab_bases,
+      max_ngram_size,
+      engram_num_heads,
+      layer_ids,
+      seed,
+  )
+  with _NGRAM_HASH_CACHE_LOCK:
+    cached = _NGRAM_HASH_CACHE.get(cache_key)
+    if cached is not None:
+      _NGRAM_HASH_CACHE.move_to_end(cache_key)
+      return cached
+
+  tokenizer = transformers.AutoTokenizer.from_pretrained(tokenizer_path, token=hf_access_token)
+  mapping = NgramHashMapping(
+      engram_vocab_bases=list(engram_vocab_bases),
+      max_ngram_size=max_ngram_size,
+      engram_num_heads=engram_num_heads,
+      layer_ids=list(layer_ids),
+      tokenizer=tokenizer,
+      pad_id=tokenizer.pad_token_id,
+      seed=seed,
+  )
+  with _NGRAM_HASH_CACHE_LOCK:
+    existing = _NGRAM_HASH_CACHE.get(cache_key)
+    if existing is not None:
+      _NGRAM_HASH_CACHE.move_to_end(cache_key)
+      return existing
+    _NGRAM_HASH_CACHE[cache_key] = mapping
+    if len(_NGRAM_HASH_CACHE) > _NGRAM_HASH_CACHE_MAXSIZE:
+      _NGRAM_HASH_CACHE.popitem(last=False)
+  return mapping
+
 
 # -----------------------------------------
 # The Decoder Layer for DeepSeek v3
@@ -116,16 +188,13 @@ class DeepSeekGenericLayer(nnx.Module):
           epsilon=self.config.normalization_layer_epsilon,
           rngs=rngs,
       )
-      tokenizer = transformers.AutoTokenizer.from_pretrained(config.tokenizer_path, token=config.hf_access_token)
-      # TODO(ranran): Refactor NgramHashMapping to initialize once globally or at the model level.
-      # Moving this to decoders.py currently causes JAX initialization errors.
-      self.ngram_hash_mapping = NgramHashMapping(
-          engram_vocab_bases=config.engram_vocab_bases,
+      self.ngram_hash_mapping = _get_ngram_hash_mapping(
+          tokenizer_path=config.tokenizer_path,
+          hf_access_token=config.hf_access_token,
+          engram_vocab_bases=tuple(config.engram_vocab_bases),
           max_ngram_size=config.engram_max_ngram_size,
           engram_num_heads=config.engram_num_heads,
-          layer_ids=config.engram_layers,
-          tokenizer=tokenizer,
-          pad_id=tokenizer.pad_token_id,
+          layer_ids=tuple(config.engram_layers),
           seed=config.engram_seed,
       )
       self.engram = Engram(
@@ -144,44 +213,52 @@ class DeepSeekGenericLayer(nnx.Module):
       self.engram_layer_norm = None
       self.engram = None
 
+    self.is_shared_layer = False
+    self.served_group_size = 1
     # DeepSeek V4 natively overrides this block with CompressedAttention.
     if self.config.decoder_block != DecoderBlockType.DEEPSEEK4:
-      self.self_attention = attention_mla.MLA(
-          config=self.config,
-          num_query_heads=self.config.num_query_heads,
-          num_kv_heads=self.config.num_kv_heads,
-          head_dim=self.config.head_dim,
-          max_target_length=self.config.max_target_length,
-          max_prefill_predict_length=self.config.max_prefill_predict_length,
-          attention_kernel=self.config.attention,
-          attention_type=AttentionType(self.config.attention_type),
-          inputs_q_shape=self.dummy_inputs_shape,
-          inputs_kv_shape=self.dummy_inputs_shape,
-          mesh=mesh,
-          dtype=self.config.dtype,
-          weight_dtype=self.config.weight_dtype,
-          dropout_rate=self.config.dropout_rate,
-          name="self_attention",
-          quant=quant,
-          kv_quant=quantizations.configure_kv_quant(self.config),
-          q_lora_rank=self.config.q_lora_rank,
-          kv_lora_rank=self.config.kv_lora_rank,
-          qk_nope_head_dim=self.config.qk_nope_head_dim,
-          qk_rope_head_dim=self.config.qk_rope_head_dim,
-          v_head_dim=self.config.v_head_dim,
-          max_position_embeddings=self.config.max_position_embeddings,
-          original_max_position_embeddings=self.config.original_max_position_embeddings,
-          mscale=self.config.mscale,
-          rope_factor=self.config.rope_factor,
-          model_mode=model_mode,
-          rngs=rngs,
-          attn_logits_soft_cap=self.config.attn_logits_soft_cap,
-      )
+      self._init_self_attention()
 
     self.dropout = Dropout(rate=self.config.dropout_rate, broadcast_dims=(-2,), rngs=self.rngs)
     if self.is_mhc_enabled:
       self.mhc_attention = mhc.ManifoldConstrainedHyperConnections(self.config, self.config.emb_dim, self.mesh, self.rngs)
       self.mhc_mlp = mhc.ManifoldConstrainedHyperConnections(self.config, self.config.emb_dim, self.mesh, self.rngs)
+
+  def _init_self_attention(self) -> None:
+    """Initializes the MLA self-attention submodule."""
+    self.self_attention = attention_mla.MLA(
+        config=self.config,
+        num_query_heads=self.config.num_query_heads,
+        num_kv_heads=self.config.num_kv_heads,
+        head_dim=self.config.head_dim,
+        max_target_length=self.config.max_target_length,
+        max_prefill_predict_length=self.config.max_prefill_predict_length,
+        attention_kernel=self.config.attention,
+        attention_type=AttentionType(self.config.attention_type),
+        inputs_q_shape=self.dummy_inputs_shape,
+        inputs_kv_shape=self.dummy_inputs_shape,
+        mesh=self.mesh,
+        dtype=self.config.dtype,
+        weight_dtype=self.config.weight_dtype,
+        dropout_rate=self.config.dropout_rate,
+        name="self_attention",
+        quant=self.quant,
+        kv_quant=quantizations.configure_kv_quant(self.config),
+        q_lora_rank=self.config.q_lora_rank,
+        kv_lora_rank=self.config.kv_lora_rank,
+        qk_nope_head_dim=self.config.qk_nope_head_dim,
+        qk_rope_head_dim=self.config.qk_rope_head_dim,
+        v_head_dim=self.config.v_head_dim,
+        max_position_embeddings=self.config.max_position_embeddings,
+        original_max_position_embeddings=self.config.original_max_position_embeddings,
+        mscale=self.config.mscale,
+        rope_factor=self.config.rope_factor,
+        model_mode=self.model_mode,
+        is_shared_layer=self.is_shared_layer,
+        served_group_size=self.served_group_size,
+        rngs=self.rngs,
+        attn_logits_soft_cap=self.config.attn_logits_soft_cap,
+    )
 
   def mlp_op(self, x, deterministic, *args, **kwargs):
     """Executes the MLP operation. To be implemented by subclasses."""
@@ -219,9 +296,11 @@ class DeepSeekGenericLayer(nnx.Module):
       model_mode,
       previous_chunk=None,
       slot: None | int = None,
+      cached_indexer_state=None,
+      layer_idx=None,
   ):
     """Executes the attention layer."""
-    attention_result, _ = self.self_attention(
+    attention_result, _, new_indexer_state = self.self_attention(
         x,
         x,
         decoder_positions,
@@ -231,8 +310,11 @@ class DeepSeekGenericLayer(nnx.Module):
         out_sharding=self.out_sharding,
         previous_chunk=previous_chunk,
         slot=slot,
+        cached_indexer_state=cached_indexer_state,
+        layer_idx=layer_idx,
+        return_indexer_state=True,
     )
-    return self.with_logical_constraint(attention_result)
+    return self.with_logical_constraint(attention_result), new_indexer_state
 
   @property
   def logical_axis_names(self):
@@ -248,7 +330,19 @@ class DeepSeekGenericLayer(nnx.Module):
     axis_names = ["activation_batch", length_name, "activation_mlp"]
     return axis_names
 
-  def post_process(self, layer_output, load_balance_loss, moe_bias_updates, kv_cache=None):
+  def _format_layer_return(self, layer_output, kv_cache, cached_indexer_state=None):
+    """Formats the layer return tuple for sequential and scanned execution."""
+    del cached_indexer_state
+    return layer_output, (None if self.config.scan_layers else kv_cache)
+
+  def post_process(
+      self,
+      layer_output,
+      load_balance_loss,
+      moe_bias_updates,
+      kv_cache=None,
+      cached_indexer_state=None,
+  ):
     """postprocessing."""
 
     if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
@@ -276,11 +370,9 @@ class DeepSeekGenericLayer(nnx.Module):
           jnp.sum(layer_output == 0) / jnp.size(layer_output),
       )
 
-    if self.config.scan_layers:
-      return layer_output, None
-    return layer_output, kv_cache
+    return self._format_layer_return(layer_output, kv_cache, cached_indexer_state)
 
-  def self_attention_with_norm_op(
+  def _self_attention_with_norm_and_indexer_op(
       self,
       inputs,
       decoder_segment_ids,
@@ -289,9 +381,13 @@ class DeepSeekGenericLayer(nnx.Module):
       model_mode,
       previous_chunk=None,
       slot: None | int = None,
+      cached_indexer_state=None,
+      layer_idx=None,
   ):
-    """self-attention with normalization"""
+    """Self-attention with normalization and optional IndexShare state propagation."""
     if self.is_mhc_enabled:
+      if self.config.use_index_share:
+        raise ValueError("use_index_share=True is not supported with mhc_expansion_rate > 1.")
       intermediate_inputs, _ = self.mhc_attention(
           self.pre_attention_norm_op,
           self.self_attention,
@@ -305,9 +401,10 @@ class DeepSeekGenericLayer(nnx.Module):
           previous_chunk=previous_chunk,
           slot=slot,
       )
+      new_indexer_state = None
     else:
       lnx = self.pre_attention_norm_op(inputs)
-      attention_lnx = self.attention_op(
+      attention_lnx, new_indexer_state = self.attention_op(
           lnx,
           decoder_segment_ids,
           decoder_positions,
@@ -315,10 +412,34 @@ class DeepSeekGenericLayer(nnx.Module):
           model_mode,
           previous_chunk,
           slot,
+          cached_indexer_state=cached_indexer_state,
+          layer_idx=layer_idx,
       )
       intermediate_inputs = inputs + attention_lnx
     # Normalization
     hidden_states = self.post_attention_norm_op(intermediate_inputs)
+    return hidden_states, intermediate_inputs, new_indexer_state
+
+  def self_attention_with_norm_op(
+      self,
+      inputs,
+      decoder_segment_ids,
+      decoder_positions,
+      deterministic,
+      model_mode,
+      previous_chunk=None,
+      slot: None | int = None,
+  ):
+    """self-attention with normalization"""
+    hidden_states, intermediate_inputs, _ = self._self_attention_with_norm_and_indexer_op(
+        inputs,
+        decoder_segment_ids,
+        decoder_positions,
+        deterministic,
+        model_mode,
+        previous_chunk,
+        slot,
+    )
     return hidden_states, intermediate_inputs
 
   def engram_op(self, x, decoder_input_tokens, model_mode):
@@ -386,6 +507,8 @@ class DeepSeekDenseLayer(DeepSeekGenericLayer):
       kv_cache=None,
       attention_metadata=None,
       decoder_input_tokens=None,
+      cached_indexer_state=None,
+      layer_idx=None,
   ):
     # Unpack inputs if it's a tuple (e.g. from a previous layer returning (hidden_states, kv_cache))
     if isinstance(inputs, tuple):
@@ -397,7 +520,7 @@ class DeepSeekDenseLayer(DeepSeekGenericLayer):
       engram_output = self.engram_op(x, decoder_input_tokens, model_mode)
       x = x + engram_output
 
-    hidden_states, intermediate_inputs = self.self_attention_with_norm_op(
+    hidden_states, intermediate_inputs, new_indexer_state = self._self_attention_with_norm_and_indexer_op(
         x,
         decoder_segment_ids,
         decoder_positions,
@@ -405,6 +528,8 @@ class DeepSeekDenseLayer(DeepSeekGenericLayer):
         model_mode,
         previous_chunk,
         slot,
+        cached_indexer_state=cached_indexer_state,
+        layer_idx=layer_idx,
     )
 
     if self.is_mhc_enabled:
@@ -420,7 +545,7 @@ class DeepSeekDenseLayer(DeepSeekGenericLayer):
       layer_output = mlp_lnx + intermediate_inputs
     layer_output = self.dropout_op(layer_output, deterministic=deterministic)
 
-    return self.post_process(layer_output, None, None, kv_cache)
+    return self.post_process(layer_output, None, None, kv_cache, new_indexer_state)
 
 
 class DeepSeekMoELayer(DeepSeekGenericLayer):
@@ -464,6 +589,8 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
       attention_metadata=None,
       decoder_input_tokens=None,
       moe_qwag_weight_amax=None,
+      cached_indexer_state=None,
+      layer_idx=None,
   ):
     # Unpack inputs if it's a tuple (e.g. from a previous layer returning (hidden_states, kv_cache))
     if isinstance(inputs, tuple):
@@ -515,7 +642,7 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
             in_specs=([activation_pspec] * self.config.batch_split_factor,),
             out_specs=activation_pspec,
         )(outputs)
-        return outputs, None
+        return self._format_layer_return(outputs, None, None)
 
       # bf16 and fp8 code path for pure-JAX batch-split.
       # fp8 code path supports both manual quantization and qwix
@@ -599,7 +726,7 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
           out_specs=activation_pspec,
       )(outputs)
       outputs = jax.reshard(outputs, input_sharding)
-      return outputs, None
+      return self._format_layer_return(outputs, None, None)
 
     x = self.with_logical_constraint(inputs)
     x = checkpoint_name(x, "decoder_layer_input")
@@ -608,7 +735,7 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
       engram_output = self.engram_op(x, decoder_input_tokens, model_mode)
       x = x + engram_output
 
-    hidden_states, intermediate_inputs = self.self_attention_with_norm_op(
+    hidden_states, intermediate_inputs, new_indexer_state = self._self_attention_with_norm_and_indexer_op(
         x,
         decoder_segment_ids,
         decoder_positions,
@@ -616,6 +743,8 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
         model_mode,
         previous_chunk,
         slot,
+        cached_indexer_state=cached_indexer_state,
+        layer_idx=layer_idx,
     )
 
     token_mask = moe.routing_token_mask(self.config, decoder_segment_ids, model_mode)
@@ -641,7 +770,7 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
       layer_output = mlp_lnx + intermediate_inputs
     layer_output = self.dropout_op(layer_output, deterministic=deterministic)
 
-    return self.post_process(layer_output, load_balance_loss, moe_bias_updates, kv_cache)
+    return self.post_process(layer_output, load_balance_loss, moe_bias_updates, kv_cache, new_indexer_state)
 
   def mlp_op(self, x, deterministic, *args, moe_qwag_weight_amax=None, **kwargs):
     mlp_lnx, load_balance_loss, moe_bias_updates = self.DeepSeekMoeBlock_0(

@@ -29,6 +29,7 @@ See `_custom_vjp_prefetch_pipeline` for the design.
 import collections
 import functools
 import inspect
+import math
 
 from flax import nnx
 import jax
@@ -389,7 +390,19 @@ def _explicit_fsdp_reduce_scatter(
       x = _pad_unreduced(x, pad_width, tuple(ax) + tuple(extra))
       x = _pin_scatter_dim_major(x, dim)
     ax_name = ax if len(ax) > 1 else ax[0]
-    if sc_id is not None and x.ndim >= 2:
+    use_sc = sc_id is not None and x.ndim >= 2
+    reshape_2d_minor = None
+    if use_sc and x.ndim == 2 and (x.shape[dim] // math.prod(mesh.shape[a] for a in ax)) % 8 != 0:
+      # SparseCore `compute_on` reduce-scatter can corrupt 2D tensors whose per-core scattered
+      # sublane dimension is not a multiple of 8 (e.g. `[6144, 2048]` over 512 cores -> `[12, 2048]`).
+      # Reshape `[D0, M]` to 3D `[D0, 8, M // 8]` so the sublane dimension is 8-aligned while keeping
+      # SparseCore overlap; fall back to unpinned `psum_scatter` when `M` is not divisible by 8.
+      other_dim = 1 - dim
+      if x.shape[other_dim] > 0 and x.shape[other_dim] % 8 == 0:
+        reshape_2d_minor = x.shape[other_dim]
+      else:
+        use_sc = False
+    if use_sc:
       # `compute_on` outlines its body into an HLO `call` whose boundary defaults to row-major
       # layout, ignoring `_pin_scatter_dim_major` outside the call and turning a non-dim-0
       # scatter into a minor-dimension SparseCore reduce-scatter (which XLA can rewrite into an
@@ -400,6 +413,8 @@ def _explicit_fsdp_reduce_scatter(
       # dimension (< 128) keeps every 2D+ gradient on the dedicated SparseCore.
       if dim != 0:
         x = jnp.moveaxis(x, dim, 0)
+      if reshape_2d_minor is not None:
+        x = x.reshape((x.shape[0], 8, reshape_2d_minor // 8))
       orig_last = x.shape[-1]
       pad_last = 128 - orig_last if orig_last < 128 else 0
       if pad_last:
@@ -415,6 +430,8 @@ def _explicit_fsdp_reduce_scatter(
       x = _on_sparse_core(_rs, sc_id, x)(x)
       if pad_last:
         x = jax.lax.slice_in_dim(x, 0, orig_last, axis=-1)
+      if reshape_2d_minor is not None:
+        x = x.reshape((x.shape[0], reshape_2d_minor))
       if dim != 0:
         x = jnp.moveaxis(x, 0, dim)
     else:
@@ -663,8 +680,9 @@ _PrefetchCtx = collections.namedtuple(
         "layout_cache",
         "dcn_axes",
         "two_stage_dcn",
+        "metadata_axis_name",
     ],
-    defaults=(frozenset(), True),
+    defaults=(frozenset(), True, "layers"),
 )
 
 # Primitives that pass their (single) operand through unchanged. A remat residual produced only by a
@@ -798,14 +816,23 @@ def _log_saved_residuals(layout, w):
     )
 
 
-def _prefetch_setup(graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx):
+def _prefetch_setup(
+    graphdef,
+    params_leaves,
+    state_leaves,
+    diff_args_leaves,
+    diff_kwargs_leaves,
+    ctx,
+    *,
+    propagate_intermediates: bool = False,
+):
   """Rebuilds params/state and returns (params, state, gather_fn, rs_fn, layout_fn, fwd_layer, layer_vjp_fn).
 
   `layout_fn(y, w, layer_state)` returns the `_ResidualLayout` of one layer (None for full remat).
-  `fwd_layer(y, w, layer_state, layout) -> (y_out, saved)` runs one layer in the forward pass and
-  returns the activations its remat policy saves (empty for full remat). `layer_vjp_fn(y, w,
-  layer_state, g, saved, layout) -> (dy, dw)` differentiates one layer in the backward pass from
-  those activations and the gathered weights `w`, recomputing everything else.
+  With `propagate_intermediates=False` (used by `fsdp_prefetch_inhomogeneous`), `fwd_layer` returns
+  `(y_out, saved)` and `layer_vjp_fn` differentiates `y_out` alone. With
+  `propagate_intermediates=True`, `fwd_layer` returns `((y_out, intermediates), saved)` and
+  `layer_vjp_fn` differentiates `(y_out, intermediates)` together from `(g_y, g_inter)`.
   """
   if ctx.scan_axis != 0:
     params_leaves = [
@@ -849,10 +876,22 @@ def _prefetch_setup(graphdef, params_leaves, state_leaves, diff_args_leaves, dif
     kwargs = dict(jax.tree_util.tree_unflatten(ctx.kwargs_treedef, kwargs_leaves))
     # Per-layer slices still carry the scan axis in their sharding metadata; drop it so the
     # merged layer sees the same metadata as in the regular scan path.
-    layer_weights, layer_state = maxtext_utils_nnx.nnx_remove_scan_axis((layer_weights, layer_state), "layers")
+    layer_weights, layer_state = maxtext_utils_nnx.nnx_remove_scan_axis(
+        (layer_weights, layer_state), ctx.metadata_axis_name
+    )
     layer = nnx.merge(graphdef, layer_weights, layer_state)
     out = layer(y, *args_tuple, **kwargs)
-    return out[0] if isinstance(out, tuple) else out
+    y_out = out[0] if isinstance(out, tuple) else out
+    if not propagate_intermediates:
+      return y_out
+    # Split out only `nnx.Intermediate` (and its subclasses, never `nnx.Param`) so sown values
+    # (e.g. `moe_lb_loss`, `moe_bias_updates`, overflow metrics) propagate across the pipeline.
+    _, intermediates, _ = nnx.split(layer, nnx.Intermediate, ...)
+    intermediates = jax.tree.map(
+        lambda v: v if isinstance(v, (jax.Array, jax.core.Tracer)) else jnp.asarray(v),
+        intermediates,
+    )
+    return y_out, intermediates
 
   def layer_fn(y, layer_weights, layer_state):
     return layer_pure(y, layer_weights, layer_state, consts)
@@ -968,9 +1007,9 @@ def _prefetch_setup(graphdef, params_leaves, state_leaves, diff_args_leaves, dif
     out, vjp_fn = jax.vjp(lambda y_, w_: remat_layer(y_, w_, layer_state, consts), y, w)
     return out, _split_residuals(vjp_fn, layout)
 
-  def layer_vjp_fn(y_in, w, layer_state, g_y, saved, layout):
+  def layer_vjp_fn(y_in, w, layer_state, g_out_layer, saved, layout):
     vjp_fn = _rebuild_vjp(layout, saved, y_in, w, layer_state, consts)
-    return vjp_fn(g_y)  # (dy_in, dW gathered)
+    return vjp_fn(g_out_layer)  # (dy_in, dW gathered)
 
   return params, state, gather_fn, rs_fn, layout_fn, fwd_layer, layer_vjp_fn
 
@@ -987,6 +1026,53 @@ def _slice_range(tree, start, end):
 
 def _expand0(tree):
   return jax.tree.map(lambda x: jnp.expand_dims(x, 0), tree)
+
+
+def _stack_layer_outputs(first, mid, last, length):
+  """Stacks per-layer outputs `(first, mid, last)` along leading axis 0."""
+  if not jax.tree_util.tree_leaves(first):
+    return first
+  if length == 1:
+    return _expand0(first)
+  if length == 2:
+    return jax.tree.map(lambda a, b: jnp.stack([a, b], axis=0), first, last)
+  return jax.tree.map(
+      lambda a, m, b: jnp.concatenate([jnp.expand_dims(a, 0), m, jnp.expand_dims(b, 0)], axis=0),
+      first,
+      mid,
+      last,
+  )
+
+
+def _split_inter_cotangents(g_inter):
+  """Splits stacked intermediate cotangents into differentiable (inexact) leaves and a per-layer reconstructor.
+
+  Non-differentiable sown outputs (e.g. bool/int overflow or routing flags) arrive with
+  `jax.dtypes.float0` cotangents, which cannot be scanned or passed through `optimization_barrier`.
+  Keeping only inexact leaves on the scan path and rebuilding per-layer `float0` arrays in `rebuild`
+  handles both differentiable losses (e.g. `moe_lb_loss`) and non-differentiable metrics seamlessly.
+  """
+  leaves, treedef = jax.tree_util.tree_flatten(g_inter)
+  diff_indices = []
+  diff_leaves = []
+  static_templates = {}
+  for i, leaf in enumerate(leaves):
+    if leaf.dtype != jax.dtypes.float0 and jnp.issubdtype(leaf.dtype, jnp.inexact):
+      diff_indices.append(i)
+      diff_leaves.append(leaf)
+    else:
+      static_templates[i] = leaf[0:1].reshape(leaf.shape[1:])
+  n_leaves = len(leaves)
+
+  def rebuild(diff_layer_leaves):
+    out = [None] * n_leaves
+    for idx, val in static_templates.items():
+      out[idx] = val
+    for idx, val in zip(diff_indices, diff_layer_leaves):
+      out[idx] = val
+    return jax.tree_util.tree_unflatten(treedef, out)
+
+  return tuple(diff_leaves), rebuild
 
 
 def _with_memory_kind(x, kind):
@@ -1048,13 +1134,14 @@ def _custom_vjp_prefetch_pipeline_fwd(
 ):
   """Forward pass: AG(k+1) is issued while layer k computes; the gathered weights ride in the carry."""
   params, state, gather_fn, _, layout_fn, fwd_layer, _ = _prefetch_setup(
-      graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx
+      graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx, propagate_intermediates=True
   )
   w_0 = gather_fn(_slice_at(params, 0))
   layout = layout_fn(x_in, w_0, _slice_at(state, 0))
   w_curr = gather_fn(_slice_at(params, 1)) if length > 1 else None  # AG(1) || fwd(0).
-  y, saved_0 = fwd_layer(x_in, w_0, _slice_at(state, 0), layout)
+  (y, inter_0), saved_0 = fwd_layer(x_in, w_0, _slice_at(state, 0), layout)
   ys_mid = None  # Inputs of layers 1 .. length-2 (residuals for the backward pass).
+  inter_mid = None  # Sown `nnx.Intermediate` outputs of layers 1 .. length-2.
   saved_mid = None  # Remat-policy residuals of layers 1 .. length-2.
   if length > 2:
     # Only order within the unrolled loop when the unroll=2 while-loop has >= 2 trips; XLA unrolls
@@ -1075,15 +1162,15 @@ def _custom_vjp_prefetch_pipeline_fwd(
         # so W(k) is dead before AG(k+2) starts and AG(k+2) can reuse W(k)'s buffer.
         y_k, params_next = jax.lax.optimization_barrier((y_k, params_next))
       w_next = gather_fn(params_next)  # AG(k+1) || layer k.
-      y_out, saved_k = fwd_layer(y_k, w_k, state_k, layout)
+      (y_out, inter_k), saved_k = fwd_layer(y_k, w_k, state_k, layout)
       if offload_mid:
         ys_buf = _host_stack_write(ys_buf, y_k, next_idx - 2)
-        return (y_out, w_next, ys_buf), (None, saved_k)
-      return (y_out, w_next, ys_buf), (y_k, saved_k)
+        return (y_out, w_next, ys_buf), (None, inter_k, saved_k)
+      return (y_out, w_next, ys_buf), (y_k, inter_k, saved_k)
 
     ys_buf = _host_stack_buffer(y, length - 2) if offload_mid else None
     # Iterates k = 1 .. length-2; element j of xs has state[j+1] and next_idx = j + 2.
-    (y, w_curr, ys_buf), (ys_mid, saved_mid) = jax.lax.scan(
+    (y, w_curr, ys_buf), (ys_mid, inter_mid, saved_mid) = jax.lax.scan(
         body,
         (y, w_curr, ys_buf),
         (_slice_range(state, 1, length - 1), jnp.arange(2, length, dtype=jnp.int32)),
@@ -1093,9 +1180,10 @@ def _custom_vjp_prefetch_pipeline_fwd(
       ys_mid = ys_buf
   y_last_in = y if length > 1 else x_in
   if length > 1:
-    final_y, saved_last = fwd_layer(y_last_in, w_curr, _slice_at(state, length - 1), layout)
+    (final_y, inter_last), saved_last = fwd_layer(y_last_in, w_curr, _slice_at(state, length - 1), layout)
   else:
-    final_y, saved_last = y, saved_0
+    final_y, inter_last, saved_last = y, inter_0, saved_0
+  stacked_intermediates = _stack_layer_outputs(inter_0, inter_mid, inter_last, length)
   # Only the scanned middle layers' inputs are offloaded (see `offload_mid`): the first and last
   # layers' inputs are used outside the loops, and the backward pass starts with the last one.
   residuals = (
@@ -1108,32 +1196,39 @@ def _custom_vjp_prefetch_pipeline_fwd(
       diff_args_leaves,
       diff_kwargs_leaves,
   )
-  return (final_y, state), residuals
+  return (final_y, stacked_intermediates), residuals
 
 
 def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
   """Backward pass: AG(k-1) is issued while layer k is rematerialized and differentiated."""
   x_in, ys_mid, y_last_in, saved, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves = res
   saved_0, saved_mid, saved_last = saved
-  g, _ = g_out  # Non-parameter layer state is not differentiated.
+  g, g_inter = g_out
+  g_inter_diff, rebuild_g_inter = _split_inter_cotangents(g_inter)
   params, state, gather_fn, rs_fn, layout_fn, _, layer_vjp_fn = _prefetch_setup(
-      graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx
+      graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx, propagate_intermediates=True
   )
 
   last = length - 1
-  # Tie peeled backward slices to `g` so XLA cannot CSE backward all-gathers with peeled forward
-  # slices or hoist backward weight slices before the forward pass, without placing an
-  # optimization_barrier on the full 12-layer parameter stack.
+  g_inter_last_diff = _slice_at(g_inter_diff, last)
+  g_inter_0 = rebuild_g_inter(_slice_at(g_inter_diff, 0)) if length > 1 else None
+  # Tie peeled backward slices to `g` and `g_inter_last_diff` so XLA cannot CSE backward
+  # all-gathers with peeled forward slices or hoist backward weight slices before the forward
+  # pass, without placing an optimization_barrier on the full layer parameter stack.
   params_last = _slice_at(params, last)
   params_prev_init = _slice_at(params, last - 1) if length > 1 else None
   if length > 1:
-    g, params_last, params_prev_init = jax.lax.optimization_barrier((g, params_last, params_prev_init))
+    g, g_inter_last_diff, params_last, params_prev_init = jax.lax.optimization_barrier(
+        (g, g_inter_last_diff, params_last, params_prev_init)
+    )
   else:
-    g, params_last = jax.lax.optimization_barrier((g, params_last))
+    g, g_inter_last_diff, params_last = jax.lax.optimization_barrier((g, g_inter_last_diff, params_last))
   w_last = gather_fn(params_last)
   layout = layout_fn(y_last_in, w_last, _slice_at(state, last))
   w_prev = gather_fn(params_prev_init) if length > 1 else None  # AG(L-2) || bwd(L-1).
-  g, dw = layer_vjp_fn(y_last_in, w_last, _slice_at(state, last), g, saved_last, layout)
+  g, dw = layer_vjp_fn(
+      y_last_in, w_last, _slice_at(state, last), (g, rebuild_g_inter(g_inter_last_diff)), saved_last, layout
+  )
 
   def write(d_acc, dw_tree, idx, which):
     """Writes the `which` ("tagged"/"untagged"/"all") leaves of one layer's reduced dW into row `idx`."""
@@ -1169,7 +1264,7 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
     pend_ici = deferred(dw)
     if length == 2:
       pend_dcn_1 = rs_fn.ici(pend_ici)  # RS_ICI(1) || bwd(0).
-      g, dw0 = layer_vjp_fn(x_in, w_prev, _slice_at(state, 0), g, saved_0, layout)
+      g, dw0 = layer_vjp_fn(x_in, w_prev, _slice_at(state, 0), (g, g_inter_0), saved_0, layout)
       d_params = write(d_params, rs_fn.dcn(pend_dcn_1), 1, "tagged")  # AR_DCN(1) || RS_ICI(0).
       d_params = write(d_params, rs_fn(dw0), 0, "all")
     else:
@@ -1185,17 +1280,19 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
 
       def body_dcn(carry, xs):
         g_k, w_k, d_acc, pend_ici_k, pend_dcn_k = carry
-        y_k, saved_k, state_k, k_idx = xs
+        y_k, saved_k, g_inter_k, state_k, k_idx = xs
         if offload_mid:
           y_k = _host_stack_read(ys_mid, k_idx - 1)
         params_prev = _slice_at(params, k_idx - 1)
         if ordered:
-          g_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier((g_k, y_k, saved_k, params_prev))
+          g_k, g_inter_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier(
+              (g_k, g_inter_k, y_k, saved_k, params_prev)
+          )
         dcn_row = jnp.minimum(k_idx + 2, last)
         d_acc = write(d_acc, rs_fn.dcn(pend_dcn_k), dcn_row, "tagged")  # AR_DCN(k+2) || bwd(k).
         next_pend_dcn = rs_fn.ici(pend_ici_k)  # RS_ICI(k+1) || bwd(k).
         w_km1 = gather_fn(params_prev)  # AG(k-1) || bwd(k).
-        g_km1, dw_k = layer_vjp_fn(y_k, w_k, state_k, g_k, saved_k, layout)
+        g_km1, dw_k = layer_vjp_fn(y_k, w_k, state_k, (g_k, rebuild_g_inter(g_inter_k)), saved_k, layout)
         dw_k = rs_fn(dw_k, "untagged")
         if ordered:
           g_km1, dw_k = jax.lax.optimization_barrier((g_km1, dw_k))
@@ -1204,16 +1301,23 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
 
       # Iterates k = length-2 .. 1; element j of xs is layer k = j + 1.
       ys_xs = jnp.zeros((length - 2, 0), jnp.int8) if offload_mid else ys_mid
+      g_inter_mid = _slice_range(g_inter_diff, 1, length - 1)
       (g, w_prev, d_params, pend_ici, pend_dcn), _ = jax.lax.scan(
           body_dcn,
           (g, w_prev, d_params, pend_ici, pend_dcn),
-          (ys_xs, saved_mid, _slice_range(state, 1, length - 1), jnp.arange(1, length - 1, dtype=jnp.int32)),
+          (
+              ys_xs,
+              saved_mid,
+              g_inter_mid,
+              _slice_range(state, 1, length - 1),
+              jnp.arange(1, length - 1, dtype=jnp.int32),
+          ),
           reverse=True,
           unroll=2,
       )
       d_params = write(d_params, rs_fn.dcn(pend_dcn), 2, "tagged")  # AR_DCN(2) || bwd(0).
       pend_dcn_1 = rs_fn.ici(pend_ici)  # RS_ICI(1) || bwd(0).
-      g, dw0 = layer_vjp_fn(x_in, w_prev, _slice_at(state, 0), g, saved_0, layout)
+      g, dw0 = layer_vjp_fn(x_in, w_prev, _slice_at(state, 0), (g, g_inter_0), saved_0, layout)
       d_params = write(d_params, rs_fn.dcn(pend_dcn_1), 1, "tagged")  # AR_DCN(1) || RS_ICI(0).
       d_params = write(d_params, rs_fn(dw0), 0, "all")
   else:
@@ -1225,7 +1329,7 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
 
       def body(carry, xs):
         g_k, w_k, d_acc, pending = carry
-        y_k, saved_k, state_k, k_idx = xs
+        y_k, saved_k, g_inter_k, state_k, k_idx = xs
         if offload_mid:
           # Layer k's input from the host buffer: an async host-to-device copy of one slice.
           y_k = _host_stack_read(ys_mid, k_idx - 1)
@@ -1233,10 +1337,12 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
         if ordered:
           # In the 2nd unrolled step of each iteration, waits for the 1st step's g_k (which is
           # barrier-tied to dw_k) so W(k) and dW(k) are dead before AG(k-2) and recompute(k-1) start.
-          g_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier((g_k, y_k, saved_k, params_prev))
+          g_k, g_inter_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier(
+              (g_k, g_inter_k, y_k, saved_k, params_prev)
+          )
         d_acc = write(d_acc, rs_fn(pending, "tagged"), k_idx + 1, "tagged")  # RS(k+1) || bwd(k).
         w_km1 = gather_fn(params_prev)  # AG(k-1) || bwd(k).
-        g_km1, dw_k = layer_vjp_fn(y_k, w_k, state_k, g_k, saved_k, layout)
+        g_km1, dw_k = layer_vjp_fn(y_k, w_k, state_k, (g_k, rebuild_g_inter(g_inter_k)), saved_k, layout)
         dw_k = rs_fn(dw_k, "untagged")
         if ordered:
           g_km1, dw_k = jax.lax.optimization_barrier((g_km1, dw_k))
@@ -1245,15 +1351,22 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
 
       # Iterates k = length-2 .. 1; element j of xs is layer k = j + 1.
       ys_xs = jnp.zeros((length - 2, 0), jnp.int8) if offload_mid else ys_mid  # Unused placeholder when offloaded.
+      g_inter_mid = _slice_range(g_inter_diff, 1, length - 1)
       (g, w_prev, d_params, pending), _ = jax.lax.scan(
           body,
           (g, w_prev, d_params, pending),
-          (ys_xs, saved_mid, _slice_range(state, 1, length - 1), jnp.arange(1, length - 1, dtype=jnp.int32)),
+          (
+              ys_xs,
+              saved_mid,
+              g_inter_mid,
+              _slice_range(state, 1, length - 1),
+              jnp.arange(1, length - 1, dtype=jnp.int32),
+          ),
           reverse=True,
           unroll=2,
       )
     d_params = write(d_params, rs_fn(pending, "tagged"), 1, "tagged")  # RS(1) || bwd(0).
-    g, dw0 = layer_vjp_fn(x_in, w_prev, _slice_at(state, 0), g, saved_0, layout)
+    g, dw0 = layer_vjp_fn(x_in, w_prev, _slice_at(state, 0), (g, g_inter_0), saved_0, layout)
     d_params = write(d_params, rs_fn(dw0), 0, "all")
 
   params_bar_leaves = jax.tree_util.tree_leaves(d_params)
@@ -1383,7 +1496,9 @@ def _register_overlap_transform(mesh):
   fsdp_prefetch_overlap_transform.register_transform(platforms="tpu")
 
 
-def _prepare_prefetch_call(layers, args, kwargs, *, length, mesh, config, remat_policy, prevent_cse):
+def _prepare_prefetch_call(
+    layers, args, kwargs, *, length, mesh, config, remat_policy, prevent_cse, metadata_axis_name="layers"
+):
   """Splits a scanned layer stack and its call arguments for `jax.custom_vjp`.
 
   Returns (graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx), with
@@ -1456,6 +1571,7 @@ def _prepare_prefetch_call(layers, args, kwargs, *, length, mesh, config, remat_
       layout_cache=layout_cache,
       dcn_axes=_dcn_mesh_axes(mesh, config),
       two_stage_dcn=bool(getattr(config, "prefetch_fsdp_two_stage_dcn", True)),
+      metadata_axis_name=metadata_axis_name,
   )
   return graphdef, tuple(params_leaves), tuple(state_leaves), diff_args_leaves, diff_kwargs_leaves, ctx
 
@@ -1470,6 +1586,7 @@ def apply_layers_with_fsdp_prefetch(
     remat_policy=None,
     prevent_cse: bool = False,
     skip_block_remat: bool = False,
+    metadata_axis_name: str = "layers",
     **kwargs,
 ):
   """Runs a scanned NNX layer stack with FSDP weight prefetching in the forward and backward pass.
@@ -1490,11 +1607,16 @@ def apply_layers_with_fsdp_prefetch(
       without it the forward pass would save the weights the block's inner scans read, but the policy
       then also saves each sub-layer's `decoder_layer_input`: the backward pass rebuilds every
       sub-layer from its input once, instead of first recomputing the whole block.
+    metadata_axis_name: Logical scan axis name restored onto propagated `nnx.Intermediate` variables.
     **kwargs: Keyword arguments passed to every layer call (those not accepted by the layer are dropped).
 
   Returns:
-    (final activation, layers, None). Non-parameter layer state is read-only in this path: state
-    mutated inside a layer call (e.g. sown intermediates) is not propagated back to `layers`.
+    (final activation, layers, None). Sown `nnx.Intermediate` state (e.g. `moe_lb_loss`,
+    `moe_bias_updates`) is stacked along the scan axis and attached back onto `layers`; other
+    non-parameter layer state remains read-only in this path. Callers invoking this function
+    multiple times on the same `layers` inside one `jax.grad` should call
+    `nnx.pop(layers, nnx.Intermediate)` between calls, because existing `nnx.Intermediate` state on
+    `layers` enters as non-differentiated `state_leaves` and is overwritten by `nnx.update`.
 
   See `_custom_vjp_prefetch_pipeline`. Inhomogeneous blocks (e.g. Qwen3.5) can instead prefetch one
   sub-layer at a time with `fsdp_prefetch_inhomogeneous`.
@@ -1504,9 +1626,20 @@ def apply_layers_with_fsdp_prefetch(
   if skip_block_remat:
     remat_policy = _also_save_sublayer_inputs(remat_policy)
   graphdef, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, ctx = _prepare_prefetch_call(
-      layers, args, kwargs, length=length, mesh=mesh, config=config, remat_policy=remat_policy, prevent_cse=prevent_cse
+      layers,
+      args,
+      kwargs,
+      length=length,
+      mesh=mesh,
+      config=config,
+      remat_policy=remat_policy,
+      prevent_cse=prevent_cse,
+      metadata_axis_name=metadata_axis_name,
   )
-  final_y, _ = _custom_vjp_prefetch_pipeline(
+  final_y, stacked_intermediates = _custom_vjp_prefetch_pipeline(
       graphdef, x_in, params_leaves, state_leaves, diff_args_leaves, diff_kwargs_leaves, length, ctx
   )
+  if stacked_intermediates:
+    stacked_intermediates = maxtext_utils_nnx.nnx_add_and_sync_scan_axis(stacked_intermediates, metadata_axis_name)
+    nnx.update(layers, stacked_intermediates)
   return final_y, layers, None

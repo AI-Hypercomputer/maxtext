@@ -190,11 +190,13 @@ class DecoderBlockType(enum.Enum):
   LLAMA4 = "llama4"
   OLMO3 = "olmo3"
   DEEPSEEK4 = "deepseek4"
+  DEEPSEEK41 = "deepseek41"
   ENVY = "envy"
   WEAVER = "weaver"
   MING = "ming"
   HY4 = "hy4"
   KIMI_LINEAR = "kimi_linear"
+  GLM5 = "glm5"
 
 
 class VisionEncoderBlockType(enum.Enum):
@@ -222,7 +224,7 @@ class AttentionType(enum.Enum):
   CHUNK = "chunk"
   MLA = "mla"
   COMPRESSED = "compressed"
-  FULL = "full"
+  FULL = "full"  # non-causal, bidirectional full attention
   BLOCK_DIFFUSION = "block_diffusion"
 
 
