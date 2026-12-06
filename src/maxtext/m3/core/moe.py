@@ -80,20 +80,65 @@ def _validate_dropless_buffer_factor(value: Any, *, field_name: str = "dropless_
 
 
 @jax.custom_vjp
-def _permute_rows(inputs: jax.Array, perm: jax.Array) -> jax.Array:
-  """Permutes axis 0 by bijection `perm` with gather-only inverse VJP."""
+def _permute_rows_with_inv(inputs: jax.Array, perm: jax.Array, inv_perm: jax.Array) -> jax.Array:
+  """Permutes axis 0 by bijection `perm` with gather-only inverse VJP reusing `inv_perm`."""
+  del inv_perm
   return inputs[perm]
 
 
-def _permute_rows_fwd(inputs: jax.Array, perm: jax.Array) -> tuple[jax.Array, jax.Array]:
-  return inputs[perm], perm
+def _permute_rows_with_inv_fwd(
+    inputs: jax.Array, perm: jax.Array, inv_perm: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+  return inputs[perm], (perm, inv_perm)
 
 
-def _permute_rows_bwd(perm: jax.Array, grad: jax.Array) -> tuple[jax.Array, None]:
-  return grad[jnp.argsort(perm)], None
+def _permute_rows_with_inv_bwd(residuals: tuple[jax.Array, jax.Array], grad: jax.Array) -> tuple[jax.Array, None, None]:
+  perm, inv_perm = residuals
+  return _permute_rows_with_inv(grad, inv_perm, perm), None, None
 
 
-_permute_rows.defvjp(_permute_rows_fwd, _permute_rows_bwd)
+_permute_rows_with_inv.defvjp(_permute_rows_with_inv_fwd, _permute_rows_with_inv_bwd)
+
+
+def _permute_rows(inputs: jax.Array, perm: jax.Array, inv_perm: jax.Array | None = None) -> jax.Array:
+  """Permutes axis 0 by bijection `perm` with gather-only inverse VJP."""
+  if inv_perm is None:
+    inv_perm = jnp.argsort(perm)
+  return _permute_rows_with_inv(inputs, perm, inv_perm)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _gather_repeat_permute_rows(inputs: jax.Array, perm: jax.Array, inv_perm: jax.Array, top_k: int) -> jax.Array:
+  """Fuses `jnp.repeat(inputs, top_k, axis=0)[perm]` with a gather+sum VJP.
+
+  Avoids materializing the `(num_tokens * top_k, d_dim)` repeated tensor in forward
+  and replaces the default float scatter-add + backward argsort with a single gather
+  using `inv_perm` followed by a contiguous `(num_tokens, top_k, ...)` reduction.
+  """
+  del inv_perm
+  if top_k == 1:
+    return inputs[perm]
+  return inputs[perm // top_k]
+
+
+def _gather_repeat_permute_rows_fwd(
+    inputs: jax.Array, perm: jax.Array, inv_perm: jax.Array, top_k: int
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+  return _gather_repeat_permute_rows(inputs, perm, inv_perm, top_k), (perm, inv_perm)
+
+
+def _gather_repeat_permute_rows_bwd(
+    top_k: int, residuals: tuple[jax.Array, jax.Array], grad: jax.Array
+) -> tuple[jax.Array, None, None]:
+  perm, inv_perm = residuals
+  unsorted = _permute_rows_with_inv(grad, inv_perm, perm)
+  if top_k == 1:
+    return unsorted, None, None
+  num_tokens = perm.shape[0] // top_k
+  return jnp.sum(jnp.reshape(unsorted, (num_tokens, top_k, *grad.shape[1:])), axis=1), None, None
+
+
+_gather_repeat_permute_rows.defvjp(_gather_repeat_permute_rows_fwd, _gather_repeat_permute_rows_bwd)
 
 
 def _matmul_precision(dtype: Any) -> jax.lax.Precision:
@@ -1285,9 +1330,15 @@ def _grouped_unsharded(
   group_sizes = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32)
   valid_count = jnp.sum(group_sizes)
 
-  slot_token_ids = jnp.repeat(jnp.arange(num_tokens, dtype=jnp.int32), top_k)
-  slot_rows = jnp.reshape(x, (num_tokens, embed))[slot_token_ids]
-  sorted_x = permute_ragged_rows(slot_rows, perm, valid_count, use_ragged_sort=executor.use_ragged_sort, is_tpu=is_tpu)
+  sorted_x = permute_ragged_rows(
+      jnp.reshape(x, (num_tokens, embed)),
+      perm,
+      valid_count,
+      inv_perm=inv_perm,
+      top_k=top_k,
+      use_ragged_sort=executor.use_ragged_sort,
+      is_tpu=is_tpu,
+  )
   sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
 
   matmul_fn = functools.partial(grouped_matmul, backend=backend, is_tpu=is_tpu)
@@ -1302,7 +1353,7 @@ def _grouped_unsharded(
       out_dtype=_COMBINE_DTYPE,
   )
   unsorted_out = unpermute_ragged_rows(
-      expert_out, inv_perm, num_slots, use_ragged_sort=executor.use_ragged_sort, is_tpu=is_tpu
+      expert_out, inv_perm, num_slots, perm=perm, use_ragged_sort=executor.use_ragged_sort, is_tpu=is_tpu
   )
   eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
   safe_out = jnp.where(slot_valid[:, None], unsorted_out.astype(_COMBINE_DTYPE), 0.0)
@@ -1355,16 +1406,35 @@ def permute_ragged_rows(  # public-api
     perm: jax.Array,
     valid_count: jax.Array | int,
     *,
+    inv_perm: jax.Array | None = None,
+    top_k: int = 1,
     use_ragged_sort: bool = False,
     is_tpu: bool = False,
 ) -> jax.Array:
-  """Permutes `[num_rows, dim]` by `perm`, dispatching to SparseCore `a2a_ragged_sort` when eligible."""
-  num_rows, d_dim = rows.shape
+  """Permutes `[num_tokens, dim]` rows by `perm`, dispatching to SparseCore `a2a_ragged_sort` when eligible.
+
+  When `top_k > 1`, `rows` is `[num_tokens, dim]` with `perm.shape[0] == num_tokens * top_k`
+  (equivalent to `jnp.repeat(rows, top_k, axis=0)[perm]`), and `inv_perm`, if provided, must be `jnp.argsort(perm)`.
+  """
+  if top_k < 1:
+    raise ValueError(f"top_k must be >= 1; got {top_k}.")
+  if rows.shape[0] * top_k != perm.shape[0]:
+    raise ValueError(
+        f"rows.shape[0] * top_k ({rows.shape[0]} * {top_k} = {rows.shape[0] * top_k}) "
+        f"must equal perm.shape[0] ({perm.shape[0]})."
+    )
+  num_rows = perm.shape[0]
+  d_dim = rows.shape[1]
   if use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_rows, d_dim, rows.dtype):
     from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
 
-    return ragged_sort.a2a_ragged_sort(rows, perm, valid_count)
-  return _permute_rows(rows, perm)
+    slot_rows = jnp.repeat(rows, top_k, axis=0) if top_k > 1 else rows
+    return ragged_sort.a2a_ragged_sort(slot_rows, perm, valid_count)
+  if inv_perm is None:
+    inv_perm = jnp.argsort(perm)
+  if top_k > 1:
+    return _gather_repeat_permute_rows(rows, perm, inv_perm, top_k)
+  return _permute_rows_with_inv(rows, perm, inv_perm)
 
 
 def unpermute_ragged_rows(  # public-api
@@ -1372,6 +1442,7 @@ def unpermute_ragged_rows(  # public-api
     inv_perm: jax.Array,
     valid_end: jax.Array | int,
     *,
+    perm: jax.Array | None = None,
     use_ragged_sort: bool = False,
     is_tpu: bool = False,
 ) -> jax.Array:
@@ -1381,7 +1452,7 @@ def unpermute_ragged_rows(  # public-api
     from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
 
     return ragged_sort.a2a_ragged_unsort(rows, inv_perm, valid_end)
-  return _permute_rows(rows, inv_perm)
+  return _permute_rows(rows, inv_perm, perm)
 
 
 def _sharded_grouped(
@@ -1483,8 +1554,6 @@ def _sharded_grouped(
     flat_x = jnp.reshape(x_sh, (num_tokens, d_dim))
     flat_idx = jnp.reshape(indices_sh, (num_slots,)).astype(jnp.int32)
     flat_w = jnp.reshape(weights_sh, (num_slots,))
-    slot_token_ids = jnp.repeat(jnp.arange(num_tokens, dtype=jnp.int32), top_k)
-    slot_rows = flat_x[slot_token_ids]
 
     slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
     safe_idx = jnp.where(slot_valid, flat_idx, 0)
@@ -1518,12 +1587,13 @@ def _sharded_grouped(
       group_sizes = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32)
       valid_count = jnp.sum(group_sizes)
 
-      if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, slot_rows.dtype):
+      if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, flat_x.dtype):
         from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
 
+        slot_rows = jnp.repeat(flat_x, top_k, axis=0)
         sorted_x = ragged_sort.a2a_ragged_sort(slot_rows, perm, valid_count)
       else:
-        sorted_x = _permute_rows(slot_rows, perm)
+        sorted_x = _gather_repeat_permute_rows(flat_x, perm, inv_perm, top_k)
         sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
 
       expert_out = _run_local_expert_mlp(
@@ -1542,7 +1612,7 @@ def _sharded_grouped(
 
         unsorted_out = ragged_sort.a2a_ragged_unsort(expert_out, inv_perm, num_slots)
       else:
-        unsorted_out = _permute_rows(expert_out, inv_perm)
+        unsorted_out = _permute_rows(expert_out, inv_perm, perm)
 
       eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
       safe_out = jnp.where(slot_valid[:, None], unsorted_out.astype(_COMBINE_DTYPE), 0.0)
@@ -1557,7 +1627,7 @@ def _sharded_grouped(
     ep_id = jax.lax.axis_index(ep_axis)
 
     def _ep_dispatch_round(
-        s_rows: jax.Array,
+        flat_x_in: jax.Array,
         s_idx: jax.Array,
         r_valid: jax.Array,
         buf_len: int,
@@ -1565,7 +1635,7 @@ def _sharded_grouped(
         *,
         clamp_to_buf: bool,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-      n_slots_in = s_rows.shape[0]
+      n_slots_in = s_idx.shape[0]
       local_exp_counts = jnp.bincount(s_idx, weights=r_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32)
       all_exp_counts = jax.lax.all_gather(local_exp_counts, ep_axis, axis=0, tiled=False)
 
@@ -1598,7 +1668,7 @@ def _sharded_grouped(
       send_key = jnp.where(round_valid, s_idx, num_experts)
       send_perm = jnp.argsort(send_key, stable=True)
       inv_send_perm = jnp.argsort(send_perm)
-      send_x = _permute_rows(s_rows, send_perm)
+      send_x = _gather_repeat_permute_rows(flat_x_in, send_perm, inv_send_perm, top_k)
 
       counts_matrix = jnp.sum(jnp.reshape(round_exp_counts, (ep_size, ep_size, e_loc)), axis=2)
       recv_x = _ep_ragged_exchange(send_x, buf_len, counts_matrix, ep_id, ep_axis, is_tpu=is_tpu)
@@ -1620,7 +1690,7 @@ def _sharded_grouped(
 
         sorted_recv_x = ragged_sort.a2a_ragged_sort(recv_x, local_perm, recv_valid_end)
       else:
-        sorted_recv_x = _permute_rows(recv_x, local_perm)
+        sorted_recv_x = _permute_rows(recv_x, local_perm, inv_local_perm)
         sorted_recv_x = jnp.where((row_idx < recv_valid_end)[:, None], sorted_recv_x, 0)
 
       expert_out = _run_local_expert_mlp(
@@ -1638,13 +1708,13 @@ def _sharded_grouped(
 
         recv_unsorted = ragged_sort.a2a_ragged_unsort(expert_out, inv_local_perm, recv_valid_end)
       else:
-        recv_unsorted = _permute_rows(expert_out, inv_local_perm)
+        recv_unsorted = _permute_rows(expert_out, inv_local_perm, local_perm)
         recv_unsorted = jnp.where((row_idx < recv_valid_end)[:, None], recv_unsorted, 0)
 
       returned_sorted_slots = _ep_ragged_exchange(
           recv_unsorted, n_slots_in, counts_matrix.T, ep_id, ep_axis, is_tpu=is_tpu
       )
-      unsorted_slots = _permute_rows(returned_sorted_slots, inv_send_perm)
+      unsorted_slots = _permute_rows(returned_sorted_slots, inv_send_perm, send_perm)
       safe_slots = jnp.where(round_valid[:, None], unsorted_slots.astype(_COMBINE_DTYPE), 0.0)
       return safe_slots, leftover_valid, any_overflow
 
@@ -1668,7 +1738,7 @@ def _sharded_grouped(
       recv_buf_len = min(recv_buf_len, dbf_cap)
 
     safe_slots, rem_valid, any_overflow = _ep_dispatch_round(
-        slot_rows,
+        flat_x,
         safe_idx,
         slot_valid,
         recv_buf_len,
@@ -1683,7 +1753,7 @@ def _sharded_grouped(
       @functools.partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
       def _maybe_run_overflow_rounds(
           acc_slots: jax.Array,
-          s_rows: jax.Array,
+          flat_x_in: jax.Array,
           s_idx: jax.Array,
           r_valid_init: jax.Array,
           ov_init: jax.Array,
@@ -1697,7 +1767,7 @@ def _sharded_grouped(
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
           cur_acc, cur_valid = op
           extra_slots, next_valid, next_ov = _ep_dispatch_round(
-              s_rows, s_idx, cur_valid, recv_buf_len, round_projs, clamp_to_buf=True
+              flat_x_in, s_idx, cur_valid, recv_buf_len, round_projs, clamp_to_buf=True
           )
           return cur_acc + extra_slots, next_valid, next_ov
 
@@ -1747,7 +1817,7 @@ def _sharded_grouped(
         out_acc, _, _ = jax.lax.cond(ov_init, _run_multi_overflow, _skip_round, (acc_slots, r_valid_init))
         return out_acc
 
-      safe_slots = _maybe_run_overflow_rounds(safe_slots, slot_rows, safe_idx, rem_valid, any_overflow, *local_projs)
+      safe_slots = _maybe_run_overflow_rounds(safe_slots, flat_x, safe_idx, rem_valid, any_overflow, *local_projs)
 
     eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
     weighted = safe_slots * eff_w[:, None]
