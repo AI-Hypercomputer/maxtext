@@ -1603,6 +1603,42 @@ def _drhs_grad_calibration_override(config: Config) -> dict:
   return {"drhs_grad_calibration_method": m} if m else {}
 
 
+_MLP_SUBMODULE_NAMES = (
+    "mlp",
+    "mlp_local",
+    "mlp_global",
+    "moe_block",
+    "MoeBlock_0",
+    "DeepSeekMoeBlock_0",
+    "Llama4MoEBlock_0",
+    "GptOssMlp",
+)
+_ATTN_SUBMODULE_NAMES = (
+    "self_attention",
+    "self_attention_local",
+    "self_attention_global",
+    "attention",
+    "GptOssAttention",
+    "kda",
+)
+_MLP_SUBMODULE_SET = frozenset(_MLP_SUBMODULE_NAMES)
+_ATTN_SUBMODULE_SET = frozenset(_ATTN_SUBMODULE_NAMES)
+
+
+def _matches_submodule_selection(
+    sub_parts: set[str],
+    layer_idx: int,
+    mlp_set: set[int] | None,
+    attn_set: set[int] | None,
+) -> bool:
+  """Returns whether a decoder-layer subpath is selected by hybrid MLP/attention layer sets."""
+  if sub_parts & _MLP_SUBMODULE_SET:
+    return mlp_set is not None and layer_idx in mlp_set
+  if sub_parts & _ATTN_SUBMODULE_SET:
+    return attn_set is not None and layer_idx in attn_set
+  return False
+
+
 def _decoder_layers_module_path(config: Config) -> str:
   """Returns the Qwix module path regex for the decoder layers selected by `weight_sparsity_layers`.
 
@@ -1623,8 +1659,8 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
   axis on every forward pass (see `WeightSparsityRule.rhs_sparsity_rule`); the
   step schedule fields (`weight_sparsity_start_step` and
   `weight_sparsity_update_step`) only apply to the fp8_full SparsityModule path.
-  MoE expert kernels ("gmm") are masked in `moe.py`. The router is never
-  sparsified.
+  MoE expert kernels ("gmm") are masked in `moe.py`. The router and Per-Layer
+  Embedding (PLE) projections are never sparsified.
   """
   sparsity_rule = sparsity_utils.NMSparsityRule(
       n=config.weight_sparsity_n,
@@ -1634,8 +1670,45 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
   # `moe.py`; `einsum` is intentionally omitted here so activation-only einsums in
   # attention/MoE are not intercepted under `jax.disable_jit()`.
   op_names = ("gmm",) if config.weight_sparsity_experts_only else ("dot_general", "gmm")
-  return [
-      WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule())),
+  rules = [WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule()))]
+  if config.hidden_size_per_layer_input > 0:
+    rules.append(
+        WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+            module_path=r"decoder/.*per_layer_(input_gate|projection).*",
+            weight_qtype=None,
+            act_qtype=None,
+            bwd_qtype=None,
+            rhs_sparsity_rule=None,
+        )
+    )
+  if sparsity_utils.has_submodule_sparse_layers(config):
+    mlp_indices, attn_indices = sparsity_utils.get_sparse_submodule_layer_indices(config)
+    if mlp_indices:
+      mlp_pattern = "|".join(_MLP_SUBMODULE_NAMES)
+      rules.append(
+          WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+              module_path=f"decoder/layers[_/]({'|'.join(str(i) for i in mlp_indices)})/({mlp_pattern})(/.*)?",
+              weight_qtype=None,
+              act_qtype=None,
+              bwd_qtype=None,
+              rhs_sparsity_rule=sparsity_rule,
+              op_names=op_names,
+          )
+      )
+    if attn_indices and not config.weight_sparsity_experts_only:
+      attn_pattern = "|".join(_ATTN_SUBMODULE_NAMES)
+      rules.append(
+          WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+              module_path=f"decoder/layers[_/]({'|'.join(str(i) for i in attn_indices)})/({attn_pattern})/.*",
+              weight_qtype=None,
+              act_qtype=None,
+              bwd_qtype=None,
+              rhs_sparsity_rule=sparsity_rule,
+              op_names=("dot_general",),
+          )
+      )
+    return rules
+  rules.append(
       WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
           module_path=_decoder_layers_module_path(config),
           weight_qtype=None,
@@ -1643,8 +1716,9 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
           bwd_qtype=None,
           rhs_sparsity_rule=sparsity_rule,
           op_names=op_names,
-      ),
-  ]
+      )
+  )
+  return rules
 
 
 @functools.lru_cache(maxsize=64)
@@ -1666,10 +1740,10 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
   Applies the same masks as weight-only sparsity training
   (`_get_weight_only_sparsity_rules`): dense kernels of the selected decoder
   layers are masked along their innermost contracting axis, 3D MoE expert
-  kernels ([E, in, out]) along axis 1, and routers/shared-expert gates are
-  skipped. Starting from pruned weights keeps the masks stable early in
-  training. Only call this for the model being trained (e.g. the distillation
-  student), never for a frozen teacher.
+  kernels ([E, in, out]) along axis 1, and routers/shared-expert gates and PLE
+  adapters are skipped. Starting from pruned weights keeps the masks stable
+  early in training. Only call this for the model being trained (e.g. the
+  distillation student), never for a frozen teacher.
 
   Args:
     model: The model whose weights are sparsified in place.
@@ -1685,7 +1759,15 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
         "Skipping initial weight sparsification for scanned layers; weights are still masked in every forward pass."
     )
     return 0
-  sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+  use_submodule = sparsity_utils.has_submodule_sparse_layers(config)
+  if use_submodule:
+    mlp_indices, attn_indices = sparsity_utils.get_sparse_submodule_layer_indices(config)
+    mlp_set = set(mlp_indices) if mlp_indices is not None else None
+    attn_set = set(attn_indices) if attn_indices is not None else None
+    sparse_indices = None
+  else:
+    sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+    mlp_set = attn_set = None
   rule = sparsity_utils.NMSparsityRule(n=config.weight_sparsity_n, m=config.weight_sparsity_m)
   router_re = re.compile(_ROUTER_PROJ_MODULE_PATH)
 
@@ -1698,11 +1780,21 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
 
   count = 0
   for path, module in nnx.iter_graph(model):
-    module_path = "/".join(str(p) for p in path)
+    path_parts = [str(p) for p in path]
+    module_path = "/".join(path_parts)
     match = re.search(r"(^|/)decoder/layers[_/](\d+)(/|$)", module_path)
-    if match is None or (sparse_indices is not None and int(match.group(2)) not in sparse_indices):
+    if match is None:
       continue
+    layer_idx = int(match.group(2))
     if router_re.search(module_path):
+      continue
+    if "per_layer_input_gate" in path_parts or "per_layer_projection" in path_parts:
+      continue
+    if use_submodule:
+      sub_parts = set(module_path[match.end() :].split("/"))
+      if not _matches_submodule_selection(sub_parts, layer_idx, mlp_set, attn_set):
+        continue
+    elif sparse_indices is not None and layer_idx not in sparse_indices:
       continue
     expert_params = [getattr(module, name, None) for name in ("wi_0", "wi_1", "wo")]
     prefused_expert_params = [getattr(module, name, None) for name in ("wi", "wo")]
