@@ -29,8 +29,8 @@ so the backward gathers it once.
     option off; the backward loop body has exactly one all-gather of the query kernel; the output kernel's gathers are
     untouched; and no other collective changes (so the kernel gradient is still reduce-scattered, not all-reduced).
     The same program checks run for a TPU target (tpu7x-8, compiled on this host) in scheduled CI when libtpu is
-    installed; there the backward gathers the query kernel twice without the option, as in the 397B trainer step, and
-    once with it.
+    installed; there the backward gathers the query kernel once with the option, and once or (on older compilers, as
+    in the 397B trainer step) twice without it.
   - In this process: the custom VJP gives the same bits as lax.dot_general; the attention layer passes the gathered
     axes to the query projection, for training only; DenseGeneral rejects what it cannot serve; the config validator
     rejects the option wherever it would not remove an all-gather, in MaxTextConfig and RLConfig.
@@ -1337,14 +1337,18 @@ _GATHERED_AXES = {"query": (None, "q_heads", "kv"), "out": ("mlp", None)}
 # The projections' input shapes, the result shape of their input-gradient dots (batch 8 devices x 0.5 = 4).
 _INPUT_SHAPES = {"query": (4, _SEQ, _EMB), "out": (4, _SEQ, _HEADS * _HEAD_DIM)}
 
-# Per (target, mesh): the query kernel's all-gathers in the [forward, backward] loop bodies (sorted), option off and on.
-# Whether the compiler already shares one gather between the two backward dots depends on the compiler and the program;
-# with the option the backward has exactly one gather of the kernel and no other collective changes.
+# Per (target, mesh): the query kernel's all-gathers in the [forward, backward] loop bodies (sorted), as (the counts
+# allowed with the option off, the count with it on). Whether the compiler already shares one gather between the two
+# backward dots depends on the compiler and the program; with the option the backward has exactly one gather of the
+# kernel and no other collective changes.
+# TODO(b/593847081): newer tpu7x-8 compilers share the backward gather without the option, so the option removes no
+# all-gather there; older ones gather twice. Pin the expectation once it is known which libtpu CI runs and whether the
+# option is still needed.
 _EXPECTED = {
-    ("cpu", "cp_as_ep"): ([1, 1], [1, 1]),
-    ("cpu", "default"): ([1, 1], [1, 1]),
-    ("tpu7x-8", "cp_as_ep"): ([1, 2], [1, 1]),
-    ("tpu7x-8", "default"): ([1, 2], [1, 1]),
+    ("cpu", "cp_as_ep"): (([1, 1],), [1, 1]),
+    ("cpu", "default"): (([1, 1],), [1, 1]),
+    ("tpu7x-8", "cp_as_ep"): (([1, 2], [1, 1]), [1, 1]),
+    ("tpu7x-8", "default"): (([1, 2], [1, 1]), [1, 1]),
 }
 
 
@@ -1397,12 +1401,12 @@ def _check_mesh(mesh_name, target):
       f"on {on_reads}, off {off_reads}",
   )
   (off_counts, off_every), (on_counts, on_every) = programs["off"], programs["on"]
-  want_off, want_on = _EXPECTED[(target, mesh_name)]
+  allowed_off, want_on = _EXPECTED[(target, mesh_name)]
   ok &= _check(
       f"{name}: query kernel [{gathered['query']}] all-gathers per loop body, off {off_counts['query']} -> on"
       f" {on_counts['query']}",
-      off_counts["query"] == want_off and on_counts["query"] == want_on,
-      f"want {want_off} -> {want_on}",
+      off_counts["query"] in allowed_off and on_counts["query"] == want_on,
+      f"want one of {list(allowed_off)} -> {want_on}",
   )
   ok &= _check(
       f"{name}: output kernel [{gathered['out']}] all-gathers unchanged",
@@ -1411,7 +1415,7 @@ def _check_mesh(mesh_name, target):
   )
   # No other collective changes (the kernel gradient is still reduce-scattered, not all-reduced).
   removed, added = off_every - on_every, on_every - off_every
-  want_removed = sum(want_off) - sum(want_on)
+  want_removed = sum(off_counts["query"]) - sum(want_on)
   ok &= _check(
       f"{name}: removes {want_removed} query kernel all-gather(s) and changes no other collective",
       sum(removed.values()) == want_removed
@@ -1576,8 +1580,8 @@ class ProgramsCpuMeshTest(parameterized.TestCase):
     """Values and the CPU compiler's programs on 8 CPU devices: here if this process has them, else in a child."""
     cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_NUM_DEVICES)
 
-  # The cpu_ phases of test_programs run the same checks on every PR; this adds the TPU compiler's program (the
-  # 397B trainer's double gather without the option). It runs in scheduled CI and on PRs that change this file.
+  # The cpu_ phases of test_programs run the same checks on every PR; this adds the TPU compiler's program. It runs in
+  # scheduled CI and on PRs that change this file.
   @parameterized.named_parameters(*((phase, phase) for phase in _PHASES if phase.startswith("tpu_")))
   @unittest.skipIf(importlib.util.find_spec("libtpu") is None, "needs libtpu to compile for a TPU target")
   @pytest.mark.scheduled_only
