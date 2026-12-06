@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796502197359,
+  "lastUpdate": 1796517012976,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -84386,6 +84386,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1949.9289999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Alexander Shraer CA",
+            "username": "shralex",
+            "email": "shralex@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "b56e03171d29728986f807402a80e068e32e0ea5",
+          "message": "Speed up MoE replication and MLA indexer CP TPU tests; deflake Llama RoPE scaling test.\n\nTwo TPU unit tests spent most of their runtime on eager, op-by-op TPU execution that adds no coverage.\n\n`RoutedMoEReplicationFp8TpuTest` called `qwix.quantize_model` without `skip_nnx_init`, so qwix ran an eager init forward of the quantized Pallas MoE before the jitted fwd+bwd step compiled the same computation. Absmax and fixed calibrations keep no quant stats, so the test now passes `skip_nnx_init=True`, as `FlatFsdpWeightsParityTest` already does. With no eager forward, no intermediates are sown, so the `nnx.pop(layer, nnx.Intermediate)` call is removed.\n\n`MLATest.test_tpu_dot_product_context_parallel_with_indexer` ran both the single-device reference and the context-parallel forward eagerly with `use_indexer=True`, which takes about 300 small TPU compiles per case. `forward_with_context_expert_parallelism` gets an opt-in `jit_indexer` flag, and the test now compares against the jitted reference forward that the flash all-gather CP cases already cache (`need_grad=True`). The default for other callers is unchanged. Jitting can perturb borderline `top_k` ties, and the flash `no_lb_cp2_seq384` case fails parity under jit, so it keeps the eager path.\n\n`RoPETest.test_llama_rope_with_scaling` failed intermittently. It asserts that Llama 3.1-scaled and unscaled RoPE outputs are not `allclose(rtol=1e-3, atol=1e-2)`, but scaling only changes frequencies with wavelengths over 2048. Over positions 0-7 their rotation differs by at most 0.0063 rad, so the output difference sat near the tolerance, and `x_q` came from the unseeded global `np.random`. The test now seeds `x_q` and spaces the positions 1024 apart. The largest per-element difference is then about 4 against a tolerance of about 0.01, and the test still fails if scaling is a no-op.\n\nTolerances and assertions are otherwise unchanged.\n\nPiperOrigin-RevId: 1037185122",
+          "timestamp": "2026-12-05T20:57:36Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/b56e03171d29728986f807402a80e068e32e0ea5"
+        },
+        "date": 1796517011987,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.58299999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.39100000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1463.85,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 156.57299999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 322.58700000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1398.771,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1291.0989999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 336.675,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1402.9189999999994,
             "unit": "sec"
           },
           {
