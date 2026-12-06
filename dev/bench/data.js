@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796531015988,
+  "lastUpdate": 1796545407147,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -84610,6 +84610,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1404.7830000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Alexander Shraer CA",
+            "username": "shralex",
+            "email": "shralex@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "c8fc12dea501ce6c2f5bdd48e85b43d9251cf9ca",
+          "message": "Accept one or two option-off query-kernel gathers on tpu7x-8 in query_proj_kernel_gather_once_test.\n\n`ProgramsCpuMeshTest.test_tpu_programs_tpu_default` and `test_tpu_programs_tpu_cp_as_ep` fail in scheduled CI. With `query_proj_kernel_gather_once` off, the tpu7x-8 compiler now emits one all-gather of the query kernel in the backward loop body, where `_EXPECTED` wants two. The option itself still works: with it on, the backward has one gather and no other collective changes.\n\n`_EXPECTED` now lists the option-off counts each target allows: `[1, 2]` or `[1, 1]` on tpu7x-8, since CI images may run older or newer libtpu. The option-on count stays exact. The number of removed gathers is checked against the observed option-off count, so any other collective change still fails. On the newer compiler these phases only show that the option does no harm, not that it removes a gather.\n\nPiperOrigin-RevId: 1037328436",
+          "timestamp": "2026-12-06T05:20:30Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/c8fc12dea501ce6c2f5bdd48e85b43d9251cf9ca"
+        },
+        "date": 1796545406265,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 229.94599999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.587999999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1459.699,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 156.0209999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 321.38100000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1399.78,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1296.256,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 338.04,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1396.2329999999997,
             "unit": "sec"
           },
           {
