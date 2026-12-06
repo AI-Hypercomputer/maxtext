@@ -95,6 +95,11 @@ except ImportError:  # pragma: no cover
   from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_kernel
   from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask
 
+try:  # pragma: no cover
+  from tokamax.ops import tpu as tokamax_tpu_ops
+except ImportError:  # pragma: no cover
+  tokamax_tpu_ops = None
+
 # pylint: disable=line-too-long, g-doc-args, g-doc-return-or-yield, bad-continuation, g-inconsistent-quotes
 # pytype: disable=attribute-error
 
@@ -2611,7 +2616,29 @@ class AttentionOp(nnx.Module):
               chunk_size=self.chunk_attn_window_size,
           )
     max_logit_value = None
-    if not use_tokamax_ring and not use_ulysses and not use_usp and self.config.use_tokamax_splash:
+    use_tokamax_splash_op = (
+        getattr(self.config, "use_tokamax_splash_op", False)
+        and self.config.use_tokamax_splash
+        and tokamax_tpu_ops is not None
+        and not use_tokamax_ring
+        and not use_ulysses
+        and not use_usp
+        and not use_load_balanced_cp
+        and cp_size == 1
+        and indexer_mask is None
+        and mask is not None
+        and self.attention_type
+        in (
+            AttentionType.GLOBAL,
+            AttentionType.LOCAL_SLIDING,
+            AttentionType.FULL,
+            AttentionType.CHUNK,
+        )
+    )
+    if use_tokamax_splash_op:
+      segment_axis_names_splash_kernel = None
+      splash_kernel = None
+    elif not use_tokamax_ring and not use_ulysses and not use_usp and self.config.use_tokamax_splash:
       # Create mask
       single_head_mask = mask  # tokamax now just uses a single mask and assumes broadcast to all heads
       if self.config.use_max_logit_estimate > 0:
@@ -2918,6 +2945,35 @@ class AttentionOp(nnx.Module):
           else:
             attention_output, _ = attn_fn(query, key, value, decoder_segment_ids_tuple, sinks, indexer_mask)
             return attention_output, None
+        elif use_tokamax_splash_op:
+          # Calling the Tokamax SplashAttention op directly enables automatic
+          # autotuning cache lookups and heuristics (while preserving context
+          # remat via residual_checkpoint_name="context").
+          splash_op = tokamax_tpu_ops.SplashAttention(residual_checkpoint_name="context")
+          if record_max_logits:
+            attention_output, (max_logits, _) = splash_op(
+                query,
+                key,
+                value,
+                mask=mask,
+                segment_ids=decoder_segment_ids_tuple,
+                sinks=sinks,
+                attn_logits_soft_cap=attn_logits_soft_cap,
+                sm_scale=1.0,
+                return_residuals=True,
+            )
+            return attention_output, max_logits
+          attention_output = splash_op(
+              query,
+              key,
+              value,
+              mask=mask,
+              segment_ids=decoder_segment_ids_tuple,
+              sinks=sinks,
+              attn_logits_soft_cap=attn_logits_soft_cap,
+              sm_scale=1.0,
+          )
+          return attention_output, None
         else:
           kernel = partial(splash_kernel, max_logit_value=max_logit_value)
           is_mqa_compressed = self.attention_type == AttentionType.COMPRESSED and self.num_kv_heads == 1
