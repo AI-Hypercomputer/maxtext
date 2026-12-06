@@ -416,6 +416,15 @@ class Gemma4Attention(attentions.Attention):
     )
 
 
+def _num_patches_at_config_image_size(config: Config) -> int:
+  """Returns the number of patches of an image of image_size_for_vit, which is a side length or (height, width)."""
+  if isinstance(config.image_size_for_vit, (list, tuple)):
+    img_h, img_w = config.image_size_for_vit
+  else:
+    img_h = img_w = config.image_size_for_vit
+  return (img_h // config.patch_size_for_vit) * (img_w // config.patch_size_for_vit)
+
+
 class Gemma4EncoderBlock(nnx.Module):
   """Single transformer encoder block (MHSA + MLP)."""
 
@@ -453,12 +462,7 @@ class Gemma4EncoderBlock(nnx.Module):
     # We need dummy shapes for initialization
     batch_size = config.per_device_batch_size
 
-    # Handle both square (int) and rectangular (list/tuple) image sizes
-    if isinstance(config.image_size_for_vit, (list, tuple)):
-      img_h, img_w = config.image_size_for_vit
-      seq_len = (img_h // config.patch_size_for_vit) * (img_w // config.patch_size_for_vit)
-    else:
-      seq_len = (config.image_size_for_vit // config.patch_size_for_vit) ** 2
+    seq_len = _num_patches_at_config_image_size(config)
 
     dummy_shape = (batch_size, seq_len, config.hidden_size_for_vit)
 
@@ -557,6 +561,7 @@ class Gemma4VisionEncoderLayer(nnx.Module):
       setattr(self, f"layer_{i}", layer)
 
     # Vision Exit
+    self.patches_per_output_token = _num_patches_at_config_image_size(config) // config.vision_output_length
     self.vision_exit = VisionExit(
         d_model=config.hidden_size_for_vit,
         output_length=config.vision_output_length,
@@ -583,7 +588,11 @@ class Gemma4VisionEncoderLayer(nnx.Module):
       layer = getattr(self, f"layer_{i}")
       x = layer(x, positions=positions_xy, deterministic=deterministic)
 
-    vision_exit_results = self.vision_exit(x, positions_xy=positions_xy)
+    # The pooled length follows the patch grid, so an image of another size than image_size_for_vit is pooled with
+    # the same kernel. At image_size_for_vit this is vision_output_length.
+    vision_exit_results = self.vision_exit(
+        x, positions_xy=positions_xy, output_length_overrides=(x.shape[1] // self.patches_per_output_token,)
+    )
 
     # Return embeddings from VisionExit tuple
     # vision_exit_results is a tuple of (embeddings, mask) tuples, one for each output length.
