@@ -60,6 +60,22 @@ def upload_blob(bucket_name, source_file_name, destination_blob_name):
   blob.upload_from_filename(source_file_name)
 
 
+def load_video_frames(video_path):
+  """Decodes every frame of a video.
+
+  Frame sampling is left to the HF video processor, so the golden prompt layout (frame count, timestamps) is exactly
+  what the reference implementation produces for this file.
+
+  Returns:
+    RGB uint8 frames of shape (num_frames, height, width, 3) and the frame rate of the file.
+  """
+  import decord  # pylint: disable=import-outside-toplevel
+
+  reader = decord.VideoReader(video_path)
+  frames = reader.get_batch(list(range(len(reader)))).asnumpy()
+  return frames, float(reader.get_avg_fps())
+
+
 def save_golden_logits(
     model_id,
     output_path,
@@ -71,6 +87,7 @@ def save_golden_logits(
     trust_remote_code,
     image_paths,
     output_format,
+    video_paths=None,
 ):
   """save golden logits"""
   if hf_model_path is None:
@@ -142,6 +159,20 @@ def save_golden_logits(
       inputs["pixel_values"] = inputs["pixel_values"].to(torch.float32)
       print(f"{apply_chat_template=} {formatted_prompt=}")
       data_to_save.update({"formatted_prompt": formatted_prompt, "image_path": image_paths[i]})
+    elif video_paths:
+      processor = AutoProcessor.from_pretrained(model_id, token=True)
+      frames, fps = load_video_frames(video_paths[i])
+      messages = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": prompt_text}]}]
+      formatted_prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+      inputs = processor(
+          text=formatted_prompt,
+          videos=[frames],
+          video_metadata=[{"fps": fps, "total_num_frames": len(frames), "duration": len(frames) / fps}],
+          return_tensors="pt",
+      )
+      inputs["pixel_values_videos"] = inputs["pixel_values_videos"].to(torch.float32)
+      print(f"{formatted_prompt=}")
+      data_to_save.update({"formatted_prompt": formatted_prompt, "video_path": video_paths[i]})
     else:
       input_ids = tokenizer.encode(prompt_text, return_tensors="pt")
       inputs = {"input_ids": input_ids}
@@ -155,7 +186,7 @@ def save_golden_logits(
     for key, value in inputs.items():
       new_key = "tokens" if key == "input_ids" else key
       val_np = value.cpu().numpy()
-      if key == "pixel_values" and "qwen3-vl" in model_id.lower():
+      if key in ("pixel_values", "pixel_values_videos") and "qwen3-vl" in model_id.lower():
         data_to_save[new_key] = val_np
       else:
         data_to_save[new_key] = val_np[0] if val_np.ndim > 0 else val_np
@@ -221,6 +252,13 @@ def main(raw_args=None) -> None:
       "--image-paths", type=str, required=False, default=None, help="A semicolon-separated list of image_paths."
   )
   parser.add_argument(
+      "--video-paths",
+      type=str,
+      required=False,
+      default=None,
+      help="A semicolon-separated list of video paths (Qwen3-VL). The HF chat template is always applied.",
+  )
+  parser.add_argument(
       "--output-format",
       type=str,
       required=False,
@@ -230,12 +268,20 @@ def main(raw_args=None) -> None:
   args = parser.parse_args(raw_args)
   prompts = args.prompts.split(";")
   image_paths = args.image_paths.split(";") if args.image_paths else []
+  video_paths = args.video_paths.split(";") if args.video_paths else []
+  assert not (image_paths and video_paths), "pass either --image-paths or --video-paths, not both."
   if image_paths:
     assert len(image_paths) == len(
         prompts
     ), "when image paths are provided, image_paths and prompts must have the same length."
+  if video_paths:
+    assert len(video_paths) == len(
+        prompts
+    ), "when video paths are provided, video_paths and prompts must have the same length."
   if args.apply_chat_template:
-    assert image_paths, "apply_chat_template is only used for image+text input, so image_paths must be provided."
+    assert (
+        image_paths or video_paths
+    ), "apply_chat_template is only used for multimodal input, so image_paths or video_paths must be provided."
   save_golden_logits(
       args.model_id,
       args.output_path,
@@ -247,6 +293,7 @@ def main(raw_args=None) -> None:
       args.trust_remote_code,
       image_paths,
       args.output_format,
+      video_paths=video_paths,
   )
 
 

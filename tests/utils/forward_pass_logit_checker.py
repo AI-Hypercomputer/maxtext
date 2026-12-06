@@ -280,7 +280,32 @@ def get_data(golden_data_point, config):
     audio_values = None
 
   if config.use_multimodal and audio_values is None:
-    assert "pixel_values" in golden_data_point, "no image found in golden data while use_multimodal=True"
+    assert (
+        "pixel_values" in golden_data_point or "pixel_values_videos" in golden_data_point
+    ), "no image or video found in golden data while use_multimodal=True"
+
+  # Qwen3-VL video goldens (generate_hf_golden_logits.py --video-paths) carry the HF video processor output:
+  # patches of shape (grid_t * grid_h * grid_w, channels * temporal_patch * patch * patch) and one (t, h, w) grid.
+  video_values = None
+  video_grid_thw = None
+  if config.use_multimodal and "pixel_values_videos" in golden_data_point:
+    video_grid_thw = np.asarray(golden_data_point["video_grid_thw"]).reshape(-1, 3)
+    if video_grid_thw.shape[0] != 1:
+      raise ValueError(f"Only one video per golden prompt is supported, got {video_grid_thw.shape[0]}.")
+    grid_t, grid_h, grid_w = (int(dim) for dim in video_grid_thw[0])
+    video_values = np.asarray(golden_data_point["pixel_values_videos"], dtype=np.float32)
+    max_logging.log(f"pixel_values_videos.shape = {video_values.shape}, video_grid_thw = {video_grid_thw.tolist()}")
+    video_values = np.reshape(
+        video_values,
+        (
+            config.num_channels_for_vit,
+            grid_t * config.temporal_patch_size_for_vit,
+            grid_h * config.patch_size_for_vit,
+            grid_w * config.patch_size_for_vit,
+        ),
+    )
+    video_values = np.stack([video_values for _ in range(config.global_batch_size_to_train_on)])
+
   if config.use_multimodal and "pixel_values" in golden_data_point:
     pixel_values = np.asarray(golden_data_point["pixel_values"], dtype=np.float32)
     max_logging.log(f"pixel_values.shape = {pixel_values.shape}")
@@ -340,7 +365,13 @@ def get_data(golden_data_point, config):
     from maxtext.multimodal import processor_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     image_grid_thw = np.atleast_2d(golden_data_point["image_grid_thw"]) if "image_grid_thw" in golden_data_point else None
-    video_grid_thw = np.atleast_2d(golden_data_point["video_grid_thw"]) if "video_grid_thw" in golden_data_point else None
+    rope_video_grid_thw = None
+    if video_grid_thw is not None:
+      # The HF Qwen3-VL processor writes every temporal step of a clip as its own timestamped
+      # <|vision_start|>...<|vision_end|> block, and positions restart at each block. That is one (1, h, w) grid
+      # per temporal step. The leading batch axis keeps get_rope_index from reading the step axis as the batch.
+      per_step_grid = np.concatenate([np.tile([[1, h, w]], (t, 1)) for t, h, w in video_grid_thw], axis=0)
+      rope_video_grid_thw = np.tile(per_step_grid[None], (config.global_batch_size_to_train_on, 1, 1))
 
     attention_mask = np.zeros(s, dtype=np.int32)
     attention_mask[:, :seq_len] = 1
@@ -348,7 +379,7 @@ def get_data(golden_data_point, config):
     position_ids, _ = processor_qwen3_omni.get_rope_index(
         input_ids=ids,
         image_grid_thw=image_grid_thw,
-        video_grid_thw=video_grid_thw,
+        video_grid_thw=rope_video_grid_thw,
         attention_mask=attention_mask,
         spatial_merge_size=config.spatial_merge_size_for_vit,
         position_id_per_seconds=config.position_id_per_seconds,
@@ -359,7 +390,7 @@ def get_data(golden_data_point, config):
     decoder_positions = np.stack(
         [np.arange(config.max_target_length, dtype=np.int32) for _ in range(config.global_batch_size_to_train_on)]
     )
-  return ids, decoder_segment_ids, decoder_positions, logits, seq_len, pixel_values, audio_values
+  return ids, decoder_segment_ids, decoder_positions, logits, seq_len, pixel_values, audio_values, video_values
 
 
 def main(config, test_args):  # pylint: disable=W0621
@@ -412,7 +443,7 @@ def main(config, test_args):  # pylint: disable=W0621
   nnx_graphdef, nnx_state = nnx.split(model)
 
   @jax.jit
-  def eval_step_nnx(step_state, ids, decoder_positions, decoder_segment_ids, images=None, audios=None):
+  def eval_step_nnx(step_state, ids, decoder_positions, decoder_segment_ids, images=None, audios=None, videos=None):
     """Fused NNX forward pass.
 
     Without jit the decoder runs op-by-op and every layer's intermediates stay
@@ -427,6 +458,7 @@ def main(config, test_args):  # pylint: disable=W0621
           decoder_positions=decoder_positions,
           decoder_segment_ids=decoder_segment_ids,
           encoder_images=images,
+          encoder_videos=videos,
           encoder_audios=audios,
           enable_dropout=False,
       )
@@ -465,11 +497,11 @@ def main(config, test_args):  # pylint: disable=W0621
     all_data_to_save = []
     for golden_data_index, golden_data_point in enumerate(golden_data):
       max_logging.log(f"\n--- Comparing forward pass for golden data index: {golden_data_index} ---")
-      ids, decoder_segment_ids, decoder_positions, golden_logits, seq_len, images, audios = get_data(
+      ids, decoder_segment_ids, decoder_positions, golden_logits, seq_len, images, audios, videos = get_data(
           golden_data_point, config
       )
       max_logging.log("maxtext forward pass")
-      full_train_logits = eval_step_nnx(nnx_state, ids, decoder_positions, decoder_segment_ids, images, audios)
+      full_train_logits = eval_step_nnx(nnx_state, ids, decoder_positions, decoder_segment_ids, images, audios, videos)
 
       # Only batch element 0 is compared; slice before the allgather so the
       # full [batch, seq, vocab] logits are never materialized per host.
