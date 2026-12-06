@@ -3004,6 +3004,8 @@ class AttentionWithNorm(nnx.Module):
       model_mode: str,
       kv_cache: None | jnp.ndarray = None,
       attention_metadata: None | dict[str, Any] = None,
+      previous_chunk=None,
+      slot: None | int = None,
   ):
     """Applies self-attention with pre and post-layer normalization."""
     inputs = self._maybe_shard_with_logical(inputs, self.activation_axis_names)
@@ -3021,6 +3023,8 @@ class AttentionWithNorm(nnx.Module):
         decoder_segment_ids=decoder_segment_ids,
         deterministic=deterministic,
         model_mode=model_mode,
+        previous_chunk=previous_chunk,
+        slot=slot,
         out_sharding=self.out_sharding,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
@@ -3104,6 +3108,8 @@ class Qwen3DecoderLayer(AttentionWithNorm):
         model_mode,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
+        previous_chunk=previous_chunk,
+        slot=slot,
     )
 
     mlp_lnx = self.mlp(
@@ -3180,6 +3186,8 @@ class Qwen3MoeDecoderLayer(AttentionWithNorm):
         model_mode,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
+        previous_chunk=previous_chunk,
+        slot=slot,
     )
 
     mlp_lnx, load_balance_loss, _ = self.moe_block(

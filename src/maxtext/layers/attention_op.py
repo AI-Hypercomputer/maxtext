@@ -2049,6 +2049,27 @@ class AttentionOp(nnx.Module):
                               Use `dot_product` instead."""
           )
 
+        if previous_chunk is not None and self.attention_kernel == "autoselected":
+          # Splash has no chunked-prefill offset (its causal mask would ignore the `previous_chunk` tokens): fall back
+          # to dot-product attention, which offsets the causal mask by the previous chunk's length.
+          return self.apply_attention_dot(
+              query,
+              key,
+              value,
+              decoder_segment_ids,
+              model_mode,
+              previous_chunk,
+              segment_positions=segment_positions,
+              bidirectional_mask=bidirectional_mask,
+              sinks=sinks,
+              indexer_mask=indexer_mask,
+              compressed_mask=compressed_mask,
+              record_max_logits=record_max_logits,
+              decoder_segment_ids_kv=decoder_segment_ids_kv,
+              kv_cache_part=kv_cache_part,
+              sequence_load_balanced=sequence_load_balanced,
+          )
+
         out, max_logits = self.tpu_flash_attention(
             query,
             key,
@@ -2374,6 +2395,12 @@ class AttentionOp(nnx.Module):
           indexer_mask=indexer_mask,
           use_ragged_attention=use_ragged_attention,
           record_max_logits=record_max_logits,
+      )
+    if previous_chunk is not None:
+      raise ValueError(
+          "Splash/flash attention does not support chunked prefill (`previous_chunk`): its causal mask has offset 0,"
+          " so the current chunk's queries would be masked against the wrong key positions. Use"
+          " attention=dot_product or attention=autoselected (which falls back to dot_product for chunked prefill)."
       )
 
     # Transpose to ('batch', 'heads', 'length', 'kv')
