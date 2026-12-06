@@ -1104,6 +1104,29 @@ def get_chunked_index(token_indices: jax.Array, tokens_per_chunk: int, remove_in
   return chunks
 
 
+def _next_vision_block_start(input_tokens: list[int], start: int, qwen_tokens: QwenTokens) -> int:
+  """Returns the index of the next <|vision_start|> that opens an image, video or audio-in-video block.
+
+  The HF Qwen3-VL processor expands only the <|video_pad|> of the chat template's
+  <|vision_start|><|video_pad|><|vision_end|> into one timestamped <|vision_start|>...<|vision_end|> block per
+  temporal step, so the prompt carries an outer wrapper pair around those blocks. HF gives the wrapper tokens plain
+  sequential positions; they must not be read as an (empty) vision block here.
+
+  Returns:
+    The index of the block-opening <|vision_start|>, or len(input_tokens) + 1 when there is none.
+  """
+  block_openers = (qwen_tokens.image_pad, qwen_tokens.video_pad, qwen_tokens.audio_start)
+  idx = start
+  while True:
+    try:
+      idx = input_tokens.index(qwen_tokens.vision_start, idx)
+    except ValueError:
+      return len(input_tokens) + 1
+    if idx + 1 < len(input_tokens) and input_tokens[idx + 1] in block_openers:
+      return idx
+    idx += 1
+
+
 def get_rope_index(
     input_ids: np.ndarray,
     image_grid_thw: np.ndarray | None = None,
@@ -1253,10 +1276,7 @@ def get_rope_index(
       if (qwen_tokens.image_pad in input_tokens or qwen_tokens.video_pad in input_tokens) and (
           remain_videos > 0 or remain_images > 0
       ):
-        try:
-          ed_vision_start = input_tokens.index(qwen_tokens.vision_start, st)
-        except ValueError:
-          ed_vision_start = len(input_tokens) + 1
+        ed_vision_start = _next_vision_block_start(input_tokens, st, qwen_tokens)
       else:
         ed_vision_start = len(input_tokens) + 1
 
