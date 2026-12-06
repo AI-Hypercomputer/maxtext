@@ -236,7 +236,9 @@ def attend_on_embedding(
   return jnp.einsum(
       "...e,ve->...v",
       query,
-      jnp.asarray(embedding_table, jnp.bfloat16),
+      # Same cast as the input lookup (`Embed.__call__` casts the table to `config.dtype`): a hard-coded bfloat16
+      # cast here rounded the tied head's table in float32 runs while the lookup used the float32 table.
+      jnp.asarray(embedding_table, config.dtype),
       preferred_element_type=attend_dtype,
       out_sharding=out_sharding,
   )
