@@ -4364,6 +4364,15 @@ class AdamPaxLowMemory(BaseModel):
           "init_weights_seed instead)."
       ),
   )
+  moe_expert_lr_multiplier: float = Field(
+      1.0,
+      gt=0.0,
+      description=(
+          "Learning-rate multiplier for routed MoE expert weights (wi/wi_0/wi_1/wo in a MoE block, excluding "
+          "shared experts) with opt_type='adam_pax_low_memory'. 1.0 (default) leaves updates unchanged; other "
+          "values require opt_type='adam_pax_low_memory'."
+      ),
+  )
 
 
 class Muon(BaseModel):
@@ -6090,6 +6099,11 @@ def _validate_adam_pax_low_memory_options(config: "MaxTextConfig | RLConfig") ->
         f"{config.bf16_update_rounding!r}: the update would be rounded twice, and apply-time rounding breaks the "
         "Kahan residual's record of the weight actually reached. Use bf16_update_rounding='stochastic' (in-optimizer "
         "rounding) or param_update_stochastic_rounding=True with bf16_update_rounding='nearest'."
+    )
+  if config.moe_expert_lr_multiplier != 1.0 and config.opt_type != OptimizerType.ADAM_PAX_LOW_MEMORY:
+    raise ValueError(
+        f"moe_expert_lr_multiplier={config.moe_expert_lr_multiplier} requires opt_type='adam_pax_low_memory', "
+        f"got opt_type={config.opt_type!r}."
     )
 
 

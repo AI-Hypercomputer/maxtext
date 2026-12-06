@@ -28,6 +28,7 @@ from maxtext.common.common_types import DecoderBlockType
 from maxtext.optimizers.muon import muon as maxtext_muon
 from maxtext.utils import max_logging
 from maxtext.utils.muon_utils import NESTED_SCAN_AXIS_NAME
+from maxtext.utils.muon_utils import MOE_BLOCK_NAMES
 from maxtext.utils.muon_utils import get_muon_weight_dimension_numbers
 from maxtext.utils.muon_utils import get_prefused_moe_wi_mask
 from maxtext.utils.muon_utils import get_scan_axes
@@ -380,6 +381,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         mask=get_adamw_mask(config),
         update_rounding=config.bf16_update_rounding,
         stochastic_rounding_seed=config.stochastic_rounding_seed,
+        moe_expert_lr_multiplier=config.moe_expert_lr_multiplier,
         mu_dtype=mu_dtype,
         param_scan_axes=param_scan_axes,
     )
@@ -580,6 +582,24 @@ def _kahan_update(u, r, p, step_size):
   return jnp.where(masked, jnp.zeros_like(update), update), jnp.where(masked, jnp.zeros_like(new_r), new_r)
 
 
+_ROUTED_MOE_EXPERT_WEIGHT_NAMES = frozenset(("wi", "wi_0", "wi_1", "wo"))
+_SHARED_EXPERT_NAMES = frozenset(("shared_experts", "shared_expert"))
+
+
+def _key_names(path) -> tuple[str, ...]:
+  return tuple(str(getattr(k, "key", getattr(k, "name", getattr(k, "idx", k)))) for k in path)
+
+
+def _is_routed_moe_expert_path(path) -> bool:
+  """Returns True for routed MoE expert weights (`wi`, `wi_0`, `wi_1`, `wo` in a MoE block, not shared experts)."""
+  names = _key_names(path)
+  return (
+      any(n in MOE_BLOCK_NAMES for n in names)
+      and not any(n in _SHARED_EXPERT_NAMES for n in names)
+      and any(n in _ROUTED_MOE_EXPERT_WEIGHT_NAMES for n in names)
+  )
+
+
 def _dict_key_path(path) -> tuple[str, ...]:
   """Returns the dict keys of a pytree key path, dropping attribute and sequence entries."""
   return tuple(str(k.key) for k in path if isinstance(k, jax.tree_util.DictKey))
@@ -760,6 +780,7 @@ def adam_pax_low_memory(
     mask=None,
     update_rounding: str = "nearest",
     stochastic_rounding_seed: int = 0,
+    moe_expert_lr_multiplier: float = 1.0,
     mu_dtype=None,
     param_scan_axes: dict[tuple[str, ...], tuple[int, ...]] | None = None,
 ) -> optax.GradientTransformation:
@@ -791,6 +812,9 @@ def adam_pax_low_memory(
       carries the sub-ULP residual in optimizer state), or "stochastic"
       (unbiased stochastic rounding).
     stochastic_rounding_seed: PRNG seed for `update_rounding="stochastic"`.
+    moe_expert_lr_multiplier: Multiplier on the learning rate of routed MoE
+      expert weights (`wi`, `wi_0`, `wi_1`, `wo` under a MoE block, excluding
+      shared experts), applied before rounding. 1.0 leaves all updates unchanged.
     mu_dtype: Optional dtype for the first moment; defaults to each param's dtype.
     param_scan_axes: Optional map from a param's dict-key path to its layer-scan
       axes (see `get_param_scan_axes`); unlisted params have none.
@@ -855,15 +879,27 @@ def adam_pax_low_memory(
 
     step_size = -1.0 * (learning_rate_fn(count) if callable(learning_rate_fn) else learning_rate_fn)
 
-    u_leaves, treedef = jax.tree_util.tree_flatten(updates)
+    u_paths_and_leaves, treedef = jax.tree_util.tree_flatten_with_path(updates)
+    u_leaves = [u for _, u in u_paths_and_leaves]
+    if moe_expert_lr_multiplier != 1.0:
+      is_expert = [_is_routed_moe_expert_path(path) for path, _ in u_paths_and_leaves]
+      if not any(is_expert):
+        max_logging.warning(
+            f"moe_expert_lr_multiplier={moe_expert_lr_multiplier} matched no routed MoE expert weights; it has no"
+            " effect."
+        )
+      step_sizes = [step_size * moe_expert_lr_multiplier if e else step_size for e in is_expert]
+    else:
+      step_sizes = [step_size] * len(u_leaves)
+
     if update_rounding == "stochastic":
       base_key = jax.random.fold_in(jax.random.PRNGKey(stochastic_rounding_seed), count)
       p_leaves = treedef.flatten_up_to(params)
       updates = jax.tree_util.tree_unflatten(
           treedef,
           [
-              _stochastic_round_update(u, p, step_size, jax.random.fold_in(base_key, i))
-              for i, (u, p) in enumerate(zip(u_leaves, p_leaves))
+              _stochastic_round_update(u, p, s, jax.random.fold_in(base_key, i))
+              for i, (u, p, s) in enumerate(zip(u_leaves, p_leaves, step_sizes))
           ],
       )
     elif use_kahan:
@@ -871,18 +907,18 @@ def adam_pax_low_memory(
       p_leaves = treedef.flatten_up_to(params)
       new_u_leaves = []
       new_r_leaves = []
-      for u, r, p in zip(u_leaves, r_leaves, p_leaves):
+      for u, r, p, s in zip(u_leaves, r_leaves, p_leaves, step_sizes):
         if p.dtype != jnp.bfloat16:
-          new_u_leaves.append((step_size * u).astype(u.dtype))
+          new_u_leaves.append((s * u).astype(u.dtype))
           new_r_leaves.append(r)
         else:
-          new_u, new_r = _kahan_update(u, r, p, step_size)
+          new_u, new_r = _kahan_update(u, r, p, s)
           new_u_leaves.append(new_u)
           new_r_leaves.append(new_r)
       updates = jax.tree_util.tree_unflatten(treedef, new_u_leaves)
       nu = jax.tree_util.tree_unflatten(treedef, new_r_leaves)
     else:
-      updates = jax.tree_util.tree_unflatten(treedef, [(step_size * u).astype(u.dtype) for u in u_leaves])
+      updates = jax.tree_util.tree_unflatten(treedef, [(s * u).astype(u.dtype) for u, s in zip(u_leaves, step_sizes)])
 
     updated_states = optax.ScaleByAdamState(count=count + 1, mu=mu, nu=nu)
     return updates, updated_states

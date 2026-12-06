@@ -1263,6 +1263,111 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     self.assertEqual(cfg_updates["leaf_a"].dtype, jnp.bfloat16)
     self.assertEqual(int(cfg_state.count), 1)
 
+  def _moe_params_and_grads(self):
+    """Builds a toy PyTree with routed MoE, router, shared-expert, and attention params."""
+    params = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": jnp.ones((2, 4, 8), jnp.float32),
+                "wi_1": jnp.ones((2, 4, 8), jnp.float32),
+                "wo": jnp.ones((2, 8, 4), jnp.float32),
+                "gate": {"kernel": jnp.ones((4, 2), jnp.float32)},
+            },
+            "shared_experts": {"wo": {"kernel": jnp.ones((8, 4), jnp.float32)}},
+        },
+        "attention": {"out": {"kernel": jnp.ones((4, 4), jnp.float32)}},
+    }
+    grads = jax.tree_util.tree_map(lambda p: -jnp.ones_like(p), params)
+    return params, grads
+
+  def test_is_routed_moe_expert_path(self):
+    # pylint: disable=protected-access
+    params, _ = self._moe_params_and_grads()
+    flagged = {
+        jax.tree_util.keystr(path)
+        for path, _ in jax.tree_util.tree_flatten_with_path(params)[0]
+        if optimizers._is_routed_moe_expert_path(path)
+    }
+    self.assertEqual(
+        flagged,
+        {
+            "['moe_block']['MoeBlock_0']['wi_0']",
+            "['moe_block']['MoeBlock_0']['wi_1']",
+            "['moe_block']['MoeBlock_0']['wo']",
+        },
+    )
+
+  @parameterized.parameters("nearest", "kahan", "stochastic")
+  def test_moe_expert_lr_multiplier_scales_only_routed_experts(self, rounding):
+    params, grads = self._moe_params_and_grads()
+
+    def _updates(multiplier):
+      opt = optimizers.adam_pax_low_memory(
+          learning_rate_fn=0.1,
+          beta1=0.0,
+          epsilon=1e-8,
+          epsilon_root=0.0,
+          weight_decay=0.0,
+          update_rounding=rounding,
+          moe_expert_lr_multiplier=multiplier,
+      )
+      updates, _ = opt.update(grads, opt.init(params), params)
+      return updates
+
+    base = _updates(1.0)
+    scaled = _updates(3.0)
+    moe = scaled["moe_block"]["MoeBlock_0"]
+    base_moe = base["moe_block"]["MoeBlock_0"]
+    for name in ("wi_0", "wi_1", "wo"):
+      self.assertTrue(jnp.allclose(moe[name], 3.0 * base_moe[name], rtol=1e-6), name)
+      self.assertTrue(jnp.allclose(moe[name], 0.3, rtol=1e-6), name)
+    # Router, shared experts, and non-MoE params keep the base learning rate.
+    self.assertTrue(jnp.array_equal(moe["gate"]["kernel"], base_moe["gate"]["kernel"]))
+    self.assertTrue(
+        jnp.array_equal(
+            scaled["moe_block"]["shared_experts"]["wo"]["kernel"], base["moe_block"]["shared_experts"]["wo"]["kernel"]
+        )
+    )
+    self.assertTrue(jnp.array_equal(scaled["attention"]["out"]["kernel"], base["attention"]["out"]["kernel"]))
+
+  def test_moe_expert_lr_multiplier_default_matches_omitted(self):
+    params, grads = self._moe_params_and_grads()
+    opt_default = self._make_opt("kahan", lr=0.1)
+    opt_explicit = optimizers.adam_pax_low_memory(
+        learning_rate_fn=lambda step: 0.1,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        update_rounding="kahan",
+        stochastic_rounding_seed=0,
+        moe_expert_lr_multiplier=1.0,
+    )
+    updates_default, _ = opt_default.update(grads, opt_default.init(params), params)
+    updates_explicit, _ = opt_explicit.update(grads, opt_explicit.init(params), params)
+    for a, b in zip(jax.tree_util.tree_leaves(updates_default), jax.tree_util.tree_leaves(updates_explicit)):
+      self.assertTrue(jnp.array_equal(a, b))
+
+  def test_moe_expert_lr_multiplier_config(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax", "moe_expert_lr_multiplier=2.0"]
+    with self.assertRaisesRegex(ValueError, "requires opt_type='adam_pax_low_memory'"):
+      pyconfig.initialize(argv)
+
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "moe_expert_lr_multiplier=6.0",
+        "scan_layers=False",
+    ]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+      _, kwargs = mock_opt.call_args
+      self.assertEqual(kwargs["moe_expert_lr_multiplier"], 6.0)
+
   @parameterized.parameters((0.0,), (0.25,))
   def test_rms_normalization_values(self, epsilon_root):
     # Rows with distinct magnitudes: each row is divided by its own RMS over the last axis.
@@ -1616,6 +1721,15 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, error):
       pyconfig.types.RLConfig(run_name="test", model_name="qwen3-4b", **overrides)
 
+  def test_rl_config_rejects_moe_expert_lr_multiplier_without_low_memory_opt_type(self):
+    # RL training builds an RLConfig, which does not inherit MaxTextConfig's validator.
+    with self.assertRaisesRegex(ValueError, "moe_expert_lr_multiplier=2.0 requires opt_type="):
+      pyconfig.types.RLConfig(run_name="test", model_name="qwen3-4b", opt_type="adam_pax", moe_expert_lr_multiplier=2.0)
+    config = pyconfig.types.RLConfig(
+        run_name="test", model_name="qwen3-4b", opt_type="adam_pax_low_memory", moe_expert_lr_multiplier=2.0
+    )
+    self.assertEqual(config.moe_expert_lr_multiplier, 2.0)
+
   def test_rl_config_accepts_valid_rounding(self):
     config = pyconfig.types.RLConfig(
         run_name="test", model_name="qwen3-4b", opt_type="adam_pax_low_memory", bf16_update_rounding="kahan"
@@ -1631,6 +1745,61 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
     )
     _, state = opt.update(params, opt.init(params), params)
     self.assertEqual(state.mu["w"].dtype, jnp.float32)
+
+  def test_moe_expert_lr_multiplier_must_be_positive(self):
+    argv = ["", get_test_config_path(), "run_name=test", "opt_type=adam_pax_low_memory", "moe_expert_lr_multiplier=0"]
+    with self.assertRaisesRegex(ValueError, "moe_expert_lr_multiplier"):
+      pyconfig.initialize(argv)
+
+  def test_is_routed_moe_expert_path_names_and_fallbacks(self):
+    # pylint: disable=protected-access
+    is_expert = optimizers._is_routed_moe_expert_path
+
+    def dict_path(*names):
+      return tuple(jax.tree_util.DictKey(n) for n in names)
+
+    # `.name` (attribute) and `.idx` (sequence) path entries are recognized alongside dict keys.
+    self.assertTrue(
+        is_expert((jax.tree_util.GetAttrKey("MoeBlock_0"), jax.tree_util.SequenceKey(0), jax.tree_util.DictKey("wo")))
+    )
+    # Fused `wi` and other MoE block names (Qwen3-Next `routed_experts`).
+    self.assertTrue(is_expert(dict_path("MoeBlock_0", "wi")))
+    self.assertTrue(is_expert(dict_path("moe_block", "routed_experts", "wo")))
+    # Shared experts, routers, and dense MLPs keep the base learning rate.
+    self.assertFalse(is_expert(dict_path("moe_block", "shared_expert", "wo")))
+    self.assertFalse(is_expert(dict_path("MoeBlock_0", "gate", "kernel")))
+    self.assertFalse(is_expert(dict_path("mlp", "wo")))
+
+  def test_moe_expert_lr_multiplier_warns_when_nothing_matches(self):
+    params = {"attention": {"out": {"kernel": jnp.ones((4, 4), jnp.float32)}}}
+    opt = optimizers.adam_pax_low_memory(
+        learning_rate_fn=0.1, beta1=0.0, epsilon=1e-8, epsilon_root=0.0, weight_decay=0.0, moe_expert_lr_multiplier=2.0
+    )
+    with patch.object(optimizers.max_logging, "warning") as mock_warning:
+      opt.update(params, opt.init(params), params)
+      mock_warning.assert_called_once()
+      self.assertIn("matched no routed MoE expert weights", mock_warning.call_args[0][0])
+
+  @parameterized.parameters("kahan", "stochastic")
+  def test_moe_expert_lr_multiplier_bf16_sub_ulp(self, rounding):
+    # bf16 params with a sub-ULP base LR exercise the per-leaf step size inside the bf16 rounding branches.
+    params, grads = self._moe_params_and_grads()
+    params = jax.tree_util.tree_map(lambda p: p.astype(jnp.bfloat16), params)
+    grads = jax.tree_util.tree_map(lambda g: g.astype(jnp.bfloat16), grads)
+    opt = optimizers.adam_pax_low_memory(
+        learning_rate_fn=1e-3,
+        beta1=0.0,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        update_rounding=rounding,
+        moe_expert_lr_multiplier=3.0,
+    )
+    out, _ = self._run(opt, params, grads, steps=50)
+    expert = float(jnp.mean(out["moe_block"]["MoeBlock_0"]["wo"].astype(jnp.float32)))
+    attention = float(jnp.mean(out["attention"]["out"]["kernel"].astype(jnp.float32)))
+    self.assertAlmostEqual(expert, 1.0 + 50 * 3e-3, delta=8e-3)
+    self.assertAlmostEqual(attention, 1.0 + 50 * 1e-3, delta=8e-3)
 
   @parameterized.product(rounding=("kahan", "stochastic"), start=(1.0, -1.0), direction=(1.0, -1.0))
   def test_rounding_sign_and_direction(self, rounding, start, direction):

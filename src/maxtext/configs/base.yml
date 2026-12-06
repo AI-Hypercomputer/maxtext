@@ -1483,6 +1483,9 @@ mu_dtype: "" # data type to store "mu" of AdamW tracking the first moment. Inher
 # and training-engine paths only (seeded by init_weights_seed). The two cannot be combined.
 bf16_update_rounding: "nearest"
 stochastic_rounding_seed: 0
+# opt_type "adam_pax_low_memory" only: learning-rate multiplier for routed MoE expert weights (wi/wi_0/wi_1/wo in a MoE
+# block, excluding shared experts).
+moe_expert_lr_multiplier: 1.0
 
 # Muon optimizer parameters
 # https://github.com/google-deepmind/optax/blob/main/optax/contrib/_muon.py
