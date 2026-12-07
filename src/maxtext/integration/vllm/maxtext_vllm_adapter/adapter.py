@@ -55,7 +55,14 @@ from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tpu_inference.models.jax.utils.multi_modal_utils import merge_multimodal_embeddings
-from .multimodal import get_multimodal_handler, pad_embeddings_for_deepstack, split_deepstack_embeddings
+from .multimodal import (
+    NUM_TOKEN_ID_COLUMNS,
+    append_token_ids,
+    get_multimodal_handler,
+    pad_embeddings_for_deepstack,
+    split_deepstack_embeddings,
+    split_token_ids,
+)
 
 
 try:
@@ -325,6 +332,19 @@ class MaxTextForCausalLM(nnx.Module):
         if self.multimodal_handler is not None and self.maxtext_config.use_multimodal
         else 0
     )
+    # The decoder of Gemma 4 E2B and E4B looks up token ids in a per-layer embedding, also when it gets embeddings.
+    self.decoder_reads_token_ids = (
+        self.maxtext_config.hidden_size_per_layer_input > 0 and self.maxtext_config.vocab_size_per_layer_input > 0
+    )
+    if (
+        self.decoder_reads_token_ids
+        and self.maxtext_config.use_multimodal
+        and self.maxtext_config.ple_pad_mode != "identity"
+    ):
+      raise ValueError(
+          "The vLLM adapter replaces only the token ids of image rows for the per-layer embedding, so it needs "
+          f"ple_pad_mode='identity', got {self.maxtext_config.ple_pad_mode!r}."
+      )
 
     # Model configuration
     self.mesh = mesh
@@ -416,6 +436,17 @@ class MaxTextForCausalLM(nnx.Module):
     # to MaxText's trailing dimension.
     deepstack_kwargs = {}
     if inputs_embeds is not None:
+      token_ids = None
+      if self.decoder_reads_token_ids:
+        emb_dim = self.maxtext_config.emb_dim
+        embed_width = inputs_embeds.shape[-1]
+        if embed_width == emb_dim + NUM_TOKEN_ID_COLUMNS:
+          inputs_embeds, token_ids = split_token_ids(inputs_embeds)
+        elif embed_width != emb_dim:
+          raise ValueError(
+              f"Unexpected inputs_embeds width {embed_width} for a decoder that reads token ids: expected "
+              f"{emb_dim + NUM_TOKEN_ID_COLUMNS} (with token ids) or {emb_dim} (without)."
+          )
       if self.num_deepstack_layers:
         # tpu-inference capture_model precompiles the backbone for both emb_dim (unpacked) and
         # (1 + num_deepstack_layers) * emb_dim (packed).
@@ -438,10 +469,14 @@ class MaxTextForCausalLM(nnx.Module):
               f"expected {emb_dim} (unpacked) or {packed_dim} (packed)."
           )
       decoder_input_embeddings = inputs_embeds[:, None, :].astype(self.maxtext_config.dtype)
-      # tpu-inference passes input_ids=None with precomputed embeddings. The
-      # decoder still requires a shape-compatible token array, but does not use
-      # its values when decoder_input_embeddings is present.
-      input_ids = jnp.zeros((inputs_embeds.shape[0], 1), dtype=jnp.int32)
+      if token_ids is None:
+        # tpu-inference passes input_ids=None with precomputed embeddings. The decoder still requires a
+        # shape-compatible token array. Its values are used only by a decoder that reads token ids, and such a
+        # decoder gets embeddings without token ids only when tpu-inference precompiles the backbone, where the
+        # output is discarded.
+        input_ids = jnp.zeros((inputs_embeds.shape[0], 1), dtype=jnp.int32)
+      else:
+        input_ids = token_ids[:, None]
     else:
       decoder_input_embeddings = None
       input_ids = jnp.expand_dims(input_ids, axis=1)
@@ -571,6 +606,14 @@ class MaxTextForCausalLM(nnx.Module):
             multimodal_embeddings,
             placeholder_ids,
         )
+        if self.decoder_reads_token_ids and self.maxtext_config.ple_pad_substitute_image_rows:
+          # As in Hugging Face and in the MaxText decoder, image rows look up the pad token in the per-layer
+          # embedding.
+          is_image_row = jnp.isin(input_ids, jnp.asarray(placeholder_ids))
+          input_ids = jnp.where(is_image_row, self.maxtext_config.ple_pad_token_id, input_ids)
+
+      if self.decoder_reads_token_ids:
+        inputs_embeds = append_token_ids(inputs_embeds, input_ids)
       return inputs_embeds
 
   def compute_logits(self, hidden_states: jax.Array) -> jax.Array:

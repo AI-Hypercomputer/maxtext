@@ -33,12 +33,15 @@ from jax import numpy as jnp
 from jax.sharding import Mesh, NamedSharding
 import numpy as np
 import torch
+from maxtext.common import common_types
 from maxtext.configs import pyconfig
 from maxtext.integration.vllm import maxtext_vllm_adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import multimodal
 from maxtext.layers import encoders
 from maxtext.layers import nnx_decoders
+from maxtext.models import gemma4_vision
+from maxtext.models import models
 from maxtext.multimodal import processor as mm_processor
 from maxtext.multimodal import processor_gemma4
 from maxtext.multimodal import processor_qwen3_omni
@@ -324,7 +327,9 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
     np.testing.assert_array_equal(padded[..., 4:], np.zeros((2, 3, 8), dtype=np.float32))
 
 
-def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int = 4) -> adapter.MaxTextForCausalLM:
+def _adapter_around(
+    model: nnx.Module, num_deepstack_layers: int, emb_dim: int = 4, decoder_reads_token_ids: bool = False
+) -> adapter.MaxTextForCausalLM:
   """Builds a MaxTextForCausalLM around a stub model without loading a checkpoint, as vllm_decode_test does."""
   wrapper = object.__new__(adapter.MaxTextForCausalLM)
   object.__setattr__(wrapper, "model", model)
@@ -336,6 +341,7 @@ def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int =
   )
   object.__setattr__(wrapper, "model_mode", "autoregressive")
   object.__setattr__(wrapper, "num_deepstack_layers", num_deepstack_layers)
+  object.__setattr__(wrapper, "decoder_reads_token_ids", decoder_reads_token_ids)
   return wrapper
 
 
@@ -348,7 +354,7 @@ def _stub_decoder(embedding_table: jax.Array, recorded: dict) -> nnx.Module:
       return embedding_table[input_ids]
 
     def __call__(self, decoder_input_tokens, **kwargs):
-      recorded.update(kwargs)
+      recorded.update(kwargs, decoder_input_tokens=decoder_input_tokens)
       hidden = jnp.zeros((decoder_input_tokens.shape[0], 1, embedding_table.shape[-1]), dtype=jnp.float32)
       return hidden, kwargs["kv_caches"]
 
@@ -438,6 +444,216 @@ class AdapterDeepstackTest(unittest.TestCase):
     updated = nnx_decoders.deepstack_process(hidden, is_image_row[:, None], features)
 
     np.testing.assert_array_equal(updated, jnp.where(is_image_row[:, None, None], hidden + features, hidden))
+
+
+class AdapterTokenIdsTest(unittest.TestCase):
+  """MaxTextForCausalLM gives a decoder that reads token ids the ids of a step that vLLM runs from embeddings."""
+
+  EMB_DIM = 4
+  IMAGE_TOKEN = 7
+  PAD_TOKEN = 1
+
+  def _wrapper(self, recorded: dict) -> adapter.MaxTextForCausalLM:
+    table = jnp.arange(1, 1 + 10 * self.EMB_DIM, dtype=jnp.float32).reshape(10, self.EMB_DIM)
+    wrapper = _adapter_around(_stub_decoder(table, recorded), 0, emb_dim=self.EMB_DIM, decoder_reads_token_ids=True)
+    wrapper.maxtext_config.ple_pad_substitute_image_rows = True
+    wrapper.maxtext_config.ple_pad_token_id = self.PAD_TOKEN
+    object.__setattr__(wrapper, "multimodal_handler", multimodal.Gemma4MultimodalHandler())
+    hf_config = types.SimpleNamespace(image_token_id=self.IMAGE_TOKEN)
+    object.__setattr__(wrapper, "cfg", types.SimpleNamespace(hf_config=hf_config))
+    return wrapper
+
+  def test_token_ids_survive_bfloat16_embeddings(self):
+    token_ids = jnp.array([0, 1, 255, 256, 65535, 65536, 258880, 262143], dtype=jnp.int32)
+    embeds = jnp.linspace(-3.0, 3.0, token_ids.shape[0] * self.EMB_DIM, dtype=jnp.bfloat16).reshape(-1, self.EMB_DIM)
+
+    packed = multimodal.append_token_ids(embeds, token_ids)
+    split_embeds, split_ids = multimodal.split_token_ids(packed)
+
+    self.assertEqual(packed.dtype, jnp.bfloat16)
+    self.assertEqual(packed.shape, (token_ids.shape[0], self.EMB_DIM + multimodal.NUM_TOKEN_ID_COLUMNS))
+    np.testing.assert_array_equal(split_ids, token_ids)
+    np.testing.assert_array_equal(split_embeds, embeds)
+
+  def test_embed_input_ids_appends_the_token_ids_with_the_pad_token_on_image_rows(self):
+    wrapper = self._wrapper({})
+    input_ids = jnp.array([3, self.IMAGE_TOKEN, self.IMAGE_TOKEN, 5], dtype=jnp.int32)
+    # tpu-inference pads the image embeddings of a step to its number of tokens.
+    image_embeddings = jnp.zeros((4, self.EMB_DIM), dtype=jnp.float32).at[:2].set(jnp.array([[100.0], [200.0]]))
+
+    embeds, token_ids = multimodal.split_token_ids(wrapper.embed_input_ids(input_ids, image_embeddings))
+
+    np.testing.assert_array_equal(token_ids, [3, self.PAD_TOKEN, self.PAD_TOKEN, 5])
+    table = wrapper.model.token_embedder(jnp.arange(10))
+    np.testing.assert_array_equal(embeds, jnp.stack([table[3], image_embeddings[0], image_embeddings[1], table[5]]))
+
+  def test_embed_input_ids_of_a_text_step_appends_its_token_ids(self):
+    wrapper = self._wrapper({})
+    input_ids = jnp.array([3, 5, 2], dtype=jnp.int32)
+
+    embeds, token_ids = multimodal.split_token_ids(wrapper.embed_input_ids(input_ids))
+
+    np.testing.assert_array_equal(token_ids, input_ids)
+    np.testing.assert_array_equal(embeds, wrapper.model.token_embedder(input_ids))
+
+  def test_call_hands_the_embeddings_and_their_token_ids_to_the_decoder(self):
+    recorded = {}
+    wrapper = self._wrapper(recorded)
+    token_ids = jnp.array([3, self.PAD_TOKEN, 300, 262143], dtype=jnp.int32)
+    embeds = jnp.arange(1, 1 + 4 * self.EMB_DIM, dtype=jnp.float32).reshape(4, self.EMB_DIM)
+
+    wrapper(
+        [jnp.zeros((2, 4), dtype=jnp.float32)],
+        None,
+        types.SimpleNamespace(input_positions=jnp.arange(4, dtype=jnp.int32)),
+        inputs_embeds=multimodal.append_token_ids(embeds, token_ids),
+    )
+
+    np.testing.assert_array_equal(recorded["decoder_input_tokens"], token_ids[:, None])
+    np.testing.assert_array_equal(recorded["decoder_input_embeddings"], embeds[:, None, :])
+
+  def test_call_accepts_the_embeddings_without_token_ids_of_the_tpu_inference_precompile(self):
+    recorded = {}
+    wrapper = self._wrapper(recorded)
+    embeds = jnp.arange(1, 1 + 3 * self.EMB_DIM, dtype=jnp.float32).reshape(3, self.EMB_DIM)
+
+    wrapper(
+        [jnp.zeros((2, 4), dtype=jnp.float32)],
+        None,
+        types.SimpleNamespace(input_positions=jnp.arange(3, dtype=jnp.int32)),
+        inputs_embeds=embeds,
+    )
+
+    np.testing.assert_array_equal(recorded["decoder_input_tokens"], np.zeros((3, 1), dtype=np.int32))
+    np.testing.assert_array_equal(recorded["decoder_input_embeddings"], embeds[:, None, :])
+
+  def test_call_rejects_unexpected_inputs_embeds_width(self):
+    wrapper = self._wrapper({})
+
+    with self.assertRaisesRegex(ValueError, "inputs_embeds width 6 for a decoder that reads token ids"):
+      wrapper(
+          [jnp.zeros((2, 4), dtype=jnp.float32)],
+          None,
+          types.SimpleNamespace(input_positions=jnp.arange(3, dtype=jnp.int32)),
+          inputs_embeds=jnp.zeros((3, self.EMB_DIM + 2), dtype=jnp.float32),
+      )
+
+
+def _maxtext_for_causal_lm_without_weights(maxtext_config) -> adapter.MaxTextForCausalLM:
+  """Runs MaxTextForCausalLM.__init__ for a MaxText config, without a vLLM config and without loading weights."""
+  vllm_config = types.SimpleNamespace(model_config=None, load_config=types.SimpleNamespace(load_format="auto"))
+  with (
+      mock.patch.object(adapter, "_maxtext_config_for", return_value=maxtext_config),
+      mock.patch.object(adapter, "validate_hybrid_detection"),
+      mock.patch.object(adapter, "get_hf_text_config"),
+  ):
+    return adapter.MaxTextForCausalLM(vllm_config, jax.random.key(0), _vllm_mesh())
+
+
+def _vllm_maxtext_config(model_name: str, *overrides: str):
+  return pyconfig.initialize(
+      [
+          "",
+          os.path.join(MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml"),
+          f"model_name={model_name}",
+          "skip_jax_distributed_system=true",
+          "use_multimodal=true",
+          "log_config=false",
+          *overrides,
+      ]
+  )
+
+
+class DecoderReadsTokenIdsTest(unittest.TestCase):
+  """Only a model with a per-layer embedding gets its token ids next to the embeddings."""
+
+  def test_gemma4_small_models_read_token_ids_and_the_large_ones_do_not(self):
+    for model_name, expected in (("gemma4-e2b", True), ("gemma4-e4b", True), ("gemma4-26b", False)):
+      with self.subTest(model_name=model_name):
+        wrapper = _maxtext_for_causal_lm_without_weights(_vllm_maxtext_config(model_name))
+        self.assertEqual(wrapper.decoder_reads_token_ids, expected)
+
+  def test_pad_mode_that_also_replaces_embeddings_is_rejected(self):
+    with self.assertRaisesRegex(ValueError, "ple_pad_mode='identity', got 'both'"):
+      _maxtext_for_causal_lm_without_weights(_vllm_maxtext_config("gemma4-e2b", "ple_pad_mode=both"))
+
+
+class Gemma4SmallAdapterParityTest(unittest.TestCase):
+  """For Gemma 4 E2B, the adapter's inputs give the decoder the same result as MaxText's own image path."""
+
+  def test_adapter_embeddings_and_token_ids_match_the_maxtext_image_path(self):
+    mesh = _vllm_mesh()
+    # A reduced E2B: 5 layers are one period of its attention pattern, and an image of image_size_for_vit has 6x9
+    # patches, which pool to 6 tokens. The mesh shards KV heads over 4 devices.
+    config = _vllm_maxtext_config(
+        "gemma4-e2b",
+        "override_model_config=true",
+        "attention=dot_product",
+        "base_num_decoder_layers=5",
+        "num_kv_shared_layers=0",
+        "base_emb_dim=32",
+        "base_mlp_dim=64",
+        "base_num_query_heads=4",
+        "base_num_kv_heads=4",
+        "global_num_kv_heads=4",
+        "head_dim=8",
+        "global_head_dim=8",
+        "hidden_size_per_layer_input=8",
+        "image_size_for_vit=[96,144]",
+        "vision_output_length=6",
+        "num_hidden_layers_for_vit=1",
+        "hidden_size_for_vit=32",
+        "intermediate_size_for_vit=64",
+        "num_attention_heads_for_vit=4",
+        "num_position_embeddings_for_vit=16",
+        "dtype=float32",
+        "weight_dtype=float32",
+    )
+    image_token = processor_gemma4.GEMMA4_TOKEN_PLACEHOLDER
+    tokens = jnp.array(
+        [2, 300, processor_gemma4.GEMMA4_BEGIN_IMAGE_TOKEN]
+        + [image_token] * config.vision_output_length
+        + [processor_gemma4.GEMMA4_END_IMAGE_TOKEN, 4000, 77, 12345],
+        dtype=jnp.int32,
+    )
+    positions = jnp.arange(tokens.shape[0])[None]
+    image = jnp.asarray(np.random.default_rng(0).random((96, 144, 3), dtype=np.float32))
+
+    with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+      model = models.Transformer(
+          config, mesh=mesh, quant=None, rngs=nnx.Rngs(0), model_mode=common_types.MODEL_MODE_TRAIN
+      )
+      # The clip bounds of the vision tower are NaN until a checkpoint sets them.
+      for _, node in nnx.iter_graph(model):
+        if isinstance(node, gemma4_vision._ClipBounds):  # pylint: disable=protected-access
+          node.input_min.value, node.input_max.value = jnp.float32(-1e4), jnp.float32(1e4)
+          node.output_min.value, node.output_max.value = jnp.float32(-1e4), jnp.float32(1e4)
+
+      expected = model(
+          decoder_input_tokens=tokens[None],
+          decoder_positions=positions,
+          encoder_images=image[None, None],
+          enable_dropout=False,
+      )
+
+      wrapper = _maxtext_for_causal_lm_without_weights(config)
+      object.__setattr__(wrapper, "model", model)
+      hf_config = types.SimpleNamespace(image_token_id=image_token)
+      object.__setattr__(wrapper, "cfg", types.SimpleNamespace(hf_config=hf_config))
+      image_embeddings, _, _ = model.vision_encoder(input_images=image[None, None], deterministic=True)
+      # tpu-inference pads the image embeddings of a step to its number of tokens.
+      step_image_embeddings = jnp.zeros((tokens.shape[0], config.emb_dim), dtype=image_embeddings.dtype)
+      step_image_embeddings = step_image_embeddings.at[: config.vision_output_length].set(image_embeddings[0, 0])
+      embeds, token_ids = multimodal.split_token_ids(wrapper.embed_input_ids(tokens, step_image_embeddings))
+      actual = model(
+          decoder_input_tokens=token_ids[None],
+          decoder_input_embeddings=embeds[None],
+          decoder_positions=positions,
+          enable_dropout=False,
+      )
+
+    self.assertTrue(np.isfinite(np.asarray(expected)).all())
+    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5)
 
 
 class _TraceCounter:
@@ -989,6 +1205,7 @@ class Gemma4HandlerTest(unittest.TestCase):
   def test_every_gemma4_model_name_gets_the_handler(self):
     gemma4_models = [name for name, blocks in mm_processor._MODEL_TO_BLOCKS.items() if blocks[0] == "gemma4"]  # pylint: disable=protected-access
     self.assertIn("gemma4-31b", gemma4_models)
+    self.assertIn("gemma4-e2b", gemma4_models)
     for model_name in gemma4_models:
       self.assertIsInstance(multimodal.get_multimodal_handler(model_name), multimodal.Gemma4MultimodalHandler)
 
