@@ -216,6 +216,14 @@ weight_sparsity_m: null
 weight_sparsity_update_step: 10
 # The first number of steps before updating the sparsity masks.
 weight_sparsity_start_step: 50
+# Comma-separated, ascending decoder layer indices or inclusive ranges to apply weight-only sparsity to
+# (e.g. "0-13,24-31"). Empty means all decoder layers. Requires weight_sparsity_n/m, quantization="",
+# use_qwix_quantization=True, and scan_layers=False. Weight-only sparsity masks weights on every forward pass;
+# weight_sparsity_start_step and weight_sparsity_update_step apply only to the fp8_full SparsityModule path.
+weight_sparsity_layers: ""
+# Only apply weight-only sparsity to routed MoE expert kernels, not dense matmuls. Requires weight_sparsity_n/m,
+# quantization="", use_qwix_quantization=True, and num_experts > 1.
+weight_sparsity_experts_only: False
 # Whether to use Transformer Engine's collective GEMM overlap algorithm with quantization in MLP layers. Note: only valid with tensor-sequence parallelism.
 # "disabled" means no overlap, "mlp" means to only overlap up and down projections in MLP layers,
 # and "full" means to overlap MLP projections as well as the QKV and output projection layers in attention.

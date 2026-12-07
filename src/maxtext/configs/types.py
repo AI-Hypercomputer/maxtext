@@ -48,6 +48,7 @@ from maxtext.utils import gcs_utils
 from maxtext.utils import index_share_utils
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
+from maxtext.utils import sparsity_utils
 from maxtext.utils import elastic_utils
 from maxtext.utils.globals import HF_IDS, MAXTEXT_ASSETS_ROOT
 from maxtext.utils import accelerator_to_spec_map
@@ -651,6 +652,28 @@ class Quantization(BaseModel):
       50,
       description=("The first number of steps before updating the sparsity masks."),
   )
+  weight_sparsity_layers: str = Field(
+      "",
+      description=(
+          "Comma-separated, ascending decoder layer indices or inclusive ranges to apply weight-only sparsity to, "
+          "e.g. '0-13,24-31'. Empty means all decoder layers. Requires weight_sparsity_n/m, quantization='', "
+          "use_qwix_quantization=True, and scan_layers=False."
+      ),
+  )
+  weight_sparsity_experts_only: bool = Field(
+      False,
+      description=(
+          "If True, only apply weight-only sparsity to routed MoE expert kernels, not dense matmuls. "
+          "Requires weight_sparsity_n/m, quantization='', use_qwix_quantization=True, and num_experts > 1."
+      ),
+  )
+
+  @field_validator("weight_sparsity_layers", mode="before")
+  @classmethod
+  def _coerce_weight_sparsity_layers_to_str(cls, v: Any) -> Any:
+    """Accepts a single layer index given as an int, e.g. `weight_sparsity_layers=5` on the command line."""
+    return str(v) if isinstance(v, int) and not isinstance(v, bool) else v
+
   te_comm_gemm_overlap: str = Field(
       TeCommGemmOverlapPolicy.DISABLED.value,
       description=(
@@ -5951,6 +5974,45 @@ def _qwix_supports_explicit_sharding() -> bool:
   return hasattr(dot_general_qt.DotGeneralQtConfig, "out_sharding")
 
 
+def _validate_weight_sparsity(config: "MaxTextConfig | RLConfig") -> None:
+  """Validates weight-only N:M sparsity options across MaxTextConfig and RLConfig."""
+  n, m = config.weight_sparsity_n, config.weight_sparsity_m
+  if (n is None) != (m is None):
+    raise ValueError("weight_sparsity_n and weight_sparsity_m must either both be set or both be None.")
+  has_weight_sparsity = n is not None and m is not None
+  if has_weight_sparsity and not 0 < n < m:
+    raise ValueError(f"Expected 0 < weight_sparsity_n < weight_sparsity_m, got {n}:{m}.")
+  if config.weight_sparsity_layers.strip() or config.weight_sparsity_experts_only:
+    if not has_weight_sparsity:
+      raise ValueError(
+          "weight_sparsity_layers and weight_sparsity_experts_only require weight_sparsity_n and weight_sparsity_m."
+      )
+    if config.quantization:
+      raise ValueError(
+          "weight_sparsity_layers and weight_sparsity_experts_only are only supported for weight-only sparsity "
+          f"(quantization=''), got quantization={config.quantization!r}."
+      )
+  if config.weight_sparsity_layers.strip():
+    if config.scan_layers:
+      raise ValueError("weight_sparsity_layers requires scan_layers=False to select individual decoder layers.")
+    sparsity_utils.parse_layer_spec(config.weight_sparsity_layers, config.num_decoder_layers)
+  if config.weight_sparsity_experts_only and config.num_experts <= 1:
+    raise ValueError("weight_sparsity_experts_only requires an MoE model (num_experts > 1).")
+  if has_weight_sparsity and not config.quantization:
+    if not config.use_qwix_quantization:
+      raise ValueError(
+          "weight_sparsity_n/m without quantization is applied through Qwix and requires use_qwix_quantization=True."
+      )
+    if config.moe_use_fused_gmm3d:
+      raise ValueError("weight_sparsity_n/m without quantization is not supported with moe_use_fused_gmm3d=True.")
+    if config.moe_unsliced_prefused_wi:
+      raise ValueError("weight_sparsity_n/m without quantization is not supported with moe_unsliced_prefused_wi=True.")
+    if config.moe_flat_fsdp_weights:
+      raise ValueError("weight_sparsity_n/m without quantization is not supported with moe_flat_fsdp_weights=True.")
+    if config.use_batch_split_schedule:
+      raise ValueError("weight_sparsity_n/m without quantization is not supported with use_batch_split_schedule=True.")
+
+
 def _validate_moe_packed_routing_maps(config: "MaxTextConfig | RLConfig") -> None:
   """Validates `moe_packed_routing_maps`; the custom remat `tensors` list places its checkpoint name.
 
@@ -7924,6 +7986,9 @@ class MaxTextConfig(
     self.mlp_dim = (2**mlp_dim_scale) * self.base_mlp_dim
     self.moe_mlp_dim = (2**mlp_dim_scale) * self.base_moe_mlp_dim
     self.num_decoder_layers = (2**layer_scale) * self.base_num_decoder_layers
+
+    # Validate selective weight sparsity
+    _validate_weight_sparsity(self)
 
     # E. HARDWARE-DEPENDENT CALCULATIONS
     if self.elastic_enabled:
@@ -10562,6 +10627,7 @@ class RLConfig(
     self.mlp_dim = int((2**mlp_dim_scale) * self.base_mlp_dim)
     self.moe_mlp_dim = int((2**mlp_dim_scale) * getattr(self, "base_moe_mlp_dim", 0))
     self.num_decoder_layers = int((2**layer_scale) * self.base_num_decoder_layers)
+    _validate_weight_sparsity(self)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access
     _resolve_prune_shared_indexers(self)

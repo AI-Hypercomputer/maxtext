@@ -334,7 +334,7 @@ class QuantizationTest(parameterized.TestCase):
       ("quantize_logits_proj", "true", {"quantization": "fp8_full", "logits_via_embedding": "false"}),
       ("qwix_bwd_weight_grad_tile_count", "4", {}),
       ("act_quantization_calibration_method", "rms,0.8", {}),
-      ("weight_sparsity_n", "2", {}),
+      ("weight_sparsity_n", "2", {"weight_sparsity_m": "4"}),
       ("weight_block_size", "128", {}),
   )
   def test_legacy_knob_m3_does_not_implement_is_refused(self, field, value, prerequisites):
