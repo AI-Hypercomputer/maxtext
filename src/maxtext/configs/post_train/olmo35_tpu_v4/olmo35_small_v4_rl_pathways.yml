@@ -1,0 +1,61 @@
+# Verified OLMo 3.5 Small (40L, 72.58B) Pathways + Tunix RL config for Cloud TPU v4
+# Launch via: python3 -m maxtext.trainers.post_train.rl.train_rl_v4_pw src/maxtext/configs/post_train/olmo35_tpu_v4/olmo35_small_v4_rl_pathways.yml ...
+base_config: "../rl.yml"
+
+model_name: "olmo35-small-e256k8-sh2x"
+tokenizer_path: "src/maxtext/configs/post_train/olmo35_rl/hf_config_small_40l"
+override_model_config: true
+
+dtype: "bfloat16"
+weight_dtype: "float32"
+scan_layers: false
+olmoe3_per_layer_remat: true
+remat_policy: "full"
+emo_enabled: false
+load_balance_loss_weight: 0.0
+
+# Cloud TPU v4 Trainer Mesh (64-chip 4x4x4 v4-128: EP=64 -> 4 experts/chip, 27.96 / 30.75 GiB HBM)
+ici_fsdp_parallelism: 1
+ici_expert_parallelism: 64
+ici_tensor_parallelism: 1
+ici_data_parallelism: 1
+shard_exp_on_fsdp: false
+capacity_factor: -1
+ragged_buffer_factor: 3.0
+megablox: true
+sparse_matmul: true
+moe_fused_swiglu_gmm: true
+moe_topk_pallas: false
+num_vocab_tiling: 16
+vocab_tiling_seq_major: true
+
+# Cloud TPU v4 16 MiB VMEM FlashAttention & KDA settings
+attention: "flash"
+sa_block_q: 256
+sa_block_kv: 256
+sa_block_kv_compute: 256
+sa_block_q_dkv: 256
+sa_block_kv_dkv: 256
+sa_block_kv_dkv_compute: 256
+sa_block_q_dq: 256
+sa_block_kv_dq: 256
+kda_chunked_impl: "subblock"
+gdn_chunk_size: 128
+kda_sub_block: 16
+kda_outer_block: 32
+kda_pallas_fused: false
+kda_flat_head_layout: false
+kda_fused_token_major: false
+kda_inverse_precision: "high"
+gdn_state_dtype: "float32"
+
+# GRPO / DAPO Hyperparameters
+rl:
+  loss_algo: "dapo"
+  num_generations: 8
+  beta: 0.0005
+  epsilon: 0.20
+  epsilon_high: 0.28
+learning_rate: 6.0e-6
+max_prefill_predict_length: 4096
+max_target_length: 40960

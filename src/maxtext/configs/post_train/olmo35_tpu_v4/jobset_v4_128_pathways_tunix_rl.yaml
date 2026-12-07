@@ -1,0 +1,210 @@
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: olmo35-v4-pw-64c
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: multislice-queue
+spec:
+  coordinator:
+    replicatedJob: pathways-head
+  failurePolicy:
+    maxRestarts: 1
+  network:
+    enableDNSHostnames: true
+    publishNotReadyAddresses: true
+  startupPolicy:
+    startupPolicyOrder: InOrder
+  successPolicy:
+    operator: All
+    targetReplicatedJobs:
+      - pathways-head
+  replicatedJobs:
+    - name: pathways-head
+      replicas: 1
+      template:
+        spec:
+          backoffLimit: 0
+          completionMode: Indexed
+          completions: 1
+          parallelism: 1
+          template:
+            spec:
+              dnsPolicy: ClusterFirst
+              hostNetwork: false
+              restartPolicy: Never
+              initContainers:
+                - name: pathways-rm
+                  image: us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server:20261114-jax_0.11.0
+                  restartPolicy: Always
+                  resources:
+                    requests:
+                      cpu: "4"
+                      memory: "16Gi"
+                    limits:
+                      cpu: "8"
+                      memory: "32Gi"
+                  args:
+                    - --server_port=29001
+                    - --gcs_scratch_location=gs://YOUR_GCS_BUCKET/olmo35_posttrain/pw_scratch
+                    - --node_type=resource_manager
+                    - --instance_count=1
+                    - --instance_type=tpuv4:4x4x4
+                    - --temporary_flags_for_debugging=temporary_flag_for_debugging_worker_expected_tpu_chip_config=megacore_dense;;;temporary_flag_for_debugging_enable_late_binding=false
+                    - --xla_tpu_spmd_rng_bit_generator_unsafe=true
+                    - --xla_tpu_bf16_emission_mode=NATIVE_EMISSION
+                    - --xla_tpu_scoped_vmem_limit_kib=16384
+                    - --xla_tpu_enable_async_ragged_all_to_all=true
+                    - --xla_tpu_enable_all_reduce_scatter_fusion=true
+                  env:
+                    - name: TPU_SKIP_MDS_QUERY
+                      value: "true"
+                    - name: TPU_MEGACORE
+                      value: megacore_dense
+                - name: pathways-proxy
+                  image: us-docker.pkg.dev/cloud-tpu-v2-images/pathways/proxy_server:20261114-jax_0.11.0
+                  restartPolicy: Always
+                  resources:
+                    requests:
+                      cpu: "16"
+                      memory: "64Gi"
+                    limits:
+                      cpu: "32"
+                      memory: "128Gi"
+                  args:
+                    - --server_port=29000
+                    - --resource_manager_address=localhost:29001
+                    - --gcs_scratch_location=gs://YOUR_GCS_BUCKET/olmo35_posttrain/pw_scratch
+                    - --temporary_flags_for_debugging=temporary_flag_for_debugging_worker_expected_tpu_chip_config=megacore_dense
+                    - --xla_tpu_spmd_rng_bit_generator_unsafe=true
+                    - --xla_tpu_bf16_emission_mode=NATIVE_EMISSION
+                    - --xla_tpu_scoped_vmem_limit_kib=16384
+                    - --xla_tpu_enable_async_ragged_all_to_all=true
+                    - --xla_tpu_enable_all_reduce_scatter_fusion=true
+                  env:
+                    - name: IFRT_PROXY_USE_INSECURE_GRPC_CREDENTIALS
+                      value: "true"
+                    - name: TPU_MEGACORE
+                      value: megacore_dense
+              containers:
+                - name: jax-driver
+                  image: us-docker.pkg.dev/cloud-tpu-images/maxtext-images/tpu_post_training:0.2.6
+                  resources:
+                    requests:
+                      cpu: "8"
+                      memory: "32Gi"
+                    limits:
+                      cpu: "16"
+                      memory: "64Gi"
+                  env:
+                    - name: JAX_PLATFORMS
+                      value: proxy,cpu
+                    - name: JAX_BACKEND_TARGET
+                      value: grpc://127.0.0.1:29000
+                    - name: IFRT_PROXY_USE_INSECURE_GRPC_CREDENTIALS
+                      value: "true"
+                    - name: ENABLE_PATHWAYS_PERSISTENCE
+                      value: "1"
+                    - name: TUNIX_PATHWAYS_JIT_RESHARD
+                      value: "1"
+                    - name: VLLM_ENABLE_V1_MULTIPROCESSING
+                      value: "0"
+                    - name: NEW_MODEL_DESIGN
+                      value: "1"
+                    - name: TPU_BACKEND_TYPE
+                      value: jax
+                    - name: ENABLE_PJRT_COMPATIBILITY
+                      value: "true"
+                    - name: SKIP_JAX_PRECOMPILE
+                      value: "1"
+                    - name: OLMOE3_UNPADDED_VOCAB
+                      value: "100278"
+                    - name: OLMOE3_ENABLE_2STAGE_RS
+                      value: "0"
+                  command:
+                    - bash
+                    - -lc
+                    - |
+                      set -euo pipefail
+                      git clone -b olmo35-posttrain-v4 --depth 1 https://github.com/AI-Hypercomputer/maxtext.git /tmp/maxtext
+                      git clone -b olmo35-tpu-v4 --depth 1 https://github.com/google/tunix.git /tmp/tunix
+                      export PYTHONPATH=/tmp/maxtext/src:/tmp/tunix:${PYTHONPATH:-}
+                      cd /tmp/maxtext
+                      python3 -m maxtext.trainers.post_train.rl.train_rl_v4_pw \
+                        src/maxtext/configs/post_train/olmo35_tpu_v4/olmo35_small_v4_rl_pathways.yml \
+                        base_output_directory=gs://YOUR_GCS_BUCKET/olmo35_posttrain/pw_runs \
+                        run_name=olmo35_v4_64c_dapo
+                  volumeMounts:
+                    - name: dshm
+                      mountPath: /dev/shm
+              volumes:
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
+    - name: pathways-worker
+      replicas: 1
+      template:
+        metadata:
+          annotations:
+            alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+        spec:
+          backoffLimit: 4
+          completionMode: Indexed
+          completions: 16
+          parallelism: 16
+          template:
+            spec:
+              dnsPolicy: ClusterFirstWithHostNet
+              hostNetwork: true
+              restartPolicy: OnFailure
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu-v4-podslice
+                cloud.google.com/gke-tpu-topology: 4x4x4
+              tolerations:
+                - key: google.com/tpu
+                  operator: Exists
+                  effect: NoSchedule
+              containers:
+                - name: pathways-worker
+                  image: us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server:20261114-jax_0.11.0
+                  securityContext:
+                    privileged: true
+                  resources:
+                    requests:
+                      google.com/tpu: "4"
+                    limits:
+                      google.com/tpu: "4"
+                  args:
+                    - --resource_manager_address=$(PATHWAYS_HEAD):29001
+                    - --server_port=29005
+                    - --gcs_scratch_location=gs://YOUR_GCS_BUCKET/olmo35_posttrain/pw_scratch
+                    - --xla_tpu_spmd_rng_bit_generator_unsafe=true
+                    - --xla_tpu_bf16_emission_mode=NATIVE_EMISSION
+                    - --xla_tpu_scoped_vmem_limit_kib=16384
+                    - --xla_tpu_enable_async_ragged_all_to_all=true
+                    - --xla_tpu_enable_all_reduce_scatter_fusion=true
+                  env:
+                    - name: TPU_MEGACORE
+                      value: megacore_dense
+                    - name: XCLOUD_ENVIRONMENT
+                      value: GCP
+                    - name: MEGASCALE_GRPC_ENABLE_XOR_TRACER
+                      value: "false"
+                    - name: MEGASCALE_NUM_SLICES
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['jobset.sigs.k8s.io/replicatedjob-replicas']
+                    - name: JOBSET_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.annotations['jobset.sigs.k8s.io/jobset-name']
+                    - name: MEGASCALE_SLICE_ID
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['jobset.sigs.k8s.io/job-index']
+                    - name: PATHWAYS_HEAD
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+                    - name: MEGASCALE_COORDINATOR_ADDRESS
+                      value: "$(JOBSET_NAME)-pathways-worker-0-0.$(JOBSET_NAME)"

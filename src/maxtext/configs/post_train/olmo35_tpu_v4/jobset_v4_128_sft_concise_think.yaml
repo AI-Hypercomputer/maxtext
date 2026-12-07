@@ -1,0 +1,84 @@
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: olmo35-v4-sft-64c
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: multislice-queue
+spec:
+  failurePolicy:
+    maxRestarts: 1
+  network:
+    enableDNSHostnames: true
+  replicatedJobs:
+    - name: sft-trainer
+      replicas: 1
+      template:
+        spec:
+          backoffLimit: 0
+          completionMode: Indexed
+          completions: 16
+          parallelism: 16
+          template:
+            spec:
+              hostNetwork: true
+              dnsPolicy: ClusterFirstWithHostNet
+              restartPolicy: Never
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu-v4-podslice
+                cloud.google.com/gke-tpu-topology: 4x4x4
+              tolerations:
+                - key: google.com/tpu
+                  operator: Exists
+                  effect: NoSchedule
+              containers:
+                - name: maxtext-sft
+                  image: us-docker.pkg.dev/cloud-tpu-images/maxtext-images/tpu_post_training:0.2.6
+                  resources:
+                    requests:
+                      google.com/tpu: "4"
+                    limits:
+                      google.com/tpu: "4"
+                  env:
+                    - name: TPU_MEGACORE
+                      value: megacore_dense
+                    - name: OLMOE3_UNPADDED_VOCAB
+                      value: "100278"
+                    - name: OLMOE3_ENABLE_2STAGE_RS
+                      value: "0"
+                    - name: OLMO35_GCS_BUCKET
+                      value: "YOUR_GCS_BUCKET"
+                    - name: LIBTPU_INIT_ARGS
+                      value: "--xla_tpu_scoped_vmem_limit_kib=16384 --xla_tpu_bf16_emission_mode=NATIVE_EMISSION --xla_tpu_enable_all_reduce_scatter_fusion=true --xla_tpu_enable_async_ragged_all_to_all=true"
+                  command:
+                    - bash
+                    - -lc
+                    - |
+                      set -euo pipefail
+                      git clone -b olmo35-posttrain-v4 --depth 1 https://github.com/AI-Hypercomputer/maxtext.git /tmp/maxtext
+                      export PYTHONPATH=/tmp/maxtext/src:${PYTHONPATH:-}
+                      python3 -m maxtext.trainers.post_train.olmo35_tpu.rft_sft_worker \
+                        --bucket "${OLMO35_GCS_BUCKET}" \
+                        --tpu-version v4 \
+                        --arm stage1_concise_think_qa_sft \
+                        --init-ckpt olmo35_posttrain/ckpt_c18_stacked \
+                        --sft-blob olmo35_posttrain/datasets/concise_think_factual_sft.jsonl \
+                        --replay-blob olmo35_posttrain/datasets/c18_onpolicy_self_replay.jsonl \
+                        --replay-frac 0.50 \
+                        --mask-upto-endthink \
+                        --freeze-router \
+                        --seq-len 16384 \
+                        --cp 2 \
+                        --micro-bs 32 \
+                        --grad-accum 2 \
+                        --lr 2.0e-6 \
+                        --min-lr 1.0e-6 \
+                        --max-steps 200 \
+                        --save-every 40
+                  volumeMounts:
+                    - name: dshm
+                      mountPath: /dev/shm
+              volumes:
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
