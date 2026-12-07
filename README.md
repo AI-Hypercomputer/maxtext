@@ -48,6 +48,7 @@ See our guide on running MaxText in decoupled mode, without any GCP dependencies
 
 ## 🔥 Latest news 🔥
 
+- [November 18, 2026] Kimi-K3 (2.8T total, 104B active) is now supported: a hybrid of Kimi Delta Attention (KDA) linear attention and MLA, with a latent MoE (896 experts), Attention Residuals, scanned layers, and an optional tokamax KDA kernel (`kda_kernel=tokamax`). Try the [kimi-k3](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/kimi-k3.yml) config.
 - [November 13, 2026] GLM-5.1 (744B) and GLM-5.2 (744B) with Cross-Layer IndexShare are now supported. See the [GLM-5.1 & GLM-5.2 model card](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/reference/models/glm5.md) for checkpoint conversion, pre-training, unrolling, and decoding details.
 - [November 19, 2026] Coming soon: **m3 (Modern MaxText Models)**, a simpler modeling stack where each model is self-contained and easy to read. See the [design doc](https://github.com/AI-Hypercomputer/maxtext/blob/48913f1809db2d095febff23556e2bdbb6faf7eb/src/maxtext/m3/DESIGN.md) for details.
 - [November 17, 2026] MaxText now has an [agent skills library](https://github.com/AI-Hypercomputer/maxtext/blob/main/.agents/README.md) of reusable workflows that AI coding assistants such as Codex, Claude Code, and GitHub Copilot can follow when working in MaxText:
@@ -159,6 +160,7 @@ MaxText aims to provide you with the best OSS models, whether as a reference imp
   - DeepSeek V3 0324 (671B), DeepSeek R1 0528 (671B)
   - DeepSeek V2 (16B, 236B)
 - Moonshot AI
+  - Kimi K3 (2.8T)
   - Kimi K2 (1T), Kimi K2-Thinking (1T)
   - Kimi K2.5 (text), Kimi K2.6 (text)
 - Z.ai (Zhipu AI)
