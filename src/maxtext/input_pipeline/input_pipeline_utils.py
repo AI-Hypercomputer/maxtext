@@ -1297,28 +1297,26 @@ class FoldImagesIntoBatch(grain.MapTransform):
     return element
 
 
-def shift_right(x, axis=1):
-  """Shift the input to the right by padding and slicing on axis."""
-  pad_widths = [(0, 0)] * len(x.shape)
-  pad_widths[axis] = (1, 0)
-  slices = [
-      slice(None),
-  ] * len(x.shape)
-  slices[axis] = slice(0, -1)
-  padded = np.pad(x, pad_widths, mode="constant", constant_values=x.dtype.type(0))
-  return padded[tuple(slices)]
-
-
 def shift_left(x, pad_id, axis=1):
-  """Shift to the left and pad."""
-  pad_widths = [(0, 0)] * len(x.shape)
-  pad_widths[axis] = (0, 1)
-  slices = [
-      slice(None),
-  ] * len(x.shape)
-  slices[axis] = slice(1, None)
-  padded = np.pad(x, pad_widths, mode="constant", constant_values=x.dtype.type(pad_id))
-  return padded[tuple(slices)]
+  """Shift to the left and pad, returning a C-contiguous array.
+
+  Grain's shared-memory transfer skips non-C-contiguous arrays and falls back
+  to pickling them through the ``multiprocessing.Queue`` OS pipe (64 KiB on
+  Linux). Allocating a C-contiguous output directly avoids extra copies and
+  ensures shifted ``targets`` batches use shared memory.
+  """
+  result = np.empty(x.shape, dtype=x.dtype, order="C")
+  if x.shape[axis] == 0:
+    return result
+  src_slices = [slice(None)] * x.ndim
+  dst_slices = [slice(None)] * x.ndim
+  pad_slices = [slice(None)] * x.ndim
+  src_slices[axis] = slice(1, None)
+  dst_slices[axis] = slice(None, -1)
+  pad_slices[axis] = -1
+  result[tuple(dst_slices)] = x[tuple(src_slices)]
+  result[tuple(pad_slices)] = x.dtype.type(pad_id)
+  return result
 
 
 def shift_and_refine(x, ignored_ids, axis=1):

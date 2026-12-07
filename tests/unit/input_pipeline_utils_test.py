@@ -696,5 +696,45 @@ class GetDataloadingShardTest(unittest.TestCase):
     self.assertEqual(input_pipeline_utils.get_all_replicas_batch_size(SimpleNamespace(), 6), 6)
 
 
+class ShiftFunctionsTest(unittest.TestCase):
+  """Tests for shift_left and ShiftData contiguity and values."""
+
+  def test_shift_left_values_and_c_contiguous(self):
+    x = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.int32)
+    shifted = input_pipeline_utils.shift_left(x, pad_id=9, axis=1)
+    np.testing.assert_array_equal(shifted, np.array([[2, 3, 4, 9], [6, 7, 8, 9]], dtype=np.int32))
+    self.assertEqual(shifted.dtype, np.int32)
+    self.assertTrue(shifted.flags.c_contiguous)
+
+    # 1D, negative axis, length-1, length-0, and non-contiguous input.
+    shifted_1d = input_pipeline_utils.shift_left(np.array([10, 20, 30], dtype=np.int32), pad_id=0, axis=0)
+    np.testing.assert_array_equal(shifted_1d, np.array([20, 30, 0], dtype=np.int32))
+    self.assertTrue(shifted_1d.flags.c_contiguous)
+
+    shifted_neg = input_pipeline_utils.shift_left(np.asfortranarray(x), pad_id=0, axis=-1)
+    np.testing.assert_array_equal(shifted_neg, np.array([[2, 3, 4, 0], [6, 7, 8, 0]], dtype=np.int32))
+    self.assertTrue(shifted_neg.flags.c_contiguous)
+
+    shifted_len1 = input_pipeline_utils.shift_left(np.array([[7], [8]], dtype=np.int32), pad_id=3, axis=1)
+    np.testing.assert_array_equal(shifted_len1, np.array([[3], [3]], dtype=np.int32))
+    self.assertTrue(shifted_len1.flags.c_contiguous)
+
+    shifted_empty = input_pipeline_utils.shift_left(np.empty((2, 0), dtype=np.int32), pad_id=0, axis=1)
+    self.assertEqual(shifted_empty.shape, (2, 0))
+    self.assertTrue(shifted_empty.flags.c_contiguous)
+
+  def test_shift_data_batched_outputs_are_c_contiguous(self):
+    batch = {
+        "inputs": np.array([[10, 11, 12, 0], [20, 21, 0, 0]], dtype=np.int32),
+        "targets": np.array([[10, 11, 12, 0], [20, 21, 0, 0]], dtype=np.int32),
+        "targets_segmentation": np.array([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=np.int32),
+    }
+    out = input_pipeline_utils.ShiftData(ignored_ids=[0], axis=1).map(batch)
+    np.testing.assert_array_equal(out["targets"], np.array([[11, 12, 0, 0], [21, 0, 0, 0]], dtype=np.int32))
+    np.testing.assert_array_equal(out["targets_segmentation"], np.array([[1, 1, 0, 0], [1, 0, 0, 0]], dtype=np.int32))
+    for key, arr in out.items():
+      self.assertTrue(arr.flags.c_contiguous, f"{key} must be C-contiguous for Grain shared memory")
+
+
 if __name__ == "__main__":
   unittest.main()
