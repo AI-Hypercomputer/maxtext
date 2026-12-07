@@ -755,8 +755,9 @@ def check_microbatch_split_on(hparams: Hparams, num_devices: int) -> None:
   (``fsdp=-1``: every device not taken by ``expert``).
 
   Raises:
-    ValueError: If the devices do not split into the stages (or, with ``fsdp=-1``, a stage's devices over
-      ``expert``); otherwise see :func:`check_microbatch_split`.
+    ValueError: If the devices do not split into the stages, or a stage's devices over ``fsdp x expert`` (over
+      ``expert`` with ``fsdp=-1``), which ``create_stage_meshes`` refuses; otherwise see
+      :func:`check_microbatch_split`.
   """
   if num_devices <= 0 or num_devices % hparams.num_stages:
     raise ValueError(f"{num_devices} devices do not split into {hparams.num_stages} stages.")
@@ -765,6 +766,11 @@ def check_microbatch_split_on(hparams: Hparams, num_devices: int) -> None:
     raise ValueError(
         f"A stage's {devices_per_stage} devices ({num_devices} in {hparams.num_stages} stages) do not split over"
         f" expert={hparams.expert}."
+    )
+  if hparams.fsdp > 0 and devices_per_stage % (hparams.fsdp * hparams.expert):
+    raise ValueError(
+        f"A stage's {devices_per_stage} devices ({num_devices} in {hparams.num_stages} stages) do not split over"
+        f" fsdp={hparams.fsdp} x expert={hparams.expert}."
     )
   fsdp = hparams.fsdp if hparams.fsdp > 0 else devices_per_stage // hparams.expert
   check_microbatch_split(hparams, devices_per_stage=devices_per_stage, data_parallel_size=fsdp * hparams.expert)
