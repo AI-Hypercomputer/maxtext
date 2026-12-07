@@ -422,13 +422,8 @@ class DeepSeek41InitAndConfigTest(unittest.TestCase):
       trainable_chain = inner_states["trainable"]["inner_state"]
       adam_state = next(v for v in trainable_chain.values() if isinstance(v, dict) and "mu" in v and "nu" in v)
       for moment_key in ("mu", "nu"):
-        vit_leaves = jax.tree_util.tree_leaves(
-            adam_state[moment_key]["vision_encoder"]["DeepSeek41VisionEncoder_0"],
-            is_leaf=lambda x: isinstance(x, optax.MaskedNode),
-        )
-        self.assertTrue(vit_leaves)
-        for leaf in vit_leaves:
-          self.assertIsInstance(leaf, optax.MaskedNode, msg=moment_key)
+        # The frozen tower's moments are bare `optax.MaskedNode`s, which hold no variables for `nnx.state` to list.
+        self.assertNotIn("DeepSeek41VisionEncoder_0", adam_state[moment_key]["vision_encoder"], msg=moment_key)
         proj_mu_w1 = adam_state[moment_key]["vision_encoder"]["DeepSeek41VisionProjector_0"]["w1"]["kernel"]
         self.assertNotIsInstance(proj_mu_w1, optax.MaskedNode, msg=moment_key)
 
