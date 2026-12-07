@@ -20,8 +20,11 @@ from typing import Any, Sequence
 
 import numpy as np
 
+import jax
 import jax.numpy as jnp
+from flax import nnx
 from flax import struct
+from flax.nnx import variablelib
 
 Config = Any
 
@@ -38,6 +41,28 @@ FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION = ("fp8", "nanoo_fp8", "fp8_gpu"
 # selection, with the routing weights gathered from the pre-bias scores. `layers/moe.py` routes on it and
 # `configs/types.py` validates against it.
 DEEPSEEK_V3_ROUTING_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4", "kimi-k3")
+
+
+def _stop_gradient(leaf):
+  """Stops the gradient of an array leaf; abstract leaves pass through."""
+  if isinstance(leaf, jax.Array):
+    return jax.lax.stop_gradient(leaf)
+  return leaf
+
+
+class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
+  """A model weight saved and loaded like `nnx.Param`, with no gradient, optimizer update or weight decay."""
+
+  def get_value(self, **kwargs):
+    value = super().get_value(**kwargs)
+    return jax.tree.map(_stop_gradient, value)
+
+
+def variable_collection_name(variable_type: type[nnx.Variable]) -> str:
+  """Returns the checkpoint collection of a Variable type; UntrainableParam is stored with the regular params."""
+  if issubclass(variable_type, UntrainableParam):
+    return "params"
+  return variablelib.variable_name_from_type(variable_type, allow_register=True)
 
 
 def is_fp8_dtype(dtype: Any) -> bool:
