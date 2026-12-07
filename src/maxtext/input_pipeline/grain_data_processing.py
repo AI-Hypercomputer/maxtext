@@ -935,7 +935,7 @@ def vision_sft_preprocessing_pipeline(
 
   dataset = dataset.batch(batch_size, drop_remainder=True)
   if image_column:
-    dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name))
+    dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name, config=config))
   if config.use_mrope:
     dataset = dataset.map(
         input_pipeline_utils.ComputeQwen3OmniPositions(
