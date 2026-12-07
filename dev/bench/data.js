@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796603394376,
+  "lastUpdate": 1796617575791,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -85170,6 +85170,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1387.968,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "11d430a04fe2abdb6c31fbbf8cb121006d2ffcaf",
+          "message": "Add MLA-Aware Hybrid Ulysses context parallelism (`mla_hybrid_ulysses`).\n\nStandard `all_gather` context parallelism on Multi-Head Latent Attention (MLA)\nexpands K/V across all heads before gathering full K/V tensors over the\n`context` mesh axis. When `mla_hybrid_ulysses=True` (default `False`,\nopt-in), MLA instead:\n\n1. All-gathers the compact KV latent (`kv_lora_rank`) and shared RoPE key\n   (`qk_rope_head_dim`) over the `context` axis inside `mla_kv_projection`.\n2. Projects `wkv_b` with head-sharded outputs along `context` (`H / cp_size`\n   local heads per device, full sequence length `S`), avoiding K/V all-to-all\n   and replicated full-head K/V expansion.\n3. Reshards `query` from sequence-sharded to head-sharded (`all-to-all` over\n   `context`), runs Splash Attention via `wrap_ulysses_splash_kernel` over the\n   local head slice with replicated `segment_ids`, and reshards attention\n   output `O` back to sequence-sharded before `out_projection`.\n\n### Changes\n- `src/maxtext/configs/base.yml`, `src/maxtext/configs/types.py`: Add\n  `mla_hybrid_ulysses` (default `false`) and config validation requiring\n  `attention_type=\"mla\"`, `use_mla_absorbed_mqa=False`, `use_indexer=False`,\n  `context_parallel_strategy=\"all_gather\"`, `context_parallel_load_balance=False`\n  (when `cp_size > 1`), and `num_query_heads % cp_size == 0`.\n- `src/maxtext/layers/attention_mla.py`: Add `_hybrid_ulysses_active` /\n  `_hybrid_ulysses_head_sharding` helpers, latent all-gather + head-sharded\n  `wkv_b`/K/V projection in `mla_kv_projection`, and head-sharded `query`\n  reshard in `MLA.__call__`.\n- `src/maxtext/layers/attention_op.py`: Add `use_mla_hybrid_ulysses` handling\n  in `tpu_flash_attention` (head-sharded Q/K/V/sinks, replicated `segment_ids`,\n  and dispatch to `wrap_ulysses_splash_kernel`).\n- `tests/unit/mla_hybrid_ulysses_test.py`, `tests/unit/BUILD`: Add 4-device\n  CPU unit tests covering config validation, activation guards, HLO latent\n  all-gather emission, and forward + gradient numerical parity (auto &\n  explicit shard modes).\n\nPiperOrigin-RevId: 1037740742",
+          "timestamp": "2026-12-07T03:29:42Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/11d430a04fe2abdb6c31fbbf8cb121006d2ffcaf"
+        },
+        "date": 1796617574936,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.71799999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.451,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1464.487,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 163.5379999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 324.009,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1396.697,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 338,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1287.676,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 338.253,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 85,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1396.734,
             "unit": "sec"
           },
           {
