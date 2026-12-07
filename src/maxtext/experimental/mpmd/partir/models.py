@@ -69,14 +69,27 @@ SUPPORTED_DECODER_BLOCKS = frozenset(DecoderBlockType(block) for block in hparam
 
 # Default unsharded target-dtype parameter footprint budget (2 GiB on 16 GiB
 # TPU v5e / CPU) for which FSDP weights are pre-cast and all-gathered once
-# before the microbatch loop. Stages on higher-HBM accelerators (8 GiB on 32 GiB
-# TPU v6e, 24 GiB on 95 GiB TPU v7x and v5p) scale this budget automatically via
-# `_stage_pregather_budget_bytes`. A v5p gets its 24 GiB through Pathways, whose
-# devices report "TPU v5p"; libtpu alone reports "TPU v5", which keeps 2 GiB.
+# before the microbatch loop. Stages on higher-HBM accelerators scale this
+# budget automatically via `_stage_pregather_budget_bytes`:
+#   * 8 GiB on 32 GiB TPU v6e
+#   * 64 GiB on 95 GiB TPU v7x and v5p, for a stage's static footprint: its
+#     gathered weights plus the at-rest params, AdamW mu / nu and accumulated
+#     grads resident beside them (`_budget_counts_resident_state`), so that
+#     `weight_dtype` and the FSDP size count; about 31 GiB is left for
+#     activations and temporaries. The README's 20-layer deepseek3-671b stages
+#     (PP=2 x FSDP=4 x EP=8) take 54.8 / 59.3 GiB with bfloat16 weights, and
+#     79.3 / 86.3 GiB (so they do not pre-gather) with float32 ones. Deferring
+#     the reduce-scatter of unsharded 3D MoE gradients keeps a 24 GiB budget on
+#     the gathered weights alone (`_stage_defer_grad_budget_bytes`); larger
+#     stages pre-gather and reduce-scatter those gradients per microbatch.
+# A v5p gets the v7x/v5p budgets through Pathways, whose devices report
+# "TPU v5p"; libtpu alone reports "TPU v5", which keeps 2 GiB.
 _DEFAULT_UNIT_PREGATHER_BYTES = 2 * 1024**3
 _MAX_UNIT_PREGATHER_BYTES = _DEFAULT_UNIT_PREGATHER_BYTES
+_MAX_UNIT_DEFER_GRAD_BYTES: int | None = None
 _V6E_STAGE_PREGATHER_BYTES = 8 * 1024**3
-_V7X_STAGE_PREGATHER_BYTES = 24 * 1024**3
+_V7X_STAGE_STATIC_BYTES = 64 * 1024**3
+_V7X_STAGE_DEFER_GRAD_BYTES = 24 * 1024**3
 
 # A `Wrapper` turns a stage's python function into the function that will
 # actually be traced, given the stage's name.
@@ -537,12 +550,18 @@ def _unembed_output_dtype(config: Any) -> Any:
   return config.dtype
 
 
+# DeepSeek MLA low-rank projection axes (`wq_b`: ("q_lora", ...), `wkv_b`:
+# ("kv_lora", ...)) sharded over FSDP like MaxText's logical_axis_rules so
+# `TrainState` does not replicate those kernels across every stage device.
+_FSDP_LORA_LOGICAL_AXES = frozenset({"q_lora", "kv_lora"})
+
+
 def _is_embed_logical_axis(axis_entry: Any) -> bool:
-  """Returns whether a MaxText logical axis entry represents an FSDP embed dim."""
+  """Returns whether a MaxText logical axis entry represents an FSDP-shardable dim."""
   if isinstance(axis_entry, str):
-    return axis_entry.startswith("embed")
+    return axis_entry.startswith("embed") or axis_entry in _FSDP_LORA_LOGICAL_AXES
   if isinstance(axis_entry, (tuple, list)):
-    return any(isinstance(a, str) and a.startswith("embed") for a in axis_entry)
+    return any(isinstance(a, str) and (a.startswith("embed") or a in _FSDP_LORA_LOGICAL_AXES) for a in axis_entry)
   return False
 
 
@@ -592,12 +611,14 @@ class LeafSharding:
 
   Attributes:
     sharded: The at-rest sharding of the leaf (what the optimizer state holds).
-      ``embed*`` dims are split over the stage's FSDP axes, and the ``exp`` dim
-      of routed-MoE weights is split over the ``expert`` axis.
+      ``embed*`` and MLA ``q_lora`` / ``kv_lora`` dims are split over the
+      stage's FSDP axes (``fsdp`` alone when indivisible by all of them, and
+      replicated when indivisible by ``fsdp`` too), and the ``exp`` dim of
+      routed-MoE weights is split over the ``expert`` axis.
     gathered: The sharding the forward pass consumes. FSDP axes are gathered
-      (every device sees the full ``embed`` dim), but the ``expert`` dim stays
-      partitioned: with expert parallelism each device only ever runs its own
-        experts, so there is nothing to gather.
+      (every device sees the full ``embed`` / LoRA dim), but the ``expert`` dim
+      stays partitioned: with expert parallelism each device only ever runs its
+      own experts, so there is nothing to gather.
     expert_sharded: Whether the leaf's expert dimension is partitioned over the
       ``expert`` mesh axis.
   """
@@ -627,12 +648,14 @@ def leaf_shardings(
       ``wi_1`` / ``wo``) is partitioned over the mesh's ``expert`` axis, if
       any. This is *expert parallelism*: each device owns whole experts and
       tokens travel to them, so these weights are never gathered;
-    * the dim annotated ``embed*`` (such as axis 1 of ``MlpBlock.wo`` or
-      ``RoutedMoE.wi_0`` and axis 2 of ``Attention.out`` or ``RoutedMoE.wo``)
+    * the dim annotated ``embed*`` or MLA low-rank ``q_lora`` / ``kv_lora``
+      (such as axis 1 of ``MlpBlock.wo`` or ``RoutedMoE.wi_0``, axis 2 of
+      ``Attention.out`` or ``RoutedMoE.wo``, and axis 0 of ``wq_b`` / ``wkv_b``)
       is FSDP-sharded over the data-parallel axes not already used by the
       expert dim -- ``fsdp`` for expert weights, ``('fsdp', 'expert')`` for
-      everything else, exactly as MaxText's ``embed`` rule maps onto
-      ``['fsdp', ..., 'expert']``. Sharding axis 0 of output projections or
+      everything else (falling back to ``fsdp`` alone when divisible by ``fsdp``
+      but not by ``fsdp * expert``), matching MaxText's logical axis rules.
+      Sharding axis 0 of output projections or
       the expert dim of MoE tensors over FSDP devices would instead split
       their contracting / expert dimension, forcing cross-device ``bfloat16``
       reductions or all-to-all weight reshards.
@@ -677,6 +700,8 @@ def leaf_shardings(
     gather_axes = tuple(name for name in dp_axes if name != mesh_utils.EXPERT_AXIS or expert_dim is None)
     gather_size = int(np.prod([axis_size[name] for name in gather_axes]))
     if gather_axes and gather_size > 1:
+      fsdp_only_size = axis_size.get(mesh_utils.FSDP_AXIS, 1)
+      matched = False
       for dim_index, axis_entry in enumerate(logical_axes):
         if (
             dim_index < len(shape)
@@ -685,7 +710,19 @@ def leaf_shardings(
             and shape[dim_index] % gather_size == 0
         ):
           spec[dim_index] = _axes_entry(gather_axes)
+          matched = True
           break
+      # `fsdp` alone, when the gather axes were more than that.
+      if not matched and len(gather_axes) > 1 and mesh_utils.FSDP_AXIS in gather_axes and fsdp_only_size > 1:
+        for dim_index, axis_entry in enumerate(logical_axes):
+          if (
+              dim_index < len(shape)
+              and dim_index != expert_dim
+              and _is_embed_logical_axis(axis_entry)
+              and shape[dim_index] % fsdp_only_size == 0
+          ):
+            spec[dim_index] = mesh_utils.FSDP_AXIS
+            break
     return LeafSharding(
         sharded=NamedSharding(mesh, P(*spec)),
         gathered=NamedSharding(mesh, P(*gathered_spec)),
@@ -852,28 +889,101 @@ def _unit_pregather_bytes(
   return total_bytes
 
 
+def _unit_resident_state_bytes(mesh: Mesh, unit_params: nnx.State, fsdp_size: int) -> int:
+  """Returns the per-device bytes a unit keeps resident besides pre-gathered weights.
+
+  Its at-rest params, AdamW ``mu`` and ``nu`` (``optax.adamw`` keeps them in the
+  params' dtype) and the step's accumulated gradients: four copies of each leaf
+  laid out as :func:`leaf_shardings` shards it, in the leaf's own dtype
+  (``weight_dtype``).
+  """
+  total_bytes = 0
+  for node in jax.tree_util.tree_leaves(unit_params, is_leaf=_is_nnx_variable):
+    logical_axes = _extract_logical_axes(node) if _is_nnx_variable(node) else None
+    for leaf in jax.tree_util.tree_leaves(node):
+      sharding = shard_leaf_on_fsdp(mesh, leaf, fsdp_size, logical_axes=logical_axes)
+      total_bytes += _resident_bytes(mesh, leaf, sharding, jnp.dtype(leaf.dtype).itemsize)
+  return 4 * total_bytes
+
+
+def _accelerator(mesh: Mesh | None) -> str:
+  """Returns ``v7x`` (95 GiB TPU v7x or v5p), ``v6e`` (32 GiB) or ``""`` for `mesh`'s devices.
+
+  A v5p matches the ``v5p`` tag through Pathways, whose devices report
+  ``TPU v5p``; libtpu alone reports ``TPU v5``.
+  """
+  if mesh is not None and getattr(mesh, "devices", None) is not None:
+    flat_devices = np.asarray(mesh.devices).flat
+    if len(flat_devices) > 0:
+      kind = str(getattr(flat_devices[0], "device_kind", "")).lower()
+      if any(tag in kind for tag in ("v7", "tpu7", "v5p")):
+        return "v7x"
+      if any(tag in kind for tag in ("v6", "trillium")):
+        return "v6e"
+  return ""
+
+
 def _stage_pregather_budget_bytes(mesh: Mesh | None) -> int:
   """Returns the per-stage HBM budget in bytes for FSDP weight pregathering.
 
-  Scales the budget with the target accelerator's HBM capacity (24 GiB on 95 GiB
-  TPU v7x and v5p, 8 GiB on 32 GiB TPU v6e, 2 GiB on 16 GiB TPU v5e / CPU),
-  unless a test sets :data:`_MAX_UNIT_PREGATHER_BYTES`. A v5p matches the
-  ``v5p`` tag through Pathways, whose devices report ``TPU v5p``; libtpu alone
-  reports ``TPU v5``.
+  Scales the budget with the target accelerator's HBM capacity (64 GiB on 95 GiB
+  TPU v7x and v5p, which also covers the stage's resident state
+  (:func:`_budget_counts_resident_state`); 8 GiB on 32 GiB TPU v6e and 2 GiB on
+  16 GiB TPU v5e / CPU for the gathered weights alone), unless a test sets
+  :data:`_MAX_UNIT_PREGATHER_BYTES`.
 
   Args:
     mesh: Optional JAX device mesh used to inspect accelerator `device_kind`.
   """
   if _MAX_UNIT_PREGATHER_BYTES != _DEFAULT_UNIT_PREGATHER_BYTES:
     return _MAX_UNIT_PREGATHER_BYTES
-  if mesh is not None and getattr(mesh, "devices", None) is not None:
-    flat_devices = np.asarray(mesh.devices).flat
-    if len(flat_devices) > 0:
-      kind = str(getattr(flat_devices[0], "device_kind", "")).lower()
-      if any(tag in kind for tag in ("v7", "tpu7", "v5p")):
-        return _V7X_STAGE_PREGATHER_BYTES
-      if any(tag in kind for tag in ("v6", "trillium")):
-        return _V6E_STAGE_PREGATHER_BYTES
+  accelerator = _accelerator(mesh)
+  if accelerator == "v7x":
+    return _V7X_STAGE_STATIC_BYTES
+  if accelerator == "v6e":
+    return _V6E_STAGE_PREGATHER_BYTES
+  return _MAX_UNIT_PREGATHER_BYTES
+
+
+def _budget_counts_resident_state(mesh: Mesh | None) -> bool:
+  """Whether :func:`_stage_pregather_budget_bytes` also covers a stage's resident state.
+
+  On 95 GiB TPU v7x and v5p it does: a stage pre-gathers only when its gathered
+  weights plus every unit's :func:`_unit_resident_state_bytes` fit, since that
+  state can outweigh the gathered weights (up to two bytes per gathered
+  ``bfloat16`` byte with ``float32`` weights at FSDP=4). Elsewhere, and for a
+  test's :data:`_MAX_UNIT_PREGATHER_BYTES`, the budget is on the gathered
+  weights alone.
+
+  Args:
+    mesh: Optional JAX device mesh used to inspect accelerator `device_kind`.
+  """
+  return _MAX_UNIT_PREGATHER_BYTES == _DEFAULT_UNIT_PREGATHER_BYTES and _accelerator(mesh) == "v7x"
+
+
+def _stage_defer_grad_budget_bytes(mesh: Mesh | None) -> int:
+  """Returns the per-stage HBM budget for deferring 3D MoE grad reduce-scatter.
+
+  Keeping both unsharded pre-gathered weights and unsharded accumulated 3D MoE
+  gradients resident across all microbatches doubles the per-stage weight HBM
+  footprint. On 95 GiB TPU v7x and v5p accelerators, cap deferred gradient
+  accumulation at 24 GiB/stage of gathered weights (`24 + 24 = 48 GiB`), while
+  stages within the 64 GiB static pre-gather budget
+  (:func:`_stage_pregather_budget_bytes`) pre-gather their weights and
+  reduce-scatter gradients per microbatch.
+
+  Args:
+    mesh: Optional JAX device mesh used to inspect accelerator `device_kind`.
+  """
+  if _MAX_UNIT_DEFER_GRAD_BYTES is not None:
+    return _MAX_UNIT_DEFER_GRAD_BYTES
+  if _MAX_UNIT_PREGATHER_BYTES != _DEFAULT_UNIT_PREGATHER_BYTES:
+    return _MAX_UNIT_PREGATHER_BYTES
+  accelerator = _accelerator(mesh)
+  if accelerator == "v7x":
+    return _V7X_STAGE_DEFER_GRAD_BYTES
+  if accelerator == "v6e":
+    return _V6E_STAGE_PREGATHER_BYTES
   return _MAX_UNIT_PREGATHER_BYTES
 
 
@@ -906,7 +1016,8 @@ def pregather_params(
 
   Applies to ``embed`` (stage 0), ``layer0..layer_{N-1}``, and ``unembed``
   (stage ``num_stages - 1``). Pre-gathering is enabled on stages whose
-  cumulative unsharded weight footprint fits within
+  cumulative unsharded weight footprint (on TPU v7x / v5p plus the resident
+  state of the stage's units, :func:`_budget_counts_resident_state`) fits within
   :func:`_stage_pregather_budget_bytes`.
 
   Args:
@@ -946,6 +1057,9 @@ def pregather_params(
     nbytes = unit_bytes[name]
     if 0 < nbytes <= stage_budget:
       stage_bytes[stage_idx] += nbytes
+  if _budget_counts_resident_state(graphdef.mesh):  # and what stays resident beside the gathered weights
+    for name, stage_idx in unit_stages:
+      stage_bytes[stage_idx] += _unit_resident_state_bytes(graphdef.mesh, params[name], graphdef.fsdp_size)
 
   pregathered: dict[str, Any] = {name: None for name, _ in unit_stages}
   any_pregathered = False
@@ -956,22 +1070,15 @@ def pregather_params(
       for name, stage_idx in unit_stages
       if 0 < stage_bytes[stage_idx] <= stage_budget and 0 < unit_bytes[name] <= stage_budget
   }
-  # `defer_fsdp_shard_map_psum` removes the per-microbatch FSDP psum of every
-  # 3D expert weight at once, and only gathered expert weights get the deferred
-  # psum_scatter that replaces it. So the expert weights are gathered (and
-  # their reduce-scatter deferred) for every unit holding them, or for none.
-  # The expert gradients of the units left out used to keep one device's
-  # tokens: mixtral-8x7b's 2.7 GiB MoE layers miss a 2 GiB budget while embed
-  # and unembed fit, and on a v5p (24 GiB) --stage_layer_counts=7,9,8,8 leaves
-  # out stage 1 (24.3 GiB) alone. Nor are they gathered for a microbatch the
-  # stage's data-parallel devices cannot share: MaxText's MoE shard_map then
-  # runs all of it on every device, each holds the whole expert gradient, and
-  # the deferred psum_scatter added up fsdp copies of it (4x at FSDP=4 with the
-  # default batch: 2-row microbatches); the shard_map's own psum is right then.
-  deferrable = _deferrable_units(graphdef, params)
-  gather_experts = (
-      bool(deferrable) and deferrable <= gathered_units and _microbatch_shards_in_stage(graphdef, microbatch_rows)
-  )
+  # Weight pre-gathering is decoupled from deferred 3D MoE gradient
+  # reduce-scatter (`should_defer_bwd_reduce_scatter`): stages over the 24 GiB
+  # deferral budget but within the pre-gather budget on TPU v7x/v5p (or partial
+  # stages when another stage exceeds the budget) still pre-gather 3D expert
+  # weights once per step and reduce-scatter their gradients per microbatch.
+  # Skip 3D expert weights only when a microbatch cannot split across the
+  # stage's data-parallel devices: MaxText's MoE shard_map then runs all of it
+  # on every device.
+  gather_experts = _microbatch_shards_in_stage(graphdef, microbatch_rows)
 
   def _gather_unit(lp):
     def _gather_node(path, node):
@@ -1131,31 +1238,82 @@ def _deferrable_units(graphdef: PipelineGraphDef, params: dict[str, nnx.State]) 
   return names
 
 
+def should_defer_bwd_reduce_scatter(
+    graphdef: PipelineGraphDef,
+    params: dict[str, nnx.State],
+    pregathered_params: dict[str, Any] | None,
+    *,
+    microbatch_rows: int | None = None,
+) -> bool:
+  """Returns whether 3D MoE backward FSDP reduce-scatter should defer once per step.
+
+  :func:`defer_fsdp_shard_map_psum` removes the per-microbatch psum for every
+  3D expert weight at once, so deferral is enabled only when every deferrable
+  unit's 3D expert weights are pre-gathered, the microbatch shards across the
+  stage's data-parallel devices (when `microbatch_rows` is given), and the
+  pre-gathered footprint of every stage holding a deferrable unit fits within
+  :func:`_stage_defer_grad_budget_bytes`; a stage without one accumulates no
+  unsharded gradients.
+
+  Args:
+    graphdef: Static model structure.
+    params: Per-unit parameter state.
+    pregathered_params: The step's :func:`pregather_params`, or ``None``.
+    microbatch_rows: Rows of each microbatch, if known. ``None`` skips that
+      check; :func:`pregather_params` leaves out the 3D expert weights of a
+      microbatch the stage cannot split, so that the step does not defer then
+      either.
+
+  Returns:
+    Whether the step defers the reduce-scatter of every 3D expert gradient.
+  """
+  if (
+      pregathered_params is None
+      or graphdef.fsdp_size <= 1
+      or graphdef.mesh is None
+      or not graphdef.config.sparse_matmul
+      or graphdef.config.check_vma
+      or not can_defer_moe_reduce_scatter()
+  ):
+    return False
+  if microbatch_rows is not None and not _microbatch_shards_in_stage(graphdef, microbatch_rows):
+    return False
+  defer_budget = _stage_defer_grad_budget_bytes(graphdef.mesh)
+  if defer_budget <= 0:
+    return False
+  deferrable = _deferrable_units(graphdef, params)
+  if not deferrable or not all(
+      pregathered_params.get(name) is not None
+      and _build_unit_deferred_meta(graphdef, params[name], pregathered_params[name])[1]
+      for name in deferrable
+  ):
+    return False
+  num_stages = max(1, graphdef.config.ici_pipeline_parallelism)
+  unit_stages = _unit_stages(graphdef, params)
+  deferring_stages = {stage_idx for name, stage_idx in unit_stages if name in deferrable}
+  stage_bytes = [0] * num_stages
+  for name, stage_idx in unit_stages:
+    if stage_idx not in deferring_stages or pregathered_params.get(name) is None:
+      continue
+    stage_bytes[stage_idx] += _unit_pregather_bytes(graphdef.mesh, params[name], graphdef.fsdp_size, graphdef.config)
+  return max(stage_bytes, default=0) <= defer_budget
+
+
 def _defers_moe_reduce_scatter(
     graphdef: PipelineGraphDef,
     params: dict[str, nnx.State],
     pregathered_params: dict[str, Any] | None,
 ) -> bool:
-  """Whether this step defers 3D expert gradients' FSDP reduce-scatter.
-
-  It does when the deferrable units' expert weights are pre-gathered:
-  :func:`pregather_params` gathers them for all such units or for none (see
-  there), because :func:`defer_fsdp_shard_map_psum` removes the per-microbatch
-  psum for every 3D expert weight at once.
-  """
-  if pregathered_params is None:
-    return False
-  return any(
-      pregathered_params.get(name) is not None
-      and _build_unit_deferred_meta(graphdef, params[name], pregathered_params[name])[1]
-      for name in _deferrable_units(graphdef, params)
-  )
+  """Backwards-compatible alias for :func:`should_defer_bwd_reduce_scatter`."""
+  return should_defer_bwd_reduce_scatter(graphdef, params, pregathered_params)
 
 
 def build_grad_carry(
     graphdef: PipelineGraphDef,
     params: dict[str, nnx.State],
     pregathered_params: dict[str, Any] | None,
+    *,
+    defer_bwd_rs: bool | None = None,
 ) -> dict[str, nnx.State]:
   """Replaces deferred 3D MoE leaves with `pregathered_params` (`bfloat16`).
 
@@ -1174,13 +1332,20 @@ def build_grad_carry(
     params: Sharded model parameters tree.
     pregathered_params: Pre-gathered parameter tree from
       :func:`pregather_params`.
+    defer_bwd_rs: The step's :func:`should_defer_bwd_reduce_scatter`; ``None``
+      computes it here. Without deferral `params` is returned unchanged: the
+      pre-gathered expert weights' gradients are reduce-scattered to their
+      at-rest sharding and dtype within each microbatch.
 
   Returns:
     A parameter PyTree with deferred 3D MoE leaves replaced by their
     ``bfloat16`` pre-gathered counterparts.
   """
+  if defer_bwd_rs is None:
+    defer_bwd_rs = should_defer_bwd_reduce_scatter(graphdef, params, pregathered_params)
   if (
-      pregathered_params is None
+      not defer_bwd_rs
+      or pregathered_params is None
       or graphdef.fsdp_size <= 1
       or graphdef.mesh is None
       or not graphdef.config.sparse_matmul
@@ -1293,6 +1458,8 @@ def defer_fsdp_shard_map_psum(
     graphdef: PipelineGraphDef,
     pregathered_params: dict[str, Any] | None,
     params: dict[str, nnx.State],
+    *,
+    enabled: bool | None = None,
 ):
   """Suppresses per-microbatch FSDP psum on 3D MoE weights inside shard_map.
 
@@ -1307,25 +1474,36 @@ def defer_fsdp_shard_map_psum(
   :func:`reduce_scatter_deferred_grads` can execute a single ``psum_scatter``
   once per step after the microbatch loop.
 
-  Only when the step defers (:func:`_defers_moe_reduce_scatter`): the patch
-  applies to every 3D expert weight's shard_map, so every one of them must be
-  reduced later by :func:`reduce_scatter_deferred_grads`.
+  Only when the step defers (:func:`should_defer_bwd_reduce_scatter`): the
+  patch applies to every 3D expert weight's shard_map, so every one of them must
+  be reduced later by :func:`reduce_scatter_deferred_grads`. A step that
+  pre-gathers its weights without deferring (a stage over
+  :func:`_stage_defer_grad_budget_bytes`) runs unpatched, and the shard_map's
+  own psum reduces each microbatch's expert gradients.
 
   Args:
     graphdef: Static model structure.
     pregathered_params: Pre-gathered parameter tree from
       :func:`pregather_params`.
     params: The step's parameters (to see which expert weights were gathered).
+    enabled: The step's :func:`should_defer_bwd_reduce_scatter`, as the step
+      passes it to :func:`build_grad_carry`, :func:`forward` and
+      :func:`reduce_scatter_deferred_grads`; ``None`` computes it here, without
+      `microbatch_rows`. Never patches a jax without the private function
+      (:func:`can_defer_moe_reduce_scatter`).
 
   Yields:
     Nothing; the patch, if any, is undone on exit.
   """
+  if enabled is None:
+    enabled = should_defer_bwd_reduce_scatter(graphdef, params, pregathered_params)
   if (
-      pregathered_params is None
+      not enabled
+      or pregathered_params is None
       or graphdef.fsdp_size <= 1
       or not graphdef.config.sparse_matmul
       or graphdef.config.check_vma
-      or not _defers_moe_reduce_scatter(graphdef, params, pregathered_params)
+      or not can_defer_moe_reduce_scatter()
   ):
     yield
     return
@@ -1459,6 +1637,7 @@ def reduce_scatter_deferred_grads(
     *,
     num_microbatches: int = 1,
     wrap: Wrapper = NAMED_COMPUTATION,
+    defer_bwd_rs: bool | None = None,
 ) -> dict[str, nnx.State]:
   """Finalizes accumulated gradients once per step after the microbatch loop.
 
@@ -1495,14 +1674,20 @@ def reduce_scatter_deferred_grads(
     grads: Accumulated per-unit gradient state tree.
     num_microbatches: Number of microbatches accumulated before scaling.
     wrap: Stage wrapping strategy.
+    defer_bwd_rs: The step's :func:`should_defer_bwd_reduce_scatter`; ``None``
+      computes it here. Without deferral nothing is reduce-scattered here, even
+      for pre-gathered expert weights (their microbatches already did); the
+      gradients are only scaled.
 
   Returns:
     The finalized per-unit ``float32`` gradient tree.
   """
+  if defer_bwd_rs is None:
+    defer_bwd_rs = should_defer_bwd_reduce_scatter(graphdef, params, pregathered_params)
   unit_metas: dict[str, Any] = {}
   unit_has_deferred: dict[str, bool] = {}
   for name in grads:
-    unit_preg = pregathered_params.get(name) if pregathered_params is not None else None
+    unit_preg = pregathered_params.get(name) if (defer_bwd_rs and pregathered_params is not None) else None
     meta_tree, has_def = _build_unit_deferred_meta(graphdef, params.get(name), unit_preg)
     unit_metas[name] = meta_tree
     unit_has_deferred[name] = has_def
@@ -1577,8 +1762,16 @@ def _bind_layer_params(
     mesh: Mesh | None,
     fsdp_size: int,
     config: Any = None,
+    *,
+    defer_bwd_rs: bool = True,
 ) -> nnx.State:
-  """Binds pre-gathered layer weights to `layer_params` via `_bind_pregathered`."""
+  """Binds pre-gathered layer weights to `layer_params` via `_bind_pregathered`.
+
+  With `defer_bwd_rs`, the backward of a 3D expert weight whose reduce-scatter
+  defers keeps its gradient unsharded over ``fsdp`` (for
+  :func:`reduce_scatter_deferred_grads`); otherwise every gradient is
+  reduce-scattered to the leaf's at-rest sharding within the microbatch.
+  """
   if layer_pregathered is None or mesh is None or mesh_utils.data_parallel_size(mesh) <= 1:
     return layer_params
 
@@ -1591,7 +1784,11 @@ def _bind_layer_params(
       if preg_leaf is None:
         return leaf
       sharding = shard_leaf_on_fsdp(mesh, leaf, fsdp_size, logical_axes=logical_axes)
-      if config is not None and _should_defer_bwd_reduce_scatter(leaf, sharding, config, logical_axes=logical_axes):
+      if (
+          defer_bwd_rs
+          and config is not None
+          and _should_defer_bwd_reduce_scatter(leaf, sharding, config, logical_axes=logical_axes)
+      ):
         bwd_sharding = NamedSharding(mesh, _remove_fsdp_from_spec(sharding.spec))
       else:
         bwd_sharding = sharding
@@ -1692,6 +1889,7 @@ def forward(
     *,
     wrap: Wrapper = NAMED_COMPUTATION,
     pregathered_params: dict[str, Any] | None = None,
+    defer_bwd_rs: bool | None = None,
 ) -> Any:
   """Runs the forward pass, returning logits.
 
@@ -1705,11 +1903,17 @@ def forward(
       equivalent single-program model.
     pregathered_params: Optional pre-cast, FSDP-gathered layer parameter trees
       produced by :func:`pregather_params`.
+    defer_bwd_rs: The step's :func:`should_defer_bwd_reduce_scatter`, which
+      decides whether the pre-gathered 3D expert weights' gradients stay
+      unsharded for :func:`reduce_scatter_deferred_grads`; ``None`` computes it
+      here, for `batch` as the microbatch.
 
   Returns:
     Logits of shape ``[batch, length, vocab_size]``.
   """
   tokens = batch["inputs"]
+  if defer_bwd_rs is None:
+    defer_bwd_rs = should_defer_bwd_reduce_scatter(graphdef, params, pregathered_params, microbatch_rows=tokens.shape[0])
   positions = batch.get("inputs_position")
   segmentation = batch.get("inputs_segmentation")
   use_remat, _ = _resolve_remat_policy(graphdef.config, graphdef.remat_policy)
@@ -1791,6 +1995,7 @@ def forward(
             graphdef.mesh,
             graphdef.fsdp_size,
             graphdef.config,
+            defer_bwd_rs=defer_bwd_rs,
         )
 
         def _layer_body(p, h, seg, pos):

@@ -94,6 +94,22 @@ def build(hparams, devices, unit_shard_fn=None):
   return cfg, topology, graphdef, params
 
 
+def abstract_build(hparams, devices):
+  """The graphdef and shape-only parameters (with their logical axes) `build` would make, without initialising any."""
+  cfg = config_lib.build_maxtext_config(hparams)
+  mesh = mesh_utils.create_stage_meshes(devices, hparams.num_stages, hparams.fsdp, hparams.expert).meshes["m0"]
+  model = nnx.eval_shape(
+      lambda: models.PipelinedTransformer(
+          cfg,
+          mesh,
+          rngs=nnx.Rngs(hparams.seed),
+          remat_policy=hparams.mpmd_remat_policy,
+          stage_layer_counts=hparams.stage_layer_counts,
+      )
+  )
+  return model.split()
+
+
 def deepseek3_tiny(**kw):
   return hp.Hparams(
       model_name="deepseek3-tiny",
@@ -602,6 +618,240 @@ class DeferredExpertGradTest(unittest.TestCase):
 
     # Still deferred for microbatches of 4 rows.
     self.assertEqual(self.defers_by_microbatch_rows(graphdef, params), (False, True))
+
+  def check_decoupled_weight_only_pregather(self, fsdp=4, **layers):
+    """Stage weights within the pre-gather budget but one byte over the deferred-grad budget (at their bytes the step
+    defers): their 3D MoE weights are pre-gathered, their gradients' reduce-scatter is not deferred, and
+    make_train_step's MPMD branch gives SPMD's AdamW first moment after two microbatches (one step), each a row a
+    device.  `layers`: deepseek3_tiny's layer counts."""
+    h = dataclasses.replace(
+        deepseek3_tiny(num_layers=2, num_stages=1, fsdp=fsdp, num_microbatches=2, per_device_batch_size=2.0), **layers
+    )
+    _, _, graphdef, params = build(h, cpu_devices(fsdp))
+    params = models.shard_tree_on_fsdp(graphdef.mesh, params, graphdef.fsdp_size, device_put=True)
+    state = ts.create_train_state(params, h.learning_rate)
+    rows = 2 * fsdp  # per_device_batch_size 2: two microbatches of a row a device
+    batch = jax.device_put(batch_of(rows, h.max_target_length, 512), NamedSharding(graphdef.mesh, P("fsdp")))
+    stage_bytes = sum(  # one stage, every unit gathered
+        models._unit_pregather_bytes(  # pylint: disable=protected-access
+            graphdef.mesh, unit_params, graphdef.fsdp_size, graphdef.config
+        )
+        for unit_params in params.values()
+    )
+    with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1 << 30):
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(graphdef, p, microbatch_rows=fsdp, wrap=IDENTITY), params
+      )
+      self.assertIsNotNone(pregathered)
+      moe_units = [name for name in params if "DeepSeekMoeBlock_0" in params[name]]
+      self.assertTrue(moe_units)
+      for unit in moe_units:
+        moe_preg = pregathered[unit]["DeepSeekMoeBlock_0"]["MoeBlock_0"]
+        for kernel in ("wi_0", "wi_1", "wo"):
+          self.assertIsNotNone(moe_preg[kernel].get_value(), (unit, kernel))
+      with mock.patch.object(models, "_MAX_UNIT_DEFER_GRAD_BYTES", stage_bytes):  # deferred at the stage's bytes
+        self.assertTrue(models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=fsdp))
+
+    with (
+        mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1 << 30),
+        mock.patch.object(models, "_MAX_UNIT_DEFER_GRAD_BYTES", stage_bytes - 1),
+    ):
+      self.assertFalse(models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=fsdp))
+
+      with (
+          mock.patch.object(models, "NAMED_COMPUTATION", IDENTITY),
+          mock.patch.object(ts, "microbatch_call", lambda fn, call_counter: fn),
+      ):
+        mpmd, spmd = (
+            jax.jit(ts.make_train_step(graphdef, vocab_size=512, num_microbatches=2, mode=mode))(state, batch)[0]
+            .opt_state[0]
+            .mu
+            for mode in (ts.ExecutionMode.MPMD, ts.ExecutionMode.SPMD)
+        )
+    theirs = dict(jax.tree_util.tree_flatten_with_path(spmd)[0])
+    for path, mine in jax.tree_util.tree_flatten_with_path(mpmd)[0]:
+      self.assertLess(rel_l2(mine, theirs[path]), 1e-4, jax.tree_util.keystr(path))
+
+  def test_decoupled_weight_only_pregather(self):
+    """One MoE layer over two FSDP devices: the decoupled pre-gather's decision and its gradients against SPMD's on
+    every PR."""
+    self.check_decoupled_weight_only_pregather(fsdp=2, num_layers=1, first_num_dense_layers=0)
+
+  @pytest.mark.scheduled_only  # every PR: test_decoupled_weight_only_pregather (one MoE layer, two devices)
+  def test_decoupled_weight_only_pregather_matches_spmd_grads(self):
+    """When stage weights fit the pre-gather budget but exceed the deferred-grad budget, 3D MoE weights still
+    pre-gather once per step while their gradients reduce-scatter per microbatch and match SPMD (a dense layer, then
+    an MoE layer)."""
+    self.check_decoupled_weight_only_pregather(num_layers=2)
+
+  def test_partial_stage_still_pregathers_fitting_moe_weights(self):
+    """When stage 0 fits the budget and stage 1 does not, stage 0 still pre-gathers its 3D MoE weights while
+    deferred reduce-scatter stays off globally."""
+    h = deepseek3_tiny(
+        num_layers=4, num_stages=2, fsdp=2, num_microbatches=1, per_device_batch_size=1.0, stage_layer_counts=(2, 2)
+    )
+    _, _, graphdef, params = build(h, cpu_devices(4))
+    unit_bytes = {
+        name: models._unit_pregather_bytes(  # pylint: disable=protected-access
+            graphdef.mesh, unit_params, graphdef.fsdp_size, graphdef.config
+        )
+        for name, unit_params in params.items()
+    }
+    stage0_budget = unit_bytes["embed"] + unit_bytes["layer0"] + unit_bytes["layer1"]
+    with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", stage0_budget):
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(graphdef, p, microbatch_rows=2, wrap=IDENTITY), params
+      )
+      self.assertIsNotNone(pregathered["layer1"])
+      moe_preg = pregathered["layer1"]["DeepSeekMoeBlock_0"]["MoeBlock_0"]
+      for kernel in ("wi_0", "wi_1", "wo"):
+        self.assertIsNotNone(moe_preg[kernel].get_value(), kernel)
+      self.assertIsNone(pregathered["layer2"])
+      self.assertFalse(models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=2))
+
+  def test_pregather_and_defer_grad_budgets_scale_by_device_kind(self):
+    """TPU7x and TPU v5p allow 64 GiB of gathered weights plus resident state while capping deferred grad RS at 24 GiB
+    of gathered weights; elsewhere, and for a test's budget, the pre-gather budget is on the gathered weights alone."""
+
+    def fake_mesh(kind: str):
+      return type("_FakeMesh", (), {"devices": np.asarray([type("D", (), {"device_kind": kind})()])})()
+
+    for kind in ("TPU7x", "TPU v5p"):
+      self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh(kind)), 64 * 1024**3)  # pylint: disable=protected-access
+      self.assertTrue(models._budget_counts_resident_state(fake_mesh(kind)))  # pylint: disable=protected-access
+      self.assertEqual(models._stage_defer_grad_budget_bytes(fake_mesh(kind)), 24 * 1024**3)  # pylint: disable=protected-access
+    for kind in ("TPU v6e", "Trillium"):
+      self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh(kind)), 8 * 1024**3)  # pylint: disable=protected-access
+      self.assertFalse(models._budget_counts_resident_state(fake_mesh(kind)))  # pylint: disable=protected-access
+      self.assertEqual(models._stage_defer_grad_budget_bytes(fake_mesh(kind)), 8 * 1024**3)  # pylint: disable=protected-access
+    self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh("cpu")), 2 * 1024**3)  # pylint: disable=protected-access
+    self.assertFalse(models._budget_counts_resident_state(fake_mesh("cpu")))  # pylint: disable=protected-access
+    self.assertEqual(models._stage_defer_grad_budget_bytes(fake_mesh("cpu")), 2 * 1024**3)  # pylint: disable=protected-access
+    with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1 << 30):
+      self.assertEqual(models._stage_pregather_budget_bytes(fake_mesh("TPU7x")), 1 << 30)  # pylint: disable=protected-access
+      self.assertFalse(models._budget_counts_resident_state(fake_mesh("TPU7x")))  # pylint: disable=protected-access
+
+  def test_v7x_pregather_budget_counts_params_optimizer_state_and_grads(self):
+    """On TPU v7x / v5p the pre-gather budget covers a stage's gathered weights (float32 here) plus four copies of
+    each at-rest shard in weight_dtype (bfloat16 here): the params, AdamW's mu and nu, and the accumulated grads, laid
+    out as create_train_state's state is sharded. The stage pre-gathers at exactly that sum, not one byte under."""
+    h = dataclasses.replace(
+        deepseek3_tiny(num_layers=2, num_stages=1, fsdp=2),
+        maxtext_overrides=("dtype=float32", "weight_dtype=bfloat16"),
+    )
+    graphdef, params = abstract_build(h, cpu_devices(2))
+    mesh, fsdp = graphdef.mesh, graphdef.fsdp_size
+    state = jax.eval_shape(lambda p: ts.create_train_state(p, h.learning_rate), params)
+    shardings = models.shard_tree_on_fsdp(mesh, state, fsdp)
+
+    def device_bytes(tree, tree_shardings):
+      leaves, specs = jax.tree.leaves(tree), jax.tree.leaves(tree_shardings)
+      self.assertEqual(len(leaves), len(specs))
+      return sum(int(np.prod(s.shard_shape(leaf.shape))) * leaf.dtype.itemsize for leaf, s in zip(leaves, specs))
+
+    params_bytes = device_bytes(state.params, shardings.params)
+    mu_bytes = device_bytes(state.opt_state[0].mu, shardings.opt_state[0].mu)
+    nu_bytes = device_bytes(state.opt_state[0].nu, shardings.opt_state[0].nu)
+    resident = sum(
+        models._unit_resident_state_bytes(mesh, unit_params, fsdp)  # pylint: disable=protected-access
+        for unit_params in params.values()
+    )
+    self.assertEqual(resident, 2 * params_bytes + mu_bytes + nu_bytes)  # the grads are laid out as the params
+    as_float32 = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, jnp.float32), params)
+    self.assertEqual(
+        sum(
+            models._unit_resident_state_bytes(mesh, unit_params, fsdp)  # pylint: disable=protected-access
+            for unit_params in as_float32.values()
+        ),
+        2 * resident,
+    )
+
+    gathered = sum(
+        models._unit_pregather_bytes(mesh, unit_params, fsdp, graphdef.config)  # pylint: disable=protected-access
+        for unit_params in params.values()
+    )
+    with mock.patch.object(models, "_budget_counts_resident_state", lambda mesh: True):
+      for budget, pregathers in ((gathered + resident, True), (gathered + resident - 1, False)):
+        with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", budget):
+          pregathered = jax.eval_shape(
+              lambda p: models.pregather_params(graphdef, p, microbatch_rows=2, wrap=IDENTITY), params
+          )
+        self.assertEqual(pregathered is not None, pregathers, budget)
+
+  def test_defers_at_exactly_the_moe_stage_bytes(self):
+    """The deferred-grad budget is against the pre-gathered bytes of the stages holding MoE layers: deferred at
+    exactly the MoE stage's bytes, not one byte under, whatever the dense-only stage gathers (here more)."""
+    h = deepseek3_tiny(num_layers=2, num_stages=2, fsdp=2, moe_mlp_dim=8)  # stage 0: embed, dense layer0
+    graphdef, params = abstract_build(h, cpu_devices(4))
+    unit_bytes = {
+        name: models._unit_pregather_bytes(  # pylint: disable=protected-access
+            graphdef.mesh, unit_params, graphdef.fsdp_size, graphdef.config
+        )
+        for name, unit_params in params.items()
+    }
+    moe_stage = unit_bytes["layer1"] + unit_bytes["unembed"]
+    self.assertGreater(unit_bytes["embed"] + unit_bytes["layer0"], moe_stage)
+    with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1 << 30):
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(graphdef, p, microbatch_rows=2, wrap=IDENTITY), params
+      )
+      for budget, defers in ((moe_stage, True), (moe_stage - 1, False)):
+        with mock.patch.object(models, "_MAX_UNIT_DEFER_GRAD_BYTES", budget):
+          self.assertEqual(
+              models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=2), defers, budget
+          )
+
+  def test_mla_lora_axes_shard_over_fsdp_and_expert_with_fsdp_fallback(self):
+    """MLA q_lora/kv_lora kernels shard over (fsdp, expert), falling back to fsdp when indivisible by both."""
+    mesh = Mesh(np.asarray(cpu_devices(4)).reshape((2, 2)), ("fsdp", "expert"))
+    wq_b = jax.ShapeDtypeStruct((1536, 16, 32), jnp.bfloat16)
+    wq_b_sharding = models.leaf_shardings(mesh, wq_b, fsdp_size=2, logical_axes=("q_lora", "q_heads", "kv"))
+    self.assertEqual(wq_b_sharding.sharded.spec, P(("fsdp", "expert"), None, None))
+    self.assertEqual(wq_b_sharding.gathered.spec, P(None, None, None))
+    self.assertTrue(wq_b_sharding.needs_gather)
+
+    wkv_b = jax.ShapeDtypeStruct((512, 16, 32), jnp.bfloat16)
+    wkv_b_sharding = models.leaf_shardings(mesh, wkv_b, fsdp_size=2, logical_axes=("kv_lora", "kv_heads", "dim"))
+    self.assertEqual(wkv_b_sharding.sharded.spec, P(("fsdp", "expert"), None, None))
+    self.assertTrue(wkv_b_sharding.needs_gather)
+
+    # Divisible by fsdp=2 but not fsdp*expert=4: fall back to fsdp alone.
+    wkv_odd = jax.ShapeDtypeStruct((6, 16, 32), jnp.bfloat16)
+    wkv_odd_sharding = models.leaf_shardings(mesh, wkv_odd, fsdp_size=2, logical_axes=("kv_lora", "kv_heads", "dim"))
+    self.assertEqual(wkv_odd_sharding.sharded.spec, P("fsdp", None, None))
+    self.assertTrue(wkv_odd_sharding.needs_gather)
+
+    # Indivisible by fsdp=2 too: replicated, so nothing to gather.
+    wq_prime = jax.ShapeDtypeStruct((5, 16, 32), jnp.bfloat16)
+    wq_prime_sharding = models.leaf_shardings(mesh, wq_prime, fsdp_size=2, logical_axes=("q_lora", "q_heads", "kv"))
+    self.assertEqual(wq_prime_sharding.sharded.spec, P(None, None, None))
+    self.assertFalse(wq_prime_sharding.needs_gather)
+
+  def test_mla_lora_axes_of_a_deepseek3_tiny_layer(self):
+    """A 1-layer deepseek3_tiny's MLA kernels carry MaxText's q_lora / kv_lora axes, and shard_tree_on_fsdp (computing
+    shardings, moving nothing) shards them: q_lora (32) over (fsdp, expert), kv_lora (6 here) over fsdp alone."""
+    h = dataclasses.replace(
+        deepseek3_tiny(num_layers=1, num_stages=1, fsdp=2, expert=2),
+        maxtext_overrides=("dtype=float32", "kv_lora_rank=6"),
+    )
+    graphdef, params = abstract_build(h, cpu_devices(4))
+    shardings = models.shard_tree_on_fsdp(graphdef.mesh, params, graphdef.fsdp_size, device_put=False)
+    lora = {}
+    for path, node in jax.tree_util.tree_flatten_with_path(params, is_leaf=models._is_nnx_variable)[0]:  # pylint: disable=protected-access
+      axes = models._extract_logical_axes(node)  # pylint: disable=protected-access
+      if axes and axes[0] in ("q_lora", "kv_lora"):
+        lora[jax.tree_util.keystr(path)] = axes
+    attention = "['layer0']['self_attention']"
+    self.assertEqual(
+        lora,
+        {
+            f"{attention}['wq_b']['kernel']": ("q_lora", "q_heads", "kv"),
+            f"{attention}['wkv_b']['kernel']": ("kv_lora", "kv_heads", "kv_head_dim"),
+        },
+    )
+    attention_shardings = shardings["layer0"]["self_attention"]
+    self.assertEqual(attention_shardings["wq_b"]["kernel"].get_value().spec, P(("fsdp", "expert"), None, None))
+    self.assertEqual(attention_shardings["wkv_b"]["kernel"].get_value().spec, P("fsdp", None, None))
 
 
 @pytest.mark.xdist_group(name="models_test.every_pr")
