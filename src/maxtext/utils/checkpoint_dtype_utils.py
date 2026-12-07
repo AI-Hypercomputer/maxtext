@@ -17,8 +17,9 @@
 from typing import Any, Iterable
 
 from flax import nnx
-from flax.nnx import variablelib
 import jax.numpy as jnp
+
+from maxtext.common.common_types import variable_collection_name
 
 # Router state bf16 cannot hold exactly: the fp32 routing bias and integer
 # token-to-expert ids (bf16 rounds integers above 256).
@@ -104,9 +105,7 @@ def param_save_dtype(mt_param_key_or_keys: str | tuple[str, ...], save_dtype: An
 
 def format_nnx_path_as_param_key(path: Iterable[Any], var: Any = None) -> str:
   """Formats an NNX flat-state `(path, var)` pair into a `-`-delimited MaxText parameter key."""
-  collection = (
-      variablelib.variable_name_from_type(type(var), allow_register=True) if isinstance(var, nnx.Variable) else "params"
-  )
+  collection = variable_collection_name(type(var)) if isinstance(var, nnx.Variable) else "params"
   parts: list[str] = []
   for entry in path:
     seg = getattr(entry, "key", getattr(entry, "idx", getattr(entry, "name", entry)))
