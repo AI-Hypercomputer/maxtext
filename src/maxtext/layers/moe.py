@@ -163,6 +163,30 @@ def _get_te_moe_weight_layout_kwargs(moe_fn) -> dict[str, bool]:
   return {}
 
 
+def _get_te_moe_dispatch_quantizer_kwargs(moe_fn, te_gmm_quantization: str, hidden_dim: int) -> dict[str, Any]:
+  """Return MXFP8 EP dispatch quantizer kwargs when TE supports quantized token dispatch.
+
+  TransformerEngine's MXFP8 EP dispatch requires `te_gmm_quantization == "te_mxfp8"` and a
+  hidden dimension divisible by 512 so per-token MXFP8 block scale rows are 16-byte aligned.
+  """
+  if (
+      "dispatch_quantizer" in inspect.signature(moe_fn).parameters
+      and te_gmm_quantization == "te_mxfp8"
+      and hidden_dim % 512 == 0
+  ):
+    from transformer_engine.jax.quantize import QuantizerFactory, ScalingMode  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+
+    return {
+        "dispatch_quantizer": QuantizerFactory.create_set(
+            scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+            fwd_dtype=jnp.float8_e4m3fn,
+            bwd_dtype=jnp.float8_e4m3fn,
+            is_2x2x=False,
+        ).x
+    }
+  return {}
+
+
 @jax.custom_vjp
 def _split_gate_up(out: jax.Array) -> tuple[jax.Array, jax.Array]:
   """Split the fused [rows, 2N] gmm output into (gate, up) halves.
@@ -7887,6 +7911,9 @@ class RoutedMoE(nnx.Module):
     checkpoint_kwargs = _get_te_moe_checkpoint_kwargs(te_moe.moe)
     cudnn_gmm_fusion_kwargs = _get_te_moe_cudnn_gmm_fusion_kwargs(self.config.te_moe_disable_cudnn_gmm_fusion)
     weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(te_moe.moe)
+    dispatch_quantizer_kwargs = _get_te_moe_dispatch_quantizer_kwargs(
+        te_moe.moe, self.config.te_gmm_quantization, inputs.shape[-1]
+    )
 
     # Older TE versions take the router arguments directly and do not return expert counts.
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
@@ -7975,6 +8002,7 @@ class RoutedMoE(nnx.Module):
         **cudnn_gmm_fusion_kwargs,
         **weight_layout_kwargs,
         **checkpoint_kwargs,
+        **dispatch_quantizer_kwargs,
     )
     if supports_router_info:
       output, lb_loss, total_recv_tokens, expert_counts = te_moe_outputs
