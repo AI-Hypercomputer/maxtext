@@ -56,6 +56,7 @@ from maxtext.layers.initializers import NdInitializer, default_bias_init, nd_den
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
+from maxtext.utils import sparsity_utils
 from maxtext.utils.sharding import (
     CompoundLogicalAxis,
     adjust_pspec_for_indivisible_shapes,
@@ -8404,7 +8405,35 @@ class RoutedMoE(nnx.Module):
         else:
           wo_kernel = wo_kernel * jnp.asarray(self.per_expert_scale[...], self.dtype)[:, None, None]
 
-    if self.wi_0_sparsity_module is not None:
+    # Weight-only N:M sparsity from a `WeightSparsityRule.rhs_sparsity_rule`.
+    # `WeightSparsityProvider` only applies it to dot_general/einsum, so mask the
+    # 3D expert kernels here, before the matmul path is chosen, along their
+    # contracting (input) axis: axis 1 of [E, in, out].
+    gmm_rule = (
+        qpl.get_current_rule("gmm")
+        if (
+            getattr(cfg, "weight_sparsity_n", None)
+            and getattr(cfg, "weight_sparsity_m", None)
+            and not getattr(cfg, "quantization", "")
+        )
+        else None
+    )
+    rhs_sparsity_rule = getattr(gmm_rule, "rhs_sparsity_rule", None)
+    if isinstance(rhs_sparsity_rule, sparsity_utils.NMSparsityRule):
+      if cfg.moe_use_fused_gmm3d or cfg.moe_unsliced_prefused_wi or cfg.moe_flat_fsdp_weights:
+        raise ValueError(
+            "Weight-only N:M sparsity is not supported with moe_use_fused_gmm3d=True, "
+            "moe_unsliced_prefused_wi=True, or moe_flat_fsdp_weights=True."
+        )
+      if fused_kernel is not None:
+        fused_kernel = sparsity_utils.sparsify(fused_kernel, rhs_sparsity_rule, axis=1)
+      if w0_kernel is not None:
+        w0_kernel = sparsity_utils.sparsify(w0_kernel, rhs_sparsity_rule, axis=1)
+      if w1_kernel is not None:
+        w1_kernel = sparsity_utils.sparsify(w1_kernel, rhs_sparsity_rule, axis=1)
+      if wo_kernel is not None:
+        wo_kernel = sparsity_utils.sparsify(wo_kernel, rhs_sparsity_rule, axis=1)
+    elif self.wi_0_sparsity_module is not None:
       _, w0_kernel = self.wi_0_sparsity_module(jnp.zeros_like(w0_kernel), w0_kernel)
       _, w1_kernel = self.wi_1_sparsity_module(jnp.zeros_like(w1_kernel), w1_kernel)
       _, wo_kernel = self.wo_sparsity_module(jnp.zeros_like(wo_kernel), wo_kernel)

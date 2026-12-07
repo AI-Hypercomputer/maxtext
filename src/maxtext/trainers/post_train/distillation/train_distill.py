@@ -54,6 +54,7 @@ from orbax import checkpoint
 from maxtext.configs import pyconfig
 from maxtext.input_pipeline import tokenizer
 from maxtext.input_pipeline import input_pipeline_interface
+from maxtext.layers import quantizations
 from maxtext.layers.learn_to_init_layer import apply_lti_model_update
 from maxtext.optimizers import optimizers
 from maxtext.trainers.post_train.distillation import distillation_utils, lti_utils
@@ -783,6 +784,8 @@ def _train_distill_impl(
             student_weights_share_map=getattr(student_config, "distill_student_weights_share_map", {}),
         )
 
+      # Prune the student's initial weights with the configured N:M sparsity (no-op if unset).
+      quantizations.apply_initial_weight_sparsity(student_model, student_config)
       student_model.train()
       model_bundle = ModelBundle(teacher_model, student_model)
 
@@ -828,7 +831,8 @@ def _train_distill_impl(
 
       # Sync the ModelBundle step counter with the restored training step so that
       # loss weight schedules resume from the correct position after checkpoint restore.
-      model_bundle.training_step.set_value(jnp.array(trainer._train_steps, dtype=jnp.int32))  # pylint: disable=protected-access
+      # pylint: disable-next=protected-access
+      model_bundle.training_step.set_value(jnp.array(trainer._train_steps, dtype=jnp.int32))
 
       # 6. Configure Input Mapping
       def custom_gen_model_input_fn(batch):
@@ -862,7 +866,8 @@ def _train_distill_impl(
             if isinstance(student_config.gradient_accumulation_steps, int)
             else 1
         )
-        remaining_microsteps = max(0, (student_config.steps - trainer._train_steps) * grad_accum)  # pylint: disable=protected-access
+        # pylint: disable-next=protected-access
+        remaining_microsteps = max(0, (student_config.steps - trainer._train_steps) * grad_accum)
         train_iter = itertools.islice(train_iter, remaining_microsteps)
 
       eval_iter = None

@@ -14,17 +14,26 @@
 
 """Tests for selective-layer weight-only N:M sparsity."""
 
+import re
 import types
 from unittest import mock
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from flax import nnx
+from flax.linen import partitioning as nn_partitioning
 import jax
 import jax.numpy as jnp
 import numpy as np
+import qwix
 
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
+from maxtext.layers import moe
+from maxtext.layers import quantizations
+from maxtext.layers.initializers import nd_dense_init
+from maxtext.utils import maxtext_utils
 from maxtext.utils import sparsity_utils
 from tests.utils.test_helpers import get_test_config_path
 
@@ -159,6 +168,44 @@ class HfParamSelectionTest(parameterized.TestCase):
   )
   def test_hf_param_sparsity_axis(self, hf_path, decoder_block, expected_axis):
     self.assertEqual(sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block), expected_axis)
+
+
+class WeightOnlySparsityRuleTest(absltest.TestCase):
+
+  def test_no_rules_without_sparsity(self):
+    config = _config("use_qwix_quantization=true")
+    self.assertIsNone(quantizations.get_quantization_rule(config))
+    self.assertIsNone(quantizations.get_qt_provider(config))
+
+  def test_maybe_quantize_model_noop_without_sparsity_or_quantization(self):
+    config = _config("use_qwix_quantization=true")
+    sentinel = object()
+    self.assertIs(quantizations.maybe_quantize_model(sentinel, config), sentinel)
+
+  def test_all_layers(self):
+    config = _sparsity_config()
+    router_rule, rule = quantizations.get_quantization_rule(config)
+    self.assertEqual(router_rule.module_path, r".*/(gate(/linear)?|shared_expert_gate|router)$")
+    self.assertIsNone(router_rule.rhs_sparsity_rule)
+    self.assertEqual(rule.module_path, "decoder/.*layers.*")
+    self.assertEqual(rule.op_names, ("dot_general", "gmm"))
+    self.assertIsNone(rule.weight_qtype)
+    self.assertIsNone(rule.act_qtype)
+    self.assertEqual(rule.rhs_sparsity_rule, _RULE_2_4)
+    self.assertIsInstance(quantizations.get_qt_provider(config), quantizations.WeightSparsityProvider)
+
+  def test_weight_sparsity_layers(self):
+    config = _sparsity_config("scan_layers=false", "base_num_decoder_layers=4", "weight_sparsity_layers=0,2-3")
+    rule = quantizations.get_quantization_rule(config)[-1]
+    self.assertEqual(rule.module_path, "decoder/layers[_/](0|2|3)/.*")
+    self.assertTrue(re.fullmatch(rule.module_path, "decoder/layers_2/mlp/wi_0"))
+    self.assertTrue(re.fullmatch(rule.module_path, "decoder/layers/2/mlp/wi_0"))
+    self.assertIsNone(re.fullmatch(rule.module_path, "decoder/layers_1/mlp/wi_0"))
+    self.assertIsNone(re.fullmatch(rule.module_path, "decoder/layers_20/mlp/wi_0"))
+
+  def test_experts_only(self):
+    config = _sparsity_config(*_MOE_OVERRIDES, "weight_sparsity_experts_only=true")
+    self.assertEqual(quantizations.get_quantization_rule(config)[-1].op_names, ("gmm",))
 
 
 class SparsityConfigValidationTest(parameterized.TestCase):
@@ -316,6 +363,185 @@ class SparsityConfigValidationTest(parameterized.TestCase):
       config_types.RLConfig(**kwargs)
 
 
+class _Dense(nnx.Module):
+
+  def __init__(self, shape, axis, key):
+    self.kernel = nnx.Param(jax.random.normal(key, shape))
+    self.axis = axis
+
+
+class _MoE(nnx.Module):
+  """Minimal LatentMoE-like block with routers, latent projections, shared MLP, and routed experts."""
+
+  def __init__(self, key):
+    keys = jax.random.split(key, 9)
+    self.gate = _Dense((8, 4), (-1,), keys[0])
+    self.router = _Dense((8, 4), (-1,), keys[4])
+    self.shared_expert_gate = _Dense((8, 4), (-1,), keys[5])
+    self.latent_down = _Dense((8, 4), (-1,), keys[6])
+    self.latent_up = _Dense((4, 8), (-1,), keys[7])
+    self.shared_experts = _Dense((8, 8), (-1,), keys[8])
+    self.wi_0 = nnx.Param(jax.random.normal(keys[1], (4, 8, 12)))
+    self.wi_1 = nnx.Param(jax.random.normal(keys[2], (4, 8, 12)))
+    self.wo = nnx.Param(jax.random.normal(keys[3], (4, 12, 8)))
+
+
+class _Layer(nnx.Module):
+
+  def __init__(self, key):
+    keys = jax.random.split(key, 4)
+    self.query = _Dense((8, 2, 4), (-1,), keys[0])
+    self.out = _Dense((2, 4, 8), (-2, -1), keys[1])
+    self.linear_proj = nnx.Linear(8, 4, use_bias=False, rngs=nnx.Rngs(params=keys[3]))
+    self.moe = _MoE(keys[2])
+
+
+class _Decoder(nnx.Module):
+
+  def __init__(self, num_layers, key):
+    for i, layer_key in enumerate(jax.random.split(key, num_layers)):
+      setattr(self, f"layers_{i}", _Layer(layer_key))
+
+
+class _Model(nnx.Module):
+
+  def __init__(self, num_layers=3):
+    self.decoder = _Decoder(num_layers, jax.random.key(0))
+
+
+class InitialWeightSparsityTest(parameterized.TestCase):
+
+  def _assert_sparsified(self, actual, original, axis):
+    np.testing.assert_array_equal(actual, sparsity_utils.sparsify(original, _RULE_2_4, axis=axis))
+
+  def test_selected_layers_are_sparsified_along_contracting_axis(self):
+    model = _Model()
+    original = nnx.clone(model)
+    count = quantizations.apply_initial_weight_sparsity(
+        model, _fake_config(weight_sparsity_layers="0,2", num_decoder_layers=3)
+    )
+    # Per selected layer: query, out, linear_proj, latent_down, latent_up, shared_experts, wi_0, wi_1, wo = 9.
+    self.assertEqual(count, 2 * 9)
+    for i in (0, 2):
+      layer, orig = getattr(model.decoder, f"layers_{i}"), getattr(original.decoder, f"layers_{i}")
+      self._assert_sparsified(layer.query.kernel.get_value(), orig.query.kernel.get_value(), axis=0)
+      self._assert_sparsified(layer.out.kernel.get_value(), orig.out.kernel.get_value(), axis=1)
+      self._assert_sparsified(layer.linear_proj.kernel.get_value(), orig.linear_proj.kernel.get_value(), axis=0)
+      for name in ("wi_0", "wi_1", "wo"):
+        self._assert_sparsified(getattr(layer.moe, name).get_value(), getattr(orig.moe, name).get_value(), axis=1)
+      # Routers and shared-expert gate are never sparsified.
+      np.testing.assert_array_equal(layer.moe.gate.kernel.get_value(), orig.moe.gate.kernel.get_value())
+      np.testing.assert_array_equal(layer.moe.router.kernel.get_value(), orig.moe.router.kernel.get_value())
+      np.testing.assert_array_equal(
+          layer.moe.shared_expert_gate.kernel.get_value(), orig.moe.shared_expert_gate.kernel.get_value()
+      )
+    # Unselected layers are untouched.
+    jax.tree.map(np.testing.assert_array_equal, nnx.state(model.decoder.layers_1), nnx.state(original.decoder.layers_1))
+
+  def test_experts_only_preserves_latent_and_shared_projections(self):
+    model = _Model(num_layers=1)
+    original = nnx.clone(model)
+    count = quantizations.apply_initial_weight_sparsity(model, _fake_config(weight_sparsity_experts_only=True))
+    self.assertEqual(count, 3)
+    layer, orig = model.decoder.layers_0, original.decoder.layers_0
+    self._assert_sparsified(layer.moe.wi_0.get_value(), orig.moe.wi_0.get_value(), axis=1)
+    self._assert_sparsified(layer.moe.wi_1.get_value(), orig.moe.wi_1.get_value(), axis=1)
+    self._assert_sparsified(layer.moe.wo.get_value(), orig.moe.wo.get_value(), axis=1)
+    np.testing.assert_array_equal(layer.query.kernel.get_value(), orig.query.kernel.get_value())
+    np.testing.assert_array_equal(layer.moe.latent_down.kernel.get_value(), orig.moe.latent_down.kernel.get_value())
+    np.testing.assert_array_equal(layer.moe.latent_up.kernel.get_value(), orig.moe.latent_up.kernel.get_value())
+    np.testing.assert_array_equal(layer.moe.shared_experts.kernel.get_value(), orig.moe.shared_experts.kernel.get_value())
+
+  def test_m3_layers_list_path_supported(self):
+    """Supports m3-style `decoder/layers/<i>/...` paths in addition to `decoder/layers_<i>/...`."""
+
+    class _M3Decoder(nnx.Module):
+
+      def __init__(self):
+        self.layers = nnx.List([_Layer(jax.random.key(0)), _Layer(jax.random.key(1))])
+
+    class _M3Model(nnx.Module):
+
+      def __init__(self):
+        self.decoder = _M3Decoder()
+
+    model = _M3Model()
+    original = nnx.clone(model)
+    count = quantizations.apply_initial_weight_sparsity(
+        model, _fake_config(weight_sparsity_layers="1", weight_sparsity_experts_only=True, num_decoder_layers=2)
+    )
+    self.assertEqual(count, 3)
+    self._assert_sparsified(model.decoder.layers[1].moe.wo.get_value(), original.decoder.layers[1].moe.wo.get_value(), 1)
+    jax.tree.map(np.testing.assert_array_equal, nnx.state(model.decoder.layers[0]), nnx.state(original.decoder.layers[0]))
+
+  def test_prefused_moe_weights_and_sharding_preserved(self):
+    """Sparsifies prefused (wi, wo) expert weights and preserves multi-device NamedSharding."""
+    devices = np.array(jax.devices())
+    mesh = jax.sharding.Mesh(devices, ("fsdp",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None, None))
+    num_experts = max(4, len(devices))
+
+    class _PrefusedMoE(nnx.Module):
+
+      def __init__(self):
+        wi = jax.device_put(jax.random.normal(jax.random.key(0), (num_experts, 8, 24)), sharding)
+        wo = jax.device_put(jax.random.normal(jax.random.key(1), (num_experts, 12, 8)), sharding)
+        self.wi = nnx.Param(wi)
+        self.wo = nnx.Param(wo)
+
+    class _PrefusedModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = nnx.Module()
+        self.decoder.layers_0 = nnx.Module()
+        self.decoder.layers_0.moe = _PrefusedMoE()
+
+    model = _PrefusedModel()
+    original_wi = model.decoder.layers_0.moe.wi.get_value()
+    count = quantizations.apply_initial_weight_sparsity(model, _fake_config(num_decoder_layers=1))
+    self.assertEqual(count, 2)
+    self._assert_sparsified(model.decoder.layers_0.moe.wi.get_value(), original_wi, axis=1)
+    self.assertEqual(model.decoder.layers_0.moe.wi.get_value().sharding, sharding)
+
+  def test_flat_2d_expert_kernel_rejected(self):
+    class _FlatMoE(nnx.Module):
+
+      def __init__(self):
+        self.wi_0 = nnx.Param(jnp.ones((32, 12)))
+        self.wi_1 = nnx.Param(jnp.ones((32, 12)))
+        self.wo = nnx.Param(jnp.ones((48, 8)))
+
+    class _FlatModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = nnx.Module()
+        self.decoder.layers_0 = nnx.Module()
+        self.decoder.layers_0.moe = _FlatMoE()
+
+    with self.assertRaisesRegex(ValueError, r"Expected 3D \[E, in, out\] expert kernel"):
+      quantizations.apply_initial_weight_sparsity(_FlatModel(), _fake_config(num_decoder_layers=1))
+
+  def test_zero_matches_warns(self):
+    class _EmptyModel(nnx.Module):
+      pass
+
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      count = quantizations.apply_initial_weight_sparsity(_EmptyModel(), _fake_config())
+    self.assertEqual(count, 0)
+    self.assertTrue(any("matched 0 kernels" in str(w.message) for w in caught))
+
+  @parameterized.named_parameters(
+      ("no_sparsity", {"weight_sparsity_n": None}),
+      ("scanned_layers", {"scan_layers": True}),
+  )
+  def test_noop_without_sparsity_or_with_scanned_layers(self, cfg_kwargs):
+    model = _Model(num_layers=1)
+    original = nnx.clone(model)
+    self.assertEqual(quantizations.apply_initial_weight_sparsity(model, _fake_config(**cfg_kwargs)), 0)
+    jax.tree.map(np.testing.assert_array_equal, nnx.state(model), nnx.state(original))
+
+
 class SparsifyAndProviderTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
@@ -375,6 +601,127 @@ class SparsifyAndProviderTest(parameterized.TestCase):
       sparsity_utils.sparsify(jnp.ones((8, 4)), _RULE_2_4, (((), ()), ((), ())))
     with self.assertRaisesRegex(ValueError, "requires either dimension_numbers or an explicit axis"):
       sparsity_utils.sparsify(jnp.ones((8, 4)), _RULE_2_4)
+
+  def test_weight_sparsity_provider_masks_weights_and_skips_activations(self):
+    rule = quantizations.WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+        rhs_sparsity_rule=_RULE_2_4,
+        op_names=("dot_general", "einsum"),
+    )
+    provider = quantizations.WeightSparsityProvider([rule])
+
+    class ToyLayer(nnx.Module):
+      """Minimal module exercising dot_general and einsum (both operand orders) plus activation matmuls."""
+
+      def __init__(self):
+        self.kernel = nnx.Param(jax.random.normal(jax.random.key(0), (8, 3), jnp.float32))
+
+      def __call__(self, x):
+        dg = jax.lax.dot_general(
+            x,
+            self.kernel.get_value(),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        dg_swapped = jax.lax.dot_general(
+            self.kernel.get_value(),
+            x,
+            (((0,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).T
+        es = jnp.einsum("bi,io->bo", x, self.kernel.get_value(), preferred_element_type=jnp.float32, optimize="auto")
+        es_swapped = jnp.einsum("io,bi->bo", self.kernel.get_value(), x, preferred_element_type=jnp.float32)
+        act_mm = jax.lax.dot_general(
+            jnp.ones((1, 4), dtype=jnp.bfloat16),
+            jnp.ones((4, 1), dtype=jnp.bfloat16),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        return dg, dg_swapped, es, es_swapped, act_mm
+
+    layer = ToyLayer()
+    x = jax.random.normal(jax.random.key(1), (2, 8), jnp.float32)
+    sparse_layer = qwix.quantize_model(layer, provider, x)
+    dg, dg_swapped, es, es_swapped, act_mm = sparse_layer(x)
+
+    expected = x @ sparsity_utils.sparsify(layer.kernel.get_value(), _RULE_2_4, axis=0)
+    np.testing.assert_allclose(dg, expected, atol=1e-5)
+    np.testing.assert_allclose(dg_swapped, expected, atol=1e-5)
+    np.testing.assert_allclose(es, expected, atol=1e-5)
+    np.testing.assert_allclose(es_swapped, expected, atol=1e-5)
+    np.testing.assert_array_equal(act_mm, jnp.array([[4.0]], dtype=jnp.float32))
+
+  def test_routed_moe_gmm_sparsity_forward_and_backward_parity(self):
+    """End-to-end RoutedMoE gmm N:M hook matches manually sparsified experts in forward and backward."""
+    cfg = _sparsity_config(
+        "hardware=cpu",
+        "num_experts=4",
+        "num_experts_per_tok=2",
+        "base_emb_dim=8",
+        "base_mlp_dim=8",
+        "base_moe_mlp_dim=8",
+        "dtype=float32",
+        "weight_dtype=float32",
+        "megablox=false",
+        "sparse_matmul=false",
+        "weight_sparsity_experts_only=true",
+        "scan_layers=false",
+        "per_device_batch_size=1",
+        "max_target_length=4",
+    )
+    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    x = jax.random.normal(jax.random.key(7), (jax.device_count(), 4, 8), jnp.float32)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      ref_moe = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          weight_dtype=jnp.float32,
+          dtype=jnp.float32,
+          rngs=nnx.Rngs(params=0),
+      )
+      qwix_moe = nnx.clone(ref_moe)
+      provider = quantizations.WeightSparsityProvider(
+          [
+              quantizations.WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+                  rhs_sparsity_rule=_RULE_2_4,
+                  op_names=("gmm",),
+              ),
+          ]
+      )
+      qwix_moe = qwix.quantize_model(qwix_moe, provider, x)
+
+      # Pre-sparsify ref_moe's routed experts along axis=1 (router gate stays dense).
+      for name in ("wi_0", "wi_1", "wo"):
+        param = getattr(ref_moe, name)
+        param.set_value(sparsity_utils.sparsify(param.get_value(), _RULE_2_4, axis=1))
+
+      @nnx.jit
+      def run_val_and_grad(mod, inp):
+        def loss_fn(m):
+          out, _, _ = m(inp)
+          return jnp.sum(out * out)
+
+        return nnx.value_and_grad(loss_fn)(mod)
+
+      actual_loss, actual_grads = run_val_and_grad(qwix_moe, x)
+      ref_loss, ref_grads = run_val_and_grad(ref_moe, x)
+
+    np.testing.assert_allclose(actual_loss, ref_loss, rtol=1e-5, atol=1e-5)
+    # Routed expert gradients match ref_moe on kept positions and are strictly zero on pruned positions.
+    for name in ("wi_0", "wi_1", "wo"):
+      keep = sparsity_utils.sparsify(getattr(qwix_moe, name).get_value(), _RULE_2_4, axis=1) != 0
+      g_actual = getattr(actual_grads, name).get_value()
+      g_ref = getattr(ref_grads, name).get_value()
+      np.testing.assert_allclose(g_actual, jnp.where(keep, g_ref, 0.0), rtol=1e-5, atol=1e-5)
+    # Router gate gradient is unmasked and matches ref_moe identically.
+    np.testing.assert_allclose(
+        actual_grads.gate.kernel.get_value(), ref_grads.gate.kernel.get_value(), rtol=1e-5, atol=1e-5
+    )
 
 
 if __name__ == "__main__":

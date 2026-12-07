@@ -14,11 +14,13 @@
 
 """Quantization library."""
 
+import dataclasses
 import functools
 import json
 import math
 import qwix.pallas as qpl
 import re
+import warnings
 from typing import Any, ClassVar, Tuple, Sequence, Callable
 from dataclasses import dataclass
 
@@ -43,6 +45,7 @@ from flax.linen import fp8_ops
 import flax.linen as nn
 from flax import nnx
 from flax.nnx import variablelib
+
 # Support different packaging structures across environments even within
 # the same Qwix version identifier (imports from _src.utils vs _src).
 try:
@@ -70,6 +73,7 @@ from maxtext.configs.types import JAX_MX_QUANTIZATIONS, TeCommGemmOverlapPolicy
 from maxtext.common.common_types import Array, DType, Config, is_fp8_dtype, get_weight_dtype
 from maxtext.inference.kvcache import KVQuant
 from maxtext.utils import max_logging
+from maxtext.utils import sparsity_utils
 
 # Params used to define mixed precision quantization configs
 DEFAULT = "__default__"  # default config
@@ -1398,6 +1402,128 @@ class MultipassQtProvider(qwix.QtProvider):
 # (`decoder/cycles/.*` plus top-level `decoder/ple/.*`). `MultipassQtProvider` skips
 # activation-only `dot_general` calls inside matched modules. `model.mtp` is not matched.
 _DECODER_LAYER_MODULE_PATH = r"decoder/(.*layers.*|cycles/.*|ple/.*)"
+# Canonical regex for MoE routers and shared-expert gate projections kept unquantized/dense.
+_ROUTER_PROJ_MODULE_PATH = r".*/(gate(/linear)?|shared_expert_gate|router)$"
+
+
+@dataclass(frozen=True, kw_only=True)
+class WeightSparsityRule(qwix.QtRule):
+  """Qwix rule carrying an N:M weight sparsity rule for `WeightSparsityProvider`."""
+
+  rhs_sparsity_rule: sparsity_utils.NMSparsityRule | None = None
+
+
+def _apply_weight_sparsity_to_dot_operands(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    sparsity_rule: sparsity_utils.NMSparsityRule,
+) -> tuple[jax.Array, jax.Array]:
+  """Masks whichever dot operand is a model parameter along its contracting axis."""
+  (lhs_contracting, _), _ = dimension_numbers
+  lhs_is_param = flax_util.find_param(lhs) is not None
+  rhs_is_param = flax_util.find_param(rhs) is not None
+  if rhs_is_param and not lhs_is_param:
+    rhs = sparsity_utils.sparsify(rhs, sparsity_rule, dimension_numbers)
+  elif lhs_is_param and not rhs_is_param and lhs_contracting:
+    lhs_axis = max(dim % lhs.ndim for dim in lhs_contracting)
+    lhs = sparsity_utils.sparsify(lhs, sparsity_rule, axis=lhs_axis)
+  return lhs, rhs
+
+
+class WeightSparsityProvider(qwix.QtProvider):
+  """Qwix provider that masks weights with N:M sparsity along their contracting axis."""
+
+  def _init_rule(self, rule: qwix.QuantizationRule) -> WeightSparsityRule:
+    rule = super()._init_rule(rule)
+    if not isinstance(rule, WeightSparsityRule):
+      rule = WeightSparsityRule(**dataclasses.asdict(rule))
+    return rule
+
+  def dot_general(
+      self,
+      lhs: jax.Array,
+      rhs: jax.Array,
+      dimension_numbers: jax.lax.DotDimensionNumbers,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      *,
+      out_sharding=None,
+      **kwargs: Any,
+  ) -> jax.Array:
+    """Applies N:M sparsity to the weight operand before delegating to `jax.lax.dot_general`."""
+    rule, _ = self._get_current_rule_and_op_id("dot_general")
+    sparsity_rule = getattr(rule, "rhs_sparsity_rule", None)
+    if sparsity_rule is not None:
+      lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
+    return jax.lax.dot_general(
+        lhs,
+        rhs,
+        dimension_numbers,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        out_sharding=out_sharding,
+        **kwargs,
+    )
+
+  def einsum(
+      self,
+      einsum_str: str,
+      *operands: jax.Array,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      _dot_general: Callable[..., jax.Array] = jax.lax.dot_general,  # pylint: disable=invalid-name
+      out_sharding=None,
+      **kwargs: Any,
+  ) -> jax.Array:
+    """Applies N:M sparsity to the weight operand of a two-operand `jnp.einsum`.
+
+    Overrides `qwix.QtProvider.einsum` so rules opting into `op_names=("einsum",)`
+    mask model-parameter operands without invoking quantized dot-general kernels.
+    """
+    rule, _ = self._get_current_rule_and_op_id("einsum")
+    sparsity_rule = getattr(rule, "rhs_sparsity_rule", None)
+    if sparsity_rule is None:
+      return jnp.einsum(
+          einsum_str,
+          *operands,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          _dot_general=_dot_general,
+          out_sharding=out_sharding,
+          **kwargs,
+      )
+    if len(operands) != 2:
+      raise ValueError(f"Unsupported einsum format: {einsum_str=} {operands=}")
+
+    def custom_dot_general(
+        lhs,
+        rhs,
+        dimension_numbers,
+        precision=None,
+        preferred_element_type=None,
+        **dot_kwargs,
+    ):
+      lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
+      return _dot_general(
+          lhs,
+          rhs,
+          dimension_numbers,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          **dot_kwargs,
+      )
+
+    with jax.disable_jit():
+      return jnp.einsum(
+          einsum_str,
+          *operands,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          _dot_general=custom_dot_general,
+          out_sharding=out_sharding,
+          **kwargs,
+      )
 
 
 def _get_router_proj_unquantized_rule() -> qwix.QtRule:
@@ -1412,7 +1538,7 @@ def _get_router_proj_unquantized_rule() -> qwix.QtRule:
   placed before broader layer catch-all rules (e.g., `_DECODER_LAYER_MODULE_PATH`).
   """
   return qwix.QtRule(
-      module_path=r".*/(gate(/linear)?|shared_expert_gate|router)$",
+      module_path=_ROUTER_PROJ_MODULE_PATH,
       weight_qtype=None,
       act_qtype=None,
       bwd_qtype=None,
@@ -1424,6 +1550,148 @@ def _drhs_grad_calibration_override(config: Config) -> dict:
   """Qwix DotGeneralQtConfig override for the weight-gradient arm's cotangent calibration (see types.py)."""
   m = getattr(config, "drhs_grad_quantization_calibration_method", None)
   return {"drhs_grad_calibration_method": m} if m else {}
+
+
+def _decoder_layers_module_path(config: Config) -> str:
+  """Returns the Qwix module path regex for the decoder layers selected by `weight_sparsity_layers`.
+
+  Covers both legacy unscanned layers (`decoder/layers_<i>/...`) and m3
+  unscanned layers (`decoder/layers/<i>/...`). When `weight_sparsity_layers` is
+  empty, matches decoder layer stacks while excluding top-level `decoder/ple/...`.
+  """
+  sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+  if sparse_indices is None:
+    return "decoder/.*layers.*"
+  return f"decoder/layers[_/]({'|'.join(str(i) for i in sparse_indices)})/.*"
+
+
+def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
+  """Returns Qwix rules for weight-only N:M sparsity without quantization.
+
+  Weights of the selected decoder layers are masked along their contracting
+  axis on every forward pass (see `WeightSparsityRule.rhs_sparsity_rule`); the
+  step schedule fields (`weight_sparsity_start_step` and
+  `weight_sparsity_update_step`) only apply to the fp8_full SparsityModule path.
+  MoE expert kernels ("gmm") are masked in `moe.py`. The router is never
+  sparsified.
+  """
+  sparsity_rule = sparsity_utils.NMSparsityRule(
+      n=config.weight_sparsity_n,
+      m=config.weight_sparsity_m,
+  )
+  # DenseGeneral uses `dot_general` and MoE experts are masked via the `gmm` rule in
+  # `moe.py`; `einsum` is intentionally omitted here so activation-only einsums in
+  # attention/MoE are not intercepted under `jax.disable_jit()`.
+  op_names = ("gmm",) if config.weight_sparsity_experts_only else ("dot_general", "gmm")
+  return [
+      WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule())),
+      WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+          module_path=_decoder_layers_module_path(config),
+          weight_qtype=None,
+          act_qtype=None,
+          bwd_qtype=None,
+          rhs_sparsity_rule=sparsity_rule,
+          op_names=op_names,
+      ),
+  ]
+
+
+@functools.lru_cache(maxsize=64)
+def _get_cached_sparsify_jit(
+    rule: sparsity_utils.NMSparsityRule,
+    axis: int,
+    out_sharding: jax.sharding.Sharding | None,
+) -> Callable[[jax.Array], jax.Array]:
+  """Returns a cached jitted N:M sparsifier keyed by `(rule, axis, out_sharding)`."""
+  fn = functools.partial(sparsity_utils.sparsify, how=rule, axis=axis)
+  if out_sharding is None:
+    return jax.jit(fn)
+  return jax.jit(fn, out_shardings=out_sharding)
+
+
+def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
+  """Zeroes pruned weights of an unscanned model in place with N:M sparsity.
+
+  Applies the same masks as weight-only sparsity training
+  (`_get_weight_only_sparsity_rules`): dense kernels of the selected decoder
+  layers are masked along their innermost contracting axis, 3D MoE expert
+  kernels ([E, in, out]) along axis 1, and routers/shared-expert gates are
+  skipped. Starting from pruned weights keeps the masks stable early in
+  training. Only call this for the model being trained (e.g. the distillation
+  student), never for a frozen teacher.
+
+  Args:
+    model: The model whose weights are sparsified in place.
+    config: The model's config.
+
+  Returns:
+    The number of sparsified kernels.
+  """
+  if config.quantization or not (config.weight_sparsity_n and config.weight_sparsity_m):
+    return 0
+  if config.scan_layers:
+    max_logging.log(
+        "Skipping initial weight sparsification for scanned layers; weights are still masked in every forward pass."
+    )
+    return 0
+  sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+  rule = sparsity_utils.NMSparsityRule(n=config.weight_sparsity_n, m=config.weight_sparsity_m)
+  router_re = re.compile(_ROUTER_PROJ_MODULE_PATH)
+
+  def _sparsify_param(param: nnx.Param, axis: int) -> None:
+    value = param.get_value()
+    raw_sharding = getattr(value, "sharding", None)
+    sharding = raw_sharding if isinstance(raw_sharding, jax.sharding.Sharding) else None
+    sparsified = _get_cached_sparsify_jit(rule, axis, sharding)(value)
+    param.set_value(sparsified)
+
+  count = 0
+  for path, module in nnx.iter_graph(model):
+    module_path = "/".join(str(p) for p in path)
+    match = re.search(r"(^|/)decoder/layers[_/](\d+)(/|$)", module_path)
+    if match is None or (sparse_indices is not None and int(match.group(2)) not in sparse_indices):
+      continue
+    if router_re.search(module_path):
+      continue
+    expert_params = [getattr(module, name, None) for name in ("wi_0", "wi_1", "wo")]
+    prefused_expert_params = [getattr(module, name, None) for name in ("wi", "wo")]
+    if all(isinstance(p, nnx.Param) for p in expert_params):
+      for param in expert_params:
+        if param.get_value().ndim != 3:
+          raise ValueError(
+              f"Expected 3D [E, in, out] expert kernel at {module_path}, got shape {param.get_value().shape}."
+          )
+        _sparsify_param(param, axis=1)
+        count += 1
+    elif all(isinstance(p, nnx.Param) for p in prefused_expert_params):
+      for param in prefused_expert_params:
+        if param.get_value().ndim != 3:
+          raise ValueError(
+              f"Expected 3D [E, in, out] expert kernel at {module_path}, got shape {param.get_value().shape}."
+          )
+        _sparsify_param(param, axis=1)
+        count += 1
+    elif not config.weight_sparsity_experts_only and isinstance(getattr(module, "kernel", None), nnx.Param):
+      contracting_axes = getattr(module, "axis", None)
+      if contracting_axes is None:
+        if not isinstance(module, nnx.Linear):
+          continue
+        axis = 0
+      else:
+        axis = (len(contracting_axes) if isinstance(contracting_axes, (tuple, list)) else 1) - 1
+      _sparsify_param(module.kernel, axis=axis)
+      count += 1
+  if count == 0:
+    warnings.warn(
+        f"apply_initial_weight_sparsity matched 0 kernels for "
+        f"weight_sparsity_layers={config.weight_sparsity_layers!r}, "
+        f"weight_sparsity_experts_only={config.weight_sparsity_experts_only}.",
+        stacklevel=2,
+    )
+  max_logging.log(
+      f"Applied initial {config.weight_sparsity_n}:{config.weight_sparsity_m} weight sparsity to {count} kernels."
+  )
+  return count
 
 
 def get_fp8_full_qwix_rule_w_sparsity(config: Config):
@@ -1570,6 +1838,8 @@ def get_quantization_rule(config: Config):
       )
 
     case "":
+      if getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None):
+        return _get_weight_only_sparsity_rules(config)
       return None
 
 
@@ -1584,13 +1854,17 @@ def get_qt_provider(config):
       return NvidaFp8Provider(get_quantization_rule(config))
     case "fp8_nanoo":
       return NANOOFp8Provider(get_quantization_rule(config))
+    case "":
+      if getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None):
+        return WeightSparsityProvider(get_quantization_rule(config))
   return None
 
 
 def maybe_quantize_model(model, config):
   """Quantize the model if quantization is enabled."""
   # Batch split is not using Qwix's interception feature but manual plumbing
-  if config.quantization and config.use_qwix_quantization and not config.use_batch_split_schedule:
+  has_sparsity = bool(getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None))
+  if (config.quantization or has_sparsity) and config.use_qwix_quantization and not config.use_batch_split_schedule:
     quantization_provider = get_qt_provider(config)
     if quantization_provider:
       input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
