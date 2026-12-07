@@ -473,12 +473,15 @@ class KVCache(BaseCache):
     """
 
     assert not self.kv_quant, "Not support kv_quant now."
+    # The chunk length comes from the chunk itself: `Attention.init_kv_caches` builds the cache with a placeholder
+    # `key_seq_len = value_seq_len = 1`, which is not the chunk length.
+    key_seq_len, value_seq_len = key.shape[1], value.shape[1]
     if decoder_segment_ids is not None:
       _, segment_id_seq_len = decoder_segment_ids.shape
-      assert self.key_seq_len == segment_id_seq_len, f"{self.key_seq_len=}, {segment_id_seq_len=} should match."
+      assert key_seq_len == segment_id_seq_len, f"{key_seq_len=}, {segment_id_seq_len=} should match."
 
     assert key.dtype == value.dtype, "Key and Value Dtypes should match."
-    assert self.key_seq_len == self.value_seq_len, f"{self.key_seq_len=}, {self.value_seq_len=} should match."
+    assert key_seq_len == value_seq_len, f"{key_seq_len=}, {value_seq_len=} should match."
 
     next_pos = 0
     if previous_chunk is not None:
@@ -534,13 +537,13 @@ class KVCache(BaseCache):
     needed_prefill_key_value = jax.lax.dynamic_slice_in_dim(
         cached_prefill_key_vars[0].get_value(),
         start_index=0,
-        slice_size=(next_pos + self.key_seq_len),
+        slice_size=(next_pos + key_seq_len),
         axis=cache_seq_axis,
     )
     needed_prefill_value_value = jax.lax.dynamic_slice_in_dim(
         cached_prefill_value_vars[0].get_value(),
         start_index=0,
-        slice_size=(next_pos + self.value_seq_len),
+        slice_size=(next_pos + value_seq_len),
         axis=cache_seq_axis,
     )
     needed_segment_id = None
@@ -667,9 +670,13 @@ class KVCache(BaseCache):
         new_token_locations[ar_cache_batch_axis] = i
         return val.at[tuple(cache_locations)].set(one_token_value_shaped_for_cache[tuple(new_token_locations)])
 
-      cached_key[...] = jax.lax.fori_loop(0, one_token_key_shaped_for_cache.shape[0], key_body, cached_key[...], unroll=8)
+      # Loop over the batch rows: the token is already in ar_cache_axis_order, where axis 0 is not the batch axis
+      # (default "1,2,0,3": axis 0 is the length-1 sequence axis, so only row 0 was written).
+      cached_key[...] = jax.lax.fori_loop(
+          0, one_token_key_shaped_for_cache.shape[ar_cache_batch_axis], key_body, cached_key[...], unroll=8
+      )
       cached_value[...] = jax.lax.fori_loop(
-          0, one_token_value_shaped_for_cache.shape[0], value_body, cached_value[...], unroll=8
+          0, one_token_value_shaped_for_cache.shape[ar_cache_batch_axis], value_body, cached_value[...], unroll=8
       )
 
     else:

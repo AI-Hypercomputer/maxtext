@@ -450,8 +450,11 @@ def deepstack_process(hidden_states, bidirectional_mask, visual_embeds):
   """
   # Expand mask to [batch, seq_len, 1] for broadcasting
   mask_expanded = bidirectional_mask[:, :, jnp.newaxis]
+  # Several images per text row arrive as (batch * num_images, tokens, hidden): flatten per text row like
+  # merge_mm_embeddings does, so row b reads its own visual tokens in order.
+  visual_embeds = visual_embeds.reshape(hidden_states.shape[0], -1, visual_embeds.shape[-1])
   # Use cumsum to map each True position in mask to its index in visual_embeds
-  visual_token_idx = jnp.cumsum(bidirectional_mask, axis=1) - 1  # [batch, seq_len], 0-indexed
+  visual_token_idx = jnp.clip(jnp.cumsum(bidirectional_mask, axis=1) - 1, 0, visual_embeds.shape[1] - 1)
 
   # Gather visual tokens: for each position, get the corresponding visual token
   batch_idx = jnp.arange(hidden_states.shape[0])[:, jnp.newaxis]  # [batch, 1]
@@ -2681,6 +2684,13 @@ class NNXDecoder(nnx.Module):
     if cfg.decoder_block in {DecoderBlockType.GEMMA3, DecoderBlockType.GEMMA4}:
       layer_kwargs["bidirectional_mask"] = bidirectional_mask
 
+    # Deepstack features cover image AND video tokens (models.py aligns them to this union mask).
+    deepstack_mask = None
+    if multimodal_input is not None:
+      for m in (multimodal_input.bidirectional_mask, multimodal_input.bidirectional_mask_video):
+        if m is not None:
+          deepstack_mask = (m != 0) if deepstack_mask is None else (deepstack_mask | (m != 0))
+
     if attention_metadata is not None:
       layer_kwargs["attention_metadata"] = attention_metadata
 
@@ -3182,8 +3192,8 @@ class NNXDecoder(nnx.Module):
 
           if deepstack_visual_embeds is not None and lyr < len(deepstack_visual_embeds):
             visual_embeds = deepstack_visual_embeds[lyr]
-            if bidirectional_mask is not None and visual_embeds is not None:
-              y = deepstack_process(y, bidirectional_mask, visual_embeds)
+            if deepstack_mask is not None and visual_embeds is not None:
+              y = deepstack_process(y, deepstack_mask, visual_embeds)
 
     assert isinstance(y, jax.Array)
 

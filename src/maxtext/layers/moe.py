@@ -2757,7 +2757,7 @@ class RoutedMoE(nnx.Module):
           return take_along_last_axis_dense_vjp(scores, gather_indices, scores.shape[-1])
         return jnp.take_along_axis(scores, gather_indices, axis=-1)
 
-      if self.config.decoder_block == ctypes.DecoderBlockType.GEMMA4:
+      if self.config.decoder_block in (ctypes.DecoderBlockType.GEMMA4, ctypes.DecoderBlockType.QWEN3_MOE):
         router_probs = jax.nn.softmax(gate_logits.astype(jnp.float32), axis=-1)
         top_k_weights = _gather_weights(router_probs).astype(self.dtype)
       elif fallback_capacity > 0 and pre_bias_logits is not None and (self.is_hash_routing or is_deepseek_v3_routing):
@@ -2790,7 +2790,10 @@ class RoutedMoE(nnx.Module):
       # NOTE: deepseek2 has a different pattern
       elif _uses_deepseek_routing(self.config.model_name, self.config.decoder_block):
         top_k_weights, top_k_indices = self.deepseek_routing(gate_logits, pre_bias_logits)
-      elif self.config.decoder_block == ctypes.DecoderBlockType.GEMMA4:
+      elif self.config.decoder_block in (ctypes.DecoderBlockType.GEMMA4, ctypes.DecoderBlockType.QWEN3_MOE):
+        # Gemma 4 and Qwen3-MoE (HF Qwen3MoeTopKRouter): softmax over ALL experts, then top-k, then (optionally,
+        # norm_topk_prob) renormalise. A softmax over only the k selected logits always sums to one, which makes
+        # norm_topk_prob a no-op and differs from the reference when norm_topk_prob is false.
         router_probs = jax.nn.softmax(gate_logits.astype(jnp.float32), axis=-1)
         if getattr(self.config, "moe_routing_index_math", "sort") == "count":
           top_k_indices = topk_indices_by_argmax(gate_logits, self.num_experts_per_tok)
@@ -2836,7 +2839,11 @@ class RoutedMoE(nnx.Module):
       if valid_token_mask is not None:
         top_k_weights = top_k_weights * valid_token_mask
     else:
-      if self.config.decoder_block not in (ctypes.DecoderBlockType.LLAMA4, ctypes.DecoderBlockType.GEMMA4):
+      if self.config.decoder_block not in (
+          ctypes.DecoderBlockType.LLAMA4,
+          ctypes.DecoderBlockType.GEMMA4,
+          ctypes.DecoderBlockType.QWEN3_MOE,
+      ):
         if valid_token_mask is not None:
           # Padding must stay out of the softmax denominator or it rescales the
           # real slots. Large-negative, not -inf: a fully-padded token would be NaN.
@@ -7732,7 +7739,8 @@ class RoutedMoE(nnx.Module):
 
     # Check if the model architecture intrinsically renormalizes weights
     renormalize = self.config.norm_topk_prob or (
-        self.config.decoder_block not in (ctypes.DecoderBlockType.LLAMA4, ctypes.DecoderBlockType.GEMMA4)
+        self.config.decoder_block
+        not in (ctypes.DecoderBlockType.LLAMA4, ctypes.DecoderBlockType.GEMMA4, ctypes.DecoderBlockType.QWEN3_MOE)
     )
 
     if native_w1_scale is not None and native_w2_scale is not None:

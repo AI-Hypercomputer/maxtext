@@ -1028,6 +1028,8 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
     first_generated_tokens = jnp.concatenate(first_generated_tokens, axis=0)
     if self.config.return_log_prob:
       token_logps = jnp.concatenate(token_logps, axis=0)  # pyrefly: ignore[bad-argument-type]
+    else:
+      token_logps = jnp.zeros(first_generated_tokens.shape, dtype=jnp.float32)
 
     all_valid = jnp.ones((num_samples, 1), dtype=jnp.int8)
     generated_tokens = jnp.zeros((num_samples, 1), dtype=jnp.int32)
@@ -1054,6 +1056,8 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         "next_pos": next_pos,
         "generated_tokens": generated_tokens,
         "tokens": first_generated_tokens,
+        # read by bulk_insert (same as _prefill_jit's "token_logp")
+        "token_logp": token_logps,
     }, result
 
   @functools.partial(
@@ -1154,7 +1158,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
       if self.config.return_log_prob:
         token_logp = inference_utils.log_prob_of_chosen_token(selected_logits, first_generated_token)
       else:
-        token_logp = None
+        token_logp = jnp.zeros(first_generated_token.shape, dtype=jnp.float32)
       result = engine_api.ResultTokens(
           data=jnp.concatenate((first_generated_token, all_valid, generated_tokens), axis=1),
           # Tokens are shape [batch, speculations], so when we concatenate
@@ -1174,6 +1178,8 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
           "next_pos": next_pos,
           "generated_tokens": generated_tokens,
           "tokens": first_generated_token,
+          # read by insert_partial (same as _prefill_jit's "token_logp")
+          "token_logp": token_logp,
       }, result
 
     prefill_results = defaultdict(list)
@@ -1386,7 +1392,8 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
           ## copy prefill cachce
           full_cache = jax.lax.dynamic_update_index_in_dim(full_cache, partial_cache, slot, batch_idx)
         elif path_key == "cached_ar_lengths":
-          full_cache = full_cache.at[slot].set(0)
+          # index the batch axis (scanned layers stack the per-row lengths as [layers, batch])
+          full_cache = full_cache.at[(slice(None),) * batch_idx + (slot,)].set(0)
         elif path_key in [
             "cached_prefill_key",
             "cached_prefill_value",
@@ -1504,7 +1511,8 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         full_cache = jax.lax.dynamic_update_index_in_dim(full_cache, partial_cache, slot, batch_idx)
         return full_cache
       elif path_key == "cached_ar_lengths":
-        return full_cache.at[slot].set(0)
+        # index the batch axis (scanned layers stack the per-row lengths as [layers, batch])
+        return full_cache.at[(slice(None),) * batch_idx + (slot,)].set(0)
       elif path_key in [
           "cached_prefill_key",
           "cached_prefill_value",
@@ -1627,44 +1635,49 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         # Direct batch slot index overwrite for fixed-size metadata trackers
         return jax.lax.dynamic_update_index_in_dim(full_cache, partial_cache, slot, batch_idx)
 
+      def slice_prompt(partial_cache, seq_axis):
+        # Pad with `seq_len` zeros so that `dynamic_slice` never clamps the start: without the padding, a prompt
+        # whose `start_idx + seq_len` exceeds the packed length (not only the last one) would get the slice
+        # `[capacity - seq_len, capacity)`, i.e. the previous prompt's K/V and segment run.
+        pad_shape = list(partial_cache.shape)
+        pad_shape[seq_axis] = seq_len
+        partial_cache = jnp.concatenate([partial_cache, jnp.zeros(pad_shape, dtype=partial_cache.dtype)], axis=seq_axis)
+        return jax.lax.dynamic_slice_in_dim(partial_cache, start_idx, seq_len, axis=seq_axis)
+
+      # Scanned layers stack the caches along a leading layer axis: shapes come from the decode-state annotations.
+      seq_axis = -1
+      if "cache_sequence" in annotations:
+        seq_axis = annotations.index("cache_sequence")
+      elif "cache_scale_sequence" in annotations:
+        seq_axis = annotations.index("cache_scale_sequence")
       if path_key == "cache_ar_segment_id":
         ### goal: zero this out in case there is existing data
-        zeros = jnp.zeros((1, self.config.max_target_length - self.config.max_prefill_predict_length), dtype=jnp.int32)
+        s = list(full_cache.shape)
+        s[batch_idx] = 1
+        zeros = jnp.zeros(tuple(s), dtype=full_cache.dtype)
         return jax.lax.dynamic_update_index_in_dim(full_cache, zeros, slot, batch_idx)
       elif path_key == "cache_prefill_segment_id":
-        zeros = jnp.zeros((1, self.config.max_prefill_predict_length), dtype=jnp.int32)
+        s = list(full_cache.shape)
+        s[batch_idx] = 1
+        zeros = jnp.zeros(tuple(s), dtype=full_cache.dtype)
         ## zero out in case prefill cache is too small to cover
         full_cache = jax.lax.dynamic_update_index_in_dim(full_cache, zeros, slot, batch_idx)
-        # In case partial_cache is too small to slice at the given index, pad it with an extra seqlen
-        if i == num_prompts - 1:
-          pad = jnp.zeros((1, seq_len), dtype=int)
-          partial_cache = jnp.concatenate([partial_cache, pad], axis=1)
         ## copy prefill cache
-        partial_cache = jax.lax.dynamic_slice(partial_cache, (0, start_idx), (1, seq_len))
-        partial_cache = (partial_cache == partial_cache[0, 0]).astype(int)
+        partial_cache = slice_prompt(partial_cache, seq_axis)
+        first = jax.lax.slice_in_dim(partial_cache, 0, 1, axis=seq_axis)
+        partial_cache = (partial_cache == first).astype(full_cache.dtype)
         full_cache = jax.lax.dynamic_update_index_in_dim(full_cache, partial_cache, slot, batch_idx)
         return full_cache
       elif path_key == "cached_ar_lengths":
-        return full_cache.at[slot].set(0)
+        # index the batch axis (scanned layers stack the per-row lengths as [layers, batch])
+        return full_cache.at[(slice(None),) * batch_idx + (slot,)].set(0)
       elif path_key in [
           "cached_prefill_key",
           "cached_prefill_value",
           "cached_prefill_key_scale",
           "cached_prefill_value_scale",
       ]:
-        seqlen_index = self.config.prefill_cache_axis_order.split(",").index("1")
-        start_indices = [0, 0, 0, 0]
-        start_indices[seqlen_index] = start_idx
-        slice_size = list(partial_cache.shape)
-        slice_size[seqlen_index] = seq_len
-
-        slice_size = tuple(slice_size)
-        # Same as in prefill_segment_id processing
-        if i == num_prompts - 1:
-          pad = jnp.zeros(slice_size, dtype=partial_cache.dtype)
-          partial_cache = jnp.concatenate([partial_cache, pad], axis=seqlen_index)
-        partial_cache = jax.lax.dynamic_slice(partial_cache, start_indices, slice_size)
-
+        partial_cache = slice_prompt(partial_cache, seq_axis)
         return jax.lax.dynamic_update_index_in_dim(full_cache, partial_cache, slot, batch_idx)
       elif path_key in ["recurrent_state", "conv_state"]:
         # SSM states are the "final state" after prefill, so we just overwrite the slot.

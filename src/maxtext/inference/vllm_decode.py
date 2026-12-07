@@ -47,6 +47,7 @@ from maxtext.utils import lora_utils
 from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+import numpy as np
 import transformers
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout.vllm_rollout import VllmRollout
@@ -81,13 +82,53 @@ def build_chat_messages(config: Config) -> list[dict[str, Any]]:
   if config.system_prompt:
     messages.append({"role": "system", "content": config.system_prompt})
 
-  if config.use_multimodal and config.image_path:
-    content = [{"type": "image"} for _ in config.image_path.split(",")]
+  if config.use_multimodal and (config.image_path or config.video_path):
+    content = [{"type": "image"} for _ in config.image_path.split(",")] if config.image_path else []
+    if config.video_path:
+      content.extend({"type": "video"} for _ in config.video_path.split(","))
     content.append({"type": "text", "text": config.prompt})
     messages.append({"role": "user", "content": content})
   else:
     messages.append({"role": "user", "content": config.prompt})
   return messages
+
+
+def load_video_for_vllm(video_path: str) -> tuple[np.ndarray, dict[str, Any]]:
+  """Decodes a video into the (frames, metadata) pair that vLLM's video processors take.
+
+  Every frame is returned and frame sampling is left to the model's HF video processor (do_sample_frames), so the
+  prompt layout (number of temporal steps, timestamps) is the one the reference implementation builds for the file.
+
+  Args:
+    video_path: Local path of the video.
+
+  Returns:
+    RGB uint8 frames of shape (num_frames, height, width, 3) and the video metadata.
+  """
+  import cv2  # pylint: disable=import-outside-toplevel
+
+  capture = cv2.VideoCapture(video_path)
+  try:
+    fps = float(capture.get(cv2.CAP_PROP_FPS))
+    frames = []
+    while True:
+      has_frame, frame = capture.read()
+      if not has_frame:
+        break
+      frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+  finally:
+    capture.release()
+  if not frames or fps <= 0:
+    raise ValueError(f"Could not decode any frame from video_path={video_path}.")
+  metadata = {
+      "total_num_frames": len(frames),
+      "fps": fps,
+      "duration": len(frames) / fps,
+      "video_backend": "opencv",
+      "frames_indices": list(range(len(frames))),
+      "do_sample_frames": True,
+  }
+  return np.stack(frames), metadata
 
 
 def create_vllm_llm(config: Config, **overrides: Any) -> LLM:
@@ -193,10 +234,15 @@ def decode_with_vllm(config: Config) -> None:
 
   max_prompt_length = max(len(tokenizer.encode(p)) for p in prompts)
 
+  multi_modal_data = {}
   if config.use_multimodal and config.image_path:
     images = [mm_utils.load_image_from_path(path.strip()) for path in config.image_path.split(",")]
-    image_data = images[0] if len(images) == 1 else images
-    prompts = [{"prompt": prompts[0], "multi_modal_data": {"image": image_data}}]
+    multi_modal_data["image"] = images[0] if len(images) == 1 else images
+  if config.use_multimodal and config.video_path:
+    videos = [load_video_for_vllm(path.strip()) for path in config.video_path.split(",")]
+    multi_modal_data["video"] = videos[0] if len(videos) == 1 else videos
+  if multi_modal_data:
+    prompts = [{"prompt": prompts[0], "multi_modal_data": multi_modal_data}]
   max_tokens_to_generate = config.max_target_length - max_prompt_length
   if max_tokens_to_generate <= 0:
     raise ValueError(

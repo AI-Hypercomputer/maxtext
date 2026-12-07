@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Model config for Qwen3-235B-A22B
+# Model config for Qwen/Qwen3-235B-A22B-Thinking-2507
 
 # Core Architectural Parameters
 decoder_block: "qwen3_moe"
@@ -35,6 +35,8 @@ load_balance_loss_weight: 0.001
 norm_topk_prob: true
 
 # RoPE Settings
+# rope_theta of the Thinking-2507 release. The original Qwen/Qwen3-235B-A22B uses 1_000_000: set rope_max_timescale to that
+# value when converting or loading the original checkpoint.
 rope_max_timescale: 5000000
 
 # General Model Settings

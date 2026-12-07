@@ -37,12 +37,13 @@ from maxtext.integration.vllm.maxtext_vllm_adapter.adapter import MaxTextForCaus
 from maxtext.integration.vllm.maxtext_vllm_adapter.multimodal import get_multimodal_handler
 
 
-def _config(prompt: str, system_prompt: str, use_multimodal: bool = False, image_path: str = ""):
+def _config(prompt: str, system_prompt: str, use_multimodal: bool = False, image_path: str = "", video_path: str = ""):
   return types.SimpleNamespace(
       prompt=prompt,
       system_prompt=system_prompt,
       use_multimodal=use_multimodal,
       image_path=image_path,
+      video_path=video_path,
   )
 
 
@@ -92,6 +93,29 @@ class MultimodalChatMessagesTest(unittest.TestCase):
                 ],
             }
         ],
+    )
+
+  def test_multimodal_content_puts_videos_after_images_and_before_text(self):
+    messages = build_chat_messages(_config("Describe.", "", True, "first.jpg", "clip.mp4"))
+    self.assertEqual(
+        messages,
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "video"},
+                    {"type": "text", "text": "Describe."},
+                ],
+            }
+        ],
+    )
+
+  def test_video_only_content(self):
+    messages = build_chat_messages(_config("Describe.", "", True, "", "clip.mp4"))
+    self.assertEqual(
+        messages,
+        [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": "Describe."}]}],
     )
 
 

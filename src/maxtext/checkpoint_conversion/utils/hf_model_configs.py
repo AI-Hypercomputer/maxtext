@@ -566,6 +566,24 @@ qwen3_4b_config = transformers.Qwen3Config(
     torch_dtype="bfloat16",
 )
 
+# Qwen/Qwen3-4B-Thinking-2507 (and Qwen3-4B-Instruct-2507): same shapes as Qwen3-4B, but rope_theta 5e6 and
+# 262144 positions (hub config.json). The qwen3-4b-thinking-2507 yml uses rope_max_timescale 5000000.
+qwen3_4b_thinking_2507_config = transformers.Qwen3Config(
+    vocab_size=151936,
+    hidden_size=2560,
+    intermediate_size=9728,
+    num_hidden_layers=36,
+    num_attention_heads=32,
+    num_key_value_heads=8,
+    head_dim=128,
+    hidden_act="silu",
+    max_position_embeddings=262144,
+    rms_norm_eps=1.0e-6,
+    rope_theta=5000000.0,
+    tie_word_embeddings=True,
+    torch_dtype="bfloat16",
+)
+
 qwen3_8b_config = transformers.Qwen3Config(
     vocab_size=151936,
     hidden_size=4096,
@@ -2937,7 +2955,7 @@ HF_MODEL_CONFIGS = {
     "qwen3-1.7b-base": qwen3_1_7b_config,
     "qwen3-4b": qwen3_4b_config,
     "qwen3-4b-base": qwen3_4b_config,
-    "qwen3-4b-thinking-2507": qwen3_4b_config,
+    "qwen3-4b-thinking-2507": qwen3_4b_thinking_2507_config,
     "qwen3-8b": qwen3_8b_config,
     "qwen3-8b-base": qwen3_8b_config,
     "qwen3-14b": qwen3_14b_config,

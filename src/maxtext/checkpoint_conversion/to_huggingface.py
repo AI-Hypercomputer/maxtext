@@ -303,8 +303,12 @@ def _validate_or_update_architecture(hf_config, max_config, override: bool):
       if isinstance(mt_value, int):
         mt_value = mt_value * 2
 
-    # Special handling for Qwen3-MoE: hf.intermediate_size is the aggregated dense MLP dim, but mt.mlp_dim is dim per expert
+    # Special handling for Qwen3-MoE: hf.intermediate_size is the width of the dense MLP of `mlp_only_layers`, which
+    # these all-sparse models never build (mt.mlp_dim is the per-expert width, checked as moe_intermediate_size).
+    # It is not always num_experts_per_tok * moe_intermediate_size (Qwen3-Coder-480B-A35B: 8192 vs 8 * 2560).
     if "qwen3" in max_config.model_name and getattr(max_config, "num_experts", 0) > 1 and hf_attr == "intermediate_size":
+      if str(getattr(max_config, "decoder_block", "")).rsplit(".", maxsplit=1)[-1].lower() == "qwen3_moe":
+        continue
       mt_value = mt_value * getattr(max_config, "num_experts_per_tok", 1)
 
     # Handle vocab size padding
@@ -329,6 +333,27 @@ def _validate_or_update_architecture(hf_config, max_config, override: bool):
         setattr(target_cfg, hf_attr, mt_value)
       else:
         mismatches.append(f"{hf_attr} (HF={hf_value} vs MaxText={mt_value})")
+
+  # RoPE base: the exported config.json must carry the theta the MaxText model was trained with
+  # (rope_max_timescale). Checked for the Qwen3 dense / MoE default-RoPE models, whose HF config copies are reused
+  # across repos with different thetas (e.g. Qwen3-4B 1e6 vs Qwen3-4B-Thinking-2507 5e6).
+  if str(getattr(max_config, "decoder_block", "")).rsplit(".", maxsplit=1)[-1].lower() in ("qwen3", "qwen3_moe") and (
+      getattr(max_config, "rope_type", "default") == "default"
+  ):
+    rope_parameters = getattr(target_cfg, "rope_parameters", None) or {}
+    hf_theta = rope_parameters.get("rope_theta", getattr(target_cfg, "rope_theta", None))
+    mt_theta = getattr(max_config, "rope_max_timescale", None)
+    if hf_theta is not None and mt_theta is not None and abs(float(hf_theta) - float(mt_theta)) > 1e-6:
+      if override:
+        max_logging.log(
+            f"⚠️ Overwriting HF Config 'rope_theta': {hf_theta} -> {mt_theta} (from MaxText 'rope_max_timescale')"
+        )
+        if isinstance(getattr(target_cfg, "rope_parameters", None), dict):
+          target_cfg.rope_parameters["rope_theta"] = float(mt_theta)
+        else:
+          setattr(target_cfg, "rope_theta", float(mt_theta))
+      else:
+        mismatches.append(f"rope_theta (HF={hf_theta} vs MaxText rope_max_timescale={mt_theta})")
 
   if mismatches:
     error_msg = (

@@ -36,6 +36,7 @@ from maxtext.layers.encoders import AudioDecoder, AudioEncoder, VisionEncoder
 from maxtext.layers.multi_token_prediction import MultiTokenPredictionBlock
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.multimodal import processor as mm_processor
+from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import max_logging
 from maxtext.utils import sharding
 
@@ -222,6 +223,8 @@ class Transformer(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings: jax.Array | None = None,
       skip_lm_head: bool = False,
+      deepstack_visual_embeds: list[jax.Array] | None = None,
+      deepstack_visual_mask: jax.Array | None = None,
   ):
     """Applies the Zero-1 FSDP wrapped Transformer model.
 
@@ -244,6 +247,10 @@ class Transformer(nnx.Module):
       nnx_method: Method to call on the NNX module (optional).
       kv_caches: List of KV caches for each attention layer, used when invoking from vLLM (optional).
       attention_metadata: Mapping to store attention metadata, used when invoking from vLLM (optional).
+      deepstack_visual_embeds: Deepstack visual features of each layer, for callers that run the vision encoder
+        themselves and pass decoder_input_embeddings (optional). Each is [batch, num_visual_tokens, emb_dim].
+      deepstack_visual_mask: [batch, seq_len] mask of the tokens that deepstack_visual_embeds belong to
+        (optional).
 
     Returns:
       Logits from the Transformer model. Logits, hidden_state, kv_caches if called by vLLM.
@@ -254,14 +261,22 @@ class Transformer(nnx.Module):
           f" which is always {DECODING_ACTIVE_SEQUENCE_INDICATOR}."
       )
 
+    if deepstack_visual_embeds is not None:
+      if encoder_images is not None or encoder_videos is not None:
+        raise ValueError("Cannot pass both precomputed deepstack_visual_embeds and raw encoder_images/encoder_videos.")
+      if deepstack_visual_mask is None:
+        raise ValueError("deepstack_visual_mask is required when passing precomputed deepstack_visual_embeds.")
+
     bidirectional_mask_image = None
     bidirectional_mask_video = None
     image_embeddings = None
     video_embeddings = None
     audio_embeddings = None
-    deepstack_visual_embeds = None
+    # deepstack_visual_embeds stays as passed: callers that run the vision encoder themselves (vLLM) provide it.
+    deepstack_image = None
+    deepstack_video = None
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
-      image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+      image_embeddings, deepstack_image = self.vision_encoder(  # pyrefly: ignore[not-callable]
           input_images=encoder_images, deterministic=not enable_dropout
       )
       bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
@@ -269,7 +284,7 @@ class Transformer(nnx.Module):
       )
 
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_videos is not None:
-      video_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+      video_embeddings, deepstack_video = self.vision_encoder(  # pyrefly: ignore[not-callable]
           input_images=encoder_videos,
           input_masks=encoder_video_masks,
           video_grid_thw=encoder_video_grid_thw,
@@ -278,6 +293,13 @@ class Transformer(nnx.Module):
       encoder_video_masks = mm_processor.downsample_video_mask_to_tokens(encoder_video_masks, self.config)
       bidirectional_mask_video = mm_processor.get_bidirectional_mask_vision(
           self.config, decoder_input_tokens, is_video=True
+      )
+
+    if deepstack_image is not None or deepstack_video is not None:
+      # Deepstack features of all images and videos, aligned with the visual tokens of each text row (several
+      # images per row, image + video rows and padded video tokens included), as HF builds `visual_pos_masks`.
+      deepstack_visual_embeds = mm_utils.align_deepstack_features(
+          deepstack_image, bidirectional_mask_image, deepstack_video, bidirectional_mask_video, encoder_video_masks
       )
 
     if getattr(self.config, "use_multimodal", False) and encoder_audios is not None and self.audio_encoder is not None:
@@ -300,6 +322,10 @@ class Transformer(nnx.Module):
           bidirectional_mask=bidirectional_mask_image,
           bidirectional_mask_video=bidirectional_mask_video,
       )
+    elif deepstack_visual_mask is not None:
+      # The caller already merged the modality embeddings, so the decoder only needs to know where to add the
+      # deepstack features.
+      multimodal_input = MultimodalInput(bidirectional_mask=deepstack_visual_mask)
 
     # With mtp_reuse_input_embedding, look up the token embeddings once here; the MTP block shifts them instead of
     # looking up the shifted tokens again, and the embedding table gets a single gradient.
