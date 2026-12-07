@@ -1,0 +1,44 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Benchmark of multimodal SFT on examples of mixed shape: text of 16 to 1024 tokens, 1 to 3 images of different sizes.
+# Same synthetic pipeline as sft-vision-synthetic.yml (no dataset, only a tokenizer_path to set), which trains on
+# examples of one shape instead. Sequences are padded to max_target_length and examples to max_num_images_per_example
+# images, so compare runs by useful tokens per second and pad fraction rather than by TFLOP/s alone.
+#
+# Examples are a function of (data_shuffle_seed, example index): runs with the same settings train on the same
+# examples, and with synthetic_independent_streams changing one range below leaves the other attributes unchanged.
+base_config: "post_train/sft-vision-synthetic.yml"
+
+max_target_length: 2048
+
+# Completion length in tokens, log-uniform: as many examples between 16 and 128 tokens as between 128 and 1024.
+# The largest example (prompt, images and completion) must fit in max_target_length: with more images, or a model
+# with more tokens per image, lower the text length or raise max_target_length. For longer text, override both, e.g.
+# max_target_length=32768 synthetic_text_length_range=[16,31000] (with a per_device_batch_size that fits).
+synthetic_text_length_range: [16, 1024]
+synthetic_text_length_distribution: "log_uniform"
+
+synthetic_num_images_per_example_range: [1, 3]
+max_num_images_per_example: 3
+# Source sizes in pixels; the model's image preprocessing resizes them.
+synthetic_image_height_range: [224, 1080]
+synthetic_image_width_range: [224, 1920]
+
+synthetic_independent_streams: true
+
+# The pipeline reads up to grain_prefetch_buffer_size batches ahead and holds them in host memory, preprocessed images
+# included: about 0.35 GB per batch of 16 examples with 3 image slots (Gemma 4). The default of 500 batches would
+# take about 175 GB; training consumes a batch every few seconds, so a few batches ahead are enough.
+grain_prefetch_buffer_size: 8

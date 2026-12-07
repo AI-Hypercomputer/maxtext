@@ -23,6 +23,7 @@ from absl.testing import absltest
 import jax
 import jax.numpy as jnp
 from maxtext.common import metric_logger as metric_logger_module
+from maxtext.common.data_loader import DataLoadTiming
 from maxtext.common.metric_logger import MetadataKey
 from maxtext.common.metric_logger import MetricLogger
 import numpy as np
@@ -572,6 +573,195 @@ class MetricLoggerHostMaterializationTest(unittest.TestCase):
     self.assertAlmostEqual(cum["eval/total_weights"], 3.0, places=5)
     self.assertAlmostEqual(cum["eval/moe_lb_loss"], 0.2, places=5)
     self.assertAlmostEqual(cum["eval/z_loss"], 0.05, places=5)
+
+
+class TokenEfficiencyMetricsTest(unittest.TestCase):
+  """perf/pad_fraction, perf/trained_fraction, useful tokens/s and the data-load timings of a train step."""
+
+  def _make_logger(self, num_target_devices=4):
+    logger = MetricLogger.__new__(MetricLogger)  # skip __init__
+    logger.config = SimpleNamespace(
+        rampup_end_step=0,
+        hide_profiler_step_metric=False,
+        num_experts=1,
+        mtp_num_layers=0,
+        use_indexer=False,
+        abort_on_nan_loss=False,
+        abort_on_inf_loss=False,
+        enable_tensorboard=False,
+        metrics_file="",
+        gcs_metrics=False,
+        managed_mldiagnostics=False,
+        enable_wandb=False,
+        enable_mllog=False,
+        num_target_devices=num_target_devices,
+    )
+    logger.metadata = {MetadataKey.PER_DEVICE_TFLOPS: 10.0, MetadataKey.PER_DEVICE_TOKENS: 100.0}
+    logger.performance_metric_queue = None
+    logger.learning_rate_schedule = lambda step: np.float32(1e-4)
+    logger.start_step = 0
+    logger.buffered_metrics = []
+    logger.cumulative_eval_metrics = {"scalar": defaultdict(float)}
+    logger._pending_eval_step_count = 0  # pylint: disable=protected-access
+    return logger
+
+  def _step_metrics(self, total_weights, non_pad_positions=None, total_positions=None):
+    scalars = {"learning/loss": jnp.float32(1.0), "learning/total_weights": jnp.int32(total_weights)}
+    if non_pad_positions is not None:
+      scalars["learning/non_pad_positions"] = jnp.int32(non_pad_positions)
+      scalars["learning/total_positions"] = jnp.int32(total_positions)
+    return {"scalar": scalars, "scalars": {}}
+
+  def _run_steps(self, logger, steps):
+    """Feeds (metrics, step_seconds, data_load_timing) steps through the logger; returns the logged train lines."""
+    with (
+        mock.patch.object(metric_logger_module.max_logging, "log") as mock_log,
+        mock.patch.object(metric_logger_module.elastic_utils, "elastic_enabled", return_value=False),
+        mock.patch.object(metric_logger_module.mllog_utils, "tracked_stats"),
+        mock.patch.object(metric_logger_module.mllog_utils, "sync_log"),
+        mock.patch.object(metric_logger_module.max_utils, "close_summary_writer"),
+    ):
+      for step, (metrics, seconds, timing) in enumerate(steps):
+        logger.buffer_and_write_metrics(metrics, step, datetime.timedelta(seconds=seconds), data_load_timing=timing)
+      logger.writer = None
+      logger.flush_metrics_and_cleanup()
+    return [c.args[0] for c in mock_log.call_args_list if c.args[0].startswith("completed step")]
+
+  def test_formulas_on_a_padded_multimodal_step(self):
+    # 4 devices, 2 s step; of 1000 decoder positions 250 are padding, 300 carry loss weight and the remaining 450
+    # are untrained prompt / media positions.
+    scalars = {
+        "learning/total_weights": np.int32(300),
+        "learning/non_pad_positions": np.int32(750),
+        "learning/total_positions": np.int32(1000),
+        "perf/step_time_seconds": 2.0,
+    }
+    metric_logger_module.add_token_efficiency_metrics(scalars, num_devices=4)
+    self.assertAlmostEqual(scalars["perf/pad_fraction"], 0.25)
+    self.assertAlmostEqual(scalars["perf/trained_fraction"], 0.30)
+    self.assertAlmostEqual(scalars["perf/useful_tokens_per_sec"], 150.0)
+    self.assertAlmostEqual(scalars["perf/per_device_useful_tokens_per_sec"], 37.5)
+
+  def test_unpadded_text_step_has_zero_pad_and_full_trained_fraction(self):
+    scalars = {
+        "learning/total_weights": np.int32(64),
+        "learning/non_pad_positions": np.int32(64),
+        "learning/total_positions": np.int32(64),
+        "perf/step_time_seconds": 0.5,
+    }
+    metric_logger_module.add_token_efficiency_metrics(scalars, num_devices=1)
+    self.assertEqual(scalars["perf/pad_fraction"], 0.0)
+    self.assertEqual(scalars["perf/trained_fraction"], 1.0)
+    self.assertEqual(scalars["perf/useful_tokens_per_sec"], 128.0)
+
+  def test_step_without_position_counts_is_left_alone(self):
+    scalars = {"learning/total_weights": np.int32(64), "perf/step_time_seconds": 0.5}
+    before = dict(scalars)
+    metric_logger_module.add_token_efficiency_metrics(scalars, num_devices=1)
+    self.assertEqual(scalars, before)
+
+  def test_unknown_device_count_only_drops_the_per_device_rate(self):
+    for num_devices in (None, 0):
+      scalars = {
+          "learning/total_weights": np.int32(300),
+          "learning/non_pad_positions": np.int32(750),
+          "learning/total_positions": np.float32(1000),
+          "perf/step_time_seconds": 2.0,
+      }
+      metric_logger_module.add_token_efficiency_metrics(scalars, num_devices=num_devices)
+      self.assertAlmostEqual(scalars["perf/pad_fraction"], 0.25)
+      self.assertAlmostEqual(scalars["perf/useful_tokens_per_sec"], 150.0)
+      self.assertNotIn("perf/per_device_useful_tokens_per_sec", scalars)
+
+  def test_missing_step_time_keeps_fractions_and_drops_rates(self):
+    logger = self._make_logger(num_target_devices=None)
+    metrics = self._step_metrics(total_weights=300, non_pad_positions=750, total_positions=1000)
+    with (
+        mock.patch.object(metric_logger_module.max_logging, "log") as mock_log,
+        mock.patch.object(metric_logger_module.elastic_utils, "elastic_enabled", return_value=False),
+    ):
+      metrics["scalar"]["perf/step_time_seconds"] = 2.0
+      metrics["scalar"]["perf/per_device_tflops_per_sec"] = 5.0
+      metrics["scalar"]["perf/per_device_tokens_per_sec"] = 50.0
+      logger.write_metrics(metrics, step=0)  # device count unknown: must not raise
+    self.assertIn("pad_frac: 0.2500, trained_frac: 0.3000", mock_log.call_args[0][0])
+    self.assertNotIn("useful_tokens/s/device", mock_log.call_args[0][0])
+
+    scalars = {
+        "learning/total_weights": np.int32(300),
+        "learning/non_pad_positions": np.int32(750),
+        "learning/total_positions": np.float32(1000),
+    }
+    metric_logger_module.add_token_efficiency_metrics(scalars, num_devices=4)
+    self.assertAlmostEqual(scalars["perf/trained_fraction"], 0.30)
+    self.assertNotIn("perf/useful_tokens_per_sec", scalars)
+
+  def test_train_loop_metrics_reach_scalars_and_log_line(self):
+    logger = self._make_logger(num_target_devices=4)
+    timing = DataLoadTiming(wait_seconds=0.125, reshard_seconds=0.0625)
+    metrics = self._step_metrics(total_weights=300, non_pad_positions=750, total_positions=1000)
+    lines = self._run_steps(logger, [(metrics, 2.0, timing)])
+
+    scalars = metrics["scalar"]
+    self.assertAlmostEqual(scalars["perf/pad_fraction"], 0.25)
+    self.assertAlmostEqual(scalars["perf/trained_fraction"], 0.30)
+    self.assertAlmostEqual(scalars["perf/useful_tokens_per_sec"], 150.0)
+    self.assertAlmostEqual(scalars["perf/per_device_useful_tokens_per_sec"], 37.5)
+    self.assertEqual(scalars["perf/data_wait_seconds"], 0.125)
+    self.assertEqual(scalars["perf/data_reshard_seconds"], 0.0625)
+    self.assertEqual(len(lines), 1)
+    self.assertTrue(
+        lines[0].endswith(
+            "useful_tokens/s/device: 37.500, pad_frac: 0.2500, trained_frac: 0.3000,"
+            " data_wait_s: 0.125, data_reshard_s: 0.062"
+        ),
+        lines[0],
+    )
+    # The established prefix of the line is unchanged (tests/end_to_end/gpu/te/plot_loss_curves.py parses it).
+    self.assertTrue(
+        lines[0].startswith(
+            "completed step: 0, seconds: 2.000, TFLOP/s/device: 5.000, Tokens/s/device: 50.000,"
+            " total_weights: 300, loss: 1.000"
+        ),
+        lines[0],
+    )
+
+  def test_each_step_uses_its_own_counts_time_and_data_timing(self):
+    logger = self._make_logger(num_target_devices=1)
+    first = self._step_metrics(total_weights=100, non_pad_positions=200, total_positions=400)
+    second = self._step_metrics(total_weights=300, non_pad_positions=400, total_positions=400)
+    self._run_steps(
+        logger,
+        [
+            (first, 1.0, DataLoadTiming(wait_seconds=0.5, reshard_seconds=0.0)),
+            (second, 4.0, DataLoadTiming(wait_seconds=0.0, reshard_seconds=0.25)),
+        ],
+    )
+    self.assertEqual(first["scalar"]["perf/pad_fraction"], 0.5)
+    self.assertEqual(first["scalar"]["perf/useful_tokens_per_sec"], 100.0)
+    self.assertEqual(first["scalar"]["perf/data_wait_seconds"], 0.5)
+    self.assertEqual(second["scalar"]["perf/pad_fraction"], 0.0)
+    self.assertEqual(second["scalar"]["perf/useful_tokens_per_sec"], 75.0)
+    self.assertEqual(second["scalar"]["perf/data_reshard_seconds"], 0.25)
+
+  def test_counts_are_read_in_the_one_batched_device_get_of_the_flush(self):
+    logger = self._make_logger()
+    metrics = self._step_metrics(total_weights=300, non_pad_positions=750, total_positions=1000)
+    with mock.patch("jax.device_get", wraps=jax.device_get) as mock_device_get:
+      self._run_steps(logger, [(metrics, 2.0, None)])
+    mock_device_get.assert_called_once()
+    self.assertEqual(len(mock_device_get.call_args[0][0]), 4)  # loss, total_weights and the two counts
+
+  def test_callers_without_counts_or_timing_keep_the_old_line(self):
+    logger = self._make_logger()
+    lines = self._run_steps(logger, [(self._step_metrics(total_weights=300), 2.0, None)])
+    self.assertEqual(
+        lines,
+        [
+            "completed step: 0, seconds: 2.000, TFLOP/s/device: 5.000, Tokens/s/device: 50.000,"
+            " total_weights: 300, loss: 1.000, lm_loss: 0.000, perplexity: 0.000"
+        ],
+    )
 
 
 if __name__ == "__main__":

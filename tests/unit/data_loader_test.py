@@ -14,7 +14,9 @@
 
 """Tests for data_loader.py"""
 
+import time
 import unittest
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -25,7 +27,8 @@ from unittest.mock import MagicMock
 from jax.sharding import Mesh
 
 from maxtext.configs import pyconfig
-from maxtext.common.data_loader import DataLoader, RampUpDataLoader
+from maxtext.common.data_loader import DataLoader, DataLoadTiming, RampUpDataLoader
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.utils import exceptions
 from maxtext.utils.maxtext_utils import create_device_mesh
 from maxtext.common.gcloud_stub import is_decoupled
@@ -129,6 +132,98 @@ class DataLoaderTest(unittest.TestCase):
     with self.assertRaises(exceptions.StopTraining) as e:
       _ = data_loader.load_next_batch()
     self.assertTrue(str(e.exception).startswith("You may have run out of training data."))
+
+  def _slow_iterator(self, delays, batch):
+    """Yields `batch` forever, blocking delays[i] seconds before the i-th batch."""
+
+    def generate():
+      for delay in delays:
+        time.sleep(delay)
+        yield batch
+
+    return generate()
+
+  def test_load_timing_measures_time_blocked_on_the_iterator(self):
+    shape = [jax.device_count(), self.config.max_target_length]
+    batch = {"inputs": np.zeros(shape, dtype=int)}
+    delays = [0.3, 0.0, 0.15]
+    data_loader = DataLoader(self.config, self.mesh, self._slow_iterator(delays, batch), None)
+    self.assertEqual(data_loader.last_load_timing, DataLoadTiming(wait_seconds=0.0, reshard_seconds=0.0))
+
+    for delay in delays:
+      start = time.perf_counter()
+      data_loader.load_next_batch()
+      elapsed = time.perf_counter() - start
+      timing = data_loader.last_load_timing
+      # The wait is the time blocked in next(); time.sleep never returns early.
+      self.assertGreaterEqual(timing.wait_seconds, delay)
+      self.assertLess(timing.wait_seconds, delay + 0.1)
+      self.assertGreaterEqual(timing.reshard_seconds, 0.0)
+      # The two parts are disjoint and together span the call (the assignment after it is all that is left out).
+      self.assertLessEqual(timing.wait_seconds + timing.reshard_seconds, elapsed)
+      self.assertGreater(timing.wait_seconds + timing.reshard_seconds, elapsed - 0.05)
+
+  def test_load_timing_puts_slow_sharding_outside_the_wait(self):
+    shape = [jax.device_count(), self.config.max_target_length]
+    batch = {"inputs": np.zeros(shape, dtype=int)}
+    data_loader = DataLoader(self.config, self.mesh, self._slow_iterator([0.0], batch), None)
+    real_device_put = jax.device_put
+
+    def slow_device_put(*args, **kwargs):
+      time.sleep(0.2)
+      return real_device_put(*args, **kwargs)
+
+    with mock.patch.object(jax, "device_put", side_effect=slow_device_put):
+      data_loader.load_next_batch()
+    timing = data_loader.last_load_timing
+    self.assertLess(timing.wait_seconds, 0.1)
+    self.assertGreaterEqual(timing.reshard_seconds, 0.2)
+
+  def test_load_timing_is_zero_wait_when_reusing_the_batch(self):
+    shape = [jax.device_count(), self.config_reuse_example.max_target_length]
+    batch = {"inputs": np.zeros(shape, dtype=int)}
+    data_loader = DataLoader(self.config_reuse_example, self.mesh, self._slow_iterator([0.2], batch), None)
+    data_loader.load_next_batch()
+    self.assertGreaterEqual(data_loader.last_load_timing.wait_seconds, 0.2)
+    data_loader.load_next_batch()  # reuses the batch: the iterator is not read
+    self.assertEqual(data_loader.last_load_timing.wait_seconds, 0.0)
+
+  def test_load_timing_with_multihost_iterator_counts_its_device_put_as_wait(self):
+    """With the real iterator of the grain / HF / TFDS pipelines the host-to-device copy is inside next()."""
+    shape = [jax.device_count(), self.config.max_target_length]
+    batch = {"inputs": np.zeros(shape, dtype=np.int32)}
+    delays = [0.2, 0.0]
+    iterator = multihost_dataloading.MultiHostDataLoadIterator(self._slow_iterator(delays, batch), self.mesh)
+    data_loader = DataLoader(self.config, self.mesh, iterator, None)
+    for delay in delays:
+      loaded = data_loader.load_next_batch()
+      self.assertEqual(loaded["inputs"].shape, tuple(shape))
+      self.assertGreaterEqual(data_loader.last_load_timing.wait_seconds, delay)
+      self.assertLess(data_loader.last_load_timing.wait_seconds, delay + 0.15)
+
+  def test_rampup_load_timing_only_waits_when_a_new_batch_is_read(self):
+    full_batch_size = int(self.config_rampup.per_device_batch_size * self.config_rampup.num_target_devices)
+    full_batch = {"inputs": np.ones([full_batch_size, self.config_rampup.max_target_length], dtype=int)}
+    reads = []
+
+    def generate():
+      while True:
+        reads.append(1)
+        time.sleep(0.2)
+        yield full_batch
+
+    rampup_manager = RampupBatchManager(self.config_rampup, -1)
+    data_loader = RampUpDataLoader(self.config_rampup, self.mesh, generate(), None)
+    for _ in range(4):
+      reads_before = len(reads)
+      data_loader.load_next_batch(rampup_manager=rampup_manager)
+      timing = data_loader.last_load_timing
+      if len(reads) > reads_before:
+        self.assertGreaterEqual(timing.wait_seconds, 0.2)
+      else:
+        self.assertEqual(timing.wait_seconds, 0.0)
+      self.assertGreaterEqual(timing.reshard_seconds, 0.0)
+    self.assertLess(len(reads), 4)  # the first steps slice one loaded batch
 
   @pytest.mark.external_serving
   def test_rampup_data_loader(self):

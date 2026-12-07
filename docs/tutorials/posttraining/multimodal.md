@@ -240,7 +240,9 @@ python3 -m maxtext.trainers.post_train.sft.train_sft_native \
     enable_checkpointing=False
 ```
 
-The image size and count come from `synthetic_image_height_range`, `synthetic_image_width_range` and `synthetic_num_images_per_example_range`.
+The image size and count come from `synthetic_image_height_range`, `synthetic_image_width_range` and `synthetic_num_images_per_example_range`. By default the text fills `max_target_length`; `synthetic_text_length_range` (with `synthetic_text_length_distribution`) gives each example a completion of a random length in tokens, and the rest of the sequence is padding.
+
+To benchmark on examples of mixed shape (text of 16 to 1024 tokens, 1 to 3 images of different sizes), use [sft-vision-synthetic-mixed.yml](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/post_train/sft-vision-synthetic-mixed.yml) in the same command. Each example depends only on `data_shuffle_seed` and its index, so runs with the same settings train on the same examples. The config sets `synthetic_independent_streams`, which draws every attribute of an example from its own random stream: changing one range (for instance the image count) keeps the text and the sizes of the other images, so two runs can be compared. The data pipeline holds up to `grain_prefetch_buffer_size` preprocessed batches in host memory, images included; the config lowers it from 500 to 8 batches, since 500 batches of 16 examples with 3 images take about 175 GB.
 
 ## Other Recommendations
 

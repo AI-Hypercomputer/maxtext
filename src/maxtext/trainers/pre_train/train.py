@@ -150,6 +150,29 @@ def _one_hot_targets(targets, config, mesh):
 # -----------------------------------------------------------------------------
 
 
+def batch_position_counts(data):
+  """Counts the decoder positions of a (micro)batch for the token-efficiency metrics.
+
+  `inputs_segmentation` is zero exactly on padding, for every input pipeline and modality: media placeholder
+  (soft-token) positions and prompt tokens are non-zero there, and are told apart from trained positions by
+  `total_weights` (positions with loss weight). Integer reductions over an input only; nothing here feeds the loss.
+
+  Returns:
+    A dict with `non_pad_positions` (positions whose decoder input is not padding; an integer sum like
+    `total_weights`, so it wraps the same way past 2**31 positions) and `total_positions` (all positions the decoder
+    processes; float32, so exact up to 2**24 and within 1e-7 relative above, and never overflowing), or an empty
+    dict when the batch has no `inputs_segmentation`.
+  """
+  if "inputs_segmentation" not in data:
+    return {}
+  segmentation = data["inputs_segmentation"]
+  return {
+      "non_pad_positions": jnp.sum(segmentation != 0),
+      # A float: the static size of a very large batch does not fit the default integer type.
+      "total_positions": jnp.asarray(segmentation.size, dtype=jnp.float32),
+  }
+
+
 def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_train=True):
   """loss_fn for both train and eval.
 
@@ -196,8 +219,12 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
   else:
     for k, v in data.items():
       data[k] = v[: config.micro_batch_size_to_eval_on, :]
+  # Counted after the slice above, so rows dropped by it are excluded, like in total_weights.
+  position_counts = batch_position_counts(data)
   if lineage_adapter.is_native(config):
-    return lineage_adapter.loss_and_aux(model, config, data, is_train=is_train)
+    loss, aux = lineage_adapter.loss_and_aux(model, config, data, is_train=is_train)
+    aux.update(position_counts)
+    return loss, aux
   # Only forward the kwarg when router replay is actually in use, so models
   # and adapters whose __call__ predates the feature keep working.
   forced_routing_kwargs = (
@@ -437,6 +464,7 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       "mtp_moe_bias_updates": mtp_moe_bias_updates,
       "mtp_loss": mtp_loss,
       "batch_stats": (intermediate_outputs.get("batch_stats", None) if hasattr(intermediate_outputs, "get") else None),
+      **position_counts,
   }
   te_moe_block = getattr(config, "te_moe_block", False)
   if te_moe_block:
@@ -906,6 +934,10 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       "learning/mtp_loss": mtp_loss,
       "learning/total_weights": total_weights,
   }
+  # Raw counts; MetricLogger derives perf/pad_fraction, perf/trained_fraction and useful tokens/s from them on the host.
+  for aux_key in ("non_pad_positions", "total_positions"):
+    if aux_key in aux:
+      scalar_metrics[f"learning/{aux_key}"] = aux[aux_key]
   if getattr(config, "te_moe_block", False):
     scalar_metrics.update(
         {
@@ -1081,6 +1113,8 @@ def training_loop_iteration(
 
   with jax.profiler.StepTraceAnnotation("train", step_num=step):
     example_batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
+    # Host time spent getting this batch; it is part of this step's step_time_delta below.
+    data_load_timing = data_loader.last_load_timing
     # DiLoCo's inner step takes the rng like the inner NNX step.
     if config.enable_diloco:
       # pylint: disable=not-callable
@@ -1197,7 +1231,7 @@ def training_loop_iteration(
   if step == start_step:
     max_utils.print_mem_stats("After params initialized")
 
-  metric_logger_instance.buffer_and_write_metrics(metrics, step, step_time_delta)
+  metric_logger_instance.buffer_and_write_metrics(metrics, step, step_time_delta, data_load_timing=data_load_timing)
   if not ran_eval:
     mllog_utils.step_end(config, completed_step)
 

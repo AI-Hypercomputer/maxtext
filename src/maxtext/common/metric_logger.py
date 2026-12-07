@@ -27,6 +27,7 @@ import numpy as np
 
 import jax
 from maxtext.utils.globals import EPS
+from maxtext.common.data_loader import DataLoadTiming
 from maxtext.common.gcloud_stub import mldiagnostics_modules
 from maxtext.common.gcloud_stub import workload_monitor
 from maxtext.common.managed_mldiagnostics import ManagedMLDiagnostics
@@ -128,6 +129,52 @@ def _materialize_metric_scalars(metrics):
     target_dict[key] = host_val
 
 
+def add_token_efficiency_metrics(scalars, num_devices):
+  """Derives the padding / useful-token metrics of one train step from its (host-materialized) scalars.
+
+  With W = `learning/total_weights` (positions with loss weight), N = `learning/non_pad_positions` (positions whose
+  decoder input is not padding) and P = `learning/total_positions` (all positions the decoder processed, summed over
+  gradient-accumulation microbatches), all counted over the global batch by the train step:
+
+  * `perf/pad_fraction` = 1 - N / P: share of decoder positions that are padding.
+  * `perf/trained_fraction` = W / P: share of decoder positions that carry loss weight. The remaining
+    1 - pad_fraction - trained_fraction is real but untrained input: prompt tokens and media (image / video / audio)
+    soft-token positions.
+  * `perf/useful_tokens_per_sec` = W / step_time: trained tokens per second over all devices.
+  * `perf/per_device_useful_tokens_per_sec` = W / step_time / num_devices.
+
+  The two rates are left out when the step time is missing or zero, and the per-device one also when num_devices
+  is not a positive integer.
+
+  The static `perf/per_device_tokens_per_sec` counts every position of the nominal batch, so it rewards padding;
+  these do not.
+
+  A step's time is the host wall clock between two consecutive dispatches. Dispatch is asynchronous and the loop is
+  paced by the previous step's metrics, so the time paired here with W belongs to an earlier step's device work. When
+  W varies from step to step (mixed-length rows) the per-step rate is therefore noisy, though unbiased over a run: to
+  score a run use sum(W) / sum(step_time) over its steady-state steps, not the mean of the per-step rates.
+
+  Args:
+    scalars: The step's `metrics["scalar"]` dict, already on the host. Updated in place; left untouched when the train
+      step did not report the position counts.
+    num_devices: Number of devices the global batch is spread over, or None when unknown.
+  """
+  if "learning/non_pad_positions" not in scalars or "learning/total_positions" not in scalars:
+    return
+  total_positions = float(scalars["learning/total_positions"])
+  if total_positions <= 0:
+    return
+  trained_positions = float(scalars["learning/total_weights"])
+  scalars["perf/pad_fraction"] = 1.0 - float(scalars["learning/non_pad_positions"]) / total_positions
+  scalars["perf/trained_fraction"] = trained_positions / total_positions
+  step_time = scalars.get("perf/step_time_seconds")
+  if step_time is None or step_time <= 0:
+    return
+  scalars["perf/useful_tokens_per_sec"] = trained_positions / step_time
+  if isinstance(num_devices, int) and num_devices > 0:
+    scalars["perf/per_device_useful_tokens_per_sec"] = trained_positions / step_time / num_devices
+
+
 def record_activation_metrics(output_metrics, intermediate_outputs, config):
   """Adds the activation metrics to the metrics dict.
 
@@ -210,6 +257,9 @@ class MetricLogger:
     """Entry point for all metrics writing. metric_type is one of 'train', 'eval', 'running_eval'."""
     if metrics:
       _materialize_metric_scalars(metrics)
+      if metric_type == "train" and "learning/total_positions" in metrics["scalar"]:
+        # Here rather than in record_train_metrics: the counts are device scalars until the line above.
+        add_token_efficiency_metrics(metrics["scalar"], self.config.num_target_devices)
       self.log_metrics(metrics, step, metric_type)
 
       if self.config.enable_tensorboard and metric_type != "running_eval":
@@ -314,6 +364,24 @@ class MetricLogger:
 
     if getattr(self.config, "log_step_diagnostics", False):
       log_parts.append(step_diagnostics_text(scalars))
+
+    # Appended after the established fields so that parsers of the line's prefix keep working.
+    if "perf/pad_fraction" in scalars:
+      if "perf/per_device_useful_tokens_per_sec" in scalars and not is_metric_hidden_step:
+        log_parts.append(f"useful_tokens/s/device: {scalars['perf/per_device_useful_tokens_per_sec']:.3f}")
+      log_parts.extend(
+          [
+              f"pad_frac: {scalars['perf/pad_fraction']:.4f}",
+              f"trained_frac: {scalars['perf/trained_fraction']:.4f}",
+          ]
+      )
+    if "perf/data_wait_seconds" in scalars and not is_metric_hidden_step:
+      log_parts.extend(
+          [
+              f"data_wait_s: {scalars['perf/data_wait_seconds']:.3f}",
+              f"data_reshard_s: {scalars['perf/data_reshard_seconds']:.3f}",
+          ]
+      )
 
     max_logging.log(", ".join(log_parts))
 
@@ -502,8 +570,11 @@ class MetricLogger:
         gcp_workload_monitor.start_performance_reporting_thread(performance_metric_queue)
     return performance_metric_queue
 
-  def buffer_and_write_metrics(self, metrics, step, step_time_delta=None, is_training=True):
+  def buffer_and_write_metrics(self, metrics, step, step_time_delta=None, is_training=True, data_load_timing=None):
     """Per-step entry point for both train and eval metrics.
+
+    data_load_timing is the `DataLoadTiming` of the batch this train step ran on, or None when the caller does
+    not measure it; see record_train_metrics.
 
     Flushes the single deferred entry from the previous call, then queues this
     step's metrics. The buffer is a queue of length 1: a new call means the
@@ -522,7 +593,7 @@ class MetricLogger:
     if self.buffered_metrics:
       self._flush_one_buffered_entry(self.buffered_metrics.pop(0))
     if is_training:
-      self.record_train_metrics(metrics, step, step_time_delta.total_seconds())
+      self.record_train_metrics(metrics, step, step_time_delta.total_seconds(), data_load_timing=data_load_timing)
       self.buffered_metrics.append(("train", step, metrics, step_time_delta))
       if self._pending_eval_step_count > 0 or getattr(self.config, "enable_mllog", False):
         # Under enable_mllog, flush this step's entry now so tracked_stats stays ahead of
@@ -638,9 +709,22 @@ class MetricLogger:
 
     return self.learning_rate_schedule(step)
 
-  def record_train_metrics(self, metrics, step, step_time):
-    """Records training metrics for the current step."""
+  def record_train_metrics(self, metrics, step, step_time, data_load_timing: DataLoadTiming | None = None):
+    """Records training metrics for the current step.
+
+    `perf/data_wait_seconds` and `perf/data_reshard_seconds` (see `DataLoadTiming`) are host time spent loading the
+    batch of this step. Both lie inside this step's `perf/step_time_seconds`, which runs from the previous step's
+    dispatch to this one's. Loading overlaps the device work of the previous step, so it costs throughput only once
+    it approaches the step time. The first step also includes the input pipeline's start-up.
+    """
     metrics["scalar"].update({"perf/step_time_seconds": step_time})
+    if data_load_timing is not None:
+      metrics["scalar"].update(
+          {
+              "perf/data_wait_seconds": data_load_timing.wait_seconds,
+              "perf/data_reshard_seconds": data_load_timing.reshard_seconds,
+          }
+      )
     lr = self._evaluate_learning_rate_on_host(step)
     metrics["scalar"].update({"learning/current_learning_rate": lr})
     if step >= self.config.rampup_end_step:

@@ -1825,6 +1825,22 @@ max_num_images_per_example: -1
 synthetic_image_height_range: [224, 2160]
 synthetic_image_width_range: [224, 3840]
 synthetic_num_images_per_example_range: [1, 1]
+# Inclusive [min, max] length in tokens of the completion, the text an example is trained on. Each example draws a
+# length (synthetic_text_length_distribution: uniform, or log_uniform for as many examples between 10 and 100 tokens as
+# between 100 and 1000) and keeps the longest prefix of its completion words with at most that many tokens of the run's
+# tokenizer; the chat format adds its own tokens, and the rest of the sequence is padding. A completion has at least
+# one word, so lengths below the tokens of a word (up to 5 with Gemma's tokenizer) are not always reached. The largest
+# example (longest prompt, most media and longest completion) must fit in max_target_length, which is checked when the
+# data iterator is created. null fills the sequence: every completion is truncated at max_target_length and there is
+# no padding.
+synthetic_text_length_range: null
+synthetic_text_length_distribution: "uniform"
+# Every example is a function of (data_shuffle_seed, example index) only. With synthetic_independent_streams, so is
+# every attribute of it (prompt, completion, image count, height, width and pixels of each image), each drawn from its
+# own random stream: changing the range of one attribute or max_target_length leaves the others unchanged, which is
+# what comparing runs with different settings needs. False keeps the examples of earlier versions, where one stream
+# draws the attributes in order, so the image sizes change with the image count range or with max_target_length.
+synthetic_independent_streams: false
 vision_output_length: -1 # The output length (number of soft tokens) from vision encoder, used in Gemma4.
 
 ### llama4 multi modal configs

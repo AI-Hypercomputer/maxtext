@@ -949,7 +949,16 @@ def vision_sft_preprocessing_pipeline(
     )
 
   if hasattr(dataset, "to_iter_dataset"):
-    dataset = dataset.to_iter_dataset()
+    # The elements read ahead are whole batches, media included: the prefetch buffer holds up to
+    # grain_prefetch_buffer_size of them in host memory.
+    dataset = dataset.to_iter_dataset(
+        read_options=grain.ReadOptions(
+            num_threads=config.grain_num_threads_eval if is_eval else config.grain_num_threads,
+            prefetch_buffer_size=(
+                config.grain_prefetch_buffer_size_eval if is_eval else config.grain_prefetch_buffer_size
+            ),
+        )
+    )
 
   dataset = dataset.map(input_pipeline_utils.ShiftData(ignored_ids=[pad_id], axis=1))
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(

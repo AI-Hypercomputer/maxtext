@@ -16,6 +16,9 @@
 """Module to load data for training."""
 
 import contextlib
+import time
+from typing import NamedTuple
+
 import jax
 from jax.experimental import checkify
 import jax.numpy as jnp
@@ -53,6 +56,25 @@ def loader_exception_guard(config):
       ) from e
 
 
+class DataLoadTiming(NamedTuple):
+  """Host wall-clock time one `load_next_batch` call spent, measured with `time.perf_counter`.
+
+  Both parts are host-blocking time only: no `jax.block_until_ready` is added, so work a call leaves running
+  asynchronously on the device is not included.
+
+  Attributes:
+    wait_seconds: Time blocked in `next(data_iterator)`: waiting for the input pipeline to produce the batch, plus the
+      host-to-device copy when the iterator returns device arrays (`MultiHostDataLoadIterator` does, so for the
+      grain / HF / TFDS pipelines the copy is in here). Zero when `reuse_example_batch` reuses the last batch.
+    reshard_seconds: The rest of `load_next_batch`: the `jax.device_put` to the input sharding (a reshard of an
+      on-device batch, or the host-to-device copy when the iterator returned host arrays), plus the DiLoCo reshape,
+      ramp-up slicing and `max_checkify` check when enabled.
+  """
+
+  wait_seconds: float
+  reshard_seconds: float
+
+
 class DataLoader:
   """
   Loads preprocessed data for training.
@@ -69,6 +91,9 @@ class DataLoader:
       self.data_iterator = data_iterator
     self.last_batch = None
     self.input_data_shardings = get_input_data_sharding(config, mesh)
+    # Timing of the most recent `load_next_batch` call, for the per-step data-wait metrics.
+    self.last_load_timing = DataLoadTiming(wait_seconds=0.0, reshard_seconds=0.0)
+    self._iterator_wait_seconds = 0.0
 
   def update_data_iterator(self):
     """Update to the next data iterator in the list, if applicable."""
@@ -83,18 +108,34 @@ class DataLoader:
         example_batch = self.last_batch
       else:
         with loader_exception_guard(self.config):
+          wait_start = time.perf_counter()
           example_batch = next(self.data_iterator)
+          self._iterator_wait_seconds += time.perf_counter() - wait_start
         self.update_data_iterator()
       self.last_batch = example_batch
       self.check_example_batch()
     return self.last_batch
 
+  def _start_load_timing(self):
+    """Marks the start of a `load_next_batch` call and returns its start time."""
+    self._iterator_wait_seconds = 0.0
+    return time.perf_counter()
+
+  def _finish_load_timing(self, load_start):
+    """Records `last_load_timing` for the `load_next_batch` call that started at `load_start`."""
+    total_seconds = time.perf_counter() - load_start
+    wait_seconds = self._iterator_wait_seconds
+    self.last_load_timing = DataLoadTiming(wait_seconds=wait_seconds, reshard_seconds=total_seconds - wait_seconds)
+
   def load_next_batch(self, *args, **kwargs):
     """Loads the next batch with sharding hint."""
+    load_start = self._start_load_timing()
     example_batch = self.load_next_batch_pre_sharding()
     if self.config.enable_diloco:
       example_batch = diloco_sharding.reshape_first_axis_with_diloco(self.config.num_diloco_replicas, example_batch)
-    return jax.device_put(example_batch, self.input_data_shardings)
+    example_batch = jax.device_put(example_batch, self.input_data_shardings)
+    self._finish_load_timing(load_start)
+    return example_batch
 
   def check_example_batch(self):
     if self.config.max_checkify:
@@ -132,6 +173,7 @@ class RampUpDataLoader(DataLoader):
     if not self.rampup_active:
       return super().load_next_batch()
 
+    load_start = self._start_load_timing()
     slice_start, slice_end = self.buffer_start, self.buffer_start + rampup_manager.global_batch_size_current
 
     # Load new batch if batch_buffer is None
@@ -176,7 +218,9 @@ class RampUpDataLoader(DataLoader):
     self.rampup_active = rampup_manager.update()
     if self.config.enable_diloco:
       output = diloco_sharding.reshape_first_axis_with_diloco(self.config.num_diloco_replicas, output)
-    return jax.device_put(output, self.input_data_shardings)
+    output = jax.device_put(output, self.input_data_shardings)
+    self._finish_load_timing(load_start)
+    return output
 
 
 def create_dataloader(config, mesh, data_iterator, goodput_recorder, rampup_manager):

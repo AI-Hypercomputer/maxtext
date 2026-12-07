@@ -4857,6 +4857,33 @@ class MultimodalGeneral(BaseModel):
       [1, 1],
       description="Inclusive [min, max] number of synthetic images per example (synthetic multimodal data).",
   )
+  synthetic_text_length_range: Optional[list[int]] = Field(
+      None,
+      description=(
+          "Inclusive [min, max] length in tokens of the synthetic completion, the text an example is trained on"
+          " (synthetic multimodal data). Each example draws a length and keeps the longest prefix of its completion"
+          " words with at most that many tokens of the run's tokenizer; the rest of the sequence is padding. A"
+          " completion has at least one word, so lengths below the tokens of a word (a few) are not always reached."
+          " The chat format adds its own tokens to the completion, and the largest example must fit in"
+          " max_target_length. None fills the sequence: every completion is truncated at max_target_length."
+      ),
+  )
+  synthetic_text_length_distribution: Literal["uniform", "log_uniform"] = Field(
+      "uniform",
+      description=(
+          "Distribution of the lengths of synthetic_text_length_range: 'uniform', or 'log_uniform' (uniform"
+          " logarithm: as many examples between 10 and 100 tokens as between 100 and 1000)."
+      ),
+  )
+  synthetic_independent_streams: bool = Field(
+      False,
+      description=(
+          "Draw every attribute of a synthetic multimodal row (prompt, completion, image count, and the height,"
+          " width and pixels of each image) from its own random stream, so that changing the range of one attribute"
+          " or max_target_length leaves the others unchanged. False keeps the rows of earlier versions, where one"
+          " stream draws them in order: the image sizes then change with the image count range or max_target_length."
+      ),
+  )
   video_path: PathStr = Field("", description="Path to a video for decoding.")
   audio_path: PathStr = Field("", description="Path to an audio file for decoding.")
   video_placeholder: str = Field("<|video|>", description="Placeholder string for video in text prompts.")
@@ -4904,6 +4931,9 @@ class MultimodalGeneral(BaseModel):
     ):
       if len(bounds) != 2 or not lowest <= bounds[0] <= bounds[1]:
         raise ValueError(f"{name} must be [min, max] with {lowest} <= min <= max, got {bounds}.")
+    bounds = self.synthetic_text_length_range
+    if bounds is not None and (len(bounds) != 2 or not 1 <= bounds[0] <= bounds[1]):
+      raise ValueError(f"synthetic_text_length_range must be None or [min, max] with 1 <= min <= max, got {bounds}.")
     return self
 
 
@@ -7224,6 +7254,25 @@ class MaxTextConfig(
     # Explicitly setting encoding removes the need for the pylint disable comment
     with open(custom_mesh_path, "r", encoding="utf-8") as f:
       return yaml.safe_load(f) or {}
+
+  @model_validator(mode="after")
+  def validate_synthetic_text_length(self) -> "MaxTextConfig":
+    """`synthetic_text_length_range` fits in the sequence, and the run trains on rows that have a text length."""
+    bounds = self.synthetic_text_length_range
+    if bounds is None or self.dataset_type != DatasetType.SYNTHETIC:
+      return self
+    if bounds[1] > self.max_target_length:
+      raise ValueError(
+          f"synthetic_text_length_range {bounds} exceeds max_target_length={self.max_target_length}: a completion"
+          " cannot be longer than the sequence."
+      )
+    if not (self.use_sft and self.use_multimodal and self.synthetic_num_images_per_example_range[1] > 0):
+      raise ValueError(
+          "synthetic_text_length_range only applies to synthetic multimodal SFT rows, which need use_sft=true,"
+          " use_multimodal=true and a synthetic_num_images_per_example_range that allows images. This run would"
+          " train on the static batch of random token ids, which has no padding: unset synthetic_text_length_range."
+      )
+    return self
 
   @model_validator(mode="after")
   def validate_moe_tier2_routing_options(self) -> "MaxTextConfig":
@@ -9620,10 +9669,13 @@ class MaxTextConfig(
       def _stream_chunked(tokenize_data: bool) -> bool:
         return self.use_stream_chunking is True or (self.use_stream_chunking is None and not tokenize_data)
 
-      # Synthetic data emits all-ones segment ids unless packing with max_segments_per_seq >= 2
-      # (see input_pipeline/synthetic_data_processing.py), so ignoring them is exact there too.
-      _synthetic_single_segment = self.dataset_type == DatasetType.SYNTHETIC and not (
-          self.packing and self.max_segments_per_seq >= 2
+      # Synthetic data emits all-ones segment ids unless packing with max_segments_per_seq >= 2 or padding short
+      # rows (synthetic_text_length_range) (see input_pipeline/synthetic_data_processing.py), so ignoring them is
+      # exact there too.
+      _synthetic_single_segment = (
+          self.dataset_type == DatasetType.SYNTHETIC
+          and not (self.packing and self.max_segments_per_seq >= 2)
+          and self.synthetic_text_length_range is None
       )
       if not (
           _synthetic_single_segment
@@ -9637,8 +9689,8 @@ class MaxTextConfig(
             "sa_ignore_segment_ids requires dataset_type='c4_mlperf' with"
             " stream chunking for train and eval (use_stream_chunking=True, or"
             " None with pre-tokenized data) or dataset_type='synthetic' without"
-            " packed segments (max_segments_per_seq < 2); packed sequences need"
-            " the segment mask."
+            " packed segments (max_segments_per_seq < 2) or padded rows"
+            " (synthetic_text_length_range); packed sequences need the segment mask."
         )
       if self.attention != "flash":
         raise ValueError("sa_ignore_segment_ids only applies to attention='flash'; got" f" attention='{self.attention}'.")

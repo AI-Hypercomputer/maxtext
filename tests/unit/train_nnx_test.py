@@ -1178,6 +1178,132 @@ class TestGradientAccumulationAuxLosses(unittest.TestCase):
       np.testing.assert_allclose(float(aux[key]), float(ref_aux[key]), rtol=1e-5, err_msg=key)
 
 
+class TestBatchPositionCounts(unittest.TestCase):
+  """Position counts behind perf/pad_fraction, perf/trained_fraction and the useful tokens/s metrics.
+
+  Hand-built masks, checked against counts written out by hand: W = positions with loss weight (total_weights),
+  N = non-pad positions, P = all positions the decoder processed.
+  """
+
+  def _batch(self, inputs_segmentation, targets_segmentation):
+    inputs_segmentation = jnp.asarray(inputs_segmentation, dtype=jnp.int32)
+    batch, seq = inputs_segmentation.shape
+    data = _make_data(batch=batch, seq=seq)
+    data["inputs"] = jax.random.randint(jax.random.PRNGKey(1), (batch, seq), 0, 8)
+    data["targets"] = jax.random.randint(jax.random.PRNGKey(2), (batch, seq), 0, 8)
+    data["inputs_segmentation"] = inputs_segmentation
+    data["targets_segmentation"] = jnp.asarray(targets_segmentation, dtype=jnp.int32)
+    return data
+
+  def _multimodal_rows(self):
+    """Two SFT rows of 8 positions: prompt text, media soft tokens, completion, padding."""
+    inputs_segmentation = [
+        [1, 1, 1, 1, 1, 1, 0, 0],  # 2 prompt + 2 media + 2 completion + 2 pad
+        [1, 1, 1, 1, 1, 1, 1, 1],  # 1 prompt + 3 media + 4 completion, no pad
+    ]
+    targets_segmentation = [
+        [0, 0, 0, 0, 1, 1, 0, 0],  # only the completion is trained
+        [0, 0, 0, 0, 1, 1, 1, 1],
+    ]
+    return inputs_segmentation, targets_segmentation
+
+  def _counts(self, aux):
+    return int(aux["total_weights"]), int(aux["non_pad_positions"]), int(aux["total_positions"])
+
+  def test_multimodal_batch_separates_pad_media_and_trained_positions(self):
+    cfg, ts = _build_state()
+    data = self._batch(*self._multimodal_rows())
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+    # 16 positions: 2 pad, 6 trained, 8 untrained prompt / media.
+    self.assertEqual(self._counts(aux), (6, 14, 16))
+
+  def test_text_only_batch_without_padding(self):
+    cfg, ts = _build_state()
+    data = _make_data(batch=2, seq=4)
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+    self.assertEqual(self._counts(aux), (8, 8, 8))
+
+  def test_packed_segment_ids_count_as_non_pad(self):
+    cfg, ts = _build_state()
+    # Sequence packing: segment ids 1, 2, ... for real tokens and 0 for padding.
+    data = self._batch([[1, 1, 2, 2, 2, 0], [1, 2, 3, 0, 0, 0]], [[1, 0, 2, 2, 0, 0], [0, 0, 0, 0, 0, 0]])
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+    self.assertEqual(self._counts(aux), (3, 8, 12))
+
+  def test_rows_dropped_by_the_micro_batch_slice_are_not_counted(self):
+    cfg, ts = _build_state()  # micro_batch_size_to_train_on == 2
+    inputs_segmentation, targets_segmentation = self._multimodal_rows()
+    # Two more loaded rows, all padding; loss_fn slices them away, so they must not show up as padding.
+    data = self._batch(inputs_segmentation + [[0] * 8] * 2, targets_segmentation + [[0] * 8] * 2)
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+    self.assertEqual(self._counts(aux), (6, 14, 16))
+
+  def test_eval_counts_use_the_eval_micro_batch(self):
+    cfg, ts = _build_state()
+    cfg.micro_batch_size_to_eval_on = 1
+    data = self._batch(*self._multimodal_rows())
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=False)
+    self.assertEqual(self._counts(aux), (2, 6, 8))
+
+  def test_batch_without_inputs_segmentation_reports_nothing(self):
+    self.assertEqual(pre_train.batch_position_counts({"inputs": jnp.zeros((2, 4), dtype=jnp.int32)}), {})
+
+  def test_gradient_accumulation_sums_counts_over_microbatches(self):
+    inputs_segmentation, targets_segmentation = self._multimodal_rows()
+    # 4 rows = 2 microbatches of 2 rows; the extra rows carry 3 and 8 pad positions and 2 and 0 trained ones.
+    inputs_segmentation += [[1, 1, 1, 1, 1, 0, 0, 0], [0] * 8]
+    targets_segmentation += [[0, 0, 0, 1, 1, 0, 0, 0], [0] * 8]
+    data = self._batch(inputs_segmentation, targets_segmentation)
+    cfg = _Cfg(gradient_accumulation_steps=2, micro_batch_size_to_train_on=2)
+    cfg.global_batch_size_to_train_on = 4  # read by gradient_accumulation's cotangent scale
+    cfg.max_target_length = 8
+    model = _TinyDecoder(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0))
+    _, aux, _ = gradient_accumulation.gradient_accumulation_loss_and_grad(
+        pre_train.loss_fn, cfg, model, None, _params_shardings(model), data, None
+    )
+    self.assertEqual(self._counts(aux), (8, 19, 32))
+
+  def test_jitted_train_step_reports_counts_next_to_total_weights(self):
+    cfg, ts = _build_state()
+    state_graphdef, state_pure = nnx.split(ts)
+    data = self._batch(*self._multimodal_rows())
+    step = jax.jit(functools.partial(pre_train.train_step, state_graphdef, cfg, None, None))
+    _, metrics = step(state_pure, data)
+    scalars = metrics["scalar"]
+    self.assertEqual(int(scalars["learning/total_weights"]), 6)
+    self.assertEqual(int(scalars["learning/non_pad_positions"]), 14)
+    self.assertEqual(int(scalars["learning/total_positions"]), 16)
+    self.assertEqual(scalars["learning/non_pad_positions"].dtype, scalars["learning/total_weights"].dtype)
+
+  def test_total_positions_of_a_batch_beyond_int32_does_not_overflow(self):
+    # 4 x 2**30 positions; only the shape is used for total_positions, so trace without allocating the batch.
+    segmentation = jax.ShapeDtypeStruct((4, 2**30), jnp.int32)
+    counts = jax.eval_shape(lambda seg: pre_train.batch_position_counts({"inputs_segmentation": seg}), segmentation)
+    self.assertEqual(counts["total_positions"].dtype, jnp.float32)
+    total = pre_train.batch_position_counts({"inputs_segmentation": jnp.zeros((2, 4), jnp.int32)})["total_positions"]
+    self.assertEqual(float(total), 8.0)
+    self.assertEqual(float(jnp.asarray(4 * 2**30, dtype=jnp.float32)), 2.0**32)
+
+  def test_counts_do_not_change_loss_or_gradients(self):
+    """The counts are extra outputs only: loss and gradients equal those of the loss computed by hand."""
+    cfg, ts = _build_state()
+    data = self._batch(*self._multimodal_rows())
+    grad_fn = nnx.value_and_grad(pre_train.loss_fn, argnums=0, has_aux=True)
+    (loss, _), grads = grad_fn(ts.model, cfg, dict(data), None, None, is_train=True)
+
+    def reference_loss(model):
+      logits = model(data["inputs"], data["inputs_position"])
+      log_probs = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
+      xent = -jnp.take_along_axis(log_probs, data["targets"][..., None], axis=-1)[..., 0]
+      mask = data["targets_segmentation"] != 0
+      return jnp.sum(xent * mask) / (jnp.sum(mask) + 1e-8)
+
+    reference, reference_grads = nnx.value_and_grad(reference_loss)(ts.model)
+    np.testing.assert_allclose(float(loss), float(reference), rtol=1e-6)
+    for got, want in zip(jax.tree.leaves(grads), jax.tree.leaves(reference_grads)):
+      np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-7)
+
+
 class TestRecordActivationMetricsParity(unittest.TestCase):
   """record_activation_metrics must yield identical metrics for Linen- and NNX-shaped intermediates.
 
@@ -1352,11 +1478,20 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
     with mock.patch.object(pre_train.sharding, "get_input_data_sharding", return_value=None):
       pre_train.training_loop_iteration(jax_device_state, python_vars, immutable_data)
 
+    self.last_data_loader = data_loader
+    self.last_buffer_calls = metric_logger_instance.buffer_and_write_metrics.call_args_list
     eval_call = next(
         c for c in metric_logger_instance.buffer_and_write_metrics.call_args_list if not c.kwargs["is_training"]
     )
     used_loss = float(eval_call.args[0]["scalar"]["evaluation/total_loss"])
     return used_loss, len(dropless_calls)
+
+  def test_train_metrics_carry_the_data_load_timing_of_the_step(self):
+    self._run(step_fallback=False, has_overflow=False, with_dropless=False)
+    train_calls = [c for c in self.last_buffer_calls if c.kwargs.get("is_training", True)]
+    self.assertEqual(len(train_calls), 1)
+    self.last_data_loader.load_next_batch.assert_called_once()
+    self.assertIs(train_calls[0].kwargs["data_load_timing"], self.last_data_loader.last_load_timing)
 
   def test_replays_with_dropless_metrics_on_overflow(self):
     used_loss, dropless_call_count = self._run(step_fallback=True, has_overflow=True, with_dropless=True)
