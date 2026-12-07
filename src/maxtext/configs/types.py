@@ -72,7 +72,6 @@ from pydantic.functional_validators import field_validator, model_validator
 from pydantic.main import BaseModel
 from pydantic.types import NonNegativeFloat, NonNegativeInt, PositiveInt
 
-
 logger = logging.getLogger(__name__)
 
 # ----------------------------------------------------------------------------
@@ -9753,12 +9752,19 @@ class MaxTextConfig(
     if self.share_kv_projections and self.attention_type == "mla":
       raise ValueError("`share_kv_projections` is not compatible with `attention_type='mla'`.")
     if self.use_sliced_mla_proj and self.quantization:
-      # Qwix interception still quantizes the sliced dot_general; module-level quant
-      # (AQT / Fp8 / TE / batch split) would silently fall back to the unsliced path.
-      if not self.use_qwix_quantization or self.use_batch_split_schedule:
+      # Qwix interception and stateless TransformerEngine recipes quantize each sliced
+      # dot_general independently; stateful recipes (AQT / Fp8 / TE delayed scaling) and
+      # batch-split schedules are not supported.
+      stateless_te_quant = self.quantization in (
+          QuantizationType.TE_NO_QUANT,
+          QuantizationType.TE_FP8_CS,
+          QuantizationType.TE_MXFP8,
+      )
+      if (not self.use_qwix_quantization and not stateless_te_quant) or self.use_batch_split_schedule:
         raise ValueError(
             "`use_sliced_mla_proj` with quantization is only supported via Qwix interception "
-            "(use_qwix_quantization=True, use_batch_split_schedule=False)."
+            "(use_qwix_quantization=True) or stateless TransformerEngine recipes "
+            "(te_no_quant, te_fp8_currentscaling, te_mxfp8), with use_batch_split_schedule=False."
         )
 
     if self.use_manual_quantization and not self.use_batch_split_schedule:
@@ -10384,10 +10390,8 @@ class RLConfig(
         self.tokenizer_path = HF_IDS[model_name]
         self.tokenizer_type = TokenizerType.HUGGINGFACE
       else:
-        raise ValueError(
-            "model_name not found in HF_IDS in maxtext/src/maxtext/utils/globals.py. \
-          Please pass tokenizer_path in your command."
-        )
+        raise ValueError("model_name not found in HF_IDS in maxtext/src/maxtext/utils/globals.py. \
+          Please pass tokenizer_path in your command.")
 
     # Shared with MaxTextConfig.set_derived_values_and_validate (this class does not inherit it).
     validate_loss_free_load_balancing(self)

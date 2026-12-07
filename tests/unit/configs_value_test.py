@@ -1810,6 +1810,45 @@ class ConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(pydantic.ValidationError, "only supported via Qwix interception"):
       pyconfig.initialize(argv)
 
+  def test_sliced_mla_proj_allows_stateless_te_quantization(self):
+    """Tests that use_sliced_mla_proj=True is allowed with stateless TE recipes."""
+    for quantization in ("te_no_quant", "te_fp8_currentscaling", "te_mxfp8"):
+      with self.subTest(quantization=quantization):
+        argv = [
+            "",
+            _BASE_CONFIG_PATH,
+            "run_name=test",
+            "use_sliced_mla_proj=true",
+            f"quantization={quantization}",
+        ]
+        config = pyconfig.initialize(argv)
+        self.assertTrue(config.use_sliced_mla_proj)
+        self.assertEqual(config.quantization, quantization)
+
+  def test_sliced_mla_proj_disallows_stateful_te_delayedscaling(self):
+    """Tests that use_sliced_mla_proj=True rejects stateful TE delayed scaling."""
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "use_sliced_mla_proj=true",
+        "quantization=te_fp8_delayedscaling",
+    ]
+    with self.assertRaisesRegex(pydantic.ValidationError, "only supported via Qwix interception"):
+      pyconfig.initialize(argv)
+
+  def test_sliced_mla_proj_disallows_te_nvfp4(self):
+    """Tests that use_sliced_mla_proj=True rejects TE NVFP4 quantization."""
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "use_sliced_mla_proj=true",
+        "quantization=te_nvfp4",
+    ]
+    with self.assertRaisesRegex(pydantic.ValidationError, "only supported via Qwix interception"):
+      pyconfig.initialize(argv)
+
   def test_serve_fp8_weight_accepts_valid_config(self):
     """Tests valid serve_fp8_weight configuration."""
     argv = [

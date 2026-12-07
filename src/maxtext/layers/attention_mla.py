@@ -931,7 +931,9 @@ class MLA(Attention):
       low_rank_q = checkpoint_name(low_rank_q, "query_wa_proj")
       low_rank_q = self.q_norm(low_rank_q)  # RMSNorm on low rank
       low_rank_q = checkpoint_name(low_rank_q, "mla_q")
-      if self.config.use_sliced_mla_proj and self.wq_b.quant is None:
+      if self.config.use_sliced_mla_proj and (
+          self.wq_b.quant is None or getattr(self.wq_b.quant, "supports_sliced_contraction", False) is True
+      ):
         q_nope = self.wq_b(
             low_rank_q,
             out_sharding=query_sharding,
@@ -1020,7 +1022,9 @@ class MLA(Attention):
       wkva_out_sharding = self._hybrid_ulysses_head_sharding(KV_BATCH)
     else:
       wkva_out_sharding = create_sharding(self.mesh, key_logical_name)
-    if self.config.use_sliced_mla_proj and self.wkv_b.quant is None:
+    if self.config.use_sliced_mla_proj and (
+        self.wkv_b.quant is None or getattr(self.wkv_b.quant, "supports_sliced_contraction", False) is True
+    ):
       key_nope = self.wkv_b(
           low_rank_main,
           out_sharding=wkva_out_sharding,

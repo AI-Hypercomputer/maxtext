@@ -43,6 +43,7 @@ from flax.linen import fp8_ops
 import flax.linen as nn
 from flax import nnx
 from flax.nnx import variablelib
+
 # Support different packaging structures across environments even within
 # the same Qwix version identifier (imports from _src.utils vs _src).
 try:
@@ -195,6 +196,11 @@ class Quantization:
   # stochastic rounding do. False lets the Linen->NNX bridge drop its forked Rngs after
   # init; the default makes opting out deliberate.
   needs_apply_rngs: ClassVar[bool] = True
+
+  @property
+  def supports_sliced_contraction(self) -> bool:
+    """Whether `quant_dot_general` can safely run on slices of a shared kernel (e.g. `use_sliced_mla_proj`)."""
+    return False
 
   def dot_general_cls(self, mesh_axes: Tuple[str, ...] = ()):
     """Placeholder for dot_general implementation in subclasses."""
@@ -1873,6 +1879,22 @@ class TransformerEngineQuantization(Quantization):
     if recipe_name not in RECIPES:
       raise ValueError(f"Invalid TransformerEngine recipe: {recipe_name}")
     return RECIPES[recipe_name]()
+
+  @property
+  def supports_sliced_contraction(self) -> bool:
+    """Whether this TE recipe is stateless and compatible with sliced contractions.
+
+    Stateless recipes (`te_no_quant`, `te_fp8_currentscaling`, `te_mxfp8`) hold no
+    mutable amax history across calls and can quantize each kernel slice independently.
+    `te_fp8_delayedscaling` maintains per-call amax state and `te_nvfp4*` requires
+    128-element RHT alignment that MLA RoPE slices (e.g. dim 64) do not satisfy.
+    """
+    from transformer_engine.common import recipe  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+
+    return self._recipe is None or isinstance(
+        self._recipe,
+        (recipe.Float8CurrentScaling, recipe.MXFP8BlockScaling),
+    )
 
   @property
   def needs_apply_rngs(self) -> bool:
