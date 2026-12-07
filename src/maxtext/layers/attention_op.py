@@ -2328,6 +2328,9 @@ class AttentionOp(nnx.Module):
     use_ulysses = self.context_parallel_strategy == "ulysses"
     use_usp = self.context_parallel_strategy == "usp"
     cp_size = self._context_parallel_size()
+    use_mla_hybrid_ulysses = (
+        bool(getattr(self.config, "mla_hybrid_ulysses", False)) and cp_size > 1 and model_mode == MODEL_MODE_TRAIN
+    )
     if self.context_parallel_strategy == "halo" and cp_size > 1:
       return self.tpu_halo_flash_attention(
           query,
@@ -2345,6 +2348,12 @@ class AttentionOp(nnx.Module):
           decoder_segment_ids_kv=decoder_segment_ids_kv,
       )
     load_balanced_context_parallel = self._load_balanced_context_parallel(sequence_load_balanced)
+    if use_mla_hybrid_ulysses and load_balanced_context_parallel:
+      raise ValueError(
+          "`mla_hybrid_ulysses=True` is incompatible with load-balanced context parallelism "
+          "(`context_parallel_load_balance=True`): each device attends over the full sequence for its local "
+          "heads in natural order, so token reordering would corrupt sequence ordering."
+      )
     if use_tokamax_ring:
       self._validate_tpu_tokamax_ring_runtime(
           model_mode=model_mode,
@@ -2463,6 +2472,29 @@ class AttentionOp(nnx.Module):
           ulysses_axis,
           sequence_dim=2,
       )
+    elif use_mla_hybrid_ulysses:
+      if not self.config.use_tokamax_splash or self.config.use_jax_splash:
+        raise ValueError(
+            "`mla_hybrid_ulysses=True` with TPU flash attention requires `use_tokamax_splash=True` and "
+            "`use_jax_splash=False`."
+        )
+      context_axis = self.config.context_sharding
+      batch_axes = axis_names_q[0]
+      head_axes = axis_names_q[1]
+      if head_axes is None:
+        combined_head_axes = context_axis
+      elif isinstance(head_axes, tuple):
+        combined_head_axes = head_axes if context_axis in head_axes else (*head_axes, context_axis)
+      else:
+        combined_head_axes = head_axes if head_axes == context_axis else (head_axes, context_axis)
+      axis_names_q = jax.sharding.PartitionSpec(batch_axes, combined_head_axes, None, None)
+      axis_names_kv = jax.sharding.PartitionSpec(batch_axes, combined_head_axes, None, None)
+      sink_axis_names = jax.sharding.PartitionSpec(combined_head_axes) if sinks is not None else None
+      if decoder_segment_ids is not None:
+        segment_axis_names_q = jax.sharding.PartitionSpec(batch_axes, None)
+        segment_axis_names_kv = jax.sharding.PartitionSpec(batch_axes, None)
+        decoder_segment_ids = self._maybe_shard_with_pspec(decoder_segment_ids, segment_axis_names_q)
+        decoder_segment_ids_kv_in = self._maybe_shard_with_pspec(decoder_segment_ids_kv_in, segment_axis_names_kv)
 
     devices_in_data_fsdp = self.mesh.shape.get("data", 1) * self.mesh.shape.get("fsdp", 1)
     assert (query.shape[0] / devices_in_data_fsdp).is_integer(), (
@@ -2487,7 +2519,7 @@ class AttentionOp(nnx.Module):
           load_balanced=load_balanced_context_parallel,
           mask=None,
       )
-    elif use_ulysses:
+    elif use_ulysses or use_mla_hybrid_ulysses:
       sa_config = self._create_sa_config(blocks, query.shape[2], key.shape[2], attn_logits_soft_cap)
       if self.config.use_max_logit_estimate > 0:
         sa_config = dataclasses.replace(sa_config, max_logit_const=self.config.use_max_logit_estimate)
@@ -2611,7 +2643,13 @@ class AttentionOp(nnx.Module):
               chunk_size=self.chunk_attn_window_size,
           )
     max_logit_value = None
-    if not use_tokamax_ring and not use_ulysses and not use_usp and self.config.use_tokamax_splash:
+    if (
+        not use_tokamax_ring
+        and not use_ulysses
+        and not use_mla_hybrid_ulysses
+        and not use_usp
+        and self.config.use_tokamax_splash
+    ):
       # Create mask
       single_head_mask = mask  # tokamax now just uses a single mask and assumes broadcast to all heads
       if self.config.use_max_logit_estimate > 0:
@@ -2656,11 +2694,17 @@ class AttentionOp(nnx.Module):
         )
       else:
         splash_kernel = None
-    elif not use_tokamax_ring and not use_ulysses and not use_usp and self.config.use_jax_splash:
+    elif (
+        not use_tokamax_ring
+        and not use_ulysses
+        and not use_mla_hybrid_ulysses
+        and not use_usp
+        and self.config.use_jax_splash
+    ):
       if self.config.use_max_logit_estimate > 0:
         sa_config = dataclasses.replace(sa_config, max_logit_const=self.config.use_max_logit_estimate)
       segment_axis_names_splash_kernel = logical_to_spec((Q_LENGTH,))
-    elif not use_tokamax_ring and not use_ulysses and not use_usp:
+    elif not use_tokamax_ring and not use_ulysses and not use_mla_hybrid_ulysses and not use_usp:
       # Create multi-head mask
       multi_head_mask = splash_attention_mask.MultiHeadMask(masks=(mask,) * query.shape[1])
 
