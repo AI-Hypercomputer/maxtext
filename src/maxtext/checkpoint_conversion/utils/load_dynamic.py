@@ -54,7 +54,7 @@ Examples:
      ```
 
   C. Load from the Hugging Face Hub repo listed in `HF_IDS[model_name]`. Leave
-     `load_parameters_path` unset; an empty value fails config validation.
+     `load_parameters_path` unset (or pass `load_parameters_path=""` to clear a YAML value).
      ```
      python3 -m maxtext.trainers.pre_train.train src/maxtext/configs/base.yml \
          run_name=my_run \

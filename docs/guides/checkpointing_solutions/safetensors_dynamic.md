@@ -99,13 +99,7 @@ On large multi-host TPU allocations, pre-populate `${BASE_OUTPUT_DIRECTORY}/hf_c
 
 ### Use the default repository for `model_name`
 
-To use the default `HF_IDS` repository for `model_name`, leave `load_parameters_path` unset on the command line. MaxText resolves the exact `model_name` key, preserving suffixes such as `-Instruct`, through `HF_IDS` in [globals.py](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/utils/globals.py).
-
-```{note}
-
-Don't pass `load_parameters_path=""` on the command line. The CLI parser converts empty values to `None`, so config validation fails.
-
-```
+To use the default `HF_IDS` repository for `model_name`, leave `load_parameters_path` unset on the command line (or pass `load_parameters_path=""` to clear a path from a YAML config). MaxText resolves the exact `model_name` key, preserving suffixes such as `-Instruct`, through `HF_IDS` in [globals.py](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/utils/globals.py).
 
 ## Streaming mode (experimental)
 
@@ -160,15 +154,15 @@ Both the default (`safetensors_dynamic_streaming=False`) and streaming paths sup
 
 ## MaxText configuration
 
-| Flag                            | Description                                                                                                                                                                                  | Type               | Default     |
-| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------- | :---------- |
-| `source_checkpoint_layout`      | Format of the checkpoint to load. Set to `"safetensors_dynamic"` to load and convert Hugging Face `.safetensors` weights directly at startup.                                                | `string`           | `"orbax"`   |
-| `safetensors_dynamic_streaming` | Experimental. When `True` with `source_checkpoint_layout="safetensors_dynamic"`, streams decoder layers sequentially to limit transient HBM usage.                                           | `boolean`          | `False`     |
-| `load_parameters_path`          | A `gs://` or local `.safetensors` directory, `hf://<org>/<repo>`, or `<org>/<repo>`. Leave unset to use `HF_IDS[model_name]`; passing `load_parameters_path=""` on the CLI fails validation. | `string`           | `""`        |
-| `base_output_directory`         | Output directory for training artifacts. Must use a `gs://` prefix when caching weights from Hugging Face Hub (`hf_cache/`).                                                                 | `string`           | `""`        |
-| `hf_access_token`               | Hugging Face token that Host 0 uses to download private or gated repositories. Deprecated: prefer the `HF_TOKEN` environment variable.                                                       | `string` or `None` | `""`        |
-| `weight_dtype`                  | Target weight dtype in MaxText (for example `"bfloat16"`). We recommend `"bfloat16"` when loading BF16 Hugging Face checkpoints to reduce memory usage.                                      | `string`           | `"float32"` |
-| `scan_layers`                   | Scanned (`True`) or unscanned (`False`) decoder layer layout, including nested `-local_layers` block scans.                                                                                  | `boolean`          | `True`      |
+| Flag                            | Description                                                                                                                                                                  | Type               | Default     |
+| :------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------- | :---------- |
+| `source_checkpoint_layout`      | Format of the checkpoint to load. Set to `"safetensors_dynamic"` to load and convert Hugging Face `.safetensors` weights directly at startup.                                | `string`           | `"orbax"`   |
+| `safetensors_dynamic_streaming` | Experimental. When `True` with `source_checkpoint_layout="safetensors_dynamic"`, streams decoder layers sequentially to limit transient HBM usage.                           | `boolean`          | `False`     |
+| `load_parameters_path`          | A `gs://` or local `.safetensors` directory, `hf://<org>/<repo>`, or `<org>/<repo>`. Leave unset (or pass `load_parameters_path=""` on the CLI) to use `HF_IDS[model_name]`. | `string`           | `""`        |
+| `base_output_directory`         | Output directory for training artifacts. Must use a `gs://` prefix when caching weights from Hugging Face Hub (`hf_cache/`).                                                 | `string`           | `""`        |
+| `hf_access_token`               | Hugging Face token that Host 0 uses to download private or gated repositories. Deprecated: prefer the `HF_TOKEN` environment variable.                                       | `string` or `None` | `""`        |
+| `weight_dtype`                  | Target weight dtype in MaxText (for example `"bfloat16"`). We recommend `"bfloat16"` when loading BF16 Hugging Face checkpoints to reduce memory usage.                      | `string`           | `"float32"` |
+| `scan_layers`                   | Scanned (`True`) or unscanned (`False`) decoder layer layout, including nested `-local_layers` block scans.                                                                  | `boolean`          | `True`      |
 
 ### Unsupported and ignored flags
 
