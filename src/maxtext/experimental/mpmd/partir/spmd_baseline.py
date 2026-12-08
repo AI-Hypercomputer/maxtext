@@ -201,14 +201,34 @@ def _layers(count: int, kind: str) -> str:
 
 def baseline_notes(hparams: hparams_lib.Hparams, *, pure_fsdp: bool = False) -> list[str]:
   """Returns how the baseline's program differs from the MPMD run's beyond the pipeline itself."""
+  needs = (
+      "its own logical axis rules and mesh axes"
+      if hparams.shard_mode == "explicit"
+      else "shard_mode=explicit and its own logical axis rules"
+  )
+  why_unsplit = (
+      # MaxText runs the schedule only in its scanned DeepSeek decoder, under shard_mode=explicit and the logical axis
+      # rules and mesh axes of deepseek3-671b-batchsplit.yml, which the baseline does not set (shard_mode: under
+      # --shard_mode=explicit).
+      f"the baseline does not turn on MaxText's batch-split schedule (it needs {needs})"
+      if pure_fsdp
+      else "MaxText's pipeline has no batch-split schedule"
+  )
+  batch_split_note = (
+      f"{why_unsplit[0].upper()}{why_unsplit[1:]}, so the baseline runs every MoE layer unsplit, where the MPMD run's"
+      " --batch_split splits each microbatch in two and its MoE layers compute YaRN RoPE (the baseline's are pinned to"
+      " rope_type=default, as are the MPMD run's dense layers) and keep their own residuals whatever --remat says."
+  )
   if pure_fsdp:
-    return []
+    return [batch_split_note] if hparams.batch_split else []
   notes = []
   if len(set(hparams.stage_layer_counts)) > 1:
     notes.append(
         f"MaxText's pipeline gives every stage the same number of layers; the MPMD run's"
         f" --stage_layer_counts={','.join(map(str, hparams.stage_layer_counts))} has no MaxText equivalent."
     )
+  if hparams.batch_split:
+    notes.append(batch_split_note)
   if hparams.decoder_block != "deepseek":
     return notes
   pipelined = pipelined_layers(hparams)
@@ -426,6 +446,8 @@ def spmd_flags(
       )
     settings["ici_fsdp_parallelism"] = fsdp_deg // num_slices
     tensor = devices_per_slice // (fsdp_deg // num_slices * expert)
+    # MaxText's DeepSeek layer does not trace under sharding in types with a tensor axis (as the MPMD side refuses).
+    hparams_lib.check_explicit_tensor_parallelism(hparams, tensor)
     if tensor > 1:
       settings["ici_tensor_parallelism"] = tensor
     if num_slices > 1:
@@ -450,6 +472,7 @@ def spmd_flags(
       )
     settings["ici_fsdp_parallelism"] = fsdp_deg // stage_slices
     tensor = devices_per_stage // (fsdp_deg * expert)
+    hparams_lib.check_explicit_tensor_parallelism(hparams, tensor)
     if tensor > 1:
       settings["ici_tensor_parallelism"] = tensor
   # As `config.build_maxtext_config`: `simple` and `default` build the
@@ -469,6 +492,15 @@ def spmd_flags(
     settings["rope_type"] = "default"
   if decoder_block == "deepseek" and hparams.first_num_dense_layers >= 0:
     settings["first_num_dense_layers"] = hparams.first_num_dense_layers
+  if decoder_block == "deepseek":
+    # Mirrors `config.build_maxtext_config`, which pins the batch-split schedule to --batch_split; MaxText's pipeline
+    # has none to run (`baseline_notes`).
+    settings["use_batch_split_schedule"] = False
+  if hparams.shard_mode != "auto" or "shard_mode" in hparams_lib.read_model_yaml_metadata(hparams.maxtext_model_name):
+    # Mirrors `config.build_maxtext_config`, which pins it to --shard_mode; MaxText's pipeline runs under sharding in
+    # types too. Left out under auto, MaxText's default, unless the model config sets one, so that those commands stay
+    # as they were.
+    settings["shard_mode"] = hparams.shard_mode
   if not pure_fsdp and unscanned_layers_outside_pipeline(hparams):
     # MaxText runs the layers outside its pipeline unscanned without
     # `jax.checkpoint`, scanned with it; otherwise MaxText's default (scanned).

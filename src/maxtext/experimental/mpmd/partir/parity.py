@@ -56,6 +56,7 @@ README's Parity section)::
 from __future__ import annotations
 
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 import math
 from typing import Any, NamedTuple
@@ -71,7 +72,9 @@ import pathwaysutils
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.utils import max_logging
 
+from maxtext.experimental.mpmd.partir import batch_split as batch_split_lib
 from maxtext.experimental.mpmd.partir import hparams as hparams_lib
+from maxtext.experimental.mpmd.partir import mesh_utils
 from maxtext.experimental.mpmd.partir import runner as runner_lib
 from maxtext.experimental.mpmd.partir import train_step as train_step_lib
 
@@ -514,22 +517,46 @@ def _compare_params(mpmd_params, spmd_params, norm_floor=1.0) -> TreeDiff:
 
 
 def _run_reference(runnable, steps):
-  """Runs the unsharded SPMD step; returns (losses, step-1 grads, params)."""
+  """Runs the SPMD step; returns (losses, step-1 grads, params).
+
+  Unsharded, on one device, except under ``--batch_split``: MaxText's batch-split layer does not run on one device
+  (``batch_split.SINGLE_DEVICE_LIMITATION``), so that reference is one SPMD program over stage 0's devices, laid out
+  as a stage is (``runner.build`` built its model on stage 0's mesh). It is still no pipeline: what it checks is that
+  partitioning the step into stages changes nothing.
+  """
   # The reference is deliberately left unsharded: it exists to say what the
   # arithmetic should produce, so the fewer transformations applied to it the
   # better. Its inputs and outputs are committed to the one device it runs on:
   # left uncommitted, a model that constrains shardings inside (DeepSeek's
   # layers) returned step 1's state committed to another sharding, and step 2
   # compiled the program again (3.5 min for deepseek3-tiny with mHC on TPU7x).
-  device = jax.sharding.SingleDeviceSharding(runnable.plan.layer_mesh.devices.flat[0])
-  step_fn = jax.jit(runnable.train_step, in_shardings=device, out_shardings=device)
-  state, batch = jax.device_put((runnable.state, runnable.batch), device)
+  if runnable.hparams.batch_split:
+    mesh, fsdp_size = runnable.plan.layer_mesh, runnable.plan.topology.fsdp_size
+    units = batch_split_lib.unit_names(runnable.maxtext_config)
+    shardings = (
+        runner_lib.shard_tree_on_fsdp(mesh, runnable.state, fsdp_size, fsdp_only_units=units),
+        runner_lib.shard_tree_on_fsdp(mesh, runnable.batch, fsdp_size),
+    )
+    step_fn = jax.jit(runnable.train_step, in_shardings=shardings, out_shardings=(shardings[0], None))
+    state, batch = jax.device_put((runnable.state, runnable.batch), shardings)
+  elif mesh_utils.is_explicit_mesh(runnable.graphdef.mesh):
+    # Under sharding in types the reference's arrays are typed on its one-device mesh, like the model's own.
+    device = jax.sharding.NamedSharding(runnable.graphdef.mesh, jax.sharding.PartitionSpec())
+    step_fn = jax.jit(runnable.train_step, in_shardings=device, out_shardings=device)
+    state, batch = jax.device_put((runnable.state, runnable.batch), device)
+  else:
+    device = jax.sharding.SingleDeviceSharding(runnable.plan.layer_mesh.devices.flat[0])
+    step_fn = jax.jit(runnable.train_step, in_shardings=device, out_shardings=device)
+    state, batch = jax.device_put((runnable.state, runnable.batch), device)
+  # The model's mesh: under sharding in types, MaxText's layers and the step resolve their shardings against it.
+  context = jax.set_mesh(runnable.graphdef.mesh) if mesh_utils.is_explicit_mesh(runnable.graphdef.mesh) else None
   losses, grads = [], None
-  for step in range(steps):
-    state, loss = step_fn(state, batch)
-    losses.append(float(loss))
-    if step == 0:
-      grads = _step1_gradients(state.opt_state)
+  with context if context is not None else contextlib.nullcontext():
+    for step in range(steps):
+      state, loss = step_fn(state, batch)
+      losses.append(float(loss))
+      if step == 0:
+        grads = _step1_gradients(state.opt_state)
   return tuple(losses), grads, state.params
 
 
@@ -578,6 +605,15 @@ def check_parity(
     raise ValueError(
         f"--noise_floor_microbatches={floor_microbatches} does not divide the"
         f" global batch of {mpmd_runnable.batch_size}."
+    )
+  if floor_microbatches and hparams.batch_split:
+    # The batch-split layer halves each device's rows of a microbatch (the floor run's too), which only fails inside
+    # it, after the MPMD and SPMD runs.
+    hparams_lib.check_microbatch_split(
+        dataclasses.replace(hparams, num_microbatches=floor_microbatches),
+        devices_per_stage=mpmd_runnable.plan.topology.devices_per_stage,
+        data_parallel_size=mpmd_runnable.plan.topology.data_parallel_size,
+        microbatches_flag="--noise_floor_microbatches",
     )
 
   max_logging.log("Configuration under test:")
@@ -654,6 +690,9 @@ def parity_notes(maxtext_config: Any, data_parallel_size: int, platform: str = "
     # TPU7x: step-1 gradients 1.15e-3 from the reference with
     # matmul_precision=highest alone, 3.2e-7 with both).
     missing.append("JAX_DEFAULT_MATMUL_PRECISION=highest (the simple model's layers take JAX's default precision)")
+  if batch_split_lib.enabled(maxtext_config) and jax.config.jax_default_matmul_precision not in exact:
+    # Neither does it reach MaxText's batch-split layer, whose matmuls take JAX's default precision.
+    missing.append("JAX_DEFAULT_MATMUL_PRECISION=highest (the batch-split layers take JAX's default precision)")
   if platform == "tpu" and compute_dtype == jnp.float32 and missing:
     notes.append(
         "On TPU a float32 matmul at the default precision multiplies in bfloat16 passes, whose rounding the"
@@ -664,9 +703,12 @@ def parity_notes(maxtext_config: Any, data_parallel_size: int, platform: str = "
     # `models._bind_pregathered` / `_cast_sharded` reduce-scatter the gathered
     # weights' gradients in the compute dtype, for speed; the unsharded
     # reference accumulates float32 gradients. The floor run is unsharded too.
+    # Under --batch_split both are sharded over stage 0's devices, but the
+    # other units' gradients still take the pre-gather's path only in MPMD.
+    reference = "the reference" if batch_split_lib.enabled(maxtext_config) else "the unsharded reference"
     notes.append(
         f"MPMD reduce-scatters gradients over the stage's devices in"
-        f" {compute_dtype.name}, the unsharded reference accumulates them in"
+        f" {compute_dtype.name}, {reference} accumulates them in"
         " float32, and the noise floor does not see that: for a like-for-like"
         " check run with --maxtext_overrides=dtype=float32."
     )
@@ -677,6 +719,10 @@ def parity_notes(maxtext_config: Any, data_parallel_size: int, platform: str = "
     # step-1 loss 6.9e-6 from the reference (floor 3.7e-7), router gradients
     # 4.4% (floor 0.8%); with all 16 experts routed, 1.6e-6 (floor 3.1e-6)
     # and every gradient within 0.71%.
+    rerun = f"--maxtext_overrides=num_experts_per_tok={num_experts}"
+    if batch_split_lib.enabled(maxtext_config):
+      # The batch-split layer only routes to the experts of the selected groups (batch_split.check_config).
+      rerun += f" --maxtext_overrides=topk_routing_group={maxtext_config.n_routing_groups}"
     notes.append(
         f"Each token goes to {top_k} of {num_experts} experts. Where two"
         " experts' scores nearly tie, the MPMD program's rounding (its"
@@ -684,8 +730,7 @@ def parity_notes(maxtext_config: Any, data_parallel_size: int, platform: str = "
         " other one, which moves the loss and the router and expert gradients"
         " in a jump that the floor, an SPMD run, need not show. If only those"
         " fail, check the MoE machinery without the discontinuity by"
-        " rerunning with"
-        f" --maxtext_overrides=num_experts_per_tok={num_experts}."
+        f" rerunning with {rerun}."
     )
   return notes
 

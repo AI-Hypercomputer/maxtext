@@ -18,9 +18,11 @@ These run the MPMD-only code paths (pre-gather, deferred expert-gradient reduce-
 need neither Shardy MPMD nor Pathways.
 """
 
+import contextlib
 import dataclasses
 import gc
 import re
+import sys
 import unittest
 from unittest import mock
 
@@ -35,8 +37,11 @@ import numpy as np
 
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.common.common_types import MODEL_MODE_TRAIN
+from maxtext.layers import linears
+from maxtext.layers import moe
 from maxtext.utils import model_creation_utils
 
+from maxtext.experimental.mpmd.partir import batch_split
 from maxtext.experimental.mpmd.partir import config as config_lib
 from maxtext.experimental.mpmd.partir import hparams as hp
 from maxtext.experimental.mpmd.partir import mesh_utils
@@ -56,6 +61,19 @@ def cpu_devices(count):
   if len(devices) < count:
     raise unittest.SkipTest(f"needs {count} CPU devices (XLA_FLAGS=--xla_force_host_platform_device_count={count})")
   return devices[:count]
+
+
+def jax_own_sharding_constraint():
+  """Puts JAX's own jax.lax.with_sharding_constraint back in place while the context is entered.
+
+  maxtext.integration.tunix.tunix_adapter, which model_creation_utils imports (so does every pytest process that
+  collects this file), replaces it process-wide with one that reshards wherever the constraint fails. Under Explicit
+  axes, where a sharding constraint only asserts, that would hide a constraint the port uses where it must reshard; the
+  port itself never imports the adapter.
+  """
+  adapter = sys.modules.get("maxtext.integration.tunix.tunix_adapter")
+  jax_own = getattr(adapter, "_orig_wsc", jax.lax.with_sharding_constraint)  # what the adapter replaced
+  return mock.patch.object(jax.lax, "with_sharding_constraint", jax_own)
 
 
 def rel_l2(mine, theirs):
@@ -79,17 +97,28 @@ def batch_of(rows, seq_len, vocab_size, seed=0):
 
 
 def build(hparams, devices, unit_shard_fn=None):
-  """The MaxText config, stage topology, graphdef and parameters `runner.build` would make, without Shardy."""
+  """The MaxText config, stage topology, graphdef and parameters `runner.build` would make for the MPMD step, without
+  Shardy: under --shard_mode=explicit built under the logical axis rules the step runs the layers under
+  (models.build_context)."""
   cfg = config_lib.build_maxtext_config(hparams)
-  topology = mesh_utils.create_stage_meshes(devices, hparams.num_stages, hparams.fsdp, hparams.expert)
-  graphdef, params = models.PipelinedTransformer.init_split(
-      config=cfg,
-      mesh=topology.meshes["m0"],
-      rngs=nnx.Rngs(hparams.seed),
-      unit_shard_fn=unit_shard_fn,
-      remat_policy=hparams.mpmd_remat_policy,
-      stage_layer_counts=hparams.stage_layer_counts,
+  topology = mesh_utils.create_stage_meshes(
+      devices,
+      hparams.num_stages,
+      hparams.fsdp,
+      hparams.expert,
+      batch_split=hparams.batch_split,
+      explicit=hparams.shard_mode == "explicit",
   )
+  microbatch_rows = int(cfg.per_device_batch_size * topology.devices_per_stage) // hparams.num_microbatches
+  with models.build_context(cfg, topology.meshes["m0"], microbatch_rows):
+    graphdef, params = models.PipelinedTransformer.init_split(
+        config=cfg,
+        mesh=topology.meshes["m0"],
+        rngs=nnx.Rngs(hparams.seed),
+        unit_shard_fn=unit_shard_fn,
+        remat_policy=hparams.mpmd_remat_policy,
+        stage_layer_counts=hparams.stage_layer_counts,
+    )
   return cfg, topology, graphdef, params
 
 
@@ -102,6 +131,32 @@ def deepseek3_tiny(**kw):
       vocab_size=512,
       first_num_dense_layers=1,
       maxtext_overrides=("dtype=float32",),
+      **kw,
+  )
+
+
+def deepseek3_tiny_batch_split(**kw):
+  """deepseek3-tiny under --batch_split, on one stage of data=1 x fsdp=2 x expert=2 CPU devices (the 4 MaxText's CPU
+  tests run with): layer0 dense, layer1-3 MoE.
+
+  Its YAML leaves off the node-limited routing MaxText's batch-split layer always computes (batch_split.check_config),
+  hence the routing groups.
+  """
+  return hp.Hparams(
+      model_name="deepseek3-tiny",
+      num_layers=4,
+      num_stages=1,
+      fsdp=2,
+      expert=2,
+      max_target_length=16,
+      emb_dim=128,
+      mlp_dim=256,
+      vocab_size=512,
+      first_num_dense_layers=1,
+      per_device_batch_size=4.0,
+      num_microbatches=2,
+      maxtext_overrides=("n_routing_groups=4", "topk_routing_group=2"),
+      batch_split=True,
       **kw,
   )
 
@@ -465,6 +520,30 @@ class DeferredExpertGradTest(unittest.TestCase):
 
     self.assertEqual((defers(2), defers(4)), (False, True))
 
+  def test_not_deferred_under_explicit_sharding(self):
+    """Under --shard_mode=explicit the expert gradients' reduce-scatter never defers: the deferral drops the psum JAX's
+    transpose of a check_vma=False shard_map adds to an auto-sharded input, which is not verified under sharding in
+    types. test_microbatch_the_stage_cannot_split's stage, whose 4-row microbatches defer under auto: under explicit
+    the same expert weights are still pre-gathered, and only the deferral is off."""
+    self.enterContext(jax_own_sharding_constraint())
+    pregathered_experts, deferred = {}, {}
+    for shard_mode in ("auto", "explicit"):
+      h = deepseek3_tiny(
+          num_layers=2, num_stages=1, fsdp=4, num_microbatches=4, per_device_batch_size=2.0, shard_mode=shard_mode
+      )
+      _, _, graphdef, params = build(h, cpu_devices(4))
+      self.assertEqual(mesh_utils.is_explicit_mesh(graphdef.mesh), shard_mode == "explicit")
+      params = models.shard_tree_on_fsdp(graphdef.mesh, params, graphdef.fsdp_size, device_put=True)
+      with jax.set_mesh(graphdef.mesh):  # as Runnable.lower traces the step
+        pregathered = jax.eval_shape(
+            lambda p, g=graphdef: models.pregather_params(g, p, microbatch_rows=4, wrap=IDENTITY), params
+        )
+      experts = pregathered["layer1"]["DeepSeekMoeBlock_0"]["MoeBlock_0"]
+      pregathered_experts[shard_mode] = all(experts[name].get_value() is not None for name in ("wi_0", "wi_1", "wo"))
+      deferred[shard_mode] = models.should_defer_bwd_reduce_scatter(graphdef, params, pregathered, microbatch_rows=4)
+    self.assertEqual(pregathered_experts, {"auto": True, "explicit": True})
+    self.assertEqual(deferred, {"auto": True, "explicit": False})
+
   def test_decoupled_weight_only_pregather_matches_spmd_grads(self):
     """When stage weights fit the pre-gather budget but exceed the deferred-grad budget, 3D MoE weights still
     pre-gather once per step while their gradients reduce-scatter per microbatch and match SPMD."""
@@ -598,6 +677,437 @@ class InitSplitTest(unittest.TestCase):
         if id(a) not in before | held and devices[0] in a.devices() and a.nbytes >= 1024
     ]
     self.assertEqual(left, [])  # RNG keys and scalars stay; no weights
+
+
+def by_path(tree):
+  """The leaves of `tree` (an nnx.State, or a nested dict such as batch_split.WEIGHT_SPECS) by their keystr path."""
+  pure = nnx.to_pure_dict(tree) if isinstance(tree, nnx.State) else tree
+  return {jax.tree_util.keystr(path): leaf for path, leaf in jax.tree_util.tree_flatten_with_path(pure)[0]}
+
+
+class BatchSplitTest(unittest.TestCase):
+  """--batch_split: the weights' layout on a batch-split stage mesh, what pre-gathers, and what forward hands the layer.
+
+  MaxText's batch-split layer runs Splash attention, a Pallas TPU kernel that does not lower on CPU, so no test here
+  runs it.
+  """
+
+  # Logical axes, shape, and the at-rest spec with fsdp_only (a batch-split layer's weights) and without it. Each
+  # FSDP-shardable dim divides by fsdp x expert, so only the flag decides between the two.
+  LAYOUTS = (
+      (("embed", "mlp"), (128, 64), P("fsdp", None), P(("fsdp", "expert"), None)),
+      (("q_lora", "q_heads", "kv"), (32, 4, 192), P("fsdp", None, None), P(("fsdp", "expert"), None, None)),
+      (("heads", "kv", "embed"), (4, 128, 128), P(None, None, "fsdp"), P(None, None, ("fsdp", "expert"))),
+      (("expert_only", "embed_moe", None), (16, 128, 64), P("expert", "fsdp", None), P("expert", "fsdp", None)),
+      (("expert_only", None, "embed_moe"), (16, 64, 128), P("expert", None, "fsdp"), P("expert", None, "fsdp")),
+  )
+
+  def test_leaf_shardings_shard_non_expert_weights_over_fsdp_alone(self):
+    """With fsdp_only (a batch-split layer's weights) a non-expert weight is FSDP-sharded over fsdp alone, replicated
+    over expert, as MaxText's batch-split layer gathers it; without it, over fsdp x expert. The flag decides, not the
+    mesh: on a batch-split stage mesh the units that do not run the batch-split layer (the embedding, the dense layers,
+    the output head) keep fsdp x expert, as on a mesh built without --batch_split. An expert weight keeps its expert dim
+    on expert and its embed dim on fsdp either way."""
+    devices = cpu_devices(4)
+    batch_split_mesh = mesh_utils.create_stage_meshes(devices, 1, 2, 2, batch_split=True).meshes["m0"]
+    plain_mesh = mesh_utils.create_stage_meshes(devices, 1, 2, 2).meshes["m0"]
+    self.assertEqual(
+        (batch_split_mesh.axis_names, plain_mesh.axis_names), (("data", "fsdp", "expert"), ("fsdp", "expert"))
+    )
+    for logical_axes, shape, fsdp_only_spec, spec in self.LAYOUTS:
+      leaf = jax.ShapeDtypeStruct(shape, jnp.float32)
+      expert = "expert_only" in logical_axes
+      for mesh in (batch_split_mesh, plain_mesh):
+        for fsdp_only in (True, False):
+          with self.subTest(logical_axes=logical_axes, mesh=mesh.axis_names, fsdp_only=fsdp_only):
+            flag = {"fsdp_only": True} if fsdp_only else {}  # off by default
+            sharding = models.leaf_shardings(mesh, leaf, fsdp_size=2, logical_axes=logical_axes, **flag)
+            self.assertEqual(sharding.sharded.spec, fsdp_only_spec if fsdp_only else spec)
+            self.assertEqual(
+                models.shard_leaf_on_fsdp(mesh, leaf, 2, logical_axes=logical_axes, **flag), sharding.sharded
+            )
+            # Gathering undoes FSDP only: an expert weight's expert dim stays partitioned.
+            self.assertEqual(sharding.gathered.spec, P("expert", None, None) if expert else P(*[None] * len(shape)))
+            self.assertEqual(sharding.expert_sharded, expert)
+            self.assertTrue(sharding.needs_gather)
+
+  def test_batch_split_layers_rest_as_the_layer_gathers_them(self):
+    """Each batch-split layer's parameters, laid out at rest on their stage's mesh as runner.build places them
+    (shard_tree_on_fsdp, fsdp_only for the units batch_split.unit_names gives), are batch_split.WEIGHT_SPECS, the
+    explicit-sharding island's in_sharding: entering the island moves no bytes. Of WEIGHT_SPECS, only the routing bias is
+    not a parameter: it is a moe.MoEBiasVar of the layer's rest, which the layer reads but does not train."""
+    h = deepseek3_tiny_batch_split()
+    cfg, topology, graphdef, params = build(h, cpu_devices(4))
+    name_to_mesh = mesh_utils.create_name_to_mesh_assignment(num_layers=h.num_layers, num_stages=h.num_stages)
+    want = by_path(batch_split.WEIGHT_SPECS)
+    bias = "['DeepSeekMoeBlock_0']['MoeBlock_0']['gate']['bias']"
+    units = [name for name in params if models._is_batch_split_unit(graphdef, name)]  # pylint: disable=protected-access
+    self.assertEqual(units, ["layer1", "layer2", "layer3"])
+    for layer_index in (1, 2, 3):
+      name = mesh_utils.layer_name(layer_index)
+      rest_bias = graphdef.layer_rests[layer_index]["DeepSeekMoeBlock_0"]["MoeBlock_0"]["gate"]["bias"]
+      self.assertIsInstance(rest_bias, moe.MoEBiasVar)
+      mesh = topology.meshes[name_to_mesh[name]]
+      at_rest = by_path(
+          models.shard_tree_on_fsdp(mesh, params[name], h.fsdp, fsdp_only=name in batch_split.unit_names(cfg))
+      )
+      ndims = {path: leaf.ndim for path, leaf in by_path(params[name]).items()}
+      self.assertEqual(sorted(at_rest), sorted(set(want) - {bias}), name)
+      # Compared as shardings, not specs (WEIGHT_SPECS writes P(None) where the layout writes P()). That would hide a
+      # difference over a size-1 axis, so the stage has 2 devices on each axis WEIGHT_SPECS names: fsdp and expert.
+      self.assertEqual(dict(mesh.shape), {"data": 1, "fsdp": 2, "expert": 2})
+      moved = [
+          (path, sharding.spec, want[path])
+          for path, sharding in at_rest.items()
+          if not sharding.is_equivalent_to(NamedSharding(mesh, want[path]), ndims[path])
+      ]
+      self.assertEqual(moved, [], name)
+
+  def test_train_state_rests_fsdp_only_in_the_batch_split_layers_alone(self):
+    """The train state's layout, as runner.build gives the step (shard_tree_on_fsdp with fsdp_only_units=
+    batch_split.unit_names): each batch-split layer's parameters and both AdamW moments rest as batch_split.WEIGHT_SPECS,
+    and the other units' -- the embedding, the dense layer and the output head -- as on a stage mesh built without
+    --batch_split, over fsdp x expert, on the same batch-split mesh."""
+    h = deepseek3_tiny_batch_split()
+    devices = cpu_devices(4)
+    cfg, topology, _, params = build(h, devices)
+    mesh = topology.meshes["m0"]
+    plain_mesh = mesh_utils.create_stage_meshes(devices, 1, 2, 2).meshes["m0"]
+    units = batch_split.unit_names(cfg)
+    self.assertEqual(units, {"layer1", "layer2", "layer3"})
+    shardings = models.shard_tree_on_fsdp(
+        mesh, ts.create_train_state(params, h.learning_rate), h.fsdp, fsdp_only_units=units
+    )
+    adam = shardings.opt_state[0]
+    self.assertEqual((shardings.step, adam.count), (NamedSharding(mesh, P()),) * 2)
+    # As in test_batch_split_layers_rest_as_the_layer_gathers_them, compared as shardings on a mesh with 2 devices on
+    # each of fsdp and expert.
+    self.assertEqual(dict(mesh.shape), {"data": 1, "fsdp": 2, "expert": 2})
+    weight_specs = by_path(batch_split.WEIGHT_SPECS)
+    moved = []
+    for unit, unit_params in params.items():
+      if unit in units:
+        want = {path: NamedSharding(mesh, spec) for path, spec in weight_specs.items()}
+      else:
+        plain = by_path(models.shard_tree_on_fsdp(plain_mesh, unit_params, h.fsdp))
+        want = {path: NamedSharding(mesh, sharding.spec) for path, sharding in plain.items()}
+      ndims = {path: leaf.ndim for path, leaf in by_path(unit_params).items()}
+      for tree_name, tree in (("params", shardings.params), ("mu", adam.mu), ("nu", adam.nu)):
+        at_rest = by_path(tree[unit])
+        self.assertEqual(sorted(at_rest), sorted(ndims), (unit, tree_name))
+        moved += [
+            (unit, tree_name, path, sharding.spec)
+            for path, sharding in at_rest.items()
+            if not sharding.is_equivalent_to(want[path], ndims[path])
+        ]
+    self.assertEqual(moved, [])
+    # Not replicated over expert, unlike the batch-split layers' non-expert weights: an embedding dim over fsdp x expert.
+    over_both = {
+        ("embed", "['embedding']"): P(None, ("fsdp", "expert")),
+        ("layer0", "['mlp']['wi_0']['kernel']"): P(("fsdp", "expert"), None),
+        ("unembed", "['logits_dense']['kernel']"): P(("fsdp", "expert"), None),
+    }
+    for tree in (shardings.params, adam.mu, adam.nu):
+      self.assertEqual({(unit, path): by_path(tree[unit])[path].spec for unit, path in over_both}, over_both)
+
+  def test_pregather_skips_the_batch_split_layers(self):
+    """A batch-split layer all-gathers its weights itself (deepseek_batchsplit.gather_weights), so pregather_params
+    gives it no pre-gathered copy; the embedding, the dense layer and the output head are still pre-gathered. With the
+    schedule off, the same parameters on the same mesh pre-gather every unit: the schedule skips them, not the budget.
+    """
+    h = deepseek3_tiny_batch_split()
+    _, _, graphdef, params = build(h, cpu_devices(4))
+    # A microbatch: a stage's 16 rows (per_device_batch_size 4 x 4 devices) over 2 microbatches, 2 rows for each of
+    # the stage's 4 fsdp x expert devices.
+    rows = 8
+
+    def pregathered_units(gdef):
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(gdef, p, microbatch_rows=rows, wrap=IDENTITY), params
+      )
+      return {name: unit is not None for name, unit in pregathered.items()}
+
+    self.assertEqual(
+        pregathered_units(graphdef),
+        {"embed": True, "layer0": True, "layer1": False, "layer2": False, "layer3": False, "unembed": True},
+    )
+    unsplit = dataclasses.replace(
+        graphdef, config=config_lib.build_maxtext_config(dataclasses.replace(h, batch_split=False))
+    )
+    self.assertEqual(set(pregathered_units(unsplit).values()), {True})
+
+  def test_is_batch_split_unit(self):
+    """The decoder layers past first_num_dense_layers, by their unit name; never the dense layer or another unit."""
+    h = deepseek3_tiny_batch_split()
+    _, _, graphdef, _ = build(h, cpu_devices(4))
+    is_batch_split_unit = models._is_batch_split_unit  # pylint: disable=protected-access
+    self.assertEqual(
+        {name: is_batch_split_unit(graphdef, name) for name in ("layer0", "layer1", "layer3")},
+        {"layer0": False, "layer1": True, "layer3": True},
+    )
+    for name in ("embed", "unembed", "pre_m0", "post_m1", "layer", "layer1_bwd"):
+      self.assertFalse(is_batch_split_unit(graphdef, name), name)
+    unsplit = dataclasses.replace(
+        graphdef, config=config_lib.build_maxtext_config(dataclasses.replace(h, batch_split=False))
+    )
+    self.assertFalse(is_batch_split_unit(unsplit, "layer1"))
+
+  def test_forward_hands_each_moe_layer_to_the_batch_split_layer(self):
+    """forward runs each MoE layer as batch_split.apply_layer, on the stage mesh, with the token positions and the
+    layer's own parameters as they come in: not cast, not pre-gathered and not checkpointed, as the batch-split layer
+    casts, gathers and saves its residuals itself. The dense layer still runs MaxText's layer, checkpointed under
+    --remat. apply_layer is replaced by a stand-in that records what it is given: it refuses CPU devices, on which
+    MaxText's layer does not lower."""
+    h = deepseek3_tiny_batch_split(remat=True, remat_policy="save_dot_except_mlp")
+    _, _, graphdef, params = build(h, cpu_devices(4))
+    calls, traced = [], {}
+
+    def stand_in(config, mesh, weights, hidden_states, positions):
+      calls.append((config, mesh, weights, positions))
+      return hidden_states
+
+    def run(p, b):
+      traced.update(params=p, batch=b)
+      return models.forward(graphdef, p, b, wrap=IDENTITY)
+
+    with mock.patch.object(batch_split, "apply_layer", stand_in):
+      jaxpr = jax.make_jaxpr(run)(params, batch_of(8, h.max_target_length, h.vocab_size))
+    self.assertEqual(jaxpr.out_avals[0].shape, (8, 16, 512))
+    self.assertEqual(len(calls), 3)  # layer1-3
+    for layer_index, (config, mesh, weights, positions) in enumerate(calls, start=1):
+      name = mesh_utils.layer_name(layer_index)
+      self.assertIs(config, graphdef.config)
+      self.assertIs(mesh, graphdef.mesh)
+      self.assertIs(positions, traced["batch"]["inputs_position"])
+      batch_split.check_layer_params(weights, name)
+      given = {jax.tree_util.keystr(path): leaf for path, leaf in jax.tree_util.tree_flatten_with_path(weights)[0]}
+      # The very arrays the step traced: any cast, gather or checkpoint would have made new ones.
+      for path, leaf in jax.tree_util.tree_flatten_with_path(nnx.to_pure_dict(traced["params"][name]))[0]:
+        self.assertIs(given[jax.tree_util.keystr(path)], leaf, (name, jax.tree_util.keystr(path)))
+      rest_bias = graphdef.layer_rests[layer_index]["DeepSeekMoeBlock_0"]["MoeBlock_0"]["gate"]["bias"]
+      self.assertIs(given["['DeepSeekMoeBlock_0']['MoeBlock_0']['gate']['bias']"], rest_bias.get_value(), name)
+    # The embedding (saving nothing), then the dense layer with the policy; no MoE layer.
+    self.assertEqual([policy is None for policy in checkpoint_policies(jaxpr.jaxpr)], [True, False])
+
+
+class ExplicitShardingTest(unittest.TestCase):
+  """--shard_mode=explicit: how the port's own sharding steps lay arrays out, alone and in a training step, and the
+  output head's MaxText setting. Each test runs with JAX's own sharding constraint (jax_own_sharding_constraint)."""
+
+  def setUp(self):
+    super().setUp()
+    self.enterContext(jax_own_sharding_constraint())
+
+  def test_constrain_reshards_on_an_explicit_mesh(self):
+    """On a mesh whose axes are Explicit a sharding constraint only asserts the type it is given: _constrain, which the
+    pre-gather, its gradients' reduce-scatter and the sharded cast lay their arrays out with, reshards there. The
+    result's type is the sharding asked for; its values are the input's."""
+    mesh = mesh_utils.create_stage_meshes(cpu_devices(4), 1, 2, 2, explicit=True).meshes["m0"]
+    x = jax.device_put(np.arange(32, dtype=np.float32).reshape(8, 4), NamedSharding(mesh, P()))
+    sharding = NamedSharding(mesh, P(("fsdp", "expert"), None))
+    constrain = models._constrain  # pylint: disable=protected-access
+    with jax.set_mesh(mesh):
+      jaxpr = jax.make_jaxpr(lambda v: constrain(v, sharding))(x)
+      y = jax.jit(lambda v: constrain(v, sharding))(x)
+    self.assertEqual([eqn.primitive.name for eqn in jaxpr.jaxpr.eqns], ["reshard"])
+    self.assertEqual(jax.typeof(x).sharding.spec, P(None, None))
+    self.assertEqual(jax.typeof(y).sharding.spec, P(("fsdp", "expert"), None))
+    self.assertEqual(y.sharding, sharding)
+    np.testing.assert_array_equal(y, x)
+
+  def test_constrain_is_a_sharding_constraint_on_an_auto_mesh(self):
+    """Under --shard_mode=auto _constrain is the sharding constraint it took over from: the type stays as it was (it
+    holds no Auto axis), and the partitioner lays the array out as asked."""
+    mesh = mesh_utils.create_stage_meshes(cpu_devices(4), 1, 2, 2).meshes["m0"]
+    x = jax.device_put(np.arange(32, dtype=np.float32).reshape(8, 4), NamedSharding(mesh, P()))
+    sharding = NamedSharding(mesh, P(("fsdp", "expert"), None))
+    constrain = models._constrain  # pylint: disable=protected-access
+    jaxpr = jax.make_jaxpr(lambda v: constrain(v, sharding))(x)
+    (eqn,) = jaxpr.jaxpr.eqns
+    self.assertEqual((eqn.primitive.name, eqn.params["sharding"]), ("sharding_constraint", sharding))
+    self.assertEqual(jaxpr.out_avals[0].sharding, jax.typeof(x).sharding)
+    y = jax.jit(lambda v: constrain(v, sharding))(x)
+    self.assertTrue(y.sharding.is_equivalent_to(sharding, 2), y.sharding)
+    np.testing.assert_array_equal(y, x)
+
+  def check_step(self, hparams, *, tolerance, budget=None):
+    """make_train_step's MPMD branch against its SPMD branch, on the step-1 gradients in AdamW's first moment, for
+    `hparams` (one stage of 4 devices: --fsdp of them FSDP, the rest tensor), traced under the stage mesh as
+    Runnable.lower does: the gradients within `tolerance`. `budget`, unless None, replaces the pre-gather budget.
+
+    Returns:
+      What pregather_params gives the step's 4-row microbatches (shapes).
+    """
+    _, topology, graphdef, params = build(hparams, cpu_devices(4))
+    self.assertTrue(mesh_utils.is_explicit_mesh(graphdef.mesh))
+    self.assertEqual(topology.tensor_size, 4 // hparams.fsdp)
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(jax.set_mesh(graphdef.mesh))
+      stack.enter_context(mock.patch.object(models, "NAMED_COMPUTATION", IDENTITY))
+      stack.enter_context(mock.patch.object(ts, "microbatch_call", lambda fn, call_counter: fn))
+      if budget is not None:
+        stack.enter_context(mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", budget))
+      params = models.shard_tree_on_fsdp(graphdef.mesh, params, graphdef.fsdp_size, device_put=True)
+      pregathered = jax.eval_shape(
+          lambda p: models.pregather_params(graphdef, p, microbatch_rows=4, wrap=IDENTITY), params
+      )
+      state = ts.create_train_state(params, hparams.learning_rate)
+      batch = jax.device_put(batch_of(8, hparams.max_target_length, 512), NamedSharding(graphdef.mesh, P("fsdp")))
+      mpmd, spmd = (
+          jax.jit(ts.make_train_step(graphdef, vocab_size=512, num_microbatches=2, mode=mode))(state, batch)[0]
+          .opt_state[0]
+          .mu
+          for mode in (ts.ExecutionMode.MPMD, ts.ExecutionMode.SPMD)
+      )
+    theirs = dict(jax.tree_util.tree_flatten_with_path(spmd)[0])
+    for path, mine in jax.tree_util.tree_flatten_with_path(mpmd)[0]:
+      self.assertLess(rel_l2(mine, theirs[path]), tolerance, jax.tree_util.keystr(path))
+    return pregathered
+
+  def test_pregathered_step(self):
+    """The pre-gather and its gradients' reduce-scatter (_bind_pregathered) reshard, where a sharding constraint
+    would only assert: deepseek3-tiny with every unit pre-gathered, its expert weights too, their gradients
+    reduce-scattered in each microbatch (DeferredExpertGradTest.test_not_deferred_under_explicit_sharding)."""
+    h = deepseek3_tiny(
+        num_layers=2, num_stages=1, fsdp=4, num_microbatches=2, per_device_batch_size=2.0, shard_mode="explicit"
+    )
+    pregathered = self.check_step(h, tolerance=1e-4)
+    self.assertEqual({name for name, unit in pregathered.items() if unit is None}, set())
+
+  def test_unit_gathers_the_weights_pregather_left_sharded(self):
+    """A unit pregather_params did not gather gathers its weights itself (_cast_sharded_layer_params), as
+    pregather_params lays them out and with the same reduce-scatter of their gradients: MaxText's layers resolve a
+    weight still split over a data-parallel axis only where they hand the dot an out_sharding, which llama's do not
+    under tensor parallelism. llama on fsdp=2 x tensor=2 with a pre-gather budget no unit fits: no weight is cast
+    sharded (_cast_sharded) as under auto."""
+    h = hp.Hparams(
+        model_name="llama3.1-8b",
+        num_layers=2,
+        num_stages=1,
+        fsdp=2,
+        num_microbatches=2,
+        per_device_batch_size=2.0,
+        max_target_length=16,
+        emb_dim=128,
+        mlp_dim=256,
+        vocab_size=512,
+        maxtext_overrides=("dtype=float32",),
+        shard_mode="explicit",
+    )
+    bind_pregathered, cast_sharded = models._bind_pregathered, models._cast_sharded  # pylint: disable=protected-access
+    with (
+        mock.patch.object(models, "_bind_pregathered", wraps=bind_pregathered) as gathered_in_unit,
+        mock.patch.object(models, "_cast_sharded", wraps=cast_sharded) as cast,
+    ):
+      self.assertIsNone(self.check_step(h, tolerance=1e-4, budget=1))
+    self.assertTrue(gathered_in_unit.called)
+    cast.assert_not_called()
+
+  def test_hyper_connections_gather_their_weights_in_the_unit(self):
+    """DeepSeek's mHC branches (the dense layer's MLP, the MoE layer's shared experts) hand MaxText's dot no
+    out_sharding either, and a kernel left split over fsdp would split the dot's output over fsdp twice. deepseek3-tiny
+    with mHC at fsdp=4 and a pre-gather budget no unit fits: the loss and every gradient as under auto. The mixing
+    scalars' gradients are about 1e-17 here and round differently, hence the absolute tolerance."""
+    out = {}
+    for shard_mode in ("auto", "explicit"):
+      h = hp.Hparams(
+          model_name="deepseek3-tiny",
+          first_num_dense_layers=1,
+          num_layers=2,
+          num_stages=1,
+          fsdp=4,
+          num_microbatches=1,
+          per_device_batch_size=1.0,
+          max_target_length=16,
+          emb_dim=128,
+          mlp_dim=256,
+          vocab_size=512,
+          maxtext_overrides=("dtype=float32", "mhc_expansion_rate=4"),
+          shard_mode=shard_mode,
+      )
+      _, _, graphdef, params = build(h, cpu_devices(4))
+      params = models.shard_tree_on_fsdp(graphdef.mesh, params, graphdef.fsdp_size, device_put=True)
+      batch = jax.device_put(batch_of(4, h.max_target_length, 512), NamedSharding(graphdef.mesh, P("fsdp")))
+
+      def loss(p, b, graphdef=graphdef):
+        self.assertIsNone(models.pregather_params(graphdef, p, microbatch_rows=4, wrap=IDENTITY))
+        return ts.compute_loss(graphdef, p, b, vocab_size=512, wrap=IDENTITY)
+
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1))
+        if shard_mode == "explicit":
+          stack.enter_context(jax.set_mesh(graphdef.mesh))
+        out[shard_mode] = jax.device_get(jax.jit(jax.value_and_grad(loss))(params, batch))
+    (loss_auto, grads_auto), (loss_explicit, grads_explicit) = out["auto"], out["explicit"]
+    self.assertAlmostEqual(float(loss_explicit), float(loss_auto), places=5)
+    theirs = dict(jax.tree_util.tree_flatten_with_path(grads_auto)[0])
+    for path, mine in jax.tree_util.tree_flatten_with_path(grads_explicit)[0]:
+      np.testing.assert_allclose(mine, theirs[path], rtol=1e-4, atol=1e-6, err_msg=jax.tree_util.keystr(path))
+
+  def test_layers_built_under_the_logical_axis_rules_the_step_runs_them_under(self):
+    """Under --shard_mode=explicit MaxText's layers resolve some shardings once, when they are built, and hand them to
+    their dots as out_sharding. models.build_context, under which runner.build builds the MPMD model, enters the logical
+    axis rules the step runs the layers under, so that the simple block splits its activations over the batch's fsdp
+    devices instead of replicating them. Not for a microbatch the stage's devices do not split, which the step runs
+    without the rules too (_logical_axis_context), nor under auto, where the layers resolve no such sharding."""
+    devices = cpu_devices(4)
+    small = {"num_layers": 2, "num_stages": 1, "fsdp": 4, "max_target_length": 8, "emb_dim": 64, "mlp_dim": 128}
+    for shard_mode, microbatch_rows, spec in (
+        ("explicit", 4, P("fsdp", None, None)),
+        ("explicit", 2, P(None, None, None)),
+        ("auto", 4, None),
+    ):
+      with self.subTest(shard_mode=shard_mode, microbatch_rows=microbatch_rows):
+        cfg = config_lib.build_maxtext_config(
+            hp.Hparams(model_name="simple", vocab_size=128, shard_mode=shard_mode, **small)
+        )
+        mesh = mesh_utils.create_stage_meshes(devices, 1, 4, explicit=shard_mode == "explicit").meshes["m0"]
+        with models.build_context(cfg, mesh, microbatch_rows):
+          graphdef, params = models.PipelinedTransformer.init_split(
+              config=cfg, mesh=mesh, rngs=nnx.Rngs(0), remat_policy="none", stage_layer_counts=()
+          )
+        layer = nnx.merge(graphdef.layer_defs[0], params["layer0"], graphdef.layer_rests[0])
+        for sharding in (layer.activation_sharding, layer.mlp_sharding):
+          self.assertEqual(None if sharding is None else sharding.spec, spec)
+
+  def test_output_head_mirrors_lm_head_weight_grad_in_kernel_order(self):
+    """The output head's projection takes MaxText's lm_head_weight_grad_in_kernel_order, which MaxText turns on under
+    shard_mode=explicit: its dot then runs in MaxText's auto-axes region (linears._dot_general_in_auto_axes), where the
+    kernel's gradient comes out in its stored order. The head follows the setting, not the shard mode: set off under
+    explicit, the dot runs outside the region; set on under auto, where MaxText's own head ignores it, so does this."""
+    small = {"num_layers": 2, "num_stages": 1, "max_target_length": 8, "emb_dim": 64, "mlp_dim": 128, "vocab_size": 128}
+    for shard_mode, overrides, kernel_order, in_region in (
+        ("auto", (), False, False),
+        ("explicit", (), True, True),
+        ("explicit", ("lm_head_weight_grad_in_kernel_order=false",), False, False),
+        ("auto", ("lm_head_weight_grad_in_kernel_order=true",), True, False),
+    ):
+      with self.subTest(shard_mode=shard_mode, overrides=overrides):
+        h = hp.Hparams(model_name="simple", shard_mode=shard_mode, maxtext_overrides=overrides, **small)
+        cfg, _, graphdef, params = build(h, cpu_devices(1))
+        self.assertIs(cfg.lm_head_weight_grad_in_kernel_order, kernel_order)
+        head = nnx.merge(graphdef.unembed_def, params["unembed"], graphdef.unembed_rest)
+        self.assertIsInstance(head, models.OutputHead)
+        self.assertIs(head.logits_dense.weight_grad_in_kernel_order, kernel_order)
+        self.assertEqual(self.kernels_in_auto_axes_region(graphdef, params), [(64, 128)] if in_region else [])
+
+  def kernels_in_auto_axes_region(self, graphdef, params):
+    """The shapes of the kernels whose dots the output head runs in linears._dot_general_in_auto_axes, tracing it on
+    a [2, 8, 64] input under the stage mesh."""
+    real_dot = linears._dot_general_in_auto_axes  # pylint: disable=protected-access
+    kernels = []
+
+    def dot_in_region(inputs, kernel, *args, **kwargs):
+      kernels.append(kernel.shape)
+      return real_dot(inputs, kernel, *args, **kwargs)
+
+    def run_head(head_params, hidden_states):
+      return nnx.merge(graphdef.unembed_def, head_params, graphdef.unembed_rest)(hidden_states)
+
+    with mock.patch.object(linears, "_dot_general_in_auto_axes", dot_in_region), jax.set_mesh(graphdef.mesh):
+      logits = jax.eval_shape(run_head, params["unembed"], jax.ShapeDtypeStruct((2, 8, 64), jnp.float32))
+    self.assertEqual(logits.shape, (2, 8, 128))
+    return kernels
 
 
 if __name__ == "__main__":

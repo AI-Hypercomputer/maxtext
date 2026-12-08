@@ -219,7 +219,10 @@ def build_plan(
       num_stages=hparams.num_stages,
       fsdp_size=hparams.fsdp,
       expert_size=hparams.expert,
+      batch_split=hparams.batch_split,
+      explicit=hparams.shard_mode == "explicit",
   )
+  hparams_lib.check_explicit_tensor_parallelism(hparams, topology.tensor_size)
   name_to_mesh = mesh_utils.create_name_to_mesh_assignment(
       num_layers=hparams.num_layers,
       num_stages=hparams.num_stages,

@@ -17,9 +17,13 @@
 # pylint: disable=protected-access
 
 import dataclasses
+import re
 import unittest
 
 import jax
+from jax.sharding import AbstractMesh
+from jax.sharding import AxisType
+from jax.sharding import Mesh
 import numpy as np
 
 from maxtext.experimental.mpmd.partir import mesh_utils as mu
@@ -136,6 +140,176 @@ class StageMeshTest(unittest.TestCase):
     self.assertTrue(mu._is_supported_3d_subslice(2, 2, 4))
     self.assertTrue(mu._is_supported_3d_subslice(4, 4, 8))
     self.assertFalse(mu._is_supported_3d_subslice(1, 4, 4))
+
+
+class BatchSplitMeshTest(unittest.TestCase):
+
+  def test_data_fsdp_expert_with_size_one_axes_kept(self):
+    """MaxText's batch-split schedule names data, fsdp and expert in its shard_maps, so a stage mesh keeps all three
+    (data of size 1); the devices are split into stages as without the flag."""
+    devices = cpu_devices(4)
+    for num_stages, fsdp, expert, want_fsdp in ((1, 2, 2, 2), (1, -1, 2, 2), (2, 2, 1, 2), (2, 1, 2, 1), (2, -1, 2, 1)):
+      with self.subTest(num_stages=num_stages, fsdp=fsdp, expert=expert):
+        topo = mu.create_stage_meshes(devices, num_stages, fsdp_size=fsdp, expert_size=expert, batch_split=True)
+        per_stage = len(devices) // num_stages
+        self.assertEqual(topo.axis_names, ("data", "fsdp", "expert"))
+        self.assertEqual(
+            (topo.devices_per_stage, topo.fsdp_size, topo.expert_size, topo.tensor_size, topo.data_parallel_size),
+            (per_stage, want_fsdp, expert, 1, per_stage),
+        )
+        self.assertEqual(list(topo.meshes), [f"m{index}" for index in range(num_stages)])
+        for index, mesh in enumerate(topo.meshes.values()):
+          self.assertEqual(dict(mesh.shape), {"data": 1, "fsdp": want_fsdp, "expert": expert})
+          stage_devices = devices[per_stage * index : per_stage * (index + 1)]
+          self.assertEqual([d.id for d in mesh.devices.flat], [d.id for d in stage_devices])
+          self.assertEqual(mu.data_parallel_size(mesh), per_stage)
+          self.assertTrue(mu.is_batch_split_mesh(mesh))
+          self.assertTrue(mu.is_batch_split_mesh(mesh.abstract_mesh))
+
+  def test_tpu_stages_keep_their_sub_boxes(self):
+    """On TPU chips a batch-split stage holds the devices of the stage without the flag, in the same (row-major
+    sub-box) order, only reshaped: two stages of a 2x2x2 box get one 2x2 host each."""
+    chips = grid(2, 2, 2)
+    split = mu.create_stage_meshes(chips, num_stages=2, expert_size=2, batch_split=True)
+    plain = mu.create_stage_meshes(chips, num_stages=2, expert_size=2)
+    for index, (name, mesh) in enumerate(split.meshes.items()):
+      self.assertEqual(mesh.devices.shape, (1, 2, 2))
+      self.assertEqual(list(mesh.devices.flat), list(plain.meshes[name].devices.flat))
+      self.assertEqual({d.coords[2] for d in mesh.devices.flat}, {index})
+
+  def test_without_it_the_meshes_are_unchanged(self):
+    """Without --batch_split a stage mesh drops its size-1 axes (keeping fsdp if none is left) and has no data axis."""
+    devices = cpu_devices(4)
+    for num_stages, fsdp, expert, shape in (
+        (1, 2, 2, {"fsdp": 2, "expert": 2}),
+        (1, 4, 1, {"fsdp": 4}),
+        (1, 1, 4, {"expert": 4}),
+        (1, 2, 1, {"fsdp": 2, "tensor": 2}),
+        (1, 1, 1, {"tensor": 4}),
+        (2, 1, 2, {"expert": 2}),
+    ):
+      with self.subTest(num_stages=num_stages, fsdp=fsdp, expert=expert):
+        topo = mu.create_stage_meshes(devices, num_stages, fsdp_size=fsdp, expert_size=expert)
+        self.assertEqual(topo, mu.create_stage_meshes(devices, num_stages, fsdp, expert, batch_split=False))
+        self.assertEqual(len(topo.meshes), num_stages)
+        for mesh in topo.meshes.values():
+          self.assertEqual(dict(mesh.shape), shape)
+          self.assertFalse(mu.is_batch_split_mesh(mesh))
+          self.assertFalse(mu.is_batch_split_mesh(mesh.abstract_mesh))
+    one_device = mu.create_stage_meshes(devices, num_stages=4).meshes["m0"]
+    self.assertEqual(dict(one_device.shape), {"fsdp": 1})
+    self.assertFalse(mu.is_batch_split_mesh(one_device))
+
+  def test_refuses_tensor_parallelism_and_single_device_stages(self):
+    """The schedule has no tensor axis, so fsdp x expert must be the whole stage, and it does not run on 1 device."""
+    devices = cpu_devices(4)
+    for num_stages, fsdp, expert in ((1, 1, 1), (1, 2, 1), (1, 1, 2), (2, 1, 1)):
+      with self.subTest(num_stages=num_stages, fsdp=fsdp, expert=expert):
+        with self.assertRaisesRegex(
+            ValueError,
+            rf"--batch_split has no tensor parallelism: fsdp_size x expert_size \({fsdp} x {expert}\) must use all"
+            rf" {len(devices) // num_stages} devices of a stage",
+        ):
+          mu.create_stage_meshes(devices, num_stages, fsdp_size=fsdp, expert_size=expert, batch_split=True)
+    for num_devices, num_stages in ((2, 2), (4, 4)):
+      with self.subTest(num_devices=num_devices, num_stages=num_stages):
+        with self.assertRaisesRegex(ValueError, "--batch_split needs at least 2 devices a stage"):
+          mu.create_stage_meshes(devices[:num_devices], num_stages=num_stages, batch_split=True)
+
+  def test_refuses_a_stage_of_several_slices(self):
+    """A stage of several slices would join them over its fsdp or expert axis, over which MaxText's batch-split layer
+    gathers in every microbatch: with more slices than stages create_stage_meshes refuses, where without --batch_split
+    each stage would hold whole slices. With as many stages as slices, or more, each stage is on one slice."""
+    four_slices = [d for i in range(4) for d in grid(2, 2, 2, slice_index=i)]
+    for num_stages, expert in ((1, 1), (2, 1), (2, 2)):
+      with self.subTest(num_stages=num_stages, expert=expert):
+        message = f"--batch_split with 4 slices and {num_stages} stages would give a stage several slices"
+        with self.assertRaisesRegex(ValueError, re.escape(message)):
+          mu.create_stage_meshes(four_slices, num_stages, expert_size=expert, batch_split=True)
+        plain = mu.create_stage_meshes(four_slices, num_stages, expert_size=expert)
+        self.assertEqual(
+            [len({d.slice_index for d in m.devices.flat}) for m in plain.meshes.values()], [4 // num_stages] * num_stages
+        )
+    for num_stages in (4, 8):
+      with self.subTest(num_stages=num_stages):
+        topo = mu.create_stage_meshes(four_slices, num_stages, expert_size=2, batch_split=True)
+        self.assertEqual(topo.axis_names, ("data", "fsdp", "expert"))
+        self.assertEqual(
+            [sorted({d.slice_index for d in m.devices.flat}) for m in topo.meshes.values()],
+            [[stage * 4 // num_stages] for stage in range(num_stages)],
+        )
+
+
+class ExplicitMeshTest(unittest.TestCase):
+  """--shard_mode=explicit: create_stage_meshes(explicit=True) makes every axis of every stage mesh Explicit."""
+
+  def test_every_axis_is_explicit_and_nothing_else_changes(self):
+    """The same stages, axes, sizes and devices as without it; only the axis types differ (Auto by default)."""
+    devices = cpu_devices(4)
+    for num_stages, fsdp, expert in ((1, 2, 2), (1, 4, 1), (1, 1, 4), (1, 2, 1), (1, 1, 1), (2, -1, 2), (4, -1, 1)):
+      with self.subTest(num_stages=num_stages, fsdp=fsdp, expert=expert):
+        auto = mu.create_stage_meshes(devices, num_stages, fsdp_size=fsdp, expert_size=expert)
+        explicit = mu.create_stage_meshes(devices, num_stages, fsdp_size=fsdp, expert_size=expert, explicit=True)
+        self.assertEqual(auto, mu.create_stage_meshes(devices, num_stages, fsdp, expert, explicit=False))
+        self.assertEqual(dataclasses.replace(explicit, meshes={}), dataclasses.replace(auto, meshes={}))
+        self.assertEqual(list(explicit.meshes), list(auto.meshes))
+        for name, mesh in explicit.meshes.items():
+          plain = auto.meshes[name]
+          self.assertEqual((mesh.axis_names, dict(mesh.shape)), (plain.axis_names, dict(plain.shape)))
+          self.assertEqual([d.id for d in mesh.devices.flat], [d.id for d in plain.devices.flat])
+          self.assertEqual(mesh.axis_types, (AxisType.Explicit,) * len(mesh.axis_names))
+          self.assertEqual(plain.axis_types, (AxisType.Auto,) * len(plain.axis_names))
+          for stage_mesh, want in ((mesh, True), (plain, False)):
+            self.assertIs(mu.is_explicit_mesh(stage_mesh), want)
+            self.assertIs(mu.is_explicit_mesh(stage_mesh.abstract_mesh), want)
+
+  def test_tpu_stages_keep_their_sub_boxes(self):
+    """On TPU chips an explicit stage holds the devices it holds under auto, in the same order."""
+    chips = grid(2, 2, 2)
+    for batch_split in (False, True):
+      with self.subTest(batch_split=batch_split):
+        explicit = mu.create_stage_meshes(chips, 2, expert_size=2, batch_split=batch_split, explicit=True)
+        auto = mu.create_stage_meshes(chips, 2, expert_size=2, batch_split=batch_split)
+        for name, mesh in explicit.meshes.items():
+          self.assertEqual(list(mesh.devices.flat), list(auto.meshes[name].devices.flat))
+          self.assertTrue(mu.is_explicit_mesh(mesh))
+
+  def test_batch_split_meshes_are_explicit_too(self):
+    """A batch-split stage mesh (data x fsdp x expert, its size-1 axes kept) gets every axis Explicit, data included."""
+    devices = cpu_devices(4)
+    for num_stages, fsdp, expert in ((1, 2, 2), (2, -1, 1), (2, 1, 2)):
+      with self.subTest(num_stages=num_stages, fsdp=fsdp, expert=expert):
+        kwargs = {"fsdp_size": fsdp, "expert_size": expert, "batch_split": True}
+        explicit = mu.create_stage_meshes(devices, num_stages, **kwargs, explicit=True)
+        auto = mu.create_stage_meshes(devices, num_stages, **kwargs)
+        for name, mesh in explicit.meshes.items():
+          self.assertEqual(mesh.axis_names, ("data", "fsdp", "expert"))
+          self.assertEqual(dict(mesh.shape), dict(auto.meshes[name].shape))
+          self.assertEqual(mesh.axis_types, (AxisType.Explicit,) * 3)
+          self.assertTrue(mu.is_explicit_mesh(mesh))
+          self.assertTrue(mu.is_batch_split_mesh(mesh))
+          self.assertFalse(mu.is_explicit_mesh(auto.meshes[name]))
+
+  def test_is_explicit_mesh(self):
+    """Only a mesh whose every axis is Explicit, concrete or abstract: not one with an Auto or Manual axis, a mesh
+    without axes (an array's outside any mesh), or something that is not a mesh."""
+    devices = np.asarray(cpu_devices(4)).reshape(2, 2)
+    explicit, auto, manual = AxisType.Explicit, AxisType.Auto, AxisType.Manual
+    for axis_types, want in (
+        ((explicit, explicit), True),
+        ((explicit, auto), False),
+        ((auto, explicit), False),
+        ((explicit, manual), False),
+        ((auto, auto), False),
+        ((manual, manual), False),
+    ):
+      with self.subTest(axis_types=axis_types):
+        mesh = Mesh(devices, ("fsdp", "expert"), axis_types=axis_types)
+        self.assertIs(mu.is_explicit_mesh(mesh), want)
+        self.assertIs(mu.is_explicit_mesh(mesh.abstract_mesh), want)
+    self.assertIs(mu.is_explicit_mesh(AbstractMesh((), ())), False)
+    self.assertIs(mu.is_explicit_mesh(jax.typeof(np.zeros(2)).sharding.mesh), False)
+    self.assertIs(mu.is_explicit_mesh(None), False)
 
 
 class AssignmentTest(unittest.TestCase):

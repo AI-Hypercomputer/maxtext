@@ -12,24 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lowering tests of the Shardy MPMD pipeline on 4 CPU devices, and tests of the last-stage merge rule on made-up
-fragment infos and of the IFRT IR rewrite on a synthetic program.
+"""Lowering tests of the Shardy MPMD pipeline on 4 CPU devices (under --shard_mode=explicit too), and tests of the
+last-stage merge rule on made-up fragment infos and of the IFRT IR rewrite on a synthetic program.
 
 Shardy MPMD's IFRT IR program compiles only on Pathways, so these stop at the lowered program. The lowering and
 merge-rule tests need the shardy-mpmd frontend (see sdy_mpmd_compat.py) and skip without it.
 """
 
+import collections
 import dataclasses
+import functools
+import itertools
 import re
 from typing import Any
 import unittest
+from unittest import mock
 
 import jax
 
 from maxtext.experimental.mpmd.partir import hparams as hp
+from maxtext.experimental.mpmd.partir import mesh_utils
 from maxtext.experimental.mpmd.partir import pipeline as pl
 
 try:
+  from maxtext.experimental.mpmd.partir import models
   from maxtext.experimental.mpmd.partir import runner
   from maxtext.experimental.mpmd.partir import train_compile
   from maxtext.experimental.mpmd.partir.sdy_mpmd_compat import mpmd
@@ -140,6 +146,100 @@ def dot_totals(mesh_fragments):
 def leading_forwards(mesh_fragments):
   """The forwards a mesh runs before its first fragment with a backward in it."""
   return next((i for i, f in enumerate(mesh_fragments) if f.kind != "F"), len(mesh_fragments))
+
+
+# The --shard_mode=explicit lowering tests' models, at PP=2 on the 4 CPU devices (2 a stage) and width 128: 2 microbatches
+# of 2 rows of 32 positions a step. The MoE models run their experts at --expert=2, the stage's 2 devices; the others
+# FSDP over them. {model: (its other hyperparameters, the mesh axis a stage splits a microbatch's rows over)}.
+_EXPLICIT_SMALL = {
+    "num_layers": 4,
+    "num_stages": 2,
+    "num_microbatches": 2,
+    "per_device_batch_size": 2.0,
+    "max_target_length": 32,
+    "emb_dim": 128,
+    "mlp_dim": 256,
+    "vocab_size": 512,
+}
+_EXPLICIT_MODELS = {
+    "simple": ({}, "fsdp"),
+    "llama3.1-8b": ({}, "fsdp"),
+    "mistral-7b": ({}, "fsdp"),
+    "qwen3-8b": ({}, "fsdp"),
+    "deepseek3-tiny": ({"expert": 2}, "expert"),
+    "mixtral-8x7b": ({"expert": 2}, "expert"),
+    "qwen3-30b-a3b": ({"expert": 2, "maxtext_overrides": ("load_balance_loss_weight=0",)}, "expert"),
+}
+_ROWS, _POSITIONS = 2, 32  # of a microbatch
+
+_SDY_SHARDING = r"(\[[^>]*\])"  # a sdy sharding's dimensions, e.g. [{}, {"fsdp"}]
+_MAIN_INPUT_RE = re.compile(r"(%arg\d+): tensor<[^>]*> \{sdy\.sharding = #sdy\.sharding<@mesh, " + _SDY_SHARDING + ">")
+_PREGATHER_RE = re.compile(r'mpmd\.named_computation<"(pre_m\d+)"> \(([^)]*)\) \(([^)]*)\) \{$')
+_CONSTRAINT_RE = re.compile(
+    r"sdy\.sharding_constraint (%[\w#]+) <@mesh, " + _SDY_SHARDING + r"> : tensor<([\dx]+)x(\w+)>"
+)
+_TRANSFER_TYPE_RE = re.compile(
+    r'mpmd\.transfer %[\w#]+ : \(!mpmd\.mesh_tensor<"(m\d+)", tensor<([\dx]+)x\w+>, sharding=<@mesh, '
+    + _SDY_SHARDING
+    + r'>>\) -> !mpmd\.mesh_tensor<"(m\d+)"'
+)
+
+
+def lower_with_runner_uncached(hparams):
+  """Lowers `hparams`' step with Runnable.lower, as train_compile does, on 4 CPU devices; returns (lowered, runnable)."""
+  run = runner.build(hparams, devices=cpu_devices(4), abstract=True, check_microbatches=True)
+  return run.lower(), run
+
+
+@functools.cache
+def lower_with_runner(model_name, shard_mode="explicit"):
+  """lower_with_runner_uncached for `model_name` from _EXPLICIT_MODELS, once a process."""
+  changes, _ = _EXPLICIT_MODELS[model_name]
+  return lower_with_runner_uncached(
+      hp.Hparams(model_name=model_name, shard_mode=shard_mode, **_EXPLICIT_SMALL, **changes)
+  )
+
+
+def main_input_shardings(stablehlo):
+  """{%argN: its sdy sharding} of the lowered program's inputs: mpmd.jit's in_shardings."""
+  (signature,) = [line for line in stablehlo.splitlines() if line.lstrip().startswith("func.func public @main(")]
+  return dict(_MAIN_INPUT_RE.findall(signature.split(") -> (", 1)[0]))
+
+
+def pregather_types(stablehlo):
+  """{pre_m<s>: [(input, its in_sharding, the sharding the pre-gather's trace types it with, or None)]}.
+
+  Each stage's pre-gather (models.pregather_params) takes the stage's FSDP-sharded parameters, the step's inputs, and
+  gathers them: under explicit sharding each argument's type, which the lowering states as a sharding constraint on
+  it, is the sharding the trace gave that input.
+  """
+  inputs = main_input_shardings(stablehlo)
+  lines = stablehlo.splitlines()
+  out = {}
+  for index, line in enumerate(lines):
+    match = _PREGATHER_RE.search(line)
+    if not match:
+      continue
+    name, operands, arguments = match.groups()
+    types = {}
+    for body_line in itertools.takewhile(lambda body_line: "mpmd.return" not in body_line, lines[index + 1 :]):
+      constraint = _CONSTRAINT_RE.search(body_line)
+      if constraint:
+        types.setdefault(constraint.group(1), constraint.group(2))
+    out[name] = [
+        (operand, inputs.get(operand), types.get(argument))
+        for operand, argument in zip(re.findall(r"%[\w#]+", operands), re.findall(r"(%arg\d+):", arguments), strict=True)
+    ]
+  return out
+
+
+def activation_types(stablehlo):
+  """How many times the program types a microbatch's activations ([rows, positions, ...]) with each sharding."""
+  return collections.Counter(
+      f"{sharding} : tensor<{dims}x{dtype}>"
+      for _, sharding, dims, dtype in _CONSTRAINT_RE.findall(stablehlo)
+      if dims.split("x")[:2] == [str(_ROWS), str(_POSITIONS)]
+  )
 
 
 # A synthetic @main: call @a's outputs 0 and 2 and call @b's output go to the other mesh in one merged CopyArrays,
@@ -410,6 +510,185 @@ class LoweringTest(unittest.TestCase):
     hparams = hp.Hparams(model_name="simple", num_layers=4, num_stages=2, num_microbatches=4, per_device_batch_size=2.0)
     with self.assertRaisesRegex(ValueError, r"sequences per microbatch, which must be a multiple of the \d+ devices"):
       train_compile.run_compile(hparams, compile_topology="cpu")
+
+
+class ExplicitPlanTest(unittest.TestCase):
+  """pipeline.build_plan under --shard_mode=explicit: nothing is lowered, no Shardy needed."""
+
+  def test_every_stage_mesh_is_explicit(self):
+    """The stage meshes, the mesh the model is built on and the one shardings resolve against: Explicit axes under
+    explicit, as for a batch-split plan's data x fsdp x expert meshes; Auto ones under auto."""
+    devices = cpu_devices(4)
+    for model_name, changes in (("simple", {}), ("deepseek3-tiny", {"batch_split": True})):
+      for shard_mode, explicit in (("auto", False), ("explicit", True)):
+        with self.subTest(model_name=model_name, shard_mode=shard_mode):
+          hparams = hp.Hparams(model_name=model_name, num_layers=4, num_stages=2, shard_mode=shard_mode, **changes)
+          plan = pl.build_plan(hparams, devices=devices)
+          self.assertEqual(len(plan.topology.meshes), 2)
+          meshes = [*plan.topology.meshes.values(), plan.layer_mesh, plan.sharding_mesh]
+          self.assertEqual([mesh_utils.is_explicit_mesh(mesh) for mesh in meshes], [explicit] * 4)
+          self.assertEqual(mesh_utils.is_batch_split_mesh(plan.layer_mesh), "batch_split" in changes)
+
+  def test_refuses_deepseek_with_explicit_tensor_parallelism(self):
+    """MaxText's DeepSeek layer does not trace under explicit sharding with a tensor axis: --fsdp=1 on a stage of 2
+    devices leaves one of 2. Under auto, for llama3.1-8b, or with --fsdp x --expert filling the stage, the plan builds."""
+    devices = cpu_devices(4)
+    tensor = {"num_layers": 4, "num_stages": 2, "fsdp": 1}
+    with self.assertRaisesRegex(
+        ValueError,
+        r"^--shard_mode=explicit with tensor parallelism \(2 devices of a stage left for the tensor axis by --fsdp x"
+        r" --expert\): MaxText's DeepSeek layer does not trace",
+    ):
+      pl.build_plan(hp.Hparams(model_name="deepseek3-tiny", shard_mode="explicit", **tensor), devices=devices)
+    for model_name, shard_mode in (("deepseek3-tiny", "auto"), ("llama3.1-8b", "explicit")):
+      with self.subTest(model_name=model_name, shard_mode=shard_mode):
+        plan = pl.build_plan(hp.Hparams(model_name=model_name, shard_mode=shard_mode, **tensor), devices=devices)
+        self.assertEqual((plan.topology.tensor_size, plan.topology.axis_names), (2, ("tensor",)))
+        self.assertIs(mesh_utils.is_explicit_mesh(plan.layer_mesh), shard_mode == "explicit")
+    for fsdp, expert in ((-1, 1), (1, 2)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        hparams = hp.Hparams(
+            model_name="deepseek3-tiny", num_layers=4, num_stages=2, fsdp=fsdp, expert=expert, shard_mode="explicit"
+        )
+        self.assertEqual(pl.build_plan(hparams, devices=devices).topology.tensor_size, 1)
+
+
+@unittest.skipIf(bool(_SKIP), _SKIP)
+class ExplicitLoweringTest(unittest.TestCase):
+  """Every supported kind of decoder block lowers under --shard_mode=explicit, as train_compile lowers it (Runnable.lower)
+  at PP=2 on 4 CPU devices, and its lowered program carries the shardings it should in its types."""
+
+  def assert_pregathers_typed(self, stablehlo):
+    """Each stage's pre-gather types every parameter it gathers with the parameter's in_sharding."""
+    pregathers = pregather_types(stablehlo)
+    self.assertEqual(sorted(pregathers), ["pre_m0", "pre_m1"])
+    for name, params in pregathers.items():
+      self.assertTrue(params, name)
+      self.assertEqual([typed for _, _, typed in params], [in_sharding for _, in_sharding, _ in params], name)
+      self.assertNotIn(None, [in_sharding for _, in_sharding, _ in params], name)
+      # FSDP-sharded at rest: the pre-gather gathers something.
+      self.assertTrue([in_sharding for _, in_sharding, _ in params if '"' in in_sharding], name)
+
+  def assert_microbatches_cross_split(self, mpmd_text, axis, *, streams=None):
+    """Each microbatch's activations and their gradients ([rows, positions, (streams,) emb]) cross the stage boundary
+    split over the stage's `axis`."""
+    shape = [_ROWS, _POSITIONS, *([streams] if streams else []), _EXPLICIT_SMALL["emb_dim"]]
+    transfers = [
+        (source, destination, sharding)
+        for source, dims, sharding, destination in _TRANSFER_TYPE_RE.findall(mpmd_text)
+        if dims == "x".join(map(str, shape))
+    ]
+    split = "[" + ", ".join([f'{{"{axis}"}}'] + ["{}"] * (len(shape) - 1)) + "]"
+    self.assertEqual(sorted(transfers), [("m0", "m1", split)] * 2 + [("m1", "m0", split)] * 2)
+
+  def assert_lowers(self, model_name):
+    """Lowers `model_name` (lower_with_runner) under explicit sharding and checks what every block's program shares.
+
+    Returns:
+      The lowered program's StableHLO and MPMD texts, and its runnable.
+    """
+    lowered, run = lower_with_runner(model_name)
+    self.assertTrue(mesh_utils.is_explicit_mesh(run.plan.layer_mesh))
+    self.assertEqual(set(train_compile.summarize_ifrt(lowered.as_text(dialect="ifrt")).calls_per_mesh), {"m0", "m1"})
+    stablehlo, mpmd_text = lowered.as_text(dialect="stablehlo"), lowered.as_text(dialect="mpmd")
+    self.assert_pregathers_typed(stablehlo)
+    return stablehlo, mpmd_text, run
+
+  def assert_experts_stay_split(self, stablehlo, cfg):
+    """Every type the program gives the routed experts' weights splits their expert dimension over expert: no
+    microbatch gathers them, as expert parallelism needs."""
+    shapes = {f"{cfg.num_experts}x{cfg.emb_dim}x{cfg.moe_mlp_dim}", f"{cfg.num_experts}x{cfg.moe_mlp_dim}x{cfg.emb_dim}"}
+    types = collections.Counter(sharding for _, sharding, dims, _ in _CONSTRAINT_RE.findall(stablehlo) if dims in shapes)
+    self.assertTrue(types)
+    self.assertEqual(set(types), {'[{"expert"}, {}, {}]'})
+
+  def test_simple(self):
+    """The simple block's program; its activations are test_no_block_replicates_its_microbatch_over_the_stage's."""
+    self.assert_lowers("simple")
+
+  def test_llama(self):
+    """Its microbatches cross the stage boundary split over fsdp, and every activation's type splits their rows."""
+    stablehlo, mpmd_text, _ = self.assert_lowers("llama3.1-8b")
+    self.assert_microbatches_cross_split(mpmd_text, "fsdp")
+    activations = activation_types(stablehlo)
+    self.assertTrue(activations)
+    self.assertEqual({t: n for t, n in activations.items() if not t.startswith('[{"fsdp"}')}, {})
+
+  def test_deepseek_with_expert_parallelism(self):
+    """Its 3 dense layers and its MoE layer at --expert=2: microbatches cross split over expert, experts stay split."""
+    stablehlo, mpmd_text, run = self.assert_lowers("deepseek3-tiny")
+    self.assert_microbatches_cross_split(mpmd_text, "expert")
+    self.assert_experts_stay_split(stablehlo, run.maxtext_config)
+
+  def test_mixtral_with_expert_parallelism(self):
+    """Its MoE layers at --expert=2: microbatches cross the stage boundary split over expert, experts stay split."""
+    stablehlo, mpmd_text, run = self.assert_lowers("mixtral-8x7b")
+    self.assert_microbatches_cross_split(mpmd_text, "expert")
+    self.assert_experts_stay_split(stablehlo, run.maxtext_config)
+
+  def test_deepseek_with_hyper_connections_gathered_in_the_unit(self):
+    """DeepSeek's mHC under explicit sharding with nothing pre-gathered, as a model past the pre-gather budget runs:
+    each unit gathers its FSDP-sharded kernels itself (models._cast_sharded_layer_params), which MaxText's mHC branch
+    needs, as it does not resolve a dot against a kernel still split over fsdp. The 4 residual streams of each
+    microbatch cross the stage boundary split over fsdp."""
+    hparams = hp.Hparams(
+        model_name="deepseek3-tiny",
+        shard_mode="explicit",
+        fsdp=2,
+        maxtext_overrides=("mhc_expansion_rate=4",),
+        **_EXPLICIT_SMALL,
+    )
+    with mock.patch.object(models, "_MAX_UNIT_PREGATHER_BYTES", 1):
+      lowered, _ = lower_with_runner_uncached(hparams)
+    self.assertNotIn('mpmd.named_computation<"pre_m', lowered.as_text(dialect="stablehlo"))
+    self.assert_microbatches_cross_split(lowered.as_text(dialect="mpmd"), "fsdp", streams=4)
+
+  def test_lower_types_its_arguments_with_their_in_shardings(self):
+    """mpmd.jit types its trace from each argument's own sharding, not from in_shardings: Runnable.lower lowers on
+    shapes that carry in_shardings, without which the explicit lowering fails, or leaves the parameters' at-rest
+    layout out of their types (the pre-gather then casts them after gathering them). Under auto nothing is typed."""
+    lowered, run = lower_with_runner("llama3.1-8b")
+    self.assert_pregathers_typed(lowered.as_text(dialect="stablehlo"))
+    auto, _ = lower_with_runner("llama3.1-8b", shard_mode="auto")
+    for name, params in pregather_types(auto.as_text(dialect="stablehlo")).items():
+      self.assertEqual({typed for _, _, typed in params}, {None}, name)
+    # As Runnable.lower without the shapes: the arguments themselves, under the stage mesh.
+    try:
+      with jax.set_mesh(run.plan.layer_mesh):
+        untyped = mpmd.jit(
+            run.train_step,
+            mpmd_config=run.plan.mpmd_config,
+            in_shardings=run.in_shardings,
+            out_shardings=run.out_shardings,
+            donate_argnums=(0,),
+        ).lower(run.state, run.batch)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+      self.assertEqual(type(error).__name__, "ShardingTypeError", repr(error))  # jax._src.core's: no public name
+    else:
+      untyped_pregathers = pregather_types(untyped.as_text(dialect="stablehlo"))
+      self.assertEqual(sorted(untyped_pregathers), ["pre_m0", "pre_m1"])
+      for name, params in untyped_pregathers.items():
+        self.assertNotEqual([typed for _, _, typed in params], [in_sharding for _, in_sharding, _ in params], name)
+
+  def test_no_block_replicates_its_microbatch_over_the_stage(self):
+    """As llama3.1-8b's, every activation's type splits the microbatch's rows over the stage.
+
+    The shardings a block resolves when it is built (create_sharding: simple_layer's activation and MLP shardings, the
+    out_sharding of mixtral, mistral, qwen3 and qwen3_moe, DeepSeek's dense MLP's out_sharding and
+    mlp_intermediate_sharding) need MaxText's logical axis rules then (models.build_context): built outside them they
+    came out P(), so that under explicit sharding the stage gathered the microbatch and every device computed all of
+    it, and simple's activations crossed the stage boundary replicated.
+    """
+    replicated = {}
+    for model_name in ("simple", "mistral-7b", "qwen3-8b", "deepseek3-tiny", "mixtral-8x7b", "qwen3-30b-a3b"):
+      lowered, _ = lower_with_runner(model_name)
+      split = f'[{{"{_EXPLICIT_MODELS[model_name][1]}"}}'
+      activations = activation_types(lowered.as_text(dialect="stablehlo"))
+      self.assertTrue(activations)
+      unsplit = {t: n for t, n in activations.items() if not t.startswith(split)}
+      if unsplit:
+        replicated[model_name] = unsplit
+    self.assertEqual(replicated, {})
 
 
 if __name__ == "__main__":

@@ -2485,6 +2485,13 @@ class DeepSeekMoE(BaseModel):
       1,
       description="Factor by which to split the batch into micro-batches. Only used if use_batch_split_schedule is True.",
   )
+  batch_split_use_megablox: bool = Field(
+      False,
+      description=(
+          "Run the batch-split schedule's unquantized routed-expert matmuls with the Megablox GMM kernel and the MoE"
+          " tile sizes (wi_tile_*, wo_tile_*) instead of jax.lax.ragged_dot. Requires use_batch_split_schedule=True."
+      ),
+  )
   use_lineage: bool = Field(
       False,
       description="Whether to use Lineage DeepSeek-V3 execution.",
@@ -9359,6 +9366,13 @@ class MaxTextConfig(
 
     if self.use_manual_quantization and not self.use_batch_split_schedule:
       raise ValueError("manual quantization is only used when `use_batch_split_schedule=True`.")
+    if self.batch_split_use_megablox and not self.use_batch_split_schedule:
+      raise ValueError("`batch_split_use_megablox=True` is only used when `use_batch_split_schedule=True`.")
+    if self.batch_split_use_megablox and self.quantization:
+      raise ValueError(
+          "`batch_split_use_megablox=True` selects the kernel of unquantized batch-split runs; quantized ones use"
+          " Megablox already."
+      )
 
     # Validation for serve_fp8_weight (native FP8 compute without dequantization).
     if self.quantization == QuantizationType.SERVE_FP8_WEIGHT:

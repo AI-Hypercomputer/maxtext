@@ -32,6 +32,7 @@ import dataclasses
 from typing import Any
 
 import jax
+from jax.sharding import AxisType
 from jax.sharding import Mesh
 import numpy as np
 
@@ -42,6 +43,9 @@ import numpy as np
 FSDP_AXIS = "fsdp"
 TENSOR_AXIS = "tensor"
 EXPERT_AXIS = "expert"
+# Only a batch-split stage mesh has it, of size 1: MaxText's batch-split schedule (`batch_split`) names it in its
+# shardings and collectives.
+DATA_AXIS = "data"
 
 # Mesh axes the (micro)batch dimension is sharded over. MaxText maps
 # `activation_batch` onto `('data', 'fsdp', 'fsdp_transpose', 'expert')`: with
@@ -87,6 +91,17 @@ def data_parallel_axes(mesh: Any) -> tuple[str, ...]:
   """
   names = tuple(getattr(mesh, "axis_names", ()))
   return tuple(name for name in names if name in DATA_PARALLEL_AXES)
+
+
+def is_explicit_mesh(mesh: Any) -> bool:
+  """Whether every axis of `mesh` is Explicit (``--shard_mode=explicit``)."""
+  axis_types = tuple(getattr(mesh, "axis_types", ()))
+  return bool(axis_types) and all(axis_type == AxisType.Explicit for axis_type in axis_types)
+
+
+def is_batch_split_mesh(mesh: Any) -> bool:
+  """Whether `mesh` is a batch-split stage mesh (``data x fsdp x expert``; see ``create_stage_meshes``)."""
+  return DATA_AXIS in tuple(getattr(mesh, "axis_names", ()))
 
 
 def data_parallel_size(mesh: Any) -> int:
@@ -425,6 +440,9 @@ def create_stage_meshes(
     num_stages: int,
     fsdp_size: int = -1,
     expert_size: int = 1,
+    *,
+    batch_split: bool = False,
+    explicit: bool = False,
 ) -> StageTopology:
   """Splits `devices` into one device mesh per pipeline stage.
 
@@ -455,6 +473,12 @@ def create_stage_meshes(
     expert_size: Expert-parallel degree inside each stage. MoE expert weights
       are partitioned (not replicated or FSDP-gathered) across this axis, and
       the batch is additionally sharded over it.
+    batch_split: Build the meshes MaxText's batch-split schedule runs on
+      (``--batch_split``): ``data x fsdp x expert``, with ``data`` of size 1 and
+      every axis kept at size 1, as the schedule's shard_maps name all three. It
+      has no tensor axis, so ``fsdp_size x expert_size`` must be the stage.
+    explicit: Make every mesh axis Explicit (``--shard_mode=explicit``): arrays
+      on the stage meshes carry their sharding in their type.
 
   Returns:
     The resulting :class:`StageTopology`.
@@ -495,26 +519,48 @@ def create_stage_meshes(
   tensor_size = devices_per_stage // (fsdp_size * expert_size)
   mesh_shape: list[int] = []
   axis_names: list[str] = []
-  for name, size in (
-      (FSDP_AXIS, fsdp_size),
-      (TENSOR_AXIS, tensor_size),
-      (EXPERT_AXIS, expert_size),
-  ):
-    if size > 1:
-      mesh_shape.append(size)
-      axis_names.append(name)
-  if not axis_names:
-    mesh_shape, axis_names = [fsdp_size], [FSDP_AXIS]
+  if batch_split:
+    if tensor_size > 1:
+      raise ValueError(
+          f"--batch_split has no tensor parallelism: fsdp_size x expert_size ({fsdp_size} x {expert_size}) must use"
+          f" all {devices_per_stage} devices of a stage."
+      )
+    if devices_per_stage < 2:
+      raise ValueError(
+          "--batch_split needs at least 2 devices a stage: MaxText's batch-split layer does not run on a single"
+          " device (jax lowers a shard_map whose mesh axes all have size 1 without the unreduced sharding constraint"
+          " its weight gradients carry)."
+      )
+    mesh_shape, axis_names = [1, fsdp_size, expert_size], [DATA_AXIS, FSDP_AXIS, EXPERT_AXIS]
+  else:
+    for name, size in (
+        (FSDP_AXIS, fsdp_size),
+        (TENSOR_AXIS, tensor_size),
+        (EXPERT_AXIS, expert_size),
+    ):
+      if size > 1:
+        mesh_shape.append(size)
+        axis_names.append(name)
+    if not axis_names:
+      mesh_shape, axis_names = [fsdp_size], [FSDP_AXIS]
 
   slices = _devices_by_slice(flat_devices)
+  if batch_split and len(slices) > num_stages:
+    raise ValueError(
+        f"--batch_split with {len(slices)} slices and {num_stages} stages would give a stage several slices, joined"
+        " over its fsdp or expert axis: MaxText's batch-split layer gathers its weights over fsdp and its tokens over"
+        " expert in every microbatch (it reduces over data, the axis it expects slices on, once a step). Use at least"
+        " as many stages as slices."
+    )
   if len(slices) > 1:
     stage_device_lists = _partition_slices_into_stages(slices, num_stages)
   else:
     stage_device_lists = _partition_devices_into_stages(flat_devices, num_stages)
 
+  axis_types = (AxisType.Explicit if explicit else AxisType.Auto,) * len(axis_names)
   meshes = {}
   for stage, stage_devices in enumerate(stage_device_lists):
-    meshes[mesh_name(stage)] = Mesh(stage_devices.reshape(tuple(mesh_shape)), tuple(axis_names))
+    meshes[mesh_name(stage)] = Mesh(stage_devices.reshape(tuple(mesh_shape)), tuple(axis_names), axis_types=axis_types)
 
   return StageTopology(
       meshes=meshes,
