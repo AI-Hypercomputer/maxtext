@@ -67,6 +67,18 @@ SAFE_TENSORS_INDEX_FILE = "model.safetensors.index.json"
 DEFAULT_MAX_SHARD_SIZE = 1024 * 1024 * 1024 * 3  # 3GB default
 
 
+HF_HUB_PREFIX = "hf://"
+
+
+def hf_hub_repo_id(output_dir: str) -> str:
+  """Returns the Hub repo ID of an `hf://<org>/<repo>` output path.
+
+  Only the literal prefix is removed: `str.lstrip("hf://")` would strip every leading `h`, `f`, `:` and `/`,
+  turning e.g. `hf://hf-user/model` into `-user/model`.
+  """
+  return output_dir.removeprefix(HF_HUB_PREFIX)
+
+
 def _get_local_directory(output_dir: str) -> str:
   """Determines the local directory for saving files."""
   if output_dir.startswith("gs://") or output_dir.startswith("hf://"):
@@ -381,7 +393,7 @@ def save_config_file(
       max_logging.log(f"  Serializing {file_name} to memory for Hugging Face Hub upload...")
       json_string = config.to_json_string()
       json_bytes = json_string.encode("utf-8")
-      repo_id = output_dir_final.lstrip("hf://")
+      repo_id = hf_hub_repo_id(output_dir_final)
       api = HfApi()
       with io.BytesIO(json_bytes) as f:
         api.upload_file(
@@ -498,7 +510,7 @@ def save_safetensor_file(
       max_logging.log(f"  Serializing {file_name} to memory for Hugging Face Hub upload...")
       serialized_content = save_flax_to_bytes(state_dict, metadata={"format": "pt"})
       # Upload in-memory; skip local storage
-      repo_id = output_dir_final.lstrip("hf://")
+      repo_id = hf_hub_repo_id(output_dir_final)
       api = HfApi()
       with io.BytesIO(serialized_content) as f:
         api.upload_file(
@@ -529,7 +541,7 @@ def save_index_file(
     if output_dir_final.startswith("hf://"):
       max_logging.log(f"   Serialized {file_name} to memory for Hugging Face Hub upload.")
       json_bytes = json.dumps(index, indent=2).encode("utf-8")
-      repo_id = output_dir_final.lstrip("hf://")
+      repo_id = hf_hub_repo_id(output_dir_final)
       api = HfApi()
       with io.BytesIO(json_bytes) as f:
         api.upload_file(
@@ -643,8 +655,8 @@ def save_model_files(
   """
 
   if output_dir.startswith("hf://"):
-    create_huggingface_hub_repo_if_not_exist(repo_id=output_dir.lstrip("hf://"), repo_type="model")
-    repo_id = output_dir.lstrip("hf://")
+    repo_id = hf_hub_repo_id(output_dir)
+    create_huggingface_hub_repo_if_not_exist(repo_id=repo_id, repo_type="model")
   else:
     repo_id = None
 
