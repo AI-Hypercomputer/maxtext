@@ -16,6 +16,7 @@
 
 import dataclasses
 import os
+import re
 import tempfile
 import unittest
 
@@ -217,6 +218,276 @@ class HparamsTest(unittest.TestCase):
           f.write(bad + "\n")
         with self.assertRaisesRegex(ValueError, "expected --key=value"):
           hp.read_xla_flags_file(path)
+
+
+class BatchSplitTest(unittest.TestCase):
+  """--batch_split: every DeepSeek MoE layer runs MaxText's batch-split schedule (batch_split.py)."""
+
+  def test_flag_parses_and_is_forwarded(self):
+    """Off unless given; the launcher forwards it to the trainer either way (FORWARDED_FLAGS)."""
+    self.assertFalse(hp.from_flags(parse([])).batch_split)
+    self.assertTrue(hp.from_flags(parse(["--batch_split"])).batch_split)
+    for batch_split in (True, False):
+      want = hp.Hparams(num_layers=4, num_stages=2, expert=2, batch_split=batch_split)
+      argv = hp.job_argv(hp.to_job_args(want))
+      self.assertIn("--batch_split" if batch_split else "--nobatch_split", argv)
+      self.assertEqual(hp.from_flags(parse(argv)), want)
+
+  def test_only_the_deepseek_decoder_block(self):
+    """Only DeepSeek's decoder block has MaxText's batch-split layer: another model is refused, not run unsplit."""
+    for model_name, block in (
+        ("simple", "simple_mlp"),
+        ("llama3.1-8b", "llama2"),
+        ("mixtral-8x7b", "mixtral"),
+        ("qwen3-30b-a3b", "qwen3_moe"),
+    ):
+      with self.subTest(model_name=model_name):
+        with self.assertRaisesRegex(
+            ValueError,
+            rf"--batch_split runs MaxText's DeepSeek batch-split layer.*; {re.escape(model_name)}'s is {block}\.",
+        ):
+          hp.Hparams(model_name=model_name, batch_split=True)
+        self.assertFalse(hp.Hparams(model_name=model_name).batch_split)
+    self.assertTrue(hp.Hparams(model_name="deepseek3-tiny", batch_split=True).batch_split)
+
+  def test_its_maxtext_settings_follow_the_flag(self):
+    """A --maxtext_overrides of use_batch_split_schedule, batch_split_factor or batch_split_use_megablox is refused,
+    with --batch_split or without (OWNED_MAXTEXT_KEYS): the stage meshes, the weights' layout and the microbatch check
+    follow the flag, and its routed experts must run on Megablox under Shardy MPMD."""
+    for batch_split in (False, True):
+      for owned in (
+          "use_batch_split_schedule=true",
+          "use_batch_split_schedule=false",
+          "batch_split_factor=2",
+          "batch_split_factor=4",
+          "batch_split_use_megablox=true",
+          "batch_split_use_megablox=false",
+      ):
+        with self.subTest(batch_split=batch_split, owned=owned):
+          with self.assertRaisesRegex(
+              ValueError, f"{owned.partition('=')[0]} is derived from the hyperparameters; set it with --batch_split"
+          ):
+            hp.Hparams(batch_split=batch_split, maxtext_overrides=(owned,))
+
+  def test_refuses_dispatch_flags_its_layer_does_not_read(self):
+    """MaxText's batch-split layer routes tokens its own way (all-gathered over `expert`, never dropped), so under
+    --batch_split a token-dispatch flag it would ignore is refused, each one named; without it each is accepted."""
+    stages = {"num_layers": 4, "num_stages": 2, "expert": 2}
+    for changes, named in (
+        ({"moe_dispatch": "ring_of_experts"}, "--moe_dispatch=ring_of_experts"),
+        ({"ragged_buffer_factor": 2.0}, "--ragged_buffer_factor=2.0"),
+        ({"num_moe_token_chunks": 2}, "--num_moe_token_chunks=2"),
+    ):
+      with self.subTest(named=named):
+        with self.assertRaisesRegex(
+            ValueError,
+            rf"^--batch_split routes tokens with MaxText's batch-split layer, which does not read {re.escape(named)}:"
+            r" leave them at their defaults\.$",
+        ):
+          hp.Hparams(**stages, **changes, batch_split=True)
+        hp.Hparams(**stages, **changes)
+    with self.assertRaisesRegex(
+        ValueError, "does not read --moe_dispatch=ring_of_experts, --ragged_buffer_factor=2.0, --num_moe_token_chunks=2:"
+    ):
+      hp.Hparams(
+          **stages, moe_dispatch="ring_of_experts", ragged_buffer_factor=2.0, num_moe_token_chunks=2, batch_split=True
+      )
+    # Their defaults are accepted, as is any other worst-case buffer (ragged_buffer_factor <= 0).
+    for ragged_buffer_factor in (-1.0, 0.0):
+      self.assertTrue(hp.Hparams(**stages, ragged_buffer_factor=ragged_buffer_factor, batch_split=True).batch_split)
+
+  def test_no_ragged_buffer_note(self):
+    """The note sizes MaxText's MoE dispatch buffers, which the batch-split layer does not use (and it refuses
+    --ragged_buffer_factor): none under --batch_split, the same note as before without it."""
+    self.assertIn("--ragged_buffer_factor=2", hp.ragged_buffer_note(hp.Hparams(expert=2)))
+    self.assertIsNone(hp.ragged_buffer_note(hp.Hparams(expert=2, batch_split=True)))
+
+  def test_microbatch_split_halves_each_devices_rows(self):
+    """deepseek_batchsplit.split halves every device's shard of a microbatch, so under --batch_split each device needs
+    an even number of its rows: a microbatch of 12 over 4 devices is even, but 3 rows a device are not."""
+
+    def check(per_device_batch_size, num_microbatches, batch_split):
+      hparams = hp.Hparams(
+          num_microbatches=num_microbatches, per_device_batch_size=per_device_batch_size, batch_split=batch_split
+      )
+      hp.check_microbatch_split(hparams, devices_per_stage=4, data_parallel_size=4)
+
+    check(4.0, 2, batch_split=True)  # 16 rows in 2 microbatches of 8: 2 rows a device
+    check(2.0, 1, batch_split=True)  # 8 rows in 1 microbatch: 2 rows a device
+    for per_device_batch_size, num_microbatches, rows, micro in ((3.0, 1, 3, 12), (2.0, 2, 1, 4)):
+      with self.assertRaisesRegex(
+          ValueError,
+          rf"--batch_split halves each device's rows of a microbatch, and {micro} sequences over 4 devices leave"
+          rf" {rows} a device",
+      ):
+        check(per_device_batch_size, num_microbatches, batch_split=True)
+      check(per_device_batch_size, num_microbatches, batch_split=False)  # unchanged without the flag
+    # A microbatch that does not divide over the devices is still refused as before (4 rows, microbatches of 2).
+    with self.assertRaisesRegex(ValueError, "2 sequences per microbatch, which must be a multiple of the 4 devices"):
+      check(1.0, 2, batch_split=True)
+    # The launcher's check: 8 devices in 2 stages of fsdp 2 x expert 2.
+    launched = {"num_layers": 4, "num_stages": 2, "expert": 2, "num_microbatches": 2, "batch_split": True}
+    hp.check_microbatch_split_on(hp.Hparams(**launched, per_device_batch_size=4.0), 8)
+    with self.assertRaisesRegex(ValueError, r"and 4 sequences over 4 devices leave 1 a device"):
+      hp.check_microbatch_split_on(hp.Hparams(**launched, per_device_batch_size=2.0), 8)
+
+  def test_launch_check_refuses_stages_without_a_batch_split_mesh(self):
+    """check_microbatch_split_on refuses, before any job starts, the stages mesh_utils.create_stage_meshes builds no
+    batch-split mesh (data x fsdp x expert) for: one of 1 device, which the layer does not run on, and one with devices
+    left to tensor parallelism. Without --batch_split both are accepted, as before."""
+
+    def check(num_devices, batch_split, **changes):
+      hparams = hp.Hparams(
+          num_layers=4, num_stages=2, num_microbatches=2, per_device_batch_size=4.0, batch_split=batch_split, **changes
+      )
+      hp.check_microbatch_split_on(hparams, num_devices)
+
+    # 2 devices in 2 stages: 1 a stage (with 2 rows of each microbatch, which --batch_split could halve).
+    with self.assertRaisesRegex(
+        ValueError,
+        r"^--batch_split needs at least 2 devices a stage: MaxText's batch-split layer does not run on a single"
+        r" device\.$",
+    ):
+      check(2, batch_split=True)
+    check(2, batch_split=False)
+    # 8 devices in 2 stages: fsdp x expert takes 2 of a stage's 4, leaving 2 to tensor parallelism.
+    for fsdp, expert in ((2, 1), (1, 2)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        with self.assertRaisesRegex(
+            ValueError,
+            rf"^--batch_split has no tensor parallelism: --fsdp x --expert \({fsdp} x {expert}\) must use all 4 devices"
+            r" of a stage\.$",
+        ):
+          check(8, batch_split=True, fsdp=fsdp, expert=expert)
+        check(8, batch_split=False, fsdp=fsdp, expert=expert)
+    # fsdp x expert fills the stage: as given, or with fsdp=-1, every device expert does not take (1 at --expert=4).
+    for fsdp, expert in ((2, 2), (4, 1), (-1, 1), (-1, 2), (-1, 4)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        check(8, batch_split=True, fsdp=fsdp, expert=expert)
+
+  def test_launch_check_names_the_degree_a_batch_split_stage_cannot_take(self):
+    """Under --batch_split check_microbatch_split_on names what a stage's devices cannot take: an --expert that does
+    not divide them (checked first), or an --fsdp x --expert above them, each with its own message, not the one for
+    devices left to tensor parallelism."""
+
+    def check(fsdp, expert):
+      # 8 devices in 2 stages: 4 a stage.
+      hparams = hp.Hparams(
+          num_layers=4,
+          num_stages=2,
+          num_microbatches=2,
+          per_device_batch_size=4.0,
+          fsdp=fsdp,
+          expert=expert,
+          batch_split=True,
+      )
+      hp.check_microbatch_split_on(hparams, 8)
+
+    # --expert=3 leaves fsdp=-1 1 device (1 x 3 of the 4) and --expert=8 none; at --fsdp=2, 2 x 3 also exceeds the 4.
+    for fsdp, expert in ((-1, 3), (1, 3), (-1, 8), (2, 3)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        with self.assertRaisesRegex(ValueError, rf"^--expert={expert} does not divide the 4 devices of a stage\.$"):
+          check(fsdp, expert)
+    for fsdp, expert in ((4, 2), (8, 1)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        with self.assertRaisesRegex(
+            ValueError, rf"^--fsdp x --expert \({fsdp} x {expert}\) exceeds the 4 devices of a stage\.$"
+        ):
+          check(fsdp, expert)
+
+
+class ShardModeTest(unittest.TestCase):
+  """--shard_mode: MaxText's sharding mode, auto (the default) or explicit (sharding in types)."""
+
+  def test_flag_defaults_to_auto_and_is_forwarded(self):
+    """Auto unless given; the launcher forwards it to the trainer either way (FORWARDED_FLAGS), and it parses back."""
+    self.assertEqual(hp.Hparams().shard_mode, "auto")
+    self.assertEqual(hp.from_flags(parse([])).shard_mode, "auto")
+    self.assertEqual(hp.from_flags(parse(["--shard_mode=explicit"])).shard_mode, "explicit")
+    self.assertEqual(hp.from_flags(parse(["--shard_mode=explicit", "--shard_mode=auto"])).shard_mode, "auto")
+    for shard_mode in ("auto", "explicit"):
+      with self.subTest(shard_mode=shard_mode):
+        want = hp.Hparams(model_name="simple", num_layers=4, num_stages=2, shard_mode=shard_mode)
+        argv = hp.job_argv(hp.to_job_args(want))
+        self.assertEqual([a for a in argv if a.startswith("--shard_mode")], [f"--shard_mode={shard_mode}"])
+        self.assertEqual(hp.from_flags(parse(argv)), want)
+
+  def test_refuses_any_other_shard_mode(self):
+    """Only MaxText's two spellings: the flag refuses anything else when it parses, and so do the hyperparameters."""
+    for bad in ("manual", "Explicit", "AUTO", "explicit "):
+      with self.subTest(bad=bad):
+        with self.assertRaisesRegex(
+            ValueError, rf"^shard_mode must be one of \('auto', 'explicit'\), got {re.escape(repr(bad))}\.$"
+        ):
+          hp.Hparams(shard_mode=bad)
+        with self.assertRaisesRegex(flags.IllegalFlagValueError, r"value should be one of <auto\|explicit>"):
+          parse([f"--shard_mode={bad}"])
+
+  def test_its_maxtext_setting_follows_the_flag(self):
+    """A --maxtext_overrides of shard_mode is refused whatever --shard_mode says (OWNED_MAXTEXT_KEYS): the stage meshes'
+    axis types follow the flag, and MaxText's layers would run in the other mode on them."""
+    for shard_mode in ("auto", "explicit"):
+      for value in ("auto", "explicit"):
+        with self.subTest(shard_mode=shard_mode, value=value):
+          with self.assertRaisesRegex(
+              ValueError,
+              rf"^maxtext_overrides entry 'shard_mode={value}': shard_mode is derived from the hyperparameters; set it"
+              r" with --shard_mode \(the stage meshes' axis types follow it\)\.$",
+          ):
+            hp.Hparams(shard_mode=shard_mode, maxtext_overrides=(f"shard_mode={value}",))
+    # As the trainer and the launcher build them, from the flags.
+    with self.assertRaisesRegex(ValueError, "shard_mode is derived from the hyperparameters; set it with --shard_mode"):
+      hp.from_flags(parse(["--shard_mode=explicit", "--maxtext_overrides=shard_mode=explicit"]))
+
+  def test_explicit_tensor_parallelism_is_refused_for_deepseek_only(self):
+    """MaxText's DeepSeek layer does not trace under sharding in types with a tensor axis, so
+    check_explicit_tensor_parallelism refuses that, naming the tensor axis' size; DeepSeek without a tensor axis or
+    under auto, and every other supported decoder block with one, are accepted."""
+    deepseek = hp.Hparams(model_name="deepseek3-tiny", shard_mode="explicit")
+    for tensor_size in (2, 4):
+      with self.subTest(tensor_size=tensor_size):
+        with self.assertRaisesRegex(
+            ValueError,
+            rf"^--shard_mode=explicit with tensor parallelism \({tensor_size} devices of a stage left for the tensor axis"
+            r" by --fsdp x --expert\): MaxText's DeepSeek layer does not trace under sharding in types with a tensor"
+            r" axis .* Give --fsdp x --expert the whole stage\.$",
+        ):
+          hp.check_explicit_tensor_parallelism(deepseek, tensor_size)
+        hp.check_explicit_tensor_parallelism(dataclasses.replace(deepseek, shard_mode="auto"), tensor_size)
+    hp.check_explicit_tensor_parallelism(deepseek, 1)
+    for model_name in ("simple", "llama3.1-8b", "mistral-7b", "mixtral-8x7b", "qwen3-0.6b", "qwen3-30b-a3b"):
+      with self.subTest(model_name=model_name):
+        hp.check_explicit_tensor_parallelism(hp.Hparams(model_name=model_name, shard_mode="explicit"), 2)
+
+  def test_launch_check_refuses_deepseek_explicit_tensor_parallelism(self):
+    """check_microbatch_split_on refuses it before any job starts, for the tensor axis create_stage_meshes would leave:
+    8 devices in 2 stages of 4, of which --fsdp x --expert takes fewer (fsdp=-1: every device --expert does not take).
+    """
+
+    def check(model_name, shard_mode, fsdp, expert):
+      hparams = hp.Hparams(
+          model_name=model_name,
+          num_layers=4,
+          num_stages=2,
+          num_microbatches=2,
+          per_device_batch_size=4.0,
+          fsdp=fsdp,
+          expert=expert,
+          shard_mode=shard_mode,
+      )
+      hp.check_microbatch_split_on(hparams, 8)
+
+    for fsdp, expert, tensor in ((2, 1, 2), (1, 2, 2), (1, 1, 4)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        with self.assertRaisesRegex(
+            ValueError, rf"^--shard_mode=explicit with tensor parallelism \({tensor} devices of a stage left"
+        ):
+          check("deepseek3-tiny", "explicit", fsdp, expert)
+        check("deepseek3-tiny", "auto", fsdp, expert)
+        check("llama3.1-8b", "explicit", fsdp, expert)
+    for fsdp, expert in ((-1, 1), (-1, 2), (2, 2), (4, 1), (1, 4)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        check("deepseek3-tiny", "explicit", fsdp, expert)
 
 
 if __name__ == "__main__":

@@ -609,7 +609,9 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
           in_specs=activation_pspec,
           out_specs=[activation_pspec] * self.config.batch_split_factor,
       )(inputs)
-      yarn_freqs = deepseek_batchsplit.split(yarn_freqs, self.config.batch_split_factor)
+      yarn_freqs = deepseek_batchsplit.split_freqs(
+          yarn_freqs, mesh=self.mesh, cfg=self.config, activation_pspec=activation_pspec
+      )
 
       def extract_fn(x):
         if isinstance(x, nnx.variablelib.Variable):

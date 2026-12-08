@@ -15,6 +15,7 @@
 """Tests for the Pathways launcher's command lines (no JAX, no cluster)."""
 
 import contextlib
+import dataclasses
 import io
 import os
 import shlex
@@ -37,6 +38,14 @@ REQUIRED = [
     "--workload=mpmd-pp4",
 ]
 MODEL = ["--pp=4", "--fsdp=2", "--num_microbatches=8", "--per_device_batch_size=8", "--model_name=deepseek3-tiny"]
+# MODEL in half as many microbatches: a stage's 2 devices hold 2 rows of a microbatch each, which --batch_split halves.
+BATCH_SPLIT_MODEL = [
+    "--pp=4",
+    "--fsdp=2",
+    "--num_microbatches=4",
+    "--per_device_batch_size=8",
+    "--model_name=deepseek3-tiny",
+]
 
 
 def parse(*argv):
@@ -115,6 +124,105 @@ class ChecksTest(unittest.TestCase):
     with self.assertRaisesRegex(app.UsageError, "must be a multiple of the 2 devices"):
       launch.check_slices(hp.Hparams(num_stages=4, num_microbatches=8, per_device_batch_size=4), "v5p-16", 1)
 
+  def test_batch_split_halves_each_devices_rows(self):
+    """--batch_split splits each device's rows of a microbatch in two: an odd count fails before the slices are up."""
+    # v5p-16 at PP=4: 2 devices a stage; 8 rows in 4 microbatches is 2 rows a microbatch, 1 on each device.
+    one_row_a_device = hp.Hparams(num_stages=4, num_microbatches=4, per_device_batch_size=4)
+    launch.check_slices(one_row_a_device, "v5p-16", 1)
+    with self.assertRaisesRegex(
+        app.UsageError, r"--batch_split halves each device's rows of a microbatch, and \d+ sequences over .* leave 1"
+    ):
+      launch.check_slices(dataclasses.replace(one_row_a_device, batch_split=True), "v5p-16", 1)
+    launch.check_slices(dataclasses.replace(one_row_a_device, batch_split=True, num_microbatches=2), "v5p-16", 1)
+    # The launcher refuses it as a usage error, before printing anything.
+    out = io.StringIO()
+    with self.assertRaisesRegex(app.UsageError, "leave 1 a device"):
+      with contextlib.redirect_stdout(out):
+        launch.main(["launch"], flag_values=parse(*REQUIRED, *MODEL, "--batch_split"))
+    self.assertEqual(out.getvalue(), "")
+
+  def test_batch_split_stages(self):
+    """A batch-split stage mesh is data x fsdp x expert (mesh_utils.create_stage_meshes): a stage of 1 device, or one
+    with devices left to tensor parallelism, is refused before the slices are up; one fsdp x expert fills is accepted."""
+    # v5p-8 at PP=4: 1 device a stage; two slices of it give each stage 2.
+    one_device = hp.Hparams(num_stages=4, num_microbatches=2, per_device_batch_size=4)
+    launch.check_slices(one_device, "v5p-8", 1)
+    with self.assertRaisesRegex(app.UsageError, "^--batch_split needs at least 2 devices a stage"):
+      launch.check_slices(dataclasses.replace(one_device, batch_split=True), "v5p-8", 1)
+    launch.check_slices(dataclasses.replace(one_device, batch_split=True), "v5p-8", 2)
+    # v5p-16 at PP=2: 4 devices a stage, of which --fsdp=2 leaves 2 to tensor parallelism.
+    tensor = hp.Hparams(num_stages=2, fsdp=2, num_microbatches=2, per_device_batch_size=4)
+    launch.check_slices(tensor, "v5p-16", 1)
+    no_tensor = r"^--batch_split has no tensor parallelism: --fsdp x --expert \(2 x 1\) must use all 4 devices of a stage"
+    with self.assertRaisesRegex(app.UsageError, no_tensor):
+      launch.check_slices(dataclasses.replace(tensor, batch_split=True), "v5p-16", 1)
+    for changes in ({"expert": 2}, {"fsdp": -1}):  # FSDP 2 x expert 2, and FSDP over the 4 devices
+      launch.check_slices(dataclasses.replace(tensor, batch_split=True, **changes), "v5p-16", 1)
+    # The launcher refuses it as a usage error, before printing anything: MODEL at PP=2 is FSDP 2 of 4 devices.
+    out = io.StringIO()
+    with self.assertRaisesRegex(app.UsageError, no_tensor), contextlib.redirect_stdout(out):
+      launch.main(["launch"], flag_values=parse(*REQUIRED, *MODEL, "--pp=2", "--batch_split"))
+    self.assertEqual(out.getvalue(), "")
+
+  def test_batch_split_stage_of_several_slices(self):
+    """A batch-split layer gathers its weights over fsdp and its tokens over expert in every microbatch, so no stage
+    may span slices (mesh_utils.create_stage_meshes): more slices than stages is refused before the slices are up, and
+    before anything about the stage's devices or the microbatch. As many slices as stages, or fewer, are accepted, and
+    without --batch_split a stage may hold whole slices."""
+    # v5p-8 x 4 slices at PP=2: 8 devices a stage, 2 slices each; 2 rows of a microbatch a device.
+    hparams = hp.Hparams(num_stages=2, num_microbatches=2, per_device_batch_size=4)
+    launch.check_slices(hparams, "v5p-8", 4)
+    several = (
+        r"^--batch_split with 4 slices and 2 stages would give a stage several slices: use at least as many stages as"
+        r" slices\.$"
+    )
+    # --fsdp=2 would leave tensor parallelism, and 4 microbatches 1 row a device: neither is what is refused.
+    for changes in ({}, {"fsdp": 2}, {"num_microbatches": 4}):
+      with self.subTest(**changes):
+        with self.assertRaisesRegex(app.UsageError, several):
+          launch.check_slices(dataclasses.replace(hparams, batch_split=True, **changes), "v5p-8", 4)
+    for num_slices in (1, 2):  # a stage on part of a slice, or on one
+      launch.check_slices(dataclasses.replace(hparams, batch_split=True), "v5p-8", num_slices)
+    # The launcher refuses it as a usage error, before printing anything: 8 v5p-16 slices for 4 stages, which it
+    # launches without --batch_split.
+    self.assertTrue(printed(*REQUIRED, *BATCH_SPLIT_MODEL, "--num_slices=8"))
+    out = io.StringIO()
+    with self.assertRaisesRegex(app.UsageError, "^--batch_split with 8 slices and 4 stages would give a stage several"):
+      with contextlib.redirect_stdout(out):
+        launch.main(["launch"], flag_values=parse(*REQUIRED, *BATCH_SPLIT_MODEL, "--num_slices=8", "--batch_split"))
+    self.assertEqual(out.getvalue(), "")
+
+  def test_deepseek_explicit_tensor_parallelism(self):
+    """MaxText's DeepSeek layer does not trace under --shard_mode=explicit with a tensor axis: check_slices refuses it
+    before the slices are up, and the launcher before printing anything. Under auto, for another model, or with
+    --fsdp x --expert filling the stage it is accepted."""
+    # v5p-16 at PP=2: 4 devices a stage, of which --fsdp=2 leaves 2 to the tensor axis.
+    tensor = hp.Hparams(num_stages=2, fsdp=2, num_microbatches=2, per_device_batch_size=4, shard_mode="explicit")
+    refused = (
+        r"^--shard_mode=explicit with tensor parallelism \(2 devices of a stage left for the tensor axis by --fsdp x"
+        r" --expert\): MaxText's DeepSeek layer does not trace"
+    )
+    with self.assertRaisesRegex(app.UsageError, refused):
+      launch.check_slices(tensor, "v5p-16", 1)
+    for changes in ({"shard_mode": "auto"}, {"model_name": "llama3.1-8b"}, {"fsdp": -1}, {"expert": 2}):
+      with self.subTest(**changes):
+        launch.check_slices(dataclasses.replace(tensor, **changes), "v5p-16", 1)
+    out = io.StringIO()
+    with self.assertRaisesRegex(app.UsageError, refused), contextlib.redirect_stdout(out):
+      launch.main(["launch"], flag_values=parse(*REQUIRED, *MODEL, "--pp=2", "--shard_mode=explicit"))
+    self.assertEqual(out.getvalue(), "")
+    self.assertTrue(printed(*REQUIRED, *MODEL, "--pp=2"))
+
+  def test_shard_mode_override_is_a_usage_error(self):
+    """MaxText's shard_mode is the flag's: a --maxtext_overrides of it is refused before anything is printed."""
+    out = io.StringIO()
+    with self.assertRaisesRegex(
+        app.UsageError, "shard_mode is derived from the hyperparameters; set it with --shard_mode"
+    ):
+      with contextlib.redirect_stdout(out):
+        launch.main(["launch"], flag_values=parse(*REQUIRED, *MODEL, "--maxtext_overrides=shard_mode=explicit"))
+    self.assertEqual(out.getvalue(), "")
+
   def test_workload_names(self):
     launch.check_workload_name("mpmd-pp4")
     launch.check_workload_name("a" * launch.MAX_PATHWAYS_NAME)
@@ -161,6 +269,52 @@ class CommandTest(unittest.TestCase):
     command = command_of(argv)
     self.assertEqual(command[:4], ["python3", "-u", "-m", "maxtext.experimental.mpmd.partir.train"])
     self.assertIn("--num_stages=4", command)
+
+  def test_batch_split_reaches_the_entry_point(self):
+    """Both launchers pass --batch_split on to the entry point, and --nobatch_split without it.
+
+    The entry point parses it back, and it cannot be passed after --, where it would bypass the launcher's checks.
+    """
+    for launcher in ("gcluster", "xpk"):
+      for given, sent, not_sent in (
+          (["--batch_split"], "--batch_split", "--nobatch_split"),
+          ([], "--nobatch_split", "--batch_split"),
+      ):
+        with self.subTest(launcher=launcher, given=given):
+          command = command_of(printed(*REQUIRED, *BATCH_SPLIT_MODEL, f"--launcher={launcher}", *given)[-1])
+          self.assertIn(sent, command)
+          self.assertNotIn(not_sent, command)
+    argv = (*REQUIRED, *BATCH_SPLIT_MODEL, "--module=parity", "--batch_split")
+    command = command_of(printed(*argv, "--launcher=xpk")[-1])
+    self.assertEqual(command[:4], ["python3", "-u", "-m", "maxtext.experimental.mpmd.partir.parity"])
+    flag_values = flags.FlagValues()
+    hp.define_flags(flag_values)
+    flag_values(["parity", *command[4:]])
+    self.assertEqual(hp.from_flags(flag_values), hp.from_flags(parse(*argv)))
+    self.assertTrue(hp.from_flags(flag_values).batch_split)
+    for item in ("--batch_split", "--nobatch_split"):
+      with self.assertRaisesRegex(app.UsageError, "before --", msg=item):
+        printed(*argv, extra=(item,))
+
+  def test_shard_mode_reaches_the_entry_point(self):
+    """Both launchers pass --shard_mode on to the entry point, auto when it is not given. The entry point parses it
+    back, and it cannot be passed after --, where it would bypass the launcher's checks."""
+    for launcher in ("gcluster", "xpk"):
+      for given, sent in (([], "--shard_mode=auto"), (["--shard_mode=explicit"], "--shard_mode=explicit")):
+        with self.subTest(launcher=launcher, given=given):
+          command = command_of(printed(*REQUIRED, *MODEL, f"--launcher={launcher}", *given)[-1])
+          self.assertEqual([a for a in command if a.startswith("--shard_mode")], [sent])
+    argv = (*REQUIRED, *MODEL, "--module=parity", "--shard_mode=explicit")
+    command = command_of(printed(*argv, "--launcher=xpk")[-1])
+    self.assertEqual(command[:4], ["python3", "-u", "-m", "maxtext.experimental.mpmd.partir.parity"])
+    flag_values = flags.FlagValues()
+    hp.define_flags(flag_values)
+    flag_values(["parity", *command[4:]])
+    self.assertEqual(hp.from_flags(flag_values), hp.from_flags(parse(*argv)))
+    self.assertEqual(hp.from_flags(flag_values).shard_mode, "explicit")
+    for item in ("--shard_mode=explicit", "--shard_mode=auto"):
+      with self.assertRaisesRegex(app.UsageError, "before --", msg=item):
+        printed(*argv, extra=(item,))
 
   def test_gcluster_is_the_default(self):
     """Cluster Toolkit, which MaxText uses in place of the deprecated XPK; the slice is derived from --device_type."""

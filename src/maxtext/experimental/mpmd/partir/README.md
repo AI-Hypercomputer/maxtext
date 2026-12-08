@@ -133,6 +133,170 @@ runs; ZB-H2 runs up to 2(P - s) - 1 forwards ahead on stage s (1F1B: P - s) to a
 1F1B's activations on the first of 4 stages. `train_compile --ir_dump_path` shows the fragments; `pipeline_test.py`
 checks the split and how many forwards each zero-bubble schedule runs ahead.
 
+## Batch-split schedule
+
+`--batch_split` (DeepSeek only) runs each MoE layer with MaxText's batch-split schedule (`use_batch_split_schedule`,
+`batch_split_factor=2`): MaxText's own `deepseek_batchsplit.batch_split_layer` (with the changes listed below) splits
+the layer's microbatch in two and overlaps one half's expert dispatch and combine with the other half's compute, with a
+hand-written VJP that all-gathers the weights, reduce-scatters their gradients and saves its own residuals. The
+embedding, the dense layers and the output head run as before. [`batch_split.py`](batch_split.py) adapts a stage to it:
+
+- MaxText wrote the schedule for `shard_mode=explicit` and a `data x fsdp x expert` mesh
+  (`deepseek3-671b-batchsplit.yml`). A batch-split stage mesh is `data x fsdp x expert`, `data` of size 1 and size-1
+  axes kept. Under `--shard_mode=auto` each MoE layer's named computation calls the layer through
+  `jax.sharding.explicit_axes`, so the layer runs with Explicit axes inside an otherwise auto-sharded step; under
+  `--shard_mode=explicit` ([Explicit sharding](#explicit-sharding)) it calls the layer directly.
+- A batch-split layer's weights are FSDP-sharded over `fsdp` alone, replicated over `expert` (routed experts:
+  `expert` x `fsdp`), the layout the schedule gathers from, so entering the layer moves no weights; the other units
+  keep their layout. The MPMD port neither pre-gathers nor checkpoints (`--remat`) these layers: the schedule gathers
+  the weights in each microbatch's forward and again in its backward (`regather_weights_in_bwd`, so that no gathered
+  copy waits for a backward), and keeps its own residuals.
+- MaxText's layer covers DeepSeek-V3's MoE layer: MLA with a query LoRA, sigmoid routing with a bias and node-limited
+  routing (set `--maxtext_overrides=n_routing_groups=...` and `topk_routing_group=...`: deepseek3-tiny leaves them off),
+  SiLU experts, a shared expert, no token dropping, and none of the settings MaxText's layers read but it does not
+  (`float32_gate_logits`, `attn_logits_soft_cap`, `mlp_activations_limit`, other YaRN variants). `config.py` refuses
+  other settings, naming them, and `hparams.py` the dispatch flags (`--moe_dispatch`, `--ragged_buffer_factor`,
+  `--num_moe_token_chunks`), which the layer does not read.
+- Its routed experts' matmuls run on Megablox (`batch_split_use_megablox`, with the MoE tile sizes `wi_tile_*` and
+  `wo_tile_*`). Left to itself the layer uses `jax.lax.ragged_dot`, and Shardy MPMD's import pipeline legalizes CHLO
+  before partitioning (`ChloLegalizeToStablehloPass`), which expands every `chlo.ragged_dot` into a dense matmul of
+  every routed row with every expert of the shard (G times the useful FLOPs for G experts on a device), 3.2x the step
+  time in the A/B below.
+- Its MoE layers compute YaRN RoPE with real arithmetic, so they keep DeepSeek's YaRN, while the dense layers get the
+  `rope_type=default` Shardy MPMD needs. Against MaxText's ordinary DeepSeek MoE layer (YaRN, same weights, float32,
+  `JAX_DEFAULT_MATMUL_PRECISION=highest`, every expert routed, plain `jax.jit`), its output matches to 1.1e-7 (rel.
+  L2) and every gradient to 3.6e-7. Its matmuls take JAX's default precision, not MaxText's `matmul_precision`.
+- Splash attention is a TPU kernel: the layer runs and lowers on TPU devices only (`train_compile
+  --compile_topology=local` on Pathways, or an AOT topology such as `v6e:2x2`). A stage needs at least 2 devices (jax
+  drops the unreduced sharding of the layer's weight gradients when every mesh axis has size 1, which is also why
+  `parity.py`'s reference is one SPMD program over stage 0's devices rather than one device), no tensor parallelism,
+  an even number of each device's rows of a microbatch, and whole stages a slice (a stage of several slices would join
+  them over `fsdp` or `expert`, which the layer communicates over in every microbatch).
+- Under the zero-bubble schedules the MoE block's weight-gradient matmuls stay in B_a, inside the same shard_maps as
+  its activation gradients, and B_w gets their unreduced partial sums; the attention projections' and norms' weight
+  gradients and every weight-gradient reduction move to B_w. MaxText's own SPMD pipeline has no
+  batch-split schedule, so `spmd_baseline` runs the MoE layers unsplit and says so.
+- Changes to `deepseek_batchsplit.py`: Shardy MPMD traces a named computation's backward apart from its forward, so
+  the YaRN swap mask and the Splash kernel, which the custom VJP's functions close over, are compile-time constants
+  instead of traced arrays; the YaRN frequencies are split per device as the activations are (a global reshape typed
+  them differently when a device holds one row a half); and `batch_split_use_megablox` (default off, so MaxText's own
+  runs keep `ragged_dot`) runs the unquantized expert matmuls on Megablox.
+
+```bash
+# A TPU VM with local_pathways.sh up: deepseek3-tiny, 1 dense and 3 MoE layers, over 2 stages (EP=2 in each).
+python3 -m maxtext.experimental.mpmd.partir.train --pp=2 --expert=2 --num_microbatches=2 --per_device_batch_size=4 \
+  --model_name=deepseek3-tiny --num_layers=4 --first_num_dense_layers=1 --batch_split \
+  --maxtext_overrides=n_routing_groups=4 --maxtext_overrides=topk_routing_group=2
+```
+
+**Results** (one v6e-4 through `local_pathways.sh`, 2026-12-07; jax 0.12.0.1, Shardy `38ab99f4`, Pathways
+`20261117-jax_0.12.0.1`). deepseek3-tiny widened to `--emb_dim=2048 --moe_mlp_dim=1024 --mlp_dim=4096
+--vocab_size=16384`, 8 layers (1 dense), sequence 2048, PP=2 with 2 devices a stage, 1F1B, 4 microbatches of 4
+sequences, `n_routing_groups=4`, `topk_routing_group=2`; median of 10 steps after 3 warm-up:
+
+| Stage parallelism | Without `--batch_split` | `--batch_split` (Megablox) | `--batch_split` with `ragged_dot`, before `batch_split_use_megablox` |
+|---|---|---|---|
+| EP=2 | 326.3 ms | **246.5 ms** (-24%) | 795.1 ms |
+| FSDP=2 | 166.4 ms | 247.8 ms (+49%) | 796.4 ms |
+
+With expert parallelism the batch-split layer wins; with FSDP alone it loses, as the port pre-gathers the other
+layers' weights once a step while the batch-split layer gathers them in each microbatch's forward and backward.
+Outside MPMD (plain `jax.jit`, one MoE layer, one microbatch, forward and backward) MaxText's ordinary layer takes
+13.4 ms at EP=2 and 9.7 ms at FSDP=2, the batch-split layer 10.6 and 10.4 ms. The two arms' losses differ (5.64
+against 5.93 after 13 steps at EP=2): the batch-split layers keep YaRN RoPE.
+
+**Parity** (`parity.py`, float32, `matmul_precision=highest` and `JAX_DEFAULT_MATMUL_PRECISION=highest`, every expert
+routed: `topk_routing_group=4`, `num_experts_per_tok=16`; PP=2 x EP=2, 2 microbatches, 3 steps, on the v6e-4): loss
+0.0 / 1e-4, step-1 gradients 1.4e-6 / 1e-2, parameters 1.0e-5 / 1e-2 (rel. L2; the worst value / its bound). With
+top-8 routing the router gradients fail, as without `--batch_split`. Training also ran at FSDP=2 and with GPipe, ZB-H1
+and ZB-H2.
+
+## Explicit sharding
+
+`--shard_mode=explicit` runs the step under MaxText's `shard_mode=explicit`: every array carries its sharding in its
+type, and MaxText's layers reshard (`jax.reshard`, `out_sharding=`) where under `--shard_mode=auto` they constrain
+and leave the rest to the partitioner. The default stays `auto`; the flag owns MaxText's `shard_mode` (a model config
+that sets one, such as deepseek3-671b-batchsplit, follows the flag).
+
+- The stage meshes' axes are Explicit (`mesh_utils.create_stage_meshes(explicit=True)`), and so is the SPMD
+  reference's one-device mesh. Every stage mesh has the same shape and axis names, so stage 0's mesh is the one the step
+  is traced under (`jax.set_mesh`), as for the logical shardings already.
+- `mpmd.jit` types its trace from each argument's own sharding, not from `in_shardings`: abstract state carries none,
+  and the batch sits on one device. `Runnable.lower` therefore lowers on shapes that carry `in_shardings`; untyped
+  inputs met MaxText's typed activations in the transposed program, where a dot's output sharding could not be
+  resolved.
+- The port's own sharding steps reshard instead of constraining: the pre-gather and its gradient's reduce-scatter
+  (`models._bind_pregathered`), and the loss's gradient, which takes the logits' type. The output head mirrors
+  MaxText's `lm_head_weight_grad_in_kernel_order`, which explicit sharding turns on. The deferred expert-gradient
+  reduce-scatter (`models.defer_fsdp_shard_map_psum`) stays off: it patches a transpose explicit sharding does not
+  take as it is.
+- A unit the pre-gather leaves out (its stage over the HBM budget) gathers its weights where it uses them, with the
+  same reduce-scatter of their gradients (`models._cast_sharded_layer_params`), where under auto it only casts them
+  and leaves the gathers to XLA. So MaxText's layers always get gathered weights: they resolve a weight still split
+  over a data-parallel axis only where they give the dot an `out_sharding`, and the output head under tensor
+  parallelism and DeepSeek's mHC branches do not (the dot would come out sharded over one axis twice, or contract
+  over two).
+- The model is built under MaxText's logical axis rules, as the step runs it (`models.build_context`). MaxText's layers
+  resolve some shardings when they are built (the `out_sharding` of every block but llama2), which they pass to their
+  dots and norms under explicit sharding only; built outside the rules they came out replicated, and each stage
+  gathered every microbatch and computed all of it on each of its devices.
+- With `--batch_split` the stage already runs with Explicit axes: the batch-split layer is called directly, on its
+  weights' layout, and hands back its output in its input's type (it names the size-1 `data` axis, MaxText's layers do
+  not).
+- Refused: DeepSeek with tensor parallelism (`--fsdp x --expert` short of the stage). MaxText's own DeepSeek layer
+  does not trace under sharding in types with a tensor axis: its RMSNorm's scale and activations come out sharded
+  differently, in MaxText's own `train_compile` too. The other decoder blocks lower with it.
+- Refused: the dense-matmul MoE (`sparse_matmul=false`) with expert parallelism. MaxText's `RoutedMoE.dense_matmul`
+  contracts the expert-sharded weights against activations whose batch the `expert` axis shards too, and its einsum
+  names `expert` on two dims of the result. With `--expert=1`, or the default `sparse_matmul`, it lowers.
+- Refused: a zero-bubble schedule with `--remat` and either Llama-3.1's RoPE scaling (MaxText applies it to `llama3.1*`
+  models and with `rope_type=llama3.1`), under any remat policy, or DeepSeek's layers under a policy other than `full`
+  and `save_out_proj` (7 of the 9 save more than the layers' output projections). Shardy MPMD segfaults partitioning
+  those programs (jaxlib 0.12.0.1, Shardy `38ab99f4`; one configuration hangs instead). Leave out any one of the four
+  (explicit sharding, a zero-bubble schedule, `--remat`, the RoPE scaling or the policy) and it lowers; `simple`,
+  llama2 (llama3.1-8b without its RoPE scaling), mistral, qwen3, mixtral and qwen3_moe lower under every policy (CPU,
+  PP=2, ZB-H1 and ZB-H2).
+
+```bash
+python3 -m maxtext.experimental.mpmd.partir.train --pp=4 --num_microbatches=4 --per_device_batch_size=4 \
+  --model_name=simple --shard_mode=explicit
+```
+
+**Checks** (2026-12-07 and 08; one v6e-4 through `local_pathways.sh`, PP=2 with 2 devices a stage; 4 layers,
+sequence 512, 2 microbatches, 4 timed steps; CPU lowering on 8 devices):
+
+- Every supported decoder block lowers under explicit sharding on CPU (`simple`, llama2, mistral, mixtral, qwen3,
+  qwen3_moe, deepseek), MoE with `--expert=2`, and with `tensor=2` all but deepseek; and again with pre-gathering
+  forced off (every unit gathering its own weights), with `tensor=2` too, in float32 too, and deepseek with mHC at
+  FSDP=2 and EP=2. The SPMD reference step gives the same losses and parameters in both modes, bit for bit, for all
+  seven.
+- Schedules: GPipe, ZB-H1 and ZB-H2 train (deepseek3-tiny at EP=2, also with `--batch_split` under ZB-H1), as does
+  llama3.1-8b at 1F1B with `--remat` and at ZB-H1 without it.
+- On Pathways the final losses (bfloat16 training) equal `--shard_mode=auto`'s bit for bit: 4.096069 (llama3.1-8b at
+  emb 512), 3.70753 (`simple`), 4.08777 (mistral-7b), 7.37944 (mixtral-8x7b, EP=2), 7.78335 (qwen3-30b-a3b, EP=2),
+  6.59527 (deepseek3-tiny, EP=2), 6.76360 (deepseek3-tiny `--batch_split`, EP=2) and 6.76023 (the same at FSDP=2).
+  Within bfloat16's rounding (auto, then explicit): 6.27103 and 6.27085 (qwen3-8b), 6.59262 and 6.59367
+  (deepseek3-tiny, FSDP=2; parity below), 6.47043 and 6.47052 (deepseek3-tiny with mHC, `mhc_expansion_rate=4`,
+  FSDP=2).
+- With pre-gathering forced off (`models._MAX_UNIT_PREGATHER_BYTES = 1`), so that every unit gathers its own weights,
+  explicit sharding gives the pre-gathered losses for mHC at FSDP=2 (6.47052; auto 6.46990) and for llama3.1-8b at
+  FSDP=2 (4.096069; auto 4.096281), and 6.47136 for mHC at EP=2 (auto 6.47150).
+- Parity (`parity.py`, float32, `matmul_precision=highest` and `JAX_DEFAULT_MATMUL_PRECISION=highest`; the worst value,
+  all within their bounds): `simple` loss 9.3e-8, gradients 2.1e-7; llama loss 1.9e-7, gradients 7.0e-7;
+  deepseek3-tiny with every expert routed at EP=2, loss 2.2e-7, gradients 1.2e-6, at FSDP=2 2.2e-7 and 1.3e-6, and
+  with `--batch_split` (EP=2) 1.1e-7 and 1.5e-6. With pre-gathering forced off: llama at FSDP=2 1.9e-7 and 7.0e-7,
+  deepseek3-tiny at EP=2 2.2e-7 and 1.5e-6, at FSDP=2 2.2e-7 and 1.6e-6.
+
+Step times on the v6e-4 (PP=2, 2 devices a stage, 4 microbatches, median of 10 steps after 3 warm-up):
+
+| Model | `--shard_mode=auto` | `--shard_mode=explicit` |
+|---|---|---|
+| llama3.1-8b, 4 layers, sequence 1024, `--remat`, FSDP=2 | 173.8 ms | 175.5 ms (+1.0%) |
+| deepseek3-tiny widened as in [Batch-split schedule](#batch-split-schedule), EP=2 | 325.9 ms | 327.8 ms (+0.6%) |
+| the same with `--batch_split` | 247.0 ms | 247.5 ms (+0.2%) |
+
+The llama row is from 2026-12-07, the DeepSeek rows from 2026-12-08.
+
 ## Benchmark results
 
 jax 0.12.0.1, Shardy `38ab99f4`, Pathways `20261117-jax_0.12.0.1`, synthetic data, 1F1B, 4 microbatches,
@@ -247,17 +411,22 @@ Pathways `20261013-jax_0.11.1`, an October MaxText; v5p, MFU against 459 TFLOP/s
 # The package's tests are in tests/unit/mpmd_test/, beside the pure-JAX pipeline's: name them
 T=tests/unit/mpmd_test
 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 python3 -m pytest \
-  $T/benchmark_test.py $T/config_test.py $T/documented_commands_test.py $T/hparams_test.py $T/launch_test.py \
-  $T/local_pathways_test.py $T/mesh_utils_test.py $T/models_test.py $T/parity_test.py \
+  $T/batch_split_test.py $T/benchmark_test.py $T/config_test.py $T/documented_commands_test.py $T/hparams_test.py \
+  $T/launch_test.py $T/local_pathways_test.py $T/mesh_utils_test.py $T/models_test.py $T/parity_test.py \
   $T/pathways_train_test.py $T/pipeline_test.py $T/sdy_mpmd_compat_test.py $T/sdy_mpmd_versions_test.py \
-  $T/spmd_baseline_test.py $T/train_test.py
+  $T/spmd_baseline_test.py $T/train_step_test.py $T/train_test.py
 ```
 
-With 4 or 8 devices: 133 passed, 1 skipped with shardy-mpmd; 120 passed, 14 skipped without it (the lowering, merge-rule
+With 4 or 8 devices: 237 passed, 3 skipped with shardy-mpmd; 217 passed, 23 skipped without it (the lowering, merge-rule
 and shim tests need the frontend); tests that need 4 devices skip below that. MaxText CI's `cpu-unit` job runs them with
-4 devices, without shardy-mpmd and the marker `cpu_only and not post_training and not integration_test`: 120 passed, 13
-skipped. `pathways_train_test.py` (`tpu_only`) trains on Pathways and skips elsewhere: run it with shardy-mpmd and
-`JAX_PLATFORMS=proxy JAX_BACKEND_TARGET=grpc://127.0.0.1:29000` against `local_pathways.sh`.
+4 devices, without shardy-mpmd and the marker `cpu_only and not post_training and not integration_test`: 217 passed, 20
+skipped. `pathways_train_test.py` (`tpu_only`; 3 tests, two of them `--batch_split`'s training and parity) trains on
+Pathways and skips elsewhere: run it with shardy-mpmd and
+`JAX_PLATFORMS=proxy JAX_BACKEND_TARGET=grpc://127.0.0.1:29000` against `local_pathways.sh` (4 TPU devices or more).
+Of `--batch_split`'s MaxText-side changes, the Megablox path, `host_mask_info` and the `batch_split_use_megablox`
+validations have CPU tests (`tests/unit/deepseek_batchsplit_test.py`, `tests/unit/attention_test.py`,
+`tests/unit/configs_value_test.py`); `split_freqs`, the YaRN mask constant and `regather_weights_in_bwd` run on TPU
+only (`pathways_train_test.py`, MaxText's own batch-split training).
 
 ## Known limitations
 
@@ -268,7 +437,7 @@ skipped. `pathways_train_test.py` (`tpu_only`) trains on Pathways and skips else
   indexer loss.
 - **Refused rather than trained as another model:** other decoder blocks, m3 models, tied embeddings (pass
   `--maxtext_overrides=logits_via_embedding=false`), learned position embeddings, hyper-connections outside `deepseek`,
-  quantization, `shard_mode=explicit`, `prefetch_fsdp_weights`, the output-head variants `config._check_buildable`
+  quantization, `prefetch_fsdp_weights`, the output-head variants `config._check_buildable`
   lists, and remat policies that offload to the host. YaRN RoPE (DeepSeek, Kimi) becomes real RoPE, in `spmd_baseline`
   too: Shardy MPMD asserts on its `complex64` table.
 - **OSS Shardy MPMD lacks** five of its ten boolean partitioning options (jaxlib's driver ignores them), tying an
@@ -285,5 +454,19 @@ skipped. `pathways_train_test.py` (`tpu_only`) trains on Pathways and skips else
   `ragged-all-to-all`, CPU unit tests cover `EP > 1` sharding specs only. When deferred, expert gradients under FSDP
   are reduce-scattered once a step by patching the private
   `jax._src.shard_map._unmentioned2` (`models_test.py` fails if jax renames it); a large MoE needs
-  `--ragged_buffer_factor=2`, or its routed-token buffers are sized for the worst case.
+  `--ragged_buffer_factor=2`, or its routed-token buffers are sized for the worst case. Shardy MPMD legalizes CHLO
+  before partitioning, which expands `jax.lax.ragged_dot` into a dense matmul over all of a shard's experts: keep
+  MaxText's default Megablox GMM (`megablox=true`), not its `ragged_dot` path.
+- **`--batch_split`** ([Batch-split schedule](#batch-split-schedule)): TPU only, at least 2 devices, no tensor
+  parallelism and whole stages a slice. Its layers gather their weights in each microbatch's forward and backward, not
+  once a step (no pre-gather), keep their activation residuals on the device from forward to backward (MaxText's
+  scanned schedule offloads some to the host), and keep their MoE weight-gradient matmuls in B_a under the
+  zero-bubble schedules. Its CPU tests cover the configuration, meshes, layouts and pre-gather decisions;
+  `pathways_train_test.py` trains it and checks its parity on Pathways. It has run on a v6e-4 through local Pathways
+  only, not on a cluster.
+- **`--shard_mode=explicit`** ([Explicit sharding](#explicit-sharding)): no deferred expert-gradient
+  reduce-scatter (expert gradients are reduce-scattered in each microbatch), no DeepSeek with tensor parallelism, no
+  dense-matmul MoE with expert parallelism, and with a zero-bubble schedule and `--remat` no Llama-3.1 RoPE scaling and
+  DeepSeek only under `--remat_policy=full` or `save_out_proj` (Shardy MPMD crashes). Its step times have been measured
+  on a v6e-4 only.
 - `launch.py`'s commands have not run on a cluster; shardy-mpmd is not in MaxText's requirements.

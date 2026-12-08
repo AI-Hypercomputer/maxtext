@@ -58,6 +58,7 @@ from maxtext.layers.linears import DenseGeneral
 from maxtext.utils import max_logging
 import numpy as np
 
+from maxtext.experimental.mpmd.partir import batch_split as batch_split_lib
 from maxtext.experimental.mpmd.partir import hparams as hparams_lib
 from maxtext.experimental.mpmd.partir import mesh_utils
 
@@ -251,6 +252,7 @@ class OutputHead(nnx.Module):
   variant, which this is. MaxText's default ``cast_logits_to_fp32`` is the
   loss's own float32 cast, and ``config._check_buildable`` refuses the head
   settings this does not mirror (``lm_head_fsdp_as_vocab_tp``, fp8 weights, ...).
+  ``lm_head_weight_grad_in_kernel_order`` it mirrors.
   """
 
   def __init__(self, config: Any, mesh: Mesh, *, rngs: nnx.Rngs):
@@ -279,6 +281,8 @@ class OutputHead(nnx.Module):
         parameter_memory_host_offload=config.parameter_memory_host_offload,
         use_bias=False,
         mesh=mesh,
+        # MaxText's `lm_head_weight_grad_in_kernel_order` (on under shard_mode=explicit, no effect under auto).
+        weight_grad_in_kernel_order=bool(config.lm_head_weight_grad_in_kernel_order),
         rngs=rngs,
     )
 
@@ -631,6 +635,7 @@ def leaf_shardings(
     fsdp_size: int,
     *,
     logical_axes: tuple[Any, ...] | None = None,
+    fsdp_only: bool = False,
 ) -> LeafSharding:
   """Computes the at-rest and gathered shardings of `leaf` on a stage mesh.
 
@@ -647,6 +652,9 @@ def leaf_shardings(
       expert dim -- ``fsdp`` for expert weights, ``('fsdp', 'expert')`` for
       everything else (falling back to ``fsdp`` alone when divisible by ``fsdp``
       but not by ``fsdp * expert``), matching MaxText's logical axis rules.
+      With `fsdp_only` (a batch-split layer's weights) it is ``fsdp`` alone,
+      replicated over ``expert``, as MaxText's batch-split schedule gathers it
+      (``batch_split.WEIGHT_SPECS``).
       Sharding axis 0 of output projections or
       the expert dim of MoE tensors over FSDP devices would instead split
       their contracting / expert dimension, forcing cross-device ``bfloat16``
@@ -661,6 +669,8 @@ def leaf_shardings(
     fsdp_size: Number of FSDP shards (the size of the ``fsdp`` axis when the
       mesh has one).
     logical_axes: Optional MaxText logical axis tuple from ``nnx.Param``.
+    fsdp_only: FSDP-shard a weight's ``embed*`` / LoRA dim over ``fsdp`` alone,
+      as a batch-split layer's weights rest (see above).
 
   Returns:
     The :class:`LeafSharding` of the leaf.
@@ -689,7 +699,8 @@ def leaf_shardings(
           break
     gathered_spec = list(spec)
 
-    gather_axes = tuple(name for name in dp_axes if name != mesh_utils.EXPERT_AXIS or expert_dim is None)
+    expert_gathers = expert_dim is None and not fsdp_only
+    gather_axes = tuple(name for name in dp_axes if name != mesh_utils.EXPERT_AXIS or expert_gathers)
     gather_size = int(np.prod([axis_size[name] for name in gather_axes]))
     if gather_axes and gather_size > 1:
       fsdp_only_size = axis_size.get(mesh_utils.FSDP_AXIS, 1)
@@ -734,9 +745,10 @@ def shard_leaf_on_fsdp(
     fsdp_size: int,
     *,
     logical_axes: tuple[Any, ...] | None = None,
+    fsdp_only: bool = False,
 ) -> NamedSharding:
   """Returns the at-rest sharding of `leaf`; see :func:`leaf_shardings`."""
-  return leaf_shardings(mesh, leaf, fsdp_size, logical_axes=logical_axes).sharded
+  return leaf_shardings(mesh, leaf, fsdp_size, logical_axes=logical_axes, fsdp_only=fsdp_only).sharded
 
 
 def shard_tree_on_fsdp(
@@ -745,19 +757,33 @@ def shard_tree_on_fsdp(
     fsdp_size: int,
     *,
     device_put: bool = False,
+    fsdp_only: bool = False,
+    fsdp_only_units: frozenset[str] = frozenset(),
 ) -> Any:
-  """Computes (or applies) FSDP shardings across a pytree, preserving NNX axes."""
+  """Computes (or applies) FSDP shardings across a pytree, preserving NNX axes.
 
-  def _map_node(node: Any) -> Any:
+  Args:
+    mesh: The mesh the shardings refer to.
+    tree: Parameters, a train state, or a batch.
+    fsdp_size: See :func:`leaf_shardings`.
+    device_put: Place the leaves instead of returning their shardings.
+    fsdp_only: Lay out every weight as :func:`leaf_shardings`' `fsdp_only` does.
+    fsdp_only_units: Lay out the weights found under any of these unit names in
+      `tree`'s path as `fsdp_only` does: the train state's parameters and
+      optimizer moments of the batch-split layers (``batch_split.unit_names``).
+  """
+
+  def _map_node(path: tuple[Any, ...], node: Any) -> Any:
     logical_axes = _extract_logical_axes(node) if _is_nnx_variable(node) else None
+    node_fsdp_only = fsdp_only or any(getattr(key, "key", None) in fsdp_only_units for key in path)
 
     def _map_leaf(leaf: Any) -> Any:
-      sharding = shard_leaf_on_fsdp(mesh, leaf, fsdp_size, logical_axes=logical_axes)
+      sharding = shard_leaf_on_fsdp(mesh, leaf, fsdp_size, logical_axes=logical_axes, fsdp_only=node_fsdp_only)
       return jax.device_put(leaf, sharding) if device_put else sharding
 
     return jax.tree.map(_map_leaf, node)
 
-  return jax.tree.map(_map_node, tree, is_leaf=_is_nnx_variable)
+  return jax.tree_util.tree_map_with_path(_map_node, tree, is_leaf=_is_nnx_variable)
 
 
 def _has_fsdp_axis(spec: P) -> bool:
@@ -787,6 +813,17 @@ def _remove_fsdp_from_spec(spec: P) -> P:
 def _target_param_dtype(config: Any) -> jnp.dtype:
   """Returns the compute dtype a parameter leaf is cast to in forward (MaxText's ``dtype``)."""
   return jnp.dtype(config.dtype)
+
+
+def _constrain(x: jax.Array, sharding: NamedSharding) -> jax.Array:
+  """Lays `x` out as `sharding`: a sharding constraint, or under ``--shard_mode=explicit`` a reshard.
+
+  On a mesh whose axes are Explicit a sharding constraint only asserts the type it is given; moving an array to
+  another layout is ``jax.reshard``.
+  """
+  if mesh_utils.is_explicit_mesh(sharding.mesh):
+    return jax.reshard(x, sharding)
+  return jax.lax.with_sharding_constraint(x, sharding)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1))
@@ -825,7 +862,7 @@ def _bind_pregathered_bwd(
     unused_res: None,
     g_gathered: jax.Array,
 ) -> tuple[jax.Array, None]:
-  g_sharded = jax.lax.with_sharding_constraint(g_gathered, sharding)
+  g_sharded = _constrain(g_gathered, sharding)
   return (g_sharded.astype(sharded_dtype), None)
 
 
@@ -932,6 +969,11 @@ def _stage_defer_grad_budget_bytes(mesh: Mesh | None) -> int:
   return _MAX_UNIT_PREGATHER_BYTES
 
 
+def _is_batch_split_unit(graphdef: PipelineGraphDef, name: str) -> bool:
+  """Whether the unit called `name` is a decoder layer that runs MaxText's batch-split schedule."""
+  return name in batch_split_lib.unit_names(graphdef.config)
+
+
 def pregather_params(
     graphdef: PipelineGraphDef,
     params: dict[str, nnx.State],
@@ -987,12 +1029,18 @@ def pregather_params(
 
   unit_stages = _unit_stages(graphdef, params)
 
+  # A batch-split layer all-gathers its weights inside its own custom VJP (`deepseek_batchsplit.gather_weights`), from
+  # their FSDP-sharded layout: it takes no pre-gathered copy.
   unit_bytes = {
-      name: _unit_pregather_bytes(
-          graphdef.mesh,
-          params[name],
-          graphdef.fsdp_size,
-          graphdef.config,
+      name: (
+          0
+          if _is_batch_split_unit(graphdef, name)
+          else _unit_pregather_bytes(
+              graphdef.mesh,
+              params[name],
+              graphdef.fsdp_size,
+              graphdef.config,
+          )
       )
       for name, _ in unit_stages
   }
@@ -1047,7 +1095,7 @@ def pregather_params(
         )
         if shardings is None:
           return None
-        return jax.lax.with_sharding_constraint(leaf.astype(target_dtype), shardings.gathered)
+        return _constrain(leaf.astype(target_dtype), shardings.gathered)
 
       return jax.tree.map(_gather_leaf, node)
 
@@ -1079,7 +1127,7 @@ def _cast_sharded(
 ) -> jax.Array:
   """Casts an FSDP-sharded parameter to `target_dtype` before `all-gather`."""
   del sharded_dtype
-  return jax.lax.with_sharding_constraint(w_sharded.astype(target_dtype), sharding)
+  return _constrain(w_sharded.astype(target_dtype), sharding)
 
 
 def _cast_sharded_fwd(
@@ -1101,7 +1149,7 @@ def _cast_sharded_bwd(
     unused_res: None,
     g_target: jax.Array,
 ) -> tuple[jax.Array]:
-  g_sharded = jax.lax.with_sharding_constraint(g_target.astype(target_dtype), sharding)
+  g_sharded = _constrain(g_target.astype(target_dtype), sharding)
   return (g_sharded.astype(sharded_dtype),)
 
 
@@ -1114,15 +1162,30 @@ def _cast_sharded_layer_params(
     fsdp_size: int,
     config: Any,
 ) -> nnx.State:
-  """Casts FSDP-sharded parameters to compute dtype while keeping them sharded."""
+  """Casts FSDP-sharded parameters to compute dtype while keeping them sharded.
+
+  The weights of a unit :func:`pregather_params` did not gather. Under ``--shard_mode=explicit`` it gathers them
+  instead, inside the unit, as :func:`pregather_params` lays them out (and with the same reduce-scatter of their
+  gradients): MaxText's layers only resolve a weight still split over a data-parallel axis where they pass the dot an
+  ``out_sharding``, and some do not (the output head under tensor parallelism, DeepSeek's mHC branches). Gathering
+  where the weight is used is what FSDP does anyway; under auto the partitioner inserts those all-gathers itself.
+  """
   if mesh is None or mesh_utils.data_parallel_size(mesh) <= 1:
     return layer_params
+  explicit = mesh_utils.is_explicit_mesh(mesh)
 
   def _cast_node(path: tuple[Any, ...], node: Any) -> Any:
     logical_axes = _extract_logical_axes(node) if _is_nnx_variable(node) else None
     target_dtype = _target_param_dtype(config)
 
     def _cast_leaf(leaf: Any) -> Any:
+      if explicit:
+        shardings = _pregather_candidate(mesh, leaf, fsdp_size, logical_axes, target_dtype)
+        if shardings is None:
+          return leaf
+        return _bind_pregathered(
+            shardings.sharded, leaf.dtype, leaf, _constrain(leaf.astype(target_dtype), shardings.gathered)
+        )
       if getattr(leaf, "ndim", 0) < 2 or leaf.dtype == target_dtype:
         return leaf
       shardings = leaf_shardings(mesh, leaf, fsdp_size, logical_axes=logical_axes)
@@ -1201,6 +1264,9 @@ def should_defer_bwd_reduce_scatter(
       or not graphdef.config.sparse_matmul
       or graphdef.config.check_vma
       or not can_defer_moe_reduce_scatter()
+      # It drops the psum JAX's transpose of a check_vma=False shard_map adds to an auto-sharded 3D input; it is
+      # not verified under sharding in types.
+      or mesh_utils.is_explicit_mesh(graphdef.mesh)
   ):
     return False
   if microbatch_rows is not None and not _microbatch_shards_in_stage(graphdef, microbatch_rows):
@@ -1714,8 +1780,33 @@ def _microbatch_shards_in_stage(graphdef: PipelineGraphDef, rows: int) -> bool:
   `rows` is a multiple of their number. Otherwise every device of the stage
   runs the whole microbatch.
   """
-  dp_size = graphdef.data_parallel_size
-  return bool(graphdef.config.logical_axis_rules) and dp_size > 1 and rows > 0 and rows % dp_size == 0
+  return _microbatch_shards(graphdef.config, graphdef.data_parallel_size, rows)
+
+
+def _microbatch_shards(config: Any, data_parallel_size: int, rows: int) -> bool:
+  """:func:`_microbatch_shards_in_stage` for a stage of `data_parallel_size` data-parallel devices."""
+  return bool(config.logical_axis_rules) and data_parallel_size > 1 and rows > 0 and rows % data_parallel_size == 0
+
+
+def build_context(config: Any, mesh: Mesh, microbatch_rows: int) -> contextlib.AbstractContextManager[None]:
+  """The logical axis rules to build the model under: under explicit sharding, those the MPMD step runs it under.
+
+  MaxText's layers resolve some shardings once, when they are built (``create_sharding``: the simple block's activation
+  and MLP shardings, the ``out_sharding`` of mixtral, mistral, qwen3, qwen3_moe and DeepSeek, DeepSeek's dense MLP's
+  intermediate sharding), and hand them to their dots and norms as ``out_sharding`` under ``--shard_mode=explicit``
+  only. Built outside the rules they come out ``P()``, and the stage would gather each microbatch and compute all of it
+  on every device. So under explicit sharding the model is built under the rules :func:`_logical_axis_context` enters
+  when the step runs. Under auto those shardings go unused, and the model is built as before.
+
+  Args:
+    config: The MaxText config.
+    mesh: The stage mesh the model is built on.
+    microbatch_rows: Rows of each microbatch the step will run.
+  """
+  data_parallel_size = max(mesh_utils.data_parallel_size(mesh), 1)
+  if mesh_utils.is_explicit_mesh(mesh) and _microbatch_shards(config, data_parallel_size, microbatch_rows):
+    return flax_spmd.logical_axis_rules(config.logical_axis_rules)
+  return contextlib.nullcontext()
 
 
 def _logical_axis_context(
@@ -1867,6 +1958,27 @@ def forward(
 
     for layer_index in range(graphdef.num_layers):
       name = mesh_utils.layer_name(layer_index)
+      if batch_split_lib.is_batch_split_layer(graphdef.config, layer_index):
+
+        # MaxText's batch-split layer (`batch_split`). It gathers its weights and saves its residuals itself, so the
+        # pre-gather, the cast and the checkpoint `apply_layer` wraps a layer in do not apply. As there, the layer is
+        # bound by default arguments.
+        def apply_batch_split_layer(
+            layer_params,
+            hidden_states,
+            token_positions,
+            *,
+            layer_def=graphdef.layer_defs[layer_index],
+            layer_rest=graphdef.layer_rests[layer_index],
+            unit_name=name,
+        ):
+          module = nnx.merge(layer_def, layer_params, _ensure_jax_rest(layer_rest))
+          weights = batch_split_lib.layer_weights(module)
+          batch_split_lib.check_layer_params(weights, unit_name)
+          return batch_split_lib.apply_layer(graphdef.config, graphdef.mesh, weights, hidden_states, token_positions)
+
+        hidden = wrap(name)(apply_batch_split_layer)(params[name], hidden, positions)
+        continue
       layer_pregathered = pregathered_params.get(name) if pregathered_params is not None else None
       # Resolved for each layer: a policy object shared by every layer's
       # jax.checkpoint changes how jax numbers the saved residuals in the

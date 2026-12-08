@@ -18,15 +18,23 @@
 
 import dataclasses
 import math
+import re
+import sys
 import types
 import unittest
 from unittest import mock
 
+from flax import nnx
 import jax
+import jax.numpy as jnp
+from jax.sharding import AxisType
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 import numpy as np
 import optax
 
 from maxtext.common.common_types import DecoderBlockType
+from maxtext.experimental.mpmd.partir import config as config_lib
 from maxtext.experimental.mpmd.partir import hparams as hp
 from maxtext.experimental.mpmd.partir import parity
 from maxtext.experimental.mpmd.partir import train_step
@@ -52,6 +60,14 @@ def comparison(losses, reference, grads=None, params=None):
 
 def result(mpmd, floor=None):
   return parity.ParityResult(mpmd=mpmd, floor=floor, floor_microbatches=4 if floor else 0, num_params=2)
+
+
+def cpu_devices(count):
+  """The first `count` CPU devices, or a skip when there are fewer."""
+  devices = jax.devices("cpu")
+  if len(devices) < count:
+    raise unittest.SkipTest(f"needs {count} CPU devices (XLA_FLAGS=--xla_force_host_platform_device_count={count})")
+  return devices[:count]
 
 
 class GateTest(unittest.TestCase):
@@ -307,6 +323,314 @@ class CheckParityTest(unittest.TestCase):
       losses, _, _ = parity._run_reference(runnable, 3)
     self.assertEqual(len(losses), 3)
     self.assertEqual([step._cache_size() for step in steps], [1])
+
+
+class BatchSplitReferenceTest(unittest.TestCase):
+  """Under --batch_split the SPMD reference runs over stage 0's devices, laid out as a stage is.
+
+  MaxText's batch-split layer does not run on one device (``batch_split.SINGLE_DEVICE_LIMITATION``), nor on CPU (its
+  Splash attention is a TPU kernel): these build the reference and run it with a stand-in for the step, or stop
+  check_parity before it compiles anything.
+  """
+
+  def hparams(self, *overrides, **kw):
+    """deepseek3-tiny at PP=2 with 2 devices a stage, EP=2 unless `kw` says otherwise: a dense layer, then a MoE layer.
+
+    A stage's 8 rows in 2 microbatches leave each of its devices 2 rows, which the batch-split layer halves. `overrides`
+    are further maxtext_overrides.
+    """
+    kw = {"fsdp": 1, "expert": 2, "batch_split": True, **kw}
+    return hp.Hparams(
+        model_name="deepseek3-tiny",
+        num_layers=2,
+        first_num_dense_layers=1,
+        num_stages=2,
+        emb_dim=64,
+        mlp_dim=128,
+        vocab_size=128,
+        max_target_length=16,
+        per_device_batch_size=4,
+        num_microbatches=2,
+        # The node-limited routing the batch-split layer computes, which deepseek3-tiny's config leaves off.
+        maxtext_overrides=("n_routing_groups=4", "topk_routing_group=2", *overrides),
+        **kw,
+    )
+
+  def build(self, **kw):
+    """The SPMD reference of hparams(**kw), on 4 CPU devices."""
+    return parity.runner_lib.build(self.hparams(**kw), devices=cpu_devices(4), mode=train_step.ExecutionMode.SPMD)
+
+  def test_reference_model_built_on_stage_0(self):
+    """runner.build builds the batch-split reference on stage 0's mesh (2 of the 4 devices), and the unsplit one on its
+    first device."""
+    split = self.build()
+    self.assertEqual(split.graphdef.mesh, split.plan.layer_mesh)
+    self.assertEqual(dict(split.graphdef.mesh.shape), {"data": 1, "fsdp": 1, "expert": 2})
+    unsplit = self.build(batch_split=False)
+    self.assertEqual(unsplit.graphdef.mesh.axis_names, unsplit.plan.layer_mesh.axis_names)
+    self.assertEqual(list(unsplit.graphdef.mesh.devices.flat), [unsplit.plan.layer_mesh.devices.flat[0]])
+
+  def test_reference_runs_on_stage_0(self):
+    """_run_reference runs the batch-split step over stage 0's devices, its state pinned in the stage's layout.
+
+    The stand-in returns the state replicated, as sharding constraints inside a model can leave it (DeepSeek's layers
+    once returned it committed to another sharding, see test_the_reference_compiles_once): the state (its parameters
+    and optimizer moments) still comes back laid out as the MPMD step takes it (runner.build's in_shardings), and the
+    step compiles once. Once with stages of EP=2 (routed experts split over expert, the batch-split layer's other weights
+    replicated over it and the dense layer's not) and once with stages of FSDP=2 (embedding dimensions split over fsdp).
+    """
+    for fsdp, expert in ((1, 2), (2, 1)):
+      with self.subTest(fsdp=fsdp, expert=expert):
+        self.check_reference_runs_on_stage_0(fsdp, expert)
+
+  def check_reference_runs_on_stage_0(self, fsdp, expert):
+    """test_reference_runs_on_stage_0 with stages of `fsdp` x `expert` devices."""
+    runnable = self.build(fsdp=fsdp, expert=expert)
+    mesh = runnable.plan.layer_mesh
+    self.assertEqual(dict(mesh.shape), {"data": 1, "fsdp": fsdp, "expert": expert})
+
+    def stand_in(state, batch):
+      loss = jnp.mean(batch["inputs"].astype(jnp.float32))
+      new_state = state.apply_gradients(grads=jax.tree.map(lambda param: jnp.full_like(param, loss), state.params))
+      return jax.lax.with_sharding_constraint(new_state, NamedSharding(mesh, P())), loss
+
+    real_jit, steps = jax.jit, []
+
+    def jit(fun, *args, **kwargs):
+      jitted = real_jit(fun, *args, **kwargs)
+      if fun is stand_in:
+        steps.append(jitted)
+      return jitted
+
+    real_step1_gradients, opt_states = parity._step1_gradients, []
+
+    def step1_gradients(opt_state):  # step 1's optimizer state, which _run_reference does not return
+      opt_states.append(opt_state)
+      return real_step1_gradients(opt_state)
+
+    with (
+        mock.patch.object(parity.jax, "jit", jit),
+        mock.patch.object(parity, "_step1_gradients", step1_gradients),
+    ):
+      losses, _, params = parity._run_reference(dataclasses.replace(runnable, train_step=stand_in), 3)
+    self.assertEqual(len(losses), 3)
+    self.assertEqual([step._cache_size() for step in steps], [1])
+    # On stage 0's devices, in the layout of the MPMD step's in_shardings (on stage 0's abstract mesh).
+    in_shardings = runnable.in_shardings[0]
+    for tree, shardings in ((params, in_shardings.params), (opt_states[0], in_shardings.opt_state)):
+      self.assertEqual(
+          [(leaf.sharding.mesh, leaf.sharding.spec) for leaf in jax.tree.leaves(tree)],
+          [(mesh, sharding.spec) for sharding in jax.tree.leaves(shardings)],
+      )
+    # Up to the stage's size-1 axes: the layout the batch-split layer takes (batch_split.WEIGHT_SPECS), routed experts
+    # over expert x fsdp and its other weights over fsdp alone, replicated over expert; the dense layer's weights over
+    # fsdp x expert, as without --batch_split.
+    moe = nnx.to_pure_dict(params["layer1"])["DeepSeekMoeBlock_0"]
+    dense = nnx.to_pure_dict(params["layer0"])["mlp"]
+    for weight, spec in (
+        (moe["MoeBlock_0"]["wi_0"], P("expert", "fsdp", None)),
+        (moe["shared_experts"]["wi_0"]["kernel"], P("fsdp", None)),
+        (dense["wi_0"]["kernel"], P(("fsdp", "expert"), None)),
+    ):
+      self.assertTrue(weight.sharding.is_equivalent_to(NamedSharding(mesh, spec), weight.ndim), weight.sharding)
+
+  def test_explicit_reference_runs_under_stage_0s_mesh(self):
+    """Under --shard_mode=explicit as well, the batch-split reference runs over stage 0's devices, its state laid out
+    as the MPMD step takes it; and it traces its step under stage 0's mesh (jax.set_mesh), whose Explicit axes MaxText's
+    layers resolve their shardings against. The stand-in returns the state replicated, resharded (under Explicit axes
+    a sharding constraint only asserts)."""
+    runnable = self.build(shard_mode="explicit")
+    mesh = runnable.plan.layer_mesh
+    self.assertEqual(runnable.graphdef.mesh, mesh)
+    self.assertEqual(mesh.axis_types, (AxisType.Explicit,) * 3)
+    traced_under = []
+
+    def stand_in(state, batch):
+      traced_under.append(jax.sharding.get_abstract_mesh())
+      loss = jnp.mean(batch["inputs"].astype(jnp.float32))
+      new_state = state.apply_gradients(grads=jax.tree.map(lambda param: jnp.full_like(param, loss), state.params))
+      return jax.reshard(new_state, NamedSharding(mesh, P())), loss
+
+    losses, _, params = parity._run_reference(dataclasses.replace(runnable, train_step=stand_in), 2)
+    self.assertEqual(len(losses), 2)
+    self.assertEqual(traced_under, [mesh.abstract_mesh])
+    self.assertEqual(
+        [(leaf.sharding.mesh, leaf.sharding.spec) for leaf in jax.tree.leaves(params)],
+        [(mesh, sharding.spec) for sharding in jax.tree.leaves(runnable.in_shardings[0].params)],
+    )
+
+  def test_a_floor_the_layer_cannot_halve_fails_before_anything_compiles(self):
+    """The batch-split layer halves each device's rows of a microbatch, the noise-floor run's too. 4 floor microbatches
+    of a stage's 8 rows leave each of its 2 devices 1 row: check_parity refuses them before it compiles or runs
+    anything, where the floor run would fail inside the layer after the MPMD run and the reference. With 2 floor
+    microbatches it goes on to compile the MPMD step."""
+    devices, compiled, ran = cpu_devices(4), [], []
+    real_build = parity.runner_lib.build
+
+    class Compiling(Exception):
+      """Raised where check_parity compiles the MPMD step: the test stops there."""
+
+    def build(hparams, *, mode, **kw):
+      del mode  # an MPMD runnable needs Shardy MPMD; the SPMD one has the same plan and batch
+      return real_build(hparams, devices=devices, mode=train_step.ExecutionMode.SPMD, **kw)
+
+    def lower(runnable):
+      compiled.append(runnable)
+      raise Compiling()
+
+    def run_reference(runnable, steps):
+      ran.append((runnable, steps))
+      raise AssertionError("check_parity ran the SPMD reference")
+
+    hparams = self.hparams()
+    with (
+        mock.patch.object(parity.runner_lib, "build", build),
+        mock.patch.object(parity.runner_lib.Runnable, "lower", lower),
+        mock.patch.object(parity, "_run_reference", run_reference),
+    ):
+      with self.assertRaisesRegex(
+          ValueError,
+          re.escape(
+              "--batch_split halves each device's rows of a microbatch, and 2 sequences over 2 devices leave 1 a device:"
+              " raise --per_device_batch_size or lower --noise_floor_microbatches."
+          ),
+      ):
+        parity.check_parity(hparams, floor_microbatches=4)
+      self.assertEqual((compiled, ran), ([], []))  # neither the MPMD step nor any SPMD run, the floor's included
+      with self.assertRaises(Compiling):
+        parity.check_parity(hparams, floor_microbatches=2)
+      self.assertEqual(len(compiled), 1)
+
+  def test_notes_do_not_call_the_reference_unsharded(self):
+    """The note on bfloat16 gradient reduce-scatters calls the batch-split reference "the reference": it is sharded
+    over stage 0's devices, not unsharded."""
+    for batch_split, reference in ((True, "the reference"), (False, "the unsharded reference")):
+      with self.subTest(batch_split=batch_split):
+        maxtext_config = config_lib.build_maxtext_config(self.hparams(batch_split=batch_split))
+        self.assertEqual(jnp.dtype(maxtext_config.dtype), jnp.bfloat16)  # else there is no such note
+        (note,) = [note for note in parity.parity_notes(maxtext_config, 2) if "reduce-scatters" in note]
+        self.assertIn(f"in bfloat16, {reference} accumulates them in float32", note)
+
+  def test_notes_hint_at_the_batch_split_layers_precision_and_routing(self):
+    """matmul_precision does not reach the batch-split layers: on TPU in float32 the precision note also asks for
+    JAX_DEFAULT_MATMUL_PRECISION=highest, until JAX's default precision is highest or float32. The batch-split layer
+    routes only to the experts of the selected groups: the MoE near-tie note's rerun also selects every group, which
+    batch_split.check_config needs to route every token to all 16 experts. Without --batch_split neither note changes.
+    """
+    hint = "JAX_DEFAULT_MATMUL_PRECISION=highest (the batch-split layers take JAX's default precision)"
+    configs = {
+        (batch_split, precision): config_lib.build_maxtext_config(
+            self.hparams("dtype=float32", f"matmul_precision={precision}", batch_split=batch_split)
+        )
+        for batch_split, precision in ((True, "highest"), (True, "default"), (False, "highest"))
+    }
+
+    def tpu_notes(key, platform="tpu"):
+      return [note for note in parity.parity_notes(configs[key], 2, platform=platform) if note.startswith("On TPU")]
+
+    (precise,) = tpu_notes((True, "highest"))
+    self.assertTrue(precise.endswith(f" add {hint}."), precise)
+    (both,) = tpu_notes((True, "default"))
+    self.assertTrue(both.endswith(f" add --maxtext_overrides=matmul_precision=highest and {hint}."), both)
+    self.assertEqual(tpu_notes((False, "highest")), [])  # matmul_precision is enough for MaxText's own layers
+    self.assertEqual(tpu_notes((True, "highest"), platform="cpu"), [])
+    for precision in ("highest", "float32"):
+      with jax.default_matmul_precision(precision):
+        self.assertEqual(tpu_notes((True, "highest")), [], precision)
+        (only_maxtexts,) = tpu_notes((True, "default"))
+        self.assertTrue(only_maxtexts.endswith(" add --maxtext_overrides=matmul_precision=highest."), only_maxtexts)
+
+    def rerun(batch_split):
+      (moe_note,) = [
+          note
+          for note in parity.parity_notes(configs[(batch_split, "highest")], 2)
+          if note.startswith("Each token goes to 8 of 16 experts.")
+      ]
+      return re.fullmatch(r".* rerunning with (.*)\.", moe_note).group(1).split()
+
+    self.assertEqual(rerun(False), ["--maxtext_overrides=num_experts_per_tok=16"])
+    flags = rerun(True)
+    self.assertEqual(flags, ["--maxtext_overrides=num_experts_per_tok=16", "--maxtext_overrides=topk_routing_group=4"])
+    overrides = [flag.removeprefix("--maxtext_overrides=") for flag in flags]
+    with self.assertRaisesRegex(ValueError, re.escape("would not compute topk_routing_group=2 (needs in [1,")):
+      config_lib.build_maxtext_config(self.hparams(overrides[0]))
+    rerun_config = config_lib.build_maxtext_config(self.hparams(*overrides))
+    self.assertEqual((rerun_config.num_experts_per_tok, rerun_config.topk_routing_group), (16, 4))
+    self.assertEqual([note for note in parity.parity_notes(rerun_config, 2) if note.startswith("Each token")], [])
+
+
+class ExplicitReferenceTest(unittest.TestCase):
+  """Under --shard_mode=explicit the SPMD reference runs on its one-device mesh, its arrays typed on it."""
+
+  def setUp(self):
+    super().setUp()
+    # maxtext.integration.tunix.tunix_adapter, which models_test.py's imports bring into the pytest processes that
+    # collect it, replaces jax.lax.with_sharding_constraint process-wide with one that reshards wherever the constraint
+    # fails: under Explicit axes, where a constraint only asserts, that would hide one that must be a reshard. The
+    # reference runs with JAX's own, as under parity.py, which never imports the adapter.
+    adapter = sys.modules.get("maxtext.integration.tunix.tunix_adapter")
+    jax_own = getattr(adapter, "_orig_wsc", jax.lax.with_sharding_constraint)  # what the adapter replaced
+    self.enterContext(mock.patch.object(jax.lax, "with_sharding_constraint", jax_own))
+
+  def run_reference(self, model_name, shard_mode, **kw):
+    """2 steps of the SPMD reference of `model_name` at PP=2 on 4 CPU devices.
+
+    Returns:
+      (_run_reference's losses, step-1 gradients and parameters, the runnable, the abstract mesh in effect each time
+      the step was traced).
+    """
+    hparams = hp.Hparams(
+        model_name=model_name,
+        shard_mode=shard_mode,
+        num_layers=2,
+        num_stages=2,
+        emb_dim=64,
+        mlp_dim=128,
+        vocab_size=128,
+        max_target_length=16,
+        per_device_batch_size=2,
+        num_microbatches=2,
+        **kw,
+    )
+    runnable = parity.runner_lib.build(hparams, devices=cpu_devices(4), mode=train_step.ExecutionMode.SPMD)
+    traced_under = []
+
+    def step(state, batch):
+      traced_under.append(jax.sharding.get_abstract_mesh())
+      return runnable.train_step(state, batch)
+
+    return parity._run_reference(dataclasses.replace(runnable, train_step=step), 2), runnable, traced_under
+
+  def check_same_as_under_auto(self, model_name, **kw):
+    """runner.build gives the reference a one-device mesh with the layer mesh's axes, Explicit; _run_reference places
+    the state and the batch on it (a NamedSharding, where --shard_mode=auto takes the bare device) and traces the step
+    once, under it (jax.set_mesh), the mesh MaxText's layers resolve their shardings against. The arithmetic does not
+    change: the losses, step-1 gradients and parameters of 2 steps are those under auto, bit for bit."""
+    (auto, _, auto_traced_under), (explicit, runnable, traced_under) = (
+        self.run_reference(model_name, shard_mode, **kw) for shard_mode in ("auto", "explicit")
+    )
+    mesh, layer_mesh = runnable.graphdef.mesh, runnable.plan.layer_mesh
+    self.assertEqual(mesh.axis_types, (AxisType.Explicit,) * len(layer_mesh.axis_names))
+    self.assertEqual(mesh.axis_names, layer_mesh.axis_names)
+    self.assertEqual(list(mesh.devices.flat), [layer_mesh.devices.flat[0]])
+    self.assertEqual(traced_under, [mesh.abstract_mesh])
+    self.assertEqual([abstract_mesh.empty for abstract_mesh in auto_traced_under], [True])
+    losses, grads, params = explicit
+    self.assertEqual({leaf.sharding for leaf in jax.tree.leaves(params)}, {NamedSharding(mesh, P())})
+    self.assertEqual(losses, auto[0])
+    for name, tree, auto_tree in (("gradients", grads, auto[1]), ("parameters", params, auto[2])):
+      auto_leaves = dict(jax.tree_util.tree_flatten_with_path(auto_tree)[0])
+      for path, leaf in jax.tree_util.tree_flatten_with_path(tree)[0]:
+        np.testing.assert_array_equal(leaf, auto_leaves[path], f"{name}{jax.tree_util.keystr(path)}")
+
+  def test_simple_same_as_under_auto(self):
+    self.check_same_as_under_auto("simple")
+
+  def test_llama_same_as_under_auto(self):
+    self.check_same_as_under_auto("llama3.1-8b")
+
+  def test_deepseek_same_as_under_auto(self):
+    self.check_same_as_under_auto("deepseek3-tiny", first_num_dense_layers=1)
 
 
 if __name__ == "__main__":

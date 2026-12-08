@@ -63,6 +63,7 @@ from maxtext.layers.attention_op import (
 from maxtext.layers.attentions import Attention
 from maxtext.layers import embeddings
 from maxtext.kernels.attention import jax_flash_attention
+from maxtext.kernels.attention import splash_attention_kernel as maxtext_splash_attention_kernel
 from maxtext.configs import pyconfig
 from maxtext.models.qwen3 import Qwen3NextGatedDeltaNet
 import numpy as np
@@ -691,6 +692,74 @@ class SplashLocalMaskTest(unittest.TestCase):
     expected_mask = (kv_sequence <= q_sequence) & (kv_sequence > q_sequence - window_size)
 
     np.testing.assert_array_equal(mask[:, :], expected_mask)
+
+
+class SplashHostMaskInfoTest(unittest.TestCase):
+  """MaxText's Splash kernel built with host_mask_info, as deepseek_batchsplit.init_splash_kernel builds it.
+
+  Building a kernel runs no Pallas call, so these run on CPU.
+  """
+
+  SEQ_LEN = 512
+  NUM_HEADS = 2
+
+  def _static_masks(self):
+    """deepseek_batchsplit's per-head causal masks, and a NumPy mask (which make_splash_mha wraps in NumpyMasks)."""
+    causal = splash_attention_mask.CausalMask((self.SEQ_LEN, self.SEQ_LEN))
+    return {
+        "causal": splash_attention_mask.MultiHeadMask((causal,) * self.NUM_HEADS),
+        "numpy": np.tril(np.ones((self.NUM_HEADS, self.SEQ_LEN, self.SEQ_LEN), dtype=np.bool_)),
+    }
+
+  def _block_sizes(self, fused_bwd):
+    """128-blocks with the backward's: a fused backward builds no dq mask information."""
+    blocks = {"block_q": 128, "block_kv": 128, "block_q_dkv": 128, "block_kv_dkv": 128}
+    if not fused_bwd:
+      blocks.update(block_q_dq=128, block_kv_dq=128)
+    return maxtext_splash_attention_kernel.BlockSizes(**blocks, use_fused_bwd_kernel=fused_bwd)
+
+  def _make(self, mask, block_sizes, **kwargs):
+    return maxtext_splash_attention_kernel.make_splash_mha(
+        mask=mask, block_sizes=block_sizes, head_shards=1, q_seq_shards=1, save_residuals=True, **kwargs
+    )
+
+  def _leaves_built_while_tracing(self, mask, block_sizes):
+    """The leaves of a kernel built with host_mask_info inside a function JAX traces."""
+    leaves = []
+
+    def build():
+      leaves.extend(jax.tree.leaves(self._make(mask, block_sizes, host_mask_info=True)))
+      return jnp.zeros(())
+
+    jax.make_jaxpr(build)()
+    return leaves
+
+  def test_static_mask_info_stays_in_numpy(self):
+    """Every leaf (the forward's, dq's and dkv's mask information) is a NumPy array equal to the default build's, of
+    its dtype and in the same tree; built while JAX traces, it holds no tracer, as building it runs no JAX operation."""
+    for fused_bwd in (False, True):
+      block_sizes = self._block_sizes(fused_bwd)
+      for name, mask in self._static_masks().items():
+        with self.subTest(mask=name, fused_bwd=fused_bwd):
+          host_leaves, host_tree = jax.tree.flatten(self._make(mask, block_sizes, host_mask_info=True))
+          default_leaves, default_tree = jax.tree.flatten(self._make(mask, block_sizes))
+          self.assertEqual(host_tree, default_tree)
+          self.assertTrue(host_leaves)
+          for host_leaf, default_leaf in zip(host_leaves, default_leaves):
+            self.assertIs(type(host_leaf), np.ndarray)
+            self.assertIsInstance(default_leaf, jax.Array)
+            self.assertEqual(host_leaf.dtype, default_leaf.dtype)
+            np.testing.assert_array_equal(host_leaf, default_leaf)
+          traced = self._leaves_built_while_tracing(mask, block_sizes)
+          self.assertEqual({type(leaf) for leaf in traced}, {np.ndarray})
+
+  def test_refuses_a_jax_array_mask(self):
+    """A jax.Array mask's block information can only be computed by JAX, as the default build does: refused."""
+    mask = jnp.asarray(self._static_masks()["numpy"])
+    block_sizes = self._block_sizes(fused_bwd=False)
+    self.assertTrue(jax.tree.leaves(self._make(mask, block_sizes)))
+    with self.assertRaisesRegex(ValueError, "host_mask_info needs a static mask"):
+      self._make(mask, block_sizes, host_mask_info=True)
 
 
 class BidirectionalBlockMaskTest(unittest.TestCase):

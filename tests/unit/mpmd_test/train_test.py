@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the trainer's main loop and its NaN stop, end to end on CPU (no Shardy).
+"""Tests for the trainer's main loop and its NaN stop, end to end on CPU (no Shardy), and for its run record.
 
 train.main runs with the Pathways-only pieces swapped for the SPMD step: Shardy MPMD's program compiles only on
 Pathways.
@@ -30,6 +30,8 @@ from absl import flags
 import jax
 import jax.numpy as jnp
 
+from maxtext.experimental.mpmd.partir import benchmark
+from maxtext.experimental.mpmd.partir import hparams as hp
 from maxtext.experimental.mpmd.partir import train
 from maxtext.experimental.mpmd.partir import train_step
 
@@ -157,6 +159,35 @@ class TrainMainTest(unittest.TestCase):
     )
     self.assertEqual(record["run"], "nan-test")
     self.assertIn("MPMD_RESULT ", logged)
+
+
+class ResultLineTest(unittest.TestCase):
+
+  def test_records_the_shard_mode_of_an_explicit_run_only(self):
+    """--shard_mode=explicit puts shard_mode in the run's MPMD_RESULT record; under auto, the default, the record has
+    no such key, so that the records of runs from before the flag keep their keys. Nothing else differs."""
+    result = train.TrainingResult(
+        stats=benchmark.StepStats(step_times_ms=(10.0, 12.0), loss=2.5, first_loss=5.0),
+        throughput=benchmark.Throughput(
+            step_time_s=0.011, tokens_per_step=64, num_devices=4, tflops_per_step_per_device=1.0
+        ),
+        xprof_urls=(),
+        description="",
+        num_devices=4,
+        devices_per_stage=2,
+        num_stages=2,
+        num_microbatches=2,
+    )
+
+    def record(**kw):
+      line = train.result_line(hp.Hparams(model_name="simple", num_layers=2, num_stages=2, **kw), result, "a-run")
+      self.assertTrue(line.startswith("MPMD_RESULT "), line)
+      return json.loads(line.removeprefix("MPMD_RESULT "))
+
+    explicit, auto = record(shard_mode="explicit"), record()
+    self.assertEqual(explicit.pop("shard_mode"), "explicit")
+    self.assertNotIn("shard_mode", auto)
+    self.assertEqual(explicit, auto)
 
 
 if __name__ == "__main__":

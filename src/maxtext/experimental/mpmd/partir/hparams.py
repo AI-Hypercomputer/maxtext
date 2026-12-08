@@ -299,6 +299,13 @@ REMAT_POLICIES = (
 # reproduced with this port.)
 MOE_DISPATCH_MODES = ("ragged_a2a", "ring_of_experts")
 
+# MaxText's batch-split MoE block splits a microbatch in exactly two halves (`batch_split.BATCH_SPLIT_FACTOR`).
+BATCH_SPLIT_FACTOR = 2
+
+# MaxText's `shard_mode`s: `auto` lets the partitioner place what no constraint fixes; `explicit` puts each array's
+# sharding in its type (the stage meshes' axes are Explicit).
+SHARD_MODES = ("auto", "explicit")
+
 
 def moe_dispatch_overrides(hparams: "Hparams") -> dict[str, Any]:
   """MaxText config overrides implementing ``hparams.moe_dispatch``.
@@ -417,6 +424,11 @@ OWNED_MAXTEXT_KEYS = types.MappingProxyType(
         "gradient_accumulation_steps": "--num_microbatches",
         "enable_dropout": "nothing: the MPMD model runs every layer deterministic",
         "dropout_rate": "nothing: the MPMD model runs every layer deterministic",
+        "shard_mode": "--shard_mode (the stage meshes' axis types follow it)",
+        # The stage meshes, the weights' layout and the microbatch check follow --batch_split.
+        "use_batch_split_schedule": "--batch_split",
+        "batch_split_factor": "--batch_split (MaxText's batch-split MoE block splits in 2)",
+        "batch_split_use_megablox": "--batch_split (Shardy MPMD expands jax.lax.ragged_dot into dense matmuls)",
     }
 )
 
@@ -523,6 +535,13 @@ class Hparams:
     maxtext_overrides: ``key=value`` MaxText settings applied after everything
       :mod:`config` derives, in order (e.g. ``("dtype=float32",)`` for a
       float32 parity check). Both arms of ``parity.py`` get them.
+    shard_mode: MaxText's sharding mode, ``auto`` or ``explicit`` (sharding in
+      types): the stage meshes' axis types, and the ``shard_mode`` MaxText's
+      layers run in.
+    batch_split: Run each DeepSeek MoE layer with MaxText's batch-split schedule
+      (``use_batch_split_schedule``, ``batch_split_factor=2``): the layer splits
+      its microbatch in two and overlaps one half's expert dispatch with the
+      other's compute. DeepSeek models only; see :mod:`batch_split`.
   """
 
   model_name: str = "deepseek3-tiny"
@@ -550,6 +569,8 @@ class Hparams:
   seed: int = 42
   stage_layer_counts: tuple[int, ...] | str = ()
   maxtext_overrides: tuple[str, ...] | str = ()
+  batch_split: bool = False
+  shard_mode: str = "auto"
 
   def __post_init__(self):
     if self.num_stages <= 0:
@@ -588,6 +609,30 @@ class Hparams:
     unsupported = unsupported_decoder_block(self.model_name, self.decoder_block)
     if unsupported:
       raise ValueError(unsupported)
+    if self.shard_mode not in SHARD_MODES:
+      raise ValueError(f"shard_mode must be one of {SHARD_MODES}, got {self.shard_mode!r}.")
+    if self.batch_split and self.decoder_block != "deepseek":
+      raise ValueError(
+          f"--batch_split runs MaxText's DeepSeek batch-split layer, which only the deepseek decoder block has;"
+          f" {self.model_name}'s is {self.decoder_block}."
+      )
+    if self.batch_split:
+      # MaxText's batch-split layer routes tokens its own way (all-gathered over `expert`, never dropped), and reads
+      # none of these.
+      ignored = [
+          flag
+          for flag, is_set in (
+              (f"--moe_dispatch={self.moe_dispatch}", self.moe_dispatch != MOE_DISPATCH_MODES[0]),
+              (f"--ragged_buffer_factor={self.ragged_buffer_factor}", self.ragged_buffer_factor > 0),
+              (f"--num_moe_token_chunks={self.num_moe_token_chunks}", self.num_moe_token_chunks != 1),
+          )
+          if is_set
+      ]
+      if ignored:
+        raise ValueError(
+            f"--batch_split routes tokens with MaxText's batch-split layer, which does not read {', '.join(ignored)}:"
+            " leave them at their defaults."
+        )
     overrides = self.maxtext_overrides
     overrides = (overrides,) if isinstance(overrides, str) else tuple(overrides)
     for item in overrides:
@@ -692,14 +737,22 @@ def devices_in_platform(platform: str) -> int:
   return total
 
 
-def check_microbatch_split(hparams: Hparams, *, devices_per_stage: int, data_parallel_size: int) -> None:
+def check_microbatch_split(
+    hparams: Hparams,
+    *,
+    devices_per_stage: int,
+    data_parallel_size: int,
+    microbatches_flag: str = "--num_microbatches",
+) -> None:
   """Raises unless every microbatch splits evenly over a stage's batch-sharding devices.
 
   MaxText's TPU flash attention asserts that the batch divides over the
   ``fsdp`` x ``expert`` devices; a CPU lowering (dot-product attention) does
   not, so without this check the mistake surfaces only once the TPUs run. The
   deferred MoE expert-gradient reduce-scatter (``models.pregather_params``) also
-  needs it.
+  needs it. Under ``batch_split`` each device's rows are split in two halves
+  again (``deepseek_batchsplit.split`` runs on every device's shard), so a
+  microbatch needs twice as many rows.
 
   Args:
     hparams: The configuration to run.
@@ -707,6 +760,8 @@ def check_microbatch_split(hparams: Hparams, *, devices_per_stage: int, data_par
       one stage).
     data_parallel_size: Devices of a stage the batch is sharded over (``fsdp`` x
       ``expert``).
+    microbatches_flag: The flag that set ``hparams.num_microbatches``, which the
+      ``batch_split`` message tells to lower.
 
   Raises:
     ValueError: If the global batch does not split into the microbatches, or a
@@ -721,25 +776,67 @@ def check_microbatch_split(hparams: Hparams, *, devices_per_stage: int, data_par
         f" per microbatch, which must be a multiple of the {data_parallel_size} devices its batch is sharded over"
         " (MaxText's TPU attention asserts it)."
     )
+  if hparams.batch_split and (micro // max(data_parallel_size, 1)) % BATCH_SPLIT_FACTOR:
+    raise ValueError(
+        f"--batch_split halves each device's rows of a microbatch, and {micro} sequences over {data_parallel_size}"
+        f" devices leave {micro // max(data_parallel_size, 1)} a device: raise --per_device_batch_size or lower"
+        f" {microbatches_flag}."
+    )
+
+
+def check_explicit_tensor_parallelism(hparams: Hparams, tensor_size: int) -> None:
+  """Raises for ``--shard_mode=explicit`` with tensor parallelism on a DeepSeek model.
+
+  MaxText's own DeepSeek layer does not trace under sharding in types with a tensor axis: its RMSNorm scale and the
+  normalized activations it multiplies come out on different shardings (MaxText's train_compile fails the same way).
+  The other decoder blocks here lower with it.
+  """
+  if hparams.shard_mode == "explicit" and tensor_size > 1 and hparams.decoder_block == "deepseek":
+    raise ValueError(
+        f"--shard_mode=explicit with tensor parallelism ({tensor_size} devices of a stage left for the tensor axis by"
+        " --fsdp x --expert): MaxText's DeepSeek layer does not trace under sharding in types with a tensor axis"
+        " (its RMSNorm's scale and activations come out sharded differently). Give --fsdp x --expert the whole stage."
+    )
 
 
 def check_microbatch_split_on(hparams: Hparams, num_devices: int) -> None:
   """:func:`check_microbatch_split` for `num_devices` split into stages as ``mesh_utils.create_stage_meshes`` does.
 
   Each stage gets ``num_devices / num_stages`` devices, and its batch is sharded over ``fsdp x expert`` of them
-  (``fsdp=-1``: every device not taken by ``expert``).
+  (``fsdp=-1``: every device not taken by ``expert``). Under ``batch_split`` it also checks what
+  ``create_stage_meshes`` refuses for a batch-split stage: one device, or devices left for tensor parallelism.
 
   Raises:
-    ValueError: See :func:`check_microbatch_split`.
+    ValueError: See :func:`check_microbatch_split`, or a batch-split stage ``create_stage_meshes`` would refuse.
   """
   devices_per_stage = num_devices // hparams.num_stages
   fsdp = hparams.fsdp if hparams.fsdp > 0 else devices_per_stage // hparams.expert
+  if hparams.batch_split:
+    # What mesh_utils.create_stage_meshes refuses for a batch-split stage, checked before any job starts.
+    if devices_per_stage < 2:
+      raise ValueError(
+          "--batch_split needs at least 2 devices a stage: MaxText's batch-split layer does not run on a single"
+          " device."
+      )
+    if devices_per_stage % hparams.expert:
+      raise ValueError(f"--expert={hparams.expert} does not divide the {devices_per_stage} devices of a stage.")
+    if fsdp * hparams.expert > devices_per_stage:
+      raise ValueError(
+          f"--fsdp x --expert ({fsdp} x {hparams.expert}) exceeds the {devices_per_stage} devices of a stage."
+      )
+    if fsdp * hparams.expert != devices_per_stage:
+      raise ValueError(
+          f"--batch_split has no tensor parallelism: --fsdp x --expert ({fsdp} x {hparams.expert}) must use all"
+          f" {devices_per_stage} devices of a stage."
+      )
+  if devices_per_stage % max(fsdp * hparams.expert, 1) == 0:
+    check_explicit_tensor_parallelism(hparams, devices_per_stage // max(fsdp * hparams.expert, 1))
   check_microbatch_split(hparams, devices_per_stage=devices_per_stage, data_parallel_size=fsdp * hparams.expert)
 
 
 def ragged_buffer_note(hparams: Hparams) -> str | None:
-  """Returns a note when MoE dispatch buffers are sized for the worst case, else None."""
-  if hparams.expert <= 1 or hparams.ragged_buffer_factor > 0:
+  """Returns a note when MoE dispatch buffers are sized for the worst case, else None (always under batch_split)."""
+  if hparams.expert <= 1 or hparams.ragged_buffer_factor > 0 or hparams.batch_split:
     return None
   return (
       "--expert > 1 with --ragged_buffer_factor <= 0 sizes every MoE dispatch buffer for the worst case"
@@ -777,6 +874,8 @@ FORWARDED_FLAGS = (
     "seed",
     "stage_layer_counts",
     "maxtext_overrides",
+    "batch_split",
+    "shard_mode",
 )
 
 
@@ -906,6 +1005,20 @@ def define_flags(flag_values: flags.FlagValues = flags.FLAGS) -> None:
       " uniformly across stages.",
       **fv,
   )
+  flags.DEFINE_boolean(
+      "batch_split",
+      defaults.batch_split,
+      "DeepSeek only: run each MoE layer with MaxText's batch-split schedule (use_batch_split_schedule,"
+      " batch_split_factor=2), which overlaps one half of a microbatch's expert dispatch with the other half's compute.",
+      **fv,
+  )
+  flags.DEFINE_enum(
+      "shard_mode",
+      defaults.shard_mode,
+      list(SHARD_MODES),
+      "MaxText's sharding mode: auto, or explicit (sharding in types; the stage meshes' axes are Explicit).",
+      **fv,
+  )
   flags.DEFINE_multi_string(
       "maxtext_overrides",
       [],
@@ -952,6 +1065,8 @@ def from_flags(flag_values: flags.FlagValues = flags.FLAGS) -> Hparams:
       seed=fv.seed,
       stage_layer_counts=fv.stage_layer_counts,
       maxtext_overrides=tuple(fv.maxtext_overrides),
+      batch_split=fv.batch_split,
+      shard_mode=fv.shard_mode,
   )
 
 

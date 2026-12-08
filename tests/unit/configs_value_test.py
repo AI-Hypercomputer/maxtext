@@ -1534,6 +1534,34 @@ class ConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(pydantic.ValidationError, "only supported via Qwix interception"):
       pyconfig.initialize(argv)
 
+  def test_batch_split_use_megablox_needs_the_batch_split_schedule(self):
+    """batch_split_use_megablox selects the batch-split schedule's GMM kernel, so it is refused without the schedule."""
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "batch_split_use_megablox=true"]
+    with self.assertRaisesRegex(pydantic.ValidationError, "only used when `use_batch_split_schedule=True`"):
+      pyconfig.initialize(argv)
+    config = pyconfig.initialize(argv + ["use_batch_split_schedule=true", "batch_split_factor=2"])
+    self.assertTrue(config.batch_split_use_megablox)
+
+  def test_batch_split_use_megablox_is_for_unquantized_runs(self):
+    """A quantized batch-split run multiplies its routed experts with Megablox already, so batch_split_use_megablox,
+    which picks the kernel of unquantized ones, is refused with quantization."""
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "use_batch_split_schedule=true",
+        "batch_split_factor=2",
+        "quantization=fp8_full",
+        "use_qwix_quantization=true",
+    ]
+    self.assertEqual(pyconfig.initialize(argv).quantization, "fp8_full")
+    with self.assertRaisesRegex(
+        pydantic.ValidationError,
+        "`batch_split_use_megablox=True` selects the kernel of unquantized batch-split runs; quantized ones use"
+        " Megablox already",
+    ):
+      pyconfig.initialize(argv + ["batch_split_use_megablox=true"])
+
   def test_serve_fp8_weight_accepts_valid_config(self):
     """Tests valid serve_fp8_weight configuration."""
     argv = [

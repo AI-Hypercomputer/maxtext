@@ -118,10 +118,26 @@ def _sparse_ce_bwd(
   probs = jnp.exp(logits.astype(jnp.float32) - max_logit) / sum_exp
   one_hot = jax.nn.one_hot(targets, vocab_size, dtype=jnp.float32)
   d_logits = (probs - one_hot) * g[..., None].astype(jnp.float32)
+  logits_sharding = jax.typeof(logits).sharding
+  if not logits_sharding.mesh.empty and mesh_utils.is_explicit_mesh(logits_sharding.mesh):
+    # Under sharding in types the cotangent must be typed as the logits are; the one-hot follows the targets'.
+    d_logits = jax.reshard(d_logits, logits_sharding)
   return d_logits.astype(logits.dtype), None
 
 
 _sparse_cross_entropy_with_logits.defvjp(_sparse_ce_fwd, _sparse_ce_bwd)
+
+
+def _like_batch_of(x: jax.Array, logits: jax.Array) -> jax.Array:
+  """`x` ([batch, length] targets or segment ids) laid out as `logits`' batch and length, under sharding in types.
+
+  The loss gathers the target's logit and masks by segment: with Explicit axes their operands must agree on the
+  batch's sharding type, which a layout that names size-1 mesh axes and one that drops them do not.
+  """
+  sharding = jax.typeof(logits).sharding
+  if sharding.mesh.empty or not mesh_utils.is_explicit_mesh(sharding.mesh):
+    return x
+  return jax.reshard(x, jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*sharding.spec[: x.ndim])))
 
 
 def compute_loss(
@@ -161,6 +177,8 @@ def compute_loss(
 
   @wrap(mesh_utils.UNEMBED_NAME)
   def _loss_head(logits_arr, targets_arr, seg_arr):
+    targets_arr = _like_batch_of(targets_arr, logits_arr)
+    seg_arr = None if seg_arr is None else _like_batch_of(seg_arr, logits_arr)
     with models._logical_axis_context(graphdef, logits_arr, wrap):  # pylint: disable=protected-access
       token_loss = _sparse_cross_entropy_with_logits(logits_arr, targets_arr)
       if seg_arr is None:

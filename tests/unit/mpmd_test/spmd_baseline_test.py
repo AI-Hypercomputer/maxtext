@@ -28,6 +28,7 @@ from absl import flags
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
+from maxtext.common.common_types import ShardMode
 from maxtext.configs import pyconfig
 from maxtext.trainers.pre_train import train
 from maxtext.trainers.pre_train import train_compile
@@ -118,6 +119,126 @@ class SpmdFlagsTest(unittest.TestCase):
     self.assertEqual(spmd_baseline.spmd_flags(hparams, total_devices=16, pure_fsdp=True)["remat_policy"], "none")
     remat = spmd_baseline.spmd_flags(dataclasses.replace(hparams, remat=True, remat_policy="minimal"), total_devices=16)
     self.assertEqual((remat["remat_policy"], remat["set_remat_policy_on_pipeline_iterations"]), ("minimal", "True"))
+
+
+class ShardModeTest(unittest.TestCase):
+  """--shard_mode: the baseline runs MaxText in the MPMD run's sharding mode."""
+
+  def test_set_only_under_explicit(self):
+    """--shard_mode=explicit adds shard_mode=explicit and changes nothing else, pipelined or Pure FSDP; under auto,
+    MaxText's default, it is left out for a model config that sets none, so that those commands are the ones printed
+    before the flag."""
+    for model_name, changes in (
+        ("simple", {}),
+        ("llama3.1-8b", {}),
+        ("deepseek3-tiny", {}),
+        ("mixtral-8x7b", {"expert": 2}),
+    ):
+      hparams = hp.Hparams(model_name=model_name, num_layers=8, num_stages=4, num_microbatches=4, **changes)
+      for pure_fsdp in (False, True):
+        with self.subTest(model_name=model_name, pure_fsdp=pure_fsdp):
+          auto = spmd_baseline.spmd_flags(hparams, total_devices=16, pure_fsdp=pure_fsdp)
+          explicit = spmd_baseline.spmd_flags(
+              dataclasses.replace(hparams, shard_mode="explicit"), total_devices=16, pure_fsdp=pure_fsdp
+          )
+          self.assertNotIn("shard_mode", auto)
+          self.assertEqual(explicit, {**auto, "shard_mode": "explicit"})
+
+  def test_trainer_command(self):
+    """The printed settings and trainer command carry it, and MaxText resolves it."""
+    out = run("--shard_mode=explicit")
+    self.assertEqual(settings_of(out)["shard_mode"], "explicit")
+    command = shlex.split(out.split("Run MaxText's trainer with:", 1)[1].strip().splitlines()[0])
+    self.assertIn("shard_mode=explicit", command)
+    self.assertNotIn("shard_mode", settings_of(run()))
+    cfg = pyconfig.initialize(
+        [
+            "spmd_baseline",
+            os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml"),
+            *(f"{k}={v}" for k, v in settings_of(out).items()),
+            "compile_topology=v5p-32",
+            "compile_topology_num_slices=1",
+        ]
+    )
+    self.assertEqual(cfg.shard_mode, ShardMode.EXPLICIT)
+
+  def test_a_model_configs_shard_mode_follows_the_flag(self):
+    """deepseek3-671b-batchsplit's config sets shard_mode=explicit, which the MPMD run's --shard_mode overrides
+    (config.build_maxtext_config passes it always): the baseline pins it too, under auto as well, so that MaxText runs
+    it in the MPMD run's mode and not the config's."""
+    resolved = {}
+    for shard_mode in ("auto", "explicit"):
+      hparams = hp.Hparams(
+          model_name="deepseek3-671b-batchsplit", num_layers=8, num_stages=4, num_microbatches=4, shard_mode=shard_mode
+      )
+      for pure_fsdp in (False, True):
+        settings = spmd_baseline.spmd_flags(hparams, total_devices=16, pure_fsdp=pure_fsdp)
+        self.assertEqual(settings["shard_mode"], shard_mode)
+        cfg = pyconfig.initialize(
+            [
+                "spmd_baseline",
+                os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml"),
+                *(f"{k}={v}" for k, v in settings.items()),
+                "compile_topology=v5p-32",
+                "compile_topology_num_slices=1",
+            ]
+        )
+        resolved[shard_mode, pure_fsdp] = cfg.shard_mode.value
+    self.assertEqual(
+        resolved,
+        {
+            ("auto", False): "auto",
+            ("auto", True): "auto",
+            ("explicit", False): "explicit",
+            ("explicit", True): "explicit",
+        },
+    )
+
+  def test_refuses_deepseek_with_explicit_tensor_parallelism(self):
+    """As the MPMD run (hparams.check_explicit_tensor_parallelism): with 4 devices a stage, --fsdp=2 leaves MaxText's
+    tensor axis 2 of them, pipelined or Pure FSDP, which MaxText's DeepSeek layer does not trace under explicit
+    sharding. Under auto, for llama3.1-8b, or with FSDP over the whole stage the baseline is printed, as a usage error
+    before anything else otherwise."""
+    deepseek = hp.Hparams(
+        model_name="deepseek3-tiny", num_layers=8, num_stages=4, num_microbatches=4, fsdp=2, shard_mode="explicit"
+    )
+    refused = r"^--shard_mode=explicit with tensor parallelism \(2 devices of a stage left for the tensor axis"
+    for pure_fsdp in (False, True):
+      with self.subTest(pure_fsdp=pure_fsdp):
+        with self.assertRaisesRegex(ValueError, refused):
+          spmd_baseline.spmd_flags(deepseek, total_devices=16, pure_fsdp=pure_fsdp)
+        for changes in ({"shard_mode": "auto"}, {"model_name": "llama3.1-8b"}, {"fsdp": -1}):
+          settings = spmd_baseline.spmd_flags(
+              dataclasses.replace(deepseek, **changes), total_devices=16, pure_fsdp=pure_fsdp
+          )
+          self.assertEqual(settings.get("ici_tensor_parallelism"), None if "fsdp" in changes else "2")
+    flag_values = flags.FlagValues()
+    spmd_baseline.define_flags(flag_values)
+    flag_values(["spmd_baseline", *FLAGS, "--model_name=deepseek3-tiny", "--fsdp=2", "--shard_mode=explicit"])
+    out = io.StringIO()
+    with self.assertRaisesRegex(app.UsageError, refused), contextlib.redirect_stdout(out):
+      spmd_baseline.main(["spmd_baseline"], flag_values=flag_values)
+    self.assertEqual(out.getvalue(), "")
+
+  def test_batch_split_note_under_explicit_sharding(self):
+    """Under --shard_mode=explicit the Pure FSDP baseline runs explicit too, so what it lacks for MaxText's batch-split
+    schedule is the schedule's logical axis rules and mesh axes; the rest of the note, and the pipelined baseline's
+    notes, are as under auto."""
+    split = dataclasses.replace(DeepSeekBaselineTest.HPARAMS, batch_split=True)
+    explicit = dataclasses.replace(split, shard_mode="explicit")
+    auto_notes = spmd_baseline.baseline_notes(split, pure_fsdp=True)
+    explicit_notes = spmd_baseline.baseline_notes(explicit, pure_fsdp=True)
+    self.assertEqual((len(auto_notes), len(explicit_notes)), (1, 1))
+    auto_note, explicit_note = auto_notes[0], explicit_notes[0]
+    why, _, rest = explicit_note.partition(", so ")
+    self.assertEqual(
+        why,
+        "The baseline does not turn on MaxText's batch-split schedule (it needs its own logical axis rules and mesh"
+        " axes)",
+    )
+    self.assertEqual(rest, auto_note.partition(", so ")[2])
+    self.assertNotEqual(auto_note, explicit_note)
+    self.assertEqual(spmd_baseline.baseline_notes(explicit), spmd_baseline.baseline_notes(split))
 
 
 class MultiSliceTest(unittest.TestCase):
@@ -278,6 +399,63 @@ class DeepSeekBaselineTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "layers to divide into the 2 stages"):
       spmd_baseline.spmd_flags(dataclasses.replace(simple, num_layers=5, stage_layer_counts="2,3"), total_devices=4)
 
+  def test_batch_split_is_noted_not_reproduced(self):
+    """MaxText's pipeline has no batch-split schedule: the baseline runs the MoE layers unsplit, and notes it.
+
+    Its settings are the unsplit run's. The note is added to the run's others, also when there are none (every layer
+    in MaxText's pipeline). --pure_fsdp has none of the pipeline's notes, but its MoE layers run unsplit too: there
+    the note says why the baseline does not turn on the schedule, and the rest of it is the same.
+    """
+    split = dataclasses.replace(self.HPARAMS, batch_split=True)
+    unsplit_notes = spmd_baseline.baseline_notes(self.HPARAMS)
+    self.assertFalse([note for note in unsplit_notes if "batch-split" in note or "--batch_split" in note])
+    notes = spmd_baseline.baseline_notes(split)
+    (note,) = [note for note in notes if note not in unsplit_notes]
+    self.assertIn("MaxText's pipeline has no batch-split schedule", note)
+    self.assertIn("the MPMD run's --batch_split splits each microbatch in two", note)
+    self.assertIn("rope_type=default", note)  # where the MPMD run's MoE layers compute YaRN
+    # Nor does --remat reach the MPMD run's batch-split layers, which save their own residuals.
+    self.assertTrue(note.endswith(" and keep their own residuals whatever --remat says."), note)
+    self.assertEqual(len(notes), len(unsplit_notes) + 1)
+    all_moe = dataclasses.replace(split, first_num_dense_layers=0)
+    self.assertEqual(spmd_baseline.baseline_notes(dataclasses.replace(all_moe, batch_split=False)), [])
+    self.assertEqual(spmd_baseline.baseline_notes(all_moe), [note])
+    self.assertEqual(spmd_baseline.baseline_notes(self.HPARAMS, pure_fsdp=True), [])
+    pure_fsdp_notes = spmd_baseline.baseline_notes(split, pure_fsdp=True)
+    self.assertEqual(len(pure_fsdp_notes), 1)
+    pure_fsdp_note = pure_fsdp_notes[0]
+    why, _, rest = pure_fsdp_note.partition(", so ")
+    self.assertEqual(
+        why,
+        "The baseline does not turn on MaxText's batch-split schedule (it needs shard_mode=explicit and its own logical"
+        " axis rules)",
+    )
+    self.assertEqual(rest, note.partition(", so ")[2])
+    for pure_fsdp in (False, True):
+      self.assertEqual(
+          spmd_baseline.spmd_flags(split, total_devices=16, pure_fsdp=pure_fsdp),
+          spmd_baseline.spmd_flags(self.HPARAMS, total_devices=16, pure_fsdp=pure_fsdp),
+      )
+
+  def test_batch_split_schedule_is_pinned_off_for_deepseek(self):
+    """The baseline turns MaxText's batch-split schedule off for DeepSeek, pipelined or Pure FSDP and with --batch_split
+    or without, as config.py does for the MPMD run without the flag: a model config that turns it on
+    (deepseek3-671b-batchsplit) would otherwise run it on one side only. The other decoder blocks have none."""
+    for batch_split in (False, True):
+      for pure_fsdp in (False, True):
+        with self.subTest(batch_split=batch_split, pure_fsdp=pure_fsdp):
+          settings = spmd_baseline.spmd_flags(
+              dataclasses.replace(self.HPARAMS, batch_split=batch_split), total_devices=16, pure_fsdp=pure_fsdp
+          )
+          self.assertEqual(settings["use_batch_split_schedule"], "False")
+    for model_name in ("simple", "llama3.1-8b", "mixtral-8x7b", "qwen3-30b-a3b"):
+      hparams = hp.Hparams(model_name=model_name, num_layers=8, num_stages=4, num_microbatches=4)
+      for pure_fsdp in (False, True):
+        with self.subTest(model_name=model_name, pure_fsdp=pure_fsdp):
+          self.assertNotIn(
+              "use_batch_split_schedule", spmd_baseline.spmd_flags(hparams, total_devices=16, pure_fsdp=pure_fsdp)
+          )
+
   def test_same_model_as_the_mpmd_run(self):
     """MaxText builds the baseline with exactly the MPMD model's parameters (it once built 3 dense + 8 MoE layers)."""
     if len(jax.devices("cpu")) < 4:
@@ -360,6 +538,11 @@ class MaxTextTrainStepTest(unittest.TestCase):
     """Two layers a stage: the dense and remaining MoE layers run unscanned before MaxText's pipeline."""
     settings = self.trace_train_step(self.hparams_of(ONE_DEEPSEEK_LAYER_A_STAGE, num_stages=2))
     self.assertEqual((settings["num_layers_per_pipeline_stage"], settings["scan_layers"]), ("2", "False"))
+
+  def test_readme_example_under_explicit_sharding(self):
+    """With --shard_mode=explicit the baseline runs MaxText's pipeline under sharding in types, which traces too."""
+    settings = self.trace_train_step(self.hparams_of(README_EXAMPLE, shard_mode="explicit"))
+    self.assertEqual((settings["shard_mode"], settings["num_layers_per_pipeline_stage"]), ("explicit", "2"))
 
 
 class LaunchCommandTest(unittest.TestCase):

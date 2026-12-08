@@ -404,6 +404,12 @@ def check_slices(hparams: hparams_lib.Hparams, device_type: str, num_slices: int
         f"{num_slices} slices and {hparams.num_stages} stages must divide one another: each slice holds whole stages,"
         " or each stage whole slices."
     )
+  if hparams.batch_split and num_slices > hparams.num_stages:
+    # mesh_utils.create_stage_meshes refuses it too, but only once the job runs.
+    raise app.UsageError(
+        f"--batch_split with {num_slices} slices and {hparams.num_stages} stages would give a stage several slices:"
+        " use at least as many stages as slices."
+    )
   try:
     hparams_lib.check_microbatch_split_on(hparams, devices)
   except ValueError as error:

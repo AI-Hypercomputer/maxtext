@@ -344,6 +344,10 @@ def result_line(hparams: hparams_lib.Hparams, result: TrainingResult, run_name: 
   }
   if hparams.maxtext_overrides:
     record["maxtext_overrides"] = list(hparams.maxtext_overrides)
+  if hparams.batch_split:  # only when set, so that other runs' records keep their keys
+    record["batch_split"] = True
+  if hparams.shard_mode != "auto":  # likewise
+    record["shard_mode"] = hparams.shard_mode
   if run_name:
     record["run"] = run_name
   return "MPMD_RESULT " + json.dumps(record, sort_keys=True, default=str)
