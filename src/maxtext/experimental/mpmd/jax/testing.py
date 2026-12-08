@@ -402,6 +402,22 @@ def require_cpu(what="CPU tests"):
 TPU_PLATFORMS = ("tpu", "proxy")
 
 
+def tpu_devices():
+  """jax's devices where they are TPUs -- a TPU VM's own, or Pathways' through the IFRT proxy, which report the
+  platform 'tpu' as MaxText's tests/conftest.py reads it -- else [].  This starts jax's backend (under
+  JAX_PLATFORMS=proxy after pathways.initialize()): ask where a class sets up or a test runs."""
+  from maxtext.experimental.mpmd.jax import pathways  # pylint: disable=import-outside-toplevel
+
+  pathways.initialize()
+  import jax  # pylint: disable=import-outside-toplevel
+
+  try:
+    devs = jax.devices()
+  except RuntimeError:  # a JAX_PLATFORMS naming a platform that does not start (a proxy that does not answer)
+    return []
+  return devs if devs and devs[0].platform == "tpu" else []
+
+
 def tpu_hint():
   """What jax runs on (its devices: how many, of what kind) and, where JAX_PLATFORMS keeps it off TPUs, how to put
   it on them: JAX_PLATFORMS=tpu, or proxy on Pathways (TPU_PLATFORMS).  This starts jax's backend: ask where a class
@@ -430,6 +446,30 @@ def require_tpu(here, what="a TPU"):
   if env_on("MAXTEXT_MPMD_REQUIRE_TPU"):
     raise RuntimeError(f"MAXTEXT_MPMD_REQUIRE_TPU=1, but this {why}")
   raise unittest.SkipTest(why)
+
+
+def on_pathways():
+  """Are jax's devices Pathways' (the IFRT proxy's: pathways.is_proxy_device) rather than a TPU VM's own client's
+  (McJAX)?  This starts jax's backend (under JAX_PLATFORMS=proxy after pathways.initialize()): ask where a class sets
+  up or a test runs."""
+  from maxtext.experimental.mpmd.jax import pathways  # pylint: disable=import-outside-toplevel
+
+  pathways.initialize()
+  import jax  # pylint: disable=import-outside-toplevel
+
+  try:
+    devs = jax.devices()
+  except RuntimeError:  # a JAX_PLATFORMS naming a platform that does not start
+    return False
+  return bool(devs) and pathways.is_proxy_device(devs[0])
+
+
+def skip_on_pathways(why):
+  """For a TPU class where it sets up (or a test) that holds behaviour of a TPU VM's own libtpu which Pathways'
+  servers do not share (`why`): unittest.SkipTest on Pathways' devices (on_pathways), MAXTEXT_MPMD_REQUIRE_TPU=1 or
+  not -- such a check does not apply there; it is not missing a TPU."""
+  if on_pathways():
+    raise unittest.SkipTest(f"McJAX only, jax runs on Pathways' devices: {why}")
 
 
 def is_maxtext(name):

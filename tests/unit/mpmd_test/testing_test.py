@@ -25,6 +25,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -239,6 +240,77 @@ class NeedsYnnOff(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         fused, said_on = r.stdout.split()[-2:]
         self.assertEqual(said_on, fused)
+
+
+class Devices(unittest.TestCase):
+  """stage_axes' stages for the devices there are, and what the TPU gates read of the platform: JAX_PLATFORMS=proxy
+  (Pathways) is TPUs, as a TPU VM's own client is; the devices stubbed."""
+
+  def test_stage_axes(self):
+    """FSDP 2 x EP 2 a stage where the devices hold 4 a stage, else FSDP 1 x EP 2: two stages on MaxText's CPU CI's 4
+    devices."""
+    for n, stages, want in ((8, 2, (2, 2)), (16, 2, (2, 2)), (4, 2, (1, 2)), (8, 4, (1, 2)), (16, 4, (2, 2))):
+      with self.subTest(devices=n, stages=stages), mock.patch.object(jax, "device_count", lambda n=n: n):
+        self.assertEqual(testing.stage_axes(stages), {"fsdp": want[0], "ep": want[1]})
+
+  def test_tpu_hint(self):
+    """Where JAX_PLATFORMS names tpu or proxy (or nothing), the hint says what jax runs on; where it keeps jax off
+    TPUs, how to put it on them."""
+    dev = types.SimpleNamespace(platform="tpu", device_kind="TPU v6 lite")
+    with mock.patch.object(jax, "devices", lambda: [dev] * 4), mock.patch.object(jax, "default_backend", lambda: "tpu"):
+      for platforms in (None, "tpu", "proxy", "proxy,cpu", " Proxy"):
+        with self.subTest(JAX_PLATFORMS=platforms), on("tpu", JAX_PLATFORMS=platforms):
+          self.assertEqual(testing.tpu_hint(), "jax runs on tpu (4 x TPU v6 lite)")
+    with on(JAX_PLATFORMS="cpu"):
+      self.assertRegex(
+          testing.tpu_hint(),
+          r"^jax runs on cpu \(\d+ x cpu\): JAX_PLATFORMS='cpu' -- run with " r"JAX_PLATFORMS=tpu \(proxy on Pathways\)$",
+      )
+
+  def test_tpu_devices(self):
+    """The devices where they report the platform 'tpu' -- a TPU VM's, or Pathways' through the proxy -- else none."""
+    tpu, cpu = types.SimpleNamespace(platform="tpu"), types.SimpleNamespace(platform="cpu")
+    for devs, want in (([tpu] * 4, [tpu] * 4), ([cpu] * 4, [])):
+      with mock.patch.object(jax, "devices", lambda devs=devs: devs):
+        self.assertEqual(testing.tpu_devices(), want)
+
+    def no_backend():
+      raise RuntimeError("Unable to initialize backend 'proxy'")
+
+    with mock.patch.object(jax, "devices", no_backend):
+      self.assertEqual(testing.tpu_devices(), [])
+
+  def test_require_tpu(self):
+    """Off the TPU it needs a class skips, saying what jax runs on -- or under MAXTEXT_MPMD_REQUIRE_TPU=1 fails."""
+    with on(MAXTEXT_MPMD_REQUIRE_TPU=None):
+      testing.require_tpu(True)
+      with self.assertRaisesRegex(unittest.SkipTest, r"^needs TPUs of 4 devices; jax runs on cpu"):
+        testing.require_tpu(False, "TPUs of 4 devices")
+    with on(MAXTEXT_MPMD_REQUIRE_TPU="1"), self.assertRaisesRegex(RuntimeError, r"MAXTEXT_MPMD_REQUIRE_TPU=1, but"):
+      testing.require_tpu(False)
+
+  def test_skip_on_pathways(self):
+    """A McJAX-only TPU check skips on Pathways' devices (their client's runtime_type 'proxy/...'), under
+    MAXTEXT_MPMD_REQUIRE_TPU=1 too, and goes on on a TPU VM's own devices and on CPU."""
+
+    def client(runtime):
+      return types.SimpleNamespace(runtime_type=runtime)
+
+    proxy = types.SimpleNamespace(platform="tpu", client=client("proxy/pathways"))
+    mcjax = types.SimpleNamespace(platform="tpu", client=client("pjrt_ifrt"))
+    cpu = types.SimpleNamespace(platform="cpu")
+    for devs, pathways in (([proxy] * 8, True), ([mcjax] * 8, False), ([cpu] * 4, False)):
+      with (
+          self.subTest(platform=devs[0].platform, pathways=pathways),
+          mock.patch.object(jax, "devices", lambda devs=devs: devs),
+          on(MAXTEXT_MPMD_REQUIRE_TPU="1"),
+      ):
+        self.assertEqual(testing.on_pathways(), pathways)
+        if pathways:
+          with self.assertRaisesRegex(unittest.SkipTest, r"^McJAX only, jax runs on Pathways' devices: why$"):
+            testing.skip_on_pathways("why")
+        else:
+          testing.skip_on_pathways("why")
 
 
 class Slow(unittest.TestCase):
