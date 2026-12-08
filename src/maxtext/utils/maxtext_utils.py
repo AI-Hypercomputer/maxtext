@@ -2818,7 +2818,11 @@ def create_device_mesh(config, devices=None):
           allow_split_physical_axes=allow_split_physical_axes,
       )
   else:
-    if allow_split_physical_axes:
+    if config.custom_mesh == max_utils.SINGLE_TC_SNAKE_Y_XZ and max_utils.is_valid_custom_mesh(
+        ici_parallelism, config.custom_mesh
+    ):
+      mesh = max_utils.create_custom_device_mesh(ici_parallelism, [1] * len(ici_parallelism), devices, config.custom_mesh)
+    elif allow_split_physical_axes:
       if max_utils.is_valid_custom_mesh(ici_parallelism, config.custom_mesh):
         mesh = mesh_utils.create_device_mesh(
             [16, 16],
