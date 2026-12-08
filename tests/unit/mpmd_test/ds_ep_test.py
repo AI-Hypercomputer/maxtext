@@ -7062,6 +7062,216 @@ class PrefetchPins(unittest.TestCase):
     self.assertTrue(dsp.build(ap.parse_args(args + ["--prefetch-pin", "hn=moe.wi_0"])).pins)
 
 
+@testing.needs_devices(4)
+class BatchSplit(unittest.TestCase):
+  """--batch-split --batch-split-impl native (StageConfig.batch_split on
+  ds_ep.split_layers, off TPU; Lineage's: BatchSplitLineage): each device's rows of a
+  microbatch run as two halves through a chunk's layers in Lineage's phases
+  (ds_ep.split_layers), and a backward is the VJP of the whole split chunk.
+  Top-k routing routes a token alike in either half, so there a split step
+  is the unsplit step's to rounding; random routing draws each half's
+  experts with a key of its own, which `reference` follows."""
+
+  def _check(self, layers=4, overlap=True, unsplit_reference=False, small=False, **kw):
+    """`small`: the smallest pipeline that splits -- two one-layer chunks, one a stage, one microbatch of two rows a
+    device, 128-token rows -- on the reference attention and host weights (host_init); else two chunks a stage, two
+    microbatches of 256-token rows, tokamax splash attention where tokamax is installed, and init's weights."""
+    scfg = tiny_xla(layers=layers, **NATIVE_SPLIT, **kw, **testing.stage_axes())
+    shape = dict(chunks_per_stage=2, n_micro=2, global_batch=16, seq=256)
+    if small:
+      scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
+      shape = dict(chunks_per_stage=1, n_micro=1, global_batch=stage_rows(8), seq=128)
+    p = dsp.Pipeline(scfg, n_stages=2, overlap=overlap, **shape)
+    ref = None
+    if unsplit_reference:
+      ref = types.SimpleNamespace(
+          **{k: getattr(p, k) for k in ("meshes", "chunks", "slot", "gbs", "seq", "M")},
+          scfg=dataclasses.replace(scfg, batch_split=False),
+      )
+    trees = host_init(p) if small else None
+    compare_with_reference(self, p, overlap, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4, reference_of=ref, trees=trees)
+    return p
+
+  def test_matches_unsplit_reference(self):
+    """Top-k routing, one-layer chunks, the default plan (breadth, weights
+    per visit), fp32 on XLA's ops: the split step is the unsplit
+    reference's to rounding -- at `_check`'s small size, ~13 s single-core on
+    a CPU, where two chunks a stage take ~86 s.
+    test_matches_unsplit_reference_circular runs those on scheduled runs."""
+    p = self._check(layers=2, random_routing=False, unsplit_reference=True, small=True)
+    self.assertEqual((p.schedule, p.fsdp_scope), ("breadth", "repeat"))
+
+  @pytest.mark.scheduled_only
+  def test_matches_unsplit_reference_circular(self):
+    """test_matches_unsplit_reference with four one-layer chunks placed
+    circularly, two a stage, and two microbatches (the second's programs
+    accumulating), at `_check`'s full size (~86 s single-core on a CPU);
+    test_matches_unsplit_reference is its PR-time cover."""
+    p = self._check(random_routing=False, unsplit_reference=True)
+    self.assertEqual((p.schedule, p.fsdp_scope), ("breadth", "repeat"))
+
+  @testing.slow
+  def test_matches_reference_variants(self):
+    """Random routing: two-layer chunks (mb0's attention of layer 1 beside
+    mb1's combine of layer 0) with the fused last chunk recomputed, the
+    plain plan, and the halves' expert weight gradients summed after their
+    kernels (split_dw 'sum')."""
+    self._check(layers=8, remat_fused_last=True)
+    self._check(overlap=False)
+    self._check(layers=8, split_dw="sum")
+
+  def test_split_dw(self):
+    """split_dw 'acc', the default: mb0's grouped matmuls hand their weights
+    on to mb1's, so a backward adds the halves' routed-expert weight
+    gradients inside the dW kernel and sums no [E / EP, D, F] leaf, where
+    'sum' sums each of a layer's three; every other leaf's halves are summed
+    either way.  The forward is the same program."""
+    counts = {}
+    for split_dw in ds_ep.SPLIT_DW:
+      scfg = tiny_xla(layers=8, split_dw=split_dw, **NATIVE_SPLIT, **testing.stage_axes())
+      scfg = dataclasses.replace(scfg, model=scfg.model.replace(moe_mlp_dim=128))  # F != D
+      p = pipe(scfg, n_micro=2, global_batch=16, fsdp_scope="step")
+      cfg = scfg.model
+      expert = {
+          (cfg.num_experts // scfg.ep, cfg.emb_dim, cfg.moe_mlp_dim),
+          (cfg.num_experts // scfg.ep, cfg.moe_mlp_dim, cfg.emb_dim),
+      }
+      for kind, c, op_kind in (("F", 1, "F"), ("B", 1, "B"), ("A", 3, "F")):  # A: the fused last chunk
+        op = next(o for o in p.ops() if (o.c, o.kind) == (c, op_kind))
+        shapes = _eqn_out_shapes(_program_jaxpr(p, op), "add_any")
+        counts[split_dw, kind] = (sum(s in expert for s in shapes), sum(s not in expert for s in shapes))
+    n = len(p.chunks[1].layers)
+    self.assertEqual([counts["acc", k][0] for k in "FBA"], [0, 0, 0])
+    self.assertEqual([counts["sum", k][0] for k in "FBA"], [0, 3 * n, 3 * n])
+    for k in "FBA":
+      self.assertEqual(counts["acc", k][1], counts["sum", k][1], k)
+    self.assertGreater(counts["acc", "B"][1], 0)
+
+  @testing.slow
+  def test_maxtext_kernels(self):
+    """bf16 with MaxText's ragged sort and megablox, random routing, under
+    lax and collective-permute EP collectives, at PipelineVsReference's
+    tolerances.  (Top-k routing is not held to the reference in bf16, split
+    or not: rounding flips near-tied experts, and the router's gradient
+    leaves its tolerance.)"""
+    for epc in ("xla", "ppermute"):
+      with self.subTest(ep_collectives=epc):
+        p = dsp.Pipeline(
+            tiny(ep_collectives=epc, **NATIVE_SPLIT, **testing.stage_axes()),
+            n_stages=2,
+            chunks_per_stage=2,
+            n_micro=2,
+            global_batch=stage_rows(16),
+            seq=256,
+            overlap=True,
+        )
+        compare_with_reference(self, p, True)
+
+  def test_phases(self):
+    """A split forward closes four phases a layer with an optimization
+    barrier each, and names each half's EP collectives (a scope inside the
+    collective's, which a transform then still wraps); a backward reads x
+    and, in chunk 0, the embedding only."""
+    p = pipe(tiny_xla(layers=8, **NATIVE_SPLIT, **testing.stage_axes()), n_micro=2, global_batch=16, fsdp_scope="step")
+    self.assertEqual([pr.n_res for pr in p.progs], [1, 0, 0, 0])
+    op = next(o for o in p.ops() if (o.c, o.kind) == (1, "F"))
+    self.assertEqual(_count_eqns(_program_jaxpr(p, op), "optimization_barrier"), 4 * 2)
+    text = p.progs[1].program(op.desc).trace(*p._desc_avals(1, op.desc)).lower().as_text(debug_info=True)
+    for scope in ("ep_all_gather/mb0", "ep_all_gather/mb1", "ep_reduce_scatter/mb0", "ep_reduce_scatter/mb1"):
+      self.assertIn(scope, text)
+    unsplit = pipe(tiny_xla(layers=8, **testing.stage_axes()), n_micro=2, global_batch=16, fsdp_scope="step")
+    self.assertEqual([pr.n_res for pr in unsplit.progs], [2, 1, 1, 1])
+    op = next(o for o in unsplit.ops() if (o.c, o.kind) == (1, "F"))
+    self.assertEqual(_count_eqns(_program_jaxpr(unsplit, op), "optimization_barrier"), 0)
+
+  def test_pins_tie_mb0(self):
+    """Prefetch pins tie mb0's points, each once a layer (mb1 traces
+    untied): a pinned split forward holds its phase barriers and one a
+    pinned point."""
+    p = pipe(
+        tiny_xla(fsdp_collectives="xla", **NATIVE_SPLIT, **testing.stage_axes()),
+        n_micro=2,
+        global_batch=16,
+        fsdp_scope="step",
+        prefetch_pin="hn=moe.wi_0;xs=moe.wo",
+    )
+    self.assertTrue(p.pins)
+    for j, plan in p.pins.items():
+      op = p.ops()[j]
+      n = len(p.chunks[op.c].layers)
+      self.assertEqual(
+          _count_eqns(_program_jaxpr(p, op), "optimization_barrier"),
+          4 * n + len({(pt, layer) for pt, layer, _, _ in plan}),
+          p.op_name(j),
+      )
+
+  def test_refusals(self):
+    """An odd number of rows a device, context parallelism and a stash mode
+    are refused."""
+    with self.assertRaisesRegex(ValueError, "want an even number"):
+      pipe(tiny_xla(**NATIVE_SPLIT, **testing.stage_axes()), n_micro=2, global_batch=stage_rows(8))  # 1 row a device
+    with self.assertRaisesRegex(ValueError, "context parallelism"):
+      tiny_xla(cp=2, **NATIVE_SPLIT)
+    with self.assertRaisesRegex(ValueError, "recompute programs only"):
+      pipe(tiny_xla(**NATIVE_SPLIT, **testing.stage_axes()), n_micro=2, global_batch=16).progs[0].build_stash("lite")
+
+  def test_flag(self):
+    """--batch-split --batch-split-impl native and --split-dw reach the
+    stage config through `build`, and the summary says so.  Under 'acc' the
+    preset's wi dW tm is capped at 256 (the accumulating kernel's VMEM:
+    split_acc_wi_tiling), in `build` -- ds_ep_parity's --batch-split too,
+    which runs this path -- as in StageConfig's own default; a given
+    --wi-tiling stands."""
+    ap = dsp.make_parser()
+    self.assertFalse(ap.parse_args(TINY_ARGS).batch_split)
+    old = ["--gbs", "8", "--batch-split", "--batch-split-impl", "native"]
+    p = dsp.build(ap.parse_args(TINY_ARGS + old))
+    clamped = ds_ep.TILES["clamped"](p.scfg.model)[0]
+    self.assertEqual((p.scfg.batch_split, p.scfg.batch_split_impl, p.scfg.lineage_split), (True, "native", False))
+    self.assertEqual(p.scfg.split_dw, "acc")
+    self.assertEqual((clamped[6], p.scfg.wi_tiling), (512, clamped[:6] + (256,) + clamped[7:]))
+    self.assertIn(
+        "batch_split=native (ds_ep.split_layers; each device's 2 rows of a microbatch as two halves",
+        p.summary(),
+    )
+    self.assertIn("expert weight gradients accumulated in the dW kernel", p.summary())
+    self.assertEqual((p.scfg.random_routing, p.scfg.shard_mode), (False, "auto"))  # TINY_ARGS: --routing topk
+    self.assertEqual(dsp.provenance(p.scfg)["batch_split_impl"], "native")
+    self.assertNotIn("lineage", dsp.provenance(p.scfg))
+    p = dsp.build(ap.parse_args(TINY_ARGS + old + ["--split-dw", "sum"]))
+    self.assertEqual((p.scfg.split_dw, p.scfg.wi_tiling), ("sum", clamped))
+    self.assertIn("expert weight gradients summed after their kernels", p.summary())
+    given = (512,) * 9
+    p = dsp.build(ap.parse_args(TINY_ARGS + old + ["--wi-tiling", *map(str, given)]))
+    self.assertEqual(p.scfg.wi_tiling, given)
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par  # its preset's tiles: tm 512
+
+    self.assertEqual(
+        [
+            par.build(
+                "small",
+                random_routing=True,
+                batch_split=split,
+                batch_split_impl="native",
+                gbs=16,
+                **testing.stage_axes(),
+            ).scfg.wi_tiling[6]
+            for split in (False, True)
+        ],
+        [512, 256],
+    )
+    cfg = p.scfg.model
+    self.assertEqual(
+        [
+            ds_ep.StageConfig(model=cfg, **kw).wi_tiling[6]
+            for kw in ({}, NATIVE_SPLIT, dict(NATIVE_SPLIT, split_dw="sum"))
+        ],
+        [512, 256, 512],
+    )
+    with self.assertRaisesRegex(ValueError, "split_dw must be one of"):
+      tiny_xla(split_dw="add", **testing.stage_axes())
+
+
 class LineageStandIn:
   """A stand-in for ds_ep_lineage.Region that honours its contract with ds_ep's own unsplit layer math, for the CPU
   plumbing checks (Lineage's kernels are TPU-only): `region(w_layers, w_dense, h) -> (y, aux)` at global view on
@@ -7162,6 +7372,909 @@ def lineage_scfg(**kw):
   """tiny() as batch_split_impl 'lineage' takes it: explicit shard mode, top-k routing (and Lineage-valid: bf16,
   D 256)."""
   return tiny(**{**dict(batch_split=True, shard_mode="explicit", random_routing=False), **kw})
+
+
+def lineage_split_scfg(**kw):
+  """tiny_xla() batch-split on Lineage's layers, as the stand-in region runs it (fp32, ragged_dot: the model
+  part of StageConfig's check would refuse it -- make it inside lineage_stand_in, which mutes that)."""
+  return dataclasses.replace(tiny_xla(shard_mode="explicit", random_routing=False), batch_split=True, **kw)
+
+
+@testing.needs_devices(4)
+class BatchSplitLineage(unittest.TestCase):
+  """--batch-split with batch_split_impl 'lineage' (the default): a batch-split chunk's decoder layers are
+  ds_ep_lineage's Region -- Lineage's layers -- and its programs global-view jits (ds_ep.ChunkPrograms), the
+  embedding, the head and the folded gathers / reduce-scatters in shard_maps of their own.  Lineage's kernels run
+  on TPU only (ds_ep_lineage_test.OnTPU); here the configuration, and the programs around a stand-in region
+  (LineageStandIn) with ds_ep's own unsplit math, against the unsplit pipeline.  Of those pipeline runs only the
+  default plan's (test_programs_match_unsplit) runs on every PR, the rest are scheduled_only."""
+
+  def tearDown(self):
+    # A test compiles up to three CPU pipelines, whose executables map thousands of regions into the process against
+    # vm.max_map_count's 65530, and a dead one is cyclic garbage (LineageStandIn's custom_vjp closes over itself):
+    # free them before the next test, not whenever Python's own full collection comes (after ds_ep_lineage_test in
+    # one process it came too late: "Cannot allocate memory").
+    gc.collect()
+
+  def test_config(self):
+    """StageConfig: 'lineage' by default; it refuses what Lineage's layers cannot run (shard_mode auto, grad_reduce
+    microbatch, random routing, a token-dropping buffer, cp, experts not divisible by ep, a model ds_ep_lineage.check
+    refuses), every problem at once, without importing Lineage (no MaxText needed); and neither caps the wi tiling
+    nor warns of padded megablox tiles (none run).  Impl 'native' is today's batch split."""
+    self.assertEqual(ds_ep.BATCH_SPLIT_IMPLS, ("lineage", "native"))
+    from maxtext.experimental.mpmd.jax import ds_ep_lineage
+
+    base = lineage_scfg()
+    self.assertEqual((base.batch_split_impl, base.lineage_split), ("lineage", True))
+    self.assertEqual(base.lineage_capacity_factor, ds_ep_lineage.CAPACITY_FACTOR)
+    self.assertFalse(dataclasses.replace(base, batch_split=False).lineage_split)
+    self.assertFalse(dataclasses.replace(base, batch_split_impl="native").lineage_split)
+    for change, want in (
+        (dict(shard_mode="auto"), "shard_mode 'auto', want 'explicit'"),
+        (dict(grad_reduce="microbatch"), "grad_reduce 'microbatch', want 'step'"),
+        (dict(random_routing=True), "random routing: Lineage routes top-k only"),
+        (dict(ragged_buffer_factor=2.0), "ragged_buffer_factor 2.0: Lineage is dropless"),
+        (dict(cp=2), "cp 2: the batch split halves the rows"),
+        (dict(fsdp=1, ep=4, model=base.model.replace(num_experts=6)), "num_experts 6 is not a " "multiple of ep 4"),
+        (dict(model=base.model.replace(dtype=jnp.float32)), "bf16 activations only"),
+        (dict(model=base.model.replace(routed_score_func="softmax")), "sigmoid only"),
+        (dict(batch_split_impl="megablox"), "batch_split_impl must be one of"),
+        (dict(lineage_capacity_factor=0.0), "lineage_capacity_factor must be a number > 0"),
+    ):
+      with self.subTest(change=str(change)), self.assertRaisesRegex(ValueError, re.escape(want)):
+        dataclasses.replace(base, **change)
+    with self.assertRaisesRegex(ValueError, "want 'explicit'") as e:
+      dataclasses.replace(base, shard_mode="auto", random_routing=True, model=base.model.replace(dtype=jnp.float32))
+    for want in ("want 'explicit'", "random routing", "bf16 activations", "batch_split_impl 'native'"):
+      self.assertIn(want, str(e.exception))
+    # the same settings under the old path, or unsplit, are fine
+    for ok in (
+        dict(batch_split_impl="native", shard_mode="auto", random_routing=True),
+        dict(batch_split=False, shard_mode="auto", random_routing=True),
+    ):
+      dataclasses.replace(base, **ok)
+    # megablox's tilings: no split_acc cap and no padding warning under Lineage (none of its layers runs megablox)
+    cfg = base.model.replace(moe_mlp_dim=128)  # F < D: tk = D pads wo's kernels
+    clamped, padded = ds_ep.TILES["clamped"](cfg), ((512, cfg.emb_dim, 512) * 3,) * 2
+    self.assertEqual(
+        ds_ep.StageConfig(model=cfg, batch_split=True, shard_mode="explicit", random_routing=False).wi_tiling, clamped[0]
+    )
+    self.assertEqual(ds_ep.StageConfig(model=cfg, **NATIVE_SPLIT).wi_tiling[6], 256)
+    self.assertTrue(ds_ep.tiling_problems(cfg, *padded))
+    with warnings.catch_warnings(record=True) as got:
+      warnings.simplefilter("always")
+      ds_ep.StageConfig(
+          model=cfg,
+          wi_tiling=padded[0],
+          wo_tiling=padded[1],
+          strict_tiling=True,
+          batch_split=True,
+          shard_mode="explicit",
+          random_routing=False,
+      )
+      self.assertFalse([w for w in got if ds_ep.TILING_WARNING in str(w.message)])
+      ds_ep.StageConfig(model=cfg, wi_tiling=padded[0], wo_tiling=padded[1], **NATIVE_SPLIT)
+      self.assertTrue([w for w in got if ds_ep.TILING_WARNING in str(w.message)])
+
+  def test_flag(self):
+    """--batch-split runs Lineage's layers unless --batch-split-impl native.  The parser resolves the defaults it
+    decides (split_defaults): --routing topk and --shard-mode explicit on Lineage's layers, random and auto elsewhere
+    (unsplit, or the native impl); built -- no Lineage needed to build -- the stage meshes are Explicit, the impl
+    reaches the stage config with --lineage-capacity-factor, the summary and provenance name it."""
+    ap = dsp.make_parser()
+    no_routing = [x for x in TINY_ARGS if x not in ("--routing", "topk")]
+    self.assertEqual(len(no_routing), len(TINY_ARGS) - 2)
+    for extra, want in (
+        ([], ("random", "auto")),
+        (["--batch-split"], ("topk", "explicit")),
+        (["--batch-split", "--batch-split-impl", "native"], ("random", "auto")),
+        (["--batch-split-impl", "lineage"], ("random", "auto")),  # no batch split
+        (["--batch-split", "--routing", "random"], ("random", "explicit")),
+        (["--batch-split", "--shard-mode", "auto"], ("topk", "auto")),
+    ):
+      with self.subTest(extra=extra):
+        a = ap.parse_args(no_routing + extra)
+        self.assertEqual((a.routing, a.shard_mode), want)
+        self.assertEqual(a.batch_split_impl, "native" if "native" in extra else "lineage")
+    a = ap.parse_args(no_routing)
+    self.assertEqual(a.lineage_capacity_factor, ds_ep_lineage.CAPACITY_FACTOR)
+    # a namespace made by hand: build fills in what is missing alike, and leaves the caller's as it is
+    hand = argparse.Namespace(
+        **{**{k: v for k, v in vars(a).items() if k not in ("routing", "shard_mode")}, "batch_split": True, "gbs": 8}
+    )
+    p = dsp.build(hand)
+    self.assertEqual((p.scfg.random_routing, p.scfg.shard_mode), (False, "explicit"))
+    self.assertFalse(hasattr(hand, "routing") or hasattr(hand, "shard_mode"))
+    args = no_routing + ["--gbs", "8", "--batch-split"]
+    p = dsp.build(ap.parse_args(args + ["--lineage-capacity-factor", "3"]))
+    self.assertTrue(p.scfg.lineage_split)
+    self.assertEqual((p.scfg.lineage_capacity_factor, p.scfg.random_routing), (3.0, False))
+    self.assertTrue(all(t == AxisType.Explicit for m in p.meshes for t in m.axis_types))
+    self.assertEqual(p.scfg.wi_tiling, ds_ep.TILES["clamped"](p.scfg.model)[0])  # no split_acc cap
+    text = p.summary()
+    self.assertIn(
+        "batch_split=lineage (each device's 2 rows of a microbatch as two halves through MaxText's " "Lineage layers",
+        text,
+    )
+    self.assertIn("capacity factor 3)", text)
+    # CPU devices offload nothing: both stages' Regions would trace Lineage's SparseCore regions as plain code
+    self.assertEqual(p.lineage_sparsecore(), {0: False, 1: False})
+    self.assertIn(
+        "EP collectives: Lineage's own (as TensorCore code on stage [0, 1], where libtpu offloads no " "collective)",
+        text,
+    )
+    self.assertTrue(all(pr.lineage for pr in p.progs))
+    pv = dsp.provenance(p.scfg)
+    self.assertEqual((pv["batch_split_impl"], pv["lineage_capacity_factor"]), ("lineage", 3.0))
+    self.assertIn("lineage", pv)  # its path and git state, or None and the error without Lineage
+    self.assertIn("batch split on Lineage", dsp.provenance_line(pv))
+    with self.assertRaisesRegex(ValueError, "lineage_capacity_factor must be a number > 0"):
+      dsp.build(ap.parse_args(args + ["--lineage-capacity-factor", "0"]))
+    # the same flags unsplit, or on split_layers (native, off TPU): the defaults as ever
+    p = dsp.build(ap.parse_args(args + ["--batch-split-impl", "native"]))
+    self.assertEqual((p.scfg.lineage_split, p.scfg.random_routing, p.scfg.shard_mode), (False, True, "auto"))
+    self.assertTrue(all(t == AxisType.Auto for m in p.meshes for t in m.axis_types))
+
+  def test_flag_refusals(self):
+    """What Lineage's layers cannot run, refused by `build` before anything is built, each named by its flag and
+    all at once (lineage_problems), the model's too (ds_ep_lineage.check); the same with --batch-split-impl
+    native, or unsplit, builds.  What only picks among ds_ep's own layer kernels is accepted, and named
+    (lineage_ignored) for main to warn of."""
+    ap = dsp.make_parser()
+    args = TINY_ARGS + ["--gbs", "8", "--batch-split"]
+    cases = (
+        (["--routing", "random"], "--routing random: Lineage routes top-k only"),
+        (["--shard-mode", "auto"], "--shard-mode auto: Lineage's code reads its layouts from sharding types"),
+        (["--ep", "1"], "--fsdp 1 --ep 1: a one-device stage, which the Explicit stage meshes "),
+        (["--grad-reduce", "microbatch"], "--grad-reduce microbatch: "),
+        (["--ragged-buffer-factor", "2", "--ragged-sort", "on"], "--ragged-buffer-factor 2: Lineage is dropless"),
+        (["--cp", "2", "--gbs", "4"], "--cp 2: the batch split halves the rows"),
+        (["--stash", "lite", "--schedule", "stash"], "--stash lite / --schedule stash: "),
+        (["--schedule", "stash"], "--schedule stash: "),
+        (["--prefetch-pin", "auto"], "--prefetch-pin auto: pins tie gathers"),
+        (["--prefetch-pin", "hn=moe.wi_0"], "--prefetch-pin hn=moe.wi_0: "),
+        (["--dtype", "float32"], "dtype float32: Lineage's expert kernels take bf16 activations only"),
+        (["--experts", "6", "--ep", "4", "--gbs", "16"], "--experts 6 is not a multiple of --ep 4: "),
+        (["--gbs", "4"], "--gbs 4 / --mb 2: 1 row(s) a device a microbatch (fsdp x ep 2): "),
+        (
+            ["--vv", "2", "--layers", "5", "--dense-layers", "2", "--mlp", "512", "--layer-split", "2,1,1,1"],
+            "--layer-split 2,1,1,1: chunk(s) [0] hold dense layers only",
+        ),
+    )
+    for extra, want in cases:
+      with self.subTest(extra=extra):
+        with self.assertRaisesRegex(
+            ValueError, "--batch-split runs Lineage's layers .*cannot run this: .*" + re.escape(want)
+        ):
+          dsp.build(ap.parse_args(args + extra))
+        if {"--cp", "--stash", "--experts", "--gbs"} & set(extra):
+          continue  # (split_layers takes no cp, stash policy, experts % ep or odd rows a device either)
+        p = dsp.build(ap.parse_args(args + extra + ["--batch-split-impl", "native"]))
+        if "--layer-split" in extra:  # its chunk of dense layers alone runs unsplit: nothing to split
+          self.assertEqual([pr.split for pr in p.progs], [False, True, True, True])
+    # (the two ChunkPrograms would refuse, here before anything is built: nothing probed, no program made)
+    with (
+        mock.patch.object(dsp, "offload_answers", side_effect=AssertionError("probed")),
+        mock.patch.object(ds_ep, "ChunkPrograms", side_effect=AssertionError("built")),
+    ):
+      for extra, _ in cases[-2:]:
+        self.assertRaises(ValueError, dsp.build, ap.parse_args(args + extra))
+    with self.assertRaisesRegex(ValueError, "--routing random") as e:
+      dsp.build(
+          ap.parse_args(
+              args
+              + [
+                  "--routing",
+                  "random",
+                  "--shard-mode",
+                  "auto",
+                  "--prefetch-pin",
+                  "auto",
+                  "--dtype",
+                  "float32",
+                  "--gbs",
+                  "4",
+              ]
+          )
+      )
+    for want in (
+        "--routing random",
+        "--shard-mode auto",
+        "--prefetch-pin auto",
+        "bf16 activations",
+        "--gbs 4 / --mb 2",
+        "(off TPU, --batch-split-impl native runs ds_ep.split_layers)",
+    ):
+      self.assertIn(want, str(e.exception))
+    with self.assertRaisesRegex(ValueError, "--routing random") as e:  # a one-device stage in the same message
+      dsp.build(ap.parse_args(args + ["--ep", "1", "--routing", "random"]))
+    for want in ("--routing random", "--fsdp 1 --ep 1: a one-device stage"):
+      self.assertIn(want, str(e.exception))
+    # A hand-built namespace's prefetch_pin None is off, as Pipeline reads it.
+    hand = ap.parse_args(args)
+    hand.prefetch_pin = None
+    self.assertTrue(dsp.build(hand).scfg.lineage_split)
+    # What picks among ds_ep's own layer kernels is accepted and named (main warns of each): Lineage's splash is
+    # base-2 always, so --sa-base2-exp off is one (ds_ep_lineage.IGNORED_MODEL_FIELDS), on is not.
+    a = ap.parse_args(args + ["--sa-base2-exp", "off", "--expert-weights", "sliced", "--wi-tiling", *["128"] * 9])
+    p = dsp.build(a)
+    self.assertEqual((p.scfg.lineage_split, p.scfg.model.sa_use_base2_exp), (True, False))
+    self.assertNotIn("expert_weights=sliced", p.summary())  # no megablox reads anything under Lineage
+    self.assertEqual(
+        dsp.lineage_ignored(a),
+        [
+            "--gmm-impl ragged_dot",
+            f"--wi-tiling {' '.join(['128'] * 9)}",
+            "--ragged-sort off",
+            "--expert-weights sliced",
+            "--attn reference",
+            "--sa-base2-exp off",
+        ],
+    )
+    self.assertNotIn(
+        "--sa-base2-exp on",
+        dsp.lineage_ignored(ap.parse_args(args + ["--sa-base2-exp", "on", "--attn", "tokamax_splash"])),
+    )
+    for other in (TINY_ARGS, args + ["--batch-split-impl", "native"]):
+      self.assertEqual(dsp.lineage_ignored(ap.parse_args(list(other) + ["--sa-base2-exp", "off"])), [])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+      dsp.main(args + ["--sa-base2-exp", "off", "--dry-run"])
+    self.assertIn("warning: --sa-base2-exp off: not used by --batch-split on Lineage's layers", out.getvalue())
+    self.assertIn("warning: --gmm-impl ragged_dot: not used by --batch-split on Lineage's layers", out.getvalue())
+
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_parity_build(self):
+    """ds_ep_parity's --batch-split runs Lineage's layers by default: its build routes top-k on Explicit stage meshes
+    there (the port check's pipeline; the monolith's random routing is refused, so main skips it) and passes
+    --lineage-capacity-factor on; --batch-split-impl native (off TPU) keeps ds_ep.split_layers' random routing and
+    auto shard mode.  Its --ladder leaves out the stash rungs under batch split, and builds each rung with
+    --pair-stages only where it is interleaved's (any other schedule refuses it); two rungs whose stages' Lineage
+    SparseCore answers differ do not run the same programs (programs_of)."""
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par
+
+    names = lambda **kw: [":".join(r.values()) for r in par.parse_rungs(par.RUNGS, 2, 8, 2, **kw)]
+    self.assertEqual(len(names()), 6)
+    self.assertEqual(
+        names(batch_split=True), ["circular:search:none", "circular:timed:none", "v:search:none", "v:timed:none"]
+    )
+    # ... as main hands them to ladder: --pair-stages reaches the interleaved rung's build only
+    built = []
+
+    def build(preset, random_routing, **kw):
+      built.append((kw["schedule"], kw.get("pair_stages")))
+      raise RuntimeError("built")
+
+    with (
+        mock.patch.object(dsp, "lineage_missing", lambda a: None),
+        mock.patch.object(dsp, "lineage_off_tpu", lambda a, devices=None: None),
+        mock.patch.object(par, "build", build),
+    ):
+      for rungs, want in (
+          ("circular:search:none,circular:interleaved:none", ("search", None)),
+          ("circular:interleaved:none,circular:search:none", ("interleaved", "1")),
+      ):
+        built.clear()
+        with self.subTest(rungs=rungs), contextlib.redirect_stdout(io.StringIO()):
+          with self.assertRaisesRegex(RuntimeError, "built"):
+            par.main(
+                ["--preset", "tiny4", "--gbs", "32", "--batch-split", "--ladder", "--skip-port", "--pair-stages", "1"]
+                + ["--rungs", rungs]
+            )
+          self.assertEqual(built, [want])
+    with lineage_stand_in():
+      ps = [
+          pipe(lineage_split_scfg(), n_micro=2, global_batch=16, stage_lineage_sparsecore=sc)
+          for sc in ((False, True), (False, True), (False, False))
+      ]
+      self.assertEqual([par.programs_of(q) == par.programs_of(ps[0]) for q in ps], [True, True, False])
+    # (tiny is a model Lineage builds: bf16, D 256, top-k of all 8 experts)
+    p = par.build("tiny", random_routing=False, topk=8, batch_split=True, gbs=16, lineage_capacity_factor=3.0)
+    self.assertEqual(
+        (p.scfg.lineage_split, p.scfg.random_routing, p.scfg.shard_mode, p.scfg.lineage_capacity_factor),
+        (True, False, "explicit", 3.0),
+    )
+    self.assertEqual(
+        par.build("tiny", random_routing=False, topk=8, batch_split=True, gbs=16).scfg.lineage_capacity_factor,
+        ds_ep_lineage.CAPACITY_FACTOR,
+    )
+    with self.assertRaisesRegex(ValueError, "--routing random: Lineage routes top-k only"):
+      par.build("tiny", random_routing=True, batch_split=True, gbs=16)
+    q = par.build("tiny", random_routing=True, batch_split=True, batch_split_impl="native", gbs=16)
+    self.assertEqual((q.scfg.lineage_split, q.scfg.random_routing, q.scfg.shard_mode), (False, True, "auto"))
+    r = par.build("tiny", random_routing=False, topk=8)  # unsplit: as ever
+    self.assertEqual((r.scfg.batch_split, r.scfg.random_routing, r.scfg.shard_mode), (False, False, "auto"))
+
+  def test_parity_main_needs_a_check(self):
+    """ds_ep_parity's main fails, not ALL PASS, when its flags leave nothing to compare: --skip-port under
+    --batch-split on Lineage's layers (no monolith phase: it routes at random), or with --skip-monolith; a --ladder
+    whose rungs are all skipped (pair stages on a schedule other than interleaved; a stash rung under --batch-split,
+    which main hands to the ladder), or of one rung with no reference.  Nothing is built (Lineage's presence
+    stubbed: the check comes before), and as nothing would run Lineage's layers there, these CPU devices are not
+    refused either (test_main_needs_a_tpu)."""
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par
+
+    ladder = ["--preset", "tiny", "--ladder", "--rungs"]
+    cases = (
+        (["--preset", "tiny", "--gbs", "16", "--batch-split", "--skip-port"], None),
+        (["--preset", "tiny", "--skip-port", "--skip-monolith"], None),
+        (ladder + ["circular:search:none:1"], "skipping rung circular:search:none:1: only interleaved pairs"),
+        (
+            ladder + ["circular:stash:lite", "--gbs", "16", "--batch-split", "--batch-split-impl", "native"],
+            "skipping rung circular:stash:lite: batch split runs the recompute programs only",
+        ),
+        (ladder + ["circular:search:none", "--skip-port", "--skip-monolith"], None),
+    )
+    with (
+        mock.patch.object(dsp, "lineage_missing", lambda a: None),
+        mock.patch.object(par, "build", side_effect=AssertionError("built")),
+    ):
+      for argv, note in cases:
+        with self.subTest(argv=argv):
+          out = io.StringIO()
+          with contextlib.redirect_stdout(out), self.assertRaisesRegex(SystemExit, "^ds_ep_parity: nothing checked"):
+            par.main(argv)
+          self.assertNotIn("ALL PASS", out.getvalue())
+          if note:
+            self.assertIn(note, out.getvalue())
+    with contextlib.redirect_stdout(io.StringIO()):
+      for results, code in (([True, True], 0), ([True, False], 1)):
+        with self.assertRaises(SystemExit) as e:
+          par.finish(results)
+        self.assertEqual(e.exception.code, code)
+
+  def test_main_needs_lineage(self):
+    """main stops before anything is built when Lineage does not import (naming what it misses), but for a dry run,
+    which compiles nothing and only warns; on the native impl it says nothing."""
+    args = TINY_ARGS + ["--gbs", "8", "--batch-split"]
+
+    def missing():
+      raise ImportError(
+          "ds_ep_lineage could not import MaxText's Lineage stack (maxtext.experimental.lineage): No module named "
+          "'typeguard' -- a module it imports is missing"
+      )
+
+    with mock.patch.object(ds_ep_lineage, "import_lineage", missing):
+      self.assertIn("'typeguard'", dsp.lineage_missing(dsp.make_parser().parse_args(args)))
+      self.assertIsNone(dsp.lineage_missing(dsp.make_parser().parse_args(TINY_ARGS)))
+      with self.assertRaisesRegex(
+          SystemExit,
+          r"--batch-split: ds_ep_lineage could not import MaxText's Lineage stack .*'typeguard'.*"
+          r"\(off TPU, --batch-split-impl native runs without it\)$",
+      ):
+        dsp.main(args)
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        dsp.main(args + ["--dry-run"])
+      self.assertIn("warning: --batch-split: ds_ep_lineage could not import MaxText's Lineage stack", out.getvalue())
+      self.assertIn("batch_split=lineage", out.getvalue())
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        dsp.main(args + ["--batch-split-impl", "native", "--dry-run"])
+      self.assertNotIn("warning:", out.getvalue())
+      self.assertNotIn("Lineage stack", out.getvalue())
+
+  def test_main_needs_a_tpu(self):
+    """Lineage's kernels have no CPU path: on this process's CPU devices main stops --batch-split on Lineage's layers
+    before anything is built, naming the devices and --batch-split-impl native, but for a dry run, which only warns
+    (lineage_off_tpu).  It asks only after init_distributed, never in lineage_missing's gate before it: asking
+    initializes the backend, which jax.distributed.initialize refuses to follow (every --distributed run on Lineage's
+    layers would stop there).  ds_ep_parity stops where something would run them -- its port phase, --ladder -- and
+    --skip-port alone still checks nothing (test_parity_main_needs_a_check).  Lineage's presence stubbed (else
+    lineage_missing stops them first)."""
+    if {d.platform for d in jax.devices()} != {"cpu"}:
+      self.skipTest("on CPU devices (JAX_PLATFORMS=cpu)")
+    ap = dsp.make_parser()
+    args = TINY_ARGS + ["--gbs", "8", "--batch-split"]
+    self.assertRegex(
+        dsp.lineage_off_tpu(ap.parse_args(args)),
+        r"^Lineage's layers run TPU kernels only .*, and this "
+        r"process's devices are cpu ones \(--batch-split-impl "
+        r"native runs here\)$",
+    )
+    tpu = types.SimpleNamespace(platform="tpu", device_kind="TPU7x")
+    self.assertIsNone(dsp.lineage_off_tpu(ap.parse_args(args), [tpu] * 8))
+    self.assertIn("cpu ones", dsp.lineage_off_tpu(ap.parse_args(args), [tpu] * 7 + jax.devices()[:1]))
+    for other in (TINY_ARGS, args + ["--batch-split-impl", "native"]):  # Lineage's layers do not run
+      self.assertIsNone(dsp.lineage_off_tpu(ap.parse_args(list(other))))
+    want = r"^--batch-split: Lineage's layers run TPU kernels only .*\(--batch-split-impl native runs here\)$"
+    with mock.patch.object(dsp, "lineage_missing", lambda a: None):
+      with mock.patch.object(dsp, "build", side_effect=AssertionError("built")):
+        with self.assertRaisesRegex(SystemExit, want):
+          dsp.main(args)
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        dsp.main(args + ["--dry-run"])
+      self.assertIn("warning: --batch-split: Lineage's layers run TPU kernels only", out.getvalue())
+      self.assertIn("batch_split=lineage", out.getvalue())  # (the plan, as ever)
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        dsp.main(args + ["--batch-split-impl", "native", "--dry-run"])
+      self.assertNotIn("TPU kernels only", out.getvalue())
+      calls = []
+      with (
+          mock.patch.object(dsp, "init_distributed", lambda: calls.append("init")),
+          mock.patch.object(dsp, "lineage_off_tpu", lambda a, devices=None: calls.append("tpu")),
+          mock.patch.object(dsp, "build", side_effect=AssertionError("built")),
+      ):
+        with self.assertRaisesRegex(AssertionError, "built"):
+          dsp.main(args + ["--distributed"])
+      self.assertEqual(calls, ["init", "tpu"])  # (asked after init_distributed: asking initializes the backend)
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par
+
+    with (
+        mock.patch.object(dsp, "lineage_missing", lambda a: None),
+        mock.patch.object(par, "build", side_effect=AssertionError("built")),
+    ):
+      for argv in (
+          ["--preset", "tiny", "--gbs", "16", "--batch-split"],
+          ["--preset", "tiny", "--gbs", "16", "--batch-split", "--ladder", "--skip-port"],
+      ):
+        with (
+            self.subTest(argv=argv),
+            self.assertRaisesRegex(
+                SystemExit, r"^ds_ep_parity --batch-split: Lineage's " r"layers run TPU kernels only .*cpu ones"
+            ),
+        ):
+          par.main(argv)
+
+  def test_flags_where_lineage_does_not_run(self):
+    """lineage_ignored's other direction: --lineage-capacity-factor where Lineage's layers do not run (unsplit, or
+    --batch-split-impl native) and --batch-split-impl native without --batch-split are named (lineage_unused), at
+    ds_ep_pipeline's defaults only where the caller knows them given (ds_ep_parity's --lineage-capacity-factor,
+    whose default is None), and main and ds_ep_parity's main warn of each; and --float32-gate-logits on, which
+    Lineage's layers apply in part only (fp32 selection, the router kernel rounded to bf16), is named on them alone
+    (lineage_partial)."""
+    ap = dsp.make_parser()
+    split = TINY_ARGS + ["--gbs", "8", "--batch-split"]
+    cf, native = ["--lineage-capacity-factor", "5"], ["--batch-split-impl", "native"]
+    cf2, impl = ["--lineage-capacity-factor", "2"], ["--batch-split-impl", "lineage"]  # (the defaults)
+    for argv, want in (
+        (TINY_ARGS + cf, ["--lineage-capacity-factor 5: not used without --batch-split"]),
+        (split + native + cf, ["--lineage-capacity-factor 5: not used by --batch-split-impl native"]),
+        (TINY_ARGS + native, ["--batch-split-impl native: not used without --batch-split"]),
+        (
+            TINY_ARGS + native + cf,
+            [
+                "--lineage-capacity-factor 5: not used without --batch-split",
+                "--batch-split-impl native: not used without --batch-split",
+            ],
+        ),
+        (split + cf, []),
+        (split, []),
+        (split + native, []),
+        (TINY_ARGS, []),
+        (TINY_ARGS + cf2, []),
+        (TINY_ARGS + impl, []),
+    ):  # (main's defaults: not told apart)
+      with self.subTest(argv=argv[len(TINY_ARGS) :]):
+        self.assertEqual([line.split(" (")[0] for line in dsp.lineage_unused(ap.parse_args(argv))], want)
+    for argv, given, want in (
+        (TINY_ARGS + cf2, {"lineage_capacity_factor"}, ["--lineage-capacity-factor 2: not used without --batch-split"]),
+        (
+            split + native + cf2,
+            {"lineage_capacity_factor"},
+            ["--lineage-capacity-factor 2: not used by --batch-split-impl native"],
+        ),
+        (TINY_ARGS + impl, {"batch_split_impl"}, ["--batch-split-impl lineage: not used without --batch-split"]),
+        (split + cf2, {"lineage_capacity_factor"}, []),
+    ):  # (read there)
+      with self.subTest(argv=argv[len(TINY_ARGS) :], given=given):
+        self.assertEqual([line.split(" (")[0] for line in dsp.lineage_unused(ap.parse_args(argv), given)], want)
+    f32 = ["--float32-gate-logits", "on"]
+    self.assertEqual(
+        [line.split(":")[0] for line in dsp.lineage_partial(ap.parse_args(split + f32))], ["--float32-gate-logits on"]
+    )
+    self.assertIn("rounded to bf16", dsp.lineage_partial(ap.parse_args(split + f32))[0])
+    for argv in (split, TINY_ARGS + f32, split + native + f32):
+      self.assertEqual(dsp.lineage_partial(ap.parse_args(argv)), [])
+    with mock.patch.object(dsp, "lineage_missing", lambda a: None):
+      for argv, want in (
+          (TINY_ARGS + cf, "warning: --lineage-capacity-factor 5: not used without --batch-split"),
+          (TINY_ARGS + native, "warning: --batch-split-impl native: not used without --batch-split"),
+          (
+              split + f32,
+              "warning: --float32-gate-logits on: on Lineage's layers only the expert " "selection runs in fp32",
+          ),
+      ):
+        with self.subTest(main=argv[len(TINY_ARGS) :]):
+          out = io.StringIO()
+          with contextlib.redirect_stdout(out):
+            dsp.main(argv + ["--dry-run"])
+          self.assertIn(want, out.getvalue())
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par
+
+    with mock.patch.object(par, "build", side_effect=RuntimeError("built")):
+      for argv, want in (
+          (cf, "--lineage-capacity-factor 5: not used without --batch-split"),
+          (cf2, "--lineage-capacity-factor 2: not used without --batch-split"),  # (given: told apart)
+          (
+              ["--batch-split", "--gbs", "16"] + native + cf,
+              "--lineage-capacity-factor 5: not used by --batch-split-impl native",
+          ),
+          (native, "--batch-split-impl native: not used without --batch-split"),
+      ):
+        with self.subTest(parity=argv):
+          out = io.StringIO()
+          with contextlib.redirect_stdout(out), self.assertRaisesRegex(RuntimeError, "built"):
+            par.main(["--preset", "tiny"] + argv)
+          self.assertIn(f"warning: {want}", out.getvalue())
+
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_parity_ladder_sparsecore_switch(self):
+    """ds_ep_parity --ladder on Lineage's layers: a rung pair whose chunks' stages' Lineage SparseCore answers differ
+    -- circular:timed -> v:search on a slice whose stage 0 offloads nothing, as a TPU7x-8's, moves chunks 2 and 3
+    across -- runs those chunks' SparseCore regions as TensorCore code on one side only: held to TOL_SC (the cosine
+    and worst leaf ds_ep_lineage_test holds that switch to), not TOL_RUNG, as ladder hands compare_rungs the moved
+    chunks (sparsecore_moves).  A leaf 1.05e-3 apart, the switch's measured worst, passes there and fails at
+    TOL_RUNG.  The ladder runs on stand-in pipelines with their loss and gradients stubbed (nothing compiled but the
+    weight gathers)."""
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par
+
+    rng = np.random.default_rng(0)
+    prev = [{"w": rng.standard_normal(256).astype(np.float32)} for _ in range(4)]
+    noise = rng.standard_normal(256)
+    got = [
+        prev[0],
+        prev[1],
+        {"w": (prev[2]["w"] + 1.05e-3 * np.linalg.norm(prev[2]["w"]) * noise / np.linalg.norm(noise)).astype(np.float32)},
+        prev[3],
+    ]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+      self.assertFalse(par.compare_rungs("rungs", 2.0, 2.0, got, prev, same=False, strict=False))
+      self.assertTrue(par.compare_rungs("rungs", 2.0, 2.0, got, prev, same=False, strict=False, moved=[2, 3]))
+      self.assertFalse(
+          par.compare_rungs(
+              "rungs",
+              2.0,
+              2.0,
+              [prev[0], prev[1], {"w": 1.05 * prev[2]["w"]}, prev[3]],
+              prev,
+              same=False,
+              strict=False,
+              moved=[2, 3],
+          )
+      )  # 5e-2: outside it too
+    self.assertIn("PASS (within the SparseCore switch's tolerance, TOL_SC: chunk(s) [2, 3]", out.getvalue())
+    self.assertEqual(out.getvalue().count("FAIL"), 2)
+    with lineage_stand_in():
+
+      def build(preset, random_routing, **kw):
+        p = pipe(
+            lineage_split_scfg(),
+            n_micro=2,
+            global_batch=16,
+            placement=kw["placement"],
+            schedule=kw["schedule"],
+            stage_lineage_sparsecore=(False, True),
+        )
+        p.init = lambda key: (p.params_from_chunks(host_weights(p)), None, None)
+        return p
+
+      grads = lambda p, params, wc0, batch: (2.0, [[par.to_host(t) for t in ps] for ps in params])
+      with (
+          mock.patch.object(dsp, "lineage_missing", lambda a: None),
+          mock.patch.object(dsp, "lineage_off_tpu", lambda a, devices=None: None),
+          mock.patch.object(par, "build", build),
+          mock.patch.object(par, "mpmd_loss_and_grads", grads),
+          mock.patch.object(par, "compare_rungs", wraps=par.compare_rungs) as cmp,
+      ):
+        for rungs, moved in (("circular:timed:none,v:search:none", [2, 3]), ("v:search:none,v:timed:none", [])):
+          with self.subTest(rungs=rungs):
+            cmp.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
+              par.main(["--preset", "tiny", "--gbs", "16", "--batch-split", "--ladder", "--skip-port", "--rungs", rungs])
+            self.assertEqual(e.exception.code, 0)
+            self.assertEqual(cmp.call_count, 1)
+            self.assertEqual(list(cmp.call_args.kwargs.get("moved", ())), moved)
+
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_refusals(self):
+    """Pipeline refuses stash modes, the stash scheduler and prefetch pins under Lineage's batch split before it
+    builds anything (Lineage's layers keep their own residuals and have no point to tie a gather to); a Lineage
+    chunk refuses a stash policy, a pinned forward and a chunk without a MoE layer itself, naming Lineage."""
+    with lineage_stand_in():
+      for kw, want in (
+          (dict(stash="lite", schedule="stash"), "stash 'lite' / schedule 'stash': a chunk on "),
+          (dict(schedule="stash"), "schedule 'stash': "),
+          (dict(schedule="interleaved", stash="lite"), "stash 'lite': "),
+          (dict(prefetch_pin="hn=moe.wi_0", fsdp_scope="step"), "prefetch_pin 'hn=moe.wi_0': pins tie"),
+          (dict(prefetch_pin="auto"), "prefetch_pin 'auto'"),
+          (dict(modes={(0, 0): "lite"}), "modes: a chunk on "),
+      ):
+        with (
+            self.subTest(**kw),
+            self.assertRaisesRegex(
+                ValueError, "batch_split on Lineage's layers .*cannot run " "this: " + re.escape(want)
+            ),
+        ):
+          pipe(lineage_scfg(fsdp_collectives="xla"), n_micro=4, global_batch=32, **kw)
+      p = pipe(lineage_scfg(fsdp_collectives="xla"), n_micro=2, global_batch=16, fsdp_scope="step")
+      self.assertEqual(p.pins, {})
+      with self.assertRaisesRegex(ValueError, "on Lineage's layers .*recompute programs only"):
+        p.progs[0].build_stash("lite")
+      with self.assertRaisesRegex(ValueError, "prefetch pins tie points of ds_ep's own layers .* Lineage's layers"):
+        p.progs[0].part("F", pin=(("hn", 0, 0, 0),))
+      sc = lineage_scfg(layers=5)
+      sc = dataclasses.replace(sc, model=sc.model.replace(first_num_dense_layers=2))
+      with self.assertRaises(NotImplementedError) as e:
+        pipe(sc, n_micro=2, global_batch=16, layer_split=(2, 1, 1, 1))
+      self.assertRegex(
+          str(e.exception),
+          r"^chunk 0: batch_split on Lineage's layers \(batch_split_impl 'lineage'\) "
+          r"cannot run a chunk without a MoE layer \(",
+      )
+      self.assertNotIn("routed-bias", str(e.exception))  # it names what applies only
+      # An F&B pair of the last chunk's fused program with a backward (a custom order's, under V placement: A&B on
+      # the stage holding chunk 0 and the last) runs two of Lineage's backwards in one program: refused
+      vee = sched.placement(2, 2, "v")
+      streams = [
+          [(0, "F", 0), (0, "F", 1), (3, "F", 0), ((3, "F", 1), (0, "B", 0)), (0, "B", 1)],
+          [(1, "F", 0), (2, "F", 0), (1, "F", 1), (2, "F", 1), (2, "B", 0), (1, "B", 0), (2, "B", 1), (1, "B", 1)],
+      ]
+      order, fuse, _ = sched.merge(streams, vee, sched.COST, n_micro=2)
+      with self.assertRaisesRegex(
+          ValueError,
+          r"F&B pairs of the last chunk's fused program with another chunk's "
+          r"backward \(3F1&0B0\).* leave them out of `fuse`$",
+      ):
+        pipe(lineage_scfg(fsdp_collectives="xla"), n_micro=2, global_batch=16, placement="v", schedule=order, fuse=fuse)
+      # interleaved's steady-state pairs never hold the last chunk's program: every stage pairs
+      q = pipe(
+          lineage_scfg(fsdp_collectives="xla"), n_micro=4, global_batch=32, schedule="interleaved", pair_stages="all"
+      )
+      self.assertEqual({q.place[q.order[j][0]] for j in q.fuse}, {0, 1})
+      self.assertFalse([j for j in q.fuse if q.C - 1 in (q.order[j][0], q.order[j + 1][0])])
+    # and compose, a global-view part beside a pinned one
+    part = lambda name, **kw: ds_ep.Part(name, None, (), (), (), (), **kw)
+    with self.assertRaisesRegex(ValueError, "prefetch pins tie points of ds_ep's own layers, not of a global-view"):
+      ds_ep.compose(p.meshes[0], [part("fwd_c1", global_view=True), part("fwd_c0", pins=(("hn", 0, 0, 0),))], "x")
+
+  def _compare(self, kw, scfg_kw=(), model_kw=()):
+    """The PP=2 x V=2 pipeline `kw` with Lineage's batch split (the stand-in region) against the same pipeline
+    unsplit, from one init and batch: one microbatch loop's reduced gradients, stage sumsqs and loss, and a training
+    step's loss, gradient norm and params (`mode_run`) -> (the split pipeline, the stand-ins)."""
+    sc = tiny_xla(shard_mode="explicit", random_routing=False, **dict(scfg_kw))
+    if model_kw:
+      sc = dataclasses.replace(sc, model=sc.model.replace(**dict(model_kw)))
+    kw = dict(dict(n_stages=2, chunks_per_stage=2, n_micro=2, global_batch=16, seq=256, overlap=True), **kw)
+    with lineage_stand_in() as made:
+      split = dsp.Pipeline(dataclasses.replace(sc, batch_split=True), **kw)
+      self.assertTrue(all(pr.lineage for pr in split.progs))
+      got = mode_run(split, 3, 5, steps=1)
+    want = mode_run(dsp.Pipeline(sc, **kw), 3, 5, steps=1)
+    worst = 0.0
+    for (path, a), (path_b, b) in zip(got["grads"], want["grads"], strict=True):
+      self.assertEqual(path, path_b)
+      e = _rel(a, b)
+      worst = max(worst, e)
+      self.assertLess(e, 1e-5, path)
+    self.assertAlmostEqual(got["loss"], want["loss"], delta=1e-6 * abs(want["loss"]))
+    for k in ("sumsq", "losses", "gnorms"):
+      np.testing.assert_allclose(got[k], want[k], rtol=1e-5, err_msg=k)
+    # AdamW's first step moves each weight by about lr x g / (|g| + eps): a gradient element near eps carries its
+    # fp32 rounding into its step at full size (measured: one of 196608 elements 2.5e-5 apart at lr 1e-3), so the
+    # params are held by the RMS of their difference, 1e-3 of a step's (a lost microbatch moves it by ~lr)
+    for i, (a, b) in enumerate(zip(got["params"], want["params"], strict=True)):
+      rms = float(np.sqrt(np.mean(np.square(a.astype(np.float64) - b))))
+      self.assertLess(rms, 1e-3 * 1e-3, f"params leaf {i}")
+    print(
+        f'lineage stand-in vs unsplit ({kw.get("placement", "circular")}): loss {got["loss"]:.6f} vs '
+        f'{want["loss"]:.6f}, {len(got["grads"])} gradient leaves, worst rel {worst:.3g}'
+    )
+    # each stage's Regions got its capacity factor and its SparseCore answer (no offload on CPU)
+    sc = split.lineage_sparsecore()
+    self.assertEqual(sc, dict.fromkeys(range(split.S), False))
+    self.assertEqual(
+        {(split.meshes.index(r.mesh), r.capacity_factor, r.sparsecore) for r in made.values()},
+        {(s, split.scfg.lineage_capacity_factor, sc[s]) for s in range(split.S)},
+    )
+    return split, made
+
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_programs_match_unsplit(self):
+    """The default plan (breadth, circular, weights per visit) on 8 CPU devices: chunk 0's first forward gathering
+    its own routed experts (self_leaves), forwards / fused last chunks / backwards with another chunk's gathers
+    ('G') and backwards with reduce-scatters ('R') -- mixed programs, the chunk's part at global view and the rest
+    in shard_maps of their own -- chunk 0's embedding, the head, accumulation over the microbatches: with the
+    stand-in region the step is the unsplit pipeline's to fp32 rounding.  Each chunk structure's region traces its
+    two rules once for all its programs."""
+    p, made = self._compare({})
+    descs = [desc for _, desc in dict.fromkeys(p.dispatched())]
+    shape = lambda d: tuple((k, tuple(sorted(dict(kw)))) for k, kw in d)
+    seen = {shape(d) for d in descs}
+    for want in (
+        (("F", ("self_leaves",)),),
+        (("F", ()), ("G", ("leaves", "other"))),
+        (("A", ()), ("G", ("leaves", "other"))),
+        (("A", ("acc",)), ("G", ("leaves", "other"))),
+        (("B", ()), ("R", ("leaves", "other"))),
+        (("B", ("acc",)), ("R", ("leaves", "other"))),
+        (("B", ("acc",)), ("G", ("leaves", "other"))),
+    ):
+      self.assertIn(want, seen)
+    for c, desc in dict.fromkeys(p.dispatched()):
+      parts = [p.progs[c].part(k, **dict(kw)) for k, kw in desc]
+      self.assertEqual([pt.global_view for pt in parts], [k in "FBA" for k, _ in desc], desc)
+    self.assertEqual([dict(r.traces) for r in made.values()], [{"fwd": 1, "bwd": 1}] * 2)  # one a stage mesh
+    # a mixed program: the region's rules (nested jits) and the gather's shard_map side by side at its top level
+    c, desc = next((c, d) for c, d in dict.fromkeys(p.dispatched()) if [k for k, _ in d] == ["B", "R"])
+    top = collections.Counter(
+        e.primitive.name for e in p.progs[c].program(desc).trace(*p._desc_avals(c, desc)).jaxpr.eqns
+    )
+    self.assertGreaterEqual(top["shard_map"], 1)
+    self.assertGreaterEqual(top["jit"] + top["pjit"], 2)
+    # the fixed fused programs of a Lineage chunk are the composed ones
+    pr, other = p.progs[1], p.chunks[2]
+    self.assertIs(
+        pr.bwd_reduce(other, accumulate=True), pr.program((ds_ep.pdesc("B", acc=True), ds_ep.pdesc("R", other=other)))
+    )
+    self.assertIs(
+        pr.fwd_prefetch(other, (0, 1)), pr.program((ds_ep.pdesc("F"), ds_ep.pdesc("G", other=other, leaves=(0, 1))))
+    )
+    self.assertIs(
+        p.progs[0].fwd_self_prefetch(p.routed_leaves),
+        p.progs[0].program((ds_ep.pdesc("F", self_leaves=p.routed_leaves),)),
+    )
+    self.assertIs(pr.bwda_reduce_self(2), pr.program((ds_ep.pdesc("B", acc=True, rs_self=2),)))
+
+  @pytest.mark.scheduled_only
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_programs_match_unsplit_v_dense(self):
+    """V placement (the last backward of each stage folds its own reduce-scatter: rs_self), two dense layers in
+    chunk 0 (the region runs them first) and the fused last chunk recomputed (remat_fused_last): the unsplit step
+    to fp32 rounding."""
+    p, _ = self._compare(
+        dict(placement="v"),
+        scfg_kw=dict(layers=6, remat_fused_last=True),
+        model_kw=dict(first_num_dense_layers=2, mlp_dim=384),
+    )
+    self.assertTrue(p.rs_self)
+    self.assertEqual(p.chunks[0].dense, 2)
+    rs = [d for _, d in dict.fromkeys(p.dispatched()) if "rs_self" in dict(d[0][1])]
+    self.assertTrue(rs)
+    # the recompute is there (the values are the same without it): the fused last chunk's programs hold the region
+    # under jax.checkpoint, the other chunks' do not
+    with lineage_stand_in():
+      for op in [o for o in p.ops() if o.desc is not None]:
+        j = _program_jaxpr(p, op)
+        n = _count_eqns(j, "remat2") + _count_eqns(j, "checkpoint")  # (jax 0.11 names it remat2 in a VJP)
+        self.assertEqual(n > 0, op.c == p.C - 1, (op.c, op.desc, n))
+
+  @pytest.mark.scheduled_only
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_programs_match_unsplit_pairs(self):
+    """Interleaved 1F1B with F&B pairs on every stage: one program runs one chunk's forward and another's
+    backward, two global-view parts side by side in one jit (no pair holds the last chunk's fused program:
+    test_refusals) -- the unsplit step to fp32 rounding."""
+    p, _ = self._compare(dict(schedule="interleaved", n_micro=4, global_batch=32, pair_stages="all"))
+    self.assertTrue(p.fuse)
+    pairs = [d for _, d in dict.fromkeys(p.dispatched()) if [k for k, _ in d][:2] in (["F", "B"], ["B", "F"])]
+    self.assertTrue(pairs, list(dict.fromkeys(p.dispatched())))
+
+  @pytest.mark.scheduled_only
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_legacy_loops(self):
+    """The fixed programs of a Lineage chunk -- fwd / bwd / bwda / fb / fba, global-view jits of their own (the step
+    loop composes parts instead), and fwd_prefetch / fwd_self_prefetch / bwd_reduce / bwda_reduce_self, the composed
+    ones -- under the driver's two legacy loops (circular search plan, weights a step) give the step loop's loss,
+    reduced gradients and stage sumsqs bit for bit: without the fusion plan (each op one part) and with it.  Without
+    it the step is also the unsplit pipeline's to fp32 rounding (with it: _compare)."""
+    kw = dict(n_stages=2, chunks_per_stage=2, n_micro=2, global_batch=16, seq=256, schedule="search")
+    # (unreduced accumulators never reach the host: reduced by the stages' own programs)
+    red = lambda p, out: ([p.stages[s].reduce(out[0][s]) for s in range(p.S)], out[1])
+    for overlap in (False, True):
+      with self.subTest(overlap=overlap), lineage_stand_in():
+        p = dsp.Pipeline(lineage_split_scfg(), overlap=overlap, **kw)
+        params, _, wc0 = p.init(jax.random.key(2))
+        batch = p.synthetic_batch(4)
+        if overlap:
+          got, want = (
+              p.loss_and_grads_overlap(params, wc0, batch),
+              legacy_loss_and_grads_overlap(p, params, wc0, batch),
+          )
+          self.assertTrue(p.rs_at and p.pf)  # the plan folds gathers and reduce-scatters
+        else:
+          got, want = red(p, p.loss_and_grads(params, batch)), red(p, legacy_loss_and_grads(p, params, batch))
+        assert_bitwise(self, got, want, f"overlap={overlap}")
+        print(
+            f"lineage stand-in, legacy loops, overlap={overlap}: {len(jax.tree.leaves(got))} leaves bitwise, "
+            f"loss {float(jnp.sum(got[-1])):.6f}"
+        )
+      if not overlap:
+        up = dsp.Pipeline(tiny_xla(shard_mode="explicit", random_routing=False), overlap=False, **kw)
+        ref = red(up, up.loss_and_grads(up.init(jax.random.key(2))[0], up.synthetic_batch(4)))  # the same init
+        loss, ref_loss = float(jnp.sum(got[1])), float(jnp.sum(ref[1]))
+        self.assertAlmostEqual(loss, ref_loss, delta=1e-6 * abs(ref_loss))
+        for s in range(p.S):
+          for a, b in zip(jax.tree.leaves(got[0][s][0]), jax.tree.leaves(ref[0][s][0]), strict=True):
+            self.assertLess(_rel(a, b), 1e-5)
+          np.testing.assert_allclose(float(got[0][s][1]), float(ref[0][s][1]), rtol=1e-5)
+
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_sparsecore_answers(self):
+    """Each stage's answer for Lineage's SparseCore regions is the pipeline's, asked as the FSDP question is (over
+    the whole stage, offload_answers: agreed across processes, the device rule where a probe fails) unless
+    stage_lineage_sparsecore gives it: the summary reads it (probing nothing), each chunk's ChunkPrograms carries
+    its stage's, and its Region gets it with the capacity factor when a program traces.  libtpu's answer is mocked
+    here: stage 1 (devices 4-7) offloads."""
+    stage1 = lambda mesh, axes=None: 4 in {d.id for d in mesh.devices.flat}
+    with lineage_stand_in() as made:
+      with mock.patch.object(ds_ep, "sparsecore_offload_available", side_effect=stage1) as probe:
+        p = pipe(lineage_split_scfg(lineage_capacity_factor=3.0), n_micro=2, global_batch=16)
+        self.assertEqual(
+            sorted((p.meshes.index(c.args[0]), c.args[1]) for c in probe.call_args_list), [(0, ds_ep.FE), (1, ds_ep.FE)]
+        )
+        self.assertEqual(p.lineage_sparsecore(), {0: False, 1: True})
+        self.assertEqual([pr.lineage_sc for pr in p.progs], [False, True, False, True])
+        self.assertIn(
+            "EP collectives: Lineage's own (on SparseCore on stage [1]; as TensorCore code on stage [0], "
+            "where libtpu offloads no collective)",
+            p.summary(),
+        )
+        for c in (0, 1):
+          desc = (ds_ep.pdesc("F"),)
+          p.progs[c].program(desc).trace(*p._desc_avals(c, desc))
+        self.assertEqual(probe.call_count, 2)  # neither the summary nor a program probes again
+      self.assertEqual(
+          sorted((p.meshes.index(r.mesh), r.capacity_factor, r.sparsecore) for r in made.values()),
+          [(0, 3.0, False), (1, 3.0, True)],
+      )
+      with mock.patch.object(ds_ep, "sparsecore_offload_available", side_effect=AssertionError("probed")):
+        q = pipe(lineage_split_scfg(), n_micro=2, global_batch=16, stage_lineage_sparsecore=(True, False))
+        self.assertEqual(q.lineage_sparsecore(), {0: True, 1: False})
+        with self.assertRaisesRegex(ValueError, r"stage_lineage_sparsecore: a bool per stage \(2\)"):
+          pipe(lineage_split_scfg(), n_micro=2, global_batch=16, stage_lineage_sparsecore=(True,))
+      # a probe that fails answers by the device rule (CPU devices: no offload), saying why
+      with mock.patch.object(ds_ep, "sparsecore_offload_available", side_effect=RuntimeError("no probe here")):
+        q = pipe(lineage_split_scfg(), n_micro=2, global_batch=16)
+      self.assertEqual(q.lineage_sparsecore(), {0: False, 1: False})
+      self.assertIn("its libtpu probe failed (RuntimeError: no probe here)", q.offloads[(1, ds_ep.FE)][1])
+      # EP collectives 'auto' at EP 2: on Lineage's layers, which run their own, ds_ep's flavour is not asked
+      # ('xla', unused), whatever libtpu would say
+      with mock.patch.object(ds_ep, "sparsecore_offload_available", side_effect=stage1) as probe:
+        q = pipe(lineage_split_scfg(ep_collectives="auto"), n_micro=2, global_batch=16)
+      self.assertEqual(sorted({c.args[1] for c in probe.call_args_list}), [ds_ep.FE])
+      self.assertEqual([c.ep_collectives for c in q.stage_scfg], ["xla", "xla"])
+    with mock.patch.object(ds_ep, "sparsecore_offload_available", side_effect=stage1) as probe:
+      r = pipe(tiny_xla(ep_collectives="auto"), n_micro=2, global_batch=16)  # unsplit: asked as ever
+    self.assertIn(ds_ep.EP_AXIS, {c.args[1] for c in probe.call_args_list})
+    self.assertEqual([c.ep_collectives for c in r.stage_scfg], ["ppermute", "xla"])
+    # not on Lineage's layers: nothing asked or kept
+    with mock.patch.object(ds_ep, "sparsecore_offload_available", side_effect=AssertionError):
+      for sc in (tiny_xla(**NATIVE_SPLIT), tiny_xla()):
+        r = pipe(sc, n_micro=2, global_batch=16)
+        self.assertEqual((r.lineage_sparsecore(), {pr.lineage_sc for pr in r.progs}), ({}, {None}))
+
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_compiler_options(self):
+    """Every program of a Lineage chunk compiles with both option sets it needs -- ds_ep's barrier-keeping one
+    (pin_compiler_options: Lineage orders its phases with program_order's optimization barriers) and Lineage's
+    (ds_ep_lineage.compiler_options: its splash dkv kernel's scoped VMEM) -- the dispatched ones, mixed (its part
+    beside another chunk's gather or reduce-scatter) or not, and the fixed fwd / bwd / bwda / fb / fba.  Both are
+    None off TPU, so mocked here."""
+    keep, lin = {"xla_keep_barriers": "true"}, {"xla_keep_barriers": "true", "xla_scoped_vmem": "65536"}
+    with (
+        lineage_stand_in(),
+        mock.patch.object(ds_ep, "pin_compiler_options", lambda mesh: dict(keep)),
+        mock.patch.object(ds_ep_lineage, "compiler_options", lambda mesh: dict(lin)),
+    ):
+      p = pipe(lineage_split_scfg(), n_micro=2, global_batch=16)
+      lowering = lambda prog, c, desc: prog.trace(*p._desc_avals(c, desc)).lower()._lowering
+      if not hasattr(lowering(p.progs[0].fwd, 0, (ds_ep.pdesc("F"),)), "_compiler_options_kvs"):
+        self.skipTest(f"jax {jax.__version__} keeps a lowering's compiler options elsewhere")
+      progs = [(p.progs[c].program(desc), c, desc) for c, desc in dict.fromkeys(p.dispatched())]
+      self.assertTrue([desc for _, _, desc in progs if len(desc) > 1])  # mixed ones among them
+      for c, pr in enumerate(p.progs):
+        fixed = (
+            (("fb", "A", {}), ("fba", "A", dict(acc=True)))
+            if pr.ch.last
+            else (("fwd", "F", {}), ("bwd", "B", {}), ("bwda", "B", dict(acc=True)))
+        )
+        progs += [(getattr(pr, name), c, (ds_ep.pdesc(kind, **kw),)) for name, kind, kw in fixed]
+      for prog, c, desc in progs:
+        self.assertEqual(dict(lowering(prog, c, desc)._compiler_options_kvs), lin, (c, desc))
 
 
 @testing.needs_devices(4)
