@@ -681,6 +681,45 @@ class MultihostDataloadingTest(parameterized.TestCase):
     multihost_dataloading._terminate_iterator_workers(grain_it)
     self.assertTrue(grain_it._workers[0].terminated)
 
+  def test_remote_iterator_restore_and_set_state_call_start_prefetch(self):
+    """RemoteIterator triggers start_prefetch() after restoring state on the sidecar."""
+    events = []
+
+    class _PrefetchingIter:
+
+      def __init__(self):
+        self.state = None
+
+      def set_state(self, state):
+        self.state = state
+        events.append(("set_state", state))
+
+      def start_prefetch(self):
+        events.append(("start_prefetch", None))
+
+    remote = multihost_dataloading.RemoteIterator.__new__(multihost_dataloading.RemoteIterator)
+    remote.iterator = _PrefetchingIter()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      state_dir = pathlib.Path(tmpdir)
+      (state_dir / f"process_{jax.process_index()}-of-{jax.process_count()}.json").write_text('{"step": 7}')
+      encoded_dir = np.frombuffer(
+          str(state_dir).encode().ljust(multihost_dataloading._MAX_DIRECTORY_BYTES, b"\0"), dtype=np.uint8
+      )
+      dir_arr = mock.MagicMock()
+      dir_arr.addressable_data.return_value = encoded_dir
+      remote.restore_state(dir_arr)
+
+    self.assertEqual(events, [("set_state", {"step": 7}), ("start_prefetch", None)])
+
+    events.clear()
+    idx_words = np.array([42], dtype=np.int64).view(np.int32)
+    idx_arr = mock.MagicMock()
+    idx_arr.addressable_data.return_value = idx_words
+    remote.set_state(idx_arr)
+
+    self.assertEqual(events, [("set_state", {"global_next_index": 42}), ("start_prefetch", None)])
+
 
 if __name__ == "__main__":
   absltest.main()
