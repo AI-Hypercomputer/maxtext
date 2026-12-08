@@ -3364,6 +3364,48 @@ class Split:
     return tuple(groups[g][i] for g, i in self.kept)
 
 
+def _crossing_in_order_of(sp, first):
+  """`sp`, an in-place W's cut (ChunkPrograms.build_split(True)), with its crossing set in the order of `first`'s (the
+  first write's cut), where the two cuts' I compute the same crossing values but list them in another order --
+  split_jaxpr orders the crossing set by W's first reads, and the accumulating W can read the values the first
+  write's W reads in another order (its dW runs gpu_kernels.ragged_dw, which reads the group sizes to clamp them
+  before it reads the rows; the first write's runs tokamax's dot) -- so that build_split still finds the two I one
+  program.  I's crossing outputs and W's crossing inputs move together, so `sp` computes what it did.  A value is
+  matched by the equation that defines it (the two I's equations alike, position by position); else `sp` as it is."""
+  ia, ib = first.i_jaxpr, sp.i_jaxpr
+  n = len(first.crossing_local)
+  if len(sp.crossing_local) != n or len(ia.eqns) != len(ib.eqns) or len(ia.outvars) != len(ib.outvars):
+    return sp
+  k = len(ia.outvars) - n  # I's own outputs (dx) come first, then the crossing set
+
+  def keys(j):
+    at = {v: (-1, i) for i, v in enumerate(j.invars)}  # an input of I
+    for e, eqn in enumerate(j.eqns):
+      for o, v in enumerate(eqn.outvars):
+        at[v] = (e, o)
+    return [None if hasattr(v, "val") else at.get(v) for v in j.outvars[k:]]  # a Literal has .val
+
+  ka, kb = keys(ia), keys(ib)
+  if None in ka or None in kb or len(set(ka)) != n or set(ka) != set(kb):
+    return sp
+  perm = [kb.index(key) for key in ka]  # the position in sp's crossing set of first's i-th value
+  if perm == list(range(n)):
+    return sp
+
+  def pick(xs):
+    return tuple(xs[p] for p in perm)
+
+  w_in = list(sp.w_jaxpr.invars)
+  return dataclasses.replace(
+      sp,
+      i_jaxpr=ib.replace(outvars=list(ib.outvars[:k]) + [ib.outvars[k + p] for p in perm]),
+      w_jaxpr=sp.w_jaxpr.replace(invars=[w_in[p] for p in perm] + w_in[n:]),
+      crossing_local=pick(sp.crossing_local),
+      crossing_specs=pick(sp.crossing_specs),
+      crossing_avals=pick(sp.crossing_avals),
+  )
+
+
 # `A_log = log A`, A ~ U(A_LOG_RANGE): MaxText's qwen3.py draws A ~ U(0, 16], kept off 0 here.
 A_LOG_RANGE = (1e-9, 16.0)
 
@@ -5204,6 +5246,7 @@ class ChunkPrograms:
       sp = self._cut_backward(acc)
       if acc:  # in-place dW: bwda's own cut, on the first write's I where it is the same program
         first = self.build_split(False)
+        sp = _crossing_in_order_of(sp, first)
         if (
             (sp.kept, sp.i_donate, sp.crossing_local) == (first.kept, first.i_donate, first.crossing_local)
             and len(sp.i_src) == len(first.i_src)

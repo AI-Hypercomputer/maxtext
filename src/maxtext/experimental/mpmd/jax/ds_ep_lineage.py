@@ -172,6 +172,18 @@ def available():
   return True
 
 
+def provenance():
+  """Where Lineage comes from (path and git state) -> dict; {'lineage': None, 'error': ...} without it."""
+  from maxtext.experimental.mpmd.jax import ds_ep_pipeline
+
+  try:
+    lin = import_lineage()
+  except ImportError as e:
+    return {"lineage": None, "error": str(e)}
+  path = os.path.dirname(os.path.abspath(lin.ops.__file__))
+  return {"lineage": {"path": path, **ds_ep_pipeline._git(path)}}
+
+
 # --------------------------------------------------------------- SparseCore switch
 # libtpu offloads collectives to SparseCore only when a program's chips are the whole slice or a solid rectangle
 # away from chip (0,0,0) (ds_ep.sparsecore_offload_available); on any other stage Lineage's forced
