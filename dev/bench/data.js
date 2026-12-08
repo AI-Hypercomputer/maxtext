@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796692675614,
+  "lastUpdate": 1796714465031,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -85847,6 +85847,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Count",
             "value": 372,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "729aaa5dc96770333a804d66ddd9546bc5eacab6",
+          "message": "Add FP8 O/dO/dQ All-to-All quantization for MLA-Aware Hybrid Ulysses (`mla_ulysses_quantize_out_a2a`).\n\nFollow-up to `mla_hybrid_ulysses` ([internal link]). When `mla_hybrid_ulysses=True`\nand static FP8 calibration (`fixed,...`) is configured, enabling opt-in\n`mla_ulysses_quantize_out_a2a=True` (default `False`) halves the ICI\n`all-to-all` payload for Hybrid Ulysses head<->sequence resharding:\n\n- **Forward `O` (`f8e4m3fn`) & backward `dO` (`f8e5m2`)** via\n  `MLA._reshard_hybrid_ulysses_out` (called by `MLA.__call__`,\n  `Hy4Attention.__call__`, and `MingMLA.__call__`): statically quantizes\n  attention output `O` before the `heads -> seq` reshard and backward `dO`\n  before the `seq -> heads` reshard, dequantizing back after the collective.\n- **Backward `dQ` (`f8e5m2`)** via `MLA._reshard_hybrid_ulysses_query` (called\n  inside `mla_query_projection`, keeping all `MLA` subclasses in sync): passes\n  forward `Q` unchanged and statically quantizes backward `dQ` before the\n  `heads -> seq` reshard.\n\n### Changes\n- `src/maxtext/configs/base.yml`, `src/maxtext/configs/types.py`: Register\n  `mla_ulysses_quantize_out_a2a` (default `false`) and validate that it\n  requires `mla_hybrid_ulysses=True` and symmetric positive finite static\n  calibration (`fixed,<max>` or `fixed,-<max>,<max>`) for both\n  `act_quantization_calibration_method` and `bwd_quantization_calibration_method`.\n- `src/maxtext/layers/attention_mla.py`, `src/maxtext/models/hy4.py`,\n  `src/maxtext/models/ming.py`: Add `_reshard_hybrid_ulysses_query` and\n  `_reshard_hybrid_ulysses_out` custom VJP helpers and wire them into\n  `mla_query_projection`, `MLA.__call__`, `Hy4Attention.__call__`, and\n  `MingMLA.__call__`.\n- `tests/unit/mla_hybrid_ulysses_test.py`: Add unit tests verifying config\n  validation, lowered HLO `f8e4m3fn` (`O`) and `f8e5m2` (`dO`, `dQ`)\n  `Sharding` custom-calls + compiled narrowed FP8 `all-to-all` ops, and\n  forward/gradient numerical parity.\n\nPiperOrigin-RevId: 1038744943",
+          "timestamp": "2026-12-08T05:37:06Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/729aaa5dc96770333a804d66ddd9546bc5eacab6"
+        },
+        "date": 1796714464027,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.7609999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 51.114000000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1490.482,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 154.1439999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 325.426,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 86,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1412.6370000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 343,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1293.814,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 339.79800000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 86,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1416.6950000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 377,
             "unit": "count"
           }
         ]
