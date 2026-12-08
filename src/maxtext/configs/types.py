@@ -4133,6 +4133,36 @@ class Distillation(BaseModel):
       "constant",
       description="Schedule type for beta annealing ('constant', 'linear', or 'cosine').",
   )
+  distill_kl_early_stop_enable: bool = Field(
+      False,
+      description=(
+          "If True, stop distillation training early once the windowed KL(T=1) divergence stops improving "
+          "(see distill_kl_early_stop_*). The window summaries are logged and written to "
+          "<base_output_directory>/<run_name>/kl_soft_stop_history.jsonl."
+      ),
+  )
+  distill_kl_early_stop_metric: Literal["norm_kl", "raw_kl"] = Field(
+      "norm_kl",
+      description=(
+          "KL soft-stop indicator: 'raw_kl' (window mean KL) or 'norm_kl' (window mean KL divided by the window "
+          "mean teacher NLL, log of the teacher perplexity)."
+      ),
+  )
+  distill_kl_early_stop_window: PositiveInt = Field(500, description="KL soft-stop window length in training steps.")
+  distill_kl_early_stop_patience: PositiveInt = Field(
+      2, description="Number of non-improving KL soft-stop windows after which training stops."
+  )
+  distill_kl_early_stop_rel_tol: NonNegativeFloat = Field(
+      0.0075,
+      allow_inf_nan=False,
+      description=(
+          "Minimum relative improvement of the KL soft-stop indicator over its best value for a window to count as "
+          "improving."
+      ),
+  )
+  distill_kl_early_stop_min_step: NonNegativeInt = Field(
+      2500, description="Non-improving KL soft-stop windows only count (and training only stops) from this step on."
+  )
 
   # --- Learn to init related parameters --
   learn_to_init_mode: bool = Field(False, description="Runs in the learn-to-init mode only")
@@ -4170,6 +4200,13 @@ class Distillation(BaseModel):
       description="a list of model param name templates to finetune in the student model. "
       "The other parameters will be frozen if this attribute is non empty)",
   )
+
+  @model_validator(mode="after")
+  def _validate_distillation_kl_early_stop(self) -> "Distillation":
+    """Validates `distill_kl_early_stop_*` across both `MaxTextConfig` and `RLConfig`."""
+    if self.distill_kl_early_stop_enable and self.offline_data_dir:
+      raise ValueError("distill_kl_early_stop_enable requires online distillation (offline_data_dir unset).")
+    return self
 
 
 class TrainingLoop(BaseModel):

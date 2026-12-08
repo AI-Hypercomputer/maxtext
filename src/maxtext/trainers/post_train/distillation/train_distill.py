@@ -34,7 +34,7 @@ Architecture Overview:
 """
 
 import inspect
-import itertools
+import json
 import shlex
 from typing import Sequence, Callable, Any
 from absl import app
@@ -252,6 +252,23 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
     self.checkpoint_manager: distillation_utils.MaxTextCheckpointManager = None  # pyrefly: ignore[bad-assignment]
     # Mesh used to shard the optimizer state before jitting the train step (see `jit_train_and_eval_step`).
     self.maxtext_mesh: jax.sharding.Mesh | None = None
+    # Optional KL soft stop (`distill_kl_early_stop_enable`): stops training by bounding `train_iterator`.
+    self.kl_soft_stop: distillation_utils.KLSoftStopMonitor | None = None
+    self.kl_soft_stop_output_dir: str | None = None
+    self._kl_soft_stop_micro_kls: list[float] = []
+    self._kl_soft_stop_micro_nlls: list[float] = []
+    if student_config.distill_kl_early_stop_enable:
+      self.kl_soft_stop = distillation_utils.KLSoftStopMonitor(
+          window=student_config.distill_kl_early_stop_window,
+          patience=student_config.distill_kl_early_stop_patience,
+          rel_tol=student_config.distill_kl_early_stop_rel_tol,
+          min_step=student_config.distill_kl_early_stop_min_step,
+          metric=student_config.distill_kl_early_stop_metric,
+      )
+      if student_config.base_output_directory and student_config.run_name:
+        self.kl_soft_stop_output_dir = os.path.join(student_config.base_output_directory, student_config.run_name)
+    # The bounded training iterator, set by `_train_distill_impl`; the KL soft stop ends training through it.
+    self.train_iterator: distillation_utils.MaxTextToTunixIterator | None = None
 
     # Per-step per-device TFLOPs (constants for the run): student fwd+bwd + teacher fwd-only.
     (
@@ -513,9 +530,11 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         distillation_utils.METRIC_TEACHER_MOE_LB_LOSS,
     )
     parts = []
+    scalar_cache: dict[str, float] = {}
     for k in headline_keys:
       if k in aux:
-        parts.append(f"{k.split('/', 1)[1]}={_scalar(aux[k]):.4g}")
+        scalar_cache[k] = _scalar(aux[k])
+        parts.append(f"{k.split('/', 1)[1]}={scalar_cache[k]:.4g}")
     for k in optional_keys:
       if k in aux:
         v = _scalar(aux[k])
@@ -523,6 +542,62 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
           parts.append(f"{k.split('/', 1)[1]}={v:.4g}")
     if parts:
       max_logging.log("Distillation metrics | " + " ".join(parts))
+
+    if self.kl_soft_stop is not None:
+      self._update_kl_soft_stop(aux, lambda key: scalar_cache[key] if key in scalar_cache else _scalar(aux[key]))
+
+  def _update_kl_soft_stop(self, aux: dict[str, tuple[jax.Array, jax.Array]], get_scalar: Callable[[str], float]) -> None:
+    """Feeds the KL soft-stop monitor once per optimizer step and stops the training iterator when it fires.
+
+    Averages micro-step metrics across `gradient_accumulation_steps` so every micro-batch contributes equally.
+    Assumes `aux` metrics are replicated identically across multi-host processes so all hosts stop together.
+    """
+    monitor = self.kl_soft_stop
+    if monitor is None or distillation_utils.METRIC_KL_DIV_T1 not in aux:
+      return
+    grad_accum_steps = self.config.get_with_default("gradient_accumulation_steps", 1)
+    # Fall back to 1.0 when teacher loss is absent so norm_kl degrades to raw_kl.
+    teacher_nll = (
+        get_scalar(distillation_utils.METRIC_TEACHER_LOSS) if distillation_utils.METRIC_TEACHER_LOSS in aux else 1.0
+    )
+    self._kl_soft_stop_micro_kls.append(get_scalar(distillation_utils.METRIC_KL_DIV_T1))
+    self._kl_soft_stop_micro_nlls.append(teacher_nll)
+    if self._iter_steps % grad_accum_steps != 0:
+      return
+    step = self._iter_steps // grad_accum_steps
+    mean_step_kl = sum(self._kl_soft_stop_micro_kls) / len(self._kl_soft_stop_micro_kls)
+    mean_step_nll = sum(self._kl_soft_stop_micro_nlls) / len(self._kl_soft_stop_micro_nlls)
+    self._kl_soft_stop_micro_kls.clear()
+    self._kl_soft_stop_micro_nlls.clear()
+    record = monitor.update(step, mean_step_kl, mean_step_nll)
+    if record is None:
+      return
+    best_ind = record["best_indicator"]
+    best_str = f"{best_ind:.4f}" if best_ind is not None else "nan"
+    max_logging.log(
+        f"KL soft stop | step={step} mean_kl={record['mean_kl']:.4f} teacher_nll={record['teacher_nll']:.4f} "
+        f"norm_kl={record['norm_kl']:.4f} {monitor.metric}: best={best_str}@{record['best_step']} "
+        f"rel_improvement={record['rel_improvement']:+.2%} (tol={monitor.rel_tol:.2%}) "
+        f"bad_windows={record['bad_windows']}/{monitor.patience} status={record['status']}"
+    )
+    self._write_kl_soft_stop_record(record)
+    if monitor.should_stop and self.train_iterator is not None:
+      max_logging.log(f"KL soft stop: KL stopped improving; ending training after step {step}.")
+      self.train_iterator.stop_after_yielded()
+
+  def _write_kl_soft_stop_record(self, record: dict[str, Any]) -> None:
+    """Appends a KL soft-stop window record to `kl_soft_stop_history.jsonl` in the run output directory."""
+    if self.kl_soft_stop_output_dir is None or jax.process_index() != 0:
+      return
+    try:
+      out_dir = epath.Path(self.kl_soft_stop_output_dir)
+      out_dir.mkdir(parents=True, exist_ok=True)
+      history = out_dir / "kl_soft_stop_history.jsonl"
+      # Read-modify-write because GCS/epath does not support in-place append.
+      previous = history.read_text() if history.exists() else ""
+      history.write_text(previous + json.dumps(record) + "\n")
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      max_logging.log(f"Warning: could not write KL soft-stop history: {e}")
 
   def setup_checkpoint_manager_and_restore(self, raw_train_iter, config):
     """Configures the trainer's CheckpointManager and restores states.
@@ -876,7 +951,7 @@ def _train_distill_impl(
       trainer.with_training_hooks(GoodputTrainingHooks(student_config, goodput_recorder))
 
       # 7. Create Iterator Wrappers (Use Utils)
-      train_iter: Any = distillation_utils.MaxTextToTunixIterator(raw_train_iter)
+      remaining_microsteps = None
       if isinstance(student_config.steps, int) and isinstance(trainer._train_steps, int):  # pylint: disable=protected-access
         grad_accum = (
             student_config.gradient_accumulation_steps
@@ -885,7 +960,10 @@ def _train_distill_impl(
         )
         # pylint: disable-next=protected-access
         remaining_microsteps = max(0, (student_config.steps - trainer._train_steps) * grad_accum)
-        train_iter = itertools.islice(train_iter, remaining_microsteps)
+      # The iterator itself is bounded (rather than wrapped in `itertools.islice`) so that the KL soft stop can
+      # shorten training while it runs.
+      trainer.train_iterator = distillation_utils.MaxTextToTunixIterator(raw_train_iter, max_steps=remaining_microsteps)
+      train_iter = trainer.train_iterator
 
       eval_iter = None
       if raw_eval_iter is not None:

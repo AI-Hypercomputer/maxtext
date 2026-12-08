@@ -15,6 +15,7 @@
 
 """Unit tests for the Distillation Trainer."""
 
+import json
 import os
 import pytest
 
@@ -34,6 +35,7 @@ import numpy as np
 import optax
 import orbax.checkpoint as ocp
 from absl.testing import absltest
+from etils import epath
 from jax.sharding import Mesh
 
 # Import the module under test
@@ -41,6 +43,7 @@ from maxtext.common.common_types import UntrainableParam
 from maxtext.trainers.post_train.distillation import train_distill
 from maxtext.trainers.post_train.distillation import distillation_utils
 from maxtext.configs import pyconfig
+from maxtext.configs import types as config_types
 from maxtext.utils import sharding
 from tests.utils.test_helpers import get_test_config_path
 
@@ -132,6 +135,153 @@ class TrainDistillTest(unittest.TestCase):
 
     self.assertIsNone(tunix_input.decoder_segment_ids)
     self.assertTrue(np.all(tunix_input.input_mask))
+
+  def test_maxtext_to_tunix_iterator_max_steps(self):
+    """Verifies max_steps bounds the adapter and can be lowered while iterating."""
+    batch = {"inputs": np.array([[1]]), "inputs_position": np.array([[0]]), "targets": np.array([[2]])}
+    self.assertEqual(len(list(distillation_utils.MaxTextToTunixIterator(iter([batch] * 5), max_steps=3))), 3)
+    self.assertEqual(len(list(distillation_utils.MaxTextToTunixIterator(iter([batch] * 5)))), 5)
+
+    adapter = distillation_utils.MaxTextToTunixIterator(iter([batch] * 5), max_steps=4)
+    next(adapter)
+    next(adapter)
+    adapter.stop_after_yielded()
+    with self.assertRaises(StopIteration):
+      next(adapter)
+    self.assertEqual(adapter.num_yielded, 2)
+
+  def test_kl_soft_stop_monitor(self):
+    """Verifies windowing, relative-improvement patience, and min_step gating of the KL soft stop."""
+    monitor = distillation_utils.KLSoftStopMonitor(window=2, patience=2, rel_tol=0.1, min_step=6, metric="raw_kl")
+    # Step 4 (0.98) improves by 2% (< 10%) before min_step=6: advances best without counting as bad.
+    # Step 6 (0.50) improves by 49%; steps 8 and 10 improve by < 10% and trigger SOFT_STOP at step 10.
+    window_kls = [1.0, 0.98, 0.5, 0.49, 0.48]
+    records = []
+    for w, kl in enumerate(window_kls):
+      self.assertIsNone(monitor.update(2 * w + 1, kl, 2.0))
+      records.append(monitor.update(2 * w + 2, kl, 2.0))
+    statuses = [(r["step"], r["bad_windows"], r["status"]) for r in records]
+    self.assertEqual(
+        statuses, [(2, 0, "CONTINUE"), (4, 0, "CONTINUE"), (6, 0, "CONTINUE"), (8, 1, "CONTINUE"), (10, 2, "SOFT_STOP")]
+    )
+    self.assertAlmostEqual(records[1]["best_indicator"], 0.98)
+    self.assertAlmostEqual(records[-1]["best_indicator"], 0.5)
+    self.assertEqual(records[-1]["best_step"], 6)
+    self.assertAlmostEqual(records[0]["norm_kl"], 0.5)
+    self.assertTrue(monitor.should_stop)
+
+  def test_kl_soft_stop_monitor_cumulative_improvement_and_nan_guard(self):
+    """Non-ratcheting best_indicator lets cumulative progress reset patience; NaN never poisons best."""
+    monitor = distillation_utils.KLSoftStopMonitor(window=1, patience=2, rel_tol=0.1, min_step=2, metric="raw_kl")
+    self.assertEqual(monitor.update(1, 1.0, 2.0)["best_indicator"], 1.0)
+    # 6% drop (< 10%) -> bad window 1, best stays 1.0.
+    r2 = monitor.update(2, 0.94, 2.0)
+    self.assertEqual(r2["bad_windows"], 1)
+    self.assertAlmostEqual(r2["best_indicator"], 1.0)
+    # Another 6% drop -> cumulative 12% vs best 1.0 resets bad_windows and advances best.
+    r3 = monitor.update(3, 0.88, 2.0)
+    self.assertEqual(r3["bad_windows"], 0)
+    self.assertAlmostEqual(r3["best_indicator"], 0.88)
+    # Non-finite indicator counts as a bad window without overwriting best_indicator.
+    r4 = monitor.update(4, float("nan"), 2.0)
+    self.assertEqual(r4["bad_windows"], 1)
+    self.assertAlmostEqual(r4["best_indicator"], 0.88)
+
+  def test_kl_soft_stop_monitor_norm_kl_and_validation(self):
+    """norm_kl divides by teacher NLL; improving window resets patience; invalid args raise ValueError."""
+    monitor = distillation_utils.KLSoftStopMonitor(window=1, patience=2, rel_tol=0.1, min_step=0, metric="norm_kl")
+    self.assertAlmostEqual(monitor.update(1, 1.0, 2.0)["indicator"], 0.5)
+    self.assertEqual(monitor.update(2, 1.0, 2.0)["bad_windows"], 1)
+    # Same KL but a harder batch for the teacher: norm_kl improves by 50%.
+    self.assertEqual(monitor.update(3, 1.0, 4.0)["bad_windows"], 0)
+    self.assertFalse(monitor.should_stop)
+    with self.assertRaisesRegex(ValueError, "1-based positive"):
+      monitor.update(0, 1.0, 2.0)
+    invalid_cases = [
+        ("metric", {"window": 1, "patience": 1, "rel_tol": 0.0, "min_step": 0, "metric": "bogus"}, "metric"),
+        ("window", {"window": 0, "patience": 1, "rel_tol": 0.0, "min_step": 0, "metric": "raw_kl"}, "window"),
+        ("patience", {"window": 1, "patience": 0, "rel_tol": 0.0, "min_step": 0, "metric": "raw_kl"}, "patience"),
+        ("rel_tol", {"window": 1, "patience": 1, "rel_tol": -0.1, "min_step": 0, "metric": "raw_kl"}, "rel_tol"),
+        ("min_step", {"window": 1, "patience": 1, "rel_tol": 0.0, "min_step": -1, "metric": "raw_kl"}, "min_step"),
+    ]
+    for name, kwargs, pattern in invalid_cases:
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(ValueError, pattern):
+          distillation_utils.KLSoftStopMonitor(**kwargs)
+
+  def test_kl_soft_stop_config_validation(self):
+    """distill_kl_early_stop_* rejects offline_data_dir and invalid ranges on MaxTextConfig and RLConfig."""
+    config_path = get_test_config_path()
+    with self.subTest(name="maxtext_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_kl_early_stop_enable"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_kl_early_stop_enable=True",
+                "offline_data_dir=/tmp/offline",
+            ]
+        )
+    with self.subTest(name="maxtext_bad_window_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_kl_early_stop_window"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_kl_early_stop_window=0",
+            ]
+        )
+    with self.subTest(name="rl_config_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_kl_early_stop_enable"):
+        config_types.RLConfig(
+            run_name="rl_kl_stop_test",
+            model_name="qwen3-4b",
+            distill_kl_early_stop_enable=True,
+            offline_data_dir="/tmp/offline",
+        )
+
+  def test_post_process_train_step_kl_soft_stop(self):
+    """The trainer feeds the monitor once per optimizer step and stops the train iterator when it fires."""
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer._buffered_train_metrics = mock.Mock(additional_metrics={})
+    trainer.config = mock.Mock()
+    trainer.config.get_with_default.return_value = 2  # gradient_accumulation_steps
+    trainer.kl_soft_stop = distillation_utils.KLSoftStopMonitor(
+        window=1, patience=1, rel_tol=0.5, min_step=0, metric="raw_kl"
+    )
+    trainer.kl_soft_stop_output_dir = self.test_dir
+    trainer._kl_soft_stop_micro_kls = []
+    trainer._kl_soft_stop_micro_nlls = []
+    batch = {"inputs": np.array([[1]]), "inputs_position": np.array([[0]]), "targets": np.array([[2]])}
+    trainer.train_iterator = distillation_utils.MaxTextToTunixIterator(iter([batch] * 100), max_steps=100)
+    for _ in range(6):
+      next(trainer.train_iterator)
+    # Micro-step 1 has KL=1.0, micro-step 2 has KL=3.0 -> optimizer step 1 averages to 2.0.
+    # Step 2 averages to 2.0 (no improvement) -> stop.
+    micro_aux = [
+        {
+            distillation_utils.METRIC_KL_DIV_T1: (jnp.array(1.0), jnp.array(1.0)),
+            distillation_utils.METRIC_TEACHER_LOSS: (jnp.array(4.0), jnp.array(2.0)),
+        },
+        {
+            distillation_utils.METRIC_KL_DIV_T1: (jnp.array(3.0), jnp.array(1.0)),
+            distillation_utils.METRIC_TEACHER_LOSS: (jnp.array(4.0), jnp.array(2.0)),
+        },
+    ]
+    for iter_steps in (1, 2, 3, 4):
+      trainer._iter_steps = iter_steps
+      trainer._post_process_train_step(micro_aux[(iter_steps - 1) % 2])
+    self.assertTrue(trainer.kl_soft_stop.should_stop)
+    self.assertEqual(trainer.train_iterator.max_steps, 6)
+    with self.assertRaises(StopIteration):
+      next(trainer.train_iterator)
+    history = (epath.Path(self.test_dir) / "kl_soft_stop_history.jsonl").read_text().splitlines()
+    self.assertEqual([json.loads(line)["step"] for line in history], [1, 2])
+    self.assertAlmostEqual(json.loads(history[0])["mean_kl"], 2.0)
+    self.assertEqual(json.loads(history[-1])["status"], "SOFT_STOP")
 
   def test_prepare_inputs_logic(self):
     """Verifies the filtering in the custom trainer."""
@@ -783,6 +933,7 @@ class TrainDistillTest(unittest.TestCase):
     # pylint: disable=no-value-for-parameter
     trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
     trainer.wrt_filter = lambda path, x: True  # type: ignore
+    trainer.kl_soft_stop = None
 
     # Setup MetricsBuffer mock
     mock_buffer = mock.Mock()
@@ -1009,7 +1160,7 @@ class TrainDistillTest(unittest.TestCase):
         strategy=strategy,
         optimizer=optimizer1,
         training_config=train_config,
-        student_config=mock.Mock(),
+        student_config=mock.Mock(distill_kl_early_stop_enable=False),
         teacher_config=mock.Mock(),
     )
     trainer1._lora_enabled = False
@@ -1068,7 +1219,7 @@ class TrainDistillTest(unittest.TestCase):
         strategy=strategy,
         optimizer=optimizer2,
         training_config=train_config,
-        student_config=mock.Mock(),
+        student_config=mock.Mock(distill_kl_early_stop_enable=False),
         teacher_config=mock.Mock(),
     )
     trainer2._lora_enabled = False
@@ -1514,7 +1665,7 @@ class TrainDistillTest(unittest.TestCase):
         strategy=strategy,
         optimizer=optax.sgd(0.1),
         training_config=train_config,
-        student_config=mock.Mock(),
+        student_config=mock.Mock(distill_kl_early_stop_enable=False),
         teacher_config=mock.Mock(),
         student_freeze_param_filter=freeze_filter,
     )

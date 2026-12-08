@@ -19,6 +19,7 @@ model structures with Tunix's training interfaces.
 """
 
 import abc
+import math
 from typing import Any, Callable, Iterator, List, Literal, Optional, Sequence
 
 import flax
@@ -86,13 +87,21 @@ class MaxTextToTunixIterator:
   Tunix expects an object with specific attributes (input_tokens, etc.).
   """
 
-  def __init__(self, maxtext_iterator: Iterator):
+  def __init__(self, maxtext_iterator: Iterator, max_steps: int | None = None):
     """Initializes the adapter.
 
     Args:
       maxtext_iterator: The upstream iterator created by MaxText's input pipeline.
+      max_steps: Optional maximum number of batches to yield. It can be lowered while iterating (see
+        `stop_after_yielded`), e.g. to stop training early.
     """
     self._iterator = maxtext_iterator
+    self.max_steps = max_steps
+    self.num_yielded = 0
+
+  def stop_after_yielded(self) -> None:
+    """Makes the iterator stop after the batches it has already yielded."""
+    self.max_steps = self.num_yielded
 
   def __iter__(self):
     """Returns self as the iterator."""
@@ -107,7 +116,10 @@ class MaxTextToTunixIterator:
     Raises:
       StopIteration: If the upstream iterator is exhausted.
     """
+    if self.max_steps is not None and self.num_yielded >= self.max_steps:
+      raise StopIteration
     batch = next(self._iterator)
+    self.num_yielded += 1
 
     # Ensure segmentation exists, default to ones if missing (standard non-packed)
     if "inputs_segmentation" in batch:
@@ -135,6 +147,100 @@ class MaxTextToTunixIterator:
         top_k_logits=batch.get("top_k_logits"),
         top_k_indices=batch.get("top_k_indices"),
     )
+
+
+# -----------------------------------------------------------------------------
+# KL Soft Stop
+# -----------------------------------------------------------------------------
+
+
+class KLSoftStopMonitor:
+  """Detects when the student/teacher KL divergence stops improving (`distill_kl_early_stop_*`).
+
+  Per-step KL(T=1) values are averaged over windows of `window` steps. The window indicator is the mean KL
+  (`metric="raw_kl"`) or the mean KL divided by the mean teacher NLL (`metric="norm_kl"`, which factors out
+  how hard the data is for the teacher). A window that improves on the best indicator by less than `rel_tol`
+  (relative) counts as a bad window once `step >= min_step`; training should stop after `patience` bad windows.
+  To avoid premature stops under slow steady progress, `best_indicator` advances past `min_step` only when a
+  window meets the `rel_tol` improvement threshold. Monitor state is held in memory and resets on preemption.
+  """
+
+  def __init__(self, window: int, patience: int, rel_tol: float, min_step: int, metric: str):
+    if metric not in ("norm_kl", "raw_kl"):
+      raise ValueError(f"Unsupported KL soft-stop metric: {metric!r}")
+    if window <= 0:
+      raise ValueError(f"KL soft-stop window must be positive, got {window}")
+    if patience <= 0:
+      raise ValueError(f"KL soft-stop patience must be positive, got {patience}")
+    if not math.isfinite(rel_tol) or rel_tol < 0:
+      raise ValueError(f"KL soft-stop rel_tol must be finite and non-negative, got {rel_tol}")
+    if min_step < 0:
+      raise ValueError(f"KL soft-stop min_step must be non-negative, got {min_step}")
+    self.window = window
+    self.patience = patience
+    self.rel_tol = rel_tol
+    self.min_step = min_step
+    self.metric = metric
+    self.best_indicator: float | None = None
+    self.best_step = 0
+    self.bad_windows = 0
+    self.should_stop = False
+    self._kl_values: list[float] = []
+    self._teacher_nll_values: list[float] = []
+
+  def update(self, step: int, kl: float, teacher_nll: float) -> dict[str, Any] | None:
+    """Records the metrics of training step `step` (1-based); returns a summary record at window ends."""
+    if step <= 0:
+      raise ValueError(f"KL soft-stop step must be 1-based positive, got {step}")
+    self._kl_values.append(kl)
+    self._teacher_nll_values.append(teacher_nll)
+    if step % self.window != 0:
+      return None
+
+    num_steps = len(self._kl_values)
+    mean_kl = sum(self._kl_values) / num_steps
+    mean_teacher_nll = sum(self._teacher_nll_values) / num_steps
+    self._kl_values.clear()
+    self._teacher_nll_values.clear()
+    norm_kl = mean_kl / max(mean_teacher_nll, 1e-6)
+    indicator = mean_kl if self.metric == "raw_kl" else norm_kl
+
+    best = self.best_indicator
+    if not math.isfinite(indicator):
+      rel_improvement = 0.0
+      if step >= self.min_step:
+        self.bad_windows += 1
+    elif best is None:
+      rel_improvement = 0.0
+      self.best_indicator, self.best_step = indicator, step
+    else:
+      rel_improvement = (best - indicator) / max(best, 1e-8)
+      if rel_improvement >= self.rel_tol:
+        self.best_indicator, self.best_step = indicator, step
+        self.bad_windows = 0
+      else:
+        if step < self.min_step and indicator < best:
+          self.best_indicator, self.best_step = indicator, step
+        elif step >= self.min_step:
+          self.bad_windows += 1
+    self.should_stop = step >= self.min_step and self.bad_windows >= self.patience
+
+    return {
+        "step": step,
+        "window_start": step - num_steps + 1,
+        "window_end": step,
+        "mean_kl": mean_kl,
+        "teacher_nll": mean_teacher_nll,
+        "norm_kl": norm_kl,
+        "metric": self.metric,
+        "indicator": indicator,
+        "best_indicator": self.best_indicator,
+        "best_step": self.best_step,
+        "rel_improvement": rel_improvement,
+        "bad_windows": self.bad_windows,
+        "patience": self.patience,
+        "status": "SOFT_STOP" if self.should_stop else "CONTINUE",
+    }
 
 
 # -----------------------------------------------------------------------------

@@ -2044,6 +2044,15 @@ distill_temperature_end: None
 distill_temperature_schedule: "constant"
 distill_beta_end: None
 distill_beta_schedule: "constant"
+# KL soft stop: stop training once the KL(T=1) divergence averaged over distill_kl_early_stop_window steps improves
+# by less than distill_kl_early_stop_rel_tol (relative to the best window) for distill_kl_early_stop_patience windows
+# at or after distill_kl_early_stop_min_step. distill_kl_early_stop_metric: "norm_kl" (KL / teacher NLL) or "raw_kl".
+distill_kl_early_stop_enable: False
+distill_kl_early_stop_metric: "norm_kl"
+distill_kl_early_stop_window: 500
+distill_kl_early_stop_patience: 2
+distill_kl_early_stop_rel_tol: 0.0075
+distill_kl_early_stop_min_step: 2500
 
 ##### Elastic training parameters
 # Elastic training is Pathways-specific and does not work on McJAX.
