@@ -4331,6 +4331,27 @@ class RoutedMoE(nnx.Module):
       if inputs.shape[0] != expert_assignments.shape[0]:
         raise ValueError("The number of input tokens must match the number of expert assignments!")
 
+      if self.config.use_jax_aiter_mxfp4_grouped_gemm:
+        if (
+            return_lhs
+            or return_rhs
+            or out_is_3d
+            or tc_unsort_cfg is not None
+            or weight_gather_axes
+            or bias is not None
+            or rhs_amax is not None
+        ):
+          raise NotImplementedError("JAX-AITER MXFP4 requires plain routed rows and already gathered expert weights.")
+        from maxtext.kernels import jax_aiter_mxfp4  # pylint: disable=import-outside-toplevel
+
+        inputs, local_group_sizes, row_start = localize_groups(inputs, kernel.shape[0], group_sizes, group_offset)
+        output = jax_aiter_mxfp4.grouped_gemm(inputs.astype(jnp.bfloat16), kernel.astype(jnp.bfloat16), local_group_sizes)
+        if row_start is not None:
+          output = jnp.roll(output, row_start, axis=0)
+        if partial_sum is not None:
+          output = output + partial_sum
+        return output
+
       if self.config.use_te_grouped_gemm:
         if return_lhs or return_rhs or out_is_3d or tc_unsort_cfg is not None:
           raise NotImplementedError(

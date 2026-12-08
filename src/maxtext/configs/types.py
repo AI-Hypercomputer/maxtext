@@ -2539,6 +2539,11 @@ class MoEKernels(BaseModel):
       ),
   )
 
+  use_jax_aiter_mxfp4_grouped_gemm: bool = Field(
+      False,
+      description="Run sparse routed-expert matmuls in MXFP4 with JAX-AITER on ROCm gfx950 GPUs.",
+  )
+
   use_gmm_v2_heuristic_tiling: bool = Field(
       False,
       description="Whether to use the heuristic tiling from Tokamax GMM v2, when use_gmm_v2=true.",
@@ -6739,6 +6744,28 @@ class MaxTextConfig(
           "do not pass several devices to a single process."
       )
 
+  def _validate_jax_aiter_mxfp4_grouped_gemm(self):
+    if not self.use_jax_aiter_mxfp4_grouped_gemm:
+      return
+    MoEGeneral._reject_unless(  # pylint: disable=protected-access
+        "use_jax_aiter_mxfp4_grouped_gemm=True",
+        [
+            (self.hardware in ("gpu", "gpu_multiprocess"), "ROCm GPU hardware"),
+            (self.num_experts > 1 and self.sparse_matmul, "sparse routed MoE"),
+            (self.model_call_mode != "inference", "training mode"),
+            (self.dtype == DType.BFLOAT16, "dtype='bfloat16'"),
+            (not (self.quantization or self.fp8_moe), "no additional quantization"),
+            (
+                not (self.megablox or self.use_tokamax_gmm or self.use_te_grouped_gemm or self.te_moe_block),
+                "all other expert GEMM backends disabled",
+            ),
+            (
+                not (self.moe_flat_fsdp_weights or self.moe_use_fused_gmm3d or self.moe_tc_ragged_sort),
+                "the standard sparse MoE row and weight layouts",
+            ),
+        ],
+    )
+
   def _validate_kvcache_quantization(self):
     """Validates that quantize_kvcache is not combined with unsupported attention or cache settings."""
     if not self.kv_quant_axis:
@@ -9981,6 +10008,7 @@ class MaxTextConfig(
       if self.use_batch_split_schedule:
         raise ValueError("GMM v2 is not supported with a batch split schedule.")
 
+    self._validate_jax_aiter_mxfp4_grouped_gemm()
     self._validate_te_grouped_gemm()
 
     if self.use_gmm_v2_heuristic_tiling and not self.use_gmm_v2:
