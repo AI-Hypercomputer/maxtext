@@ -35,7 +35,9 @@ class Qwen3VLConfig(Qwen3Config):
       description="Temporal/height/width rotary dimension splits summing to `head_dim // 2`.",
   )
 
-  # Vision encoder settings (native `vision_config` naming)
+  # Vision encoder settings: HF `vision_config` fields, flattened with a `vision_` prefix.
+  # TODO(m3): Nest these in a `vision_config` sub-model (as in HF) so other VLMs can reuse it and `config.json` loads
+  # directly; `PYCONFIG_KEYS` would then need nested field paths.
   use_multimodal: bool = Field(True, description="Enable vision encoder and multimodal DeepStack fusion.")
   vision_dtype: DType = Field(DType.FLOAT32, description="Compute dtype for the vision encoder tower.")
   vision_image_size: int = Field(768, gt=0, description="Default ViT input image resolution.")

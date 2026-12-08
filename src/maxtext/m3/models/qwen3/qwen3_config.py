@@ -55,6 +55,10 @@ class Qwen3Config(ModelConfig):
       raise ValueError(f"head_dim ({self.head_dim}) must be even for RoPE.")
     return self
 
+  def supported_mesh_axes(self) -> frozenset[str]:
+    """Every m3 mesh axis plus `stage`: Qwen3 supports pipeline parallelism (`MODEL_SUPPORTED_MESH_AXES`)."""
+    return super().supported_mesh_axes() | {"stage"}
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` mesh axis sizes."""
     return {

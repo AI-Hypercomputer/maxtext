@@ -16,7 +16,6 @@
 
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
-from maxtext.configs.components import DType
 from maxtext.m3.configs.training_config import TrainingConfig
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
@@ -53,7 +52,6 @@ class GraniteMoeModelConfig(ModelConfig):
   router_aux_loss_coef: float = Field(
       0.0, ge=0.0, description="MoE load-balance loss weight folded into `aux_loss` (scaled by `aux_loss_weight`)."
   )
-  compute_dtype: DType = Field(DType.FLOAT32, description="Forward/backward activation compute dtype.")
   param_scan_axis: int = Field(0, ge=0, description="Scanned-layer stacking axis (m3-native checkpoints use 0).")
 
   @model_validator(mode="after")
