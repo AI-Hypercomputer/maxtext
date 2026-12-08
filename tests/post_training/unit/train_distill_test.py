@@ -44,7 +44,6 @@ from maxtext.configs import pyconfig
 from maxtext.utils import sharding
 from tests.utils.test_helpers import get_test_config_path
 
-
 DEFAULT_DATA_SHARDING = [
     "data",
     "stage",
@@ -196,11 +195,11 @@ class TrainDistillTest(unittest.TestCase):
     optimizer, inputs = mock.Mock(), mock.Mock()
 
     # 4. Configure nnx.split/merge/update mocks
-    mock_graphdef, mock_diff_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock()
-    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_rest)
+    mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest)
 
     # 5. Configure mocked jax.value_and_grad
-    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
     mock_loss, mock_aux, mock_grads = mock.Mock(), {}, mock.Mock()
     mock_grad_fn = mock.Mock(return_value=((mock_loss, (mock_aux, mock.Mock())), mock_grads))
     mock_value_and_grad.return_value = mock_grad_fn
@@ -210,8 +209,8 @@ class TrainDistillTest(unittest.TestCase):
     # 6. Execute outer function & trigger inner loss_wrapper_pure
     trainer._train_step(model_bundle, optimizer, None, inputs)
     loss_wrapper = mock_value_and_grad.call_args[0][0]
-    # loss_wrapper_pure signature is (diff_params, rest), not (student, teacher, batch)
-    loss_wrapper(mock_diff_params, mock_rest)
+    # loss_wrapper_pure signature is (diff_params, frozen_params, rest), not (student, teacher, batch)
+    loss_wrapper(mock_diff_params, mock_frozen_params, mock_rest)
 
     # 7. Assertions
     trainer.strategy.teacher_forward_fn.assert_not_called()
@@ -259,11 +258,11 @@ class TrainDistillTest(unittest.TestCase):
     optimizer, inputs = mock.Mock(), mock.Mock()
 
     # 4. Configure nnx.split/merge/update mocks
-    mock_graphdef, mock_diff_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock()
-    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_rest)
+    mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest)
 
     # 5. Configure mocked jax.value_and_grad
-    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
     mock_loss, mock_aux, mock_grads = mock.Mock(), {}, mock.Mock()
     mock_grad_fn = mock.Mock(return_value=((mock_loss, (mock_aux, mock.Mock())), mock_grads))
     mock_value_and_grad.return_value = mock_grad_fn
@@ -274,8 +273,8 @@ class TrainDistillTest(unittest.TestCase):
     # 6. Execute outer function & trigger inner loss_wrapper_pure
     train_step_out = trainer._train_step(model_bundle, optimizer, None, inputs)
     loss_wrapper = mock_value_and_grad.call_args[0][0]
-    # loss_wrapper_pure signature is (diff_params, rest), not (student, teacher, batch)
-    loss_wrapper(mock_diff_params, mock_rest)
+    # loss_wrapper_pure signature is (diff_params, frozen_params, rest), not (student, teacher, batch)
+    loss_wrapper(mock_diff_params, mock_frozen_params, mock_rest)
 
     # 7. Assertions
     # Teacher forward is called OUTSIDE value_and_grad in _train_step
@@ -348,11 +347,11 @@ class TrainDistillTest(unittest.TestCase):
     optimizer, inputs = mock.Mock(), mock.Mock()
 
     # 4. Configure nnx.split/merge/update mocks
-    mock_graphdef, mock_diff_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock()
-    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_rest)
+    mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest)
 
     # 5. Configure mocked jax.value_and_grad
-    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
     mock_grad_fn = mock.Mock(return_value=((mock.Mock(), ({}, mock.Mock())), mock.Mock()))
     mock_value_and_grad.return_value = mock_grad_fn
     mock_global_norm.return_value = mock.Mock()
@@ -361,8 +360,8 @@ class TrainDistillTest(unittest.TestCase):
     # 6. Execute outer function & trigger inner loss_wrapper_pure
     trainer._train_step(model_bundle, optimizer, None, inputs)
     loss_wrapper = mock_value_and_grad.call_args[0][0]
-    # loss_wrapper_pure signature is (diff_params, rest), not (student, teacher, batch)
-    loss_wrapper(mock_diff_params, mock_rest)
+    # loss_wrapper_pure signature is (diff_params, frozen_params, rest), not (student, teacher, batch)
+    loss_wrapper(mock_diff_params, mock_frozen_params, mock_rest)
 
     # 7. Assertions
     trainer.strategy.create_labels.assert_called_once_with(
@@ -1314,18 +1313,164 @@ class TrainDistillTest(unittest.TestCase):
     self.assertIs(model_bundle.student_model, mock_student_model)
     self.assertIs(model_bundle.teacher_model, mock_teacher_model)
 
+  def test_teacher_argv_forwards_only_batch_shape_flags(self):
+    """Student-only CLI flags must not reach the teacher config; batch-shape flags must."""
+    argv = [
+        "train_distill.py",
+        "config.yml",
+        "per_device_batch_size=2",
+        "max_target_length=64",
+        "--max_prefill_predict_length=32",
+        "gradient_accumulation_steps=4",
+        "weight_sparsity_n=2",
+        "weight_sparsity_m=4",
+        "student_params_to_update=[decoder/layers_0/]",
+        "num_query_heads=16",
+        "load_parameters_path=gs://student",
+    ]
+    with self.subTest(name="with_yaml_and_mixed_flags"):
+      self.assertEqual(
+          train_distill._teacher_argv(argv),
+          [
+              "train_distill.py",
+              "config.yml",
+              "per_device_batch_size=2",
+              "max_target_length=64",
+              "--max_prefill_predict_length=32",
+              "gradient_accumulation_steps=4",
+          ],
+      )
+    with self.subTest(name="script_only"):
+      self.assertEqual(train_distill._teacher_argv(["train_distill.py"]), ["train_distill.py"])
+    with self.subTest(name="without_yaml"):
+      self.assertEqual(
+          train_distill._teacher_argv(["train_distill.py", "weight_sparsity_n=2", "max_target_length=64"]),
+          ["train_distill.py", "max_target_length=64"],
+      )
+    with self.subTest(name="empty"):
+      self.assertEqual(train_distill._teacher_argv([]), [])
+
+  def test_jit_train_and_eval_step_shards_optimizer_on_maxtext_mesh(self):
+    """jit_train_and_eval_step shards the optimizer on maxtext_mesh before deferring to Tunix."""
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.maxtext_mesh = mock.Mock()
+    trainer._jitted_train_step_fn = None
+    trainer._shard_optimizer = mock.Mock()
+    with mock.patch.object(
+        train_distill.peft_trainer.PeftTrainer, "jit_train_and_eval_step", return_value="ok"
+    ) as mock_super:
+      result = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    self.assertEqual(result, "ok")
+    trainer._shard_optimizer.assert_called_once_with(trainer.maxtext_mesh)
+    mock_super.assert_called_once_with(skip_jit=False, cache_nnx_graph=False)
+
+  def test_jit_train_and_eval_step_skips_resharding_when_not_needed(self):
+    """_shard_optimizer is skipped when skip_jit=True, already jitted, or maxtext_mesh is None."""
+    cases = [
+        ("skip_jit", True, None, mock.Mock()),
+        ("already_jitted", False, mock.Mock(), mock.Mock()),
+        ("no_mesh", False, None, None),
+    ]
+    for name, skip_jit, cached_fn, mesh in cases:
+      with self.subTest(name=name):
+        # pylint: disable=no-value-for-parameter
+        trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+        trainer.maxtext_mesh = mesh
+        trainer._jitted_train_step_fn = cached_fn
+        trainer._shard_optimizer = mock.Mock()
+        with mock.patch.object(
+            train_distill.peft_trainer.PeftTrainer, "jit_train_and_eval_step", return_value="ok"
+        ) as mock_super:
+          result = trainer.jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=False)
+        self.assertEqual(result, "ok")
+        trainer._shard_optimizer.assert_not_called()
+        mock_super.assert_called_once_with(skip_jit=skip_jit, cache_nnx_graph=False)
+
+  def test_setup_checkpoint_manager_root_directory_respects_enable_checkpointing(self):
+    """root_directory is None when enable_checkpointing is False, and checkpoint_dir when True."""
+    for enabled, expected_dir in [(False, None), (True, "/tmp/ckpts")]:
+      with self.subTest(enable_checkpointing=enabled):
+        # pylint: disable=no-value-for-parameter
+        trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+        trainer.checkpoint_manager = None
+        trainer.config = mock.Mock(checkpointing_options=None)
+        trainer.config.get_with_default.return_value = 1
+        trainer.model = mock.Mock()
+        trainer.optimizer = mock.Mock()
+        cfg = mock.Mock(enable_checkpointing=enabled, checkpoint_dir="/tmp/ckpts")
+        with mock.patch.object(distillation_utils, "MaxTextCheckpointManager") as mock_mgr_cls:
+          mock_mgr = mock_mgr_cls.return_value
+          mock_mgr.maybe_restore.return_value = (0, {})
+          trainer.setup_checkpoint_manager_and_restore(iter([]), cfg)
+        self.assertEqual(mock_mgr_cls.call_args.kwargs["root_directory"], expected_dir)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_isolates_teacher_from_student_cli_flags(self, mock_pyconfig_init, _mock_pathways, mock_train):
+    """main() builds the teacher config without student-only CLI flags."""
+    mock_global = mock.Mock()
+    mock_global.student_overrides = {"weight_sparsity_n": 2}
+    mock_global.teacher_overrides = {"load_parameters_path": "gs://teacher"}
+    mock_global.offline_data_dir = None
+    mock_global.base_output_directory = ""
+    mock_global.run_name = ""
+    mock_global.distill_beta = 0.0
+    batch_cfg = {"per_device_batch_size": 2, "max_target_length": 64, "gradient_accumulation_steps": 1}
+    mock_student_cfg = mock.Mock(**batch_cfg)
+    mock_teacher_cfg = mock.Mock(**batch_cfg)
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    argv = [
+        "train_distill.py",
+        "config.yml",
+        "per_device_batch_size=2",
+        "max_target_length=64",
+        "weight_sparsity_n=2",
+        "student_params_to_update=[decoder/layers_0/]",
+        "load_parameters_path=gs://student",
+    ]
+    train_distill.main(argv)
+
+    student_call, teacher_call = mock_pyconfig_init.call_args_list[1:]
+    self.assertEqual(student_call.args[0], argv)
+    self.assertEqual(student_call.kwargs, {"weight_sparsity_n": 2})
+    self.assertEqual(
+        teacher_call.args[0], ["train_distill.py", "config.yml", "per_device_batch_size=2", "max_target_length=64"]
+    )
+    self.assertEqual(teacher_call.kwargs, {"load_parameters_path": "gs://teacher", "distill_beta": 0.0})
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_requires_teacher_checkpoint_path_online(self, mock_pyconfig_init, _mock_pathways):
+    """A CLI load_parameters_path (the student's) does not satisfy the teacher checkpoint requirement."""
+    mock_global = mock.Mock()
+    mock_global.student_overrides = {}
+    mock_global.teacher_overrides = {}
+    mock_global.offline_data_dir = None
+    mock_global.base_output_directory = ""
+    mock_global.run_name = ""
+    mock_pyconfig_init.side_effect = [mock_global, mock.Mock()]
+    with self.assertRaisesRegex(ValueError, "Teacher model path is missing"):
+      train_distill.main(["train_distill.py", "config.yml", "load_parameters_path=gs://student"])
+
   @mock.patch.object(distillation_utils, "calculate_distillation_tflops_per_device", return_value=(0.0, 0.0, 0.0))
   def test_student_freeze_param_filter(self, _mock_tflops):
     """Verifies that student_freeze_param_filter correctly freezes specified parameters."""
 
     # 1. Setup a dummy model with multiple layers
     class DummyModel(nnx.Module):
+      """Minimal two-layer module with a non-param state counter."""
 
       def __init__(self):
         self.layer1 = nnx.Linear(in_features=2, out_features=2, rngs=nnx.Rngs(0))
         self.layer2 = nnx.Linear(in_features=2, out_features=2, rngs=nnx.Rngs(1))
+        self.forward_calls = nnx.BatchStat(jnp.array(0, dtype=jnp.int32))
 
       def __call__(self, input_tokens, **kwargs):
+        self.forward_calls.set_value(self.forward_calls.get_value() + 1)
         # Apply layers
         return self.layer2(self.layer1(input_tokens))
 
@@ -1399,9 +1544,10 @@ class TrainDistillTest(unittest.TestCase):
         err_msg="layer1 weights should be frozen and remain unchanged.",
     )
 
-    # Verify layer2 has changed (trained)
+    # Verify layer2 has changed (trained) and non-param state (forward_calls) propagated.
     is_layer2_unchanged = np.allclose(student.layer2.kernel.get_value(), initial_layer2_weights)
     self.assertFalse(is_layer2_unchanged, msg="layer2 weights should have updated.")
+    self.assertEqual(int(student.forward_calls.get_value()), 1)
 
   def test_save_run_manifest_writes_files(self):
     """Verifies _save_run_manifest copies the source YAML and writes command.sh."""
