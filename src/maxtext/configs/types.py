@@ -3866,6 +3866,11 @@ class HfDataset(BaseModel):
   hf_access_token: None | str = Field(None, description="Hugging Face API access token.")
 
 
+def is_grain_train_mixture(config: Any) -> bool:
+  """Whether `config` specifies a Grain training dataset mixture (JSON file or `;`-separated patterns)."""
+  return bool(config.grain_train_mixture_config_path) or ";" in (config.grain_train_files or "")
+
+
 class GrainDataset(BaseModel):
   """Configuration specific to Grain datasets."""
 
@@ -3885,6 +3890,16 @@ class GrainDataset(BaseModel):
           "Whether to use grain's `ElasticIterator` for training data loading. When True, the iterator "
           "checkpoint can be restored after a change in the number of data-loading shards. "
           "Applies to training only; eval always uses a standard (non-elastic) iterator."
+      ),
+  )
+  grain_elastic_num_shards: NonNegativeInt = Field(
+      0,
+      description=(
+          "Virtual shards (`K`) for Grain's `IterDataset` `ElasticIterator` (packing or mixtures; unused otherwise)."
+          " Checkpoints restore onto at most `K` data-loading hosts (`chips / chips_per_host` for McJAX and colocated"
+          " Pathways, `1` for head-node Pathways). `0` (auto) uses the JobSet's full host count on Pathways elastic"
+          " runs or current hosts otherwise; set `K >= max hosts` when starting small and resuming later on more"
+          " hosts/slices. Keep `K` near max hosts: each host runs `ceil(K / hosts)` threads per mixture dataset."
       ),
   )
   grain_worker_count: int = Field(1, description="Number of workers for Grain data loading.")
@@ -8768,9 +8783,7 @@ class MaxTextConfig(
           "IterDataset transform that `ElasticIterator` forbids."
       )
     if self.grain_use_elastic_iterator and (
-        self.grain_train_mixture_config_path
-        or ";" in (self.grain_train_files or "")
-        or (self.eval_interval > 0 and ";" in (self.grain_eval_files or ""))
+        is_grain_train_mixture(self) or (self.eval_interval > 0 and ";" in (self.grain_eval_files or ""))
     ):
       raise ValueError(
           "`grain_use_elastic_iterator=True` does not support dataset mixtures. "
