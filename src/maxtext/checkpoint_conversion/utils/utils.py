@@ -15,6 +15,7 @@
 """Checkpoint conversion utility functions."""
 
 import contextlib
+import functools
 import gc
 import io
 import logging
@@ -54,6 +55,7 @@ from maxtext.common.gcloud_stub import gcs_storage
 from maxtext.checkpoint_conversion.utils.tensor_handling import nesting_depth, single_stack_axis, stacked_axes
 from maxtext.utils import checkpoint_dtype_utils
 from maxtext.utils import max_logging
+from maxtext.utils import sparsity_utils
 import orbax.checkpoint as ocp
 
 _storage = gcs_storage()
@@ -209,6 +211,60 @@ def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shap
     output_weights.append((hf_path, numpy_slice))
 
 
+@functools.lru_cache(maxsize=None)
+def _get_cached_export_sparsify_jit(rule: sparsity_utils.NMSparsityRule, axis: int):
+  """Returns a cached jitted N:M sparsifier keyed by `(rule, axis)` for export."""
+  return jax.jit(functools.partial(sparsity_utils.sparsify, how=rule, axis=axis))
+
+
+def _maybe_sparsify_outputs(output_weights, maxtext_config):
+  """Applies N:M magnitude sparsity to exported decoder weights if configured.
+
+  Uses the same layer selection (`weight_sparsity_layers`,
+  `weight_sparsity_experts_only`) and mask (`sparsity_utils.sparsify`) as
+  weight-only sparsity in training, so that the exported weights have the
+  structure the model was trained with. Hugging Face matmul weights are laid
+  out as [..., out, in], so groups of M are taken along the last (input) axis,
+  which corresponds to the innermost contracting axis in MaxText. Runs on host
+  CPU so post-gather weights are not copied back onto a single accelerator's
+  HBM.
+  """
+  n = getattr(maxtext_config, "weight_sparsity_n", None)
+  m = getattr(maxtext_config, "weight_sparsity_m", None)
+  if n is None or m is None or getattr(maxtext_config, "quantization", ""):
+    return output_weights
+
+  decoder_block = getattr(maxtext_config, "decoder_block", "")
+  # Gemma 2 pairs two HF decoder layers (2*i local, 2*i+1 global) per MaxText layer.
+  is_paired_layers = getattr(decoder_block, "value", str(decoder_block)).lower() == "gemma2"
+  sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
+  if sparse_indices is not None:
+    if is_paired_layers:
+      target_layers = {hf_idx for i in sparse_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      target_layers = set(sparse_indices)
+  else:
+    num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
+    if num_decoder_layers is not None:
+      hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
+      target_layers = set(range(hf_num_layers))
+    else:
+      target_layers = None
+  experts_only = bool(getattr(maxtext_config, "weight_sparsity_experts_only", False))
+  scan_layers = bool(getattr(maxtext_config, "scan_layers", False))
+  rule = sparsity_utils.NMSparsityRule(n=n, m=m)
+  cpu_device = jax.devices("cpu")[0]
+  with jax.default_device(cpu_device):
+    for i, (hf_path, weight) in enumerate(output_weights):
+      if weight.ndim >= 2 and sparsity_utils.is_sparsifiable_hf_param(
+          hf_path, target_layers, experts_only, scan_layers=scan_layers
+      ):
+        axis = sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block)
+        sparsify_fn = _get_cached_export_sparsify_jit(rule, axis)
+        output_weights[i] = (hf_path, np.asarray(sparsify_fn(jax.device_put(weight, cpu_device))))
+  return output_weights
+
+
 def process_maxtext_param(
     maxtext_param_key: str | tuple[str, ...],
     maxtext_param_weight: jax.Array | list[jax.Array],
@@ -279,7 +335,7 @@ def process_maxtext_param(
         hf_shape_map,
         save_dtype=save_dtype,
     )
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Stacked MaxText weight
   # This handles the 3 remaining cases:
@@ -316,7 +372,7 @@ def process_maxtext_param(
           save_dtype=save_dtype,
       )
 
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Case 4: Multi-axis stacked -- the exact inverse of _build_multi_axis_stacked_tensor.
   # `stacked_axes` says where the stacked axes sit in the MaxText tensor: leading for
@@ -351,7 +407,7 @@ def process_maxtext_param(
 
   _emit_slices(maxtext_param_weight, hf_target_paths, 0)
 
-  return output_weights
+  return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
 
 def create_huggingface_hub_repo_if_not_exist(repo_id, repo_type):

@@ -28,6 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 import qwix
 
+from maxtext.checkpoint_conversion.utils import utils as conversion_utils
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.layers import moe
@@ -540,6 +541,256 @@ class InitialWeightSparsityTest(parameterized.TestCase):
     original = nnx.clone(model)
     self.assertEqual(quantizations.apply_initial_weight_sparsity(model, _fake_config(**cfg_kwargs)), 0)
     jax.tree.map(np.testing.assert_array_equal, nnx.state(model), nnx.state(original))
+
+
+class ExportSparsityTest(parameterized.TestCase):
+
+  def test_export_masks_selected_decoder_weights(self):
+    """Sparsifies selected linear/expert weights while keeping routers, biases, conv1d, tables, and other layers dense."""
+    rng = np.random.default_rng(0)
+    expected_sparse = {
+        "model.language_model.layers.0.self_attn.q_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.0.experts.gate_up_proj": rng.normal(size=(2, 6, 8)).astype(np.float32),
+        "thinker.model.layers.0.mlp.down_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "language_model.model.layers.0.block_sparse_moe.experts.0.w1.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "layers.0.ffn.experts.0.w1.weight": rng.normal(size=(6, 8)).astype(np.float32),
+    }
+    expected_untouched = {
+        "model.language_model.layers.0.router.proj.weight": rng.normal(size=(2, 8)).astype(np.float32),
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight": rng.normal(size=(1, 8)).astype(np.float32),
+        "model.language_model.layers.0.mlp.experts.gate_up_proj_bias": rng.normal(size=(2, 8)).astype(np.float32),
+        "language_model.model.layers.0.self_attn.q_conv1d.weight": rng.normal(size=(8, 1, 4)).astype(np.float32),
+        "model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale_inv": rng.normal(size=(4, 8)).astype(
+            np.float32
+        ),
+        "layers.0.ffn.gate.tid2eid": rng.normal(size=(8, 4)).astype(np.float32),
+        "layers.0.attn.compressor.ape": rng.normal(size=(4, 8)).astype(np.float32),
+        "layers.0.engram.embed.weight": rng.normal(size=(4, 8)).astype(np.float32),
+        "layers.0.engram.q_weight": rng.normal(size=(4, 8)).astype(np.float32),
+        "layers.0.engram.k_weight": rng.normal(size=(4, 8)).astype(np.float32),
+        "layers.0.hc_attn_fn": rng.normal(size=(4, 8)).astype(np.float32),
+        "layers.0.hc_ffn_fn": rng.normal(size=(4, 8)).astype(np.float32),
+        "layers.0.attn.wo_a.weight": rng.normal(size=(4, 8)).astype(np.float32),
+        "model.layers.0.hc_attn_layer.hc_pre.hc_fn": rng.normal(size=(4, 8)).astype(np.float32),
+        "model.layers.0.hc_mlp_layer.hc_pre.hc_fn": rng.normal(size=(4, 8)).astype(np.float32),
+        "model.layers.0.ple.ple_embedding.ngram_embedding.weight": rng.normal(size=(4, 8)).astype(np.float32),
+        "model.language_model.layers.0.input_layernorm.weight": rng.normal(size=(8,)).astype(np.float32),
+        "model.language_model.layers.1.self_attn.q_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "thinker.visual.blocks.0.attn.proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "thinker.audio_tower.layers.0.fc1.weight": rng.normal(size=(6, 8)).astype(np.float32),
+    }
+    all_weights = list(expected_sparse.items()) + list(expected_untouched.items())
+    config = _fake_config(weight_sparsity_layers="0", num_decoder_layers=2)
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(all_weights, config))
+
+    for name, weight in expected_sparse.items():
+      with self.subTest(sparse=name):
+        np.testing.assert_array_equal(exported[name], sparsity_utils.sparsify(jnp.asarray(weight), _RULE_2_4, axis=-1))
+    for name, weight in expected_untouched.items():
+      with self.subTest(untouched=name):
+        np.testing.assert_array_equal(exported[name], weight)
+
+  def test_export_experts_only_preserves_latent_and_shared_projections(self):
+    """Under weight_sparsity_experts_only, only routed experts are masked; dense/shared paths stay untouched."""
+    rng = np.random.default_rng(2)
+    expected_sparse = {
+        "model.layers.0.mlp.experts.0.gate_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.layers.0.mlp.experts.gate_up_proj": rng.normal(size=(2, 6, 8)).astype(np.float32),
+        "language_model.model.layers.0.block_sparse_moe.experts.0.w1.weight": rng.normal(size=(6, 8)).astype(np.float32),
+    }
+    expected_untouched = {
+        "model.layers.0.mlp.latent_down.weight": rng.normal(size=(4, 8)).astype(np.float32),
+        "language_model.model.layers.0.block_sparse_moe.routed_expert_down_proj.weight": rng.normal(size=(4, 8)).astype(
+            np.float32
+        ),
+        "model.layers.0.mlp.shared_experts.gate_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.layers.0.self_attn.q_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+    }
+    all_weights = list(expected_sparse.items()) + list(expected_untouched.items())
+    config = _fake_config(weight_sparsity_layers="0", num_decoder_layers=1, weight_sparsity_experts_only=True)
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(all_weights, config))
+
+    for name, weight in expected_sparse.items():
+      with self.subTest(sparse=name):
+        np.testing.assert_array_equal(exported[name], sparsity_utils.sparsify(jnp.asarray(weight), _RULE_2_4, axis=-1))
+    for name, weight in expected_untouched.items():
+      with self.subTest(untouched=name):
+        np.testing.assert_array_equal(exported[name], weight)
+
+  def test_export_all_layers_excludes_mtp_and_scanned_ple(self):
+    """When weight_sparsity_layers='', MTP layers (>= num_decoder_layers) and scanned .ple. tensors remain dense."""
+    rng = np.random.default_rng(3)
+    decoder_w = rng.normal(size=(6, 8)).astype(np.float32)
+    mtp_w = rng.normal(size=(6, 8)).astype(np.float32)
+    ple_w = rng.normal(size=(6, 8)).astype(np.float32)
+    weights = [
+        ("model.layers.0.mlp.down_proj.weight", decoder_w),
+        ("model.layers.2.mlp.down_proj.weight", mtp_w),
+        ("model.layers.0.ple.proj.weight", ple_w),
+    ]
+    config = _fake_config(weight_sparsity_layers="", num_decoder_layers=2, scan_layers=True)
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(weights, config))
+    with self.subTest(name="decoder_layer"):
+      np.testing.assert_array_equal(
+          exported["model.layers.0.mlp.down_proj.weight"],
+          sparsity_utils.sparsify(jnp.asarray(decoder_w), _RULE_2_4, axis=-1),
+      )
+    with self.subTest(name="mtp_layer_untouched"):
+      np.testing.assert_array_equal(exported["model.layers.2.mlp.down_proj.weight"], mtp_w)
+    with self.subTest(name="scanned_ple_untouched"):
+      np.testing.assert_array_equal(exported["model.layers.0.ple.proj.weight"], ple_w)
+
+  @parameterized.named_parameters(
+      ("all_layers", "", {0, 1, 2, 3}, {4}),
+      ("subset_layer_1", "1", {2, 3}, {0, 1, 4}),
+  )
+  def test_export_gemma2_paired_layers(self, layers_spec, sparse_hf_layers, dense_hf_layers):
+    """Gemma 2 pairs two HF decoder layers (2*i, 2*i+1) per MaxText decoder layer."""
+    rng = np.random.default_rng(4)
+    weights = {f"model.layers.{i}.mlp.down_proj.weight": rng.normal(size=(6, 8)).astype(np.float32) for i in range(5)}
+    config = _fake_config(
+        weight_sparsity_layers=layers_spec,
+        num_decoder_layers=2,
+        decoder_block=config_types.DecoderBlockType.GEMMA2,
+    )
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(list(weights.items()), config))
+    for i in sparse_hf_layers:
+      name = f"model.layers.{i}.mlp.down_proj.weight"
+      with self.subTest(sparse_hf_layer=i):
+        np.testing.assert_array_equal(
+            exported[name], sparsity_utils.sparsify(jnp.asarray(weights[name]), _RULE_2_4, axis=-1)
+        )
+    for i in dense_hf_layers:
+      name = f"model.layers.{i}.mlp.down_proj.weight"
+      with self.subTest(dense_hf_layer=i):
+        np.testing.assert_array_equal(exported[name], weights[name])
+
+  def test_export_gpt_oss_experts_sparsified_along_axis_1(self):
+    rng = np.random.default_rng(1)
+    expert_w = rng.normal(size=(2, 8, 6)).astype(np.float32)
+    weights = [("model.layers.0.mlp.experts.gate_up_proj", expert_w)]
+    config = _fake_config(weight_sparsity_layers="0", num_decoder_layers=1, decoder_block="gpt_oss")
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(weights, config))
+    np.testing.assert_array_equal(
+        exported["model.layers.0.mlp.experts.gate_up_proj"],
+        sparsity_utils.sparsify(jnp.asarray(expert_w), _RULE_2_4, axis=1),
+    )
+
+  def test_export_noop_without_sparsity(self):
+    weights = [("model.layers.0.mlp.down_proj.weight", np.ones((4, 8), np.float32))]
+    config = _fake_config(weight_sparsity_n=None)
+    # pylint: disable-next=protected-access
+    self.assertIs(conversion_utils._maybe_sparsify_outputs(weights, config), weights)
+
+  @parameterized.named_parameters(
+      ("str_fp8_full", "fp8_full"),
+      ("enum_fp8_full", config_types.QuantizationType.FP8_FULL),
+  )
+  def test_export_noop_with_quantization(self, quantization):
+    weights = [("model.layers.0.mlp.down_proj.weight", np.ones((4, 8), np.float32))]
+    config = _fake_config(quantization=quantization)
+    # pylint: disable-next=protected-access
+    self.assertIs(conversion_utils._maybe_sparsify_outputs(weights, config), weights)
+
+  def test_export_noop_on_minimal_config_without_sparsity_attrs(self):
+    weights = [("model.layers.0.mlp.down_proj.weight", np.ones((4, 8), np.float32))]
+    # pylint: disable-next=protected-access
+    self.assertIs(conversion_utils._maybe_sparsify_outputs(weights, types.SimpleNamespace()), weights)
+
+  def test_process_maxtext_param_sparsifies_unscanned_layer(self):
+    """End-to-end process_maxtext_param applies N:M sparsity along HF input axis on an unscanned layer."""
+    mt_weight = jax.random.normal(jax.random.key(9), (8, 6), jnp.float32)
+    hf_path = "model.layers.0.mlp.down_proj.weight"
+    unscanned_cfg = _fake_config(
+        weight_sparsity_layers="0",
+        num_decoder_layers=2,
+        scan_layers=False,
+        weight_dtype="float32",
+        model_name="default",
+    )
+    unscanned_out = dict(
+        conversion_utils.process_maxtext_param(
+            maxtext_param_key="params-decoder-layers_0-mlp-wo-kernel",
+            maxtext_param_weight=mt_weight,
+            param_map={"params-decoder-layers_0-mlp-wo-kernel": hf_path},
+            hook_fn_map={"params-decoder-layers_0-mlp-wo-kernel": lambda w, _shape: jnp.swapaxes(w, -1, -2)},
+            hf_shape_map={hf_path: (6, 8)},
+            maxtext_config=unscanned_cfg,
+        )
+    )
+    expected_l0 = np.asarray(sparsity_utils.sparsify(mt_weight.T, _RULE_2_4, axis=-1))
+    np.testing.assert_array_equal(unscanned_out[hf_path], expected_l0)
+
+  def test_process_maxtext_param_sparsifies_scanned_layers(self):
+    """End-to-end process_maxtext_param masks all layers when exporting scanned weights."""
+    scanned_weight = jax.random.normal(jax.random.key(10), (2, 8, 6), jnp.float32)
+    hf_paths = [
+        "model.layers.0.mlp.down_proj.weight",
+        "model.layers.1.mlp.down_proj.weight",
+    ]
+    scanned_cfg = _fake_config(
+        weight_sparsity_layers="",
+        num_decoder_layers=2,
+        scan_layers=True,
+        param_scan_axis=0,
+        weight_dtype="float32",
+        model_name="default",
+    )
+    scanned_out = dict(
+        conversion_utils.process_maxtext_param(
+            maxtext_param_key="params-decoder-layers-mlp-wo-kernel",
+            maxtext_param_weight=scanned_weight,
+            param_map={"params-decoder-layers-mlp-wo-kernel": hf_paths},
+            hook_fn_map={"params-decoder-layers-mlp-wo-kernel": lambda w, _shape: jnp.swapaxes(w, -1, -2)},
+            hf_shape_map={p: (6, 8) for p in hf_paths},
+            maxtext_config=scanned_cfg,
+        )
+    )
+    for i, path in enumerate(hf_paths):
+      with self.subTest(layer=i):
+        np.testing.assert_array_equal(
+            scanned_out[path], np.asarray(sparsity_utils.sparsify(scanned_weight[i].T, _RULE_2_4, axis=-1))
+        )
+
+  def test_process_maxtext_param_sparsifies_stacked_scanned_moe(self):
+    """End-to-end process_maxtext_param Case 4 masks 2D [experts][layers] scanned MoE exports."""
+    # Shape: [num_experts=2, num_layers=2, in_dim=8, out_dim=6]
+    moe_weight = jax.random.normal(jax.random.key(11), (2, 2, 8, 6), jnp.float32)
+    hf_paths = [
+        [f"model.layers.{layer}.mlp.experts.{expert}.down_proj.weight" for layer in range(2)] for expert in range(2)
+    ]
+    moe_cfg = _fake_config(
+        weight_sparsity_layers="",
+        weight_sparsity_experts_only=True,
+        num_decoder_layers=2,
+        scan_layers=True,
+        param_scan_axis=0,
+        weight_dtype="float32",
+        model_name="default",
+    )
+    flat_paths = [p for row in hf_paths for p in row]
+    exported = dict(
+        conversion_utils.process_maxtext_param(
+            maxtext_param_key="params-decoder-layers-MoeBlock_0-wo",
+            maxtext_param_weight=moe_weight,
+            param_map={"params-decoder-layers-MoeBlock_0-wo": hf_paths},
+            hook_fn_map={"params-decoder-layers-MoeBlock_0-wo": lambda w, _shape: jnp.swapaxes(w, -1, -2)},
+            hf_shape_map={p: (6, 8) for p in flat_paths},
+            maxtext_config=moe_cfg,
+        )
+    )
+    for expert in range(2):
+      for layer in range(2):
+        path = hf_paths[expert][layer]
+        with self.subTest(expert=expert, layer=layer):
+          expected = np.asarray(sparsity_utils.sparsify(moe_weight[expert, layer].T, _RULE_2_4, axis=-1))
+          np.testing.assert_array_equal(exported[path], expected)
 
 
 class SparsifyAndProviderTest(parameterized.TestCase):
