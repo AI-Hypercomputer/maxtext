@@ -250,7 +250,8 @@ def scan_layers(layers: nnx.Sequential, *, param_scan_axis: int) -> nnx.Module:
   become an `nnx.Sequential` of `ScannedLayers`, one per run.
   """
   prior_remat = getattr(layers, "remat", None)
-  runs = _identical_runs(list(layers))
+  # `.layers` rather than iterating the container: `nnx.Sequential` is only iterable from Flax 0.12.12.
+  runs = _identical_runs(list(layers.layers))
   scanned = []
   for run in runs:
     if isinstance(run[0], ScannedLayers):
@@ -298,3 +299,152 @@ def maybe_apply_scan(model: nnx.Module, config) -> nnx.Module:
   if not config.scan_layers:
     return model
   return apply_scan(model, param_scan_axis=config.param_scan_axis)
+
+
+def _place_array(value: Any, like: Any) -> Any:
+  """Places `value` with `like.sharding` when it is a `NamedSharding` and not already placed there."""
+  sharding = getattr(like, "sharding", None)
+  if isinstance(sharding, NamedSharding) and getattr(value, "sharding", None) != sharding:
+    return jax.device_put(value, sharding)
+  return value
+
+
+def _get_path(tree: dict, path: tuple) -> Any:
+  for key in path:
+    tree = tree[key]
+  return tree
+
+
+def _set_path(tree: dict, path: tuple, value: Any) -> None:
+  for key in path[:-1]:
+    tree = tree[key]
+  tree[path[-1]] = value
+
+
+def _validate_structure(path: tuple, value: Any, like: Any) -> None:
+  """Checks key and shape compatibility between a source tree and `unscanned`'s target tree."""
+  if isinstance(like, dict):
+    if not isinstance(value, dict) or set(value) != set(like):
+      got = sorted(map(str, value)) if isinstance(value, dict) else type(value).__name__
+      raise ValueError(
+          f"Cannot unscan: state at {'/'.join(map(str, path)) or '<root>'} is {got}, but the unscanned model "
+          f"has {sorted(map(str, like))}."
+      )
+    for key in like:
+      _validate_structure(path + (key,), value[key], like[key])
+    return
+  if tuple(value.shape) != tuple(like.shape):
+    raise ValueError(
+        f"Cannot unscan: {'/'.join(map(str, path))} has shape {tuple(value.shape)}, but the unscanned model "
+        f"expects {tuple(like.shape)}."
+    )
+
+
+def _unstack_leaf_into_layers(
+    leaf_path: tuple,
+    var: nnx.Variable,
+    param_scan_axis: int,
+    num_layers: int,
+    layer_targets: Sequence[dict],
+    layer_outputs: Sequence[dict],
+    *,
+    free_source: bool,
+) -> None:
+  """Slices one stacked variable leaf into per-layer targets, placing each slice before freeing the source."""
+  axis = _stack_axis(var, param_scan_axis, stacked=True)
+  stacked = var[...]
+  for index in range(num_layers):
+    like = _get_path(layer_targets[index], leaf_path)
+    sliced = jnp.take(stacked, index, axis=axis)
+    _set_path(layer_outputs[index], leaf_path, _place_array(sliced, like))
+  if free_source and isinstance(stacked, jax.Array) and not stacked.is_deleted():
+    stacked.delete()
+
+
+def unscan(model: nnx.Module, unscanned: nnx.Module, *, free_source: bool = False) -> nnx.Module:
+  """Moves the state of a scanned `model` into `unscanned`, its unscanned twin; returns `unscanned`.
+
+  The inverse of `apply_scan` for drivers that run layers one by one, such as
+  vLLM serving, where every layer reads and writes its own KV cache: a scanned
+  checkpoint is restored into the scanned model, then unstacked once here
+  rather than sliced out of the stack on every step.
+
+  `unscanned` is the same model built without the scan transform; an abstract
+  one (`nnx.eval_shape`) is enough, and costs no memory. Each `ScannedLayers`
+  in `model` must sit where `unscanned` has an `nnx.Sequential`, either
+  replacing it (one run of identical layers) or as one of the runs inside it.
+  Arrays are placed with the sharding `unscanned` declares for them. When
+  `free_source=True`, each stacked source buffer is deleted as soon as its
+  per-layer slices are placed, keeping peak memory near one copy of the weights.
+
+  Raises:
+    ValueError: If the two models' layer stacks do not line up.
+  """
+  containers = [(path, node) for path, node in nnx.iter_graph(model) if isinstance(node, ScannedLayers)]
+  target = nnx.to_pure_dict(nnx.state(unscanned))
+  new_state = nnx.to_pure_dict(nnx.state(model))
+
+  # Group scanned runs by their owning stack path and validate every target slot before slicing or freeing.
+  runs_by_stack: dict[tuple, list[ScannedLayers]] = {}
+  for path, container in containers:
+    # A run inside an `nnx.Sequential` of runs lives at `<stack>/layers/<run>`; a lone run replaces the stack.
+    in_runs = len(path) >= 2 and path[-2] == "layers" and isinstance(path[-1], int)
+    stack_path = path[:-2] if in_runs else path
+    runs_by_stack.setdefault(stack_path, []).append(container)
+
+  for stack_path, runs in runs_by_stack.items():
+    # Build shape-only placeholders so structure and shapes are validated before mutating or freeing buffers.
+    placeholder_layers: dict[int, Any] = {}
+    offset = 0
+    for run in runs:
+      axis = run._param_scan_axis  # pylint: disable=protected-access
+      run_state = nnx.state(run)
+      layer_shape_tree = nnx.to_pure_dict(
+          jax.tree.map(
+              lambda v, axis=axis: jax.ShapeDtypeStruct(
+                  v.shape[: _stack_axis(v, axis, stacked=True)] + v.shape[_stack_axis(v, axis, stacked=True) + 1 :],
+                  v.dtype,
+              ),
+              run_state,
+              is_leaf=_is_variable,
+          )
+      )
+      for i in range(run.num_layers):
+        placeholder_layers[offset + i] = layer_shape_tree
+      offset += run.num_layers
+    _set_path(new_state, stack_path, {"layers": placeholder_layers})
+  _validate_structure((), new_state, target)
+
+  # Place non-scanned leaves directly; skip stacked stacks (populated leaf-by-leaf below).
+  stack_paths = set(runs_by_stack)
+
+  def _place_non_scanned(path, value, like):
+    if path in stack_paths:
+      return {"layers": {}}
+    if isinstance(like, dict):
+      return {key: _place_non_scanned(path + (key,), value[key], like[key]) for key in like}
+    return _place_array(value, like)
+
+  placed_state = _place_non_scanned((), new_state, target)
+
+  # Unstack and place each scanned variable leaf directly into its per-layer targets, freeing source buffers
+  # as each leaf finishes when `free_source=True`.
+  for stack_path, runs in runs_by_stack.items():
+    target_layers = _get_path(target, stack_path)["layers"]
+    out_layers = _get_path(placed_state, stack_path)["layers"]
+    offset = 0
+    for run in runs:
+      axis = run._param_scan_axis  # pylint: disable=protected-access
+      run_state = nnx.state(run)
+      slice_targets = [target_layers[offset + i] for i in range(run.num_layers)]
+      slice_outputs = [jax.tree.map(lambda _: None, t) for t in slice_targets]
+      for leaf_path, var in nnx.to_flat_state(run_state):
+        _unstack_leaf_into_layers(
+            leaf_path, var, axis, run.num_layers, slice_targets, slice_outputs, free_source=free_source
+        )
+      for i, layer_out in enumerate(slice_outputs):
+        out_layers[offset + i] = layer_out
+      offset += run.num_layers
+
+  nnx.update(unscanned, placed_state)
+  return unscanned

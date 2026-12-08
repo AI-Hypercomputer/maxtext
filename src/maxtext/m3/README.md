@@ -284,6 +284,44 @@ for `bfloat16`; `float32` operands currently use `HIGHEST` until precision deleg
 `matmul_precision`). Quantizing MoE grouped GEMMs (`qwix` does not intercept `gmm_v2`/`tokamax`
 custom Pallas calls yet) is left for a follow-up.
 
+## Serving with vLLM
+
+`maxtext.inference.vllm_decode` serves an m3 model through vLLM and `tpu-inference` when run with
+`use_m3_model=true`, with the flags it takes for a legacy model:
+
+```sh
+python3 -m maxtext.inference.vllm_decode src/maxtext/configs/base.yml \
+    model_name=qwen3-0.6b tokenizer_path=Qwen/Qwen3-0.6B use_m3_model=true \
+    load_parameters_path=<checkpoint>/0/items scan_layers=<as the checkpoint was saved> \
+    vllm_hf_overrides='{architectures: ["MaxTextForCausalLM"]}' \
+    ici_tensor_parallelism=4 hbm_utilization_vllm=0.5 prompt="..." use_chat_template=True
+```
+
+Serving reuses the same model classes (`modeling_*.py`) with optional external `kv_caches` and
+`attention_metadata` arguments — no duplicate serving files and no `model_mode` branching. When
+`kv_caches` is passed, the decoder runs its layers one by one against per-layer paged caches and
+returns `(hidden_states, updated_kv_caches)` (vLLM runs `decoder.apply_output_head` separately on
+sampled tokens). Each concern has one place:
+
+| Concern | Where | Selected by |
+| :---- | :---- | :---- |
+| Forward pass | the family's `modeling_*.py` (accepts optional `kv_caches`, `attention_metadata`, `decoder_input_embeddings`) | `models.MODEL_VLLM_SERVING_SUPPORT` |
+| Attention over the paged KV cache | `core.kernels.PagedAttentionKernel` (`tpu-inference`'s ragged paged attention), resolved by `attention_from_config`; the cache is an argument and a result, never module state | `attention` in `core.sharding.PAGED_ATTENTION_MODES` (`vllm_rpa`, `vllm_batched_rpa`) |
+| Sharding on the runner's mesh | `core.sharding.ServingSharding`, matching `configs/inference/vllm.yml` for dense logical axes | `sharding_from_config` |
+| Scanned checkpoints | restored into the scanned model, then split once by `infra.scan.unscan` | `scan_layers` |
+| The vLLM contract (cache order, positions, logits) | `maxtext.integration.vllm` (`MaxTextForCausalLM`) | `use_m3_model` |
+
+`configs/inference/vllm.yml` sets `attention: vllm_rpa`, which is the single switch
+(`core.sharding.is_serving_config`) that selects `PagedAttentionKernel` and `ServingSharding`.
+`qwen3-0.6b` is supported today; models not in [`MODEL_VLLM_SERVING_SUPPORT`](models/__init__.py) are refused by name.
+Not yet supported (each fails fast): Qwen3-VL, MoE models, quantization, LoRA, padding `num_kv_heads` up to tensor
+parallelism, decode context parallelism (`dcp`), and `--use_tunix`.
+
+The adapter is installed into the environment as its own package
+(`maxtext_vllm_adapter`, from `src/maxtext/integration/vllm`), so vLLM runs the installed copy:
+reinstall it after changing the adapter (`install_tpu_post_train_extra_deps`, or
+`uv pip install --no-deps src/maxtext/integration/vllm`).
+
 ## Invariants for the training-engine and RL path
 
 m3 models must be drivable both by `m3/train/loop.py` and by the existing

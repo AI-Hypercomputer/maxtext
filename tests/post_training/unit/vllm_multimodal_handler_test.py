@@ -320,7 +320,7 @@ def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int =
   object.__setattr__(
       wrapper,
       "maxtext_config",
-      types.SimpleNamespace(dtype=jnp.float32, logical_axis_rules=(), emb_dim=emb_dim),
+      types.SimpleNamespace(dtype=jnp.float32, logical_axis_rules=(), emb_dim=emb_dim, use_m3_model=False),
   )
   object.__setattr__(wrapper, "model_mode", "autoregressive")
   object.__setattr__(wrapper, "num_deepstack_layers", num_deepstack_layers)

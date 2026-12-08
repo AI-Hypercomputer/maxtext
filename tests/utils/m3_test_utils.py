@@ -14,10 +14,17 @@
 
 """Helpers for m3 tests: reduced configs that keep a model small enough for CPU."""
 
+import os
+
 from flax import nnx
 import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh
+import numpy as np
 
 from maxtext.configs import pyconfig
+from maxtext.m3.core import sharding as m3_sharding
+from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tests.utils.test_helpers import get_test_config_path
 
 # The `base_*` keys are what the model YAMLs set; overriding the derived names
@@ -94,3 +101,53 @@ def _fmt(value) -> str:
 def flat_params(module: nnx.Module) -> dict[tuple, jax.Array]:
   """`{path: value}` for every `nnx.Param` in `module`."""
   return {path: var[...] for path, var in nnx.to_flat_state(nnx.state(module, nnx.Param))}
+
+
+def serving_config(model_name: str = "qwen3-0.6b", **overrides) -> pyconfig.HyperParameters:
+  """A reduced m3 config built the way the vLLM adapter builds its own, from `inference/vllm.yml`."""
+  args = {
+      "model_name": model_name,
+      "use_m3_model": True,
+      "override_model_config": True,
+      "dtype": "float32",
+      "weight_dtype": "float32",
+      "skip_jax_distributed_system": True,
+      "log_config": False,
+      **_TINY[model_name],
+      **overrides,
+  }
+  return pyconfig.initialize(["", os.path.join(MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml")], **args)
+
+
+def serving_mesh(axis_names=m3_sharding.SERVING_MESH_AXIS_NAMES) -> Mesh:
+  """The mesh `tpu-inference` builds for vLLM serving, over one device."""
+  return Mesh(np.array(jax.devices()[:1]).reshape((1,) * len(axis_names)), axis_names)
+
+
+def reference_paged_attention(  # pylint: disable=too-many-positional-arguments
+    mesh, q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution, attention_sink, sm_scale, *args, **kwargs
+):
+  """Stands in for `tpu-inference`'s ragged paged attention, for one request whose pages are contiguous.
+
+  `kv_cache` is `[max_tokens, kv_heads, 2, head_dim]` and `kv_lens[0]` the request's length after this step, so
+  the step's tokens are its last `q.shape[0]` positions.
+  """
+  del mesh, page_indices, cu_q_lens, distribution, attention_sink, args
+  assert kwargs.pop("update_kv_cache") is True
+  num_new, num_heads, _ = q.shape
+  total = int(kv_lens[0])
+  start = total - num_new
+  kv_cache = kv_cache.at[start:total, :, 0].set(k).at[start:total, :, 1].set(v)
+  groups = num_heads // k.shape[1]
+  keys = jnp.repeat(kv_cache[:total, :, 0], groups, axis=1)
+  values = jnp.repeat(kv_cache[:total, :, 1], groups, axis=1)
+  scores = jnp.einsum("qhd,thd->hqt", q, keys) * sm_scale
+  visible = jnp.arange(total)[None, :] <= (start + jnp.arange(num_new))[:, None]
+  probs = jax.nn.softmax(jnp.where(visible[None], scores, -jnp.inf), axis=-1)
+  return jnp.einsum("hqt,thd->qhd", probs, values), kv_cache
+
+
+def reference_kv_caches(config, max_tokens: int = 16) -> list[jax.Array]:
+  """Empty per-layer caches in the layout `reference_paged_attention` reads."""
+  shape = (max_tokens, config.num_kv_heads, 2, config.head_dim)
+  return [jnp.zeros(shape, config.dtype) for _ in range(config.num_decoder_layers)]

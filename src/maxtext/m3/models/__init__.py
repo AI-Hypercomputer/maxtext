@@ -23,6 +23,10 @@ Each family owns its architecture end to end:
 This module holds the single dispatch point (create_model) and the model
 registry. There is no shared Decoder, no shared attention class, and no
 model-name branching.
+
+Models that support vLLM paged-cache serving opt into
+`MODEL_VLLM_SERVING_SUPPORT`; `create_model` builds the same model class on the
+serving mesh with `ServingSharding` and `PagedAttentionKernel`.
 """
 
 from collections.abc import Callable
@@ -101,6 +105,8 @@ MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
 )
 # Models whose own shard_map kernel supports sharded ragged_dot across EP/TP/compound FSDP.
 MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset({"granite-3.0-1b-a400m", "granitemoe"})
+# Models whose `__call__` supports external paged `kv_caches` and `attention_metadata` for vLLM serving.
+MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset({"qwen3-0.6b"})
 
 
 def _unsupported_model_mesh_settings(config) -> dict[str, object]:
@@ -162,10 +168,21 @@ def create_model(config, mesh, **kwargs):
         f"Model {config.model_name!r} does not support the m3 backend (use_m3_model=True). "
         f"Registered models: {', '.join(sorted(MODEL_REGISTRY))}."
     )
+  serving = m3_sharding.is_serving_config(config)
+  if serving and config.model_name not in MODEL_VLLM_SERVING_SUPPORT:
+    raise ValueError(
+        f"Model {config.model_name!r} does not support m3 vLLM serving (attention={config.attention!r} with "
+        f"use_m3_model=True). Supported models: {', '.join(sorted(MODEL_VLLM_SERVING_SUPPORT))}."
+    )
   shard_mode = m3_sharding.get_enum(config, "shard_mode", m3_sharding.ShardMode.AUTO)
+  if serving and shard_mode != m3_sharding.ShardMode.AUTO:
+    raise ValueError(f"m3 vLLM serving requires shard_mode='auto'; got {shard_mode.value!r}.")
   if mesh is not None:
     if kwargs.get("sharding") is None:
-      m3_sharding.check_mesh(mesh, MODEL_SUPPORTED_MESH_AXES[config.model_name])
+      if serving:
+        m3_sharding.check_mesh(mesh, m3_sharding.SERVING_MESH_AXIS_NAMES, required=m3_sharding.SERVING_REQUIRED_MESH_AXES)
+      else:
+        m3_sharding.check_mesh(mesh, MODEL_SUPPORTED_MESH_AXES[config.model_name])
     axis_types = tuple(getattr(mesh, "axis_types", ()))
     is_explicit_mesh = (
         axis_types
