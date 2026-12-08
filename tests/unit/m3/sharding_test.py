@@ -1180,5 +1180,63 @@ class DefaultShardingMoERulesTest(parameterized.TestCase):
       self.assertEqual(sharding.out_sharding("act", ("experts", "expert_embed", "expert_mlp")), P("expert", None, None))
 
 
+class _Fake3DDevice:
+  """Minimal hashable fake device with 3D mesh coordinates."""
+
+  def __init__(self, coords, *, slice_index=0, device_id=0, core_on_chip=0, device_kind="TPU"):
+    self.coords = coords
+    self.core_on_chip = core_on_chip
+    self.slice_index = slice_index
+    self.process_index = slice_index
+    self.device_kind = device_kind
+    self.id = device_id
+
+
+class SingleTcSnakeMeshTest(parameterized.TestCase):
+  """Verifies `m3.core.sharding.create_mesh` dispatch for `single_tc_snake_y_xz`."""
+
+  @staticmethod
+  def _make_fake_3d_devices(dims, *, offset=(0, 0, 0), slice_index=0, id_offset=0):
+    dx, dy, dz = dims
+    ox, oy, oz = offset
+    return [
+        _Fake3DDevice(
+            coords=(ox + x, oy + y, oz + z),
+            slice_index=slice_index,
+            device_id=id_offset + (x * dy + y) * dz + z,
+        )
+        for x in range(dx)
+        for y in range(dy)
+        for z in range(dz)
+    ]
+
+  def test_create_mesh_matches_max_utils_for_single_and_multi_slice(self):
+    from maxtext.utils import max_utils  # pylint: disable=import-outside-toplevel
+
+    s0 = self._make_fake_3d_devices((2, 2, 4), slice_index=0, id_offset=0)
+    s1 = self._make_fake_3d_devices((2, 2, 4), slice_index=1, id_offset=16)
+    ici_shape = (1, 1, 2, 1, 1, 1, 1, 8)
+    dcn_shape = (2, 1, 1, 1, 1, 1, 1, 1)
+
+    mesh_1s = create_mesh(ici={"fsdp": 2, "expert": 8}, devices=s0, custom_mesh=sharding_lib.SINGLE_TC_SNAKE_Y_XZ)
+    ref_1s = max_utils.create_custom_device_mesh(ici_shape, (1,) * len(ici_shape), s0, max_utils.SINGLE_TC_SNAKE_Y_XZ)
+    self.assertTrue(np.array_equal(mesh_1s.devices, ref_1s))
+
+    mesh_2s = create_mesh(
+        ici={"fsdp": 2, "expert": 8}, dcn={"data": 2}, devices=s0 + s1, custom_mesh=sharding_lib.SINGLE_TC_SNAKE_Y_XZ
+    )
+    ref_2s = max_utils.create_custom_device_mesh(ici_shape, dcn_shape, s0 + s1, max_utils.SINGLE_TC_SNAKE_Y_XZ)
+    self.assertTrue(np.array_equal(mesh_2s.devices, ref_2s))
+
+    with self.assertRaisesRegex(ValueError, "exactly 2 non-unit"):
+      create_mesh(
+          ici={"data": 2, "fsdp": 2, "expert": 4},
+          devices=s0,
+          custom_mesh=sharding_lib.SINGLE_TC_SNAKE_Y_XZ,
+      )
+    self.assertNotIn("np", vars(sharding_lib))
+    self.assertNotIn("numpy", vars(sharding_lib))
+
+
 if __name__ == "__main__":
   absltest.main()
