@@ -986,6 +986,13 @@ class MlaAttention(BaseModel):
           "(compatible with attention_sink, record_max_logits/QK-Clip, and segment_ids)."
       ),
   )
+  mla_ulysses_quantize_out_a2a: bool = Field(
+      False,
+      description=(
+          "When mla_hybrid_ulysses and static FP8 calibration are enabled, quantize attention output O (f8e4m3fn) "
+          "and backward gradients dO/dQ (f8e5m2) before Hybrid Ulysses head<->seq All-to-All to halve ICI bytes."
+      ),
+  )
   use_mla_absorbed_mqa: bool = Field(
       False,
       description=(
@@ -8997,6 +9004,28 @@ class MaxTextConfig(
           raise ValueError(
               f"`mla_hybrid_ulysses=True` requires `num_query_heads` ({self.num_query_heads}) to be divisible "
               f"by context_parallelism * tensor_parallelism ({head_div})."
+          )
+    if self.mla_ulysses_quantize_out_a2a:
+      if not self.mla_hybrid_ulysses:
+        raise ValueError("`mla_ulysses_quantize_out_a2a=True` requires `mla_hybrid_ulysses=True`.")
+      for field_name in ("act_quantization_calibration_method", "bwd_quantization_calibration_method"):
+        calib = str(getattr(self, field_name, ""))
+        valid_fixed = False
+        if calib.lower().startswith("fixed"):
+          parts = [p.strip() for p in calib.split(",")]
+          try:
+            if len(parts) == 2:
+              max_val = float(parts[1])
+              valid_fixed = math.isfinite(max_val) and max_val > 0.0
+            elif len(parts) == 3:
+              min_val, max_val = float(parts[1]), float(parts[2])
+              valid_fixed = math.isfinite(max_val) and max_val > 0.0 and min_val == -max_val
+          except ValueError:
+            valid_fixed = False
+        if not valid_fixed:
+          raise ValueError(
+              f"`mla_ulysses_quantize_out_a2a=True` requires `{field_name}` to use symmetric positive finite "
+              f"static calibration ('fixed,<max>' or 'fixed,-<max>,<max>'), got {calib!r}."
           )
     if self.attention_type == AttentionType.CHUNK.value and (
         not isinstance(self.chunk_attn_window_size, int) or self.chunk_attn_window_size <= 0

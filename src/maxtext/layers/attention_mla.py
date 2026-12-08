@@ -63,12 +63,14 @@ from maxtext.common.common_types import (
     Q_LENGTH,
     AttentionType,
     DEFAULT_MASK_VALUE,
+    ShardMode,
 )
 
 from maxtext.layers.attentions import Attention
 from maxtext.layers.initializers import nd_dense_init, NdInitializer
 from maxtext.layers.linears import DenseGeneral
 from maxtext.layers.normalizations import RMSNorm
+from maxtext.layers import quantizations
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.inference import kvcache
 from maxtext.inference.kvcache import KVQuant
@@ -973,10 +975,70 @@ class MLA(Attention):
     if self._hybrid_ulysses_active(model_mode):
       # Single AllToAll (seq <-> heads) across context axis so each CP rank holds full seq for H/CP heads.
       # Placed here (symmetric with `mla_kv_projection`) so MLA subclasses overriding `__call__` stay in sync.
-      query = maybe_shard_with_name(
-          query, self._hybrid_ulysses_head_sharding(BATCH_ATTN), self.config.shard_mode, self.config.debug_sharding
-      )
+      query = self._reshard_hybrid_ulysses_query(query, query_logical_name)
     return query, low_rank_q
+
+  def _reshard_hybrid_ulysses_query(self, query: Array, query_logical_name: AxisNames) -> Array:
+    """Reshards `query` from sequence-sharded to head-sharded, optionally quantizing backward `dQ` to FP8."""
+    q_head_sh = self._hybrid_ulysses_head_sharding(BATCH_ATTN)
+    if self.config.mla_ulysses_quantize_out_a2a:
+      bwd_s = float(quantizations.get_static_scale(jnp.float8_e5m2, self.config.bwd_quantization_calibration_method))
+      q_seq_sh = create_sharding(self.mesh, query_logical_name)
+      sm = self.config.shard_mode
+      dbg = self.config.debug_sharding
+
+      @jax.custom_vjp
+      def _ulysses_q_fp8_bwd_a2a(x):
+        return maybe_shard_with_name(x, q_head_sh, sm, dbg)
+
+      def _ulysses_q_fp8_bwd_a2a_fwd(x):
+        return _ulysses_q_fp8_bwd_a2a(x), None
+
+      def _ulysses_q_fp8_bwd_a2a_bwd(_, g):
+        bfmax = float(jnp.finfo(jnp.float8_e5m2).max)
+        qg = jnp.clip(g.astype(jnp.float32) * (1.0 / bwd_s), -bfmax, bfmax).astype(jnp.float8_e5m2)
+        if sm != ShardMode.EXPLICIT:
+          qg = jax.lax.optimization_barrier(maybe_shard_with_name(qg, q_head_sh, sm, dbg))
+        qg = maybe_shard_with_name(qg, q_seq_sh, sm, dbg)
+        return ((qg.astype(jnp.float32) * bwd_s).astype(g.dtype),)
+
+      _ulysses_q_fp8_bwd_a2a.defvjp(_ulysses_q_fp8_bwd_a2a_fwd, _ulysses_q_fp8_bwd_a2a_bwd)
+      return _ulysses_q_fp8_bwd_a2a(query)
+    return maybe_shard_with_name(query, q_head_sh, self.config.shard_mode, self.config.debug_sharding)
+
+  def _reshard_hybrid_ulysses_out(self, out: Array, out_logical_name: AxisNames, model_mode) -> Array:
+    """Reshards attention output `O` from head-sharded to sequence-sharded, optionally quantizing `O`/`dO` to FP8."""
+    if self._hybrid_ulysses_active(model_mode) and self.config.mla_ulysses_quantize_out_a2a:
+      act_s = float(quantizations.get_static_scale(jnp.float8_e4m3fn, self.config.act_quantization_calibration_method))
+      bwd_s = float(quantizations.get_static_scale(jnp.float8_e5m2, self.config.bwd_quantization_calibration_method))
+      out_sh = create_sharding(self.mesh, out_logical_name)
+      in_sh = self._hybrid_ulysses_head_sharding(BATCH_ATTN)
+      sm = self.config.shard_mode
+      dbg = self.config.debug_sharding
+
+      @jax.custom_vjp
+      def _ulysses_out_fp8_a2a(x):
+        fmax = float(jnp.finfo(jnp.float8_e4m3fn).max)
+        q = jnp.clip(x.astype(jnp.float32) * (1.0 / act_s), -fmax, fmax).astype(jnp.float8_e4m3fn)
+        if sm != ShardMode.EXPLICIT:
+          q = jax.lax.optimization_barrier(maybe_shard_with_name(q, in_sh, sm, dbg))
+        q = maybe_shard_with_name(q, out_sh, sm, dbg)
+        return (q.astype(jnp.float32) * act_s).astype(x.dtype)
+
+      def _ulysses_out_fp8_a2a_fwd(x):
+        return _ulysses_out_fp8_a2a(x), None
+
+      def _ulysses_out_fp8_a2a_bwd(_, g):
+        bfmax = float(jnp.finfo(jnp.float8_e5m2).max)
+        qg = jnp.clip(g.astype(jnp.float32) * (1.0 / bwd_s), -bfmax, bfmax).astype(jnp.float8_e5m2)
+        if sm != ShardMode.EXPLICIT:
+          qg = jax.lax.optimization_barrier(maybe_shard_with_name(qg, out_sh, sm, dbg))
+        qg = maybe_shard_with_name(qg, in_sh, sm, dbg)
+        return ((qg.astype(jnp.float32) * bwd_s).astype(g.dtype),)
+
+      _ulysses_out_fp8_a2a.defvjp(_ulysses_out_fp8_a2a_fwd, _ulysses_out_fp8_a2a_bwd)
+      return _ulysses_out_fp8_a2a(out)
+    return self._maybe_shard_with_logical(out, out_logical_name)
 
   def _hybrid_ulysses_active(self, model_mode) -> bool:
     """Returns True when MLA-Aware Hybrid Ulysses CP is active for this call."""
@@ -1730,7 +1792,7 @@ class MLA(Attention):
     if self.use_absorbed_mqa:
       out = self.absorb_output(out)
 
-    out = self._maybe_shard_with_logical(out, self.out_axis_names)
+    out = self._reshard_hybrid_ulysses_out(out, self.out_axis_names, model_mode)
     out = jax.ad_checkpoint.checkpoint_name(out, "attention_out")
 
     if self.use_output_gate:

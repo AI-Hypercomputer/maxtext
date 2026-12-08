@@ -806,6 +806,7 @@ qk_rope_head_dim: 64
 v_head_dim: 128
 use_sliced_mla_proj: false # Whether to slice projection kernel weights before contraction in MLA instead of running full projection + jnp.split.
 mla_hybrid_ulysses: false # MLA-Aware Hybrid Ulysses CP: all-gather compressed [c_kv, k_rope] across context axis, shard wkv_b/Q/K/V/O across heads, and run local full-sequence attention.
+mla_ulysses_quantize_out_a2a: false # When mla_hybrid_ulysses and static FP8 calibration are enabled, quantize O (f8e4m3fn) and backward dO/dQ (f8e5m2) before Hybrid Ulysses head<->seq All-to-All.
 use_mla_absorbed_mqa: false # Whether to use Absorbed-Query Latent MQA mode in MLA (optimizes AR decode KV cache footprint/bandwidth at the cost of higher prefill/training FLOPs).
 
 # Compressed Attention parameters

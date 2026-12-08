@@ -609,6 +609,7 @@ class Hy4Attention(attention_mla.MLA):
     if self.use_absorbed_mqa:
       out = self.absorb_output(out)
 
+    out = self._reshard_hybrid_ulysses_out(out, out_logical_name, model_mode)
     out_sharding = create_sharding(self.mesh, out_logical_name)
     # Apply elementwise sigmoid gate (`gate_proj`) before `out_projection` (`o_proj`)
     # [B, S, H, v_head_dim]

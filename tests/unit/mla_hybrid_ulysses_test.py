@@ -441,6 +441,115 @@ class MlaHybridUlyssesTest(absltest.TestCase):
         with self.assertRaises(ValueError):
           op_lb.tpu_flash_attention(q_in, k_in, v_in, seg_in, model_mode=MODEL_MODE_TRAIN)
 
+  def test_mla_ulysses_quantize_out_a2a_validation_hlo_and_parity(self):
+    """Verifies `mla_ulysses_quantize_out_a2a` config validation, FP8 O/dO/dQ A2A HLO, and parity."""
+    # Config validation: requires mla_hybrid_ulysses=True and symmetric positive finite static calibration.
+    with self.assertRaises(ValueError):
+      _make_config(
+          mla_hybrid_ulysses=False,
+          mla_ulysses_quantize_out_a2a=True,
+          act_quantization_calibration_method="fixed,-16,16",
+          bwd_quantization_calibration_method="fixed,-16,16",
+      )
+    for bad_calib in ("absmax", "fixed,0", "fixed,inf", "fixed,-inf,inf", "fixed,-1,2"):
+      with self.subTest(bad_act=bad_calib), self.assertRaises(ValueError):
+        _make_config(
+            mla_hybrid_ulysses=True,
+            mla_ulysses_quantize_out_a2a=True,
+            act_quantization_calibration_method=bad_calib,
+            bwd_quantization_calibration_method="fixed,-16,16",
+        )
+      with self.subTest(bad_bwd=bad_calib), self.assertRaises(ValueError):
+        _make_config(
+            mla_hybrid_ulysses=True,
+            mla_ulysses_quantize_out_a2a=True,
+            act_quantization_calibration_method="fixed,-16,16",
+            bwd_quantization_calibration_method=bad_calib,
+        )
+
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+
+    key_x, key_c = jax.random.split(jax.random.PRNGKey(31))
+    x_np = np.asarray(jax.random.normal(key_x, (_BATCH, _SEQ_LEN, _HIDDEN), jnp.float32))
+    cot_np = np.asarray(jax.random.normal(key_c, (_BATCH, _SEQ_LEN, _HIDDEN), jnp.float32))
+    pos_np = np.broadcast_to(np.arange(_SEQ_LEN, dtype=np.int32)[None, :], (_BATCH, _SEQ_LEN))
+    seg_np = np.broadcast_to(
+        np.concatenate([np.ones(_SEQ_LEN // 2, dtype=np.int32), np.full(_SEQ_LEN // 2, 2, dtype=np.int32)])[None, :],
+        (_BATCH, _SEQ_LEN),
+    )
+
+    def run(cfg):
+      mesh = maxtext_utils.get_mesh_from_config(cfg)
+      mod = _build_mla(cfg, mesh)
+      graphdef, params, rest = nnx.split(mod, nnx.Param, ...)
+
+      def loss_fn(p, x_in, pos_in, seg_in):
+        m = nnx.merge(graphdef, p, rest)
+        y, _ = m(
+            x_in,
+            x_in,
+            inputs_positions=pos_in,
+            decoder_segment_ids=seg_in,
+            model_mode=MODEL_MODE_TRAIN,
+            deterministic=True,
+        )
+        return jnp.sum(y * jnp.asarray(cot_np)), y
+
+      with mesh, nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        x_sh = jax.device_put(x_np, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context", None)))
+        pos_sh = jax.device_put(pos_np, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context")))
+        seg_sh = jax.device_put(seg_np, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context")))
+        fn = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
+        lowered = fn.lower(params, x_sh, pos_sh, seg_sh)
+        lowered_hlo = lowered.as_text("hlo")
+        compiled = lowered.compile()
+        compiled_hlo = compiled.as_text()
+        (_, y), (gp, gx) = compiled(params, x_sh, pos_sh, seg_sh)
+      return np.asarray(y), np.asarray(gx), [np.asarray(g) for g in jax.tree.leaves(gp)], lowered_hlo, compiled_hlo
+
+    y_ref, gx_ref, gp_ref, lowered_hlo_ref, compiled_hlo_ref = run(
+        _make_config(mla_hybrid_ulysses=True, mla_ulysses_quantize_out_a2a=False)
+    )
+    y_fp8, gx_fp8, gp_fp8, lowered_hlo_fp8, compiled_hlo_fp8 = run(
+        _make_config(
+            mla_hybrid_ulysses=True,
+            mla_ulysses_quantize_out_a2a=True,
+            act_quantization_calibration_method="fixed,-16,16",
+            bwd_quantization_calibration_method="fixed,-16,16",
+        )
+    )
+
+    # Verify lowered HLO pins the sharding boundaries directly on f8e4m3fn (O) and f8e5m2 (dO, dQ).
+    self.assertRegex(lowered_hlo_fp8, r"f8e4m3fn\[[^\]]+\](?:\{[^}]+\})?\s+custom-call\([^\n]*Sharding")
+    self.assertGreaterEqual(
+        len(re.findall(r"f8e5m2\[[^\]]+\](?:\{[^}]+\})?\s+custom-call\([^\n]*Sharding", lowered_hlo_fp8)), 2
+    )
+    self.assertNotRegex(lowered_hlo_ref, r"f8e(?:4m3fn|5m2)\[[^\]]+\](?:\{[^}]+\})?\s+custom-call\([^\n]*Sharding")
+
+    # Verify compiled HLO executes O, dO, and dQ all-to-all on the quantized type rather than hoisting to f32.
+    # On TPU these stay f8e4m3fn/f8e5m2; on CPU XLA's FloatNormalization promotes FP8 collectives to f16 after SPMD.
+    narrow_a2a_pat = r"(?:f8e4m3fn|f8e5m2|f16)\[[^\]]+\][^\n]*\ball-to-all\("
+    narrow_a2a_fp8 = re.findall(narrow_a2a_pat, compiled_hlo_fp8)
+    self.assertGreaterEqual(
+        len(narrow_a2a_fp8),
+        3,
+        f"Expected >=3 narrowed FP8 all-to-all ops (O, dO, dQ) in compiled HLO; got: {narrow_a2a_fp8}",
+    )
+    self.assertNotRegex(compiled_hlo_ref, narrow_a2a_pat)
+
+    # Numerical parity within FP8 quantization noise.
+    def _rel_l2(a, b):
+      return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-8))
+
+    self.assertTrue(np.isfinite(y_fp8).all())
+    self.assertTrue(np.isfinite(gx_fp8).all())
+    self.assertLess(_rel_l2(y_fp8, y_ref), 0.15)
+    self.assertLess(_rel_l2(gx_fp8, gx_ref), 0.20)
+    for g_fp8, g_ref in zip(gp_fp8, gp_ref):
+      self.assertTrue(np.isfinite(g_fp8).all())
+      self.assertLess(_rel_l2(g_fp8, g_ref), 0.20)
+
 
 if __name__ == "__main__":
   absltest.main()
