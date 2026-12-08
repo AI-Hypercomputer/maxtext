@@ -242,7 +242,9 @@ class DeepSeek41InitAndConfigTest(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, "ds41_vision_grid"):
         mm_testing.mini_vision_maxtext_config(ds41_vision_grid=bad_grid)
 
-    # Text-only full Transformer has no vision_encoder params; multimodal Transformer executes end-to-end.
+  @pytest.mark.scheduled_only
+  def test_yaml_configs_full_transformer_mm_and_text_boundary(self) -> None:
+    """Verifies text-only Transformer omits ViT while full multimodal Transformer runs end-to-end."""
     cfg_mini_text = mm_testing.mini_vision_maxtext_config(
         use_multimodal=False,
         tokenizer_path=mm_testing.OFFLINE_TOKENIZER_PATH,
@@ -588,8 +590,8 @@ class DeepSeek41EmbeddingMergeJaxTest(unittest.TestCase):
 class DeepSeek41MoeBiasVlAndDefaultModelTest(unittest.TestCase):
   """Pure-JAX tests for separate text/VL routed-bias updates and model_name='default' GateLogit support."""
 
-  def test_moe_load_balance_separates_text_and_vl_biases_and_default_model_name(self) -> None:
-    """Default freezes bias_vl while excluding image tokens from text bias; explicit vl_rate>0 works across PP/AR."""
+  def _run_moe_load_balance_case(self, *, sparse_flag: bool, run_ga: bool) -> None:
+    """Runs text vs VL bias separation checks for one sparse_matmul setting and optional grad accum."""
     base_cli = [
         sys.argv[0],
         "src/maxtext/configs/base.yml",
@@ -632,73 +634,71 @@ class DeepSeek41MoeBiasVlAndDefaultModelTest(unittest.TestCase):
         "per_device_batch_size=1.0",
         "max_target_length=8",
     ]
-    for sparse_flag in (False, True):
-      sparse_arg = f"sparse_matmul={'true' if sparse_flag else 'false'}"
-      # 1. Default config: ds41_routed_bias_vl_update_rate == 0.0 -> bias_vl frozen, text bias still excludes image_mask.
-      cfg_default = pyconfig.initialize([*base_cli, sparse_arg])
-      self.assertEqual(cfg_default.ds41_routed_bias_vl_update_rate, 0.0)
-      self.assertEqual(moe.resolve_vl_bias_update_rate(cfg_default), 0.0)
-      mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg_default), cfg_default.mesh_axes)
-      with jax.set_mesh(mesh):
-        routed_frozen = moe.RoutedMoE(
-            config=cfg_default,
-            num_experts=4,
-            num_experts_per_tok=2,
-            mesh=mesh,
-            kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
-            kernel_axes=(None, None),
-            intermediate_dim=32,
-            dtype=jnp.float32,
-            weight_dtype=jnp.float32,
-            rngs=nnx.Rngs(params=0),
-            use_bias_vl=True,
-        )
-        self.assertIsInstance(routed_frozen.gate.bias, moe.MoEBiasVar)
-        self.assertIsInstance(routed_frozen.gate.bias_vl, moe.MoEBiasVar)
-        routed_frozen.gate.kernel.set_value(jnp.zeros_like(routed_frozen.gate.kernel.get_value()))
-        routed_frozen.gate.bias.set_value(jnp.array([10.0, 9.0, -5.0, -6.0], dtype=jnp.float32))
-        routed_frozen.gate.bias_vl.set_value(jnp.array([-6.0, -5.0, 9.0, 10.0], dtype=jnp.float32))
+    sparse_arg = f"sparse_matmul={'true' if sparse_flag else 'false'}"
+    # 1. Default config: ds41_routed_bias_vl_update_rate == 0.0 -> bias_vl frozen, text bias still excludes image_mask.
+    cfg_default = pyconfig.initialize([*base_cli, sparse_arg])
+    self.assertEqual(cfg_default.ds41_routed_bias_vl_update_rate, 0.0)
+    self.assertEqual(moe.resolve_vl_bias_update_rate(cfg_default), 0.0)
+    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg_default), cfg_default.mesh_axes)
+    with jax.set_mesh(mesh):
+      routed_frozen = moe.RoutedMoE(
+          config=cfg_default,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=(None, None),
+          intermediate_dim=32,
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          rngs=nnx.Rngs(params=0),
+          use_bias_vl=True,
+      )
+      self.assertIsInstance(routed_frozen.gate.bias, moe.MoEBiasVar)
+      self.assertIsInstance(routed_frozen.gate.bias_vl, moe.MoEBiasVar)
+      routed_frozen.gate.kernel.set_value(jnp.zeros_like(routed_frozen.gate.kernel.get_value()))
+      routed_frozen.gate.bias.set_value(jnp.array([10.0, 9.0, -5.0, -6.0], dtype=jnp.float32))
+      routed_frozen.gate.bias_vl.set_value(jnp.array([-6.0, -5.0, 9.0, 10.0], dtype=jnp.float32))
 
-        x = jnp.ones((1, 4, 64), dtype=jnp.float32)
-        img_mask = jnp.array([[False, False, True, True]], dtype=jnp.bool_)
-        _, _, text_upd_frozen = routed_frozen(x, image_mask=img_mask)
-        np.testing.assert_allclose(np.asarray(text_upd_frozen), np.array([-0.01, -0.01, 0.01, 0.01], dtype=np.float32))
-        self.assertFalse(hasattr(routed_frozen, "moe_bias_vl_updates"))
+      x = jnp.ones((1, 4, 64), dtype=jnp.float32)
+      img_mask = jnp.array([[False, False, True, True]], dtype=jnp.bool_)
+      _, _, text_upd_frozen = routed_frozen(x, image_mask=img_mask)
+      np.testing.assert_allclose(np.asarray(text_upd_frozen), np.array([-0.01, -0.01, 0.01, 0.01], dtype=np.float32))
+      self.assertFalse(hasattr(routed_frozen, "moe_bias_vl_updates"))
 
-      # 2. Explicit ds41_routed_bias_vl_update_rate=0.003 (!= text 0.01): updates bias_vl with 0.003 across all paths.
-      cfg_vl = pyconfig.initialize([*base_cli, sparse_arg, "ds41_routed_bias_vl_update_rate=0.003"])
-      self.assertAlmostEqual(moe.resolve_vl_bias_update_rate(cfg_vl), 0.003, places=7)
-      with jax.set_mesh(mesh):
-        routed = moe.RoutedMoE(
-            config=cfg_vl,
-            num_experts=4,
-            num_experts_per_tok=2,
-            mesh=mesh,
-            kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
-            kernel_axes=(None, None),
-            intermediate_dim=32,
-            dtype=jnp.float32,
-            weight_dtype=jnp.float32,
-            rngs=nnx.Rngs(params=0),
-            use_bias_vl=True,
-        )
-        routed.gate.kernel.set_value(jnp.zeros_like(routed.gate.kernel.get_value()))
-        routed.gate.bias.set_value(jnp.array([10.0, 9.0, -5.0, -6.0], dtype=jnp.float32))
-        routed.gate.bias_vl.set_value(jnp.array([-6.0, -5.0, 9.0, 10.0], dtype=jnp.float32))
+    # 2. Explicit ds41_routed_bias_vl_update_rate=0.003 (!= text 0.01): updates bias_vl with 0.003 across all paths.
+    cfg_vl = pyconfig.initialize([*base_cli, sparse_arg, "ds41_routed_bias_vl_update_rate=0.003"])
+    self.assertAlmostEqual(moe.resolve_vl_bias_update_rate(cfg_vl), 0.003, places=7)
+    with jax.set_mesh(mesh):
+      routed = moe.RoutedMoE(
+          config=cfg_vl,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=(None, None),
+          intermediate_dim=32,
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          rngs=nnx.Rngs(params=0),
+          use_bias_vl=True,
+      )
+      routed.gate.kernel.set_value(jnp.zeros_like(routed.gate.kernel.get_value()))
+      routed.gate.bias.set_value(jnp.array([10.0, 9.0, -5.0, -6.0], dtype=jnp.float32))
+      routed.gate.bias_vl.set_value(jnp.array([-6.0, -5.0, 9.0, 10.0], dtype=jnp.float32))
 
-        _, _, text_upd = routed(x, image_mask=img_mask)
-        sown_vl = routed.moe_bias_vl_updates.get_value()
-        vl_upd = sown_vl[-1] if isinstance(sown_vl, tuple) else sown_vl
-        np.testing.assert_allclose(np.asarray(text_upd), np.array([-0.01, -0.01, 0.01, 0.01], dtype=np.float32))
-        np.testing.assert_allclose(np.asarray(vl_upd), np.array([0.003, 0.003, -0.003, -0.003], dtype=np.float32))
+      _, _, text_upd = routed(x, image_mask=img_mask)
+      sown_vl = routed.moe_bias_vl_updates.get_value()
+      vl_upd = sown_vl[-1] if isinstance(sown_vl, tuple) else sown_vl
+      np.testing.assert_allclose(np.asarray(text_upd), np.array([-0.01, -0.01, 0.01, 0.01], dtype=np.float32))
+      np.testing.assert_allclose(np.asarray(vl_upd), np.array([0.003, 0.003, -0.003, -0.003], dtype=np.float32))
 
-        all_text_mask = jnp.zeros((1, 4), dtype=jnp.bool_)
-        _, _, text_only_upd = routed(x, image_mask=all_text_mask)
-        sown_vl_zero = routed.moe_bias_vl_updates.get_value()
-        vl_zero = sown_vl_zero[-1] if isinstance(sown_vl_zero, tuple) else sown_vl_zero
-        np.testing.assert_allclose(np.asarray(text_only_upd), np.array([-0.01, -0.01, 0.01, 0.01], dtype=np.float32))
-        np.testing.assert_allclose(np.asarray(vl_zero), np.zeros((4,), dtype=np.float32))
-
+      all_text_mask = jnp.zeros((1, 4), dtype=jnp.bool_)
+      _, _, text_only_upd = routed(x, image_mask=all_text_mask)
+      sown_vl_zero = routed.moe_bias_vl_updates.get_value()
+      vl_zero = sown_vl_zero[-1] if isinstance(sown_vl_zero, tuple) else sown_vl_zero
+      np.testing.assert_allclose(np.asarray(text_only_upd), np.array([-0.01, -0.01, 0.01, 0.01], dtype=np.float32))
+      np.testing.assert_allclose(np.asarray(vl_zero), np.zeros((4,), dtype=np.float32))
     # 3. Pipeline-parallel decode (_decode_moe_bias_update) and deferred-AR (finalize_deferred_intermediates) use vl_rate.
     pp_stub = py_types.SimpleNamespace(
         using_pipeline_parallelism=True,
@@ -741,6 +741,40 @@ class DeepSeek41MoeBiasVlAndDefaultModelTest(unittest.TestCase):
         np.asarray(fin_blk["moe_bias_vl_updates"]), np.array([0.003, 0.003, -0.003, -0.003], dtype=np.float32)
     )
 
+    # 5. routed_bias_update_rate=0.0 with ds41_routed_bias_vl_update_rate=0.003 updates bias_vl only (text_upd is None),
+    # and ds41_routed_bias_vl_update_rate=-1.0 inherits routed_bias_update_rate.
+    cfg_inherit = pyconfig.initialize([*base_cli, sparse_arg, "ds41_routed_bias_vl_update_rate=-1.0"])
+    self.assertAlmostEqual(moe.resolve_vl_bias_update_rate(cfg_inherit), 0.01, places=7)
+    cfg_vl_only = pyconfig.initialize(
+        [*base_cli, sparse_arg, "routed_bias_update_rate=0.0", "ds41_routed_bias_vl_update_rate=0.003"]
+    )
+    with jax.set_mesh(mesh):
+      routed_vlo = moe.RoutedMoE(
+          config=cfg_vl_only,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=(None, None),
+          intermediate_dim=32,
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          rngs=nnx.Rngs(params=0),
+          use_bias_vl=True,
+      )
+      routed_vlo.gate.kernel.set_value(jnp.zeros_like(routed_vlo.gate.kernel.get_value()))
+      routed_vlo.gate.bias.set_value(jnp.array([10.0, 9.0, -5.0, -6.0], dtype=jnp.float32))
+      routed_vlo.gate.bias_vl.set_value(jnp.array([-6.0, -5.0, 9.0, 10.0], dtype=jnp.float32))
+      x_vlo = jnp.ones((1, 4, 64), dtype=jnp.float32)
+      img_mask_vlo = jnp.array([[False, False, True, True]], dtype=jnp.bool_)
+      _, _, text_vlo = routed_vlo(x_vlo, image_mask=img_mask_vlo)
+      self.assertIsNone(text_vlo)
+      sown_vlo = routed_vlo.moe_bias_vl_updates.get_value()
+      vlo_upd = sown_vlo[-1] if isinstance(sown_vlo, tuple) else sown_vlo
+      np.testing.assert_allclose(np.asarray(vlo_upd), np.array([0.003, 0.003, -0.003, -0.003], dtype=np.float32))
+
+    if not run_ga:
+      return
     # 4. gradient_accumulation_steps=2 with real NNX sow 1-tuples (counts,) finalizes int32 counts to float32 updates.
     cfg_ga2 = pyconfig.initialize(
         [
@@ -814,38 +848,14 @@ class DeepSeek41MoeBiasVlAndDefaultModelTest(unittest.TestCase):
           np.asarray(ga_l0["moe_bias_vl_updates"][0]), np.array([0.003, 0.003, -0.003, -0.003], dtype=np.float32)
       )
 
-    # 5. routed_bias_update_rate=0.0 with ds41_routed_bias_vl_update_rate=0.003 updates bias_vl only (text_upd is None),
-    # and ds41_routed_bias_vl_update_rate=-1.0 inherits routed_bias_update_rate.
-    cfg_inherit = pyconfig.initialize([*base_cli, "sparse_matmul=False", "ds41_routed_bias_vl_update_rate=-1.0"])
-    self.assertAlmostEqual(moe.resolve_vl_bias_update_rate(cfg_inherit), 0.01, places=7)
-    for sparse_arg in ("sparse_matmul=False", "sparse_matmul=True"):
-      cfg_vl_only = pyconfig.initialize(
-          [*base_cli, sparse_arg, "routed_bias_update_rate=0.0", "ds41_routed_bias_vl_update_rate=0.003"]
-      )
-      with jax.set_mesh(mesh):
-        routed_vlo = moe.RoutedMoE(
-            config=cfg_vl_only,
-            num_experts=4,
-            num_experts_per_tok=2,
-            mesh=mesh,
-            kernel_init=moe.nd_dense_init(1.0, "fan_in", "truncated_normal"),
-            kernel_axes=(None, None),
-            intermediate_dim=32,
-            dtype=jnp.float32,
-            weight_dtype=jnp.float32,
-            rngs=nnx.Rngs(params=0),
-            use_bias_vl=True,
-        )
-        routed_vlo.gate.kernel.set_value(jnp.zeros_like(routed_vlo.gate.kernel.get_value()))
-        routed_vlo.gate.bias.set_value(jnp.array([10.0, 9.0, -5.0, -6.0], dtype=jnp.float32))
-        routed_vlo.gate.bias_vl.set_value(jnp.array([-6.0, -5.0, 9.0, 10.0], dtype=jnp.float32))
-        x_vlo = jnp.ones((1, 4, 64), dtype=jnp.float32)
-        img_mask_vlo = jnp.array([[False, False, True, True]], dtype=jnp.bool_)
-        _, _, text_vlo = routed_vlo(x_vlo, image_mask=img_mask_vlo)
-        self.assertIsNone(text_vlo)
-        sown_vlo = routed_vlo.moe_bias_vl_updates.get_value()
-        vlo_upd = sown_vlo[-1] if isinstance(sown_vlo, tuple) else sown_vlo
-        np.testing.assert_allclose(np.asarray(vlo_upd), np.array([0.003, 0.003, -0.003, -0.003], dtype=np.float32))
+  def test_moe_load_balance_separates_text_and_vl_biases_and_default_model_name(self) -> None:
+    """Default freezes bias_vl while excluding image tokens from text bias; explicit vl_rate>0 works across PP/AR."""
+    self._run_moe_load_balance_case(sparse_flag=False, run_ga=False)
+
+  @pytest.mark.scheduled_only
+  def test_moe_load_balance_sparse_and_grad_accum_vl_biases(self) -> None:
+    """Scheduled: sparse_matmul=True and gradient_accumulation=2 variants of VL bias separation."""
+    self._run_moe_load_balance_case(sparse_flag=True, run_ga=True)
 
   def test_sparse_and_dense_moe_token_mask_with_image_mask_bias_updates(self) -> None:
     """Verifies token_mask excludes padded tokens from text bias and image bias_vl updates in dense and sparse MoE."""
