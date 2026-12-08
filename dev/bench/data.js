@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796714465031,
+  "lastUpdate": 1796720308478,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -85954,6 +85954,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1416.6950000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 377,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "f16c9caee62bd5d0739b215b47e7032af083da56",
+          "message": "Support pure-recurrent (zero-attention-layer) models and tiny configs (`num_layers < interval`) in the MaxText vLLM adapter:\n\n- `hybrid_cache_utils.py`: keep `is_hybrid_hf_config` unchanged for mixed attention + recurrent detection, and add `is_pure_recurrent_hf_config` and `has_recurrent_layers_hf_config` so `register_maxtext_hybrid_model_config` and `validate_hybrid_detection` also apply vLLM's Mamba cache config hook (`mamba_cache_mode`, `mamba_block_size`) to pure-recurrent HF configs (`layer_types`, `layers_block_type`, `attn_type_list`, `linear_attn_config`).\n- `hybrid_cache_utils.py` & `adapter.py`: add `compute_hybrid_kv_cache_groups(num_attn, num_mamba, imbalance_threshold=1.5)` and `make_patched_get_kv_cache_spec(...)` so `num_attn == 0` (pure-recurrent models or small test configs where `num_layers < interval`) returns `(num_mamba, 0, 1)`, skips attention page sizing, and skips dual-pool TPU compact-mamba sizing and `TPUHybridKVCacheCoordinator` hooks (which require both pools and divide by `num_attn_layers * attn_page_size_bytes`).\n- `vllm_adapter_mamba_block_size_test.py`: add unit tests covering pure-recurrent detection, `MaxTextForCausalLM` verifier registration, hybrid/recurrent validation consistency, `compute_hybrid_kv_cache_groups`, and `make_patched_get_kv_cache_spec` end-to-end with `num_attn == 0`, mixed hybrid layouts, and fallback runners.\n\nPiperOrigin-RevId: 1038817794",
+          "timestamp": "2026-12-08T07:42:32Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/f16c9caee62bd5d0739b215b47e7032af083da56"
+        },
+        "date": 1796720307532,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.3919999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 51.43900000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1465.9109999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.8289999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 323.371,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 86,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1414.6940000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 343,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1308.249,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 341.5240000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 86,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1416.0210000000002,
             "unit": "sec"
           },
           {
