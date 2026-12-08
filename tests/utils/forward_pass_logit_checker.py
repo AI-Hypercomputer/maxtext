@@ -330,6 +330,33 @@ def per_token_kl_2d(
   return np.where(non_finite_row, np.nan, kl_vals)
 
 
+def per_token_kl_2d_legacy_fp32(
+    ref_arr: np.ndarray | jax.Array,
+    model_arr: np.ndarray | jax.Array,
+    clip_logits_epsilon: float | None = None,
+) -> np.ndarray:
+  """Computes legacy float32 per-token `KL(softmax(ref_arr) || softmax(model_arr))` for diagnostic dual-reporting."""
+  ref_j = jnp.asarray(ref_arr, dtype=jnp.float32)
+  mod_j = jnp.asarray(model_arr, dtype=jnp.float32)
+  non_finite_row = ~(jnp.all(jnp.isfinite(ref_j), axis=-1) & jnp.all(jnp.isfinite(mod_j), axis=-1))
+  if clip_logits_epsilon is not None:
+    p_g = jnp.clip(jax.nn.softmax(ref_j, axis=-1), min=clip_logits_epsilon)
+    p_t = jnp.clip(jax.nn.softmax(mod_j, axis=-1), min=clip_logits_epsilon)
+    p_g = p_g / jnp.sum(p_g, axis=-1, keepdims=True)
+    p_t = p_t / jnp.sum(p_t, axis=-1, keepdims=True)
+    kl_vals = jnp.sum(jax.scipy.special.kl_div(p_g, p_t), axis=-1)
+    return np.asarray(jnp.where(non_finite_row, jnp.nan, kl_vals), dtype=np.float64)
+  golden_log_prob = jax.nn.log_softmax(ref_j, axis=-1)
+  model_log_prob = jax.nn.log_softmax(mod_j, axis=-1)
+  golden_prob = jnp.exp(golden_log_prob)
+  kl_vals = jnp.sum(jnp.where(golden_prob > 0, golden_prob * (golden_log_prob - model_log_prob), 0.0), axis=-1)
+  return np.asarray(jnp.where(non_finite_row, jnp.nan, kl_vals), dtype=np.float64)
+
+
+_per_token_kl_2d_legacy_fp32 = per_token_kl_2d_legacy_fp32
+
+
+# Reference implementations for models without a transformers implementation: model type -> loader module.
 # Reference implementations for models without a transformers implementation: model type -> loader module.
 _REFERENCE_MODELS = {
     "deepseek_v41": "tests.utils.deepseek_v41.reference.runner",

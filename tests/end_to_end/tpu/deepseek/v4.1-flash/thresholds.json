@@ -53,5 +53,57 @@
         "last_token_top10_matches": 10
       }
     }
+  },
+  "masked_prefill": {
+    "description": "Masked-prefill parity and batch-determinism thresholds (40 text + M1..M8 multimodal; cos_sim_diagnostic_only=false for all M1..M8)",
+    "p95_kl": 0.0015,
+    "p99_kl": 0.002,
+    "mean_cos_sim": 0.999,
+    "rerun_bitwise_identical": true,
+    "rerun_argmax_identical": true,
+    "mean_batch_diff": 0.0001,
+    "diagnostic_only_fields": [
+      "intra_shard_max_diff",
+      "intra_shard_mean_diff",
+      "cross_shard_max_diff",
+      "cross_shard_mean_diff",
+      "max_batch_diff"
+    ],
+    "cross_shard_rel_warn": 0.0005,
+    "cos_sim_diagnostic_only": false,
+    "length_buckets": {
+      "<= 512": {
+        "max_seq_len": 512,
+        "max_kl": 0.025,
+        "mean_kl": 0.0002,
+        "p99_kl": 0.002,
+        "top1_agreement": 0.99,
+        "p95_kl": 0.0015
+      },
+      "513 - 1024": {
+        "max_seq_len": 1024,
+        "max_kl": 0.05,
+        "mean_kl": 0.0005,
+        "p99_kl": 0.002,
+        "top1_agreement": 0.985,
+        "p95_kl": 0.0015
+      },
+      "1025 - 2048": {
+        "max_seq_len": 2048,
+        "max_kl": 0.08,
+        "mean_kl": 0.001,
+        "p99_kl": 0.002,
+        "top1_agreement": 0.98,
+        "p95_kl": 0.0015
+      },
+      "2049 - 4096": {
+        "max_seq_len": 4096,
+        "max_kl": 0.08,
+        "mean_kl": 0.001,
+        "p99_kl": 0.005,
+        "top1_agreement": 0.98,
+        "p95_kl": 0.002
+      }
+    }
   }
 }
