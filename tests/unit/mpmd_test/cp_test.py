@@ -1,0 +1,285 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU check of ds_ep's context parallelism (StageConfig.cp): a sequence cut into cp chunks, one row a device.
+
+    JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 \
+        python3 -m pytest tests/unit/mpmd_test/cp_test.py -q
+
+MLA over the chunks (each device's queries against the kv latents its 'expert' ring neighbours hold) must be MLA over
+the whole sequence, output and gradients; and a pipeline of cp=2 / cp=4 microbatches must train like one of whole
+sequences on the same tokens (cp=1 at fewer, longer microbatches), in fp32.
+"""
+
+import concurrent.futures
+import functools
+import unittest
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from packaging.version import Version
+import pytest
+
+from maxtext.experimental.mpmd.jax.deepseek import attention
+from maxtext.experimental.mpmd.jax.deepseek import rope
+from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig
+from maxtext.experimental.mpmd.jax import ds_ep
+from maxtext.experimental.mpmd.jax import testing
+
+try:
+  import tokamax
+
+  HAVE_TOKAMAX = True
+except Exception:  # pragma: no cover
+  HAVE_TOKAMAX = False
+
+SEQ, D, H = 256, 128, 2
+
+
+def setUpModule():
+  testing.require_cpu()
+
+
+def attn_cfg(kernel, seq=SEQ):
+  # splash blocks are multiples of 128 (its kv lanes): a cp=4 chunk of 128 needs seq 512
+  return DeepSeekConfig(
+      vocab_size=128,
+      emb_dim=D,
+      num_decoder_layers=1,
+      first_num_dense_layers=0,
+      num_query_heads=H,
+      num_kv_heads=H,
+      q_lora_rank=64,
+      kv_lora_rank=64,
+      mlp_dim=64,
+      moe_mlp_dim=64,
+      num_experts=4,
+      num_experts_per_tok=2,
+      shared_experts=1,
+      routed_bias=False,
+      attention_kernel=kernel,
+      sa_block_q=128,
+      sa_block_kv=128,
+      sa_block_kv_compute=128,
+      max_target_length=seq,
+      dtype=jnp.float32,
+  )
+
+
+def mla_params(cfg, seed=0):
+  shapes = ds_ep.layer_shapes(cfg)["self_attention"]
+  keys = iter(jax.random.split(jax.random.key(seed), 16))
+  out = {}
+  for name, leaf in shapes.items():
+    k, shape = next(iter(leaf.items()))
+    if k == "scale":
+      out[name] = {k: 1.0 + 0.1 * jax.random.normal(next(keys), shape, jnp.float32)}
+    else:
+      out[name] = {k: jax.random.normal(next(keys), shape, jnp.float32) * (shape[0] ** -0.5)}
+  return out
+
+
+def _rel(a, b):
+  a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+  return float(np.abs(a - b).max() / max(np.abs(b).max(), 1e-30))
+
+
+def _out_and_grads(f, w, x, seg, probe):
+  """f(w, x, seg), and the gradients in w and x of its sum against `probe`, from one forward pass."""
+
+  def loss(w, x):
+    y = f(w, x, seg)
+    return jnp.sum(y * probe), y
+
+  (_, y), (gw, gx) = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(w, x)
+  return y, gw, gx
+
+
+@functools.partial(jax.jit, static_argnames="cfg")
+def _whole_out_and_grads(w, x, seg, probe, freqs, cfg):
+  """_out_and_grads of attention.mla over the whole sequences x [B, SEQ, D], jitted: one program a config and shape,
+  which the cp layouts with as many sequences share (run eagerly, its ops compiled one at a time, it took most of a
+  CPAttention check)."""
+  b, t = x.shape[:2]
+
+  def whole(w, x, seg):
+    pos = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32), (b, t))
+    return attention.mla(w, x, pos, seg, freqs, cfg)
+
+  return _out_and_grads(whole, w, x, seg, probe)
+
+
+@testing.needs_devices(4)
+class CPAttention(unittest.TestCase):
+  """attention.mla with ds_ep.cp_kv_context on cp devices of an 'expert' axis (each holding one chunk of every
+  sequence of its ring) against attention.mla over the whole sequences: output, input and every weight gradient."""
+
+  def _check(self, cp, ep, kernel, SEQ=SEQ, segments="ones"):
+    """`segments`: the sequences' segment ids -- 'ones' (one document each, as layer_fwd's synthetic data), None
+    (no ids: the chunk mask is the keys' ids alone) or 'packed' (documents of 96 tokens, numbered on from 1 and
+    starting at another offset in each sequence, so some cross a chunk boundary)."""
+    cfg = attn_cfg(kernel, SEQ)
+    scfg = ds_ep.StageConfig(
+        model=cfg,
+        fsdp=1,
+        ep=ep,
+        wi_tiling=(128,) * 9,
+        wo_tiling=(128,) * 9,
+        gmm_impl="ragged_dot",
+        use_ragged_sort=False,
+        fsdp_collectives="xla",
+        cp=cp,
+    )
+    B = ep // cp  # sequences: one row a device
+    w = mla_params(cfg)
+    x = jax.random.normal(jax.random.key(1), (B, SEQ, D), jnp.float32)
+    probe = jax.random.normal(jax.random.key(2), (B, SEQ, D), jnp.float32)
+    freqs = rope.freqs_cis_for(cfg, SEQ)
+    seg = {  # built in numpy: as jnp ops, each compiled on its own at every new shape
+        "ones": np.ones((B, SEQ), np.int32),
+        None: None,
+        "packed": 1 + (np.arange(SEQ, dtype=np.int32)[None] + 40 * np.arange(B, dtype=np.int32)[:, None]) // 96,
+    }[segments]
+    seg = None if seg is None else jnp.asarray(seg)
+
+    mesh = Mesh(np.array(jax.devices()[:ep]).reshape(1, ep), ds_ep.FE)
+    s = SEQ // cp
+
+    def local(w, x, seg):  # x: this device's row, [1, s, D]; seg its ids, [1, s]
+      pos = ds_ep.cp_chunk(scfg) * s + jnp.arange(s, dtype=jnp.int32)[None]
+      return attention.mla(w, x, pos, seg, freqs, cfg, kv_context=ds_ep.cp_kv_context(scfg))
+
+    wspec = jax.tree.map(lambda _: P(), w)
+    sspec = None if seg is None else P(ds_ep.FE)
+    sharded = jax.shard_map(
+        local, mesh=mesh, in_specs=(wspec, P(ds_ep.FE), sspec), out_specs=P(ds_ep.FE), check_vma=False
+    )
+
+    def chunked(w, x, seg):  # [B, SEQ, D] -> rows [B * cp, s, D] (chunk-major per sequence)
+      put = lambda a: jax.device_put(a.reshape(B * cp, s, *a.shape[2:]), NamedSharding(mesh, P(ds_ep.FE)))
+      return sharded(w, put(x), None if seg is None else put(seg)).reshape(B, SEQ, D)
+
+    # the chunks' program compiles in a thread while the whole sequences' traces, compiles and runs in this one (XLA
+    # compiles release the GIL; tracing stays in this thread)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+      chunks = pool.submit(jax.jit(functools.partial(_out_and_grads, chunked)).lower(w, x, seg, probe).compile)
+      want, gw_want, gx_want = _whole_out_and_grads(w, x, seg, probe, freqs, cfg)
+      got, gw_got, gx_got = chunks.result()(w, x, seg, probe)
+    errs = {"out": _rel(got, want), "dx": _rel(gx_got, gx_want)}
+    for (path, a), b in zip(jax.tree_util.tree_flatten_with_path(gw_got)[0], jax.tree.leaves(gw_want)):
+      errs["d" + jax.tree_util.keystr(path)] = _rel(a, b)
+    worst = max(errs, key=errs.get)
+    print(f"cp={cp} ep={ep} {kernel} segments={segments}: worst rel err {errs[worst]:.2e} ({worst})")
+    for k, e in errs.items():
+      self.assertLess(e, 2e-5, f"cp={cp} {kernel} segments={segments} {k}: {e:.3g}")
+    return errs
+
+  @testing.needs_devices(8, "cp 2 and 4 over expert axes of up to 8")
+  def test_reference_kernel(self):
+    for cp, ep in ((2, 2), (2, 4), (4, 4), (4, 8)):
+      with self.subTest(cp=cp, ep=ep):
+        self._check(cp, ep, "reference")
+
+  def test_without_segment_ids(self):
+    """mla's segment_ids may be None: the later chunks are still masked (the keys' ids alone), on every kernel."""
+    for kernel, seq in (("reference", SEQ), ("splash", 512)):
+      for cp, ep in ((2, 2), (4, 4)):
+        with self.subTest(kernel=kernel, cp=cp, ep=ep):
+          self._check(cp, ep, kernel, SEQ=seq, segments=None)
+
+  def test_packed_segment_ids(self):
+    """Packed sequences: each slot's keys carry their chunk's own document ids, the later chunks' taken out.  One
+    sequence at cp 4 on the reference kernel, two at cp 2 on splash: test_packed_segment_ids_every_layout runs both
+    kernels at every (cp, ep) on scheduled runs."""
+    for kernel, seq, cp, ep in (("reference", SEQ, 4, 4), ("splash", 512, 2, 4)):
+      with self.subTest(kernel=kernel, cp=cp, ep=ep):
+        self._check(cp, ep, kernel, SEQ=seq, segments="packed")
+
+  @pytest.mark.scheduled_only
+  def test_packed_segment_ids_every_layout(self):
+    """test_packed_segment_ids on both kernels at cp 2 x ep 2, cp 2 x ep 4 and cp 4 x ep 4 (~15 s on CI's CPU
+    runners); test_packed_segment_ids is its PR-time cover."""
+    for kernel, seq in (("reference", SEQ), ("splash", 512)):
+      for cp, ep in ((2, 2), (2, 4), (4, 4)):
+        with self.subTest(kernel=kernel, cp=cp, ep=ep):
+          self._check(cp, ep, kernel, SEQ=seq, segments="packed")
+
+  def test_splash_kernel(self):
+    """The jax splash kernel (--attn splash, the runs'), interpret mode off TPU."""
+    for cp, ep in ((2, 2), (4, 4)):
+      with self.subTest(cp=cp, ep=ep):
+        self._check(cp, ep, "splash", SEQ=512)
+
+  @unittest.skipUnless(HAVE_TOKAMAX, "needs tokamax")
+  def test_tokamax_splash_kernel(self):
+    # tokamax 0.0.16 began pruning splash tiles by segment ids (_refine_mask_info_with_segments), and in interpret
+    # mode on jax < 0.11.2 the backward pass then goes wrong on both sides of this check, the whole sequences and the
+    # context-parallel chunks: with the pruning patched out, jax 0.11.1 passes.  On a TPU v6e the compiled kernel's
+    # gradients were right on jax 0.11.1 (whole sequences of 512 with segment ids, tokamax 0.0.17).
+    if (
+        jax.default_backend() != "tpu"
+        and jax.__version_info__[:3] < (0, 11, 2)
+        and Version(tokamax.__version__) >= Version("0.0.16")
+    ):
+      self.skipTest(
+          "on jax < 0.11.2, tokamax >= 0.0.16's splash in interpret mode can give wrong gradients with "
+          "segment ids, context parallel or not: dx off by 0.40 here on jax 0.11.0 and 0.11.1 with tokamax "
+          "0.0.16 to 0.0.18.dev, where tokamax 0.0.12 to 0.0.15 and jax 0.11.2 pass"
+      )
+    for cp, ep in ((2, 2), (4, 4)):
+      with self.subTest(cp=cp, ep=ep):
+        self._check(cp, ep, "tokamax_splash", SEQ=512)
+
+  def test_offset_and_kv_segments_reference(self):
+    """attention_op's offset / kv_segment_ids on the reference kernel against an explicit mask."""
+    cfg = attn_cfg("reference")
+    b, t, s, n, d = 1, 64, 128, 2, 32
+    ks = jax.random.split(jax.random.key(3), 3)
+    q, k, v = (jax.random.normal(kk, (b, l, n, d)) for kk, l in zip(ks, (t, s, s)))
+    qseg = jnp.ones((b, t), jnp.int32)
+    kseg = jnp.concatenate([jnp.zeros((b, 32), jnp.int32), jnp.ones((b, s - 32), jnp.int32)], axis=1)
+    out = attention.attention_op(q, k, v, qseg, cfg, kseg, s - t)
+    keep = (jnp.arange(s)[None, :] <= jnp.arange(t)[:, None] + (s - t)) & (kseg[0] == 1)[None, :]
+    logits = jnp.einsum("bqhd,bkhd->bhqk", q, k)
+    p = jax.nn.softmax(jnp.where(keep[None, None], logits, -1e30), axis=-1)
+    self.assertLess(_rel(out, jnp.einsum("bhqk,bkhd->bqhd", p, v)), 1e-5)
+
+
+class CPConfig(unittest.TestCase):
+
+  def test_checks(self):
+    cfg = attn_cfg("reference")
+    base = dict(
+        model=cfg,
+        fsdp=1,
+        ep=4,
+        wi_tiling=(128,) * 9,
+        wo_tiling=(128,) * 9,
+        gmm_impl="ragged_dot",
+        fsdp_collectives="xla",
+        use_ragged_sort=False,
+    )
+    for cp in (1, 2, 4):
+      self.assertEqual(ds_ep.StageConfig(**base, cp=cp).cp, cp)
+    for cp in (3, 8, 0):
+      with self.subTest(cp=cp), self.assertRaisesRegex(ValueError, "cp"):
+        ds_ep.StageConfig(**base, cp=cp)
+    with self.assertRaisesRegex(ValueError, "dividing ep=2"):
+      ds_ep.StageConfig(**dict(base, ep=2), cp=4)
+
+
+if __name__ == "__main__":
+  unittest.main()
