@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796732762143,
+  "lastUpdate": 1796747468890,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -86178,6 +86178,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1422.3819999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 377,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Mohit Khatwani",
+            "username": "khatwanimohit",
+            "email": "mohitkhatwani@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "e4783c1e770db9541500bee18cbf0349febb5db5",
+          "message": "[MaxText] Checkpoint an unpadded grain `ElasticIterator` the same way as the padded one, so a replica resize that adds or removes padding can restore the data position.\n\n`MultiHostDataLoadIterator.local_iterator` is `iter(dataloader)`. `_PaddedElasticIterator` returns itself there, but OSS grain 0.2.x's plain `ElasticIterator` returns its internal `_default_iterator`, which is not an `ElasticIterator`. `grain_utility.for_save` / `for_restore` only looked at `local_iterator`, so an unpadded `ElasticIterator` was saved through the per-process path (`process_0-of-1.json`) while a padded one used the shared `process_0.json`. Whenever a resize changed whether the physical batch is padded, e.g. `elastic_global_batch_size_mode=constant_grad_accum` (or `constant_padded`) at `per_device_batch_size=1` going from 3 to 2 slices, or scaling back up, the restore failed and the controller exited:\n\n*   3 -> 2: `ValueError: File .../checkpoints/100/iter/process_0.json does not exist.`\n*   2 -> 3: `ValueError: Error restoring Grain checkpoint in .../iter: The number of stored checkpoint files (0) is incompatible with the number of JAX processes (1).`\n\n`for_save` and `for_restore` now find the `ElasticIterator` through `local_iterator` or `dataloader` (`_elastic_iterator_of`, the lookup `snapshotting._elastic_iterator` already uses). The `ElasticIterator` delegates `get_state` / `set_state` to the same cached `_default_iterator` the loader reads from, so both iterator classes now write and read the one shared `process_0.json`. Checkpoints written before this change still restore: when `process_0.json` is missing, an `ElasticIterator` reads a legacy `process_*-of-*.json`, which holds the same global position.\n\nTested: `tests/unit/grain_utility_test.py` (new `TestElasticResizeIteratorCheckpoint`: both iterator classes write the same file, a 3 -> 2 -> 3 save/restore continues with the next real rows, a rewind from a padded run to an unpadded checkpoint, legacy per-process checkpoints, missing state still raises; the new tests fail without the fix), plus `snapshotting_test.py`, `checkpointing_test.py`, `elastic_utils_test.py`. On 3 x v6e-16 with Pathways, grain `ElasticIterator` over C4 arrayrecord, `packing=False`, `constant_grad_accum`, a qwen3.5-35b-a3b replica (4 layers, 32 experts): the unfixed build fails both restores above; with the fix, runs that lose a slice mid-run (3 -> 2 with padding, then 2 -> 3) have `learning/total_weights` identical to an undisturbed run at all 400 steps and loss within 3e-4 (seed-to-seed difference 0.11).\nPiperOrigin-RevId: 1038861740",
+          "timestamp": "2026-12-08T08:56:34Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/e4783c1e770db9541500bee18cbf0349febb5db5"
+        },
+        "date": 1796747467979,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 233.07599999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 51.190000000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1469.835,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 156.02199999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 324.52400000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 86,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1415.1390000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 343,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1302.737,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 340.69199999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 86,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1426.197,
             "unit": "sec"
           },
           {
