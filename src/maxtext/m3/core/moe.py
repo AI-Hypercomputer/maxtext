@@ -23,7 +23,7 @@ a frozen `MoEExecutor` resolved from `(config, sharding)` at construction:
     out = self.executor(x, weights, indices, wi_0, wi_1, wo)
     # or for fused (E, D, 2*M) / (E, D, 2, M) gate_up projections:
     out = self.executor.fused(x, weights, indices, gate_up_proj, down_proj)
-    # or for non-gated (E, D, M) / (E, M, D) experts:
+    # or for non-gated (E, D, M) / (E, M, D) experts (`jax.Array` or MXFP4 `qwix.QArray`):
     out = self.executor.ungated(x, weights, indices, up_proj, down_proj, post_expert_norm_weight=norm_w)
 
 Resolving `PartitionSpec` axes from `Sharding` at construction avoids reading
@@ -56,6 +56,10 @@ SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
 _COMBINE_DTYPE = jnp.float32
 _TOKAMAX_M_ALIGN = 256
 _TOKAMAX_KN_ALIGN = 128
+_MXFP4_BLOCK_SIZE = 32
+_MXFP4_SCALE_DTYPES: tuple[Any, ...] = (jnp.float8_e8m0fnu, jnp.bfloat16, jnp.float32)
+_VALID_MXFP4_QTYPES: tuple[Any, ...] = (None, jnp.float4_e2m1fn, jnp.dtype(jnp.float4_e2m1fn), "mxfp4")
+_W4A16_BWD_ERROR = "W4A16 MXFP4 grouped matmul is forward-only on TPU; use BF16 weights for training."
 
 
 def _relu2(z: jax.Array) -> jax.Array:
@@ -101,6 +105,97 @@ def _permute_rows_bwd(perm: jax.Array, grad: jax.Array) -> tuple[jax.Array, None
 
 
 _permute_rows.defvjp(_permute_rows_fwd, _permute_rows_bwd)
+
+
+# ==============================================================================
+# W4A16 MXFP4 expert weights (`qwix.QArray`, block-32 scales)
+# ==============================================================================
+
+
+def _is_qarray(w: Any) -> bool:
+  """Returns True when `w` is a `qwix.QArray`; imports `qwix` only for non-`jax.Array` inputs."""
+  if isinstance(w, jax.Array):
+    return False
+  import qwix  # pylint: disable=import-outside-toplevel
+
+  return isinstance(w, qwix.QArray)
+
+
+def _expert_weight_shape(w: Any) -> tuple[int, ...]:
+  """Returns the logical shape of a `jax.Array` or `qwix.QArray` expert weight."""
+  return tuple(w.qvalue.shape) if _is_qarray(w) else tuple(w.shape)
+
+
+def _validate_mxfp4_weight(w: Any, name: str) -> None:
+  """Validates an `(E, K, N)` `float4_e2m1fn` `QArray` with `(E, K // 32, N)` block scales."""
+  if w.zero_point is not None:
+    raise ValueError(f"{name}: MXFP4 QArray must have zero_point=None.")
+  if w.qtype not in _VALID_MXFP4_QTYPES:
+    raise ValueError(f"{name}: MXFP4 qtype must be None, float4_e2m1fn, or 'mxfp4'; got {w.qtype!r}.")
+  if w.qvalue.dtype != jnp.float4_e2m1fn:
+    raise ValueError(f"{name}: MXFP4 qvalue dtype must be float4_e2m1fn; got {w.qvalue.dtype}.")
+  if w.scale.dtype not in _MXFP4_SCALE_DTYPES:
+    raise ValueError(f"{name}: MXFP4 scale dtype must be float8_e8m0fnu, bfloat16, or float32; got {w.scale.dtype}.")
+  if w.qvalue.ndim != 3:
+    raise ValueError(f"{name}: MXFP4 qvalue must be 3D (E, K, N); got {w.qvalue.shape}.")
+  e, k, n = w.qvalue.shape
+  if k % _MXFP4_BLOCK_SIZE != 0:
+    raise ValueError(f"{name}: contraction dim K={k} must be divisible by block_size={_MXFP4_BLOCK_SIZE}.")
+  if w.scale.shape != (e, k // _MXFP4_BLOCK_SIZE, n):
+    raise ValueError(f"{name}: MXFP4 scale shape must be {(e, k // _MXFP4_BLOCK_SIZE, n)}; got {w.scale.shape}.")
+
+
+def _dequantize_mxfp4(qvalue: jax.Array, scale: jax.Array, out_dtype: Any) -> jax.Array:
+  """Dequantizes `(E, K, N)` MXFP4 weights with `(E, K // 32, N)` block scales."""
+  e, k, n = qvalue.shape
+  num_blocks = scale.shape[1]
+  blocks = qvalue.astype(jnp.float32).reshape(e, num_blocks, k // num_blocks, n)
+  return (blocks * scale.astype(jnp.float32)[:, :, None, :]).reshape(e, k, n).astype(out_dtype)
+
+
+def _w4a16_bwd(*_: Any) -> None:
+  raise NotImplementedError(_W4A16_BWD_ERROR)
+
+
+def _forward_only_w4a16(fn: Callable[..., jax.Array], *args: Any) -> jax.Array:
+  """Calls `fn(*args)` and raises `NotImplementedError` if differentiated.
+
+  The TPU kernel has no backward, so CPU fallbacks are equally forward-only.
+  """
+  fwd_only = jax.custom_vjp(fn)
+  fwd_only.defvjp(lambda *a: (fn(*a), None), _w4a16_bwd)
+  return fwd_only(*args)
+
+
+def _normalize_mxfp4_weight(w: Any) -> Any:
+  """Normalizes valid MXFP4 `QArray.qtype` values to `jnp.float4_e2m1fn` for Tokamax."""
+  if w.qtype is not jnp.float4_e2m1fn:
+    return dataclasses.replace(w, qtype=jnp.float4_e2m1fn)
+  return w
+
+
+def _mxfp4_tpu_ragged_dot(
+    lhs: jax.Array,
+    rhs: Any,
+    group_sizes: jax.Array,
+    *,
+    out_dtype: Any,
+    precision: jax.lax.Precision | None = None,
+) -> jax.Array:
+  """TPU W4A16 grouped matmul via Tokamax `gmm_v2` (block-32 VMEM dequant to `lhs.dtype`)."""
+  import tokamax  # pylint: disable=import-outside-toplevel
+
+  eff_prec = _matmul_precision(lhs.dtype) if precision is None else precision
+  rhs_norm = _normalize_mxfp4_weight(rhs)
+  with _pallas_matmul_precision_context(lhs.dtype, force_fp32=eff_prec == jax.lax.Precision.HIGHEST):
+    return tokamax.ragged_dot(
+        lhs,
+        rhs_norm,
+        group_sizes,
+        precision=eff_prec,
+        preferred_element_type=out_dtype,
+        implementation="mosaic_tpu_v2",
+    )
 
 
 def _matmul_precision(dtype: Any) -> jax.lax.Precision:
@@ -348,7 +443,11 @@ def grouped_matmul(
     precision: jax.lax.Precision | None = None,
     cast_tangent_dtypes: bool = False,
 ) -> jax.Array:
-  """Grouped matmul dispatcher across `ragged_dot`, `gmm_v2`, and `tokamax`."""
+  """Grouped matmul dispatcher across `ragged_dot`, `gmm_v2`, and `tokamax`.
+
+  `rhs` may be an MXFP4 `qwix.QArray` (forward-only): TPU `gmm_v2`/`tokamax`
+  run Tokamax `mosaic_tpu_v2`; other backends dequantize to `lhs.dtype`.
+  """
   if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
     raise ValueError(f"Unknown grouped matmul backend {backend!r}; expected 'ragged_dot', 'gmm_v2', or 'tokamax'.")
 
@@ -357,6 +456,19 @@ def grouped_matmul(
   group_sizes_i32 = group_sizes.astype(jnp.int32)
   valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes_i32))[:, None]
   lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+
+  if _is_qarray(rhs):
+    if backend != "ragged_dot" and is_tpu:
+      matmul = functools.partial(_mxfp4_tpu_ragged_dot, out_dtype=out_dtype, precision=eff_prec)
+    else:
+
+      def matmul(lhs_in: jax.Array, rhs_in: Any, sizes: jax.Array) -> jax.Array:
+        rhs_deq = _dequantize_mxfp4(rhs_in.qvalue, rhs_in.scale, lhs_in.dtype)
+        out = jax.lax.ragged_dot(lhs_in, rhs_deq, sizes, precision=eff_prec, preferred_element_type=jnp.float32)
+        return out.astype(out_dtype)
+
+    out = _forward_only_w4a16(matmul, lhs_safe, rhs, group_sizes_i32)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
 
   if backend == "ragged_dot" or not is_tpu:
     out = jax.lax.ragged_dot(
@@ -480,8 +592,8 @@ class MoEExecutor:
       x: jax.Array,
       weights: jax.Array,
       indices: jax.Array,
-      up_proj: jax.Array,
-      down_proj: jax.Array,
+      up_proj: Any,
+      down_proj: Any,
       *,
       activation: Callable[[jax.Array], jax.Array] = _relu2,
       post_expert_norm_weight: jax.Array | None = None,
@@ -1355,8 +1467,8 @@ def _dense_ungated(
     x: jax.Array,
     weights: jax.Array,
     indices: jax.Array,
-    up_proj: jax.Array,
-    down_proj: jax.Array,
+    up_proj: Any,
+    down_proj: Any,
     *,
     num_experts: int,
     activation: Callable[[jax.Array], jax.Array],
@@ -1370,12 +1482,29 @@ def _dense_ungated(
   )
   table = combine_weights(eff_weights, eff_indices, num_experts).astype(_COMBINE_DTYPE)
   prec = _matmul_precision(x.dtype)
-  hidden = activation(jnp.einsum("bse,neh->bsnh", x, up_proj, precision=prec)).astype(x.dtype)
-  if post_norm_weight is None:
+
+  def _einsum(subscripts: str, lhs: jax.Array, rhs: Any, *, per_expert: bool = False, **kwargs: Any) -> jax.Array:
+    def _dot(a: jax.Array, w: jax.Array) -> jax.Array:
+      if per_expert:
+        # vmap avoids XLA CPU DotThunk batched BF16xBF16->F32 UNIMPLEMENTED while matching RAGGED_DOT f32 combine.
+        return jax.vmap(
+            lambda hi, wi: jnp.einsum("bsh,he->bse", hi, wi, precision=prec, **kwargs), in_axes=(2, 0), out_axes=2
+        )(a, w)
+      return jnp.einsum(subscripts, a, w, precision=prec, **kwargs)
+
+    if _is_qarray(rhs):
+      return _forward_only_w4a16(lambda a, w: _dot(a, _dequantize_mxfp4(w.qvalue, w.scale, x.dtype)), lhs, rhs)
+    return _dot(lhs, rhs)
+
+  hidden = activation(_einsum("bse,neh->bsnh", x, up_proj)).astype(x.dtype)
+  if post_norm_weight is None and not _is_qarray(down_proj):
     weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None]).astype(down_proj.dtype)
-    return jnp.einsum("bsnh,nhe->bse", weighted_hidden, down_proj, precision=prec, preferred_element_type=_COMBINE_DTYPE)
+    return _einsum("bsnh,nhe->bse", weighted_hidden, down_proj, preferred_element_type=_COMBINE_DTYPE)
+  if post_norm_weight is None:
+    expert_out = _einsum("bsnh,nhe->bsne", hidden, down_proj, per_expert=True, preferred_element_type=_COMBINE_DTYPE)
+    return jnp.sum(expert_out * table[..., None], axis=2)
   # The per-expert norm is non-linear, so router weights apply only after it.
-  expert_out = jnp.einsum("bsnh,nhe->bsne", hidden, down_proj, precision=prec)
+  expert_out = _einsum("bsnh,nhe->bsne", hidden, down_proj)
   normed = _post_expert_rms_norm(expert_out, post_norm_weight, post_norm_eps, x.dtype)
   return jnp.sum(normed.astype(_COMBINE_DTYPE) * table[..., None], axis=2)
 
@@ -1617,10 +1746,15 @@ def _sharded_grouped(
     )
 
   if not gated:
-    up_global, _ = projections
+    up_global, dn_global = projections
     is_4d_fused = False
-    mlp_dim = up_global.shape[2]
+    mlp_dim = _expert_weight_shape(up_global)[2]
     proj_specs: tuple[P, ...] = (P(experts_ax, None, mlp_ax), P(experts_ax, mlp_ax, None))
+    if _is_qarray(dn_global) and mlp_dim % tp_size == 0 and (mlp_dim // tp_size) % _MXFP4_BLOCK_SIZE != 0:
+      raise ValueError(
+          f"MXFP4 down_proj per-TP-rank MLP dim ({mlp_dim // tp_size}) must be divisible by "
+          f"block_size={_MXFP4_BLOCK_SIZE} so scale blocks do not straddle tensor-parallel shards."
+      )
   elif fused:
     w_gu_global, w_dn_global = projections
     is_4d_fused = w_gu_global.ndim == 4
@@ -1988,7 +2122,10 @@ def _sharded_grouped(
   x_in = kernels.ensure_explicit_spec(x, tokens_spec, mesh)
   weights_in = kernels.ensure_explicit_spec(weights, tokens_spec, mesh)
   indices_in = kernels.ensure_explicit_spec(indices, tokens_spec, mesh)
-  proj_in = tuple(kernels.ensure_explicit_spec(p, spec, mesh) for p, spec in zip(projections, proj_specs))
+  proj_in = tuple(
+      jax.tree.map(lambda leaf, s=spec: kernels.ensure_explicit_spec(leaf, s, mesh), p)
+      for p, spec in zip(projections, proj_specs)
+  )
   return sharded_fn(x_in, weights_in, indices_in, *proj_in)
 
 
@@ -2261,8 +2398,8 @@ def routed_experts_ungated(
     x: jax.Array,
     weights: jax.Array,
     indices: jax.Array,
-    up_proj: jax.Array,
-    down_proj: jax.Array,
+    up_proj: Any,
+    down_proj: Any,
     *,
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = _relu2,
@@ -2275,8 +2412,9 @@ def routed_experts_ungated(
     x: `(B, S, D)` tokens.
     weights: `(B, S, K)` router weights.
     indices: `(B, S, K)` selected expert ids.
-    up_proj: `(E, D, M)` up-projection weights.
-    down_proj: `(E, M, D)` down-projection weights.
+    up_proj: `(E, D, M)` `jax.Array`, or forward-only W4A16 MXFP4 `qwix.QArray`
+      (`float4_e2m1fn` qvalue, `(E, D // 32, M)` scale).
+    down_proj: `(E, M, D)` `jax.Array` or MXFP4 `qwix.QArray` (`(E, M // 32, D)` scale).
     executor: Routed-expert execution descriptor.
     activation: Elementwise expert activation (default `relu(z) ** 2`).
     post_expert_norm_weight: Optional `(E, D)` per-expert RMSNorm scale applied to
@@ -2286,8 +2424,8 @@ def routed_experts_ungated(
   Returns:
     `(B, S, D)` combined expert outputs in `x.dtype`.
   """
-  up_shape = tuple(up_proj.shape)
-  dn_shape = tuple(down_proj.shape)
+  up_shape = _expert_weight_shape(up_proj)
+  dn_shape = _expert_weight_shape(down_proj)
   if len(up_shape) != 3 or len(dn_shape) != 3:
     raise ValueError(f"Expected 3D up_proj and down_proj; got up_proj={up_shape}, down_proj={dn_shape}.")
   num_experts, embed, mlp_dim = up_shape
@@ -2304,7 +2442,14 @@ def routed_experts_ungated(
     if not math.isfinite(post_expert_norm_eps) or post_expert_norm_eps <= 0.0:
       raise ValueError(f"post_expert_norm_eps must be > 0; got {post_expert_norm_eps}.")
 
-  projections = (up_proj.astype(x.dtype), down_proj.astype(x.dtype))
+  def _prepare(w: Any, name: str) -> Any:
+    # Casting a `QArray` would also cast its block scales, so quantized weights pass through unchanged.
+    if not _is_qarray(w):
+      return w.astype(x.dtype)
+    _validate_mxfp4_weight(w, name)
+    return _normalize_mxfp4_weight(w)
+
+  projections = (_prepare(up_proj, "up_proj"), _prepare(down_proj, "down_proj"))
   match executor.kind:
     case "dense":
       out = _dense_ungated(

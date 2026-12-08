@@ -51,6 +51,7 @@ from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 import optax
 import pytest
+import qwix
 
 _ALL_GATHER_OP_RE = re.compile(r"\ball-gather(?:-start)?\(")
 
@@ -2392,6 +2393,83 @@ class TPUExecutionParityTest(parameterized.TestCase):
         float(np.max(np.abs(np.asarray(pert_out, dtype=np.float32) - np.asarray(ref_out, dtype=np.float32)))), 1e-2
     )
 
+  @pytest.mark.tpu7x_only
+  def test_tpu_w4a16_qwix_mxfp4_qtype_and_f32_precision_parity(self):
+    devices = jax.devices()
+    n = len(devices)
+    mesh = create_mesh(ici={"data": 1, "fsdp": n // 4, "expert": 2, "tensor": 2}, devices=devices)
+    sharding = DefaultSharding()
+
+    num_experts, embed, mlp, batch, length, top_k = 4, 256, 256, n, 16, 2
+    x_bf16, w_bf16, indices, _ = _make_routing_inputs(
+        batch=batch, length=length, embed=embed, num_experts=num_experts, top_k=top_k, dtype=jnp.bfloat16, seed=81
+    )
+    up_src, dn_src, norm_w = _make_ungated_weights(num_experts=num_experts, embed=embed, mlp=mlp, seed=82)
+    up_src = up_src.astype(jnp.bfloat16)
+    dn_src = dn_src.astype(jnp.bfloat16)
+    up_q = qwix.quantize(
+        up_src, qtype="mxfp4", channelwise_axes=(0, 2), tiled_axes={1: 32}, scale_dtype=jnp.float8_e8m0fnu
+    )
+    dn_q = qwix.quantize(
+        dn_src, qtype="mxfp4", channelwise_axes=(0, 2), tiled_axes={1: 32}, scale_dtype=jnp.float8_e8m0fnu
+    )
+    self.assertEqual(up_q.qtype, "mxfp4")
+
+    up_deq_f32 = m3_moe._dequantize_mxfp4(up_q.qvalue, up_q.scale, jnp.float32)  # pylint: disable=protected-access
+    dn_deq_f32 = m3_moe._dequantize_mxfp4(dn_q.qvalue, dn_q.scale, jnp.float32)  # pylint: disable=protected-access
+
+    ref_mesh = create_mesh(devices=devices[:1])
+    with jax.set_mesh(ref_mesh):
+      ref_bf16 = jax.jit(
+          lambda xi, wi, ui, di, nwi: m3_moe.DENSE.ungated(
+              xi, wi, indices, ui, di, post_expert_norm_weight=nwi, post_expert_norm_eps=1e-6
+          )
+      )(x_bf16, w_bf16, up_deq_f32.astype(jnp.bfloat16), dn_deq_f32.astype(jnp.bfloat16), norm_w)
+      ref_f32 = jax.jit(
+          lambda xi, wi, ui, di, nwi: m3_moe.DENSE.ungated(
+              xi, wi, indices, ui, di, post_expert_norm_weight=nwi, post_expert_norm_eps=1e-6
+          )
+      )(x_bf16.astype(jnp.float32), w_bf16.astype(jnp.float32), up_deq_f32, dn_deq_f32, norm_w)
+
+    exec_tpu = m3_moe.MoEExecutor(kind="gmm_v2", batch=("data", "fsdp", "expert"), experts="expert", mlp="tensor")
+    with jax.set_mesh(mesh):
+      tok_s = NamedSharding(mesh, sharding("tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION))
+      rk_s = NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+      up_s = NamedSharding(mesh, P("expert", None, "tensor"))
+      dn_s = NamedSharding(mesh, P("expert", "tensor", None))
+      nw_s = NamedSharding(mesh, P("expert", None))
+
+      up_d = jax.tree.map(lambda a: jax.device_put(a, up_s), up_q)
+      dn_d = jax.tree.map(lambda a: jax.device_put(a, dn_s), dn_q)
+      nw_d = jax.device_put(norm_w, nw_s)
+      idx_d = jax.device_put(indices, rk_s)
+
+      got_bf16 = jax.jit(
+          lambda xi, wi, ui, di, nwi: exec_tpu.ungated(
+              xi, wi, idx_d, ui, di, post_expert_norm_weight=nwi, post_expert_norm_eps=1e-6
+          )
+      )(jax.device_put(x_bf16, tok_s), jax.device_put(w_bf16, rk_s), up_d, dn_d, nw_d)
+      got_f32 = jax.jit(
+          lambda xi, wi, ui, di, nwi: exec_tpu.ungated(
+              xi, wi, idx_d, ui, di, post_expert_norm_weight=nwi, post_expert_norm_eps=1e-6
+          )
+      )(
+          jax.device_put(x_bf16.astype(jnp.float32), tok_s),
+          jax.device_put(w_bf16.astype(jnp.float32), rk_s),
+          up_d,
+          dn_d,
+          nw_d,
+      )
+
+    self.assertEqual(got_bf16.dtype, jnp.bfloat16)
+    self.assertEqual(got_f32.dtype, jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(got_bf16, dtype=np.float32), np.asarray(ref_bf16, dtype=np.float32), rtol=2e-2, atol=2e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(got_f32, dtype=np.float32), np.asarray(ref_f32, dtype=np.float32), rtol=1e-4, atol=1e-4
+    )
+
 
 class LoadBalanceLossMaskingTest(parameterized.TestCase):
   """Verifies padding masking (`!= 0`) and packed `segment_ids` binarization with negative controls."""
@@ -3935,6 +4013,243 @@ class UngatedExpertNormTest(parameterized.TestCase):
         (dl.dtype, dr.dtype, dl_def.dtype, dr_def.dtype, g_ep1[2].dtype, g_ep1[3].dtype, dr_ep1_no_norm.dtype),
         (jnp.bfloat16, jnp.bfloat16, jnp.bfloat16, jnp.float32, jnp.bfloat16, jnp.bfloat16, jnp.float32),
     )
+
+
+_FP4_E2M1_VALUES = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32
+)
+
+
+def _make_mxfp4_weight(num_experts, in_dim, out_dim, *, seed, scale_dtype=jnp.float8_e8m0fnu):
+  """Builds an Ergo-layout MXFP4 `QArray` `(E, in, out)` and its independently dequantized float32 weight."""
+  rng = np.random.default_rng(seed)
+  blocks_u8 = rng.integers(0, 256, size=(num_experts, out_dim, in_dim // 2), dtype=np.uint8)
+  scales_u8 = rng.integers(122, 130, size=(num_experts, out_dim, in_dim // 32), dtype=np.uint8)
+  qvalue = jax.lax.bitcast_convert_type(jnp.asarray(blocks_u8), jnp.float4_e2m1fn)
+  qvalue = qvalue.reshape(num_experts, out_dim, in_dim).swapaxes(1, 2)
+  scale = jax.lax.bitcast_convert_type(jnp.asarray(scales_u8), jnp.float8_e8m0fnu).swapaxes(1, 2).astype(scale_dtype)
+  nibbles = np.stack([blocks_u8 & 0x0F, blocks_u8 >> 4], axis=-1).reshape(num_experts, out_dim, in_dim)
+  scale_f32 = np.repeat(np.exp2(scales_u8.astype(np.float32) - 127.0), 32, axis=-1)
+  ref = (_FP4_E2M1_VALUES[nibbles] * scale_f32).swapaxes(1, 2)
+  return qwix.QArray(qvalue=qvalue, scale=scale), jnp.asarray(ref)
+
+
+class W4A16MXFP4Test(parameterized.TestCase):
+  """W4A16 MXFP4 (`float4_e2m1fn` + block-32 scales) forward path through `routed_experts_ungated`."""
+
+  def _inputs(self, scale_dtype=jnp.float8_e8m0fnu):
+    x, weights, indices, _ = _make_routing_inputs(batch=4, length=4, embed=64, num_experts=4, top_k=2, dtype=jnp.bfloat16)
+    up_q, up_ref = _make_mxfp4_weight(4, 64, 64, seed=1, scale_dtype=scale_dtype)
+    down_q, down_ref = _make_mxfp4_weight(4, 64, 64, seed=2, scale_dtype=scale_dtype)
+    norm_w = 1.0 + 0.25 * jax.random.normal(jax.random.key(3), (4, 64), dtype=jnp.float32)
+    return x, weights.astype(jnp.float32), indices, up_q, down_q, up_ref, down_ref, norm_w
+
+  def _mesh_ctx(self, ep, tp=1):
+    if ep == 0:
+      return contextlib.nullcontext()
+    n = jax.device_count()
+    if n < ep * tp:
+      self.skipTest(f"Requires >= {ep * tp} JAX devices.")
+    fsdp = n // (ep * tp)
+    devices = jax.devices()[: fsdp * ep * tp]
+    return jax.set_mesh(create_mesh(ici={"fsdp": fsdp, "expert": ep, "tensor": tp}, devices=devices))
+
+  @parameterized.named_parameters(
+      ("dense_e8m0fnu", "dense", 0, 1, jnp.float8_e8m0fnu),
+      ("gmm_v2_ep2_bf16_scale", "gmm_v2", 2, 1, jnp.bfloat16),
+      ("gmm_v2_tp2", "gmm_v2", 1, 2, jnp.float8_e8m0fnu),
+  )
+  def test_cpu_parity_matches_offline_dequantized_bf16(self, kind, ep, tp, scale_dtype):
+    x, weights, indices, up_q, down_q, up_ref, down_ref, norm_w = self._inputs(scale_dtype)
+    np.testing.assert_array_equal(
+        np.asarray(m3_moe._dequantize_mxfp4(up_q.qvalue, up_q.scale, jnp.float32)),  # pylint: disable=protected-access
+        np.asarray(up_ref),
+    )
+    ex = m3_moe.MoEExecutor(kind, batch="expert", experts="expert", mlp="tensor")
+    with self._mesh_ctx(ep, tp):
+      for nw in (None, norm_w):
+        ref_ex = m3_moe.RAGGED_DOT if kind == "dense" and nw is None else ex
+        got = jax.jit(lambda u, d, n: ex.ungated(x, weights, indices, u, d, post_expert_norm_weight=n))(up_q, down_q, nw)
+        ref = jax.jit(lambda u, d, n, r=ref_ex: r.ungated(x, weights, indices, u, d, post_expert_norm_weight=n))(
+            up_ref.astype(jnp.bfloat16), down_ref.astype(jnp.bfloat16), nw
+        )
+        self.assertEqual(got.dtype, jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(got.astype(jnp.float32)), np.asarray(ref.astype(jnp.float32)))
+
+  @parameterized.named_parameters(("dense", "dense", 0), ("gmm_v2_ep2", "gmm_v2", 2))
+  def test_grad_through_quantized_weights_raises_not_implemented(self, kind, ep):
+    x, weights, indices, up_q, down_q, up_ref, down_ref, norm_w = self._inputs()
+    ex = m3_moe.MoEExecutor(kind, batch="expert", experts="expert", mlp="tensor")
+
+    def _w_nw_grads(executor, up_in, dn_in):
+      return jax.jit(
+          jax.grad(
+              lambda w_in, nw: jnp.sum(executor.ungated(x, w_in, indices, up_in, dn_in, post_expert_norm_weight=nw)),
+              argnums=(0, 1),
+          )
+      )(weights, norm_w)
+
+    def _w_grad_no_norm(executor, up_in, dn_in):
+      return jax.jit(jax.grad(lambda w_in: jnp.sum(executor.ungated(x, w_in, indices, up_in, dn_in))))(weights)
+
+    _, ref_nw_grad = _w_nw_grads(m3_moe.RAGGED_DOT, up_q, down_q)
+    up_bf16, dn_bf16 = up_ref.astype(jnp.bfloat16), down_ref.astype(jnp.bfloat16)
+    with self._mesh_ctx(ep):
+      for fn, arg in (
+          (lambda x_in: jnp.sum(ex.ungated(x_in, weights, indices, up_q, down_q, post_expert_norm_weight=norm_w)), x),
+          (lambda u_in: jnp.sum(ex.ungated(x, weights, indices, u_in, down_q, post_expert_norm_weight=norm_w)), up_q),
+          (lambda d_in: jnp.sum(ex.ungated(x, weights, indices, up_q, d_in, post_expert_norm_weight=norm_w)), down_q),
+      ):
+        with self.assertRaisesRegex(NotImplementedError, "forward-only"):
+          jax.jit(jax.grad(fn))(arg)
+      got_w_grad, got_nw_grad = _w_nw_grads(ex, up_q, down_q)
+      ref_w_grad, _ = _w_nw_grads(ex, up_bf16, dn_bf16)
+      ref_w_no_norm = _w_grad_no_norm(m3_moe.RAGGED_DOT if kind == "dense" else ex, up_bf16, dn_bf16)
+      np.testing.assert_allclose(np.asarray(got_nw_grad), np.asarray(ref_nw_grad), rtol=1e-5, atol=1e-5)
+      np.testing.assert_array_equal(np.asarray(got_w_grad), np.asarray(ref_w_grad))
+      np.testing.assert_allclose(
+          np.asarray(_w_grad_no_norm(ex, up_q, down_q)), np.asarray(ref_w_no_norm), rtol=1e-5, atol=1e-5
+      )
+
+  def test_validation_errors(self):
+    x, weights, indices, up_q, down_q, _, _, norm_w = self._inputs()
+    bad_cases = [
+        (dataclasses.replace(up_q, zero_point=jnp.zeros_like(up_q.scale)), down_q, None, "zero_point=None"),
+        (dataclasses.replace(up_q, qtype=jnp.int4), down_q, None, "qtype"),
+        (dataclasses.replace(up_q, qtype="int4"), down_q, None, "qtype"),
+        (qwix.QArray(qvalue=up_q.qvalue.astype(jnp.bfloat16), scale=up_q.scale), down_q, None, "float4_e2m1fn"),
+        (qwix.QArray(qvalue=up_q.qvalue, scale=up_q.scale.astype(jnp.float16)), down_q, None, "scale dtype"),
+        (qwix.QArray(qvalue=up_q.qvalue, scale=up_q.scale[:, :1]), down_q, None, "scale shape"),
+        (up_q, down_q, norm_w[:, :32], "post_expert_norm_weight must have shape"),
+    ]
+    for up_in, dn_in, nw, pattern in bad_cases:
+      with self.assertRaisesRegex(ValueError, pattern):
+        m3_moe.RAGGED_DOT.ungated(x, weights, indices, up_in, dn_in, post_expert_norm_weight=nw)
+    with self.assertRaisesRegex(ValueError, "post_expert_norm_eps must be > 0"):
+      m3_moe.DENSE.ungated(x, weights, indices, up_q, down_q, post_expert_norm_weight=norm_w, post_expert_norm_eps=0.0)
+    down_k48 = qwix.QArray(
+        qvalue=jnp.zeros((4, 48, 64), jnp.float4_e2m1fn), scale=jnp.ones((4, 1, 64), jnp.float8_e8m0fnu)
+    )
+    with self.assertRaisesRegex(ValueError, "divisible by block_size"):
+      m3_moe.DENSE.ungated(x, weights, indices, jnp.zeros((4, 64, 48), jnp.bfloat16), down_k48)
+    if jax.device_count() < 2:
+      self.skipTest("Requires >= 2 JAX devices for TP-straddle validation.")
+    up_m, _ = _make_mxfp4_weight(4, 64, 32, seed=5)
+    down_m, _ = _make_mxfp4_weight(4, 32, 64, seed=6)
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 1, "tensor": 2}, devices=jax.devices()[:2])
+    with jax.set_mesh(mesh), self.assertRaisesRegex(ValueError, "straddle tensor-parallel shards"):
+      _sharded_ungated_executor().ungated(x, weights, indices, up_m, down_m)
+
+  def test_qwix_quantize_mxfp4_qtype_and_f32_activation_parity(self):
+    import tokamax  # pylint: disable=import-outside-toplevel
+
+    x, weights, indices, _, _, _, _, norm_w = self._inputs()
+    up_src, down_src, _ = _make_ungated_weights(num_experts=4, embed=64, mlp=64, seed=19)
+    q_kw = {"qtype": "mxfp4", "channelwise_axes": (0, 2), "tiled_axes": {1: 32}, "scale_dtype": jnp.float8_e8m0fnu}
+    up_q, down_q = (qwix.quantize(w.astype(jnp.bfloat16), **q_kw) for w in (up_src, down_src))
+    self.assertEqual(up_q.qtype, "mxfp4")
+    up_ref_f32 = m3_moe._dequantize_mxfp4(up_q.qvalue, up_q.scale, jnp.float32)  # pylint: disable=protected-access
+    down_ref_f32 = m3_moe._dequantize_mxfp4(down_q.qvalue, down_q.scale, jnp.float32)  # pylint: disable=protected-access
+
+    for kind, ep in (("dense", 0), ("ragged_dot", 0), ("gmm_v2", 2)):
+      ex = m3_moe.MoEExecutor(kind, batch="expert", experts="expert", mlp="tensor")
+      with self._mesh_ctx(ep):
+        got_bf16 = jax.jit(lambda u, d, n, ex=ex: ex.ungated(x, weights, indices, u, d, post_expert_norm_weight=n))(
+            up_q, down_q, norm_w
+        )
+        ref_bf16 = jax.jit(lambda u, d, n, ex=ex: ex.ungated(x, weights, indices, u, d, post_expert_norm_weight=n))(
+            up_ref_f32.astype(jnp.bfloat16), down_ref_f32.astype(jnp.bfloat16), norm_w
+        )
+        self.assertEqual(got_bf16.dtype, jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(got_bf16, dtype=np.float32), np.asarray(ref_bf16, dtype=np.float32))
+
+        got_f32 = jax.jit(lambda xi, wi, u, d, n, ex=ex: ex.ungated(xi, wi, indices, u, d, post_expert_norm_weight=n))(
+            x.astype(jnp.float32), weights, up_q, down_q, norm_w
+        )
+        ref_f32 = jax.jit(lambda xi, wi, u, d, n, ex=ex: ex.ungated(xi, wi, indices, u, d, post_expert_norm_weight=n))(
+            x.astype(jnp.float32), weights, up_ref_f32, down_ref_f32, norm_w
+        )
+        self.assertEqual(got_f32.dtype, jnp.float32)
+        np.testing.assert_allclose(np.asarray(got_f32), np.asarray(ref_f32), rtol=1e-5, atol=1e-5)
+
+    # Verify TPU W4A16 dispatch normalizes qtype="mxfp4" -> float4_e2m1fn and enters fp32 precision context for f32 lhs.
+    seen = []
+
+    def _fake_mxfp4_tokamax(lhs, rhs, group_sizes, *, precision=None, preferred_element_type, implementation):
+      del group_sizes, implementation
+      seen.append((rhs.qtype, jax.config.jax_default_matmul_precision, precision))
+      return jnp.zeros((lhs.shape[0], rhs.shape[2]), dtype=preferred_element_type)
+
+    gs = jnp.array([2, 2, 2, 2], dtype=jnp.int32)
+    up_dtype_qtype = dataclasses.replace(up_q, qtype=jnp.dtype(jnp.float4_e2m1fn))
+    with mock.patch.object(tokamax, "ragged_dot", side_effect=_fake_mxfp4_tokamax):
+      m3_moe.grouped_matmul(jnp.ones((8, 64), jnp.bfloat16), up_q, gs, backend="tokamax", is_tpu=True)
+      m3_moe.grouped_matmul(jnp.ones((8, 64), jnp.float32), up_q, gs, backend="tokamax", is_tpu=True)
+      m3_moe.grouped_matmul(jnp.ones((8, 64), jnp.bfloat16), up_dtype_qtype, gs, backend="tokamax", is_tpu=True)
+    self.assertIs(seen[0][0], jnp.float4_e2m1fn)
+    self.assertNotEqual(seen[0][1], "float32")
+    self.assertEqual(seen[0][2], jax.lax.Precision.DEFAULT)
+    self.assertIs(seen[1][0], jnp.float4_e2m1fn)
+    self.assertEqual(seen[1][1], "float32")
+    self.assertEqual(seen[1][2], jax.lax.Precision.HIGHEST)
+    self.assertIs(seen[2][0], jnp.float4_e2m1fn)
+
+  def test_tpu7x_aot_lowers_mosaic_tpu_v2_gmm_inside_shard_map(self):
+    from jax.experimental.topologies import get_topology_desc  # pylint: disable=import-outside-toplevel
+
+    os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+    try:
+      devs = get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1").devices
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      self.skipTest(f"Virtual tpu7x:2x2x1 topology unavailable: {exc}")
+    num_experts, embed, mlp, batch, length, top_k = 8, 256, 512, 2 * len(devs), 64, 2
+    tok = P(("data", "fsdp", "expert"), None, None)
+    w_spec = P("expert", None, None)
+
+    def _sds(mesh, shape, dtype, spec):
+      return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+    def _q_sds(mesh, k_dim, n_dim, qtype):
+      return qwix.QArray(
+          qvalue=_sds(mesh, (num_experts, k_dim, n_dim), jnp.float4_e2m1fn, w_spec),
+          scale=_sds(mesh, (num_experts, k_dim // 32, n_dim), jnp.float8_e8m0fnu, w_spec),
+          qtype=qtype,
+      )
+
+    for kind, ep, act_dtype, qtype in (
+        ("gmm_v2", 1, jnp.bfloat16, None),
+        ("tokamax", 2, jnp.bfloat16, None),
+        ("gmm_v2", 2, jnp.float32, "mxfp4"),
+    ):
+      with self.subTest(kind=kind, ep=ep, act_dtype=act_dtype, qtype=qtype):
+        mesh = create_mesh(ici={"fsdp": len(devs) // ep, "expert": ep}, devices=devs)
+        abstract_args = (
+            _sds(mesh, (batch, length, embed), act_dtype, tok),
+            _sds(mesh, (batch, length, top_k), jnp.float32, tok),
+            _sds(mesh, (batch, length, top_k), jnp.int32, tok),
+            _q_sds(mesh, embed, mlp, qtype),
+            _q_sds(mesh, mlp, embed, qtype),
+            _sds(mesh, (num_experts, embed), jnp.float32, P("expert", None)),
+        )
+        ex = m3_moe.MoEExecutor(kind, batch=("data", "fsdp", "expert"), experts="expert", mlp="tensor")
+        with jax.set_mesh(mesh):
+          lowered = jax.jit(
+              lambda x_in, w_in, idx_in, up_in, dn_in, nw_in, ex=ex: ex.ungated(
+                  x_in, w_in, idx_in, up_in, dn_in, post_expert_norm_weight=nw_in
+              )
+          ).lower(*abstract_args)
+          compiled = lowered.compile()
+        stablehlo = lowered.as_text()
+        self.assertRegex(stablehlo, r"sdy\.manual_computation|shard_map")
+        self.assertGreaterEqual(stablehlo.count("@tpu_custom_call"), 2)
+        self.assertIn("f4E2M1FN", stablehlo)
+        self.assertIn("f8E8M0FNU", stablehlo)
+        weight_ag = [
+            ln
+            for ln in compiled.as_text().splitlines()
+            if _ALL_GATHER_OP_RE.search(ln) and re.search(r"(f4e2m1fn|f8e8m0fnu|f32)\[8,", ln)
+        ]
+        self.assertEmpty(weight_ag, msg=f"Expected zero full-expert weight all-gather on EP={ep}; got {weight_ag}")
 
 
 if __name__ == "__main__":
