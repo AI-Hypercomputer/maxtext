@@ -6133,6 +6133,376 @@ def check_repeat_plan(t, p):
   return peaks
 
 
+@testing.needs_devices(4)
+class RepeatScope(unittest.TestCase):
+  """--fsdp-scope repeat: a chunk's gathered weights live one visit at a time
+  (the circular pipeline's per-repeat FSDP), under --schedule breadth."""
+
+  def tearDown(self):
+    # The executables of a CPU pipeline map their code into the process, against vm.max_map_count's 65530, and a dead
+    # pipeline is cyclic garbage: free them before the next test, not whenever Python's own full collection comes
+    # (BatchSplitLineage.tearDown's case; test_bitwise_vs_step_more frees each case's too).
+    gc.collect()
+
+  def plan(self, S, V, M, **kw):
+    return pipe(
+        tiny(layers=S * V, fsdp=1, ep=2),
+        n_stages=S,
+        chunks_per_stage=V,
+        n_micro=M,
+        global_batch=2 * M,
+        schedule="breadth",
+        fsdp_scope="repeat",
+        **kw,
+    )
+
+  def test_breadth_plans(self):
+    """At S=2-4, V=1-4, M=2-8: the plan holds (`check_repeat_plan`), with at
+    most two chunks' weights on a stage at once (V=1: one); the update
+    gathers each stage's first chunk only; the weights of every chunk but a
+    stage's turnaround one are gathered twice a step, the second time inside
+    backwards or the fused last chunk; and the order is `search`'s at S=4.
+    (S=4, two devices a stage, where there are 8 devices.)"""
+    four = jax.device_count() >= 8
+    for S, V, M in ((2, 1, 4), (2, 2, 2), (2, 2, 4), (2, 3, 4), (2, 4, 8), (4, 2, 4), (4, 2, 8)):
+      if S == 4 and not four:
+        continue
+      with self.subTest(S=S, V=V, M=M):
+        p = self.plan(S, V, M)
+        self.assertEqual(max(check_repeat_plan(self, p)), min(V, 2))
+        self.assertEqual(p.gather_slots, [(0,)] * S)
+        gathers = collections.Counter(b for b, _ in p.pf_gathers)
+        for s in range(S):
+          turn = p.stage_chunks[s][-1].index
+          for ch in p.stage_chunks[s][1:]:
+            self.assertEqual(gathers[ch.index], 1 if ch.index == turn else 2, (S, V, M, ch.index))
+          self.assertEqual(gathers[p.stage_chunks[s][0].index], 0 if V == 1 else 1)
+        kinds = {("A" if p.order[j][0] == p.C - 1 else p.order[j][1]) for j in p.pf}
+        self.assertEqual(kinds, set() if V == 1 else {"F", "B", "A"}, (S, V, M))
+        # the chunks' accumulators and reduce-scatters are the step scope's: the same plan
+        q = pipe(
+            tiny(layers=S * V, fsdp=1, ep=2),
+            n_stages=S,
+            chunks_per_stage=V,
+            n_micro=M,
+            global_batch=2 * M,
+            schedule="breadth",
+            fsdp_scope="step",
+        )
+        self.assertEqual((p.order, p.rs_at, p.rs_self, p.final_slots), (q.order, q.rs_at, q.rs_self, q.final_slots))
+    if four:
+      self.assertEqual(
+          self.plan(4, 2, 8).order,
+          pipe(tiny(layers=8, fsdp=1, ep=2), n_stages=4, n_micro=8, global_batch=16, schedule="search").order,
+      )
+
+  @pytest.mark.scheduled_only
+  def test_v_placement(self):
+    """V placement, the default's order and scope there too: stage s holds
+    chunks s and 2S-1-s, visited forward, turnaround (stage 0's is the fused
+    last chunk), backward.  The plan holds at S=2-4, M=1-8, with two chunks'
+    weights at most; one microbatch loop, two steps and the params are the
+    step scope's bit for bit.  (S stages of two devices each, as many as the devices hold.)"""
+    for S, M in ((2, 1), (2, 2), (2, 8), (3, 4), (4, 4), (4, 8)):
+      if 2 * S > jax.device_count():
+        continue
+      with self.subTest(S=S, M=M):
+        p = pipe(
+            tiny(layers=2 * S, fsdp=1, ep=2),
+            n_stages=S,
+            chunks_per_stage=2,
+            n_micro=M,
+            global_batch=2 * M,
+            placement="v",
+        )
+        self.assertEqual((p.schedule_name, p.fsdp_scope), ("breadth", "repeat"))
+        self.assertEqual([len(v) for v in p.visits], [3] * S)
+        self.assertEqual(max(check_repeat_plan(self, p)), 2)
+    self.bitwise("V placement, M=2", tiny_xla(layers=4, fsdp=1, ep=2), n_micro=2, global_batch=4, placement="v")
+
+  @pytest.mark.scheduled_only
+  def test_one_microbatch(self):
+    """At M=1 a stage's second visit has no free op before it on stage 0 --
+    0F0 gathers its own routed experts -- so the update gathers that chunk
+    too (pf_fallback, which the summary explains), and it is held until its
+    first visit; the step's numbers are the step scope's, bit for bit."""
+    p = self.plan(2, 2, 1)
+    check_repeat_plan(self, p)
+    self.assertEqual((p.gather_slots, p.pf_fallback), ([(0, 1), (0,)], [2]))
+    self.assertIn(
+        "gathered in update: s0: c[0, 2], s1: c[1] (c[2]: no op of an earlier visit on the stage to " "gather in)",
+        p.plan_summary(),
+    )
+    q = self.bitwise("M=1", tiny_xla(layers=4, fsdp=1, ep=2), n_micro=1, global_batch=2)
+    self.assertEqual((q.gather_slots, q.pf_fallback), ([(0, 1), (0,)], [2]))
+    self.assertIn(2, {c for cs in q.release_at.values() for c in cs})  # released after its visit
+
+  def test_refusals(self):
+    """An order that visits a chunk more than twice (gpipe and 1f1b at V > 1
+    and M > S are depth-first), no fusion plan, F&B pairs, an unknown scope:
+    refused before anything is built; pf_split 0 leaves every visit without
+    a host, as under 'step': the update gathers each stage's chunks and the
+    visits keep them."""
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    for schedule in ("gpipe", "1f1b"):
+      with self.assertRaisesRegex(ValueError, "more than twice.*schedule 'breadth'"):
+        pipe(scfg, schedule=schedule, fsdp_scope="repeat")
+    with self.assertRaisesRegex(ValueError, "needs the fusion plan"):
+      pipe(scfg, schedule="breadth", fsdp_scope="repeat", overlap=False)
+    with self.assertRaisesRegex(ValueError, "F&B pairs"):
+      pipe(scfg, schedule="interleaved", pair_stages="all", fsdp_scope="repeat")
+    with self.assertRaisesRegex(ValueError, "fsdp_scope must be 'step' or 'repeat'"):
+      pipe(scfg, fsdp_scope="layer")
+    # one chunk per stage: gpipe's single visit a stage is fine
+    p = pipe(tiny(layers=2, fsdp=1, ep=2), chunks_per_stage=1, schedule="gpipe", fsdp_scope="repeat")
+    self.assertEqual(max(check_repeat_plan(self, p)), 1)
+    self.assertEqual(p.pf, {})
+    p = pipe(scfg, n_micro=8, global_batch=16, schedule="breadth", fsdp_scope="repeat", pf_split=0)
+    self.assertEqual((p.pf, p.gather_slots), ({}, [(0, 1), (0, 1)]))
+    self.assertEqual(max(check_repeat_plan(self, p)), 2)
+
+  def bitwise(self, what, scfg, **kw):
+    """`mode_run` of the repeat scope against the step scope's, under the
+    breadth-first order, bit for bit (`assert_same_run`) -> the repeat
+    pipeline."""
+    p = pipe(scfg, schedule="breadth", fsdp_scope="repeat", **kw)
+    q = pipe(scfg, schedule="breadth", fsdp_scope="step", **kw)
+    self.assertEqual((p.fsdp_scope, q.fsdp_scope), ("repeat", "step"))
+    assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), what)
+    return p
+
+  @pytest.mark.scheduled_only
+  def test_bitwise_vs_step(self):
+    """The step scope's numbers bit for bit -- the same gathered values and the
+    same accumulation, only held for less long: one microbatch loop's reduced
+    gradients, the stage sumsqs and the loss, then two training steps' losses,
+    gradient norms and params -- at V=2, M=2, where the turnaround visit's
+    backwards and the fused last chunk host the re-gathers."""
+    p = self.bitwise("V=2 M=2", tiny_xla(layers=4, fsdp=1, ep=2), n_micro=2, global_batch=4)
+    self.assertEqual({p.order[j][1] + ("A" if p.order[j][0] == p.C - 1 else "") for j in p.pf}, {"F", "B", "FA"})
+
+  @testing.slow
+  def test_bitwise_vs_step_more(self):
+    """As test_bitwise_vs_step, at M=4; with three chunks a stage, where
+    backwards host a reduce-scatter and a gather both (B + R + G); typed
+    stage programs (explicit); context parallelism; and per-microbatch
+    reduce-scatters."""
+    base = tiny_xla(layers=4, fsdp=1, ep=2)
+    cases = [
+        ("V=2 M=4", base, dict(n_micro=4, global_batch=8)),
+        ("V=3 M=4", tiny_xla(layers=6, fsdp=1, ep=2), dict(chunks_per_stage=3, n_micro=4, global_batch=8)),
+        ("explicit", explicit(base), dict(n_micro=4, global_batch=8)),
+        ("cp=2", base, dict(n_micro=4, global_batch=4, cp=2)),
+        ("grad_reduce=microbatch", dataclasses.replace(base, grad_reduce="microbatch"), dict(n_micro=4, global_batch=8)),
+    ]
+    for what, scfg, kw in cases:
+      with self.subTest(what):
+        p = self.bitwise(what, scfg, **kw)
+        if what == "V=3 M=4":
+          self.assertTrue(any(op.pf and op.rs for op in p.ops()), what)
+      # A case's two pipelines map 27k to 44k regions of compiled code (jaxlib 0.12.0.1, YNN fusions off): two cases'
+      # worth, left to Python's own collection, ran the process up to vm.max_map_count, and XLA:CPU's compile aborted
+      # or segfaulted (testing.CPU_HEAP_BUG_JAXLIBS's note: how to tell that from the heap bug).
+      p = None
+      gc.collect()
+
+  @pytest.mark.scheduled_only
+  @testing.needs_devices(8, "fsdp 2 x expert 2 stages: --gather-axes each against joint takes both axes")
+  def test_pins_and_gather_axes(self):
+    """The fusion plan's pin and gather-axes options under the repeat scope.
+    --prefetch-pin: the gathering forwards are pinned -- 'auto' all of them,
+    a SPEC those holding a leaf it names -- and their descriptors carry the
+    pins; the backwards and the fused last chunk that host a re-gather take
+    none, and the summary lists them unpinned.  --gather-axes each: those
+    re-gathers go one axis at a time too, where 'joint' gathers a leaf stored
+    over both axes over both at once.  Pinned, and pinned gathering one axis
+    at a time, the step trains as the unpinned joint one, bit for bit."""
+    scfg = tiny_xla(layers=4, fsdp_collectives="xla", **testing.stage_axes())
+    kw = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+    p = pipe(scfg, prefetch_pin="auto", **kw)
+    check_repeat_plan(self, p)
+    fwd = {j for j in p.pf if p.order[j][1] == "F" and p.order[j][0] != p.C - 1} | {p.self_pf_at}
+    self.assertEqual(sorted(p.pins), sorted(fwd))
+    self.assertEqual(sorted(p.gathering_forwards()), sorted(fwd))
+    rest = {j: "the fused last chunk" if p.order[j][0] == p.C - 1 else "a backward" for j in p.pf if j not in fwd}
+    self.assertEqual(set(rest.values()), {"the fused last chunk", "a backward"})
+    self.assertEqual(p.unpinned, rest)
+    for op in p.ops():
+      self.assertEqual(op.pin, p.pins.get(op.j), op)
+      if op.desc:
+        self.assertEqual(dict(op.desc[0][1]).get("pin"), p.pins.get(op.j), op)
+    self.assertIn(
+        "; unpinned: " + ", ".join(f"{p.op_name(j)} ({why})" for j, why in sorted(rest.items())), p.pin_summary()
+    )
+    spec = pipe(scfg, prefetch_pin="hn=moe.wo", **kw)
+    self.assertTrue(spec.pins and set(spec.pins) < fwd)
+    self.assertEqual({j: w for j, w in spec.unpinned.items() if j not in fwd}, rest)
+    off = pipe(scfg, **kw)
+    each = pipe(dataclasses.replace(scfg, gather_axes="each"), prefetch_pin="auto", **kw)
+    joint_ags = 0
+    for q in (off, each):
+      for j in rest:
+        ag = _collective_axes(_program_jaxpr(q, q.ops()[j]), "all_gather")
+        joint_ags += ag.count(ds_ep.FE)
+        if q is each:
+          self.assertNotIn(ds_ep.FE, ag, q.op_name(j))
+    self.assertGreater(joint_ags, 0)  # all of them 'joint''s
+    want = mode_run(off, 1, 2)
+    assert_same_run(self, mode_run(p, 1, 2), want, "repeat: auto vs unpinned")
+    assert_same_run(self, mode_run(each, 1, 2), want, "repeat: auto, each vs unpinned, joint")
+
+  @pytest.mark.scheduled_only
+  def test_loop_without_fusion_plan(self):
+    """`loss_and_grads`, the loop without the fusion plan, on a repeat pipeline:
+    it gathers every chunk itself, so it must not release any -- its
+    accumulators are the step scope's bit for bit."""
+    scfg = tiny_xla(layers=4, fsdp=1, ep=2)
+    got, want = (pipe(scfg, n_micro=2, global_batch=4, schedule="breadth", fsdp_scope=f) for f in ("repeat", "step"))
+    params, _ = init_params(got, jax.random.key(1), gather=False)
+    batch = got.synthetic_batch(2)
+    (ga, la), (gb, lb) = got.loss_and_grads(params, batch), want.loss_and_grads(params, batch)
+    assert_bitwise(self, (ga, la), (gb, lb), "loss_and_grads")
+
+  @pytest.mark.scheduled_only
+  def test_step_consumes_wc0(self):
+    """`step` takes the wc0 it is given: its entries are None after it, and
+    the one it returns is whole; `loss_and_grads_overlap` leaves the
+    caller's alone."""
+    p = pipe(tiny_xla(layers=4, fsdp=1, ep=2), n_micro=2, global_batch=4, schedule="breadth", fsdp_scope="repeat")
+    params, opts, wc0 = p.init(jax.random.key(1))
+    batch = p.synthetic_batch(2)
+    p.loss_and_grads_overlap(params, wc0, batch)
+    self.assertTrue(all(w is not None for w in wc0))
+    params, opts, new_wc0, _, _ = p.step(params, opts, wc0, batch, p.lr_arrays(1e-3))
+    self.assertEqual(wc0, [None] * p.S)
+    self.assertTrue(all(w is not None for w in new_wc0))
+
+  def test_progbench_hosts(self):
+    """ds_ep_progbench's --prog fwd_pf and bwd_rs (`host_op`) on the repeat
+    scope's plan at V=3, where backwards carry reduce-scatters and gathers
+    both: fwd_pf takes forwards only -- not a backward, nor the fused last
+    chunk, whose every program hosts a re-gather -- and bwd_rs each backward
+    with all it carries (B + R + G); every host traces with the arguments
+    host_op gives its program."""
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore")  # its import raises PJRT's queue: a warning off TPU
+      from maxtext.experimental.mpmd.jax import ds_ep_progbench as pb
+    p = pipe(
+        tiny_xla(layers=6, fsdp=1, ep=2),
+        chunks_per_stage=3,
+        n_micro=4,
+        global_batch=8,
+        schedule="breadth",
+        fsdp_scope="repeat",
+    )
+    with self.assertRaisesRegex(SystemExit, f"chunk {p.C - 1} hosts 0 prefetch groups in its forwards"):
+      pb.host_op(p, p.C - 1, 0, "fwd_pf")
+    traced = collections.Counter()
+    for prog, table, kind in (("fwd_pf", p.pf, "F"), ("bwd_rs", p.rs_at, "B")):
+      for c in sorted({p.order[j][0] for j in table} - {p.C - 1}):
+        js = [j for j in sorted(table) if p.order[j][:2] == (c, kind)]
+        for g, j in enumerate(js):
+          op, fn, av = pb.host_op(p, c, g, prog)
+          self.assertEqual(op.j, j, (prog, c, g))
+          fn.trace(*av)
+          traced[prog, "+".join(k for k, _ in op.desc)] += 1
+        with self.assertRaisesRegex(SystemExit, f"chunk {c} hosts {len(js)} "):
+          pb.host_op(p, c, len(js), prog)
+    self.assertTrue(traced["fwd_pf", "F+G"] and traced["bwd_rs", "B+R"] and traced["bwd_rs", "B+R+G"], traced)
+
+  @pytest.mark.scheduled_only
+  def test_released_weights_are_freed(self):
+    """The weights a visit releases are freed then: nothing outlives
+    `_release` -- the step state, the loop's locals -- so once each stage's
+    update-gathered chunk ends its first visit its arrays are gone, and its
+    backward visit runs on a re-gather."""
+    p = pipe(tiny_xla(layers=4, fsdp=1, ep=2), n_micro=4, global_batch=8, schedule="breadth", fsdp_scope="repeat")
+    params, wc0 = init_params(p, jax.random.key(1))
+    refs = {
+        (s, i): [weakref.ref(x) for x in jax.tree.leaves(w)]
+        for s in range(p.S)
+        for i, w in zip(p.gather_slots[s], wc0[s])
+    }
+    self.assertEqual(sorted(refs), [(s, 0) for s in range(p.S)])
+    release, freed = p._release, []
+
+    def spy(st, op):
+      release(st, op)
+      for b in p.release_at.get(op.j, ()):
+        if (p.place[b], p.slot[b]) in refs:
+          gc.collect()
+          freed.append((p.op_name(op.j), b, sum(r() is not None for r in refs.pop((p.place[b], p.slot[b])))))
+
+    p._release = spy
+    p.loss_and_grads_overlap(params, wc0, p.synthetic_batch(2), consume=True)
+    self.assertEqual(freed, [("0F3", 0, 0), ("1F3", 1, 0)])  # (release, chunk, its arrays still alive)
+
+  @testing.slow
+  def test_held_weights(self):
+    """In the step loop a stage holds at most two chunks' weights, whole or
+    arriving, under 'repeat' -- all three by its last forward under
+    'step'."""
+    scfg = tiny_xla(layers=6, fsdp=1, ep=2)
+    for scope, most in (("repeat", 2), ("step", 3)):
+      p = pipe(scfg, chunks_per_stage=3, n_micro=4, global_batch=8, schedule="breadth", fsdp_scope=scope)
+      seen = collections.defaultdict(int)
+      release = p._release
+
+      def spy(st, op, p=p, release=release, seen=seen):
+        held = {p.slot[b] for b in st.wparts if p.place[b] == op.s}  # arriving: some hosts still to come
+        held |= {i for i, w in enumerate(st.wc[op.s]) if w is not None}  # whole
+        seen[op.s] = max(seen[op.s], len(held))
+        release(st, op)
+
+      p._release = spy
+      params, _, wc0 = p.init(jax.random.key(1))
+      p.loss_and_grads_overlap(params, wc0, p.synthetic_batch(2))
+      self.assertEqual(dict(seen), {0: most, 1: most}, scope)
+
+  def test_flags(self):
+    """--fsdp-scope and --schedule breadth reach the Pipeline through `build`;
+    the summary names the scope and its releases."""
+    ap = dsp.make_parser()
+    self.assertIsNone(ap.parse_args(TINY_ARGS).fsdp_scope)
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      ap.parse_args(TINY_ARGS + ["--fsdp-scope", "layer"])
+    args = TINY_ARGS + ["--vv", "2", "--layers", "4", "--schedule", "breadth"]
+    p, q = (dsp.build(ap.parse_args(args + ["--fsdp-scope", f])) for f in ("step", "repeat"))
+    self.assertEqual((p.fsdp_scope, q.fsdp_scope, q.schedule_name), ("step", "repeat", "breadth"))
+    self.assertNotIn("fsdp_scope", p.summary())
+    self.assertIn("fsdp_scope=repeat", q.summary())
+    self.assertIn("released after", q.summary())
+    self.assertNotEqual(dsp.plan_fingerprint(p), dsp.plan_fingerprint(q))
+
+  def test_default_scope(self):
+    """No --fsdp-scope: repeat under breadth -- named, or the default, on
+    either placement -- with the fusion plan; step under any other schedule
+    and without the fusion plan, which repeat needs.  The resolved scope is
+    the one plan_fingerprint and run.json record."""
+    ap = dsp.make_parser()
+    base = TINY_ARGS + ["--vv", "2", "--layers", "4"]
+    for more, want in (
+        ([], "repeat"),
+        (["--schedule", "breadth"], "repeat"),
+        (["--schedule", "search"], "step"),
+        (["--placement", "v"], "repeat"),
+        (["--placement", "v", "--schedule", "search"], "step"),
+        (["--no-overlap"], "step"),
+        (["--fsdp-scope", "step"], "step"),
+    ):
+      with self.subTest(more=more):
+        self.assertEqual(dsp.build(ap.parse_args(base + more)).fsdp_scope, want)
+    self.assertEqual(
+        dsp.Pipeline(
+            tiny(layers=4, fsdp=1, ep=2), n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256
+        ).fsdp_scope,
+        "repeat",
+    )
+    for schedule, want in (("breadth", "repeat"), ("search", "step"), ("gpipe", "step")):
+      self.assertEqual(dsp.default_fsdp_scope(schedule, True), want, schedule)
+    self.assertEqual(dsp.default_fsdp_scope("breadth", False), "step")
+
+
 def _collective_axes(jaxpr, prim, out=None):
   """The mesh axes of every `prim` (all_gather, ...) in `jaxpr` and its
   sub-jaxprs, in order, each as a tuple."""
