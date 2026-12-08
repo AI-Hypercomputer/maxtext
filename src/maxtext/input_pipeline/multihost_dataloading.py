@@ -21,6 +21,7 @@ https://github.com/sholtodouglas/multihost_dataloading
 from functools import partial
 from typing import Union, Sequence
 from collections.abc import Iterator, Iterable
+from concurrent import futures
 import gc
 import time
 import json
@@ -351,10 +352,56 @@ def _colocated_cpu_mesh(mesh: Mesh) -> Mesh:
 _MAX_DIRECTORY_BYTES = 4096
 
 
+def _decode_directory(directory_array) -> epath.Path:
+  """Returns the checkpoint directory encoded by `RemoteIteratorWrapper._encode_directory`."""
+  return epath.Path(np.asarray(directory_array.addressable_data(0)).tobytes().rstrip(b"\0").decode())
+
+
 def _state_file(directory_array) -> epath.Path:
   """Returns this colocated host's iterator state file in the directory encoded by `RemoteIteratorWrapper`."""
-  directory = np.asarray(directory_array.addressable_data(0)).tobytes().rstrip(b"\0").decode()
-  return epath.Path(directory) / f"process_{jax.process_index()}-of-{jax.process_count()}.json"
+  return _decode_directory(directory_array) / f"process_{jax.process_index()}-of-{jax.process_count()}.json"
+
+
+# Threads with which one data-loading host writes or reads its `shard_state_<k>.json` files, e.g. on Cloud Storage.
+_SHARD_STATE_IO_THREADS = 16
+
+
+def shard_states_to_text(iterator) -> dict[int, str]:
+  """Serializes the states of the data shards `iterator` holds, so that later batches cannot change what is saved."""
+  return {shard: json.dumps(state, indent=4) for shard, state in iterator.get_shard_states().items()}
+
+
+def _shard_state_file(directory: epath.Path, shard: int) -> epath.Path:
+  return directory / f"shard_state_{shard}.json"
+
+
+def write_shard_state_files(directory, shard_texts: dict[int, str]) -> None:
+  """Writes grain's elastic checkpoint layout: one `shard_state_<k>.json` per data shard, by the host holding it."""
+  directory = epath.Path(directory)
+  with futures.ThreadPoolExecutor(_SHARD_STATE_IO_THREADS) as pool:
+    list(pool.map(lambda item: _shard_state_file(directory, item[0]).write_text(item[1]), shard_texts.items()))
+
+
+def restore_shard_states(directory, iterator) -> None:
+  """Restores the data shards `iterator` holds from the `shard_state_<k>.json` files saved by any number of hosts.
+
+  Raises:
+    ValueError: If the shard states in `directory` are incomplete, or their number differs from the number of data
+      shards of `iterator`'s dataset, so that the data would resume from the wrong place.
+  """
+  directory = epath.Path(directory)
+  saved = sorted(int(path.stem.removeprefix("shard_state_")) for path in directory.glob("shard_state_*.json"))
+  options = iterator.shard_options
+  held = sorted(iterator.get_shard_states())
+  if saved != list(range(len(saved))) or held != list(range(options.shard_index, len(saved), options.shard_count)):
+    raise ValueError(
+        f"{directory} holds the states of data shards {saved}, but data-loading shard {options.shard_index} of"
+        f" {options.shard_count} reads data shards {held}. The number of virtual data shards (grain_elastic_num_shards,"
+        " auto-computed when 0) must not change across restarts, and every shard_state_<k>.json must be present."
+    )
+  with futures.ThreadPoolExecutor(_SHARD_STATE_IO_THREADS) as pool:
+    texts = list(pool.map(lambda shard: _shard_state_file(directory, shard).read_text(), held))
+  iterator.set_shard_states({shard: json.loads(text) for shard, text in zip(held, texts)})
 
 
 def _mesh_shard(dummy_array) -> tuple[int, int]:
@@ -375,7 +422,7 @@ def _mesh_shard(dummy_array) -> tuple[int, int]:
 class RemoteIterator:
   "iterator class for using colocated python class"
 
-  def __init__(self, get_ds_fn, preprocessing_fn, global_shape, checkpoint_path, elastic=False):
+  def __init__(self, get_ds_fn, preprocessing_fn, global_shape, checkpoint_path, elastic=False, per_shard_state=False):
     # Step 1: Clean up any previous RemoteIterator stored in SINGLETON_OBJECT_STORE on the worker
     try:
       from jax.experimental.colocated_python.obj_backend import SINGLETON_OBJECT_STORE
@@ -416,6 +463,7 @@ class RemoteIterator:
     self.global_shape = global_shape
     self.checkpoint_path = checkpoint_path
     self.elastic = elastic
+    self.per_shard_state = per_shard_state
     _GLOBAL_REMOTE_ITERATORS.add(self)
     max_logging.log("RemoteIterator initiated")
 
@@ -520,14 +568,27 @@ class RemoteIterator:
     )
 
   def save_state(self, directory_array):
-    """Writes this host's iterator state. The controller saves the state of an elastic iterator instead."""
+    """Writes this host's iterator state. An elastic iterator is saved by the controller or per data shard instead."""
     state = json.dumps(self.iterator.get_state(), indent=4)  # pyrefly: ignore[missing-attribute]
     _state_file(directory_array).write_text(state)
     return directory_array
 
   def restore_state(self, directory_array):
-    """Restores this host's iterator state."""
-    self.iterator.set_state(json.loads(_state_file(directory_array).read_text()))  # pyrefly: ignore[missing-attribute]
+    """Restores this host's iterator state, or the states of its data shards (`per_shard_state`)."""
+    if self.per_shard_state:
+      restore_shard_states(_decode_directory(directory_array), self.iterator)
+    else:
+      self.iterator.set_state(json.loads(_state_file(directory_array).read_text()))  # pyrefly: ignore[missing-attribute]
+    return directory_array
+
+  def snapshot_shard_states(self, dummy_array):
+    """Takes the states of this host's data shards, for `write_shard_states` to write while training goes on."""
+    self.shard_state_texts = shard_states_to_text(self.iterator)
+    return dummy_array
+
+  def write_shard_states(self, directory_array):
+    """Writes the data shard states taken by the last `snapshot_shard_states` into the encoded directory."""
+    write_shard_state_files(_decode_directory(directory_array), self.shard_state_texts)
     return directory_array
 
   def get_state(self, dummy_array):
@@ -549,7 +610,9 @@ class RemoteIteratorWrapper:
   """Wrapper for RemoteIterator that handles device placement.
 
   Each colocated host reads one shard of the data, among the hosts of `global_mesh`. With `elastic=True`,
-  `preprocessing_fn` builds grain's `ElasticIterator` and takes the host's `shard_index` and `shard_count`.
+  `preprocessing_fn` builds grain's `ElasticIterator` and takes the host's `shard_index` and `shard_count`. Its state is
+  one global position, held by the controller, or with `per_shard_state=True` (an `ElasticIterator` over an
+  IterDataset) one state per data shard, which the colocated hosts save and restore themselves.
   """
 
   def __init__(
@@ -561,8 +624,10 @@ class RemoteIteratorWrapper:
       checkpoint_path="",
       elastic=False,
       count_shards: bool = False,
+      per_shard_state: bool = False,
   ):
     self.elastic = elastic
+    self.per_shard_state = per_shard_state
     self.cpu_devices = _colocated_cpu_devices(tuple(global_mesh.devices.flat))
     self.cpu_mesh = _colocated_cpu_mesh(global_mesh)
     self.tpu_sharding = jax.sharding.NamedSharding(global_mesh, PartitionSpec(global_mesh.axis_names))
@@ -578,6 +643,7 @@ class RemoteIteratorWrapper:
         global_shape,
         checkpoint_path,
         elastic=elastic,  # pyrefly: ignore[unexpected-keyword]
+        per_shard_state=per_shard_state,  # pyrefly: ignore[unexpected-keyword]
     )
     # Each colocated process needs an array on the mesh to know its data shard.
     counts_array = self._exchange_shard_counts() if count_shards else None
@@ -662,9 +728,18 @@ class RemoteIteratorWrapper:
     jax.block_until_ready(self.local_iterator.save_state(directory_array))  # pyrefly: ignore[missing-attribute]
 
   def restore_state(self, directory):
-    """Has each colocated host restore its iterator state from the checkpoint directory `directory`."""
+    """Has each colocated host restore its iterator state (or data shard states) from the checkpoint `directory`."""
     directory_array = self._encode_directory(directory)
     jax.block_until_ready(self.local_iterator.restore_state(directory_array))  # pyrefly: ignore[missing-attribute]
+
+  def snapshot_shard_states(self) -> None:
+    """Has each colocated host take the states of its data shards (`per_shard_state=True`) at the step being saved."""
+    jax.block_until_ready(self.local_iterator.snapshot_shard_states(self.dummy_array))  # pyrefly: ignore
+
+  def write_shard_states(self, directory) -> None:
+    """Has each colocated host write the shard states it took into the checkpoint directory `directory`."""
+    directory_array = self._encode_directory(directory)
+    jax.block_until_ready(self.local_iterator.write_shard_states(directory_array))  # pyrefly: ignore
 
   def get_state(self) -> dict[str, int]:
     if not self.elastic:

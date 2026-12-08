@@ -8774,8 +8774,39 @@ class MaxTextConfig(
           "IterDataset transform), which `ElasticIterator` forbids. "
           f"Got grain_file_type={self.grain_file_type}."
       )
-    if self.grain_use_elastic_iterator and self.packing:
-      raise ValueError("`grain_use_elastic_iterator=True` requires `packing=False`.")
+    # Packing or a dataset mixture makes grain's `ElasticIterator` wrap an IterDataset, checkpointed per virtual data
+    # shard without a global position (`grain_data_processing.uses_elastic_iter_dataset`).
+    if (
+        self.dataset_type == DatasetType.GRAIN
+        and self.grain_use_elastic_iterator
+        and (self.packing or is_grain_train_mixture(self))
+    ):
+      for invalid, reason in (
+          (
+              self.grain_worker_count != 0,
+              f"requires `grain_worker_count=0` (grain runs no worker processes for it), got {self.grain_worker_count}",
+          ),
+          (
+              self.elastic_enabled and self.elastic_backup_kind != "checkpoint",
+              "requires `elastic_backup_kind='checkpoint'`: a snapshot needs one global data position",
+          ),
+          (
+              self.constant_global_batch_active,
+              f"does not support `elastic_global_batch_size_mode={self.elastic_global_batch_size_mode.value}`, which can"
+              " pad the batch after a resize",
+          ),
+          (
+              self.expansion_factor_real_data not in (-1, 1),
+              f"requires `expansion_factor_real_data` to be -1 or 1, got {self.expansion_factor_real_data}",
+          ),
+          (
+              self.num_data_replicas_per_process != 1,
+              "requires `num_data_replicas_per_process=1`: the shard states of several replicas per process would share"
+              " one checkpoint directory",
+          ),
+      ):
+        if invalid:
+          raise ValueError(f"`grain_use_elastic_iterator=True` with packing or a dataset mixture {reason}.")
     if self.use_dpo and self.packing:
       raise ValueError("DPO does not support packing. Set `packing=False`.")
     if (
@@ -8812,14 +8843,6 @@ class MaxTextConfig(
           "`grain_use_elastic_iterator=True` requires `use_truncation=True`. "
           "`TokenizeAndChunk` uses `apply`, which produces a many-to-one "
           "IterDataset transform that `ElasticIterator` forbids."
-      )
-    if self.grain_use_elastic_iterator and (
-        is_grain_train_mixture(self) or (self.eval_interval > 0 and ";" in (self.grain_eval_files or ""))
-    ):
-      raise ValueError(
-          "`grain_use_elastic_iterator=True` does not support dataset mixtures. "
-          "Set `grain_train_mixture_config_path` to empty and use single "
-          "`grain_train_files` / `grain_eval_files` patterns (no ';' separator)."
       )
     # Only a full-state resume needs the CheckpointManager, which `enable_checkpointing`
     # gates. `load_parameters_path` is a warm start: it restores through its own

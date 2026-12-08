@@ -2045,6 +2045,39 @@ class ConfigTest(absltest.TestCase):
       cfg = self._elastic_config(*keep, *extra.split())
       self.assertEqual((cfg.logical_global_batch_size_to_load, cfg.global_batch_size_to_load), (100, 112))
 
+  def test_grain_elastic_iterator_with_packing_or_mixture(self):
+    """Packing or a mixture is checkpointed per data shard: accepted with auto or explicit shards, within its limits."""
+    elastic = ["dataset_type=grain", "grain_use_elastic_iterator=true", "grain_file_type=arrayrecord"]
+    packed = elastic + ["grain_train_files=/x/*", "packing=true", "grain_worker_count=0"]
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false"]
+    for extra in (
+        packed,
+        elastic + ["grain_train_files=/x/*,0.3;/y/*,0.7", "packing=false", "grain_worker_count=0"],
+        elastic + ["grain_train_mixture_config_path=/m.json", "grain_worker_count=0", "grain_elastic_num_shards=8"],
+    ):
+      pyconfig.initialize(argv + extra)
+    for extra, error_regex in (
+        ("grain_worker_count=1", "requires `grain_worker_count=0`"),
+        ("expansion_factor_real_data=0.5", "requires `expansion_factor_real_data` to be -1 or 1"),
+        ("num_data_replicas_per_process=2", "requires `num_data_replicas_per_process=1`"),
+        ("use_truncation=false", "requires `use_truncation=True`"),
+    ):
+      with self.subTest(extra=extra), self.assertRaisesRegex(pydantic.ValidationError, error_regex):
+        pyconfig.initialize(argv + packed + [extra])
+
+    # Elastic training: snapshots and the constant global batch modes need the MapDataset iterator.
+    packed.append("per_device_batch_size=5")
+    for extra, error_regex in (
+        (["elastic_backup_kind=snapshot"], "requires `elastic_backup_kind='checkpoint'`"),
+        (
+            ["elastic_backup_kind=checkpoint", "elastic_global_batch_size_mode=constant_grad_accum"],
+            "does not support `elastic_global_batch_size_mode=constant_grad_accum`",
+        ),
+    ):
+      with self.subTest(extra=extra), self.assertRaisesRegex(pydantic.ValidationError, error_regex):
+        self._elastic_config(*packed, *extra)
+    self.assertEqual(self._elastic_config(*packed, "elastic_backup_kind=checkpoint").global_batch_size_to_load, 80)
+
   def test_moe_exclude_padding_from_routing_rejects_unsupported_configs(self):
     """The flag needs routed experts and an MoE implementation that takes RoutedMoE's token_mask."""
     argv = ["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false", "moe_exclude_padding_from_routing=true"]
