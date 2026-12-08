@@ -230,6 +230,14 @@ class MeshFromConfigTest(parameterized.TestCase):
         },
     )
 
+  def test_pipeline_parallelism_sizes_the_stage_axis(self):
+    """Legacy's `ici_pipeline_parallelism` is the knob; `stage` is the axis it sizes."""
+    devices = _devices_or_skip(self)
+    config = m3_test_utils.tiny_config("qwen3-0.6b", ici_pipeline_parallelism=2)
+    mesh = mesh_from_config(config, devices=devices)
+    self.assertEqual(mesh.shape["stage"], 2)
+    self.assertEqual(mesh.shape["fsdp"], len(devices) // 2)
+
   def test_supported_multi_axis_fields_map_into_mesh(self):
     devices = _devices_or_skip(self)[:4]
     cfg = m3_test_utils.tiny_config(
@@ -264,15 +272,12 @@ class MeshFromConfigTest(parameterized.TestCase):
     fields = [f"{net}_{axis}_parallelism" for net in ("ici", "dcn") for axis in m3_sharding._UNSUPPORTED_PARALLELISM_AXES]
     fields += list(m3_sharding._UNSUPPORTED_MESH_FIELDS)
     # pylint: enable=protected-access
-    cfg_axes = ["pipeline" if axis == "stage" else axis for axis in m3_sharding.MESH_AXIS_NAMES]
-    fields += [f"{net}_{axis}_parallelism" for net in ("ici", "dcn") for axis in cfg_axes]
+    fields += [m3_sharding.parallelism_field(net, axis) for net in ("ici", "dcn") for axis in m3_sharding.MESH_AXIS_NAMES]
     fields += ["shard_mode", "custom_mesh", "allow_split_physical_axes", "optimize_mesh_for_tpu_v6e"]
     missing = [field for field in fields if not hasattr(config, field)]
     self.assertEqual(missing, [])
 
   @parameterized.parameters(
-      ("ici_pipeline_parallelism", 2),
-      ("dcn_pipeline_parallelism", 2),
       ("ici_sequence_parallelism", 2),
       ("ici_diloco_parallelism", 2),
       ("ici_context_usp_ulysses_parallelism", 2),
@@ -690,6 +695,18 @@ class ShardedLoopTest(parameterized.TestCase):
       ("fsdp", {}),
       ("fsdp_and_tensor", {"ici_tensor_parallelism": 2}),
       ("scanned_fsdp", {"scan_layers": "true"}),
+      # Each microbatch still has to split over the batch axes (`fsdp`, here 2 wide): 2 rows per device.
+      ("pipeline_and_fsdp", {"ici_pipeline_parallelism": 2, "num_pipeline_microbatches": 4, "per_device_batch_size": 2}),
+      (
+          "circular_pipeline_scanned",
+          {
+              "ici_pipeline_parallelism": 2,
+              "base_num_decoder_layers": 4,
+              "num_pipeline_microbatches": 4,
+              "per_device_batch_size": 2,
+              "scan_layers": "true",
+          },
+      ),
   )
   def test_train_loop_runs(self, overrides):
     self.assertTrue(np.isfinite(loop.train_loop(self._config(**overrides))))

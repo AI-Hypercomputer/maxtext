@@ -25,6 +25,7 @@ from maxtext.input_pipeline.hf_data_processing import make_hf_train_iterator
 from maxtext.input_pipeline.hf_data_processing import make_hf_eval_iterator
 from maxtext.input_pipeline.olmo_grain_data_processing import make_olmo_grain_train_iterator
 from maxtext.input_pipeline.olmo_grain_data_processing import make_olmo_grain_eval_iterator
+from maxtext.input_pipeline.synthetic_data_processing import make_synthetic_data_iterator
 from maxtext.input_pipeline.synthetic_data_processing import SyntheticDataIterator
 from maxtext.input_pipeline.synthetic_data_processing import PlaceHolderDataIterator
 from maxtext.utils import max_logging
@@ -66,8 +67,8 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
 
   # Return synthetic dataset if selected
   if config.dataset_type == "synthetic":
-    eval_iterator = SyntheticDataIterator(config, mesh, is_training=False) if config.eval_interval > 0 else None
-    return SyntheticDataIterator(config, mesh), eval_iterator
+    eval_iterator = make_synthetic_data_iterator(config, mesh, is_training=False) if config.eval_interval > 0 else None
+    return make_synthetic_data_iterator(config, mesh), eval_iterator
   dataset_type_to_train_eval_iterator = {
       "grain": (make_grain_train_iterator, make_grain_eval_iterator),
       "hf": (make_hf_train_iterator, make_hf_eval_iterator),

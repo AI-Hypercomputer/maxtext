@@ -20,6 +20,7 @@ import contextlib
 import dataclasses
 import functools
 import os
+import sys
 import types
 from typing import Any
 from unittest import mock
@@ -80,6 +81,20 @@ class DummyStatefulNNXModel(nnx.Module):
   def __init__(self):
     self.weights = nnx.Param(jnp.array([1.0, 2.0]))
     self.calls = nnx.BatchStat(jnp.array(0.0))
+
+
+class _TestRouterBiasVar(nnx.Variable):
+  """Custom non-Param variable mirroring MoE router bias state."""
+
+
+class _DropoutStatefulNNXModel(nnx.Module):
+  """Minimal NNX model carrying Param, RngState (dropout), BatchStat, and a custom Variable."""
+
+  def __init__(self, seed: int = 0):
+    self.weights = nnx.Param(jnp.array([1.0, -2.0, 0.5, 1.5], dtype=jnp.float32))
+    self.dropout = nnx.Dropout(rate=0.5, rngs=nnx.Rngs(dropout=seed))
+    self.calls = nnx.BatchStat(jnp.array(0.0, dtype=jnp.float32))
+    self.router_bias = _TestRouterBiasVar(jnp.array([0.1, -0.2, 0.3, -0.4], dtype=jnp.float32))
 
 
 @struct.dataclass(frozen=True, kw_only=True)
@@ -314,7 +329,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       t.fwd_bwd(payload)
       t.update()
 
-    self.assertIsNotNone(t._params_pure, "the pure-state cache fell back to re-splitting the graph")
+    self.assertIsNotNone(t._params_pure, "the pure-state cache was unexpectedly cleared")
     # `nnx.update` is the publish barrier: the live module must track the cache.
     self.assertEqual(float(t.model.calls.value), 2.0)
     self.assertGreater(float(np.abs(np.asarray(t.model.weights.value) - before).max()), 0.0)
@@ -914,6 +929,157 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     mock_orbax_mgr.save_checkpointables_async.assert_not_called()
     self.assertIsNone(t._checkpoint_manager._in_flight_step)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+  def test_async_save_pins_non_param_refs_until_on_complete(self):
+    model = _DropoutStatefulNNXModel(seed=7)
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    callbacks = []
+    fake_response = mock.MagicMock()
+    fake_response.on_complete.side_effect = callbacks.append
+    mock_orbax_mgr.save_checkpointables_async.return_value = fake_response
+
+    _, non_params_before = nnx.split_state(nnx.state(model), nnx.Param, ...)
+    old_non_param_refs = jax.tree.leaves(non_params_before)
+    param_array = model.weights.get_value()
+    # Expect 4 non-Param leaves: dropout RNG key, dropout RNG counter, BatchStat, and custom bias.
+    self.assertLen(old_non_param_refs, 4)
+
+    self.assertTrue(t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model)))
+    pinned = t._checkpoint_manager._in_flight_non_param_refs
+    self.assertLen(pinned, 4)
+    self.assertEqual({id(x) for x in pinned}, {id(x) for x in old_non_param_refs})
+    self.assertNotIn(id(param_array), {id(x) for x in pinned})
+    self.assertLen(callbacks, 1)
+
+    # Simulate fwd_bwd replacing every non-Param buffer on the live model.
+    replacement = _DropoutStatefulNNXModel(seed=99)
+    _, new_non_params = nnx.split_state(nnx.state(replacement), nnx.Param, ...)
+    nnx.update(model, new_non_params)
+
+    refcounts_while_pinned = [sys.getrefcount(x) for x in old_non_param_refs]
+    callbacks[0](True)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+    refcounts_after_complete = [sys.getrefcount(x) for x in old_non_param_refs]
+    for before, after in zip(refcounts_while_pinned, refcounts_after_complete):
+      self.assertEqual(after, before - 1)
+
+  def test_async_save_releases_refs_on_failure_and_ignores_stale_callback(self):
+    model = _DropoutStatefulNNXModel(seed=3)
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    callbacks = []
+
+    def _fake_async_save(*args, **kwargs):
+      del args, kwargs
+      resp = mock.MagicMock()
+      resp.on_complete.side_effect = callbacks.append
+      return resp
+
+    mock_orbax_mgr.save_checkpointables_async.side_effect = _fake_async_save
+
+    t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model))
+    self.assertLen(t._checkpoint_manager._in_flight_non_param_refs, 4)
+
+    # Background save failure: on_complete does not fire, so wait_until_finished must release refs.
+    mock_orbax_mgr.wait.side_effect = RuntimeError("storage error")
+    with self.assertRaisesRegex(RuntimeError, "storage error"):
+      t._checkpoint_manager.wait_until_finished()
+    self.assertIsNone(t._checkpoint_manager._in_flight_step)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+    # Start a second save with fresh non-Param buffers; firing step 1's stale callback must not clear step 2.
+    mock_orbax_mgr.wait.side_effect = None
+    _, step2_non_params = nnx.split_state(nnx.state(_DropoutStatefulNNXModel(seed=11)), nnx.Param, ...)
+    nnx.update(model, step2_non_params)
+    step2_refs = jax.tree.leaves(step2_non_params)
+    t._checkpoint_manager.save_checkpoint(step=2, checkpoint_state=checkpointing.CheckpointState(model))
+    self.assertEqual({id(x) for x in t._checkpoint_manager._in_flight_non_param_refs}, {id(x) for x in step2_refs})
+
+    callbacks[0](True)
+    self.assertLen(t._checkpoint_manager._in_flight_non_param_refs, 4)
+    callbacks[1](True)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+  def test_async_save_param_only_model_skips_pinning(self):
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    fake_response = mock.MagicMock()
+    mock_orbax_mgr.save_checkpointables_async.return_value = fake_response
+
+    self.assertTrue(
+        t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(DummyNNXModel()))
+    )
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+    fake_response.on_complete.assert_not_called()
+
+  def test_async_checkpoint_exact_resume_preserves_dropout_and_non_param_state(self):
+    ckpt_dir = self.create_tempdir().full_path
+    dummy_mesh = self.mock_from_pretrained.return_value[1]
+    payload = DummyPayload(token_ids=jnp.ones((2, 2)), token_mask=jnp.ones((2, 2)))
+
+    def dropout_loss_fn(mdl, cfg, batch, *_, is_train=True):
+      del cfg, batch, is_train
+      dropped = mdl.dropout(mdl.weights[...] + mdl.router_bias[...], deterministic=False)
+      mdl.calls[...] = mdl.calls[...] + 1.0
+      mdl.router_bias[...] = mdl.router_bias[...] + 0.05
+      return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(dropped**2), denominator=jnp.array(1.0)), {}
+
+    # Uninterrupted run: step 1 -> async save at step 1 -> step 2 immediately.
+    self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
+    cfg_a = self.setup_config(
+        enable_checkpointing=True,
+        async_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        save_checkpoint_on_completion=False,
+    )
+    engine_a = maxtext_engine.MaxTextTrainingEngine(cfg_a)
+    self.addCleanup(engine_a.close)
+    engine_a.with_loss_fn(dropout_loss_fn)
+    engine_a.compile(payload)
+
+    engine_a.fwd_bwd(payload)
+    engine_a.update()
+    w_step1 = np.array(engine_a.model.weights[...])
+    count_step1 = int(engine_a.model.dropout.rngs.count[...])
+    self.assertGreater(count_step1, 0)
+
+    engine_a.save_checkpoint(step=1, force=True)
+    # Step 2 replaces all non-Param state immediately while step 1's async save may still be in flight.
+    engine_a.fwd_bwd(payload)
+    engine_a.update()
+    engine_a._checkpoint_manager.wait_until_finished()
+
+    w_uninterrupted = np.array(engine_a.model.weights[...])
+    calls_uninterrupted = float(engine_a.model.calls[...])
+    bias_uninterrupted = np.array(engine_a.model.router_bias[...])
+    count_uninterrupted = int(engine_a.model.dropout.rngs.count[...])
+    self.assertFalse(np.allclose(w_uninterrupted, w_step1))
+
+    # Resumed run: fresh model -> restore step 1 -> step 2 must match uninterrupted run bit-for-bit.
+    self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
+    cfg_b = self.setup_config(
+        enable_checkpointing=True,
+        async_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        save_checkpoint_on_completion=False,
+    )
+    engine_b = maxtext_engine.MaxTextTrainingEngine(cfg_b)
+    self.addCleanup(engine_b.close)
+    engine_b.with_loss_fn(dropout_loss_fn)
+    engine_b.restore_checkpoint(step=1)
+    self.assertEqual(int(engine_b.model.dropout.rngs.count[...]), count_step1)
+    self.assertEqual(float(engine_b.model.calls[...]), 1.0)
+
+    engine_b.compile(payload)
+    engine_b.fwd_bwd(payload)
+    engine_b.update()
+
+    np.testing.assert_array_equal(np.array(engine_b.model.weights[...]), w_uninterrupted)
+    self.assertEqual(float(engine_b.model.calls[...]), calls_uninterrupted)
+    np.testing.assert_array_equal(np.array(engine_b.model.router_bias[...]), bias_uninterrupted)
+    self.assertEqual(int(engine_b.model.dropout.rngs.count[...]), count_uninterrupted)
 
   def test_save_checkpoint_skips_if_already_saved(self):
     mock_config = self.setup_config(enable_checkpointing=True)
@@ -2376,14 +2542,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.fwd_bwd(DummyPayload())
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([24.0, 24.0]), rtol=1e-5)
 
-  def test_uncomparable_static_arguments_warn_once(self):
-    """An uncomparable static argument recompiles every step, and says so once.
-
-    Failing towards recompilation is right for correctness, but its cost is unbounded: if
-    the comparison always raises, every fwd_bwd recompiles. XLA's cache can disguise that
-    as merely a slow run, so it must be diagnosable -- and warning per step would itself
-    be the noise.
-    """
+  def test_uncomparable_static_arguments_raise_type_error(self):
+    """An uncomparable static loss argument fails fast instead of triggering per-step recompiles."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
     def _loss_fn(model, tokens, algo_config):
@@ -2394,9 +2554,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       )
 
     t.with_loss_fn(_loss_fn)
-    # A fresh object per call holding an array: equality compares elementwise, so bool()
-    # is ambiguous. Reusing one instance would short-circuit on identity and stay
-    # comparable, which is why today's functools.partial adapter is unaffected.
     t.with_gen_model_input_fn(
         lambda payload: {
             "tokens": payload.token_ids,
@@ -2405,26 +2562,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     t.compile(DummyPayload())
 
-    with self.assertLogs(level="WARNING") as logs:
-      for _ in range(3):
-        t.fwd_bwd(DummyPayload())
+    with self.assertRaisesRegex(TypeError, "Static loss arguments") as fwd_ctx:
+      t.fwd_bwd(DummyPayload())
+    self.assertIsInstance(fwd_ctx.exception.__cause__, ValueError)
 
-    matching = [line for line in logs.output if "Could not compare" in line]
-    self.assertLen(matching, 1, f"expected exactly one warning, got {len(matching)}")
-    self.assertIn("recompile on EVERY fwd_bwd", matching[0])
-    # Names the culprit. The halves are compared separately precisely so that a
-    # badly-behaved treedef cannot be reported as the caller's static arguments.
-    self.assertIn("static loss arguments", matching[0])
-    # Correctness is unaffected: it still recompiles rather than reusing a stale kernel.
-    self.assertTrue(t._compiled)
+    with self.assertRaisesRegex(TypeError, "Static loss arguments") as eval_ctx:
+      t.eval_step(DummyPayload())
+    self.assertIsInstance(eval_ctx.exception.__cause__, ValueError)
 
-  def test_uncomparable_batch_structure_is_reported_as_structure(self):
-    """A structural comparison failure must not be blamed on static loss arguments.
-
-    The signature is one tuple, so comparing it whole would funnel any misbehaving
-    treedef or shape entry into the static-argument message and send a reader looking at
-    their `gen_model_input_fn` for a fault that is not there.
-    """
+  def test_uncomparable_batch_structure_propagates_without_static_arg_message(self):
+    """A structural signature comparison error propagates directly without blaming static arguments."""
 
     class _Hostile:
       # `__eq__`, not `__ne__`: tuple comparison probes its elements with `==`.
@@ -2436,16 +2583,101 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     t = self._engine_with_mixed_batch(types.SimpleNamespace(beta=0.0))
     t.compile(DummyPayload())
-    # Corrupt only the structural half; the static half stays perfectly comparable.
     t._compiled_signature = (_Hostile(), (), t._compiled_signature[2])
 
-    with self.assertLogs(level="WARNING") as logs:
+    with self.assertRaisesRegex(ValueError, "hostile structural comparison"):
       t.fwd_bwd(DummyPayload())
 
-    matching = [line for line in logs.output if "Could not compare" in line]
-    self.assertLen(matching, 1)
-    self.assertIn("batch structure", matching[0])
-    self.assertNotIn("static loss arguments", matching[0])
+  def test_sown_intermediates_do_not_widen_cached_model_rest(self):
+    """Ephemeral `sow(nnx.Intermediate, ...)` outputs are stripped so cached pure state stays valid."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    def loss_fn(model, *_args, **_kwargs):
+      model.sow(nnx.Intermediate, "probe", jnp.array(1.0))
+      model.calls.value = model.calls.value + 1.0
+      return (
+          abstract_engine.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights.value),
+              denominator=jnp.array(1.0),
+          ),
+          {},
+      )
+
+    t.with_loss_fn(loss_fn)
+    # Seed a stale intermediate before compile() so `_refresh_pure_state`'s pop is covered too.
+    t.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+    t.compile(DummyPayload())
+    self.assertEmpty(jax.tree.leaves(nnx.state(t.model, nnx.Intermediate)))
+    before = np.asarray(t.model.weights.value).copy()
+    for _ in range(2):
+      t.fwd_bwd(DummyPayload())
+      t.update()
+
+    self.assertIsNotNone(t._params_pure)  # pylint: disable=protected-access
+    self.assertIsNotNone(t._rest_pure)  # pylint: disable=protected-access
+    self.assertEqual(float(t.model.calls.value), 2.0)
+    self.assertFalse(np.allclose(np.asarray(t.model.weights.value), before))
+
+  def test_preexisting_intermediates_stay_consistent_across_fwd_only_eval_and_train(self):
+    """Pre-existing `nnx.Intermediate` variables are stripped across `fwd_only`, `eval_step`, and training."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+
+    def loss_fn(model, *_args, **_kwargs):
+      model.calls.value = model.calls.value + 1.0
+      return (
+          abstract_engine.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights.value),
+              denominator=jnp.array(1.0),
+          ),
+          {},
+      )
+
+    payload = DummyPayload(
+        token_ids=np.ones((2, 2), dtype=np.float32),
+        token_mask=np.ones((2, 2), dtype=np.float32),
+    )
+
+    # Path 1: `fwd_only` before `compile()` must not bake a stale intermediate into `_compiled_fwd_only`.
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t_fwd = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t_fwd.with_loss_fn(loss_fn)
+    t_fwd.with_fwd_only_fn(lambda model, p: jnp.sum(model.weights.value) + jnp.sum(p.token_ids))
+    t_fwd.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+
+    out_before = t_fwd.fwd_only(payload)
+    compiled_fwd_only = t_fwd._compiled_fwd_only
+    self.assertEmpty(jax.tree.leaves(nnx.state(t_fwd.model, nnx.Intermediate)))
+
+    t_fwd.compile(payload)
+    t_fwd.fwd_bwd(payload)
+    t_fwd.update()
+    out_after = t_fwd.fwd_only(payload)
+    self.assertIs(t_fwd._compiled_fwd_only, compiled_fwd_only)
+    self.assertNotAlmostEqual(float(out_after), float(out_before))
+
+    # Path 2: deferred `compile(None)` -> `eval_step` -> `fwd_bwd` -> `eval_step` must share one `rest` structure.
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t_eval = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t_eval.with_loss_fn(loss_fn)
+    t_eval.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+
+    t_eval.compile(None)
+    t_eval.eval_step(payload)
+    compiled_eval = t_eval._compiled_eval
+    self.assertEmpty(jax.tree.leaves(nnx.state(t_eval.model, nnx.Intermediate)))
+
+    t_eval.fwd_bwd(payload)
+    t_eval.update()
+    t_eval.eval_step(payload)
+    self.assertIs(t_eval._compiled_eval, compiled_eval)
 
   def test_compiled_kernel_is_rebuilt_when_the_batch_shape_changes(self):
     """A differently-shaped batch recompiles rather than raising a sharding mismatch.

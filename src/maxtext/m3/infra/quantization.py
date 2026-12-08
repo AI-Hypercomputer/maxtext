@@ -49,6 +49,7 @@ import numpy as np
 import qwix
 
 from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.infra import pipeline as m3_pipeline
 from maxtext.m3.infra import scan as m3_scan
 
 # NNX layers that do exactly one weight matmul.
@@ -160,6 +161,11 @@ def plan(model: nnx.Module, quantize_routers: bool = True) -> Plan:
   """
   modules = [("/".join(map(str, path)), path, module) for path, module in nnx.iter_modules(model)]
   scanned = tuple(name + "/" for name, _, module in modules if isinstance(module, m3_scan.ScannedLayers))
+  pipelined = tuple(
+      (name, name + "/", module.num_leading_axes)
+      for name, _, module in modules
+      if isinstance(module, m3_pipeline.PipelinedLayers)
+  )
   quantized, routers, uncovered = [], [], []
   for name, path, module in modules:
     if not _LAYER_STACK.match(name):
@@ -170,8 +176,11 @@ def plan(model: nnx.Module, quantize_routers: bool = True) -> Plan:
       continue  # A router, or a layer inside one (e.g. `gate/linear`).
     if isinstance(module, _PROJECTIONS):
       quantized.append(name)
-    elif _owns_weights(module, layer_axes=int(isinstance(module, m3_scan.ScannedLayers) or name.startswith(scanned))):
-      uncovered.append(name)
+    else:
+      layer_axes = int(isinstance(module, m3_scan.ScannedLayers) or name.startswith(scanned))
+      layer_axes += sum(n for p_name, p_prefix, n in pipelined if name == p_name or name.startswith(p_prefix))
+      if _owns_weights(module, layer_axes=layer_axes):
+        uncovered.append(name)
   return Plan(tuple(quantized), tuple(routers), tuple(uncovered))
 
 

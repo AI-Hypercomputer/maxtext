@@ -418,6 +418,10 @@ def build_rl_profiler_config(
       output_dir=trainer_config.tensorboard_dir,
       managed_mldiagnostics=trainer_config.managed_mldiagnostics,
       timeout_secs=timeout_secs,
+      **_kwargs_supported_by(
+          rl_cluster_lib.RLProfileConfig,
+          enable_continuous_profiling=trainer_config.enable_continuous_profiling,
+      ),
   )
 
 
@@ -434,7 +438,7 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
 ):
   """Setup RL cluster, trainer, and optimizer."""
   # Setup optimizer
-  optimizer = utils_rl.get_optimizer(trainer_config)
+  optimizer = utils_rl.get_optimizer(trainer_config, actor_model)
 
   # Setup checkpointing
   if trainer_config.enable_checkpointing:

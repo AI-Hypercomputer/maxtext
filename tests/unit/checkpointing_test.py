@@ -1088,19 +1088,23 @@ class LoadDynamicTest(parameterized.TestCase):
     mock_hf_fs.assert_called_once_with(token="dummy_token")
     mock_sync.assert_called_once_with("dynamic_hf_download_complete")
 
+  @parameterized.named_parameters(
+      ("no_trailing_slash", "gs://dummy-bucket"),
+      ("trailing_slash", "gs://dummy-bucket/"),
+  )
   @mock.patch.object(load_dynamic.huggingface_hub, "HfFileSystem")
   @mock.patch.object(load_dynamic, "load_sharded_hf_state", return_value={})
   @mock.patch.object(load_dynamic, "transform_hf_state_to_mt_state", return_value={"params": {}})
   @mock.patch("jax.process_index", return_value=1)
   @mock.patch("jax.experimental.multihost_utils.sync_global_devices")
   def test_load_from_hf_hub_on_other_hosts_skips_hf_api(
-      self, mock_sync, mock_process_index, mock_transform, mock_load_sharded, mock_hf_fs
+      self, base_output_directory, mock_sync, mock_process_index, mock_transform, mock_load_sharded, mock_hf_fs
   ):
     # Only host 0 lists and downloads the repo; the other hosts wait for it and read the GCS cache.
     config = mock.Mock(
         model_name="llama3.1-8b",
         hf_access_token=None,
-        base_output_directory="gs://dummy-bucket",
+        base_output_directory=base_output_directory,
         safetensors_dynamic_streaming=False,
     )
 

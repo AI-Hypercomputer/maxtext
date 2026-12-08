@@ -17,7 +17,13 @@
 from collections.abc import Sequence
 from typing import Literal
 
-PlanErrorKind = Literal["weight_spec_mismatch"]
+PlanErrorKind = Literal[
+    "invalid_rule",
+    "sharding_indivisible",
+    "quant_block_indivisible",
+    "dtype_mismatch",
+    "weight_spec_mismatch",
+]
 
 _MAX_PROBLEMS_SHOWN = 40
 

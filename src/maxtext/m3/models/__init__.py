@@ -32,9 +32,11 @@ import jax
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as _m3_moe
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.deepseek_v3 import modeling_deepseek_v3  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3.modeling_qwen3 import create_qwen3_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import qwen3_8_flops  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import create_qwen3_8_flash_next_model  # pylint: disable=no-name-in-module
+from maxtext.m3.models.qwen3_vl import qwen3_vl_flops  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3 import qwen3_flops  # pylint: disable=no-name-in-module
 
@@ -60,6 +62,8 @@ def create_granitemoe_model(config, mesh=None, *, rngs, **kwargs):
 
 
 MODEL_REGISTRY: dict[str, Callable] = {
+    "deepseek3-671b": modeling_deepseek_v3.create_deepseek_v3_model,
+    "deepseek3-tiny": modeling_deepseek_v3.create_deepseek_v3_model,
     "glm5.3-flash": create_glm5_3_flash_model,
     "granite-3.0-1b-a400m": create_granitemoe_model,
     "granitemoe": create_granitemoe_model,
@@ -73,17 +77,27 @@ MODEL_REGISTRY: dict[str, Callable] = {
 
 _FOUR_AXIS_MESH = ("data", "fsdp", "tensor", "expert")
 MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
+    "deepseek3-671b": modeling_deepseek_v3.DEEPSEEK_V3_MESH_AXES,
+    "deepseek3-tiny": modeling_deepseek_v3.DEEPSEEK_V3_MESH_AXES,
     "glm5.3-flash": _FOUR_AXIS_MESH,
     "granite-3.0-1b-a400m": _FOUR_AXIS_MESH,
     "granitemoe": _FOUR_AXIS_MESH,
-    "qwen3-0.6b": m3_sharding.DEFAULT_SHARDING_AXES,
+    "qwen3-0.6b": m3_sharding.MESH_AXIS_NAMES,
     "qwen3-vl-2b": _FOUR_AXIS_MESH,
     "qwen3.8-flash-next": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
     "qwen3.8-flash-next-mini": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
 }
 MODEL_EXPLICIT_SHARDING_SUPPORT: frozenset[str] = frozenset({"qwen3-0.6b"})
 MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
-    {"glm5.3-flash", "granite-3.0-1b-a400m", "granitemoe", "qwen3.8-flash-next", "qwen3.8-flash-next-mini"}
+    {
+        "deepseek3-671b",
+        "deepseek3-tiny",
+        "glm5.3-flash",
+        "granite-3.0-1b-a400m",
+        "granitemoe",
+        "qwen3.8-flash-next",
+        "qwen3.8-flash-next-mini",
+    }
 )
 # Models whose own shard_map kernel supports sharded ragged_dot across EP/TP/compound FSDP.
 MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset({"granite-3.0-1b-a400m", "granitemoe"})
@@ -97,10 +111,10 @@ def _unsupported_model_mesh_settings(config) -> dict[str, object]:
   unsupported: dict[str, object] = {}
   allowed = set(MODEL_SUPPORTED_MESH_AXES[model_name])
   for network in ("ici", "dcn"):
-    for axis in m3_sharding.DEFAULT_SHARDING_AXES:
+    for axis in m3_sharding.MESH_AXIS_NAMES:
       if axis in allowed:
         continue
-      field = f"{network}_{axis}_parallelism"
+      field = m3_sharding.parallelism_field(network, axis)
       val = getattr(config, field, 1)
       if val != 1:
         unsupported[field] = val
@@ -198,10 +212,10 @@ MODEL_FLOPS_REGISTRY: dict[str, Callable] = {
     "glm5.3-flash": calculate_glm5_3_flash_tflops_per_device,
     "granite-3.0-1b-a400m": calculate_granitemoe_tflops_per_device,
     "granitemoe": calculate_granitemoe_tflops_per_device,
+    "qwen3-0.6b": qwen3_flops.calculate_qwen3_tflops_per_device,
+    "qwen3-vl-2b": qwen3_vl_flops.calculate_qwen3_vl_tflops_per_device,
     "qwen3.8-flash-next": qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device,
     "qwen3.8-flash-next-mini": qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device,
-    "qwen3-0.6b": qwen3_flops.calculate_qwen3_tflops_per_device,
-    "qwen3-vl-2b": qwen3_flops.calculate_qwen3_tflops_per_device,
 }
 
 

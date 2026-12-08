@@ -314,12 +314,19 @@ def _intersect_with_metadata(target, meta_tree):
   """Returns the sub-tree of `target` whose paths exist in checkpoint `meta_tree`."""
   if not hasattr(target, "items"):
     return target
+  if not hasattr(meta_tree, "items"):
+    return {}
   out = {}
   for k, v in target.items():
-    if hasattr(meta_tree, "items") and k in meta_tree:
-      sub_tree = _intersect_with_metadata(v, meta_tree[k])
-      if not hasattr(sub_tree, "items") or sub_tree:
-        out[k] = sub_tree
+    if k in meta_tree:
+      sub_meta = meta_tree[k]
+    elif isinstance(k, int) and str(k) in meta_tree:
+      sub_meta = meta_tree[str(k)]
+    else:
+      continue
+    sub_tree = _intersect_with_metadata(v, sub_meta)
+    if not hasattr(sub_tree, "items") or sub_tree:
+      out[k] = sub_tree
   return out
 
 
@@ -738,6 +745,8 @@ def create_model(
   """Instantiates and returns the model object, sharded across the mesh."""
   if config.use_m3_model:
     from maxtext.m3 import models as m3_models  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import pipeline as m3_pipeline  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra import remat as m3_remat  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra import scan as m3_scan  # pylint: disable=import-outside-toplevel
     from maxtext.m3.infra.named_scopes import add_named_scopes  # pylint: disable=import-outside-toplevel
@@ -749,6 +758,7 @@ def create_model(
         shard_mode=getattr(config, "shard_mode", "auto"),
     ):
       model = m3_models.create_model(config, mesh, rngs=rngs, quant_mode_str=quant_mode_str)
+      model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=getattr(model, "sharding", None))
       model = m3_scan.maybe_apply_scan(model, config)
       model = m3_remat.maybe_apply_remat(model, config, model_mode=model_mode)
       if model_mode == MODEL_MODE_TRAIN:
@@ -760,6 +770,8 @@ def create_model(
         )
       model = quantizations.maybe_quantize_model(model, config)
       model = add_named_scopes(model)
+      if model_mode == MODEL_MODE_TRAIN:
+        model = m3_offload.maybe_offload_parameters(model, config)
     return model
 
   # Model definition
@@ -1562,11 +1574,7 @@ def from_pretrained(
       ):
         # structure of linen checkpoint: {'params': {'params': {'decoder': ...}}}
         is_nnx_checkpoint = False
-        target_for_restore = jax.tree.map(
-            lambda v: v[...],
-            param_state,
-            is_leaf=lambda n: isinstance(n, nnx.Variable),
-        )
+        target_for_restore = nnx.to_pure_dict(param_state)
 
         if config.use_m3_model:
           target_for_restore = m3_checkpoint.match_checkpoint_layer_names(
@@ -1579,12 +1587,39 @@ def from_pretrained(
         # Linen checkpoints keep non-trainable variables (e.g. `Tid2EidVar`) in
         # collections beside "params"; restore the model leaves they hold too.
         ckpt_collections = metadata.item_metadata.tree["params"]
-        item_to_restore = {"params": {"params": target_for_restore}}
+        item_to_restore = {
+            "params": {
+                "params": _intersect_with_metadata(target_for_restore, ckpt_collections["params"])
+                if len(ckpt_collections) > 1
+                else target_for_restore
+            }
+        }
         for col, col_meta in ckpt_collections.items():
           if col != "params":
             col_target = _intersect_with_metadata(target_for_restore, col_meta)
             if col_target:
               item_to_restore["params"][col] = col_target
+        if len(ckpt_collections) > 1:
+          # Every model leaf (except newly attached custom vision projector layers) must come from some
+          # checkpoint collection; never silently keep init values.
+          restored_paths = set()
+          for col_target in item_to_restore["params"].values():
+            restored_paths.update(nnx.traversals.flatten_mapping(col_target).keys())
+          missing_paths = sorted(
+              (
+                  p
+                  for p in set(nnx.traversals.flatten_mapping(target_for_restore).keys()) - restored_paths
+                  if not checkpointing._is_custom_projector_problem(  # pylint: disable=protected-access
+                      "/".join(map(str, p)), target_for_restore
+                  )
+              ),
+              key=lambda p: tuple(map(str, p)),
+          )
+          if missing_paths:
+            raise ValueError(
+                f"Checkpoint {config.load_parameters_path} is missing {len(missing_paths)} model leaves, e.g."
+                f" {['/'.join(map(str, p)) for p in missing_paths[:5]]}"
+            )
         restore_args = {
             "params": {
                 col: _fix_restore_args_for_shape_mismatch(
@@ -1595,6 +1630,20 @@ def from_pretrained(
                 for col, col_target in item_to_restore["params"].items()
             }
         }
+        # Train-state checkpoints keep non-Param NNX variables (e.g. the MoE router bias `MoEBiasVar`)
+        # under `nnx_aux/model/...` rather than in a `params/<collection>`; restore those leaves too so a
+        # full train state can be loaded as decode params without a params-only conversion.
+        aux_meta = metadata.item_metadata.tree.get("nnx_aux")
+        aux_model_meta = aux_meta.get("model") if isinstance(aux_meta, dict) else None
+        if isinstance(aux_model_meta, dict):
+          aux_target = _intersect_with_metadata(target_for_restore, aux_model_meta)
+          if aux_target:
+            item_to_restore["nnx_aux"] = {"model": aux_target}
+            restore_args["nnx_aux"] = {
+                "model": _fix_restore_args_for_shape_mismatch(
+                    ocp.checkpoint_utils.construct_restore_args(aux_target), aux_model_meta, mesh
+                )
+            }
       else:
         # NNX checkpoint: {'decoder': {'value': ...}}, or NNX-RL with extra 'base' nesting.
         # Restore only nnx.Param — RNG variable shapes may differ between checkpoint and model,
@@ -1683,6 +1732,8 @@ def from_pretrained(
         for col, col_tree in restored["params"].items():
           if col != "params":
             checkpoint = checkpointing._deep_merge_dicts(checkpoint, col_tree)  # pylint: disable=protected-access
+        if "nnx_aux" in restored:
+          checkpoint = checkpointing._deep_merge_dicts(checkpoint, restored["nnx_aux"]["model"])  # pylint: disable=protected-access
 
       if checkpoint:
         if config.use_m3_model:

@@ -101,9 +101,11 @@ class EncoderKwargs(TypedDict, total=False):
 
   encoder_images: Any
   encoder_image_masks: Any
+  encoder_image_grids: Any
   encoder_videos: Any
   encoder_video_masks: Any
   encoder_video_grid_thw: Any
+  encoder_audios: Any
 
 
 VertexTensorboardManager, _vertex_tb_is_stub = vertex_tensorboard_modules()
@@ -226,6 +228,11 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
         "encoder_images": encoder_images,
         "encoder_image_masks": encoder_image_masks,
     }
+    if config.use_multimodal and data.get("image_grids") is not None:
+      encoder_kwargs["encoder_image_grids"] = data["image_grids"]
+  # Audio SFT batches carry static-shape mel features under "audios" (see `grain_data_processing`).
+  if "audios" in data and config.use_audio:
+    encoder_kwargs["encoder_audios"] = data["audios"]
   # Flax NNX model: forward pass, then pop Intermediates sown during it.
   logits = model(
       decoder_input_tokens=data["inputs"],
@@ -237,9 +244,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       decoder_target_mask=data["targets_segmentation"],
       **forced_routing_kwargs,
   )
-  # mtp_losses and mtp_acceptance subclass nnx.Intermediate, and nnx type filters match
-  # subclasses. Pop them before the generic Intermediate pop below, which would otherwise
-  # take them too and leave the MTP loss silently reading as 0.
+  # mtp_losses, mtp_acceptance, and indexer_losses subclass nnx.Intermediate,
+  # and nnx type filters match subclasses. Pop them before the generic
+  # Intermediate pop below so they are harvested under their own collections.
   mtp_losses_state, mtp_acceptance_state = None, None
   if config.mtp_num_layers > 0:
     mtp_losses_state = nnx.pop(model, mtp_losses)
@@ -247,7 +254,6 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
 
   indexer_losses_state = None
   if config.use_indexer:
-    # Pop dedicated indexer_losses to harvest auxiliary KL loss and prevent model state PyTree mismatches.
     indexer_losses_state = nnx.pop(model, indexer_losses)
 
   intermediates = nnx.pop(model, nnx.Intermediate)
@@ -477,6 +483,10 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       load_ratios = jnp.concatenate(load_ratios)
       aux["moe_max_load_ratio"] = jnp.max(load_ratios)
       aux["moe_max_load_ratio_mean"] = jnp.mean(load_ratios)
+  if bool(getattr(config, "log_moe_dropped_frac", False)):
+    dropped_frac_values = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_dropped_frac")
+    if dropped_frac_values:
+      aux["moe_dropped_frac"] = jnp.concatenate([x.astype(jnp.float32) for x in dropped_frac_values])
   return loss, aux
 
 
@@ -538,7 +548,7 @@ def _find_gate_bias(module: nnx.Module | None) -> nnx.Variable | None:
   return None
 
 
-def _decode_moe_bias_update(update, config):
+def _decode_moe_bias_update(update, config, rate: float | None = None):
   """Returns the value to add to a routed gate bias from a sown `moe_bias_updates`.
 
   Under pipeline parallelism or gradient accumulation, MoE layers sow per-expert token counts instead of the
@@ -549,7 +559,8 @@ def _decode_moe_bias_update(update, config):
   if not getattr(config, "using_pipeline_parallelism", False) and not jnp.issubdtype(update.dtype, jnp.integer):
     return update
   counts = update.astype(jnp.float32)
-  return jnp.sign(jnp.mean(counts, axis=-1, keepdims=True) - counts) * config.routed_bias_update_rate
+  effective_rate = config.routed_bias_update_rate if rate is None else rate
+  return jnp.sign(jnp.mean(counts, axis=-1, keepdims=True) - counts) * effective_rate
 
 
 def _apply_moe_bias_updates_by_path(
@@ -561,14 +572,19 @@ def _apply_moe_bias_updates_by_path(
     diag_bias_updates: list | None = None,
     bias_metrics: dict | None = None,
 ) -> None:
-  """Adds every sown `moe_bias_updates` to the gate bias of the module that sowed it.
+  """Adds every sown `moe_bias_updates` / `moe_bias_vl_updates` to the gate bias of the module that sowed it.
 
   Needed under pipeline parallelism, where the decoder's MoE layers live in two stacks with different
   gate-bias layouts (`moe_layers_outside_pipeline` and `pipeline_module.layers`), and when `scan_layers=False`,
   where the decoder holds unscanned per-layer modules (`moe_layers_0`, `moe_layers_1`, ...).
   """
+  vl_rate = moe.resolve_vl_bias_update_rate(config)
   for path, update in traverse_util.flatten_dict(intermediates).items():
-    if path[-1] != "moe_bias_updates":
+    if path[-1] not in ("moe_bias_updates", "moe_bias_vl_updates"):
+      continue
+    is_vl = path[-1] == "moe_bias_vl_updates"
+    step_rate = vl_rate if is_vl else config.routed_bias_update_rate
+    if step_rate <= 0.0:
       continue
     target = root
     for key in path[:-1]:
@@ -579,14 +595,24 @@ def _apply_moe_bias_updates_by_path(
       else:
         target = None
         break
-    bias = _find_gate_bias(target)
+    if target is None:
+      continue
+    bias = None
+    if is_vl:
+      for _, node in nnx.iter_graph(target):
+        if type(node).__name__ == "GateLogit":
+          bias = getattr(node, "bias_vl", None)
+          if bias is not None:
+            break
+    else:
+      bias = _find_gate_bias(target)
     if bias is None:
       continue
-    update = _decode_moe_bias_update(update, config)
+    update = _decode_moe_bias_update(update, config, rate=step_rate)
     bias_val = bias.get_value()
     if update.shape != bias_val.shape:
       raise ValueError(
-          f"moe_bias_updates at {'/'.join(map(str, path))} has shape {update.shape}, "
+          f"{path[-1]} at {'/'.join(map(str, path))} has shape {update.shape}, "
           f"but the gate bias it updates has shape {bias_val.shape}."
       )
     name_prefix = "-".join(("decoder", *map(str, path[:-1])))
@@ -666,6 +692,30 @@ def _update_moe_replica_plans(root: nnx.Module, intermediates: dict, config) -> 
         break
 
 
+def _filter_shardings_for_tree(shardings_tree, target_tree):
+  """Filters `shardings_tree` to match the keys and Variable types of `target_tree`."""
+
+  def _is_sharding_leaf(x):
+    return isinstance(x, (nnx.Variable, NamedSharding, jax.sharding.Sharding))
+
+  lookup = {
+      path: (s.get_raw_value() if isinstance(s, nnx.Variable) else s)
+      for path, s in jax.tree_util.tree_leaves_with_path(shardings_tree, is_leaf=_is_sharding_leaf)
+  }
+
+  def _match(path, leaf):
+    ns = lookup.get(path, jax.memory.Space.Device)
+    if isinstance(leaf, nnx.Variable):
+      return leaf.replace(ns)
+    return ns
+
+  return jax.tree_util.tree_map_with_path(
+      _match,
+      target_tree,
+      is_leaf=lambda x: isinstance(x, nnx.Variable),
+  )
+
+
 def train_step(model, config, state_mesh_shardings, params_shardings, state, data, dropout_rng=None):
   """Training step for the NNX model.
 
@@ -688,15 +738,47 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   input_state_leaves = jax.tree_util.tree_leaves(state) if config.moe_dropless_fallback == "step" else None
   state = nnx.merge(model, state)  # reconstruct TrainStateNNX
   loss_model, loss_params, loss_rng = state.model, None, None
+  if params_shardings is None and (
+      config.parameter_memory_host_offload or config.gradient_accumulation_steps > 1 or config.shard_optimizer_over_data
+  ):
+    if state_mesh_shardings is None:
+      raise ValueError(
+          "train_step requires `params_shardings` or `state_mesh_shardings` when"
+          " `parameter_memory_host_offload`, `gradient_accumulation_steps > 1`, or"
+          " `shard_optimizer_over_data` is enabled."
+      )
+    params_shardings, _ = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
 
   # --- Gradient computation ---
   if config.gradient_accumulation_steps > 1:
+    ga_params_shardings = params_shardings
+    if config.parameter_memory_host_offload:
+      enable_lora = getattr(getattr(config, "lora", None), "enable_lora", False)
+      train_param_type = getattr(nnx, "LoRAParam", nnx.Param) if enable_lora else nnx.Param
+      nnx.pop(state.model, nnx.Intermediate)
+      _, curr_params, frozen_and_rest = nnx.split(state.model, train_param_type, ...)
+      ga_params_shardings = jax.tree_util.tree_map_with_path(
+          maxtext_utils_nnx.move_memory_to_device,
+          params_shardings,
+          is_leaf=lambda x: isinstance(x, NamedSharding),
+      )
+      curr_param_shardings = (
+          _filter_shardings_for_tree(ga_params_shardings, curr_params) if enable_lora else ga_params_shardings
+      )
+      curr_params = jax.device_put(curr_params, curr_param_shardings)
+      nnx.update(state.model, curr_params)
+      if enable_lora:
+        _, frozen_params, _ = nnx.split(frozen_and_rest, nnx.Param, ...)
+        if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+          frozen_shardings = _filter_shardings_for_tree(ga_params_shardings, frozen_params)
+          nnx.update(state.model, jax.device_put(frozen_params, frozen_shardings))
+        ga_params_shardings = curr_param_shardings
     loss, aux, raw_grads = gradient_accumulation_loss_and_grad(
         loss_fn,
         config,
         loss_model,
         loss_params,
-        params_shardings,
+        ga_params_shardings,
         data,
         loss_rng,
     )
@@ -720,13 +802,22 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       # operands share the same memory space (XLA on GPU requires this).
       # Using params_shardings (Param-only) avoids Shardy rank mismatches that
       # occur when applying PartitionSpec() (rank-0 in SDY) to rank-1 RNG key tensors.
+      enable_lora = getattr(getattr(config, "lora", None), "enable_lora", False)
       device_param_shardings = jax.tree_util.tree_map_with_path(
           maxtext_utils_nnx.move_memory_to_device,
           params_shardings,
           is_leaf=lambda x: isinstance(x, NamedSharding),
       )
-      curr_params = jax.device_put(curr_params, device_param_shardings)
+      curr_param_shardings = (
+          _filter_shardings_for_tree(device_param_shardings, curr_params) if enable_lora else device_param_shardings
+      )
+      curr_params = jax.device_put(curr_params, curr_param_shardings)
       nnx.update(state.model, curr_params)  # ensure state.model has device params for optimizer update
+      if enable_lora:
+        _, frozen_params, non_param_rest_init = nnx.split(rest, nnx.Param, ...)
+        if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+          frozen_shardings = _filter_shardings_for_tree(device_param_shardings, frozen_params)
+          rest = nnx.State.merge(jax.device_put(frozen_params, frozen_shardings), non_param_rest_init)
     if config.shard_optimizer_over_data:
       param_sharding_lookup = {}
       for p, s in jax.tree_util.tree_leaves_with_path(
@@ -769,10 +860,13 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       raw_grads,
   )
   if config.parameter_memory_host_offload:
-    raw_grads = jax.device_put(
-        raw_grads,
-        max_utils.with_memory_kind(params_shardings, "device"),
+    grad_device_shardings = jax.tree_util.tree_map(
+        lambda x: x if x is jax.memory.Space.Device else x.with_memory_kind(kind="device"),
+        params_shardings,
     )
+    if getattr(getattr(config, "lora", None), "enable_lora", False):
+      grad_device_shardings = _filter_shardings_for_tree(grad_device_shardings, raw_grads)
+    raw_grads = jax.device_put(raw_grads, grad_device_shardings)
 
   # Extract aux fields into locals
   intermediate_outputs = aux["intermediate_outputs"]
@@ -821,12 +915,20 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if lineage_adapter.is_native(config):
     diag_bias_values = list(aux.get("diag_bias_values", ()))
     diag_bias_updates = list(aux.get("diag_bias_updates", ()))
-  elif config.routed_bias and config.routed_bias_update_rate > 0.0:
-    if getattr(config, "model_name", "").startswith("deepseek4"):
+  elif config.routed_bias and (config.routed_bias_update_rate > 0.0 or moe.resolve_vl_bias_update_rate(config) > 0.0):
+    has_ds41_decoder = any(
+        type(n).__name__ == "DeepSeek41DecoderLayer" for _, n in nnx.iter_graph(new_state.model.decoder)
+    )
+    if has_ds41_decoder or getattr(config, "model_name", "").startswith("deepseek4"):
       max_logging.log("DeepSeek V4: Applying auxiliary-loss-free routing bias via pure NNX MoEBiasVar.")
+      vl_rate = moe.resolve_vl_bias_update_rate(config)
       flat_intermediates = traverse_util.flatten_dict(aux.get("intermediate_outputs", {}))
       for path, update in flat_intermediates.items():
-        if path[-1] != "moe_bias_updates":
+        if path[-1] not in ("moe_bias_updates", "moe_bias_vl_updates"):
+          continue
+        is_vl_update = path[-1] == "moe_bias_vl_updates"
+        step_rate = vl_rate if is_vl_update else config.routed_bias_update_rate
+        if step_rate <= 0.0:
           continue
         target = new_state.model
         prefix = path[1:-1] if path[0] == "intermediates" else path[:-1]
@@ -841,18 +943,22 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
         if target is None:
           continue
         for _, node in nnx.iter_graph(target):
-          if type(node).__name__ == "GateLogit" and hasattr(node, "bias") and node.bias is not None:
-            update_val = _decode_moe_bias_update(update, config)
+          if type(node).__name__ == "GateLogit":
+            bias_var = getattr(node, "bias_vl" if is_vl_update else "bias", None)
+            if bias_var is None:
+              continue
+            update_val = _decode_moe_bias_update(update, config, rate=step_rate)
             name_prefix = "-".join(map(str, prefix))
+            metric_tag = "moe_bias_vl" if is_vl_update else "moe_bias"
             if getattr(config, "log_moe_bias_norms", False):
-              bias_metrics[f"learning/moe_bias_before_norm_{name_prefix}"] = jnp.linalg.norm(node.bias.value)
+              bias_metrics[f"learning/{metric_tag}_before_norm_{name_prefix}"] = jnp.linalg.norm(bias_var.value)
             # Match the generic bias update path: dtype promotion would change the
             # train state's input types and trigger recompilation on the next step.
-            node.bias.value = node.bias.value + update_val.astype(node.bias.value.dtype)
-            diag_bias_values.append(node.bias.value)
+            bias_var.value = bias_var.value + update_val.astype(bias_var.value.dtype)
+            diag_bias_values.append(bias_var.value)
             diag_bias_updates.append(update_val)
             if getattr(config, "log_moe_bias_norms", False):
-              bias_metrics[f"learning/moe_bias_update_norm_{name_prefix}"] = jnp.linalg.norm(jnp.array(update_val))
+              bias_metrics[f"learning/{metric_tag}_update_norm_{name_prefix}"] = jnp.linalg.norm(jnp.array(update_val))
     else:
       if getattr(config, "using_pipeline_parallelism", False) or not getattr(config, "scan_layers", True):
         # 1. Update the decoder MoE layers by path (pipeline-parallel stacks or unscanned moe_layers_0..N).
@@ -951,14 +1057,16 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if getattr(config, "log_required_ragged_buffer_factor", False) and "moe_required_rbf" in aux:
     # Top-level (not "scalar"): a per-layer vector, read by training_loop_iteration for the REQUIRED_RBF line.
     metrics["moe_required_rbf"] = aux["moe_required_rbf"]
+  if "moe_dropped_frac" in aux:
+    metrics["moe_dropped_frac"] = aux["moe_dropped_frac"]
   if getattr(config, "record_internal_nn_metrics", False):
     record_activation_metrics(metrics, intermediate_outputs, config)
 
   _update_moe_replica_plans(new_state.model, intermediate_outputs, config)
 
-  # Drop Intermediates (e.g. sowed max_logits for QK-Clip) and the MTP sown
-  # vars (mtp_losses/mtp_acceptance) before returning. They're absent from
-  # state_mesh_shardings and would cause a leaf-count / structure mismatch.
+  # Drop Intermediates (e.g. sowed max_logits for QK-Clip) and subclassed loss
+  # vars (mtp_losses/mtp_acceptance/indexer_losses) before returning. They are
+  # absent from state_mesh_shardings and would cause a structure mismatch.
   out_state = nnx.state(new_state, nnx.Not(nnx.Intermediate))
   if input_state_leaves is not None and has_moe_overflow is not None:
     out_state = _rollback_on_overflow(out_state, input_state_leaves, has_moe_overflow)
@@ -1011,6 +1119,35 @@ def _maybe_log_required_rbf(config, step, metrics, program):
     return
   per_layer_str = ",".join(f"{v:.4f}" for v in per_layer)
   max_logging.log(f"REQUIRED_RBF step={step} max={per_layer.max():.4f} per_layer=[{per_layer_str}] program={program}")
+
+
+def _maybe_log_step0_moe_dropped_frac(
+    config: Any,
+    step: int,
+    start_step: int,
+    metrics: dict[str, Any],
+    ragged_buffer_factor: float | None = None,
+    program: str = "normal",
+) -> str | None:
+  """Logs per-layer routed MoE dropped-token fraction on step 0 (`step == start_step`) only."""
+  if int(step) != int(start_step):
+    return None
+  if "moe_dropped_frac" not in metrics or metrics["moe_dropped_frac"] is None:
+    return None
+  per_layer = np.asarray(jax.device_get(metrics["moe_dropped_frac"]), dtype=np.float32).reshape(-1)
+  if per_layer.size == 0:
+    return None
+  raw_rbf = getattr(config, "ragged_buffer_factor", -1.0) if ragged_buffer_factor is None else ragged_buffer_factor
+  rbf = float(raw_rbf)
+  mean_val = float(np.mean(per_layer))
+  max_val = float(np.max(per_layer))
+  per_layer_str = ",".join(f"{float(v):.6f}" for v in per_layer)
+  line = (
+      f"MOE_DROPPED_FRAC step={int(step)} ragged_buffer_factor={rbf} "
+      f"mean={mean_val:.6f} max={max_val:.6f} per_layer=[{per_layer_str}] program={program}"
+  )
+  max_logging.log(line)
+  return line
 
 
 def training_loop_iteration(
@@ -1091,6 +1228,9 @@ def training_loop_iteration(
           max_logging.log(f"Step {step}: dropless first-phase program")
           state, metrics = p_train_step_dropless(state, example_batch, *step_rng_args)
           _maybe_log_required_rbf(config, step, metrics, "dropless")
+          _maybe_log_step0_moe_dropped_frac(
+              config, step, start_step, metrics, ragged_buffer_factor=-1.0, program="dropless"
+          )
         else:
           # With first_phase_ragged_buffer_factor > 0, first-phase steps attempt the first-phase program (larger
           # finite ragged buffer) instead of the normal one; an overflow still replays with the dropless program.
@@ -1099,10 +1239,15 @@ def training_loop_iteration(
                 f"Step {step}: first-phase program (ragged_buffer_factor={config.first_phase_ragged_buffer_factor})"
             )
             p_attempt, attempt_name = p_train_step_first_phase, "first_phase"
+            attempt_rbf = float(config.first_phase_ragged_buffer_factor)
           else:
             p_attempt, attempt_name = p_train_step, "normal"
+            attempt_rbf = float(getattr(config, "ragged_buffer_factor", -1.0))
           state, metrics = p_attempt(state, example_batch, *step_rng_args)
           _maybe_log_required_rbf(config, step, metrics, attempt_name)
+          _maybe_log_step0_moe_dropped_frac(
+              config, step, start_step, metrics, ragged_buffer_factor=attempt_rbf, program=attempt_name
+          )
           if (
               config.moe_dropless_fallback == "step"
               and p_train_step_dropless is not None
@@ -1112,6 +1257,9 @@ def training_loop_iteration(
             # The attempt rolled its update back, so `state` is still the pre-step state.
             state, metrics = p_train_step_dropless(state, example_batch, *step_rng_args)
             _maybe_log_required_rbf(config, step, metrics, "dropless")
+            _maybe_log_step0_moe_dropped_frac(
+                config, step, start_step, metrics, ragged_buffer_factor=-1.0, program="dropless"
+            )
 
   step_time_delta = datetime.datetime.now() - last_step_completion
   last_step_completion = datetime.datetime.now()
@@ -1160,9 +1308,12 @@ def training_loop_iteration(
     # pylint: disable=not-callable
     for eval_batch in eval_data_iterator:
       # Shard input eval data
-      eval_batch = jax.device_put(
-          eval_batch, sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
+      eval_batch_sharding = sharding.get_batch_sharding_for_batch(
+          config,
+          sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval),
+          eval_batch,
       )
+      eval_batch = jax.device_put(eval_batch, eval_batch_sharding)
       with jax.set_mesh(mesh), logical_axis_rules(logical_axis_rules_for_eval):
         eval_metrics = p_eval_step(state, eval_batch, *step_rng_args)
         if (
@@ -1640,9 +1791,15 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
       if precompiled_eval:
         warmup_list += [("eval", "eval", p_eval_step), ("eval_dropless", "eval", p_eval_step_dropless)]
       # Same shardings as the loop's batches: the loader's device_put sharding for train, the eval rules for eval.
-      train_batch_sharding = getattr(data_loader, "input_data_shardings", None) or data_sharding
+      base_train_sharding = getattr(data_loader, "input_data_shardings", None) or data_sharding
+      train_batch_sharding = sharding.get_input_batch_sharding(config, base_train_sharding, shaped_batch.keys())
       train_shaped = {
-          k: jax.ShapeDtypeStruct(v.shape, v.dtype, sharding=train_batch_sharding) for k, v in shaped_batch.items()
+          k: jax.ShapeDtypeStruct(
+              v.shape,
+              v.dtype,
+              sharding=train_batch_sharding[k] if isinstance(train_batch_sharding, dict) else train_batch_sharding,
+          )
+          for k, v in shaped_batch.items()
       }
       warmup_train_batch = make_synthetic_batch(config, train_shaped, seed=0) if precompiled_train else None
       warmup_eval_batch = make_synthetic_batch(config, shaped_eval_batch, seed=1) if precompiled_eval else None

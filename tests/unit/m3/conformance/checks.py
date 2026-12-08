@@ -381,6 +381,29 @@ def _jit_eval_value_and_grad(
   return (loss_val, (prim, aux_d)), grads_out
 
 
+def _trace_value_and_grad_abstractly(
+    module: nnx.Module,
+    spec_obj: spec.ConformanceSpec,
+    batch: Mapping[str, jax.Array],
+    weights: Mapping[str, float],
+) -> None:
+  """Traces `_cached_pure_value_and_grad` under `jax.eval_shape` without compiling or running it.
+
+  The first trace of a model can lazily import modules that register new JAX trace-context state. A jitted call that
+  triggers those imports is cached under the stale context, so the next identical call misses the cache and recompiles.
+  Tracing abstractly first settles the context so the subsequent real calls share one compiled executable.
+  """
+  graphdef, inexact_state, other_arr, static_rest = nnx.split(module, _is_inexact_leaf, _is_jax_array_leaf, ...)
+  ctx = _StaticEvalCtx(graphdef, spec_obj, static_rest)
+  weight_arrays = {k: jnp.asarray(v, dtype=jnp.float32) for k, v in weights.items()}
+  jax.eval_shape(
+      functools.partial(_cached_pure_value_and_grad, ctx, weight_arrays=weight_arrays),
+      _to_pure_state(inexact_state),
+      _to_pure_state(other_arr),
+      batch,
+  )
+
+
 def check_scan_remat_equivalence(
     spec_obj: spec.ConformanceSpec,
     mesh: jax.sharding.Mesh,
@@ -1554,6 +1577,8 @@ def check_optimizer_step_and_frozen_weight_decay(
       raise AssertionError(f"{name}: all nnx.Param variables are frozen; expected >= 1 trainable" " param")
 
     optimizer = _build_check10_optimizer(spec_obj, model)
+    # The steps below call the same jitted `value_and_grad`; settle the trace context first so they compile it once.
+    _trace_value_and_grad_abstractly(model, spec_obj, batch, weights)
     for step_idx in range(_OPT_STEPS):
       _, grads_out = _jit_eval_value_and_grad(model, nnx.Param, spec_obj, batch, weights)
       grads_map = {p: _unwrap_leaf(v) for p, v in _flatten_vars(grads_out)}

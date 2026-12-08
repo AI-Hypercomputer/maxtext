@@ -26,6 +26,7 @@ wan_transformer_pretrained_model_name_or_path: ${pretrained_model_name_or_path}
 
 # Modules (import paths) and their architecture. A converted checkpoint's `<component>_config` takes precedence;
 # these blocks are used when training from scratch (no checkpoint_directory). Values: Wan2.1-T2V-1.3B.
+pipeline_class: maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1
 transformer_class: maxtext.m3.models.wan.transformer_wan.WanModel
 vae_class: maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan
 transformer_config:
