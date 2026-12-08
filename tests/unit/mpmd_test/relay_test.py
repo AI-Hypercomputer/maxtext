@@ -55,6 +55,8 @@ processes each, are marked scheduled_only (MaxText's scheduled CI runs them).
 # pylint: disable=protected-access
 
 from __future__ import annotations
+
+import argparse
 import collections
 import errno
 import gc
@@ -75,12 +77,26 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.sharding import Mesh
 from jax.sharding import NamedSharding, PartitionSpec as P
+import pytest
+
+from tests.unit.mpmd_test import multihost_test as mh
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
 # the channel tests' stages and fake hosts: AXES / ACT / AVAL, mesh(), FakeDevice, fake_mesh()
 from tests.unit.mpmd_test.transfer_channels_test import ACT, AVAL, AXES, FakeDevice, fake_mesh, mesh
 from maxtext.experimental.mpmd.jax.transfer import RelayError, RelayTimeoutError, ShardingMismatchError
+
+
+# The two-process check's leaves: (shape, dtype, spec over its stage's one axis 'x').
+LEAVES = (
+    ((8, 6, 4), "bfloat16", P("x")),
+    ((), "float32", P()),
+    ((5, 3), "int32", P()),
+    ((4, 2), "bool", P("x")),
+    ((6, 10), "float16", P(None, "x")),
+)
 
 
 class FakeKV:
@@ -1574,6 +1590,43 @@ class ContextTest(Contexts):
     self.assertEqual((len(p.socks), p.writers, c0._send_err), (1, [], None))
 
 
+class PipelineStorageTest(Loopback):
+  """What ds_ep_pipeline does with a relay receive: files it where the
+  consuming op pops it, and only that pop waits for the bytes."""
+
+  def test_pop_resolves(self):
+    """The step loop's act / cotangents storage under multi-controller JAX
+    (_RelayBox) hands the consumer the array a RelayFuture stands for
+    (anything else as it was filed), and the receive's error if it failed.
+    One controller's storage (_Box) is a plain dict: no relay there."""
+    # where used: the pipeline driver, a module of the package this one's transfer layer comes before
+    from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp  # pylint: disable=import-outside-toplevel
+
+    self.assertIs(dsp._Box.pop, dict.pop)
+    s, r = self.pair()
+    box = dsp._RelayBox()
+    want = value(AVAL.shape, "float32", 11)
+    box[(1, 0)] = r.send_flat([None])[0]  # filed before its data is sent
+    box[(1, 1)] = "not a future"
+    s.send_flat([jax.device_put(want, self.src)])
+    np.testing.assert_array_equal(np.asarray(box.pop((1, 0))), want)
+    self.assertEqual(box.pop((1, 1)), "not a future")
+    box = dsp._RelayBox()
+    box["late"] = r.send_flat([None])[0]
+    s.ctx.close()  # its data never comes
+    with self.assertRaisesRegex(RelayError, "closed its relay streams"):
+      box.pop("late")
+
+  def test_needs_distributed(self):
+    """Like 'xfer', the relay moves data between processes: one process
+    refuses it when the pipeline is built."""
+    from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp  # pylint: disable=import-outside-toplevel
+
+    args = mh.TINY + "--stages 2 --vv 1 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 2 --transport relay".split()
+    with self.assertRaisesRegex(ValueError, "transport 'relay' .* needs one process per host"):
+      dsp.build(dsp.make_parser().parse_args(args))
+
+
 class RoutesTest(unittest.TestCase):
   """RelayChannel's routes: shard k from the host of source position k to
   the host of destination position k, any pairing of hosts."""
@@ -1600,3 +1653,242 @@ class RoutesTest(unittest.TestCase):
     a = fake_mesh([0, 0, 1, 1])
     with self.assertRaisesRegex(ValueError, "the two stages share devices"):
       transfer.relay_routes(a, mesh(list(a.devices.flat)[2:] + [FakeDevice(8, 2), FakeDevice(9, 2)]), 2)
+
+
+# --------------------------------------------------------- two processes
+def relay_check(bench_mib=64, bench_sends=16):
+  """One process of `test_two_processes` (two processes of two CPU devices,
+  jax.distributed over localhost): RelayChannels both ways between process
+  0's stage and process 1's, carrying LEAVES (sharded over the stage,
+  replicated, a scalar; bf16, f32, int32, bool, f16), 120 sends each way
+  interleaved, each process sending on one channel while it receives on the
+  other, up to 4 receives outstanding; every value checked on its
+  destination sharding.  Then a `bench_mib` boundary `bench_sends` times
+  0 -> 1, which process 1 times from a common barrier to its last array:
+  a throughput smoke number (CPU device copies included)."""
+  # where used: what only a child process of several needs (jax.distributed, the pipeline driver's start-up)
+  from jax._src import distributed  # pylint: disable=import-outside-toplevel
+  from maxtext.experimental.mpmd.jax import ds_ep_pipeline  # pylint: disable=import-outside-toplevel
+
+  ds_ep_pipeline.init_distributed()
+  pid, client = jax.process_index(), distributed.global_state.client
+  own = [[d for d in jax.devices() if d.process_index == q] for q in range(2)]
+  assert [len(x) for x in own] == [2, 2], own
+  stages = [Mesh(np.array(own[q]), ("x",)) for q in range(2)]
+  ctx = transfer.RelayContext()
+  avals = [jax.ShapeDtypeStruct(shape, jnp.dtype(dt)) for shape, dt, _ in LEAVES]
+  chans = []
+  for a, b in ((0, 1), (1, 0)):
+    src = [NamedSharding(stages[a], spec) for _, _, spec in LEAVES]
+    dst = [NamedSharding(stages[b], spec) for _, _, spec in LEAVES]
+    chans.append((a, b, transfer.RelayChannel(avals, src, dst, ctx, a, name=f"s{a}->s{b}"), src, dst))
+  pending, n_checked = collections.deque(), 0
+
+  def check(what, futs, vals, dst):
+    for i, (f, v, d) in enumerate(zip(futs, vals, dst)):
+      y = transfer.resolve(f)
+      assert y.sharding == d, (what, i, y.sharding)
+      np.testing.assert_array_equal(np.asarray(y).astype(np.float32), v.astype(np.float32), err_msg=f"{what} leaf {i}")
+
+  rounds = 120
+  for r in range(rounds):
+    for a, _, ch, src, dst in chans:
+      vals = [value(shape, dt, a, r, i) for i, (shape, dt, _) in enumerate(LEAVES)]
+      if pid == a:
+        assert ch.send_flat([jax.device_put(v, s) for v, s in zip(vals, src)]) == [None] * len(LEAVES)
+      else:
+        pending.append((f"{ch.name} round {r}", ch.send_flat([None] * len(LEAVES)), vals, dst))
+    while len(pending) > 4:
+      check(*pending.popleft())
+      n_checked += 1
+  while pending:
+    check(*pending.popleft())
+    n_checked += 1
+  assert n_checked == rounds, n_checked
+  print(f"relay: {rounds} sends each way, {n_checked} receives of {len(LEAVES)} leaves exact", flush=True)
+
+  rows = bench_mib * 2**20 // (4 * 4096)
+  big = jax.ShapeDtypeStruct((rows, 4096), jnp.float32)
+  bch = transfer.RelayChannel(
+      big, NamedSharding(stages[0], P("x")), NamedSharding(stages[1], P("x")), ctx, 9, name="bench s0->s1"
+  )
+  want = np.arange(rows * 4096, dtype=np.float32).reshape(rows, 4096)
+  x = jax.device_put(want, NamedSharding(stages[0], P("x"))) if pid == 0 else None
+  if pid == 1:  # the first one, not timed
+    transfer.resolve(bch.send_flat([None])[0])
+  else:
+    bch.send_flat([x])
+  client.wait_at_barrier("relay_bench_start", 300_000)
+  t0 = time.perf_counter()
+  if pid == 0:
+    for _ in range(bench_sends):
+      bch.send_flat([x])
+  else:
+    ys = [bch.send_flat([None])[0] for _ in range(bench_sends)]
+    ys = jax.block_until_ready([transfer.resolve(y) for y in ys])
+    dt = time.perf_counter() - t0
+    np.testing.assert_array_equal(np.asarray(ys[-1]), want)
+    print(
+        f"relay throughput s0->s1: {bench_sends * rows * 4096 * 4 / 2**20 / dt:.0f} MiB/s "
+        f"({bench_sends} x {bench_mib} MiB in {dt:.3f} s; {ctx.streams} streams, "
+        f"{ctx.chunk / 2**20:g} MiB chunks)",
+        flush=True,
+    )
+  client.wait_at_barrier("relay_check_done", 300_000)
+  ctx.close()
+  st = ctx.stats()
+  assert not st["unclaimed"] and not st["waiting"], st
+  print(f'relay ok: sent {st["sent"]} B, received {st["received"]} B', flush=True)
+
+
+class TwoProcessTest(unittest.TestCase):
+
+  def setUp(self):
+    testing.require_multihost()  # starts two JAX processes
+
+  def test_two_processes(self):
+    """`relay_check` on two processes of two devices: no model, seconds."""
+    outs = mh.run_multi(
+        None,
+        procs=2,
+        devs=2,
+        timeout=300,
+        cmd=[sys.executable, "-c", "from tests.unit.mpmd_test import relay_test as m; m.relay_check()"],
+    )
+    mh.MultiHostTest._check_ok(self, outs)
+    for i, (_, o) in enumerate(outs):
+      self.assertIn("relay ok", o, f"process {i}:\n{o[-3000:]}")
+      self.assertIn("120 receives of 5 leaves exact", o, f"process {i}:\n{o[-3000:]}")
+    rate = re.search(r"relay throughput s0->s1: (\d+) MiB/s.*", outs[1][1])
+    self.assertTrue(rate, outs[1][1][-3000:])
+    print(f"\n  {rate[0]}", file=sys.stderr)
+
+
+class PipelineTest(unittest.TestCase):
+  """`ds_ep_pipeline --distributed --transport relay` against the same
+  pipeline in one process (multihost_test's checks)."""
+
+  _check_ok = mh.MultiHostTest._check_ok
+  _records = mh.MultiHostTest._records
+  _compare = mh.MultiHostTest._compare
+  _check_one_session = mh.MultiHostTest._check_one_session
+
+  def setUp(self):
+    super().setUp()
+    # every test here starts several JAX processes: skipped up front, not after its one-process reference run
+    testing.require_multihost()
+
+  @pytest.mark.scheduled_only
+  def test_relay_transport(self):
+    """PP=2 x FSDP=2 on 2 processes of 2 devices: every boundary copy (and
+    gradient-norm hop) is two shards over the relay, both ways (circular
+    V=2: s0 -> s1 -> s0 -> s1).  Within a stage the FSDP collectives are
+    collective-permutes in one process, so the first step is the
+    single-process one bit for bit (`_compare`).  Each stage's leader logs
+    the relay's settings, and each process where its time went."""
+    args = (
+        mh.TINY
+        + ("--stages 2 --vv 2 --fsdp 2 --ep 1 --gbs 8 --mb 4 --layers 4 --schedule search " "--transport relay").split()
+    )
+    outs, _ = self._compare(args, procs=2, devs=2)
+    for i, (_, o) in enumerate(outs):
+      self.assertRegex(
+          o,
+          rf"\[s{i} p{i}\] relay mpmd/relay/0 p{i} at 127\.0\.0\.1:\d+: 8 streams per peer, "
+          r"4 MiB chunks, .*; this host: thp: ",
+      )
+      self.assertRegex(
+          o,
+          rf"\[s{i} p{i}\] relay timing, warmup steps: sent \d+ shards \(on the host p50 .*; "
+          r"received \d+ \(wire p50 .*; consumers waited p50 .* s in all \(.*sumsq s",
+      )
+
+  @pytest.mark.scheduled_only
+  def test_relay_stage_spans_two_processes(self):
+    """PP=2 x FSDP=2 on 4 processes of one device: each stage spans two
+    hosts, as in production (a stage per multi-host slice), so every
+    boundary is two host pairs and each destination process assembles only
+    its own shard.  The FSDP collectives cross processes too, over gloo,
+    which does not even repeat itself: not `exact`."""
+    args = mh.TINY + "--stages 2 --vv 2 --fsdp 2 --ep 1 --gbs 8 --mb 4 --layers 4 --transport relay".split()
+    self._compare(args, procs=4, devs=1, collectives="gloo", exact=False)
+
+  @pytest.mark.scheduled_only
+  def test_relay_four_stages(self):
+    """PP=4, one device per process, under --layout physical_origin_last
+    (stage s on process s + 1 mod 4): 8 activation channels and 12
+    gradient-norm hops, every hop issued before any update waits on one."""
+    args = (
+        mh.TINY
+        + (
+            "--stages 4 --vv 2 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 8 --schedule search "
+            "--layout physical_origin_last --transport relay"
+        ).split()
+    )
+    self._compare(args, procs=4, devs=1)
+
+  @pytest.mark.scheduled_only
+  def test_relay_interleaved_pairs(self):
+    """Interleaved 1F1B's F&B pairs over the relay: a remote pair issues its F's
+    copy, then its B's (`_do_remote`), each a receive of its own."""
+    args = (
+        mh.TINY
+        + (
+            "--stages 2 --vv 2 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 4 "
+            "--schedule interleaved --pair-stages all --transport relay"
+        ).split()
+    )
+    self._compare(args, procs=2, devs=1)
+
+  @pytest.mark.scheduled_only
+  def test_relay_no_overlap(self):
+    """--no-overlap: a step's weights gathered up front, its gradients
+    reduced after the loop and its update apart from them -- the other path
+    through `step` to the gradient-norm hops."""
+    args = (
+        mh.TINY
+        + (
+            "--stages 2 --vv 2 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 4 --schedule search "
+            "--no-overlap --transport relay"
+        ).split()
+    )
+    self._compare(args, procs=2, devs=1)
+
+  @pytest.mark.scheduled_only
+  def test_relay_v_stash_idle_process(self):
+    """V placement with stash modes, PP=2, and a third process holding no
+    stage: it opens no stream, and the run is the single-process one on the
+    stages' 2 devices."""
+    args = (
+        mh.TINY
+        + (
+            "--stages 2 --vv 2 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 4 --placement v "
+            "--schedule stash --stash lite --stash-budget-gib 0.01 --transport relay"
+        ).split()
+    )
+    outs, _ = self._compare(args, procs=3, devs=1, ref_devs=2)
+    self.assertIn("[idle p2] this process holds no stage", outs[2][1])
+
+
+def main():
+  ap = argparse.ArgumentParser(description="the relay between two local processes: MiB/s")
+  ap.add_argument("what", choices=["bench"])
+  ap.add_argument("--mib", type=int, default=64, help="boundary size")
+  ap.add_argument("--sends", type=int, default=16)
+  ap.add_argument("--streams", type=int, default=0, help="MPMD_RELAY_STREAMS (0: its default)")
+  ap.add_argument("--chunk-mb", type=float, default=0, help="MPMD_RELAY_CHUNK_MB (0: its default)")
+  a = ap.parse_args()
+  env = {k: str(v) for k, v in (("MPMD_RELAY_STREAMS", a.streams), ("MPMD_RELAY_CHUNK_MB", a.chunk_mb)) if v}
+  code = f"from tests.unit.mpmd_test import relay_test as m; m.relay_check({a.mib}, {a.sends})"
+  with mock.patch.dict(os.environ, env):
+    outs = mh.run_multi(None, procs=2, devs=2, timeout=900, cmd=[sys.executable, "-c", code], require_env=False)
+  for i, (rc, o) in enumerate(outs):
+    print(f"===== process {i}: exit {rc}")
+    print("\n".join(ln for ln in o.splitlines() if ln.startswith("relay")) if rc == 0 else o[-3000:])
+
+
+if __name__ == "__main__":
+  if len(sys.argv) > 1 and sys.argv[1] == "bench":
+    main()
+  else:
+    unittest.main()
