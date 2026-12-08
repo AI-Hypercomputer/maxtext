@@ -3806,7 +3806,8 @@ class HardwareAndMesh(BaseModel):
   custom_mesh: str = Field(
       "",
       description=(
-          "Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore', 'ep8_z_fsdp64_xycore']"
+          "Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore', 'ep8_z_fsdp64_xycore',"
+          " 'single_tc_snake_y_xz']"
       ),
   )
   custom_mesh_and_rule: CustomRule = Field(
@@ -12753,7 +12754,7 @@ class MaxTextConfig(
         )
     self._validate_moe_wo_fsdp_on_mlp(self, require_rule=True)
 
-    if self.use_lineage and self.custom_mesh in TORUS_MESH_PRESET_NAMES:
+    if self.use_lineage and (self.custom_mesh in TORUS_MESH_PRESET_NAMES or self.custom_mesh == "single_tc_snake_y_xz"):
       raise ValueError(
           f"custom_mesh={self.custom_mesh!r} is incompatible with use_lineage, which builds its own device mesh."
       )
