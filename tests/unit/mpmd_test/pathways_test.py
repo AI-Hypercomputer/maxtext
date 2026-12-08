@@ -37,9 +37,60 @@ import unittest
 from unittest import mock
 
 import jax
+import pytest
 from maxtext.experimental.mpmd.jax import pathways
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import xprof_align
+
+# The zero-bubble schedules' contract on a TPU's compiler, measured on a tpu7x-8 (TPU7x; jax 0.12.0.1; McJAX with libtpu
+# 0.0.50.1 and local docker Pathways 20261117) at SplitBackwardOnTpu's emb 1024 (two seeds) and on OnTpu's TINY.  A
+# chunk's backward cut into I and W -- or the fused last chunk cut into AI and W -- is not the program it is cut from
+# bit for bit there, as it is on CPU: XLA:TPU fuses each half by itself and, under its default options, keeps bf16
+# intermediates at higher precision across the fusions it makes (excess precision).  Under the default options every
+# output leaf, dx and each gradient, is within TPU_SPLIT_DEFAULT_TOL of the fused program's, relative to the leaf's
+# largest value (seen: up to 1.14%, a few bf16 roundings).  With excess precision off (testing.NO_EXCESS_PRECISION) the
+# halves were bit for bit on that tpu7x-8 -- dx, the loss and every gradient -- but for MLA's q_norm and kv_norm scales
+# (up to 1.46%) and the sum of squares the chunk's own reduce-scatter adds over its gradients (up to 2.5e-4); on MaxText
+# CI's tpu7x-8 runner dx came out 8.5e-4 and a post-attention RMSNorm scale 7.2e-3 apart.  So with it off every leaf is
+# held to TPU_SPLIT_NEP_TOL, an RMSNorm scale (a ['scale'] leaf) to TPU_SPLIT_NORM_TOL and that sum of squares to
+# TPU_SPLIT_SUMSQ_TOL.  SplitBackwardOnTpu runs on TPU7x only: on a v6e MaxText's SparseCore unsort kernel takes emb
+# 2048, not its 1024 (tpu7x_only), and the contract is unmeasured there.  The pipeline, zbh1 / zbh2 against 1F1B: the
+# first loss bit for bit (the same forward programs on the same weights; not where the last chunk splits, whose loss its
+# AI computes: about 2.9e-6 apart), each loss within ZB_TPU_LOSS_RTOL and each gradient norm within ZB_TPU_GNORM_RTOL
+# (OnTpu's TINY over three warmup steps: up to 4.0e-4 and 6.8e-3, the latter Pathways' at four stages with the last
+# chunk split, the AdamW updates carrying the gradients' last bits into the next step); zbh2 is zbh1 bit for bit (the
+# same programs, each chunk's gradients added in microbatch order), and at two stages, where nothing splits, both are
+# 1F1B bit for bit.  Each bound is 2.5 to 5 times the largest seen on either backend.
+TPU_SPLIT_DEFAULT_TOL = 0.03
+TPU_SPLIT_NEP_TOL = 0.01
+TPU_NORM_SCALE = "['scale']"
+TPU_SPLIT_NORM_TOL = 0.04
+TPU_SPLIT_SUMSQ_TOL = 1e-3
+
+
+def tpu_split_tol(name, mode):
+  """The TPU contract of a split chunk against the program it is cut from (ds_ep_test.check_split's and
+  check_split_last's `tol`): under XLA's default options every leaf within TPU_SPLIT_DEFAULT_TOL; with excess
+  precision off every leaf within TPU_SPLIT_NEP_TOL, an RMSNorm scale within TPU_SPLIT_NORM_TOL and the sum of squares
+  over the gradients ('sumsq', rs_self's) within TPU_SPLIT_SUMSQ_TOL."""
+  if mode == "default":
+    return TPU_SPLIT_DEFAULT_TOL
+  if name.endswith(TPU_NORM_SCALE):
+    return TPU_SPLIT_NORM_TOL
+  return TPU_SPLIT_SUMSQ_TOL if name == "sumsq" else TPU_SPLIT_NEP_TOL
+
+
+def tpu7x_only(kinds):
+  """Why SplitBackwardOnTpu does not run on devices of these device_kinds, else None: it is measured on TPU7x only,
+  and on a v6e MaxText's SparseCore unsort (ragged_gather_reduce_v2) asserts num_row_partitions <= num_simd_lanes at
+  its emb 1024 (16 > 8; emb 2048 would take 8)."""
+  kinds = sorted(set(kinds))
+  if kinds == ["TPU7x"]:
+    return None
+  return (
+      f"measured on TPU7x only, not {kinds}: on a v6e MaxText's SparseCore unsort kernel asserts num_row_partitions <= "
+      "num_simd_lanes at this emb 1024 (16 > 8), and the split's contract is unmeasured there"
+  )
 
 
 @dataclasses.dataclass
@@ -539,6 +590,84 @@ class DescribeMode(unittest.TestCase):
     for image, want in (("", None), ("20261124-jax_0.12.0.1", "20261124-jax_0.12.0.1")):
       with self.subTest(image=image), env(MPMD_PATHWAYS_IMAGE=image):
         self.assertEqual(pathways.describe(Client())["image"], want)
+
+
+class SplitTpuContract(unittest.TestCase):
+  """tpu_split_tol, the split's TPU contract, and tpu7x_only, which keeps SplitBackwardOnTpu to TPU7x (MaxText's v6e-4
+  runners hit the SparseCore unsort kernel's row-partition assert at its emb 1024).  No devices."""
+
+  def test_tolerances(self):
+    want = {
+        ("dx", "default"): TPU_SPLIT_DEFAULT_TOL,
+        ("['layers']['post_self_attention_layer_norm']['scale']", "default"): TPU_SPLIT_DEFAULT_TOL,
+        ("dx", "no excess precision"): TPU_SPLIT_NEP_TOL,
+        ("['layers']['moe']['wi_0']", "no excess precision"): TPU_SPLIT_NEP_TOL,
+        ("['layers']['post_self_attention_layer_norm']['scale']", "no excess precision"): TPU_SPLIT_NORM_TOL,
+        ("['layers']['self_attention']['q_norm']['scale']", "no excess precision"): TPU_SPLIT_NORM_TOL,
+        ("sumsq", "no excess precision"): TPU_SPLIT_SUMSQ_TOL,
+    }
+    self.assertEqual({k: tpu_split_tol(*k) for k in want}, want)
+    # what MaxText CI's tpu7x-8 runner gave with excess precision off, inside the bounds
+    self.assertLessEqual(8.5e-4, tpu_split_tol("dx", "no excess precision"))
+    self.assertLessEqual(7.3e-3, tpu_split_tol("['layers']['post_self_attention_layer_norm']['scale']", "nep"))
+
+  def test_tpu7x_only(self):
+    self.assertIsNone(tpu7x_only(["TPU7x"] * 8))
+    for kinds in (["TPU v6 lite"] * 4, ["TPU v5"] * 4, ["TPU7x", "TPU v6 lite"]):
+      with self.subTest(kinds=kinds):
+        self.assertRegex(tpu7x_only(kinds), r"^measured on TPU7x only, not \[.*\]: on a v6e")
+    devices = [types.SimpleNamespace(id=i, device_kind="TPU v6 lite") for i in range(4)]
+    with (
+        mock.patch.object(testing, "tpu_devices", lambda: devices),
+        mock.patch.object(testing, "require_tpu", lambda *a, **k: None),
+        self.assertRaisesRegex(unittest.SkipTest, r"^measured on TPU7x only, not \['TPU v6 lite'\]"),
+    ):
+      SplitBackwardOnTpu.setUpClass()
+
+
+@pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
+@pytest.mark.scheduled_only
+class SplitBackwardOnTpu(unittest.TestCase):
+  """ds_ep_test.SplitBackward's benchmark chunk (its test_megablox) on a TPU's own compiler -- one MoE layer on
+  megablox and the ragged sort, tokamax splash, bf16, on one FSDP 2 x EP 2 stage of 4 devices -- at emb 1024 (MaxText's
+  SparseCore unsort kernel, ragged_gather_reduce_v2, asserts num_row_partitions <= num_simd_lanes on TPU7x below that:
+  32 > 16 at tiny()'s emb 256 and at 512), in this process (a TPU VM's client or Pathways'): its backward cut into I
+  and W (ds_ep.ChunkPrograms.build_split) against bwd, bwda and the B part with rs_self by the TPU contract
+  (ds_ep_test.check_split with `tpu_split_tol`: within TPU_SPLIT_DEFAULT_TOL under XLA's default options, within
+  TPU_SPLIT_NEP_TOL with excess precision off, RMSNorm scales within TPU_SPLIT_NORM_TOL), and W the weight gradients'
+  share of the flops.  The contract the zero-bubble schedules' TPU runs start from: CPU's bit equality says nothing of
+  how a TPU's XLA fuses the halves.  scheduled_only, and on TPU7x only (tpu7x_only): measured on tpu7x-8s only."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    testing.require_tpu(len(testing.tpu_devices()) >= 4, "TPU devices, 4 or more")
+    why = tpu7x_only(d.device_kind for d in testing.tpu_devices())
+    if why:
+      raise unittest.SkipTest(why)
+
+  @staticmethod
+  def config():
+    """ds_ep_test.tiny()'s three layers on FSDP 2 x EP 2 at emb 1024, the width TPU7x's SparseCore unsort takes."""
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    scfg = ds_ep_test.tiny(layers=3, fsdp=2, ep=2)
+    return dataclasses.replace(scfg, model=scfg.model.replace(emb_dim=1024))
+
+  def test_megablox(self):
+    from maxtext.experimental.mpmd.jax import ds_ep  # pylint: disable=import-outside-toplevel
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    ds_ep_test.check_split(self, self.config(), ds_ep.ChunkSpec(1, (1,), False, False, 0), tol=tpu_split_tol)
+
+  def test_last_chunk(self):
+    """The fused last chunk on the same kernels cut into AI and W (ds_ep.ChunkPrograms.build_split_last) against fb
+    and fba (ds_ep_test.check_split_last) by the same contract: --zb-split-last's on a TPU's compiler."""
+    from maxtext.experimental.mpmd.jax import ds_ep  # pylint: disable=import-outside-toplevel
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    ds_ep_test.check_split_last(self, self.config(), ds_ep.ChunkSpec(2, (2,), False, True, 0), tol=tpu_split_tol)
 
 
 if __name__ == "__main__":
