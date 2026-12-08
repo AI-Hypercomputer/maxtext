@@ -759,6 +759,110 @@ assert train._TF_AVAILABLE is False
     )
     self.assertEqual(config.tokenizer_type, "huggingface")
 
+  def test_quote_single_element_regex_list_rewrites_and_logs(self):
+    quote = pyconfig._quote_single_element_regex_list  # pylint: disable=protected-access
+    cases = [
+        (
+            "nested_brackets",
+            "student_params_to_update=[decoder/layers_(?:[013])/]",
+            'student_params_to_update=["decoder/layers_(?:[013])/"]',
+        ),
+        ("comma_in_group", "k=[a(?:x,y)[1]]", 'k=["a(?:x,y)[1]"]'),
+        ("comma_in_char_class", "k=[a[0,1]]", 'k=["a[0,1]"]'),
+        ("escaped_comma", r"k=[a\,b[0]]", r'k=["a\\,b[0]"]'),
+    ]
+    for name, raw, expected in cases:
+      with self.subTest(name=name):
+        with self.assertLogs(pyconfig.logger, level="WARNING") as logs:
+          self.assertEqual(quote(raw), expected)
+        self.assertTrue(any("single quoted list element" in msg for msg in logs.output), logs.output)
+
+  def test_quote_single_element_regex_list_leaves_valid_inputs_untouched(self):
+    quote = pyconfig._quote_single_element_regex_list  # pylint: disable=protected-access
+    for raw in ("k=[a, b]", 'k=["a[0]", "b"]', "k=[]", "k=[unclosed", "k=v", "no_equals"):
+      with self.subTest(raw=raw):
+        self.assertEqual(quote(raw), raw)
+
+  def test_quote_single_element_regex_list_rejects_ambiguous_and_malformed_lists(self):
+    quote = pyconfig._quote_single_element_regex_list  # pylint: disable=protected-access
+    cases = [
+        ("multi_element_brackets", "k=[a[0],b]"),
+        ("unmatched_closing_paren", "k=[a)b[0],c]"),
+        ("closing_paren_in_char_class", "k=[a[)]b,c]"),
+        ("escaped_open_paren", r"k=[a\(b[0],c]"),
+        ("already_quoted_missing_comma_double", 'k=["decoder/layers_0/" "decoder/layers_1/"]'),
+        ("already_quoted_missing_comma_single", "k=['decoder/layers_0/' 'decoder/layers_1/']"),
+    ]
+    for name, raw in cases:
+      with self.subTest(name=name):
+        with self.assertLogs(pyconfig.logger, level="WARNING") as logs:
+          self.assertEqual(quote(raw), raw)
+        self.assertTrue(any("quote list elements explicitly" in msg for msg in logs.output), logs.output)
+
+  def test_cli_regex_list_override(self):
+    config = pyconfig.initialize(
+        [
+            os.path.join(MAXTEXT_PKG_DIR, "train.py"),
+            get_test_config_path(),
+            "student_params_to_update=[decoder/layers_(?:[013])/]",
+        ],
+        skip_jax_distributed_system=True,
+    )
+    self.assertEqual(config.student_params_to_update, ["decoder/layers_(?:[013])/"])
+
+  def test_cli_multi_element_list_override(self):
+    config = pyconfig.initialize(
+        [
+            os.path.join(MAXTEXT_PKG_DIR, "train.py"),
+            get_test_config_path(),
+            'student_params_to_update=["decoder/layers_0/", "decoder/layers_(?:[13])/"]',
+        ],
+        skip_jax_distributed_system=True,
+    )
+    self.assertEqual(config.student_params_to_update, ["decoder/layers_0/", "decoder/layers_(?:[13])/"])
+
+  def test_cli_unquoted_multi_element_list_override_fails_with_hint(self):
+    with self.assertLogs(pyconfig.logger, level="WARNING") as logs:
+      with self.assertRaises(Exception):
+        pyconfig.initialize(
+            [
+                os.path.join(MAXTEXT_PKG_DIR, "train.py"),
+                get_test_config_path(),
+                "student_params_to_update=[decoder/layers_0/,decoder/layers_[13]/]",
+            ],
+            skip_jax_distributed_system=True,
+        )
+    self.assertTrue(any("quote list elements explicitly" in msg for msg in logs.output), logs.output)
+
+  def test_student_params_to_update_string_coerced_to_list(self):
+    config = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        student_params_to_update="decoder/layers_0/",
+    )
+    self.assertEqual(config.student_params_to_update, ["decoder/layers_0/"])
+
+  def test_student_params_to_update_empty_cli_overrides(self):
+    for override, expected in (("student_params_to_update=[]", []), ("student_params_to_update=", None)):
+      with self.subTest(override=override):
+        config = pyconfig.initialize(
+            [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path(), override],
+            skip_jax_distributed_system=True,
+        )
+        self.assertEqual(config.student_params_to_update, expected)
+
+  def test_empty_checkpoint_paths_clear_non_empty_yaml_values(self):
+    for field in ("load_parameters_path", "load_full_state_path"):
+      with self.subTest(field=field), tempfile.TemporaryDirectory() as tmpdir:
+        cfg_path = os.path.join(tmpdir, f"{field}.yml")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+          yaml.safe_dump({"base_config": get_test_config_path(), field: "gs://bucket/non_empty_ckpt"}, f)
+        config = pyconfig.initialize(
+            [os.path.join(MAXTEXT_PKG_DIR, "train.py"), cfg_path, f"{field}="],
+            skip_jax_distributed_system=True,
+        )
+        self.assertEqual(getattr(config, field), "")
+
   def test_list_config_coercion(self):
     """Verifies that string/tuple inputs for list[str] config fields are coerced to lists."""
     # Case 1: Plain string (coerced to single-item list)

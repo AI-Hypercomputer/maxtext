@@ -54,23 +54,22 @@ Examples:
      ```
 
   C. Load from the Hugging Face Hub repo listed in `HF_IDS[model_name]`. Leave
-     `load_parameters_path` unset; an empty value fails config validation.
+     `load_parameters_path` unset (or pass `load_parameters_path=""` to clear a YAML value).
      ```
      python3 -m maxtext.trainers.pre_train.train src/maxtext/configs/base.yml \
          run_name=my_run \
          model_name=llama3.1-8b \
          source_checkpoint_layout="safetensors_dynamic" \
-         base_output_directory="gs://my-bucket/output/"
+         base_output_directory="gs://my-bucket/output"
      ```
 
 Note:
   - Weights from the Hugging Face Hub are cached under `<base_output_directory>/hf_cache/`, so
     `base_output_directory` must start with "gs://".
-  - `hf_access_token` is required if downloading gated models.
+  - `hf_access_token` (or the `HF_TOKEN` environment variable) is required when downloading gated models.
   - Loaded weights use `weight_dtype`, regardless of the checkpoint dtype.
-  - Only the training restore (`load_state_if_possible`) supports this layout; `from_pretrained` does
-    not.
-  - The Pathways backend is not supported.
+  - Both training (`load_state_if_possible`) and NNX `model_creation_utils.from_pretrained` support this layout.
+  - The Pathways backend (`enable_single_controller=True`) is not supported.
 """
 
 import collections
@@ -569,7 +568,7 @@ def load_safetensors_dynamic_state(path, abstract_params, maxtext_config):
     host_id = jax.process_index()
 
     if hasattr(maxtext_config, "base_output_directory") and maxtext_config.base_output_directory.startswith("gs://"):
-      gcs_cache_dir = f"{maxtext_config.base_output_directory}/hf_cache/{repo_id.replace('/', '_')}"
+      gcs_cache_dir = f"{maxtext_config.base_output_directory.rstrip('/')}/hf_cache/{repo_id.replace('/', '_')}"
       path = gcs_cache_dir
 
       # Only Host 0 downloads to the shared GCS cache

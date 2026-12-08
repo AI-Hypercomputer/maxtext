@@ -165,6 +165,8 @@ MaxText implements an exact, paper-aligned version of DeepSeek V4's load balanci
 
 `moe_fsdp_use_two_stage_all_gather`: If enabled, split the All-Gather operation for MoE weights into two separate stages when using FSDP/FSDP-transpose sharding. This is preferred when 3D All-Gather support is unavailable.
 
+`moe_fsdp_grad_reduce_scatter`: TPU only. When the per-shard FSDP slice of an expert weight (`wi_0`, `wi_1`, `wo`) is not aligned to the TPU tile (dtype-scaled on dimension 1: 8 for float32, 16 for bfloat16/float16, 32 for 8-bit; 128 on dimension 2; e.g. GPT-OSS `2880 / 8 = 360`), XLA cannot fold the weight-gradient all-reduce and FSDP slice at the `sparse_matmul` `shard_map` boundary into a reduce-scatter. With this flag the weight is all-gathered over FSDP inside the `shard_map` and its gradient is reduce-scattered with the FSDP dimension laid out major-most. It has no effect on tile-aligned weights, on GPU/CPU, or when QWAG, `moe_fsdp_use_two_stage_all_gather`, `moe_pin_sparse_core_all_gathers` or `moe_pin_sparse_core_fsdp_all_gathers` own the FSDP all-gather. Default is `True`; set `False` to restore the boundary all-gather.
+
 **MoE FSDP Sharding Strategies** (Note: At most one of the following three flags can be enabled at a time):
 
 - `shard_exp_on_fsdp`: If enabled, shard the expert dimension of the MLP weights on the FSDP axis. Works for both unquantized and quantized. With `quantization=fp8_full` (Qwix), `sparse_matmul` and `weight_quantization_calibration_method` fixed or `absmax`, it performs quantized weight all gather over fsdp (on the expert dim) before gmm with `use_tokamax_gmm=True`; otherwise XLA all-gathers the unquantized weights. This is recommended only when `num_experts` is a multiple of `fsdp_parallelism`.

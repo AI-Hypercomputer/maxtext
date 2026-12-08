@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 from maxtext.integration.vllm.convert_utils import (
     MOE_MLP_WEIGHTS,
+    MoEFusedLayout,
     _align_per_axis,
     _apply_dtype_cast,
     _bulk_align_and_unstack,
@@ -267,8 +268,7 @@ class WeightConverter:
       config: Any = None,
       trainer_config: Any = None,
       rollout_backend: str = "maxtext",
-      # Defaults to MoEFusedLayout.PER_SHARD_INTERLEAVE; resolved in the body
-      # because MoEFusedLayout is defined further down this module.
+      # None resolves to MoEFusedLayout.PER_SHARD_INTERLEAVE.
       moe_fused_layout: Optional[str] = None,
       allow_unused_source_keys: Tuple[str, ...] = (),
       debug: bool = False,
@@ -503,24 +503,6 @@ def _cast_target_free_floating_leaf(val: Any, target_dtype: Any, path: str) -> A
   if not jnp.issubdtype(val.dtype, jnp.floating):
     return val
   return _apply_dtype_cast(val, target_dtype, path)
-
-
-class MoEFusedLayout:
-  """How the rollout expects a pre-fused MoE `wi` kernel to be laid out.
-
-  `PER_SHARD_INTERLEAVE` places each tensor-parallel shard's gate chunk
-  immediately before its up chunk, zero-padding each chunk to the GMM_v2
-  lane requirement. `CONCAT` is a plain `[gate | up]` split on the last axis.
-
-  Which one is correct depends on how `moe.py` hands `wi` to the kernel: with
-  `prefuse_moe_weights=True` and `attention="vllm_rpa"` the kernel receives
-  `wi` untouched (moe.py:3100) rather than via the `wi[..., :n] / wi[..., n:]`
-  split (moe.py:3103), so the layout is the kernel's, not MaxText's. This is
-  resolved empirically -- see `validate_converter.py`.
-  """
-
-  PER_SHARD_INTERLEAVE = "per_shard_interleave"
-  CONCAT = "concat"
 
 
 @dataclasses.dataclass(frozen=True)

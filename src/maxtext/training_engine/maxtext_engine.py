@@ -65,11 +65,11 @@ from orbax.checkpoint import v1 as ocp
 # same situation. Real buffers are identified by their train step, so this cannot collide.
 EMPTY_METRICS_BUFFER_ID = -1
 
-# Where `nnx.split(TrainStateNNX(...))` puts the model's own state; verified, not assumed,
-# by `_check_pure_state_reusable`.
+# Key under which `nnx.split(TrainStateNNX(...))` stores the model's own state.
 _MODEL_STATE_KEY = "model"
 
-# Where the same split puts the `nnx.Optimizer`, including the optax state Zero-1 shards.
+# Key under which `nnx.split(TrainStateNNX(...))` stores the `nnx.Optimizer`, including optax
+# state sharded by Zero-1.
 _OPTIMIZER_STATE_KEY = "optimizer"
 
 # Memory kinds for `optimizer_memory_host_offload`: the optimizer state stays in pinned host
@@ -80,13 +80,6 @@ _DEVICE_MEMORY_KIND = "device"
 # The kernels an update is made of, in the order a step runs them. `compile_kernels()` is
 # keyed by these, and so is the ahead-of-time entry point in `maxtext_engine_compile`.
 KERNEL_NAMES = ("fwd_bwd", "accumulate", "update")
-
-_PURE_STATE_FALLBACK_WARNING = (
-    "Cannot keep the train state as a pure pytree across steps (%s), so every fwd_bwd and "
-    "update will re-walk the NNX module graph. That is correct but slow -- the two "
-    "`nnx.split` calls cost ~92 ms per step on an unrolled 28-layer qwen3-0.6b, against "
-    "~2 ms for the pure-state equivalent. Logged once per engine instance."
-)
 
 
 def _is_jax_dynamic(value: Any) -> bool:
@@ -179,25 +172,6 @@ _REPLICATED_BATCH_DIM_WARNING = (
     "computes the whole micro-batch, %dx the work a sharded one would do there. Results "
     "stay correct. If it was not deliberate -- a sequence-packed micro-batch is always "
     "size 1 and has no alternative -- make the micro-batch a multiple of the axis size."
-)
-
-_UNCOMPARABLE_SIGNATURE_WARNING = (
-    "Could not compare %s between fwd_bwd calls (%s), so the engine cannot tell whether "
-    "the compiled kernel is still valid and will recompile on EVERY fwd_bwd from now on. %s"
-)
-
-_UNCOMPARABLE_STATIC_HINT = (
-    "This happens when a `gen_model_input_fn` returns a fresh object each call that holds "
-    "an array -- a dataclass or SimpleNamespace whose `__eq__` then compares elementwise, "
-    "where `bool()` is ambiguous. (Reusing one instance is fine: comparison short-circuits "
-    "on identity.) Fix by returning arrays as top-level entries of the batch dict, so they "
-    "are traced rather than closed over, or by holding the config object fixed across calls."
-)
-
-_UNCOMPARABLE_STRUCTURE_HINT = (
-    "This is unexpected: the structural half is built from pytree treedefs, shapes and "
-    "dtypes, which compare cleanly. Recompilation stays correct, but the cost is now paid "
-    "every step, so this is worth reporting rather than living with."
 )
 
 
@@ -640,7 +614,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._compiled_fwd_only_signature: Any = None
     self._model_graphdef: Any = None
     self._state_graphdef: Any = None
-    self._signature_compare_warned: bool = False
     self._replicated_batch_warned: bool = False
     self._fwd_only_replicated_batch_warned: bool = False
     # Which parameters `trainable_parameters_mask` freezes, as a function of the parameter tree,
@@ -660,7 +633,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._params_pure: Any = None
     self._rest_pure: Any = None
     self._state_pure: Any = None
-    self._pure_state_warned: bool = False
     self._accumulated_grads: Any = None
     # Summed loss denominators behind `_accumulated_grads`, which are unreduced: this is the
     # divisor `update()` applies once.
@@ -991,17 +963,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._rest_pure = None
     self._state_pure = None
 
-  def _disable_pure_state(self, reason: str) -> None:
-    """Falls back to re-splitting the module graph on every step, saying so once."""
-    self._invalidate_pure_state()
-    self._freeze_mask = None
-    # Keep _uncast_grad_mask and _cast_uncast_grads intact: they are part of the
-    # compiled _fwd_bwd/_accumulate/_update kernel ABI, which remains active across
-    # pure-state fallback.
-    if not self._pure_state_warned:
-      self._pure_state_warned = True
-      logging.warning(_PURE_STATE_FALLBACK_WARNING, reason)
-
   @staticmethod
   def _with_model_state(state_pure: Any, model_pure: Any) -> Any:
     """Returns `state_pure` with its model subtree replaced by `model_pure`.
@@ -1020,50 +981,23 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     return nnx.State({**state_pure.raw_mapping, _OPTIMIZER_STATE_KEY: optimizer_pure.raw_mapping})
 
-  def _check_pure_state_reusable(self, state_pure: Any, params_pure: Any, rest_pure: Any) -> str | None:
-    """Returns why the pure state cannot be carried across steps, or None if it can.
-
-    The step path rebuilds the kernel's `state_pure` by dropping the model's state back into
-    `state_pure["model"]`, which only reproduces `nnx.split` if NNX put it there exactly
-    once. `TrainStateNNX` does under current Flax NNX, so this verifies the real
-    reconstruction and compares treedefs once per compile against a `jax.jit` `in_shardings`
-    mismatch that is hard to read back to its cause.
-
-    Returns:
-      `None` when the fast path is safe, else a short phrase naming what did not line up.
-    """
-    if not isinstance(state_pure, nnx.State) or _MODEL_STATE_KEY not in state_pure:
-      return f"the train state's pure form has no {_MODEL_STATE_KEY!r} entry"
-    if not hasattr(state_pure, "raw_mapping"):
-      return "this version of flax.nnx.State does not expose raw_mapping"
-    rebuilt = self._with_model_state(state_pure, nnx.merge_state(params_pure, rest_pure))
-    if jax.tree.structure(rebuilt) != jax.tree.structure(state_pure):
-      return f"state[{_MODEL_STATE_KEY!r}] is not the model's own state"
-    return None
-
   def _refresh_pure_state(self) -> None:
     """Re-reads the model and train state as pure `nnx.State`, and caches both.
 
-    Once per compile rather than once per step, which is the point: the two `nnx.split`
-    calls the step path used to make walked 1756 graph nodes for 92 ms of a 283 ms step on
-    an unrolled qwen3-0.6b, against 0.84 ms for `nnx.split_state` over the flat state.
-    Publication is unchanged -- `fwd_bwd` and `update` still `nnx.update` the live objects
-    where they always did, so `self.model` and `self.state` are never stale.
+    Splits once per compile instead of walking the NNX module graph on every step; `fwd_bwd`
+    and `update` still `nnx.update` the live objects so `self.model` and `self.state` stay
+    current.
     """
     state = self.state
-    self._state_graphdef, state_pure = nnx.split(state)
-    self._model_graphdef, params_pure, rest_pure = nnx.split(state.model, nnx.Param, ...)
-
-    reason = self._check_pure_state_reusable(state_pure, params_pure, rest_pure)
-    if reason is not None:
-      self._disable_pure_state(reason)
-      return
-    self._params_pure, self._rest_pure, self._state_pure = params_pure, rest_pure, state_pure
+    nnx.pop(state.model, nnx.Intermediate)
+    self._state_graphdef, self._state_pure = nnx.split(state)
+    self._model_graphdef, self._params_pure, self._rest_pure = nnx.split(state.model, nnx.Param, ...)
 
   def _read_model_pure(self, model: Any) -> tuple[Any, Any]:
     """Returns the model's `(params, rest)` pure state, from the cache when it is live."""
     if self._params_pure is not None:
       return self._params_pure, self._rest_pure
+    nnx.pop(model, nnx.Intermediate)
     self._model_graphdef, params, rest = nnx.split(model, nnx.Param, ...)
     return params, rest
 
@@ -1071,50 +1005,30 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """Returns the train state's pure form, from the cache when it is live."""
     if self._state_pure is not None:
       return self._state_pure
-    self._state_graphdef, state_pure = nnx.split(self.state)
+    state = self.state
+    nnx.pop(state.model, nnx.Intermediate)
+    self._state_graphdef, state_pure = nnx.split(state)
     return state_pure
 
   def _publish_model_rest(self, new_rest: Any) -> None:
     """Folds a fwd/bwd's updated non-parameter state into the cached train state.
 
-    Required, not an optimization: without it `update()` would see the *previous*
-    micro-batch's RNG counters and batch statistics. The structure is checked because
-    anything the forward pass `sow`s (`record_max_logits`, `distill_beta`, MTP) widens
-    `new_rest`, which would disagree with the shardings the kernel was compiled against.
+    Required so `update()` sees the current micro-batch's RNG counters and batch statistics.
     """
     if self._params_pure is None:
-      return
-    if jax.tree.structure(new_rest) != jax.tree.structure(self._rest_pure):
-      self._disable_pure_state("fwd_bwd returned a wider non-parameter state than the model was split into")
       return
     self._rest_pure = new_rest
     self._state_pure = self._with_model_state(self._state_pure, nnx.merge_state(self._params_pure, new_rest))
 
   def _publish_state(self, new_state_pure: Any) -> None:
-    """Adopts the update kernel's output as the cached state, re-deriving `(params, rest)`.
-
-    The re-derivation reads `.type` off leaves that survive `jax.jit` in the treedef; the
-    treedef comparison costs ~1 ms and turns a future NNX flattening change into a fallback
-    plus a warning rather than a pytree error inside a traced kernel. Correctness does not
-    hinge on it: `update()` has already written the state into the live NNX objects.
-    """
+    """Adopts the update kernel's output as the cached state, re-deriving `(params, rest)`."""
     if self._params_pure is None:
       return
-    if not isinstance(new_state_pure, nnx.State) or _MODEL_STATE_KEY not in new_state_pure:
-      self._disable_pure_state("the update kernel returned a state with no model entry")
-      return
-    params_pure, rest_pure = nnx.split_state(new_state_pure[_MODEL_STATE_KEY], nnx.Param, ...)
-    if jax.tree.structure(params_pure) != jax.tree.structure(self._params_pure):
-      self._disable_pure_state("the update kernel's output does not partition into the same parameters")
-      return
-    self._params_pure, self._rest_pure, self._state_pure = params_pure, rest_pure, new_state_pure
+    self._params_pure, self._rest_pure = nnx.split_state(new_state_pure[_MODEL_STATE_KEY], nnx.Param, ...)
+    self._state_pure = new_state_pure
 
   def _note_zero1_declined(self, reason: str) -> None:
-    """Says once that Zero-1 was asked for and not done, which used to happen in silence.
-
-    Nothing here is wrong when Zero-1 declines -- the run is correct, just without the
-    saving -- so this is a warning rather than an error, and once rather than per compile.
-    """
+    """Logs once per engine instance when Zero-1 is enabled in config but declined."""
     if self._config.shard_optimizer_over_data and not self._zero1_warned:
       self._zero1_warned = True
       logging.warning(_ZERO1_DECLINED_WARNING, reason)
@@ -1233,8 +1147,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     `tree` is a PyTree whose leaves match the parameters in path, shape and count; it can
     be the parameters or a gradient tree shaped like them. Cached in `_freeze_mask` once
-    compilation is requested, and cleared when the model or state is replaced or pure-state
-    caching is disabled.
+    compilation is requested, and cleared when the model or state is replaced.
     """
     if self._freeze_mask is not None:
       return self._freeze_mask
@@ -1294,6 +1207,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       else:
         # No adapter set: the loss is a MaxText one, called MaxText's way.
         out = loss_callable(mdl, self._config, b, None, None, is_train=True)
+      # Strip ephemeral `sow` intermediates so custom losses never widen `new_r` relative to `rest`.
+      nnx.pop(mdl, nnx.Intermediate)
       _, _, new_r = nnx.split(mdl, nnx.Param, ...)
 
       loss_out = _normalize_loss_output(out, self._has_aux)
@@ -1471,46 +1386,22 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     loss_out = _normalize_loss_output(out, self._has_aux)
     return loss_out.primary_loss, loss_out.aux_metrics
 
-  def _warn_uncomparable(self, what: str, hint: str, exc: Exception) -> None:
-    """Warns once per instance that a signature half could not be compared.
-
-    Once per instance rather than `logging.log_first_n`, which is keyed per call site and
-    process-wide: a second engine would never warn, and the warning would become
-    execution-order dependent in tests.
-    """
-    if self._signature_compare_warned:
-      return
-    self._signature_compare_warned = True
-    logging.warning(_UNCOMPARABLE_SIGNATURE_WARNING, what, exc, hint)
-
   def _needs_recompile(self, signature: Any, previous: Any) -> bool:
-    """Returns whether the compiled kernel is stale for `signature`.
-
-    An unanswerable comparison counts as stale. That is the right direction for
-    correctness -- reusing a kernel whose closed-over static arguments changed is a silently wrong
-    answer -- but it is not free: if the comparison always raises, this recompiles on
-    every call, forever. XLA's cache can mask that as nothing worse than a mysteriously
-    slow run, so the exception path says so out loud, once.
-
-    The two halves are compared separately so that report names the right culprit.
-    Comparing the signature as a whole would route a badly-behaved treedef or shape entry
-    into a message blaming the caller's static loss arguments.
-    """
+    """Returns whether the compiled kernel is stale for `signature`."""
     if previous is None:
       return True
-
-    try:
-      if bool(previous[:2] != signature[:2]):
-        return True
-    except Exception as exc:  # pylint: disable=broad-except
-      self._warn_uncomparable("batch structure", _UNCOMPARABLE_STRUCTURE_HINT, exc)
+    if previous[:2] != signature[:2]:
       return True
 
     try:
       return bool(previous[2] != signature[2])
-    except Exception as exc:  # pylint: disable=broad-except
-      self._warn_uncomparable("static loss arguments", _UNCOMPARABLE_STATIC_HINT, exc)
-      return True
+    except (TypeError, ValueError) as exc:
+      raise TypeError(
+          "Static loss arguments could not be compared for equality "
+          "(for example, a fresh container holding a JAX/NumPy array was returned as a static "
+          "argument). Pass arrays as top-level batch entries so they are traced, or reuse the "
+          "same config instance across steps."
+      ) from exc
 
   def _prepare_batch(self, payload: Any) -> Any:
     """Maps a payload to the inputs the loss function is called with."""
@@ -1797,7 +1688,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _compile_eval_for_batch(self, dynamic_batch: Any, static_batch: dict[str, Any]) -> None:
     """JIT-compiles the forward-only eval kernel for one batch structure."""
-    self._model_graphdef, params_pure, rest_pure = nnx.split(self._live_model(), nnx.Param, ...)
+    params_pure, rest_pure = self._read_model_pure(self._live_model())
 
     def kernel(params, rest, dynamic):
       batch = {**dynamic, **static_batch} if isinstance(dynamic, dict) else dynamic
@@ -2168,7 +2059,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     model = self._live_model()
     batch = self._prepare_batch(payload)
 
-    self._model_graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+    params, rest = self._read_model_pure(model)
 
     # Wait for previous computations to finish before dispatching the next one to TPU.
     self._throttler.wait_for_next()

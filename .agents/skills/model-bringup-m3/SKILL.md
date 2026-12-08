@@ -88,6 +88,7 @@ class FamilySharding(Sharding):
 ```
 
 - **Non-divisible `vocab_size` guard:** Odd vocabularies (e.g., `49155`) leave `"vocab"` replicated (`None`) when `vocab_size % tp_size != 0` while still sharding `embed_tokens` `(V, H)` along `"embed"` (`("fsdp", "expert")`).
+- **Attention & Custom Kernels (`src/maxtext/m3/README.md`):** Use `m3.core.kernels.attention_from_config(config, sharding, mesh=mesh)` (`AttentionKernel`) for standard attention. Place model-specific kernels in a sibling module inside `src/maxtext/m3/models/<family>/` following `core/kernels.py` / `core/moe.py` conventions: frozen init-time sharding descriptor, module-level `@jax.custom_vjp`, shard-agnostic inner kernel always wrapped in `jax.shard_map` on multi-device meshes, `m3.core.kernels` mesh helpers (`resolve_mesh_axes`, `mesh_axis_size`, `normalize_broadcast_spec`, `ensure_explicit_spec`), and fail-fast layout validation.
 - **2-D+ Weight Coverage:** Every 2-D+ weight (`>= 256` unstacked elements) must shard across at least one active axis on `(data=1, fsdp=2, tensor=2, expert=1)` (store router kernel as `(hidden_size, num_experts)` on `("embed", None)`).
 - **MoE Layout & Zero-All-Gather Dispatch (`FSDP >= 1, TP >= 1, EP >= 1`):**
   - Store `gate_up_proj` as 4-D `(E, H, 2, I)` (`("experts", "embed_exp", None, "mlp")`) so gate `[:, :, 0, :]` and up `[:, :, 1, :]` slice the replicated size-2 axis; store `down_proj` as 3-D `(E, I, H)` (`("experts", "mlp", "embed_exp")`).

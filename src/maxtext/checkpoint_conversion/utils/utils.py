@@ -19,6 +19,7 @@ import gc
 import io
 import logging
 import os
+import struct
 import tempfile
 import time
 import json
@@ -917,7 +918,8 @@ def load_orbax_checkpoint(config) -> dict:
     """Create restore args for unsharded restoration, preserving fp32 state when weight_dtype is bfloat16."""
     if hasattr(tree_metadata, "shape"):
       restore_dtype = None
-      if hasattr(tree_metadata, "dtype") and tree_metadata.dtype is not None:
+      raw_dtype = tree_metadata.dtype if hasattr(tree_metadata, "dtype") else None
+      if isinstance(raw_dtype, (np.dtype, jnp.dtype, type, str)):
         try:
           orig_dtype = jnp.dtype(tree_metadata.dtype)
           weight_dtype = getattr(config, "weight_dtype", None)
@@ -929,7 +931,7 @@ def load_orbax_checkpoint(config) -> dict:
             restore_dtype = jnp.dtype(getattr(target_dtype, "value", target_dtype))
           else:
             restore_dtype = orig_dtype
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
           restore_dtype = None
       return ocp.ArrayRestoreArgs(
           sharding=jax.sharding.NamedSharding(single_device_mesh, jax.sharding.PartitionSpec()),
@@ -1156,11 +1158,12 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     model_classes = [Qwen3OmniMoeForConditionalGeneration]
   # 2. For all other models, use AutoModel cascade logic
   else:
-    from transformers import AutoModel  # pylint: disable=import-outside-toplevel
+    from transformers import AutoModel, AutoModelForImageTextToText  # pylint: disable=import-outside-toplevel
     # Fallback cascade:
     # 1. AutoModelForCausalLM (Standard text-only LLMs)
-    # 2. Base AutoModel (Final fallback)
-    model_classes = [AutoModelForCausalLM, AutoModel]
+    # 2. AutoModelForImageTextToText (Multimodal VLMs with LM head, e.g. Muse-Spark)
+    # 3. Base AutoModel (Final fallback)
+    model_classes = [AutoModelForCausalLM, AutoModelForImageTextToText, AutoModel]
 
   # Note: transformers deprecates `torch_dtype` in favor of standard `dtype` in model loading
   last_exception = None
@@ -1179,6 +1182,41 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     raise ValueError(error_message) from last_exception
 
   return hf_model.state_dict()
+
+
+_RAW_SAFETENSORS_DTYPES = {
+    "BOOL": np.bool_,
+    "U8": np.uint8,
+    "I8": np.int8,
+    "I16": np.int16,
+    "U16": np.uint16,
+    "I32": np.int32,
+    "U32": np.uint32,
+    "I64": np.int64,
+    "U64": np.uint64,
+    "F16": np.float16,
+    "BF16": jnp.bfloat16,
+    "F32": np.float32,
+    "F64": np.float64,
+    "F8_E4M3": jnp.float8_e4m3fn,
+    "F8_E5M2": jnp.float8_e5m2,
+    "F8_E8M0": jnp.float8_e8m0fnu,
+}
+
+
+def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str) -> np.ndarray:
+  """Reads a single SafeTensors entry directly into a NumPy array without requiring PyTorch."""
+  with open(ckpt_path, "rb") as sf:
+    header_len = struct.unpack("<Q", sf.read(8))[0]
+    header = json.loads(sf.read(header_len))
+    if key not in header:
+      raise KeyError(f"Key {key!r} not found in {ckpt_path}")
+    entry = header[key]
+    np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[entry["dtype"]])
+    begin, end = entry["data_offsets"]
+    sf.seek(8 + header_len + begin)
+    raw_bytes = sf.read(end - begin)
+  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(tuple(entry["shape"])).copy()
 
 
 def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="pt"):
@@ -1205,7 +1243,10 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   for ckpt_path in tqdm(ckpt_paths, total=len(ckpt_paths)):
     with safe_open(ckpt_path, framework=framework, device="cpu") as f:
       for key in f.keys():
-        hf_state_dict[key] = f.get_tensor(key)
+        try:
+          hf_state_dict[key] = f.get_tensor(key)
+        except (AttributeError, TypeError):
+          hf_state_dict[key] = read_safetensor_slice(ckpt_path, key)
   return hf_state_dict
 
 

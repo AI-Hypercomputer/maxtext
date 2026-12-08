@@ -115,7 +115,6 @@ class DecodeTests(unittest.TestCase):
           "base_emb_dim=128",
           "base_moe_mlp_dim=128",
           "tokenizer_type=huggingface",
-          f"hf_access_token={os.environ.get('HF_TOKEN', '')}",
           "tokenizer_path=deepseek-ai/DeepSeek-V3.2-Exp",
           "scan_layers=False",
           "attention=dot_product",
@@ -218,7 +217,6 @@ class DecodeTests(unittest.TestCase):
 
   @pytest.mark.tpu_only
   @pytest.mark.scheduled_only
-  @pytest.mark.skip(reason="Fail due to JAX upgrade, tracked in b/504459487.")
   def test_tpu_deepseek32(self):
     decode_main(DecodeTests.CONFIGS["deepseek32"])
 

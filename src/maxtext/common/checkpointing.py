@@ -24,7 +24,6 @@ from typing import Any
 
 from etils import epath
 from flax import nnx
-from flax.nnx import variablelib
 from flax import struct
 
 
@@ -39,6 +38,7 @@ from maxtext.common.goodput import get_goodput_job_name
 from maxtext.common import grain_utility
 from maxtext.common import snapshotting
 from maxtext.common import train_state_nnx
+from maxtext.common.common_types import variable_collection_name
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline import synthetic_data_processing
 from maxtext.layers import quantizations
@@ -1161,6 +1161,7 @@ def load_params_from_path(
       )
 
   aliased_collections = {}
+  aux_collections = {}
   if restore_key in ("model_params", "model"):
     params_collection = want
   elif is_nnx and restore_key == "params":
@@ -1176,7 +1177,7 @@ def load_params_from_path(
     collection_leaves = collections.defaultdict(dict)
     for path_tuple, leaf in nnx.to_flat_state(abstract_unboxed_params):
       if isinstance(leaf, nnx.Variable):
-        col = variablelib.variable_name_from_type(leaf.type, allow_register=True)
+        col = variable_collection_name(leaf.type)
         val = leaf.get_value() if hasattr(leaf, "get_value") else leaf
       else:
         col = "params"
@@ -1204,11 +1205,14 @@ def load_params_from_path(
     # Anything the checkpoint is KNOWN not to hold genuinely is not there; keep dropping it
     # so Orbax's partial_load does not hand back unmaterialized leaves. When the collection
     # set is unknown, request everything and let the post-load mismatch check adjudicate.
-    params_collection = {
+    # Train-state checkpoints keep non-Param NNX variables (e.g. the MoE router bias, `MoEBiasVar`)
+    # under `nnx_aux/model/...` instead of `params/<collection>/...`; those are fetched from there below.
+    aux_collections = {
         col: tree
         for col, tree in params_collection.items()
-        if stored_collections is None or col in stored_collections or col == "params"
+        if stored_collections is not None and col not in stored_collections and col != "params"
     }
+    params_collection = {col: tree for col, tree in params_collection.items() if col not in aux_collections}
   else:
     # Only reachable when `is_nnx` is False: `restore_key` is normalized to one of three
     # values above, and the preceding branches claim both the non-"params" keys and every
@@ -1230,6 +1234,14 @@ def load_params_from_path(
       enable_single_replica_ckpt_restoring=enable_single_replica_ckpt_restoring,
       colocated_python_checkpointing=colocated_python_checkpointing,
   )
+  stored_aux = stored.get("nnx_aux") if isinstance(stored, dict) else None
+  load_request = {restore_key: params_collection}
+  if aux_collections and isinstance(stored_aux, dict) and isinstance(stored_aux.get("model"), dict):
+    aux_want = {}
+    for col_tree in aux_collections.values():
+      aux_want = _deep_merge_dicts(aux_want, col_tree)
+    load_request["nnx_aux"] = {"model": aux_want}
+
   # Dispatch on the on-disk layout instead of assuming a step root: callers pass step roots,
   # v0-style pytree dirs (normalized above), and v0 flat params-only checkpoints
   # (save_params_to_path wrote the pytree directly at the directory).
@@ -1254,7 +1266,7 @@ def load_params_from_path(
       _raise_weight_problems(_weight_mismatches(want, stored_collection, check_missing=False))
     restored = ocp.load(
         path,
-        {restore_key: params_collection},
+        load_request,
         checkpointable_name=checkpointable_name,  # pyrefly: ignore[bad-argument-type]
     )
   restored_collection = restored[restore_key]  # pyrefly: ignore[bad-index]
@@ -1289,6 +1301,10 @@ def load_params_from_path(
     # remaining weights up a level, so the mismatch check reports the entire model
     # as missing. Only the NNX branch above needs per-collection flattening.
     restored_weights = restored_collection
+
+  if "nnx_aux" in load_request:
+    restored_weights = _deep_merge_dicts(restored_weights, restored["nnx_aux"]["model"])  # pyrefly: ignore[bad-index]
+    max_logging.log(f"Loaded collections {sorted(aux_collections)} from nnx_aux/model of {path}")
 
   # Convert the restored 3D/4D routed-expert weights to the flat layout the model expects.
   for wpath, (flat_sds, stored_sds) in flat_moe_plan.items():
@@ -1524,7 +1540,9 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
   elif config:
     # Save in the Linen on-disk layout so NNX and Linen checkpoints are interchangeable.
     if isinstance(state, nnx.State):
-      state = train_state_nnx.to_checkpoint_dict(state)
+      # Full-state resume already restores custom non-Param model variables (e.g. `MoEBiasVar`) from
+      # `nnx_aux`; `to_checkpoint_dict_for_save` also mirrors them under `params/<col>` for params-only loaders.
+      state = train_state_nnx.to_checkpoint_dict_for_save(state)
 
   if config and getattr(config, "enable_checkpointing", False):
     if (

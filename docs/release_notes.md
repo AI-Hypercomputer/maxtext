@@ -22,14 +22,20 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 ## Unreleased
 
-**Last Updated**: 5c79cad4a
+**Last Updated**: 5143fb803
 
 <!-- Add new unreleased changes below this line -->
+
+## Releases
+
+### v0.2.7
 
 #### Changes
 
 ##### Models
 
+- **DeepSeek-V4.1-Flash (Text) Architecture**: Added the DeepSeek-V4.1-Flash text backbone (`deepseek4.1-flash.yml` and `deepseek4.1-flash-mini.yml`) featuring 4-stream hyper-connections (`hc=4`), dedicated attention and Engram layers, HuggingFace parameter mappings, and on-the-fly FP8/FP4 checkpoint loading.
+- **Wan 2.1 I2V 14B 480P Architecture**: Brought up the Wan 2.1 I2V 14B 480P image-to-video model (`wan2.1-i2v-14b-480p.yml`) in MaxText-M3, adding `image_encoder_wan.py` alongside checkpoint conversion and pipeline updates.
 - **GLM-5.2 and GLM-5.1 Architecture & Native IndexShare**: Onboarded the 744B (78-layer: 3 dense + 75 MoE) GLM-5.1 and GLM-5.2 model architectures (`GlmMoeDsaForCausalLM`, `DecoderBlockType.GLM5`) with cross-layer Multi-Head Latent Attention (MLA) IndexShare (`use_index_share`, `index_share_pattern`, `prune_shared_indexers`), multi-layer KL distillation for donor indexers, `MoEBiasVar` routed bias tracking, bidirectional HuggingFace SafeTensors and Orbax checkpoint conversion, parameter-only checkpoint generation, and model documentation ([convert checkpoint](https://maxtext.readthedocs.io/en/latest/guides/checkpointing_solutions/convert_checkpoint.html), [models](https://maxtext.readthedocs.io/en/latest/reference/models.html), [glm5](https://maxtext.readthedocs.io/en/latest/reference/models/glm5.html)).
 - **Gemma 4 26B MoE Optimizations**: Optimized Gemma 4 26B MoE training on TPU by sharding `Gemma4MoE.pre_forward_scale_2` on the `norm` axis to eliminate per-layer 1D all-reduces, implementing direct split-half RoPE in embeddings, adding a custom VJP for `_split_gate_up` to concatenate gate and up half-gradients in a single step, and introducing `moe_unsliced_prefused_wi` to pass fused `wi` across `shard_map` as a single operand and eliminate an all-gather per layer.
 - **Hy4 Explicit Sharding & FSDP Weight Prefetch**: Enabled explicit sharding (`shard_mode=explicit`) and FSDP weight prefetch with deferred backward reduce-scatter for the Hy4 decoder, resolving sharding mismatches across Hy4 layers and dot-product attention with learnable attention sinks.
@@ -40,6 +46,9 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 ##### Pre-Training
 
+- **M3 Diffusion Training Loop for Wan 2.x**: Added the M3 diffusion training loop (`src/maxtext/m3/train/loop_diffusers.py`) with flow-matching loss, AdamW optimization, per-layer `nnx.remat`, synthetic and TFRecord latent inputs, and the `wan2.1-t2v-1.3b.yml` configuration.
+- **GatedDeltaNet Chunk Rule Optimization**: Optimized the GatedDeltaNet (GDN) chunk rule with block-doubling VJP and head-repeat elimination.
+- **Cross-Entropy `bfloat16` Logits Residual & Stochastic Rounding**: Added `ce_bf16_logits_residual` (and `residual_dtype` on `cross_entropy_with_logits`) to save model-dtype logits for the cross-entropy backward pass, and added `param_update_stochastic_rounding` to preserve small optimizer updates on `bfloat16` weights without an fp32 master copy.
 - **Tokamax GatedDeltaNet Adapter & Optimizations**: Added the Tokamax GatedDeltaNet adapter (`use_tokamax_gdn`) for `qwen3_next` and `qwen3_5` to dispatch chunked GDN recurrence onto Mosaic TPU kernels across auto and explicit sharding, and unlocked configurable chunk sizes up to 128, two-pass bfloat16 computation (`gdn_two_pass_bf16`), multi-document sequence packing, and sequence-mode context parallelism (`cp_size > 2`).
 - **DeepSeek-V4 Two-Pass CSA Indexer Teacher**: Added an opt-in two-pass unchunked teacher (`csa_teacher_two_pass`) in `calculate_csa_indexer_loss` that computes logsumexp and recomputes softmax exponentiation from bfloat16 scores across passes with an intermediate optimization barrier, avoiding large 4-D float32 probability allocations and loop-invariant mask broadcasts during scanned layer execution.
 - **Bidirectional Full Attention on TPU Ulysses Context Parallelism**: Enabled non-causal bidirectional full attention (`attention_type="full"`) on TPU Ulysses context parallelism meshes, constructed Tokamax `FullMask` on the Ulysses Splash attention path for bidirectional and packed-segment sequences, protected causal pre-training objectives from label leakage, and updated non-causal FLOPs accounting ([sharding](https://maxtext.readthedocs.io/en/latest/guides/optimization/sharding.html)).
@@ -54,6 +63,9 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 ##### Post-Training
 
+- **Ming Thinker Audio SFT**: Added speech + text to text supervised fine-tuning (SFT) for the Ming thinker (`sft-audio-gigaspeech.yml`), including a Grain Parquet audio preprocessing branch (`train_audio_column`, `eval_audio_column`, `audio_max_mel_frames`), dummy audio batch sizing, and `nnx_aux`/`model` checkpoint restoration.
+- **Weight Sync & Weight Planner Enhancements**: Added a sampler weight spec check before Raiden bind, JIT-cached non-identity target-free conversion groups in `MaxTextToMaxTextConverter.convert_streaming`, and replaced per-step `gc.collect()` calls during Raiden buffer purging with explicit `.delete()` of unaliased staged `jax.Array` buffers.
+- **vLLM Scanned Checkpoint Layout Auto-Detection**: Added automatic scanned checkpoint layout detection to `scanned_checkpoint_loader` along with fixes for padded MoE restoration and unsharded pre-fused `wi` splitting.
 - **Weight Planner Infrastructure & Layout Metadata**: Introduced weight layout metadata structures and leaf name flattening in `maxtext.weights.layout` as part of the consolidated weight conversion package, and added the `use_weight_planner` and `weight_sync_manifest_check` configuration flags with validation across training and RL configs.
 - **Tunix Post-Training Dependency Update**: Updated the `google-tunix` post-training dependency pin to commit `21fa70f92a` (version 0.1.9) in `post_train_github_deps.txt`, relaxing JAX version bounds and enabling `grpo_loss_fn` to read the sampler.
 - **Tunix Post-Training Sharding & CP Validation**: Explicitly rejected load-balanced context parallelism in non-SFT post-training workflows (`train_dpo`, `train_rl`, `train_distill`, and `save_top_k_teacher_logits`) to prevent token misalignment, and passed 2D mesh weight sharding directly to Tunix.
@@ -69,6 +81,13 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 ##### Performance
 
+- **Shared M3 MoE Executor & Dropless EP Overflow Buffer**: Added the shared `MoEExecutor` (`src/maxtext/m3/core/moe.py`) supporting `dense`, `ragged_dot`, `gmm_v2`, and `tokamax` backends with EP/TP `ragged_all_to_all` dispatch/combine and zero expert-weight all-gather, adopted it for Qwen3.8, GraniteMoE, and multi-rank EP GLM-5.3, and added a capacity-bounded multi-round dropless MoE EP overflow buffer (`moe_dropless_buffer_factor`).
+- **SparseCore MoE Gather-Reduce, Custom Remat, & Scale Folding**: Added `moe_sc_gather_reduce` (default off) to gather tokens directly into expert order and run top-k sums (`num_experts_per_tok` in 1, 2, 4, or 8) on the TPU v7x SparseCore gather-reduce kernel, added the `moe_routed_output` custom-remat tensor in `RoutedMoE` for `remat_policy=custom`, and added `moe_fold_expert_scale_into_wo` (default off) for Gemma 4 `sparse_matmul` training to fold `per_expert_scale` into sharded `wo` once instead of per token.
+- **MoE FP8 Replication & Unpermute Alignment**: Wired dynamic and static FP8 replication into `RoutedMoE`, and enabled transposed MoE combine in `RoutedMoE.unpermute` whenever `num_experts_per_tok % 8 != 0` to keep `tokens` sublane-aligned on pure-FSDP runs.
+- **Sharded Muon Optimizer Enhancements**: Added the opt-in `muon_per_head_qkv` flag for independent per-head Muon orthogonalization on attention QKV projections, selected the minimal subset of matrix mesh axes for Muon batch all-to-all (`_select_minimal_matrix_axes`), and grouped compatible padded 3D Muon leaves across the parameter tree before batch all-to-all (`pack_compatible_tensors`).
+- **Rematerialization & FSDP Prefetch Intermediate Propagation**: Added M3 rematerialization, hybrid loop barriers, and activation savepoints; added `scan_remat_prevent_cse` to set `prevent_cse=True` on scanned decoder layer `jax.checkpoint` regions; and propagated sown `nnx.Intermediate` state through `fsdp_prefetch` when `propagate_intermediates=True` ([fsdp prefetch](https://maxtext.readthedocs.io/en/latest/guides/optimization/fsdp_prefetch.html)).
+- **GPU Collective Overlap Priority Scheduling**: Added priority scheduling to `gpu_collective_overlap_pass.py` so high-priority ops are preserved during latency-hiding scheduling, and updated instruction matching for XLA module fingerprint prefixes.
+- **Single-Trace AOT Abstract State Initialization**: Added `get_abstract_state_nnx_with_graphdef` so `train_compile.get_shaped_inputs` obtains `abstract_state`, annotations, shardings, and `graphdef` in a single `nnx.eval_shape` trace without redundant model init tracing.
 - **Ring-of-Experts Chunk Pipeline Schedules & Row-Major Reduce-Scatter**: Added opt-in Ring-of-Experts chunk scheduling modes (`moe_ring_pipeline_mode="combine_per_chunk"` and `"software_pipeline"`) to overlap SparseCore token all-gathers and combine reduce-scatters with TensorCore expert GEMMs without backward optimization barriers, added forward-only row-major reduce-scatter layout constraints (`ring_of_experts_row_major_reduce_scatter=True`) to avoid layout transpose copies, preserved chunk ordering across remat policies, and guarded pipelining against runtime `moe_chunk_barrier` overrides.
 - **MoE Compacted Fallback Capacity & Packed RoE Routing Gather**: Added `moe_fallback_topk_capacity` to compact tokens requiring router fallback under router replay into bounded rows and skip full `top_k` on forced and padding tokens, added `moe_roe_packed_routing_gather` to route local tokens once and all-gather routing state as a single tensor across the EP group under Ring-of-Experts, and aligned `token_mask` partitioning in `RoutedMoE.sparse_matmul`.
 - **M3 Sub-8-bit & Microscaling (MX) Quantization**: Added int4, fp4, and OCP Microscaling (MX) quantization recipes (`jax_mxfp8` and `jax_mxfp4`) in `src/maxtext/m3/infra/quantization.py`.
@@ -94,6 +113,8 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 ##### Checkpointing / Goodput
 
+- **Dynamic SafeTensors Peak HBM Reduction**: Stacked composite leaves one by one and joined reshard slices in pairs during `safetensors_dynamic` in-memory transforms to lower peak HBM usage on large scanned MoE models.
+- **Orbax `MultiprocessingOptions` in `MaxTextTrainingEngine`**: Accepted Orbax `MultiprocessingOptions` in `MaxTextTrainingEngine` checkpointing to support saving and restoring checkpoints from a subset of JAX processes (such as trainer ranks sharing a distributed world with rollout ranks).
 - **Colocated Python Checkpointing for Pathways**: Enabled `colocated_python_checkpointing` in the training engine's `CheckpointManager` on Pathways, allowing worker host sidecars to read and write OCDBT and Zarr3 checkpoints directly with worker memory budgets (`checkpoint_storage_device_host_concurrent_gb`) and preserving host-offloaded optimizer leaves on restore.
 - **Elastic Training Retry Policy Migration**: Migrated the Pathways elastic training runner to pass `retry_policy=manager.ElasticRetryLimit(config.elastic_max_retries)` when invoking `Manager.elastic_retry`, replacing the deprecated `max_retries` argument while preserving existing retry behavior.
 - **Dynamic SafeTensors Streaming & Checkpoint Loading**: Added multi-layer streaming and grouped small-tensor host reads for `safetensors_dynamic` loading, supported DeepSeek-V4 checkpoint structures, added padded row reads with `F8_E8M0` scale parsing and quantization configurations in `SafetensorsReader`, gated dynamic streaming behind an opt-in flag while defaulting to the Orbax loader, and added documentation guides ([checkpointing solutions](https://maxtext.readthedocs.io/en/latest/guides/checkpointing_solutions.html), [safetensors dynamic](https://maxtext.readthedocs.io/en/latest/guides/checkpointing_solutions/safetensors_dynamic.html)).
@@ -106,6 +127,9 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 ##### Usability
 
+- **Automatic XProf Pipeline Stage Profiling**: Added automatic in-place XProf pipeline stage profiling and an extensible trace lens whenever SPMD pipeline parallelism (`PP > 1`) runs with `profiler=xplane` ([xprof user guide](https://maxtext.readthedocs.io/en/latest/guides/monitoring_and_debugging/xprof_user_guide.html), [optimization](https://maxtext.readthedocs.io/en/latest/guides/optimization.html), [pipeline parallelism profiling](https://maxtext.readthedocs.io/en/latest/guides/optimization/pipeline_parallelism_profiling.html)).
+- **M3 Performance & Memory Parity Harness**: Added `src/maxtext/m3/train/perf_parity.py` to benchmark M3 performance and memory parity against legacy MaxText.
+- **Dependency Floor Updates**: Raised version floors to `grain>=0.2.19` and `tokamax>=0.0.18` (for TPU), and required `tpu-info>=0.14.2` in TPU post-training dependencies to avoid `tpu_info.cli` import conflicts.
 - **CPU Checkpoint Conversion Scripts & Tutorials**: Moved end-to-end checkpoint conversion scripts from TPU test suites to CPU (`tests/end_to_end/cpu`), enabling shared execution across TPU and GPU workflows, and updated post-training tutorials ([convert checkpoint](https://maxtext.readthedocs.io/en/latest/guides/checkpointing_solutions/convert_checkpoint.html), [rl gemma4 26b](https://maxtext.readthedocs.io/en/latest/tutorials/posttraining/rl_gemma4_26b.html), [rl qwen3 30b](https://maxtext.readthedocs.io/en/latest/tutorials/posttraining/rl_qwen3_30b.html)).
 - **Grain Memory-Mapped Dataset Mixture Resource Budgeting**: Partitioned `grain_num_threads` and `grain_prefetch_buffer_size` across memory-mapped (`mmap`) dataset mixture components in `get_mmap_dataset` proportional to normalized component weights, preventing host memory exhaustion and thread oversubscription.
 - **Cached Dependencies Container Image Builds**: Documented building and using cached dependencies-only container images for faster local and reproducible MaxText container builds ([build maxtext](https://maxtext.readthedocs.io/en/latest/tutorials/build_maxtext.html)).
@@ -116,6 +140,14 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 #### Bug Fixes
 
+- Fixed packed sequence masking (`NO_MASK`, `PADDING`, `CAUSAL`, `PADDING_CAUSAL`) and pre-Hopper fallback to dot-product attention in cuDNN JAX attention (`cudnn_flash_jax`), and lifted the `AttentionType.FULL` guard.
+- Fixed NaN losses in block-masked flash attention for query rows with no key in an active tile under sparse-indexer context-parallel attention.
+- Fixed unbatched evaluation iterators when `grain_use_elastic_iterator=True` by scoping elastic iterator handling to training and fixing post-resize integer local batch sizing with `eval_per_device_batch_size`.
+- Fixed silent 2D weight gradient corruption on pinned SparseCore FSDP reduce-scatter by reshaping tensors whose per-core scattered dimension is not divisible by 8.
+- Fixed `from_pretrained` warm-start failures (`load_parameters_path`) from OCDBT or Zarr3 checkpoints when `ENABLE_PATHWAYS_PERSISTENCE=1` forces Zarr v2 for training saves, by detecting the on-disk checkpoint format and using a checkpointer-scoped handler without mutating the global Pathways registry.
+- Fixed DeepSeek-V4 rematerialization initialization with Qwix FP8 using `disable_quant_stats_update`.
+- Stabilized DeepSeek-V4 train state routing bias dtypes to prevent step-1 recompilation and retained unused train-state inputs so overwritten Qwix FP8 statistics remain eligible for buffer donation.
+- Disabled Qwix interception inside upstream Tokamax `gmm_v2`/`tgmm_v2` and JIT fuser routes via `@quantizations.without_qwix_interception`.
 - Fixed missing beginning-of-sequence (`<bos>`) tokens in text decode prompts for models whose tokenizer includes a chat template when `use_chat_template=False`.
 - Pointed the emergency checkpoint manager's replica axis index at the `data` mesh axis so emergency checkpointing triggers as expected when `diloco` is active.
 - Fixed single-controller Pathways host memory exhaustion during warm-start checkpoint loads via `load_parameters_path` in `from_pretrained` by registering checkpointer-scoped Pathways array handlers for Zarr v2 checkpoints.
@@ -141,10 +173,9 @@ MaxText is [available in PyPI](https://pypi.org/project/maxtext/) and can be ins
 
 #### Deprecations
 
+- Deprecated the forked `gmm_v2` and `tgmm_v2` Pallas Mosaic TPU kernels (`pallas_mosaic_tpu_v2_gmm_kernel.py` and `pallas_mosaic_tpu_v2_tgmm_kernel.py`) in favor of upstream Tokamax.
 - Removed complex floating-point dtype support from the sharded Muon optimizer in favor of standard real dtypes.
 - Migrated all uses of `pltpu.emit_pipeline*` to explicit indices in Pallas Mosaic TPU kernels ahead of deprecating implicit program grid indexing.
-
-## Releases
 
 ### v0.2.6
 

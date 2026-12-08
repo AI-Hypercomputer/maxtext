@@ -26,7 +26,9 @@ fields consumed by `maxtext.optimizers.optimizers.get_optimizer`,
 `gradient_clipping_threshold`, `init_weights_seed`, the precision fields
 `matmul_precision` and `quantization`, the mesh and sharding fields consumed
 by `maxtext.m3.core.sharding.mesh_from_config` and `sharding_from_config`
-(`ici_*_parallelism`, `dcn_*_parallelism`, `shard_mode`),
+(`ici_*_parallelism`, `dcn_*_parallelism`, `shard_mode`), the pipeline fields
+consumed by `maxtext.m3.infra.pipeline.schedule_from_config` when the mesh has
+more than one `stage` (`num_pipeline_microbatches`, `num_pipeline_repeats`, ...),
 and the profiler fields consumed by `maxtext.common.profiler.Profiler`
 (`profiler`, `skip_first_n_steps_for_profiler`, `profiler_steps`, ...). The
 trace is written under `config.tensorboard_dir`. `gradient_accumulation_steps > 1`,
@@ -36,11 +38,11 @@ over the mesh are rejected rather than emulated.
 `setup_model` is where infrastructure is composed, in the order every m3
 driver follows:
 
-    construct -> scan -> remat -> quantize -> named scopes -> optimizer -> host offload
+    construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer
 
 Each transform is a function from `maxtext.m3.infra`. Named scopes always
-apply; the others read one config field and are a no-op when that field is
-off. Models never see any of it.
+apply; the others read one config field (the mesh's `stage` axis, for the
+pipeline) and are a no-op when that field is off. Models never see any of it.
 
 Precision follows legacy MaxText: `weight_dtype` (float32 master weights)
 and `dtype` (bfloat16 compute) are applied by the model at construction;
@@ -68,7 +70,9 @@ Example (CPU or TPU)::
 """
 
 from collections.abc import Sequence
+import enum
 import functools
+from typing import Any
 import math
 import time
 
@@ -92,6 +96,8 @@ from maxtext.m3.core.sharding import (
     project_spec_to_mesh,
     sharding_from_config,
 )
+from maxtext.m3.infra import offload as m3_offload
+from maxtext.m3.infra import pipeline as m3_pipeline
 from maxtext.m3.infra import quantization
 from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.infra import scan as m3_scan
@@ -101,9 +107,9 @@ from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 
 
-def make_optimizer(config) -> optax.GradientTransformation:
+def make_optimizer(config, model=None) -> optax.GradientTransformation:
   """`optimizers.get_optimizer` plus global-norm clipping, which it leaves to the caller."""
-  tx = optimizers.get_optimizer(config, config.learning_rate)
+  tx = optimizers.get_optimizer(config, config.learning_rate, model)
   if config.gradient_clipping_threshold > 0:
     return optax.chain(optax.clip_by_global_norm(config.gradient_clipping_threshold), tx)
   return tx
@@ -114,14 +120,17 @@ def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[n
 
   Must run inside `jax.set_mesh(mesh)`. The model places its parameters from
   `sharding` (or its own default strategy when `sharding` is `None`) as it is
-  constructed. Scan comes before quantization, which records module paths and
-  so must see the final structure; quantization traces one forward pass of the
-  training shape. Named scopes come after both: they only label ops, and scan
-  needs identical layer classes. The optimizer comes last, as it must see the
-  final model.
+  constructed. The pipeline comes first: it groups the layers into stages,
+  scanning each stage's layers itself when `scan_layers` is set, so scan has
+  nothing left to do after it. Scan and remat come before quantization, which
+  records module paths and so must see the final structure; quantization traces
+  one forward pass of the training shape. Named scopes come after all of them:
+  they only label ops, and pipeline and scan need identical layer classes. The
+  optimizer comes last, as it must see the final model.
   """
   create_kw = {"sharding": sharding} if sharding is not None else {}
   model = m3_models.create_model(config, mesh, rngs=nnx.Rngs(config.init_weights_seed), **create_kw)
+  model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=getattr(model, "sharding", None) or sharding)
   model = m3_scan.maybe_apply_scan(model, config)
   model = m3_remat.maybe_apply_remat(model, config)
   sharding_obj = sharding or sharding_from_config(config)
@@ -133,7 +142,8 @@ def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[n
     )
   model = quantization.maybe_quantize(model, config, *quantization.example_inputs(config))
   model = add_named_scopes(model)
-  optimizer = nnx.Optimizer(model, make_optimizer(config), wrt=nnx.Param)
+  model = m3_offload.maybe_offload_parameters(model, config)
+  optimizer = m3_offload.make_optimizer(model, make_optimizer(config, model), config)
   return model, optimizer
 
 
@@ -220,12 +230,32 @@ def train_step(model: nnx.Module, optimizer: nnx.Optimizer, batch: dict[str, jax
   return loss
 
 
-def _log_step(step: int, loss: jax.Array, last_done: float, tokens_per_step: int) -> tuple[float, float]:
-  """Blocks until `step` finishes, logs it, and returns its loss and completion time."""
+get_device_hbm_stats = m3_offload.get_device_hbm_stats
+
+
+def _log_step(
+    step: int,
+    loss: jax.Array,
+    last_done: float,
+    tokens_per_step: int,
+    *,
+    device: Any = None,
+) -> tuple[float, float]:
+  """Blocks until `step` finishes, logs it (with TPU HBM stats when available), and returns `(loss, done)`."""
   loss = float(loss)
   done = time.perf_counter()
   step_time = done - last_done
-  max_logging.log(f"step {step}: loss {loss:.4f}, {step_time:.3f}s, {tokens_per_step / step_time:,.0f} tokens/s")
+  hbm = get_device_hbm_stats(device)
+  hbm_suffix = (
+      f", hbm_allocated_gib={hbm['hbm_allocated_gib']:.2f}"
+      f", hbm_peak_in_use_gib={hbm['hbm_peak_in_use_gib']:.2f}"
+      f", hbm_peak_allocated_gib={hbm['hbm_peak_allocated_gib']:.2f}"
+      if hbm is not None
+      else ""
+  )
+  max_logging.log(
+      f"step {step}: loss {loss:.4f}, {step_time:.3f}s, {tokens_per_step / step_time:,.0f} tokens/s{hbm_suffix}"
+  )
   return loss, done
 
 
@@ -278,12 +308,15 @@ def train_loop(config) -> float:
 
     num_params = sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
     tokens_per_step = config.global_batch_size_to_train_on * config.max_target_length
+    quant_val = config.quantization.value if isinstance(config.quantization, enum.Enum) else config.quantization
     max_logging.log(
         f"m3 loop: {config.model_name}, {num_params / 1e9:.3f}B params, "
         f"{params_held_per_device(model):.1%} of them per device, "
         f"batch {config.global_batch_size_to_train_on} x {config.max_target_length} tokens, "
         f"matmul_precision={matmul_precision}, "
-        f"quantization={getattr(config.quantization, 'value', config.quantization) or 'none'}"
+        f"quantization={quant_val or 'none'}, "
+        f"optimizer_offload={bool(config.optimizer_memory_host_offload)}, "
+        f"param_offload={bool(config.parameter_memory_host_offload)}"
     )
 
     prof = profiler.Profiler(config, offset_step=0)

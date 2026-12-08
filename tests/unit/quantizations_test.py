@@ -21,6 +21,7 @@ import sys
 from typing import Any
 import unittest
 from absl import logging as absl_logging
+from absl.testing import absltest
 from absl.testing import parameterized
 from aqt.jax.v2 import aqt_tensor
 from aqt.jax.v2.flax import aqt_flax
@@ -661,6 +662,33 @@ class MoEQuantizedEinsumTest(unittest.TestCase):
     self.assertIs(getattr(parent, "quant_einsum_aqt_test"), wrapper)
     self.assertEqual(result1.shape, result2.shape)
 
+  def test_init_einsum_in_nnx_skips_plain_callable(self):
+    parent = EinsumParent(nnx.Rngs(0))
+    quantizations.init_einsum_in_nnx(parent, "plain", jnp.einsum, "ij,jk->ik", jnp.ones((2, 3)), jnp.ones((3, 4)))
+    self.assertFalse(hasattr(parent, "quant_einsum_plain"))
+
+  def test_init_einsum_in_nnx_without_parent_quant_and_release_rngs(self):
+    quant = _configure_quantization(quant_str="int8", mode_str="convert")
+    aqt_quant: quantizations.AqtQuantization = quant
+    einsum = aqt_quant.einsum(mesh_axes=())
+    lhs = jnp.ones((2, 2))
+    rhs = jnp.ones((2, 2))
+
+    # Parent without `.quant` must succeed and preserve rngs by default.
+    parent = EinsumParent(nnx.Rngs(0))
+    quantizations.init_einsum_in_nnx(parent, "no_quant_attr", einsum, "bc,ab->ac", lhs, rhs)
+    wrapper = getattr(parent, "quant_einsum_no_quant_attr")
+    self.assertIsNotNone(wrapper.to_nnx__rngs)
+
+    # Explicit quant with needs_apply_rngs=False releases the forked rngs after lazy_init.
+    @dataclasses.dataclass
+    class _NoApplyRngsQuant:
+      needs_apply_rngs: bool = False
+
+    parent_no_rng = EinsumParent(nnx.Rngs(0))
+    quantizations.init_einsum_in_nnx(parent_no_rng, "no_rng", einsum, "bc,ab->ac", lhs, rhs, quant=_NoApplyRngsQuant())
+    self.assertIsNone(getattr(parent_no_rng, "quant_einsum_no_rng").to_nnx__rngs)
+
 
 class StaticScaleTest(unittest.TestCase):
   """Tests for static scale extraction."""
@@ -1076,4 +1104,4 @@ class DisableChannelwiseAxesQwixRuleTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()

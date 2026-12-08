@@ -25,6 +25,7 @@ The talker (text -> speech) frontend lives at the end of this file (see `TALKER_
 """
 
 from dataclasses import dataclass
+import io
 import json
 import math
 import re
@@ -103,12 +104,23 @@ def resample(waveform: np.ndarray, orig_freq: int, new_freq: int = SAMPLE_RATE) 
   return out[0] if np.ndim(waveform) == 1 else out
 
 
-def load_audio(path: str) -> np.ndarray:
-  """Loads `path` as mono 16 kHz float32, matching BailingMoeV3AudioProcessor._load_audio."""
-  import soundfile as sf  # pylint: disable=import-outside-toplevel
+def load_audio(audio) -> np.ndarray:
+  """Loads a clip as mono 16 kHz float32, matching BailingMoeV3AudioProcessor._load_audio.
 
-  samples, sample_rate = sf.read(path, dtype="float32", always_2d=True)
-  waveform = samples.T  # [C, N]
+  `audio` is a path, encoded bytes (wav/flac/...), or an HF `Audio` value (`{"bytes", "path"}` or
+  `{"array", "sampling_rate"}`).
+  """
+  if isinstance(audio, dict) and audio.get("array") is not None:
+    waveform, sample_rate = np.atleast_2d(np.asarray(audio["array"], dtype=np.float32)), int(audio["sampling_rate"])
+  else:
+    import soundfile as sf  # pylint: disable=import-outside-toplevel
+
+    if isinstance(audio, dict):
+      audio = audio["bytes"] if audio.get("bytes") is not None else audio["path"]
+    if isinstance(audio, (bytes, bytearray, memoryview)):
+      audio = io.BytesIO(bytes(audio))
+    samples, sample_rate = sf.read(audio, dtype="float32", always_2d=True)
+    waveform = samples.T  # [C, N]
   if sample_rate != SAMPLE_RATE:
     waveform = resample(waveform, sample_rate, SAMPLE_RATE)
   return waveform.mean(axis=0).astype(np.float32)
@@ -225,9 +237,30 @@ def add_extra_tokens_for_ming(tokens: np.ndarray, processor_output) -> np.ndarra
   return np.asarray(new_tokens, dtype=tokens.dtype)
 
 
-def get_dummy_audio_shape_for_init_ming(config):
-  """(batch, T_mel, n_mels) for one full whisper chunk."""
-  return (config.micro_batch_size_to_train_on, config.ming_audio_chunk_size, config.num_mel_bins_for_audio)
+def get_dummy_audio_shape_for_init_ming(config, batch_size: int | None = None):
+  """(batch, T_mel, n_mels): the static per-example mel length used by the training pipeline."""
+  bsz = config.micro_batch_size_to_train_on if batch_size is None else batch_size
+  return (bsz, config.audio_max_mel_frames, config.num_mel_bins_for_audio)
+
+
+def preprocess_audio_for_training_ming(audio, max_mel_frames: int) -> MingPreprocessorOutput:
+  """Static-shape features `[1, max_mel_frames, n_mels]` for one SFT clip (100 mel frames per second).
+
+  The waveform is zero-padded / truncated to `max_mel_frames` (whisper-style padding: the tail is
+  "silence" to the encoder). `audio_lengths` counts the placeholders for the *unpadded* clip, as the HF
+  processor does at inference; `merge_mm_embeddings` drops the encoder outputs of the padded tail.
+  """
+  waveform = load_audio(audio)
+  max_samples = max_mel_frames * HOP_LENGTH
+  # whisper's log-mel yields floor(N / hop) frames (centered STFT, last frame dropped).
+  true_mel_length = max(1, min(waveform.shape[0], max_samples) // HOP_LENGTH)
+  waveform = np.pad(waveform[:max_samples], (0, max(0, max_samples - waveform.shape[0])))
+  out = MingPreprocessorOutput()
+  out.num_audios = 1
+  out.audio_values = log_mel_spectrogram(waveform)[None, :max_mel_frames]
+  out.audio_mask = (np.arange(max_mel_frames) < true_mel_length).astype(np.int32)[None]
+  out.audio_lengths = np.asarray([get_num_audio_tokens(true_mel_length)], dtype=np.int32)
+  return out
 
 
 # -----------------------------------------

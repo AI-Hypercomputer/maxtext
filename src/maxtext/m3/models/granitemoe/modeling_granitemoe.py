@@ -187,8 +187,8 @@ class GraniteMoeConfig:
         return default
       raise KeyError(f"Missing required GraniteMoe config field {primary!r} (checked {(primary, *fallbacks)}).")
 
-    dtype_val = _get("dtype", "activations_dtype", default="float32")
-    weight_dtype_val = _get("weight_dtype", "weights_dtype", default="float32")
+    dtype_val = _get("dtype", "activations_dtype", "compute_dtype", default="float32")
+    weight_dtype_val = _get("weight_dtype", "weights_dtype", "param_dtype", default="float32")
     remat_val = _get("remat_policy", default="none")
     if remat_val is None or remat_val is False:
       remat_val = "none"

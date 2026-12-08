@@ -54,6 +54,7 @@ from orbax import checkpoint
 from maxtext.configs import pyconfig
 from maxtext.input_pipeline import tokenizer
 from maxtext.input_pipeline import input_pipeline_interface
+from maxtext.layers import quantizations
 from maxtext.layers.learn_to_init_layer import apply_lti_model_update
 from maxtext.optimizers import optimizers
 from maxtext.trainers.post_train.distillation import distillation_utils, lti_utils
@@ -84,7 +85,7 @@ from tunix.sft import profiler
 # -----------------------------------------------------------------------------
 
 
-def get_distillation_optimizer(config, max_train_steps):
+def get_distillation_optimizer(config, max_train_steps, model=None):
   """Creates a custom optimizer for distillation that enables Learning Rate logging.
 
   This function constructs an optax optimizer using standard MaxText settings but
@@ -97,6 +98,7 @@ def get_distillation_optimizer(config, max_train_steps):
         `learning_rate`, `adam_b1`, `opt_type`, `gradient_clipping_threshold`).
     max_train_steps: The total number of training steps, used to calculate
         the warmup and cosine decay schedule.
+    model: The student model, whose UntrainableParam weights are frozen.
 
   Returns:
     An optax optimizer that:
@@ -118,11 +120,14 @@ def get_distillation_optimizer(config, max_train_steps):
       end_value=config.learning_rate_final_fraction * config.learning_rate,
   )
 
+  # inject_hyperparams reruns the factory inside jit, so read the model once here.
+  frozen_paths = optimizers.untrainable_paths(model)
+
   # 2. Define Factory (Required for inject_hyperparams)
   def optimizer_factory(learning_rate):
     # Reuse MaxText's standard logic to create the base optimizer.
     # We pass 'learning_rate' (which is the injected schedule) directly.
-    opt = optimizers.get_optimizer(config, learning_rate, model=None)
+    opt = optimizers.get_optimizer(config, learning_rate, model=None, frozen_paths=frozen_paths)
 
     # Apply Gradient Clipping
     if config.gradient_clipping_threshold > 0:
@@ -605,12 +610,14 @@ def build_training_components(
     is_offline: bool = False,
     offline_data_dir: str | None = None,
     mesh=None,
+    student_model: nnx.Module | None = None,
 ):
   """Builds and returns the strategy, optimizer, and training config objects.
 
   Args:
     student_config: Configuration object for the Student model.
     teacher_config: Configuration object for the Teacher model.
+    student_model: The Student model, whose UntrainableParam weights the optimizer freezes.
 
   Returns:
     A tuple of (DistillationStrategy, Optimizer, TrainingConfig).
@@ -653,7 +660,7 @@ def build_training_components(
   )
 
   # Prepare optimizer
-  optimizer = get_distillation_optimizer(student_config, student_config.steps)
+  optimizer = get_distillation_optimizer(student_config, student_config.steps, model=student_model)
 
   checkpointing_options = checkpoint.CheckpointManagerOptions(
       save_interval_steps=student_config.checkpoint_period,
@@ -777,6 +784,8 @@ def _train_distill_impl(
             student_weights_share_map=getattr(student_config, "distill_student_weights_share_map", {}),
         )
 
+      # Prune the student's initial weights with the configured N:M sparsity (no-op if unset).
+      quantizations.apply_initial_weight_sparsity(student_model, student_config)
       student_model.train()
       model_bundle = ModelBundle(teacher_model, student_model)
 
@@ -785,7 +794,7 @@ def _train_distill_impl(
     with maybe_record_goodput(goodput_recorder, GoodputEvent.TRAINING_PREPARATION):
       # Build Training Components
       strategy, optimizer, train_config = build_training_components(
-          student_config, teacher_config, is_offline, offline_data_dir, mesh=mesh
+          student_config, teacher_config, is_offline, offline_data_dir, mesh=mesh, student_model=student_model
       )
 
       # 3. Initialize Trainer
@@ -822,7 +831,8 @@ def _train_distill_impl(
 
       # Sync the ModelBundle step counter with the restored training step so that
       # loss weight schedules resume from the correct position after checkpoint restore.
-      model_bundle.training_step.set_value(jnp.array(trainer._train_steps, dtype=jnp.int32))  # pylint: disable=protected-access
+      # pylint: disable-next=protected-access
+      model_bundle.training_step.set_value(jnp.array(trainer._train_steps, dtype=jnp.int32))
 
       # 6. Configure Input Mapping
       def custom_gen_model_input_fn(batch):
@@ -856,7 +866,8 @@ def _train_distill_impl(
             if isinstance(student_config.gradient_accumulation_steps, int)
             else 1
         )
-        remaining_microsteps = max(0, (student_config.steps - trainer._train_steps) * grad_accum)  # pylint: disable=protected-access
+        # pylint: disable-next=protected-access
+        remaining_microsteps = max(0, (student_config.steps - trainer._train_steps) * grad_accum)
         train_iter = itertools.islice(train_iter, remaining_microsteps)
 
       eval_iter = None

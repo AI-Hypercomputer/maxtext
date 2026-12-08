@@ -18,6 +18,10 @@ name: Track Test Duration
 
 on:
   workflow_call:
+    outputs:
+      has_report:
+        description: 'Whether the run wrote a slow-test report (uploaded as slow-test-report-<run_id>)'
+        value: ${{ jobs.track.outputs.has_report }}
 
 permissions:
   contents: write
@@ -29,6 +33,8 @@ jobs:
     name: Track Test Duration
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      has_report: ${{ steps.upload_report.outcome == 'success' }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
         with:
@@ -50,6 +56,19 @@ jobs:
           git fetch origin gh-pages || true
           git show origin/gh-pages:dev/bench/per_test_baseline.json > per_test_baseline.json || echo "{}" > per_test_baseline.json
 
+      - name: List the files that the PR changed
+        # A test with no baseline entry may have landed on main after the latest scheduled run; only new tests in the
+        # files that the PR changed count as the PR's. Without the list, every new test counts.
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' \
+            > pr_changed_files.tmp
+          mv pr_changed_files.tmp pr_changed_files.txt
+
       - name: Process Test Results (Limits, Regressions, and Dashboard Formatting)
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -60,6 +79,9 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             EXTRA_ARGS+=("--warn-only")
           fi
+          if [ -f pr_changed_files.txt ]; then
+            EXTRA_ARGS+=("--pr-changed-files" "pr_changed_files.txt")
+          fi
           # Only scheduled runs on main write the baseline and the dashboard data that the steps below publish.
           if [ "$EVENT_NAME" = "schedule" ] && [ "$REF" = "refs/heads/main" ]; then
             EXTRA_ARGS+=(
@@ -69,7 +91,18 @@ jobs:
           fi
           python3 tools/dev/process_test_results.py test-results \
             --baseline per_test_baseline.json \
+            --report-md slow_tests_report.md \
             "${EXTRA_ARGS[@]}"
+
+      - name: Upload slow-test report
+        id: upload_report
+        # Runs even when the step above fails on a regression. The report is published on the PR and as the
+        # "Slow Test Report" check run by the publish_slow_test_report job of ci_pipeline.yml.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('slow_tests_report.md') != '' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: slow-test-report-${{ github.run_id }}
+          path: slow_tests_report.md
 
       - name: Push per-test baseline to gh-pages
         if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}

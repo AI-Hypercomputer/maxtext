@@ -15,6 +15,7 @@
 """vLLM adapter for MaxText models."""
 
 import os
+import weakref
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
@@ -37,11 +38,16 @@ from maxtext.integration.vllm.hybrid_cache_utils import (
     call_with_supported_kwargs,
     gather_layer_kv_caches,
     get_hf_text_config,
+    get_hybrid_layer_kinds,
+    get_hybrid_state_layout,
+    is_hybrid_hf_config,
+    is_mamba_prefix_caching_enabled,
     maybe_install_tpu_hybrid_coordinator,
     normalize_vllm_input_positions,
     register_maxtext_hybrid_model_config,
     resolve_layer_kv_cache_indices,
     scatter_layer_kv_caches,
+    tpu_inference_supports_jax_hybrid_models,
     validate_hybrid_detection,
 )
 from maxtext.utils import lora_utils
@@ -102,16 +108,16 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
     ValueError: If `hf_config_path` is not provided in the vLLM model config.
   """
   if "maxtext_config" in vllm_config.additional_config:
-    overrides = vllm_config.additional_config["maxtext_config"]
+    overrides = dict(vllm_config.additional_config["maxtext_config"])
   else:
     overrides = {}
 
   if vllm_config.load_config.load_format == "dummy":
-    if overrides.get("load_parameters_path") is not None:
+    if overrides.get("load_parameters_path"):
       max_logging.log(
           "Warning: load_parameters_path is set when using dummy load format. Checkpoint loading will be skipped."
       )
-      overrides["load_parameters_path"] = None
+      overrides["load_parameters_path"] = ""
 
   if overrides.get("attention") == "vllm_batched_rpa" or overrides.get("use_batched_rpa", False):
     os.environ["USE_BATCHED_RPA_KERNEL"] = "1"
@@ -204,12 +210,47 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
     )
     overrides["padded_base_moe_mlp_dim"] = padded_hidden_size
 
-  # Align mode pins the mamba block size to the attention one.
+  # Mamba prefix caching pins the mamba block size to the attention one.
   cache_config = vllm_config.cache_config
-  if getattr(cache_config, "mamba_cache_mode", "none") == "align":
+  if is_mamba_prefix_caching_enabled(cache_config, getattr(vllm_config, "model_config", None)):
     overrides["gdn_mamba_block_size"] = cache_config.block_size
 
   maxtext_config = pyconfig.initialize(argv_list, **overrides)
+  return maxtext_config
+
+
+# MaxText configs built for a vLLM config, keyed by id(vllm_config).
+# Weakrefable configs are held weakly and evicted on GC via weakref.finalize so
+# discarded engines do not pin memory; non-weakrefable stubs fall back to a
+# strong reference so their id cannot be reused while cached.
+_MAXTEXT_CONFIG_BY_VLLM_CONFIG: dict[
+    int,
+    tuple[weakref.ReferenceType[VllmConfig] | None, VllmConfig | None, pyconfig.HyperParameters],
+] = {}
+
+
+def _evict_maxtext_config(config_id: int, ref: weakref.ReferenceType[VllmConfig]) -> None:
+  """Drops a cached MaxText config when its owning vLLM config is collected."""
+  entry = _MAXTEXT_CONFIG_BY_VLLM_CONFIG.get(config_id)
+  if entry is not None and entry[0] is ref:
+    _MAXTEXT_CONFIG_BY_VLLM_CONFIG.pop(config_id, None)
+
+
+def _maxtext_config_for(vllm_config: VllmConfig) -> pyconfig.HyperParameters:
+  """Returns the MaxText config for ``vllm_config``, building it only once."""
+  config_id = id(vllm_config)
+  entry = _MAXTEXT_CONFIG_BY_VLLM_CONFIG.get(config_id)
+  if entry is not None:
+    ref, strong_cfg, cached_cfg = entry
+    if (ref() if ref is not None else strong_cfg) is vllm_config:
+      return cached_cfg
+  maxtext_config = generate_maxtext_config(vllm_config)
+  try:
+    ref = weakref.ref(vllm_config)
+    weakref.finalize(vllm_config, _evict_maxtext_config, config_id, ref)
+    _MAXTEXT_CONFIG_BY_VLLM_CONFIG[config_id] = (ref, None, maxtext_config)
+  except TypeError:
+    _MAXTEXT_CONFIG_BY_VLLM_CONFIG[config_id] = (None, vllm_config, maxtext_config)
   return maxtext_config
 
 
@@ -228,6 +269,44 @@ class MaxTextForCausalLM(nnx.Module):
   _self_manages_sharding: bool = True
   supports_multimodal: bool = False
 
+  # --- Hybrid attention + recurrent (Mamba/GDN) models ----------------------
+  # One MaxTextForCausalLM class serves every MaxText model, so it cannot
+  # declare vLLM's class-level `is_hybrid`. Instead it opts in to
+  # tpu-inference's per-config JAX hybrid hooks
+  # (`KVCacheManager._jax_hybrid_mamba_layer_configs`), which use these
+  # classmethods to build the Mamba KV cache specs.
+
+  @classmethod
+  def is_hybrid_config(cls, hf_text_config) -> bool:
+    """Whether the HF text config mixes attention with recurrent layers."""
+    return is_hybrid_hf_config(hf_text_config)
+
+  @classmethod
+  def get_hybrid_layer_types(cls, vllm_config: VllmConfig) -> list[str]:
+    """Returns "attention" or "mamba" for each decoder layer (`layer.{i}`)."""
+    return get_hybrid_layer_kinds(_maxtext_config_for(vllm_config))
+
+  @classmethod
+  def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig) -> tuple[tuple[int, ...], ...]:
+    """Per-request recurrent state shapes of one recurrent layer: (conv state, SSM state)."""
+    import torch  # pylint: disable=import-outside-toplevel
+
+    shapes, _, _ = get_hybrid_state_layout(_maxtext_config_for(vllm_config), torch)
+    return tuple(tuple(shape) for shape in shapes)
+
+  @classmethod
+  def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig) -> tuple:
+    """Dtypes of the recurrent state tensors (torch dtypes).
+
+    Qwen GDN keeps its short convolution history in BF16, but the recurrence is
+    accumulated and persisted in FP32; declaring both as the model dtype would
+    silently quantize the recurrent state after every generated token.
+    """
+    import torch  # pylint: disable=import-outside-toplevel
+
+    _, dtypes, _ = get_hybrid_state_layout(_maxtext_config_for(vllm_config), torch)
+    return tuple(dtypes)
+
   def __init__(self, vllm_config: VllmConfig, rng_key: jax.Array, mesh: Mesh):
     """Initializes the MaxTextForCausalLM model.
 
@@ -238,7 +317,7 @@ class MaxTextForCausalLM(nnx.Module):
     """
     self.vllm_config = vllm_config
     self.cfg = vllm_config.model_config
-    self.maxtext_config = generate_maxtext_config(vllm_config)
+    self.maxtext_config = _maxtext_config_for(vllm_config)
     validate_hybrid_detection(self.maxtext_config.decoder_block, get_hf_text_config(self.cfg))
     self.multimodal_handler = get_multimodal_handler(self.maxtext_config.model_name)
 
@@ -533,6 +612,10 @@ def patch_kv_cache_manager():
     max_logging.log(f"Skipping KVCacheManager patch (tpu_inference or dependencies not installed): {e}")
     return
 
+  if tpu_inference_supports_jax_hybrid_models():
+    max_logging.log("Skipping legacy KVCacheManager patch (tpu-inference provides native JAX hybrid hooks).")
+    return
+
   try:
     original_get_kv_cache_spec = KVCacheManager.get_kv_cache_spec
   except AttributeError as e:
@@ -675,10 +758,8 @@ def patch_vllm_hybrid_model_config():
 
   The verifier applies vLLM's generic HybridAttentionMambaModelConfig to any
   MaxText model whose HF config mixes attention with recurrent layers, so
-  vLLM >= 0.33 derives mamba_cache_mode / mamba_block_size for it. See
-  `register_maxtext_hybrid_model_config`.
-
-  TODO: Replace with a tpu-inference platform hook for JAX hybrid models.
+  vLLM populates ``mamba_block_size`` (and, on pre-vllm#63830,
+  ``mamba_cache_mode``) for it. See ``register_maxtext_hybrid_model_config``.
   """
   # pylint: disable=import-outside-toplevel,g-import-not-at-top
   try:

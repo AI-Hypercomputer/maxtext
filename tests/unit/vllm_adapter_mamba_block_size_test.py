@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests gdn_mamba_block_size and vLLM hybrid model config registration."""
+"""Tests gdn_mamba_block_size and the vLLM hybrid-model helpers."""
 
+import dataclasses
+import sys
+import types
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from maxtext.configs import types as config_types
 from maxtext.integration.vllm import hybrid_cache_utils
@@ -169,7 +173,7 @@ class ValidateHybridDetectionTest(unittest.TestCase):
       hybrid_cache_utils.validate_hybrid_detection("qwen3_5", SimpleNamespace(model_type="qwen4_exp"))
 
   def test_hybrid_hf_config_with_unsupported_decoder_block_raises(self):
-    with self.assertRaisesRegex(ValueError, "no hybrid KV cache support"):
+    with self.assertRaisesRegex(ValueError, "no hybrid KV cache layout registered"):
       hybrid_cache_utils.validate_hybrid_detection("llama2", self._QWEN_HF)
 
 
@@ -230,6 +234,124 @@ class HybridModelConfigRegistrationTest(unittest.TestCase):
         self._vllm_config(SimpleNamespace(layer_types=["linear_attention", "full_attention"]), is_hybrid=True)
     )
     self.assertEqual(self.calls, [])
+
+
+def _qwen_cfg(decoder_block="qwen3_5", num_layers=8, interval=4):
+  return SimpleNamespace(
+      decoder_block=decoder_block, base_num_decoder_layers=num_layers, inhomogeneous_layer_cycle_interval=interval
+  )
+
+
+class HybridDecoderBlockRegistryTest(unittest.TestCase):
+  """Per-decoder-block layer kinds reported to tpu-inference's JAX hybrid hooks."""
+
+  def test_qwen_gdn_layer_kinds(self):
+    expected = ["mamba", "mamba", "mamba", "attention"] * 2
+    self.assertEqual(hybrid_cache_utils.get_hybrid_layer_kinds(_qwen_cfg("qwen3_5")), expected)
+    self.assertEqual(hybrid_cache_utils.get_hybrid_layer_kinds(_qwen_cfg("qwen3_next")), expected)
+
+  def test_enum_decoder_block(self):
+    cfg = _qwen_cfg(decoder_block=SimpleNamespace(value="qwen3_next"), num_layers=4)
+    self.assertEqual(hybrid_cache_utils.get_hybrid_layer_kinds(cfg), ["mamba", "mamba", "mamba", "attention"])
+
+  def test_unregistered_decoder_block_raises(self):
+    with self.assertRaisesRegex(ValueError, "no hybrid KV cache layout registered"):
+      hybrid_cache_utils.get_hybrid_layer_kinds(_qwen_cfg("llama2"))
+    with self.assertRaisesRegex(ValueError, "no hybrid KV cache layout registered"):
+      hybrid_cache_utils.get_hybrid_state_layout(_qwen_cfg("llama2"), torch_module=None)
+
+
+class TpuInferenceSupportTest(unittest.TestCase):
+  """Feature detection of tpu-inference's JAX hybrid-model hooks."""
+
+  def _with_kcm_module(self, kv_cache_manager_cls):
+    names = ("tpu_inference", "tpu_inference.runner")
+    patched = {name: sys.modules.get(name) or types.ModuleType(name) for name in names}
+    mod = types.ModuleType("tpu_inference.runner.kv_cache_manager")
+    mod.KVCacheManager = kv_cache_manager_cls
+    patched["tpu_inference.runner.kv_cache_manager"] = mod
+    patched["tpu_inference.runner"].kv_cache_manager = mod
+    return mock.patch.dict(sys.modules, patched)
+
+  def test_supported(self):
+    class NativeKVCacheManager:
+
+      def _jax_hybrid_mamba_layer_configs(self):
+        return {}
+
+    with self._with_kcm_module(NativeKVCacheManager):
+      self.assertTrue(hybrid_cache_utils.tpu_inference_supports_jax_hybrid_models())
+
+  def test_hook_missing(self):
+    class LegacyKVCacheManager:
+
+      def get_kv_cache_spec(self):
+        return {}
+
+    with self._with_kcm_module(LegacyKVCacheManager):
+      self.assertFalse(hybrid_cache_utils.tpu_inference_supports_jax_hybrid_models())
+
+  def test_module_missing(self):
+    with mock.patch.dict(sys.modules, {"tpu_inference.runner.kv_cache_manager": None}):
+      self.assertFalse(hybrid_cache_utils.tpu_inference_supports_jax_hybrid_models())
+
+
+class MambaPrefixCachingEnabledTest(unittest.TestCase):
+  """Tests `is_mamba_prefix_caching_enabled` across pre- and post-vllm#63830 CacheConfigs."""
+
+  def test_none_cache_config(self):
+    self.assertFalse(hybrid_cache_utils.is_mamba_prefix_caching_enabled(None))
+
+  def test_legacy_mamba_cache_mode(self):
+    self.assertTrue(
+        hybrid_cache_utils.is_mamba_prefix_caching_enabled(SimpleNamespace(mamba_cache_mode="align", block_size=16))
+    )
+    self.assertFalse(
+        hybrid_cache_utils.is_mamba_prefix_caching_enabled(SimpleNamespace(mamba_cache_mode="none", block_size=16))
+    )
+
+    @dataclasses.dataclass
+    class LegacyCacheConfig:
+      """Minimal pre-vllm#63830 CacheConfig dataclass stub."""
+
+      mamba_cache_mode: str | None = None
+      enable_prefix_caching: bool = True
+      block_size: int = 16
+      mamba_block_size: int = 16
+
+    self.assertTrue(hybrid_cache_utils.is_mamba_prefix_caching_enabled(LegacyCacheConfig(mamba_cache_mode="align")))
+    self.assertFalse(hybrid_cache_utils.is_mamba_prefix_caching_enabled(LegacyCacheConfig(mamba_cache_mode=None)))
+
+  def test_post_63830_enable_prefix_caching(self):
+    hybrid_mc = SimpleNamespace(
+        is_hybrid=False, hf_text_config=SimpleNamespace(layer_types=["linear_attention", "full_attention"])
+    )
+    llama_mc = SimpleNamespace(is_hybrid=False, hf_text_config=SimpleNamespace(model_type="llama"))
+    native_hybrid_mc = SimpleNamespace(is_hybrid=True, hf_text_config=None)
+
+    enabled_cc = SimpleNamespace(enable_prefix_caching=True, block_size=16, mamba_block_size=None)
+    disabled_cc = SimpleNamespace(enable_prefix_caching=False, block_size=16, mamba_block_size=16)
+
+    self.assertTrue(hybrid_cache_utils.is_mamba_prefix_caching_enabled(enabled_cc, hybrid_mc))
+    self.assertTrue(hybrid_cache_utils.is_mamba_prefix_caching_enabled(enabled_cc, native_hybrid_mc))
+    self.assertFalse(hybrid_cache_utils.is_mamba_prefix_caching_enabled(enabled_cc, llama_mc))
+    self.assertFalse(hybrid_cache_utils.is_mamba_prefix_caching_enabled(disabled_cc, hybrid_mc))
+
+    self.assertTrue(
+        hybrid_cache_utils.is_mamba_prefix_caching_enabled(
+            SimpleNamespace(enable_prefix_caching=True, block_size=16, mamba_block_size=16), None
+        )
+    )
+    self.assertFalse(
+        hybrid_cache_utils.is_mamba_prefix_caching_enabled(
+            SimpleNamespace(enable_prefix_caching=True, block_size=16, mamba_block_size=True), None
+        )
+    )
+    self.assertFalse(
+        hybrid_cache_utils.is_mamba_prefix_caching_enabled(
+            SimpleNamespace(enable_prefix_caching=True, block_size=16, mamba_block_size=0), None
+        )
+    )
 
 
 if __name__ == "__main__":

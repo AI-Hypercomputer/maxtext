@@ -48,6 +48,7 @@ from maxtext.utils import accelerator_to_spec_map
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
+from maxtext.utils import memory_report
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 
@@ -244,7 +245,11 @@ def is_oom(argv: Sequence[str]) -> bool:
   )
 
   # Get data sharding
-  data_sharding = sharding.get_input_data_sharding(config, topology_mesh)
+  data_sharding = sharding.get_batch_sharding_for_batch(
+      config,
+      sharding.get_input_data_sharding(config, topology_mesh),
+      shaped_train_args[1],
+  )
 
   # Get function to compile and shardings
   (
@@ -325,7 +330,11 @@ def main(argv: Sequence[str]) -> None:
   )
 
   # Get data sharding
-  data_sharding = sharding.get_input_data_sharding(config, topology_mesh)
+  data_sharding = sharding.get_batch_sharding_for_batch(
+      config,
+      sharding.get_input_data_sharding(config, topology_mesh),
+      shaped_train_args[1],
+  )
   if config.enable_diloco:
     # Build abstract DiLoCo state and shardings for AOT compilation
     abstract_state = shaped_train_args[0]
@@ -339,7 +348,9 @@ def main(argv: Sequence[str]) -> None:
     # Wrap train_step with diloco
     train_step_partial = functools.partial(train.train_step, model, config, inner_state_shardings, params_shardings)
     train_step_fn = diloco.build_diloco_train_step(
-        config, train_step_partial, outer_params_shardings=state_mesh_shardings.params
+        config,
+        train_step_partial,
+        outer_params_shardings=state_mesh_shardings.params,
     )
 
     # For DiLoCo, the train_step_fn is already fully wrapped and takes (state, batch, prng)
@@ -405,6 +416,11 @@ def main(argv: Sequence[str]) -> None:
   peak_bytes = getattr(memory_analysis, "peak_memory_in_bytes", None)
   if peak_bytes:
     print(f"Peak memory: {peak_bytes / 2**30:.2f} GiB")
+  if memory_analysis is not None:
+    print(
+        memory_report.format_memory_report(memory_report.memory_report({"update": compiled}, {})),
+        flush=True,
+    )
 
   # Dump HLO if requested
   if config.dump_hlo:

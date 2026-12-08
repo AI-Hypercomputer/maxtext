@@ -13,6 +13,7 @@
 # limitations under the License.
 """Mixture of Experts (MoE) tests."""
 
+import contextlib
 import functools
 import hashlib
 import re
@@ -38,6 +39,7 @@ from maxtext.common.common_types import Config, DType, DecoderBlockType, MODEL_M
 from maxtext.configs import pyconfig
 from maxtext.configs import types as maxtext_types
 from maxtext.kernels.megablox import ops as mblx_ops
+from maxtext.layers import attentions
 from maxtext.layers import linears
 from maxtext.layers import moe
 from maxtext.layers import nnx_wrappers
@@ -45,6 +47,7 @@ from maxtext.layers import quantizations
 from maxtext.layers.moe import _all_gather_quantized_payload, _moe_combine_psum_scatter
 from maxtext.layers.initializers import NdInitializer, nd_dense_init, variable_to_logically_partitioned
 from maxtext.layers.quantizations import Fp8Quantization, WeightQuantConfig, configure_quantization
+from maxtext.trainers.pre_train import train
 from maxtext.utils import max_logging, maxtext_utils, sharding
 from maxtext.utils.sharding import remove_expert_from_partition_spec
 from tests.unit.moe_megatron_aux_loss_test import _tiny_deepseek_config
@@ -1042,7 +1045,14 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
           decoder_block=DecoderBlockType.QWEN3_5,
           check_vma=False,
           moe_fsdp_use_two_stage_all_gather=False,
+          moe_fsdp_grad_reduce_scatter=True,
+          hardware="tpu",
+          megablox=False,
+          use_tokamax_gmm=False,
+          num_moe_token_chunks=1,
+          shard_mode="auto",
           moe_pin_sparse_core_all_gathers=False,
+          moe_pin_sparse_core_fsdp_all_gathers=False,
           moe_pin_sparse_core_ep_all_gathers=False,
           moe_flat_fsdp_weights=False,
           moe_dropless_fallback=None,
@@ -1054,6 +1064,8 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
       rngs=object(),
       get_expert_parallelism_size=lambda: expert_parallelism,
       _expert_parallelism_name="expert",
+      wi_kernel_axes=("exp", "embed", "mlp"),
+      wo_kernel_axes=("exp", "mlp", "embed"),
       per_expert_scale=None,
       weight_dtype=jnp.float32,
       dtype=jnp.bfloat16,
@@ -1125,7 +1137,14 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
           decoder_block=DecoderBlockType.QWEN3_5,
           check_vma=False,
           moe_fsdp_use_two_stage_all_gather=False,
+          moe_fsdp_grad_reduce_scatter=True,
+          hardware="tpu",
+          megablox=False,
+          use_tokamax_gmm=False,
+          num_moe_token_chunks=1,
+          shard_mode="auto",
           moe_pin_sparse_core_all_gathers=False,
+          moe_pin_sparse_core_fsdp_all_gathers=False,
           moe_pin_sparse_core_ep_all_gathers=False,
           moe_flat_fsdp_weights=False,
           moe_dropless_fallback=None,
@@ -1135,6 +1154,8 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
       rngs=object(),
       get_expert_parallelism_size=lambda: 1,
       _expert_parallelism_name="expert",
+      wi_kernel_axes=("exp", "embed", "mlp"),
+      wo_kernel_axes=("exp", "mlp", "embed"),
       per_expert_scale=None,
       weight_dtype=weight_dtype,
       dtype=dtype,
@@ -1162,7 +1183,7 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
 
   with (
       mock.patch.object(jax, "shard_map", side_effect=fake_shard_map),
-      mock.patch.object(jax.lax, "optimization_barrier", return_value=barriered) as barrier,
+      mock.patch.object(moe, "_forward_optimization_barrier", return_value=barriered) as barrier,
   ):
     moe.RoutedMoE.sparse_matmul(
         fake_moe,
@@ -7595,6 +7616,1305 @@ class RoutedMoeRouterInputAndUpActivationTest(parameterized.TestCase):
         self.assertEqual("bias" in dict(nnx.state(gate, nnx.Param)), not has_pre_bias)
         _, pre_bias = gate(jnp.ones((1, 2, self._EMB), jnp.float32))
         self.assertEqual(pre_bias is not None, has_pre_bias)
+
+  def test_gate_matmul_precision_defaults_to_matmul_precision(self):
+    """Empty `gate_matmul_precision` preserves non-DS4.1 gate precision and StableHLO; setting it overrides only the gate."""
+    cfg_default = self._cfg(
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        matmul_precision="default",
+        float32_gate_logits=True,
+        sparse_matmul=False,
+        capacity_factor=-1.0,
+    )
+    self.assertEqual(cfg_default.gate_matmul_precision, "")
+    block_default, mesh = self._block(cfg_default)
+    self.assertEqual(block_default.gate.dtype, jnp.float32)
+    self.assertEqual(block_default.gate.matmul_precision, cfg_default.matmul_precision)
+
+    # Reference block constructed with explicit `matmul_precision` matching pre-flag behavior.
+    block_ref, _ = self._block(cfg_default)
+    block_ref.gate.matmul_precision = cfg_default.matmul_precision
+
+    x = jnp.ones((jax.device_count(), self._SEQ, self._EMB), dtype=jnp.bfloat16)
+
+    def lower_stablehlo(blk):
+      graphdef, state = nnx.split(blk)
+
+      @jax.jit
+      def fn(st, inp):
+        merged = nnx.merge(graphdef, st)
+        out, lb, _ = merged(inp)
+        return out, lb
+
+      with jax.set_mesh(mesh):
+        return fn.lower(state, x).as_text("stablehlo")
+
+    hlo_default = lower_stablehlo(block_default)
+    hlo_ref = lower_stablehlo(block_ref)
+    self.assertEqual(hlo_default, hlo_ref)
+    dot_lines_default = [ln.strip() for ln in hlo_default.splitlines() if "stablehlo.dot_general" in ln]
+    self.assertGreaterEqual(len(dot_lines_default), 4)
+    self.assertIn("precision = [DEFAULT, DEFAULT]", dot_lines_default[0])
+
+    # Positive control: overriding `gate_matmul_precision="highest"` upgrades only the router gate dot_general.
+    cfg_hi = self._cfg(
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        matmul_precision="default",
+        gate_matmul_precision="highest",
+        float32_gate_logits=True,
+        sparse_matmul=False,
+        capacity_factor=-1.0,
+    )
+    block_hi, _ = self._block(cfg_hi)
+    self.assertEqual(block_hi.gate.matmul_precision, "highest")
+    hlo_hi = lower_stablehlo(block_hi)
+    dot_lines_hi = [ln.strip() for ln in hlo_hi.splitlines() if "stablehlo.dot_general" in ln]
+    self.assertEqual(len(dot_lines_hi), len(dot_lines_default))
+    self.assertIn("precision = [HIGHEST, HIGHEST]", dot_lines_hi[0])
+    for expert_dot in dot_lines_hi[1:]:
+      self.assertIn("precision = [DEFAULT, DEFAULT]", expert_dot)
+
+
+class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
+  """Shared cases for the forward-only scanned weight barrier and the in-shard_map FSDP backward reduce-scatter."""
+
+  @classmethod
+  def _has_prim_jaxpr(cls, jaxpr_or_closed, prim_name: str) -> bool:
+    jaxpr = jaxpr_or_closed.jaxpr if isinstance(jaxpr_or_closed, ClosedJaxpr) else jaxpr_or_closed
+    for eqn in jaxpr.eqns:
+      if eqn.primitive.name == prim_name:
+        return True
+      for sub in jax.tree_util.tree_leaves(eqn.params, is_leaf=lambda p: isinstance(p, (Jaxpr, ClosedJaxpr))):
+        if isinstance(sub, (Jaxpr, ClosedJaxpr)) and cls._has_prim_jaxpr(sub, prim_name):
+          return True
+    return False
+
+  @staticmethod
+  def _pad_spec(spec: P, ndim: int) -> tuple[tuple[str, ...], ...]:
+    parts = tuple(spec.partitions if isinstance(spec, P) else spec)
+    return tuple(sharding.mesh_axes_for_dim(d) for d in parts) + ((),) * (ndim - len(parts))
+
+  def _check_fsdp_all_gather_major_rs(self):
+    """Checks `_fsdp_all_gather_major_rs` numerics, gradient sharding and collectives (`check_vma`, co-axes, `dim=-1`)."""
+    n_dev = len(jax.devices())
+    if n_dev >= 4:
+      mesh = Mesh(np.array(jax.devices()[:n_dev]).reshape(n_dev // 2, 2), ("fsdp", "context"))
+      gather_axes = ("fsdp", "context")
+    else:
+      mesh = Mesh(np.array(jax.devices()[:n_dev]), ("fsdp",))
+      gather_axes = "fsdp"
+    # Choose a per-shard slice size not divisible by 16 (e.g. 36 * n_dev -> 36 % 16 == 4) and >= (8, 128) minor tiles.
+    d_non16 = 36 * n_dev
+    m_dim = 128
+    num_e = 8
+    key = jax.random.PRNGKey(0)
+    x_full = jax.random.normal(key, (n_dev * 16, d_non16), dtype=jnp.bfloat16) * 0.2
+    w_wi_full = (jax.random.normal(jax.random.PRNGKey(1), (num_e, d_non16, m_dim), dtype=jnp.float32) * 0.05).astype(
+        jnp.bfloat16
+    )
+    w_wo_full = (jax.random.normal(jax.random.PRNGKey(2), (num_e, m_dim, d_non16), dtype=jnp.float32) * 0.05).astype(
+        jnp.bfloat16
+    )
+    cot_full = jax.random.normal(jax.random.PRNGKey(3), (n_dev * 16, d_non16), dtype=jnp.bfloat16)
+
+    x_shd = jax.device_put(x_full, jax.sharding.NamedSharding(mesh, P(gather_axes, None)))
+    wi_shd = jax.device_put(w_wi_full, jax.sharding.NamedSharding(mesh, P(None, gather_axes, None)))
+    wo_shd = jax.device_put(w_wo_full, jax.sharding.NamedSharding(mesh, P(None, None, gather_axes)))
+    cot_shd = jax.device_put(cot_full, jax.sharding.NamedSharding(mesh, P(gather_axes, None)))
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(P(gather_axes, None), P(None, gather_axes, None), P(None, None, gather_axes)),
+        out_specs=P(gather_axes, None),
+        check_vma=True,
+    )
+    def sharded_fn(x_loc, wi_loc, wo_loc):
+      wi = moe._fsdp_all_gather_major_rs(wi_loc, gather_axes, 1)  # pylint: disable=protected-access
+      wo = moe._fsdp_all_gather_major_rs(wo_loc, gather_axes, -1)  # pylint: disable=protected-access
+      gs = jnp.full((num_e,), x_loc.shape[0] // num_e, dtype=jnp.int32)
+      h = jax.lax.ragged_dot(x_loc, wi, gs, preferred_element_type=jnp.bfloat16)
+      return jax.lax.ragged_dot(jax.nn.silu(h), wo, gs, preferred_element_type=jnp.bfloat16)
+
+    def loss_sharded(x_in, wi_in, wo_in):
+      return jnp.mean(sharded_fn(x_in, wi_in, wo_in).astype(jnp.float32) * cot_shd.astype(jnp.float32))
+
+    def loss_ref(x_in, wi_in, wo_in):
+      chunks = []
+      rows_per_shard = x_in.shape[0] // n_dev
+      gs = jnp.full((num_e,), rows_per_shard // num_e, dtype=jnp.int32)
+      for idx in range(n_dev):
+        sl = slice(idx * rows_per_shard, (idx + 1) * rows_per_shard)
+        h = jax.lax.ragged_dot(x_in[sl], wi_in, gs, preferred_element_type=jnp.bfloat16)
+        chunks.append(jax.lax.ragged_dot(jax.nn.silu(h), wo_in, gs, preferred_element_type=jnp.bfloat16))
+      out = jnp.concatenate(chunks, axis=0)
+      return jnp.mean(out.astype(jnp.float32) * cot_full.astype(jnp.float32))
+
+    vg_shd = jax.jit(jax.value_and_grad(loss_sharded, argnums=(0, 1, 2)))
+    vg_ref = jax.jit(jax.value_and_grad(loss_ref, argnums=(0, 1, 2)))
+    val_s, (dx_s, dwi_s, dwo_s) = vg_shd(x_shd, wi_shd, wo_shd)
+    val_r, (dx_r, dwi_r, dwo_r) = vg_ref(x_full, w_wi_full, w_wo_full)
+
+    tol = 3e-2
+    np.testing.assert_allclose(np.asarray(val_s), np.asarray(val_r), rtol=tol, atol=tol)
+    np.testing.assert_allclose(np.asarray(dx_s, np.float32), np.asarray(dx_r, np.float32), rtol=tol, atol=tol)
+    np.testing.assert_allclose(np.asarray(dwi_s, np.float32), np.asarray(dwi_r, np.float32), rtol=tol, atol=tol)
+    np.testing.assert_allclose(np.asarray(dwo_s, np.float32), np.asarray(dwo_r, np.float32), rtol=tol, atol=tol)
+    self.assertEqual(self._pad_spec(dwi_s.sharding.spec, 3), self._pad_spec(P(None, gather_axes, None), 3))
+    self.assertEqual(self._pad_spec(dwo_s.sharding.spec, 3), self._pad_spec(P(None, None, gather_axes), 3))
+
+    hlo = vg_shd.lower(x_shd, wi_shd, wo_shd).compile().as_text()
+    self.assertIn("reduce-scatter", hlo)
+    expert_3d_shapes = (f"[{num_e},{d_non16},{m_dim}]", f"[{num_e},{m_dim},{d_non16}]")
+    all_reduce_op_re = re.compile(r"\ball-reduce(?:-start)?\(")
+    for line in hlo.splitlines():
+      if all_reduce_op_re.search(line) and any(s in line for s in expert_3d_shapes):
+        self.fail(f"Unexpected expert-weight all-reduce in HLO: {line}")
+
+  def _run_routed_case(
+      self, sub_name, emb_dim, weight_dtype, shard_mode, extra_cfg, wo_fsdp_dim=2, expect_reduce_scatter=True
+  ):
+    """Checks `RoutedMoE` parity with a data-parallel reference, gradient sharding and backward collectives."""
+    n_dev = len(jax.devices())
+    common_kwargs = {
+        "per_device_batch_size": 1,
+        "max_target_length": 32,
+        "base_emb_dim": emb_dim,
+        "base_mlp_dim": 128,
+        "base_moe_mlp_dim": 128,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "megablox": False,
+        "use_tokamax_gmm": False,
+        "sparse_matmul": True,
+        "dtype": "bfloat16",
+        "weight_dtype": weight_dtype,
+        "scan_layers": False,
+        "shard_mode": shard_mode,
+        "log_config": False,
+    }
+    cfg_overrides = {
+        **common_kwargs,
+        "ici_fsdp_parallelism": n_dev,
+        "ici_data_parallelism": 1,
+        **extra_cfg,
+    }
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=f"moe_fsdp_rs_{sub_name}",
+        **cfg_overrides,
+    )
+    ref_overrides = {
+        **common_kwargs,
+        **{k: v for k, v in extra_cfg.items() if not k.startswith("ici_") and k != "use_ring_of_experts"},
+        "shard_mode": "auto",
+        "ici_fsdp_parallelism": 1,
+        "ici_data_parallelism": n_dev,
+    }
+    ref_cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=f"moe_fsdp_rs_ref_{sub_name}",
+        **ref_overrides,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    ref_mesh = maxtext_utils.get_mesh_from_config(ref_cfg)
+    x_raw = jax.random.normal(
+        jax.random.PRNGKey(10),
+        (n_dev, cfg.max_target_length, emb_dim),
+        dtype=jnp.bfloat16,
+    )
+    act_pspec = sharding.logical_to_mesh_axes(
+        ("activation_batch", "activation_norm_length", "activation_embed"),
+        mesh,
+        rules=cfg.logical_axis_rules,
+    )
+    ref_act_pspec = sharding.logical_to_mesh_axes(
+        ("activation_batch", "activation_norm_length", "activation_embed"),
+        ref_mesh,
+        rules=ref_cfg.logical_axis_rules,
+    )
+    x_shd = jax.device_put(x_raw, jax.sharding.NamedSharding(mesh, act_pspec))
+    x_ref = jax.device_put(x_raw, jax.sharding.NamedSharding(ref_mesh, ref_act_pspec))
+
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          weight_dtype=cfg.weight_dtype,
+          rngs=nnx.Rngs(11),
+      )
+      graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+      param_shardings = sharding.nnx_construct_named_sharding(params, mesh)
+      params_shd = jax.tree.map(jax.device_put, params, param_shardings)
+
+      def loss_opt(p, inp):
+        out, _, _ = nnx.merge(graphdef, p, rest)(inp)
+        return jnp.mean(out.astype(jnp.float32) ** 2)
+
+      with jax.set_mesh(mesh):
+        vg_opt = jax.jit(
+            jax.value_and_grad(loss_opt, argnums=(0, 1)),
+            out_shardings=(
+                jax.sharding.NamedSharding(mesh, P()),
+                (param_shardings, jax.sharding.NamedSharding(mesh, act_pspec)),
+            ),
+        )
+        loss_o, (grads_o, dx_o) = vg_opt(params_shd, x_shd)
+        hlo = vg_opt.lower(params_shd, x_shd).compile().as_text()
+        grad_jaxpr = jax.make_jaxpr(jax.grad(loss_opt))(params_shd, x_shd)
+
+    with nn_partitioning.axis_rules(ref_cfg.logical_axis_rules):
+      ref_model = moe.RoutedMoE(
+          config=ref_cfg,
+          num_experts=ref_cfg.num_experts,
+          num_experts_per_tok=ref_cfg.num_experts_per_tok,
+          mesh=ref_mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=ref_cfg.moe_mlp_dim,
+          dtype=ref_cfg.dtype,
+          weight_dtype=ref_cfg.weight_dtype,
+          rngs=nnx.Rngs(11),
+      )
+      ref_graphdef, ref_params, ref_rest = nnx.split(ref_model, nnx.Param, ...)
+      ref_shardings = sharding.nnx_construct_named_sharding(ref_params, ref_mesh)
+      ref_params_shd = jax.tree.map(jax.device_put, ref_params, ref_shardings)
+
+      def loss_ref(p, inp):
+        out, _, _ = nnx.merge(ref_graphdef, p, ref_rest)(inp)
+        return jnp.mean(out.astype(jnp.float32) ** 2)
+
+      with jax.set_mesh(ref_mesh):
+        vg_ref = jax.jit(jax.value_and_grad(loss_ref, argnums=(0, 1)))
+        loss_r, (grads_r, dx_r) = vg_ref(ref_params_shd, x_ref)
+        ref_hlo = vg_ref.lower(ref_params_shd, x_ref).compile().as_text()
+
+    tol = 3e-2
+    grads_o_dict = nnx.to_pure_dict(grads_o)
+    grads_r_dict = nnx.to_pure_dict(grads_r)
+    shd_dict = nnx.to_pure_dict(param_shardings)
+    np.testing.assert_allclose(np.asarray(loss_o), np.asarray(loss_r), rtol=tol, atol=tol)
+    np.testing.assert_allclose(np.asarray(dx_o, np.float32), np.asarray(dx_r, np.float32), rtol=tol, atol=tol)
+    for w_name, fsdp_dim in (("wi_0", 1), ("wi_1", 1), ("wo", wo_fsdp_dim)):
+      np.testing.assert_allclose(
+          np.asarray(grads_o_dict[w_name], np.float32),
+          np.asarray(grads_r_dict[w_name], np.float32),
+          rtol=tol,
+          atol=tol,
+      )
+      grad_padded = self._pad_spec(grads_o_dict[w_name].sharding.spec, 3)
+      self.assertEqual(grad_padded, self._pad_spec(shd_dict[w_name].spec, 3))
+      self.assertIn("fsdp", grad_padded[fsdp_dim])
+      self.assertNotIn("fsdp", grad_padded[3 - fsdp_dim])
+
+    # The explicit `psum_scatter` only exists when the weights are all-gathered inside the shard_map.
+    self.assertEqual(self._has_prim_jaxpr(grad_jaxpr, "reduce_scatter"), expect_reduce_scatter)
+    if not expect_reduce_scatter:
+      return
+
+    ep_size = max(1, extra_cfg.get("ici_expert_parallelism", 1))
+    local_e = cfg.num_experts // ep_size
+    local_expert_3d_shapes = (
+        f"[{local_e},{emb_dim},{cfg.moe_mlp_dim}]",
+        f"[{local_e},{cfg.moe_mlp_dim},{emb_dim}]",
+    )
+    ref_expert_3d_shapes = (
+        f"[{cfg.num_experts},{emb_dim},{cfg.moe_mlp_dim}]",
+        f"[{cfg.num_experts},{cfg.moe_mlp_dim},{emb_dim}]",
+    )
+    # Positive control: replicated data-parallel reference emits 3D expert-weight all-reduces; FSDP RS path does not.
+    ar_re = re.compile(r"\ball-reduce(?:-start)?\(")
+    self.assertTrue(
+        any(ar_re.search(line) and any(s in line for s in ref_expert_3d_shapes) for line in ref_hlo.splitlines())
+    )
+    self.assertIn("reduce-scatter", hlo)
+    # Only assert zero all-reduce for weights routed through `_fsdp_all_gather_major_rs`: on v5e/v6e,
+    # XLA's own tuple `all-reduce-scatter` emitter may lower tiny boundary-aligned `wi` reduce-scatters
+    # via an internal `all-reduce` sub-computation.
+    fsdp_size = int(mesh.shape["fsdp"])
+    wi_uses_rs = (emb_dim // fsdp_size) % 16 != 0
+    checked_shapes = local_expert_3d_shapes if wi_uses_rs else (f"[{local_e},{cfg.moe_mlp_dim},{emb_dim}]",)
+    for line in hlo.splitlines():
+      if ar_re.search(line) and any(s in line for s in checked_shapes):
+        self.fail(f"Unexpected expert-weight all-reduce in {sub_name}: {line}")
+
+  def _run_scan_case(self, sub_name, emb_dim, extra_cfg=None):
+    """Checks a 2-layer `lax.scan(jax.checkpoint(...))` bfloat16 `RoutedMoE` loop: no backward barrier or expert AR."""
+    n_dev = len(jax.devices())
+    common_kwargs = {
+        "per_device_batch_size": 1,
+        "max_target_length": 32,
+        "base_emb_dim": emb_dim,
+        "base_mlp_dim": 128,
+        "base_moe_mlp_dim": 128,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "megablox": False,
+        "use_tokamax_gmm": False,
+        "sparse_matmul": True,
+        "dtype": "bfloat16",
+        "weight_dtype": "bfloat16",
+        "scan_layers": True,
+        "shard_mode": "auto",
+        "log_config": False,
+        **(extra_cfg or {}),
+    }
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=f"moe_scan_rs_{sub_name}",
+        ici_fsdp_parallelism=n_dev,
+        ici_data_parallelism=1,
+        **common_kwargs,
+    )
+    ref_cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=f"moe_scan_rs_ref_{sub_name}",
+        ici_fsdp_parallelism=1,
+        ici_data_parallelism=n_dev,
+        **common_kwargs,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    ref_mesh = maxtext_utils.get_mesh_from_config(ref_cfg)
+    x_raw = jax.random.normal(
+        jax.random.PRNGKey(20),
+        (n_dev, cfg.max_target_length, emb_dim),
+        dtype=jnp.bfloat16,
+    )
+    x_shd = jax.device_put(x_raw, jax.sharding.NamedSharding(mesh, P("fsdp", None, None)))
+    x_ref = jax.device_put(x_raw, jax.sharding.NamedSharding(ref_mesh, P("data", None, None)))
+
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      m0 = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          weight_dtype=cfg.weight_dtype,
+          rngs=nnx.Rngs(21),
+      )
+      m1 = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          weight_dtype=cfg.weight_dtype,
+          rngs=nnx.Rngs(22),
+      )
+      graphdef, p0, rest = nnx.split(m0, nnx.Param, ...)
+      _, p1, _ = nnx.split(m1, nnx.Param, ...)
+      param_shardings = sharding.nnx_construct_named_sharding(p0, mesh)
+      p0_leaves, treedef = jax.tree_util.tree_flatten(p0)
+      p1_leaves = jax.tree_util.tree_leaves(p1)
+      shd_leaves = jax.tree_util.tree_leaves(param_shardings)
+      stacked_shd = [jax.sharding.NamedSharding(mesh, P(None, *s.spec)) for s in shd_leaves]
+      stacked_opt = [jax.device_put(jnp.stack([a, b], axis=0), ss) for a, b, ss in zip(p0_leaves, p1_leaves, stacked_shd)]
+
+      def scan_body(carry, layer_leaves):
+        constrained = [jax.lax.with_sharding_constraint(l, s) for l, s in zip(layer_leaves, shd_leaves)]
+        p_layer = jax.tree_util.tree_unflatten(treedef, constrained)
+        out, _, _ = nnx.merge(graphdef, p_layer, rest)(carry)
+        return carry + out, None
+
+      def scan_fwd_nocheckpoint(stacked_leaves, inp):
+        y, _ = jax.lax.scan(scan_body, inp, stacked_leaves)
+        return y
+
+      def scan_fwd_opt(stacked_leaves, inp):
+        y, _ = jax.lax.scan(jax.checkpoint(scan_body), inp, stacked_leaves)
+        return y
+
+      def loss_opt(stacked_leaves, inp):
+        return jnp.mean(scan_fwd_opt(stacked_leaves, inp).astype(jnp.float32) ** 2)
+
+      with jax.set_mesh(mesh):
+        # Without remat, `vjp_fn` runs pure backward transpose (0 `optimization_barrier`s).
+        fwd_jaxpr = jax.make_jaxpr(scan_fwd_nocheckpoint)(stacked_opt, x_shd)
+        out_vjp, vjp_fn = jax.vjp(scan_fwd_nocheckpoint, stacked_opt, x_shd)
+        bwd_jaxpr = jax.make_jaxpr(vjp_fn)(jnp.ones_like(out_vjp))
+        self.assertTrue(self._has_prim_jaxpr(fwd_jaxpr, "optimization_barrier"))
+        self.assertFalse(self._has_prim_jaxpr(bwd_jaxpr, "optimization_barrier"))
+
+        vg_opt = jax.jit(jax.value_and_grad(loss_opt, argnums=(0, 1)))
+        loss_o, (grads_o_leaves, dx_o) = vg_opt(stacked_opt, x_shd)
+        hlo = vg_opt.lower(stacked_opt, x_shd).compile().as_text()
+
+    with nn_partitioning.axis_rules(ref_cfg.logical_axis_rules):
+      rm0 = moe.RoutedMoE(
+          config=ref_cfg,
+          num_experts=ref_cfg.num_experts,
+          num_experts_per_tok=ref_cfg.num_experts_per_tok,
+          mesh=ref_mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=ref_cfg.moe_mlp_dim,
+          dtype=ref_cfg.dtype,
+          weight_dtype=ref_cfg.weight_dtype,
+          rngs=nnx.Rngs(21),
+      )
+      rm1 = moe.RoutedMoE(
+          config=ref_cfg,
+          num_experts=ref_cfg.num_experts,
+          num_experts_per_tok=ref_cfg.num_experts_per_tok,
+          mesh=ref_mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=ref_cfg.moe_mlp_dim,
+          dtype=ref_cfg.dtype,
+          weight_dtype=ref_cfg.weight_dtype,
+          rngs=nnx.Rngs(22),
+      )
+      ref_graphdef, rp0, ref_rest = nnx.split(rm0, nnx.Param, ...)
+      _, rp1, _ = nnx.split(rm1, nnx.Param, ...)
+      ref_shardings = sharding.nnx_construct_named_sharding(rp0, ref_mesh)
+      rp0_leaves, ref_treedef = jax.tree_util.tree_flatten(rp0)
+      rp1_leaves = jax.tree_util.tree_leaves(rp1)
+      ref_shd_leaves = jax.tree_util.tree_leaves(ref_shardings)
+      ref_stacked_shd = [jax.sharding.NamedSharding(ref_mesh, P(None, *s.spec)) for s in ref_shd_leaves]
+      stacked_ref = [
+          jax.device_put(jnp.stack([a, b], axis=0), ss) for a, b, ss in zip(rp0_leaves, rp1_leaves, ref_stacked_shd)
+      ]
+
+      def loss_ref(stacked_leaves, inp):
+        def body_fn(carry, layer_leaves):
+          p_layer = jax.tree_util.tree_unflatten(ref_treedef, layer_leaves)
+          out, _, _ = nnx.merge(ref_graphdef, p_layer, ref_rest)(carry)
+          return carry + out, None
+
+        y, _ = jax.lax.scan(jax.checkpoint(body_fn), inp, stacked_leaves)
+        return jnp.mean(y.astype(jnp.float32) ** 2)
+
+      with jax.set_mesh(ref_mesh):
+        vg_ref = jax.jit(jax.value_and_grad(loss_ref, argnums=(0, 1)))
+        loss_r, (grads_r_leaves, dx_r) = vg_ref(stacked_ref, x_ref)
+
+    tol = 3e-2
+    np.testing.assert_allclose(np.asarray(loss_o), np.asarray(loss_r), rtol=tol, atol=tol)
+    np.testing.assert_allclose(np.asarray(dx_o, np.float32), np.asarray(dx_r, np.float32), rtol=tol, atol=tol)
+    grads_o_dict = nnx.to_pure_dict(jax.tree_util.tree_unflatten(treedef, grads_o_leaves))
+    grads_r_dict = nnx.to_pure_dict(jax.tree_util.tree_unflatten(ref_treedef, grads_r_leaves))
+    for w_name, fsdp_dim in (("wi_0", 2), ("wi_1", 2), ("wo", 3)):
+      np.testing.assert_allclose(
+          np.asarray(grads_o_dict[w_name], np.float32),
+          np.asarray(grads_r_dict[w_name], np.float32),
+          rtol=tol,
+          atol=tol,
+      )
+      self.assertEqual(self._pad_spec(grads_o_dict[w_name].sharding.spec, 4)[fsdp_dim], ("fsdp",))
+
+    expert_3d_shapes = (
+        f"[{cfg.num_experts},{emb_dim},{cfg.moe_mlp_dim}]",
+        f"[{cfg.num_experts},{cfg.moe_mlp_dim},{emb_dim}]",
+    )
+    self.assertIn("reduce-scatter", hlo)
+    if (emb_dim // n_dev) % 128 != 0:
+      all_reduce_op_re = re.compile(r"\ball-reduce(?:-start)?\(")
+      for line in hlo.splitlines():
+        if all_reduce_op_re.search(line) and any(s in line for s in expert_3d_shapes):
+          self.fail(f"Unexpected expert-weight all-reduce in {sub_name}: {line}")
+
+
+class MoeFsdpBackwardReduceScatterTest(_MoeFsdpBackwardReduceScatterBase):
+  """CPU-mesh numerics, gradient sharding and collectives of the FSDP backward reduce-scatter path."""
+
+  def setUp(self):
+    super().setUp()
+    if len(jax.devices()) < 2:
+      self.skipTest("Requires at least 2 devices.")
+
+  def test_fsdp_all_gather_major_rs_check_vma_and_no_all_reduce(self):
+    self._check_fsdp_all_gather_major_rs()
+
+  def test_routed_moe_non16_fsdp_parity_and_no_all_reduce(self):
+    n_dev = len(jax.devices())
+    cases = [
+        ("non16_f32_auto", 36 * n_dev, "float32", "auto", {}),
+        ("non16_f32_explicit", 36 * n_dev, "float32", "explicit", {}),
+    ]
+    if n_dev >= 4:
+      cases.append(
+          (
+              "non16_cp2_fsdp",
+              36 * n_dev,
+              "float32",
+              "auto",
+              {"ici_context_parallelism": 2, "ici_fsdp_parallelism": n_dev // 2},
+          )
+      )
+      cases.append(
+          (
+              "non16_ep2_fsdp_roe",
+              36 * (n_dev // 2),
+              "float32",
+              "auto",
+              {
+                  "ici_expert_parallelism": 2,
+                  "ici_fsdp_parallelism": n_dev // 2,
+                  "num_experts": 16,
+                  "use_ring_of_experts": True,
+              },
+          )
+      )
+    for sub_name, emb_dim, weight_dtype, shard_mode, extra_cfg in cases:
+      with self.subTest(case=sub_name):
+        self._run_routed_case(sub_name, emb_dim, weight_dtype, shard_mode, extra_cfg)
+
+  def test_routed_moe_wo_fsdp_on_mlp_reduce_scatters_mlp_dim(self):
+    """`moe_wo_fsdp_on_mlp` moves wo's FSDP sharding from its embed dimension (2) to its mlp dimension (1)."""
+    n_dev = len(jax.devices())
+    extra_cfg = {
+        "custom_mesh_and_rule": "cp-as-ep",
+        "moe_wo_fsdp_on_mlp": True,
+        "base_mlp_dim": 36 * n_dev,
+        "base_moe_mlp_dim": 36 * n_dev,
+    }
+    for sub_name, shard_mode in (("wo_fsdp_on_mlp_auto", "auto"), ("wo_fsdp_on_mlp_explicit", "explicit")):
+      with self.subTest(case=sub_name):
+        self._run_routed_case(sub_name, 36 * n_dev, "float32", shard_mode, extra_cfg, wo_fsdp_dim=1)
+
+  def test_routed_moe_flag_off_or_non_tpu_hardware_keeps_boundary_all_gather(self):
+    """`moe_fsdp_grad_reduce_scatter=False` and non-TPU `hardware` keep the boundary all-gather, same numerics."""
+    n_dev = len(jax.devices())
+    for sub_name, extra_cfg in (
+        ("flag_off", {"moe_fsdp_grad_reduce_scatter": False}),
+        ("hardware_gpu", {"hardware": "gpu"}),
+        ("hardware_cpu", {"hardware": "cpu"}),
+    ):
+      with self.subTest(case=sub_name):
+        self._run_routed_case(sub_name, 36 * n_dev, "float32", "auto", extra_cfg, expect_reduce_scatter=False)
+
+  def test_scanned_checkpointed_bf16_routed_moe_no_bwd_barrier(self):
+    self._run_scan_case("non16_bf16_scan", 36 * len(jax.devices()))
+
+  def test_routed_moe_sublane_align_scales_with_dtype(self):
+    """Dim-1 `sublane_align` scales with weight dtype (8 for float32, 16 for bfloat16)."""
+    n_dev = len(jax.devices())
+    emb_dim = 128 * n_dev
+    for dt, mlp_per_shard, expect_reduce_scatter in (
+        ("float32", 12, True),
+        ("float32", 24, False),
+        ("bfloat16", 24, True),
+        ("bfloat16", 32, False),
+    ):
+      mlp_dim = mlp_per_shard * n_dev
+      with self.subTest(dtype=dt, mlp_per_shard=mlp_per_shard):
+        cfg = pyconfig.initialize(
+            [None, get_test_config_path()],
+            run_name=f"moe_sublane_align_{dt}_{mlp_per_shard}",
+            per_device_batch_size=1,
+            max_target_length=32,
+            base_emb_dim=emb_dim,
+            base_mlp_dim=mlp_dim,
+            base_moe_mlp_dim=mlp_dim,
+            num_experts=8,
+            num_experts_per_tok=2,
+            megablox=False,
+            use_tokamax_gmm=False,
+            sparse_matmul=True,
+            dtype=dt,
+            weight_dtype=dt,
+            scan_layers=False,
+            shard_mode="auto",
+            ici_fsdp_parallelism=n_dev,
+            ici_data_parallelism=1,
+            custom_mesh_and_rule="cp-as-ep",
+            moe_wo_fsdp_on_mlp=True,
+            log_config=False,
+        )
+        mesh = maxtext_utils.get_mesh_from_config(cfg)
+        act_pspec = sharding.logical_to_mesh_axes(
+            ("activation_batch", "activation_norm_length", "activation_embed"),
+            mesh,
+            rules=cfg.logical_axis_rules,
+        )
+        x_shd = jax.device_put(
+            jnp.zeros((n_dev, cfg.max_target_length, emb_dim), dtype=jnp.dtype(dt)),
+            jax.sharding.NamedSharding(mesh, act_pspec),
+        )
+        with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          model = moe.RoutedMoE(
+              config=cfg,
+              num_experts=cfg.num_experts,
+              num_experts_per_tok=cfg.num_experts_per_tok,
+              mesh=mesh,
+              kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+              kernel_axes=("embed", "mlp"),
+              intermediate_dim=cfg.moe_mlp_dim,
+              dtype=cfg.dtype,
+              weight_dtype=cfg.weight_dtype,
+              rngs=nnx.Rngs(11),
+          )
+          graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+          param_shardings = sharding.nnx_construct_named_sharding(params, mesh)
+          params_shd = jax.tree.map(jax.device_put, params, param_shardings)
+
+          def loss_opt(p, inp, gd=graphdef, r=rest):
+            out, _, _ = nnx.merge(gd, p, r)(inp)
+            return jnp.mean(out.astype(jnp.float32) ** 2)
+
+          with jax.set_mesh(mesh):
+            grad_jaxpr = jax.make_jaxpr(jax.grad(loss_opt))(params_shd, x_shd)
+        self.assertEqual(self._has_prim_jaxpr(grad_jaxpr, "reduce_scatter"), expect_reduce_scatter)
+
+
+@pytest.mark.tpu_only
+class MoeFsdpBackwardReduceScatterTpuTest(_MoeFsdpBackwardReduceScatterBase):
+  """The same cases compiled for TPU, where the tile layout decides whether XLA keeps the reduce-scatter."""
+
+  def setUp(self):
+    super().setUp()
+    if len(jax.devices()) < 2:
+      self.skipTest("Requires at least 2 devices.")
+    # XLA folds or rewrites the weight-gradient collectives (AllReduceFolder, SparseCore offload) only at O2;
+    # conftest defaults TPU tests to O0 and restores the level after each test.
+    jax.config.update("jax_optimization_level", "O2")
+
+  def test_fsdp_all_gather_major_rs_check_vma_and_no_all_reduce(self):
+    self._check_fsdp_all_gather_major_rs()
+
+  def test_routed_moe_fsdp_parity_and_no_all_reduce(self):
+    n_dev = len(jax.devices())
+    tokamax = {"use_tokamax_gmm": True, "max_target_length": 128}
+    cases = [
+        ("non16_tokamax_tpu", 36 * n_dev, {**tokamax}, 2),
+        ("lane_unaligned_64_tpu", 64 * n_dev, {**tokamax}, 2),
+        (
+            "wo_fsdp_on_mlp_tpu",
+            36 * n_dev,
+            {
+                **tokamax,
+                "custom_mesh_and_rule": "cp-as-ep",
+                "moe_wo_fsdp_on_mlp": True,
+                "base_mlp_dim": 36 * n_dev,
+                "base_moe_mlp_dim": 36 * n_dev,
+            },
+            1,
+        ),
+    ]
+    if n_dev >= 4:
+      cases.append(
+          (
+              "non16_ep2_fsdp_ra2a_tpu",
+              68 * (n_dev // 2),
+              {**tokamax, "ici_expert_parallelism": 2, "ici_fsdp_parallelism": n_dev // 2, "num_experts": 16},
+              2,
+          )
+      )
+    for sub_name, emb_dim, extra_cfg, wo_fsdp_dim in cases:
+      with self.subTest(case=sub_name):
+        self._run_routed_case(sub_name, emb_dim, "float32", "auto", extra_cfg, wo_fsdp_dim=wo_fsdp_dim)
+
+  def test_scanned_checkpointed_bf16_routed_moe_no_bwd_barrier(self):
+    n_dev = len(jax.devices())
+    tokamax = {"use_tokamax_gmm": True, "max_target_length": 128}
+    for sub_name, emb_dim in (("non16_bf16_scan_tpu", 36 * n_dev), ("aligned128_bf16_scan_tpu", 128 * n_dev)):
+      with self.subTest(case=sub_name):
+        self._run_scan_case(sub_name, emb_dim, extra_cfg=tokamax)
+
+
+class LiveMoeDroppedFracPipelineTest(parameterized.TestCase):
+  """Tests live moe.py -> train.py `moe_dropped_frac` telemetry and pytree consistency."""
+
+  def test_live_moe_dropped_frac_pipeline_producer_to_consumer(self):
+    """Proves non-mocked live moe.py -> train.py 'moe_dropped_frac' telemetry pipeline."""
+    mesh = Mesh(np.array(jax.devices()[:1]), ("fsdp",))
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        model_name="deepseek4.1-flash",
+        override_model_config=True,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_mlp_dim=32,
+        base_moe_mlp_dim=32,
+        base_emb_dim=64,
+        sparse_matmul=False,
+        skip_jax_distributed_system=True,
+    )
+    object.__setattr__(cfg, "ragged_buffer_factor", 1.0)
+    with mesh:
+      moe_block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=attentions.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("expert", "embed", "mlp"),
+          rngs=nnx.Rngs(params=0),
+          intermediate_dim=32,
+      )
+      b, s = 2, 8
+      inputs = jnp.ones((b, s, 64), dtype=jnp.float32)
+
+      # Positive test: with log_moe_dropped_frac=True, moe_dropped_frac is sowed and logged at step 0.
+      object.__setattr__(cfg, "log_moe_dropped_frac", True)
+      moe_block(inputs)
+      intermediates = nnx.state(moe_block, nnx.Intermediate).to_pure_dict()
+      dropped_values = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertGreater(len(dropped_values), 0, "moe_dropped_frac should be sowed by RoutedMoE")
+      dropped_frac = jnp.concatenate([x.astype(jnp.float32) for x in dropped_values])
+      metrics = {"moe_dropped_frac": dropped_frac}
+      log_line = train._maybe_log_step0_moe_dropped_frac(cfg, step=0, start_step=0, metrics=metrics)  # pylint: disable=protected-access
+      self.assertIsNotNone(log_line)
+      self.assertIn("MOE_DROPPED_FRAC step=0", log_line)
+      self.assertIn("ragged_buffer_factor=1.0", log_line)
+
+      # Negative Control 1: step != start_step emits None (strictly step-0 only).
+      self.assertIsNone(train._maybe_log_step0_moe_dropped_frac(cfg, step=1, start_step=0, metrics=metrics))  # pylint: disable=protected-access
+
+      # Negative Control 2: with log_moe_dropped_frac=False, moe_dropped_frac is NOT sowed.
+      moe_block_clean = moe.RoutedMoE(
+          config=cfg,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=attentions.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("expert", "embed", "mlp"),
+          rngs=nnx.Rngs(params=0),
+          intermediate_dim=32,
+      )
+      object.__setattr__(cfg, "log_moe_dropped_frac", False)
+      moe_block_clean(inputs)
+      intermediates_clean = nnx.state(moe_block_clean, nnx.Intermediate).to_pure_dict()
+      dropped_clean = maxtext_utils.collect_intermediates_by_suffix(intermediates_clean, "moe_dropped_frac")
+      self.assertEqual(len(dropped_clean), 0)
+
+  @parameterized.product(
+      use_ring_of_experts=[True],
+      log_moe_dropped_frac=[False, True],
+      num_moe_token_chunks=[1],
+  )
+  def test_sparse_matmul_dropped_frac_pytree_across_ring_and_chunks(
+      self,
+      use_ring_of_experts: bool,
+      log_moe_dropped_frac: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Verifies RouteOutput.dropped_frac pytree/shape across probe flag on ring_of_experts."""
+    self._run_sparse_matmul_dropped_frac_pytree_case(
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=log_moe_dropped_frac,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  @parameterized.parameters(
+      (False, False, 1),
+      (False, False, 2),
+      (False, True, 1),
+      (False, True, 2),
+      (True, False, 2),
+      (True, True, 2),
+  )
+  @pytest.mark.scheduled_only
+  def test_sparse_matmul_dropped_frac_pytree_across_ring_and_chunks_scheduled(
+      self,
+      use_ring_of_experts: bool,
+      log_moe_dropped_frac: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Scheduled: non-ring and multi-chunk variants of dropped_frac pytree verification."""
+    self._run_sparse_matmul_dropped_frac_pytree_case(
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=log_moe_dropped_frac,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  def _run_sparse_matmul_dropped_frac_pytree_case(
+      self,
+      *,
+      use_ring_of_experts: bool,
+      log_moe_dropped_frac: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Helper verifying RouteOutput.dropped_frac pytree/shape for one parameter tuple."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to sweep EP and chunked dropped_frac pytrees.")
+    n_fsdp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        f"dropped_frac_ring_{use_ring_of_experts}_log_{log_moe_dropped_frac}_chunks_{num_moe_token_chunks}",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=use_ring_of_experts,
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=log_moe_dropped_frac,
+        num_moe_token_chunks=num_moe_token_chunks,
+        ragged_buffer_factor=0.5,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    ra2a_ctx = (
+        contextlib.nullcontext()
+        if use_ring_of_experts
+        else mock.patch.object(
+            jax.lax,
+            "ragged_all_to_all",
+            side_effect=RequiredRaggedBufferFactorTest._cpu_ragged_all_to_all,  # pylint: disable=protected-access
+        )
+    )
+    with (
+        jax.set_mesh(mesh),
+        nn_partitioning.axis_rules(cfg.logical_axis_rules),
+        ra2a_ctx,
+    ):
+      out, _, _ = block(x)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      if log_moe_dropped_frac:
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0].shape, (1,))
+        val = float(dropped[0][0])
+        self.assertGreaterEqual(val, 0.0)
+        self.assertLessEqual(val, 1.0)
+      else:
+        self.assertEqual(len(dropped), 0)
+
+  @parameterized.product(
+      use_ring_of_experts=[True],
+      num_moe_token_chunks=[1],
+  )
+  def test_sparse_matmul_dropped_frac_skewed_routing_positive_analytic(
+      self,
+      use_ring_of_experts: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Asserts exact positive analytical drop fraction (0.75) under skewed routing."""
+    self._run_sparse_matmul_dropped_frac_skewed_analytic_case(
+        use_ring_of_experts=use_ring_of_experts,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  @parameterized.parameters((False, 1), (False, 2), (True, 2))
+  @pytest.mark.scheduled_only
+  def test_sparse_matmul_dropped_frac_skewed_routing_positive_analytic_scheduled(
+      self,
+      use_ring_of_experts: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Scheduled: non-ring and multi-chunk skewed analytical drop-fraction variants."""
+    self._run_sparse_matmul_dropped_frac_skewed_analytic_case(
+        use_ring_of_experts=use_ring_of_experts,
+        num_moe_token_chunks=num_moe_token_chunks,
+    )
+
+  def _run_sparse_matmul_dropped_frac_skewed_analytic_case(
+      self,
+      *,
+      use_ring_of_experts: bool,
+      num_moe_token_chunks: int,
+  ):
+    """Helper asserting exact 0.75 drop fraction under skewed routing."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to exercise skewed EP drop fraction.")
+    n_fsdp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        f"dropped_frac_skew_{use_ring_of_experts}_chunks_{num_moe_token_chunks}",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=use_ring_of_experts,
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=True,
+        num_moe_token_chunks=num_moe_token_chunks,
+        ragged_buffer_factor=0.5,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    ra2a_ctx = (
+        contextlib.nullcontext()
+        if use_ring_of_experts
+        else mock.patch.object(
+            jax.lax,
+            "ragged_all_to_all",
+            side_effect=RequiredRaggedBufferFactorTest._cpu_ragged_all_to_all,  # pylint: disable=protected-access
+        )
+    )
+    with (
+        jax.set_mesh(mesh),
+        nn_partitioning.axis_rules(cfg.logical_axis_rules),
+        ra2a_ctx,
+    ):
+      out, _, _ = block(x, forced_routed_experts=forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      # Routing all tokens to {0, 1} across 4 experts yields load=1.0 per active expert;
+      # ragged_buffer_factor=0.5 caps capacity at 0.25, dropping 3/4 = 0.75 of assignments.
+      self.assertAlmostEqual(float(dropped[0][0]), 0.75, places=5)
+
+  def test_sparse_matmul_dropped_frac_cp_as_ep_multiaxis(self):
+    """Verifies global_dropped_frac handles multi-axis tuple EP names (`cp-as-ep`)."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to exercise cp-as-ep multi-axis EP.")
+    n_fsdp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        "dropped_frac_cp_as_ep",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=True,
+        use_ring_of_experts=True,
+        log_moe_dropped_frac=True,
+        custom_mesh_and_rule="cp-as-ep",
+        ragged_buffer_factor=0.5,
+        ici_context_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp"), "context", None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out, _, _ = block(x, forced_routed_experts=forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      self.assertAlmostEqual(float(dropped[0][0]), 0.75, places=5)
+
+  @parameterized.product(use_ring_of_experts=[True])
+  def test_sparse_matmul_dropped_frac_skewed_dp_shards(self, use_ring_of_experts: bool):
+    """Verifies global_dropped_frac reduces across data-parallel shards with different drop rates."""
+    self._run_sparse_matmul_dropped_frac_skewed_dp_shards_case(use_ring_of_experts=use_ring_of_experts)
+
+  @parameterized.product(use_ring_of_experts=[False])
+  @pytest.mark.scheduled_only
+  def test_sparse_matmul_dropped_frac_skewed_dp_shards_scheduled(self, use_ring_of_experts: bool):
+    """Scheduled: non-ring ragged_all_to_all variant of DP-skewed global_dropped_frac reduction."""
+    self._run_sparse_matmul_dropped_frac_skewed_dp_shards_case(use_ring_of_experts=use_ring_of_experts)
+
+  def _run_sparse_matmul_dropped_frac_skewed_dp_shards_case(self, *, use_ring_of_experts: bool):
+    """Helper verifying DP-skewed global_dropped_frac reduction."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to exercise DP=2 x EP=2 skewed drop rates.")
+    n_dp = jax.device_count() // 2
+    cfg = _tiny_deepseek_config(
+        f"dropped_frac_dp_skew_{use_ring_of_experts}",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=use_ring_of_experts,
+        use_ring_of_experts=use_ring_of_experts,
+        log_moe_dropped_frac=True,
+        ragged_buffer_factor=0.5,
+        ici_data_parallelism=n_dp,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    half = bsz // 2
+    balanced_pair = jnp.array(
+        [[0, 1], [2, 3], [0, 1], [2, 3], [0, 1], [2, 3], [0, 1], [2, 3]],
+        dtype=jnp.int32,
+    )
+    f_dp0 = jnp.broadcast_to(balanced_pair, (half, cfg.max_target_length, 2))
+    f_dp1 = jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz - half, cfg.max_target_length, 2))
+    forced = jax.device_put(jnp.concatenate([f_dp0, f_dp1], axis=0), batch_sharding)
+    ra2a_ctx = (
+        contextlib.nullcontext()
+        if use_ring_of_experts
+        else mock.patch.object(
+            jax.lax,
+            "ragged_all_to_all",
+            side_effect=RequiredRaggedBufferFactorTest._cpu_ragged_all_to_all,  # pylint: disable=protected-access
+        )
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules), ra2a_ctx:
+      out, _, _ = block(x, forced_routed_experts=forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      # DP shard 0 drops 0.50 (buffer_size=4 vs load=8/expert) and DP shard 1 drops 0.75 (24/32); global = 0.625.
+      self.assertAlmostEqual(float(dropped[0][0]), 0.625, places=5)
+
+  def test_global_dropped_frac_check_vma_ep1(self):
+    """Verifies global_dropped_frac does not fail check_vma=True on size-1 EP axes."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to test check_vma=True with FSDP.")
+    cfg = _tiny_deepseek_config(
+        "dropped_frac_check_vma_ep1",
+        sparse_matmul=True,
+        megablox=False,
+        use_ragged_sort=False,
+        use_ring_of_experts=False,
+        log_moe_dropped_frac=True,
+        check_vma=True,
+        ici_fsdp_parallelism=jax.device_count(),
+        ici_expert_parallelism=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    object.__setattr__(cfg, "ragged_buffer_factor", 0.5)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P("fsdp", None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out, _, _ = block(x)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      intermediates = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      dropped = maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_dropped_frac")
+      self.assertEqual(len(dropped), 1)
+      self.assertAlmostEqual(float(dropped[0][0]), 0.0, places=5)
+
+  def test_moe_dropless_fallback_layer_with_dropped_frac(self):
+    """Verifies moe_dropless_fallback='layer' + log_moe_dropped_frac across both lax.cond branches."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 host devices to test EP=2 x FSDP=2 layer fallback with dropped_frac.")
+    cfg = _tiny_deepseek_config(
+        "dropped_frac_layer_fallback",
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=True,
+        use_ring_of_experts=True,
+        moe_dropless_fallback="layer",
+        ragged_buffer_factor=0.5,
+        log_moe_dropped_frac=True,
+        ici_fsdp_parallelism=jax.device_count() // 2,
+        ici_expert_parallelism=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=16,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    bsz = int(round(cfg.per_device_batch_size * jax.device_count()))
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("fsdp", "expert"), None, None))
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    x = jax.device_put(
+        jax.random.normal(
+            jax.random.PRNGKey(0),
+            (bsz, cfg.max_target_length, cfg.base_emb_dim),
+            dtype=cfg.dtype,
+        ),
+        batch_sharding,
+    )
+    overflow_forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out_fb, _, _ = block(x, forced_routed_experts=overflow_forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_fb))))
+      fb_inter = nnx.state(block, nnx.Intermediate).to_pure_dict()
+      fb_flags = maxtext_utils.collect_intermediates_by_suffix(fb_inter, "moe_dropless_fallback")
+      fb_dropped = maxtext_utils.collect_intermediates_by_suffix(fb_inter, "moe_dropped_frac")
+      self.assertEqual(len(fb_flags), 1)
+      self.assertTrue(bool(fb_flags[0][0]))
+      self.assertEqual(len(fb_dropped), 1)
+      self.assertEqual(fb_dropped[0].shape, (1,))
+      self.assertAlmostEqual(float(fb_dropped[0][0]), 0.0, places=5)
+
+    object.__setattr__(cfg, "ragged_buffer_factor", 1.5)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block_capped = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    balanced_pair = jnp.array([[0, 1], [2, 3]], dtype=jnp.int32)
+    balanced_seq = jnp.tile(balanced_pair, (cfg.max_target_length // 2, 1))
+    balanced_forced = jax.device_put(
+        jnp.broadcast_to(balanced_seq, (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      out_cap, _, _ = block_capped(x, forced_routed_experts=balanced_forced)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_cap))))
+      cap_inter = nnx.state(block_capped, nnx.Intermediate).to_pure_dict()
+      cap_flags = maxtext_utils.collect_intermediates_by_suffix(cap_inter, "moe_dropless_fallback")
+      cap_dropped = maxtext_utils.collect_intermediates_by_suffix(cap_inter, "moe_dropped_frac")
+      self.assertEqual(len(cap_flags), 1)
+      self.assertFalse(bool(cap_flags[0][0]))
+      self.assertEqual(len(cap_dropped), 1)
+      self.assertEqual(cap_dropped[0].shape, (1,))
+      self.assertAlmostEqual(float(cap_dropped[0][0]), 0.0, places=5)
 
 
 if __name__ == "__main__":

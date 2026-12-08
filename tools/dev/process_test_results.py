@@ -65,6 +65,52 @@ SUITE_RATIO_LIMIT = 1.20
 SUITE_FLOOR_SEC = 300.0
 SUITE_TOP_NEW_TESTS = 10
 
+# Limit on a single new test of the PR (see "new_by_pr" in process_testcase()), on every flavor. CPU runners are noisy
+# for diffs but not for absolute times: a test that takes this long is slow on any runner. Warn-only for now (a
+# warning annotation and a red row in the slow-test report). Known limit: on TPU, the first test of a class that lands
+# alone on a shard pays the cold compile, so a new test can cross the limit on one run and not on the next.
+NEW_TEST_LIMIT_SEC = 60.0
+
+# Fixed time budget per flavor: the seconds that its passed, non-scheduled_only tests may take on a run ("pr_time",
+# printed as [BUDGET] for every flavor on every run). The ratio checks above compare a PR with the latest scheduled run
+# only, so a suite that grows a little with every PR never trips them; a fixed budget does. A flavor over its budget is
+# reported as a warning on every run, and fails a PR run only when the PR's own new tests add more than
+# BUDGET_NEW_TEST_FLOOR_SEC to it, so a PR is not blamed for growth it did not add.
+# Provisional values: the 2026-12-05 per-test baseline totals +5%. That baseline also counts scheduled_only tests, so
+# the budgets have that much extra headroom; retune them from the [BUDGET] lines of scheduled runs, and lower a budget
+# once its flavor gets faster. tpu7x flavors have no budget: PR runs run only the tpu7x tests that the PR touched.
+# Flavors without a budget (e.g. decoupled) are not checked.
+SUITE_BUDGET_SEC = {
+    "cpu-integration": 8500.0,
+    "cpu-post-training-integration": 400.0,
+    "cpu-post-training-unit": 3200.0,
+    "cpu-torch-reference": 300.0,
+    "cpu-unit": 30400.0,
+    "gpu-integration": 300.0,
+    "gpu-unit": 100.0,
+    "tpu-integration": 1600.0,
+    "tpu-post-training-integration": 200.0,
+    "tpu-post-training-unit": 400.0,
+    "tpu-unit": 2100.0,
+}
+BUDGET_NEW_TEST_FLOOR_SEC = 60.0
+
+# Slow-test report (--report-md), posted on the PR and as the "Slow Test Report" check run by
+# .github/scripts/publish_slow_test_report.sh. The report itself never fails the run; it covers every flavor, CPU
+# included (the per-test regression and suite checks above skip CPU, which holds most of the test time).
+# - a new test (no baseline entry) is listed when it takes more than REPORT_NEW_TEST_SEC;
+# - an existing test on a non-CPU flavor is listed when it is at least REPORT_SLOWDOWN_SEC slower than its baseline
+#   and at least REL_REGRESSION_OTHER_RATIO times it;
+# - a flavor is listed when it fails its budget (see SUITE_BUDGET_SEC).
+# scheduled_only tests are listed too, tagged as such: they do not slow down PR runs, so they are never marked severe.
+# Rows over NEW_TEST_LIMIT_SEC or REPORT_SEVERE_SLOWDOWN_SEC are marked in red: the tests a reviewer should push back on.
+REPORT_NEW_TEST_SEC = 20.0
+REPORT_SLOWDOWN_SEC = 10.0
+REPORT_SEVERE_SLOWDOWN_SEC = 30.0
+REPORT_SCHEDULED_ONLY_TAG = " *(scheduled_only)*"
+REPORT_MAX_ROWS = 25
+REPORT_MARKER = "<!-- maxtext-slow-test-report -->"
+
 
 def extract_job_name(xml_file):
   """Extracts job/flavor name from XML filename."""
@@ -153,13 +199,32 @@ def testcase_markers(testcase):
   return markers
 
 
-def process_testcase(testcase, xml_file, job_name, baseline_data, new_baseline_data, suite_stats=None):
+def _in_modules(classname, modules):
+  """Returns whether a JUnit classname ("<module>" or "<module>.<Class>") belongs to one of `modules`."""
+  parts = classname.split(".")
+  return any(".".join(parts[:i]) in modules for i in range(1, len(parts) + 1))
+
+
+def changed_test_modules(path):
+  """Reads a file with one changed repository path per line and returns the dotted module names of its .py files."""
+  with open(path, "r", encoding="utf-8") as f:
+    return {line.strip().removesuffix(".py").replace("/", ".") for line in f if line.strip().endswith(".py")}
+
+
+def process_testcase(
+    testcase, xml_file, job_name, baseline_data, new_baseline_data, suite_stats=None, pr_changed_modules=None
+):
   """Processes a passed testcase: updates `new_baseline_data` and `suite_stats`, then checks for a per-test regression.
 
   Returns True when the test regressed and its module is not in EXCLUDED_MODULES_PER_TEST.
   `suite_stats[job_name]` holds the flavor's totals for check_suite_growth(): "base" (baseline seconds of the tests
   that have a baseline entry), "now" (seconds of the same tests plus the new ones), "new_tests" ((seconds, name) of the
-  tests with no entry) and "increases" ((seconds over baseline, name) of the tests with one).
+  tests with no entry, scheduled_only ones aside) and "increases" ((seconds over baseline, name, baseline seconds,
+  is scheduled_only) of the tests with one); "pr_time" (seconds of the non-scheduled_only tests, for the budget);
+  "new_by_pr" (the "new_tests" that the change under test added); and "new_scheduled_only" ((seconds, name) of the new
+  scheduled_only tests). On a PR run, a test with no baseline entry may also have landed on main after the latest
+  scheduled run, so when `pr_changed_modules` (the modules of the files the PR changed) is given, only the new tests in
+  those modules go to "new_by_pr"; the new-test limit, the budget and the slow-test report use "new_by_pr".
   """
   # Skip skipped, failed, or errored tests to avoid capturing ~0s or truncated durations.
   if testcase.find("skipped") is not None or testcase.find("failure") is not None or testcase.find("error") is not None:
@@ -176,16 +241,34 @@ def process_testcase(testcase, xml_file, job_name, baseline_data, new_baseline_d
   new_baseline_data[baseline_key] = time_val
 
   if suite_stats is not None:
-    stats = suite_stats.setdefault(job_name, {"base": 0.0, "now": 0.0, "new_tests": [], "increases": []})
+    stats = suite_stats.setdefault(
+        job_name,
+        {
+            "base": 0.0,
+            "now": 0.0,
+            "pr_time": 0.0,
+            "new_tests": [],
+            "new_by_pr": [],
+            "increases": [],
+            "new_scheduled_only": [],
+        },
+    )
+    is_scheduled_only = "scheduled_only" in markers
+    if not is_scheduled_only:
+      stats["pr_time"] += time_val
     if base_time is not None:
       stats["base"] += base_time
       stats["now"] += time_val
-      stats["increases"].append((time_val - base_time, full_name))
-    elif "scheduled_only" not in markers:
-      # A new scheduled_only test runs here only because the PR adds or changes it (newly_added), and later PR runs
-      # skip it, so it is left out.
+      stats["increases"].append((time_val - base_time, full_name, base_time, is_scheduled_only))
+    elif not is_scheduled_only:
       stats["now"] += time_val
       stats["new_tests"].append((time_val, full_name))
+      if pr_changed_modules is None or _in_modules(classname, pr_changed_modules):
+        stats["new_by_pr"].append((time_val, full_name))
+    else:
+      # A new scheduled_only test runs here only because the PR adds or changes it (newly_added), and later PR runs
+      # skip it, so it is left out of the suite totals; the slow-test report still lists it, tagged scheduled_only.
+      stats["new_scheduled_only"].append((time_val, full_name))
 
   # Skip per-test regression checking for CPU tests due to shared CPU multi-tenancy noise, and for tests without a
   # baseline above 0 (the ratio needs one).
@@ -252,13 +335,182 @@ def check_suite_growth(suite_stats, skip_jobs):
         for t, name in sorted(new_tests, reverse=True)[:SUITE_TOP_NEW_TESTS]:
           print(f"    {t:8.1f}s  {name}")
         print("  A renamed or moved test counts as new: if these were only renamed, this can be ignored (not required).")
-      slower = [(d, name) for d, name in sorted(stats["increases"], reverse=True) if d > 0][:SUITE_TOP_NEW_TESTS]
+      slower = [(d, name) for d, name, _, _ in sorted(stats["increases"], reverse=True) if d > 0][:SUITE_TOP_NEW_TESTS]
       if slower:
         print("  Existing tests that got slower the most:")
         for d, name in slower:
           print(f"    {d:+8.1f}s  {name}")
       print("-" * 50)
   return over_limit
+
+
+def check_new_test_limit(suite_stats):
+  """Prints a warning for each new test of the PR over NEW_TEST_LIMIT_SEC."""
+  over_limit = sorted(
+      ((seconds, job_name, name) for job_name, stats in suite_stats.items() for seconds, name in stats["new_by_pr"]),
+      reverse=True,
+  )
+  for seconds, job_name, name in over_limit:
+    if seconds <= NEW_TEST_LIMIT_SEC or job_name == "unknown":
+      continue
+    print(
+        f"::warning::[NEW TEST LIMIT] New test {name} takes {seconds:.1f}s on {job_name} (limit "
+        f"{NEW_TEST_LIMIT_SEC:.0f}s). Make it faster or mark it scheduled_only."
+    )
+
+
+def check_suite_budgets(suite_stats, skip_jobs):
+  """Prints the flavors over their SUITE_BUDGET_SEC and returns the failing ones as (flavor, seconds, budget, new).
+
+  A flavor fails when it is over its budget and the PR's new tests ("new_by_pr") take more than
+  BUDGET_NEW_TEST_FLOOR_SEC; over its budget alone is a warning. Flavors in `skip_jobs` (a missing or unreadable shard
+  result file) have short totals and are not checked.
+  """
+  failing = []
+  for job_name, stats in sorted(suite_stats.items()):
+    budget = SUITE_BUDGET_SEC.get(job_name)
+    if budget is None or job_name in skip_jobs:
+      continue
+    print(f"[BUDGET] Flavor {job_name}: {stats['pr_time']:.0f}s of its {budget:.0f}s budget.")
+    if stats["pr_time"] <= budget:
+      continue
+    new_time = sum(t for t, _ in stats["new_by_pr"])
+    message = (
+        f"Flavor {job_name} takes {stats['pr_time']:.0f}s, over its {budget:.0f}s budget; "
+        f"its new tests take {new_time:.0f}s."
+    )
+    if new_time > BUDGET_NEW_TEST_FLOOR_SEC:
+      failing.append((job_name, stats["pr_time"], budget, new_time))
+      print(
+          f"::error::[SUITE BUDGET] {message} Speed up or remove tests to make room for new ones. A renamed or "
+          "moved test counts as new: if these were only renamed, this can be ignored (not required)."
+      )
+    else:
+      print(f"::warning::[SUITE BUDGET] {message}")
+  return failing
+
+
+def _red(text):
+  """Renders `text` in bold red in a GitHub comment (GitHub math supports \\color; markdown has no colors)."""
+  return f"$\\color{{red}}{{\\textbf{{{text}}}}}$"
+
+
+def _group_by_test(rows):
+  """Groups report rows by test name.
+
+  Takes (seconds, flavor, name, cell, severe, scheduled_only) rows and returns
+  [(max seconds, name, any severe, any scheduled_only, [(flavor, cell)])], PR-run tests first, then slowest first.
+  """
+  grouped = {}
+  for seconds, flavor, name, cell, severe, scheduled_only in rows:
+    entry = grouped.setdefault(name, [0.0, False, False, []])
+    entry[0] = max(entry[0], seconds)
+    entry[1] = entry[1] or severe
+    entry[2] = entry[2] or scheduled_only
+    entry[3].append((flavor, cell))
+  result = [(s, name, sev, sched, sorted(f)) for name, (s, sev, sched, f) in grouped.items()]
+  return sorted(result, key=lambda r: (r[3], -r[0], r[1]))
+
+
+def _short_test_name(full_name):
+  """Returns "<Class>.<test>" (or "<module>.<test>" for a test function) from "<module>[.<Class>].<test>[params]"."""
+  base, bracket, params = full_name.partition("[")
+  return ".".join(base.split(".")[-2:]) + bracket + params
+
+
+def _report_table(lines, value_header, grouped, max_rows):
+  """Appends a markdown table of `grouped` rows (from _group_by_test) to `lines`, capped at `max_rows` (None: all)."""
+  lines.append(f"| Test | Flavor | {value_header} |")
+  lines.append("| --- | --- | --- |")
+  for _, name, severe, scheduled_only, flavors in grouped[:max_rows]:
+    prefix = "\U0001f534 " if severe else ""
+    tag = REPORT_SCHEDULED_ONLY_TAG if scheduled_only else ""
+    flavor_names = "<br>".join(flavor for flavor, _ in flavors)
+    cells = "<br>".join(cell for _, cell in flavors)
+    lines.append(f"| {prefix}`{_short_test_name(name)}`{tag} | {flavor_names} | {cells} |")
+  if max_rows is not None and len(grouped) > max_rows:
+    lines.append(f"\n...and {len(grouped) - max_rows} more (the Track Test Duration job log lists them all).")
+  lines.append("")
+
+
+def build_slow_test_report(suite_stats, budget_failures, max_rows=REPORT_MAX_ROWS):
+  """Returns a markdown report of new slow tests, slowed-down tests and failed budgets, or "" when there are none.
+
+  `budget_failures` is the list returned by check_suite_budgets(); each table is capped at `max_rows` (None: all).
+  """
+  new_rows, slower_rows = [], []
+  for job_name, stats in suite_stats.items():
+    if job_name == "unknown":
+      continue
+    new_tests = [(t, n, False) for t, n in stats["new_by_pr"]]
+    new_tests += [(t, n, True) for t, n in stats["new_scheduled_only"]]
+    for seconds, name, scheduled_only in new_tests:
+      if seconds > REPORT_NEW_TEST_SEC:
+        severe = not scheduled_only and seconds > NEW_TEST_LIMIT_SEC
+        cell = _red(f"{seconds:.1f}s") if severe else f"{seconds:.1f}s"
+        new_rows.append((seconds, job_name, name, cell, severe, scheduled_only))
+    # Slowdowns on CPU flavors are runner noise as often as not (a PR that changed only CI scripts showed dozens of
+    # 10-60s "slowdowns" there), so only new CPU tests are reported; the per-test regression check skips CPU too.
+    is_cpu = "cpu" in job_name.lower()
+    for increase, name, base_time, scheduled_only in [] if is_cpu else stats["increases"]:
+      now = base_time + increase
+      if increase >= REPORT_SLOWDOWN_SEC and now >= base_time * REL_REGRESSION_OTHER_RATIO:
+        severe = not scheduled_only and increase >= REPORT_SEVERE_SLOWDOWN_SEC
+        delta = _red(f"+{increase:.1f}s") if severe else f"(+{increase:.1f}s)"
+        cell = f"{base_time:.1f}s \u2192 {now:.1f}s {delta}"
+        slower_rows.append((increase, job_name, name, cell, severe, scheduled_only))
+  if not new_rows and not slower_rows and not budget_failures:
+    return ""
+
+  new_grouped, slower_grouped = _group_by_test(new_rows), _group_by_test(slower_rows)
+  lines = [REPORT_MARKER, "## \u23f1\ufe0f Slow test report", ""]
+  lines.append(
+      "This PR adds slow tests or makes existing ones slower. Every second added here is paid by every later PR. "
+      "Please check regressions, and ask your agent to optimize tests. Some ideas: jit init/forward/backward instead "
+      "of running eagerly on TPU, use scaled-down models and synthetic data, and cache shared references. Keep one "
+      "fast test per feature on every PR and mark slower variants scheduled_only."
+  )
+  if any(r[4] for r in new_rows + slower_rows):
+    lines.append("")
+    lines.append(
+        f"\U0001f534 marks the worst offenders: new tests over the {NEW_TEST_LIMIT_SEC:.0f}s limit, or "
+        f"tests slowed down by {REPORT_SEVERE_SLOWDOWN_SEC:.0f}s or more."
+    )
+  lines.append("")
+  if budget_failures:
+    lines.append(f"### \U0001f534 {len(budget_failures)} flavor(s) over their time budget")
+    lines.append("")
+    lines.append("| Flavor | Time / budget | New tests in this PR |")
+    lines.append("| --- | --- | --- |")
+    for job_name, seconds, budget, new_time in budget_failures:
+      lines.append(f"| {job_name} | {_red(f'{seconds:.0f}s')} / {budget:.0f}s | {new_time:.0f}s |")
+    lines.append("")
+    lines.append(
+        "Speed up or remove tests in these flavors to make room for new ones. A renamed or moved test counts as new: "
+        "if these were only renamed, this can be ignored."
+    )
+    lines.append("")
+  if new_grouped:
+    pr_total = sum(r[0] for r in new_rows if not r[5])
+    lines.append(
+        f"### {len(new_grouped)} new test(s) taking more than {REPORT_NEW_TEST_SEC:.0f}s "
+        f"({pr_total:.0f}s in total on PR runs)"
+    )
+    lines.append("")
+    _report_table(lines, "Duration", new_grouped, max_rows)
+  if slower_grouped:
+    lines.append(
+        f"### {len(slower_grouped)} existing test(s) slower by {REPORT_SLOWDOWN_SEC:.0f}s or more "
+        f"(and by {(REL_REGRESSION_OTHER_RATIO - 1) * 100:.0f}% or more) than on main"
+    )
+    lines.append("")
+    _report_table(lines, "Main \u2192 this PR", slower_grouped, max_rows)
+  lines.append(
+      "Tests tagged *scheduled_only* run only on scheduled runs, so they do not slow down PRs; they are listed for "
+      "visibility. A renamed or moved test counts as new. Slowdowns are not reported for CPU flavors, where they are "
+      "mostly runner noise."
+  )
+  return "\n".join(lines) + "\n"
 
 
 def main():
@@ -285,6 +537,18 @@ def main():
       help="Path to save the benchmark JSON file",
       default=None,
   )
+  parser.add_argument(
+      "--report-md",
+      type=str,
+      help="Path to write a markdown report of new slow and slowed-down tests (written only when there are any)",
+      default=None,
+  )
+  parser.add_argument(
+      "--pr-changed-files",
+      type=str,
+      help="File listing the paths that the PR changed: only new tests in those files count as the PR's new tests",
+      default=None,
+  )
   args = parser.parse_args()
 
   xml_files = sorted(glob.glob(os.path.join(args.xml_dir, "*.xml")))
@@ -306,6 +570,8 @@ def main():
       }
     except Exception as e:  # pylint: disable=broad-exception-caught
       print(f"Error loading baseline {args.baseline}: {e}")
+
+  pr_changed_modules = changed_test_modules(args.pr_changed_files) if args.pr_changed_files else None
 
   # Initialize with existing baseline data, so flavors and tests that do not run in this invocation keep their entries.
   new_baseline_data = dict(baseline_data)
@@ -351,7 +617,9 @@ def main():
 
         # Micro-level regression check (enforced for non-excluded modules, warn-only for excluded); also adds the
         # test to its flavor's suite totals.
-        if process_testcase(testcase, xml_file, job_name, baseline_data, new_baseline_data, suite_stats):
+        if process_testcase(
+            testcase, xml_file, job_name, baseline_data, new_baseline_data, suite_stats, pr_changed_modules
+        ):
           has_regression = True
 
       if job_name != "unknown" or job_count > 0:
@@ -365,6 +633,19 @@ def main():
 
   # Suite-level check of new-test cost (like-for-like time per flavor, new tests included).
   has_suite_regression = bool(check_suite_growth(suite_stats, set(missing_shards) | corrupt_jobs))
+  check_new_test_limit(suite_stats)
+  budget_failures = check_suite_budgets(suite_stats, set(missing_shards) | corrupt_jobs)
+
+  if args.report_md:
+    report = build_slow_test_report(suite_stats, budget_failures)
+    if report:
+      with open(args.report_md, "w", encoding="utf-8") as f:
+        f.write(report)
+      # The log gets every row; the PR comment and check run get the capped report.
+      full_report = build_slow_test_report(suite_stats, budget_failures, max_rows=None)
+      print(f"Wrote slow-test report to {args.report_md}. All rows:\n{full_report}")
+    else:
+      print("No new slow or slowed-down tests to report.")
 
   # Prune stale baseline entries (deleted, renamed, moved, or skipped tests) for flavors that ran all shards.
   # Flavors that did not run in this invocation or have missing/corrupt shards keep their previous baseline entries.
@@ -446,11 +727,13 @@ def main():
   if has_errors:
     print("\nOne or more critical errors occurred during execution.")
     sys.exit(1)
-  elif has_regression or has_suite_regression:
+  elif has_regression or has_suite_regression or budget_failures:
     if has_regression:
       print("\nOne or more tests regressed significantly.")
     if has_suite_regression:
       print("\nOne or more flavors grew past the suite limits (see [SUITE REGRESSION] above).")
+    if budget_failures:
+      print("\nOne or more flavors are over their time budget (see [SUITE BUDGET] above).")
     if args.warn_only:
       print("Non-blocking mode active: exiting with code 0.")
       sys.exit(0)

@@ -217,6 +217,8 @@ class CheckpointManager:
     # The step of the save most recently handed to Orbax, so a failure that surfaces later can
     # be attributed to it.
     self._in_flight_step: int | None = None
+    # Non-Param leaves pinned until the in-flight async save finishes so fwd_bwd replacements do not stall DeleteRefs.
+    self._in_flight_non_param_refs: list[Any] = []
     self._uses_colocated_python = False
     if not checkpoint_dir:
       return
@@ -307,7 +309,6 @@ class CheckpointManager:
     try:
       self._checkpoint_manager.wait()
     except Exception as e:
-      self._in_flight_step = None
       if step is not None:
         logging.error(
             "The background half of the checkpoint save at step %s failed with %s: %s; re-raising it.",
@@ -316,7 +317,11 @@ class CheckpointManager:
             e,
         )
       raise
-    self._in_flight_step = None
+    finally:
+      self._in_flight_step = None
+      refs = self._in_flight_non_param_refs
+      self._in_flight_non_param_refs = []
+      refs.clear()
 
   def should_save(self, step: int, force: bool = False) -> bool:
     """Returns whether `step` should be checkpointed under the current save policy."""
@@ -366,14 +371,18 @@ class CheckpointManager:
 
     custom_metadata_payload = copy.deepcopy(custom_metadata)
     if self._use_async:
-      saved = (
-          self._checkpoint_manager.save_checkpointables_async(
-              step, checkpointables, custom_metadata=custom_metadata_payload, force=True
-          )
-          is not None
+      response = self._checkpoint_manager.save_checkpointables_async(
+          step, checkpointables, custom_metadata=custom_metadata_payload, force=True
       )
+      saved = response is not None
       if saved:
         self._in_flight_step = step
+        _, non_params = nnx.split_state(params, nnx.Param, ...)
+        non_param_refs = jax.tree.leaves(non_params)
+        if non_param_refs:
+          # Bind a per-save list so a late completion callback cannot clear a subsequent save's refs.
+          self._in_flight_non_param_refs = non_param_refs
+          response.on_complete(lambda _saved, refs=non_param_refs: refs.clear())
     else:
       saved = self._checkpoint_manager.save_checkpointables(
           step, checkpointables, custom_metadata=custom_metadata_payload, force=True
@@ -456,7 +465,24 @@ class CheckpointManager:
           f"fresh run over it. {type(e).__name__}: {e}"
       ) from e
 
-    nnx.update(checkpoint_state.model, restored_items["model_params"])
+    # Orbax stores a PRNG key array as its raw key data, which has one more trailing dimension
+    # than the key itself, and can restore the key with that data's sharding (e.g. `P(None,)` on
+    # a scalar key). `jax.jit` rejects such a sharding, so put each key back on its target's.
+    def _key_on_target_sharding(restored: Any, target: Any) -> Any:
+      target_sharding = getattr(target, "sharding", None)
+      if (
+          isinstance(restored, jax.Array)
+          and jax.dtypes.issubdtype(restored.dtype, jax.dtypes.prng_key)
+          and target_sharding is not None
+          and restored.sharding != target_sharding
+      ):
+        return jax.device_put(restored, target_sharding)
+      return restored
+
+    restored_model = jax.tree.map(
+        _key_on_target_sharding, restored_items["model_params"], abstract_checkpointables["model_params"]
+    )
+    nnx.update(checkpoint_state.model, restored_model)
     if checkpoint_state.optimizer is not None:
       nnx.update(checkpoint_state.optimizer, restored_items["optimizer_state"])
 

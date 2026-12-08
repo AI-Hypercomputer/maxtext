@@ -1109,8 +1109,9 @@ class RoutedMoEReplicationFp8TpuTest(parameterized.TestCase):
           weight_dtype=jnp.float32,
           rngs=nnx.Rngs(0),
       )
-      layer = qwix.quantize_model(layer, qwix.QtProvider([rule]), x, forced_routed_experts=forced)
-      nnx.pop(layer, nnx.Intermediate)
+      # Absmax and fixed calibrations keep no quant stats, so skip qwix's eager init forward: it would run the
+      # quantized Pallas MoE op by op on TPU before the jitted step compiles the same computation.
+      layer = qwix.quantize_model(layer, qwix.QtProvider([rule]), x, forced_routed_experts=forced, skip_nnx_init=True)
 
       @nnx.jit
       def step(m, h):

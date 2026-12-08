@@ -14,9 +14,11 @@
 
 """The NNX Unified TrainState."""
 
+import collections
 from typing import Any
 
 from flax import nnx
+from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
 
@@ -253,6 +255,20 @@ def from_linen_checkpoint_dict(linen_pure_dict):
   return result
 
 
+def _split_checkpoint_components(state: nnx.State):
+  """Partitions an nnx.State by Variable type into `(linen_state, aux, ephemeral, custom_model)`."""
+  params, rng_state, batch_stats, caches, intermediates, rest = nnx.split_state(
+      state, nnx.Param, nnx.RngState, nnx.BatchStat, nnx.Cache, nnx.Intermediate, ...
+  )
+  optimizer = nnx.State({"optimizer": rest["optimizer"]}) if "optimizer" in rest else nnx.State({})
+  custom_model = rest["model"] if "model" in rest else nnx.State({})
+  custom = nnx.State({"model": custom_model}) if "model" in rest else nnx.State({})
+  linen_state = nnx.merge_state(params, optimizer)
+  aux = nnx.merge_state(rng_state, batch_stats, custom)
+  ephemeral = nnx.merge_state(caches, intermediates)
+  return linen_state, aux, ephemeral, custom_model
+
+
 def split_for_checkpoint(state: nnx.State):
   """Partitions an nnx.State by its on-disk destination.
 
@@ -269,14 +285,7 @@ def split_for_checkpoint(state: nnx.State):
   subclass persists (via `aux`) instead of being silently dropped. Save and restore must
   partition identically, so both go through here.
   """
-  params, rng_state, batch_stats, caches, intermediates, rest = nnx.split_state(
-      state, nnx.Param, nnx.RngState, nnx.BatchStat, nnx.Cache, nnx.Intermediate, ...
-  )
-  optimizer = nnx.State({"optimizer": rest["optimizer"]}) if "optimizer" in rest else nnx.State({})
-  custom = nnx.State({"model": rest["model"]}) if "model" in rest else nnx.State({})
-  linen_state = nnx.merge_state(params, optimizer)
-  aux = nnx.merge_state(rng_state, batch_stats, custom)
-  ephemeral = nnx.merge_state(caches, intermediates)
+  linen_state, aux, ephemeral, _ = _split_checkpoint_components(state)
   return linen_state, aux, ephemeral
 
 
@@ -296,6 +305,36 @@ def to_checkpoint_dict(state: nnx.State | nnx.Module):
   aux = aux_state.to_pure_dict()
   if aux:
     linen_dict["nnx_aux"] = aux
+  return linen_dict
+
+
+def to_checkpoint_dict_for_save(state: nnx.State | nnx.Module):
+  """Like `to_checkpoint_dict`, plus `params/<col>` copies of custom model variables for params-only loaders.
+
+  Full-state training resume already restores persistent custom non-Param model variables (e.g.
+  `MoEBiasVar`) from `nnx_aux` via `split_for_checkpoint`. Params-only loaders
+  (`load_params_from_path`, `from_pretrained`) only read the Linen `params` subtree, so mirroring
+  each custom collection from the same `_split_checkpoint_components` partition under `params/<col>`
+  keeps save and restore in sync without altering `to_checkpoint_dict` (which also builds restore
+  targets).
+  """
+  if isinstance(state, nnx.Module):
+    state = nnx.state(state)
+  linen_state, aux_state, _, custom_model = _split_checkpoint_components(state)
+  pure = linen_state.to_pure_dict()
+  linen_dict = to_linen_checkpoint_dict({"model": pure.get("model", {}), "optimizer": pure.get("optimizer", {})})
+  aux = aux_state.to_pure_dict()
+  if aux:
+    linen_dict["nnx_aux"] = aux
+  custom_collections: dict[str, dict[tuple[Any, ...], Any]] = collections.defaultdict(dict)
+  for path_tuple, leaf in nnx.to_flat_state(custom_model):
+    if isinstance(leaf, nnx.Variable):
+      col = variablelib.variable_name_from_type(leaf.type, allow_register=True)
+      if col != "params":
+        custom_collections[col][tuple(path_tuple)] = leaf.get_value()
+  if custom_collections and isinstance(linen_dict.get("params"), dict):
+    for col, col_flat in custom_collections.items():
+      linen_dict["params"][col] = nnx.traversals.unflatten_mapping(col_flat)
   return linen_dict
 
 

@@ -216,6 +216,14 @@ weight_sparsity_m: null
 weight_sparsity_update_step: 10
 # The first number of steps before updating the sparsity masks.
 weight_sparsity_start_step: 50
+# Comma-separated, ascending decoder layer indices or inclusive ranges to apply weight-only sparsity to
+# (e.g. "0-13,24-31"). Empty means all decoder layers. Requires weight_sparsity_n/m, quantization="",
+# use_qwix_quantization=True, and scan_layers=False. Weight-only sparsity masks weights on every forward pass;
+# weight_sparsity_start_step and weight_sparsity_update_step apply only to the fp8_full SparsityModule path.
+weight_sparsity_layers: ""
+# Only apply weight-only sparsity to routed MoE expert kernels, not dense matmuls. Requires weight_sparsity_n/m,
+# quantization="", use_qwix_quantization=True, and num_experts > 1.
+weight_sparsity_experts_only: False
 # Whether to use Transformer Engine's collective GEMM overlap algorithm with quantization in MLP layers. Note: only valid with tensor-sequence parallelism.
 # "disabled" means no overlap, "mlp" means to only overlap up and down projections in MLP layers,
 # and "full" means to overlap MLP projections as well as the QKV and output projection layers in attention.
@@ -343,6 +351,7 @@ moe_dropless_fallback: None
 retry_dropless_first_steps: 0 # with moe_dropless_fallback=step, run steps with step - start_step < N directly with the dropless program (no normal attempt). 0 = off.
 first_phase_ragged_buffer_factor: 0.0 # with moe_dropless_fallback=step and retry_dropless_first_steps=N, the first N steps use this ragged buffer factor (drops replay dropless). 0 = off.
 log_required_ragged_buffer_factor: false # probe: log per step and MoE layer the min ragged_buffer_factor avoiding drops (REQUIRED_RBF).
+log_moe_dropped_frac: false # Log the per-MoE-layer dropped-token fraction at the first train step.
 warmup_programs_in_init: false # before init_stop/run_start, run each precompiled train/eval program once on a synthetic batch (state unchanged), then a cross-host barrier.
 warmup_skip_train_dropless: false # requires warmup_programs_in_init=true; do not warm the train_dropless program (its warmup holds a second copy of the train state in HBM and can OOM). Use only when that warmup OOMs; the first dropless replay then pays the program's first load.
 log_step_diagnostics: false # append grad/param norms, max |grad|, routed-bias checksum, nonzero bias updates and the overflow flag to every training step log line
@@ -531,6 +540,10 @@ moe_weight_quantization_granularity: "per_channel"
 # Shard RoutedMoE.wo ([experts, mlp, embed]) over FSDP on its intermediate mlp dim ('mlp_moe_out') instead of its
 # embed dim when logical_axis_rules define 'mlp_moe_out' and 'embed_moe_out' (e.g. cp-as-ep, cp-as-ep-dense-*).
 moe_wo_fsdp_on_mlp: false
+# TPU only: all-gather RoutedMoE expert weights over FSDP inside the sparse_matmul shard_map and reduce-scatter their
+# gradients major-most when the per-shard FSDP slice is not TPU-tile aligned (e.g. GPT-OSS 2880 / 8 = 360). No effect on
+# tile-aligned weights or on GPU/CPU. Set to false to restore the all-gather at the shard_map boundary.
+moe_fsdp_grad_reduce_scatter: true
 # use fsdp and fsdp_transpose axes for sharding the moe weights
 use_2d_fsdp_sharding: false
 
@@ -698,6 +711,10 @@ prefetch_fsdp_defer_grad_reduce_scatter: false
 # each weight gradient's DCN all-reduce one backward step behind its intra-slice FSDP reduce-scatter (set false
 # to fall back to single-stage reduction).
 prefetch_fsdp_two_stage_dcn: true
+# With prefetch_fsdp_weights=true, shard_mode='explicit', quantization='fp8_full', use_qwix_quantization=true,
+# and static ('fixed,...') weight_quantization_calibration_method, quantize FSDP-sharded 2D+ weights to
+# float8_e4m3fn before cross-layer all-gather and carry them in float8_e4m3fn across the scan loop.
+prefetch_fsdp_fp8_weights: false
 # Training (scan_layers: true, shard_mode: 'auto'): hoist FSDP all-gathers of small scanned kernels (<= 16 MiB per
 # layer and <= 512 MiB per stacked tensor per device, such as MoE router GateLogit, small GQA K/V projections, and GDN
 # beta/alpha projections) out of the layer scan so each stack is gathered once over its FSDP axes (preserving tensor
@@ -788,6 +805,7 @@ qk_nope_head_dim: 128
 qk_rope_head_dim: 64
 v_head_dim: 128
 use_sliced_mla_proj: false # Whether to slice projection kernel weights before contraction in MLA instead of running full projection + jnp.split.
+mla_hybrid_ulysses: false # MLA-Aware Hybrid Ulysses CP: all-gather compressed [c_kv, k_rope] across context axis, shard wkv_b/Q/K/V/O across heads, and run local full-sequence attention.
 use_mla_absorbed_mqa: false # Whether to use Absorbed-Query Latent MQA mode in MLA (optimizes AR decode KV cache footprint/bandwidth at the cost of higher prefill/training FLOPs).
 
 # Compressed Attention parameters
@@ -814,6 +832,7 @@ ds41_engram_n_heads: 0 # Engram hash heads per n-gram size.
 ds41_engram_head_dim: 0 # Engram table row size.
 ds41_engram_pad_id: 2 # Token filling n-gram slots that have no history.
 ds41_engram_compressed_vocab_size: 0 # Expected size of the compressed (normalized) tokenizer vocab (0: unchecked).
+ds41_activation_quant: false # Emulate TileLang FP8/FP4 activation quantize-dequantize round-trips.
 
 # QK-Clip (Muon Clip) Configuration
 use_qk_clip: false  # Enable QK-Clip (supported in MLA with DotProduct or Tokamax Splash)
@@ -1169,6 +1188,8 @@ train_data_columns: ['text'] # for DPO dataset containing "chosen" and "rejected
 train_image_column: 'image'
 eval_data_columns: ['text'] # for DPO dataset containing "chosen" and "rejected"
 eval_image_column: 'image'
+train_audio_column: 'audio'  # audio SFT: column holding the clip (HF Audio dict / bytes / path)
+eval_audio_column: 'audio'
 default_prompt: ''
 packing: true
 # Whether to use continuous stream chunking (unpacked monolithic token stream with 0% padding,
@@ -1233,7 +1254,7 @@ hf_access_token: ''
 # For more details, see https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/guides/data_input_pipeline/data_input_grain.md
 grain_train_files: ''
 grain_eval_files: ''
-grain_train_mixture_config_path: '' # ArrayRecord-only JSON mixture configuration.
+grain_train_mixture_config_path: '' # ArrayRecord-only JSON mixture configuration: a local, mounted or gs:// path.
 grain_file_type: 'arrayrecord' # arrayrecord, tfrecord, parquet, mmap, or mmap_npy
 grain_packing_type: 'first_fit' # 'first_fit', 'best_fit' or 'concat_then_split'. See details of the corresponding module in https://google-grain.readthedocs.io/en/latest/grain.experimental.html
 grain_worker_count: 1 # Set to -1 to enable auto-tuning: automatically determines optimal worker count. See https://google-grain.readthedocs.io/en/latest/_autosummary/grain.experimental.pick_performance_config.html
@@ -1257,6 +1278,11 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 grain_index_storage_option: null
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 grain_use_elastic_iterator: false # For elastic training, set to this true and packing=false
+# Virtual shards (K) for Grain's IterDataset ElasticIterator (packing or mixtures; unused otherwise). Checkpoints
+# restore onto at most K hosts (= chips / chips_per_host, or 1 if head-node Pathways). 0 (auto) uses the full
+# JobSet host count (Pathways elastic) or current hosts; set K >= max hosts if resuming later on more hosts/slices.
+# Keep K near max hosts: each host runs ceil(K / hosts) reader threads per mixture dataset.
+grain_elastic_num_shards: 0
 # Megatron-LM indexed datasets (grain_file_type=mmap or mmap_npy).
 mmap_eod_id: 0 # must match the EOD token written during Megatron preprocessing
 blend_cache_dir: '' # optional runtime cache for multi-dataset mmap_npy global blend indices
@@ -1433,7 +1459,7 @@ gradient_clipping_threshold: 1.0
 # batch by accumulating the gradient over a set of steps.
 gradient_accumulation_steps: 1
 
-opt_type: "adamw"  # one of "adamw", "adam_pax", "sgd", or "muon"
+opt_type: "adamw"  # one of "adamw", "adam_pax", "adam_pax_low_memory", "sgd", or "muon"
 param_update_stochastic_rounding: false # Stochastically round optimizer updates into bf16 params (no fp32 master copy otherwise loses small updates).
 
 # If true, skip the training step when loss or gradient spike is detected
@@ -1460,6 +1486,21 @@ adamw_mask: [] # List of parameter names/patterns to exclude from weight decay i
 mu_dtype: "" # data type to store "mu" of AdamW tracking the first moment. Inherits from  weight_dtype if unset.
 # Setting nu_dtype is not yet supported by optax, instead nu_dtype is always inherited from weights.
 # See b/399961932 for more.
+
+# opt_type "adam_pax_low_memory" only: rounding of bf16 parameter updates.
+# "nearest": round to nearest (no extra state); "kahan": deterministic Kahan-compensated updates (a residual with the
+# bf16 params' shape and dtype in optimizer state); "stochastic": unbiased stochastic rounding seeded by
+# stochastic_rounding_seed. The rounding happens inside the optimizer, so it applies wherever optimizers.get_optimizer
+# builds the optimizer, independently of the training loop. Caveats: with scan_layers=True, get_optimizer needs the NNX
+# model to find each parameter's layer-scan axes, and the distillation trainer calls it without one, so distillation
+# needs scan_layers=False; the RL trainer builds its own AdamW optimizer, so in RL this option is only validated and
+# has no effect. param_update_stochastic_rounding instead rounds at apply time for any optimizer, on the pre-training
+# and training-engine paths only (seeded by init_weights_seed). The two cannot be combined.
+bf16_update_rounding: "nearest"
+stochastic_rounding_seed: 0
+# opt_type "adam_pax_low_memory" only: learning-rate multiplier for routed MoE expert weights (wi/wi_0/wi_1/wo in a MoE
+# block, excluding shared experts).
+moe_expert_lr_multiplier: 1.0
 
 # Muon optimizer parameters
 # https://github.com/google-deepmind/optax/blob/main/optax/contrib/_muon.py
@@ -1780,6 +1821,8 @@ image_placeholder: "<|image|>"
 video_placeholder: "<|video|>"
 audio_placeholder: "<|audio|>"
 use_audio_in_video: false
+# Audio SFT: static number of log-mel frames per clip (100 frames/s); clips are zero-padded / truncated to it.
+audio_max_mel_frames: 3000
 video_max_grid_t: null
 video_max_grid_h: null
 video_max_grid_w: null
@@ -1789,7 +1832,9 @@ posemb_type_for_vit: "learn"
 # Set it to avoid unnecessary padding if you know the maximum number of images per example.
 max_num_images_per_example: -1
 # Synthetic multimodal data (SyntheticMultimodalDataSource in input_pipeline/synthetic_data_processing.py): rows of
-# random text and random media in the raw form a real dataset provides. Images are generated when use_multimodal is set
+# random text and random media in the raw form a real dataset provides. Multimodal SFT (use_sft and use_multimodal)
+# trains on them with dataset_type=synthetic, through the same preprocessing as a real dataset, so it needs a
+# tokenizer_path; other runs keep the static batch of random token ids. Images are generated when use_multimodal is set
 # and the count range allows them: source height and width (pixels, sampled independently, so any aspect ratio in
 # between) and the count per example are drawn uniformly from these inclusive ranges.
 synthetic_image_height_range: [224, 2160]
@@ -1819,6 +1864,16 @@ out_hidden_size_for_vit: 512
 temporal_patch_size_for_vit: 2
 num_position_embeddings_for_vit: 1024
 deepstack_visual_indexes_for_vit: []
+
+# DeepSeek-V4.1 vision encoder
+ds41_vision_downsample_ratio: 3
+ds41_vision_grid: [39, 39]
+ds41_vision_min_pixels: 295936 # 544 * 544 minimum pixel floor for dynamic-resolution resize
+ds41_vision_max_n_token: 1024 # Maximum LLM image-span tokens per image under dynamic resolution
+ds41_vision_max_wh_ratio: null # Optional maximum width/height aspect ratio before resize
+ds41_dynamic_vision_grid: false # Opt synthetic/AOT shape helpers into max-padded P_max dynamic grids
+ds41_image_token_id: 129264
+ds41_routed_bias_vl_update_rate: 0.0 # Multimodal MoE bias_vl update rate (0.0 freezes bias_vl; < 0 inherits routed_bias_update_rate).
 
 ### Audio encoder configs (Qwen3-OmniMoe)
 d_model_for_audio: 256

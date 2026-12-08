@@ -119,6 +119,10 @@ class _DenseSplashKernel:
   def tree_unflatten(cls, _, children):
     return cls(*children)
 
+  def manual_sharding_spec(self, sharding):
+    """Shards the mask rows over the query sequence, as the real kernel shards its per-row mask metadata."""
+    return _DenseSplashKernel(sharding.spec)
+
   def __call__(self, query, key, value, segment_ids, sinks=None, max_logit_value=None):
     del sinks, max_logit_value
     group = query.shape[0] // key.shape[0]
