@@ -164,6 +164,7 @@ def evaluate_sample_on_rank0(
     tt_full: np.ndarray | None,
     cos_diag: bool,
     tokenizer: Any,
+    emit_metrics_log: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
   """Evaluates all gates for one gathered sample strictly on `jax.process_index() == 0`."""
   min_vocab = min(full_train_logits.shape[-1], golden_logits.shape[-1])
@@ -271,7 +272,8 @@ def evaluate_sample_on_rank0(
   r12 = {"text_positions_gates": text_gates, "image_positions_metrics": image_metrics}
   rec_a = {**r1, **r2, **r3, **r4, **r5, **r6, **r7, **r8, **r9}
   record = {**rec_a, **r10, **r11, **r12, "failure_reasons": reasons, "passed": passed}
-  max_logging.log(f"MASKED_PREFILL_SAMPLE_METRICS: {json.dumps(record)}")
+  if emit_metrics_log:
+    max_logging.log(f"MASKED_PREFILL_SAMPLE_METRICS: {json.dumps(record)}")
   saved = None
   if test_args.output_logits_path:
     prompt = dp.get("formatted_prompt") or dp.get("prompt") or ""
