@@ -460,6 +460,14 @@ class TestGemma4VisionEncoderEndToEnd(BaseGemma4VisionTestCaseWithMesh):
   """End-to-end test for the full vision encoder."""
 
   def test_vision_encoder_matches_torch(self):
+    self._assert_vision_encoder_matches_torch(h=672, w=960, num_tokens=self.config.vision_output_length)
+
+  def test_vision_encoder_matches_torch_at_another_image_size(self):
+    # 30 x 21 patches. The 3x3 pooling gives 10 x 7 tokens, not vision_output_length.
+    self._assert_vision_encoder_matches_torch(h=480, w=336, num_tokens=70)
+
+  def _assert_vision_encoder_matches_torch(self, h, w, num_tokens):
+    """Compares the MaxText and Hugging Face vision encoders on random h x w images that pool to num_tokens."""
     torch_model = TorchGemma4VisionModel(torch_vision_config)
     torch_model.eval()
 
@@ -468,7 +476,6 @@ class TestGemma4VisionEncoderEndToEnd(BaseGemma4VisionTestCaseWithMesh):
     copy_gemma4_vision_encoder_weights(torch_model, jax_model)
 
     batch_size = 2
-    h, w = 672, 960
     c = self.config.num_channels_for_vit
     patch_size = self.config.patch_size_for_vit
 
@@ -481,15 +488,14 @@ class TestGemma4VisionEncoderEndToEnd(BaseGemma4VisionTestCaseWithMesh):
     torch_positions = torch.from_numpy(np.array(jax_positions)).long()
 
     torch_output = torch_model(torch_patches, torch_positions)
-    torch_lhs = torch_output.last_hidden_state.view(
-        batch_size, self.config.vision_output_length, self.config.hidden_size_for_vit
-    )
+    torch_lhs = torch_output.last_hidden_state.view(batch_size, num_tokens, self.config.hidden_size_for_vit)
 
     # MaxText Gemma4VisionEncoderLayer expects 4D (NHWC) or 5D (N, num_images, H, W, C)
     jax_output = jax_model(jax_images, deterministic=True)
 
     # jax_output has shape [batch, num_images=1, length, dim], squeeze num_images for comparison
     jax_output_squeezed = jax_output.squeeze(1)
+    self.assertEqual(jax_output_squeezed.shape, (batch_size, num_tokens, self.config.hidden_size_for_vit))
 
     assert_all_close_jax_torch(
         jax_output_squeezed,
