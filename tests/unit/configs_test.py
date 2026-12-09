@@ -392,36 +392,125 @@ def declared_remat_fields() -> set[str]:
   }
 
 
-def checkpoint_names_in_tree() -> set[str]:
-  """Literal names passed to checkpoint_name(...) anywhere under src/maxtext.
+def _import_aliases(tree: ast.Module) -> dict[str, str]:
+  """Maps every name an import statement binds in a file to the dotted path it stands for.
+
+  `from jax.ad_checkpoint import checkpoint_name as cn` binds cn to
+  jax.ad_checkpoint.checkpoint_name, and `from jax import ad_checkpoint as adc` binds adc
+  to jax.ad_checkpoint. Imports inside functions count too.
+  """
+  aliases = {}
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+      for alias in node.names:
+        # `import a.b` binds only `a`; `import a.b as c` binds `c` to a.b.
+        local = alias.asname or alias.name.partition(".")[0]
+        aliases[local] = alias.name if alias.asname else local
+    elif isinstance(node, ast.ImportFrom):
+      prefix = "." * node.level + (node.module or "")
+      for alias in node.names:
+        aliases[alias.asname or alias.name] = f"{prefix}.{alias.name}"
+  return aliases
+
+
+def _dotted_name(node: ast.AST, aliases: dict[str, str], module: str) -> str | None:
+  """Resolves a Name or Attribute chain, such as adc.checkpoint_name, to a dotted path.
+
+  The leftmost name is looked up in the file's imports; a name that is not imported is
+  taken to be defined in the file itself.
+  """
+  attributes = []
+  while isinstance(node, ast.Attribute):
+    attributes.append(node.attr)
+    node = node.value
+  if not isinstance(node, ast.Name):
+    return None
+  return ".".join([aliases.get(node.id, f"{module}.{node.id}"), *reversed(attributes)])
+
+
+def checkpoint_names_in_tree(src_dir: str = MAXTEXT_SRC_DIR) -> set[str]:
+  """Names passed to checkpoint_name(...) anywhere under src_dir (src/maxtext by default).
 
   Parsed with ast rather than a regex for two reasons: calls nest, as in
   checkpoint_name(checkpoint_name(x, "mlpwi_0"), "moe_mlpwi_0"), and a textual
   scan also matches checkpoint_name( written inside a comment or docstring --
   including the one in configs/types.py explaining which names are absent, which
   would make this check vacuously pass for exactly the names it should catch.
+
+  Each file's imports are resolved, so a call through an alias such as
+  `from jax.ad_checkpoint import checkpoint_name as cn` is found, and so is a name
+  passed as a module-level string constant, including one imported from another module.
   """
-  names = set()
-  for dirpath, _, filenames in os.walk(MAXTEXT_SRC_DIR):
+  modules = {}
+  for dirpath, _, filenames in os.walk(src_dir):
     for filename in filenames:
       if not filename.endswith(".py"):
         continue
-      with open(os.path.join(dirpath, filename), "rt", encoding="utf-8") as f:
+      path = os.path.join(dirpath, filename)
+      with open(path, "rt", encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=filename)
-      for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-          continue
-        func = node.func
-        called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-        if called != "checkpoint_name":
-          continue
-        # checkpoint_name(x, "name") or checkpoint_name(x, name="name").
-        argument = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
-        if argument is None and len(node.args) > 1:
-          argument = node.args[1]
-        if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-          names.add(argument.value)
+      module = os.path.relpath(path[: -len(".py")], os.path.dirname(src_dir)).replace(os.sep, ".")
+      modules[module.removesuffix(".__init__")] = (tree, _import_aliases(tree))
+
+  # Module-level assignments, to resolve a name passed as a constant such as MOE_PACKED_ROUTING_MAPS.
+  assignments = {}
+  for module, (tree, aliases) in modules.items():
+    for statement in tree.body:
+      if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        target = statement.targets[0]
+      elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        target = statement.target
+      else:
+        continue
+      if isinstance(target, ast.Name):
+        assignments[f"{module}.{target.id}"] = (statement.value, aliases, module)
+
+  def literal_value(node, aliases, module, seen=frozenset()):
+    if isinstance(node, ast.Constant):
+      return node.value if isinstance(node.value, str) else None
+    qualified = _dotted_name(node, aliases, module)
+    if qualified not in assignments or qualified in seen:
+      return None
+    value, value_aliases, value_module = assignments[qualified]
+    return literal_value(value, value_aliases, value_module, seen | {qualified})
+
+  names = set()
+  for module, (tree, aliases) in modules.items():
+    for node in ast.walk(tree):
+      if not isinstance(node, ast.Call):
+        continue
+      called = _dotted_name(node.func, aliases, module)
+      if called is None or called.rpartition(".")[2] != "checkpoint_name":
+        continue
+      # checkpoint_name(x, "name") or checkpoint_name(x, name="name").
+      argument = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+      if argument is None and len(node.args) > 1:
+        argument = node.args[1]
+      name = literal_value(argument, aliases, module) if argument is not None else None
+      if name is not None:
+        names.add(name)
   return names
+
+
+def test_checkpoint_names_in_tree_resolves_imports(tmp_path):
+  """Aliased imports and string constants are followed; comments and computed names are not."""
+  package = tmp_path / "maxtext"
+  package.mkdir()
+  (package / "names.py").write_text('SHARED = "via_constant"\n', encoding="utf-8")
+  (package / "model.py").write_text(
+      "from jax.ad_checkpoint import checkpoint_name as cn\n"
+      "from jax import ad_checkpoint as adc\n"
+      "from maxtext import names\n"
+      "LOCAL = names.SHARED\n"
+      "def f(x, suffix):\n"
+      '  x = cn(x, "via_function_alias")\n'
+      '  x = adc.checkpoint_name(x, name="via_module_alias")\n'
+      "  x = cn(x, LOCAL)\n"
+      '  x = cn(x, "computed_" + suffix)\n'
+      '  return x  # checkpoint_name(x, "in_comment")\n',
+      encoding="utf-8",
+  )
+  assert checkpoint_names_in_tree(str(package)) == {"via_function_alias", "via_module_alias", "via_constant"}
 
 
 def test_custom_remat_tensors_match_declared_fields():
