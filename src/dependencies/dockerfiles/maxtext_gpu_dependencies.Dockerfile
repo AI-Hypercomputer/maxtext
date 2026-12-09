@@ -81,6 +81,7 @@ RUN --mount=type=bind,from=airlock-bootstrap,source=/airlock-apt-methods,target=
     rm -rf /var/lib/apt/lists/* && rm -f /usr/lib/apt/methods/ar+https
 
 # Upgrade pip, setuptools, wheel, uv, install nvidia-nvtx-cu12/nvidia-nccl-cu12 for transformer-engine-jax build, and clean up ensurepip cache
+ENV PIP_NO_CACHE_DIR=1
 RUN (trap 'kill $SLEEP_PID 2>/dev/null || true; exit 0' TERM INT; while true; do sleep 60 & SLEEP_PID=$!; wait $SLEEP_PID || break; echo "[build keepalive] $(date -u +%H:%M:%S)"; done) & \
     KEEPALIVE_PID=$!; trap 'kill $KEEPALIVE_PID 2>/dev/null || true; wait $KEEPALIVE_PID 2>/dev/null || true' EXIT; \
     python3 -m pip install --upgrade --no-cache-dir --ignore-installed pip setuptools wheel uv keyrings.google-artifactregistry-auth nvidia-nvtx-cu12 nvidia-nccl-cu12 && \
@@ -160,7 +161,7 @@ RUN --mount=type=cache,id=uv-${TARGETARCH},target=/root/.cache/uv \
     rm -f /usr/lib/apt/methods/ar+https && \
     find /usr/local/lib -type d -path "*/nvidia/*/lib" ! -path "*/nvidia/nccl/lib" > /etc/ld.so.conf.d/nvidia-wheels.conf && \
     ldconfig && \
-    rm -rf /deps/src/maxtext
+    rm -rf /deps/src/maxtext /root/.cache/pip
 
 # Install CUDA 12-pinned libnccl2 and libnccl-dev and configure NCCL plugin path for multi-node GKE communication
 ARG NCCL_DEB_VERSION=2.32.3-1+cuda12.9
