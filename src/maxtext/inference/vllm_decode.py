@@ -27,6 +27,9 @@ Example usage:
       decode_sampling_nucleus_p=1.0 \
       decode_sampling_top_k=0.0 \
       use_chat_template=True
+
+Add `use_m3_model=true` to serve the m3 implementation of a supported model
+(`maxtext.m3.models.MODEL_VLLM_SERVING_SUPPORT`, see `src/maxtext/m3/README.md`).
 """
 
 import os
@@ -51,6 +54,7 @@ import transformers
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout.vllm_rollout import VllmRollout
 from vllm import LLM
+
 # Force uses_mrope to False to disable 3D multimodal position IDs in text-only runs.
 # TODO(b/520142315): Class-level monkey patching is required here because ModelConfig.uses_mrope
 # is evaluated during the internal initialization of the LLM engine, making instance-level
@@ -110,6 +114,7 @@ def create_vllm_llm(config: Config, **overrides: Any) -> LLM:
       "additional_config": {
           "maxtext_config": {
               "model_name": config.model_name,
+              "use_m3_model": config.use_m3_model,
               "use_multimodal": config.use_multimodal,
               "weight_dtype": config.weight_dtype.name,
               "allow_split_physical_axes": True,
@@ -345,6 +350,9 @@ def main(argv: Sequence[str]) -> None:
   adapter.register(config)
 
   if FLAGS.use_tunix:
+    if config.use_m3_model:
+      # The Tunix rollout syncs weights through the legacy `TunixMaxTextAdapter` parameter layout.
+      raise NotImplementedError("--use_tunix is not supported with use_m3_model=true yet; run without --use_tunix.")
     maxtext_model, mesh = model_creation_utils.from_pretrained(config)
     if config.lora.enable_lora:
       maxtext_model = lora_utils.apply_lora_to_model(maxtext_model, mesh, config)

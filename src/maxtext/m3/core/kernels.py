@@ -28,6 +28,10 @@ on `Auto` mesh axes inside `jax.jit` and `ScannedLayers`. Because
 them as static module attributes across `nnx.split`, `nnx.merge`, `jax.jit`,
 and layer scan transforms.
 
+vLLM serving (`attention` in `PAGED_ATTENTION_MODES`) resolves a
+`PagedAttentionKernel` through the same `attention_from_config`; models call
+it with the external paged KV cache the runner owns.
+
 Note: `KernelBackend.TOKAMAX` (`"tokamax"`) routes to upstream
 `tokamax.dot_product_attention`, whereas `KernelBackend.SPLASH` (`"splash"`) bridges
 `maxtext.kernels.tokamax_splash_attention` for `tpu7x` `SEQ_MINOR`, `max_logit_value`,
@@ -40,6 +44,7 @@ import enum
 import functools
 import importlib
 import math
+import os
 import sys
 from typing import Any, Literal
 
@@ -50,7 +55,13 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from maxtext.m3.core.sharding import DefaultSharding, MeshAxes, Sharding, TensorType
+from maxtext.m3.core.sharding import (
+    PAGED_ATTENTION_MODES,
+    DefaultSharding,
+    MeshAxes,
+    Sharding,
+    TensorType,
+)
 
 
 class KernelBackend(enum.StrEnum):
@@ -67,7 +78,9 @@ VALID_KERNEL_BACKENDS: tuple[str, ...] = tuple(b.value for b in KernelBackend)
 AttentionBackend = Literal["auto", "jax", "xla", "tokamax", "splash", "cudnn"] | KernelBackend
 
 _SPLASH_TILE_ALIGNMENT = 128
-_VALID_ATTENTION_MODES = ("dot_product", "flash", "autoselected", "cudnn_flash_te") + VALID_KERNEL_BACKENDS + ("xla",)
+_VALID_ATTENTION_MODES = (
+    ("dot_product", "flash", "autoselected", "cudnn_flash_te") + VALID_KERNEL_BACKENDS + ("xla",) + PAGED_ATTENTION_MODES
+)
 _VALID_ATTENTION_TYPES = ("global", "local_sliding", "mla")
 _VALID_QKV_LAYOUTS = ("HEAD_DIM_MINOR", "SEQ_MINOR")
 _LEGACY_BACKEND_ALIASES: dict[str, KernelBackend] = {
@@ -733,6 +746,107 @@ class AttentionKernel:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class PagedAttentionKernel:
+  """Static descriptor for ragged paged attention over an external paged KV cache, for vLLM serving.
+
+  The serving counterpart of `AttentionKernel`, resolved by the same
+  `attention_from_config` when `attention` is one of `PAGED_ATTENTION_MODES`.
+  It differs in what it is called with: vLLM hands the model one flat batch of
+  scheduled tokens from many requests, and the history each token attends to
+  lives in the paged KV cache the `tpu-inference` runner owns. The kernel
+  writes this step's keys and values into the cache and attends over each
+  request's pages, so the cache is an argument and a result rather than
+  module state (`m3/README.md`, engine invariants), and causal masking comes
+  from `attention_metadata` instead of positions or segment ids.
+
+  `mesh` is the runner's mesh, the one the model is built on: the kernel
+  shards over its axes by name (`tpu_inference` `ShardingAxisName`).
+  """
+
+  mesh: Any
+  sliding_window: int | None = None
+  attn_logits_soft_cap: float | None = None
+  use_batched_rpa: bool = False
+
+  def __post_init__(self) -> None:
+    if self.mesh is None:
+      raise ValueError("PagedAttentionKernel needs the serving mesh the model is built on; got mesh=None.")
+    if self.sliding_window is not None and int(self.sliding_window) <= 0:
+      raise ValueError(f"PagedAttentionKernel.sliding_window must be > 0 when set; got {self.sliding_window!r}.")
+    if self.attn_logits_soft_cap is not None and float(self.attn_logits_soft_cap) <= 0.0:
+      raise ValueError(
+          f"PagedAttentionKernel.attn_logits_soft_cap must be > 0 when set; got {self.attn_logits_soft_cap!r}."
+      )
+
+  def __call__(
+      self,
+      query: jax.Array,
+      key: jax.Array,
+      value: jax.Array,
+      *,
+      kv_cache: jax.Array,
+      attention_metadata: Any,
+      sinks: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Attends `query` over the paged cache, after writing `key` and `value` into it.
+
+    Args:
+      query: `[tokens, length, heads, head_dim]`, already scaled and position-encoded.
+      key: `[tokens, length, kv_heads, head_dim]`, position-encoded.
+      value: `[tokens, length, kv_heads, head_dim]`.
+      kv_cache: This layer's paged KV cache, as allocated by the runner.
+      attention_metadata: This layer's `tpu_inference` `AttentionMetadata`
+        (`seq_lens`, `block_tables`, `query_start_loc`, `request_distribution`).
+      sinks: Optional per-head attention sinks.
+
+    Returns:
+      The attention output, shaped like `query`, and the updated cache.
+    """
+    rpa = _import_ragged_paged_attention(use_batched_rpa=self.use_batched_rpa)
+    kwargs = {} if self.attn_logits_soft_cap is None else {"attn_logits_soft_cap": self.attn_logits_soft_cap}
+    out, kv_cache = rpa(
+        self.mesh,
+        query.reshape(-1, *query.shape[2:]),
+        key.reshape(-1, *key.shape[2:]),
+        value.reshape(-1, *value.shape[2:]),
+        kv_cache,
+        attention_metadata.seq_lens,
+        attention_metadata.block_tables,
+        attention_metadata.query_start_loc,
+        attention_metadata.request_distribution,
+        sinks,
+        1.0,  # sm_scale: the model scales the query
+        self.sliding_window,
+        update_kv_cache=True,
+        **kwargs,
+    )
+    return out.reshape(query.shape), kv_cache
+
+
+def layer_attention_metadata(attention_metadata: Any, layer_idx: int) -> Any:
+  """Returns layer `layer_idx`'s metadata: `attention_metadata` itself, or its `layer.<i>` / `<i>` entry when grouped."""
+  if isinstance(attention_metadata, dict):
+    return attention_metadata.get(f"layer.{layer_idx}", attention_metadata.get(layer_idx))
+  return attention_metadata
+
+
+def _import_ragged_paged_attention(*, use_batched_rpa: bool = False) -> Any:
+  """Returns `tpu_inference`'s sharded ragged paged attention, which only a serving install has."""
+  if use_batched_rpa:
+    os.environ["USE_BATCHED_RPA_KERNEL"] = "1"
+  try:
+    # pylint: disable=import-outside-toplevel
+    # pytype: disable=import-error
+    from tpu_inference.layers.common.attention_interface import sharded_ragged_paged_attention
+  except ImportError as e:
+    raise ImportError(
+        f"attention in {PAGED_ATTENTION_MODES} runs tpu-inference's ragged paged attention kernel, which needs the "
+        "vLLM serving dependencies (see docs/install_maxtext.md, `maxtext[tpu-post-train]`)."
+    ) from e
+  return sharded_ragged_paged_attention
+
+
 XLA_ATTENTION = AttentionKernel("xla")
 JAX_ATTENTION = AttentionKernel(KernelBackend.JAX)
 AUTO_ATTENTION = AttentionKernel(KernelBackend.AUTO)
@@ -751,6 +865,9 @@ def validate_attention_config(config: Any, *, mesh: Any = None) -> None:
   attention_mode = _cfg_attr(config, "attention", "autoselected")
   if attention_mode not in _VALID_ATTENTION_MODES:
     raise ValueError(f"m3 supports attention in {_VALID_ATTENTION_MODES}; got {attention_mode!r}.")
+  if attention_mode in PAGED_ATTENTION_MODES:
+    _validate_paged_attention_config(config, mesh=mesh)
+    return
 
   explicit_kb = _cfg_attr(config, "kernel_backend", None)
   parsed_explicit_kb = parse_kernel_backend(explicit_kb, allow_legacy_aliases=True) if explicit_kb is not None else None
@@ -854,6 +971,66 @@ def validate_attention_config(config: Any, *, mesh: Any = None) -> None:
     SplashConfig.from_config(config, local=attention_type == "local_sliding")
 
 
+def _validate_paged_attention_config(config: Any, *, mesh: Any = None) -> None:
+  """Validates the settings ragged paged attention reads, refusing the ones it cannot honor."""
+  attention_mode = _cfg_attr(config, "attention")
+  attention_type = _cfg_attr(config, "attention_type", "global")
+  attention_type = getattr(attention_type, "value", attention_type)
+  if attention_type not in ("global", "local_sliding"):
+    raise ValueError(
+        f"attention={attention_mode!r} supports attention_type in ('global', 'local_sliding'); got {attention_type!r}."
+    )
+  if attention_type == "local_sliding":
+    _require_positive_sliding_window(config)
+  explicit_kb = _cfg_attr(config, "kernel_backend", None)
+  if explicit_kb is not None and parse_kernel_backend(explicit_kb, allow_legacy_aliases=True) != KernelBackend.AUTO:
+    raise ValueError(
+        f"attention={attention_mode!r} runs tpu-inference's ragged paged attention kernel; "
+        f"kernel_backend={explicit_kb!r} cannot be combined with it."
+    )
+  if bool(_cfg_attr(config, "sa_gqa_head_stacking", False)):
+    raise ValueError(f"sa_gqa_head_stacking=True is a Splash attention setting; got attention={attention_mode!r}.")
+  quantization = _cfg_attr(config, "quantization", "")
+  if quantization:
+    raise ValueError(f"quantization={quantization!r} is not supported with attention={attention_mode!r} in m3 yet.")
+  if mesh is not None:
+    mesh_shape = dict(mesh.shape)
+    for axis in ("dcp", "pcp"):
+      if int(mesh_shape.get(axis, 1)) > 1:
+        raise ValueError(
+            f"attention={attention_mode!r} does not implement context parallelism in m3 yet; "
+            f"got a mesh with {axis}={mesh_shape[axis]}."
+        )
+
+
+def paged_attention_from_config(
+    config: Any,
+    *,
+    mesh: Any,
+    causal: bool = True,
+    sliding_window: int | None = None,
+    attn_logits_soft_cap: float | None = None,
+) -> PagedAttentionKernel:
+  """Resolves the serving `PagedAttentionKernel` from `config` on the serving `mesh`."""
+  _validate_paged_attention_config(config, mesh=mesh)
+  if not causal:
+    raise ValueError(f"attention={_cfg_attr(config, 'attention')!r} only supports causal=True in m3; got causal=False.")
+  attention_type = _cfg_attr(config, "attention_type", "global")
+  attention_type = getattr(attention_type, "value", attention_type)
+  if sliding_window is None and attention_type == "local_sliding":
+    sliding_window = _require_positive_sliding_window(config)
+  if attn_logits_soft_cap is None:
+    cfg_cap = _cfg_attr(config, "attn_logits_soft_cap", None)
+    if cfg_cap is not None and float(cfg_cap) > 0.0:
+      attn_logits_soft_cap = float(cfg_cap)
+  return PagedAttentionKernel(
+      mesh=mesh,
+      sliding_window=sliding_window,
+      attn_logits_soft_cap=attn_logits_soft_cap,
+      use_batched_rpa=_cfg_attr(config, "attention") == "vllm_batched_rpa",
+  )
+
+
 def _splash_layout_problem(
     *,
     num_q_heads: int,
@@ -941,9 +1118,17 @@ def attention_from_config(
     causal: bool = True,
     sliding_window: int | None = None,
     attn_logits_soft_cap: float | None = None,
-) -> AttentionKernel:
-  """Resolves an `AttentionKernel` from `config` and `sharding` without touching traced inputs."""
+) -> AttentionKernel | PagedAttentionKernel:
+  """Resolves an attention kernel from `config` and `sharding` without touching traced inputs.
+
+  An `AttentionKernel`, or `PagedAttentionKernel` when `attention` is one of
+  `PAGED_ATTENTION_MODES` (for vLLM serving with an external paged KV cache).
+  """
   validate_attention_config(config, mesh=mesh)
+  if _cfg_attr(config, "attention", "autoselected") in PAGED_ATTENTION_MODES:
+    return paged_attention_from_config(
+        config, mesh=mesh, causal=causal, sliding_window=sliding_window, attn_logits_soft_cap=attn_logits_soft_cap
+    )
   resolved_sharding = sharding or DefaultSharding()
 
   attention_type = _cfg_attr(config, "attention_type", "global")

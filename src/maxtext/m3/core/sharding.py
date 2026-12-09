@@ -44,7 +44,7 @@ import contextvars
 import dataclasses
 import enum
 import math
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 import warnings
 
 from flax import nnx
@@ -74,6 +74,15 @@ from maxtext.common.common_types import CustomRule, ShardMode
 # mesh order.
 MESH_AXIS_NAMES = ("data", "stage", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert")
 DEFAULT_SHARDING_AXES = ("data", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert")
+_REQUIRED_MESH_AXES = ("data", "fsdp", "tensor", "expert")
+_OPTIONAL_MESH_AXES = frozenset(MESH_AXIS_NAMES) - frozenset(_REQUIRED_MESH_AXES)
+
+# The mesh `tpu-inference` builds for vLLM serving, which a served model has to
+# be placed on as it is: the runner, the paged KV caches and the ragged paged
+# attention kernel all name these axes. `data` and `model` are always there;
+# the others exist only under the multi-axis ("new model design") layout.
+SERVING_MESH_AXIS_NAMES = ("data", "attn_dp", "attn_dp_expert", "expert", "model", "dcp", "pcp")
+SERVING_REQUIRED_MESH_AXES = ("data", "model")
 
 # Mesh axes whose legacy config fields are not named after them:
 # `ici_pipeline_parallelism` sizes `stage`.
@@ -131,16 +140,18 @@ def ambient_mesh_is_explicit() -> bool:
   return explicit == len(axis_types) and explicit > 0
 
 
-def _validate_mesh_axes(mapped: MeshAxes, axis: str, tensor_name: str) -> None:
-  """Rejects mesh axis names that are not in `MESH_AXIS_NAMES`."""
+def _validate_mesh_axes(
+    mapped: MeshAxes, axis: str, tensor_name: str, known_axes: Sequence[str] = MESH_AXIS_NAMES
+) -> None:
+  """Rejects mesh axis names that are not in `known_axes` (the strategy's `mesh_axis_names`)."""
   if mapped is None:
     return
   names = (mapped,) if isinstance(mapped, str) else tuple(mapped)
-  unknown = [name for name in names if name not in MESH_AXIS_NAMES]
+  unknown = [name for name in names if name not in known_axes]
   if unknown:
     raise ValueError(
         f"Sharding rule for logical axis {axis!r} of tensor {tensor_name!r} returned unknown mesh "
-        f"axes {unknown}; expected names from {MESH_AXIS_NAMES}."
+        f"axes {unknown}; expected names from {tuple(known_axes)}."
     )
 
 
@@ -149,8 +160,12 @@ def project_spec_to_mesh(
     mesh_or_axes: Mesh | jax.sharding.AbstractMesh | Sequence[str],
     *,
     drop_explicit_unit_axes: bool = True,
+    known_axes: Sequence[str] = MESH_AXIS_NAMES,
 ) -> P:
   """Projects `spec` onto `mesh_or_axes`, dropping absent optional axes (and size-1 explicit axes when requested).
+
+  `known_axes` is the vocabulary an absent axis may come from (a strategy's
+  `mesh_axis_names`); any other name is a typo and raises.
 
   Keeps 4-axis test meshes (e.g. `("data", "fsdp", "tensor", "expert")`) working
   with 7-axis rules. Activation specs (`drop_explicit_unit_axes=True`) also drop
@@ -181,7 +196,7 @@ def project_spec_to_mesh(
     names = (entry,) if isinstance(entry, str) else tuple(entry)
     kept = []
     for name in names:
-      if name not in axis_names and name not in MESH_AXIS_NAMES:
+      if name not in axis_names and name not in known_axes:
         raise ValueError(f"PartitionSpec {spec!r} references unknown mesh axis {name!r}; mesh has {sorted(axis_names)}.")
       if name in axis_names and (explicit_shape is None or explicit_shape.get(name, 2) > 1):
         kept.append(name)
@@ -224,7 +239,15 @@ class Sharding(abc.ABC):
   catch-all turns a misspelled logical axis into silent full replication, which
   costs performance without ever failing a test. Raising surfaces it the first
   time the model is constructed.
+
+  `mesh_axis_names` is the mesh vocabulary a strategy's rules may name, and
+  `required_mesh_axes` the subset a mesh must have for the strategy to be used
+  on it (`check_mesh`). Training strategies keep the defaults; a strategy for a
+  mesh somebody else builds (`ServingSharding`) declares that mesh's names.
   """
+
+  mesh_axis_names: ClassVar[tuple[str, ...]] = MESH_AXIS_NAMES
+  required_mesh_axes: ClassVar[tuple[str, ...]] = _REQUIRED_MESH_AXES
 
   @abc.abstractmethod
   def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
@@ -261,7 +284,7 @@ class Sharding(abc.ABC):
         resolved.append(None)
         continue
       mapped = self.map_axis(axis, tensor_name, tensor_type)
-      _validate_mesh_axes(mapped, axis, tensor_name)
+      _validate_mesh_axes(mapped, axis, tensor_name, self.mesh_axis_names)
       for mesh_axis in (mapped,) if isinstance(mapped, str) else tuple(mapped or ()):
         if mesh_axis in claimed:
           raise ValueError(
@@ -274,7 +297,12 @@ class Sharding(abc.ABC):
     ambient = jax.sharding.get_abstract_mesh()
     if not ambient.empty:
       ambient_mesh_is_explicit()
-      return project_spec_to_mesh(spec, ambient, drop_explicit_unit_axes=tensor_type != TensorType.WEIGHT)
+      return project_spec_to_mesh(
+          spec,
+          ambient,
+          drop_explicit_unit_axes=tensor_type != TensorType.WEIGHT,
+          known_axes=self.mesh_axis_names,
+      )
     return spec
 
   def out_sharding(self, tensor_name: str, axes: Sequence[str | None]) -> P | None:
@@ -442,12 +470,17 @@ def enter_mesh_scope(mesh: Mesh | jax.sharding.AbstractMesh | None, *, shard_mod
   yield
 
 
-_REQUIRED_MESH_AXES = ("data", "fsdp", "tensor", "expert")
-_OPTIONAL_MESH_AXES = frozenset(MESH_AXIS_NAMES) - frozenset(_REQUIRED_MESH_AXES)
-
-
-def check_mesh(mesh: Mesh | jax.sharding.AbstractMesh, axis_names: Sequence[str] = DEFAULT_SHARDING_AXES) -> None:
+def check_mesh(
+    mesh: Mesh | jax.sharding.AbstractMesh,
+    axis_names: Sequence[str] = DEFAULT_SHARDING_AXES,
+    *,
+    required: Sequence[str] | None = None,
+) -> None:
   """Refuses a mesh that a strategy resolving to `axis_names` cannot use as asked.
+
+  `required` names the axes the mesh must have; by default every one of
+  `axis_names` that is not an optional training axis. A strategy over another
+  mesh vocabulary passes its own (`Sharding.required_mesh_axes`).
 
   Specs name only `axis_names` (`_validate_mesh_axes`). On a mesh missing one
   of the required axes, placement fails with an opaque "resource axis not found"
@@ -462,7 +495,8 @@ def check_mesh(mesh: Mesh | jax.sharding.AbstractMesh, axis_names: Sequence[str]
   Raises:
     ValueError: Naming the missing axes and the split ones.
   """
-  required = [axis for axis in axis_names if axis not in _OPTIONAL_MESH_AXES]
+  if required is None:
+    required = [axis for axis in axis_names if axis not in _OPTIONAL_MESH_AXES]
   missing = [axis for axis in required if axis not in mesh.axis_names]
   split = {axis: size for axis, size in dict(mesh.shape).items() if axis not in axis_names and size > 1}
   if missing or split:
@@ -547,9 +581,64 @@ class DefaultSharding(Sharding):
         raise KeyError(f"No sharding rule for logical axis {axis!r} ({tensor_type.value}) on tensor {tensor_name!r}.")
 
 
-def sharding_from_config(config: Any) -> DefaultSharding:
-  """Builds `DefaultSharding` from `config`."""
-  del config
+@dataclasses.dataclass(frozen=True)
+class ServingSharding(Sharding):
+  """Sharding rules for a model served by vLLM on the mesh `tpu-inference` builds.
+
+  Serving does not choose its mesh: the `tpu-inference` runner builds one over
+  `SERVING_MESH_AXIS_NAMES` and allocates the paged KV caches on it, and the
+  ragged paged attention kernel shards queries over the same axes. The same
+  logical axes therefore land on different mesh axes than in training, which
+  is what warrants a strategy of its own (see `Sharding`).
+
+  The rules are the ones legacy MaxText serves with
+  (`configs/inference/vllm.yml`), for the logical axes dense m3 models use:
+  tensor parallelism over `("model", "expert", "dcp")` for `heads`, `mlp` and
+  `vocab` (`kv_heads` without `dcp`, as the KV cache is laid out), the batch
+  of scheduled tokens over `("data", "attn_dp", "attn_dp_expert")`, and the
+  residual stream, norms and `head_dim` replicated. MLP weights additionally
+  shard over `attn_dp`, which splits the batch in attention only.
+
+  Routed-expert axes have no rule yet and raise, as no m3 MoE model is served.
+  """
+
+  mesh_axis_names: ClassVar[tuple[str, ...]] = SERVING_MESH_AXIS_NAMES
+  required_mesh_axes: ClassVar[tuple[str, ...]] = SERVING_REQUIRED_MESH_AXES
+
+  def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
+    match axis, tensor_type:
+      case "batch", TensorType.ACTIVATION:
+        return ("data", "attn_dp", "attn_dp_expert")
+      case ("heads" | "vocab"), _:
+        return ("model", "expert", "dcp")
+      case "kv_heads", _:
+        return ("model", "expert")
+      case "mlp", TensorType.WEIGHT:
+        return ("attn_dp", "model", "expert", "dcp")
+      case "mlp", TensorType.ACTIVATION:
+        return ("model", "expert", "dcp")
+      case ("embed" | "head_dim" | "norm" | "length" | "norm_length" | "kv_length"), _:
+        return None
+      case _:
+        raise KeyError(
+            f"No serving sharding rule for logical axis {axis!r} ({tensor_type.value}) on tensor {tensor_name!r}."
+        )
+
+
+# `attention` values that select vLLM serving: ragged paged attention over the
+# runner's paged KV caches, on the runner's mesh (`configs/inference/vllm.yml`).
+PAGED_ATTENTION_MODES = ("vllm_rpa", "vllm_batched_rpa")
+
+
+def is_serving_config(config: Any) -> bool:
+  """Whether `config` selects vLLM paged-attention serving (`attention` in `PAGED_ATTENTION_MODES`)."""
+  return getattr(config, "attention", None) in PAGED_ATTENTION_MODES
+
+
+def sharding_from_config(config: Any) -> Sharding:
+  """The strategy `config` selects: `ServingSharding` for vLLM serving, else `DefaultSharding`."""
+  if is_serving_config(config):
+    return ServingSharding()
   return DefaultSharding()
 
 

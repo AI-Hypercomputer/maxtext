@@ -897,7 +897,7 @@ return routed_out, router_logits
 
 * **Linen compatibility** — Pure NNX only  
 * **Pipeline parallelism** — Design exists (layer stacking in training setup), implement when needed  
-* **KV cache / inference** — Training-first; when added, separate model variants rather than model\_mode branching  
+* **KV cache / inference** — Training-first; vLLM serving reuses `modeling_*.py` with optional external `kv_caches` and `attention_metadata` (no `model_mode` branching, no mutable cache state — see `README.md`)  
 * **Custom attention kernels** — Use JAX default, swap in Flash/Pallas later
 
 ## Key Differences from MaxText

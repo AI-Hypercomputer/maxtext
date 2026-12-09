@@ -55,7 +55,6 @@ from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tpu_inference.models.jax.utils.multi_modal_utils import merge_multimodal_embeddings
 from .multimodal import get_multimodal_handler, pad_embeddings_for_deepstack, split_deepstack_embeddings
 
-
 try:
   from tpu_inference.layers.common.attention_metadata import AttentionMetadata
 except ImportError:
@@ -176,6 +175,12 @@ def generate_maxtext_config(vllm_config: VllmConfig) -> pyconfig.HyperParameters
 
   # Replicate the number of KV heads if its less than the total degree of model parallelism
   if kv_tp_size % num_kv_heads == 0 and num_kv_heads < kv_tp_size:
+    if overrides.get("use_m3_model"):
+      # Padding relies on the legacy restore replicating the checkpoint's KV heads, which m3 models do not have.
+      raise ValueError(
+          f"use_m3_model=True does not support padding num_kv_heads ({num_kv_heads}) to the degree of tensor "
+          f"parallelism ({kv_tp_size}); use a tensor parallelism of at most {num_kv_heads}."
+      )
     max_logging.log(
         f"Padding num_kv_heads from {num_kv_heads} to {kv_tp_size} to match the degree of tensor parallelism."
     )
@@ -471,16 +476,27 @@ class MaxTextForCausalLM(nnx.Module):
     with self.mesh, logical_axis_rules(self.maxtext_config.logical_axis_rules):
       aux_hidden_states = []
       expert_indices = None
-      res = self.model(
-          decoder_input_tokens=input_ids,
-          decoder_input_embeddings=decoder_input_embeddings,
-          decoder_positions=input_positions,
-          kv_caches=layer_kv_caches,
-          attention_metadata=attention_metadata,
-          model_mode=self.model_mode,
-          **deepstack_kwargs,
-          **model_kwargs,
-      )
+      if self.maxtext_config.use_m3_model:
+        # m3 models (`m3.models.MODEL_VLLM_SERVING_SUPPORT`) take external paged `kv_caches` and
+        # `attention_metadata` directly without `model_mode` or runner-only kwargs.
+        res = self.model(
+            decoder_input_tokens=input_ids,
+            decoder_positions=input_positions,
+            kv_caches=layer_kv_caches,
+            attention_metadata=attention_metadata,
+            decoder_input_embeddings=decoder_input_embeddings,
+        )
+      else:
+        res = self.model(
+            decoder_input_tokens=input_ids,
+            decoder_input_embeddings=decoder_input_embeddings,
+            decoder_positions=input_positions,
+            kv_caches=layer_kv_caches,
+            attention_metadata=attention_metadata,
+            model_mode=self.model_mode,
+            **deepstack_kwargs,
+            **model_kwargs,
+        )
 
       if isinstance(res, tuple) and len(res) == 3:
         hidden, layer_kv_caches, expert_indices = res
@@ -588,7 +604,10 @@ class MaxTextForCausalLM(nnx.Module):
       y = jnp.expand_dims(hidden_states, axis=1)
 
       # Compute logits using the MaxText decoder's output head
-      logits = self.model.decoder.apply_output_head(self.model.token_embedder, y, True, self.model_mode)
+      if self.maxtext_config.use_m3_model:
+        logits = self.model.decoder.apply_output_head(self.model.token_embedder, y, deterministic=True)
+      else:
+        logits = self.model.decoder.apply_output_head(self.model.token_embedder, y, True, self.model_mode)
 
       # Reshape back to (num_tokens, vocab_size)
       return logits.squeeze(1)
@@ -602,10 +621,15 @@ class MaxTextForCausalLM(nnx.Module):
     if self.model is not None:
       return
 
+    if self.maxtext_config.use_m3_model and self.maxtext_config.lora.enable_lora:
+      raise NotImplementedError("LoRA is not supported with use_m3_model=True in the vLLM adapter yet.")
+
     with self.mesh, logical_axis_rules(self.maxtext_config.logical_axis_rules):
       model = model_creation_utils.from_pretrained(
           self.maxtext_config, mesh=self.mesh, model_mode=self.model_mode, rng_key=rng_key
       )
+      if self.maxtext_config.use_m3_model:
+        model = unscan_m3_model(model, self.mesh, self.model_mode)
       if self.maxtext_config.lora.enable_lora:
         model = lora_utils.apply_lora_to_model(model, self.mesh, self.maxtext_config)
         if self.maxtext_config.lora.lora_restore_path:
@@ -631,6 +655,29 @@ class MaxTextForCausalLM(nnx.Module):
     # M-RoPE expects 3D position vectors (3, seq_len) and position_delta (int)
     positions = np.stack([pos_range, pos_range, pos_range], axis=0)
     return positions, 0
+
+
+def unscan_m3_model(model: nnx.Module, mesh: Mesh, model_mode: str) -> nnx.Module:
+  """Returns an m3 serving model with its decoder layers unstacked, as serving runs them.
+
+  A scanned checkpoint is restored into a scanned model (`scan_layers=True`), whose
+  layers share one stacked state. m3 paged-cache serving runs its layers one by one,
+  each against its own KV cache, so the stack is split once here after loading. A
+  model that was built unscanned is returned as is.
+
+  Args:
+    model: The m3 model returned by `from_pretrained`; its `config` says whether it was scanned.
+    mesh: The serving mesh the model was built on.
+    model_mode: The model mode the model was built with.
+  """
+  from maxtext.m3.infra import scan as m3_scan  # pylint: disable=import-outside-toplevel
+
+  config = model.config
+  if not config.scan_layers:
+    return model
+  unscanned_config = config.replace(scan_layers=False)
+  _, unscanned = model_creation_utils.create_nnx_abstract_model(unscanned_config, mesh, model_mode=model_mode)
+  return m3_scan.unscan(model, unscanned, free_source=True)
 
 
 # Monkey-patch KVCacheManager.get_kv_cache_spec to support GDN/Mamba layers in Pure JAX path.

@@ -31,6 +31,7 @@ it is created; a few activations carry `constrain` calls at block boundaries.
 Nothing here names a mesh axis.
 """
 
+from collections.abc import Sequence
 from typing import Any, Optional
 from flax import nnx
 import jax
@@ -204,8 +205,11 @@ class Qwen3Attention(nnx.Module):
       decoder_positions: Optional[jax.Array] = None,
       decoder_segment_ids: Optional[jax.Array] = None,
       deterministic: bool = False,
+      *,
+      kv_cache: Optional[jax.Array] = None,
+      attention_metadata: Any = None,
       **kwargs,
-  ) -> jax.Array:
+  ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Executes Qwen3 self-attention forward pass with RoPE and configured attention kernel."""
     s = self.sharding
     is_default_positions = decoder_positions is None
@@ -241,25 +245,38 @@ class Qwen3Attention(nnx.Module):
     query_pre_attn_scalar = self.head_dim**-0.5
     query = query * query_pre_attn_scalar
 
-    # Only pass positions for attention masking when packed (`decoder_segment_ids` present) or
-    # decoding (`q_len != kv_len`), keeping unpacked training on the `is_causal=True` fast path.
-    use_mask_positions = not is_default_positions and (decoder_segment_ids is not None or query.shape[1] != key.shape[1])
-    attn_out = self.attention_kernel(
-        query,
-        key,
-        value,
-        segment_ids=decoder_segment_ids,
-        positions=decoder_positions if use_mask_positions else None,
-    )
+    if kv_cache is not None:
+      dtype = self.config.dtype
+      attn_out, kv_cache = self.attention_kernel(
+          query.astype(dtype),
+          key.astype(dtype),
+          value.astype(dtype),
+          kv_cache=kv_cache,
+          attention_metadata=attention_metadata,
+      )
+    else:
+      # Only pass positions for attention masking when packed (`decoder_segment_ids` present) or
+      # decoding (`q_len != kv_len`), keeping unpacked training on the `is_causal=True` fast path.
+      use_mask_positions = not is_default_positions and (
+          decoder_segment_ids is not None or query.shape[1] != key.shape[1]
+      )
+      attn_out = self.attention_kernel(
+          query,
+          key,
+          value,
+          segment_ids=decoder_segment_ids,
+          positions=decoder_positions if use_mask_positions else None,
+      )
     attn_out = s.constrain(
         attn_out.astype(self.config.dtype),
         "attention_out",
         ("batch", "length", "heads", "head_dim"),
     )
-    return checkpoint_name(
+    out = checkpoint_name(
         s.project(self.out, attn_out, "attn_proj", ("batch", "norm_length", "embed")),
         "out_proj",
     )
+    return (out, kv_cache) if kv_cache is not None else out
 
 
 class Qwen3DecoderLayer(nnx.Module):
@@ -304,8 +321,11 @@ class Qwen3DecoderLayer(nnx.Module):
       decoder_segment_ids: Optional[jax.Array] = None,
       decoder_positions: Optional[jax.Array] = None,
       deterministic: bool = False,
+      *,
+      kv_cache: Optional[jax.Array] = None,
+      attention_metadata: Any = None,
       **kwargs,
-  ) -> jax.Array:
+  ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Applies pre-norm attention and pre-norm MLP blocks with residual connections."""
     inputs = checkpoint_name(
         self.sharding.constrain(inputs, "decoder_layer_input", ("batch", "norm_length", "embed")),
@@ -313,12 +333,18 @@ class Qwen3DecoderLayer(nnx.Module):
     )
     # Pre-attention norm & Self-attention
     normed_attn_in = self.pre_self_attention_layer_norm(inputs)
-    attn_out = self.self_attention(
+    attn_res = self.self_attention(
         normed_attn_in,
         decoder_positions=decoder_positions,
         decoder_segment_ids=decoder_segment_ids,
         deterministic=deterministic,
+        kv_cache=kv_cache,
+        attention_metadata=attention_metadata,
     )
+    if kv_cache is not None:
+      attn_out, kv_cache = attn_res
+    else:
+      attn_out = attn_res
     x = (inputs + attn_out).astype(self.config.dtype)
 
     # Post-attention norm & MLP
@@ -326,7 +352,7 @@ class Qwen3DecoderLayer(nnx.Module):
     mlp_out = self.mlp(normed_mlp_in)
     output = (x + mlp_out).astype(self.config.dtype)
 
-    return output
+    return (output, kv_cache) if kv_cache is not None else output
 
 
 class Qwen3Decoder(nnx.Module):
@@ -402,16 +428,51 @@ class Qwen3Decoder(nnx.Module):
       decoder_positions: Optional[jax.Array] = None,
       decoder_segment_ids: Optional[jax.Array] = None,
       deterministic: bool = False,
+      *,
+      decoder_input_embeddings: Optional[jax.Array] = None,
+      kv_caches: Optional[Sequence[jax.Array]] = None,
+      attention_metadata: Any = None,
       **kwargs,
-  ) -> tuple[jax.Array, jax.Array]:
-    """Iterates through all decoder layers and projects to logits via tied embeddings."""
+  ) -> tuple[jax.Array, Any]:
+    """Iterates through all decoder layers.
+
+    When `kv_caches` is provided (vLLM serving), runs layers one by one against per-layer
+    paged caches and returns `(hidden_states, updated_kv_caches)` without running the output
+    head. Otherwise runs `self.layers` and returns `(logits, hidden_states)`.
+    """
     s = self.sharding
-    decoder_input_tokens = s.constrain(decoder_input_tokens, "decoder_input_tokens", ("batch", "length"))
     if decoder_positions is not None:
       decoder_positions = s.constrain(decoder_positions, "decoder_positions", ("batch", "length"))
     if decoder_segment_ids is not None:
       decoder_segment_ids = s.constrain(decoder_segment_ids, "decoder_segment_ids", ("batch", "length"))
-    y = s.project(shared_embedding, decoder_input_tokens, "embedded_inputs", ("batch", "norm_length", "embed"))
+    if decoder_input_embeddings is None:
+      decoder_input_tokens = s.constrain(decoder_input_tokens, "decoder_input_tokens", ("batch", "length"))
+      y = s.project(shared_embedding, decoder_input_tokens, "embedded_inputs", ("batch", "norm_length", "embed"))
+    else:
+      y = s.constrain(
+          decoder_input_embeddings.astype(self.config.dtype), "embedded_inputs", ("batch", "norm_length", "embed")
+      )
+
+    if kv_caches is not None:
+      if not isinstance(self.layers, nnx.Sequential):
+        raise ValueError(
+            f"Paged KV-cache serving runs decoder layers one by one and requires an `nnx.Sequential`; "
+            f"got {type(self.layers).__name__}. Unscan the model after loading (`m3.infra.scan.unscan`)."
+        )
+      layers = list(self.layers.layers)
+      if len(kv_caches) != len(layers):
+        raise ValueError(f"Got {len(kv_caches)} KV caches for {len(layers)} decoder layers.")
+      updated_caches = list(kv_caches)
+      for layer_idx, layer in enumerate(layers):
+        y, updated_caches[layer_idx] = layer(
+            y,
+            decoder_segment_ids=decoder_segment_ids,
+            decoder_positions=decoder_positions,
+            deterministic=deterministic,
+            kv_cache=updated_caches[layer_idx],
+            attention_metadata=kernels.layer_attention_metadata(attention_metadata, layer_idx),
+        )
+      return y, updated_caches
 
     y = self.layers(
         y,
@@ -424,7 +485,7 @@ class Qwen3Decoder(nnx.Module):
     return logits, y
 
 
-def check_construction_mesh() -> None:
+def check_construction_mesh(sharding: Optional[Sharding] = None) -> None:
   """Refuses a mesh in scope that the model's `Sharding` cannot use (`core.sharding.check_mesh`).
 
   Drivers other than the m3 loop hand the model their own mesh; this is where
@@ -432,7 +493,10 @@ def check_construction_mesh() -> None:
   """
   mesh = jax.sharding.get_abstract_mesh()
   if not mesh.empty:
-    check_mesh(mesh, m3_sharding.MESH_AXIS_NAMES)
+    if sharding is None:
+      check_mesh(mesh, m3_sharding.MESH_AXIS_NAMES)
+    else:
+      check_mesh(mesh, sharding.mesh_axis_names, required=sharding.required_mesh_axes)
 
 
 class Qwen3Model(nnx.Module):
@@ -457,10 +521,10 @@ class Qwen3Model(nnx.Module):
         Parameters are placed from it at construction, under the mesh in scope.
       **kwargs: Additional keyword arguments.
     """
-    check_construction_mesh()
     self.config = config
     self.mesh = mesh
     self.sharding = sharding or sharding_from_config(config)
+    check_construction_mesh(self.sharding)
 
     self.token_embedder = nnx.Embed(
         num_embeddings=config.vocab_size,
@@ -495,17 +559,27 @@ class Qwen3Model(nnx.Module):
       cache: Any = None,
       enable_dropout: bool = False,
       true_length: Optional[int] = None,
+      *,
+      decoder_input_embeddings: Optional[jax.Array] = None,
+      kv_caches: Optional[Sequence[jax.Array]] = None,
+      attention_metadata: Any = None,
       **kwargs,
-  ) -> jax.Array:
-    """Executes full Qwen3 forward pass from input token IDs to output logits."""
+  ) -> jax.Array | tuple[jax.Array, list[jax.Array]]:
+    """Executes Qwen3 forward pass; returns `(hidden_states, kv_caches)` when serving with paged caches, else logits."""
     deterministic = kwargs.get("deterministic", not enable_dropout)
-    logits, _ = self.decoder(
+    out = self.decoder(
         shared_embedding=self.token_embedder,
         decoder_input_tokens=decoder_input_tokens,
         decoder_positions=decoder_positions,
         decoder_segment_ids=decoder_segment_ids,
         deterministic=deterministic,
+        decoder_input_embeddings=decoder_input_embeddings,
+        kv_caches=kv_caches,
+        attention_metadata=attention_metadata,
     )
+    if kv_caches is not None:
+      return out
+    logits, _ = out
     return logits
 
 
