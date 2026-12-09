@@ -34,7 +34,7 @@ from typing import Any, Sequence
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 import numpy as np
 
 from maxtext.trainers.diloco.utils.fragmenter import BUCKET_KEY_SUFFIX, REMAINDER_KEY_SUFFIX, FragmentedTreeManipulator
@@ -51,23 +51,48 @@ class LeafLayout:
   spec: PartitionSpec | None  # Sharding used for the shard-local flatten; None means a global reshape.
 
 
+def _entry_axes(entry: Any) -> tuple[str, ...] | None:
+  """Mesh axes for one PartitionSpec entry, or None for non-axis sentinels such as UNCONSTRAINED."""
+  if entry is None:
+    return ()
+  if isinstance(entry, str):
+    return (entry,)
+  if isinstance(entry, tuple):
+    return entry
+  return None
+
+
 def _spec_axes(spec: PartitionSpec) -> list[str]:
   axes = []
   for entry in spec:
-    if entry is not None:
-      axes.extend((entry,) if isinstance(entry, str) else entry)
+    entry_axes = _entry_axes(entry)
+    if entry_axes is not None:
+      axes.extend(entry_axes)
   return axes
 
 
+def _has_unconstrained(spec: PartitionSpec) -> bool:
+  return any(_entry_axes(entry) is None for entry in spec)
+
+
+def _is_concrete_sharding(sharding: Any) -> bool:
+  if not isinstance(sharding, Sharding):
+    return False
+  if isinstance(sharding, NamedSharding):
+    return isinstance(sharding.mesh, Mesh) and not sharding.mesh.empty and not _has_unconstrained(sharding.spec)
+  return True
+
+
 def _shard_local_spec(shape: tuple[int, ...], spec: PartitionSpec, mesh: Mesh) -> PartitionSpec | None:
-  """Returns `spec` if `shape` splits evenly under it on `mesh` and it shards anything, else None."""
-  if not _spec_axes(spec):
+  """Returns a concrete PartitionSpec if `shape` splits evenly under its concrete axes on `mesh`, else None."""
+  concrete_spec = PartitionSpec(*(None if _entry_axes(entry) is None else entry for entry in spec))
+  if not _spec_axes(concrete_spec):
     return None
-  for dim, entry in zip(shape, tuple(spec) + (None,) * (len(shape) - len(spec))):
-    axes = () if entry is None else ((entry,) if isinstance(entry, str) else entry)
-    if dim % math.prod(mesh.shape[a] for a in axes) != 0:
+  for dim, entry in zip(shape, tuple(concrete_spec) + (None,) * (len(shape) - len(concrete_spec))):
+    axes = _entry_axes(entry)
+    if axes is None or dim % math.prod(mesh.shape[a] for a in axes) != 0:
       return None
-  return spec
+  return concrete_spec
 
 
 def _flat_spec(spec: PartitionSpec | None) -> PartitionSpec:
@@ -83,11 +108,15 @@ def _flatten(x: jax.Array, mesh: Mesh, spec: PartitionSpec | None) -> jax.Array:
 
 
 def _unflatten(y: jax.Array, mesh: Mesh, leaf: LeafLayout) -> jax.Array:
+  """Reshapes a 1-D transfer array back into `leaf.shape` under `leaf.spec` on `mesh`."""
   if leaf.spec is None:
     return jnp.reshape(y, leaf.shape)
   local_shape = list(leaf.shape)
   for i, entry in enumerate(leaf.spec):
-    for axis in () if entry is None else ((entry,) if isinstance(entry, str) else entry):
+    axes = _entry_axes(entry)
+    if axes is None:
+      raise ValueError(f"Unsupported PartitionSpec entry {entry!r} in shard-local layout for {leaf.key}.")
+    for axis in axes:
       local_shape[i] //= mesh.shape[axis]
   flat_spec = _flat_spec(leaf.spec)
   return jax.shard_map(
@@ -158,14 +187,23 @@ class FragmentTransfer:
         and self._first_layer + (num_layer_fragments - 1) * self._layer_start_step < self._layer_stride
     )
 
-    params_shardings = jax.tree.map(lambda x: x.sharding, params)
-    # `keep_unused`: with alpha == 0, fragment 0 never reads the leaves it fully replaces, and jit would prune them
-    # from the executable, so they would not be donated and a second copy would stay alive during the apply.
-    apply_kwargs = {"out_shardings": params_shardings, "donate_argnums": 0, "keep_unused": True}
+    self._alpha = alpha
+    # `jax.jit` rejects `PartitionSpec.UNCONSTRAINED` in `out_shardings`; defer those leaves to concrete `params`
+    # passed to `apply` so live shardings and buffer donation are preserved.
+    self._pinned_param_shardings = tuple(
+        None if _has_unconstrained(shardings[key].spec) else shardings[key] for key in self._leaf_keystrs
+    )
+    self._has_unconstrained_params = any(sharding is None for sharding in self._pinned_param_shardings)
+    self._apply_cache: dict[tuple[bool, Any, tuple[Any, ...]], Any] = {}
     self._extract_non_scanned = self._jit_extract(layer_fragment=False)
     self._extract_layer = self._jit_extract(layer_fragment=True)
-    self._apply_non_scanned = jax.jit(functools.partial(self._apply, layer_fragment=False, alpha=alpha), **apply_kwargs)
-    self._apply_layer = jax.jit(functools.partial(self._apply, layer_fragment=True, alpha=alpha), **apply_kwargs)
+    if not self._has_unconstrained_params:
+      params_shardings = jax.tree.map(lambda x: x.sharding, params)
+      self._apply_non_scanned = self._jit_apply(layer_fragment=False, out_shardings=params_shardings)
+      self._apply_layer = self._jit_apply(layer_fragment=True, out_shardings=params_shardings)
+    else:
+      self._apply_non_scanned = None
+      self._apply_layer = None
 
   def _build_layout(self, abstract_fragment: dict[str, jax.ShapeDtypeStruct], shardings) -> tuple[LeafLayout, ...]:
     layout = []
@@ -183,6 +221,41 @@ class FragmentTransfer:
     """Jits `_extract`, pinning each 1-D output to its transfer sharding."""
     out_shardings = self._transfer_shardings(layer_fragment)
     return jax.jit(functools.partial(self._extract, layer_fragment=layer_fragment), out_shardings=out_shardings)
+
+  def _jit_apply(self, *, layer_fragment: bool, out_shardings: Any):
+    """Jits `_apply`, pinning outputs to `out_shardings` and donating `params`."""
+    # `keep_unused`: with alpha == 0, fragment 0 never reads the leaves it fully replaces, and jit would prune them
+    # from the executable, so they would not be donated and a second copy would stay alive during the apply.
+    return jax.jit(
+        functools.partial(self._apply, layer_fragment=layer_fragment, alpha=self._alpha),
+        out_shardings=out_shardings,
+        donate_argnums=0,
+        keep_unused=True,
+    )
+
+  def _get_apply_fn(self, params: Any, *, layer_fragment: bool):
+    """Resolves concrete output shardings from live `params` for leaves constructed with `UNCONSTRAINED`."""
+    leaves, treedef = jax.tree.flatten(params)
+    if len(leaves) != len(self._leaf_keystrs):
+      raise ValueError(
+          f"`params` has {len(leaves)} leaves; this FragmentTransfer was built for {len(self._leaf_keystrs)}."
+      )
+    resolved = []
+    for pinned, leaf in zip(self._pinned_param_shardings, leaves, strict=True):
+      if pinned is not None:
+        resolved.append(pinned)
+      else:
+        sharding = getattr(leaf, "sharding", None)
+        if _is_concrete_sharding(sharding):
+          resolved.append(sharding)
+        else:
+          resolved.append(None)
+    key = (layer_fragment, treedef, tuple(resolved))
+    fn = self._apply_cache.get(key)
+    if fn is None:
+      fn = self._jit_apply(layer_fragment=layer_fragment, out_shardings=jax.tree.unflatten(treedef, resolved))
+      self._apply_cache[key] = fn
+    return fn
 
   def _layer_progression(self) -> tuple[int, int, int, int]:
     """Describes fragment `f`'s layers as `first + (f - 1) * start_step + stride * arange(num_layers)`.
@@ -340,7 +413,11 @@ class FragmentTransfer:
     """
     self._check_fragment_idx(fragment_idx)
     self._check_fragment_layout(fragment_idx, fragment)
-    fn = self._apply_layer if fragment_idx > 0 else self._apply_non_scanned
+    layer_fragment = fragment_idx > 0
+    if not self._has_unconstrained_params:
+      fn = self._apply_layer if layer_fragment else self._apply_non_scanned
+    else:
+      fn = self._get_apply_fn(params, layer_fragment=layer_fragment)
     return fn(params, np.int32(fragment_idx), fragment)
 
 
