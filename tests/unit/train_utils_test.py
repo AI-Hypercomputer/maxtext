@@ -42,6 +42,7 @@ from maxtext.trainers.pre_train import train_compile
 from maxtext.utils import elastic_utils
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
 from tests.utils.test_helpers import get_test_config_path
@@ -852,6 +853,46 @@ class TestDeepSeek41MultimodalJitStep(unittest.TestCase):
     _, m_mm = p_train(make_state(), mm_batch, rng)
     _, m_text = p_train(make_state(), text_batch, rng)
     self.assertGreater(int(m_mm["loss"]), int(m_text["loss"]))
+
+
+class TestSetupTrainLoopValidatesWeights(unittest.TestCase):
+  """setup_train_loop runs the weight validation hook only for a restored state."""
+
+  def _setup_train_loop(self, was_restored):
+    """Runs setup_train_loop on a tiny model whose state reports `was_restored`; returns the model and the hook mock."""
+    config = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test",
+        enable_checkpointing=False,
+        dataset_type="synthetic",
+        model_name="llama3.1-8b",
+        override_model_config=True,
+        base_emb_dim=32,
+        base_mlp_dim=64,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        base_num_decoder_layers=2,
+        vocab_size=64,
+        max_target_length=16,
+    )
+    setup_training_state = maxtext_utils.setup_training_state
+
+    def report(*args, **kwargs):
+      return (*setup_training_state(*args, **kwargs)[:4], was_restored)
+
+    with mock.patch.object(maxtext_utils, "setup_training_state", side_effect=report):
+      with mock.patch.object(model_creation_utils, "validate_loaded_weights") as mock_validate:
+        model = train_utils.setup_train_loop(config, None)[3]
+
+    return model, mock_validate
+
+  def test_validates_weights_of_a_restored_state(self):
+    model, mock_validate = self._setup_train_loop(was_restored=True)
+    mock_validate.assert_called_once_with(model)
+
+  def test_does_not_validate_a_fresh_state(self):
+    _, mock_validate = self._setup_train_loop(was_restored=False)
+    mock_validate.assert_not_called()
 
 
 if __name__ == "__main__":

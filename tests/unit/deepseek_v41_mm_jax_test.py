@@ -140,7 +140,7 @@ class DeepSeek41InitAndConfigTest(unittest.TestCase):
         dummy_images = jnp.ones(shaped["images"].shape, dtype=jnp.int32)
         with mesh:
           wrapper = encoders.VisionEncoder(config=cfg, mesh=mesh, rngs=nnx.Rngs(params=0))
-          spans_nnx, deep_feats_nnx = jax.jit(lambda imgs, w=wrapper: w(imgs, deterministic=True))(dummy_images)
+          spans_nnx, deep_feats_nnx, _ = jax.jit(lambda imgs, w=wrapper: w(imgs, deterministic=True))(dummy_images)
           self.assertIsNone(deep_feats_nnx)
           self.assertEqual(spans_nnx.shape, (batch_size, 1, expected_span_len, cfg.emb_dim))
           self.assertEqual(spans_nnx.dtype, jnp.bfloat16)
@@ -153,7 +153,7 @@ class DeepSeek41InitAndConfigTest(unittest.TestCase):
               metadata_fn=initializers.variable_to_logically_partitioned,
           )
           variables = jax.jit(linen_enc.init)(jax.random.PRNGKey(0), dummy_images, deterministic=True)
-          spans_linen, deep_feats_linen = jax.jit(linen_enc.apply)(variables, dummy_images, deterministic=True)
+          spans_linen, deep_feats_linen, _ = jax.jit(linen_enc.apply)(variables, dummy_images, deterministic=True)
           self.assertIsNone(deep_feats_linen)
           self.assertEqual(spans_linen.shape, (batch_size, 1, expected_span_len, cfg.emb_dim))
           self.assertEqual(spans_linen.dtype, jnp.bfloat16)
@@ -373,7 +373,7 @@ class DeepSeek41InitAndConfigTest(unittest.TestCase):
       @functools.partial(jax.jit, out_shardings=rep_sharding)
       def jit_fwd(params: dict[str, Any], x: jax.Array) -> jax.Array:
         mod = mm_testing.apply_with_pure_params(gdef, pstate, params, ostate)
-        spans, _ = mod(x, deterministic=True)
+        spans, _, _ = mod(x, deterministic=True)
         return spans
 
       dummy_imgs = jax.device_put(jnp.ones((2, 1, 35, 588), dtype=jnp.float32), rep_sharding)
@@ -472,7 +472,7 @@ class DeepSeek41InitAndConfigTest(unittest.TestCase):
 
     @jax.jit
     def fwd(x: jax.Array) -> jax.Array:
-      spans, _ = encoder(x, deterministic=True)
+      spans, _, _ = encoder(x, deterministic=True)
       return spans
 
     stablehlo_text = fwd.lower(dummy_imgs).as_text("stablehlo")

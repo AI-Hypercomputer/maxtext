@@ -65,7 +65,7 @@ def _encode_qwen3_vl_images(
   """
   vision_encoder = nnx.merge(vision_graphdef, vision_state)
   with logical_axis_rules(axis_rules):
-    image_embeddings, deepstack_features = vision_encoder(input_images=input_images, deterministic=True)
+    image_embeddings, deepstack_features, _ = vision_encoder(input_images=input_images, deterministic=True)
     # vLLM carries one array per image from here to the decoder, so the deepstack features of each layer ride
     # in extra columns next to the token embeddings.
     if deepstack_features:
@@ -256,6 +256,36 @@ def split_deepstack_embeddings(
   return token_embeds, deepstack_features, has_deepstack
 
 
+# Token ids travel next to their embeddings as this many base-256 digits. Every float dtype that embeddings use,
+# bfloat16 included, holds an integer below 256 exactly.
+NUM_TOKEN_ID_COLUMNS = 3
+_TOKEN_ID_DIGIT_BASE = 256
+
+
+def append_token_ids(inputs_embeds: jax.Array, token_ids: jax.Array) -> jax.Array:
+  """Appends each token id to its embedding as NUM_TOKEN_ID_COLUMNS columns.
+
+  For a step that has image tokens, vLLM gives the decoder the embeddings and no token ids. A decoder that also
+  looks up token ids, as the per-layer embedding of Gemma 4 E2B and E4B does, reads them from these columns.
+
+  Args:
+    inputs_embeds: Embeddings, shape (num_tokens, width).
+    token_ids: Non-negative token ids below 256**NUM_TOKEN_ID_COLUMNS, shape (num_tokens,).
+
+  Returns:
+    The embeddings with the token id columns after them, shape (num_tokens, width + NUM_TOKEN_ID_COLUMNS).
+  """
+  digits = [(token_ids // _TOKEN_ID_DIGIT_BASE**column) % _TOKEN_ID_DIGIT_BASE for column in range(NUM_TOKEN_ID_COLUMNS)]
+  return jnp.concatenate([inputs_embeds, jnp.stack(digits, axis=-1).astype(inputs_embeds.dtype)], axis=-1)
+
+
+def split_token_ids(inputs_embeds: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Splits the output of append_token_ids into the embeddings and the int32 token ids."""
+  digits = inputs_embeds[:, -NUM_TOKEN_ID_COLUMNS:].astype(jnp.int32)
+  token_ids = sum(digits[:, column] * _TOKEN_ID_DIGIT_BASE**column for column in range(NUM_TOKEN_ID_COLUMNS))
+  return inputs_embeds[:, :-NUM_TOKEN_ID_COLUMNS], token_ids
+
+
 class Qwen3_5MultimodalHandler(Qwen3VLMultimodalHandler):
   """Connects vLLM's Qwen3.5 processor to MaxText's vision encoder.
 
@@ -337,7 +367,7 @@ def _encode_gemma4_image(
   """Runs the Gemma 4 vision encoder on one image under a single JIT and returns (num_tokens, emb_dim)."""
   vision_encoder = nnx.merge(vision_graphdef, vision_state)
   with logical_axis_rules(axis_rules):
-    image_embeddings, _ = vision_encoder(input_images=input_images, deterministic=True)
+    image_embeddings, _, _ = vision_encoder(input_images=input_images, deterministic=True)
     # Match tpu-inference's replicated embed_sharding so flatten_pad_mm_embeds needs no reshard.
     image_embeddings = jax.lax.with_sharding_constraint(image_embeddings, NamedSharding(mesh, PartitionSpec()))
     # Drop the batch and image axes inside JIT.

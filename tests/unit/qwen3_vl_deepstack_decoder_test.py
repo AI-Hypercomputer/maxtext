@@ -72,7 +72,7 @@ def _build_reduced_qwen3_vl_config(num_devices: int):
 @nnx.jit
 def _encode_and_merge(model, tokens, images, visual_mask):
   """Computes premerged input embeddings and deepstack features, mirroring the vLLM adapter."""
-  image_embeds, deepstack_embeds = model.vision_encoder(input_images=images, deterministic=True)
+  image_embeds, deepstack_embeds, _ = model.vision_encoder(input_images=images, deterministic=True)
   text_embeds = model.token_embedder(tokens)
   merged_embeds = mm_utils.merge_mm_embeddings(
       text_embeddings=text_embeds,

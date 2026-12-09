@@ -3440,7 +3440,7 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False
   return mapping
 
 
-def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False):
+def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False, saving_to_hf=False):
   """MaxText↔HF weight-path map for Gemma 4 small (E2B / E4B).
 
   The small variants thread per-layer state (PLE input + donor K/V) through
@@ -3495,16 +3495,15 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
         }
     )
     if not is_shared:
-      mapping.update(  # pyrefly: ignore[no-matching-overload]
+      mapping.update(
           {
               f"{prefix}-self_attention-key-kernel": f"{hf_prefix}.self_attn.k_proj.weight",
               f"{prefix}-self_attention-value-kernel": f"{hf_prefix}.self_attn.v_proj.weight",
               f"{prefix}-self_attention-key_norm-scale": f"{hf_prefix}.self_attn.k_norm.weight",
-              f"{prefix}-self_attention-value_norm-scale": f"{hf_prefix}.self_attn.v_norm.weight"
-              if maxtext_config.v_norm_with_scale
-              else None,
           }
       )
+      if maxtext_config.v_norm_with_scale:
+        mapping[f"{prefix}-self_attention-value_norm-scale"] = f"{hf_prefix}.self_attn.v_norm.weight"
     if ple_dim > 0:
       mapping.update(
           {
@@ -3514,7 +3513,6 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           }
       )
 
-  # TODO: gemma4-small multimodal not yet supported — vision-encoder mappings below are dead.
   if maxtext_config.use_multimodal and vcfg:
     nvis = vcfg.get("num_hidden_layers", 0)
     mapping.update(
@@ -3535,6 +3533,14 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           {
               "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_scale": "model.vision_tower.std_scale",
               "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_bias": "model.vision_tower.std_bias",
+          }
+      )
+    elif saving_to_hf:
+      # E2B / E4B checkpoints have no std_scale / std_bias; None keeps them out of the export.
+      mapping.update(  # pyrefly: ignore[no-matching-overload]
+          {
+              "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_scale": None,
+              "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_bias": None,
           }
       )
     else:
@@ -3571,7 +3577,21 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           }
       )
 
-  return {k: v for k, v in mapping.items() if v is not None}
+      if maxtext_config.use_clipped_linears_for_vit:
+        _clip_proj = {
+            "attention-q_clip": f"{hf_prefix}.self_attn.q_proj",
+            "attention-k_clip": f"{hf_prefix}.self_attn.k_proj",
+            "attention-v_clip": f"{hf_prefix}.self_attn.v_proj",
+            "attention-o_clip": f"{hf_prefix}.self_attn.o_proj",
+            "mlp-gate_clip": f"{hf_prefix}.mlp.gate_proj",
+            "mlp-up_clip": f"{hf_prefix}.mlp.up_proj",
+            "mlp-down_clip": f"{hf_prefix}.mlp.down_proj",
+        }
+        for mt_sub, hf_proj in _clip_proj.items():
+          for bound in ("input_min", "input_max", "output_min", "output_max"):
+            mapping[f"{prefix}-{mt_sub}-{bound}"] = f"{hf_proj}.{bound}"
+
+  return mapping
 
 
 def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=False):
@@ -3647,9 +3667,7 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers
         hooks[f"{prefix}-{k}"] = reshape_kernel
       hooks[f"{prefix}-post_per_layer_input_norm-scale"] = scale_rmsnorm_layer
 
-  # TODO: gemma4-small multimodal not yet supported — vision-encoder hooks below are dead.
-  # When it lands: standardize=false branch synthesizes ones/zeros so the standardize op is
-  # a no-op (E2B / E4B don't ship std_scale / std_bias in their safetensors).
+  # E2B / E4B don't ship std_scale / std_bias: the standardize=false branch synthesizes ones/zeros for them.
   if maxtext_config.use_multimodal and vcfg:
     big_hooks = GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=saving_to_hf)
     for key, fn in big_hooks.items():

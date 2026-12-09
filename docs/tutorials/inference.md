@@ -80,7 +80,7 @@ An example of how to run this script can be found below:
 
 In the command above we pass in the `vllm_hf_overrides='{architectures: ["MaxTextForCausalLM"]}'` argument. This argument tells vLLM to use the MaxText implementation of the target model architecture.
 
-`vllm_decode` also takes image inputs for Qwen3-VL, Qwen3.5 and Gemma 4 (`gemma4-26b`, `gemma4-31b`). Use a checkpoint that was converted with `use_multimodal=true` and add the images to the command, separated by commas:
+`vllm_decode` also takes image inputs for Qwen3-VL, Qwen3.5 and Gemma 4. Use a checkpoint that was converted with `use_multimodal=true` and add the images to the command, separated by commas:
 
 ```bash
       use_multimodal=true \

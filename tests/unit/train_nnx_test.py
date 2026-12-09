@@ -424,6 +424,16 @@ class TestLossFnNNX(unittest.TestCase):
 
     self.assertTrue(jnp.isfinite(loss))
 
+  def test_image_position_ids_in_the_batch_reach_the_model(self):
+    cfg, ts = _build_state()
+    cfg.use_multimodal = True
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    data["image_position_ids"] = jnp.zeros((cfg.micro_batch_size_to_train_on, 4, 2), jnp.int32)
+
+    # _TinyDecoder has no such argument, so the call fails exactly when the positions are passed.
+    with self.assertRaisesRegex(TypeError, "encoder_image_position_ids"):
+      pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+
   def test_indexer_dense_warmup_skips_xent(self):
     cfg, ts = _build_state()
     cfg.use_indexer = True
