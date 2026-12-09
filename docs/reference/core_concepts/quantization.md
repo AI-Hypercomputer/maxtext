@@ -234,7 +234,7 @@ Requirements:
 - Weight calibration that gives every shard the same scale, via `weight_quantization_calibration_method`:
   - Static: starting with `fixed`. Always one per-tensor scale.
 
-  - Dynamic: exactly `absmax`, taken over the whole weight (before the layer scan for scanned DeepSeek layers, per layer otherwise). `moe_weight_quantization_granularity` (used only with `absmax`) sets its shape for an `[E, K, N]` weight:
+  - Dynamic: exactly `absmax`, taken over the whole weight (before the layer scan for scanned DeepSeek and Qwen3-Next / Qwen3.5 layers, per layer otherwise). `moe_weight_quantization_granularity` (used only with `absmax`) sets its shape for an `[E, K, N]` weight:
 
     - `per_channel` (default): `[1, 1, N]` over all experts. The non-QWAG GMM also uses `[1, 1, N]`, but per expert-parallel shard.
     - `per_tensor`: `[1, 1, 1]`.

@@ -2450,22 +2450,34 @@ def _quantized_ragged_all_to_all(
   )
 
 
-def scanned_qwag_weight_amax(routed_moe_params, dtype, granularity: str) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Per-layer (wi_0, wi_1, wo) QWAG amax of layer-stacked (scan axis 0) RoutedMoE params, e.g. [L, 1, 1, N]."""
+def scanned_qwag_weight_amax(
+    routed_moe_params,
+    dtype,
+    granularity: str,
+    layer_axis: int | tuple[int, ...] = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Per-layer `(wi_0, wi_1, wo)` QWAG amax of scanned RoutedMoE params, keeping `layer_axis` scan axis/axes."""
 
   def value(v):
     return v.get_value() if isinstance(v, nnx.Variable) else v
 
   def amax(*names):
-    return quantizations.qwag_weight_amax(tuple(value(routed_moe_params[n]) for n in names), dtype, granularity, 0)
+    return quantizations.qwag_weight_amax(
+        tuple(value(routed_moe_params[n]) for n in names), dtype, granularity, layer_axis
+    )
 
   wo_amax = amax("wo")[0]
   if "wi" in routed_moe_params:  # prefuse_moe_weights: wi = [wi_0 | wi_1] along the output channel.
     wi_amax = amax("wi")[0]
     if granularity == "per_tensor":
       return wi_amax, wi_amax, wo_amax
-    n = wi_amax.shape[-1] // 2
-    return wi_amax[..., :n], wi_amax[..., n:], wo_amax
+    raw_axes = (layer_axis,) if isinstance(layer_axis, int) else tuple(layer_axis)
+    layer_set = {a % wi_amax.ndim for a in raw_axes}
+    n_axis = max(i for i in range(wi_amax.ndim) if i not in layer_set)
+    n = wi_amax.shape[n_axis] // 2
+    wi_0_amax = jax.lax.slice_in_dim(wi_amax, 0, n, axis=n_axis)
+    wi_1_amax = jax.lax.slice_in_dim(wi_amax, n, wi_amax.shape[n_axis], axis=n_axis)
+    return wi_0_amax, wi_1_amax, wo_amax
   return (*amax("wi_0", "wi_1"), wo_amax)
 
 
