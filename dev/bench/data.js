@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796762308946,
+  "lastUpdate": 1796778612319,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -86402,6 +86402,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1413.8930000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 377,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Igor Tsvetkov",
+            "username": "igorts-git",
+            "email": "igorts@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "4c729a7b4a31722adbb26eedc2d38d9256fba141",
+          "message": "Purge pip and uv caches in MaxText Docker builds.\n\nContainer builds leave pip HTTP/selfcheck metadata in `/root/.cache/pip` via the extra-dependency installer scripts and write `/root/.cache/uv` in layers without a BuildKit cache mount, persisting unneeded build caches in published images.\n\nDisable pip caching with `ENV PIP_NO_CACHE_DIR=1` and pass `--no-cache-dir` in `install_pre_train_extra_deps.py` and `install_post_train_extra_deps.py`, purge `/root/.cache/pip` after dependency installation in the TPU and GPU Dockerfiles while keeping their BuildKit `/root/.cache/uv` mounts intact, and pass `--no-cache` with explicit `/root/.cache/pip` and `/root/.cache/uv` cleanup in the post-training code overlay and colocated Python Dockerfiles.\n\nPiperOrigin-RevId: 1039528292",
+          "timestamp": "2026-12-09T00:08:44Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/4c729a7b4a31722adbb26eedc2d38d9256fba141"
+        },
+        "date": 1796778611208,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 233.31799999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 49.54899999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1587.224,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 155,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 156.6619999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 324.748,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 98,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1416.9400000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 343,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1423.1380000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 155,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 342.733,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 98,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1420.076,
             "unit": "sec"
           },
           {
