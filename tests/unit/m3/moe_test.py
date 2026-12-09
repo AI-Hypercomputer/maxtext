@@ -3531,5 +3531,127 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
       _assert_matches(got_div, grads_div, ref_div, grads_ref_div)
 
 
+def _make_ungated_weights(
+    num_experts: int = 8,
+    embed: int = 16,
+    mlp: int = 16,
+    *,
+    seed: int = 20,
+) -> tuple[jax.Array, jax.Array]:
+  """Builds deterministic float32 `(up_proj, down_proj)` for ungated expert tests."""
+  k0, k1 = jax.random.split(jax.random.key(seed), 2)
+  up = jax.random.normal(k0, (num_experts, embed, mlp), dtype=jnp.float32) / math.sqrt(embed)
+  down = jax.random.normal(k1, (num_experts, mlp, embed), dtype=jnp.float32) / math.sqrt(mlp)
+  return up, down
+
+
+def _ungated_slot_reference(x, weights, indices, up, down):
+  """Per-slot gather reference mirroring non-gated `relu^2` experts in float32."""
+  hp = jax.lax.Precision.HIGHEST
+  hidden = jnp.square(jax.nn.relu(jnp.einsum("bsd,bskdm->bskm", x, up[indices], precision=hp)))
+  y = jnp.einsum("bskm,bskmd->bskd", hidden, down[indices], precision=hp)
+  return jnp.sum(y * weights[..., None], axis=2)
+
+
+def _sharded_ungated_executor(**kwargs) -> m3_moe.MoEExecutor:
+  return m3_moe.MoEExecutor(kind="tokamax", batch="expert", experts="expert", mlp="tensor", **kwargs)
+
+
+class UngatedExpertTest(parameterized.TestCase):
+  """Non-gated `relu^2` experts across executors and `(EP, TP)`."""
+
+  def _inputs(self, skew: bool = False):
+    x, weights, indices, _ = _make_routing_inputs(batch=8, length=4, embed=16, num_experts=8, top_k=2)
+    if skew:
+      indices = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), indices.shape)
+    up, down = _make_ungated_weights()
+    target = jax.random.normal(jax.random.key(5), x.shape, dtype=jnp.float32)
+    return x, weights, indices, up, down, target
+
+  def _value_and_grads(self, ex, x, weights, indices, up, down, target):
+    """Computes scalar MSE loss and gradients for all ungated MoE inputs."""
+
+    def _loss(x_in, w_in, up_in, dn_in):
+      y = ex.ungated(x_in, w_in, indices, up_in, dn_in)
+      return jnp.sum((y - target) ** 2), y
+
+    return jax.jit(jax.value_and_grad(_loss, argnums=(0, 1, 2, 3), has_aux=True))(x, weights, up, down)
+
+  @parameterized.named_parameters(
+      ("dense", "dense"),
+      ("ragged_dot", "ragged_dot"),
+  )
+  def test_single_device_matches_slot_reference_forward_and_grad(self, kind):
+    x, weights, indices, up, down, target = self._inputs()
+
+    def _ref_loss(x_in, w_in, up_in, dn_in):
+      y = _ungated_slot_reference(x_in, w_in, indices, up_in, dn_in)
+      return jnp.sum((y - target) ** 2), y
+
+    (_, ref_y), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+        x, weights, up, down
+    )
+    (_, got_y), got_grads = self._value_and_grads(m3_moe.MoEExecutor(kind), x, weights, indices, up, down, target)
+    np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-5, atol=1e-5)
+    for g_got, g_ref in zip(got_grads, ref_grads):
+      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-5)
+
+  def test_single_device_capacity_factor_forward_and_grad(self):
+    x, weights, indices, up, down, target = self._inputs(skew=True)
+    (_, dropless_y), _ = self._value_and_grads(m3_moe.DENSE, x, weights, indices, up, down, target)
+    (_, ref_y), ref_grads = self._value_and_grads(
+        m3_moe.MoEExecutor("dense", capacity_factor=0.75), x, weights, indices, up, down, target
+    )
+    (_, got_y), got_grads = self._value_and_grads(
+        m3_moe.MoEExecutor("ragged_dot", capacity_factor=0.75), x, weights, indices, up, down, target
+    )
+    self.assertGreater(float(jnp.max(jnp.abs(got_y - dropless_y))), 1e-2)
+    np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-5, atol=1e-5)
+    for g_got, g_ref in zip(got_grads, ref_grads):
+      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-5)
+
+  @parameterized.named_parameters(
+      ("ep1_tp2", 1, 2, 0.0),
+      ("ep2_tp2", 2, 2, 0.0),
+      ("ep2_tp2_overflow", 2, 2, 1.25),
+  )
+  def test_sharded_forward_all_leaf_grad_parity_and_zero_weight_all_gather(self, ep, tp, dbf):
+    if jax.device_count() < ep * tp:
+      self.skipTest(f"Requires >= {ep * tp} JAX devices.")
+    overflow = dbf > 0
+    x, weights, indices, up, down, target = self._inputs(skew=overflow)
+    if overflow:
+      stats = m3_moe.compute_ep_overflow_stats(indices, num_experts=8, ep_size=ep, dropless_buffer_factor=dbf)
+      self.assertTrue(stats["overflow_triggered"])
+      self.assertEqual(stats["tokens_dropped"], 0)
+    (_, ref_y), ref_grads = self._value_and_grads(m3_moe.DENSE, x, weights, indices, up, down, target)
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": ep, "tensor": tp}, devices=jax.devices()[: ep * tp])
+    ex = _sharded_ungated_executor(dropless_buffer_factor=dbf)
+    with jax.set_mesh(mesh):
+      (_, got_y), got_grads = self._value_and_grads(ex, x, weights, indices, up, down, target)
+      up_d = jax.device_put(up, NamedSharding(mesh, P("expert", None, "tensor")))
+      down_d = jax.device_put(down, NamedSharding(mesh, P("expert", "tensor", None)))
+
+      def _loss(up_in, dn_in):
+        return jnp.sum((ex.ungated(x, weights, indices, up_in, dn_in) - target) ** 2)
+
+      hlo = jax.jit(jax.grad(_loss, argnums=(0, 1))).lower(up_d, down_d).compile().as_text()
+      if tp > 1:
+        hlo_pos = (
+            jax.jit(lambda v: jax.lax.with_sharding_constraint(v, NamedSharding(mesh, P(None, None, None))))
+            .lower(up_d)
+            .compile()
+            .as_text()
+        )
+        self.assertRegex(hlo_pos, _ALL_GATHER_OP_RE)
+
+    np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-4, atol=1e-4)
+    for g_got, g_ref in zip(got_grads, ref_grads):
+      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+    float_ag = [ln for ln in hlo.splitlines() if _ALL_GATHER_OP_RE.search(ln) and re.search(r"f32\[[0-9,]+\]", ln)]
+    self.assertEmpty(float_ag, msg=f"Expected zero float weight all-gather on EP={ep}, TP={tp}; got {float_ag}")
+
+
 if __name__ == "__main__":
   absltest.main()
