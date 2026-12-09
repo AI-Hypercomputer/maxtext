@@ -119,6 +119,61 @@ class RematLocation(str, Enum):
   OFFLOAD = "offload"
 
 
+# Tensors that ``remat_policy: custom`` can pin to device or offload to host.
+#
+# Every name here must reach a ``checkpoint_name(...)`` tag in the model code:
+# directly, through the composite expansion in maxtext_utils (``gdn``,
+# ``gdn_states``, ``gdn_cp_state``), or, for ``te_moe_dispatch_remat_location``,
+# as the name passed to Transformer Engine's MoE layer. A name that reaches no
+# tag is silently inert.
+#
+# Kept as one constant because two separate ``model_post_init`` hooks consume it
+# -- MaxTextConfig's and RLConfig's -- and the two hardcoded copies had drifted:
+# RLConfig's was missing "kv_proj", so under RL a ``remat_policy: custom`` run
+# with ``kv_proj: device`` silently rematerialised the unified KV projection
+# instead of keeping it.
+#
+# ``engram`` is deliberately absent: it is declared as a RematLocation field on
+# RematAndOffload, but no ``checkpoint_name(..., "engram")`` exists in the tree,
+# so listing it here would promise control the model code cannot honour.
+CUSTOM_REMAT_TENSORS: tuple[str, ...] = (
+    "decoder_layer_input",
+    "indexer_cutoff_threshold",
+    "context",
+    "ulysses_qkv",
+    "mlpwi",
+    "moe_mlpwi_0",
+    "moe_x_sorted",
+    "moe_routed_output",
+    "moe_routing_maps",
+    "moe_packed_routing_maps",
+    "moe_combined",
+    "moe_tc_routing_checkpoint",
+    "moe_mlpwi_1",
+    "moe_mlpwo",
+    "te_moe_dispatch_remat_location",
+    "mlpwi_0",
+    "mlpwi_1",
+    "mlpwo",
+    "query_proj",
+    "key_proj",
+    "value_proj",
+    "kv_proj",
+    "query_wa_proj",
+    "kv_wa_proj",
+    "mla_kv",
+    "mla_q",
+    "qkv_proj",
+    "indexer_teacher",
+    "attention_out",
+    "out_proj",
+    "gdn",
+    "gdn_states",
+    "gdn_cp_state",
+    "pre_expert_norm",
+)
+
+
 class OptimizerType(str, Enum):
   """Supported optimizer algorithms."""
 
@@ -8535,42 +8590,7 @@ class MaxTextConfig(
 
     # G. CALCULATE/SET OTHER DERIVED VALUES, E.G. PIPELINE CONFIG
     if self.remat_policy == "custom":
-      tensors = [
-          "decoder_layer_input",
-          "indexer_cutoff_threshold",
-          "context",
-          "ulysses_qkv",
-          "mlpwi",
-          "moe_mlpwi_0",
-          "moe_x_sorted",
-          "moe_routed_output",
-          "moe_routing_maps",
-          "moe_packed_routing_maps",
-          "moe_combined",
-          "moe_tc_routing_checkpoint",
-          "moe_mlpwi_1",
-          "moe_mlpwo",
-          "te_moe_dispatch_remat_location",
-          "mlpwi_0",
-          "mlpwi_1",
-          "mlpwo",
-          "query_proj",
-          "key_proj",
-          "value_proj",
-          "kv_proj",
-          "query_wa_proj",
-          "kv_wa_proj",
-          "mla_kv",
-          "mla_q",
-          "qkv_proj",
-          "indexer_teacher",
-          "attention_out",
-          "out_proj",
-          "gdn",
-          "gdn_states",
-          "gdn_cp_state",
-          "pre_expert_norm",
-      ]
+      tensors = CUSTOM_REMAT_TENSORS
       if self.gdn in ("device", "offload") and self.gdn_states in ("device", "offload") and self.gdn != self.gdn_states:
         raise ValueError(
             "GDN custom remat settings cannot place 'gdn' and 'gdn_states' in different storage tiers "
@@ -10858,41 +10878,7 @@ class RLConfig(
     self.steps = self.train_steps
 
     if self.remat_policy == "custom":
-      tensors = [
-          "decoder_layer_input",
-          "indexer_cutoff_threshold",
-          "context",
-          "ulysses_qkv",
-          "mlpwi",
-          "moe_mlpwi_0",
-          "moe_x_sorted",
-          "moe_routed_output",
-          "moe_routing_maps",
-          "moe_packed_routing_maps",
-          "moe_combined",
-          "moe_tc_routing_checkpoint",
-          "moe_mlpwi_1",
-          "moe_mlpwo",
-          "te_moe_dispatch_remat_location",
-          "mlpwi_0",
-          "mlpwi_1",
-          "mlpwo",
-          "query_proj",
-          "key_proj",
-          "value_proj",
-          "query_wa_proj",
-          "kv_wa_proj",
-          "mla_kv",
-          "mla_q",
-          "qkv_proj",
-          "indexer_teacher",
-          "attention_out",
-          "out_proj",
-          "gdn",
-          "gdn_states",
-          "gdn_cp_state",
-          "pre_expert_norm",
-      ]
+      tensors = CUSTOM_REMAT_TENSORS
       if self.gdn in ("device", "offload") and self.gdn_states in ("device", "offload") and self.gdn != self.gdn_states:
         raise ValueError(
             "GDN custom remat settings cannot place 'gdn' and 'gdn_states' in different storage tiers "
