@@ -68,6 +68,23 @@ fi
 
 ARTIFACT_DIR="$OUTPUT_DIR/python${PYTHON_VERSION//./_}"
 
+# Recursively expand a requirements file into a flat list of package specs,
+# following -r <file> includes and stripping comments.
+expand_requirements() {
+  local file="$1"
+  local dir
+  dir="$(dirname "$file")"
+  while IFS= read -r line; do
+    [[ "$line" =~ ^\s*# ]] && continue
+    [[ -z "${line// }" ]] && continue
+    if [[ "$line" =~ ^-r[[:space:]]+(.+)$ ]]; then
+      expand_requirements "$dir/${BASH_REMATCH[1]}"
+    else
+      echo "$line" | sed 's/[[:space:]]*#.*//'
+    fi
+  done < "$file"
+}
+
 SEED_LOCAL_REQUIREMENTS="$BASE_REQUIREMENTS"
 if [[ -n "$OVERRIDE_REQUIREMENTS" && "$BASE_REQUIREMENTS" != *post-train* ]]; then
   # Apply exact (==) pins from OVERRIDE_REQUIREMENTS ahead of seed-env so
@@ -92,6 +109,21 @@ if [[ -n "$OVERRIDE_REQUIREMENTS" && "$BASE_REQUIREMENTS" != *post-train* ]]; th
       | grep -viE "^(${_exact_pins_re})([=<>!~\\[;[:space:]]|$)" > "$SEED_LOCAL_REQUIREMENTS" || true
     grep -E '^[^#[:space:];]+==' "$OVERRIDE_REQUIREMENTS" >> "$SEED_LOCAL_REQUIREMENTS"
   fi
+elif [[ "$BASE_REQUIREMENTS" == *post-train* ]]; then
+  # PyPI google-tunix==0.1.8 caps jax<0.11.1 while post_train_github_deps.txt
+  # installs a newer Tunix commit allowing jax<0.12. Seed Tunix's pyproject.toml
+  # dependencies ahead of seed-env so they resolve against the JAX seed lock
+  # at modern Python 3.12 versions instead of backtracking under --resolution=lowest.
+  GITHUB_DEPS="src/dependencies/extra_deps/post_train_github_deps.txt"
+  TUNIX_COMMIT="$(grep '^google-tunix' "$GITHUB_DEPS" | sed 's|.*/archive/\([a-f0-9]*\)\.zip.*|\1|')"
+  _py_bin="$(uv python find --managed-python "$PYTHON_VERSION" 2>/dev/null || uv python find "$PYTHON_VERSION" 2>/dev/null || command -v python3)"
+  SEED_LOCAL_REQUIREMENTS="$(mktemp)"
+  trap 'rm -f "$SEED_LOCAL_REQUIREMENTS"' EXIT
+  {
+    expand_requirements "$BASE_REQUIREMENTS"
+    curl -fsSL "https://raw.githubusercontent.com/google/tunix/${TUNIX_COMMIT}/pyproject.toml" \
+      | "$_py_bin" -c 'import sys, tomllib; print("\n".join(tomllib.loads(sys.stdin.read())["project"]["dependencies"]))'
+  } > "$SEED_LOCAL_REQUIREMENTS"
 fi
 
 echo "=== Running seed-env with $BASE_REQUIREMENTS ==="
@@ -104,23 +136,6 @@ echo "=== Running seed-env with $BASE_REQUIREMENTS ==="
   --output-dir "$OUTPUT_DIR"
 
 rm -f "$ARTIFACT_DIR/uv.toml"
-
-# Recursively expand a requirements file into a flat list of package specs,
-# following -r <file> includes and stripping comments.
-expand_requirements() {
-  local file="$1"
-  local dir
-  dir="$(dirname "$file")"
-  while IFS= read -r line; do
-    [[ "$line" =~ ^\s*# ]] && continue
-    [[ -z "${line// }" ]] && continue
-    if [[ "$line" =~ ^-r[[:space:]]+(.+)$ ]]; then
-      expand_requirements "$dir/${BASH_REMATCH[1]}"
-    else
-      echo "$line" | sed 's/[[:space:]]*#.*//'
-    fi
-  done < "$file"
-}
 
 strip_exact_pins() {
   # Convert ==X to >=X so uv gets a minimum version floor
@@ -178,12 +193,14 @@ if [[ "$BASE_REQUIREMENTS" == *post-train* ]]; then
   echo "=== Adding tpu-inference and vllm requirements to lock file ==="
   # Exclude tpu-inference (handled separately), nixl (CUDA-only, not needed for TPU),
   # setuptools (<81.0.0 in vllm conflicts with setuptools>=84.0.0 security floor),
-  # and transformers/tokenizers (vllm>=0.32 requests transformers>=5.16.1 and
-  # tokenizers>=0.23.2, which require safetensors>=0.8.0 and conflict with
-  # google-tunix's safetensors<0.8 cap; transformers/tokenizers are seeded by the JAX lock).
+  # and transformers/tokenizers/huggingface_hub (vllm>=0.32 requests
+  # transformers>=5.16.1, tokenizers>=0.23.2, and vllm#64779 requests
+  # huggingface_hub>=2.0.0, which require transformers>=5.18.0 -> safetensors>=0.8.0
+  # and conflict with google-tunix's safetensors<0.8 cap; transformers/tokenizers/
+  # huggingface-hub are seeded by the JAX lock).
   mapfile -t _vllm_pkgs < <(
     expand_requirements "$WORK_DIR/vllm/requirements/tpu.txt" \
-      | grep -viE '^(tpu-inference|nixl|(setuptools|transformers|tokenizers)([=<>!~; ]|$))' \
+      | grep -viE '^(tpu-inference|nixl|(setuptools|transformers|tokenizers|huggingface[-_]hub)([=<>!~[; ]|$))' \
       | strip_exact_pins
   )
   mapfile -t _tpu_pkgs < <(
@@ -221,7 +238,7 @@ sed -i '/^-e \./d' "$ARTIFACT_DIR/$GENERATED_REQUIREMENTS"
 sed -i 's/^\([A-Za-z0-9][A-Za-z0-9._-]*\)==/\1>=/g' "$ARTIFACT_DIR/$GENERATED_REQUIREMENTS"
 
 # Preserve the broken 0.1.0 exclusion on tokamax after converting == to >=.
-sed -i 's/^\(tokamax>=[0-9.]*\)$/\1,!=0.1.0/' "$ARTIFACT_DIR/$GENERATED_REQUIREMENTS"
+sed -i 's/^\(tokamax>=[0-9.A-Za-z]*\)$/\1,!=0.1.0/' "$ARTIFACT_DIR/$GENERATED_REQUIREMENTS"
 
 # Preserve the yanked 2.11.2 exclusion on pydantic-extra-types after converting == to >=.
 sed -i 's/^\(pydantic-extra-types>=[0-9.]*\)$/\1,!=2.11.2/' "$ARTIFACT_DIR/$GENERATED_REQUIREMENTS"

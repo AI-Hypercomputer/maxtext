@@ -23,7 +23,7 @@ import drjax
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 import optax
 
@@ -171,6 +171,80 @@ class FragmentTransferTest(parameterized.TestCase):
         {leaf.key: leaf.spec for leaf in transfer.layouts[0]},
         {"['decoder']['final_norm']": P("fsdp"), "['token_embedder']['embedding']#remainder": P(None, "fsdp")},
     )
+
+  @parameterized.parameters(False, True)
+  def test_unconstrained_partition_spec_preserves_concrete_axes_and_donates(self, bucketize):
+    """Leaves with PartitionSpec.UNCONSTRAINED preserve concrete axes, shardings, and donation.
+
+    MaxText's core sharding helpers (`maxtext.utils.sharding.logical_to_spec`,
+    `remove_size_one_mesh_axis`, and `adjust_pspec_for_indivisible_shapes`)
+    preserve `PartitionSpec.UNCONSTRAINED`, and pipeline-parallel runs under the
+    default `shard_mode="auto"` config (`base.yml` with
+    `ici_pipeline_parallelism > 1` or `dcn_pipeline_parallelism > 1`, via
+    `layers/pipeline.py` in `nnx_decoders.py` and `m3/infra/pipeline.py` for m3
+    models) produce specs containing `PartitionSpec.UNCONSTRAINED` alongside
+    concrete mesh axes.
+
+    `FragmentTransfer` must accept such specs on abstract or concrete parameter
+    trees, keep concrete axes for shard-local flattening (falling back to a
+    global reshape only when no concrete axes remain), and resolve concrete
+    output shardings from live `params` in `apply` so shardings and buffer
+    donation are preserved even for whole fragment-0 leaves.
+    """
+
+    def live_params(seed):
+      p = _params(self.mesh, seed=seed)
+      # Shard live `logits.kernel` on an axis marked UNCONSTRAINED in `abstract` so fragment-0 apply
+      # must resolve concrete output shardings from live `params` rather than inheriting the replicated transfer layout.
+      p["logits"]["kernel"] = jax.device_put(p["logits"]["kernel"], NamedSharding(self.mesh, P(None, "fsdp")))
+      return p
+
+    source = live_params(seed=0)
+    abstract = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), source)
+    # Mix an all-unconstrained spec and specs combining UNCONSTRAINED with a concrete mesh axis (scanned and non-scanned).
+    abstract["decoder"]["layers"]["mlp"] = jax.ShapeDtypeStruct(
+        source["decoder"]["layers"]["mlp"].shape,
+        source["decoder"]["layers"]["mlp"].dtype,
+        sharding=NamedSharding(self.mesh, P(None, P.UNCONSTRAINED, "fsdp")),
+    )
+    abstract["token_embedder"]["embedding"] = jax.ShapeDtypeStruct(
+        source["token_embedder"]["embedding"].shape,
+        source["token_embedder"]["embedding"].dtype,
+        sharding=NamedSharding(self.mesh, P(P.UNCONSTRAINED, "fsdp")),
+    )
+    abstract["logits"]["kernel"] = jax.ShapeDtypeStruct(
+        source["logits"]["kernel"].shape,
+        source["logits"]["kernel"].dtype,
+        sharding=NamedSharding(self.mesh, P(P.UNCONSTRAINED, P.UNCONSTRAINED)),
+    )
+    manipulator = _manipulator(abstract, bucketize=bucketize)
+    transfer = fragment_transfer.FragmentTransfer(manipulator, abstract)
+    specs_0 = {leaf.key: leaf.spec for leaf in transfer.layouts[0]}
+    specs_1 = {leaf.key: leaf.spec for leaf in transfer.layouts[1]}
+    # Concrete axes alongside UNCONSTRAINED stay shard-local; only all-unconstrained specs fall back to global reshape.
+    self.assertEqual(specs_1["['decoder']['layers']['mlp']"], P(None, None, "fsdp"))
+    self.assertEqual(transfer.extract(source, 1)["['decoder']['layers']['mlp']"].sharding.spec, P(("fsdp",)))
+    self.assertEqual(specs_0["['token_embedder']['embedding']"], P(None, "fsdp"))
+    self.assertIsNone(specs_0["['logits']['kernel']"])
+    # Constrained sharded leaves still use shard-local flattening.
+    if bucketize:
+      self.assertEqual(specs_1["['decoder']['logits_dense']['kernel']#bucket"], P("fsdp", None))
+    # Fragment 0 whole-leaf apply must preserve concrete shardings and donate all input buffers.
+    target = live_params(seed=2)
+    expected_shardings = jax.tree.map(lambda x: x.sharding, target)
+    updated = transfer.apply(target, 0, transfer.extract(source, 0))
+    for leaf in jax.tree.leaves(target):
+      self.assertTrue(leaf.is_deleted())
+    jax.tree.map(lambda x, s: self.assertEqual(x.sharding, s), updated, expected_shardings)
+    self._assert_round_trip(transfer, manipulator, source, live_params(seed=1))
+
+  def test_is_concrete_sharding_rejects_empty_and_abstract_meshes(self):
+    is_concrete = fragment_transfer._is_concrete_sharding  # pylint: disable=protected-access
+    self.assertTrue(is_concrete(NamedSharding(self.mesh, P("fsdp"))))
+    self.assertFalse(is_concrete(NamedSharding(self.mesh, P(P.UNCONSTRAINED))))
+    self.assertFalse(is_concrete(NamedSharding(Mesh(np.empty((), dtype=object), ()), P())))
+    self.assertFalse(is_concrete(NamedSharding(AbstractMesh((4,), ("fsdp",)), P("fsdp"))))
+    self.assertFalse(is_concrete(None))
 
   # Fragment 0 with alpha == 0 fully replaces the leaves it carries without reading them; they must still be donated.
   @parameterized.product(fragment_idx=[0, 2], bucketize=[False, True])
