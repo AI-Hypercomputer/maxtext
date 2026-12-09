@@ -27,7 +27,7 @@ a frozen `MoEExecutor` resolved from `(config, sharding)` at construction:
 For RL router replay and teacher-forced routing verification, optional
 `forced_routed_experts` (integer shape `[..., num_experts_per_tok]`, where
 `UNSET_ROUTED_EXPERT = -1` marks a padded/inactive slot) can be passed to
-`route_top_k` or `apply_forced_routed_experts`.
+`route_top_k`, `apply_forced_routed_experts`, `MoEExecutor`, or `routed_experts`.
 
 Resolving `PartitionSpec` axes from `Sharding` at construction avoids reading
 `jax.typeof(x).sharding` at trace time, which reports replicated `P(None, ...)`
@@ -592,13 +592,19 @@ class MoEExecutor:
       self,
       x: jax.Array,
       weights: jax.Array,
-      indices: jax.Array,
+      indices: jax.Array | None,
       wi_0: jax.Array,
       wi_1: jax.Array,
       wo: jax.Array,
+      forced_routed_experts: jax.Array | None = None,
       *,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
       swiglu_limit: float | None = None,
+      router_probs: jax.Array | None = None,
+      norm_topk_prob: bool = False,
+      routed_scaling_factor: float = 1.0,
+      scores_are_logits: bool = False,
+      eps: float = 0.0,
   ) -> jax.Array:
     """Executes routed experts with separate `(wi_0, wi_1, wo)` projections."""
     return routed_experts(
@@ -608,9 +614,15 @@ class MoEExecutor:
         wi_0,
         wi_1,
         wo,
+        forced_routed_experts=forced_routed_experts,
         executor=self,
         activation=activation,
         swiglu_limit=swiglu_limit,
+        router_probs=router_probs,
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        scores_are_logits=scores_are_logits,
+        eps=eps,
     )
 
   def fused(
@@ -1637,6 +1649,81 @@ def unpermute_ragged_rows(  # public-api
   return _permute_rows(rows, inv_perm)
 
 
+def _validate_forced_routed_inputs(
+    x: jax.Array,
+    weights: jax.Array,
+    indices: jax.Array | None,
+    forced_routed_experts: jax.Array,
+    num_experts: int,
+    *,
+    router_probs: jax.Array | None = None,
+) -> None:
+  """Validates 3D inputs when `forced_routed_experts` overrides routing indices."""
+  if x.ndim != 3:
+    raise ValueError(f"Expected 3D x (B, S, D); got x={x.shape}.")
+  if forced_routed_experts.ndim != 3:
+    raise ValueError(
+        f"Expected 3D forced_routed_experts (B, S, K); got forced_routed_experts={forced_routed_experts.shape}."
+    )
+  top_k = int(forced_routed_experts.shape[2])
+  _validate_forced_routed_experts(forced_routed_experts, (x.shape[0], x.shape[1]), top_k, num_experts)
+  if indices is not None and (indices.ndim != 3 or indices.shape != forced_routed_experts.shape):
+    raise ValueError(
+        f"indices shape {indices.shape} must match forced_routed_experts shape {forced_routed_experts.shape}."
+    )
+  if router_probs is not None:
+    if router_probs.ndim != 3 or router_probs.shape[:2] != x.shape[:2] or router_probs.shape[2] != num_experts:
+      raise ValueError(
+          f"router_probs shape {router_probs.shape} must match (B, S, num_experts)="
+          f"({x.shape[0]}, {x.shape[1]}, {num_experts})."
+      )
+  else:
+    if indices is not None:
+      raise ValueError(
+          "forced_routed_experts with indices provided requires full-expert router_probs "
+          "(or pass indices=None with full-expert scores in weights; if weights and indices "
+          "are already forced-gathered via route_top_k/apply_forced_routed_experts, pass "
+          "forced_routed_experts=None)."
+      )
+    if weights.ndim != 3 or weights.shape[:2] != x.shape[:2]:
+      raise ValueError(f"Expected 3D weights matching x batch/length {x.shape[:2]}; got weights={weights.shape}.")
+    if weights.shape[2] != num_experts:
+      raise ValueError(
+          f"When indices is None without router_probs, weights last dim ({weights.shape[2]}) must match "
+          f"num_experts ({num_experts}); got weights={weights.shape}."
+      )
+
+
+def _resolve_forced_weights_source(
+    weights: jax.Array,
+    *,
+    router_probs: jax.Array | None = None,
+) -> jax.Array:
+  """Returns full-expert routing scores (`router_probs` when provided, else `weights`)."""
+  return router_probs if router_probs is not None else weights
+
+
+def _apply_forced_routed_inputs(
+    weights_or_scores: jax.Array,
+    forced_routed_experts: jax.Array,
+    *,
+    norm_topk_prob: bool = False,
+    routed_scaling_factor: float = 1.0,
+    scores_are_logits: bool = False,
+    eps: float = 0.0,
+) -> tuple[jax.Array, jax.Array]:
+  """Resolves per-slot `(weights, indices)` from full-expert scores under `forced_routed_experts`."""
+  return apply_forced_routed_experts(
+      weights_or_scores,
+      forced_routed_experts,
+      norm_topk_prob=norm_topk_prob,
+      routed_scaling_factor=routed_scaling_factor,
+      scores_are_logits=scores_are_logits,
+      eps=eps,
+      dtype=_COMBINE_DTYPE,
+  )
+
+
 def _sharded_grouped(
     x: jax.Array,
     weights: jax.Array,
@@ -1648,6 +1735,11 @@ def _sharded_grouped(
     activation: Callable[[jax.Array], jax.Array],
     swiglu_limit: float | None,
     executor: MoEExecutor,
+    forced_routed_experts: jax.Array | None = None,
+    norm_topk_prob: bool = False,
+    routed_scaling_factor: float = 1.0,
+    scores_are_logits: bool = False,
+    eps: float = 0.0,
 ) -> jax.Array:
   """Distributed `shard_map` execution supporting `EP >= 1`, `TP >= 1`, and `FSDP >= 1`."""
   mesh = kernels.mesh_in_scope()
@@ -2009,18 +2101,46 @@ def _sharded_grouped(
       combined = jax.lax.psum(combined, tp_axes)
     return jnp.reshape(combined, (b_loc, seq_len, d_dim))
 
-  sharded_fn = jax.shard_map(
-      per_device,
+  x_in = kernels.ensure_explicit_spec(x, tokens_spec, mesh)
+  weights_in = kernels.ensure_explicit_spec(weights, tokens_spec, mesh)
+  proj_in = tuple(kernels.ensure_explicit_spec(p, spec, mesh) for p, spec in zip(projections, proj_specs))
+
+  if forced_routed_experts is None:
+    sharded_fn = jax.shard_map(
+        per_device,
+        mesh=mesh,
+        in_specs=(tokens_spec, tokens_spec, tokens_spec, *proj_specs),
+        out_specs=tokens_spec,
+        check_vma=False,
+    )
+    indices_in = kernels.ensure_explicit_spec(indices, tokens_spec, mesh)
+    return sharded_fn(x_in, weights_in, indices_in, *proj_in)
+
+  def per_device_forced(
+      x_sh: jax.Array,
+      weights_sh: jax.Array,
+      forced_sh: jax.Array,
+      *proj_sh: jax.Array,
+  ) -> jax.Array:
+    eff_w_sh, eff_idx_sh = _apply_forced_routed_inputs(
+        weights_sh,
+        forced_sh,
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        scores_are_logits=scores_are_logits,
+        eps=eps,
+    )
+    return per_device(x_sh, eff_w_sh, eff_idx_sh, *proj_sh)
+
+  sharded_forced_fn = jax.shard_map(
+      per_device_forced,
       mesh=mesh,
       in_specs=(tokens_spec, tokens_spec, tokens_spec, *proj_specs),
       out_specs=tokens_spec,
       check_vma=False,
   )
-  x_in = kernels.ensure_explicit_spec(x, tokens_spec, mesh)
-  weights_in = kernels.ensure_explicit_spec(weights, tokens_spec, mesh)
-  indices_in = kernels.ensure_explicit_spec(indices, tokens_spec, mesh)
-  proj_in = tuple(kernels.ensure_explicit_spec(p, spec, mesh) for p, spec in zip(projections, proj_specs))
-  return sharded_fn(x_in, weights_in, indices_in, *proj_in)
+  forced_in = kernels.ensure_explicit_spec(forced_routed_experts, tokens_spec, mesh)
+  return sharded_forced_fn(x_in, weights_in, forced_in, *proj_in)
 
 
 # ==============================================================================
@@ -2051,30 +2171,103 @@ def _validate_routed_inputs(
 def routed_experts(
     x: jax.Array,
     weights: jax.Array,
-    indices: jax.Array,
+    indices: jax.Array | None,
     wi_0: jax.Array,
     wi_1: jax.Array,
     wo: jax.Array,
+    forced_routed_experts: jax.Array | None = None,
     *,
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
     swiglu_limit: float | None = None,
+    router_probs: jax.Array | None = None,
+    norm_topk_prob: bool = False,
+    routed_scaling_factor: float = 1.0,
+    scores_are_logits: bool = False,
+    eps: float = 0.0,
 ) -> jax.Array:
   """Executes selected experts with separate `(wi_0, wi_1, wo)` projections."""
   if wi_0.ndim != 3 or wi_1.ndim != 3 or wo.ndim != 3:
     raise ValueError(f"Expected 3D wi_0, wi_1, wo; got {wi_0.shape}, {wi_1.shape}, {wo.shape}.")
   num_experts = wi_0.shape[0]
-  _validate_routed_inputs(x, weights, indices, num_experts)
+  if forced_routed_experts is None:
+    if indices is None:
+      raise ValueError("indices must be provided when forced_routed_experts is None.")
+    _validate_routed_inputs(x, weights, indices, num_experts)
+    if wi_0.shape[1] != x.shape[2] or wo.shape[0] != num_experts or wo.shape[2] != x.shape[2]:
+      raise ValueError(f"Incompatible expert weight shapes for x={x.shape}: wi_0={wi_0.shape}, wo={wo.shape}.")
+    projections = (wi_0.astype(x.dtype), wi_1.astype(x.dtype), wo.astype(x.dtype))
+    match executor.kind:
+      case "dense":
+        out = _dense_separate(
+            x,
+            weights,
+            indices,
+            *projections,
+            num_experts=num_experts,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            capacity_factor=executor.capacity_factor,
+        )
+      case "ragged_dot":
+        out = _grouped_unsharded(
+            x,
+            weights,
+            indices,
+            projections,
+            fused=False,
+            num_experts=num_experts,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            executor=executor,
+        )
+      case "gmm_v2" | "tokamax":
+        out = _sharded_grouped(
+            x,
+            weights,
+            indices,
+            projections,
+            fused=False,
+            num_experts=num_experts,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            executor=executor,
+        )
+      case other:
+        raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
+    return checkpoint_name(out.astype(x.dtype), "moe_routed_output")
+
+  _validate_forced_routed_inputs(
+      x,
+      weights,
+      indices,
+      forced_routed_experts,
+      num_experts,
+      router_probs=router_probs,
+  )
   if wi_0.shape[1] != x.shape[2] or wo.shape[0] != num_experts or wo.shape[2] != x.shape[2]:
     raise ValueError(f"Incompatible expert weight shapes for x={x.shape}: wi_0={wi_0.shape}, wo={wo.shape}.")
 
   projections = (wi_0.astype(x.dtype), wi_1.astype(x.dtype), wo.astype(x.dtype))
+  weights_source = _resolve_forced_weights_source(
+      weights,
+      router_probs=router_probs,
+  )
+
   match executor.kind:
     case "dense":
+      eff_weights, eff_indices = _apply_forced_routed_inputs(
+          weights_source,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=scores_are_logits,
+          eps=eps,
+      )
       out = _dense_separate(
           x,
-          weights,
-          indices,
+          eff_weights,
+          eff_indices,
           *projections,
           num_experts=num_experts,
           activation=activation,
@@ -2082,10 +2275,18 @@ def routed_experts(
           capacity_factor=executor.capacity_factor,
       )
     case "ragged_dot":
+      eff_weights, eff_indices = _apply_forced_routed_inputs(
+          weights_source,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=scores_are_logits,
+          eps=eps,
+      )
       out = _grouped_unsharded(
           x,
-          weights,
-          indices,
+          eff_weights,
+          eff_indices,
           projections,
           fused=False,
           num_experts=num_experts,
@@ -2096,14 +2297,19 @@ def routed_experts(
     case "gmm_v2" | "tokamax":
       out = _sharded_grouped(
           x,
-          weights,
-          indices,
+          weights_source,
+          forced_routed_experts,
           projections,
           fused=False,
           num_experts=num_experts,
           activation=activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
+          forced_routed_experts=forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=scores_are_logits,
+          eps=eps,
       )
     case other:
       raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
