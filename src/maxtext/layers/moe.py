@@ -5139,8 +5139,6 @@ class RoutedMoE(nnx.Module):
               f"num_experts ({self.config.num_experts}) must be divisible by num_ep ({num_ep}) for expert replication."
           )
 
-        local_num_home_experts = self.config.num_experts // num_ep
-
         def _physical_route_fn(flat_logical, valid_mask=None):
           # Build the replica plan inside permute() once flattened top-k expert IDs are available,
           # and capture it in ra2a_and_route's scope so RouteMetadata can thread it to _moe_body.
@@ -5166,13 +5164,13 @@ class RoutedMoE(nnx.Module):
               num_replicas,
               self.config.expert_replica_max_send,
           )
-          phys = replica_plan.route_table[expert_shard_id][flat_logical]
-          if valid_mask is not None:
-            home_phys = (
-                (flat_logical // local_num_home_experts) * replica_plan.num_slots
-                + (flat_logical % local_num_home_experts)
-            ).astype(phys.dtype)
-            phys = jnp.where(valid_mask, phys, home_phys)
+          phys = moe_replica_planner.map_logical_to_physical(
+              replica_plan,
+              expert_shard_id,
+              flat_logical,
+              self.config.num_experts,
+              valid_mask=valid_mask,
+          )
           return phys, num_ep * replica_plan.num_slots
 
         physical_route_fn = _physical_route_fn
