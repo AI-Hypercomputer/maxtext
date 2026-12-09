@@ -403,7 +403,7 @@ def declared_remat_fields() -> set[str]:
   }
 
 
-def _import_aliases(tree: ast.Module) -> dict[str, str]:
+def _import_aliases(nodes: list[ast.AST]) -> dict[str, str]:
   """Maps every name an import statement binds in a file to the dotted path it stands for.
 
   `from jax.ad_checkpoint import checkpoint_name as cn` binds cn to
@@ -411,7 +411,7 @@ def _import_aliases(tree: ast.Module) -> dict[str, str]:
   to jax.ad_checkpoint. Imports inside functions count too.
   """
   aliases = {}
-  for node in ast.walk(tree):
+  for node in nodes:
     if isinstance(node, ast.Import):
       for alias in node.names:
         # `import a.b` binds only `a`; `import a.b as c` binds `c` to a.b.
@@ -452,7 +452,12 @@ def checkpoint_names_in_tree(src_dir: str = MAXTEXT_SRC_DIR) -> set[str]:
   `from jax.ad_checkpoint import checkpoint_name as cn` is found, and so is a name
   passed as a module-level string constant, including one imported from another module.
   """
-  modules = {}
+  # The name argument of every checkpoint_name call, and every module-level assignment (to
+  # resolve a name passed as a constant such as MOE_PACKED_ROUTING_MAPS), each stored with
+  # its file's imports and module. Files are handled one at a time so that only these small
+  # subtrees stay alive, not every parsed file.
+  arguments = []
+  assignments = {}
   for dirpath, _, filenames in os.walk(src_dir):
     for filename in filenames:
       if not filename.endswith(".py"):
@@ -461,20 +466,30 @@ def checkpoint_names_in_tree(src_dir: str = MAXTEXT_SRC_DIR) -> set[str]:
       with open(path, "rt", encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=filename)
       module = os.path.relpath(path[: -len(".py")], os.path.dirname(src_dir)).replace(os.sep, ".")
-      modules[module.removesuffix(".__init__")] = (tree, _import_aliases(tree))
-
-  # Module-level assignments, to resolve a name passed as a constant such as MOE_PACKED_ROUTING_MAPS.
-  assignments = {}
-  for module, (tree, aliases) in modules.items():
-    for statement in tree.body:
-      if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-        target = statement.targets[0]
-      elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-        target = statement.target
-      else:
-        continue
-      if isinstance(target, ast.Name):
-        assignments[f"{module}.{target.id}"] = (statement.value, aliases, module)
+      module = module.removesuffix(".__init__")
+      nodes = list(ast.walk(tree))
+      aliases = _import_aliases(nodes)
+      for node in nodes:
+        if not isinstance(node, ast.Call):
+          continue
+        called = _dotted_name(node.func, aliases, module)
+        if called is None or called.rpartition(".")[2] != "checkpoint_name":
+          continue
+        # checkpoint_name(x, "name") or checkpoint_name(x, name="name").
+        argument = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+        if argument is None and len(node.args) > 1:
+          argument = node.args[1]
+        if argument is not None:
+          arguments.append((argument, aliases, module))
+      for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+          target = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+          target = statement.target
+        else:
+          continue
+        if isinstance(target, ast.Name):
+          assignments[f"{module}.{target.id}"] = (statement.value, aliases, module)
 
   def literal_value(node, aliases, module, seen=frozenset()):
     if isinstance(node, ast.Constant):
@@ -485,21 +500,8 @@ def checkpoint_names_in_tree(src_dir: str = MAXTEXT_SRC_DIR) -> set[str]:
     value, value_aliases, value_module = assignments[qualified]
     return literal_value(value, value_aliases, value_module, seen | {qualified})
 
-  names = set()
-  for module, (tree, aliases) in modules.items():
-    for node in ast.walk(tree):
-      if not isinstance(node, ast.Call):
-        continue
-      called = _dotted_name(node.func, aliases, module)
-      if called is None or called.rpartition(".")[2] != "checkpoint_name":
-        continue
-      # checkpoint_name(x, "name") or checkpoint_name(x, name="name").
-      argument = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
-      if argument is None and len(node.args) > 1:
-        argument = node.args[1]
-      name = literal_value(argument, aliases, module) if argument is not None else None
-      if name is not None:
-        names.add(name)
+  names = {literal_value(*argument) for argument in arguments}
+  names.discard(None)
   return names
 
 
