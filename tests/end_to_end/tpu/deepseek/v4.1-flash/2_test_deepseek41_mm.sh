@@ -20,14 +20,19 @@
 #   OUTPUT_DIR              Directory for summaries, metrics, and logs (required for all stages).
 #   BASE_OUTPUT_DIRECTORY   Optional MaxText base_output_directory override (defaults to OUTPUT_DIR).
 #   GOLDEN_TEXT_PKL         Path or gs:// URI to 4-prompt text golden pickle (required for scanned_logits, unscanned_logits).
-#   GOLDEN_MM_DIR           Optional local directory containing L1..L4, mm_logit.pkl (staged from MM_GOLDEN_GCS_PREFIX if unset).
+#   GOLDEN_MM_DIR           Optional local directory containing L1..L4, M1..M8, mm_logit.pkl (staged from MM_GOLDEN_GCS_PREFIX if unset).
+#   RUN_TEXT_PREFILL        Set to "1" to include text prompts in masked_prefill (default: "1").
+#   GOLDEN_PREFILL_TEXT_PKL Path or gs:// URI to text prefill golden pkl for masked_prefill.
+#   ALLOW_REFERENCE_TIE_BRANCHES Set to "1" to enable Rule A-prime tie-branch attribution in masked_prefill (default: "1").
+#   TIE_BRANCH_DIR          Local dir or gs:// URI for single-site tie branches.
+#   TIE_BRANCH_MAX_ULP      Max routing gap in ULP for tie branches (default: "8.0").
 #   MM_GOLDEN_GCS_PREFIX    GCS prefix for multimodal goldens when GOLDEN_MM_DIR is unset (default: gs://maxtext-deepseek/deepseek4.1-flash/golden/mm_v3).
 #   GCS_LOG_PREFIX          Optional GCS prefix for archiving stage JSON/log/metrics artifacts on worker 0.
 #   RESUME_PASSED_STAGES    Set to "1" to skip stages whose summary JSON already passed in GCS_RESUME_SUMMARY_PREFIX (default: "0").
 #   GCS_RESUME_SUMMARY_PREFIX Directory or gs:// prefix checked when RESUME_PASSED_STAGES=1 (defaults to GCS_LOG_PREFIX).
 #   PYTHON_BIN              Python interpreter executable (default: "python3").
 #   TOKENIZER_PATH          Optional HuggingFace tokenizer directory path for offline TPU containers.
-#   STAGES                  Comma-separated stages to execute (default: "scanned_logits,unscanned_logits,train_e2e").
+#   STAGES                  Comma-separated stages to execute (opt-in: masked_prefill; default: "scanned_logits,unscanned_logits,train_e2e").
 #   ENABLE_LONG_TEXT_GATE   Set to "1" to enable the long-text forward logit gate in logit stages (default: "0").
 #   TRAIN_STEPS             Number of training steps in train_e2e (default: "20").
 
@@ -40,6 +45,11 @@ BASE_CONFIG="${MAXTEXT_CONFIGS_DIR:-${REPO_ROOT}/src/maxtext/configs}/base.yml"
 THRESHOLDS_JSON="${THRESHOLDS_JSON:-${SCRIPT_DIR}/thresholds.json}"
 MM_GOLDEN_GCS_PREFIX="${MM_GOLDEN_GCS_PREFIX:-gs://maxtext-deepseek/deepseek4.1-flash/golden/mm_v3}"
 GOLDEN_MM_DIR="${GOLDEN_MM_DIR:-}"
+RUN_TEXT_PREFILL="${RUN_TEXT_PREFILL:-1}"
+GOLDEN_PREFILL_TEXT_PKL="${GOLDEN_PREFILL_TEXT_PKL:-gs://maxtext-deepseek/deepseek4.1-flash/golden/prefill_v2/prefill_goldens_v2.pkl}"
+ALLOW_REFERENCE_TIE_BRANCHES="${ALLOW_REFERENCE_TIE_BRANCHES:-1}"
+TIE_BRANCH_DIR="${TIE_BRANCH_DIR:-gs://maxtext-deepseek/deepseek4.1-flash/prefill_goldens_v2_alt_branches}"
+TIE_BRANCH_MAX_ULP="${TIE_BRANCH_MAX_ULP:-8.0}"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 STAGES="${STAGES:-scanned_logits,unscanned_logits,train_e2e}"
@@ -85,14 +95,14 @@ esac
 
 IFS=',' read -r -a REQUESTED_STAGES <<< "${STAGES}"
 if [[ "${#REQUESTED_STAGES[@]}" -eq 0 || -z "${STAGES}" ]]; then
-  echo "ERROR: STAGES must contain one or more comma-separated stages from {scanned_logits,unscanned_logits,train_e2e}." >&2
+  echo "ERROR: STAGES must contain one or more comma-separated stages from {scanned_logits,unscanned_logits,masked_prefill,train_e2e}." >&2
   exit 1
 fi
 for s_tok in "${REQUESTED_STAGES[@]}"; do
   case "${s_tok}" in
-    scanned_logits|unscanned_logits|train_e2e) ;;
+    scanned_logits|unscanned_logits|masked_prefill|train_e2e) ;;
     *)
-      echo "ERROR: Invalid stage token '${s_tok}' in STAGES='${STAGES}'; expected comma-separated {scanned_logits,unscanned_logits,train_e2e} without whitespace." >&2
+      echo "ERROR: Invalid stage token '${s_tok}' in STAGES='${STAGES}'; expected comma-separated {scanned_logits,unscanned_logits,masked_prefill,train_e2e} without whitespace." >&2
       exit 1
       ;;
   esac
@@ -113,7 +123,7 @@ require_var() {
 }
 
 validate_environment() {
-  for stage_id in scanned_logits unscanned_logits train_e2e; do
+  for stage_id in scanned_logits unscanned_logits masked_prefill train_e2e; do
     if stage_enabled "${stage_id}"; then
       require_var "HF_CKPT_PATH" "${stage_id}"
       require_var "OUTPUT_DIR" "${stage_id}"
@@ -131,6 +141,15 @@ validate_environment() {
     require_var "GOLDEN_TEXT_PKL" "unscanned_logits"
     if [[ -z "${GOLDEN_MM_DIR}" ]]; then
       require_var "MM_GOLDEN_GCS_PREFIX" "unscanned_logits"
+    fi
+  fi
+
+  if stage_enabled "masked_prefill"; then
+    if [[ "${RUN_TEXT_PREFILL}" == "1" ]]; then
+      require_var "GOLDEN_PREFILL_TEXT_PKL" "masked_prefill"
+    fi
+    if [[ -z "${GOLDEN_MM_DIR}" ]]; then
+      require_var "MM_GOLDEN_GCS_PREFIX" "masked_prefill"
     fi
   fi
 
@@ -156,7 +175,7 @@ sync_outputs_to_gcs() {
   fi
   shopt -s nullglob
   local summary_artifacts=("${OUTPUT_DIR}"/*.json)
-  local log_artifacts=("${OUTPUT_DIR}"/*.log "${OUTPUT_DIR}"/train_e2e_metrics.jsonl)
+  local log_artifacts=("${OUTPUT_DIR}"/*.log "${OUTPUT_DIR}"/train_e2e_metrics.jsonl "${OUTPUT_DIR}"/masked_prefill_sample_reports.jsonl)
   shopt -u nullglob
   for artifact in "${summary_artifacts[@]}"; do
     if [[ -f "${artifact}" ]]; then
@@ -192,6 +211,7 @@ stage_already_passed() {
   case "${stage}" in
     scanned_logits) summary_file="scanned_logits_summary.json" ;;
     unscanned_logits) summary_file="unscanned_logits_summary.json" ;;
+    masked_prefill) summary_file="masked_prefill_summary.json" ;;
     train_e2e) summary_file="train_e2e_summary.json" ;;
     *)
       echo "ERROR: Unknown stage ${stage} in stage_already_passed." >&2
@@ -310,6 +330,81 @@ run_unscanned_logits() {
   sync_outputs_to_gcs || true
   if [[ "${checker_rc}" -ne 0 ]]; then
     echo "ERROR: Stage unscanned_logits checker failed with exit code ${checker_rc}." >&2
+    return "${checker_rc}"
+  fi
+  return 0
+}
+
+run_masked_prefill() {
+  local log_file="${OUTPUT_DIR}/masked_prefill.log"
+  local prefill_mm_dir="${OUTPUT_DIR}/masked_prefill_mm_m_only"
+  local checker_rc=0
+  if [[ ! -d "${GOLDEN_MM_DIR}" ]]; then
+    echo "ERROR: GOLDEN_MM_DIR=${GOLDEN_MM_DIR} is not an existing directory." >&2
+    return 1
+  fi
+  local abs_golden_mm_dir
+  abs_golden_mm_dir="$(cd "${GOLDEN_MM_DIR}" && pwd)"
+  mkdir -p "${prefill_mm_dir}"
+  rm -f "${prefill_mm_dir}"/*.npz
+  shopt -s nullglob
+  local m_files=("${abs_golden_mm_dir}"/M*.npz)
+  shopt -u nullglob
+  if [[ "${#m_files[@]}" -eq 0 ]]; then
+    echo "ERROR: No M*.npz multimodal goldens found in GOLDEN_MM_DIR=${GOLDEN_MM_DIR}." >&2
+    return 1
+  fi
+  for f in "${m_files[@]}"; do
+    ln -sf "${f}" "${prefill_mm_dir}/$(basename "${f}")"
+  done
+
+  local text_args=()
+  if [[ "${RUN_TEXT_PREFILL}" == "1" ]]; then
+    text_args=(--golden_logits_path="${GOLDEN_PREFILL_TEXT_PKL}")
+  fi
+
+  "${PYTHON_BIN}" -m tests.utils.deepseek_v41.masked_prefill_runner \
+    "${BASE_CONFIG}" \
+    base_output_directory="${BASE_OUTPUT_DIRECTORY}" \
+    run_name=ds41_mm_masked_prefill \
+    model_name=deepseek4.1-flash \
+    override_model_config=true \
+    load_parameters_path="${HF_CKPT_PATH}" \
+    source_checkpoint_layout=safetensors_dynamic \
+    safetensors_dynamic_streaming=true \
+    scan_layers=true \
+    max_target_length="${MASKED_PREFILL_MAX_TARGET_LENGTH:-2048}" \
+    ici_fsdp_parallelism=-1 \
+    ici_expert_parallelism=16 \
+    sparse_matmul=false \
+    capacity_factor=-1 \
+    use_multimodal=true \
+    vision_encoder_block=deepseek41 \
+    ds41_vision_grid='[39,39]' \
+    per_device_batch_size=0.125 \
+    dtype=float32 \
+    weight_dtype=bfloat16 \
+    dtype_mm=float32 \
+    matmul_precision=highest \
+    remat_policy=none \
+    ds41_activation_quant=false \
+    "${TOKENIZER_ARGS[@]}" \
+    --mm_golden_dir="${prefill_mm_dir}" \
+    --thresholds_json="${THRESHOLDS_JSON}" \
+    --require_frozen_topk_gate=true \
+    --max_kl_div=0.08 \
+    --min_cos_sim=0.999 \
+    --enforce_length_bucket_gates=true \
+    --allow_reference_tie_branches="${ALLOW_REFERENCE_TIE_BRANCHES}" \
+    --tie_branch_dir="${TIE_BRANCH_DIR}" \
+    --tie_branch_max_ulp="${TIE_BRANCH_MAX_ULP}" \
+    --output_logits_path="${OUTPUT_DIR}/masked_prefill_sample_reports.jsonl" \
+    --output_json="${OUTPUT_DIR}/masked_prefill_summary.json" \
+    "${text_args[@]}" 2>&1 | tee -a "${log_file}" || checker_rc=$?
+
+  sync_outputs_to_gcs || true
+  if [[ "${checker_rc}" -ne 0 ]]; then
+    echo "ERROR: Stage masked_prefill checker failed with exit code ${checker_rc}." >&2
     return "${checker_rc}"
   fi
   return 0
@@ -564,6 +659,23 @@ stage_text_golden_from_gcs() {
   GOLDEN_TEXT_PKL="${dst_file}"
 }
 
+stage_prefill_text_golden_from_gcs() {
+  local src_uri="${GOLDEN_PREFILL_TEXT_PKL%/}"
+  local dst_dir="${OUTPUT_DIR}/golden_prefill_text"
+  local dst_file="${dst_dir}/${src_uri##*/}"
+  mkdir -p "${dst_dir}"
+  if ! command -v gcloud >/dev/null 2>&1; then
+    echo "ERROR: GOLDEN_PREFILL_TEXT_PKL is a GCS URI (${GOLDEN_PREFILL_TEXT_PKL}) and gcloud was not found on PATH." >&2
+    return 1
+  fi
+  echo "[2_test_deepseek41_mm] Staging prefill text golden from ${src_uri} to ${dst_file} ..."
+  if ! gcloud storage cp "${src_uri}" "${dst_file}"; then
+    echo "ERROR: Failed to stage prefill text golden from ${src_uri}." >&2
+    return 1
+  fi
+  GOLDEN_PREFILL_TEXT_PKL="${dst_file}"
+}
+
 stage_mm_goldens_from_gcs() {
   local dst_dir="${OUTPUT_DIR}/golden_mm"
   mkdir -p "${dst_dir}"
@@ -596,7 +708,7 @@ main() {
   fi
 
   overall_rc=0
-  for stage_id in scanned_logits unscanned_logits train_e2e; do
+  for stage_id in scanned_logits unscanned_logits masked_prefill train_e2e; do
     if ! stage_enabled "${stage_id}"; then
       continue
     fi
@@ -606,6 +718,19 @@ main() {
     if [[ "${stage_id}" == "scanned_logits" || "${stage_id}" == "unscanned_logits" ]]; then
       if [[ "${GOLDEN_TEXT_PKL}" =~ ^gs:// ]]; then
         if ! stage_text_golden_from_gcs; then
+          overall_rc=1
+          continue
+        fi
+      fi
+      if [[ -z "${GOLDEN_MM_DIR}" ]]; then
+        if ! stage_mm_goldens_from_gcs; then
+          overall_rc=1
+          continue
+        fi
+      fi
+    elif [[ "${stage_id}" == "masked_prefill" ]]; then
+      if [[ "${RUN_TEXT_PREFILL}" == "1" && "${GOLDEN_PREFILL_TEXT_PKL}" =~ ^gs:// ]]; then
+        if ! stage_prefill_text_golden_from_gcs; then
           overall_rc=1
           continue
         fi
