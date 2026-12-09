@@ -49,7 +49,13 @@ from maxtext.utils import elastic_utils
 from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.common.gcloud_stub import writer, _TENSORBOARDX_AVAILABLE, StubSummaryWriter
 from maxtext.utils import max_logging
-from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN, ReorderStrategy
+from maxtext.common.common_types import (
+    CustomRule,
+    MODEL_MODE_PREFILL,
+    MODEL_MODE_AUTOREGRESSIVE,
+    MODEL_MODE_TRAIN,
+    ReorderStrategy,
+)
 
 initialize_multi_tier_checkpointing = initialization.initialize_multi_tier_checkpointing
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
@@ -1463,7 +1469,7 @@ def bootstrap_transformer_engine_cgemm(config):
 def maybe_get_transformer_engine_context(config):
   """Runs a transformer engine context engine manager for GPUs only."""
   if config.hardware in ["gpu", "gpu_multiprocess"]:
-    with transformer_engine_context():
+    with transformer_engine_context(config):
       yield
   else:
     with dummy_context_manager():
@@ -1476,21 +1482,46 @@ def dummy_context_manager():
   yield
 
 
+def expert_parallelism_axes(config):
+  """Mesh axes expert parallelism uses inside the routed MoE: "expert", or a tuple when other axes join it.
+
+  Under cp-as-ep (and its dense variants) "context" joins "expert"; under tp-as-ep "tensor" does. The routed-MoE
+  layer and the TransformerEngine MoE setup both use this, so they agree on the EP domain.
+  """
+  if config.custom_mesh_and_rule in (
+      CustomRule.CP_AS_EP,
+      CustomRule.CP_AS_EP_DENSE_NO_CP,
+      CustomRule.CP_AS_EP_DENSE_FSDP,
+  ):
+    return ("context", "expert")
+  if config.custom_mesh_and_rule == CustomRule.TP_AS_EP:
+    return ("expert", "tensor")
+  return "expert"
+
+
 @contextmanager
-def transformer_engine_context():
+def transformer_engine_context(config):
   """If TransformerEngine is available, this context manager will provide
   the library with MaxText-specific details needed for correcct operation."""
   try:
     from transformer_engine.jax.sharding import global_shard_guard, MeshResource  # pylint: disable=import-outside-toplevel
+
+    # Only name axes the mesh has: TransformerEngine validates every named axis against the mesh, and custom
+    # meshes (e.g. cp-as-ep) don't have all of them.
+    mesh_axes = set(config.mesh_axes)
+
+    def axis_if_in_mesh(axis):
+      return axis if axis in mesh_axes else None
+
     # Inform TransformerEngine of MaxText's physical mesh resources.
     mesh_resource = MeshResource(  # pytype: disable=wrong-arg-types
-        dp_resource="data",
-        tp_resource="tensor",
-        tpsp_resource="tensor_sequence",
-        fsdp_resource="fsdp",
+        dp_resource=axis_if_in_mesh("data"),
+        tp_resource=axis_if_in_mesh("tensor"),
+        tpsp_resource=axis_if_in_mesh("tensor_sequence"),
+        fsdp_resource=axis_if_in_mesh("fsdp"),
         pp_resource=None,  # pyrefly: ignore[bad-argument-type]
-        cp_resource="context",
-        ep_resource="expert",
+        cp_resource=axis_if_in_mesh("context"),
+        ep_resource=expert_parallelism_axes(config),
     )
     with global_shard_guard(mesh_resource):
       yield
@@ -1528,9 +1559,10 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
   except ImportError as exc:
     raise ImportError("te_moe_block=True requires TransformerEngine with JAX EP MoE support.") from exc
 
-  ep_axis = "expert"
+  # The EP domain is the MoE layer's: every EP axis, e.g. ("context", "expert") with cp-as-ep.
+  ep_axes = expert_parallelism_axes(config)
   fsdp_axis = "fsdp"
-  ep_size = mesh.shape.get(ep_axis, 1)
+  ep_size = int(np.prod([mesh.shape.get(axis, 1) for axis in ((ep_axes,) if isinstance(ep_axes, str) else ep_axes)]))
   fsdp_size = mesh.shape.get(fsdp_axis, 1)
 
   loaded_batch_size, sequence_length = shaped_batch["inputs"].shape[:2]
@@ -1542,14 +1574,22 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
   batch_size = max(loaded_batch_size // ga_steps, config.micro_batch_size_to_train_on)
   if config.eval_interval > 0:
     batch_size = max(batch_size, config.micro_batch_size_to_eval_on)
-  if batch_size <= 0 or batch_size % (fsdp_size * ep_size) != 0:
+  # When the EP axes include 'context' (cp-as-ep), EP splits the sequence rather than the batch and the MoE
+  # block receives flattened tokens, so the per-rank share is counted in tokens.
+  ep_splits_sequence = "context" in ((ep_axes,) if isinstance(ep_axes, str) else ep_axes)
+  per_call_units = batch_size * sequence_length if ep_splits_sequence else batch_size
+  if batch_size <= 0 or per_call_units % (fsdp_size * ep_size) != 0:
     raise ValueError(
-        f"TE MoE EP per-call batch size ({batch_size}) must be positive and divisible by FSDP * EP ({fsdp_size * ep_size})."
+        f"TE MoE EP per-call {'token count' if ep_splits_sequence else 'batch size'} ({per_call_units}) must be "
+        f"positive and divisible by FSDP * EP ({fsdp_size * ep_size})."
     )
   if config.num_experts % ep_size != 0:
     raise ValueError(f"num_experts={config.num_experts} must be divisible by EP size={ep_size}.")
 
-  max_tokens_per_rank = (batch_size // (fsdp_size * ep_size)) * sequence_length
+  if ep_splits_sequence:
+    max_tokens_per_rank = per_call_units // (fsdp_size * ep_size)
+  else:
+    max_tokens_per_rank = (batch_size // (fsdp_size * ep_size)) * sequence_length
   worst_case_recv_capacity_per_rank = get_moe_recv_capacity_per_rank(
       num_experts=config.num_experts,
       num_experts_per_tok=config.num_experts_per_tok,
@@ -1588,7 +1628,7 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
   with jax.set_mesh(mesh), mesh:
     max_logging.log(
         "Bootstrapping TE MoE EP: "
-        f"world={jax.process_count()} rank={jax.process_index()} ep={ep_size} "
+        f"world={jax.process_count()} rank={jax.process_index()} ep_axes={ep_axes} ep={ep_size} "
         f"num_experts={config.num_experts} max_tokens_per_rank={max_tokens_per_rank} "
         f"recv_capacity_per_rank={recv_capacity_per_rank} hidden_dim={hidden_dim} "
         f"recv_capacity_factor={recv_capacity_factor} drop_on_overflow={drop_on_overflow}"

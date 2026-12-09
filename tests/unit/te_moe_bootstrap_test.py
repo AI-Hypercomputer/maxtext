@@ -21,8 +21,13 @@ import unittest
 from unittest import mock
 
 import jax
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import jax.numpy as jnp
+import numpy as np
 
+from maxtext.common.common_types import CustomRule
+from maxtext.layers import moe as moe_layers
+from maxtext.layers import quantizations
 from maxtext.utils import max_utils
 
 
@@ -42,6 +47,8 @@ class TeMoeBootstrapTest(unittest.TestCase):
         moe_expert_input_dim=0,
         emb_dim=7168,
         dtype=jnp.bfloat16,
+        custom_mesh_and_rule=CustomRule.DEFAULT,
+        mesh_axes=["fsdp", "expert"],
     )
     self.mesh = mock.MagicMock(shape={"fsdp": 4, "expert": 4})
     ep = ModuleType("transformer_engine.jax.ep")
@@ -130,6 +137,170 @@ class TeMoeBootstrapTest(unittest.TestCase):
     self.config.te_moe_block = False
     self.bootstrap_batch()
     self.bootstrap.assert_not_called()
+
+  def use_cp_as_ep(self):
+    """cp-as-ep: experts over ("context", "expert"); 'context' splits the sequence, not the batch."""
+    self.config.custom_mesh_and_rule = CustomRule.CP_AS_EP
+    self.config.mesh_axes = ["data", "stage", "fsdp", "context", "expert"]
+    self.config.gradient_accumulation_steps = 1
+    self.config.micro_batch_size_to_train_on = 4
+    self.mesh = mock.MagicMock(shape={"data": 1, "stage": 1, "fsdp": 4, "context": 8, "expert": 1})
+
+  def test_cp_as_ep_sizes_over_all_ep_axes_per_token(self):
+    self.use_cp_as_ep()
+    self.bootstrap_batch(4)  # 4 sequences cannot be split over fsdp x EP = 32, but their tokens can
+    self.assert_token_bound(4 * 4096 // 32)
+    for call in self.capacity.call_args_list:
+      self.assertEqual(call.kwargs["ep_size"], 8)
+
+  def test_cp_as_ep_indivisible_tokens_raise(self):
+    self.use_cp_as_ep()
+    with self.assertRaisesRegex(ValueError, r"per-call token count \(12\).*divisible by FSDP \* EP \(32\)"):
+      max_utils.maybe_bootstrap_te_moe(self.config, self.mesh, {"inputs": jax.ShapeDtypeStruct((4, 3), jnp.int32)})
+    self.bootstrap.assert_not_called()
+
+
+class TeMoeBlockTokenLayoutTest(unittest.TestCase):
+  """_te_moe_block gives TE flat [tokens, hidden] inputs when the EP axes include 'context' (cp-as-ep)."""
+
+  BATCH, SEQ, HIDDEN, TOP_K = 4, 8, 4, 2
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 4:
+      self.skipTest("needs 4 devices")
+    self.mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(1, 2, 2, 1), ("data", "fsdp", "context", "expert"))
+    # A TE backend that returns its input, so the layer's reshapes must round-trip.
+    self.backend = mock.Mock(side_effect=lambda x, **unused: (x, None, jnp.int32(0), None))
+    te_moe = SimpleNamespace(moe=self.backend, RouterComputationInfo=SimpleNamespace, RoutingMapInfo=SimpleNamespace)
+    modules = {
+        "transformer_engine": mock.MagicMock(),
+        "transformer_engine.jax": SimpleNamespace(moe=te_moe),
+        "transformer_engine.jax.sharding": SimpleNamespace(MeshResource=SimpleNamespace),
+    }
+    self.enterContext(mock.patch.dict(sys.modules, modules))
+    self.enterContext(mock.patch.object(moe_layers, "_get_te_moe_checkpoint_kwargs", return_value={}))
+    self.enterContext(mock.patch.object(moe_layers, "_get_te_moe_cudnn_gmm_fusion_kwargs", return_value={}))
+    self.enterContext(mock.patch.object(moe_layers, "_get_te_moe_weight_layout_kwargs", return_value={}))
+    self.enterContext(mock.patch.object(moe_layers.max_utils, "get_te_moe_recv_capacity_per_rank", return_value=64))
+    self.enterContext(
+        mock.patch.object(
+            quantizations.TransformerEngineQuantization,
+            "get_moe_block_quantizer_sets",
+            return_value=(object(), object()),
+        )
+    )
+
+  def run_block(self, ep_name, rule):
+    """Runs _te_moe_block with hash routing on [4, 8, 4] inputs; returns (inputs, indices, weights, output)."""
+    layer = SimpleNamespace(
+        config=SimpleNamespace(
+            te_moe_block=True,
+            use_random_routing=False,
+            custom_mesh_and_rule=rule,
+            te_gmm_quantization="te_no_quant",
+            te_moe_disable_cudnn_gmm_fusion=False,
+            mlp_activations=("silu", "linear"),
+            te_moe_quantize_before_fsdp_all_gather=False,
+        ),
+        wi_scale=None,
+        wo_scale=None,
+        is_hash_routing=True,
+        use_gate_bias=False,
+        mesh=self.mesh,
+        _expert_parallelism_name=ep_name,
+        num_experts=8,
+        num_experts_per_tok=self.TOP_K,
+        wi_kernel_axes=(),
+        wo_kernel_axes=(),
+        dtype=jnp.float32,
+        should_update_load_balance=lambda: False,
+    )
+    inputs = jnp.arange(self.BATCH * self.SEQ * self.HIDDEN, dtype=jnp.float32).reshape(self.BATCH, self.SEQ, self.HIDDEN)
+    indices = (
+        jnp.arange(self.BATCH * self.SEQ * self.TOP_K, dtype=jnp.int32).reshape(self.BATCH, self.SEQ, self.TOP_K) % 8
+    )
+    weights = jnp.ones((self.BATCH, self.SEQ, self.TOP_K), jnp.float32)
+    output, _, _ = moe_layers.RoutedMoE._te_moe_block(  # pylint: disable=protected-access
+        layer, inputs, None, None, None, None, None, None, routing_indices=indices, routing_weights=weights
+    )
+    return inputs, indices, weights, output
+
+  def test_cp_as_ep_hands_te_flat_tokens(self):
+    inputs, indices, weights, output = self.run_block(("context", "expert"), CustomRule.CP_AS_EP)
+    received = self.backend.call_args.args[0]
+    kwargs = self.backend.call_args.kwargs
+    tokens = self.BATCH * self.SEQ
+    # Batch-major flattening: token i is (batch i // SEQ, position i % SEQ).
+    self.assertEqual(received.shape, (tokens, self.HIDDEN))
+    np.testing.assert_array_equal(received, inputs.reshape(tokens, self.HIDDEN))
+    expected_sharding = NamedSharding(self.mesh, P(("data", "fsdp", "context"), None))
+    self.assertTrue(received.sharding.is_equivalent_to(expected_sharding, 2), received.sharding)
+    self.assertEqual(kwargs["input_axes"], ())
+    self.assertEqual(kwargs["mesh_resource"].ep_resource, ("context", "expert"))
+    router_info = kwargs["router_info"]
+    np.testing.assert_array_equal(router_info.routing_indices, indices.reshape(tokens, self.TOP_K))
+    np.testing.assert_array_equal(router_info.routing_weights, weights.reshape(tokens, self.TOP_K))
+    # The output comes back as [batch, sequence, hidden].
+    self.assertEqual(output.shape, inputs.shape)
+    np.testing.assert_array_equal(output, inputs)
+
+  def test_default_rules_keep_the_batch_layout(self):
+    inputs, indices, _, output = self.run_block("expert", CustomRule.DEFAULT)
+    received = self.backend.call_args.args[0]
+    kwargs = self.backend.call_args.kwargs
+    self.assertEqual(received.shape, inputs.shape)
+    self.assertEqual(kwargs["input_axes"], ("activation_batch", "activation_norm_length", None))
+    self.assertEqual(kwargs["router_info"].routing_indices.shape, indices.shape)
+    np.testing.assert_array_equal(output, inputs)
+
+
+class ExpertParallelismAxesTest(unittest.TestCase):
+  """expert_parallelism_axes gives the axes the routed MoE layer uses for expert parallelism."""
+
+  def ep_axes(self, rule):
+    return max_utils.expert_parallelism_axes(SimpleNamespace(custom_mesh_and_rule=rule))
+
+  def test_cp_as_ep_rules_give_context_and_expert(self):
+    for rule in (CustomRule.CP_AS_EP, CustomRule.CP_AS_EP_DENSE_NO_CP, CustomRule.CP_AS_EP_DENSE_FSDP):
+      self.assertEqual(self.ep_axes(rule), ("context", "expert"), rule)
+
+  def test_tp_as_ep_gives_expert_and_tensor(self):
+    self.assertEqual(self.ep_axes(CustomRule.TP_AS_EP), ("expert", "tensor"))
+
+  def test_other_rules_give_expert(self):
+    # expert-on-fsdp-ep and shard-exp-on-fsdp map 'exp' to ('expert', 'fsdp') but the MoE layer's EP axis is "expert".
+    for rule in (CustomRule.DEFAULT, CustomRule.EXPERT_ON_FSDP_EP, CustomRule.SHARD_EXP_ON_FSDP, CustomRule.EP_AS_CP):
+      self.assertEqual(self.ep_axes(rule), "expert", rule)
+
+
+class TransformerEngineContextTest(unittest.TestCase):
+  """transformer_engine_context only names mesh axes and takes the EP axes from the 'exp' rule."""
+
+  def setUp(self):
+    super().setUp()
+    sharding = ModuleType("transformer_engine.jax.sharding")
+    self.mesh_resource = sharding.MeshResource = mock.Mock()
+    sharding.global_shard_guard = mock.Mock(return_value=nullcontext())
+    self.enterContext(mock.patch.dict(sys.modules, {sharding.__name__: sharding}))
+
+  def resources(self, config):
+    with max_utils.transformer_engine_context(config):
+      pass
+    return self.mesh_resource.call_args.kwargs
+
+  def test_cp_as_ep_mesh(self):
+    config = SimpleNamespace(
+        mesh_axes=["data", "stage", "fsdp", "context", "expert"],
+        custom_mesh_and_rule=CustomRule.CP_AS_EP,
+    )
+    kwargs = self.resources(config)
+    self.assertIsNone(kwargs["tp_resource"])
+    self.assertIsNone(kwargs["tpsp_resource"])
+    self.assertEqual(kwargs["dp_resource"], "data")
+    self.assertEqual(kwargs["fsdp_resource"], "fsdp")
+    self.assertEqual(kwargs["cp_resource"], "context")
+    self.assertEqual(kwargs["ep_resource"], ("context", "expert"))
 
 
 if __name__ == "__main__":

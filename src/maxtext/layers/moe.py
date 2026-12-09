@@ -2262,18 +2262,8 @@ class RoutedMoE(nnx.Module):
       if self.mesh is not None and "dcp" in self.mesh.shape and self.mesh.shape["dcp"] > 1:
         expert_axes.append("dcp")
       self._expert_parallelism_name = tuple(expert_axes)
-    elif self.config.custom_mesh_and_rule in (
-        ctypes.CustomRule.CP_AS_EP,
-        ctypes.CustomRule.CP_AS_EP_DENSE_NO_CP,
-        ctypes.CustomRule.CP_AS_EP_DENSE_FSDP,
-    ):
-      # when custom mesh and rule is cp-as-ep (or a variant of it), context axis is same with expert in MoE component
-      self._expert_parallelism_name = ("context", "expert")
-    elif self._tp_as_ep:
-      # when custom mesh and rule is tp-as-ep, tensor axis is same with expert in MoE component.
-      self._expert_parallelism_name = ("expert", "tensor")
     else:
-      self._expert_parallelism_name = "expert"
+      self._expert_parallelism_name = max_utils.expert_parallelism_axes(self.config)
 
     # TE v1 grouped GEMM stream-syncs a D2H copy inside shard_map, which deadlocks with several local devices.
     if self.config.use_te_grouped_gemm and self.mesh is not None and len(self.mesh.local_devices) > 1:
@@ -8300,6 +8290,32 @@ class RoutedMoE(nnx.Module):
           "collect_expert_counts": self.should_update_load_balance(),
       }
 
+    # With cp-as-ep the EP axes include 'context', which shards the sequence rather than the batch. TE's EP
+    # partitioning needs all EP axes on the token dimension, so flatten [batch, sequence, hidden] to
+    # [tokens, hidden] with the tokens sharded batch-major: (data, fsdp, non-context EP axes, context).
+    # The reshape is free only when each batch shard holds one whole sequence; with more, XLA reshards the tokens.
+    # Note: this order assumes the non-context EP axes have size 1 or come before 'context' in the EP name.
+    ep_names = (
+        self._expert_parallelism_name
+        if isinstance(self._expert_parallelism_name, tuple)
+        else (self._expert_parallelism_name,)
+    )
+    flatten_tokens = "context" in ep_names and self.mesh is not None and inputs.ndim == 3
+    original_shape = inputs.shape
+    te_input_axes = ("activation_batch", "activation_norm_length", None)
+    if flatten_tokens:
+      batch_axes = tuple(a for a in ("data", "fsdp", *ep_names) if a != "context" and a in self.mesh.shape)
+      inputs = jax.lax.with_sharding_constraint(inputs, NamedSharding(self.mesh, P(batch_axes, "context", None)))
+      inputs = inputs.reshape((-1, original_shape[-1]))
+      inputs = jax.lax.with_sharding_constraint(inputs, NamedSharding(self.mesh, P((*batch_axes, "context"), None)))
+      te_input_axes = ()
+      router_info = router_kwargs.get("router_info")
+      if isinstance(router_info, te_moe.RoutingMapInfo):
+        router_kwargs["router_info"] = te_moe.RoutingMapInfo(
+            routing_indices=router_info.routing_indices.reshape((-1, router_info.routing_indices.shape[-1])),
+            routing_weights=router_info.routing_weights.reshape((-1, router_info.routing_weights.shape[-1])),
+        )
+
     # Pass the weights by keyword: the older interface has gate_kernel in the second positional slot.
     te_moe_outputs = te_moe.moe(
         inputs,
@@ -8313,7 +8329,7 @@ class RoutedMoE(nnx.Module):
         apply_topk_weights_early=True,
         quantizer_sets=(fc1_quantizer_set, fc2_quantizer_set),
         mesh_resource=MeshResource(dp_resource="data", fsdp_resource="fsdp", ep_resource=self._expert_parallelism_name),
-        input_axes=("activation_batch", "activation_norm_length", None),
+        input_axes=te_input_axes,
         wi_kernel_axes=self.wi_kernel_axes,
         wo_kernel_axes=self.wo_kernel_axes,
         dtype=self.dtype,
@@ -8331,6 +8347,8 @@ class RoutedMoE(nnx.Module):
       expert_counts = None
     recv_capacity_per_rank = max_utils.get_te_moe_recv_capacity_per_rank()
     output = output.astype(self.dtype)
+    if flatten_tokens:
+      output = output.reshape(original_shape)
     if lb_loss is not None:
       lb_loss = lb_loss.astype(self.dtype)
     if out_sharding is not None:
