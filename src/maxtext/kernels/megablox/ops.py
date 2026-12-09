@@ -116,6 +116,7 @@ def gmm(
     rhs_amax: jnp.ndarray | None = None,
     rhs_scale_kept_axes: tuple[int, ...] = (),
     gmm_v2_tail_chunks: bool = False,
+    use_gmm_v2_paired_tiles: bool = False,
 ):
   """Grouped matrix multiplication operation.
 
@@ -178,7 +179,7 @@ def gmm(
   gmm_fwd_bwd = lambda *args: _gmm_fwd(*args)[0]  # pylint: disable=C3001
   gmm_fwd_bwd = jax.custom_vjp(
       gmm_fwd_bwd,
-      nondiff_argnums=(3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28),
+      nondiff_argnums=(3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28, 29),
   )
   gmm_fwd_bwd.defvjp(_gmm_fwd, functools.partial(_gmm_bwd, lhs_dtype, rhs_dtype))
   out, lhs_out, rhs_out = gmm_fwd_bwd(
@@ -211,6 +212,7 @@ def gmm(
       rhs_amax,
       rhs_scale_kept_axes,
       gmm_v2_tail_chunks,
+      use_gmm_v2_paired_tiles,
   )
   if return_lhs and return_rhs:
     return out, lhs_out, rhs_out
@@ -276,6 +278,7 @@ def _gmm_fwd(
     rhs_amax: jnp.ndarray | None = None,
     rhs_scale_kept_axes: tuple[int, ...] = (),
     gmm_v2_tail_chunks: bool = False,
+    use_gmm_v2_paired_tiles: bool = False,
 ) -> tuple[
     tuple[jnp.ndarray, jnp.ndarray | qpl.QArray, jnp.ndarray | qpl.QArray],
     tuple[
@@ -373,6 +376,7 @@ def _gmm_fwd(
         quantization_rule,
         out_is_3d=out_is_3d,
         tail_chunks=gmm_v2_tail_chunks,
+        paired_tiles=use_gmm_v2_paired_tiles,
     )
   else:
     out = _fwd_run_megablox(
@@ -612,17 +616,18 @@ def _gmm_route(
     tail_chunks: bool,
     *,
     k_dim: int | None = None,
+    paired_tiles: bool = False,
 ) -> Literal["fuser", "upstream", "fork"]:
   """Selects the GMM v2 execution backend route.
 
   | Condition                                                        | Route      |
   |------------------------------------------------------------------|------------|
-  | tail_chunks=True or heuristic (callable) tile_info               | "fork"     |
+  | tail_chunks=True, paired_tiles=True or heuristic tile_info       | "fork"     |
   | 3D lhs, not partial_sum, explicit full_dim or aligned divisor    | "fuser"    |
   | Remaining 3D calls (out_is_3d, 3D partial_sum, unaligned tile_k) | "upstream" |
   | Plain 2D calls (lhs_ndim == 2, not out_is_3d, incl. 2D ps)       | "fork"     |
   """
-  if tail_chunks or callable(tile_info):
+  if tail_chunks or paired_tiles or callable(tile_info):
     return "fork"
   if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
     return "fuser"
@@ -686,8 +691,12 @@ def _call_gmm_v2(
     transpose_rhs: bool = False,
     out_is_3d: bool = False,
     tail_chunks: bool = False,
+    paired_tiles: bool = False,
 ) -> jnp.ndarray:
-  """Routes 3D GMM paths through upstream Tokamax gmm_fuser / gmm_v2 when available."""
+  """Routes 3D GMM paths through upstream Tokamax gmm_fuser / gmm_v2 when available.
+
+  tail_chunks and paired_tiles apply to the forked gmm_v2 kernel only, so either one routes the call there.
+  """
   if (fuser := gmm_fuser) is not None and (up_gmm := tokamax_gmm_v2) is not None and (fusion := op_fusion) is not None:
     route = _gmm_route(
         lhs.ndim,
@@ -696,6 +705,7 @@ def _call_gmm_v2(
         tile_info,
         tail_chunks,
         k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
+        paired_tiles=paired_tiles,
     )
     if route == "fuser":
       assert not callable(tile_info)
@@ -748,6 +758,7 @@ def _call_gmm_v2(
       transpose_rhs=transpose_rhs,
       out_is_3d=out_is_3d,
       tail_chunks=tail_chunks,
+      paired_tiles=paired_tiles,
   )
 
 
@@ -763,6 +774,7 @@ def _fwd_run_tokamax_v2(
     quantization_rule: qwix.QtRule | None = None,
     out_is_3d: bool = False,
     tail_chunks: bool = False,
+    paired_tiles: bool = False,
 ) -> jnp.ndarray:
   """Executes the Tokamax GMM V2 backend for forward pass OUT = LHS @ RHS."""
   rhs_operand = rhs
@@ -806,6 +818,7 @@ def _fwd_run_tokamax_v2(
       maybe_quantize_lhs=maybe_quantize_lhs,
       out_is_3d=out_is_3d,
       tail_chunks=tail_chunks,
+      paired_tiles=paired_tiles,
   )
 
   # gmm_v2 only rescales output when it quantizes lhs internally; for pre-quantized QArray
@@ -872,6 +885,7 @@ def _gmm_bwd(
     tc_unsort_cfg: TcUnsortCfg | None,
     rhs_scale_kept_axes: tuple[int, ...],
     gmm_v2_tail_chunks: bool,
+    use_gmm_v2_paired_tiles: bool,
     residual: tuple[
         jnp.ndarray | qpl.QArray,
         jnp.ndarray | qpl.QArray,
@@ -997,6 +1011,7 @@ def _gmm_bwd(
       dlhs_is_3d=lhs_is_3d,
       fuse_3d_dlhs_ps=fuse_3d_dlhs_ps,
       tail_chunks=gmm_v2_tail_chunks,
+      paired_tiles=use_gmm_v2_paired_tiles,
   )
 
   # 4. DRHS Gradient Execution
@@ -1221,6 +1236,7 @@ def _compute_dlhs(
     dlhs_is_3d: bool = False,
     fuse_3d_dlhs_ps: bool = False,
     tail_chunks: bool = False,
+    paired_tiles: bool = False,
 ) -> tuple[jnp.ndarray, bool]:
   """Routes execution of DLHS based on backend choices.
 
@@ -1252,6 +1268,7 @@ def _compute_dlhs(
         out_is_3d=dlhs_is_3d,
         fuse_3d_dlhs_ps=fuse_3d_dlhs_ps,
         tail_chunks=tail_chunks,
+        paired_tiles=paired_tiles,
     )
   else:
     dlhs = _dlhs_run_megablox(dlhs_dout, rhs, group_sizes, group_offset, lhs_dtype, tiling, interpret, lhs_vma_axes)
@@ -1331,6 +1348,7 @@ def _dlhs_run_tokamax_v2(
     out_is_3d: bool = False,
     fuse_3d_dlhs_ps: bool = False,
     tail_chunks: bool = False,
+    paired_tiles: bool = False,
 ) -> tuple[jnp.ndarray, bool]:
   """Executes Tokamax GMM V2 backend for DLHS = DLHS_dout @ RHS^T."""
   is_qarray_dout = isinstance(dlhs_dout, qpl.QArray)
@@ -1379,6 +1397,7 @@ def _dlhs_run_tokamax_v2(
       zero_initialize=not (fuse_3d_dlhs_ps and out_is_3d and kernel_partial_sum is not None),
       out_is_3d=out_is_3d,
       tail_chunks=tail_chunks,
+      paired_tiles=paired_tiles,
   )
 
   if not can_fuse_scale:

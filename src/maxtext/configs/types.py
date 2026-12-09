@@ -1641,6 +1641,10 @@ class MoEGeneral(BaseModel):
           " Requires use_tokamax_gmm=True and use_gmm_v2=True."
       ),
   )
+  moe_gmm_v2_paired_tiles: bool = Field(
+      False,
+      description="Let GMM v2 forward and DLHS cover two group members per grid step (bit-exact small tail dots).",
+  )
   moe_bwd_prequant_before_unsort: bool = Field(
       False,
       description=(
