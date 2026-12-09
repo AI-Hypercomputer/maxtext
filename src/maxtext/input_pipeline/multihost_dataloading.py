@@ -28,6 +28,7 @@ import json
 import weakref
 import os
 import signal
+import sys
 
 from etils import epath
 
@@ -173,6 +174,60 @@ def _cleanup_orphaned_multiprocessing_processes():
     max_logging.log(f"CLEANUP: Failed scanning /proc: {e}")
 
 
+def _drain_grain_async_del_pool(timeout_s: float = 5.0):
+  """Waits for in-flight Grain SharedMemoryArray async unlinks without closing the pool."""
+  shm_cls = None
+  for mod_name in ("grain._src.python.ipc.shared_memory_array", "grain.multiprocessing", "grain.python"):
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+      shm_cls = getattr(mod, "SharedMemoryArray", None)
+      if shm_cls is not None:
+        break
+  del_pool = getattr(shm_cls, "_del_thread_pool", None)
+  if del_pool is None:
+    return
+  try:
+    # Non-destructive bounded FIFO barrier: waits for queued shm.unlink() tasks while keeping
+    # the pool alive for subsequent runs or elastic re-entry.
+    del_pool.apply_async(lambda: None).get(timeout=timeout_s)
+  except Exception as e:
+    max_logging.log(f"CLEANUP: failed draining Grain SharedMemoryArray async del pool: {e}")
+
+
+def close_iterators(iterators):
+  """Closes only the given iterators (unwrapping lists/wrappers), then drains Grain async shm deletes."""
+  seen: set[int] = set()
+
+  def _close_one(obj, depth: int = 0):
+    if obj is None or id(obj) in seen or depth > 8:
+      return
+    seen.add(id(obj))
+    if isinstance(obj, (list, tuple, set)):
+      for item in obj:
+        _close_one(item, depth + 1)
+      return
+    # Inspect instance __dict__ directly to unwrap data-iterator wrappers (e.g. _ReorderedDataIterator,
+    # PlaceHolderDataIterator) without triggering dynamic __getattr__ recursion.
+    obj_dict = getattr(obj, "__dict__", None)
+    if isinstance(obj_dict, dict):
+      for attr in ("data_iterator", "data_generator"):
+        if attr in obj_dict:
+          _close_one(obj_dict[attr], depth + 1)
+    if hasattr(obj, "close") and callable(obj.close):
+      try:
+        obj.close()
+      except Exception as e:
+        max_logging.log(f"CLEANUP: error closing iterator: {e}")
+
+  if isinstance(iterators, (list, tuple, set)):
+    for it in iterators:
+      _close_one(it)
+  else:
+    _close_one(iterators)
+  gc.collect()
+  _drain_grain_async_del_pool()
+
+
 def cleanup_all_iterators():
   """Cleans up all registered global multihost and remote iterators."""
   max_logging.log(
@@ -192,6 +247,8 @@ def cleanup_all_iterators():
     except Exception as e:
       max_logging.log(f"CLEANUP Error: {e}")
   _cleanup_orphaned_multiprocessing_processes()
+  gc.collect()
+  _drain_grain_async_del_pool()
 
 
 def _build_global_shape_and_sharding(
@@ -221,6 +278,17 @@ def _form_global_array(path, array: np.ndarray, global_mesh: Mesh) -> jax.Array:
   return jax.make_array_from_single_device_arrays(global_shape, sharding, local_device_buffers)
 
 
+def _to_shape_dtype_struct(x) -> jax.ShapeDtypeStruct:
+  """Extracts shape/dtype metadata so `last_local_data` does not pin SharedMemoryArrays."""
+  if hasattr(x, "shape") and hasattr(x, "dtype"):
+    try:
+      return jax.ShapeDtypeStruct(x.shape, x.dtype)
+    except TypeError:
+      pass
+  arr = np.asarray(x)
+  return jax.ShapeDtypeStruct(arr.shape, arr.dtype)
+
+
 class MultiHostDataLoadIterator:
   """fold get_next_batch_sharded into a iterator class.
   expansion_factor_for_grain is only used for grain pipeline when having a subset of hosts loading real data.
@@ -244,11 +312,19 @@ class MultiHostDataLoadIterator:
     self.out_of_data = False
     self.last_local_data = None
     self._reset_and_unread = False
+    self._closed = False
     self.generate_padding_batch = generate_padding_batch
     self.expansion_loading_factor_for_grain = expansion_loading_factor_for_grain
     _GLOBAL_MULTIHOST_ITERATORS.add(self)
 
   def reset(self):
+    """Closes any previous local iterator and rebuilds a fresh iterator from the dataloader."""
+    old_iterator = getattr(self, "local_iterator", None)
+    if old_iterator is not None and old_iterator is not self.dataloader:
+      _close_iterator(old_iterator)
+      _terminate_iterator_workers(old_iterator)
+    self.local_iterator = None
+    self.last_local_data = None
     if hasattr(self.dataloader, "as_numpy_iterator"):
       self.local_iterator = self.dataloader.as_numpy_iterator()
     elif isinstance(self.dataloader, Iterable):
@@ -256,16 +332,28 @@ class MultiHostDataLoadIterator:
     else:
       raise ValueError("Type error: dataloader should be either tf.data.Dataset or Iterable.")
     self.out_of_data = False
-    self.last_local_data = None
     self._reset_and_unread = True
+    self._closed = False
 
   def close(self):
+    """Idempotently closes iterators, clears cached references, and reaps orphaned workers."""
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
+    self.out_of_data = False
+    self._reset_and_unread = False
+    local_iterator = getattr(self, "local_iterator", None)
+    dataloader = getattr(self, "dataloader", None)
     if hasattr(self, "local_iterator"):
-      _close_iterator(self.local_iterator)
-      _terminate_iterator_workers(self.local_iterator)
-    if hasattr(self, "dataloader"):
-      _close_iterator(self.dataloader)
-      _terminate_iterator_workers(self.dataloader)
+      self.local_iterator = None
+    if hasattr(self, "last_local_data"):
+      self.last_local_data = None
+    if local_iterator is not None:
+      _close_iterator(local_iterator)
+      _terminate_iterator_workers(local_iterator)
+    if dataloader is not None and dataloader is not local_iterator:
+      _close_iterator(dataloader)
+      _terminate_iterator_workers(dataloader)
     _cleanup_orphaned_multiprocessing_processes()
 
   def __del__(self):
@@ -286,6 +374,8 @@ class MultiHostDataLoadIterator:
 
   def _get_next_batch_sharded(self) -> jax.Array:
     """Splits the host loaded data equally over all devices."""
+    if getattr(self, "_closed", False) or self.local_iterator is None:
+      raise RuntimeError("Cannot read from a closed MultiHostDataLoadIterator; call reset() first.")
     if self.out_of_data and self.generate_padding_batch:
       local_data = self._make_padding_batch()
 
@@ -324,7 +414,7 @@ class MultiHostDataLoadIterator:
       else:
         raise TimeoutError(f"Failed to load data after {MAX_DATA_LOAD_ATTEMPTS} retry attempts.")
 
-      self.last_local_data = local_data
+      self.last_local_data = jtu.tree_map(_to_shape_dtype_struct, local_data)
     input_gdas = jtu.tree_map_with_path(partial(_form_global_array, global_mesh=self.global_mesh), local_data)
 
     return input_gdas
@@ -332,7 +422,7 @@ class MultiHostDataLoadIterator:
   def _make_padding_batch(self):
     if self.last_local_data is None:
       raise ValueError("last_local_data is None, cannot make padding batch.")
-    return jtu.tree_map(lambda x: jnp.full_like(x, 0), self.last_local_data)
+    return jtu.tree_map(lambda x: np.zeros(x.shape, dtype=x.dtype), self.last_local_data)
 
 
 def _colocated_cpu_devices(
@@ -464,6 +554,7 @@ class RemoteIterator:
     self.checkpoint_path = checkpoint_path
     self.elastic = elastic
     self.per_shard_state = per_shard_state
+    self._closed = False
     _GLOBAL_REMOTE_ITERATORS.add(self)
     max_logging.log("RemoteIterator initiated")
 
@@ -514,8 +605,25 @@ class RemoteIterator:
     self.reset()
     return dummy_array
 
+  def _close_active_iterators(self):
+    """Closes and terminates workers for the active remote iterator and dataloader."""
+    # Keep `self.iterator`/`self.dataloader` attributes intact: `RemoteIterator.__init__`
+    # calls `cleanup_all_iterators()`, and multi-shard colocated unit tests construct
+    # several `RemoteIterator` instances in one process before reading `remote_it.iterator`.
+    iterator = getattr(self, "iterator", None)
+    dataloader = getattr(self, "dataloader", None)
+    if iterator is not None:
+      _close_iterator(iterator)
+      _terminate_iterator_workers(iterator)
+    if dataloader is not None and dataloader is not iterator:
+      _close_iterator(dataloader)
+      _terminate_iterator_workers(dataloader)
+
   def reset(self):
     """Rebuilds the iterator for this host's data shard, from the start of the data."""
+    if not getattr(self, "_closed", False):
+      self._closed = True
+      self._close_active_iterators()
     ds = self.get_ds_fn(dataloading_host_index=self.shard_index, dataloading_host_count=self.shard_count)
     if self.elastic:
       # The ElasticIterator built by `preprocessing_fn` shards the data itself.
@@ -528,14 +636,14 @@ class RemoteIterator:
       self.iterator = iter(self.dataloader)
     else:
       raise ValueError("Type error: dataloader should be Iterable.")
+    self._closed = False
 
   def close(self, dummy_array=None):
-    if hasattr(self, "iterator"):
-      _close_iterator(self.iterator)
-      _terminate_iterator_workers(self.iterator)
-    if hasattr(self, "dataloader"):
-      _close_iterator(self.dataloader)
-      _terminate_iterator_workers(self.dataloader)
+    """Idempotently closes remote iterators and reaps orphaned workers."""
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
+    self._close_active_iterators()
     _cleanup_orphaned_multiprocessing_processes()
 
   def __del__(self):
@@ -628,6 +736,7 @@ class RemoteIteratorWrapper:
   ):
     self.elastic = elastic
     self.per_shard_state = per_shard_state
+    self._closed = False
     self.cpu_devices = _colocated_cpu_devices(tuple(global_mesh.devices.flat))
     self.cpu_mesh = _colocated_cpu_mesh(global_mesh)
     self.tpu_sharding = jax.sharding.NamedSharding(global_mesh, PartitionSpec(global_mesh.axis_names))
@@ -697,6 +806,9 @@ class RemoteIteratorWrapper:
     return jax.device_put(words, NamedSharding(self.cpu_mesh, PartitionSpec()))
 
   def close(self):
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
     if hasattr(self, "local_iterator") and hasattr(self.local_iterator, "close") and callable(self.local_iterator.close):
       try:
         self.local_iterator.close(self.dummy_array)
@@ -711,6 +823,7 @@ class RemoteIteratorWrapper:
 
   def reset(self):
     self.local_iterator.reset()  # pyrefly: ignore[missing-attribute]
+    self._closed = False
 
   def __next__(self):
     out = self.local_iterator.get_next(self.dummy_array)  # pyrefly: ignore[missing-attribute]

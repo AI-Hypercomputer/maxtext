@@ -21,6 +21,7 @@ import importlib
 import os
 import time
 from typing import Any
+import weakref
 
 from etils import epath
 from flax import nnx
@@ -57,6 +58,42 @@ load_safetensors_dynamic_state = load_dynamic.load_safetensors_dynamic_state
 PlaceHolderDataIterator = synthetic_data_processing.PlaceHolderDataIterator
 MultiHostDataLoadIterator = multihost_dataloading.MultiHostDataLoadIterator
 DEFAULT_OCDBT_TARGET_DATA_FILE_SIZE = maxtext_globals.DEFAULT_OCDBT_TARGET_DATA_FILE_SIZE
+
+# Tracks pending Orbax v1 AsyncResponses per checkpoint_manager so `.result()` is
+# called to join Orbax's BackgroundThreadRunner threads on subsequent saves or waits.
+_PENDING_ASYNC_RESPONSES: weakref.WeakKeyDictionary[Any, list[Any]] = weakref.WeakKeyDictionary()
+
+
+def _reap_pending_async_responses(checkpoint_manager, *, ignore_errors: bool = False) -> None:
+  """Calls `.result()` on all stored Orbax v1 AsyncResponses to join their background threads."""
+  pending = _PENDING_ASYNC_RESPONSES.pop(checkpoint_manager, None)
+  if not pending:
+    return
+  first_error = None
+  for response in pending:
+    try:
+      response.result()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if ignore_errors or first_error is not None:
+        max_logging.log(f"Ignoring async response error: {e}")
+      else:
+        first_error = e
+  if first_error is not None:
+    raise first_error
+
+
+def _reap_completed_async_responses_nonblocking(responses: list[Any]) -> list[Any]:
+  """Reaps already-finished AsyncResponses without blocking; returns those still running."""
+  still_pending: list[Any] = []
+  for response in responses:
+    try:
+      response.result(timeout=0)
+    except TimeoutError:
+      still_pending.append(response)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      max_logging.log(f"Ignoring stale async response error on subsequent save: {e}")
+  return still_pending
+
 
 # Backward compatibility aliases for v0 emergency managers.
 EmergencyCheckpointManager = emergency_checkpointing.CheckpointManager
@@ -631,8 +668,17 @@ def wait_until_finished(checkpoint_manager):
   """Blocks until pending saves finish, across the v0 emergency manager and the v1 Checkpointer."""
   if isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)):
     checkpoint_manager.wait_until_finished()
-  else:
+    return
+  try:
     checkpoint_manager.wait()
+  except Exception:
+    _reap_pending_async_responses(checkpoint_manager, ignore_errors=True)
+    raise
+  except BaseException:
+    _PENDING_ASYNC_RESPONSES.pop(checkpoint_manager, None)
+    raise
+  else:
+    _reap_pending_async_responses(checkpoint_manager)
 
 
 def is_saving_in_progress(checkpoint_manager) -> bool:
@@ -1592,6 +1638,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
   # save decision policy; v0 silently skipped such saves (should_save ran first).
   # Preserve v0 semantics: e.g. resuming from a non-latest step into a directory
   # that still holds later/off-interval checkpoints must not kill training.
+  prev_responses: list[Any] = []
   try:
     if getattr(checkpoint_manager, "use_async", False):
       # Async save returns once the blocking device-to-host copy is done and writes in
@@ -1600,8 +1647,18 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
       response = checkpoint_manager.save_checkpointables_async(
           step, checkpointables, force=force, custom_metadata=custom_metadata
       )
-      return response is not None
-    return checkpoint_manager.save_checkpointables(step, checkpointables, force=force, custom_metadata=custom_metadata)
+      if response is not None:
+        prev_responses = _PENDING_ASYNC_RESPONSES.pop(checkpoint_manager, [])
+        _PENDING_ASYNC_RESPONSES[checkpoint_manager] = [response]
+      saved = response is not None
+    else:
+      saved = checkpoint_manager.save_checkpointables(step, checkpointables, force=force, custom_metadata=custom_metadata)
   except FileExistsError as e:  # ocp.training StepAlreadyExistsError subclasses FileExistsError
     max_logging.log(f"Checkpoint for step {step} already exists, skipping save. ({e})")
     return False
+  if prev_responses:
+    still_pending = _reap_completed_async_responses_nonblocking(prev_responses)
+    if still_pending:
+      current = _PENDING_ASYNC_RESPONSES.get(checkpoint_manager, [])
+      _PENDING_ASYNC_RESPONSES[checkpoint_manager] = still_pending + current
+  return saved

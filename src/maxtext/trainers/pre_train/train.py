@@ -81,6 +81,7 @@ from maxtext.common.gcloud_stub import vertex_tensorboard_modules
 from maxtext.common import metric_logger
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
@@ -1838,21 +1839,49 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   except exceptions.StopTraining as e:
     prof.deactivate()
     max_logging.log(f"Training stopped: {str(e)}")
+    if checkpoint_manager is not None:
+      checkpointing.wait_until_finished(checkpoint_manager)
     _job_completed_gracefully = True
   finally:
-    # Flush before run_stop: the last buffered step still owes a tracked_stats event, and the
-    # reference log ends at run_stop. Not enforced by the 6.0 compliance checker.
-    metric_logger_instance.flush_metrics_and_cleanup()
-    if _job_completed_gracefully:
-      record_goodput(recorder, RECORD_JOB_END_TIME)
-      train_batch_size = config.logical_global_batch_size_to_train_on or config.global_batch_size_to_train_on
-      samples_count = (python_vars["step"] - immutable_data["start_step"]) * train_batch_size
-      # Only reached when eval never hit target_eval_loss; a converged run already
-      # logged RUN_STOP with status "success" from eval_stop.
-      mllog_utils.run_stop(status="aborted", current_epoch_num=samples_count, step=python_vars["step"])
-    train_utils.maybe_cleanup_dcn_throttling(config)
+    try:
+      # Flush before run_stop: the last buffered step still owes a tracked_stats event, and the
+      # reference log ends at run_stop. Not enforced by the 6.0 compliance checker.
+      metric_logger_instance.flush_metrics_and_cleanup()
+      if _job_completed_gracefully:
+        record_goodput(recorder, RECORD_JOB_END_TIME)
+        train_batch_size = config.logical_global_batch_size_to_train_on or config.global_batch_size_to_train_on
+        samples_count = (python_vars["step"] - immutable_data["start_step"]) * train_batch_size
+        # Only reached when eval never hit target_eval_loss; a converged run already
+        # logged RUN_STOP with status "success" from eval_stop.
+        mllog_utils.run_stop(status="aborted", current_epoch_num=samples_count, step=python_vars["step"])
+      train_utils.maybe_cleanup_dcn_throttling(config)
+    finally:
+      _cleanup_train_loop_resources(python_vars, wait_for_checkpoints=_job_completed_gracefully)
 
   return state
+
+
+def _close_checkpoint_manager_gracefully(active_checkpoint_manager: checkpointing.CheckpointManager) -> None:
+  """Waits for pending saves and closes the checkpoint manager, logging any cleanup errors."""
+  try:
+    checkpointing.wait_until_finished(active_checkpoint_manager)
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    max_logging.log(f"CLEANUP: error waiting for checkpoint manager: {e}")
+  finally:
+    try:
+      active_checkpoint_manager.close()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      max_logging.log(f"CLEANUP: error closing checkpoint manager: {e}")
+
+
+def _cleanup_train_loop_resources(python_vars: dict[str, Any], wait_for_checkpoints: bool) -> None:
+  """Waits for/closes the checkpoint manager on graceful exit and closes train_loop iterators."""
+  try:
+    active_checkpoint_manager = python_vars["checkpoint_manager"] if wait_for_checkpoints else None
+    if active_checkpoint_manager is not None:
+      _close_checkpoint_manager_gracefully(active_checkpoint_manager)
+  finally:
+    multihost_dataloading.close_iterators((python_vars["data_iterator"], python_vars["eval_data_iterator"]))
 
 
 def initialize(argv: Sequence[str]) -> tuple[pyconfig.HyperParameters, Any]:

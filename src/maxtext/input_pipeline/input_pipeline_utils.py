@@ -1298,27 +1298,38 @@ class FoldImagesIntoBatch(grain.MapTransform):
 
 
 def shift_right(x, axis=1):
-  """Shift the input to the right by padding and slicing on axis."""
-  pad_widths = [(0, 0)] * len(x.shape)
-  pad_widths[axis] = (1, 0)
-  slices = [
-      slice(None),
-  ] * len(x.shape)
-  slices[axis] = slice(0, -1)
-  padded = np.pad(x, pad_widths, mode="constant", constant_values=x.dtype.type(0))
-  return padded[tuple(slices)]
+  """Shift the input to the right by one position along `axis`, returning a C-contiguous array."""
+  # Allocate directly in C order rather than slicing `np.pad`: a sliced view has
+  # non-contiguous strides, causing Grain's `SharedMemoryArray` IPC to fall back
+  # to pickling the whole array over the multiprocessing pipe.
+  out = np.empty_like(x, order="C", subok=False)
+  if out.shape[axis] == 0:
+    return out
+  dst_slices = [slice(None)] * out.ndim
+  src_slices = [slice(None)] * out.ndim
+  pad_slices = [slice(None)] * out.ndim
+  dst_slices[axis] = slice(1, None)
+  src_slices[axis] = slice(0, -1)
+  pad_slices[axis] = 0
+  out[tuple(dst_slices)] = x[tuple(src_slices)]
+  out[tuple(pad_slices)] = x.dtype.type(0)
+  return out
 
 
 def shift_left(x, pad_id, axis=1):
-  """Shift to the left and pad."""
-  pad_widths = [(0, 0)] * len(x.shape)
-  pad_widths[axis] = (0, 1)
-  slices = [
-      slice(None),
-  ] * len(x.shape)
-  slices[axis] = slice(1, None)
-  padded = np.pad(x, pad_widths, mode="constant", constant_values=x.dtype.type(pad_id))
-  return padded[tuple(slices)]
+  """Shift the input to the left by one position along `axis`, returning a C-contiguous array."""
+  out = np.empty_like(x, order="C", subok=False)
+  if out.shape[axis] == 0:
+    return out
+  dst_slices = [slice(None)] * out.ndim
+  src_slices = [slice(None)] * out.ndim
+  pad_slices = [slice(None)] * out.ndim
+  dst_slices[axis] = slice(0, -1)
+  src_slices[axis] = slice(1, None)
+  pad_slices[axis] = -1
+  out[tuple(dst_slices)] = x[tuple(src_slices)]
+  out[tuple(pad_slices)] = x.dtype.type(pad_id)
+  return out
 
 
 def shift_and_refine(x, ignored_ids, axis=1):

@@ -854,5 +854,106 @@ class TestDeepSeek41MultimodalJitStep(unittest.TestCase):
     self.assertGreater(int(m_mm["loss"]), int(m_text["loss"]))
 
 
+class TrainLoopCleanupTest(unittest.TestCase):
+  """Tests for train._cleanup_train_loop_resources graceful vs abnormal shutdown."""
+
+  def test_graceful_exit_waits_closes_manager_then_closes_owned_iterators(self):
+    events = []
+    ckpt_mgr = MagicMock()
+    ckpt_mgr.close.side_effect = lambda: events.append("ckpt_close")
+    train_iter = MagicMock()
+    train_iter.close.side_effect = lambda: events.append("train_iter_close")
+    eval_iter = MagicMock()
+    eval_iter.close.side_effect = lambda: events.append("eval_iter_close")
+    wrapped_train_iter = train_utils._ReorderedDataIterator(lambda x: x, train_iter)  # pylint: disable=protected-access
+
+    with mock.patch.object(train.checkpointing, "wait_until_finished", side_effect=lambda _m: events.append("ckpt_wait")):
+      train._cleanup_train_loop_resources(  # pylint: disable=protected-access
+          {
+              "checkpoint_manager": ckpt_mgr,
+              "data_iterator": [wrapped_train_iter],
+              "eval_data_iterator": eval_iter,
+          },
+          wait_for_checkpoints=True,
+      )
+
+    self.assertEqual(events, ["ckpt_wait", "ckpt_close", "train_iter_close", "eval_iter_close"])
+
+  def test_graceful_exit_still_closes_manager_and_iterators_when_wait_raises(self):
+    events = []
+    ckpt_mgr = MagicMock()
+    ckpt_mgr.close.side_effect = lambda: events.append("ckpt_close")
+    train_iter = MagicMock()
+    train_iter.close.side_effect = lambda: events.append("train_iter_close")
+
+    with mock.patch.object(train.checkpointing, "wait_until_finished", side_effect=RuntimeError("wait boom")):
+      train._cleanup_train_loop_resources(  # pylint: disable=protected-access
+          {
+              "checkpoint_manager": ckpt_mgr,
+              "data_iterator": train_iter,
+              "eval_data_iterator": None,
+          },
+          wait_for_checkpoints=True,
+      )
+
+    self.assertEqual(events, ["ckpt_close", "train_iter_close"])
+
+  def test_graceful_exit_still_closes_iterators_when_manager_close_raises(self):
+    ckpt_mgr = MagicMock()
+    ckpt_mgr.close.side_effect = RuntimeError("close boom")
+    train_iter = MagicMock()
+
+    with mock.patch.object(train.checkpointing, "wait_until_finished") as mock_wait:
+      train._cleanup_train_loop_resources(  # pylint: disable=protected-access
+          {
+              "checkpoint_manager": ckpt_mgr,
+              "data_iterator": train_iter,
+              "eval_data_iterator": None,
+          },
+          wait_for_checkpoints=True,
+      )
+
+    mock_wait.assert_called_once_with(ckpt_mgr)
+    ckpt_mgr.close.assert_called_once()
+    train_iter.close.assert_called_once()
+
+  def test_graceful_exit_with_no_checkpoint_manager_still_closes_iterators(self):
+    train_iter = MagicMock()
+    eval_iter = MagicMock()
+
+    with mock.patch.object(train.checkpointing, "wait_until_finished") as mock_wait:
+      train._cleanup_train_loop_resources(  # pylint: disable=protected-access
+          {
+              "checkpoint_manager": None,
+              "data_iterator": train_iter,
+              "eval_data_iterator": eval_iter,
+          },
+          wait_for_checkpoints=True,
+      )
+
+    mock_wait.assert_not_called()
+    train_iter.close.assert_called_once()
+    eval_iter.close.assert_called_once()
+
+  def test_abnormal_exit_skips_checkpoint_wait_and_preserves_original_exception(self):
+    ckpt_mgr = MagicMock()
+    train_iter = MagicMock()
+    train_iter.close.side_effect = RuntimeError("cleanup boom")
+
+    with mock.patch.object(train.checkpointing, "wait_until_finished") as mock_wait:
+      with self.assertRaisesRegex(ValueError, "original training failure"):
+        try:
+          raise ValueError("original training failure")
+        finally:
+          train._cleanup_train_loop_resources(  # pylint: disable=protected-access
+              {"checkpoint_manager": ckpt_mgr, "data_iterator": train_iter, "eval_data_iterator": None},
+              wait_for_checkpoints=False,
+          )
+
+    mock_wait.assert_not_called()
+    ckpt_mgr.close.assert_not_called()
+    train_iter.close.assert_called_once()
+
+
 if __name__ == "__main__":
   absltest.main()

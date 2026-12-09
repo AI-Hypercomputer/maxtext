@@ -696,5 +696,241 @@ class GetDataloadingShardTest(unittest.TestCase):
     self.assertEqual(input_pipeline_utils.get_all_replicas_batch_size(SimpleNamespace(), 6), 6)
 
 
+class ShiftContiguityTest(unittest.TestCase):
+  """Tests that shift_left, shift_right, and ShiftData return C-contiguous arrays."""
+
+  def test_shift_left_c_contiguous_and_values(self):
+    x = np.arange(2 * 5, dtype=np.int32).reshape(2, 5)
+    out = input_pipeline_utils.shift_left(x, pad_id=99, axis=1)
+    self.assertTrue(out.flags.c_contiguous)
+    self.assertEqual(out.dtype, np.int32)
+    np.testing.assert_array_equal(out, [[1, 2, 3, 4, 99], [6, 7, 8, 9, 99]])
+
+    out_neg_axis = input_pipeline_utils.shift_left(x, pad_id=99, axis=-1)
+    self.assertTrue(out_neg_axis.flags.c_contiguous)
+    np.testing.assert_array_equal(out_neg_axis, out)
+
+    out_axis0 = input_pipeline_utils.shift_left(x, pad_id=0, axis=0)
+    self.assertTrue(out_axis0.flags.c_contiguous)
+    np.testing.assert_array_equal(out_axis0, [[5, 6, 7, 8, 9], [0, 0, 0, 0, 0]])
+
+    # Fortran-ordered and non-contiguous strided inputs must still yield C-contiguous outputs.
+    x_fortran = np.asfortranarray(x)
+    out_f = input_pipeline_utils.shift_left(x_fortran, pad_id=7, axis=1)
+    self.assertTrue(out_f.flags.c_contiguous)
+    np.testing.assert_array_equal(out_f, [[1, 2, 3, 4, 7], [6, 7, 8, 9, 7]])
+
+    x_strided = np.arange(2 * 10, dtype=np.int32).reshape(2, 10)[:, ::2]
+    self.assertFalse(x_strided.flags.c_contiguous)
+    out_strided = input_pipeline_utils.shift_left(x_strided, pad_id=7, axis=1)
+    self.assertTrue(out_strided.flags.c_contiguous)
+    np.testing.assert_array_equal(out_strided, [[2, 4, 6, 8, 7], [12, 14, 16, 18, 7]])
+
+    # Edge cases: length-1 and empty axes.
+    out_len1 = input_pipeline_utils.shift_left(np.array([[42]], dtype=np.int32), pad_id=0, axis=1)
+    self.assertTrue(out_len1.flags.c_contiguous)
+    np.testing.assert_array_equal(out_len1, [[0]])
+
+    out_empty = input_pipeline_utils.shift_left(np.empty((2, 0), dtype=np.int32), pad_id=0, axis=1)
+    self.assertTrue(out_empty.flags.c_contiguous)
+    self.assertEqual(out_empty.shape, (2, 0))
+
+  def test_shift_right_c_contiguous_and_values(self):
+    x = np.arange(1, 2 * 5 + 1, dtype=np.int32).reshape(2, 5)
+    out = input_pipeline_utils.shift_right(x, axis=1)
+    self.assertTrue(out.flags.c_contiguous)
+    self.assertEqual(out.dtype, np.int32)
+    np.testing.assert_array_equal(out, [[0, 1, 2, 3, 4], [0, 6, 7, 8, 9]])
+
+    x_fortran = np.asfortranarray(x)
+    out_f = input_pipeline_utils.shift_right(x_fortran, axis=-1)
+    self.assertTrue(out_f.flags.c_contiguous)
+    np.testing.assert_array_equal(out_f, out)
+
+    x_strided = np.arange(1, 2 * 10 + 1, dtype=np.int32).reshape(2, 10)[:, ::2]
+    self.assertFalse(x_strided.flags.c_contiguous)
+    out_strided = input_pipeline_utils.shift_right(x_strided, axis=1)
+    self.assertTrue(out_strided.flags.c_contiguous)
+    np.testing.assert_array_equal(out_strided, [[0, 1, 3, 5, 7], [0, 11, 13, 15, 17]])
+
+    out_len1 = input_pipeline_utils.shift_right(np.array([[42]], dtype=np.int32), axis=1)
+    self.assertTrue(out_len1.flags.c_contiguous)
+    np.testing.assert_array_equal(out_len1, [[0]])
+
+    out_empty = input_pipeline_utils.shift_right(np.empty((2, 0), dtype=np.int32), axis=1)
+    self.assertTrue(out_empty.flags.c_contiguous)
+    self.assertEqual(out_empty.shape, (2, 0))
+
+  def test_shift_returns_base_ndarray_for_subclass_input(self):
+    class _ArraySubclass(np.ndarray):
+      pass
+
+    x = np.arange(8, dtype=np.int32).reshape(2, 4).view(_ArraySubclass)
+    out_left = input_pipeline_utils.shift_left(x, pad_id=0, axis=1)
+    out_right = input_pipeline_utils.shift_right(x, axis=1)
+    self.assertIs(type(out_left), np.ndarray)
+    self.assertIs(type(out_right), np.ndarray)
+    self.assertTrue(out_left.flags.c_contiguous)
+    self.assertTrue(out_right.flags.c_contiguous)
+
+  def test_shift_data_all_outputs_eligible_for_grain_shm(self):
+    import sys  # pylint: disable=import-outside-toplevel
+    import grain.python  # pylint: disable=import-outside-toplevel
+
+    shm_cls = grain.python.SharedMemoryArray
+    shared_memory_array = sys.modules[shm_cls.__module__]
+
+    tokens = np.arange(1, 8 * 64 + 1, dtype=np.int32).reshape(8, 64)
+    ones = np.ones((8, 64), dtype=np.int32)
+    pos = np.broadcast_to(np.arange(64, dtype=np.int32), (8, 64)).copy()
+    batch = {
+        "inputs": tokens.copy(),
+        "inputs_position": pos.copy(),
+        "inputs_segmentation": ones.copy(),
+        "targets": tokens.copy(),
+        "targets_position": pos.copy(),
+        "targets_segmentation": ones.copy(),
+    }
+    shifted = input_pipeline_utils.ShiftData(ignored_ids=[0], axis=1).map(batch)
+    for key, arr in shifted.items():
+      self.assertTrue(arr.flags.c_contiguous, f"{key} is not C-contiguous")
+
+    # 1D pre-batch path (axis=0, used by ElasticIterator pipelines) must also be C-contiguous.
+    one_d_batch = {
+        "inputs": np.arange(1, 65, dtype=np.int32),
+        "inputs_position": np.arange(64, dtype=np.int32),
+        "inputs_segmentation": np.ones(64, dtype=np.int32),
+        "targets": np.arange(1, 65, dtype=np.int32),
+        "targets_position": np.arange(64, dtype=np.int32),
+        "targets_segmentation": np.ones(64, dtype=np.int32),
+    }
+    shifted_1d = input_pipeline_utils.ShiftData(ignored_ids=[0], axis=0).map(one_d_batch)
+    for key, arr in shifted_1d.items():
+      self.assertTrue(arr.flags.c_contiguous, f"1D {key} is not C-contiguous")
+
+    shm_batch = shared_memory_array.copy_to_shm(shifted, min_size=1)
+    try:
+      for key, val in shm_batch.items():
+        self.assertIsInstance(
+            val,
+            shared_memory_array.SharedMemoryArrayMetadata,
+            f"{key} bypassed SharedMemoryArray (got {type(val).__name__})",
+        )
+    finally:
+      shared_memory_array.unlink_shm(shm_batch)
+
+  def test_shift_data_mp_prefetch_uses_shm_and_closes_without_pipe_deadlock(self):
+    import os  # pylint: disable=import-outside-toplevel
+    import subprocess  # pylint: disable=import-outside-toplevel
+    import sys  # pylint: disable=import-outside-toplevel
+    import tempfile  # pylint: disable=import-outside-toplevel
+    import textwrap  # pylint: disable=import-outside-toplevel
+
+    # Run in a clean child interpreter so pytest-xdist execnet workers cannot interfere with
+    # Grain's multiprocessing spawn context, and so resource_tracker exit warnings are captured.
+    child_code = textwrap.dedent(
+        """
+        import gc
+        import importlib
+        import sys
+        import time
+        from absl import flags
+        import grain
+        import grain.python
+        import numpy as np
+
+        input_pipeline_utils = importlib.import_module(sys.argv[1])
+
+
+        def _make_large_batch(_idx):
+          # Each field is (8, 4096) int32 = 128 KB (> 64 KB Linux anonymous pipe capacity).
+          tokens = np.arange(1, 8 * 4096 + 1, dtype=np.int32).reshape(8, 4096)
+          ones = np.ones((8, 4096), dtype=np.int32)
+          pos = np.broadcast_to(np.arange(4096, dtype=np.int32), (8, 4096)).copy()
+          return {
+              "inputs": tokens.copy(),
+              "inputs_position": pos.copy(),
+              "inputs_segmentation": ones.copy(),
+              "targets": tokens.copy(),
+              "targets_position": pos.copy(),
+              "targets_segmentation": ones.copy(),
+          }
+
+
+        def main():
+          if not flags.FLAGS.is_parsed():
+            flags.FLAGS([sys.argv[0]])
+
+          ds = grain.MapDataset.range(100).map(_make_large_batch)
+          ds = ds.map(input_pipeline_utils.ShiftData(ignored_ids=[0], axis=1))
+          opts = grain.MultiprocessingOptions(num_workers=1, per_worker_buffer_size=4)
+          it = iter(ds.to_iter_dataset().mp_prefetch(opts))
+          try:
+            batch = next(it)
+            for key, val in batch.items():
+              assert isinstance(
+                  val, grain.python.SharedMemoryArray
+              ), f"{key} bypassed /dev/shm after mp_prefetch (got {type(val).__name__})"
+            del batch
+
+            shard_it = getattr(it, "_iterators_in_use")[0]
+            pp = shard_it._parent
+            deadline = time.monotonic() + 5.0
+            buffered = None
+            try:
+              while time.monotonic() < deadline:
+                buffered = pp._buffer.qsize()
+                if buffered >= 4:
+                  break
+                time.sleep(0.05)
+            except NotImplementedError:
+              time.sleep(0.5)
+            if buffered is not None:
+              assert buffered > 0, "Expected prefetch buffer to contain queued batches before close()"
+            worker = pp._prefetch_process
+
+            t0 = time.monotonic()
+            it.close()
+            elapsed = time.monotonic() - t0
+            assert elapsed < 10.0, f"mp_prefetch close() stalled for {elapsed:.2f}s"
+            assert worker.exitcode == 0, f"Worker exited with {worker.exitcode}"
+          finally:
+            it.close()
+          gc.collect()
+          del_pool = getattr(grain.python.SharedMemoryArray, "_del_thread_pool", None)
+          if del_pool is not None:
+            del_pool.apply_async(lambda: None).get(timeout=5.0)
+
+
+        if __name__ == "__main__":
+          main()
+        """
+    )
+    env = os.environ.copy()
+    pythonpath_entries = [p for p in sys.path if p]
+    if env.get("PYTHONPATH"):
+      pythonpath_entries.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pythonpath_entries))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      script_path = os.path.join(tmpdir, "run_mp_prefetch_check.py")
+      with open(script_path, "w", encoding="utf-8") as f:
+        f.write(child_code)
+      proc = subprocess.run(
+          [sys.executable, script_path, input_pipeline_utils.__name__],
+          capture_output=True,
+          text=True,
+          timeout=45,
+          check=False,
+          env=env,
+      )
+    self.assertEqual(
+        proc.returncode,
+        0,
+        f"mp_prefetch child failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+    )
+    self.assertNotIn("leaked shared_memory", proc.stderr)
+
+
 if __name__ == "__main__":
   unittest.main()
