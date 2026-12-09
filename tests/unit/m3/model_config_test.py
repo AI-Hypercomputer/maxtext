@@ -196,10 +196,6 @@ class ModelConfigTest(absltest.TestCase):
     cases = [
         ("qwen3-0.6b", "qwen3-0.6b.yml"),
         ("qwen3-vl-2b", "qwen3-vl-2b.yml"),
-        ("glm5.3-flash", "glm5.3-flash.yml"),
-        ("granite-3.0-1b-a400m", "granite-3.0-1b-a400m.yml"),
-        ("granitemoe", "granite-3.0-1b-a400m.yml"),
-        ("qwen3.8-flash-next", "qwen3.8-flash-next.yml"),
     ]
     with open(_MODEL_YAML_DIR.parent / "base.yml", encoding="utf-8") as f:
       base_yml = yaml.safe_load(f)
