@@ -17,13 +17,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import dataclasses
 import enum
 import os
 from typing import Any
 
 from absl import logging
 import jax
+import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.training_engine import abstract_engine
 from maxtext.utils import max_logging, max_utils, maxtext_utils
@@ -42,9 +42,147 @@ _METRICS_TO_LOG = [
 ]
 
 # Completed step buffers to keep resident. Each holds live device arrays and nothing on the
-# engine's step path removes one, so unbounded history grows HBM, and checkpoint size with
-# it. A window rather than Tunix's single prior step, so batched readers still work.
+# engine's step path removes one, so unbounded history grows HBM. Maintained as a window of
+# prior steps so batched readers can inspect history.
 _DEFAULT_MAX_BUFFERED_STEPS = 128
+
+_ALLOWED_SCALAR_ARRAY_TYPES = (
+    jax.Array,
+    np.ndarray,
+    float,
+    int,
+    bool,
+    np.number,
+    np.bool_,
+)
+
+
+def _has_numeric_dtype(val: Any) -> bool:
+  """Returns whether `val` lacks a `dtype` or has a numeric or boolean dtype."""
+  return not hasattr(val, "dtype") or (jnp.issubdtype(val.dtype, jnp.number) or jnp.issubdtype(val.dtype, jnp.bool_))
+
+
+def _validate_metric(name: str, metric: Any) -> None:
+  """Validates that a metric has an allowable numeric type and shape."""
+  if isinstance(metric, abstract_engine.WeightedMetric):
+    sum_val = metric.unreduced_sum
+    denom_val = metric.denominator
+    if not isinstance(sum_val, _ALLOWED_SCALAR_ARRAY_TYPES):
+      raise TypeError(
+          f"WeightedMetric '{name}' unreduced_sum must be a JAX/NumPy array or numeric scalar, "
+          f"got {type(sum_val).__name__}"
+      )
+    if not isinstance(denom_val, _ALLOWED_SCALAR_ARRAY_TYPES):
+      raise TypeError(
+          f"WeightedMetric '{name}' denominator must be a JAX/NumPy array or numeric scalar, "
+          f"got {type(denom_val).__name__}"
+      )
+    if not _has_numeric_dtype(sum_val):
+      raise TypeError(f"WeightedMetric '{name}' unreduced_sum has non-numeric dtype: {sum_val.dtype}")
+    if not _has_numeric_dtype(denom_val):
+      raise TypeError(f"WeightedMetric '{name}' denominator has non-numeric dtype: {denom_val.dtype}")
+    if hasattr(sum_val, "shape") and hasattr(denom_val, "shape"):
+      if sum_val.ndim > 0 and denom_val.ndim > 0 and sum_val.shape != denom_val.shape:
+        try:
+          np.broadcast_shapes(sum_val.shape, denom_val.shape)
+        except ValueError as e:
+          raise ValueError(
+              f"WeightedMetric '{name}' unreduced_sum shape {sum_val.shape} and "
+              f"denominator shape {denom_val.shape} are incompatible: {e}"
+          ) from e
+    return
+
+  if not isinstance(metric, _ALLOWED_SCALAR_ARRAY_TYPES):
+    raise TypeError(
+        f"Metric '{name}' must be a JAX/NumPy array, numeric scalar, or WeightedMetric; " f"got {type(metric).__name__}"
+    )
+
+  if not _has_numeric_dtype(metric):
+    raise TypeError(f"Metric '{name}' has non-numeric dtype: {metric.dtype}")
+
+
+def _concat_1d(items: list[Any]) -> jax.Array:
+  """Joins metric items recorded across micro-batches into an aggregated array.
+
+  A single item keeps its shape (wrapped to at least 1D). When all items are scalars,
+  they are stacked into a 1D array in a single op. Multiple multi-dimensional items are
+  raveled and concatenated into a 1D array.
+  """
+  if len(items) == 1:
+    return jnp.atleast_1d(jnp.asarray(items[0]))
+  if all(jnp.ndim(x) == 0 for x in items):
+    return jnp.stack(items)
+  return jnp.concatenate([jnp.ravel(jnp.asarray(x)) for x in items])
+
+
+def _stack_microbatches(existing: jax.Array | None, items: list[Any]) -> jax.Array:
+  """Stacks structured per-microbatch metric arrays along axis 0.
+
+  Preserves trailing sufficient-statistic dimensions (for example, shape `(3,)`
+  for `PearsonMetric` becomes `(M, 3)` across `M` micro-batches) and appends
+  along axis 0 across incremental flushes on the same step.
+
+  Args:
+    existing: Previously flushed array for the metric on this step, or `None`.
+    items: Pending per-microbatch metric arrays to stack along axis 0.
+
+  Returns:
+    Stacked array with micro-batches along axis 0.
+  """
+  stacked = jnp.stack([jnp.asarray(x) for x in items], axis=0)
+  if existing is None:
+    return stacked
+  return jnp.concatenate([existing, stacked], axis=0)
+
+
+def _validate_joins_recorded(
+    name: str,
+    metric: abstract_engine.WeightedMetric,
+    recorded: abstract_engine.WeightedMetric,
+    *,
+    recorded_is_flushed: bool,
+) -> None:
+  """Validates that `metric` can be flushed together with `recorded` under `name`.
+
+  Runs when a metric is recorded, so a conflicting item raises at the offending
+  `buffer_metrics` call and never joins the pending items, where it would fail
+  every later flush of the step along with the step's valid metrics.
+
+  Args:
+    name: The name of the metric.
+    metric: The `WeightedMetric` about to be recorded.
+    recorded: A `WeightedMetric` already recorded under `name` on this step.
+    recorded_is_flushed: Whether `recorded` is the flushed buffer entry, whose
+      arrays carry a leading micro-batch axis for `WeightedMetric` subclasses,
+      rather than a pending per-micro-batch item.
+
+  Raises:
+    TypeError: If `metric` is not exactly the type of `recorded`.
+    ValueError: If `metric` is a `WeightedMetric` subclass whose per-micro-batch
+      array shapes differ from those of `recorded`.
+  """
+  # Exact class match: subclasses must not mix with base WeightedMetric.
+  if type(metric) is not type(recorded):  # pylint: disable=unidiomatic-typecheck
+    raise TypeError(
+        f"Metric '{name}' was previously recorded as {type(recorded).__name__},"
+        f" cannot record as {type(metric).__name__}."
+    )
+  if type(metric) is abstract_engine.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+    # Flushed through `_concat_1d`, which ravels items of any shape.
+    return
+  for field, value, recorded_value in (
+      ("unreduced_sum", metric.unreduced_sum, recorded.unreduced_sum),
+      ("denominator", metric.denominator, recorded.denominator),
+  ):
+    recorded_shape = np.shape(recorded_value)
+    if recorded_is_flushed:
+      recorded_shape = recorded_shape[1:]
+    if np.shape(value) != recorded_shape:
+      raise ValueError(
+          f"Metric '{name}' {field} shape {np.shape(value)} does not match the"
+          f" per-micro-batch shape {recorded_shape} previously recorded for"
+          f" {type(metric).__name__}."
+      )
 
 
 class Mode(str, enum.Enum):
@@ -75,6 +213,14 @@ class MetricsRecorder:
         as new steps start. Zero or less retains everything.
     """
     self._metrics_buffer: list[abstract_engine.MetricsBuffer] = []
+    # Items recorded but not yet materialized, per live buffer. Keyed by the buffer object's
+    # identity rather than its step id: `buffer_metrics` only compares against the newest
+    # buffer, so the history may hold two buffers with the same id (e.g. if steps repeat or
+    # are non-contiguous), and each must retain its own distinct pending items. Every place
+    # a buffer leaves `_metrics_buffer` drops its key, so an identity is never reused while
+    # an entry exists.
+    self._pending_weighted: dict[int, dict[str, list[abstract_engine.WeightedMetric]]] = {}
+    self._pending_scalar: dict[int, dict[str, list[Any]]] = {}
     self._mode = mode
     self._max_buffered_steps = max_buffered_steps
     self._dropped_buffer_count = 0
@@ -83,17 +229,23 @@ class MetricsRecorder:
       self,
       train_step: int,
       name: str,
-      metric: jax.Array | float | int | None = None,
+      metric: abstract_engine.WeightedMetric | jax.Array | float | int | None = None,
       aggregation_fn: Callable[[jax.Array], Any] | None = None,
-  ):
-    """Buffers metrics for the given train step.
+  ) -> None:
+    """Buffers a metric for the given train step (host-side; no device work until flush).
 
     Args:
       train_step: The train step for which to buffer metrics.
       name: The name of the metric.
-      metric: The metric to buffer.
+      metric: The metric to buffer. `None` is a no-op (nothing is recorded and no
+        buffer is opened for the step).
       aggregation_fn: Optional aggregation function to apply to the metric.
     """
+    if metric is None:
+      return
+
+    _validate_metric(name, metric)
+
     if not self._metrics_buffer or self._metrics_buffer[-1].id != train_step:
       new_buffer = abstract_engine.MetricsBuffer(id=train_step, mode=self._mode)
       self._metrics_buffer.append(new_buffer)
@@ -111,6 +263,9 @@ class MetricsRecorder:
       return
     num_dropped = len(self._metrics_buffer) - self._max_buffered_steps
     oldest_dropped_id = self._metrics_buffer[0].id
+    for evicted in self._metrics_buffer[:num_dropped]:
+      self._pending_weighted.pop(id(evicted), None)
+      self._pending_scalar.pop(id(evicted), None)
     del self._metrics_buffer[:num_dropped]
     self._dropped_buffer_count += num_dropped
     logging.log_every_n(
@@ -130,7 +285,7 @@ class MetricsRecorder:
       metric: abstract_engine.WeightedMetric | jax.Array | float | int,
       aggregation_fn: Callable[[jax.Array], Any] | None = None,
   ) -> None:
-    """Records a metric into the buffer, appending to JAX arrays.
+    """Records a metric into the step's pending Python list without launching XLA kernels.
 
     Args:
       name: The name of the metric.
@@ -138,29 +293,82 @@ class MetricsRecorder:
       aggregation_fn: The aggregation function to apply to the metric.
     """
     buffer = self._metrics_buffer[-1]
+    key = id(buffer)
+
+    # Every conflict is rejected before the buffer or the pending lists change, so a rejected
+    # item leaves the step's other metrics flushable.
+    if isinstance(metric, abstract_engine.WeightedMetric):
+      if name in self._pending_scalar.get(key, {}) or name in buffer.scalar_metrics:
+        raise TypeError(f"Metric '{name}' was previously recorded as a scalar metric, cannot record as WeightedMetric.")
+      pending = self._pending_weighted.get(key, {}).get(name)
+      recorded = pending[0] if pending else buffer.weighted_metrics.get(name)
+      if recorded is not None:
+        _validate_joins_recorded(name, metric, recorded, recorded_is_flushed=not pending)
+    elif name in self._pending_weighted.get(key, {}) or name in buffer.weighted_metrics:
+      raise TypeError(f"Metric '{name}' was previously recorded as a WeightedMetric, cannot record as a scalar metric.")
 
     if aggregation_fn is not None:
       buffer.aggregation_fns[name] = aggregation_fn
 
     if isinstance(metric, abstract_engine.WeightedMetric):
-      if name not in buffer.weighted_metrics:
-        buffer.weighted_metrics[name] = abstract_engine.WeightedMetric(
-            unreduced_sum=jax.numpy.atleast_1d(metric.unreduced_sum),
-            denominator=jax.numpy.atleast_1d(metric.denominator),
-            eps=metric.eps,
-            min_denom=metric.min_denom,
+      self._pending_weighted.setdefault(key, {}).setdefault(name, []).append(metric)
+    else:
+      self._pending_scalar.setdefault(key, {}).setdefault(name, []).append(metric)
+
+  def _flush_buffer(self, buffer: abstract_engine.MetricsBuffer) -> None:
+    """Materializes pending Python lists into JAX arrays on `buffer`.
+
+    All-or-nothing: every pending item is converted first, and `buffer` and the pending
+    dicts are only updated once all conversions succeed. An item that `jnp.asarray` rejects
+    therefore raises without dropping the step's other pending metrics, and a retry sees the
+    same pending state.
+
+    Args:
+      buffer: A live entry of `_metrics_buffer` whose pending items should be materialized.
+    """
+    key = id(buffer)
+    pending_w = self._pending_weighted.get(key)
+    pending_s = self._pending_scalar.get(key)
+    if not pending_w and not pending_s:
+      return
+
+    new_weighted: dict[str, abstract_engine.WeightedMetric] = {}
+    for name, items in (pending_w or {}).items():
+      existing = buffer.weighted_metrics.get(name)
+      # The live items carry the concrete type and eps/min_denom bounds. `_record_metric`
+      # only admits items of one exact type per name (and, for subclasses, one
+      # per-micro-batch shape), so `existing` and every item match `template`.
+      template = items[0]
+      if type(template) is abstract_engine.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+        prefix = [existing] if existing is not None else []
+        new_weighted[name] = abstract_engine.WeightedMetric(
+            unreduced_sum=_concat_1d([m.unreduced_sum for m in prefix + items]),
+            denominator=_concat_1d([m.denominator for m in prefix + items]),
+            eps=template.eps,
+            min_denom=template.min_denom,
         )
       else:
-        current_val = buffer.weighted_metrics[name]
-        new_sum = jax.numpy.append(current_val.unreduced_sum, metric.unreduced_sum)
-        new_denom = jax.numpy.append(current_val.denominator, metric.denominator)
-        buffer.weighted_metrics[name] = dataclasses.replace(current_val, unreduced_sum=new_sum, denominator=new_denom)
-    else:
-      if name not in buffer.scalar_metrics:
-        buffer.scalar_metrics[name] = jax.numpy.atleast_1d(jax.numpy.asarray(metric))
-      else:
-        buffer.scalar_metrics[name] = jax.numpy.append(buffer.scalar_metrics[name], metric)
-    self._metrics_buffer[-1] = buffer
+        new_weighted[name] = template.replace(
+            unreduced_sum=_stack_microbatches(
+                existing.unreduced_sum if existing is not None else None,
+                [m.unreduced_sum for m in items],
+            ),
+            denominator=_stack_microbatches(
+                existing.denominator if existing is not None else None,
+                [m.denominator for m in items],
+            ),
+        )
+
+    new_scalar: dict[str, jax.Array] = {}
+    for name, items in (pending_s or {}).items():
+      prefix = [buffer.scalar_metrics[name]] if name in buffer.scalar_metrics else []
+      new_scalar[name] = _concat_1d(prefix + items)
+
+    # Commit point: nothing above mutated `buffer` or the pending dicts.
+    buffer.weighted_metrics.update(new_weighted)
+    buffer.scalar_metrics.update(new_scalar)
+    self._pending_weighted.pop(key, None)
+    self._pending_scalar.pop(key, None)
 
   def get_metrics_history(self, clear_cache: bool = True) -> list[abstract_engine.MetricsBuffer]:
     """Returns every cached step buffer and optionally clears the metrics cache.
@@ -175,24 +383,39 @@ class MetricsRecorder:
     Returns:
       One on-device MetricsBuffer per retained train step, oldest first.
     """
+    for buf in self._metrics_buffer:
+      self._flush_buffer(buf)
     metrics_to_return = self._metrics_buffer
     if clear_cache:
       # Clear the metrics buffer.
       self._metrics_buffer = []
+      self._pending_weighted.clear()
+      self._pending_scalar.clear()
     return metrics_to_return
 
   def get_step_metrics(self, step: int) -> abstract_engine.MetricsBuffer | None:
-    """Returns the latest metrics from the metrics buffer."""
+    """Returns the latest flushed metrics buffer if its ID matches `step`.
+
+    Args:
+      step: The train step ID to retrieve.
+
+    Returns:
+      The flushed `MetricsBuffer` for `step`, or `None` if the latest buffer
+      does not match `step`.
+    """
     if not self._metrics_buffer:
       return None
     latest = self._metrics_buffer[-1]
     if latest.id == step:
+      self._flush_buffer(latest)
       return latest
     return None
 
   def cleanup(self) -> None:
     """Cleans up the metrics recorder."""
     self._metrics_buffer = []
+    self._pending_weighted.clear()
+    self._pending_scalar.clear()
 
 
 class MetricsLogger:

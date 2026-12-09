@@ -34,13 +34,13 @@ Architecture Overview:
 """
 
 import inspect
-import logging
+import json
 import shlex
 from typing import Sequence, Callable, Any
 from absl import app
 from etils import epath
 from flax import nnx
-from flax.linen import partitioning as nn_partitioning
+from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
 import optax
@@ -53,12 +53,25 @@ from orbax import checkpoint
 from maxtext.configs import pyconfig
 from maxtext.input_pipeline import tokenizer
 from maxtext.input_pipeline import input_pipeline_interface
+from maxtext.layers import quantizations
 from maxtext.layers.learn_to_init_layer import apply_lti_model_update
 from maxtext.optimizers import optimizers
 from maxtext.trainers.post_train.distillation import distillation_utils, lti_utils
+from maxtext.trainers.post_train.hooks import GoodputTrainingHooks
 from maxtext.utils import max_logging
+from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
+from maxtext.common.goodput import (
+    GoodputEvent,
+    RECORD_JOB_END_TIME,
+    RECORD_JOB_START_TIME,
+    create_goodput_recorder,
+    maybe_monitor_goodput,
+    maybe_record_goodput,
+    record_goodput,
+)
 from maxtext.utils import model_creation_utils
+from maxtext.utils import sharding
 
 # Tunix Imports
 from tunix.sft import peft_trainer
@@ -71,7 +84,7 @@ from tunix.sft import profiler
 # -----------------------------------------------------------------------------
 
 
-def get_distillation_optimizer(config, max_train_steps):
+def get_distillation_optimizer(config, max_train_steps, model=None):
   """Creates a custom optimizer for distillation that enables Learning Rate logging.
 
   This function constructs an optax optimizer using standard MaxText settings but
@@ -84,6 +97,7 @@ def get_distillation_optimizer(config, max_train_steps):
         `learning_rate`, `adam_b1`, `opt_type`, `gradient_clipping_threshold`).
     max_train_steps: The total number of training steps, used to calculate
         the warmup and cosine decay schedule.
+    model: The student model, whose UntrainableParam weights are frozen.
 
   Returns:
     An optax optimizer that:
@@ -105,11 +119,14 @@ def get_distillation_optimizer(config, max_train_steps):
       end_value=config.learning_rate_final_fraction * config.learning_rate,
   )
 
+  # inject_hyperparams reruns the factory inside jit, so read the model once here.
+  frozen_paths = optimizers.untrainable_paths(model)
+
   # 2. Define Factory (Required for inject_hyperparams)
   def optimizer_factory(learning_rate):
     # Reuse MaxText's standard logic to create the base optimizer.
     # We pass 'learning_rate' (which is the injected schedule) directly.
-    opt = optimizers.get_optimizer(config, learning_rate, model=None)
+    opt = optimizers.get_optimizer(config, learning_rate, model=None, frozen_paths=frozen_paths)
 
     # Apply Gradient Clipping
     if config.gradient_clipping_threshold > 0:
@@ -233,6 +250,25 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
 
     self.strategy = strategy
     self.checkpoint_manager: distillation_utils.MaxTextCheckpointManager = None  # pyrefly: ignore[bad-assignment]
+    # Mesh used to shard the optimizer state before jitting the train step (see `jit_train_and_eval_step`).
+    self.maxtext_mesh: jax.sharding.Mesh | None = None
+    # Optional KL soft stop (`distill_kl_early_stop_enable`): stops training by bounding `train_iterator`.
+    self.kl_soft_stop: distillation_utils.KLSoftStopMonitor | None = None
+    self.kl_soft_stop_output_dir: str | None = None
+    self._kl_soft_stop_micro_kls: list[float] = []
+    self._kl_soft_stop_micro_nlls: list[float] = []
+    if student_config.distill_kl_early_stop_enable:
+      self.kl_soft_stop = distillation_utils.KLSoftStopMonitor(
+          window=student_config.distill_kl_early_stop_window,
+          patience=student_config.distill_kl_early_stop_patience,
+          rel_tol=student_config.distill_kl_early_stop_rel_tol,
+          min_step=student_config.distill_kl_early_stop_min_step,
+          metric=student_config.distill_kl_early_stop_metric,
+      )
+      if student_config.base_output_directory and student_config.run_name:
+        self.kl_soft_stop_output_dir = os.path.join(student_config.base_output_directory, student_config.run_name)
+    # The bounded training iterator, set by `_train_distill_impl`; the KL soft stop ends training through it.
+    self.train_iterator: distillation_utils.MaxTextToTunixIterator | None = None
 
     # Per-step per-device TFLOPs (constants for the run): student fwd+bwd + teacher fwd-only.
     (
@@ -255,9 +291,7 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       def wrt_filter(path, x):
         if not isinstance(x, base_wrt):
           return False
-        freeze = student_freeze_param_filter(path)
-        logging.info("Student model freezing info: Parameter %s; freeze=%s", path, freeze)
-        return not freeze
+        return not student_freeze_param_filter(path)
 
       self.wrt_filter = wrt_filter
     else:
@@ -274,9 +308,28 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       # Fallback if source code is unavailable
       pass
 
-  # Inherits _shard_optimizer from PeftTrainer.
+  def jit_train_and_eval_step(self, skip_jit: bool = False, cache_nnx_graph: bool = False):
+    """Shards the optimizer state onto `maxtext_mesh`, then defers to Tunix.
 
-  def _train_step(self, model, optimizer, inputs, grad_accumulator=None, **kwargs):  # pyrefly: ignore[bad-override]
+    Tunix shards the optimizer state on `pxla.thread_resources.env.physical_mesh`,
+    which is empty under `jax.set_mesh(...)` (how MaxText activates its mesh), so
+    the optimizer state would otherwise stay unsharded. Sharding it here first
+    makes the Tunix call a no-op re-shard; jitting and buffer donation are
+    unchanged.
+    """
+    if not skip_jit and self._jitted_train_step_fn is None and self.maxtext_mesh is not None:
+      self._shard_optimizer(self.maxtext_mesh)
+    return super().jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph)
+
+  def _train_step(
+      self,
+      model,
+      optimizer,
+      grad_accumulator,
+      inputs,
+      is_update_step=True,
+      **kwargs,
+  ):  # pyrefly: ignore[bad-override]
     """Overrides the main JIT block to natively handle ModelBundle module.
 
     Uses jax.value_and_grad with explicit split/merge to avoid nesting
@@ -308,12 +361,15 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       )
     teacher_output = jax.tree.map(jax.lax.stop_gradient, teacher_output)
 
-    # Split student into differentiable params and non-differentiable rest.
+    # Split student into differentiable params, frozen params, and non-param state (e.g. RNG counters).
+    # Keeping frozen params separate from the non-param rest means they are neither differentiated nor
+    # returned as updated state, so they are not rewritten every step.
     # Capture graphdef outside of jax.value_and_grad for stable graph tracking.
-    student_graphdef, diff_params, rest = nnx.split(student, self.wrt_filter, ...)
+    student_graphdef, diff_params, frozen_params, rest = nnx.split(student, self.wrt_filter, nnx.Param, ...)
 
-    def loss_wrapper_pure(diff_params, rest):
-      local_student = nnx.merge(student_graphdef, diff_params, rest, copy=True)
+    def loss_wrapper_pure(diff_params, frozen_params, rest):
+      """Computes student forward loss and updated non-param state inside `value_and_grad`."""
+      local_student = nnx.merge(student_graphdef, diff_params, frozen_params, rest, copy=True)
       student_output = self.strategy.student_forward_fn(
           model=local_student,
           input_tokens=batch["input_tokens"],
@@ -327,22 +383,25 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       labels = self.strategy.create_labels(batch["targets"], targets_segmentation=batch.get("targets_segmentation", None))
       loss, aux = self.strategy.compute_loss(student_output, teacher_output, labels, step=current_step)
       # Capture updated non-param state (e.g. RNG counters) from local_student.
-      _, _, new_rest = nnx.split(local_student, self.wrt_filter, ...)
+      _, _, _, new_rest = nnx.split(local_student, self.wrt_filter, nnx.Param, ...)
       return loss, (aux, new_rest)
 
     grad_fn = jax.value_and_grad(loss_wrapper_pure, argnums=0, has_aux=True)
-    (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
 
     # Propagate updated non-param state back to student.
     nnx.update(student, new_rest)
+
+    # Compute the gradient norm before the optimizer update so `grads` need not stay live after it.
+    tunix_expects_grad_norm = getattr(self, "_tunix_expects_grad_norm", True)
+    grad_norm = optax.global_norm(grads) if tunix_expects_grad_norm else None
 
     optimizer.update(student, grads)
 
     model.training_step.set_value(current_step + 1)
 
-    tunix_expects_grad_norm = getattr(self, "_tunix_expects_grad_norm", True)
     if tunix_expects_grad_norm:
-      return loss, aux, optax.global_norm(grads)
+      return loss, aux, grad_norm
     return loss, aux
 
   def _eval_step(self, model, inputs):
@@ -442,12 +501,12 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
 
     for name, value in aux.items():
       if name not in self._buffered_train_metrics.additional_metrics:
-        self._buffered_train_metrics.additional_metrics[name] = (  # pyrefly: ignore[unsupported-operation]
+        self._buffered_train_metrics.additional_metrics[name] = (
             [],
             distillation_utils.weighted_mean,
-        )  # pyrefly: ignore[unsupported-operation]
+        )
 
-      self._buffered_train_metrics.additional_metrics[name][0].append(value)  # pyrefly: ignore[bad-argument-type]
+      self._buffered_train_metrics.additional_metrics[name][0].append(value)
 
     # Compact per-step summary: only the metrics that change run-to-run, and
     # only those that are nonzero (so MoE / feature-distill terms hide when off).
@@ -471,9 +530,11 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         distillation_utils.METRIC_TEACHER_MOE_LB_LOSS,
     )
     parts = []
+    scalar_cache: dict[str, float] = {}
     for k in headline_keys:
       if k in aux:
-        parts.append(f"{k.split('/', 1)[1]}={_scalar(aux[k]):.4g}")
+        scalar_cache[k] = _scalar(aux[k])
+        parts.append(f"{k.split('/', 1)[1]}={scalar_cache[k]:.4g}")
     for k in optional_keys:
       if k in aux:
         v = _scalar(aux[k])
@@ -481,6 +542,62 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
           parts.append(f"{k.split('/', 1)[1]}={v:.4g}")
     if parts:
       max_logging.log("Distillation metrics | " + " ".join(parts))
+
+    if self.kl_soft_stop is not None:
+      self._update_kl_soft_stop(aux, lambda key: scalar_cache[key] if key in scalar_cache else _scalar(aux[key]))
+
+  def _update_kl_soft_stop(self, aux: dict[str, tuple[jax.Array, jax.Array]], get_scalar: Callable[[str], float]) -> None:
+    """Feeds the KL soft-stop monitor once per optimizer step and stops the training iterator when it fires.
+
+    Averages micro-step metrics across `gradient_accumulation_steps` so every micro-batch contributes equally.
+    Assumes `aux` metrics are replicated identically across multi-host processes so all hosts stop together.
+    """
+    monitor = self.kl_soft_stop
+    if monitor is None or distillation_utils.METRIC_KL_DIV_T1 not in aux:
+      return
+    grad_accum_steps = self.config.get_with_default("gradient_accumulation_steps", 1)
+    # Fall back to 1.0 when teacher loss is absent so norm_kl degrades to raw_kl.
+    teacher_nll = (
+        get_scalar(distillation_utils.METRIC_TEACHER_LOSS) if distillation_utils.METRIC_TEACHER_LOSS in aux else 1.0
+    )
+    self._kl_soft_stop_micro_kls.append(get_scalar(distillation_utils.METRIC_KL_DIV_T1))
+    self._kl_soft_stop_micro_nlls.append(teacher_nll)
+    if self._iter_steps % grad_accum_steps != 0:
+      return
+    step = self._iter_steps // grad_accum_steps
+    mean_step_kl = sum(self._kl_soft_stop_micro_kls) / len(self._kl_soft_stop_micro_kls)
+    mean_step_nll = sum(self._kl_soft_stop_micro_nlls) / len(self._kl_soft_stop_micro_nlls)
+    self._kl_soft_stop_micro_kls.clear()
+    self._kl_soft_stop_micro_nlls.clear()
+    record = monitor.update(step, mean_step_kl, mean_step_nll)
+    if record is None:
+      return
+    best_ind = record["best_indicator"]
+    best_str = f"{best_ind:.4f}" if best_ind is not None else "nan"
+    max_logging.log(
+        f"KL soft stop | step={step} mean_kl={record['mean_kl']:.4f} teacher_nll={record['teacher_nll']:.4f} "
+        f"norm_kl={record['norm_kl']:.4f} {monitor.metric}: best={best_str}@{record['best_step']} "
+        f"rel_improvement={record['rel_improvement']:+.2%} (tol={monitor.rel_tol:.2%}) "
+        f"bad_windows={record['bad_windows']}/{monitor.patience} status={record['status']}"
+    )
+    self._write_kl_soft_stop_record(record)
+    if monitor.should_stop and self.train_iterator is not None:
+      max_logging.log(f"KL soft stop: KL stopped improving; ending training after step {step}.")
+      self.train_iterator.stop_after_yielded()
+
+  def _write_kl_soft_stop_record(self, record: dict[str, Any]) -> None:
+    """Appends a KL soft-stop window record to `kl_soft_stop_history.jsonl` in the run output directory."""
+    if self.kl_soft_stop_output_dir is None or jax.process_index() != 0:
+      return
+    try:
+      out_dir = epath.Path(self.kl_soft_stop_output_dir)
+      out_dir.mkdir(parents=True, exist_ok=True)
+      history = out_dir / "kl_soft_stop_history.jsonl"
+      # Read-modify-write because GCS/epath does not support in-place append.
+      previous = history.read_text() if history.exists() else ""
+      history.write_text(previous + json.dumps(record) + "\n")
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      max_logging.log(f"Warning: could not write KL soft-stop history: {e}")
 
   def setup_checkpoint_manager_and_restore(self, raw_train_iter, config):
     """Configures the trainer's CheckpointManager and restores states.
@@ -523,7 +640,7 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
     # 2. Assign the specialized manager
     self.checkpoint_manager = distillation_utils.MaxTextCheckpointManager(
         raw_iterator=iterator_to_manage,
-        root_directory=config.checkpoint_dir,
+        root_directory=config.checkpoint_dir if config.enable_checkpointing else None,
         student_config=config,  # Pass the config here
         options=self.config.checkpointing_options,  # pyrefly: ignore[bad-argument-type]
     )
@@ -571,17 +688,36 @@ def get_maxtext_model(config: pyconfig.HyperParameters, mesh: jax.sharding.Mesh)
 # -----------------------------------------------------------------------------
 
 
+def validate_config(student_config, teacher_config=None, is_offline: bool = False, mesh=None) -> None:
+  """Validates configuration parameters for distillation training."""
+  max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
+  if not is_offline and teacher_config is not None:
+    max_utils.check_no_load_balanced_context_parallelism(teacher_config, "train_distill (teacher)", mesh=mesh)
+
+
+def _lm_head_spec(config: pyconfig.HyperParameters) -> distillation_utils.LMHeadSpec:
+  """Returns the tied-embedding LM head settings of a model config (used by `distill_fused_lm_head`)."""
+  return distillation_utils.LMHeadSpec(
+      normalize_embedding_logits=config.normalize_embedding_logits,
+      final_logits_soft_cap=config.final_logits_soft_cap,
+      logits_dot_in_fp32=config.logits_dot_in_fp32,
+  )
+
+
 def build_training_components(
     student_config: pyconfig.HyperParameters,
     teacher_config: pyconfig.HyperParameters,
     is_offline: bool = False,
     offline_data_dir: str | None = None,
+    mesh=None,
+    student_model: nnx.Module | None = None,
 ):
   """Builds and returns the strategy, optimizer, and training config objects.
 
   Args:
     student_config: Configuration object for the Student model.
     teacher_config: Configuration object for the Teacher model.
+    student_model: The Student model, whose UntrainableParam weights the optimizer freezes.
 
   Returns:
     A tuple of (DistillationStrategy, Optimizer, TrainingConfig).
@@ -593,14 +729,28 @@ def build_training_components(
       add_bos=student_config.add_bos,
       add_eos=student_config.add_eos,
       hf_access_token=student_config.hf_access_token,
+      trust_remote_code=getattr(student_config, "tokenizer_trust_remote_code", False),
   )
   pad_id = tok.pad_id if tok.pad_id is not None else 0
 
   # 3. Define Distillation Strategy
+  if teacher_config is not None and bool(student_config.distill_fused_lm_head) != bool(
+      teacher_config.distill_fused_lm_head
+  ):
+    raise ValueError(
+        "distill_fused_lm_head must match between student and teacher configs, got "
+        f"student={student_config.distill_fused_lm_head} vs teacher={teacher_config.distill_fused_lm_head}."
+    )
 
   # Both Student and Teacher use the same forward logic via the adapter
   student_forward_fn = create_forward_fn(student_config)
-  teacher_forward_fn = create_forward_fn(teacher_config)
+  teacher_forward_fn = create_forward_fn(teacher_config if teacher_config is not None else student_config)
+
+  use_fused_lm_head = bool(student_config.distill_fused_lm_head)
+  if use_fused_lm_head and teacher_config is None:
+    raise ValueError("distill_fused_lm_head requires teacher_config (online distillation).")
+  student_lm_head = _lm_head_spec(student_config) if use_fused_lm_head else None
+  teacher_lm_head = _lm_head_spec(teacher_config) if use_fused_lm_head and teacher_config is not None else None
 
   # Use Monitored strategy from Utils
   strategy = distillation_utils.CombinedDistillationStrategy(
@@ -620,10 +770,14 @@ def build_training_components(
       beta_end=student_config.distill_beta_end,
       beta_schedule=student_config.distill_beta_schedule,
       max_steps=student_config.steps,
+      fused_lm_head_chunks=student_config.distill_lm_head_chunks if use_fused_lm_head else None,
+      student_lm_head=student_lm_head,
+      teacher_lm_head=teacher_lm_head,
+      reverse_kl_weight=student_config.distill_reverse_kl_weight,
   )
 
   # Prepare optimizer
-  optimizer = get_distillation_optimizer(student_config, student_config.steps)
+  optimizer = get_distillation_optimizer(student_config, student_config.steps, model=student_model)
 
   checkpointing_options = checkpoint.CheckpointManagerOptions(
       save_interval_steps=student_config.checkpoint_period,
@@ -639,11 +793,16 @@ def build_training_components(
         skip_first_n_steps=student_config.skip_first_n_steps_for_profiler,
         profiler_steps=student_config.profiler_steps,
         set_profile_options=False,
+        enable_continuous_profiling=student_config.enable_continuous_profiling,
     )
 
   metrics_logging_options = metrics_logger.MetricsLoggerOptions(
       log_dir=student_config.tensorboard_dir, flush_every_n_steps=student_config.log_period
   )
+
+  data_sharding_axis = sharding.get_tunix_data_sharding_axis(student_config, mesh)
+  if data_sharding_axis is None:
+    data_sharding_axis = tuple(student_config.data_sharding)
 
   train_config = peft_trainer.TrainingConfig(
       max_steps=student_config.steps,
@@ -653,7 +812,7 @@ def build_training_components(
       checkpoint_root_directory=None,  # Tunix should NOT checkpoint our ModelBundle. MaxTextCheckpointManager handles this.
       checkpointing_options=checkpointing_options,
       gradient_accumulation_steps=student_config.gradient_accumulation_steps,
-      data_sharding_axis=tuple(student_config.data_sharding),
+      data_sharding_axis=data_sharding_axis,
   )
 
   return strategy, optimizer, train_config
@@ -681,121 +840,163 @@ def train_distill(
         "Distillation requires matching vocabularies."
     )
 
-  # Build Training Components (No hardware context required)
-  strategy, optimizer, train_config = build_training_components(
-      student_config, teacher_config, is_offline, offline_data_dir
-  )
+  goodput_recorder = create_goodput_recorder(student_config)
+  record_goodput(goodput_recorder, RECORD_JOB_START_TIME)
+  _job_completed_gracefully = False
+  try:
+    with maybe_monitor_goodput(student_config):
+      _train_distill_impl(student_config, teacher_config, is_offline, offline_data_dir, goodput_recorder)
+      _job_completed_gracefully = True
+  finally:
+    if _job_completed_gracefully:
+      record_goodput(goodput_recorder, RECORD_JOB_END_TIME)
 
-  # 1. Setup Mesh
-  devices = jax.devices()
-  devices_array = maxtext_utils.create_device_mesh(student_config, devices)
-  mesh = jax.sharding.Mesh(devices_array, student_config.mesh_axes)
+
+def _train_distill_impl(
+    student_config: pyconfig.HyperParameters,
+    teacher_config: pyconfig.HyperParameters,
+    is_offline: bool = False,
+    offline_data_dir: str | None = None,
+    goodput_recorder: Any = None,
+) -> None:
+  """Internal distillation training implementation."""
+  with maybe_record_goodput(goodput_recorder, GoodputEvent.TPU_INIT):
+    # 1. Setup Mesh
+    devices = jax.devices()
+    devices_array = maxtext_utils.create_device_mesh(student_config, devices)
+    mesh = jax.sharding.Mesh(devices_array, student_config.mesh_axes)
+    validate_config(student_config, teacher_config, is_offline=is_offline, mesh=mesh)
+
+    # 2. Load Models
+    max_logging.log("Applying logical axis rules for model initialization and training...")
+    with jax.set_mesh(mesh), logical_axis_rules(student_config.logical_axis_rules):
+      if is_offline:
+        max_logging.log("Offline Distillation: Skipping Teacher Model loading.")
+        teacher_model = None
+      else:
+        max_logging.log(f"Loading Teacher from {teacher_config.load_parameters_path}...")
+        _log_config_details(teacher_config, "Teacher")
+        teacher_model = get_maxtext_model(teacher_config, mesh)
+        teacher_model.eval()
+
+      # LTI phase needs the student initialization step to know about the teacher configuration
+      student_config.get_keys()["teacher_config"] = teacher_config
+
+      max_logging.log(f"Loading Student from {student_config.load_parameters_path}...")
+      _log_config_details(student_config, "Student")
+      student_model = get_maxtext_model(student_config, mesh)
+      student_params_to_update = getattr(student_config, "student_params_to_update", []) or []
+      student_param_update_templates = [re.compile(t) for t in student_params_to_update]
+
+      def student_freeze_param_fn(path) -> bool:
+        path_str = "/".join(str(p) for p in path)
+        return not any(regex.search(path_str) for regex in student_param_update_templates)
+
+      # Inject the teacher's frozen weights into the student model
+      if teacher_model:
+        lti_utils.prepare_student_weights(
+            student_model,
+            teacher_model,
+            teacher_weights_copy_map=getattr(student_config, "distill_weights_copy_map", {}),
+            student_weights_share_map=getattr(student_config, "distill_student_weights_share_map", {}),
+        )
+
+      # Prune the student's initial weights with the configured N:M sparsity (no-op if unset).
+      quantizations.apply_initial_weight_sparsity(student_model, student_config)
+      student_model.train()
+      model_bundle = ModelBundle(teacher_model, student_model)
 
   # Hardware Execution (Safe Context)
-  max_logging.log("Applying logical axis rules for model initialization and training...")
-  with jax.set_mesh(mesh), nn_partitioning.axis_rules(student_config.logical_axis_rules):
-    # 2. Load Models
-    if is_offline:
-      max_logging.log("Offline Distillation: Skipping Teacher Model loading.")
-      teacher_model = None
-    else:
-      max_logging.log(f"Loading Teacher from {teacher_config.load_parameters_path}...")
-      _log_config_details(teacher_config, "Teacher")
-      teacher_model = get_maxtext_model(teacher_config, mesh)
-      teacher_model.eval()
-
-    # LTI phase needs the student initialization step to know about the teacher configuration
-    student_config.get_keys()["teacher_config"] = teacher_config
-
-    max_logging.log(f"Loading Student from {student_config.load_parameters_path}...")
-    _log_config_details(student_config, "Student")
-    student_model = get_maxtext_model(student_config, mesh)
-    student_params_to_update = getattr(student_config, "student_params_to_update", []) or []
-    student_param_update_templates = [re.compile(t) for t in student_params_to_update]
-
-    def student_freeze_param_fn(path) -> bool:
-      path_str = "/".join(str(p) for p in path)
-      return not any(regex.search(path_str) for regex in student_param_update_templates)
-
-    # Inject the teacher's frozen weights into the student model
-    if teacher_model:
-      lti_utils.prepare_student_weights(
-          student_model,
-          teacher_model,
-          teacher_weights_copy_map=getattr(student_config, "distill_weights_copy_map", {}),
-          student_weights_share_map=getattr(student_config, "distill_student_weights_share_map", {}),
+  with jax.set_mesh(mesh), logical_axis_rules(student_config.logical_axis_rules):
+    with maybe_record_goodput(goodput_recorder, GoodputEvent.TRAINING_PREPARATION):
+      # Build Training Components
+      strategy, optimizer, train_config = build_training_components(
+          student_config, teacher_config, is_offline, offline_data_dir, mesh=mesh, student_model=student_model
       )
 
-    student_model.train()
-    model_bundle = ModelBundle(teacher_model, student_model)
+      # 3. Initialize Trainer
+      trainer = MaxTextDistillationTrainer(
+          model=model_bundle,
+          strategy=strategy,
+          optimizer=optimizer,
+          training_config=train_config,
+          student_config=student_config,
+          teacher_config=teacher_config,
+          is_offline=is_offline,
+          student_freeze_param_filter=student_freeze_param_fn if student_params_to_update else None,
+      )
+      trainer.maxtext_mesh = mesh
+      trainer.is_managed_externally = True
+      trainer._has_aux = True  # pylint: disable=protected-access
 
-    # 3. Initialize Trainer
-    trainer = MaxTextDistillationTrainer(
-        model=model_bundle,
-        strategy=strategy,
-        optimizer=optimizer,
-        training_config=train_config,
-        student_config=student_config,
-        teacher_config=teacher_config,
-        is_offline=is_offline,
-        student_freeze_param_filter=student_freeze_param_fn if student_params_to_update else None,
-    )
-    trainer.is_managed_externally = True
-    trainer._has_aux = True  # pylint: disable=protected-access
+      if is_offline:
+        max_logging.log("Initializing Data Iterators via MaxText pipeline...")
 
-    if is_offline:
-      max_logging.log("Initializing Data Iterators via MaxText pipeline...")
+        # Point Grain to offline files instead of the raw text dataset
+        student_config.get_keys()["grain_train_files"] = offline_data_dir
 
-      # Point Grain to offline files instead of the raw text dataset
-      student_config.get_keys()["grain_train_files"] = offline_data_dir
+        student_config.get_keys()["eval_interval"] = 0
+        student_config.get_keys()["is_offline_distillation"] = True
+        student_config.get_keys()["dataset_shuffle_buffer_size"] = 0
+        student_config.get_keys()["dataset_shuffle_seed"] = 0
 
-      student_config.get_keys()["eval_interval"] = 0
-      student_config.get_keys()["is_offline_distillation"] = True
-      student_config.get_keys()["dataset_shuffle_buffer_size"] = 0
-      student_config.get_keys()["dataset_shuffle_seed"] = 0
+      raw_train_iter, raw_eval_iter = input_pipeline_interface.create_data_iterator(student_config, mesh)
 
-    raw_train_iter, raw_eval_iter = input_pipeline_interface.create_data_iterator(student_config, mesh)
+      # 5. Input Pipeline Checkpointing & Restoration
+      # Replace the default CheckpointManager with a Grain-aware one, which enables
+      # iterator checkpointing for grain datasets.
+      raw_train_iter = trainer.setup_checkpoint_manager_and_restore(raw_train_iter, student_config)
 
-    # 5. Input Pipeline Checkpointing & Restoration
-    # Replace the default CheckpointManager with a Grain-aware one, which enables iterator checkpointing for grain datasets.
-    raw_train_iter = trainer.setup_checkpoint_manager_and_restore(raw_train_iter, student_config)
+      # Sync the ModelBundle step counter with the restored training step so that
+      # loss weight schedules resume from the correct position after checkpoint restore.
+      # pylint: disable-next=protected-access
+      model_bundle.training_step.set_value(jnp.array(trainer._train_steps, dtype=jnp.int32))
 
-    # Sync the ModelBundle step counter with the restored training step so that
-    # loss weight schedules resume from the correct position after checkpoint restore.
-    model_bundle.training_step.set_value(jnp.array(trainer._train_steps, dtype=jnp.int32))  # pylint: disable=protected-access
+      # 6. Configure Input Mapping
+      def custom_gen_model_input_fn(batch):
+        inputs_dict = {
+            "input_tokens": batch.input_tokens,
+            "positions": batch.positions,
+            "attention_mask": batch.input_mask,
+            "decoder_segment_ids": batch.decoder_segment_ids,
+            "targets": batch.targets,  # Passed to strategy (labels_fn)
+            "targets_position": batch.targets_position,  # Passed to strategy (labels_fn)
+            "targets_segmentation": batch.targets_segmentation,  # Passed to strategy (labels_fn)
+            "cache": None,
+        }
+        # If we are in online mode then we exit
+        if getattr(batch, "top_k_logits", None) is None:
+          return inputs_dict
 
-    # 6. Configure Input Mapping
-    def custom_gen_model_input_fn(batch):
-      inputs_dict = {
-          "input_tokens": batch.input_tokens,
-          "positions": batch.positions,
-          "attention_mask": batch.input_mask,
-          "decoder_segment_ids": batch.decoder_segment_ids,
-          "targets": batch.targets,  # Passed to strategy (labels_fn)
-          "targets_position": batch.targets_position,  # Passed to strategy (labels_fn)
-          "targets_segmentation": batch.targets_segmentation,  # Passed to strategy (labels_fn)
-          "cache": None,
-      }
-      # If we are in online mode then we exit
-      if getattr(batch, "top_k_logits", None) is None:
+        inputs_dict["teacher_output"] = distillation_utils.DistillationForwardOutput(
+            logits=batch.top_k_logits, out_projection_activations=None, top_k_indices=batch.top_k_indices
+        )
         return inputs_dict
 
-      inputs_dict["teacher_output"] = distillation_utils.DistillationForwardOutput(
-          logits=batch.top_k_logits, out_projection_activations=None, top_k_indices=batch.top_k_indices
-      )
-      return inputs_dict
+      trainer = trainer.with_gen_model_input_fn(custom_gen_model_input_fn)
+      trainer.with_training_hooks(GoodputTrainingHooks(student_config, goodput_recorder))
 
-    trainer = trainer.with_gen_model_input_fn(custom_gen_model_input_fn)
+      # 7. Create Iterator Wrappers (Use Utils)
+      remaining_microsteps = None
+      if isinstance(student_config.steps, int) and isinstance(trainer._train_steps, int):  # pylint: disable=protected-access
+        grad_accum = (
+            student_config.gradient_accumulation_steps
+            if isinstance(student_config.gradient_accumulation_steps, int)
+            else 1
+        )
+        # pylint: disable-next=protected-access
+        remaining_microsteps = max(0, (student_config.steps - trainer._train_steps) * grad_accum)
+      # The iterator itself is bounded (rather than wrapped in `itertools.islice`) so that the KL soft stop can
+      # shorten training while it runs.
+      trainer.train_iterator = distillation_utils.MaxTextToTunixIterator(raw_train_iter, max_steps=remaining_microsteps)
+      train_iter = trainer.train_iterator
 
-    # 7. Create Iterator Wrappers (Use Utils)
-    train_iter = distillation_utils.MaxTextToTunixIterator(raw_train_iter)
-
-    eval_iter = None
-    if raw_eval_iter is not None:
-      max_logging.log("Evaluation iterator successfully initialized.")
-      eval_iter = distillation_utils.MaxTextToTunixIterator(raw_eval_iter)
-    elif student_config.eval_interval > 0:
-      max_logging.log("Warning: eval_interval > 0 but create_data_iterator returned None for eval_iter.")
+      eval_iter = None
+      if raw_eval_iter is not None:
+        max_logging.log("Evaluation iterator successfully initialized.")
+        eval_iter = distillation_utils.MaxTextToTunixIterator(raw_eval_iter)
+      elif student_config.eval_interval > 0:
+        max_logging.log("Warning: eval_interval > 0 but create_data_iterator returned None for eval_iter.")
 
     # 8. Train
     max_logging.log("Starting Distillation Training...")
@@ -870,6 +1071,30 @@ def _save_run_manifest(argv: Sequence[str], config: pyconfig.HyperParameters) ->
     max_logging.log(f"Warning: could not save run manifest: {e}")
 
 
+# CLI flags forwarded to the teacher config: the teacher consumes batches from the student-driven input
+# pipeline, so the batch shape must match (validated in `main`).
+_TEACHER_SHARED_CLI_KEYS = frozenset(
+    {
+        "per_device_batch_size",
+        "max_target_length",
+        "max_prefill_predict_length",
+        "gradient_accumulation_steps",
+    }
+)
+
+
+def _teacher_argv(argv: Sequence[str]) -> list[str]:
+  """Returns `[script_name, (optional config_file)]` plus the CLI `key=value` flags shared with the teacher."""
+  if not argv:
+    return []
+  prefix = [argv[0]]
+  rest = argv[1:]
+  if rest and "=" not in rest[0] and rest[0].lower().endswith((".yml", ".yaml")):
+    prefix.append(rest[0])
+    rest = rest[1:]
+  return prefix + [arg for arg in rest if "=" in arg and arg.split("=", 1)[0].lstrip("-") in _TEACHER_SHARED_CLI_KEYS]
+
+
 def main(argv: Sequence[str]) -> None:
   """Entry point for the script.
 
@@ -900,7 +1125,11 @@ def main(argv: Sequence[str]) -> None:
 
   # 3. Initialize TEACHER Config
   # We isolate the Teacher from Student CLI arguments (like pruning params).
-  teacher_overrides = global_config.teacher_overrides
+  teacher_overrides = dict(global_config.teacher_overrides or {})
+  teacher_overrides.setdefault("distill_beta", global_config.distill_beta)
+  teacher_overrides.setdefault("distill_fused_lm_head", global_config.distill_fused_lm_head)
+  if teacher_overrides["distill_fused_lm_head"]:
+    teacher_overrides.setdefault("distill_lm_head_chunks", global_config.distill_lm_head_chunks)
 
   # Ensure load_parameters_path is set in overrides
   if not is_offline and not teacher_overrides.get("load_parameters_path"):
@@ -909,9 +1138,10 @@ def main(argv: Sequence[str]) -> None:
         "in your config or arguments."
     )
 
-  # Construct sanitized argv: [script_name, config_file]
-  # This ensures flags like `num_query_heads=16` passed in CLI don't affect the Teacher.
-  teacher_argv = [argv[0], argv[1]]
+  # Construct sanitized argv: [script_name, config_file] plus the CLI batch-shape flags, which the
+  # teacher shares with the student input pipeline. Other CLI flags (e.g. `num_query_heads=16` or
+  # sparsity settings) only affect the student.
+  teacher_argv = _teacher_argv(argv)
   teacher_config = pyconfig.initialize(teacher_argv, **teacher_overrides)
 
   # Batch shape (per_device_batch_size / max_target_length / gradient_accumulation_steps)
@@ -927,6 +1157,11 @@ def main(argv: Sequence[str]) -> None:
           f"student-driven input pipeline, so these must agree. Set '{batch_field}' at "
           f"the YAML top level (not inside *_overrides) so both configs inherit it."
       )
+  if bool(student_config.distill_fused_lm_head) != bool(teacher_config.distill_fused_lm_head):
+    raise ValueError(
+        "distill_fused_lm_head must match between student and teacher configs, got "
+        f"student={student_config.distill_fused_lm_head} vs teacher={teacher_config.distill_fused_lm_head}."
+    )
 
   # 4. Run Training
   train_distill(student_config, teacher_config, is_offline, global_config.offline_data_dir)

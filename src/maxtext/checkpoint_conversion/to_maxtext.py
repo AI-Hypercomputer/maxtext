@@ -53,26 +53,26 @@ import argparse
 from functools import partial
 import json
 import os
+import re
 import sys
 import threading
 import time
 from typing import Any, Callable, List, Sequence
 import absl
 import ml_dtypes
-import flax.linen as nn
+from flax import nnx
 from huggingface_hub import hf_hub_download, list_repo_files
 import jax
+from maxtext.common.common_types import variable_collection_name
 from maxtext.configs import pyconfig
 from maxtext.configs.types import DType
-from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.checkpoint_conversion.utils.hf_model_configs import HF_MODEL_CONFIGS
 from maxtext.checkpoint_conversion.utils.param_mapping import HOOK_FNS, PARAM_MAPPING
-from maxtext.checkpoint_conversion.utils.tensor_handling import apply_hook_fns, nesting_depth, slice_shape, stacked_axes
-from maxtext.checkpoint_conversion.utils.utils import MemoryMonitorTqdm, load_hf_dict_from_transformers, load_hf_dict_from_safetensors, param_key_parts_from_path, print_peak_memory, print_ram_usage, save_weights_to_checkpoint, validate_and_filter_param_map_keys
+from maxtext.checkpoint_conversion.utils.tensor_handling import apply_hook_fns, nesting_depth, single_stack_axis, slice_shape, stacked_axes
+from maxtext.checkpoint_conversion.utils.utils import MemoryMonitorTqdm, load_hf_dict_from_transformers, load_hf_dict_from_safetensors, param_key_parts_from_path, print_peak_memory, print_ram_usage, read_safetensor_slice, save_weights_to_checkpoint, validate_and_filter_param_map_keys
 from maxtext.inference.inference_utils import str2bool
-from maxtext.layers import quantizations
-from maxtext.models import models
-from maxtext.utils import max_logging, max_utils, maxtext_utils
+from maxtext.utils import checkpoint_dtype_utils
+from maxtext.utils import index_share_utils, max_logging, max_utils, maxtext_utils, model_creation_utils
 from maxtext.utils.globals import HF_IDS
 import numpy as np
 from orbax.checkpoint import type_handlers
@@ -83,8 +83,129 @@ try:
 except ImportError:
   torch = None
 
-
 absl.logging.set_verbosity(absl.logging.INFO)  # for max_logging.log
+
+
+def resolve_scale_key(key: str, container) -> str:
+  """Resolves fallback keys from .weight_scale to .weight_scale_inv."""
+  if key in container:
+    return key
+  if key.endswith(".weight_scale"):
+    alt_key = key + "_inv"
+    if alt_key in container:
+      return alt_key
+  return key
+
+
+def _convert_tensor_to_numpy(tensor, save_dtype: str = "bfloat16", is_ds41: bool = False) -> np.ndarray:
+  """Converts a PyTorch tensor or NumPy array to the target NumPy format.
+
+  Args:
+    tensor: Input tensor from PyTorch/safetensors or NumPy array.
+    save_dtype: Target checkpoint storage dtype for weights (e.g. "bfloat16", "float8_e4m3fn").
+      For FP8 checkpoints (save_dtype="float8_e4m3fn"), only quantized weights are stored as FP8.
+      Every other tensor keeps its source precision: companion scale tensors are stored in
+      whatever dtype the source checkpoint provides (e.g. bfloat16 for Qwen3.5-35B-A3B-FP8),
+      and unquantized modules (e.g. embeddings, router gates) remain in their native precision.
+      Source dtypes that are neither FP8, bfloat16, nor float32 are upcast to float32.
+  """
+  if torch is not None and isinstance(tensor, torch.Tensor):
+    tensor = tensor.detach().cpu()
+    if is_ds41:
+      if tensor.dtype in (torch.int8, torch.uint8):
+        return tensor.numpy()
+      if tensor.dtype == torch.float8_e4m3fn:
+        return tensor.view(torch.uint8).numpy().view(ml_dtypes.float8_e4m3fn)
+      if hasattr(torch, "float8_e8m0fnu") and tensor.dtype == torch.float8_e8m0fnu:
+        return tensor.view(torch.uint8).numpy().view(ml_dtypes.float8_e8m0fnu)
+    # If target is float32, convert all tensors to float32
+    if save_dtype in ("float32", DType.FLOAT32):
+      return tensor.to(torch.float32).numpy()
+
+    # Target is float8_e4m3fn (weight-only quantization mode):
+    # In an FP8 checkpoint, only quantized weights are stored as FP8. We preserve each
+    # tensor's source precision: companion scales keep whatever dtype the source provides
+    # (bfloat16 for Qwen3.5-35B-A3B-FP8), and unquantized modules (e.g. embeddings, router
+    # gates) remain in bfloat16.
+    if save_dtype in ("float8_e4m3fn", DType.FLOAT8_E4M3FN):
+      if tensor.dtype == torch.float8_e4m3fn:
+        return tensor.view(torch.uint8).numpy().view(ml_dtypes.float8_e4m3fn)
+      elif tensor.dtype == torch.bfloat16:
+        return tensor.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+      elif tensor.dtype == torch.float32:
+        return tensor.numpy()
+      else:
+        return tensor.to(torch.float32).numpy()
+
+    # Target is bfloat16
+    if save_dtype in ("bfloat16", DType.BFLOAT16):
+      if tensor.dtype == torch.bfloat16:
+        return tensor.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+      elif tensor.dtype == torch.float8_e4m3fn:
+        return tensor.to(torch.float32).numpy().astype(ml_dtypes.bfloat16)
+      else:
+        return tensor.to(torch.float32).numpy().astype(ml_dtypes.bfloat16)
+
+    return tensor.numpy()
+
+  if is_ds41:
+    arr = np.asarray(tensor)
+    if arr.dtype in (np.int8, np.uint8, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e8m0fnu):
+      return arr
+    if save_dtype in ("float32", DType.FLOAT32) and arr.dtype != np.float32:
+      return arr.astype(np.float32)
+    if save_dtype in ("bfloat16", DType.BFLOAT16) and arr.dtype != ml_dtypes.bfloat16:
+      return arr.astype(ml_dtypes.bfloat16)
+    return arr
+  if isinstance(tensor, np.ndarray):
+    if save_dtype in ("float32", DType.FLOAT32) and tensor.dtype != np.float32:
+      return tensor.astype(np.float32)
+    return tensor
+  return np.asarray(tensor)
+
+
+_FULL_PRECISION_PREFIXES = checkpoint_dtype_utils.FULL_PRECISION_PREFIXES
+_FULL_PRECISION_SUBSTRINGS = checkpoint_dtype_utils.FULL_PRECISION_SUBSTRINGS
+_FULL_PRECISION_SUFFIXES_BY_MODEL = checkpoint_dtype_utils.FULL_PRECISION_SUFFIXES_BY_MODEL
+_param_save_dtype = checkpoint_dtype_utils.param_save_dtype
+
+
+def _resolve_shared_indexer_tensor(key: str, getter_fn: Callable[[str], Any], config: Any = None) -> Any:
+  """Resolves missing indexer parameters for GLM-5.2 Shared (S) layers from their exact Full (F) donor layer.
+
+  Only resolves keys of the form ``model.layers.<layer_idx>.self_attn.indexer.<rest>`` when
+  ``config.use_index_share`` is ``True`` and ``layer_idx`` is a Shared (S) layer in
+  ``config.index_share_pattern``. Missing Full (F) layer keys return ``None`` so the caller
+  re-raises the original missing-key error; missing donor weights on a Shared layer raise a
+  descriptive ``ValueError``.
+  """
+  if config is None or getattr(config, "use_index_share", None) is not True:
+    return None
+  str_key = str(key)
+  m = re.match(r"^model\.layers\.(\d+)\.(self_attn\.indexer\..+)$", str_key)
+  if not m:
+    return None
+  layer_idx = int(m.group(1))
+  rest = m.group(2)
+  pattern = getattr(config, "index_share_pattern", None)
+  num_layers = getattr(config, "num_decoder_layers", None)
+  if not isinstance(num_layers, int) or isinstance(num_layers, bool):
+    num_layers = getattr(config, "base_num_decoder_layers", None)
+  if not isinstance(pattern, str) or not pattern or not isinstance(num_layers, int) or isinstance(num_layers, bool):
+    raise ValueError(
+        f"Cannot resolve shared indexer weight '{str_key}': valid index_share_pattern and num_decoder_layers are required."
+    )
+  pattern_tuple = index_share_utils.parse_index_share_pattern(pattern, num_layers)
+  if not index_share_utils.is_shared_layer(layer_idx, pattern_tuple):
+    return None
+  donor_idx = index_share_utils.get_donor_layer_idx(layer_idx, pattern_tuple)
+  donor_key = f"model.layers.{donor_idx}.{rest}"
+  try:
+    return getter_fn(donor_key)
+  except (KeyError, ValueError, FileNotFoundError) as exc:
+    raise ValueError(
+        f"Missing donor indexer weight '{donor_key}' required by shared layer {layer_idx} (key '{str_key}')."
+    ) from exc
 
 
 class LazyHFLoader:
@@ -108,10 +229,12 @@ class LazyHFLoader:
   can still occur in parallel.
   """
 
-  def __init__(self, model_id, token, revision=None):
+  def __init__(self, model_id, token, revision=None, save_dtype: str = "bfloat16", is_ds41: bool = False):
     self.model_id = model_id
     self.token = token
     self.revision = revision
+    self.save_dtype = save_dtype
+    self.is_ds41 = is_ds41
     # Whether loads from local directory
     self.is_local = os.path.isdir(self.model_id)
     self.shard_map = {}
@@ -166,7 +289,7 @@ class LazyHFLoader:
       index_data = json.load(f)
     self.shard_map = index_data["weight_map"]
 
-  def get_tensor(self, key: str) -> np.ndarray:
+  def get_tensor(self, key: str, dtype: str | None = None) -> np.ndarray:
     """
     Retrieves a specific tensor by name, lazily loading its shard if necessary.
 
@@ -178,7 +301,9 @@ class LazyHFLoader:
     and reads only the required tensor's data from disk.
     """
     # Handle single-file models (shard map key might be None or we just know the filename)
-    shard_name = self.shard_map.get(key)
+    resolved_key = resolve_scale_key(key, self.shard_map)
+    shard_name = self.shard_map.get(resolved_key)
+
     if shard_name is None and None in self.shard_map:
       shard_name = self.shard_map[None]
     elif shard_name is None:
@@ -205,8 +330,15 @@ class LazyHFLoader:
     # STEP 2: Lock ONLY the reading into RAM.
     # This prevents multiple threads from simultaneously allocating large chunks of RAM.
     with self._ram_lock:
-      with safe_open(local_path, framework="np", device="cpu") as f:
-        return f.get_tensor(key)
+      framework = "flax" if (self.is_ds41 and torch is None) else ("pt" if torch is not None else "np")
+      with safe_open(local_path, framework=framework, device="cpu") as f:
+        try:
+          t = f.get_tensor(resolved_key)
+        except (AttributeError, TypeError):
+          if not (self.is_ds41 and torch is None):
+            raise
+          t = read_safetensor_slice(local_path, resolved_key)
+        return _convert_tensor_to_numpy(t, dtype or self.save_dtype, is_ds41=self.is_ds41)
 
 
 class LazyTensor:
@@ -224,7 +356,16 @@ class LazyTensor:
   ):
     self._load_fn = load_fn
     self.shape = shape
-    self.dtype = np.dtype(dtype)
+    try:
+      self.dtype = np.dtype(dtype)
+    except (TypeError, ValueError):
+      dtype_str = str(dtype)
+      if "float8_e4m3fn" in dtype_str:
+        self.dtype = np.dtype(ml_dtypes.float8_e4m3fn)
+      elif "bfloat16" in dtype_str:
+        self.dtype = np.dtype(ml_dtypes.bfloat16)
+      else:
+        self.dtype = np.dtype(np.float32)
     self.ndim = len(shape)
     self.name = name
 
@@ -266,6 +407,8 @@ class LazyTensor:
     if not isinstance(arr, np.ndarray):
       arr = np.array(arr)
 
+    if self.dtype == np.dtype(np.float32) and arr.dtype == ml_dtypes.bfloat16:
+      arr = arr.astype(np.float32)
     if dtype is not None and arr.dtype != dtype:
       return arr.astype(dtype)
     return arr
@@ -314,31 +457,30 @@ def get_maxtext_model_info(config):
   mesh = jax.sharding.Mesh(devices_array, config.mesh_axes)
 
   max_logging.log("Initializing MaxText abstract model...")
-  quant = quantizations.configure_quantization(config)
-  maxtext_model_flax = models.transformer_as_linen(config, mesh, quant=quant, model_mode=MODEL_MODE_TRAIN)
+  # Get abstract model structure (name, shape) without materializing the weights to save memory
+  _, abstract_model = model_creation_utils.create_nnx_abstract_model(config, mesh)
 
-  # Get abstract model structure (name, shape) without materializing the weights to save memory.
-  # Extract the 'params' collection from the abstract model state. This focuses checkpoint
-  # conversion on trainable model parameters; variables outside the 'params' collection
-  # (such as non-trainable state or optimizer buffers) are not included.
-  abstract_params_tree = maxtext_utils.get_abstract_param(maxtext_model_flax, config)["params"]
+  # Lay the variables out the way the checkpoint stores them: one collection per variable type
+  # (e.g. 'params', 'Tid2EidVar'), then the module path with Linen-style names ("layers_0").
+  abstract_params_tree = {}
+  for path, variable in nnx.to_flat_state(nnx.state(abstract_model)):
+    if isinstance(variable, nnx.RngState):
+      continue
+    node = abstract_params_tree.setdefault(variable_collection_name(type(variable)), {})
+    *parents, name = param_key_parts_from_path(path)
+    for part in parents:
+      node = node.setdefault(part, {})
+    node[name] = variable.get_value()
 
-  abstract_params_flat, abstract_params_treedef = jax.tree_util.tree_flatten_with_path(
-      abstract_params_tree,
-      is_leaf=lambda x: isinstance(x, nn.LogicallyPartitioned),
-  )
+  abstract_params_flat, abstract_params_treedef = jax.tree_util.tree_flatten_with_path(abstract_params_tree)
 
   max_logging.log("MaxText abstract model and state initialized.")
 
   # preprocess state
   maxtext_abstract_dict = {}
   for mt_target_idx, (path_tuple, abstract_leaf_value) in enumerate(abstract_params_flat):
-    mt_param_key = "params-" + "-".join(param_key_parts_from_path(path_tuple))
-    if isinstance(abstract_leaf_value, nn.LogicallyPartitioned):
-      mt_target_shape = abstract_leaf_value.value.shape
-    else:
-      mt_target_shape = abstract_leaf_value.shape
-    maxtext_abstract_dict[mt_param_key] = (mt_target_idx, mt_target_shape)
+    mt_param_key = "-".join(param_key_parts_from_path(path_tuple))
+    maxtext_abstract_dict[mt_param_key] = (mt_target_idx, abstract_leaf_value.shape)
 
   return maxtext_abstract_dict, abstract_params_treedef
 
@@ -349,7 +491,7 @@ def _build_multi_axis_stacked_tensor(
     hook_fns: Any,
     target_shape: tuple,
     config,
-    mt_key: str = "",
+    mt_key: str | tuple[str, ...] = "",
 ) -> np.ndarray:
   """Builds a MaxText tensor by stacking HF weights along several axes.
 
@@ -382,7 +524,9 @@ def _build_multi_axis_stacked_tensor(
   axes = stacked_axes(mt_key, config, depth)
   # The hook function needs the shape of an individual slice: target_shape with
   # the stacked axes removed.
-  mt_slice_shape = slice_shape(target_shape, axes)
+  mt_slice_shape = (
+      [slice_shape(s, axes) for s in target_shape] if isinstance(target_shape, list) else slice_shape(target_shape, axes)
+  )
 
   def gather(keys, level):
     if level == depth:
@@ -406,6 +550,7 @@ def _build_single_axis_stacked_tensor(
     hook_fns: Any,
     target_shape: tuple,
     config,
+    mt_key: str = "",
 ) -> np.ndarray:
   """Builds a MaxText tensor by stacking HF weights along a single axis.
 
@@ -423,19 +568,16 @@ def _build_single_axis_stacked_tensor(
       The final, assembled NumPy array for the MaxText parameter.
   """
   tensors_to_stack = []
+  sample_shape = target_shape[0] if isinstance(target_shape, list) else target_shape
 
-  if config.scan_layers:
-    # If it's a standard scanned layer, we use the configured param_scan_axis.
-    axis_to_stack = config.param_scan_axis
-  else:
-    # Otherwise, if an unscanned MoE layer, and we stack along the expert axis (0).
-    axis_to_stack = 0
+  axis_to_stack = single_stack_axis(mt_key, config, sample_shape)
 
   # The hook function needs the shape of an individual slice, not the full stacked tensor.
   # We calculate it by removing the stacking dimension from the final target shape.
-  mt_slice_shape_list = list(target_shape)
-  del mt_slice_shape_list[axis_to_stack]
-  mt_slice_shape = tuple(mt_slice_shape_list)
+  if isinstance(target_shape, list):
+    mt_slice_shape = [s[:axis_to_stack] + s[axis_to_stack + 1 :] for s in target_shape]
+  else:
+    mt_slice_shape = target_shape[:axis_to_stack] + target_shape[axis_to_stack + 1 :]
 
   for hf_key_single in hf_source_keys:
     if isinstance(hf_key_single, (list, tuple)):
@@ -467,6 +609,8 @@ def _get_hf_loading_function(hf_source_keys_or_key, tensor_getter, hook_fn, mt_t
   if not isinstance(hf_source_keys_or_key, list):
     # Case 1: Single hf key (str)
     def _loader(getter, key, shape, hook):
+      if key is None:
+        return apply_hook_fns(None, shape, hook)
       if isinstance(key, (list, tuple)):
         tensors = tuple(getter(k) for k in key)
         return apply_hook_fns(tensors, shape, hook)
@@ -489,6 +633,7 @@ def _get_hf_loading_function(hf_source_keys_or_key, tensor_getter, hook_fn, mt_t
         hook_fn,
         mt_target_shape_or_shapes,
         config,
+        mt_key,
     )
   else:
     # isinstance(hf_source_keys_or_key[0], list)
@@ -551,6 +696,8 @@ def _get_maxtext_weight(
     # In eager mode, we execute the function immediately to get the
     # NumPy array and append it to our list of weights.
     final_mt_tensor_numpy = load_fn()
+    if save_dtype in ("float32", DType.FLOAT32) and final_mt_tensor_numpy.dtype == ml_dtypes.bfloat16:
+      final_mt_tensor_numpy = final_mt_tensor_numpy.astype(np.float32)
     if not is_composite_mt_key:
       # Case 1.1: Eager mode, `atomic_mt_key`
       final_mt_weights[mt_target_idx_or_indices] = final_mt_tensor_numpy
@@ -725,7 +872,7 @@ def convert_lora_to_maxtext_adapter(
 
   mt_adapter_tree = {}
   mapped_count = 0
-  target_dtype = ml_dtypes.bfloat16 if save_dtype == "bfloat16" else np.float32
+  target_dtype = ml_dtypes.bfloat16 if save_dtype in ("bfloat16", "float8_e4m3fn") else np.float32
 
   collected_weights = {}
 
@@ -820,8 +967,8 @@ def _setup_merge_mode_getter(tensor_getter, config, hf_lora_adapter_path, revisi
 
   original_getter = tensor_getter
 
-  def _merged_getter(key):
-    base_w = original_getter(key)
+  def _merged_getter(key, **kwargs):
+    base_w = original_getter(key, **kwargs)
     if key in base_to_lora:
       lora_dict = base_to_lora[key]
       if "A" in lora_dict and "B" in lora_dict:
@@ -850,6 +997,37 @@ def _setup_merge_mode_getter(tensor_getter, config, hf_lora_adapter_path, revisi
   return _merged_getter
 
 
+def _extract_conversion_args(args: Sequence[str]) -> tuple[dict[str, Any], list[str]]:
+  """Extracts known checkpoint conversion args and returns remaining args."""
+  conversion_arg_names = {
+      "save_dtype",
+      "hf_model_path",
+      "lazy_load_tensors",
+      "eager_load_method",
+      "revision",
+      "simulated_cpu_devices_count",
+  }
+  extracted = {}
+  cleaned_args = []
+  for arg_item in args:
+    matched = False
+    for name in conversion_arg_names:
+      key_prefix = f"{name}="
+      if arg_item.startswith(key_prefix) or arg_item.startswith(f"--{key_prefix}"):
+        val = arg_item.split("=", 1)[1]
+        if name == "lazy_load_tensors":
+          extracted[name] = str2bool(val)
+        elif name == "simulated_cpu_devices_count":
+          extracted[name] = int(val)
+        else:
+          extracted[name] = val
+        matched = True
+        break
+    if not matched:
+      cleaned_args.append(arg_item)
+  return extracted, cleaned_args
+
+
 def main(
     args: Sequence[str],
     lazy_load_tensors: bool = True,
@@ -860,9 +1038,17 @@ def main(
     simulated_cpu_devices_count: int = 16,
 ) -> None:
   overall_start = time.time()
+  extracted, cleaned_args = _extract_conversion_args(args)
+  save_dtype = extracted.get("save_dtype", save_dtype)
+  hf_model_path = extracted.get("hf_model_path", hf_model_path)
+  lazy_load_tensors = extracted.get("lazy_load_tensors", lazy_load_tensors)
+  eager_load_method = extracted.get("eager_load_method", eager_load_method)
+  revision = extracted.get("revision", revision)
+  simulated_cpu_devices_count = extracted.get("simulated_cpu_devices_count", simulated_cpu_devices_count)
+  args = cleaned_args
   # Check if the user is using an Instruct version. If so, use the base model architecture
-  for i, arg in enumerate(args):
-    if arg.startswith("model_name="):
+  for i, raw_param in enumerate(args):
+    if raw_param.startswith("model_name="):
       model_name_arg = args[i].split("=")[1]
       model_name_original = model_name_arg
       if "-Instruct" in model_name_arg:
@@ -905,6 +1091,7 @@ def main(
     jax_weights = convert_lora_to_maxtext_adapter(config, lora_weights, save_dtype)
     adapter_name = os.path.basename(os.path.normpath(hf_lora_adapter_path))
     output_directory = os.path.join(output_directory, model_name_for_path, adapter_name)
+    state_params = jax_weights
   else:
 
     if lazy_load_tensors and config.use_multimodal:
@@ -913,10 +1100,12 @@ def main(
     hf_state_dict_numpy = None
     hf_loader = None
 
+    is_ds41 = config.model_name.startswith("deepseek4.1")
+
     # Define the appropriate tensor getter based on mode
     if lazy_load_tensors:
       max_logging.log(f"Lazy loading ENABLED. Initializing LazyHFLoader for: {model_id}...")
-      hf_loader = LazyHFLoader(model_id, hf_token, revision=revision)
+      hf_loader = LazyHFLoader(model_id, hf_token, revision=revision, save_dtype=save_dtype, is_ds41=is_ds41)
 
       print_ram_usage("After LazyLoader init")
       tensor_getter = hf_loader.get_tensor
@@ -949,10 +1138,13 @@ def main(
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/config.json#L54
         hf_state_dict_numpy = load_hf_dict_from_transformers(model_id, token=hf_token, revision=revision, dtype="auto")
       elif eager_load_method == "safetensors":
-        max_logging.log("Eager load with Safetensors backend, safe_open with pt framework")
+        st_framework = "flax" if (is_ds41 and torch is None) else "pt"
+        max_logging.log(f"Eager load with Safetensors backend, safe_open with {st_framework} framework")
         # For safe_open, loaded dtype is the same as original safetensor
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/model.safetensors.index.json
-        hf_state_dict_numpy = load_hf_dict_from_safetensors(model_id, token=hf_token, revision=revision, framework="pt")
+        hf_state_dict_numpy = load_hf_dict_from_safetensors(
+            model_id, token=hf_token, revision=revision, framework=st_framework
+        )
       else:
         raise NotImplementedError
 
@@ -975,25 +1167,32 @@ def main(
               for k, v in hf_state_dict_numpy.items()
           }
 
-      def _eager_getter(key):
-        if key not in hf_state_dict_numpy:
+      def _eager_getter(key, dtype=None):
+        if key is None:
+          return None
+        resolved_key = resolve_scale_key(key, hf_state_dict_numpy)
+        if resolved_key not in hf_state_dict_numpy:
           raise ValueError(f"HuggingFace key {key} not found in state_dict.")
-        v = hf_state_dict_numpy[key]
-        # target dtype is "float32"
-        if save_dtype == DType.FLOAT32:
-          return v.to(torch.float32).numpy()
-        # target dtype is "bfloat16"
-        elif save_dtype == DType.BFLOAT16:
-          # - torch.bfloat16 -> torch.float32 -> np.float32 -> ml_dtypes.bfloat16
-          #   As numpy doesn't accept bfloat16 directly, we convert to float32 first
-          # - torch.float16 -> np.float16 -> ml_dtypes.bfloat16
-          # - torch.float32 -> np.float32 -> ml_dtypes.bfloat16
-          if v.dtype == torch.bfloat16:
-            v = v.to(torch.float32)
-          return v.numpy().astype(ml_dtypes.bfloat16)
-        raise NotImplementedError(f"Save dtype {save_dtype} is not currently implemented.")
+
+        v = hf_state_dict_numpy[resolved_key]
+        return _convert_tensor_to_numpy(v, dtype or save_dtype, is_ds41=is_ds41)
 
       tensor_getter = _eager_getter
+
+    if getattr(config, "use_index_share", None) is True:
+      orig_tensor_getter = tensor_getter
+
+      def _index_share_tensor_getter(key, dtype=None):
+        getter_with_dtype = orig_tensor_getter if dtype is None else partial(orig_tensor_getter, dtype=dtype)
+        try:
+          return getter_with_dtype(key)
+        except (ValueError, KeyError) as e:
+          donor_tensor = _resolve_shared_indexer_tensor(key, getter_with_dtype, config=config)
+          if donor_tensor is not None:
+            return donor_tensor
+          raise e
+
+      tensor_getter = _index_share_tensor_getter
 
     if is_merge_mode:
       tensor_getter = _setup_merge_mode_getter(tensor_getter, config, hf_lora_adapter_path, revision)
@@ -1003,6 +1202,17 @@ def main(
     # load config
     hf_config_obj = HF_MODEL_CONFIGS[model_key]
     hf_config_dict = hf_config_obj.to_dict()
+    if is_ds41:
+      ckpt_config_path = os.path.join(model_id, "config.json") if model_id else ""
+      if ckpt_config_path and os.path.isfile(ckpt_config_path):
+        with open(ckpt_config_path, encoding="utf-8") as f:
+          ckpt_cfg = json.load(f)
+        if "quantization_config" in ckpt_cfg:
+          hf_config_dict["quantization_config"] = ckpt_cfg["quantization_config"]
+        elif isinstance(ckpt_cfg.get("text_config"), dict) and "quantization_config" in ckpt_cfg["text_config"]:
+          hf_config_dict["quantization_config"] = ckpt_cfg["text_config"]["quantization_config"]
+        else:
+          hf_config_dict.pop("quantization_config", None)
     # example of param mapping (gemma2, maxtext:huggingface):
     # "params-decoder-layers_{maxtext_layer_idx}-pre_self_attention_norm_global-scale":
     #   f"model.layers.{global_layer_idx}.input_layernorm.weight",
@@ -1047,9 +1257,11 @@ def main(
 
       # Step 2: Determine the loading function for hf key
       # based on hf_key form (unscanned, scanned, unscanned with expert stacking, or scanned with expert stacking)
+      param_save_dtype = _param_save_dtype(mt_param_key_or_keys, save_dtype, model_key)
+      getter = tensor_getter if param_save_dtype == save_dtype else partial(tensor_getter, dtype=param_save_dtype)
       load_fn = _get_hf_loading_function(
           hf_source_keys_or_key,
-          tensor_getter,
+          getter,
           hook_fn,
           mt_target_shape_or_shapes,
           config,
@@ -1064,7 +1276,7 @@ def main(
           mt_target_shape_or_shapes,
           mt_param_key_or_keys,
           final_mt_weights,
-          save_dtype,
+          param_save_dtype,
           lazy_load_tensors,
       )
 
@@ -1073,11 +1285,19 @@ def main(
     max_logging.log(f"Elapse for transform: {(time.time() - start) / 60:.2f} min")
     print_ram_usage("Before creating full JAX tree")
 
-    # Create final MaxText parameters tree
+    max_logging.log(f"Length of final_mt_weights: {len(final_mt_weights)}")
+    max_logging.log(f"Treedef num_leaves: {abstract_params_treedef.num_leaves}")
+    # Create final MaxText parameters tree containing all collections
     jax_weights = jax.tree_util.tree_unflatten(abstract_params_treedef, final_mt_weights)
     del final_mt_weights, abstract_params_treedef
 
+    state_params = jax_weights
+
   print_ram_usage("Before saving")
+  leaves = jax.tree_util.tree_leaves(state_params)
+  max_logging.log(f"Length of state_params leaves: {len(leaves)}")
+  if leaves:
+    max_logging.log(f"Type of first leaf before saving: {type(leaves[0])}")
   if lazy_load_tensors and not is_adapter_only:
     max_logging.log("Starting checkpoint save (loading weights just-in-time)...")
   else:
@@ -1088,7 +1308,7 @@ def main(
   # and sharded across virtual devices.
   save_weights_to_checkpoint(
       output_directory,
-      jax_weights,
+      state_params,
       simulated_cpu_devices_count,
       config.checkpoint_storage_use_ocdbt,
       config.checkpoint_storage_use_zarr3,
@@ -1153,7 +1373,7 @@ if __name__ == "__main__":
       type=str,
       required=False,
       default="bfloat16",
-      choices=["float32", "bfloat16"],
+      choices=["float32", "bfloat16", "float8_e4m3fn"],
       help="Save MaxText weights in specified dtype",
   )
   # Determines the logical sharding of the output checkpoint by partitioning
@@ -1172,6 +1392,23 @@ if __name__ == "__main__":
   parser.add_argument(
       "--simulated_cpu_devices_count", type=int, required=False, default=16, help="Sharding of checkpoint"
   )
+  # Normalize key=value CLI arguments for local_args if passed without leading dashes
+  normalized_argv = [sys.argv[0]]
+  for raw_cli_arg in sys.argv[1:]:
+    for cli_prefix in (
+        "save_dtype=",
+        "hf_model_path=",
+        "lazy_load_tensors=",
+        "eager_load_method=",
+        "revision=",
+        "simulated_cpu_devices_count=",
+    ):
+      if raw_cli_arg.startswith(cli_prefix):
+        raw_cli_arg = "--" + raw_cli_arg
+        break
+    normalized_argv.append(raw_cli_arg)
+  sys.argv = normalized_argv
+
   # Parse local arguments
   # Parse known args returns the namespace AND the list of remaining arguments
   local_args, remaining_args = parser.parse_known_args()

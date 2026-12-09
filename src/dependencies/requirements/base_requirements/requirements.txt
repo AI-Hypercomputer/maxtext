@@ -3,15 +3,15 @@ aqtp
 array-record
 chex
 cloud-accelerator-diagnostics
-datasets
+datasets>=5.0.1
 drjax>=0.2.1
 flax
 gcsfs
 google-api-python-client
 google-cloud-aiplatform
-google-cloud-mldiagnostics
+google-cloud-mldiagnostics>=1.0.9
 google-cloud-monitoring
-grain[parquet]
+grain[parquet]>=0.2.19
 huggingface_hub>=1.14.0
 jax
 jaxlib
@@ -19,33 +19,33 @@ jaxtyping
 jsonlines
 math-verify
 ml-collections
+# JAX nightly requires ml-dtypes>=0.7.0, which exceeds the current JAX seed
+# locks (0.6.0 / 0.5.4); the >=0.7.0 floor is enforced in extra_deps/*_overrides.txt.
 ml-goodput-measurement
 numpy
 omegaconf
 optax
-orbax-checkpoint
+# MaxText needs orbax-checkpoint>=0.12.11, which requires etils>=1.15.0 and
+# therefore cannot be resolved against the JAX seed lock (etils==1.14.0). The
+# real floor is enforced through extra_deps/*_overrides.txt.
+orbax-checkpoint>=0.12.8
 parameterized
 pathwaysutils>=0.1.11
-pillow
+pillow>=13.0.0
 pre-commit
 protobuf
 pydantic
-pyink
 pylint
 pytest
 pytype
 sentencepiece
-seqio
 tensorboard-plugin-profile
 tensorboardx
-tensorflow-datasets
-tensorflow-text
-tensorflow
 tiktoken
-tokamax!=0.1.0
+tokamax>=0.0.16,!=0.1.0
 transformers>=5.8.0
 uvloop
-qwix>=0.1.6
+qwix>=0.1.10
 coverage
 blobfile
 shortuuid

@@ -26,11 +26,11 @@ Run MaxText on single-host NVIDIA GPUs (e.g., A3 High/Mega). Includes Docker set
 Deploy to Google Kubernetes Engine (GKE) using Cluster Toolkit's `gcluster` CLI. Package and run multi-host JAX workloads with on-the-fly container builds.
 :::
 
-:::{grid-item-card} 🏗️ At scale with XPK (GKE)
+:::{grid-item-card} 🏗️ Legacy: At scale with XPK (GKE)
 :link: run_maxtext/run_maxtext_via_xpk
 :link-type: doc
 
-Deploy to Google Kubernetes Engine (GKE) using XPK. Orchestrate large-scale training jobs on TPU or GPU clusters with simple CLI commands.
+Deprecated. Retained for older deployments only. New GKE workloads should use Cluster Toolkit instead.
 :::
 
 :::{grid-item-card} 🌐 Multi-host via Pathways
@@ -53,6 +53,14 @@ Run tests and local development without Google Cloud dependencies (no `gcloud`, 
 
 Demonstrate fault-tolerant training with Pathways on GKE: lose a TPU slice mid-run and recover in-process from the last checkpoint, no job restart.
 :::
+
+:::{grid-item-card} 📸 In-memory snapshotting (GKE)
+:link: run_maxtext/run_maxtext_snapshotting
+:link-type: doc
+
+Run elastic training with in-memory snapshotting on GKE across pause/resume,
+replica resize, constant global batch size, and colocated Python data input.
+:::
 ::::
 
 ```{toctree}
@@ -67,4 +75,5 @@ run_maxtext/run_maxtext_via_xpk.md
 run_maxtext/run_maxtext_via_pathways.md
 run_maxtext/decoupled_mode.md
 run_maxtext/run_maxtext_elastic_training.md
+run_maxtext/run_maxtext_snapshotting.md
 ```

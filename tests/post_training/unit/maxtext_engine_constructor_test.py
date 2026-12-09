@@ -143,7 +143,7 @@ class MaxTextTrainingEngineConstructorTest(absltest.TestCase):
     mesh = _mesh(cfg)
     with jax.set_mesh(mesh):
       engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
-      before = [jnp.asarray(p) for p in _param_leaves(engine.model)]
+      before = [np.asarray(p) for p in _param_leaves(engine.model)]
       step_before = engine.train_step
 
       engine.fwd_bwd(_dummy_batch(cfg))
@@ -153,9 +153,9 @@ class MaxTextTrainingEngineConstructorTest(absltest.TestCase):
       self.assertGreater(grad_norm, 0.0, "gradients are identically zero")
 
       engine.update()
-      after = [jnp.asarray(p) for p in _param_leaves(engine.model)]
+      after = [np.asarray(p) for p in _param_leaves(engine.model)]
 
-    delta = max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(after, before))
+    delta = max(float(np.max(np.abs(a - b))) for a, b in zip(after, before))
     self.assertGreater(delta, 0.0, "update() did not change any parameter")
     self.assertEqual(engine.train_step, step_before + 1)
 

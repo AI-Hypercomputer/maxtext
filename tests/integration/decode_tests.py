@@ -22,11 +22,16 @@ import pytest
 from absl.testing import absltest
 from contextlib import redirect_stdout
 
+from maxtext.common.gcloud_stub import jetstream
 from maxtext.inference.decode import main as decode_main
 from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT
 from tests.utils.test_helpers import get_test_config_path, get_test_dataset_path, get_test_base_output_directory
 
 pytestmark = [pytest.mark.tpu_only, pytest.mark.external_serving, pytest.mark.integration_test]
+
+config_lib, _, _, _, _ = jetstream()
+if getattr(config_lib, "_IS_STUB", False):
+  pytest.skip("JetStream is not installed (stubbed)", allow_module_level=True)
 
 
 class DecodeTests(unittest.TestCase):
@@ -81,7 +86,7 @@ class DecodeTests(unittest.TestCase):
       "decode_sampling": [
           None,
           get_test_config_path(),
-          "base_output_directory=gs://runner-maxtext-logs",
+          f"base_output_directory={_base_output_directory}",
           "run_name=runner_test",
           f"load_parameters_path={GEMMA_2B_CKPT_PATH}",
           "per_device_batch_size=1",
@@ -99,7 +104,7 @@ class DecodeTests(unittest.TestCase):
       "deepseek32": [  # tests decode for deepseek3.2-671b full EP
           None,
           get_test_config_path(),
-          "base_output_directory=gs://runner-maxtext-logs",
+          f"base_output_directory={_base_output_directory}",
           "run_name=decode",
           "model_name=deepseek3.2-671b",
           "override_model_config=True",
@@ -110,7 +115,6 @@ class DecodeTests(unittest.TestCase):
           "base_emb_dim=128",
           "base_moe_mlp_dim=128",
           "tokenizer_type=huggingface",
-          f"hf_access_token={os.environ.get('HF_TOKEN', '')}",
           "tokenizer_path=deepseek-ai/DeepSeek-V3.2-Exp",
           "scan_layers=False",
           "attention=dot_product",
@@ -125,6 +129,10 @@ class DecodeTests(unittest.TestCase):
           "prompt=I love to",
       ],
   }
+  # Quantized KV cache only, in the cache layout used by the MLPerf inference scripts.
+  _MLPERF_CACHE_LAYOUT = ["prefill_cache_axis_order=0,2,1,3", "ar_cache_axis_order=0,2,1,3", "compute_axis_order=0,2,1,3"]
+  CONFIGS["int4_kv"] = CONFIGS["base"] + ["quantize_kvcache=True", "kv_quant_dtype=int4"] + _MLPERF_CACHE_LAYOUT
+  CONFIGS["fp8_kv"] = CONFIGS["base"] + ["quantize_kvcache=True", "kv_quant_dtype=fp8"] + _MLPERF_CACHE_LAYOUT
   SAMPLING_STRATEGY_CONFIG = {
       "greedy": [
           "decode_sampling_strategy=greedy",
@@ -160,6 +168,14 @@ class DecodeTests(unittest.TestCase):
     decode_main(DecodeTests.CONFIGS["int8"] + ["attention=dot_product"])
 
   @pytest.mark.tpu_only
+  def test_tpu_int4_kv(self):
+    decode_main(DecodeTests.CONFIGS["int4_kv"] + ["attention=dot_product"])
+
+  @pytest.mark.tpu_only
+  def test_tpu_fp8_kv(self):
+    decode_main(DecodeTests.CONFIGS["fp8_kv"] + ["attention=dot_product"])
+
+  @pytest.mark.tpu_only
   def test_tpu_pdb_lt_1(self):
     decode_main(DecodeTests.CONFIGS["pdb_lt_1"])
 
@@ -181,18 +197,14 @@ class DecodeTests(unittest.TestCase):
   def test_decode_weighted_sampling(self):
     config = DecodeTests.CONFIGS["decode_sampling"] + DecodeTests.SAMPLING_STRATEGY_CONFIG["weighted"]
     captured_out = run_decoding(config)
-    expected_output_pre_v7x = "Input `I love to` -> ` travel and I love to write"
-    expected_output_v7x = "Input `I love to` -> ` travel. I love to explore new places,"
-    assert (expected_output_pre_v7x in captured_out) or (expected_output_v7x in captured_out)
+    assert_matches_near_greedy_output(captured_out)
 
   @pytest.mark.tpu_only
   @pytest.mark.scheduled_only
   def test_decode_nucleus_sampling(self):
     config = DecodeTests.CONFIGS["decode_sampling"] + DecodeTests.SAMPLING_STRATEGY_CONFIG["nucleus"]
     captured_out = run_decoding(config)
-    expected_output_pre_v7x = "Input `I love to` -> ` travel and I love to write"
-    expected_output_v7x = "Input `I love to` -> ` travel. I love to explore new places,"
-    assert (expected_output_pre_v7x in captured_out) or (expected_output_v7x in captured_out)
+    assert_matches_near_greedy_output(captured_out)
 
   @pytest.mark.tpu_only
   @pytest.mark.scheduled_only
@@ -205,7 +217,6 @@ class DecodeTests(unittest.TestCase):
 
   @pytest.mark.tpu_only
   @pytest.mark.scheduled_only
-  @pytest.mark.skip(reason="Fail due to JAX upgrade, tracked in b/504459487.")
   def test_tpu_deepseek32(self):
     decode_main(DecodeTests.CONFIGS["deepseek32"])
 
@@ -216,6 +227,25 @@ def run_decoding(config):
     decode_main(config)
   captured_out = f.getvalue()
   return captured_out
+
+
+# Weighted sampling with temperature 1e-5 and nucleus sampling with p=0 both
+# degenerate to (near-)greedy decoding, but the argmax token can flip on
+# near-ties in bf16 depending on the TPU generation and numeric library versions
+# (e.g. ml_dtypes). Accept every known-good continuation; see b/590224742.
+NEAR_GREEDY_EXPECTED_OUTPUTS = (
+    # Original expected output (pre-v7x TPUs).
+    "Input `I love to` -> ` travel and I love to write",
+    # Added for v7x TPUs.
+    "Input `I love to` -> ` travel. I love to explore new places,",
+    # v6e CI since be91f97 (2026-11-24); root cause tracked in b/590224742.
+    "Input `I love to` -> ` travel. I love to explore new places and",
+)
+
+
+def assert_matches_near_greedy_output(captured_out):
+  matched = any(e in captured_out for e in NEAR_GREEDY_EXPECTED_OUTPUTS)
+  assert matched, f"Unexpected decode output: {captured_out!r}"
 
 
 if __name__ == "__main__":

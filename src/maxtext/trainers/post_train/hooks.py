@@ -35,17 +35,58 @@ from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
+from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
 
 
-class BaseTrainingHooks(TrainingHooks, abc.ABC):
+class GoodputTrainingHooks(TrainingHooks):
+  """Lightweight training hooks for recording Goodput step start times."""
+
+  def __init__(self, config, goodput_recorder):
+    self.config = config
+    self.goodput_recorder = goodput_recorder
+
+  @override
+  def on_train_start(self, train_ctx: peft_trainer.PeftTrainer):
+    """Called at the beginning of training."""
+    del train_ctx
+
+  @override
+  def on_train_end(self, train_ctx: peft_trainer.PeftTrainer):
+    """Called at the end of training."""
+    del train_ctx
+
+  @override
+  def on_train_step_start(self, train_ctx: peft_trainer.PeftTrainer):
+    """Called at the beginning of a training step."""
+    if self.config.enable_goodput_recording:
+      record_goodput(self.goodput_recorder, f"record_{GoodputEvent.STEP.value}_start_time", train_ctx.train_steps)
+
+  @override
+  def on_train_step_end(
+      self, train_ctx: peft_trainer.PeftTrainer, train_step: int, train_loss: float, step_time: float = 0.0
+  ):
+    """Called at the end of a training step."""
+    del train_ctx, train_step, train_loss, step_time
+
+  @override
+  def on_eval_step_start(self, train_ctx: peft_trainer.PeftTrainer):
+    """Called at the beginning of an evaluation step."""
+    del train_ctx
+
+  @override
+  def on_eval_step_end(self, train_ctx: peft_trainer.PeftTrainer, eval_loss: float):
+    """Called at the end of an evaluation step."""
+    del train_ctx, eval_loss
+
+
+class BaseTrainingHooks(GoodputTrainingHooks, abc.ABC):
   """Shared training hooks for post-training."""
 
   def __init__(self, config, mesh, learning_rate_schedule, goodput_recorder):
-    self.config = config
+    super().__init__(config, goodput_recorder)
     self.mesh = mesh
     self.metric_logger = MetricLogger(self.config, learning_rate_schedule)
-    self.goodput_recorder = goodput_recorder
     self.metadata = {}
     self.train_metadata = defaultdict(float)
     self.eval_metadata = defaultdict(float)
@@ -90,8 +131,7 @@ class BaseTrainingHooks(TrainingHooks, abc.ABC):
   @override
   def on_train_step_start(self, train_ctx: peft_trainer.PeftTrainer):
     """Called at the beginning of a training step."""
-    if self.config.enable_goodput_recording:
-      record_goodput(self.goodput_recorder, f"record_{GoodputEvent.STEP.value}_start_time", train_ctx.train_steps)
+    super().on_train_step_start(train_ctx)
 
     # Calculate the number of non-padded tokens in the batch
     self.train_metadata[train_ctx.train_steps] = {
@@ -162,7 +202,7 @@ class BaseTrainingHooks(TrainingHooks, abc.ABC):
         self.eval_metadata["eval_step_count"] != 0
     ), "BaseTrainingHooks.on_eval_step_start() must be called before BaseTrainingHooks.on_eval_step_end()"
 
-    avg_loss = eval_loss / self.eval_metadata["eval_step_count"]
+    avg_loss = eval_loss if self.eval_loss_is_preaveraged() else eval_loss / self.eval_metadata["eval_step_count"]
     metrics = {
         "scalar": {
             "eval/total_loss": eval_loss,
@@ -195,17 +235,62 @@ class BaseTrainingHooks(TrainingHooks, abc.ABC):
     if avg_loss <= self.config.target_eval_loss:
       raise exceptions.StopTraining(f"Target loss {self.config.target_eval_loss=} is achieved.")
 
+  def eval_loss_is_preaveraged(self) -> bool:
+    """Whether Tunix supplies a cross-batch weighted mean to the eval hook."""
+    return False
+
   @abc.abstractmethod
   def get_total_weights(self, batch) -> jax.Array:
     """Calculate the number of non-padded tokens in the batch."""
 
 
-class BaseDataHooks(DataHooks):
-  """Shared data hooks for post-training."""
+class _RestartableReorderedIterator:
+  """Applies the load-balanced context parallelism reorder to each batch of the wrapped iterator.
 
-  def __init__(self, config, mesh, goodput_recorder):
+  Tunix restarts a dataset by calling `iter()` on it, at the start of training and of every evaluation round, and
+  `MultiHostDataLoadIterator` rewinds in `__iter__`. Forwarding `iter()` keeps that behavior for wrapped iterators.
+  """
+
+  def __init__(self, reorder_fn, data_iterator):
+    self.reorder_fn = reorder_fn
+    self.data_iterator = data_iterator
+
+  def __iter__(self):
+    iter(self.data_iterator)
+    return self
+
+  def __next__(self):
+    return self.reorder_fn(next(self.data_iterator))
+
+
+class BaseDataHooks(DataHooks):
+  """Shared data hooks for post-training.
+
+  With `reorder_batches`, train and eval batches get the same load-balanced context parallelism reorder that
+  `setup_train_loop` applies in pre-training, whenever `max_utils.reordered_cp_size(config, mesh) > 1`.
+  """
+
+  def __init__(self, config, mesh, goodput_recorder, *, reorder_batches: bool = False):
     self.config = config
     self.train_data_iterator, self.eval_data_iterator = create_data_iterator(config, mesh)
+    reorder_cp_size = max_utils.reordered_cp_size(config, mesh) if reorder_batches else 1
+    if reorder_cp_size > 1:
+      reorder_strategy = max_utils.resolve_reorder_strategy(config)
+      max_logging.log(
+          f"Reordering post-training batches for CP size {reorder_cp_size} "
+          f"using {reorder_strategy} strategy in {config.shard_mode} mode"
+      )
+      reorder_fn = maxtext_utils.get_reorder_callable(
+          reorder_cp_size, config.shard_mode, reorder_strategy, config.hardware
+      )
+      if isinstance(self.train_data_iterator, list):
+        self.train_data_iterator = [
+            _RestartableReorderedIterator(reorder_fn, iterator) for iterator in self.train_data_iterator
+        ]
+      else:
+        self.train_data_iterator = _RestartableReorderedIterator(reorder_fn, self.train_data_iterator)
+      if self.eval_data_iterator is not None:
+        self.eval_data_iterator = _RestartableReorderedIterator(reorder_fn, self.eval_data_iterator)
     self.train_data_loader = DataLoader(config, mesh, self.train_data_iterator, goodput_recorder=goodput_recorder)
     self.train_batch = None
     self.eval_batch = None
@@ -215,9 +300,12 @@ class BaseDataHooks(DataHooks):
     """Loads the next batch of data for training."""
     try:
       self.train_batch = self.train_data_loader.load_next_batch()
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      max_logging.log(f"Exception in load_next_train_batch: {str(e)}")
-      self.train_batch = None
+    except exceptions.StopTraining as e:
+      if isinstance(e.__cause__ or e.__context__, StopIteration):
+        max_logging.log(f"Training data exhausted: {str(e)}")
+        self.train_batch = None
+      else:
+        raise
     return self.train_batch
 
   @override
@@ -232,7 +320,7 @@ class BaseDataHooks(DataHooks):
         self.eval_batch = None
       else:
         self.eval_batch = next(self.eval_data_iterator)
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      max_logging.log(f"Exception in load_next_eval_batch: {str(e)}")
+    except StopIteration as e:
+      max_logging.log(f"Evaluation data exhausted: {str(e)}")
       self.eval_batch = None
     return self.eval_batch

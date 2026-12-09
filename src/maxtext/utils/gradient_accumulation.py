@@ -14,13 +14,16 @@
 
 """Functions for gradient accumulation (GA)"""
 
+import functools
+
 import jax
 import jax.numpy as jnp
-from jax.experimental.xla_metadata import set_xla_metadata
 from jax.sharding import NamedSharding
 from flax import nnx
 
 from maxtext.common.common_types import ShardMode
+from maxtext.layers.moe import load_balance_updates_from_counts, resolve_vl_bias_update_rate
+from maxtext.utils import max_utils
 from maxtext.utils.sharding import maybe_shard_with_name
 
 
@@ -66,15 +69,47 @@ def gradient_accumulation_loss_and_grad(
 
   def _maybe_shard_with_name(inputs, sharding_names):
     """Wrapper of maybe_shard_with_name with fixed shard_mode"""
+    if sharding_names is jax.memory.Space.Device:
+      return inputs
     return maybe_shard_with_name(inputs, sharding_names, config.shard_mode, debug_sharding=config.debug_sharding)
 
   is_nnx = isinstance(model, nnx.Module)
+  enable_lora = bool(getattr(getattr(config, "lora", None), "enable_lora", False))  # jmp-waiver: SILENT_CONFIG_FALLBACK
+  train_param_type = getattr(nnx, "LoRAParam", nnx.Param) if enable_lora else nnx.Param
+
+  if is_nnx:
+    graphdef, params, rest = nnx.split(model, train_param_type, ...)
+  if config.parameter_memory_host_offload:
+    params_shardings = jax.tree_util.tree_map(
+        lambda x: x if x is jax.memory.Space.Device else x.with_memory_kind(kind="device"),
+        params_shardings,
+    )
+  if is_nnx and enable_lora and params_shardings is not None:
+    sh_lookup = {
+        p: (s.get_raw_value() if isinstance(s, nnx.Variable) else s)
+        for p, s in jax.tree_util.tree_leaves_with_path(
+            params_shardings,
+            is_leaf=lambda x: isinstance(x, (nnx.Variable, jax.sharding.Sharding)) or x is jax.memory.Space.Device,
+        )
+    }
+    params_shardings = jax.tree_util.tree_map_with_path(
+        lambda p, leaf: (
+            leaf.replace(sh_lookup.get(p, jax.memory.Space.Device))
+            if isinstance(leaf, nnx.Variable)
+            else sh_lookup.get(p, jax.memory.Space.Device)
+        ),
+        params,
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
 
   # For ZeRO-1 + GA, read the resolved "data" axis size from the mesh rather than
   # config.ici_data_parallelism, which may be -1 (auto-fill) and resolves to 1 when
   # FSDP already consumes every device — in which case data parallelism is not active.
-  param_mesh = jax.tree.leaves(params_shardings)[0].mesh
-  data_parallel_active = config.shard_mode == ShardMode.EXPLICIT and param_mesh.shape.get("data", 1) > 1
+  mesh_leaves = [s.mesh for s in jax.tree.leaves(params_shardings) if hasattr(s, "mesh")]
+  param_mesh = mesh_leaves[0] if mesh_leaves else getattr(model, "mesh", None)
+  data_parallel_active = (
+      config.shard_mode == ShardMode.EXPLICIT and param_mesh is not None and param_mesh.shape.get("data", 1) > 1
+  )
   if data_parallel_active:
     # reduced/unreduced PartitionSpecs are rejected inside a jax.lax.scan carry: scan
     # traces its body against an AbstractMesh whose axis types are all Auto, and the
@@ -85,8 +120,8 @@ def gradient_accumulation_loss_and_grad(
   else:
     ga_params_shardings = grad_shardings = params_shardings
 
-  if is_nnx:
-    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+  if config.parameter_memory_host_offload:
+    params = jax.device_put(params, params_shardings)
 
   # When using Zero-1 optimizer sharding, cast params to lower precision and apply sharding constraints
   # so that all-gather is done once in the lower precision before the gradient accumulation loop
@@ -102,24 +137,41 @@ def gradient_accumulation_loss_and_grad(
     ga_params = params
 
   ga_params = jax.tree.map(_maybe_shard_with_name, ga_params, ga_params_shardings)
+
+  # Under manual GA, _loss_fn returns the token-summed xent (plus aux terms scaled by the microbatch token count), so
+  # differentiating it directly seeds the backward pass with 1 where the GA=1 loss (xent_sum / W) seeds it with 1/W.
+  # Every backward cotangent is then about W times its GA=1 value. A static (fixed-range) fp8 calibration of the
+  # backward cotangents (e.g. bwd_quantization_calibration_method=fixed,0.01) is sized for the GA=1 magnitude and
+  # saturates, which distorts the gradient. Scale the differentiated loss by 1/S, with S the static global-batch
+  # token capacity, so the cotangents carry the GA=1 magnitude, and fold S back into the final division below.
+  # The accumulated gradient is mathematically unchanged: sum_i grad(L_i) / W.
+  use_tunix_ga = getattr(config, "use_tunix_gradient_accumulation", False)
+  logical_batch = getattr(config, "logical_global_batch_size_to_train_on", None)
+  batch_size = logical_batch if isinstance(logical_batch, int) else getattr(config, "global_batch_size_to_train_on", 0)
+  token_capacity = batch_size * getattr(config, "max_target_length", 0)
+  loss_scale = 1.0 / float(token_capacity) if (token_capacity > 0 and not use_tunix_ga) else 1.0
+
+  # functools.wraps keeps _loss_fn's signature visible, which nnx.value_and_grad needs to resolve is_train=.
+  @functools.wraps(_loss_fn)
+  def _scaled_loss_fn(*args, **kwargs):
+    loss, aux = _loss_fn(*args, **kwargs)
+    return loss * loss_scale, aux
+
   if is_nnx:
-    grad_func = nnx.value_and_grad(_loss_fn, argnums=0, has_aux=True)
+    grad_func = nnx.value_and_grad(_scaled_loss_fn, argnums=nnx.DiffState(0, train_param_type), has_aux=True)
   else:
-    grad_func = jax.value_and_grad(_loss_fn, argnums=4, has_aux=True)
+    grad_func = jax.value_and_grad(_scaled_loss_fn, argnums=4, has_aux=True)
 
   def accumulate_gradient(acc_grad_and_loss, data):
     ga_params = acc_grad_and_loss["ga_params"]
-    # Scope double-buffering to model scans, not the enclosing gradient accumulation scan.
-    # This metadata only affects XLA:GPU; see https://github.com/openxla/xla/pull/43468.
-    # Enable it with JAX_OPTIMIZATION_LEVEL=O1 and
-    # XLA_FLAGS="--xla_gpu_enable_while_loop_unrolling=WHILE_LOOP_UNROLLING_MANUAL_UNROLL".
+    loop_unroll_ctx = max_utils.model_loop_unroll_context(config)
     if is_nnx:
       # Reconstruct the model using the fixed parameters (ga_params)
       # and the advancing non-parameter state (RNGs) from the carry.
       local_model = nnx.merge(graphdef, ga_params, acc_grad_and_loss["rest_state"], copy=True)
-      with set_xla_metadata(_xla_loop_unroll_strategy="double-buffer"):
+      with loop_unroll_ctx:
         (_, aux), cur_batch_gradient = grad_func(local_model, config, data, None, None, is_train=True)
-      _, _, next_rest_state = nnx.split(local_model, nnx.Param, ...)
+      _, _, next_rest_state = nnx.split(local_model, train_param_type, ...)
       acc_grad_and_loss["rest_state"] = next_rest_state
     else:
       rng = (
@@ -127,7 +179,7 @@ def gradient_accumulation_loss_and_grad(
           if dropout_rng is not None
           else None
       )
-      with set_xla_metadata(_xla_loop_unroll_strategy="double-buffer"):
+      with loop_unroll_ctx:
         (_, aux), cur_batch_gradient = grad_func(model, config, data, rng, ga_params, is_train=True)
     acc_grad_and_loss["loss"] += aux["xent_sum"] + aux.get("dpo_loss", 0.0)
     acc_grad_and_loss["moe_lb_loss"] += aux["moe_lb_loss"]
@@ -176,17 +228,65 @@ def gradient_accumulation_loss_and_grad(
     # Mark the gradients unreduced over the "data" axis now that we're outside the
     # scan; this triggers the cross-replica all-reduce. The annotation can't live in
     # the scan carry (see above), so it's applied here instead.
-    unreduced_shardings = jax.tree.map(update_sharding_for_unreduced, params_shardings)
+    unreduced_shardings = jax.tree.map(
+        lambda s: s if s is jax.memory.Space.Device else update_sharding_for_unreduced(s), params_shardings
+    )
     raw_grads = jax.tree.map(_maybe_shard_with_name, raw_grads, unreduced_shardings)
   raw_grads = jax.tree.map(_maybe_shard_with_name, raw_grads, params_shardings)
-  divisor = (
-      config.gradient_accumulation_steps if getattr(config, "use_tunix_gradient_accumulation", False) else denominator
-  )
+  divisor = config.gradient_accumulation_steps if use_tunix_ga else denominator * loss_scale
   raw_grads = jax.tree_util.tree_map(
-      lambda arr: jnp.where(has_weights, arr / divisor, jnp.zeros_like(arr)),
+      lambda arr: jnp.where(has_weights, (arr / divisor).astype(arr.dtype), jnp.zeros_like(arr)),
       raw_grads,
   )
+  scanned_aux = aux
   aux = jax.tree.map(lambda x: jnp.sum(x, axis=0), aux)  # pytype: disable=module-attr
+  # The auxiliary losses are per-microbatch means; the step's value is their mean over microbatches (as in `loss`
+  # above), not their sum, so the logged learning/{moe_lb,indexer,mtp}_loss match GA=1.
+  for key in ("moe_lb_loss", "indexer_loss", "mtp_loss"):
+    if key in aux:
+      aux[key] = aux[key] / config.gradient_accumulation_steps
+  text_bias_rate = float(getattr(config, "routed_bias_update_rate", 0.0))
+  vl_rate = resolve_vl_bias_update_rate(config)
+  if getattr(config, "routed_bias", False) and (text_bias_rate > 0.0 or vl_rate > 0.0):
+    # RoutedMoE emits raw per-microbatch int32 expert counts when gradient_accumulation_steps > 1;
+    # convert the counts summed across microbatches into a single full-batch sign() update.
+    def finalize_bias(counts, rate=text_bias_rate):
+      if isinstance(counts, jax.Array) and jnp.issubdtype(counts.dtype, jnp.integer):
+        return load_balance_updates_from_counts(counts, config.num_experts, rate)
+      return counts
+
+    if text_bias_rate > 0.0:
+      for key in ("moe_bias_updates", "mtp_moe_bias_updates"):
+        if aux.get(key) is not None:
+          aux[key] = jax.tree.map(finalize_bias, aux[key])
+    if "intermediate_outputs" in aux:
+
+      def _finalize_intermediate_leaf(path, val):
+        # nnx.Intermediate sows 1-tuples (counts,), so path[-1] is SequenceKey(idx=0); inspect all dict keys on path.
+        keys = {getattr(k, "key", getattr(k, "name", None)) for k in path}
+        if "moe_bias_vl_updates" in keys and vl_rate > 0.0:
+          return finalize_bias(val, vl_rate)
+        if "moe_bias_updates" in keys and text_bias_rate > 0.0:
+          return finalize_bias(val, text_bias_rate)
+        return val
+
+      aux["intermediate_outputs"] = jax.tree_util.tree_map_with_path(
+          _finalize_intermediate_leaf,
+          aux["intermediate_outputs"],
+      )
+  if "te_moe_capacity_overflow" in scanned_aux:
+    aux["te_moe_capacity_overflow"] = jnp.any(scanned_aux["te_moe_capacity_overflow"], axis=0)
+    aux["te_moe_max_total_recv_tokens"] = jnp.max(scanned_aux["te_moe_max_total_recv_tokens"], axis=0)
+    aux["te_moe_recv_capacity_per_rank"] = jnp.min(scanned_aux["te_moe_recv_capacity_per_rank"], axis=0)
+  if "moe_required_rbf" in scanned_aux:
+    # log_required_ragged_buffer_factor probe: the step needs the largest factor over microbatches.
+    aux["moe_required_rbf"] = jnp.max(scanned_aux["moe_required_rbf"], axis=0)
+  if "moe_max_load_ratio" in scanned_aux:
+    aux["moe_max_load_ratio"] = jnp.max(scanned_aux["moe_max_load_ratio"], axis=0)
+    aux["moe_max_load_ratio_mean"] = jnp.mean(scanned_aux["moe_max_load_ratio_mean"], axis=0)
+  if "moe_dropped_frac" in scanned_aux:
+    # Per-layer fractions of equally sized microbatches: the step's fraction is their mean, not their sum.
+    aux["moe_dropped_frac"] = jnp.mean(scanned_aux["moe_dropped_frac"], axis=0)
 
   if is_nnx:
     nnx.update(model, grad_and_loss["rest_state"])

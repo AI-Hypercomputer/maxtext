@@ -63,10 +63,29 @@ You can enable quantization in MaxText by setting flags in your configuration fi
 The primary flags to control quantization are:
 
 - `use_qwix_quantization`: A boolean flag.
+
   - Set to `True` to enable quantization using the Qwix library.
   - Set to `False` (or omit) to use the AQT library (deprecated) if `quantization` is set.
+
 - `quantization`: A string that specifies the type of quantization to apply. The accepted values depend on whether you are using Qwix or legacy AQT.
+
 - `quantization_calibration_method`: The calibration method for weights and activations (e.g., `"absmax"`). This is mainly for Qwix.
+
+- `quantize_router_proj` (default: `True` for backward compatibility): Applicable when `use_qwix_quantization=True` and `quantization` is set; ignored otherwise. (1) If enabled, quantizes the MoE router (gate) projection matmul. (2) Set to `False` to keep the router projection unquantized across all quantization schemes (e.g., `fp8_full`, `int8`).
+
+  - Enabling this together with `float32_gate_logits=True` is rejected at config init, because the fp32 cast on the gate operands would be undone by requantization at the projection matmul — see [MoE configuration](moe_configuration.md) for the full rationale.
+
+- `quantize_mtp` (default: `False`): Applicable when `use_qwix_quantization=True` and `quantization` is set; ignored otherwise. If enabled, quantizes the Multi-Token Prediction (MTP) block. Requires `mtp_num_layers > 0` and `quantization='fp8_full'`.
+
+- `quantize_logits_proj` (default: `False`): Applicable when `use_qwix_quantization=True` and `quantization` is set; ignored otherwise. If enabled, quantizes the output logits (`logits_dense`) projection matmul. Requires `logits_via_embedding=False` (un-tied embeddings) and `quantization='fp8_full'`.
+
+  - `logits_proj_quant_calibration_method` (default: `""`): Calibration method for the logits projection. If empty (default), inherits `weight_quantization_calibration_method` and `act_quantization_calibration_method`. Set to e.g. `'absmax'` to force absmax calibration.
+
+  - `logits_proj_bwd_quant_calibration_method` (default: `""`): Backward (gradient) calibration method for the logits projection, applied to both the activation-gradient and weight-gradient arms. If empty (default), inherits `bwd_quantization_calibration_method` and `drhs_grad_quantization_calibration_method`. Set to e.g. `'absmax'` to force absmax calibration.
+
+  - Enabling this together with `logits_dot_in_fp32=True` is rejected at config init, because the fp32 cast on the logits operands would be undone by requantization at the projection matmul.
+
+  - MTP has no output head of its own — it reuses the shared `logits_dense` via `apply_output_head`. This flag therefore also quantizes the MTP logits projection, independently of `quantize_mtp`.
 
 ### Qwix Quantization (Recommended)
 
@@ -186,3 +205,99 @@ For this specific case, we derived our training duration from the MLPerf 405B be
 ### Performance Sensitivity
 
 Please note that the FP8 benefits are highly sensitive to model parameters, the efficiency of the BF16 baseline, and hardware utilization; consequently, results will vary when this recipe is applied to other models. Any variance in these factors shifts the ratio of compute-bound to memory-bound operations, directly altering the potential gains.
+
+## Quantized Weight All-Gather (Weight QAG) for GMM
+
+In MoE models, expert weights represent a substantial memory and communication footprint under Fully Sharded Data Parallelism (FSDP). When expert weights are sharded across FSDP ranks, MaxText supports **Quantized Weight All-Gather (Weight QAG)** to quantize weights before gathering them across the FSDP mesh axis and passing to the Grouped Matrix Multiplication (GMM) kernel, reducing inter-chip weight communication volume proportionally to the quantized width (2x for FP8 weights gathered in place of BF16).
+
+```
+quantize weights -> FSDP all-gather -> GMM
+```
+
+### Mechanism
+
+1. **Pre-Gather Quantization**: Each FSDP shard quantizes its local weight slice from the model dtype (e.g. BF16) to the quantized dtype (e.g. FP8).
+2. **FSDP All-Gather**: Gathers the quantized byte payloads across the FSDP axis, shrinking communication volume by the compression ratio compared to gathering in the model dtype.
+3. **GMM Forward**: The gathered quantized weights are consumed directly by the grouped GEMM kernel without re-quantization.
+4. **Backward Pass**: In the backward pass, gradients w.r.t. weights (`drhs`) are computed and reduce-scattered back across the FSDP ranks.
+
+### Usage & Requirements
+
+Weight QAG is triggered when an MoE FSDP sharding strategy is combined with quantization.
+
+Requirements:
+
+- Either `shard_embed_moe_on_fsdp=True` (gathers `embed_moe`: dim 1 of `wi`, dim 2 of `wo`) or `shard_exp_on_fsdp=True` (gathers the expert dim 0). See [MoE Configuration](moe_configuration.md).
+- `quantization=fp8_full` with `use_qwix_quantization=True` and `sparse_matmul=True`.
+- `use_tokamax_gmm=True`; otherwise it falls back to the XLA all-gather.
+- `prefetch_fsdp_weights=False`.
+- Weight calibration that gives every shard the same scale, via `weight_quantization_calibration_method`:
+  - Static: starting with `fixed`. Always one per-tensor scale.
+
+  - Dynamic: exactly `absmax`, taken over the whole weight (before the layer scan for scanned DeepSeek layers, per layer otherwise). `moe_weight_quantization_granularity` (used only with `absmax`) sets its shape for an `[E, K, N]` weight:
+
+    - `per_channel` (default): `[1, 1, N]` over all experts. The non-QWAG GMM also uses `[1, 1, N]`, but per expert-parallel shard.
+    - `per_tensor`: `[1, 1, 1]`.
+    - `per_expert_channel`: `[E, 1, N]`. Requires `use_gmm_v2=True`; not supported with `moe_flat_fsdp_weights` or `use_ring_of_experts`.
+
+    `use_batch_split_schedule`, `num_moe_emb_chunks > 0` and `moe_use_fused_gmm3d` are not supported. Since `absmax` is the default, `shard_exp_on_fsdp` with `fp8_full` and `use_tokamax_gmm=True` now uses dynamic QWAG instead of the XLA all-gather unless a `fixed` calibration is set.
+
+  - Other methods (`absmax,<scale>`, `rms`, `minmax`) are not supported for Weight QAG: `shard_embed_moe_on_fsdp` rejects them, and `shard_exp_on_fsdp` falls back to an XLA all-gather of the unquantized weights.
+
+## Token Quantized All-Gather Pipeline for MoE Ring of Experts
+
+In Expert Parallelism (EP) sharding and Ring of Experts (`use_ring_of_experts=True`), MaxText provides the option to quantize token activations prior to the All-Gather across the EP mesh axis, reducing inter-chip communication volume proportionally to the quantized width (2x for FP8 activations gathered in place of BF16).
+
+Along with quantized token all-gather, MaxText defines the entire **quantized token execution pipeline** to reduce re-quantization overhead:
+
+```
+quantize token -> EP all-gather -> sort -> GMM
+```
+
+### Quantization Pipeline
+
+1. **Quantize Token**: Activations are quantized from the model dtype (e.g. BF16) to the quantized dtype (e.g. FP8).
+2. **EP All-Gather**: Gathers the quantized byte payloads across the EP mesh axis, shrinking inter-chip bandwidth by the compression ratio. With `absmax` calibration, the per-token scales are all-gathered alongside the payloads.
+3. **Sort**: Token sorting (default or ragged sort) operates directly on the raw quantized payloads without dequantizing to float. With `absmax` calibration, each per-token scale is permuted with its token.
+4. **GMM**: Tokamax GMM v2 computes directly on the quantized activations and weights, and scales accumulated outputs back to model dtype.
+5. **Backward TGMM**: Receives cached pre-quantized activations directly from the forward pass, avoiding re-quantization.
+
+### Usage & Requirements
+
+Flag: `moe_quantize_token_all_gather=true`
+
+Requirements:
+
+- `use_ring_of_experts=True`: Inherent architectural requirements.
+- `use_gmm_v2=True`: Tokamax GMM v2 grouped GEMM backend.
+- Static or dynamic per-token calibration for activations: e.g. `act_quantization_calibration_method="fixed,-224,224"` or `act_quantization_calibration_method="absmax"`.
+
+## Quantized Ragged All-to-All for MoE Expert Parallelism
+
+With standard Expert Parallelism (`use_ring_of_experts=False`), each MoE layer executes four `ragged_all_to_all` collectives across the EP mesh axis: Token Dispatch and Token Combine in both forward and backward passes. MaxText allows each collective to be quantized to FP8 independently, halving the collective value payload from BF16 to FP8 and dequantizing back to model dtype immediately after receive.
+
+### Collective Legs & Flags
+
+```text
+Forward:   x ───(1) Token Dispatch fwd ──► gmm ───(2) Token Combine fwd ──► y
+Backward: dx ◄──(4) Token Dispatch bwd ─── gmm ◄──(3) Token Combine bwd ─── dy
+```
+
+All four flags default to `""` (unquantized BF16):
+
+- **Token Dispatch forward (leg 1)**: `moe_quantize_dispatch_fwd_method` (default FP8 format: `e4m3`)
+- **Token Combine forward (leg 2)**: `moe_quantize_combine_fwd_method` (default FP8 format: `e4m3`)
+- **Token Combine backward (leg 3)**: `moe_quantize_combine_bwd_method` (default FP8 format: `e5m2`; also supports Ring of Experts backward all-gather when `use_ring_of_experts=True`)
+- **Token Dispatch backward (leg 4)**: `moe_quantize_dispatch_bwd_method` (default FP8 format: `e5m2`)
+
+### Scaling Modes
+
+Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
+
+- `rowwise`: Dynamic per-token f32 `absmax` scaling. Sends two `ragged_all_to_all` collectives on the same routing offsets—FP8 values (`[rows, H]`) and per-token f32 scales (`[rows]`).
+- `fixed,<bound>`: Static scaling (`scale = bound / qmax`, clipping inputs to `[-bound, bound]`). Sends a single FP8 `ragged_all_to_all` (`[rows, H]`) with no dynamic reduction and no scale collective. Bounds must be positive finite floats tuned per leg. Backward-leg bounds (legs 3 and 4, and the Ring of Experts combine backward) are absolute cotangent magnitudes that depend on loss normalization (global batch size, sequence length and `gradient_accumulation_steps`; manual gradient accumulation differentiates the unnormalized `xent_sum`, scaling cotangents by the token count per step), so retune them when those change. With E5M2 (about 30 binades of normal range), generous backward bounds lose almost no precision while avoiding silent clipping.
+
+### Requirements
+
+- `use_ring_of_experts=False` (except `moe_quantize_combine_bwd_method`, which also supports `rowwise` and `fixed,<bound>`, with the same optional `@<format>`, under `use_ring_of_experts=True`).
+- `sparse_matmul=True` and `te_moe_block=False`.

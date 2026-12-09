@@ -139,9 +139,10 @@ def main_kernel(
       grid=(num_cores,),
       core_axis_name=(core_axis_name, subcore_axis_name),
       dimension_semantics=(pltpu.PARALLEL,),
+      _explicit_indices=True,
   )
-  def inner_kernel():
-    core_id = pl.program_id(0)
+  def inner_kernel(step: pltpu.PipelineStep):
+    core_id = step.index[0]
     row_partition_size = in_hbm_ref.shape[0] // num_row_partitions
     row_partition_id = core_id // num_column_partitions
     col_partition_id = core_id % num_column_partitions
@@ -355,7 +356,7 @@ def main_kernel(
               send_sem,
           ).wait()
 
-  inner_kernel()
+  inner_kernel()  # pylint: disable=no-value-for-parameter
 
 
 def _preprocess(
@@ -467,7 +468,7 @@ def ragged_gather_reduce(
 
   # Guard against eager initialization on non-TPU hardware (e.g. during CPU tests).
   # pltpu.get_tpu_info() expects TPU hardware and will crash if executed on CPU.
-  if enforce_fallback or jax.devices()[0].platform != "tpu":
+  if enforce_fallback or not pltpu.is_tpu_device():
     return _fallback_implementation(x, indices, topk_weights, valid_rows_mask, reduce_group_size)
 
   sc_info = pltpu.get_tpu_info().sparse_core
@@ -544,7 +545,7 @@ def ragged_gather_reduce(
   )
   # Each output row from `main_kernel` will be of type float32, and then
   # casted to the input dtype when doing the filter operation.
-  out = pl.kernel(  # pytype: disable=wrong-keyword-args
+  out = pl.kernel(
       functools.partial(
           main_kernel,
           core_axis_name=vector_mesh.core_axis_name,
@@ -559,7 +560,6 @@ def ragged_gather_reduce(
       compiler_params=pltpu.CompilerParams(
           use_tc_tiling_on_sc=True,
           disable_bounds_checks=True,
-          needs_layout_passes=False,
       ),
       cost_estimate=get_cost_estimate(
           padded_input_size=padded_input_size,

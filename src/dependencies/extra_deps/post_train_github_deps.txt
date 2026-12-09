@@ -1,3 +1,3 @@
-google-tunix @ https://github.com/google/tunix/archive/1b0e3c5e89058d4dddf0ec68ae8be06c127f68ac.zip
-tpu-inference @ https://github.com/vllm-project/tpu-inference/archive/b67ae5f8f234fd559cf4b376840e7bb9ae6d3275.zip
-vllm @ git+https://github.com/vllm-project/vllm@d626108b1841888ec90aced33367149a6bbc7e4b
+google-tunix @ https://github.com/google/tunix/archive/21fa70f92aadd966cea68efcb73c9786710b8c46.zip
+tpu-inference @ https://github.com/vllm-project/tpu-inference/archive/56fa4c6069837a6937303a9aff37736aa7c4c39c.zip
+vllm @ git+https://github.com/vllm-project/vllm@4a1620a09aba0cd771a186b81e973707c0ecbb07

@@ -22,7 +22,6 @@ from jax.ad_checkpoint import checkpoint_name
 from maxtext.common.common_types import Config
 from maxtext.layers import initializers as max_initializers
 from maxtext.layers import moe
-from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.layers.attentions import Attention
@@ -239,7 +238,11 @@ class Qwen3CustomMoeDecoderLayer(AttentionWithNorm):
     )
 
     attention_lnx = self.latent_norm(attention_lnx, out_sharding=self.out_sharding)
-    mlp_lnx, load_balance_loss, _ = self.moe_block(attention_lnx, out_sharding=self.out_sharding)
+    mlp_lnx, load_balance_loss, _ = self.moe_block(
+        attention_lnx,
+        out_sharding=self.out_sharding,
+        token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
+    )
     mlp_lnx = self._maybe_shard_with_logical(mlp_lnx, self.activation_axis_names)
 
     if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
@@ -256,9 +259,3 @@ class Qwen3CustomMoeDecoderLayer(AttentionWithNorm):
       return layer_output, None
     else:
       return layer_output, kv_cache
-
-
-Qwen3CustomMoeDecoderLayerToLinen = nnx_wrappers.to_linen_class(
-    Qwen3CustomMoeDecoderLayer,
-    base_metadata_fn=max_initializers.variable_to_logically_partitioned,
-)

@@ -15,11 +15,13 @@
 # pytype: skip-file
 """Pydantic-based configuration management for MaxText."""
 import ast
+import copy
+import json
 import logging
 import os
 import sys
 from typing import Any
-import copy
+import warnings
 
 # Disable dill to avoid conflict with gfile (dill requires buffering=0, which gfile forbids)
 os.environ["HF_DATASETS_DISABLE_DILL"] = "1"
@@ -28,23 +30,28 @@ import jax
 import jax.numpy as jnp
 
 import omegaconf
+import yaml
 
 from maxtext.configs import pyconfig_deprecated
-from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR, MAXTEXT_ASSETS_ROOT, HF_IDS, MAXTEXT_PKG_DIR
+from maxtext.utils.globals import DEFAULT_TOKENIZER_PATH, MAXTEXT_CONFIGS_DIR, HF_IDS, MAXTEXT_PKG_DIR
 from maxtext.common.common_types import DecoderBlockType, ShardMode
 from maxtext.configs import types
 from maxtext.inference.inference_utils import str2bool
+from maxtext.utils import globals as maxtext_globals
 from maxtext.utils import max_utils
 from maxtext.utils import max_logging
 
 logger = logging.getLogger(__name__)
 
 _BASE_CONFIG_ATTR = "base_config"
+_CONFIGS_MODULE_DIR = os.path.dirname(os.path.realpath(__file__))
+_DEFAULT_CONFIGS_DIR = _CONFIGS_MODULE_DIR
+_SKIP_WARNING_PREFIXES = tuple(dict.fromkeys((os.path.dirname(os.path.abspath(__file__)), _CONFIGS_MODULE_DIR)))
 _MAX_PREFIX = "M_"
 _yaml_types_to_parser = {str: str, int: int, float: float, bool: str2bool}
 
 # Don't log the following keys.
-KEYS_NO_LOGGING = ("hf_access_token",)
+KEYS_NO_LOGGING = maxtext_globals.KEYS_NO_LOGGING
 
 # Module paths to their default config file (relative to MAXTEXT_CONFIGS_DIR).
 _CONFIG_FILE_MAPPING: dict[str, str] = {
@@ -89,7 +96,7 @@ def _resolve_or_infer_config(argv: list[str] | None = None, **kwargs) -> tuple[s
   # if passing at least two arguments via list (no kwargs), then we have to specify
   # first one as either "" or python script like train_rl.py or train.py
   # the second argument is the yaml file
-  if len(argv) >= 2 and argv[1].endswith(".yml"):
+  if len(argv) >= 2 and argv[1].lower().endswith((".yml", ".yaml")):
     return resolve_config_path(argv[1]), argv[2:]
   module = _module_from_path(argv[0]) if len(argv) > 0 else None
   if module not in _CONFIG_FILE_MAPPING:
@@ -203,6 +210,34 @@ def _load_config(config_name: str) -> omegaconf.DictConfig:
   return cfg
 
 
+def _get_child_yaml_keys(config_name: str) -> set[str]:
+  """Returns keys explicitly defined in child/custom YAML files (excluding root base.yml)."""
+  if os.path.realpath(config_name) == os.path.realpath(os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")):
+    return set()
+  cfg = omegaconf.OmegaConf.load(config_name)
+  keys = set(cfg.keys()) - {_BASE_CONFIG_ATTR}
+  if _BASE_CONFIG_ATTR in cfg:
+    base_path = cfg[_BASE_CONFIG_ATTR]
+    if not os.path.isabs(base_path):
+      loaded_parent = os.path.join(os.path.dirname(config_name), base_path)
+      if not os.path.isfile(loaded_parent):
+        loaded_parent = os.path.join(MAXTEXT_CONFIGS_DIR, base_path)
+    else:
+      loaded_parent = base_path
+    keys |= _get_child_yaml_keys(loaded_parent)
+  return keys
+
+
+def _is_running_in_test() -> bool:
+  """Returns True when running inside a test runner or when MAXTEXT_TEST_DISABLE_GOODPUT=1 is set."""
+  if "pytest" in sys.modules or "unittest.__main__" in sys.modules:
+    return True
+  if os.environ.get("MAXTEXT_TEST_DISABLE_GOODPUT") == "1":
+    return True
+  main_file = getattr(sys.modules.get("__main__"), "__file__", None) or (sys.argv[0] if sys.argv else "")
+  return os.path.basename(main_file).endswith(("_test.py", "_tests.py"))
+
+
 def _tuples_to_lists(l: list | tuple | Any) -> list | Any:
   """Recursively converts nested tuples to lists for Pydantic compatibility."""
   return [_tuples_to_lists(x) for x in l] if isinstance(l, (list, tuple)) else l
@@ -283,7 +318,13 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
         new_value = [new_value]
 
     # Coerce string/tuple inputs for list[str] configuration fields into Python lists.
-    if key in ("train_data_columns", "eval_data_columns", "trainable_parameters_mask", "adamw_mask"):
+    if key in (
+        "train_data_columns",
+        "eval_data_columns",
+        "trainable_parameters_mask",
+        "adamw_mask",
+        "student_params_to_update",
+    ):
       new_value = _coerce_to_list(new_value)
 
     # An empty value provided in the configuration is treated as None
@@ -305,14 +346,26 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
     if key == "run_name" and new_value is None:
       new_value = ""
 
-    if key in ("dump_hlo_local_module_name", "dump_hlo_module_name") and new_value is None:
+    if (
+        key
+        in (
+            "dump_hlo_local_module_name",
+            "dump_hlo_module_name",
+            "load_parameters_path",
+            "load_full_state_path",
+        )
+        and new_value is None
+    ):
       new_value = ""
 
     if key == "tokenizer_path" and new_value is None:
       try:
-        new_value = HF_IDS[raw_keys["model_name"]]
+        model_name = raw_keys.get("model_name", "default")
+        new_value = HF_IDS[model_name]
+        if model_name != "default":
+          pydantic_kwargs["_auto_hf_tokenizer"] = True
       except KeyError:
-        new_value = os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers/tokenizer.llama2")
+        new_value = DEFAULT_TOKENIZER_PATH
         max_logging.warning(
             "tokenizer_path not found in HF_IDS in maxtext/src/maxtext/utils/globals.py. \
           Using the default src/maxtext/assets/tokenizers/tokenizer.llama2 instead. \
@@ -320,6 +373,9 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
         )
 
     pydantic_kwargs[key] = new_value
+
+  if pydantic_kwargs.pop("_auto_hf_tokenizer", False):
+    pydantic_kwargs["tokenizer_type"] = "huggingface"
 
   return pydantic_kwargs
 
@@ -337,10 +393,16 @@ class HyperParameters:
     final_dict["dtype"] = jnp.dtype(final_dict["dtype"])
     final_dict["grad_dtype"] = jnp.dtype(final_dict["grad_dtype"])
     final_dict["weight_dtype"] = jnp.dtype(final_dict["weight_dtype"])
+    final_dict["rollout_weight_dtype"] = (
+        final_dict["weight_dtype"]
+        if not final_dict["rollout_weight_dtype"]
+        else jnp.dtype(final_dict["rollout_weight_dtype"])
+    )
     final_dict["mu_dtype"] = (
         final_dict["weight_dtype"] if not final_dict["mu_dtype"] else jnp.dtype(final_dict["mu_dtype"])
     )
     final_dict["logical_axis_rules"] = _lists_to_tuples(final_dict["logical_axis_rules"])
+    final_dict["logical_axis_rules_for_eval"] = _lists_to_tuples(final_dict["logical_axis_rules_for_eval"])
     final_dict["data_sharding"] = _lists_to_tuples(final_dict["data_sharding"])
 
     final_dict["decoder_block"] = DecoderBlockType(final_dict["decoder_block"])
@@ -374,6 +436,25 @@ class HyperParameters:
   def get_keys(self) -> dict[str, Any]:
     """Returns the configuration as a flat dictionary for backward compatibility."""
     return self._flat_config
+
+  def replace(self, **updates: Any) -> "HyperParameters":
+    """Returns a copy with `updates` applied verbatim.
+
+    Validation and derived fields are not recomputed, so callers must pass consistent values for every field they
+    change (e.g. both a batch size and the global batch sizes derived from it). In particular, changing `run_name`
+    keeps the paths derived from the old one: `checkpoint_dir`, `metrics_dir`, `tensorboard_dir`,
+    `managed_mldiagnostics_dir`, `mllog_file`, `dump_hlo_gcs_dir` and `dump_jaxpr_gcs_dir`. Only the data-replica
+    checks (`DatasetGeneral.validate_data_replica_index`) are re-run.
+
+    Raises:
+      ValueError: If a key is not a config field, or the data-replica fields are inconsistent.
+    """
+    unknown = sorted(set(updates) - set(type(self._pydantic_config).model_fields))
+    if unknown:
+      raise ValueError(f"Unknown config fields: {unknown}.")
+    pydantic_config = self._pydantic_config.model_copy(update=updates, deep=True)
+    pydantic_config.validate_data_replica_index()
+    return HyperParameters(pydantic_config)
 
 
 def _handle_config_exception(e: Exception):
@@ -427,6 +508,124 @@ def initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] =
     raise e
 
 
+def resolve_model_config_path(config_path: str, model_name: str, configs_dir: str | None = None) -> tuple[str, bool]:
+  """Resolves `<model_name>.yml` across active `models/` and fallback `models/deprecated/`.
+
+  Returns:
+    A `(resolved_path, is_deprecated)` tuple. Active `models/` directories take
+    precedence over `models/deprecated/` directories. When no file exists on
+    disk, returns the default package `models/<model_name>.yml` path with
+    `is_deprecated=False`.
+  """
+  pkg_configs_dir = configs_dir if configs_dir is not None else _DEFAULT_CONFIGS_DIR
+  config_dir = os.path.dirname(config_path)
+  parent_config_dir = os.path.dirname(config_dir)
+
+  active_candidates = (
+      os.path.join(config_dir, "models", f"{model_name}.yml"),
+      os.path.join(parent_config_dir, "models", f"{model_name}.yml"),
+      os.path.join(pkg_configs_dir, "models", f"{model_name}.yml"),
+  )
+  for candidate in active_candidates:
+    if os.path.isfile(candidate):
+      return candidate, False
+
+  deprecated_candidates = (
+      os.path.join(config_dir, "models", "deprecated", f"{model_name}.yml"),
+      os.path.join(parent_config_dir, "models", "deprecated", f"{model_name}.yml"),
+      os.path.join(pkg_configs_dir, "models", "deprecated", f"{model_name}.yml"),
+  )
+  for candidate in deprecated_candidates:
+    if os.path.isfile(candidate):
+      return candidate, True
+
+  return active_candidates[-1], False
+
+
+def should_skip_default_jax_cache(raw_keys: dict[str, Any], config_class: type[Any]) -> bool:
+  """Returns whether to leave the default JAX compilation cache off for this run.
+
+  JAX writes persistent cache entries only from process 0 and expects the cache directory to be shared by all
+  processes. The default `jax_cache_dir` (`~/jax_cache`) is local to each host, so in a multi-host GPU job only
+  process 0 ever has entries. When a later command on the same hosts (a second decode, for example) compiles the
+  same program again, process 0 loads it from its cache while the other processes compile it, and XLA's sharded
+  autotuning (on by default) makes them wait for autotuning results that process 0 never produces. A directory
+  other than the default is used as given.
+  """
+  if raw_keys.get("hardware") not in ("gpu", "gpu_multiprocess"):
+    return False
+  default_field = config_class.model_fields.get("jax_cache_dir")
+  if default_field is None or raw_keys.get("jax_cache_dir") != default_field.default:
+    return False
+  return jax.distributed.is_initialized() and jax.process_count() > 1
+
+
+def _has_top_level_comma(inner: str) -> bool:
+  """Returns True if `inner` has a comma outside parentheses, braces, or regex char classes."""
+  depth = 0
+  in_char_class = False
+  i = 0
+  while i < len(inner):
+    char = inner[i]
+    if char == "\\" and i + 1 < len(inner):
+      i += 2
+      continue
+    if in_char_class:
+      if char == "]":
+        in_char_class = False
+    elif char == "[":
+      in_char_class = True
+    elif char in "({":
+      depth += 1
+    elif char in ")}":
+      depth = max(0, depth - 1)
+    elif char == "," and depth == 0:
+      return True
+    i += 1
+  return False
+
+
+def _quote_single_element_regex_list(arg: str) -> str:
+  """Quotes `key=[elem]` CLI overrides whose single element is not valid YAML.
+
+  OmegaConf parses CLI values as YAML, so an unquoted regex list such as
+  `student_params_to_update=[decoder/layers_(?:[013])/]` fails to parse (the
+  nested brackets). If the bracketed value has exactly one element (no
+  top-level comma and not already quoted), it is rewritten to `key=["elem"]`
+  and a warning is logged. Multi-element or malformed already-quoted values are
+  left unchanged so OmegaConf reports the parse error; quote such elements
+  explicitly, e.g. `'key=["regex1", "regex2"]'`.
+
+  Args:
+    arg: A single `key=value` CLI argument.
+
+  Returns:
+    The (possibly rewritten) argument.
+  """
+  if "=" not in arg:
+    return arg
+  key, value = arg.split("=", 1)
+  value = value.strip()
+  if not (value.startswith("[") and value.endswith("]")):
+    return arg
+  try:
+    yaml.safe_load(value)
+    return arg
+  except yaml.YAMLError:
+    pass
+  inner = value[1:-1].strip()
+  if not inner or inner[0] in ('"', "'") or inner[-1] in ('"', "'") or _has_top_level_comma(inner):
+    logger.warning(
+        'CLI override %r is not valid YAML; quote list elements explicitly, e.g. \'%s=["...", "..."]\'.',
+        arg,
+        key,
+    )
+    return arg
+  quoted = f"{key}=[{json.dumps(inner)}]"
+  logger.warning("Interpreting CLI override %r as %r (single quoted list element).", arg, quoted)
+  return quoted
+
+
 def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] = types.MaxTextConfig, **kwargs) -> Any:
   """Initializes the configuration by loading YAML files, and applying CLI, env, and kwarg overrides.
   Returns pydantic config class whereas `initialize` returns the og `HyperParameters`
@@ -436,7 +635,7 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   base_yml_config = _load_config(config_path)
 
   # 2. Get overrides from CLI and kwargs
-  cli_cfg = omegaconf.OmegaConf.from_cli(cli_args)
+  cli_cfg = omegaconf.OmegaConf.from_cli([_quote_single_element_regex_list(arg) for arg in cli_args])
   if "hf_access_token" in cli_cfg:
     logger.warning(
         "WARNING: Passing 'hf_access_token' via command-line arguments is deprecated and insecure because it makes "
@@ -460,23 +659,34 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   model_name = model_name.replace("-Instruct", "") if "-Instruct" in model_name else model_name
   model_cfg = {}
   if model_name != "default":
-    # First try relative to base config path
-    model_config_path = os.path.join(os.path.dirname(config_path), "models", f"{model_name}.yml")
-    # Try looking for "models" under "src/maxtext/configs/"
-    if not os.path.isfile(model_config_path):
-      model_config_path = os.path.join(
-          os.path.dirname(os.path.dirname(config_path)),
-          "models",
-          f"{model_name}.yml",
-      )
+    model_config_path, is_deprecated_model = resolve_model_config_path(config_path, model_name)
 
-    if not os.path.isfile(model_config_path):
-      # Fallback to the default location within package
-      dir_path = os.path.dirname(os.path.realpath(__file__))
-      model_config_path = os.path.join(dir_path, "models", f"{model_name}.yml")
-
+    model_loaded_cfg = None
     if os.path.exists(model_config_path):
+      if is_deprecated_model:
+        warnings.warn(
+            f"Model config '{model_name}' is deprecated under the MaxText Model Lifecycle Policy and will be removed"
+            " in a future release. Pin a prior release tag if you rely on this model.",
+            DeprecationWarning,
+            skip_file_prefixes=_SKIP_WARNING_PREFIXES,
+        )
+        logger.warning(
+            "Model config '%s' is loaded from deprecated/ (%s) and will be removed in a future release.",
+            model_name,
+            model_config_path,
+        )
       model_loaded_cfg = omegaconf.OmegaConf.load(model_config_path)
+    else:
+      # m3-only models have no YAML: use the registry preset's `to_pyconfig_dict()`.
+      from maxtext.m3.models import registry as m3_registry  # pylint: disable=import-outside-toplevel
+
+      m3_model_dict = m3_registry.get_pyconfig_model_dict(model_name)
+      if m3_model_dict is not None:
+        model_loaded_cfg = omegaconf.OmegaConf.create(m3_model_dict)
+      else:
+        logger.warning("Model config for '%s' not found at %s", model_name, model_config_path)
+
+    if model_loaded_cfg is not None:
       # if override_model_config=True, only apply model configs for keys not present in overrides.
       if temp_cfg.get("override_model_config"):
         model_cfg = {k: v for k, v in model_loaded_cfg.items() if k not in overrides_cfg}
@@ -484,8 +694,6 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
         model_cfg = model_loaded_cfg
         # Validate that no keys are overridden by both model config and CLI/kwargs
         validate_no_keys_overridden_twice(model_loaded_cfg, overrides_cfg)
-    else:
-      logger.warning("Model config for '%s' not found at %s", model_name, model_config_path)
 
       # Finally merge (base, model, then overrides)
   model_cfg_oc = omegaconf.OmegaConf.create(model_cfg)
@@ -552,6 +760,16 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
       except (ValueError, KeyError) as e:
         raise ValueError(f"Couldn't parse value from ENV '{new_proposal}' for key '{k}'") from e
 
+  # Disable Goodput recording and monitoring by default inside test runners
+  # unless explicitly overridden via child/model YAML, CLI, kwargs, or M_* env vars.
+  if _is_running_in_test():
+    explicit_overrides = (
+        cli_keys | kwargs_keys | env_keys | _get_child_yaml_keys(config_path) | frozenset(model_cfg.keys())
+    )
+    for goodput_key in ("enable_goodput_recording", "monitor_goodput"):
+      if goodput_key not in explicit_overrides:
+        raw_keys_dict[goodput_key] = False
+
   pydantic_kwargs = _prepare_for_pydantic(raw_keys_dict, config_class=config_class)
 
   if pydantic_kwargs.get("use_tokamax_splash") and pydantic_kwargs.get("use_jax_splash"):
@@ -567,6 +785,13 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
     if pydantic_kwargs.get("dump_hlo"):
       max_logging.warning(
           "JAX compilation cache is disabled because dump_hlo is True. HLO dumping requires recompilation."
+      )
+    elif should_skip_default_jax_cache(pydantic_kwargs, config_class):
+      max_logging.warning(
+          "JAX compilation cache is off: this is a multi-process GPU run and jax_cache_dir is the default, which is"
+          " local to each host. JAX writes the cache only from process 0, so the other processes would compile alone"
+          " and can hang in XLA's sharded autotuning. To use the cache, set jax_cache_dir to a directory shared by all"
+          " processes (for example a gs:// path)."
       )
     else:
       from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel

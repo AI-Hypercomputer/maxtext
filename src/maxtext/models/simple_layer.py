@@ -19,8 +19,7 @@ from jax.sharding import Mesh
 
 from flax import nnx
 from maxtext.common.common_types import Config, ShardMode
-from maxtext.layers import quantizations, nnx_wrappers
-from maxtext.layers.initializers import variable_to_logically_partitioned
+from maxtext.layers import quantizations
 from maxtext.utils.sharding import create_sharding
 
 
@@ -78,12 +77,6 @@ class SimpleDecoderLayer(nnx.Module):
     return jnp.dot(inputs, self.weights.astype(inputs.dtype), out_sharding=self.out_sharding)
 
 
-SimpleDecoderLayerToLinen = nnx_wrappers.to_linen_class(
-    SimpleDecoderLayer,
-    base_metadata_fn=variable_to_logically_partitioned,
-)
-
-
 class SimpleMlpDecoderLayer(nnx.Module):
   """Decoder layer consisting of [embed,mlp] followed by an [mlp,embed] matmul."""
 
@@ -118,7 +111,7 @@ class SimpleMlpDecoderLayer(nnx.Module):
     self.activation_sharding = (
         create_sharding(mesh, activation_axes_names) if config.shard_mode == ShardMode.EXPLICIT else None
     )
-    mlp_axes_names = ("activation_batch", "activation_norm_length", "activation_mlp")
+    mlp_axes_names = ("activation_batch", "activation_length", "activation_mlp")
     self.mlp_sharding = create_sharding(mesh, mlp_axes_names) if config.shard_mode == ShardMode.EXPLICIT else None
 
   def __call__(
@@ -142,9 +135,3 @@ class SimpleMlpDecoderLayer(nnx.Module):
     if self.config.scan_layers:
       return output, None
     return output
-
-
-SimpleMlpDecoderLayerToLinen = nnx_wrappers.to_linen_class(
-    SimpleMlpDecoderLayer,
-    base_metadata_fn=variable_to_logically_partitioned,
-)

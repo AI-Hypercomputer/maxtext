@@ -16,6 +16,7 @@
 import os
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 from flax import linen as nn
@@ -113,6 +114,97 @@ class MaxUtilsT5XCrossEntropy(unittest.TestCase):
     # Compare total loss aggregation
     self.assertTrue(jnp.allclose(total_loss_with_z, total_loss_no_z + z_loss_only, rtol=1e-5, atol=1e-8))
 
+  def test_cross_entropy_gradient(self):
+    """The custom gradient matches optax's and keeps the logits' dtype."""
+    logits = random.normal(random.PRNGKey(0), (2, 3, 50))
+    targets = random.randint(random.PRNGKey(1), (2, 3), 0, 50)
+    one_hot_targets = jax.nn.one_hot(targets, 50)
+
+    def loss(logits):
+      return jnp.sum(max_utils.cross_entropy_with_logits(logits, one_hot_targets, 0.0)[0])
+
+    expected = jax.grad(lambda l: jnp.sum(optax.softmax_cross_entropy_with_integer_labels(l, targets)))(logits)
+    np.testing.assert_allclose(jax.grad(loss)(logits), expected, rtol=1e-5, atol=1e-7)
+    self.assertEqual(jax.grad(loss)(logits.astype(jnp.bfloat16)).dtype, jnp.bfloat16)
+
+
+class MaxUtilsCrossEntropyResidualDtype(unittest.TestCase):
+  """`cross_entropy_with_logits(..., residual_dtype=bf16)` (`ce_bf16_logits_residual`) vs the default residual."""
+
+  def _inputs(self, smoothing):
+    k1, k2, k3 = random.split(random.PRNGKey(0), 3)
+    # bf16 logits as the decoder produces them; the loss sees their fp32 cast (cast_logits_to_fp32=True).
+    logits_bf16 = (4.0 * random.normal(k1, (2, 8, 1000))).astype(jnp.bfloat16)
+    targets = jax.nn.one_hot(random.randint(k2, (2, 8), 0, 1000), 1000)
+    if smoothing:
+      targets = (1.0 - smoothing) * targets + smoothing / 1000
+    weights = random.uniform(k3, (2, 8))
+    return logits_bf16, targets, weights
+
+  def _loss_and_grad_fn(self, residual_dtype, targets, weights, z_loss):
+    def loss(x):
+      xent, total_z_loss = max_utils.cross_entropy_with_logits(
+          x.astype(jnp.float32), targets, z_loss=z_loss, residual_dtype=residual_dtype
+      )
+      return jnp.sum(xent * weights), (xent, total_z_loss)
+
+    return jax.jit(jax.value_and_grad(loss, has_aux=True))
+
+  def test_loss_and_grad_bitwise_equal(self):
+    for z_loss in (0.0, 1e-4):
+      for smoothing in (0.0, 0.1):
+        with self.subTest(z_loss=z_loss, smoothing=smoothing):
+          logits_bf16, targets, weights = self._inputs(smoothing)
+          (ref, (ref_xent, ref_z)), ref_grad = self._loss_and_grad_fn(None, targets, weights, z_loss)(logits_bf16)
+          (out, (xent, z)), grad = self._loss_and_grad_fn(jnp.bfloat16, targets, weights, z_loss)(logits_bf16)
+          self.assertEqual(grad.dtype, jnp.bfloat16)
+          np.testing.assert_array_equal(out, ref)
+          np.testing.assert_array_equal(xent, ref_xent)
+          np.testing.assert_array_equal(z, ref_z)
+          np.testing.assert_array_equal(grad, ref_grad)
+
+  def test_rejects_non_fp32_logits(self):
+    logits_bf16, targets, _ = self._inputs(0.0)
+    with self.assertRaisesRegex(ValueError, "expects float32 logits"):
+      jax.grad(lambda x: jnp.sum(max_utils.cross_entropy_with_logits(x, targets, 0.0, residual_dtype=jnp.bfloat16)[0]))(
+          logits_bf16
+      )
+
+  def test_config_rejects_inexact_or_ignored_combinations(self):
+    for overrides in ({"cast_logits_to_fp32": False}, {"logits_dot_in_fp32": True}, {"num_vocab_tiling": 2}):
+      with self.subTest(**overrides), self.assertRaisesRegex(ValueError, "ce_bf16_logits_residual=True requires"):
+        pyconfig.initialize(
+            [sys.argv[0], get_test_config_path()],
+            run_name="ce_bf16_logits_residual_test",
+            enable_checkpointing=False,
+            ce_bf16_logits_residual=True,
+            **overrides,
+        )
+
+
+class MaxUtilsTieCotangents(unittest.TestCase):
+  """Tests for tie_cotangents in max_utils.py"""
+
+  def test_tie_cotangents_matches_untied(self):
+    """Tying the cotangents changes neither the values nor the gradients, and adds the barrier."""
+    x = random.normal(random.PRNGKey(0), (4, 8))
+    w = {"kernel": random.normal(random.PRNGKey(1), (8, 16))}
+
+    def loss(x, w, tie):
+      if tie:
+        x, w = max_utils.tie_cotangents(x, w)
+      return jnp.sum(jnp.tanh(x @ w["kernel"]) ** 2)
+
+    tied_x, tied_w = max_utils.tie_cotangents(x, w)
+    np.testing.assert_array_equal(tied_x, x)
+    np.testing.assert_array_equal(tied_w["kernel"], w["kernel"])
+    np.testing.assert_array_equal(max_utils.tie_cotangents(x), x)
+    tied_grads = jax.grad(loss, argnums=(0, 1))(x, w, True)
+    untied_grads = jax.grad(loss, argnums=(0, 1))(x, w, False)
+    jax.tree.map(np.testing.assert_array_equal, tied_grads, untied_grads)
+    tied_grad_jaxpr = jax.make_jaxpr(jax.grad(lambda x, w: loss(x, w, True), argnums=(0, 1)))(x, w)
+    self.assertIn("optimization_barrier", str(tied_grad_jaxpr))
+
 
 class MaxUtilsCustomMesh(unittest.TestCase):
   """Tests for the is_valid_custom_mesh function in max_utils.py"""
@@ -133,6 +225,126 @@ class MaxUtilsCustomMesh(unittest.TestCase):
   def test_invalid_strategy(self):
     with self.assertRaises(ValueError):
       max_utils.is_valid_custom_mesh([1, 1, 1, 1, 1, 16, 16, 1], "invalid_strategy")
+
+
+class RingAxisDeviceMeshTest(unittest.TestCase):
+  """Tests ring-axis device mesh creation."""
+
+  class FakeDevice:
+
+    def __init__(self, device_id, coords):
+      self.id = device_id
+      self.coords = coords
+
+  AXES = ["data", "fsdp", "tensor", "expert"]
+  SIZES = [1, 1, 8, 16]
+
+  def _devices(self):
+    return [self.FakeDevice(x * 16 + y, (x, y, 0)) for x in range(8) for y in range(16)]
+
+  def _cyclic_hops(self, group):
+    return [
+        tuple(abs(a - b) for a, b in zip(first.coords, second.coords))
+        for first, second in zip(group, list(group[1:]) + [group[0]])
+    ]
+
+  def test_ring_axis_groups_are_physical_cycles(self):
+    devices = self._devices()
+    mesh = max_utils.create_ring_axis_device_mesh(self.SIZES, self.AXES, devices, "tensor")
+    self.assertEqual(mesh.shape, tuple(self.SIZES))
+    self.assertEqual(sorted(d.id for d in mesh.flatten()), sorted(d.id for d in devices))
+    for tensor_group in mesh.squeeze().T:
+      hops = self._cyclic_hops(tensor_group)
+      self.assertEqual(len(hops), 8)
+      for hop in hops:
+        self.assertEqual(sorted(hop), [0, 0, 1])
+
+  def test_rejects_odd_ring_axis(self):
+    with self.assertRaisesRegex(ValueError, "needs an even parallelism"):
+      max_utils.create_ring_axis_device_mesh([1, 1, 8, 16], self.AXES, self._devices(), "data")
+
+  def test_transposes_grid_when_needed_for_tiling(self):
+    """Test that a 2x16 grid is transposed to 16x2 when ring=8."""
+    devices = [self.FakeDevice(x * 16 + y, (x, y, 0)) for x in range(2) for y in range(16)]
+    # A 2x16 physical grid can only be tiled by 4x2 blocks (for ring=8) if transposed.
+    mesh = max_utils.create_ring_axis_device_mesh([1, 1, 8, 4], self.AXES, devices, "tensor")
+    self.assertEqual(mesh.shape, (1, 1, 8, 4))
+    self.assertEqual(sorted(d.id for d in mesh.flatten()), sorted(d.id for d in devices))
+
+  def test_transposes_grid_to_align_with_logical_axes(self):
+    """Test that a 4x32 grid is transposed to 32x4 so the other axes map to separate physical dimensions."""
+    devices = [self.FakeDevice(x * 32 + y, (x, y, 0)) for x in range(4) for y in range(32)]
+    # Untransposed, the 4x2 ring blocks form a 1x16 grid and fsdp=8, expert=2 would both run along y.
+    # Transposed, the blocks form an 8x2 grid matching (fsdp, expert).
+    mesh = max_utils.create_ring_axis_device_mesh([1, 8, 8, 2], self.AXES, devices, "tensor")
+    self.assertEqual(mesh.shape, (1, 8, 8, 2))
+    self.assertEqual(sorted(d.id for d in mesh.flatten()), sorted(d.id for d in devices))
+    ring_starts = mesh[0, :, 0, :]
+    fsdp_steps = {tuple(np.subtract(b.coords, a.coords)) for a, b in zip(ring_starts[:-1, 0], ring_starts[1:, 0])}
+    expert_steps = {tuple(np.subtract(b.coords, a.coords)) for a, b in zip(ring_starts[0, :-1], ring_starts[0, 1:])}
+    self.assertEqual(fsdp_steps, {(0, 4, 0)})
+    self.assertEqual(expert_steps, {(2, 0, 0)})
+
+  def _grid(self, rows, cols):
+    """Fake devices filling a rows x cols slice of the torus."""
+    return [self.FakeDevice(x * cols + y, (x, y, 0)) for x in range(rows) for y in range(cols)]
+
+  def _assert_valid_ring_mesh(self, mesh, sizes, devices, ring_axis_index):
+    """Checks the mesh shape, that it uses every device once, and that each ring is a physical cycle."""
+    self.assertEqual(mesh.shape, tuple(sizes))
+    self.assertEqual(sorted(d.id for d in mesh.flatten()), sorted(d.id for d in devices))
+    rings = np.moveaxis(mesh, ring_axis_index, -1).reshape(-1, sizes[ring_axis_index])
+    for ring in rings:
+      for hop in self._cyclic_hops(ring):
+        self.assertEqual(sorted(hop), [0, 0, 1])
+
+  def _ring_start_steps(self, mesh, axis_index):
+    """Coordinate steps between consecutive rings along one of the two non-trivial other axes."""
+    starts = np.take(mesh, 0, axis=2)  # first device of every ring; "tensor" is the ring axis
+    starts = np.moveaxis(starts.squeeze(), axis_index, 0)
+    return {tuple(np.subtract(b.coords, a.coords)) for a, b in zip(starts[:-1].flatten(), starts[1:].flatten())}
+
+  def test_rejects_non_2d_physical_grid(self):
+    line = [self.FakeDevice(x, (x, 0, 0)) for x in range(8)]
+    cube = [self.FakeDevice(x * 4 + y * 2 + z, (x, y, z)) for x in range(2) for y in range(2) for z in range(2)]
+    for name, devices in (("line", line), ("cube", cube)):
+      with self.subTest(name), self.assertRaisesRegex(ValueError, "needs a 2D slice"):
+        max_utils.create_ring_axis_device_mesh([1, 1, 4, 2], self.AXES, devices, "tensor")
+
+  def test_rejects_grid_with_missing_devices(self):
+    devices = self._grid(4, 4)[:-1]  # (3, 3) is absent, leaving a hole in the 4x4 grid
+    with self.assertRaisesRegex(ValueError, "not fully populated"):
+      max_utils.create_ring_axis_device_mesh([1, 1, 4, 4], self.AXES, devices, "tensor")
+
+  def test_rejects_multiple_devices_per_chip(self):
+    # TPU7x exposes each chip's two TensorCores as separate devices with the same coords.
+    # Its tpu7x-8 failures: 8 devices on a 2x2 chip grid, for both ring sizes it reported.
+    devices = [self.FakeDevice(2 * chip.id + core, chip.coords) for chip in self._grid(2, 2) for core in (0, 1)]
+    for sizes in ([1, 1, 2, 4], [1, 1, 8, 1]):
+      with self.subTest(sizes=sizes):
+        with self.assertRaisesRegex(ValueError, "one device per chip; got 8 devices on 4 chip coordinates"):
+          max_utils.create_ring_axis_device_mesh(sizes, self.AXES, devices, "tensor")
+
+  def test_rejects_grid_that_ring_blocks_cannot_tile(self):
+    # A ring of 4 is a 2x2 block, which tiles a 3x4 grid neither as is nor transposed.
+    with self.assertRaisesRegex(ValueError, "needs a 2x2 block to tile"):
+      max_utils.create_ring_axis_device_mesh([1, 1, 4, 3], self.AXES, self._grid(3, 4), "tensor")
+
+  def test_keeps_grid_when_untransposed_blocks_match_logical_axes(self):
+    """4x8 grid, ring=4: 2x2 blocks form a 2x4 grid that already matches (fsdp=2, expert=4)."""
+    sizes, devices = [1, 2, 4, 4], self._grid(4, 8)
+    mesh = max_utils.create_ring_axis_device_mesh(sizes, self.AXES, devices, "tensor")
+    self._assert_valid_ring_mesh(mesh, sizes, devices, 2)
+    self.assertEqual(self._ring_start_steps(mesh, 0), {(2, 0, 0)})  # fsdp runs along x
+    self.assertEqual(self._ring_start_steps(mesh, 1), {(0, 2, 0)})  # expert runs along y
+
+  def test_transposes_tall_grid_when_no_orientation_matches_logical_axes(self):
+    """16x4 grid, ring=4: blocks fit both ways but neither 8x2 nor 2x8 is (fsdp=4, expert=4); the tall grid is laid flat."""
+    sizes, devices = [1, 4, 4, 4], self._grid(16, 4)
+    mesh = max_utils.create_ring_axis_device_mesh(sizes, self.AXES, devices, "tensor")
+    self._assert_valid_ring_mesh(mesh, sizes, devices, 2)
+    # Untransposed, consecutive rings would step along y; laid flat, they step along x.
+    self.assertEqual(self._ring_start_steps(mesh, 1), {(2, 0, 0)})
 
 
 class FillUnspecifiedMeshAxesTest(unittest.TestCase):
@@ -160,6 +372,13 @@ class UnscanTest(unittest.TestCase):
         "enable_checkpointing": False,
         "dataset_type": "synthetic",
         "model_name": "llama3.1-8b",
+        "override_model_config": True,
+        "base_emb_dim": 128,
+        "base_mlp_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 2,
+        "base_num_decoder_layers": 6,
+        "vocab_size": 256,
     } | kwargs
     config = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -417,6 +636,13 @@ class TestMaybeInitializeJaxDistributedSystem(unittest.TestCase):
     mock_init.assert_not_called()
 
   @mock.patch("jax.distributed.initialize")
+  def test_skip_flag_without_hardware_key_exits_early(self, mock_init):
+    raw_keys = self._base_keys(skip_jax_distributed_system=True)
+    raw_keys.pop("hardware")
+    max_utils.maybe_initialize_jax_distributed_system(raw_keys)
+    mock_init.assert_not_called()
+
+  @mock.patch("jax.distributed.initialize")
   def test_single_controller_exits_early(self, mock_init):
     max_utils.maybe_initialize_jax_distributed_system(self._base_keys(enable_single_controller=True))
     mock_init.assert_not_called()
@@ -443,10 +669,12 @@ class TestMaybeInitializeJaxDistributedSystem(unittest.TestCase):
     max_utils.maybe_initialize_jax_distributed_system(raw_keys)
     mock_gpu_init.assert_called_once_with(raw_keys)
 
+  @mock.patch("jax.config.update")
   @mock.patch("maxtext.utils.max_utils.initialize_jax_for_cpu")
-  def test_cpu_backend_calls_initialize_jax_for_cpu(self, mock_cpu_init):
+  def test_cpu_backend_calls_initialize_jax_for_cpu(self, mock_cpu_init, mock_config_update):
     raw_keys = self._base_keys(hardware="cpu")
     max_utils.maybe_initialize_jax_distributed_system(raw_keys)
+    mock_config_update.assert_called_once_with("jax_platforms", "cpu")
     mock_cpu_init.assert_called_once_with(raw_keys)
 
   @mock.patch("jax.distributed.initialize")
@@ -599,6 +827,19 @@ class TestMaybeInitializeJaxDistributedSystem(unittest.TestCase):
     max_utils.maybe_initialize_jax_distributed_system(raw_keys)
     mock_init.assert_not_called()
 
+  def test_tpu_checkpoint_load_without_checkpointing_calls_jax_init(self):
+    # Loading a checkpoint on multi-host needs the distributed system even when saving is off.
+    for load_keys in (
+        {"load_parameters_path": "gs://bucket/ckpt/0/items"},
+        {"load_full_state_path": "gs://bucket/ckpt/0/items"},
+        {"source_checkpoint_layout": "safetensors_dynamic"},
+    ):
+      with self.subTest(**load_keys), mock.patch("jax.distributed.initialize") as mock_init:
+        max_utils.maybe_initialize_jax_distributed_system(self._base_keys(enable_checkpointing=False, **load_keys))
+        mock_init.assert_called_once_with(
+            initialization_timeout=self._base_keys()["jax_distributed_initialization_timeout"]
+        )
+
 
 class TestReorderSequence(unittest.TestCase):
   """Tests for reorder_sequence optimization in max_utils.py"""
@@ -683,6 +924,67 @@ class TestReorderSequence(unittest.TestCase):
                 msg=f"Failed for cp_size={cp_size}, to_contiguous={to_contiguous}, shape={shape}, seq_dim={seq_dim}",
             )
 
+  def test_reorder_gradient_parity(self):
+    """Verifies backward gradient autodiff through reorder_sequence is non-nan and bit-exact."""
+    key = random.key(42)
+
+    # Sweep configurations
+    cp_sizes = [2, 4, 8]
+    to_contiguous_options = [False, True]
+
+    # Test cases: (shape, seq_dim)
+    test_cases = [
+        ((64,), 0),  # 1D
+        ((2, 128, 4, 8), 1),  # 4D (standard B, S, H, D)
+        ((256, 2, 4, 8), 0),  # 4D (S, B, H, D)
+        ((2, 4, 8, 128), -1),  # Negative seq_dim (last dimension)
+        ((2, 128, 4, 8), -3),  # Negative seq_dim (-3 corresponding to S)
+    ]
+
+    for cp_size in cp_sizes:
+      for to_contiguous in to_contiguous_options:
+        for shape, seq_dim in test_cases:
+          with self.subTest(
+              cp_size=cp_size,
+              to_contiguous=to_contiguous,
+              shape=shape,
+              seq_dim=seq_dim,
+          ):
+            key, subkey = random.split(key)
+            x = random.normal(subkey, shape, dtype=jnp.float32)
+            config = f"cp_size={cp_size}, to_contiguous={to_contiguous}, shape={shape}, seq_dim={seq_dim}"
+
+            # The sweep parameters are bound as default arguments so that each closure
+            # captures the current iteration's values instead of the loop variables.
+            def loss_fn_ref(t, cp_size=cp_size, seq_dim=seq_dim, to_contiguous=to_contiguous):
+              return jnp.sum(
+                  self._old_reorder_sequence(t, cp_size=cp_size, seq_dim=seq_dim, to_contiguous=to_contiguous) ** 2
+              )
+
+            def loss_fn_opt(t, cp_size=cp_size, seq_dim=seq_dim, to_contiguous=to_contiguous):
+              return jnp.sum(
+                  max_utils.reorder_sequence(t, cp_size=cp_size, seq_dim=seq_dim, to_contiguous=to_contiguous) ** 2
+              )
+
+            grad_ref = jax.grad(loss_fn_ref)(x)
+            grad_opt = jax.grad(loss_fn_opt)(x)
+
+            # Assert gradients are non-nan and finite
+            self.assertFalse(
+                jnp.any(jnp.isnan(grad_opt)),
+                msg=f"NaN detected in gradients for {config}",
+            )
+            self.assertFalse(
+                jnp.any(jnp.isinf(grad_opt)),
+                msg=f"Inf detected in gradients for {config}",
+            )
+
+            # Assert bit-exact mathematical gradient parity
+            self.assertTrue(
+                jnp.allclose(grad_ref, grad_opt, rtol=1e-5, atol=1e-6),
+                msg=f"Gradient parity mismatch for {config}",
+            )
+
   def test_reorder_roundtrip(self):
     # If we reorder to load-balanced (to_contiguous=False) and then restore (to_contiguous=True),
     # we should get back the exact original tensor. Also tests negative seq_dim.
@@ -703,10 +1005,12 @@ class TestReorderSequence(unittest.TestCase):
     self.assertTrue(jnp.allclose(x, restored, rtol=1e-5, atol=1e-6))
 
   def test_block_diffusion_masks_are_reordered_with_tokens(self):
+    completion_mask = jnp.arange(16, dtype=jnp.int32).reshape(1, 16) + 50
     corruption_mask = jnp.arange(16, dtype=jnp.int32).reshape(1, 16)
     targets_loss_mask = corruption_mask + 100
     batch = {
         "inputs": corruption_mask + 200,
+        "completion_mask": completion_mask,
         "corruption_mask": corruption_mask,
         "targets_loss_mask": targets_loss_mask,
     }
@@ -718,11 +1022,88 @@ class TestReorderSequence(unittest.TestCase):
         hardware="cpu",
     )
 
+    np.testing.assert_array_equal(reordered["completion_mask"], max_utils.reorder_sequence(completion_mask, 2))
     np.testing.assert_array_equal(reordered["corruption_mask"], max_utils.reorder_sequence(corruption_mask, 2))
     np.testing.assert_array_equal(
         reordered["targets_loss_mask"],
         max_utils.reorder_sequence(targets_loss_mask, 2),
     )
+
+
+class TestResolveReorderStrategy(unittest.TestCase):
+  """Tests for resolve_reorder_strategy in max_utils.py"""
+
+  def test_resolve_reorder_strategy(self):
+    def config(**overrides):
+      defaults = {
+          "context_parallel_reorder_strategy": ReorderStrategy.AUTO,
+          "packing": True,
+          "context_parallel_strategy": "ring",
+          "hardware": "gpu",
+      }
+      return SimpleNamespace(**{**defaults, **overrides})
+
+    resolve = max_utils.resolve_reorder_strategy
+    # AUTO means STRIPED only for packed ring attention on GPU, and DUAL_CHUNK_SWAP otherwise.
+    self.assertEqual(resolve(config()), ReorderStrategy.STRIPED)
+    self.assertEqual(resolve(config(hardware="tpu")), ReorderStrategy.DUAL_CHUNK_SWAP)
+    self.assertEqual(resolve(config(packing=False)), ReorderStrategy.DUAL_CHUNK_SWAP)
+    # An explicit strategy is returned as is.
+    self.assertEqual(
+        resolve(config(context_parallel_reorder_strategy=ReorderStrategy.DUAL_CHUNK_SWAP)),
+        ReorderStrategy.DUAL_CHUNK_SWAP,
+    )
+
+
+class TestCheckNoLoadBalancedContextParallelism(unittest.TestCase):
+  """Tests for check_no_load_balanced_context_parallelism in max_utils.py."""
+
+  def _cfg(self, **overrides):
+    defaults = {
+        "context_parallel_load_balance": True,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+    }
+    return SimpleNamespace(**{**defaults, **overrides})
+
+  def test_allows_cp_one_or_disabled_load_balance(self):
+    max_utils.check_no_load_balanced_context_parallelism(self._cfg(), "train_dpo")
+    max_utils.check_no_load_balanced_context_parallelism(
+        self._cfg(), "train_dpo", mesh=SimpleNamespace(shape={"context": 1})
+    )
+    max_utils.check_no_load_balanced_context_parallelism(
+        self._cfg(context_parallel_load_balance=False, ici_context_parallelism=4),
+        "train_dpo",
+        mesh=SimpleNamespace(shape={"context": 4}),
+    )
+
+  def test_rejects_pre_mesh_cp_gt_one_when_load_balance_enabled(self):
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      max_utils.check_no_load_balanced_context_parallelism(
+          self._cfg(ici_context_parallelism=4),
+          "train_dpo",
+      )
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      max_utils.check_no_load_balanced_context_parallelism(
+          self._cfg(dcn_context_parallelism=2),
+          "train_dpo",
+      )
+
+  def test_auto_cp_minus_one_checked_against_resolved_mesh(self):
+    cfg = self._cfg(ici_context_parallelism=-1)
+    # Pre-mesh: -1 may resolve to 1, so do not reject eagerly.
+    max_utils.check_no_load_balanced_context_parallelism(cfg, "train_rl")
+    # Post-mesh with size 1 is allowed; size > 1 or custom axis > 1 raises.
+    max_utils.check_no_load_balanced_context_parallelism(cfg, "train_rl", mesh=SimpleNamespace(shape={"context": 1}))
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      max_utils.check_no_load_balanced_context_parallelism(cfg, "train_rl", mesh=SimpleNamespace(shape={"context": 4}))
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      max_utils.check_no_load_balanced_context_parallelism(
+          self._cfg(ici_context_parallelism=-1, context_sharding="cp_custom"),
+          "train_rl",
+          mesh=SimpleNamespace(shape={"cp_custom": 2}),
+      )
 
 
 if __name__ == "__main__":

@@ -24,10 +24,9 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common.common_types import Array, Config
-from maxtext.common.common_types import HyperConnectionType
+from maxtext.common.common_types import HyperConnectionType, is_fp8_dtype
 from maxtext.kernels.mhc import api as mhc_kernel
-from maxtext.layers import nnx_wrappers
-from maxtext.layers.initializers import default_bias_init, default_scalar_init, nd_dense_init, variable_to_logically_partitioned
+from maxtext.layers.initializers import default_bias_init, default_scalar_init, nd_dense_init
 from maxtext.layers.normalizations import RMSNorm
 
 
@@ -77,6 +76,26 @@ def sinkhorn(t, iters=20):
   return t.astype(initial_dtype)
 
 
+class _SplitAxesRMSNorm(nnx.Module):
+  """RMS normalization across the mHC rate and embedding axes."""
+
+  def __init__(self, rate: int, dim: int, dtype, weight_dtype, epsilon: float, rngs: nnx.Rngs):
+    self.dtype = dtype
+    self.epsilon = epsilon
+    weight_dtype = dtype if is_fp8_dtype(weight_dtype) else weight_dtype
+    self.scale = nnx.Param(
+        jax.nn.initializers.ones(rngs.params(), (rate, dim), weight_dtype),
+        out_sharding=(None, "activation_embed"),
+    )
+
+  def __call__(self, x: Array) -> Array:
+    x = jnp.asarray(x, jnp.float32)
+    mean2 = jnp.mean(jax.lax.square(x), axis=(-2, -1), keepdims=True)
+    y = jnp.asarray(x * jax.lax.rsqrt(mean2 + self.epsilon), self.dtype)
+    scale = jnp.asarray(self.scale[...], self.dtype)
+    return y * scale
+
+
 class ManifoldConstrainedHyperConnections(nnx.Module):
   """Implements Manifold-Constrained Hyper-Connections (mHC).
 
@@ -109,15 +128,24 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     if getattr(self.config, "use_mhc_pallas_kernel", False) and not self.config.enable_mhc_lite:
       raise ValueError("use_mhc_pallas_kernel=True requires enable_mhc_lite=True.")
 
-    # Norm layer
-    self.mhc_norm = RMSNorm(
-        num_features=self.k * self.dim,
-        dtype=self.config.dtype,
-        weight_dtype=self.weight_dtype,
-        kernel_axes=("norm",),
-        epsilon=self.config.normalization_layer_epsilon,
-        rngs=self.rngs,
-    )
+    if self.config.mhc_split_axis_contraction:
+      self.mhc_norm = _SplitAxesRMSNorm(
+          rate=self.k,
+          dim=self.dim,
+          dtype=self.config.dtype,
+          weight_dtype=self.weight_dtype,
+          epsilon=self.config.normalization_layer_epsilon,
+          rngs=self.rngs,
+      )
+    else:
+      self.mhc_norm = RMSNorm(
+          num_features=self.k * self.dim,
+          dtype=self.config.dtype,
+          weight_dtype=self.weight_dtype,
+          kernel_axes=("norm",),
+          epsilon=self.config.normalization_layer_epsilon,
+          rngs=self.rngs,
+      )
 
     # Scalars
     self.res_alpha_scale = nnx.Param(
@@ -143,15 +171,23 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
       res_beta_shape = (self.k, self.k)
       res_beta_sharding = (None, None)
 
-    # Weight matrices
     scale_init = nd_dense_init(1.0, "fan_in", "normal")
-    in_axis = 0
-    out_axis = 1
-    weight_sharding_axis_name = ("activation_embed", None)
+    if self.config.mhc_split_axis_contraction:
+      in_axis = (0, 1)
+      out_axis = 2
+      weight_sharding_axis_name = (None, "activation_embed", None)
+      res_alpha_shape = (self.k, self.dim, res_out_dim)
+      alpha_shape = (self.k, self.dim, self.k)
+    else:
+      in_axis = 0
+      out_axis = 1
+      weight_sharding_axis_name = ("activation_embed", None)
+      res_alpha_shape = (self.k * self.dim, res_out_dim)
+      alpha_shape = (self.k * self.dim, self.k)
     self.res_alpha = nnx.Param(
         scale_init(
             self.rngs.params(),
-            (self.k * self.dim, res_out_dim),
+            res_alpha_shape,
             self.weight_dtype,
             in_axis=in_axis,
             out_axis=out_axis,
@@ -161,7 +197,7 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     self.pre_alpha = nnx.Param(
         scale_init(
             self.rngs.params(),
-            (self.k * self.dim, self.k),
+            alpha_shape,
             self.weight_dtype,
             in_axis=in_axis,
             out_axis=out_axis,
@@ -171,7 +207,7 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     self.post_alpha = nnx.Param(
         scale_init(
             self.rngs.params(),
-            (self.k * self.dim, self.k),
+            alpha_shape,
             self.weight_dtype,
             in_axis=in_axis,
             out_axis=out_axis,
@@ -193,8 +229,8 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
         out_sharding=(None,),
     )
 
-  def _get_mhc_weights(self) -> mhc_kernel.MhcWeights:
-    """Collects layer parameters into a structured MhcWeights PyTree."""
+  def _get_mhc_weights(self):
+    """Collects layer parameters into a structured weights PyTree."""
     return mhc_kernel.MhcWeights(
         norm_scale=jnp.asarray(self.mhc_norm.scale[...], self.dtype),
         pre_alpha=jnp.asarray(self.pre_alpha[...], self.dtype),
@@ -243,6 +279,50 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     output = scale * jax.nn.sigmoid(intermediate) + eps
     return output
 
+  @staticmethod
+  def _apply_branch(branch_fn: Callable, mhc_type: HyperConnectionType, layer_input: Array, **kwargs):
+    """Calls the wrapped branch according to `mhc_type`, returning `(layer_out, metadata)`."""
+    metadata = {}
+    if mhc_type == HyperConnectionType.ATTENTION:
+      layer_out, *_ = branch_fn(inputs_q=layer_input, inputs_kv=layer_input, **kwargs)
+    elif mhc_type == HyperConnectionType.MLP_DENSE:
+      layer_out = branch_fn(inputs=layer_input, **kwargs)
+    elif mhc_type == HyperConnectionType.MLP_MOE:
+      layer_out, load_balance_loss, moe_bias_updates = branch_fn(inputs=layer_input, **kwargs)
+      metadata["load_balance_loss"] = load_balance_loss
+      metadata["moe_bias_updates"] = moe_bias_updates
+    else:
+      raise ValueError(f"Unsupported type: {mhc_type}")
+    return layer_out, metadata
+
+  def _te_call(self, norm_fn: Callable, branch_fn: Callable, x: Array, mhc_type: HyperConnectionType, **kwargs):
+    """Sinkhorn mHC with Transformer Engine's fused Triton kernels."""
+    from transformer_engine.jax import mhc as te_mhc  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+
+    k, d = self.k, self.dim
+    w = self._get_mhc_weights()
+    # MaxText flattens the streams as (k, d) while TE expects (d, k), with x of shape (..., d, k).
+    projection = jnp.concatenate([w.pre_alpha, w.post_alpha, w.res_alpha], axis=-1)  # (k*d, N)
+    phi = projection.reshape(k, d, -1).transpose(2, 1, 0).reshape(-1, d * k)
+    norm_weight = w.norm_scale.reshape(k, d).T.reshape(d * k)
+    alpha = jnp.concatenate([w.pre_scale, w.post_scale, w.res_scale])
+    beta = jnp.concatenate([w.pre_bias, w.post_bias, w.res_bias.reshape(-1)])
+
+    out, metadata = te_mhc.mhc(
+        jnp.swapaxes(x, -1, -2),
+        phi,
+        alpha,
+        beta,
+        lambda layer_input: self._apply_branch(branch_fn, mhc_type, norm_fn(layer_input), **kwargs),
+        norm_weight,
+        has_aux=True,
+        use_tf32=self.matmul_precision != jax.lax.Precision.HIGHEST,
+        norm_eps=self.config.normalization_layer_epsilon,
+        pre_eps=1e-6,
+        sinkhorn_iters=self.sinkhorn_iterations,
+    )
+    return jnp.swapaxes(out, -1, -2), metadata
+
   def __call__(
       self,
       norm_fn: Callable,
@@ -263,6 +343,9 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     Returns:
         The processed tensor, maintaining the shape of `x`.
     """
+    if getattr(self.config, "te_mhc", False):
+      return self._te_call(norm_fn, branch_fn, x, mhc_type, **kwargs)
+
     # x shape: [batch, seq, expansion_rate, emb]
     b, s, k, d = x.shape
 
@@ -289,8 +372,11 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
       )
     else:
       with jax.named_scope("mhc_norm"):
-        # 1. Flatten the tensor, and RMS normalization
-        norm_x = self.mhc_norm(jnp.reshape(x, (b, s, k * d)))
+        if self.config.mhc_split_axis_contraction:
+          norm_x = self.mhc_norm(x)
+        else:
+          # 1. Flatten the tensor, and RMS normalization
+          norm_x = self.mhc_norm(jnp.reshape(x, (b, s, k * d)))
 
       # Fused Projections
       pre_alpha = jnp.asarray(self.pre_alpha[...], self.dtype)
@@ -300,7 +386,11 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
       alpha_concat = jnp.concatenate([pre_alpha, post_alpha, res_alpha], axis=-1)
 
       # MatMul on normalized input
-      h_concat = jnp.einsum("bsm,mn -> bsn", norm_x, alpha_concat, precision=self.matmul_precision)
+      if self.config.mhc_split_axis_contraction:
+        # Keeping the TP-sharded embed axis separate avoids gathering it before contraction.
+        h_concat = jnp.einsum("bskd,kdn -> bsn", norm_x, alpha_concat, precision=self.matmul_precision)
+      else:
+        h_concat = jnp.einsum("bsm,mn -> bsn", norm_x, alpha_concat, precision=self.matmul_precision)
       h_pre = h_concat[..., : self.k]
       h_post = h_concat[..., self.k : 2 * self.k]
       h_res = h_concat[..., 2 * self.k :]
@@ -325,17 +415,7 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     layer_input = norm_fn(layer_input)
 
     # 4. Attention or MLP
-    metadata = {}
-    if mhc_type == HyperConnectionType.ATTENTION:
-      layer_out, _ = branch_fn(inputs_q=layer_input, inputs_kv=layer_input, **kwargs)
-    elif mhc_type == HyperConnectionType.MLP_DENSE:
-      layer_out = branch_fn(inputs=layer_input, **kwargs)
-    elif mhc_type == HyperConnectionType.MLP_MOE:
-      layer_out, load_balance_loss, moe_bias_updates = branch_fn(inputs=layer_input, **kwargs)
-      metadata["load_balance_loss"] = load_balance_loss
-      metadata["moe_bias_updates"] = moe_bias_updates
-    else:
-      raise ValueError(f"Unsupported type: {mhc_type}")
+    layer_out, metadata = self._apply_branch(branch_fn, mhc_type, layer_input, **kwargs)
 
     if use_kernel:
       fwd_block_size = getattr(self.config, "mhc_pallas_kernel_fwd_block_size", 256)
@@ -437,9 +517,3 @@ class DeepSeek4HyperHead(nnx.Module):
     x_f32 = x.astype(jnp.float32)
     out = jnp.sum(pre[:, :, :, None] * x_f32, axis=2)
     return out.astype(self.dtype)
-
-
-DeepSeek4HyperHeadToLinen = nnx_wrappers.to_linen_class(
-    DeepSeek4HyperHead,
-    base_metadata_fn=variable_to_logically_partitioned,
-)

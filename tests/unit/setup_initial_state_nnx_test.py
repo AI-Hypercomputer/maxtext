@@ -87,9 +87,8 @@ def _init_fn(model_cls, seed):
 
 
 def _config():
-  """A config with every field setup_initial_state + load_state_if_possible + save read for pure_nnx."""
+  """A config with every field setup_initial_state + load_state_if_possible + save read for NNX."""
   return SimpleNamespace(
-      pure_nnx=True,
       enable_diloco=False,
       enable_checkpointing=True,
       enable_continuous_checkpointing=False,
@@ -115,6 +114,8 @@ def _config():
       source_checkpoint_layout="orbax",
       expansion_factor_real_data=-1,
       scan_layers=False,
+      optimizer_memory_host_offload=False,
+      parameter_memory_host_offload=False,
   )
 
 

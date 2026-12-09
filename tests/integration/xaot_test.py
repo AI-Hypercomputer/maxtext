@@ -24,7 +24,8 @@ import pytest
 import os
 import shutil
 import jax
-from tests.utils.test_helpers import get_test_config_path
+from jax.experimental.compilation_cache import compilation_cache
+from tests.utils.test_helpers import get_test_base_output_directory, get_test_config_path
 from maxtext.trainers.pre_train import train_compile
 from maxtext.trainers.pre_train import train
 
@@ -40,6 +41,7 @@ class CompileThenLoadTest(unittest.TestCase):
 
     # Ensure JAX cache doesn't interfere with clean test runs
     jax.config.update("jax_enable_compilation_cache", False)
+    compilation_cache.reset_cache()
 
   def tearDown(self):
     """Clean up the temporary directory."""
@@ -106,7 +108,7 @@ class CompileThenLoadTest(unittest.TestCase):
     assert os.path.exists(self.pickle_file), f"Compilation failed: {self.pickle_file} was not created."
 
     load_specific_args = [
-        "base_output_directory=gs://runner-maxtext-logs",
+        f"base_output_directory={get_test_base_output_directory()}",
         f"run_name=compile_then_load_{test_name}",
         f"compiled_trainstep_file={self.pickle_file}",
     ]

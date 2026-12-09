@@ -85,11 +85,10 @@ def main_kernel(
       grid=(num_blocks, num_cores, num_cols),
       core_axis_name=(core_axis_name, subcore_axis_name),
       dimension_semantics=(pltpu.ARBITRARY, pltpu.PARALLEL, pltpu.ARBITRARY),
+      _explicit_indices=True,
   )
-  def inner_kernel():
-    block_id = pl.program_id(0)
-    core_id = pl.program_id(1)
-    col_id = pl.program_id(2)
+  def inner_kernel(step: pltpu.PipelineStep):
+    block_id, core_id, col_id = step.index
 
     row_tile_start = aligned_start + block_id * block_size + core_id * num_simd_lanes
     col_tile_start = col_id * col_size
@@ -249,7 +248,7 @@ def main_kernel(
             send_sem,
         ).wait()
 
-  inner_kernel()
+  inner_kernel()  # pylint: disable=no-value-for-parameter
 
 
 def get_cost_estimate(
@@ -410,7 +409,7 @@ def ragged_gather(
 
   # Guard against eager initialization on non-TPU hardware (e.g. during CPU tests).
   # pltpu.get_tpu_info() expects TPU hardware and will crash if executed on CPU.
-  if enforce_fallback or jax.devices()[0].platform != "tpu":
+  if enforce_fallback or not pltpu.is_tpu_device():
     return _fallback_implementation(x, indices, weights, has_weights)
 
   sc_info = pltpu.get_tpu_info().sparse_core
@@ -445,7 +444,7 @@ def ragged_gather(
       core_axis_name="core",
       subcore_axis_name="subcore",
   )
-  return pl.kernel(  # pytype: disable=wrong-keyword-args
+  return pl.kernel(
       functools.partial(
           main_kernel,
           core_axis_name=vector_mesh.core_axis_name,
@@ -456,7 +455,6 @@ def ragged_gather(
       compiler_params=pltpu.CompilerParams(
           use_tc_tiling_on_sc=True,
           disable_bounds_checks=True,
-          needs_layout_passes=False,
       ),
       cost_estimate=get_cost_estimate(
           out_size=out_size + out_pad_size,

@@ -61,6 +61,16 @@ on:
         required: false
         type: string
         default: "1"
+      ci_test_metadata_artifact:
+        description: 'Shared metadata artifact containing <flavor>.test_durations and changed_tests.json'
+        required: false
+        type: string
+        default: ''
+      changed_tests_uploaded:
+        description: 'True when changed_tests.json was uploaded inside ci_test_metadata_artifact'
+        required: false
+        type: boolean
+        default: false
 
 
 permissions:
@@ -71,8 +81,12 @@ jobs:
     name: ${{ format('tpu-pathways-{0}', !contains(inputs.pytest_marker, 'not integration_test') && 'integration' || 'unit') }}
     runs-on: ${{ inputs.cloud_runner != '' && inputs.cloud_runner || fromJson(format('["self-hosted", "{0}", "{1}"]', inputs.device_type, inputs.device_name)) }}
     timeout-minutes: 90
+    env:
+      # Prefer IPv4 in Node.js GitHub Actions steps (download-artifact, upload-artifact)
+      # to avoid ~35-45s IPv6 connect timeouts on self-hosted TPU runner pools.
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
     container:
-      image: gcr.io/tpu-prod-env-multipod/${{ inputs.base_image }} # zizmor: ignore[unpinned-images]
+      image: us-docker.pkg.dev/${{ vars.PROJECT_NAME || 'tpu-prod-env-multipod' }}/${{ (contains(inputs.base_image, '_deps_ci:') || contains(inputs.base_image, '_deps_ci@')) && 'maxtext-test-images' || 'maxtext-images' }}/${{ inputs.base_image }} # zizmor: ignore[unpinned-images]
       env:
         XLA_PYTHON_CLIENT_MEM_FRACTION: ${{ inputs.xla_python_client_mem_fraction }}
         TF_FORCE_GPU_ALLOW_GROWTH: ${{ inputs.tf_force_gpu_allow_growth }}
@@ -83,38 +97,83 @@ jobs:
         TPU_VISIBLE_DEVICES: ""
       options: ${{ inputs.container_resource_option }}
     steps:
+      # Use explicit git checkout (rather than actions/checkout with ref: inputs.maxtext_sha)
+      # to satisfy CodeQL's actions/cache-poisoning check in this reusable workflow.
       - name: Checkout MaxText
+        shell: bash
         env:
           MAXTEXT_SHA: ${{ inputs.maxtext_sha }}
           REPO: ${{ github.repository }}
+          IS_SCHEDULED_RUN: ${{ inputs.is_scheduled_run }}
+          USE_PRECOMPUTED_CHANGED_TESTS: ${{ inputs.ci_test_metadata_artifact != '' && inputs.changed_tests_uploaded }}
         run: |
+          if [[ -z "${MAXTEXT_SHA}" || "${MAXTEXT_SHA}" == -* ]]; then
+            echo "::error::Invalid maxtext_sha '${MAXTEXT_SHA}'."
+            exit 1
+          fi
+          # Clear any leftover files or .git state on reused self-hosted runners without removing the mount point.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           git config --global --add safe.directory /__w/maxtext/maxtext
-          git clone "https://github.com/${REPO}.git" .
-          git fetch origin "$MAXTEXT_SHA"
+          git init
+          git remote add origin "https://github.com/${REPO}.git"
+          if [ "${IS_SCHEDULED_RUN}" = "true" ] || [ "${USE_PRECOMPUTED_CHANGED_TESTS}" = "true" ]; then
+            # Shallow fetch when newly_added is unnecessary (scheduled runs) or precomputed by analyze_code_changes.
+            git fetch --depth=1 --no-tags origin "${MAXTEXT_SHA}"
+          else
+            git fetch --no-tags origin "${MAXTEXT_SHA}"
+          fi
           git checkout FETCH_HEAD
       - name: Download the maxtext wheel
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: maxtext-wheel
       - name: Install the maxtext wheel
         shell: bash
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
         run: |
-          python3 -m uv venv --seed
-          source .venv/bin/activate
           maxtext_wheel=$(ls maxtext-*-py3-none-any.whl 2>/dev/null)
-          uv pip install "${maxtext_wheel}[tpu]" --resolution=lowest
-          install_tpu_pre_train_extra_deps
+          case "${BASE_IMAGE}" in
+            maxtext_*_deps:*|maxtext_*_deps@*|maxtext_*_deps_ci:*|maxtext_*_deps_ci@*) deps_preinstalled=true ;;
+            *) deps_preinstalled=false ;;
+          esac
+          echo "DEPS_PREINSTALLED=${deps_preinstalled}" >> "$GITHUB_ENV"
+          if [ "${deps_preinstalled}" == "true" ]; then
+            # Prebuilt maxtext_*_deps[_ci] images install all dependencies into system Python.
+            python3 -m uv pip install --system --no-deps "${maxtext_wheel}"
+            echo "PYTHON_EXE=python3" >> "$GITHUB_ENV"
+          else
+            python3 -m uv venv --seed
+            source .venv/bin/activate
+            uv pip install "${maxtext_wheel}[tpu]" --resolution=lowest
+            install_tpu_pre_train_extra_deps
+            echo "PYTHON_EXE=.venv/bin/python3" >> "$GITHUB_ENV"
+          fi
           python3 --version
           python3 -m pip freeze
-      - name: Copy test assets files
-        run : gcloud storage cp gs://maxtext-test-assets/* tests/assets
+      - name: Download CI Test Metadata
+        if: ${{ inputs.ci_test_metadata_artifact != '' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ inputs.ci_test_metadata_artifact }}
+          path: ${{ runner.temp }}/ci-test-metadata
+      - name: Stage Precomputed Changed Tests
+        if: ${{ inputs.ci_test_metadata_artifact != '' && inputs.changed_tests_uploaded }}
+        shell: bash
+        env:
+          METADATA_DIR: ${{ runner.temp }}/ci-test-metadata
+        run: |
+          set -euo pipefail
+          changed_json="${METADATA_DIR}/changed_tests.json"
+          if [ ! -f "${changed_json}" ]; then
+            echo "::error::Missing expected changed_tests.json in CI test metadata artifact."
+            exit 1
+          fi
+          echo "MAXTEXT_CHANGED_TESTS_FILE=${changed_json}" >> "$GITHUB_ENV"
       - name: Start Pathways Daemons
         shell: bash
         env:
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          WORKER_GROUP: ${{ inputs.worker_group }}
           PATHWAYS_UNSAFE_UNSAFE_OVERRIDE_GRPC_CREDENTIALS: "grpc_insecure_override"
           IFRT_PROXY_USE_INSECURE_GRPC_CREDENTIALS: "true"
         run: |
@@ -130,13 +189,30 @@ jobs:
               with urllib.request.urlopen(url) as r:
                   return json.load(r)["token"]
 
+          # These images used to be pulled as ":latest", which is rebuilt daily. The
+          # 2026-09-12 build regressed the XLA TPU compiler. Pin to the last build
+          # verified green (2026-09-11) so these tests are not red on unrelated PRs.
+          #
+          # Pinned by digest rather than by the 20260911-jax_* tags because tags are
+          # mutable. All nine jax_* tags for a given date resolve to the same digest.
+          # TODO: restore ":latest" once the compiler regression is fixed upstream.
+          PATHWAYS_IMAGES = {
+              "cloud-tpu-v2-images/pathways/server": "sha256:b7a1b9566d869e6f797910c87f9bf769cfe29969a28f2f6f2468f2b15db1ae71",
+              "cloud-tpu-v2-images/pathways/proxy_server": "sha256:afda1e6f321ab31c0fd9c9f319f7cbb8a8f88d75be245a652fef34945154c87c",
+          }
+
           def extract_image_layers(repo):
               token = get_token(repo)
               headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.docker.distribution.manifest.v2+json"}
-              manifest_url = f"https://us-docker.pkg.dev/v2/{repo}/manifests/latest"
+              ref = PATHWAYS_IMAGES[repo]
+              manifest_url = f"https://us-docker.pkg.dev/v2/{repo}/manifests/{ref}"
               req = urllib.request.Request(manifest_url, headers=headers)
               with urllib.request.urlopen(req) as r:
                   manifest = json.load(r)
+                  # Record what was actually pulled. While pinned these two match, which
+                  # is the proof the pin took effect; once it is lifted this is the only
+                  # trace of which daily build a given run used.
+                  print(f"  {repo} @ {ref} -> {r.headers.get('Docker-Content-Digest')}", flush=True)
 
               for layer in manifest.get("layers", []):
                   digest = layer["digest"]
@@ -199,28 +275,27 @@ jobs:
           python3 /tmp/extract_pathways.py
           chmod +x /usr/pathways/run/* 2>/dev/null || true
 
+          # Omit --scratch_location / --gcs_scratch_location so Pathways uses its in-memory
+          # compilation cache instead of synchronous GCS cache RPCs on a cold per-run path.
           echo "Starting Pathways Resource Manager..."
           TPU_SKIP_MDS_QUERY=true /usr/pathways/run/cloud_pathways_server_sanitized \
             --server_port=29001 \
             --node_type=resource_manager \
             --enforce_kernel_ipv6_support=false \
             --instance_count=1 \
-            --instance_type=tpuv6e:2x2 \
-            --gcs_scratch_location="gs://cloud-pathways-staging/maxtext-ci/${RUN_ID}_${RUN_ATTEMPT}_${WORKER_GROUP}" > /tmp/pathways_rm.log 2>&1 &
+            --instance_type=tpuv6e:2x2 > /tmp/pathways_rm.log 2>&1 &
 
           echo "Starting Pathways Worker..."
           /usr/pathways/run/cloud_pathways_server_sanitized \
             --server_port=29005 \
             --resource_manager_address=127.0.0.1:29001 \
-            --enforce_kernel_ipv6_support=false \
-            --gcs_scratch_location="gs://cloud-pathways-staging/maxtext-ci/${RUN_ID}_${RUN_ATTEMPT}_${WORKER_GROUP}" > /tmp/pathways_worker.log 2>&1 &
+            --enforce_kernel_ipv6_support=false > /tmp/pathways_worker.log 2>&1 &
 
           echo "Starting Pathways Proxy..."
           XLA_FLAGS="--xla_dump_to=/tmp/aot_test_dump --xla_dump_hlo_as_text --xla_dump_hlo_module_re=jit_train_step" \
           /usr/pathways/run/cloud_proxy_server_sanitized \
             --server_port=29000 \
             --resource_manager_address=127.0.0.1:29001 \
-            --gcs_scratch_location="gs://cloud-pathways-staging/maxtext-ci/${RUN_ID}_${RUN_ATTEMPT}_${WORKER_GROUP}" \
             --xla_tpu_scoped_vmem_limit_kib=65536 \
             --xla_tpu_spmd_rng_bit_generator_unsafe=true > /tmp/pathways_proxy.log 2>&1 &
       - name: Wait for Pathways Proxy Readiness
@@ -243,11 +318,13 @@ jobs:
       - name: Run Tests
         shell: bash
         env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
           TOTAL_WORKERS: ${{ inputs.total_workers }}
           WORKER_GROUP: ${{ inputs.worker_group }}
           IS_SCHEDULED_RUN: ${{ inputs.is_scheduled_run }}
           PYTEST_MARKER: ${{ inputs.pytest_marker }}
           PYTEST_ADDOPTS: ${{ inputs.pytest_addopts }}
+          METADATA_DIR: ${{ runner.temp }}/ci-test-metadata
           PYTHONPATH: "${{ github.workspace }}/src"
         run: |
           # Cleanly release TPU device locks upon SIGTERM / PR cancellation
@@ -263,9 +340,53 @@ jobs:
           }
           trap cleanup_tpu_locks TERM INT
 
+          # tests/conftest.py and newly_added_detection run git on this checkout, which another UID may own.
+          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null || true
+
           if [ "${TOTAL_WORKERS}" -gt 1 ]; then
-            .venv/bin/python3 -m pip install --quiet pytest-split
-            SPLIT_ARGS="--splits ${TOTAL_WORKERS} --group ${WORKER_GROUP}"
+            # Pathways jobs upload no test results, so balance on the durations of the matching non-Pathways flavor.
+            if [[ "${PYTEST_MARKER}" == *"not integration_test"* ]]; then
+              DURATIONS_FLAVOR="tpu-unit"
+            else
+              DURATIONS_FLAVOR="tpu-integration"
+            fi
+            if [ -f "${METADATA_DIR}/${DURATIONS_FLAVOR}.test_durations" ]; then
+              cp "${METADATA_DIR}/${DURATIONS_FLAVOR}.test_durations" .test_durations
+            else
+              CANDIDATE_URLS=(
+                "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/gh-pages/dev/bench/per_test_baseline.json"
+              )
+              if [ "${GITHUB_REPOSITORY}" != "AI-Hypercomputer/maxtext" ]; then
+                CANDIDATE_URLS+=("https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/gh-pages/dev/bench/per_test_baseline.json")
+              fi
+              for URL in "${CANDIDATE_URLS[@]}"; do
+                if curl -sSf -H "User-Agent: github-actions" "${URL}" -o per_test_baseline.json; then
+                  "${PYTHON_EXE}" tools/dev/convert_durations.py per_test_baseline.json .test_durations --flavor "${DURATIONS_FLAVOR}"
+                  break
+                fi
+              done
+            fi
+            if [ "${DURATIONS_FLAVOR}" = "tpu-unit" ]; then
+              # Whole test classes stay on one shard (tests/utils/class_split.py), as in the non-Pathways tpu-unit flavor.
+              SPLIT_ARGS="--class-splits=${TOTAL_WORKERS} --class-group=${WORKER_GROUP}"
+            else
+              # Integration tests split per test, as in the non-Pathways tpu-integration flavor: TrainTests alone
+              # takes longer than an even shard share, so a class-level split could not balance the shards.
+              if ! "${PYTHON_EXE}" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest_split') else 1)" 2>/dev/null; then
+                if [ "${DEPS_PREINSTALLED}" == "true" ]; then
+                  python3 -m uv pip install --system --quiet pytest-split
+                else
+                  python3 -m uv pip install --quiet --python "${PYTHON_EXE}" pytest-split
+                fi
+              fi
+              if [ -f .test_durations ]; then
+                SPLIT_ALGO="--splitting-algorithm least_duration"
+              else
+                echo "Warning: .test_durations not found. Falling back to default split."
+                SPLIT_ALGO=""
+              fi
+              SPLIT_ARGS="--splits ${TOTAL_WORKERS} --group ${WORKER_GROUP} ${SPLIT_ALGO}"
+            fi
           else
             SPLIT_ARGS=""
           fi
@@ -285,6 +406,91 @@ jobs:
           export MAXTEXT_REPO_ROOT MAXTEXT_ASSETS_ROOT MAXTEXT_TEST_ASSETS_ROOT MAXTEXT_PKG_DIR
           # TODO(b/454659463): Enable test_default_hlo_match after volume mount is supported.
           # shellcheck disable=SC2086
-          .venv/bin/python3 -m pytest ${PYTEST_ADDOPTS} -v -m "${FINAL_PYTEST_MARKER}" -k "not AotHloIdenticalTest and not CompileThenLoad" --durations=0 ${SPLIT_ARGS} &
+          "${PYTHON_EXE}" -m pytest ${PYTEST_ADDOPTS} -v -m "${FINAL_PYTEST_MARKER}" -k "not AotHloIdenticalTest and not CompileThenLoad" --durations=0 ${SPLIT_ARGS} &
           PYTEST_PID=$!
           wait "$PYTEST_PID"
+      - name: Collect Pathways daemon logs
+        if: failure()
+        shell: bash
+        run: |
+          # The Pathways daemons log via glog to files under /tmp, not to stdout, so a
+          # crash currently surfaces only as a terminated IFRT proxy connection with no
+          # cause, and the container is torn down before anyone can look.
+          shopt -s nullglob
+          mkdir -p /tmp/pathways-logs
+
+          # INFO is skipped: hundreds of MB, and adds nothing the rest does not have.
+          # -L stages the real file rather than the severity symlink.
+          logs=(/tmp/*sanitized*.log.{FATAL,ERROR,WARNING}.* /tmp/pathways_*.log)
+          if [ "${#logs[@]}" -gt 0 ]; then
+            cp -Lp "${logs[@]}" /tmp/pathways-logs/
+            # This repository is public: drop the build path and host from the header.
+            sed -i \
+              -e 's#/google/src/cloud/[^ ]*#[redacted-build-path]#g' \
+              -e 's#[A-Za-z0-9_.-]*@[A-Za-z0-9_.-]*\.prod\.google\.com#[redacted-build-host]#g' \
+              /tmp/pathways-logs/*
+          fi
+
+          ls -l /tmp/pathways-logs/
+      - name: Dump Pathways daemon logs
+        if: failure()
+        shell: bash
+        run: |
+          shopt -s nullglob
+
+          stderr_logs=(
+            /tmp/pathways-logs/pathways_rm.log
+            /tmp/pathways-logs/pathways_worker.log
+            /tmp/pathways-logs/pathways_proxy.log
+          )
+
+          echo "::group::Pathways runtime build and daemon pids"
+          grep -m1 -h "Build label:" "${stderr_logs[@]}" 2>/dev/null \
+            || echo "(build label not found)"
+          # glog file names end in the pid, so this maps each log below to a daemon.
+          for f in "${stderr_logs[@]}"; do
+            [ -e "$f" ] || continue
+            pid=$(sed -n 's/.*Process id \([0-9]*\).*/\1/p' "$f" | head -1 || true)
+            echo "$(basename "$f" .log) -> pid ${pid:-unknown}"
+          done
+          echo "::endgroup::"
+
+          # Ignore the <binary>.FATAL symlink: the resource manager and the worker are
+          # the same binary, so the worker's later crash overwrites it and hides the
+          # original failure.
+          fatal_files=(/tmp/pathways-logs/*.log.FATAL.*)
+          if [ "${#fatal_files[@]}" -eq 0 ]; then
+            echo "No Pathways FATAL log found. If a daemon died anyway it was killed by a"
+            echo "signal (e.g. OOM) rather than failing a CHECK."
+          else
+            # Sort on the YYYYMMDD-HHMMSS.<pid> glog embeds in the name: the whole name
+            # would group by binary, and the sed above has reset every mtime.
+            mapfile -t fatals < <(
+              for f in "${fatal_files[@]}"; do
+                printf '%s\t%s\n' "${f##*.log.FATAL.}" "$f"
+              done | sort | cut -f2-
+            )
+            echo "Found ${#fatals[@]} FATAL log(s), oldest first. The FIRST one is the root"
+            echo "cause; the later ones are the other daemons losing their peer."
+            for f in "${fatals[@]}"; do
+              echo "::group::FATAL $(basename "$f")"
+              cat "$f"
+              echo "::endgroup::"
+            done
+          fi
+
+          for f in /tmp/pathways-logs/*.log.ERROR.* "${stderr_logs[@]}"; do
+            [ -e "$f" ] || continue
+            echo "::group::tail $(basename "$f")"
+            tail -n 200 "$f"
+            echo "::endgroup::"
+          done
+      - name: Upload Pathways daemon logs
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pathways-logs-${{ inputs.device_name }}-${{ !contains(inputs.pytest_marker, 'not integration_test') && 'integration' || 'unit' }}-${{ inputs.worker_group }}
+          path: /tmp/pathways-logs
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true

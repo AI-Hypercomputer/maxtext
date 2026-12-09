@@ -15,6 +15,7 @@
 """Operations used by Grain"""
 
 import dataclasses
+import re
 import warnings
 from threading import current_thread
 from typing import Any, Iterable, TYPE_CHECKING
@@ -24,11 +25,13 @@ if TYPE_CHECKING:
   import tensorflow as tf
 
 import grain.python as grain
+import jax
 import numpy as np
 from grain._src.python.dataset.sources.tfrecord_dataset import _TFRecordReader, _TFRecordDatasetIterator  # pylint: disable=protected-access
 from grain.experimental import TFRecordIterDataset
 from maxtext.diffusion.block_diffusion import corruption as block_diffusion_corruption
 from maxtext.input_pipeline.protos import example_pb2
+from maxtext.input_pipeline import encoding_dsv4
 from maxtext.input_pipeline import tokenizer
 from maxtext.multimodal import processor as mm_processor
 from maxtext.multimodal import utils as mm_utils
@@ -45,9 +48,11 @@ def normalize_features(x, column_name):
   return {"inputs": x[column_name], "targets": x[column_name]}
 
 
-def get_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token=None):
+def get_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token=None, trust_remote_code=False):
   # Load tokenizer
-  tokenizer_model = tokenizer.build_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token)
+  tokenizer_model = tokenizer.build_tokenizer(
+      tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token, trust_remote_code=trust_remote_code
+  )
   return tokenizer_model
 
 
@@ -109,6 +114,7 @@ def reformat_prompt(
     image_placeholder,
     model_name,
     video_placeholder="<|video|>",
+    audio_placeholder="<|audio|>",
 ):
   """reformat prompt for multimodal SFT"""
   media = example.get("images")
@@ -125,6 +131,8 @@ def reformat_prompt(
       num_images=0 if contains_video else len(media),
       video_placeholder=video_placeholder,
       num_videos=len(media) if contains_video else 0,
+      audio_placeholder=audio_placeholder,
+      num_audios=int(example.get("audios") is not None),
   )
   return example
 
@@ -173,11 +181,33 @@ def pre_process_image_sft(example, image_column, config):
   return example
 
 
-def prepare_text_for_image_fusion(example, column_name, config):
-  """prepare text for image fusion for multimodal SFT"""
+def prepend_bos(example, column_name, bos_id):
+  """Prepends `bos_id` to the token ids in `example[column_name]` unless they already start with it.
+
+  Multimodal SFT tokenizes without BOS because `reformat_prompt` writes the chat format, so prompts whose format
+  leaves BOS to the token ids (see `mm_processor.reformatted_prompt_needs_bos`) get it here.
+  """
+  tokens = example[column_name]
+  if len(tokens) == 0 or tokens[0] != bos_id:
+    if isinstance(tokens, np.ndarray):
+      tokens = np.concatenate([np.asarray([bos_id], dtype=tokens.dtype), tokens])
+    else:
+      tokens = [bos_id, *tokens]
+  example[column_name] = tokens
+  return example
+
+
+def prepare_text_for_image_fusion(example, column_name, config, media_column="images"):
+  """prepare text for image (or audio, `media_column="audios"`) fusion for multimodal SFT"""
   example[column_name] = mm_processor.prepare_text_for_image_fusion(
-      tokens=example[column_name], config=config, processor_output=example["images"]
+      tokens=example[column_name], config=config, processor_output=example[media_column]
   )
+  return example
+
+
+def pre_process_audio_sft(example, config):
+  """Featurizes the "audios" clip into a static-shape `PreprocessorOutput` for audio SFT."""
+  example["audios"] = mm_processor.preprocess_audio_for_training(example["audios"], config)
   return example
 
 
@@ -251,6 +281,46 @@ def extract_token_ids(tokens):
     raise ValueError(f"Can't extract token_ids from type {type(tokens)}")
 
 
+_DEEPSEEK_PAD_TOKEN = "<｜▁pad▁｜>"
+
+
+def fix_pad_token_if_needed(tokenizer_model) -> bool:
+  """Remaps pad_token to `<｜▁pad▁｜>` when the tokenizer shares one id for pad and EOS.
+
+  DeepSeek-V3, V3.2 and V4 tokenizers set pad_token == eos_token (id 1) while reserving
+  `<｜▁pad▁｜>` (id 2). SFT masks prompt targets with pad_id and drops targets equal to pad_id
+  from the loss, so a shared id also drops every completion EOS.
+
+  Args:
+    tokenizer_model: A Hugging Face tokenizer; modified in place.
+
+  Returns:
+    True if pad_token was remapped.
+  """
+  pad_id = getattr(tokenizer_model, "pad_token_id", None)
+  eos_id = getattr(tokenizer_model, "eos_token_id", None)
+  if pad_id is None or pad_id != eos_id:
+    return False
+  try:
+    if hasattr(tokenizer_model, "get_vocab"):
+      has_token = _DEEPSEEK_PAD_TOKEN in tokenizer_model.get_vocab()
+    elif hasattr(tokenizer_model, "convert_tokens_to_ids"):
+      token_id = tokenizer_model.convert_tokens_to_ids(_DEEPSEEK_PAD_TOKEN)
+      has_token = token_id is not None and token_id != getattr(tokenizer_model, "unk_token_id", None)
+    else:
+      has_token = False
+  except Exception:  # pylint: disable=broad-exception-caught
+    has_token = False
+  if not has_token:
+    return False
+  tokenizer_model.pad_token = _DEEPSEEK_PAD_TOKEN
+  max_logging.log(
+      f"Tokenizer pad_token_id == eos_token_id ({eos_id}); remapped pad_token to {_DEEPSEEK_PAD_TOKEN} "
+      f"(pad_id {tokenizer_model.pad_token_id}) so completion EOS tokens keep their loss weight."
+  )
+  return True
+
+
 def _split_turn_into_prompt_and_completion(tokenizer_model, round_msgs):
   """Splits a conversational round (system + user + assistant) into prompt and completion formatted strings.
 
@@ -298,7 +368,89 @@ def _get_completion_in_chat_template(tokenizer_model, round_msgs):
   return completion_str
 
 
-def apply_chat_template(example, tokenizer_model, data_column_name):
+_DS4_TURN_RE = re.compile(
+    re.escape(encoding_dsv4.ASSISTANT_SP_TOKEN)
+    + f"({re.escape(encoding_dsv4.thinking_start_token)}|"
+    + f"{re.escape(encoding_dsv4.thinking_end_token)})"
+    + f"(?:{re.escape(encoding_dsv4.DS_TASK_SP_TOKENS['action'])})?"
+    + f"(.*?{re.escape(encoding_dsv4.eos_token)})",
+    re.DOTALL,
+)
+
+
+def _is_deepseek_v4(tokenizer_model, model_name=None) -> bool:
+  """Detects DeepSeek-V4 by model or tokenizer name.
+
+  Vocabulary checks are not used: the DeepSeek-V3.2 tokenizer has the same special tokens and
+  also ships without a chat template, but uses a different encoding.
+  """
+  for name in (model_name, getattr(tokenizer_model, "model_name", None), getattr(tokenizer_model, "name_or_path", None)):
+    if name and any(x in str(name).lower() for x in ("deepseek4", "deepseek-v4", "deepseek_v4")):
+      return True
+  return False
+
+
+def _format_conversations_dsv4(example, data_column_name):
+  """Formats DeepSeek-V4 conversational data using encoding_dsv4.encode_messages."""
+  raw_messages = example[data_column_name]
+  for idx, message in enumerate(raw_messages):
+    if message.get("role") == "system" and idx != 0:
+      raise ValueError(f"System message found at index {idx}. System messages must be at index 0.")
+
+  assistants = [m for m in raw_messages if m.get("role") == "assistant"]
+  if not assistants:
+    example["is_prompt"] = []
+    example[data_column_name] = []
+    return example
+
+  last_assistant_idx = max(i for i, m in enumerate(raw_messages) if m.get("role") == "assistant")
+  messages_to_encode = list(raw_messages[: last_assistant_idx + 1])
+  if example.get("tools") and not any(m.get("tools") for m in messages_to_encode):
+    target_idx = next(
+        (i for i, m in enumerate(messages_to_encode) if m.get("role") in ("system", "developer")),
+        None,
+    )
+    if target_idx is not None:
+      messages_to_encode[target_idx] = {**messages_to_encode[target_idx], "tools": example["tools"]}
+    else:
+      messages_to_encode.insert(0, {"role": "system", "content": "", "tools": example["tools"]})
+  thinking_mode = "thinking" if any(m.get("reasoning_content") for m in messages_to_encode) else "chat"
+  has_tools = bool(example.get("tools")) or any(
+      m.get("tools") or m.get("tool_calls") or m.get("role") == "tool" for m in messages_to_encode
+  )
+  text = encoding_dsv4.encode_messages(messages_to_encode, thinking_mode=thinking_mode, drop_thinking=not has_tools)
+  matches = list(_DS4_TURN_RE.finditer(text))
+  if len(matches) != len(assistants):
+    raise ValueError(
+        f"Mismatch between number of assistant messages ({len(assistants)}) "
+        f"and encoded turns ({len(matches)}). Encoded text: {text!r}"
+    )
+
+  messages = []
+  is_prompt = []
+  cursor = 0
+  for match in matches:
+    # In thinking mode, encode_messages drops the reasoning of assistant turns before the last user
+    # message and renders them after `</think>`. Keep those turns in the prompt so that only turns
+    # with their reasoning are trained.
+    if thinking_mode == "thinking" and match.group(1) == encoding_dsv4.thinking_end_token:
+      continue
+    messages.extend([text[cursor : match.start(2)], match.group(2)])
+    is_prompt.extend([True, False])
+    cursor = match.end(2)
+
+  if cursor != len(text):
+    raise ValueError(
+        f"Encoded text length ({len(text)}) does not match final completion boundary ({cursor}); "
+        f"the final assistant turn was not matched as a trainable completion: {text[cursor:]!r}"
+    )
+
+  example["is_prompt"] = is_prompt
+  example[data_column_name] = messages
+  return example
+
+
+def apply_chat_template(example, tokenizer_model, data_column_name, model_name=None):
   """Formats conversational data by applying the tokenizer's chat template
   and identifying prompt/completion segments for SFT masking.
 
@@ -309,6 +461,8 @@ def apply_chat_template(example, tokenizer_model, data_column_name):
       which contains the specific chat template.
     data_column_name: The name of the column in the `example` dictionary
       that contains the list of messages.
+    model_name: Optional model name used as a fallback to identify models
+      that use a custom chat encoder when `tokenizer_model.chat_template` is None.
 
   Returns:
     The modified `example` dictionary.
@@ -323,6 +477,8 @@ def apply_chat_template(example, tokenizer_model, data_column_name):
   is_prompt = []
   round_msgs = []
   try:
+    if getattr(tokenizer_model, "chat_template", None) is None and _is_deepseek_v4(tokenizer_model, model_name):
+      return _format_conversations_dsv4(example, data_column_name)
     for idx, message in enumerate(example[data_column_name]):
       if message["role"] == "system":
         if idx != 0:
@@ -360,46 +516,66 @@ def tokenization(example, hf_tokenizer, truncation, max_length, column_names):
 @dataclasses.dataclass
 class SFTPromptMasking(grain.MapTransform):
   """Construct inputs and targets for SFT training. Concat prompt and completion to generate inputs.
-  For targets, if train on completion only, the prompt will be masked by unk_id. Otherwise the same as inputs.
+  Causal SFT can mask prompt targets with ``unk_id``. Block diffusion keeps
+  clean same-position targets and emits role-derived completion metadata.
   """
 
-  def __init__(self, text_column_name, completion_only, max_target_length, unk_id=0):
+  def __init__(
+      self,
+      text_column_name,
+      completion_only,
+      max_target_length,
+      unk_id=0,
+      training_objective="causal_lm",
+  ):
+    if training_objective not in ("causal_lm", "block_diffusion"):
+      raise ValueError(f"Unsupported training objective: {training_objective}")
     self.text_column_name = text_column_name
     self.completion_only = completion_only
     self.max_target_length = max_target_length
     self.unk_id = unk_id
+    self.training_objective = training_objective
 
   def map(self, element):
     """
     Maps a single dataset element to an SFT training instance.
     It concatenates the prompt and completion to form the `inputs` sequence.
     For the `targets` sequence:
-    - If `self.completion_only` is `True`, the prompt portion of the
-      concatenated sequence is masked using `self.unk_id`.
+    - If `self.completion_only` is `True`, causal SFT masks the prompt portion
+      with `self.unk_id`; block-diffusion SFT keeps clean targets and records
+      completion eligibility separately.
     - If `self.completion_only` is `False`, the target sequence is
       identical to the input sequence.
     """
-    inputs, targets = [], []
+    is_block_diffusion = self.training_objective == "block_diffusion"
+    inputs, targets, completion_mask = [], [], []
     for i, text in enumerate(element[self.text_column_name]):
       inputs += text
-      targets += [self.unk_id] * len(text) if self.completion_only and element["is_prompt"][i] else text
-    return {
+      is_prompt = element["is_prompt"][i]
+      targets += [self.unk_id] * len(text) if self.completion_only and is_prompt and not is_block_diffusion else text
+      completion_mask += [not is_prompt] * len(text)
+    output = {
         "inputs": np.asarray(inputs[: self.max_target_length], dtype=np.int32),
         "targets": np.asarray(targets[: self.max_target_length], dtype=np.int32),
     }
+    if is_block_diffusion:
+      output["completion_mask"] = np.asarray(completion_mask[: self.max_target_length], dtype=np.int32)
+    return output
 
 
 @dataclasses.dataclass
 class SFTPromptMaskingVision(grain.MapTransform):
-  """SFT prompt masking for multimodal"""
+  """SFT prompt masking for multimodal. Preserves any media columns (e.g. 'images', 'audios')."""
 
-  def __init__(self, query_column, response_column, max_target_length, pad_id):
+  def __init__(self, query_column, response_column, max_target_length, pad_id, media_columns=("images",)):
     self.query_column = query_column
     self.response_column = response_column
     self.max_target_length = max_target_length
     self.pad_id = pad_id
+    self.media_columns = (media_columns,) if isinstance(media_columns, str) else tuple(media_columns)
 
   def map(self, element):
+    """Concatenates query and response tokens, masking query tokens from targets."""
     inputs = np.concatenate((element[self.query_column], element[self.response_column]))
     targets = np.concatenate(
         (
@@ -407,11 +583,14 @@ class SFTPromptMaskingVision(grain.MapTransform):
             element[self.response_column],
         )
     )
-    return {
+    out = {
         "inputs": np.asarray(inputs[: self.max_target_length], dtype=np.int32),
         "targets": np.asarray(targets[: self.max_target_length], dtype=np.int32),
-        "images": element["images"],
     }
+    for col in self.media_columns:
+      if col in element:
+        out[col] = element[col]
+    return out
 
 
 @dataclasses.dataclass
@@ -697,6 +876,19 @@ class NormalizeFeatures(grain.MapTransform):
 
 
 @dataclasses.dataclass
+class AddDefaultPromptIfMissing(grain.MapTransform):
+  """Populates `prompt_column` with `default_prompt` when absent from a dict element."""
+
+  prompt_column: str
+  default_prompt: str
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(element, dict) and self.prompt_column not in element:
+      return {**element, self.prompt_column: self.default_prompt}
+    return element
+
+
+@dataclasses.dataclass
 class KeepFeatures(grain.MapTransform):
   """Filter dataset elements to specified features for parquet and other non-proto formats.
 
@@ -855,6 +1047,25 @@ class PadOrTrimToMaxLength(grain.MapTransform):
           f"registered in `PadOrTrimToMaxLength`. Qwen models use native dynamic grids and must be "
           f"registered to bypass image padding."
       )
+    elif vision_block == "deepseek41":
+      max_num_items = self.max_num_images_per_example if self.max_num_images_per_example > 0 else 1
+
+      def _pad_ds41(tensor: np.ndarray, label: str) -> np.ndarray:
+        if tensor.shape[0] > max_num_items:
+          raise ValueError(f"Number of {label} ({tensor.shape[0]}) exceeds the maximum allowed ({max_num_items}).")
+        if tensor.shape[0] < max_num_items:
+          pad_shape = (max_num_items - tensor.shape[0],) + tensor.shape[1:]
+          pad_arr = np.zeros(pad_shape, dtype=tensor.dtype)
+          tensor = np.concatenate([tensor, pad_arr], axis=0) if tensor.size > 0 else pad_arr
+        return tensor
+
+      preprocessed_image.pixel_values = _pad_ds41(preprocessed_image.pixel_values, "images")
+      if preprocessed_image.pixel_mask is not None:
+        preprocessed_image.pixel_mask = _pad_ds41(preprocessed_image.pixel_mask, "masks")
+      image_grids = getattr(preprocessed_image, "image_grids", None)
+      if image_grids is not None:
+        preprocessed_image.image_grids = _pad_ds41(image_grids, "image_grids")  # type: ignore[attr-defined]
+      return preprocessed_image
 
     # Determine the maximum number of images/masks allowed.
     image_offsets = mm_processor.get_image_offsets(self.config, preprocessed_image)
@@ -914,9 +1125,9 @@ class PadOrTrimToMaxLength(grain.MapTransform):
         self.config is not None and getattr(self.config, "training_objective", "causal_lm") == "block_diffusion"
     )
     for data_column in data_columns:
-      if data_column != "images":
+      if data_column not in ("images", "audios", "completion_mask"):
         if isinstance(element[data_column], mm_utils.PreprocessorOutput):
-          raise TypeError("Only 'images' column can be of type PreprocessorOutput.")
+          raise TypeError("Only 'images' and 'audios' columns can be of type PreprocessorOutput.")
 
         if preserve_pad_valued_tokens:
           element[f"{data_column}_segmentation"] = np.ones(
@@ -949,7 +1160,9 @@ class PadOrTrimToMaxLength(grain.MapTransform):
 
         element["images"] = self._pad_image_and_mask(element["images"])  # pyrefly: ignore[bad-argument-type]
 
-      elif preserve_pad_valued_tokens and key.endswith(("_segmentation", "_position")):
+      elif key == "audios":
+        pass  # already a static-shape PreprocessorOutput (see `ExtractAudios`)
+      elif key == "completion_mask" or (preserve_pad_valued_tokens and key.endswith(("_segmentation", "_position"))):
         element[key] = self._pad_text(element[key], self.max_length, 0)  # pyrefly: ignore[bad-argument-type]
       elif "true_length" not in key:
         element[key] = self._pad_text(element[key], self.max_length, self.pad_id)  # pyrefly: ignore[bad-argument-type]
@@ -996,8 +1209,27 @@ class ExtractImagesAndMasks(grain.MapTransform):
     pixel_grid_thw = getattr(preprocessed_image, "pixel_grid_thw", None)
     if pixel_grid_thw is not None:
       output["image_grid_thw"] = pixel_grid_thw
+    image_grids = getattr(preprocessed_image, "image_grids", None)
+    if image_grids is not None:
+      output["image_grids"] = image_grids
 
     return output
+
+
+@dataclasses.dataclass
+class ExtractAudios(grain.MapTransform):
+  """Replaces the "audios" `PreprocessorOutput` with its `[T_mel, n_mels]` features (one clip per example).
+
+  The clip length is already encoded as the number of audio placeholder tokens in "inputs".
+  """
+
+  def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    audios = element.get("audios")
+    if audios is None:
+      return element
+    if not isinstance(audios, mm_utils.PreprocessorOutput):
+      raise TypeError(f"'audios' must be of type PreprocessorOutput, but got {type(audios)}")
+    return {**element, "audios": np.asarray(audios.audio_values[0], dtype=np.float32)}
 
 
 @dataclasses.dataclass
@@ -1017,10 +1249,11 @@ class FoldImagesIntoBatch(grain.MapTransform):
   """
 
   model_name: str | None = None
+  config: Any = None
 
   def __post_init__(self):
     """Initializes the target shape after the dataclass is created."""
-    self.target_shape = mm_processor.get_dummy_image_shape_for_init(self.model_name)
+    self.target_shape = mm_processor.get_dummy_image_shape_for_init(self.model_name, config=self.config)
 
   def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Applies the folding transformation to the 'images' field if present."""
@@ -1038,6 +1271,16 @@ class FoldImagesIntoBatch(grain.MapTransform):
       second_per_grids = element.get("second_per_grids")
       if second_per_grids is not None:
         element["second_per_grids"] = second_per_grids.reshape(-1)
+      return element
+
+    image_grids = element.get("image_grids")
+    if image_grids is not None:
+      if images.ndim > 4:
+        element["images"] = images.reshape(-1, *images.shape[-3:])
+        image_masks = element.get("image_masks")
+        if image_masks is not None and image_masks.ndim > 2:
+          element["image_masks"] = image_masks.reshape(-1, image_masks.shape[-1])
+        element["image_grids"] = image_grids.reshape(-1, *image_grids.shape[-2:])
       return element
 
     # If ndim is greater than the expected ndim for a batched image tensor,
@@ -1380,6 +1623,7 @@ class BlockDiffusionCorruption(grain.RandomMapTransform):
   logit_alignment: str = "same_position"
   canvas_policy: str = "all_masked"
   axis: int = 1
+  completion_only: bool = False
 
   def random_map(self, element, rng: np.random.Generator):
     """Corrupts inputs while preserving clean targets and input metadata."""
@@ -1391,9 +1635,51 @@ class BlockDiffusionCorruption(grain.RandomMapTransform):
           "inputs, targets, and targets_segmentation must have identical shapes, got "
           f"{inputs.shape}, {targets.shape}, and {targets_segmentation.shape}"
       )
+    validity_mask = targets_segmentation != 0
+    raw_completion_mask = element.get("completion_mask")
+    if raw_completion_mask is None:
+      if self.completion_only:
+        if "completion_mask" not in element:
+          raise ValueError("completion-only block diffusion requires an explicit completion_mask")
+        raise ValueError("completion-only block diffusion requires a non-None completion_mask")
+      completion_mask = validity_mask
+    else:
+      completion_mask = np.asarray(raw_completion_mask) != 0
+    if completion_mask.shape != inputs.shape:
+      raise ValueError(f"completion_mask must match inputs shape; received {completion_mask.shape} and {inputs.shape}")
+    if np.any(completion_mask & ~validity_mask):
+      raise ValueError("completion_mask must be a subset of valid target positions")
+    can_validate_block_order = (
+        self.completion_only
+        and self.block_size > 0
+        and inputs.ndim > 0
+        and -inputs.ndim <= self.axis < inputs.ndim
+        and inputs.shape[self.axis % inputs.ndim] > 0
+    )
+    if can_validate_block_order:
+      axis = self.axis % inputs.ndim
+      sequence_length = inputs.shape[axis]
+      block_count = (sequence_length + self.block_size - 1) // self.block_size
+      padded_length = block_count * self.block_size
+
+      def _as_blocks(mask):
+        rows = np.moveaxis(mask, axis, -1).reshape(-1, sequence_length)
+        padded = np.pad(rows, ((0, 0), (0, padded_length - sequence_length)))
+        return padded.reshape(rows.shape[0], block_count, self.block_size)
+
+      validity_blocks = _as_blocks(validity_mask)
+      completion_blocks = _as_blocks(completion_mask)
+      seen_completion = np.maximum.accumulate(completion_blocks, axis=-1)
+      if np.any(seen_completion & validity_blocks & ~completion_blocks):
+        raise ValueError(
+            "completion-only block diffusion cannot place a prompt token after "
+            "a completion token in the same diffusion block; split the example "
+            "or align the next prompt to a block boundary"
+        )
+    supervision_mask = completion_mask if self.completion_only else validity_mask
     result = block_diffusion_corruption.corrupt_tokens(
         inputs,
-        targets_segmentation != 0,
+        supervision_mask,
         rng,
         block_size=self.block_size,
         mask_id=self.mask_id,
@@ -1518,3 +1804,44 @@ class ComputeQwen3OmniPositions(grain.MapTransform):
       element.pop("second_per_grids", None)
 
     return element
+
+
+def get_data_replica(config) -> tuple[int, int]:
+  """Returns `(data_replica_index, num_data_replicas_per_process)` of the data replica `config` loads for.
+
+  Configs without these fields (e.g. duck-typed test configs) load for a single replica.
+
+  Raises:
+    ValueError: If the index is not in `[0, num_data_replicas_per_process)`.
+  """
+  num_replicas = getattr(config, "num_data_replicas_per_process", 1)
+  replica_index = getattr(config, "data_replica_index", 0)
+  if num_replicas < 1 or not 0 <= replica_index < num_replicas:
+    raise ValueError(
+        f"data_replica_index ({replica_index}) must be in [0, num_data_replicas_per_process ({num_replicas}))."
+    )
+  return replica_index, num_replicas
+
+
+def get_all_replicas_batch_size(config, batch_size: int) -> int:
+  """Returns the per-step batch of all `num_data_replicas_per_process` replicas, given one replica's `batch_size`.
+
+  A config's global batch sizes (e.g. `global_batch_size_to_load`) are those of its own replica, but the shards of
+  `get_dataloading_shard` cover all replicas. Anything sized for the whole shard set, such as ElasticIterator's
+  global batch or the mmap_npy sample budget, must use this total.
+  """
+  return batch_size * get_data_replica(config)[1]
+
+
+def get_dataloading_shard(config, process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
+  """Returns `(shard_index, shard_count)` of the data this process and data replica should load.
+
+  Loading host `h` (its position in `process_indices`) owns shards `shard_offset * num_hosts + h` for
+  `shard_offset < shards_per_host`; each of those is further split among the process's
+  `num_data_replicas_per_process` replicas. Consumers that size batches or sample budgets for all
+  `shard_count` shards must scale the replica's batch with `get_all_replicas_batch_size`.
+  """
+  replica_index, num_replicas = get_data_replica(config)
+  num_hosts = len(process_indices)
+  host_shard = shard_offset * num_hosts + process_indices.index(jax.process_index())
+  return host_shard * num_replicas + replica_index, num_hosts * shards_per_host * num_replicas

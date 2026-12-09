@@ -14,9 +14,11 @@
 
 """The NNX Unified TrainState."""
 
+import collections
 from typing import Any
 
 from flax import nnx
+from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
 
@@ -42,12 +44,14 @@ class TrainStateNNX(nnx.Module):
     self.model = model
     self.optimizer = optimizer
 
-  def apply_gradients(self, grads: Any, **kwargs):
+  def apply_gradients(self, grads: Any, stochastic_rounding_seed: int | None = None, **kwargs):
     """Mimics the Linen apply_gradients function.
 
     Updates the optimizer state, applies updates to parameters, and increments
     the step counter. Only updates `self.model`. Extra kwargs (e.g. loss/grad_norm
     for the skip-step-on-spikes optimizer) are forwarded to the optax update.
+    With `stochastic_rounding_seed` set, bf16 parameters are updated with stochastic
+    rounding seeded from it; None keeps round-to-nearest.
     """
     if self.optimizer is None:
       raise RuntimeError(
@@ -55,12 +59,60 @@ class TrainStateNNX(nnx.Module):
           " an optimizer. This usually happens when the state was created for"
           " inference only."
       )
-    self.optimizer.update(self.model, grads, **kwargs)
+    if stochastic_rounding_seed is None:
+      return self.optimizer.update(self.model, grads, **kwargs)
+    return _update_with_stochastic_rounding(self.optimizer, self.model, grads, stochastic_rounding_seed, **kwargs)
+
+
+_STOCHASTIC_ROUNDING_STREAM = 0x5EED
+
+
+def stochastic_round_to(x: jax.Array, dtype, key: jax.Array) -> jax.Array:
+  """Unbiased stochastic rounding of an f32 array to bf16 (other dtypes: plain cast)."""
+  if jnp.dtype(dtype) != jnp.bfloat16:
+    return x.astype(dtype)
+  x = x.astype(jnp.float32)
+  bits = jax.lax.bitcast_convert_type(x, jnp.uint32)
+  noise = jax.random.bits(key, x.shape, jnp.uint32) & jnp.uint32(0xFFFF)
+  # Adding uniform noise below the bf16 mantissa to the magnitude bits, then truncating, rounds |x| up with
+  # probability (dropped bits / 2^16): E[round(x)] = x. Sign-magnitude makes this correct for both signs.
+  rounded = (bits + noise) & jnp.uint32(0xFFFF0000)
+  out = jax.lax.bitcast_convert_type(rounded, jnp.float32)
+  # Non-finite inputs, and a round-up past the largest bf16, fall back to round-to-nearest.
+  out = jnp.where(jnp.isfinite(out), out, x)
+  return out.astype(jnp.bfloat16)
+
+
+def _update_with_stochastic_rounding(optimizer, model, grads, seed, **kwargs):
+  """Runs nnx.Optimizer.update, then re-applies its updates in f32 with stochastic rounding into bf16 params.
+
+  optimizer.update advances the optimizer state and step exactly as usual and returns the updates; only the
+  parameter write is redone, from a snapshot of the parameters taken before the update.
+  """
+  graph = getattr(optimizer, "graph", None)
+  # Snapshot of the parameters before the update (plain arrays, so the update below does not change them).
+  old_params = nnx.as_pure(nnx.state(model, optimizer.wrt, graph=graph))
+  step = jnp.asarray(optimizer.step[...]).astype(jnp.uint32)
+  # Standard optimizer update: advances optimizer state and step, returns the updates (param write redone below).
+  updates = optimizer.update(model, grads, **kwargs)
+  # A stream of its own (tagged), so it never repeats the weight-init draws of the same seed.
+  key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(seed), _STOCHASTIC_ROUNDING_STREAM), step)
+  leaves, treedef = jax.tree.flatten(old_params)
+  # One independent subkey per parameter, in the params' tree structure, so no two parameters share rounding noise.
+  keys = treedef.unflatten(list(jax.random.split(key, max(len(leaves), 1))[: len(leaves)]))
+
+  def _apply(p, u, k):
+    if u is None:
+      return p
+    return stochastic_round_to(p.astype(jnp.float32) + u.astype(jnp.float32), p.dtype, k)
+
+  nnx.update(model, jax.tree.map(_apply, old_params, updates, keys))
+  return updates
 
 
 # On-disk checkpoint format.
 #
-# A pure_nnx run saves in the same on-disk layout as a Linen run, so the two are
+# A run saves in the same on-disk layout that Linen used, so old and new checkpoints are
 # interchangeable. The NNX state pure dict differs from Linen's in three ways, all
 # reshaped below at save time:
 #   1. top-level keys: {model, optimizer:{step, opt_state}} -> {params:{params:...}, step, opt_state}
@@ -203,6 +255,20 @@ def from_linen_checkpoint_dict(linen_pure_dict):
   return result
 
 
+def _split_checkpoint_components(state: nnx.State):
+  """Partitions an nnx.State by Variable type into `(linen_state, aux, ephemeral, custom_model)`."""
+  params, rng_state, batch_stats, caches, intermediates, rest = nnx.split_state(
+      state, nnx.Param, nnx.RngState, nnx.BatchStat, nnx.Cache, nnx.Intermediate, ...
+  )
+  optimizer = nnx.State({"optimizer": rest["optimizer"]}) if "optimizer" in rest else nnx.State({})
+  custom_model = rest["model"] if "model" in rest else nnx.State({})
+  custom = nnx.State({"model": custom_model}) if "model" in rest else nnx.State({})
+  linen_state = nnx.merge_state(params, optimizer)
+  aux = nnx.merge_state(rng_state, batch_stats, custom)
+  ephemeral = nnx.merge_state(caches, intermediates)
+  return linen_state, aux, ephemeral, custom_model
+
+
 def split_for_checkpoint(state: nnx.State):
   """Partitions an nnx.State by its on-disk destination.
 
@@ -219,14 +285,7 @@ def split_for_checkpoint(state: nnx.State):
   subclass persists (via `aux`) instead of being silently dropped. Save and restore must
   partition identically, so both go through here.
   """
-  params, rng_state, batch_stats, caches, intermediates, rest = nnx.split_state(
-      state, nnx.Param, nnx.RngState, nnx.BatchStat, nnx.Cache, nnx.Intermediate, ...
-  )
-  optimizer = nnx.State({"optimizer": rest["optimizer"]}) if "optimizer" in rest else nnx.State({})
-  custom = nnx.State({"model": rest["model"]}) if "model" in rest else nnx.State({})
-  linen_state = nnx.merge_state(params, optimizer)
-  aux = nnx.merge_state(rng_state, batch_stats, custom)
-  ephemeral = nnx.merge_state(caches, intermediates)
+  linen_state, aux, ephemeral, _ = _split_checkpoint_components(state)
   return linen_state, aux, ephemeral
 
 
@@ -234,7 +293,7 @@ def to_checkpoint_dict(state: nnx.State | nnx.Module):
   """Reshapes an nnx.State into the on-disk checkpoint layout.
 
   Weights (nnx.Param) map to the Linen `params` collection and the optimizer to
-  opt_state/step, so pure_nnx and Linen checkpoints stay interchangeable. Everything else that
+  opt_state/step, so NNX and Linen checkpoints stay interchangeable. Everything else that
   must persist -- rngs/dropout, batch stats, and any custom variable -- goes under an `nnx_aux`
   subtree. Works on a concrete state (save) or an abstract state (restore target).
   """
@@ -246,6 +305,36 @@ def to_checkpoint_dict(state: nnx.State | nnx.Module):
   aux = aux_state.to_pure_dict()
   if aux:
     linen_dict["nnx_aux"] = aux
+  return linen_dict
+
+
+def to_checkpoint_dict_for_save(state: nnx.State | nnx.Module):
+  """Like `to_checkpoint_dict`, plus `params/<col>` copies of custom model variables for params-only loaders.
+
+  Full-state training resume already restores persistent custom non-Param model variables (e.g.
+  `MoEBiasVar`) from `nnx_aux` via `split_for_checkpoint`. Params-only loaders
+  (`load_params_from_path`, `from_pretrained`) only read the Linen `params` subtree, so mirroring
+  each custom collection from the same `_split_checkpoint_components` partition under `params/<col>`
+  keeps save and restore in sync without altering `to_checkpoint_dict` (which also builds restore
+  targets).
+  """
+  if isinstance(state, nnx.Module):
+    state = nnx.state(state)
+  linen_state, aux_state, _, custom_model = _split_checkpoint_components(state)
+  pure = linen_state.to_pure_dict()
+  linen_dict = to_linen_checkpoint_dict({"model": pure.get("model", {}), "optimizer": pure.get("optimizer", {})})
+  aux = aux_state.to_pure_dict()
+  if aux:
+    linen_dict["nnx_aux"] = aux
+  custom_collections: dict[str, dict[tuple[Any, ...], Any]] = collections.defaultdict(dict)
+  for path_tuple, leaf in nnx.to_flat_state(custom_model):
+    if isinstance(leaf, nnx.Variable):
+      col = variablelib.variable_name_from_type(leaf.type, allow_register=True)
+      if col != "params":
+        custom_collections[col][tuple(path_tuple)] = leaf.get_value()
+  if custom_collections and isinstance(linen_dict.get("params"), dict):
+    for col, col_flat in custom_collections.items():
+      linen_dict["params"][col] = nnx.traversals.unflatten_mapping(col_flat)
   return linen_dict
 
 

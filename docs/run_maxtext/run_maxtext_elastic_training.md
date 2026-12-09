@@ -35,19 +35,17 @@ Elastic training keeps the training process alive instead. Three components make
 Because the controller process never exits, the expensive XLA recompile is skipped and recovery is fast.
 
 ```{note}
-This demo shows recovery via *checkpoint restore* on a fixed mesh: when a slice is lost, Pathways waits for a replacement, then all slices restore from the last committed checkpoint. It does **not** show elastic *degradation* (continuing on fewer slices at reduced throughput), which requires dynamic mesh resize and is not covered here.
+This demo shows recovery via *checkpoint restore* on a fixed mesh: when a slice is lost, Pathways waits for a replacement, then all slices restore from the last committed checkpoint. It does **not** show elastic *degradation* (continuing on fewer slices at reduced throughput), which requires dynamic mesh resize; see [Replica resize](#replica-resize-continuing-on-fewer-slices) below for the flags that enable it.
 ```
 
 ## 1. Prerequisites
 
-This guide assumes you already have a **Pathways-enabled GKE cluster** created with `xpk`, and a MaxText Docker image in your Artifact Registry. If you don't:
+This guide assumes you already have a GKE cluster configured for Cluster
+Toolkit, a Pathways runtime available to the workload, and a MaxText Docker
+image in Artifact Registry. If you don't:
 
-1. **Install XPK and create a Pathways GKE cluster.** Follow [Running MaxText with XPK](run_maxtext_via_xpk.md) and the [Pathways & XPK cluster guide](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/create-gke-cluster#xpk). Cluster creation and management is out of scope for this page.
-2. **Build and upload the MaxText Docker image.** See [Build MaxText](../build_maxtext.md).
-
-```{note}
-If you installed `xpk` inside a Python virtual environment (`venv`), reactivate it (e.g., `source <VENV_NAME>/bin/activate`) in any new terminal before running `xpk` commands, or you will hit a `Command xpk not found` error.
-```
+1. **Install Cluster Toolkit and configure GKE.** Follow [Running MaxText with Cluster Toolkit](run_maxtext_via_cluster_toolkit.md). Cluster creation and management is out of scope for this page.
+2. **Build and upload the MaxText Docker image.** See [Build MaxText](../tutorials/build_maxtext.md).
 
 ## 2. Environment configuration
 
@@ -55,43 +53,53 @@ Set these environment variables in your shell. Replace the placeholders with you
 
 ```bash
 # Google Cloud Configuration
-export PROJECT_ID=<GCP project ID>
-export ZONE=<GCP location>        # e.g., 'us-central1'
-export GKE_CLUSTER=<cluster name> # your Pathways-enabled cluster
+export PROJECT_ID=<PROJECT_ID>
+export LOCATION=<ZONE> # e.g., 'us-central1'
+export GKE_CLUSTER=<CLUSTER_NAME>
 
 # Workload Configuration
-# Kubernetes requires workload names to be valid DNS labels (lowercase, no underscores/periods).
-export RUN_NAME="elastic-qwen3-$(date +%Y%m%d-%H%M%S)"
+# Note: Workload names cannot exceed 28 characters and must be valid DNS labels (lowercase alphanumeric and hyphens).
+export RUN_NAME=<RUN_NAME>
 
-# TPU type and slice count. For supported types see src/maxtext/utils/accelerator_to_spec_map.py.
-export TPU_TYPE="v5litepod-16"  # one slice = 16 v5e chips
-export NUM_SLICES=3             # total slices in the run
+# Hardware & Slice Configuration
+export COMPUTE_TYPE=<COMPUTE_TYPE> # e.g., 'ct5lp-hightpu-4t' for v5e
+export TOPOLOGY=<TOPOLOGY>                     # e.g., '4x4' (16 chips)
+export NUM_SLICES=<NUM_SLICES>                 # total slices in the run (e.g., 3)
 
 # MaxText & Storage Configuration
-export BASE_OUTPUT_DIRECTORY=<gcs bucket path>  # e.g., gs://my-bucket/maxtext-runs
-export DOCKER_IMAGE="gcr.io/${PROJECT_ID?}/<your maxtext image>"
+export BASE_OUTPUT_DIRECTORY=<GCS_BUCKET>          # e.g., gs://my-bucket/maxtext-runs
+export DOCKER_IMAGE="us-docker.pkg.dev/cloud-tpu-images/maxtext-images/tpu_pre_training:latest"
+# Or your custom Docker image you pushed in the prerequisite step
+# export DOCKER_IMAGE=<IMAGE_NAME>
 ```
 
 ## 3. Launch the elastic workload
 
-Submit the run with `xpk workload create-pathways`. Two sets of flags make it elastic:
-
-- **On the `xpk` side**, `--elastic-slices` tells Pathways how many slices the workload is allowed to lose and keep going, and `--max-slice-restarts` caps how many times a slice's workers may be restarted.
-- **On the MaxText side** (inside `--command`), `elastic_enabled=true` turns on the `elastic_retry` wrapper, and `enable_single_controller=True` runs training through Pathways. `checkpoint_period` is kept small so a recovery rewinds only a little.
+Configure the GKE credentials and Cluster Toolkit job settings before
+submitting the workload. When submitting with Cluster Toolkit, pass `--pathways`,
+`--num-slices`, `--pathways-gcs-location`, `--pathways-elastic-slices`, and
+`--pathways-max-slice-restarts` to enable elastic training orchestration.
 
 ```bash
-xpk workload create-pathways \
-  --workload=${RUN_NAME?} \
-  --cluster=${GKE_CLUSTER?} \
-  --project=${PROJECT_ID?} \
-  --zone=${ZONE?} \
-  --tpu-type=${TPU_TYPE?} \
+gcloud config set project ${PROJECT_ID?}
+gcloud container clusters get-credentials ${GKE_CLUSTER?} \
+  --location ${LOCATION?} \
+  --project ${PROJECT_ID?}
+gcluster job config set project ${PROJECT_ID?}
+gcluster job config set cluster ${GKE_CLUSTER?}
+gcluster job config set location ${LOCATION?}
+
+gcluster job submit \
+  --image=${DOCKER_IMAGE?} \
+  --name=${RUN_NAME?} \
+  --pathways \
+  --compute-type=${COMPUTE_TYPE?} \
+  --topology=${TOPOLOGY?} \
   --num-slices=${NUM_SLICES?} \
-  --docker-image=${DOCKER_IMAGE?} \
-  --elastic-slices=1 \
-  --max-slice-restarts=10 \
+  --pathways-gcs-location=${BASE_OUTPUT_DIRECTORY?} \
+  --pathways-elastic-slices=1 \
+  --pathways-max-slice-restarts=10 \
   --command="python3 -m maxtext.trainers.pre_train.train \
-    src/maxtext/configs/base.yml \
     base_output_directory=${BASE_OUTPUT_DIRECTORY?} \
     run_name=${RUN_NAME?} \
     model_name=qwen3-0.6b \
@@ -110,7 +118,14 @@ xpk workload create-pathways \
 ```
 
 ```{note}
-`--elastic-slices=1` means the run tolerates losing **one** slice at a time out of `${NUM_SLICES}`. Keep `--max-slice-restarts` and the MaxText `elastic_max_retries` consistent with how many failures you want to ride out.
+  Cluster Toolkit natively supports `--pathways-elastic-slices` (replacing XPK's
+  `--elastic-slices`) and `--pathways-max-slice-restarts` (replacing XPK's
+  `--max-slice-restarts`). These flags configure the Pathways proxy and resource
+  manager to tolerate slice failures and restart failed workers in-process.
+
+  The elastic training configuration parameters (`elastic_enabled`, `elastic_timeout_seconds`,
+  and `elastic_max_retries`) require MaxText 0.2.4 or later (or the official pre-training image
+  `us-docker.pkg.dev/cloud-tpu-images/maxtext-images/tpu_pre_training:latest`).
 ```
 
 ```{warning}
@@ -122,7 +137,11 @@ xpk workload create-pathways \
 List the workload and follow its logs through the Cloud Console (**Kubernetes Engine → Workloads →** your run **→ Logs**), or:
 
 ```bash
-xpk workload list --cluster=${GKE_CLUSTER?} --project=${PROJECT_ID?} --zone=${ZONE?}
+gcluster job list
+# Note: For Pathways workloads (> 5 pods), specify --main-only=false to retrieve logs from all pods:
+gcluster job logs ${RUN_NAME?} --main-only=false
+kubectl get jobset -l gcluster.google.com/workload=${RUN_NAME?}
+kubectl get pods -l jobset.sigs.k8s.io/jobset-name=${RUN_NAME?}
 ```
 
 After XLA compilation (a couple of minutes) you should see elastic training enabled and a steady stream of steps:
@@ -141,10 +160,12 @@ Let it run until the step counter passes the first checkpoint (here, step ~130, 
 To see recovery, remove a worker on one slice. Connect to the cluster and delete a worker pod immediately (`--grace-period=0 --force`), so it does not drain gracefully. This mimics an abrupt hardware failure rather than a clean shutdown:
 
 ```bash
-gcloud container clusters get-credentials ${GKE_CLUSTER?} --location ${ZONE?} --project ${PROJECT_ID?}
+gcloud container clusters get-credentials ${GKE_CLUSTER?} \
+  --location ${LOCATION?} --project ${PROJECT_ID?}
 
 # Pick a worker pod on one slice and remove it immediately.
-WORKER=$(kubectl get pods -o name | grep "${RUN_NAME?}" | grep worker | head -1)
+WORKER=$(kubectl get pods -l gcluster.google.com/workload=${RUN_NAME?} \
+  -o name | grep worker | head -1)
 kubectl delete ${WORKER?} --grace-period=0 --force
 ```
 
@@ -171,19 +192,81 @@ The step counter dropping (for example `150 -> 101`) is the rewind to the last c
 Delete the workload to stop the meter. TPU slices are expensive, so don't skip this.
 
 ```bash
-xpk workload delete --workload=${RUN_NAME?} --cluster=${GKE_CLUSTER?} --project=${PROJECT_ID?} --zone=${ZONE?}
+kubectl delete jobset ${RUN_NAME?}
 ```
 
-If you created the cluster only for this demo, delete it too (see the [XPK documentation](https://github.com/AI-Hypercomputer/xpk) for `xpk cluster delete`).
+You can also cancel the workload through Cluster Toolkit:
+
+```bash
+gcluster job cancel ${RUN_NAME?}
+```
+
+If you created the cluster only for this demo, delete it separately with your
+normal GKE cluster administration workflow.
 
 ## Going further
 
-- **The elastic flags** are documented in `src/maxtext/configs/base.yml`: `elastic_enabled`, `elastic_timeout_seconds`, `elastic_max_retries`, plus `enable_single_controller` (runs training through Pathways) and `checkpoint_period`.
+### Replica resize: continuing on fewer slices
+
+The demo above waits for every slice to come back (`elastic_min_slice_count: -1`). Setting `elastic_min_slice_count` below the number of slices in the job lets training continue on the surviving slices instead (*replica resize*). The mesh is rebuilt and the train step recompiled for the live slices, and the data iterator must be grain's `ElasticIterator` (`grain_use_elastic_iterator=true`) or synthetic data, whose state is a single global position that can be restored onto a different number of hosts.
+
+#### Keeping the global batch size constant
+
+By default (`elastic_global_batch_size_mode: "scaled"`) `per_device_batch_size` stays fixed, so the global batch size shrinks with the live slice count: a 4 → 3 slice event cuts it by 25%, which changes the tokens per step (and hence where a step-indexed learning-rate schedule is in token space) and the gradient noise the optimizer was tuned for.
+
+Two modes keep the global batch of the full job instead. The surviving slices process a *physical* batch of
+
+```
+physical = per_device_batch_size' × live_devices × gradient_accumulation_steps' ≥ logical global batch
+```
+
+and the extra rows are padding with `segmentation = 0`, which contributes nothing to the loss, the gradient or the token count. Each step therefore trains on exactly the same real tokens as on the full allocation, so the learning-rate schedule and the optimizer hyperparameters need no change. The modes differ in how the physical batch is factored:
+
+| `elastic_global_batch_size_mode`          | Behaviour                                                                                                            | Activation memory | Padding                                               |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------- | ----------------------------------------------------- |
+| `"scaled"` (default)                      | keep `per_device_batch_size` and `gradient_accumulation_steps`; the global batch shrinks with the live slices        | unchanged         | none                                                  |
+| `"constant_grad_accum"` (**recommended**) | keep `per_device_batch_size`, grow `gradient_accumulation_steps` to `ceil(GBS / (N_live × B))`; no other flag needed | unchanged         | fewer than one microbatch (e.g. 2048 → 2112 rows, 3%) |
+| `"constant_padded"` (advanced)            | factor the batch as chosen by `elastic_max_per_device_batch_size`, see below                                         | up to the bound   | depends on the bound                                  |
+
+Use `constant_grad_accum` whenever the recipe fills HBM at the nominal batch: the per-device batch, the activation memory and the compiled microbatch shapes are the same before and after a resize. `constant_padded` is for recipes with HBM headroom, where raising the per-device batch can pad less than growing the accumulation steps. Its bound chooses the factoring:
+
+| `elastic_max_per_device_batch_size` (`constant_padded`) | Behaviour                                                                                                                                                                                    | Activation memory        | Padding                                                                                          |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------ |
+| `-1` (default)                                          | keep `gradient_accumulation_steps`, round `per_device_batch_size` up to `ceil(B × N_job / N_live)`                                                                                           | grows by the same factor | up to a full microbatch per accumulation step; 33% at `per_device_batch_size=1` for 4 → 3 slices |
+| `= per_device_batch_size`                               | same as `constant_grad_accum`                                                                                                                                                                | unchanged                | fewer than one microbatch                                                                        |
+| larger                                                  | search the per-device batches in `[per_device_batch_size, bound]` (never below `per_device_batch_size`) and pick the factoring with the least padding (ties to the smaller per-device batch) | up to the bound          | least of the above, e.g. GBS 1024 on 96 chips: B'=11, K'=1 pads 3% where B'=8, K'=2 pads 33%     |
+
+Set the bound to the largest `per_device_batch_size` you have verified fits in HBM. As a safety net, whenever a `constant_padded` resize raises the per-device batch above its nominal value (never the case with `constant_grad_accum`) the compiled train step is checked against `elastic_hbm_budget_fraction` (default 90%) of device HBM; if it does not fit (or the compile itself runs out of HBM), the attempt restarts on the same slices with `elastic_max_per_device_batch_size` set to the nominal per-device batch, so only the accumulation steps grow. The check runs on the ahead-of-time compile of the train step, which AutoPGLE (`jax_enable_pgle`) skips: with PGLE the pre-flight is skipped (a log line says so) and an over-sized per-device batch only fails at the first train step, so set `elastic_max_per_device_batch_size` explicitly in PGLE runs. With `use_tunix_gradient_accumulation: true` or an FP8 `quantization` (`fp8`, `nanoo_fp8`, `fp8_gpu`, `te_fp8_delayedscaling`) there is no fallback, because the accumulation steps may not change: a step that compiles but is over the budget only logs a warning and runs, and a compile that runs out of HBM fails with an error that suggests `elastic_global_batch_size_mode: scaled`. Every attempt logs the chosen factoring, for example `per_device_batch_size 1 -> 1, gradient_accumulation_steps 16 -> 22, physical batch 2112 for logical batch 2048 (64 padded rows)`.
+
+Both constant modes currently require an integer `per_device_batch_size`, synthetic data or grain's `ElasticIterator`, and are not supported with DPO, QK-clip, DiLoCo, rampup batch size or, when the accumulation steps may change (`constant_grad_accum`, or `constant_padded` with a bound), `use_tunix_gradient_accumulation` and FP8 quantization (padded rows would take part in pairing or batch statistics).
+
+**MoE.** The padded rows are kept out of the mixture-of-experts layers: every `RoutedMoE` call receives a `token_mask` (`decoder_segment_ids != 0`), and a padded token is given no expert (id `-1`) and zero routing weight *after* the router has run, so the real tokens' routing is untouched. Padded tokens therefore take no expert capacity (`capacity_factor`), are not counted in the load-balance loss (whose per-sequence means and batch mean cover the real tokens and rows only, so it does not scale with the amount of padding; on the sparse path the batch mean is reduced across the batch shards, so it stays a global mean when the padding sits at the tail of the batch and some devices hold only padded rows) or in the loss-free-balancing routed-bias update, and produce a zero output. This holds for the dense and the sparse (megablox / ragged-dot / ring-of-experts / ragged all-to-all) paths and every router type. Two caveats:
+
+- On the sparse path a padded token still occupies a (zero-weight) row of the expert GMM. Under a capped ragged buffer (`ragged_buffer_factor > 0`) those rows are spread round-robin over the experts and count toward the buffer, which is itself sized by the physical batch, so the buffer is never fuller than on the unpadded batch but the exact set of dropped tokens can differ; with `use_ring_of_experts` and `use_ragged_sort` padded tokens are instead sorted past the last expert and ignored.
+- MoE implementations that bypass `RoutedMoE`'s routing take no mask and are rejected by the config validation: `te_moe_block=True` (TransformerEngine), `use_batch_split_schedule=True`, `use_lineage=True`, `use_m3_model=True` and `decoder_block=kimi_linear` (Kimi-K3, whose latent MoE block does not pass the mask on).
+
+#### Choosing a batch size that needs no padding
+
+With `constant_grad_accum`, or `constant_padded` with a bound (the planner can always fall back to the nominal `per_device_batch_size`), padding is zero whenever the logical global batch divides by `live_devices × per_device_batch_size` for every slice count you intend to tolerate, i.e. when `global_batch / per_device_batch_size` is a multiple of the least common multiple of those device counts. In general the global batch must therefore be a multiple of `per_device_batch_size × lcm(device counts)`: with `per_device_batch_size=2`, 4 → 3 slices of 32 chips needs a multiple of 768, not 384. For 32-chip slices and `per_device_batch_size=1`:
+
+| Slices tolerated | Global batch must be a multiple of (`per_device_batch_size=1`) |
+| ---------------- | -------------------------------------------------------------- |
+| 4 → 3 (or 2)     | 384                                                            |
+| 8 → 7            | 1,792                                                          |
+| 8 → 7, 6, 5      | 26,880                                                         |
+| 16 → 15          | 7,680                                                          |
+
+A power-of-2 global batch is never such a multiple when losing one slice leaves a factor of 3, 5 or 7, which is why the constant modes pad instead.
+
+This rule does not apply to the default `constant_padded` (`elastic_max_per_device_batch_size=-1`): it keeps `gradient_accumulation_steps` and rounds the per-device batch up to `ceil(per_device_batch_size × job_devices / live_devices)`, so it pads unless `per_device_batch_size × job_devices` divides by `live_devices`, whatever the global batch. For example, `per_device_batch_size=1`, `gradient_accumulation_steps=3` and global batch 384 on 4 → 3 slices of 32 chips gives `per_device_batch_size=2`, `gradient_accumulation_steps=3`, a physical batch of 576 rows (33% padding), even though 384 is in the table above.
+
+- **The elastic flags** are documented in `src/maxtext/configs/base.yml`: `elastic_enabled`, `elastic_timeout_seconds`, `elastic_max_retries`, `elastic_min_slice_count`, `elastic_global_batch_size_mode`, `elastic_max_per_device_batch_size`, plus `enable_single_controller` (runs training through Pathways) and `checkpoint_period`.
 - **A larger model** changes the checkpoint size that streams through Pathways during recovery; size the controller and adjust `checkpoint_period` accordingly.
-- **Custom Pathways server args** can be passed through `xpk` with `--custom-pathways-proxy-server-args` if you need finer control than `--elastic-slices` exposes.
+- **Custom Pathways server args** must be provided through the Pathways-aware
+  JobSet or workload template submitted through Cluster Toolkit.
 
 ## More information
 
-- [Running MaxText with XPK](run_maxtext_via_xpk.md)
+- [In-memory snapshotting on GKE with Pathways](run_maxtext_snapshotting.md)
 - [Running MaxText via Pathways](run_maxtext_via_pathways.md)
 - [Pathways on Cloud documentation](https://cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/pathways-intro)

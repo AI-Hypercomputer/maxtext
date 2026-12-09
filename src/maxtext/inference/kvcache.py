@@ -19,23 +19,17 @@ from typing import Any, Optional, Callable
 import jax
 import jax.numpy as jnp
 
-from flax import linen as nn
 from flax import nnx
+import qwix
 
-from aqt.jax.v2 import config as aqt_config
-from aqt.jax.v2.aqt_tensor import QTensor as KVTensor
-from aqt.jax.v2.flax import aqt_flax
-
-from maxtext.layers import nnx_wrappers
-from maxtext.layers.initializers import variable_to_logically_partitioned
 
 from maxtext.common.common_types import Array, AxisNames, AxisIdxes, Config, CACHE_BATCH_PREFILL, DType, MODEL_MODE_PREFILL, MODEL_MODE_TRAIN, MODEL_MODE_AUTOREGRESSIVE, CACHE_HEADS_NONE, DECODING_ACTIVE_SEQUENCE_INDICATOR
 from maxtext.common.common_types import CACHE_BATCH, CACHE_SEQUENCE, CACHE_HEADS, CACHE_KV, CACHE_SCALE_BATCH, CACHE_SCALE_SEQUENCE, CACHE_SCALE_HEADS, CACHE_SCALE_KV
+from maxtext.utils.sharding import with_logical_constraint
 
 
-MAX_INT8 = 127.5
-MAX_INT4 = 7.5
-E4M3_MAX = jnp.finfo(jnp.float8_e4m3fn).max.astype(jnp.float32)
+# dtype of the cached_*_scale buffers.
+KV_SCALE_DTYPE = jnp.bfloat16
 
 
 def reverse_transpose(transposed_array, transpose_axis_order):
@@ -66,180 +60,32 @@ class KVQuant:
       return jnp.float8_e4m3fn
     raise ValueError(f"Invalid kv_quant_dtype: {dtype_cfg}")
 
-  def _get_max_axis(self, axis_names: AxisNames):
+  def _get_channelwise_axes(self, axis_names: AxisNames) -> tuple[int, ...]:
+    """Returns the axes that get separate scales in `qwix.quantize`.
+
+    `kv_quant_axis` names the axes reduced into a single scale (`dkv`, or `heads` and `dkv`),
+    whereas Qwix's `channelwise_axes` expects the remaining axes.
+    """
     if self.axis_cfg == "dkv":
-      return axis_names.index(CACHE_KV)
-    if self.axis_cfg == "heads_and_dkv":
-      return (axis_names.index(CACHE_HEADS), axis_names.index(CACHE_KV))
-    raise ValueError(f"Invalid KV quant axis cfg: {self.axis_cfg}")
+      reduced_axes = {axis_names.index(CACHE_KV)}
+    elif self.axis_cfg == "heads_and_dkv":
+      # The heads axis is CACHE_HEADS_NONE when it is replicated (e.g. MQA's single head).
+      heads_axis = CACHE_HEADS if CACHE_HEADS in axis_names else CACHE_HEADS_NONE
+      reduced_axes = {axis_names.index(heads_axis), axis_names.index(CACHE_KV)}
+    else:
+      raise ValueError(f"Invalid KV quant axis cfg: {self.axis_cfg}")
+    return tuple(i for i in range(len(axis_names)) if i not in reduced_axes)
 
-  def quantize(self, kv: Array, axis_names: AxisNames):
-    """Quantize key/values stored in kvcache."""
+  def quantize(self, kv: Array, axis_names: AxisNames) -> tuple[Array, Array]:
+    """Quantizes a key or value tensor into `(qvalue, scale)` for the KV cache."""
     assert self.axis_cfg, "KV quant axis cannot be None"
-    max_axis = self._get_max_axis(axis_names)
-    scale = jnp.max(jnp.abs(kv), axis=max_axis, keepdims=True)
-    if self.dtype == jnp.int8:
-      value = jnp.int8(jnp.rint(kv * (MAX_INT8 / scale)))
-      return value, scale
-    if self.dtype == jnp.int4:
-      value = jnp.int4(jnp.rint(kv * (MAX_INT4 / scale)))
-      return value, scale
-    if self.dtype == jnp.float8_e4m3fn:
-      value = jnp.float8_e4m3fn(kv * (E4M3_MAX / scale))
-      return value, scale
-    raise ValueError(f"Invalid KV quant dtype:{self.dtype}.")
-
-  def einsum_fn_with_rhs_qtensor(
-      self,
-      rhs_dequant_mode=None,
-      rhs_calibration_mode=None,
-      lhs_dequant_mode=None,
-      lhs_calibration_mode=None,
-  ):
-    """einsum function where QTensor is the right-hand-side"""
-    # Assumes kv is already quantized.
-    einsum = jnp.einsum
-    if self.dtype != jnp.float8_e4m3fn:
-      num_bits = 4 if self.dtype == jnp.int4 else 8
-      kv_cfg = aqt_config.dot_general_make(
-          lhs_bits=None,
-          rhs_bits=num_bits,
-          bwd_bits=None,
-          use_fwd_quant=False,
-      )
-    else:
-      kv_cfg = aqt_config.config_fwd_fp8()
-
-    if rhs_dequant_mode:
-      aqt_config.set_fwd_dequant_mode(kv_cfg, rhs_dequant_mode=rhs_dequant_mode)
-    if rhs_calibration_mode:
-      aqt_config.set_fwd_calibration_mode(
-          kv_cfg,
-          rhs_calibration_mode=rhs_calibration_mode,
-      )
-    if lhs_dequant_mode:
-      aqt_config.set_fwd_dequant_mode(kv_cfg, lhs_dequant_mode=lhs_dequant_mode)
-    if lhs_calibration_mode:
-      aqt_config.set_fwd_calibration_mode(
-          kv_cfg,
-          lhs_calibration_mode=lhs_calibration_mode,
-      )
-    einsum = aqt_flax.AqtEinsum(
-        rhs_quant_mode=aqt_flax.QuantMode.TRAIN,
-        lhs_freeze_mode=aqt_flax.FreezerMode.NONE,
-        rhs_freeze_mode=aqt_flax.FreezerMode.NONE,
-        cfg=kv_cfg,
+    quantized = qwix.quantize(
+        kv,
+        self.dtype,
+        channelwise_axes=self._get_channelwise_axes(axis_names),
+        scale_dtype=KV_SCALE_DTYPE,
     )
-    return einsum
-
-  def einsum_fn_with_rhs_qtensor_and_dequant(self):
-    """Get einstein summation for different dequant modes."""
-    if self.dtype == jnp.float8_e4m3fn:
-      return self.einsum_fn_with_rhs_qtensor(
-          lhs_dequant_mode=aqt_config.DequantMode.THIS_INPUT,
-          lhs_calibration_mode=aqt_config.CalibrationMode.REMAINING_AXIS,
-          rhs_dequant_mode=aqt_config.DequantMode.OTHER_INPUT,
-          rhs_calibration_mode=aqt_config.CalibrationMode.REMAINING_AXIS,
-      )
-    else:
-      return self.einsum_fn_with_rhs_qtensor(
-          rhs_dequant_mode=aqt_config.DequantMode.OTHER_INPUT,
-          rhs_calibration_mode=aqt_config.CalibrationMode.REMAINING_AXIS,
-      )
-
-
-def kv_cache_as_linen(
-    *,
-    max_prefill_length: int,
-    max_target_length: int,
-    batch: int,
-    key_seq_len: int,
-    value_seq_len: int,
-    key_heads: int,
-    value_heads: int,
-    key_head_size: int,
-    value_head_size: int,
-    dtype: DType,
-    kv_quant: None | KVQuant = None,
-    prefill_cache_logical_axis_names: AxisNames = (CACHE_BATCH_PREFILL, CACHE_SEQUENCE, CACHE_HEADS, CACHE_KV),
-    cache_logical_axis_names: AxisNames = (CACHE_BATCH, CACHE_SEQUENCE, CACHE_HEADS, CACHE_KV),
-    cache_scale_logical_axis_names: AxisNames = (
-        CACHE_SCALE_BATCH,
-        CACHE_SCALE_SEQUENCE,
-        CACHE_SCALE_HEADS,
-        CACHE_SCALE_KV,
-    ),
-    prefill_cache_axis_order: AxisIdxes = (1, 2, 0, 3),
-    ar_cache_axis_order: AxisIdxes = (1, 2, 0, 3),
-    key_axis_order: AxisIdxes = (2, 0, 1, 3),
-    use_chunked_prefill: bool = False,
-    model_mode: str = MODEL_MODE_PREFILL,
-    is_gdn: bool = False,
-    is_deepseek_v4: bool = False,
-    compress_rate: int = 1,
-    is_indexer: bool = False,
-    conv_kernel_size: int = 0,
-    conv_dim: int = 0,
-    name: str | None = None,
-):
-  """Initializes the KVCache module and returns it as a Linen module.
-
-  Args:
-    max_prefill_length: The maximum prefill length.
-    max_target_length: The maximum target length.
-    batch: The batch size.
-    key_seq_len: The key sequence length.
-    value_seq_len: The value sequence length.
-    key_heads: The number of key heads.
-    value_heads: The number of value heads.
-    key_head_size: The key head size.
-    value_head_size: The value head size.
-    dtype: The data type.
-    kv_quant: The KVQuant configuration.
-    prefill_cache_logical_axis_names: The logical axis names for the prefill cache.
-    cache_logical_axis_names: The logical axis names for the cache.
-    cache_scale_logical_axis_names: The logical axis names for the cache scale.
-    prefill_cache_axis_order: The axis order for the prefill cache.
-    ar_cache_axis_order: The axis order for the autoregressive cache.
-    key_axis_order: The axis order for the key.
-    use_chunked_prefill: Whether to use chunked prefill.
-    model_mode: The model mode.
-    name: The name of the Linen module.
-
-  Returns:
-    A Linen module that wraps the NNX `KVCache` module.
-  """
-  return nnx_wrappers.to_linen(
-      KVCache,
-      max_prefill_length=max_prefill_length,
-      max_target_length=max_target_length,
-      batch=batch,
-      key_seq_len=key_seq_len,
-      value_seq_len=value_seq_len,
-      key_heads=key_heads,
-      value_heads=value_heads,
-      key_head_size=key_head_size,
-      value_head_size=value_head_size,
-      dtype=dtype,
-      kv_quant=kv_quant,
-      prefill_cache_logical_axis_names=prefill_cache_logical_axis_names,
-      cache_logical_axis_names=cache_logical_axis_names,
-      cache_scale_logical_axis_names=cache_scale_logical_axis_names,
-      prefill_cache_axis_order=prefill_cache_axis_order,
-      ar_cache_axis_order=ar_cache_axis_order,
-      key_axis_order=key_axis_order,
-      use_chunked_prefill=use_chunked_prefill,
-      model_mode=model_mode,
-      is_gdn=is_gdn,
-      is_deepseek_v4=is_deepseek_v4,
-      compress_rate=compress_rate,
-      is_indexer=is_indexer,
-      conv_kernel_size=conv_kernel_size,
-      conv_dim=conv_dim,
-      metadata_fn=variable_to_logically_partitioned,
-      name=name,
-      abstract_init=False,
-  )
+    return quantized.qvalue, quantized.scale
 
 
 class BaseCache(nnx.Module):
@@ -460,11 +306,11 @@ class KVCache(BaseCache):
       cache_value_scale_shape = transpose_tuple(cache_scale_logical_shape, self.prefill_cache_axis_order)
 
       self.cached_prefill_key_scale = nnx.Cache(
-          jnp.zeros(cache_key_scale_shape, dtype=jnp.bfloat16),
+          jnp.zeros(cache_key_scale_shape, dtype=KV_SCALE_DTYPE),
           out_sharding=cache_scale_axis_names,
       )
       self.cached_prefill_value_scale = nnx.Cache(
-          jnp.zeros(cache_value_scale_shape, dtype=jnp.bfloat16),
+          jnp.zeros(cache_value_scale_shape, dtype=KV_SCALE_DTYPE),
           out_sharding=cache_scale_axis_names,
       )
     else:
@@ -529,7 +375,7 @@ class KVCache(BaseCache):
         jnp.zeros(cache_shape_key, dtype=dtype),
         out_sharding=cache_axis_names,
     )
-    self.cached_ar_key[...] = nn.with_logical_constraint(
+    self.cached_ar_key[...] = with_logical_constraint(
         self.cached_ar_key[...],
         cache_axis_names,
     )
@@ -538,7 +384,7 @@ class KVCache(BaseCache):
         jnp.zeros(cache_shape_value, dtype=dtype),
         out_sharding=cache_axis_names,
     )
-    self.cached_ar_value[...] = nn.with_logical_constraint(
+    self.cached_ar_value[...] = with_logical_constraint(
         self.cached_ar_value[...],
         cache_axis_names,
     )
@@ -567,11 +413,11 @@ class KVCache(BaseCache):
       cache_value_scale_shape = transpose_tuple(cache_scale_logical_shape, self.ar_cache_axis_order)
 
       self.cached_ar_key_scale = nnx.Cache(
-          jnp.zeros(cache_key_scale_shape, dtype=jnp.bfloat16),
+          jnp.zeros(cache_key_scale_shape, dtype=KV_SCALE_DTYPE),
           out_sharding=cache_scale_axis_names,
       )
       self.cached_ar_value_scale = nnx.Cache(
-          jnp.zeros(cache_value_scale_shape, dtype=jnp.bfloat16),
+          jnp.zeros(cache_value_scale_shape, dtype=KV_SCALE_DTYPE),
           out_sharding=cache_scale_axis_names,
       )
     else:
@@ -599,9 +445,9 @@ class KVCache(BaseCache):
     # not just during MODEL_MODE_PREFILL. This ensures AR updates persist.
     if getattr(self, "cached_prefill_key", None) is not None:
       self.cached_prefill_key.set_value(
-          nn.with_logical_constraint(new_recurrent_state, (cache_batch_axis_name, CACHE_HEADS, None, None))
+          with_logical_constraint(new_recurrent_state, (cache_batch_axis_name, CACHE_HEADS, None, None))
       )
-      self.cached_prefill_value.set_value(nn.with_logical_constraint(new_conv_state, (cache_batch_axis_name, None, None)))
+      self.cached_prefill_value.set_value(with_logical_constraint(new_conv_state, (cache_batch_axis_name, None, None)))
 
   def _get_ar_cache_vars(self):
     return self.ar_key_vars, self.ar_value_vars, self.cache_ar_segment_id, self.cache_ar_index, self.cached_ar_lengths
@@ -791,6 +637,9 @@ class KVCache(BaseCache):
     one_token_value_shaped_for_cache = jnp.transpose(one_token_value, self.ar_cache_axis_order)
 
     ar_cache_axis_names = transpose_tuple(self.cache_logical_axis_names, self.ar_cache_axis_order)
+    if self.kv_quant and use_ragged_attention:
+      # Ragged decoding writes each batch row at its own sequence length, whereas scale updates below use one index.
+      raise NotImplementedError("quantize_kvcache=True is not supported with use_ragged_attention=True.")
     if self.kv_quant:
       one_token_key_shaped_for_cache, one_token_key_scale_shaped_for_cache = self.kv_quant.quantize(
           one_token_key_shaped_for_cache, ar_cache_axis_names
@@ -829,9 +678,15 @@ class KVCache(BaseCache):
       one_hot_indices = one_hot_indices.astype(int)
 
       # Align batch size for cache with new token in decoding
-      if cached_key.get_value().shape[2] != one_token_key_shaped_for_cache.shape[2]:
-        cached_key.set_value(jnp.repeat(cached_key.get_value(), one_token_key_shaped_for_cache.shape[2], axis=2))
-        cached_value.set_value(jnp.repeat(cached_value.get_value(), one_token_value_shaped_for_cache.shape[2], axis=2))
+      token_batch = one_token_key_shaped_for_cache.shape[ar_cache_batch_axis]
+      if cached_key.get_value().shape[ar_cache_batch_axis] != token_batch:
+        cached_key.set_value(jnp.repeat(cached_key.get_value(), token_batch, axis=ar_cache_batch_axis))
+        cached_value.set_value(jnp.repeat(cached_value.get_value(), token_batch, axis=ar_cache_batch_axis))
+        if self.kv_quant:
+          # Scale caches use the same ar_cache_axis_order as K/V caches.
+          assert cached_key_scale is not None and cached_value_scale is not None
+          cached_key_scale.set_value(jnp.repeat(cached_key_scale.get_value(), token_batch, axis=ar_cache_batch_axis))
+          cached_value_scale.set_value(jnp.repeat(cached_value_scale.get_value(), token_batch, axis=ar_cache_batch_axis))
 
       cached_key.set_value(
           jax.lax.dynamic_update_index_in_dim(
@@ -843,8 +698,8 @@ class KVCache(BaseCache):
               cached_value.get_value(), one_token_value_shaped_for_cache, ar_cache_update_idx, ar_cache_update_axis
           )
       )
-    cached_key.set_value(nn.with_logical_constraint(cached_key.get_value(), ar_cache_axis_names))
-    cached_value.set_value(nn.with_logical_constraint(cached_value.get_value(), ar_cache_axis_names))
+    cached_key.set_value(with_logical_constraint(cached_key.get_value(), ar_cache_axis_names))
+    cached_value.set_value(with_logical_constraint(cached_value.get_value(), ar_cache_axis_names))
 
     if self.kv_quant:
       ar_cache_scale_axis_names = transpose_tuple(self.cache_scale_logical_axis_names, self.ar_cache_axis_order)
@@ -868,28 +723,18 @@ class KVCache(BaseCache):
           )
       )
 
-  def get_cached_values(self, cache_vars, target_dtype, cache_axis_order) -> jax.Array | KVTensor:
-    """get cached values"""
+  def get_cached_values(self, cache_vars, target_dtype, cache_axis_order) -> jax.Array | qwix.QArray:
+    """Returns cached K or V in `[batch, sequence, heads, d_kv]` order.
+
+    When quantized, wraps `(qvalue, scale)` in a `qwix.QArray` without dequantizing `qvalue`,
+    casting `scale` to `target_dtype` so downstream attention ops output `target_dtype`.
+    """
     cache_var, cache_scale_var = cache_vars
     assert cache_var is not None
     cache_value = cache_var.get_value()
     if cache_scale_var is not None:
-      scale_value = cache_scale_var.get_value()
-      dtype = cache_value.dtype
-      if dtype == jnp.int8:
-        scale_value /= MAX_INT8
-      elif dtype == jnp.int4:
-        scale_value /= MAX_INT4
-      elif dtype == jnp.float8_e4m3fn:
-        scale_value /= E4M3_MAX
-
-      cache_value = KVTensor(
-          qvalue=cache_value,  # pyrefly: ignore[unexpected-keyword]
-          scale=[scale_value],  # pyrefly: ignore[unexpected-keyword]
-          scale_t=None,  # pyrefly: ignore[unexpected-keyword]
-          dequant_dtype=target_dtype,  # pyrefly: ignore[unexpected-keyword]
-          bias=[],  # pyrefly: ignore[unexpected-keyword]
-      )  # pyrefly: ignore[unexpected-keyword]
+      cache_value = qwix.QArray(cache_value, cache_scale_var.get_value().astype(target_dtype))
+    # Transposes both qvalue and scale when cache_value is a QArray.
     cache_value_in_logical_shape = jax.tree.map(lambda x: reverse_transpose(x, cache_axis_order), cache_value)
     return cache_value_in_logical_shape
 
@@ -1134,71 +979,6 @@ class KVCache(BaseCache):
       return self.kv_cache_autoregressive(key, value, use_ragged_attention)
     else:
       raise ValueError(f"Model Mode isn't supported! {model_mode=}")
-
-
-def mla_kv_cache_as_linen(
-    *,
-    max_prefill_length: int,
-    max_target_length: int,
-    batch: int,
-    key_seq_len: int,
-    value_seq_len: int,
-    key_head_size: int,
-    value_head_size: int,
-    dtype: DType,
-    key_heads: int = 1,
-    value_heads: int = 1,
-    kv_quant: None | KVQuant = None,
-    prefill_cache_axis_order: AxisIdxes = (1, 2, 0, 3),
-    ar_cache_axis_order: AxisIdxes = (1, 2, 0, 3),
-    use_chunked_prefill: bool = False,
-    model_mode: str = MODEL_MODE_PREFILL,
-    name: str | None = None,
-):
-  """Initializes the MlaKVCache module and returns it as a Linen module.
-
-  Args:
-    max_prefill_length: The maximum prefill length.
-    max_target_length: The maximum target length.
-    batch: The batch size.
-    key_seq_len: The key sequence length.
-    value_seq_len: The value sequence length.
-    key_head_size: The key head size.
-    value_head_size: The value head size.
-    dtype: The data type.
-    key_heads: The number of key heads.
-    value_heads: The number of value heads.
-    kv_quant: The KVQuant configuration.
-    prefill_cache_axis_order: The axis order for the prefill cache.
-    ar_cache_axis_order: The axis order for the autoregressive cache.
-    use_chunked_prefill: Whether to use chunked prefill.
-    model_mode: The model mode.
-    name: The name of the Linen module.
-
-  Returns:
-    A Linen module that wraps the NNX `MlaKVCache` module.
-  """
-  return nnx_wrappers.to_linen(
-      MlaKVCache,
-      max_prefill_length=max_prefill_length,
-      max_target_length=max_target_length,
-      batch=batch,
-      key_seq_len=key_seq_len,
-      value_seq_len=value_seq_len,
-      key_head_size=key_head_size,
-      value_head_size=value_head_size,
-      dtype=dtype,
-      key_heads=key_heads,
-      value_heads=value_heads,
-      kv_quant=kv_quant,
-      prefill_cache_axis_order=prefill_cache_axis_order,
-      ar_cache_axis_order=ar_cache_axis_order,
-      use_chunked_prefill=use_chunked_prefill,
-      model_mode=model_mode,
-      metadata_fn=variable_to_logically_partitioned,
-      name=name,
-      abstract_init=False,
-  )
 
 
 class MlaKVCache(KVCache):

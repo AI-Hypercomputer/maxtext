@@ -27,7 +27,6 @@ import unittest
 from unittest import mock
 
 from flax import nnx
-import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.configs import pyconfig
@@ -41,6 +40,20 @@ import pytest
 # auto-marks it cpu_only, and the cpu/tpu post-training jobs additionally
 # filter on post_training while the unit jobs --ignore tests/post_training.
 pytestmark = [pytest.mark.post_training]
+
+
+def _dict_batch(token_ids: jnp.ndarray, forced_routed_experts: jnp.ndarray) -> dict[str, jnp.ndarray]:
+  """Builds a `train.loss_fn` dict batch carrying `forced_routed_experts`."""
+  seq_len = token_ids.shape[-1]
+  ones = jnp.ones_like(token_ids)
+  return {
+      "inputs": token_ids,
+      "inputs_position": jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), token_ids.shape),
+      "inputs_segmentation": ones,
+      "targets": jnp.roll(token_ids, -1, axis=-1),
+      "targets_segmentation": ones.at[:, -1].set(0),
+      "forced_routed_experts": forced_routed_experts,
+  }
 
 
 def _init_test_cfg(extra_args=(), **kwargs):
@@ -73,13 +86,14 @@ def _tiny_qwen35_kwargs(seq_len, batch_size, num_experts, top_k, **overrides):
       "max_prefill_predict_length": seq_len,
       "per_device_batch_size": float(batch_size),
       "weight_dtype": "bfloat16",
+      "inhomogeneous_layer_cycle_interval": 1,
   }
   kwargs.update(overrides)
   return kwargs
 
 
 def _router_replay_cfg(**overrides):
-  """Minimal config for exercising make_router_replay_loss_fn's validation."""
+  """Minimal config for a single-layer Qwen3.5 MoE router-replay check."""
   return _init_test_cfg(
       extra_args=["attention=dot_product"],
       **_tiny_qwen35_kwargs(
@@ -87,7 +101,7 @@ def _router_replay_cfg(**overrides):
           1,
           4,
           2,
-          run_name="test_router_replay_loss_fn_factory",
+          run_name="test_router_replay_engine",
           base_num_decoder_layers=1,
           num_decoder_layers=1,
           scan_layers=False,
@@ -97,22 +111,14 @@ def _router_replay_cfg(**overrides):
 
 
 class RouterReplayEngineTest(unittest.TestCase):
-  """Demonstrates that MaxTextTrainingEngine can accept forced router-replay
+  """Verifies that MaxTextTrainingEngine threads `forced_routed_experts` from a
 
-  expert decisions (router replay logits) on a TrainerPayload and thread them
-  all the way through to the model's MoE layers via `train.loss_fn`.
-
-  This does not touch the input pipeline: the payload is constructed
-  directly by the caller (e.g. an RL rollout worker), exactly like
-  `TrainerPayload` subclasses are meant to be used.
-  `router_replay_gen_model_input_fn`
-  is the "last-mile adapter" (via `with_gen_model_input_fn`) that maps it into
-  keyword arguments, and `make_router_replay_loss_fn` (via `with_loss_fn`) is
-  the loss function matching those kwarg names, wrapping `train.loss_fn`'s own
-  `(model, config, data, ...)` calling convention.
+  dict batch through its built-in `train.loss_fn` path into the model's MoE
+  layers.
   """
 
   def setUp(self):
+    super().setUp()
     os.environ["NEW_MODEL_DESIGN"] = "1"
     os.environ["SKIP_JAX_PRECOMPILE"] = "1"
 
@@ -132,10 +138,11 @@ class RouterReplayEngineTest(unittest.TestCase):
     return engine
 
   def test_engine_accepts_router_replay_payload_and_loss_is_finite(self):
+    """Runs `compile()` + `fwd_bwd()` with `forced_routed_experts` (including `-1` pad slots) and checks finite loss."""
     seq_len, batch_size, top_k = 16, 2, 2
 
     cfg = _init_test_cfg(
-        extra_args=["attention=flash"],
+        extra_args=["attention=dot_product"],
         **_tiny_qwen35_kwargs(
             seq_len,
             batch_size,
@@ -149,16 +156,12 @@ class RouterReplayEngineTest(unittest.TestCase):
     )
     devices_array = maxtext_utils.create_device_mesh(cfg)
     mesh = Mesh(devices_array, cfg.mesh_axes)
-
     engine = self._build_engine(cfg, mesh)
-    engine.with_gen_model_input_fn(maxtext_engine.router_replay_gen_model_input_fn)
-    engine.with_loss_fn(maxtext_engine.make_router_replay_loss_fn(cfg))
 
     tokens = jnp.array([10, 20, 30, 40] * 4, dtype=jnp.int32)[:seq_len]
     token_ids = jnp.tile(jnp.expand_dims(tokens, axis=0), (batch_size, 1))
-    token_mask = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
 
-    # Synthetic router-replay logits: [batch, seq_len, top_k], with the last
+    # Synthetic router-replay decisions: [batch, seq_len, top_k], with the last
     # two tokens of every sequence padded (-1) to exercise the same
     # padding-mask/scatter-safety/NaN-guard code paths as
     # tests/unit/router_replay_test.py::TrainerRouterReplayTest.
@@ -167,62 +170,36 @@ class RouterReplayEngineTest(unittest.TestCase):
     forced_routed_experts = forced_routed_experts.at[:, :, 1].set(3)
     forced_routed_experts = forced_routed_experts.at[:, -2:, :].set(-1)
 
-    payload = maxtext_engine.RouterReplayTrainerPayload(
-        token_ids=token_ids,
-        token_mask=token_mask,
-        forced_routed_experts=forced_routed_experts,
-    )
-
-    # Sanity check the adapter itself: forced_routed_experts must reach the
-    # kwargs router_replay_loss_fn is called with, unmodified.
-    adapted_batch = maxtext_engine.router_replay_gen_model_input_fn(payload)
-    self.assertIn("forced_routed_experts", adapted_batch)
-    self.assertTrue((adapted_batch["forced_routed_experts"] == forced_routed_experts).all())
-
-    engine.compile(payload)
-    engine.fwd_bwd(payload)
+    batch = _dict_batch(token_ids, forced_routed_experts)
+    engine.compile(batch)
+    engine.fwd_bwd(batch)
 
     self.assertEqual(len(engine._cached_losses), 1)  # pylint: disable=protected-access
     loss = engine._cached_losses[-1]  # pylint: disable=protected-access
     self.assertIsNotNone(loss)
-    # train.loss_fn's (loss, aux) return is converted to a WeightedMetric by
-    # _fwd_bwd_kernel (aux carries xent_sum/total_weights); .compute() reduces
-    # it back to a scalar, matching how the engine itself reports "loss".
     if hasattr(loss, "compute"):
       loss = loss.compute()
     self.assertFalse(
         jnp.isnan(loss),
         "Loss must not be NaN when replaying router expert decisions",
     )
-    print("\n[Router Replay Engine] Computed loss with forced routing via" f" MaxTextTrainingEngine: {loss}")
 
   def test_different_replays_give_different_losses_through_the_engine(self):
-    """Pins the payload -> gen_model_input_fn -> loss_fn -> model chain.
-
-    The finite-loss test above passes even if router_replay_loss_fn drops the
-    key, because the model then just routes normally.
-    """
+    """Pins that `forced_routed_experts` actually reaches MoE routing rather than being dropped."""
     seq_len, batch_size, top_k = 8, 1, 2
     cfg = _router_replay_cfg()
     devices_array = maxtext_utils.create_device_mesh(cfg)
     mesh = Mesh(devices_array, cfg.mesh_axes)
     engine = self._build_engine(cfg, mesh)
-    engine.with_gen_model_input_fn(maxtext_engine.router_replay_gen_model_input_fn)
-    engine.with_loss_fn(maxtext_engine.make_router_replay_loss_fn(cfg))
 
     token_ids = jnp.tile(jnp.arange(seq_len, dtype=jnp.int32)[None, :] % 40 + 10, (batch_size, 1))
-    token_mask = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
 
     def loss_for(first, second):
       forced = jnp.zeros((batch_size, seq_len, top_k), dtype=jnp.int32)
       forced = forced.at[:, :, 0].set(first).at[:, :, 1].set(second)
-      payload = maxtext_engine.RouterReplayTrainerPayload(
-          token_ids=token_ids,
-          token_mask=token_mask,
-          forced_routed_experts=forced,
-      )
-      engine.compile(payload)
-      engine.fwd_bwd(payload)
+      batch = _dict_batch(token_ids, forced)
+      engine.compile(batch)
+      engine.fwd_bwd(batch)
       loss = engine._cached_losses[-1]  # pylint: disable=protected-access
       return float(loss.compute() if hasattr(loss, "compute") else loss)
 
@@ -231,84 +208,6 @@ class RouterReplayEngineTest(unittest.TestCase):
         loss_for(2, 3),
         places=4,
         msg="two different replays gave the same loss through the engine",
-    )
-
-  def test_gen_model_input_fn_omits_forced_routed_experts_when_absent(self):
-    """When a payload doesn't set forced_routed_experts, the adapter must not
-
-    inject a `None` value into the batch (train.loss_fn's per-key batch-size
-    decimation loop indexes every value, which would crash on None).
-    """
-    payload = maxtext_engine.RouterReplayTrainerPayload(
-        token_ids=jnp.ones((1, 4), dtype=jnp.int32),
-        token_mask=jnp.ones((1, 4), dtype=jnp.int32),
-    )
-    batch = maxtext_engine.router_replay_gen_model_input_fn(payload)
-    self.assertNotIn("forced_routed_experts", batch)
-
-  def test_last_position_is_masked_out_of_the_loss(self):
-    """`targets` is a roll(-1) of `token_ids`, so the final position's target is
-
-    the wrapped-around first token, not a real next token. It must be masked,
-    without disturbing the caller's own padding mask.
-    """
-    seq_len = 4
-    ids = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
-
-    unpadded = maxtext_engine.router_replay_gen_model_input_fn(
-        maxtext_engine.RouterReplayTrainerPayload(token_ids=ids, token_mask=jnp.ones((1, seq_len), dtype=jnp.int32))
-    )
-    # roll(-1) really does wrap token 0 into the last slot, and that slot must
-    # not contribute to the loss while every earlier position still does.
-    self.assertEqual(int(unpadded["targets"][0, -1]), 0)
-    self.assertEqual(unpadded["targets_segmentation"].tolist(), [[1, 1, 1, 0]])
-
-    padded = maxtext_engine.router_replay_gen_model_input_fn(
-        maxtext_engine.RouterReplayTrainerPayload(token_ids=ids, token_mask=jnp.array([[1, 1, 0, 0]], dtype=jnp.int32))
-    )
-    # Position 1 is dropped too: its roll(-1) target is ids[2], a pad token, so
-    # the token_mask alone over-counts the trainable positions by one.
-    self.assertEqual(padded["targets_segmentation"].tolist(), [[1, 0, 0, 0]])
-
-  def test_positions_respect_left_padding(self):
-    """TrainerPayload rows are left-padded, so a plain arange would shift every
-
-    real token's RoPE position relative to the rollout that produced the
-    routing.
-    """
-    token_ids = jnp.array([[0, 0, 5, 6, 7]], dtype=jnp.int32)
-    token_mask = jnp.array([[0, 0, 1, 1, 1]], dtype=jnp.int32)
-    batch = maxtext_engine.router_replay_gen_model_input_fn(
-        maxtext_engine.RouterReplayTrainerPayload(token_ids=token_ids, token_mask=token_mask)
-    )
-    # The first real token must start at position 0, not at 2.
-    self.assertEqual(batch["inputs_position"].tolist(), [[0, 0, 0, 1, 2]])
-
-  def test_packed_segment_boundaries_are_masked(self):
-    """roll(-1) makes the last token of a packed segment predict the first
-
-    token of the next one; that position must not contribute to the loss.
-    """
-    token_ids = jnp.arange(6, dtype=jnp.int32)[None, :]
-    token_mask = jnp.ones((1, 6), dtype=jnp.int32)
-    segment_ids = jnp.array([[1, 1, 1, 2, 2, 2]], dtype=jnp.int32)
-    batch = maxtext_engine.router_replay_gen_model_input_fn(
-        maxtext_engine.RouterReplayTrainerPayload(token_ids=token_ids, token_mask=token_mask, segment_ids=segment_ids)
-    )
-    # Index 2 is the last token of segment 1, index 5 is the wrap-around.
-    self.assertEqual(batch["targets_segmentation"].tolist(), [[1, 1, 0, 1, 1, 0]])
-
-  def test_loss_fn_factory_validates_dropout_rng(self):
-    with self.assertRaisesRegex(ValueError, "dropout_rng"):
-      maxtext_engine.make_router_replay_loss_fn(_router_replay_cfg(enable_dropout=True))
-    # Supplying one clears the guard.
-    self.assertTrue(
-        callable(
-            maxtext_engine.make_router_replay_loss_fn(
-                _router_replay_cfg(enable_dropout=True),
-                dropout_rng=jax.random.PRNGKey(0),
-            )
-        )
     )
 
 

@@ -10,11 +10,16 @@
 # Usage:
 # export HF_TOKEN=<your Hugging Face access token>
 # export RUN_ID=$(date +%Y-%m-%d-%H-%M-%S)
-# bash test_qwen3_to_mt.sh $RUN_ID
+# bash tests/end_to_end/cpu/qwen3/30b/test_qwen3_to_mt.sh $RUN_ID
 # bash test_qwen3.sh $RUN_ID
 
 
 set -ex
+
+# Ensure JetStream and dependencies are installed for inference.decode
+if ! python3 -c "import jetstream" &>/dev/null; then
+    python3 -m src.dependencies.scripts.install_pre_train_extra_deps --with-tf
+fi
 
 run_id=${1:-$(date +%Y-%m-%d-%H-%M-%S)}
 MODEL_NAME='qwen3-30b-a3b-base'

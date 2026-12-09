@@ -19,6 +19,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import uuid
 from typing import Any, Callable, Optional
 from etils import epath
@@ -30,6 +31,7 @@ from math_verify import parse
 
 from tunix.rl.agentic.parser.chat_template_parser import parser as agentic_chat_template_parser
 
+from maxtext.optimizers import optimizers
 from maxtext.trainers.post_train.rl.math_verify_pool import math_verify_pool, verify_math_worker
 from maxtext.utils import max_logging
 
@@ -172,10 +174,17 @@ def get_match_format_regex(tmvp_config: Any) -> re.Pattern[str]:
       if getattr(tmvp_config, "reasoning_start_token_in_prompt", False)
       else re.escape(tmvp_config.reasoning_start_token)
   )
+  # The two skip segments are atomic groups: `(?>.*?X)` stops at the first X and
+  # never backtracks to a later one. That is equivalent for this pattern (if the
+  # rest fails after the first X it also fails after any later X), but it bounds
+  # the search on completions that repeat the tag literals without closing them.
+  # With plain `.*?` such outputs (e.g. ~60k-char echoes from small models)
+  # backtrack catastrophically and a single completion can stall the reward or
+  # eval step for minutes.
   match_format = re.compile(
       (
-          rf"{reasoning_start}.*?{re.escape(tmvp_config.reasoning_end_token)}.*?"
-          rf"{re.escape(tmvp_config.solution_start_token)}(.+?){re.escape(tmvp_config.solution_end_token)}"
+          rf"{reasoning_start}(?>.*?{re.escape(tmvp_config.reasoning_end_token)})"
+          rf"(?>.*?{re.escape(tmvp_config.solution_start_token)})(.+?){re.escape(tmvp_config.solution_end_token)}"
       ),
       flags=re.MULTILINE | re.DOTALL,
   )
@@ -494,6 +503,37 @@ def check_numbers(
   return scores
 
 
+_BOXED_PREFIX = "\\boxed"
+
+
+_BRACE_REGEX = re.compile(r"[{}]")
+
+
+def _last_balanced_boxed(content: str) -> str | None:
+  """Returns the content of the `\\boxed{...}` whose closing brace comes last.
+
+  Single-pass stack scan over the braces only (`re.finditer` skips the
+  non-brace characters in C), linear in the length of the response. The scan
+  it replaces did the same walk in a per-character Python loop and tested
+  `content[:op].endswith("\\boxed")` on every `}`, copying the prefix each
+  time, which is quadratic in the brace count (about 1.5 s per batch of 2048
+  completions on the reward path for brace-heavy completions). Semantics are
+  unchanged: the box that closes last wins and boxes that never close are
+  ignored.
+  """
+  best: str | None = None
+  stack: list[int] = []
+  for m in _BRACE_REGEX.finditer(content):
+    i = m.start()
+    if content[i] == "{":
+      stack.append(i)
+    elif stack:
+      op = stack.pop()
+      if op >= len(_BOXED_PREFIX) and content.startswith(_BOXED_PREFIX, op - len(_BOXED_PREFIX)):
+        best = content[op + 1 : i].strip()
+  return best
+
+
 def extract_answer(response: str, tmvp_config: Any) -> str:
   """Extract the final numeric answer from the model's response.
 
@@ -522,19 +562,9 @@ def extract_answer(response: str, tmvp_config: Any) -> str:
   answer_tag_regex = get_answer_fallback_regex(tmvp_config)
   answer_matches = answer_tag_regex.findall(response)
   content = answer_matches[-1] if answer_matches else response
-  boxed_matches: list[str] = []
-  stack: list[int] = []
-  for i, ch in enumerate(content):
-    if ch == "{":
-      stack.append(i)
-    elif ch == "}":
-      if not stack:
-        continue
-      op = stack.pop()
-      if content[:op].endswith(r"\boxed"):
-        boxed_matches.append(content[op + 1 : i].strip())
-  if boxed_matches:
-    return boxed_matches[-1]
+  boxed_answer = _last_balanced_boxed(content)
+  if boxed_answer is not None:
+    return boxed_answer
   m = re.search(r"\\boxed\s*\{?\s*([a-zA-Z0-9\.,\-]+)\s*\}?", content)
   if m:
     return m.group(1).strip()
@@ -584,8 +614,8 @@ def check_correctness(extracted_response: str, acceptable_answers: list[str], tm
   return False, is_partially_correct
 
 
-def get_optimizer(tmvp_config: Any) -> optax.GradientTransformation:
-  """Function to obtain an optax optimizer, currently we use adamw.
+def get_optimizer(tmvp_config: Any, model: Any = None) -> optax.GradientTransformation:
+  """Function to obtain an optax optimizer, currently we use adamw. `model`'s UntrainableParam weights are frozen.
 
   The LR schedule length defaults to the actual RL run length
   (`max_train_steps` = num_batches * num_iterations * train_fraction *
@@ -620,6 +650,9 @@ def get_optimizer(tmvp_config: Any) -> optax.GradientTransformation:
       end_value=0.0,
   )
 
+  # inject_hyperparams reruns make_optimizer inside jit, so read the model once here.
+  frozen_paths = optimizers.untrainable_paths(model)
+
   # TODO: @mazumdera: try optimizer offloading with adamw
   # Add gradient clipping if specified
   # Grad clipping to prevent large gradients. We find this
@@ -636,7 +669,7 @@ def get_optimizer(tmvp_config: Any) -> optax.GradientTransformation:
             weight_decay=tmvp_config.adam_weight_decay,
         )
     )
-    return optax.chain(*transforms)
+    return optimizers.freeze_params(optax.chain(*transforms), frozen_paths)
 
   # Wrap the entire optimizer (including gradient clipping) with
   # inject_hyperparams so opt_state.hyperparams['learning_rate'] is at the
@@ -844,20 +877,22 @@ def install_training_hooks(
     trainer_config: Any,
     test_dataset: Any,
     reward_fns: Optional[list[Callable[..., Any]]] = None,
+    goodput_recorder: Any = None,
 ) -> None:
-  """Install maxtext's `RLTrainingHooks` on the actor trainer.
+  """Attach `RLTrainingHooks` to `rl_cluster.actor_trainer` if enabled.
 
   When `reward_fns` is provided, intermediate eval logs the per-example
   `mean_reward` alongside the correctness metrics, mirroring the training-time
   reward stack.
 
-  No-op if `eval_interval <= 0` or `num_test_batches <= 0` or tunix's hooks
-  module is unavailable.
+  No-op if both intermediate eval (`eval_interval > 0` and `num_test_batches > 0`)
+  and `enable_goodput_recording` are disabled, or if tunix's hooks module is unavailable.
   """
-  if trainer_config.num_test_batches <= 0:
-    return
   eval_interval = int(getattr(trainer_config, "eval_interval", 0))
-  if eval_interval <= 0:
+  num_test_batches = int(getattr(trainer_config, "num_test_batches", 0))
+  eval_enabled = num_test_batches > 0 and eval_interval > 0
+  goodput_enabled = bool(getattr(trainer_config, "enable_goodput_recording", False))
+  if not eval_enabled and not goodput_enabled:
     return
   try:
     # `hooks` hard-imports `tunix.sft.hooks`. If that's missing (stock-only
@@ -872,7 +907,9 @@ def install_training_hooks(
   try:
     actor = rl_cluster.actor_trainer
     if getattr(actor, "training_hooks", None) is None:
-      actor.training_hooks = RLTrainingHooks(rl_cluster, trainer_config, test_dataset, eval_interval, reward_fns)
+      actor.training_hooks = RLTrainingHooks(
+          rl_cluster, trainer_config, test_dataset, eval_interval, reward_fns, goodput_recorder=goodput_recorder
+      )
       max_logging.warning(
           f"[intermediate-eval] hook installed: evaluate(...) will fire every {eval_interval} outer steps."
       )
@@ -884,21 +921,86 @@ def install_training_hooks(
     max_logging.warning(f"[intermediate-eval] install failed: {e!r}")
 
 
-def load_custom_callable(module_path: str, function_name: str) -> Callable:
+def _exec_user_module(module_name: str, module_path: str, register: bool = False):
+  """Executes the file at `module_path` as module `module_name`, optionally registered in `sys.modules`."""
+  spec = importlib.util.spec_from_file_location(module_name, module_path)
+  if spec is None or spec.loader is None:
+    raise ValueError(f"Cannot import {module_path!r}: not a valid python file")
+  module = importlib.util.module_from_spec(spec)
+  if register:
+    sys.modules[module_name] = module
+  try:
+    spec.loader.exec_module(module)
+  except BaseException:
+    if register:
+      sys.modules.pop(module_name, None)
+    raise
+  return module
+
+
+def _module_name_is_free(module_name: str, module_path: str) -> bool:
+  """True if registering the file at `module_path` as `module_name` cannot shadow another module."""
+  if not module_name.isidentifier() or module_name in sys.modules:
+    return False
+  try:
+    spec = importlib.util.find_spec(module_name)
+  except (ImportError, ValueError):
+    return False
+  # A spec that points at this very file is not a conflict: the file's directory is already on sys.path, which is
+  # the common case when the trainer is launched from the directory holding it (`python -m` puts cwd first).
+  return spec is None or os.path.abspath(spec.origin or "") == module_path
+
+
+def _load_worker_importable_module(module_path: str, function_name: str):
+  """Loads a user file so that worker processes can import it by name; see `load_custom_callable`."""
+  module_path = os.path.abspath(module_path)
+  module_name = os.path.splitext(os.path.basename(module_path))[0]
+  loaded = sys.modules.get(module_name)
+  if loaded is not None and os.path.abspath(getattr(loaded, "__file__", None) or "") == module_path:
+    # Several functions from one file (e.g. a list of reward fns): a second copy of the module would replace the
+    # first in sys.modules and make the functions loaded earlier unpicklable.
+    return loaded
+  if not _module_name_is_free(module_name, module_path):
+    max_logging.warning(
+        f"{module_path!r} is loaded as a private module because the name {module_name!r} is taken or is not a valid"
+        " module name; its functions cannot be pickled into reward worker processes and will be evaluated in the"
+        " parent process. Rename the file to parallelize them."
+    )
+    return _exec_user_module(f"_user_module_{function_name}", module_path)
+  module = _exec_user_module(module_name, module_path, register=True)
+  directory = os.path.dirname(module_path)
+  if directory not in sys.path:
+    sys.path.append(directory)
+  return module
+
+
+def load_custom_callable(module_path: str, function_name: str, importable_by_workers: bool = False) -> Callable:
   """Load a callable from a user-provided Python file via importlib.
 
   `module_path` is an absolute or relative filesystem path to a `.py` file.
   The file is loaded as a fresh module (not added to sys.path) and the
   named attribute is returned. Used to plug in user-defined `process_data`
   (for custom datasets) and reward functions without editing maxtext.
+
+  `importable_by_workers` is for callables that get pickled into worker
+  processes, i.e. reward fns under tunix's `reward_num_workers`. Those workers
+  come from a fork server: they are fresh interpreters that do not inherit
+  this process's `sys.modules`, so pickle-by-reference only works if a worker
+  can import the module by name. With the flag set, the file is loaded under
+  its own name (`/path/my_rewards.py` -> `my_rewards`), registered in
+  `sys.modules`, and its directory is appended to `sys.path`, which
+  multiprocessing hands to the workers. That is only done when it cannot
+  shadow anything: the file name must be a valid identifier and no other
+  module of that name may be loaded or importable. Otherwise the file is
+  loaded privately as without the flag; such a callable does not pickle, which
+  tunix detects immediately and handles by evaluating it in the parent process.
   """
   if not os.path.isfile(module_path):
     raise ValueError(f"Cannot import {module_path!r}: file does not exist")
-  spec = importlib.util.spec_from_file_location(f"_user_module_{function_name}", module_path)
-  if spec is None or spec.loader is None:
-    raise ValueError(f"Cannot import {module_path!r}: not a valid python file")
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
+  if importable_by_workers:
+    module = _load_worker_importable_module(module_path, function_name)
+  else:
+    module = _exec_user_module(f"_user_module_{function_name}", module_path)
   fn = getattr(module, function_name, None)
   if fn is None:
     raise ValueError(f"{module_path!r} does not define a function named {function_name!r}")

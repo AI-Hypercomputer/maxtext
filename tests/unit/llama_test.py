@@ -126,8 +126,10 @@ class RoPETest(unittest.TestCase):
   def test_llama_rope_with_scaling(self):
     dim_per_head = 128
     seq_len = 8
-    x_q = np.random.normal(1, 0.5, (1, seq_len, 4, dim_per_head))
-    position = jnp.arange(seq_len, dtype=jnp.float32)[jnp.newaxis, :]
+    x_q = np.random.default_rng(0).normal(1, 0.5, (1, seq_len, 4, dim_per_head))
+    # Llama 3.1 scaling only changes frequencies with wavelengths > 2048, which barely rotate over positions 0-7
+    # (<= 0.0063 rad), so space the positions 1024 apart for the scaled and unscaled outputs to clearly differ.
+    position = (1024 * jnp.arange(seq_len, dtype=jnp.float32))[jnp.newaxis, :]
 
     # Test LLaMARotaryEmbedding with scaling
     llama_rope_scaled = embeddings.LLaMARotaryEmbedding(

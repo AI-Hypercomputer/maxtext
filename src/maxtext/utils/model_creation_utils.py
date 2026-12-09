@@ -33,14 +33,16 @@ import collections
 from collections.abc import Sequence
 import dataclasses
 from functools import partial
+import math
 import os
 import subprocess
 import sys
+import threading
 from typing import Any, Callable, overload
 from etils import epath
 from flax import nnx
 from flax.core.meta import Partitioned
-import flax.linen as nn
+from flax.core.spmd import logical_axis_rules
 from huggingface_hub import get_token
 import jax
 import jax.numpy as jnp
@@ -48,13 +50,19 @@ from jax.sharding import Mesh
 from maxtext.common import checkpointing
 from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.experimental.lineage import lineage_adapter
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
+from maxtext.integration.vllm.convert_utils import _partition_size
+from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.models import models
+from maxtext.m3.core import checkpoint as m3_checkpoint
 from maxtext.utils import max_logging
-from maxtext.utils import max_utils, maxtext_utils, maxtext_utils_nnx, sharding
+from maxtext.utils import maxtext_utils, maxtext_utils_nnx, sharding
 import numpy as np
 from orbax import checkpoint as ocp
+
+_OrbaxStepMetadata = ocp.metadata.StepMetadata
 
 try:
   from orbax.checkpoint.metadata import ArrayMetadata as _OrbaxArrayMetadata
@@ -68,14 +76,82 @@ except ImportError:
     return hasattr(x, "shape") and hasattr(x, "sharding") and hasattr(x, "dtype") and not isinstance(x, jax.Array)
 
 
+def _is_array_meta_or_qtensor(node: Any) -> bool:
+  """Returns True if `node` is an ArrayMetadata leaf or an AQT `QTensor` dict of ArrayMetadata.
+
+  A `QTensor` is recognized by its `qvalue` key, so a parameter subtree under a
+  submodule that is itself named `value` (e.g. the attention V projection,
+  `{"kernel": ArrayMetadata}`) is not mistaken for a `'value'`-wrapped leaf.
+  """
+  if _is_orbax_array_metadata(node):
+    return True
+  if not isinstance(node, dict) or "qvalue" not in node:
+    return False
+  return all(_is_orbax_array_metadata(x) for x in jax.tree.leaves(node, is_leaf=_is_orbax_array_metadata))
+
+
+def _checkpoint_uses_value_wrapper(meta_tree: Any, param_state: Any) -> bool:
+  """Returns whether an NNX checkpoint metadata tree wraps leaves under `'value'`.
+
+  Standard NNX checkpoints and quantized checkpoints written by
+  `layerwise_quantization._load_and_quantize_nnx` wrap every variable as
+  `{"value": node}` — including AQT serve-mode `QTensor` leaves whose on-disk
+  structure is `{"value": {"qvalue": ArrayMetadata, "scale": ...}}`. Pure-dict
+  checkpoints store `ArrayMetadata` directly at each parameter path without an
+  intermediate `'value'` dictionary.
+
+  Resolves the first `nnx.Param` path from `param_state.flat_state()` in
+  `meta_tree`: if that node is an `ArrayMetadata` leaf, returns `False`; if it
+  is a `dict` containing `'value'`, returns `True`. If no `nnx.Param` path
+  resolves (e.g. under fused-MoE `wi` vs `wi_0`/`wi_1` renames), falls back to
+  scanning `meta_tree` for any `dict` whose `'value'` child is an
+  `ArrayMetadata` leaf or an AQT `QTensor` dict (see `_is_array_meta_or_qtensor`).
+  """
+  if not isinstance(meta_tree, dict) or not meta_tree:
+    return False
+
+  if param_state is not None and hasattr(param_state, "flat_state"):
+    for path, var in param_state.flat_state():
+      if not isinstance(var, nnx.Param):
+        continue
+      node = meta_tree
+      resolved = True
+      for key in path:
+        if not isinstance(node, dict):
+          resolved = False
+          break
+        if key in node:
+          node = node[key]
+        elif str(key) in node:
+          node = node[str(key)]
+        else:
+          resolved = False
+          break
+      if not resolved:
+        continue
+      if _is_orbax_array_metadata(node):
+        return False
+      if isinstance(node, dict) and "value" in node:
+        return True
+
+  def _has_wrapped_value(node: Any) -> bool:
+    if not isinstance(node, dict):
+      return False
+    if "value" in node and _is_array_meta_or_qtensor(node["value"]):
+      return True
+    return any(_has_wrapped_value(v) for v in node.values())
+
+  return _has_wrapped_value(meta_tree)
+
+
 # Logical axis names whose padding semantics are "replicate the existing values"
 # (e.g. KV-head replication for GQA with TP > num_kv_heads).
-_VLLM_REPEAT_AXES = frozenset({"kv_heads", ("expert", "model")})
+_VLLM_REPEAT_AXES = frozenset({"kv_heads"})
 
 # Logical axis names whose padding semantics are "append zeros at the end"
 # (e.g. MoE MLP-dim padding to satisfy the GMM_v2 kernel's per-shard size
 # constraint, set in src/maxtext/integration/vllm/maxtext_vllm_adapter/adapter.py).
-_VLLM_ZERO_PAD_AXES = frozenset({"mlp_moe", "activation_mlp", ("attn_dp", "model")})
+_VLLM_ZERO_PAD_AXES = frozenset({"mlp_moe", "mlp_moe_out", "activation_mlp"})
 
 
 def _normalize_logical_axes(axes):
@@ -93,6 +169,23 @@ def _normalize_logical_axes(axes):
   if isinstance(axes, (tuple, list)):
     return tuple(axes)
   return None
+
+
+def _logical_partition_specs(abstract_state):
+  """Returns a nested dict of logical-name PartitionSpecs, one per Variable in ``abstract_state``.
+
+  ``nnx.get_partition_spec`` rewrites each Variable's ``out_sharding`` through the ambient
+  ``flax.core.spmd`` rules and any per-Variable ``sharding_rules``. Callers of
+  ``from_pretrained`` (the vLLM adapter, Tunix) hold their rules open, which would turn
+  ``"mlp_moe"`` into mesh axes and defeat the zero-pad dispatch in
+  ``_align_checkpoint_to_model_shapes``. Reading ``out_sharding`` directly is immune to both.
+  """
+
+  def _spec(v):
+    axes = v.get_metadata().get("out_sharding")
+    return jax.sharding.PartitionSpec(*axes) if axes else None
+
+  return nnx.to_pure_dict(abstract_state, extract_fn=_spec)
 
 
 def _zero_pad_axis(arr, axis, extra):
@@ -179,6 +272,9 @@ def _align_checkpoint_to_model_shapes(ckpt_arr, model_arr, logical_axes=None):
         "If the checkpoint was saved with scan_layers=True (stacked layers), convert it to "
         "unscanned format before loading with vLLM (vllm.yml sets scan_layers=False)."
     )
+  if len(ckpt_shape) == 2 and ckpt_shape == model_shape[::-1]:
+    return jax.device_put(jnp.transpose(ckpt_arr), model_arr.sharding)
+
   axes = _normalize_logical_axes(logical_axes)
   if axes is None or len(axes) != len(model_shape):
     axes = (None,) * len(model_shape)
@@ -214,14 +310,122 @@ def _align_checkpoint_to_model_shapes(ckpt_arr, model_arr, logical_axes=None):
   return jax.device_put(result, model_arr.sharding)
 
 
-def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
+def _intersect_with_metadata(target, meta_tree):
+  """Returns the sub-tree of `target` whose paths exist in checkpoint `meta_tree`."""
+  if not hasattr(target, "items"):
+    return target
+  if not hasattr(meta_tree, "items"):
+    return {}
+  out = {}
+  for k, v in target.items():
+    if k in meta_tree:
+      sub_meta = meta_tree[k]
+    elif isinstance(k, int) and str(k) in meta_tree:
+      sub_meta = meta_tree[str(k)]
+    else:
+      continue
+    sub_tree = _intersect_with_metadata(v, sub_meta)
+    if not hasattr(sub_tree, "items") or sub_tree:
+      out[k] = sub_tree
+  return out
+
+
+# Attention types whose MoE layers run through tpu-inference's fused MoE kernel
+# (`RoutedMoE.fused_moe_matmul`).
+_VLLM_FUSED_MOE_ATTENTION = ("vllm_rpa", "vllm_batched_rpa")
+# Mesh axes that `RoutedMoE` multiplies into its expert parallelism size on that path. It adds "dcp" only when
+# its size is > 1, which a product over the axis sizes already accounts for.
+_VLLM_EXPERT_PARALLELISM_AXES = ("attn_dp_expert", "expert", "dcp")
+
+
+def _fused_moe_kernel_uses_ep(config, mesh) -> bool:
+  """Whether tpu-inference's fused MoE kernel runs expert-parallel for this config and mesh.
+
+  Mirrors `use_ep = self.get_expert_parallelism_size() > 1` in `RoutedMoE.fused_moe_matmul`.
+  """
+  if config is None or mesh is None or getattr(config, "attention", None) not in _VLLM_FUSED_MOE_ATTENTION:
+    return False
+  return math.prod(mesh.shape.get(axis, 1) for axis in _VLLM_EXPERT_PARALLELISM_AXES) > 1
+
+
+# `_fuse_moe_halves_concatenated` builds the fused wi in this many slices of the embed axis.
+_FUSE_MOE_NUM_EMBED_SLICES = 8
+
+
+@partial(jax.jit, static_argnames=("shape", "dtype", "out_sharding"))
+def _sharded_zeros(shape, dtype, out_sharding):
+  return jax.lax.with_sharding_constraint(jnp.zeros(shape, dtype), out_sharding)
+
+
+@partial(jax.jit, donate_argnums=0)
+def _write_embed_slice(fused, part, start):
+  """Writes `part` into `fused` at `start` along the embed (second-to-last) axis, reusing `fused`'s buffer."""
+  return jax.lax.dynamic_update_slice_in_dim(fused, part, start, axis=fused.ndim - 2)
+
+
+@partial(jax.jit, static_argnames=("n_shards", "half_dim", "out_sharding"))
+def _concat_halves_padded_per_shard(wi_0, wi_1, n_shards, half_dim, out_sharding):
+  """Returns [wi_0 | wi_1] along the last axis, each half zero-padded to `half_dim` at the tail of each shard."""
+
+  def _pad(arr):
+    chunk = arr.shape[-1] // n_shards
+    arr = arr.reshape(*arr.shape[:-1], n_shards, chunk)
+    arr = jnp.pad(arr, [(0, 0)] * (arr.ndim - 1) + [(0, half_dim // n_shards - chunk)])
+    return arr.reshape(*arr.shape[:-2], half_dim)
+
+  return jax.lax.with_sharding_constraint(jnp.concatenate([_pad(wi_0), _pad(wi_1)], axis=-1), out_sharding)
+
+
+def _fuse_moe_halves_concatenated(wi_0, wi_1, wi_model, n_shards, num_slices=_FUSE_MOE_NUM_EMBED_SLICES):
+  """Fuses wi_0/wi_1 into a [gate | up] wi with `wi_model`'s shape and NamedSharding.
+
+  Each half keeps the per-shard padding of the interleaved layout, but the halves now land on other shards of
+  the fused axis than they come from. That data movement needs temporary buffers, so the result is built in
+  slices of the embed axis, each written into the result buffer in place, to bound the extra memory.
+  """
+  wi_sharding = wi_model.sharding
+  embed_axis = wi_model.ndim - 2
+  embed_dim = wi_model.shape[embed_axis]
+  if embed_axis < len(wi_sharding.spec) and wi_sharding.spec[embed_axis] is not None:
+    num_slices = 1  # Slices of a sharded embed axis would not match `wi_sharding`.
+  fused = _sharded_zeros(wi_model.shape, jnp.dtype(wi_0.dtype), wi_sharding)
+  step = -(-embed_dim // num_slices)
+  for start in range(0, embed_dim, step):
+    stop = min(start + step, embed_dim)
+    part = _concat_halves_padded_per_shard(
+        jax.lax.slice_in_dim(wi_0, start, stop, axis=embed_axis),
+        jax.lax.slice_in_dim(wi_1, start, stop, axis=embed_axis),
+        n_shards=n_shards,
+        half_dim=wi_model.shape[-1] // 2,
+        out_sharding=wi_sharding,
+    )
+    fused = _write_embed_slice(fused, part, start)
+  return fused
+
+
+def _fuse_moe_weights(ckpt_tree, model_arrays_tree, config=None):
   """Fuse separate wi_0/wi_1 checkpoint entries into a single wi when model uses fused layout.
 
   This properly interleaves the gate and up projections based on the target tensor
   parallelism (TP) sharding, ensuring that each device receives its respective
   slice of both wi_0 and wi_1. It also applies any necessary MLP-dim padding
   on a per-shard basis to satisfy kernel constraints.
+
+  The per-shard interleave is the layout tpu-inference's TP fused MoE kernel
+  expects: it shards the fused axis and splits each shard into gate/up. When
+  that kernel runs expert-parallel instead (vLLM attention with an expert
+  parallelism size > 1), it does not shard the fused axis and splits the whole
+  axis in half (`gate = wi[..., :H]`, `up = wi[..., H:]`), so the gate and up
+  halves are concatenated rather than interleaved. Each half still keeps the
+  per-shard padding, which matches how `wo` is padded along the MLP dim.
+
+  Args:
+    ckpt_tree: Restored checkpoint tree, possibly holding wi_0/wi_1 pairs.
+    model_arrays_tree: Model arrays tree; a fused model holds `wi` instead.
+    config: Model config, used to detect the expert-parallel fused MoE kernel.
+      When None, the per-shard interleaved layout is used.
   """
+  is_vllm_rpa = config is None or config.attention in _VLLM_FUSED_MOE_ATTENTION
 
   def _is_fusion_site(node):
     """A ckpt-side dict that holds wi_0/wi_1 leaf siblings — the parent of a fusion."""
@@ -264,11 +468,13 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
 
     # Determine the number of shards (TP degree) along the concatenated axis
     n_shards = 1
+    use_ep = False
     wi_sharding = getattr(wi_model, "sharding", None)
-    if isinstance(wi_sharding, jax.sharding.NamedSharding):
+    if is_vllm_rpa and isinstance(wi_sharding, jax.sharding.NamedSharding):
       spec = wi_sharding.spec
       partition = spec[axis] if axis < len(spec) else None
       n_shards = _partition_size(partition, wi_sharding.mesh)
+      use_ep = _fused_moe_kernel_uses_ep(config, wi_sharding.mesh)
 
     # Target size for a single half (wi_0 or wi_1) AFTER padding
     target_half_dim = wi_model.shape[-1] // 2
@@ -294,6 +500,12 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
 
       return arr_reshaped
 
+    # Expert-parallel kernel: [gate | up] instead of the per-shard interleave below.
+    if use_ep:
+      new_node = {k: v for k, v in ckpt_node.items() if k not in ("wi_0", "wi_1")}
+      new_node["wi"] = _fuse_moe_halves_concatenated(ckpt_node["wi_0"], ckpt_node["wi_1"], wi_model, n_shards)
+      return new_node
+
     # Apply per-shard padding and chunking
     padded_chunked_wi_0 = _pad_and_chunk(ckpt_node["wi_0"], target_half_dim)
     padded_chunked_wi_1 = _pad_and_chunk(ckpt_node["wi_1"], target_half_dim)
@@ -308,21 +520,6 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
     return new_node
 
   return jax.tree_util.tree_map_with_path(_maybe_fuse, ckpt_tree, is_leaf=_is_fusion_site)
-
-
-def _partition_size(partition, mesh):
-  """Total mesh-axis size used to shard a single tensor axis.
-
-  ``partition`` is a single PartitionSpec entry: ``None`` (unsharded), a single
-  mesh-axis name (str), or a tuple of mesh-axis names.
-  """
-  if partition is None:
-    return 1
-  names = (partition,) if isinstance(partition, str) else tuple(partition)
-  size = 1
-  for n in names:
-    size *= mesh.shape[n]
-  return size
 
 
 def _stored_shape_evenly_shardable(restore_arg, stored_shape):
@@ -488,7 +685,7 @@ def from_config(
     model_mode: str = MODEL_MODE_TRAIN,
     rngs: None = None,
     quant_mode_str: str = "train",
-) -> nn.Module:
+) -> nnx_wrappers.ToLinen:
   ...
 
 
@@ -513,8 +710,11 @@ def from_config(
     model_mode: str = MODEL_MODE_TRAIN,
     rngs: nnx.Rngs | None = None,
     quant_mode_str: str = "train",
-) -> nn.Module | models.Transformer:
+) -> nnx_wrappers.ToLinen | models.Transformer:
   """Load a pretrained MaxText model from checkpoint.
+
+  With `rngs` this returns the NNX `Transformer`. Without it, it returns the
+  Linen-wrapped model from `models.transformer_as_linen`, which is deprecated.
 
   `quant_mode_str` is one of "train", "convert", "serve" — controls the AQT
   quantization mode at model construction time. NNX layers freeze their
@@ -531,6 +731,8 @@ def from_config(
 
 def get_transformer_model(config, mesh, quant, model_mode: str = MODEL_MODE_TRAIN, rngs: nnx.Rngs | None = None):
   """Returns the transformer model based on the configuration."""
+  if rngs is not None and lineage_adapter.is_native(config):
+    return lineage_adapter.LineageTransformer(config, mesh, quant=quant, rngs=rngs, model_mode=model_mode)
   if rngs is not None:
     return models.Transformer(config, mesh, quant=quant, rngs=rngs, model_mode=model_mode)
   else:
@@ -541,6 +743,37 @@ def create_model(
     config, mesh, model_mode: str = MODEL_MODE_TRAIN, rngs: nnx.Rngs | None = None, *, quant_mode_str: str = "train"
 ):
   """Instantiates and returns the model object, sharded across the mesh."""
+  if config.use_m3_model:
+    from maxtext.m3 import models as m3_models  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import pipeline as m3_pipeline  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import remat as m3_remat  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra import scan as m3_scan  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.infra.named_scopes import add_named_scopes  # pylint: disable=import-outside-toplevel
+
+    m3_models.validate_attention_config(config, mesh=mesh)
+    m3_models.validate_model_moe_config(config, mesh=mesh)
+    with m3_models.enter_mesh_scope(
+        mesh if jax.sharding.get_abstract_mesh().empty else None,
+        shard_mode=getattr(config, "shard_mode", "auto"),
+    ):
+      model = m3_models.create_model(config, mesh, rngs=rngs, quant_mode_str=quant_mode_str)
+      model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=getattr(model, "sharding", None))
+      model = m3_scan.maybe_apply_scan(model, config)
+      model = m3_remat.maybe_apply_remat(model, config, model_mode=model_mode)
+      if model_mode == MODEL_MODE_TRAIN:
+        m3_remat.check_model_tags(model, config, mesh=mesh)
+      if getattr(config, "quantization", "") and m3_models.ambient_mesh_is_explicit():
+        raise ValueError(
+            "quantization is not supported with shard_mode='explicit' yet: qwix drops out_sharding on quantized "
+            "matmuls. Use shard_mode='auto'."
+        )
+      model = quantizations.maybe_quantize_model(model, config)
+      model = add_named_scopes(model)
+      if model_mode == MODEL_MODE_TRAIN:
+        model = m3_offload.maybe_offload_parameters(model, config)
+    return model
+
   # Model definition
   quant = quantizations.configure_quantization(config, quant_mode_str=quant_mode_str)
   model = get_transformer_model(config, mesh, quant, model_mode=model_mode, rngs=rngs)
@@ -559,6 +792,9 @@ def get_nnx_create_model_fn(
   return _create_model
 
 
+_apply_m3_default_named_sharding = sharding.apply_m3_default_named_sharding
+
+
 def create_nnx_abstract_model(
     config, mesh=None, devices=None, model_mode=MODEL_MODE_TRAIN, rng_key=None, *, quant_mode_str: str = "train"
 ) -> tuple[Callable, nnx.Module]:
@@ -573,7 +809,11 @@ def create_nnx_abstract_model(
       abstract_model: The stateful NNX model instance in an abstract state.
   """
 
-  with nn.logical_axis_rules(config.logical_axis_rules):
+  with logical_axis_rules(config.logical_axis_rules):
+    # Resolve `mesh` up front when none was passed so `m3.models.create_model`
+    # has a mesh to enter for parameter placement during `nnx.eval_shape`.
+    if getattr(config, "use_m3_model", False) and mesh is None:
+      mesh = maxtext_utils.get_mesh_from_config(config, devices)
     _create_model = get_nnx_create_model_fn(config, mesh, devices, model_mode, rng_key, quant_mode_str=quant_mode_str)
     # Use nnx.eval_shape + our scan-axis-aware sharding helper instead of
     # nnx.get_abstract_model, which uses get_var_pspec internally and ignores
@@ -581,73 +821,23 @@ def create_nnx_abstract_model(
     # causing the stacked layers axis to be missing from the PartitionSpec.
     # Wrapping in `jax.set_mesh(mesh)` trips Flax 0.12.6's `_to_variable` for
     # serve-mode AQT variables (NamedSharding with `spec=None` rejected under
-    # AbstractMesh). Sharding is resolved afterwards via the helper, so the
-    # wrap is unnecessary here.
+    # AbstractMesh), and wrapping in `use_abstract_mesh` runs post-construction
+    # Qwix forward-pass tracing under `AbstractMesh`'s default `Explicit` axes.
+    # `m3_models.create_model` enters `mesh.abstract_mesh` for construction
+    # alone, and sharding is resolved afterwards via the helper below.
     abs_model = nnx.eval_shape(_create_model)
     if mesh is None:
       mesh = abs_model.mesh
     graphdef, abs_var_state = nnx.split(abs_model)
     named_sharding_state = sharding.nnx_construct_named_sharding(abs_var_state, mesh)
+    if getattr(config, "use_m3_model", False) and mesh is not None and getattr(mesh, "size", 1) > 1:
+      named_sharding_state = _apply_m3_default_named_sharding(abs_var_state, named_sharding_state, mesh)
     abstract_state = jax.tree.map(
         lambda a, s: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s),
         abs_var_state,
         named_sharding_state,
     )
     return _create_model, nnx.merge(graphdef, abstract_state)
-
-
-def create_nnx_sharded_model_hybrid(config, mesh=None, devices=None, model_mode=MODEL_MODE_TRAIN, rng_key=None):
-  """Creates a sharded model for hybrid NNX modules containing Linen sub-modules.
-
-  DEPRECATED: This function is a transitional utility for the Linen-to-NNX
-  migration. It should be removed once all model components are ported to
-  pure NNX modules.
-
-  This function specifically handles the complexity of "mixed" state initialization,
-  where logical sharding annotations must be resolved for both NNX native
-  Parameters and legacy Linen variables wrapped via the NNX-Linen bridge.
-  It ensures that both systems correctly respect the provided mesh and
-  logical axis rules during the abstraction/sharding planning phase.
-  """
-  _create_model_partial = get_nnx_create_model_fn(config, mesh, devices, model_mode, rng_key)
-
-  with nn.logical_axis_rules(config.logical_axis_rules):
-    abstract_model = nnx.eval_shape(_create_model_partial)
-  graphdef, abstract_state = nnx.split(abstract_model)
-  specs = nnx.get_partition_spec(abstract_state)
-
-  if mesh is None:
-    mesh = abstract_model.mesh
-
-  # JIT a function that creates the model state with proper sharding from the start.
-  # By providing out_shardings, we instruct JAX to produce sharded output directly,
-  # avoiding a large intermediate allocation on a single device.
-  with nn.logical_axis_rules(config.logical_axis_rules):
-    out_shardings = nn.logical_to_mesh_sharding(specs, mesh)
-
-  @partial(jax.jit, out_shardings=out_shardings)
-  def create_sharded_state():
-    # This will be JIT-compiled. JAX knows the output sharding and can
-    # initialize the parameters directly on the target devices in a sharded way.
-    model = _create_model_partial()
-    return nnx.state(model)
-
-  with mesh:
-    # Create the model with sharded parameters.
-    with nn.logical_axis_rules(config.logical_axis_rules):
-      sharded_state = create_sharded_state()
-    model = nnx.merge(graphdef, sharded_state)
-
-    # print weights sharding info under debug sharding mode
-    if config.debug_sharding:
-      max_utils.print_non_trivial_mesh_axis(model.mesh)
-      maxtext_utils.print_shardings_params(
-          params=sharded_state,
-          params_sharding=out_shardings,
-          mesh=model.mesh,
-          logical_annotations=specs,
-      )
-    return model
 
 
 def setup_configs_and_devices(
@@ -859,7 +1049,9 @@ def create_models_and_meshes(trainer_config, sampler_config, trainer_devices, sa
 
 def verify_and_sync_scan_layers(config):
   """Verify and sync scan_layers based on checkpoint metadata."""
-  if not config.load_parameters_path:
+  # A safetensors_dynamic source has no Orbax metadata, and reading it from an hf:// path would call the
+  # HF API from every host.
+  if not config.load_parameters_path or config.source_checkpoint_layout == "safetensors_dynamic":
     return config
 
   custom_metadata = checkpointing.load_checkpoint_metadata(config.load_parameters_path)
@@ -896,6 +1088,304 @@ def verify_and_sync_scan_layers(config):
   return config
 
 
+def _free_device_memory(sharded_state):
+  """Frees the device memory of the model's initial weights, to make room for the loaded ones.
+
+  Skips transient runtime variables (RngState, Cache, Intermediate, BatchStat), which hold runtime state that
+  is not in the checkpoint and must stay valid after the load. Also skips custom layers (`custom_linear`, e.g.
+  a newly attached vision projector), which no checkpoint holds and which keep their random init.
+  """
+
+  def _free(path, node):
+    is_custom = any("custom_linear" in str(getattr(p, "key", p)) for p in path)
+    if (
+        isinstance(node, nnx.Variable)
+        and not isinstance(node, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
+        and not is_custom
+    ):
+      inner = node.get_value() if hasattr(node, "get_value") else node[...]
+      # AQT serve-mode `qrhs.frozen` wraps a QTensor (composite pytree) rather
+      # than a single jax.Array. Walking via tree_leaves frees the qvalue/scale
+      # arrays too; the single-leaf case is a 1-element tree.
+      for leaf in jax.tree_util.tree_leaves(inner):
+        if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+          leaf.delete()
+    elif isinstance(node, jax.Array) and not node.is_deleted() and not is_custom:
+      node.delete()
+
+    return node
+
+  jax.tree_util.tree_map_with_path(_free, sharded_state, is_leaf=lambda n: isinstance(n, nnx.Variable))
+
+
+def _load_safetensors_dynamic(model, sharded_state, config):
+  """Loads HF safetensors into `model` with the on-the-fly converter (`source_checkpoint_layout=safetensors_dynamic`).
+
+  Uses the same loader as training (`checkpointing.load_state_if_possible`). The model's initial weights are
+  freed first, as the Orbax path does, so only the loaded copy is held on device.
+  """
+  param_state = sharded_state.filter(
+      lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
+  )
+  abstract_state = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), param_state)
+  _free_device_memory(sharded_state)
+  _, restored_state = checkpointing.load_state_if_possible(
+      None,
+      None,
+      config.load_parameters_path,
+      "",
+      config.checkpoint_storage_concurrent_gb,
+      abstract_state,
+      source_checkpoint_layout="safetensors_dynamic",
+      maxtext_config=config,
+  )
+  # The loader returns the leaves it has no HF weights for (a custom vision projector) unmaterialized. The
+  # model keeps their initial values.
+  nnx.update(model, restored_state.filter(lambda path, var: not isinstance(var.get_value(), jax.ShapeDtypeStruct)))
+
+
+_PATHWAYS_REGISTRY_LOCK = threading.Lock()
+_PATHWAYS_PERSISTENCE_ARRAY_HANDLER_NAMES = frozenset(
+    {
+        "CloudPathwaysArrayHandler",
+        "PathwaysPersistenceArrayHandler",
+    }
+)
+
+
+def _snapshot_global_type_handlers() -> list[tuple[Any, Any]]:
+  """Returns a snapshot of all handlers in Orbax's global type registry."""
+  handlers = []
+  for handler_type in ocp.type_handlers.supported_types():
+    handlers.append(
+        (handler_type, ocp.type_handlers.get_type_handler(handler_type)),
+    )
+  return handlers
+
+
+def _is_pathways_backend() -> bool:
+  """Returns whether any JAX device runs on a Pathways client or runtime."""
+  clients = [getattr(device, "client", None) for device in jax.devices()]
+  return any(hasattr(client, "pathways") or getattr(client, "runtime_type", None) == "pathways" for client in clients)
+
+
+def _create_pathways_registry(
+    config: Any,
+    *,
+    use_ocdbt: bool | None = None,
+    use_zarr3: bool | None = None,
+) -> ocp.type_handlers.TypeHandlerRegistry | None:
+  """Builds a scoped Pathways TypeHandlerRegistry that restores on the workers.
+
+  Colocated Python (`colocated_python_checkpointing`) reads OCDBT, Zarr3 and
+  plain Zarr v2 checkpoints. Pathways persistence only reads plain Zarr v2.
+
+  Args:
+    config: MaxText configuration containing checkpoint storage flags.
+    use_ocdbt: Effective OCDBT setting for the checkpoint being restored, or
+      ``None`` to fall back to ``config.checkpoint_storage_use_ocdbt``.
+    use_zarr3: Effective Zarr3 setting for the checkpoint being restored, or
+      ``None`` to fall back to ``config.checkpoint_storage_use_zarr3``.
+
+  Returns:
+    A checkpointer-scoped ``TypeHandlerRegistry`` configured with Pathways
+    handlers, or ``None`` when the checkpoint is OCDBT or Zarr3 and colocated
+    Python is off, when no Pathways client/runtime is active, or when Pathways
+    handler registration fails.
+  """
+  effective_use_ocdbt = config.checkpoint_storage_use_ocdbt if use_ocdbt is None else use_ocdbt
+  effective_use_zarr3 = config.checkpoint_storage_use_zarr3 if use_zarr3 is None else use_zarr3
+  use_colocated = getattr(config, "colocated_python_checkpointing", False)
+  if (effective_use_ocdbt or effective_use_zarr3) and not use_colocated:
+    return None
+  if not _is_pathways_backend():
+    return None
+  with _PATHWAYS_REGISTRY_LOCK:
+    previous_handlers = _snapshot_global_type_handlers()
+    try:
+      checkpointing_impl = ocp.pathways.CheckpointingImpl.from_options(
+          use_colocated_python=use_colocated,
+          use_persistence_array_handler=True,
+      )
+      # Keep `use_single_replica_array_handler=False`: `from_pretrained` builds
+      # `ArrayRestoreArgs` via `construct_restore_args`, whereas
+      # `SingleReplicaArrayHandler` requires `SingleReplicaArrayRestoreArgs`.
+      ocp.pathways.register_type_handlers(
+          use_single_replica_array_handler=False,
+          checkpointing_impl=checkpointing_impl,
+      )
+      pathways_handlers = _snapshot_global_type_handlers()
+      return ocp.type_handlers.create_type_handler_registry(*pathways_handlers)
+    except (ImportError, NotImplementedError, ValueError, RuntimeError) as exc:
+      max_logging.log(
+          f"Falling back to default Orbax array handler on Pathways: {exc}",
+      )
+      return None
+    finally:
+      for handler_type, handler in previous_handlers:
+        ocp.type_handlers.register_type_handler(
+            handler_type,
+            handler,
+            override=True,
+        )
+
+
+def _is_conversion_host(multiprocessing_options: ocp.options.MultiprocessingOptions | None) -> bool:
+  """Returns whether this process should run on-the-fly HF->Orbax conversion."""
+  if multiprocessing_options is None or multiprocessing_options.active_processes is None:
+    return jax.process_index() == 0
+  active_processes = multiprocessing_options.active_processes
+  if not active_processes:
+    raise ValueError("active_processes must be non-empty.")
+  primary_host = multiprocessing_options.primary_host
+  if primary_host is not None and primary_host not in active_processes:
+    raise ValueError(f"primary_host={primary_host} must be in active_processes={sorted(active_processes)}.")
+  converter_host = primary_host if primary_host is not None else min(active_processes)
+  return ocp.multihost.is_primary_host(converter_host)
+
+
+def _sync_conversion_processes(multiprocessing_options: ocp.options.MultiprocessingOptions | None) -> None:
+  """Waits for all processes participating in on-the-fly conversion to reach the barrier."""
+  barrier_name = "from_pretrained_convert_checkpoint"
+  if multiprocessing_options is not None and multiprocessing_options.active_processes is not None:
+    ocp.multihost.sync_global_processes(
+        ocp.multihost.unique_barrier_key(barrier_name, prefix=multiprocessing_options.barrier_sync_key_prefix),
+        processes=multiprocessing_options.active_processes,
+    )
+  else:
+    jax.experimental.multihost_utils.sync_global_devices(barrier_name)
+
+
+def _build_pretrained_restore_type_handler_registry(
+    config: Any,
+    *,
+    use_ocdbt: bool,
+    use_zarr3: bool,
+) -> ocp.type_handlers.TypeHandlerRegistry | None:
+  """Builds a scoped TypeHandlerRegistry for `load_parameters_path`.
+
+  - Colocated Python (`colocated_python_checkpointing=True`) with any format,
+    or plain Zarr v2 with Pathways persistence: attaches a scoped Pathways
+    registry so TPU workers read shards directly from storage without staging
+    through controller host RAM.
+  - OCDBT or Zarr3 without colocated Python: Pathways persistence handlers
+    (`CloudPathwaysArrayHandler`, `PathwaysPersistenceArrayHandler`) only read
+    plain Zarr v2 `.zarray` files and fail on OCDBT/Zarr3. If one is registered
+    globally (e.g. via `ENABLE_PATHWAYS_PERSISTENCE=1`), returns a scoped
+    registry substituting standard `ArrayHandler` for `jax.Array` without
+    mutating the global registry used by training saves. On Pathways this
+    restores through the controller, so it logs a warning.
+
+  Args:
+    config: MaxText configuration containing checkpoint storage flags.
+    use_ocdbt: Effective OCDBT flag detected for `load_parameters_path`.
+    use_zarr3: Effective Zarr3 flag detected for `load_parameters_path`.
+
+  Returns:
+    A checkpointer-scoped ``TypeHandlerRegistry`` for the detected checkpoint
+    format, or ``None`` to use Orbax's global registry unchanged.
+  """
+  registry = _create_pathways_registry(config, use_ocdbt=use_ocdbt, use_zarr3=use_zarr3)
+  if registry is not None or not (use_ocdbt or use_zarr3):
+    return registry
+
+  handler_name = type(ocp.type_handlers.get_type_handler(jax.Array)).__name__
+  has_persistence_handler = handler_name in _PATHWAYS_PERSISTENCE_ARRAY_HANDLER_NAMES
+  if has_persistence_handler or _is_pathways_backend():
+    max_logging.warning(
+        f"load_parameters_path uses use_ocdbt={use_ocdbt}, use_zarr3={use_zarr3}, which Pathways persistence cannot"
+        " read. Restoring it with the standard Orbax ArrayHandler, which reads through the controller: this is slow"
+        " and can exhaust controller memory for large models. Set colocated_python_checkpointing=True to restore on"
+        " the workers."
+    )
+  if not has_persistence_handler:
+    return None
+  handlers = [
+      (ty, ocp.type_handlers.ArrayHandler() if ty is jax.Array else handler)
+      for ty, handler in _snapshot_global_type_handlers()
+  ]
+  return ocp.type_handlers.create_type_handler_registry(*handlers)
+
+
+def _create_pretrained_restore_checkpointer(
+    config: Any,
+    *,
+    use_ocdbt: bool,
+    use_zarr3: bool,
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
+) -> ocp.Checkpointer:
+  """Creates an Orbax checkpointer for `load_parameters_path`."""
+  restore_registry = _build_pretrained_restore_type_handler_registry(
+      config,
+      use_ocdbt=use_ocdbt,
+      use_zarr3=use_zarr3,
+  )
+  handler_kwargs: dict[str, Any] = {
+      "restore_concurrent_gb": config.checkpoint_storage_concurrent_gb,
+      "save_concurrent_gb": config.checkpoint_storage_concurrent_gb,
+      "use_ocdbt": use_ocdbt,
+      "use_zarr3": use_zarr3,
+  }
+  if restore_registry is not None:
+    handler_kwargs["type_handler_registry"] = restore_registry
+  checkpointer_kwargs: dict[str, Any] = {}
+  if multiprocessing_options is not None:
+    handler_kwargs["multiprocessing_options"] = multiprocessing_options
+    checkpointer_kwargs["multiprocessing_options"] = multiprocessing_options
+  return ocp.Checkpointer(ocp.PyTreeCheckpointHandler(**handler_kwargs), **checkpointer_kwargs)
+
+
+def _resolve_pretrained_restore_checkpointer_and_metadata(
+    config: Any,
+    *,
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
+) -> tuple[ocp.Checkpointer, Any]:
+  """Resolves an Orbax checkpointer for `load_parameters_path`.
+
+  Training runs with `ENABLE_PATHWAYS_PERSISTENCE=1` set
+  `checkpoint_storage_use_ocdbt=False` and `checkpoint_storage_use_zarr3=False`
+  for training saves, while the read-only pretrained checkpoint at
+  `load_parameters_path` may use OCDBT and/or Zarr3. Detecting OCDBT from
+  `manifest.ocdbt` and Zarr3 from `_METADATA` decouples pretrained restore from
+  training save settings.
+
+  Args:
+    config: MaxText configuration containing `load_parameters_path` and
+      checkpoint storage settings.
+    multiprocessing_options: Optional Orbax multiprocessing options for
+      restoring `load_parameters_path`.
+
+  Returns:
+    A ``(checkpointer, metadata)`` tuple configured for the on-disk format of
+    ``config.load_parameters_path``.
+  """
+  ckpt_path = epath.Path(config.load_parameters_path)
+  detected_ocdbt = ocp.type_handlers.is_ocdbt_checkpoint(ckpt_path)
+  restore_use_ocdbt = detected_ocdbt if isinstance(detected_ocdbt, bool) else config.checkpoint_storage_use_ocdbt
+  restore_use_zarr3 = config.checkpoint_storage_use_zarr3
+  ckptr = _create_pretrained_restore_checkpointer(
+      config,
+      use_ocdbt=restore_use_ocdbt,
+      use_zarr3=restore_use_zarr3,
+      multiprocessing_options=multiprocessing_options,
+  )
+  metadata = ckptr.metadata(config.load_parameters_path)
+  if (
+      isinstance(metadata, _OrbaxStepMetadata)
+      and metadata.item_metadata is not None
+      and not isinstance(metadata.item_metadata, dict)
+  ):
+    meta_zarr3 = metadata.item_metadata.use_zarr3
+    if meta_zarr3 is not None and meta_zarr3 != restore_use_zarr3:
+      ckptr = _create_pretrained_restore_checkpointer(
+          config,
+          use_ocdbt=restore_use_ocdbt,
+          use_zarr3=meta_zarr3,
+          multiprocessing_options=multiprocessing_options,
+      )
+  return ckptr, metadata
+
+
 # pylint: disable=too-many-positional-arguments
 def from_pretrained(
     config,
@@ -907,15 +1397,22 @@ def from_pretrained(
     tokenizer_pad_id=None,
     *,
     quant_mode_str: str = "train",
+    multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
 ):
   """Creates a NNX model with sharded parameters, possibly loading from a checkpoint.
 
   `quant_mode_str` is forwarded to model construction. Pass `"serve"` when
   loading a pre-quantized checkpoint so AQT layers materialize the on-disk
   scale factors instead of full-precision kernels.
+
+  `multiprocessing_options` configures Orbax checkpoint restoration for
+  `load_parameters_path` and on-the-fly `convert_checkpoint_if_possible`
+  conversion (running conversion on `primary_host` and scoping the barrier to
+  `active_processes`). None keeps all-process defaults.
   """
   original_mesh = mesh
-  if config.convert_checkpoint_if_possible and not config.load_parameters_path:
+  loads_safetensors_dynamic = config.source_checkpoint_layout == "safetensors_dynamic"
+  if config.convert_checkpoint_if_possible and not config.load_parameters_path and not loads_safetensors_dynamic:
     if not (epath.Path(config.base_output_directory) / "0" / "items").exists():
       # Try to convert checkpoint on the fly
       hf_access_token = config.hf_access_token or get_token()
@@ -925,10 +1422,10 @@ def from_pretrained(
             " huggingface-cli) when not providing a pre-existing checkpoint"
         )
 
-      # Only process 0 performs the conversion; other processes wait at the barrier below.
+      # Only one process performs the conversion; other participating processes wait at the barrier below.
       # Otherwise every host would race to download from HF and concurrently write the same
       # GCS checkpoint, wasting work and risking corruption.
-      if jax.process_index() == 0:
+      if _is_conversion_host(multiprocessing_options):
         max_logging.warning("Checkpoint path is not provided, converting checkpoint to orbax format for MaxText")
 
         # This is an empirically derived value. This simulated devices is needed such that orbax creates multiple
@@ -965,7 +1462,7 @@ def from_pretrained(
         except subprocess.CalledProcessError as e:
           raise RuntimeError(f"Checkpoint conversion failed with exit code {e.returncode}") from e
 
-      jax.experimental.multihost_utils.sync_global_devices("from_pretrained_convert_checkpoint")
+      _sync_conversion_processes(multiprocessing_options)
     load_parameters_path = epath.Path(config.base_output_directory) / "0" / "items"
     # Create a copied Pydantic model with the updated values
     pydantic_config = getattr(config, "_pydantic_config", config)
@@ -986,13 +1483,11 @@ def from_pretrained(
       config, mesh, devices, model_mode, rng_key, quant_mode_str=quant_mode_str
   )
   _, _abs_state_for_specs = nnx.split(abstract_model)
-  specs = nnx.get_partition_spec(_abs_state_for_specs)
+  specs = _logical_partition_specs(_abs_state_for_specs)
 
-  if config.pure_nnx:
+  with logical_axis_rules(config.logical_axis_rules):
     model = maxtext_utils_nnx.create_nnx_sharded_model(abstract_model, _create_model, mesh=mesh)
-    # TODO: print debug_sharding info
-  else:
-    model = create_nnx_sharded_model_hybrid(config, mesh, devices, model_mode, rng_key)
+  # TODO: print debug_sharding info
 
   sharded_state = nnx.state(model)
 
@@ -1000,23 +1495,16 @@ def from_pretrained(
     mesh = model.mesh  # pyrefly: ignore[missing-attribute]
 
   with mesh:
-    if config.load_parameters_path:
-      ckptr = ocp.Checkpointer(
-          ocp.PyTreeCheckpointHandler(
-              restore_concurrent_gb=config.checkpoint_storage_concurrent_gb,
-              save_concurrent_gb=config.checkpoint_storage_concurrent_gb,
-              use_ocdbt=config.checkpoint_storage_use_ocdbt,
-              use_zarr3=config.checkpoint_storage_use_zarr3,
-          )
+    if loads_safetensors_dynamic:
+      _load_safetensors_dynamic(model, sharded_state, config)
+    elif config.load_parameters_path:
+      # Decouple read-only pretrained restore from training save format flags
+      # (e.g. ENABLE_PATHWAYS_PERSISTENCE=1 forces save use_ocdbt/use_zarr3 to
+      # False and uses a Zarr v2-only Pathways persistence handler).
+      ckptr, metadata = _resolve_pretrained_restore_checkpointer_and_metadata(
+          config,
+          multiprocessing_options=multiprocessing_options,
       )
-
-      # This is a memory optimization. We don't want to restore the entire checkpoint - only the params.
-      # Rather than passing the entire abstract state, which could unnecessarily restore opt_state and
-      # waste memory, we instead restore the params field of the checkpoint (which itself may be a dictionary
-      #  containing a key named 'params').
-
-      # Get the structure of checkpoint in `config.load_parameters_path`
-      metadata = ckptr.metadata(config.load_parameters_path)
       if metadata is None or metadata.item_metadata is None:
         max_logging.log(
             f"ERROR: No valid Orbax checkpoint found at '{config.load_parameters_path}'. "
@@ -1028,13 +1516,13 @@ def from_pretrained(
             "Please check your load_parameters_path."
         )
 
-      def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx):
+      def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx, use_value_wrapper=True):
         if not hasattr(target, "items") or not hasattr(meta_tree, "items"):
           return target
         new_target = {}
         for k, v in target.items():
           if k == "wi" and "wi" not in meta_tree and "wi_0" in meta_tree and "wi_1" in meta_tree:
-            if not is_nnx:
+            if not is_nnx or not use_value_wrapper:
               arr = v
               half_dim = arr.shape[-1] // 2
               new_target["wi_0"] = jax.ShapeDtypeStruct(
@@ -1057,7 +1545,12 @@ def from_pretrained(
                   )
               }
           else:
-            new_target[k] = _adjust_target_for_moe_fusion(v, meta_tree.get(k, {}), is_nnx)
+            new_target[k] = _adjust_target_for_moe_fusion(
+                v,
+                meta_tree.get(k, {}),
+                is_nnx,
+                use_value_wrapper=use_value_wrapper,
+            )
 
         return new_target
 
@@ -1073,39 +1566,94 @@ def from_pretrained(
           lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
       )
       is_nnx_checkpoint = True
+      has_base_key = False
+      use_value_wrapper = False
       if (
           "params" in metadata.item_metadata.tree.keys()
           and "params" in metadata.item_metadata.tree.get("params", {}).keys()
       ):
         # structure of linen checkpoint: {'params': {'params': {'decoder': ...}}}
         is_nnx_checkpoint = False
-        target_for_restore = jax.tree.map(
-            lambda v: v[...],
-            param_state,
-            is_leaf=lambda n: isinstance(n, nnx.Variable),
-        )
+        target_for_restore = nnx.to_pure_dict(param_state)
 
+        if config.use_m3_model:
+          target_for_restore = m3_checkpoint.match_checkpoint_layer_names(
+              target_for_restore, metadata.item_metadata.tree["params"]["params"]
+          )
         target_for_restore = _adjust_target_for_moe_fusion(
             target_for_restore, metadata.item_metadata.tree["params"]["params"], False
         )
 
-        item_to_restore = {"params": {"params": target_for_restore}}
-        base_restore_args = ocp.checkpoint_utils.construct_restore_args(target_for_restore)
-        restore_args = {
+        # Linen checkpoints keep non-trainable variables (e.g. `Tid2EidVar`) in
+        # collections beside "params"; restore the model leaves they hold too.
+        ckpt_collections = metadata.item_metadata.tree["params"]
+        item_to_restore = {
             "params": {
-                "params": _fix_restore_args_for_shape_mismatch(
-                    base_restore_args,
-                    metadata.item_metadata.tree["params"]["params"],
-                    mesh,
-                )
+                "params": _intersect_with_metadata(target_for_restore, ckpt_collections["params"])
+                if len(ckpt_collections) > 1
+                else target_for_restore
             }
         }
+        for col, col_meta in ckpt_collections.items():
+          if col != "params":
+            col_target = _intersect_with_metadata(target_for_restore, col_meta)
+            if col_target:
+              item_to_restore["params"][col] = col_target
+        if len(ckpt_collections) > 1:
+          # Every model leaf (except newly attached custom vision projector layers) must come from some
+          # checkpoint collection; never silently keep init values.
+          restored_paths = set()
+          for col_target in item_to_restore["params"].values():
+            restored_paths.update(nnx.traversals.flatten_mapping(col_target).keys())
+          missing_paths = sorted(
+              (
+                  p
+                  for p in set(nnx.traversals.flatten_mapping(target_for_restore).keys()) - restored_paths
+                  if not checkpointing._is_custom_projector_problem(  # pylint: disable=protected-access
+                      "/".join(map(str, p)), target_for_restore
+                  )
+              ),
+              key=lambda p: tuple(map(str, p)),
+          )
+          if missing_paths:
+            raise ValueError(
+                f"Checkpoint {config.load_parameters_path} is missing {len(missing_paths)} model leaves, e.g."
+                f" {['/'.join(map(str, p)) for p in missing_paths[:5]]}"
+            )
+        restore_args = {
+            "params": {
+                col: _fix_restore_args_for_shape_mismatch(
+                    ocp.checkpoint_utils.construct_restore_args(col_target),
+                    ckpt_collections[col],
+                    mesh,
+                )
+                for col, col_target in item_to_restore["params"].items()
+            }
+        }
+        # Train-state checkpoints keep non-Param NNX variables (e.g. the MoE router bias `MoEBiasVar`)
+        # under `nnx_aux/model/...` rather than in a `params/<collection>`; restore those leaves too so a
+        # full train state can be loaded as decode params without a params-only conversion.
+        aux_meta = metadata.item_metadata.tree.get("nnx_aux")
+        aux_model_meta = aux_meta.get("model") if isinstance(aux_meta, dict) else None
+        if isinstance(aux_model_meta, dict):
+          aux_target = _intersect_with_metadata(target_for_restore, aux_model_meta)
+          if aux_target:
+            item_to_restore["nnx_aux"] = {"model": aux_target}
+            restore_args["nnx_aux"] = {
+                "model": _fix_restore_args_for_shape_mismatch(
+                    ocp.checkpoint_utils.construct_restore_args(aux_target), aux_model_meta, mesh
+                )
+            }
       else:
         # NNX checkpoint: {'decoder': {'value': ...}}, or NNX-RL with extra 'base' nesting.
         # Restore only nnx.Param — RNG variable shapes may differ between checkpoint and model,
         # and pure-dict checkpoints written by `layerwise_quantization._load_and_quantize_nnx`
         # don't carry RNG/dropout state at all (they only persist weight-like leaves, including
         # AQT serve-mode `qrhs.frozen` which is not an aqt Variable subclass).
+        has_base_key = "base" in metadata.item_metadata.tree
+        meta_tree_for_params = metadata.item_metadata.tree.get("base", metadata.item_metadata.tree)
+        use_value_wrapper = _checkpoint_uses_value_wrapper(meta_tree_for_params, param_state)
+
         def _build_value_target(v):
           # `v[...]` (a.k.a. `v.get_value(index=...)`) descends into the inner
           # value with `value[Ellipsis]`. AQT serve-mode `qrhs.frozen` variables
@@ -1115,7 +1663,7 @@ def from_pretrained(
           # restore target preserves the QTensor's qvalue/scale sub-structure.
           inner = v.get_value() if hasattr(v, "get_value") else v[...]
           if hasattr(inner, "shape"):
-            return {"value": v[...]}
+            return {"value": v[...]} if use_value_wrapper else v[...]
           # AQT QTensor: qvalue/scale leaves come back wrapped in flax
           # `Partitioned` (a logical-axis sharding box). The on-disk save in
           # `_load_and_quantize_nnx` flushes the QTensor as plain arrays —
@@ -1129,7 +1677,7 @@ def from_pretrained(
               inner,
               is_leaf=lambda x: isinstance(x, Partitioned),
           )
-          return {"value": inner}
+          return {"value": inner} if use_value_wrapper else inner
 
         # Keep persisted weight-like leaves: `nnx.Param` plus AQT serve-mode
         # `qrhs.frozen` (a separate `aqt` Variable type, NOT a Param subclass).
@@ -1143,41 +1691,21 @@ def from_pretrained(
             param_state,
             is_leaf=lambda n: isinstance(n, nnx.Variable),
         )
-        has_base_key = "base" in metadata.item_metadata.tree
-        meta_tree_for_params = metadata.item_metadata.tree.get("base", metadata.item_metadata.tree)
-        target_for_restore = _adjust_target_for_moe_fusion(target_for_restore, meta_tree_for_params, True)
+        if config.use_m3_model:
+          target_for_restore = m3_checkpoint.match_checkpoint_layer_names(target_for_restore, meta_tree_for_params)
+        target_for_restore = _adjust_target_for_moe_fusion(
+            target_for_restore,
+            meta_tree_for_params,
+            True,
+            use_value_wrapper=use_value_wrapper,
+        )
         item_to_restore = {"base": target_for_restore} if has_base_key else target_for_restore
         restore_args = _fix_restore_args_for_shape_mismatch(
             ocp.checkpoint_utils.construct_restore_args(target_for_restore), meta_tree_for_params, mesh
         )
         restore_args = {"base": restore_args} if has_base_key else restore_args
 
-      # Free memory used by initial sharded_state before restore, to make room for the incoming checkpoint arrays.
-      # Skip transient runtime variables (RngState, Cache, Intermediate, BatchStat) — they hold runtime state
-      # that is not present in the checkpoint and must remain valid after the restore.
-      def _free_device_memory(path, node):
-        # Check if the path contains any name containing 'custom' which indicates a customized layer.
-        # If yes, skip freeing device memory for this node and its children so they can be
-        # initialized with random values.
-        is_custom = any("custom_linear" in str(getattr(p, "key", p)) for p in path)
-        if (
-            isinstance(node, nnx.Variable)
-            and not isinstance(node, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
-            and not is_custom
-        ):
-          inner = node.get_value() if hasattr(node, "get_value") else node[...]
-          # AQT serve-mode `qrhs.frozen` wraps a QTensor (composite pytree) rather
-          # than a single jax.Array. Walking via tree_leaves frees the qvalue/scale
-          # arrays too; the single-leaf case is a 1-element tree.
-          for leaf in jax.tree_util.tree_leaves(inner):
-            if isinstance(leaf, jax.Array) and not leaf.is_deleted():
-              leaf.delete()
-        elif isinstance(node, jax.Array) and not node.is_deleted() and not is_custom:
-          node.delete()
-
-        return node
-
-      jax.tree_util.tree_map_with_path(_free_device_memory, sharded_state, is_leaf=lambda n: isinstance(n, nnx.Variable))
+      _free_device_memory(sharded_state)
 
       restored = ckptr.restore(
           epath.Path(config.load_parameters_path),
@@ -1187,16 +1715,30 @@ def from_pretrained(
       )
 
       if is_nnx_checkpoint:
-        restored_root = restored["base"] if has_base_key else restored  # pyrefly: ignore[unbound-name]
-        checkpoint = jax.tree.map(
-            lambda v: v["value"],
-            restored_root,
-            is_leaf=lambda x: isinstance(x, dict) and "value" in x and not isinstance(x.get("value"), dict),
-        )
+        restored_root = restored["base"] if has_base_key else restored
+        if use_value_wrapper:
+          checkpoint = jax.tree.map(
+              lambda v: v["value"],
+              restored_root,
+              is_leaf=lambda x: isinstance(x, dict) and "value" in x and not isinstance(x.get("value"), dict),
+          )
+        else:
+          checkpoint = restored_root
+        # Drop this reference to the restored tree. Otherwise it keeps the arrays restored at their stored
+        # shapes alive after they are padded, expanded or fused below, for as long as this frame lives.
+        del restored_root
       else:
         checkpoint = restored["params"]["params"]
+        for col, col_tree in restored["params"].items():
+          if col != "params":
+            checkpoint = checkpointing._deep_merge_dicts(checkpoint, col_tree)  # pylint: disable=protected-access
+        if "nnx_aux" in restored:
+          checkpoint = checkpointing._deep_merge_dicts(checkpoint, restored["nnx_aux"]["model"])  # pylint: disable=protected-access
 
       if checkpoint:
+        if config.use_m3_model:
+          checkpoint = m3_checkpoint.from_legacy_layer_names(checkpoint, sharded_state)
+
         # Same QTensor caveat as `_build_value_target` / `_free_device_memory`:
         # `v[...]` fails on Variables wrapping QTensors. Use `get_value()` to
         # access the inner value directly without index-style descent.
@@ -1208,18 +1750,6 @@ def from_pretrained(
             sharded_state,
             is_leaf=lambda n: isinstance(n, nnx.Variable),
         )
-        # ``specs`` (nnx.get_partition_spec(abstract_state) at the top of from_pretrained)
-        # is the source of truth for logical axis names — it's the input to
-        # nn.logical_to_mesh_sharding.  Each leaf is a PartitionSpec whose entries are
-        # logical axis names (or None / nested tuples).  Reuse it for repeat/zero-pad
-        # dispatch in _align_checkpoint_to_model_shapes.
-        # nnx.get_partition_spec returns Variables wrapping PartitionSpecs at the leaves;
-        # unwrap to raw PartitionSpecs so _normalize_logical_axes can read them.
-        logical_axes_tree = jax.tree.map(
-            lambda v: v.get_value(),
-            specs,
-            is_leaf=lambda n: isinstance(n, nnx.Variable),
-        )
 
         def to_dict(tree):
           if hasattr(tree, "items"):
@@ -1228,9 +1758,8 @@ def from_pretrained(
 
         model_arrays = to_dict(model_arrays)
         checkpoint = to_dict(checkpoint)
-        logical_axes_tree = to_dict(logical_axes_tree)
 
-        checkpoint = _fuse_moe_weights(checkpoint, model_arrays)
+        checkpoint = _fuse_moe_weights(checkpoint, model_arrays, config)
         # Release the raw restored buffers now that wi_0/wi_1 have been fused (if needed).
         # This prevents the replicated intermediate copies from persisting until function return.
         del restored
@@ -1261,8 +1790,18 @@ def from_pretrained(
             return ckpt
           return _align_checkpoint_to_model_shapes(ckpt, model_arr, axes)
 
-        checkpoint = _walk_align(checkpoint, model_arrays, logical_axes_tree)
+        checkpoint = _walk_align(checkpoint, model_arrays, specs)
         nnx.update(model, checkpoint)
+        unrestored = [
+            jax.tree_util.keystr(path)
+            for path, leaf in jax.tree_util.tree_flatten_with_path(nnx.state(model))[0]
+            if isinstance(leaf, jax.Array) and leaf.is_deleted()
+        ]
+        if unrestored:
+          raise ValueError(
+              f"Checkpoint '{config.load_parameters_path}' has no value for {len(unrestored)} model "
+              f"variables: {unrestored[:5]}"
+          )
       else:
         raise ValueError(
             f"Checkpoint restore from '{config.load_parameters_path}' yielded no parameters. "
@@ -1272,19 +1811,24 @@ def from_pretrained(
         )
 
     if wrap_with_tunix_adapter:
-      with mesh:
-        use_no_op_mappings = "maxtext_config" in config.vllm_additional_config
-        model = TunixMaxTextAdapter(
-            base_model=model,  # pyrefly: ignore[bad-argument-type]
-            use_no_op_mappings=use_no_op_mappings,
-            pad_id=tokenizer_pad_id,
-        )
-        model.config = None  # pyrefly: ignore[missing-attribute]
+      model = apply_tunix_adapter(model, config, tokenizer_pad_id)
 
     if original_mesh:
       return model
     else:
       return model, mesh
+
+
+def apply_tunix_adapter(model, config, pad_id):
+  """Wraps `model` in `TunixMaxTextAdapter`."""
+  use_no_op_mappings = "maxtext_config" in config.vllm_additional_config
+  wrapped = TunixMaxTextAdapter(
+      base_model=model,  # pyrefly: ignore[bad-argument-type]
+      use_no_op_mappings=use_no_op_mappings,
+      pad_id=pad_id,
+  )
+  wrapped.config = None  # pyrefly: ignore[missing-attribute]
+  return wrapped
 
 
 def setup_decode_state_from_nnx(model, config, rng, mesh):
@@ -1320,6 +1864,8 @@ def setup_decode_state_from_nnx(model, config, rng, mesh):
 
   nnx_param_state = nnx.state(nnx_model, nnx.Param)
   raw_params = _state_to_dict(nnx_param_state)
+  if config.use_m3_model:
+    raw_params = m3_checkpoint.to_legacy_layer_names(raw_params)  # The linen decode model uses `layers_<i>`.
   del nnx_model, nnx_param_state  # free memory
 
   params = {"params": raw_params}

@@ -33,7 +33,7 @@ from orbax import checkpoint as ocp
 import pathwaysutils
 
 from flax import nnx
-from flax.linen import partitioning as nn_partitioning
+from flax.core.spmd import logical_axis_rules
 
 from tunix.sft import metrics_logger, profiler
 from tunix.sft.dpo.dpo_trainer import DPOTrainer, DPOTrainingConfig
@@ -56,13 +56,15 @@ from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
+from maxtext.utils import sharding
 
 
-def get_tunix_config(mt_config: MaxTextConfig) -> DPOTrainingConfig:
+def get_tunix_config(mt_config: MaxTextConfig, mesh: jax.sharding.Mesh | None = None) -> DPOTrainingConfig:
   """Gets the Tunix training configurations from the MaxText config.
 
   Args:
     mt_config: MaxText config.
+    mesh: Optional JAX device mesh used to resolve 2D input data sharding.
 
   Returns:
     A Tunix `DPOTrainingConfig` object.
@@ -89,7 +91,14 @@ def get_tunix_config(mt_config: MaxTextConfig) -> DPOTrainingConfig:
         skip_first_n_steps=mt_config.skip_first_n_steps_for_profiler,
         profiler_steps=mt_config.profiler_steps,
         set_profile_options=set_profile_options,
+        enable_continuous_profiling=mt_config.enable_continuous_profiling,
     )
+
+  # Tunix re-shards batches to `data_sharding_axis`; without a mesh its default is kept.
+  data_sharding_kwargs = {}
+  data_sharding_axis = sharding.get_tunix_data_sharding_axis(mt_config, mesh)
+  if data_sharding_axis is not None:
+    data_sharding_kwargs["data_sharding_axis"] = data_sharding_axis
 
   return DPOTrainingConfig(
       eval_every_n_steps=mt_config.eval_interval,
@@ -105,14 +114,16 @@ def get_tunix_config(mt_config: MaxTextConfig) -> DPOTrainingConfig:
       label_smoothing=mt_config.dpo.dpo_label_smoothing,
       max_prompt_length=mt_config.dpo.max_prompt_length,
       max_response_length=mt_config.max_target_length - mt_config.dpo.max_prompt_length,
+      **data_sharding_kwargs,
   )
 
 
 def setup_trainer_state(mt_config, goodput_recorder=None, test_only_training_hooks_class=None):
   """Set up prerequisites for training loop."""
-  tunix_config = get_tunix_config(mt_config)
-
   with maybe_record_goodput(goodput_recorder, GoodputEvent.TPU_INIT):
+    mesh = maxtext_utils.get_mesh_from_config(mt_config)
+    max_utils.check_no_load_balanced_context_parallelism(mt_config, "train_dpo", mesh=mesh)
+    tunix_config = get_tunix_config(mt_config, mesh=mesh)
     # We need pad_id to correctly initialize the MaxTextTunixAdapter in the from_pretrained call below.
     # To do that we instantiate a separate copy of the tokenizer here, which is somewhat redundant.
     # However, there is no clean way to get the pad_id from the tokenizer in the datapipiline here.
@@ -122,9 +133,11 @@ def setup_trainer_state(mt_config, goodput_recorder=None, test_only_training_hoo
         False,
         False,
         mt_config.hf_access_token,
+        trust_remote_code=getattr(mt_config, "tokenizer_trust_remote_code", False),
     )
-    model, mesh = model_creation_utils.from_pretrained(
+    model = model_creation_utils.from_pretrained(
         mt_config,
+        mesh=mesh,
         wrap_with_tunix_adapter=True,
         tokenizer_pad_id=tok.pad_id,
     )
@@ -148,7 +161,7 @@ def setup_trainer_state(mt_config, goodput_recorder=None, test_only_training_hoo
     data_hooks = hooks.DPODataHooks(mt_config, mesh, goodput_recorder)
 
     # Provide rules context so logical axes (e.g. 'norm') are translated to mesh axes during maybe_restore
-    with nn_partitioning.axis_rules(mt_config.logical_axis_rules):
+    with logical_axis_rules(mt_config.logical_axis_rules):
       trainer = DPOTrainer(
           model=model, ref_model=ref_model, optimizer=optimizer, training_config=tunix_config, tokenizer=None
       )
@@ -160,7 +173,7 @@ def setup_trainer_state(mt_config, goodput_recorder=None, test_only_training_hoo
 
 def train_model(mt_config: MaxTextConfig, trainer, mesh):
   """Runs the DPO training loop in Tunix."""
-  with jax.set_mesh(mesh), nn_partitioning.axis_rules(mt_config.logical_axis_rules):
+  with jax.set_mesh(mesh), logical_axis_rules(mt_config.logical_axis_rules):
     trainer.train(trainer.data_hooks.train_data_iterator, trainer.data_hooks.eval_data_iterator)
   return trainer
 
@@ -198,6 +211,8 @@ def validate_config(config):
         f"Vocab Tiling is not supported with DPO. "
         f"num_vocab_tiling was configured to {config.num_vocab_tiling}, but it must be 1 when running train_dpo."
     )
+
+  max_utils.check_no_load_balanced_context_parallelism(config, "train_dpo")
 
 
 def main(argv: list[str]) -> None:

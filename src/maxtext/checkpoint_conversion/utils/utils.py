@@ -15,10 +15,12 @@
 """Checkpoint conversion utility functions."""
 
 import contextlib
+import functools
 import gc
 import io
 import logging
 import os
+import struct
 import tempfile
 import time
 import json
@@ -50,8 +52,10 @@ from transformers import AutoModelForCausalLM
 from flax.training import train_state
 from maxtext.common import checkpointing
 from maxtext.common.gcloud_stub import gcs_storage
-from maxtext.checkpoint_conversion.utils.tensor_handling import nesting_depth, stacked_axes
+from maxtext.checkpoint_conversion.utils.tensor_handling import nesting_depth, single_stack_axis, stacked_axes
+from maxtext.utils import checkpoint_dtype_utils
 from maxtext.utils import max_logging
+from maxtext.utils import sparsity_utils
 import orbax.checkpoint as ocp
 
 _storage = gcs_storage()
@@ -207,6 +211,60 @@ def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shap
     output_weights.append((hf_path, numpy_slice))
 
 
+@functools.lru_cache(maxsize=None)
+def _get_cached_export_sparsify_jit(rule: sparsity_utils.NMSparsityRule, axis: int):
+  """Returns a cached jitted N:M sparsifier keyed by `(rule, axis)` for export."""
+  return jax.jit(functools.partial(sparsity_utils.sparsify, how=rule, axis=axis))
+
+
+def _maybe_sparsify_outputs(output_weights, maxtext_config):
+  """Applies N:M magnitude sparsity to exported decoder weights if configured.
+
+  Uses the same layer selection (`weight_sparsity_layers`,
+  `weight_sparsity_experts_only`) and mask (`sparsity_utils.sparsify`) as
+  weight-only sparsity in training, so that the exported weights have the
+  structure the model was trained with. Hugging Face matmul weights are laid
+  out as [..., out, in], so groups of M are taken along the last (input) axis,
+  which corresponds to the innermost contracting axis in MaxText. Runs on host
+  CPU so post-gather weights are not copied back onto a single accelerator's
+  HBM.
+  """
+  n = getattr(maxtext_config, "weight_sparsity_n", None)
+  m = getattr(maxtext_config, "weight_sparsity_m", None)
+  if n is None or m is None or getattr(maxtext_config, "quantization", ""):
+    return output_weights
+
+  decoder_block = getattr(maxtext_config, "decoder_block", "")
+  # Gemma 2 pairs two HF decoder layers (2*i local, 2*i+1 global) per MaxText layer.
+  is_paired_layers = getattr(decoder_block, "value", str(decoder_block)).lower() == "gemma2"
+  sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
+  if sparse_indices is not None:
+    if is_paired_layers:
+      target_layers = {hf_idx for i in sparse_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      target_layers = set(sparse_indices)
+  else:
+    num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
+    if num_decoder_layers is not None:
+      hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
+      target_layers = set(range(hf_num_layers))
+    else:
+      target_layers = None
+  experts_only = bool(getattr(maxtext_config, "weight_sparsity_experts_only", False))
+  scan_layers = bool(getattr(maxtext_config, "scan_layers", False))
+  rule = sparsity_utils.NMSparsityRule(n=n, m=m)
+  cpu_device = jax.devices("cpu")[0]
+  with jax.default_device(cpu_device):
+    for i, (hf_path, weight) in enumerate(output_weights):
+      if weight.ndim >= 2 and sparsity_utils.is_sparsifiable_hf_param(
+          hf_path, target_layers, experts_only, scan_layers=scan_layers
+      ):
+        axis = sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block)
+        sparsify_fn = _get_cached_export_sparsify_jit(rule, axis)
+        output_weights[i] = (hf_path, np.asarray(sparsify_fn(jax.device_put(weight, cpu_device))))
+  return output_weights
+
+
 def process_maxtext_param(
     maxtext_param_key: str | tuple[str, ...],
     maxtext_param_weight: jax.Array | list[jax.Array],
@@ -258,6 +316,9 @@ def process_maxtext_param(
 
   # If maxtext_param_key is not in hook_fn_map, current_hook_fns is None, indicating identity (no transformation)
   current_hook_fns = hook_fn_map.get(maxtext_param_key)
+  save_dtype = checkpoint_dtype_utils.param_save_dtype(
+      maxtext_param_key, maxtext_config.weight_dtype, model_name=getattr(maxtext_config, "model_name", None)
+  )
 
   # This list will store tuples of (hf_path, hf_weight)
   output_weights = []
@@ -272,9 +333,9 @@ def process_maxtext_param(
         output_weights,
         current_hook_fns,
         hf_shape_map,
-        save_dtype=maxtext_config.weight_dtype,
+        save_dtype=save_dtype,
     )
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Stacked MaxText weight
   # This handles the 3 remaining cases:
@@ -286,8 +347,9 @@ def process_maxtext_param(
     # Case 2 or 3: The source tensor is stacked on a single axis.
     if maxtext_config.scan_layers:
       max_logging.log("\tscan")
-      # Case 2: Standard scanned layer. Stacked ONLY on the layer axis.
-      axis_to_slice = maxtext_config.param_scan_axis
+      # Case 2: Standard scanned layer, stacked as `single_stack_axis` says.
+      weight_sample = maxtext_param_weight[0] if isinstance(maxtext_param_weight, list) else maxtext_param_weight
+      axis_to_slice = single_stack_axis(maxtext_param_key, maxtext_config, getattr(weight_sample, "shape", ()))
     else:
       max_logging.log("\tunscan moe")
       # Case 3: Unscanned MoE layer. Stacked ONLY on the expert axis. Assuming expert is axis 0.
@@ -307,10 +369,10 @@ def process_maxtext_param(
           output_weights,
           current_hook_fns,
           hf_shape_map,
-          save_dtype=maxtext_config.weight_dtype,
+          save_dtype=save_dtype,
       )
 
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Case 4: Multi-axis stacked -- the exact inverse of _build_multi_axis_stacked_tensor.
   # `stacked_axes` says where the stacked axes sit in the MaxText tensor: leading for
@@ -331,7 +393,7 @@ def process_maxtext_param(
           output_weights,
           current_hook_fns,
           hf_shape_map,
-          save_dtype=maxtext_config.weight_dtype,
+          save_dtype=save_dtype,
       )
       return
     axis_to_slice = axes[level] - level
@@ -345,7 +407,7 @@ def process_maxtext_param(
 
   _emit_slices(maxtext_param_weight, hf_target_paths, 0)
 
-  return output_weights
+  return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
 
 def create_huggingface_hub_repo_if_not_exist(repo_id, repo_type):
@@ -469,6 +531,17 @@ def save_safetensor_file(
     state_dict = {k: v for k, v in state_dict.items() if v is not None}
     if "model.safetensors" in state_dict and isinstance(state_dict["model.safetensors"], dict):
       state_dict = state_dict["model.safetensors"]
+
+    # safetensors' numpy backend (0.8.0) serializes a non-contiguous array's
+    # raw buffer and ignores strides, writing the correct shape metadata with
+    # untransposed data -- silent corruption. Its torch backend raises on
+    # non-contiguous input instead; the numpy path does not. Any hook ending in
+    # `.T` (e.g. the DeepSeek-V4 MHC alpha composite) produces exactly such a
+    # view, so normalise every tensor to C-contiguous before writing.
+    for _key in list(state_dict.keys()):
+      _val = state_dict[_key]
+      if isinstance(_val, np.ndarray) and not _val.flags["C_CONTIGUOUS"]:
+        state_dict[_key] = np.ascontiguousarray(_val)
 
     if output_dir_final.startswith("gs://"):
       local_path = os.path.join(local_dir_to_save_to, file_name)
@@ -849,6 +922,32 @@ def _recursive_update(d: dict, u: dict) -> dict:
   return d
 
 
+def _param_key_from_checkpoint_tree_path(checkpoint_tree: Any, path_tuple: tuple[Any, ...]) -> str:
+  """Derives the `-`-delimited MaxText parameter key for a leaf path in an Orbax `checkpoint_tree`."""
+  raw_keys = [getattr(e, "key", getattr(e, "idx", getattr(e, "name", e))) for e in path_tuple]
+  if isinstance(checkpoint_tree, dict) and "params" in checkpoint_tree and raw_keys and raw_keys[0] == "params":
+    actual = checkpoint_tree["params"]
+    if isinstance(actual, dict) and "params" in actual and len(path_tuple) >= 2:
+      prefix = f"{raw_keys[1]}-"
+      sub_path = path_tuple[2:]
+    else:
+      prefix = "params-"
+      sub_path = path_tuple[1:]
+  elif (
+      isinstance(checkpoint_tree, dict)
+      and "base" in checkpoint_tree
+      and isinstance(checkpoint_tree["base"], dict)
+      and raw_keys
+      and raw_keys[0] == "base"
+  ):
+    prefix = "params-"
+    sub_path = path_tuple[1:]
+  else:
+    prefix = "params-"
+    sub_path = path_tuple
+  return prefix + "-".join(param_key_parts_from_path(sub_path))
+
+
 def load_orbax_checkpoint(config) -> dict:
   """Loads Orbax checkpoints from Base and/or LoRA paths in config.
 
@@ -871,27 +970,30 @@ def load_orbax_checkpoint(config) -> dict:
   devices = np.array(jax.devices()).reshape((-1,))
   single_device_mesh = jax.sharding.Mesh(devices, ("x",))
 
-  def create_restore_args(tree_metadata):
-    """Create restore args for unsharded restoration."""
+  def create_restore_args(tree_root, path_tuple, tree_metadata):
+    """Create restore args for unsharded restoration, preserving fp32 state when weight_dtype is bfloat16."""
     if hasattr(tree_metadata, "shape"):
       restore_dtype = None
-      if hasattr(tree_metadata, "dtype") and tree_metadata.dtype is not None:
+      raw_dtype = tree_metadata.dtype if hasattr(tree_metadata, "dtype") else None
+      if isinstance(raw_dtype, (np.dtype, jnp.dtype, type, str)):
         try:
           orig_dtype = jnp.dtype(tree_metadata.dtype)
-          if jnp.issubdtype(orig_dtype, jnp.floating) and getattr(config, "weight_dtype", None) is not None:
-            restore_dtype = jnp.dtype(config.weight_dtype)
+          weight_dtype = getattr(config, "weight_dtype", None)
+          if jnp.issubdtype(orig_dtype, jnp.floating) and weight_dtype is not None:
+            mt_key = _param_key_from_checkpoint_tree_path(tree_root, path_tuple)
+            target_dtype = checkpoint_dtype_utils.param_save_dtype(
+                mt_key, weight_dtype, model_name=getattr(config, "model_name", None)
+            )
+            restore_dtype = jnp.dtype(getattr(target_dtype, "value", target_dtype))
           else:
             restore_dtype = orig_dtype
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
           restore_dtype = None
       return ocp.ArrayRestoreArgs(
           sharding=jax.sharding.NamedSharding(single_device_mesh, jax.sharding.PartitionSpec()),
           dtype=restore_dtype,
       )
-    elif isinstance(tree_metadata, dict):
-      return {k: create_restore_args(v) for k, v in tree_metadata.items()}
-    else:
-      return None
+    return None
 
   lora_path = config.lora.lora_restore_path
   paths = [p for p in [config.load_parameters_path, lora_path] if p]
@@ -911,8 +1013,10 @@ def load_orbax_checkpoint(config) -> dict:
           checkpoint_tree = filtered_tree
           max_logging.log(f"Filtering checkpoint to exclude optimizer keys from {path}")
 
-    restore_args = jax.tree_util.tree_map(
-        lambda x: create_restore_args(x) if hasattr(x, "shape") else None,
+    restore_args = jax.tree_util.tree_map_with_path(
+        lambda path_tuple, x, tree_root=checkpoint_tree: (
+            create_restore_args(tree_root, path_tuple, x) if hasattr(x, "shape") else None
+        ),
         checkpoint_tree,
         is_leaf=lambda x: hasattr(x, "shape"),
     )
@@ -1024,7 +1128,7 @@ def extract_nnx_weights(weights_dict: dict) -> dict[str, np.ndarray]:
   return result
 
 
-def extract_linen_weights(weights_dict: dict) -> dict[str, np.ndarray]:
+def extract_linen_weights(weights_dict: dict, prefix: str = "params-") -> dict[str, np.ndarray]:
   """Extract weights from Linen checkpoint structure.
 
   Linen checkpoints have structure: {'params': {'decoder': {'decoder_norm': {'scale': array}}}}
@@ -1032,6 +1136,7 @@ def extract_linen_weights(weights_dict: dict) -> dict[str, np.ndarray]:
 
   Args:
     weights_dict: Linen checkpoint weights dictionary
+    prefix: Prefix for parameter keys (defaults to "params-")
 
   Returns:
     Dictionary mapping parameter names to weight arrays
@@ -1040,7 +1145,7 @@ def extract_linen_weights(weights_dict: dict) -> dict[str, np.ndarray]:
   leaves_with_paths = jax.tree_util.tree_leaves_with_path(weights_dict)
   for path_tuple, leaf_value in leaves_with_paths:
     path_keys = param_key_parts_from_path(path_tuple)
-    maxtext_param_key = "params-" + "-".join(path_keys)
+    maxtext_param_key = prefix + "-".join(path_keys)
     if not isinstance(leaf_value, (jax.Array, np.ndarray)):
       raise ValueError(f"Leaf value for {maxtext_param_key} is not an array. Type: {type(leaf_value)}.")
     result[maxtext_param_key] = leaf_value
@@ -1082,8 +1187,18 @@ def detect_and_extract_checkpoint(checkpoint_dict: dict) -> dict[str, np.ndarray
   else:
     # Linen checkpoint: check if there's a nested 'params' key
     if isinstance(actual_weights_dict, dict) and "params" in actual_weights_dict:
-      actual_weights_dict = actual_weights_dict["params"]
-      max_logging.log("Detected Linen checkpoint structure")
+      extra_collections = [k for k in actual_weights_dict if k != "params"]
+      if extra_collections:
+        max_logging.log(
+            f"Detected multi-collection Linen checkpoint structure with collections: {list(actual_weights_dict.keys())}"
+        )
+        result = {}
+        for col_name, col_dict in actual_weights_dict.items():
+          result.update(extract_linen_weights(col_dict, prefix=f"{col_name}-"))
+        return result
+      else:
+        actual_weights_dict = actual_weights_dict["params"]
+        max_logging.log("Detected Linen checkpoint structure")
     else:
       max_logging.log("Detected Linen checkpoint structure (single params layer)")
     return extract_linen_weights(actual_weights_dict)
@@ -1099,11 +1214,12 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     model_classes = [Qwen3OmniMoeForConditionalGeneration]
   # 2. For all other models, use AutoModel cascade logic
   else:
-    from transformers import AutoModel  # pylint: disable=import-outside-toplevel
+    from transformers import AutoModel, AutoModelForImageTextToText  # pylint: disable=import-outside-toplevel
     # Fallback cascade:
     # 1. AutoModelForCausalLM (Standard text-only LLMs)
-    # 2. Base AutoModel (Final fallback)
-    model_classes = [AutoModelForCausalLM, AutoModel]
+    # 2. AutoModelForImageTextToText (Multimodal VLMs with LM head, e.g. Muse-Spark)
+    # 3. Base AutoModel (Final fallback)
+    model_classes = [AutoModelForCausalLM, AutoModelForImageTextToText, AutoModel]
 
   # Note: transformers deprecates `torch_dtype` in favor of standard `dtype` in model loading
   last_exception = None
@@ -1122,6 +1238,41 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     raise ValueError(error_message) from last_exception
 
   return hf_model.state_dict()
+
+
+_RAW_SAFETENSORS_DTYPES = {
+    "BOOL": np.bool_,
+    "U8": np.uint8,
+    "I8": np.int8,
+    "I16": np.int16,
+    "U16": np.uint16,
+    "I32": np.int32,
+    "U32": np.uint32,
+    "I64": np.int64,
+    "U64": np.uint64,
+    "F16": np.float16,
+    "BF16": jnp.bfloat16,
+    "F32": np.float32,
+    "F64": np.float64,
+    "F8_E4M3": jnp.float8_e4m3fn,
+    "F8_E5M2": jnp.float8_e5m2,
+    "F8_E8M0": jnp.float8_e8m0fnu,
+}
+
+
+def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str) -> np.ndarray:
+  """Reads a single SafeTensors entry directly into a NumPy array without requiring PyTorch."""
+  with open(ckpt_path, "rb") as sf:
+    header_len = struct.unpack("<Q", sf.read(8))[0]
+    header = json.loads(sf.read(header_len))
+    if key not in header:
+      raise KeyError(f"Key {key!r} not found in {ckpt_path}")
+    entry = header[key]
+    np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[entry["dtype"]])
+    begin, end = entry["data_offsets"]
+    sf.seek(8 + header_len + begin)
+    raw_bytes = sf.read(end - begin)
+  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(tuple(entry["shape"])).copy()
 
 
 def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="pt"):
@@ -1148,7 +1299,10 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   for ckpt_path in tqdm(ckpt_paths, total=len(ckpt_paths)):
     with safe_open(ckpt_path, framework=framework, device="cpu") as f:
       for key in f.keys():
-        hf_state_dict[key] = f.get_tensor(key)
+        try:
+          hf_state_dict[key] = f.get_tensor(key)
+        except (AttributeError, TypeError):
+          hf_state_dict[key] = read_safetensor_slice(ckpt_path, key)
   return hf_state_dict
 
 
@@ -1281,12 +1435,15 @@ def save_weights_to_checkpoint(
       save_interval_steps,
       use_ocdbt=use_ocdbt,
       use_zarr3=use_zarr3,
+      # Sets Orbax-V1 I/O write timeout to 60 minutes (up from 20-minute default) to facilitate large model saving.
+      enable_continuous_checkpointing=True,
   )
   if checkpoint_manager is None:
     raise RuntimeError("Failed to create Orbax checkpoint manager.")
 
+  params = jax_weights if (isinstance(jax_weights, dict) and "params" in jax_weights) else {"params": jax_weights}
   state_new = train_state.TrainState(
-      step=step_number_to_save_new_ckpt, apply_fn=None, params={"params": jax_weights}, tx=None, opt_state={}  # type: ignore
+      step=step_number_to_save_new_ckpt, apply_fn=None, params=params, tx=None, opt_state={}  # type: ignore
   )
 
   logging.debug("Memory usage: %f GB", mem_info.memory_info().rss / (1024**3))

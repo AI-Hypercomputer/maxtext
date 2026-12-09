@@ -21,6 +21,7 @@ import math
 import os
 import sys
 import datetime
+import warnings
 
 import jax
 from jax.experimental.compilation_cache import compilation_cache
@@ -42,6 +43,36 @@ _MAX_PREFIX = "M_"
 
 # YAML attribute to specify inheritance.
 _BASE_CONFIG_ATTR = "base_config"
+_CONFIGS_MODULE_DIR = os.path.dirname(os.path.realpath(__file__))
+_DEFAULT_CONFIGS_DIR = _CONFIGS_MODULE_DIR
+_SKIP_WARNING_PREFIXES = tuple(dict.fromkeys((os.path.dirname(os.path.abspath(__file__)), _CONFIGS_MODULE_DIR)))
+
+
+def resolve_model_config_path(base_config_path: str, model_name: str, configs_dir: str | None = None) -> tuple[str, bool]:
+  """Resolves `<model_name>.yml` across active `models/` and fallback `models/deprecated/`."""
+  pkg_configs_dir = configs_dir if configs_dir is not None else _DEFAULT_CONFIGS_DIR
+  config_dir = os.path.dirname(base_config_path)
+  parent_config_dir = os.path.dirname(config_dir)
+
+  active_candidates = (
+      os.path.join(config_dir, "models", f"{model_name}.yml"),
+      os.path.join(parent_config_dir, "models", f"{model_name}.yml"),
+      os.path.join(pkg_configs_dir, "models", f"{model_name}.yml"),
+  )
+  for candidate in active_candidates:
+    if os.path.isfile(candidate):
+      return candidate, False
+
+  deprecated_candidates = (
+      os.path.join(config_dir, "models", "deprecated", f"{model_name}.yml"),
+      os.path.join(parent_config_dir, "models", "deprecated", f"{model_name}.yml"),
+      os.path.join(pkg_configs_dir, "models", "deprecated", f"{model_name}.yml"),
+  )
+  for candidate in deprecated_candidates:
+    if os.path.isfile(candidate):
+      return candidate, True
+
+  return os.path.join(pkg_configs_dir, "models", f"{model_name}.yml"), False
 
 
 def yaml_key_to_env_key(s: str) -> str:
@@ -194,8 +225,7 @@ def validate_expert_shard_attention_option(expert_shard_attention_option: str) -
     )
 
 
-def validate_vocab_tiling(num_vocab_tiling: int, per_device_batch_size: int, max_target_length: int, enable_nnx: bool):
-  del enable_nnx  # NNX vocab tiling supported via vocab_tiling_nnx_loss in vocabulary_tiling.py
+def validate_vocab_tiling(num_vocab_tiling: int, per_device_batch_size: int, max_target_length: int):
   if (per_device_batch_size * max_target_length) % num_vocab_tiling != 0:
     raise ValueError("Per device batch size times sequence length should be divisible by the number of vocab tiles.")
 
@@ -239,9 +269,7 @@ def validate_keys(keys):
   validate_model_call_mode(keys["model_call_mode"])
   validate_prefill_and_target_lengths(keys["max_prefill_predict_length"], keys["max_target_length"])
   validate_rope_type(keys["rope_type"])
-  validate_vocab_tiling(
-      keys["num_vocab_tiling"], keys["per_device_batch_size"], keys["max_target_length"], keys["enable_nnx"]
-  )
+  validate_vocab_tiling(keys["num_vocab_tiling"], keys["per_device_batch_size"], keys["max_target_length"])
   if keys["enable_rampup_batch_size"]:
     validate_rampup_batch_size(
         keys["per_device_batch_size_start"],
@@ -265,9 +293,11 @@ def validate_keys(keys):
         "Please disable MTP by setting mtp_num_layers=0 for inference."
     )
 
-  assert (keys["load_parameters_path"] == "" and keys["load_full_state_path"] == "") or keys[
-      "enable_checkpointing"
-  ], "You must set enable_checkpointing to load a checkpoint"
+  # Kept in sync with `types.MaxTextConfig`: only a full-state resume reads through the
+  # CheckpointManager. `load_parameters_path` warm starts through its own `ocp.Checkpointer`.
+  assert (
+      keys["load_full_state_path"] == "" or keys["enable_checkpointing"]
+  ), "You must set enable_checkpointing to resume from load_full_state_path"
   assert (
       keys["load_parameters_path"] == "" or keys["load_full_state_path"] == ""
   ), "At most one of `load_parameters_path` or `load_full_state_path` should be set"
@@ -449,6 +479,7 @@ def validate_model_name(s: str) -> bool:
       "deepseek3-test",
       "deepseek3-tiny",
       "kimi-k2-1t",
+      "kimi-k3",
       "gemma-7b",
       "gemma-2b",
       "gemma2-2b",
@@ -519,11 +550,14 @@ def validate_and_assign_remat_tensors(keys):
       "moe_mlpwi_0",
       "moe_mlpwi_1",
       "moe_mlpwo",
+      "moe_routed_output",
+      "te_moe_dispatch_remat_location",
       "query_proj",
       "key_proj",
       "value_proj",
       "query_wa_proj",
       "kv_wa_proj",
+      "indexer_teacher",
       "out_proj",
   ]
   assert keys["decoder_layer_input"] != "remat", "Cannot remeterialize this tensor with scan_layers=True"
@@ -705,7 +739,7 @@ class _HyperParameters:
   def user_init(raw_keys):
     """Transformations between the config data and configs used at runtime"""
     if raw_keys["run_name"] == "":
-      raw_keys["run_name"] = os.environ.get("JOBSET_NAME")  # using XPK default
+      raw_keys["run_name"] = os.environ.get("JOBSET_NAME")  # set by some JobSet launchers, e.g. for Pathways
       if raw_keys["run_name"] == "":
         now = datetime.datetime.now()
         timestamp = now.strftime("%Y-%m-%d-%H-%M")
@@ -893,12 +927,21 @@ class _HyperParameters:
     updated_keys = []
     if raw_keys["model_name"] != "default":
       model_name = raw_keys["model_name"]
-      # First look at the model configs next to the base_config_path, and
-      # fallback to the python codebase if the config cannot be found.
-      file_path = os.path.join(os.path.dirname(base_config_path), "models", f"{model_name}.yml")
-      if not os.path.isfile(file_path):
-        dir_path = os.path.dirname(os.path.realpath(__file__))
-        file_path = os.path.join(dir_path, "configs", "models", f"{model_name}.yml")
+      effective_config_path = (
+          config_name if (not os.path.isfile(base_config_path) and os.path.isfile(config_name)) else base_config_path
+      )
+      file_path, is_deprecated_model = resolve_model_config_path(effective_config_path, model_name)
+      if is_deprecated_model:
+        warnings.warn(
+            f"Model config '{model_name}' is deprecated under the MaxText Model Lifecycle Policy and will be removed"
+            " in a future release. Pin a prior release tag if you rely on this model.",
+            DeprecationWarning,
+            skip_file_prefixes=_SKIP_WARNING_PREFIXES,
+        )
+        max_logging.log(
+            f"WARNING: Model config '{model_name}' is loaded from deprecated/ ({file_path}) and will be removed in a"
+            " future release."
+        )
       # Use omegaconf.OmegaConf to load the model-specific configuration.
       model_vars = omegaconf.OmegaConf.load(file_path)
       model_vars = omegaconf.OmegaConf.to_container(model_vars, resolve=True)

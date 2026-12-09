@@ -24,7 +24,6 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common.common_types import Config
-from maxtext.layers import initializers, nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.layers.attentions import Attention
 from maxtext.layers.linears import Dropout, MlpBlock
@@ -59,7 +58,7 @@ class MistralDecoderLayer(nnx.Module):
     dummy_inputs_shape = (batch_size, seq_len, config.emb_dim)
 
     self.activation_axis_names = ("activation_batch", "activation_norm_length", "activation_embed")
-    self.mlp_activation_axis_names = ("activation_batch", "activation_norm_length", "activation_mlp")
+    self.mlp_activation_axis_names = ("activation_batch", "activation_length", "activation_mlp")
 
     # Physical shardings used to pin sublayer outputs under ShardMode.EXPLICIT. In
     # ShardMode.AUTO the callees ignore these and let GSPMD infer the layout.
@@ -70,7 +69,6 @@ class MistralDecoderLayer(nnx.Module):
         mesh=mesh,
         shard_mode=config.shard_mode,
         debug_sharding=config.debug_sharding,
-        extra_stack_level=1,
     )
 
     self.pre_self_attention_layer_norm = RMSNorm(
@@ -221,9 +219,3 @@ class MistralDecoderLayer(nnx.Module):
       return layer_output, None
     else:
       return layer_output, kv_cache
-
-
-MistralDecoderLayerToLinen = nnx_wrappers.to_linen_class(
-    MistralDecoderLayer,
-    base_metadata_fn=initializers.variable_to_logically_partitioned,
-)
