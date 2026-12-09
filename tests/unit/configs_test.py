@@ -34,6 +34,7 @@ from pydantic import ValidationError
 from yaml import YAMLError
 
 from maxtext.configs import types as pydantic_types
+from maxtext.utils import maxtext_utils
 from maxtext.utils.globals import MAXTEXT_REPO_ROOT
 
 # Define the root directory where configuration files are located.
@@ -378,7 +379,17 @@ NON_SELECTABLE_REMAT_FIELDS = frozenset({"engram"})
 # Selectable, but only on a config that also enables the feature that owns them,
 # so the parity test below cannot set them on a stock base.yml. Excluded from that
 # test only -- the declared-fields test still covers them.
-GATED_REMAT_FIELDS = frozenset({"indexer_cutoff_threshold"})  # needs use_indexer=True, hence MLA
+GATED_REMAT_FIELDS = frozenset(
+    {
+        "indexer_cutoff_threshold",  # needs use_indexer=True, hence MLA
+        "moe_packed_routing_maps",  # needs router_topk_matmul_vjp=True and moe_packed_routing_sort=True
+    }
+)
+
+# Selectable, but tagged outside this tree: layers/moe.py passes this name to
+# Transformer Engine's MoE layer as its dispatch checkpoint name, and TE applies
+# the checkpoint_name itself. Excluded from the checkpoint_name scan only.
+EXTERNALLY_TAGGED_REMAT_FIELDS = frozenset({"te_moe_dispatch_remat_location"})
 
 MAXTEXT_SRC_DIR = os.path.join(MAXTEXT_REPO_ROOT, "src", "maxtext")
 
@@ -525,8 +536,20 @@ def test_custom_remat_tensors_match_declared_fields():
 
 
 def test_custom_remat_tensors_have_checkpoint_names():
-  """A name with no checkpoint_name call is silently inert; catch that here."""
-  missing = sorted(set(pydantic_types.CUSTOM_REMAT_TENSORS) - checkpoint_names_in_tree())
+  """A name with no checkpoint_name call is silently inert; catch that here.
+
+  Composite keys such as gdn are checked through the names they expand to, using the
+  same expansion that get_save_and_offload_names applies before building the policy.
+  """
+  tagged = checkpoint_names_in_tree()
+  missing = {}
+  for name in pydantic_types.CUSTOM_REMAT_TENSORS:
+    if name in EXTERNALLY_TAGGED_REMAT_FIELDS:
+      continue
+    expanded = maxtext_utils._expand_gdn_remat_names([name])  # pylint: disable=protected-access
+    untagged = [tensor for tensor in expanded if tensor not in tagged]
+    if untagged:
+      missing[name] = untagged
   assert not missing, f"CUSTOM_REMAT_TENSORS names with no checkpoint_name(...) in the tree: {missing}"
 
 

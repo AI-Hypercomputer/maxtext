@@ -121,12 +121,17 @@ class RematLocation(str, Enum):
 
 # Tensors that ``remat_policy: custom`` can pin to device or offload to host.
 #
-# Every name here must have a matching ``checkpoint_name(...)`` call in the model
-# code; a name with no matching call is silently inert. Kept as one constant
-# because two separate ``model_post_init`` hooks consume it -- MaxTextConfig's and
-# RLConfig's -- and the two hardcoded copies had drifted: RLConfig's was missing
-# "kv_proj", so under RL a ``remat_policy: custom`` run with ``kv_proj: device``
-# silently rematerialised the unified KV projection instead of keeping it.
+# Every name here must reach a ``checkpoint_name(...)`` tag in the model code:
+# directly, through the composite expansion in maxtext_utils (``gdn``,
+# ``gdn_states``, ``gdn_cp_state``), or, for ``te_moe_dispatch_remat_location``,
+# as the name passed to Transformer Engine's MoE layer. A name that reaches no
+# tag is silently inert.
+#
+# Kept as one constant because two separate ``model_post_init`` hooks consume it
+# -- MaxTextConfig's and RLConfig's -- and the two hardcoded copies had drifted:
+# RLConfig's was missing "kv_proj", so under RL a ``remat_policy: custom`` run
+# with ``kv_proj: device`` silently rematerialised the unified KV projection
+# instead of keeping it.
 #
 # ``engram`` is deliberately absent: it is declared as a RematLocation field on
 # RematAndOffload, but no ``checkpoint_name(..., "engram")`` exists in the tree,
