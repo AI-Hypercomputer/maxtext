@@ -53,7 +53,7 @@ etils>=1.15.0
 evaluate>=0.4.6
 execnet>=2.1.2
 fastapi>=0.165.0
-filelock>=4.2.4
+filelock>=4.3.0
 fire>=0.7.1
 flatbuffers>=25.12.19
 flax>=0.12.12
@@ -124,10 +124,10 @@ nltk>=3.10.4
 nodeenv>=1.12.0
 numpy>=2.2.6
 numpy-typing-compat>=20260602.2.2
-nvidia-cutlass-dsl>=4.9.0 ; platform_machine != 'ARM64' or sys_platform != 'win32'
-nvidia-cutlass-dsl-libs-base>=4.9.0 ; platform_machine != 'ARM64' or sys_platform != 'win32'
-nvidia-cutlass-dsl-libs-core>=4.9.0 ; platform_machine != 'ARM64' or sys_platform != 'win32'
-nvidia-cutlass-dsl-libs-cu13>=4.9.0 ; platform_machine != 'ARM64' or sys_platform != 'win32'
+nvidia-cutlass-dsl>=4.8.1 ; platform_machine != 'ARM64' or sys_platform != 'win32'
+nvidia-cutlass-dsl-libs-base>=4.8.1 ; platform_machine != 'ARM64' or sys_platform != 'win32'
+nvidia-cutlass-dsl-libs-core>=4.8.1 ; platform_machine != 'ARM64' or sys_platform != 'win32'
+nvidia-cutlass-dsl-libs-cu13>=4.8.1 ; platform_machine != 'ARM64' or sys_platform != 'win32'
 nvidia-ml-py>=13.615.71
 oauthlib>=4.0.1
 omegaconf>=2.4.0
@@ -172,7 +172,7 @@ python-discovery>=1.9.9
 pytype>=2024.10.11
 pyyaml>=6.0.4
 qwix>=0.1.10
-regex>=2026.12.2
+regex>=2026.11.30
 requests>=2.34.2
 requests-oauthlib>=2.0.0
 rich>=15.0.0
@@ -202,7 +202,7 @@ toml>=0.10.2
 tomlkit>=0.15.3
 toolz>=1.2.0
 tqdm>=4.70.1
-transformers>=5.25.1
+transformers>=5.25.0
 treescope>=0.1.11
 truststore>=0.10.5 ; sys_platform != 'emscripten'
 typeguard>=2.13.3

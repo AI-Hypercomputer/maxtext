@@ -3,7 +3,7 @@ botocore>=1.34.63
 certifi>=2026.10.18
 datasets>=5.0.1
 fastapi>=0.139.0
-filelock>=4.2.1
+filelock>=4.3.0
 fsspec==2026.6.0
 gcsfs==2026.6.0
 google-metrax>=0.2.3

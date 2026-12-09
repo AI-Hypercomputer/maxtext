@@ -1,5 +1,5 @@
 certifi>=2026.10.18
-filelock>=4.2.1
+filelock>=4.3.0
 google-cloud-filestore
 kubernetes
 oauthlib>=4.0.1

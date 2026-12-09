@@ -1,6 +1,6 @@
 certifi>=2026.10.18
 datasets>=5.0.1
-filelock>=4.2.1
+filelock>=4.3.0
 fsspec==2026.6.0
 gcsfs==2026.6.0
 orbax-checkpoint>=0.12.12
