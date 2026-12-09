@@ -33,6 +33,7 @@ from aqt.jax.v2 import calibration
 import qwix
 from qwix._src.core import numerics
 from qwix._src.core import dot_general_qt
+from qwix._src.core import qarray
 from qwix._src.core import sparsity
 from qwix._src import interception as qwix_interception
 
@@ -2014,9 +2015,8 @@ def get_static_scale(qtype: jax.typing.DTypeLike, calibration_method: str) -> fl
   qmax = numerics.get_symmetric_bound(qtype)
   scale_val = args[1] / qmax
 
-  # Prevent scale from being 0
-  tiny_sqrt = jnp.finfo(jnp.float32).tiny ** 0.5
-  if scale_val < tiny_sqrt:
+  # Replace zero or subnormal scales with 1.0, like qwix's replace_subnormal_scale.
+  if scale_val < float(jnp.finfo(jnp.float32).tiny):
     scale_val = 1.0
 
   return scale_val
@@ -2102,10 +2102,9 @@ def quantize_with_amax(tensor: jax.Array, qtype: jax.typing.DTypeLike, amax: jax
   """
   amax = jnp.asarray(amax, tensor.dtype)
   amax = jnp.reshape(amax, (1,) * (tensor.ndim - amax.ndim) + amax.shape)
-  scale = amax / numerics.get_symmetric_bound(qtype)
-  tiny_sqrt = jnp.sqrt(jnp.finfo(scale.dtype).tiny)
-  scale = jnp.where(scale < tiny_sqrt, jnp.ones_like(scale), scale)
-  return qpl.QArray(qvalue=numerics.convert_to(tensor / scale, qtype), scale=scale)
+  # Reuse qwix's scale math and guard so this always matches qpl.quantize for the installed qwix.
+  scale, zero_point = qarray.compute_scale_zero_point({"absmax": amax}, qtype)
+  return qarray.quantize_with_scale_zero_point(tensor, qtype, scale, zero_point)
 
 
 class TransformerEngineQuantization(Quantization):
