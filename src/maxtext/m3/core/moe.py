@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared routed-expert execution, load-balancing statistics, and overlap hooks.
+"""Shared routed-expert execution, router replay, load-balancing stats, and overlap hooks.
 
 Model modules own router score computation (softmax, sigmoid, group-limited
 top-k, routing bias, shared experts) and pass selected `(weights, indices)` to
@@ -23,6 +23,11 @@ a frozen `MoEExecutor` resolved from `(config, sharding)` at construction:
     out = self.executor(x, weights, indices, wi_0, wi_1, wo)
     # or for fused (E, D, 2*M) / (E, D, 2, M) gate_up projections:
     out = self.executor.fused(x, weights, indices, gate_up_proj, down_proj)
+
+For RL router replay and teacher-forced routing verification, optional
+`forced_routed_experts` (integer shape `[..., num_experts_per_tok]`, where
+`UNSET_ROUTED_EXPERT = -1` marks a padded/inactive slot) can be passed to
+`route_top_k` or `apply_forced_routed_experts`.
 
 Resolving `PartitionSpec` axes from `Sharding` at construction avoids reading
 `jax.typeof(x).sharding` at trace time, which reports replicated `P(None, ...)`
@@ -50,6 +55,9 @@ from maxtext.m3.core.sharding import DefaultSharding, MeshAxes, Sharding, Tensor
 
 ExecutorKind = Literal["dense", "ragged_dot", "gmm_v2", "tokamax"]
 SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
+RouterScoring = Literal["softmax", "topk_softmax", "sigmoid"]
+
+UNSET_ROUTED_EXPERT = -1
 
 _COMBINE_DTYPE = jnp.float32
 _TOKAMAX_M_ALIGN = 256
@@ -72,6 +80,251 @@ def _validate_dropless_buffer_factor(value: Any, *, field_name: str = "dropless_
         f"0.0 (unbounded), or > 0.0; got {value!r}."
     )
   return val
+
+
+# ==============================================================================
+# Router replay & forced_routed_experts helpers
+# ==============================================================================
+
+
+def valid_expert_mask(indices: jax.Array, num_experts: int) -> jax.Array:
+  """Returns boolean mask where expert IDs are active (`0 <= id < num_experts`)."""
+  return (indices >= 0) & (indices < int(num_experts))
+
+
+def _validate_forced_routed_experts(
+    forced_routed_experts: jax.Array,
+    token_prefix: tuple[int, ...],
+    top_k: int,
+    num_experts: int,
+) -> None:
+  """Validates `forced_routed_experts` shape, integer dtype, and eager concrete ID range.
+
+  Concrete (untraced) arrays with entries outside `[-1, num_experts)` raise
+  `ValueError`; traced `jax.jit` arrays skip host value inspection and mask
+  out-of-range entries to `-1` (`0.0` weight) via `valid_expert_mask`.
+  """
+  if num_experts < 1:
+    raise ValueError(f"num_experts must be >= 1; got {num_experts}.")
+  if top_k < 1:
+    raise ValueError(f"top_k (num_experts_per_tok) must be >= 1; got {top_k}.")
+  expected_shape = (*token_prefix, int(top_k))
+  if forced_routed_experts.ndim != len(expected_shape) or tuple(forced_routed_experts.shape) != expected_shape:
+    raise ValueError(
+        f"forced_routed_experts shape {forced_routed_experts.shape} must match "
+        f"(*token_prefix, num_experts_per_tok)={expected_shape}."
+    )
+  if jnp.issubdtype(forced_routed_experts.dtype, jnp.bool_) or not jnp.issubdtype(
+      forced_routed_experts.dtype, jnp.integer
+  ):
+    raise ValueError(f"forced_routed_experts must have an integer dtype (not bool); got {forced_routed_experts.dtype}.")
+  # Traced inputs are masked to UNSET_ROUTED_EXPERT via valid_expert_mask; skip to avoid dead reduce_min/max ops.
+  if isinstance(forced_routed_experts, jax.core.Tracer) or not hasattr(forced_routed_experts, "min"):
+    return
+  try:
+    if forced_routed_experts.size > 0:
+      min_id = int(forced_routed_experts.min())
+      max_id = int(forced_routed_experts.max())
+      if min_id < UNSET_ROUTED_EXPERT or max_id >= int(num_experts):
+        raise ValueError(f"forced_routed_experts entries must be in [-1, {num_experts}); got min={min_id}, max={max_id}.")
+  except (jax.errors.ConcretizationTypeError, TypeError):
+    pass
+
+
+def apply_forced_routed_experts(
+    scores: jax.Array,
+    forced_routed_experts: jax.Array,
+    *,
+    norm_topk_prob: bool = False,
+    routed_scaling_factor: float = 1.0,
+    scores_are_logits: bool = False,
+    eps: float = 0.0,
+    dtype: Any | None = None,
+) -> tuple[jax.Array, jax.Array]:
+  """Gathers and normalizes routing weights at `forced_routed_experts` indices.
+
+  Args:
+    scores: Full router probabilities or pre-softmax router logits of shape
+      `[*token_prefix, num_experts]`.
+    forced_routed_experts: Integer tensor of shape
+      `[*token_prefix, num_experts_per_tok]` where `-1` (`UNSET_ROUTED_EXPERT`)
+      denotes a padded/inactive expert slot.
+    norm_topk_prob: Whether to normalize active slot weights by their sum.
+    routed_scaling_factor: Multiplicative scaling factor applied after normalization.
+    scores_are_logits: If True, applies masked `softmax` over gathered top-k
+      logits (excluding `-1` padded slots from the softmax denominator).
+    eps: Optional additive epsilon in the normalization denominator.
+    dtype: Output dtype for `routing_weights` (defaults to `scores.dtype`).
+
+  Returns:
+    Tuple `(routing_weights, effective_indices)` of shape
+    `[*token_prefix, num_experts_per_tok]`, where inactive slots have weight
+    `0.0` and index `-1` (concrete out-of-range IDs outside `[-1, num_experts)`
+    raise `ValueError`, whereas traced `jax.jit` arrays mask them to `-1` with
+    `0.0` weight).
+  """
+  if scores.ndim < 2:
+    raise ValueError(f"Expected scores with rank >= 2 ([..., num_experts]); got shape {scores.shape}.")
+  num_experts = int(scores.shape[-1])
+  token_prefix = tuple(scores.shape[:-1])
+  if forced_routed_experts.ndim != scores.ndim:
+    raise ValueError(
+        f"forced_routed_experts rank ({forced_routed_experts.ndim}, shape={forced_routed_experts.shape}) "
+        f"must match scores rank ({scores.ndim}, shape={scores.shape})."
+    )
+  top_k = int(forced_routed_experts.shape[-1])
+  _validate_forced_routed_experts(forced_routed_experts, token_prefix, top_k, num_experts)
+
+  valid_mask = valid_expert_mask(forced_routed_experts, num_experts)
+  forced_idx = jnp.where(valid_mask, forced_routed_experts, UNSET_ROUTED_EXPERT).astype(jnp.int32)
+  gather_idx = jnp.where(valid_mask, jnp.maximum(forced_idx, 0), 0)
+  scores_f32 = scores.astype(jnp.float32)
+
+  if scores_are_logits:
+    gathered_logits = jnp.take_along_axis(scores_f32, gather_idx, axis=-1)
+    has_valid = jnp.any(valid_mask, axis=-1, keepdims=True)
+    masked_logits = jnp.where(valid_mask, gathered_logits, -jnp.inf)
+    safe_logits = jnp.where(has_valid, masked_logits, 0.0)
+    weights = jnp.where(valid_mask, jax.nn.softmax(safe_logits, axis=-1), jnp.zeros_like(gathered_logits))
+  else:
+    gathered_probs = jnp.take_along_axis(scores_f32, gather_idx, axis=-1)
+    weights = jnp.where(valid_mask, gathered_probs, jnp.zeros_like(gathered_probs))
+
+  if norm_topk_prob:
+    denom = jnp.sum(weights, axis=-1, keepdims=True)
+    denom_with_eps = denom + jnp.asarray(eps, dtype=denom.dtype) if eps > 0.0 else denom
+    safe_denom = jnp.where(denom > 0, denom_with_eps, jnp.ones_like(denom))
+    weights = weights / safe_denom
+
+  if routed_scaling_factor != 1.0:
+    weights = weights * jnp.asarray(routed_scaling_factor, dtype=weights.dtype)
+
+  out_dtype = scores.dtype if dtype is None else dtype
+  eff_indices = jnp.where(valid_mask, forced_idx, UNSET_ROUTED_EXPERT)
+  return weights.astype(out_dtype), eff_indices
+
+
+def route_top_k(  # public-api: shared router top-k helper for m3 models and router replay
+    router_logits: jax.Array,
+    top_k: int,
+    *,
+    scoring: RouterScoring = "softmax",
+    norm_topk_prob: bool = False,
+    routed_scaling_factor: float = 1.0,
+    e_score_correction_bias: jax.Array | None = None,
+    num_group: int = 1,
+    topk_group: int = 1,
+    eps: float = 0.0,
+    forced_routed_experts: jax.Array | None = None,
+    dtype: Any | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Computes `(routing_weights, router_indices, router_probs)` with optional router replay.
+
+  Supports `"softmax"` (post-softmax top-k, e.g. Qwen3.8 / Gemma4),
+  `"topk_softmax"` (pre-softmax top-k, e.g. GraniteMoE / Mixtral), and
+  `"sigmoid"` (sigmoid with optional `e_score_correction_bias` and group-limited
+  top-k, e.g. GLM-5 / DeepSeek-V4).
+  """
+  if router_logits.ndim < 2:
+    raise ValueError(f"Expected router_logits with rank >= 2 ([..., num_experts]); got {router_logits.shape}.")
+  num_experts = int(router_logits.shape[-1])
+  if top_k < 1 or top_k > num_experts:
+    raise ValueError(f"top_k ({top_k}) must be in [1, num_experts ({num_experts})].")
+  if forced_routed_experts is not None:
+    _validate_forced_routed_experts(
+        forced_routed_experts,
+        tuple(router_logits.shape[:-1]),
+        top_k,
+        num_experts,
+    )
+
+  out_dtype = router_logits.dtype if dtype is None else dtype
+  logits_f32 = router_logits.astype(jnp.float32)
+
+  if scoring == "softmax":
+    router_probs = jax.nn.softmax(logits_f32, axis=-1)
+    if forced_routed_experts is not None:
+      weights, indices = apply_forced_routed_experts(
+          router_probs,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=False,
+          eps=eps,
+          dtype=out_dtype,
+      )
+      return weights, indices, router_probs
+    top_vals, top_idx = jax.lax.top_k(router_probs, top_k)
+  elif scoring == "topk_softmax":
+    router_probs = jax.nn.softmax(logits_f32, axis=-1)
+    if forced_routed_experts is not None:
+      weights, indices = apply_forced_routed_experts(
+          logits_f32,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=True,
+          eps=eps,
+          dtype=out_dtype,
+      )
+      return weights, indices, router_probs
+    top_logits, top_idx = jax.lax.top_k(logits_f32, top_k)
+    top_vals = jax.nn.softmax(top_logits, axis=-1)
+  elif scoring == "sigmoid":
+    if num_group < 1 or (num_group > 1 and num_experts % num_group != 0):
+      raise ValueError(f"num_experts ({num_experts}) must be divisible by num_group ({num_group}) >= 1.")
+    if num_group > 1 and (topk_group < 1 or topk_group > num_group):
+      raise ValueError(f"topk_group ({topk_group}) must be in [1, num_group ({num_group})].")
+    if e_score_correction_bias is not None and (
+        e_score_correction_bias.ndim > router_logits.ndim
+        or jnp.broadcast_shapes(router_logits.shape, e_score_correction_bias.shape) != router_logits.shape
+    ):
+      raise ValueError(
+          f"e_score_correction_bias shape {e_score_correction_bias.shape} must broadcast to {router_logits.shape}."
+      )
+    router_probs = jax.nn.sigmoid(logits_f32)
+    if forced_routed_experts is not None:
+      weights, indices = apply_forced_routed_experts(
+          router_probs,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=False,
+          eps=eps,
+          dtype=out_dtype,
+      )
+      return weights, indices, router_probs
+    if e_score_correction_bias is not None:
+      scores_for_choice = jax.lax.stop_gradient(router_probs + e_score_correction_bias.astype(jnp.float32))
+    else:
+      scores_for_choice = router_probs
+    if num_group > 1:
+      exp_per_group = num_experts // num_group
+      prefix_shape = scores_for_choice.shape[:-1]
+      grouped = jnp.reshape(scores_for_choice, (*prefix_shape, num_group, exp_per_group))
+      group_k = min(2, exp_per_group) if e_score_correction_bias is not None else 1
+      group_scores = jnp.sum(jax.lax.top_k(grouped, group_k)[0], axis=-1)
+      _, group_idx = jax.lax.top_k(group_scores, topk_group)
+      g_arange = jnp.arange(num_group, dtype=jnp.int32)
+      bcast_shape = (1,) * len(prefix_shape) + (num_group, 1)
+      group_mask = jnp.any(jnp.reshape(g_arange, bcast_shape) == group_idx[..., None, :], axis=-1)
+      score_mask = jnp.repeat(group_mask, exp_per_group, axis=-1)
+      masked_scores = jnp.where(score_mask, scores_for_choice, jnp.finfo(jnp.float32).min)
+    else:
+      masked_scores = scores_for_choice
+    _, top_idx = jax.lax.top_k(masked_scores, top_k)
+    top_vals = jnp.take_along_axis(router_probs, top_idx, axis=-1)
+  else:
+    raise ValueError(f"Unknown router scoring mode {scoring!r}; expected 'softmax', 'topk_softmax', or 'sigmoid'.")
+
+  if norm_topk_prob:
+    denom = jnp.sum(top_vals, axis=-1, keepdims=True)
+    denom_with_eps = denom + jnp.asarray(eps, dtype=denom.dtype) if eps > 0.0 else denom
+    safe_denom = jnp.where(denom > 0, denom_with_eps, jnp.ones_like(denom))
+    top_vals = top_vals / safe_denom
+  if routed_scaling_factor != 1.0:
+    top_vals = top_vals * jnp.asarray(routed_scaling_factor, dtype=top_vals.dtype)
+  return top_vals.astype(out_dtype), top_idx.astype(jnp.int32), router_probs
 
 
 # ==============================================================================
