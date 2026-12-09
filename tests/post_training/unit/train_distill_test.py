@@ -1575,11 +1575,13 @@ class TrainDistillTest(unittest.TestCase):
     mock_global.base_output_directory = ""
     mock_global.run_name = ""
     mock_global.distill_beta = 0.0
+    mock_global.distill_layer_indices = None
     mock_global.distill_fused_lm_head = False
     batch_cfg = {
         "per_device_batch_size": 2,
         "max_target_length": 64,
         "gradient_accumulation_steps": 1,
+        "distill_beta": 0.0,
         "distill_fused_lm_head": False,
     }
     mock_student_cfg = mock.Mock(**batch_cfg)
@@ -1627,10 +1629,16 @@ class TrainDistillTest(unittest.TestCase):
         base_output_directory="",
         run_name="",
         distill_beta=0.0,
+        distill_layer_indices=None,
         distill_fused_lm_head=global_fused,
         distill_lm_head_chunks=chunks,
     )
-    batch_cfg = {"per_device_batch_size": 2, "max_target_length": 64, "gradient_accumulation_steps": 1}
+    batch_cfg = {
+        "per_device_batch_size": 2,
+        "max_target_length": 64,
+        "gradient_accumulation_steps": 1,
+        "distill_beta": 0.0,
+    }
     mock_student_cfg = mock.Mock(**batch_cfg, distill_fused_lm_head=student_fused)
     mock_teacher_cfg = mock.Mock(**batch_cfg, distill_fused_lm_head=teacher_fused)
     return mock_global, mock_student_cfg, mock_teacher_cfg
@@ -1695,6 +1703,89 @@ class TrainDistillTest(unittest.TestCase):
 
     with self.assertRaisesRegex(ValueError, "distill_fused_lm_head must match"):
       train_distill.main(["train_distill.py", "config.yml"])
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_forwards_distill_layer_indices_to_teacher(self, mock_pyconfig_init, unused_mock_pathways, mock_train):
+    """main() forwards global_config.distill_layer_indices to teacher_overrides when not overridden."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False, student_fused=False, teacher_fused=False
+    )
+    mock_global.distill_beta = 0.1
+    mock_global.distill_layer_indices = [0, 2]
+    mock_student_cfg.distill_beta = 0.1
+    mock_student_cfg.scan_layers = False
+    mock_teacher_cfg.scan_layers = False
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(
+        teacher_call.kwargs,
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.1,
+            "distill_layer_indices": [0, 2],
+            "distill_fused_lm_head": False,
+        },
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_preserves_explicit_teacher_distill_layer_indices(
+      self, mock_pyconfig_init, unused_mock_pathways, mock_train
+  ):
+    """main() preserves an explicit teacher_overrides['distill_layer_indices'] instead of overwriting it."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False,
+        student_fused=False,
+        teacher_fused=False,
+        teacher_overrides={"load_parameters_path": "gs://teacher", "distill_layer_indices": [1, 3]},
+    )
+    mock_global.distill_beta = 0.1
+    mock_global.distill_layer_indices = [0, 2]
+    mock_student_cfg.distill_beta = 0.1
+    mock_student_cfg.scan_layers = False
+    mock_teacher_cfg.scan_layers = False
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(teacher_call.kwargs["distill_layer_indices"], [1, 3])
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_rejects_feature_distillation_with_mixed_scan_layers(
+      self, mock_pyconfig_init, unused_mock_pathways, mock_train
+  ):
+    """Scanned and unscanned models produce different feature kinds, so mixing them is rejected."""
+    mock_global = mock.Mock()
+    mock_global.student_overrides = {}
+    mock_global.teacher_overrides = {"load_parameters_path": "gs://teacher"}
+    mock_global.offline_data_dir = None
+    mock_global.base_output_directory = ""
+    mock_global.run_name = ""
+    mock_global.distill_layer_indices = None
+    mock_global.distill_fused_lm_head = False
+    batch_cfg = {
+        "per_device_batch_size": 1,
+        "max_target_length": 16,
+        "gradient_accumulation_steps": 1,
+        "distill_fused_lm_head": False,
+    }
+    mock_student_cfg = mock.Mock(distill_beta=0.1, scan_layers=False, **batch_cfg)
+    mock_teacher_cfg = mock.Mock(scan_layers=True, **batch_cfg)
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+    with self.assertRaisesRegex(ValueError, "same scan_layers"):
+      train_distill.main(["train_distill.py", "config.yml"])
+    mock_train.assert_not_called()
 
   @mock.patch.object(train_distill.pathwaysutils, "initialize")
   @mock.patch.object(pyconfig, "initialize")

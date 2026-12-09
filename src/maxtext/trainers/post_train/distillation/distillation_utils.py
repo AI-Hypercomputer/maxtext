@@ -51,8 +51,12 @@ class DistillationForwardOutput:
   #: `(hidden_states [batch, seq, emb], embedding_table [vocab, emb])` tuple instead;
   #: the strategy then projects to logits one sequence chunk at a time.
   logits: jax.Array | tuple[jax.Array, jax.Array]
-  #: out_projection_activations
+  #: Distillation features [num_layers, batch, seq, emb]: per-layer attention out-projection activations, or the
+  #: decoder block-boundary activations with unscanned layers.
   out_projection_activations: jax.Array | None = None
+  #: True if `out_projection_activations` already holds only the `distill_layer_indices` layers (in that order),
+  #: so the strategy must not select layers again.
+  features_preselected: bool = flax.struct.field(pytree_node=False, default=False)
   #: moe load balance loss
   moe_lb_loss: jax.Array | None = None
   #: top-k indices for sparse offline distillation
@@ -852,6 +856,12 @@ class CombinedDistillationStrategy(DistillationStrategy):
     beta_feature = compute_schedule(step, self.max_steps, self.beta_feature, self.beta_end, self.beta_schedule)
     return alpha, temperature, beta_feature
 
+  def _select_feature_layers(self, features: jax.Array, preselected: bool) -> jax.Array:
+    """Selects the `layer_indices` layers of [num_layers, ...] features unless the model already did."""
+    if self.layer_indices is None or preselected:
+      return features
+    return jnp.take(features, self.layer_indices, axis=0)
+
   def _is_fixed_at(self, start: float, end: float | None, schedule: str, value: float) -> bool:
     """Returns True if a scheduled weight equals `value` for the whole run."""
     return start == value and (end is None or schedule == "constant" or end == value)
@@ -963,12 +973,8 @@ class CombinedDistillationStrategy(DistillationStrategy):
     feature_loss = jnp.array(0.0, dtype=jnp.float32)
     if self.beta_feature > 0.0:
       assert s_features is not None and t_features is not None
-      if self.layer_indices is not None:
-        s_features_sliced = jnp.take(s_features, self.layer_indices, axis=0)
-        t_features_sliced = jnp.take(t_features, self.layer_indices, axis=0)
-      else:
-        s_features_sliced = s_features
-        t_features_sliced = t_features
+      s_features_sliced = self._select_feature_layers(s_features, student_output.features_preselected)
+      t_features_sliced = self._select_feature_layers(t_features, teacher_output.features_preselected)
 
       feature_loss_fn = self.feature_loss_fn
 

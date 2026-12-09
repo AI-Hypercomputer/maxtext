@@ -3540,6 +3540,14 @@ class RematAndOffload(BaseModel):
           "flag stops that. Can lower peak memory; may change step time."
       ),
   )
+  remat_unscanned_layers_with_scan: bool = Field(
+      False,
+      description=(
+          "With scan_layers=False and remat, run each rematerialized decoder layer as a length-1 jax.lax.scan "
+          "when no KV cache is used (e.g. training). XLA then keeps every layer in its own loop and does not CSE or "
+          "fuse recomputation across layers, so the remat memory profile matches scan_layers=True."
+      ),
+  )
   remat_policy_for_vit: str | None = Field("minimal", description="Remat policy for multimodal model's vision encoder.")
   decoder_layer_input: RematLocation = Field(
       RematLocation.DEVICE, description="Remat policy for the decoder layer's input."
@@ -6152,6 +6160,26 @@ def _validate_weight_sparsity(config: "MaxTextConfig | RLConfig") -> None:
       raise ValueError("weight_sparsity_n/m without quantization is not supported with use_batch_split_schedule=True.")
 
 
+def _validate_distill_remat_and_features(config: "MaxTextConfig | RLConfig") -> None:
+  """Validates `remat_unscanned_layers_with_scan` and `distill_layer_indices` across MaxTextConfig and RLConfig."""
+  if config.remat_unscanned_layers_with_scan:
+    if config.scan_layers:
+      raise ValueError("remat_unscanned_layers_with_scan=True requires scan_layers=False.")
+    if _is_remat_disabled(config.remat_policy):
+      raise ValueError("remat_unscanned_layers_with_scan=True requires remat_policy != 'none'.")
+  if config.distill_layer_indices is not None:
+    if config.distill_beta > 0.0 and not config.distill_layer_indices:
+      raise ValueError("distill_layer_indices must be non-empty when distill_beta > 0 (use None to select all layers).")
+    has_deferred_layer_override = config.model_name == "default" and any(
+        any(k in ov for k in ("model_name", "base_num_decoder_layers", "global_parameter_scale"))
+        for ov in (config.student_overrides, config.teacher_overrides)
+        if ov
+    )
+    for idx in config.distill_layer_indices:
+      if idx < 0 or (not has_deferred_layer_override and idx >= config.num_decoder_layers):
+        raise ValueError(f"distill_layer_indices entry {idx} is out of range for {config.num_decoder_layers} layers.")
+
+
 def _validate_distill_fused_lm_head(config: "MaxTextConfig | RLConfig") -> None:
   """Validates `distill_fused_lm_head` across MaxTextConfig and RLConfig."""
   if not config.distill_fused_lm_head:
@@ -8109,11 +8137,6 @@ class MaxTextConfig(
     # Validate and initiate hlo dump related configs
     validate_and_set_hlo_dump_defaults()
 
-    # Validate nnx sow incompatibility
-    if self.distill_beta > 0.0:
-      if not self.scan_layers:
-        raise ValueError("a value of self.distill_beta > 0.0 requires self.scan_layers = True")
-
     _validate_adam_pax_low_memory_options(self)
 
     # Validate distillation schedule parameters
@@ -8156,6 +8179,7 @@ class MaxTextConfig(
 
     # Validate selective weight sparsity
     _validate_weight_sparsity(self)
+    _validate_distill_remat_and_features(self)
 
     # Validate the fused distillation LM head.
     _validate_distill_fused_lm_head(self)
@@ -10817,6 +10841,7 @@ class RLConfig(
     self.moe_mlp_dim = int((2**mlp_dim_scale) * getattr(self, "base_moe_mlp_dim", 0))
     self.num_decoder_layers = int((2**layer_scale) * self.base_num_decoder_layers)
     _validate_weight_sparsity(self)
+    _validate_distill_remat_and_features(self)
     _validate_distill_fused_lm_head(self)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access

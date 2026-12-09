@@ -169,8 +169,14 @@ def create_forward_fn(config: pyconfig.HyperParameters) -> Callable[..., distill
         decoder_target_mask=kwargs.get("decoder_target_mask", None),
     )
     out_projection_activations = None
+    features_preselected = False
     if config.distill_beta > 0.0:
-      out_projection_activations = maxtext_utils.get_intermediate_value(model, "out_projection_activations", clear=True)
+      if config.scan_layers:
+        out_projection_activations = maxtext_utils.get_intermediate_value(model, "out_projection_activations", clear=True)
+      else:
+        # Unscanned decoders sow the block-boundary activations of distill_layer_indices (or all layers if unset).
+        out_projection_activations = maxtext_utils.get_intermediate_value(model, "block_boundary_activations", clear=True)
+        features_preselected = config.distill_layer_indices is not None
 
     moe_lb_loss = None
     if config.num_experts > 1 and config.load_balance_loss_weight > 0.0:
@@ -180,7 +186,10 @@ def create_forward_fn(config: pyconfig.HyperParameters) -> Callable[..., distill
         moe_lb_loss = jnp.mean(jnp.concatenate(total_moe_lb_losses))
 
     retval = distillation_utils.DistillationForwardOutput(
-        logits=logits, out_projection_activations=out_projection_activations, moe_lb_loss=moe_lb_loss
+        logits=logits,
+        out_projection_activations=out_projection_activations,
+        moe_lb_loss=moe_lb_loss,
+        features_preselected=features_preselected,
     )
     return retval
 
@@ -1127,6 +1136,8 @@ def main(argv: Sequence[str]) -> None:
   # We isolate the Teacher from Student CLI arguments (like pruning params).
   teacher_overrides = dict(global_config.teacher_overrides or {})
   teacher_overrides.setdefault("distill_beta", global_config.distill_beta)
+  if global_config.distill_layer_indices is not None:
+    teacher_overrides.setdefault("distill_layer_indices", global_config.distill_layer_indices)
   teacher_overrides.setdefault("distill_fused_lm_head", global_config.distill_fused_lm_head)
   if teacher_overrides["distill_fused_lm_head"]:
     teacher_overrides.setdefault("distill_lm_head_chunks", global_config.distill_lm_head_chunks)
@@ -1161,6 +1172,14 @@ def main(argv: Sequence[str]) -> None:
     raise ValueError(
         "distill_fused_lm_head must match between student and teacher configs, got "
         f"student={student_config.distill_fused_lm_head} vs teacher={teacher_config.distill_fused_lm_head}."
+    )
+
+  # Feature distillation compares the same kind of features: per-layer out-projection activations with scanned
+  # layers, block-boundary activations with unscanned layers.
+  if not is_offline and student_config.distill_beta > 0.0 and student_config.scan_layers != teacher_config.scan_layers:
+    raise ValueError(
+        "distill_beta > 0 requires the student and the teacher to use the same scan_layers setting, got "
+        f"student={student_config.scan_layers}, teacher={teacher_config.scan_layers}."
     )
 
   # 4. Run Training

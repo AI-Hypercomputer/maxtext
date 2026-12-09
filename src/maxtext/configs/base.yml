@@ -655,6 +655,9 @@ set_remat_policy_on_layers_per_stage: false
 # 'save_qkv_proj', 'qkv_proj_offloaded', 'custom', 'minimal_offloaded', 'save_out_proj' and 'full'.
 # These options offer a trade-off between speed (fastest to slowest) and HBM usage (highest to lowest)
 remat_policy: 'full'
+# With scan_layers=False, run each rematerialized decoder layer as a length-1 scan when no KV cache is used (e.g.
+# training) so that XLA does not CSE or fuse recomputation across layers (matches the scan_layers=True remat memory).
+remat_unscanned_layers_with_scan: False
 scan_remat_prevent_cse: false
 # If "custom" remat_policy is chosen, you can select tensors from the following list to offload on host memory, rematerialize or save on device memory.
 # Pick one of these options for following tensors: ['remat','device','offload']

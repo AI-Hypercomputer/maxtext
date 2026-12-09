@@ -1862,7 +1862,8 @@ class Attention(nnx.Module):
     out = self.out_projection(out, out_sharding=out_sharding, model_mode=model_mode)
     if sequence_load_balanced:
       out = self.attention_op.reorder_for_attention_load_balance(out, to_natural=True)
-    if getattr(self.config, "distill_beta", 0.0) > 0.0:
+    # With unscanned layers, distillation features are the decoder's block-boundary activations instead.
+    if getattr(self.config, "distill_beta", 0.0) > 0.0 and getattr(self.config, "scan_layers", True):
       self.sow(nnx.Intermediate, "out_projection_activations", out)
     if pin_layout:
       out = pin_row_major_with_cotangent(out)

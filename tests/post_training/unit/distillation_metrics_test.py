@@ -1175,6 +1175,36 @@ class DistillationMetricsTest(unittest.TestCase):
     np.testing.assert_allclose(float(chunked_loss), float(ref_loss), rtol=1e-5)
     np.testing.assert_allclose(np.asarray(chunked_grad), np.asarray(ref_grad), rtol=1e-4, atol=1e-6)
 
+  # --- 11. Preselected (block-boundary) features ---------------------------
+
+  def test_preselected_features_are_not_sliced_again(self):
+    """Features already restricted to layer_indices are used as-is; full per-layer features are sliced."""
+    vocab_size, batch_size, seq_len, dim, num_layers = 8, 1, 3, 4, 5
+    layer_indices = [3, 1]
+    rng = np.random.default_rng(14)
+    full_s = jnp.asarray(rng.normal(size=(num_layers, batch_size, seq_len, dim)).astype(np.float32))
+    full_t = jnp.asarray(rng.normal(size=(num_layers, batch_size, seq_len, dim)).astype(np.float32))
+    logits = jnp.zeros((batch_size, seq_len, vocab_size))
+    labels = _make_labels(jnp.ones((batch_size, seq_len), jnp.int32), vocab_size)
+    strategy = _make_strategy(vocab_size, beta_feature=1.0, layer_indices=layer_indices)
+
+    def feature_loss(s_feat, s_pre, t_feat, t_pre):
+      s_out = distillation_utils.DistillationForwardOutput(
+          logits=logits, out_projection_activations=s_feat, features_preselected=s_pre
+      )
+      t_out = distillation_utils.DistillationForwardOutput(
+          logits=logits, out_projection_activations=t_feat, features_preselected=t_pre
+      )
+      _, metrics = strategy.compute_loss(s_out, t_out, labels, step=None)
+      return _mean(metrics["distill/out_proj_feature_loss"])
+
+    reference = feature_loss(full_s, False, full_t, False)
+    s_sel, t_sel = full_s[jnp.array(layer_indices)], full_t[jnp.array(layer_indices)]
+    np.testing.assert_allclose(feature_loss(s_sel, True, t_sel, True), reference, rtol=1e-6)
+    # Each side is selected independently, e.g. when the number of layers in the full features equals
+    # len(layer_indices).
+    np.testing.assert_allclose(feature_loss(s_sel, True, full_t, False), reference, rtol=1e-6)
+
 
 if __name__ == "__main__":
   absltest.main()
