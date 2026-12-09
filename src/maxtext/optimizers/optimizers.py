@@ -73,8 +73,8 @@ def _path_str(path):
 
 
 def _is_frozen(path, frozen_paths):
-  """True if the leaf at `path` is, or lies inside, a weight in `frozen_paths`."""
-  return any(_path_str(path[:end]) in frozen_paths for end in range(1, len(path) + 1))
+  """True if `path` is the path of a weight in `frozen_paths`."""
+  return _path_str(path) in frozen_paths
 
 
 def freeze_params(tx, frozen_paths):
@@ -82,8 +82,15 @@ def freeze_params(tx, frozen_paths):
   if frozen_paths:
 
     def labels(params):
+      # Stop at each frozen weight so `optax.masked` swaps all of it for one `MaskedNode`, both in `init`, where the
+      # weight is an `nnx.Variable`, and in `update`, where it is a plain value. A Variable left around the
+      # `MaskedNode` keeps its sharding metadata, for which `nnx.get_partition_spec` (used by Tunix's
+      # `PeftTrainer._shard_optimizer`) returns a `PartitionSpec` that matches no array.
       return jax.tree_util.tree_map_with_path(
-          lambda path, _: "frozen" if _is_frozen(path, frozen_paths) else "trainable", params
+          lambda path, _: "frozen" if _is_frozen(path, frozen_paths) else "trainable",
+          params,
+          is_leaf=lambda path, _: _is_frozen(path, frozen_paths),
+          is_leaf_takes_path=True,
       )
 
     tx = optax.multi_transform({"trainable": tx, "frozen": optax.set_to_zero()}, labels)

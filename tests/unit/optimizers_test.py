@@ -2252,6 +2252,16 @@ class UntrainableParamWeightDecayTest(parameterized.TestCase):
     self.assertEqual(optimizers.untrainable_paths(None), frozenset())
     self.assertEqual(optimizers.untrainable_paths(nnx.Dict(kernel=nnx.Param(jnp.ones(1)))), frozenset())
 
+  def test_partition_specs_mirror_optimizer_state_of_frozen_weights(self):
+    """Tunix's `PeftTrainer._shard_optimizer` maps the optimizer state against `nnx.get_partition_spec` of it."""
+    model = nnx.Dict(
+        kernel=nnx.Param(jnp.ones((2, 2)), sharding=("embed", None)),
+        layer_scalar=UntrainableParam(jnp.ones((1,)), sharding=(None,)),
+    )
+    tx = optimizers.get_optimizer(self._config("opt_type=adamw"), lambda step: 1.0, model)
+    state = nnx.state(nnx.Optimizer(model, tx, wrt=nnx.Param), nnx.optimizer.OptState)
+    self.assertEqual(jax.tree_util.tree_structure(nnx.get_partition_spec(state)), jax.tree_util.tree_structure(state))
+
 
 class SkipStepOnSpikesTest(parameterized.TestCase):
   """Tests for the skip_step_on_spikes optimizer wrapper."""
