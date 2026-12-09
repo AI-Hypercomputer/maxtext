@@ -528,6 +528,8 @@ class RemoteIterator:
   def restore_state(self, directory_array):
     """Restores this host's iterator state."""
     self.iterator.set_state(json.loads(_state_file(directory_array).read_text()))  # pyrefly: ignore[missing-attribute]
+    if hasattr(self.iterator, "start_prefetch"):
+      self.iterator.start_prefetch()
     return directory_array
 
   def get_state(self, dummy_array):
@@ -542,6 +544,8 @@ class RemoteIterator:
   def set_state(self, index_array):
     index = int(np.asarray(index_array.addressable_data(0)).view(np.int64).item())
     self.iterator.set_state({"global_next_index": index})  # pyrefly: ignore[missing-attribute]
+    if hasattr(self.iterator, "start_prefetch"):
+      self.iterator.start_prefetch()
     return index_array
 
 

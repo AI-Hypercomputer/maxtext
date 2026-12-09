@@ -770,16 +770,20 @@ def load_state_if_possible(
       # Case 2: standard v1 Checkpointer, restoring the grain iterator in place when
       # a "grain" dataset iterator was checkpointed alongside the state.
       assert isinstance(checkpoint_manager, ocp.training.Checkpointer)
-      abstract_checkpointables = {"items": restore_target}
+      abstract_checkpointables = {}
       if (
           dataset_type == "grain"
           and data_iterator
           and not isinstance(data_iterator, PlaceHolderDataIterator)
           and (checkpoint_manager.directory / str(step) / "iter").exists()
       ):
+        # Insert "iter" before "items": Orbax awaits checkpointables sequentially
+        # in dict insertion order, so restoring the iterator first lets
+        # start_prefetch() warm up data workers while model weights load.
         abstract_checkpointables["iter"] = grain_utility.for_restore(
             checkpoint_manager, step, data_iterator, expansion_factor_real_data
         )
+      abstract_checkpointables["items"] = restore_target
       restored = checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
       if is_diloco:
         restored_items = diloco_checkpoint_utils.from_diloco_checkpoint_dict(

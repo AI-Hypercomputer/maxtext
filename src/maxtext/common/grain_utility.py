@@ -57,6 +57,20 @@ async def no_op():
   return None
 
 
+def _start_prefetch(item: Any) -> None:
+  """Starts background prefetching on restored Grain iterators when supported.
+
+  Calling ``start_prefetch()`` immediately after state restore starts all
+  ``mp_prefetch`` worker processes in parallel (avoiding lazy one-per-step
+  worker cold starts on Grain <= 0.2.19) and lets workers warm up concurrently
+  with model weight restoration.
+  """
+  iterators = item if isinstance(item, list) else [item]
+  for iterator in iterators:
+    if hasattr(iterator, "start_prefetch"):
+      iterator.start_prefetch()
+
+
 def _elastic_iterator_of(data_iterator: Any) -> Any:
   """Returns the grain `ElasticIterator` that a `MultiHostDataLoadIterator` reads from, or None.
 
@@ -172,7 +186,7 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
 
     return _write_single_fallback()
 
-  async def load(self, directory):
+  async def _load_state(self, directory):
     """Restores the wrapped iterator's state from ``directory`` (or returns a coroutine that does)."""
     item = self._item
 
@@ -237,6 +251,17 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
       _set_state_from_text(item, await asyncio.to_thread(filename.read_text))
 
     return _read_single_fallback()
+
+  async def load(self, directory):
+    """Restores the wrapped iterator's state from ``directory`` and starts background prefetching."""
+    load_coro = await self._load_state(directory)
+    item = self._item
+
+    async def _load_and_start_prefetch():
+      await load_coro
+      await asyncio.to_thread(_start_prefetch, item)
+
+    return _load_and_start_prefetch()
 
 
 def for_save(data_iterator: Any, expansion_factor_real_data: int) -> GrainCheckpointable:

@@ -198,6 +198,82 @@ class TestGrainCheckpointable(unittest.TestCase):
       self.assertEqual(restored.state, {"global_next_index": 42})
       self.assertIsNone(restored.restored_directory)
 
+  def test_load_starts_prefetch_after_state_restore(self):
+    """All Grain restore branches call `start_prefetch()` only after `set_state()` completes."""
+    with tempfile.TemporaryDirectory() as d:
+      # 1. Standard Grain-native path with real mp_prefetch(num_workers=2).
+      ds = (
+          grain.MapDataset.range(40)
+          .to_iter_dataset()
+          .mp_prefetch(grain.MultiprocessingOptions(num_workers=2, per_worker_buffer_size=1))
+      )
+      path = pathlib.Path(d) / "mp_ckpt"
+      it = iter(ds)
+      try:
+        prefix = [next(it) for _ in range(6)]
+        expected_tail = [next(it) for _ in range(4)]
+      finally:
+        it.close()
+
+      it_save = iter(ds)
+      try:
+        self.assertEqual([next(it_save) for _ in range(6)], prefix)
+        ocp.save_checkpointables(str(path), {"iter": GrainCheckpointable(it_save)})
+      finally:
+        it_save.close()
+
+      restored = iter(ds)
+      events = []
+      orig_set_state = restored.set_state
+      orig_start_prefetch = restored.start_prefetch
+      try:
+        with (
+            mock.patch.object(
+                restored, "set_state", side_effect=lambda s: (events.append("set_state"), orig_set_state(s))[1]
+            ),
+            mock.patch.object(
+                restored,
+                "start_prefetch",
+                side_effect=lambda: (events.append("start_prefetch"), orig_start_prefetch())[1],
+            ),
+        ):
+          ocp.load_checkpointables(str(path), {"iter": GrainCheckpointable(restored)})
+        self.assertEqual(events, ["set_state", "start_prefetch"])
+        self.assertEqual([next(restored) for _ in range(4)], expected_tail)
+      finally:
+        restored.close()
+
+      # 2. Scaled list restore calls start_prefetch() on every restored iterator.
+      list_path = pathlib.Path(d) / "list_ckpt"
+      a, b = _std_iter(), _std_iter()
+      next(a)
+      next(b)
+      ocp.save_checkpointables(str(list_path), {"iter": GrainCheckpointable([(a, 0, 2), (b, 1, 2)])})
+      ra, rb = _std_iter(), _std_iter()
+      with (
+          mock.patch.object(ra, "start_prefetch", wraps=ra.start_prefetch) as pa,
+          mock.patch.object(rb, "start_prefetch", wraps=rb.start_prefetch) as pb,
+      ):
+        ocp.load_checkpointables(
+            str(list_path),
+            {"iter": GrainCheckpointable([ra, rb], restore_process_index=[0, 1], restore_process_count=2)},
+        )
+      pa.assert_called_once()
+      pb.assert_called_once()
+
+      # 3. Scale-up single restore with explicit process count calls start_prefetch().
+      single_path = pathlib.Path(d) / "single_ckpt"
+      s_it = _std_iter()
+      next(s_it)
+      ocp.save_checkpointables(str(single_path), {"iter": GrainCheckpointable([(s_it, 0, 1)])})
+      rs = _std_iter()
+      with mock.patch.object(rs, "start_prefetch", wraps=rs.start_prefetch) as ps:
+        ocp.load_checkpointables(
+            str(single_path),
+            {"iter": GrainCheckpointable(rs, restore_process_index=0, restore_process_count=1)},
+        )
+      ps.assert_called_once()
+
 
 # pylint: disable=protected-access
 class TestGrainUtilityFactories(unittest.TestCase):

@@ -299,8 +299,9 @@ class TestManagerRestoreParity(unittest.TestCase):
     with mock.patch.object(checkpointing.grain_utility, "for_restore", return_value=mock.Mock()) as m:
       restored, iterator = self._load(manager, abstract, dataset_type="grain", data_iterator=mock.MagicMock())
     m.assert_called_once()
-    # The iterator checkpointable was requested alongside the state.
-    self.assertIn("iter", manager.load_checkpointables.call_args.args[1])
+    # The iterator checkpointable was requested before `items` so data workers
+    # start prefetching while Orbax loads model weights.
+    self.assertEqual(list(manager.load_checkpointables.call_args.args[1].keys()), ["iter", "items"])
     self.assertIsNone(iterator)
     self.assertIsInstance(restored["items"], nnx.State)
     self.assertTrue(jnp.array_equal(restored["items"].to_pure_dict()["model"]["linear"]["bias"], jnp.array([5.0])))
