@@ -272,6 +272,7 @@ ModelName = Literal[
     "ming-3.0-audio-tiny-talker",
     "hy4-preview",
     "muse-spark-816b-a42b",
+    "muir-1.3b",
 ]
 
 
@@ -2926,6 +2927,40 @@ class KimiK3(BaseModel):
             f"num_shared_experts = {self.moe_intermediate_size} * {self.num_shared_experts} = {expected}."
         )
     return self
+
+
+class Muir(BaseModel):
+  """Configuration specific to Muir linear attention models."""
+
+  muir_chunk_size: PositiveInt = Field(
+      256,
+      description="Chunk size C for the chunkwise Muir recurrence (128 or 256 for the Pallas/Mosaic TPU backend).",
+  )
+  muir_conv_kernel_size: PositiveInt = Field(
+      4,
+      description="Causal depthwise 1D short convolution window size on fused QKV.",
+  )
+  muir_rank_fb: PositiveInt = Field(
+      64,
+      description="Per-gate low-rank bottleneck dimension for retention (f) and erase (b) gates.",
+  )
+  muir_rank_gwq: PositiveInt = Field(
+      128,
+      description="Per-gate low-rank bottleneck dimension for output (g), write (w), and query-gain (q) gates.",
+  )
+  muir_backend: Literal["auto", "mosaic_tpu", "xla_chunked", "xla"] = Field(
+      "auto",
+      description=(
+          "Muir recurrence backend: 'auto' selects VMEM-fused 'mosaic_tpu' on TPU and 'xla_chunked' on CPU/GPU."
+      ),
+  )
+  muir_rematerialize_in_kernel: bool = Field(
+      False,
+      description=(
+          "When True under mosaic_tpu, recompute intra-chunk inverse blocks and inter-chunk carries in backward "
+          "instead of saving forward HBM residuals."
+      ),
+  )
 
 
 # ----------------------------------------------------------------------------
@@ -6430,6 +6465,7 @@ class MaxTextConfig(
     Ming,
     KimiK3,
     MuseSpark,
+    Muir,
     # Parallelism and Layout
     HardwareAndMesh,
     LayoutAndSharding,
@@ -9427,6 +9463,7 @@ class MaxTextConfig(
           "gemma4",
           "gemma4_small",
           "hy4",
+          "muir",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(
@@ -9495,6 +9532,49 @@ class MaxTextConfig(
           "KDA layers do not propagate recurrent/conv state across sequence shards or unpermute "
           "load-balanced (DUAL_CHUNK_SWAP) batches."
       )
+    if self.decoder_block == DecoderBlockType.MUIR:
+      if any(
+          deg > 1
+          for deg in (
+              context_parallel_size,
+              self.ici_context_parallelism,
+              self.dcn_context_parallelism,
+              self.ici_context_usp_ulysses_parallelism,
+              self.dcn_context_usp_ulysses_parallelism,
+              self.ici_context_autoregressive_parallelism,
+              self.dcn_context_autoregressive_parallelism,
+          )
+      ):
+        raise ValueError(
+            "decoder_block=muir does not support context parallelism yet: Muir "
+            "layers run unsharded along the sequence axis within each head."
+        )
+      if self.base_num_kv_heads != self.base_num_query_heads:
+        raise ValueError(
+            "decoder_block=muir uses multi-head linear attention and requires "
+            "base_num_kv_heads == base_num_query_heads, got "
+            f"{self.base_num_kv_heads} vs {self.base_num_query_heads}."
+        )
+      effective_backend = (
+          ("mosaic_tpu" if self.hardware == "tpu" else "xla_chunked")
+          if self.muir_backend == "auto"
+          else self.muir_backend
+      )
+      if effective_backend == "mosaic_tpu":
+        if self.muir_chunk_size not in (128, 256):
+          raise ValueError(
+              f"decoder_block=muir with mosaic_tpu requires muir_chunk_size in (128, 256), got {self.muir_chunk_size}."
+          )
+        if self.dtype not in ("bfloat16", "float32"):
+          raise ValueError(
+              f"decoder_block=muir with mosaic_tpu requires dtype in ('bfloat16', 'float32'), got {self.dtype!r}."
+          )
+      elif effective_backend == "xla_chunked":
+        if self.muir_chunk_size < 8 or (self.muir_chunk_size & (self.muir_chunk_size - 1)) != 0:
+          raise ValueError(
+              "decoder_block=muir with xla_chunked requires muir_chunk_size "
+              f"to be a power of two >= 8, got {self.muir_chunk_size}."
+          )
     if self.attention_type == AttentionType.COMPRESSED.value:
       # `compress_ratios` is per-layer and a ratio of 0 downgrades that layer to local sliding
       # attention (see CompressedAttention.__init__), so context parallelism stays legal when no
@@ -10367,6 +10447,7 @@ class RLConfig(
     Qwen3_8FlashNext,
     Ming,
     MuseSpark,
+    Muir,
     MultimodalGeneral,
     Muon,
     FineTuning,
