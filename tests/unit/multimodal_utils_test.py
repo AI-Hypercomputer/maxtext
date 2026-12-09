@@ -439,6 +439,24 @@ class TestMultimodalProcessorRouting(unittest.TestCase):
     ):
       self.assertFalse(mm_processor.reformatted_prompt_needs_bos(model_name), msg=model_name)
 
+  def test_thinking_off_suffix_matches_the_enable_thinking_false_chat_templates(self):
+    # The suffixes that the Hugging Face chat templates write after the generation prompt for enable_thinking=False.
+    expected = {
+        "qwen3.5-9b": "<think>\n\n</think>\n\n",
+        "qwen3.5-35b-a3b": "<think>\n\n</think>\n\n",
+        "gemma4-26b": "<|channel>thought\n<channel|>",
+        "gemma4-31b": "<|channel>thought\n<channel|>",
+        # Models without a thinking block in their template, and text-only models.
+        "gemma4-e2b": "",
+        "gemma4-e4b": "",
+        "qwen3-vl-2b": "",
+        "gemma3-4b": "",
+        "llama4-17b-16e": "",
+        "qwen3-4b": "",
+    }
+    for model_name, suffix in expected.items():
+      self.assertEqual(mm_processor.thinking_off_suffix(model_name), suffix, msg=model_name)
+
   def test_input_pipeline_prepend_bos(self):
     bos_id = 2
     # Python lists (Hugging Face datasets) get BOS prepended once.

@@ -29,6 +29,11 @@ adapter would not apply, and a load_parameters_path without the MaxTextForCausal
 no effect for Qwen3-VL, whose tokenizer has no BOS token. vLLM reads the Hugging Face token from the
 HF_TOKEN environment variable, not from hf_access_token.
 
+With --ckpt_type=base, Qwen and Gemma 4 prompts are in the model's chat format with thinking turned off, as
+the Hugging Face chat template writes them for enable_thinking=False, so that Qwen3.5 and Gemma 4 answer
+within the generation budget. Gemma 4's chat format starts with <bos>, and the JetStream backend adds no
+second BOS token to prompts that already start with one.
+
 --image_resize sets how this script resizes the images. A positive N makes it resize them to N x N on
 both backends; on --backend=jetstream, the Qwen3-VL processor then resizes them again, to
 config.image_size_for_vit when it is set. 0 turns off this script's resize on both backends, so the vLLM
@@ -241,13 +246,16 @@ def construct_prompt(
         question=parsed_dataset_example.question,
         choices=choices_text if choices_text else "N/A",
     )
-    if config.use_multimodal and "qwen" in str(config.decoder_block).lower():
+    decoder_block = str(config.decoder_block).lower()
+    if config.use_multimodal and ("qwen" in decoder_block or "gemma4" in decoder_block):
+      # Instruction-tuned Qwen and Gemma 4 checkpoints continue bare text instead of answering, and models that think
+      # by default would spend the whole answer budget thinking, so put the prompt in the chat format with thinking off.
       prompt = mm_processor.reformat_prompt(
           prompt,
           image_placeholder,
           config.model_name,
           num_images=1,
-      )
+      ) + mm_processor.thinking_off_suffix(config.model_name)
   elif local_args.ckpt_type == "sft":
     prompt = mm_processor.reformat_prompt(
         parsed_dataset_example.question,
@@ -468,9 +476,7 @@ class JetStreamGenerator:
     processor_output = mm_processor.preprocess_image_for_training(image_np, config)
     prefill_length -= mm_processor.get_image_offsets(config=config, processor_output=processor_output)
 
-    # Tokenize the input
-    is_bos = config.add_bos and getattr(tokenizer, "bos_id", None) is not None
-    tokens, true_length = tokenizer.encode(prompt, is_bos=is_bos, prefill_lengths=[prefill_length])
+    tokens, true_length = encode_prompt(tokenizer, prompt, add_bos=config.add_bos, prefill_length=prefill_length)
     position_ids = None
     mrope_position_deltas = None
 
@@ -537,6 +543,19 @@ class JetStreamGenerator:
       if sampled_tokens[-1] in self.eos_token_ids:
         break
     return output
+
+
+def encode_prompt(tokenizer, prompt: str, *, add_bos: bool, prefill_length: int) -> tuple[np.ndarray, int]:
+  """Tokenizes a prompt for the JetStream backend so that it starts with exactly one BOS token when add_bos is set.
+
+  Some chat formats write the BOS token into the prompt text (Gemma 4's starts with <bos>); those prompts get no second
+  one from the tokenizer, which is also what vLLM sends for them.
+  """
+  tokens, true_length = tokenizer.encode(prompt, is_bos=False, prefill_lengths=[prefill_length])
+  bos_id = getattr(tokenizer, "bos_id", None)
+  if add_bos and bos_id is not None and (true_length == 0 or tokens[0] != bos_id):
+    tokens, true_length = tokenizer.encode(prompt, is_bos=True, prefill_lengths=[prefill_length])
+  return tokens, true_length
 
 
 def create_generator(backend: str, config: Config, tmvp_config: TmvpConfig) -> AnswerGenerator:

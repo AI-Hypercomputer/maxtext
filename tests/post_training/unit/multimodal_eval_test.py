@@ -53,10 +53,10 @@ class _RecordingGenerator:
     return outputs
 
 
-def _config(**overrides):
+def _config(model_name="qwen3-vl-2b", **overrides):
   return pyconfig.initialize(
       ["", os.path.join(MAXTEXT_REPO_ROOT, "src", "maxtext", "configs", "base.yml")],
-      model_name="qwen3-vl-2b",
+      model_name=model_name,
       scan_layers=False,
       hf_path="HuggingFaceM4/ChartQA",
       base_output_directory="gs://test-bucket/eval",
@@ -353,6 +353,93 @@ class ResolveImageResizeSizeTest(unittest.TestCase):
       with self.subTest(image_size_for_vit=bad_size):
         with self.assertRaisesRegex(ValueError, "image_size_for_vit"):
           multimodal_eval.resolve_image_resize_size("vllm", -1, bad_size)
+
+
+class ConstructPromptTest(unittest.TestCase):
+  """Base-checkpoint prompts are in each model's chat format, with thinking turned off."""
+
+  _QUESTION = "How many bars are red?"
+
+  def _prompt(self, model_name: str, ckpt_type: str = "base") -> str:
+    config = _config(model_name=model_name, use_multimodal=True)
+    example = multimodal_eval.ParsedDatasetExample(question=self._QUESTION)
+    return multimodal_eval.construct_prompt(example, config, argparse.Namespace(ckpt_type=ckpt_type))
+
+  def _instructions(self, image_placeholder: str) -> str:
+    return multimodal_eval.DEFAULT_PROMPT_TEMPLATE.format(image_placeholder=image_placeholder, question=self._QUESTION)
+
+  def test_qwen3_5_prompt_closes_the_thinking_block(self):
+    # Without the empty thinking block, Qwen3.5 thinks through the whole answer budget.
+    instructions = self._instructions(_QWEN_IMAGE_PLACEHOLDER)
+    self.assertEqual(
+        self._prompt("qwen3.5-9b"),
+        f"<|im_start|>user\n{instructions}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    )
+
+  def test_qwen3_vl_prompt_is_unchanged(self):
+    instructions = self._instructions(_QWEN_IMAGE_PLACEHOLDER)
+    self.assertEqual(self._prompt("qwen3-vl-2b"), f"<|im_start|>user\n{instructions}<|im_end|>\n<|im_start|>assistant\n")
+
+  def test_gemma4_prompt_is_in_the_chat_format(self):
+    # 26B and 31B get the empty thought channel of their chat template. (E2B and E4B get none, see
+    # thinking_off_suffix; their configs do not accept use_multimodal yet.)
+    instructions = self._instructions("<|image|>")
+    for model_name in ("gemma4-26b", "gemma4-31b"):
+      with self.subTest(model_name=model_name):
+        prompt = self._prompt(model_name)
+        self.assertEqual(prompt, f"<bos><|turn>user\n{instructions}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+        self.assertEqual(prompt.count("<|image|>"), 1)
+
+  def test_sft_prompt_keeps_the_training_format(self):
+    # SFT checkpoints learned the reformat_prompt format, which has no thinking block.
+    self.assertEqual(
+        self._prompt("gemma4-26b", ckpt_type="sft"), f"<bos><|turn>user\n<|image|>{self._QUESTION}<turn|>\n<|turn>model\n"
+    )
+
+  def test_gemma3_base_prompt_stays_bare(self):
+    # The Gemma 3 config sets its own image placeholder, which the bare prompt keeps.
+    self.assertEqual(self._prompt("gemma3-4b"), self._instructions("<start_of_image>"))
+
+
+class _FakeTokenizer:
+  """Tokenizes text word by word; the word <bos> is the BOS token."""
+
+  def __init__(self, bos_id=1):
+    self.bos_id = bos_id
+    self.is_bos_calls = []
+
+  def encode(self, text, is_bos, prefill_lengths):
+    del prefill_lengths
+    self.is_bos_calls.append(is_bos)
+    ids = [1 if word == "<bos>" else 10 + len(word) for word in text.split()]
+    if is_bos:
+      ids = [self.bos_id] + ids
+    return np.asarray(ids), len(ids)
+
+
+class EncodePromptTest(unittest.TestCase):
+  """JetStream prompts start with exactly one BOS token when add_bos is set."""
+
+  def test_plain_prompt_gets_bos(self):
+    tokens, true_length = multimodal_eval.encode_prompt(
+        _FakeTokenizer(), "Chart question", add_bos=True, prefill_length=8
+    )
+    self.assertEqual(tokens.tolist(), [1, 15, 18])
+    self.assertEqual(true_length, 3)
+
+  def test_prompt_that_starts_with_bos_gets_no_second_one(self):
+    tokens, true_length = multimodal_eval.encode_prompt(
+        _FakeTokenizer(), "<bos> Chart question", add_bos=True, prefill_length=8
+    )
+    self.assertEqual(tokens.tolist(), [1, 15, 18])
+    self.assertEqual(true_length, 3)
+
+  def test_no_bos_without_add_bos_or_a_bos_token(self):
+    for tokenizer, add_bos in ((_FakeTokenizer(), False), (_FakeTokenizer(bos_id=None), True)):
+      with self.subTest(bos_id=tokenizer.bos_id, add_bos=add_bos):
+        tokens, _ = multimodal_eval.encode_prompt(tokenizer, "Chart question", add_bos=add_bos, prefill_length=8)
+        self.assertEqual(tokens.tolist(), [15, 18])
+        self.assertEqual(tokenizer.is_bos_calls, [False])
 
 
 class CreateGeneratorTest(unittest.TestCase):

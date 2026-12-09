@@ -266,6 +266,24 @@ def reformat_prompt(
     return prompt
 
 
+def thinking_off_suffix(model_name):
+  """Returns the text that turns thinking off when appended to a `reformat_prompt` output.
+
+  `reformat_prompt` ends where the model turn starts. Qwen3.5 and Gemma 4 26B/31B open a thinking block there unless
+  the prompt has already closed one, which is what their Hugging Face chat templates write for `enable_thinking=False`.
+  Gemma 4 E2B/E4B get no such block from their template (with one, they write their reasoning into the answer), and
+  the other models do not think, so their suffix is empty.
+  """
+  if _get_vision_block(model_name) is None:
+    return ""
+  decoder_block = _get_decoder_block(model_name)
+  if decoder_block == "qwen3_5":
+    return "<think>\n\n</think>\n\n"
+  if decoder_block == "gemma4":
+    return "<|channel>thought\n<channel|>"
+  return ""
+
+
 def reformatted_prompt_needs_bos(model_name):
   """Whether the BOS token id has to be prepended to the tokens of a `reformat_prompt` output.
 
