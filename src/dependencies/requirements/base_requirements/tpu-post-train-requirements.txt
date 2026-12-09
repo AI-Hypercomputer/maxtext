@@ -7,7 +7,9 @@ cbor2
 fastapi>=0.139.0
 gepa
 gguf
-google-tunix
+# google-tunix is pinned to a commit in src/dependencies/extra_deps/post_train_github_deps.txt
+# and its runtime dependencies are extracted from pyproject.toml in generate_requirements.sh
+# (PyPI google-tunix==0.1.8 caps jax<0.11.1, while the pinned commit allows jax<0.12).
 gspread
 ipykernel
 ipywidgets

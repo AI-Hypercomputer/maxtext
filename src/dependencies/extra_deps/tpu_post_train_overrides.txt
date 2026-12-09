@@ -4,13 +4,9 @@ certifi>=2026.10.18
 datasets>=5.0.1
 fastapi>=0.139.0
 filelock>=4.2.1
-flax==0.12.8
 fsspec==2026.6.0
 gcsfs==2026.6.0
 google-metrax>=0.2.3
-jax==0.11.0
-jaxlib==0.11.0
-libtpu==0.0.44
 markdown>=3.10.2
 ml-dtypes>=0.7.0
 mcp>=1.30.0
@@ -18,7 +14,6 @@ multidict>=6.9.1
 oauthlib>=4.0.1
 opentelemetry-api>=1.45.2
 opentelemetry-sdk>=1.45.2
-optax==0.2.6
 orbax-checkpoint>=0.12.12
 etils[epath]>=1.15.0
 pillow>=13.0.0
@@ -28,7 +23,7 @@ python-multipart>=0.0.32
 qwix==0.1.10
 sentencepiece==0.2.2
 setuptools==80.9.0
-tokamax==0.0.16
+tokamax==0.0.18.dev20261116
 torch==2.13.0
 torchax==0.0.14.dev20261028
 torchvision==0.28.0
