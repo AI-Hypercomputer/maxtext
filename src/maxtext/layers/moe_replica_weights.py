@@ -71,6 +71,28 @@ def _bwd_offsets(plan, me, num_ep):
   return bwd_in_off, bwd_out_off
 
 
+def _empty_like(prototype: jax.Array, *, shape=None, dtype=None) -> jax.Array:
+  """Returns `jax.lax.empty` matching `prototype`'s manual axis types under `shard_map(check_vma=True)`."""
+  out = jax.lax.empty(
+      prototype.shape if shape is None else shape,
+      prototype.dtype if dtype is None else dtype,
+  )
+  want = getattr(jax.typeof(prototype), "mat", None)
+  have = getattr(jax.typeof(out), "mat", None)
+  if want is None or have is None:
+    return out
+  missing_varying = tuple(sorted(want.varying - have.varying))
+  if missing_varying:
+    out = jax.lax.pcast(out, missing_varying, to="varying")
+  for ax in sorted(want.reduced - have.reduced):
+    out = jax.lax.pcast(out, ax, to="reduced")
+  for ax in sorted(want.unreduced - have.unreduced):
+    if ax not in jax.typeof(out).mat.varying:
+      out = jax.lax.pcast(out, ax, to="varying")
+    out = jax.lax.pcast(out, ax, to="unreduced")
+  return out
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3, 4))
 def _extend_direct(axis_name, r_slots, max_send, dtype, wdtype, w, idx):
   in_off, send_sz, out_off, recv_sz = idx[:4]
@@ -89,12 +111,12 @@ def _extend_direct_bwd(axis_name, r_slots, max_send, dtype, wdtype, res, g):
   idx, shape = res
   _, send_sz, _, _, send_slots, bwd_in_off, bwd_send_sz, bwd_out_off, bwd_recv_sz = idx
   local = shape[0]
-  back = jnp.zeros((max_send,) + tuple(shape[1:]), g.dtype)
+  back = _empty_like(g, shape=(max_send,) + tuple(shape[1:]), dtype=g.dtype)
   back = jax.lax.ragged_all_to_all(
       g, back, bwd_in_off + local, bwd_send_sz, bwd_out_off, bwd_recv_sz, axis_name=axis_name
   )
-  valid = (jnp.arange(max_send) < jnp.sum(send_sz)).astype(wdtype)
-  back = back.astype(wdtype) * valid.reshape((max_send,) + (1,) * (len(shape) - 1))
+  valid_mask = (jnp.arange(max_send) < jnp.sum(send_sz)).reshape((max_send,) + (1,) * (len(shape) - 1))
+  back = jnp.where(valid_mask, back.astype(wdtype), jnp.zeros((), wdtype))
   rows = jnp.arange(local, dtype=jnp.int32).reshape((local,) + (1,) * (len(shape) - 1))
   g_home = g[:local].astype(wdtype)
   # Costs O(max_send) full-size [L, ...] elementwise passes, fused into one kernel by XLA

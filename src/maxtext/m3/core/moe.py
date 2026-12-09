@@ -1055,25 +1055,46 @@ truncate_slots_by_capacity = _truncate_slots_by_capacity  # public-api
 truncate_slots_by_buffer = _truncate_slots_by_buffer  # public-api
 
 
-def _ep_ragged_exchange(
-    operand: jax.Array,
-    out_len: int,
+_RA2A_3D_TILE_LANES = 128
+_RA2A_3D_MIN_ALIGN = 1024  # 8 sublanes * 128 lanes -> full (8, 128) tiles without dim-1 padding.
+
+
+def _empty_like(
+    prototype: jax.Array,
+    *,
+    shape: tuple[int, ...] | None = None,
+    dtype: Any | None = None,
+) -> jax.Array:
+  """Allocates an uninitialized buffer via `jax.lax.empty` preserving manual axis types."""
+  out = jax.lax.empty(
+      prototype.shape if shape is None else shape,
+      prototype.dtype if dtype is None else dtype,
+  )
+  want = getattr(jax.typeof(prototype), "mat", None)
+  if want is not None:
+    have = jax.typeof(out).mat
+    for ax in sorted(want.varying - have.varying):
+      out = jax.lax.pcast(out, ax, to="varying")
+    for ax in sorted(want.reduced - have.reduced):
+      out = jax.lax.pcast(out, ax, to="reduced")
+    for ax in sorted(want.unreduced - have.unreduced):
+      if ax not in jax.typeof(out).mat.varying:
+        out = jax.lax.pcast(out, ax, to="varying")
+      out = jax.lax.pcast(out, ax, to="unreduced")
+  return out
+
+
+def _can_tile_ra2a_3d(operand: jax.Array) -> bool:
+  """Returns True when `[M, D]` maps cleanly to `[M, D // 128, 128]` with whole (8, 128) tiles."""
+  return operand.ndim == 2 and operand.shape[1] % _RA2A_3D_MIN_ALIGN == 0 and jnp.dtype(operand.dtype).itemsize >= 2
+
+
+def _ra2a_routing_from_counts(
     counts_matrix: jax.Array,
     ep_id: jax.Array,
-    ep_axis: str,
-    *,
-    is_tpu: bool,
-) -> jax.Array:
-  """Exchanges variable-length token slices across `ep_axis`.
-
-  `counts_matrix[src, dst]` gives the number of rows sent from `src` to `dst`.
-  On TPU, dispatches directly to `jax.lax.ragged_all_to_all` using sender-side
-  destination offsets. On CPU (where XLA's CPU thunk emitter lacks
-  `ragged-all-to-all`), computes the bit-identical `[out_len, d_dim]` buffer via
-  token-only `jax.lax.all_to_all`.
-  """
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Computes `(in_off, send_sz, out_off, recv_sz)` from `[ep, ep]` send-count matrix."""
   ep_size = counts_matrix.shape[0]
-  d_dim = operand.shape[1]
   send_sz = counts_matrix[ep_id]
   in_off = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(send_sz)[:-1]], axis=0)
   out_off_all = jnp.cumsum(
@@ -1082,10 +1103,39 @@ def _ep_ragged_exchange(
   )[:-1]
   out_off = out_off_all[ep_id]
   recv_sz = counts_matrix[:, ep_id]
+  return in_off, send_sz, out_off, recv_sz
 
-  if is_tpu:
-    out_buf = jnp.zeros((out_len, d_dim), dtype=operand.dtype)
-    return jax.lax.ragged_all_to_all(
+
+def _ep_ragged_exchange_tpu_op(
+    operand: jax.Array,
+    out_len: int,
+    in_off: jax.Array,
+    send_sz: jax.Array,
+    out_off: jax.Array,
+    recv_sz: jax.Array,
+    ep_axis: str,
+    *,
+    zero_unwritten: bool,
+) -> jax.Array:
+  """Executes TPU `ragged_all_to_all` with rank-3 tiling, `_empty_like`, and optional prefix mask."""
+  d_dim = operand.shape[1]
+  if _can_tile_ra2a_3d(operand):
+    # Reshape [rows, D] to [rows, D // 128, 128] when D % 1024 == 0 so rows map
+    # to whole (8, 128) tiles instead of 2-row tiles.
+    x_wire = operand.reshape((operand.shape[0], d_dim // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
+    out_buf = _empty_like(operand, shape=(out_len, d_dim // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
+    y = jax.lax.ragged_all_to_all(
+        x_wire,
+        out_buf,
+        in_off,
+        send_sz,
+        out_off,
+        recv_sz,
+        axis_name=ep_axis,
+    ).reshape((out_len, d_dim))
+  else:
+    out_buf = _empty_like(operand, shape=(out_len, d_dim))
+    y = jax.lax.ragged_all_to_all(
         operand,
         out_buf,
         in_off,
@@ -1094,7 +1144,122 @@ def _ep_ragged_exchange(
         recv_sz,
         axis_name=ep_axis,
     )
+  if zero_unwritten:
+    # Apply the prefix mask after reshaping back to 2D so the compiler fuses
+    # the zero-fill select with the 3D-to-2D copy.
+    valid = jnp.arange(out_len, dtype=jnp.int32) < jnp.sum(recv_sz)
+    y = jnp.where(valid[:, None], y, jnp.zeros((), dtype=y.dtype))
+  return y
 
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
+def _ep_ragged_exchange_tpu_vjp(
+    operand: jax.Array,
+    routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    in_len: int,
+    out_len: int,
+    ep_axis: str,
+    zero_unwritten_fwd: bool,
+    zero_unwritten_bwd: bool,
+) -> jax.Array:
+  """Custom VJP for TPU ragged exchange using precomputed reverse routing and `_empty_like`."""
+  del in_len, rev_routing, zero_unwritten_bwd
+  return _ep_ragged_exchange_tpu_op(
+      operand,
+      out_len,
+      *routing,
+      ep_axis,
+      zero_unwritten=zero_unwritten_fwd,
+  )
+
+
+def _ep_ragged_exchange_tpu_vjp_fwd(
+    operand: jax.Array,
+    routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    in_len: int,
+    out_len: int,
+    ep_axis: str,
+    zero_unwritten_fwd: bool,
+    zero_unwritten_bwd: bool,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+  """Custom VJP forward pass: returns output and precomputed reverse routing."""
+  del in_len, zero_unwritten_bwd
+  y = _ep_ragged_exchange_tpu_op(
+      operand,
+      out_len,
+      *routing,
+      ep_axis,
+      zero_unwritten=zero_unwritten_fwd,
+  )
+  return y, rev_routing
+
+
+def _ep_ragged_exchange_tpu_vjp_bwd(
+    in_len: int,
+    out_len: int,
+    ep_axis: str,
+    zero_unwritten_fwd: bool,
+    zero_unwritten_bwd: bool,
+    rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    g: jax.Array,
+) -> tuple[jax.Array, None, None]:
+  """Custom VJP backward pass: exchanges cotangent along precomputed reverse routing."""
+  del out_len, zero_unwritten_fwd
+  dx = _ep_ragged_exchange_tpu_op(
+      g,
+      in_len,
+      *rev_routing,
+      ep_axis,
+      zero_unwritten=zero_unwritten_bwd,
+  )
+  return dx, None, None
+
+
+_ep_ragged_exchange_tpu_vjp.defvjp(_ep_ragged_exchange_tpu_vjp_fwd, _ep_ragged_exchange_tpu_vjp_bwd)
+
+
+def _ep_ragged_exchange(
+    operand: jax.Array,
+    out_len: int,
+    counts_matrix: jax.Array,
+    ep_id: jax.Array,
+    ep_axis: str,
+    *,
+    is_tpu: bool,
+    zero_unwritten_fwd: bool = True,
+    zero_unwritten_bwd: bool = True,
+) -> jax.Array:
+  """Exchanges variable-length token slices across `ep_axis`.
+
+  `counts_matrix[src, dst]` gives the number of rows sent from `src` to `dst`.
+  On TPU, dispatches directly to `jax.lax.ragged_all_to_all` using sender-side
+  destination offsets and a custom VJP with precomputed reverse routing from
+  `counts_matrix.T`. Valid rows `[0, sum(recv_sz))` are bit-identical between
+  TPU and CPU (and the full `[out_len, d_dim]` buffer is zero-tailed when
+  `zero_unwritten_fwd=True`); unwritten tail rows `[sum(recv_sz), out_len)` are
+  uninitialized on TPU when `zero_unwritten_fwd=False` (and likewise in backward
+  on `[sum(send_sz), in_len)` when `zero_unwritten_bwd=False`). On CPU (where
+  XLA's CPU thunk emitter lacks `ragged-all-to-all`), computes the zero-tailed
+  `[out_len, d_dim]` buffer via token-only `jax.lax.all_to_all`.
+  """
+  routing = _ra2a_routing_from_counts(counts_matrix, ep_id)
+  if is_tpu:
+    rev_routing = _ra2a_routing_from_counts(counts_matrix.T, ep_id)
+    return _ep_ragged_exchange_tpu_vjp(
+        operand,
+        routing,
+        rev_routing,
+        operand.shape[0],
+        out_len,
+        ep_axis,
+        zero_unwritten_fwd,
+        zero_unwritten_bwd,
+    )
+
+  ep_size = counts_matrix.shape[0]
+  in_off, send_sz, _, recv_sz = routing
   in_len = operand.shape[0]
   cap = max(1, min(int(in_len), int(out_len)))
   col = jnp.arange(cap, dtype=jnp.int32)[None, :]
@@ -1601,7 +1766,16 @@ def _sharded_grouped(
       send_x = _permute_rows(s_rows, send_perm)
 
       counts_matrix = jnp.sum(jnp.reshape(round_exp_counts, (ep_size, ep_size, e_loc)), axis=2)
-      recv_x = _ep_ragged_exchange(send_x, buf_len, counts_matrix, ep_id, ep_axis, is_tpu=is_tpu)
+      recv_x = _ep_ragged_exchange(
+          send_x,
+          buf_len,
+          counts_matrix,
+          ep_id,
+          ep_axis,
+          is_tpu=is_tpu,
+          zero_unwritten_fwd=False,
+          zero_unwritten_bwd=True,
+      )
 
       recv_exp_by_src = jax.lax.dynamic_slice_in_dim(round_exp_counts, ep_id * e_loc, e_loc, axis=1)
       local_group_sizes = jnp.sum(recv_exp_by_src, axis=0)
@@ -1642,7 +1816,14 @@ def _sharded_grouped(
         recv_unsorted = jnp.where((row_idx < recv_valid_end)[:, None], recv_unsorted, 0)
 
       returned_sorted_slots = _ep_ragged_exchange(
-          recv_unsorted, n_slots_in, counts_matrix.T, ep_id, ep_axis, is_tpu=is_tpu
+          recv_unsorted,
+          n_slots_in,
+          counts_matrix.T,
+          ep_id,
+          ep_axis,
+          is_tpu=is_tpu,
+          zero_unwritten_fwd=False,
+          zero_unwritten_bwd=False,
       )
       unsorted_slots = _permute_rows(returned_sorted_slots, inv_send_perm)
       safe_slots = jnp.where(round_valid[:, None], unsorted_slots.astype(_COMBINE_DTYPE), 0.0)

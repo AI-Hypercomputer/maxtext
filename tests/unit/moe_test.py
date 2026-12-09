@@ -6944,13 +6944,25 @@ class RequiredRaggedBufferFactorTest(unittest.TestCase):
   def test_return_ra2a_zeros_dropped_token_rows(self):
     # With a capped ragged_buffer_factor > 0, tokens exceeding a shard's buffer are dropped, leaving
     # unwritten gap rows between output_offsets[i] + recv_sizes[i] and output_offsets[i + 1] in the
-    # combine ragged_all_to_all output buffer. Zero-initializing that buffer prevents uninitialized
-    # HBM garbage (simulated here by NaN-filled jax.lax.empty) from propagating into unpermute.
+    # combine ragged_all_to_all output buffer. Masking unwritten segments in the receiver output
+    # prevents uninitialized HBM garbage (simulated here by NaN-filled jax.lax.empty) from propagating
+    # into unpermute (forward) and routing inputs (backward).
+    if jax.device_count() < 2 or jax.device_count() % 2:
+      self.skipTest("Needs an even device count >= 2 for ici_expert_parallelism=2.")
+    n_fsdp = jax.device_count() // 2
     cfg = _tiny_deepseek_config(
         "rbf_drop_zero_fill",
         use_ring_of_experts=False,
+        sparse_matmul=True,
+        megablox=True,
+        use_ragged_sort=False,
+        ragged_buffer_factor=0.25,
+        ici_expert_parallelism=2,
+        ici_fsdp_parallelism=n_fsdp,
         per_device_batch_size=2,
         max_target_length=4,
+        num_experts=4,
+        num_experts_per_tok=2,
     )
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
@@ -6965,37 +6977,41 @@ class RequiredRaggedBufferFactorTest(unittest.TestCase):
           dtype=cfg.dtype,
           rngs=nnx.Rngs(0),
       )
+    graphdef, params, rest = nnx.split(block, nnx.Param, ...)
     bsz = jax.device_count() * cfg.per_device_batch_size
-    untruncated_rows = cfg.per_device_batch_size * cfg.max_target_length * cfg.num_experts_per_tok
-    real_empty = jax.lax.empty
+    batch_sharding = jax.sharding.NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+    x = jax.device_put(
+        jax.random.normal(jax.random.PRNGKey(0), (bsz, cfg.max_target_length, cfg.base_emb_dim), dtype=jnp.float32),
+        batch_sharding,
+    )
+    # Route all tokens to shard 0 (experts 0, 1) so shard 0 overflows its rbf=0.25 buffer (4 of 16 rows kept)
+    # and combine leaves unwritten gaps in both shards' return buffers.
+    forced = jax.device_put(
+        jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (bsz, cfg.max_target_length, 2)),
+        batch_sharding,
+    )
 
-    def nan_on_return_buffer(shape, dtype):
-      if shape[0] == untruncated_rows:
-        return jnp.full(shape, jnp.nan, dtype=dtype)
-      return real_empty(shape, dtype)
+    def _run_with_empty_fn(empty_fn):
+      def loss_fn(p, x_in):
+        out, _, _ = nnx.merge(graphdef, p, rest)(x_in, forced_routed_experts=forced)
+        return jnp.sum(out**2), out
 
-    def fake_ra2a(operand, output, input_offsets, send_sizes, output_offsets, recv_sizes, **_):
-      del recv_sizes
-      rows = jnp.arange(output.shape[0])[:, None]
-      for i in range(input_offsets.shape[0]):
-        in_idx = jnp.clip(rows[:, 0] - output_offsets[i] + input_offsets[i], 0, operand.shape[0] - 1)
-        mask = (rows >= output_offsets[i]) & (rows < output_offsets[i] + send_sizes[i])
-        output = jnp.where(mask, operand[in_idx], output)
-      return output
+      with (
+          jax.set_mesh(mesh),
+          nn_partitioning.axis_rules(cfg.logical_axis_rules),
+          mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=self._cpu_ragged_all_to_all),
+          mock.patch.object(jax.lax, "empty", side_effect=empty_fn),
+      ):
+        (_, out), (dp, dx) = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(params, x)
+        return out, dp, dx
 
-    x = jax.random.normal(jax.random.PRNGKey(0), (bsz, cfg.max_target_length, cfg.base_emb_dim), dtype=jnp.float32)
-    with (
-        jax.set_mesh(mesh),
-        nn_partitioning.axis_rules(cfg.logical_axis_rules),
-        mock.patch.object(moe.RoutedMoE, "get_expert_parallelism_size", return_value=2),
-        mock.patch.object(moe.RoutedMoE, "get_ragged_buffer_factor", return_value=0.25),
-        mock.patch.object(jax.lax, "axis_index", return_value=jnp.int32(0)),
-        mock.patch.object(jax.lax, "all_gather", side_effect=lambda a, **_: jnp.stack([a, a], axis=0)),
-        mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=fake_ra2a),
-        mock.patch.object(jax.lax, "empty", side_effect=nan_on_return_buffer),
-    ):
-      out, _, _ = block(x)
-    self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+    out_nan, dp_nan, dx_nan = _run_with_empty_fn(lambda shape, dtype, **_: jnp.full(shape, jnp.nan, dtype=dtype))
+    out_zero, dp_zero, dx_zero = _run_with_empty_fn(lambda shape, dtype, **_: jnp.zeros(shape, dtype=dtype))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_nan))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(dx_nan))))
+    np.testing.assert_array_equal(np.asarray(out_nan), np.asarray(out_zero))
+    np.testing.assert_array_equal(np.asarray(dx_nan), np.asarray(dx_zero))
+    jax.tree.map(lambda a, b: np.testing.assert_array_equal(np.asarray(a), np.asarray(b)), dp_nan, dp_zero)
 
   @staticmethod
   def _cpu_ragged_all_to_all(operand, output, input_offsets, send_sizes, output_offsets, recv_sizes, *, axis_name):
