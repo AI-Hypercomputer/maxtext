@@ -113,6 +113,66 @@ class NoneReplayZeroOverheadTest(parameterized.TestCase):
       for gd, gn in zip(g_def(x, weights, wi_0, wi_1, wo), g_none(x, weights, wi_0, wi_1, wo)):
         self.assertEqual(float(jnp.max(jnp.abs(gd - gn))), 0.0)
 
+  def test_fused_none_forced_routed_experts_matches_base_hlo(self):
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 CPU devices; got {jax.device_count()}.")
+    x = jax.random.normal(jax.random.key(0), (4, 4, 16), dtype=jnp.float32)
+    logits = jax.random.normal(jax.random.key(1), (4, 4, 4), dtype=jnp.float32)
+    weights, indices, probs = m3_moe.route_top_k(logits, 2, scoring="softmax", norm_topk_prob=True)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=16, mlp=12)
+    w_gu_4d, w_gu_3d = jnp.stack([wi_0, wi_1], axis=2), jnp.concatenate([wi_0, wi_1], axis=-1)
+    cases = (
+        (
+            create_mesh(ici={"fsdp": 1, "expert": 2, "tensor": 2}, devices=jax.devices()[:4]),
+            m3_moe.MoEExecutor(
+                kind="tokamax", batch=("data", "fsdp", "expert"), experts="expert", mlp="tensor", length="context"
+            ),
+            w_gu_4d,
+        ),
+        (create_mesh(devices=jax.devices()[:1]), m3_moe.RAGGED_DOT, w_gu_3d),
+    )
+    for mesh, ex, w_gu in cases:
+      with jax.set_mesh(mesh):
+        c_def = jax.jit(ex.fused).lower(x, weights, indices, w_gu, wo).compile()
+        c_none = (
+            jax.jit(functools.partial(ex.fused, forced_routed_experts=None))
+            .lower(x, weights, indices, w_gu, wo)
+            .compile()
+        )
+        self.assertEqual(_normalize_hlo(c_def.as_text()), _normalize_hlo(c_none.as_text()))
+        self.assertEqual(
+            float(jnp.max(jnp.abs(c_def(x, weights, indices, w_gu, wo) - c_none(x, weights, indices, w_gu, wo)))), 0.0
+        )
+        h_forced = _normalize_hlo(
+            jax.jit(lambda x_i, p_i, f_i, gu, dn, cur=ex: cur.fused(x_i, p_i, None, gu, dn, forced_routed_experts=f_i))
+            .lower(x, probs, indices, w_gu, wo)
+            .compile()
+            .as_text()
+        )
+        self.assertNotEqual(_normalize_hlo(c_def.as_text()), h_forced)
+        g_def_c = (
+            jax.jit(
+                jax.grad(lambda xi, wi, gu, dn, cur=ex: jnp.sum(cur.fused(xi, wi, indices, gu, dn)), argnums=(0, 1, 2, 3))
+            )
+            .lower(x, weights, w_gu, wo)
+            .compile()
+        )
+        g_none_c = (
+            jax.jit(
+                jax.grad(
+                    lambda xi, wi, gu, dn, cur=ex: jnp.sum(
+                        cur.fused(xi, wi, indices, gu, dn, forced_routed_experts=None)
+                    ),
+                    argnums=(0, 1, 2, 3),
+                )
+            )
+            .lower(x, weights, w_gu, wo)
+            .compile()
+        )
+        self.assertEqual(_normalize_hlo(g_def_c.as_text()), _normalize_hlo(g_none_c.as_text()))
+        for gd, gn in zip(g_def_c(x, weights, w_gu, wo), g_none_c(x, weights, w_gu, wo)):
+          self.assertEqual(float(jnp.max(jnp.abs(gd - gn))), 0.0)
+
 
 class NaturalTopKExactEquivalenceTest(parameterized.TestCase):
   """Verifies 0.0 max abs diff forward & backward when `forced_routed_experts == natural_top_k`."""
@@ -490,6 +550,321 @@ class SentinelPaddingAndUnderflowTest(parameterized.TestCase):
     self.assertEqual(float(neg[0, 0]), 0.0)
     g_ext = jax.jit(jax.grad(lambda s: jnp.sum(m3_moe.apply_forced_routed_experts(s, ef, scores_are_logits=True)[0])))(el)
     np.testing.assert_array_equal(np.asarray(g_ext), np.zeros_like(np.asarray(el)))
+
+
+class EqualExpertsAndTopKReplayTest(parameterized.TestCase):
+  """Verifies `num_experts == top_k` (`E=2, K=2`) gathers/softmaxes properly when `router_probs=None`."""
+
+  @parameterized.named_parameters(("probs_indices_none", False, True), ("logits_indices_none", True, False))
+  def test_equal_num_experts_and_top_k_unsharded_and_sharded(self, scores_are_logits: bool, norm_topk_prob: bool):
+    x = jax.random.normal(jax.random.key(71), (2, 2, 8), dtype=jnp.float32)
+    cot = jax.random.normal(jax.random.key(72), x.shape, dtype=jnp.float32)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=2, embed=8, mlp=6, seed=73)
+    w_gu_3d, w_gu_4d = jnp.concatenate([wi_0, wi_1], axis=-1), jnp.stack([wi_0, wi_1], axis=2)
+    raw = jnp.array([[[-8.0, 8.0], [3.0, -2.0]], [[1.5, -1.5], [-6.0, 6.0]]], dtype=jnp.float32)
+    scores = raw if scores_are_logits else jax.nn.softmax(raw, axis=-1)
+    forced = jnp.array([[[1, 0], [0, -1]], [[-1, -1], [1, 0]]], dtype=jnp.int32)
+    kw = {
+        "forced_routed_experts": forced,
+        "norm_topk_prob": norm_topk_prob,
+        "routed_scaling_factor": 1.25,
+        "scores_are_logits": scores_are_logits,
+    }
+    ref_w, ref_idx = m3_moe.apply_forced_routed_experts(
+        scores, forced, norm_topk_prob=norm_topk_prob, routed_scaling_factor=1.25, scores_are_logits=scores_are_logits
+    )
+    ref_out, ref_g = _jit_val_grad(
+        lambda x_i, s_i, w0, w1, w_o: m3_moe.DENSE(
+            x_i,
+            *m3_moe.apply_forced_routed_experts(
+                s_i,
+                forced,
+                norm_topk_prob=norm_topk_prob,
+                routed_scaling_factor=1.25,
+                scores_are_logits=scores_are_logits,
+            ),
+            w0,
+            w1,
+            w_o,
+        ),
+        cot,
+        x,
+        scores,
+        wi_0,
+        wi_1,
+        wo,
+    )
+    self.assertGreater(float(jnp.max(jnp.abs(ref_out - m3_moe.DENSE(x, scores, forced, wi_0, wi_1, wo)))), 1e-2)
+    _, ref_gf3 = _jit_val_grad(
+        lambda xi, si, gu, dn: m3_moe.DENSE.fused(
+            xi,
+            *m3_moe.apply_forced_routed_experts(
+                si, forced, norm_topk_prob=norm_topk_prob, routed_scaling_factor=1.25, scores_are_logits=scores_are_logits
+            ),
+            gu,
+            dn,
+        ),
+        cot,
+        x,
+        scores,
+        w_gu_3d,
+        wo,
+        argnums=(0, 1, 2, 3),
+    )
+    _, ref_gf4 = _jit_val_grad(
+        lambda xi, si, gu, dn: m3_moe.DENSE.fused(
+            xi,
+            *m3_moe.apply_forced_routed_experts(
+                si, forced, norm_topk_prob=norm_topk_prob, routed_scaling_factor=1.25, scores_are_logits=scores_are_logits
+            ),
+            gu,
+            dn,
+        ),
+        cot,
+        x,
+        scores,
+        w_gu_4d,
+        wo,
+        argnums=(0, 1, 2, 3),
+    )
+    for ex in (m3_moe.DENSE, m3_moe.RAGGED_DOT):
+      got_out, got_g = _jit_val_grad(
+          lambda x_i, s_i, w0, w1, w_o, cur=ex: cur(x_i, s_i, None, w0, w1, w_o, **kw), cot, x, scores, wi_0, wi_1, wo
+      )
+      np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
+      for gg, gr in zip(got_g, ref_g):
+        np.testing.assert_allclose(np.asarray(gg), np.asarray(gr), rtol=1e-5, atol=1e-5)
+      got_f, got_gf = _jit_val_grad(
+          lambda xi, si, gu, dn, cur=ex: cur.fused(xi, si, None, gu, dn, **kw),
+          cot,
+          x,
+          scores,
+          w_gu_3d,
+          wo,
+          argnums=(0, 1, 2, 3),
+      )
+      np.testing.assert_allclose(np.asarray(got_f), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
+      for gg, gr in zip(got_gf, ref_gf3):
+        np.testing.assert_allclose(np.asarray(gg), np.asarray(gr), rtol=1e-5, atol=1e-5)
+    if not scores_are_logits:
+      pre = m3_moe.DENSE(
+          x,
+          scores,
+          ref_idx,
+          wi_0,
+          wi_1,
+          wo,
+          forced_routed_experts=forced,
+          router_probs=scores,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=1.25,
+      )
+      np.testing.assert_allclose(np.asarray(pre), np.asarray(ref_out), rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(
+          np.asarray(m3_moe.DENSE(x, ref_w, ref_idx, wi_0, wi_1, wo)), np.asarray(ref_out), rtol=1e-6, atol=1e-6
+      )
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 CPU devices; got {jax.device_count()}.")
+    sh_ex = m3_moe.MoEExecutor(kind="tokamax", batch=("data", "fsdp", "expert"), experts="expert", mlp="tensor")
+    with jax.set_mesh(create_mesh(ici={"expert": 2, "tensor": 2}, devices=jax.devices()[:4])):
+      got_s, got_sg = _jit_val_grad(
+          lambda xi, si, w0, w1, w_o: sh_ex(xi, si, None, w0, w1, w_o, **kw), cot, x, scores, wi_0, wi_1, wo
+      )
+      got_sf, got_sfg = _jit_val_grad(
+          lambda xi, si, gu, dn: sh_ex.fused(xi, si, None, gu, dn, **kw),
+          cot,
+          x,
+          scores,
+          w_gu_4d,
+          wo,
+          argnums=(0, 1, 2, 3),
+      )
+    np.testing.assert_allclose(np.asarray(got_s), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
+    for gg, gr in zip(got_sg, ref_g):
+      np.testing.assert_allclose(np.asarray(gg), np.asarray(gr), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_sf), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
+    for gg, gr in zip(got_sfg, ref_gf4):
+      np.testing.assert_allclose(np.asarray(gg), np.asarray(gr), rtol=1e-5, atol=1e-5)
+
+
+class ReplayFusedEdgeCasesTest(parameterized.TestCase):
+  """Covers `routed_experts_fused` parity, `EP=4` overflow, Explicit CP+EP overflow, and validation."""
+
+  def test_fused_natural_top_k_exact_zero_diff_and_negative_control(self):
+    k0, k1, k2 = jax.random.split(jax.random.key(431), 3)
+    x = jax.random.normal(k0, (2, 3, 8), dtype=jnp.float32)
+    logits = jax.random.normal(k1, (2, 3, 4), dtype=jnp.float32) + jnp.arange(4, dtype=jnp.float32) * 1e-2
+    cot = jax.random.normal(k2, x.shape, dtype=jnp.float32)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=8, mlp=6, seed=432)
+    w_gu, ex = jnp.concatenate([wi_0, wi_1], axis=-1), m3_moe.RAGGED_DOT
+    _, nat_idx, _ = m3_moe.route_top_k(logits, 2, scoring="softmax", norm_topk_prob=True, routed_scaling_factor=1.5)
+
+    def _nat(xi, li, gu, dn):
+      w, idx, _ = m3_moe.route_top_k(li, 2, scoring="softmax", norm_topk_prob=True, routed_scaling_factor=1.5)
+      return ex.fused(xi, w, idx, gu, dn)
+
+    def _rep(xi, li, fi, gu, dn):
+      probs = jax.nn.softmax(li, axis=-1)
+      return ex.fused(xi, probs, None, gu, dn, forced_routed_experts=fi, norm_topk_prob=True, routed_scaling_factor=1.5)
+
+    out_n, g_n = _jit_val_grad(_nat, cot, x, logits, w_gu, wo, argnums=(0, 1, 2, 3))
+    out_r, g_r = _jit_val_grad(_rep, cot, x, logits, nat_idx, w_gu, wo, argnums=(0, 1, 3, 4))
+    self.assertEqual(float(jnp.max(jnp.abs(out_r - out_n))), 0.0)
+    for gr, gn in zip(g_r, g_n):
+      self.assertEqual(float(jnp.max(jnp.abs(gr - gn))), 0.0)
+    self.assertGreater(float(jnp.max(jnp.abs(jax.jit(_rep)(x, logits, (nat_idx + 1) % 4, w_gu, wo) - out_n))), 1e-2)
+
+  def test_routed_experts_fused_backends_natural_and_checkpoint_name(self):
+    x = jax.random.normal(jax.random.key(411), (2, 4, 8), dtype=jnp.float32)
+    probs = jax.nn.softmax(jax.random.normal(jax.random.key(412), (2, 4, 4), dtype=jnp.float32), axis=-1)
+    forced = jnp.array([[[3, 0], [1, -1], [-1, -1], [2, 1]], [[0, 2], [3, -1], [1, 0], [2, 3]]], dtype=jnp.int32)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=8, mlp=6, seed=413)
+    w_gu_4d, w_gu_3d = jnp.stack([wi_0, wi_1], axis=2), jnp.concatenate([wi_0, wi_1], axis=-1)
+    cot = jax.random.normal(jax.random.key(414), x.shape, dtype=jnp.float32)
+    ref_out, ref_g = _jit_val_grad(
+        lambda xi, pi, gu, dn: m3_moe.routed_experts_fused(
+            xi, pi, None, gu, dn, forced_routed_experts=forced, norm_topk_prob=True, executor=m3_moe.DENSE
+        ),
+        cot,
+        x,
+        probs,
+        w_gu_4d,
+        wo,
+        argnums=(0, 1, 2, 3),
+    )
+    with jax.set_mesh(create_mesh(devices=jax.devices()[:1])):
+      for kind, gu in (("ragged_dot", w_gu_3d), ("gmm_v2", w_gu_4d), ("tokamax", w_gu_4d)):
+        ex = m3_moe.MoEExecutor(kind=kind)
+        got_out, got_g = _jit_val_grad(
+            lambda xi, pi, g, d, cur=ex: m3_moe.routed_experts_fused(
+                xi, pi, None, g, d, forced_routed_experts=forced, norm_topk_prob=True, executor=cur
+            ),
+            cot,
+            x,
+            probs,
+            gu,
+            wo,
+            argnums=(0, 1, 2, 3),
+        )
+        np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
+        for idx, (gg, gr) in enumerate(zip(got_g, ref_g)):
+          cmp_ref = jnp.concatenate([gr[:, :, 0], gr[:, :, 1]], axis=-1) if (idx == 2 and gu.ndim == 3) else gr
+          np.testing.assert_allclose(np.asarray(gg), np.asarray(cmp_ref), rtol=1e-5, atol=1e-5)
+        self.assertIn(
+            "moe_routed_output",
+            str(
+                jax.make_jaxpr(
+                    lambda xi, cur=ex, g=gu: m3_moe.routed_experts_fused(
+                        xi, probs, None, g, wo, forced_routed_experts=forced, executor=cur
+                    )
+                )(x)
+            ),
+        )
+
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 CPU devices; got {jax.device_count()}.")
+    x_ov, p_ov = jnp.concatenate([x, x], axis=0), jnp.concatenate([probs, probs], axis=0)
+    cot_ov = jnp.concatenate([cot, cot], axis=0)
+    # Deterministic skew onto expert 0 guarantees dropless overflow on EP=4 at dropless_buffer_factor=0.5.
+    forced_ov = jnp.zeros((4, 4, 2), dtype=jnp.int32)
+    stats_ov = m3_moe.compute_ep_overflow_stats(forced_ov, num_experts=4, ep_size=4, dropless_buffer_factor=0.5)
+    self.assertTrue(bool(stats_ov["overflow_triggered"]))
+    self.assertGreaterEqual(int(stats_ov["overflow_rounds"]), 1)
+    ex_ov = m3_moe.MoEExecutor(
+        kind="tokamax", batch=("data", "fsdp", "expert"), experts="expert", mlp="tensor", dropless_buffer_factor=0.5
+    )
+    ref_ov, ref_ov_g = _jit_val_grad(
+        lambda xi, pi, gu, dn: m3_moe.routed_experts_fused(
+            xi, pi, None, gu, dn, forced_routed_experts=forced_ov, norm_topk_prob=True, executor=m3_moe.DENSE
+        ),
+        cot_ov,
+        x_ov,
+        p_ov,
+        w_gu_4d,
+        wo,
+        argnums=(0, 1, 2, 3),
+    )
+    with jax.set_mesh(create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])):
+      ov_out, ov_g = _jit_val_grad(
+          lambda xi, pi, gu, dn: ex_ov.fused(xi, pi, None, gu, dn, forced_routed_experts=forced_ov, norm_topk_prob=True),
+          cot_ov,
+          x_ov,
+          p_ov,
+          w_gu_4d,
+          wo,
+          argnums=(0, 1, 2, 3),
+      )
+    np.testing.assert_allclose(np.asarray(ov_out), np.asarray(ref_ov), rtol=1e-5, atol=1e-5)
+    for gg, gr in zip(ov_g, ref_ov_g):
+      np.testing.assert_allclose(np.asarray(gg), np.asarray(gr), rtol=1e-5, atol=1e-5)
+
+  def test_explicit_cp2_ep2_active_dropless_overflow_asymmetric_minus_one_parity(self):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 CPU devices.")
+    from jax.sharding import AxisType  # pylint: disable=import-outside-toplevel
+
+    exp_mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()[:4]).reshape(2, 2),
+        ("expert", "context"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    x = jax.random.normal(jax.random.key(421), (2, 4, 8), dtype=jnp.float32)
+    probs = jax.nn.softmax(jax.random.normal(jax.random.key(422), (2, 4, 4), dtype=jnp.float32), axis=-1)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=8, mlp=6, seed=423)
+    w_gu = jnp.stack([wi_0, wi_1], axis=2)
+    forced_idx = jnp.concatenate(
+        [jnp.full((1, 4, 2), -1, dtype=jnp.int32), jnp.zeros((1, 4, 2), dtype=jnp.int32)], axis=0
+    )
+    cot = jax.random.normal(jax.random.key(424), x.shape, dtype=jnp.float32)
+    ref_y, ref_g = _jit_val_grad(
+        lambda xi, pi, gu, dn: m3_moe.routed_experts_fused(
+            xi, pi, None, gu, dn, forced_routed_experts=forced_idx, norm_topk_prob=True
+        ),
+        cot,
+        x,
+        probs,
+        w_gu,
+        wo,
+        argnums=(0, 1, 2, 3),
+    )
+    ex = m3_moe.MoEExecutor(
+        kind="tokamax", batch="expert", experts="expert", length="context", dropless_buffer_factor=0.5
+    )
+    with jax.set_mesh(exp_mesh):
+      t_s = NamedSharding(exp_mesh, jax.sharding.PartitionSpec("expert", "context", None))
+      g_s = NamedSharding(exp_mesh, jax.sharding.PartitionSpec("expert", None, None, None))
+      d_s = NamedSharding(exp_mesh, jax.sharding.PartitionSpec("expert", None, None))
+      f_e = jax.device_put(forced_idx, t_s)
+      got_y, got_g = _jit_val_grad(
+          lambda xi, pi, gu, dn: ex.fused(xi, pi, None, gu, dn, forced_routed_experts=f_e, norm_topk_prob=True),
+          jax.device_put(cot, t_s),
+          jax.device_put(x, t_s),
+          jax.device_put(probs, t_s),
+          jax.device_put(w_gu, g_s),
+          jax.device_put(wo, d_s),
+          argnums=(0, 1, 2, 3),
+      )
+    np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-5, atol=1e-5)
+    for gg, gr in zip(got_g, ref_g):
+      np.testing.assert_allclose(np.asarray(gg), np.asarray(gr), rtol=1e-5, atol=1e-5)
+
+  def test_routed_experts_fused_validation_fail_closed(self):
+    x, probs = jnp.ones((2, 3, 8), dtype=jnp.float32), jnp.full((2, 3, 4), 0.25, dtype=jnp.float32)
+    weights, indices = jnp.full((2, 3, 2), 0.5, dtype=jnp.float32), jnp.zeros((2, 3, 2), dtype=jnp.int32)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=8, mlp=6)
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+    with self.assertRaisesRegex(ValueError, "forced_routed_experts shape"):
+      m3_moe.routed_experts_fused(
+          x, weights, indices, w_gu, wo, forced_routed_experts=jnp.zeros((2, 4, 2), dtype=jnp.int32)
+      )
+    with self.assertRaisesRegex(ValueError, r"must be in \[-1, 4\)"):
+      m3_moe.routed_experts_fused(x, weights, indices, w_gu, wo, forced_routed_experts=indices.at[1, 0, 1].set(4))
+    with self.assertRaisesRegex(ValueError, "indices must be provided when forced_routed_experts is None"):
+      m3_moe.routed_experts_fused(x, weights, None, w_gu, wo)
+    with self.assertRaisesRegex(ValueError, "requires full-expert router_probs"):
+      m3_moe.routed_experts_fused(x, probs, indices, w_gu, wo, forced_routed_experts=indices, scores_are_logits=True)
+    with self.assertRaisesRegex(ValueError, "requires full-expert router_probs"):
+      m3_moe.routed_experts_fused(x, weights, indices, w_gu, wo, forced_routed_experts=indices)
 
 
 if __name__ == "__main__":
