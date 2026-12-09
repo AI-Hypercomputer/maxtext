@@ -53,9 +53,28 @@ def _stop_gradient(leaf):
 class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
   """A model weight saved and loaded like `nnx.Param`, with no gradient, optimizer update or weight decay."""
 
+  @classmethod
+  def from_param(cls, param: nnx.Param):
+    """An untrainable weight with the value and metadata of `param`."""
+    return cls(param.get_raw_value(), **param.get_metadata())
+
   def get_value(self, **kwargs):
     value = super().get_value(**kwargs)
     return jax.tree.map(_stop_gradient, value)
+
+
+def freeze_module(module: nnx.Module):
+  """A copy of `module` whose `nnx.Param` weights are `UntrainableParam`."""
+  converted = {}
+
+  def convert(variable):
+    if variable.__class__ is not nnx.Param:
+      return variable
+
+    # A weight held in two places stays one weight.
+    return converted.setdefault(id(variable), UntrainableParam.from_param(variable))
+
+  return jax.tree.map(convert, module, is_leaf=lambda node: isinstance(node, nnx.Variable))
 
 
 def variable_collection_name(variable_type: type[nnx.Variable]) -> str:

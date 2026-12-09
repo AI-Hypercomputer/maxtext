@@ -24,10 +24,12 @@ from absl.testing import absltest, parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from jax.sharding import Mesh
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
-from maxtext.common.common_types import UntrainableParam
+from maxtext.common.common_types import UntrainableParam, freeze_module
 from maxtext.configs import pyconfig
+from maxtext.layers import encoders
 from maxtext.optimizers import optimizers
 from maxtext.optimizers.muon import ShardedMuonDimensionNumbers as smdn
 from maxtext.utils import maxtext_utils, model_creation_utils, muon_utils
@@ -2012,153 +2014,6 @@ class TrainableParametersMaskTest(parameterized.TestCase):
       mock_warning.assert_called_once()
       self.assertIn("froze EVERY parameter", mock_warning.call_args[0][0])
 
-  def test_freeze_ds41_vit_adamw_no_mu_nu_no_decay_and_aligner_updates(self):
-    """DS4.1 frozen ViT allocates no AdamW mu/nu state, prevents weight decay, and updates aligner."""
-    config = pyconfig.initialize(
-        [
-            "",
-            get_test_config_path(),
-            "model_name=deepseek4.1-flash-mini",
-            "run_name=test_ds41_vit_freeze",
-            "use_multimodal=True",
-            "freeze_vision_encoder_params=True",
-            "opt_type=adamw",
-            "adam_weight_decay=0.1",
-            "trainable_parameters_mask=[]",
-        ]
-    )
-    opt = optimizers.get_optimizer(config, lambda _: 1e-2)
-
-    params = {
-        "vision_encoder": {
-            "DeepSeek41VisionEncoder_0": {
-                "patch_embed": {"kernel": jnp.full((4, 4), 2.0), "bias": jnp.full((4,), 1.5)},
-                "blocks_0": {"mlp": {"w1": {"kernel": jnp.full((4, 8), -1.25)}}},
-            },
-            "DeepSeek41VisionProjector_0": {
-                "w1": {"kernel": jnp.full((4, 4), 2.0), "bias": jnp.full((4,), 0.5)},
-                "w2": {"kernel": jnp.full((4, 4), 1.0), "bias": jnp.full((4,), -0.5)},
-                "image_start": jnp.ones((4,)),
-                "image_end": jnp.ones((4,)),
-                "image_newline": jnp.ones((4,)),
-            },
-        },
-        "decoder": {"layers": {"mlp": {"kernel": jnp.full((4, 4), 3.0)}}},
-    }
-    params_before = jax.tree_util.tree_map(lambda x: np.array(x, copy=True), params)
-    opt_state = opt.init(params)
-
-    self.assertIsInstance(opt_state, optax.PartitionState)
-    self.assertIsInstance(opt_state.inner_states["frozen"], optax.MaskedState)
-    self.assertIsInstance(opt_state.inner_states["frozen"].inner_state, optax.EmptyState)
-    trainable_chain = opt_state.inner_states["trainable"].inner_state
-    adam_state = next(s for s in trainable_chain if hasattr(s, "mu") and hasattr(s, "nu"))
-    for moment_name, moment_tree in (("mu", adam_state.mu), ("nu", adam_state.nu)):
-      vit_sub = moment_tree["vision_encoder"]["DeepSeek41VisionEncoder_0"]
-      self.assertIsInstance(vit_sub["patch_embed"]["kernel"], optax.MaskedNode, msg=moment_name)
-      self.assertIsInstance(vit_sub["patch_embed"]["bias"], optax.MaskedNode, msg=moment_name)
-      self.assertIsInstance(vit_sub["blocks_0"]["mlp"]["w1"]["kernel"], optax.MaskedNode, msg=moment_name)
-      proj_sub = moment_tree["vision_encoder"]["DeepSeek41VisionProjector_0"]
-      self.assertIsInstance(proj_sub["w1"]["kernel"], jax.Array, msg=moment_name)
-      self.assertIsInstance(proj_sub["w2"]["kernel"], jax.Array, msg=moment_name)
-      self.assertIsInstance(proj_sub["image_start"], jax.Array, msg=moment_name)
-      self.assertIsInstance(moment_tree["decoder"]["layers"]["mlp"]["kernel"], jax.Array, msg=moment_name)
-
-    # Step 1: zero ViT gradients (as after stop_gradient) with weight_decay=0.1 must not decay ViT weights.
-    zero_vit_grads = {
-        "vision_encoder": {
-            "DeepSeek41VisionEncoder_0": jax.tree_util.tree_map(
-                jnp.zeros_like, params["vision_encoder"]["DeepSeek41VisionEncoder_0"]
-            ),
-            "DeepSeek41VisionProjector_0": jax.tree_util.tree_map(
-                lambda x: jnp.full_like(x, 0.25), params["vision_encoder"]["DeepSeek41VisionProjector_0"]
-            ),
-        },
-        "decoder": jax.tree_util.tree_map(lambda x: jnp.full_like(x, 0.25), params["decoder"]),
-    }
-    updates, opt_state = opt.update(zero_vit_grads, opt_state, params)
-    params_step1 = optax.apply_updates(params, updates)
-    for leaf_after, leaf_before in zip(
-        jax.tree_util.tree_leaves(params_step1["vision_encoder"]["DeepSeek41VisionEncoder_0"]),
-        jax.tree_util.tree_leaves(params_before["vision_encoder"]["DeepSeek41VisionEncoder_0"]),
-    ):
-      np.testing.assert_array_equal(np.asarray(leaf_after), leaf_before)
-    for leaf_after, leaf_before in zip(
-        jax.tree_util.tree_leaves(params_step1["vision_encoder"]["DeepSeek41VisionProjector_0"]),
-        jax.tree_util.tree_leaves(params_before["vision_encoder"]["DeepSeek41VisionProjector_0"]),
-    ):
-      self.assertFalse(np.array_equal(np.asarray(leaf_after), leaf_before))
-    self.assertFalse(
-        np.array_equal(
-            np.asarray(params_step1["decoder"]["layers"]["mlp"]["kernel"]),
-            params_before["decoder"]["layers"]["mlp"]["kernel"],
-        )
-    )
-
-    # Step 2: even with nonzero ViT gradients, set_to_zero keeps ViT bit-exact.
-    nonzero_grads = jax.tree_util.tree_map(lambda x: jnp.full_like(x, 0.5), params_step1)
-    updates2, _ = opt.update(nonzero_grads, opt_state, params_step1)
-    params_step2 = optax.apply_updates(params_step1, updates2)
-    for leaf_after, leaf_before in zip(
-        jax.tree_util.tree_leaves(params_step2["vision_encoder"]["DeepSeek41VisionEncoder_0"]),
-        jax.tree_util.tree_leaves(params_before["vision_encoder"]["DeepSeek41VisionEncoder_0"]),
-    ):
-      np.testing.assert_array_equal(np.asarray(leaf_after), leaf_before)
-
-  def test_freeze_vision_encoder_params_scoped_to_ds41_only(self):
-    """Optimizer-level vision freeze applies only when DS4.1 multimodal freeze is enabled."""
-    base_opt = optax.sgd(0.1)
-    for extra in (
-        [
-            "model_name=gemma3-4b",
-            "override_model_config=True",
-            "use_multimodal=True",
-            "freeze_vision_encoder_params=True",
-        ],
-        [
-            "model_name=deepseek4.1-flash-mini",
-            "override_model_config=True",
-            "use_multimodal=False",
-            "freeze_vision_encoder_params=True",
-        ],
-        [
-            "model_name=deepseek4.1-flash-mini",
-            "override_model_config=True",
-            "use_multimodal=True",
-            "freeze_vision_encoder_params=False",
-        ],
-    ):
-      cfg = pyconfig.initialize(
-          ["", get_test_config_path(), "run_name=test_scope", "trainable_parameters_mask=[]"] + extra
-      )
-      self.assertIs(optimizers.apply_trainable_parameters_mask(base_opt, cfg), base_opt)
-
-    cfg_both = pyconfig.initialize(
-        [
-            "",
-            get_test_config_path(),
-            "model_name=deepseek4.1-flash-mini",
-            "run_name=test_scope_both",
-            "use_multimodal=True",
-            "freeze_vision_encoder_params=True",
-            "trainable_parameters_mask=['.*DeepSeek41VisionProjector_0.*']",
-        ]
-    )
-    wrapped = optimizers.apply_trainable_parameters_mask(base_opt, cfg_both)
-    params = {
-        "vision_encoder": {
-            "DeepSeek41VisionEncoder_0": {"w": jnp.ones((2,))},
-            "DeepSeek41VisionProjector_0": {"w": jnp.ones((2,))},
-        },
-        "decoder": {"w": jnp.ones((2,))},
-    }
-    st = wrapped.init(params)
-    grads = jax.tree_util.tree_map(jnp.ones_like, params)
-    upd, _ = wrapped.update(grads, st, params)
-    self.assertTrue(bool(jnp.all(upd["vision_encoder"]["DeepSeek41VisionEncoder_0"]["w"] == 0)))
-    self.assertTrue(bool(jnp.all(upd["decoder"]["w"] == 0)))
-    self.assertFalse(bool(jnp.all(upd["vision_encoder"]["DeepSeek41VisionProjector_0"]["w"] == 0)))
-
 
 class _WeightDecayModel(nnx.Module):
   """Names follow the Muon rules: `kernel` is a matrix, `scale` is excluded from Muon."""
@@ -2251,6 +2106,81 @@ class UntrainableParamWeightDecayTest(parameterized.TestCase):
   def test_untrainable_paths_is_empty_for_none_and_models_without_them(self):
     self.assertEqual(optimizers.untrainable_paths(None), frozenset())
     self.assertEqual(optimizers.untrainable_paths(nnx.Dict(kernel=nnx.Param(jnp.ones(1)))), frozenset())
+
+
+class _Encoder(nnx.Module):
+  """A tower and a projector, like `VisionEncoder` and `AudioEncoder`."""
+
+  def __init__(self, freeze):
+    self.tower = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
+    self.projector = nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2))))
+
+    if freeze:
+      self.tower = freeze_module(self.tower)
+
+
+class FreezeEncodersTest(parameterized.TestCase):
+  """A frozen encoder makes its tower untrainable, so the optimizer leaves the tower alone."""
+
+  def test_freeze_module_converts_every_param(self):
+    tower = nnx.Dict(layers=nnx.List([nnx.Linear(2, 2, rngs=nnx.Rngs(0))]), stats=nnx.BatchStat(jnp.zeros(2)))
+    tower.scale = nnx.Param(jnp.full(2, 3.0), tag="kept")
+    tower.tied = tower.layers[0].kernel
+
+    frozen = freeze_module(tower)
+
+    self.assertIsInstance(frozen.layers[0].kernel, UntrainableParam)
+    self.assertIsInstance(frozen.layers[0].bias, UntrainableParam)
+    self.assertIs(frozen.tied, frozen.layers[0].kernel)
+    self.assertIs(type(frozen.stats), nnx.BatchStat)
+
+    self.assertIsInstance(frozen.scale, UntrainableParam)
+    self.assertEqual(frozen.scale.get_metadata()["tag"], "kept")
+    np.testing.assert_array_equal(frozen.scale[...], jnp.full(2, 3.0))
+
+  @parameterized.product(freeze=(True, False), wrapped=(False, True))
+  def test_weight_decay_respects_the_encoder_freeze(self, freeze, wrapped):
+    argv = ["", get_test_config_path(), "run_name=test_freeze_encoders", "opt_type=adamw", "adam_weight_decay=0.5"]
+    config = pyconfig.initialize(argv)
+    model = nnx.Dict(vision_encoder=_Encoder(freeze), decoder=nnx.Dict(kernel=nnx.Param(jnp.ones((2, 2)))))
+    # RL wraps the model in TunixMaxTextAdapter, which keeps it under `base`.
+    root = nnx.Dict(base=model) if wrapped else model
+
+    tx = optimizers.get_optimizer(config, lambda step: 1.0, root)
+    optimizer = nnx.Optimizer(root, tx, wrt=nnx.Param)
+    optimizer.update(root, jax.tree_util.tree_map(jnp.zeros_like, nnx.state(root, nnx.Param)))
+
+    def moved(module):
+      return not jnp.array_equal(module.kernel[...], jnp.ones((2, 2)))
+
+    self.assertEqual(moved(model.vision_encoder.tower), not freeze)
+    self.assertTrue(moved(model.vision_encoder.projector))
+    self.assertTrue(moved(model.decoder))
+
+    slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(optimizer))]
+    self.assertEqual(not freeze, bool([s for s in slots if "['tower']" in s]), slots)
+    self.assertTrue([s for s in slots if "['projector']" in s], slots)
+
+  @parameterized.product(
+      encoder=(
+          ("qwen3-omni-30b-a3b", encoders.VisionEncoder, "vision_encoder", "Qwen3OmniMoeVisionEncoder_0"),
+          ("qwen3-omni-30b-a3b", encoders.AudioEncoder, "audio_encoder", "Qwen3OmniAudioEncoder_0"),
+          ("deepseek4.1-flash-mini", encoders.VisionEncoder, "vision_encoder", "DeepSeek41VisionEncoder_0"),
+      ),
+      freeze=(True, False),
+  )
+  def test_flag_makes_only_the_tower_of_a_real_encoder_untrainable(self, encoder, freeze):
+    model_name, encoder_cls, name, tower_name = encoder
+    argv = ["", get_test_config_path(), "run_name=test_freeze_real_encoder", f"model_name={model_name}"]
+    config = pyconfig.initialize(argv + [f"freeze_{name}_params={freeze}", "override_model_config=True"])
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    model = nnx.eval_shape(lambda: nnx.Dict(**{name: encoder_cls(config, mesh, rngs=nnx.Rngs(0))}))
+
+    params = {"/".join(map(str, path)) for path, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))}
+    tower = {path for path in params if path.startswith(f"{name}/{tower_name}/")}
+    self.assertTrue(tower)
+    self.assertTrue(params - tower)
+    self.assertEqual(optimizers.untrainable_paths(model), tower if freeze else frozenset())
 
 
 class SkipStepOnSpikesTest(parameterized.TestCase):
