@@ -35,6 +35,8 @@ sys.path.insert(0, os.path.join(REPO, "checkers"))
 import ltv  # noqa: E402
 from gates import blindness, citations, coverage, hygiene, premise_audit, schema  # noqa: E402
 import mutants  # noqa: E402
+import make_report  # noqa: E402
+import permalinks  # noqa: E402
 import replay  # noqa: E402
 
 
@@ -344,6 +346,27 @@ class ToolsTest(unittest.TestCase):
     self.assertAlmostEqual(replay.clopper_pearson_upper(0, 100), 0.0295, places=3)
     self.assertEqual(replay.unbits(replay.bits(0.1)), 0.1)
     self.assertIn("Float.ofBits", replay.lean_array("a", [1.5]))
+
+  def test_permalinks(self):
+    src = [{"repo": "o/r", "commit": "abc", "path": "src/x/model.py"}]
+    self.assertEqual(
+        permalinks.link_citation("model.py:3-4", src), "https://github.com/o/r/blob/abc/src/x/model.py#L3-L4"
+    )
+    md = permalinks.link_markdown("see `src/x/model.py:7`\n```\nmodel.py:1\n```\n", src)
+    self.assertIn("[src/x/model.py:7](https://github.com/o/r/blob/abc/src/x/model.py#L7)", md)
+    self.assertIn("\nmodel.py:1\n", md)
+
+  def test_make_report_helpers(self):
+    alias_src, names = make_report.alias_file(
+        [{"name": "mlp"}],
+        {"mlp": {"status": "proved", "theorem": "Proofs.mlp_equiv"}},
+        {},
+    )
+    self.assertIn("mlp_equiv", names)
+    self.assertIn("#print axioms Report.mlp_equiv", alias_src)
+    marked = make_report.mark(["def f := MT.a", "  + 1"], ["def f := MTFixed.a", "  + 2"], "diff")
+    self.assertNotIn("-- ◀ diff", marked[0])
+    self.assertIn("-- ◀ diff", marked[1])
 
 
 if __name__ == "__main__":
