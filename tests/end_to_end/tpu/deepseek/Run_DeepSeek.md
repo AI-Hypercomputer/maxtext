@@ -16,7 +16,7 @@
 
 # DeepSeek
 
-DeepSeek is a novel family of open-weights sparse MoE models by DeepSeek AI. The currently supported models are DeepSeek V2-Lite (16B), DeepSeek V3 (671B), DeepSeek R1 (671B), DeepSeek V3.1 (671B), DeepSeek V3.2 (671B), DeepSeek V4-Flash (284B), and DeepSeek V4-Pro (1600B).
+DeepSeek is a novel family of open-weights sparse MoE models by DeepSeek AI. The currently supported models are DeepSeek V2-Lite (16B), DeepSeek V3 (671B), DeepSeek R1 (671B), DeepSeek V3.1 (671B), DeepSeek V3.2 (671B), DeepSeek V4-Flash (284B), DeepSeek V4-Pro (1600B), and DeepSeek V4.1-Flash (749B).
 
 * DeepSeek-V3 features advanced techniques, including Multi-Head Latent Attention (MLA), finer-grained and shared experts, Multi-Token Prediction (MTP), and FP8 mixed precision designed for enhanced efficiency and performance.
 
@@ -27,6 +27,8 @@ DeepSeek is a novel family of open-weights sparse MoE models by DeepSeek AI. The
 * DeepSeek-V3.2 introduces [DeepSeek Sparse Attention](https://arxiv.org/pdf/2512.02556) (DSA), successfully reduces computational complexity while preserving model performance in long-context scenarios.
 
 * DeepSeek V4-Flash (284B) and DeepSeek V4-Pro (1600B) introduce radical architectural shifts, moving to Hybrid Attention (combining Compressed Sparse Attention and Heavily Compressed Attention) and Manifold-Constrained Hyper-Connections (mHC).
+
+* DeepSeek V4.1-Flash (749B total: 748.5B text and 0.49B vision across 40 decoder layers and 32 ViT layers; [`deepseek4.1-flash.yml`](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/deepseek4.1-flash.yml)) combines sliding-window attention (SWA) and compressed sparse attention with a Lightning Indexer, Engram conditional N-gram memory, 4-stream Manifold-Constrained Hyper-Connections (mHC), 384 routed + 1 shared MoE experts, and native multimodal vision input.
 
 **Please note:**
 * To leverage MLA with Flash Attention, ensure you have the latest JAX version.
@@ -46,6 +48,7 @@ Download the Hugging Face weights to your local environment:
 * For V3.2: [deepseek-ai/DeepSeek-V3.2](https://huggingface.co/deepseek-ai/DeepSeek-V3.2)
 * For V4-Flash: [deepseek-ai/DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)
 * For V4-Pro: [deepseek-ai/DeepSeek-V4-Pro](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro)
+* For V4.1-Flash: [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) (skip steps 2–3 below and see [DeepSeek-V4.1-Flash](#deepseek-v41-flash-749b))
 
 #### 2. Dequantize Weights (if in FP8/FP4)
 If downloading the quantized weights, convert them from FP8/FP4 to BF16 using [deepseek_dequantize.py](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/checkpoint_conversion/standalone_scripts/deepseek_dequantize.py) on CPU:  
@@ -586,6 +589,106 @@ Automated checkpoint conversion is handled via [`v4-1600b/1_test_deepseek.sh`](v
 3. **SFT**: `SFT_STEPS` (default 5) steps of `train_sft_native` (`post_train/sft.yml`, `max_target_length=1024`, `opt_type=sgd`) from the scanned checkpoint. Fails unless every step's `loss` is finite and strictly positive.
 4. **Decode**: `maxtext.inference.decode` on `gs://maxtext-deepseek/deepseek4-1600b/2026-10-03/unscanned/0/items`. Fails unless output text satisfies `DECODE_ASSERT`.
 
+## DeepSeek-V4.1-Flash (749B)
+
+DeepSeek V4.1-Flash (`model_name=deepseek4.1-flash`, [`deepseek4.1-flash.yml`](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/deepseek4.1-flash.yml)) supports text and multimodal pre-training and single-shot forward-pass logit verification across 40 decoder layers and a 32-layer vision tower.
+
+### Checkpoint loading and conversion
+
+Unlike DeepSeek-V3 and V4, V4.1-Flash does not need the standalone `deepseek_dequantize.py` script; both streaming SafeTensors loading and `to_maxtext.py` dequantize the release FP8/FP4 block-scaled weights directly.
+
+* **Streaming SafeTensors (recommended for TPU startup):** Pass `source_checkpoint_layout=safetensors_dynamic safetensors_dynamic_streaming=true load_parameters_path=${HF_CKPT_PATH}` directly to training or evaluation scripts (see [`v4.1-flash/2_test_deepseek41_mm.sh`](v4.1-flash/2_test_deepseek41_mm.sh)). `safetensors_dynamic_streaming=true` is required for release checkpoints with `F8_E8M0` block scales: it streams weights a few layers at a time to keep host and HBM memory bounded and avoids an Orbax metadata error on `F8_E8M0` tensors.
+* **Offline CPU conversion:** `src/maxtext/checkpoint_conversion/to_maxtext.py` dequantizes FP8 `32x32` linear weights, FP4 `1x32` expert weights, and FP8 `1x32` Engram table weights directly to BF16 (`--save_dtype=bfloat16`). Because lazy tensor loading is not supported for multimodal checkpoints, pass `--lazy_load_tensors=False` when `use_multimodal=true`:
+
+```sh
+python3 -m maxtext.checkpoint_conversion.to_maxtext \
+    src/maxtext/configs/base.yml \
+    model_name=deepseek4.1-flash \
+    scan_layers=true \
+    base_output_directory=${BASE_OUTPUT_DIRECTORY} \
+    hf_access_token=${HF_TOKEN} \
+    hardware=cpu \
+    skip_jax_distributed_system=True \
+    use_multimodal=true \
+    vision_encoder_block=deepseek41 \
+    --hf_model_path=${HF_CKPT_PATH} \
+    --save_dtype=bfloat16 \
+    --lazy_load_tensors=False
+```
+
+To export back to an unquantized BF16 Hugging Face checkpoint, use `src/maxtext/checkpoint_conversion/to_huggingface.py` (quantized FP8/FP4 export is not supported, so `quantization_config` is stripped on export).
+
+### Multimodal input
+
+Multimodal runs use the `deepseek41` 32-layer ViT and aligner tower (`src/maxtext/models/deepseek41_vision.py`, `src/maxtext/multimodal/processor_deepseek41.py`) configured in `src/maxtext/configs/models/deepseek4.1-flash.yml`:
+
+* **Model flags:** `use_multimodal=true`, `vision_encoder_block=deepseek41`, `ds41_image_token_id=129264`, `dtype_mm=bfloat16` (`float32` for parity checks), and `freeze_vision_encoder_params=true`.
+* **Dynamic patch grids:** For Hugging Face and Grain datasets, `processor_deepseek41.py` plans per-image aspect-preserving patch grids (`image_grids`, `int32[B, N, 2]`, bounded by `ds41_vision_min_pixels=295936` (`544x544`), `ds41_vision_max_n_token=1024`, and `ds41_vision_downsample_ratio=3`). When `image_grids` is omitted (such as with `dataset_type=synthetic`), execution falls back to static `ds41_vision_grid=[39,39]`.
+
+### Multimodal pre-training example
+
+This example runs 20 steps of synthetic multimodal pre-training with streaming SafeTensors loading and activation quantization emulation enabled (`ds41_activation_quant=true`, which defaults to `false` in `deepseek4.1-flash.yml` and requires the dense non-dropping MoE path: `sparse_matmul=false capacity_factor=-1`):
+
+```sh
+python3 -m maxtext.trainers.pre_train.train \
+    src/maxtext/configs/base.yml \
+    base_output_directory=${BASE_OUTPUT_DIRECTORY} \
+    run_name=ds41_mm_pretrain \
+    model_name=deepseek4.1-flash \
+    override_model_config=true \
+    load_parameters_path=${HF_CKPT_PATH} \
+    source_checkpoint_layout=safetensors_dynamic \
+    safetensors_dynamic_streaming=true \
+    scan_layers=true \
+    dtype=bfloat16 \
+    weight_dtype=bfloat16 \
+    dtype_mm=bfloat16 \
+    matmul_precision=default \
+    remat_policy=full \
+    ds41_activation_quant=true \
+    ici_fsdp_parallelism=-1 \
+    ici_expert_parallelism=16 \
+    sparse_matmul=false \
+    capacity_factor=-1 \
+    opt_type=adamw \
+    enable_checkpointing=false \
+    save_checkpoint_on_completion=false \
+    steps=20 \
+    max_target_length=512 \
+    per_device_batch_size=0.125 \
+    use_multimodal=true \
+    vision_encoder_block=deepseek41 \
+    freeze_vision_encoder_params=true \
+    dataset_type=synthetic \
+    max_num_images_per_example=1 \
+    ds41_vision_grid='[39,39]' \
+    indexer_sparse_training=true \
+    indexer_loss_scaling_factor=0.0
+```
+
+### End-to-end test stages and measured TPU v7x results
+
+[`v4.1-flash/2_test_deepseek41_mm.sh`](v4.1-flash/2_test_deepseek41_mm.sh) runs three comma-separated `STAGES` (`scanned_logits,unscanned_logits,train_e2e`). The two logit stages check forward-pass parity against [`v4.1-flash/thresholds.json`](v4.1-flash/thresholds.json) using `tests/utils/deepseek_v41/logit_runner.py` with teacher-forced MoE/indexer routing replay (`tests/utils/deepseek_v41_frozen_topk.py`) on multimodal prompts:
+
+1. **`scanned_logits`** (`scan_layers=true`, `max_target_length=1024`, `dtype=float32`, `dtype_mm=float32`, `matmul_precision=highest`, `ds41_activation_quant=false`): checks three short text prompts (`max_kl <= 2e-7`, `10/10` top-10 token match) and four multimodal prompts on text-token positions (`max_kl <= 0.025` for three short prompts `L1`–`L3` up to 512 tokens; `<= 0.05` for the ~900-token 4-image prompt `L4`; `10/10` top-10 match). Set `ENABLE_LONG_TEXT_GATE=1` to also gate the 462-token long-text prompt.
+2. **`unscanned_logits`** (`scan_layers=false`): runs the same short-text, optional long-text (`ENABLE_LONG_TEXT_GATE=1`), and four multimodal parity checks on unscanned layers.
+3. **`train_e2e`** (`TRAIN_STEPS=20`, `scan_layers=true`, `dtype=bfloat16`, `dtype_mm=bfloat16`, `ds41_activation_quant=true`, `sparse_matmul=false`, `capacity_factor=-1`, `opt_type=adamw`, `remat_policy=full`, `max_target_length=512`, `per_device_batch_size=0.125`): fails unless all 20 steps record finite, strictly positive `learning/loss`.
+
+Measured results on 64 dual-core TPU v7x chips (`tpu7x-128`, 128 TensorCores, `4x4x4` topology, 16 hosts):
+
+| Stage | Status | Key Measured Results | Cloud Logging |
+|---|---|---|---|
+| `scanned_logits` | PASS | `7/7` gated prompts (3 short text + 4 multimodal; 462-token prompt skipped with default `ENABLE_LONG_TEXT_GATE=0`): short text max KL `1.017e-11`, `1.681e-11`, `1.879e-11` (`10/10` top-10); multimodal prompts `L1`–`L4` text-position max KL `9.654e-09`, `1.259e-09`, `3.135e-10`, `8.394e-09` (`1.0` top-1 agreement, `10/10` top-10) | [Log](https://cloudlogging.app.goo.gl/ABw4S7t5YpQUvaz57) |
+| `unscanned_logits` | PASS | `7/7` gated prompts (3 short text + 4 multimodal; 462-token prompt skipped with default `ENABLE_LONG_TEXT_GATE=0`): short text max KL `1.541e-11`, `1.058e-11`, `1.807e-11` (`10/10` top-10); multimodal prompts `L1`–`L4` text-position max KL `9.048e-09`, `1.441e-09`, `3.261e-10`, `8.456e-09` (`1.0` top-1 agreement, `10/10` top-10) | [Log](https://cloudlogging.app.goo.gl/5JkVU4bLjPqqFK36A) |
+| `train_e2e` | PASS | `20/20` finite steps; total loss `14.230709 -> 11.297098` (`lm_loss` `14.221397 -> 11.287199`, `moe_lb_loss` `0.009311 -> 0.009899`); `0.000000` MoE dropped-token fraction; `35.65 / 94.74 GiB` post-init HBM (`37.63%`); `~3.06 s/step` | [Log](https://cloudlogging.app.goo.gl/Tbwo4gdH8TpaEs4JA) |
+
+### Known limitations
+
+* **Autoregressive decode not implemented:** DeepSeek V4.1-Flash supports training and single-shot prefill only (no KV cache yet); `src/maxtext/layers/nnx_decoders.py` raises `NotImplementedError` for autoregressive decode or chunked prefill.
+* **Long context (`>= 32K`) untested:** Multi-host training and forward-logit parity at sequence lengths `>= 32768` (including `ici_tensor_parallelism > 1` and `ici_context_parallelism > 1`) have not yet been verified.
+* **Sequence packing unsupported:** `packing=false` is enforced in `src/maxtext/configs/models/deepseek4.1-flash.yml` and validated in `src/maxtext/configs/types.py`.
+* **Multi-Token Prediction (MTP) draft layers not included:** MTP (`mtp.*`) draft layers are not included in `deepseek4.1-flash.yml` yet.
+
 ## MLA Optimization
 
 To optimize Multi-Head Latent Attention (MLA) performance, you can enable sliced projections.
@@ -609,4 +712,4 @@ To optimize YaRN Rotary Position Embedding (RoPE) performance, you can enable pa
   * General dense matmul implementation with flag `sparse_matmul=False capacity_factor=-1`.
 * Dropping implementation with flag `sparse_matmul=False` and reasonable `capacity_factor`, commonly used from 1 to 1.25.
 
-See more examples in scripts for [V2-Lite](v2-16b), [V3](v3-671b), [V3.2](v3.2-671b), [V4](v4-284b), and [V4-Pro](v4-1600b).
+See more examples in scripts for [V2-Lite](v2-16b), [V3](v3-671b), [V3.2](v3.2-671b), [V4](v4-284b), [V4-Pro](v4-1600b), and [V4.1-Flash](v4.1-flash).
