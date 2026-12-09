@@ -172,7 +172,8 @@ class FixedRandomRouterTest(unittest.TestCase):
     gate = moe.GateLogit(in_features_shape=4, out_features_shape=8, model_name="test", mesh=None, rngs=nnx.Rngs(0))
     layer = SimpleNamespace(
         config=cfg,
-        quant=SimpleNamespace(get_moe_block_quantizer_sets=lambda *a, **k: (None, None)),
+        wi_scale=None,
+        wo_scale=None,
         is_hash_routing=False,
         use_gate_bias=False,
         mesh=SimpleNamespace(shape={"fsdp": 1, "expert": 1}),
@@ -190,6 +191,12 @@ class FixedRandomRouterTest(unittest.TestCase):
     layer.get_topk = functools.partial(moe.RoutedMoE.get_topk, layer)
     inputs = jnp.ones((2, 3, 4))
     backend = mock.Mock(return_value=(inputs, None, jnp.int32(6), None))
+    created_sets = []
+
+    def fake_quantizer_set(*unused_args, **unused_kwargs):
+      created_sets.append(object())
+      return created_sets[-1]
+
     te_moe = SimpleNamespace(moe=backend, RouterComputationInfo=SimpleNamespace, RoutingMapInfo=SimpleNamespace)
     modules = {
         "transformer_engine": mock.MagicMock(),
@@ -201,10 +208,22 @@ class FixedRandomRouterTest(unittest.TestCase):
         mock.patch.object(moe, "_get_te_moe_checkpoint_kwargs", return_value={}),
         mock.patch.object(moe, "_get_te_moe_weight_layout_kwargs", return_value={}),
         mock.patch.object(moe.max_utils, "get_te_moe_recv_capacity_per_rank", return_value=64),
+        # Patch the TE-importing singular method so the real (static) get_moe_block_quantizer_sets runs without TE.
+        mock.patch.object(
+            quantizations.TransformerEngineQuantization, "get_moe_block_quantizer_set", side_effect=fake_quantizer_set
+        ) as get_set,
     ):
       args = (layer, inputs, None, None, None, None, None, None)
       result = moe.RoutedMoE._te_moe_block(*args)  # pylint: disable=protected-access
       np.testing.assert_array_equal(result[0], inputs)
+      # The quantizer sets come from te_gmm_quantization alone; the layer has no `quant` attribute at all.
+      # With 8 experts, fsdp=1 and no data axis, token and expert group counts are both 8.
+      expected_call = mock.call("te_no_quant", n_token_groups=8, n_expert_groups=8)
+      self.assertEqual(get_set.call_args_list, [expected_call, expected_call])
+      # FC1 and FC2 get independent sets, and both reach the TE backend in that order.
+      fc1_set, fc2_set = backend.call_args.kwargs["quantizer_sets"]
+      self.assertIs(fc1_set, created_sets[0])
+      self.assertIs(fc2_set, created_sets[1])
       info = backend.call_args.kwargs["router_info"]
       expected_weights, expected_indices = layer.get_topk(*gate(inputs, routing_key=layer.fixed_routing_key[...]))
       np.testing.assert_array_equal(info.routing_indices, expected_indices)
@@ -218,6 +237,19 @@ class FixedRandomRouterTest(unittest.TestCase):
           with self.assertRaisesRegex(ImportError, "RoutingMapInfo"):
             moe.RoutedMoE._te_moe_block(*args)  # pylint: disable=protected-access
           setattr(te_moe, missing, saved)
+
+      cfg.te_gmm_quantization = ""
+      with self.assertRaisesRegex(ValueError, "requires te_gmm_quantization"):
+        moe.RoutedMoE._te_moe_block(*args)  # pylint: disable=protected-access
+      cfg.te_gmm_quantization = "te_no_quant"
+
+      # FP8 expert weights carry separate scales that the TE branch would silently ignore.
+      for scale_name in ("wi_scale", "wo_scale"):
+        with self.subTest(fp8_expert_scale=scale_name):
+          setattr(layer, scale_name, nnx.Param(jnp.ones((8,))))
+          with self.assertRaisesRegex(ValueError, "FP8 expert weights with separate scales"):
+            moe.RoutedMoE._te_moe_block(*args)  # pylint: disable=protected-access
+          setattr(layer, scale_name, None)
 
   def test_rejects_forced_expert_indices(self):
     layer = SimpleNamespace(config=SimpleNamespace(dtype=jnp.float32, te_moe_block=True, use_random_routing=True))

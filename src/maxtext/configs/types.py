@@ -9361,6 +9361,25 @@ class MaxTextConfig(
             "te_gmm_quantization must be specified when te_moe_block=True. "
             "te_gmm_quantization=te_no_quant is supported for BF16."
         )
+      # The TE MoE block takes plain (BF16) expert weights and quantizes them itself via te_gmm_quantization, so
+      # settings that quantize or rescale the experts elsewhere are rejected instead of being silently ignored.
+      if self.te_moe_block and self.fp8_moe_fake_quant:
+        raise ValueError("te_moe_block=True does not support fp8_moe_fake_quant.")
+      if self.te_moe_block and self.use_qwix_quantization and self.quantization:
+        raise ValueError(
+            "te_moe_block=True does not support use_qwix_quantization=True with quantization set. Qwix runs its "
+            "dummy forward pass before the TE MoE EP bootstrap; set use_qwix_quantization=False or quantization=''."
+        )
+      if (
+          self.te_moe_block
+          and self.te_gmm_quantization == TEGroupedGemmQuantizationType.TE_MXFP8
+          and is_module_unquantized(self, "routed_experts")
+      ):
+        raise ValueError(
+            "te_moe_block=True with te_gmm_quantization=te_mxfp8 quantizes the routed experts, which conflicts "
+            "with routed_experts in unquantized_modules. Remove routed_experts from unquantized_modules or use "
+            "te_gmm_quantization=te_no_quant."
+        )
       if self.model_name.startswith("deepseek4") and self.first_num_hash_layers > 0 and self.use_ring_of_experts:
         raise ValueError("DeepSeek V4 hash routing is currently not supported with ring of experts.")
       self.validate_ragged_buffer_factor()
