@@ -54,6 +54,14 @@ import optax
 import pytest
 
 _ALL_GATHER_OP_RE = re.compile(r"\ball-gather(?:-start)?\(")
+_ALL_TO_ALL_OP_RE = re.compile(r"(?<![\w-])all-to-all(?:-start)?\(")
+_RAGGED_ALL_TO_ALL_OP_RE = re.compile(r"(?<![\w-])ragged-all-to-all(?:-start)?\(")
+
+
+def _nan_empty(shape, dtype, **kwargs):
+  """Stand-in for `jax.lax.empty` that makes uninitialized memory visible as NaN."""
+  del kwargs
+  return jnp.full(shape, jnp.nan, dtype=dtype)
 
 
 def _make_routing_inputs(
@@ -2237,6 +2245,291 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
       for g_got, g_ref in zip(got_grads, ref_grads):
         np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=tol, atol=tol)
 
+  @staticmethod
+  def _fake_gmm_f(
+      *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+  ):
+    """CPU `ragged_dot` stand-in matching `gmm_v2` signature."""
+    del rhs_scale, tile_info, maybe_quantize_lhs
+    rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
+    return jax.lax.ragged_dot(lhs, rhs_eff, group_sizes, preferred_element_type=jnp.float32).astype(
+        preferred_element_type
+    )
+
+  @staticmethod
+  def _fake_tgmm_f(
+      *,
+      lhs,
+      rhs,
+      group_sizes,
+      num_actual_groups=None,
+      rhs_scale=None,
+      precision=None,
+      preferred_element_type,
+      tile_info,
+  ):
+    """CPU `ragged_dot` VJP stand-in matching `tgmm_v2` signature."""
+    del rhs_scale, precision, tile_info
+    num_groups = group_sizes.shape[0] if num_actual_groups is None else num_actual_groups
+    _, vjp_fn = jax.vjp(
+        lambda r_w: jax.lax.ragged_dot(lhs, r_w, group_sizes, preferred_element_type=jnp.float32),
+        jnp.zeros((num_groups, lhs.shape[1], rhs.shape[1]), dtype=lhs.dtype),
+    )
+    (drhs,) = vjp_fn(rhs.astype(jnp.float32))
+    return drhs.astype(preferred_element_type)
+
+  def _check_ep_ragged_exchange_nan_empty(self, mesh, *, embed: int, dtype):
+    """Verifies direct `_ep_ragged_exchange` fwd+bwd under `check_vma=True` and `_nan_empty`."""
+    counts_d = jax.device_put(
+        jnp.array([[1, 2, 0, 1], [0, 2, 1, 0], [2, 0, 1, 1], [1, 1, 1, 0]], dtype=jnp.int32),
+        NamedSharding(mesh, P()),
+    )
+    ex_in = jax.device_put(
+        jax.random.normal(jax.random.key(104), (4 * 4, embed), dtype=dtype),
+        NamedSharding(mesh, P("expert", None)),
+    )
+    ex_cot = jax.device_put(
+        jax.random.normal(jax.random.key(105), (4 * 6, embed), dtype=dtype),
+        NamedSharding(mesh, P("expert", None)),
+    )
+    self.assertEqual(
+        m3_moe._can_tile_ra2a_3d(ex_in),  # pylint: disable=protected-access
+        embed % 1024 == 0 and jnp.dtype(dtype).itemsize >= 2,
+    )
+
+    def _fake_ra2a_f(operand, output, in_off, send_sz, out_off, recv_sz, *, axis_name):
+      return _cpu_ragged_all_to_all_ref(operand, output, in_off, send_sz, out_off, recv_sz, axis_name=axis_name)
+
+    def _make_exchange_fn(is_tpu: bool):
+      @jax.jit
+      @functools.partial(
+          jax.shard_map,
+          mesh=mesh,
+          in_specs=(P("expert", None), P("expert", None), P()),
+          out_specs=(P("expert", None), P("expert", None)),
+          check_vma=True,
+      )
+      def _run(x_loc, cot_loc, c_mat):
+        ep_id = jax.lax.axis_index("expert")
+        y, vjp_fn = jax.vjp(
+            lambda a: m3_moe._ep_ragged_exchange(  # pylint: disable=protected-access
+                a, 6, c_mat, ep_id, "expert", is_tpu=is_tpu, zero_unwritten_fwd=True, zero_unwritten_bwd=True
+            ),
+            x_loc,
+        )
+        (dx,) = vjp_fn(cot_loc)
+        return y, dx
+
+      return _run
+
+    with jax.set_mesh(mesh):
+      with (
+          mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=_fake_ra2a_f),
+          mock.patch.object(jax.lax, "empty", side_effect=_nan_empty) as empty_spy,
+      ):
+        ex_y, ex_dx = _make_exchange_fn(True)(ex_in, ex_cot, counts_d)
+      self.assertGreater(empty_spy.call_count, 0)
+      ref_y, ref_dx = _make_exchange_fn(False)(ex_in, ex_cot, counts_d)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(ex_y))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(ex_dx))))
+    np.testing.assert_array_equal(np.asarray(ex_y), np.asarray(ref_y))
+    np.testing.assert_array_equal(np.asarray(ex_dx), np.asarray(ref_dx))
+
+  def _run_ep_dispatch_round_nan_empty_bundle(
+      self,
+      mesh,
+      *,
+      embed: int,
+      dtype,
+      executors: tuple[m3_moe.MoEExecutor, ...],
+      check_cpu_ref: bool = False,
+  ):
+    """Runs bundled dropless, capped-overflow, and bounded-overflow `_ep_dispatch_round` checks under `_nan_empty`."""
+    sharding = DefaultSharding()
+    num_experts, top_k, mlp = 8, 2, 8
+    x = jax.random.normal(jax.random.key(101), (4, 3, embed), dtype=dtype)
+    weights = jax.nn.softmax(jax.random.normal(jax.random.key(102), (4, 3, top_k), dtype=jnp.float32), axis=-1).astype(
+        dtype
+    )
+    # Include `-1` masked slots and heavy rank-0 skew so overflow drops/rounds and 0-recv ranks occur.
+    indices = jnp.array(
+        [
+            [[-1, -1], [0, 1], [0, 2]],
+            [[0, 1], [0, 3], [0, 4]],
+            [[0, 2], [0, 5], [0, 6]],
+            [[0, 1], [1, 7], [-1, 2]],
+        ],
+        dtype=jnp.int32,
+    )
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=num_experts, embed=embed, mlp=mlp, dtype=dtype, seed=103)
+    w_gu = jnp.stack([wi_0, wi_1], axis=2)
+    cotangent = jax.random.normal(jax.random.key(106), x.shape, dtype=jnp.float32)
+
+    sort_calls = {"count": 0}
+
+    def _fake_sort_f(operand, indices_perm, num_valid=None):
+      sort_calls["count"] += 1
+      out = m3_moe._permute_rows(operand, indices_perm)  # pylint: disable=protected-access
+      if num_valid is not None:
+        out = jnp.where((jnp.arange(operand.shape[0], dtype=jnp.int32) < num_valid)[:, None], out, 0)
+      return out
+
+    def _fake_ra2a_f(operand, output, in_off, send_sz, out_off, recv_sz, *, axis_name):
+      return _cpu_ragged_all_to_all_ref(operand, output, in_off, send_sz, out_off, recv_sz, axis_name=axis_name)
+
+    expect_ragged_sort = any(ex.use_ragged_sort for ex in executors)
+
+    with jax.set_mesh(mesh):
+      tok_s = NamedSharding(mesh, sharding("tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION))
+      rk_s = NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+      gu_s = NamedSharding(mesh, sharding("gate_up_proj", ("experts", "expert_embed", None, "expert_mlp")))
+      dn_s = NamedSharding(mesh, sharding("down_proj", ("experts", "expert_mlp", "expert_embed")))
+      x_d = jax.device_put(x, tok_s)
+      w_d = jax.device_put(weights, rk_s)
+      idx_d = jax.device_put(indices, rk_s)
+      cot_d = jax.device_put(cotangent, tok_s)
+      gu_d = jax.device_put(w_gu, gu_s)
+      dn_d = jax.device_put(wo, dn_s)
+
+      def _run_bundle():
+        def _loss_all(xi, wi, gui, dni):
+          outs = [m3_moe.routed_experts_fused(xi, wi, idx_d, gui, dni, executor=ex) for ex in executors]
+          loss = sum(jnp.mean(jnp.sum(o.astype(jnp.float32) * cot_d, axis=-1)) for o in outs)
+          return loss, outs
+
+        return jax.jit(jax.value_and_grad(_loss_all, argnums=(0, 1, 2, 3), has_aux=True))(x_d, w_d, gu_d, dn_d)
+
+      with (
+          mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+          mock.patch.object(m3_moe, "_can_use_sparsecore_ragged_sort", return_value=expect_ragged_sort),
+          mock.patch.object(gmm_v2, "gmm_v2", side_effect=self._fake_gmm_f),
+          mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=self._fake_tgmm_f),
+          mock.patch.object(ragged_sort, "a2a_ragged_sort", side_effect=_fake_sort_f),
+          mock.patch.object(ragged_sort, "a2a_ragged_unsort", side_effect=_fake_sort_f),
+          mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=_fake_ra2a_f),
+      ):
+        (_, ref_tpu_outs), ref_tpu_grads = _run_bundle()
+
+      sort_calls["count"] = 0
+      with (
+          mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+          mock.patch.object(m3_moe, "_can_use_sparsecore_ragged_sort", return_value=expect_ragged_sort),
+          mock.patch.object(gmm_v2, "gmm_v2", side_effect=self._fake_gmm_f),
+          mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=self._fake_tgmm_f),
+          mock.patch.object(ragged_sort, "a2a_ragged_sort", side_effect=_fake_sort_f),
+          mock.patch.object(ragged_sort, "a2a_ragged_unsort", side_effect=_fake_sort_f),
+          mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=_fake_ra2a_f),
+          mock.patch.object(jax.lax, "empty", side_effect=_nan_empty) as empty_spy,
+      ):
+        (_, got_outs), got_grads = _run_bundle()
+      self.assertGreater(empty_spy.call_count, 0)
+      if expect_ragged_sort:
+        self.assertGreater(sort_calls["count"], 0)
+
+      for idx_mode, (got_y, ref_y) in enumerate(zip(got_outs, ref_tpu_outs)):
+        self.assertTrue(bool(jnp.all(jnp.isfinite(got_y))), msg=f"NaN output at mode {idx_mode}")
+        np.testing.assert_array_equal(np.asarray(got_y), np.asarray(ref_y))
+      for i, (g_got, g_tpu) in enumerate(zip(got_grads, ref_tpu_grads)):
+        self.assertTrue(bool(jnp.all(jnp.isfinite(g_got))), msg=f"NaN grad[{i}]")
+        np.testing.assert_array_equal(np.asarray(g_got), np.asarray(g_tpu))
+
+      tol = 2e-2 if dtype == jnp.bfloat16 else 1e-4
+      dense_y = jax.jit(lambda xi, wi, gui, dni: m3_moe.DENSE.fused(xi, wi, idx_d, gui, dni))(x, weights, w_gu, wo)
+      np.testing.assert_allclose(np.asarray(got_outs[0]), np.asarray(dense_y), rtol=tol, atol=tol)
+      np.testing.assert_allclose(np.asarray(got_outs[2]), np.asarray(dense_y), rtol=tol, atol=tol)
+      # Negative control: capped overflow mode (`rbf=0.5`) actually drops tokens relative to dense.
+      self.assertGreater(
+          float(np.max(np.abs(np.asarray(got_outs[1], dtype=np.float32) - np.asarray(dense_y, dtype=np.float32)))),
+          1e-2,
+      )
+
+      if check_cpu_ref:
+        with (
+            mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=False),
+            mock.patch.object(gmm_v2, "gmm_v2", side_effect=self._fake_gmm_f),
+            mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=self._fake_tgmm_f),
+        ):
+          (_, ref_cpu_outs), ref_cpu_grads = _run_bundle()
+        for got_y, cpu_y in zip(got_outs, ref_cpu_outs):
+          np.testing.assert_array_equal(np.asarray(got_y), np.asarray(cpu_y))
+        for g_got, g_cpu in zip(got_grads, ref_cpu_grads):
+          np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_cpu), rtol=5e-2, atol=1e-3)
+
+  def test_ep_dispatch_round_nan_empty_dropless_overflow_and_masked_tokens(self):
+    """Fast PR NaN-safety check for `_ep_ragged_exchange` (`check_vma=True`, rank-3) and `_ep_dispatch_round`."""
+    n = jax.device_count()
+    if n < 4:
+      self.skipTest(f"Requires >= 4 devices; got {n}.")
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    self._check_ep_ragged_exchange_nan_empty(mesh, embed=1024, dtype=jnp.bfloat16)
+    self._check_ep_ragged_exchange_nan_empty(mesh, embed=16, dtype=jnp.float32)
+    executors = (
+        m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=False,
+            ragged_buffer_factor=-1.0,
+            dropless_buffer_factor=0.0,
+        ),
+        m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=True,
+            ragged_buffer_factor=0.5,
+            dropless_buffer_factor=0.0,
+        ),
+        m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=True,
+            ragged_buffer_factor=-1.0,
+            dropless_buffer_factor=1.5,
+        ),
+    )
+    self._run_ep_dispatch_round_nan_empty_bundle(mesh, embed=16, dtype=jnp.float32, executors=executors)
+
+  @parameterized.named_parameters(
+      ("xla_sort_d1024_bf16", False, 1024, jnp.bfloat16),
+      ("ragged_sort_d1024_bf16", True, 1024, jnp.bfloat16),
+  )
+  @pytest.mark.scheduled_only
+  def test_ep_dispatch_round_nan_empty_d1024_scheduled(self, use_ragged_sort, embed, dtype):
+    """Scheduled: `d=1024` bf16 `_ep_dispatch_round` NaN-safety + CPU parity across dropless and overflow."""
+    n = jax.device_count()
+    if n < 4:
+      self.skipTest(f"Requires >= 4 devices; got {n}.")
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    executors = (
+        m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=use_ragged_sort,
+            ragged_buffer_factor=-1.0,
+            dropless_buffer_factor=0.0,
+        ),
+        m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=use_ragged_sort,
+            ragged_buffer_factor=0.5,
+            dropless_buffer_factor=0.0,
+        ),
+        m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=use_ragged_sort,
+            ragged_buffer_factor=-1.0,
+            dropless_buffer_factor=0.5,
+        ),
+    )
+    self._run_ep_dispatch_round_nan_empty_bundle(mesh, embed=embed, dtype=dtype, executors=executors, check_cpu_ref=True)
+
 
 @pytest.mark.tpu_only
 class TPUExecutionParityTest(parameterized.TestCase):
@@ -2401,6 +2694,191 @@ class TPUExecutionParityTest(parameterized.TestCase):
     self.assertGreater(
         float(np.max(np.abs(np.asarray(pert_out, dtype=np.float32) - np.asarray(ref_out, dtype=np.float32)))), 1e-2
     )
+
+  @parameterized.named_parameters(
+      ("dispatch_mode_d1024_bf16_rank3", 1024, jnp.bfloat16, False, True, True),
+      ("combine_mode_d1024_bf16_rank3", 1024, jnp.bfloat16, False, False, True),
+      ("masked_mode_d1024_bf16_rank3", 1024, jnp.bfloat16, True, True, True),
+      ("fallback_d640_bf16_rank2", 640, jnp.bfloat16, True, True, False),
+  )
+  def test_tpu_ep_ragged_exchange_hlo_zero_a2a_and_no_entry_buffer_broadcast(
+      self, d_dim, dtype, zero_fwd, zero_bwd, expect_rank3
+  ):
+    """Verifies 0 `all-to-all` ops, 0 standalone ENTRY buffer-sized `broadcast` ops, and rank-3 HLO tiling."""
+    devices = jax.devices()[:4]
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=devices)
+    m_in, m_out = 32, 64
+    counts = jnp.array(
+        [[4, 6, 2, 4], [2, 8, 4, 2], [6, 2, 4, 4], [4, 4, 2, 8]],
+        dtype=jnp.int32,
+    )
+    x = jax.random.normal(jax.random.key(201), (4 * m_in, d_dim), dtype=dtype)
+    cot = jax.random.normal(jax.random.key(202), (4 * m_out, d_dim), dtype=dtype)
+
+    with jax.set_mesh(mesh):
+      x_d = jax.device_put(x, NamedSharding(mesh, P("expert", None)))
+      cot_d = jax.device_put(cot, NamedSharding(mesh, P("expert", None)))
+      c_d = jax.device_put(counts, NamedSharding(mesh, P()))
+
+      @jax.jit
+      @functools.partial(
+          jax.shard_map,
+          mesh=mesh,
+          in_specs=(P("expert", None), P("expert", None), P()),
+          out_specs=(P("expert", None), P("expert", None)),
+          check_vma=True,
+      )
+      def run_exchange(x_loc, cot_loc, c_mat):
+        ep_id = jax.lax.axis_index("expert")
+        y, vjp_fn = jax.vjp(
+            lambda a: m3_moe._ep_ragged_exchange(  # pylint: disable=protected-access
+                a,
+                m_out,
+                c_mat,
+                ep_id,
+                "expert",
+                is_tpu=True,
+                zero_unwritten_fwd=zero_fwd,
+                zero_unwritten_bwd=zero_bwd,
+            ),
+            x_loc,
+        )
+        (dx,) = vjp_fn(cot_loc)
+        return y, dx
+
+      compiled = run_exchange.lower(x_d, cot_d, c_d).compile()
+      hlo = compiled.as_text()
+
+      a2a_lines = [ln.strip() for ln in hlo.splitlines() if "=" in ln and _ALL_TO_ALL_OP_RE.search(ln.split("=", 1)[1])]
+      self.assertEmpty(a2a_lines, f"Expected 0 non-ragged all-to-all ops, got: {a2a_lines}")
+
+      ra2a_lines = [
+          ln.strip() for ln in hlo.splitlines() if "=" in ln and _RAGGED_ALL_TO_ALL_OP_RE.search(ln.split("=", 1)[1])
+      ]
+      self.assertGreaterEqual(len(ra2a_lines), 2, f"Expected fwd+bwd ragged-all-to-all ops, got: {ra2a_lines}")
+      if expect_rank3:
+        expected_lanes = f",{d_dim // 128},128]"
+        self.assertTrue(
+            all(expected_lanes in ln for ln in ra2a_lines),
+            f"Expected rank-3 shape ending in {expected_lanes} in {ra2a_lines}",
+        )
+      else:
+        not_expected = f",{d_dim // 128},128]"
+        self.assertFalse(any(not_expected in ln for ln in ra2a_lines))
+
+      # Inspect ENTRY block for any standalone buffer-sized `broadcast(`.
+      entry_lines = []
+      in_entry = False
+      for ln in hlo.splitlines():
+        if ln.startswith("ENTRY "):
+          in_entry = True
+        if in_entry:
+          entry_lines.append(ln)
+          if ln.strip() == "}":
+            break
+      self.assertNotEmpty(entry_lines, "Could not locate ENTRY computation in HLO.")
+
+      min_buf_elems = min(m_in, m_out) * d_dim
+      bad_bcasts = []
+      for ln in entry_lines:
+        if "=" not in ln:
+          continue
+        lhs, rhs = ln.split("=", 1)
+        if re.search(r"\bbroadcast\(", rhs):
+          m = re.search(r"\[([\d,]+)\]", lhs)
+          if m:
+            elems = math.prod(int(dim) for dim in m.group(1).split(","))
+            if elems >= min_buf_elems:
+              bad_bcasts.append(ln.strip())
+      self.assertEmpty(bad_bcasts, f"Found standalone ENTRY buffer-sized broadcasts: {bad_bcasts}")
+
+      if zero_fwd and zero_bwd:
+
+        @jax.jit
+        @functools.partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(P("expert", None), P("expert", None), P()),
+            out_specs=(P("expert", None), P("expert", None)),
+            check_vma=True,
+        )
+        def run_ref(x_loc, cot_loc, c_mat):
+          ep_id = jax.lax.axis_index("expert")
+          y, vjp_fn = jax.vjp(
+              lambda a: m3_moe._ep_ragged_exchange(  # pylint: disable=protected-access
+                  a, m_out, c_mat, ep_id, "expert", is_tpu=False
+              ),
+              x_loc,
+          )
+          (dx,) = vjp_fn(cot_loc)
+          return y, dx
+
+        got_y, got_dx = compiled(x_d, cot_d, c_d)
+        ref_y, ref_dx = run_ref(x_d, cot_d, c_d)
+        np.testing.assert_array_equal(np.asarray(got_y), np.asarray(ref_y))
+        np.testing.assert_array_equal(np.asarray(got_dx), np.asarray(ref_dx))
+
+  @parameterized.named_parameters(
+      ("xla_sort_d1024_bf16", False, 1024, jnp.bfloat16),
+      ("ragged_sort_d2048_bf16", True, 2048, jnp.bfloat16),
+  )
+  def test_tpu_ep_dispatch_round_nan_empty_fwd_and_bwd(self, use_ragged_sort, embed, dtype):
+    """Verifies real TPU `_ep_dispatch_round` fwd+bwd under `_nan_empty` (dropless, overflow, and masked tokens)."""
+    devices = jax.devices()[:4]
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=devices)
+    sharding = DefaultSharding()
+    num_experts, top_k, mlp = 8, 2, 128
+
+    x, weights, indices, _ = _make_routing_inputs(
+        batch=4, length=8, embed=embed, num_experts=num_experts, top_k=top_k, dtype=dtype, seed=211
+    )
+    indices = indices.at[0, :4, :].set(-1)
+    indices = indices.at[1, :, 0].set(0)
+    indices = indices.at[2, :, 0].set(0)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=num_experts, embed=embed, mlp=mlp, dtype=dtype, seed=212)
+    w_gu = jnp.stack([wi_0, wi_1], axis=2)
+    cotangent = jax.random.normal(jax.random.key(213), x.shape, dtype=jnp.float32)
+
+    with jax.set_mesh(mesh):
+      tok_s = NamedSharding(mesh, sharding("tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION))
+      rk_s = NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+      gu_s = NamedSharding(mesh, sharding("gate_up_proj", ("experts", "expert_embed", None, "expert_mlp")))
+      dn_s = NamedSharding(mesh, sharding("down_proj", ("experts", "expert_mlp", "expert_embed")))
+      x_d = jax.device_put(x, tok_s)
+      w_d = jax.device_put(weights, rk_s)
+      idx_d = jax.device_put(indices, rk_s)
+      cot_d = jax.device_put(cotangent, tok_s)
+      gu_d = jax.device_put(w_gu, gu_s)
+      dn_d = jax.device_put(wo, dn_s)
+
+      for rbf, dbf in ((-1.0, 0.0), (0.5, 0.0), (-1.0, 0.5)):
+        ex = m3_moe.MoEExecutor(
+            kind="gmm_v2",
+            batch=("data", "fsdp", "expert"),
+            experts="expert",
+            use_ragged_sort=use_ragged_sort,
+            ragged_buffer_factor=rbf,
+            dropless_buffer_factor=dbf,
+        )
+
+        def _loss(xi, wi, gui, dni, executor=ex):
+          y = m3_moe.routed_experts_fused(xi, wi, idx_d, gui, dni, executor=executor)
+          return jnp.mean(jnp.sum(y.astype(jnp.float32) * cot_d, axis=-1)), y
+
+        (_, ref_y), ref_grads = jax.jit(jax.value_and_grad(_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+            x_d, w_d, gu_d, dn_d
+        )
+        with mock.patch.object(jax.lax, "empty", side_effect=_nan_empty) as empty_spy:
+          (_, got_y), got_grads = jax.jit(jax.value_and_grad(_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+              x_d, w_d, gu_d, dn_d
+          )
+        self.assertGreater(empty_spy.call_count, 0)
+
+        self.assertTrue(bool(jnp.all(jnp.isfinite(got_y))), msg=f"NaN TPU output for rbf={rbf}, dbf={dbf}")
+        np.testing.assert_array_equal(np.asarray(got_y), np.asarray(ref_y))
+        for i, (g_got, g_ref) in enumerate(zip(got_grads, ref_grads)):
+          self.assertTrue(bool(jnp.all(jnp.isfinite(g_got))), msg=f"NaN TPU grad[{i}] for rbf={rbf}, dbf={dbf}")
+          np.testing.assert_array_equal(np.asarray(g_got), np.asarray(g_ref))
 
 
 class LoadBalanceLossMaskingTest(parameterized.TestCase):

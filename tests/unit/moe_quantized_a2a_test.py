@@ -34,6 +34,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 import numpy as np
+import pytest
 import qwix
 import qwix.pallas as qpl
 
@@ -331,6 +332,37 @@ class QuantizedA2aWireTest(parameterized.TestCase):
           sorted([jnp.dtype(jnp.float32).name, jnp.dtype(_qtype(bwd_method, False)).name]),
           bwd_method,
       )
+
+  def test_can_tile_ra2a_3d(self):
+    can_tile = moe._can_tile_ra2a_3d  # pylint: disable=protected-access
+    for dim, want_2b in ((512, False), (640, False), (768, False), (1024, True), (2048, True)):
+      self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.bfloat16)), want_2b, f"bf16 dim={dim}")
+      self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.float32)), want_2b, f"f32 dim={dim}")
+      self.assertFalse(can_tile(jnp.zeros((8, dim), _E4M3), quantized=False), f"raw fp8 dim={dim}")
+      self.assertEqual(can_tile(jnp.zeros((8, dim), _E4M3), quantized=True), want_2b, f"quantized fp8 dim={dim}")
+    self.assertFalse(can_tile(jnp.zeros((8,), jnp.bfloat16)))
+    self.assertFalse(can_tile(jnp.zeros((8, 8, 128), jnp.bfloat16)))
+
+  @parameterized.named_parameters(
+      ("normal", [3, 4, 2, 5], [2, 4, 1, 3]),
+      ("empty_first", [0, 4, 2, 5], [0, 3, 2, 1]),
+      ("empty_mid", [3, 0, 0, 5], [2, 0, 0, 4]),
+      ("empty_last", [3, 4, 0, 0], [3, 1, 0, 0]),
+      ("all_dropped", [3, 4, 2, 5], [0, 0, 0, 0]),
+      ("none_dropped", [3, 4, 2, 5], [3, 4, 2, 5]),
+      ("single_nonzero_mid", [0, 0, 6, 0], [0, 0, 4, 0]),
+      ("all_zero_counts", [0, 0, 0, 0], [0, 0, 0, 0]),
+  )
+  def test_segment_valid_mask_edge_cases(self, orig_counts, eff_counts):
+    orig = np.array(orig_counts, dtype=np.int32)
+    eff = np.array(eff_counts, dtype=np.int32)
+    num_rows = max(int(orig.sum()), 4)
+    offsets = np.concatenate([[0], np.cumsum(orig)[:-1]]).astype(np.int32)
+    expected = np.zeros(num_rows, dtype=bool)
+    for d in range(len(orig)):
+      expected[offsets[d] : offsets[d] + eff[d]] = True
+    got = np.asarray(moe._segment_valid_mask(jnp.asarray(offsets), jnp.asarray(eff), num_rows))  # pylint: disable=protected-access
+    np.testing.assert_array_equal(got, expected)
 
   @parameterized.parameters("rowwise", "fixed,8")
   def test_zero_rows_quantize_to_zero(self, method):
@@ -644,6 +676,279 @@ class QuantizedA2aTpuTest(parameterized.TestCase):
           self._ragged_all_to_all_payloads(*methods),
           f"methods={methods}",
       )
+
+  @staticmethod
+  def _build_routing_pair(sizes_np, in_rows, cap_rows=None):
+    """Builds sharded `[EP, EP]` fwd/rev routing tuples and local output offsets for 4 shards."""
+    sizes_np = np.asarray(sizes_np, dtype=np.int32)
+    eff_np = np.minimum(sizes_np, cap_rows) if cap_rows is not None else sizes_np
+    if cap_rows is not None:
+      # Truncate per receiver column to `cap_rows`, matching RoutedMoE._truncate_matrix semantics.
+      col_cum = np.cumsum(sizes_np, axis=0)
+      eff_np = np.maximum(0, np.minimum(col_cum, cap_rows) - (col_cum - sizes_np)).astype(np.int32)
+    fwd_in_off = (np.cumsum(sizes_np, axis=1) - sizes_np).astype(np.int32)
+    fwd_send_sz = eff_np
+    fwd_out_off = (np.cumsum(eff_np, axis=0) - eff_np).astype(np.int32)
+    fwd_recv_sz = eff_np.T
+    rev_in_off = fwd_out_off.T
+    rev_send_sz = fwd_recv_sz
+    rev_out_off = fwd_in_off.T
+    rev_recv_sz = fwd_send_sz
+    fwd = tuple(jnp.asarray(a, jnp.int32) for a in (fwd_in_off, fwd_send_sz, fwd_out_off, fwd_recv_sz))
+    rev = tuple(jnp.asarray(a, jnp.int32) for a in (rev_in_off, rev_send_sz, rev_out_off, rev_recv_sz))
+    fwd_local_out_offsets = jnp.asarray(fwd_out_off.T, jnp.int32)
+    bwd_local_out_offsets = jnp.asarray(fwd_in_off, jnp.int32)
+    return eff_np, fwd, rev, fwd_local_out_offsets, bwd_local_out_offsets
+
+  @pytest.mark.tpu_only
+  @parameterized.product(
+      dim=(512, 640, 1024, 2048),
+      dtype=(jnp.bfloat16, jnp.float32),
+      methods=(("", ""), ("rowwise", "rowwise"), ("fixed,8", "fixed,1")),
+  )
+  def test_rank3_eligibility_and_bit_exactness(self, dim, dtype, methods):
+    """Rank-3 `[M, D//128, 128]` tiling activates iff `D % 1024 == 0` and is bit-exact with rank-2."""
+    _, routing, _, _ = self._inputs(dtype, False)
+    shape = (_NUM_SHARDS * self.ROWS, dim)
+    x, ct = (_spread_rows(jax.random.PRNGKey(seed), shape, dtype) for seed in (10, 11))
+    fwd_method, bwd_method = methods
+
+    def make_fn(quantize_in_2d_only=False):
+      def per_shard(x_l, io, ss, oo, rs):
+        output = jnp.zeros(x_l.shape, x_l.dtype)
+        r = (io[0], ss[0], oo[0], rs[0])
+        if quantize_in_2d_only:
+          # Explicit rank-2 reference when methods are '' (jax.lax.ragged_all_to_all) or on 2D wire.
+          if not fwd_method and not bwd_method:
+            return jax.lax.ragged_all_to_all(x_l, output, *r, axis_name="expert")
+          return moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
+              x_l, output, *r, "expert", moe._parse_a2a_quant_method(fwd_method, _E4M3)  # pylint: disable=protected-access
+          )
+        return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
+            x_l, output, *r, axis_name="expert", fwd_method=fwd_method, bwd_method=bwd_method
+        )
+
+      sharded = jax.shard_map(
+          per_shard, mesh=self.mesh, in_specs=(P("expert"),) * 5, out_specs=P("expert"), check_vma=False
+      )
+
+      @jax.jit
+      def fn(x_in, ct_in, *r_args):
+        y, vjp = jax.vjp(lambda u: sharded(u, *r_args), x_in)
+        (dx,) = vjp(ct_in.astype(y.dtype))
+        return y, dx
+
+      return fn
+
+    fn = make_fn()
+    lowered_text = fn.lower(x, ct, *routing).as_text()
+    want_rank = 3 if dim % 1024 == 0 else 2
+    rank3_shape = f"tensor<{self.ROWS}x{dim // 128}x128x"
+    expected_shape = rank3_shape if want_rank == 3 else f"tensor<{self.ROWS}x{dim}x"
+    self.assertIn(expected_shape, lowered_text, f"dim={dim}, dtype={dtype}, methods={methods}")
+    if want_rank == 2:
+      self.assertNotIn(rank3_shape, lowered_text, f"dim={dim}, dtype={dtype}, methods={methods}")
+
+    y, dx = fn(x, ct, *routing)
+    if not fwd_method and not bwd_method:
+      y_ref, dx_ref = make_fn(quantize_in_2d_only=True)(x, ct, *routing)
+      np.testing.assert_array_equal(np.asarray(y, np.float32), np.asarray(y_ref, np.float32))
+      np.testing.assert_array_equal(np.asarray(dx, np.float32), np.asarray(dx_ref, np.float32))
+    else:
+      # Compare against rank-2 exactness reference (simulate rank-2 by disabling 3D tiling via mock).
+      with mock.patch.object(moe, "_can_tile_ra2a_3d", return_value=False):
+        y_2d, dx_2d = make_fn()(x, ct, *routing)
+      np.testing.assert_array_equal(np.asarray(y, np.float32), np.asarray(y_2d, np.float32))
+      np.testing.assert_array_equal(np.asarray(dx, np.float32), np.asarray(dx_2d, np.float32))
+
+  @pytest.mark.tpu_only
+  @parameterized.product(
+      methods=(("", ""), ("rowwise", "rowwise"), ("fixed,8", "fixed,1")),
+      capped=(False, True),
+  )
+  def test_rev_routing_hlo_zero_a2a_and_no_entry_broadcasts(self, methods, capped):
+    """Precomputed rev_routing + empty/mask emits 0 all-to-all, 0 ENTRY buffer broadcasts, and matches jax."""
+    in_rows = self.ROWS
+    out_rows = self.ROWS if not capped else self.ROWS // 2
+    if capped:
+      sizes_np = np.array(
+          [[18, 4, 6, 8], [16, 8, 4, 4], [14, 10, 8, 6], [12, 6, 8, 10]],
+          dtype=np.int32,
+      )
+      cap = out_rows
+    else:
+      sizes_np, _ = _routing(False, in_rows, seed=7)
+      cap = None
+    _, fwd_r, rev_r, fwd_loc_oo, bwd_loc_oo = self._build_routing_pair(sizes_np, in_rows, cap_rows=cap)
+    shape_in = (_NUM_SHARDS * in_rows, self.DIM)
+    shape_out = (_NUM_SHARDS * out_rows, self.DIM)
+    x = _spread_rows(jax.random.PRNGKey(21), shape_in, jnp.bfloat16)
+    ct = _spread_rows(jax.random.PRNGKey(22), shape_out, jnp.bfloat16)
+    fwd_method, bwd_method = methods
+    fwd_mode = "segments" if capped else "prefix"
+    bwd_mode = "segments" if capped else "prefix"
+
+    def per_shard_opt(x_l, io, ss, oo, rs, rio, rss, roo, rrs, f_oo, b_oo):
+      output = jax.lax.empty((out_rows, self.DIM), x_l.dtype)
+      return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
+          x_l,
+          output,
+          io[0],
+          ss[0],
+          oo[0],
+          rs[0],
+          axis_name="expert",
+          fwd_method=fwd_method,
+          bwd_method=bwd_method,
+          rev_routing=(rio[0], rss[0], roo[0], rrs[0]),
+          fwd_unwritten=fwd_mode,
+          bwd_unwritten=bwd_mode,
+          fwd_local_out_offsets=f_oo[0],
+          bwd_local_out_offsets=b_oo[0],
+      )
+
+    def _make_fn_opt():
+      sharded_opt = jax.shard_map(
+          per_shard_opt, mesh=self.mesh, in_specs=(P("expert"),) * 11, out_specs=P("expert"), check_vma=True
+      )
+
+      @jax.jit
+      def fn_opt(x_in, ct_in, *args):
+        y, vjp = jax.vjp(lambda u: sharded_opt(u, *args), x_in)
+        (dx,) = vjp(ct_in)
+        return y, dx
+
+      return fn_opt
+
+    args = (*fwd_r, *rev_r, fwd_loc_oo, bwd_loc_oo)
+    compiled = _make_fn_opt().lower(x, ct, *args).compile()
+    hlo_text = compiled.as_text()
+
+    # 0 all-to-all collectives anywhere in the HLO module (note: ragged-all-to-all must not match).
+    self.assertIsNone(re.search(r"(?<!ragged-)all-to-all(?:-start)?\(", hlo_text), hlo_text)
+
+    # 0 standalone ENTRY buffer-sized broadcasts (including FP8 scale buffers and output cotangent).
+    entry_lines = []
+    in_entry = False
+    for line in hlo_text.splitlines():
+      if line.startswith("ENTRY "):
+        in_entry = True
+      elif in_entry:
+        entry_lines.append(line)
+        if line.strip() == "}":
+          break
+    for line in entry_lines:
+      m = re.search(r"= (\w+)\[([\d,]+)\]\S* broadcast\(", line)
+      if m:
+        dtype_str, dims_str = m.group(1), m.group(2)
+        dims = tuple(int(d) for d in dims_str.split(","))
+        if dtype_str in ("bf16", "f32", "f8e4m3fn", "f8e5m2") and dims[0] in (in_rows, out_rows):
+          self.fail(f"Unexpected ENTRY buffer-sized broadcast in HLO: {line.strip()}")
+
+    with mock.patch("jax.lax.empty", side_effect=_nan_empty) as empty_spy:
+      y_opt, dx_opt = _make_fn_opt()(x, ct, *args)
+    self.assertGreater(empty_spy.call_count, 0)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(y_opt))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(dx_opt))))
+
+    if not fwd_method and not bwd_method:
+      # Bitwise match against jax.lax.ragged_all_to_all with zero-initialized buffers.
+      def per_shard_jax(x_l, io, ss, oo, rs):
+        output = jnp.zeros((out_rows, self.DIM), x_l.dtype)
+        return jax.lax.ragged_all_to_all(x_l, output, io[0], ss[0], oo[0], rs[0], axis_name="expert")
+
+      sharded_jax = jax.shard_map(
+          per_shard_jax, mesh=self.mesh, in_specs=(P("expert"),) * 5, out_specs=P("expert"), check_vma=False
+      )
+
+      @jax.jit
+      def fn_jax(x_in, ct_in, *r_args):
+        y, vjp = jax.vjp(lambda u: sharded_jax(u, *r_args), x_in)
+        (dx,) = vjp(ct_in)
+        return y, dx
+
+      y_ref, dx_ref = fn_jax(x, ct, *fwd_r)
+      np.testing.assert_array_equal(np.asarray(y_opt, np.float32), np.asarray(y_ref, np.float32))
+      np.testing.assert_array_equal(np.asarray(dx_opt, np.float32), np.asarray(dx_ref, np.float32))
+
+  @pytest.mark.tpu_only
+  @parameterized.named_parameters(
+      ("prefix_plain", "prefix", "", "", [[4, 2, 0, 3], [0, 5, 2, 1], [3, 0, 4, 0], [1, 2, 0, 6]]),
+      ("segments_empty_start", "segments", "", "", [[0, 3, 2, 4], [0, 4, 0, 3], [0, 2, 5, 1], [0, 1, 3, 2]]),
+      ("segments_empty_mid", "segments", "rowwise", "rowwise", [[3, 0, 0, 5], [4, 0, 0, 2], [2, 0, 0, 4], [5, 0, 0, 3]]),
+      ("segments_empty_end", "segments", "fixed,8", "fixed,1", [[3, 4, 0, 0], [2, 5, 0, 0], [4, 3, 0, 0], [5, 2, 0, 0]]),
+      ("segments_all_zero", "segments", "rowwise", "rowwise", [[0, 0, 0, 0]] * 4),
+  )
+  def test_unwritten_modes_nan_empty_and_check_vma(self, mode, fwd_method, bwd_method, sizes_list):
+    """Prefix & segment unwritten modes are NaN-safe under _nan_empty, empty-segment safe, and check_vma=True."""
+    in_rows = self.ROWS
+    out_rows = self.ROWS
+    sizes_np = np.array(sizes_list, dtype=np.int32)
+    # Build non-contiguous segments (gaps between sends/recvs) for 'segments' mode by capping to 3 rows per dst
+    # when any column exceeds 3, or keeping exact prefix for 'prefix'.
+    cap = 3 if mode == "segments" and int(sizes_np.sum()) > 0 else None
+    _, fwd_r, rev_r, fwd_loc_oo, bwd_loc_oo = self._build_routing_pair(sizes_np, in_rows, cap_rows=cap)
+    shape = (_NUM_SHARDS * in_rows, self.DIM)
+    x, ct = (_spread_rows(jax.random.PRNGKey(seed), shape, jnp.bfloat16) for seed in (30, 31))
+
+    def per_shard(x_l, io, ss, oo, rs, rio, rss, roo, rrs, f_oo, b_oo):
+      output = jax.lax.empty((out_rows, self.DIM), x_l.dtype)
+      return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
+          x_l,
+          output,
+          io[0],
+          ss[0],
+          oo[0],
+          rs[0],
+          axis_name="expert",
+          fwd_method=fwd_method,
+          bwd_method=bwd_method,
+          rev_routing=(rio[0], rss[0], roo[0], rrs[0]),
+          fwd_unwritten=mode,
+          bwd_unwritten=mode,
+          fwd_local_out_offsets=f_oo[0],
+          bwd_local_out_offsets=b_oo[0],
+      )
+
+    sharded = jax.shard_map(
+        per_shard, mesh=self.mesh, in_specs=(P("expert"),) * 11, out_specs=P("expert"), check_vma=True
+    )
+
+    @jax.jit
+    def fn(x_in, ct_in, *args):
+      y, vjp = jax.vjp(lambda u: sharded(u, *args), x_in)
+      (dx,) = vjp(ct_in)
+      return y, dx
+
+    args = (*fwd_r, *rev_r, fwd_loc_oo, bwd_loc_oo)
+    with mock.patch("jax.lax.empty", side_effect=_nan_empty) as empty_spy:
+      y, dx = fn(x, ct, *args)
+    self.assertGreater(empty_spy.call_count, 0)
+    y_np = np.asarray(y, np.float32).reshape(_NUM_SHARDS, out_rows, self.DIM)
+    dx_np = np.asarray(dx, np.float32).reshape(_NUM_SHARDS, in_rows, self.DIM)
+    self.assertTrue(bool(np.all(np.isfinite(y_np))))
+    self.assertTrue(bool(np.all(np.isfinite(dx_np))))
+
+    # Verify unwritten rows are exact zeros and written rows match zero-initialized caller mode.
+    def per_shard_ref(x_l, io, ss, oo, rs):
+      output = jnp.zeros((out_rows, self.DIM), x_l.dtype)
+      return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
+          x_l, output, io[0], ss[0], oo[0], rs[0], axis_name="expert", fwd_method=fwd_method, bwd_method=bwd_method
+      )
+
+    sharded_ref = jax.shard_map(
+        per_shard_ref, mesh=self.mesh, in_specs=(P("expert"),) * 5, out_specs=P("expert"), check_vma=False
+    )
+
+    @jax.jit
+    def fn_ref(x_in, ct_in, *r_args):
+      y_r, vjp_r = jax.vjp(lambda u: sharded_ref(u, *r_args), x_in)
+      (dx_r,) = vjp_r(ct_in)
+      return y_r, dx_r
+
+    y_ref, dx_ref = fn_ref(x, ct, *fwd_r)
+    np.testing.assert_array_equal(y_np, np.asarray(y_ref, np.float32).reshape(_NUM_SHARDS, out_rows, self.DIM))
+    np.testing.assert_array_equal(dx_np, np.asarray(dx_ref, np.float32).reshape(_NUM_SHARDS, in_rows, self.DIM))
 
 
 def _nan_empty(shape, dtype, **kwargs):

@@ -257,15 +257,8 @@ class ExtendWithReplicasTpuTest(parameterized.TestCase):
 
     return step(w_sharded, g_sharded)
 
-  @parameterized.named_parameters(
-      ("hand_plan_f32", "hand", 2, 2, jnp.float32),
-      ("hand_plan_bf16", "hand", 2, 2, jnp.bfloat16),
-      ("r1_maxsend1_f32", "r1_ms1", 1, 1, jnp.float32),
-      ("r2_maxsend3_fanout_f32", "r2_ms3", 2, 3, jnp.float32),
-      ("r3_maxsend2_multi_home_bf16", "r3_ms2", 3, 2, jnp.bfloat16),
-  )
-  def test_real_ragged_all_to_all_forward_and_backward_match_reference(self, kind, num_replicas, max_send, compute_dtype):
-    """Checks forward replica rows and home-summed backward grads on real TPU `ragged_all_to_all`."""
+  def _build_tpu_fixture(self, kind, num_replicas, max_send):
+    """Builds TPU device slice, replica plan, and deterministic float32 weight/cotangent arrays."""
     devs = jax.devices()
     if kind == "hand":
       # _hand_plan() has fixed EP=4; slice an exact 4-device mesh (skipping if fewer than 4 TPU devices exist).
@@ -291,6 +284,18 @@ class ExtendWithReplicasTpuTest(parameterized.TestCase):
     # Test weight tensor shape [EP, L, 16, 128].
     w_np = rng.standard_normal((num_ep, LOCAL, 16, 128)).astype(np.float32)
     g_np = rng.standard_normal((num_ep, LOCAL + num_replicas, 16, 128)).astype(np.float32)
+    return devs, plan, w_np, g_np
+
+  @parameterized.named_parameters(
+      ("hand_plan_f32", "hand", 2, 2, jnp.float32),
+      ("hand_plan_bf16", "hand", 2, 2, jnp.bfloat16),
+      ("r1_maxsend1_f32", "r1_ms1", 1, 1, jnp.float32),
+      ("r2_maxsend3_fanout_f32", "r2_ms3", 2, 3, jnp.float32),
+      ("r3_maxsend2_multi_home_bf16", "r3_ms2", 3, 2, jnp.bfloat16),
+  )
+  def test_real_ragged_all_to_all_forward_and_backward_match_reference(self, kind, num_replicas, max_send, compute_dtype):
+    """Checks forward replica rows and home-summed backward grads on real TPU `ragged_all_to_all`."""
+    devs, plan, w_np, g_np = self._build_tpu_fixture(kind, num_replicas, max_send)
 
     out, dw = self._run_shard_map_vjp(devs, plan, w_np, g_np, compute_dtype=compute_dtype)
     self.assertEqual(out.dtype, compute_dtype)
@@ -302,6 +307,26 @@ class ExtendWithReplicasTpuTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(out, dtype=np.float32), np.concatenate([w_ref, reps], axis=1))
     tol = 1e-2 if compute_dtype == jnp.bfloat16 else 1e-5
     np.testing.assert_allclose(np.asarray(dw), g_ref[:, :LOCAL] + dw_rep, rtol=tol, atol=tol)
+
+  @parameterized.named_parameters(
+      ("hand_plan_bf16", "hand", 2, 2, jnp.bfloat16),
+      ("r2_maxsend3_fanout_f32", "r2_ms3", 2, 3, jnp.float32),
+  )
+  def test_extend_direct_bwd_nan_empty_matches_zero_fill(self, kind, num_replicas, max_send, compute_dtype):
+    """Verifies `_extend_direct_bwd` masks NaN-filled `jax.lax.empty` unwritten rows identically to zero-init."""
+    devs, plan, w_np, g_np = self._build_tpu_fixture(kind, num_replicas, max_send)
+    with mock.patch(
+        "jax.lax.empty", side_effect=lambda shape, dtype, **_: jnp.full(shape, jnp.nan, dtype=dtype)
+    ) as nan_spy:
+      out_nan, dw_nan = self._run_shard_map_vjp(devs, plan, w_np, g_np, compute_dtype=compute_dtype)
+    self.assertGreater(nan_spy.call_count, 0)
+    with mock.patch("jax.lax.empty", side_effect=lambda shape, dtype, **_: jnp.zeros(shape, dtype=dtype)) as zero_spy:
+      out_zero, dw_zero = self._run_shard_map_vjp(devs, plan, w_np, g_np, compute_dtype=compute_dtype)
+    self.assertGreater(zero_spy.call_count, 0)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_nan))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(dw_nan))))
+    np.testing.assert_array_equal(np.asarray(out_nan, dtype=np.float32), np.asarray(out_zero, dtype=np.float32))
+    np.testing.assert_array_equal(np.asarray(dw_nan, dtype=np.float32), np.asarray(dw_zero, dtype=np.float32))
 
 
 @jax.custom_vjp
