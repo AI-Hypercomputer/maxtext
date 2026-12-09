@@ -642,7 +642,9 @@ class MoENativeFp8PerChannelTest(unittest.TestCase):
     )
 
     relerr = float(jnp.max(jnp.abs(out_native - out_baseline)) / (jnp.max(jnp.abs(out_baseline)) + 1e-12))
-    self.assertLess(relerr, 1e-4, f"MoE GMM v2 native vs dequant baseline relerr={relerr:.3e}")
+    # Upstream Tokamax pre-matmul dequant (when K < mxu_column_size, e.g. K=128 on v6e/TPU7x)
+    # casts rhs_scale to lhs.dtype (bf16) before multiplying, giving ~1 bf16 ULP (~5.3e-3) vs f32 dequant.
+    self.assertLess(relerr, 1e-2, f"MoE GMM v2 native vs dequant baseline relerr={relerr:.3e}")
 
 
 class NativeFp8StaticActScaleTest(unittest.TestCase):

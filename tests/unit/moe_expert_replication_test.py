@@ -792,6 +792,10 @@ class RoutedMoEReplicationFp8Test(parameterized.TestCase):
         stack.enter_context(mock.patch.object(qpl, "get_current_rule", lambda op: rule if op == "gmm" else None))
         stack.enter_context(mock.patch.object(mblx_ops.gmm_v2, "gmm_v2", _ref_gmm_v2))
         stack.enter_context(mock.patch.object(mblx_ops.tgmm_v2, "tgmm_v2", _ref_tgmm_v2))
+        if mblx_ops.tokamax_gmm_v2 is not None:
+          stack.enter_context(mock.patch.object(mblx_ops.tokamax_gmm_v2, "gmm_v2", _ref_gmm_v2))
+        if mblx_ops.tokamax_tgmm_v2 is not None:
+          stack.enter_context(mock.patch.object(mblx_ops.tokamax_tgmm_v2, "tgmm_v2", _ref_tgmm_v2))
         gmm_impl = mblx_ops.gmm
       stack.enter_context(
           self._cpu_ep_runtime(
