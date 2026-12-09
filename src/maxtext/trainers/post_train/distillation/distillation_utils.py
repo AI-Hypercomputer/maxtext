@@ -19,6 +19,7 @@ model structures with Tunix's training interfaces.
 """
 
 import abc
+import dataclasses
 import functools
 import math
 from typing import Any, Callable, Iterator, List, Literal, NamedTuple, Optional, Sequence
@@ -46,14 +47,44 @@ from tunix.sft import peft_trainer
 class DistillationForwardOutput:
   """Dataclass to carry MaxText-specific output fields."""
 
-  #: logits
-  logits: jax.Array
+  #: Logits [batch, seq, vocab]. With `distill_fused_lm_head` (training mode), a
+  #: `(hidden_states [batch, seq, emb], embedding_table [vocab, emb])` tuple instead;
+  #: the strategy then projects to logits one sequence chunk at a time.
+  logits: jax.Array | tuple[jax.Array, jax.Array]
   #: out_projection_activations
   out_projection_activations: jax.Array | None = None
   #: moe load balance loss
   moe_lb_loss: jax.Array | None = None
   #: top-k indices for sparse offline distillation
   top_k_indices: jax.Array | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class LMHeadSpec:
+  """Per-model settings needed to turn (hidden_states, embedding_table) into logits.
+
+  Mirrors the tied-embedding branch of the decoder's `apply_output_head`.
+  """
+
+  #: Divide the logits by sqrt(emb_dim) (`normalize_embedding_logits`).
+  normalize_embedding_logits: bool
+  #: tanh soft cap applied to the logits (`final_logits_soft_cap`); None or 0 disables it.
+  final_logits_soft_cap: float | None
+  #: Accumulate the logits matmul in float32 (`logits_dot_in_fp32`).
+  logits_dot_in_fp32: bool
+
+
+def project_to_logits(hidden: jax.Array, embedding_table: jax.Array, head: LMHeadSpec) -> jax.Array:
+  """Computes tied-embedding logits [batch, seq, vocab] like the decoder's `apply_output_head`."""
+  dot_dtype = jnp.float32 if head.logits_dot_in_fp32 else hidden.dtype
+  logits = jnp.einsum(
+      "...e,ve->...v", hidden, jnp.asarray(embedding_table, jnp.bfloat16), preferred_element_type=dot_dtype
+  )
+  if head.normalize_embedding_logits:
+    logits = logits / jnp.sqrt(hidden.shape[-1])
+  if head.final_logits_soft_cap:
+    logits = jnp.tanh(logits / head.final_logits_soft_cap) * head.final_logits_soft_cap
+  return logits
 
 
 class Labels(NamedTuple):
@@ -504,6 +535,37 @@ def _logit_loss_sums(
   return kl_soft_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum
 
 
+# Positional arguments follow the `_sum_over_seq_chunks` protocol: fn(*seq_chunks, *extra_args).
+def _fused_logit_loss_sums(  # pylint: disable=too-many-positional-arguments
+    s_hidden: jax.Array,
+    t_hidden: jax.Array,
+    targets: jax.Array,
+    mask: jax.Array,
+    s_embedding: jax.Array,
+    t_embedding: jax.Array,
+    temperature: jax.Array,
+    *,
+    student_head: LMHeadSpec,
+    teacher_head: LMHeadSpec,
+    unit_temperature: bool,
+    zero_hard_loss_weight: bool,
+    reverse_kl_weight: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Like `_logit_loss_sums`, but first projects hidden states to logits with each model's LM head."""
+  s_logits = project_to_logits(s_hidden, s_embedding, student_head)
+  t_logits = project_to_logits(jax.lax.stop_gradient(t_hidden), jax.lax.stop_gradient(t_embedding), teacher_head)
+  return _logit_loss_sums(
+      s_logits,
+      t_logits,
+      targets,
+      mask,
+      temperature,
+      unit_temperature=unit_temperature,
+      zero_hard_loss_weight=zero_hard_loss_weight,
+      reverse_kl_weight=reverse_kl_weight,
+  )
+
+
 def _top_k_logit_loss_sums(
     s_logits: jax.Array,
     t_top_k_logits: jax.Array,
@@ -637,6 +699,9 @@ class CombinedDistillationStrategy(DistillationStrategy):
       beta_schedule: Literal["constant", "linear", "cosine"] = "constant",
       max_steps: int = 1,
       logit_loss_chunks: int | None = None,
+      fused_lm_head_chunks: int | None = None,
+      student_lm_head: LMHeadSpec | None = None,
+      teacher_lm_head: LMHeadSpec | None = None,
       reverse_kl_weight: float = 0.0,
   ):
     """Initializes the Combined distillation strategy.
@@ -667,6 +732,13 @@ class CombinedDistillationStrategy(DistillationStrategy):
           the float32 softmax intermediates to one chunk. Must divide the sequence
           length. None picks 4 chunks when the sequence length is a multiple of 4
           and at least 512, else 1.
+        fused_lm_head_chunks: Number of sequence chunks for models that return
+          `(hidden_states, embedding_table)` (`distill_fused_lm_head`). Logits are
+          computed per chunk with `student_lm_head` / `teacher_lm_head`, so full
+          sequence logits are never materialized. Must divide the sequence length.
+          None means the models return logits.
+        student_lm_head: LM head settings of the student; required with `fused_lm_head_chunks`.
+        teacher_lm_head: LM head settings of the teacher; required with `fused_lm_head_chunks`.
         reverse_kl_weight: Weight w in [0, 1] of the reverse KL(S || T) in the soft
           loss (1 - w) * KL(T || S) + w * KL(S || T). 0.0 keeps the forward KL.
           Only supported for online (full-vocabulary) distillation.
@@ -695,6 +767,14 @@ class CombinedDistillationStrategy(DistillationStrategy):
     if logit_loss_chunks is not None and logit_loss_chunks <= 0:
       raise ValueError(f"logit_loss_chunks must be positive, got {logit_loss_chunks}")
     self.logit_loss_chunks = logit_loss_chunks
+    if fused_lm_head_chunks is not None:
+      if fused_lm_head_chunks <= 0:
+        raise ValueError(f"fused_lm_head_chunks must be positive, got {fused_lm_head_chunks}")
+      if student_lm_head is None or teacher_lm_head is None:
+        raise ValueError("fused_lm_head_chunks requires student_lm_head and teacher_lm_head.")
+    self.fused_lm_head_chunks = fused_lm_head_chunks
+    self.student_lm_head = student_lm_head
+    self.teacher_lm_head = teacher_lm_head
     if not 0.0 <= reverse_kl_weight <= 1.0:
       raise ValueError(f"reverse_kl_weight must be in [0, 1], got {reverse_kl_weight}")
     self.reverse_kl_weight = reverse_kl_weight
@@ -785,11 +865,46 @@ class CombinedDistillationStrategy(DistillationStrategy):
       temperature: jax.Array,
   ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Returns masked sums of (KL at T, KL at T=1, student CE, teacher CE)."""
-    seq_len = student_output.logits.shape[1]
+    zero_hard_loss_weight = self._is_fixed_at(self.alpha, self.alpha_end, self.alpha_schedule, 1.0)
+    fixed_weights = {
+        "unit_temperature": self._is_fixed_at(self.temperature, self.temperature_end, self.temperature_schedule, 1.0),
+        "zero_hard_loss_weight": zero_hard_loss_weight,
+        "reverse_kl_weight": self.reverse_kl_weight,
+    }
+    s_logits = student_output.logits
+    t_logits = teacher_output.logits
+    num_fused_chunks = self.fused_lm_head_chunks
+    student_head, teacher_head = self.student_lm_head, self.teacher_lm_head
+    if isinstance(s_logits, tuple) or isinstance(t_logits, tuple):
+      if (
+          not isinstance(s_logits, tuple)
+          or not isinstance(t_logits, tuple)
+          or num_fused_chunks is None
+          or student_head is None
+          or teacher_head is None
+      ):
+        raise ValueError(
+            "Fused LM-head outputs (hidden_states, embedding_table) require both the student and the teacher to use "
+            "distill_fused_lm_head and the strategy to be built with fused_lm_head_chunks."
+        )
+      s_hidden, s_embedding = s_logits
+      t_hidden, t_embedding = t_logits
+      loss_fn = functools.partial(
+          _fused_logit_loss_sums, student_head=student_head, teacher_head=teacher_head, **fixed_weights
+      )
+      kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = _sum_over_seq_chunks(
+          loss_fn,
+          num_fused_chunks,
+          (s_hidden, t_hidden, targets, mask),
+          s_embedding,
+          t_embedding,
+          temperature,
+      )
+      return kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum
+    seq_len = s_logits.shape[1]
     num_chunks = self.logit_loss_chunks
     if num_chunks is None:
       num_chunks = 4 if seq_len >= 512 and seq_len % 4 == 0 else 1
-    zero_hard_loss_weight = self._is_fixed_at(self.alpha, self.alpha_end, self.alpha_schedule, 1.0)
     if teacher_output.top_k_indices is not None:
       if self.reverse_kl_weight > 0.0:
         raise ValueError("reverse_kl_weight > 0 is not supported for offline top-K distillation.")
@@ -797,18 +912,13 @@ class CombinedDistillationStrategy(DistillationStrategy):
       kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = _sum_over_seq_chunks(
           top_k_loss_fn,
           num_chunks,
-          (student_output.logits, teacher_output.logits, teacher_output.top_k_indices, targets, mask),
+          (s_logits, t_logits, teacher_output.top_k_indices, targets, mask),
           temperature,
       )
       return kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum
-    loss_fn = functools.partial(
-        _logit_loss_sums,
-        unit_temperature=self._is_fixed_at(self.temperature, self.temperature_end, self.temperature_schedule, 1.0),
-        zero_hard_loss_weight=zero_hard_loss_weight,
-        reverse_kl_weight=self.reverse_kl_weight,
-    )
+    loss_fn = functools.partial(_logit_loss_sums, **fixed_weights)
     kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = _sum_over_seq_chunks(
-        loss_fn, num_chunks, (student_output.logits, teacher_output.logits, targets, mask), temperature
+        loss_fn, num_chunks, (s_logits, t_logits, targets, mask), temperature
     )
     return kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum
 
@@ -927,10 +1037,24 @@ class CombinedDistillationStrategy(DistillationStrategy):
     mask = labels.mask.astype(jnp.float32)
     valid_count = jnp.sum(mask)
     safe_count = jnp.maximum(valid_count, 1.0)
-    s_logits = jnp.where((mask > 0)[..., None], student_output.logits.astype(jnp.float32), 0.0)
 
-    ce_per_pos = optax.softmax_cross_entropy_with_integer_labels(logits=s_logits, labels=labels.targets)
-    ce_sum = _masked_sum(ce_per_pos, mask)
+    s_out_logits = student_output.logits
+    if isinstance(s_out_logits, tuple):
+      num_fused_chunks = self.fused_lm_head_chunks
+      head = self.student_lm_head
+      if num_fused_chunks is None or head is None:
+        raise ValueError("Fused LM-head student outputs require the strategy to be built with fused_lm_head_chunks.")
+      s_hidden, s_embedding = s_out_logits
+
+      def _ce_sum(hidden, targets, mask_in, embedding, head=head):
+        logits = jnp.where((mask_in > 0)[..., None], project_to_logits(hidden, embedding, head).astype(jnp.float32), 0.0)
+        return (_masked_sum(optax.softmax_cross_entropy_with_integer_labels(logits=logits, labels=targets), mask_in),)
+
+      (ce_sum,) = _sum_over_seq_chunks(_ce_sum, num_fused_chunks, (s_hidden, labels.targets, mask), s_embedding)
+    else:
+      s_logits = jnp.where((mask > 0)[..., None], s_out_logits.astype(jnp.float32), 0.0)
+      ce_per_pos = optax.softmax_cross_entropy_with_integer_labels(logits=s_logits, labels=labels.targets)
+      ce_sum = _masked_sum(ce_per_pos, mask)
     task_loss = ce_sum / safe_count
 
     metrics = {

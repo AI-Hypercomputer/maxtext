@@ -695,6 +695,15 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
     max_utils.check_no_load_balanced_context_parallelism(teacher_config, "train_distill (teacher)", mesh=mesh)
 
 
+def _lm_head_spec(config: pyconfig.HyperParameters) -> distillation_utils.LMHeadSpec:
+  """Returns the tied-embedding LM head settings of a model config (used by `distill_fused_lm_head`)."""
+  return distillation_utils.LMHeadSpec(
+      normalize_embedding_logits=config.normalize_embedding_logits,
+      final_logits_soft_cap=config.final_logits_soft_cap,
+      logits_dot_in_fp32=config.logits_dot_in_fp32,
+  )
+
+
 def build_training_components(
     student_config: pyconfig.HyperParameters,
     teacher_config: pyconfig.HyperParameters,
@@ -725,10 +734,23 @@ def build_training_components(
   pad_id = tok.pad_id if tok.pad_id is not None else 0
 
   # 3. Define Distillation Strategy
+  if teacher_config is not None and bool(student_config.distill_fused_lm_head) != bool(
+      teacher_config.distill_fused_lm_head
+  ):
+    raise ValueError(
+        "distill_fused_lm_head must match between student and teacher configs, got "
+        f"student={student_config.distill_fused_lm_head} vs teacher={teacher_config.distill_fused_lm_head}."
+    )
 
   # Both Student and Teacher use the same forward logic via the adapter
   student_forward_fn = create_forward_fn(student_config)
-  teacher_forward_fn = create_forward_fn(teacher_config)
+  teacher_forward_fn = create_forward_fn(teacher_config if teacher_config is not None else student_config)
+
+  use_fused_lm_head = bool(student_config.distill_fused_lm_head)
+  if use_fused_lm_head and teacher_config is None:
+    raise ValueError("distill_fused_lm_head requires teacher_config (online distillation).")
+  student_lm_head = _lm_head_spec(student_config) if use_fused_lm_head else None
+  teacher_lm_head = _lm_head_spec(teacher_config) if use_fused_lm_head and teacher_config is not None else None
 
   # Use Monitored strategy from Utils
   strategy = distillation_utils.CombinedDistillationStrategy(
@@ -748,6 +770,9 @@ def build_training_components(
       beta_end=student_config.distill_beta_end,
       beta_schedule=student_config.distill_beta_schedule,
       max_steps=student_config.steps,
+      fused_lm_head_chunks=student_config.distill_lm_head_chunks if use_fused_lm_head else None,
+      student_lm_head=student_lm_head,
+      teacher_lm_head=teacher_lm_head,
       reverse_kl_weight=student_config.distill_reverse_kl_weight,
   )
 
@@ -1102,6 +1127,9 @@ def main(argv: Sequence[str]) -> None:
   # We isolate the Teacher from Student CLI arguments (like pruning params).
   teacher_overrides = dict(global_config.teacher_overrides or {})
   teacher_overrides.setdefault("distill_beta", global_config.distill_beta)
+  teacher_overrides.setdefault("distill_fused_lm_head", global_config.distill_fused_lm_head)
+  if teacher_overrides["distill_fused_lm_head"]:
+    teacher_overrides.setdefault("distill_lm_head_chunks", global_config.distill_lm_head_chunks)
 
   # Ensure load_parameters_path is set in overrides
   if not is_offline and not teacher_overrides.get("load_parameters_path"):
@@ -1129,6 +1157,11 @@ def main(argv: Sequence[str]) -> None:
           f"student-driven input pipeline, so these must agree. Set '{batch_field}' at "
           f"the YAML top level (not inside *_overrides) so both configs inherit it."
       )
+  if bool(student_config.distill_fused_lm_head) != bool(teacher_config.distill_fused_lm_head):
+    raise ValueError(
+        "distill_fused_lm_head must match between student and teacher configs, got "
+        f"student={student_config.distill_fused_lm_head} vs teacher={teacher_config.distill_fused_lm_head}."
+    )
 
   # 4. Run Training
   train_distill(student_config, teacher_config, is_offline, global_config.offline_data_dir)

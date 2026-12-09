@@ -1262,6 +1262,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_global.offline_data_dir = "gs://bucket/data"  # Triggers offline mode
     mock_global.base_output_directory = ""
     mock_global.run_name = ""
+    mock_global.distill_fused_lm_head = False
 
     mock_student_cfg = mock.Mock()
     mock_student_cfg.vocab_size = 32000
@@ -1287,6 +1288,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_beta = 0.0
     mock_student_cfg.distill_layer_indices = None
     mock_student_cfg.distill_feature_loss_type = "cosine"
+    mock_student_cfg.distill_fused_lm_head = False
     mock_student_cfg.use_sft = False
     mock_student_cfg.enable_dropout = False
 
@@ -1329,6 +1331,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_teacher_cfg.per_device_batch_size = 1
     mock_teacher_cfg.max_target_length = 16
     mock_teacher_cfg.gradient_accumulation_steps = 1
+    mock_teacher_cfg.distill_fused_lm_head = False
     mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
 
     # 2. Model Loading
@@ -1375,6 +1378,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_global.offline_data_dir = None  # Triggers online mode
     mock_global.base_output_directory = ""
     mock_global.run_name = ""
+    mock_global.distill_fused_lm_head = False
 
     mock_student_cfg = mock.Mock()
     mock_student_cfg.vocab_size = 32000
@@ -1400,6 +1404,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_beta = 0.0
     mock_student_cfg.distill_layer_indices = None
     mock_student_cfg.distill_feature_loss_type = "cosine"
+    mock_student_cfg.distill_fused_lm_head = False
     mock_student_cfg.use_sft = False
     mock_student_cfg.enable_dropout = False
 
@@ -1442,6 +1447,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_teacher_cfg.per_device_batch_size = 1
     mock_teacher_cfg.max_target_length = 16
     mock_teacher_cfg.gradient_accumulation_steps = 1
+    mock_teacher_cfg.distill_fused_lm_head = False
     mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
 
     mock_student_model = mock.Mock()
@@ -1569,7 +1575,13 @@ class TrainDistillTest(unittest.TestCase):
     mock_global.base_output_directory = ""
     mock_global.run_name = ""
     mock_global.distill_beta = 0.0
-    batch_cfg = {"per_device_batch_size": 2, "max_target_length": 64, "gradient_accumulation_steps": 1}
+    mock_global.distill_fused_lm_head = False
+    batch_cfg = {
+        "per_device_batch_size": 2,
+        "max_target_length": 64,
+        "gradient_accumulation_steps": 1,
+        "distill_fused_lm_head": False,
+    }
     mock_student_cfg = mock.Mock(**batch_cfg)
     mock_teacher_cfg = mock.Mock(**batch_cfg)
     mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
@@ -1591,8 +1603,98 @@ class TrainDistillTest(unittest.TestCase):
     self.assertEqual(
         teacher_call.args[0], ["train_distill.py", "config.yml", "per_device_batch_size=2", "max_target_length=64"]
     )
-    self.assertEqual(teacher_call.kwargs, {"load_parameters_path": "gs://teacher", "distill_beta": 0.0})
+    self.assertEqual(
+        teacher_call.kwargs,
+        {"load_parameters_path": "gs://teacher", "distill_beta": 0.0, "distill_fused_lm_head": False},
+    )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @staticmethod
+  def _make_fused_main_mocks(
+      *,
+      global_fused: bool,
+      student_fused: bool,
+      teacher_fused: bool,
+      chunks: int = 8,
+      student_overrides: dict[str, object] | None = None,
+      teacher_overrides: dict[str, object] | None = None,
+  ):
+    """Builds mocked (global, student, teacher) configs for train_distill.main fused-LM-head tests."""
+    mock_global = mock.Mock(
+        student_overrides=student_overrides or {},
+        teacher_overrides=teacher_overrides or {"load_parameters_path": "gs://teacher"},
+        offline_data_dir=None,
+        base_output_directory="",
+        run_name="",
+        distill_beta=0.0,
+        distill_fused_lm_head=global_fused,
+        distill_lm_head_chunks=chunks,
+    )
+    batch_cfg = {"per_device_batch_size": 2, "max_target_length": 64, "gradient_accumulation_steps": 1}
+    mock_student_cfg = mock.Mock(**batch_cfg, distill_fused_lm_head=student_fused)
+    mock_teacher_cfg = mock.Mock(**batch_cfg, distill_fused_lm_head=teacher_fused)
+    return mock_global, mock_student_cfg, mock_teacher_cfg
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_forwards_fused_lm_head_to_teacher(self, mock_pyconfig_init, unused_mock_pathways, mock_train):
+    """main() forwards distill_fused_lm_head and distill_lm_head_chunks to teacher_overrides."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=True, student_fused=True, teacher_fused=True, chunks=8
+    )
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml", "distill_fused_lm_head=True", "distill_lm_head_chunks=8"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(
+        teacher_call.kwargs,
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.0,
+            "distill_fused_lm_head": True,
+            "distill_lm_head_chunks": 8,
+        },
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_forwards_cli_false_fused_lm_head_override_to_teacher(
+      self, mock_pyconfig_init, unused_mock_pathways, mock_train
+  ):
+    """CLI distill_fused_lm_head=False is forwarded to teacher_overrides so YAML True is overridden."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False, student_fused=False, teacher_fused=False
+    )
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml", "distill_fused_lm_head=False"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(
+        teacher_call.kwargs,
+        {"load_parameters_path": "gs://teacher", "distill_beta": 0.0, "distill_fused_lm_head": False},
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_rejects_mismatched_fused_lm_head(self, mock_pyconfig_init, unused_mock_pathways):
+    """main() rejects mismatched distill_fused_lm_head between student and teacher."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False,
+        student_fused=True,
+        teacher_fused=False,
+        student_overrides={"distill_fused_lm_head": True},
+        teacher_overrides={"load_parameters_path": "gs://teacher", "distill_fused_lm_head": False},
+    )
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    with self.assertRaisesRegex(ValueError, "distill_fused_lm_head must match"):
+      train_distill.main(["train_distill.py", "config.yml"])
 
   @mock.patch.object(train_distill.pathwaysutils, "initialize")
   @mock.patch.object(pyconfig, "initialize")
@@ -1762,6 +1864,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_beta = 0.0
     mock_student_cfg.distill_layer_indices = None
     mock_student_cfg.distill_feature_loss_type = "cosine"
+    mock_student_cfg.distill_fused_lm_head = False
     mock_student_cfg.use_sft = False
     mock_student_cfg.enable_dropout = False
     mock_student_cfg.learn_to_init_mode = False
@@ -1791,6 +1894,7 @@ class TrainDistillTest(unittest.TestCase):
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
+    mock_teacher_cfg.distill_fused_lm_head = False
 
     def fake_create_recorder(cfg):
       return mock_recorder if cfg.enable_goodput_recording else None
@@ -1957,6 +2061,58 @@ class TrainDistillTest(unittest.TestCase):
             distill_reverse_kl_weight=0.5,
             offline_data_dir="/tmp/offline",
         )
+
+
+class DistillationConfigValidationTest(unittest.TestCase):
+  """Validators for the distillation memory/efficiency config fields."""
+
+  def _init(self, *overrides):
+    return pyconfig.initialize(["", get_test_config_path(), "skip_jax_distributed_system=True", *overrides])
+
+  def test_fused_lm_head_requires_tied_embedding(self):
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=False")
+
+  def test_fused_lm_head_requires_divisible_chunks(self):
+    with self.assertRaisesRegex(ValueError, "distill_lm_head_chunks"):
+      self._init(
+          "distill_fused_lm_head=True", "logits_via_embedding=True", "max_target_length=60", "distill_lm_head_chunks=8"
+      )
+
+  def test_fused_lm_head_rejects_parameter_host_offload(self):
+    with self.assertRaisesRegex(ValueError, "parameter_memory_host_offload"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "parameter_memory_host_offload=True")
+
+  def test_fused_lm_head_rejects_vocab_tiling(self):
+    with self.assertRaisesRegex(ValueError, "num_vocab_tiling"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "num_vocab_tiling=2")
+
+  def test_fused_lm_head_rejects_mtp_and_offline(self):
+    with self.assertRaisesRegex(ValueError, "mtp_num_layers"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "mtp_num_layers=1")
+    with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "offline_data_dir=/tmp/offline")
+
+  def test_fused_lm_head_rejects_explicit_sharding_and_m3(self):
+    with self.assertRaisesRegex(ValueError, "shard_mode='explicit'"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "shard_mode=explicit")
+    with self.assertRaisesRegex(ValueError, "use_m3_model"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "use_m3_model=True")
+
+  def test_fused_lm_head_rl_config_validation(self):
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      config_types.RLConfig(
+          run_name="rl_fused_test",
+          model_name="qwen3-4b",
+          distill_fused_lm_head=True,
+          logits_via_embedding=False,
+      )
+
+  def test_fused_lm_head_valid_config(self):
+    config = self._init(
+        "distill_fused_lm_head=True", "logits_via_embedding=True", "max_target_length=64", "distill_lm_head_chunks=8"
+    )
+    self.assertTrue(config.distill_fused_lm_head)
 
 
 if __name__ == "__main__":

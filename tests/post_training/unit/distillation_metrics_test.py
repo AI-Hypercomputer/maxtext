@@ -746,6 +746,177 @@ class DistillationMetricsTest(unittest.TestCase):
           top_k_mask = jnp.any(jax.nn.one_hot(top_k_idx, vocab_size, dtype=jnp.bool_), axis=-2)
           np.testing.assert_array_equal(np.asarray(grad)[~np.asarray(top_k_mask)], 0.0)
 
+  # --- 10. Fused LM head ---------------------------------------------------
+
+  @staticmethod
+  def _reference_logits(hidden, embedding, head):
+    """Mirrors the tied-embedding branch of the decoder's apply_output_head."""
+    dot_dtype = jnp.float32 if head.logits_dot_in_fp32 else hidden.dtype
+    logits = jnp.einsum("...e,ve->...v", hidden, embedding.astype(jnp.bfloat16), preferred_element_type=dot_dtype)
+    if head.normalize_embedding_logits:
+      logits = logits / jnp.sqrt(hidden.shape[-1])
+    if head.final_logits_soft_cap:
+      logits = jnp.tanh(logits / head.final_logits_soft_cap) * head.final_logits_soft_cap
+    return logits
+
+  def _fused_inputs(self, seq_len=8):
+    rng = np.random.default_rng(13)
+    batch_size, emb, vocab_size = 2, 16, 32
+    s_hidden = jnp.asarray(rng.normal(size=(batch_size, seq_len, emb)).astype(np.float32))
+    t_hidden = jnp.asarray(rng.normal(size=(batch_size, seq_len, emb)).astype(np.float32))
+    s_emb = jnp.asarray(rng.normal(size=(vocab_size, emb)).astype(np.float32))
+    t_emb = jnp.asarray(rng.normal(size=(vocab_size, emb)).astype(np.float32))
+    targets = jnp.asarray(rng.integers(0, vocab_size, size=(batch_size, seq_len)).astype(np.int32))
+    return s_hidden, t_hidden, s_emb, t_emb, targets, vocab_size
+
+  def test_fused_lm_head_matches_unfused(self):
+    """Fused (chunked) LM-head losses and gradients match losses on precomputed logits."""
+    s_hidden, t_hidden, s_emb, t_emb, targets, vocab_size = self._fused_inputs()
+    for normalize in (True, False):
+      for soft_cap in (None, 3.0):
+        student_head = distillation_utils.LMHeadSpec(normalize, soft_cap, logits_dot_in_fp32=True)
+        # The teacher keeps its own settings (different soft cap) instead of reusing the student's.
+        teacher_head = distillation_utils.LMHeadSpec(normalize, 5.0, logits_dot_in_fp32=True)
+        kwargs = {"student_forward_fn": None, "teacher_forward_fn": None, "temperature": 2.0, "alpha": 0.5}
+        fused = distillation_utils.CombinedDistillationStrategy(
+            vocab_size=vocab_size,
+            fused_lm_head_chunks=4,
+            student_lm_head=student_head,
+            teacher_lm_head=teacher_head,
+            **kwargs,
+        )
+        unfused = distillation_utils.CombinedDistillationStrategy(vocab_size=vocab_size, **kwargs)
+        labels = fused.create_labels(targets)
+        t_logits = self._reference_logits(t_hidden, t_emb, teacher_head)
+
+        def fused_loss(s_h, s_e, strategy=fused, labels=labels):
+          s_out = distillation_utils.DistillationForwardOutput(logits=(s_h, s_e))
+          t_out = distillation_utils.DistillationForwardOutput(logits=(t_hidden, t_emb))
+          return strategy.compute_loss(s_out, t_out, labels)
+
+        def unfused_loss(s_h, s_e, strategy=unfused, head=student_head, t_logits=t_logits, labels=labels):
+          s_out = distillation_utils.DistillationForwardOutput(logits=self._reference_logits(s_h, s_e, head))
+          t_out = distillation_utils.DistillationForwardOutput(logits=t_logits)
+          return strategy.compute_loss(s_out, t_out, labels)
+
+        def grad_fn(f):
+          return jax.jit(jax.value_and_grad(f, argnums=(0, 1), has_aux=True))
+
+        (loss_f, metrics_f), (gh_f, ge_f) = grad_fn(fused_loss)(s_hidden, s_emb)
+        (loss_u, metrics_u), (gh_u, ge_u) = grad_fn(unfused_loss)(s_hidden, s_emb)
+        msg = f"normalize={normalize}, soft_cap={soft_cap}"
+        np.testing.assert_allclose(float(loss_f), float(loss_u), rtol=1e-5, err_msg=msg)
+        for key in ("distill/hard_loss", "distill/teacher_loss", "distill/kl_div_T1"):
+          np.testing.assert_allclose(_mean(metrics_f[key]), _mean(metrics_u[key]), rtol=1e-5, err_msg=msg)
+        np.testing.assert_allclose(np.asarray(gh_f), np.asarray(gh_u), rtol=1e-4, atol=1e-6, err_msg=msg)
+        # The student's (tied) embedding receives the LM-head gradient.
+        self.assertGreater(float(jnp.max(jnp.abs(ge_f))), 0.0)
+        # The embedding cotangent passes through the same bfloat16 cast as the decoder's LM head, so per-chunk
+        # accumulation differs from the single-matmul gradient by bfloat16 rounding.
+        np.testing.assert_allclose(np.asarray(ge_f), np.asarray(ge_u), rtol=2e-2, atol=1e-4, err_msg=msg)
+
+  def test_fused_lm_head_reverse_kl_matches_unfused(self):
+    """reverse_kl_weight gives the same soft loss with and without the fused LM head."""
+    s_hidden, t_hidden, s_emb, t_emb, targets, vocab_size = self._fused_inputs()
+    head = distillation_utils.LMHeadSpec(True, 3.0, logits_dot_in_fp32=True)
+    kwargs = {"student_forward_fn": None, "teacher_forward_fn": None, "alpha": 1.0, "reverse_kl_weight": 0.5}
+    fused = distillation_utils.CombinedDistillationStrategy(
+        vocab_size=vocab_size, fused_lm_head_chunks=2, student_lm_head=head, teacher_lm_head=head, **kwargs
+    )
+    unfused = distillation_utils.CombinedDistillationStrategy(vocab_size=vocab_size, **kwargs)
+    labels = fused.create_labels(targets)
+    _, metrics_f = fused.compute_loss(
+        distillation_utils.DistillationForwardOutput(logits=(s_hidden, s_emb)),
+        distillation_utils.DistillationForwardOutput(logits=(t_hidden, t_emb)),
+        labels,
+    )
+    _, metrics_u = unfused.compute_loss(
+        distillation_utils.DistillationForwardOutput(logits=self._reference_logits(s_hidden, s_emb, head)),
+        distillation_utils.DistillationForwardOutput(logits=self._reference_logits(t_hidden, t_emb, head)),
+        labels,
+    )
+    for key in ("distill/kl_div_at_T", "distill/kl_div_T1"):
+      np.testing.assert_allclose(_mean(metrics_f[key]), _mean(metrics_u[key]), rtol=1e-5)
+
+  def test_fused_lm_head_eval_loss_matches_unfused(self):
+    s_hidden, _, s_emb, _, targets, vocab_size = self._fused_inputs()
+    head = distillation_utils.LMHeadSpec(True, 3.0, logits_dot_in_fp32=True)
+    fused = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        fused_lm_head_chunks=2,
+        student_lm_head=head,
+        teacher_lm_head=head,
+    )
+    labels = fused.create_labels(targets)
+    loss_f, _ = fused.compute_eval_loss(distillation_utils.DistillationForwardOutput(logits=(s_hidden, s_emb)), labels)
+    s_logits = self._reference_logits(s_hidden, s_emb, head)
+    loss_u, _ = fused.compute_eval_loss(distillation_utils.DistillationForwardOutput(logits=s_logits), labels)
+    np.testing.assert_allclose(float(loss_f), float(loss_u), rtol=1e-5)
+
+  def test_fused_lm_head_bf16_dot_matches_unfused(self):
+    """logits_dot_in_fp32=False with bfloat16 hidden states matches unfused reference."""
+    s_hidden, t_hidden, s_emb, t_emb, targets, vocab_size = self._fused_inputs()
+    s_hidden = s_hidden.astype(jnp.bfloat16)
+    t_hidden = t_hidden.astype(jnp.bfloat16)
+    head = distillation_utils.LMHeadSpec(True, None, logits_dot_in_fp32=False)
+    fused = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        fused_lm_head_chunks=2,
+        student_lm_head=head,
+        teacher_lm_head=head,
+    )
+    unfused = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None, teacher_forward_fn=None, vocab_size=vocab_size
+    )
+    labels = fused.create_labels(targets)
+    loss_f, _ = fused.compute_loss(
+        distillation_utils.DistillationForwardOutput(logits=(s_hidden, s_emb)),
+        distillation_utils.DistillationForwardOutput(logits=(t_hidden, t_emb)),
+        labels,
+    )
+    loss_u, _ = unfused.compute_loss(
+        distillation_utils.DistillationForwardOutput(logits=self._reference_logits(s_hidden, s_emb, head)),
+        distillation_utils.DistillationForwardOutput(logits=self._reference_logits(t_hidden, t_emb, head)),
+        labels,
+    )
+    np.testing.assert_allclose(float(loss_f), float(loss_u), rtol=1e-5)
+
+  def test_fused_lm_head_rejects_non_divisible_chunks(self):
+    s_hidden, t_hidden, s_emb, t_emb, targets, vocab_size = self._fused_inputs(seq_len=6)
+    head = distillation_utils.LMHeadSpec(True, None, logits_dot_in_fp32=True)
+    fused = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        fused_lm_head_chunks=4,
+        student_lm_head=head,
+        teacher_lm_head=head,
+    )
+    s_out = distillation_utils.DistillationForwardOutput(logits=(s_hidden, s_emb))
+    t_out = distillation_utils.DistillationForwardOutput(logits=(t_hidden, t_emb))
+    with self.assertRaisesRegex(ValueError, "divisible"):
+      fused.compute_loss(s_out, t_out, fused.create_labels(targets))
+
+  def test_fused_lm_head_requires_both_models_fused(self):
+    s_hidden, _, s_emb, _, targets, vocab_size = self._fused_inputs()
+    head = distillation_utils.LMHeadSpec(True, None, logits_dot_in_fp32=True)
+    fused = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        fused_lm_head_chunks=4,
+        student_lm_head=head,
+        teacher_lm_head=head,
+    )
+    s_out = distillation_utils.DistillationForwardOutput(logits=(s_hidden, s_emb))
+    t_out = distillation_utils.DistillationForwardOutput(logits=jnp.zeros(targets.shape + (vocab_size,)))
+    with self.assertRaisesRegex(ValueError, "both the student and the teacher"):
+      fused.compute_loss(s_out, t_out, fused.create_labels(targets))
+
   def test_reverse_kl_weight_mixes_forward_and_reverse_kl(self):
     """reverse_kl_weight w gives (1 - w) * KL(T || S) + w * KL(S || T); kl_div_T1 stays the forward KL."""
     vocab_size, batch_size, seq_len = 16, 2, 8

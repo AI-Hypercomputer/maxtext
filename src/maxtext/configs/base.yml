@@ -2050,6 +2050,11 @@ distill_beta: 0.0
 # distill_feature_loss_type is the type of loss to use for feature distillation ("cosine" or "l2").
 distill_feature_loss_type: "cosine"
 distill_layer_indices: None
+# If True (requires logits_via_embedding), the model returns (hidden_states, embedding_table) in training and the
+# distillation losses project to logits in distill_lm_head_chunks sequence chunks instead of materializing
+# full-vocabulary logits. distill_lm_head_chunks must divide max_target_length.
+distill_fused_lm_head: False
+distill_lm_head_chunks: 8
 # Dynamic loss weight scheduling: set *_end to a target value and *_schedule to "linear" or "cosine".
 # When *_end is None (default), the corresponding weight stays fixed throughout training.
 distill_alpha_end: None

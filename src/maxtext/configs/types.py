@@ -4116,6 +4116,21 @@ class Distillation(BaseModel):
       description="The type of loss to use for feature distillation ('cosine' or 'l2').",
   )
   distill_layer_indices: None | list = Field(None, description="Feature indices for feature loss.")
+  distill_fused_lm_head: bool = Field(
+      False,
+      description=(
+          "If True, the model returns (hidden_states, embedding_table) instead of logits in training mode and the "
+          "distillation losses project to logits in sequence chunks (distill_lm_head_chunks), so full-vocabulary "
+          "logits are never materialized for the whole sequence. Each model's normalize_embedding_logits, "
+          "final_logits_soft_cap and logits_dot_in_fp32 are applied. Requires logits_via_embedding=True."
+      ),
+  )
+  distill_lm_head_chunks: PositiveInt = Field(
+      8,
+      description=(
+          "Number of sequence chunks used by distill_fused_lm_head (training and eval). Must divide max_target_length."
+      ),
+  )
   distill_alpha_end: Optional[float] = Field(None, description="Target alpha at end of training. None keeps alpha fixed.")
   distill_alpha_schedule: Literal["constant", "linear", "cosine"] = Field(
       "constant",
@@ -6137,6 +6152,34 @@ def _validate_weight_sparsity(config: "MaxTextConfig | RLConfig") -> None:
       raise ValueError("weight_sparsity_n/m without quantization is not supported with use_batch_split_schedule=True.")
 
 
+def _validate_distill_fused_lm_head(config: "MaxTextConfig | RLConfig") -> None:
+  """Validates `distill_fused_lm_head` across MaxTextConfig and RLConfig."""
+  if not config.distill_fused_lm_head:
+    return
+  if not config.logits_via_embedding:
+    raise ValueError("distill_fused_lm_head requires logits_via_embedding=True (tied embedding LM head).")
+  if config.use_m3_model:
+    raise ValueError("distill_fused_lm_head is not supported with use_m3_model=True.")
+  if config.num_vocab_tiling > 1:
+    raise ValueError("distill_fused_lm_head is incompatible with num_vocab_tiling > 1.")
+  if config.shard_mode == ShardMode.EXPLICIT:
+    raise ValueError("distill_fused_lm_head does not support shard_mode='explicit'.")
+  if config.parameter_memory_host_offload:
+    raise ValueError(
+        "distill_fused_lm_head does not support parameter_memory_host_offload: the fused head reads the "
+        "embedding table directly instead of moving it to device."
+    )
+  if config.mtp_num_layers > 0:
+    raise ValueError("distill_fused_lm_head does not support multi-token prediction (mtp_num_layers > 0).")
+  if config.offline_data_dir:
+    raise ValueError("distill_fused_lm_head is only supported for online distillation (offline_data_dir unset).")
+  if config.max_target_length % config.distill_lm_head_chunks != 0:
+    raise ValueError(
+        f"max_target_length ({config.max_target_length}) must be divisible by distill_lm_head_chunks "
+        f"({config.distill_lm_head_chunks})."
+    )
+
+
 def _validate_moe_packed_routing_maps(config: "MaxTextConfig | RLConfig") -> None:
   """Validates `moe_packed_routing_maps`; the custom remat `tensors` list places its checkpoint name.
 
@@ -8113,6 +8156,9 @@ class MaxTextConfig(
 
     # Validate selective weight sparsity
     _validate_weight_sparsity(self)
+
+    # Validate the fused distillation LM head.
+    _validate_distill_fused_lm_head(self)
 
     # E. HARDWARE-DEPENDENT CALCULATIONS
     if self.elastic_enabled:
@@ -10771,6 +10817,7 @@ class RLConfig(
     self.moe_mlp_dim = int((2**mlp_dim_scale) * getattr(self, "base_moe_mlp_dim", 0))
     self.num_decoder_layers = int((2**layer_scale) * self.base_num_decoder_layers)
     _validate_weight_sparsity(self)
+    _validate_distill_fused_lm_head(self)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access
     _resolve_prune_shared_indexers(self)
