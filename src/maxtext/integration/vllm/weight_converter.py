@@ -18,8 +18,10 @@ import abc
 import dataclasses
 import gc
 import logging
+import math
+import operator
 import re
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from flax import nnx, traverse_util
 import jax
@@ -35,6 +37,7 @@ from maxtext.integration.vllm.convert_utils import (
     _get_n_shards,
     _jit_repeat_axes,
     _jit_unstack,
+    _partition_size,
     _scanned_sharding_from_per_layer,
     _sharding_summary,
     normalize_dtype,
@@ -42,6 +45,9 @@ from maxtext.integration.vllm.convert_utils import (
     resolve_rollout_tp,
 )
 from maxtext.layers.quantizations import quantize_weight_per_channel
+
+DEFAULT_ALIGN_REPLICATE_MAX_BYTES = 16 * 1024 * 1024
+DEFAULT_ALIGN_MAX_REPLICATED_SHARD_BYTES = 4 * 1024 * 1024
 
 
 # ==========================================
@@ -406,6 +412,31 @@ class WeightConverter:
         "convert_streaming is only supported in direct MaxText-to-MaxText mode (rollout_backend='maxtext' and rules=None)."
     )
 
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Optional[Mapping[str, Sequence[int]]],
+      *,
+      replicate_max_bytes: int = DEFAULT_ALIGN_REPLICATE_MAX_BYTES,
+  ) -> None:
+    """Configures rollout per-weight mesh shapes for target-free ICI alignment.
+
+    Applies only in direct MaxText-to-MaxText mode (`rules=None`) during
+    target-free conversion (`target_state=None`); torchax rule mode validates
+    the arguments and logs before ignoring them.
+
+    Args:
+      mesh_shapes: Mapping from parameter key to positive per-axis rollout shard
+        counts, or None to disable alignment.
+      replicate_max_bytes: Global byte threshold below which unused trainer mesh
+        axes stay replicated to match the rollout shard grid directly.
+    """
+    validated_max_bytes = validate_replicate_max_bytes(replicate_max_bytes)
+    if self._direct is not None:
+      self._direct.set_rollout_mesh_shapes(mesh_shapes, replicate_max_bytes=validated_max_bytes)
+    elif mesh_shapes is not None:
+      normalize_rollout_mesh_shapes(mesh_shapes)
+      logging.info("WeightConverter: ignoring rollout mesh shapes in torchax rule mode.")
+
 
 # ==========================================
 # 4. Registries and Builders
@@ -494,6 +525,328 @@ _UNROLLED_LAYER_TOKEN = re.compile(r"^layers?_(\d+)$")
 _NON_WEIGHT_PATH_PREFIXES = ("cache", "rngs", "intermediates")
 
 _SUPPORTED_TARGET_FREE_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)})
+
+# Matches `tunix.dist_rl.weight_sync.weight_utils.param_key` so rollout mesh
+# shape keys pair identically with converter target keys.
+_PARAM_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
+_FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
+
+
+def canonical_param_key(key: Union[str, Sequence[Any]]) -> str:
+  """Returns the canonical dotted key matching Tunix `weight_utils.param_key`."""
+  segments: List[str] = []
+  if isinstance(key, str):
+    raw_parts = [(bracketed or dotted).strip("'\"") for bracketed, dotted in _PARAM_PATH_COMPONENT_RE.findall(key)]
+  else:
+    raw_parts = [str(part).strip("'\"") for part in key]
+  for component in raw_parts:
+    if not component:
+      continue
+    folded = _FOLDED_INDEX_RE.match(component)
+    segments.extend(folded.groups() if folded else (component,))
+  while segments and segments[0] in ("base", "model"):
+    segments.pop(0)
+  if segments and segments[-1] == "value":
+    segments.pop()
+  return ".".join(segments)
+
+
+def _require_int(value: Any, label: str, *, min_value: int) -> int:
+  """Validates `value` as a non-bool integer >= `min_value`."""
+  if isinstance(value, bool):
+    raise ValueError(f"{label} must be an int >= {min_value}, got {value!r}")
+  try:
+    result = operator.index(value)
+  except TypeError as exc:
+    raise ValueError(f"{label} must be an int >= {min_value}, got {value!r}") from exc
+  if result < min_value:
+    raise ValueError(f"{label} must be >= {min_value}, got {result}")
+  return result
+
+
+def validate_replicate_max_bytes(replicate_max_bytes: int) -> int:
+  """Validates and returns a non-negative integer `replicate_max_bytes` threshold."""
+  return _require_int(replicate_max_bytes, "replicate_max_bytes", min_value=0)
+
+
+def normalize_rollout_mesh_shapes(
+    mesh_shapes: Optional[Mapping[str, Sequence[int]]],
+) -> Optional[Dict[str, Tuple[int, ...]]]:
+  """Normalizes and validates rollout per-weight mesh shapes keyed canonically."""
+  if mesh_shapes is None:
+    return None
+  normalized: Dict[str, Tuple[int, ...]] = {}
+  for raw_key, raw_mesh_shape in mesh_shapes.items():
+    canon = canonical_param_key(raw_key)
+    if not canon:
+      continue
+    dims = tuple(_require_int(d, f"Rollout mesh shape dim for {raw_key!r}", min_value=1) for d in raw_mesh_shape)
+    prev = normalized.get(canon)
+    if prev is not None and prev != dims:
+      raise ValueError(f"Conflicting rollout mesh shapes for canonical key {canon!r}: {prev} vs {dims}")
+    normalized[canon] = dims
+  return normalized
+
+
+def _pspec_mesh_shape(pspec: jax.sharding.PartitionSpec, trainer_mesh: jax.sharding.Mesh, rank: int) -> Tuple[int, ...]:
+  """Logical shard count per tensor axis for `pspec` on `trainer_mesh`."""
+  return tuple(int(_partition_size(pspec[dim] if dim < len(pspec) else None, trainer_mesh)) for dim in range(rank))
+
+
+def _current_mesh_shape(shape: Tuple[int, ...], sharding: jax.sharding.NamedSharding) -> Optional[Tuple[int, ...]]:
+  """Returns per-axis shard counts for `shape` under `sharding`, or None if uneven."""
+  try:
+    local = sharding.shard_shape(shape)
+  except ValueError:
+    return None
+  if any(s <= 0 or g % s != 0 for g, s in zip(shape, local)):
+    return None
+  return tuple(int(g // s) for g, s in zip(shape, local))
+
+
+def _has_explicit_mesh_axes(sharding: jax.sharding.NamedSharding) -> bool:
+  """Returns True when `sharding.mesh` uses explicit sharding axes."""
+  return any(t == jax.sharding.AxisType.Explicit for t in getattr(sharding.mesh, "axis_types", ()))
+
+
+def _constrain_or_reshard(arr: Any, sharding: jax.sharding.NamedSharding) -> Any:
+  """Reshards `arr` via `jax.sharding.reshard` on explicit meshes or `with_sharding_constraint` on auto meshes."""
+  if _has_explicit_mesh_axes(sharding):
+    return jax.sharding.reshard(arr, sharding)
+  return jax.lax.with_sharding_constraint(arr, sharding)
+
+
+def _triggers_tpu_compact_tile_bitcast_bug(shape: Tuple[int, ...], itemsize: int, mesh_shape: Tuple[int, ...]) -> bool:
+  """Returns True for 3D+ 16-bit shards hitting an XLA TPU7x compact-tile bug.
+
+  Under `compute_on("device_host")` D2H lowering on TPU7x, XLA post-optimization
+  can emit an invalid `u16[...,8,1,256]{...:T(2,128)(2,1)} bitcast` (4x physical
+  size mismatch against `bf16[...,1,256]{2,1,0}`) when a rank >= 3, 2-byte
+  (bf16/fp16) local shard has `shard[-2] == 1` and `shard[-3] >= 8`.
+
+  Args:
+    shape: Global tensor shape.
+    itemsize: Element size in bytes.
+    mesh_shape: Per-dimension shard counts across the tensor axes.
+
+  Returns:
+    Whether the local shard geometry hits the TPU7x compact-tile bitcast bug.
+  """
+  if len(shape) < 3 or itemsize != 2:
+    return False
+  return (shape[-2] // mesh_shape[-2]) == 1 and (shape[-3] // mesh_shape[-3]) >= 8
+
+
+def _subsets_with_product(
+    pool: Sequence[Tuple[str, int]],
+    target: int,
+    axis_order: Mapping[str, int],
+) -> List[Tuple[str, ...]]:
+  """Returns subsets of `pool` whose sizes multiply to `target`, preferring fewer rightmost axes."""
+  matches: List[Tuple[str, ...]] = []
+  n = len(pool)
+
+  def _dfs(idx: int, cur_prod: int, chosen: List[str]) -> None:
+    if cur_prod == target:
+      matches.append(tuple(chosen))
+      return
+    if idx == n or cur_prod > target:
+      return
+    name, sz = pool[idx]
+    if target % (cur_prod * sz) == 0:
+      chosen.append(name)
+      _dfs(idx + 1, cur_prod * sz, chosen)
+      chosen.pop()
+    _dfs(idx + 1, cur_prod, chosen)
+
+  _dfs(0, 1, [])
+  matches.sort(key=lambda sub: (len(sub), -sum(axis_order[a] for a in sub)))
+  return matches
+
+
+def _assign_exact(
+    targets: Sequence[Tuple[int, int]],
+    pool: Sequence[Tuple[str, int]],
+    axis_order: Mapping[str, int],
+) -> Optional[Dict[int, Tuple[str, ...]]]:
+  """Assigns disjoint subsets of `pool` to satisfy every `(dim, required_shards)` target."""
+  if not targets:
+    return {}
+  dim, req = targets[0]
+  for sub in _subsets_with_product(pool, req, axis_order):
+    sub_set = set(sub)
+    rem_pool = [item for item in pool if item[0] not in sub_set]
+    rest = _assign_exact(targets[1:], rem_pool, axis_order)
+    if rest is not None:
+      rest[dim] = sub
+      return rest
+  return None
+
+
+def _format_pspec(dim_axes: Sequence[Sequence[str]], axis_order: Mapping[str, int]) -> jax.sharding.PartitionSpec:
+  """Builds a `PartitionSpec` with mesh axes ordered by `axis_order` on each tensor axis."""
+  entries: List[Optional[Union[str, Tuple[str, ...]]]] = []
+  for axes in dim_axes:
+    ordered = tuple(sorted(axes, key=lambda a: axis_order[a]))
+    if not ordered:
+      entries.append(None)
+    elif len(ordered) == 1:
+      entries.append(ordered[0])
+    else:
+      entries.append(ordered)
+  return jax.sharding.PartitionSpec(*entries)
+
+
+def _compute_aligned_pspec(
+    shape: Tuple[int, ...],
+    itemsize: int,
+    dst_mesh_shape: Sequence[int],
+    trainer_mesh: jax.sharding.Mesh,
+    *,
+    replicate_max_bytes: int = DEFAULT_ALIGN_REPLICATE_MAX_BYTES,
+    max_replicated_shard_bytes: int = DEFAULT_ALIGN_MAX_REPLICATED_SHARD_BYTES,
+) -> Optional[jax.sharding.PartitionSpec]:
+  """Computes a trainer-mesh `PartitionSpec` aligned to `dst_mesh_shape`.
+
+  Aligns trainer sharding `T'` to rollout sharding `R` so Raiden transfers are
+  fan-out-free (`T'_d % R_d == 0` for all `d`) and prefer contiguous inner axes
+  (`T'_d == R_d` for `d > d_outer`):
+
+  - For small tensors (`global_nbytes < replicate_max_bytes`), matches `R`
+    directly and leaves unused trainer mesh axes replicated.
+  - For large tensors (`global_nbytes >= replicate_max_bytes`), matches inner
+    axes `d > d_outer` to `R_d` and places remaining trainer mesh axes onto
+    `d_outer` (the first non-singleton axis). If leftover axes cannot fit on
+    `d_outer` and per-shard size exceeds `max_replicated_shard_bytes`, leftover
+    axes are absorbed onto divisible inner axes (preserving `T'_d % R_d == 0`,
+    though striding those inner axes).
+  - When no exact candidate exists or matching `dst[-2]` would emit a 3D+
+    16-bit shard hitting the TPU7x compact-tile bitcast bug, relaxes axis `-2`
+    to the largest divisor of `dst[-2]` keeping `shard[-2] >= 2` (or returns
+    None if no safe alignment exists).
+
+  Args:
+    shape: Global tensor shape.
+    itemsize: Element size in bytes.
+    dst_mesh_shape: Rollout per-dimension shard counts.
+    trainer_mesh: Physical trainer JAX mesh.
+    replicate_max_bytes: Global byte threshold below which unused trainer axes
+      stay replicated to match `dst_mesh_shape` directly.
+    max_replicated_shard_bytes: Upper bound on per-shard byte size for partially
+      replicated outer-axis placements.
+
+  Returns:
+    Aligned `PartitionSpec` on `trainer_mesh`, or None if no valid alignment
+    exists (caller keeps the original sharding).
+  """
+  rank = len(shape)
+  if rank == 0 or len(dst_mesh_shape) != rank or itemsize <= 0:
+    return None
+  dst = tuple(int(x) for x in dst_mesh_shape)
+  if any(dst_shards <= 0 or dim_size <= 0 or (dim_size % dst_shards) != 0 for dim_size, dst_shards in zip(shape, dst)):
+    return None
+
+  axis_order = {name: idx for idx, name in enumerate(trainer_mesh.axis_names)}
+  nontrivial = [
+      (name, int(trainer_mesh.shape[name])) for name in trainer_mesh.axis_names if int(trainer_mesh.shape[name]) > 1
+  ]
+  if not nontrivial:
+    if any(d != 1 for d in dst) or _triggers_tpu_compact_tile_bitcast_bug(shape, itemsize, (1,) * rank):
+      return None
+    return jax.sharding.PartitionSpec(*([None] * rank))
+
+  nbytes = math.prod(shape) * itemsize
+
+  def _solve_for_dst(target_dst: Tuple[int, ...]) -> Optional[jax.sharding.PartitionSpec]:
+    if nbytes < replicate_max_bytes:
+      small_targets = [(d, target_dst[d]) for d in range(rank - 1, -1, -1) if target_dst[d] > 1]
+      exact = _assign_exact(small_targets, nontrivial, axis_order)
+      if exact is not None:
+        dim_axes: List[List[str]] = [[] for _ in range(rank)]
+        for d, axes in exact.items():
+          dim_axes[d] = list(axes)
+        return _format_pspec(dim_axes, axis_order)
+
+    d_outer = next((d for d, s in enumerate(shape) if s > 1), 0)
+    inner_targets = [(d, target_dst[d]) for d in range(rank - 1, d_outer, -1) if target_dst[d] > 1]
+    inner_assign = _assign_exact(inner_targets, nontrivial, axis_order)
+    if inner_assign is None:
+      return None
+
+    used: set[str] = set()
+    for axes in inner_assign.values():
+      used.update(axes)
+    rem_pool = [(name, sz) for name, sz in nontrivial if name not in used]
+
+    # Pick the largest-product subset of `rem_pool` for `d_outer` that is both a
+    # multiple of `target_dst[d_outer]` and divides `shape[d_outer]`.
+    def _search_outer(
+        idx: int, cur_prod: int, chosen: Tuple[str, ...]
+    ) -> Optional[Tuple[int, int, int, Tuple[str, ...]]]:
+      if idx == len(rem_pool):
+        if cur_prod % target_dst[d_outer] == 0 and shape[d_outer] % cur_prod == 0:
+          score = (cur_prod, -len(chosen), -sum(axis_order[a] for a in chosen))
+          return (*score, chosen)
+        return None
+      name, sz = rem_pool[idx]
+      best: Optional[Tuple[int, int, int, Tuple[str, ...]]] = None
+      if shape[d_outer] % (cur_prod * sz) == 0:
+        best = _search_outer(idx + 1, cur_prod * sz, chosen + (name,))
+      without_axis = _search_outer(idx + 1, cur_prod, chosen)
+      if without_axis is not None and (best is None or without_axis[:3] > best[:3]):
+        best = without_axis
+      return best
+
+    best_outer = _search_outer(0, 1, ())
+    if best_outer is None:
+      return None
+
+    outer_prod, _, _, outer_axes = best_outer
+    dim_axes = [[] for _ in range(rank)]
+    current_ways = [1] * rank
+    for d, axes in inner_assign.items():
+      dim_axes[d] = list(axes)
+      current_ways[d] = target_dst[d]
+    dim_axes[d_outer] = list(outer_axes)
+    current_ways[d_outer] = outer_prod
+
+    outer_set = set(outer_axes)
+    leftover = [(name, sz) for name, sz in rem_pool if name not in outer_set]
+    if not leftover:
+      return _format_pspec(dim_axes, axis_order)
+
+    shard_bytes = nbytes // math.prod(current_ways)
+    if nbytes < replicate_max_bytes or shard_bytes <= max_replicated_shard_bytes:
+      return _format_pspec(dim_axes, axis_order)
+
+    for name, sz in sorted(leftover, key=lambda item: (-item[1], axis_order[item[0]])):
+      for d in range(d_outer + 1, rank):
+        if shape[d] % (current_ways[d] * sz) == 0:
+          dim_axes[d].append(name)
+          current_ways[d] *= sz
+          break
+
+    if (nbytes // math.prod(current_ways)) > max_replicated_shard_bytes:
+      return None
+    return _format_pspec(dim_axes, axis_order)
+
+  candidate = _solve_for_dst(dst)
+  if candidate is not None and not _triggers_tpu_compact_tile_bitcast_bug(
+      shape, itemsize, _pspec_mesh_shape(candidate, trainer_mesh, rank)
+  ):
+    return candidate
+
+  if rank >= 3 and itemsize == 2 and dst[-2] > 1 and shape[-2] >= 2:
+    for relaxed_m2 in range(dst[-2] - 1, 0, -1):
+      if dst[-2] % relaxed_m2 != 0 or (shape[-2] // relaxed_m2) < 2:
+        continue
+      relaxed = _solve_for_dst(dst[:-2] + (relaxed_m2, dst[-1]))
+      if relaxed is not None and not _triggers_tpu_compact_tile_bitcast_bug(
+          shape, itemsize, _pspec_mesh_shape(relaxed, trainer_mesh, rank)
+      ):
+        return relaxed
+
+  return None
 
 
 def _cast_target_free_floating_leaf(val: Any, target_dtype: Any, path: str) -> Any:
@@ -811,6 +1164,12 @@ class MaxTextToMaxTextConverter:
     self._plan: Optional[List[_PlanEntry]] = None
     self._groups: Optional[List[_PlanGroup]] = None
     self._compiled_target_free_groups: Dict[Tuple[int, Optional[int], Any], Callable[..., Tuple[jax.Array, ...]]] = {}
+    self._compiled_aligned_target_free_groups: Dict[Any, Callable[..., Tuple[jax.Array, ...]]] = {}
+    self._rollout_mesh_shapes: Optional[Dict[str, Tuple[int, ...]]] = None
+    self._align_replicate_max_bytes: int = DEFAULT_ALIGN_REPLICATE_MAX_BYTES
+    self._jit_reshard_fns: Dict[jax.sharding.NamedSharding, Callable[..., Any]] = {}
+    self._jit_unstack_aligned_fns: Dict[Any, Callable[..., Tuple[Any, ...]]] = {}
+    self._alignment_summary_logged: bool = False
 
     logging.info(
         "MaxTextToMaxTextConverter: %d layers, cycle=%d, %d scanned blocks, "
@@ -830,6 +1189,232 @@ class MaxTextToMaxTextConverter:
 
   def _resolve_target_dtype(self):
     return normalize_dtype(self.target_dtype)
+
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Optional[Mapping[str, Sequence[int]]],
+      *,
+      replicate_max_bytes: int = DEFAULT_ALIGN_REPLICATE_MAX_BYTES,
+  ) -> None:
+    """Configures rollout per-weight mesh shapes for trainer-side ICI alignment."""
+    validated_max_bytes = validate_replicate_max_bytes(replicate_max_bytes)
+    normalized = normalize_rollout_mesh_shapes(mesh_shapes)
+    if (normalized, validated_max_bytes) == (self._rollout_mesh_shapes, self._align_replicate_max_bytes):
+      return
+    self._align_replicate_max_bytes = validated_max_bytes
+    self._rollout_mesh_shapes = normalized
+    self._compiled_target_free_groups.clear()
+    self._compiled_aligned_target_free_groups.clear()
+    self._jit_reshard_fns.clear()
+    self._jit_unstack_aligned_fns.clear()
+    self._alignment_summary_logged = False
+    if normalized is not None:
+      logging.info(
+          "MaxTextToMaxTextConverter: configured rollout mesh shapes for %d parameter(s) (replicate_max_bytes=%d).",
+          len(normalized),
+          self._align_replicate_max_bytes,
+      )
+
+  def _lookup_dst_mesh_shape(self, tgt_key: Tuple[Any, ...]) -> Optional[Tuple[int, ...]]:
+    if not self._rollout_mesh_shapes:
+      return None
+    return self._rollout_mesh_shapes.get(canonical_param_key(tgt_key))
+
+  def _resolve_aligned_sharding(
+      self,
+      unrolled_shape: Tuple[int, ...],
+      itemsize: int,
+      tgt_key: Tuple[Any, ...],
+      sharding: Any,
+      *,
+      current_unrolled_mesh_shape: Optional[Tuple[int, ...]] = None,
+      scan_axis_sharded: bool = False,
+  ) -> Optional[jax.sharding.NamedSharding]:
+    """Returns a target `NamedSharding` if resharding is needed, else None."""
+    if not self._rollout_mesh_shapes or not isinstance(sharding, jax.sharding.NamedSharding):
+      return None
+    dst_mesh_shape = self._lookup_dst_mesh_shape(tgt_key)
+    if dst_mesh_shape is None:
+      return None
+    aligned_pspec = _compute_aligned_pspec(
+        unrolled_shape,
+        itemsize,
+        dst_mesh_shape,
+        sharding.mesh,
+        replicate_max_bytes=self._align_replicate_max_bytes,
+    )
+    if aligned_pspec is None:
+      return None
+    target_mesh_shape = _pspec_mesh_shape(aligned_pspec, sharding.mesh, len(unrolled_shape))
+    if not scan_axis_sharded and current_unrolled_mesh_shape == target_mesh_shape:
+      return None
+    return jax.sharding.NamedSharding(sharding.mesh, aligned_pspec, memory_kind=sharding.memory_kind)
+
+  def _jit_reshard(self, arr: Any, out_sharding: jax.sharding.NamedSharding) -> Any:
+    """Reshards `arr` to `out_sharding` using a cached JIT executable."""
+    if isinstance(arr, jax.ShapeDtypeStruct):
+      return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=out_sharding)
+    fn = self._jit_reshard_fns.get(out_sharding)
+    if fn is None:
+      if _has_explicit_mesh_axes(out_sharding):
+        fn = jax.jit(lambda x: jax.sharding.reshard(x, out_sharding))
+      else:
+        fn = jax.jit(lambda x: x, out_shardings=out_sharding)
+      self._jit_reshard_fns[out_sharding] = fn
+    return fn(arr)
+
+  def _jit_unstack_aligned(
+      self,
+      arr: Any,
+      axis: int,
+      out_sharding: jax.sharding.NamedSharding,
+  ) -> Tuple[Any, ...]:
+    """Unstacks a scanned tensor along `axis` with one bulk ICI reshard before slicing."""
+    norm_axis = axis % arr.ndim
+    num_blocks = arr.shape[norm_axis]
+    scanned_sharding = _scanned_sharding_from_per_layer(out_sharding, norm_axis)
+    cache_key = (norm_axis, num_blocks, scanned_sharding, out_sharding)
+    fn = self._jit_unstack_aligned_fns.get(cache_key)
+    if fn is None:
+
+      def _unstack(x):
+        x = _constrain_or_reshard(x, scanned_sharding)
+        return tuple(jnp.unstack(x, axis=norm_axis))
+
+      if _has_explicit_mesh_axes(out_sharding):
+        fn = jax.jit(_unstack)
+      else:
+        fn = jax.jit(_unstack, out_shardings=(out_sharding,) * num_blocks)
+      self._jit_unstack_aligned_fns[cache_key] = fn
+    return fn(arr)
+
+  def _maybe_reshard_leaf(self, arr: Any, tgt_key: Tuple[Any, ...], *, src_sharding: Any = None) -> Any:
+    """Reshards `arr` over trainer ICI to align with rollout sharding if configured."""
+    if not self._rollout_mesh_shapes:
+      return arr
+    sharding = getattr(arr, "sharding", None)
+    if sharding is None:
+      sharding = src_sharding
+    if not isinstance(sharding, jax.sharding.NamedSharding):
+      return arr
+    shape = tuple(int(d) for d in arr.shape)
+    is_abstract = isinstance(arr, jax.ShapeDtypeStruct)
+    current_mesh_shape = None if is_abstract else _current_mesh_shape(shape, sharding)
+    if not is_abstract and current_mesh_shape is None:
+      return arr
+    aligned = self._resolve_aligned_sharding(
+        shape,
+        int(jnp.dtype(arr.dtype).itemsize),
+        tgt_key,
+        sharding,
+        current_unrolled_mesh_shape=current_mesh_shape,
+    )
+    if aligned is None:
+      return arr
+    return self._jit_reshard(arr, aligned)
+
+  def _reshard_outputs(
+      self,
+      pairs: Sequence[Tuple[Tuple[Any, ...], Any]],
+      *,
+      scales_only: bool = False,
+      src_sharding: Any = None,
+  ) -> List[Tuple[Tuple[Any, ...], Any]]:
+    """Reshards converted `(target_key, array)` pairs when rollout mesh shapes are set.
+
+    For FP8 MoE groups (`scales_only=True`), expert weight tensors stay in their
+    trainer sharding to avoid all-to-all across large expert arrays; only tiny
+    per-channel `*_scale` tensors reshard to eliminate micro-stride fan-out.
+
+    Args:
+      pairs: Sequence of `(target_key, array)` pairs to consider for resharding.
+      scales_only: When True, reshard only `*_scale` leaves.
+      src_sharding: Fallback `NamedSharding` for abstract `ShapeDtypeStruct`
+        leaves whose sharding was dropped during dtype casting.
+
+    Returns:
+      List of `(target_key, array)` pairs with aligned shardings applied.
+    """
+    if not self._rollout_mesh_shapes:
+      return list(pairs)
+    return [
+        (
+            tgt_key,
+            self._maybe_reshard_leaf(arr, tgt_key, src_sharding=src_sharding)
+            if (not scales_only or str(tgt_key[-1]).endswith("_scale"))
+            else arr,
+        )
+        for tgt_key, arr in pairs
+    ]
+
+  def _unrolled_slice_shape(self, scanned_shape: Tuple[int, ...], path: str) -> Tuple[int, ...]:
+    """Computes the per-layer shape produced by `_slice_bulk_target_free`."""
+    norm_axis = self.scan_axis % len(scanned_shape)
+    unrolled_shape = list(scanned_shape[:norm_axis] + scanned_shape[norm_axis + 1 :])
+    last_key = path.split(".")[-1]
+    if last_key in MOE_MLP_WEIGHTS and self.padded_base_moe_mlp_dim is not None:
+      if last_key == "wo" and self.padded_base_moe_mlp_dim > unrolled_shape[1]:
+        unrolled_shape[1] = self.padded_base_moe_mlp_dim
+      elif last_key in ("wi_0", "wi_1", "wi") and self.padded_base_moe_mlp_dim > unrolled_shape[-1]:
+        unrolled_shape[-1] = self.padded_base_moe_mlp_dim
+    is_kv = "key.kernel" in path or "value.kernel" in path
+    if (
+        is_kv
+        and self.kv_replication > 1
+        and (self.base_num_kv_heads is None or unrolled_shape[-2] == self.base_num_kv_heads)
+    ):
+      unrolled_shape[-2] = unrolled_shape[-2] * self.kv_replication
+    return tuple(unrolled_shape)
+
+  def _resolve_slice_group_alignment(
+      self,
+      group: _PlanGroup,
+      raw_val: Any,
+      calc_dtype: Any,
+  ) -> Tuple[Optional[jax.sharding.NamedSharding], bool]:
+    """Resolves `(uniform_aligned_sharding, per_target_fallback)` from concrete `raw_val`."""
+    if not self._rollout_mesh_shapes or not group.targets or group.quantize_to_fp8:
+      return None, False
+    sharding = getattr(raw_val, "sharding", None)
+    if not isinstance(sharding, jax.sharding.NamedSharding):
+      return None, False
+    dst_shapes = {self._lookup_dst_mesh_shape(tgt_key) for _, tgt_key in group.targets}
+    if len(dst_shapes) != 1 or next(iter(dst_shapes)) is None:
+      return None, any(s is not None for s in dst_shapes)
+
+    raw_shape = tuple(int(d) for d in raw_val.shape)
+    is_abstract = isinstance(raw_val, jax.ShapeDtypeStruct)
+    raw_mesh = None if is_abstract else _current_mesh_shape(raw_shape, sharding)
+    if not is_abstract and raw_mesh is None:
+      return None, False
+    slot_sharded = False
+    if group.local_index is not None:
+      slot_axis = self.scan_axis + 1
+      if len(raw_shape) <= slot_axis:
+        return None, False
+      scanned_shape = raw_shape[:slot_axis] + raw_shape[slot_axis + 1 :]
+      if raw_mesh is not None:
+        slot_sharded = raw_mesh[slot_axis] > 1
+        scanned_mesh = raw_mesh[:slot_axis] + raw_mesh[slot_axis + 1 :]
+      else:
+        scanned_mesh = None
+    else:
+      scanned_shape = raw_shape
+      scanned_mesh = raw_mesh
+    norm_axis = self.scan_axis % len(scanned_shape)
+    unrolled_shape = self._unrolled_slice_shape(scanned_shape, group.source_path)
+    unrolled_mesh = None if scanned_mesh is None else scanned_mesh[:norm_axis] + scanned_mesh[norm_axis + 1 :]
+    scan_axis_sharded = slot_sharded or (scanned_mesh is not None and scanned_mesh[norm_axis] > 1)
+    out_dtype = calc_dtype if (calc_dtype is not None and jnp.issubdtype(raw_val.dtype, jnp.floating)) else raw_val.dtype
+    aligned = self._resolve_aligned_sharding(
+        unrolled_shape,
+        int(jnp.dtype(out_dtype).itemsize),
+        group.targets[0][1],
+        sharding,
+        current_unrolled_mesh_shape=unrolled_mesh,
+        scan_axis_sharded=scan_axis_sharded,
+    )
+    return aligned, False
 
   # -------------------------------------------------------------- #
   # Plan construction
@@ -1079,26 +1664,23 @@ class MaxTextToMaxTextConverter:
 
     raise ConversionPlanError(f"Unknown moe_fused_layout: {self.moe_fused_layout!r}")
 
-  def _slice_bulk_target_free(self, val: Any, path: str):
+  def _slice_bulk_target_free(
+      self,
+      val: Any,
+      path: str,
+      *,
+      aligned_sharding: Optional[jax.sharding.NamedSharding] = None,
+      inside_jit: bool = False,
+  ):
     """Returns target-free slices for a scanned parameter."""
     last_key = path.split(".")[-1]
     is_kv = "key.kernel" in path or "value.kernel" in path
     if isinstance(val, jax.ShapeDtypeStruct):
-      unrolled_shape = list(val.shape[: self.scan_axis] + val.shape[self.scan_axis + 1 :])
-      if last_key in MOE_MLP_WEIGHTS and self.padded_base_moe_mlp_dim is not None:
-        if last_key == "wo":
-          if self.padded_base_moe_mlp_dim > unrolled_shape[1]:
-            unrolled_shape[1] = self.padded_base_moe_mlp_dim
-        elif last_key in ("wi_0", "wi_1", "wi"):
-          if self.padded_base_moe_mlp_dim > unrolled_shape[-1]:
-            unrolled_shape[-1] = self.padded_base_moe_mlp_dim
-      if (
-          is_kv
-          and self.kv_replication > 1
-          and (self.base_num_kv_heads is None or unrolled_shape[-2] == self.base_num_kv_heads)
-      ):
-        unrolled_shape[-2] = unrolled_shape[-2] * self.kv_replication
-      return tuple(jax.ShapeDtypeStruct(tuple(unrolled_shape), val.dtype) for _ in range(val.shape[self.scan_axis]))
+      unrolled_shape = self._unrolled_slice_shape(tuple(int(d) for d in val.shape), path)
+      return tuple(
+          jax.ShapeDtypeStruct(unrolled_shape, val.dtype, sharding=aligned_sharding)
+          for _ in range(val.shape[self.scan_axis])
+      )
 
     if last_key in MOE_MLP_WEIGHTS and self.padded_base_moe_mlp_dim is not None:
       if last_key == "wo":
@@ -1118,6 +1700,14 @@ class MaxTextToMaxTextConverter:
 
     if is_kv and self.kv_replication > 1 and (self.base_num_kv_heads is None or val.shape[-2] == self.base_num_kv_heads):
       val = _jit_repeat_axes(val, ((-2, self.kv_replication),))
+
+    if aligned_sharding is not None:
+      if inside_jit:
+        norm_axis = self.scan_axis % val.ndim
+        scanned_sharding = _scanned_sharding_from_per_layer(aligned_sharding, norm_axis)
+        val = _constrain_or_reshard(val, scanned_sharding)
+        return tuple(jnp.unstack(val, axis=norm_axis))
+      return self._jit_unstack_aligned(val, self.scan_axis, aligned_sharding)
 
     return _jit_unstack(val, self.scan_axis)
 
@@ -1183,6 +1773,8 @@ class MaxTextToMaxTextConverter:
       src_flat,
       *,
       n_shards_override: Optional[int] = None,
+      aligned_sharding: Optional[jax.sharding.NamedSharding] = None,
+      apply_post_reshard: bool = True,
   ):
     """Executes a conversion plan group without a target state."""
     path = group.source_path
@@ -1203,7 +1795,10 @@ class MaxTextToMaxTextConverter:
           val = jax.ShapeDtypeStruct(tuple(new_shape), val.dtype)
         else:
           val = _jit_repeat_axes(val, ((-2, self.kv_replication),))
-      return [(tgt_key, val) for _, tgt_key in group.targets]
+      pairs = [(tgt_key, val) for _, tgt_key in group.targets]
+      if apply_post_reshard and self._rollout_mesh_shapes:
+        return self._reshard_outputs(pairs, src_sharding=getattr(raw_val, "sharding", None))
+      return pairs
 
     # For FP8 MoE quantization, quantize from self.compute_dtype (the trainer's
     # `dtype`, typically bfloat16) to match the trainer's forward pass in
@@ -1218,18 +1813,40 @@ class MaxTextToMaxTextConverter:
       )
       self._check_scan_axis(wi_0, path)
       per_block = self._fuse_moe_bulk_target_free(wi_0, wi_1, path, n_shards_override=n_shards_override)
-      if not group.quantize_to_fp8:
-        return [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
-      return _quantize_fp8_targets(group, per_block)
+      pairs = (
+          _quantize_fp8_targets(group, per_block)
+          if group.quantize_to_fp8
+          else [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
+      )
+      if apply_post_reshard and self._rollout_mesh_shapes:
+        return self._reshard_outputs(
+            pairs, scales_only=group.quantize_to_fp8, src_sharding=getattr(raw_0, "sharding", None)
+        )
+      return pairs
 
     # group.op == "slice"
     raw_val = src_flat[group.source_keys[0]]
+    per_target_fallback = False
+    slice_aligned = aligned_sharding
+    if apply_post_reshard and slice_aligned is None and not group.quantize_to_fp8 and self._rollout_mesh_shapes:
+      slice_aligned, per_target_fallback = self._resolve_slice_group_alignment(group, raw_val, calc_dtype)
     val = _cast_target_free_floating_leaf(self._take_cycle_slot(raw_val, group), calc_dtype, path)
     self._check_scan_axis(val, path)
-    per_block = self._slice_bulk_target_free(val, path)
+    per_block = self._slice_bulk_target_free(
+        val,
+        path,
+        aligned_sharding=slice_aligned,
+        inside_jit=not apply_post_reshard,
+    )
     if not group.quantize_to_fp8:
-      return [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
-    return _quantize_fp8_targets(group, per_block)
+      pairs = [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
+      if apply_post_reshard and per_target_fallback:
+        return self._reshard_outputs(pairs, src_sharding=getattr(raw_val, "sharding", None))
+      return pairs
+    pairs = _quantize_fp8_targets(group, per_block)
+    if apply_post_reshard and self._rollout_mesh_shapes:
+      return self._reshard_outputs(pairs, scales_only=True, src_sharding=getattr(raw_val, "sharding", None))
+    return pairs
 
   def _resolve_target_free_moe_shards(self, group: _PlanGroup, raw_0: jax.Array) -> Optional[int]:
     """Resolves MoE shard count from concrete `raw_0` before `jax.jit`."""
@@ -1248,6 +1865,42 @@ class MaxTextToMaxTextConverter:
     raw_fused_axis = wi_0_fused_axis + 1 if has_slot_before_fused else wi_0_fused_axis
     return _get_n_shards(raw_0, raw_fused_axis)
 
+  def _build_cached_target_free_fn(
+      self,
+      group: _PlanGroup,
+      n_shards_override: Optional[int],
+      *,
+      aligned_sharding: Optional[jax.sharding.NamedSharding] = None,
+      skip_inner_reshard: bool = False,
+  ) -> Callable[..., Tuple[jax.Array, ...]]:
+    """Builds a jitted executor for one non-identity target-free plan group."""
+    src_keys = group.source_keys
+
+    def _group_fn(*group_ops):
+      local_src = dict(zip(src_keys, group_ops))
+      if aligned_sharding is not None:
+        pairs = self._execute_group_target_free(
+            group,
+            local_src,
+            n_shards_override=n_shards_override,
+            aligned_sharding=aligned_sharding,
+            apply_post_reshard=False,
+        )
+      elif skip_inner_reshard:
+        pairs = self._execute_group_target_free(
+            group, local_src, n_shards_override=n_shards_override, apply_post_reshard=False
+        )
+      else:
+        # Preserve the exact default-off call shape for legacy wrappers around `_execute_group_target_free`.
+        pairs = self._execute_group_target_free(group, local_src, n_shards_override=n_shards_override)
+      return tuple(arr for _, arr in pairs)
+
+    if aligned_sharding is not None:
+      if _has_explicit_mesh_axes(aligned_sharding):
+        return jax.jit(_group_fn)
+      return jax.jit(_group_fn, out_shardings=(aligned_sharding,) * len(group.targets))
+    return jax.jit(_group_fn)
+
   def _execute_group_target_free_cached(self, group_idx: int, group: _PlanGroup, src_flat):
     """Executes non-identity `group` via a cached per-group `jax.jit` executable."""
     if group.op == "identity" or self.debug:
@@ -1256,25 +1909,30 @@ class MaxTextToMaxTextConverter:
     if not all(isinstance(op, jax.Array) for op in ops):
       return self._execute_group_target_free(group, src_flat)
     n_shards_override = self._resolve_target_free_moe_shards(group, ops[0])
-    cache_key = (group_idx, n_shards_override, self._resolve_target_dtype())
+    target_dtype = self._resolve_target_dtype()
+
+    per_target_fallback = False
+    if self._rollout_mesh_shapes and group.op == "slice" and not group.quantize_to_fp8:
+      uniform_aligned, per_target_fallback = self._resolve_slice_group_alignment(group, ops[0], target_dtype)
+      if uniform_aligned is not None:
+        aligned_key = (group_idx, n_shards_override, target_dtype, ops[0].sharding, uniform_aligned)
+        compiled_fn = self._compiled_aligned_target_free_groups.get(aligned_key)
+        if compiled_fn is None:
+          compiled_fn = self._build_cached_target_free_fn(group, n_shards_override, aligned_sharding=uniform_aligned)
+          self._compiled_aligned_target_free_groups[aligned_key] = compiled_fn
+        return [(tgt_key, arr) for (_, tgt_key), arr in zip(group.targets, compiled_fn(*ops))]
+
+    cache_key = (group_idx, n_shards_override, target_dtype)
     compiled_fn = self._compiled_target_free_groups.get(cache_key)
     if compiled_fn is None:
-      src_keys = group.source_keys
-
-      def _group_fn(
-          *group_ops,
-          _group=group,
-          _keys=src_keys,
-          _n_shards=n_shards_override,
-      ):
-        local_src = dict(zip(_keys, group_ops))
-        pairs = self._execute_group_target_free(_group, local_src, n_shards_override=_n_shards)
-        return tuple(arr for _, arr in pairs)
-
-      compiled_fn = jax.jit(_group_fn)
+      compiled_fn = self._build_cached_target_free_fn(
+          group, n_shards_override, skip_inner_reshard=bool(self._rollout_mesh_shapes)
+      )
       self._compiled_target_free_groups[cache_key] = compiled_fn
-    out_arrays = compiled_fn(*ops)
-    return [(tgt_key, arr) for (_, tgt_key), arr in zip(group.targets, out_arrays)]
+    pairs = [(tgt_key, arr) for (_, tgt_key), arr in zip(group.targets, compiled_fn(*ops))]
+    if self._rollout_mesh_shapes and (per_target_fallback or group.op == "fuse_moe" or group.quantize_to_fp8):
+      return self._reshard_outputs(pairs, scales_only=group.quantize_to_fp8)
+    return pairs
 
   def _execute_group(self, group: _PlanGroup, src_flat, tgt_flat):
     """Produces every target leaf in `group`. Returns (target_key, array) pairs."""
@@ -1483,6 +2141,7 @@ class MaxTextToMaxTextConverter:
       self._plan = self._build_target_free_plan(src_flat)
       self._groups = _group_plan(self._plan, fp8_moe=self.fp8_moe, src_flat=src_flat)
       self._compiled_target_free_groups.clear()
+      self._compiled_aligned_target_free_groups.clear()
 
     groups_per_piece = max(1, groups_per_piece)
     last_reader = _last_group_reading(self._groups)
@@ -1505,6 +2164,15 @@ class MaxTextToMaxTextConverter:
           nested,
       )
 
+    if self._rollout_mesh_shapes and not self._alignment_summary_logged:
+      self._alignment_summary_logged = True
+      logging.info(
+          "TRAINER_ICI_RESHARD_ALIGNMENT: completed target-free conversion with %d cached reshard program(s) and %d"
+          " cached aligned-slice program(s) (replicate_max_bytes=%d).",
+          len(self._jit_reshard_fns),
+          len(self._compiled_aligned_target_free_groups) + len(self._jit_unstack_aligned_fns),
+          self._align_replicate_max_bytes,
+      )
     del src_flat
 
 
