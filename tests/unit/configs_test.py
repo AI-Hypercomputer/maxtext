@@ -424,19 +424,19 @@ def _import_aliases(nodes: list[ast.AST]) -> dict[str, str]:
   return aliases
 
 
-def _dotted_name(node: ast.AST, aliases: dict[str, str], module: str) -> str | None:
+def _dotted_name(node: ast.AST, aliases: dict[str, str], module: str) -> str:
   """Resolves a Name or Attribute chain, such as adc.checkpoint_name, to a dotted path.
 
   The leftmost name is looked up in the file's imports; a name that is not imported is
-  taken to be defined in the file itself.
+  taken to be defined in the file itself. Any other leftmost expression, as in
+  make_layer().checkpoint_name, becomes "<expression>", keeping the trailing attributes.
   """
   attributes = []
   while isinstance(node, ast.Attribute):
     attributes.append(node.attr)
     node = node.value
-  if not isinstance(node, ast.Name):
-    return None
-  return ".".join([aliases.get(node.id, f"{module}.{node.id}"), *reversed(attributes)])
+  root = aliases.get(node.id, f"{module}.{node.id}") if isinstance(node, ast.Name) else "<expression>"
+  return ".".join([root, *reversed(attributes)])
 
 
 def checkpoint_names_in_tree(src_dir: str = MAXTEXT_SRC_DIR) -> set[str]:
@@ -472,8 +472,7 @@ def checkpoint_names_in_tree(src_dir: str = MAXTEXT_SRC_DIR) -> set[str]:
       for node in nodes:
         if not isinstance(node, ast.Call):
           continue
-        called = _dotted_name(node.func, aliases, module)
-        if called is None or called.rpartition(".")[2] != "checkpoint_name":
+        if _dotted_name(node.func, aliases, module).rpartition(".")[2] != "checkpoint_name":
           continue
         # checkpoint_name(x, "name") or checkpoint_name(x, name="name").
         argument = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
@@ -518,12 +517,14 @@ def test_checkpoint_names_in_tree_resolves_imports(tmp_path):
       "def f(x, suffix):\n"
       '  x = cn(x, "via_function_alias")\n'
       '  x = adc.checkpoint_name(x, name="via_module_alias")\n'
+      '  x = make_layer().checkpoint_name(x, "via_expression")\n'
       "  x = cn(x, LOCAL)\n"
       '  x = cn(x, "computed_" + suffix)\n'
       '  return x  # checkpoint_name(x, "in_comment")\n',
       encoding="utf-8",
   )
-  assert checkpoint_names_in_tree(str(package)) == {"via_function_alias", "via_module_alias", "via_constant"}
+  expected = {"via_function_alias", "via_module_alias", "via_expression", "via_constant"}
+  assert checkpoint_names_in_tree(str(package)) == expected
 
 
 def test_custom_remat_tensors_match_declared_fields():
