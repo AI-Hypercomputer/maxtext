@@ -295,9 +295,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     Three conditions have to hold at once for the cache to be involved, and no other test
     here meets all three: the model must have non-`Param` state (otherwise `_publish_model_rest`
-    is vacuous), `compile()` must be called (the cache is seeded by `_compile_for_batch`, so
-    the eager path never touches it), and `update()` must run (only that reaches
-    `_publish_state`). Two steps rather than one, because the interesting failure is the
+    is vacuous), `compile()` or a training step must run (seeding the pure-state cache), and
+    `update()` must run (to exercise `_publish_state`). Two steps rather than one, because the interesting failure is the
     second step reading a stale or wrongly-partitioned cache written by the first.
     """
     mesh = jax.sharding.Mesh(
@@ -400,6 +399,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
           )
       )
       payload = DummyPayload()
+      t.compile(payload)
       t.fwd_bwd(payload)
       t.update()
 
@@ -410,49 +410,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorded_norm = float(np.asarray(metrics.scalar_metrics["gradient_norm"]).reshape(-1)[0])
       # Without masking, the norm would include router_gate: sqrt(1^2 + 1^2 + 5^2 + 5^2) = sqrt(52) = 7.211.
       # With masking, it reflects only the weights (around sqrt(2) = 1.414).
-      self.assertIsNone(t._freeze_mask)
-      self.assertLess(recorded_norm, 2.0)
-      self.assertGreater(recorded_norm, 0.0)
-
-  def test_trainable_parameters_mask_compiled(self):
-    """trainable_parameters_mask works in compiled mode."""
-
-    class MoEModel(nnx.Module):
-
-      def __init__(self):
-        self.router_gate = nnx.Param(jnp.array([10.0, 10.0]))
-        self.weights = nnx.Param(jnp.array([1.0, 2.0]))
-
-    moe_model = MoEModel()
-    dummy_mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(self.mock_config), self.mock_config.mesh_axes)
-    self.mock_from_pretrained.return_value = (moe_model, dummy_mesh)
-
-    config = self.setup_config(trainable_parameters_mask=["^(?!.*router_gate).*"])
-    base_opt = optax.sgd(0.1)
-    tx = optimizers.apply_trainable_parameters_mask(base_opt, config)
-
-    with mock.patch.object(maxtext_engine.train_utils, "create_training_optimizer", return_value=(lambda s: 0.1, tx)):
-      t = maxtext_engine.MaxTextTrainingEngine(config)
-
-      t.with_loss_fn(
-          lambda model, *_args, **_kwargs: (
-              abstract_engine.WeightedMetric(
-                  unreduced_sum=jnp.sum(model.weights.get_value()) + 5.0 * jnp.sum(model.router_gate.get_value()),
-                  denominator=jnp.array(1.0),
-              ),
-              {},
-          )
-      )
-      payload = DummyPayload()
-      t.compile(payload)
-      t.fwd_bwd(payload)
-      t.update()
-
-      np.testing.assert_allclose(np.asarray(t.model.router_gate.get_value()), [10.0, 10.0])
-      self.assertFalse(np.allclose(np.asarray(t.model.weights.get_value()), [1.0, 2.0]))
-
-      metrics = t.get_metrics(clear_cache=True)
-      recorded_norm = float(np.asarray(metrics.scalar_metrics["gradient_norm"]).reshape(-1)[0])
       self.assertIsNotNone(t._freeze_mask)
       self.assertLess(recorded_norm, 2.0)
       self.assertGreater(recorded_norm, 0.0)
@@ -2406,29 +2363,25 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     return t
 
   def test_compiled_path_closes_over_non_array_loss_arguments(self):
-    """A batch mixing arrays with plain objects still compiles, and matches eager.
-
-    `algo_config` is not a JAX type, so passing it as a jit argument fails outright. It
-    has to be closed over instead. Comparing gradients against the eager path is what
-    proves the closed-over values actually reached the loss rather than being dropped.
-    """
+    """A batch mixing arrays with plain objects compiles cleanly in both AOT and lazy modes."""
     algo_config = types.SimpleNamespace(beta=0.0, epsilon=0.2)
 
-    eager = self._engine_with_mixed_batch(algo_config)
-    eager.fwd_bwd(DummyPayload())
-    self.assertFalse(eager._compiled, "an engine that never called compile() must stay eager")
+    lazy = self._engine_with_mixed_batch(algo_config)
+    self.assertFalse(lazy._compiled)
+    lazy.fwd_bwd(DummyPayload())
+    self.assertTrue(lazy._compiled)
 
-    compiled = self._engine_with_mixed_batch(algo_config)
-    compiled.compile(DummyPayload())
-    self.assertTrue(compiled._compiled)
-    compiled.fwd_bwd(DummyPayload())
+    aot = self._engine_with_mixed_batch(algo_config)
+    aot.compile(DummyPayload())
+    self.assertTrue(aot._compiled)
+    aot.fwd_bwd(DummyPayload())
 
     np.testing.assert_allclose(
-        compiled._accumulated_grads["weights"],
-        eager._accumulated_grads["weights"],
+        aot._accumulated_grads["weights"],
+        lazy._accumulated_grads["weights"],
         rtol=1e-5,
     )
-    np.testing.assert_allclose(compiled._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
+    np.testing.assert_allclose(aot._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
 
   def test_compile_without_dummy_data_defers_to_first_fwd_bwd(self):
     """`compile(None)` cannot know input shapes, so it defers instead of failing.
@@ -2609,15 +2562,14 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       )
 
     t.with_loss_fn(loss_fn)
-    # Seed a stale intermediate before compile() so `_refresh_pure_state`'s pop is covered too.
+    # Seed a stale intermediate before compilation so `_refresh_pure_state`'s pop is covered too.
     t.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
-    t.compile(DummyPayload())
-    self.assertEmpty(jax.tree.leaves(nnx.state(t.model, nnx.Intermediate)))
     before = np.asarray(t.model.weights.value).copy()
     for _ in range(2):
       t.fwd_bwd(DummyPayload())
       t.update()
 
+    self.assertEmpty(jax.tree.leaves(nnx.state(t.model, nnx.Intermediate)))
     self.assertIsNotNone(t._params_pure)  # pylint: disable=protected-access
     self.assertIsNotNone(t._rest_pure)  # pylint: disable=protected-access
     self.assertEqual(float(t.model.calls.value), 2.0)
@@ -2693,6 +2645,106 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     self.assertNotEqual(first_signature, t._compiled_signature)
     self.assertTrue(t._compiled)
+
+  def test_compile_kernels_and_failed_compile_preserve_compiled_state(self):
+    """`compile_kernels` and failed compiles leave `_compiled` and `_compiled_signature` intact."""
+    holder = [types.SimpleNamespace(scale=1.0)]
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    def _loss_fn(model, tokens, algo_config):
+      del tokens
+      return abstract_engine.WeightedMetric(
+          unreduced_sum=jnp.sum(model.weights[...]) * algo_config.scale,
+          denominator=jnp.array(1.0),
+      )
+
+    t.with_loss_fn(_loss_fn)
+    t.with_gen_model_input_fn(lambda payload: {"tokens": payload.token_ids, "algo_config": holder[0]})
+
+    compiled_kernels = t.compile_kernels(DummyPayload())
+    self.assertEqual(set(compiled_kernels), set(maxtext_engine.KERNEL_NAMES))
+    self.assertFalse(t._compiled)
+    self.assertIsNone(t._compiled_signature)
+    self.assertIsNone(t._compiled_fwd_bwd)
+
+    with mock.patch.object(jax.stages.Lowered, "compile", side_effect=RuntimeError("boom")):
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        t.compile(DummyPayload())
+    self.assertFalse(t._compiled)
+    self.assertIsNone(t._compiled_signature)
+
+    t.compile(DummyPayload())
+    self.assertTrue(t._compiled)
+    sig_a = t._compiled_signature
+    self.assertIsNotNone(sig_a)
+
+    holder[0] = types.SimpleNamespace(scale=3.0)
+    t.compile_kernels(DummyPayload())
+    self.assertEqual(t._compiled_signature, sig_a)
+
+    t.fwd_bwd(DummyPayload())
+    self.assertNotEqual(t._compiled_signature, sig_a)
+    np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([3.0, 3.0]), rtol=1e-5)
+    t.update()
+
+  def test_compile_xla_flags_forwarded_on_lazy_fwd_bwd_and_eval(self):
+    """`config.compile_xla_flags` reaches `.compile()` for both lazy `eval_step` and `fwd_bwd`."""
+    cfg = self.setup_config(compile_xla_flags="--xla_cpu_enable_fast_math=False")
+    t = maxtext_engine.MaxTextTrainingEngine(cfg)
+
+    def _loss_fn(model, *_args, **_kwargs):
+      return abstract_engine.WeightedMetric(
+          unreduced_sum=jnp.sum(model.weights[...]),
+          denominator=jnp.array(1.0),
+      )
+
+    t.with_loss_fn(_loss_fn)
+    orig_compile = jax.stages.Lowered.compile
+    seen_options: list[dict[str, Any] | None] = []
+
+    def _recording_compile(lowered_self, *args, **kwargs):
+      seen_options.append(kwargs.get("compiler_options"))
+      return orig_compile(lowered_self, *args, **kwargs)
+
+    with mock.patch.object(jax.stages.Lowered, "compile", new=_recording_compile):
+      t.eval_step(DummyPayload())
+      t.fwd_bwd(DummyPayload())
+
+    self.assertLen(seen_options, 4)
+    self.assertEqual(seen_options, [{"xla_cpu_enable_fast_math": "False"}] * 4)
+
+  def test_align_batch_inputs_and_step0_eval_handle_unplaced_leaves(self):
+    """`_align_batch_inputs` places rank-0/empty leaves and step-0 `eval_step` settles state."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    batch = {"scalar": jnp.array(2.0), "empty": jnp.zeros((2, 0), dtype=jnp.int32)}
+    self.assertNotIsInstance(batch["scalar"].sharding, jax.sharding.NamedSharding)
+    self.assertNotIsInstance(batch["empty"].sharding, jax.sharding.NamedSharding)
+    aligned = t._align_batch_inputs(batch)
+    expected = t._batch_data_shardings(batch)
+    self.assertIsInstance(aligned["scalar"].sharding, jax.sharding.NamedSharding)
+    self.assertEqual(aligned["scalar"].sharding, expected["scalar"])
+    self.assertIsInstance(aligned["empty"].sharding, jax.sharding.NamedSharding)
+    self.assertEqual(aligned["empty"].sharding, expected["empty"])
+
+    self.assertNotIsInstance(t.model.weights.value.sharding, jax.sharding.NamedSharding)
+    self.assertNotIsInstance(t.model.calls.value.sharding, jax.sharding.NamedSharding)
+
+    def _loss_fn(model, *_args, **_kwargs):
+      return abstract_engine.WeightedMetric(
+          unreduced_sum=jnp.sum(model.weights.value) + model.calls.value,
+          denominator=jnp.array(1.0),
+      )
+
+    t.with_loss_fn(_loss_fn)
+    t.eval_step(DummyPayload())
+    self.assertIsInstance(t.model.weights.value.sharding, jax.sharding.NamedSharding)
+    self.assertIsInstance(t.model.calls.value.sharding, jax.sharding.NamedSharding)
 
   def test_conforms_to_tunix_abstract_trainer(self):
     """Every method Tunix's AbstractTrainer requires exists on the engine.
@@ -3074,13 +3126,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertFalse(cfg.skip_step_on_nan)
     self.assertNotIn("step_skipped", buffer.scalar_metrics)
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_bf16_grads_divided_by_float32_denominator(self, compiled):
+  def test_bf16_grads_divided_by_float32_denominator(self):
     """bf16 accumulated gradients are divided by the float32 denominator, not by a bf16 cast of it.
 
     bf16 holds integers exactly only up to 256, so a denominator of 257 casts to 256. The
-    expected gradient is 256/257 rounded once to bf16 (0.99609375), not 1.0. Checked on both the
-    eager and the compiled path.
+    expected gradient is 256/257 rounded once to bf16 (0.99609375), not 1.0.
     """
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="bfloat16")
     expected = float(jnp.asarray(np.float32(256.0) / np.float32(257.0)).astype(jnp.bfloat16))
@@ -3093,17 +3143,15 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
             unreduced_sum=jnp.sum(model.weights[...]) * 256.0, denominator=jnp.array(257.0)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     t.fwd_bwd(DummyPayload())
     t.update()
     grad_norm = t.get_metrics(clear_cache=True).scalar_metrics["gradient_norm"]
     # Both elements equal, so the norm is sqrt(2) times the normalized gradient.
     np.testing.assert_allclose(np.asarray(grad_norm), [np.sqrt(2.0) * expected], rtol=1e-6)
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_grads_accumulate_in_grad_dtype(self, compiled):
-    """Micro-batch gradients are accumulated in `grad_dtype`, on the eager and the compiled path."""
+  def test_grads_accumulate_in_grad_dtype(self):
+    """Micro-batch gradients are accumulated in `grad_dtype`."""
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="bfloat16")
     third = np.float32(1.0) / np.float32(3.0)
     num_micro_batches = 4
@@ -3117,8 +3165,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
             unreduced_sum=jnp.sum(model.weights[...]) * third, denominator=jnp.array(1.0)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     for _ in range(num_micro_batches):
       t.fwd_bwd(DummyPayload())
 
@@ -3130,11 +3177,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
   _DENOMINATOR = 3.0
   _MICRO_BATCHES = 4
 
-  def _run_scaled_micro_batches(self, cfg, compiled):
-    """Folds `_MICRO_BATCHES` micro-batches of gradient `_SCALE` over `_DENOMINATOR` tokens into a fresh engine.
-
-    On the eager path, or through the compiled kernels if `compiled` is set.
-    """
+  def _run_scaled_micro_batches(self, cfg):
+    """Folds `_MICRO_BATCHES` micro-batches of gradient `_SCALE` over `_DENOMINATOR` tokens into a fresh engine."""
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
@@ -3142,8 +3186,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
             unreduced_sum=jnp.sum(model.weights[...]) * self._SCALE, denominator=jnp.array(self._DENOMINATOR)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     for _ in range(self._MICRO_BATCHES):
       t.fwd_bwd(DummyPayload())
     expected_sum = np.float32(0.0)
@@ -3151,15 +3194,14 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       expected_sum = np.float32(expected_sum + self._SCALE)
     return t, expected_sum, np.float32(expected_sum / np.float32(self._DENOMINATOR * self._MICRO_BATCHES))
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_float32_grad_dtype_stays_float32(self, compiled):
+  def test_float32_grad_dtype_stays_float32(self):
     """Under grad_dtype=float32 the default is float32 end to end: nothing is rounded through bf16.
 
     Checks the values, not just the dtype, so a bf16 rounding anywhere between the sum and the
     optimizer fails here.
     """
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="float32")
-    t, expected_sum, expected_mean = self._run_scaled_micro_batches(cfg, compiled)
+    t, expected_sum, expected_mean = self._run_scaled_micro_batches(cfg)
     for leaf in jax.tree.leaves(t._accumulated_grads):  # pylint: disable=protected-access
       self.assertEqual(leaf.dtype, jnp.float32)
       np.testing.assert_array_equal(np.asarray(leaf), np.full(leaf.shape, expected_sum))
@@ -3168,8 +3210,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     grad_norm = t.get_metrics(clear_cache=True).scalar_metrics["gradient_norm"]
     np.testing.assert_allclose(np.asarray(grad_norm), [np.sqrt(2.0) * float(expected_mean)], rtol=1e-6)
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_bf16_weights_accumulate_in_float32(self, compiled):
+  def test_bf16_weights_accumulate_in_float32(self):
     """Accumulates micro-batch gradients in `grad_dtype` (float32) even when parameters are bfloat16."""
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="float32")
     model = DummyNNXModel()
@@ -3177,8 +3218,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.mock_from_pretrained.return_value = (model, self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(self._weighted_loss_fn)
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     t.fwd_bwd(DummyPayload())
     t.fwd_bwd(DummyPayload())
     for leaf in jax.tree.leaves(t._accumulated_grads):  # pylint: disable=protected-access
@@ -3214,9 +3254,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(t._accumulated_grads["weights"]), [24.0, 24.0])
     np.testing.assert_array_equal(np.asarray(t._accumulated_denominator), np.float32(12.0))
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_denominator_is_summed_exactly_past_bfloat16_precision(self, compiled):
-    """The loss denominator is summed in float32 on both paths, whatever `grad_dtype` is.
+  def test_denominator_is_summed_exactly_past_bfloat16_precision(self):
+    """The loss denominator is summed in float32 whatever `grad_dtype` is.
 
     Token counts above 256 are not all representable in bfloat16, and every other test keeps the
     total small enough that a bfloat16 sum would still be exact -- so this is the one test that sees
@@ -3230,8 +3269,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
             unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(257.0)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     for _ in range(3):
       t.fwd_bwd(DummyPayload())
     # 257 lies between the bfloat16 neighbours 256 and 258.
@@ -3331,27 +3369,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         t.update()
         self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), {"pinned_host"})
 
-  def test_optimizer_offload_on_eager_path(self):
-    """`optimizer_memory_host_offload` also applies on the eager path, where `compile()` is never called.
-
-    It changes placement only: two eager steps give the same weights and moments with it off.
-    """
-    trained = []
-    for offload in (False, True):
-      t = self._adam_engine(optimizer_memory_host_offload=offload)
-      expected = {"pinned_host"} if offload else {"device"}
-      for _ in range(2):
-        t.fwd_bwd(DummyPayload())
-        # Off HBM from the first forward pass, as a compile would have moved it.
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected)
-        t.fwd_bwd(DummyPayload())
-        t.update()
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected)
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.model, nnx.Param)), {"device"})
-      self.assertFalse(t._compiled)  # pylint: disable=protected-access
-      trained.append(jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer))))
-    jax.tree.map(np.testing.assert_array_equal, trained[0], trained[1])
-
   def test_optimizer_offload_settles_at_init(self):
     """Optimizer state is offloaded in `__init__` before any `compile`, `eval_step`, or `fwd_bwd`."""
     without_offload = self._adam_engine(optimizer_memory_host_offload=False)
@@ -3366,64 +3383,17 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.eval_step(DummyPayload())
     self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), {"pinned_host"})
 
-  def test_optimizer_offload_on_eager_path_skips_zero1(self):
-    """Eager `fwd_bwd`/`update` with host offload skips Zero-1 even when config enables Zero-1."""
-    data_parallelism = min(2, jax.device_count())
-    tensor_parallelism = jax.device_count() // data_parallelism
-    trained = []
-    for offload in (False, True):
-      cfg = self.setup_config(
-          gradient_clipping_threshold=0.0,
-          optimizer_memory_host_offload=offload,
-          shard_optimizer_over_data=True,
-          shard_mode="explicit",
-          ici_fsdp_parallelism=1,
-          ici_data_parallelism=data_parallelism,
-          ici_tensor_parallelism=tensor_parallelism,
-      )
-      mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-      self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
-      with (
-          mock.patch.object(maxtext_engine, "_zero1_active", return_value=None),
-          mock.patch.object(
-              maxtext_engine.train_utils,
-              "create_training_optimizer",
-              return_value=(lambda step: jnp.array(0.1), optax.adam(0.1)),
-          ),
-      ):
-        t = maxtext_engine.MaxTextTrainingEngine(cfg)
-        t.with_loss_fn(self._weighted_loss_fn)
-        expected_kind = {"pinned_host"} if offload else {"device"}
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected_kind)
-        for _ in range(2):
-          t.fwd_bwd(DummyPayload())
-          self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected_kind)
-          t.update()
-          self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected_kind)
-        opt_specs = [
-            leaf.sharding.spec
-            for leaf in jax.tree.leaves(nnx.state(t.state.optimizer))
-            if isinstance(getattr(leaf, "sharding", None), jax.sharding.NamedSharding) and leaf.ndim > 0
-        ]
-        if offload:
-          self.assertTrue(opt_specs)
-        self.assertFalse(any("data" in jax.tree.leaves(tuple(spec)) for spec in opt_specs))
-        self.assertFalse(t._compiled)  # pylint: disable=protected-access
-        trained.append(jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer))))
-    jax.tree.map(np.testing.assert_array_equal, trained[0], trained[1])
-
   def test_update_after_state_setter_swaps_optimizer(self):
     """The `state` setter drops the previous compile's optimizer shardings.
 
     Replacing `state` clears any accumulated gradients and compiled shardings, so the next
-    `fwd_bwd`/`update` step works cleanly with the new optimizer (SGD replacing Adam) on both the
-    compiled and eager paths, with and without offload.
+    `fwd_bwd`/`update` step compiles against the new optimizer (SGD replacing Adam) cleanly, with
+    and without host offload.
     """
     for offload in (False, True):
       with self.subTest(offload=offload):
         expected = {"pinned_host"} if offload else {"device"}
 
-        # Compiled path: `state` setter drops compiled state so the next step recompiles for SGD.
         t = self._adam_engine(optimizer_memory_host_offload=offload)
         t.compile(DummyPayload())
         t.fwd_bwd(DummyPayload())
@@ -3437,20 +3407,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         # `_weighted_loss_fn`'s gradient is 2.0 per element, so SGD at 0.1 moves each weight by 0.2.
         np.testing.assert_allclose(before - np.asarray(t.state.model.weights[...]), [0.2, 0.2], atol=1e-6)
         self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected)
-
-        # Eager path: `update()` runs eagerly against the new optimizer tree after `state` is swapped.
-        eager = self._adam_engine(optimizer_memory_host_offload=offload)
-        eager.fwd_bwd(DummyPayload())
-        eager.update()
-        before_eager = np.asarray(eager.state.model.weights[...])
-
-        eager.state = train_state_nnx.TrainStateNNX(
-            eager.model, nnx.Optimizer(eager.model, optax.sgd(0.1), wrt=nnx.Param)
-        )
-        eager.fwd_bwd(DummyPayload())
-        eager.update()
-        np.testing.assert_allclose(before_eager - np.asarray(eager.state.model.weights[...]), [0.2, 0.2], atol=1e-6)
-        self.assertEqual(self._memory_kinds(nnx.state(eager.state.optimizer)), expected)
 
   def test_maxtext_loss_aux_losses_are_scaled_into_the_differentiated_sum(self):
     """`maxtext_train.loss_fn`'s normalized aux losses are weighted by the token count, as its own objective is.
@@ -3672,10 +3628,14 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEqual(float(t.state.model.calls.value), 0.0)
     np.testing.assert_allclose(np.asarray(t.state.model.weights.value), np.array([1.0, 2.0]))
 
-    # Nothing about the in-flight step moved, and the pure cache stays empty.
+    # Nothing about the in-flight step moved, and the cached pure weights remain untouched.
     self.assertEqual(t._micro_step_count, micro_steps_before)  # pylint: disable=protected-access
     self.assertEqual(t.train_step, train_step_before)
-    self.assertIsNone(t._params_pure)  # pylint: disable=protected-access
+    self.assertIsNotNone(t._params_pure)  # pylint: disable=protected-access
+    np.testing.assert_allclose(
+        np.asarray(t._params_pure["weights"].value),  # pylint: disable=protected-access
+        np.array([1.0, 2.0]),
+    )
     jax.tree.map(np.testing.assert_array_equal, grads_before, t._accumulated_grads)  # pylint: disable=protected-access
 
   def test_fwd_only_places_arrays_where_a_compiled_step_would(self):
@@ -3888,8 +3848,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.model = StaticOffsetModel(offset=100.0)
     self.assertAlmostEqual(float(t.fwd_only(DummyPayload())), 103.0)
 
-  def test_fwd_only_skips_zero1_when_uncompiled_and_preserves_when_compiled(self):
-    """`fwd_only` avoids Zero-1 sharding on eager engines and keeps it once compiled."""
+  def test_fwd_only_settles_and_preserves_zero1_sharding(self):
+    """`fwd_only` settles optimizer state onto Zero-1 before `compile()` and preserves it afterwards."""
     data_parallelism = min(2, jax.device_count())
     tensor_parallelism = jax.device_count() // data_parallelism
     cfg = self.setup_config(
@@ -3919,17 +3879,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       t.with_fwd_only_fn(lambda model, payload: jnp.sum(model.weights[...]) + jnp.sum(payload.token_ids))
 
       _ = t.fwd_only(DummyPayload())
-      t.fwd_bwd(DummyPayload())
-      t.update()
-      self.assertFalse(t._compiled)  # pylint: disable=protected-access
-      eager_specs = [
+      pre_compile_opt_specs = [
           leaf.sharding.spec
-          for leaf in jax.tree.leaves((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
+          for leaf in jax.tree.leaves(nnx.state(t.state.optimizer))
           if isinstance(getattr(leaf, "sharding", None), jax.sharding.NamedSharding) and leaf.ndim > 0
       ]
-      self.assertFalse(any("data" in jax.tree.leaves(tuple(spec)) for spec in eager_specs))
+      self.assertTrue(any("data" in jax.tree.leaves(tuple(spec)) for spec in pre_compile_opt_specs))
 
       t.compile(DummyPayload())
+      t.fwd_bwd(DummyPayload())
+      t.update()
       self.assertTrue(t._compiled)  # pylint: disable=protected-access
       t.with_fwd_only_fn(lambda model, payload: jnp.sum(model.weights[...]) * payload.temperature)
       _ = t.fwd_only(DummyPayload())
@@ -4202,8 +4161,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     """The eval kernel traces under the config's rules and the engine mesh, as `fwd_bwd`'s does.
 
     Tunix's `TrainerWorker.compile()` passes no dummy data, so `eval_step` is where the eval
-    kernel is first traced on that path. Covers both the deferred-compile path and the eager one,
-    and compares by value, so a wrong rule set or a missing mesh fails too.
+    kernel is first traced and compiled on that path.
     """
     seen = []
 
@@ -4213,18 +4171,13 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     deferred = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     deferred.with_loss_fn(loss_fn)
-    deferred.compile(None)  # What Tunix's worker does: no dummy payload, so nothing is built yet.
+    deferred.compile(None)
     deferred.eval_step(DummyPayload())
 
-    self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
-    eager = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
-    eager.with_loss_fn(loss_fn)
-    eager.eval_step(DummyPayload())
-
-    self.assertLen(seen, 2)
-    for engine, (rules, abstract_mesh) in zip((deferred, eager), seen):
-      self.assertEqual(rules, self.mock_config.logical_axis_rules)
-      self.assertEqual(abstract_mesh, engine._mesh.abstract_mesh)  # pylint: disable=protected-access
+    self.assertLen(seen, 1)
+    rules, abstract_mesh = seen[0]
+    self.assertEqual(rules, self.mock_config.logical_axis_rules)
+    self.assertEqual(abstract_mesh, deferred._mesh.abstract_mesh)  # pylint: disable=protected-access
 
   def test_zero1_sharding_keeps_memory_kind(self):
     """`add_data_to_sharding` builds a fresh sharding; the memory kind must survive it."""
@@ -4245,27 +4198,24 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
   def test_skip_step_on_nan_leaves_the_state_unchanged(self):
     """A non-finite gradient norm skips the step: weights and optimizer state are left as they were."""
-    for compiled in (False, True):
-      with self.subTest(compiled=compiled):
-        t = self._adam_engine(skip_step_on_nan=True)
-        t.with_loss_fn(self._nan_loss_fn)
-        if compiled:
-          t.compile(DummyPayload())
-        before = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
-        t.fwd_bwd(DummyPayload())
-        self.assertEqual(t.update(), 1, "a skipped step still counts as a step")
-        after = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
-        jax.tree.map(np.testing.assert_array_equal, before, after)
-        metrics = t.get_metrics(clear_cache=True).scalar_metrics
-        self.assertTrue(np.isnan(np.asarray(metrics["gradient_norm"])).all())
-        np.testing.assert_array_equal(np.asarray(metrics["step_skipped"]), [1.0])
+    t = self._adam_engine(skip_step_on_nan=True)
+    t.with_loss_fn(self._nan_loss_fn)
+    t.compile(DummyPayload())
+    before = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
+    t.fwd_bwd(DummyPayload())
+    self.assertEqual(t.update(), 1, "a skipped step still counts as a step")
+    after = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
+    jax.tree.map(np.testing.assert_array_equal, before, after)
+    metrics = t.get_metrics(clear_cache=True).scalar_metrics
+    self.assertTrue(np.isnan(np.asarray(metrics["gradient_norm"])).all())
+    np.testing.assert_array_equal(np.asarray(metrics["step_skipped"]), [1.0])
 
-        # The next finite step trains normally.
-        t.with_loss_fn(self._weighted_loss_fn)
-        t.fwd_bwd(DummyPayload())
-        t.update()
-        np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0])
-        self.assertFalse(np.array_equal(np.asarray(t.state.model.weights[...]), jax.tree.leaves(before[0])[0]))
+    # The next finite step trains normally.
+    t.with_loss_fn(self._weighted_loss_fn)
+    t.fwd_bwd(DummyPayload())
+    t.update()
+    np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0])
+    self.assertFalse(np.array_equal(np.asarray(t.state.model.weights[...]), jax.tree.leaves(before[0])[0]))
 
   def test_without_skip_step_on_nan_a_nan_step_is_applied(self):
     """With the guard off by default, a NaN gradient reaches the weights, and no flag is recorded."""
@@ -4309,11 +4259,10 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertIn("is_skipped", opt_state)
     self.assertIsInstance(t.state.optimizer.opt_state["inner_state"].inner_states["frozen"].inner_state, optax.EmptyState)
 
-    scale = {"val": 1.0}
     t.with_loss_fn(
-        lambda model, *_a, **_k: (
+        lambda model, _cfg, data, *_a, **_k: (
             abstract_engine.WeightedMetric(
-                unreduced_sum=scale["val"] * jnp.sum(model.weights[...]),
+                unreduced_sum=data["token_ids"][0, 0] * jnp.sum(model.weights[...]),
                 denominator=jnp.array(1.0),
             ),
             {},
@@ -4322,14 +4271,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     # Two warmup steps establish the rolling baseline, then a spike triggers `is_skipped`.
     for s in (1.0, 1.1):
-      scale["val"] = s
-      t.fwd_bwd(DummyPayload())
+      t.fwd_bwd(DummyPayload(token_ids=jnp.full((2, 2), s, dtype=jnp.float32)))
       t.update()
       np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0])
 
     weights_before_spike = np.asarray(t.state.model.weights[...]).copy()
-    scale["val"] = 1000.0
-    t.fwd_bwd(DummyPayload())
+    t.fwd_bwd(DummyPayload(token_ids=jnp.full((2, 2), 1000.0, dtype=jnp.float32)))
     t.update()
     np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [1.0])
     np.testing.assert_array_equal(np.asarray(t.state.model.weights[...]), weights_before_spike)

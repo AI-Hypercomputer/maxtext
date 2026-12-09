@@ -159,6 +159,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
         wrap_with_tunix_adapter=wrap_with_tunix_adapter,
         tokenizer_pad_id=tokenizer_pad_id,
     )
+    self._kernels_compiled = False
 
   def _build_model(self, wrap_with_tunix_adapter: bool, tokenizer_pad_id: int | None) -> Any:
     """Returns the model with `jax.ShapeDtypeStruct` weights on their real shardings.
@@ -216,6 +217,16 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
         )
     return nnx.merge(state_graphdef, jax.tree.map(lambda aval: _rehome_aval(aval, self._mesh), state_pure))
 
+  def compile_kernels(
+      self,
+      dummy_data: Any,
+      compiler_options: dict[str, Any] | None = None,
+  ) -> dict[str, jax.stages.Compiled]:
+    """Lowers and compiles every kernel, recording that train-state shardings are settled."""
+    compiled = super().compile_kernels(dummy_data, compiler_options)
+    self._kernels_compiled = True
+    return compiled
+
   def train_state_avals(self) -> Any:
     """Returns a copy of the pure train state as avals on their compiled shardings.
 
@@ -223,7 +234,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
     on
     its final Zero-1 layout.
     """
-    if not self._compiled:
+    if not self._kernels_compiled:
       raise RuntimeError(
           "train_state_avals() is only meaningful after compile_kernels():"
           " compiling is what places the optimizer state on the layout it"

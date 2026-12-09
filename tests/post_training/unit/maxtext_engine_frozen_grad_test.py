@@ -25,8 +25,7 @@ On a tiny real decoder with one MLP kernel frozen, trained by AdamW:
 - the lowered `fwd_bwd` has one `dot_general` fewer, shaped like the frozen kernel, and none added;
 - `fwd_bwd` returns exactly zero for the frozen kernel, where the reference computes a non-zero gradient;
 - every other gradient, the running sums, each update's gradient norm and the trained weights are
-  bitwise equal: under fsdp, under the deferred data-parallel all-reduce, and on the eager path, which
-  does not cache the mask;
+  bitwise equal under fsdp and under the deferred data-parallel all-reduce;
 - control: a stop that also hits one trainable kernel is caught, and the comparison names that kernel.
 These run in a subprocess with four CPU devices, for the reason given in
 `maxtext_engine_data_parallel_test.py`: a sharded mesh needs more than one device, and the device count is
@@ -335,13 +334,12 @@ def _run(
   return run
 
 
-def _train(stop=None, *, eager: bool = False, steps: int = 2, micro_batches: int = 2, **overrides) -> dict[str, Any]:
+def _train(stop=None, *, steps: int = 2, micro_batches: int = 2, **overrides) -> dict[str, Any]:
   """`_run` on the tiny decoder, with `_stop_frozen_gradients` replaced by `stop` for the whole run, tracing included."""
   with _with_stop(stop):
     cfg = _config(**overrides)
     engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=maxtext_utils.get_mesh_from_config(cfg))
-    if not eager:
-      engine.compile(_batch(cfg, 0))
+    engine.compile(_batch(cfg, 0))
     seeds = np.arange(steps * micro_batches).reshape(steps, micro_batches) + 1
     return _run(
         engine,
@@ -351,9 +349,9 @@ def _train(stop=None, *, eager: bool = False, steps: int = 2, micro_batches: int
 
 
 @functools.cache
-def _reference(eager: bool = False, steps: int = 2, mesh: str = "fsdp") -> dict[str, Any]:
+def _reference(steps: int = 2, mesh: str = "fsdp") -> dict[str, Any]:
   """`_train` with nothing stopped, the program before `_stop_frozen_gradients`; cached, as several tests share it."""
-  return _train(_no_stop, eager=eager, steps=steps, **(_DEFERRED if mesh == "deferred" else _FSDP))
+  return _train(_no_stop, steps=steps, **(_DEFERRED if mesh == "deferred" else _FSDP))
 
 
 def _fwd_bwd_dots(stop=None) -> collections.Counter[str]:
@@ -451,12 +449,6 @@ class FrozenGradientTest(_FrozenGradientChecks, _MULTI_DEVICE_BASE):
     self.assertTrue(run["mask_cached"], "the compiled path did not cache the mask")
     self.assertEqual(run["deferred"], mesh == "deferred", "the deferral is not what this case is about")
     self._assert_frozen_gradient_skipped_and_nothing_else_changed(run, _reference(mesh=mesh), _FROZEN)
-
-  def test_eager_path_computes_the_mask_and_stops_the_same_gradient(self):
-    """Without `compile()` the mask is never cached; `_freeze_mask_for` computes it from the parameters."""
-    run = _train(eager=True, steps=1)
-    self.assertFalse(run["mask_cached"], "the mask was cached, so the eager fallback did not run")
-    self._assert_frozen_gradient_skipped_and_nothing_else_changed(run, _reference(eager=True, steps=1), _FROZEN)
 
   def test_control_a_stop_on_a_trainable_kernel_is_caught(self):
     """Control: the same comparison, against a stop that also hits one trainable kernel, fails and names it."""

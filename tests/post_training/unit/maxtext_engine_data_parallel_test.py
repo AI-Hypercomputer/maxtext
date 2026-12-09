@@ -827,8 +827,8 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     Two things have to survive it. The moments are already on the Zero-1 layout, so
     re-placing them has to be a no-op -- adding the data axis a second time produces
     `P(('data', 'data'), ...)`, which `NamedSharding` rejects outright and which would take
-    the whole engine down. And the accumulator is live and `unreduced`, so it has to be
-    conformed onto whatever the new compilation expects rather than fed to it as-is.
+    the whole engine down. And the live `unreduced` accumulator keeps the same sharding
+    across batch-shape recompiles and must remain valid for the new executable.
     """
     cfg, mesh = _rig(shard_optimizer_over_data=True)
     with jax.set_mesh(mesh):
@@ -846,51 +846,8 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     for path, leaf in moments.items():
       self.assertEqual(_axes(leaf.sharding.spec).count(_DATA), 1, f"{path} was sharded over {_DATA!r} twice")
 
-  def test_compile_kernels_mid_eager_step_keeps_accumulator_sharding_in_sync(self):
-    """`compile_kernels()` partway through an eager step leaves accumulation coherent.
-
-    When `compile_kernels()` runs between two eager `fwd_bwd` calls under `shard_mode=explicit`,
-    `_compile_for_batch` conforms the live accumulator onto `unreduced` deferral shardings and
-    sets `_reduced_params_shardings`; keeping that dispatch state intact lets the next eager
-    `fwd_bwd` and `update()` finish the step cleanly without `ShardingTypeError`.
-    """
-    cfg, mesh = _rig(shard_optimizer_over_data=True)
-    with jax.set_mesh(mesh):
-      baseline = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
-      try:
-        baseline.fwd_bwd(_batch(cfg, 0))
-        baseline.fwd_bwd(_batch(cfg, 1))
-        baseline.update()
-        expected = _params(baseline)
-
-        before = {path: np.asarray(leaf) for path, leaf in _params(engine).items()}
-        engine.fwd_bwd(_batch(cfg, 0))
-        engine.compile_kernels(_batch(cfg, 0))
-        engine.fwd_bwd(_batch(cfg, 1))
-        step = engine.update()
-        actual = _params(engine)
-      finally:
-        engine.close()
-        baseline.close()
-
-    self.assertEqual(step, 1)
-    self.assertTrue(
-        any(not np.array_equal(np.asarray(actual[k]), before[k]) for k in before),
-        "update() ran without moving any parameter",
-    )
-    self.assertCountEqual(expected, actual)
-    for path, want in expected.items():
-      np.testing.assert_allclose(
-          np.asarray(actual[path]),
-          np.asarray(want),
-          rtol=1e-5,
-          atol=1e-5,
-          err_msg=f"eager step with mid-step compile_kernels diverged: parameter {path}",
-      )
-
   def test_fwd_only_with_zero1_and_compiled_training_lifecycle(self):
-    """`fwd_only` handles eager pre-compile and compiled Zero-1 post-update weights without breaking Zero-1."""
+    """`fwd_only` settles Zero-1 moments before `compile()` and preserves them across training steps."""
 
     @struct.dataclass(frozen=True, kw_only=True)
     class ScorePayload(abstract_engine.TrainerPayload):
@@ -919,12 +876,12 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
       engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
       engine.with_fwd_only_fn(score_fn)
 
-      # Eager pre-compile `fwd_only` keeps optimizer moments unsharded over `data`.
+      # Pre-compile `fwd_only` settles optimizer moments onto Zero-1 sharding over `data`.
       score_before = engine.fwd_only(payload)
-      moments_eager = _moments(engine)
-      self.assertNotEmpty(moments_eager)
-      for path, leaf in moments_eager.items():
-        self.assertNotIn(_DATA, _axes(leaf.sharding.spec), f"{path} was sharded before compile()")
+      moments_before = _moments(engine)
+      self.assertNotEmpty(moments_before)
+      for path, leaf in moments_before.items():
+        self.assertIn(_DATA, _axes(leaf.sharding.spec), f"{path} was not Zero-1 sharded by fwd_only()")
 
       # Compile and run a training step under Zero-1.
       engine.compile(raw)

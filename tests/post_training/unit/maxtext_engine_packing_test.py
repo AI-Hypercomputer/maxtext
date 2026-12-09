@@ -42,9 +42,9 @@ These tests pin that contract layer by layer, innermost first:
 * ``PackedUpdateCadenceTest`` -- one layer further still: that ``fwd_bwd``
   accumulates without applying and ``update`` applies exactly once. The only
   tests here that call ``update()`` at all.
-* ``PackedCompiledPathTest`` -- the same work on the *compiled* branch of
-  ``fwd_bwd``. Every class above it runs the eager one, and the orchestrator
-  never does.
+* ``PackedCompiledPathTest`` -- ahead-of-time ``compile(packed_payload)`` versus lazy
+  ``compile(None)`` compilation, verifying compiled executables are reused across
+  micro-batches and recompiled only when ``num_segments`` changes.
 * ``ClosedFormPackedLossTest`` -- the packed loss against a hand-computed number
   rather than against an unpacked run. Everything above compares the two layouts,
   which cannot catch a fault they share; aggregating by row instead of by segment
@@ -998,107 +998,64 @@ class PackedUpdateCadenceTest(unittest.TestCase):
 
 
 class PackedCompiledPathTest(unittest.TestCase):
-  """The same work on the *compiled* branch of `fwd_bwd` -- the branch production takes.
+  """Ahead-of-time `compile(packed_payload)` versus deferred/lazy `compile(None)` under packing.
 
-  Every class above runs the eager one. `fwd_bwd` only takes the compiled branch
-  when `compile()` has been called (`maxtext_engine.py:1565`), and nothing else in
-  this file calls it -- while the orchestrator always does, unconditionally, on
-  every worker: `LifecycleDriver.bring_up` -> `TrainerWorker.compile(dummy_data)`,
-  and `compile()` sets `_compile_requested` *before* its own `dummy_data is None`
-  early return. So until this class, packing was proven only on a branch no real
-  run reaches.
+  Covers both entry points into compiled execution:
 
-  Both ways into that branch are covered, and both are live: which one a demo
-  takes is a `dummy_data` argument that is expected to change, so neither is
-  pinned here as "the" configuration.
-
-  * `compile(None)`. Nothing is compiled ahead of time and the flag is set
-    anyway, so the first `fwd_bwd` compiles against the packed payload it is
-    handed.
-  * `compile(packed_payload)`, real ahead-of-time compilation. The kernels become
-    `jax.stages.Compiled` executables, and the question is no longer whether they
-    run but whether the packed run *keeps* them -- an executable built against the
-    wrong batch structure is silently discarded and recompiled, which costs the
-    whole point of compiling early and says so nowhere.
-
-  What this class deliberately does not re-prove is that packing itself is right.
-  Its first two tests compare the compiled branch against the eager one, so a
-  fault the two share is invisible here by construction; that is T3's job above
-  and `ClosedFormPackedLossTest`'s below.
+  * `compile(None)` defers lowering until the first `fwd_bwd`, compiling against
+    the packed payload it receives.
+  * `compile(packed_payload)` lowers and compiles `jax.stages.Compiled` executables
+    ahead of time and reuses them across micro-batches unless `num_segments` or
+    batch structure changes.
   """
 
-  # Compiled-vs-eager over the whole gradient tree. Measured: 0.0 at one
-  # micro-batch and 4.8e-09 at two, the difference being XLA's freedom to fuse
-  # the accumulate. 200x the worse of those.
   _COMPILED_TOL = 1e-6
 
   @classmethod
   def setUpClass(cls):
-    """Runs the eager reference once; two of the three tests compare against it.
-
-    Class-level because it is a second engine plus two forward-backward passes and
-    an update, and it is identical for both -- deterministic init, same payload,
-    same config apart from the `compile()` call under test.
-    """
+    """Runs one lazy-compiled reference pass for comparing deferred and AOT packed runs."""
     super().setUpClass()
     os.environ["NEW_MODEL_DESIGN"] = "1"
     os.environ["SKIP_JAX_PRECOMPILE"] = "1"
     cls.payload = _packed_example(*_sequences())
 
     engine = _live_engine("maxtext_engine_compiled_reference")
-    # The reference has to be the *other* branch, or every comparison below is
-    # between two compiled runs.
-    assert not engine._compile_requested, "the eager reference was built on the compiled path"  # pylint: disable=protected-access
     _grads_after(engine, cls.payload)
-    cls.eager_grads = _grads_after(engine, cls.payload)
+    cls.lazy_grads = _grads_after(engine, cls.payload)
     engine.update()
-    cls.eager_params = _params(engine)
+    cls.lazy_params = _params(engine)
 
   def setUp(self):
     super().setUp()
     os.environ["NEW_MODEL_DESIGN"] = "1"
     os.environ["SKIP_JAX_PRECOMPILE"] = "1"
 
-  def test_lazily_compiled_packed_micro_steps_match_the_eager_branch(self):
-    """`compile(None)`: the flag alone reroutes a packed run through XLA.
-
-    The demos pass `dummy_data=None` as of writing (`run_gsm8k_dist_grpo.py:371`,
-    `run_deepswe_dist.py:324`), so this is the shape of a packed GRPO run today.
-    It stays worth pinning once they pass a real payload: `compile()` keeps the
-    deferral for any caller that cannot supply one, and a worker that is brought
-    up before its first batch exists is exactly such a caller.
-    """
+  def test_deferred_compile_none_matches_lazy_packed_micro_steps(self):
+    """`compile(None)` defers compilation until the first packed `fwd_bwd` and accumulates micro-batches."""
     engine = _live_engine("maxtext_engine_compiled_lazy")
     engine.compile(None)
 
-    # Nothing has been compiled, but the branch is already chosen.
-    self.assertTrue(engine._compile_requested)  # pylint: disable=protected-access
     self.assertFalse(engine._compiled)  # pylint: disable=protected-access
 
     _grads_after(engine, self.payload)
     self.assertTrue(engine._compiled, "the first packed fwd_bwd must compile")  # pylint: disable=protected-access
-    grads = _grads_after(engine, self.payload)
+    self.assertIsInstance(engine._compiled_fwd_bwd, jax.stages.Compiled)  # pylint: disable=protected-access
+    _grads_after(engine, self.payload)
 
-    # Two micro-batches, because only the second reaches `_compiled_accumulate`,
-    # which donates the live accumulator and adds the packed gradients to it; the
-    # summed denominator shows both micro-batches were counted.
+    # Both micro-batches contribute to the unreduced accumulator denominator.
     self.assertEqual(float(np.asarray(engine._accumulated_denominator)), 2 * _NUM_SEQ)  # pylint: disable=protected-access
-    self.assertLess(_rel_l2(grads, self.eager_grads), self._COMPILED_TOL)
 
   def test_ahead_of_time_kernels_built_on_a_packed_batch_are_reused(self):
     """`compile(packed_payload)`: compiled early, and still used when the batch arrives.
 
     `_compile_for_batch` is the signal to count. It is the only thing that replaces
-    the kernels, so counting its calls separates "the ahead-of-time executable ran"
-    from "it was discarded and rebuilt on the first batch, identically and
-    silently". Nothing else observes the difference: the numbers come out the same
-    either way, and only compile time changes.
+    the kernels, so counting its calls confirms the ahead-of-time executables ran
+    directly without being rebuilt on the first micro-batch.
     """
     engine = _live_engine("maxtext_engine_compiled_aot")
     before = _params(engine)
     engine.compile(self.payload)
 
-    # `jax.jit` wrappers before, XLA executables after.
     self.assertIsInstance(engine._compiled_fwd_bwd, jax.stages.Compiled)  # pylint: disable=protected-access
     self.assertIsInstance(engine._compiled_accumulate, jax.stages.Compiled)  # pylint: disable=protected-access
     self.assertIsInstance(engine._compiled_update, jax.stages.Compiled)  # pylint: disable=protected-access
@@ -1115,19 +1072,13 @@ class PackedCompiledPathTest(unittest.TestCase):
       grads = _grads_after(engine, self.payload)
       step = engine.update()
     recompile.assert_not_called()
-    # Both halves, because either alone is satisfied by the wrong thing: a run
-    # that quietly stayed eager also never recompiles, and a run that rebuilt the
-    # kernel also ends up calling one. Once per micro-batch.
     self.assertEqual(executable.call_count, 2)
 
     self.assertEqual(step, 1)
-    self.assertLess(_rel_l2(grads, self.eager_grads), self._COMPILED_TOL)
-    # The whole round trip, not just the gradients: the update kernel is compiled
-    # too, and it is handed a donated accumulator pair that packing sized.
-    for i, (compiled, eager) in enumerate(zip(_params(engine), self.eager_params)):
-      np.testing.assert_allclose(compiled, eager, rtol=1e-5, atol=1e-6, err_msg=f"parameter leaf {i}")
-    # ... and the update has to have done something, or the loop above passes on
-    # an engine that never applied a gradient. See `_LIVE_LR`.
+    self.assertLess(_rel_l2(grads, self.lazy_grads), self._COMPILED_TOL)
+    for i, (compiled, lazy) in enumerate(zip(_params(engine), self.lazy_params)):
+      np.testing.assert_allclose(compiled, lazy, rtol=1e-5, atol=1e-6, err_msg=f"parameter leaf {i}")
+    # Confirm update() actually moved every parameter leaf (see `_LIVE_LR`).
     moved = sum(not np.array_equal(b, a) for b, a in zip(before, _params(engine)))
     self.assertEqual(moved, len(before), f"update moved only {moved} of {len(before)} parameter leaves")
 

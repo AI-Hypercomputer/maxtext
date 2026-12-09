@@ -179,8 +179,8 @@ def _train_example(
   )
 
 
-def _param_leaves(model) -> list[jax.Array]:
-  return jax.tree.leaves(nnx.to_pure_dict(nnx.state(model, nnx.Param)))
+def _param_leaves(model) -> list[np.ndarray]:
+  return [np.asarray(leaf) for leaf in jax.tree.leaves(nnx.to_pure_dict(nnx.state(model, nnx.Param)))]
 
 
 def _grpo_model_input(algo_config: _GrpoConfig):
@@ -245,7 +245,7 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
     new_step = engine.update()
 
     after = _param_leaves(engine.model)
-    max_delta = max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(after, before))
+    max_delta = max(float(np.max(np.abs(a - b))) for a, b in zip(after, before))
 
     # Half one of the gate: real gradients reached the weights.
     self.assertGreater(max_delta, 0.0, "no parameter moved, so no training happened")
@@ -309,7 +309,7 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
         engine.eval_step(payload)
 
     for a, b in zip(_param_leaves(engine.model), before):
-      self.assertTrue(jnp.array_equal(a, b), "eval_step mutated a model parameter")
+      self.assertTrue(np.array_equal(a, b), "eval_step mutated a model parameter")
     self.assertEqual(engine.train_step, 0)
     self.assertEqual(engine.micro_step_count, micro_steps_before)
 
