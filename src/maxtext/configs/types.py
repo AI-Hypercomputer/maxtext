@@ -4133,6 +4133,17 @@ class Distillation(BaseModel):
       "constant",
       description="Schedule type for beta annealing ('constant', 'linear', or 'cosine').",
   )
+  distill_reverse_kl_weight: float = Field(
+      0.0,
+      ge=0.0,
+      le=1.0,
+      allow_inf_nan=False,
+      description=(
+          "Weight w of the reverse KL(student || teacher) in the soft distillation loss "
+          "(1 - w) * KL(teacher || student) + w * KL(student || teacher). 0.0 (default) is the forward KL. "
+          "Requires online distillation (offline_data_dir unset)."
+      ),
+  )
   distill_kl_early_stop_enable: bool = Field(
       False,
       description=(
@@ -4206,6 +4217,13 @@ class Distillation(BaseModel):
     """Validates `distill_kl_early_stop_*` across both `MaxTextConfig` and `RLConfig`."""
     if self.distill_kl_early_stop_enable and self.offline_data_dir:
       raise ValueError("distill_kl_early_stop_enable requires online distillation (offline_data_dir unset).")
+    return self
+
+  @model_validator(mode="after")
+  def _validate_distillation_reverse_kl(self) -> "Distillation":
+    """Validates `distill_reverse_kl_weight` across both `MaxTextConfig` and `RLConfig`."""
+    if self.distill_reverse_kl_weight > 0.0 and self.offline_data_dir:
+      raise ValueError("distill_reverse_kl_weight > 0 requires online distillation (offline_data_dir unset).")
     return self
 
 

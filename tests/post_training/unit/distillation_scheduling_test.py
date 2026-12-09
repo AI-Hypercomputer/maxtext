@@ -23,7 +23,6 @@ import pytest
 pytest.importorskip("tunix")
 pytestmark = [pytest.mark.tpu_only, pytest.mark.post_training]
 
-import jax
 import jax.numpy as jnp
 from flax import nnx
 import numpy as np
@@ -56,8 +55,8 @@ def _make_divergent_outputs(vocab_size=4):
   return student, teacher
 
 
-def _make_labels(vocab_size=4):
-  return jax.nn.one_hot(jnp.array([[0, 1]]), vocab_size)
+def _make_labels():
+  return distillation_utils.Labels(targets=jnp.array([[0, 1]], dtype=jnp.int32), mask=jnp.ones((1, 2), jnp.float32))
 
 
 def _mean(pair):

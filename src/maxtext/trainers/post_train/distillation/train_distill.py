@@ -748,6 +748,7 @@ def build_training_components(
       beta_end=student_config.distill_beta_end,
       beta_schedule=student_config.distill_beta_schedule,
       max_steps=student_config.steps,
+      reverse_kl_weight=student_config.distill_reverse_kl_weight,
   )
 
   # Prepare optimizer

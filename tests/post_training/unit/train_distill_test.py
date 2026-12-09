@@ -638,9 +638,8 @@ class TrainDistillTest(unittest.TestCase):
         out_projection_activations=jnp.ones((32, 1, 1, 8)),
     )
 
-    # Labels must be One-Hot Encoded to match logits shape (1, 2, 4)
-    labels_indices = jnp.array([[0, 1]])
-    labels = jax.nn.one_hot(labels_indices, 4)
+    # Integer labels (batch=1, seq=2) with every position valid.
+    labels = distillation_utils.Labels(targets=jnp.array([[0, 1]], dtype=jnp.int32), mask=jnp.ones((1, 2)))
 
     # Run calculation
     _, metrics = strategy.compute_loss(student_output, teacher_output, labels)
@@ -690,7 +689,7 @@ class TrainDistillTest(unittest.TestCase):
     logits = distillation_utils.DistillationForwardOutput(
         logits=jnp.array([[[10.0, 0.0]]]), out_projection_activations=np.ones((32, 1, 1, 8))
     )
-    labels = jnp.array([[[1.0, 0.0]]])
+    labels = distillation_utils.Labels(targets=jnp.array([[0]], dtype=jnp.int32), mask=jnp.ones((1, 1)))
 
     loss, aux = strategy.compute_eval_loss(logits, labels)
     self.assertTrue(isinstance(loss, jax.Array))
@@ -700,7 +699,7 @@ class TrainDistillTest(unittest.TestCase):
     logits = distillation_utils.DistillationForwardOutput(
         logits=jnp.array([[[10.0, 0.0]]]), out_projection_activations=None
     )
-    labels = jnp.array([[[1.0, 0.0]]])
+    labels = distillation_utils.Labels(targets=jnp.array([[0]], dtype=jnp.int32), mask=jnp.ones((1, 1)))
 
     loss, aux = strategy.compute_eval_loss(logits, labels)
     self.assertTrue(isinstance(loss, jax.Array))
@@ -1305,6 +1304,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_temperature_schedule = "constant"
     mock_student_cfg.distill_beta_end = None
     mock_student_cfg.distill_beta_schedule = "constant"
+    mock_student_cfg.distill_reverse_kl_weight = 0.0
 
     # Add dummy variables for Checkpointer and Logger
     mock_student_cfg.max_num_checkpoints_to_keep = 1
@@ -1417,6 +1417,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_temperature_schedule = "constant"
     mock_student_cfg.distill_beta_end = None
     mock_student_cfg.distill_beta_schedule = "constant"
+    mock_student_cfg.distill_reverse_kl_weight = 0.0
 
     # Add dummy variables for Checkpointer and Logger
     mock_student_cfg.max_num_checkpoints_to_keep = 1
@@ -1774,6 +1775,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_temperature_schedule = "constant"
     mock_student_cfg.distill_beta_end = None
     mock_student_cfg.distill_beta_schedule = "constant"
+    mock_student_cfg.distill_reverse_kl_weight = 0.0
     mock_student_cfg.max_num_checkpoints_to_keep = 1
     mock_student_cfg.async_checkpointing = False
     mock_student_cfg.profiler = "none"
@@ -1922,6 +1924,39 @@ class TrainDistillTest(unittest.TestCase):
       with mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)):
         _, _, train_cfg = train_distill.build_training_components(student_cfg, teacher_cfg, mesh=mesh)
       self.assertEqual(train_cfg.data_sharding_axis, expected_spec)
+
+  def test_reverse_kl_weight_config_validation(self):
+    """distill_reverse_kl_weight rejects offline_data_dir and out-of-range values on MaxTextConfig and RLConfig."""
+    config_path = get_test_config_path()
+    with self.subTest(name="maxtext_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_reverse_kl_weight"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_reverse_kl_weight=0.5",
+                "offline_data_dir=/tmp/offline",
+            ]
+        )
+    with self.subTest(name="maxtext_out_of_range_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_reverse_kl_weight"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_reverse_kl_weight=1.5",
+            ]
+        )
+    with self.subTest(name="rl_config_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_reverse_kl_weight"):
+        config_types.RLConfig(
+            run_name="rl_reverse_kl_test",
+            model_name="qwen3-4b",
+            distill_reverse_kl_weight=0.5,
+            offline_data_dir="/tmp/offline",
+        )
 
 
 if __name__ == "__main__":

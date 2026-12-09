@@ -2044,6 +2044,9 @@ distill_temperature_end: None
 distill_temperature_schedule: "constant"
 distill_beta_end: None
 distill_beta_schedule: "constant"
+# Weight w of the reverse KL(student || teacher) in the soft loss (1 - w) * KL(teacher || student) + w * KL(student ||
+# teacher). 0.0 keeps the forward KL. Online distillation only.
+distill_reverse_kl_weight: 0.0
 # KL soft stop: stop training once the KL(T=1) divergence averaged over distill_kl_early_stop_window steps improves
 # by less than distill_kl_early_stop_rel_tol (relative to the best window) for distill_kl_early_stop_patience windows
 # at or after distill_kl_early_stop_min_step. distill_kl_early_stop_metric: "norm_kl" (KL / teacher NLL) or "raw_kl".
