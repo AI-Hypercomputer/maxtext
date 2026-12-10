@@ -6515,9 +6515,7 @@ def _validate_batch_split(config: Any) -> None:
   if config.num_experts <= 1:
     max_logging.warning("enable_batch_split=True has no effect on dense models (num_experts <= 1).")
   elif not config.use_ring_of_experts:
-    max_logging.warning(
-        "enable_batch_split=True requires use_ring_of_experts=True; the MoE layers run the regular scan."
-    )
+    max_logging.warning("enable_batch_split=True requires use_ring_of_experts=True; the MoE layers run the regular scan.")
   using_pp = bool(
       getattr(config, "using_pipeline_parallelism", False)
       or config.ici_pipeline_parallelism > 1
