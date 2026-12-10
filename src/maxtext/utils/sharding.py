@@ -47,6 +47,31 @@ def clear_input_shardings_dump():
 
 def get_input_data_sharding(config, mesh, rules=None):
   """Get the input data sharding for the model"""
+  raw_preset = getattr(config, "sharding_preset", "")
+  raw_preset = (
+      "" if raw_preset is None else str(getattr(raw_preset, "value", raw_preset)).strip().lower().replace("-", "_")
+  )
+  custom_rule = getattr(config, "custom_mesh_and_rule", None)
+  is_default_custom_rule = custom_rule in (None, "") or getattr(custom_rule, "value", None) == ""
+  if (
+      (rules is None or rules == getattr(config, "logical_axis_rules", None))
+      and bool(getattr(config, "use_m3_model", False))
+      and raw_preset not in ("", "default", "default_sharding")
+      and is_default_custom_rule
+      and not bool(getattr(config, "override_logical_axis_rules", False))
+      and tuple(getattr(config, "input_data_sharding_logical_axes", ()))
+      == ("activation_embed_and_logits_batch", "activation_norm_length")
+  ):
+    from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=import-outside-toplevel
+
+    strategy = m3_sharding.sharding_from_config(config)
+    spec = m3_sharding.project_spec_to_mesh(
+        strategy("input_tokens", ("batch", "norm_length"), m3_sharding.TensorType.ACTIVATION),
+        mesh,
+    )
+    if getattr(config, "enable_diloco", False):
+      spec = P("diloco", *spec)
+    return NamedSharding(mesh, remove_size_one_mesh_axis(spec, mesh))
   if rules is None:
     rules = config.logical_axis_rules
   if config.enable_diloco:

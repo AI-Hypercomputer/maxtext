@@ -30,15 +30,18 @@ serving mesh with `ServingSharding` and `PagedAttentionKernel`.
 """
 
 from collections.abc import Callable
+import dataclasses
 
 from flax import nnx
 import jax
+import jax.numpy as jnp
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as _m3_moe
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.deepseek_v3 import modeling_deepseek_v3  # pylint: disable=no-name-in-module
 from maxtext.m3.models.llama3 import modeling_llama3  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3.modeling_qwen3 import create_qwen3_model  # pylint: disable=no-name-in-module
+from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import qwen3_8_flops  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import create_qwen3_8_flash_next_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_moe import modeling_qwen3_moe  # pylint: disable=no-name-in-module
@@ -106,8 +109,8 @@ MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
     "qwen3-235b-a22b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
     "qwen3-480b-a35b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
     "qwen3-vl-2b": _FOUR_AXIS_MESH,
-    "qwen3.8-flash-next": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
-    "qwen3.8-flash-next-mini": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
+    "qwen3.8-flash-next": m3_sharding.DEFAULT_SHARDING_AXES,
+    "qwen3.8-flash-next-mini": m3_sharding.DEFAULT_SHARDING_AXES,
 }
 MODEL_EXPLICIT_SHARDING_SUPPORT: frozenset[str] = frozenset(
     {"llama3.1-8b", "llama3.1-70b", "llama3.1-405b", "llama3.3-70b", "qwen3-0.6b"}
@@ -287,10 +290,152 @@ def configure_granitemoe_engine(engine):
   return utils_granitemoe.configure_granitemoe_engine(engine)
 
 
+@dataclasses.dataclass(frozen=True)
+class _FallbackWeightedMetric:
+  """Fallback WeightedMetric container used when the post-training engine bundle is absent."""
+
+  unreduced_sum: jax.Array
+  denominator: jax.Array
+
+
+def _resolve_weighted_metric_cls():
+  """Resolves canonical MaxTextTrainingEngine `WeightedMetric`, falling back cleanly in base-only installs."""
+  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  try:
+    from maxtext.training_engine import abstract_engine
+
+    return abstract_engine.WeightedMetric
+  except ImportError:
+    return _FallbackWeightedMetric
+
+
+def qwen3_8_engine_loss_fn(
+    model,
+    config,
+    data,
+    dropout_rng=None,
+    params=None,
+    *,
+    is_train: bool,
+):
+  """`MaxTextTrainingEngine` loss adapter computing CE, router load-balancing, and train-only MTP losses."""
+  del dropout_rng, params
+  metric_cls = _resolve_weighted_metric_cls()
+  inputs = data["inputs"]
+  targets = data["targets"]
+  targets_seg = data.get("targets_segmentation")
+  targets_loss_mask = data.get("targets_loss_mask")
+  inputs_seg = data.get("inputs_segmentation")
+  inputs_pos = data.get("inputs_position")
+
+  target_mask = (targets_seg != 0).astype(jnp.float32) if targets_seg is not None else None
+  if targets_loss_mask is not None:
+    loss_mask = (targets_loss_mask != 0).astype(jnp.float32)
+    target_mask = loss_mask if target_mask is None else (target_mask * loss_mask)
+
+  # SFT target masks apply to CE/MTP loss only; MoE router load-balancing covers all non-padding input tokens.
+  router_mask = (
+      (inputs_seg != 0).astype(jnp.float32) if inputs_seg is not None else jnp.ones_like(inputs, dtype=jnp.float32)
+  )
+
+  eff_mask = target_mask
+  if inputs_seg is not None:
+    seg_valid = (inputs_seg != 0).astype(jnp.float32)
+    eff_mask = seg_valid if eff_mask is None else (eff_mask * seg_valid)
+  total_weights = jnp.sum(eff_mask) if eff_mask is not None else jnp.array(targets.size, dtype=jnp.float32)
+
+  router_aux_coeff = (
+      float(config.load_balance_loss_weight)
+      if config is not None and getattr(config, "load_balance_loss_weight", None) is not None
+      else None
+  )
+  mtp_loss_coeff = (
+      float(config.mtp_loss_scaling_factor)
+      if config is not None and getattr(config, "mtp_loss_scaling_factor", None) is not None
+      else None
+  )
+  total_loss, metrics = modeling_qwen3_8_flash_next.compute_total_loss(
+      model=model,
+      input_tokens=inputs,
+      target_tokens=targets,
+      target_mask=target_mask,
+      router_mask=router_mask,
+      positions=inputs_pos,
+      segment_ids=inputs_seg,
+      router_aux_coeff=router_aux_coeff,
+      mtp_loss_coeff=mtp_loss_coeff,
+      use_mtp=is_train,
+  )
+  aux = {
+      "total_loss": total_loss,
+      "total_weights": total_weights,
+      "primary_loss": metrics["primary_loss"],
+      "moe_lb_loss": metrics["router_loss"],
+      "router_loss": metrics["router_loss"],
+  }
+  if "mtp_loss" in metrics:
+    aux["mtp_loss"] = metrics["mtp_loss"]
+  return (
+      metric_cls(
+          unreduced_sum=(total_loss * total_weights).astype(jnp.float32),
+          denominator=total_weights,
+      ),
+      aux,
+  )
+
+
+def _qwen3_8_param_label(path: tuple[object, ...], unused_var: object) -> str:
+  """Labels Qwen3.8's stop-gradient QSA indexer parameters `'frozen'` so AdamW weight decay skips them."""
+  del unused_var
+  path_str = jax.tree_util.keystr(path, simple=True, separator=".")
+  return "frozen" if ".self_attn.indexer." in f".{path_str}" else "train"
+
+
+def configure_qwen3_8_flash_next_engine(engine):
+  """Wires Qwen3.8's loss adapter and masks AdamW weight decay on stop-gradient QSA indexer parameters."""
+  # pylint: disable=g-import-not-at-top,import-outside-toplevel,protected-access
+  import optax
+
+  engine.with_loss_fn(qwen3_8_engine_loss_fn, has_aux=True)
+  engine.with_gen_model_input_fn(None)
+  if getattr(engine._config, "skip_step_on_spikes", False) and hasattr(engine, "_learning_rate_schedule"):
+    # Keep `skip_step_on_spikes` outermost so `opt_state["is_skipped"]` remains a top-level dict entry.
+    from maxtext.optimizers import optimizers  # pylint: disable=no-name-in-module
+
+    indexer_paths = {
+        "/".join(str(k) for k in path)
+        for path, _ in nnx.to_flat_state(nnx.state(engine._model, nnx.Param))
+        if ".self_attn.indexer." in f".{'.'.join(str(k) for k in path)}"
+    }
+    frozen_paths = optimizers.untrainable_paths(engine._model) | indexer_paths
+    masked_tx = optimizers.get_optimizer(
+        engine._config,
+        engine._learning_rate_schedule,
+        engine._model,
+        mesh=getattr(engine, "_mesh", None),
+        frozen_paths=frozen_paths,
+    )
+  else:
+    base_tx = engine._optimizer.tx
+    masked_tx = optax.multi_transform(
+        {"train": base_tx, "frozen": optax.set_to_zero()},
+        param_labels=lambda params: jax.tree_util.tree_map_with_path(
+            _qwen3_8_param_label,
+            params,
+            is_leaf=lambda x: isinstance(x, (nnx.Variable, jax.Array)),
+        ),
+    )
+  engine._optimizer = engine._build_optimizer(masked_tx)
+  engine._tx = masked_tx
+  return engine
+
+
 MODEL_ENGINE_CONFIG_REGISTRY: dict[str, Callable] = {
     "glm5.3-flash": configure_glm5_3_flash_engine,
     "granite-3.0-1b-a400m": configure_granitemoe_engine,
     "granitemoe": configure_granitemoe_engine,
+    "qwen3.8-flash-next": configure_qwen3_8_flash_next_engine,
+    "qwen3.8-flash-next-mini": configure_qwen3_8_flash_next_engine,
 }
 
 
