@@ -1975,7 +1975,9 @@ def _auto_check_composition(layers, names, length, scan_axis, metadata_axis_name
   try:
     y_blk = jax.eval_shape(_block_fn, *samples)
     y_chn = jax.eval_shape(_chain_fn, *samples)
-  except batch_split_auto.TRACE_PROBE_ERRORS as e:
+  except Exception as e:  # pylint: disable=broad-except
+    if not batch_split_auto.is_trace_probe_error(e):
+      raise
     raise batch_split_auto.AutoFallback(
         "block_glue", f"tracing the layers_<i> chain failed ({type(e).__name__}: {str(e)[:200]})"
     ) from e

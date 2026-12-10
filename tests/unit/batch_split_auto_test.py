@@ -584,6 +584,38 @@ class AutoBoundaryToyTest(parameterized.TestCase):
       bsa.check_composition(scan_returns_ys, plain_fn, x)
     self.assertEqual(cm.exception.code, "block_glue")
 
+  def test_is_trace_probe_error_matches_sharding_type_error(self):
+    """`is_trace_probe_error` matches `ShardingTypeError` by name without importing `jax._src`."""
+
+    class ShardingTypeError(Exception):
+      pass
+
+    class _SubShardingTypeError(ShardingTypeError):
+      pass
+
+    self.assertTrue(bsa.is_trace_probe_error(TypeError("bad type")))
+    self.assertTrue(bsa.is_trace_probe_error(ValueError("bad shape")))
+    self.assertTrue(bsa.is_trace_probe_error(NotImplementedError("unsupported")))
+    self.assertTrue(bsa.is_trace_probe_error(ShardingTypeError("explicit sharding")))
+    self.assertTrue(bsa.is_trace_probe_error(_SubShardingTypeError("sub")))
+    self.assertFalse(bsa.is_trace_probe_error(RuntimeError("real bug")))
+
+    x = jnp.ones((B, S, E))
+
+    def raises_sharding_error(z):
+      del z
+      raise ShardingTypeError("sharding mismatch")
+
+    def raises_runtime_error(z):
+      del z
+      raise RuntimeError("unexpected")
+
+    with self.assertRaises(bsa.AutoFallback) as cm:
+      bsa.check_composition(raises_sharding_error, lambda z: z, x)
+    self.assertEqual(cm.exception.code, "block_glue")
+    with self.assertRaisesRegex(RuntimeError, "unexpected"):
+      bsa.check_composition(raises_runtime_error, lambda z: z, x)
+
   def test_remat_around_the_boundary_is_rewrapped_with_the_same_policy(self):
     """A boundary inside `jax.checkpoint(policy)` is inlined; every region run is re-wrapped with that policy."""
     layer = _ToyLayer(nnx.Rngs(params=0), mode="remat")

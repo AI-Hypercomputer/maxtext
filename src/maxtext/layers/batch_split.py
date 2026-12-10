@@ -777,7 +777,9 @@ def _probe_replicated_reduction_axes(
       for idx in remaining:
         if fsdp_prefetch._is_unreduced_over(dw_sds[idx], cand_axes):  # pylint: disable=protected-access
           result[idx] = cand_axes
-    except batch_split_auto.TRACE_PROBE_ERRORS:
+    except Exception as e:  # pylint: disable=broad-except
+      if not batch_split_auto.is_trace_probe_error(e):
+        raise
       if len(remaining) > 1:
         for idx in remaining:
           try:
@@ -785,8 +787,9 @@ def _probe_replicated_reduction_axes(
             if fsdp_prefetch._is_unreduced_over(dw_sds[idx], cand_axes):  # pylint: disable=protected-access
               result[idx] = cand_axes
               base[idx] = cand_axes
-          except batch_split_auto.TRACE_PROBE_ERRORS:
-            pass
+          except Exception as inner_e:  # pylint: disable=broad-except
+            if not batch_split_auto.is_trace_probe_error(inner_e):
+              raise
     remaining = [idx for idx in remaining if not result[idx]]
   return tuple(result)
 

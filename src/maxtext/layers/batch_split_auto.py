@@ -40,7 +40,6 @@ from typing import Any, Callable
 from flax import errors as flax_errors
 from flax import nnx
 import jax
-from jax._src import core as _jax_core
 import jax.extend.core as jex
 import jax.numpy as jnp
 from maxtext.common.common_types import MODEL_MODE_TRAIN
@@ -92,8 +91,14 @@ class AutoFallback(Exception):
 # Errors that abstract tracing (`jax.make_jaxpr` / `jax.eval_shape`) raises when a layer, shape, or sharding is not
 # supported by a batch-split probe: `TypeError` (including `jax.errors.JAXTypeError` / `ConcretizationTypeError`),
 # `ValueError` (shape/divisibility), `NotImplementedError`, and JAX's explicit-sharding `ShardingTypeError` (not
-# exported from `jax.errors`). Anything else is a real bug and propagates.
-TRACE_PROBE_ERRORS = (TypeError, ValueError, NotImplementedError, _jax_core.ShardingTypeError)
+# exported from `jax.errors`, matched by class name in `is_trace_probe_error`). Anything else is a real bug and
+# propagates.
+TRACE_PROBE_ERRORS = (TypeError, ValueError, NotImplementedError)
+
+
+def is_trace_probe_error(exc: BaseException) -> bool:
+  """Returns True if `exc` is an expected tracing or explicit-sharding probe error."""
+  return isinstance(exc, TRACE_PROBE_ERRORS) or any(cls.__name__ == "ShardingTypeError" for cls in type(exc).__mro__)
 
 
 def active_trace():
@@ -418,7 +423,9 @@ def check_composition(block_fn: Callable, chain_fn: Callable, *samples) -> None:
   try:
     block_prog = canonical_program(jax.make_jaxpr(block_fn)(*samples))
     chain_prog = canonical_program(jax.make_jaxpr(chain_fn)(*samples))
-  except TRACE_PROBE_ERRORS as e:
+  except Exception as e:  # pylint: disable=broad-except
+    if not is_trace_probe_error(e):
+      raise
     raise AutoFallback("block_glue", f"tracing the layers_<i> chain failed ({type(e).__name__}: {str(e)[:200]})") from e
   if block_prog != chain_prog:
     n_same = next(
