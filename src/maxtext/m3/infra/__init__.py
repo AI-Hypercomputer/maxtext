@@ -30,6 +30,7 @@ Modules:
     `maybe_offload_parameters` for pinned-host optimizer/parameter offloading.
   * `builder.py` — `apply_model_transforms`, `setup_model_only`, `batch_spec`,
     and MoE-aware `loss_fn` / `train_step`.
+  * `aot_estimator.py` — AOT abstract sharding without weight allocation.
 
 Composition order is fixed, and `maxtext.m3.infra.builder.setup_model_only` is
 the reference for it:
