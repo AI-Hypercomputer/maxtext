@@ -185,6 +185,25 @@ class TrainerConfig(BaseModel):
   remat_policy: str = "NONE"
   names_which_can_be_saved: list[str] = Field(default_factory=list)
   names_which_can_be_offloaded: list[str] = Field(default_factory=list)
+  prefetch_fsdp_weights: bool = Field(
+      default=False,
+      description=(
+          "Overlap next scanned layer's FSDP weight all-gather with current layer compute"
+          " (requires scan_layers=True and non-'none' remat_policy)."
+      ),
+  )
+
+  @model_validator(mode="after")
+  def _validate_prefetch_remat(self) -> "TrainerConfig":
+    """Rejects prefetch_fsdp_weights=True when remat_policy is disabled."""
+    pol = "NONE" if self.remat_policy is None else str(self.remat_policy).strip().upper()
+    if self.prefetch_fsdp_weights and pol in ("", "NONE"):
+      raise ValueError(
+          "remat_policy='none' is not supported with prefetch_fsdp_weights=True; the FSDP weight-prefetch "
+          "custom_vjp pipeline requires per-layer gradient checkpointing."
+      )
+    return self
+
   enable_tile_search: bool = False
   tile_search_mode: str = "smart"
   tile_search_iters: int = 10
