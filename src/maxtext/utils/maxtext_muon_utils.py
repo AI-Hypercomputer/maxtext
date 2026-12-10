@@ -60,7 +60,8 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
   transform_kwargs = muon_utils.get_transform_kwargs(config)
   prefuse_moe_weights = muon_utils.is_prefuse_moe_weights_enabled(config) if config is not None else False
 
-  with jax.set_mesh(mesh), logical_axis_rules(logical_rules):
+  mesh_ctx = jax.sharding.use_abstract_mesh(mesh) if isinstance(mesh, jax.sharding.AbstractMesh) else jax.set_mesh(mesh)
+  with mesh_ctx, logical_axis_rules(logical_rules):
     # Extract abstract parameters from the NNX model hierarchy
     _, abstract_param, _ = nnx.split(model, nnx.Param, ...)
 
