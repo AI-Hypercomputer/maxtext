@@ -30,6 +30,7 @@ from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
+from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
 from maxtext.m3.models.registry import (
     MODEL_GARDEN_REGISTRY,
@@ -178,6 +179,10 @@ class ModelConfigTest(absltest.TestCase):
         "qwen3-0.6b": Qwen3Config,
         "qwen3-vl-2b": Qwen3VLConfig,
         "qwen3.8-flash-next": Qwen3_8FlashNextConfig,
+        "qwen3-30b-a3b": Qwen3MoeConfig,
+        "qwen3-30b-a3b-base": Qwen3MoeConfig,
+        "qwen3-235b-a22b": Qwen3MoeConfig,
+        "qwen3-480b-a35b": Qwen3MoeConfig,
     }
     for name, expected_cls in expected_types.items():
       self.assertIs(type(ModelConfig.from_model_name(name)), expected_cls)
@@ -196,6 +201,10 @@ class ModelConfigTest(absltest.TestCase):
     cases = [
         ("qwen3-0.6b", "qwen3-0.6b.yml"),
         ("qwen3-vl-2b", "qwen3-vl-2b.yml"),
+        ("qwen3-30b-a3b", "qwen3-30b-a3b.yml"),
+        ("qwen3-30b-a3b-base", "qwen3-30b-a3b-base.yml"),
+        ("qwen3-235b-a22b", "qwen3-235b-a22b.yml"),
+        ("qwen3-480b-a35b", "qwen3-480b-a35b.yml"),
     ]
     with open(_MODEL_YAML_DIR.parent / "base.yml", encoding="utf-8") as f:
       base_yml = yaml.safe_load(f)
@@ -298,6 +307,14 @@ class ModelConfigTest(absltest.TestCase):
       _with(Qwen3VLConfig.qwen3_vl_2b(), deepstack_visual_indexes=(0, 24))
     with self.assertRaisesRegex(ValidationError, "vision_out_hidden_size"):
       _with(Qwen3VLConfig.qwen3_vl_2b(), vision_out_hidden_size=32)
+
+  def test_qwen3_moe_validators(self):
+    with self.assertRaisesRegex(ValidationError, "divisible"):
+      _with(Qwen3MoeConfig.qwen3_30b_a3b(), num_attention_heads=30, num_key_value_heads=4)
+    with self.assertRaisesRegex(ValidationError, "even for RoPE"):
+      _with(Qwen3MoeConfig.qwen3_30b_a3b(), head_dim=127)
+    with self.assertRaisesRegex(ValidationError, "num_experts_per_tok"):
+      _with(Qwen3MoeConfig.qwen3_30b_a3b(), num_experts=4, num_experts_per_tok=8)
 
   def test_glm5_granitemoe_and_qwen3_8_validators(self):
     with self.assertRaisesRegex(ValidationError, "layer_types"):
