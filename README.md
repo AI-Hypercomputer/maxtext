@@ -48,6 +48,7 @@ See our guide on running MaxText in decoupled mode, without any GCP dependencies
 
 ## 🔥 Latest news 🔥
 
+- [December 9, 2026] DeepSeek V4.1 Flash (749B, text & multimodal) is now supported, featuring sliding-window and compressed sparse attention, Engram N-gram memory, Manifold-Constrained Hyper-Connections (mHC), and a 32-layer ViT/aligner tower. See the [DeepSeek V4.1 Flash guide](tests/end_to_end/tpu/deepseek/Run_DeepSeek.md#deepseek-v41-flash-749b) and [deepseek4.1-flash.yml](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/deepseek4.1-flash.yml).
 - [November 18, 2026] Kimi-K3 (2.8T total, 104B active) is now supported: a hybrid of Kimi Delta Attention (KDA) linear attention and MLA, with a latent MoE (896 experts), Attention Residuals, scanned layers, and an optional tokamax KDA kernel (`kda_kernel=tokamax`). Try the [kimi-k3](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/kimi-k3.yml) config.
 - [November 13, 2026] GLM-5.1 (744B) and GLM-5.2 (744B) with Cross-Layer IndexShare are now supported. See the [GLM-5.1 & GLM-5.2 model card](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/reference/models/glm5.md) for checkpoint conversion, pre-training, unrolling, and decoding details.
 - [November 19, 2026] Coming soon: **m3 (Modern MaxText Models)**, a simpler modeling stack where each model is self-contained and easy to read. See the [design doc](https://github.com/AI-Hypercomputer/maxtext/blob/48913f1809db2d095febff23556e2bdbb6faf7eb/src/maxtext/m3/DESIGN.md) for details.
@@ -154,6 +155,7 @@ MaxText aims to provide you with the best OSS models, whether as a reference imp
   - Qwen 3 Dense (0.6B, 1.7B, 4B, 8B, 14B, 32B)
   - Qwen 2.5 (1.5B, 7B, 14B)
 - DeepSeek AI
+  - DeepSeek V4.1 Flash (749B, text & multimodal)
   - DeepSeek V4 (284B Flash, 1600B Pro)
   - DeepSeek V3.2 (671B)
   - DeepSeek V3.1 (671B)
