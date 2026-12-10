@@ -48,6 +48,7 @@ EXCLUDED_SUBSTRINGS = (
     "scale",
     "embedding",
     "logits_dense",
+    "lm_head",
     "post_beta",
     "pre_beta",
     "res_beta",
@@ -62,6 +63,9 @@ EXCLUDED_SUBSTRINGS = (
     "conv1d",
     "shared_expert_gate",
     "residual_gate",
+    "pos_embed",
+    "_ape",
+    "patch_embed",
 )
 
 EXCLUDED_EXACT_SEGMENTS = {
@@ -116,6 +120,8 @@ MOE_BLOCK_NAMES = (
     "routed_experts",
     "GptOssMlp",
     "routed_moe",
+    "experts",
+    "block_sparse_moe",
 )
 
 # Logical axis name of the inner scan of a nested block scan (gemma4, qwen3-next). Its layers are stacked on the axis
@@ -128,6 +134,7 @@ def _is_excluded_path(path: Tuple[str, ...]) -> bool:
   return any(
       segment in EXCLUDED_EXACT_SEGMENTS
       or (segment.endswith("bias") and segment != "position_bias")
+      or "norm" in segment.lower()
       or any(x in segment for x in EXCLUDED_SUBSTRINGS)
       for segment in path
   ) or any(a in path and b in path for a, b in EXCLUDED_EXACT_SEGMENT_PAIRS)
@@ -162,6 +169,8 @@ def transform_logic(
     include_routers: bool = True,
     scan_layers: Optional[bool] = None,
     per_head_qkv: bool = False,
+    *,
+    num_scan_axes: Optional[int] = None,
 ) -> Optional[mdn]:
   """Determines Muon dimension numbers based on parameter path and shape.
 
@@ -228,23 +237,34 @@ def transform_logic(
   if _is_excluded_path(path):
     return None
 
-  # MoE routed expert weights: [num_experts, (num_layers), in_features, out_features]
+  per_layer_ndim = (
+      None if shape is None else len(shape) - (num_scan_axes if num_scan_axes is not None else (1 if scan_layers else 0))
+  )
+
+  # MoE routed expert weights: 3D [E, in, out] / 4D fused [E, D, 2, M] (plus optional scan axis).
   if _is_path_contain_any(MOE_BLOCK_NAMES, path) and not _is_path_contain_any(("shared_experts", "shared_expert"), path):
-    if _is_path_contain_any(("wi", "wi_0", "wi_1", "wo", "gate_up_proj"), path):
+    if "gate_up_proj" in path:
+      if shape is not None and (per_layer_ndim is None or per_layer_ndim >= 4) and len(shape) >= 4 and shape[-2] == 2:
+        return mdn((-3,), (-1,))
+      return mdn((-2,), (-1,))
+    if _is_path_contain_any(("wi", "wi_0", "wi_1", "wo", "down_proj"), path):
       return mdn((-2,), (-1,))
     # MoE router weights (e.g. gate.kernel): [in_features, (num_layers), num_experts]
     if _is_path_contain_any(("gate", "router"), path):
       return mdn((0,), (-1,)) if include_routers else None
+  if any(path[i] == "mlp" and path[i + 1] == "gate" for i in range(len(path) - 2)) and not _is_path_contain_any(
+      ("shared_experts", "shared_expert"), path
+  ):
+    return mdn((0,), (-1,)) if include_routers else None
 
   # Block-diagonal grouped linear layer (e.g. DeepSeek-V4 attention output projection):
   # [n_groups, (num_layers), in_features_per_group, out_features_per_group] -> reduce (-2,), output (-1,)
   if "o_a_proj" in path:
     return mdn((-2,), (-1,))
 
-  # Head-expanded attention projections (3D unscanned, 4D scanned, or 5D nested-scanned). With `scan_layers` known
-  # (see `layers_all_stacked`), the layer axis is not counted, so a single-head projection (e.g. DeepSeek-V4.1 `wkv`,
-  # [in, (num_layers), out]) stays a 2D matrix instead of folding the layer axis into its output.
-  per_layer_ndim = None if shape is None else len(shape) - (1 if scan_layers else 0)
+  # Head-expanded attention projections (3D unscanned, 4D scanned, or 5D nested-scanned). With `scan_layers` or
+  # `num_scan_axes` known, the layer axes are not counted, so 2D projections (e.g. `wkv` or `indexer.wq_b` in
+  # scanned stacks) stay 2D matrices instead of folding a layer/feature axis into the output.
   if _is_path_contain_any(ATTENTION_BLOCK_NAMES, path) and (per_layer_ndim is None or per_layer_ndim > 2):
     if _is_path_contain_any(ATTENTION_QKV_NAMES, path):
       # [in_features, (num_layers), num_heads, head_dim] -> reduce (0,),
@@ -266,7 +286,8 @@ def transform_logic(
       # Kimi-K3's scanned KDA `out` is a flat [in_features, num_layers, out_features] projection: standard mapping.
       is_scanned_flat_3d = shape is not None and len(shape) == 3 and "scanned_blocks" in path
       if not is_scanned_flat_3d and (
-          _is_path_contain_any(("self_attention", "GptOssAttention"), path) or (shape is not None and len(shape) == 4)
+          _is_path_contain_any(("self_attention", "self_attn", "attn", "GptOssAttention"), path)
+          or (shape is not None and len(shape) == 4)
       ):
         return mdn((0, -2), (-1,))
 
@@ -346,6 +367,8 @@ def get_stacked_dimension_numbers(
   config, and contracted as one `(k*d) x n` matrix like the flat `[k*d, n]` layout.
   """
   n_features = len(shape or ()) - len(scan_axes)
+  if shape is not None and n_features < 2:
+    return None
   if (
       n_features > 2
       and _is_path_contain_any(("mhc_attention", "mhc_mlp"), path)
@@ -358,7 +381,7 @@ def get_stacked_dimension_numbers(
     leaf_transform_kwargs = (
         {**transform_kwargs, "scan_layers": leaf_scan_layers} if "scan_layers" in transform_kwargs else transform_kwargs
     )
-    dim_num = transform_logic(path, shape=shape, **leaf_transform_kwargs)
+    dim_num = transform_logic(path, shape=shape, num_scan_axes=len(scan_axes), **leaf_transform_kwargs)
   return to_stacked_layout(dim_num, len(shape or ()), scan_axes)
 
 
@@ -379,7 +402,7 @@ def get_muon_weight_dimension_numbers(model, config=None, verbose=False):
 
   def apply_transform_nnx(path: Tuple[jax.tree_util.KeyEntry, ...], variable):
     # Convert jax.tree_util.KeyEntry path to Tuple[str, ...]
-    path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
+    path_strings = tuple(str(p.key) for p in path if isinstance(p, jax.tree_util.DictKey))
     val_shape = getattr(variable.get_value(), "shape", None)
     return get_stacked_dimension_numbers(path_strings, val_shape, get_scan_axes(variable), **transform_kwargs)
 
@@ -407,7 +430,7 @@ def get_prefused_moe_wi_mask(model, config=None):
   _, abstract_param, _ = nnx.split(model, nnx.Param, ...)
 
   def is_prefused_leaf(path: Tuple[jax.tree_util.KeyEntry, ...], variable):
-    path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
+    path_strings = tuple(str(p.key) for p in path if isinstance(p, jax.tree_util.DictKey))
     val_shape = getattr(variable.get_value(), "shape", None)
     return is_prefused_moe_wi_path(path_strings, shape=val_shape)
 

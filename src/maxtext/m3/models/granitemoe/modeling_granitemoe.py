@@ -1223,6 +1223,8 @@ def _create_stacked_decoder_layers(
   stacked = nnx.vmap(_init_single, in_axes=0, out_axes=0)(forked_rngs)
   graphdef, state = nnx.split(stacked)
 
+  scan_meta = {nnx.PARTITION_NAME: "layers", "param_scan_axis": 0}
+
   def _place_var(path: tuple[Any, ...], var: Any) -> Any:
     if not isinstance(var, nnx.Variable):
       return var
@@ -1230,14 +1232,14 @@ def _create_stacked_decoder_layers(
     if orig_sh is None:
       if sharding is not None:
         raise ValueError(f"Missing out_sharding metadata on stacked parameter at {path}.")
-      return var
+      return var.replace(**scan_meta)
     orig_spec = orig_sh.spec if isinstance(orig_sh, jax.sharding.NamedSharding) else orig_sh
     new_spec = P(None, *orig_spec)
     raw_val = var.get_raw_value()
     if mesh is not None and not mesh.empty and not isinstance(raw_val, jax.core.Tracer):
       placed_val = jax.device_put(raw_val, jax.sharding.NamedSharding(mesh, new_spec))
-      return var.replace(placed_val, out_sharding=new_spec)
-    return var.replace(raw_val, out_sharding=new_spec)
+      return var.replace(placed_val, out_sharding=new_spec, **scan_meta)
+    return var.replace(raw_val, out_sharding=new_spec, **scan_meta)
 
   updated_state = jax.tree_util.tree_map_with_path(
       _place_var,

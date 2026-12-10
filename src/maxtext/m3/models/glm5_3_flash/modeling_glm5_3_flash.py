@@ -1770,6 +1770,8 @@ def create_stacked_super_block(
   stacked_block = nnx.vmap(_init_single, in_axes=0, out_axes=0)(forked_rngs)
   graphdef, state = nnx.split(stacked_block)
 
+  scan_meta = {nnx.PARTITION_NAME: "layers", "param_scan_axis": 0}
+
   def _update_var(path, var):
     if isinstance(var, nnx.Variable):
       orig_sh = var.get_metadata("out_sharding", None)
@@ -1780,7 +1782,7 @@ def create_stacked_super_block(
           raise ValueError(
               "place_on_devices=True requires a non-empty NamedSharding mesh" f" on stacked parameters at {path}."
           )
-        return var
+        return var.replace(**scan_meta)
       orig_spec = orig_sh.spec if isinstance(orig_sh, jax.sharding.NamedSharding) else orig_sh
       if not isinstance(orig_spec, jax.sharding.PartitionSpec):
         raise ValueError(f"Unsupported sharding metadata type at {path}: {type(orig_sh)}")
@@ -1799,8 +1801,8 @@ def create_stacked_super_block(
           )
         new_sh = jax.sharding.NamedSharding(mesh, new_spec)
         placed_val = jax.device_put(raw_val, new_sh)
-        return var.replace(placed_val, out_sharding=new_spec)
-      return var.replace(raw_val, out_sharding=new_spec)
+        return var.replace(placed_val, out_sharding=new_spec, **scan_meta)
+      return var.replace(raw_val, out_sharding=new_spec, **scan_meta)
     return var
 
   updated_state = jax.tree_util.tree_map_with_path(_update_var, state, is_leaf=lambda x: isinstance(x, nnx.Variable))

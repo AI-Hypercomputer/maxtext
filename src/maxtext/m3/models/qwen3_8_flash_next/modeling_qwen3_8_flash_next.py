@@ -1972,6 +1972,7 @@ def _stack_cycle_vars(first: Any, *others: Any) -> Any:
   if not isinstance(first, nnx.Variable):
     return jnp.stack([first, *others], axis=0)
   stacked = jnp.stack([first.get_value(), *(o.get_value() for o in others)], axis=0)
+  scan_meta = {nnx.PARTITION_NAME: "layers", "param_scan_axis": 0}
   spec = first.get_metadata().get("out_sharding")
   if isinstance(spec, jax.sharding.PartitionSpec):
     new_spec = jax.sharding.PartitionSpec(None, *spec)
@@ -1979,9 +1980,12 @@ def _stack_cycle_vars(first: Any, *others: Any) -> Any:
     if isinstance(cur_sharding, jax.sharding.NamedSharding):
       stacked = jax.device_put(stacked, jax.sharding.NamedSharding(cur_sharding.mesh, new_spec))
     return first.replace(
-        stacked, out_sharding=new_spec, eager_sharding=bool(first.get_metadata().get("eager_sharding", False))
+        stacked,
+        out_sharding=new_spec,
+        eager_sharding=bool(first.get_metadata().get("eager_sharding", False)),
+        **scan_meta,
     )
-  return first.replace(stacked)
+  return first.replace(stacked, **scan_meta)
 
 
 def _strip_cycle_axis(var: Any) -> Any:

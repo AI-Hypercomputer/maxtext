@@ -484,8 +484,14 @@ class Glm5ScanTest(parameterized.TestCase):
     stacked = modeling_glm5_3_flash.create_stacked_super_block(cfg, 2, rngs=nnx.Rngs(0), place_on_devices=False)
     stacked_params = nnx.state(stacked, nnx.Param)
 
-    # Parameter treedef must match exactly (100% path transparent)
-    self.assertEqual(jax.tree.structure(single_params), jax.tree.structure(stacked_params))
+    # Path structure must match (`to_pure_dict` ignores scan metadata stamped on stacked leaves).
+    self.assertEqual(
+        jax.tree.structure(nnx.to_pure_dict(single_params)),
+        jax.tree.structure(nnx.to_pure_dict(stacked_params)),
+    )
+    for _, variable in nnx.to_flat_state(stacked_params):
+      self.assertEqual(variable.get_metadata(nnx.PARTITION_NAME), "layers")
+      self.assertEqual(variable.get_metadata("param_scan_axis"), 0)
 
     for p_single, p_stacked in zip(jax.tree.leaves(single_params), jax.tree.leaves(stacked_params)):
       self.assertEqual(p_stacked.shape, (2, *p_single.shape))
