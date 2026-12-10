@@ -3816,6 +3816,11 @@ class RematAndOffload(BaseModel):
       RematLocation.REMAT,
       description="Remat policy for Gated Delta Net sequence-CP halo and cross-rank affine state tensors.",
   )
+  te_quantized_operands: RematLocation = Field(
+      RematLocation.REMAT,
+      description="Remat policy for TransformerEngine's quantized GEMM operands (activations and kernels, "
+      "including their scales). Requires a TE quantization recipe other than te_no_quant.",
+  )
 
   optimizer_memory_host_offload: bool = Field(False, description="Offload optimizer state to host memory.")
   parameter_memory_host_offload: bool = Field(False, description="Offload parameters to host memory.")
@@ -7242,6 +7247,17 @@ class MaxTextConfig(
       )
 
   @staticmethod
+  def _validate_te_quantized_operands(cfg: Any) -> None:
+    """Rejects saving/offloading te_quantized_operands when no TE quantizer emits that checkpoint name."""
+    if cfg.te_quantized_operands != "remat" and (
+        not cfg.quantization or not cfg.quantization.startswith("te_") or cfg.quantization == "te_no_quant"
+    ):
+      raise ValueError(
+          f"te_quantized_operands={cfg.te_quantized_operands.value!r} requires a TE quantization recipe "
+          f"(te_* other than te_no_quant), got quantization={cfg.quantization!r}."
+      )
+
+  @staticmethod
   def _validate_gdn_projection_quantization(cfg: Any) -> None:
     """Rejects gdn_in_proj_kernel_order=True without gdn_fp8_projections=True when in_proj_qkvz is quantized."""
     if (
@@ -8869,6 +8885,7 @@ class MaxTextConfig(
       self.rampup_end_step = 0
 
     # G. CALCULATE/SET OTHER DERIVED VALUES, E.G. PIPELINE CONFIG
+    self._validate_te_quantized_operands(self)
     if self.remat_policy == "custom":
       tensors = [
           "decoder_layer_input",
@@ -8905,6 +8922,7 @@ class MaxTextConfig(
           "gdn_states",
           "gdn_cp_state",
           "pre_expert_norm",
+          "te_quantized_operands",
       ]
       if self.gdn in ("device", "offload") and self.gdn_states in ("device", "offload") and self.gdn != self.gdn_states:
         raise ValueError(
@@ -11234,6 +11252,7 @@ class RLConfig(
     self.micro_batch_size_to_train_on = train_micro_batch_size
     self.steps = self.train_steps
 
+    MaxTextConfig._validate_te_quantized_operands(self)  # pylint: disable=protected-access
     if self.remat_policy == "custom":
       tensors = [
           "decoder_layer_input",
@@ -11257,6 +11276,7 @@ class RLConfig(
           "query_proj",
           "key_proj",
           "value_proj",
+          "kv_proj",
           "query_wa_proj",
           "kv_wa_proj",
           "mla_kv",
@@ -11269,6 +11289,7 @@ class RLConfig(
           "gdn_states",
           "gdn_cp_state",
           "pre_expert_norm",
+          "te_quantized_operands",
       ]
       if self.gdn in ("device", "offload") and self.gdn_states in ("device", "offload") and self.gdn != self.gdn_states:
         raise ValueError(
