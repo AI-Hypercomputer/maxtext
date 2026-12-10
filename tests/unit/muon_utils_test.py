@@ -450,6 +450,36 @@ class TestTransformLogic(unittest.TestCase):
         mdn((0,), (-1,)),
     )
 
+  def test_muir_and_gdn_out_proj_and_in_proj_qkv(self):
+    # Muir self_attention out_proj stays head-expanded; GDN/non-self_attention out_proj stays flat 2D.
+    self.assertEqual(
+        muon_utils.transform_logic(("decoder", "layers_0", "self_attention", "out_proj", "kernel"), shape=(4, 16, 64)),
+        mdn((0, -2), (-1,)),
+    )
+    for path, shape in (
+        (("decoder", "attention", "out_proj", "kernel"), (64, 4, 16, 64)),
+        (("decoder", "layers", "self_attn", "out_proj", "kernel"), (64, 2, 64)),
+    ):
+      self.assertEqual(muon_utils.transform_logic(path, shape=shape), mdn((0,), (-1,)))
+    # Muir in_proj_qkv honors both scan_layers and num_scan_axes, including under SCANNED_LAYER_NAMES paths.
+    qkv_path = ("decoder", "layers", "self_attention", "in_proj_qkv", "kernel")
+    for kw, shape in (
+        ({"scan_layers": False}, (64, 4, 3, 16)),
+        ({"scan_layers": True}, (64, 2, 4, 3, 16)),
+        ({"num_scan_axes": 0}, (64, 4, 3, 16)),
+        ({"num_scan_axes": 1}, (64, 2, 4, 3, 16)),
+    ):
+      self.assertEqual(muon_utils.transform_logic(qkv_path, shape=shape, **kw), mdn((0,), (-3, -2, -1)))
+    self.assertEqual(muon_utils.transform_logic(qkv_path, shape=(64, 2, 2, 4, 16), num_scan_axes=2), mdn((0,), (-2, -1)))
+    self.assertEqual(
+        muon_utils.transform_logic(qkv_path, shape=(64, 4, 3, 16), num_scan_axes=0, per_head_qkv=True),
+        mdn((0,), (-1,)),
+    )
+    self.assertEqual(
+        muon_utils.get_stacked_dimension_numbers(qkv_path, shape=(2, 64, 4, 3, 16), scan_axes=(0,), scan_layers=None),
+        mdn((1,), (-3, -2, -1)),
+    )
+
   def test_qwen3_next_exclusions(self):
     self.assertIsNone(muon_utils.transform_logic(("decoder", "gdn", "A_log")))
     self.assertIsNone(muon_utils.transform_logic(("decoder", "gdn", "dt_bias")))
