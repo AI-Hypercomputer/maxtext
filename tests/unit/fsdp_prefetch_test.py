@@ -2752,6 +2752,50 @@ class FsdpPrefetchCommonTest(unittest.TestCase):
       full_rs, direct_rs = _run(x)
     np.testing.assert_allclose(np.asarray(full_rs), np.asarray(direct_rs), rtol=1e-5, atol=1e-5)
 
+  def test_common_pytree_vjp_layout_and_host_stack_round_trip(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    devs = np.array([[types.SimpleNamespace(slice_index=s) for _ in range(2)] for s in range(2)], dtype=object)
+    self.assertEqual(
+        fsdp_prefetch_common.dcn_mesh_axes(
+            types.SimpleNamespace(axis_names=("data", "fsdp"), devices=devs, shape={"data": 2, "fsdp": 2})
+        ),
+        frozenset({"data"}),
+    )
+    mesh = jax.make_mesh((2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    dp_shd, rep_shd = NamedSharding(mesh, PartitionSpec("data", None)), NamedSharding(mesh, PartitionSpec())
+
+    def step_fn(carry, w, state, consts):
+      x, aux = carry
+      h = ad_checkpoint.checkpoint_name(jax.lax.with_sharding_constraint(jnp.sin(x @ w + consts[0]), dp_shd), "off_act")
+      h = jnp.tanh(h) * (1.0 + 0.01 * consts[1].astype(x.dtype))
+      return (x + h, aux + jnp.mean(h)), state
+
+    pol = ad_checkpoint.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=[],
+        names_which_can_be_offloaded=["off_act"],
+        offload_src="device",
+        offload_dst="pinned_host",
+    )
+    with jax.set_mesh(mesh):
+      carry = (jax.device_put(np.ones((2, 4), np.float32), dp_shd), jax.device_put(np.array(0.0, np.float32), rep_shd))
+      w = jax.device_put(np.eye(4, dtype=np.float32), rep_shd)
+      consts = (jax.device_put(np.full((4,), 0.2, np.float32), rep_shd), jax.device_put(np.array(3, np.int32), rep_shd))
+      layout = fsdp_prefetch_common.vjp_residual_layout(
+          jax.checkpoint(step_fn, policy=pol), carry, w, (), consts, diff_kw_mask=(True, False), has_aux=True
+      )
+      self.assertTrue(any(layout.saved_offload_mask))
+
+      @jax.jit
+      def _round_trip(c):
+        buf = fsdp_prefetch_common.host_stack_write(fsdp_prefetch_common.host_stack_buffer(c, 2), c, 1)
+        return fsdp_prefetch_common.host_stack_read(buf, 1), fsdp_prefetch_common.host_stack_read(buf, 0)
+
+      restored, slot0 = _round_trip(carry)
+    for got, exp in zip(restored, carry):
+      np.testing.assert_allclose(np.asarray(got), np.asarray(exp))
+    self.assertLess(float(jnp.max(jnp.abs(slot0[0]))), 1e-6)
+
 
 if __name__ == "__main__":
   absltest.main()
