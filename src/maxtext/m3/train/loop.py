@@ -91,25 +91,25 @@ from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core.sharding import (
     Sharding,
     TensorType,
-    ambient_mesh_is_explicit,
     mesh_from_config,
     project_spec_to_mesh,
     sharding_from_config,
 )
-from maxtext.m3.infra import offload as m3_offload
-from maxtext.m3.infra import pipeline as m3_pipeline
-from maxtext.m3.infra import quantization
-from maxtext.m3.infra import remat as m3_remat
-from maxtext.m3.infra import scan as m3_scan
-from maxtext.m3.infra.named_scopes import add_named_scopes
+from maxtext.m3.infra import builder as m3_builder
 from maxtext.optimizers import optimizers
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 
 
-def make_optimizer(config, model=None) -> optax.GradientTransformation:
+setup_model_only = m3_builder.setup_model_only
+batch_spec = m3_builder.batch_spec
+loss_fn = m3_builder.loss_fn
+train_step = m3_builder.train_step
+
+
+def make_optimizer(config, model=None, *, mesh: Mesh | None = None) -> optax.GradientTransformation:
   """`optimizers.get_optimizer` plus global-norm clipping, which it leaves to the caller."""
-  tx = optimizers.get_optimizer(config, config.learning_rate, model)
+  tx = optimizers.get_optimizer(config, config.learning_rate, model, mesh=mesh)
   if config.gradient_clipping_threshold > 0:
     return optax.chain(optax.clip_by_global_norm(config.gradient_clipping_threshold), tx)
   return tx
@@ -128,28 +128,9 @@ def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[n
   they only label ops, and pipeline and scan need identical layer classes. The
   optimizer comes last, as it must see the final model.
   """
-  create_kw = {"sharding": sharding} if sharding is not None else {}
-  model = m3_models.create_model(config, mesh, rngs=nnx.Rngs(config.init_weights_seed), **create_kw)
-  model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=getattr(model, "sharding", None) or sharding)
-  model = m3_scan.maybe_apply_scan(model, config)
-  model = m3_remat.maybe_apply_remat(model, config)
-  sharding_obj = sharding or sharding_from_config(config)
-  m3_remat.check_model_tags(model, config, mesh=mesh, sharding=sharding_obj)
-  if getattr(config, "quantization", "") and ambient_mesh_is_explicit():
-    raise ValueError(
-        "quantization is not supported with shard_mode='explicit' yet: qwix drops out_sharding on quantized matmuls. "
-        "Use shard_mode='auto'."
-    )
-  model = quantization.maybe_quantize(model, config, *quantization.example_inputs(config))
-  model = add_named_scopes(model)
-  model = m3_offload.maybe_offload_parameters(model, config)
-  optimizer = m3_offload.make_optimizer(model, make_optimizer(config, model), config)
+  model = setup_model_only(config, mesh, sharding=sharding)
+  optimizer = m3_builder.make_offloaded_optimizer(model, make_optimizer(config, model, mesh=mesh), config)
   return model, optimizer
-
-
-def batch_spec(sharding: Sharding) -> P:
-  """How a `(batch, length)` token array is laid out: the strategy's activation rule for `batch`."""
-  return sharding("input_tokens", ("batch", "length"), TensorType.ACTIVATION)
 
 
 def _axis_shards(mesh: Mesh, spec: P, dim: int) -> int:
@@ -204,33 +185,7 @@ def make_synthetic_batch(config, mesh: Mesh, spec: P | Sharding, key: jax.Array)
   return fn(key)
 
 
-def loss_fn(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
-  """Mean next-token cross entropy, computed in float32."""
-  logits = model(batch["inputs"], batch["positions"])
-  with jax.named_scope("cross_entropy"):
-    logits_fp32 = logits.astype(jnp.float32)
-    if not jax.sharding.get_abstract_mesh().empty and ambient_mesh_is_explicit():
-      target_sharding = jax.typeof(batch["targets"]).sharding
-      target_spec = target_sharding.spec if hasattr(target_sharding, "spec") else P()
-      losses = jax.sharding.auto_axes(
-          optax.softmax_cross_entropy_with_integer_labels,
-          out_sharding=target_spec,
-      )(logits_fp32, batch["targets"])
-    else:
-      losses = optax.softmax_cross_entropy_with_integer_labels(logits_fp32, batch["targets"])
-    return jnp.mean(losses)
-
-
-@nnx.jit(donate_argnums=(0, 1))
-def train_step(model: nnx.Module, optimizer: nnx.Optimizer, batch: dict[str, jax.Array]) -> jax.Array:
-  """One forward/backward/update. Mutates `model` and `optimizer` in place."""
-  loss, grads = nnx.value_and_grad(loss_fn)(model, batch)
-  with jax.named_scope("optimizer"):
-    optimizer.update(model, grads)
-  return loss
-
-
-get_device_hbm_stats = m3_offload.get_device_hbm_stats
+get_device_hbm_stats = m3_builder.get_device_hbm_stats
 
 
 def _log_step(
