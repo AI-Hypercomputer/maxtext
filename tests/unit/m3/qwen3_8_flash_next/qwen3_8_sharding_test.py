@@ -827,6 +827,7 @@ class SequenceShardingTest(absltest.TestCase):
     )
     mesh = create_mesh(ici={"fsdp": 2}, devices=self.devices[:2])
     model = modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model(cfg, mesh=mesh, rngs=nnx.Rngs(params=0))
+
     def _lr_schedule(_step):
       return jnp.asarray(1e-3, dtype=jnp.float32)
 
