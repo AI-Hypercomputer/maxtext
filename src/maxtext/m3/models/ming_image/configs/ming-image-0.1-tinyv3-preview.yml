@@ -29,8 +29,9 @@
 pretrained_model_name_or_path: 'inclusionAI/Ming-Image-0.1-TinyV3-Preview'
 model_name: ming-image-tinyv3
 model_type: 'T2I'
-# `model_type`s the pipeline implements for this model; others fail fast in sample.py.
-supported_types: ['T2I']
+# `model_type`s the pipeline implements for this model; others fail fast in sample.py. `I2I` is image editing: the
+# input image comes from `image_path` and the prompt is the edit instruction.
+supported_types: ['T2I', 'I2I']
 
 # Model dtypes
 weights_dtype: 'bfloat16'

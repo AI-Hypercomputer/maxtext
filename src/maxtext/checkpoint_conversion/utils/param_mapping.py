@@ -5661,17 +5661,29 @@ class MING_IMAGE_TINYV3_HF_TO_MAXTEXT(MING_IMAGE_HF_TO_MAXTEXT):
   """Ming-Image-0.1-TinyV3-Preview: same DiT / VAE / connector / conditioning head as Design, but the `mllm/` text
   encoder is BailingMoeV3VL (hybrid Kimi-Delta-Attention / MLA MoE, `MingTextEncoderV3`).
 
-  Only the `model.layers.*` / `model.word_embeddings` / `model.norm` text weights are converted; the vision tower
-  (`model.visual.*`), `lm_head` and the conditioning head's vision projector (`mlp/linear_proj.*`) are unused for
-  text-to-image. The DiT's `x_pad_token` / `cap_pad_token` exist only for `alignment_padding_mode: learned`
-  (TinyV3 uses `zero_masked`) and are not converted.
+  Only the `model.layers.*` / `model.word_embeddings` / `model.norm` text weights go to `mllm`. The vision tower
+  (`model.visual.*`, a Qwen3-VL ViT) and `linear_proj.*` of `mllm/` form the separate `vision` component
+  (`MingVisionEncoderV3`, image editing); `lm_head` and the conditioning head's copy of the projector
+  (`mlp/linear_proj.*`, identical to `mllm/linear_proj.*`) are unused. The DiT's `x_pad_token` / `cap_pad_token` exist
+  only for `alignment_padding_mode: learned` (TinyV3 uses `zero_masked`) and are not converted.
   """
 
   COMPONENTS = dict(
       MING_IMAGE_HF_TO_MAXTEXT.COMPONENTS,
       mllm="maxtext.m3.models.ming_image.text_encoder_ming_v3.MingTextEncoderV3",
+      vision="maxtext.m3.models.ming_image.vision_encoder_ming_v3.MingVisionEncoderV3",
   )
+  # Repo sub-folder of components not stored under their own name.
+  COMPONENT_FOLDERS = {"vision": "mllm"}
   MLLM_MODULE = "text_encoder_ming_v3"
+
+  @classmethod
+  def _build(cls, component, hf_config, scan_layers):
+    if component == "vision":
+      from maxtext.m3.models.ming_image import vision_encoder_ming_v3  # pylint: disable=import-outside-toplevel
+
+      return vision_encoder_ming_v3.vision_param_mapping(hf_config)
+    return super()._build(component, hf_config, scan_layers)
 
 
 def _qwen3_8_flash_next_hf_config_dict(config):

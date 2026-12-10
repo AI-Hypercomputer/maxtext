@@ -58,8 +58,18 @@ except ImportError:
 # ==============================================================================
 
 # Diffusers sub-folders that can be stored; each becomes `<name>_state` + `<name>_config` items.
-# `mllm` / `connector` / `mlp`: Ming-Image text-conditioning components.
-_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder", "image_encoder", "mllm", "connector", "mlp")
+# `mllm` / `connector` / `mlp`: Ming-Image text-conditioning components; `vision`: its image encoder (editing).
+_COMPONENT_ITEMS = (
+    "transformer",
+    "transformer_2",
+    "vae",
+    "text_encoder",
+    "image_encoder",
+    "mllm",
+    "connector",
+    "mlp",
+    "vision",
+)
 # Weight-free diffusers sub-folders stored as a `<name>_config` item only: {name: config file}.
 _CONFIG_ONLY_COMPONENTS = {"scheduler": "scheduler_config.json"}
 # Item names written by earlier versions of this converter (restore-only).
@@ -298,6 +308,14 @@ def _abstract_param_shapes(model_cls, model_config: dict, scan_layers: bool) -> 
   return {"-".join(map(str, path)): tuple(leaf.shape) for path, leaf in flatten_dict(params).items()}
 
 
+def component_folder(mapping_cls, component: str) -> str:
+  """The repo sub-folder a component is read from: its name, unless `mapping_cls.COMPONENT_FOLDERS` maps it.
+
+  E.g. Ming-Image-0.1-TinyV3's `vision` component (ViT + projector) lives in the `mllm/` folder with the LLM.
+  """
+  return getattr(mapping_cls, "COMPONENT_FOLDERS", {}).get(component, component)
+
+
 def convert_diffusers_component(
     repo_dir: str,
     component: str,
@@ -312,7 +330,7 @@ def convert_diffusers_component(
     (state, model_config): the param tree (string keys, numpy leaves) and the model config to store.
   """
   start = time.perf_counter()
-  component_dir = os.path.join(repo_dir, component)
+  component_dir = os.path.join(repo_dir, component_folder(mapping_cls, component))
   model_cls = _import_class(mapping_cls.COMPONENTS[component])
   with open(os.path.join(component_dir, "config.json"), "r", encoding="utf-8") as f:
     hf_config = json.load(f)
@@ -411,7 +429,7 @@ def convert_diffusers_states(config) -> dict:
   listed = model_index_components(repo_dir)
   outputs = {}
   for component in mapping_cls.COMPONENTS:
-    if component not in listed:
+    if component_folder(mapping_cls, component) not in listed:
       continue
     state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
     outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config

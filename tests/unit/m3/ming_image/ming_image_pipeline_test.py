@@ -15,6 +15,7 @@
 """Tests for the Ming-Image pipeline helpers (sampling schedule, config, dispatch)."""
 
 import os
+import sys
 import tempfile
 import unittest
 
@@ -113,13 +114,24 @@ class MingImageConfigTest(unittest.TestCase):
 
 
 class _StubTokenizer:
-  """Character-level stand-in for the Bailing tokenizer (ids < the tiny vocab)."""
+  """Character-level stand-in for the Bailing tokenizer (ids < the tiny vocab); vision markers map to the tiny ids."""
 
   eos_token = "<|role_end|>"
+  special_tokens = {"<|image_pad|>": 190, "<|vision_start|>": 191, "<|vision_end|>": 192}
 
   def encode(self, text, add_special_tokens=False):
+    """Special tokens -> their ids, any other character -> one id."""
     del add_special_tokens
-    return [3 + (ord(c) % 150) for c in text]
+    ids = []
+    while text:
+      special = next((t for t in self.special_tokens if text.startswith(t)), None)
+      if special:
+        ids.append(self.special_tokens[special])
+        text = text[len(special) :]
+      else:
+        ids.append(3 + (ord(text[0]) % 150))
+        text = text[1:]
+    return ids
 
   def __call__(self, text, add_special_tokens=False, **unused):
     return {"input_ids": self.encode(text)}
@@ -209,6 +221,14 @@ _TINY_VAE = {
     "temperal_downsample": [False, True, True],
     "z_dim": 4,
 }
+# Tiny `qwen3_moe_vit` (TinyV3 edit vision tower): 16-pixel patches, a 4 x 4 learned position table.
+_TINY_VISION = {
+    "depth": 2,
+    "hidden_size": 32,
+    "intermediate_size": 48,
+    "num_heads": 4,
+    "num_position_embeddings": 16,
+}
 
 
 def _tiny_text_components(model_name):
@@ -219,6 +239,7 @@ def _tiny_text_components(model_name):
   if model_name == "ming-image":
     return MingTextEncoder, {"llm_config": _TINY_LLM}, _TINY_CONDITIONER
   # TinyV3: BailingMoeV3VL text encoder (3 KDA + 1 MLA layers per group); 8 heads so the 8-device sharding divides.
+  sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
   from text_encoder_ming_v3_test import TINY_MLLM_CONFIG, TINY_TEXT_CONFIG  # sibling test module
 
   text_config = dict(TINY_TEXT_CONFIG, num_attention_heads=8, num_key_value_heads=8)
@@ -227,12 +248,13 @@ def _tiny_text_components(model_name):
   return MingTextEncoderV3, mllm_config, conditioner
 
 
-def _random_restored_checkpoint(model_name="ming-image"):
+def _random_restored_checkpoint(model_name="ming-image", with_vision=False):
   """An in-memory `restore_diffusers_checkpoint`-style dict with random tiny Ming-Image components."""
   # pylint: disable=import-outside-toplevel
   from flax import nnx
   from flax.traverse_util import flatten_dict, unflatten_dict
   from maxtext.m3.models.ming_image import MingConditioner, MingConnector, MingImageTransformer
+  from maxtext.m3.models.ming_image.vision_encoder_ming_v3 import MingVisionEncoderV3
   from maxtext.m3.models.wan.autoencoder_kl_wan import AutoencoderKLWan
 
   text_encoder_cls, mllm_config, conditioner_config = _tiny_text_components(model_name)
@@ -243,6 +265,11 @@ def _random_restored_checkpoint(model_name="ming-image"):
       "transformer": (MingImageTransformer, _TINY_TRANSFORMER),
       "vae": (AutoencoderKLWan, _TINY_VAE),
   }
+  if with_vision:
+    components["vision"] = (
+        MingVisionEncoderV3,
+        {"vision_config": _TINY_VISION, "text_config": mllm_config["text_config"], "norm_query_embeds": False},
+    )
   restored = {"scheduler_config": {"_class_name": "FlowMatchEulerDiscreteScheduler", "shift": 6.0}}
   rng = np.random.default_rng(0)
   for name, (cls, cfg) in components.items():
@@ -325,6 +352,64 @@ class MingImagePipelineSmokeTest(parameterized.TestCase):
         self.assertGreater(np.abs(latents[0] - swapped[0]).max(), 1e-4)
       finally:
         aot_cache.install("", meta={}, mesh=None)
+
+  def test_tiny_edit_pipeline(self):
+    """TinyV3 image editing (`model_type: I2I`): vision encoder, reference latents, bucket + resize of the output."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from PIL import Image  # pylint: disable=import-outside-toplevel
+
+    rng = np.random.default_rng(0)
+    with tempfile.TemporaryDirectory() as tmp:
+      paths = []
+      for i in range(2):  # 72 x 96 RGBA inputs: ViT grid 4 x 6 patches (6 image tokens) after the 32-pixel resize
+        paths.append(os.path.join(tmp, f"in{i}.png"))
+        Image.fromarray(rng.integers(0, 255, (72, 96, 4), dtype=np.uint8), "RGBA").save(paths[-1])
+      config = config_lib.initialize(
+          [
+              None,
+              _TINYV3_CONFIG_PATH,
+              "attention=dot_product",
+              "model_type=I2I",
+              f"image_path={paths[0]}",
+              "num_inference_steps=2",
+              "text_length_buckets=[512]",
+              "max_sequence_length=512",
+              "vae_spatial=1",
+          ]
+      )
+      self.assertIs(sample.get_pipeline_class(config), ming_image_pipeline.MingImagePipeline)
+      self.assertTrue(sample._get_output_filename(config, "", 0).endswith(".png"))  # pylint: disable=protected-access
+      pipeline_cls = ming_image_pipeline.MingImagePipeline
+      text_module = pipeline_cls.text_encoder_module(config)
+      original = text_module.load_tokenizer
+      text_module.load_tokenizer = lambda _: _StubTokenizer()
+      original_snapshot = pipeline_cls._snapshot_dir  # pylint: disable=protected-access
+      pipeline_cls._snapshot_dir = classmethod(lambda cls, cfg: "/nonexistent")  # pylint: disable=protected-access
+      try:
+        restored = _random_restored_checkpoint("ming-image-tinyv3", with_vision=True)
+        pipeline = pipeline_cls.from_checkpoint(config, restored_checkpoint=restored)
+      finally:
+        text_module.load_tokenizer = original
+        pipeline_cls._snapshot_dir = original_snapshot  # pylint: disable=protected-access
+      self.assertIsNotNone(pipeline.vision_encoder)
+
+      # Tiny buckets: 72 x 96 (h / w = 0.75) -> the 48 x 80 bucket (30 image tokens with the reference latents, padded
+      # to 32), output resized as the reference `process_ratio` to 60 x 80.
+      tiny_buckets = {"0.6": [48, 80], "1.0": [64, 64]}
+      with mock.patch.dict(ming_image_pipeline.ASPECT_RATIO_1024, tiny_buckets, clear=True):
+        self.assertEqual(ming_image_pipeline.edit_sizes(72, 96), ((48, 80), (60, 80)))
+        images, trace = pipeline(prompt=["make it blue", "add a red hat"])
+        self.assertEqual(images.shape, (2, 60, 80, 4))
+        self.assertEqual(images.dtype, np.uint8)
+        self.assertIn("vae_encode", trace)
+        pipeline._decode = lambda latents, trace: np.asarray(latents)  # pylint: disable=protected-access
+        pipeline._resize_edit_output = lambda images, resize: images  # pylint: disable=protected-access
+        latents, _ = pipeline(prompt=["make it blue", "add a red hat"])
+        self.assertEqual(latents.shape, (2, 6, 10, 4))  # the 48 x 80 bucket
+        self.assertGreater(np.abs(latents[0] - latents[1]).max(), 1e-4)  # depends on the instruction
+        pipeline.config.image_path = paths[1]
+        other, _ = pipeline(prompt=["make it blue", "add a red hat"])
+        self.assertGreater(np.abs(latents - other).max(), 1e-4)  # depends on the input image
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ import inspect
 import json
 import os
 import sys
+import types
 import unittest
 
 import pytest
@@ -275,6 +276,96 @@ class PromptTest(unittest.TestCase):
     self.assertEqual(tok.convert_tokens_to_ids("<|vision_end|>"), 157159)
     self.assertEqual(tok.convert_tokens_to_ids("<|endoftext|>"), 156892)
     self.assertEqual(tok.decode(ids), text)
+
+  def test_edit_prompt_matches_chat_template_and_processor(self):
+    """Edit prompt = the jinja render of `[image, instruction]` with the BailingMM2Processor image expansion."""
+    snap = snapshot_dir()
+    mllm = os.path.join(snap, "mllm") if snap else ""
+    if not os.path.isfile(os.path.join(mllm, "chat_template.jinja")):
+      self.skipTest("Ming-Image-0.1-TinyV3 snapshot not available")
+    tok = text_encoder_ming_v3.load_tokenizer(mllm)
+    with open(os.path.join(mllm, "chat_template.jinja"), "r", encoding="utf-8") as f:
+      template = f.read()
+    prompt = "Make the sky purple."
+    rendered = tok.apply_chat_template(
+        [{"role": "user", "content": [{"type": "image", "image": "x.png"}, {"type": "text", "text": prompt}]}],
+        chat_template=template,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    # `_expand_image_tokens` of processing_bailingmm2.py (inclusionAI/LingSante-3.1-air-VL).
+    expanded = rendered.replace(
+        "<|vision_start|><|image_pad|><|vision_end|>", "<|vision_start|>" + "<|image_pad|>" * 6 + "<|vision_end|>\n", 1
+    )
+    self.assertEqual(text_encoder_ming_v3.edit_prompt_text(prompt, 6), expanded)
+    ids = text_encoder_ming_v3.format_edit_prompt(prompt, 6, tok)
+    self.assertEqual(ids.count(157157), 6)
+    self.assertEqual(ids[ids.index(157157) - 1], 157158)
+    self.assertEqual(tok.decode(ids), expanded)
+
+
+class EditInputsTest(unittest.TestCase):
+  """`build_edit_inputs`: masks and BailingMoeV3VL 3D positions of an edit prompt."""
+
+  def _inputs(self, grid=(1, 4, 6)):
+    n_img = int(np.prod(grid)) // 4
+    tokens = [5, 6, 7, 191] + [190] * n_img + [192, 8, 9, 10]
+    return tokens, text_encoder_ming_v3.build_edit_inputs(tokens, 64, TINY_MLLM_CONFIG, grid, img_gen_scales=(4,))
+
+  def test_masks(self):
+    tokens, inputs = self._inputs()
+    n = len(tokens)
+    np.testing.assert_array_equal(np.flatnonzero(inputs["vision_mask"]), np.arange(4, 10))
+    np.testing.assert_array_equal(np.flatnonzero(inputs["gen_mask"]), np.arange(n + 1, n + 17))
+    np.testing.assert_array_equal(inputs["image_mask"], inputs["gen_mask"])
+    np.testing.assert_array_equal(np.flatnonzero(inputs["prompt_mask"]), np.arange(n))  # image tokens included
+    self.assertEqual(int(inputs["attention_mask"].sum()), n + 18)
+    with self.assertRaisesRegex(ValueError, "image tokens"):
+      text_encoder_ming_v3.build_edit_inputs(tokens, 64, TINY_MLLM_CONFIG, (1, 4, 8))
+
+  def test_positions(self):
+    _, inputs = self._inputs()
+    pos = inputs["position_ids"]
+    np.testing.assert_array_equal(pos[:, :4], np.broadcast_to(np.arange(4), (3, 4)))
+    # Image (2 x 3 merged grid) at text offset 4: t = 4, h = 4 + i - 0, w = 4 + j - 1 (body-diagonal centring).
+    np.testing.assert_array_equal(pos[0, 4:10], [4] * 6)
+    np.testing.assert_array_equal(pos[1, 4:10], [4, 4, 4, 5, 5, 5])
+    np.testing.assert_array_equal(pos[2, 4:10], [3, 4, 5, 3, 4, 5])
+    np.testing.assert_array_equal(pos[:, 10], [5, 5, 5])  # <|vision_end|> continues from t_max + 1
+
+  @unittest.skipIf(torch is None, "PyTorch is not installed")
+  def test_positions_match_v3vl_get_rope_index(self):
+    """vs `BailingMoeV3VLModel.get_rope_index` of the public inclusionAI/Ling-3.2-air (in `MING_V3VL_REF_DIR`)."""
+    ref_dir = os.environ.get(
+        "MING_V3VL_REF_DIR", os.path.expanduser("~/workspace/diffusion/ming_scratch/edit/v3vl_ref/Ling-3.2-air")
+    )
+    if not os.path.isfile(os.path.join(ref_dir, "modeling_bailing_moe_v3_vl.py")):
+      self.skipTest("BailingMoeV3VL reference (MING_V3VL_REF_DIR) not available")
+    os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
+    ming_reference_shims._install_shims()  # pylint: disable=protected-access
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module  # pylint: disable=import-outside-toplevel
+
+    model_cls = get_class_from_dynamic_module("modeling_bailing_moe_v3_vl.BailingMoeV3VLModel", ref_dir)
+    vl_config = types.SimpleNamespace(
+        image_token_id=190,
+        video_token_id=196,
+        vision_start_token_id=191,
+        video_start_token_id=193,
+        vision_config=types.SimpleNamespace(spatial_merge_size=2),
+        text_config=types.SimpleNamespace(),
+    )
+    for grid in ((1, 4, 6), (1, 6, 4), (1, 2, 2)):
+      _, inputs = self._inputs(grid)
+      ids = torch.from_numpy(inputs["input_ids"][None].astype(np.int64))
+      mask = torch.from_numpy(inputs["attention_mask"][None].astype(np.int64))
+      expected, _ = model_cls.get_rope_index(
+          types.SimpleNamespace(_vl_config=vl_config),
+          ids,
+          image_grid_thw=torch.tensor([list(grid), [1, 2, 32]]),
+          attention_mask=mask,
+      )
+      valid = inputs["attention_mask"].astype(bool)
+      np.testing.assert_array_equal(inputs["position_ids"][:, valid], expected[:, 0].numpy()[:, valid])
 
 
 @unittest.skipIf(torch is None, "PyTorch is not installed")

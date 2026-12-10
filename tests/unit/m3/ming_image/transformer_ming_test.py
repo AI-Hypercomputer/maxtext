@@ -216,8 +216,11 @@ class MingImageTransformerParityTest(unittest.TestCase):
     cls.ref = ref
     cls.hf_weights = {k: v.detach().numpy() for k, v in ref.state_dict().items()}
 
-  def _run_parity(self, cap_lens, cap2_lens, scan_layers=False, height=8, width=8):
-    """Runs both models on one padded batch (reference: the per-sample unpadded lists) and compares outputs."""
+  def _run_parity(self, cap_lens, cap2_lens, *, scan_layers=False, height=8, width=8, with_ref=False):
+    """Runs both models on one padded batch (reference: the per-sample unpadded lists) and compares outputs.
+
+    `with_ref`: image editing, reference latents as the reference's `ref_x` (a second frame per sample).
+    """
     torch = self.torch
     model = MingImageTransformer(rngs=nnx.Rngs(0), scan_layers=scan_layers, **_model_kwargs(_TINY_CONFIG))
     _load_hf_weights(model, self.hf_weights, _TINY_CONFIG, scan_layers=scan_layers)
@@ -225,7 +228,8 @@ class MingImageTransformerParityTest(unittest.TestCase):
     latents, t, cap, cap_mask, cap2, cap2_mask = _random_inputs(
         _TINY_CONFIG, rng, cap_lens, cap2_lens, height=height, width=width
     )
-    out = np.asarray(nnx.jit(lambda m, *a: m(*a))(model, latents, t, cap, cap_mask, cap2, cap2_mask))
+    ref_latents = rng.standard_normal(latents.shape).astype(np.float32) if with_ref else None
+    out = np.asarray(nnx.jit(lambda m, *a: m(*a))(model, latents, t, cap, cap_mask, cap2, cap2_mask, ref_latents))
 
     with torch.no_grad():
       x_list = [torch.from_numpy(latents[i]).permute(2, 0, 1)[:, None] for i in range(len(cap_lens))]  # [C, 1, H, W]
@@ -233,11 +237,18 @@ class MingImageTransformerParityTest(unittest.TestCase):
       cap2_list = None
       if cap2_lens:
         cap2_list = [torch.from_numpy(cap2[i, : cap2_lens[i]]) for i in range(len(cap_lens))]
-      ref_out = self.ref(x_list, torch.from_numpy(t), cap_list, patch_size=2, f_patch_size=1, cap_feats_2=cap2_list)
+      ref_list = None
+      if with_ref:
+        ref_list = [torch.from_numpy(ref_latents[i]).permute(2, 0, 1)[:, None] for i in range(len(cap_lens))]
+      ref_out = self.ref(
+          x_list, torch.from_numpy(t), cap_list, patch_size=2, f_patch_size=1, ref_x=ref_list, cap_feats_2=cap2_list
+      )
       ref_out = ref_out.sample if hasattr(ref_out, "sample") else ref_out[0]
     ref_np = np.stack([o[:, 0].permute(1, 2, 0).numpy() for o in ref_out], axis=0)  # [B, H, W, C]
     max_diff = float(np.max(np.abs(out - ref_np)))
-    print(f"parity cap_lens={cap_lens} cap2_lens={cap2_lens} scan={scan_layers}: max abs diff {max_diff:.3e}")
+    print(
+        f"parity cap_lens={cap_lens} cap2_lens={cap2_lens} scan={scan_layers} ref={with_ref}: max abs diff {max_diff:.3e}"
+    )
     np.testing.assert_allclose(out, ref_np, atol=1e-4, rtol=1e-4)
     return max_diff
 
@@ -250,6 +261,11 @@ class MingImageTransformerParityTest(unittest.TestCase):
 
   def test_parity_scanned(self):
     self._run_parity([5, 20], [3, 15], scan_layers=True)
+
+  def test_parity_with_reference_latents(self):
+    # Editing: 2 x 16 image tokens (no padding) and 2 x 24 = 48 tokens (padded to 64 with masked tokens).
+    self._run_parity([5, 20], [3, 15], with_ref=True)
+    self._run_parity([7, 33], [4, 9], height=12, width=8, with_ref=True)
 
 
 if __name__ == "__main__":
