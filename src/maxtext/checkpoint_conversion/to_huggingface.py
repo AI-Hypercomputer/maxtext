@@ -355,8 +355,26 @@ def _validate_or_update_architecture(hf_config, max_config, override: bool):
         max_config.ds41_engram_n_heads,
         max_config.ds41_engram_vocab_size,
     )
+    dspark_layers = max_config.ds41_dspark_num_layers
+    if dspark_layers == 0:
+      # DSpark is opt-in: clear template DSpark fields and trim trailing DSpark compress_ratios entries.
+      orig_n_mtp = int(getattr(target_hf_cfg, "num_nextn_predict_layers", 0) or 0)
+      hf_ratios = getattr(target_hf_cfg, "compress_ratios", None)
+      if (
+          orig_n_mtp > 0
+          and isinstance(hf_ratios, (list, tuple))
+          and len(hf_ratios) == max_config.num_decoder_layers + orig_n_mtp
+      ):
+        target_hf_cfg.compress_ratios = list(hf_ratios[: max_config.num_decoder_layers])
+      target_hf_cfg.num_nextn_predict_layers = 0
+      target_hf_cfg.dspark_block_size = 0
+      target_hf_cfg.dspark_target_layer_ids = []
+      expected_compress_ratios = list(max_config.compress_ratios)
+    else:
+      expected_compress_ratios = list(max_config.compress_ratios) + [0] * dspark_layers
+
     expected_ds41_attrs = {
-        "compress_ratios": list(max_config.compress_ratios),
+        "compress_ratios": expected_compress_ratios,
         "kv_source_layer_ids": list(max_config.ds41_kv_source_layers),
         "index_source_layer_ids": list(max_config.ds41_index_source_layers),
         "index_topk": int(max_config.indexer_topk),
@@ -370,6 +388,20 @@ def _validate_or_update_architecture(hf_config, max_config, override: bool):
         "engram_head_dim": int(max_config.ds41_engram_head_dim),
         "engram_num_embeddings": [sum(sum(per_ngram) for per_ngram in layer) for layer in primes],
     }
+    if dspark_layers > 0:
+      expected_ds41_attrs.update(
+          {
+              "num_nextn_predict_layers": dspark_layers,
+              "dspark_block_size": int(max_config.ds41_dspark_block_size),
+              "dspark_noise_token_id": int(max_config.ds41_dspark_noise_token_id),
+              "dspark_target_layer_ids": list(max_config.ds41_dspark_target_layer_ids),
+              "dspark_markov_rank": int(max_config.ds41_dspark_markov_rank),
+              "dspark_n_routed_experts": int(max_config.ds41_dspark_n_routed_experts or max_config.num_experts),
+              "dspark_num_experts_per_tok": int(
+                  max_config.ds41_dspark_num_experts_per_tok or max_config.num_experts_per_tok
+              ),
+          }
+      )
     if override:
       for hf_attr, mt_val in expected_ds41_attrs.items():
         setattr(target_hf_cfg, hf_attr, mt_val)
@@ -727,6 +759,8 @@ def main(argv: Sequence[str]) -> None:
   if is_ds41:
     if not config.use_multimodal:
       state_keys = {k for k in state_keys if "vision_encoder" not in k and not k.endswith("-bias_vl")}
+    if config.ds41_dspark_num_layers == 0:
+      state_keys = {k for k in state_keys if "dspark_block" not in k}
     filtered_map_keys = validate_and_filter_param_map_keys(param_map, state_keys)
   else:
     filtered_map_keys = validate_and_filter_param_map_keys(param_map, state_keys)

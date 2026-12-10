@@ -129,6 +129,11 @@ class ModelArgs:
   engram_pad_id: int = 2
   engram_compressed_vocab_size: int = 99092
   dspark_block_size: int = 0
+  dspark_noise_token_id: int = 0
+  dspark_target_layer_ids: tuple[int, ...] = ()
+  dspark_markov_rank: int = 256
+  dspark_n_routed_experts: int = 0
+  dspark_n_activated_experts: int = 0
   vision_n_layers: int = 0
   vision_dim: int = 128
   vision_n_heads: int = 2
@@ -758,15 +763,54 @@ class Transformer(nn.Module):
     self.norm = RMSNorm(args.dim, args.norm_eps)
     self.head = Linear(args.dim, args.vocab_size, quantized_input=False)
     self.engram_hash = NgramHashState(args, tokenizer) if (args.engram_layer_ids and tokenizer is not None) else None
+    if args.dspark_target_layer_ids:
+      self.target_layer_ids = tuple(args.dspark_target_layer_ids)
+    self.mtp = nn.ModuleList()
+    if args.dspark_block_size > 0 and args.n_mtp_layers > 0:
+      from tests.utils.deepseek_v41.reference.dspark import DSparkBlock  # pylint: disable=import-outside-toplevel
 
-  def forward(self, input_ids: torch.Tensor, start_pos: int = 0, full_logits: bool = True) -> torch.Tensor:
-    """Runs text-only forward pass and returns logits."""
+      for s in range(args.n_mtp_layers):
+        self.mtp.append(DSparkBlock(args.n_layers + s, args, freqs=base_freqs, shared=self._shared))
+
+  def forward(
+      self,
+      input_ids: torch.Tensor,
+      start_pos: int = 0,
+      full_logits: bool = True,
+      *,
+      return_main_hidden: bool = False,
+  ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    """Runs text-only forward pass and returns logits (or `(logits, main_hidden)` when requested)."""
     engram_hashes = self.engram_hash(input_ids, start_pos) if self.engram_hash is not None else None
     h = self.embed(input_ids).unsqueeze(2).repeat(1, 1, self.hc_mult, 1)
     pre_mix = make_identity_pre_mix(h, self.hc_mult)
-    for layer in self.layers:
+    main_hiddens = []
+    for i, layer in enumerate(self.layers):
       if layer.engram is not None and engram_hashes is not None:
         h = layer.engram(h, engram_hashes[:, :, layer.engram.layer_hash_index, :])
+      if return_main_hidden and i in self.target_layer_ids:
+        main_hiddens.append(h.mean(dim=2))
       h, pre_mix = layer(h, start_pos, pre_mix, None)
     y = self.layers[-1].hc_pre(h, pre_mix)
-    return self.head(self.norm(y), full_logits=full_logits)
+    logits = self.head(self.norm(y), full_logits=full_logits)
+    if return_main_hidden:
+      main_hidden = torch.cat(main_hiddens, dim=-1) if main_hiddens else None
+      return logits, main_hidden
+    return logits
+
+  def forward_spec(
+      self,
+      input_ids: torch.Tensor,
+      main_hidden: torch.Tensor,
+      start_pos: int = 0,
+      *,
+      forced_draft_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Runs DSpark speculative draft stages (`None` on `start_pos == 0`, else `(output_ids, logits, confidence)`)."""
+    h, main_x = self.mtp[0].forward_embed(main_hidden, input_ids, self.embed)
+    pre_mix = make_identity_pre_mix(h, self.hc_mult)
+    for stage in self.mtp:
+      h, pre_mix = stage(h, start_pos, pre_mix, main_x)
+    if start_pos == 0:
+      return None
+    return self.mtp[-1].forward_head(h, pre_mix, input_ids, self.head, forced_draft_ids=forced_draft_ids)

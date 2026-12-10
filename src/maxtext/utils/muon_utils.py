@@ -54,6 +54,7 @@ EXCLUDED_SUBSTRINGS = (
     "hc_base",
     "hc_attn_base",  # DeepSeek-V4.1 hyper-connection biases (2D when scanned)
     "hc_ffn_base",
+    "confidence_head",
     "sinks",
     "tid2eid",
     "A_log",
@@ -70,7 +71,13 @@ EXCLUDED_EXACT_SEGMENTS = {
 # Exact-segment pairs whose joint presence excludes a parameter (e.g. the DeepSeek-V4.1 engram lookup tables
 # `.../engram/embed`), without excluding unrelated parameters that merely share one of the names.
 # The engram `q_weight` / `k_weight` are elementwise gating scales ([hc, dim]), not projections.
-EXCLUDED_EXACT_SEGMENT_PAIRS = (("engram", "embed"), ("engram", "q_weight"), ("engram", "k_weight"))
+EXCLUDED_EXACT_SEGMENT_PAIRS = (
+    ("engram", "embed"),
+    ("engram", "q_weight"),
+    ("engram", "k_weight"),
+    ("markov_head", "embed"),
+    ("markov_head", "head"),
+)
 
 # Attention module identifiers and tensor projection names that require
 # head-aware (3D/4D) dimension specifications.
@@ -346,7 +353,12 @@ def get_stacked_dimension_numbers(
   ):
     dim_num = mdn(tuple(range(n_features - 1)), (-1,))
   else:
-    dim_num = transform_logic(path, shape=shape, **transform_kwargs)
+    # Unscanned blocks inside a scanned model (e.g. DSpark `dspark_block`) have empty scan_axes.
+    leaf_scan_layers = bool(scan_axes) if transform_kwargs.get("scan_layers") else transform_kwargs.get("scan_layers")
+    leaf_transform_kwargs = (
+        {**transform_kwargs, "scan_layers": leaf_scan_layers} if "scan_layers" in transform_kwargs else transform_kwargs
+    )
+    dim_num = transform_logic(path, shape=shape, **leaf_transform_kwargs)
   return to_stacked_layout(dim_num, len(shape or ()), scan_axes)
 
 

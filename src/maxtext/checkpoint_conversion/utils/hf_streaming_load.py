@@ -69,7 +69,7 @@ _MAX_WRITES_IN_FLIGHT = 256
 
 _LOAD_MESH_AXES = ("rows", "copies")
 # "model.layers.12.self_attn.q_proj.weight" -> ("model.", "12").
-_LAYER_KEY = re.compile(r"^(.*?\.)?layers\.(\d+)\.")
+_LAYER_KEY = re.compile(r"^(.*?\.)?(layers|mtp)\.(\d+)\.")
 # Sorts before every decoder-layer group.
 _NON_LAYER_GROUP = ("", -1)
 
@@ -269,7 +269,11 @@ def _target_sharding(leaf: Any, name: str) -> jax.sharding.Sharding:
 
 def _layer_group(hf_key: str) -> tuple[str, int]:
   match = _LAYER_KEY.match(hf_key)
-  return (match.group(1) or "", int(match.group(2))) if match else _NON_LAYER_GROUP
+  if not match:
+    return _NON_LAYER_GROUP
+  prefix = match.group(1) or ""
+  kind = match.group(2)
+  return (f"{prefix}mtp." if kind == "mtp" else prefix, int(match.group(3)))
 
 
 def _call_name(call: list[_Write]) -> str:
@@ -282,7 +286,8 @@ def _call_name(call: list[_Write]) -> str:
   for prefix, numbers in layers.items():
     numbers = sorted(n for n in numbers if n >= 0)
     if numbers:
-      parts.append(f"{prefix}layers.{numbers[0]}" + (f"-{numbers[-1]}" if len(numbers) > 1 else ""))
+      label_prefix = prefix if prefix.endswith("mtp.") else f"{prefix}layers."
+      parts.append(f"{label_prefix}{numbers[0]}" + (f"-{numbers[-1]}" if len(numbers) > 1 else ""))
   return " + ".join(parts)
 
 
