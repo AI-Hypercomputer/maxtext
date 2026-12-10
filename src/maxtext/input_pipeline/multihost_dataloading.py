@@ -224,6 +224,10 @@ def _form_global_array(path, array: np.ndarray, global_mesh: Mesh) -> jax.Array:
 class MultiHostDataLoadIterator:
   """fold get_next_batch_sharded into a iterator class.
   expansion_factor_for_grain is only used for grain pipeline when having a subset of hosts loading real data.
+
+  `checkpoint_shard` is `(index, count)` of the Grain iterator state file `process_{index}-of-{count}.json`
+  (see `grain_utility.for_save`): this iterator's position among the iterators of all processes that load real
+  data. None keeps the file names numbered by JAX process (`grain_utility._per_process_shards`).
   """
 
   def __init__(
@@ -232,7 +236,10 @@ class MultiHostDataLoadIterator:
       global_mesh: Mesh,
       generate_padding_batch: bool = False,
       expansion_loading_factor_for_grain: int = -1,
+      checkpoint_shard: tuple[int, int] | None = None,
   ):
+    if checkpoint_shard is not None and not 0 <= checkpoint_shard[0] < checkpoint_shard[1]:
+      raise ValueError(f"checkpoint_shard must be (index, count) with 0 <= index < count, got {checkpoint_shard}.")
     self.global_mesh = global_mesh
     self.dataloader = dataloader
     if hasattr(self.dataloader, "as_numpy_iterator"):
@@ -246,6 +253,7 @@ class MultiHostDataLoadIterator:
     self._reset_and_unread = False
     self.generate_padding_batch = generate_padding_batch
     self.expansion_loading_factor_for_grain = expansion_loading_factor_for_grain
+    self.checkpoint_shard = checkpoint_shard
     _GLOBAL_MULTIHOST_ITERATORS.add(self)
 
   def reset(self):

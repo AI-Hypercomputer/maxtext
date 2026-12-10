@@ -117,8 +117,10 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
       layout: each process writes one `shard_state_<k>.json` per data shard it holds,
       and on restore reads those of the shards it holds under the new process count.
     * **list** of `(iterator, process_index, process_count)` -> explicit
-      per-file write/read for a host-count change (`expansion_factor_real_data`).
-      The index/count arithmetic is computed by the caller.
+      per-file write/read when the file names are not the per-process ones: a
+      host-count change (`expansion_factor_real_data`), or processes that load
+      no real data (see `for_save`). The index/count arithmetic is computed by
+      the caller.
     * **RemoteIteratorWrapper** (Pathways colocated-python) -> if elastic, like
       **ElasticIterator**, with the colocated hosts writing and reading the shard states
       when `per_shard_state`. Otherwise each colocated host writes and reads its
@@ -274,8 +276,49 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
     return _read_single_fallback()
 
 
-def for_save(data_iterator: Any, expansion_factor_real_data: int) -> GrainCheckpointable:
-  """Builds the v1 ``GrainCheckpointable`` for saving the grain iterator."""
+def _local_iterator(data_iterator: Any) -> Any:
+  return data_iterator.local_iterator if hasattr(data_iterator, "local_iterator") else data_iterator
+
+
+def _checkpoint_shard(data_iterator: Any) -> tuple[int, int] | None:
+  """Returns `(index, count)` of the state file of a MaxText data iterator, or None if it does not set one.
+
+  See `MultiHostDataLoadIterator.checkpoint_shard`.
+  """
+  shard = getattr(data_iterator, "checkpoint_shard", None)
+  if isinstance(shard, (tuple, list)) and len(shard) == 2:
+    return int(shard[0]), int(shard[1])
+  return None
+
+
+def _check_one_shard_count(shards: list[tuple[int, int]]) -> int:
+  """Returns the shard count shared by the data iterators of this process."""
+  count = shards[0][1]
+  if any(c != count for _, c in shards):
+    raise ValueError(f"The data iterators of one process must have the same checkpoint shard count, got {shards}.")
+  return count
+
+
+def _per_process_shards(num_iterators: int, expansion_factor_real_data: float) -> list[tuple[Any, Any]]:
+  """Returns the `(index, count)` file names of this process's iterators, numbered by JAX process.
+
+  These are the names of iterators without a `checkpoint_shard`, and the names that all iterators had before
+  `checkpoint_shard` (read back by `for_restore` for older checkpoints).
+  """
+  process_count_total = jax.process_count() * num_iterators
+  if expansion_factor_real_data > 1:
+    process_count_total = process_count_total // expansion_factor_real_data
+  return [(jax.process_index() + i * jax.process_count(), process_count_total) for i in range(num_iterators)]
+
+
+def for_save(data_iterator: Any, expansion_factor_real_data: float) -> GrainCheckpointable:
+  """Builds the v1 ``GrainCheckpointable`` for saving the grain iterator.
+
+  An iterator with a `checkpoint_shard` `(index, count)` writes `process_{index}-of-{count}.json`, numbered among
+  the iterators of all processes that load real data, so a checkpoint has one file per such iterator also when
+  some processes load no real data (`PlaceHolderDataIterator`, which saves no state). When every process loads
+  real data into one iterator, this is the per-process name that grain writes itself.
+  """
   if isinstance(data_iterator, RemoteIteratorWrapper):
     return GrainCheckpointable(data_iterator)
 
@@ -283,26 +326,21 @@ def for_save(data_iterator: Any, expansion_factor_real_data: int) -> GrainCheckp
     return GrainCheckpointable(elastic_iterator)
 
   iterators = data_iterator if isinstance(data_iterator, list) else [data_iterator]
-  process_count_total = jax.process_count() * len(iterators)
-  if expansion_factor_real_data > 1:
-    process_count_total = process_count_total // expansion_factor_real_data
+  shards = [_checkpoint_shard(di) for di in iterators]
+  if not shards or None in shards:
+    shards = _per_process_shards(len(iterators), expansion_factor_real_data)
+  else:
+    _check_one_shard_count(shards)
 
-  if len(iterators) == 1 and process_count_total == jax.process_count():
-    return GrainCheckpointable(iterators[0].local_iterator if hasattr(iterators[0], "local_iterator") else iterators[0])
+  if len(iterators) == 1 and shards[0] == (jax.process_index(), jax.process_count()):
+    return GrainCheckpointable(_local_iterator(iterators[0]))
 
-  specs = [
-      (
-          di.local_iterator if hasattr(di, "local_iterator") else di,
-          jax.process_index() + i * jax.process_count(),
-          process_count_total,
-      )
-      for i, di in enumerate(iterators)
-  ]
+  specs = [(_local_iterator(di), index, count) for di, (index, count) in zip(iterators, shards)]
   return GrainCheckpointable(specs)
 
 
 def for_restore(
-    checkpoint_manager: Any, step: int, data_iterator: Any, expansion_factor_real_data: int
+    checkpoint_manager: Any, step: int, data_iterator: Any, expansion_factor_real_data: float
 ) -> GrainCheckpointable:
   """Builds the v1 ``GrainCheckpointable`` for restoring the grain iterator."""
   if isinstance(data_iterator, RemoteIteratorWrapper):
@@ -312,8 +350,14 @@ def for_restore(
     return GrainCheckpointable(elastic_iterator)
 
   directory = checkpoint_manager.directory / str(step) / "iter"
+  stored_files = {p.name for p in directory.glob("process_*-of-*.json")}
+  iterators = data_iterator if isinstance(data_iterator, list) else [data_iterator]
+  shards = [_checkpoint_shard(di) for di in iterators]
+  if shards and None not in shards:
+    return _for_restore_shards(directory, stored_files, iterators, shards, expansion_factor_real_data)
+
   process_count_jax = jax.process_count()
-  process_count_stored = len(list(directory.glob("process_*-of-*.json")))
+  process_count_stored = len(stored_files)
 
   if process_count_stored > process_count_jax:
     assert isinstance(data_iterator, list), (
@@ -356,6 +400,72 @@ def for_restore(
       f"The number of stored checkpoint files ({process_count_stored}) "
       f"is incompatible with the number of JAX processes ({process_count_jax}). "
       "If you are resuming training with a different number of chips, see instructions in "
+      "https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/guides/data_input_pipeline/"
+      "data_input_grain.md#using-grain"
+  )
+
+
+def _for_restore_shards(
+    directory: Any,
+    stored_files: set[str],
+    iterators: list[Any],
+    shards: list[tuple[int, int]],
+    expansion_factor_real_data: float,
+) -> GrainCheckpointable:
+  """`for_restore` for iterators with a `checkpoint_shard` (see `for_save`).
+
+  Reads `process_{index}-of-{count}.json` when the checkpoint holds exactly the `count` files that `for_save` writes
+  for the iterators that load real data in this run. Otherwise, when the checkpoint holds `count` files with the
+  names numbered by JAX process that `for_save` wrote before `checkpoint_shard` (for example a run in which some
+  processes load no real data), reads this process's files among those.
+  """
+  count = _check_one_shard_count(shards)
+  local_iterators = [_local_iterator(di) for di in iterators]
+
+  if stored_files == {_process_filename(i, count) for i in range(count)}:
+    if len(iterators) == 1:
+      if shards[0] == (jax.process_index(), jax.process_count()):
+        return GrainCheckpointable(local_iterators[0])  # The per-process file name grain reads itself.
+      return GrainCheckpointable(local_iterators[0], restore_process_index=shards[0][0], restore_process_count=count)
+    return GrainCheckpointable(
+        local_iterators, restore_process_index=[index for index, _ in shards], restore_process_count=count
+    )
+
+  legacy = _per_process_shards(len(iterators), expansion_factor_real_data)
+  legacy_count = legacy[0][1]
+  if (
+      len(stored_files) == count
+      and all(name.endswith(f"-of-{legacy_count}.json") for name in stored_files)
+      and all(_process_filename(index, legacy_count) in stored_files for index, _ in legacy)
+  ):
+    if len(iterators) == 1:
+      return GrainCheckpointable(
+          local_iterators[0], restore_process_index=legacy[0][0], restore_process_count=legacy_count
+      )
+    return GrainCheckpointable(
+        local_iterators, restore_process_index=[index for index, _ in legacy], restore_process_count=legacy_count
+    )
+
+  expected = sorted(_process_filename(index, c) for index, c in shards)
+  found = sorted(stored_files)
+  if len(found) > 8:
+    found = found[:8] + [f"... ({len(stored_files)} total)"]
+  if len(stored_files) != count:
+    detail = (
+        f"The number of stored checkpoint files ({len(stored_files)}) "
+        f"is incompatible with the number of Grain iterators that load real data ({count}); "
+        f"this process expects {expected}, found {found}."
+    )
+  else:
+    detail = (
+        f"Stored checkpoint files {found} do not match the expected layout for {count} "
+        f"Grain iterators that load real data; this process expects {expected}."
+    )
+  raise ValueError(
+      f"Error restoring Grain checkpoint in {directory}: "
+      f"{detail} "
+      "If you are resuming training with a different number of chips, set expansion_factor_real_data "
+      "accordingly, see instructions in "
       "https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/guides/data_input_pipeline/"
       "data_input_grain.md#using-grain"
   )

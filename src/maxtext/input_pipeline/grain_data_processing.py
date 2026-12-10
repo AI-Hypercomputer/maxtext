@@ -1588,8 +1588,15 @@ def make_grain_train_iterator(
       train_dataloader = preprocessing_fn(dataset=train_ds)
       train_dataloader_list.append(train_dataloader)
     return [
-        multihost_dataloading.MultiHostDataLoadIterator(x, global_mesh, config.generate_padding_batch_train)
-        for x in train_dataloader_list
+        multihost_dataloading.MultiHostDataLoadIterator(
+            x,
+            global_mesh,
+            config.generate_padding_batch_train,
+            checkpoint_shard=input_pipeline_utils.get_loading_host_shard(
+                process_indices, shard_offset=i, shards_per_host=num_dataloader_to_restore
+            ),
+        )
+        for i, x in enumerate(train_dataloader_list)
     ]
 
   # Default non-colocated, expansion_factor_real_data >=1 path
@@ -1615,6 +1622,7 @@ def make_grain_train_iterator(
       global_mesh,
       config.generate_padding_batch_train,
       expansion_loading_factor_for_grain=config.expansion_factor_real_data,
+      checkpoint_shard=input_pipeline_utils.get_loading_host_shard(process_indices),
   )
 
 

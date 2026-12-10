@@ -171,6 +171,14 @@ class MultihostDataloadingTest(parameterized.TestCase):
     sec_batch = next(self.multihost_gen)
     self.assertFalse(np.array_equal(first_batch, sec_batch, equal_nan=True))
 
+  def test_checkpoint_shard(self):
+    self.assertIsNone(self.multihost_gen.checkpoint_shard)
+    it = multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=(1, 2))
+    self.assertEqual(it.checkpoint_shard, (1, 2))
+    for bad in ((2, 2), (-1, 2)):
+      with self.subTest(checkpoint_shard=bad), self.assertRaisesRegex(ValueError, "0 <= index < count"):
+        multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=bad)
+
   @parameterized.named_parameters(*_get_test_mesh_shapes_named())
   def test_remote_iterator_wrapper_save_state(self, mesh_shape):
     if jax.default_backend() == "gpu":

@@ -1833,6 +1833,18 @@ def get_all_replicas_batch_size(config, batch_size: int) -> int:
   return batch_size * get_data_replica(config)[1]
 
 
+def get_loading_host_shard(process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
+  """Returns `(host_shard_index, host_shard_count)` of this process among the processes that load real data.
+
+  Loading host `h` (its position in `process_indices`) owns host shards `shard_offset * num_hosts + h` for
+  `shard_offset < shards_per_host`. Unlike `get_dataloading_shard`, the result does not split a host shard among
+  data replicas. When every process loads data and `shards_per_host == 1`, it is
+  `(jax.process_index(), jax.process_count())`.
+  """
+  num_hosts = len(process_indices)
+  return shard_offset * num_hosts + process_indices.index(jax.process_index()), num_hosts * shards_per_host
+
+
 def get_dataloading_shard(config, process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
   """Returns `(shard_index, shard_count)` of the data this process and data replica should load.
 
@@ -1842,6 +1854,5 @@ def get_dataloading_shard(config, process_indices: list[int], shard_offset: int 
   `shard_count` shards must scale the replica's batch with `get_all_replicas_batch_size`.
   """
   replica_index, num_replicas = get_data_replica(config)
-  num_hosts = len(process_indices)
-  host_shard = shard_offset * num_hosts + process_indices.index(jax.process_index())
-  return host_shard * num_replicas + replica_index, num_hosts * shards_per_host * num_replicas
+  host_shard, host_shard_count = get_loading_host_shard(process_indices, shard_offset, shards_per_host)
+  return host_shard * num_replicas + replica_index, host_shard_count * num_replicas

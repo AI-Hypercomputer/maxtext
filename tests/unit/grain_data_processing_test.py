@@ -1718,6 +1718,51 @@ class GrainElasticDataReplicaTest(unittest.TestCase):
       self.assertEqual(sorted(rows), list(range(step * 8, (step + 1) * 8)))
 
 
+class GrainTrainIteratorCheckpointShardTest(unittest.TestCase):
+  """make_grain_train_iterator gives each iterator the shard of its Grain state file among the loading processes."""
+
+  def _config(self, **overrides):
+    ar_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets/local_datasets/c4_en_dataset_minimal/c4/en/3.0.1/c4-train.array_record-*",
+    )
+    return pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_checkpoint_shard",
+        base_output_directory=get_test_local_output_directory(),
+        enable_checkpointing=False,
+        dataset_type="grain",
+        grain_file_type="arrayrecord",
+        grain_train_files=ar_path,
+        grain_worker_count=0,
+        enable_data_shuffling=False,
+        packing=False,
+        tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.default"),
+        max_target_length=16,
+        mesh_axes=["data"],
+        logical_axis_rules=[["batch", "data"]],
+        data_sharding=["data"],
+        **overrides,
+    )
+
+  def _train_iterator(self, config, process_index, process_indices):
+    mesh = Mesh(mesh_utils.create_device_mesh((jax.device_count(),)), config.mesh_axes)
+    with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=process_index):
+      iterator = grain_data_processing.make_grain_train_iterator(config, mesh, process_indices)
+    for it in iterator if isinstance(iterator, list) else [iterator]:
+      self.addCleanup(it.close)
+    return iterator
+
+  def test_checkpoint_shard_is_the_position_among_loading_processes(self):
+    iterator = self._train_iterator(self._config(per_device_batch_size=1), 3, [1, 3])
+    self.assertEqual(iterator.checkpoint_shard, (1, 2))
+
+  def test_scale_down_list_gets_one_checkpoint_shard_per_iterator(self):
+    config = self._config(per_device_batch_size=2, expansion_factor_real_data=0.5)
+    iterators = self._train_iterator(config, 3, [1, 3])
+    self.assertEqual([it.checkpoint_shard for it in iterators], [(1, 4), (3, 4)])
+
+
 def _write_arrayrecord(path: str, prefix: str, count: int = 50) -> None:
   """Writes a temporary ArrayRecord shard with sequential UTF-8 records."""
   from array_record.python import array_record_module  # pylint: disable=import-outside-toplevel

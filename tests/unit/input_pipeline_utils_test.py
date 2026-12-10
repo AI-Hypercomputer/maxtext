@@ -695,6 +695,20 @@ class GetDataloadingShardTest(unittest.TestCase):
     self.assertEqual(input_pipeline_utils.get_all_replicas_batch_size(config, 6), 24)
     self.assertEqual(input_pipeline_utils.get_all_replicas_batch_size(SimpleNamespace(), 6), 6)
 
+  def test_loading_host_shard_is_the_data_shard_without_the_replica_split(self):
+    with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=5):
+      self.assertEqual(input_pipeline_utils.get_loading_host_shard([1, 3, 5, 7]), (2, 4))
+      self.assertEqual(input_pipeline_utils.get_loading_host_shard([5], shard_offset=2, shards_per_host=3), (2, 3))
+    for replicas in (1, 2):
+      for replica in range(replicas):
+        with self.subTest(replicas=replicas, replica=replica):
+          with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=3):
+            host_shard, host_count = input_pipeline_utils.get_loading_host_shard([1, 3], 1, 2)
+          self.assertEqual(
+              self._shard(3, [1, 3], replicas=replicas, replica=replica, shard_offset=1, shards_per_host=2),
+              (host_shard * replicas + replica, host_count * replicas),
+          )
+
 
 if __name__ == "__main__":
   unittest.main()
