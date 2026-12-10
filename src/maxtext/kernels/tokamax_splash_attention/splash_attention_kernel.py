@@ -1865,7 +1865,13 @@ def _splash_attention_bwd(
   if sinks is not None:
     logsumexp_ = (logsumexp / LOG2E) if config.use_base2_exp else logsumexp
     sinks_exp = -jnp.exp(sinks[..., None, None].astype(jnp.float32) - logsumexp_[..., None].astype(jnp.float32))
-    dsinks = jnp.sum(sinks_exp.astype(o.dtype) * o * do, axis=(-1, -2))  # pyrefly: ignore[bad-argument-type]
+    # Multiply and reduce in float32, then return the cotangent in the primal `sinks` dtype: with bf16
+    # activations, rounding every product to bf16 loses precision and returns a bf16 cotangent for
+    # float32 `sinks`, which breaks cotangent accumulation when `sinks` has another consumer.
+    dsinks = jnp.sum(
+        sinks_exp * o.astype(jnp.float32) * do.astype(jnp.float32),  # pyrefly: ignore[missing-attribute]
+        axis=(-1, -2),
+    ).astype(sinks.dtype)
   # Match the signature of the fwd function.
   assert dq is not None
   return (
