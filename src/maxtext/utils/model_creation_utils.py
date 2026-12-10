@@ -188,7 +188,7 @@ def _logical_partition_specs(abstract_state):
   return nnx.to_pure_dict(abstract_state, extract_fn=_spec)
 
 
-def _zero_pad_axis(arr, axis, extra):
+def _zero_pad_axis(arr, axis, extra, target_sharding=None):
   """Append ``extra`` zeros at the end of ``axis``.
 
   When ``arr`` is sharded along ``axis`` with a NamedSharding, this pads each
@@ -200,8 +200,12 @@ def _zero_pad_axis(arr, axis, extra):
   which is exactly the MoE wi/wo + GMM_v2 kernel case (the only consumer that
   triggers ``_ZERO_PAD_AXES`` today).
 
-  When ``arr`` is unsharded (or sharded along a different axis), falls back to
-  ``jnp.pad`` — same as before this change.
+  When ``arr`` is unsharded along ``axis`` (for example, a replicated block-wise
+  FP8 scale grid whose unpadded block count is smaller than the target TP shard
+  count) but ``target_sharding`` partitions ``axis`` across ``target_shards > 1``,
+  this aligns each shard's real blocks (repeating when ``target_shards`` is a
+  multiple of ``arr.shape[axis]``) and zero-pads each shard's tail so the scale
+  layout matches the per-shard padded weight layout.
   """
   if extra == 0:
     return arr
@@ -232,6 +236,42 @@ def _zero_pad_axis(arr, axis, extra):
           out_specs=spec,
           check_vma=False,
       )(arr)
+
+  if isinstance(target_sharding, jax.sharding.NamedSharding):
+    target_spec = target_sharding.spec
+    target_partition = target_spec[axis] if axis < len(target_spec) else None
+    target_shards = _partition_size(target_partition, target_sharding.mesh)
+    if target_shards > 1:
+      ckpt_dim = arr.shape[axis]
+      target_dim = ckpt_dim + extra
+      if target_dim % target_shards != 0:
+        raise ValueError(
+            f"Cannot align axis {axis} to target_dim={target_dim}: not divisible by "
+            f"target_shards={target_shards} (sharding spec entry {target_partition!r})."
+        )
+      target_chunk = target_dim // target_shards
+      if ckpt_dim % target_shards == 0:
+        chunk = ckpt_dim // target_shards
+        aligned = arr
+      elif target_shards % ckpt_dim == 0:
+        chunk = 1
+        aligned = jnp.repeat(arr, target_shards // ckpt_dim, axis=axis)
+      else:
+        raise ValueError(
+            f"Cannot align unsharded axis {axis} of size {ckpt_dim} across target_shards={target_shards} "
+            f"(neither divisible nor an exact factor of target_shards)."
+        )
+      if chunk > target_chunk:
+        raise ValueError(
+            f"Cannot align axis {axis}: source chunk {chunk} exceeds target chunk {target_chunk} "
+            f"(target_shards={target_shards})."
+        )
+      reshaped = aligned.reshape(*aligned.shape[:axis], target_shards, chunk, *aligned.shape[axis + 1 :])
+      if target_chunk > chunk:
+        shard_pad = [(0, 0)] * reshaped.ndim
+        shard_pad[axis + 1] = (0, target_chunk - chunk)
+        reshaped = jnp.pad(reshaped, shard_pad)
+      return reshaped.reshape(*aligned.shape[:axis], target_dim, *aligned.shape[axis + 1 :])
 
   pad_width[axis] = (0, extra)
   return jnp.pad(arr, pad_width)
@@ -289,7 +329,7 @@ def _align_checkpoint_to_model_shapes(ckpt_arr, model_arr, logical_axes=None):
             f"axis {axis} (logical={axis_name!r}): model_dim={model_dim} smaller than "
             f"ckpt_dim={ckpt_dim}; shapes ckpt={ckpt_shape} model={model_shape}"
         )
-      result = _zero_pad_axis(result, axis, model_dim - ckpt_dim)
+      result = _zero_pad_axis(result, axis, model_dim - ckpt_dim, target_sharding=getattr(model_arr, "sharding", None))
     elif axis_name in _VLLM_REPEAT_AXES:
       if model_dim % ckpt_dim != 0:
         raise ValueError(
@@ -363,15 +403,42 @@ def _write_embed_slice(fused, part, start):
   return jax.lax.dynamic_update_slice_in_dim(fused, part, start, axis=fused.ndim - 2)
 
 
+def _pad_moe_half_per_shard(arr, half_dim, n_shards):
+  """Aligns and zero-pads one MoE gate/up half to shape ``(*arr.shape[:-1], n_shards, half_dim // n_shards)``.
+
+  Handles both normal chunks (``arr.shape[-1] % n_shards == 0``) and block-wise FP8 scales with
+  fewer blocks than shards (``n_shards % arr.shape[-1] == 0``), where adjacent shards share the
+  same original scale block and each shard's padded tail is zero-filled.
+  """
+  if half_dim % n_shards != 0:
+    raise ValueError(f"Target MoE half dim {half_dim} must be divisible by n_shards={n_shards}.")
+  current_total = arr.shape[-1]
+  target_chunk = half_dim // n_shards
+  if current_total % n_shards == 0:
+    chunk = current_total // n_shards
+    arr_reshaped = arr.reshape(*arr.shape[:-1], n_shards, chunk)
+  elif n_shards % current_total == 0:
+    chunk = 1
+    arr_reshaped = jnp.repeat(arr, n_shards // current_total, axis=-1).reshape(*arr.shape[:-1], n_shards, 1)
+  else:
+    raise ValueError(
+        f"Cannot align MoE axis of size {current_total} across n_shards={n_shards} "
+        f"(neither divisible nor an exact factor of n_shards)."
+    )
+  if chunk > target_chunk:
+    raise ValueError(f"Source MoE chunk size {chunk} exceeds target chunk size {target_chunk} (n_shards={n_shards}).")
+  pad_amount = target_chunk - chunk
+  if pad_amount > 0:
+    arr_reshaped = jnp.pad(arr_reshaped, [(0, 0)] * (arr_reshaped.ndim - 1) + [(0, pad_amount)])
+  return arr_reshaped
+
+
 @partial(jax.jit, static_argnames=("n_shards", "half_dim", "out_sharding"))
 def _concat_halves_padded_per_shard(wi_0, wi_1, n_shards, half_dim, out_sharding):
   """Returns [wi_0 | wi_1] along the last axis, each half zero-padded to `half_dim` at the tail of each shard."""
 
   def _pad(arr):
-    chunk = arr.shape[-1] // n_shards
-    arr = arr.reshape(*arr.shape[:-1], n_shards, chunk)
-    arr = jnp.pad(arr, [(0, 0)] * (arr.ndim - 1) + [(0, half_dim // n_shards - chunk)])
-    return arr.reshape(*arr.shape[:-2], half_dim)
+    return _pad_moe_half_per_shard(arr, half_dim, n_shards).reshape(*arr.shape[:-1], half_dim)
 
   return jax.lax.with_sharding_constraint(jnp.concatenate([_pad(wi_0), _pad(wi_1)], axis=-1), out_sharding)
 
@@ -427,15 +494,12 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree, config=None):
   """
   is_vllm_rpa = config is None or config.attention in _VLLM_FUSED_MOE_ATTENTION
 
+  def _has_pair(node, k0, k1):
+    return k0 in node and k1 in node and not isinstance(node[k0], dict) and not isinstance(node[k1], dict)
+
   def _is_fusion_site(node):
-    """A ckpt-side dict that holds wi_0/wi_1 leaf siblings — the parent of a fusion."""
-    return (
-        isinstance(node, dict)
-        and "wi_0" in node
-        and "wi_1" in node
-        and not isinstance(node["wi_0"], dict)
-        and not isinstance(node["wi_1"], dict)
-    )
+    """A ckpt-side dict holding wi_0/wi_1 and/or wi_0_scale/wi_1_scale leaf siblings."""
+    return isinstance(node, dict) and (_has_pair(node, "wi_0", "wi_1") or _has_pair(node, "wi_0_scale", "wi_1_scale"))
 
   def _key_str(key):
     if hasattr(key, "key"):
@@ -456,67 +520,61 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree, config=None):
         return None
     return node
 
-  def _maybe_fuse(path, ckpt_node):
-    if not _is_fusion_site(ckpt_node):
-      return ckpt_node
-    model_node = _lookup_model(path)
-    if not isinstance(model_node, dict) or "wi" not in model_node:
-      return ckpt_node
-
-    wi_model = model_node["wi"]
-    axis = wi_model.ndim - 1
+  def _fuse_pair(arr_0, arr_1, target_model, *, is_scale: bool = False):
+    if is_scale and target_model.ndim < 3:
+      raise ValueError(
+          f"Cannot fuse separate wi_0_scale/wi_1_scale into {target_model.ndim}D per-expert wi_scale of shape "
+          f"{target_model.shape}; use block-wise FP8 scales (weight_block_size) or prefuse_moe_weights=False."
+      )
+    if target_model.shape[-1] % 2 != 0:
+      raise ValueError(f"Fused MoE target axis must be even, got shape {target_model.shape}.")
+    axis = target_model.ndim - 1
 
     # Determine the number of shards (TP degree) along the concatenated axis
     n_shards = 1
     use_ep = False
-    wi_sharding = getattr(wi_model, "sharding", None)
-    if is_vllm_rpa and isinstance(wi_sharding, jax.sharding.NamedSharding):
-      spec = wi_sharding.spec
+    target_sharding = getattr(target_model, "sharding", None)
+    if is_vllm_rpa and isinstance(target_sharding, jax.sharding.NamedSharding):
+      spec = target_sharding.spec
       partition = spec[axis] if axis < len(spec) else None
-      n_shards = _partition_size(partition, wi_sharding.mesh)
-      use_ep = _fused_moe_kernel_uses_ep(config, wi_sharding.mesh)
+      n_shards = _partition_size(partition, target_sharding.mesh)
+      use_ep = _fused_moe_kernel_uses_ep(config, target_sharding.mesh)
 
-    # Target size for a single half (wi_0 or wi_1) AFTER padding
-    target_half_dim = wi_model.shape[-1] // 2
-
-    # Helper to pad per-shard and reshape for interleaving
-    def _pad_and_chunk(arr, target_total_size):
-      shape = arr.shape
-      current_total_size = shape[-1]
-
-      # Calculate per-shard chunk sizes
-      chunk_size = current_total_size // n_shards
-      target_chunk_size = target_total_size // n_shards
-      pad_amount = target_chunk_size - chunk_size
-
-      # Reshape to expose the per-shard chunk: (..., n_shards, chunk_size)
-      arr_reshaped = arr.reshape(*shape[:-1], n_shards, chunk_size)
-
-      # Pad each chunk individually if necessary
-      if pad_amount > 0:
-        pad_widths = [(0, 0)] * arr_reshaped.ndim
-        pad_widths[-1] = (0, pad_amount)
-        arr_reshaped = jnp.pad(arr_reshaped, pad_widths)
-
-      return arr_reshaped
+    # Target size for a single half (wi_0/wi_1 or wi_0_scale/wi_1_scale) AFTER padding
+    target_half_dim = target_model.shape[-1] // 2
 
     # Expert-parallel kernel: [gate | up] instead of the per-shard interleave below.
     if use_ep:
-      new_node = {k: v for k, v in ckpt_node.items() if k not in ("wi_0", "wi_1")}
-      new_node["wi"] = _fuse_moe_halves_concatenated(ckpt_node["wi_0"], ckpt_node["wi_1"], wi_model, n_shards)
-      return new_node
+      return _fuse_moe_halves_concatenated(arr_0, arr_1, target_model, n_shards)
 
-    # Apply per-shard padding and chunking
-    padded_chunked_wi_0 = _pad_and_chunk(ckpt_node["wi_0"], target_half_dim)
-    padded_chunked_wi_1 = _pad_and_chunk(ckpt_node["wi_1"], target_half_dim)
+    # Apply per-shard padding and chunking, then concatenate along inner chunk dim to interleave shards.
+    padded_chunked_0 = _pad_moe_half_per_shard(arr_0, target_half_dim, n_shards)
+    padded_chunked_1 = _pad_moe_half_per_shard(arr_1, target_half_dim, n_shards)
+    fused_interleaved = jnp.concatenate([padded_chunked_0, padded_chunked_1], axis=-1)
+    return fused_interleaved.reshape(*target_model.shape)
 
-    # Concatenate along the inner chunk dimension to interleave the shards
-    # Shape becomes: (..., n_shards, target_chunk_size * 2)
-    wi_interleaved = jnp.concatenate([padded_chunked_wi_0, padded_chunked_wi_1], axis=-1)
+  def _maybe_fuse(path, ckpt_node):
+    if not _is_fusion_site(ckpt_node):
+      return ckpt_node
+    model_node = _lookup_model(path)
+    if not isinstance(model_node, dict):
+      return ckpt_node
 
-    # Flatten the n_shards dimension back out to match the final model shape, drop wi_0/wi_1.
-    new_node = {k: v for k, v in ckpt_node.items() if k not in ("wi_0", "wi_1")}
-    new_node["wi"] = wi_interleaved.reshape(*wi_model.shape)
+    drop_keys = set()
+    fused_entries = {}
+    if _has_pair(ckpt_node, "wi_0", "wi_1") and "wi" in model_node:
+      drop_keys.update(("wi_0", "wi_1"))
+      fused_entries["wi"] = _fuse_pair(ckpt_node["wi_0"], ckpt_node["wi_1"], model_node["wi"])
+    if _has_pair(ckpt_node, "wi_0_scale", "wi_1_scale") and "wi_scale" in model_node:
+      drop_keys.update(("wi_0_scale", "wi_1_scale"))
+      fused_entries["wi_scale"] = _fuse_pair(
+          ckpt_node["wi_0_scale"], ckpt_node["wi_1_scale"], model_node["wi_scale"], is_scale=True
+      )
+    if not fused_entries:
+      return ckpt_node
+
+    new_node = {k: v for k, v in ckpt_node.items() if k not in drop_keys}
+    new_node.update(fused_entries)
     return new_node
 
   return jax.tree_util.tree_map_with_path(_maybe_fuse, ckpt_tree, is_leaf=_is_fusion_site)
@@ -1387,6 +1445,47 @@ def _resolve_pretrained_restore_checkpointer_and_metadata(
 
 
 # pylint: disable=too-many-positional-arguments
+def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx, use_value_wrapper=True):
+  """Splits fused `wi` / 3D `wi_scale` targets back into `wi_0`/`wi_1` (+ scales) for unfused Orbax restore."""
+  if not hasattr(target, "items") or not hasattr(meta_tree, "items"):
+    return target
+  new_target = {}
+  for k, v in target.items():
+    if k == "wi" and "wi" not in meta_tree and "wi_0" in meta_tree and "wi_1" in meta_tree:
+      arr = v if (not is_nnx or not use_value_wrapper) else v["value"]
+      half_dim = arr.shape[-1] // 2
+      half_spec = jax.ShapeDtypeStruct(shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding)
+      if not is_nnx or not use_value_wrapper:
+        new_target["wi_0"] = half_spec
+        new_target["wi_1"] = half_spec
+      else:
+        new_target["wi_0"] = {"value": half_spec}
+        new_target["wi_1"] = {"value": half_spec}
+    elif k == "wi_scale" and "wi_scale" not in meta_tree and "wi_0_scale" in meta_tree and "wi_1_scale" in meta_tree:
+      arr = v if (not is_nnx or not use_value_wrapper) else v["value"]
+      if arr.ndim < 3:
+        raise ValueError(
+            f"Cannot split 1D/2D per-expert wi_scale (shape={arr.shape}) into wi_0_scale/wi_1_scale "
+            "for prefuse_moe_weights=True."
+        )
+      half_dim = arr.shape[-1] // 2
+      half_spec = jax.ShapeDtypeStruct(shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding)
+      if not is_nnx or not use_value_wrapper:
+        new_target["wi_0_scale"] = half_spec
+        new_target["wi_1_scale"] = half_spec
+      else:
+        new_target["wi_0_scale"] = {"value": half_spec}
+        new_target["wi_1_scale"] = {"value": half_spec}
+    else:
+      new_target[k] = _adjust_target_for_moe_fusion(
+          v,
+          meta_tree.get(k, {}),
+          is_nnx,
+          use_value_wrapper=use_value_wrapper,
+      )
+  return new_target
+
+
 def from_pretrained(
     config,
     mesh=None,
@@ -1515,44 +1614,6 @@ def from_pretrained(
             f"No valid Orbax checkpoint found at '{config.load_parameters_path}'. "
             "Please check your load_parameters_path."
         )
-
-      def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx, use_value_wrapper=True):
-        if not hasattr(target, "items") or not hasattr(meta_tree, "items"):
-          return target
-        new_target = {}
-        for k, v in target.items():
-          if k == "wi" and "wi" not in meta_tree and "wi_0" in meta_tree and "wi_1" in meta_tree:
-            if not is_nnx or not use_value_wrapper:
-              arr = v
-              half_dim = arr.shape[-1] // 2
-              new_target["wi_0"] = jax.ShapeDtypeStruct(
-                  shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-              )
-              new_target["wi_1"] = jax.ShapeDtypeStruct(
-                  shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-              )
-            else:
-              arr = v["value"]
-              half_dim = arr.shape[-1] // 2
-              new_target["wi_0"] = {
-                  "value": jax.ShapeDtypeStruct(
-                      shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-                  )
-              }
-              new_target["wi_1"] = {
-                  "value": jax.ShapeDtypeStruct(
-                      shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-                  )
-              }
-          else:
-            new_target[k] = _adjust_target_for_moe_fusion(
-                v,
-                meta_tree.get(k, {}),
-                is_nnx,
-                use_value_wrapper=use_value_wrapper,
-            )
-
-        return new_target
 
       # Filter out transient runtime variables and rngs from NNX state before constructing target_for_restore.
       # Checkpoints on disk only store persistent weight-like parameters. If we pass the full

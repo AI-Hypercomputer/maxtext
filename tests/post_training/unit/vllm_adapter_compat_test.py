@@ -49,16 +49,19 @@ def _fake_reciprocal(x, *, approx=False):
 class PatchPallasTpuReciprocalTest(unittest.TestCase):
   """Tests for `patch_pallas_tpu_reciprocal`."""
 
+  _PATCHED_ATTRS = ("reciprocal", "DeviceIdType", "semaphore_signal", "semaphore_wait", "annotate")
+
   def setUp(self):
     super().setUp()
-    # The patch mutates the shared `jax.experimental.pallas.tpu` module, so restore it after each test.
-    original = vars(pltpu).get("reciprocal", _MISSING)
+    # The patch mutates the shared `jax.experimental.pallas.tpu` module, so restore all patched attrs after each test.
+    originals = {attr: vars(pltpu).get(attr, _MISSING) for attr in self._PATCHED_ATTRS}
 
     def restore():
-      if original is _MISSING:
-        vars(pltpu).pop("reciprocal", None)
-      else:
-        pltpu.reciprocal = original
+      for attr, original in originals.items():
+        if original is _MISSING:
+          vars(pltpu).pop(attr, None)
+        else:
+          setattr(pltpu, attr, original)
 
     self.addCleanup(restore)
 
@@ -75,6 +78,32 @@ class PatchPallasTpuReciprocalTest(unittest.TestCase):
     pltpu.reciprocal = existing
     adapter.patch_pallas_tpu_reciprocal()
     self.assertIs(pltpu.reciprocal, existing)
+
+  def test_aliases_pallas_tpu_helpers_and_noop_annotate(self):
+    """Aliases DeviceIdType/semaphore_signal/semaphore_wait from `pl` and adds a no-op `annotate` when absent."""
+    fake_pltpu = types.ModuleType("fake_pltpu")
+    fake_pl = types.ModuleType("fake_pl")
+    fake_pl.reciprocal = _fake_reciprocal
+    fake_pl.DeviceIdType = object()
+    fake_pl.semaphore_signal = object()
+    fake_pl.semaphore_wait = object()
+    with mock.patch.object(adapter, "pltpu", fake_pltpu), mock.patch.object(adapter, "pl", fake_pl):
+      adapter.patch_pallas_tpu_reciprocal()
+    self.assertIs(fake_pltpu.reciprocal, fake_pl.reciprocal)
+    self.assertIs(fake_pltpu.DeviceIdType, fake_pl.DeviceIdType)
+    self.assertIs(fake_pltpu.semaphore_signal, fake_pl.semaphore_signal)
+    self.assertIs(fake_pltpu.semaphore_wait, fake_pl.semaphore_wait)
+    sentinel = object()
+    self.assertIs(fake_pltpu.annotate(sentinel, some_flag=True), sentinel)
+
+  def test_keeps_existing_pallas_tpu_helpers_and_annotate(self):
+    """Existing JAX >= 0.11.2 attributes on `pltpu` must not be overwritten."""
+    existing = {attr: object() for attr in ("DeviceIdType", "semaphore_signal", "semaphore_wait", "annotate")}
+    for attr, obj in existing.items():
+      setattr(pltpu, attr, obj)
+    adapter.patch_pallas_tpu_reciprocal()
+    for attr, obj in existing.items():
+      self.assertIs(getattr(pltpu, attr), obj)
 
   def test_reciprocal_runs_in_pallas_kernel(self):
     """`pltpu.reciprocal(x, approx=True)`, as called by tpu-inference kernels, traces and runs."""
