@@ -81,9 +81,11 @@ jobs:
           if mode == "release_candidate":
               pre_img = f"us-docker.pkg.dev/{project}/maxtext-images/tpu_pre_training:{sha}"
               post_img = f"us-docker.pkg.dev/{project}/maxtext-images/tpu_post_training:{sha}"
+              gpu_img = f"us-docker.pkg.dev/{project}/maxtext-images/gpu_pre_training:{sha}"
           else:
               pre_img = f"us-docker.pkg.dev/{project}/maxtext-images/maxtext_jax_{mode}:{run_id}"
               post_img = f"us-docker.pkg.dev/{project}/maxtext-images/maxtext_post_training_{mode}:{run_id}"
+              gpu_img = f"us-docker.pkg.dev/{project}/maxtext-images/maxtext_gpu_jax_{mode}:amd64-{run_id}"
           # Each pipeline triggers the suites for the images it built: the TPU
           # pipelines send TPU scopes, the GPU pipeline sends gpu-pre-training.
           tpu_scopes = ("tpu", "tpu-pre-training", "tpu-post-training")
@@ -97,9 +99,8 @@ jobs:
           if test_scope in tpu_scopes + ("all",):
               docker_images["tpu_pre_training"] = pre_img
               docker_images["tpu_post_training"] = post_img
-          # Release candidates have no GPU image yet.
-          if test_scope in ("all", "gpu-pre-training") and mode != "release_candidate":
-              docker_images["gpu_pre_training"] = f"us-docker.pkg.dev/{project}/maxtext-images/maxtext_gpu_jax_{mode}:amd64-{run_id}"
+          if test_scope in ("all", "gpu-pre-training"):
+              docker_images["gpu_pre_training"] = gpu_img
           now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           print(json.dumps({
               "dag_run_id": f"auto_gha__{run_id}__{now}",
