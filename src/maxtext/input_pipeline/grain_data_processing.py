@@ -25,12 +25,14 @@ import math
 from pathlib import Path
 import re
 import sys
+import time
 import zlib
 
 from etils import epath
 import ml_collections
 
 import jax
+from jax.experimental import multihost_utils
 import numpy as np
 
 import grain.python as grain
@@ -172,8 +174,8 @@ class _ColocatedArrayRecordDatasetLoader:
 
   def __init__(
       self,
-      get_ds_fn,
-      data_file_pattern: str | None,
+      get_ds_fn=None,
+      data_file_pattern: str | None = None,
       mixture_config_path: str | None = None,
       hf_access_token: str | None = None,
       max_workers: int = 1,
@@ -212,15 +214,15 @@ class _ColocatedArrayRecordDatasetLoader:
     files_digest = zlib.crc32(digest_payload.encode("utf-8"))
     return len(self._unique_files), len(unique_patterns), files_digest, local_counts
 
-  def set_shard_counts(self, counts: Sequence[int]) -> None:
-    """Builds per-pattern `_FileInstruction`s from combined shard counts."""
+  def set_shard_counts(self, counts: Sequence[int]) -> dict[str, tuple[_FileInstruction, ...]] | None:
+    """Builds and returns per-pattern `_FileInstruction`s from combined shard counts."""
     if self._files_per_pattern is None:
       raise RuntimeError("count_local_shards must be called before set_shard_counts.")
     if len(counts) != len(self._unique_files):
       raise ValueError(f"Expected {len(self._unique_files)} shard counts, got {len(counts)}.")
     if not self._files_per_pattern:
       self._file_instructions = None
-      return
+      return None
     _ARRAYRECORD_RECORD_COUNTS.update((filename, int(count)) for filename, count in zip(self._unique_files, counts))
     instruction_by_file = {
         filename: _FileInstruction(filename, 0, int(count), int(count))
@@ -230,10 +232,121 @@ class _ColocatedArrayRecordDatasetLoader:
         pattern: tuple(instruction_by_file[filename] for filename in files)
         for pattern, files in self._files_per_pattern.items()
     }
+    return self._file_instructions
 
   def __call__(self, **kwargs):
     """Invokes the wrapped dataset function with resolved file instructions."""
+    if self._get_ds_fn is None:
+      raise RuntimeError("get_ds_fn must be provided to call _ColocatedArrayRecordDatasetLoader.")
     return self._get_ds_fn(file_instructions=self._file_instructions, **kwargs)
+
+
+# Status column of the first exchange in `resolve_arrayrecord_file_instructions`.
+_COUNT_OK, _COUNT_NOT_LOADING, _COUNT_FAILED = 1, 0, -1
+
+
+def _allgather_int64_rows(row: np.ndarray) -> np.ndarray:
+  """Gathers one int64 row from every process; returns int64 `[process_count, len(row)]`."""
+  gathered = multihost_utils.process_allgather(multihost_dataloading.pack_int64_rows(row))
+  return multihost_dataloading.unpack_int64_rows(gathered)
+
+
+def resolve_arrayrecord_file_instructions(
+    data_file_pattern: str | None,
+    process_indices: Sequence[int],
+    *,
+    mixture_config_path: str | None = None,
+    hf_access_token: str | None = None,
+    max_workers: int = 1,
+) -> dict[str, tuple[_FileInstruction, ...]] | None:
+  """Counts ArrayRecord records once across the data-loading processes and shares the counts.
+
+  Without this, `grain.ArrayRecordDataSource` opens every file on every data-loading process to read its record
+  count before the data is split between them. Here loading process `h` of `process_indices` lists the files and
+  counts only `files[h::len(process_indices)]`, and the counts are exchanged with two `process_allgather` calls.
+
+  It is a collective: every process must call it, in the same order, also the ones that do not load data. Those
+  never list or open dataset files. A failure on any process makes every process raise, so no process is left
+  waiting in a collective.
+
+  Args:
+    data_file_pattern: `grain_train_files` or `grain_eval_files`, possibly a `pattern,weight;...` mixture.
+    process_indices: The processes that load data.
+    mixture_config_path: Optional mixture JSON, read only by loading processes.
+    hf_access_token: Token for `hf://` patterns.
+    max_workers: Threads for listing and counting.
+
+  Returns:
+    Per-pattern `_FileInstruction`s on loading processes, for `get_datasets(file_instructions=...)`; `None` on
+    other processes, and on every process when there is no pattern.
+
+  Raises:
+    ValueError: On every process, if a loading process failed to list or count, or the loading processes saw
+      different file lists.
+  """
+  start = time.perf_counter()
+  # Every process must see the same loading processes in the same order to agree on who counts which files.
+  loaders = sorted(set(process_indices))
+  if not loaders:
+    return None
+  process = jax.process_index()
+  loading = process in loaders
+  shard_count = len(loaders)
+  shard_index = loaders.index(process) if loading else -1
+  loader = _ColocatedArrayRecordDatasetLoader(
+      data_file_pattern=data_file_pattern,
+      mixture_config_path=mixture_config_path,
+      hf_access_token=hf_access_token,
+      max_workers=max_workers,
+  )
+
+  error = None
+  meta = np.full(6, -1, dtype=np.int64)
+  local_counts: list[int] = []
+  if loading:
+    try:
+      num_files, num_patterns, files_digest, local_counts = loader.count_local_shards(shard_index, shard_count)
+      meta[:] = (_COUNT_OK, num_files, num_patterns, files_digest, shard_index, shard_count)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      # Raised below, after the exchange, so that the other processes do not wait for this one.
+      error = e
+      meta[0] = _COUNT_FAILED
+  else:
+    meta[0] = _COUNT_NOT_LOADING
+
+  metas = _allgather_int64_rows(meta)
+  failed = [p for p, row in enumerate(metas) if row[0] == _COUNT_FAILED]
+  if failed:
+    raise ValueError(f"ArrayRecord shard counting failed on process(es) {failed}.") from error
+  ok_rows = metas[:, 0] == _COUNT_OK
+  loading_metas = metas[ok_rows]
+  if len(loading_metas) == 0:
+    return None
+  if not (np.all(loading_metas[:, 1] == loading_metas[0, 1]) and np.all(loading_metas[:, 3] == loading_metas[0, 3])):
+    raise ValueError("Loading hosts resolved inconsistent shard file lists.")
+  # The second exchange sizes its rows by the host count, so hosts that disagree on it cannot take part.
+  if np.any(loading_metas[:, 5] != loading_metas[0, 5]):
+    raise ValueError(f"Loading hosts reported different host counts: {sorted(set(loading_metas[:, 5].tolist()))}.")
+  num_files = int(loading_metas[0, 1])
+  if num_files == 0:
+    return None
+
+  max_local = -(-num_files // shard_count)
+  row = np.full(5 + max_local, -1, dtype=np.int64)
+  if loading:
+    row[:5] = meta[1:]
+    row[5 : 5 + len(local_counts)] = local_counts
+  rows = _allgather_int64_rows(row)[ok_rows]
+  counts, num_patterns = multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
+  if not loading:
+    return None
+  file_instructions = loader.set_shard_counts(counts.tolist())
+  if shard_index == 0:
+    max_logging.log(
+        f"Counted {int(counts.sum())} records across {num_files} files ({num_patterns} pattern(s))"
+        f" across {shard_count} loading hosts in {time.perf_counter() - start:.1f}s"
+    )
+  return file_instructions
 
 
 def _apply_mapdataset_transforms(
@@ -1325,12 +1438,27 @@ def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, 
   )
 
 
+def _check_file_instructions(config, file_instructions) -> None:
+  """Rejects pre-resolved ArrayRecord counts where the colocated hosts resolve their own."""
+  if file_instructions is not None and config.colocated_python_data_input:
+    raise ValueError(
+        "file_instructions are not supported with colocated_python_data_input=True: the colocated hosts count the"
+        " ArrayRecord records themselves."
+    )
+
+
 def make_grain_train_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
     process_indices,
+    file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None,
 ):
-  """Load, preprocess dataset and return iterators"""
+  """Load, preprocess dataset and return iterators
+
+  `file_instructions` are ArrayRecord record counts from `resolve_arrayrecord_file_instructions`, so that the data
+  source does not open every file to count its records.
+  """
+  _check_file_instructions(config, file_instructions)
   assert (
       config.global_batch_size_to_load % global_mesh.size == 0
   ), "Batch size should be divisible by number of global devices."
@@ -1394,6 +1522,8 @@ def make_grain_train_iterator(
       elastic_num_shards=elastic_num_shards,
       elastic_auto_slice_counts=elastic_auto_slice_counts,
   )
+  if file_instructions is not None:
+    get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
   preprocessing_fn_kwargs = {
       "config": config,
@@ -1492,8 +1622,13 @@ def make_grain_eval_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
     process_indices,
+    file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None,
 ):
-  """Load, preprocess dataset and return iterators"""
+  """Load, preprocess dataset and return iterators
+
+  `file_instructions` are as in `make_grain_train_iterator`.
+  """
+  _check_file_instructions(config, file_instructions)
   assert (
       config.global_batch_size_to_load_eval % global_mesh.size == 0
   ), "Batch size should be divisible by number of global devices."
@@ -1551,6 +1686,8 @@ def make_grain_eval_iterator(
       dataset_config=dataset_config,
       split="eval",
   )
+  if file_instructions is not None:
+    get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
   eval_preprocessing_fn_kwargs = {
       "config": config,
