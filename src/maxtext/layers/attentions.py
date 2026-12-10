@@ -214,6 +214,8 @@ class Attention(nnx.Module):
       partial_rotary_factor: float | None = None,
       share_kv_layer: bool = False,
       defer_qk_norm_grad_allreduce: bool = False,
+      qk_norm_scale_in_fp32: bool = False,
+      sinks_dtype: DType | None = None,
       rngs: nnx.Rngs | None = None,
   ):
     """Initializes the Attention module.
@@ -288,6 +290,8 @@ class Attention(nnx.Module):
     self.ragged_block_size = ragged_block_size
     self.use_qk_norm = use_qk_norm
     self.defer_qk_norm_grad_allreduce = defer_qk_norm_grad_allreduce
+    self.qk_norm_scale_in_fp32 = qk_norm_scale_in_fp32
+    self.sinks_dtype = sinks_dtype
     self.query_pre_attn_scalar = query_pre_attn_scalar
     self.use_bias_in_projections = use_bias_in_projections
     self.share_kv_projections = share_kv_projections
@@ -369,7 +373,7 @@ class Attention(nnx.Module):
 
     if self.config.attention_sink:
       self.sinks = nnx.Param(
-          default_bias_init(self.rngs.params(), (self.config.num_query_heads,), self.weight_dtype),
+          default_bias_init(self.rngs.params(), (self.config.num_query_heads,), self.sinks_dtype or self.weight_dtype),
           out_sharding=(None,),
       )
     else:
@@ -397,6 +401,7 @@ class Attention(nnx.Module):
           epsilon=self.config.normalization_layer_epsilon,
           kernel_axes=("norm",),
           with_scale=with_scale,
+          scale_in_fp32=self.qk_norm_scale_in_fp32,
           rngs=self.rngs,
       )
       if self.share_kv_layer:
@@ -410,6 +415,7 @@ class Attention(nnx.Module):
             epsilon=self.config.normalization_layer_epsilon,
             kernel_axes=("norm",),
             with_scale=with_scale,
+            scale_in_fp32=self.qk_norm_scale_in_fp32,
             rngs=self.rngs,
         )
     elif self.is_qwen3_hybrid:
@@ -1361,6 +1367,8 @@ class Attention(nnx.Module):
         or not self.key_norm.with_scale
         or self.query_norm.scale_offset != 0.0
         or self.key_norm.scale_offset != 0.0
+        or self.query_norm.scale_in_fp32
+        or self.key_norm.scale_in_fp32
         or self.query_norm.epsilon != self.key_norm.epsilon
         or type(self.rotary_embedding) is not RotaryEmbedding  # pylint: disable=unidiomatic-typecheck
         or getattr(self.rotary_embedding, "rope_linear_scaling_factor", 1.0) != 1.0

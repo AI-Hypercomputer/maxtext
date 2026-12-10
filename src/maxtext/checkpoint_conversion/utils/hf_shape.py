@@ -2021,7 +2021,66 @@ def DEEPSEEK_V41_HF_WEIGHTS_TO_SHAPE(config):
   return mapping
 
 
+def FLINT_HF_WEIGHTS_TO_SHAPE(config):
+  """Returns HuggingFace weight name -> expected tensor shape mapping for RecursiveSI/flint-v1.1."""
+  hidden_size = config["hidden_size"]
+  vocab_size = config["vocab_size"]
+  num_layers = config["num_hidden_layers"]
+  num_heads = config["num_attention_heads"]
+  num_kv_heads = config["num_key_value_heads"]
+  head_dim = config.get("head_dim", hidden_size // num_heads)
+  intermediate_size = config["intermediate_size"]
+  moe_intermediate_size = config["moe_intermediate_size"]
+  shared_intermediate_size = config.get("shared_expert_intermediate_size", 2 * moe_intermediate_size)
+  num_experts = config["num_experts"]
+  mlp_only_layers = set(config.get("mlp_only_layers", [0, 1]))
+
+  mapping = {
+      "model.embed_tokens.weight": [vocab_size, hidden_size],
+      "model.norm.weight": [hidden_size],
+      "lm_head.weight": [vocab_size, hidden_size],
+  }
+  for layer_idx in range(num_layers):
+    pfx = f"model.layers.{layer_idx}"
+    mapping.update(
+        {
+            f"{pfx}.input_layernorm.weight": [hidden_size],
+            f"{pfx}.post_attention_layernorm.weight": [hidden_size],
+            f"{pfx}.self_attn.q_proj.weight": [num_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.k_proj.weight": [num_kv_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.v_proj.weight": [num_kv_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.o_proj.weight": [hidden_size, num_heads * head_dim],
+            f"{pfx}.self_attn.q_norm.weight": [head_dim],
+            f"{pfx}.self_attn.k_norm.weight": [head_dim],
+            f"{pfx}.self_attn.softmax_offset": [num_heads],
+        }
+    )
+    if layer_idx in mlp_only_layers:
+      mapping.update(
+          {
+              f"{pfx}.mlp.gate_proj.weight": [intermediate_size, hidden_size],
+              f"{pfx}.mlp.up_proj.weight": [intermediate_size, hidden_size],
+              f"{pfx}.mlp.down_proj.weight": [hidden_size, intermediate_size],
+          }
+      )
+    else:
+      mapping.update(
+          {
+              f"{pfx}.mlp.gate.weight": [num_experts, hidden_size],
+              f"{pfx}.mlp.shared_expert.gate_proj.weight": [shared_intermediate_size, hidden_size],
+              f"{pfx}.mlp.shared_expert.up_proj.weight": [shared_intermediate_size, hidden_size],
+              f"{pfx}.mlp.shared_expert.down_proj.weight": [hidden_size, shared_intermediate_size],
+          }
+      )
+      for exp_idx in range(num_experts):
+        mapping[f"{pfx}.mlp.experts.{exp_idx}.gate_proj.weight"] = [moe_intermediate_size, hidden_size]
+        mapping[f"{pfx}.mlp.experts.{exp_idx}.up_proj.weight"] = [moe_intermediate_size, hidden_size]
+        mapping[f"{pfx}.mlp.experts.{exp_idx}.down_proj.weight"] = [hidden_size, moe_intermediate_size]
+  return mapping
+
+
 HF_SHAPE = {
+    "flint-v1.1": FLINT_HF_WEIGHTS_TO_SHAPE,
     "gemma2-2b": GEMMA2_HF_WEIGHTS_TO_SHAPE,
     "gemma2-9b": GEMMA2_HF_WEIGHTS_TO_SHAPE,
     "gemma2-27b": GEMMA2_HF_WEIGHTS_TO_SHAPE,

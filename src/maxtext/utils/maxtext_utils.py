@@ -490,6 +490,45 @@ def calculate_mixed_attention_model_tflops_training_per_device(
   return attention_tflops, learnable_weight_tflops
 
 
+def calculate_flint_tflops_training_per_device(
+    config, total_ffn_flops_all_layers, qkv_flops, projection_flops, embedding_flops
+):
+  """Calculate training TFLOPs for Flint (`DecoderBlockType.FLINT`) with asymmetric global/local layers."""
+  num_layers = config.num_decoder_layers
+  cycle = config.inhomogeneous_layer_cycle_interval
+  num_global_layers = sum(
+      1
+      for i in range(num_layers)
+      if i < config.first_num_dense_layers
+      or i == num_layers - 1
+      or cycle <= 0
+      or (i - config.first_num_dense_layers) % cycle == cycle - 1
+  )
+  num_local_layers = num_layers - num_global_layers
+
+  global_multiplier = 4 if _is_full_attention(config) else 2
+  global_attention_flops_per_layer = (
+      global_multiplier
+      * config.per_device_batch_size
+      * config.max_target_length**2
+      * config.num_query_heads
+      * config.head_dim
+  )
+  window = min(config.sliding_window_size, config.max_target_length)
+  local_causal_flops_per_layer = (
+      4
+      * config.per_device_batch_size
+      * (config.max_target_length * window - 0.5 * window**2)
+      * config.num_query_heads
+      * config.head_dim
+  )
+  attention_flops = num_global_layers * global_attention_flops_per_layer + num_local_layers * local_causal_flops_per_layer
+  attention_tflops = attention_flops * 3 / 10**12
+  total_learnable_flops = total_ffn_flops_all_layers + (qkv_flops + projection_flops) * num_layers + embedding_flops
+  learnable_weight_tflops = total_learnable_flops * 3 / 10**12
+  return attention_tflops, learnable_weight_tflops
+
+
 def calculate_gemma4_tflops_training_per_device(
     config, total_ffn_flops_all_layers, embedding_flops, attention_pattern_length
 ):
@@ -898,9 +937,10 @@ def get_dense_moe_layers(config):
       DecoderBlockType.HY4,
       DecoderBlockType.GLM5,
       DecoderBlockType.MUSE_SPARK,
+      DecoderBlockType.FLINT,
   ):
-    num_dense_layers = config.first_num_dense_layers
-    num_moe_layers = config.num_decoder_layers - config.first_num_dense_layers
+    num_dense_layers = min(config.num_decoder_layers, config.first_num_dense_layers)
+    num_moe_layers = config.num_decoder_layers - num_dense_layers
     return num_dense_layers, num_moe_layers
   elif config.decoder_block == DecoderBlockType.LLAMA4:
     num_moe_layers = config.num_decoder_layers // config.interleave_moe_layer_step
@@ -1669,6 +1709,7 @@ def calculate_tflops_training_per_device(config, log=True):
         DecoderBlockType.DEEPSEEK4,
         DecoderBlockType.HY4,
         DecoderBlockType.DEEPSEEK41,
+        DecoderBlockType.FLINT,
     ):
       total_ffn_flops = calculate_routed_and_shared_ffn_tflops_per_device(config)
       is_ffn_flops_already_total = True
@@ -1767,6 +1808,10 @@ def calculate_tflops_training_per_device(config, log=True):
     attention_tflops, learnable_weight_tflops = calculate_hy4_tflops_training_per_device(
         config, total_ffn_flops_all_layers, embedding_flops
     )
+  elif config.decoder_block == DecoderBlockType.FLINT:
+    attention_tflops, learnable_weight_tflops = calculate_flint_tflops_training_per_device(
+        config, total_ffn_flops_all_layers, qkv_flops, projection_flops, embedding_flops
+    )
   elif config.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5):
     learnable_weight_tflops = (
         (total_ffn_flops_all_layers + (qkv_flops + projection_flops) * config.num_decoder_layers + embedding_flops)
@@ -1843,6 +1888,7 @@ def calculate_tflops_training_per_device(config, log=True):
           DecoderBlockType.LLAMA4,
           DecoderBlockType.QWEN3_NEXT,
           DecoderBlockType.GEMMA4,
+          DecoderBlockType.FLINT,
       ):
         shared_flops = (
             calculate_ffn_mamtul_tflops_per_device(config, get_shared_expert_mlp_dim(config)) * config.shared_experts

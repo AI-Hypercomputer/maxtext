@@ -2985,6 +2985,7 @@ class RoutedMoE(nnx.Module):
         ctypes.DecoderBlockType.MING,
         ctypes.DecoderBlockType.HY4,
         ctypes.DecoderBlockType.GLM5,
+        ctypes.DecoderBlockType.FLINT,
     ) or (
         decoder_block == ctypes.DecoderBlockType.KIMI_LINEAR and model_name.startswith(DEEPSEEK_V3_ROUTING_MODEL_PREFIXES)
     ):

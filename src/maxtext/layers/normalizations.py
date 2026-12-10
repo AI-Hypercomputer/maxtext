@@ -252,6 +252,7 @@ class RMSNorm(nnx.Module):
       parameter_memory_host_offload: bool = False,
       scale_offset: float = 0.0,
       with_scale: bool = True,
+      scale_in_fp32: bool = False,
       mesh: Any = None,
       defer_scale_grad_allreduce: bool = False,
       *,
@@ -267,6 +268,7 @@ class RMSNorm(nnx.Module):
     self.parameter_memory_host_offload = parameter_memory_host_offload
     self.scale_offset = scale_offset
     self.with_scale = with_scale
+    self.scale_in_fp32 = scale_in_fp32
     self.mesh = mesh
     self.defer_scale_grad_allreduce = defer_scale_grad_allreduce
     if self.with_scale:
@@ -307,10 +309,12 @@ class RMSNorm(nnx.Module):
           or self.shard_mode != ShardMode.AUTO
           or x.ndim != 3
           or self.scale_offset != 0.0
+          or self.scale_in_fp32
           or out_sharding is not None
       ):
         raise ValueError(
-            "defer_scale_grad_allreduce requires 3D inputs, ShardMode.AUTO, scale_offset==0.0, and out_sharding is None"
+            "defer_scale_grad_allreduce requires 3D inputs, ShardMode.AUTO, scale_offset==0.0, scale_in_fp32==False,"
+            " and out_sharding is None"
         )
       rules = maxtext_sharding.get_logical_axis_rules()
       norm_axes = maxtext_sharding.logical_to_mesh_axes(("norm",), self.mesh, rules=rules) if rules else ()
@@ -348,7 +352,7 @@ class RMSNorm(nnx.Module):
     if self.shard_mode == ShardMode.EXPLICIT:
       effective_scale = align_scale_with_normalized_axis(effective_scale, y)
 
-    if self.scale_offset != 0.0:
+    if self.scale_offset != 0.0 or self.scale_in_fp32:
       normed_fp32 = x * lax.rsqrt(mean2 + self.epsilon)
       y = jnp.einsum("...k,k->...k", normed_fp32, effective_scale, out_sharding=out_sharding)
       return jnp.asarray(y, self.dtype)

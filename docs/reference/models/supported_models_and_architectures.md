@@ -76,6 +76,11 @@ MaxText is an open-source, high-performance LLM framework written in Python/JAX.
 - **Variants**: GLM-5.1 (`glm5.1-744b`, 744B), GLM-5.2 (`glm5.2-744b`, 744B)
 - **Notes**: 78 layers (3 dense + 75 MoE with 256 routed + 1 shared expert, top-8 sigmoid routing with loss-free `MoEBiasVar`); Multi-Head Latent Attention (MLA) with Dynamic Sparse Attention (DSA) Lightning Indexer; Cross-Layer IndexShare (`use_index_share`, `index_share_pattern`, `prune_shared_indexers` in GLM-5.2); interleaved RoPE up to 202K (GLM-5.1) and 1M (GLM-5.2) context.
 
+### Flint
+
+- **Variants**: Flint 1.1 (`flint-v1.1`, 39.8B total / ~2.5B active)
+- **Notes**: 49 layers (2 dense Full+NoPE prefix + 11×4 scanned MoE cycles `[SWA+RoPE, SWA+RoPE, SWA+RoPE, Full+NoPE]` + 3-layer MoE tail `[SWA+RoPE, SWA+RoPE, Full+NoPE]`); 32Q/4KV GQA with per-head QK RMSNorm and learned attention sinks (`softmax_offset`), `sliding_window_size=513`; 256 routed experts (top-6 sigmoid with renorm) + always-active ungated shared expert.
+
 ## Parallelism building blocks
 
 MaxText supports a wide range of parallelism strategies for scaling training and inference across TPUs and GPUs:
@@ -115,6 +120,7 @@ The following summarizes observed runtime efficiency and scaling behaviors of Ma
   - **GPT-OSS**: [Guide](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/gpt_oss/run_gpt_oss.md) | [GPT-OSS Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/gpt_oss.py)
   - **Kimi**: [Guide](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/kimi/Run_Kimi.md) | [K2 reuses DeepSeek Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/deepseek.py)
   - **GLM**: [Model Card](glm5.md) | [GLM5 Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/glm5.py) | [E2E Conversion Script](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/glm5/glm5.2-744b/1_test_glm5.sh) | [E2E TPU Script](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/glm5/glm5.2-744b/2_test_glm5.sh)
+  - **Flint**: [Flint Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/flint.py) | [Flint 1.1 Config](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/flint-v1.1.yml)
 
 - **Technical Explanations:**
 

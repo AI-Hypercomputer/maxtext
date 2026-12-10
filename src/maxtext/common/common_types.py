@@ -224,6 +224,7 @@ class DecoderBlockType(enum.Enum):
   KIMI_LINEAR = "kimi_linear"
   GLM5 = "glm5"
   MUSE_SPARK = "muse_spark"
+  FLINT = "flint"
 
 
 class VisionEncoderBlockType(enum.Enum):

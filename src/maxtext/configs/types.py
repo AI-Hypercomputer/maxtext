@@ -272,6 +272,7 @@ ModelName = Literal[
     "ming-3.0-audio-tiny-talker",
     "hy4-preview",
     "muse-spark-816b-a42b",
+    "flint-v1.1",
 ]
 
 
@@ -5822,6 +5823,7 @@ FORCED_ROUTING_SUPPORTED_DECODER_BLOCKS = (
     DecoderBlockType.GEMMA4,
     DecoderBlockType.MUSE_SPARK,
     DecoderBlockType.DEEPSEEK41,
+    DecoderBlockType.FLINT,
 )
 
 
@@ -8624,6 +8626,8 @@ class MaxTextConfig(
     if self.using_pipeline_parallelism:
       if self.decoder_block == DecoderBlockType.MUSE_SPARK:
         raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
+      if self.decoder_block == DecoderBlockType.FLINT:
+        raise ValueError("flint does not support pipeline parallelism; do not enable pipeline parallelism.")
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
       if self.num_pipeline_repeats == -1:
         num_pipeline_repeats, remainder = divmod(
@@ -9473,6 +9477,7 @@ class MaxTextConfig(
           "gemma4",
           "gemma4_small",
           "hy4",
+          "flint",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(
@@ -10694,6 +10699,10 @@ class RLConfig(
       rl_shard_mode = ShardMode(self.shard_mode.lower()) if isinstance(self.shard_mode, str) else self.shard_mode
       if rl_shard_mode == ShardMode.EXPLICIT:
         raise ValueError("Decoder 'muse_spark' is not supported with 'explicit' sharding.")
+
+    if self.decoder_block == DecoderBlockType.FLINT:
+      if self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1:
+        raise ValueError("flint does not support pipeline parallelism; do not enable pipeline parallelism.")
 
     # Set tokenizer_path based on model_name if not explicitly provided.
     tokenizer_path = getattr(self, "tokenizer_path", None)

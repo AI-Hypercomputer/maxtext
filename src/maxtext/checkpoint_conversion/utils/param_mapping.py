@@ -6581,7 +6581,171 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
   return _kimi_k3_restack_scanned(hooks, layout, _kimi_k3_same_hook)
 
 
+def _flint_layout_dims(config, maxtext_config):
+  """Resolves `(n_layers, num_experts, first_num_dense, cycle)` for Flint checkpoint conversion."""
+
+  def _get(cfg, key, default=None):
+    if cfg is None:
+      return default
+    if isinstance(cfg, dict):
+      return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+  n_layers = int(
+      _get(maxtext_config, "num_decoder_layers")
+      or _get(maxtext_config, "base_num_decoder_layers")
+      or _get(config, "num_hidden_layers", 49)
+  )
+  num_experts = int(_get(maxtext_config, "num_experts") or _get(config, "num_experts", 256))
+  default_dense = len(_get(config, "mlp_only_layers", [0, 1]) or [])
+  first_num_dense = _get(maxtext_config, "first_num_dense_layers")
+  first_num_dense = int(default_dense if first_num_dense is None else first_num_dense)
+  cycle = int(_get(maxtext_config, "inhomogeneous_layer_cycle_interval") or 4)
+  return n_layers, num_experts, first_num_dense, cycle
+
+
+def FLINT_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config=None, scan_layers=False):
+  """Returns MaxText -> HuggingFace parameter mapping for RecursiveSI/flint-v1.1."""
+  n_layers, num_experts, first_num_dense, cycle = _flint_layout_dims(config, maxtext_config)
+
+  mapping = {
+      "params-token_embedder-embedding": "model.embed_tokens.weight",
+      "params-decoder-decoder_norm-scale": "model.norm.weight",
+      "params-decoder-logits_dense-kernel": "lm_head.weight",
+  }
+
+  def _add_layer(prefix: str, get_hf_key, is_moe: bool, layer_idx: int | None = None, block_indices=None):
+    mapping[f"{prefix}-pre_self_attention_layer_norm-scale"] = get_hf_key("input_layernorm.weight")
+    mapping[f"{prefix}-post_self_attention_layer_norm-scale"] = get_hf_key("post_attention_layernorm.weight")
+    mapping[f"{prefix}-self_attention-query-kernel"] = get_hf_key("self_attn.q_proj.weight")
+    mapping[f"{prefix}-self_attention-key-kernel"] = get_hf_key("self_attn.k_proj.weight")
+    mapping[f"{prefix}-self_attention-value-kernel"] = get_hf_key("self_attn.v_proj.weight")
+    mapping[f"{prefix}-self_attention-out-kernel"] = get_hf_key("self_attn.o_proj.weight")
+    mapping[f"{prefix}-self_attention-query_norm-scale"] = get_hf_key("self_attn.q_norm.weight")
+    mapping[f"{prefix}-self_attention-key_norm-scale"] = get_hf_key("self_attn.k_norm.weight")
+    mapping[f"{prefix}-self_attention-sinks"] = get_hf_key("self_attn.softmax_offset")
+
+    if not is_moe:
+      mapping[f"{prefix}-mlp-wi_0-kernel"] = get_hf_key("mlp.gate_proj.weight")
+      mapping[f"{prefix}-mlp-wi_1-kernel"] = get_hf_key("mlp.up_proj.weight")
+      mapping[f"{prefix}-mlp-wo-kernel"] = get_hf_key("mlp.down_proj.weight")
+    else:
+      mapping[f"{prefix}-moe_block-MoeBlock_0-gate-kernel"] = get_hf_key("mlp.gate.weight")
+      mapping[f"{prefix}-moe_block-shared_experts-wi_0-kernel"] = get_hf_key("mlp.shared_expert.gate_proj.weight")
+      mapping[f"{prefix}-moe_block-shared_experts-wi_1-kernel"] = get_hf_key("mlp.shared_expert.up_proj.weight")
+      mapping[f"{prefix}-moe_block-shared_experts-wo-kernel"] = get_hf_key("mlp.shared_expert.down_proj.weight")
+      if block_indices is None:
+        mapping[f"{prefix}-moe_block-MoeBlock_0-wi_0"] = [
+            f"model.layers.{layer_idx}.mlp.experts.{e}.gate_proj.weight" for e in range(num_experts)
+        ]
+        mapping[f"{prefix}-moe_block-MoeBlock_0-wi_1"] = [
+            f"model.layers.{layer_idx}.mlp.experts.{e}.up_proj.weight" for e in range(num_experts)
+        ]
+        mapping[f"{prefix}-moe_block-MoeBlock_0-wo"] = [
+            f"model.layers.{layer_idx}.mlp.experts.{e}.down_proj.weight" for e in range(num_experts)
+        ]
+      else:
+        scan_axis = int(getattr(maxtext_config, "param_scan_axis", 1) if maxtext_config is not None else 1)
+        for mt_name, hf_name in (("wi_0", "gate_proj"), ("wi_1", "up_proj"), ("wo", "down_proj")):
+          if scan_axis == 0:
+            mapping[f"{prefix}-moe_block-MoeBlock_0-{mt_name}"] = [
+                [f"model.layers.{idx}.mlp.experts.{e}.{hf_name}.weight" for e in range(num_experts)]
+                for idx in block_indices
+            ]
+          else:
+            mapping[f"{prefix}-moe_block-MoeBlock_0-{mt_name}"] = [
+                [f"model.layers.{idx}.mlp.experts.{e}.{hf_name}.weight" for idx in block_indices]
+                for e in range(num_experts)
+            ]
+
+  def _make_unrolled_hf_key_fn(layer_idx: int):
+    return lambda target: f"model.layers.{layer_idx}.{target}"
+
+  def _make_scanned_hf_key_fn(layer_indices):
+    return lambda target: [f"model.layers.{idx}.{target}" for idx in layer_indices]
+
+  num_prefix = min(n_layers, first_num_dense)
+  num_blocks = ((n_layers - num_prefix) // cycle) if (scan_layers and num_experts > 1 and cycle > 0) else 0
+
+  if not scan_layers or num_blocks == 0:
+    for i in range(n_layers):
+      _add_layer(
+          f"params-decoder-layers_{i}",
+          _make_unrolled_hf_key_fn(i),
+          is_moe=(num_experts > 1 and i >= first_num_dense),
+          layer_idx=i,
+      )
+  else:
+    for i in range(num_prefix):
+      _add_layer(f"params-decoder-layers_{i}", _make_unrolled_hf_key_fn(i), is_moe=False, layer_idx=i)
+    for j in range(cycle):
+      block_indices = [num_prefix + b * cycle + j for b in range(num_blocks)]
+      _add_layer(
+          f"params-decoder-scanned_blocks-layers_{j}",
+          _make_scanned_hf_key_fn(block_indices),
+          is_moe=True,
+          block_indices=block_indices,
+      )
+    rem_start = num_prefix + num_blocks * cycle
+    for i in range(rem_start, n_layers):
+      _add_layer(f"params-decoder-layers_{i}", _make_unrolled_hf_key_fn(i), is_moe=True, layer_idx=i)
+
+  return mapping
+
+
+def FLINT_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config=None, scan_layers=False, saving_to_hf=False):
+  """Bi-directional parameter transformation hooks for RecursiveSI/flint-v1.1.
+
+  Uses array methods (`.T` / `.reshape`) only so hooks run natively on both NumPy arrays and
+  multi-host sharded `jax.Array`s (`hf_streaming_load`). Split-half RoPE matches MaxText
+  natively, and attention scaling is applied inside `Attention`, so no RoPE permutation or
+  query scaling hook is needed.
+  """
+  n_layers, num_experts, first_num_dense, cycle = _flint_layout_dims(config, maxtext_config)
+
+  def reshape_kernel(input_tensor, target_shape=None):
+    if saving_to_hf:
+      if target_shape is not None:
+        return input_tensor.reshape(tuple(reversed(target_shape))).T
+      return input_tensor.T
+    return input_tensor.T.reshape(target_shape) if target_shape is not None else input_tensor.T
+
+  hooks = {
+      "params-decoder-logits_dense-kernel": reshape_kernel,
+  }
+
+  def _attach_layer_hooks(prefix: str, is_moe: bool):
+    for k in ("query", "key", "value", "out"):
+      hooks[f"{prefix}-self_attention-{k}-kernel"] = reshape_kernel
+    if not is_moe:
+      for k in ("wi_0", "wi_1", "wo"):
+        hooks[f"{prefix}-mlp-{k}-kernel"] = reshape_kernel
+    else:
+      hooks[f"{prefix}-moe_block-MoeBlock_0-gate-kernel"] = reshape_kernel
+      for k in ("wi_0", "wi_1", "wo"):
+        hooks[f"{prefix}-moe_block-MoeBlock_0-{k}"] = reshape_kernel
+        hooks[f"{prefix}-moe_block-shared_experts-{k}-kernel"] = reshape_kernel
+
+  num_prefix = min(n_layers, first_num_dense)
+  num_blocks = ((n_layers - num_prefix) // cycle) if (scan_layers and num_experts > 1 and cycle > 0) else 0
+
+  if not scan_layers or num_blocks == 0:
+    for i in range(n_layers):
+      _attach_layer_hooks(f"params-decoder-layers_{i}", is_moe=(num_experts > 1 and i >= first_num_dense))
+  else:
+    for i in range(num_prefix):
+      _attach_layer_hooks(f"params-decoder-layers_{i}", is_moe=False)
+    for j in range(cycle):
+      _attach_layer_hooks(f"params-decoder-scanned_blocks-layers_{j}", is_moe=True)
+    rem_start = num_prefix + num_blocks * cycle
+    for i in range(rem_start, n_layers):
+      _attach_layer_hooks(f"params-decoder-layers_{i}", is_moe=True)
+
+  return hooks
+
+
 PARAM_MAPPING = {
+    "flint-v1.1": FLINT_MAXTEXT_TO_HF_PARAM_MAPPING,
     "kimi-k3": KIMI_K3_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma2-2b": GEMMA2_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma2-9b": GEMMA2_MAXTEXT_TO_HF_PARAM_MAPPING,
@@ -6655,6 +6819,7 @@ PARAM_MAPPING = {
 
 # {maxtext model name: {maxtext weight name: bi-directional transform}}
 HOOK_FNS = {
+    "flint-v1.1": FLINT_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "kimi-k3": KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma2-2b": GEMMA2_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma2-9b": GEMMA2_MAXTEXT_TO_HF_PARAM_HOOK_FN,
