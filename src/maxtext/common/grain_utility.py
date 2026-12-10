@@ -76,6 +76,24 @@ def _elastic_iterator_of(data_iterator: Any) -> Any:
   return None
 
 
+def has_per_shard_state(iterator: Any) -> bool:
+  """Whether `iterator` is grain's `ElasticIterator` over an IterDataset (packing or a dataset mixture).
+
+  Its checkpoint is one state per virtual data shard (`get_shard_states`), which restores with any number of
+  data-loading hosts, rather than the single global position of an `ElasticIterator` over a MapDataset.
+  """
+  # Grain exports ElasticIterator (not ElasticIterDatasetIterator); of its two base iterators, only the IterDataset
+  # one has `get_shard_states`.
+  return isinstance(iterator, ElasticIterator) and hasattr(
+      type(getattr(iterator, "base_iterator", None)), "get_shard_states"
+  )
+
+
+async def _write_in_background(directory, write_fn) -> None:
+  """Runs `write_fn(path)` in a thread once Orbax has created the checkpoint `directory`."""
+  await asyncio.to_thread(write_fn, await directory.await_creation())
+
+
 class GrainCheckpointable(ocp.StatefulCheckpointable):
   """Orbax v1 `StatefulCheckpointable` for MaxText grain data iterators.
 
@@ -92,14 +110,18 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
     * **standard** grain iterator -> delegate to grain's own
       `StatefulCheckpointable` (`process_{index}-of-{count}.json`). This
       functionality is folded into grain.
-    * **ElasticIterator** -> one shared `process_0.json` (state is a single
+    * **ElasticIterator** over a MapDataset -> one shared `process_0.json` (state is a single
       global scalar; the fixed name survives a change in `jax.process_count()`).
       Lift target: grain, which owns ``ElasticIterator``.
+    * **ElasticIterator** over an IterDataset (packing, mixtures) -> grain's elastic
+      layout: each process writes one `shard_state_<k>.json` per data shard it holds,
+      and on restore reads those of the shards it holds under the new process count.
     * **list** of `(iterator, process_index, process_count)` -> explicit
       per-file write/read for a host-count change (`expansion_factor_real_data`).
       The index/count arithmetic is computed by the caller.
     * **RemoteIteratorWrapper** (Pathways colocated-python) -> if elastic, like
-      **ElasticIterator**. Otherwise each colocated host writes and reads its
+      **ElasticIterator**, with the colocated hosts writing and reading the shard states
+      when `per_shard_state`. Otherwise each colocated host writes and reads its
       own `process_{index}-of-{count}.json` in the directory Orbax passes.
   """
 
@@ -131,7 +153,17 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
       item.save_state(await directory.await_creation())
       return no_op()
 
-    # ElasticIterator state is a single global scalar shared by all shards,
+    # ElasticIterator over an IterDataset: the states of the data shards are taken now and written in the background.
+    if isinstance(item, RemoteIteratorWrapper) and item.per_shard_state:
+      item.snapshot_shard_states()  # On the colocated hosts, which also write them.
+      return _write_in_background(directory, item.write_shard_states)
+    if has_per_shard_state(item):
+      shard_texts = multihost_dataloading.shard_states_to_text(item)
+      return _write_in_background(
+          directory, lambda path: multihost_dataloading.write_shard_state_files(path, shard_texts)
+      )
+
+    # ElasticIterator state over a MapDataset is a single global scalar shared by all shards,
     # so we write one fixed `process_0.json` from process 0 only. This file
     # layout survives changes in `jax.process_count()`. The elastic
     # RemoteIteratorWrapper reports the same global position.
@@ -176,10 +208,13 @@ class GrainCheckpointable(ocp.StatefulCheckpointable):
     """Restores the wrapped iterator's state from ``directory`` (or returns a coroutine that does)."""
     item = self._item
 
-    # A non-elastic RemoteIteratorWrapper: each colocated host reads its own state file.
-    if isinstance(item, RemoteIteratorWrapper) and not item.elastic:
+    # A non-elastic or per-shard RemoteIteratorWrapper: each colocated host reads its own state files.
+    if isinstance(item, RemoteIteratorWrapper) and (not item.elastic or item.per_shard_state):
       item.restore_state(directory)
       return no_op()
+
+    if has_per_shard_state(item):
+      return asyncio.to_thread(multihost_dataloading.restore_shard_states, directory, item)
 
     # McJax and Pathways through controller cases
     # ElasticIterator (or the elastic RemoteIteratorWrapper): every process reads the same shared `process_0.json`.

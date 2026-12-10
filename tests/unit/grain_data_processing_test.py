@@ -38,6 +38,7 @@ from jax.sharding import Mesh
 from jax.experimental import mesh_utils
 
 from maxtext.configs import pyconfig
+from maxtext.common import grain_utility
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import grain_data_processing
 from maxtext.input_pipeline import input_pipeline_utils
@@ -46,6 +47,7 @@ from maxtext.input_pipeline import multihost_dataloading
 from maxtext.utils import elastic_utils
 from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT
 from maxtext.common.gcloud_stub import is_decoupled
+from orbax.checkpoint import v1 as ocp
 from tests.utils.test_helpers import get_test_base_output_directory, get_test_config_path, get_test_dataset_path
 from tests.utils.test_helpers import get_test_local_output_directory
 
@@ -888,7 +890,49 @@ class GrainArrayRecordProcessingWithMixtureConfigTest(_GrainArrayRecordSetup, Gr
 
 
 class GrainElasticEvalBatchingTest(_GrainArrayRecordSetup, unittest.TestCase):
-  """With the elastic train iterator on, the eval iterator, which is not elastic, still yields batches."""
+  """The elastic train iterator end to end, and the eval iterator, which is not elastic, next to it."""
+
+  def test_mixture_train_iterator_checkpoints_each_data_shard(self):
+    """A mixture with auto `grain_elastic_num_shards` (one per data-loading shard), saved and restored per data shard."""
+    path = self.config.grain_train_files
+    for packing in (False, True):
+      with self.subTest(packing=packing):
+        config = self._make_config(
+            grain_use_elastic_iterator=True,
+            packing=packing,
+            grain_train_files=f"{path},0.3;{path},0.7",
+            grain_worker_count=0,
+        )
+        expected_shape = (config.global_batch_size_to_load, config.max_target_length)
+        train_iters = [grain_data_processing.make_grain_train_iterator(config, self.mesh, self.process_indices)]
+        self.addCleanup(train_iters[0].close)
+        batch = next(train_iters[0])
+        self.assertEqual({k: v.shape for k, v in batch.items()}, {k: expected_shape for k in batch})
+        if packing:
+          self.assertTrue(bool(jnp.all(jnp.any(batch["targets_segmentation"] > 0, axis=1))))  # Every row holds data.
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+          ckpt = os.path.join(tmpdir, "ckpt")
+          checkpointable = grain_utility.for_save(train_iters[0], config.expansion_factor_real_data)
+          ocp.save_checkpointables(ckpt, {"iter": checkpointable})
+          state_files = [f for f in os.listdir(os.path.join(ckpt, "iter")) if f.endswith(".json")]
+          self.assertEqual(state_files, ["shard_state_0.json"])
+          train_iters.append(grain_data_processing.make_grain_train_iterator(config, self.mesh, self.process_indices))
+          self.addCleanup(train_iters[1].close)
+          restored = grain_utility.for_restore(None, 0, train_iters[1], config.expansion_factor_real_data)
+          ocp.load_checkpointables(ckpt, {"iter": restored})
+
+        # Without packing, the restored iterator continues exactly where the saved one stopped. With packing it skips
+        # ahead: before the packer emits a row it reads the record that no longer fits, the shard states count that
+        # record as read, and a restore starts with an empty packer. The packer then groups the following records
+        # into rows differently, so the restored batch is only checked to differ from the one read before the save.
+        # TODO(aireenmei): Also save each data-loading host's full iterator state (`get_state`), which restores the
+        # packer, and restore from it when the number of hosts is unchanged, so that packing continues exactly too.
+        restored_batch = next(train_iters[1])["targets"]
+        if packing:
+          self.assertFalse(np.array_equal(restored_batch, batch["targets"]))
+        else:
+          np.testing.assert_array_equal(restored_batch, next(train_iters[0])["targets"])
 
   def test_eval_iterator_is_batched_with_elastic_train_iterator(self):
     config = self._make_config(

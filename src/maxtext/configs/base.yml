@@ -1292,7 +1292,10 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 # For Cloud Storage, use a filesystem with metadata caching, such as GCSFUSE.
 grain_index_storage_option: null
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
-grain_use_elastic_iterator: false # For elastic training, set to this true and packing=false
+# Grain's ElasticIterator (ArrayRecord only): the data iterator checkpoint restores with another number of data-loading
+# hosts. With packing or a dataset mixture it is checkpointed per virtual data shard (grain_elastic_num_shards) and needs
+# grain_worker_count=0 and, for elastic training, elastic_backup_kind="checkpoint". See the Grain pipeline guide.
+grain_use_elastic_iterator: false
 # Virtual shards (K) for Grain's IterDataset ElasticIterator (packing or mixtures; unused otherwise). Checkpoints
 # restore onto at most K hosts (= chips / chips_per_host, or 1 if head-node Pathways). 0 (auto) uses the full
 # JobSet host count (Pathways elastic) or current hosts; set K >= max hosts if resuming later on more hosts/slices.
