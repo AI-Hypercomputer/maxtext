@@ -81,6 +81,11 @@ MaxText is an open-source, high-performance LLM framework written in Python/JAX.
 - **Variants**: Muir-1.3B (`muir-1.3b`, 1.34B)
 - **Notes**: Channel-wise gated delta-rule linear attention with fused sensitivity-allocated low-rank gating (`(64, 64, 128, 128, 128)`), matched-filter query readout, causal depthwise short convolution, contractive symmetrized erasure, and VMEM-fused Pallas/Mosaic TPU kernels via Tokamax (`tokamax.ops.experimental.muir_attention`).
 
+### Flint
+
+- **Variants**: Flint (`flint-40b`, alias for `RecursiveSI/flint`, 39.8B total / ~2.5B active), Flint 1.1 (`flint-v1.1`, `RecursiveSI/flint-v1.1`, identical architecture)
+- **Notes**: 49 layers (2 dense Full+NoPE prefix + 11×4 scanned MoE cycles `[SWA+RoPE, SWA+RoPE, SWA+RoPE, Full+NoPE]` + 3-layer MoE tail `[SWA+RoPE, SWA+RoPE, Full+NoPE]`); 32Q/4KV GQA with per-head QK RMSNorm and learned attention sinks (`softmax_offset`), `sliding_window_size=513`; 256 routed experts (top-6 sigmoid with renorm) + always-active ungated shared expert.
+
 ## Parallelism building blocks
 
 MaxText supports a wide range of parallelism strategies for scaling training and inference across TPUs and GPUs:
@@ -121,6 +126,7 @@ The following summarizes observed runtime efficiency and scaling behaviors of Ma
   - **Kimi**: [Guide](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/kimi/Run_Kimi.md) | [K2 reuses DeepSeek Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/deepseek.py)
   - **GLM**: [Model Card](glm5.md) | [GLM5 Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/glm5.py) | [E2E Conversion Script](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/glm5/glm5.2-744b/1_test_glm5.sh) | [E2E TPU Script](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/glm5/glm5.2-744b/2_test_glm5.sh)
   - **Muir**: [Model Card](muir.md) | [Muir Layer](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/layers/attention_muir.py) | [Muir Decoder](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/muir.py) | [Muir-1.3B Config](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/muir-1.3b.yml)
+  - **Flint**: [Flint Source](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/models/flint.py) | [Flint 1.1 Config](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/flint-v1.1.yml) | [Flint 40B Config](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/flint-40b.yml)
 
 - **Technical Explanations:**
 
