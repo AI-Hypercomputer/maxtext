@@ -1073,12 +1073,19 @@ class MlpBlock(nnx.Module):
     # e.g. ('relu',) or ('gelu', 'linear') for gated-gelu.
     activations = []
     is_situ_glu = tuple(self.activations) == ("situ_gate", "situ_linear")
+    # Batch split constrains the intermediate activations to the caller's (per-microbatch) pspec.
+    use_caller_pspec = intermediate_sharding is not None and getattr(cfg, "enable_batch_split", False)
     if cfg.fused_mlp:
       x = self.wi(inputs, out_sharding=intermediate_sharding)
 
       # Enforce fused activations don't shard on num_activations axis
-      fused_intermediate_logical = self.intermediate_logical[:2] + (None,) + self.intermediate_logical[2:]
-      x = self._maybe_shard_with_logical(x, fused_intermediate_logical)
+      if use_caller_pspec:
+        ispec = tuple(intermediate_sharding.spec)
+        fused_pspec = PartitionSpec(*(ispec[:2] + (None,) + ispec[2:]))
+        x = maybe_shard_with_pspec(x, fused_pspec, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding)
+      else:
+        fused_intermediate_logical = self.intermediate_logical[:2] + (None,) + self.intermediate_logical[2:]
+        x = self._maybe_shard_with_logical(x, fused_intermediate_logical)
 
       x = checkpoint_name(x, "mlpwi")
       for idx, act_fn in enumerate(self.activations):
@@ -1103,7 +1110,12 @@ class MlpBlock(nnx.Module):
       x = functools.reduce(operator.mul, activations).astype(self.dtype)
     # Apply dropout and final dense output projection.
     x = self.dropout(x, deterministic=deterministic)  # Broadcast along length.
-    x = self._maybe_shard_with_logical(x, self.intermediate_logical)
+    if use_caller_pspec:
+      x = maybe_shard_with_pspec(
+          x, intermediate_sharding.spec, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding
+      )
+    else:
+      x = self._maybe_shard_with_logical(x, self.intermediate_logical)
     if self.act_quant_fn is not None:
       x = self.act_quant_fn(x)
     output = self.wo(x, out_sharding=out_sharding)

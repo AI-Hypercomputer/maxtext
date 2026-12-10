@@ -46,7 +46,14 @@ from maxtext.common.common_types import (
 )
 from maxtext.configs.types import check_forced_routing_support
 from maxtext.layers import attention_mla, linears, mhc, moe, normalizations, quantizations
-from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
+from maxtext.layers import (
+    batch_split,
+    batch_split_auto,
+    batch_split_inhomogeneous,
+    fsdp_prefetch,
+    fsdp_prefetch_inhomogeneous,
+    nnx_scan,
+)
 from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
@@ -1628,6 +1635,89 @@ class NNXDecoder(nnx.Module):
     )
     return final_carry, out_layers, returned_kv
 
+  def _maybe_apply_layers_with_batch_split(
+      self,
+      layers,
+      x_in,
+      *args,
+      length: int,
+      kv_caches_stacked,
+      skip_block_remat: bool,
+      metadata_axis_name: str,
+      forced_routed_experts_scanned,
+      dspark_target_slots_scanned=None,
+      track_indexer_state: bool = False,
+      **kwargs,
+  ):
+    """Runs `layers` with `enable_batch_split` if supported, else logs why (once) and returns None."""
+    if length == 0:
+      return None
+    stack_name = f"{type(layers).__name__} ({length} layers)"
+    try:
+      bound = inspect.signature(type(layers).__call__).bind_partial(None, x_in, *args, **kwargs).arguments
+    except TypeError:
+      bound = {}
+    model_mode = bound.get("model_mode", getattr(self, "model_mode", MODEL_MODE_TRAIN))
+    blockers = {
+        f"model_mode={model_mode!r} is not training": model_mode != MODEL_MODE_TRAIN,
+        "the indexer state is tracked across layers (IndexShare)": track_indexer_state,
+        "KV caches are passed (inference/decoding)": kv_caches_stacked is not None,
+        "forced_routed_experts (router replay) is set": forced_routed_experts_scanned is not None,
+        "dspark_target_slots_scanned (DSpark target capture) is set": dspark_target_slots_scanned is not None,
+        "parameter_memory_host_offload=True": self.config.parameter_memory_host_offload,
+        "quantization stats updates are disabled": getattr(self, "disable_quant_stats_update", False),
+    }
+    blocking = [reason for reason, blocked in blockers.items() if blocked]
+    if blocking:
+      batch_split.warn_fallback(stack_name, "; ".join(blocking))
+      return None
+    reasons: list[str] = []
+    inhom_stages = batch_split_inhomogeneous.sublayer_stages(layers, reasons, config=self.config)
+    if inhom_stages is None and not reasons:
+      reasons = batch_split.unsupported_reasons(layers, self.config)
+    if reasons:
+      batch_split.warn_fallback(stack_name, "; ".join(reasons))
+      return None
+    split_reason = batch_split_auto.carry_split_reason(
+        x_in, lambda t: batch_split.local_batch_split_reason(t, self.mesh, self.config), self.config
+    )
+    if split_reason is None:
+      split_reason = batch_split.layer_args_unsupported_reason(type(layers), x_in, args, kwargs)
+    if split_reason is not None:
+      batch_split.warn_fallback(stack_name, split_reason)
+      return None
+    if inhom_stages is not None:
+      bs_res = batch_split_inhomogeneous.apply_layers_with_batch_split(
+          layers,
+          inhom_stages,
+          x_in,
+          *args,
+          length=length,
+          mesh=self.mesh,
+          config=self.config,
+          metadata_axis_name=metadata_axis_name,
+          remat_policy=self._get_scan_safe_remat_policy(),
+          prevent_cse=maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config),
+          **kwargs,
+      )
+    else:
+      bs_res = batch_split.apply_layers_with_batch_split(
+          layers,
+          x_in,
+          *args,
+          length=length,
+          mesh=self.mesh,
+          config=self.config,
+          remat_policy=None if skip_block_remat else self.get_remat_policy(),
+          prevent_cse=maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config),
+          **kwargs,
+      )
+    if bs_res is None:  # batch-split fell back (reason already logged)
+      return None
+    bs_carry, bs_layers, bs_kv = bs_res
+    max_logging.info(f"enable_batch_split=True: batch-splitting {stack_name}.")
+    return bs_carry, bs_layers, bs_kv, None
+
   def _run_layers_sequentially(
       self,
       layers,
@@ -1659,6 +1749,22 @@ class NNXDecoder(nnx.Module):
         raise ValueError(
             f"per_iteration_kwargs must hold one entry per scan iteration ({length}); got {len(per_iteration_kwargs)}."
         )
+    if getattr(self.config, "enable_batch_split", False):
+      bs_out = self._maybe_apply_layers_with_batch_split(
+          layers,
+          x_in,
+          *args,
+          length=length,
+          kv_caches_stacked=kv_caches_stacked,
+          skip_block_remat=skip_block_remat,
+          metadata_axis_name=metadata_axis_name,
+          forced_routed_experts_scanned=forced_routed_experts_scanned,
+          dspark_target_slots_scanned=dspark_target_slots_scanned,
+          track_indexer_state=track_indexer_state,
+          **kwargs,
+      )
+      if bs_out is not None:
+        return bs_out
     if self.config.prefetch_fsdp_weights and not fsdp_prefetch.mesh_uses_fsdp(self.mesh):
       max_logging.info("prefetch_fsdp_weights: no FSDP mesh axis spans more than one device; using the regular scan.")
     elif (
@@ -2817,6 +2923,8 @@ class NNXDecoder(nnx.Module):
     if getattr(cfg, "using_pipeline_parallelism", False):
       if capture_dspark_targets:
         raise ValueError("capture_dspark_targets=True is not supported with pipeline parallelism.")
+      if cfg.enable_batch_split:
+        batch_split.warn_fallback("the pipeline-parallel stages", "pipeline parallelism is not supported")
       logical_partition_spec = (
           self.pipeline_module.get_weight_sharding()
           if (cfg.pipeline_fsdp_ag_once or cfg.pipeline_fsdp_ag_per_repeat)
@@ -2932,6 +3040,8 @@ class NNXDecoder(nnx.Module):
           # The DeepSeek-V4.1 layers keep no KV cache yet: a decode step or a later prefill chunk would silently
           # attend only to its own tokens.
           raise NotImplementedError("deepseek41 supports training and single-shot prefill only (no KV cache yet).")
+        if cfg.enable_batch_split and not cfg.scan_layers:
+          batch_split.warn_fallback("the DeepSeek-V4.1 layers", "requires scan_layers=True")
         ds41_image_mask = bidirectional_mask if cfg.use_multimodal else None
         ds41_out = self._apply_deepseek41_layers(
             y,
@@ -2949,6 +3059,8 @@ class NNXDecoder(nnx.Module):
       elif capture_dspark_targets:
         raise ValueError("capture_dspark_targets=True is only supported for decoder_block='deepseek41'.")
       elif self.is_gemma4_small:
+        if cfg.enable_batch_split:
+          batch_split.warn_fallback("the small Gemma4 layers", "they are dense (no MoE)")
         y, kv_caches = self._apply_gemma4_small_layers(
             y,
             decoder_input_tokens,
@@ -3017,6 +3129,14 @@ class NNXDecoder(nnx.Module):
                 **layer_kwargs,
             )
           else:
+            if getattr(cfg, "enable_batch_split", False) and cfg.shard_mode == ShardMode.EXPLICIT and y.ndim == 3:
+              y = sharding.maybe_shard_with_logical(
+                  y,
+                  ("activation_batch", "activation_norm_length", "activation_embed"),
+                  self.mesh,
+                  cfg.shard_mode,
+                  debug_sharding=cfg.debug_sharding,
+              )
             y, self.dense_layers, _ = self._apply_layers_sequentially(
                 self.dense_layers,
                 y,
@@ -3168,6 +3288,8 @@ class NNXDecoder(nnx.Module):
                 **layer_kwargs,
             )
       elif self.is_kimi_linear:
+        if cfg.enable_batch_split and not cfg.scan_layers:
+          batch_split.warn_fallback("the Kimi-Linear layers", "requires scan_layers=True")
         y, kv_caches = self._apply_kimi_layers(
             y,
             decoder_segment_ids,
