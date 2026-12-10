@@ -22,6 +22,7 @@ from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
+from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
 
 # Zero-argument preset factory (e.g. a `ModelConfig` subclass or a `@classmethod` preset).
@@ -32,6 +33,10 @@ MODEL_GARDEN_REGISTRY: dict[str, ModelConfigFactory] = {
     "granite-3.0-1b-a400m": GraniteMoeModelConfig.granite_3_0_1b_a400m,
     "granitemoe": GraniteMoeModelConfig.granite_3_0_1b_a400m,
     "qwen3-0.6b": Qwen3Config.qwen3_0_6b,
+    "qwen3-30b-a3b": Qwen3MoeConfig.qwen3_30b_a3b,
+    "qwen3-30b-a3b-base": Qwen3MoeConfig.qwen3_30b_a3b_base,
+    "qwen3-235b-a22b": Qwen3MoeConfig.qwen3_235b_a22b,
+    "qwen3-480b-a35b": Qwen3MoeConfig.qwen3_480b_a35b,
     "qwen3-vl-2b": Qwen3VLConfig.qwen3_vl_2b,
     "qwen3.8-flash-next": Qwen3_8FlashNextConfig.qwen3_8_flash_next,
 }
