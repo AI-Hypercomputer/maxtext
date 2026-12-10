@@ -2712,6 +2712,46 @@ class FsdpPrefetchCommonTest(unittest.TestCase):
           max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree.leaves(g_bad), jax.tree.leaves(g0))), 1e-2
       )
 
+  def test_common_explicit_reduce_scatter_and_dcn_all_reduce_with_negative_control(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    mesh = jax.make_mesh((2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    x = jax.device_put(
+        np.random.default_rng(17).standard_normal((2, 2, 4, 8)).astype(np.float32),
+        NamedSharding(mesh, PartitionSpec("data", "fsdp", None, None)),
+    )
+
+    @jax.jit
+    def _run(arr):
+      ur = jax.shard_map(
+          lambda t: jax.lax.pcast(t[0, 0], ("data", "fsdp"), to="unreduced"),
+          mesh=mesh,
+          in_specs=PartitionSpec("data", "fsdp", None, None),
+          out_specs=PartitionSpec(None, None, unreduced=frozenset({"data", "fsdp"})),
+      )(arr)
+      self.assertIsNone(
+          fsdp_prefetch_common.explicit_fsdp_reduce_scatter(
+              ur, mesh, PartitionSpec("fsdp", None), PartitionSpec(None, None), candidate_batch_axes=()
+          )
+      )
+      ici = fsdp_prefetch_common.explicit_fsdp_reduce_scatter(
+          ur,
+          mesh,
+          PartitionSpec("fsdp", None),
+          PartitionSpec(None, None),
+          dcn_axes=frozenset({"data"}),
+          defer_dcn_all_reduce=True,
+      )
+      return fsdp_prefetch_common.explicit_fsdp_dcn_all_reduce(
+          ici, mesh, PartitionSpec("fsdp", None)
+      ), fsdp_prefetch_common.explicit_fsdp_reduce_scatter(
+          ur, mesh, PartitionSpec("fsdp", None), PartitionSpec(None, None)
+      )
+
+    with jax.set_mesh(mesh):
+      full_rs, direct_rs = _run(x)
+    np.testing.assert_allclose(np.asarray(full_rs), np.asarray(direct_rs), rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   absltest.main()
