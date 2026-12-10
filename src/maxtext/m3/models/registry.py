@@ -19,6 +19,7 @@ from typing import Any
 
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
+from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
@@ -32,6 +33,10 @@ MODEL_GARDEN_REGISTRY: dict[str, ModelConfigFactory] = {
     "glm5.3-flash": Glm5ModelConfig.glm5_3_flash,
     "granite-3.0-1b-a400m": GraniteMoeModelConfig.granite_3_0_1b_a400m,
     "granitemoe": GraniteMoeModelConfig.granite_3_0_1b_a400m,
+    "llama3.1-8b": Llama3Config.llama3_1_8b,
+    "llama3.1-70b": Llama3Config.llama3_1_70b,
+    "llama3.1-405b": Llama3Config.llama3_1_405b,
+    "llama3.3-70b": Llama3Config.llama3_3_70b,
     "qwen3-0.6b": Qwen3Config.qwen3_0_6b,
     "qwen3-30b-a3b": Qwen3MoeConfig.qwen3_30b_a3b,
     "qwen3-30b-a3b-base": Qwen3MoeConfig.qwen3_30b_a3b_base,
