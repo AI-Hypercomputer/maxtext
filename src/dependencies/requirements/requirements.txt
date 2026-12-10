@@ -11,7 +11,10 @@ google-api-python-client
 google-cloud-aiplatform
 google-cloud-mldiagnostics>=1.0.9
 google-cloud-monitoring
-grain[parquet]>=0.2.19
+# Temporarily use grain-nightly for ElasticIterator named-mixture parent key
+# matching until a stable grain release (>0.2.19) includes it.
+# TODO(aireenmei): Switch back to stable grain[parquet] once released on PyPI.
+grain-nightly[parquet]>=0.2.20.1.dev20261210
 huggingface_hub
 jax!=0.7.1
 jaxlib!=0.7.1
