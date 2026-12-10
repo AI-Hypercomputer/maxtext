@@ -27,7 +27,8 @@ a frozen `MoEExecutor` resolved from `(config, sharding)` at construction:
 For RL router replay and teacher-forced routing verification, optional
 `forced_routed_experts` (integer shape `[..., num_experts_per_tok]`, where
 `UNSET_ROUTED_EXPERT = -1` marks a padded/inactive slot) can be passed to
-`route_top_k`, `apply_forced_routed_experts`, `MoEExecutor`, or `routed_experts`.
+`route_top_k`, `apply_forced_routed_experts`, `MoEExecutor`, `routed_experts`,
+or `routed_experts_fused`.
 
 Resolving `PartitionSpec` axes from `Sharding` at construction avoids reading
 `jax.typeof(x).sharding` at trace time, which reports replicated `P(None, ...)`
@@ -629,12 +630,18 @@ class MoEExecutor:
       self,
       x: jax.Array,
       weights: jax.Array,
-      indices: jax.Array,
+      indices: jax.Array | None,
       gate_up_proj: jax.Array,
       down_proj: jax.Array,
+      forced_routed_experts: jax.Array | None = None,
       *,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
       swiglu_limit: float | None = None,
+      router_probs: jax.Array | None = None,
+      norm_topk_prob: bool = False,
+      routed_scaling_factor: float = 1.0,
+      scores_are_logits: bool = False,
+      eps: float = 0.0,
   ) -> jax.Array:
     """Executes routed experts with 3D `(E, D, 2*M)` or 4D `(E, D, 2, M)` `gate_up_proj`."""
     return routed_experts_fused(
@@ -643,9 +650,15 @@ class MoEExecutor:
         indices,
         gate_up_proj,
         down_proj,
+        forced_routed_experts=forced_routed_experts,
         executor=self,
         activation=activation,
         swiglu_limit=swiglu_limit,
+        router_probs=router_probs,
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        scores_are_logits=scores_are_logits,
+        eps=eps,
     )
 
 
@@ -2425,13 +2438,19 @@ def grouped_unsharded_fused(
 def routed_experts_fused(
     x: jax.Array,
     weights: jax.Array,
-    indices: jax.Array,
+    indices: jax.Array | None,
     gate_up_proj: jax.Array,
     down_proj: jax.Array,
+    forced_routed_experts: jax.Array | None = None,
     *,
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
     swiglu_limit: float | None = None,
+    router_probs: jax.Array | None = None,
+    norm_topk_prob: bool = False,
+    routed_scaling_factor: float = 1.0,
+    scores_are_logits: bool = False,
+    eps: float = 0.0,
 ) -> jax.Array:
   """Executes selected experts with fused 3D `(E, D, 2*M)` or 4D `(E, D, 2, M)` `gate_up_proj`."""
   if gate_up_proj.ndim not in (3, 4) or down_proj.ndim != 3:
@@ -2445,7 +2464,64 @@ def routed_experts_fused(
     raise ValueError(f"4D gate_up_proj axis 2 must have size 2 (gate, up); got {gate_up_proj.shape}.")
 
   num_experts = gate_up_proj.shape[0]
-  _validate_routed_inputs(x, weights, indices, num_experts)
+  if forced_routed_experts is None:
+    if indices is None:
+      raise ValueError("indices must be provided when forced_routed_experts is None.")
+    _validate_routed_inputs(x, weights, indices, num_experts)
+    if gate_up_proj.shape[1] != x.shape[2] or down_proj.shape[0] != num_experts or down_proj.shape[2] != x.shape[2]:
+      raise ValueError(
+          f"Incompatible fused expert weight shapes for x={x.shape}: "
+          f"gate_up_proj={gate_up_proj.shape}, down_proj={down_proj.shape}."
+      )
+    projections = (gate_up_proj.astype(x.dtype), down_proj.astype(x.dtype))
+    match executor.kind:
+      case "dense":
+        out = _dense_fused(
+            x,
+            weights,
+            indices,
+            *projections,
+            num_experts=num_experts,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            capacity_factor=executor.capacity_factor,
+        )
+      case "ragged_dot":
+        out = _grouped_unsharded(
+            x,
+            weights,
+            indices,
+            projections,
+            fused=True,
+            num_experts=num_experts,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            executor=executor,
+        )
+      case "gmm_v2" | "tokamax":
+        out = _sharded_grouped(
+            x,
+            weights,
+            indices,
+            projections,
+            fused=True,
+            num_experts=num_experts,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            executor=executor,
+        )
+      case other:
+        raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
+    return checkpoint_name(out.astype(x.dtype), "moe_routed_output")
+
+  _validate_forced_routed_inputs(
+      x,
+      weights,
+      indices,
+      forced_routed_experts,
+      num_experts,
+      router_probs=router_probs,
+  )
   if gate_up_proj.shape[1] != x.shape[2] or down_proj.shape[0] != num_experts or down_proj.shape[2] != x.shape[2]:
     raise ValueError(
         f"Incompatible fused expert weight shapes for x={x.shape}: "
@@ -2453,12 +2529,25 @@ def routed_experts_fused(
     )
 
   projections = (gate_up_proj.astype(x.dtype), down_proj.astype(x.dtype))
+  weights_source = _resolve_forced_weights_source(
+      weights,
+      router_probs=router_probs,
+  )
+
   match executor.kind:
     case "dense":
+      eff_weights, eff_indices = _apply_forced_routed_inputs(
+          weights_source,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=scores_are_logits,
+          eps=eps,
+      )
       out = _dense_fused(
           x,
-          weights,
-          indices,
+          eff_weights,
+          eff_indices,
           *projections,
           num_experts=num_experts,
           activation=activation,
@@ -2466,10 +2555,18 @@ def routed_experts_fused(
           capacity_factor=executor.capacity_factor,
       )
     case "ragged_dot":
+      eff_weights, eff_indices = _apply_forced_routed_inputs(
+          weights_source,
+          forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=scores_are_logits,
+          eps=eps,
+      )
       out = _grouped_unsharded(
           x,
-          weights,
-          indices,
+          eff_weights,
+          eff_indices,
           projections,
           fused=True,
           num_experts=num_experts,
@@ -2480,14 +2577,19 @@ def routed_experts_fused(
     case "gmm_v2" | "tokamax":
       out = _sharded_grouped(
           x,
-          weights,
-          indices,
+          weights_source,
+          forced_routed_experts,
           projections,
           fused=True,
           num_experts=num_experts,
           activation=activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
+          forced_routed_experts=forced_routed_experts,
+          norm_topk_prob=norm_topk_prob,
+          routed_scaling_factor=routed_scaling_factor,
+          scores_are_logits=scores_are_logits,
+          eps=eps,
       )
     case other:
       raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
