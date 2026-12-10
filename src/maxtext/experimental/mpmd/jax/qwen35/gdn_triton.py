@@ -268,6 +268,11 @@ def _fwd_call(u, w, k, e, a, q, eg, block_v, precision, store_h):
   [B, N, H, Dk, Dv] the state entering each chunk (store_h; else a placeholder never written).  All fp32."""
   b, n, h, c, dk = w.shape
   dv = u.shape[-1]
+  precision = _precision_for(q.dtype, precision, (q, k, w))
+  if not supported(c, dk, dv):
+    raise ValueError(
+        f"gdn_scan_impl 'triton' needs the chunk and head dims powers of two >= 16, got chunk {c}, " f"Dk {dk}, Dv {dv}"
+    )
   f32 = jnp.float32
   out = (
       jax.ShapeDtypeStruct((b, n, h, c, dv), f32),
@@ -875,6 +880,13 @@ def _decays(g):
 
 
 def _rule_fwd_impl(q, k, v, beta, g, block_v, precision, out_dtype, store):
+  precision = _precision_for(q.dtype, precision, (q, k, v))
+  c, dk, dv = q.shape[-2], q.shape[-1], v.shape[-1]
+  if not fused_supported(c, dk, dv):
+    raise ValueError(
+        f"gdn_triton.chunk needs the head dims powers of two >= 16 and a chunk of {FUSED_CHUNKS}, got "
+        f"chunk {c}, Dk {dk}, Dv {dv}"
+    )
   a_inv, u, w = _wy_fwd_call(k, v, beta, g, precision)
   e, a, eg = _decays(g)
   oi, vn, h = _fwd_call(u, w, k, e, a, q, eg, block_v, precision, store_h=store)
@@ -948,19 +960,7 @@ def inter_chunk(q_c, k_c, u, w, g_cum, *, block_v=None, precision=None):
 
   q_c, k_c [B, N, H, C, Dk] (compute dtype), u [B, N, H, C, Dv], w [B, N, H, C, Dk] (the WY factors, compute
   dtype), g_cum [B, N, H, C] fp32 -- the reference's operands before it transposes them for its scan."""
-  # bf16 compute: 'bf16x3e' (q, k, w exact in bf16); f16: 'tf32x2e' (f16's 11 bits fit tf32's head, not bf16's 8);
-  # fp32: 'tf32x3'
-  precision = precision or {jnp.dtype(jnp.bfloat16): DEFAULT_PRECISION, jnp.dtype(jnp.float16): "tf32x2e"}.get(
-      jnp.dtype(q_c.dtype), "tf32x3"
-  )
-  if precision not in PRECISIONS:
-    raise ValueError(f"gdn_triton precision must be one of {PRECISIONS}, got {precision!r}")
-  exact = (jnp.bfloat16,) if precision == "bf16x3e" else (jnp.bfloat16, jnp.float16)
-  if precision in EXACT_PRECISIONS and not all(x.dtype in exact for x in (q_c, k_c, w)):
-    raise ValueError(
-        f"gdn_triton precision {precision!r} needs q, k, w in "
-        f'{" / ".join(jnp.dtype(t).name for t in exact)}, got {q_c.dtype} / {k_c.dtype} / {w.dtype}'
-    )
+  precision = _precision_for(q_c.dtype, precision, (q_c, k_c, w))
   c, dk, dv = q_c.shape[-2], q_c.shape[-1], u.shape[-1]
   if not supported(c, dk, dv):
     raise ValueError(

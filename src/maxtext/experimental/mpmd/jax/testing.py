@@ -480,6 +480,34 @@ def is_maxtext(name):
   )
 
 
+@functools.lru_cache(maxsize=None)
+def lineage_missing():
+  """Why Lineage does not import here (ds_ep_lineage.import_lineage's ImportError: the maxtext in use and what it
+  lacks), else None."""
+  from maxtext.experimental.mpmd.jax import ds_ep_lineage  # pylint: disable=import-outside-toplevel
+
+  try:
+    ds_ep_lineage.import_lineage()
+  except ImportError as e:
+    return str(e)
+  return None
+
+
+def requires_lineage(obj):
+  """Skip unless Lineage imports, checked when the class sets up or the test runs; under MAXTEXT_MPMD_REQUIRE_LINEAGE=1
+  a Lineage that does not import is an error, not a skip."""
+
+  def check():
+    err = lineage_missing()
+    if err is None:
+      return
+    if env_on("MAXTEXT_MPMD_REQUIRE_LINEAGE"):
+      raise ImportError(f"MAXTEXT_MPMD_REQUIRE_LINEAGE=1, but Lineage does not import: {err}")
+    raise unittest.SkipTest(f"needs Lineage: {err}")
+
+  return _before(check)(obj)
+
+
 @contextlib.contextmanager
 def assert_warns_regex(test, category, regex):
   """test.assertWarnsRegex(category, regex) without its reset of every loaded module's warning registry.  That

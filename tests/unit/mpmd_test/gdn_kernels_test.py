@@ -377,6 +377,44 @@ class FusedMath(unittest.TestCase):
     self.assertTrue(gdn_triton.supported(128, 128, 128))
     with self.assertRaisesRegex(ValueError, "chunk of"):
       gdn_triton.chunk(*(jnp.zeros((1, 1, 1, 128, 16)),) * 3, jnp.zeros((1, 1, 1, 128)), jnp.zeros((1, 1, 1, 128)))
+    with self.assertRaisesRegex(ValueError, "chunk of"):
+      gdn_triton.chunk_rule(
+          *(jnp.zeros((1, 1, 1, 8, 16)),) * 3,
+          jnp.zeros((1, 1, 1, 8)),
+          jnp.zeros((1, 1, 1, 8)),
+          16,
+          None,
+          jnp.float32,
+      )
+    with self.assertRaisesRegex(ValueError, "bf16"):
+      gdn_triton.chunk_rule(
+          *(jnp.zeros((1, 1, 1, 16, 16)),) * 3,
+          jnp.zeros((1, 1, 1, 16)),
+          jnp.zeros((1, 1, 1, 16)),
+          16,
+          "bf16x3e",
+          jnp.float32,
+      )
+    with self.assertRaisesRegex(ValueError, "powers of two"):
+      gdn_triton.scan(
+          *(jnp.zeros((1, 1, 1, 8, 16)),) * 3,
+          jnp.zeros((1, 1, 1, 8)),
+          jnp.zeros((1, 1, 1)),
+          jnp.zeros((1, 1, 1, 8, 16)),
+          jnp.zeros((1, 1, 1, 8)),
+          16,
+          None,
+      )
+    with self.assertRaisesRegex(ValueError, "precision"):
+      gdn_triton.scan(
+          *(jnp.zeros((1, 1, 1, 16, 16)),) * 3,
+          jnp.zeros((1, 1, 1, 16)),
+          jnp.zeros((1, 1, 1)),
+          jnp.zeros((1, 1, 1, 16, 16)),
+          jnp.zeros((1, 1, 1, 16)),
+          16,
+          "bf16",
+      )
 
 
 @testing.requires_gpu(*TRITON, why="the Triton kernels")
