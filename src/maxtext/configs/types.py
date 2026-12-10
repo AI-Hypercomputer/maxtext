@@ -9104,11 +9104,6 @@ class MaxTextConfig(
               "requires `elastic_backup_kind='checkpoint'`: a snapshot needs one global data position",
           ),
           (
-              self.constant_global_batch_active,
-              f"does not support `elastic_global_batch_size_mode={self.elastic_global_batch_size_mode.value}`, which can"
-              " pad the batch after a resize",
-          ),
-          (
               self.expansion_factor_real_data not in (-1, 1),
               f"requires `expansion_factor_real_data` to be -1 or 1, got {self.expansion_factor_real_data}",
           ),
