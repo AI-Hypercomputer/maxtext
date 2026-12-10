@@ -471,6 +471,7 @@ def _run_analyze_script(
     env=None,
     detector_rc=0,
     detector_stdout="",
+    base=None,
     change=None,
     gh_pr=None,
     gh_events=None,
@@ -478,7 +479,7 @@ def _run_analyze_script(
     expect_rc=0,
 ):
   """Run analyze_code_changes.sh on a PR, with a fake ``python3`` as the detector and optional fake ``gh``."""
-  repo = _make_pr_repo(tmp_path, {"README.md": "base\n"}, change or {"README.md": "changed\n"})
+  repo = _make_pr_repo(tmp_path, base or {"README.md": "base\n"}, change or {"README.md": "changed\n"})
   fake = tmp_path / "bin" / "python3"
   fake.parent.mkdir()
   (tmp_path / "stdout").write_text(detector_stdout, encoding="utf-8")
@@ -559,6 +560,7 @@ def test_analyze_code_changes_sets_schedule_flags_on_every_path(tmp_path, env, i
   """Every exit path in analyze_code_changes.sh must emit consistent scheduling flags."""
   writes, _ = _run_analyze_script(tmp_path, env=env)
   assert writes["is_scheduled_run"] == is_scheduled and writes["newly_added_only"] == newly_added
+  assert writes["posttrain_files_changed"] == "false"
 
 
 def test_analyze_code_changes_run_tpu7x_selects_every_flavor_and_waits_for_skip_ci_tests(tmp_path):
@@ -628,6 +630,105 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
       change={"src/maxtext/train.py": "# changed\n"},
   )
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
+
+
+def test_analyze_code_changes_core_change_gates_cpu_posttrain_until_heavy_tests_enabled(tmp_path):
+  """Shared/pre-training code keeps run_posttrain_tests=true but posttrain_files_changed=false."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      env={"HAS_SKIP_CI_TESTS_LABEL": "true"},
+      change={"src/maxtext/layers/batch_split.py": "# changed\n"},
+  )
+  assert writes["run_tests"] == "true"
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "true"
+  assert writes["posttrain_files_changed"] == "false"
+  assert writes["run_heavy_tests"] == "false"
+  assert writes["heavy_tests_gated"] == "true"
+
+
+@pytest.mark.parametrize(
+    "changed_file",
+    [
+        pytest.param("src/maxtext/trainers/post_train/sft/train_sft.py", id="post-train-trainer"),
+        pytest.param("src/maxtext/training_engine/maxtext_engine.py", id="training-engine"),
+        pytest.param("tests/post_training/unit/train_sft_test.py", id="post-train-test"),
+        pytest.param("src/dependencies/extra_deps/post_train_github_deps.txt", id="post-train-deps"),
+    ],
+)
+def test_analyze_code_changes_marks_direct_posttrain_changes(tmp_path, changed_file):
+  """Direct post-training changes set posttrain_files_changed=true so CPU post-train runs on draft/WIP PRs."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      env={"IS_DRAFT": "true"},
+      change={changed_file: "# changed\n"},
+  )
+  assert writes["run_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "true"
+  assert writes["posttrain_files_changed"] == "true"
+  assert writes["run_heavy_tests"] == "false"
+  assert writes["heavy_tests_gated"] == "true"
+
+
+def test_analyze_code_changes_posttrain_config_keeps_fallback_and_marks_posttrain(tmp_path):
+  """Post-training config edits keep pre-training config tests enabled while marking posttrain_files_changed."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      change={"src/maxtext/configs/post_train/sft.yml": "steps: 2\n"},
+  )
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "true"
+  assert writes["posttrain_files_changed"] == "true"
+
+
+@pytest.mark.parametrize(
+    "changed_file",
+    [
+        pytest.param("tests/unit/batch_split_auto_test.py", id="unit-test"),
+        pytest.param("tests/integration/pipeline_parallelism_test.py", id="integration-test"),
+    ],
+)
+def test_analyze_code_changes_skips_posttrain_for_pretrain_test_only_prs(tmp_path, changed_file):
+  """Pre-training-only test edits skip post-training suites while keeping pre-training/GPU/Pathways enabled."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      change={changed_file: "def test_example():\n  pass\n"},
+  )
+  assert writes["run_tests"] == "true"
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_pathways_tests"] == "true"
+  assert writes["run_gpu_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "false"
+  assert writes["posttrain_files_changed"] == "false"
+
+
+def test_analyze_code_changes_keeps_posttrain_for_unit_test_with_post_training_marker(tmp_path):
+  """A tests/unit file carrying @pytest.mark.post_training still enables post-training tests."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      change={
+          "tests/unit/moe_test.py": "import pytest\n\n@pytest.mark.post_training\ndef test_pt():\n  pass\n",
+      },
+  )
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "true"
+  assert writes["posttrain_files_changed"] == "true"
+
+
+def test_analyze_code_changes_keeps_posttrain_when_post_training_marker_removed_in_diff(tmp_path):
+  """Removing @pytest.mark.post_training from a tests/unit file still triggers post-training verification."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      base={
+          "tests/unit/moe_test.py": "import pytest\n\n@pytest.mark.post_training\ndef test_pt():\n  pass\n",
+      },
+      change={
+          "tests/unit/moe_test.py": "def test_pt():\n  pass\n",
+      },
+  )
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "true"
+  assert writes["posttrain_files_changed"] == "true"
 
 
 def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):
