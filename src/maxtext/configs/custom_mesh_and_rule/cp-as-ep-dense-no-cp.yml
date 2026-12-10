@@ -103,6 +103,7 @@ logical_axis_rules: [
                       ['embed_attn', ['fsdp', 'expert']],
                       # GatedDeltaNet projections (models/qwen3.py) stay sharded as in cp-as-ep.
                       ['embed_gdn', ['fsdp', 'context', 'expert']],
+                      ['engram_vocab', ['fsdp', 'context', 'expert']],
                       # The dense weights' gradients are reduce-scattered over every token axis, then gathered over
                       # context (linears.route_dense_weight_grad). context is minor so the gather lands directly on
                       # ('fsdp', 'expert') without a collective-permute.

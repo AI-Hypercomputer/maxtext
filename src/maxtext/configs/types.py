@@ -3310,6 +3310,7 @@ DEFAULT_LOGICAL_AXIS_RULES: list[list] = [
     ["layers", "stage"],
     ["diloco", "diloco"],
     ["engram_dim", ["tensor"]],
+    ["engram_vocab", ["fsdp", "fsdp_transpose", "context", "context_usp_ulysses", "expert", "tensor", "tensor_sequence"]],
     ["dense_layers", []],
     ["moe_layers", []],
     ["local_layers", []],

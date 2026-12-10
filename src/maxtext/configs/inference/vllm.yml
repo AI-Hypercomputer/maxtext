@@ -43,6 +43,7 @@ logical_axis_rules: [
                       # Vocab Weights
                       ['vocab', ['model', 'expert', 'dcp']],
                       ['embed_vocab', []],
+                      ['engram_vocab', ['model', 'expert', 'attn_dp_expert', 'dcp']],
                       # ==========================================
                       # Attention
                       # ==========================================

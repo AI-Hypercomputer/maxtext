@@ -28,6 +28,7 @@ logical_axis_rules: [
                       ['embed', ['fsdp']],
                       ['embed_attn', ['fsdp']],
                       ['embed_vocab', ['fsdp']],
+                      ['engram_vocab', ['fsdp']],
                       ['embed_moe', ['fsdp']],
                       ['embed_router', ['fsdp']],
                       ['q_lora', ['fsdp']],

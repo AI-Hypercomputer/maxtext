@@ -368,6 +368,7 @@ logical_axis_rules: [
       ['layers', 'stage'],
       ['diloco', 'diloco'],
       ['engram_dim', ['tensor']],
+      ['engram_vocab', ['fsdp', 'fsdp_transpose', 'context', 'expert', 'tensor']],
       ['dense_layers', []],
       ['moe_layers', []],
       ['local_layers', []],
