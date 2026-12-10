@@ -204,6 +204,26 @@ class ConfigTest(absltest.TestCase):
             {"te_gmm_quantization": ""},
             "te_gmm_quantization must be specified when te_moe_block=True.",
         ),
+        (
+            {"fp8_moe_fake_quant": True},
+            "te_moe_block=True does not support fp8_moe_fake_quant.",
+        ),
+        (
+            {"use_qwix_quantization": True, "quantization": "fp8_full"},
+            "te_moe_block=True does not support use_qwix_quantization=True with quantization set.",
+        ),
+        (
+            {"use_qwix_quantization": True, "quantization": "te_no_quant"},
+            "te_moe_block=True does not support use_qwix_quantization=True with quantization set.",
+        ),
+        (
+            {"te_gmm_quantization": "te_mxfp8", "unquantized_modules": ["routed_experts"]},
+            "conflicts with routed_experts in unquantized_modules.",
+        ),
+        (
+            {"te_gmm_quantization": "te_mxfp8", "unquantized_modules": ["routed_*"]},
+            "conflicts with routed_experts in unquantized_modules.",
+        ),
     )
 
     for overrides, expected_error in invalid_configs:
@@ -211,6 +231,34 @@ class ConfigTest(absltest.TestCase):
         with self.assertRaises(pydantic.ValidationError) as context:
           types.MaxTextConfig(**{**common_config, **overrides})
         self.assertIn(expected_error, str(context.exception))
+
+  def test_te_moe_block_accepts_dense_quantization_without_qwix(self):
+    common_config = {
+        "run_name": "test",
+        "num_experts": 2,
+        "base_moe_mlp_dim": 7168,
+        "first_num_dense_layers": 1,
+        "sparse_matmul": True,
+        "prefuse_moe_weights": True,
+        "te_moe_block": True,
+        "te_gmm_quantization": "te_no_quant",
+        "override_logical_axis_rules": True,
+    }
+    accepted_configs = (
+        # Qwix is only active when `quantization` is set, so qwix alone is fine.
+        {"use_qwix_quantization": True, "quantization": ""},
+        # Non-qwix dense quantization (AQT) is orthogonal to te_gmm_quantization.
+        {"use_qwix_quantization": False, "quantization": "int8"},
+        {"use_qwix_quantization": False, "quantization": ""},
+        # Keeping the experts unquantized is consistent with te_no_quant (BF16 grouped GEMM).
+        {"unquantized_modules": ["routed_experts"]},
+        # Other unquantized modules do not affect the TE MoE block, even with te_mxfp8.
+        {"te_gmm_quantization": "te_mxfp8", "unquantized_modules": ["gate"]},
+    )
+    for overrides in accepted_configs:
+      with self.subTest(overrides=overrides):
+        config = types.MaxTextConfig(**{**common_config, **overrides})
+        self.assertTrue(config.te_moe_block)
 
   def test_te_moe_block_accepts_random_routing(self):
     config = types.MaxTextConfig(
