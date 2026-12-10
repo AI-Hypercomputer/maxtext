@@ -114,7 +114,7 @@ def sparse_core_all_gather(x, ax_name, dim, sparse_core_id, *, to=None, on_spars
   ag_kwargs = {"axis": dim, "tiled": True}
   if to is not None:
     ag_kwargs["to"] = to
-  if sparse_core_id is None or sparse_core_id < 0 or x.ndim < 2:
+  if sparse_core_id is None or sparse_core_id < 0 or x.ndim < 2 or x.shape[dim] < 2:
     return jax.lax.all_gather(x, ax_name, **ag_kwargs)
   if dim != 0:
     x = jnp.moveaxis(x, dim, 0)
@@ -543,30 +543,80 @@ def with_memory_kind(x, kind: str):
   return jax.device_put(x, s.with_memory_kind(kind)) if isinstance(s, NamedSharding) else x
 
 
+@jax.tree_util.register_pytree_node_class
+class _HostStackBuf:
+  """Pinned-host stack buffer keeping original dtype/shape across 16-bit pair packing."""
+
+  __slots__ = ("data", "orig")
+
+  def __init__(self, data, orig):
+    self.data, self.orig = data, orig
+
+  def tree_flatten(self):
+    return (self.data,), self.orig
+
+  @classmethod
+  def tree_unflatten(cls, aux, children):
+    return cls(children[0], aux)
+
+
+def _pack_host_elem(y):
+  """Packs even-minor 16-bit arrays to uint32 (f32 fallback) for S(5) host stacks."""
+  if y.dtype not in (jnp.bfloat16, jnp.float16):
+    return y, False
+  if y.ndim >= 1 and y.shape[-1] % 2 == 0:
+    s, local_last = jax.typeof(y).sharding, y.shape[-1]
+    if isinstance(s, NamedSharding) and len(s.spec) >= y.ndim and s.spec[y.ndim - 1] is not None:
+      ax = s.spec[y.ndim - 1]
+      axes = (ax,) if isinstance(ax, str) else (ax if isinstance(ax, tuple) else None)
+      local_last = -1 if axes is None else y.shape[-1] // math.prod(s.mesh.shape[a] for a in axes)
+    if local_last >= 0 and local_last % 2 == 0:
+      return jax.lax.bitcast_convert_type(y.reshape((*y.shape[:-1], y.shape[-1] // 2, 2)), jnp.uint32), True
+  return y.astype(jnp.float32), True
+
+
 def host_stack_buffer(carry, n: int):
   """Zero `[n, *shape]` buffer(s) in host memory matching `carry`'s pytree structure."""
-  return jax.tree.map(
-      lambda y: with_memory_kind(jnp.zeros_like(jnp.broadcast_to(y[None], (n,) + y.shape)), "pinned_host"), carry
-  )
+
+  # Pack even-minor 16-bit pairs into uint32 (f32 fallback otherwise) to avoid TPU S(5) DUS tiling mismatch.
+  def _alloc(y):
+    p, wrapped = _pack_host_elem(y)
+    buf = with_memory_kind(jnp.zeros_like(jnp.broadcast_to(p[None], (n,) + p.shape)), "pinned_host")
+    return _HostStackBuf(buf, (y.dtype, y.shape)) if wrapped else buf
+
+  return jax.tree.map(_alloc, carry)
 
 
 def host_stack_write(buf, carry, idx):
   """Writes `carry` into slot `idx` of host buffer `buf`, expanding axis 0 before the host copy."""
-  return jax.tree.map(
-      lambda b, y: jax.lax.dynamic_update_slice(b, with_memory_kind(y[None], "pinned_host"), (idx,) + (0,) * y.ndim),
-      buf,
-      carry,
-  )
+
+  def _write(b, y):
+    p, _ = _pack_host_elem(y)
+    is_buf = isinstance(b, _HostStackBuf)
+    upd = jax.lax.dynamic_update_slice(
+        b.data if is_buf else b, with_memory_kind(p[None], "pinned_host"), (idx,) + (0,) * p.ndim
+    )
+    return _HostStackBuf(upd, b.orig) if is_buf else upd
+
+  return jax.tree.map(_write, buf, carry, is_leaf=lambda x: isinstance(x, _HostStackBuf))
 
 
 def host_stack_read(buf, idx):
   """Reads slot `idx` from host buffer `buf` to device, squeezing axis 0 after the host copy."""
-  return jax.tree.map(
-      lambda b: jnp.squeeze(
-          with_memory_kind(jax.lax.dynamic_slice(b, (idx,) + (0,) * (b.ndim - 1), (1,) + b.shape[1:]), "device"), axis=0
-      ),
-      buf,
-  )
+
+  def _read(b):
+    is_buf = isinstance(b, _HostStackBuf)
+    arr = b.data if is_buf else b
+    sl = jnp.squeeze(
+        with_memory_kind(jax.lax.dynamic_slice(arr, (idx,) + (0,) * (arr.ndim - 1), (1,) + arr.shape[1:]), "device"),
+        axis=0,
+    )
+    if not is_buf:
+      return sl
+    orig_dt, orig_sh = b.orig
+    return jax.lax.bitcast_convert_type(sl, orig_dt).reshape(orig_sh) if sl.dtype == jnp.uint32 else sl.astype(orig_dt)
+
+  return jax.tree.map(_read, buf, is_leaf=lambda x: isinstance(x, _HostStackBuf))
 
 
 def keep_layer_inputs_on_device(remat_policy):
