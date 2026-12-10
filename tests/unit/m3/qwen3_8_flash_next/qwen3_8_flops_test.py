@@ -150,9 +150,26 @@ class Qwen3_8FlopsTest(absltest.TestCase):
     expected = PUBLISHED_ACTIVE_PARAMS_B * 1e9
     self.assertAlmostEqual(non_embedding_params, expected, delta=0.02 * expected)
 
+  def test_qwen4_35b_a3b_flops(self):
+    """Anchors Qwen4-35B-A3B (`mtp_num_layers=0`) FLOPs against the NNX module tree and first-principles attention."""
+    cfg = _initialize_model_config(
+        "qwen4-35b-a3b",
+        max_target_length=4096,
+        per_device_batch_size=1,
+    )
+    self.assertEqual(cfg.mtp_num_layers, 0)
+    B, S = cfg.per_device_batch_size, cfg.max_target_length
+    active_params = _count_active_params(cfg)
+    golden_weight_tflops = 6 * B * S * active_params / 1e12
+    golden_attn_tflops = _golden_attn_tflops(cfg)
+    total, weight, attn = maxtext_utils.calculate_tflops_training_per_device(cfg, log=False)
+    self.assertFlopsAlmostEqual(weight, golden_weight_tflops)
+    self.assertFlopsAlmostEqual(attn, golden_attn_tflops)
+    self.assertFlopsAlmostEqual(total, golden_weight_tflops + golden_attn_tflops)
+
   def test_qwen3_8_flash_next_uses_m3_flops_registry(self):
-    """Both flash-next names route `calculate_tflops_training_per_device` through the m3 FLOPs registry."""
-    for model_name in ("qwen3.8-flash-next", "qwen3.8-flash-next-mini"):
+    """Registered Qwen3.8/Qwen4 family names route `calculate_tflops_training_per_device` through m3 FLOPs."""
+    for model_name in ("qwen3.8-flash-next", "qwen3.8-flash-next-mini", "qwen4-35b-a3b"):
       with self.subTest(model_name=model_name):
         self.assertIs(
             m3_models.MODEL_FLOPS_REGISTRY[model_name], qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device
