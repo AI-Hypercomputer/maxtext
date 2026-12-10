@@ -18,11 +18,13 @@ import collections
 from collections.abc import Callable
 import dataclasses
 import functools
+import math
 from typing import Any
 
 from flax import nnx
 import jax
 from jax import checkpoint_policies as cp
+from jax.experimental.layout import Layout, with_layout_constraint
 import jax.numpy as jnp
 from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -35,6 +37,11 @@ from maxtext.utils import max_logging
 from maxtext.utils import sharding
 
 _TRAIN_MODE = "train"
+
+
+def _has_multi_trip_loop(length: int) -> bool:
+  """Returns True when the `unroll=2` middle scan executes >= 2 iterations (`length >= 6`)."""
+  return length > 2 and (length - 2) // 2 >= 2
 
 
 def _sharding_axes_of_pytree(pytree: Any) -> frozenset[str]:
@@ -50,6 +57,26 @@ def _sharding_axes_of_pytree(pytree: Any) -> frozenset[str]:
           elif isinstance(entry, tuple):
             axes.update(entry)
   return frozenset(axes)
+
+
+def _uses_sparse_core_gather(
+    stacked: Any, layer_sharding: Any, mesh: Any, sparse_core_id: int | None, dcn_axes: Any
+) -> bool:
+  """Whether a per-layer parameter's FSDP gather runs inside a SparseCore `compute_on` region."""
+  if sparse_core_id is None or sparse_core_id < 0 or getattr(stacked, "ndim", 0) - 1 < 2:
+    return False
+  if layer_sharding is None or layer_sharding.spec is None:
+    return True
+  shape = getattr(stacked, "shape", ())
+  for i, entry in enumerate(layer_sharding.spec):
+    entry_axes = () if entry is None else (tuple(entry) if isinstance(entry, (tuple, list)) else (entry,))
+    sharded = tuple(a for a in entry_axes if mesh.shape.get(a, 1) > 1)
+    if ax := sharding.fsdp_axes_for_dim(sharded):
+      if i + 1 < len(shape) and shape[i + 1] // math.prod(mesh.shape[a] for a in sharded) < 2:
+        return False
+      if dcn_axes and (frozenset(ax) & dcn_axes):
+        return False
+  return True
 
 
 _PrefetchCtx = collections.namedtuple(
@@ -68,6 +95,8 @@ _PrefetchCtx = collections.namedtuple(
         "static_kw_leaves",
         "diff_kw_mask",
         "remat_policy",
+        "defer_grad_reduce_scatter",
+        "sparse_core_id",
         "layout_cache",
     ),
 )
@@ -83,13 +112,19 @@ def _prefetch_setup(graphdef, params_leaves, rest_leaves, dyn_kw_leaves, ctx: _P
   rest = jax.tree_util.tree_unflatten(ctx.rest_treedef, rest_leaves)
   layer_shardings = [NamedSharding(ctx.mesh, s) if s is not None else None for s in ctx.layer_specs]
   batch_axes, dcn_axes = ctx.extra_batch_axes, common.dcn_mesh_axes(ctx.mesh)
+  pin_layout_flags = [
+      s is not None
+      and common.needs_minor_dim_layout_pin(p, s, ctx.mesh)
+      and not _uses_sparse_core_gather(p, s, ctx.mesh, ctx.sparse_core_id, dcn_axes)
+      for p, s in zip(moved, layer_shardings)
+  ]
   consts = tuple(dyn_kw_leaves)
   diff_consts, nondiff_consts = common.split_diff_consts(consts, ctx.diff_kw_mask)
 
   def gather_fn(layer_params):
     leaves, treedef = jax.tree_util.tree_flatten(layer_params)
     out = []
-    for x, src_sharding in zip(leaves, layer_shardings):
+    for x, src_sharding, pin in zip(leaves, layer_shardings, pin_layout_flags):
       if src_sharding is not None:
         if not ctx.explicit:
           x = jax.lax.with_sharding_constraint(x, src_sharding)
@@ -100,6 +135,7 @@ def _prefetch_setup(graphdef, params_leaves, rest_leaves, dyn_kw_leaves, ctx: _P
             src_sharding.spec,
             gathered_spec,
             reduced=ctx.explicit and ctx.mesh.shape.get("tensor_sequence", 1) == 1,
+            sparse_core_id=ctx.sparse_core_id,
             dcn_axes=dcn_axes,
             candidate_batch_axes=batch_axes,
         )
@@ -109,6 +145,8 @@ def _prefetch_setup(graphdef, params_leaves, rest_leaves, dyn_kw_leaves, ctx: _P
           x = jax.sharding.reshard(x, NamedSharding(ctx.mesh, gathered_spec))
         else:
           x = jax.lax.with_sharding_constraint(x, NamedSharding(ctx.mesh, gathered_spec))
+        if pin:
+          x = with_layout_constraint(x, Layout(tuple(range(x.ndim))))
       out.append(x)
     return jax.tree_util.tree_unflatten(treedef, out)
 
@@ -135,15 +173,41 @@ def _prefetch_setup(graphdef, params_leaves, rest_leaves, dyn_kw_leaves, ctx: _P
       return g
     gathered_spec = sharding.remove_fsdp_from_partition_spec(src_sharding.spec)
     out = common.explicit_fsdp_reduce_scatter(
-        g, ctx.mesh, src_sharding.spec, gathered_spec, dcn_axes=dcn_axes, candidate_batch_axes=batch_axes
+        g,
+        ctx.mesh,
+        src_sharding.spec,
+        gathered_spec,
+        sparse_core_id=ctx.sparse_core_id,
+        dcn_axes=dcn_axes,
+        candidate_batch_axes=batch_axes,
     )
     if out is not None:
       return out
     return jax.sharding.reshard(g, src_sharding) if ctx.explicit else jax.lax.with_sharding_constraint(g, src_sharding)
 
-  def rs_fn(layer_grads):
+  tag_cache: dict[str, list[bool]] = {}
+
+  def tag_flags(leaves):
+    if "flags" not in tag_cache:
+      flags = []
+      for g, s in zip(leaves, layer_shardings):
+        scatter = None if s is None else common.fsdp_scatter_dim(g.ndim, ctx.mesh, s.spec)
+        eligible = scatter is not None and common.is_unreduced_over(
+            g, common.expected_unreduced_axes(ctx.mesh, s.spec, scatter[1], batch_axes)
+        )
+        flags.append(bool(ctx.defer_grad_reduce_scatter and eligible))
+      tag_cache["flags"] = flags
+    return tag_cache["flags"]
+
+  def rs_fn(layer_grads, which="all"):
     leaves, treedef = jax.tree_util.tree_flatten(layer_grads)
-    return jax.tree_util.tree_unflatten(treedef, [rs_one(g, s) for g, s in zip(leaves, layer_shardings)])
+    out = [
+        rs_one(g, s) if which == "all" or (which == "tagged") == tag else g
+        for g, s, tag in zip(leaves, layer_shardings, tag_flags(leaves))
+    ]
+    return jax.tree_util.tree_unflatten(treedef, out)
+
+  rs_fn.tag_flags = tag_flags
 
   remat_layer = jax.checkpoint(layer_pure, policy=ctx.remat_policy, prevent_cse=False)
 
@@ -207,7 +271,7 @@ def _custom_vjp_prefetch_pipeline_fwd(graphdef, carry_in, params_leaves, rest_le
   layout = layout_fn(carry_in, w_0, common.slice_at(rest, 0))
   w_curr = gather_fn(common.slice_at(params, 1))
   y, new_rest_0, saved_0 = fwd_layer(carry_in, w_0, common.slice_at(rest, 0), layout)
-  ordered, ys_mid, saved_mid, rest_mid = length >= 6, None, None, None
+  ordered, ys_mid, saved_mid, rest_mid = _has_multi_trip_loop(length), None, None, None
   if length > 2:
 
     def body(carry, xs):
@@ -260,38 +324,55 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
   layout = layout_fn(y_last_in, w_last, common.slice_at(rest, last))
   w_prev = gather_fn(params_prev_init)
   g, dw, d_kw = layer_vjp_fn(y_last_in, w_last, common.slice_at(rest, last), g, saved_last, layout)
-  ordered = length >= 6
+  ordered = _has_multi_trip_loop(length)
 
-  def write(d_acc, dw_tree, idx):
-    return jax.tree.map(lambda a, d: jax.lax.dynamic_update_index_in_dim(a, d, idx, axis=0), d_acc, dw_tree)
+  def write(d_acc, dw_tree, idx, which):
+    acc_leaves, treedef = jax.tree_util.tree_flatten(d_acc)
+    d_leaves = jax.tree_util.tree_leaves(dw_tree)
+    flags = rs_fn.tag_flags(d_leaves) if which != "all" else [None] * len(d_leaves)
+    out = [
+        jax.lax.dynamic_update_index_in_dim(a, d, idx, axis=0) if which == "all" or (which == "tagged") == f else a
+        for a, d, f in zip(acc_leaves, d_leaves, flags)
+    ]
+    return jax.tree_util.tree_unflatten(treedef, out)
 
-  d_params = write(jax.tree.map(jnp.zeros_like, params), rs_fn(dw), last)
+  def deferred(dw_tree):
+    leaves, treedef = jax.tree_util.tree_flatten(dw_tree)
+    return jax.tree_util.tree_unflatten(
+        treedef, [x if f else jnp.zeros((0,), x.dtype) for x, f in zip(leaves, rs_fn.tag_flags(leaves))]
+    )
+
+  d_params = write(jax.tree.map(jnp.zeros_like, params), rs_fn(dw, "untagged"), last, "untagged")
+  pending = deferred(dw)
   if length > 2:
 
     def body(carry, xs):
-      g_k, w_k, d_acc, d_kw_acc = carry
+      g_k, w_k, d_acc, pending_rs, d_kw_acc = carry
       y_k, saved_k, rest_k, k_idx = xs
       params_prev = common.slice_at(params, k_idx - 1)
       if ordered:
         g_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier((g_k, y_k, saved_k, params_prev))
+      d_acc = write(d_acc, rs_fn(pending_rs, "tagged"), k_idx + 1, "tagged")
       w_km1 = gather_fn(params_prev)
       g_km1, dw_k, d_kw_k = layer_vjp_fn(y_k, w_k, rest_k, g_k, saved_k, layout)
-      dw_k = rs_fn(dw_k)
+      dw_k = rs_fn(dw_k, "untagged")
       d_kw_acc = tuple(acc + dk for acc, dk in zip(d_kw_acc, d_kw_k))
       if ordered:
         g_km1, dw_k, d_kw_acc = jax.lax.optimization_barrier((g_km1, dw_k, d_kw_acc))
-      return (g_km1, w_km1, write(d_acc, dw_k, k_idx), d_kw_acc), None
+      d_acc = write(d_acc, dw_k, k_idx, "untagged")
+      return (g_km1, w_km1, d_acc, deferred(dw_k), d_kw_acc), None
 
-    (g, w_prev, d_params, d_kw), _ = jax.lax.scan(
+    (g, w_prev, d_params, pending, d_kw), _ = jax.lax.scan(
         body,
-        (g, w_prev, d_params, d_kw),
+        (g, w_prev, d_params, pending, d_kw),
         (ys_mid, saved_mid, common.slice_range(rest, 1, length - 1), jnp.arange(1, length - 1, dtype=jnp.int32)),
         reverse=True,
         unroll=2,
     )
+  d_params = write(d_params, rs_fn(pending, "tagged"), 1, "tagged")
   g, dw0, d_kw0 = layer_vjp_fn(carry_in, w_prev, common.slice_at(rest, 0), g, saved_0, layout)
   d_kw = tuple(acc + dk for acc, dk in zip(d_kw, d_kw0))
-  d_params = write(d_params, rs_fn(dw0), 0)
+  d_params = write(d_params, rs_fn(dw0), 0, "all")
   params_bar = tuple(
       jnp.moveaxis(dp, 0, ax) if ax != 0 and getattr(dp, "ndim", 0) > ax else dp
       for dp, ax in zip(jax.tree_util.tree_leaves(d_params), ctx.leaf_scan_axes)
@@ -320,12 +401,18 @@ def run_prefetch_pipeline(
     kw_treedef: Any = None,
     kw_is_array: tuple[bool, ...] = (),
     static_kw_leaves: tuple[Any, ...] = (),
+    defer_grad_reduce_scatter: bool = False,
+    sparse_core_id: int | None = None,
     enable_overlap_transform: bool = True,
     return_rest: bool = False,
 ) -> Any:
-  """Executes `length >= 2` stacked layers with double-buffered FSDP weight prefetch."""
+  """Executes `length >= 2` stacked layers with double-buffered FSDP weight prefetch (non-Param `rest` is non-diff)."""
   if length < 2:
     raise ValueError(f"run_prefetch_pipeline requires length >= 2, got {length}")
+  if defer_grad_reduce_scatter and mesh.shape.get("tensor_sequence", 1) > 1:
+    raise ValueError(
+        "prefetch_fsdp_defer_grad_reduce_scatter=True is not supported when mesh axis 'tensor_sequence' > 1."
+    )
   if enable_overlap_transform:
     common.register_overlap_transform(mesh)
   axis_types = tuple(getattr(mesh, "axis_types", ()))
@@ -348,6 +435,8 @@ def run_prefetch_pipeline(
       static_kw_leaves,
       diff_kw_mask,
       remat_policy,
+      defer_grad_reduce_scatter,
+      sparse_core_id,
       lambda k, build: layout_box[k] if k in layout_box else layout_box.setdefault(k, build()),
   )
   with jax.named_scope("fsdp_prefetch"):
@@ -412,6 +501,8 @@ def _extract_layer_specs(params: Any, param_scan_axis: int, mesh: Any, explicit:
 class FsdpPrefetchRunner:
   """Static, path-transparent prefetch runner attached to `ScannedLayers.fsdp_prefetch` (non-Param `rest` is non-diff)."""
 
+  defer_grad_reduce_scatter: bool = False
+  sparse_core_id: int | None = None
   enable_overlap_transform: bool = True
   mesh: Any = None
 
@@ -429,6 +520,11 @@ class FsdpPrefetchRunner:
       return scanned._run_regular_scan(carry, **kwargs)  # pylint: disable=protected-access
     axis_types = tuple(getattr(mesh, "axis_types", ()))
     explicit = bool(axis_types) and all(t == AxisType.Explicit for t in axis_types)
+    sc_id = (
+        self.sparse_core_id
+        if self.sparse_core_id is not None
+        else (common.default_sparse_core_id(mesh) if _has_multi_trip_loop(scanned.num_layers) else None)
+    )
     axis = scanned._param_scan_axis  # pylint: disable=protected-access
     layer_specs = _extract_layer_specs(params, axis, mesh, explicit)
     if not any(s is not None for s in layer_specs):
@@ -459,6 +555,8 @@ class FsdpPrefetchRunner:
         kw_treedef=kw_td,
         kw_is_array=kw_is_array,
         static_kw_leaves=tuple(x for x, a in zip(kw_all, kw_is_array) if not a),
+        defer_grad_reduce_scatter=self.defer_grad_reduce_scatter,
+        sparse_core_id=sc_id,
         enable_overlap_transform=self.enable_overlap_transform,
         return_rest=True,
     )
@@ -473,9 +571,21 @@ class FsdpPrefetchRunner:
     return final_carry
 
 
-def apply_fsdp_prefetch(model: nnx.Module, *, enable_overlap_transform: bool = True, mesh: Any = None) -> nnx.Module:
+def apply_fsdp_prefetch(
+    model: nnx.Module,
+    *,
+    defer_grad_reduce_scatter: bool = False,
+    sparse_core_id: int | None = None,
+    enable_overlap_transform: bool = True,
+    mesh: Any = None,
+) -> nnx.Module:
   """Attaches `FsdpPrefetchRunner` to every `ScannedLayers` (or `nnx.Sequential`) in `model`."""
-  runner = FsdpPrefetchRunner(enable_overlap_transform=enable_overlap_transform, mesh=mesh)
+  runner = FsdpPrefetchRunner(
+      defer_grad_reduce_scatter=defer_grad_reduce_scatter,
+      sparse_core_id=sparse_core_id,
+      enable_overlap_transform=enable_overlap_transform,
+      mesh=mesh,
+  )
   matched = 0
   for _, node in nnx.iter_graph(model):
     if isinstance(node, (m3_scan.ScannedLayers, nnx.Sequential)):
@@ -509,4 +619,10 @@ def maybe_apply_fsdp_prefetch(
       or getattr(config, "dcn_pipeline_parallelism", 1) > 1
   ):
     raise ValueError("prefetch_fsdp_weights=True is not supported with pipeline parallelism (stage > 1).")
-  return apply_fsdp_prefetch(model, mesh=mesh if isinstance(mesh, (Mesh, AbstractMesh)) else None)
+  defer_grad = bool(getattr(config, "prefetch_fsdp_defer_grad_reduce_scatter", False))
+  resolved_mesh = mesh if isinstance(mesh, (Mesh, AbstractMesh)) else None
+  if defer_grad and resolved_mesh is not None and resolved_mesh.shape.get("tensor_sequence", 1) > 1:
+    raise ValueError(
+        "prefetch_fsdp_defer_grad_reduce_scatter=True is not supported when mesh axis 'tensor_sequence' > 1."
+    )
+  return apply_fsdp_prefetch(model, defer_grad_reduce_scatter=defer_grad, mesh=resolved_mesh)
