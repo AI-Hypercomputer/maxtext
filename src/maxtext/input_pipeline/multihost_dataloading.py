@@ -412,58 +412,6 @@ def restore_shard_states(directory, iterator) -> None:
   iterator.set_shard_states({shard: json.loads(text) for shard, text in zip(held, texts)})
 
 
-def pack_int64_rows(rows: np.ndarray) -> np.ndarray:
-  """Views int64 `[..., k]` as int32 `[..., k, 2]`, so that it survives JAX transport with 64-bit types disabled."""
-  rows = np.ascontiguousarray(rows, dtype=np.int64)
-  return rows.view(np.int32).reshape((*rows.shape, 2))
-
-
-def unpack_int64_rows(raw) -> np.ndarray:
-  """Inverse of `pack_int64_rows`: int32 `[R, k, 2]` to int64 `[R, k]`."""
-  raw = np.ascontiguousarray(np.asarray(raw), dtype=np.int32)
-  return raw.view(np.int64).reshape((raw.shape[0], raw.shape[1]))
-
-
-def combine_shard_count_rows(rows: np.ndarray, host_label: str = "colocated hosts") -> tuple[np.ndarray, int]:
-  """Combines per-host ArrayRecord record counts into one count per file.
-
-  Args:
-    rows: int64 `[R, 5 + max_local]` rows of `(num_files, num_patterns, files_digest, shard_index, shard_count,
-      counts...)`, where host `shard_index` counted files `shard_index::shard_count`. Hosts may repeat a row.
-    host_label: How the hosts are named in error messages.
-
-  Returns:
-    `(counts, num_patterns)`, with `counts` int64 `[num_files]`.
-
-  Raises:
-    ValueError: If the hosts saw different file lists or host counts, or a host's counts are missing.
-  """
-  num_files = int(rows[0, 0])
-  num_patterns = int(rows[0, 1])
-  if not (np.all(rows[:, 0] == num_files) and np.all(rows[:, 2] == rows[0, 2])):
-    raise ValueError(f"{host_label[0].upper()}{host_label[1:]} resolved inconsistent shard file lists.")
-  shard_count = int(rows[0, 4])
-  if np.any(rows[:, 4] != shard_count):
-    raise ValueError(
-        f"{host_label[0].upper()}{host_label[1:]} reported different host counts: {sorted(set(rows[:, 4].tolist()))}."
-    )
-  hosts = {int(host) for host in rows[:, 3]}
-  if hosts != set(range(shard_count)):
-    raise ValueError(f"Expected shard counts from {shard_count} {host_label}, got {sorted(hosts)}.")
-  counts = np.full(num_files, -1, dtype=np.int64)
-  seen_hosts = set()
-  for row in rows:
-    host = int(row[3])
-    if host in seen_hosts:
-      continue
-    seen_hosts.add(host)
-    expected = len(range(host, num_files, shard_count))
-    counts[host::shard_count] = row[5 : 5 + expected]
-  if np.any(counts < 0):
-    raise ValueError(f"Failed to collect record counts for all shards across {host_label}.")
-  return counts, num_patterns
-
-
 def _mesh_shard(dummy_array) -> tuple[int, int]:
   """Returns `(shard_index, shard_count)` for this host within the mesh."""
   processes = sorted({device.process_index for device in dummy_array.sharding.device_set})
@@ -719,11 +667,30 @@ class RemoteIteratorWrapper:
   def _exchange_shard_counts(self) -> jax.Array:
     """Gathers and broadcasts sharded record counts across hosts."""
     start = time.perf_counter()
-    rows = unpack_int64_rows(self.local_iterator.count_shards(self.dummy_array))  # pyrefly: ignore[missing-attribute]
+    raw = np.asarray(self.local_iterator.count_shards(self.dummy_array))  # pyrefly: ignore[missing-attribute]
+    rows = np.ascontiguousarray(raw).view(np.int64).reshape((raw.shape[0], raw.shape[1]))
+    num_files = int(rows[0, 0])
+    num_patterns = int(rows[0, 1])
+    if not (np.all(rows[:, 0] == num_files) and np.all(rows[:, 2] == rows[0, 2])):
+      raise ValueError("Colocated hosts resolved inconsistent shard file lists.")
     # The hosts report the host count, because a Pathways controller sees every device as process 0.
-    counts, num_patterns = combine_shard_count_rows(rows)
-    num_files = len(counts)
     shard_count = int(rows[0, 4])
+    if np.any(rows[:, 4] != shard_count):
+      raise ValueError(f"Colocated hosts reported different host counts: {sorted(set(rows[:, 4].tolist()))}.")
+    hosts = {int(host) for host in rows[:, 3]}
+    if hosts != set(range(shard_count)):
+      raise ValueError(f"Expected shard counts from {shard_count} colocated hosts, got {sorted(hosts)}.")
+    counts = np.full(num_files, -1, dtype=np.int64)
+    seen_hosts = set()
+    for row in rows:
+      host = int(row[3])
+      if host in seen_hosts:
+        continue
+      seen_hosts.add(host)
+      expected = len(range(host, num_files, shard_count))
+      counts[host::shard_count] = row[5 : 5 + expected]
+    if np.any(counts < 0):
+      raise ValueError("Failed to collect record counts for all shards across colocated hosts.")
     if num_files > 0:
       elapsed = time.perf_counter() - start
       max_logging.log(
@@ -731,7 +698,10 @@ class RemoteIteratorWrapper:
           f" ({num_patterns} pattern(s)) across {shard_count} colocated hosts"
           f" in {elapsed:.1f}s"
       )
-    words = pack_int64_rows(np.concatenate([[num_files], counts]))
+    packed = np.empty(1 + num_files, dtype=np.int64)
+    packed[0] = num_files
+    packed[1:] = counts
+    words = packed.view(np.int32).reshape((1 + num_files, 2))
     return jax.device_put(words, NamedSharding(self.cpu_mesh, PartitionSpec()))
 
   def close(self):
