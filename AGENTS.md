@@ -30,6 +30,17 @@ reviewing MaxText changes.
   (`muon_utils.get_muon_weight_dimension_numbers` and
   `maxtext_muon_utils.get_maxtext_muon_weight_dimension_numbers`). Declare new
   third-party imports in requirements files (`requirements_sync_test.py`).
+* **Tokamax Public Op APIs:** Prefer public `tokamax` / `tokamax.ops` /
+  `tokamax.ops.tpu` APIs (e.g., `tokamax.ops.splash_attention`,
+  `tokamax.ops.tpu.SplashAttention`, `tokamax.ops.gated_delta_net`,
+  `tokamax.ops.kimi_delta_attention`, `tokamax.ragged_dot`,
+  `tokamax.dot_product_attention`) when supported by MaxText's pinned
+  Tokamax version. Do not add new `tokamax._src.*` imports or new callers of
+  vendored `maxtext.kernels.tokamax_splash_attention` unless a required
+  capability is missing from the public API; if an exception is needed,
+  document the missing capability in a brief comment, keep the import lazy
+  with version guards when older or decoupled environments can import the
+  module, and update `tests/unit/tokamax_public_api_test.py`.
 * **Focused Scope & High-Signal Comments:** Keep changes small and
   single-concern (~400-500 net logic lines max; split preparatory refactors from
   features) without unused speculative parameters. Comment non-obvious *why*

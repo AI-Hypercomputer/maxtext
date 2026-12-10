@@ -53,11 +53,11 @@ concrete fix. Do not flag CPU usage or unrolled loops in offline scripts
     and Tokamax Splash Attention on TPU, `cudnn_flash_te` on GPU,
     `paged_attention`/`ragged_attention` for inference, and Ring/Ulysses/USP for
     context parallelism); dense 2D/4D boolean or float causal/sliding masks
-    (`jnp.tril`, `jnp.ones`) instead of procedural
-    `splash_attention_mask._ComputableMask` subclasses (such as
-    `ChunkedCausalMask`) or segment IDs; dense `[H, S, S]` or `[B, H, S, S]`
-    relative-position or ALiBi-style bias tensors added to the logits; or
-    bespoke decoder attention that bypasses `Attention`/`AttentionOp`
+    (`jnp.tril`, `jnp.ones`) instead of Tokamax's public Splash Attention
+    static masking (`is_causal=True`, static `LocalMask`/`ChunkedCausalMask`,
+    or `segment_ids`) or procedural Splash masks; dense `[H, S, S]` or
+    `[B, H, S, S]` relative-position or ALiBi-style bias tensors added to the
+    logits; or bespoke decoder attention that bypasses `Attention`/`AttentionOp`
     (`src/maxtext/layers/attentions.py` and
     `src/maxtext/layers/attention_op.py`). When dot-product attention is
     legitimately used (e.g., fallback paths), flag additive masking
