@@ -4168,6 +4168,14 @@ class Distillation(BaseModel):
           "final_logits_soft_cap and logits_dot_in_fp32 are applied. Requires logits_via_embedding=True."
       ),
   )
+  distill_share_frozen_teacher_weights: bool = Field(
+      False,
+      description=(
+          "If True (online distillation with student_params_to_update), frozen student params whose shape, dtype, "
+          "sharding and values equal the teacher param at the same path reference the teacher's array, so they are "
+          "stored once in device memory."
+      ),
+  )
   distill_lm_head_chunks: PositiveInt = Field(
       8,
       description=(
@@ -4282,10 +4290,18 @@ class Distillation(BaseModel):
     return self
 
   @model_validator(mode="after")
-  def _validate_distillation_reverse_kl(self) -> "Distillation":
-    """Validates `distill_reverse_kl_weight` across both `MaxTextConfig` and `RLConfig`."""
+  def _validate_distillation_options(self) -> "Distillation":
+    """Validates distillation options across both `MaxTextConfig` and `RLConfig`."""
     if self.distill_reverse_kl_weight > 0.0 and self.offline_data_dir:
       raise ValueError("distill_reverse_kl_weight > 0 requires online distillation (offline_data_dir unset).")
+    if self.distill_share_frozen_teacher_weights:
+      student_overrides = self.student_overrides or {}
+      if not (self.student_params_to_update or student_overrides.get("student_params_to_update")):
+        raise ValueError(
+            "distill_share_frozen_teacher_weights requires student_params_to_update (only frozen params are shared)."
+        )
+      if self.offline_data_dir:
+        raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
     return self
 
 

@@ -42,6 +42,7 @@ from jax.sharding import Mesh
 from maxtext.common.common_types import UntrainableParam
 from maxtext.trainers.post_train.distillation import train_distill
 from maxtext.trainers.post_train.distillation import distillation_utils
+from maxtext.trainers.post_train.distillation import lti_utils
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.utils import sharding
@@ -1609,7 +1610,12 @@ class TrainDistillTest(unittest.TestCase):
     )
     self.assertEqual(
         teacher_call.kwargs,
-        {"load_parameters_path": "gs://teacher", "distill_beta": 0.0, "distill_fused_lm_head": False},
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.0,
+            "distill_fused_lm_head": False,
+            "distill_share_frozen_teacher_weights": False,
+        },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
 
@@ -1665,6 +1671,7 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": True,
             "distill_lm_head_chunks": 8,
+            "distill_share_frozen_teacher_weights": False,
         },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
@@ -1686,7 +1693,12 @@ class TrainDistillTest(unittest.TestCase):
     teacher_call = mock_pyconfig_init.call_args_list[2]
     self.assertEqual(
         teacher_call.kwargs,
-        {"load_parameters_path": "gs://teacher", "distill_beta": 0.0, "distill_fused_lm_head": False},
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.0,
+            "distill_fused_lm_head": False,
+            "distill_share_frozen_teacher_weights": False,
+        },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
 
@@ -1731,6 +1743,7 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.1,
             "distill_layer_indices": [0, 2],
             "distill_fused_lm_head": False,
+            "distill_share_frozen_teacher_weights": False,
         },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
@@ -2160,6 +2173,224 @@ class TrainDistillTest(unittest.TestCase):
             model_name="qwen3-4b",
             distill_reverse_kl_weight=0.5,
             offline_data_dir="/tmp/offline",
+        )
+
+
+class ShareFrozenParamsTest(unittest.TestCase):
+  """Tests for lti_utils.share_frozen_params."""
+
+  class _Model(nnx.Module):
+
+    def __init__(self, seed):
+      self.frozen_a = nnx.Linear(2, 2, rngs=nnx.Rngs(seed))
+      self.frozen_b = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+      self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 2))
+
+  @staticmethod
+  def _is_frozen(path):
+    return path[0] != "trainable"
+
+  def test_shares_identical_frozen_params_only(self):
+    teacher = self._Model(0)
+    student = self._Model(0)  # Same seeds -> identical values.
+    num_shared = lti_utils.share_frozen_params(student, teacher, self._is_frozen)
+    # frozen_a/{kernel,bias} and frozen_b/{kernel,bias}; trainable params are never shared.
+    self.assertEqual(num_shared, 4)
+    self.assertIs(student.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertIs(student.frozen_b.bias, teacher.frozen_b.bias)
+    self.assertIsNot(student.trainable.kernel, teacher.trainable.kernel)
+    # Updating the teacher's shared Variable is visible from the student.
+    teacher.frozen_a.kernel.set_value(jnp.ones((2, 2)))
+    np.testing.assert_array_equal(student.frozen_a.kernel.get_value(), np.ones((2, 2)))
+
+  def test_skips_mismatched_dtype_shape_and_values(self):
+    teacher = self._Model(0)
+    student = self._Model(0)
+    student.frozen_a.kernel.set_value(student.frozen_a.kernel.get_value().astype(jnp.bfloat16))  # dtype differs
+    student.frozen_b.kernel.set_value(jnp.zeros((2, 3)))  # shape differs
+    student.frozen_b.bias.set_value(student.frozen_b.bias.get_value() + 1.0)  # values differ
+    self.assertEqual(lti_utils.share_frozen_params(student, teacher, self._is_frozen), 1)  # frozen_a/bias only.
+    self.assertIs(student.frozen_a.bias, teacher.frozen_a.bias)
+    self.assertIsNot(student.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertIsNot(student.frozen_b.kernel, teacher.frozen_b.kernel)
+
+    different = self._Model(10)  # Different kernels; the zero-initialized biases are still identical.
+    self.assertEqual(lti_utils.share_frozen_params(different, teacher, self._is_frozen), 2)
+    self.assertIsNot(different.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertIsNot(different.frozen_b.kernel, teacher.frozen_b.kernel)
+
+  def test_shares_nnx_list_and_detach_protects_teacher_on_update(self):
+    """share_frozen_params handles integer-indexed nnx.List; detach_shared_params protects teacher on nnx.update."""
+
+    class _ListModel(nnx.Module):
+
+      def __init__(self, seed):
+        self.layers = nnx.List([nnx.Linear(2, 2, rngs=nnx.Rngs(seed)), nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))])
+
+    teacher = _ListModel(0)
+    teacher.layers[0].kernel.set_metadata("sharding_tag", ("embed", "mlp"))
+    student = _ListModel(0)
+    self.assertEqual(lti_utils.share_frozen_params(student, teacher, lambda path: path[1] == 0), 2)
+    self.assertIs(student.layers[0].kernel, teacher.layers[0].kernel)
+
+    # Detaching before nnx.update preserves Variable metadata and ensures restoring student weights never mutates teacher.
+    orig_teacher = np.asarray(teacher.layers[0].kernel.get_value()).copy()
+    self.assertEqual(lti_utils.detach_shared_params(student, teacher), 2)
+    self.assertIsNot(student.layers[0].kernel, teacher.layers[0].kernel)
+    self.assertEqual(student.layers[0].kernel.get_metadata().get("sharding_tag"), ("embed", "mlp"))
+    nnx.update(student, jax.tree.map(lambda x: x + 5.0, nnx.state(student, nnx.Param)))
+    np.testing.assert_array_equal(np.asarray(teacher.layers[0].kernel.get_value()), orig_teacher)
+
+  def test_shared_frozen_params_work_with_nnx_jit_train_step(self):
+    """nnx.split/merge + nnx.jit updates only trainable params while leaving shared frozen teacher params intact."""
+    teacher = self._Model(0)
+    student = self._Model(0)
+    lti_utils.share_frozen_params(student, teacher, self._is_frozen)
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    orig_frozen = np.asarray(teacher.frozen_a.kernel.get_value()).copy()
+    orig_trainable = np.asarray(student.trainable.kernel.get_value()).copy()
+
+    def wrt_filter(path, x):
+      return isinstance(x, nnx.Param) and not self._is_frozen(path)
+
+    @nnx.jit
+    def step(m, x):
+      graphdef, diff, frozen, rest = nnx.split(m.student_model, wrt_filter, nnx.Param, ...)
+
+      def loss_fn(d):
+        s = nnx.merge(graphdef, d, frozen, rest, copy=True)
+        return jnp.sum(s.trainable(s.frozen_a(x)) ** 2)
+
+      grads = jax.grad(loss_fn)(diff)
+      nnx.update(m.student_model, jax.tree.map(lambda p, g: p - 0.1 * g, diff, grads))
+
+    step(bundle, jnp.ones((1, 2)))
+    np.testing.assert_array_equal(np.asarray(teacher.frozen_a.kernel.get_value()), orig_frozen)
+    self.assertIs(student.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertFalse(np.allclose(np.asarray(student.trainable.kernel.get_value()), orig_trainable))
+
+  def test_sharing_requires_trainable_subset_config(self):
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      pyconfig.initialize(
+          ["", get_test_config_path(), "skip_jax_distributed_system=True", "distill_share_frozen_teacher_weights=True"]
+      )
+    with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "skip_jax_distributed_system=True",
+              "distill_share_frozen_teacher_weights=True",
+              "student_params_to_update=['decoder/layers_0/']",
+              "offline_data_dir=/tmp/offline",
+          ]
+      )
+    with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+      config_types.RLConfig(
+          run_name="rl_share_test",
+          model_name="qwen3-4b",
+          distill_share_frozen_teacher_weights=True,
+          student_params_to_update=["decoder/layers_0/"],
+          offline_data_dir="/tmp/offline",
+      )
+
+  def test_sharing_accepts_student_params_in_student_overrides(self):
+    config = pyconfig.initialize(
+        ["", get_test_config_path(), "skip_jax_distributed_system=True", "distill_share_frozen_teacher_weights=True"],
+        student_overrides={"student_params_to_update": ["decoder/layers_0/"]},
+    )
+    self.assertTrue(config.distill_share_frozen_teacher_weights)
+
+  def test_sharing_rejects_empty_student_params_in_student_overrides(self):
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      pyconfig.initialize(
+          ["", get_test_config_path(), "skip_jax_distributed_system=True", "distill_share_frozen_teacher_weights=True"],
+          student_overrides={"student_params_to_update": []},
+      )
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_sharing_on_teacher_with_yaml_flag_and_cli_params(self, unused_mock_pathways, mock_train):
+    """YAML distill_share_frozen_teacher_weights=True with CLI student_params_to_update passes teacher init."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_share_frozen_teacher_weights: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "student_params_to_update=['decoder/layers_0/']",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, is_offline, offline_dir = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_share_frozen_teacher_weights)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_share_frozen_teacher_weights)
+    with self.subTest(name="online_mode"):
+      self.assertFalse(is_offline)
+      self.assertIsNone(offline_dir)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_accepts_sharing_with_student_overrides_params(self, unused_mock_pathways, mock_train):
+    """CLI distill_share_frozen_teacher_weights=True with student_overrides.student_params_to_update succeeds."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "student_overrides:\n"
+          "  student_params_to_update: ['decoder/layers_0/']\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "distill_share_frozen_teacher_weights=True",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_share_frozen_teacher_weights)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_share_frozen_teacher_weights)
+
+  def test_validate_config_rejects_sharing_without_student_params(self):
+    base = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+        "distill_share_frozen_teacher_weights": True,
+        "student_overrides": {"student_params_to_update": ["decoder/layers_0/"]},
+        "offline_data_dir": "",
+    }
+    with self.subTest(name="empty_student_params"):
+      with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+        train_distill.validate_config(SimpleNamespace(**base, student_params_to_update=[]), is_offline=False)
+    with self.subTest(name="offline_mode"):
+      with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+        train_distill.validate_config(
+            SimpleNamespace(**base, student_params_to_update=["decoder/layers_0/"]), is_offline=True
         )
 
 

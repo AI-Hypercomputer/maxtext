@@ -295,6 +295,7 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       optimizer = optax.MultiSteps(optimizer, training_config.gradient_accumulation_steps)
 
     base_wrt = nnx.LoRAParam if getattr(self, "_lora_enabled", False) else nnx.Param
+    self._student_freeze_param_filter = student_freeze_param_filter
     if student_freeze_param_filter:
 
       def wrt_filter(path, x):
@@ -655,12 +656,27 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
     )
 
     # 3. Restore Model & Optimizer State correctly via MaxTextCheckpointManager.
+    # Detach any student Variables aliased to the teacher before an in-place checkpoint restore so
+    # restoring a full student checkpoint cannot mutate the frozen teacher, then re-share afterwards.
+    teacher_model = getattr(self.model, "teacher_model", None)
+    student_model = getattr(self.model, "student_model", None)
+    re_share_after_restore = (
+        teacher_model is not None
+        and student_model is not None
+        and getattr(config, "distill_share_frozen_teacher_weights", False)
+        and self.checkpoint_manager.latest_step() is not None
+    )
+    if re_share_after_restore:
+      lti_utils.detach_shared_params(student_model, teacher_model)
     # Accessing protected variables of the base class IS allowed inside the subclass!
     self._train_steps, self._restored_custom_metadata = self.checkpoint_manager.maybe_restore(
         self.model,
         self.optimizer,
         restore_only_lora_params=getattr(self, "_lora_enabled", False),
     )
+    freeze_filter = getattr(self, "_student_freeze_param_filter", None)
+    if re_share_after_restore and freeze_filter is not None:
+      lti_utils.share_frozen_params(student_model, teacher_model, freeze_filter)
     grad_accum_steps = self.config.get_with_default("gradient_accumulation_steps", 1)
     self._iter_steps = self._train_steps * grad_accum_steps
 
@@ -702,6 +718,14 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
   max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
   if not is_offline and teacher_config is not None:
     max_utils.check_no_load_balanced_context_parallelism(teacher_config, "train_distill (teacher)", mesh=mesh)
+  share_frozen = getattr(student_config, "distill_share_frozen_teacher_weights", False)
+  if isinstance(share_frozen, bool) and share_frozen:
+    if not getattr(student_config, "student_params_to_update", None):
+      raise ValueError(
+          "distill_share_frozen_teacher_weights requires student_params_to_update (only frozen params are shared)."
+      )
+    if is_offline or getattr(student_config, "offline_data_dir", ""):
+      raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
 
 
 def _lm_head_spec(config: pyconfig.HyperParameters) -> distillation_utils.LMHeadSpec:
@@ -917,6 +941,10 @@ def _train_distill_impl(
 
       # Prune the student's initial weights with the configured N:M sparsity (no-op if unset).
       quantizations.apply_initial_weight_sparsity(student_model, student_config)
+
+      # Store frozen student params that are identical to the teacher's only once.
+      if teacher_model and student_config.distill_share_frozen_teacher_weights:
+        lti_utils.share_frozen_params(student_model, teacher_model, student_freeze_param_fn)
       student_model.train()
       model_bundle = ModelBundle(teacher_model, student_model)
 
@@ -1146,6 +1174,10 @@ def main(argv: Sequence[str]) -> None:
   teacher_overrides.setdefault("distill_fused_lm_head", global_config.distill_fused_lm_head)
   if teacher_overrides["distill_fused_lm_head"]:
     teacher_overrides.setdefault("distill_lm_head_chunks", global_config.distill_lm_head_chunks)
+  # Frozen-weight sharing is student-only; disable on the teacher config so YAML
+  # `distill_share_frozen_teacher_weights: true` does not fail when `_teacher_argv` strips
+  # `student_params_to_update`.
+  teacher_overrides["distill_share_frozen_teacher_weights"] = False
 
   # Ensure load_parameters_path is set in overrides
   if not is_offline and not teacher_overrides.get("load_parameters_path"):
