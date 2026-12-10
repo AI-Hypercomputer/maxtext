@@ -185,8 +185,7 @@ def _maybe_reshard_explicit_3d_input(x: jax.Array, mesh, config) -> jax.Array:
       norm_pspec is not None
       and len(norm_pspec) == 3
       and all(
-          d % math.prod(mesh.shape.get(a, 1) for a in _axes_for_dim(spec)) == 0
-          for d, spec in zip(x.shape, norm_pspec)
+          d % math.prod(mesh.shape.get(a, 1) for a in _axes_for_dim(spec)) == 0 for d, spec in zip(x.shape, norm_pspec)
       )
   ):
     return sharding.maybe_shard_with_pspec(x, norm_pspec, mesh, config.shard_mode)
@@ -205,9 +204,7 @@ def _split_array_microbatches(arr: jax.Array, pspec: P, mesh, check_vma: bool) -
   )
   def _split(x):
     if x.shape[0] < 2 or x.shape[0] % 2 != 0:
-      raise ValueError(
-          f"per-device batch {x.shape[0]} along axis 0 must be even and >= 2 to split into two microbatches"
-      )
+      raise ValueError(f"per-device batch {x.shape[0]} along axis 0 must be even and >= 2 to split into two microbatches")
     half = x.shape[0] // 2
     return x[:half], x[half:]
 

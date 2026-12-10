@@ -2094,6 +2094,7 @@ class BatchSplitReviewFixesTest(absltest.TestCase):
     )
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+
       def _k_init(key, shape, dtype, *_):
         return jax.random.normal(key, shape, dtype) * 0.02
 
