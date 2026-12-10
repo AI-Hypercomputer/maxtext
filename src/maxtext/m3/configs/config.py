@@ -188,8 +188,13 @@ class TrainerConfig(BaseModel):
   prefetch_fsdp_weights: bool = Field(
       default=False,
       description=(
-          "Overlap next scanned layer's FSDP weight all-gather with current layer compute"
-          " (requires scan_layers=True and non-'none' remat_policy)."
+          "Overlap next scanned layer's FSDP weight all-gather with current layer compute (requires"
+          " scan_layers=True and non-'none' remat_policy). Known limitation: remat_policy='minimal_offloaded'"
+          " and offloaded custom activation residuals compile and match numerics via pinned-host stack streaming,"
+          " but synchronous host-stack updates currently stall PCIe DMA on TPU7x (~3.34x slower than unprefetched"
+          " minimal_offloaded), and decoder_layer_input='offload' incurs forward host-stack writes; pair with"
+          " remat_policy='full' and decoder_layer_input='device' (or device-resident savepoints) for peak"
+          " throughput."
       ),
   )
   prefetch_fsdp_defer_grad_reduce_scatter: bool = Field(

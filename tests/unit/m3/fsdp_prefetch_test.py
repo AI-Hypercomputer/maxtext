@@ -24,6 +24,7 @@ from unittest import mock
 from absl.testing import absltest, parameterized
 from flax import nnx
 import jax
+from jax import ad_checkpoint
 import jax.numpy as jnp
 from jax.sharding import AbstractMesh, AxisType, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -217,6 +218,7 @@ class CoreFsdpPrefetchPipelineTest(parameterized.TestCase):
           (),
           jax.checkpoint_policies.nothing_saveable,
           True,
+          False,
           None,
           lambda k, b: b(),
       )
@@ -246,6 +248,47 @@ class CoreFsdpPrefetchPipelineTest(parameterized.TestCase):
       hlo_a = _val_grad_fn(blk, amesh, 4, use_pf=True).trace(p_a, x_a).lower(lowering_platforms=("tpu",)).as_text()
       self.assertIn("stablehlo.all_gather", hlo_a)
       reg_m.assert_called_once_with(platforms="tpu")
+
+  def test_merge_offload_residual_layout_validates_count_shape_and_dtype(self):
+    merge_fn = fsdp_prefetch._merge_offload_residual_layout  # pylint: disable=protected-access
+    a0 = jax.core.ShapedArray((4, 8), jnp.float32)
+    a1 = jax.core.ShapedArray((8,), jnp.bfloat16)
+    raw = common.ResidualLayout(treedef=None, src=(None, None), saved_avals=(a0, a1), saved_offload_mask=(True, False))
+    dev_ok = common.ResidualLayout(
+        treedef=None, src=(None, None), saved_avals=(a0, a1), saved_offload_mask=(False, False)
+    )
+    merged = merge_fn(raw, dev_ok)
+    self.assertEqual(merged.saved_avals, (a0, a1))
+    self.assertEqual(merged.saved_offload_mask, (True, False))
+    with self.assertRaisesRegex(ValueError, "saved residual leaf count"):
+      merge_fn(raw, common.ResidualLayout(treedef=None, src=(None,), saved_avals=(a0,), saved_offload_mask=(False,)))
+    with self.assertRaisesRegex(ValueError, "saved residual leaf 0"):
+      merge_fn(
+          raw,
+          common.ResidualLayout(
+              treedef=None,
+              src=(None, None),
+              saved_avals=(jax.core.ShapedArray((4, 16), jnp.float32), a1),
+              saved_offload_mask=(False, False),
+          ),
+      )
+    with self.assertRaisesRegex(ValueError, "saved residual leaf 1"):
+      merge_fn(
+          raw,
+          common.ResidualLayout(
+              treedef=None,
+              src=(None, None),
+              saved_avals=(a0, jax.core.ShapedArray((8,), jnp.float32)),
+              saved_offload_mask=(False, False),
+          ),
+      )
+    dev_perm = common.ResidualLayout(
+        treedef=None, src=(None, None), saved_avals=(a1, a0), saved_offload_mask=(False, False)
+    )
+    aligned = merge_fn(raw, dev_perm, raw_origins=(("op", 1), ("op", 2)), dev_origins=(("op", 2), ("op", 1)))
+    self.assertEqual(aligned.saved_offload_mask, (False, True))
+    with self.assertRaisesRegex(ValueError, "producer correspondence"):
+      merge_fn(raw, dev_perm, raw_origins=(("op", 1), ("op", 1)), dev_origins=(("op", 1), ("op", 2)))
 
   def test_compiled_hlo_prefetches_next_layer_before_compute_ends(self):
     mesh = create_mesh(devices=jax.devices()[:4], ici={"fsdp": 4}, explicit=True)
@@ -293,6 +336,8 @@ def _tiny_qwen3(
     prefetch: bool = False,
     batch_size: int = 4,
     defer_rs: bool = False,
+    decoder_layer_input: str = "device",
+    dtype: str = "float32",
     **extra,
 ):
   """Builds a tiny `qwen3-0.6b` config for fast CPU parity and HLO tests."""
@@ -306,7 +351,7 @@ def _tiny_qwen3(
       "global_batch_size_to_train_on": batch_size,
       "micro_batch_size_to_train_on": batch_size,
       "gradient_clipping_threshold": 0.0,
-      "dtype": "float32",
+      "dtype": dtype,
       "weight_dtype": "float32",
       "float32_logits": "true",
       "logits_dot_in_fp32": "true",
@@ -317,6 +362,7 @@ def _tiny_qwen3(
       "shard_mode": shard_mode,
       "prefetch_fsdp_weights": str(prefetch).lower(),
       "prefetch_fsdp_defer_grad_reduce_scatter": str(defer_rs).lower(),
+      "decoder_layer_input": decoder_layer_input,
       **extra,
   }
   if ici:
@@ -335,11 +381,12 @@ def _build_qwen3(cfg, mesh, *, enable_prefetch: bool | None = None):
   return fsdp_prefetch.apply_fsdp_prefetch(m, mesh=mesh) if enable_prefetch else m
 
 
-def _qwen3_batch(mesh, batch_axes="fsdp"):
+def _qwen3_batch(mesh, batch_axes="fsdp", seq_len: int = 4):
   """Builds deterministic sharded tokens and positions for tiny Qwen3 tests."""
   shd, bsz = NamedSharding(mesh, P(batch_axes, None)), mesh.size
-  tok = (jnp.arange(bsz * 4, dtype=jnp.int32).reshape((bsz, 4)) % 31) + 1
-  return jax.device_put(tok, shd), jax.device_put(jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), (bsz, 4)), shd)
+  tok = (jnp.arange(bsz * seq_len, dtype=jnp.int32).reshape((bsz, seq_len)) % 31) + 1
+  pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (bsz, seq_len))
+  return jax.device_put(tok, shd), jax.device_put(pos, shd)
 
 
 def _qwen3_step(m, tok, pos, *, explicit: bool, batch_axes="fsdp", logits_fn=None):
@@ -431,6 +478,7 @@ class _DynamicKwargLayer(nnx.Module):
       h = h + jnp.tanh(cond) * 0.5
     if rope is not None:
       h = h * rope[0] + jnp.roll(h, 1, axis=-1) * rope[1]
+    h = ad_checkpoint.checkpoint_name(h, "query_proj")
     return x + jnp.tanh(h * (1.0 + 0.05 * pos[..., None].astype(x.dtype)) if pos is not None else h) * scale
 
 
@@ -899,6 +947,155 @@ class Qwen3ScannedPrefetchTest(parameterized.TestCase):
         self.assertEqual((buf.data.dtype, buf.data.shape), (dt, psh))
         self.assertEqual((out.dtype, jax.typeof(out).sharding.spec), (jnp.bfloat16, sp))
         np.testing.assert_allclose(out.astype(jnp.float32), x_b.astype(jnp.float32), rtol=0, atol=0)
+
+  def test_offload_residuals_and_decoder_layer_input_host_stack_streaming(self):
+    devs = jax.devices()
+    mesh = create_mesh(devices=devs, ici={"fsdp": len(devs)}, explicit=True)
+    step = jax.jit(lambda m, t, p: _qwen3_step(m, t, p, explicit=True))
+
+    def _chk_grads(mr_, mp_, gr_, gp_, tol=1e-5, tag=""):
+      gf_r = m3_test_utils.flat_params(nnx.merge(nnx.graphdef(mr_), gr_))
+      gf_p = m3_test_utils.flat_params(nnx.merge(nnx.graphdef(mp_), gp_))
+      for k, rv in gf_r.items():
+        np.testing.assert_allclose(gf_p[k], rv, rtol=tol, atol=tol, err_msg=f"{tag} {k}")
+
+    with jax.set_mesh(mesh):
+      tok, pos = _qwen3_batch(mesh)
+      for pol, dli, n_layers in (
+          ("minimal_offloaded", "device", 6),
+          ("minimal_offloaded", "offload", 6),
+          ("full", "offload", 4),
+          ("full", "offload", 6),
+      ):
+        cfg = _tiny_qwen3(
+            n_layers,
+            pol,
+            1,
+            "explicit",
+            {"fsdp": len(devs)},
+            prefetch=True,
+            batch_size=len(devs),
+            defer_rs=True,
+            decoder_layer_input=dli,
+        )
+        m_ref, m_pf = _build_qwen3(cfg, mesh, enable_prefetch=False), _build_qwen3(cfg, mesh, enable_prefetch=None)
+        self.assertEqual(m_pf.decoder.layers.fsdp_prefetch.offload_layer_inputs, dli == "offload")
+        if dli == "offload":
+          self.assertEqual(str(cfg.decoder_layer_input), "RematLocation.OFFLOAD")
+        lr, gr = step(m_ref, tok, pos)
+        lp, gp = step(m_pf, tok, pos)
+        np.testing.assert_allclose(lp, lr, rtol=1e-6, atol=1e-6, err_msg=f"pol={pol} dli={dli} L={n_layers}")
+        _chk_grads(m_ref, m_pf, gr, gp, tag=f"pol={pol} dli={dli} L={n_layers}")
+        jaxpr_str = str(jax.make_jaxpr(lambda m, t, p: _qwen3_step(m, t, p, explicit=True))(m_pf, tok, pos).jaxpr)
+        if n_layers == 6:
+          self.assertIn("pinned_host", jaxpr_str)
+          if pol == "full" and dli == "offload":
+            self.assertEqual(len(re.findall(r"= device_put\b", jaxpr_str)), 4)
+          m_pf.decoder.layers.mlp.wi_0.kernel[...] = m_pf.decoder.layers.mlp.wi_0.kernel[...] + 0.5
+          self.assertGreater(abs(float(step(m_pf, tok, pos)[0]) - float(lr)), 1e-4)
+        else:
+          self.assertNotIn("pinned_host", jaxpr_str)
+          self.assertEqual(len(re.findall(r"= device_put\b", jaxpr_str)), 0)
+
+      # Mixed Saveable + Offloadable `custom` policies (including `decoder_layer_input` offload tag on length 4 and 6).
+      mix_pol = remat.Remat(
+          remat.remat_policy(
+              "custom",
+              names_which_can_be_saved=["mlpwi_0", "query_proj"],
+              names_which_can_be_offloaded=["mlpwi_1", "key_proj", "decoder_layer_input"],
+          )
+      )
+      for n_layers, dli in ((4, "device"), (4, "offload"), (6, "device"), (6, "offload")):
+        cfg_m = _tiny_qwen3(
+            n_layers,
+            "full",
+            1,
+            "explicit",
+            {"fsdp": len(devs)},
+            prefetch=True,
+            batch_size=len(devs),
+            defer_rs=True,
+            decoder_layer_input=dli,
+        )
+        m_mix_r, m_mix_p = _build_qwen3(cfg_m, mesh, enable_prefetch=False), _build_qwen3(
+            cfg_m, mesh, enable_prefetch=None
+        )
+        m_mix_r.decoder.layers.remat = m_mix_p.decoder.layers.remat = mix_pol
+        lr_m, gr_m = step(m_mix_r, tok, pos)
+        lp_m, gp_m = step(m_mix_p, tok, pos)
+        np.testing.assert_allclose(lp_m, lr_m, rtol=1e-6, atol=1e-6, err_msg=f"mixed n={n_layers} dli={dli}")
+        _chk_grads(m_mix_r, m_mix_p, gr_m, gp_m, tag=f"mixed n={n_layers} dli={dli}")
+
+      def mk_kw_off(pf: bool):
+        layers = [_DynamicKwargLayer(8, mesh, True, rngs=nnx.Rngs(30 + i)) for i in range(6)]
+        sc = scan.scan_layers(nnx.Sequential(*layers), param_scan_axis=1)
+        sc.remat = remat.Remat(remat.remat_policy("minimal_offloaded"))
+        return fsdp_prefetch.apply_fsdp_prefetch(sc, defer_grad_reduce_scatter=True, mesh=mesh) if pf else sc
+
+      sh_f = NamedSharding(mesh, P("fsdp", None, None))
+      x_k = jax.device_put(jax.random.normal(jax.random.key(5), (len(devs), 4, 8), jnp.float32), sh_f)
+      c_k = jax.device_put(jax.random.normal(jax.random.key(6), (len(devs), 4, 8), jnp.float32), sh_f)
+      eval_kw = nnx.jit(nnx.value_and_grad(lambda m, c: jnp.mean(m(x_k, cond=c) ** 2), argnums=(0, 1)))
+      kw_r, gkw_r = eval_kw(mk_kw_off(False), c_k)
+      kw_p, gkw_p = eval_kw(mk_kw_off(True), c_k)
+      np.testing.assert_allclose(kw_p, kw_r, rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(gkw_p[0].w[...], gkw_r[0].w[...], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(gkw_p[1], gkw_r[1], rtol=1e-5, atol=1e-5)
+
+      def mk_st_min(pf: bool):
+        layers = [_StatefulLayer(8, mesh, rngs=nnx.Rngs(40 + i)) for i in range(6)]
+        sc = scan.scan_layers(nnx.Sequential(*layers), param_scan_axis=1)
+        sc.remat = remat.Remat(remat.remat_policy("minimal"))
+        kw = {"defer_grad_reduce_scatter": True, "offload_layer_inputs": True, "mesh": mesh}
+        return fsdp_prefetch.apply_fsdp_prefetch(sc, **kw) if pf else sc
+
+      x_s = jax.device_put(jnp.ones((len(devs), 8), jnp.float32) * 0.3, NamedSharding(mesh, P("fsdp", None)))
+      a_s = jax.device_put(jnp.array(0.0, jnp.float32), NamedSharding(mesh, P()))
+      sr, pr = mk_st_min(False), mk_st_min(True)
+
+      def _st_loss(m):
+        y_st, aux_st = m((x_s, a_s))
+        return jnp.mean(y_st) + aux_st
+
+      st_vg = nnx.jit(nnx.value_and_grad(_st_loss))
+      ls_r, gs_r = st_vg(sr)
+      ls_p, gs_p = st_vg(pr)
+      np.testing.assert_allclose(ls_p, ls_r, rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(gs_p.w[...], gs_r.w[...], rtol=1e-5, atol=1e-5)
+      np.testing.assert_array_equal(pr.calls[...], sr.calls[...])
+      np.testing.assert_allclose(pr.ema[...], sr.ema[...], rtol=1e-6, atol=1e-6)
+
+  def test_bfloat16_qwen3_host_stack_offload_parity(self):
+    devs = jax.devices()
+    mesh = create_mesh(devices=devs, ici={"fsdp": len(devs)}, explicit=True)
+    with jax.set_mesh(mesh):
+      tok, pos = _qwen3_batch(mesh, seq_len=32)
+      big = {"base_emb_dim": 128, "base_mlp_dim": 256, "head_dim": 128, "max_target_length": 32, "batch_size": len(devs)}
+      cfg_ref = _tiny_qwen3(6, "full", 1, "explicit", {"fsdp": len(devs)}, dtype="bfloat16", **big)
+      cfg = _tiny_qwen3(
+          6,
+          "minimal_offloaded",
+          1,
+          "explicit",
+          {"fsdp": len(devs)},
+          prefetch=True,
+          defer_rs=True,
+          decoder_layer_input="offload",
+          dtype="bfloat16",
+          **big,
+      )
+      mr, mp = _build_qwen3(cfg_ref, mesh, enable_prefetch=False), _build_qwen3(cfg, mesh, enable_prefetch=None)
+      jx_str = str(jax.make_jaxpr(lambda m, t, p: _qwen3_step(m, t, p, explicit=True))(mp, tok, pos).jaxpr)
+      self.assertIn("pinned_host", jx_str)
+      self.assertIn("u32[4,", jx_str)
+      step = jax.jit(lambda m, t, p: _qwen3_step(m, t, p, explicit=True))
+      lr, gr = step(mr, tok, pos)
+      lp, gp = step(mp, tok, pos)
+      np.testing.assert_allclose(lp, lr, rtol=2e-2, atol=2e-2)
+      gr_f = m3_test_utils.flat_params(nnx.merge(nnx.graphdef(mr), gr))
+      gp_f = m3_test_utils.flat_params(nnx.merge(nnx.graphdef(mp), gp))
+      for k, rv in gr_f.items():
+        np.testing.assert_allclose(gp_f[k], rv, rtol=2e-2, atol=2e-2, err_msg=k)
 
 
 if __name__ == "__main__":
