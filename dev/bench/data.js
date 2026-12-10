@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796849004066,
+  "lastUpdate": 1796864023728,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -87079,6 +87079,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Count",
             "value": 377,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Igor Tsvetkov",
+            "username": "igorts-git",
+            "email": "igorts@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "e2933bdd0459e992774fbcae531b3ba21e29def9",
+          "message": "Fix SIGBUS and disk exhaustion in sft_multimodal_gemma3_demo.ipynb (#6867).\n\nsft-vision-chartqa.yml inherits grain_worker_count=1 from base.yml, causing Grain's mp_prefetch worker to crash with SIGBUS (exit code -7) when copying 8-example Gemma3 896x896x3 float32 batches (~73.5 MiB) into the CI container's default 64 MiB /dev/shm. Before #6351, loader_exception_guard converted this crash into StopTraining, allowing the notebook to exit early without completing training.\n\nOnce all 5 training steps run, base.yml defaults (save_checkpoint_on_start=True and weight_dtype=float32) save two full float32 checkpoints (step 0 and step 4, ~40 GiB each) alongside the base MaxText checkpoint and Hugging Face export, exhausting the 98 GiB CI runner disk with ENOSPC while writing safetensors.\n\nPass grain_worker_count=0 and grain_worker_count_eval=0 (matching test_gemma3_multimodal_sft.sh and test_qwen3_multimodal_sft.sh, with a comment noting this is only for the container testing environment and not recommended for production) to run Grain in-process. Also pass enable_checkpointing=True (checkpointing is already enabled in base.yml by default, but we do not want to rely on it), save_checkpoint_on_start=False, and weight_dtype=bfloat16 (matching test_gemma3_multimodal_sft.sh and the other SFT demo notebooks) so only the final bfloat16 checkpoint is written, and verify in the checkpoint-conversion cell that checkpoint_dir exists and contains a checkpoint at step STEPS - 1 so zero-step or partial early stops cannot silently pass CI.\n\nPiperOrigin-RevId: 1040536224",
+          "timestamp": "2026-12-10T00:24:58Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/e2933bdd0459e992774fbcae531b3ba21e29def9"
+        },
+        "date": 1796864022626,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 232.66899999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 50.837999999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 37,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1595.018,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 155,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 134.34099999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 345.09900000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 113,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1455.5140000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 357,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1438.447,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 155,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 301.475,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 113,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1409.0249999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 391,
             "unit": "count"
           }
         ]
