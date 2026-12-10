@@ -344,12 +344,13 @@ def jax_chunk_gated_delta_rule(
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = True,
     chunk_inverse: str = "block_doubling",
+    segment_ids: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Chunked Gated DeltaNet forward pass in float32."""
+  """Chunked Gated DeltaNet forward pass in float32, resetting state across packed `segment_ids`."""
   init_dtype = value.dtype
   s = key.shape[1]
   xs, state_shape = m3_kernels.gdn_chunk_inputs(
-      query, key, value, g, beta, chunk_size, use_qk_l2norm_in_kernel, chunk_inverse
+      query, key, value, g, beta, chunk_size, use_qk_l2norm_in_kernel, chunk_inverse, segment_ids=segment_ids
   )
   final_state, core_out = m3_kernels.gdn_chunk_scan(xs, _init_state(state_shape, initial_state))
   core_out = jnp.swapaxes(core_out[:, :, :s, :], 1, 2).astype(init_dtype)
