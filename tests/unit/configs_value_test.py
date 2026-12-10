@@ -2592,6 +2592,21 @@ class Qwen3StackConfigValidationTest(absltest.TestCase):
         "moe_use_fused_gmm3d=true",
     )
     self.assertTrue(config.moe_use_fused_gmm3d)
+    # The fused 3D kernel takes flattened 2D `wi`, which per-channel fake quantization cannot handle.
+    for fake_quant in ("moe_fake_quant_dtype=fp4", "moe_fake_quant_dtype=fp8", "fp8_moe_fake_quant=true"):
+      with self.subTest(fake_quant=fake_quant):
+        with self.assertRaisesRegex(self._ERRORS, r"moe_use_fused_gmm3d=True requires: .*moe_fake_quant_dtype='bf16'"):
+          self._initialize(
+              *moe,
+              "sparse_matmul=true",
+              "megablox=true",
+              "use_tokamax_gmm=true",
+              "use_gmm_v2=true",
+              "moe_flat_fsdp_weights=true",
+              "capacity_factor=-1",
+              "moe_use_fused_gmm3d=true",
+              fake_quant,
+          )
 
   def test_sa_diag_band_skip_prerequisites(self):
     with self.assertRaisesRegex(self._ERRORS, "sa_diag_band_skip requires use_tokamax_splash=True"):
