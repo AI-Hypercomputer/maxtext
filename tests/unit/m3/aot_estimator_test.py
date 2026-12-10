@@ -28,6 +28,7 @@ import numpy as np
 from maxtext.configs import pyconfig
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.infra import aot_estimator
+from tests.utils.sharding_golden import verify_sharding_golden
 from tests.utils.test_helpers import get_test_config_path
 
 _BASE_KW = {
@@ -317,6 +318,89 @@ class AOTEstimatorUnitTest(absltest.TestCase):
     )
     for kind in aot_estimator.COLLECTIVE_KINDS:
       self.assertGreater(est_q38.collective_counts[kind], 0, f"Missing collective {kind}")
+
+  def test_sharding_goldens_granite_qwen_and_negative_controls(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires at least 4 host CPU devices.")
+    st = aot_estimator.CapabilityStatus
+    fsdp_ax, tensor_ax = ("fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence")
+    rep_q = aot_estimator.trace_abstract_sharding(
+        _init_config("qwen3-0.6b", base_num_decoder_layers=2), mesh=_cpu_mesh(), include_optimizer=False
+    )
+    verify_sharding_golden(
+        rep_q,
+        {
+            "token_embedder.embedding": P(tensor_ax, fsdp_ax),
+            "decoder.decoder_norm.scale": P(None),
+            "decoder.layers.layers.0.self_attention.query.kernel": P(fsdp_ax, tensor_ax, None),
+            "decoder.layers.layers.0.mlp.wi_0.kernel": P(fsdp_ax, tensor_ax),
+            "decoder.layers.layers.0.mlp.wo.kernel": P(tensor_ax, fsdp_ax),
+            "expert_parallelism": st.NOT_APPLICABLE,
+        },
+        check_divisibility=True,
+        check_unsharded_2d_weights=True,
+    )
+    with self.assertRaisesRegex(AssertionError, "fully replicated"):
+      verify_sharding_golden(
+          {"bad.weight": P(None, None)},
+          {},
+          mesh=_cpu_mesh(),
+          param_shapes={"bad.weight": (8, 8)},
+          check_unsharded_2d_weights=True,
+      )
+    with self.assertRaisesRegex(AssertionError, "token_embedder.embedding"):
+      verify_sharding_golden(rep_q, {"token_embedder.embedding": P()})
+    with self.assertRaisesRegex(AssertionError, "not divisible by"):
+      verify_sharding_golden(
+          rep_q,
+          {"token_embedder.embedding": P(tensor_ax, fsdp_ax)},
+          mesh=_cpu_mesh(),
+          param_shapes={"token_embedder.embedding": (3, 3)},
+      )
+
+    mesh_ep, fsdp_exp = _cpu_mesh(fsdp=2, tensor=1, expert=2), ("fsdp", "expert")
+    rep_gm = aot_estimator.trace_abstract_sharding(
+        _init_config("granite-3.0-1b-a400m", base_num_decoder_layers=2), mesh=mesh_ep, include_optimizer=False
+    )
+    verify_sharding_golden(
+        rep_gm,
+        {
+            "embed_tokens.embedding": P(None, fsdp_exp),
+            "layers.self_attn.q_proj.kernel": P(None, fsdp_exp, "tensor"),
+            "layers.block_sparse_moe.router.weight": P(None, fsdp_exp, None),
+            "layers.block_sparse_moe.experts.gate_up_proj": P(None, fsdp_exp, None, None, "tensor"),
+            "layers.block_sparse_moe.experts.down_proj": P(None, fsdp_exp, "tensor", None),
+            "expert_parallelism": st.SUPPORTED,
+        },
+        check_divisibility=True,
+        check_unsharded_2d_weights=True,
+        unsharded_allowlist=("layernorm", "norm"),
+    )
+
+    rep_q38 = aot_estimator.trace_abstract_sharding(
+        _init_config("qwen3.8-flash-next-mini"), mesh=mesh_ep, include_optimizer=False
+    )
+    ep_fsdp, ep_t = ("fsdp", "fsdp_transpose", "context"), ("tensor", "tensor_sequence")
+    self.assertEqual(
+        verify_sharding_golden(
+            rep_q38,
+            {
+                "decoder.layers_0.mlp.experts.gate_up_proj": P("expert", ep_fsdp, None, ep_t),
+                "decoder.layers_0.mlp.experts.down_proj": P("expert", ep_t, ep_fsdp),
+                "decoder.layers_3.mlp.experts.gate_up_proj": P("expert", ep_fsdp, None, ep_t),
+                "mtp.layers_0.mlp.experts.gate_up_proj": P("expert", ep_fsdp, None, ep_t),
+                "expert_parallelism": st.SUPPORTED,
+            },
+            check_divisibility=True,
+        )["expert_parallelism"],
+        st.SUPPORTED,
+    )
+    moe_map = {"decoder.layers_0.mlp.experts.gate_up_proj": P("expert", "fsdp", None, "tensor")}
+    with self.assertRaisesRegex(AssertionError, "expected NOT_APPLICABLE, got SUPPORTED"):
+      verify_sharding_golden(moe_map, {"expert_parallelism": st.NOT_APPLICABLE}, mesh=mesh_ep)
+    for bad_key, pat in (("expert_paralellism", "Unknown capability key"), ("remat", "Active-feature capability")):
+      with self.assertRaisesRegex(AssertionError, pat):
+        verify_sharding_golden(moe_map, {bad_key: st.NOT_APPLICABLE}, mesh=mesh_ep)
 
 
 if __name__ == "__main__":
