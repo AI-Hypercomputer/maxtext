@@ -391,6 +391,47 @@ class TestGetOptimizer(unittest.TestCase):
     self.assertFalse(jnp.array_equal(model.kernel[...], jnp.ones(3)))
     self.assertTrue(jnp.array_equal(model.bound[...], jnp.ones(3)))
 
+  def test_tunix_shards_optimizer_state_with_untrainable_params(self):
+    """Tunix shards the optimizer state on the mesh before the first actor update, as for Gemma4's `layer_scalar`."""
+    import jax  # pylint: disable=import-outside-toplevel
+    import jax.numpy as jnp  # pylint: disable=import-outside-toplevel
+    import numpy as np  # pylint: disable=import-outside-toplevel
+    from flax import nnx  # pylint: disable=import-outside-toplevel
+    from tunix.sft import peft_trainer  # pylint: disable=import-outside-toplevel
+    from maxtext.common.common_types import UntrainableParam  # pylint: disable=import-outside-toplevel
+
+    config = self._make_optimizer_config(gradient_clipping_threshold=1.0)
+    config.learning_rate, config.warmup_steps_fraction = 1.0, 0.0
+    model = nnx.Dict(
+        kernel=nnx.Param(jnp.ones((2 * jax.device_count(), 2)), sharding=("fsdp", None)),
+        layer_scalar=UntrainableParam(jnp.ones((1,)), sharding=(None,)),
+    )
+    trainer = peft_trainer.PeftTrainer(
+        model, utils_rl.get_optimizer(config, model), peft_trainer.TrainingConfig(eval_every_n_steps=1, max_steps=1)
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()), ("fsdp",))
+
+    @nnx.jit
+    def update(model, optimizer, grads):
+      optimizer.update(model, grads)
+
+    with mesh:
+      trainer.jit_train_and_eval_step()
+      opt_slots = {
+          jax.tree_util.keystr(path): leaf
+          for path, leaf in jax.tree_util.tree_leaves_with_path(nnx.state(trainer.optimizer, nnx.optimizer.OptState))
+      }
+      update(model, trainer.optimizer, jax.tree_util.tree_map(jnp.ones_like, nnx.state(model, nnx.Param)))
+
+    kernel_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None))
+    kernel_slots = [leaf for path, leaf in opt_slots.items() if "'kernel'" in path]
+    self.assertEqual(len(kernel_slots), 2, opt_slots.keys())  # Adam's mu and nu.
+    for leaf in kernel_slots:
+      self.assertTrue(leaf.sharding.is_equivalent_to(kernel_sharding, leaf.ndim), leaf.sharding)
+    self.assertFalse([path for path in opt_slots if "layer_scalar" in path])
+    self.assertFalse(jnp.array_equal(model.kernel[...], jnp.ones_like(model.kernel[...])))
+    self.assertTrue(jnp.array_equal(model.layer_scalar[...], jnp.ones((1,))))
+
 
 class TestFormatMaxTextMessages(unittest.TestCase):
   """Tests for utils_rl.format_maxtext_messages."""
