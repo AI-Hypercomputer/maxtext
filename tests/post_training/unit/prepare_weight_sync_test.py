@@ -16,10 +16,12 @@
 
 # pylint: disable=protected-access
 
+import dataclasses
 import gc
 import os
 import re
 import sys
+import time
 import types
 import weakref
 
@@ -89,8 +91,12 @@ class PrepareWeightSyncTest(unittest.TestCase):
     # Create engine instance without running heavy __init__
     self.engine = MaxTextTrainingEngine.__new__(MaxTextTrainingEngine)
     self.engine._raiden_sync = None
+    self.engine._raiden_patch_capacity_fn = None
     self.engine._last_staged_step = None
+    self.engine._last_staged_delta_key = None
     self.engine._staged_metadata = None
+    self.engine._rollout_mesh_shapes = None
+    self.engine._rollout_replicate_max_bytes = 16 * 1024 * 1024
     self.engine._train_step = 0
     self.engine._profiler = None
     self.engine._throttler = mock.MagicMock()
@@ -646,6 +652,217 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.assertEqual(len(ctx.exception.problems), 1)
     self.assertTrue(ctx.exception.problems[0].startswith("missing: params-gate-bias"))
     self.assertEqual(mock_sync.bind.call_count, 1)
+
+  def test_delta_off_by_default_omits_delta_kwargs_and_reuses_same_step(self):
+    raw_meta = [self._make_dummy_metadata(num_vars=2)]
+    mock_sync = self._make_mock_sync()
+    mock_sync.work_unit_metadata_all.return_value = raw_meta
+    self.engine._weight_converter.convert.return_value = {"p0": 0}
+
+    req1 = types.SimpleNamespace(extra_config={"uuid": 1})
+    req2 = types.SimpleNamespace(extra_config={"uuid": 2})
+
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync) as mock_sync_cls:
+      first = self.engine.prepare_weight_sync(sync_request=req1)
+      second = self.engine.prepare_weight_sync(sync_request=req2)
+
+    mock_sync_cls.assert_called_once_with(
+        job_name="trainer",
+        worker_index=jax.process_index(),
+        auto_h2d=False,
+        parallelism=4,
+    )
+    # Default-off omits sync_request from d2h() for compatibility with older Tunix/Raiden
+    # and preserves same-step reuse across different uuids.
+    mock_sync.d2h.assert_called_once_with()
+    # Metadata lacking a `d2h_s` field is returned verbatim.
+    self.assertIs(first, raw_meta)
+    self.assertIs(second, raw_meta)
+
+  def test_init_rejects_non_callable_raiden_patch_capacity_fn(self):
+    bad_fn: object = "not-callable"
+    with self.assertRaisesRegex(TypeError, "raiden_patch_capacity_fn must be callable or None"):
+      MaxTextTrainingEngine(
+          training_config=self.engine._config,
+          raiden_patch_capacity_fn=bad_fn,  # pyrefly: ignore[bad-argument-type]
+      )
+
+  def test_delta_passthrough_retry_and_invalid_generation_handling(self):
+    def _cap_fn(name, arr):
+      del name, arr
+      return 16
+
+    self.engine._raiden_patch_capacity_fn = _cap_fn
+    mock_sync = self._make_mock_sync()
+    self.engine._weight_converter.convert.return_value = {"p0": 0}
+
+    req1 = types.SimpleNamespace(extra_config={"uuid": 10, "delta_base_generation": None})
+    req1_dup = types.SimpleNamespace(extra_config={"uuid": np.int64(10), "delta_base_generation": None})
+    req1_diff_base = types.SimpleNamespace(extra_config={"uuid": 10, "delta_base_generation": 9})
+    req2 = types.SimpleNamespace(extra_config={"uuid": 11, "delta_base_generation": 10})
+    req_bool = types.SimpleNamespace(extra_config={"uuid": True, "delta_base_generation": None})
+    req_zero = types.SimpleNamespace(extra_config={"uuid": 0, "delta_base_generation": None})
+    req_overflow = types.SimpleNamespace(extra_config={"uuid": 1 << 64, "delta_base_generation": None})
+    req_self = types.SimpleNamespace(extra_config={"uuid": 11, "delta_base_generation": 11})
+    req_bad_base = types.SimpleNamespace(extra_config={"uuid": 11, "delta_base_generation": 0})
+
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync) as mock_sync_cls:
+      self.engine.prepare_weight_sync(sync_request=req1)
+      mock_sync_cls.assert_called_once_with(
+          job_name="trainer",
+          worker_index=jax.process_index(),
+          auto_h2d=False,
+          parallelism=4,
+          patch_capacity_fn=_cap_fn,
+      )
+      mock_sync.d2h.assert_called_once_with(req1)
+
+      # Same step, uuid, and base generation reuses staged metadata.
+      self.engine.prepare_weight_sync(sync_request=req1_dup)
+      self.assertEqual(mock_sync.d2h.call_count, 1)
+
+      # Different base generation or new uuid must re-run d2h.
+      self.engine.prepare_weight_sync(sync_request=req1_diff_base)
+      self.assertEqual(mock_sync.d2h.call_count, 2)
+      self.assertEqual(mock_sync.d2h.call_args, mock.call(req1_diff_base))
+
+      self.engine.prepare_weight_sync(sync_request=req2)
+      self.assertEqual(mock_sync.d2h.call_count, 3)
+      self.assertEqual(mock_sync.d2h.call_args, mock.call(req2))
+
+      # Invalid generations (bool, 0, >= 2**64, self-diff, bad base) never hit the reuse shortcut.
+      for bad_req in (req_bool, req_zero, req_overflow, req_self, req_bad_base, req_bad_base):
+        prev_calls = mock_sync.d2h.call_count
+        self.engine.prepare_weight_sync(sync_request=bad_req)
+        self.assertEqual(mock_sync.d2h.call_count, prev_calls + 1)
+        self.assertEqual(mock_sync.d2h.call_args, mock.call(bad_req))
+
+      # A failed retry after purge clears staged keys so re-sending the prior uuid re-stages.
+      self.engine.prepare_weight_sync(sync_request=req2)
+      before_fail = mock_sync.d2h.call_count
+      mock_sync.d2h.side_effect = RuntimeError("transient d2h failure")
+      with self.assertRaisesRegex(RuntimeError, "transient d2h failure"):
+        self.engine.prepare_weight_sync(sync_request=types.SimpleNamespace(extra_config={"uuid": 12}))
+      self.assertIsNone(self.engine._last_staged_step)
+      self.assertIsNone(self.engine._last_staged_delta_key)
+      mock_sync.d2h.side_effect = None
+      self.engine.prepare_weight_sync(sync_request=req2)
+      self.assertEqual(mock_sync.d2h.call_count, before_fail + 2)
+
+  def test_set_rollout_mesh_shapes_canonicalizes_validates_and_filters_delta_fn(self):
+    raw_shapes = {
+        "model.decoder.layers_0.full_attn.key.kernel": [1, 8, 1],
+        "base.token_embedder.embedding.value": [2, 1],
+    }
+    self.engine.set_rollout_mesh_shapes(raw_shapes, replicate_max_bytes=16 * 1024 * 1024)
+    self.engine._weight_converter.set_rollout_mesh_shapes.assert_called_once_with(
+        raw_shapes, replicate_max_bytes=16 * 1024 * 1024
+    )
+
+    # Validation rejects bool/negative threshold, non-positive/bool dims, and canonical conflicts.
+    with self.assertRaisesRegex(ValueError, "replicate_max_bytes"):
+      self.engine.set_rollout_mesh_shapes(raw_shapes, replicate_max_bytes=-1)
+    with self.assertRaisesRegex(ValueError, "replicate_max_bytes"):
+      self.engine.set_rollout_mesh_shapes(raw_shapes, replicate_max_bytes=True)
+    with self.assertRaisesRegex(ValueError, "Rollout mesh shape dim"):
+      self.engine.set_rollout_mesh_shapes({"token_embedder.embedding": [0, 1]})
+    with self.assertRaisesRegex(ValueError, "Rollout mesh shape dim"):
+      self.engine.set_rollout_mesh_shapes({"token_embedder.embedding": [True, 1]})
+    with self.assertRaisesRegex(ValueError, "Conflicting rollout mesh shapes"):
+      self.engine.set_rollout_mesh_shapes({"model.a": [2, 1], "base.a": [1, 2]})
+
+    # Wrapped patch_capacity_fn filters rollout-misaligned layers to dense (0) without tunix delta_manifest.
+    def _cap_fn(name, arr):
+      del name, arr
+      return 16
+
+    self.engine._raiden_patch_capacity_fn = _cap_fn
+    mock_sync = self._make_mock_sync()
+    self.engine._weight_converter.convert.return_value = {"p0": 0}
+    req = types.SimpleNamespace(extra_config={"uuid": 1, "delta_base_generation": None})
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync) as mock_sync_cls:
+      self.engine.prepare_weight_sync(sync_request=req)
+
+    wrapped = mock_sync_cls.call_args.kwargs["patch_capacity_fn"]
+    mesh = jax.sharding.AbstractMesh((2, 2), ("fsdp", "expert"))
+    # Aligned: trainer (4, 1) % rollout (2, 1) == 0 -> keeps capacity 16.
+    aligned_arr = types.SimpleNamespace(
+        shape=(8, 4),
+        sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(("fsdp", "expert"), None)),
+    )
+    self.assertEqual(wrapped("token_embedder.embedding", aligned_arr), 16)
+    # Misaligned (e.g. relaxed KV kernel): trainer (1, 4, 1) vs rollout (1, 8, 1) -> 0 (dense).
+    misaligned_arr = types.SimpleNamespace(
+        shape=(8, 8, 4),
+        sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, ("fsdp", "expert"), None)),
+    )
+    self.assertEqual(wrapped("decoder.layers.0.full_attn.key.kernel", misaligned_arr), 0)
+    # Unsharded array fails closed to dense (0); untracked key keeps capacity 16.
+    self.assertEqual(wrapped("token_embedder.embedding", types.SimpleNamespace(shape=(8, 4))), 0)
+    self.assertEqual(wrapped("decoder.untracked", aligned_arr), 16)
+
+    # Once Raiden is bound, equivalent canonical keys remain idempotent without forwarding again.
+    self.engine.set_rollout_mesh_shapes(
+        {
+            "decoder.layers.0.full_attn.key.kernel": (1, 8, 1),
+            "token_embedder.embedding": (2, 1),
+        },
+        replicate_max_bytes=16 * 1024 * 1024,
+    )
+    self.assertEqual(self.engine._weight_converter.set_rollout_mesh_shapes.call_count, 1)
+
+    # Changing mesh shapes or threshold after round 0 raises RuntimeError.
+    with self.assertRaisesRegex(RuntimeError, "before the first prepare_weight_sync"):
+      self.engine.set_rollout_mesh_shapes({"token_embedder.embedding": [1, 8]})
+    with self.assertRaisesRegex(RuntimeError, "before the first prepare_weight_sync"):
+      self.engine.set_rollout_mesh_shapes(raw_shapes, replicate_max_bytes=8 * 1024 * 1024)
+
+  def test_prepare_weight_sync_attaches_d2h_s_and_excludes_convert_s(self):
+    @dataclasses.dataclass(frozen=True)
+    class _FakeWorkUnitMetadata:
+      variables: tuple[str, ...] = ("v0",)
+      mesh_axes: tuple[str, ...] = ("fsdp",)
+      d2h_s: float | None = None
+
+    @dataclasses.dataclass(frozen=True)
+    class _NonInitD2hMetadata:
+      variables: tuple[str, ...] = ("v0",)
+      mesh_axes: tuple[str, ...] = ("fsdp",)
+      d2h_s: float | None = dataclasses.field(default=None, init=False)
+
+    now = [100.0]
+
+    def _fake_monotonic():
+      return now[0]
+
+    mock_sync = self._make_mock_sync()
+    mock_sync.work_unit_metadata_all.return_value = [_FakeWorkUnitMetadata(), _NonInitD2hMetadata()]
+
+    def _slow_convert(*args, **kwargs):
+      del args, kwargs
+      now[0] += 0.50
+      return {"p0": 0}
+
+    def _fast_d2h(*args, **kwargs):
+      del args, kwargs
+      now[0] += 0.025
+
+    self.engine._weight_converter.convert.side_effect = _slow_convert
+    mock_sync.d2h.side_effect = _fast_d2h
+
+    with (
+        mock.patch.object(time, "monotonic", side_effect=_fake_monotonic),
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync),
+    ):
+      first_meta = self.engine.prepare_weight_sync()
+      reused_meta = self.engine.prepare_weight_sync()
+
+    self.assertEqual(len(first_meta), 2)
+    self.assertAlmostEqual(first_meta[0].d2h_s, 0.025, places=9)
+    self.assertIsNone(first_meta[1].d2h_s)
+    # Reused staging skips D2H and reports d2h_s=0.0 without mutating the first return value.
+    self.assertEqual(reused_meta[0].d2h_s, 0.0)
+    self.assertAlmostEqual(first_meta[0].d2h_s, 0.025, places=9)
 
 
 if __name__ == "__main__":

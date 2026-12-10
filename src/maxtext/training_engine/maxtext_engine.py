@@ -20,7 +20,7 @@ the MaxRL AbstractTrainer interface without running an outer loop.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import enum
@@ -38,12 +38,12 @@ from maxtext.common import common_types
 from maxtext.common import train_state_nnx
 from maxtext.configs import pyconfig
 from maxtext.integration.tunix.weight_mapping import raiden_unscan
+from maxtext.integration.vllm import weight_converter
 from maxtext.integration.vllm.convert_utils import (
     is_verify_weights_enabled,
     resolve_prefuse_moe_weights,
     resolve_rollout_tp,
 )
-from maxtext.integration.vllm.weight_converter import WeightConverter
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import abstract_engine
@@ -499,6 +499,100 @@ class _StepTimer:
     return time.monotonic() - self._start
 
 
+def _with_d2h_s(metadata: Sequence[Any], d2h_s: float) -> Any:
+  """Attaches `d2h_s` onto `WorkUnitMetadata` items when the init field exists."""
+  updated = False
+  tagged: list[Any] = []
+  for item in metadata:
+    if (
+        dataclasses.is_dataclass(item)
+        and not isinstance(item, type)
+        and any(f.name == "d2h_s" and f.init for f in dataclasses.fields(item))
+    ):
+      tagged.append(dataclasses.replace(item, d2h_s=d2h_s))
+      updated = True
+    else:
+      tagged.append(item)
+  return tagged if updated else metadata
+
+
+def _parse_delta_generation(value: Any) -> int | None:
+  """Returns `int(value)` when `value` is a non-bool uint64 generation (`1 <= v < 2**64`), else None."""
+  if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+    return None
+  gen = int(value)
+  return gen if 0 < gen < (1 << 64) else None
+
+
+def _extract_delta_request_key(sync_request: Any) -> tuple[int, int | None] | None:
+  """Returns `(uuid, delta_base_generation)` when valid for same-step reuse, else None."""
+  if sync_request is None:
+    return None
+  extra_config = getattr(sync_request, "extra_config", None)
+  if not isinstance(extra_config, Mapping):
+    return None
+  req_uuid = _parse_delta_generation(extra_config.get("uuid"))
+  if req_uuid is None:
+    return None
+  raw_base_gen = extra_config.get("delta_base_generation")
+  if raw_base_gen is None:
+    return (req_uuid, None)
+  base_gen = _parse_delta_generation(raw_base_gen)
+  if base_gen is None or base_gen == req_uuid:
+    return None
+  return (req_uuid, base_gen)
+
+
+def _filter_aligned_patch_capacity_fn(
+    patch_capacity_fn: Callable[[str, Any], int],
+    rollout_mesh_shapes: Mapping[str, tuple[int, ...]],
+) -> Callable[[str, Any], int]:
+  """Wraps `patch_capacity_fn` to return 0 for rollout-misaligned weights.
+
+  Delta encoding requires every rollout shard to consist of whole trainer
+  shards (`trainer_shards[d] % rollout_shards[d] == 0` on every axis). Weights
+  relaxed during conversion (for example 3D+ 16-bit attention KV kernels) stay
+  dense instead of failing patch validation on the rollout.
+
+  Args:
+    patch_capacity_fn: Underlying `(name, array) -> capacity` selector.
+    rollout_mesh_shapes: Canonicalized mapping from weight key to rollout
+      per-axis shard counts.
+
+  Returns:
+    Wrapped callback returning 0 whenever an array's trainer sharding is not a
+    per-axis multiple of its rollout sharding (or lacks `shard_shape`).
+  """
+
+  def _guarded(name: str, arr: Any) -> int:
+    capacity = patch_capacity_fn(name, arr)
+    if capacity <= 0:
+      return 0
+    if not rollout_mesh_shapes:
+      return capacity
+    rollout_mesh = rollout_mesh_shapes.get(name)
+    if rollout_mesh is None:
+      rollout_mesh = rollout_mesh_shapes.get(weight_converter.canonical_param_key(name))
+    if rollout_mesh is None:
+      return capacity
+    arr_sharding = getattr(arr, "sharding", None)
+    if arr_sharding is None or not hasattr(arr_sharding, "shard_shape"):
+      return 0
+    global_shape = tuple(int(d) for d in arr.shape)
+    try:
+      shard_shape = tuple(int(d) for d in arr_sharding.shard_shape(global_shape))
+    except ValueError:
+      return 0
+    if len(global_shape) != len(rollout_mesh) or any(s <= 0 or g % s != 0 for g, s in zip(global_shape, shard_shape)):
+      return 0
+    trainer_shards = tuple(g // s for g, s in zip(global_shape, shard_shape))
+    if not all(r > 0 and t % r == 0 for t, r in zip(trainer_shards, rollout_mesh)):
+      return 0
+    return capacity
+
+  return _guarded
+
+
 class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   """Concrete trainer wrapping MaxText single-step SPMD execution for NNX models."""
 
@@ -509,6 +603,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       wrap_with_tunix_adapter: bool = False,
       tokenizer_pad_id: int | None = None,
       checkpoint_multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
+      raiden_patch_capacity_fn: Callable[[str, Any], int] | None = None,
   ) -> None:
     """Initializes the MaxText trainer state and sharded model.
 
@@ -526,9 +621,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         saves or restores (including `load_parameters_path`), e.g. to scope barriers and the primary host
         to the processes of `mesh` when they share a `jax.distributed` world with processes that never
         checkpoint. None keeps Orbax's all-process defaults.
+      raiden_patch_capacity_fn: Optional callback `(name, array) -> int` returning the delta-sync patch
+        capacity per tensor (0 disables delta encoding for that tensor). None disables delta weight sync.
 
     Raises:
-      TypeError: If training_config is not a pyconfig.HyperParameters instance.
+      TypeError: If training_config is not a pyconfig.HyperParameters instance, or if
+        `raiden_patch_capacity_fn` is neither callable nor None.
       ValueError: If training_config.model_name is not specified or empty, or if `wrap_with_tunix_adapter`
         is requested without `tokenizer_pad_id` or without a `mesh`.
       NotImplementedError: If `training_config.lora.enable_lora` is True. This engine has no LoRA
@@ -540,6 +638,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       raise TypeError(
           "MaxTextTrainingEngine requires a pyconfig.HyperParameters instance," f" got {type(training_config).__name__}"
       )
+    if raiden_patch_capacity_fn is not None and not callable(raiden_patch_capacity_fn):
+      raise TypeError(f"raiden_patch_capacity_fn must be callable or None, got {type(raiden_patch_capacity_fn).__name__}")
     if wrap_with_tunix_adapter:
       if tokenizer_pad_id is None:
         raise ValueError(
@@ -669,11 +769,15 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._throttler = inflight_throttler.InflightThrottler(config=self._config, metrics_logger=self._metrics_logger)
     self._profiler = profiler_module.MicroStepProfiler(self._config)
     self._raiden_sync: Any = None
+    self._raiden_patch_capacity_fn = raiden_patch_capacity_fn
     self._last_staged_step: Optional[int] = None
+    self._last_staged_delta_key: tuple[int, int | None] | None = None
     self._staged_metadata: Any = None
     # Stays None unless the rollout worker calls `set_target_state`; the converter reads it
     # on every sync and treats None as "no target", i.e. target-free conversion.
     self._target_state: Any = None
+    self._rollout_mesh_shapes: dict[str, tuple[int, ...]] | None = None
+    self._rollout_replicate_max_bytes: int = weight_converter.DEFAULT_ALIGN_REPLICATE_MAX_BYTES
     self._use_weight_converter = bool(self._config.use_weight_converter)
     self._rollout_backend = self._config.rollout_backend
     self._weight_sync_manifest_check = bool(self._config.weight_sync_manifest_check)
@@ -683,7 +787,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     moe_tp = self._config.moe_mlp_tp_size or rollout_tp
     prefuse_moe = resolve_prefuse_moe_weights(self._config)
     if self._use_weight_converter:
-      self._weight_converter = WeightConverter(
+      self._weight_converter = weight_converter.WeightConverter(
           config=self._config,
           tp=rollout_tp,
           kv_tp_size=kv_tp,
@@ -2234,6 +2338,54 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     self._target_state = target_state
 
+  def _clear_staged_state(self) -> None:
+    """Clears cached staging metadata and step/generation keys."""
+    self._last_staged_step = None
+    self._last_staged_delta_key = None
+    self._staged_metadata = None
+
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Mapping[str, Sequence[int]] | None,
+      *,
+      replicate_max_bytes: int = weight_converter.DEFAULT_ALIGN_REPLICATE_MAX_BYTES,
+  ) -> None:
+    """Configures rollout weight mesh shapes for trainer-side ICI sharding alignment.
+
+    Must be called before the first `prepare_weight_sync()` because Raiden FFI
+    locks per-shard buffer byte sizes on round 0.
+
+    Args:
+      mesh_shapes: Mapping from parameter key to rollout logical mesh shape
+        (positive shards per tensor dimension), or None to disable alignment.
+      replicate_max_bytes: Global tensor byte threshold below which unused
+        trainer mesh axes are left replicated to match the rollout shard grid.
+
+    Raises:
+      ValueError: If `replicate_max_bytes` is invalid or `mesh_shapes` contains
+        non-positive/non-integer dims or conflicting duplicate canonical keys.
+      RuntimeError: If called with changed settings after the first
+        `prepare_weight_sync()` has already created `_raiden_sync`.
+    """
+    validated_max_bytes = weight_converter.validate_replicate_max_bytes(replicate_max_bytes)
+    normalized = weight_converter.normalize_rollout_mesh_shapes(mesh_shapes)
+    if self._raiden_sync is not None:
+      if (normalized, validated_max_bytes) != (self._rollout_mesh_shapes, self._rollout_replicate_max_bytes):
+        raise RuntimeError(
+            "set_rollout_mesh_shapes must be called before the first prepare_weight_sync() because Raiden locks shard"
+            " sizes on round 0."
+        )
+      return
+    self._rollout_mesh_shapes = normalized
+    self._rollout_replicate_max_bytes = validated_max_bytes
+    if self._use_weight_converter and self._weight_converter is not None:
+      self._weight_converter.set_rollout_mesh_shapes(mesh_shapes, replicate_max_bytes=validated_max_bytes)
+    elif normalized is not None:
+      logging.info(
+          "MaxTextTrainingEngine: use_weight_converter is False; rollout mesh shapes will filter delta layers without"
+          " trainer ICI resharding."
+      )
+
   def _check_weight_sync_spec(self, converted_state: Any, timer: _StepTimer) -> list[str]:
     """Returns weight spec mismatches against `_target_state`, or `[]` when disabled or skipped."""
     timer.timings["manifest_check_s"] = 0.0
@@ -2263,13 +2415,13 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     Args:
       sync_request: The round's request from Tunix's `WeightSyncCoordinator`, forwarded by
-        `TrainerWorker`. Unused: staging does not depend on the round.
+        `TrainerWorker`. Forwarded to `RaidenSynchronizer.d2h` when delta weight sync is
+        enabled (`raiden_patch_capacity_fn` is set) so it can read the round's generations.
       staging_transport: Weight staging transport ('raiden' or custom).
 
     Returns:
       Sequence of WorkUnitMetadata or synchronization endpoints.
     """
-    del sync_request
     timer = _StepTimer()
     if staging_transport == "raiden":
       try:
@@ -2286,11 +2438,17 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
             " tunix build that ships it, or select a different staging_transport."
         ) from exc
 
-      if (
+      delta_key = _extract_delta_request_key(sync_request) if self._raiden_patch_capacity_fn is not None else None
+      reuse_staged = (
           self._raiden_sync is not None
           and self._last_staged_step == self.train_step
           and self._staged_metadata is not None
-      ):
+      )
+      if reuse_staged and self._raiden_patch_capacity_fn is not None:
+        # A retry of the same step carries a new uuid and may carry a new base
+        # generation; only reuse when both match and are valid non-zero ints.
+        reuse_staged = delta_key is not None and delta_key == self._last_staged_delta_key
+      if reuse_staged:
         total_variables = sum(len(m.variables) for m in self._staged_metadata)
         logging.info(
             "TRAINER_WEIGHT_SYNC_TIMING step=prepare_weight_sync train_step=%d transport=%s reused=True"
@@ -2301,7 +2459,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
             len(self._staged_metadata),
             total_variables,
         )
-        return self._staged_metadata
+        return _with_d2h_s(self._staged_metadata, 0.0)
 
       with jax.profiler.TraceAnnotation("prepare_weight_sync"):
         # 1. Drain in-flight TPU computations so the weights are fully updated, and drop the
@@ -2311,6 +2469,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         with timer.measure("throttler_wait_s"):
           self._throttler.wait_for_all()
 
+        self._clear_staged_state()
         with timer.measure("purge_buffers_s"):
           self._purge_raiden_buffers()
 
@@ -2349,11 +2508,18 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         # optimization depends on.
         with timer.measure("bind_s"):
           if self._raiden_sync is None:
+            sync_kwargs: dict[str, Any] = {}
+            if self._raiden_patch_capacity_fn is not None:
+              patch_fn = self._raiden_patch_capacity_fn
+              if self._rollout_mesh_shapes is not None:
+                patch_fn = _filter_aligned_patch_capacity_fn(patch_fn, dict(self._rollout_mesh_shapes))
+              sync_kwargs["patch_capacity_fn"] = patch_fn
             self._raiden_sync = raiden_synchronizer.RaidenSynchronizer(
                 job_name="trainer",
                 worker_index=jax.process_index(),
                 auto_h2d=False,
                 parallelism=4,
+                **sync_kwargs,
             )
 
           self._raiden_sync.bind(converted_state)
@@ -2362,7 +2528,10 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         # 4. Initiate Device-to-Host transfer to stage weights for network transfer.
         with timer.measure("d2h_s"):
           if self._raiden_sync.active:
-            self._raiden_sync.d2h()
+            if self._raiden_patch_capacity_fn is not None and sync_request is not None:
+              self._raiden_sync.d2h(sync_request)
+            else:
+              self._raiden_sync.d2h()
 
         timer.timings["checksum_s"] = 0.0
         if is_verify_weights_enabled():
@@ -2371,6 +2540,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
         with timer.measure("metadata_s"):
           all_metadata = self._raiden_sync.work_unit_metadata_all()
+        all_metadata = _with_d2h_s(all_metadata, float(timer.timings["d2h_s"]))
         total_variables = sum(len(m.variables) for m in all_metadata)
 
         logging.info(
@@ -2399,6 +2569,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
             total_variables,
         )
         self._last_staged_step = self.train_step
+        self._last_staged_delta_key = delta_key
         self._staged_metadata = all_metadata
         return all_metadata
 
@@ -2415,8 +2586,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     del sync_request
     timer = _StepTimer()
-    self._last_staged_step = None
-    self._staged_metadata = None
+    self._clear_staged_state()
     timer.timings["purge_buffers_s"] = 0.0
     purged_leaves = 0
     if self._raiden_sync:
@@ -2481,8 +2651,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       if hasattr(self._raiden_sync, "close"):
         self._raiden_sync.close()
       self._raiden_sync = None
-    self._last_staged_step = None
-    self._staged_metadata = None
+    self._clear_staged_state()
 
     try:
       if self._checkpoint_dir():
