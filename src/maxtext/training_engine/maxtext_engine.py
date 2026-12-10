@@ -73,7 +73,10 @@ _MODEL_STATE_KEY = "model"
 _OPTIMIZER_STATE_KEY = "optimizer"
 
 # Memory kinds for `optimizer_memory_host_offload`: the optimizer state stays in pinned host
-# memory between updates and is moved to the device only inside `_update_kernel`.
+# memory between updates and is moved to the device only inside `_update_kernel`. Under
+# `optimizer_device_resident_gib > 0`, the largest non-scalar optimizer leaves up to that per-device
+# budget remain in `device` memory between updates and are updated in place via buffer donation,
+# while the remaining optimizer leaves stay in `pinned_host` memory.
 _HOST_MEMORY_KIND = "pinned_host"
 _DEVICE_MEMORY_KIND = "device"
 
@@ -636,6 +639,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     # Set by `_compile_for_batch` under `optimizer_memory_host_offload`: the device shardings
     # `_update_kernel` moves the pinned-host optimizer state onto. `None` without offload.
     self._optimizer_device_shardings: Any = None
+    # Deduplicates the `OPT-RESIDENT` logging announcement per distinct device-resident leaf selection.
+    self._opt_resident_logged: Any = None
     # Micro step count within the current training step. Resets on `update()`.
     self._micro_step_count = 0
     # Every micro step this run has ever folded in across optimizer steps.
@@ -1023,8 +1028,22 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     `Format(None, target)` selects the target memory kind's default layout so arrays that already
     carry a concrete device layout (such as tiled HBM buffers moving to linear pinned host memory)
-    are re-laid out cleanly instead of retaining an incompatible source layout.
+    are re-laid out cleanly instead of retaining an incompatible source layout. When both memory
+    kind and PartitionSpec change (e.g. Zero-1 promotion or demotion on `compile`), reshard in the
+    source memory kind first (avoiding transient replicated HBM spikes on promotion and avoiding
+    combined host-DMA dynamic-slices that require 128-lane chunk alignment on TPU), then switch
+    memory kind with the final spec.
     """
+    src = getattr(leaf, "sharding", None)
+    if (
+        isinstance(src, jax.sharding.NamedSharding)
+        and isinstance(target, jax.sharding.NamedSharding)
+        and src.mesh == target.mesh
+        and src.memory_kind is not None
+        and src.memory_kind != target.memory_kind
+        and src.spec != target.spec
+    ):
+      leaf = jax.device_put(leaf, Format(None, target.with_memory_kind(src.memory_kind)))
     return jax.device_put(leaf, Format(None, target))
 
   def _optimizer_offload_enabled(self) -> bool:
@@ -1037,7 +1056,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     `nnx.Optimizer` builds optax's `count` and its own `step` with `jnp.zeros` under no mesh, and
     allocates parameter-shaped moments replicated across the data axis in device memory. Settling
     the state up front commits scalar bookkeeping leaves to the mesh, shards moments over `data`
-    when Zero-1 is active, and moves optimizer leaves to pinned host memory when
+    when Zero-1 is active, and partitions optimizer leaves across `device` (up to
+    `optimizer_device_resident_gib` per device) and `pinned_host` memory when
     `optimizer_memory_host_offload` is enabled. Idempotent: leaves already on their target
     sharding are left alone.
     """
@@ -1046,23 +1066,48 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     offload = self._optimizer_offload_enabled()
     moved = False
 
-    def place(leaf: Any, is_optimizer: bool) -> Any:
+    def target_base_sharding(leaf: Any, *, is_optimizer: bool) -> Any:
+      if not hasattr(leaf, "shape") or not hasattr(leaf, "dtype"):
+        return None
+      base = self._mesh_sharding(leaf)
+      return (_zero1_sharding(self._mesh, leaf, base) or base) if (is_optimizer and zero1) else base
+
+    def place(leaf: Any, *, is_optimizer: bool, keep_on_device: bool = False) -> Any:
       nonlocal moved
       # `device_put` would turn a Python scalar in the state into a device array.
-      if not hasattr(leaf, "shape") or not hasattr(leaf, "dtype"):
+      target = target_base_sharding(leaf, is_optimizer=is_optimizer)
+      if target is None:
         return leaf
-      base = self._mesh_sharding(leaf)
-      target = (_zero1_sharding(self._mesh, leaf, base) or base) if (is_optimizer and zero1) else base
-      if is_optimizer and offload and target.memory_kind != _HOST_MEMORY_KIND:
-        target = target.with_memory_kind(_HOST_MEMORY_KIND)
+      if is_optimizer and offload:
+        desired_kind = _DEVICE_MEMORY_KIND if keep_on_device else _HOST_MEMORY_KIND
+        if target.memory_kind != desired_kind:
+          target = target.with_memory_kind(desired_kind)
       if getattr(leaf, "sharding", None) == target:
         return leaf
       moved = True
       return self._place_leaf(leaf, target)
 
+    resident = None
+    if offload and _OPTIMIZER_STATE_KEY in state_pure:
+      opt_subtree = state_pure.raw_mapping[_OPTIMIZER_STATE_KEY]
+      # Preserve leaf parity with `opt_subtree` for non-array Python scalars (where `None` would
+      # become a 0-leaf PyTree node and break `jax.tree.map` inside `device_resident_optimizer_mask`).
+      opt_base_shardings = jax.tree.map(
+          lambda leaf: target_base_sharding(leaf, is_optimizer=True) or False,
+          opt_subtree,
+      )
+      resident = self._optimizer_resident_mask(opt_subtree, opt_base_shardings)
     placed = nnx.State(
         {
-            key: jax.tree.map(functools.partial(place, is_optimizer=key == _OPTIMIZER_STATE_KEY), subtree)
+            key: (
+                jax.tree.map(
+                    lambda leaf, keep: place(leaf, is_optimizer=True, keep_on_device=keep),
+                    subtree,
+                    resident,
+                )
+                if key == _OPTIMIZER_STATE_KEY and resident is not None
+                else jax.tree.map(functools.partial(place, is_optimizer=key == _OPTIMIZER_STATE_KEY), subtree)
+            )
             for key, subtree in state_pure.raw_mapping.items()
         }
     )
@@ -1072,6 +1117,48 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     with self._sharding_ctx():
       nnx.update(self.state, placed)
     self._invalidate_pure_state()
+
+  def _optimizer_resident_mask(self, optimizer_pure: Any, optimizer_shardings: Any) -> Any:
+    """Returns a boolean mask of optimizer leaves kept in device memory, or None when all are offloaded.
+
+    Uses `train_state_nnx.device_resident_optimizer_mask` to select the largest non-scalar optimizer
+    leaves (by per-device shard size under `optimizer_shardings`) up to `optimizer_device_resident_gib`.
+    """
+    gib = float(self._config.optimizer_device_resident_gib)
+    if gib == 0.0:
+      return None
+    mask, chosen, resident_bytes, offloaded_bytes = train_state_nnx.device_resident_optimizer_mask(
+        optimizer_pure,
+        optimizer_shardings,
+        device_resident_gib=gib,
+    )
+    names = tuple(path for path, _ in chosen)
+    if names != self._opt_resident_logged:
+      self._opt_resident_logged = names
+      gib_bytes = 1 << 30
+      if not chosen:
+        if offloaded_bytes > 0:
+          logging.warning(
+              "optimizer_device_resident_gib=%.6f GiB is smaller than every optimizer leaf; every leaf stays in"
+              " pinned host memory (%.3f GiB per device offloaded).",
+              gib,
+              offloaded_bytes / gib_bytes,
+          )
+        else:
+          logging.info(
+              "OPT-RESIDENT: optimizer state has no non-scalar leaves; scalar state stays in pinned host memory."
+          )
+      else:
+        logging.info(
+            "OPT-RESIDENT on: %d optimizer leaves (%.3f GiB per device, budget %.3f GiB; %.3f GiB offloaded) "
+            "stay in device memory between updates: %s",
+            len(chosen),
+            resident_bytes / gib_bytes,
+            gib,
+            offloaded_bytes / gib_bytes,
+            ", ".join(f"{path} {size / gib_bytes:.4f}" for path, size in chosen),
+        )
+    return mask if chosen else None
 
   def _reshard_model_params(self, state_pure: Any, params_shardings: Any) -> Any:
     """Returns `state_pure` with its `nnx.Param` leaves moved onto `params_shardings`.
@@ -1241,8 +1328,9 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         jnp.array(0.0, dtype=jnp.float32) if self._config.skip_step_on_nan or self._config.skip_step_on_spikes else None
     )
     if optimizer_device_shardings is not None:
-      # Move offloaded optimizer state from pinned host memory onto device before the update so
-      # optimizer arithmetic runs on device arrays; `out_shardings` returns the new state to host.
+      # Move optimizer state onto device shardings before the update so optimizer arithmetic
+      # runs on device arrays (`jax.device_put` is a no-op for leaves already on device);
+      # `out_shardings` returns offloaded leaves to pinned host while resident leaves stay on device.
       state_pure = self._with_optimizer_state(
           state_pure,
           jax.device_put(state_pure[_OPTIMIZER_STATE_KEY], optimizer_device_shardings),

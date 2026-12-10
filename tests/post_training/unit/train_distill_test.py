@@ -1325,6 +1325,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.gradient_accumulation_steps = 1
     mock_student_cfg.enable_goodput_recording = False
     mock_student_cfg.monitor_goodput = False
+    mock_student_cfg.optimizer_device_resident_gib = 0.0
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
@@ -1441,6 +1442,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.gradient_accumulation_steps = 1
     mock_student_cfg.enable_goodput_recording = False
     mock_student_cfg.monitor_goodput = False
+    mock_student_cfg.optimizer_device_resident_gib = 0.0
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
@@ -1982,6 +1984,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.monitor_goodput = False
     mock_student_cfg.goodput_job_name = "test-distill-job"
     mock_student_cfg.run_name = "test-distill-run"
+    mock_student_cfg.optimizer_device_resident_gib = 0.0
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
@@ -2034,6 +2037,11 @@ class TrainDistillTest(unittest.TestCase):
     mock_recorder = self._run_train_distill_with_goodput(enable_goodput_recording=False)
     self.assertEqual(len(mock_recorder.method_calls), 0)
 
+  def test_train_distill_rejects_student_optimizer_device_resident_gib(self):
+    student_cfg = SimpleNamespace(optimizer_device_resident_gib=0.5)
+    with self.assertRaisesRegex(ValueError, "Distillation does not support optimizer_device_resident_gib"):
+      train_distill.train_distill(student_cfg, SimpleNamespace())
+
   def test_validate_config_rejects_load_balanced_cp(self):
 
     def _cfg(**overrides):
@@ -2042,6 +2050,7 @@ class TrainDistillTest(unittest.TestCase):
           "ici_context_parallelism": 1,
           "dcn_context_parallelism": 1,
           "context_sharding": "context",
+          "optimizer_device_resident_gib": 0.0,
       }
       return SimpleNamespace(**{**defaults, **overrides})
 

@@ -15,12 +15,14 @@
 """The NNX Unified TrainState."""
 
 import collections
+import math
 from typing import Any
 
 from flax import nnx
 from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
+from jax.sharding import NamedSharding
 
 from maxtext.utils import max_logging
 
@@ -136,6 +138,23 @@ def _cast_step(step, dtype):
   """
   if isinstance(step, jax.ShapeDtypeStruct):
     return jax.ShapeDtypeStruct(step.shape, dtype, sharding=getattr(step, "sharding", None))
+  # Stage pinned_host scalars onto device before casting so XLA does not rewrite
+  # kConvert into automatic host compute (which aborts under
+  # --xla_disable_automatic_host_compute_offload) and avoid inline jax.jit closures.
+  sharding = getattr(step, "sharding", None)
+  if isinstance(sharding, NamedSharding) and getattr(sharding, "memory_kind", None) == "pinned_host":
+    device_sharding = sharding.with_memory_kind("device")
+    if step.ndim == 0 and any(d.platform == "cpu" for d in sharding.device_set):
+      # PjRt CPU rejects copying 0-D buffers with a JIT-attached {:S(5)} layout directly via device_put.
+      device_step = jax.device_put(jnp.asarray(step.item(), dtype=step.dtype), device_sharding)
+    else:
+      device_step = jax.device_put(step, device_sharding)
+    casted = jnp.asarray(device_step, dtype=dtype)
+    return jax.device_put(casted, sharding) if jnp.dtype(dtype) == jnp.uint32 else casted
+  if getattr(getattr(step, "aval", None), "memory_space", None) == jax.memory.Space.Host:
+    device_step = jax.device_put(step, jax.memory.Space.Device)
+    casted = jnp.asarray(device_step, dtype=dtype)
+    return jax.device_put(casted, jax.memory.Space.Host) if jnp.dtype(dtype) == jnp.uint32 else casted
   return jnp.asarray(step, dtype=dtype)
 
 
@@ -365,3 +384,81 @@ def apply_checkpoint_aux(aux_state: nnx.State, nnx_aux: dict[str, Any]) -> None:
     max_logging.log(f"Skipping {len(dropped)} nnx_aux entries absent from this model: {shown}{more}")
   if kept:
     nnx.replace_by_pure_dict(aux_state, nnx.traversals.unflatten_mapping(kept))
+
+
+_GIB_BYTES = 1 << 30
+
+
+def _per_device_leaf_bytes(aval: Any, sharding: Any) -> int:
+  """Computes per-device byte footprint of an optimizer state leaf (0 for scalars)."""
+  shape = getattr(aval, "shape", ())
+  dtype = getattr(aval, "dtype", None)
+  if dtype is None or len(shape) == 0:
+    return 0
+  shard_shape = sharding.shard_shape(shape)
+  return int(math.prod(int(d) for d in shard_shape)) * int(jnp.dtype(dtype).itemsize)
+
+
+def device_resident_optimizer_mask(
+    opt_tree: Any,
+    opt_sharding_tree: Any,
+    device_resident_gib: float,
+) -> tuple[Any, list[tuple[str, int]], int, int]:
+  """Builds a boolean residency mask and ordered selection summary for `opt_tree`.
+
+  Candidate non-scalar leaves are sorted stably by `-per_device_bytes` in PyTree flatten order
+  so every SPMD process/host makes identical `device` vs `pinned_host` placement decisions across
+  both `pre_train` and `MaxTextTrainingEngine`.
+
+  Args:
+    opt_tree: Optimizer state PyTree (concrete arrays or abstract `ShapeDtypeStruct`s).
+    opt_sharding_tree: Matching sharding PyTree used to compute per-device shard sizes.
+    device_resident_gib: Per-device HBM budget in GiB (`>= 0`).
+
+  Returns:
+    `(mask_tree, chosen, resident_bytes_per_device, offloaded_bytes_per_device)` where
+    `mask_tree` mirrors `opt_tree` with `True` for device-resident leaves and `False` for
+    host-offloaded leaves, and `chosen` lists `(jax_keystr, per_device_bytes)` in greedy
+    selection order.
+  """
+  budget_bytes = int(float(device_resident_gib) * _GIB_BYTES)
+  aval_leaves, treedef = jax.tree_util.tree_flatten_with_path(opt_tree)
+  leaf_bytes = jax.tree.leaves(jax.tree.map(_per_device_leaf_bytes, opt_tree, opt_sharding_tree))
+  order = sorted(range(len(leaf_bytes)), key=lambda i: -leaf_bytes[i])
+
+  mask_flat = [False] * len(aval_leaves)
+  chosen: list[tuple[str, int]] = []
+  resident_bytes = 0
+  for idx in order:
+    nbytes = leaf_bytes[idx]
+    if nbytes > 0 and resident_bytes + nbytes <= budget_bytes:
+      mask_flat[idx] = True
+      chosen.append((jax.tree_util.keystr(aval_leaves[idx][0]), nbytes))
+      resident_bytes += nbytes
+
+  return jax.tree.unflatten(treedef, mask_flat), chosen, resident_bytes, sum(leaf_bytes) - resident_bytes
+
+
+def partition_optimizer_memory_shardings(
+    abstract_state: nnx.State,
+    state_mesh_shardings: nnx.State,
+    device_resident_gib: float,
+) -> nnx.State:
+  """Partitions optimizer `NamedSharding`s between HBM (`device`) and `pinned_host` under a GiB budget."""
+  resident_mask, chosen, resident_bytes, offloaded_bytes = device_resident_optimizer_mask(
+      abstract_state.optimizer,
+      state_mesh_shardings.optimizer,
+      device_resident_gib=device_resident_gib,
+  )
+  max_logging.log(
+      f"optimizer_device_resident_gib={device_resident_gib:.3f}: keeping {len(chosen)} optimizer leaves "
+      f"({resident_bytes / _GIB_BYTES:.3f} GiB/device) on HBM and offloading "
+      f"{offloaded_bytes / _GIB_BYTES:.3f} GiB/device to pinned_host."
+  )
+  state_mesh_shardings.optimizer = jax.tree.map(
+      lambda sharding, keep: sharding.with_memory_kind("device" if keep else "pinned_host"),
+      state_mesh_shardings.optimizer,
+      resident_mask,
+      is_leaf=lambda x: isinstance(x, NamedSharding),
+  )
+  return state_mesh_shardings
