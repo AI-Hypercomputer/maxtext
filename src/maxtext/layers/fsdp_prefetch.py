@@ -46,49 +46,7 @@ from maxtext.utils import max_logging, maxtext_utils_nnx, sharding
 _on_sparse_core = fsdp_prefetch_common.on_sparse_core
 
 
-def _dcn_mesh_axes(mesh, config=None) -> frozenset[str]:
-  """Mesh axis names of `mesh` (of size > 1) that span multiple slices (DCN).
-
-  The prefetch pipeline assumes multi-slice training keeps the FSDP axes within a slice and runs
-  data parallelism (e.g. `dcn_data_parallelism`) across slices: the DCN axes found here are then
-  batch axes, whose gradient all-reduce gets its own pipeline stage (see
-  `_custom_vjp_prefetch_pipeline_bwd`). FSDP axes that span slices still give correct gradients, but
-  their collectives are left to XLA (not pinned to a SparseCore) and are not tuned.
-  """
-  dcn = set()
-  axis_names = getattr(mesh, "axis_names", None)
-  devices = None if isinstance(mesh, jax.sharding.AbstractMesh) else getattr(mesh, "devices", None)
-  if (
-      axis_names is not None
-      and devices is not None
-      and getattr(devices, "size", 0) > 0
-      and devices.ndim == len(axis_names)
-  ):
-    for i, name in enumerate(axis_names):
-      if devices.shape[i] <= 1:
-        continue
-      rows = iter(devices.swapaxes(0, i).reshape(devices.shape[i], -1))
-      ref = [getattr(d, "slice_index", 0) for d in next(rows)]
-      if any([getattr(d, "slice_index", 0) for d in row] != ref for row in rows):
-        dcn.add(name)
-  if config is not None and axis_names is not None:
-    cfg_axes = getattr(config, "mesh_axes", None)
-    cfg_dcn = getattr(config, "dcn_parallelism", None)
-    if cfg_axes is not None and cfg_dcn is not None:
-      for name, deg in zip(cfg_axes, cfg_dcn):
-        if deg and deg > 1 and mesh.shape.get(name, 1) > 1:
-          dcn.add(name)
-    for name, attr in (
-        ("data", "dcn_data_parallelism"),
-        ("fsdp", "dcn_fsdp_parallelism"),
-        ("fsdp_transpose", "dcn_fsdp_transpose_parallelism"),
-        ("expert", "dcn_expert_parallelism"),
-        ("context", "dcn_context_parallelism"),
-        ("context_usp_ulysses", "dcn_context_usp_ulysses_parallelism"),
-    ):
-      if (getattr(config, attr, 1) or 1) > 1 and mesh.shape.get(name, 1) > 1:
-        dcn.add(name)
-  return frozenset(dcn)
+_dcn_mesh_axes = fsdp_prefetch_common.dcn_mesh_axes
 
 
 def _apply_sharding_hint(
@@ -320,15 +278,7 @@ def _metadata_layer_spec(variable, mesh, rules):
   return jax.sharding.PartitionSpec(*(tuple(spec) + (None,) * (ndim - 1 - len(tuple(spec)))))
 
 
-def _needs_minor_dim_layout_pin(stacked, layer_sharding, mesh):
-  """Whether a per-layer weight is 3D+ and FSDP-sharded on its minor-most dimension."""
-  ndim = getattr(stacked, "ndim", 0) - 1
-  if ndim < 3 or layer_sharding is None or layer_sharding.spec is None or len(layer_sharding.spec) < ndim:
-    return False
-  entry = layer_sharding.spec[ndim - 1]
-  axes = () if entry is None else (tuple(entry) if isinstance(entry, (tuple, list)) else (entry,))
-  axes = tuple(a for a in axes if mesh.shape.get(a, 1) > 1)
-  return bool(sharding.fsdp_axes_for_dim(axes))
+_needs_minor_dim_layout_pin = fsdp_prefetch_common.needs_minor_dim_layout_pin
 
 
 def _uses_sparse_core_gather(stacked, layer_sharding, ctx):
@@ -420,116 +370,13 @@ def _fp8_qag_eligible(names, p, s, mesh, unquantized_modules=()):
 # Primitives that pass their (single) operand through unchanged. A remat residual produced only by a
 # chain of these from a layer input (e.g. `checkpoint_name(inputs, "decoder_layer_input")`) is that
 # input, so it is resupplied in the backward pass instead of being saved a second time.
-_PASSTHROUGH_PRIMITIVES = frozenset(
-    {"name", "copy", "copy_p", "convert_element_type", "sharding_constraint", "reshard", "mesh_cast"}
-)
-
-
-class _ResidualLayout(collections.namedtuple("_ResidualLayout", ["treedef", "src", "saved_avals"])):
-  """Where each residual leaf of `jax.vjp(remat(layer), y, w)` comes from.
-
-  `src[i]` is `("y",)`, `("w", j)`, `("s", j)` or `("c", j)` when residual leaf `i` is the layer
-  input, the j-th gathered weight leaf, the j-th layer-state leaf or the j-th layer-argument leaf
-  (all of which the backward pass has at hand), and None when it is an activation saved by the
-  remat policy. Only the None leaves are carried from the forward to the backward pass.
-  """
-
-
-def _is_literal(v):
-  """Whether a jaxpr atom is a Literal (constant) rather than a Var.
-
-  Only Literals carry a `val`. The Literal type itself is only public under `jax.extend.core`, which
-  is not a dependency available to every MaxText build.
-  """
-  return hasattr(v, "val")
-
-
-def _is_passthrough(eqn):
-  """Whether a jaxpr equation returns its single operand unchanged (see `_PASSTHROUGH_PRIMITIVES`).
-
-  `reduce_precision` to the operand's own precision is an identity that remat inserts around
-  saved values, so it counts as a passthrough too.
-  """
-  if len(eqn.invars) != 1 or len(eqn.outvars) != 1:
-    return False
-  name = eqn.primitive.name
-  if name in _PASSTHROUGH_PRIMITIVES:
-    return True
-  if name == "reduce_precision":
-    dtype = eqn.invars[0].aval.dtype
-    if not jnp.issubdtype(dtype, jnp.floating):
-      return False
-    finfo = jnp.finfo(dtype)
-    return eqn.params.get("exponent_bits") == finfo.nexp and eqn.params.get("mantissa_bits") == finfo.nmant
-  return False
-
-
-def _vjp_residual_layout(f, y, w, layer_state, consts):
-  """Traces `jax.vjp(f, y, w)` abstractly and classifies its residual leaves (see `_ResidualLayout`)."""
-  w_leaves = jax.tree_util.tree_leaves(w)
-  s_leaves = jax.tree_util.tree_leaves(layer_state)
-  c_leaves = jax.tree_util.tree_leaves(consts)
-  treedef_box = []
-
-  def residual_leaves(y, w_leaves, s_leaves, c_leaves):
-    w_ = jax.tree_util.tree_unflatten(jax.tree_util.tree_structure(w), w_leaves)
-    s_ = jax.tree_util.tree_unflatten(jax.tree_util.tree_structure(layer_state), s_leaves)
-    c_ = jax.tree_util.tree_unflatten(jax.tree_util.tree_structure(consts), c_leaves)
-    _, vjp_fn = jax.vjp(lambda y_, w2: f(y_, w2, s_, c_), y, w_)
-    leaves, treedef = jax.tree_util.tree_flatten(vjp_fn)
-    treedef_box.append(treedef)
-    return leaves
-
-  closed = jax.make_jaxpr(residual_leaves)(y, w_leaves, s_leaves, c_leaves)
-  jaxpr = closed.jaxpr
-  origin = {}
-  for i, v in enumerate(jaxpr.invars):
-    if i == 0:
-      origin[v] = ("y",)
-    elif i <= len(w_leaves):
-      origin[v] = ("w", i - 1)
-    elif i <= len(w_leaves) + len(s_leaves):
-      origin[v] = ("s", i - 1 - len(w_leaves))
-    else:
-      origin[v] = ("c", i - 1 - len(w_leaves) - len(s_leaves))
-  for eqn in jaxpr.eqns:
-    if _is_passthrough(eqn):
-      src_var, out_var = eqn.invars[0], eqn.outvars[0]
-      if (
-          not _is_literal(src_var)
-          and src_var in origin
-          and src_var.aval.shape == out_var.aval.shape
-          and src_var.aval.dtype == out_var.aval.dtype
-      ):
-        origin[out_var] = origin[src_var]
-
-  src, saved_avals = [], []
-  for v in jaxpr.outvars:
-    s = None if _is_literal(v) else origin.get(v)
-    src.append(s)
-    if s is None:
-      saved_avals.append(v.aval)
-  return _ResidualLayout(treedef_box[0], tuple(src), tuple(saved_avals))
-
-
-def _split_residuals(vjp_fn, layout):
-  """The residual leaves of `vjp_fn` that the remat policy saves (layout src None)."""
-  leaves = jax.tree_util.tree_leaves(vjp_fn)
-  assert len(leaves) == len(layout.src), (len(leaves), len(layout.src))
-  return tuple(leaf for leaf, s in zip(leaves, layout.src) if s is None)
-
-
-def _rebuild_vjp(layout, saved, y, w, layer_state, consts):
-  """Reassembles the vjp function from the saved residuals and the inputs available in the backward."""
-  groups = {
-      "y": [y],
-      "w": jax.tree_util.tree_leaves(w),
-      "s": jax.tree_util.tree_leaves(layer_state),
-      "c": jax.tree_util.tree_leaves(consts),
-  }
-  saved_iter = iter(saved)
-  leaves = [next(saved_iter) if s is None else groups[s[0]][s[1] if len(s) > 1 else 0] for s in layout.src]
-  return jax.tree_util.tree_unflatten(layout.treedef, leaves)
+_PASSTHROUGH_PRIMITIVES = fsdp_prefetch_common.PASSTHROUGH_PRIMITIVES
+_ResidualLayout = fsdp_prefetch_common.ResidualLayout
+_is_literal = fsdp_prefetch_common.is_literal
+_is_passthrough = fsdp_prefetch_common.is_passthrough
+_vjp_residual_layout = fsdp_prefetch_common.vjp_residual_layout
+_split_residuals = fsdp_prefetch_common.split_residuals
+_rebuild_vjp = fsdp_prefetch_common.rebuild_vjp
 
 
 def _log_saved_residuals(layout, w):
@@ -778,14 +625,8 @@ def _prefetch_setup(
   return params, state, gather_fn, rs_fn, layout_fn, fwd_layer, layer_vjp_fn
 
 
-def _slice_at(tree, idx):
-  """Layer `idx` of a layer-stacked pytree."""
-  return jax.tree.map(lambda x: x[idx], tree)
-
-
-def _slice_range(tree, start, end):
-  """Layers `start .. end-1` of a layer-stacked pytree."""
-  return jax.tree.map(lambda x: x[start:end], tree)
+_slice_at = fsdp_prefetch_common.slice_at
+_slice_range = fsdp_prefetch_common.slice_range
 
 
 def _expand0(tree):
@@ -839,33 +680,10 @@ def _split_inter_cotangents(g_inter):
   return tuple(diff_leaves), rebuild
 
 
-def _with_memory_kind(x, kind):
-  """`jax.device_put`s `x` to memory `kind` ("pinned_host" or "device"), keeping its sharding."""
-  s = jax.typeof(x).sharding
-  if not isinstance(s, NamedSharding):
-    return x
-  return jax.device_put(x, s.with_memory_kind(kind))
-
-
-def _host_stack_buffer(y, n):
-  """A zero `[n, *y.shape]` buffer in host memory, filled one layer input at a time.
-
-  Writing each offloaded input into it with a `dynamic_update_slice` (rather than stacking the inputs
-  as scan outputs, which `unroll=2` builds by concatenating pairs of inputs) is the pattern XLA's host
-  offloader lowers to an async device-to-host copy into a slice of the buffer, instead of host compute.
-  """
-  return _with_memory_kind(jnp.zeros_like(jnp.broadcast_to(y[None], (n,) + y.shape)), "pinned_host")
-
-
-def _host_stack_write(buf, y, idx):
-  """Writes `y` into slot `idx` of host buffer `buf`, expanding axis 0 on device before the host copy."""
-  return jax.lax.dynamic_update_slice(buf, _with_memory_kind(y[None], "pinned_host"), (idx,) + (0,) * y.ndim)
-
-
-def _host_stack_read(buf, idx):
-  """Reads slot `idx` from host buffer `buf` to device, squeezing axis 0 on device after the host copy."""
-  s = jax.lax.dynamic_slice(buf, (idx,) + (0,) * (buf.ndim - 1), (1,) + buf.shape[1:])
-  return jnp.squeeze(_with_memory_kind(s, "device"), axis=0)
+_with_memory_kind = fsdp_prefetch_common.with_memory_kind
+_host_stack_buffer = fsdp_prefetch_common.host_stack_buffer
+_host_stack_write = fsdp_prefetch_common.host_stack_write
+_host_stack_read = fsdp_prefetch_common.host_stack_read
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 6, 7))
@@ -1186,24 +1004,7 @@ def _also_save_sublayer_inputs(remat_policy):
   return policy
 
 
-def _keep_layer_inputs_on_device(remat_policy):
-  """Returns `remat_policy` with `decoder_layer_input` saved instead of offloaded.
-
-  The pipeline saves each layer's input itself (and with `decoder_layer_input: offload`, moves that
-  copy to host memory with `jax.device_put`). Saved, the per-layer remat's `decoder_layer_input`
-  residual is a passthrough of the layer input and is dropped (see `_PASSTHROUGH_PRIMITIVES`);
-  offloaded, it would be a second, host-memory copy of the same activation.
-  """
-  if remat_policy is None:
-    return None
-
-  def policy(prim, *args, **params):
-    decision = remat_policy(prim, *args, **params)
-    if params.get("name") == "decoder_layer_input" and isinstance(decision, ad_checkpoint.Offloadable):
-      return ad_checkpoint.Saveable
-    return decision
-
-  return policy
+_keep_layer_inputs_on_device = fsdp_prefetch_common.keep_layer_inputs_on_device
 
 
 mesh_uses_fsdp = fsdp_prefetch_common.mesh_uses_fsdp
