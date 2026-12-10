@@ -14,6 +14,8 @@
 
 """Shared FSDP weight-prefetch collective, SparseCore, mesh, and offload helpers."""
 
+import math
+
 import jax
 from jax.experimental.layout import Layout, with_layout_constraint
 import jax.numpy as jnp
@@ -196,3 +198,171 @@ def explicit_fsdp_all_gather(
   return jax.shard_map(
       gather_all, mesh=mesh, in_specs=jax.sharding.PartitionSpec(*spec), out_specs=gathered_spec, check_vma=False
   )(w)
+
+
+def fsdp_scatter_dim(ndim, mesh, src_spec):
+  """Returns `(dim, fsdp_axes)` of the single dimension a gradient is reduce-scattered over, else None."""
+  dims = fsdp_dims(ndim, mesh, src_spec)
+  if not dims or len(dims) != 1:
+    return None
+  return dims[0]
+
+
+def is_unreduced_over(g, axes):
+  g_spec = getattr(getattr(jax.typeof(g), "sharding", None), "spec", None)
+  return g_spec is not None and frozenset(g_spec.unreduced) == frozenset(axes)
+
+
+def pin_scatter_dim_major(g, dim):
+  """Lays `g` out with dimension `dim` major-most before it is reduce-scattered over `dim`."""
+  return with_layout_constraint(g, Layout((dim,) + tuple(i for i in range(g.ndim) if i != dim)))
+
+
+def is_valid_sc_rs_minor_tiles(k):
+  """Whether `k` minor 128-element tiles can be partitioned by XLA's 3D SparseCore reduce-scatter."""
+  if k <= 0 or k % 3 != 0:
+    return False
+  rem = k // 3
+  while rem % 2 == 0:
+    rem //= 2
+  return rem in (1, 3, 5)
+
+
+def sc_rs_padded_minor_size(n):
+  """Rounds minor dimension `n` up (if needed) so 3D SparseCore reduce-scatter does not decompose to all-reduce."""
+  if n < 384 or n % 128 != 0:
+    return n
+  k = n // 128
+  if is_valid_sc_rs_minor_tiles(k):
+    return n
+  k = ((k + 2) // 3) * 3
+  while not is_valid_sc_rs_minor_tiles(k):
+    k += 3
+  return k * 128
+
+
+def pad_unreduced(x, pad_width, axes):
+  """Zero-pads `x` (unreduced over `axes`) so the result stays unreduced over `axes`."""
+  zero = jax.lax.pcast(jax.lax.pcast(jnp.zeros((), x.dtype), axes, to="varying"), axes, to="unreduced")
+  return jax.lax.pad(x, zero, [(lo, hi, 0) for lo, hi in pad_width])
+
+
+def explicit_fsdp_reduce_scatter(
+    g,
+    mesh,
+    src_spec,
+    gathered_spec,
+    pad_minor=False,
+    sparse_core_id=None,
+    dcn_axes=frozenset(),
+    defer_dcn_all_reduce=False,
+    *,
+    candidate_batch_axes=DEFAULT_BATCH_AXES,
+    on_sparse_core_fn=None,
+):
+  """Reduce-scatters a gathered-weight gradient `g` over its FSDP mesh axes.
+
+  Returns None when `g` is not unreduced over the single FSDP dimension and expected batch axes.
+  """
+  sc_fn = on_sparse_core if on_sparse_core_fn is None else on_sparse_core_fn
+  scatter = fsdp_scatter_dim(g.ndim, mesh, src_spec)
+  expected_ur = (
+      None
+      if scatter is None
+      else expected_unreduced_axes(mesh, src_spec, scatter[1], candidate_axes=candidate_batch_axes)
+  )
+  if scatter is None or not is_unreduced_over(g, expected_ur):
+    return None
+  dim, ax = scatter
+  extra = extra_batch_axes(mesh, src_spec, ax, candidate_axes=candidate_batch_axes)
+  dcn_extra = tuple(a for a in extra if a in dcn_axes) if defer_dcn_all_reduce else ()
+  ici_extra = tuple(a for a in extra if a not in dcn_extra)
+  sc_id = None if (sparse_core_id is None or sparse_core_id < 0 or bool(frozenset(ax) & dcn_axes)) else sparse_core_id
+  spec = tuple(src_spec) + (None,) * (g.ndim - len(tuple(src_spec)))
+  gathered = tuple(gathered_spec) + (None,) * (g.ndim - len(tuple(gathered_spec)))
+  g_spec = jax.typeof(g).sharding.spec
+  minor_dim = 1 - dim if pad_minor and g.ndim == 2 else None
+  orig_minor = g.shape[minor_dim] if minor_dim is not None and gathered[minor_dim] is None else None
+  padded_minor = sc_rs_padded_minor_size(orig_minor) if orig_minor is not None else None
+  if padded_minor is None or padded_minor == orig_minor:
+    g = pin_scatter_dim_major(g, dim)
+
+  def psum_scatter(x):
+    if padded_minor is not None and padded_minor > orig_minor:
+      pad_width = [(0, 0)] * x.ndim
+      pad_width[minor_dim] = (0, padded_minor - orig_minor)
+      x = pad_unreduced(x, pad_width, tuple(ax) + tuple(extra))
+      x = pin_scatter_dim_major(x, dim)
+    ax_name = ax if len(ax) > 1 else ax[0]
+    use_sc = sc_id is not None and x.ndim >= 2
+    reshape_2d_minor = None
+    if use_sc and x.ndim == 2 and (x.shape[dim] // math.prod(mesh.shape[a] for a in ax)) % 8 != 0:
+      other_dim = 1 - dim
+      if x.shape[other_dim] > 0 and x.shape[other_dim] % 8 == 0:
+        reshape_2d_minor = x.shape[other_dim]
+      else:
+        use_sc = False
+    if use_sc:
+      if dim != 0:
+        x = jnp.moveaxis(x, dim, 0)
+      if reshape_2d_minor is not None:
+        x = x.reshape((x.shape[0], 8, reshape_2d_minor // 8))
+      orig_last = x.shape[-1]
+      pad_last = 128 - orig_last if orig_last < 128 else 0
+      if pad_last:
+        pad_width = [(0, 0)] * (x.ndim - 1) + [(0, pad_last)]
+        x = pad_unreduced(x, pad_width, tuple(ax) + tuple(extra))
+      row_major = Layout(tuple(range(x.ndim)))
+
+      def _rs(t):
+        t = with_layout_constraint(t, row_major)
+        out = jax.lax.psum_scatter(t, axis_name=ax_name, scatter_dimension=0, tiled=True)
+        return with_layout_constraint(out, row_major)
+
+      x = sc_fn(_rs, sc_id, x)(x)
+      if pad_last:
+        x = jax.lax.slice_in_dim(x, 0, orig_last, axis=-1)
+      if reshape_2d_minor is not None:
+        x = x.reshape((x.shape[0], reshape_2d_minor))
+      if dim != 0:
+        x = jnp.moveaxis(x, 0, dim)
+    else:
+      x = jax.lax.psum_scatter(x, ax_name, scatter_dimension=dim, tiled=True)
+    if ici_extra:
+      x = jax.lax.psum(x, ici_extra if len(ici_extra) > 1 else ici_extra[0])
+    if padded_minor is not None and padded_minor > orig_minor:
+      x = jax.lax.slice_in_dim(x, 0, orig_minor, axis=minor_dim)
+    return x
+
+  out_spec = (
+      jax.sharding.PartitionSpec(*spec, unreduced=frozenset(dcn_extra), unreduced_kind=g_spec.unreduced_kind)
+      if dcn_extra
+      else jax.sharding.PartitionSpec(*spec)
+  )
+  return jax.shard_map(
+      psum_scatter,
+      mesh=mesh,
+      in_specs=jax.sharding.PartitionSpec(
+          *gathered, unreduced=frozenset(ax) | frozenset(extra), unreduced_kind=g_spec.unreduced_kind
+      ),
+      out_specs=out_spec,
+  )(g)
+
+
+def explicit_fsdp_dcn_all_reduce(g, mesh, src_spec):
+  """All-reduces an ICI-reduce-scattered weight gradient `g` over any remaining unreduced DCN batch axes."""
+  g_sharding = getattr(jax.typeof(g), "sharding", None)
+  if not isinstance(g_sharding, NamedSharding) or not g_sharding.spec.unreduced:
+    return g
+  g_spec = g_sharding.spec
+  axes = tuple(a for a in mesh.axis_names if a in g_spec.unreduced)
+  if not axes:
+    return g
+  spec = tuple(src_spec) + (None,) * (g.ndim - len(tuple(src_spec)))
+  ax_name = axes if len(axes) > 1 else axes[0]
+  return jax.shard_map(
+      lambda x: jax.lax.psum(x, ax_name),
+      mesh=mesh,
+      in_specs=jax.sharding.PartitionSpec(*spec, unreduced=g_spec.unreduced, unreduced_kind=g_spec.unreduced_kind),
+      out_specs=jax.sharding.PartitionSpec(*spec),
+  )(g)
