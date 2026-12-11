@@ -35,8 +35,15 @@ import unittest
 import warnings
 from unittest import mock
 
+import pytest
+
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import xprof_align as xa
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_xprof_align_test")
 
 try:  # the descriptor-built messages xprof_align parses with: protobuf, no tensorflow
   xa._xplane_pb2()

@@ -29,7 +29,14 @@ import os
 import tempfile
 import unittest
 
+import pytest
+
 from maxtext.experimental.mpmd.jax import xprof_utils as xprof
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_xprof_gpu_test")
 
 US = 10**6  # picoseconds per microsecond
 T0_NS = 56_943_319  # every stream line's timestamp, as one GPU plane's are

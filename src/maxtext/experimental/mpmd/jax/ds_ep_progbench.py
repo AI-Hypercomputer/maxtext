@@ -39,11 +39,14 @@ collective-permutes at every preset, and takes lax collectives where fsdp or
 ep is over 2).  Used to tune the scheduling of the
 programs that fold FSDP collectives in, and to measure what the schedules
 assume: the stash backward's cost (`Bs`), and a split backward's I and W
-(`--prog bwdi` / `bwdwa`: the zero-bubble schedules' I / W costs).  Under a
-zero-bubble schedule (--schedule zbh1 / zbh2 at --vv 1 and 3 stages or more)
-a split chunk's W's host its reduce-scatters: --prog bwd_rs times such a W
-with what it carries, on the crossing set its I makes of the random inputs;
---prog bwd_rs_s, a stash backward, has none to time there.
+(`--prog bwdi` / `bwdwa`: the zero-bubble schedules' I / W costs).  With two
+chunks a stage or more (--vv 2 and up), a split chunk's W's host the
+reduce-scatters of its stage's chunks whose backward finished before them
+(`rs_at`): --prog bwd_rs times such a W with what it carries, on the crossing
+set its I makes of the random inputs; --prog bwd_rs_s, a stash backward, has
+none to time there.  At --vv 1 (zbh1 / zbh2 run one chunk a stage) a split
+chunk folds its own reduce-scatter into its last W (rs_self), which is not a
+host --prog bwd_rs times.
 
 Stash programs (`--stash-policy`, ds_ep.STASH_POLICIES) take the stash their
 own forward produces from the random inputs, so the backward sees real

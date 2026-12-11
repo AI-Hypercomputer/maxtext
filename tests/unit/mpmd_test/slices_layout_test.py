@@ -65,6 +65,7 @@ from maxtext.experimental.mpmd.jax import ds_ep
 from maxtext.experimental.mpmd.jax import ds_ep_aot
 from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
 from tests.unit.mpmd_test import multihost_test
+from tests.unit.mpmd_test.pathways_test import child_xla_flags
 from maxtext.experimental.mpmd.jax import pathways
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
@@ -1346,16 +1347,23 @@ class FakeSlicesZeroBubble(unittest.TestCase):
   stages a slice -- the GKE layout of PP=4 on two slices -- precompiled, one process each (multihost_test.run_single:
   a child of four devices, XLA:CPU's YNNPACK fusions off): zbh1 with --zb-split-last on, its two middle chunks'
   backwards split into I and W and the last chunk's program into AI and W, against 1F1B, every warmup loss and
-  gradient norm bit for bit, and the run record's 'zb' block.  scheduled_only: two command lines of half a minute."""
+  gradient norm bit for bit, and the run record's 'zb' block.  Both children compile under this process's flags
+  (pathways_test.child_xla_flags: in a CPU test run tests/conftest.py's, about a third off a compile) into one cache,
+  so 1F1B reads back what zbh1 compiled of its programs (chunk 0's, the forwards, the updates); chunk 0, which neither
+  schedule splits, holds the embedding alone (--layer-split 0,1,1,1), and four microbatches of a row of 128 tokens
+  run: what is compared, the bits either schedule computes, does not depend on those.  scheduled_only: two command
+  lines of 40 s on one CPU core."""
 
   ARGS = [x for x in multihost_test.TINY if x != "--no-precompile"] + (
-      "--stages 4 --vv 1 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 4 --layout slices --transport native --warmup 2"
+      "--stages 4 --vv 1 --fsdp 1 --ep 1 --gbs 4 --mb 4 --seq 128 --layers 3 --layer-split 0,1,1,1 --layout slices "
+      "--transport native --warmup 2"
   ).split()
 
-  def run_cli(self, schedule, *extra):
+  def run_cli(self, schedule, cache, *extra):
     with tempfile.TemporaryDirectory() as d:
+      env = {"MPMD_FAKE_SLICES": "2", "JAX_CACHE_DIR": cache, "XLA_FLAGS": child_xla_flags(4)}
       rc, out = multihost_test.run_single(
-          self.ARGS + ["--schedule", schedule, *extra, "--json", f"{d}/r.json"], 4, env={"MPMD_FAKE_SLICES": "2"}
+          self.ARGS + ["--schedule", schedule, *extra, "--json", f"{d}/r.json"], 4, env=env
       )
       self.assertEqual(rc, 0, out[-4000:])
       with open(f"{d}/r.json", encoding="utf-8") as f:
@@ -1363,8 +1371,9 @@ class FakeSlicesZeroBubble(unittest.TestCase):
 
   @pytest.mark.scheduled_only
   def test_zbh1_is_1f1b(self):
-    zb, out = self.run_cli("zbh1", "--zb-split-last", "on")
-    ref, _ = self.run_cli("1f1b")
+    cache = self.enterContext(tempfile.TemporaryDirectory())  # the two runs' compiled programs, this test's alone
+    zb, out = self.run_cli("zbh1", cache, "--zb-split-last", "on")
+    ref, _ = self.run_cli("1f1b", cache)
     self.assertRegex(out, r"precompiled \d+ programs")
     for s in range(4):  # stage s: slice s // 2, its device s
       self.assertRegex(zb["summary"], rf"stage {s}: \{{'fsdp': 1, 'expert': 1\}} {s}@\S+ +chunks \[{s}\]")

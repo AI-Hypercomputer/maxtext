@@ -53,6 +53,7 @@ import numpy as np
 from jax._src import xla_bridge
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from jaxlib import xla_client as xc
+import pytest
 
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
@@ -72,6 +73,11 @@ from maxtext.experimental.mpmd.jax.transfer import (
     set_max_inflight,
     smoke_test,
 )
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_transfer_test")
 
 # The directory the package imports from (testing.import_root): the probe's child process runs there, with it on
 # its PYTHONPATH.

@@ -36,6 +36,11 @@ import pytest
 
 from maxtext.experimental.mpmd.jax import xprof_utils as xprof
 
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_xprof_pb_test")
+
 try:  # the messages `xprof` builds from their descriptor: protobuf, no tensorflow
   xprof._xplane_pb2()
   HAVE_PB = True

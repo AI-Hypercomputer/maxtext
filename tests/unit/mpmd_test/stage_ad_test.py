@@ -40,6 +40,11 @@ from maxtext.experimental.mpmd.jax import stage_ad
 from maxtext.experimental.mpmd.jax import testing
 
 
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_stage_ad_test")
+
+
 def _relerr(a, b):
   a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
   return float(np.max(np.abs(a - b)) / (np.max(np.abs(b)) + 1e-30))

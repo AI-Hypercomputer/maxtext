@@ -54,6 +54,7 @@ from maxtext.experimental.mpmd.jax import pathways
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import xprof_align
 
+
 # The zero-bubble schedules' contract on a TPU's compiler, measured on a tpu7x-8 (TPU7x; jax 0.12.0.1; McJAX with libtpu
 # 0.0.50.1 and local docker Pathways 20261117) at SplitBackwardOnTpu's emb 1024 (two seeds) and on OnTpu's TINY.  A
 # chunk's backward cut into I and W -- or the fused last chunk cut into AI and W -- is not the program it is cut from
@@ -187,6 +188,10 @@ def slices_args(axes=None):
   return multihost_test.MultiHostTest._slices_args(a["fsdp"], a["ep"])  # pylint: disable=protected-access
 
 
+# The classes that run on every PR alone share one CI worker (xdist_group): a worker that enters another test module
+# clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.  The classes
+# with scheduled tests are left to spread over the workers, so that a scheduled run does not serialize them.
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Mode(unittest.TestCase):
   """Which process and which devices are Pathways', asked without starting a backend."""
 
@@ -234,6 +239,7 @@ class Mode(unittest.TestCase):
     self.assertFalse(pathways.multi_controller([Dev(0, Client()), object()]))  # the second never looked at
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Initialize(unittest.TestCase):
   """pathwaysutils.initialize() once, under JAX_PLATFORMS=proxy only, before any backend use -- or, where the
   backends are up already, its profiler patch and its cache switch alone (its backend factory would raise), and only
@@ -299,6 +305,7 @@ class Initialize(unittest.TestCase):
         self.assertTrue(pathways.initialize())
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Transport(unittest.TestCase):
   """check_transport: the relay and xfer move arrays between processes, which a Pathways run has none of -- a
   ValueError saying so and naming the two transports it takes; any other transport passes."""
@@ -318,6 +325,7 @@ class Transport(unittest.TestCase):
       self.assertIsNone(pathways.check_transport(transport))
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class FlagSets(unittest.TestCase):
   """The libtpu flag sets (libtpu_flags/<set>.flags) and the flags a Pathways run gives its servers: read_flag_set,
   server_flags (a set's flags, the launchers' MPMD flags, then extra ones, each flag once, a later value in the
@@ -410,6 +418,7 @@ class FlagSets(unittest.TestCase):
     self.assertRegex(note, r"^note: LIBTPU_INIT_ARGS sets 31 flag\(s\) in this client: .* reach no compiler")
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class ServerFlags(unittest.TestCase):
   """The flags a Pathways run gives its servers: the launchers' LIBTPU_INIT_ARGS, each flag once, as one argument
   value xpk can split on ' '."""
@@ -474,6 +483,7 @@ class DeviceMemory(unittest.TestCase):
     self.assertIsNone(pathways.hbm_bytes("cpu"))
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Devices(unittest.TestCase):
   """The HBM table against ds_ep_aot's topologies, and what ds_ep_pipeline and mem_probe make of a device that keeps
   no memory statistics."""
@@ -587,6 +597,7 @@ class TraceSession(unittest.TestCase):
         pass
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Trace(unittest.TestCase):
   """ds_ep_pipeline's multi-controller profile session, named as pathways.session_id names one."""
 
@@ -730,6 +741,7 @@ class ProbeTraceDir(unittest.TestCase):
     self.assertEqual(len(os.listdir(d)), 1)
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class DescribeMode(unittest.TestCase):
   """describe: the mode as a run's provenance records it -- the client's runtime type, the server's build in one
   line, the image the launcher names (MPMD_PATHWAYS_IMAGE: the client cannot see it) -- of the client given, else of
@@ -748,6 +760,7 @@ class DescribeMode(unittest.TestCase):
         self.assertEqual(pathways.describe(Client())["image"], want)
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Describe(unittest.TestCase):
   """The mode in ds_ep_pipeline's provenance line."""
 
@@ -1537,8 +1550,8 @@ class OneController(unittest.TestCase):
   their programs are most of a run's compile time, so the every-PR tests take as few layers as each feature does:
   1F1B (two stages) and mem_probe with none, zbh2 with the last chunk split (two stages, a dense layer in it) and its
   AI's paced as on one host's own TPU client, 1F1B over ppermute with MTP (its MoE layer the one) from --init-from
-  chunk files.  scheduled_only, on TINY's layers, one a chunk: breadth and interleaved (V=2), zbh1, zbh2, zbh2 split
-  and paced at four stages, ppermute with MTP, and 1F1B with the proxy's devices standing in
+  chunk files.  scheduled_only, on TINY's layers, one a chunk: breadth and interleaved (V=2, a test each), zbh1, zbh2,
+  zbh2 split and paced at four stages, ppermute with MTP, and 1F1B with the proxy's devices standing in
   (pathways.is_proxy_device patched, the trace and the write probe stubs).  Stages of FSDP n/4 x EP 2 (two) or FSDP 1
   x EP n/4 (four) on n devices, 4 or 8."""
 
@@ -1686,8 +1699,8 @@ class OneController(unittest.TestCase):
 
   def test_1f1b(self):
     """1F1B on two stages of no decoder layer -- the embedding's chunk, then the head's -- with all of check's flags:
-    --bench and the profile too.  On TINY's layers: test_under_the_proxy, and at V=2 test_breadth_and_interleaved
-    (scheduled_only)."""
+    --bench and the profile too.  On TINY's layers: test_under_the_proxy, and at V=2 test_breadth_and_interleaved and
+    test_interleaved (scheduled_only)."""
     self.check(self.shape(2, 1, split=(0, 0)) + ["--schedule", "1f1b"])
 
   def paced_zbh2(self, extra, **kw):
@@ -1738,11 +1751,20 @@ class OneController(unittest.TestCase):
     self.assertEqual([r["stage"] for r in rows], [0, 1])
     self.assertNotIn("[p", out.getvalue())
 
+  def check_v2(self, schedule):
+    """check on TINY's layers at V=2, one a chunk, under `schedule`: two microbatches of 128 tokens and one warm-up
+    step, as the logic checked is in none of the programs (their shapes and the steps only take the run's time)."""
+    self.check(self.shape(2, 2, mb=2) + ["--schedule", schedule, "--warmup", "1", "--seq", "128"])
+
   @pytest.mark.scheduled_only
   def test_breadth_and_interleaved(self):
-    for schedule in ("breadth", "interleaved"):
-      with self.subTest(schedule=schedule):
-        self.check(self.shape(2, 2) + ["--schedule", schedule])
+    """Breadth (interleaved: test_interleaved -- a test a schedule, each about a minute on one CPU core)."""
+    self.check_v2("breadth")
+
+  @pytest.mark.scheduled_only
+  def test_interleaved(self):
+    """Interleaved 1F1B (Megatron's order)."""
+    self.check_v2("interleaved")
 
   @pytest.mark.scheduled_only
   def test_zbh1_and_zbh2(self):
