@@ -3183,7 +3183,7 @@ class HardwareAndMesh(BaseModel):
   shard_mode: ShardMode = Field("auto", description="can be either auto or explicit")
   sharding_preset: str = Field(
       "",
-      description="Optional m3 sharding preset name (e.g. ep_as_dp, ep_as_cp, fsdp_x_ep).",
+      description="Optional m3 sharding preset name (e.g. ep_as_dp, ep_as_cp, cp_as_ep, tp_as_ep).",
   )
   compound_fsdp_ep: bool = Field(
       False,

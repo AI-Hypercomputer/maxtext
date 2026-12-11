@@ -331,6 +331,12 @@ M3_SHARDING_PRESET_ALIASES: types.MappingProxyType[str, str] = types.MappingProx
         "shard_exp_on_fsdp": "fsdp_x_ep",
         "ep_as_cp": "ep_as_cp",
         "epascp": "ep_as_cp",
+        "cp_as_ep": "cp_as_ep",
+        "cpasep": "cp_as_ep",
+        "tp_as_ep": "tp_as_ep",
+        "tpasep": "tp_as_ep",
+        "tp_x_ep": "tp_x_ep",
+        "tpxep": "tp_x_ep",
     }
 )
 
