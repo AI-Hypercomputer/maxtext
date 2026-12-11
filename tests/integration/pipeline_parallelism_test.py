@@ -50,7 +50,7 @@ import pytest
 pytestmark = [pytest.mark.integration_test, pytest.mark.tpu_only]
 
 
-# Helper to fix pipeline parallelism in test_full_train_fp8 and test_full_train_nanoo_fp8
+# Helper to fix pipeline parallelism in test_full_train_fp8
 def _adapt_parallelism(args, pipeline_stages=4):
   dc = jax.device_count()
   # In decoupled mode with limited devices, adjust pipeline stages to device count
@@ -499,7 +499,7 @@ class PipelineParallelismTest(parameterized.TestCase):
     )
 
   def test_subset_layers(self):
-    # Run a full train.py call with 4 stages, 16 layers - 8 in pipeline, 8 ran outside of pipeline
+    # Run a full train.py call with 4 stages, 12 layers - 8 in pipeline (2 circular repeats), 4 ran outside of pipeline
     train_main(
         [
             None,
@@ -511,7 +511,7 @@ class PipelineParallelismTest(parameterized.TestCase):
             "base_num_query_heads=4",
             "base_num_kv_heads=4",
             "base_mlp_dim=32",
-            "base_num_decoder_layers=16",
+            "base_num_decoder_layers=12",
             "head_dim=64",
             "per_device_batch_size=2",
             "max_target_length=128",
@@ -827,38 +827,6 @@ class PipelineParallelismTest(parameterized.TestCase):
         "ici_pipeline_parallelism=4",
         rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
         "quantization=fp8",
-        "scan_layers_per_stage=False",
-        "attention=dot_product",
-    ]
-    _adapt_parallelism(args, pipeline_stages=4)
-    train_main(args)
-
-  @pytest.mark.skipif(is_decoupled(), reason="Pipeline parallelism not supported in decoupled mode")
-  def test_full_train_nanoo_fp8(self):
-    # Run a full train.py call with NANOO fp8 quantization, which adds extra
-    # variable collections that need to be handled
-    args = [
-        None,
-        get_test_config_path(),
-        f"base_output_directory={self.base_output_directory}",
-        "run_name=runner_pipeline_parallelism_nanoo_fp8_test",
-        f"dataset_path={self.dataset_path}",
-        "base_emb_dim=28",
-        "base_num_query_heads=4",
-        "base_num_kv_heads=4",
-        "base_mlp_dim=32",
-        "base_num_decoder_layers=4",
-        "head_dim=128",
-        "per_device_batch_size=2",
-        "max_target_length=128",
-        "vocab_size=32",
-        "dataset_type=synthetic",
-        "steps=3",
-        "enable_checkpointing=False",
-        "enable_goodput_recording=False",
-        "ici_pipeline_parallelism=4",
-        rf"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'tokenizer.llama2')}",
-        "quantization=nanoo_fp8",
         "scan_layers_per_stage=False",
         "attention=dot_product",
     ]

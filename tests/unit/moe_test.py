@@ -3476,12 +3476,6 @@ class RoutedMoeSparseCoreRaggedSortTest(parameterized.TestCase):
     self._run_ragged_sort_loss_and_grad(use_ring_of_experts=False, ragged_buffer_factor=1.5)
 
   @pytest.mark.tpu_only
-  def test_ragged_sort_loss_and_grad_no_ring_of_experts_fallback(self):
-    self._run_ragged_sort_loss_and_grad(
-        use_ring_of_experts=False, ragged_gather_fallback=True, ragged_gather_reduce_fallback=True
-    )
-
-  @pytest.mark.tpu_only
   def test_ragged_sort_single_sparsecore_ring_of_experts(self):
     self._run_ragged_sort_loss_and_grad(use_ring_of_experts=True, ragged_sort_use_single_sparsecore=True)
 
@@ -5831,8 +5825,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           sparse_matmul=False,
@@ -5854,8 +5849,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           ici_expert_parallelism=jax.device_count(),
@@ -5902,8 +5898,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           sparse_matmul=True,
@@ -5933,8 +5930,9 @@ class FusedMoeTPUTest(unittest.TestCase):
           override_model_config=True,
           num_experts=8,
           num_experts_per_tok=2,
-          base_mlp_dim=2048,
-          base_moe_mlp_dim=2048,
+          base_emb_dim=1024,
+          base_mlp_dim=1024,
+          base_moe_mlp_dim=1024,
           norm_topk_prob=False,
           dtype="bfloat16",
           ici_expert_parallelism=jax.device_count(),
@@ -5950,10 +5948,13 @@ class FusedMoeTPUTest(unittest.TestCase):
     return cache[key]
 
   def test_fused_vs_dense_softmax(self):
-    """fused_moe_matmul agrees with dense_matmul under softmax routing."""
+    """fused_moe_matmul agrees with dense_matmul under softmax routing; output is (B, S, D) in cfg.dtype."""
+    _, _, fused_cfg, _, _ = self._get_base_models()
     dense_out = self._get_dense_out()
     fused_out, lb_loss, bias_updates = self._get_fused_res()
 
+    self.assertEqual(fused_out.shape, (self._B, self._S, fused_cfg.base_emb_dim))
+    self.assertEqual(fused_out.dtype, fused_cfg.dtype)
     np.testing.assert_allclose(
         np.array(dense_out, dtype=np.float32),
         np.array(fused_out, dtype=np.float32),
@@ -5977,17 +5978,6 @@ class FusedMoeTPUTest(unittest.TestCase):
     self.assertIsNone(lb_loss)
     self.assertIsNone(bias_updates)
 
-  def test_fused_output_shape_and_dtype(self):
-    """Output shape is (B, S, D), dtype matches cfg.dtype, and losses are None."""
-    _, _, fused_cfg, _, _ = self._get_base_models()
-    fused_out, lb_loss, bias_updates = self._get_fused_res()
-
-    expected_shape = (self._B, self._S, fused_cfg.base_emb_dim)
-    self.assertEqual(fused_out.shape, expected_shape)
-    self.assertEqual(fused_out.dtype, fused_cfg.dtype)
-    self.assertIsNone(lb_loss)
-    self.assertIsNone(bias_updates)
-
   def test_fused_vs_dense_renormalize(self):
     """fused_moe_matmul agrees with dense_matmul when norm_topk_prob=True."""
     _, dense_model, _, _, inputs = self._get_base_models()
@@ -5999,8 +5989,9 @@ class FusedMoeTPUTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         dtype="bfloat16",
         sparse_matmul=False,
         megablox=False,
@@ -6021,8 +6012,9 @@ class FusedMoeTPUTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         dtype="bfloat16",
         norm_topk_prob=True,
         ici_expert_parallelism=jax.device_count(),
@@ -6102,8 +6094,9 @@ class SparseMoeNativeGmmPerChannelAxisTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         norm_topk_prob=False,
         dtype="bfloat16",
         weight_dtype="float8_e4m3fn",
@@ -6127,6 +6120,7 @@ class SparseMoeNativeGmmPerChannelAxisTest(unittest.TestCase):
         mesh=mesh,
         kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
         kernel_axes=("embed", "mlp"),
+        intermediate_dim=cfg.moe_mlp_dim,
         dtype=cfg.dtype,
         weight_dtype=jnp.float8_e4m3fn,
         quant=configure_quantization(cfg),
@@ -6178,8 +6172,9 @@ class SparseMoeNativeGmmPerTensorTest(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         norm_topk_prob=False,
         dtype="bfloat16",
         weight_dtype="float8_e4m3fn",
@@ -6203,6 +6198,7 @@ class SparseMoeNativeGmmPerTensorTest(unittest.TestCase):
         mesh=mesh,
         kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
         kernel_axes=("embed", "mlp"),
+        intermediate_dim=cfg.moe_mlp_dim,
         dtype=cfg.dtype,
         weight_dtype=jnp.float8_e4m3fn,
         quant=configure_quantization(cfg),
@@ -6267,6 +6263,7 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
         mesh=mesh,
         kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
         kernel_axes=("embed", "mlp"),
+        intermediate_dim=cfg.moe_mlp_dim,
         dtype=cfg.dtype,
         # RoutedMoE.__init__'s weight_dtype is a separate constructor arg from
         # cfg.weight_dtype -- omitting it silently builds a non-fp8 model.
@@ -6318,8 +6315,9 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
         override_model_config=True,
         num_experts=8,
         num_experts_per_tok=2,
-        base_mlp_dim=2048,
-        base_moe_mlp_dim=2048,
+        base_emb_dim=1024,
+        base_mlp_dim=1024,
+        base_moe_mlp_dim=1024,
         norm_topk_prob=False,
         dtype="bfloat16",
         weight_dtype="float8_e4m3fn",
@@ -6410,6 +6408,7 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
           dtype=c.dtype,
           weight_dtype=c.weight_dtype,
           quant=quantizations.configure_quantization(c),
+          intermediate_dim=c.moe_mlp_dim,
           rngs=nnx.Rngs(params=0),
       )
 

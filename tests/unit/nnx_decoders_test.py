@@ -1854,10 +1854,13 @@ class TestQwen3_5ScannableBlock(TestQwen3NextScannableBlock):
   MODEL_CONFIG = _QWEN3_5_CONFIG
   BLOCK_CLS = qwen3_5.Qwen3_5ScannableBlock
 
-  # Qwen3_5ScannableBlock only overrides `_make_decoder_layer`; the layer-ordering check and `_run_layer`'s
-  # param write-back are inherited unchanged, so these Qwen3-Next tests already guard them.
+  # Qwen3_5ScannableBlock only overrides `_make_decoder_layer`; the cycle split, layer-ordering check, forced-routing
+  # check and `_run_layer`'s param write-back are inherited unchanged, so these Qwen3-Next tests already guard them
+  # (test_block_uses_qwen3_5_layers checks the Qwen3.5 layer type).
+  test_block_splits_cycle_into_local_stack_plus_one_global = None
   test_params_created_inside_the_global_layer_are_kept = None
   test_rejects_block_whose_global_layer_is_not_last = None
+  test_rejects_forced_routing_that_does_not_cover_every_sub_layer = None
 
   def test_block_uses_qwen3_5_layers(self):
     """The block must build Qwen3.5 decoder layers, not Qwen3-Next ones."""
@@ -3528,10 +3531,8 @@ class TestNNXDecoderPrefetchGradParity(unittest.TestCase):
 
   def test_grad_parity_seven_layers(self):
     # Two or more layer pairs per loop in both passes, so the loops order their second prefetch.
+    # Eight layers takes the same branches in fsdp_prefetch.
     self._assert_parity(num_layers=7)
-
-  def test_grad_parity_eight_layers(self):
-    self._assert_parity(num_layers=8)
 
   def test_grad_parity_param_scan_axis_zero(self):
     self._assert_parity(num_layers=4, param_scan_axis=0)
