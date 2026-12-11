@@ -2182,6 +2182,8 @@ class NNXDecoder(nnx.Module):
 
     return layer_map[cfg.decoder_block]
 
+  # Keep MLP remat names in minimal_policy and get_remat_policy in sync with
+  # `_REMAT_PRESET_MLP_NAMES` in configs/types.py.
   def minimal_policy(self, with_context=False, with_quantization=False):
     """Helper for creating minimal checkpoint policies."""
     names = [

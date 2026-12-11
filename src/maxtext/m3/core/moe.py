@@ -488,6 +488,7 @@ _UNSUPPORTED_ENUM_STR_MOE_FIELDS: dict[str, str] = {
     "moe_routing_index_math": "sort",
     "moe_quant_dtype": "bf16",
     "moe_fake_quant_dtype": "bf16",
+    "moe_gmm_fusion_mode": "none",
 }
 
 _UNSUPPORTED_FLOAT_MOE_FIELDS: dict[str, float] = {

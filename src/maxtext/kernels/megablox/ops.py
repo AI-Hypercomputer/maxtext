@@ -1905,3 +1905,634 @@ def _drhs_run_megablox(
       interpret=interpret,
       varying_axes=rhs_vma_axes,
   )
+
+
+# ==============================================================================
+# Fused SwiGLU / dSwiGLU GMM V2 (upstream Tokamax multi-output gmm_fuser)
+# ==============================================================================
+
+
+def _require_upstream_multi_output_fuser() -> tuple[Any, Any, Any, Any]:
+  """Returns `(gmm_fuser, tokamax_gmm_v2, tokamax_tgmm_v2, op_fusion)` or raises NotImplementedError."""
+  if (
+      gmm_fuser is None
+      or tokamax_gmm_v2 is None
+      or tokamax_tgmm_v2 is None
+      or op_fusion is None
+      or not hasattr(tokamax_gmm_v2, "FusedOutRefs")
+      or not hasattr(gmm_fuser, "gmm_v2_fusible")
+  ):
+    raise NotImplementedError(
+        "moe_gmm_fusion_mode requires an upstream Tokamax release with multi-output gmm_fuser support "
+        "(`tokamax_gmm_v2.FusedOutRefs` and `gmm_fuser.gmm_v2_fusible`, tokamax > 0.0.18)."
+    )
+  return gmm_fuser, tokamax_gmm_v2, tokamax_tgmm_v2, op_fusion
+
+
+def _validate_fused_m_alignment(fn_name: str, m: int, *dtypes: jax.typing.DTypeLike) -> None:
+  """Validates row count `M` is divisible by TPU sublane packing alignment (16 for bf16/fp16, 8 for fp32)."""
+  min_itemsize = min(jnp.dtype(dt).itemsize for dt in dtypes)
+  sublane_align = 8 * max(1, 4 // min_itemsize)
+  if m % sublane_align != 0:
+    raise ValueError(
+        f"{fn_name} requires row count M ({m}) divisible by {sublane_align} (TPU sublane packing alignment); "
+        f"pad rows to a multiple of lcm(tile_m, {sublane_align}) (or sublane packing {sublane_align}) before calling."
+    )
+
+
+def _dswiglu_f32(
+    d_act: jnp.ndarray,
+    gate: jnp.ndarray,
+    up: jnp.ndarray,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+  """Computes float32 SwiGLU gradients `(dgate, dup)` from `(d_act, gate, up)`."""
+  g_f32 = gate.astype(jnp.float32)
+  u_f32 = up.astype(jnp.float32)
+  da_f32 = d_act.astype(jnp.float32)
+  sig = jax.lax.logistic(g_f32)
+  silu_g = g_f32 * sig
+  dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
+  return da_f32 * u_f32 * dsilu, da_f32 * silu_g
+
+
+@functools.lru_cache(maxsize=64)
+def _jitted_fused_gmm_silu(
+    module_ids: tuple[int, int, int],
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+    rhs_buffer_count: int | None,
+    vmem_limit_bytes: int | None,
+    out_dtype: jnp.dtype,
+    multi_output: bool,
+):
+  """Returns a cached JIT-fused `gmm_v2_fusible` emitting `act` or `(act, gate, up)`."""
+  del module_ids
+  assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
+  fuser_tiles = _upstream_tiles(
+      gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n),
+      tokamax_gmm_v2,
+      rhs_buffer_count=rhs_buffer_count,
+  )
+
+  def _fused_gmm_silu(lhs_arr, rhs_arr, gs, g_offset):
+    assert gmm_fuser is not None
+    # Keep raw pre-activation in f32 inside VMEM so SwiGLU executes in f32 without an extra HBM trip.
+    h_f32 = gmm_fuser.gmm_v2_fusible(
+        lhs=lhs_arr,
+        rhs=rhs_arr,
+        group_sizes=gs,
+        group_offset=g_offset,
+        tile_info=fuser_tiles,
+        vmem_limit_bytes=vmem_limit_bytes,
+        preferred_element_type=jnp.float32,
+    )
+    half_n = h_f32.shape[-1] // 2
+    gate_f32, up_f32 = jax.lax.split(h_f32, (half_n, half_n), axis=-1)
+    # Use pure elemental logistic (avoid jax.nn.silu which wraps @jax.jit and fails
+    # block_spec._call_jaxpr_eval_rule in jax <= 0.12.0).
+    sig = jax.lax.logistic(gate_f32)
+    act = (gate_f32 * sig * up_f32).astype(out_dtype)
+    if multi_output:
+      return act, gate_f32.astype(out_dtype), up_f32.astype(out_dtype)
+    return act
+
+  return jax.jit(op_fusion.fuse(_fused_gmm_silu))
+
+
+@quantizations.without_qwix_interception
+def _call_gmm_silu(
+    *,
+    lhs: jnp.ndarray,
+    rhs: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    group_offset: jnp.ndarray | None,
+    preferred_element_type: jax.typing.DTypeLike,
+    tiling: tuple[int, ...],
+    fwd_rhs_buffer_count: int | None,
+    multi_output: bool,
+) -> jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+  """Calls upstream Tokamax multi-output `gmm_v2_fusible` for fused SwiGLU."""
+  fuser, up_gmm, _, fusion = _require_upstream_multi_output_fuser()
+  two_n = rhs.shape[-1]
+  fn = _jitted_fused_gmm_silu(
+      (id(fuser), id(up_gmm), id(fusion)),
+      int(tiling[0]),
+      int(tiling[1]),
+      int(two_n),
+      fwd_rhs_buffer_count,
+      _tpu_vmem_limit_bytes(),
+      jnp.dtype(preferred_element_type),
+      bool(multi_output),
+  )
+  return fn(lhs, rhs, group_sizes, _group_offset_1d(group_offset))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(4, 5, 6, 7, 8))
+def _gmm_silu_vjp(
+    lhs: jnp.ndarray,
+    rhs: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    group_offset: jnp.ndarray | None,
+    preferred_element_type: jnp.dtype,
+    tiling: tuple[int, ...],
+    fwd_rhs_buffer_count: int | None,
+    return_pre_act: bool,
+    use_dlhs_transpose_rhs: bool,
+) -> jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+  """Internal custom-VJP fused SwiGLU GMM."""
+  del use_dlhs_transpose_rhs
+  return _call_gmm_silu(
+      lhs=lhs,
+      rhs=rhs,
+      group_sizes=group_sizes,
+      group_offset=group_offset,
+      preferred_element_type=preferred_element_type,
+      tiling=tiling,
+      fwd_rhs_buffer_count=fwd_rhs_buffer_count,
+      multi_output=return_pre_act,
+  )
+
+
+def _unwrap_primal(x: Any) -> Any:
+  """Unwraps `CustomVJPPrimal` values passed to `_fwd` under `symbolic_zeros=True`."""
+  return jax.tree.map(lambda p: p.value if isinstance(p, jax.custom_derivatives.CustomVJPPrimal) else p, x)
+
+
+def _gmm_silu_fwd(
+    lhs: Any,
+    rhs: Any,
+    group_sizes: Any,
+    group_offset: Any,
+    preferred_element_type: jnp.dtype,
+    tiling: tuple[int, ...],
+    fwd_rhs_buffer_count: int | None,
+    return_pre_act: bool,
+    use_dlhs_transpose_rhs: bool,
+):
+  """Forward pass for `_gmm_silu_vjp`: emits `(act, gate, up)` in one kernel."""
+  del use_dlhs_transpose_rhs
+  lhs, rhs, group_sizes, group_offset = _unwrap_primal((lhs, rhs, group_sizes, group_offset))
+  res_out = _call_gmm_silu(
+      lhs=lhs,
+      rhs=rhs,
+      group_sizes=group_sizes,
+      group_offset=group_offset,
+      preferred_element_type=preferred_element_type,
+      tiling=tiling,
+      fwd_rhs_buffer_count=fwd_rhs_buffer_count,
+      multi_output=True,
+  )
+  assert isinstance(res_out, tuple)
+  act, gate, up = res_out
+  residual = (lhs, rhs, group_sizes, group_offset, gate, up)
+  if return_pre_act:
+    return (act, gate, up), residual
+  return act, residual
+
+
+def _gmm_silu_bwd(
+    preferred_element_type: jnp.dtype,
+    tiling: tuple[int, ...],
+    fwd_rhs_buffer_count: int | None,
+    return_pre_act: bool,
+    use_dlhs_transpose_rhs: bool,
+    residual: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray | None, jnp.ndarray, jnp.ndarray],
+    grad: Any,
+) -> tuple[jnp.ndarray | None, jnp.ndarray | None, None, None]:
+  """Backward pass for `_gmm_silu_vjp` (supports `symbolic_zeros=True`)."""
+  del fwd_rhs_buffer_count
+  lhs, rhs, group_sizes, group_offset, gate, up = residual
+  out_dtype = jnp.dtype(preferred_element_type)
+  if return_pre_act:
+    d_act, d_gate_in, d_up_in = grad
+    dgate = None if isinstance(d_gate_in, jax.custom_derivatives.SymbolicZero) else d_gate_in
+    dup = None if isinstance(d_up_in, jax.custom_derivatives.SymbolicZero) else d_up_in
+    if not isinstance(d_act, jax.custom_derivatives.SymbolicZero):
+      dgate_a, dup_a = _dswiglu_f32(d_act, gate, up)
+      if dgate is None:
+        dgate = dgate_a.astype(out_dtype)
+      else:
+        dgate = (dgate.astype(jnp.float32) + dgate_a).astype(out_dtype)
+      if dup is None:
+        dup = dup_a.astype(out_dtype)
+      else:
+        dup = (dup.astype(jnp.float32) + dup_a).astype(out_dtype)
+    if dgate is None and dup is None:
+      return None, None, None, None
+    if dgate is None:
+      dgate = jnp.zeros_like(gate, dtype=out_dtype)
+    if dup is None:
+      dup = jnp.zeros_like(up, dtype=out_dtype)
+  else:
+    if isinstance(grad, jax.custom_derivatives.SymbolicZero):
+      return None, None, None, None
+    dgate_f32, dup_f32 = _dswiglu_f32(grad, gate, up)
+    dgate = dgate_f32.astype(out_dtype)
+    dup = dup_f32.astype(out_dtype)
+
+  d_gate_up = jnp.concatenate([dgate.astype(out_dtype), dup.astype(out_dtype)], axis=-1)
+  dlhs, _ = _dlhs_run_tokamax_v2(
+      d_gate_up,
+      rhs,
+      group_sizes,
+      group_offset,
+      lhs.dtype,
+      tiling,
+      use_gmm_v2_heuristic_tiling=False,
+      use_dlhs_transpose_rhs=use_dlhs_transpose_rhs,
+  )
+  drhs = _drhs_run_tokamax_v2(
+      d_gate_up,
+      lhs,
+      group_sizes,
+      group_offset,
+      rhs.shape[0],
+      rhs.dtype,
+      tiling,
+      use_gmm_v2_heuristic_tiling=False,
+  )
+  return dlhs, drhs, None, None
+
+
+_gmm_silu_vjp.defvjp(_gmm_silu_fwd, _gmm_silu_bwd, symbolic_zeros=True)
+
+
+def gmm_silu(
+    lhs: jnp.ndarray,
+    rhs: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    preferred_element_type: jax.typing.DTypeLike = jnp.bfloat16,
+    tiling: tuple[int, ...] = (128, 128, 128) * 3,
+    group_offset: jnp.ndarray | None = None,
+    fwd_rhs_buffer_count: int | None = None,
+    return_pre_act: bool = False,
+    use_dlhs_transpose_rhs: bool = False,
+) -> jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+  """Prefused `[gate | up]` up-projection GMM with fused SwiGLU epilogue via Tokamax `gmm_fuser`.
+
+  Args:
+    lhs: Routed token activations `[M, K]`.
+    rhs: Contiguous prefused expert weights `[G, K, 2*N]` (`[gate | up]`).
+    group_sizes: Per-expert token counts `[num_total_groups]`.
+    preferred_element_type: Output element dtype for `act` (and `gate`, `up`).
+    tiling: 9-tuple `(fwd_m, fwd_k, fwd_n, dlhs_m, dlhs_k, dlhs_n, drhs_m, drhs_k, drhs_n)`.
+      Requires `fwd_n >= 2 * N` so `jax.lax.split` spans the full width in one N-tile.
+    group_offset: Optional starting group index for local experts.
+    fwd_rhs_buffer_count: Optional RHS pipeline buffer count (`>= 2`) for the forward kernel.
+    return_pre_act: If True, returns `(act, gate, up)` so a downstream `gmm_dswiglu` / `gmm_dswiglu_bwd`
+      can fuse dSwiGLU into the down-projection DLHS kernel and send `(dgate, dup)` directly back.
+    use_dlhs_transpose_rhs: Whether to use native `transpose_rhs=True` in the `wi` DLHS GMM.
+
+  Returns:
+    `act` `[M, N]` if `return_pre_act=False`, else `(act, gate, up)` each `[M, N]`.
+  """
+  _require_upstream_multi_output_fuser()
+  if lhs.ndim != 2 or rhs.ndim != 3:
+    raise ValueError(f"gmm_silu expects 2D lhs and 3D rhs, got lhs={lhs.shape}, rhs={rhs.shape}.")
+  _validate_fused_m_alignment("gmm_silu", lhs.shape[0], lhs.dtype, preferred_element_type)
+  two_n = rhs.shape[-1]
+  if two_n % 2 != 0 or (two_n // 2) % 128 != 0:
+    raise ValueError(f"gmm_silu requires rhs.shape[-1] == 2*N with N % 128 == 0, got {rhs.shape}.")
+  if len(tiling) < 9:
+    raise ValueError(f"gmm_silu requires a 9-element tiling tuple, got length {len(tiling)}.")
+  if tiling[2] < two_n:
+    raise ValueError(f"gmm_silu requires fwd tile_n >= 2 * N ({two_n}), got {tiling[2]}.")
+  if fwd_rhs_buffer_count is not None:
+    if isinstance(fwd_rhs_buffer_count, bool) or not isinstance(fwd_rhs_buffer_count, int) or fwd_rhs_buffer_count < 2:
+      raise ValueError(f"fwd_rhs_buffer_count must be an int >= 2 or None, got {fwd_rhs_buffer_count!r}.")
+  return _gmm_silu_vjp(
+      lhs,
+      rhs,
+      group_sizes,
+      group_offset,
+      jnp.dtype(preferred_element_type),
+      tuple(int(x) for x in tiling[:9]),
+      fwd_rhs_buffer_count,
+      bool(return_pre_act),
+      bool(use_dlhs_transpose_rhs),
+  )
+
+
+@functools.lru_cache(maxsize=64)
+def _jitted_fused_gmm_dswiglu_dlhs(
+    module_ids: tuple[int, int, int],
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+    vmem_limit_bytes: int | None,
+    out_dtype: jnp.dtype,
+    transpose_rhs: bool,
+    has_row_scale: bool,
+):
+  """Returns a cached JIT-fused `gmm_v2_fusible` for `wo` DLHS + dSwiGLU (+ optional router dot)."""
+  del module_ids
+  assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
+  fuser_tiles = tokamax_gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m)
+
+  if has_row_scale:
+
+    def _fused_dlhs_with_scale(dout_arr, wo_arr, gate_arr, up_arr, rs_128_arr, gs, g_offset):
+      assert gmm_fuser is not None
+      u_f32 = gmm_fuser.gmm_v2_fusible(
+          lhs=dout_arr,
+          rhs=wo_arr,
+          group_sizes=gs,
+          group_offset=g_offset,
+          tile_info=fuser_tiles,
+          vmem_limit_bytes=vmem_limit_bytes,
+          preferred_element_type=jnp.float32,
+          transpose_rhs=transpose_rhs,
+      )
+      g_f32 = gate_arr.astype(jnp.float32)
+      up_f32 = up_arr.astype(jnp.float32)
+      sig = jax.lax.logistic(g_f32)
+      silu_g = g_f32 * sig
+      # Match the quantized/rounded `act` used in forward while avoiding an HBM read of `act`.
+      act_f32 = (silu_g * up_f32).astype(out_dtype).astype(jnp.float32)
+      # Router-weight grad: dot[i] = <u[i], act[i]> = <dout[i], act[i] @ wo[g]>.
+      # Emit as 128-lane-aligned [M, 128] f32 to satisfy gmm_fuser's lane constraint.
+      dot_1d = jax.lax.reduce_sum(u_f32 * act_f32, (1,))
+      dot_2d = jax.lax.broadcast_in_dim(dot_1d, (u_f32.shape[0], 128), (0,))
+      # `rs_128_arr` holds `[row_scale, 0, ..., 0]` (128-lane aligned); sum over lanes is IEEE-754 bit-exact.
+      rs_1d = jax.lax.reduce_sum(rs_128_arr, (1,))
+      da_f32 = u_f32 * jax.lax.broadcast_in_dim(rs_1d, u_f32.shape, (0,))
+      dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
+      dgate = (da_f32 * up_f32 * dsilu).astype(out_dtype)
+      dup = (da_f32 * silu_g).astype(out_dtype)
+      return dgate, dup, dot_2d
+
+    return jax.jit(op_fusion.fuse(_fused_dlhs_with_scale))
+
+  def _fused_dlhs(dout_arr, wo_arr, gate_arr, up_arr, gs, g_offset):
+    assert gmm_fuser is not None
+    u_f32 = gmm_fuser.gmm_v2_fusible(
+        lhs=dout_arr,
+        rhs=wo_arr,
+        group_sizes=gs,
+        group_offset=g_offset,
+        tile_info=fuser_tiles,
+        vmem_limit_bytes=vmem_limit_bytes,
+        preferred_element_type=jnp.float32,
+        transpose_rhs=transpose_rhs,
+    )
+    g_f32 = gate_arr.astype(jnp.float32)
+    up_f32 = up_arr.astype(jnp.float32)
+    sig = jax.lax.logistic(g_f32)
+    silu_g = g_f32 * sig
+    dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
+    dgate = (u_f32 * up_f32 * dsilu).astype(out_dtype)
+    dup = (u_f32 * silu_g).astype(out_dtype)
+    return dgate, dup
+
+  return jax.jit(op_fusion.fuse(_fused_dlhs))
+
+
+@quantizations.without_qwix_interception
+def gmm_dswiglu_bwd(
+    dout: jnp.ndarray,
+    act: jnp.ndarray,
+    gate: jnp.ndarray,
+    up: jnp.ndarray,
+    wo: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    *,
+    group_offset: jnp.ndarray | None = None,
+    preferred_element_type: jax.typing.DTypeLike = jnp.bfloat16,
+    tiling: tuple[int, ...] = (128, 128, 128) * 3,
+    row_scale: jnp.ndarray | None = None,
+    use_dlhs_transpose_rhs: bool = False,
+    transpose_drhs: bool = False,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray | None, jnp.ndarray]:
+  """Fused `wo` backward: DLHS + dSwiGLU (+ optional router-weight dot) + DRHS TGMM.
+
+  Computes `u = dout @ wo^T` inside `gmm_v2_fusible` with a multi-output epilogue returning
+  `(dgate, dup)` (and `dot[i] = <u[i], act[i]>` when `row_scale` is provided), plus `dwo` via
+  upstream Tokamax `tgmm_v2` (transposed `[G, emb, mlp]` when `transpose_drhs=True`).
+  """
+  fuser, up_gmm, _, fusion = _require_upstream_multi_output_fuser()
+  if dout.ndim != 2 or act.ndim != 2 or gate.ndim != 2 or up.ndim != 2 or wo.ndim != 3:
+    raise ValueError(
+        "gmm_dswiglu_bwd expects 2D (dout, act, gate, up) and 3D wo; "
+        f"got dout={dout.shape}, act={act.shape}, gate={gate.shape}, up={up.shape}, wo={wo.shape}."
+    )
+  _validate_fused_m_alignment(
+      "gmm_dswiglu_bwd", dout.shape[0], dout.dtype, act.dtype, gate.dtype, up.dtype, preferred_element_type
+  )
+  mlp_dim = wo.shape[1]
+  if mlp_dim % 128 != 0:
+    raise ValueError(f"gmm_dswiglu_bwd requires wo.shape[1] (mlp_dim) divisible by 128, got {mlp_dim}.")
+  if len(tiling) < 9:
+    raise ValueError(f"gmm_dswiglu_bwd requires a 9-element tiling tuple, got length {len(tiling)}.")
+  if tiling[5] < mlp_dim:
+    raise ValueError(f"gmm_dswiglu_bwd requires dlhs tile_n >= mlp_dim ({mlp_dim}), got {tiling[5]}.")
+
+  out_dtype = jnp.dtype(preferred_element_type)
+  kernel_transpose_rhs = bool(use_dlhs_transpose_rhs) and jax.dtypes.itemsize_bits(wo.dtype) >= 8
+  dlhs_rhs = wo if kernel_transpose_rhs else wo.swapaxes(1, 2)
+  go_1d = _group_offset_1d(group_offset)
+  fn = _jitted_fused_gmm_dswiglu_dlhs(
+      (id(fuser), id(up_gmm), id(fusion)),
+      int(tiling[3]),
+      int(tiling[4]),
+      int(mlp_dim),
+      _tpu_vmem_limit_bytes(),
+      out_dtype,
+      kernel_transpose_rhs,
+      row_scale is not None,
+  )
+  if row_scale is not None:
+    rs_128 = jnp.pad(row_scale[:, None].astype(jnp.float32), ((0, 0), (0, 127)))
+    dgate, dup, dot_2d = fn(dout, dlhs_rhs, gate, up, rs_128, group_sizes, go_1d)
+    dot: jnp.ndarray | None = dot_2d[:, 0]
+    act_for_drhs = (act.astype(jnp.float32) * row_scale[:, None].astype(jnp.float32)).astype(act.dtype)
+  else:
+    dgate, dup = fn(dout, dlhs_rhs, gate, up, group_sizes, go_1d)
+    dot = None
+    act_for_drhs = act
+
+  dwo = _drhs_run_tokamax_v2(
+      dout,
+      act_for_drhs,
+      group_sizes,
+      group_offset,
+      wo.shape[0],
+      wo.dtype,
+      tiling,
+      use_gmm_v2_heuristic_tiling=False,
+      transpose_out=transpose_drhs,
+  )
+  return dgate, dup, dot, dwo
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9, 10))
+def _gmm_dswiglu_vjp(
+    act: jnp.ndarray,
+    wo: jnp.ndarray,
+    gate: jnp.ndarray,
+    up: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    group_offset: jnp.ndarray | None,
+    rhs_transposed_anchor: jnp.ndarray | None,
+    preferred_element_type: jnp.dtype,
+    tiling: tuple[int, ...],
+    use_dlhs_transpose_rhs: bool,
+    transpose_drhs: bool,
+) -> jnp.ndarray:
+  """Internal custom-VJP down-projection GMM with fused dSwiGLU backward."""
+  del gate, up, rhs_transposed_anchor, use_dlhs_transpose_rhs, transpose_drhs
+  return _fwd_run_tokamax_v2(
+      lhs=act,
+      rhs=wo,
+      group_sizes=group_sizes,
+      preferred_element_type=preferred_element_type,
+      tiling=tiling,
+      use_gmm_v2_heuristic_tiling=False,
+      group_offset=group_offset,
+      partial_sum=None,
+  )
+
+
+def _gmm_dswiglu_fwd(
+    act: Any,
+    wo: Any,
+    gate: Any,
+    up: Any,
+    group_sizes: Any,
+    group_offset: Any,
+    rhs_transposed_anchor: Any,
+    preferred_element_type: jnp.dtype,
+    tiling: tuple[int, ...],
+    use_dlhs_transpose_rhs: bool,
+    transpose_drhs: bool,
+):
+  """Forward pass for `_gmm_dswiglu_vjp`: runs `act @ wo` and saves `(act, wo, gate, up)`."""
+  act, wo, gate, up, group_sizes, group_offset, rhs_transposed_anchor = _unwrap_primal(
+      (act, wo, gate, up, group_sizes, group_offset, rhs_transposed_anchor)
+  )
+  out = _gmm_dswiglu_vjp(
+      act,
+      wo,
+      gate,
+      up,
+      group_sizes,
+      group_offset,
+      rhs_transposed_anchor,
+      preferred_element_type,
+      tiling,
+      use_dlhs_transpose_rhs,
+      transpose_drhs,
+  )
+  return out, (act, wo, gate, up, group_sizes, group_offset)
+
+
+def _gmm_dswiglu_bwd(
+    preferred_element_type: jnp.dtype,
+    tiling: tuple[int, ...],
+    use_dlhs_transpose_rhs: bool,
+    transpose_drhs: bool,
+    residual: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray | None],
+    grad: Any,
+) -> tuple[
+    None,
+    jnp.ndarray | None,
+    jnp.ndarray | None,
+    jnp.ndarray | None,
+    None,
+    None,
+    jnp.ndarray | None,
+]:
+  """Backward pass for `_gmm_dswiglu_vjp`: emits `(None, dwo, dgate, dup, None, None, dwo_t)`."""
+  del preferred_element_type
+  if isinstance(grad, jax.custom_derivatives.SymbolicZero):
+    return None, None, None, None, None, None, None
+  act, wo, gate, up, group_sizes, group_offset = residual
+  dgate, dup, _, dwo = gmm_dswiglu_bwd(
+      grad,
+      act,
+      gate,
+      up,
+      wo,
+      group_sizes,
+      group_offset=group_offset,
+      preferred_element_type=act.dtype,
+      tiling=tiling,
+      row_scale=None,
+      use_dlhs_transpose_rhs=use_dlhs_transpose_rhs,
+      transpose_drhs=transpose_drhs,
+  )
+  if transpose_drhs:
+    return None, None, dgate, dup, None, None, dwo
+  return None, dwo, dgate, dup, None, None, None
+
+
+_gmm_dswiglu_vjp.defvjp(_gmm_dswiglu_fwd, _gmm_dswiglu_bwd, symbolic_zeros=True)
+
+
+def gmm_dswiglu(
+    act: jnp.ndarray,
+    wo: jnp.ndarray,
+    gate: jnp.ndarray,
+    up: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    preferred_element_type: jax.typing.DTypeLike = jnp.bfloat16,
+    tiling: tuple[int, ...] = (128, 128, 128) * 3,
+    group_offset: jnp.ndarray | None = None,
+    use_dlhs_transpose_rhs: bool = False,
+    rhs_transposed_anchor: jnp.ndarray | None = None,
+) -> jnp.ndarray:
+  """Down-projection GMM (`act @ wo`) whose backward fuses dSwiGLU into `wo` DLHS.
+
+  Returns `None` (symbolic zero) for `act`'s cotangent and routes `(dgate, dup)` directly to
+  `(gate, up)` produced by `gmm_silu(..., return_pre_act=True)`. Composes with
+  `rhs_transposed_anchor` (`moe_transpose_wo_drhs=True`).
+
+  Args:
+    act: Routed SwiGLU activations `[M, mlp]`.
+    wo: Expert down-projection weights `[G, mlp, emb]`.
+    gate: Pre-activation gate tensor `[M, mlp]` from `gmm_silu(..., return_pre_act=True)`.
+    up: Pre-activation up tensor `[M, mlp]` from `gmm_silu(..., return_pre_act=True)`.
+    group_sizes: Per-expert token counts `[num_total_groups]`.
+    preferred_element_type: Output element dtype for the forward down-projection.
+    tiling: 9-tuple `(fwd_m, fwd_k, fwd_n, dlhs_m, dlhs_k, dlhs_n, drhs_m, drhs_k, drhs_n)` with `dlhs_n >= mlp`.
+    group_offset: Optional starting group index for local experts.
+    use_dlhs_transpose_rhs: Whether to use native `transpose_rhs=True` in the `wo` DLHS GMM.
+    rhs_transposed_anchor: Optional `[G, emb, mlp]` anchor routing transposed `dwo^T` (`moe_transpose_wo_drhs=True`).
+
+  Returns:
+    Down-projection output `[M, emb]` with dtype `preferred_element_type`.
+  """
+  _require_upstream_multi_output_fuser()
+  if act.ndim != 2 or wo.ndim != 3 or gate.ndim != 2 or up.ndim != 2:
+    raise ValueError(
+        "gmm_dswiglu expects 2D (act, gate, up) and 3D wo; "
+        f"got act={act.shape}, wo={wo.shape}, gate={gate.shape}, up={up.shape}."
+    )
+  _validate_fused_m_alignment("gmm_dswiglu", act.shape[0], act.dtype, gate.dtype, up.dtype, preferred_element_type)
+  mlp_dim = wo.shape[1]
+  if mlp_dim % 128 != 0:
+    raise ValueError(f"gmm_dswiglu requires wo.shape[1] (mlp_dim) divisible by 128, got {mlp_dim}.")
+  if len(tiling) < 9:
+    raise ValueError(f"gmm_dswiglu requires a 9-element tiling tuple, got length {len(tiling)}.")
+  if tiling[5] < mlp_dim:
+    raise ValueError(f"gmm_dswiglu requires dlhs tile_n >= mlp_dim ({mlp_dim}), got {tiling[5]}.")
+  transpose_drhs = rhs_transposed_anchor is not None
+  if transpose_drhs:
+    expected_anchor_shape = (wo.shape[0], wo.shape[2], wo.shape[1])
+    if rhs_transposed_anchor.shape != expected_anchor_shape:
+      raise ValueError(f"rhs_transposed_anchor shape {rhs_transposed_anchor.shape} must match {expected_anchor_shape}.")
+    if jnp.dtype(rhs_transposed_anchor.dtype) != jnp.dtype(wo.dtype):
+      raise ValueError(f"rhs_transposed_anchor dtype {rhs_transposed_anchor.dtype} must match wo dtype {wo.dtype}.")
+  return _gmm_dswiglu_vjp(
+      act,
+      wo,
+      gate,
+      up,
+      group_sizes,
+      group_offset,
+      rhs_transposed_anchor,
+      jnp.dtype(preferred_element_type),
+      tuple(int(x) for x in tiling[:9]),
+      bool(use_dlhs_transpose_rhs),
+      transpose_drhs,
+  )

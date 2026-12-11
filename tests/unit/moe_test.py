@@ -1090,6 +1090,7 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
           moe_dropless_fallback=None,
           load_balance_loss_weight=0.0,
           moe_transpose_wo_drhs=False,
+          moe_gmm_fusion_mode="none",
       ),
       mesh=SimpleNamespace(
           axis_names=("diloco", "fsdp", "expert"), shape={"diloco": 2, "fsdp": 32, "expert": expert_parallelism}
@@ -1183,6 +1184,7 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
           moe_dropless_fallback=None,
           load_balance_loss_weight=0.0,
           moe_transpose_wo_drhs=False,
+          moe_gmm_fusion_mode="none",
       ),
       mesh=SimpleNamespace(axis_names=("diloco", "fsdp", "expert"), shape={"diloco": 2, "fsdp": 32, "expert": 1}),
       rngs=object(),

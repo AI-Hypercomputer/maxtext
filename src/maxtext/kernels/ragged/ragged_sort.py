@@ -769,6 +769,288 @@ def ring_ragged_unsort(
   )
 
 
+def ring_ragged_unsort_down_projection(
+    intermediate_local,
+    wo_local,
+    down_projection,
+    down_projection_operands,
+    group_sizes_local,
+    topk_argsort_revert_indices,
+    topk,
+    local_num_experts,
+    ep_name,
+    topk_weights,
+    *,
+    dact_inputs=None,
+    down_projection_bwd=None,
+    forward_tie=None,
+    wo_anchor=None,
+    enforce_gather_fallback=False,
+    enforce_gather_reduce_fallback=False,
+    gather_flops_override=-1,
+    gather_reduce_flops_override=-1,
+    gather_bytes_accessed_override=-1,
+    gather_reduce_bytes_accessed_override=-1,
+    use_single_sparsecore=False,
+    topk_argsort_indices=None,
+    index_math="sort",
+    spread_masked_indices=False,
+):
+  """Fuses down-projection and :func:`ring_ragged_unsort` so router gradients use `wo`'s input, not its output.
+
+  Forward computes ``y = down_projection(intermediate_local, wo_local, *down_projection_operands)`` and combines
+  ``y`` with :func:`_ring_unsort_combine` without saving ``y`` as a VJP residual.
+
+  Backward fans out the unweighted token cotangents ``gathered`` via :func:`_ring_unsort_fan_out` with
+  ``mask_rows=False``, zeroes ``weight_for_sorted`` outside this shard's window, and computes both the
+  down-projection gradients and the router-weight gradient ``<gathered, h @ wo> = <gathered @ wo^T, h>`` from
+  ``intermediate_local`` (eliminating the rematerialized forward ``wo`` GEMM in backward).
+
+  Args:
+    intermediate_local: Routed activation input ``h`` of shape ``[buffer_size, mlp]``.
+    wo_local: Local expert down-projection weights ``[G_local, mlp, emb]``.
+    down_projection: Callable ``(h, wo, *operands) -> y`` running the forward down-projection.
+    down_projection_operands: Sequence of non-differentiable auxiliary operands passed to ``down_projection``.
+    group_sizes_local: Per-expert token counts across all experts.
+    topk_argsort_revert_indices: Revert permutation indices from :func:`ring_ragged_sort`.
+    topk: Number of experts selected per token.
+    local_num_experts: Number of experts hosted on each EP shard.
+    ep_name: Expert-parallel mesh axis name (or tuple of names).
+    topk_weights: Flat routing weights ``[N]`` in token-slot order.
+    dact_inputs: Optional pre-activation pytree (e.g. ``(gate, up)``) differentiated by ``down_projection_bwd``.
+    down_projection_bwd: Optional fused backward callable
+      ``(gathered, h, dact_inputs, wo, weight_for_sorted, *operands) -> (d_h, d_dact_inputs, dot_sorted, grad_wo)``.
+    forward_tie: Optional pytree tied to ``y`` via a forward-only ``optimization_barrier`` for pipelining.
+    wo_anchor: Optional ``[G_local, emb, mlp]`` anchor receiving transposed ``dwo^T`` instead of ``wo_local``.
+    enforce_gather_fallback: If True, forces the non-SparseCore gather fallback.
+    enforce_gather_reduce_fallback: If True, forces the non-SparseCore gather-reduce fallback.
+    gather_flops_override: Optional SparseCore gather cost-estimate FLOPs override.
+    gather_reduce_flops_override: Optional SparseCore gather-reduce cost-estimate FLOPs override.
+    gather_bytes_accessed_override: Optional SparseCore gather bytes-accessed override.
+    gather_reduce_bytes_accessed_override: Optional SparseCore gather-reduce bytes-accessed override.
+    use_single_sparsecore: If True, runs SparseCore ops on a single core.
+    topk_argsort_indices: Optional forward permutation indices from :func:`ring_ragged_sort`.
+    index_math: Routing index math mode (``"sort"`` or ``"count"``).
+    spread_masked_indices: If True, spreads masked indices across dummy slots to avoid bank conflicts.
+
+  Returns:
+    Combined token-order output ``out`` (or ``(out, forward_tie)`` when ``forward_tie`` is not None).
+  """
+  if dact_inputs is not None and down_projection_bwd is None:
+    raise ValueError("ring_ragged_unsort_down_projection: dact_inputs requires down_projection_bwd.")
+  if wo_anchor is not None and down_projection_bwd is None:
+    raise ValueError("ring_ragged_unsort_down_projection: wo_anchor requires down_projection_bwd.")
+
+  gather_kwargs, gather_reduce_kwargs = _unsort_kwargs(
+      enforce_gather_fallback,
+      enforce_gather_reduce_fallback,
+      gather_flops_override,
+      gather_reduce_flops_override,
+      gather_bytes_accessed_override,
+      gather_reduce_bytes_accessed_override,
+      use_single_sparsecore,
+      index_math,
+  )
+  has_tie = forward_tie is not None
+  has_wo_anchor = wo_anchor is not None
+  operands_tuple = tuple(down_projection_operands)
+
+  @jax.custom_vjp
+  def _fused_unsort_down_proj(
+      h,
+      wo,
+      wo_anchor_arg,
+      dact_arg,
+      operands,
+      group_sizes_arg,
+      revert_indices_arg,
+      topk_weights_flat_arg,
+      argsort_indices_arg,
+      tie_arg,
+  ):
+    """Fused down-projection + ring ragged unsort primal."""
+    del wo_anchor_arg, dact_arg, argsort_indices_arg
+    shard_output_start, shard_output_end = _ring_unsort_window(group_sizes_arg, local_num_experts, ep_name)
+    y = down_projection(h, wo, *operands)
+    if has_tie:
+      y, tie_arg = jax.lax.optimization_barrier((y, tie_arg))
+    out = _ring_unsort_combine(
+        y,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        topk,
+        gather_reduce_kwargs,
+    )
+    return (out, tie_arg) if has_tie else out
+
+  @jax.named_scope("ragged-unsort-down-proj-fwd")
+  def _fused_unsort_down_proj_fwd(
+      h,
+      wo,
+      wo_anchor_arg,
+      dact_arg,
+      operands,
+      group_sizes_arg,
+      revert_indices_arg,
+      topk_weights_flat_arg,
+      argsort_indices_arg,
+      tie_arg,
+  ):
+    """Forward pass: runs down-projection + unsort combine without saving `y`."""
+    del wo_anchor_arg
+    (
+        h,
+        wo,
+        dact_arg,
+        operands,
+        group_sizes_arg,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        argsort_indices_arg,
+        tie_arg,
+    ) = jax.tree.map(
+        lambda p: p.value if isinstance(p, jax.custom_derivatives.CustomVJPPrimal) else p,
+        (
+            h,
+            wo,
+            dact_arg,
+            operands,
+            group_sizes_arg,
+            revert_indices_arg,
+            topk_weights_flat_arg,
+            argsort_indices_arg,
+            tie_arg,
+        ),
+    )
+    shard_output_start, shard_output_end = _ring_unsort_window(group_sizes_arg, local_num_experts, ep_name)
+    buffer_size = h.shape[0]
+    y = down_projection(h, wo, *operands)
+    if has_tie:
+      y, tie_arg = jax.lax.optimization_barrier((y, tie_arg))
+    out = _ring_unsort_combine(
+        y,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        topk,
+        gather_reduce_kwargs,
+    )
+    res = (
+        h,
+        wo,
+        dact_arg,
+        operands,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        buffer_size,
+        argsort_indices_arg,
+    )
+    return ((out, tie_arg) if has_tie else out), res
+
+  @jax.named_scope("ragged-unsort-down-proj-bwd")
+  def _fused_unsort_down_proj_bwd(res, g):
+    """Backward pass: computes down-projection grads and router-weight grad from `h`."""
+    (
+        h,
+        wo,
+        dact_arg,
+        operands,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        buffer_size,
+        argsort_indices_arg,
+    ) = res
+    if has_tie:
+      g_out, g_tie_raw = g
+      g_tie = jax.tree.map(lambda a: None if isinstance(a, jax.custom_derivatives.SymbolicZero) else a, g_tie_raw)
+    else:
+      g_out = g
+      g_tie = None
+
+    if isinstance(g_out, jax.custom_derivatives.SymbolicZero):
+      return None, None, None, None, None, None, None, None, None, g_tie
+
+    n = revert_indices_arg.shape[0]
+    gathered, weight_for_sorted, mask, to_slot_order = _ring_unsort_fan_out(
+        g_out,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        buffer_size,
+        topk,
+        argsort_indices_arg,
+        gather_kwargs,
+        mask_rows=False,
+        index_math=index_math,
+        spread_masked_indices=spread_masked_indices,
+    )
+    weight_for_sorted = jnp.where(mask, weight_for_sorted, jnp.zeros((), dtype=weight_for_sorted.dtype))
+    if buffer_size > n:
+      extra = buffer_size - n
+      gathered = jnp.pad(gathered, ((0, extra), (0, 0)))
+      weight_for_sorted = jnp.pad(weight_for_sorted, (0, extra))
+
+    if down_projection_bwd is not None:
+      d_h, d_dact, dot_sorted, grad_wo = down_projection_bwd(gathered, h, dact_arg, wo, weight_for_sorted, *operands)
+    else:
+      # Linear down_projection path (e.g. CPU jax.lax.ragged_dot): use jax.linear_transpose directly
+      # so no forward down-projection primal is traced in backward.
+      (u_unweighted,) = jax.linear_transpose(
+          lambda h_: down_projection(h_, wo, *operands), jax.ShapeDtypeStruct(h.shape, h.dtype)
+      )(gathered)
+      dot_sorted = jnp.sum(u_unweighted.astype(jnp.float32) * h.astype(jnp.float32), axis=-1)
+      d_h = (u_unweighted.astype(jnp.float32) * weight_for_sorted[:, None]).astype(h.dtype)
+      h_scaled = (h.astype(jnp.float32) * weight_for_sorted[:, None]).astype(h.dtype)
+      (grad_wo,) = jax.linear_transpose(
+          lambda wo_: down_projection(h_scaled, wo_, *operands), jax.ShapeDtypeStruct(wo.shape, wo.dtype)
+      )(gathered)
+      d_dact = None
+
+    if buffer_size > n:
+      dot_sorted = dot_sorted[:n]
+    grad_topk_weights = to_slot_order(jnp.where(mask, dot_sorted.astype(jnp.float32), 0.0))
+    if has_wo_anchor:
+      out_grad_wo, out_grad_wo_anchor = None, grad_wo
+    else:
+      out_grad_wo, out_grad_wo_anchor = grad_wo, None
+    return (
+        d_h,
+        out_grad_wo,
+        out_grad_wo_anchor,
+        d_dact,
+        None,
+        None,
+        None,
+        grad_topk_weights,
+        None,
+        g_tie,
+    )
+
+  _fused_unsort_down_proj.defvjp(_fused_unsort_down_proj_fwd, _fused_unsort_down_proj_bwd, symbolic_zeros=True)
+
+  topk_weights_flat = topk_weights.astype(jnp.float32)
+  return _fused_unsort_down_proj(
+      intermediate_local,
+      wo_local,
+      wo_anchor,
+      dact_inputs,
+      operands_tuple,
+      group_sizes_local,
+      topk_argsort_revert_indices,
+      topk_weights_flat,
+      topk_argsort_indices,
+      forward_tie,
+  )
+
+
 def a2a_ragged_sort(
     inputs,
     sort_indices,
