@@ -17,6 +17,7 @@
 from collections.abc import Callable
 from typing import Any
 
+from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
@@ -30,6 +31,8 @@ from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
 ModelConfigFactory = Callable[[], ModelConfig]
 
 MODEL_GARDEN_REGISTRY: dict[str, ModelConfigFactory] = {
+    "deepseek3-671b": DeepseekV3Config.deepseek3_671b,
+    "deepseek3-tiny": DeepseekV3Config.deepseek3_tiny,
     "glm5.3-flash": Glm5ModelConfig.glm5_3_flash,
     "granite-3.0-1b-a400m": GraniteMoeModelConfig.granite_3_0_1b_a400m,
     "granitemoe": GraniteMoeModelConfig.granite_3_0_1b_a400m,
