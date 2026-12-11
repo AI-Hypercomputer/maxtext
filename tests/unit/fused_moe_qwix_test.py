@@ -16,6 +16,7 @@
 
 """Tests for RoutedMoE.fused_moe_matmul (tpu-inference's fused MoE kernel) and the qwix boundary around it."""
 
+import functools
 import sys
 import types
 import unittest
@@ -252,6 +253,97 @@ class Fp4VllmParityTest(unittest.TestCase):
           fake = quantizations.fake_quantize_weight_per_channel(w, weight_dtype=jnp.float4_e2m1fn, block_size=block)
           deq = quantizations.dequantize_weight(q, scale, compute_dtype=w.dtype)
           np.testing.assert_array_equal(np.asarray(fake), np.asarray(deq))
+
+
+def _bf16_cast_fold_inputs():
+  """Returns bfloat16 weights `base` and float32 weights `w32` with `w32.astype(bfloat16) == base`.
+
+  Channels 7, 8 and 9 hold every rounding midpoint of FP4, FP8 and int4 at a power-of-two scale (2^-6,
+  2^-10, 2^-6), with the absmax repeated in each 32-row block. `w32` nudges the midpoints up by 2^-12
+  (far below half a bfloat16 ulp) and the other channels by a random +-2^-12. Quantizing `base` rounds
+  the midpoints to even; quantizing the raw `w32` rounds them up, and the random channels get other scales.
+  """
+  e, k, n = 2, 64, 16
+  rng = np.random.default_rng(0)
+  base = np.array(jnp.asarray(rng.standard_normal((e, k, n)) * 0.02, jnp.bfloat16).astype(jnp.float32))
+  rel = rng.uniform(-(2.0**-12), 2.0**-12, (e, k, n)).astype(np.float32)
+  for channel, absmax, mids, unit in (
+      (7, 6.0, (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0), 2.0**-6),
+      (8, 448.0, (1.0625, 1.1875, 2.125, 4.25, 8.5, 17.0, 34.0, 68.0, 136.0, 272.0), 2.0**-10),
+      (9, 7.0, (0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5), 2.0**-6),
+  ):
+    mids = np.asarray(mids, np.float32)
+    pattern = np.concatenate([[absmax], np.stack([mids, -mids], axis=1).ravel()]).astype(np.float32)
+    col = np.resize(pattern, k) * np.float32(unit)
+    base[:, :, channel] = col
+    rel[:, :, channel] = np.where(col == np.float32(absmax * unit), 0.0, 2.0**-12)
+  w32 = base * (np.float32(1.0) + rel)
+  base = jnp.asarray(base, jnp.bfloat16)
+  w32 = jnp.asarray(w32, jnp.float32)
+  np.testing.assert_array_equal(np.asarray(w32.astype(jnp.bfloat16)), np.asarray(base))
+  return base, w32
+
+
+def _code_bits(q):
+  """The raw codes of a quantized array (4-bit dtypes keep only their low nibble)."""
+  bits = np.asarray(q).view(np.uint8)
+  return bits & 0xF if q.dtype in (jnp.float4_e2m1fn, jnp.int4) else bits
+
+
+_QUANT_AFTER_CAST_CASES = (
+    ("fp4", jnp.float4_e2m1fn, None),
+    ("fp4_block32", jnp.float4_e2m1fn, 32),
+    ("fp8", jnp.float8_e4m3fn, None),
+    ("int4", jnp.int4, None),
+)
+
+
+@pytest.mark.tpu_only
+class QuantizeAfterBf16CastTpuTest(parameterized.TestCase):
+  """Under jit, quantizing `w32.astype(bfloat16)` uses the bfloat16 values, not the raw float32 ones.
+
+  This is what the trainer's MoE fake quantization and WeightConverter's FP4/FP8 rollout quantization do.
+  On TPU, XLA may treat the float32 -> bfloat16 -> float32 convert pair as excess precision and fold it,
+  unless quantize_weight_per_channel puts an optimization barrier on its input. CPU does not fold.
+  """
+
+  @parameterized.named_parameters(*_QUANT_AFTER_CAST_CASES)
+  def test_quantize_uses_bf16_values(self, dtype, block_size):
+    base, w32 = _bf16_cast_fold_inputs()
+    quantize = functools.partial(quantizations.quantize_weight_per_channel, weight_dtype=dtype, block_size=block_size)
+    ref_q, ref_scale = jax.jit(quantize)(base)
+    raw_q, _ = jax.jit(quantize)(w32)
+    # The inputs do probe the fold: the raw float32 values land on other codes.
+    self.assertTrue(np.any(_code_bits(raw_q) != _code_bits(ref_q)))
+    q, scale = jax.jit(lambda w: quantize(w.astype(jnp.bfloat16)))(w32)
+    np.testing.assert_array_equal(_code_bits(q), _code_bits(ref_q))
+    np.testing.assert_array_equal(np.asarray(scale).view(np.uint32), np.asarray(ref_scale).view(np.uint32))
+
+  @parameterized.named_parameters(*_QUANT_AFTER_CAST_CASES)
+  def test_fake_quantize_uses_bf16_values(self, dtype, block_size):
+    base, w32 = _bf16_cast_fold_inputs()
+    fake_quantize = functools.partial(
+        quantizations.fake_quantize_weight_per_channel, weight_dtype=dtype, block_size=block_size
+    )
+    ref = jax.jit(fake_quantize)(base)
+    out = jax.jit(lambda w: fake_quantize(w.astype(jnp.bfloat16)))(w32)
+    np.testing.assert_array_equal(np.asarray(out).view(np.uint16), np.asarray(ref).view(np.uint16))
+
+
+class QuantizeKeepsInputCastTest(parameterized.TestCase):
+  """quantize_weight_per_channel fences its input, so CPU CI also notices if the TPU fix is dropped."""
+
+  @parameterized.named_parameters(*_QUANT_AFTER_CAST_CASES)
+  def test_input_goes_through_optimization_barrier(self, dtype, block_size):
+    w32 = jnp.zeros((2, 64, 16), jnp.float32)
+    jaxpr = jax.make_jaxpr(
+        lambda w: quantizations.quantize_weight_per_channel(
+            w.astype(jnp.bfloat16), weight_dtype=dtype, block_size=block_size
+        )
+    )(w32)
+    first = jaxpr.jaxpr.eqns[1]  # eqns[0] is the caller's cast
+    self.assertEqual(first.primitive.name, "optimization_barrier")
+    self.assertIs(first.invars[0], jaxpr.jaxpr.eqns[0].outvars[0])
 
 
 class WithoutQwixInterceptionTest(unittest.TestCase):
