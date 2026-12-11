@@ -295,8 +295,19 @@ def init_print(config):
   expert_parallelism = _axis_product(config, "ici_expert_parallelism", "dcn_expert_parallelism")
   quantization = getattr(config, "quantization", None)
   token_all_gather_quantized = quantization and getattr(config, "moe_quantize_token_all_gather", False)
+  base_sa_quant = (getattr(config, "sa_quant_mode", "unquantized") or "unquantized").strip().lower()
   attn_quantized = bool(
       getattr(config, "experimental_sa_quant_q_fp8", False) or getattr(config, "experimental_sa_quant_k_fp8", False)
+  ) or any(
+      ((getattr(config, attr, "") or base_sa_quant).strip().lower() != "unquantized")
+      for attr in (
+          "sa_fwd_qk_quant_mode",
+          "sa_fwd_pv_quant_mode",
+          "sa_bwd_dp_quant_mode",
+          "sa_bwd_dv_quant_mode",
+          "sa_bwd_dq_quant_mode",
+          "sa_bwd_dk_quant_mode",
+      )
   )
   if use_lineage:
     # Lineage runs on a physical mesh where every ici_*_parallelism field is 1.

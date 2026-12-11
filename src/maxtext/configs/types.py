@@ -124,6 +124,25 @@ class KvQuantAxis(str, Enum):
   HEADS_AND_DKV = "heads_and_dkv"
 
 
+class SplashQuantMode(str, Enum):
+  """Supported quantization strategies for Tokamax Splash Attention."""
+
+  UNQUANTIZED = "unquantized"
+  CAST = "cast"
+  PER_TENSOR = "per_tensor"
+  PER_AXIS = "per_axis"
+
+
+_SA_QUANT_OVERRIDE_ATTRS = (
+    "sa_fwd_qk_quant_mode",
+    "sa_fwd_pv_quant_mode",
+    "sa_bwd_dp_quant_mode",
+    "sa_bwd_dv_quant_mode",
+    "sa_bwd_dq_quant_mode",
+    "sa_bwd_dk_quant_mode",
+)
+
+
 class RematLocation(str, Enum):
   """Specifies where to store activations for rematerialization."""
 
@@ -1501,6 +1520,44 @@ class SplashAttention(BaseModel):
       0,
       description="the number of reduction steps. For now, only 3 or all the kv steps are supported.",
   )
+  sa_quant_mode: SplashQuantMode = Field(
+      SplashQuantMode.UNQUANTIZED,
+      description="Default Splash Attention quantization strategy (unquantized, cast, per_tensor, per_axis).",
+  )
+  sa_fwd_qk_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for S = Q @ K^T (and bwd QK^T remat); empty inherits sa_quant_mode.",
+  )
+  sa_fwd_pv_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for O = P @ V; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dp_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dP = dO @ V^T; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dv_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dV = P^T @ dO; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dq_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dQ = dS @ K; empty inherits sa_quant_mode.",
+  )
+  sa_bwd_dk_quant_mode: Literal[""] | SplashQuantMode = Field(
+      "",
+      description="Optional per-matmul override for dK = dS^T @ Q; empty inherits sa_quant_mode.",
+  )
+
+  @field_validator(
+      "sa_quant_mode",
+      *_SA_QUANT_OVERRIDE_ATTRS,
+      mode="before",
+  )
+  @classmethod
+  def _normalize_sa_quant_mode(cls, v: Any) -> Any:
+    """Normalizes string Splash quantization strategies to lowercase."""
+    return v.strip().lower() if isinstance(v, str) else v
 
 
 def _reject_unless(setting: str, requirements: list[tuple[bool, str]]) -> None:
@@ -9974,12 +10031,16 @@ class MaxTextConfig(
         )
       if self.mla_naive_kvcache:
         raise ValueError("`use_mla_absorbed_mqa=True` is incompatible with `mla_naive_kvcache=True`.")
+      has_sa_quant = any(
+          (getattr(self, attr) or self.sa_quant_mode) != SplashQuantMode.UNQUANTIZED for attr in _SA_QUANT_OVERRIDE_ATTRS
+      )
       has_quant = (
           self.quantize_kvcache
           or self.use_qwix_quantization
           or self.use_manual_quantization
           or self.experimental_sa_quant_q_fp8
           or self.experimental_sa_quant_k_fp8
+          or has_sa_quant
           or (self.quantization and self.quantization not in (QuantizationType.NONE, QuantizationType.TE_NO_QUANT))
       )
       if has_quant:
@@ -10910,6 +10971,36 @@ class MaxTextConfig(
             "experimental_sa_quant_q_fp8/experimental_sa_quant_k_fp8 with attention_type='global' are not"
             f" supported with context_parallel_strategy '{self.context_parallel_strategy}'."
         )
+
+    resolved_sa_quant_modes = {
+        sa_mode_attr: getattr(self, sa_mode_attr) or self.sa_quant_mode for sa_mode_attr in _SA_QUANT_OVERRIDE_ATTRS
+    }
+    if any(mode != SplashQuantMode.UNQUANTIZED for mode in resolved_sa_quant_modes.values()):
+      if self.experimental_sa_quant_q_fp8 or self.experimental_sa_quant_k_fp8:
+        raise ValueError(
+            "Cannot combine experimental_sa_quant_q_fp8/experimental_sa_quant_k_fp8 with sa_*_quant_mode flags."
+        )
+      if not (self.use_tokamax_splash and self.attention == "flash"):
+        raise ValueError("Splash Attention sa_*_quant_mode flags require use_tokamax_splash=True and attention='flash'.")
+      if self.context_parallel_strategy.lower() in ("ring", "usp", "ulysses"):
+        raise ValueError(
+            "Splash Attention sa_*_quant_mode flags are not supported with context_parallel_strategy"
+            f" '{self.context_parallel_strategy}'; use 'all_gather'."
+        )
+      if context_parallel_size > 1 and (
+          self.context_parallel_load_balance or self.context_parallel_attention_load_balance
+      ):
+        raise ValueError(
+            "Splash Attention sa_*_quant_mode flags are not supported with load-balanced context parallelism"
+            f" (context_parallel_size={context_parallel_size}); set context_parallel_load_balance=False and"
+            " context_parallel_attention_load_balance=False."
+        )
+      if self.local_context_parallel_strategy.lower() == "halo":
+        raise ValueError(
+            "Splash Attention sa_*_quant_mode flags are not supported with local_context_parallel_strategy='halo'."
+        )
+      if self.use_indexer:
+        raise ValueError("Splash Attention sa_*_quant_mode flags are not supported with use_indexer=True.")
     if self.sa_diag_band_skip:
       if not (self.use_tokamax_splash and self.attention == "flash" and self.sa_qk_diag_skip):
         raise ValueError(

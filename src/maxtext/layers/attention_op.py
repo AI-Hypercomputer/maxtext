@@ -164,6 +164,58 @@ class _SplashBlocks(NamedTuple):
   v_layout: str
 
 
+_SA_QUANT_OVERRIDE_ATTRS = (
+    "sa_fwd_qk_quant_mode",
+    "sa_fwd_pv_quant_mode",
+    "sa_bwd_dp_quant_mode",
+    "sa_bwd_dv_quant_mode",
+    "sa_bwd_dq_quant_mode",
+    "sa_bwd_dk_quant_mode",
+)
+
+
+def _resolve_sa_quant_mode_names(config: Config) -> tuple[str, ...]:
+  """Resolves the 6 per-matmul Splash quantization strategy names as lowercase strings."""
+  base_mode = (getattr(config, "sa_quant_mode", "unquantized") or "unquantized").strip().lower()
+  return tuple((getattr(config, attr, "") or base_mode).strip().lower() for attr in _SA_QUANT_OVERRIDE_ATTRS)
+
+
+def _has_sa_quant_modes(config: Config) -> bool:
+  """Returns whether any Splash Attention per-matmul quantization strategy is enabled."""
+  return any(mode != "unquantized" for mode in _resolve_sa_quant_mode_names(config))
+
+
+def _parse_sa_quant_strategy(mode_str: str):
+  """Parses a Splash Attention quantization strategy name into Tokamax's enum."""
+  if (
+      not hasattr(tokamax_splash_kernel, "QuantizationStrategy")
+      or not hasattr(tokamax_splash_kernel, "SplashQuantConfig")
+      or not hasattr(tokamax_splash_kernel.base, "apply_quantization")
+  ):
+    raise RuntimeError(
+        "Splash Attention sa_*_quant_mode requires a newer Tokamax release with"
+        " SplashQuantConfig/QuantizationStrategy."
+    )
+  name = mode_str.strip().upper()
+  try:
+    return tokamax_splash_kernel.QuantizationStrategy[name]
+  except KeyError as e:
+    supported = [s.name.lower() for s in tokamax_splash_kernel.QuantizationStrategy]
+    raise ValueError(f"Unsupported Splash quantization strategy {mode_str!r}; expected one of {supported}.") from e
+
+
+def _resolve_sa_quant_modes(config: Config):
+  """Resolves the 6 per-matmul Splash quantization strategies from config."""
+  return tuple(_parse_sa_quant_strategy(mode) for mode in _resolve_sa_quant_mode_names(config))
+
+
+def _reduced_pspec(arr: Array | None, base_pspec: jax.sharding.PartitionSpec | None):
+  """Derives a PartitionSpec from `base_pspec`, replacing size-1 dims with None."""
+  if arr is None or base_pspec is None:
+    return None
+  return jax.sharding.PartitionSpec(*(p if d > 1 else None for p, d in zip(base_pspec, arr.shape)))
+
+
 def _resolve_attention_type(config: Config, attention_type: AttentionType | str | None) -> AttentionType:
   """Resolves effective layer `AttentionType` from `config.attention_type`."""
   configured_attention_type = AttentionType(getattr(config, "attention_type", AttentionType.GLOBAL.value))
@@ -1874,6 +1926,8 @@ class AttentionOp(nnx.Module):
       raise ValueError("Halo context parallelism does not support indexer masks.")
     if bidirectional_mask is not None:
       raise ValueError("Halo context parallelism does not support bidirectional masks.")
+    if _has_sa_quant_modes(self.config):
+      raise ValueError("Halo context parallelism does not support Splash Attention sa_*_quant_mode quantization.")
 
   def _splash_blocks(self) -> _SplashBlocks:
     """Returns the forward and backward Splash block sizes and layouts."""
@@ -1932,6 +1986,21 @@ class AttentionOp(nnx.Module):
             "sv_diag_skip": self.sv_diag_skip,
             "qk_diag_grid": config.sa_qk_diag_grid,
         }
+      quant_kwargs = {}
+      prescale_log2e = bool(getattr(config, "sa_q_prescaled_log2e", False))
+      if _has_sa_quant_modes(config):
+        # Only passed when enabled so older Tokamax releases (<= 0.0.18) keep working by default.
+        fwd_qk_mode, fwd_pv_mode, bwd_dp_mode, bwd_dv_mode, bwd_dq_mode, bwd_dk_mode = _resolve_sa_quant_modes(config)
+        if self.use_base2_exp and fwd_qk_mode != tokamax_splash_kernel.QuantizationStrategy.UNQUANTIZED:
+          prescale_log2e = True
+        quant_kwargs["quant_config"] = tokamax_splash_kernel.SplashQuantConfig(
+            p_fwd=fwd_pv_mode,
+            p_bwd=bwd_dv_mode,
+            do_dp=bwd_dp_mode,
+            do_dv=bwd_dv_mode,
+            ds_dq=bwd_dq_mode,
+            ds_dk=bwd_dk_mode,
+        )
       return tokamax_splash_kernel.SplashConfig(
           block_q=min(blocks.block_q, q_len),
           block_kv=min(blocks.block_kv, kv_len),
@@ -1947,7 +2016,7 @@ class AttentionOp(nnx.Module):
           fuse_reciprocal=self.fuse_reciprocal,
           use_base2_exp=self.use_base2_exp,
           dkv_reuse_scaled_q=getattr(config, "sa_dkv_reuse_scaled_q", False),
-          q_prescaled_log2e=getattr(config, "sa_q_prescaled_log2e", False),
+          q_prescaled_log2e=prescale_log2e,
           residual_checkpoint_name="context",
           fwd_cost_estimate=pl.CostEstimate(
               flops=config.cost_estimate_flops_fwd,
@@ -1973,6 +2042,7 @@ class AttentionOp(nnx.Module):
           ),
           use_experimental_scheduler=self.use_splash_scheduler,
           **diag_skip_kwargs,
+          **quant_kwargs,
       )
     return splash_attention_kernel.BlockSizes(
         block_q=min(blocks.block_q, q_len),
@@ -2818,6 +2888,68 @@ class AttentionOp(nnx.Module):
       # Safely pad the specs with None to match the (attention_output, None) return type
       out_specs = (axis_names_q, None)
 
+    q_scales = k_scales = v_scales = None
+    q_dk = q_dk_scales = k_dq = k_dq_scales = v_dp = v_dp_scales = None
+    if self.config.use_tokamax_splash and _has_sa_quant_modes(self.config):
+      fwd_qk_mode, fwd_pv_mode, bwd_dp_mode, _, bwd_dq_mode, bwd_dk_mode = _resolve_sa_quant_modes(self.config)
+      quant_strategy_cls = tokamax_splash_kernel.QuantizationStrategy
+      if (
+          use_tokamax_ring
+          or use_ulysses
+          or use_usp
+          or indexer_mask is not None
+          or (cp_size > 1 and load_balanced_context_parallel)
+      ):
+        raise NotImplementedError(
+            "Splash Attention sa_*_quant_mode is not supported with ring/ulysses/usp/load-balanced CP or indexer masks."
+        )
+      if self.attention_type == AttentionType.COMPRESSED and self.num_kv_heads == 1:
+        raise NotImplementedError("Splash Attention sa_*_quant_mode does not support MQA compressed attention.")
+      if getattr(self.config, "sa_q_prescaled_log2e", False) and fwd_qk_mode != quant_strategy_cls.UNQUANTIZED:
+        raise ValueError(
+            "sa_q_prescaled_log2e cannot be combined with sa_fwd_qk_quant_mode / sa_quant_mode; "
+            "apply_quantization handles LOG2E scaling via apply_log2e_scaling."
+        )
+      if getattr(self.config, "experimental_sa_quant_q_fp8", False) or getattr(
+          self.config, "experimental_sa_quant_k_fp8", False
+      ):
+        raise ValueError("Cannot combine experimental_sa_quant_q_fp8/k_fp8 with sa_*_quant_mode flags.")
+      fp8 = jnp.float8_e4m3fn
+      q_in, key_in, value_in = query, key, value
+      if fwd_qk_mode != quant_strategy_cls.UNQUANTIZED:
+        query, q_scales = tokamax_splash_kernel.base.apply_quantization(
+            q_in, fp8, fwd_qk_mode, contract_axis=-1, apply_log2e_scaling=self.use_base2_exp
+        )
+        key, k_scales = tokamax_splash_kernel.base.apply_quantization(key_in, fp8, fwd_qk_mode, contract_axis=-1)
+      if fwd_pv_mode != quant_strategy_cls.UNQUANTIZED:
+        value, v_scales = tokamax_splash_kernel.base.apply_quantization(value_in, fp8, fwd_pv_mode, contract_axis=-2)
+      if model_mode == MODEL_MODE_TRAIN:
+
+        def _resolve_bwd_tensor(tensor, fwd_mode, bwd_mode, contract_axis):
+          if bwd_mode != quant_strategy_cls.UNQUANTIZED:
+            return tokamax_splash_kernel.base.apply_quantization(tensor, fp8, bwd_mode, contract_axis=contract_axis)
+          if fwd_mode != quant_strategy_cls.UNQUANTIZED:
+            return tensor, None
+          return None, None
+
+        q_dk, q_dk_scales = _resolve_bwd_tensor(q_in, fwd_qk_mode, bwd_dk_mode, -2)
+        k_dq, k_dq_scales = _resolve_bwd_tensor(key_in, fwd_qk_mode, bwd_dq_mode, -2)
+        v_dp, v_dp_scales = _resolve_bwd_tensor(value_in, fwd_pv_mode, bwd_dp_mode, -1)
+
+    quant_base_pspecs = (
+        axis_names_q,
+        axis_names_kv,
+        axis_names_kv,
+        axis_names_q,
+        axis_names_q,
+        axis_names_kv,
+        axis_names_kv,
+        axis_names_kv,
+        axis_names_kv,
+    )
+    quant_args = (q_scales, k_scales, v_scales, q_dk, q_dk_scales, k_dq, k_dq_scales, v_dp, v_dp_scales)
+    quant_pspecs = tuple(_reduced_pspec(arr, spec) for arr, spec in zip(quant_args, quant_base_pspecs))
+
     @functools.partial(
         jax.shard_map,
         mesh=self.mesh,
@@ -2833,6 +2965,7 @@ class AttentionOp(nnx.Module):
             None,  # no sharding for load_balanced_context_parallel
             sink_axis_names,  # sharding align with query heads
             indexer_mask_axis_names,
+            *quant_pspecs,
         ),
         out_specs=out_specs,
         check_vma=False,
@@ -2849,6 +2982,7 @@ class AttentionOp(nnx.Module):
         load_balanced_context_parallel,
         sinks,
         indexer_mask,
+        *quant_args,
     ):
       if use_tokamax_ring:
         attention_output = tokamax_ring_attention.call_ring_attention(
@@ -3020,29 +3154,49 @@ class AttentionOp(nnx.Module):
         else:
           kernel = partial(splash_kernel, max_logit_value=max_logit_value)
           is_mqa_compressed = self.attention_type == AttentionType.COMPRESSED and self.num_kv_heads == 1
+          vmap_quant_axes = tuple(None if x is None else 0 for x in quant_args)
+          has_quant_args = any(x is not None for x in quant_args)
+
+          def _call_splash(q, k_in, v_in, d, s, qs, ks, vs, qdk, qdks, kdq, kdqs, vdp, vdps, save_residuals=False):
+            extra_kwargs = {}
+            if has_quant_args:
+              extra_kwargs = {
+                  "q_scales": qs,
+                  "k_scales": ks,
+                  "v_scales": vs,
+                  "q_dk": qdk,
+                  "q_dk_scales": qdks,
+                  "k_dq": kdq,
+                  "k_dq_scales": kdqs,
+                  "v_dp": vdp,
+                  "v_dp_scales": vdps,
+              }
+            if save_residuals:
+              return kernel(q, k_in, v_in, d, sinks=s, save_residuals=True, **extra_kwargs)
+            return kernel(q, k_in, v_in, d, sinks=s, **extra_kwargs)
 
           if record_max_logits:
 
-            def kernel_fn(q, k, v, d, s):
+            def kernel_fn(q, k, v, d, s, *qargs):
               # Pass save_residuals=True to force stats generation
               k_in = k[0] if is_mqa_compressed else k
               v_in = v[0] if is_mqa_compressed else v
-              out, stats = kernel(q, k_in, v_in, d, sinks=s, save_residuals=True)
+              out, stats = _call_splash(q, k_in, v_in, d, s, *qargs, save_residuals=True)
               return out, stats["max_logits"]
 
-            attention_output, max_logits = jax.vmap(kernel_fn, in_axes=(0, 0, 0, 0, None))(
-                query, key, value, decoder_segment_ids_tuple, sinks
+            attention_output, max_logits = jax.vmap(kernel_fn, in_axes=(0, 0, 0, 0, None, *vmap_quant_axes))(
+                query, key, value, decoder_segment_ids_tuple, sinks, *quant_args
             )
             return attention_output, max_logits
           else:
 
-            def call_kernel_fn(q, k, v, d, s):
+            def call_kernel_fn(q, k, v, d, s, *qargs):
               k_in = k[0] if is_mqa_compressed else k
               v_in = v[0] if is_mqa_compressed else v
-              return kernel(q, k_in, v_in, d, sinks=s)
+              return _call_splash(q, k_in, v_in, d, s, *qargs)
 
-            attention_output = jax.vmap(call_kernel_fn, in_axes=(0, 0, 0, 0, None))(
-                query, key, value, decoder_segment_ids_tuple, sinks
+            attention_output = jax.vmap(call_kernel_fn, in_axes=(0, 0, 0, 0, None, *vmap_quant_axes))(
+                query, key, value, decoder_segment_ids_tuple, sinks, *quant_args
             )
             return attention_output, None
 
@@ -3080,6 +3234,9 @@ class AttentionOp(nnx.Module):
     decoder_segment_ids_kv = self._maybe_shard_with_pspec(decoder_segment_ids_kv_in, segment_axis_names_kv)
     sinks = self._maybe_shard_with_pspec(sinks, sink_axis_names)
     indexer_mask = self._maybe_shard_with_pspec(indexer_mask, indexer_mask_axis_names)
+    quant_args = tuple(
+        None if arr is None else self._maybe_shard_with_pspec(arr, spec) for arr, spec in zip(quant_args, quant_pspecs)
+    )
 
     ret = wrap_flash_attention(
         query,
@@ -3093,6 +3250,7 @@ class AttentionOp(nnx.Module):
         load_balanced_context_parallel,
         sinks,
         indexer_mask,
+        *quant_args,
     )
 
     x, max_logits = ret

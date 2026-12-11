@@ -171,6 +171,48 @@ class ConfigTest(absltest.TestCase):
         else:
           self.assertTrue(any(expected in m for m in messages), messages)
 
+  def test_splash_quant_mode_validation(self):
+    common = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "attention=flash",
+        "use_tokamax_splash=True",
+    ]
+    cfg = pyconfig.initialize(common + ["sa_quant_mode=cast", "sa_fwd_pv_quant_mode=per_tensor"])
+    self.assertEqual(cfg.sa_quant_mode, "cast")
+    self.assertEqual(cfg.sa_fwd_pv_quant_mode, "per_tensor")
+
+    invalid_cases = (
+        (["sa_quant_mode=bogus"], "sa_quant_mode"),
+        (["sa_bwd_dq_quant_mode=bogus"], "sa_bwd_dq_quant_mode"),
+        (["attention=dot_product", "sa_quant_mode=cast"], "use_tokamax_splash=True and attention='flash'"),
+        (["use_tokamax_splash=False", "sa_fwd_qk_quant_mode=per_axis"], "use_tokamax_splash=True and attention='flash'"),
+        (
+            ["experimental_sa_quant_q_fp8=True", "sa_quant_mode=cast"],
+            "Cannot combine experimental_sa_quant",
+        ),
+        (
+            ["ici_context_parallelism=2", "sa_quant_mode=cast"],
+            "load-balanced context parallelism",
+        ),
+        (
+            [
+                "local_context_parallel_strategy=halo",
+                "sliding_window_size=128",
+                "hardware=tpu",
+                "sa_quant_mode=cast",
+            ],
+            "local_context_parallel_strategy='halo'",
+        ),
+    )
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(4)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      for overrides, regex in invalid_cases:
+        with self.subTest(overrides=overrides):
+          with self.assertRaisesRegex(ValueError, regex):
+            pyconfig.initialize(common + overrides)
+
   def test_enable_mllog_accepted_with_eval(self):
     argv = ["", _BASE_CONFIG_PATH, "run_name=test", "steps=1", "enable_mllog=true", "eval_interval=1"]
     config = pyconfig.initialize(argv)
