@@ -284,6 +284,8 @@ def _wan_model_kwargs(config: DiffusionConfig, wan_config: dict, ckpt_scan_layer
       "use_experimental_scheduler": config.use_experimental_scheduler,
       "ulysses_shards": getattr(config, "ulysses_shards", -1),
       "ulysses_attention_chunks": getattr(config, "ulysses_attention_chunks", 1),
+      "ffn_seq_chunks": getattr(config, "ffn_seq_chunks", 1),
+      "pad_tokens_for_wan_flash": getattr(config, "pad_tokens_for_wan_flash", True),
   }
   return wan_config
 

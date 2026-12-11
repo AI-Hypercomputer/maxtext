@@ -84,6 +84,12 @@ class DiffusionTransformerConfig(TransformerConfig):
   flash_min_seq_length: int = 4096
   ulysses_shards: int = -1
   ulysses_attention_chunks: int = 1
+  # Run each block's feed-forward over this many sequence chunks (bounds the live (tokens, ffn_dim) intermediate;
+  # only for an unsharded sequence, i.e. ici_context_parallelism=1).
+  ffn_seq_chunks: int = 1
+  # attention=wan_flash: pad the video tokens once in WanModel to the kernel's block-friendly length (True) or let the
+  # kernel pad inside its loads (False).
+  pad_tokens_for_wan_flash: bool = True
   remat_policy: str = "NONE"
   names_which_can_be_saved: list[str] = Field(default_factory=list)
   names_which_can_be_offloaded: list[str] = Field(default_factory=list)
