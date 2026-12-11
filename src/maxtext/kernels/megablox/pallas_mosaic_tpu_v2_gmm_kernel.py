@@ -1321,18 +1321,32 @@ def calculate_tiling(
   rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
 
   # When using bf16 for lhs and rhs, 128 is the largest tile_m value that is
-  # safe to use for most scenarios. But if lower bitwidth is used, we need
-  # to tweak tile_m to account for using faster hardware unit.
-  # TODO: Account for different TPU hardware specs.
-  bf16_bf16_tile_m = 128
+  # safe for 64 MiB VMEM or 1x FP8/BF16 devices. Raise to 256 when a core has
+  # both >= 128 MiB VMEM and higher native FP8 throughput than BF16, provided
+  # dims.size_m is large enough to fill the scaled tile so raw min(tile_m,
+  # dims.size_m) clamping never introduces unaligned sub-256 tiles (e.g.
+  # size_m=200 failing 3D lhs sublane or 3D out even-tile_m checks).
+  tpu_info = pltpu.get_tpu_info()
+  vmem_bytes = getattr(tpu_info, "vmem_capacity_bytes", 0)
+  fp8_ops = getattr(tpu_info, "fp8_ops_per_second", 0)
+  bf16_ops = getattr(tpu_info, "bf16_ops_per_second", 0)
+  use_large_tile_m = (
+      isinstance(vmem_bytes, int)
+      and isinstance(fp8_ops, int)
+      and isinstance(bf16_ops, int)
+      and vmem_bytes >= 128 * 1024 * 1024
+      and fp8_ops > bf16_ops > 0
+  )
   lhs_mod = min(pl.cdiv(16, lhs_bits), 2)
   rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
-  tile_m = bf16_bf16_tile_m * lhs_mod // rhs_mod
+  base_tile_m = 128 * lhs_mod // rhs_mod
+  candidate_tile_m = 256 * lhs_mod // rhs_mod
+  tile_m = candidate_tile_m if (use_large_tile_m and dims.size_m >= candidate_tile_m) else base_tile_m
   tile_m = min(tile_m, dims.size_m)
 
   # To avoid stalling MXU, we add some buffer room where tile_n cannot go
   # smaller than 2x of mxu_column_size.
-  tile_n_limit = pltpu.get_tpu_info().mxu_column_size * 2
+  tile_n_limit = tpu_info.mxu_column_size * 2
   tile_n_limit = min(tile_n_limit, dims.size_n)
 
   size_n_per_rhs = dims.size_n
@@ -1354,7 +1368,7 @@ def calculate_tiling(
 
   # Initialize tile_k and tile_n to their maximum valid values.
   num_k_tiles = num_n_tiles = 1
-  num_lanes = pltpu.get_tpu_info().num_lanes
+  num_lanes = tpu_info.num_lanes
   tile_k = align_to(dims.size_k, num_lanes)
   tile_n = align_to(size_n_per_rhs, num_lanes)
 
