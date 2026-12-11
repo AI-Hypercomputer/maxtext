@@ -293,6 +293,15 @@ class BatchSplitExpertsAux(NamedTuple):
   has_overflow: Any
 
 
+@dataclasses.dataclass(frozen=True)
+class _BatchSplitSparseMatmulAux:
+  """Internal third-tuple payload returned by `sparse_matmul` for `batch_split_experts`."""
+
+  counts: jax.Array | None
+  has_overflow: jax.Array
+  hooks: tuple[jax.Array, jax.Array, jax.Array] | None
+
+
 @struct.dataclass
 class RouteOutput:
   """Holds state of routing output"""
@@ -8308,7 +8317,7 @@ class RoutedMoE(nnx.Module):
           return y_part[None, ...], routing.lb_loss, raw_counts, overflow_flag, hooks
         return y_part[None, ...], routing.lb_loss, raw_counts, overflow_flag
 
-      return _batch_split_experts_shard_map(
+      bs_res = _batch_split_experts_shard_map(
           x_val_bs,
           x_scale_bs,
           route_ag_bs,
@@ -8323,6 +8332,9 @@ class RoutedMoE(nnx.Module):
           per_expert_scale,
           moe_qwag_weight_amax,
       )
+      bs_y_part, bs_lb_loss, bs_counts, bs_overflow, *bs_extra_hooks = bs_res
+      bs_hooks = bs_extra_hooks[0] if bs_extra_hooks else None
+      return bs_y_part, bs_lb_loss, _BatchSplitSparseMatmulAux(counts=bs_counts, has_overflow=bs_overflow, hooks=bs_hooks)
 
     route_and_compute_outputs = sparse_matmul_route_and_compute(
         inputs,
@@ -9806,7 +9818,7 @@ class RoutedMoE(nnx.Module):
             w1_bias,
             wo_bias,
         )
-      output, lb_loss, bias_updates = self.sparse_matmul(  # pylint: disable=unbalanced-tuple-unpacking
+      output, lb_loss, bias_updates = self.sparse_matmul(
           inputs,
           gate_logits,
           pre_bias_logits,
@@ -10379,7 +10391,7 @@ class RoutedMoE(nnx.Module):
         "emit_wgrad_hooks": emit_wgrad_hooks,
     }
     with jax.named_scope("batch_split_experts"):
-      res = self.sparse_matmul(
+      y_part, lb_loss, bs_aux = self.sparse_matmul(
           None,
           None,
           None,
@@ -10392,11 +10404,9 @@ class RoutedMoE(nnx.Module):
           input_ids=input_ids,
           _batch_split_dispatched=dispatched,
       )
-    hooks = None
-    if len(res) == 5:
-      y_part, lb_loss, counts, has_overflow, hooks = res  # pylint: disable=unbalanced-tuple-unpacking
-    else:
-      y_part, lb_loss, counts, has_overflow = res  # pylint: disable=unbalanced-tuple-unpacking
+    counts = bs_aux.counts
+    has_overflow = bs_aux.has_overflow
+    hooks = bs_aux.hooks
     if getattr(self, "force_dropless", False):
       has_overflow = jnp.zeros_like(has_overflow)
     aux = BatchSplitExpertsAux(counts=counts, has_overflow=has_overflow)

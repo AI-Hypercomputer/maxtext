@@ -396,6 +396,7 @@ class BatchSplitConfigValidationTest(unittest.TestCase):
     """Verifies DSpark target capture and per-module `is_hash_routing=True` trigger clean fallbacks."""
 
     class _FakeRoutedMoE(nnx.Module):
+      """Minimal routed-MoE stub exposing `is_hash_routing` for fallback tests."""
 
       def __init__(self, is_hash_routing: bool):
         self.is_hash_routing = is_hash_routing

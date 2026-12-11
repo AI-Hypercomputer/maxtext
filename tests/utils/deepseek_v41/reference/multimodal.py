@@ -188,7 +188,7 @@ class MultimodalTransformer(ref_model.Transformer):
         span[types == image_processor.IMAGE] = embeds.to(h.dtype)
     return h
 
-  def forward(  # pylint: disable=arguments-renamed
+  def forward(  # pylint: disable=arguments-differ,arguments-renamed
       self,
       input_ids: torch.Tensor,
       start_pos: int = 0,
