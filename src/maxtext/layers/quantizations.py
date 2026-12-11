@@ -162,6 +162,7 @@ def quantize_weight_per_channel(
     channel_axis: int = 2,
     weight_dtype: DType = jnp.float8_e4m3fn,
     block_size: int | None = None,
+    absmax: Array | None = None,
 ) -> Tuple[Any, Any]:
   """Per-channel (or K-block) absmax quantization of an (num_experts, in_dim, out_dim) MoE expert weight.
 
@@ -170,6 +171,11 @@ def quantize_weight_per_channel(
   per-output-channel scales after its matmul. With `block_size` (3D weight, channel_axis=2), the
   contracting axis 1 is instead tiled into `in_dim // block_size` blocks with one scale each, giving
   an `(E, in_dim // block_size, out_dim)` scale. Accepts a jax.ShapeDtypeStruct for shape inference.
+
+  `absmax`, if given (requires `block_size is None`), must be `jnp.max(jnp.abs(w), reduce_axes, keepdims=True)`
+  computed elsewhere: the `fp8_fake_quant_hoist` path computes it once for a whole scanned layer stack
+  (`stacked_per_channel_absmax`). A max is exact in any order and over any sharding, so the scale and codes
+  are bit-identical to computing the absmax here; every op from the absmax on is the same code.
 
   `weight_dtype` is float8_e4m3fn (moe_quant_dtype='fp8'), float4_e2m1fn ('fp4'), or an integer dtype (rounded).
   4-bit dtypes compute the scale from the float32-upcast weight; FP8 keeps the weight's own dtype.
@@ -185,6 +191,8 @@ def quantize_weight_per_channel(
   """
   dtype = jnp.dtype(weight_dtype)
   if block_size:
+    if absmax is not None:
+      raise ValueError("Precomputed absmax is only supported with per-channel quantization (block_size=None).")
     if w.ndim != 3 or channel_axis != 2:
       raise ValueError(f"K-block quantization needs a 3D (E, in, out) weight with channel_axis=2, got {w.shape}.")
     num_experts, in_dim, out_dim = w.shape
@@ -203,7 +211,15 @@ def quantize_weight_per_channel(
   is_int = jnp.issubdtype(dtype, jnp.integer)
   qmax = float(jnp.iinfo(dtype).max if is_int else jnp.finfo(dtype).max)
   w_c = (w.astype(jnp.float32) if _is_4bit_dtype(dtype) else w).reshape(work_shape)
-  max_val = jnp.max(jnp.abs(w_c), axis=reduce_axes, keepdims=True)
+  if absmax is None:
+    max_val = jnp.max(jnp.abs(w_c), axis=reduce_axes, keepdims=True)
+  else:
+    if tuple(absmax.shape) != scale_shape or absmax.dtype != w_c.dtype:
+      raise ValueError(
+          f"absmax must be the per-channel abs-max of w: shape {scale_shape} dtype {w_c.dtype}, "
+          f"got {tuple(absmax.shape)} {absmax.dtype}."
+      )
+    max_val = absmax
   if dtype == jnp.dtype(jnp.float4_e2m1fn):
     # vLLM-torchtpu parity (see docstring): no floor, reciprocal multiply, zero scale for zero blocks.
     scale = (max_val / qmax).astype(jnp.float32)
@@ -216,11 +232,32 @@ def quantize_weight_per_channel(
   return q_w, scale.reshape(scale_shape)
 
 
+def stacked_per_channel_absmax(w_stacked: Array, layer_axis: int, channel_axis: int = 2) -> Array:
+  """The absmax `quantize_weight_per_channel` computes, for every layer of a scanned weight stack at once.
+
+  `w_stacked` is a per-layer (num_experts, in_dim, out_dim) weight stacked along one or more contiguous scan axes
+  starting at `layer_axis` (the config's `param_scan_axis`; 1 scan axis for flat layer scans, 2 for hierarchical
+  nested scans such as Qwen3.5/Gemma4 scannable blocks). Returns `jnp.max(jnp.abs(w_l), reduce_axes, keepdims=True)`
+  for every layer `w_l`, with the scan axes moved to the leading dimensions in outer-to-inner order so each nested
+  `jax.lax.scan` slices its leading axis. When the reduced axis is FSDP-sharded this is one max all-reduce for the
+  whole stack instead of one per layer and per pass.
+  """
+  num_scan_axes = w_stacked.ndim - 3
+  if num_scan_axes < 1:
+    raise ValueError(f"stacked_per_channel_absmax expects ndim >= 4, got shape {w_stacked.shape}.")
+  per_layer_reduce = tuple(d for d in range(3) if d not in (0, channel_axis))
+  stacked_reduce = tuple(d if d < layer_axis else d + num_scan_axes for d in per_layer_reduce)
+  absmax = jnp.max(jnp.abs(w_stacked), axis=stacked_reduce, keepdims=True)
+  scan_axes = tuple(range(layer_axis, layer_axis + num_scan_axes))
+  return jnp.moveaxis(absmax, scan_axes, tuple(range(num_scan_axes)))
+
+
 def fake_quantize_weight_per_channel(
     w: Array,
     channel_axis: int = 2,
     weight_dtype: DType = jnp.float8_e4m3fn,
     block_size: int | None = None,
+    absmax: Array | None = None,
 ) -> Array:
   """Rounds `w` to the grid of `quantize_weight_per_channel(w, ...)`, with a straight-through gradient.
 
@@ -228,7 +265,7 @@ def fake_quantize_weight_per_channel(
   'fp8' / 'fp4') rollout holding `quantize_weight_per_channel(w, ...)` computes with. The backward pass
   treats the rounding as the identity, so gradients reach the high-precision `w`.
   """
-  q, scale = quantize_weight_per_channel(w, channel_axis, weight_dtype=weight_dtype, block_size=block_size)
+  q, scale = quantize_weight_per_channel(w, channel_axis, weight_dtype=weight_dtype, block_size=block_size, absmax=absmax)
   # Under jit, XLA folds the f32 -> fp8 -> f32 convert pair into a no-op, dropping the rounding.
   q = jax.lax.optimization_barrier(q)
   # FP8 dequantizes in float32 then casts; 4-bit dequantizes directly in w.dtype, as the FP4 rollout does.
@@ -240,6 +277,177 @@ def fake_quantize_weight_per_channel(
   w_q = jax.lax.stop_gradient(w_q)
   # w - stop_gradient(w) is exactly zero, so the forward value is exactly w_q.
   return w_q + (w - jax.lax.stop_gradient(w))
+
+
+# Bit pattern of -0.0 in float8_e4m3fn (sign bit only).
+_FP8_E4M3FN_NEG_ZERO_BITS = 0x80
+
+
+def quantize_weight_codes_per_channel(
+    w: Array,
+    channel_axis: int = 2,
+    absmax: Array | None = None,
+) -> Tuple[Array, Array]:
+  """The float8_e4m3fn codes of `quantize_weight_per_channel(w)`, with -0.0 stored as +0.0, and the float32 scale.
+
+  For an FSDP-sharded `w`, all-gathering these codes and calling `dequantize_weight_codes_ste` after the gather
+  gives bit-for-bit the forward value of all-gathering `fake_quantize_weight_per_channel(w)`, while the all-gather
+  moves 1 byte per element instead of 2 (`moe_fp8_fake_quant_hoist='gather8'`).
+  - The dequantization is elementwise with a per-channel scale, so it commutes with the gather exactly.
+  - -0.0 codes are stored as +0.0: `fake_quantize_weight_per_channel` returns `w_q + (w - w)`, and that +0.0
+    addend turns every -0.0 of `w_q` into +0.0 (for finite w). Dequantizing a +0.0 code gives +0.0.
+  - The codes stay float8_e4m3fn for the gather: on TPU v7x the SparseCore all-gather offload takes 8-bit floats
+    (and int8) like bf16, but not uint8, uint16 or int16, which fall back to the TensorCore.
+  """
+  q, scale = quantize_weight_per_channel(w, channel_axis, absmax=absmax)
+  bits = jax.lax.bitcast_convert_type(q, jnp.uint8)
+  bits = jnp.where(bits == _FP8_E4M3FN_NEG_ZERO_BITS, jnp.zeros_like(bits), bits)
+  q = jax.lax.bitcast_convert_type(bits, jnp.float8_e4m3fn)
+  # As in fake_quantize_weight_per_channel: keep XLA from folding the f32 -> fp8 -> f32 round trip.
+  q = jax.lax.optimization_barrier(q)
+  return q, scale
+
+
+@dataclass
+class _Fp8SteCarrier:
+  """FP8 `codes` with a float32 `scale`, plus a zero `ste` anchor that carries the straight-through cotangent.
+
+  `dtype` is the dequantized dtype. It is a pytree meta field, so it survives `without_ste()` in custom-VJP residuals.
+  """
+
+  ste: Any
+  codes: Any
+  scale: Any
+  dtype: Any = jnp.dtype(jnp.bfloat16)
+
+  @property
+  def shape(self):
+    return self.codes.shape
+
+  @property
+  def ndim(self):
+    return self.codes.ndim
+
+  def astype(self, dtype):
+    dtype = jnp.dtype(dtype)
+    return dataclasses.replace(self, ste=None if self.ste is None else self.ste.astype(dtype), dtype=dtype)
+
+  def without_ste(self):
+    """Drops the anchor, which no forward reads (e.g. from custom-VJP residuals)."""
+    return dataclasses.replace(self, ste=None)
+
+  def cotangent(self, g):
+    """The cotangent of this carrier with straight-through gradient `g` (zeros for the codes and the scale)."""
+    return dataclasses.replace(self, ste=g, codes=jnp.zeros_like(self.codes), scale=jnp.zeros_like(self.scale))
+
+  def dequantize(self):
+    """`(codes * scale).astype(dtype)` in float32, the expression the VMEM dequantization uses."""
+    return (self.codes.astype(jnp.float32) * self.scale).astype(self.dtype)
+
+
+def pspec3(pspec):
+  """`pspec` padded with None to 3 dims."""
+  return jax.sharding.PartitionSpec(*pspec, *(None,) * (3 - len(pspec)))
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass, data_fields=["ste", "codes", "scale"], meta_fields=["dtype", "native", "vmem_dlhs"]
+)
+@dataclass
+class Fp8SteWeight(_Fp8SteCarrier):
+  """Gathered routed-expert weight codes `[G, K, N]` with a per-channel `[G, 1, N]` scale.
+
+  The Tokamax GMMs read the codes in VMEM dequant mode or native FP8 mode (`moe_fp8_fake_quant_hoist` /
+  `moe_fp8_native_fwd`).
+  """
+
+  native: bool = False
+  vmem_dlhs: bool = True
+
+  @classmethod
+  def pspec(cls, weight_pspec, *, dtype=jnp.dtype(jnp.bfloat16), native: bool = False, vmem_dlhs: bool = True):
+    """Returns the `shard_map` in_spec for an `Fp8SteWeight` whose codes are sharded as `weight_pspec`."""
+    if weight_pspec is None:
+      return None
+    spec = pspec3(weight_pspec)
+    return cls(
+        spec,
+        spec,
+        jax.sharding.PartitionSpec(spec[0], None, spec[2]),
+        dtype=jnp.dtype(dtype),
+        native=native,
+        vmem_dlhs=vmem_dlhs,
+    )
+
+  @classmethod
+  def concat_last(cls, first, second):
+    """Concatenates `[first | second]` along the output channel axis for prefused `wi`."""
+    return dataclasses.replace(
+        first, **{f: jnp.concatenate([getattr(first, f), getattr(second, f)], axis=-1) for f in ("ste", "codes", "scale")}
+    )
+
+
+@functools.partial(jax.tree_util.register_dataclass, data_fields=["ste", "codes", "scale"], meta_fields=["dtype"])
+@dataclass
+class Fp8SteTokens(_Fp8SteCarrier):
+  """Pre-quantized FP8 tokens `[..., K]` with per-row f32 scale `[..., 1]` and zero `ste` cotangent anchor."""
+
+  def __getitem__(self, idx):
+    return dataclasses.replace(
+        self,
+        ste=None if self.ste is None else self.ste[idx],
+        codes=self.codes[idx],
+        scale=self.scale[idx],
+    )
+
+
+def dequantize_weight_codes_ste(
+    w: Array,
+    codes: Array,
+    scale: Array,
+    grad_transform: Callable[[Array], Array] | None = None,
+    *,
+    in_vmem: bool = False,
+    native: bool = False,
+    vmem_dlhs: bool = True,
+) -> Any:
+  """Dequantizes `quantize_weight_codes_per_channel` codes, with a straight-through gradient into `w`.
+
+  Forward: `(codes.astype(float32) * scale).astype(w.dtype)`, the expression `fake_quantize_weight_per_channel`
+  uses; `w` itself is not read. With `in_vmem=True` or `native=True`, returns an `Fp8SteWeight` carrier instead.
+  Backward: the output cotangent goes to `w` unchanged (after `grad_transform`, e.g. the sharding constraint
+  that the transpose of a gather would apply), like the straight-through `w_q + (w - stop_gradient(w))`; the
+  codes and the scale get no gradient. `codes` and `scale` may be all-gathered copies of the ones computed from
+  the shard `w`.
+  """
+  dtype = w.dtype
+
+  @jax.custom_vjp
+  def _dequant(w, codes, scale):
+    del w
+    if in_vmem or native:
+      # zeros_like keeps the codes' sharding, which explicit-mode meshes check at the shard_map boundary.
+      return Fp8SteWeight(
+          jnp.zeros_like(codes, dtype=dtype),
+          codes,
+          scale,
+          dtype=jnp.dtype(dtype),
+          native=native,
+          vmem_dlhs=vmem_dlhs,
+      )
+    return (codes.astype(jnp.float32) * scale).astype(dtype)
+
+  def _dequant_fwd(w, codes, scale):
+    return _dequant(w.value, codes.value, scale.value), None
+
+  def _dequant_bwd(_, g):
+    g = g.ste if isinstance(g, Fp8SteWeight) else g
+    if isinstance(g, jax.custom_derivatives.SymbolicZero):
+      return None, None, None
+    return (g if grad_transform is None else grad_transform(g)), None, None
+
+  _dequant.defvjp(_dequant_fwd, _dequant_bwd, symbolic_zeros=True)
+  return _dequant(w, codes, scale)
 
 
 @dataclass
