@@ -337,6 +337,11 @@ M3_SHARDING_PRESET_ALIASES: types.MappingProxyType[str, str] = types.MappingProx
         "tpasep": "tp_as_ep",
         "tp_x_ep": "tp_x_ep",
         "tpxep": "tp_x_ep",
+        "fsdp_as_dp_for_attn": "fsdp_as_dp_for_attn",
+        "fsdpasdpforattn": "fsdp_as_dp_for_attn",
+        "fsdp_as_dp_for_attn_rf": "fsdp_as_dp_for_attn",
+        "fsdp_as_dp_for_attn_no_rf": "fsdp_as_dp_for_attn_no_rf",
+        "fsdp_as_dp_for_attn_replicated_router": "fsdp_as_dp_for_attn_no_rf",
     }
 )
 
