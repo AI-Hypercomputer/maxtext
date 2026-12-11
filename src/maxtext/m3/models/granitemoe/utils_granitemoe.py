@@ -38,6 +38,8 @@ _GRANITEMOE_LOSS_BATCH_KEYS = (
 )
 
 
+# A pytree, like the Tunix `WeightedMetric` it stands in for, so loss functions can return it from `jax.jit`.
+@jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class _FallbackWeightedMetric:
   """Fallback WeightedMetric container used when the post-training engine bundle is absent."""
