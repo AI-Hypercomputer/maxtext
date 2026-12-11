@@ -134,6 +134,18 @@ MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
 MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset({"granite-3.0-1b-a400m", "granitemoe"})
 # Models whose `__call__` supports external paged `kv_caches` and `attention_metadata` for vLLM serving.
 MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset({"qwen3-0.6b"})
+MODEL_SHARDING_PRESET_SUPPORT: frozenset[str] = frozenset(
+    {
+        "llama3.1-8b",
+        "llama3.1-70b",
+        "llama3.1-405b",
+        "llama3.3-70b",
+        "qwen3-0.6b",
+        "qwen3-vl-2b",
+        "qwen3.8-flash-next",
+        "qwen3.8-flash-next-mini",
+    }
+)
 
 
 def _unsupported_model_mesh_settings(config) -> dict[str, object]:
@@ -204,6 +216,15 @@ def create_model(config, mesh, **kwargs):
   shard_mode = m3_sharding.get_enum(config, "shard_mode", m3_sharding.ShardMode.AUTO)
   if serving and shard_mode != m3_sharding.ShardMode.AUTO:
     raise ValueError(f"m3 vLLM serving requires shard_mode='auto'; got {shard_mode.value!r}.")
+  raw_preset = config.sharding_preset if hasattr(config, "sharding_preset") else ""
+  preset_key = m3_sharding.normalize_m3_sharding_preset(raw_preset)
+  compound_fsdp_ep = bool(config.compound_fsdp_ep) if hasattr(config, "compound_fsdp_ep") else False
+  has_preset_override = preset_key not in m3_sharding.M3_SHARDING_PRESET_DEFAULT_ALIASES or compound_fsdp_ep
+  if not serving and has_preset_override and config.model_name not in MODEL_SHARDING_PRESET_SUPPORT:
+    raise ValueError(
+        f"Model {config.model_name!r} uses a custom or default-only sharding strategy and does not yet "
+        f"support sharding_preset={raw_preset!r} or compound_fsdp_ep=True."
+    )
   if mesh is not None:
     if kwargs.get("sharding") is None:
       if serving:

@@ -379,6 +379,12 @@ def param_metadata(sharding: Sharding, tensor_name: str, axes: Sequence[str | No
       "out_sharding": sharding(tensor_name, axes),
       "eager_sharding": not _ALLOW_UNSHARDED_CONSTRUCTION.get(),
   }
+  if (
+      isinstance(sharding, FSDPasDPForAttn)
+      and not sharding.shard_router_on_fsdp
+      and ("embed_router" in axes or ("embed" in axes and tensor_name in _ROUTER_TENSOR_NAMES))
+  ):
+    meta["preserve_unsharded"] = True
   return meta
 
 
@@ -596,7 +602,15 @@ class DefaultSharding(Sharding):
         return ("context", "tensor_sequence")
       case "kv_length", TensorType.ACTIVATION:
         return None
-      case ("head_dim" | "norm"), _:
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.WEIGHT:
+        return ("fsdp", "fsdp_transpose", "context", "expert")
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.ACTIVATION:
+        return None
+      case "embed_router", TensorType.WEIGHT:
+        return ("fsdp", "fsdp_transpose")
+      case "embed_router", TensorType.ACTIVATION:
+        return None
+      case ("head_dim" | "norm" | "q_lora_up_proj" | "kv_lora_up_proj"), _:
         return None
       case _:
         raise KeyError(f"No sharding rule for logical axis {axis!r} ({tensor_type.value}) on tensor {tensor_name!r}.")
@@ -654,6 +668,22 @@ class ServingSharding(Sharding):
 FSDPxEP: tuple[str, str] = ("fsdp", "expert")
 FSDPxEP_2D: tuple[str, str, str] = ("fsdp", "fsdp_transpose", "expert")
 TPxEP: tuple[str, str] = ("expert", "tensor")
+
+_MLA_ATTN_TENSOR_NAMES = frozenset(
+    {
+        "q_lora",
+        "kv_lora",
+        "wq_a",
+        "wkv_a",
+        "wk",
+        "q_a_proj",
+        "kv_a_proj",
+        "kv_a_proj_with_mqa",
+        "attn_q_lora",
+        "attn_kv_lora",
+    }
+)
+_ROUTER_TENSOR_NAMES = frozenset({"router", "router_weight", "gate_router", "moe_router"})
 
 
 def fsdp_x_ep_axes(*, two_d_fsdp: bool | None = None) -> tuple[str, ...]:
@@ -771,7 +801,7 @@ class CPasEP(DefaultSharding):
         )
       case "expert_embed", TensorType.WEIGHT:
         return ("fsdp", "fsdp_transpose")
-      case "embed", TensorType.WEIGHT:
+      case ("embed" | "q_lora" | "kv_lora" | "embed_attn"), TensorType.WEIGHT:
         return ("fsdp", "fsdp_transpose", "context", "expert")
     return super().map_axis(axis, tensor_name, tensor_type)
 
@@ -806,6 +836,44 @@ class TPasEP(DefaultSharding):
     return super().map_axis(axis, tensor_name, tensor_type)
 
 
+@dataclasses.dataclass(frozen=True)
+class FSDPasDPForAttn(DefaultSharding):
+  """Scale-tuned MLA preset where FSDP acts as DP for attention (`fsdp_as_dp_for_attn`).
+
+  Small MLA compressed attention projections (`q_lora`, `kv_lora`, `embed_attn`)
+  shard over `"expert"` and replicate across `("fsdp", "fsdp_transpose")` while
+  activations stay sharded over `("data", "fsdp", "fsdp_transpose", "expert")`
+  and routed experts keep scaling across `("fsdp", "expert")` when
+  `compound_fsdp_ep=True`. Router weights shard over FSDP when
+  `shard_router_on_fsdp=True` and replicate when `False`.
+  """
+
+  compound_fsdp_ep: bool = False
+  muon_friendly: bool = True
+  shard_router_on_fsdp: bool = True
+  two_d_fsdp: bool | None = None
+
+  def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
+    match axis, tensor_type:
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.WEIGHT:
+        return "expert"
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.ACTIVATION:
+        return None
+      case "embed", TensorType.WEIGHT if tensor_name in _MLA_ATTN_TENSOR_NAMES:
+        return "expert"
+      case "embed", TensorType.WEIGHT if tensor_name in _ROUTER_TENSOR_NAMES:
+        return ("fsdp", "fsdp_transpose") if self.shard_router_on_fsdp else None
+      case "embed_router", TensorType.WEIGHT:
+        return ("fsdp", "fsdp_transpose") if self.shard_router_on_fsdp else None
+      case "embed_router", TensorType.ACTIVATION:
+        return None
+      case "experts", TensorType.WEIGHT if self.compound_fsdp_ep:
+        return fsdp_x_ep_axes(two_d_fsdp=self.two_d_fsdp)
+      case "expert_embed", _ if self.compound_fsdp_ep:
+        return _compound_expert_embed_axes(self.muon_friendly, tensor_type, two_d_fsdp=self.two_d_fsdp)
+    return super().map_axis(axis, tensor_name, tensor_type)
+
+
 # `attention` values that select vLLM serving: ragged paged attention over the
 # runner's paged KV caches, on the runner's mesh (`configs/inference/vllm.yml`).
 PAGED_ATTENTION_MODES = ("vllm_rpa", "vllm_batched_rpa")
@@ -822,6 +890,7 @@ SHARDING_PRESETS: dict[str, type[DefaultSharding]] = {
     "ep_as_cp": EPasCP,
     "cp_as_ep": CPasEP,
     "tp_as_ep": TPasEP,
+    "fsdp_as_dp_for_attn": FSDPasDPForAttn,
     "fsdp_x_ep": EPasDP,
     "tp_x_ep": TPasEP,
 }
@@ -860,6 +929,9 @@ def sharding_preset_from_name(
     raise ValueError(f"Unknown m3 sharding preset {name!r}; expected one of {sorted(SHARDING_PRESETS)}.")
   if canonical == "fsdp_x_ep":
     kwargs.setdefault("compound_fsdp_ep", True)
+  elif canonical == "fsdp_as_dp_for_attn_no_rf":
+    kwargs.setdefault("shard_router_on_fsdp", False)
+    canonical = "fsdp_as_dp_for_attn"
   return SHARDING_PRESETS[canonical](**kwargs)
 
 
