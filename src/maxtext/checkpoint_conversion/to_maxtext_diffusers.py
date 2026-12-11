@@ -22,7 +22,7 @@ only restores the checkpoint and never reads safetensors.
 
 Usage:
   python src/maxtext/checkpoint_conversion/to_maxtext_diffusers.py <model.yml> \
-      base_output_directory=<dir> scan_layers=false hf_access_token=<token>
+      checkpoint.output_dir=<dir> transformer.scan_layers=false hf_access_token=<token>
 """
 
 import concurrent.futures
@@ -376,26 +376,26 @@ def model_index_components(repo_dir: str) -> set[str]:
 
 
 def convert_diffusers_states(config) -> dict:
-  """Downloads and converts every component of `config.pretrained_model_name_or_path` in memory.
+  """Downloads and converts every component of `config.pipeline.pretrained_model_name_or_path` in memory.
 
   Returns a dict laid out like a restored checkpoint: `{"<component>_state": ..., "<component>_config": ...}`.
   """
-  model_name = getattr(config, "model_name", "")
+  model_name = config.pipeline.model_name
   if model_name not in DIFFUSERS_PARAM_MAPPING:
     raise ValueError(
         f"No diffusers parameter mapping registered for model_name '{model_name}'."
         f" Registered: {sorted(DIFFUSERS_PARAM_MAPPING)} (param_mapping.DIFFUSERS_PARAM_MAPPING)."
     )
   mapping_cls = DIFFUSERS_PARAM_MAPPING[model_name]
-  token = getattr(config, "hf_access_token", None) or os.environ.get("HF_TOKEN")
+  token = config.hf_access_token or os.environ.get("HF_TOKEN")
   repo_dir = download_diffusers_components(
-      config.pretrained_model_name_or_path,
+      config.pipeline.pretrained_model_name_or_path,
       components=list(mapping_cls.COMPONENTS),
       token=token,
       cache_dir=_hf_cache_dir(),
   )
-  weights_dtype = np.dtype(jnp.dtype(getattr(config, "weights_dtype", "bfloat16")))
-  scan_layers = bool(getattr(config, "scan_layers", False))
+  weights_dtype = np.dtype(jnp.dtype(config.transformer.weights_dtype))
+  scan_layers = bool(config.transformer.scan_layers)
   # The mapping covers the whole model family (e.g. `image_encoder` for Wan 2.1 I2V only); convert what this
   # checkpoint's model_index.json lists. A listed component with missing files still fails in the conversion.
   listed = model_index_components(repo_dir)
@@ -414,13 +414,13 @@ def convert_diffusers_states(config) -> dict:
 
 
 def convert_diffusers_checkpoint(config, output_dir: str) -> str:
-  """Converts `config.pretrained_model_name_or_path` to an Orbax checkpoint at `output_dir` (skips if present)."""
+  """Converts `config.pipeline.pretrained_model_name_or_path` to an Orbax checkpoint at `output_dir` (skips if present)."""
   checkpoint_manager = create_diffusers_checkpoint_manager(output_dir, use_async=False)
   if checkpoint_manager is not None and checkpoint_manager.latest_step() is not None:
     max_logging.log(f"Orbax checkpoint already exists at {output_dir}, skipping conversion.")
     return output_dir
 
-  max_logging.log(f"Converting {config.pretrained_model_name_or_path} to an Orbax checkpoint at {output_dir}...")
+  max_logging.log(f"Converting {config.pipeline.pretrained_model_name_or_path} to an Orbax checkpoint at {output_dir}...")
   start = time.perf_counter()
   outputs = convert_diffusers_states(config)
   save_diffusers_checkpoint(
@@ -440,16 +440,11 @@ def convert_diffusers_checkpoint(config, output_dir: str) -> str:
 
 def main(argv: Sequence[str] | None = None) -> None:
   config = config_lib.initialize(argv)
-  output_dir = (
-      getattr(config, "base_output_directory", None)
-      or getattr(config, "checkpoint_directory", None)
-      or getattr(config, "checkpoint_dir", None)
-      or getattr(config, "output_dir", None)
-  )
+  output_dir = config.checkpoint.output_dir
   if not output_dir:
-    raise ValueError("base_output_directory or checkpoint_directory must be provided.")
-  if not getattr(config, "pretrained_model_name_or_path", None):
-    raise ValueError("pretrained_model_name_or_path must be specified in config or via CLI.")
+    raise ValueError("checkpoint.output_dir must be provided.")
+  if not config.pipeline.pretrained_model_name_or_path:
+    raise ValueError("pipeline.pretrained_model_name_or_path must be specified in config or via CLI.")
   checkpoint_path = convert_diffusers_checkpoint(config, output_dir)
   max_logging.log(f"Diffusers conversion complete! Checkpoint saved to: {checkpoint_path}")
 

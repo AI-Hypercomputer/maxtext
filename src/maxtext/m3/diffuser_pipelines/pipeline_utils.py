@@ -38,7 +38,7 @@ def load_conditioning_image(config) -> Image.Image | None:
 
 # --- Profiler ---
 def profiler_enabled(config):
-  return bool(getattr(config, "enable_profiler", False)) and jax.process_index() == 0
+  return bool(config.enable_profiler) and jax.process_index() == 0
 
 
 class Profiler:
@@ -51,11 +51,11 @@ class Profiler:
 
   def start(self):
     """Start a JAX trace if profiling is enabled on this process."""
-    if not profiler_enabled(self.config):
+    if not profiler_enabled(self.config.trainer):
       return
-    log_dir = getattr(self.config, "tensorboard_dir", "")
+    log_dir = self.config.checkpoint.tensorboard_dir
     if not log_dir or log_dir.startswith("gs://"):
-      run_name = getattr(self.config, "run_name", "run")
+      run_name = self.config.run_name or "run"
       log_dir = os.path.join("/tmp/profiler_traces", run_name)
     if self.session_name:
       log_dir = os.path.join(log_dir, self.session_name)
@@ -68,9 +68,9 @@ class Profiler:
     """Stop the active trace and upload it to GCS if tensorboard_dir is a gs:// path."""
     if self._active == "jax":  # pylint: disable=too-many-nested-blocks
       jax.profiler.stop_trace()
-      trace_dir = getattr(self.config, "tensorboard_dir", "")
+      trace_dir = self.config.checkpoint.tensorboard_dir
       if trace_dir.startswith("gs://"):
-        run_name = getattr(self.config, "run_name", "run")
+        run_name = self.config.run_name or "run"
         local_dir = os.path.join("/tmp/profiler_traces", run_name)
         if os.path.exists(local_dir):
           try:
@@ -147,6 +147,55 @@ def _restored_component(restored_checkpoint, component: str, model_cls):
 def _to_int_path(path: tuple) -> tuple:
   """Restored checkpoints key NNX list indices as strings ("0"); NNX state uses ints."""
   return tuple(int(p) if isinstance(p, str) and p.isdigit() else p for p in path)
+
+
+def resolve_flash_block_sizes(config: dict):
+  """Returns Tokamax `BlockSizes` when `attention == 'flash'` and `flash_block_sizes` is set, else None."""
+  fbs = config.get("flash_block_sizes")
+  if config.get("attention") != "flash" or not fbs:
+    return None
+  if isinstance(fbs, dict):
+    # Lazy import: tokamax is an optional TPU-only dependency.
+    from maxtext.m3.models.wan.utils_wan import BlockSizes  # pylint: disable=import-outside-toplevel
+
+    return BlockSizes(
+        block_q=fbs["block_q"],
+        block_kv_compute=fbs["block_kv_compute"],
+        block_kv=fbs["block_kv"],
+        block_q_dkv=fbs["block_q_dkv"],
+        block_kv_dkv=fbs["block_kv_dkv"],
+        block_kv_dkv_compute=fbs["block_kv_dkv_compute"],
+        use_fused_bwd_kernel=True,
+    )
+  return fbs
+
+
+def merge_transformer_config(model_cls, yml_config: dict, checkpoint_config: dict) -> dict:
+  """Merges YAML and checkpoint configs for `model_cls`, with checkpoint values taking precedence.
+
+  Logs a warning if any shared `model_cls.__init__` argument differs between YAML and checkpoint, and
+  converts `flash_block_sizes` to `BlockSizes` when `attention == 'flash'`.
+  """
+  from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
+
+  yml_init = model_init_config(model_cls, yml_config)
+  ckpt_init = model_init_config(model_cls, checkpoint_config)
+
+  def _norm(v):
+    return tuple(v) if isinstance(v, list) else v
+
+  diffs = {
+      k: (yml_init[k], ckpt_init[k])
+      for k in sorted(yml_init.keys() & ckpt_init.keys())
+      if _norm(yml_init[k]) != _norm(ckpt_init[k])
+  }
+  if diffs:
+    details = ", ".join(f"{k}: yml={yml_v!r} vs checkpoint={ckpt_v!r}" for k, (yml_v, ckpt_v) in diffs.items())
+    max_logging.log(f"WARNING: Checkpoint config overrides YAML config for {model_cls.__name__}: {details}")
+  merged = {**yml_init, **ckpt_init}
+  if "flash_block_sizes" in merged:
+    merged["flash_block_sizes"] = resolve_flash_block_sizes(merged)
+  return merged
 
 
 class DiffusionPipeline:
@@ -235,7 +284,7 @@ class DiffusionPipeline:
     """
     if restored_checkpoint is None:
       if checkpoint_dir is None:
-        checkpoint_dir = getattr(config, "checkpoint_directory", None) or getattr(config, "checkpoint_dir", None)
+        checkpoint_dir = config.checkpoint.checkpoint_directory
       if not checkpoint_dir:
         raise ValueError(
             "checkpoint_directory is required: convert the model first with"

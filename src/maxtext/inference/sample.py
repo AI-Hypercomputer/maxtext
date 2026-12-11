@@ -40,9 +40,9 @@ def _upload_video(gcs_output_path: str, video_path: str):
     max_logging.log(f"Failed to upload {video_path} to {destination}: {e}")
 
 
-def call_pipeline(config, pipeline, prompt, negative_prompt, num_inference_steps=None):
+def call_pipeline(config, scheduler_config, pipeline, prompt, negative_prompt, num_inference_steps=None):
   if num_inference_steps is None:
-    num_inference_steps = config.num_inference_steps
+    num_inference_steps = scheduler_config.num_inference_steps
   return pipeline(
       prompt=prompt,
       negative_prompt=negative_prompt,
@@ -50,7 +50,7 @@ def call_pipeline(config, pipeline, prompt, negative_prompt, num_inference_steps
       width=config.width,
       num_frames=config.num_frames,
       num_inference_steps=num_inference_steps,
-      guidance_scale=config.guidance_scale,
+      guidance_scale=scheduler_config.guidance_scale,
       use_cfg_cache=config.use_cfg_cache,
       use_magcache=config.use_magcache,
       magcache_thresh=config.magcache_thresh,
@@ -60,27 +60,24 @@ def call_pipeline(config, pipeline, prompt, negative_prompt, num_inference_steps
   )
 
 
-def _get_output_filename(config, filename_prefix: str, idx: int) -> str:
+def _get_output_filename(config, seed: int, filename_prefix: str, idx: int) -> str:
   """Output video filename, e.g. `wan2.1_output_<seed>_<idx>.mp4`."""
-  output_pattern = getattr(config, "output_filename_pattern", None)
-  if output_pattern:
-    return output_pattern.format(prefix=filename_prefix, seed=config.seed, index=idx)
-  return f"{filename_prefix}{config.model_name}_output_{config.seed}_{idx}.mp4"
+  return f"{filename_prefix}{config.model_name}_output_{seed}_{idx}.mp4"
 
 
 def get_pipeline_class(config):
   """Imports and returns the diffusion pipeline class configured by `config.pipeline_class`."""
-  pipeline_class = getattr(config, "pipeline_class", "") or ""
+  pipeline_class = config.pipeline_class or ""
   module_name, _, class_name = pipeline_class.rpartition(".")
   if not module_name or not class_name:
     raise ValueError(
-        f"No valid `pipeline_class` configured for model_name '{getattr(config, 'model_name', '')}'."
-        " Set `pipeline_class` in the model YAML"
+        f"No valid `pipeline_class` configured for model_name '{config.model_name}'."
+        " Set `pipeline.pipeline_class` in the model YAML"
         " (e.g. 'maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1')."
     )
   # `supported_types` comes from the model YAML; unsupported `model_type`s fail fast here.
-  supported_types = getattr(config, "supported_types", None)
-  model_type = getattr(config, "model_type", "T2V")
+  supported_types = config.supported_types
+  model_type = config.model_type
   if supported_types and model_type not in supported_types:
     raise NotImplementedError(
         f"model_name '{config.model_name}' supports model_type {list(supported_types)} only, got '{model_type}'."
@@ -92,41 +89,41 @@ def get_pipeline_class(config):
 def inference_generate_video(config, pipeline, filename_prefix=""):
   """Generate videos for the configured prompt(s) with an already-warm pipeline."""
   s0 = time.perf_counter()
-  prompt_file = getattr(config, "prompt_file", "")
-  prompts = utils_wan.load_prompts(prompt_file, default_prompt=config.prompt)
-  batch_size = config.global_batch_size_to_train_on
+  prompt_file = config.pipeline.prompt_file
+  prompts = utils_wan.load_prompts(prompt_file, default_prompt=config.pipeline.prompt)
+  batch_size = config.trainer.global_batch_size_to_train_on
   is_multi_prompt = len(prompts) > 1 or bool(prompt_file)
 
   max_logging.log(
-      f"Num steps: {config.num_inference_steps}, height: {config.height},"
-      f" width: {config.width}, frames: {config.num_frames}, total prompts:"
+      f"Num steps: {config.scheduler.num_inference_steps}, height: {config.pipeline.height},"
+      f" width: {config.pipeline.width}, frames: {config.pipeline.num_frames}, total prompts:"
       f" {len(prompts)}, video prefix: {filename_prefix}"
   )
 
-  gcs_output_path = utils_wan.get_gcs_output_path(config)
+  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint.output_dir, config.run_name)
   saved_video_paths = []
 
   if not is_multi_prompt:
     prompt = [prompts[0]] * batch_size
-    negative_prompt = [config.negative_prompt] * batch_size
-    videos = call_pipeline(config, pipeline, prompt, negative_prompt)
+    negative_prompt = [config.pipeline.negative_prompt] * batch_size
+    videos = call_pipeline(config.pipeline, config.scheduler, pipeline, prompt, negative_prompt)
     max_logging.log(f"video {filename_prefix}, generation time:" f" {(time.perf_counter() - s0):.2f}s")
     for i, video in enumerate(videos):
-      video_path = _get_output_filename(config, filename_prefix, i)
-      export_to_video(video, video_path, fps=config.fps)
+      video_path = _get_output_filename(config.pipeline, config.trainer.seed, filename_prefix, i)
+      export_to_video(video, video_path, fps=config.pipeline.fps)
       saved_video_paths.append(video_path)
       if gcs_output_path:
         _upload_video(gcs_output_path, video_path)
         utils_wan.delete_file(f"./{video_path}")
   else:
     for i, padded_chunk, actual_chunk_len in utils_wan.chunk_and_pad(prompts, batch_size):
-      negative_prompt = [config.negative_prompt] * batch_size
+      negative_prompt = [config.pipeline.negative_prompt] * batch_size
 
-      videos = call_pipeline(config, pipeline, padded_chunk, negative_prompt)
+      videos = call_pipeline(config.pipeline, config.scheduler, pipeline, padded_chunk, negative_prompt)
       for j in range(actual_chunk_len):
         prompt_idx = i + j
-        video_path = _get_output_filename(config, filename_prefix, prompt_idx)
-        export_to_video(videos[j], video_path, fps=config.fps)
+        video_path = _get_output_filename(config.pipeline, config.trainer.seed, filename_prefix, prompt_idx)
+        export_to_video(videos[j], video_path, fps=config.pipeline.fps)
         saved_video_paths.append(video_path)
         if gcs_output_path:
           _upload_video(gcs_output_path, video_path)
@@ -138,22 +135,19 @@ def inference_generate_video(config, pipeline, filename_prefix=""):
 
 def run(config, pipeline=None, filename_prefix=""):
   """Load the pipeline (if needed), warm up/compile, then generate and save videos."""
-  tensorboard_dir = getattr(config, "tensorboard_dir", "")
-  run_name = getattr(config, "run_name", "")
-  enable_tensorboard = getattr(config, "enable_tensorboard", True)
-  writer = max_utils.initialize_summary_writer(tensorboard_dir, run_name, enable_tensorboard)
+  writer = max_utils.initialize_summary_writer(config.checkpoint.tensorboard_dir, config.run_name, True)
   if jax.process_index() == 0 and writer:
-    max_logging.log(f"TensorBoard logs will be written to: {config.tensorboard_dir}")
+    max_logging.log(f"TensorBoard logs will be written to: {config.checkpoint.tensorboard_dir}")
 
   if pipeline is None:
     load_start = time.perf_counter()
-    checkpoint_dir = getattr(config, "checkpoint_directory", None) or getattr(config, "checkpoint_dir", None)
+    checkpoint_dir = config.checkpoint.checkpoint_directory
     if not checkpoint_dir:
       raise ValueError(
-          "checkpoint_directory is required: convert the Hugging Face"
+          "checkpoint.checkpoint_directory is required: convert the Hugging Face"
           " checkpoint first with checkpoint_conversion/to_maxtext_diffusers.py."
       )
-    pipeline = get_pipeline_class(config).from_checkpoint(config, checkpoint_dir=checkpoint_dir)
+    pipeline = get_pipeline_class(config.pipeline).from_checkpoint(config, checkpoint_dir=checkpoint_dir)
     load_time = time.perf_counter() - load_start
     max_logging.log(f"load_time: {load_time:.1f}s")
   else:
@@ -163,20 +157,20 @@ def run(config, pipeline=None, filename_prefix=""):
   # threads now and overlaps the remaining setup; unknown shapes silently
   # fall back to jit and are serialized by save_pending() after warmup.
   aot_cache.install(
-      getattr(config, "aot_cache_dir", ""),
+      config.checkpoint.aot_cache_dir,
       meta={
-          "model": config.pretrained_model_name_or_path,
-          "attention": config.attention,
+          "model": config.pipeline.pretrained_model_name_or_path,
+          "attention": config.transformer.attention,
           # Kernel block sizes change the lowered graph, not the input
           # shapes — they must key the executable or a re-tuned config
           # would silently hit stale binaries.
-          "flash_block_sizes": str(config.flash_block_sizes),
+          "flash_block_sizes": str(config.transformer.flash_block_sizes),
           "mesh_shape": str(pipeline.mesh.shape),
-          "vae_spatial": str(config.vae_spatial),
-          "vae_decode_chunk": str(config.vae_decode_chunk),
-          "weights_dtype": str(config.weights_dtype),
-          "activations_dtype": str(config.activations_dtype),
-          "scan_layers": str(config.scan_layers),
+          "vae_spatial": str(config.autoencoder.vae_spatial),
+          "vae_decode_chunk": str(config.autoencoder.vae_decode_chunk),
+          "weights_dtype": str(config.transformer.weights_dtype),
+          "activations_dtype": str(config.transformer.activations_dtype),
+          "scan_layers": str(config.transformer.scan_layers),
           "jax": jax.__version__,
       },
       mesh=pipeline.mesh,
@@ -187,28 +181,28 @@ def run(config, pipeline=None, filename_prefix=""):
 
   s0 = time.perf_counter()
 
-  original_enable_profiler = getattr(config, "enable_profiler", False)
-  config.enable_profiler = False
+  original_enable_profiler = config.trainer.enable_profiler
+  config.trainer.enable_profiler = False
 
-  prompt_file = getattr(config, "prompt_file", "")
-  prompts = utils_wan.load_prompts(prompt_file, default_prompt=config.prompt)
-  batch_size = config.global_batch_size_to_train_on
+  prompt_file = config.pipeline.prompt_file
+  prompts = utils_wan.load_prompts(prompt_file, default_prompt=config.pipeline.prompt)
+  batch_size = config.trainer.global_batch_size_to_train_on
   is_multi_prompt = len(prompts) > 1 or bool(prompt_file)
 
   # Using global_batch_size_to_train_on so not to create more config variables
   warmup_prompt = [prompts[0]] * batch_size
-  warmup_negative_prompt = [config.negative_prompt] * batch_size
+  warmup_negative_prompt = [config.pipeline.negative_prompt] * batch_size
 
   max_logging.log(
-      f"Num steps: {config.num_inference_steps}, height: {config.height},"
-      f" width: {config.width}, frames: {config.num_frames}, total prompts:"
+      f"Num steps: {config.scheduler.num_inference_steps}, height: {config.pipeline.height},"
+      f" width: {config.pipeline.width}, frames: {config.pipeline.num_frames}, total prompts:"
       f" {len(prompts)}"
   )
   # Warmup with 2 denoising steps instead of a full run, so every executable
   # of the full run (transformer, text encoder, VAE decode) gets compiled at
   # a fraction of the cost. The step count only changes the Python loop trip
   # count, not traced shapes.
-  warmup_steps = min(2, config.num_inference_steps)
+  warmup_steps = min(2, config.scheduler.num_inference_steps)
   max_logging.log(f"Compile warmup: {warmup_steps} denoising steps")
   # Zero-execution warmup: wrapped transformer passes lower+compile (or
   # reuse the deserialized AOT executable) and return sharded zeros, so
@@ -216,7 +210,8 @@ def run(config, pipeline=None, filename_prefix=""):
   # returned videos are garbage by design and are discarded below.
   with aot_cache.warmup_mode():
     videos = call_pipeline(
-        config,
+        config.pipeline,
+        config.scheduler,
         pipeline,
         warmup_prompt,
         warmup_negative_prompt,
@@ -233,12 +228,12 @@ def run(config, pipeline=None, filename_prefix=""):
   aot_cache.save_pending()
 
   max_logging.log("===================== Model details =======================")
-  max_logging.log(f"model name: {config.model_name}")
-  max_logging.log(f"model path: {config.pretrained_model_name_or_path}")
-  max_logging.log(f"model type: {config.model_type}")
+  max_logging.log(f"model name: {config.pipeline.model_name}")
+  max_logging.log(f"model path: {config.pipeline.pretrained_model_name_or_path}")
+  max_logging.log(f"model type: {config.pipeline.model_type}")
   max_logging.log(f"hardware: {jax.devices()[0].platform}")
   max_logging.log(f"number of devices: {jax.device_count()}")
-  max_logging.log(f"per_device_batch_size: {config.per_device_batch_size}")
+  max_logging.log(f"per_device_batch_size: {config.trainer.per_device_batch_size}")
   max_logging.log(f"total prompts to generate: {len(prompts)}")
   max_logging.log("============================================================")
 
@@ -249,37 +244,37 @@ def run(config, pipeline=None, filename_prefix=""):
 
   s0 = time.perf_counter()
   saved_video_path = []
-  gcs_output_path = utils_wan.get_gcs_output_path(config)
+  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint.output_dir, config.run_name)
 
   if not is_multi_prompt:
     prompt = [prompts[0]] * batch_size
-    negative_prompt = [config.negative_prompt] * batch_size
-    outputs = call_pipeline(config, pipeline, prompt, negative_prompt)
+    negative_prompt = [config.pipeline.negative_prompt] * batch_size
+    outputs = call_pipeline(config.pipeline, config.scheduler, pipeline, prompt, negative_prompt)
     if isinstance(outputs, tuple):
       videos, trace = outputs
     else:
       videos = outputs
       trace = {}
     for i, video in enumerate(videos):
-      video_path = _get_output_filename(config, filename_prefix, i)
-      export_to_video(video, video_path, fps=config.fps)
+      video_path = _get_output_filename(config.pipeline, config.trainer.seed, filename_prefix, i)
+      export_to_video(video, video_path, fps=config.pipeline.fps)
       saved_video_path.append(video_path)
       if gcs_output_path:
         _upload_video(gcs_output_path, video_path)
   else:
     trace = {}
     for i, padded_chunk, actual_chunk_len in utils_wan.chunk_and_pad(prompts, batch_size):
-      negative_prompt = [config.negative_prompt] * batch_size
+      negative_prompt = [config.pipeline.negative_prompt] * batch_size
 
-      outputs = call_pipeline(config, pipeline, padded_chunk, negative_prompt)
+      outputs = call_pipeline(config.pipeline, config.scheduler, pipeline, padded_chunk, negative_prompt)
       if isinstance(outputs, tuple):
         videos, trace = outputs
       else:
         videos = outputs
       for j in range(actual_chunk_len):
         prompt_idx = i + j
-        video_path = _get_output_filename(config, filename_prefix, prompt_idx)
-        export_to_video(videos[j], video_path, fps=config.fps)
+        video_path = _get_output_filename(config.pipeline, config.trainer.seed, filename_prefix, prompt_idx)
+        export_to_video(videos[j], video_path, fps=config.pipeline.fps)
         saved_video_path.append(video_path)
         if gcs_output_path:
           _upload_video(gcs_output_path, video_path)
@@ -327,7 +322,7 @@ def run(config, pipeline=None, filename_prefix=""):
 
   s0 = time.perf_counter()
   # Restore original profiler setting for the profiling run
-  config.enable_profiler = original_enable_profiler
+  config.trainer.enable_profiler = original_enable_profiler
   if original_enable_profiler:
     # Injecting user requested XLA tracing flags
     xla_flags = os.environ.get("XLA_FLAGS", "")
@@ -336,8 +331,8 @@ def run(config, pipeline=None, filename_prefix=""):
     max_logging.log(f"Injected XLA_FLAGS for profiling: {new_flags}")
 
     profiler_prompt = [prompts[0]] * batch_size
-    profiler_negative_prompt = [config.negative_prompt] * batch_size
-    videos = call_pipeline(config, pipeline, profiler_prompt, profiler_negative_prompt)
+    profiler_negative_prompt = [config.pipeline.negative_prompt] * batch_size
+    videos = call_pipeline(config.pipeline, config.scheduler, pipeline, profiler_prompt, profiler_negative_prompt)
     if isinstance(videos, tuple):
       videos = videos[0]
     generation_time_with_profiler = time.perf_counter() - s0

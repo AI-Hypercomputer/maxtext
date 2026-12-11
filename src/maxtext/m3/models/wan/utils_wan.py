@@ -17,7 +17,6 @@
 from collections.abc import Sequence
 import dataclasses
 from enum import Enum
-import json
 import os
 from typing import Any
 
@@ -26,7 +25,6 @@ from jax.sharding import PartitionSpec as P
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.core.sharding import TensorType, create_mesh
 from maxtext.utils import max_logging
-import yaml
 
 # Tokamax's Splash attention kernel (TPU flash attention), under either of its two module layouts.
 try:
@@ -159,16 +157,6 @@ def constrain(sharding: m3_sharding.Sharding | None, x: Any, tensor_name: str, a
 WAN21_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "configs", "wan2.1-t2v-14b.yml")
 
 
-def yml_rules(key: str, path: str = WAN21_CONFIG_PATH) -> tuple:
-  """The `key` rule table (e.g. `"logical_axis_rules"`) of the yml at `path`, for `<Strategy>.from_rules`.
-
-  The drivers pass `config.<key>` (which honours command-line overrides); this reads the file directly, for tests and
-  tools that build models without a full config.
-  """
-  with open(path, "rt", encoding="utf-8") as f:
-    return tuple(yaml.safe_load(f)[key])
-
-
 _ACTIVATIONS = {
     "swish": jax.nn.silu,
     "silu": jax.nn.silu,
@@ -225,37 +213,6 @@ def safe_getattr(obj, name, default=None):
 
 
 # --- Mesh & Precision Utilities ---
-def get_precision(config):
-  if not hasattr(config, "precision") or not config.precision:
-    return None
-  return jax.lax.Precision[config.precision]
-
-
-def get_flash_block_sizes(config):
-  """Build Tokamax Splash `BlockSizes` (`SplashConfig`) from config.flash_block_sizes (dict or JSON string).
-
-  Tokamax's Splash kernel only has the fused backward kernel (dq computed inside the dkv kernel), so the yml's
-  `block_q_dq` / `block_kv_dq` / `use_fused_bwd_kernel` keys are accepted but ignored.
-  """
-  if not hasattr(config, "flash_block_sizes") or not config.flash_block_sizes:
-    return None
-  if isinstance(config.flash_block_sizes, str):
-    flash_block_sizes = json.loads(config.flash_block_sizes)
-  else:
-    flash_block_sizes = config.flash_block_sizes
-  if flash_block_sizes:
-    return BlockSizes(
-        block_q=flash_block_sizes["block_q"],
-        block_kv_compute=flash_block_sizes["block_kv_compute"],
-        block_kv=flash_block_sizes["block_kv"],
-        block_q_dkv=flash_block_sizes["block_q_dkv"],
-        block_kv_dkv=flash_block_sizes["block_kv_dkv"],
-        block_kv_dkv_compute=flash_block_sizes["block_kv_dkv_compute"],
-        use_fused_bwd_kernel=True,
-    )
-  return None
-
-
 def device_put_replicated(x, sharding):
   """Although the name indicates replication, this function can be used
 
@@ -276,7 +233,7 @@ def device_put_replicated(x, sharding):
 
 def create_wan_mesh(config) -> jax.sharding.Mesh:
   """The device mesh over `config.mesh_axes`, sized by `config.{ici,dcn}_<axis>_parallelism` (`create_mesh`)."""
-  if getattr(config, "allow_split_physical_axes", False):
+  if config.allow_split_physical_axes:
     raise NotImplementedError("allow_split_physical_axes=True is not supported by m3's create_mesh.")
   ici = {axis: getattr(config, f"ici_{axis}_parallelism", 1) for axis in config.mesh_axes}
   dcn = {axis: getattr(config, f"dcn_{axis}_parallelism", 1) for axis in config.mesh_axes}
@@ -296,12 +253,10 @@ def delete_file(file_path: str):
     max_logging.log(f"The file '{file_path}' does not exist.")
 
 
-def get_gcs_output_path(config):
+def get_gcs_output_path(output_dir: str, run_name: str = ""):
   """Return the gs:// output path for this run, or None if output_dir is not on GCS."""
-  output_dir = getattr(config, "output_dir", "")
   if not output_dir or not output_dir.startswith("gs://"):
     return None
-  run_name = getattr(config, "run_name", "")
   return os.path.join(output_dir, run_name) if run_name else output_dir
 
 

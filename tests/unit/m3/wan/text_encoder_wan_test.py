@@ -73,8 +73,13 @@ class UMT5EncoderModelTest(unittest.TestCase):
     np.testing.assert_allclose(np.asarray(self.model(other_padding, mask))[:, :valid], out, atol=1e-5, rtol=1e-5)
 
   def test_params_are_tensor_parallel(self):
+    from maxtext.m3.configs import config as config_lib  # pylint: disable=import-outside-toplevel
+
     tp = ("data", "fsdp", "context", "tensor")
-    sharding = utils_wan.WanSharding.from_rules(utils_wan.yml_rules("text_encoder_logical_axis_rules"))
+    rules = config_lib.initialize(
+        ["", utils_wan.WAN21_CONFIG_PATH], unittest=True
+    ).text_encoder.text_encoder_logical_axis_rules
+    sharding = utils_wan.WanSharding.from_rules(rules)
     model = nnx.eval_shape(lambda: UMT5EncoderModel(**_CONFIG, sharding=sharding, rngs=nnx.Rngs(0)))
     specs = flatten_dict(nnx.to_pure_dict(nnx.get_partition_spec(nnx.state(model, nnx.Param))))
     self.assertEqual(tuple(specs[("token_embedding", "embedding")]), (tp, None))

@@ -17,10 +17,6 @@
 from typing import Any, Optional
 from maxtext.m3.configs.config import (
     BaseConfig,
-    CheckpointConfig,
-    DataConfig,
-    DeviceConfig,
-    TrainerConfig,
     TransformerConfig,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,6 +28,23 @@ class AutoencoderConfig(BaseModel):
   model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
   vae_type: str = "autoencoder_kl"
+  vae_class: str = ""
+  z_dim: int = 16
+  temperal_downsample: list[bool] = Field(default_factory=lambda: [False, True, True])
+  base_dim: Optional[int] = None
+  decoder_base_dim: Optional[int] = None
+  dim_mult: list[int] = Field(default_factory=list)
+  num_res_blocks: Optional[int] = None
+  attn_scales: list[float] = Field(default_factory=list)
+  dropout: float = 0.0
+  is_residual: bool = False
+  in_channels: Optional[int] = None
+  out_channels: Optional[int] = None
+  patch_size: Optional[int] = None
+  scale_factor_temporal: Optional[int] = None
+  scale_factor_spatial: Optional[int] = None
+  latents_mean: list[float] = Field(default_factory=list)
+  latents_std: list[float] = Field(default_factory=list)
   vae_weights_dtype: Any = "float32"
   vae_dtype: Any = "float32"
   replicate_vae: bool = False
@@ -48,7 +61,7 @@ class SchedulerConfig(BaseModel):
 
   scheduler_type: str = "unipc_multistep"
   scheduler_dtype: Any = "float32"
-  use_experimental_scheduler: bool = True
+  prediction_type: str = "flow_prediction"
   flow_shift: float = 5.0
   guidance_scale: float = 5.0
   guidance_rescale: float = 0.0
@@ -65,28 +78,43 @@ class TextEncoderConfig(BaseModel):
   text_encoder_type: str = "umt5"
   text_encoder_dtype: Any = "float32"
   max_sequence_length: int = 512
+  use_batched_text_encoder: bool = False
   text_encoder_logical_axis_rules: tuple = ()
 
 
 class DiffusionTransformerConfig(TransformerConfig):
-  """Diffusion Transformer (DiT) architecture configurations extending base TransformerConfig."""
+  """Diffusion Transformer (DiT) architecture and execution configurations extending base TransformerConfig."""
 
   model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
+  transformer_class: str = ""
+  wan_transformer_pretrained_model_name_or_path: str = ""
+  # Kept as a tuple (hashable for JAX static args / jit cache keys) even though checkpoint JSON stores a list.
   patch_size: tuple[int, int, int] = (1, 2, 2)
+  num_attention_heads: int = 40
+  attention_head_dim: int = 128
   in_channels: int = 16
   out_channels: int = 16
   text_dim: int = 4096
   freq_dim: int = 256
-  qk_norm: str = "rms_norm"
+  ffn_dim: int = 13824
+  qk_norm: str = "rms_norm_across_heads"
   cross_attn_norm: bool = True
+  eps: float = 1e-6
+  image_dim: Optional[int] = None
+  added_kv_proj_dim: Optional[int] = None
+  image_seq_len: Optional[int] = None
+  rope_max_seq_len: int = 1024
   flash_block_sizes: Optional[Any] = None
   flash_min_seq_length: int = 4096
+  use_experimental_scheduler: bool = True
   ulysses_shards: int = -1
   ulysses_attention_chunks: int = 1
-  remat_policy: str = "NONE"
-  names_which_can_be_saved: list[str] = Field(default_factory=list)
-  names_which_can_be_offloaded: list[str] = Field(default_factory=list)
+  attention_sharding_uniform: bool = True
+  mask_padding_tokens: bool = True
+  jit_initializers: bool = True
+  from_pt: bool = True
+  scan_diffusion_loop: bool = False
   enable_jax_named_scopes: bool = False
 
 
@@ -120,11 +148,9 @@ class DiffusionPipelineConfig(BaseModel):
   width: int = 1280
   num_frames: int = 81
   fps: int = 16
-  seed: int = 0
 
   # Cache optimizations
   use_cfg_cache: bool = False
-  use_batched_text_encoder: bool = False
   use_kv_cache: bool = False
   use_magcache: bool = False
   magcache_thresh: float = 0.12
@@ -157,28 +183,3 @@ class DiffusionConfig(BaseConfig):
   text_encoder: TextEncoderConfig = Field(default_factory=TextEncoderConfig)
   transformer: DiffusionTransformerConfig = Field(default_factory=DiffusionTransformerConfig)
   pipeline: DiffusionPipelineConfig = Field(default_factory=DiffusionPipelineConfig)
-
-  @classmethod
-  def from_dict(cls, raw: dict[str, Any]) -> "DiffusionConfig":
-    device = DeviceConfig.model_validate(raw)
-    checkpoint = CheckpointConfig.model_validate(raw)
-    trainer = TrainerConfig.model_validate(raw)
-    data = DataConfig.model_validate(raw)
-    autoencoder = AutoencoderConfig.model_validate(raw)
-    scheduler = SchedulerConfig.model_validate(raw)
-    text_encoder = TextEncoderConfig.model_validate(raw)
-    transformer = DiffusionTransformerConfig.model_validate(raw)
-    pipeline = DiffusionPipelineConfig.model_validate(raw)
-
-    return cls(
-        device=device,
-        checkpoint=checkpoint,
-        trainer=trainer,
-        data=data,
-        autoencoder=autoencoder,
-        scheduler=scheduler,
-        text_encoder=text_encoder,
-        transformer=transformer,
-        pipeline=pipeline,
-        **raw,
-    )
