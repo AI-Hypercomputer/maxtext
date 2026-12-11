@@ -425,9 +425,8 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
           mask_sharding = NamedSharding(mesh, PartitionSpec(None, None, None))
         attention_mask = jax.device_put(attention_mask, mask_sharding)
 
-      @jax.jit
       def _fwd(st, iq, lq, ikv, pos, mask):
-        """Executes a jitted Hy4Indexer forward pass."""
+        """Executes a Hy4Indexer forward pass."""
         m = nnx.merge(graphdef, st)
         return m(
             inputs_q=iq,
@@ -438,8 +437,14 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
             model_mode=MODEL_MODE_TRAIN,
         )
 
-      idx_mask, topk_idx, idx_score = _fwd(state, inputs_q, low_rank_q, inputs_kv, positions, attention_mask)
+      idx_mask, topk_idx, idx_score = jax.jit(_fwd)(state, inputs_q, low_rank_q, inputs_kv, positions, attention_mask)
       mask_parts = jax.typeof(idx_mask).sharding.spec.partitions if shard_mode == "explicit" else None
+      if shard_mode == "explicit":
+        fwd_jaxpr = jax.make_jaxpr(_fwd)(state, inputs_q, low_rank_q, inputs_kv, positions, attention_mask)
+        scatter_eqns = [eqn for eqn in fwd_jaxpr.jaxpr.eqns if eqn.primitive.name == "scatter"]
+        self.assertLen(scatter_eqns, 1)
+        # Keep the scattered zero-mask operand explicitly sharded rather than replicated.
+        self.assertEqual(scatter_eqns[0].invars[0].aval.sharding.spec.partitions, mask_parts)
       return (
           np.asarray(jax.device_get(idx_mask)),
           np.asarray(jax.device_get(topk_idx)),

@@ -1266,9 +1266,12 @@ class AttentionIndexer(BaseModel):
   indexer_mask_exact_topk: bool = Field(
       True,
       description=(
-          "When True, enforces that exactly k elements are unmasked by the indexer under boundary ties."
-          " When False, uses raw thresholding which is faster but may unmask > k elements"
-          " during ties."
+          "When True, enforces that exactly k elements are unmasked by the indexer under boundary ties"
+          " (using compare-and-cumsum when `indexer_cutoff_threshold` is rematted, or `scatter_topk_mask`"
+          " on saved `int32[batch, seq_len, indexer_topk]` indices when `remat_policy='custom'` saves or"
+          " offloads `indexer_cutoff_threshold`, which has higher TPU latency than compare-and-cumsum or"
+          " raw thresholding). When False, uses raw thresholding (saving scalar `[batch, seq_len]` cutoffs)"
+          " which is faster on TPU but may unmask > k elements during ties."
       ),
   )
   use_index_share: bool = Field(
@@ -3867,7 +3870,15 @@ class RematAndOffload(BaseModel):
       " backward host prefetch (`dynamic-slice-start`) has no end-of-layer WAR hazard.",
   )
   indexer_cutoff_threshold: RematLocation = Field(
-      RematLocation.REMAT, description="Remat policy for the indexer cutoff threshold (shape: [batch, seq_len])."
+      RematLocation.REMAT,
+      description=(
+          "Remat policy for the indexer top-k selection residual. Under `remat_policy='custom'`, setting"
+          " `'device'` or `'offload'` saves `int32` `topk_indices` of shape [batch, seq_len, indexer_topk]"
+          " when `indexer_mask_exact_topk=True` or `use_index_share=True` (`indexer_topk`x larger than the"
+          " scalar `[batch, seq_len]` cutoff used when both are False) and enables scatter-based exact-k"
+          " masking in `Indexer.generate_mask` (higher TPU latency than compare-and-cumsum under `'remat'`"
+          " or raw thresholding under `indexer_mask_exact_topk=False`)."
+      ),
   )
   context: RematLocation = Field(RematLocation.REMAT, description="Remat policy for the attention context.")
   ulysses_qkv: RematLocation = Field(

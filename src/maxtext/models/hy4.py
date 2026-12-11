@@ -435,21 +435,12 @@ class Hy4Indexer(attention_mla.Indexer):
     # saves the discrete top-k selection across remat boundaries (preventing backward mask flips and
     # allowing JAX DCE to eliminate backward Indexer recomputation).
     topk_indices = checkpoint_name(topk_indices, "indexer_cutoff_threshold")
-    # Match HYV4Attention: scatter False at topk_indices (unmasked=0.0, masked=DEFAULT_MASK_VALUE)
-    scatter_out_sharding = jax.typeof(indexer_score).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
-    selected = (
-        jnp.zeros_like(indexer_score, dtype=jnp.bool_)
-        .at[
-            jnp.arange(bsz)[:, None, None],
-            jnp.arange(seqlen)[None, :, None],
-            topk_indices,
-        ]
-        .set(True, out_sharding=scatter_out_sharding)
-    )
-    indexer_mask = jnp.where(
-        selected,
-        jnp.array(0.0, dtype=self.dtype),
-        jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype),
+    scatter_out_sharding = jax.typeof(topk_indices).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
+    indexer_mask = attention_mla.scatter_topk_mask(
+        topk_indices,
+        kv_len=indexer_score.shape[-1],
+        dtype=self.dtype,
+        out_sharding=scatter_out_sharding,
     )
 
     if attention_mask is not None:

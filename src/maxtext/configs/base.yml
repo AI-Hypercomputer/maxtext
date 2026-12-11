@@ -678,7 +678,7 @@ scan_remat_prevent_cse: false
 # If "custom" remat_policy is chosen, you can select tensors from the following list to offload on host memory, rematerialize or save on device memory.
 # Pick one of these options for following tensors: ['remat','device','offload']
 decoder_layer_input: 'device' # this tensor cannot be rematerialized - it serves as periodic checkpoints that act as the remat start points
-indexer_cutoff_threshold: 'remat' # Remat policy for indexer cutoff threshold (can be set to 'remat', 'offload', or 'device')
+indexer_cutoff_threshold: 'remat' # Remat policy for indexer top-k residual ('remat', 'offload', or 'device'). Under remat_policy='custom' with 'device'/'offload', exact top-k or use_index_share=True saves int32[B, S, indexer_topk] and uses scatter_topk_mask (higher TPU latency than compare-and-cumsum under 'remat' or raw thresholding under indexer_mask_exact_topk=False).
 context: 'remat' # From https://github.com/NVIDIA/TransformerEngine/blob/main/transformer_engine/jax/attention.py#L581-L583
 ulysses_qkv: 'remat' # Q/K/V after the Ulysses all-to-all (context_parallel_strategy='ulysses'); device/offload skips replaying it in the backward
 mlpwi: 'remat'

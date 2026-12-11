@@ -97,6 +97,52 @@ class IndexerShareState(NamedTuple):
   indexer_score: Optional[Array] = None
 
 
+def scatter_topk_mask(
+    topk_indices: Array,
+    kv_len: int,
+    dtype: DType,
+    out_sharding: Optional[NamedSharding] = None,
+) -> Array:
+  """Builds a `[batch, q_len, kv_len]` additive mask from `[batch, q_len, k]` indices.
+
+  Args:
+    topk_indices: Integer key indices of shape `[batch, q_len, k]`.
+    kv_len: Key/value sequence length for the output mask's last axis.
+    dtype: Floating dtype for the returned additive mask.
+    out_sharding: Optional explicit sharding for the scattered mask under
+      `ShardMode.EXPLICIT`.
+
+  Returns:
+    Additive mask of shape `[batch, q_len, kv_len]` with `0.0` at selected
+    indices and `DEFAULT_MASK_VALUE` elsewhere.
+  """
+  batch, q_len, _ = topk_indices.shape
+  zeros = jnp.zeros((batch, q_len, kv_len), dtype=jnp.bool_, out_sharding=out_sharding)
+  # Use explicit batching dims (0, 1) rather than stacked arange coordinates so
+  # XLA SPMD keeps batch and query axes sharded without an all-gather and JAX's
+  # scatter sharding rule propagates `zeros`/`topk_indices` sharding without
+  # needing `jax.lax.scatter(..., out_sharding=)` (absent in JAX <= 0.12).
+  dnums = jax.lax.ScatterDimensionNumbers(
+      update_window_dims=(),
+      inserted_window_dims=(2,),
+      scatter_dims_to_operand_dims=(2,),
+      operand_batching_dims=(0, 1),
+      scatter_indices_batching_dims=(0, 1),
+  )
+  selected = jax.lax.scatter(
+      zeros,
+      topk_indices[..., None],
+      jnp.ones_like(topk_indices, dtype=jnp.bool_),
+      dnums,
+      mode=jax.lax.GatherScatterMode.CLIP,
+  )
+  return jnp.where(
+      selected,
+      jnp.array(0.0, dtype=dtype),
+      jnp.array(DEFAULT_MASK_VALUE, dtype=dtype),
+  )
+
+
 class Indexer(nnx.Module):
   """Indexer for DeepSeek Sparse Attention (DSA).
 
@@ -243,47 +289,81 @@ class Indexer(nnx.Module):
     x = jnp.concatenate([x_pe, x_nope], axis=-1)
     return x
 
-  def generate_mask(self, indexer_score: Array, topk_values: Array) -> Array:
-    """Creates a mask for top-k indices
+  def generate_mask(
+      self,
+      indexer_score: Array,
+      topk_values: Array,
+      topk_indices: Optional[Array] = None,
+  ) -> Array:
+    """Creates a sparse additive mask for top-k selected tokens.
 
     Args:
-        indexer_score: [b, t, s] float - The computed relevance scores for all tokens.
-        topk_values: [b, t, k] float - The top-k selected score values from jax.lax.top_k.
+      indexer_score: `[b, t, s]` float relevance scores for all tokens.
+      topk_values: `[b, t, k]` float top-k score values from `jax.lax.top_k`.
+      topk_indices: `[b, t, k]` integer top-k indices. Required when
+        `indexer_mask_exact_topk=True` and `remat_policy='custom'` saves or
+        offloads `indexer_cutoff_threshold`.
 
     Returns:
-        mask: [b, t, s] - `0.0` for top-k selected elements, `DEFAULT_MASK_VALUE` elsewhere.
+      mask: `[b, t, s]` with `0.0` for selected tokens and `DEFAULT_MASK_VALUE`
+        elsewhere.
     """
-    indexer_cutoff_threshold = topk_values[..., -1]
-    indexer_cutoff_threshold = checkpoint_name(indexer_cutoff_threshold, "indexer_cutoff_threshold")
-    indexer_cutoff_threshold = indexer_cutoff_threshold[..., None]
+    save_indexer_residual = self.config.remat_policy == "custom" and self.config.indexer_cutoff_threshold in (
+        "device",
+        "offload",
+    )
+    if self.config.indexer_mask_exact_topk and save_indexer_residual:
+      if topk_indices is None:
+        raise ValueError(
+            "topk_indices must be provided when indexer_mask_exact_topk=True "
+            "and indexer_cutoff_threshold is saved or offloaded."
+        )
+      # Tag locally before scatter on the direct path; under use_index_share,
+      # `_apply_index_share` discards this mask and `_reconstruct_indexer_mask`
+      # tags its local scatter input without mutating the scan carry.
+      if not self.config.use_index_share:
+        topk_indices = checkpoint_name(topk_indices, "indexer_cutoff_threshold")
+      scatter_out_sharding = jax.typeof(topk_indices).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
+      return scatter_topk_mask(
+          topk_indices,
+          kv_len=indexer_score.shape[-1],
+          dtype=self.dtype,
+          out_sharding=scatter_out_sharding,
+      )
+
+    cutoff = topk_values[..., -1]
+    if not self.config.use_index_share:
+      cutoff = checkpoint_name(cutoff, "indexer_cutoff_threshold")
+    indexer_cutoff_threshold = cutoff[..., None]
 
     val_true = jnp.array(0.0, dtype=self.dtype)
     val_false = jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype)
 
     if self.config.indexer_mask_exact_topk:
-      # Prune ties by keeping only the first k unmasked tokens along sequence dimension
+      # Prune ties by keeping only the first k unmasked tokens along sequence dimension.
+      # Kept on the remat path because TensorCore scatter is much slower on TPU when
+      # `indexer_cutoff_threshold` is not saved or offloaded.
       k = topk_values.shape[-1]
       is_strictly_greater = indexer_score > indexer_cutoff_threshold
       is_equal = indexer_score == indexer_cutoff_threshold
 
-      # Use cumsum to rank both strictly greater and equal tokens (XLA fuses these scans)
+      # Use cumsum to rank both strictly greater and equal tokens (XLA fuses these scans).
       sg_rank = jnp.cumsum(is_strictly_greater.astype(jnp.int32), axis=-1)
       eq_rank = jnp.cumsum(is_equal.astype(jnp.int32), axis=-1)
 
-      # Cap strictly greater elements to exactly k
+      # Cap strictly greater elements to exactly k.
       sg_kept = is_strictly_greater & (sg_rank <= k)
 
-      # Calculate how many equals we still have room for
+      # Calculate how many equals we still have room for.
       num_sg_kept = jnp.minimum(sg_rank[..., -1:], k)
       num_eq_to_keep = k - num_sg_kept
 
       selected = sg_kept | (is_equal & (eq_rank <= num_eq_to_keep))
-
       return jnp.where(selected, val_true, val_false)
-    else:
-      # Raw threshold cutoff masking (optional: enables speedups, but may unmask > k tokens under indexer scores ties)
-      raw_mask = indexer_score >= indexer_cutoff_threshold
-      return jnp.where(raw_mask, val_true, val_false)
+
+    # Raw threshold cutoff masking (optional: may unmask > k tokens under ties).
+    raw_mask = indexer_score >= indexer_cutoff_threshold
+    return jnp.where(raw_mask, val_true, val_false)
 
   def __call__(
       self,
@@ -479,7 +559,7 @@ class Indexer(nnx.Module):
       topk_values, topk_indices = jax.lax.top_k(indexer_score, k=effective_topk)  # [b, t, k]
 
     # Create Sparse Index Mask: 0 and large negatives
-    indexer_mask = self.generate_mask(indexer_score, topk_values)  # [b, t, s]
+    indexer_mask = self.generate_mask(indexer_score, topk_values, topk_indices)  # [b, t, s]
 
     # Re-apply attention mask after TopK: in case number of unmasked tokens < TopK
     if attention_mask is not None:
@@ -1396,13 +1476,18 @@ class MLA(Attention):
         return None
       indexer_mask = jnp.zeros((topk_indices.shape[0], topk_indices.shape[1], kv_len), dtype=self.dtype)
     else:
-      val_true = jnp.array(0.0, dtype=self.dtype)
-      val_false = jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype)
-
-      def _scatter_row(row_indices: Array) -> Array:
-        return jnp.full((kv_len,), val_false, dtype=self.dtype).at[row_indices].set(val_true)
-
-      indexer_mask = jax.vmap(jax.vmap(_scatter_row))(topk_indices)
+      # Tag only the local scatter input so remat saves/offloads it regardless
+      # of `indexer_mask_exact_topk` without offloading the `topk_indices` carry.
+      scatter_indices = checkpoint_name(topk_indices, "indexer_cutoff_threshold")
+      scatter_out_sharding = (
+          jax.typeof(scatter_indices).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
+      )
+      indexer_mask = scatter_topk_mask(
+          scatter_indices,
+          kv_len=kv_len,
+          dtype=self.dtype,
+          out_sharding=scatter_out_sharding,
+      )
 
     if attention_mask is not None:
       indexer_mask = indexer_mask + attention_mask
