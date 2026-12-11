@@ -108,7 +108,24 @@ def _call_moe_body_return_weights(fn, s_args):
   use_ring_of_experts=True (which fails earlier in route()), so closure lookup reaches it directly.
   """
   moe_body = dict(zip(fn.__code__.co_freevars, (c.cell_contents for c in fn.__closure__)))["_moe_body"]
-  return moe_body(*s_args[:12], return_weights=True, per_expert_scale=s_args[12], token_mask=s_args[13])[:6]
+  shard_args = moe.SparseMatmulArgs(*s_args)
+  return moe_body(
+      shard_args.inputs,
+      shard_args.gate_logits,
+      shard_args.pre_bias_logits,
+      shard_args.w0,
+      shard_args.w1,
+      shard_args.wo,
+      shard_args.w0_bias,
+      shard_args.w1_bias,
+      shard_args.wo_bias,
+      shard_args.decoder_tokens,
+      shard_args.rngs,
+      shard_args.forced_routed_experts,
+      return_weights=True,
+      per_expert_scale=shard_args.per_expert_scale,
+      token_mask=shard_args.token_mask,
+  )[:6]
 
 
 class RoutedMoEReplicationWiringTest(parameterized.TestCase):
@@ -231,20 +248,30 @@ class RoutedMoEReplicationWiringTest(parameterized.TestCase):
           cot_shards = _split(cotangent, out_specs[0])
 
           def per_shard_fwd_bwd(*all_s):
-            *s_args, cot_s = all_s
+            *raw_s_args, cot_s = all_s
+            shard_args = moe.SparseMatmulArgs(*raw_s_args)
 
             def diff_fn(x_, g_, w0_, w1_, wo_):
-              outs, gs = run_shard((x_, g_, s_args[2], w0_, w1_, wo_, *s_args[6:]))
+              outs, gs = run_shard(tuple(shard_args._replace(inputs=x_, gate_logits=g_, w0=w0_, w1=w1_, wo=wo_)))
               return outs[0], (outs, gs)
 
-            _, vjp_fn, (outs, gs) = jax.vjp(diff_fn, s_args[0], s_args[1], s_args[3], s_args[4], s_args[5], has_aux=True)
+            _, vjp_fn, (outs, gs) = jax.vjp(
+                diff_fn,
+                shard_args.inputs,
+                shard_args.gate_logits,
+                shard_args.w0,
+                shard_args.w1,
+                shard_args.wo,
+                has_aux=True,
+            )
             return outs, gs, vjp_fn(cot_s)
 
           raw_outs, local_gs, shard_grads = _vmap_axes(per_shard_fwd_bwd, [*in_specs, out_specs[0]])(
               *split_args, cot_shards
           )
           if captured is not None:
-            grad_specs = (in_specs[0], in_specs[1], in_specs[3], in_specs[4], in_specs[5])
+            specs = moe.SparseMatmulArgs(*in_specs)
+            grad_specs = (specs.inputs, specs.gate_logits, specs.w0, specs.w1, specs.wo)
             captured["grads"] = tuple(_unsplit(g, s, sum_replicated=True) for g, s in zip(shard_grads, grad_specs))
         else:
           raw_outs, local_gs = _vmap_axes(lambda *s_args: run_shard(s_args), in_specs)(*split_args)
@@ -497,16 +524,26 @@ class RoutedMoEReplicationWiringTest(parameterized.TestCase):
     alt_forced = jnp.array([[[2, 3], [2, 3], [2, 3], [0, 2]], [[2, 3], [2, 3], [2, 3], [1, 3]]], dtype=jnp.int32)
 
     def wrap_remat_and_cond(fn, s_args):
+      shard_args = moe.SparseMatmulArgs(*s_args)
+
       @jax.checkpoint
       def ckpt_shard(x_, g_, w0_, w1_, wo_, forced_main):
+        base = shard_args._replace(inputs=x_, gate_logits=g_, w0=w0_, w1=w1_, wo=wo_)
         return jax.lax.cond(
             jnp.bool_(True),
-            lambda _: fn(x_, g_, s_args[2], w0_, w1_, wo_, *s_args[6:11], forced_main, *s_args[12:]),
-            lambda _: fn(x_, g_, s_args[2], w0_, w1_, wo_, *s_args[6:11], alt_forced, *s_args[12:]),
+            lambda _: fn(*base._replace(forced_routed_experts=forced_main)),
+            lambda _: fn(*base._replace(forced_routed_experts=alt_forced)),
             operand=None,
         )
 
-      return ckpt_shard(s_args[0], s_args[1], s_args[3], s_args[4], s_args[5], s_args[11])
+      return ckpt_shard(
+          shard_args.inputs,
+          shard_args.gate_logits,
+          shard_args.w0,
+          shard_args.w1,
+          shard_args.wo,
+          shard_args.forced_routed_experts,
+      )
 
     def run_arm(replicas):
       layer = self._make_layer(expert_replicas_per_device=replicas, expert_replica_max_send=2)

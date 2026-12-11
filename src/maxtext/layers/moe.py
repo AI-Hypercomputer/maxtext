@@ -340,6 +340,27 @@ class RouteOutput:
   sorted_weights: Optional[jax.Array] = None
 
 
+class SparseMatmulArgs(NamedTuple):
+  """Positional schema for `RoutedMoE.sparse_matmul`'s `jax.shard_map` arguments and `in_specs`."""
+
+  inputs: Any
+  gate_logits: Any
+  pre_bias_logits: Any
+  w0: Any
+  w1: Any
+  wo: Any
+  w0_bias: Any
+  w1_bias: Any
+  wo_bias: Any
+  decoder_tokens: Any
+  rngs: Any
+  forced_routed_experts: Any
+  per_expert_scale: Any
+  token_mask: Any
+  moe_qwag_weight_amax: Any
+  wo_anchor: Any
+
+
 # Checkpoint name (and remat-location config field) of the routing state saved by `moe_packed_routing_maps`.
 MOE_PACKED_ROUTING_MAPS = moe_fused_gmm3d.MOE_PACKED_ROUTING_MAPS
 
@@ -7312,25 +7333,27 @@ class RoutedMoE(nnx.Module):
     else:
       wo_in_pspec, wo_fsdp_ag = _maybe_in_shard_map_fsdp_spec(wo_kernel, wo_pspec, self.wo_kernel_axes)
 
-    in_specs = (
-        input_partition_pspec,
-        gate_logits_pspec,
-        pre_bias_logits_pspec,
-        keep_reduced(w0_in_pspec, w0_kernel),
-        keep_reduced(w1_in_pspec, w1_kernel),
-        keep_reduced(wo_in_pspec, wo_kernel),
-        w0_bias_pspec,
-        w1_bias_pspec,
-        wo_bias_pspec,
-        decoder_tokens_pspec,
-        P(),  # Replicate the input key
+    in_specs = SparseMatmulArgs(
+        inputs=input_partition_pspec,
+        gate_logits=gate_logits_pspec,
+        pre_bias_logits=pre_bias_logits_pspec,
+        w0=keep_reduced(w0_in_pspec, w0_kernel),
+        w1=keep_reduced(w1_in_pspec, w1_kernel),
+        wo=keep_reduced(wo_in_pspec, wo_kernel),
+        w0_bias=w0_bias_pspec,
+        w1_bias=w1_bias_pspec,
+        wo_bias=wo_bias_pspec,
+        decoder_tokens=decoder_tokens_pspec,
+        rngs=P(),  # Replicate the input key
         # Reuse gate_logits_pspec (which forced_routed_experts is sharded
         # with below); recomputing it would skip
         # maybe_replicate_incompatible_batch.
-        gate_logits_pspec if forced_routed_experts is not None else None,
+        forced_routed_experts=gate_logits_pspec if forced_routed_experts is not None else None,
         # Routing sees every expert, so the per-expert scale enters replicated.
-        P() if per_expert_scale is not None else None,
-        token_mask_pspec,
+        per_expert_scale=P() if per_expert_scale is not None else None,
+        token_mask=token_mask_pspec,
+        moe_qwag_weight_amax=None,
+        wo_anchor=None,
     )
     # Not every mesh axis: shard_map rejects axes an enclosing vmap mapped away ("stage", "diloco").
     input_mesh_axes = {
@@ -7341,12 +7364,13 @@ class RoutedMoE(nnx.Module):
         for axis in mesh_axes_for_dim(dim)
     }
     overflow_mesh_axes = tuple(axis for axis in self.mesh.axis_names if axis in input_mesh_axes)
-    in_specs += (qwag_amax_pspecs, wo_anchor_pspec)
+    in_specs = in_specs._replace(moe_qwag_weight_amax=qwag_amax_pspecs, wo_anchor=wo_anchor_pspec)
 
     @functools.partial(
         jax.shard_map,
         mesh=self.mesh,
-        in_specs=in_specs,
+        # Pass a plain tuple: jax.shard_map requires in_specs' top-level pytree container to match *args.
+        in_specs=tuple(in_specs),
         out_specs=(
             output_pspec,
             P(),  # Handle None or replicate the output
@@ -7361,24 +7385,24 @@ class RoutedMoE(nnx.Module):
         + ((P(),) if log_max_load_ratio else ()) + ((P(),) if log_dropped_frac else ()),
         check_vma=self.config.check_vma,
     )
-    def sparse_matmul_route_and_compute(
-        x,
-        logits,
-        pre_bias_logits,
-        w0,
-        w1,
-        wo,
-        w0_bias,
-        w1_bias,
-        wo_bias,
-        sharded_input_ids,
-        rngs,
-        forced_routed_experts=None,
-        per_expert_scale=None,
-        token_mask=None,
-        moe_qwag_weight_amax=None,
-        wo_anchor=None,
-    ):
+    def sparse_matmul_route_and_compute(*raw_args):
+      args = SparseMatmulArgs(*raw_args)
+      x = args.inputs
+      logits = args.gate_logits
+      pre_bias_logits = args.pre_bias_logits
+      w0 = args.w0
+      w1 = args.w1
+      wo = args.wo
+      w0_bias = args.w0_bias
+      w1_bias = args.w1_bias
+      wo_bias = args.wo_bias
+      sharded_input_ids = args.decoder_tokens
+      rngs = args.rngs
+      forced_routed_experts = args.forced_routed_experts
+      per_expert_scale = args.per_expert_scale
+      token_mask = args.token_mask
+      moe_qwag_weight_amax = args.moe_qwag_weight_amax
+      wo_anchor = args.wo_anchor
       # The expert weights (w0/w1/wo) are all-gathered over FSDP once at this
       # shard_map entry (either via the explicit `_fsdp_all_gather_major_rs` below
       # when needed for backward reduce-scatter, or implicitly via the boundary
@@ -8337,22 +8361,24 @@ class RoutedMoE(nnx.Module):
       return bs_y_part, bs_lb_loss, _BatchSplitSparseMatmulAux(counts=bs_counts, has_overflow=bs_overflow, hooks=bs_hooks)
 
     route_and_compute_outputs = sparse_matmul_route_and_compute(
-        inputs,
-        gate_logits,
-        pre_bias_logits,
-        w0_kernel,
-        w1_kernel,
-        wo_kernel,
-        w0_bias,
-        w1_bias,
-        wo_bias,
-        input_ids,
-        self.rngs,
-        forced_routed_experts,
-        per_expert_scale,
-        token_mask,
-        moe_qwag_weight_amax,
-        wo_anchor,
+        *SparseMatmulArgs(
+            inputs=inputs,
+            gate_logits=gate_logits,
+            pre_bias_logits=pre_bias_logits,
+            w0=w0_kernel,
+            w1=w1_kernel,
+            wo=wo_kernel,
+            w0_bias=w0_bias,
+            w1_bias=w1_bias,
+            wo_bias=wo_bias,
+            decoder_tokens=input_ids,
+            rngs=self.rngs,
+            forced_routed_experts=forced_routed_experts,
+            per_expert_scale=per_expert_scale,
+            token_mask=token_mask,
+            moe_qwag_weight_amax=moe_qwag_weight_amax,
+            wo_anchor=wo_anchor,
+        )
     )
     output, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf = route_and_compute_outputs[:6]
     extra_idx = 6

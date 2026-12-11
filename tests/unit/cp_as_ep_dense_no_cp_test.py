@@ -638,17 +638,22 @@ def _check_wo_divisibility_and_shard_embed_moe(data, cotangent, reference) -> bo
 
         with mock.patch.object(jax, "shard_map", spy_shard_map), mock.patch.object(moe.mblx, "gmm", stub_gmm):
           nnx.eval_shape(_trace_qag)
-      # In sparse_matmul_route_and_compute, in_specs[5] is wo_pspec, in_specs[-1] is qwag_amax_pspecs,
-      # and the last gmm call is wo.
-      last_in_specs = list(captured_in_specs[-1]) if captured_in_specs else []
-      amax_specs = list(last_in_specs[-1]) if last_in_specs and last_in_specs[-1] is not None else None
+      # In sparse_matmul_route_and_compute, unpack in_specs into SparseMatmulArgs so `wo` and
+      # `moe_qwag_weight_amax` are read by field name; the last gmm call is wo.
+      last_in_specs = moe.SparseMatmulArgs(*captured_in_specs[-1]) if captured_in_specs else None
+      amax_specs = (
+          list(last_in_specs.moe_qwag_weight_amax)
+          if last_in_specs is not None and last_in_specs.moe_qwag_weight_amax is not None
+          else None
+      )
       actual_wo_amax_spec = None if amax_specs is None else tuple(amax_specs[2])
       expected_kept = (
           () if method != "absmax" else {"per_tensor": (), "per_channel": (2,), "per_expert_channel": (0, 2)}[granularity]
       )
       if (
-          not captured_in_specs
-          or tuple(captured_in_specs[-1][5]) != (("context", "expert"), *expected_tail)
+          last_in_specs is None
+          or not isinstance(last_in_specs.wo, jax.sharding.PartitionSpec)
+          or tuple(last_in_specs.wo) != (("context", "expert"), *expected_tail)
           or actual_wo_amax_spec != expected_wo_amax_spec
           or not captured_gmm_kwargs
           or captured_gmm_kwargs[-1]["weight_gather_axes"] != expected_gather
@@ -656,7 +661,7 @@ def _check_wo_divisibility_and_shard_embed_moe(data, cotangent, reference) -> bo
       ):
         print(
             f"unexpected QAG specs for method={method}, granularity={granularity}, moe_wo_fsdp_on_mlp={wo_on_mlp}:"
-            f" in_specs={captured_in_specs[-1:] if captured_in_specs else None},"
+            f" in_specs={last_in_specs},"
             f" gmm_kwargs={captured_gmm_kwargs[-3:]}",
             flush=True,
         )

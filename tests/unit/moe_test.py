@@ -1139,10 +1139,11 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
     )
 
   assert output is inputs
-  assert captured["in_specs"][0] == P(batch_partition, None, None)
-  assert captured["in_specs"][1] == P(batch_partition, None, None)
-  assert captured["in_specs"][2] is None
-  assert captured["in_specs"][9] is None
+  in_specs = moe.SparseMatmulArgs(*captured["in_specs"])
+  assert in_specs.inputs == P(batch_partition, None, None)
+  assert in_specs.gate_logits == P(batch_partition, None, None)
+  assert in_specs.pre_bias_logits is None
+  assert in_specs.decoder_tokens is None
   assert captured["out_specs"][0] == P(batch_partition, None, None)
   assert captured["out_specs"][3] == P(batch_partition)
 
