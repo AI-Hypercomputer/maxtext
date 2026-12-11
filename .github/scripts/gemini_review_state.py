@@ -19,7 +19,9 @@ Used by `.github/workflows/gemini_review.yml`, with these subcommands:
 * `prepare` runs before the model. It decides the review mode (`skip`, `full`, or `incremental`), deletes pending
   reviews left behind by cancelled runs, and writes the context the prompt reads: `review_mode.json`,
   `review_delta.md` (what changed since the bot's last review), `previous_threads.json` (the bot's own unresolved
-  review threads), and `other_findings.json` (the bot's other findings, which must not be raised again). If the GitHub
+  review threads), `other_findings.json` (the bot's other findings, which must not be raised again),
+  `review_memory.md` (path-scoped review memory slices matched to the changed files), and `do_not_flag.md`
+  (known intentional patterns). If the GitHub
   API fails, explicit requests fall back to a full review without earlier state and automatic reviews are skipped.
 * `apply` runs after the model. It reads the per-thread verdicts from the model's final response and replies to, or
   resolves, the bot's own threads. The model itself never gets reply or resolve tools. It records what it did in
@@ -93,6 +95,106 @@ MAX_COMMENT_CHARS = 2_000
 MAX_RESOLVED_FINDING_CHARS = 300
 MAX_REASON_CHARS = 500
 NO_DELTA_TEXT = "No incremental delta: this is a full review."
+
+DEFAULT_MEMORY_DIR = ".agents/review/memory"
+DO_NOT_FLAG_FILE = "do_not_flag.md"
+MAX_MEMORY_SLICES = 3
+MAX_MEMORY_CHARS = 15_000
+NO_MEMORY_TEXT = (
+    "No subsystem-specific review memory slices matched the changed paths. "
+    "Apply the general MaxText review protocol and AGENTS.md standards."
+)
+NO_DO_NOT_FLAG_TEXT = "No do-not-flag rules loaded."
+
+MEMORY_FILES_ORDER = (
+    "numerics_attention.md",
+    "moe_kernels.md",
+    "sharding_quant_remat.md",
+    "checkpoint_data.md",
+    "configs_optimizers.md",
+    "engine_rl.md",
+    "tests_ci.md",
+)
+
+
+def _root_pattern(*alternatives):
+  """Compiles repo-root-anchored path alternatives (paths are repo-relative, as the GitHub API returns them)."""
+  return re.compile(r"^(?:" + "|".join(alternatives) + ")")
+
+
+def _src_pattern(*alternatives):
+  """Compiles path alternatives under `src/maxtext/`."""
+  return _root_pattern(*(r"src/maxtext/" + alt for alt in alternatives))
+
+
+# Each memory slice's `**Scope:**` line names the paths it covers; keep these in sync.
+_MEMORY_RULES = (
+    (
+        "numerics_attention.md",
+        _src_pattern(
+            r"models/",
+            r"layers/",
+            r"kernels/",
+            r"m3/models/",
+            r"m3/core/(?:kernels|rope)\.py$",
+        ),
+    ),
+    (
+        "moe_kernels.md",
+        _src_pattern(
+            r"layers/moe",
+            r"kernels/(?:megablox|ragged)/",
+            r"kernels/(?:gather_reduce_\w+|moe_combine_\w+|sort_activations)\.py$",
+            r"m3/core/moe\.py$",
+            r"utils/max_utils\.py$",
+        ),
+    ),
+    (
+        "sharding_quant_remat.md",
+        _src_pattern(
+            r"utils/sharding",
+            r"layers/quantizations",
+            r"layers/nnx_decoders",
+            r"m3/",
+        ),
+    ),
+    (
+        "checkpoint_data.md",
+        _src_pattern(
+            r"checkpoint_conversion/",
+            r"input_pipeline/",
+            r"multimodal/",
+            r"common/\w*checkpoint\w*\.py$",
+            r"training_engine/checkpointing\.py$",
+            r"m3/core/checkpoint\.py$",
+            r"utils/(?:gcs_utils|elastic_utils|checkpoint_dtype_utils|generate_param_only_checkpoint|"
+            r"standalone_checkpointer|model_creation_utils)\.py$",
+        ),
+    ),
+    (
+        "configs_optimizers.md",
+        _src_pattern(
+            r"configs/",
+            r"m3/configs/",
+            r"optimizers/",
+            r"utils/(?:(?:maxtext_)?muon_utils|globals)\.py$",
+        ),
+    ),
+    (
+        "engine_rl.md",
+        _src_pattern(
+            r"training_engine/",
+            r"trainers/",
+            r"integration/(?:vllm|tunix)/",
+            r"m3/train/",
+            r"configs/inference/",
+        ),
+    ),
+    (
+        "tests_ci.md",
+        _root_pattern(r"tests/", r"\.github/workflows/", r"benchmarks/"),
+    ),
+)
 
 # Files that run-gemini-cli writes for each attempt (the last attempt overwrites them).
 GEMINI_STDERR_LOG = os.path.join("gemini-artifacts", "stderr.log")
@@ -240,9 +342,100 @@ def fetch_compare_files(repository, base_ref, sha):
   return files
 
 
+def fetch_pull_files(repository, number):
+  """Returns the changed file list for pull request `number`, or None on GitHub API failure."""
+  try:
+    files = gh_api(f"repos/{repository}/pulls/{number}/files?per_page=100", paginate=True)
+  except GitHubError as error:
+    print(f"::warning::Could not list pull request files for #{number}: {error}")
+    return None
+  return files if isinstance(files, list) else None
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Pure helpers (unit tested in gemini_review_state_test.py).
 # ---------------------------------------------------------------------------------------------------------------------
+
+
+def _normalize_repo_path(raw_path):
+  """Strips whitespace and leading `./` from a repo-relative path."""
+  return re.sub(r"^(?:\./)+", "", str(raw_path or "").strip())
+
+
+def _rank_memory_files(paths):
+  """Returns matched `.agents/review/memory/*.md` filenames ranked by hit count, then `MEMORY_FILES_ORDER`."""
+  counts = {}
+  seen_paths = set()
+  for raw_path in paths or ():
+    path = _normalize_repo_path(raw_path)
+    if not path or path in seen_paths:
+      continue
+    seen_paths.add(path)
+    for filename, pattern in _MEMORY_RULES:
+      if pattern.search(path):
+        counts[filename] = counts.get(filename, 0) + 1
+  order = {fname: idx for idx, fname in enumerate(MEMORY_FILES_ORDER)}
+  return sorted(counts, key=lambda fname: (-counts[fname], order[fname]))
+
+
+def select_memory_files(paths, *, max_slices=MAX_MEMORY_SLICES):
+  """Returns prioritized `.agents/review/memory/*.md` filenames applicable to `paths`, capped at `max_slices`."""
+  ranked = _rank_memory_files(paths)
+  return ranked[:max_slices] if max_slices is not None else ranked
+
+
+def _read_memory_file(file_path, label):
+  """Returns stripped file text, or empty string with a workflow warning if unreadable."""
+  try:
+    with open(file_path, encoding="utf-8") as f:
+      return f.read().strip()
+  except OSError as error:
+    print(f"::warning::Could not read {label} {file_path}: {error}")
+    return ""
+
+
+def render_memory(
+    paths,
+    memory_dir=DEFAULT_MEMORY_DIR,
+    *,
+    max_slices=MAX_MEMORY_SLICES,
+    max_chars=MAX_MEMORY_CHARS,
+):
+  """Renders prioritized path-matched memory slices under slice/char caps; returns `(loaded_files, rendered_text)`."""
+  ranked = _rank_memory_files(paths)
+  separator = "\n\n-----\n\n"
+  loaded = []
+  parts = []
+  omitted = []
+  total_chars = 0
+  budget_hit = False
+  for fname in ranked:
+    if budget_hit or (max_slices is not None and len(loaded) >= max_slices):
+      omitted.append(fname)
+      continue
+    content = _read_memory_file(os.path.join(memory_dir, fname), "review memory file")
+    if not content:
+      continue
+    added_len = len(content) + (len(separator) if parts else 0)
+    if max_chars is not None and parts and total_chars + added_len > max_chars:
+      omitted.append(fname)
+      budget_hit = True
+      continue
+    loaded.append(fname)
+    parts.append(content)
+    total_chars += added_len
+  if not parts:
+    return [], NO_MEMORY_TEXT + "\n"
+  body = separator.join(parts)
+  if omitted:
+    body += f"\n\n*(Additional matched review memory slices omitted for prompt budget: {', '.join(omitted)}.)*"
+  return loaded, body + "\n"
+
+
+def render_do_not_flag(memory_dir=DEFAULT_MEMORY_DIR):
+  """Loads the repository's `do_not_flag.md` file, or returns a short fallback note."""
+  text = _read_memory_file(os.path.join(memory_dir, DO_NOT_FLAG_FILE), "do-not-flag memory file")
+  return (text or NO_DO_NOT_FLAG_TEXT) + "\n"
 
 
 def normalize_thread(node):
@@ -634,6 +827,7 @@ def build_telemetry(env, review_mode, apply_result, posted_review, inline_commen
       "delta_files": len(review_mode.get("changed_files") or []),
       "delta_lines": review_mode.get("delta_lines"),
       "earlier_threads": review_mode.get("previous_thread_count"),
+      "memory_files": list(review_mode.get("memory_files") or []),
       "outcome": outcome,
       "first_attempt": first or "skipped",
       "first_failure_type": env.get("FIRST_FAILURE_TYPE") or "",
@@ -687,6 +881,8 @@ def render_telemetry_summary(record):
   for key, value in record.items():
     if isinstance(value, dict):
       value = ", ".join(f"{k}: {v}" for k, v in sorted(value.items())) or "none"
+    elif isinstance(value, list):
+      value = ", ".join(str(v) for v in value) or "none"
     text = "" if value is None else str(value)
     lines.append(f"| {key} | {text.replace('|', '/')} |")
   return "\n".join(lines) + "\n"
@@ -901,10 +1097,12 @@ def gather_review_state(args):
   previous_sha = reviews[-1].get("commit_id") if reviews else None
   changed_files = []
   delta_lines = 0
+  compared_head_files = None
 
   if mode == "compare":
     old_files = fetch_compare_files(repository, base_ref, previous_sha)
     new_files = fetch_compare_files(repository, base_ref, head_sha)
+    compared_head_files = new_files
     if old_files is None or new_files is None:
       mode, reason = MODE_FULL, "could not compare with the last reviewed commit"
     else:
@@ -929,6 +1127,21 @@ def gather_review_state(args):
     except GitHubError as error:
       print(f"::warning::Could not post the automatic review limit comment: {error}")
 
+  memory_dir = getattr(args, "memory_dir", DEFAULT_MEMORY_DIR)
+  memory_paths = []
+  if mode == MODE_INCREMENTAL:
+    memory_paths = [f["filename"] for f in changed_files]
+  elif mode != MODE_SKIP:
+    pr_files = compared_head_files if compared_head_files is not None else fetch_pull_files(repository, number)
+    for entry in pr_files or ():
+      if not isinstance(entry, dict):
+        continue
+      for key in ("filename", "previous_filename"):
+        if entry.get(key):
+          memory_paths.append(entry[key])
+  memory_files, memory_text = render_memory(memory_paths, memory_dir=memory_dir)
+  do_not_flag_text = render_do_not_flag(memory_dir=memory_dir)
+
   return {
       "mode": mode,
       "reason": reason,
@@ -940,10 +1153,13 @@ def gather_review_state(args):
       "delta_text": delta_text,
       "threads": [summarize_thread(t, args.bot_login, pr_author) for t in threads],
       "other_findings": other_bot_findings(all_threads, args.bot_login),
+      "memory_files": memory_files,
+      "memory_text": memory_text,
+      "do_not_flag_text": do_not_flag_text,
   }
 
 
-def fallback_review_state(requested_mode, error):
+def fallback_review_state(requested_mode, error, memory_dir=DEFAULT_MEMORY_DIR):
   """Returns the review state to use when `gather_review_state` fails.
 
   Explicit requests degrade to a full review without earlier review state, so they never depend on this script.
@@ -968,6 +1184,9 @@ def fallback_review_state(requested_mode, error):
       "delta_text": NO_DELTA_TEXT,
       "threads": [],
       "other_findings": [],
+      "memory_files": [],
+      "memory_text": NO_MEMORY_TEXT + "\n",
+      "do_not_flag_text": render_do_not_flag(memory_dir=memory_dir),
   }
 
 
@@ -979,7 +1198,7 @@ def prepare(args):
   except (GitHubError, OSError, KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
     # ValueError includes json.JSONDecodeError; TypeError and AttributeError cover unexpected `null` API responses.
     print(f"::warning::Could not read the earlier review state, so it is ignored: {error}")
-    result = fallback_review_state(args.mode, error)
+    result = fallback_review_state(args.mode, error, memory_dir=getattr(args, "memory_dir", DEFAULT_MEMORY_DIR))
 
   print(f"Review mode: {result['mode']} ({result['reason']})")
   write_json(
@@ -994,12 +1213,17 @@ def prepare(args):
           "delta_lines": result["delta_lines"],
           "prior_review_count": result["prior_review_count"],
           "previous_thread_count": len(result["threads"]),
+          "memory_files": result["memory_files"],
       },
   )
   with open(os.path.join(args.output_dir, "review_delta.md"), "w", encoding="utf-8") as f:
     f.write(result["delta_text"] + "\n")
   write_json(os.path.join(args.output_dir, "previous_threads.json"), result["threads"])
   write_json(os.path.join(args.output_dir, "other_findings.json"), result["other_findings"])
+  with open(os.path.join(args.output_dir, "review_memory.md"), "w", encoding="utf-8") as f:
+    f.write(result["memory_text"])
+  with open(os.path.join(args.output_dir, "do_not_flag.md"), "w", encoding="utf-8") as f:
+    f.write(result["do_not_flag_text"])
   write_output("mode", result["mode"])
   write_output("head_sha", result["head_sha"])
   write_output("previous_thread_count", len(result["threads"]))
@@ -1179,6 +1403,7 @@ def main(argv=None):
   subparsers.choices["prepare"].add_argument(
       "--max-auto-reviews", type=parse_max_auto_reviews, default=os.environ.get("MAX_AUTO_REVIEWS") or ""
   )
+  subparsers.choices["prepare"].add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR)
   subparsers.choices["apply"].add_argument("--head-sha", required=True)
   subparsers.choices["before-retry"].add_argument("--head-sha", required=True)
   subparsers.choices["before-retry"].add_argument("--since", type=int, required=True, help="Run start (epoch seconds).")

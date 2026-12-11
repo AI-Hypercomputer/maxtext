@@ -359,6 +359,8 @@ class FakeGitHub:
       return [{"id": i} for i in range(self.review_comments)]
     if path.startswith("repos/o/r/pulls/7/reviews"):
       return self.reviews
+    if path.startswith("repos/o/r/pulls/7/files"):
+      return self.files_by_sha.get(HEAD, [])
     if path.startswith("repos/o/r/pulls/7/comments/") and path.endswith("/replies"):
       self.replies.append((int(path.split("/")[-2]), fields["body"]))
       return {}
@@ -404,6 +406,10 @@ class PrepareTest(unittest.TestCase):
         result["threads"] = json.load(f)
       with open(os.path.join(tmp, "other_findings.json"), encoding="utf-8") as f:
         result["other"] = json.load(f)
+      with open(os.path.join(tmp, "review_memory.md"), encoding="utf-8") as f:
+        result["memory"] = f.read()
+      with open(os.path.join(tmp, "do_not_flag.md"), encoding="utf-8") as f:
+        result["do_not_flag"] = f.read()
       with open(os.path.join(tmp, "out"), encoding="utf-8") as f:
         result["outputs"] = f.read()
     return result
@@ -676,6 +682,7 @@ class TelemetryTest(unittest.TestCase):
       "delta_lines": 12,
       "prior_review_count": 2,
       "previous_thread_count": 3,
+      "memory_files": ["moe_kernels.md", "tests_ci.md"],
   }
 
   def test_outcomes(self):
@@ -708,6 +715,7 @@ class TelemetryTest(unittest.TestCase):
         "delta_lines": 12,
         "prior_bot_reviews": 2,
         "earlier_threads": 3,
+        "memory_files": ["moe_kernels.md", "tests_ci.md"],
         "outcome": "posted",
         "first_attempt": "failure",
         "first_failure_type": "rate_limited",
@@ -723,6 +731,7 @@ class TelemetryTest(unittest.TestCase):
     summary = state.render_telemetry_summary(record)
     self.assertIn("| outcome | posted |", summary)
     self.assertIn("| verdicts | fixed: 2 |", summary)
+    self.assertIn("| memory_files | moe_kernels.md, tests_ci.md |", summary)
 
   def test_token_stats(self):
     stdout = json.dumps(
@@ -812,6 +821,226 @@ class GhApiTest(unittest.TestCase):
     with self.assertRaises(state.GitHubError):
       self._run(stdout=json.dumps({"errors": [{"message": "bad"}]}), path="graphql")
     self.assertIsNone(self._run(stdout="", path="repos/o/r/pulls/7/comments/1/replies")[0])
+
+
+class ReviewMemoryTest(unittest.TestCase):
+  """Tests path-scoped review memory routing and rendering."""
+
+  def test_select_memory_files_routes_subsystems_and_m3(self):
+    cases = (
+        (["src/maxtext/models/qwen3.py"], ["numerics_attention.md"]),
+        (["src/maxtext/layers/moe.py"], ["numerics_attention.md", "moe_kernels.md"]),
+        (["src/maxtext/m3/core/kernels.py"], ["numerics_attention.md", "sharding_quant_remat.md"]),
+        (["src/maxtext/m3/core/moe.py"], ["moe_kernels.md", "sharding_quant_remat.md"]),
+        (["src/maxtext/m3/core/checkpoint.py"], ["sharding_quant_remat.md", "checkpoint_data.md"]),
+        (["src/maxtext/m3/configs/glm5_3_flash_config.py"], ["sharding_quant_remat.md", "configs_optimizers.md"]),
+        (["src/maxtext/m3/train/loop.py"], ["sharding_quant_remat.md", "engine_rl.md"]),
+        (["tests/unit/m3/qwen3_vl_comparison_test.py"], ["tests_ci.md"]),
+        ([".github/workflows/gemini_review.yml"], ["tests_ci.md"]),
+        (["README.md"], []),
+    )
+    for paths, expected in cases:
+      self.assertEqual(state.select_memory_files(paths), expected, paths)
+
+  def test_repo_memory_files_exist_and_render(self):
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    memory_dir = os.path.join(repo_root, state.DEFAULT_MEMORY_DIR)
+    for fname in (*state.MEMORY_FILES_ORDER, state.DO_NOT_FLAG_FILE):
+      fpath = os.path.join(memory_dir, fname)
+      self.assertTrue(os.path.isfile(fpath), f"missing memory file: {fpath}")
+      self.assertGreater(os.path.getsize(fpath), 0, f"empty memory file: {fpath}")
+    selected, text = state.render_memory(["src/maxtext/m3/core/moe.py"], memory_dir=memory_dir)
+    self.assertEqual(selected, ["moe_kernels.md", "sharding_quant_remat.md"])
+    self.assertIn("Review Memory:", text)
+    dnf = state.render_do_not_flag(memory_dir=memory_dir)
+    self.assertIn("Do-Not-Flag", dnf)
+
+  def test_render_memory_fallback_when_unmatched(self):
+    selected, text = state.render_memory(["docs/README.md"])
+    self.assertEqual(selected, [])
+    self.assertEqual(text.strip(), state.NO_MEMORY_TEXT)
+
+  def test_prepare_writes_path_scoped_memory_for_full_and_incremental(self):
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    memory_dir = os.path.join(repo_root, state.DEFAULT_MEMORY_DIR)
+    # Full review fetches PR files and matches tests_ci.md.
+    fake_full = FakeGitHub([], {HEAD: [_file("tests/unit/foo_test.py", "+assert True")]})
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(state, "gh_api", fake_full),
+        mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}),
+    ):
+      state.main(
+          [
+              "prepare",
+              "--repository=o/r",
+              "--pull-number=7",
+              f"--bot-login={BOT}",
+              f"--output-dir={tmp}",
+              "--mode=full",
+              f"--memory-dir={memory_dir}",
+          ]
+      )
+      with open(os.path.join(tmp, "review_mode.json"), encoding="utf-8") as f:
+        mode_json = json.load(f)
+      with open(os.path.join(tmp, "review_memory.md"), encoding="utf-8") as f:
+        mem_text = f.read()
+      with open(os.path.join(tmp, "do_not_flag.md"), encoding="utf-8") as f:
+        dnf_text = f.read()
+    self.assertEqual(mode_json["memory_files"], ["tests_ci.md"])
+    self.assertIn("Tests", mem_text)
+    self.assertIn("Do-Not-Flag", dnf_text)
+
+    # Incremental review routes memory strictly from delta changed_files (not untouched PR files).
+    fake_inc = FakeGitHub(
+        [_summary(OLD)],
+        {
+            OLD: [_file("src/maxtext/models/qwen3.py", "+a")],
+            HEAD: [_file("src/maxtext/models/qwen3.py", "+a"), _file("tests/unit/foo_test.py", "+b")],
+        },
+    )
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(state, "gh_api", fake_inc),
+        mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}),
+    ):
+      state.main(
+          [
+              "prepare",
+              "--repository=o/r",
+              "--pull-number=7",
+              f"--bot-login={BOT}",
+              f"--output-dir={tmp}",
+              "--mode=auto",
+              f"--memory-dir={memory_dir}",
+          ]
+      )
+      with open(os.path.join(tmp, "review_mode.json"), encoding="utf-8") as f:
+        inc_mode = json.load(f)
+    self.assertEqual(inc_mode["mode"], "incremental")
+    self.assertEqual(inc_mode["memory_files"], ["tests_ci.md"])
+
+  def test_prepare_fallback_still_writes_memory_and_do_not_flag(self):
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    memory_dir = os.path.join(repo_root, state.DEFAULT_MEMORY_DIR)
+    fake_err = FakeGitHub(fail_on="repos/o/r/pulls/7")
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(state, "gh_api", fake_err),
+        mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}),
+    ):
+      state.main(
+          [
+              "prepare",
+              "--repository=o/r",
+              "--pull-number=7",
+              f"--bot-login={BOT}",
+              f"--output-dir={tmp}",
+              "--mode=full",
+              f"--memory-dir={memory_dir}",
+          ]
+      )
+      with open(os.path.join(tmp, "review_memory.md"), encoding="utf-8") as f:
+        mem_text = f.read()
+      with open(os.path.join(tmp, "do_not_flag.md"), encoding="utf-8") as f:
+        dnf_text = f.read()
+    self.assertEqual(mem_text.strip(), state.NO_MEMORY_TEXT)
+    self.assertIn("Do-Not-Flag", dnf_text)
+
+  def test_model_creation_utils_only_matches_checkpoint_data(self):
+    self.assertEqual(
+        state.select_memory_files(["src/maxtext/utils/model_creation_utils.py"]),
+        ["checkpoint_data.md"],
+    )
+
+  def test_select_and_render_memory_prioritizes_and_caps_slices_and_chars(self):
+    paths = [
+        "src/maxtext/models/a.py",
+        "tests/unit/t1_test.py",
+        "tests/unit/t2_test.py",
+        "tests/unit/t3_test.py",
+        "src/maxtext/configs/c1.py",
+        "src/maxtext/configs/c2.py",
+        "src/maxtext/training_engine/loop.py",
+        "src/maxtext/checkpoint_conversion/x.py",
+    ]
+    # tests_ci (3 hits) > configs_optimizers (2 hits) > tie-break by MEMORY_FILES_ORDER (numerics_attention first).
+    self.assertEqual(
+        state.select_memory_files(paths),
+        ["tests_ci.md", "configs_optimizers.md", "numerics_attention.md"],
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      for fname in state.MEMORY_FILES_ORDER:
+        with open(os.path.join(tmp, fname), "w", encoding="utf-8") as f:
+          f.write(f"# {fname}\n" + ("x" * 100))
+      loaded, text = state.render_memory(paths, memory_dir=tmp, max_slices=2, max_chars=5000)
+      self.assertEqual(loaded, ["tests_ci.md", "configs_optimizers.md"])
+      self.assertIn("omitted for prompt budget: numerics_attention.md, checkpoint_data.md, engine_rl.md", text)
+      # Character cap stops before adding a second slice that exceeds max_chars.
+      loaded_char, text_char = state.render_memory(paths, memory_dir=tmp, max_slices=5, max_chars=150)
+      self.assertEqual(loaded_char, ["tests_ci.md"])
+      self.assertIn("omitted for prompt budget: configs_optimizers.md", text_char)
+
+  def test_render_memory_unreadable_dir_reports_empty_loaded(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      missing = os.path.join(tmp, "does_not_exist")
+      loaded, text = state.render_memory(["src/maxtext/models/qwen3.py"], memory_dir=missing)
+      self.assertEqual(loaded, [])
+      self.assertEqual(text.strip(), state.NO_MEMORY_TEXT)
+
+  def test_prepare_full_includes_previous_filename_and_compare_fallback_uses_pull_files(self):
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    memory_dir = os.path.join(repo_root, state.DEFAULT_MEMORY_DIR)
+    renamed = {
+        "filename": "docs/moved.md",
+        "previous_filename": "src/maxtext/layers/moe.py",
+        "status": "renamed",
+        "patch": "@@ -1 +1 @@\n-a\n+b",
+    }
+    fake_rename = FakeGitHub([], {HEAD: [renamed]})
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(state, "gh_api", fake_rename),
+        mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}),
+    ):
+      state.main(
+          [
+              "prepare",
+              "--repository=o/r",
+              "--pull-number=7",
+              f"--bot-login={BOT}",
+              f"--output-dir={tmp}",
+              "--mode=full",
+              f"--memory-dir={memory_dir}",
+          ]
+      )
+      with open(os.path.join(tmp, "review_mode.json"), encoding="utf-8") as f:
+        mode_json = json.load(f)
+    self.assertEqual(mode_json["memory_files"], ["numerics_attention.md", "moe_kernels.md"])
+
+    # When compare hits COMPARE_MAX_FILES (returns None), full fallback fetches PR files for memory routing.
+    big = [_file(f"tests/unit/t{i}_test.py", "+x") for i in range(state.COMPARE_MAX_FILES)]
+    fake_big = FakeGitHub([_summary(OLD)], {OLD: big, HEAD: big})
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(state, "gh_api", fake_big),
+        mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}),
+    ):
+      state.main(
+          [
+              "prepare",
+              "--repository=o/r",
+              "--pull-number=7",
+              f"--bot-login={BOT}",
+              f"--output-dir={tmp}",
+              "--mode=auto",
+              f"--memory-dir={memory_dir}",
+          ]
+      )
+      with open(os.path.join(tmp, "review_mode.json"), encoding="utf-8") as f:
+        big_mode = json.load(f)
+    self.assertEqual(big_mode["mode"], "full")
+    self.assertEqual(big_mode["memory_files"], ["tests_ci.md"])
 
 
 if __name__ == "__main__":

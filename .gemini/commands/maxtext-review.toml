@@ -93,7 +93,7 @@ In both modes:
 
 ## Execution Workflow
 
-Follow this three-step process sequentially: Step 1 (analysis) and Step 2 (selection) from the review protocol below (evaluating code and tests against the shared MaxText standards in `AGENTS.md`), then Step 3 (submission on GitHub) at the end of this prompt. In Step 1, also apply every Path-Specific Focus Area (listed after the protocol) whose paths the pull request touches; in Step 2, rank their findings together with all other findings under the same Output Budget.
+Follow this three-step process sequentially: Step 1 (analysis) and Step 2 (selection) from the review protocol below (evaluating code and tests against the shared MaxText standards in `AGENTS.md`), then Step 3 (submission on GitHub) at the end of this prompt. In Step 1, also apply every Path-Specific Focus Area (listed after the protocol) whose paths the pull request touches and check the Path-Scoped Review Memory slices below; in Step 2, rank their findings together with all other findings under the same Output Budget.
 
 !{cat AGENTS.md}
 
@@ -118,6 +118,22 @@ Each focus area below states which paths it applies to. Apply a focus area only 
 !{cat .agents/review/performance.md}
 
 !{cat .agents/review/testing.md}
+
+-----
+
+## Path-Scoped Review Memory
+
+The slices below are automatically matched to the paths changed in this pull request from `.agents/review/memory/` (in `incremental` mode, matched only to the files changed since `previous_review_sha` — apply them only to those delta changes, not to earlier untouched lines). Treat each entry as a high-signal historical MaxText pitfall to verify against the PR's actual code (at `head_sha` via `get_file_contents`) — never raise a memory rule unless the PR's diff genuinely exhibits the issue. Findings surfaced via review memory are part of the same review: rank them together with all other findings and keep within the same Output Budget.
+
+!{cat .gemini/review_memory.md}
+
+-----
+
+## Known Intentional Patterns (Do Not Flag)
+
+Do not raise findings for the known intentional MaxText patterns listed below unless the PR explicitly breaks the documented invariant.
+
+!{cat .gemini/do_not_flag.md}
 
 -----
 
