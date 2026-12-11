@@ -2598,11 +2598,11 @@ class DirectExperts(unittest.TestCase):
         got, own = jax.tree.leaves(w), jax.tree.leaves(params[s][i])
         seen.setdefault((s, i, how), []).extend(ptr(got[j]) == ptr(own[j]) for j in ids)
 
-    def watched_run(params, wc, batch, overlap):
+    def watched_run(params, wc, batch, overlap, **kw):  # (kw: _run's others, the head the update held among them)
       for s, ws in enumerate(wc):
         for i, w in enumerate(ws or ()):
           note("update", params, s, i, w)
-      return run(params, wc, batch, overlap)
+      return run(params, wc, batch, overlap, **kw)
 
     def watched_install(st, op, delivered):
       install(st, op, delivered)
@@ -3097,8 +3097,14 @@ class DenseLayerTree(unittest.TestCase):
 
 
 # ------------------------------------------------------------------ the embedding's gradient
-def dense_embed_grad(w, tokens, dh, scfg):
-  """ds_ep.embed_grad as autodiff gives it: the embedding's VJP, a zero-filled table with the rows scattered in."""
+def dense_embed_grad(w, tokens, dh, scfg, table=None):
+  """ds_ep.embed_grad as autodiff gives it: the embedding's VJP, a zero-filled table with the rows scattered in.
+  `table`, embed_grad's (the compute copy's (shape, dtype), which a first chunk's backward passes), must be `w`'s
+  table's: autodiff differentiates the table it is given, so it stands in only where the backward holds the compute
+  copy (not under --embed-bwd storage)."""
+  t = w["token_embedder"]["embedding"]
+  if table is not None and (tuple(table[0]), jnp.dtype(table[1])) != (tuple(t.shape), jnp.dtype(t.dtype)):
+    raise ValueError(f"dense_embed_grad: the table is {table}, w holds {t.shape} {t.dtype}")
   _, vjp = jax.vjp(lambda we: ds_ep.embed(we, tokens, scfg), {"token_embedder": w["token_embedder"]})
   return vjp(dh)[0]
 

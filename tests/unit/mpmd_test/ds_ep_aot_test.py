@@ -930,6 +930,271 @@ class DeviceHbm(unittest.TestCase):
       mem_probe.device_hbm([self.Device([], raises=True, kind="TPU v9")])
 
 
+class ContextParallelPlans(unittest.TestCase):
+  """mem_probe and ds_ep_aot take --cp-attn and --cp-collectives (ds_ep_pipeline's parser) and plan a Qwen3.5-family
+  model's context parallelism under --batch-split: mem_probe on this host's devices (CPU here, nothing compiled),
+  ds_ep_aot's build on 8 x tpu7x-4x4x4 at Qwen3.8's widths (the compile-only topology's devices, in a subprocess on the
+  CPU backend; ds_ep_aot.main itself needs a TPU backend, which it says after the flags parse)."""
+
+  # Q_TINY's dims, two stages of fsdp 1 x ep 4, 4 layers (V=2: three one-layer Gated DeltaNet chunks, then the
+  # attention one), nothing compiled; 8 query / 4 kv heads (cp 4's Ulysses wants Hkv a multiple of cp)
+  ARGS = [x for x in multihost_test.Q_TINY if x != "--no-precompile"] + (
+      "--layers 4 --stages 2 --vv 2 --fsdp 1 --ep 4 --heads 8 --kv-heads 4 --batch-split".split()
+  )
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4: cp 4 on an expert axis of 4")
+  def test_mem_probe(self):
+    """mem_probe plans and prices each stage of a batch-split Qwen pipeline under --cp 2 and 4 (R = 2 rows a device, a
+    row a half), under each --cp-attn and --cp-collectives: its pipeline takes them (report watched, precompile
+    stubbed: the walk prices the plan alone)."""
+    seen, real = [], ds_ep_aot.report
+
+    def report(p, hbm, headroom=ds_ep_aot.HEADROOM, inputs=False):
+      seen.append(p)
+      return real(p, hbm, headroom, inputs=inputs)
+
+    def precompile(p, *args, **kwargs):
+      p.compiled, p.compiled_stage = [], []
+      return 0, 0.0
+
+    for cp, mb, attn, coll in ((2, 4, "ulysses", "ppermute"), (2, 4, "kv_gather", "xla"), (4, 8, "ulysses", "auto")):
+      with self.subTest(cp=cp, cp_attn=attn, cp_collectives=coll):
+        seen.clear()
+        argv = self.ARGS + f"--cp {cp} --gbs 16 --mb {mb} --cp-attn {attn} --cp-collectives {coll}".split()
+        with (
+            mock.patch.object(ds_ep_aot, "report", report),
+            mock.patch.object(dsp.Pipeline, "precompile", precompile),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+          rows = mem_probe.main(argv)
+        (p,) = seen
+        got = (p.cp, p.rows // 4, p.row_len, p.scfg.batch_split, p.scfg.cp_attn, p.scfg.cp_collectives)
+        self.assertEqual(got, (cp, 2, 256 // cp, True, attn, coll))
+        self.assertEqual([r["stage"] for r in rows], [0, 1])
+        self.assertTrue(all(r["est_peak_gib"] > 0 for r in rows), rows)
+        self.assertIn(f"cp={cp}: ", p.summary())
+        for r in rows:
+          self.assertIn(mem_probe.stage_line(r), out.getvalue().splitlines())
+
+  def test_ds_ep_aot_parses_the_flags(self):
+    """ds_ep_aot's parser takes the flags (no usage error): off TPU main stops at its backend check."""
+    with self.assertRaisesRegex(SystemExit, "^ds_ep_aot needs a TPU backend"):
+      ds_ep_aot.main(self.ARGS + "--cp 2 --gbs 16 --mb 4 --cp-attn kv_gather --cp-collectives xla".split())
+
+  @unittest.skipUnless(HAVE_LIBTPU, "needs libtpu (compile-only TPU topologies)")
+  def test_ds_ep_aot_plans_eight_tpu7x_4x4x4_slices(self):
+    """ds_ep_aot's build (dsp.build over stage_meshes of `topology_devices`, aot=True) of Qwen3.8 at --cp 4
+    --batch-split on 8 x tpu7x-4x4x4, a slice a stage (fsdp 8 x ep 16, mb 8, gbs 512, 16 layers, --remat-last): rows of
+    1024 tokens, R = 2 a device, under either --cp-attn and --cp-collectives xla; a Gated DeltaNet chunk's forward
+    traces 6 slots (6 optimization barriers) and its backward 12, the attention chunk's forward T = 8 under ulysses
+    and 6 under kv_gather; and the fused last chunk (chunk 15, attention), rematerialized, 3T - 2 (22 and 16), T of
+    them outside the checkpoint: the rule its cp 1 twin follows at T = 4
+    (ds_ep_qwen_test.QwenContextParallelBatchSplit.test_fused_last_chunk).  Nothing compiles."""
+    got = _compile_only(self, _QWEN38_CP_PLAN)
+    for attn, want in (("ulysses", 8), ("kv_gather", 6)):
+      self.assertEqual(
+          got[attn],
+          dict(
+              cp=4,
+              rows=256,
+              row_len=1024,
+              R=2,
+              split=True,
+              cp_attn=attn,
+              cp_collectives="xla",
+              S=8,
+              C=16,
+              M=8,
+              kinds=[["gdn"], ["gdn"], ["gdn"], ["attn"]],
+              last=[15, ["attn"], "A", True],
+              barriers={"1F": 6, "1B": 12, "3F": want, "15F": 3 * want - 2, "15F outside checkpoints": want},
+          ),
+          attn,
+      )
+
+  @unittest.skipUnless(HAVE_LIBTPU, "needs libtpu (compile-only TPU topologies)")
+  def test_plan_only_on_eight_tpu7x_4x4x4_slices(self):
+    """ds_ep_aot.main itself, --plan-only, on the CPU backend (libtpu's compile-only topology opens no TPU): the plans
+    Qwen3.8's ahead-of-time compiles use on 8 x tpu7x-4x4x4, a slice a stage of fsdp 8 x ep 16 (QWEN38_8_SLICES, 16 layers),
+    each built and checked as the compile builds it, printed, recorded (--json) and nothing compiled -- the stages
+    on slices 1-7 planned onto slice 0's devices (where the compile-only topology compiles them), every stage on its
+    own slice's 16 hosts: --cp 4 --batch-split at gbs 512 over the host relay (rows of 1024 tokens, R = 2 a device,
+    Ulysses); its cp 1 twin, unsplit at gbs 2048 (two whole sequences a device); and the --pathways plan over
+    native boundaries, which ds_ep_aot refuses over the relay."""
+    relay = "  boundary copies: --transport relay moves them between the slices on the hosts at run time, so none "
+    cp4 = "8 stages x (fsdp=8, ep=16), M=8 x mbs=64 x seq=4096 (cp=4: 256 rows of 1024, 2 a device, gated attention by "
+    cases = {
+        "cp 4, batch split, relay": (QWEN38_CP4_SPLIT + ["--transport", "relay"], cp4 + "ulysses)", relay),
+        "cp 1, unsplit, gbs 2048": (
+            ["--cp", "1", "--gbs", "2048", "--transport", "relay"],
+            "8 stages x (fsdp=8, ep=16), M=8 x mbs=256 x seq=4096, schedule=breadth",
+            relay,
+        ),
+        "pathways, native": (
+            QWEN38_CP4_SPLIT + ["--pathways", "--transport", "native"],
+            cp4 + "ulysses)",
+            "  planned for one Pathways client (--pathways): stages may share hosts, no stage's collectives synchronous",
+        ),
+    }
+    for name, (extra, summary, note) in cases.items():
+      with self.subTest(name):
+        rc, out, rec = _plan_only(self, QWEN38_8_SLICES + ["--layers", "16"] + extra)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertEqual((rec["plan_only"], rec["compiled_on_first_slice"]), (True, list(range(1, 8))))
+        self.assertIn(summary, rec["summary"])
+        self.assertEqual(("batch_split=native" in rec["summary"], "cp=" in rec["summary"]), ("cp 1" not in name,) * 2)
+        lines = out.splitlines()
+        self.assertTrue(any(ln.startswith(note) for ln in lines), out[-3000:])
+        for s in range(8):
+          self.assertIn(f"  stage {s}: slice {s}, hosts {16 * s}..{16 * s + 15} (16), chips x 0..3 y 0..3 z 0..3", lines)
+        self.assertIn(
+            "--plan-only: the plan for stages [0, 1, 2, 3, 4, 5, 6, 7] checked; nothing lowered or compiled", lines
+        )
+    rc, out, rec = _plan_only(
+        self, QWEN38_8_SLICES + QWEN38_CP4_SPLIT + ["--layers", "16", "--pathways", "--transport", "relay"]
+    )
+    self.assertNotEqual(rc, 0)
+    self.assertIn("ds_ep_aot --pathways: --transport relay: under Pathways (JAX_PLATFORMS=proxy)", out)
+    self.assertIsNone(rec)
+
+  @unittest.skipUnless(HAVE_LIBTPU, "needs libtpu (compile-only TPU topologies)")
+  def test_context_parallel_groups_on_eight_tpu7x_4x4x4_slices(self):
+    """The CP groups of the 8-slice plan (QWEN38_8_SLICES, 16 layers; nothing compiles): at fsdp 8 x ep 16 and cp 4
+    every 'expert' ring holds four groups of four consecutive devices, and under --cp-collectives auto -- collective-
+    permutes; the EP and FSDP collectives are lax ones at ep 16 -- every collective-permute a stage's forward traces
+    is a CP group's, in a named scope with its half's tag, over pairs inside the groups, written out here in 'expert'
+    positions (group g holds devices 4g .. 4g + 3, rank q device 4g + q): a Gated DeltaNet layer's (chunk 1) the halo,
+    a shift by one (rank q to q + 1, no wrap), and the state chain's three hops (hop k: rank k - 1 to rank k, one pair
+    a group); the attention layer's (chunk 3) under Ulysses the two exchanges, three rotations each (rotation j: rank q
+    to (q + j) % 4), and under kv_gather the three shifts of the earlier ranks' keys and values, farthest first -- the
+    same for each half."""
+    got = _compile_only(self, _QWEN38_CP_PERMUTES, args=QWEN38_8_SLICES[4:] + QWEN38_CP4_SPLIT + ["--layers", "16"])
+    G = range(4)  # the groups of a ring of 16
+    shift = lambda js: [[[4 * g + q, 4 * g + q + j] for g in G for q in range(4) if q + j < 4] for j in js]
+    hops = [[[4 * g + k - 1, 4 * g + k] for g in G] for k in (1, 2, 3)]
+    rotations = [[[4 * g + q, 4 * g + (q + j) % 4] for g in G for q in range(4)] for j in (1, 2, 3)]
+    halves = lambda d: {f"{k}/mb{h}": v for k, v in d.items() for h in (0, 1)}
+    want = {
+        "ulysses": dict(
+            gdn=halves({"cp_gdn_halo": shift([1]), "cp_gdn_state": hops}),
+            attn=halves({"cp_ulysses_qkv": rotations, "cp_ulysses_out": rotations}),
+        ),
+        "kv_gather": dict(
+            gdn=halves({"cp_gdn_halo": shift([1]), "cp_gdn_state": hops}),
+            attn=halves({"cp_kv_gather": shift([3, 2, 1])}),
+        ),
+    }
+    for attn in want:
+      with self.subTest(cp_attn=attn):
+        self.assertEqual(got[attn]["unscoped"], 0)
+        self.assertEqual(got[attn]["cp"], 4)
+        pairs = [p for kind in ("gdn", "attn") for perms in got[attn][kind].values() for perm in perms for p in perm]
+        self.assertEqual([p for p in pairs if p[0] // 4 != p[1] // 4], [])  # none leaves its group
+        self.assertEqual({k: got[attn][k] for k in ("gdn", "attn")}, want[attn])
+
+
+# ds_ep_aot's command line for Qwen3.8 on 8 x tpu7x-4x4x4, a slice a stage of fsdp 8 x ep 16 at V = 2, with the
+# kernels and dtypes its ahead-of-time compiles ran (the topology first: the pipeline's flags start at [4:]), less the
+# --layers, the transport and the batch each test gives; QWEN38_CP4_SPLIT: context parallelism 4 under batch split at
+# gbs 512 (8 microbatches of 64 sequences: 256 rows of 1024 tokens, 2 a device)
+QWEN38_8_SLICES = (
+    "--topology tpu7x-4x4x4 --num-slices 8 --model qwen3.8-2.4t-a95b --stages 8 --vv 2 --layout slices --fsdp 8 "
+    "--ep 16 --seq 4096 --mb 8 --embed gather --routing random --ragged-sort on --ragged-buffer-factor 2 "
+    "--tiles clamped --gmm-impl megablox --weight-dtype bfloat16 --acc-dtype bfloat16 --rs-dtype bfloat16 "
+    "--remat-last --pf-split 1 --rs-split 1"
+).split()
+QWEN38_CP4_SPLIT = "--cp 4 --batch-split --gbs 512".split()
+
+
+def _plan_only(t, argv, timeout=300):
+  """`python -m maxtext.experimental.mpmd.jax.ds_ep_aot argv --plan-only --json FILE` on the CPU backend, as `_compile_only` runs
+  its code (libtpu loads for the compile-only topology, opening no TPU) -> (returncode, its output, the record or
+  None where it wrote none)."""
+  env = dict(
+      os.environ, JAX_PLATFORMS="cpu", ALLOW_MULTIPLE_LIBTPU_LOAD="1", PYTHONPATH=testing.child_pythonpath(__name__)
+  )
+  env.pop("MPMD_FAKE_SLICES", None)
+  d = t.enterContext(tempfile.TemporaryDirectory())
+  r = subprocess.run(
+      [sys.executable, "-m", "maxtext.experimental.mpmd.jax.ds_ep_aot", *argv, "--plan-only", "--json", f"{d}/plan.json"],
+      cwd=ROOT,
+      env=env,
+      capture_output=True,
+      text=True,
+      timeout=timeout,
+  )
+  rec = None
+  if os.path.exists(f"{d}/plan.json"):
+    with open(f"{d}/plan.json") as f:
+      rec = json.load(f)
+  return r.returncode, r.stdout + r.stderr, rec
+
+
+# ds_ep_aot's build of the plan sys.argv[1:] gives (pipeline flags) on 8 x tpu7x-4x4x4, plan only -> a JSON line: under
+# each --cp-attn, the collective-permutes of chunk 1's forward (a Gated DeltaNet layer) and chunk 3's (attention), each
+# under its cp_* scope and half (scope/mbH -> [pairs of each, in trace order]), and how many sit in no cp_* scope.
+_QWEN38_CP_PERMUTES = r"""if True:
+    import collections, json, re, sys
+    from maxtext.experimental.mpmd.jax import ds_ep_aot, ds_ep_pipeline as dsp
+    from tests.unit.mpmd_test.cp_test import _all_eqns
+    devs = ds_ep_aot.topology_devices('tpu7x-4x4x4', 8)
+    out = {}
+    for attn in ('ulysses', 'kv_gather'):
+        a = dsp.make_parser().parse_args(sys.argv[1:] + ['--cp-attn', attn])
+        p = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, devices=devs, layout=a.layout), aot=True)
+        got = {'cp': p.cp, 'unscoped': 0}
+        for c, kind in ((1, 'gdn'), (3, 'attn')):
+            assert list(p.chunks[c].kinds) == [kind], (c, p.chunks[c].kinds)
+            op = next(o for o in p.ops() if (o.c, o.kind) == (c, 'F'))
+            jx = p.progs[c].program(op.desc).trace(*p._desc_avals(c, op.desc)).jaxpr
+            perms = collections.defaultdict(list)
+            for e in _all_eqns(jx):
+                if e.primitive.name != 'ppermute':
+                    continue
+                m = re.search(r'\b(cp_\w+)/(mb[01])\b', str(e.source_info.name_stack))
+                if m is None:
+                    got['unscoped'] += 1
+                else:
+                    perms[f'{m[1]}/{m[2]}'].append([list(x) for x in e.params['perm']])
+            got[kind] = dict(perms)
+        out[attn] = got
+    print('RESULT ' + json.dumps(out))
+"""
+
+
+# ds_ep_aot's build of Qwen3.8 at --cp 4 --batch-split on 8 x tpu7x-4x4x4, a slice a stage (fsdp 8 x ep 16, 16 layers),
+# plan only, on the compile-only topology's devices -> a JSON line: under each --cp-attn the plan's rows and chunks,
+# and the optimization barriers of chunk 1's forward and backward (a Gated DeltaNet layer), chunk 3's forward
+# (attention) and the fused last chunk's program (chunk 15, attention: in all, and outside any checkpoint).
+_QWEN38_CP_PLAN = r"""if True:
+    import json
+    from maxtext.experimental.mpmd.jax import ds_ep_aot, ds_ep_pipeline as dsp
+    from tests.unit.mpmd_test.ds_ep_test import _count_eqns, _count_eqns_outside_checkpoints
+    flags = ('--model qwen3.8-2.4t-a95b --stages 8 --vv 2 --layout slices --transport relay --fsdp 8 --ep 16 '
+             '--seq 4096 --cp 4 --batch-split --mb 8 --gbs 512 --embed gather --routing random --ragged-sort on '
+             '--ragged-buffer-factor 2 --tiles clamped --gmm-impl megablox --weight-dtype bfloat16 --acc-dtype bfloat16 '
+             '--rs-dtype bfloat16 --remat-last --pf-split 1 --rs-split 1 --layers 16 --ep-collectives xla '
+             '--fsdp-collectives xla --cp-collectives xla').split()
+    devs = ds_ep_aot.topology_devices('tpu7x-4x4x4', 8)
+    out = {}
+    for attn in ('ulysses', 'kv_gather'):
+        a = dsp.make_parser().parse_args(flags + ['--cp-attn', attn])
+        p = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, devices=devs, layout=a.layout), aot=True)
+        bars = {}
+        for c, kind in ((1, 'F'), (1, 'B'), (3, 'F'), (p.C - 1, 'F')):
+            op = next(o for o in p.ops() if (o.c, o.kind) == (c, kind))
+            jx = p.progs[c].program(op.desc).trace(*p._desc_avals(c, op.desc)).jaxpr
+            bars[f'{c}{kind}'] = _count_eqns(jx, 'optimization_barrier')
+        # the last of them, the fused last chunk's program (--remat-last): its barriers outside the checkpoint
+        bars[f'{c}{kind} outside checkpoints'] = _count_eqns_outside_checkpoints(jx, 'optimization_barrier')
+        out[attn] = dict(cp=p.cp, rows=p.rows, row_len=p.row_len, R=p.rows // (a.fsdp * a.ep), split=p.scfg.batch_split,
+                         cp_attn=p.scfg.cp_attn, cp_collectives=p.scfg.cp_collectives, S=p.S, C=p.C, M=p.M,
+                         kinds=[list(ch.kinds) for ch in p.chunks][:4],
+                         last=[c, list(p.chunks[c].kinds), op.desc[0][0], p.scfg.remat_fused_last], barriers=bars)
+    print('RESULT ' + json.dumps(out))
+"""
+
+
 # PR-time cover: HbmWalk (the fusion plan's walk, from the plan) and HbmWalkInputs.test_report_and_mem_probe (the
 # report)
 @testing.needs_devices(4)
@@ -1105,8 +1370,8 @@ _TPU7X_4X4X4_DEVICES = r"""if True:
 """
 
 
-def _compile_only(t, code, timeout=300):
-  """`python -c code` on the CPU backend, as slices_layout_test._run runs
+def _compile_only(t, code, timeout=300, args=()):
+  """`python -c code args` on the CPU backend, as slices_layout_test._run runs
   it: libtpu loads for a compile-only topology, which opens no TPU, so next
   to whatever holds this VM's (ALLOW_MULTIPLE_LIBTPU_LOAD) -> the JSON of
   its RESULT line, failing TestCase `t` with its output where it exited
@@ -1115,7 +1380,9 @@ def _compile_only(t, code, timeout=300):
       os.environ, JAX_PLATFORMS="cpu", ALLOW_MULTIPLE_LIBTPU_LOAD="1", PYTHONPATH=testing.child_pythonpath(__name__)
   )
   env.pop("MPMD_FAKE_SLICES", None)
-  r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
+  r = subprocess.run(
+      [sys.executable, "-c", code, *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout
+  )
   t.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
   line = next((ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")), None)
   t.assertIsNotNone(line, r.stdout[-3000:] + r.stderr[-3000:])
@@ -1728,6 +1995,16 @@ class Launchers(unittest.TestCase):
       self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
       self.assertEqual(_seen(r)["ARGS"][-2:], ["--profile", f"{home}/mpmd_run/{self.tag}/xprof"])
       self.assertEqual(self._log(f"{home}/mpmd_run", 0)[-1], "host 0 exit 0")
+
+  def test_multihost_passes_the_context_parallel_flags(self):
+    """ds_ep_multihost.sh hands a Qwen3.5-family model's --cp, --batch-split, --cp-attn and --cp-collectives to
+    ds_ep_pipeline as given, after --distributed and its run record -- where every process plans alike: the plan
+    agreement's fingerprint takes every flag, and 'auto' resolves from the flag alone (cp_group.resolve)."""
+    args = "--model qwen3.8-2.4t-a95b --cp 4 --batch-split --cp-attn kv_gather --cp-collectives xla".split()
+    r = self._run("ds_ep_multihost.sh", *args)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertEqual(_seen(r)["ARGS"], PREFIX["ds_ep_multihost.sh"] + [self._record(r)] + args)
+    self._only_logs_left()
 
   def test_maxtext_dir(self):
     """MAXTEXT_DIR puts that checkout's src/ first on PYTHONPATH for ds_ep_run.sh and ds_ep_aot.sh, which stop before

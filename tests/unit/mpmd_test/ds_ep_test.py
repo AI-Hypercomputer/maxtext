@@ -78,6 +78,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
+from jax.extend import core as jex_core
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 import pytest
 
@@ -609,7 +610,7 @@ def mode_run(p, key, seed, steps=2, lr=1e-3, trees=None):
   return out
 
 
-def assert_same_run(t, got, want, what, near=(), regrouped=False):
+def assert_same_run(t, got, want, what, near=(), regrouped=False, unclipped=False):
   """Two `mode_run`s bit for bit: every gradient leaf, the stage sumsqs, the
   loss, and every step's loss, gradient norm and resulting params.  A gradient
   leaf whose path holds one of `near` may differ by up to 4 float32 ulps of its
@@ -617,6 +618,10 @@ def assert_same_run(t, got, want, what, near=(), regrouped=False):
   and through the clip every update -- is held to a relative 1e-6.  So are
   they under `regrouped`, even where every gradient leaf agrees: two plans of
   other reduce-scatter groups, where a stage's sumsq sums other partial sums.
+  With `unclipped` too -- both runs' steps took no clip (StageConfig.grad_clip
+  0), so a regrouped sumsq reaches no update -- every gradient leaf must agree,
+  and the losses and params are held bit for bit, the sumsqs and gradient
+  norms to a relative 1e-6.
   -> the paths of the leaves that differed."""
   off = []
   for (path, a), (path_b, b) in zip(got["grads"], want["grads"], strict=True):
@@ -631,6 +636,14 @@ def assert_same_run(t, got, want, what, near=(), regrouped=False):
   t.assertEqual(got["loss"], want["loss"], what)
   if not off and not regrouped:
     t.assertEqual((got["sumsq"], got["losses"], got["gnorms"]), (want["sumsq"], want["losses"], want["gnorms"]), what)
+    for i, (a, b) in enumerate(zip(got["params"], want["params"], strict=True)):
+      np.testing.assert_array_equal(a, b, err_msg=f"{what}: params leaf {i}")
+    return off
+  if unclipped:
+    t.assertEqual(off, [], f"{what}: unclipped runs hold every gradient leaf bit for bit")
+    for k in ("sumsq", "gnorms"):
+      np.testing.assert_allclose(got[k], want[k], rtol=1e-6, err_msg=f"{what}: {k}")
+    t.assertEqual(got["losses"], want["losses"], what)
     for i, (a, b) in enumerate(zip(got["params"], want["params"], strict=True)):
       np.testing.assert_array_equal(a, b, err_msg=f"{what}: params leaf {i}")
     return off
@@ -4885,6 +4898,15 @@ class MultiController(unittest.TestCase):
     with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
       dsp.make_parser().parse_args(["--profile-chips", "0"])
 
+  def test_profile_sparsecores_default_is_left_to_profiling(self):
+    """--profile-sparsecores unset is SPARSECORE_TRIM's one SparseCore a chip, the trace as before; all traces every
+    one; fewer than one stops at argparse."""
+    self.assertIsNone(dsp.make_parser().parse_args([]).profile_sparsecores)
+    self.assertEqual(dsp.make_parser().parse_args(["--profile-sparsecores", "all"]).profile_sparsecores, "all")
+    self.assertEqual(dsp.make_parser().parse_args(["--profile-sparsecores", "2"]).profile_sparsecores, 2)
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      dsp.make_parser().parse_args(["--profile-sparsecores", "0"])
+
   def test_summary_marks_other_processes_stages(self):
     """A process resolves the collective flavours of its own stages; another
     process's stage it never probes (they are libtpu's rule from the
@@ -5266,7 +5288,8 @@ class Kernels(unittest.TestCase):
     kernel (megablox: tgmm's existing_out, interpreted here; ragged_dot: in
     fp32 before the rounding): the pair's gradients are two plain calls'
     (fp32: to rounding), with no add_any over the weight where those have
-    one."""
+    one.  A start of its own (dw0, the accumulator's block) beside acc is
+    refused by message: megablox's dW kernel takes one start."""
     G, K, N, M = 4, 128, 256, 512
     ks = jax.random.split(jax.random.key(1), 5)
     w = jax.random.normal(ks[0], (G, K, N), jnp.float32) * 0.1
@@ -5292,6 +5315,8 @@ class Kernels(unittest.TestCase):
             for a in (True, False)
         ]
         self.assertEqual([s.count(w.shape) for s in adds], [0, 1])
+    with self.assertRaisesRegex(ValueError, "^named_gmm dw0 with acc: megablox's dW kernel takes one start"):
+      ds_ep.named_gmm("a", TILE, True, x0, w, gs0, jnp.int32(0), impl="megablox", acc=True, dw0=jnp.zeros_like(w))
 
   def test_gmm_stacked(self):
     """named_gmm(stacked=(w, l)) reads block l of the stacked weight `w` in
@@ -6215,6 +6240,405 @@ class PipelineXlaKernels(unittest.TestCase):
     self.assertIn("(mean of 2, run-ahead)", log.getvalue())
 
 
+class SameRunUnclipped(unittest.TestCase):
+  """assert_same_run(regrouped, unclipped): two runs whose steps took no clip -- every gradient leaf, the loss, every
+  step's loss and params bit for bit; the stage sumsqs and the gradient norms, a regrouped sum's, to a relative 1e-6
+  (pathways_test.FsdpSlicesOnTpu's claim)."""
+
+  @staticmethod
+  def record(**over):
+    up = lambda x: float(np.nextafter(np.float32(x), np.float32(np.inf)))  # one float32 ulp more
+    out = dict(
+        grads=[("['w']", np.array([1.0, -2.0], np.float32))],
+        sumsq=[1.25, 2.5],
+        loss=3.0,
+        losses=[3.0, 2.875],
+        gnorms=[1.875, 1.75],
+        params=[np.array([0.5, 0.25], np.float32)],
+    )
+    for k, v in over.items():
+      out[k] = v(out[k], up)
+    return out
+
+  def test_what_it_holds(self):
+    base = self.record()
+    same = lambda got, **kw: assert_same_run(self, got, base, "unclipped", regrouped=True, unclipped=True, **kw)
+    # a regrouped sum's rounding: the sumsqs and the norms an ulp apart
+    same(self.record(sumsq=lambda v, up: [up(v[0]), v[1]], gnorms=lambda v, up: [up(v[0]), v[1]]))
+    nudged = lambda leaves, up: [np.nextafter(leaves[0], np.float32(np.inf))]
+    for what, over in (
+        ("a param an ulp apart", dict(params=nudged)),
+        ("a step's loss an ulp apart", dict(losses=lambda v, up: [v[0], up(v[1])])),
+        ("a sumsq 1e-5 apart", dict(sumsq=lambda v, up: [v[0] * (1 + 1e-5), v[1]])),
+        ("a gnorm 1e-5 apart", dict(gnorms=lambda v, up: [v[0], v[1] * (1 + 1e-5)])),
+        ("a gradient leaf an ulp apart", dict(grads=lambda v, up: [(v[0][0], np.nextafter(v[0][1], np.float32(9)))])),
+    ):
+      with self.subTest(what), self.assertRaises(AssertionError):
+        same(self.record(**over), near=("w",))
+    # regrouped alone holds the params to 1e-6, not bit for bit
+    assert_same_run(self, self.record(params=nudged), base, "regrouped", regrouped=True)
+
+
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2")
+class MaxInflightPrograms(unittest.TestCase):
+  """Pipeline max_inflight (--max-inflight-programs N): a stage's step program is issued only once fewer than N of the
+  programs issued on that stage before it are unfinished (`Pipeline._launch`; a thread of the stage's own counts them
+  finished, `_InflightWindows`), so a client that allocates a program's outputs when it issues it holds at most N
+  programs' outputs ahead of each stage's chips.  Each stage counts its own programs, and the step loop issues the
+  other stages' ops while one stage's window is full (`Pipeline._run_paced`).  The programs and the values are the
+  unbounded run's."""
+
+  @staticmethod
+  def launcher(n):
+    """A stand-in Pipeline for `_launch` alone, bound to max_inflight n."""
+    return types.SimpleNamespace(max_inflight=n, _inflight=None if n is None else dsp._InflightWindows())
+
+  @staticmethod
+  def prog(k, n_out=2):
+    """A program whose outputs are n_out arrays of k + i / 10 and one more of k."""
+    return lambda: ([jnp.full((2,), k + i / 10, jnp.float32) for i in range(n_out)], (jnp.full((1,), k, jnp.float32),))
+
+  @staticmethod
+  @contextlib.contextmanager
+  def gated():
+    """The windows' threads see program k's outputs ready (dsp._wait_ready, one wait for a list of outputs) only once
+    the test releases k -> g: g.waited, each wait's outputs' values, in the order the threads waited; g.release(k);
+    g.begun(k), whether a thread waits for k's outputs (within a minute); g.fail(k), k released with an error of its
+    own.  As jax.block_until_ready, a wait raises for an output taken (deleted) before it or while it waits."""
+    gates, begun = collections.defaultdict(threading.Event), collections.defaultdict(threading.Event)
+    waited, failed, lock = [], set(), threading.Lock()
+
+    def wait(xs):
+      if any(x.is_deleted() for x in xs):  # (taken by a later program: never to be waited for)
+        with lock:
+          waited.append("deleted")
+        raise RuntimeError("waited for a deleted array")
+      vs = tuple(round(float(np.asarray(x).reshape(-1)[0]), 4) for x in xs)
+      with lock:
+        waited.append(vs)
+      begun[int(vs[0])].set()
+      if not gates[int(vs[0])].wait(timeout=120):  # never released: the test fails on its own assertions, not hangs
+        raise TimeoutError(f"program {int(vs[0])} never released")
+      if int(vs[0]) in failed:
+        raise RuntimeError(f"program {int(vs[0])} failed")
+      if any(x.is_deleted() for x in xs):
+        raise RuntimeError("an array waited for was deleted meanwhile")
+
+    def fail(k):
+      failed.add(k)
+      gates[k].set()
+
+    with mock.patch.object(dsp, "_wait_ready", side_effect=wait):
+      yield types.SimpleNamespace(
+          waited=waited, release=lambda k: gates[k].set(), begun=lambda k: begun[k].wait(timeout=60), fail=fail
+      )
+
+  @staticmethod
+  def launch_in_thread(fake, s, prog):
+    """`_launch(fake, s, prog)` in a thread of its own (started), to see whether it is held back."""
+    t = threading.Thread(target=dsp.Pipeline._launch, args=(fake, s, prog), daemon=True)
+    t.start()
+    return t
+
+  @staticmethod
+  @contextlib.contextmanager
+  def stage_held(p, s, patience=120.0):
+    """Pipeline p's stage s held back until nothing else can go, whatever the machine's load: a program counted in s's
+    window is seen finished (its thread, through `_await_outputs`) only once the dispatch thread, about to wait
+    (`wait_until`), finds every program of the other windows finished -- so the step loop issues every op of the other
+    stages it can before s's next.  It reads the windows' tallies (`tallies`), not `unfinished`, the count under test,
+    and no program finished in `patience` seconds fails the test rather than hang it.  The windows drain inside."""
+    w, await_outputs, mine = p._inflight, dsp._await_outputs, f"mpmd-inflight-s{s}"
+    wait_until, release = w.wait_until, threading.Semaphore(0)  # (the windows' own wait, before the stand-in below)
+
+    def held(outs):
+      if threading.current_thread().name == mine:
+        release.acquire()
+      return await_outputs(outs)
+
+    def drained(issued, finished, but=None):
+      return all(n == finished.get(t, 0) for t, n in issued.items() if t != but)
+
+    def paced(cond, timeout=None):
+      del timeout  # (the dispatch thread's waits take none)
+      while True:
+        issued, finished = w.tallies()
+        if cond():
+          return True
+        seen = sum(finished.values())
+        if issued.get(s, 0) > finished.get(s, 0) and drained(issued, finished, but=s):
+          release.release()  # nothing else can finish: s's oldest may
+        if not wait_until(lambda seen=seen: cond() or w.finished() > seen, timeout=patience):
+          raise AssertionError(f"stage {s} held: nothing finished in {patience} s ({issued} issued, {finished})")
+
+    with (
+        mock.patch.object(w, "wait_until", side_effect=paced),
+        mock.patch.object(dsp, "_await_outputs", side_effect=held),
+    ):
+      yield
+      paced(lambda: drained(*w.tallies()))
+
+  def test_waits_for_the_oldest_first(self):
+    """Under N, a program is issued only once fewer than N of those issued on its stage before it are unfinished.  A
+    thread of the stage's own waits for each program's outputs in issue order, oldest first, in one wait a program
+    (through the IFRT proxy every wait is a round trip, and a program can have hundreds of outputs) -- not for those a
+    later program took (donated, here deleted): one whose outputs were all taken passes without a wait, and one taken
+    while the wait runs makes it again for the outputs left -- and counts it finished, or the dispatch loop raises
+    what its wait raised; a program's outputs (jax arrays, any nesting) are counted in as it is issued.  Unbounded,
+    nothing is counted and nothing waits."""
+    held = lambda t: t.join(0.3) or t.is_alive()
+    drained = lambda w: w.wait_until(lambda: w.unfinished(0) == 0, timeout=60)
+    with self.gated() as g:
+      fake = self.launcher(2)
+      w = fake._inflight
+      outs = [dsp.Pipeline._launch(fake, 0, self.prog(k)) for k in range(2)]  # issued at once: 0, then 1 unfinished
+      self.assertEqual((w.unfinished(0), len(outs[1])), (2, 2))  # (its outputs as prog returned them, a list)
+      t = self.launch_in_thread(fake, 0, self.prog(2))
+      self.assertTrue(held(t), "issued with 2 of its stage's programs unfinished")
+      g.release(1)  # the younger one: its stage's oldest is still unfinished
+      self.assertTrue(held(t), "issued before its stage's oldest program finished")
+      g.release(0)
+      t.join(60)
+      self.assertFalse(t.is_alive(), "held back once its stage's oldest finished")
+      g.release(2)
+      self.assertTrue(drained(w))
+      # one wait a program, for its three arrays, in issue order
+      self.assertEqual(g.waited, [(k, k + 0.1, k) for k in range(3)])
+      # outputs a later program took (deleted) are not waited for, and a program with none left passes; an output
+      # taken while the wait runs: the wait again, for the outputs left
+      g.waited.clear()
+      fake = self.launcher(3)
+      w = fake._inflight
+      a = dsp.Pipeline._launch(fake, 0, self.prog(20))  # its thread waits for 20, held: 21 and 22 wait behind it
+      b = dsp.Pipeline._launch(fake, 0, self.prog(21))
+      b[0][0].delete()
+      b[1][0].delete()
+      for x in jax.tree.leaves(dsp.Pipeline._launch(fake, 0, self.prog(22, n_out=1))):
+        x.delete()
+      self.assertTrue(g.begun(20), "no wait for program 20")
+      a[0][1].delete()  # while its wait runs
+      g.release(20)
+      g.release(21)
+      self.assertTrue(drained(w))
+      self.assertEqual(g.waited, [(20.0, 20.1, 20.0), (20.0, 20.0), (21.1,)])  # 21: its one output left; 22: none
+      # a program's own error, raised by its wait with no output taken: the dispatch loop raises it
+      fake = self.launcher(1)
+      w = fake._inflight
+      dsp.Pipeline._launch(fake, 0, self.prog(30))
+      g.fail(30)
+      with self.assertRaisesRegex(RuntimeError, "program 30 failed"):
+        drained(w)
+      with self.assertRaisesRegex(RuntimeError, "program 30 failed"):
+        dsp.Pipeline._launch(fake, 0, self.prog(31))
+    fake = self.launcher(None)
+    with self.gated() as g:
+      for k in range(4):
+        dsp.Pipeline._launch(fake, 0, self.prog(40 + k))
+      self.assertEqual((g.waited, fake._inflight), ([], None))
+
+  def test_each_stage_counts_its_own(self):
+    """Two stages' programs, each unfinished until released: under N = 1 a stage's program waits for its own stage's
+    unfinished one alone -- the other stage's, unfinished, neither holds it back nor is counted with it.  Counted
+    together, one count for every stage (as before 2026-12-07), stage 1's first program would wait for stage 0's."""
+    held = lambda t: t.join(0.3) or t.is_alive()
+    with self.gated() as g:
+      fake = self.launcher(1)
+      w = fake._inflight
+      dsp.Pipeline._launch(fake, 0, self.prog(0))  # stage 0: one unfinished
+      t1 = self.launch_in_thread(fake, 1, self.prog(10))
+      t1.join(30)
+      self.assertFalse(t1.is_alive(), "stage 1's first program waited for stage 0's")
+      self.assertEqual((w.unfinished(0), w.unfinished(1)), (1, 1))
+      t0 = self.launch_in_thread(fake, 0, self.prog(1))
+      t1 = self.launch_in_thread(fake, 1, self.prog(11))
+      self.assertTrue(held(t0) and held(t1), "issued with its stage's one program unfinished")
+      g.release(10)  # stage 1's: frees stage 1 alone
+      t1.join(60)
+      self.assertFalse(t1.is_alive(), "held back once its stage's program finished")
+      self.assertTrue(held(t0), "stage 0's program issued on stage 1's finish")
+      g.release(0)
+      t0.join(60)
+      self.assertFalse(t0.is_alive())
+      g.release(1)
+      g.release(11)
+      self.assertTrue(w.wait_until(lambda: (w.unfinished(0), w.unfinished(1)) == (0, 0), timeout=60))
+      # each stage's thread waited for its own programs, in issue order, one wait a program
+      self.assertEqual([v for v in g.waited if v[0] < 10], [(0, 0.1, 0), (1, 1.1, 1)])
+      self.assertEqual([v for v in g.waited if v[0] >= 10], [(10, 10.1, 10), (11, 11.1, 11)])
+
+  @testing.slow
+  def test_runs_as_unbounded(self):
+    """One microbatch loop and two steps (mode_run) under max_inflight 1 and 3 as unbounded, bit for bit, on two
+    stages of fsdp 2 x ep 2 (V=2, M=4, breadth with weights per visit: hosted gathers and reduce-scatters, the
+    update's gathers), and under 1 with the time plan and --fsdp-tie gap, --embed-bwd storage, --head-gather wait and
+    --rs-end all, whose step programs include the held head's gather (gather_held) and the moved end reduce
+    (reduce_final).  Every program goes through the bound under its own stage, the step's edge among them: `_launch`
+    is called once for each program `dispatches` counts -- a loop's ops, each stage's gather_held and reduce_final
+    where it has them, and each step's updates (mode_run: three loops, two updates a stage) -- each update,
+    gather_held and reduce_final program runs inside a `_launch` call for its stage, and every output a stage's thread
+    waits for (in one wait a program) is on that stage's devices; no program is issued with N of its stage's
+    unfinished, and each stage takes its ops in the order's order."""
+    scfg = tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False)
+    k = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+    fs = dict(fsdp_tie="gap", embed_bwd="storage", head_gather="wait", rs_end="all")
+    want = {"plain": mode_run(pipe(scfg, **k), 1, 2), "flags": mode_run(time_pipe(scfg, **fs, **k), 1, 2)}
+    wait = dsp._wait_ready
+    for what, n in (("plain", 1), ("plain", 3), ("flags", 1)):
+      with self.subTest(what, max_inflight=n):
+        p = pipe(scfg, max_inflight=n, **k) if what == "plain" else time_pipe(scfg, max_inflight=n, **fs, **k)
+        if what == "flags":
+          self.assertEqual((list(p.held), sorted(s for s, r in p.rs_end_plan.items() if r.moved)), ([3], [1]))
+        launch, handle, inside, edge = p._launch, p._handle, [None], collections.Counter()
+        seen, handled, waits = collections.defaultdict(list), [], []
+        devs = [set(m.devices.flat) for m in p.meshes]
+
+        def counted(s, prog, *args, launch=launch, seen=seen, inside=inside, p=p):
+          inside[0] = s
+          try:
+            out = launch(s, prog, *args)
+          finally:
+            inside[0] = None
+          seen[s].append(p._inflight.unfinished(s))
+          return out
+
+        def watched(kind, s, prog, edge=edge, inside=inside):
+          """prog, stage s's, its calls counted by (kind, whether a `_launch` call for stage s issued it)."""
+
+          def run(*args):
+            edge[(kind, inside[0] == s)] += 1
+            return prog(*args)
+
+          return run
+
+        def waiting(xs, waits=waits):
+          waits.append((threading.current_thread().name, set().union(*(x.sharding.device_set for x in xs))))
+          return wait(xs)
+
+        for s, st in enumerate(p.stages):  # the step's edge programs, each call watched
+          st.update_gather = watched("update", s, st.update_gather)
+          if st.gather_held is not None:
+            st.gather_held = watched("gather_held", s, st.gather_held)
+          st.reduce_final = lambda *a, rf=st.reduce_final, s=s: watched("reduce_final", s, rf(*a))
+        p._launch = counted
+        p._handle = lambda st, op, *a, handle=handle, handled=handled: handled.append(op) or handle(st, op, *a)
+        with mock.patch.object(dsp, "_wait_ready", side_effect=waiting):
+          got = mode_run(p, 1, 2)
+          p._inflight.wait_until(lambda: all(p._inflight.unfinished(s) == 0 for s in range(p.S)))
+        assert_same_run(self, got, want[what], f"{what}: max_inflight {n} vs unbounded")
+        held = sum(1 for st in p.stages if st.gather_held is not None)
+        final = sum(1 for f in p.final_slots if f)
+        if what == "flags":  # stage 1's held head and its moved end reduce among the step's edge programs
+          self.assertEqual((held, bool(p.final_slots[1])), (1, True), p.final_slots)
+        want_edge = {("update", True): 2 * p.S, ("gather_held", True): 3 * held, ("reduce_final", True): 3 * final}
+        self.assertEqual(dict(edge), {key: v for key, v in want_edge.items() if v})
+        self.assertEqual(sum(len(v) for v in seen.values()), 3 * p.dispatches()[0] - p.S, seen)  # 3 loops, 2 updates
+        self.assertEqual(sorted(seen), list(range(p.S)), seen)
+        for s, got_s in seen.items():
+          self.assertLessEqual(max(got_s), n, (s, got_s))
+        order = [p.ops()[j] for j in p.issue_order() if p.ops()[j].j - 1 not in p.fuse]
+        for s in range(p.S):  # each stage's ops in the order's order, in each of the three loops
+          self.assertEqual([p.op_name(o.j) for o in handled if o.s == s], [p.op_name(o.j) for o in order if o.s == s] * 3)
+        self.assertEqual({name for name, _ in waits}, {f"mpmd-inflight-s{s}" for s in range(p.S)})
+        for name, d in waits:
+          s = int(name.rsplit("s", 1)[1])
+          self.assertLessEqual(d, devs[s], f"stage {s}'s thread waited on devices {sorted(x.id for x in d)}")
+        p.close()
+
+  @testing.slow
+  def test_a_full_stage_holds_back_its_own_ops_alone(self):
+    """Under max_inflight 1 with stage 1's programs seen finished only once nothing else can go (`stage_held`: its
+    window full meanwhile), the step loop issues stage 0's ops wherever their inputs are filed: chunk 0's last forward
+    0F3 and chunk 2's first 2F0 (whose input 1F0 filed) go before 1F1, which the order issues ahead of both -- taking
+    the order's ops strictly in turn, the loop would wait for stage 1's 1F0 before anything after it.  Each stage takes
+    its ops in the order's order, and the loop's values are the unbounded loop's bit for bit."""
+    scfg = tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False)
+    k = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+    q = pipe(scfg, **k)
+    q.precompile(threads=16)
+    want = mode_run(q, 1, 2, steps=0)
+    p = pipe(scfg, max_inflight=1, **k)
+    p.precompile(threads=16)  # (as the command line runs a pipeline)
+    names = [p.op_name(j) for j in p.issue_order()]
+    self.assertLess(names.index("1F1"), min(names.index("0F3"), names.index("2F0")), names)
+    handle, handled = p._handle, []
+    p._handle = lambda st, op, *a: handled.append(p.op_name(op.j)) or handle(st, op, *a)
+    with self.stage_held(p, 1):
+      got = mode_run(p, 1, 2, steps=0)
+    assert_same_run(self, got, want, "max_inflight 1, stage 1 held, vs unbounded")
+    self.assertLess(handled.index("0F3"), handled.index("1F1"), handled)
+    self.assertLess(handled.index("2F0"), handled.index("1F1"), handled)
+    for s in range(p.S):
+      mine = [nm for nm in names if p.place[int(nm[0])] == s]
+      self.assertEqual([nm for nm in handled if p.place[int(nm[0])] == s], mine)
+    p.close()
+
+  @testing.slow
+  def test_zero_bubble_and_paired_orders(self):
+    """Two orders the breadth tests do not reach: zbh1 on three one-device stages -- I's, W's, and a stage's trailing
+    W, which the unbounded loop issues after every other op (`issue_order`) -- and interleaved 1F1B with its steady
+    state paired on two (pair_stages 'all'), whose F&B pairs go as one program.  Under a bound no stage's window
+    reaches, the step loop issues the unbounded loop's order op for op.  Under max_inflight 1 with the last stage held
+    back until nothing else can go (`stage_held`), a later op of the other stages goes ahead of its next, each only once
+    its input is filed -- an I's cotangent (zbh1's 1I1 waits for 2F1, held), both halves' of a pair (stage 0's 2F2 &
+    0B0 waits for stage 1's pair 1F2 & 1B0, held) -- and each stage takes its ops in the order's order.  The values are
+    the unbounded loop's bit for bit."""
+    pairs = dict(n_micro=8, global_batch=16, schedule="interleaved", pair_stages="all", pair_gain=10.0)
+    orders = {
+        "zbh1": lambda **kw: zb_pipe(tiny_xla(layers=3, fsdp=1, ep=1), "zbh1", n_stages=3, n_micro=3, **kw),
+        "interleaved pairs": lambda **kw: pipe(tiny_xla(layers=4, fsdp=1, ep=1), **pairs, **kw),
+    }
+    for name, make in orders.items():
+      want = mode_run(make(), 0, 0, steps=0)
+      for n in (1, 1000):
+        with self.subTest(name, max_inflight=n):
+          p = make(max_inflight=n)
+          ops = p.ops()
+          units = [p.op_name(j) for j in p.issue_order() if j - 1 not in p.fuse]  # a pair's second goes with its first
+          if name == "zbh1":  # a trailing W the order puts ahead of another stage's op, issued after it
+            self.assertTrue({o.kind for o in ops} >= {"I", "W"} and p.trailing_ws(), [p.op_name(o.j) for o in ops])
+            self.assertNotEqual(p.issue_order(), [o.j for o in ops])
+          else:
+            self.assertTrue(p.fuse)
+          handle, handled = p._handle, []
+          p._handle = lambda st, op, *a, p=p, handle=handle, handled=handled: (
+              handled.append(p.op_name(op.j)) or handle(st, op, *a)
+          )
+          hold = self.stage_held(p, p.S - 1) if n == 1 else contextlib.nullcontext()
+          with hold:
+            got = mode_run(p, 0, 0, steps=0)
+          p._inflight.wait_until(lambda p=p: all(p._inflight.unfinished(s) == 0 for s in range(p.S)))  # (drained)
+          assert_same_run(self, got, want, f"{name} under max_inflight {n} vs unbounded")
+          if n == 1:  # the last stage's op held back, later ops of the others went ahead of it; the waiting one did not
+            held, waiting = ("2F1", "1I1") if name == "zbh1" else ("1F2", "2F2")
+            ahead = [nm for nm in units[units.index(held) + 1 :] if handled.index(nm) < handled.index(held)]
+            self.assertTrue(ahead, handled)
+            self.assertLess(handled.index(held), handled.index(waiting), handled)
+          else:  # no window fills: the unbounded loop's order
+            self.assertEqual(handled, units)
+          for s in range(p.S):
+            on = lambda names, s=s, p=p: [nm for nm in names if p.place[int(nm[0])] == s]
+            self.assertEqual(on(handled), on(units), s)
+          p.close()
+      jax.clear_caches()  # the compiled programs of the order's pipelines: XLA:CPU maps each executable's code
+      gc.collect()
+
+  def test_refusals(self):
+    """max_inflight is None or an int >= 1, refused otherwise, and under multi-controller JAX; the command line's
+    --max-inflight-programs reaches the Pipeline (default: none) and main refuses a value below 1."""
+    scfg, k = tiny_xla(layers=4), dict(n_micro=4, global_batch=16)
+    for bad in (0, -1, 2.0, "2", True):
+      with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "max_inflight must be None or an int >= 1"):
+        pipe(scfg, max_inflight=bad, **k)
+    with mock.patch.object(dsp.pathways, "multi_controller", return_value=True):
+      with self.assertRaisesRegex(ValueError, "not built for multi-controller JAX"):
+        pipe(scfg, max_inflight=2, **k)
+    ap = dsp.make_parser()
+    self.assertIsNone(dsp.build(ap.parse_args(TINY_ARGS)).max_inflight)
+    self.assertEqual(dsp.build(ap.parse_args(TINY_ARGS + ["--max-inflight-programs", "4"])).max_inflight, 4)
+    with self.assertRaisesRegex(SystemExit, "--max-inflight-programs must be >= 1"):
+      dsp.main(TINY_ARGS + ["--max-inflight-programs", "0"])
+
+
 @pytest.mark.scheduled_only
 @testing.needs_devices(4)
 class ExplicitSharding(unittest.TestCase):
@@ -6497,35 +6921,711 @@ class ReduceAxes(unittest.TestCase):
 
 def check_repeat_plan(t, p):
   """fsdp_scope 'repeat''s plan, walked op by op on every stage: each op finds
-  its chunk's weights whole; a gather delivers every leaf of its chunk once,
-  inside a visit of another chunk; the weights go after their visit's last
-  op, and by the stage's last op all of them -> per stage, the most chunks
-  whose weights (whole or arriving) it holds at once."""
+  its chunk's weights whole -- but the leaves it reads in place (embed_bwd
+  'storage': chunk 0's table, for its backward visit), which no gather may
+  have delivered; a gather delivers every leaf of its chunk once, inside a
+  visit of another chunk, but those the update holds for the chunk's visit
+  (head_gather 'update': the fused last chunk's head, there from the step's
+  start, on its stage only); the weights go after their visit's last op, and
+  by the stage's last op all of them -> per stage, the most chunks whose
+  weights (whole or arriving) it holds at once."""
   C, order, place = p.C, p.order, p.place
   tag = f"{p.schedule_name} S={p.S} V={p.V} M={p.M}"
   last_of_visit = {js[-1] for vs in p.visits for _, js in vs}
   t.assertLessEqual(set(p.release_at), last_of_visit, tag)
+  pieces = getattr(p, "pf_pieces", {})  # fsdp_pieces 'time': a leaf may arrive in slices, over several hosts
+  reads, table = getattr(p, "table_reads", frozenset()), getattr(p, "table_leaf", None)
+  t.assertTrue(all(order[j][:2] == (0, "B") for j in reads), (tag, "the table read in place off chunk 0's backward"))
+  held = getattr(p, "held", {})
+  for c, ids in held.items():
+    t.assertNotIn(p.slot[c], p.gather_slots[place[c]], (tag, c, "held leaves of a chunk the update gathers whole"))
+    t.assertNotEqual(place[c], place[0], (tag, c, "leaves held on chunk 0's stage"))
   peaks = []
   for s in range(p.S):
     have = {p.stage_chunks[s][i].index: set(range(p.n_leaves[p.stage_chunks[s][i].index])) for i in p.gather_slots[s]}
+    have.update((c, set(ids)) for c, ids in held.items() if place[c] == s)
+    part = {}  # chunk -> {leaf: [(start, stop)] of its slices arrived so far}
     peak = len(have)
     for j, (c, k, m) in enumerate(order):
       if place[c] != s or (c == C - 1 and k == "B"):
         continue
-      t.assertEqual(have.get(c), set(range(p.n_leaves[c])), (tag, p.op_name(j), "weights not whole"))
+      mine = {table} if j in reads else set()
+      t.assertTrue(have.get(c, set()).isdisjoint(mine), (tag, p.op_name(j), "a leaf gathered and read in place"))
+      t.assertEqual(have.get(c, set()) | mine, set(range(p.n_leaves[c])), (tag, p.op_name(j), "weights not whole"))
+      t.assertFalse(part.get(c), (tag, p.op_name(j), "a leaf's slices still arriving"))
       if j in p.pf:
         b, g = p.pf[j]
+        if j in pieces:
+          b2, pcs = pieces[j]
+          t.assertEqual((b2, tuple(g)), (b, tuple(sorted({x.leaf for x in pcs}))), (tag, p.op_name(j)))
+          g = whole_leaves(t, p, b, pcs, part.setdefault(b, {}), (tag, p.op_name(j)))
         t.assertNotEqual(b, c, (tag, p.op_name(j)))
         t.assertTrue(set(g).isdisjoint(have.get(b, ())), (tag, p.op_name(j), "a leaf gathered twice"))
         t.assertTrue(set(g).isdisjoint(getattr(p, "direct", {}).get(b, ())), (tag, p.op_name(j), "read in place"))
         t.assertLessEqual(p.pf_n[j], p.pf_split, tag)
-        have.setdefault(b, set(getattr(p, "direct", {}).get(b, ()))).update(g)
+        have.setdefault(b, set()).update(getattr(p, "direct", {}).get(b, ()), g)
       peak = max(peak, len(have))
       for b in p.release_at.get(j, ()):
         del have[b]
     t.assertEqual(have, {}, (tag, s))
     peaks.append(peak)
   return peaks
+
+
+def whole_leaves(t, p, b, pcs, got, tag):
+  """The leaves of chunk b that one host's pieces `pcs` (fsdp_pieces 'time', ds_ep.Piece) complete; `got`
+  ({leaf: [(start, stop)]}) the leaf's slices that arrived before them in this collective, updated.  A whole piece
+  completes its leaf at once.  A slice lies on its leaf's slicing dimension (ds_ep.fsdp_slicing), one of its `count`
+  equal slices of whole units, and arrives in order: piece p is the p-th slice and comes after pieces 0 .. p-1 (in
+  host order, so no two overlap); the leaf completes with its last."""
+  ch = p.chunks[b]
+  shapes = jax.tree.leaves(ds_ep.chunk_shapes(p.scfg, ch), is_leaf=ds_ep._is_shape)
+  ss = jax.tree.leaves(ds_ep.chunk_storage_specs(ch), is_leaf=ds_ep._is_spec)
+  cs = jax.tree.leaves(ds_ep.chunk_compute_specs(ch), is_leaf=ds_ep._is_spec)
+  done = set()
+  for x in pcs:
+    if x.whole:
+      t.assertNotIn(x.leaf, got, tag)
+      t.assertEqual((x.start, x.stop, x.index, x.count), (None, None, 0, 1), tag)
+      done.add(x.leaf)
+      continue
+    dim, n, unit = ds_ep.fsdp_slicing(shapes[x.leaf], ss[x.leaf], cs[x.leaf])
+    iv = got.setdefault(x.leaf, [])
+    w = n // x.count
+    t.assertEqual((x.dim, n % x.count, w % unit), (dim, 0, 0), (tag, x))
+    t.assertEqual((x.index, x.start, x.stop), (len(iv), len(iv) * w, (len(iv) + 1) * w), (tag, x, "out of order"))
+    iv.append((x.start, x.stop))
+    if len(iv) == x.count:
+      done.add(x.leaf)
+      del got[x.leaf]
+  return done
+
+
+def check_fsdp_cut(t, cut, leaves, tag, fixed=0.0):
+  """One collective of a time-balanced plan (a Pipeline.fsdp_cuts FsdpCut) against the leaves it cuts
+  ([(leaf id, cost, slicing)], ds_ep.fsdp_leaf_costs') and the cost model's fixed cost a collective: its hosts in
+  execution order (order indices ascending: piece 0 of a reduce-scatter starts its staging buffer before the hosts
+  that continue it); every leaf once, whole or in all its slices, each slice of whole units of its slicing dimension,
+  piece p the p-th slice in host order; a leaf cut k ways on min(k, hosts) hosts and on none more than ceil(k / hosts)
+  times (a serialized gather puts every piece on one host), nor cut at all over one host; a whole leaf's piece costs
+  the leaf's cost, a cut leaf's share of it less `fixed` a piece, plus `fixed` on each host's first (its consecutive
+  slices are one run, one collective); and a host's load is its pieces' sum."""
+  n = len(cut.hosts)
+  t.assertEqual(list(cut.hosts), sorted(cut.hosts), (tag, "hosts out of execution order"))
+  cost = {i: c for i, c, _ in leaves}
+  sl = {i: s for i, _, s in leaves}
+  seen = collections.defaultdict(list)  # leaf -> [(host position, piece)] in host order
+  for h, (pcs, pms, load) in enumerate(zip(cut.pieces, cut.piece_ms, cut.ms)):
+    t.assertTrue(pcs, (tag, "a host with no piece"))
+    t.assertAlmostEqual(sum(pms), load, delta=1e-9 * max(1.0, load), msg=tag)
+    for x, pc in zip(pcs, pms):
+      seen[x.leaf].append((h, x, pc))
+  t.assertEqual(sorted(seen), sorted(cost), (tag, "every leaf once"))
+  for i, got in seen.items():
+    k = got[0][1].count
+    t.assertEqual(len(got), k, (tag, i))
+    if k == 1:
+      t.assertTrue(got[0][1].whole, (tag, i))
+      t.assertAlmostEqual(got[0][2], cost[i], delta=1e-9 * max(1.0, cost[i]), msg=(tag, i))
+      continue
+    t.assertGreater(n, 1, (tag, i, "a leaf cut over one host"))
+    dim, ext, unit = sl[i]
+    w = ext // k
+    t.assertEqual((ext % k, w % unit), (0, 0), (tag, i))
+    t.assertEqual(
+        [(x.dim, x.index, x.start, x.stop) for _, x, _ in got], [(dim, q, q * w, (q + 1) * w) for q in range(k)]
+    )
+    hosts = collections.Counter(h for h, _, _ in got)
+    t.assertGreaterEqual(len(hosts), min(k, n), (tag, i, "pieces of a leaf on too few hosts"))
+    t.assertLessEqual(max(hosts.values()), -(-k // n), (tag, i, "too many pieces of a leaf on one host"))
+    share = (cost[i] - fixed) / k
+    want = [share + (fixed if q == 0 or got[q - 1][0] != h else 0.0) for q, (h, _, _) in enumerate(got)]
+    for (_, x, pc), y in zip(got, want):
+      t.assertAlmostEqual(pc, y, delta=1e-9 * max(1.0, y), msg=(tag, i, x, "one fixed cost a run"))
+
+
+def raw_cut(per, load, caps, kind="G", chunk=0):
+  """ds_ep.fsdp_pieces' output as a Pipeline.fsdp_cuts FsdpCut over hosts 0, 1, ... (those that carry a piece), for
+  check_fsdp_cut."""
+  used = [h for h in range(len(per)) if per[h]]
+  return dsp.FsdpCut(
+      kind,
+      chunk,
+      tuple(used),
+      tuple(tuple(p for p, _ in per[h]) for h in used),
+      tuple(load[h] for h in used),
+      tuple(caps[h] for h in used),
+      tuple(tuple(x for _, x in per[h]) for h in used),
+  )
+
+
+# Qwen3.8's leaves as the fsdp2-ep2 shape's chunk 3 gathers them (ds_ep_qwen_test.FSDP_ARMS: fsdp 2 x ep 2 over two
+# TPU7x chips, --layout slices, 64 experts): (leaf, ms, slicing) as ds_ep.fsdp_leaf_costs prices them under
+# FSDP_COST_TPU7X -- the head over the stage (4 devices, 2 chips: 3051 MB at 120 GB/s), three routed-expert stacks over
+# the 'fsdp' pair across chips (537 MB at 41 GB/s), the query, the out projection, three shared-expert leaves and a
+# norm scale with nothing to gather.
+FSDP2_EP2_C3 = [
+    (17, 3051.0 / 120 + 0.15, (1, 248320, 128)),
+    (9, 536.9 / 41 + 0.15, (3, 2048, 128)),
+    (10, 536.9 / 41 + 0.15, (3, 2048, 128)),
+    (11, 536.9 / 41 + 0.15, (2, 2048, 16)),
+    (4, 402.7 / 120 + 0.15, (2, 64, 16)),
+    (3, 201.3 / 120 + 0.15, (1, 16384, 16)),
+    (12, 25.2 / 120 + 0.15, (2, 2048, 128)),
+    (13, 25.2 / 120 + 0.15, (2, 2048, 128)),
+    (14, 25.2 / 120 + 0.15, (1, 2048, 16)),
+    (0, 0.0, (0, 8192, 128)),
+]
+
+
+class FsdpPiecesUnit(unittest.TestCase):
+  """The time-balanced FSDP plan's parts, nothing built: where a leaf may be cut (ds_ep.fsdp_slicing), what a
+  collective costs (ds_ep.FSDP_COST_TPU7X), and how a collective's leaves are cut and packed (ds_ep.fsdp_pieces)."""
+
+  def test_slicing(self):
+    FE = ds_ep.FE
+    cases = [
+        # the head [8192, 248320]: stored over its embed dim, the vocabulary dim untouched, minor: units of 128
+        ((8192, 248320), P(FE, None), P(None, None), (1, 248320, 128)),
+        # the table [248320, 8192]: stored over its minor dim; the vocabulary dim second-minor, units of 16
+        ((248320, 8192), P(None, FE), P(None, None), (0, 248320, 16)),
+        # a routed stack [1, X, D, F]: the expert dim sharded in storage and compute alike is never cut (its slices
+        # would be offsets into each device's own experts), the layer axis of one cannot be: F, minor
+        ((1, 64, 8192, 2048), P(None, "expert", "fsdp", None), P(None, "expert", None, None), (3, 2048, 128)),
+        ((1, 64, 2048, 8192), P(None, "expert", None, "fsdp"), P(None, "expert", None, None), (2, 2048, 16)),
+        # out_proj [1, 16384, D] stored over its output dim: its input dim, the outermost unsharded one
+        ((1, 16384, 8192), P(None, None, FE), P(None, None, None), (1, 16384, 16)),
+        # the query [1, D, 64 heads, 512]: the heads, not the minor dim (outermost first)
+        ((1, 8192, 64, 512), P(None, FE, None, None), P(None, None, None, None), (2, 64, 16)),
+        # the router [1, D, 64]: 64 is less than two units of the minor dim
+        ((1, 8192, 64), P(None, "fsdp", None), P(None, None, None), None),
+    ]
+    for shape, st, cp, want in cases:
+      self.assertEqual(ds_ep.fsdp_slicing(shape, st, cp), want, (shape, st))
+    self.assertEqual(ds_ep.fsdp_piece_counts(248320, 128)[:6], [2, 4, 5, 10, 20, 97])
+    self.assertEqual(ds_ep.fsdp_piece_counts(2048, 128), [2, 4, 8, 16])
+
+  def test_tpu7x_model(self):
+    m = ds_ep.FSDP_COST_TPU7X
+    # measured keys: (devices, chips the group spans)
+    self.assertEqual(
+        [m.rate("G", 2, 2), m.rate("R", 4, 2), m.rate("G", 2, 1)], [(41.0, (2, 2)), (100.0, (4, 2)), (85.0, (2, 1))]
+    )
+    # an unmeasured key takes the nearest measured one, on one chip or across chips as it is: a 16-device group over 8
+    # chips is priced as the 8 over 4, an on-chip pair of a larger mesh as the measured on-chip pair
+    self.assertEqual((m.rate("G", 16, 8)[1], m.rate("R", 4, 1)[1]), ((8, 4), (2, 1)))
+    self.assertEqual([m.window(k) for k in "FABIW"], [6.3, 4.6, 6.2, 6.2, 6.2])
+    self.assertEqual([m.window(k, pathways=True) for k in "FAB"], [6.5, 4.5, 6.3])
+    self.assertIsNone(ds_ep.FSDP_COST_BYTES.window("F"))
+    self.assertFalse(ds_ep.FSDP_COST_BYTES.timed)
+
+  def test_cut_and_packed(self):
+    """fsdp2-ep2's chunk 3 gather over its 8 forward hosts, every host to carry at most 0.85 x 6.3 ms: it does not fit
+    (74.5 ms), so every leaf over the cap is cut finer than it and the hosts are balanced -- the head 5 ways (k=5 is
+    the fewest of 248320's counts of 128-wide slices under the cap), each routed stack 4 ways (3 does not divide 16
+    units); the plan's checks (check_fsdp_cut) hold."""
+    caps = [0.85 * 6.3] * 8
+    per, load = ds_ep.fsdp_pieces(FSDP2_EP2_C3, caps, fixed=0.15)
+    cut = raw_cut(per, load, caps)
+    check_fsdp_cut(self, cut, FSDP2_EP2_C3, "fsdp2-ep2 c3", 0.15)
+    k = {x.leaf: x.count for pcs in cut.pieces for x in pcs}
+    self.assertEqual((k[17], k[9], k[10], k[11], k[4], k[0]), (5, 4, 4, 4, 1, 1))
+    for pcs, pms in zip(cut.pieces, cut.piece_ms):
+      for x, pc in zip(pcs, pms):
+        self.assertLessEqual(pc, caps[0] + 1e-9, x)  # no piece over a host's cap
+    self.assertAlmostEqual(sum(load), sum(c for _, c, _ in FSDP2_EP2_C3) + 0.15 * (4 + 3 * 3), places=6)
+    # balanced as a greedy packing is: no host over the mean by more than its largest piece (9.31 ms a host)
+    self.assertLessEqual(max(load), sum(load) / 8 + max(max(pms) for pms in cut.piece_ms) + 1e-9)
+
+  def test_fewest_pieces_where_the_hosts_fit(self):
+    # 10 ms of leaves over 4 hosts of 4.5: no leaf over the cap, so none is cut ...
+    leaves = [(0, 4.0, (0, 1024, 16)), (1, 3.0, (0, 1024, 16)), (2, 2.0, None), (3, 1.0, None)]
+    per, load = ds_ep.fsdp_pieces(leaves, [4.5] * 4, fixed=0.15)
+    self.assertTrue(all(x.whole for pcs in per for x, _ in pcs))
+    self.assertLessEqual(max(load), 4.5)
+    # ... and where a host overflows though the total fits (whole: 4.0 | 3.0 + 1.9 over two hosts of 4.5), the cut is
+    # refined, keeping the plan that runs least over the caps: the 768-row leaf in 3 (4.0 + 1.33 | 1.9 + 2.67, 0.07 ms
+    # over), not in 2 (5.0 | 3.9) nor any finer (4 and 6 slices end 5.0 | 3.9 again: a cut leaf's pieces split
+    # evenly over the hosts)
+    leaves = [(0, 4.0, (0, 768, 16)), (1, 3.0, None), (2, 1.9, None)]
+    caps = [4.5] * 2
+    per, load = ds_ep.fsdp_pieces(leaves, caps)
+    check_fsdp_cut(self, raw_cut(per, load, caps), leaves, "refined")
+    self.assertEqual({x.leaf: x.count for pcs in per for x, _ in pcs}, {0: 3, 1: 1, 2: 1})
+    self.assertAlmostEqual(max(load), 1.9 + 8 / 3, places=9)
+    # the bytes model (no window): about equal bytes a host, a leaf over total / hosts cut (into 2 here)
+    per, load = ds_ep.fsdp_pieces([(0, 400.0, (1, 4096, 128)), (1, 200.0, None), (2, 200.0, None)], [None] * 4)
+    self.assertEqual(([round(x) for x in load], per[0][0][0].count), ([200, 200, 200, 200], 2))
+
+  def test_a_run_of_slices_is_one_collective_and_one_host_cuts_nothing(self):
+    # a leaf cut 4 ways over 3 hosts: the host holding two of its slices runs them as one collective -- one fixed cost
+    # in its load, one run in its labels; over one host nothing is cut (it would run every slice as one collective)
+    leaves = [(0, 24.0, (1, 512, 128)), (1, 7.0, None), (2, 3.0, None)]
+    caps = [0.85 * 6.2] * 3
+    per, load = ds_ep.fsdp_pieces(leaves, caps, fixed=0.15)
+    check_fsdp_cut(self, raw_cut(per, load, caps), leaves, "4 over 3", 0.15)
+    self.assertEqual(
+        [ds_ep.run_labels([x for x, _ in pcs]) for pcs in per], [["0:0/4", "1"], ["0:1-2/4"], ["0:3/4", "2"]]
+    )
+    self.assertAlmostEqual(load[1], 2 * (24.0 - 0.15) / 4 + 0.15, places=9)
+    self.assertAlmostEqual(sum(load), 34.0 + 0.15 * 2, places=9)  # 3 runs of the leaf: 2 fixed costs more than whole
+    per, load = ds_ep.fsdp_pieces(leaves, caps[:1], fixed=0.15)
+    self.assertEqual(([x.label() for x, _ in per[0]], load), (["0", "1", "2"], [34.0]))
+
+  def test_leaves_with_nothing_to_move_spread_by_size(self):
+    # A reduce-scatter at fsdp 1: the routed stacks have nothing to reduce over (cost 0) -- the host that takes one
+    # turns its 1 GiB accumulator into its gradient.  They go by size over the hosts the costed pieces took, largest
+    # first, each into the host holding the least of them (the earliest on a tie), as leaf_groups spreads whole
+    # leaves -- not all into the least-loaded host, where every such accumulator and gradient would be live at once.
+    # A gather's go into the last of those hosts (zero_to 'last': each makes a compute copy, live from its host to the
+    # visit's end).  No host is added for them alone.
+    zero = [(0, 0.0, None), (2, 0.0, (3, 2048, 128)), (3, 0.0, (2, 2048, 16)), (5, 0.0, None)]
+    sizes = {0: 8192, 1: 1 << 24, 2: 1 << 28, 3: 1 << 28, 4: 1 << 24, 5: 1 << 27, 6: 1 << 24, 7: 1 << 24}
+    caps = [5.0] * 4
+    for costed, spread, last in (
+        ([(1, 5.0, None), (4, 3.0, None), (6, 2.0, None), (7, 1.0, None)], {2: 0, 3: 1, 5: 2, 0: 3}, 3),
+        ([(1, 5.0, None), (4, 3.0, None)], {2: 0, 3: 1, 5: 0, 0: 1}, 1),  # two hosts taken: no other gets one
+    ):
+      leaves = costed + zero
+      per, load = ds_ep.fsdp_pieces(leaves, caps, fixed=0.15, sizes=sizes)
+      check_fsdp_cut(self, raw_cut(per, load, caps), leaves, ("cost 0", len(costed)), 0.15)
+      where = {x.leaf: h for h, pcs in enumerate(per) for x, _ in pcs}
+      self.assertEqual({i: where[i] for i, _, _ in zero}, spread)
+      self.assertEqual(load, [5.0, 3.0, 2.0, 1.0][: len(costed)] + [0.0] * (4 - len(costed)))
+      per, _ = ds_ep.fsdp_pieces(leaves, caps, fixed=0.15, sizes=sizes, zero_to="last")
+      self.assertEqual(
+          {x.leaf: h for h, pcs in enumerate(per) for x, _ in pcs if x.leaf in spread}, dict.fromkeys(spread, last)
+      )
+    per, _ = ds_ep.fsdp_pieces(zero, caps)  # nothing costed: every host; no sizes, a leaf apiece
+    self.assertEqual({x.leaf: h for h, pcs in enumerate(per) for x, _ in pcs}, {0: 0, 2: 1, 3: 2, 5: 3})
+    with self.assertRaisesRegex(ValueError, "zero_to must be 'spread' or 'last'"):
+      ds_ep.fsdp_pieces(zero, caps, zero_to="first")
+
+  def test_a_cut_leaf_spreads_over_the_hosts(self):
+    # a leaf cut into more pieces than there are hosts sits on every host, on none more than ceil(k / hosts) times;
+    # into fewer, on as many hosts as pieces -- whatever else the hosts carry
+    for n, k in ((3, 4), (4, 4), (8, 5), (7, 10)):
+      ext = 128 * k
+      leaves = [(0, 6.0 * k, (1, ext, 128)), (1, 7.0, None), (2, 3.0, None)]
+      caps = [0.85 * 6.2] * n
+      per, load = ds_ep.fsdp_pieces(leaves, caps, fixed=0.15)
+      check_fsdp_cut(self, raw_cut(per, load, caps), leaves, (n, k), 0.15)
+
+  def test_an_overloaded_collective_keeps_its_first_cut(self):
+    """A collective its hosts cannot hold (3.35 ms over 3 hosts of 1) keeps the cut its first threshold makes -- the
+    cuttable leaf in 4, 1.55 / 1.2 / 0.6 ms a host -- though a finer cut would run the hosts less over their caps (in
+    8: 1.55 / 0.9 / 0.9): what such a host hides depends on the mix of its collectives, which the caps do not price,
+    and on TPU7x a finer, balanced cut of fsdp2-ep2's chunk 3 gather exposed more than its first cut (ds_ep's comment on
+    FSDP_COST_TPU7X_RAW)."""
+    leaves = [(0, 2.4, (1, 1024, 128)), (1, 0.95, None)]
+    caps = [1.0] * 3
+    per, load = ds_ep.fsdp_pieces(leaves, caps)
+    check_fsdp_cut(self, raw_cut(per, load, caps), leaves, "first cut")
+    self.assertEqual([ds_ep.run_labels([x for x, _ in pcs]) for pcs in per], [["0:0/4", "1"], ["0:1-2/4"], ["0:3/4"]])
+    self.assertEqual([round(x, 9) for x in load], [1.55, 1.2, 0.6])
+
+  def test_tpu7x_raw_model(self):
+    """The refit on a trace's raw scale (ds_ep.FSDP_COST_TPU7X_RAW, 'tpu7x-raw'): its rates at the measured keys; one
+    window a host kind for either collective (an I's and a W's are a backward's); the tied fused last chunk's window
+    (`tie_window`), for its gathers, under McJAX alone (under Pathways it is not measured: the untied one), and no
+    other host kind's.
+    'tpu7x' keeps its numbers, and has no tie window.  A whole routed stack of fsdp2-ep2 (537 MB received a device over
+    the 'fsdp' pair across chips) fits the tied window's cap -- it hid there in full on TPU7x."""
+    m = ds_ep.FSDP_COST_TPU7X_RAW
+    self.assertEqual(ds_ep.FSDP_COST_MODELS["tpu7x-raw"], m)
+    got = [m.rate("G", 2, 2), m.rate("G", 4, 2), m.rate("R", 2, 2), m.rate("R", 4, 2), m.rate("G", 2, 1)]
+    self.assertEqual(got, [(46.0, (2, 2)), (138.0, (4, 2)), (48.5, (2, 2)), (112.0, (4, 2)), (450.0, (2, 1))])
+    self.assertEqual([m.window(k) for k in "FABIW"], [4.7, 4.45, 4.85, 4.85, 4.85])
+    self.assertEqual([m.window(k, kind="R") for k in "BIW"], [4.85, 4.85, 4.85])
+    self.assertEqual([m.window(k, pathways=True, kind="R") for k in "FB"], [4.7, 4.85])
+    tied = [m.window("A", tied=True), m.window("A", pathways=True, tied=True), m.window("F", tied=True)]
+    self.assertEqual(tied + [m.window("A", kind="R", tied=True)], [14.0, 4.45, 4.7, 4.45])
+    # the tie window alone (a program's: Pipeline.fsdp_window does not scale it by the chunk's layers), None where the
+    # model has none: under Pathways, for a reduce-scatter, for another host kind, and in 'tpu7x'
+    got = [m.tie_window("A"), m.tie_window("A", pathways=True), m.tie_window("A", kind="R"), m.tie_window("B")]
+    self.assertEqual(got + [ds_ep.FSDP_COST_TPU7X.tie_window("A")], [14.0, None, None, None, None])
+    self.assertEqual((m.fixed_ms, m.timed), (0.1, True))
+    o = ds_ep.FSDP_COST_TPU7X
+    self.assertEqual((o.window("A", tied=True), o.window("B", kind="R")), (4.6, 6.2))
+    self.assertIsNone(ds_ep.FSDP_COST_BYTES.window("A", tied=True))
+    self.assertLessEqual(536.9 / 46.0 + m.fixed_ms, 0.85 * m.window("A", tied=True))
+
+
+@testing.needs_devices(8, "two stages of tiny's fsdp 2 x ep 2")
+class FsdpPiecesRefusals(unittest.TestCase):
+  """--fsdp-pieces time refuses by message what its pieces have no program for (DeepSeek's cases; the Qwen ones are
+  ds_ep_qwen_test.QwenFsdpPiecesPlan.test_refusals)."""
+
+  def test_stash_and_lineage(self):
+    for why, scfg, kw in (
+        ("stash 'lite' / modes (hosts in stash mode)", tiny(layers=4), dict(stash="lite", schedule="stash")),
+        ("batch split on Lineage's layers", lineage_scfg(), dict(schedule="breadth")),
+    ):
+      with (
+          self.subTest(why=why),
+          self.assertRaisesRegex(ValueError, "fsdp_pieces 'time' cannot plan with: .*" + re.escape(why)),
+      ):
+        pipe(scfg, fsdp_pieces="time", global_batch=16, **kw)
+
+
+# A timed cost model at the tiny fixtures' sizes, for the time-balanced plan's runs: 1 GB/s whatever the group, so a
+# collective's ms are the MB a device moves (ds_ep.fsdp_leaf_costs), no fixed cost, and windows of 0.25 ms a layer --
+# far below a tiny chunk's 3-4 MB a gather, so every leaf over the cap is cut as finely as it needs.  On tiny Qwen at
+# fsdp 2 x ep 2, M=4: in_proj_qkvz in 9 (runs of 2 and 3 slices in a host, hosts of middle slices only), the routed
+# stacks in 2 (wi, the minor dim) and 4 (wo), out_proj, the head and the table in 2 -- dims 0 to 3, the routed
+# stacks' accumulators partial over 'fsdp' alone; the TPU plans' classes at the fixture's widths.
+TINY_FSDP_COST = ds_ep.FsdpCostModel(
+    name="tiny",
+    ag={(2, 2): 1.0, (4, 4): 1.0},
+    rs={(2, 2): 1.0, (4, 4): 1.0},
+    windows={"F": 0.25, "A": 0.25, "B": 0.25},
+    pathways_windows={"F": 0.25, "A": 0.25, "B": 0.25},
+)
+
+
+# The refit's plans at the same sizes: TINY_FSDP_COST with a tied fused last chunk's program hiding 1 ms (as
+# ds_ep.FSDP_COST_TPU7X_RAW's tie window plans).
+TINY_FSDP_COST_RAW = dataclasses.replace(TINY_FSDP_COST, name="tiny-raw", tie_windows={"A": 1.0})
+TINY_FSDP_MODELS = {"tiny": TINY_FSDP_COST, "tiny-raw": TINY_FSDP_COST_RAW}
+
+
+def time_pipe(scfg, **kw):
+  """`pipe(scfg, **kw)` under --fsdp-pieces time with TINY_FSDP_COST (fsdp_cost_model 'tiny'), or the tiny model
+  `kw`'s fsdp_cost_model names (TINY_FSDP_MODELS)."""
+  kw.setdefault("fsdp_cost_model", "tiny")
+  with mock.patch.dict(ds_ep.FSDP_COST_MODELS, TINY_FSDP_MODELS):
+    return pipe(scfg, fsdp_pieces="time", **kw)
+
+
+def cut_skip(p, cut):
+  """The leaves of its chunk a collective of p's time-balanced plan (a Pipeline.fsdp_cuts FsdpCut) leaves out, as
+  fsdp_leaf_costs' skip: a gather's that its visit reads in place -- the chunk's routed experts at fsdp 1 (`direct`),
+  chunk 0's table for its backward visit under embed_bwd 'storage' (the gather in `table_gather`) -- or takes from
+  the update (head_gather 'update': the fused last chunk's head, the gather in `held_gather`)."""
+  if cut.kind != "G":
+    return ()
+  skip = tuple(p.direct.get(cut.chunk, ()))
+  if set(cut.hosts) & getattr(p, "table_gather", frozenset()):
+    skip += (p.table_leaf,)
+  if set(cut.hosts) & getattr(p, "held_gather", frozenset()):
+    skip += tuple(p.held[cut.chunk])
+  return skip
+
+
+def check_cuts(t, p, tag):
+  """Every collective of p's time-balanced plan against the leaves it cuts (check_fsdp_cut: a serialized gather,
+  every piece of a leaf on one host, among what it catches), then, under fsdp_scope 'repeat', the plan op by op
+  (check_repeat_plan)."""
+  for cut in p.fsdp_cuts:
+    ch = p.chunks[cut.chunk]
+    skip = cut_skip(p, cut)
+    chips = functools.partial(p.chips_spanned, ch.stage)
+    leaves = ds_ep.fsdp_leaf_costs(p.stage_scfg[ch.stage], ch, cut.kind, p.fsdp_cost, chips, skip)
+    check_fsdp_cut(t, cut, leaves, (tag, cut.kind, cut.chunk), p.fsdp_cost.fixed_ms)
+  if p.fsdp_scope == "repeat":
+    check_repeat_plan(t, p)
+
+
+def io_aliases(lowered):
+  """{flat argument index: flat output index}: the arguments a lowered program (jax.stages.Lowered) donates into an
+  output of theirs -- jit's input-output aliases, its main function's tf.aliasing_output -- by the jit's own flat
+  argument indices (the main function's are the arguments jit keeps: `kept_var_idx`, unused ones pruned)."""
+  mod = lowered.compiler_ir("stablehlo")
+  main = next(op for op in mod.body.operations if op.attributes["sym_name"].value == "main")
+  kept = sorted(lowered._lowering.compile_args["kept_var_idx"])
+  attrs = list(main.attributes["arg_attrs"])
+  assert len(kept) == len(attrs), (len(kept), len(attrs))
+  return {kept[k]: d["tf.aliasing_output"].value for k, d in enumerate(attrs) if "tf.aliasing_output" in d}
+
+
+def staging_aliases(parts):
+  """The input-output aliases a program composed of `parts` must hold for its parts of slices (ds_ep.PieceRuns.cont,
+  their staging buffers): {flat argument index: flat output index}, each buffer written in place into its own output
+  -- not copied into a new one (a twin leaf's new buffer, of its shape, taking it).  (Other donated arguments may
+  alias outputs of their shape too: an R's accumulator leaves.)"""
+  n_leaves = lambda tree: len(jax.tree.leaves(tree, is_leaf=ds_ep._is_spec))
+  want, a0, o0 = {}, 0, 0
+  for part in parts:
+    if part.runs is not None:
+      off = a0
+      for what, ids, _ in part.runs.groups("G" if part.name.startswith("_ag") else "R"):
+        if what == "stage":  # each into its leaf's place among the outputs (a G's list, an R's grads list)
+          want.update((off + q, o0 + part.runs.out.index(i)) for q, i in enumerate(ids))
+        off += len(ids)
+    a0 += sum(n_leaves(x) for x in part.in_specs)
+    o0 += sum(n_leaves(x) for x in part.out_specs)
+  return want
+
+
+def twin_hosts(p, ch, runs):
+  """The hosts (PieceRuns of chunk ch's leaves) that hold a new leaf -- whole, or a cut one they start -- ahead, in
+  leaf order, of a leaf whose staging buffer they continue, of its global shape and compute dtype: where outputs in
+  leaf order would hand the continued buffer to the new leaf (jit's donation takes the first output of an argument's
+  shape and dtype)."""
+  shapes = jax.tree.leaves(ds_ep.chunk_shapes(p.scfg, ch), is_leaf=ds_ep._is_shape)
+  dts = ds_ep.leaf_dtypes(p.scfg, ch, "compute")
+  return [
+      h
+      for h, r in enumerate(runs)
+      if any((shapes[a], dts[a]) == (shapes[b], dts[b]) and a < b for b in r.cont for a in r.leaves if a not in r.cont)
+  ]
+
+
+def hand_cut(p, c, n=3):
+  """Chunk c's leaves cut by hand over n hosts, in host order: every leaf with something to move and a slicing into
+  k slices -- two leaves at a time into the fewest k (2: on hosts 1 and 2, then on 0 and 1, so that a host holds
+  new leaves ahead of a twin's continued buffer, `twin_hosts`: chunk 0's shared experts, three leaves of one shape),
+  then two into the fewest k over n (consecutive slices in one host, hosts of middle slices only) -- the rest whole,
+  by turns on each host -> per host its pieces."""
+  ch = p.chunks[c]
+  hosts, j = [[] for _ in range(n)], 0
+  for i, cost, sl in ds_ep.fsdp_leaf_costs(p.stage_scfg[ch.stage], ch, "G", ds_ep.FSDP_COST_BYTES):
+    if not cost or sl is None:
+      hosts[i % n].append(ds_ep.Piece(i, None, None, None, 0, 1))
+      continue
+    ks = ds_ep.fsdp_piece_counts(sl[1], sl[2])
+    k = ks[0] if j % 2 == 0 else next((x for x in ks if x > n), ks[-1])
+    where = [1 - (j // 2) % 2 + q for q in range(k)] if k == 2 else [q * n // k if k >= n else q for q in range(k)]
+    w = sl[1] // k
+    for q, h in enumerate(where):
+      hosts[h].append(ds_ep.Piece(i, sl[0], q * w, (q + 1) * w, q, k))
+    j += 1
+  return [tuple(sorted(h, key=lambda x: (x.leaf, x.index))) for h in hosts]
+
+
+def check_parts(t, scfg, what, rs_ulps=0, **pipe_kw):
+  """Each chunk of a tiny pipeline (`pipe`, `pipe_kw` its Pipeline arguments beyond breadth with weights per visit)
+  cut by hand (`hand_cut`) over three hosts: its parts of slices run in host order, each staging buffer handed on,
+  assemble the whole leaves' gather bit for bit and their reduce-scatter bit for bit -- or, with `rs_ulps`, each
+  gradient leaf within that many ulps of its largest magnitude (rs_ulps x its dtype's eps x max |leaf|: a slice's
+  reduce-scatter summed in another order) -- and the sumsqs' total to 1e-6 (other partial sums; with rs_ulps, to
+  rs_ulps x the gradients' eps where that is more); the staging buffers
+  are donated into their own outputs (written in place); and the parts' names are their own, inside xprof_utils'
+  program grammar.  On the devices jax runs on: CPU here, a TPU's compiler and collectives in
+  pathways_test.FsdpSlicesOnTpu.  -> the worst gradient leaf's difference in those ulps (0: bit for bit)."""
+  from maxtext.experimental.mpmd.jax import xprof_utils as xprof
+
+  p = pipe(scfg, **{**dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat"), **pipe_kw})
+  worst = 0.0
+  rng = np.random.default_rng(0)
+  rand = lambda av: jax.device_put((rng.standard_normal(av.shape) * 0.1).astype(av.dtype), av.sharding)
+  for ch in p.chunks:
+    c, s, pr = ch.index, ch.stage, p.progs[ch.index]
+    mesh = p.meshes[s]
+    hosts = hand_cut(p, c)
+    runs = [ds_ep.PieceRuns.of(h) for h in hosts]
+    t.assertTrue(any(r.cont and r.keep for r in runs) and all(r.sliced for r in runs), (what, c))
+    twins = twin_hosts(p, ch, runs)
+    t.assertTrue(twins or c, (what, "chunk 0 has a host of a new leaf ahead of its twin's continued buffer"))
+    storage = [rand(a) for a in jax.tree.leaves(p._avals(s, "storage", ch))]
+    acc_host = [np.asarray(rand(a)) for a in jax.tree.leaves(p._avals(s, "gacc", ch))]
+    acc_sh = [a.sharding for a in jax.tree.leaves(p._avals(s, "gacc", ch))]
+    accs = lambda: [jax.device_put(x, sh) for x, sh in zip(acc_host, acc_sh)]
+    prog = lambda parts, name: ds_ep.compose(mesh, parts, name)
+    (want_w,) = prog([pr.part("G", other=ch)], f"fwd_c{c}_ag{c}")(storage)
+    want_g, want_sq = prog([pr.part("R", other=ch)], f"bwd_c{c}_rs{c}")(accs())
+    got_w, got_g, sqs, stage_w, stage_g, names = {}, {}, [], {}, {}, set()
+    acc = accs()
+    for pcs, r in zip(hosts, runs):
+      for kind in ("G", "R"):
+        part = pr.part(kind, other=ch, leaves=r.leaves, pieces=pcs)
+        t.assertEqual(part.runs, r)
+        host = f"{'fwd' if kind == 'G' else 'bwda'}_c{c}"
+        names.add(part.name)
+        t.assertIsNotNone(xprof._PROG.match(f"jit_{host}{part.name}"), part.name)
+        args = []
+        for grp, ids, _ in r.groups(kind):
+          if grp == "storage":
+            args.append([storage[i] for i in ids])
+          elif grp == "stage":
+            args.append([(stage_w if kind == "G" else stage_g).pop(i) for i in ids])
+          else:
+            args.append([acc[i] for i in ids])
+        fn = prog([part], host + part.name)
+        want, got = staging_aliases([part]), io_aliases(fn.lower(*args))
+        t.assertEqual({a: got.get(a) for a in want}, want, (what, c, part.name, "staging written in place"))
+        out = fn(*args)
+        if kind == "R":
+          out, sq = out
+          sqs.append(float(sq))
+        else:
+          (out,) = out
+        for i, v in zip(r.out, out, strict=True):
+          if i in r.done:
+            (got_w if kind == "G" else got_g)[i] = v
+          else:
+            (stage_w if kind == "G" else stage_g)[i] = v
+    t.assertEqual((stage_w, stage_g), ({}, {}), (what, c))
+    t.assertEqual(len(names), 2 * len(hosts), (what, c, names))  # every host's part a name of its own
+    t.assertTrue(all(int(n.rsplit("p", 1)[1]) >= ds_ep.PIECE_TAG for n in names), names)  # none a leaf id
+    assert_bitwise(t, [got_w[i] for i in range(len(want_w))], want_w, f"{what}: chunk {c}'s gathered leaves")
+    if not rs_ulps:
+      assert_bitwise(t, [got_g[i] for i in range(len(want_g))], want_g, f"{what}: chunk {c}'s gradients")
+    ulps, eps = [], 0.0
+    for i, b in enumerate(want_g):
+      a, b = np.asarray(got_g[i]), np.asarray(b)
+      eps = max(eps, float(jnp.finfo(b.dtype).eps))
+      unit = float(jnp.finfo(b.dtype).eps) * float(np.max(np.abs(b.astype(np.float64))))
+      ulps.append(float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) / (unit or 1.0))
+    worst = max([worst] + ulps)
+    if rs_ulps:
+      print(f"  check_parts {what}: chunk {c}'s gradients within {max(ulps):.3g} ulps of a leaf's largest", flush=True)
+    for i, u in enumerate(ulps):
+      t.assertLessEqual(u, rs_ulps, f"{what}: chunk {c}'s gradient leaf {i}")
+    # the sumsqs: other partial sums (1e-6), and with rs_ulps of gradients that may differ by that many ulps
+    sq_tol = max(1e-6, rs_ulps * eps)
+    np.testing.assert_allclose(sum(sqs), float(want_sq), rtol=sq_tol, err_msg=f"{what}: chunk {c}'s sumsq")
+  return worst
+
+
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2")
+class FsdpSlices(unittest.TestCase):
+  """--fsdp-pieces time's parts of slices (ds_ep.ChunkPrograms._slices_part, ds_ep.PieceRuns) and the pipeline's
+  staging (Pipeline.piece_runs, its step state): a cut leaf's slices gathered or reduce-scattered over several host
+  programs, assembled in a staging buffer from the host of its first slices to the host of its last -- the whole
+  leaf's gather or reduce-scatter, value for value."""
+
+  def tearDown(self):
+    gc.collect()  # (RepeatScope.tearDown's reason)
+
+  def test_runs(self):
+    """PieceRuns: one host's slices of a leaf merged into one run; what it continues, completes or leaves to a later
+    host; the outputs' order (continued buffers first); the argument groups; the name; and the refusals."""
+    sl = lambda leaf, q, k, ext=1024, dim=1: ds_ep.Piece(leaf, dim, q * ext // k, (q + 1) * ext // k, q, k)
+    whole = lambda leaf: ds_ep.Piece(leaf, None, None, None, 0, 1)
+    r = ds_ep.PieceRuns.of((sl(7, 1, 4), whole(2), sl(5, 0, 2), sl(7, 2, 4), sl(9, 3, 4)))
+    self.assertEqual(r.leaves, (2, 5, 7, 9))
+    self.assertEqual(r.runs, {2: None, 5: (1, 0, 512), 7: (1, 256, 768), 9: (1, 768, 1024)})
+    self.assertEqual((r.cont, r.done, r.keep, r.out), ((7, 9), (2, 9), (5, 7), (7, 9, 2, 5)))
+    self.assertEqual(r.tag, ds_ep.PIECE_TAG * 3 + 0)  # its first piece: leaf 2's (whole)
+    self.assertEqual(r.groups("G"), [("storage", (2, 5, 7, 9), False), ("stage", (7, 9), True)])
+    self.assertEqual(r.groups("R"), [("stage", (7, 9), True), ("acc", (2, 9), True), ("acc", (5, 7), False)])
+    self.assertTrue(r.sliced)
+    # a host of every slice of its leaf: the whole leaf (no part of slices needed)
+    r = ds_ep.PieceRuns.of((sl(3, 0, 2), sl(3, 1, 2)))
+    self.assertEqual((r.runs, r.cont, r.done, r.sliced, r.tag), ({3: None}, (), (3,), False, ds_ep.PIECE_TAG * 4))
+    for bad in ((sl(3, 0, 4), sl(3, 2, 4)), (sl(3, 0, 2), sl(3, 1, 4)), (whole(3), sl(3, 0, 2))):
+      with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "leaf 3"):
+        ds_ep.PieceRuns.of(bad)
+    with self.assertRaisesRegex(ValueError, "named after its first piece"):
+      ds_ep.PieceRuns.of((sl(ds_ep.PIECE_TAG, 0, 2),))
+
+  def test_joint_judged_on_the_whole_leaf(self):
+    """rs_axes 'each' leaves a leaf with a large unaligned unsharded dim (a vocabulary) to the joint psum_scatter
+    (ds_ep._rs_joint_only); a part of slices judges each slice by its whole leaf (_scatter_leaf's `whole`): a
+    12928-row slice of a 129280-row vocabulary leaf -- under the 16384 rows that rule looks at -- reduce-scatters
+    joint, as its whole leaf does, where judged by its own shape it would go one mesh axis at a time.  (Traced only.)"""
+    mesh = dsp.stage_meshes(1, 2, 2)[0]
+    sh = NamedSharding(mesh, P(ds_ep.FE))
+
+    def axes(whole):
+      body = lambda g: ds_ep._scatter_leaf(g, P(ds_ep.FE, None), P(None, None), jnp.float32, "xla", True, True, whole)
+      f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=P(ds_ep.FE), out_specs=P(ds_ep.FE), check_vma=False))
+      return _collective_axes(
+          f.trace(jax.ShapeDtypeStruct((4, 8, 12928), jnp.float32, sharding=sh)).jaxpr, "reduce_scatter"
+      )
+
+    self.assertEqual(axes((8, 129280)), [ds_ep.FE])
+    self.assertEqual(axes(None), [("fsdp",), ("expert",)])
+    # ... and so does a part of slices of such a head (DeepSeek-V3's vocabulary on the tiny model), cut 10 ways
+    scfg = tiny_xla(layers=4, fsdp_collectives="xla", rs_axes="each")
+    p = pipe(dataclasses.replace(scfg, model=scfg.model.replace(vocab_size=129280)), global_batch=16)
+    ch = p.chunks[-1]
+    head = p.leaf_names[ch.index].index("logits_dense")
+    part = p.progs[ch.index].part("R", other=ch, leaves=(head,), pieces=(ds_ep.Piece(head, 1, 0, 12928, 0, 10),))
+    acc = jax.tree.leaves(p._avals(ch.stage, "gacc", ch))[head]
+    jaxpr = ds_ep.compose(p.meshes[ch.stage], [part], "bwda_c3_rs3").trace([acc]).jaxpr
+    self.assertEqual(_collective_axes(jaxpr, "reduce_scatter"), [ds_ep.FE])
+
+  def test_parts_assemble_the_whole_leaf(self):
+    """DeepSeek's tiny chunks at fsdp 2 x ep 2 under XLA's collectives (every leaf layout: the table, the head, the
+    attention, shared- and routed-expert leaves): see check_parts."""
+    check_parts(self, tiny_xla(layers=4, fsdp_collectives="xla"), "xla")
+
+  @testing.slow
+  def test_parts_assemble_the_whole_leaf_more(self):
+    """check_parts under the collective permutes (the tiny fixtures' default), and with the gathers and
+    reduce-scatters one mesh axis at a time."""
+    for what, kw in (("ppermute", {}), ("each", dict(fsdp_collectives="xla", gather_axes="each", rs_axes="each"))):
+      with self.subTest(what):
+        check_parts(self, tiny_xla(layers=4, **kw), what)
+
+  @testing.slow
+  def test_runs_as_the_leaf_plan(self):
+    """DeepSeek's tiny pipeline at fsdp 2 x ep 2 (routed experts gathered), M=4, cut by the time-balanced plan under
+    TINY_FSDP_COST (check_cuts): one microbatch loop and two steps as the leaf plan's -- gathers are copies and the
+    slices of a reduce-scatter its elements, so every gradient bit for bit; the sumsqs, losses and params to 1e-6
+    (assert_same_run(regrouped): other hosts sum the stage's sumsq in another grouping) -- and the monolith's at
+    PipelineWithoutMaxText's fp32 bounds: breadth with weights per visit, under the collective permutes and XLA's;
+    with weights held for the step (a chunk gathered in the forwards before its first: _prefetch_hosts); on V
+    placement."""
+    xla = tiny_xla(layers=4, fsdp_collectives="xla")
+    for what, scfg, plan in (
+        ("ppermute", tiny_xla(layers=4), dict(schedule="breadth", fsdp_scope="repeat")),
+        ("xla", xla, dict(schedule="breadth", fsdp_scope="repeat")),
+        ("step scope", xla, dict(schedule="breadth", fsdp_scope="step")),
+        ("V placement", xla, dict(placement="v")),
+    ):
+      with self.subTest(what):
+        k = dict(n_micro=4, global_batch=16, **plan)
+        p, q = time_pipe(scfg, **k), pipe(scfg, **k)
+        check_cuts(self, p, what)
+        self.assertGreater(sum(1 for op in p.ops() for kd in "GR" if p.piece_runs(op.j, kd)), 8, what)
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"{what}: time vs leaf pieces", regrouped=True)
+        compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4)
+        p = q = None
+        gc.collect()
+
+  @testing.slow
+  def test_a_split_order_hosts_slices_in_its_ws(self):
+    """A custom order whose middle chunks' backwards run as an I and a W, every W of a chunk after its last I
+    (split_order), under the step scope at fsdp 2 x ep 2, cut by TINY_FSDP_COST: the W's, the gradient writers, host
+    the reduce-scatters' parts of slices (an I writes none), and one loop and two steps are the leaf plan's
+    (assert_same_run(regrouped)) -- a plan the time-balanced pieces accept and no other test ran."""
+    S, M = 2, 4
+    scfg = tiny_xla(layers=4, fsdp_collectives="xla")
+    order = split_order(sched.breadth_first(2 * S, M, sched.placement(S, 2)), (1, 2), defer=True)
+    k = dict(n_micro=M, global_batch=M * scfg.fsdp * scfg.ep, schedule=order, init_by_chunk=True)
+    p, q = time_pipe(scfg, **k), pipe(scfg, **k)
+    check_cuts(self, p, "custom I/W")
+    ws = [p.op_name(op.j) for op in p.ops() if op.kind == "W" and p.piece_runs(op.j, "R")]
+    self.assertTrue(ws, "a W hosts a part of slices")
+    self.assertFalse([op for op in p.ops() if op.kind == "I" and (op.rs or op.rs_self is not None)])
+    assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), "custom I/W: time vs leaf pieces", regrouped=True)
+
+  @testing.slow
+  def test_precompile_covers_the_parts_of_slices(self):
+    """--fsdp-pieces time through the command line's build (DeepSeek tiny at fsdp 2 x ep 2, V=2, breadth with weights
+    per visit, cut by TINY_FSDP_COST): precompile compiles every program a step runs, its parts of slices among them
+    (lowered from _desc_avals), so the step compiles nothing; built ahead of time (as ds_ep_aot builds it) it compiles
+    the same programs.  The step's loss is the leaf plan's bit for bit (gathers are copies), its gradient norm to 1e-6
+    (the stage sumsq summed in another grouping)."""
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat".split()
+    with mock.patch.dict(ds_ep.FSDP_COST_MODELS, {"tiny": TINY_FSDP_COST}):
+      a = dsp.make_parser().parse_args(args + ["--fsdp-pieces", "time", "--fsdp-cost-model", "tiny"])
+      p = dsp.build(a)
+      aot = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, layout=a.layout), aot=True)
+    self.assertGreater(sum(1 for op in p.ops() for kd in "GR" if p.piece_runs(op.j, kd)), 8)
+    n, _ = p.precompile(threads=16)
+    aot.precompile(threads=16)
+    self.assertEqual(n, len(set(p.dispatched())) + sum(2 + bool(f) for f in p.final_slots))
+    self.assertEqual(sorted(name for name, _ in aot.compiled), sorted(name for name, _ in p.compiled))
+    tags = [int(m.group(1)) for name, _ in p.compiled for m in re.finditer(r"_(?:ag|rs)\d+p(\d+)", name)]
+    self.assertTrue(any(t >= ds_ep.PIECE_TAG for t in tags), "a part of slices among the compiled programs")
+    trees, out = host_weights(p), []
+    for q in (p, dsp.build(dsp.make_parser().parse_args(args))):
+      params, opts, wc0 = q.init_state(q.params_from_chunks(trees))
+      batch, lrs = q.synthetic_batch(1), q.lr_arrays(1e-3)
+      jax.block_until_ready((params, opts, wc0, batch, lrs))
+      with compiles() as names:
+        params, opts, wc0, lacc, gn = q.step(params, opts, wc0, batch, lrs)
+        jax.block_until_ready((params, opts, lacc))
+      out.append((float(jnp.sum(lacc)), float(gn)))
+      if q is p:
+        self.assertEqual(names, [])
+    self.assertEqual(out[0][0], out[1][0])
+    np.testing.assert_allclose(out[0][1], out[1][1], rtol=1e-6)
 
 
 @testing.needs_devices(4)
@@ -6922,6 +8022,23 @@ def _count_eqns(jaxpr, prim):
       for sub in v if isinstance(v, (tuple, list)) else (v,):
         if hasattr(getattr(sub, "jaxpr", sub), "eqns"):
           n += _count_eqns(getattr(sub, "jaxpr", sub), prim)
+  return n
+
+
+def _count_eqns_outside_checkpoints(jaxpr, prim):
+  """How many `prim` equations `jaxpr` holds outside every jax.checkpoint
+  (remat) call, its other sub-jaxprs' included: `_count_eqns` less those
+  inside a checkpoint's body (in a differentiated program's backward, the
+  recomputed forward and its transpose)."""
+  n = 0
+  for eqn in jaxpr.eqns:
+    n += eqn.primitive.name == prim
+    if eqn.primitive.name in ("checkpoint", "remat", "remat2"):
+      continue
+    for v in eqn.params.values():
+      for sub in v if isinstance(v, (tuple, list)) else (v,):
+        if hasattr(getattr(sub, "jaxpr", sub), "eqns"):
+          n += _count_eqns_outside_checkpoints(getattr(sub, "jaxpr", sub), prim)
   return n
 
 
@@ -7827,6 +8944,1429 @@ class PrefetchPins(unittest.TestCase):
     self.assertTrue(dsp.build(ap.parse_args(args + ["--prefetch-pin", "hn=moe.wi_0"])).pins)
 
 
+# ---------------------------------------------------------------- FSDP ties
+TieBarrier = collections.namedtuple("TieBarrier", "name operands first_used")
+
+# The collectives a gather part's _gather_leaf runs under its fsdp_all_gather scope: lax's, or the permutes'.
+FSDP_GATHER_PRIMS = ("all_gather", "ppermute", "all_to_all", "psum")
+
+
+def parts_with_args(p, c, desc):
+  """The parts op descriptor `desc` composes (ChunkPrograms.program's), each with its arguments' leaves among the
+  program's flat arguments (by `_desc_avals`): [(Part, [[flat indices of one argument's leaves], ...])]."""
+  avals, out, i, a = p._desc_avals(c, desc), [], 0, 0
+  for kind, kw in desc:
+    kw = dict(kw)
+    part = kw.pop("peer", p.progs[c]).part(kind, **kw)
+    args = []
+    for av in avals[a : a + len(part.in_specs)]:
+      n = len(jax.tree.leaves(av))
+      args.append(list(range(i, i + n)))
+      i += n
+    a += len(part.in_specs)
+    out.append((part, args))
+  return out
+
+
+def tie_report(p, op):
+  """The program of op, a fused last chunk's op with a hosted gather, in pipeline p as traced (`_program_jaxpr`), for
+  the FSDP tie's checks -> dict:
+    barriers  every optimization barrier at the top level of its shard_map's body (a layer's remat and batch split's
+              phases keep theirs below it, or apart), in order: TieBarrier(its name stack, its operands -- ('arg', i)
+              for the program's flat argument i, else ('val', the flat arguments it depends on) -- and whether its
+              first output is read later)
+    fsdp      [(primitive, the barriers its operand comes out of)] of every collective under the fsdp_all_gather
+              scope: the hosted gathers'
+    storage   the gather parts' storage leaves (each one's first argument), flat argument indices in order
+    x, layers, head   the fused last chunk part's x, its layers' leaves ('layers', 'dense_layers') and its head's
+              ('decoder_norm', 'logits_dense'), flat argument indices
+  A value depends on a sub-jaxpr's outputs as on all of its inputs."""
+  parts = parts_with_args(p, op.c, op.desc)
+  a_part, a_args = parts[0]
+  names = [pt.name for pt, _ in parts]
+  assert a_part.name.startswith(("fb_c", "fba_c")) and all(pt.gathers for pt, _ in parts[1:]), names
+  keys = [k[0].key for k, _ in jax.tree_util.tree_flatten_with_path(p._desc_avals(op.c, op.desc)[0])[0]]
+  out = dict(
+      barriers=[],
+      fsdp=[],
+      storage=[i for pt, ar in parts[1:] for i in ar[0]],
+      x=a_args[1][0],
+      layers=[i for i, k in zip(a_args[0], keys) if k in ("layers", "dense_layers")],
+      head=[i for i, k in zip(a_args[0], keys) if k in ("decoder_norm", "logits_dense")],
+  )
+  top = _program_jaxpr(p, op).jaxpr
+  (sm,) = [e for e in top.eqns if e.primitive.name == "shard_map"]
+  body = sm.params["jaxpr"]
+  at = {id(v): k for k, v in enumerate(top.invars)}
+  arg = {id(b): at[id(v)] for b, v in zip(body.invars, sm.invars) if id(v) in at}  # (the rest: hoisted constants)
+  deps = {id(b): frozenset([arg[id(b)]]) if id(b) in arg else frozenset() for b in body.invars}
+  bars = {}
+  dep_of = lambda v: frozenset() if isinstance(v, jex_core.Literal) else deps.get(id(v), frozenset())
+  bar_of = lambda v: frozenset() if isinstance(v, jex_core.Literal) else bars.get(id(v), frozenset())
+  read = {id(v) for e in body.eqns for v in e.invars} | {id(v) for v in body.outvars}
+  for e in body.eqns:
+    name = str(e.source_info.name_stack)
+    if e.primitive.name == "optimization_barrier":
+      b = len(out["barriers"])
+      operands = [("arg", arg[id(v)]) if id(v) in arg else ("val", dep_of(v)) for v in e.invars]
+      out["barriers"].append(TieBarrier(name, operands, id(e.outvars[0]) in read))
+      for v, w in zip(e.invars, e.outvars, strict=True):
+        deps[id(w)], bars[id(w)] = dep_of(v), bar_of(v) | {b}
+      continue
+    if "fsdp_all_gather" in name and e.primitive.name in FSDP_GATHER_PRIMS:
+      out["fsdp"].append((e.primitive.name, bar_of(e.invars[0])))
+    dep = frozenset().union(*map(dep_of, e.invars))
+    bar = frozenset().union(*map(bar_of, e.invars))
+    for w in e.outvars:
+      deps[id(w)], bars[id(w)] = dep, bar
+  return out
+
+
+# The collectives of the hosted parts a combine tie holds: a gather's (FSDP_GATHER_PRIMS) and a reduce-scatter's
+# (_scatter_leaf: lax's psum_scatter, or the permutes' and sums).
+FSDP_RS_PRIMS = ("reduce_scatter", "ppermute", "all_to_all", "psum")
+
+
+def combine_tie_report(p, op):
+  """The program of op (an op of p.combine_ties: a backward hosting gathers or reduce-scatters) as traced
+  (`_program_jaxpr`), for the combine tie's checks -> dict:
+    barriers  every optimization barrier under the fsdp_tie scope, at any depth of the shard_map's body: its operands'
+              flat program arguments (each operand's: the arguments it depends on)
+    fsdp      [(primitive, tied, deps)] of every collective under the fsdp_all_gather / fsdp_reduce_scatter scopes --
+              the hosted parts' -- tied True where its operand comes out of a barrier under the fsdp_tie scope, deps the
+              flat arguments its operand depends on
+    hosted    the hosted parts' arguments, flat argument indices (every argument of each gather / reduce-scatter part):
+              what the combine tie holds
+  A value depends on a sub-jaxpr's outputs as on all of its inputs, and comes out of a tie barrier where any of its
+  inputs does or where one sits inside it."""
+  parts = parts_with_args(p, op.c, op.desc)
+  hosted = [i for pt, ar in parts[1:] for a in ar for i in a]
+  top = _program_jaxpr(p, op).jaxpr
+  (sm,) = [e for e in top.eqns if e.primitive.name == "shard_map"]
+  body = sm.params["jaxpr"]
+  at = {id(v): k for k, v in enumerate(top.invars)}
+  out = dict(barriers=[], fsdp=[], hosted=hosted)
+
+  def subs(e):
+    for v in e.params.values():
+      for j in v if isinstance(v, (list, tuple)) else (v,):
+        j = getattr(j, "jaxpr", j)
+        if isinstance(j, jex_core.Jaxpr):
+          yield j
+
+  def walk(jaxpr, deps, tied):
+    get = lambda m, v: frozenset() if isinstance(v, jex_core.Literal) else m.get(id(v), frozenset())
+    getb = lambda v: False if isinstance(v, jex_core.Literal) else tied.get(id(v), False)
+    for e in jaxpr.eqns:
+      name = str(e.source_info.name_stack)
+      dep = frozenset().union(*(get(deps, v) for v in e.invars))
+      tie = any(getb(v) for v in e.invars)
+      if e.primitive.name == "optimization_barrier" and "fsdp_tie" in name:
+        out["barriers"].append([sorted(get(deps, v)) for v in e.invars])
+        for v, w in zip(e.invars, e.outvars, strict=True):
+          deps[id(w)], tied[id(w)] = get(deps, v), True
+        continue
+      inner = False
+      for j in subs(e):
+        n = len(out["barriers"])
+        d2 = {id(b): dep for b in j.invars}
+        t2 = {id(b): tie for b in j.invars}
+        walk(j, d2, t2)
+        inner |= len(out["barriers"]) > n
+      if ("fsdp_all_gather" in name and e.primitive.name in FSDP_GATHER_PRIMS) or (
+          "fsdp_reduce_scatter" in name and e.primitive.name in FSDP_RS_PRIMS
+      ):
+        out["fsdp"].append((e.primitive.name, getb(e.invars[0]), get(deps, e.invars[0])))
+      for w in e.outvars:
+        deps[id(w)], tied[id(w)] = dep, tie or inner
+
+  arg = {id(b): frozenset([at[id(v)]]) for b, v in zip(body.invars, sm.invars) if id(v) in at}
+  walk(body, dict(arg), {})
+  return out
+
+
+def check_combine_tied(t, p, op, tag):
+  """op's program (one of p.combine_ties) holds its combine tie: one barrier under the fsdp_tie scope, which takes
+  every argument of its hosted parts (combine_tie_report's `hosted`) -- each operand depends on one of them, and each
+  of them is one operand -- and a hosted collective comes out of it exactly where it reads one of them (an unpinned
+  gather: a tie without its barrier, or a collective that reads its inputs around it).  -> combine_tie_report's."""
+  r = combine_tie_report(p, op)
+  t.assertEqual(len(r["barriers"]), 1, (tag, "one tie barrier"))
+  (ops,) = r["barriers"]
+  taken = sorted(i for d in ops if len(d) == 1 for i in d)
+  t.assertTrue(r["hosted"], (tag, "a tied program ties nothing"))
+  t.assertEqual(taken, sorted(r["hosted"]), (tag, "the hosted arguments, all and only, each one operand"))
+  t.assertTrue(r["fsdp"], (tag, "no hosted collective"))
+  want = set(r["hosted"])
+  t.assertEqual(
+      [(prim, tied) for prim, tied, deps in r["fsdp"] if tied != bool(deps & want)],
+      [],
+      (tag, "a hosted collective tied where it reads no tied argument, or untied where it does"),
+  )
+  return r
+
+
+def check_tied(t, p, op, tag):
+  """op's program (op one of p.fsdp_ties) holds its FSDP tie: one barrier under the fsdp_tie scope ties the hosted
+  gathers' storage leaves -- all of them, and nothing else -- to an anchor computed from the chunk's input and every
+  leaf of its layers and from none of its head's (the layers' output, ahead of the head; under batch split its two
+  halves, each such, ahead of their concatenation: ds_ep "FSDP ties"), and the head goes on from its first output;
+  every collective of the hosted gathers comes out of it (an unpinned gather: a tie without its barrier, or a gather
+  that reads its storage around it); and the backward holds the barrier's transpose, on y's cotangent alone (its
+  halves').  -> tie_report's."""
+  r = tie_report(p, op)
+  n = 2 if p.progs[op.c].split else 1  # the anchor's operands: y, or its halves
+  tie = [b for b in r["barriers"] if "fsdp_tie" in b.name]
+  t.assertEqual([len(b.operands) for b in tie], [n + len(r["storage"]), n], (tag, "the tie, then its transpose"))
+  fwd = tie[0]
+  t.assertEqual(fwd.operands[n:], [("arg", i) for i in r["storage"]], (tag, "the gathers' storage leaves, all and only"))
+  for kind, dep in fwd.operands[:n]:
+    t.assertEqual(kind, "val", (tag, "the anchor is a program argument"))
+    t.assertIn(r["x"], dep, (tag, "the anchor does not come from the chunk's input"))
+    t.assertTrue(r["layers"] and set(r["layers"]) <= dep, (tag, "the anchor comes before the last layer"))
+    t.assertFalse(set(r["head"]) & dep, (tag, "the anchor comes after the head"))
+  t.assertTrue(fwd.first_used, (tag, "the head does not go on from the barrier's y"))
+  b = r["barriers"].index(fwd)
+  t.assertTrue(r["fsdp"], (tag, "no hosted gather"))
+  for prim, bs in r["fsdp"]:
+    t.assertIn(b, bs, (tag, prim, "a hosted gather's collective reads its storage untied"))
+  return r
+
+
+def check_untied(t, p, op, tag):
+  """op's program holds no FSDP tie: no barrier under the fsdp_tie scope, and no collective of its hosted gathers
+  comes out of any barrier.  -> tie_report's."""
+  r = tie_report(p, op)
+  t.assertEqual([b for b in r["barriers"] if "fsdp_tie" in b.name], [], tag)
+  t.assertTrue(r["fsdp"], (tag, "no hosted gather"))
+  t.assertEqual([prim for prim, bs in r["fsdp"] if bs], [], tag)
+  return r
+
+
+def lowered_ties(p, op):
+  """op's program lowered -> (its optimization barriers, those whose debug location -- an alias the module defines at
+  its end -- names the fsdp_tie scope)."""
+  txt = p.progs[op.c].program(op.desc).lower(*p._desc_avals(op.c, op.desc)).as_text(debug_info=True)
+  where = dict(re.findall(r'^#(loc\d+) = loc\("([^"]*)"', txt, re.M))
+  bars = re.findall(r"= stablehlo\.optimization_barrier .* loc\(#(loc\d+)\)$", txt, re.M)
+  return len(bars), sum("fsdp_tie" in where.get(loc, "") for loc in bars)
+
+
+def program_outputs(p, op, seed, opts=None):
+  """op's program in pipeline p compiled (Lowered.compile's `opts`) and run on random arguments of seed `seed`
+  (`_rand`) -> its outputs, host arrays."""
+  av = p._desc_avals(op.c, op.desc)
+  f = p.progs[op.c].program(op.desc).lower(*av).compile(compiler_options=opts)
+  return [np.asarray(x) for x in jax.tree.leaves(f(*_rand(av, seed)))]
+
+
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2")
+class FsdpTies(unittest.TestCase):
+  """--fsdp-tie gap (ds_ep's "FSDP ties"): the gather a fused last chunk's program hosts under --fsdp-scope repeat --
+  the next visit's weights of another chunk -- waits for the chunk's layers' output: its storage leaves and y pass one
+  optimization barrier after the layers (loss_fn's anchor, compose's _tied_body), so on TPU7x it runs in the head's
+  stretch, which holds no SparseCore op, not at the program's start.  A barrier is an identity: a tied step is the
+  untied one's bit for bit where XLA keeps no excess precision (fp32 here; bf16 compiled without it; on TPU7x at
+  pathways_test.FsdpFlagsOnTpu's widths, not at every width: ds_ep "FSDP ties").  DeepSeek's cases; the Qwen ones are
+  ds_ep_qwen_test.QwenFsdpTies.  (A backward's reduce-scatter tied to its cotangent is not built: --fsdp-combine-tie
+  ties a backward's hosted gathers and reduce-scatters to its first MoE layer's combine instead,
+  ds_ep_qwen_test.QwenCombineTies.)"""
+
+  KW = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+
+  def tearDown(self):
+    gc.collect()  # (RepeatScope.tearDown's reason)
+
+  def pipes(self, scfg=None, **kw):
+    """(tied, untied) pipelines: `scfg` (default tiny_xla at fsdp 2 x ep 2 -- the routed experts gathered --
+    under XLA's collectives), V=2, M=4, breadth with weights per visit (KW, `kw` over it), built without MaxText:
+    the fused last chunk's programs 3F0-3F3 host chunk 1's gather for its backward visit."""
+    scfg = scfg or tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla")
+    k = {**self.KW, **kw}
+    return pipe(scfg, fsdp_tie="gap", **k), pipe(scfg, **k)
+
+  def test_plan(self):
+    """Nothing compiled.  'gap' ties every fused last chunk's program that hosts a gather -- 3F0-3F3 -- and only
+    those: their 'A' parts' descriptors carry tie, no other descriptor does, and every descriptor is the untied
+    plan's but for it; the plan is the untied one's (hosts, gathers, releases, update gathers, reduce-scatters;
+    check_repeat_plan with the same peaks).  The summary names them.  'off' (the default) ties nothing, puts tie in
+    no descriptor and no line in the summary.  A pipeline whose fused last chunk's programs host nothing (one chunk a
+    stage) ties none, and its summary says so."""
+    p, q = self.pipes()
+    want = tuple(sorted(j for j in p.pf if p.order[j][:2] == (p.C - 1, "F")))
+    self.assertEqual([p.op_name(j) for j in want], ["3F0", "3F1", "3F2", "3F3"])
+    self.assertEqual(p.fsdp_ties, want)
+    strip = lambda d: tuple((k, tuple(x for x in kw if x[0] != "tie")) for k, kw in d)
+    for a, b in zip(p.ops(), q.ops(), strict=True):
+      self.assertEqual((a.j, a.pf, a.rs, a.rs_self, a.pf_pieces), (b.j, b.pf, b.rs, b.rs_self, b.pf_pieces))
+      if a.desc is None:
+        continue
+      got = [dict(kw).get("tie") for _, kw in a.desc]
+      self.assertEqual(got, [True if a.j in want and k == "A" else None for k, _ in a.desc], p.op_name(a.j))
+      self.assertEqual(strip(a.desc), b.desc, p.op_name(a.j))
+    self.assertEqual((p.pf, p.release_at, p.gather_slots, p.rs_at), (q.pf, q.release_at, q.gather_slots, q.rs_at))
+    self.assertEqual(check_repeat_plan(self, p), check_repeat_plan(self, q))
+    self.assertIn("fsdp tie (gap): gathers held for the layers' output in 3F0 3F1 3F2 3F3", p.summary())
+    self.assertEqual((q.fsdp_tie, q.fsdp_ties, q.tie_summary()), ("off", (), ""))
+    self.assertNotIn("fsdp tie", q.summary())
+    self.assertFalse([op.j for op in q.ops() if op.desc and any("tie" in dict(kw) for _, kw in op.desc)])
+    one = pipe(tiny_xla(layers=2, fsdp=2, ep=2), chunks_per_stage=1, fsdp_tie="gap", **self.KW)
+    self.assertEqual((one.fsdp_ties, list(one.pf)), ((), []))
+    self.assertIn("fsdp tie (gap): gathers held for the layers' output in none", one.summary())
+
+  def test_refusals(self):
+    """Refused by message before anything is built: a value other than 'off' / 'gap'; 'gap' under fsdp_scope 'step'
+    -- given, or without the fusion plan, its default -- where no fused last chunk's program hosts a gather; 'gap'
+    under batch split on Lineage's layers, whose fused last chunk is a global-view program.  A part of any kind but
+    'A', and a Lineage chunk's 'A', refuse a tie; compose refuses a tied part with no gather beside it, two tied
+    parts, and a part of another kind beside one."""
+    scfg = tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla")
+    with self.assertRaisesRegex(ValueError, "fsdp_tie must be 'off' or 'gap', got 'on'"):
+      pipe(scfg, fsdp_tie="on", **self.KW)
+    step = "fsdp_scope 'step' (the fused last chunk hosts a gather only under fsdp_scope 'repeat'"
+    for kw in (dict(fsdp_scope="step"), dict(fsdp_scope=None, overlap=False)):
+      with self.subTest(**kw), self.assertRaisesRegex(ValueError, "fsdp_tie 'gap' cannot tie with: " + re.escape(step)):
+        pipe(scfg, fsdp_tie="gap", **{**self.KW, **kw})
+    with self.assertRaisesRegex(ValueError, "fsdp_tie 'gap' cannot tie with: batch split on Lineage's layers"):
+      pipe(lineage_scfg(fsdp_collectives="xla"), fsdp_tie="gap", **{**self.KW, "global_batch": 32})
+    with lineage_stand_in():
+      lp = pipe(lineage_scfg(fsdp_collectives="xla"), n_micro=2, global_batch=16, fsdp_scope="step")
+      with self.assertRaisesRegex(ValueError, "an FSDP tie anchors on the output of ds_ep's own layers .* Lineage"):
+        lp.progs[lp.C - 1].part("A", acc=True, tie=True)
+    p, q = self.pipes()
+    pr, c1 = q.progs[3], q.chunks[1]
+    for kind, kw in (("F", {}), ("B", dict(acc=True)), ("G", dict(other=c1)), ("R", dict(other=c1)), ("AI", {})):
+      prog = pr if kind in ("G", "R", "AI") else q.progs[1]
+      with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f"not on a '{kind}' part"):
+        prog.part(kind, tie=True, **kw)
+    a, a0 = pr.part("A", acc=True, tie=True), pr.part("A", tie=True)
+    g, r, b = pr.part("G", other=c1), pr.part("R", other=c1), q.progs[1].part("B", acc=True)
+    for what, parts in (("alone", [a]), ("two tied", [a, a0, g]), ("an R", [a, g, r]), ("a B", [a, g, b])):
+      with self.subTest(what), self.assertRaisesRegex(ValueError, "an FSDP tie holds one fused last chunk's part"):
+        ds_ep.compose(q.meshes[1], parts, "fba_c3_x")
+    self.assertTrue(ds_ep.compose(q.meshes[1], [a, g], "fba_c3_ag1"))  # what the pipeline composes
+
+  def test_flag(self):
+    """--fsdp-tie reaches the pipeline through `build`, 'off' by default; the parser refuses another value."""
+    ap = dsp.make_parser()
+    self.assertEqual(ap.parse_args(TINY_ARGS).fsdp_tie, "off")
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      ap.parse_args(TINY_ARGS + ["--fsdp-tie", "on"])
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat".split()
+    p, q = (dsp.build(ap.parse_args(args + more)) for more in (["--fsdp-tie", "gap"], []))
+    self.assertEqual((p.fsdp_tie, [p.op_name(j) for j in p.fsdp_ties]), ("gap", ["3F0", "3F1", "3F2", "3F3"]))
+    self.assertEqual((q.fsdp_tie, q.fsdp_ties), ("off", ()))
+
+  def test_structure(self):
+    """Traced and lowered only.  Every tied program holds its tie (check_tied), under XLA's collectives and under the
+    collective permutes, and with the fused last chunk's layers rematerialized (remat_fused_last, --remat-last: the
+    tie outside the remat), and its untied twin none (check_untied); lowered, a tied program has two optimization
+    barriers more than its twin -- the tie and, in the backward, its transpose -- both located in the fsdp_tie
+    scope, the twin none there."""
+    for coll, remat in (("xla", False), ("ppermute", False), ("xla", True)):
+      p, q = self.pipes(tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives=coll, remat_fused_last=remat))
+      what = (coll, remat)
+      for j in p.fsdp_ties:
+        check_tied(self, p, p.ops()[j], (what, p.op_name(j)))
+        check_untied(self, q, q.ops()[j], (what, q.op_name(j)))
+      j = p.fsdp_ties[-1]
+      (n_p, tie_p), (n_q, tie_q) = lowered_ties(p, p.ops()[j]), lowered_ties(q, q.ops()[j])
+      self.assertEqual((n_p - n_q, tie_p, tie_q), (2, 2, 0), what)
+
+  def test_trace_state(self):
+    """The tracing state behind the ties: outside a tied program the anchor and the aux are identities; tied
+    programs traced in eight threads at once (precompile's threads compile, but tracing in threads must hold too)
+    each get their own tie; a tie traced inside another, and a tied part whose body never reaches the anchor, are
+    errors."""
+    y = jnp.ones(3)
+    got = ds_ep._tie_at_anchor(y)
+    self.assertIs(got[0], y)
+    self.assertIsNone(got[1])
+    self.assertEqual(ds_ep._tied_aux([1]), [1])
+    p, _ = self.pipes()
+    jobs = [p.ops()[j] for j in p.fsdp_ties]
+
+    def trace(op):
+      body = _program_jaxpr(p, op).eqns[0].params["jaxpr"]
+      return sum(1 for e in body.eqns if e.primitive.name == "optimization_barrier")
+
+    import concurrent.futures as cf
+
+    with cf.ThreadPoolExecutor(8) as ex:
+      got = list(ex.map(trace, jobs * 4))
+    self.assertEqual(got, [2] * len(jobs) * 4)
+    self.assertIsNone(ds_ep._FSDP_TIES.vals)
+    # a tied part whose body never reaches the anchor (a stand-in of the fused last chunk's), beside a real gather
+    mesh, c1 = p.meshes[1], p.chunks[1]
+    rep = NamedSharding(mesh, P())
+    lost = ds_ep.Part("fb_c9", lambda s: (s + 1,), (P(),), (P(),), (rep,), (rep,), fsdp_tie=True)
+    g = p.progs[3].part("G", other=c1)
+    av = (jax.ShapeDtypeStruct((), jnp.float32, sharding=rep),) + p._desc_avals(3, (ds_ep.pdesc("G", other=c1),))
+    with self.assertRaisesRegex(ValueError, r"fb_c9: an FSDP tie anchors once.* traced 0 time\(s\)"):
+      ds_ep.compose(mesh, [lost, g], "fb_c9_ag1").trace(*av)
+    self.assertIsNone(ds_ep._FSDP_TIES.vals)
+    ds_ep._FSDP_TIES.vals = []
+    try:
+      with self.assertRaisesRegex(ValueError, "fb_c9: an FSDP tie inside another tied program's trace"):
+        ds_ep._tied_body([lost, g], [(), ([],)])
+    finally:
+      ds_ep._FSDP_TIES.vals = None
+
+  def test_compiler_options(self):
+    """A tied program compiles with pin_compiler_options (on TPU, libtpu's barrier removal off), an untied one with
+    none: with a stand-in option, jax.jit takes it once a tied program and for nothing else."""
+    seen, real = [], jax.jit
+
+    def spy(*a, **k):
+      seen.append(k.get("compiler_options"))
+      return real(*a, **k)
+
+    with (
+        mock.patch.object(ds_ep, "pin_compiler_options", lambda mesh: {"opt": "x"}),
+        mock.patch.object(ds_ep.jax, "jit", spy),
+    ):
+      p, q = self.pipes()
+      for r in (p, q):
+        for op in r.ops():
+          if op.desc:
+            r.progs[op.c].program(op.desc)
+    self.assertEqual(len(p.fsdp_ties), 4)
+    self.assertEqual(seen.count({"opt": "x"}), len(p.fsdp_ties))
+
+  @pytest.mark.scheduled_only  # (about 12 s: two programs compiled)
+  def test_program_bitwise(self):
+    """A tied program and its untied twin (the last one, fba_c3 with chunk 1's gather), compiled and run on the same
+    random arguments, fp32 under XLA's collectives: every output bit for bit -- dx, the accumulator, the loss, the
+    gathered leaves."""
+    p, q = self.pipes()
+    j = p.fsdp_ties[-1]
+    got, want = (program_outputs(r, r.ops()[j], 5) for r in (p, q))
+    self.assertEqual(len(got), len(want))
+    for k, (a, b) in enumerate(zip(got, want)):
+      np.testing.assert_array_equal(a, b, err_msg=f"{p.op_name(j)} output {k}")
+
+  @testing.slow
+  def test_bf16_program_bitwise_without_excess_precision(self):
+    """In bf16 (tiny's dims, the pure-JAX kernels) every tied program equals its untied twin bit for bit once both
+    compile without excess precision (testing.NO_EXCESS_PRECISION): the tie moves no rounding XLA does not choose
+    itself -- with it on, XLA may keep y's bf16 add in f32 in the untied program, which the barrier rounds."""
+    scfg = tiny(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", **XLA_KERNELS)
+    if not HAVE_TOKAMAX:
+      scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
+    p, q = self.pipes(scfg)
+    for j in p.fsdp_ties:
+      got, want = (program_outputs(r, r.ops()[j], 7, testing.NO_EXCESS_PRECISION) for r in (p, q))
+      for k, (a, b) in enumerate(zip(got, want, strict=True)):
+        np.testing.assert_array_equal(a, b, err_msg=f"{p.op_name(j)} output {k}")
+
+  @testing.slow
+  def test_runs_bitwise(self):
+    """One microbatch loop and two steps tied as untied, bit for bit (assert_same_run: every gradient leaf, the
+    sumsqs, the losses, the gradient norms and the params), check_repeat_plan holding: under XLA's collectives and
+    the collective permutes, shard_mode explicit, batch split (native), the fused last chunk's layers rematerialized
+    (remat_fused_last), and DeepSeek-V3's routing -- the routed bias's expert counts out of loss_fn's aux beside the
+    tied leaves, the sequence-wise aux loss."""
+    xla = tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla")
+    routed = dict(
+        routed_bias=True,
+        routed_bias_update_rate=0.01,
+        load_balance_loss_weight=0.01,
+        moe_use_megatron_seq_aux_loss=True,
+        n_routing_groups=4,
+        topk_routing_group=2,
+        float32_gate_logits=True,
+    )
+    for what, scfg, kw in (
+        ("xla", xla, {}),
+        ("ppermute", tiny_xla(layers=4, fsdp=2, ep=2), {}),
+        ("explicit", explicit(xla), {}),
+        ("batch split", dataclasses.replace(xla, **NATIVE_SPLIT), dict(global_batch=32)),
+        ("remat", dataclasses.replace(xla, remat_fused_last=True), {}),
+        ("routed bias", dataclasses.replace(xla, random_routing=False, model=xla.model.replace(**routed)), {}),
+    ):
+      with self.subTest(what):
+        p, q = self.pipes(scfg, **kw)
+        self.assertEqual(len(p.fsdp_ties), 4, what)
+        self.assertEqual(p.progs[p.C - 1].counting, what == "routed bias")
+        check_repeat_plan(self, p)
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"{what}: tied vs untied")
+        p = q = None
+        gc.collect()
+
+  @testing.slow
+  def test_runs_bitwise_with_fsdp_pieces(self):
+    """--fsdp-pieces time (cut by TINY_FSDP_COST, check_cuts) with the tie: the tied programs host parts of slices,
+    whose storage leaves -- not their staging buffers -- the tie holds (check_tied), each staging buffer still donated
+    into its own output; one loop and two steps as the untied cut plan's, bit for bit."""
+    xla = tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla")
+    p, q = time_pipe(xla, fsdp_tie="gap", **self.KW), time_pipe(xla, **self.KW)
+    check_cuts(self, p, "time")
+    sliced = [j for j in p.fsdp_ties if p.piece_runs(j, "G")]
+    self.assertTrue(sliced, "a tied program of slices")
+    cont = 0
+    for j in p.fsdp_ties:
+      op = p.ops()[j]
+      check_tied(self, p, op, ("time", p.op_name(j)))
+      want = staging_aliases([pt for pt, _ in parts_with_args(p, op.c, op.desc)])
+      got = io_aliases(p.progs[op.c].program(op.desc).lower(*p._desc_avals(op.c, op.desc)))
+      self.assertEqual({a: got.get(a) for a in want}, want, (p.op_name(j), "staging written in place"))
+      cont += len(want)
+    self.assertGreater(cont, 0, "a tied program continuing a staging buffer")
+    assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), "time pieces: tied vs untied")
+
+  @testing.slow
+  def test_precompile_and_aot(self):
+    """--fsdp-tie gap through the command line's build (DeepSeek tiny at fsdp 2 x ep 2, V=2, breadth with weights per
+    visit, fp32 compute): precompile compiles every program a step runs, the tied ones among them, so the step
+    compiles nothing; built ahead of time (as ds_ep_aot builds it) it compiles the same programs.  The step's loss
+    and gradient norm are the untied step's bit for bit.  (In the command line's default bf16 they part -- the loss
+    in its last bits, the gradient norm by 8e-5 relative -- through XLA's excess precision, which the tie's barrier
+    takes from y: test_bf16_program_bitwise_without_excess_precision.)"""
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat --dtype float32".split()
+    ap = dsp.make_parser()
+    a = ap.parse_args(args + ["--fsdp-tie", "gap"])
+    p = dsp.build(a)
+    aot = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, layout=a.layout), aot=True)
+    self.assertEqual(len(p.fsdp_ties), 4)
+    n, _ = p.precompile(threads=16)
+    aot.precompile(threads=16)
+    self.assertEqual(n, len(set(p.dispatched())) + sum(2 + bool(f) for f in p.final_slots))
+    self.assertEqual(sorted(name for name, _ in aot.compiled), sorted(name for name, _ in p.compiled))
+    trees, out = host_weights(p), []
+    for r in (p, dsp.build(ap.parse_args(args))):
+      params, opts, wc0 = r.init_state(r.params_from_chunks(trees))
+      batch, lrs = r.synthetic_batch(1), r.lr_arrays(1e-3)
+      jax.block_until_ready((params, opts, wc0, batch, lrs))
+      with compiles() as names:
+        params, opts, wc0, lacc, gn = r.step(params, opts, wc0, batch, lrs)
+        jax.block_until_ready((params, opts, lacc))
+      out.append((float(jnp.sum(lacc)), float(gn)))
+      if r is p:
+        self.assertEqual(names, [])
+    self.assertEqual(out[0], out[1])
+
+
+def has_table(op):
+  """Does op's descriptor give a part the embedding table in its storage layout (embed_bwd 'storage')?"""
+  return bool(op.desc) and any("table" in dict(kw) for _, kw in op.desc)
+
+
+def table_report(t, p, q, j, tag):
+  """Chunk 0's backward op j lowered in p (embed_bwd 'storage') and in its twin q (the gather plan): p's takes the
+  table in its storage layout (spec and dtype), q's its compute copy, both prune it (the backward never reads it), and
+  the two lower to the same text."""
+  out = []
+  for r, kind in ((p, "storage"), (q, "compute")):
+    op = r.ops()[j]
+    av = r._desc_avals(op.c, op.desc)
+    want = jax.tree.leaves(r._avals(op.s, kind, r.chunks[0]))[p.table_leaf]
+    got = jax.tree.leaves(av[0])[p.table_leaf]
+    t.assertEqual((got.shape, got.dtype, spec_of(got)), (want.shape, want.dtype, spec_of(want)), (tag, kind))
+    low = r.progs[op.c].program(op.desc).lower(*av)
+    kept = low._lowering.compile_args["kept_var_idx"]
+    t.assertNotIn(p.table_leaf, kept, (tag, kind, "the table read"))  # the w tree's leaves come first
+    out.append(low.as_text())
+  t.assertEqual(out[0], out[1], (tag, "the storage table's program lowers to another text"))
+
+
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2")
+class EmbedBwdStorage(unittest.TestCase):
+  """--embed-bwd storage: under --fsdp-scope repeat the first chunk's backward visit takes the embedding table as it
+  is stored -- its layers recompute from the embedding's output, a residual, and the table's gradient is the rows it
+  adds (ds_ep.embed_grad), which need only the compute copy's shape and dtype -- so the visit's gather leaves the
+  table out: a gather and a compute copy of the table less a step.  The backward's programs lower to the gather plan's
+  text byte for byte (the table an argument they prune either way) and the gathers are copies, so a step is the gather
+  plan's bit for bit.  DeepSeek's cases, the gather embedding (--embed iota's VJP traces the table: refused); the Qwen
+  ones are ds_ep_qwen_test.QwenEmbedBwdStorage."""
+
+  KW = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+
+  def tearDown(self):
+    gc.collect()  # (RepeatScope.tearDown's reason)
+
+  @staticmethod
+  def scfg(**kw):
+    """tiny_xla at fsdp 2 x ep 2 under XLA's collectives, the gather embedding (`kw` over it)."""
+    return tiny_xla(**{**dict(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False), **kw})
+
+  def pipes(self, scfg=None, mk=pipe, **kw):
+    """(storage, gather) pipelines of `scfg` (default `scfg()`), V=2, M=4, breadth with weights per visit (KW, `kw` over
+    it), built by `mk` (pipe, or time_pipe) without MaxText: chunk 0's backward visit 0B0-0B3, gathered in 2B0-2B3."""
+    k = {**self.KW, **kw}
+    return mk(scfg or self.scfg(), embed_bwd="storage", **k), mk(scfg or self.scfg(), **k)
+
+  def test_plan(self):
+    """Nothing compiled.  'storage': chunk 0's backward visit 0B0-0B3 reads the table in place (table_reads): their
+    'B' parts carry table 'storage', no other part does, nor any of the loop without the fusion plan; the visit's
+    gather, in 2B0-2B3 (table_gather), takes the gather plan's leaves but the table, and every other descriptor, the
+    releases, the update gathers and the reduce-scatters are the gather plan's (check_repeat_plan, the same peaks);
+    the summary names them.  'gather' (the default) changes nothing and says nothing.  On one stage (fsdp2-ep4's shape)
+    the visit is gathered in the fused last chunk's programs.  Where chunk 0's backward has no visit of its own with a
+    gather -- V=1 (one visit), pf_split 0 (kept), one chunk (the fused last), a chunk of the table alone -- nothing
+    changes, and the summary says why."""
+    p, q = self.pipes()
+    t = p.leaf_names[0].index("token_embedder.embedding")
+    bvisit = [j for j, (c, k, _) in enumerate(p.order) if (c, k) == (0, "B")]
+    hosts = sorted(j for j, (b, _) in q.pf.items() if b == 0)
+    self.assertEqual((sorted(p.table_reads), sorted(p.table_gather), p.table_leaf), (bvisit, hosts, t))
+    self.assertEqual([p.op_name(j) for j in hosts], ["2B0", "2B1", "2B2", "2B3"])
+    got = lambda r: set().union(*(set(g) for b, g in r.pf.values() if b == 0))
+    self.assertIn(t, got(q))
+    self.assertEqual(got(p), got(q) - {t})
+    strip = lambda d: tuple((k, tuple(x for x in kw if x[0] != "table")) for k, kw in d)
+    for a, b in zip(p.ops(), q.ops(), strict=True):
+      if a.desc is None:
+        continue
+      tables = [dict(kw).get("table") for _, kw in a.desc]
+      self.assertEqual(tables, ["storage" if a.j in bvisit and k == "B" else None for k, _ in a.desc], p.op_name(a.j))
+      if a.j not in hosts:
+        self.assertEqual((strip(a.desc), a.rs, a.rs_self), (b.desc, b.rs, b.rs_self), p.op_name(a.j))
+    self.assertFalse([op.j for op in p.ops(False) if has_table(op)])
+    self.assertEqual(
+        (p.release_at, p.gather_slots, p.rs_at, p.final_slots), (q.release_at, q.gather_slots, q.rs_at, q.final_slots)
+    )
+    self.assertEqual(check_repeat_plan(self, p), check_repeat_plan(self, q))
+    want = "embed bwd (storage): the table read in place by 0B0 0B1 0B2 0B3; their gather in 2B0 2B1 2B2 2B3 leaves"
+    self.assertIn(want + " it out", p.summary())
+    self.assertEqual((q.embed_bwd, q.table_reads, q.table_gather, q.embed_summary()), ("gather", set(), set(), ""))
+    self.assertNotIn("embed bwd", q.summary())
+    self.assertFalse([op.j for op in q.ops() if has_table(op)])
+    one = pipe(self.scfg(), n_stages=1, embed_bwd="storage", **self.KW)
+    self.assertEqual([one.op_name(j) for j in sorted(one.table_gather)], ["1F0", "1F1", "1F2", "1F3"])
+    self.assertEqual([one.op_name(j) for j in sorted(one.table_reads)], ["0B0", "0B1", "0B2", "0B3"])
+    check_repeat_plan(self, one)
+    none = "embed bwd (storage): none (c0: "
+    for what, scfg, kw, why in (
+        ("V=1", self.scfg(layers=2), dict(chunks_per_stage=1), "its forwards and backwards are one visit"),
+        ("pf_split 0", self.scfg(), dict(pf_split=0), "no op before its backward visit hosts a gather (pf_split 0"),
+        (
+            "one chunk",
+            self.scfg(layers=1),
+            dict(n_stages=1, chunks_per_stage=1),
+            "it is the fused last chunk, whose one program embeds the tokens",
+        ),
+        ("the table alone", self.scfg(), dict(layer_split=(0, 2, 1, 1)), "it holds nothing to gather but the table"),
+    ):
+      with self.subTest(what):
+        r, r0 = (pipe(scfg, **{**self.KW, **kw}, **e) for e in (dict(embed_bwd="storage"), {}))
+        self.assertEqual((r.table_reads, r.table_gather), (set(), set()), what)
+        self.assertIn(none + why, r.summary(), what)
+        self.assertEqual([op.desc for op in r.ops()], [op.desc for op in r0.ops()], what)
+        self.assertEqual((r.pf, r.release_at, r.gather_slots), (r0.pf, r0.release_at, r0.gather_slots), what)
+        check_repeat_plan(self, r)
+
+  def test_refusals(self):
+    """Refused by message before anything is built: a value other than 'gather' / 'storage'; 'storage' under fsdp_scope
+    'step' -- given, or without the fusion plan, its default; with saved residuals, the one-hot embedding, batch split
+    on Lineage's layers, stash modes; with F&B pairs and the split backward (I / W), which fsdp_scope 'repeat' refuses
+    itself.  A part's table: 'storage' (or None), on a first chunk's 'B' (and its fixed B + R program) only, not with
+    the one-hot embedding."""
+    scfg = self.scfg()
+    cannot = "embed_bwd 'storage' cannot read the table in place with: "
+    with self.assertRaisesRegex(ValueError, "embed_bwd must be 'gather' or 'storage', got 'on'"):
+      pipe(scfg, embed_bwd="on", **self.KW)
+    step = "fsdp_scope 'step' (only under fsdp_scope 'repeat' does the first chunk's backward visit gather"
+    for kw in (dict(fsdp_scope="step"), dict(fsdp_scope=None, overlap=False)):
+      with self.subTest(**kw), self.assertRaisesRegex(ValueError, re.escape(cannot + step)):
+        pipe(scfg, embed_bwd="storage", **{**self.KW, **kw})
+    for what, s2, kw in (
+        ("saved residuals (--save-residuals", dataclasses.replace(scfg, save_residuals=True), {}),
+        ("the one-hot embedding (--embed iota", dataclasses.replace(scfg, iota_embed=True), {}),
+        (
+            "batch split on Lineage's layers",
+            lineage_scfg(fsdp_collectives="xla", iota_embed=False),
+            dict(global_batch=32),
+        ),
+        ("stash 'lite' / modes", scfg, dict(stash="lite")),
+    ):
+      with self.subTest(what), self.assertRaisesRegex(ValueError, re.escape(cannot + what)):
+        pipe(s2, embed_bwd="storage", **{**self.KW, **kw})
+    with self.assertRaisesRegex(ValueError, "fsdp_scope 'repeat' folds its gathers .* F&B pairs"):
+      pipe(scfg, embed_bwd="storage", **{**self.KW, "schedule": "interleaved"}, pair_stages="all")
+    with self.assertRaisesRegex(ValueError, r"the split backward \(I / W\) cannot run this: fsdp_scope 'repeat'"):
+      pipe(self.scfg(layers=2), chunks_per_stage=1, embed_bwd="storage", **{**self.KW, "schedule": "zbh1"})
+    iota = pipe(dataclasses.replace(scfg, iota_embed=True), **self.KW)
+    p, q = self.pipes()
+    part = "table 'storage' (the embedding table read in place by a first chunk's backward): "
+    for prog, kind, kw, why in (
+        (q.progs[1], "B", dict(acc=True), "chunk 1 holds no embedding table"),
+        (q.progs[0], "F", {}, "a 'F' part (only a first chunk's backward, 'B', never reads the table)"),
+        (iota.progs[0], "B", {}, "the one-hot embedding (iota_embed): its VJP traces the table"),
+    ):
+      with self.subTest(why), self.assertRaisesRegex(ValueError, re.escape(part + why)):
+        prog.part(kind, table="storage", **kw)
+    with self.assertRaisesRegex(ValueError, "table: 'storage' or None, got 'on'"):
+      q.progs[0].part("B", table="on")
+    with self.assertRaisesRegex(ValueError, re.escape(part + "the one-hot embedding")):
+      iota.progs[0].bwd_reduce(iota.chunks[2], False, table="storage")
+    self.assertTrue(q.progs[0].bwd_reduce(q.chunks[2], True, table="storage"))  # what 0B1-0B3 run
+
+  def test_flag(self):
+    """--embed-bwd reaches the pipeline through `build`, 'gather' by default; the parser refuses another value, and
+    the pipeline 'storage' with the command line's default --embed iota."""
+    ap = dsp.make_parser()
+    self.assertEqual(ap.parse_args(TINY_ARGS).embed_bwd, "gather")
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      ap.parse_args(TINY_ARGS + ["--embed-bwd", "on"])
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat".split()
+    p, q = (dsp.build(ap.parse_args(args + more)) for more in ("--embed gather --embed-bwd storage".split(), []))
+    with self.assertRaisesRegex(ValueError, "the one-hot embedding"):
+      dsp.build(ap.parse_args(args + ["--embed-bwd", "storage"]))
+    self.assertEqual((p.embed_bwd, sorted(map(p.op_name, p.table_reads))), ("storage", ["0B0", "0B1", "0B2", "0B3"]))
+    self.assertEqual((q.embed_bwd, q.table_reads), ("gather", set()))
+
+  def test_structure(self):
+    """Lowered only.  Every program of chunk 0's backward visit takes the table in its storage layout (its spec and
+    dtype), the gather plan's twin its compute copy; both prune it -- the backward never reads it -- and lower to one
+    text: under XLA's collectives and the collective permutes, shard_mode explicit, and in bf16 (an fp32 master table,
+    a bf16 compute copy)."""
+    bf16 = tiny(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False, **XLA_KERNELS)
+    if not HAVE_TOKAMAX:
+      bf16 = dataclasses.replace(bf16, model=bf16.model.replace(attention_kernel="reference"))
+    for what, scfg in (
+        ("xla", self.scfg()),
+        ("ppermute", self.scfg(fsdp_collectives="ppermute")),
+        ("explicit", explicit(self.scfg())),
+        ("bf16", bf16),
+    ):
+      p, q = self.pipes(scfg)
+      self.assertEqual(len(p.table_reads), 4, what)
+      for j in sorted(p.table_reads):
+        table_report(self, p, q, j, (what, p.op_name(j)))
+
+  @testing.slow
+  def test_runs_bitwise(self):
+    """One microbatch loop and two steps reading the table in place as gathering it, bit for bit (assert_same_run),
+    the plan holding (check_repeat_plan; check_cuts for the cut plan): under XLA's collectives and the collective
+    permutes, shard_mode explicit, batch split (native), on one stage (chunk 0's backward visit gathered in the fused
+    last chunk's programs), cut by the time-balanced plan, and at fsdp 1 with the routed experts read in place too
+    (direct_experts)."""
+    for what, scfg, kw in (
+        ("xla", self.scfg(), {}),
+        ("ppermute", self.scfg(fsdp_collectives="ppermute"), {}),
+        ("explicit", explicit(self.scfg()), {}),
+        ("batch split", self.scfg(**NATIVE_SPLIT), dict(global_batch=32)),
+        ("one stage", self.scfg(), dict(n_stages=1)),
+        ("time pieces", self.scfg(), dict(mk=time_pipe)),
+        ("direct experts", self.scfg(fsdp=1), dict(direct_experts=True)),
+    ):
+      with self.subTest(what):
+        p, q = self.pipes(scfg, **kw)
+        self.assertEqual(len(p.table_reads), 4, what)
+        if what == "time pieces":
+          check_cuts(self, p, what)
+        else:
+          check_repeat_plan(self, p)
+        if what == "direct experts":
+          self.assertTrue(p.direct.get(0))
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"{what}: storage vs gather")
+        p = q = None
+        gc.collect()
+
+  @testing.slow
+  def test_precompile_and_aot(self):
+    """--embed-bwd storage through the command line's build (DeepSeek tiny at fsdp 2 x ep 2, V=2, breadth with weights
+    per visit, the gather embedding): precompile compiles every program a step runs, so the step compiles nothing;
+    built ahead of time it compiles the same programs.  The step's loss and gradient norm are the gather plan's bit
+    for bit, in the command line's bf16."""
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat --embed gather".split()
+    ap = dsp.make_parser()
+    a = ap.parse_args(args + ["--embed-bwd", "storage"])
+    p = dsp.build(a)
+    aot = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, layout=a.layout), aot=True)
+    self.assertEqual(len(p.table_reads), 4)
+    n, _ = p.precompile(threads=16)
+    aot.precompile(threads=16)
+    self.assertEqual(n, len(set(p.dispatched())) + sum(2 + bool(f) for f in p.final_slots))
+    self.assertEqual(sorted(name for name, _ in aot.compiled), sorted(name for name, _ in p.compiled))
+    trees, out = host_weights(p), []
+    for r in (p, dsp.build(ap.parse_args(args))):
+      params, opts, wc0 = r.init_state(r.params_from_chunks(trees))
+      batch, lrs = r.synthetic_batch(1), r.lr_arrays(1e-3)
+      jax.block_until_ready((params, opts, wc0, batch, lrs))
+      with compiles() as names:
+        params, opts, wc0, lacc, gn = r.step(params, opts, wc0, batch, lrs)
+        jax.block_until_ready((params, opts, lacc))
+      out.append((float(jnp.sum(lacc)), float(gn)))
+      if r is p:
+        self.assertEqual(names, [])
+    self.assertEqual(out[0], out[1])
+
+
+def held_outputs(t, r, s, tag):
+  """Stage s's update_gather and gather_first of pipeline r, traced: each returns the gather_slots' chunks, then the
+  leaves it holds for a chunk's visit (StagePrograms.held), each as the visit plan's gather makes its compute copy
+  (shape, dtype, spec) -- under held_apart (--head-gather wait) the gather_slots' chunks alone, and gather_held the
+  held leaves, so -> the held entries' avals."""
+  st, chs = r.stages[s], r.stage_chunks[s]
+  params = [r._avals(s, "storage", c) for c in chs]
+  grads = [r._avals(s, "grads", c) for c in chs]
+  mu = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, st.adam["mu_dtype"], sharding=a.sharding), params)
+  opt = {"mu": mu, "nu": params, "count": r._avals(s, "scalar_i")}
+  sqs = [r._avals(s, "scalar_f") for _ in range(r.S)]
+  outs = [jax.eval_shape(st.gather_first, params), jax.eval_shape(st.update_gather, params, opt, grads, sqs, sqs[0])[3]]
+  n = len(r.gather_slots[s])
+  apart = st.held_apart and bool(st.held)
+  t.assertEqual(st.gather_held is not None, apart, tag)
+  if apart:
+    for got in outs:
+      t.assertEqual(len(got), n, (tag, "the update's and the first gather's outputs: no held leaf"))
+    outs = [[None] * n + list(jax.eval_shape(st.gather_held, params))]
+  for got in outs:
+    t.assertEqual(len(got), n + len(st.held), tag)
+    for (i, ids), leaves in zip(st.held, got[n:]):
+      want = jax.tree.leaves(r._avals(s, "compute", chs[i]))
+      av = lambda x: (x.shape, x.dtype, spec_of(x))
+      t.assertEqual([av(x) for x in leaves], [av(want[j]) for j in ids], tag)
+  return outs[0][n:]
+
+
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2")
+class HeadGatherUpdate(unittest.TestCase):
+  """--head-gather update: under --fsdp-scope repeat, on a stage other than chunk 0's that holds the fused last chunk,
+  the update program gathers the chunk's head (logits_dense) with the stage's first-visit chunk, and the step holds
+  it until the chunk's visit, whose gather leaves it out (Pipeline.held, StagePrograms.held) -- the head's gather
+  moves from the forwards that host the visit's gather into the update, inside the wait before the stage's first
+  forward.  --head-gather wait: the same head held for the same visit, gathered by a program of its own at the step's
+  start (StagePrograms.gather_held, held_apart), not by the update, whose outputs then hold no head.  Gathers are
+  copies: a step is the visit plan's bit for bit.  DeepSeek's cases; the Qwen ones are
+  ds_ep_qwen_test.QwenHeadGather."""
+
+  KW = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+
+  def tearDown(self):
+    gc.collect()  # (RepeatScope.tearDown's reason)
+
+  @staticmethod
+  def scfg(**kw):
+    """tiny_xla at fsdp 2 x ep 2 under XLA's collectives (`kw` over it)."""
+    return tiny_xla(**{**dict(layers=4, fsdp=2, ep=2, fsdp_collectives="xla"), **kw})
+
+  def pipes(self, scfg=None, mk=pipe, hg="update", **kw):
+    """(`hg`, visit) pipelines of `scfg` (default `scfg()`), V=2, M=4, breadth with weights per visit (KW, `kw` over
+    it), built by `mk` (pipe, or time_pipe) without MaxText: the fused last chunk 3 on stage 1, whose first visit is
+    chunk 1's; chunk 3's visit gathered in 1F0-1F3."""
+    k = {**self.KW, **kw}
+    return mk(scfg or self.scfg(), head_gather=hg, **k), mk(scfg or self.scfg(), **k)
+
+  def test_plan(self):
+    """Nothing compiled.  'update': stage 1's update holds chunk 3's head (held; StagePrograms.held, slot 1), and chunk
+    3's visit gather in 1F0-1F3 (held_gather) takes the visit plan's leaves but the head; every other descriptor, the
+    releases, the update's gather_slots and the reduce-scatters are the visit plan's, stage 0's update holds nothing;
+    check_repeat_plan walks the head from the step's start, with the visit plan's peaks; the summary names it.
+    'visit' (the default) changes nothing and says nothing.  Where the fused last chunk is on chunk 0's stage (one
+    stage, V placement) or the update gathers it whole anyway (V=1: its stage's first visit; pf_split 0: no host),
+    nothing changes, and the summary says why."""
+    p, q = self.pipes()
+    h = p.leaf_names[3].index("logits_dense")
+    hosts = sorted(j for j, (b, _) in q.pf.items() if b == 3)
+    self.assertEqual((p.held, sorted(p.held_gather)), ({3: (h,)}, hosts))
+    self.assertEqual([p.op_name(j) for j in hosts], ["1F0", "1F1", "1F2", "1F3"])
+    self.assertEqual(([st.held for st in p.stages], [st.held for st in q.stages]), ([(), ((1, (h,)),)], [(), ()]))
+    got = lambda r: set().union(*(set(g) for b, g in r.pf.values() if b == 3))
+    self.assertIn(h, got(q))
+    self.assertEqual(got(p), got(q) - {h})
+    for a, b in zip(p.ops(), q.ops(), strict=True):
+      if a.j not in hosts:
+        self.assertEqual((a.desc, a.rs, a.rs_self), (b.desc, b.rs, b.rs_self), p.op_name(a.j))
+    self.assertEqual(
+        (p.release_at, p.gather_slots, p.rs_at, p.final_slots), (q.release_at, q.gather_slots, q.rs_at, q.final_slots)
+    )
+    self.assertEqual(check_repeat_plan(self, p), check_repeat_plan(self, q))
+    want = "head gather (update): c3's logits_dense in update_s1, held for its visit; its gather in 1F0 1F1 1F2 1F3"
+    self.assertIn(want + " leaves it out", p.summary())
+    self.assertEqual((q.head_gather, q.held, q.held_gather, q.head_summary()), ("visit", {}, set(), ""))
+    self.assertNotIn("head gather", q.summary())
+    # 'wait': the same plan -- the same head held for the same visit, every descriptor 'update''s -- but stage 1's
+    # StagePrograms gathers it apart (held_apart: gather_held), and the summary names that program
+    w, _ = self.pipes(hg="wait")
+    self.assertEqual((w.held, w.held_gather), (p.held, p.held_gather))
+    self.assertEqual([st.held for st in w.stages], [st.held for st in p.stages])
+    self.assertEqual([(st.held_apart, st.gather_held_name) for st in w.stages], [(True, None), (True, "gather_s1_held3")])
+    self.assertEqual([(st.held_apart, st.gather_held) for st in p.stages], [(False, None)] * 2)
+    self.assertEqual([op.desc for op in w.ops()], [op.desc for op in p.ops()])
+    plan = lambda r: (r.pf, r.release_at, r.gather_slots, r.rs_at, r.final_slots)
+    self.assertEqual(plan(w), plan(p))
+    self.assertEqual(check_repeat_plan(self, w), check_repeat_plan(self, q))
+    want = "head gather (wait): c3's logits_dense in gather_s1_held3 at the step's start, held for its visit; its gather"
+    self.assertIn(want + " in 1F0 1F1 1F2 1F3 leaves it out", w.summary())
+    first = "the fused last chunk is on chunk 0's stage s0, whose update must not hold up its first forward"
+    first_w = "the fused last chunk is on chunk 0's stage s0, which has no wait before its first forward"
+    v1, pf0 = "the update gathers c1 whole: its stage's first visit", "the update gathers c3 whole: no op of an earlier"
+    for what, scfg, kw, why, why_w in (
+        ("one stage", self.scfg(), dict(n_stages=1), first, first_w),
+        ("V placement", self.scfg(), dict(placement="v"), first, first_w),
+        ("V=1", self.scfg(layers=2), dict(chunks_per_stage=1), v1, None),
+        ("pf_split 0", self.scfg(), dict(pf_split=0), pf0, None),
+    ):
+      for hg, because in (("update", why), ("wait", why_w or why)):
+        with self.subTest(what, hg=hg):
+          r, r0 = (pipe(scfg, **{**self.KW, **kw}, **e) for e in (dict(head_gather=hg), {}))
+          self.assertEqual((r.held, r.held_gather, [st.held for st in r.stages]), ({}, set(), [()] * r.S), what)
+          self.assertEqual([st.gather_held for st in r.stages], [None] * r.S, what)
+          self.assertIn(f"head gather ({hg}): none (" + because, r.summary(), what)
+          self.assertEqual([op.desc for op in r.ops()], [op.desc for op in r0.ops()], what)
+          self.assertEqual((r.pf, r.release_at, r.gather_slots), (r0.pf, r0.release_at, r0.gather_slots), what)
+          check_repeat_plan(self, r)
+
+  def test_update_program(self):
+    """Traced only.  Stage 1's update_gather and gather_first return chunk 1, then the head -- as the visit plan's
+    gather makes its compute copy -- and the update is named for it (update_s1_ag1_held3); the visit plan's return
+    chunk 1 alone.  Under 'wait' they return chunk 1 alone too, named as the visit plan's, and gather_held
+    (gather_s1_held3) returns the head.  The HBM walk (ds_ep_aot.hbm_walk) holds the head on stage 1 from the step's
+    start (the head's compute bytes more there) under either, the visit plan's weights from chunk 3's visit on, and
+    under 'wait' prices gather_held there; stage 0's walk is the visit plan's.  Nothing compiled, the walk says what
+    of the update it could not price: the next step's gathered weights -- chunk 1's, the head too under 'update'."""
+    from maxtext.experimental.mpmd.jax import ds_ep_aot
+
+    p, q = self.pipes()
+    w, _ = self.pipes(hg="wait")
+    h = p.leaf_names[3].index("logits_dense")
+    (head,) = held_outputs(self, p, 1, "update")
+    self.assertEqual(held_outputs(self, w, 1, "wait"), [head])
+    self.assertEqual(held_outputs(self, q, 1, "visit"), [])
+    for r in (p, w):
+      self.assertEqual(held_outputs(self, r, 0, (r.head_gather, "s0")), [])
+    self.assertEqual(len(head), 1)
+    names = [r.stages[1].update_gather.__name__ for r in (p, w, q)]
+    self.assertEqual(names, ["update_s1_ag1_held3", "update_s1_ag1", "update_s1_ag1"])
+    self.assertEqual(w.stages[1].gather_held.__name__, "gather_s1_held3")
+    nbytes = ds_ep_aot._shard_bytes(jax.tree.leaves(p._avals(1, "compute", p.chunks[3]))[h])
+    walk = lambda r, s: {at: parts["weights"] for at, parts in ds_ep_aot.hbm_walk(r, s, trace=True)["trace"]}
+    wp, ww, wq = walk(p, 1), walk(w, 1), walk(q, 1)
+    self.assertEqual((wp["step start"] - wq["step start"], wp["3F0"] - wq["3F0"]), (nbytes, 0))
+    self.assertEqual({k: v for k, v in ww.items() if k != "gather_s1_held3"}, wp)
+    self.assertEqual(ww["gather_s1_held3"], wp["step start"])
+    self.assertEqual(walk(p, 0), walk(q, 0))
+    self.assertEqual(walk(w, 0), walk(q, 0))
+    chunk1 = ds_ep_aot._tree_bytes(p._avals(1, "compute", p.chunks[1]))
+    unpriced = [ds_ep_aot.hbm_walk(r, 1)["update_unpriced"] for r in (p, w, q)]
+    self.assertEqual(unpriced, [chunk1 + nbytes, chunk1, chunk1])
+
+  def test_refusals(self):
+    """Refused by message before anything is built: a value other than 'visit' / 'update'; 'update' under fsdp_scope
+    'step' -- given, or without the fusion plan, its default -- and under batch split on Lineage's layers.
+    StagePrograms refuses a held slot the update gathers whole, or one with nothing to hold."""
+    scfg = self.scfg()
+    with self.assertRaisesRegex(ValueError, "head_gather must be 'visit', 'update' or 'wait', got 'on'"):
+      pipe(scfg, head_gather="on", **self.KW)
+    step = "fsdp_scope 'step' (only under fsdp_scope 'repeat' does the fused last chunk's visit gather it"
+    for hg in ("update", "wait"):
+      cannot = f"head_gather '{hg}' cannot hold the head with: "
+      for kw in (dict(fsdp_scope="step"), dict(fsdp_scope=None, overlap=False)):
+        with self.subTest(hg=hg, **kw), self.assertRaisesRegex(ValueError, re.escape(cannot + step)):
+          pipe(scfg, head_gather=hg, **{**self.KW, **kw})
+      with self.assertRaisesRegex(ValueError, re.escape(cannot + "batch split on Lineage's layers (not covered)")):
+        pipe(lineage_scfg(fsdp_collectives="xla"), head_gather=hg, **{**self.KW, "global_batch": 32})
+    p, _ = self.pipes()
+    for held in ({0: (1,)}, {1: ()}, {2: (1,)}):
+      with self.subTest(held=held), self.assertRaisesRegex(ValueError, "held: slots .* the update does not gather"):
+        ds_ep.StagePrograms(p.stage_scfg[1], p.stage_chunks[1], p.meshes[1], gather_slots=(0,), held=held)
+
+  def test_flag(self):
+    """--head-gather reaches the pipeline through `build`, 'visit' by default; the parser refuses another value."""
+    ap = dsp.make_parser()
+    self.assertEqual(ap.parse_args(TINY_ARGS).head_gather, "visit")
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      ap.parse_args(TINY_ARGS + ["--head-gather", "on"])
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat".split()
+    more = (["--head-gather", "update"], ["--head-gather", "wait"], [])
+    p, w, q = (dsp.build(ap.parse_args(args + m)) for m in more)
+    self.assertEqual((p.head_gather, p.held), ("update", {3: (p.leaf_names[3].index("logits_dense"),)}))
+    self.assertEqual((w.head_gather, w.held, w.stages[1].held_apart), ("wait", p.held, True))
+    self.assertEqual((q.head_gather, q.held), ("visit", {}))
+
+  @testing.slow
+  def test_runs_bitwise(self):
+    """One microbatch loop and two steps -- the second from the head the first step's update gathered -- holding the
+    head as gathering it in its visit, bit for bit (assert_same_run), the plan holding (check_repeat_plan; check_cuts
+    for the cut plan): under XLA's collectives and the collective permutes, shard_mode explicit, batch split (native),
+    cut by the time-balanced plan, at fsdp 1 with the routed experts read in place (direct_experts: the visit's
+    gather holds neither), and with --embed-bwd storage too."""
+    for what, scfg, kw in (
+        ("xla", self.scfg(), {}),
+        ("ppermute", self.scfg(fsdp_collectives="ppermute"), {}),
+        ("explicit", explicit(self.scfg()), {}),
+        ("batch split", self.scfg(**NATIVE_SPLIT), dict(global_batch=32)),
+        ("time pieces", self.scfg(), dict(mk=time_pipe)),
+        ("direct experts", self.scfg(fsdp=1), dict(direct_experts=True)),
+        ("embed bwd storage", self.scfg(iota_embed=False), dict(embed_bwd="storage")),
+    ):
+      with self.subTest(what):
+        p, q = self.pipes(scfg, **kw)
+        self.assertEqual(list(p.held), [3], what)
+        if what == "time pieces":
+          check_cuts(self, p, what)
+        else:
+          check_repeat_plan(self, p)
+        if what == "direct experts":
+          self.assertTrue(p.direct.get(3))
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"{what}: update vs visit")
+        p = q = None
+        gc.collect()
+
+  @testing.slow
+  def test_wait_runs_bitwise(self):
+    """--head-gather wait: one microbatch loop and two steps -- each gathering the head at its start -- holding the
+    head as gathering it in its visit, bit for bit (assert_same_run), the plan holding: under XLA's collectives, batch
+    split (native) and cut by the time-balanced plan."""
+    for what, scfg, kw in (
+        ("xla", self.scfg(), {}),
+        ("batch split", self.scfg(**NATIVE_SPLIT), dict(global_batch=32)),
+        ("time pieces", self.scfg(), dict(mk=time_pipe)),
+    ):
+      with self.subTest(what):
+        p, q = self.pipes(scfg, hg="wait", **kw)
+        self.assertEqual((list(p.held), p.stages[1].gather_held is not None), ([3], True), what)
+        if what == "time pieces":
+          check_cuts(self, p, what)
+        else:
+          check_repeat_plan(self, p)
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"{what}: wait vs visit")
+        p = q = None
+        gc.collect()
+
+  @testing.slow
+  def test_held_head_freed_after_its_visit(self):
+    """The head held for chunk 3's visit is the loop's own: once that visit releases the chunk (after 3F3) its array
+    is gone -- nothing that carried it to the visit's gather (from wc0 under 'update', from gather_held's outputs at
+    the step's start under 'wait'; the loop's locals, the step state) outlives the release."""
+    for hg in ("update", "wait"):
+      with self.subTest(hg=hg):
+        p, _ = self.pipes(hg=hg)
+        refs = []
+        params, _, wc0 = p.init(jax.random.key(1))
+        if hg == "update":
+          (head,) = wc0[1][len(p.gather_slots[1])]
+          refs.append(weakref.ref(head))
+          del head
+        else:
+          self.assertEqual(len(wc0[1]), len(p.gather_slots[1]))  # the first gather holds no head
+          real = p.stages[1].gather_held
+
+          def held_spy(ps):
+            got = real(ps)
+            refs.append(weakref.ref(got[0][0]))
+            return got
+
+          p.stages[1].gather_held = held_spy
+        release, freed = p._release, []
+
+        def spy(st, op):
+          release(st, op)
+          if 3 in p.release_at.get(op.j, ()):
+            gc.collect()
+            freed.append((p.op_name(op.j), refs[0]() is not None))
+
+        p._release = spy
+        p.loss_and_grads_overlap(params, wc0, p.synthetic_batch(2), consume=True)
+        self.assertEqual(freed, [("3F3", False)], hg)  # (the release, the held head still alive)
+        p = None
+        gc.collect()
+
+  @testing.slow
+  def test_precompile_and_aot(self):
+    """--head-gather update and wait through the command line's build (DeepSeek tiny at fsdp 2 x ep 2, V=2, breadth
+    with weights per visit): precompile compiles every program a step runs -- under 'update' the update and the first
+    gather with the head among them, under 'wait' gather_held besides -- so the step compiles nothing; built ahead of
+    time it compiles the same programs.  The step's loss and gradient norm, and the next step's, are the visit plan's
+    bit for bit, in the command line's bf16."""
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat".split()
+    ap = dsp.make_parser()
+    for hg, name in (("update", "update_s1_ag1_held3"), ("wait", "gather_s1_held3")):
+      with self.subTest(hg=hg):
+        self._precompile_and_aot(ap, args, hg, name)
+
+  def _precompile_and_aot(self, ap, args, hg, name):
+    a = ap.parse_args(args + ["--head-gather", hg])
+    p = dsp.build(a)
+    aot = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, layout=a.layout), aot=True)
+    self.assertEqual(list(p.held), [3])
+    n, _ = p.precompile(threads=16)
+    aot.precompile(threads=16)
+    apart = sum(st.gather_held is not None for st in p.stages)
+    self.assertEqual(apart, hg == "wait")
+    self.assertEqual(n, len(set(p.dispatched())) + sum(2 + bool(f) for f in p.final_slots) + apart)
+    self.assertEqual(sorted(x for x, _ in aot.compiled), sorted(x for x, _ in p.compiled))
+    self.assertIn(name, [x for x, _ in p.compiled])
+    self.assertEqual(p.dispatches()[0], len(p.dispatched()) + p.S + sum(1 for f in p.final_slots if f) + apart)
+    trees, out = host_weights(p), []
+    for r in (p, dsp.build(ap.parse_args(args))):
+      params, opts, wc0 = r.init_state(r.params_from_chunks(trees))
+      batch, lrs = r.synthetic_batch(1), r.lr_arrays(1e-3)
+      jax.block_until_ready((params, opts, wc0, batch, lrs))
+      steps = []
+      with compiles() as names:
+        for _ in range(2):  # the second step from the head the first one's update gathered
+          params, opts, wc0, lacc, gn = r.step(params, opts, wc0, batch, lrs)
+          steps.append((lacc, gn))
+        jax.block_until_ready((params, opts, steps))
+      out.append([(float(jnp.sum(lacc)), float(gn)) for lacc, gn in steps])
+      if r is p:
+        self.assertEqual(names, [])
+    self.assertEqual(out[0], out[1])
+
+
+def check_rs_end(t, p, q, tag):
+  """p's plan under rs_end 'all' against q's, the same pipeline's under 'sync' (the plan every stage starts from):
+  chunk 0's stage and every synchronous one are not weighed; a stage whose RsEnd moved reduce-scatters every chunk in
+  one program after its last backward -- all of its slots final, no host of its reduce-scatters, no rs_self, no partial
+  sumsq -- and any other keeps q's plan of it; the gathers are q's.  Each RsEnd's decision follows from its numbers --
+  its estimate the cost model's reduce-scatters of every leaf of its chunks (ds_ep.fsdp_leaf_costs), its drain the
+  simulated end of its last op to the latest, over the other stages, of their last op's end plus what their end-of-step
+  reduce in q's plan adds (a standalone reduce whole; a folded one whole on a synchronous stage, else what it outlasts
+  its backward by), or, where the program costs give it a measured drain (`drain<s>`) of a capture of as many stages
+  (`drain_stages`, where given), that one (`measured`, recorded under the bytes model too) -- and every chunk is
+  reduce-scattered exactly once.  -> the stages moved."""
+  C, order, place, S = p.C, p.order, p.place, p.S
+  m = p.rs_end_cost
+  weighed = {s for s in range(S) if s != place[0] and s not in p.sync_stages}
+  t.assertEqual(set(p.rs_end_plan), weighed, tag)
+  ends = {}
+  sched.timed_simulate(
+      order, place, p.costs, p.costs["xfer"], fuse_last=True, modes=p.modes, fuse=p.fuse, pair_gain=p.pair_gain, ends=ends
+  )
+  last = [max(ends[a] for a in order if place[a[0]] == s) for s in range(S)]
+  ms = lambda s, cs: sum(
+      cost
+      for c in cs
+      for _, cost, _ in ds_ep.fsdp_leaf_costs(
+          p.stage_scfg[s], p.chunks[c], "R", m, functools.partial(p.chips_spanned, s, model=m)
+      )
+  )
+  table = sched.cost_table(p.costs, C)
+
+  def tail(s):
+    out = ms(s, [q.stage_chunks[s][i].index for i in q.final_slots[s]])
+    for j in (j for j in q.rs_self if place[order[j][0]] == s):
+      c, k, mb = order[j]
+      own = ms(s, [c])
+      out += own if s in q.sync_stages else max(0.0, own - table(c, k, q.modes.get((c, mb), "r")))
+    return out
+
+  on = lambda r, s: (
+      {j: v for j, v in r.rs_at.items() if place[v[0]] == s},
+      {j: v for j, v in r.rs_pieces.items() if place[v[0]] == s},
+      [j for j in r.rs_self if place[order[j][0]] == s],
+      r.final_slots[s],
+      r.n_partial_sq[s],
+  )
+  moved = set()
+  for s in range(S):
+    r = p.rs_end_plan.get(s)
+    chunks = tuple(ch.index for ch in p.stage_chunks[s])
+    if r is not None:
+      t.assertEqual((r.stage, r.chunks), (s, chunks), tag)
+      measured, n = p.costs.get(f"drain{s}"), p.costs.get("drain_stages")
+      measured = None if measured is None or (n is not None and int(n) != S) else float(measured)
+      t.assertEqual(r.measured, measured, (tag, s))
+      if m.timed:
+        drain = max(last[x] + tail(x) for x in range(S) if x != s) - last[s]
+        drain = drain if measured is None else measured
+        np.testing.assert_allclose((r.ms, r.drain), (ms(s, chunks), drain), rtol=1e-12, err_msg=str((tag, s)))
+        t.assertEqual(r.moved, r.ms <= p.fsdp_margin * r.drain, (tag, s))
+      else:
+        t.assertEqual((r.ms, r.drain, r.moved), (None, None, False), (tag, s))
+    if r is not None and r.moved:
+      moved.add(s)
+      t.assertEqual(on(p, s), ({}, {}, [], tuple(range(len(chunks))), 0), (tag, s))
+    else:
+      t.assertEqual(on(p, s), on(q, s), (tag, s))
+  for c in range(C):  # every chunk once: by its hosts' groups (whole), in its stage's final reduce, or by its rs_self
+    got = [i for v in p.rs_at.values() if v[0] == c for i in v[1]]
+    ways = [bool(got), p.slot[c] in p.final_slots[place[c]], p.last_writer[c] in p.rs_self]
+    t.assertEqual(sum(ways), 1, (tag, c, ways))
+    if got:
+      t.assertEqual(sorted(set(got)), list(range(p.n_leaves[c])), (tag, c))
+  t.assertEqual((p.pf, p.pf_pieces, p.gather_slots), (q.pf, q.pf_pieces, q.gather_slots), tag)
+  if p.fsdp_scope == "repeat":
+    t.assertEqual(p.release_at, q.release_at, tag)
+    t.assertEqual(check_repeat_plan(t, p), check_repeat_plan(t, q), tag)
+  return moved
+
+
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2, and four of fsdp 1 x ep 2")
+class RsEnd(unittest.TestCase):
+  """--rs-end all: every stage other than chunk 0's -- not a synchronous one, which reduces at its end anyway --
+  whose estimated reduce fits --fsdp-margin x its drain (Pipeline._plan_rs_end: the FSDP cost model's
+  reduce-scatters of its chunks, against an estimate of how long it waits after its last op for the other stages'
+  last ops and end-of-step reduces, which the gradient norm needs before any update) reduce-scatters every chunk in one
+  program after its last backward; one that does not fit keeps its plan, and so does chunk 0's stage.  Each gradient is
+  the same reduce-scatter of the same accumulator: a step is the default plan's bit for bit but the moved stage's
+  sumsq, summed in another grouping (assert_same_run regrouped).  DeepSeek's cases; the Qwen ones are
+  ds_ep_qwen_test.QwenRsEnd."""
+
+  KW = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+
+  def tearDown(self):
+    gc.collect()  # (RepeatScope.tearDown's reason)
+
+  @staticmethod
+  def scfg(**kw):
+    """tiny_xla at fsdp 2 x ep 2 under XLA's collectives (`kw` over it)."""
+    return tiny_xla(**{**dict(layers=4, fsdp=2, ep=2, fsdp_collectives="xla"), **kw})
+
+  def pipes(self, scfg=None, mk=pipe, **kw):
+    """(all, sync) pipelines of `scfg` (default `scfg()`), V=2, M=4, breadth with weights per visit (KW, `kw` over it),
+    built by `mk` without MaxText: `pipe` under the TPU7x cost model (fsdp_cost_model 'tpu7x', on CPU its chips
+    TPU7x's), or time_pipe (its own, TINY_FSDP_COST).  Chunk 3, the fused last, and chunk 1 on stage 1."""
+    k = {**self.KW, **({} if mk is time_pipe else dict(fsdp_cost_model="tpu7x")), **kw}
+    return mk(scfg or self.scfg(), rs_end="all", **k), mk(scfg or self.scfg(), **k)
+
+  def test_plan(self):
+    """Nothing compiled.  Stage 1 fits (a tiny chunk's reduce-scatters, a few ms under the TPU7x model, against drains
+    of the default program costs' tens of ms) and reduces c[1, 3] in one program after 1B3: no host of chunk 3's
+    reduce-scatter in 1B0-1B3 (its plan under 'sync') and no partial sumsq on it; stage 0 keeps its plan, the gathers,
+    releases and update gathers are the sync plan's (check_rs_end), check_repeat_plan's peaks too, and the summary says
+    so.  'sync' (the default) changes nothing and says nothing.  The same under the step scope (check_plan's rules), V
+    placement (stage 1 holds chunks 1 and 2) and the time-balanced pieces (stage 1's cut reduce-scatters gone)."""
+    p, q = self.pipes()
+    self.assertEqual(check_rs_end(self, p, q, "repeat"), {1})
+    self.assertTrue([j for j, (c, _) in q.rs_at.items() if q.place[c] == 1])  # what it moved
+    self.assertEqual((p.final_slots, p.n_partial_sq[1]), ([q.final_slots[0], (0, 1)], 0))
+    r = p.rs_end_plan[1]
+    want = (
+        "rs end (all; tpu7x model, drains on the default program costs): s1 reduces c[1, 3] after 1B3: "
+        f"{r.ms:.1f} ms in 0.85 x its ~{r.drain:.1f} ms drain"
+    )
+    self.assertIn(want, p.summary())
+    self.assertEqual((q.rs_end, q.rs_end_plan, q.rs_end_summary()), ("sync", {}, ""))
+    self.assertNotIn("rs end", q.summary())
+    for what, kw in (
+        ("step scope", dict(fsdp_scope="step")),
+        ("V placement", dict(placement="v")),
+        ("time pieces", dict(mk=time_pipe)),
+    ):
+      with self.subTest(what):
+        a, b = self.pipes(**kw)
+        self.assertEqual(check_rs_end(self, a, b, what), {1}, what)
+        if what == "step scope":
+          ScheduleChoice.check_plan(self, a)
+        if what == "V placement":
+          self.assertEqual([ch.index for ch in a.stage_chunks[1]], [1, 2])
+        if what == "time pieces":
+          self.assertTrue([j for j, (c, _) in b.rs_pieces.items() if b.place[c] == 1])
+          self.assertFalse([cut for cut in a.fsdp_cuts if cut.kind == "R" and a.place[cut.chunk] == 1])
+          check_cuts(self, a, what)
+
+  def test_gated_per_stage(self):
+    """Each stage weighs its own drain: at four stages (V=2, fsdp 1 x ep 2) the drains grow away from chunk 0's stage
+    (stage s waits for the backwards of stages s-1 .. 0 below it) -- on program costs a hundredth of the default ones,
+    stage 1's and 2's do not hold their reduce and keep their plans, stage 3's does and moves; on the default costs all
+    three move; on costs a thousandth of them none does (each decision checked against its numbers: check_rs_end).
+    Under a cost model that times nothing (the bytes model; 'auto' on CPU) no stage moves, and the summary says why;
+    one stage has none to weigh."""
+    scfg = tiny_xla(layers=8, fsdp=1, ep=2, fsdp_collectives="xla")
+    for scale, want in ((1.0, {1, 2, 3}), (0.01, {3}), (0.001, set())):
+      costs = {k: v * scale for k, v in sched.TPU7X_COSTS.items()}
+      with self.subTest(scale=scale):
+        p, q = self.pipes(scfg, n_stages=4, costs=costs)
+        self.assertEqual(check_rs_end(self, p, q, scale), want, scale)
+        drains = [p.rs_end_plan[s].drain for s in (1, 2, 3)]
+        self.assertEqual(drains, sorted(drains), scale)
+        self.assertIn("drains on the --costs program costs", p.rs_end_summary())
+        for s in sorted({1, 2, 3} - want):
+          self.assertIn(f"s{s} keeps its plan: ", p.rs_end_summary())
+    # each stage its own measured drain (drain<s>), in place of its simulated one: on the hundredth costs stage 3
+    # alone moved; measured, stage 1 (5 s) and 3 (2 s) move and stage 2 (1 us) keeps its plan
+    costs = {k: v * 0.01 for k, v in sched.TPU7X_COSTS.items()}
+    measured = {1: 5000.0, 2: 0.001, 3: 2000.0}
+    with self.subTest("measured"):
+      p, q = self.pipes(scfg, n_stages=4, costs={**costs, **{f"drain{s}": v for s, v in measured.items()}})
+      self.assertEqual(check_rs_end(self, p, q, "measured"), {1, 3})
+      got = {s: (r.measured, r.drain) for s, r in p.rs_end_plan.items()}
+      self.assertEqual(got, {s: (v, v) for s, v in measured.items()})
+    for model in ("bytes", "auto"):
+      with self.subTest(model=model):
+        p, q = self.pipes(fsdp_cost_model=model)
+        self.assertEqual(check_rs_end(self, p, q, model), set())
+        self.assertEqual(p.rs_end_plan[1].why, "keeps its plan: the bytes model times no reduce-scatter")
+        self.assertIn("rs end (all; bytes model): s1 keeps its plan: the bytes model", p.summary())
+    one = pipe(self.scfg(), n_stages=1, rs_end="all", fsdp_cost_model="tpu7x", **self.KW)
+    self.assertEqual(one.rs_end_plan, {})
+    none = "rs end (all; tpu7x model, drains on the default program costs): none (no stage but chunk 0's, s0, whose"
+    self.assertIn(none, one.summary())
+
+  def test_tail(self):
+    """What a stage's own end-of-step reduce adds after its last op (rs_end_tail), in the drain's estimate: a
+    standalone reduce whole; a reduce-scatter folded into the last backward (rs_self: M=8 with rs_reserve, as fsdp2-ep2)
+    whole on a synchronous stage (sync_collective_stages patched: on CPU none is) and, offloaded, what it outlasts the
+    backward's program cost by -- here none, the tiny chunk's reduce-scatter under that backward's 51.3 ms."""
+    kw = dict(n_micro=8, global_batch=32, rs_reserve=True)
+    with mock.patch.object(dsp, "sync_collective_stages", lambda meshes: frozenset({0})):
+      p, q = self.pipes(**kw)
+    r, _ = self.pipes(**kw)
+    (j,) = [j for j in q.rs_self if q.place[q.order[j][0]] == 0]
+    self.assertEqual(q.order[j], (0, "B", 7))
+    own = p.reduce_ms(0, [0])
+    self.assertGreater(own, 0)
+    self.assertEqual(p.sync_stages, frozenset({0}))
+    self.assertEqual(p.rs_end_tail(0, (), j), own)
+    self.assertEqual(r.rs_end_tail(0, (), j), max(0.0, own - sched.TPU7X_COSTS["B0"]))
+    self.assertEqual(r.rs_end_tail(0, (0, 1), None), r.reduce_ms(0, [0, 2]))
+    check_rs_end(self, p, q, "synchronous stage 0")
+    self.assertGreater(p.rs_end_plan[1].drain, r.rs_end_plan[1].drain)
+
+  def test_measured_drain(self):
+    """A measured drain in the program costs (`drain<s>`, as `xprof_utils costs` reads it off a capture: the time a stage's
+    devices waited between their last microbatch program and their update) is weighed in place of the simulated one:
+    on program costs a thousandth of the default ones stage 1's simulated drain cannot hold its reduce and it keeps its
+    plan; with a measured drain of 1 s it moves, and the summary names both drains and where the measured one came
+    from; a measured drain under the simulated one is weighed all the same (taken off a run without the move,
+    it errs short of the drain the move leaves) -- and on the default program costs too (a --costs of drains alone:
+    the summary says whose program costs simulated the other).  Drains whose capture named another number of stages
+    (`drain_stages`) are not this pipeline's stages': unused, and the summary says why.  Under the bytes model, which
+    weighs nothing, the record keeps the measured drain.  check_rs_end recomputes each."""
+    costs = {k: v * 0.001 for k, v in sched.TPU7X_COSTS.items()}
+    p, q = self.pipes(costs=costs)
+    self.assertEqual(check_rs_end(self, p, q, "simulated"), set())
+    sim = p.rs_end_plan[1].drain
+    self.assertIsNone(p.rs_end_plan[1].measured)
+    self.assertNotIn("measured", p.rs_end_summary())
+    p, q = self.pipes(costs={**costs, "drain1": 1000.0})
+    self.assertEqual(check_rs_end(self, p, q, "measured 1 s"), {1})
+    r = p.rs_end_plan[1]
+    self.assertEqual((r.drain, r.measured), (1000.0, 1000.0))
+    self.assertIn(f"in 0.85 x its ~1000.0 ms drain (measured; simulated {sim:.1f})", p.rs_end_summary())
+    self.assertIn("drains on the --costs program costs, measured ones of the --costs table): s1", p.rs_end_summary())
+    p, q = self.pipes(costs={**costs, "drain1": sim / 2})
+    self.assertEqual(check_rs_end(self, p, q, "measured, shorter"), set())
+    r = p.rs_end_plan[1]
+    self.assertEqual((r.drain, r.measured), (sim / 2, sim / 2))
+    self.assertIn(f"its ~{sim / 2:.1f} ms drain (measured; simulated {sim:.1f})", p.rs_end_summary())
+    rec = json.loads(json.dumps(p.rs_end_record()))
+    self.assertEqual((rec["stages"]["1"]["measured"], rec["costs_source"], rec["drain_stages"]), (sim / 2, None, None))
+    p, q = self.pipes(costs={"drain1": 1000.0})
+    self.assertEqual(check_rs_end(self, p, q, "measured, default program costs"), {1})
+    self.assertIn("drains on the default program costs, measured ones of", p.rs_end_summary())
+    for n, want in ((2, {1}), (4, set())):
+      with self.subTest(drain_stages=n):
+        p, q = self.pipes(costs={**costs, "drain1": 1000.0, "drain_stages": n})
+        self.assertEqual(check_rs_end(self, p, q, ("drain_stages", n)), want)
+        self.assertEqual(p.rs_end_plan[1].measured, 1000.0 if n == 2 else None)
+        unused = "its measured drains unused (their capture names 4 stages, not 2)"
+        self.assertEqual(unused in p.rs_end_summary(), n == 4)
+    p, q = self.pipes(costs={**costs, "drain1": 1000.0}, fsdp_cost_model="bytes")
+    self.assertEqual(check_rs_end(self, p, q, "bytes"), set())
+    self.assertEqual(p.rs_end_plan[1][4:], (False, "keeps its plan: the bytes model times no reduce-scatter", 1000.0))
+    self.assertNotIn("measured", p.rs_end_summary())
+
+  def test_synchronous_stage(self):
+    """A synchronous stage other than chunk 0's (sync_collective_stages patched) reduces at its end under either value,
+    unweighed, and the summary says so; the offloaded ones are weighed."""
+    scfg = tiny_xla(layers=8, fsdp=1, ep=2, fsdp_collectives="xla")
+    with mock.patch.object(dsp, "sync_collective_stages", lambda meshes: frozenset({2})):
+      p, q = self.pipes(scfg, n_stages=4)
+    self.assertEqual(p.sync_stages, frozenset({2}))
+    self.assertEqual((sorted(p.rs_end_plan), p.final_slots[2], q.final_slots[2]), ([1, 3], (0, 1), (0, 1)))
+    self.assertEqual(check_rs_end(self, p, q, "synchronous s2"), {1, 3})
+    self.assertIn("s2 synchronous: at its end", p.rs_end_summary())
+
+  def test_refusals(self):
+    """Refused by message before anything is built: a value other than 'sync' / 'all'; 'all' without the fusion plan,
+    under grad_reduce 'microbatch' and under batch split on Lineage's layers."""
+    cannot = "rs_end 'all' cannot reduce at the stages' ends with: "
+    with self.assertRaisesRegex(ValueError, "rs_end must be 'sync' or 'all', got 'end'"):
+      pipe(self.scfg(), rs_end="end", **self.KW)
+    for why, scfg, kw in (
+        ("no fusion plan (overlap off", self.scfg(), dict(overlap=False, fsdp_scope=None)),
+        ("grad_reduce 'microbatch' (every backward", self.scfg(grad_reduce="microbatch"), dict(fsdp_scope="step")),
+        ("batch split on Lineage's layers (not covered)", lineage_scfg(fsdp_collectives="xla"), dict(global_batch=32)),
+    ):
+      with self.subTest(why), self.assertRaisesRegex(ValueError, re.escape(cannot + why)):
+        pipe(scfg, rs_end="all", **{**self.KW, **kw})
+
+  def test_flag(self):
+    """--rs-end reaches the pipeline through `build`, 'sync' by default; the parser refuses another value.  The
+    --dry-run record's rs_end (rs_end_record) holds each weighed stage's decision, JSON as it is."""
+    ap = dsp.make_parser()
+    self.assertEqual(ap.parse_args(TINY_ARGS).rs_end, "sync")
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      ap.parse_args(TINY_ARGS + ["--rs-end", "every"])
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat --fsdp-cost-model tpu7x".split()
+    p, q = (dsp.build(ap.parse_args(args + more)) for more in (["--rs-end", "all"], []))
+    self.assertEqual((p.rs_end, sorted(p.rs_end_plan), p.final_slots[1]), ("all", [1], (0, 1)))
+    self.assertEqual((q.rs_end, q.rs_end_plan), ("sync", {}))
+    rec = json.loads(json.dumps(p.rs_end_record()))
+    r = p.rs_end_plan[1]
+    self.assertEqual(
+        rec,
+        {
+            "model": "tpu7x",
+            "margin": 0.85,
+            "costs_given": False,
+            "costs_source": None,
+            "drain_stages": None,
+            "stages": {"1": dict(stage=1, chunks=[1, 3], ms=r.ms, drain=r.drain, moved=True, why=r.why, measured=None)},
+            "synchronous": [],
+        },
+    )
+
+  @testing.slow
+  def test_runs(self):
+    """One microbatch loop and two steps reducing stage 1 at its end as the sync plan does in its backwards: every
+    gradient bit for bit, the stage sumsqs and what follows within 1e-6 (assert_same_run regrouped), the plan holding
+    (check_rs_end): under XLA's collectives and the collective permutes, shard_mode explicit, batch split (native), V
+    placement, the step scope and the time-balanced pieces."""
+    for what, scfg, kw in (
+        ("xla", self.scfg(), {}),
+        ("ppermute", self.scfg(fsdp_collectives="ppermute"), {}),
+        ("explicit", explicit(self.scfg()), {}),
+        ("batch split", self.scfg(**NATIVE_SPLIT), dict(global_batch=32)),
+        ("V placement", self.scfg(), dict(placement="v")),
+        ("step scope", self.scfg(), dict(fsdp_scope="step")),
+        ("time pieces", self.scfg(), dict(mk=time_pipe)),
+    ):
+      with self.subTest(what):
+        p, q = self.pipes(scfg, **kw)
+        self.assertEqual(check_rs_end(self, p, q, what), {1}, what)
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"{what}: all vs sync", regrouped=True)
+        p = q = None
+        gc.collect()
+
+  @testing.slow
+  def test_precompile_and_aot(self):
+    """--rs-end all through the command line's build (DeepSeek tiny at fsdp 2 x ep 2, V=2, breadth with weights per
+    visit, the TPU7x cost model): precompile compiles every program a step runs, stage 1's reduce of both its chunks
+    among them, so the step compiles nothing; built ahead of time it compiles the same programs.  Two steps' losses and
+    gradient norms are the sync plan's: the first loss bit for bit, the rest within 1e-6 (bf16)."""
+    args = TINY_ARGS + "--fsdp 2 --ep 2 --vv 2 --layers 4 --gbs 16 --mb 4 --fsdp-collectives xla".split()
+    args += "--schedule breadth --fsdp-scope repeat --fsdp-cost-model tpu7x".split()
+    ap = dsp.make_parser()
+    a = ap.parse_args(args + ["--rs-end", "all"])
+    p = dsp.build(a)
+    aot = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, layout=a.layout), aot=True)
+    self.assertEqual((p.final_slots[1], aot.final_slots[1]), ((0, 1), (0, 1)))
+    n, _ = p.precompile(threads=16)
+    aot.precompile(threads=16)
+    self.assertEqual(n, len(set(p.dispatched())) + sum(2 + bool(f) for f in p.final_slots))
+    self.assertEqual(sorted(name for name, _ in aot.compiled), sorted(name for name, _ in p.compiled))
+    self.assertIsInstance(p.stages[1]._final[((0, 1), 0)], jax.stages.Compiled)
+    trees, out = host_weights(p), []
+    for r in (p, dsp.build(ap.parse_args(args))):
+      params, opts, wc0 = r.init_state(r.params_from_chunks(trees))
+      batch, lrs = r.synthetic_batch(1), r.lr_arrays(1e-3)
+      jax.block_until_ready((params, opts, wc0, batch, lrs))
+      steps = []
+      with compiles() as names:
+        for _ in range(2):
+          params, opts, wc0, lacc, gn = r.step(params, opts, wc0, batch, lrs)
+          steps.append((lacc, gn))
+        jax.block_until_ready((params, opts, steps))
+      out.append([(float(jnp.sum(lacc)), float(gn)) for lacc, gn in steps])
+      if r is p:
+        self.assertEqual(names, [])
+    self.assertEqual(out[0][0][0], out[1][0][0])
+    np.testing.assert_allclose(np.asarray(out[0]), np.asarray(out[1]), rtol=1e-6)
+
+
 @testing.needs_devices(4)
 class BatchSplit(unittest.TestCase):
   """--batch-split --batch-split-impl native (StageConfig.batch_split on
@@ -8179,7 +10719,7 @@ class BatchSplitLineage(unittest.TestCase):
         (dict(grad_reduce="microbatch"), "grad_reduce 'microbatch', want 'step'"),
         (dict(random_routing=True), "random routing: Lineage routes top-k only"),
         (dict(ragged_buffer_factor=2.0), "ragged_buffer_factor 2.0: Lineage is dropless"),
-        (dict(cp=2), "cp 2: the batch split halves the rows"),
+        (dict(cp=2), "cp 2: Lineage's layers run without context parallelism"),
         (dict(fsdp=1, ep=4, model=base.model.replace(num_experts=6)), "num_experts 6 is not a " "multiple of ep 4"),
         (dict(model=base.model.replace(dtype=jnp.float32)), "bf16 activations only"),
         (dict(model=base.model.replace(routed_score_func="softmax")), "sigmoid only"),
@@ -8293,7 +10833,7 @@ class BatchSplitLineage(unittest.TestCase):
         (["--ep", "1"], "--fsdp 1 --ep 1: a one-device stage, which the Explicit stage meshes "),
         (["--grad-reduce", "microbatch"], "--grad-reduce microbatch: "),
         (["--ragged-buffer-factor", "2", "--ragged-sort", "on"], "--ragged-buffer-factor 2: Lineage is dropless"),
-        (["--cp", "2", "--gbs", "4"], "--cp 2: the batch split halves the rows"),
+        (["--cp", "2", "--gbs", "4"], "--cp 2: Lineage's layers run without context parallelism"),
         (["--stash", "lite", "--schedule", "stash"], "--stash lite / --schedule stash: "),
         (["--schedule", "stash"], "--schedule stash: "),
         (["--prefetch-pin", "auto"], "--prefetch-pin auto: pins tie gathers"),

@@ -70,6 +70,11 @@ GDN_SCAN_IMPLS = ("scan", "triton")
 # `gdn_chunk_inverse`: 'block_doubling', exact sub-block inverses merged by matmuls (MaxText's default), or 'solve',
 # `solve_triangular` (MaxText's reference path).
 GDN_CHUNK_INVERSES = ("block_doubling", "solve")
+# How a context-parallel row's delta-rule chunks are composed into the one affine map of the state they apply
+# (`gdn_cp.fold`; read only under context parallelism): 'tree', every chunk's map at once and a pairwise tree of
+# compositions, log2 N levels of batched matmuls; 'scan', a lax.scan over the chunks, one composition a step --
+# MaxText's compose_local, bit for bit.  The same maps; the tree associates their products otherwise.
+GDN_CP_FOLDS = ("tree", "scan")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -140,6 +145,8 @@ class Qwen35Config:
   # input projections.
   gdn_packing: bool = True
   gdn_chunk_inverse: str = "block_doubling"
+  # GDN_CP_FOLDS: how a context-parallel row's chunks fold into one affine state map (gdn_cp.fold).
+  gdn_cp_fold: str = "tree"
 
   # --- MoE ------------------------------------------------------------------
   moe_mlp_dim: int = 1024
@@ -304,6 +311,8 @@ class Qwen35Config:
       raise ValueError(f"gdn_scan_impl must be one of {GDN_SCAN_IMPLS}, got {self.gdn_scan_impl!r}")
     if self.gdn_chunk_inverse not in GDN_CHUNK_INVERSES:
       raise ValueError(f"gdn_chunk_inverse must be one of {GDN_CHUNK_INVERSES}, got {self.gdn_chunk_inverse!r}")
+    if self.gdn_cp_fold not in GDN_CP_FOLDS:
+      raise ValueError(f"gdn_cp_fold must be one of {GDN_CP_FOLDS}, got {self.gdn_cp_fold!r}")
 
   # --- derived --------------------------------------------------------------
   @property

@@ -593,6 +593,52 @@ class ProgramCostsTest(unittest.TestCase):
     want = {"F0": 10.0, "B0": 32.0, "AI": 43.0, "W1": 13.0, "WA": 13.0, "A": 56.0}
     self.assertEqual(got, want)
 
+  def test_drains(self):
+    """drain<s>: the median, over stage s's devices and steps, of the time from the end of a device's last
+    microbatch program before a `jit_update_s<s>` to that update's start -- an end-of-step reduce (`jit_reduce_s<s>`)
+    in between counts as drain (it is what --rs-end all would move there); an update with no microbatch program before
+    it in the capture (the trace starts in a step's tail) gives none.  Stage 0's update right after its last backward
+    drains 0.  Stage 1's three readings, 40, 44 and 50 ms, have a median (44) other than their mean.  A loop that ends
+    in a stash variant (stage 2: `_st`) or an F&B pair (stage 3: `__`), which give no cost key, ends there all the
+    same, not at the program before it."""
+    m = self.ms
+    mods = {
+        0: [  # stage 0, two steps
+            m(0, 10, "jit_fwd_c0(1)"),
+            m(40, 30, "jit_bwd_c0(2)"),
+            m(70, 5, "jit_update_s0_ag0(3)"),
+            m(75, 10, "jit_fwd_c0(1)"),
+            m(115, 30, "jit_bwd_c0(2)"),
+            m(145, 5, "jit_update_s0_ag0(3)"),
+        ],
+        1: [  # stage 1: a capture starting at a step's update, then two steps of 40 and 44 ms drain, a reduce in each
+            m(3, 4, "jit_update_s1_ag1(4)"),
+            m(10, 10, "jit_fwd_c1(5)"),
+            m(20, 20, "jit_bwda_c1(6)"),
+            m(50, 15, "jit_reduce_s1_1(7)"),
+            m(80, 4, "jit_update_s1_ag1(4)"),
+            m(90, 10, "jit_fwd_c1(5)"),
+            m(100, 20, "jit_bwda_c1(6)"),
+            m(130, 15, "jit_reduce_s1_1(7)"),
+            m(164, 4, "jit_update_s1_ag1(4)"),
+        ],
+        2: [m(10, 10, "jit_fwd_c1(5)"), m(20, 20, "jit_bwda_c1(6)"), m(90, 4, "jit_update_s1_ag1(4)")],
+        3: [  # stage 2, its last backward a stash variant hosting a reduce-scatter: 30 ms (50 from its forward)
+            m(0, 10, "jit_fwd_c2(8)"),
+            m(10, 20, "jit_bwda_c2_st_rs0p3(9)"),
+            m(60, 4, "jit_update_s2_ag2(10)"),
+        ],
+        4: [  # stage 3, its loop ending in an F&B pair: 20 ms (45 from the forward before it)
+            m(0, 10, "jit_fwd_c3(11)"),
+            m(10, 25, "jit_fwd_c3_ag1__bwda_c3_rs2(12)"),
+            m(55, 4, "jit_update_s3_ag3(13)"),
+        ],
+    }
+    got = xprof.program_costs(fake(mods), sorted(mods))
+    drains = tuple(got[f"drain{s}"] for s in range(4))
+    self.assertEqual(drains, (0.0, 44.0, 30.0, 20.0))  # stage 1: 40, 44 and 50 ms (their mean 44.67)
+    self.assertEqual(got["drain_stages"], 4)  # the stages the updates name, beside the drains
+
 
 class FindXplaneTest(unittest.TestCase):
 
@@ -1365,6 +1411,13 @@ class ScopesTest(unittest.TestCase):
     self.assertEqual(
         xprof.scope_of(ev(0, 1, "x", tf_op="a/transpose(jvp(ep_all_gather))/p:")), "transpose(ep_all_gather)"
     )
+    # the Qwen3.5 family's context-parallel collectives (cp_group), a batch-split half's tag beneath
+    for sc in ("cp_gdn_halo", "cp_gdn_state", "cp_ulysses_qkv", "cp_ulysses_out", "cp_kv_gather"):
+      self.assertEqual(xprof.scope_of(ev(0, 1, "x", tf_op=f"jit(fwd_c1)/shard_map/{sc}/mb1/ppermute:")), sc)
+      self.assertEqual(
+          xprof.scope_of(ev(0, 1, "x", tf_op=f"jit(bwd_c1)/shard_map/transpose(jvp({sc}))/mb0/all_to_all:")),
+          f"transpose({sc})",
+      )
 
 
 class CostsTest(unittest.TestCase):
@@ -1425,6 +1478,9 @@ class CostsTest(unittest.TestCase):
             "dF_ag": 0.65,  # median of +0.3 and +1.0
             "dB_rs": 1.0,  # 72.65 - 71.65
             "update": 19.2,
+            "drain0": 27.35,  # each stage's last microbatch program to its update (100 ms apart): 100 - 72.65
+            "drain1": 13.0,  # 100 - 87
+            "drain_stages": 2,  # the drains' capture: update_s0 and update_s1
         },
     )
     # B1: its only sample carried a reduce-scatter, so the delta comes off it
@@ -1436,7 +1492,8 @@ class CostsTest(unittest.TestCase):
 
   def test_costs_of_one_device(self):
     got = json.loads(run(xprof.cmd_costs, self.tr(), device=2))
-    self.assertEqual(sorted(got), ["A", "B", "B1", "F", "F1", "update"])
+    self.assertEqual(sorted(got), ["A", "B", "B1", "F", "F1", "drain1", "drain_stages", "update"])
+    self.assertEqual(got["drain_stages"], 2)  # update_s1: at least two stages
     self.assertEqual(got["B1"], 69.7)  # no plain backward to take a delta from
 
   def test_costs_under_repeat_scope(self):
@@ -1495,7 +1552,8 @@ class CostsTest(unittest.TestCase):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
       got = json.loads(run(xprof.cmd_costs, self.tr(), device=0))
-    self.assertEqual(sorted(got), ["B", "B0", "B2", "F", "F0", "F2", "dB_rs", "dF_ag", "update"])
+    want = ["B", "B0", "B2", "F", "F0", "F2", "dB_rs", "dF_ag", "drain0", "drain_stages", "update"]
+    self.assertEqual(sorted(got), want)
     self.assertIn("# no A cost in", err.getvalue())
     self.assertIn("--profile-chips", err.getvalue())
     err = io.StringIO()

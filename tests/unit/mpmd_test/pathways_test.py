@@ -94,6 +94,52 @@ def tpu_split_tol(name, mode):
   return TPU_SPLIT_SUMSQ_TOL if name == "sumsq" else TPU_SPLIT_NEP_TOL
 
 
+# MaxText's tests/conftest.py compiles a pytest session's programs on TPUs at XLA's lowest effort, jax_optimization_level
+# O0 (`_tpu_test_compiler_defaults`, unless JAX_OPTIMIZATION_LEVEL is set); the pipeline compiles at XLA's default
+# ('UNKNOWN').  Two programs of the same math that a TPU compiles bit for bit at the default effort need not be at O0:
+# there XLA fuses them otherwise, and a bf16 reduction it tiles otherwise rounds otherwise, excess precision off or on.
+def default_effort():
+  """Does this process compile at XLA's default effort (jax_optimization_level 'UNKNOWN'), as the pipeline does -- not
+  at the O0 that MaxText's tests/conftest.py sets for a pytest session on TPUs?"""
+  return getattr(jax.config, "jax_optimization_level", "UNKNOWN") == "UNKNOWN"
+
+
+def tie_outputs(p, j, opts):
+  """Program j of pipeline p (an FSDP tie's, p.fsdp_ties, or its untied twin's) compiled with `opts` and run as
+  ds_ep_test.program_outputs runs it, on random arguments of seed 7 -> [(path, host array, whether a hosted gather
+  returns it)], in its outputs' order: its fused last chunk's part's -- dx, the gradients, the loss -- then one output
+  a gather part (a tied program holds that part and gather parts only: ds_ep.compose)."""
+  from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+  op = p.ops()[j]
+  av = p._desc_avals(op.c, op.desc)  # pylint: disable=protected-access
+  f = p.progs[op.c].program(op.desc).lower(*av).compile(compiler_options=opts)
+  out = f(*ds_ep_test._rand(av, 7))  # pylint: disable=protected-access
+  first = len(out) - (len(op.desc) - 1)  # the gather parts' outputs, one each, after the fused last chunk's
+  flat = jax.tree_util.tree_flatten_with_path(out)[0]
+  return [(jax.tree_util.keystr(k), np.asarray(v), k[0].idx >= first) for k, v in flat]
+
+
+def tie_differences(got, want, bitwise):
+  """A tied program's outputs `got` against its untied twin's `want`, both compiled without excess precision
+  (`tie_outputs`' lists) -> [(path, max |diff| over the output's max |value|, its bound)] for each output that differs,
+  by the tie's TPU contract: with `bitwise` -- at XLA's default effort, `default_effort` -- every output bit for bit
+  (bound 0); else a hosted gather's bit for bit (a gather is a copy whatever the effort) and every other output within
+  the split's contract without excess precision (`tpu_split_tol`: an RMSNorm scale's TPU_SPLIT_NORM_TOL, any other's
+  TPU_SPLIT_NEP_TOL), two programs of the same math that XLA:TPU fuses otherwise."""
+  out = []
+  for (path, a, gathered), (path_b, b, _) in zip(got, want, strict=True):
+    if path != path_b:
+      raise ValueError(f"output {path} against {path_b}")
+    if np.array_equal(a, b):
+      continue
+    a, b = a.astype(np.float64), b.astype(np.float64)
+    top = float(np.max(np.abs(b)))
+    rel = float(np.max(np.abs(a - b))) / top if top else math.inf
+    out.append((path, rel, 0.0 if bitwise or gathered else tpu_split_tol(path, "no excess precision")))
+  return out
+
+
 def tpu7x_only(kinds):
   """Why SplitBackwardOnTpu does not run on devices of these device_kinds, else None: it is measured on TPU7x only,
   and on a v6e MaxText's SparseCore unsort (ragged_gather_reduce_v2) asserts num_row_partitions <= num_simd_lanes at
@@ -1942,6 +1988,39 @@ class SplitTpuContract(unittest.TestCase):
       SplitBackwardOnTpu.setUpClass()
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
+class TieTpuContract(unittest.TestCase):
+  """default_effort and tie_differences, FsdpFlagsOnTpu's unsplit tie against its untied twin on a TPU.  No devices."""
+
+  def test_contract(self):
+    """tie_differences, FsdpFlagsOnTpu's tie against its untied twin: at XLA's default effort every output bit for bit;
+    at O0 (default_effort False) a hosted gather's bit for bit and every other output within tpu_split_tol's bound
+    without excess precision -- an RMSNorm scale's TPU_SPLIT_NORM_TOL, any other's TPU_SPLIT_NEP_TOL."""
+    prev = jax.config.jax_optimization_level
+    self.addCleanup(jax.config.update, "jax_optimization_level", prev)
+    for level, want in (("UNKNOWN", True), ("O0", False), ("O2", False)):
+      jax.config.update("jax_optimization_level", level)
+      self.assertEqual(default_effort(), want, level)
+    names = ("[0]", "[1]['decoder_norm']['scale']", "[1]['logits_dense']['kernel']", "[3][0]")  # the last a gather's
+    offs = (0.005, 0.03, 0.03, 1e-6)
+
+    def outs(moved=False):  # each output's largest value 1 (element 0), element 3 moved by its offset
+      rows = []
+      for n, o in zip(names, offs):
+        a = np.zeros(8, np.float32)
+        a[0], a[3] = 1.0, (o if moved else 0.0)
+        rows.append((n, a, n == names[-1]))
+      return rows
+
+    self.assertEqual(tie_differences(outs(), outs(), bitwise=True), [])
+    for bitwise, bounds in ((True, [0.0] * 4), (False, [TPU_SPLIT_NEP_TOL, TPU_SPLIT_NORM_TOL, TPU_SPLIT_NEP_TOL, 0.0])):
+      got = tie_differences(outs(moved=True), outs(), bitwise)
+      self.assertEqual([(n, b) for n, _, b in got], list(zip(names, bounds)), bitwise)
+      np.testing.assert_allclose([r for _, r, _ in got], offs, rtol=1e-6)
+    # at O0 the two within their bounds pass, the kernel moved 3% (> TPU_SPLIT_NEP_TOL) and the gather's do not
+    self.assertEqual([n for n, r, b in tie_differences(outs(moved=True), outs(), False) if not r <= b], list(names[2:]))
+
+
 @pytest.mark.tpu_only
 class OnTpu(unittest.TestCase):
   """The TINY two-stage pipeline in THIS process on TPUs with 4 devices or more -- Pathways' through the IFRT proxy
@@ -2149,6 +2228,410 @@ class SplitBackwardOnTpu(unittest.TestCase):
     from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
 
     ds_ep_test.check_split_last(self, self.config(), ds_ep.ChunkSpec(2, (2,), False, True, 0), tol=tpu_split_tol)
+
+
+@pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
+class FsdpSlicesOnTpu(unittest.TestCase):
+  """--fsdp-pieces time's parts of slices on a TPU's own compiler and collectives, in this process (a TPU VM's client
+  or Pathways'), 8 devices (a tpu7x-8):
+
+  - ds_ep_test.check_parts: each tiny DeepSeek chunk cut by hand over three hosts, whose parts of slices -- run in host
+    order, each staging buffer handed on -- assemble the whole leaves' gather and reduce-scatter, under XLA's
+    collectives: on two stages of 4 devices (fsdp 2 x ep 2; under McJAX the stage holding chip (0,0,0) runs its
+    collectives on the TensorCore, the other offloads them where libtpu does) bit for bit, and on one stage of 8
+    (fsdp 2 x ep 4) the gathers bit for bit and each reduce-scatter's gradients within RS_ULPS ulps of a leaf's
+    largest magnitude: there a slice's reduce-scatter sums in another order than the whole leaf's (on a tpu7x-8,
+    2026-12-05, libtpu's default options and the repository's tpu7x flag set alike: fp32 gradients 1.21 ulps at
+    most, the last bit; bf16 ones one ulp in a fifth of a leaf's elements).  In fp32 and in the TPU7x runs' bf16
+    (weights, accumulators and reduce-scatters).
+  - the tiny pipeline cut by the time-balanced plan (ds_ep_test.TINY_FSDP_COST) against the leaf plan with the same
+    hosts (pf_split / rs_split M), at 4-device stages, in fp32 and bf16, one loop and two steps without the clip
+    (grad_clip 0): every gradient bit for bit, so the losses and params, and the sumsqs and gradient norms to 1e-6
+    (ds_ep_test.assert_same_run(regrouped, unclipped)) -- so measured on that tpu7x-8.  Only the 8-device stage's
+    reduce-scatters round otherwise: what a cut plan changes in a step's numbers there, and only there, is that order.
+    At 4 devices a stage's sumsq sums the hosts' partial sums, which the cut groups otherwise, so it may round
+    otherwise, and with the clip on its scale then rounds otherwise too: under local Pathways (2026-12-07) stage 0's
+    fp32 sumsq came out an ulp apart (stage 1's equal, every gradient bit for bit), the clip scale moved the fp32
+    rounding of 10.6% of the params after step 0 by an ulp, and step 1's loss differed by 1.6e-6 and its gradient norm
+    by 4.1e-5 relative; with the clip off both steps were bit for bit.  So the clip stays off here: the steps then show
+    everything but the sumsq's grouping.  (Under McJAX the two groupings rounded alike for these values.)"""
+
+  # how far an 8-device stage's slices of a reduce-scatter may sum otherwise than the whole leaf's (check_parts' rs_ulps)
+  RS_ULPS = 4
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    devs = testing.tpu_devices()
+    testing.require_tpu(len(devs) == 8, "8 TPU devices (a tpu7x-8)")
+
+  @staticmethod
+  def bf16(scfg):
+    """scfg in the TPU7x runs' dtypes: bf16 weights and compute, accumulators and reduce-scatters."""
+    import jax.numpy as jnp  # pylint: disable=import-outside-toplevel
+
+    return dataclasses.replace(
+        scfg,
+        acc_dtype=jnp.bfloat16,
+        rs_dtype=jnp.bfloat16,
+        model=scfg.model.replace(dtype=jnp.bfloat16, weight_dtype=jnp.bfloat16),
+    )
+
+  def test_parts_assemble_the_whole_leaf(self):
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    four = ds_ep_test.tiny_xla(layers=4, fsdp_collectives="xla")
+    eight = ds_ep_test.tiny_xla(layers=4, fsdp=2, ep=4, fsdp_collectives="xla")
+    one = {"n_stages": 1, "chunks_per_stage": 2, "global_batch": 32}
+    for what, scfg, kw in (
+        ("4 devices, fp32", four, {}),
+        ("4 devices, bf16", self.bf16(four), {}),
+        ("8 devices, fp32", eight, {**one, "rs_ulps": self.RS_ULPS}),
+        ("8 devices, bf16", self.bf16(eight), {**one, "rs_ulps": self.RS_ULPS}),
+    ):
+      with self.subTest(what):
+        worst = ds_ep_test.check_parts(self, scfg, what, **kw)
+        print(
+            f"\n  parts of slices on TPU, {what}: gradients' worst difference {worst:.3g} ulps of a leaf's largest",
+            flush=True,
+        )
+
+  def test_runs_as_the_leaf_plan(self):
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    # no clip: a regrouped sumsq reaches no update (the class's docstring)
+    scfg = ds_ep_test.tiny_xla(layers=4, fsdp_collectives="xla", grad_clip=0.0)
+    for dtype, s in (("float32", scfg), ("bfloat16", self.bf16(scfg))):
+      with self.subTest(dtype):
+        k = {"n_micro": 4, "global_batch": 16, "schedule": "breadth", "fsdp_scope": "repeat"}
+        p = ds_ep_test.time_pipe(s, **k)
+        q = ds_ep_test.pipe(s, **k, pf_split=p.pf_split, rs_split=p.rs_split)
+        self.assertEqual((sorted(p.pf), sorted(p.rs_at)), (sorted(q.pf), sorted(q.rs_at)), "the same host ops")
+        cut = sum(1 for op in p.ops() for kd in "GR" if p.piece_runs(op.j, kd))
+        self.assertGreater(cut, 8)
+        got, want = ds_ep_test.mode_run(p, 1, 2), ds_ep_test.mode_run(q, 1, 2)
+        differ = [path for (path, a), (_, b) in zip(got["grads"], want["grads"], strict=True) if not np.array_equal(a, b)]
+        print(
+            f"\n  fsdp pieces on TPU, {dtype}: {cut} parts of slices; first loss {got['loss']!r} vs {want['loss']!r}; "
+            f"{len(differ)} of {len(got['grads'])} gradient leaves differ {differ[:3]}; warm-up losses {got['losses']} "
+            f"vs {want['losses']}, gnorms {got['gnorms']} vs {want['gnorms']}",
+            flush=True,
+        )
+        ds_ep_test.assert_same_run(
+            self, got, want, f"{dtype}: time vs leaf pieces on TPU", regrouped=True, unclipped=True
+        )
+
+
+@pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
+class FsdpFlagsOnTpu(unittest.TestCase):
+  """The FSDP flags on a TPU's own compiler and collectives, in this process (a TPU VM's client or Pathways'), on two
+  stages of 4 devices of a tpu7x-8 (tiny DeepSeek at fsdp 2 x ep 2, XLA's collectives, V=2, M=4, breadth with weights
+  per visit):
+
+  - every program --fsdp-tie gap ties against its untied twin in bf16, both compiled without excess precision
+    (testing.NO_EXCESS_PRECISION): bit for bit at these widths at XLA's default effort, as XLA:CPU holds them
+    (ds_ep_test.FsdpTies); with excess precision on they part (the tie rounds y), which ds_ep_qwen_test.QwenFsdpTies
+    bounds on CPU and the TPU7x runs read on TPU.  So under batch split too (tiny Qwen, two rows a device: the anchor
+    is the halves split_layers returns, concatenated after it -- ds_ep "FSDP ties").  Not at every width: with a wider
+    head the barrier moved a few elements of one output of some tied programs, unsplit and under batch split (ds_ep
+    "FSDP ties").  Nor at every effort: at the O0 that MaxText's tests/conftest.py compiles a pytest session's TPU
+    programs at (`default_effort`), XLA tiles the unsplit tied programs' head reductions otherwise and their bf16 sums
+    round otherwise -- on that tpu7x-8 under McJAX (2026-12-12), under the repository's flag set the decoder norm
+    scale's gradient in all four, by up to 0.89% of its largest value; under libtpu's defaults dx and every gradient
+    of 3F0 (of 3F1-3F3 all but one), the norm scales' by up to 0.89%, the others' 0.36% -- while the loss and the
+    hosted gathers' outputs stayed bit for bit, and under batch split every output.  So at O0 the unsplit tie is held
+    by `tie_differences`: a hosted gather's output bit for bit, every other output by the split's contract without
+    excess precision (`tpu_split_tol`), 2.8 times the largest seen and more.  At these widths an anchor on the halves'
+    concatenation compiles bit for bit too: ds_ep_qwen_test.QwenFsdpTies' test_structure (check_tied), not this
+    class, catches the anchor going back onto it;
+  - --fsdp-pieces time, --fsdp-tie gap, --embed-bwd storage, --head-gather wait and --rs-end all at once against every
+    flag off, one loop and two steps in fp32 without the clip (grad_clip 0): every gradient bit for bit, so the losses
+    and params, and the sumsqs and gradient norms to 1e-6 (ds_ep_test.assert_same_run regrouped, unclipped) -- the
+    parity ds_ep_qwen_test.QwenFsdpFlags holds on CPU -- with the pieces cut by ds_ep_test.TINY_FSDP_COST, and by
+    TINY_FSDP_COST_RAW, whose tie window (as --fsdp-cost-model tpu7x-raw's, McJAX's alone) packs the tied programs'
+    gathers otherwise under McJAX.  The clip stays off for FsdpSlicesOnTpu's reason: the stage that reduces at its end
+    sums other partial sums into its sumsq (Pipeline's rs_end), which may round otherwise, and with the clip on its
+    scale then rounds every update otherwise.  Under McJAX with the repository's flag set (2026-12-12) stage 1's
+    sumsq came out an ulp apart at either effort, and at O0 the step-0 gradient norm too, above the clip: 10.6% of
+    the params moved after step 0 and step 1's gradient norm by 3.3e-5 relative; with the clip off both steps were
+    bit for bit."""
+
+  KW = {"n_micro": 4, "global_batch": 16, "schedule": "breadth", "fsdp_scope": "repeat"}
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    devs = testing.tpu_devices()
+    testing.require_tpu(len(devs) == 8, "8 TPU devices (a tpu7x-8)")
+
+  def test_ties_without_excess_precision(self):
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    scfg = ds_ep_test.tiny(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", **ds_ep_test.XLA_KERNELS)
+    if not ds_ep_test.HAVE_TOKAMAX:
+      scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
+    p, q = ds_ep_test.pipe(scfg, fsdp_tie="gap", **self.KW), ds_ep_test.pipe(scfg, **self.KW)
+    self.assertEqual(len(p.fsdp_ties), 4)
+    bitwise = default_effort()  # at O0 by the split's contract (the class's docstring)
+    for j in p.fsdp_ties:
+      got, want = (tie_outputs(r, j, testing.NO_EXCESS_PRECISION) for r in (p, q))
+      diffs = tie_differences(got, want, bitwise)
+      print(
+          f"\n  tie on TPU, bf16 without excess precision, effort {jax.config.jax_optimization_level}, "
+          f"{p.op_name(j)}: {len(diffs)} of {len(got)} outputs differ, by up to "
+          f"{max((r for _, r, _ in diffs), default=0.0):.3g} of an output's largest value {[d[0] for d in diffs][:3]}",
+          flush=True,
+      )
+      self.assertEqual([d for d in diffs if not d[1] <= d[2]], [], p.op_name(j))
+
+  def test_batch_split_ties_without_excess_precision(self):
+    from tests.unit.mpmd_test import ds_ep_qwen_test, ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    scfg = ds_ep_qwen_test.qtiny(
+        layers=4, fsdp=2, ep=2, fsdp_collectives="xla", batch_split=True, **ds_ep_test.XLA_KERNELS
+    )
+    if not ds_ep_test.HAVE_TOKAMAX:
+      scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
+    kw = {**self.KW, "global_batch": 32}  # two rows a device: the batch split's halves
+    p, q = ds_ep_test.pipe(scfg, fsdp_tie="gap", **kw), ds_ep_test.pipe(scfg, **kw)
+    self.assertEqual((len(p.fsdp_ties), p.progs[p.C - 1].split), (4, True))
+    for j in p.fsdp_ties:
+      got, want = (ds_ep_test.program_outputs(r, r.ops()[j], 7, testing.NO_EXCESS_PRECISION) for r in (p, q))
+      differ = [k for k, (a, b) in enumerate(zip(got, want, strict=True)) if not np.array_equal(a, b)]
+      print(
+          f"\n  tie under batch split on TPU, bf16 without excess precision, {p.op_name(j)}: {len(differ)} of "
+          f"{len(got)} outputs differ {differ[:6]}",
+          flush=True,
+      )
+      self.assertEqual(differ, [], p.op_name(j))
+
+  def test_flags_run_as_the_default_plan(self):
+    from tests.unit.mpmd_test import ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    # no clip: a regrouped sumsq reaches no update (the class's docstring)
+    scfg = ds_ep_test.tiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False, grad_clip=0.0)
+    fs = {"fsdp_tie": "gap", "embed_bwd": "storage", "head_gather": "wait", "rs_end": "all"}
+    want = ds_ep_test.mode_run(ds_ep_test.pipe(scfg, **self.KW), 1, 2)
+    pieces = {}
+    for model in ("tiny", "tiny-raw"):
+      with self.subTest(model=model):
+        p = ds_ep_test.time_pipe(scfg, **fs, **self.KW, fsdp_cost_model=model)
+        moved = sorted(s for s, r in p.rs_end_plan.items() if r.moved)
+        self.assertEqual((len(p.fsdp_ties), len(p.table_reads), list(p.held), moved), (4, 4, [3], [1]))
+        pieces[model] = p.pf_pieces
+        got = ds_ep_test.mode_run(p, 1, 2)
+        differ = [path for (path, a), (_, b) in zip(got["grads"], want["grads"], strict=True) if not np.array_equal(a, b)]
+        print(
+            f"\n  FSDP flags on TPU ({model}), fp32: first loss {got['loss']!r} vs {want['loss']!r}; {len(differ)} of "
+            f"{len(got['grads'])} gradient leaves differ {differ[:3]}; warm-up losses {got['losses']} vs "
+            f"{want['losses']}, gnorms {got['gnorms']} vs {want['gnorms']}",
+            flush=True,
+        )
+        ds_ep_test.assert_same_run(
+            self, got, want, f"{model}: the FSDP flags vs none on TPU", regrouped=True, unclipped=True
+        )
+    # the tie window packed the tied gathers otherwise -- under McJAX: as tpu7x-raw's, TINY_FSDP_COST_RAW's tie window
+    # is McJAX's alone (none measured under Pathways), so one Pathways client cuts 'tiny-raw' as 'tiny'
+    if p.proxy:
+      self.assertEqual(pieces["tiny"], pieces["tiny-raw"])
+    else:
+      self.assertNotEqual(pieces["tiny"], pieces["tiny-raw"])
+
+
+@pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
+class CombineTiesOnTpu(unittest.TestCase):
+  """--fsdp-combine-tie on a TPU's own compiler and collectives, in this process (a TPU VM's client or Pathways'), on two
+  stages of 4 devices of a tpu7x-8 (tiny Qwen at fsdp 2 x ep 2, XLA's collectives, V=2, M=4, breadth with weights per
+  visit):
+
+  - every program --fsdp-combine-tie all ties -- a backward's hosted gathers and reduce-scatters, tied to its first
+    MoE layer's sorted tokens' cotangent -- against its untied twin in bf16, both compiled without excess precision
+    (testing.NO_EXCESS_PRECISION): bit for bit at these widths, as XLA:CPU holds them
+    (ds_ep_qwen_test.QwenCombineTies.test_bf16_programs_bitwise_without_excess_precision).  Not at every width: at
+    Qwen3.8's (two stages of fsdp 2 x ep 2, McJAX, 2026-12-07) one router kernel's gradient moved without excess
+    precision (ds_ep "FSDP ties");
+  - --fsdp-combine-tie all and --self-prefetch off over the other FSDP flags (--fsdp-pieces time, --fsdp-tie gap,
+    --embed-bwd storage, --head-gather wait and --rs-end all, the pieces cut by ds_ep_test.TINY_FSDP_COST) against
+    those five alone, one loop and two steps in fp32: bit for bit (ds_ep_test.assert_same_run), as XLA:CPU holds
+    them (ds_ep_qwen_test.QwenCombineTies.test_runs_as_the_other_fsdp_flags_alone) -- in fp32 the tie is an identity,
+    and a gather moved to another host a copy."""
+
+  KW = {"n_micro": 4, "global_batch": 16, "schedule": "breadth", "fsdp_scope": "repeat"}
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    devs = testing.tpu_devices()
+    testing.require_tpu(len(devs) == 8, "8 TPU devices (a tpu7x-8)")
+
+  def test_ties_without_excess_precision(self):
+    from tests.unit.mpmd_test import ds_ep_qwen_test, ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    scfg = ds_ep_qwen_test.qtiny(
+        layers=4, fsdp=2, ep=2, fsdp_collectives="xla", gmm_impl="ragged_dot", use_ragged_sort=False
+    )
+    if not ds_ep_test.HAVE_TOKAMAX:
+      scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
+    p, q = ds_ep_test.pipe(scfg, fsdp_combine_tie="all", **self.KW), ds_ep_test.pipe(scfg, **self.KW)
+    self.assertTrue(p.combine_ties)
+    for j in p.combine_ties:
+      got, want = (ds_ep_test.program_outputs(r, r.ops()[j], 7, testing.NO_EXCESS_PRECISION) for r in (p, q))
+      differ = [k for k, (a, b) in enumerate(zip(got, want, strict=True)) if not np.array_equal(a, b)]
+      print(
+          f"\n  combine tie on TPU, bf16 without excess precision, {p.op_name(j)}: {len(differ)} of {len(got)} "
+          f"outputs differ {differ[:6]}",
+          flush=True,
+      )
+      self.assertEqual(differ, [], p.op_name(j))
+
+  def test_runs_as_the_other_fsdp_flags_alone(self):
+    from tests.unit.mpmd_test import ds_ep_qwen_test, ds_ep_test  # pylint: disable=import-outside-toplevel
+
+    scfg = ds_ep_qwen_test.qtiny_xla(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False)
+    fs = {"fsdp_tie": "gap", "embed_bwd": "storage", "head_gather": "wait", "rs_end": "all", **self.KW}
+    want = ds_ep_test.mode_run(ds_ep_test.time_pipe(scfg, **fs), 1, 2)
+    p = ds_ep_test.time_pipe(scfg, fsdp_combine_tie="all", self_prefetch=False, **fs)
+    self.assertTrue(p.combine_ties)
+    got = ds_ep_test.mode_run(p, 1, 2)
+    differ = [path for (path, a), (_, b) in zip(got["grads"], want["grads"], strict=True) if not np.array_equal(a, b)]
+    print(
+        f"\n  combine tie and self-prefetch off over the other FSDP flags on TPU, fp32: first loss {got['loss']!r} vs "
+        f"{want['loss']!r}; {len(differ)} of {len(got['grads'])} gradient leaves differ {differ[:3]}; warm-up losses "
+        f"{got['losses']} vs {want['losses']}, gnorms {got['gnorms']} vs {want['gnorms']}",
+        flush=True,
+    )
+    ds_ep_test.assert_same_run(self, got, want, "combine tie + self-prefetch off vs the other FSDP flags on TPU")
+
+
+@pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
+@pytest.mark.scheduled_only
+class QwenBatchSplitAndCpOnTpu(unittest.TestCase):
+  """Batch split and context parallelism at Qwen3.8's per-layer widths (--model qwen3.8-2.4t-a95b) on a TPU's own
+  compiler and collectives, in this process (a TPU VM's client or Pathways'), on two stages of 4 devices of a tpu7x-8
+  (two fake slices, --layout slices): bf16 weights, compute, accumulators and reduce-scatters, megablox with VMEM_FIT's
+  tiles and the ragged sort, breadth with weights gathered per visit, --remat-last, gbs 32 x 4096, the defaults
+  otherwise.  Dropless top-k routing (--routing topk --ragged-buffer-factor 0): every token reaches its experts
+  however a microbatch is cut, so each pair runs the same model on the same tokens and weights, and the reference
+  pipeline differs only in how it cuts the step.  Each run's three warm-up losses are held within 2e-3 and its
+  gradient norms within 2e-2 of its reference's, relative: bf16 compute sums per microbatch, per row and per half in
+  other orders, and top-k's discrete routing turns those last-bit differences into larger ones within a few steps,
+  so no pair is bit for bit (ds_ep_qwen_test's CPU classes hold the same pipelines in fp32 against each other to 1e-5
+  and 1e-4).
+
+  - batch split against unsplit at cp 1: M 4 against M 8, four layers, V 2, on fsdp 1 x ep 4 with 64 experts (as
+    the one-host batch-split runs of two-layer chunks took): with 128 the dropless batch split does not fit (mem_probe:
+    87.9 GiB on stage 0, of 94.7 less 10% headroom; 74.3 with 64), and Qwen3.8's layers come in blocks of four;
+  - context parallelism under batch split against the whole-sequence unsplit pipeline (cp 1, M 8): four layers, V 2
+    (stage 1 holds a Gated DeltaNet chunk and the attention chunk), fsdp 1 x ep 4 with 128 experts: cp 4 under
+    --cp-attn ulysses and kv_gather (M 16), cp 2 (M 8); and cp 2 on fsdp 2 x ep 2 with 64 experts and XLA's FSDP and
+    EP collectives, against that mesh's own cp 1 run.
+
+  Measured on a tpu7x-8, 2026-12-09, McJAX and local Pathways, and again at VMEM_FIT's blocks on 2026-12-12 (McJAX
+  under libtpu's defaults and the repository's flag set, local Pathways).  scheduled_only: eight pipelines at
+  Qwen3.8's widths compile in about an hour a client.  It skips off a tpu7x-8: the widths need TPU7x's HBM and its
+  SparseCore unsort's lanes."""
+
+  LOSS_RTOL, GNORM_RTOL = 2e-3, 2e-2
+  # Kernel blocks that fit libtpu's default scoped VMEM, 32 MiB: MaxText CI runs these tests without the repository's
+  # tpu7x flag set, whose --xla_tpu_scoped_vmem_limit_kib raises it to 64 MiB, and at Qwen3.8's widths the default
+  # blocks need more -- megablox's clamped tiles take its emb 8192 whole as a K tile (gmm_wi's forward at (512, 8192,
+  # 512) asks for 33 MiB), and at tokamax splash's 2048 blocks its forward with residuals asks for 35.7 MiB (head_dim
+  # 256).  So every megablox tk of emb is cut in two (4096) and wi's dW tm is 256 (in-place dW's dW kernel holds the
+  # accumulator's tile too; an explicit tiling replaces the tm 256 ds_ep.split_acc_wi_tiling takes there), and
+  # splash's blocks are 1024.  A pair's two runs share them.
+  VMEM_FIT = (
+      "--wi-tiling 512 4096 512 512 2048 512 256 4096 512 --wo-tiling 512 2048 512 512 4096 512 512 2048 512 "
+      "--sa-block 1024"
+  )
+  BASE = (
+      "--model qwen3.8-2.4t-a95b --seq 4096 --embed gather --ragged-sort on --gmm-impl megablox "
+      "--weight-dtype bfloat16 --acc-dtype bfloat16 --rs-dtype bfloat16 --remat-last --schedule breadth "
+      "--fsdp-scope repeat --stages 2 --layout slices --routing topk --ragged-buffer-factor 0 --gbs 32 "
+      f"--transport native --warmup 3 --steps 1 {VMEM_FIT}"
+  ).split()
+  EP4 = "--layers 4 --vv 2 --fsdp 1 --ep 4 --experts 128"
+  FSDP2 = "--layers 4 --vv 2 --fsdp 2 --ep 2 --experts 64 --fsdp-collectives xla --ep-collectives xla"
+  RUNS = {
+      "unsplit, 64 experts": "--layers 4 --vv 2 --fsdp 1 --ep 4 --experts 64 --mb 8",
+      "batch split, 64 experts": "--layers 4 --vv 2 --fsdp 1 --ep 4 --experts 64 --mb 4 --batch-split",
+      "unsplit": f"{EP4} --mb 8",
+      "cp 4, ulysses": f"{EP4} --mb 16 --cp 4 --batch-split --cp-attn ulysses",
+      "cp 4, kv_gather": f"{EP4} --mb 16 --cp 4 --batch-split --cp-attn kv_gather",
+      "cp 2": f"{EP4} --mb 8 --cp 2 --batch-split",
+      "unsplit, fsdp 2 x ep 2": f"{FSDP2} --mb 8",
+      "cp 2, fsdp 2 x ep 2": f"{FSDP2} --mb 8 --cp 2 --batch-split",
+  }
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    devs = testing.tpu_devices()
+    testing.require_tpu(len(devs) == 8, "8 TPU devices (a tpu7x-8)")
+    if devs[0].device_kind != "TPU7x":
+      raise unittest.SkipTest(f"a {devs[0].device_kind}: Qwen3.8's widths are measured on a tpu7x-8 only")
+    cls.records = {}
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.records = {}
+    super().tearDownClass()
+
+  def record(self, name):
+    """dsp.main's warm-up losses and gradient norms of run `name` (RUNS), and what it ran, once a class."""
+    if name not in self.records:
+      import gc  # pylint: disable=import-outside-toplevel
+
+      with env(MPMD_FAKE_SLICES="2"):
+        rec = dsp.main(self.BASE + self.RUNS[name].split())
+      c = rec["config"]
+      self.records[name] = {
+          "losses": list(rec["warmup_losses"]),
+          "gnorms": list(rec["warmup_gnorms"]),
+          "ran": (c["cp"], c["batch_split"], c["mb"], c["layers"]),
+          "inplace": bool(rec["provenance"].get("megablox_inplace_dw")),
+      }
+      print(f"\n  {name}: {self.records[name]}", flush=True)
+      rec = None
+      gc.collect()
+      jax.clear_caches()  # each pipeline's executables hold device memory (GiBs of code a stage at these widths)
+    return self.records[name]
+
+  def check(self, name, ref):
+    """Run `name`'s warm-up values against its cp 1 reference `ref`'s (RUNS), within LOSS_RTOL and GNORM_RTOL."""
+    got, want = self.record(name), self.record(ref)
+    cp, split, mb, layers = got["ran"]
+    self.assertEqual((want["ran"][0], want["ran"][3]), (1, layers), f"{ref} is {name}'s cp 1 reference")
+    self.assertTrue(split, name)
+    worst = {}
+    for kind in ("losses", "gnorms"):
+      worst[kind] = max(abs(x - y) / abs(y) for x, y in zip(got[kind], want[kind], strict=True))
+    print(
+        f"\n  {name} against {ref} on TPU: warm-up losses {got['losses']} vs {want['losses']} ({worst['losses']:.3g} "
+        f"apart at most), gradient norms {got['gnorms']} vs {want['gnorms']} ({worst['gnorms']:.3g}); cp {cp}, M {mb}, "
+        f"in-place dW {got['inplace']}",
+        flush=True,
+    )
+    self.assertLessEqual(worst["losses"], self.LOSS_RTOL, f"{name}: warm-up losses against {ref}'s")
+    self.assertLessEqual(worst["gnorms"], self.GNORM_RTOL, f"{name}: gradient norms against {ref}'s")
+
+  def test_batch_split_against_unsplit(self):
+    self.check("batch split, 64 experts", "unsplit, 64 experts")
+
+  def test_cp4_ulysses_against_whole_sequences(self):
+    self.check("cp 4, ulysses", "unsplit")
+
+  def test_cp4_kv_gather_against_whole_sequences(self):
+    self.check("cp 4, kv_gather", "unsplit")
+
+  def test_cp2_against_whole_sequences(self):
+    self.check("cp 2", "unsplit")
+
+  def test_cp2_on_fsdp2_ep2_against_whole_sequences(self):
+    self.check("cp 2, fsdp 2 x ep 2", "unsplit, fsdp 2 x ep 2")
 
 
 if __name__ == "__main__":

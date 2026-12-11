@@ -149,7 +149,10 @@ import numpy as np  # noqa: E402
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P  # noqa: E402
 
 from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig  # noqa: E402
-from maxtext.experimental.mpmd.jax.qwen35.config import GDN_CONV_IMPLS, GDN_SCAN_IMPLS, Qwen35Config  # noqa: E402
+from maxtext.experimental.mpmd.jax.qwen35.config import GDN_CONV_IMPLS, GDN_CP_FOLDS, GDN_SCAN_IMPLS  # noqa: E402
+from maxtext.experimental.mpmd.jax.qwen35.config import Qwen35Config  # noqa: E402
+from maxtext.experimental.mpmd.jax.qwen35 import attention_cp as q_attention_cp  # noqa: E402
+from maxtext.experimental.mpmd.jax import cp_group  # noqa: E402
 from maxtext.experimental.mpmd.jax import ds_ep  # noqa: E402
 from maxtext.experimental.mpmd.jax import ds_ep_lineage  # noqa: E402  (Lineage itself loads when a program traces)
 from maxtext.experimental.mpmd.jax import profiling  # noqa: E402
@@ -696,6 +699,43 @@ def describe_mesh(mesh):
   return f"{dict(mesh.shape)} " + " ".join(rows)
 
 
+# ------------------------------------------------------- context parallelism
+def cp_rows(a, cp, n_dev):
+  """A microbatch's sequences, [mbs, seq, ...], as context parallelism's rows on a stage of n_dev = fsdp x ep
+  devices: [cp x mbs, seq / cp, ...], R = cp x mbs / n_dev rows a device (the rows shard over ('fsdp', 'expert')).
+  The stage's n_dev / cp CP groups -- cp consecutive devices of an 'expert' ring -- take the sequences in order, R
+  each, and each device holds its rank's chunk of every one of its group's: row d x R + j, device d's j-th, is chunk
+  d % cp of sequence (d // cp) x R + j (reshape [G, R, cp, seq / cp, ...], swap axes 1 and 2, reshape; G = n_dev /
+  cp).  So row j of every device of a group is one sequence's, and so is any block of rows a device cuts out alike
+  (a batch-split half).  At R = 1, row cp x i + r is chunk r of sequence i (a plain reshape); at cp 1, `a` itself.
+  `cp_unrows` inverts it."""
+  if cp == 1:
+    return a
+  mbs, seq = a.shape[:2]
+  if seq % cp or n_dev % cp or (cp * mbs) % n_dev:
+    raise ValueError(
+        f"cp_rows: [{mbs}, {seq}, ...] at cp={cp} over {n_dev} devices -- want seq a multiple of cp, cp dividing "
+        "the devices and cp x mbs a multiple of them"
+    )
+  G, R, L = n_dev // cp, cp * mbs // n_dev, seq // cp
+  return a.reshape(G, R, cp, L, *a.shape[2:]).swapaxes(1, 2).reshape(G * cp * R, L, *a.shape[2:])
+
+
+def cp_unrows(rows, cp, n_dev):
+  """`cp_rows` inverted: context parallelism's rows on a stage of n_dev devices, [cp x mbs, seq / cp, ...] -> the
+  microbatch's sequences [mbs, seq, ...]."""
+  if cp == 1:
+    return rows
+  n, L = rows.shape[:2]
+  if n_dev % cp or n % n_dev:
+    raise ValueError(
+        f"cp_unrows: {n} rows at cp={cp} over {n_dev} devices -- want cp dividing the devices, a whole number of "
+        "rows a device"
+    )
+  G, R = n_dev // cp, n // n_dev
+  return rows.reshape(G, cp, R, L, *rows.shape[2:]).swapaxes(1, 2).reshape(G * R, cp * L, *rows.shape[2:])
+
+
 # ----------------------------------------------------------------- schedule
 # The named schedules (--schedule).  build_schedule makes ORDER_SCHEDULES from
 # the placement alone; Pipeline makes the rest itself: stash sizes its stash
@@ -948,6 +988,31 @@ def zb_refusals(what, scfg, fsdp_scope, *, order=None, modes=None, fuse=()):
 
 
 # ----------------------------------------------------------------- pipeline
+class FsdpCut(collections.namedtuple("FsdpCut", "kind chunk hosts pieces ms cap piece_ms")):
+  """One collective of the time-balanced FSDP plan (fsdp_pieces 'time', `Pipeline._cut`): chunk `chunk`'s gather
+  (`kind` 'G': storage leaves -> its compute copy) or reduce-scatter ('R': its gradient accumulator -> storage-layout
+  gradients) over the host ops `hosts` (order indices, in order; only those that carry a piece), host h carrying the
+  ds_ep.Piece's `pieces[h]`, each of `piece_ms[h]` (the cost model's estimate: ms, or MB a device under the bytes
+  model), `ms[h]` in all, against `cap[h]` (fsdp_margin x the host's window; None without a window)."""
+
+  __slots__ = ()
+
+
+class RsEnd(collections.namedtuple("RsEnd", "stage chunks ms drain moved why measured", defaults=(None,))):
+  """rs_end 'all''s decision for one stage other than chunk 0's (`Pipeline._plan_rs_end`): whether it reduce-scatters
+  every chunk it holds (`chunks`, chunk indices) in one program after its last backward (`moved`), from its estimate
+  of that program's time (`ms`: the FSDP cost model's reduce-scatters of every leaf, one after another) against the
+  stage's drain (`drain`, an estimate: the simulated time from the end of its last op to when the step's other
+  stages have finished their last op and their own end-of-step reduces, all of which the gradient norm needs before
+  any update -- neither a lower nor an upper bound of the measured idle time, which the simulation's program costs and
+  its omissions move either way -- or, where --costs gives the stage's measured drain, `measured`, that one: its
+  `drain<stage>`, which `xprof_utils costs` reads off a capture of the pipeline's stages) -- all ms, `ms` and `drain` None
+  where the cost model times nothing (the bytes model; `measured` None where --costs gives none) -- and `why` in
+  words: the plan summary's."""
+
+  __slots__ = ()
+
+
 @dataclasses.dataclass(frozen=True)
 class Op:
   """One entry of the order as the step loop runs it: the program to call
@@ -979,6 +1044,8 @@ class Op:
   self_pf: bool = False
   pf: tuple = None  # (chunk, leaf ids) gathered here (Pipeline.pf_n[j]: in how many ops in all)
   rs: tuple = None  # (chunk, leaf ids) reduce-scattered here
+  pf_pieces: tuple = None  # fsdp_pieces 'time': the ds_ep.Piece's of pf's gather this op carries (Pipeline.pf_pieces)
+  rs_pieces: tuple = None  # ... of rs's reduce-scatter (Pipeline.rs_pieces)
   rs_self: int = None  # this chunk's own reduce-scatter, summing that many partial sumsqs
   pair: tuple = None  # the F&B pair's composed descriptor (on its F)
   pin: tuple = None  # ((point, layer, chunk, leaf id), ...): the gathers this forward pins
@@ -1000,11 +1067,15 @@ class _RelayBox(_Box):
 class _Step:
   """What one step's microbatch loop carries from one program to the next."""
 
-  def __init__(self, p, params, wc, batch):
+  def __init__(self, p, params, wc, batch, held=None):
     S, C = p.S, p.C
     self.toks, self.tgts = batch[:2]
     self.mtp_toks = batch[2] if p.mtp else None
     self.params, self.wc = params, wc
+    # head_gather 'update' / 'wait': {chunk: {leaf: compute copy}} the update (or the step's start) gathered for the
+    # chunk's visit (Pipeline.held), until that visit's gather installs them (`Pipeline._install` pops the chunk's: the
+    # caller's dict, not a copy, so no reference outlives the visit's release)
+    self.held = {} if held is None else held
     self.res, self.stash = {}, {}
     # A split backward's W buffers, from its I to its W: {(c, m): (the crossing set, the I arguments W reads)}.
     self.wbuf = {}
@@ -1024,6 +1095,9 @@ class _Step:
     self.wparts, self.pending = {}, {}
     self.gparts, self.gpending = {}, dict(p.rs_groups)  # reduce-scatter groups still to come
     self.gacc_leaves = {}
+    # fsdp_pieces 'time': a cut leaf's staging buffer, from the host of its first slices to the one of its last --
+    # its compute copy arriving ({(chunk, leaf): array}, `_install`), its storage-layout gradient (`_put_acc`)
+    self.wstage, self.gstage = {}, {}
     self.grads = [[None] * len(p.stage_chunks[s]) for s in range(S)]
     self.sq = [[] for _ in range(S)]
     self.stage_tot = [None] * S
@@ -1043,8 +1117,8 @@ class Pipeline:
       meshes=None,
       layout="ep_on_chip",
       overlap=True,
-      pf_split=4,
-      rs_split=4,
+      pf_split=None,
+      rs_split=None,
       rs_self=True,
       costs=None,
       self_prefetch=True,
@@ -1073,6 +1147,16 @@ class Pipeline:
       zb_wbuf_cap=1,
       zb_split_last=False,
       proxy=None,
+      fsdp_pieces="leaf",
+      fsdp_cost_model="auto",
+      fsdp_margin=0.85,
+      fsdp_tie="off",
+      embed_bwd="gather",
+      head_gather="visit",
+      rs_end="sync",
+      costs_source=None,
+      fsdp_combine_tie="off",
+      max_inflight=None,
   ):
     """`placement`: 'circular' or 'v' (chunks_per_stage 2).  `schedule`: one
     of SCHEDULES, a custom order, or None for DEFAULT_SCHEDULE (breadth).
@@ -1117,6 +1201,45 @@ class Pipeline:
     A stage whose collectives run synchronously (`sync_collective_stages`),
     other than chunk 0's, reduce-scatters every chunk in one program after
     its last backward, where it idles in the drain, not in its backwards.
+    `rs_end`: which stages other than chunk 0's reduce-scatter every chunk in
+    one program after their last backward, in the drain -- there the step
+    waits for the stages downstream of the backward to finish theirs, and for
+    their end-of-step reduces, before the gradient norm lets any stage update.
+    'sync': the synchronous ones, as above (the default plan).  'all':
+    every one, each other than a synchronous one only where its reduce fits
+    its drain: the estimated time of one program reduce-scattering every leaf
+    of its chunks (the FSDP cost model's, `fsdp_cost_model`, one collective
+    after another) at most `fsdp_margin` x its drain -- an estimate, from
+    the simulated end of its last op (the program costs, `costs`) to the
+    latest end, over the other stages, of their last op plus what the reduces
+    they run at its end add (`rs_end_tail`), or the drain `costs` measured
+    (`drain<s>`, `xprof_utils costs` of a capture; `costs_source` names where
+    --costs came from), not a bound of the idle time a run measures there:
+    `fsdp_margin` is what keeps the step whole.  A stage that does not fit,
+    or every stage under a cost model that times nothing (the bytes model),
+    keeps its plan; the plan summary gives each stage's numbers
+    (`rs_end_plan`).  Refused: 'all' on a plan without the fusion plan (its
+    stages reduce after the loop already), with grad_reduce 'microbatch'
+    (every backward reduce-scatters its own microbatch's gradient) and with
+    batch split on Lineage's layers (not covered).  Not bit for
+    bit: the moved stage's sumsq sums other partial sums.  Each gradient is a
+    reduce-scatter of the same accumulator -- under fsdp_pieces 'time' the
+    end reduce moves whole the leaves the backwards' hosts cut, which on a TPU
+    may sum in another order (ds_ep "parts of slices").
+    `pf_split` / `rs_split`: the ops a chunk's gather / reduce-scatter is
+    spread over (`_plan_repeat`, `_prefetch_hosts`, `_plan_overlap`); None,
+    4 -- under fsdp_pieces 'time', n_micro (a visit's last M ops).
+    `fsdp_pieces`: how the fusion plan cuts a gather or reduce-scatter over
+    its hosts.  'leaf': whole leaves in groups of equal element counts
+    (ds_ep.leaf_groups).  'time': pieces of about equal estimated time
+    (`_cut`, ds_ep.fsdp_pieces) -- a leaf that costs more than a host may
+    carry cut along a dimension its collective does not touch -- under
+    `fsdp_cost_model` ('auto': the device kind's measured model,
+    ds_ep.FSDP_COST_KINDS, else 'bytes'; 'tpu7x'; 'tpu7x-raw'; 'bytes';
+    rs_end 'all''s estimates too), each host carrying at most about `fsdp_margin` x its
+    window (rs_end 'all': a stage's end reduce, x its drain); the plan is
+    `fsdp_cuts`, `pf_pieces` and `rs_pieces`, and a host whose pieces cut
+    a leaf runs a gather / reduce-scatter part of slices (`ops`).
     `fsdp_scope`: how long a chunk's gathered (compute) weights live.
     'step': from their gather to the end of the microbatch loop, every chunk
     of the stage at once by the backward phase.  'repeat': one visit -- a run
@@ -1134,6 +1257,78 @@ class Pipeline:
     to which points of its layers (`_plan_pins`).  Under batch split on
     Lineage's layers (scfg.lineage_split) there are no stash modes, no stash
     scheduler and no pins: refused here, before anything is built.
+    `fsdp_tie`: 'off', or 'gap': every fused last chunk's program that hosts
+    a gather (fsdp_scope 'repeat': the next visit's weights) ties the
+    gather's storage leaves to its layers' output (under batch split its two
+    halves, ahead of their concatenation) with an optimization barrier, so
+    the gather runs in the head's stretch, which holds no SparseCore op
+    (`fsdp_ties`; ds_ep "FSDP ties") -- the values bit for bit the untied
+    ones' where XLA keeps no excess precision (fp32; bf16 without it; held on
+    XLA:CPU and on TPU7x at the tests' widths, unsplit and under batch split,
+    and at Qwen3.8's under batch split; not at every width), and with it
+    within a rounding of y.
+    Refused but under fsdp_scope 'repeat' (under 'step' no fused last chunk
+    hosts a gather) and under batch split on Lineage's layers (a global-view
+    program, no output of ds_ep's layers to anchor on).
+    `fsdp_combine_tie`: 'off', or 'all': every backward that hosts a gather
+    or a reduce-scatter (fsdp_scope 'repeat'), of a chunk other than the
+    fused last one, ties every argument of those collectives to the
+    cotangent of its first MoE layer's sorted tokens with an optimization
+    barrier, so they wait out that layer's combine and run in the
+    backward's tail (`combine_ties`; ds_ep "FSDP ties") -- never the
+    backward that folds its own reduce-scatter (rs_self), and no forward.
+    The plan is the untied one's.  The values bit for bit the untied ones'
+    in fp32, and in bf16 without excess precision at the tests' widths
+    (XLA:CPU and TPU7x); not at every width: at Qwen3.8's on TPU7x one
+    router kernel's gradient rounded otherwise.  Refused but under
+    fsdp_scope 'repeat', and under batch split, stash modes, saved
+    residuals or prefetch pins, before anything is built; a tied backward
+    without an anchor (a chunk with no MoE layer, the routed bias's
+    counts, tokamax_gmm's dw32 accumulator) is refused where its program
+    is built (ds_ep.ChunkPrograms.part).
+    `embed_bwd`: 'gather', or 'storage': under fsdp_scope 'repeat' the
+    first chunk's backward visit, which never reads the embedding table --
+    its layers recompute from the embedding's output, a residual, and the
+    gather's VJP takes only the table's shape and dtype (ds_ep.embed_grad) --
+    takes the table in its storage layout, so the visit's gather leaves it
+    out (`table_reads`).  The visit's programs lower to the gather plan's
+    text (the table an argument they prune either way), the gather's other
+    leaves and the reduce-scatters are as they were: the values are the
+    gather plan's (bit for bit on CPU; on TPU the hosts that carry the
+    gather compile anew, as any re-hosted gather).  Where the first chunk
+    has no backward visit of its own with a gather -- its forward and
+    backward one visit (V=1), a visit that keeps the forward's copy
+    (pf_split 0, no free op before it), a visit that runs forwards too, a
+    chunk of nothing but the table -- there is nothing to leave out, and the
+    plan summary says why.  Refused but under fsdp_scope 'repeat' (which
+    refuses F&B pairs and the split backward, I / W, itself); with saved
+    residuals (the backward rebuilds the forward's VJP from the embedding,
+    which reads the table), the one-hot embedding (iota_embed: its VJP
+    traces the table), batch split on Lineage's layers (global-view
+    programs of the compute copy) and stash modes (their programs are not
+    covered).
+    `head_gather`: 'visit', or 'update': under fsdp_scope 'repeat', on a
+    stage other than chunk 0's -- which waits for the stages upstream before
+    its first forward anyway -- that holds the fused last chunk, the update
+    program gathers the chunk's head (logits_dense) for the next step with
+    the stage's first-visit chunk, and the step holds it until the chunk's
+    visit, which gathers the rest (`held`; `held_gather`, that gather's
+    hosts) and releases it with them.  Gathers are copies: the values are the
+    visit plan's (bit for bit on CPU; on TPU the programs that hosted the
+    head's gather compile anew).  Where the fused last chunk is on chunk 0's
+    stage (one stage, V placement) -- whose update must not hold up its first
+    forward -- or the update gathers it whole anyway (its stage's first
+    visit, no op of an earlier visit to gather it in), nothing changes, and
+    the plan summary says why.  Refused but under fsdp_scope 'repeat' (under
+    'step' the update of a stage other than chunk 0's gathers every chunk of
+    it already) and under batch split on Lineage's layers (not covered).
+    'wait': the same head held for the same visit, but gathered by a program
+    of its own (StagePrograms.gather_held) that the step runs at its start,
+    inside the stage's wait for its first forward's input, not by the update,
+    which holds its inputs and its outputs at once: on TPU7x with no step
+    dispatched ahead the head held from the update raised a stage's peak by
+    its compute copy there, while held from the step's start it adds to the
+    stage's peak only where the head is live anyway (its visit).
 
     The split backward: the zero-bubble schedules (ZB_SCHEDULES, at
     chunks_per_stage 1), or a custom order of I and W ops at any, run each
@@ -1184,6 +1379,18 @@ class Pipeline:
     only), whose receive is a future the consuming op resolves (`_RelayBox`,
     `step`); `relay_ctx.timing()` says where its time went and
     `close()` shuts it down.
+    `max_inflight`: None (no bound), or N >= 1: issue a stage's step program
+    only once fewer than N of the programs issued on that stage are
+    unfinished (`_launch`, --max-inflight-programs) -- a client that
+    allocates a program's outputs when it issues it (Pathways' worker, and a
+    TPU VM's) then holds at most N programs' outputs ahead of each stage's
+    chips, where run ahead it allocates a whole step's at its start and then
+    waits for frees.  Each stage counts its own programs only: another
+    stage's run on other chips, so they hold none of its HBM; and while a
+    stage waits, the step loop issues the other stages' ops whose inputs are
+    there (`_run_paced`).  The programs and the values are the unbounded
+    run's.  One process driving every stage only (refused under
+    multi-controller JAX).
 
     A custom order is normalized to (int, 'F' | 'B' | 'I' | 'W', int) tuples
     and checked (`validate_schedule`) before anything is built; every order,
@@ -1200,6 +1407,18 @@ class Pipeline:
       scfg = replace(scfg, cp=cp)
     cfg = scfg.model
     self.scfg, self.S, self.V, self.M = scfg, n_stages, chunks_per_stage, n_micro
+    if fsdp_pieces not in ("leaf", "time"):
+      raise ValueError(f"fsdp_pieces must be 'leaf' or 'time', got {fsdp_pieces!r}")
+    if fsdp_cost_model not in ("auto",) + tuple(ds_ep.FSDP_COST_MODELS):
+      raise ValueError(
+          f"fsdp_cost_model must be 'auto' or one of {sorted(ds_ep.FSDP_COST_MODELS)}, got {fsdp_cost_model!r}"
+      )
+    if not 0 < fsdp_margin <= 1:
+      raise ValueError(f"fsdp_margin is the share of a host's window its pieces may fill: in (0, 1], got {fsdp_margin!r}")
+    self.fsdp_pieces, self.fsdp_margin = fsdp_pieces, float(fsdp_margin)
+    # Under 'time' a gather / reduce-scatter spreads over a visit's last M ops by default (`_cut` balances them)
+    split = 4 if fsdp_pieces == "leaf" else n_micro
+    pf_split, rs_split = (split if x is None else x for x in (pf_split, rs_split))
     self.overlap, self.pf_split, self.rs_split = overlap, pf_split, rs_split
     rs_self = {True: "all", False: "none"}.get(rs_self, rs_self)
     if rs_self not in ("all", "first", "none"):
@@ -1235,6 +1454,32 @@ class Pipeline:
       if bad:
         raise ValueError(
             "batch_split on Lineage's layers (batch_split_impl 'lineage') cannot run this: " + "; ".join(bad)
+        )
+    if scfg.cp > 1 and ds_ep.is_qwen(cfg):
+      # A Qwen3.5-family model's context-parallel layers run in the plain forward and backward programs, under any
+      # order of them; the schedules that build other programs -- a split backward, F&B pairs, the stash scheduler's
+      # remat search, saved residuals -- are not held against them: refused here, before anything is built.
+      named = schedule if isinstance(schedule, str) else None
+      custom = [op[1] for op in schedule] if isinstance(schedule, (list, tuple)) else []
+      pairs = pair_stages == "all" if isinstance(pair_stages, str) else bool(pair_stages)  # None, (), []: no pairs
+      paired = bool(fuse) or (named == "interleaved" and pairs)
+      bad = [
+          what
+          for what, on in (
+              (
+                  "a split backward (I / W ops: zbh1, zbh2 or a custom order's)",
+                  named in ZB_SCHEDULES or any(k in ("I", "W") for k in custom),
+              ),
+              ("F&B pairs (a forward and a backward in one program)", paired),
+              ("schedule 'stash' (its search of remat orders)", named == "stash"),
+              ("save_residuals (the forward keeps its VJP's residuals)", scfg.save_residuals),
+          )
+          if on
+      ]
+      if bad:
+        raise ValueError(
+            f"cp={scfg.cp} on a Qwen3.5-family model: its context-parallel layers run in the plain forward and "
+            "backward programs, under any order of them, not in " + "; nor in ".join(bad)
         )
     # The zero-bubble schedules: one chunk a stage, and what no split backward runs under, refused before anything
     # is built (a custom order of I and W ops once it is normalized, below).
@@ -1325,21 +1570,35 @@ class Pipeline:
       raise ValueError("global_batch must divide into n_micro microbatches")
     self.mbs, self.seq, self.gbs = global_batch // n_micro, seq, global_batch
     # Context parallelism (scfg.cp): a microbatch of mbs sequences runs as
-    # rows = cp x mbs rows of seq / cp tokens, chunk-major per sequence (row
-    # cp x i + r is chunk r of sequence i), exactly one row a stage device;
+    # rows = cp x mbs rows of seq / cp tokens, R = rows / (fsdp x ep) a stage
+    # device (`cp_rows`): device d's row j is chunk d % cp of sequence
+    # (d // cp) x R + j, so a sequence's cp chunks sit on cp consecutive
+    # devices of one 'expert' ring (a CP group), at the same row of each;
     # every activation and boundary copy is [rows, row_len, emb].
     self.cp = scfg.cp
     if seq % self.cp:
       raise ValueError(f"cp={self.cp} does not split seq={seq} into whole chunks")
     self.rows, self.row_len = self.mbs * self.cp, seq // self.cp
-    if self.cp > 1 and self.rows != scfg.fsdp * scfg.ep:
+    if self.cp > 1 and self.rows % (scfg.fsdp * scfg.ep):
+      n_dev = scfg.fsdp * scfg.ep
       raise ValueError(
-          f"cp={self.cp}: a microbatch of {self.mbs} sequences is {self.rows} rows; context "
-          f"parallelism wants exactly one a stage device (fsdp*ep={scfg.fsdp * scfg.ep}), so "
-          f"{scfg.fsdp * scfg.ep // self.cp} sequences a microbatch"
+          f"cp={self.cp}: a microbatch of {self.mbs} sequences is {self.rows} rows; context parallelism lays "
+          f"them out R = cp x mbs / (fsdp*ep={n_dev}) whole rows a stage device, so a microbatch of a multiple "
+          f"of {n_dev // self.cp} sequences"
       )
     if self.mbs % (scfg.fsdp * scfg.ep) and self.cp == 1:
       raise ValueError(f"microbatch {self.mbs} must divide by fsdp*ep={scfg.fsdp * scfg.ep}")
+    if self.cp > 1 and ds_ep.is_qwen(cfg) and self.row_len % cfg.gdn_chunk_size:
+      raise ValueError(
+          f"cp={self.cp}: rows of seq / cp = {self.row_len} tokens, want a multiple of gdn_chunk_size="
+          f"{cfg.gdn_chunk_size}: a row runs whole Gated DeltaNet chunks, those of the whole sequence's scan"
+      )
+    if self.cp > 1 and ds_ep.is_qwen(cfg) and self.row_len < cfg.gdn_conv_kernel_dim - 1:
+      raise ValueError(
+          f"cp={self.cp}: rows of seq / cp = {self.row_len} tokens, want gdn_conv_kernel_dim - 1 = "
+          f"{cfg.gdn_conv_kernel_dim - 1} or more: a row's conv reads that many tokens before its first, all from the "
+          "row before it (qwen35.gdn_cp)"
+      )
     self.C = C
     self.placement = placement
     self.place = sched.placement(n_stages, chunks_per_stage, placement)
@@ -1442,6 +1701,143 @@ class Pipeline:
       for c, names in enumerate(self.leaf_names):
         for m in names:
           ds_ep.pin_of(self.prefetch_pin, m, c)
+    if fsdp_pieces == "time":
+      # What the time-balanced plan's pieces have no programs for (the plan cuts the fusion plan's gathers and
+      # reduce-scatters, which these do not fold, or fold into programs a slice has no part in): refused here, before
+      # anything is built
+      bad = (
+          (["no fusion plan (overlap off: stage-level gather / reduce programs)"] if not overlap else [])
+          + (["batch split on Lineage's layers (their programs are global-view jits)"] if scfg.lineage_split else [])
+          + (
+              ["grad_reduce 'microbatch' (every backward reduce-scatters its own gradient)"]
+              if scfg.grad_reduce == "microbatch"
+              else []
+          )
+          + ([f"stash {stash!r} / modes (hosts in stash mode)"] if stash != "none" or modes else [])
+          + ([f"prefetch_pin {prefetch_pin!r} (a pin ties a whole leaf's gather)"] if self.prefetch_pin != "off" else [])
+      )
+      if bad:
+        raise ValueError("fsdp_pieces 'time' cannot plan with: " + "; ".join(bad))
+    if fsdp_tie not in ("off", "gap"):
+      raise ValueError(f"fsdp_tie must be 'off' or 'gap', got {fsdp_tie!r}")
+    if fsdp_tie == "gap":
+      # The fused last chunk's programs it ties (`fsdp_ties`, after the fusion plan); what has none to tie, or no
+      # anchor in them: refused here, before anything is built
+      bad = (
+          [
+              f"fsdp_scope {self.fsdp_scope!r} (the fused last chunk hosts a gather only under fsdp_scope 'repeat', "
+              "the next visit's weights; under 'step' the forwards before a chunk's first host its gather, and "
+              "without the fusion plan the update gathers every chunk)"
+          ]
+          if self.fsdp_scope != "repeat"
+          else []
+      ) + (
+          [
+              "batch split on Lineage's layers (its fused last chunk is a global-view program whose layers run in "
+              "Lineage's region: no output of ds_ep's layers to anchor on)"
+          ]
+          if scfg.lineage_split
+          else []
+      )
+      if bad:
+        raise ValueError("fsdp_tie 'gap' cannot tie with: " + "; ".join(bad))
+    self.fsdp_tie = fsdp_tie
+    if fsdp_combine_tie not in ("off", "all"):
+      raise ValueError(f"fsdp_combine_tie must be 'off' or 'all', got {fsdp_combine_tie!r}")
+    if fsdp_combine_tie != "off":
+      # The backwards it ties (`combine_ties`, after the fusion plan); what has no anchor in them: refused here,
+      # before anything is built
+      bad = []
+      if self.fsdp_scope != "repeat":
+        bad.append(f"fsdp_scope {self.fsdp_scope!r} (it ties the collectives a visit's programs host: 'repeat')")
+      if scfg.batch_split:
+        bad.append("batch split (its layers' halves interleave: no one first MoE layer to anchor on)")
+      if stash != "none" or modes:
+        bad.append(f"stash {stash!r} / modes (stash programs run their layers inside jax.vjp)")
+      if scfg.save_residuals:
+        bad.append("save_residuals (a backward without recompute holds no anchor)")
+      if self.prefetch_pin != "off":
+        bad.append(f"prefetch_pin {prefetch_pin!r}")
+      if bad:
+        raise ValueError(f"fsdp_combine_tie {fsdp_combine_tie!r} cannot tie with: " + "; ".join(bad))
+    self.fsdp_combine_tie = fsdp_combine_tie
+    if embed_bwd not in ("gather", "storage"):
+      raise ValueError(f"embed_bwd must be 'gather' or 'storage', got {embed_bwd!r}")
+    if embed_bwd == "storage":
+      # The first chunk's backward visit reads the table in place (`table_reads`, after the fusion plan); what has
+      # no such visit at all, or a backward that reads the table: refused here, before anything is built
+      bad = [
+          why
+          for why, hit in (
+              (
+                  f"fsdp_scope {self.fsdp_scope!r} (only under fsdp_scope 'repeat' does the first chunk's backward "
+                  "visit gather its weights again; under 'step' it reads the forward's copy, and without the fusion "
+                  "plan the loop gathers every chunk once)",
+                  self.fsdp_scope != "repeat",
+              ),
+              (
+                  "saved residuals (--save-residuals: the backward rebuilds the forward's VJP from the embedding, "
+                  "which reads the table)",
+                  scfg.save_residuals,
+              ),
+              ("the one-hot embedding (--embed iota: its VJP traces the table; --embed gather)", scfg.iota_embed),
+              (
+                  "batch split on Lineage's layers (global-view programs that take the compute copy)",
+                  scfg.lineage_split,
+              ),
+              (f"stash {stash!r} / modes (the stash programs are not covered)", stash != "none" or bool(modes)),
+          )
+          if hit
+      ]
+      if bad:
+        raise ValueError("embed_bwd 'storage' cannot read the table in place with: " + "; ".join(bad))
+    self.embed_bwd = embed_bwd
+    if head_gather not in ("visit", "update", "wait"):
+      raise ValueError(f"head_gather must be 'visit', 'update' or 'wait', got {head_gather!r}")
+    if head_gather != "visit":
+      # The update's gather of the fused last chunk's head (`held`, after the fusion plan); what has no visit gather
+      # to take it from: refused here, before anything is built
+      bad = [
+          why
+          for why, hit in (
+              (
+                  f"fsdp_scope {self.fsdp_scope!r} (only under fsdp_scope 'repeat' does the fused last chunk's visit "
+                  "gather it; under 'step' the update of every stage but chunk 0's gathers all its chunks already, "
+                  "and without the fusion plan the loop gathers every chunk once)",
+                  self.fsdp_scope != "repeat",
+              ),
+              ("batch split on Lineage's layers (not covered)", scfg.lineage_split),
+          )
+          if hit
+      ]
+      if bad:
+        raise ValueError(f"head_gather {head_gather!r} cannot hold the head with: " + "; ".join(bad))
+    self.head_gather = head_gather
+    if rs_end not in ("sync", "all"):
+      raise ValueError(f"rs_end must be 'sync' or 'all', got {rs_end!r}")
+    if rs_end == "all":
+      # Which stages reduce at their end (`_plan_rs_end`, in the fusion plan); what has no plan to move: refused
+      # here, before anything is built
+      bad = [
+          why
+          for why, hit in (
+              (
+                  "no fusion plan (overlap off: every stage reduces its chunks in a stage-level program after the "
+                  "loop already)",
+                  not overlap,
+              ),
+              (
+                  "grad_reduce 'microbatch' (every backward reduce-scatters its own microbatch's gradient: no "
+                  "reduce waits for the end)",
+                  scfg.grad_reduce == "microbatch",
+              ),
+              ("batch split on Lineage's layers (not covered)", scfg.lineage_split),
+          )
+          if hit
+      ]
+      if bad:
+        raise ValueError("rs_end 'all' cannot reduce at the stages' ends with: " + "; ".join(bad))
+    self.rs_end = rs_end
     self.meshes = typed_meshes(meshes or stage_meshes(n_stages, scfg.fsdp, scfg.ep, layout=layout), scfg.shard_mode)
     # The stages this process compiles and dispatches (all of them in one
     # process, and when compiling ahead of time for a topology), and the ones
@@ -1451,6 +1847,17 @@ class Pipeline:
     # switch for what only several processes need -- the global-order walk, the key-value store, the barriers, the
     # cross-process copies.
     self.multi = pathways.multi_controller() and not self.aot
+    if max_inflight is not None:
+      if isinstance(max_inflight, bool) or not isinstance(max_inflight, int) or max_inflight < 1:
+        raise ValueError(f"max_inflight must be None or an int >= 1 (programs), got {max_inflight!r}")
+      if self.multi:
+        raise ValueError(
+            f"max_inflight {max_inflight}: bounds the programs of one process driving every stage (McJAX's one "
+            "process, or Pathways' client), not built for multi-controller JAX (--distributed)"
+        )
+    self.max_inflight = max_inflight
+    # max_inflight: per stage, the programs issued on it and not yet seen finished (`_launch`, `_run_paced`)
+    self._inflight = None if max_inflight is None else _InflightWindows()
     if transport not in ("native", "ppermute", "xfer", "relay"):
       raise ValueError(f"transport {transport!r}: want 'native', 'ppermute', 'xfer' or 'relay'")
     if transport == "xfer" and not (self.multi or self.aot):
@@ -1632,6 +2039,10 @@ class Pipeline:
     # defaults').
     table = dict(default_costs(self.meshes[0].devices.flat[0].device_kind, scfg))
     table.update(costs or {})
+    # (rs_end 'all''s summary: whose program costs its drains are simulated with -- --costs' where it gives any, not
+    # only measured drains -- and where --costs came from)
+    self.costs_given = any(k.lstrip("d")[:1] in "FBAIW" for k in costs or {})
+    self.costs_source = costs_source
     # A chunk's dense layers cost about a MoE layer each (DeepSeek-V3's dense MLP has the active FLOPs of its
     # experts and shared expert).
     self.costs = split_costs(table, tuple(ch.dense + ch.n_moe for ch in self.chunks), remat_last=scfg.remat_fused_last)
@@ -1769,6 +2180,8 @@ class Pipeline:
           f"{', ...' if len(ab) > 3 else ''}) run two of Lineage's backwards in one program, which XLA "
           "compiles with an all-reduce of their weight gradients over 'fsdp': leave them out of `fuse`"
       )
+    if scfg.stream_split:
+      self._refuse_stream()
     # -- the split backward (the zero-bubble schedules): the chunks whose backwards the order runs as I and W build
     # their two halves (ds_ep.ChunkPrograms.build_split: one trace of the chunk's backward, one I, and the W of its
     # first gradient write, which starts its accumulator -- the others add to it; a split last chunk's AI and W,
@@ -1806,6 +2219,36 @@ class Pipeline:
     # a visit, inside the stage's previous visit, and released after it.
     # `pf_gathers`: [(chunk, [(order index, leaf ids), ...])], a gather each.
     self.release_at, self.visits = {}, None
+    # embed_bwd 'storage' (`_plan_repeat`): the ops of chunk 0's backward visit that read its embedding table in place,
+    # the hosts of that visit's gather (which leaves the table out), the table's leaf id, and why no visit does
+    self.table_reads, self.table_gather, self.table_leaf, self.table_why = frozenset(), frozenset(), None, None
+    # head_gather 'update' / 'wait' (`_plan_repeat`): {chunk: leaf ids} the update (or under 'wait' a program of their
+    # own at the step's start) gathers for the chunk's visit -- the fused last chunk's head -- the hosts of that visit's
+    # gather (which leaves them out), and why no chunk's are, if none
+    self.held, self.held_gather, self.held_why = {}, frozenset(), None
+    # fsdp_pieces 'time': the cost model its pieces are priced with, and the plan (`_cut`): every collective's FsdpCut
+    # in planning order, and per host op the pieces of the gather / reduce-scatter it carries.  What a program
+    # builder reads (all keyed by order index j; empty under 'leaf'):
+    #   pf_pieces[j] = (b, pieces): op j gathers chunk b's `pieces` (ds_ep.Piece's, by leaf then index) into b's
+    #     compute copy; pf[j] = (b, the distinct leaf ids of those pieces), pf_n[j] how many ops that gather has.
+    #   rs_pieces[j] = (c, pieces): op j reduce-scatters chunk c's accumulator `pieces` into storage-layout gradients;
+    #     rs_at[j] = (c, leaf ids), rs_groups[c] how many ops that reduce-scatter has.
+    #   A piece with dim None is a whole leaf, as today; else the slice [start, stop) of the leaf along `dim` of its
+    #     global shape, a dimension sharded in neither its storage nor its compute spec: the same slice of every
+    #     device's storage block and compute block (an accumulator's, under shard_mode 'auto', one dimension later:
+    #     its leading partial axis).  A leaf cut in `count` pieces has them in host order, piece p the p-th slice of
+    #     extent / count; one host's pieces of a leaf are consecutive slices (one collective may move them).  A leaf is
+    #     whole after its last piece -- its compute copy installable, its gradient complete -- and a gather's leaves
+    #     must all be whole before its chunk's next visit starts (ds_ep_test.check_repeat_plan).
+    #   Op.pf_pieces / Op.rs_pieces carry them per op, and `ops` puts them into the G / R part's descriptor
+    #     (pieces=) where one of them cuts a leaf (`fsdp_sliced`): that host runs a part of slices
+    #     (ds_ep.ChunkPrograms._slices_part; `piece_runs` its arguments and outputs), a cut leaf assembled in a
+    #     staging buffer from its first slices' host to its last one's (the step state's wstage / gstage); a host of
+    #     whole leaves keeps today's part.  The update's gathers, the self-prefetch, rs_self and a standalone reduce
+    #     move whole leaves, never pieces.
+    self.fsdp_cost = self._fsdp_cost_model(fsdp_cost_model) if fsdp_pieces == "time" else None
+    self.pf_pieces, self.rs_pieces, self.fsdp_cuts, self._fsdp_leaves = {}, {}, [], {}
+    self._piece_runs = {}  # `piece_runs`' cache
     if overlap and fsdp_scope == "repeat":
       if self.fuse:
         raise ValueError(
@@ -1829,6 +2272,8 @@ class Pipeline:
             gather_slots=self.gather_slots[s],
             first_leaves=first_leaves[s],
             skip_leaves=[self.direct.get(ch.index, ()) for ch in self.stage_chunks[s]],
+            held={self.slot[c]: ids for c, ids in self.held.items() if self.place[c] == s},
+            held_apart=self.head_gather == "wait",
         )
         for s in range(n_stages)
     ]
@@ -1935,9 +2380,15 @@ class Pipeline:
     self.pf, self.rs_at, self.rs_groups, self.rs_self = {}, {}, {}, {}
     self.pf_n = {}  # host order index -> how many hosts its gather has
     self.self_pf_at, self.final_slots, self.n_partial_sq = None, [()] * n_stages, [0] * n_stages
+    # rs_end 'all' (`_plan_rs_end`): {stage: RsEnd} for every stage other than chunk 0's that is not synchronous --
+    # whether it reduces every chunk at its end, and why -- priced with the FSDP cost model (`rs_end_cost`)
+    self.rs_end_plan, self._rs_end_ms = {}, {}  # (the latter `reduce_ms`' cache: chunk -> ms)
+    self.rs_end_cost = self._fsdp_cost_model(fsdp_cost_model) if self.rs_end == "all" else None
     if overlap:
       self._plan_overlap()
     self.pins, self.unpinned = self._plan_pins() if overlap else ({}, {})
+    self.fsdp_ties = self._plan_ties()
+    self.combine_ties = self._plan_combine_ties()
     self._ops = {}  # overlap -> [Op]
     self._issue = {}  # overlap -> the order's indices as the step loop issues them (issue_order)
     self._exe = {}  # (chunk, desc) -> compiled program (precompile)
@@ -2019,6 +2470,212 @@ class Pipeline:
     return y if s in self.local else None
 
   # --------------------------------------------------------- fusion plan
+  def _fsdp_cost_model(self, choice):
+    """The ds_ep.FsdpCostModel fsdp_pieces 'time' prices its pieces with: `choice`'s ('tpu7x', 'tpu7x-raw', 'bytes'),
+    or under 'auto' the stages' device kind's (ds_ep.FSDP_COST_KINDS: TPU7x's 'tpu7x', measured), else the bytes model
+    (CPU, a kind no model was measured on, stages of mixed kinds)."""
+    if choice != "auto":
+      return ds_ep.FSDP_COST_MODELS[choice]
+    kinds = {str(getattr(d, "device_kind", "")) for m in self.meshes for d in m.devices.flat}
+    return ds_ep.FSDP_COST_KINDS.get(kinds.pop(), ds_ep.FSDP_COST_BYTES) if len(kinds) == 1 else ds_ep.FSDP_COST_BYTES
+
+  def chips_spanned(self, stage, axes, model=None):
+    """How many chips a collective over the mesh axes `axes` of `stage`'s mesh spans (the most over its groups): by
+    the devices' chip coordinates -- (slice, coords) -- where every device has them (TPU, a compile-only topology's);
+    without them (CPU), under a model measured on TPU7x (fsdp_cost_model 'tpu7x' or its refit 'tpu7x-raw': `model`,
+    else fsdp_pieces 'time''s),
+    as TPU7x numbers its devices, two TensorCores a chip (ids 2i and 2i + 1: on 8 CPU devices the stage meshes of
+    every --layout then pair devices as a tpu7x-8's do); else a device a chip."""
+    model = self.fsdp_cost if model is None else model
+    m = self.meshes[stage]
+    devs = np.asarray(m.devices)
+    keep = [list(m.axis_names).index(a) for a in axes]
+    rest = [k for k in range(devs.ndim) if k not in keep]
+    groups = np.transpose(devs, rest + keep).reshape(-1, int(np.prod([devs.shape[k] for k in keep], dtype=int)))
+    if all(getattr(d, "coords", None) is not None for d in devs.flat):
+      chip = lambda d: (slice_index(d), tuple(d.coords))
+    elif model is not None and model.name.startswith("tpu7x"):
+      chip = lambda d: d.id // 2
+    else:
+      chip = lambda d: d.id
+    return max(len({chip(d) for d in g}) for g in groups)
+
+  def fsdp_host_kind(self, j):
+    """The kind of host op j as the windows of fsdp_pieces 'time' read it: 'A' for the fused last chunk's forward (its
+    one program, A or AI), else the op's own ('F', 'B', 'I', 'W')."""
+    c, k, _ = self.order[j]
+    return "A" if (k == "F" and c == self.C - 1) else k
+
+  def fsdp_tied_host(self, j, kind="G"):
+    """Does host op j carry its gather tied (fsdp_tie 'gap': a fused last chunk's forward that hosts a gather,
+    `_plan_ties`) -- what the time plan's windows read before the plan names its ties (`fsdp_ties`)?"""
+    return kind == "G" and self.fsdp_tie == "gap" and self.fsdp_host_kind(j) == "A" and not self.split_last
+
+  def fsdp_window(self, j, kind="G"):
+    """The window (ms) host op j hides of a collective of `kind` ('G' gather, 'R' reduce-scatter) under fsdp_pieces
+    'time': the cost model's for its kind (`fsdp_host_kind`; the Pathways servers' compiler's under Pathways, else
+    McJAX's), one a layer of its chunk (ds_ep.FsdpCostModel: XLA starts a host's FSDP collectives at a layer's EP
+    dispatch) -- but where the op carries an FSDP tie (`fsdp_tied_host`) and the model has a tie window, that one
+    once: the tie holds the op's gathers until every layer of its chunk is done (ds_ep._tie_at_anchor), so they run in
+    the head's stretch, which its layers do not lengthen; None without a window."""
+    hk = self.fsdp_host_kind(j)
+    tw = self.fsdp_cost.tie_window(hk, self.proxy, kind) if self.fsdp_tied_host(j, kind) else None
+    if tw is not None:
+      return tw
+    w = self.fsdp_cost.window(hk, self.proxy, kind)
+    ch = self.chunks[self.order[j][0]]
+    return None if w is None else w * max(1, ch.n_moe + ch.dense)
+
+  def _fsdp_cap(self, j, kind="G"):
+    """What host op j may carry of one collective of `kind` under fsdp_pieces 'time': fsdp_margin x its window
+    (`fsdp_window`), None without one."""
+    w = self.fsdp_window(j, kind)
+    return None if w is None else self.fsdp_margin * w
+
+  def _cut(self, kind, c, hosts, skip=()):
+    """Chunk c's gather ('G') or reduce-scatter ('R') spread over the ops `hosts` (order indices, in order), the leaves
+    `skip` names left out -> ([(host, leaf ids)], FsdpCut or None).  fsdp_pieces 'leaf': whole leaves in groups of
+    about equal element counts (ds_ep.leaf_groups), as the plans have always been cut (no FsdpCut).  'time': the
+    hosts that carry pieces of ds_ep.fsdp_pieces' time-balanced plan -- every leaf priced by the stage's cost model
+    (ds_ep.fsdp_leaf_costs, the group's chips by `chips_spanned`), each host's cap `_fsdp_cap` -- each with the leaves
+    its pieces are of, and the plan as an FsdpCut (pieces and loads), which the caller keeps (`_keep_cut`) once the
+    hosts are final."""
+    if self.fsdp_pieces == "leaf":
+      shapes = ds_ep.chunk_shapes(self.scfg, self.chunks[c])
+      return list(zip(hosts, ds_ep.leaf_groups(shapes, len(hosts), skip=skip))), None
+    key = (kind, c, tuple(sorted(skip)))
+    if key not in self._fsdp_leaves:
+      ch = self.chunks[c]
+      chips = functools.partial(self.chips_spanned, ch.stage)
+      self._fsdp_leaves[key] = ds_ep.fsdp_leaf_costs(self.stage_scfg[ch.stage], ch, kind, self.fsdp_cost, chips, skip)
+    caps = [self._fsdp_cap(j, kind) for j in hosts]
+    # the leaves with nothing to move: a reduce-scatter's spread by size (each host turns accumulators into
+    # gradients), a gather's into its last host (each makes a compute copy, live to the visit's end)
+    shapes = jax.tree.leaves(ds_ep.chunk_shapes(self.scfg, self.chunks[c]), is_leaf=ds_ep._is_shape)
+    sizes = {i: int(np.prod(s, dtype=np.int64)) for i, s in enumerate(shapes)}
+    zero_to = "last" if kind == "G" else "spread"
+    per, load = ds_ep.fsdp_pieces(self._fsdp_leaves[key], caps, self.fsdp_cost.fixed_ms, sizes=sizes, zero_to=zero_to)
+    used = [h for h in range(len(hosts)) if per[h]]
+    cut = FsdpCut(
+        kind,
+        c,
+        tuple(hosts[h] for h in used),
+        tuple(tuple(p for p, _ in per[h]) for h in used),
+        tuple(load[h] for h in used),
+        tuple(caps[h] for h in used),
+        tuple(tuple(x for _, x in per[h]) for h in used),
+    )
+    return [(j, tuple(sorted({p.leaf for p in pcs}))) for j, pcs in zip(cut.hosts, cut.pieces)], cut
+
+  def _keep_cut(self, cut, into):
+    """Keep a final FsdpCut (`_cut`'s; nothing under fsdp_pieces 'leaf'): in fsdp_cuts, and its hosts' pieces in
+    `into` (pf_pieces or rs_pieces), {order index: (chunk, pieces)}."""
+    if cut is None:
+      return
+    self.fsdp_cuts.append(cut)
+    for j, pcs in zip(cut.hosts, cut.pieces):
+      into[j] = (cut.chunk, pcs)
+
+  def fsdp_sliced(self, j, kind):
+    """The pieces of the gather ('G') or reduce-scatter ('R') host op j carries where one of them cuts a leaf (the
+    part of slices its program runs: `ops`), else None (whole leaves: today's part, by leaf ids)."""
+    got = (self.pf_pieces if kind == "G" else self.rs_pieces).get(j)
+    return got[1] if got and any(not p.whole for p in got[1]) else None
+
+  def piece_runs(self, j, kind):
+    """The pieces of host op j's gather ('G') or reduce-scatter ('R') as its part of slices runs them
+    (ds_ep.PieceRuns: the arguments it takes and the order of its outputs), where they cut a leaf
+    (`fsdp_sliced`); else None: today's part, by leaf ids."""
+    key = (j, kind)
+    if key not in self._piece_runs:
+      pcs = self.fsdp_sliced(j, kind)
+      runs = None if pcs is None else ds_ep.PieceRuns.of(pcs)
+      self._piece_runs[key] = runs if runs is not None and runs.sliced else None
+    return self._piece_runs[key]
+
+  def fsdp_summary(self):
+    """The plan summary's lines of fsdp_pieces 'time': per collective, each host's predicted load and its pieces
+    (ds_ep.run_labels: 'leaf' whole, 'leaf:index/count' a slice, 'leaf:first-last/count' a run of slices) against its
+    window, and how each cut leaf is cut."""
+    m = self.fsdp_cost
+    unit = "ms" if m.timed else "MB"
+    w = m.pathways_windows if self.proxy else m.windows
+    tw = (m.pathways_tie_windows if self.proxy else m.tie_windows) if self.fsdp_tie == "gap" else None
+    head = (
+        f"           fsdp pieces 'time' ({m.name} model, {'Pathways' if self.proxy else 'McJAX'} windows "
+        + (" / ".join(f"{k} {v:g}" for k, v in w.items()) + f" ms a layer x {self.fsdp_margin:g}" if w else "none")
+        + ("".join(f", tied {k} {v:g} ms a program" for k, v in tw.items()) if tw else "")
+        + f"): host {unit} [pieces]"
+    )
+    lines, cuts = [head], {}
+    for cut in self.fsdp_cuts:
+      tot = sum(cut.ms)
+      hosts = " | ".join(
+          f"{self.op_name(j)} {x:.2f} [{' '.join(ds_ep.run_labels(pcs))}]"
+          for j, x, pcs in zip(cut.hosts, cut.ms, cut.pieces)
+      )
+      exp = ""
+      if m.timed and all(c is not None for c in cut.cap):
+        win = [c / self.fsdp_margin for c in cut.cap]
+        exp = f", load - window {sum(max(0.0, x - y) for x, y in zip(cut.ms, win)):.2f}"
+      lines.append(
+          f"             {'AG' if cut.kind == 'G' else 'RS'} c{cut.chunk}: {hosts}; {tot:.2f} {unit} over "
+          f"{len(cut.hosts)} hosts ({tot / len(cut.hosts):.2f} a host{exp})"
+      )
+      for pcs in cut.pieces:
+        for p in pcs:
+          if not p.whole:
+            cuts[(cut.chunk, p.leaf)] = (p.dim, p.count, p.stop - p.start)
+    if cuts:
+      lines.append(
+          "             cut: "
+          + "; ".join(f"c{c}.{i} {self.leaf_names[c][i]} dim {d} {k} x {n}" for (c, i), (d, k, n) in sorted(cuts.items()))
+      )
+    return lines
+
+  def fsdp_record(self):
+    """fsdp_pieces 'time''s plan as a JSON-able dict (the --dry-run record's `fsdp_plan`): the model, the margin and
+    windows, and per collective (fsdp_cuts' order) its chunk, stage, kind and hosts -- each host's op, order index,
+    kind, predicted load, cap and window, and its pieces with their leaf names and costs."""
+    m = self.fsdp_cost
+    out = {
+        "fsdp_pieces": self.fsdp_pieces,
+        "model": m.name,
+        "unit": "ms" if m.timed else "MB",
+        "margin": self.fsdp_margin,
+        "pathways": bool(self.proxy),
+        "windows": m.pathways_windows if self.proxy else m.windows,
+        "tie_windows": (m.pathways_tie_windows if self.proxy else m.tie_windows) if self.fsdp_tie == "gap" else None,
+        "combine_tie": self.fsdp_combine_tie,
+        "pf_split": self.pf_split,
+        "rs_split": self.rs_split,
+        "rs_reserve": self.rs_reserve,
+        "cuts": [],
+    }
+    for cut in self.fsdp_cuts:
+      hosts = []
+      for j, x, cap, pcs, pms in zip(cut.hosts, cut.ms, cut.cap, cut.pieces, cut.piece_ms):
+        win = None if cap is None else cap / self.fsdp_margin
+        hosts.append(
+            {
+                "op": self.op_name(j),
+                "j": j,
+                "kind": self.fsdp_host_kind(j),
+                "tied": self.fsdp_tied_host(j, cut.kind),
+                "load": x,
+                "cap": cap,
+                "window": win,
+                "load_minus_window": None if win is None else max(0.0, x - win),
+                "pieces": [
+                    dict(p._asdict(), name=self.leaf_names[cut.chunk][p.leaf], cost=pc) for p, pc in zip(pcs, pms)
+                ],
+            }
+        )
+      out["cuts"].append(
+          {"kind": cut.kind, "chunk": cut.chunk, "stage": self.place[cut.chunk], "total": sum(cut.ms), "hosts": hosts}
+      )
+    return out
+
   def _prefetch_hosts(self):
     """-> ({chunk: [(order index, leaf ids), ...]}, [chunks with no host]).
 
@@ -2053,10 +2710,48 @@ class Pipeline:
         if not hosts:
           homeless.append(b)
           continue
-        groups = ds_ep.leaf_groups(ds_ep.chunk_shapes(self.scfg, self.chunks[b]), len(hosts), skip=self.direct.get(b, ()))
-        plan[b] = list(zip(hosts, groups))
+        plan[b], cut = self._cut("G", b, hosts, self.direct.get(b, ()))
+        self._keep_cut(cut, self.pf_pieces)
         used.update(j for j, _ in plan[b])
     return plan, homeless
+
+  def _refuse_stream(self):
+    """batch_split_mode 'stream' (ds_ep.StageConfig.batch_split_mode), once the order is built and validated: what a
+    stream of whole microbatches cannot run with, refused by message, all at once -- then the order's runs
+    (sched.stream_runs: each stage's runs of one chunk's forwards or backwards in pairs) -- and then the mode itself,
+    which the step loop does not drive yet (ds_ep.ChunkPrograms.build_stream builds a chunk's stream programs).
+    (A stash policy, the routed-bias update, the aux loss and MTP are refused before, for the Qwen3.5 family or for
+    any batch split, and so is fsdp_combine_tie.)"""
+    bad = [
+        why
+        for why, hit in (
+            (f"an odd number of microbatches ({self.M}: a stream zips them in pairs)", self.M % 2),
+            ("F&B pairs (a forward and another chunk's backward in one program)", bool(self.fuse)),
+            ("a split backward (I and W ops)", any(k in ("I", "W") for _, k, _ in self.order)),
+            (
+                "offload_residuals (--offload-residuals: a microbatch's residuals and stash are filed by two "
+                "programs of a stream)",
+                self.offload_residuals,
+            ),
+            (
+                "prefetch pins (--prefetch-pin: a pin's points are one microbatch's, and a program of a stream runs "
+                "parts of two)",
+                self.prefetch_pin != "off",
+            ),
+            (
+                f"fsdp_tie {self.fsdp_tie!r} (it anchors on the fused last chunk's layers' output, loss_fn's)",
+                self.fsdp_tie != "off",
+            ),
+        )
+        if hit
+    ]
+    if bad:
+      raise ValueError("batch_split_mode 'stream' cannot run with: " + "; ".join(bad))
+    sched.stream_runs(self.order, self.place, chunks={ch.index for ch in self.chunks if ch.layers})
+    raise NotImplementedError(
+        "batch_split_mode 'stream': the pipeline's step loop does not drive the stream programs yet "
+        "(ds_ep.ChunkPrograms.build_stream builds a chunk's): run batch_split_mode 'intra'"
+    )
 
   def _visits(self):
     """Each stage's visits: maximal runs of one chunk's ops in the stage's
@@ -2096,6 +2791,15 @@ class Pipeline:
     of a visit's chunk are dropped after its last op, unless the chunk's
     next visit keeps them.
 
+    embed_bwd 'storage': the first chunk's second visit -- its backwards,
+    with a gather of its own -- reads the embedding table in place, so that
+    gather leaves it out (`table_reads`, the visit's ops; `table_gather`, the
+    gather's hosts; `table_why`, why no visit does, where none can).
+    head_gather 'update' / 'wait': on a stage other than chunk 0's, the fused
+    last chunk's first visit takes its head from the update, or under 'wait'
+    from a program of its own at the step's start (`held`), so that visit's
+    gather leaves it out (`held_gather`; `held_why`, where none can).
+
     Refuses an order that visits a chunk more than twice a step (a
     depth-first one: `gpipe` / `1f1b` at V > 1 and M > S switch chunks
     every S microbatches or so): `schedule='breadth'` visits each chunk once
@@ -2113,6 +2817,17 @@ class Pipeline:
         )
     self_pf = order.index((0, "F", 0)) if self.self_prefetch else None
     gathers, release, slots, fallback = [], {}, [], []
+    # embed_bwd 'storage': chunk 0's embedding table, read in place by its backward visit
+    table = self.leaf_names[0].index("token_embedder.embedding") if self.embed_bwd == "storage" else None
+    reads, table_gather, why = set(), set(), None
+    # head_gather 'update' / 'wait': the fused last chunk's head, gathered by its stage's update (or at the step's
+    # start) -- not on chunk 0's stage
+    head = (
+        self.leaf_names[C - 1].index("logits_dense")
+        if self.head_gather != "visit" and self.place[C - 1] != self.place[0]
+        else None
+    )
+    held, held_gather = {}, set()
     for s, vs in enumerate(visits):
       slots.append((self.slot[vs[0][0]],))
       used, keep = set(), set()
@@ -2132,13 +2847,56 @@ class Pipeline:
           else:
             keep.add(i)
           continue
-        groups = ds_ep.leaf_groups(ds_ep.chunk_shapes(self.scfg, self.chunks[c]), len(hosts), skip=self.direct.get(c, ()))
-        gathers.append((c, list(zip(hosts, groups))))
+        skip = tuple(self.direct.get(c, ()))
+        in_place = False
+        if table is not None and c == 0:  # chunk 0's second visit: its backwards, unless an order runs forwards there
+          if any(order[j][1] != "B" for j in vs[i][1]):
+            why = "its second visit runs forwards too, which read the table"
+          elif not set(range(len(self.leaf_names[0]))) - set(skip) - {table}:
+            why = "it holds nothing to gather but the table"
+          else:
+            skip, in_place = skip + (table,), True
+        if head is not None and c == C - 1 and prev is None:  # the fused last chunk's first visit: its head held
+          skip += (head,)
+          held[c] = (head,)
+        got, cut = self._cut("G", c, hosts, skip)
+        gathers.append((c, got))
+        self._keep_cut(cut, self.pf_pieces)
         used.update(j for j, _ in gathers[-1][1])
+        if in_place:
+          reads.update(vs[i][1])
+          table_gather.update(j for j, _ in got)
+        if c in held and not held_gather:
+          held_gather.update(j for j, _ in got)
       for i, (c, js) in enumerate(vs):
         nxt = next((k for k in range(i + 1, len(vs)) if vs[k][0] == c), None)
         if nxt not in keep:
           release.setdefault(js[-1], []).append(c)
+    if table is not None and not reads and why is None:
+      n0 = sum(1 for c, _ in visits[self.place[0]] if c == 0)
+      why = (
+          "it is the fused last chunk, whose one program embeds the tokens"
+          if self.C == 1
+          else "its forwards and backwards are one visit, the forwards' gathered copy"
+          if n0 == 1
+          else "no op before its backward visit hosts a gather (pf_split 0, or none free): the visit keeps the "
+          "forwards' copy"
+      )
+    self.table_reads, self.table_gather, self.table_leaf = frozenset(reads), frozenset(table_gather), table
+    self.table_why = why if table is not None and not reads else None
+    self.held, self.held_gather, self.held_why = held, frozenset(held_gather), None
+    if self.head_gather != "visit" and not held:
+      s = self.place[C - 1]
+      self.held_why = (
+          (
+              f"the fused last chunk is on chunk 0's stage s{s}, whose update must not hold up its first forward"
+              if self.head_gather == "update"
+              else f"the fused last chunk is on chunk 0's stage s{s}, which has no wait before its first forward"
+          )
+          if head is None
+          else f"the update gathers c{C - 1} whole: "
+          + ("its stage's first visit" if visits[s][0][0] == C - 1 else "no op of an earlier visit gathers it")
+      )
     return gathers, {j: tuple(cs) for j, cs in release.items()}, visits, slots, sorted(fallback)
 
   def _plan_overlap(self):
@@ -2198,7 +2956,7 @@ class Pipeline:
       """Stage s's reduce-scatter hosts -> ({host: (chunk, leaf ids)},
       {chunk: groups}, leftover slots), chunks taken in the order they finish.
       `reserve`: keep the stage's last gradient write out of it."""
-      rs_at, n_groups, left, taken = {}, {}, [], set()
+      rs_at, n_groups, left, taken, cuts = {}, {}, [], set(), []
       stop = max(last[c] for c in last if place[c] == s)
       for c in sorted((c for c in last if place[c] == s), key=lambda c: last[c]):
         hosts = [
@@ -2214,22 +2972,27 @@ class Pipeline:
         if not hosts:
           left.append(self.slot[c])
           continue
-        groups = ds_ep.leaf_groups(shp(c), len(hosts))
-        n_groups[c] = len(groups)
-        for j, g in zip(hosts, groups):
+        got, cut = self._cut("R", c, hosts)
+        n_groups[c] = len(got)
+        cuts += [cut] if cut else []
+        for j, g in got:
           taken.add(j)
           rs_at[j] = (c, g)
-      return rs_at, n_groups, tuple(sorted(left)), stop
+      return rs_at, n_groups, tuple(sorted(left)), stop, cuts
 
+    # Each stage's plan, (its rs_at, rs_groups, FsdpCuts, final slots, the order index of its rs_self or None), made
+    # for every stage before any is kept: rs_end 'all' weighs a stage's end reduce against the others' plans
+    plans = []
+    every = lambda s: ({}, {}, [], tuple(range(len(self.stage_chunks[s]))), None)  # all of it after its last backward
     for s in range(self.S):
       if s in self.sync_stages and s != place[0]:
         # Synchronous collectives (no SparseCore offload on this strip): a
         # reduce-scatter folded into a backward lengthens it, and with it the
         # cotangent the stage upstream waits for.  This stage idles in the
         # drain after its last backward: reduce every chunk there instead.
-        self.final_slots[s] = tuple(range(len(self.stage_chunks[s])))
+        plans.append(every(s))
         continue
-      rs_at, n_groups, left, stop = hosts_on(s, False)
+      rs_at, n_groups, left, stop, cuts = hosts_on(s, False)
       # rs_self: a stage whose only leftover is the chunk that finishes last
       # folds that reduce-scatter into the chunk's own last backward (a plain
       # accumulating one) instead of a trailing standalone program; it sums the
@@ -2247,21 +3010,167 @@ class Pipeline:
       if self.rs_reserve and rs_self_here and can_rs_self(stop):
         alt = hosts_on(s, True)
         if (len(left) != 1 or stop in rs_at) and alt[2] == (self.slot[order[stop][0]],):
-          rs_at, n_groups, left, stop = alt
+          rs_at, n_groups, left, stop, cuts = alt
       elif self.rs_self_policy == "first" and s != place[0]:
         # The point of 'first': the backward that emits this stage's last
         # cotangent carries no reduce-scatter -- not another chunk's either.
-        rs_at, n_groups, left, stop = hosts_on(s, True)
+        rs_at, n_groups, left, stop, cuts = hosts_on(s, True)
+      folded = None
+      if rs_self_here and can_rs_self(stop) and stop not in rs_at and left == (self.slot[order[stop][0]],):
+        folded, left = stop, ()
+      plans.append((rs_at, n_groups, cuts, left, folded))
+    if self.rs_end == "all":
+      # a stage other than chunk 0's whose reduce fits its drain reduces every chunk after its last backward instead
+      self.rs_end_plan = self._plan_rs_end(plans)
+      for s, r in self.rs_end_plan.items():
+        if r.moved:
+          plans[s] = every(s)
+    for s, (rs_at, n_groups, cuts, left, folded) in enumerate(plans):
       self.rs_at.update(rs_at)
+      for cut in cuts:
+        self._keep_cut(cut, self.rs_pieces)
       self.rs_groups.update(n_groups)
       self.n_partial_sq[s] = sum(n_groups.values())
       self.final_slots[s] = left
-      if rs_self_here and can_rs_self(stop) and stop not in rs_at and left == (self.slot[order[stop][0]],):
-        self.rs_self[stop] = self.n_partial_sq[s]
-        self.final_slots[s] = ()
+      if folded is not None:
+        self.rs_self[folded] = self.n_partial_sq[s]
     for s in range(self.S):
       if self.final_slots[s]:
         self.stages[s].reduce_final(self.final_slots[s], self.n_partial_sq[s])  # build it now
+
+  def stage_last_op(self, s):
+    """The order index of stage s's last program (the fused last chunk's no-op backwards are none)."""
+    return max(j for j, (c, k, _) in enumerate(self.order) if self.place[c] == s and not (c == self.C - 1 and k == "B"))
+
+  def reduce_ms(self, s, chunks):
+    """rs_end 'all''s estimate (ms) of one program on stage s reduce-scattering every leaf of `chunks` (chunk indices
+    of the stage): the leaves' reduce-scatters under `rs_end_cost` (ds_ep.fsdp_leaf_costs: a leaf's bytes over its
+    group's rate, plus each collective's fixed cost), one after another -- 0 for none."""
+    tot = 0.0
+    for c in chunks:
+      if c not in self._rs_end_ms:
+        chips = functools.partial(self.chips_spanned, s, model=self.rs_end_cost)
+        leaves = ds_ep.fsdp_leaf_costs(self.stage_scfg[s], self.chunks[c], "R", self.rs_end_cost, chips)
+        self._rs_end_ms[c] = sum(cost for _, cost, _ in leaves)
+      tot += self._rs_end_ms[c]
+    return tot
+
+  def _plan_rs_end(self, plans):
+    """rs_end 'all': which stages other than chunk 0's -- not a synchronous one, which reduces at its end anyway --
+    reduce every chunk in one program after their last backward, given every stage's own plan (`plans`: per stage
+    (rs_at, rs_groups, cuts, final slots, its rs_self's order index or None)) -> {stage: RsEnd}.
+
+    A stage moves where its reduce (`reduce_ms`, every leaf of its chunks) fits `fsdp_margin` x its drain, an estimate
+    of how long it waits after its last op (not a bound: the program costs simulated, and what the simulation leaves
+    out -- the boundary copies' waits, a client's dispatch -- move a measured drain either way of it).  The order
+    simulated with the program costs (sched.timed_simulate, `costs`: as the summary's line, which prices no FSDP
+    collective) gives each stage's last op's end; the step's gradient norm, which every update waits for, needs every
+    stage's sumsq, which a stage has once its last op and the reduces it runs at its end are done (`rs_end_tail`); so
+    a stage's drain runs from its last op's end to the latest such finish over the others.  Where the program costs
+    carry a measured drain of the stage (`measured_drain`: `drain<s>`, `xprof_utils costs` of a capture -- the time its
+    devices waited between their last microbatch program and their update), that one is weighed instead: the
+    simulation prices no FSDP collective and no client, and its drain fell 25 ms short of the measured one under
+    Pathways (two stages of FSDP 2 x EP 2 on a TPU7x-8, 123.2 against 148-150 ms).  It too is an estimate, not a
+    bound: taken off a run without --rs-end all, whose stage still reduces inside its backwards, it errs short of the
+    drain the move leaves -- moving those reduce-scatters out only lengthens it -- as long as nothing else shortens
+    the other stages' tails (there under Pathways the time pieces and --embed-bwd storage did not: 149.4 against
+    150.7 ms).  A stage that reduces there leaves the norm where the others put it.  Under a cost model that times
+    nothing (the bytes model: a CPU's under 'auto', a kind none was measured on) no stage moves."""
+    order, place, model = self.order, self.place, self.rs_end_cost
+    stages = [s for s in range(self.S) if s != place[0] and s not in self.sync_stages]
+    chunks = lambda s: tuple(ch.index for ch in self.stage_chunks[s])
+    if not model.timed:
+      why = f"keeps its plan: the {model.name} model times no reduce-scatter"
+      return {s: RsEnd(s, chunks(s), None, None, False, why, self.measured_drain(s)) for s in stages}
+    ends = {}
+    sched.timed_simulate(
+        order,
+        place,
+        self.costs,
+        self.costs["xfer"],
+        fuse_last=True,
+        modes=self.modes,
+        fuse=self.fuse,
+        pair_gain=self.pair_gain,
+        ends=ends,
+    )
+    last = [ends[order[self.stage_last_op(s)]] for s in range(self.S)]
+    tails = [self.rs_end_tail(s, left, folded) for s, (_, _, _, left, folded) in enumerate(plans)]
+    out = {}
+    for s in stages:
+      ms = self.reduce_ms(s, chunks(s))
+      drain = max(last[r] + tails[r] for r in range(self.S) if r != s) - last[s]
+      measured = self.measured_drain(s)
+      basis = ""
+      if measured is not None:
+        basis = f" (measured; simulated {drain:.1f})"
+        drain = measured
+      moved = ms <= self.fsdp_margin * drain
+      at = self.op_name(self.stage_last_op(s))
+      why = (
+          f"reduces c{list(chunks(s))} after {at}: {ms:.1f} ms in {self.fsdp_margin:g} x its ~{drain:.1f} ms drain"
+          if moved
+          else f"keeps its plan: {ms:.1f} ms over {self.fsdp_margin:g} x its ~{drain:.1f} ms drain"
+      ) + basis
+      out[s] = RsEnd(s, chunks(s), ms, drain, moved, why, measured)
+    return out
+
+  def measured_drain(self, s):
+    """Stage s's measured drain (ms) in the program costs -- `drain<s>`, which `xprof_utils costs` reads off a capture --
+    else None, and None as well where the costs say their capture named another number of stages (`drain_stages`,
+    which `xprof_utils costs` writes beside the drains): its stage s is not this pipeline's."""
+    v, n = self.costs.get(f"drain{s}"), self.costs.get("drain_stages")
+    return None if v is None or (n is not None and int(n) != self.S) else float(v)
+
+  def rs_end_tail(self, s, slots, folded):
+    """What stage s's own end-of-step reduce adds after its last op's compute (ms, the model's least) in a plan whose
+    standalone reduce takes its chunks of `slots` (final slots) and whose last backward folds its own chunk's
+    reduce-scatter if `folded` (that op's order index; rs_self): a standalone reduce whole (a program of nothing
+    else, `reduce_ms`); a folded one whole on a synchronous stage, whose collectives are TensorCore time, else what
+    it would outlast the backward by if it started with it (an offloaded stage starts each leaf's once its gradient is
+    final, so it hides less: by the model, the drains this tail ends are longer)."""
+    tail = self.reduce_ms(s, [self.stage_chunks[s][i].index for i in slots])
+    if folded is not None:
+      c, k, m = self.order[folded]
+      own = self.reduce_ms(s, [c])
+      dur = sched.cost_table(self.costs, self.C)(c, k, self.modes.get((c, m), "r"))
+      tail += own if s in self.sync_stages else max(0.0, own - dur)
+    return tail
+
+  def rs_end_record(self):
+    """rs_end 'all''s decisions as a JSON-able dict (the --dry-run record's `rs_end`): the cost model, the margin,
+    whether the drains are simulated with --costs' program costs, and per stage weighed its chunks, estimate, drain
+    (ms; None under a model that times nothing), whether it moved and why; the synchronous stages besides."""
+    return {
+        "model": self.rs_end_cost.name,
+        "margin": self.fsdp_margin,
+        "costs_given": self.costs_given,
+        "costs_source": self.costs_source,
+        "drain_stages": self.costs.get("drain_stages"),
+        "stages": {str(s): dict(r._asdict()) for s, r in sorted(self.rs_end_plan.items())},
+        "synchronous": sorted(s for s in self.sync_stages if s != self.place[0]),
+    }
+
+  def rs_end_summary(self):
+    """rs_end 'all' in a line ('' under 'sync'): each stage other than chunk 0's -- whether it reduces at its end, its
+    estimate and drain (`rs_end_plan`), or synchronous (at its end anyway) -- with the cost model, whose program costs
+    the drains are simulated with, and where the measured ones weighed came from (`costs_source`), or why --costs'
+    measured drains are not (`measured_drain`)."""
+    if self.rs_end == "sync":
+      return ""
+    m = self.rs_end_cost
+    basis = f"{m.name} model" + (
+        f", drains on {'the --costs' if self.costs_given else 'the default'} program costs" if m.timed else ""
+    )
+    n = self.costs.get("drain_stages")
+    if n is not None and int(n) != self.S:
+      basis += f", its measured drains unused (their capture names {int(n)} stages, not {self.S})"
+    elif m.timed and any(r.measured is not None for r in self.rs_end_plan.values()):
+      basis += f", measured ones of {self.costs_source or 'the --costs table'}"
+    parts = [f"s{s} {r.why}" for s, r in sorted(self.rs_end_plan.items())]
+    parts += [f"s{s} synchronous: at its end" for s in sorted(self.sync_stages) if s != self.place[0]]
+    body = "; ".join(parts) or f"none (no stage but chunk 0's, s{self.place[0]}, whose last backward ends the step)"
+    return f"           rs end (all; {basis}): {body}"
 
   def gathering_forwards(self):
     """{order index: [(chunk, leaf id)]}: the forwards of the fusion plan that
@@ -2318,7 +3227,8 @@ class Pipeline:
     stash mode is left unpinned: it runs its layers inside jax.vjp, whose
     trace a pin would leave -- and so, under fsdp_scope 'repeat', is a
     backward or the fused last chunk that hosts a gather (listed with the
-    unpinned forwards).  'auto' prices async SparseCore collectives
+    unpinned forwards; fsdp_tie 'gap' ties the fused last chunk's to its
+    layers' output instead, `_plan_ties`).  'auto' prices async SparseCore collectives
     (ds_ep.PinModel): it plans only for the stages whose FSDP collectives are
     lax ones ('xla') libtpu offloads -- not for collective-permutes, nor for
     `sync_stages`, whose gathers block the TensorCore wherever they sit: a
@@ -2386,6 +3296,78 @@ class Pipeline:
         )
     return out, why
 
+  def _plan_ties(self):
+    """The order indices of the ops whose programs carry an FSDP tie under fsdp_tie 'gap' (ascending; () under
+    'off'): every fused last chunk's forward -- its whole program, 'A' -- that hosts a gather (`pf`), which the tie
+    holds until the chunk's layers are done (ds_ep "FSDP ties").  A split last chunk (AI) is never one: its orders
+    run under fsdp_scope 'step' only (zb_refusals), where the fused last chunk hosts nothing."""
+    if self.fsdp_tie == "off":
+      return ()
+    return tuple(sorted(j for j in self.pf if self.order[j][:2] == (self.C - 1, "F") and not self.split_last))
+
+  def _plan_combine_ties(self):
+    """The order indices of the ops whose programs carry a combine tie (ascending; () under 'off'): under 'all' every
+    backward that hosts a gather (`pf`) or a reduce-scatter (`rs_at`), of a chunk other than the fused last one, every
+    collective it hosts held for its first MoE layer's combine (ds_ep "FSDP ties") -- never the backward that folds
+    its own reduce-scatter (rs_self): the stage's last op, it hosts no other chunk's collective.  No forward: a
+    forward's tied gathers waited behind the combine's kernel (ds_ep's notes)."""
+    if self.fsdp_combine_tie == "off" or not self.overlap:
+      return ()
+    return tuple(
+        j
+        for j, (c, k, m) in enumerate(self.order)
+        if k == "B" and c != self.C - 1 and (c, m) not in self.modes and (j in self.pf or j in self.rs_at)
+    )
+
+  def combine_tie_summary(self):
+    """The combine ties in a line ('' under 'off')."""
+    if self.fsdp_combine_tie == "off":
+      return ""
+    tied = " ".join(self.op_name(j) for j in self.combine_ties) or "none"
+    return (
+        f"           fsdp combine tie ({self.fsdp_combine_tie}): collectives held for the first MoE layer's combine in "
+        + tied
+    )
+
+  def tie_summary(self):
+    """The FSDP ties in a line ('' under 'off'): the fused last chunk's programs whose gather waits for their
+    layers' output, or 'none' where no such program hosts one (a stage's one chunk, pf_split 0)."""
+    if self.fsdp_tie == "off":
+      return ""
+    tied = " ".join(self.op_name(j) for j in self.fsdp_ties) or "none (no fused last chunk's program hosts a gather)"
+    return f"           fsdp tie (gap): gathers held for the layers' output in {tied}"
+
+  def embed_summary(self):
+    """embed_bwd 'storage' in a line ('' under 'gather'): the ops of chunk 0's backward visit that read its embedding
+    table in place and the hosts of that visit's gather, which leaves the table out -- or 'none' and why no visit can
+    (`table_why`)."""
+    if self.embed_bwd == "gather":
+      return ""
+    if not self.table_reads:
+      return f"           embed bwd (storage): none (c0: {self.table_why})"
+    reads = " ".join(self.op_name(j) for j in sorted(self.table_reads))
+    hosts = " ".join(self.op_name(j) for j in sorted(self.table_gather))
+    return f"           embed bwd (storage): the table read in place by {reads}; their gather in {hosts} leaves it out"
+
+  def head_summary(self):
+    """head_gather 'update' / 'wait' in a line ('' under 'visit'): the leaves each stage's update -- under 'wait' its
+    program of them at the step's start (StagePrograms.gather_held) -- gathers for a chunk's visit (the fused last
+    chunk's head) and the hosts of that visit's gather, which leaves them out -- or 'none' and why (`held_why`)."""
+    if self.head_gather == "visit":
+      return ""
+    hg = self.head_gather
+    if not self.held:
+      return f"           head gather ({hg}): none ({self.held_why})"
+    names = lambda c, ids: ", ".join(self.leaf_names[c][i] for i in ids)
+    by = lambda c: (
+        f"update_s{self.place[c]}"
+        if hg == "update"
+        else f"{self.stages[self.place[c]].gather_held_name} at the step's start"
+    )
+    held = "; ".join(f"c{c}'s {names(c, ids)} in {by(c)}" for c, ids in self.held.items())
+    hosts = " ".join(self.op_name(j) for j in sorted(self.held_gather))
+    return f"           head gather ({hg}): {held}, held for its visit; its gather in {hosts} leaves it out"
+
   def pin_summary(self):
     """The prefetch pins in a line ('' under 'off', or without the fusion
     plan): each pinned forward's points and the leaves pinned there, by name,
@@ -2422,12 +3404,23 @@ class Pipeline:
     pd, C, out = ds_ep.pdesc, self.C, []
     # A gather rides after the op's own part (and a backward's reduce-scatter)
     # a gather of the whole chunk takes no leaf list (the program the first plans named); one host's group of fewer
-    # leaves -- the chunk's routed experts read in place (`direct`) -- names them
+    # leaves -- the chunk's routed experts read in place (`direct`) -- names them.  Under fsdp_pieces 'time' a host
+    # whose pieces cut a leaf names them too (`pieces`, ds_ep.Piece's: the part of slices); whole leaves alone, none.
     gather = lambda j, pf: (
         pd(
-            "G", other=self.chunks[pf[0]], leaves=pf[1] if self.pf_n[j] > 1 or len(pf[1]) < self.n_leaves[pf[0]] else None
+            "G",
+            other=self.chunks[pf[0]],
+            leaves=pf[1] if self.pf_n[j] > 1 or len(pf[1]) < self.n_leaves[pf[0]] else None,
+            pieces=self.fsdp_sliced(j, "G"),
         ),
     )
+    reduce = lambda j, rs: pd(
+        "R",
+        other=self.chunks[rs[0]],
+        leaves=rs[1] if self.rs_groups[rs[0]] > 1 else None,
+        pieces=self.fsdp_sliced(j, "R"),
+    )
+    pcs = lambda d, j: d[j][1] if j in d else None
     w_at = {(c, m): j for j, (c, k, m) in enumerate(self.order) if k == "W"}  # each split (chunk, microbatch)'s W
     # a split last chunk's accumulator is two parts, its F's (AI's) and its W's, each started by its first writer
     last_w0 = next((j for j, (c, k, _) in enumerate(self.order) if c == C - 1 and k == "W"), None)
@@ -2440,10 +3433,13 @@ class Pipeline:
           out.append(Op(j, c, k, m, s))
         elif k == "F":
           kind = "AI" if self.split_last else "A"
-          out.append(Op(j, c, k, m, s, (pd(kind, acc=acc),) + (gather(j, pf) if pf else ()), acc, pf=pf))
+          # an FSDP tie (fsdp_tie 'gap', `fsdp_ties`): the hosted gather waits for the layers' output
+          desc = (pd(kind, acc=acc, tie=overlap and j in self.fsdp_ties),) + (gather(j, pf) if pf else ())
+          out.append(Op(j, c, k, m, s, desc, acc, pf=pf, pf_pieces=pcs(self.pf_pieces, j)))
         else:  # the split last chunk's W: its layers' weight gradients, its accumulator's deferred part
           acc = j != last_w0
-          out.append(Op(j, c, k, m, s, (pd("W", acc=acc),) + (gather(j, pf) if pf else ()), acc, pf=pf))
+          desc = (pd("W", acc=acc),) + (gather(j, pf) if pf else ())
+          out.append(Op(j, c, k, m, s, desc, acc, pf=pf, pf_pieces=pcs(self.pf_pieces, j)))
         continue
       if k == "F":
         self_pf = overlap and j == self.self_pf_at
@@ -2451,22 +3447,41 @@ class Pipeline:
         desc = (pd("F", stash=md, self_leaves=self.routed_leaves if self_pf else None, pin=pin),)
         if pf:
           desc += gather(j, pf)
-        out.append(Op(j, c, k, m, s, desc, stash=md, self_pf=self_pf, pf=pf, pin=pin))
+        out.append(Op(j, c, k, m, s, desc, stash=md, self_pf=self_pf, pf=pf, pin=pin, pf_pieces=pcs(self.pf_pieces, j)))
       elif k == "B":
         rs = self.rs_at.get(j) if overlap else None
         rs_self = self.rs_self.get(j) if overlap else None
-        desc = (pd("B", stash=md, acc=acc, rs_self=rs_self),)
+        # embed_bwd 'storage' (`table_reads`): chunk 0's backward visit takes the table in its storage layout
+        table = "storage" if overlap and j in self.table_reads else None
+        ctie = overlap and j in self.combine_ties  # a combine tie (`combine_ties`): its collectives wait for the combine
+        desc = (pd("B", stash=md, acc=acc, rs_self=rs_self, table=table, ctie=ctie),)
         if rs:
-          desc += (pd("R", other=self.chunks[rs[0]], leaves=rs[1] if self.rs_groups[rs[0]] > 1 else None),)
+          desc += (reduce(j, rs),)
         if pf:
           desc += gather(j, pf)
-        out.append(Op(j, c, k, m, s, desc, acc, md, rs=rs, rs_self=rs_self, pf=pf))
+        out.append(
+            Op(
+                j,
+                c,
+                k,
+                m,
+                s,
+                desc,
+                acc,
+                md,
+                rs=rs,
+                rs_self=rs_self,
+                pf=pf,
+                pf_pieces=pcs(self.pf_pieces, j),
+                rs_pieces=pcs(self.rs_pieces, j),
+            )
+        )
       elif k == "I":
         # the split backward's input gradient: dx and the W buffer -- one program for either W, unless in-place dW
         # cut the accumulating W its own I (ds_ep.Split.i_acc)
         acc = w_at[(c, m)] != self.first_writer[c]
         desc = (pd("I", acc=self.progs[c].build_split(acc).i_acc),) + (gather(j, pf) if pf else ())
-        out.append(Op(j, c, k, m, s, desc, acc, pf=pf))
+        out.append(Op(j, c, k, m, s, desc, acc, pf=pf, pf_pieces=pcs(self.pf_pieces, j)))
       else:
         # W: the weight gradients, the split chunk's one gradient writer -- so, as a B is, a host of reduce-scatters
         # (another chunk's, or with rs_self its own), and a better one: nothing waits on its outputs
@@ -2474,10 +3489,25 @@ class Pipeline:
         rs_self = self.rs_self.get(j) if overlap else None
         desc = (pd("W", acc=acc, rs_self=rs_self),)
         if rs:
-          desc += (pd("R", other=self.chunks[rs[0]], leaves=rs[1] if self.rs_groups[rs[0]] > 1 else None),)
+          desc += (reduce(j, rs),)
         if pf:
           desc += gather(j, pf)
-        out.append(Op(j, c, k, m, s, desc, acc, rs=rs, rs_self=rs_self, pf=pf))
+        out.append(
+            Op(
+                j,
+                c,
+                k,
+                m,
+                s,
+                desc,
+                acc,
+                rs=rs,
+                rs_self=rs_self,
+                pf=pf,
+                pf_pieces=pcs(self.pf_pieces, j),
+                rs_pieces=pcs(self.rs_pieces, j),
+            )
+        )
     for j in sorted(self.fuse):
       # One program of both: the F's part (A for the last chunk) and then the
       # backward's, taken from its own chunk (`peer`) on the same stage mesh.
@@ -2506,15 +3536,20 @@ class Pipeline:
     other stages' last backwards.  Issued last, it holds back only what follows the loop."""
     overlap = self.overlap if overlap is None else bool(overlap)
     if overlap not in self._issue:
-      ops = self.ops(overlap)
-      last = {}  # stage -> its last op but a W
-      for op in ops:
-        if op.kind != "W":
-          last[op.s] = op.j
-      tail = [op.j for op in ops if op.kind == "W" and op.j > last.get(op.s, -1)]
+      tail = self.trailing_ws(overlap)
       moved = set(tail)
-      self._issue[overlap] = [op.j for op in ops if op.j not in moved] + tail
+      self._issue[overlap] = [op.j for op in self.ops(overlap) if op.j not in moved] + tail
     return self._issue[overlap]
+
+  def trailing_ws(self, overlap=None):
+    """Each stage's trailing W's -- its W's after its last other op -- in the order's order: the indices
+    `issue_order` issues after every other op."""
+    ops = self.ops(overlap)
+    last = {}  # stage -> its last op but a W
+    for op in ops:
+      if op.kind != "W":
+        last[op.s] = op.j
+    return [op.j for op in ops if op.kind == "W" and op.j > last.get(op.s, -1)]
 
   def program(self, op):
     """The callable `op` runs: its precompiled executable, else the jitted
@@ -2586,6 +3621,8 @@ class Pipeline:
       elif kind == "F":
         out += [w, x, i32]
       elif kind == "B":
+        if kw.get("table") == "storage":  # embed_bwd 'storage': chunk 0's table as it is stored
+          w = dict(w, token_embedder={"embedding": A(s, "storage", ch)["token_embedder"]["embedding"]})
         out += [w, x, tuple(pr.res_avals)]
         out += [pr.stash_avals[kw["stash"]]] if "stash" in kw else []
         out += [A(s, "act")] + ([A(s, "gacc", ch)] if kw.get("acc") else []) + [i32]
@@ -2607,6 +3644,11 @@ class Pipeline:
           gl = jax.tree.leaves(g)
           g = tuple(gl[i] for i in pr.build_split_last(kw.get("acc", False)).i_leaves)
         out += ([g, A(s, "loss")] if kw.get("acc") else []) + [i32]
+      elif kind in ("G", "R") and "pieces" in kw:  # a part of slices: its argument groups (ds_ep.PieceRuns)
+        what_of = {"storage": "storage", "acc": "gacc", "stage": "compute" if kind == "G" else "grads"}
+        for what, ids, _ in ds_ep.PieceRuns.of(kw["pieces"]).groups(kind):
+          lv = jax.tree.leaves(A(s, what_of[what], kw["other"]))
+          out.append([lv[i] for i in ids])
       elif kind in ("G", "R"):
         lv = jax.tree.leaves(A(s, "storage" if kind == "G" else "gacc", kw["other"]))
         out.append([lv[i] for i in kw.get("leaves", range(len(lv)))])
@@ -2698,6 +3740,8 @@ class Pipeline:
           st._final[(fs, npq)] = cmp
 
         jobs.append((st.gather_first, (params,), attr(st, "gather_first"), s))
+        if st.gather_held is not None:  # head_gather 'wait': the held leaves, at the step's start
+          jobs.append((st.gather_held, (params,), attr(st, "gather_held"), s))
         if fs:
           jobs.append(
               (
@@ -2845,6 +3889,9 @@ class Pipeline:
     name = self.op_name
     pf = ", ".join(f"{name(j)}<-AG c{b}[{len(g)}]" for j, (b, g) in sorted(self.pf.items()))
     rs = ", ".join(f"{name(j)}<-RS c{c}[{len(g)}]" for j, (c, g) in sorted(self.rs_at.items()))
+    if self.fsdp_pieces == "time":  # [pieces] where leaves are cut, not [leaves]
+      pf = ", ".join(f"{name(j)}<-AG c{b}[{len(g)}]" for j, (b, g) in sorted(self.pf_pieces.items()))
+      rs = ", ".join(f"{name(j)}<-RS c{c}[{len(g)}]" for j, (c, g) in sorted(self.rs_pieces.items()))
     if self.scfg.grad_reduce == "microbatch":
       rs = "every backward reduce-scatters its own microbatch gradient (grad_reduce=microbatch)"
 
@@ -2871,8 +3918,22 @@ class Pipeline:
           f"{name(j)} c{list(cs)}" for j, cs in sorted(self.release_at.items())
       )
     pins = self.pin_summary()
-    return f"  overlap: {pf}\n           {rs}\n           standalone: {fin}; " f"gathered in update: {upd}{rel}" + (
-        f"\n{pins}" if pins else ""
+    ties = self.tie_summary()
+    cties = self.combine_tie_summary()
+    emb = self.embed_summary()
+    head = self.head_summary()
+    ends = self.rs_end_summary()
+    pieces = "\n" + "\n".join(self.fsdp_summary()) if self.fsdp_pieces == "time" else ""
+    return (
+        f"  overlap: {pf}\n           {rs}\n           standalone: {fin}; "
+        f"gathered in update: {upd}{rel}"
+        + (f"\n{pins}" if pins else "")
+        + (f"\n{ties}" if ties else "")
+        + (f"\n{cties}" if cties else "")
+        + (f"\n{emb}" if emb else "")
+        + (f"\n{head}" if head else "")
+        + (f"\n{ends}" if ends else "")
+        + pieces
     )
 
   def op_name(self, j):
@@ -2967,6 +4028,7 @@ class Pipeline:
     progs = len(self.dispatched())
     if self.overlap:
       progs += self.S + sum(1 for f in self.final_slots if f)  # update_gather, reduce_final
+      progs += sum(1 for st in self.stages if st.gather_held is not None)  # head_gather 'wait''s at the step's start
     else:
       progs += 2 * self.S  # reduce, update
     copies = self.S * (self.S - 1)
@@ -2981,9 +4043,10 @@ class Pipeline:
   def put_batch(self, tokens, targets):
     """tokens/targets: int32 [gbs, seq] host arrays -> per-microbatch device
     arrays, [rows, row_len] each: under context parallelism every sequence
-    cut into its cp chunks, one row each (`cp_rows`).  -> (tokens on chunk
-    0's stage, targets on the last chunk's), and with MTP the tokens on the
-    last chunk's stage third (its loss embeds the next token)."""
+    cut into its cp chunks, one row each, R rows a device (`cp_rows`).  ->
+    (tokens on chunk 0's stage, targets on the last chunk's), and with MTP
+    the tokens on the last chunk's stage third (its loss embeds the next
+    token)."""
     tok = P(ds_ep.FE, None)
     first, last = self.chunks[0].stage, self.chunks[-1].stage
     put = lambda a, s: [
@@ -2995,10 +4058,12 @@ class Pipeline:
     return (put(tokens, first), put(targets, last)) + ((put(tokens, last),) if self.mtp else ())
 
   def cp_rows(self, a):
-    """[n, seq, ...] -> [n x cp, seq / cp, ...]: row cp x i + r is chunk r of
-    sequence i (the identity without context parallelism)."""
+    """A microbatch's sequences [mbs, seq, ...] -> its rows [rows, row_len,
+    ...] on a stage device set (module `cp_rows`: R rows a device, row j of
+    device d chunk d % cp of sequence (d // cp) x R + j; the identity without
+    context parallelism)."""
     a = np.asarray(a) if not isinstance(a, jax.Array) else a
-    return a if self.cp == 1 else a.reshape(a.shape[0] * self.cp, self.row_len, *a.shape[2:])
+    return cp_rows(a, self.cp, self.scfg.fsdp * self.scfg.ep)
 
   def synthetic_batch(self, seed=0):
     rng = np.random.default_rng(seed)
@@ -3146,13 +4211,23 @@ class Pipeline:
     them -- `step` consumes its wc0.
     """
     wc = [[None] * len(self.stage_chunks[s]) for s in range(self.S)]
+    # head_gather 'update': the leaves the update gathered for a chunk's visit, after the gather_slots'; 'wait': the
+    # same leaves, gathered here, at the step's start, by a program of their own (StagePrograms.gather_held): the first
+    # this step dispatches on their stage, which then waits for its first forward's input
+    held = {}
     for s in range(self.S):
       for i, w in zip(self.gather_slots[s], wc0[s] or ()):
         wc[s][i] = self._whole(s, i, w, params)
-    w = None  # else the loop's variable keeps the last chunk it took past its release
+      st = self.stages[s]
+      got = list(wc0[s] or ())[len(self.gather_slots[s]) :]
+      if st.gather_held is not None and params[s] is not None:
+        got = self._launch(s, st.gather_held, params[s])
+      for (i, ids), w in zip(st.held, got):
+        held[self.stage_chunks[s][i].index] = dict(zip(ids, w, strict=True))
+    w = got = None  # else the loop's variables keep the last chunk it took (or the held leaves) past their release
     if consume and isinstance(wc0, list):
       wc0[:] = [None] * len(wc0)
-    st = self._run(params, wc, batch, overlap=True)
+    st = self._run(params, wc, batch, overlap=True, held=held)
     wc[:] = [None] * self.S  # st.wc: the loop's weights, not needed by the final reduces below
     stage_sq = []
     for s in range(self.S):
@@ -3163,57 +4238,154 @@ class Pipeline:
       if not fs:
         stage_sq.append(st.stage_tot[s])
         continue
-      g, tot = self.stages[s].reduce_final(fs, self.n_partial_sq[s])(
-          [st.gacc[self.stage_chunks[s][i].index] for i in fs], st.sq[s]
+      g, tot = self._launch(
+          s,
+          self.stages[s].reduce_final(fs, self.n_partial_sq[s]),
+          [st.gacc[self.stage_chunks[s][i].index] for i in fs],
+          st.sq[s],
       )
       for i, gi in zip(fs, g):
         st.grads[s][i] = gi
       stage_sq.append(tot)
     return st.grads, stage_sq, st.lacc
 
-  def _run(self, params, wc, batch, overlap):
+  def _run(self, params, wc, batch, overlap, held=None):
     """THE step loop: every op of the order in turn (`issue_order`: each
-    stage's trailing W's last), through its handler.
+    stage's trailing W's last), through its handler (`_handle`); under
+    max_inflight each stage's in turn, the stages' interleaved as their
+    windows allow (`_run_paced`).
 
     `wc[s][slot]` holds the compute weights gathered so far (the rest arrive
-    inside prefetch hosts when `overlap`).  Each handler takes the op's inputs
-    from the step state, calls its program and files the outputs: the next
-    chunk's input on its stage, the residuals (and stash) for the backward,
-    the gradient accumulators, the gathered / reduced leaves of other chunks.
-    An F&B pair is one call of both ops' programs composed (`_do_pair`).
-    -> the step state.
+    inside prefetch hosts when `overlap`; `held`, {chunk: {leaf: compute
+    copy}}, those of a chunk's leaves the update gathered for its visit,
+    popped as that visit's gather installs them).  Each handler takes the
+    op's inputs from the step state, calls its program and files the
+    outputs: the next chunk's input on its stage, the residuals (and stash)
+    for the backward, the gradient accumulators, the gathered / reduced
+    leaves of other chunks.  An F&B pair is one call of both ops' programs
+    composed (`_do_pair`).  -> the step state.
     """
-    st = _Step(self, params, wc, batch)
+    st = _Step(self, params, wc, batch, held)
     handlers = {"F": self._do_F, "B": self._do_B, "I": self._do_I, "W": self._do_W}
-    ops, C = self.ops(overlap), self.C
-
-    skip = False
-    for op in (ops[j] for j in self.issue_order(overlap)):
-      if skip:  # the second half of a pair, run with the first
-        skip = False
-        continue
-      if self.multi and op.s not in self.local:  # another process's stage: only its boundary copies
-        self._do_remote(st, op, ops)
-        skip = op.j in self.fuse
-      elif op.j in self.fuse:
-        self._do_pair(st, op, ops[op.j + 1])
-        skip = True
-      elif op.c == C - 1:
-        if op.kind in ("F", "W"):  # the fused program (split: AI), or a split last chunk's W
-          (self._do_A if op.kind == "F" else self._do_W)(st, op)
-          if overlap:  # the plan's releases: only its gathers bring the weights back
-            self._release(st, op)
-        # its B is the no-op the fused program already ran
-      else:
-        handlers[op.kind](st, op)
-        if overlap:
-          self._release(st, op)
+    ops = self.ops(overlap)
+    if self.max_inflight is None:
+      skip = False
+      for op in (ops[j] for j in self.issue_order(overlap)):
+        if skip:  # the second half of a pair, run with the first
+          skip = False
+          continue
+        skip = self._handle(st, op, ops, handlers, overlap)
+    else:
+      self._run_paced(st, ops, handlers, overlap)
     if st.wbuf or st.gacc_parts:  # every I's W ran: the order is checked (sched.validate), so this is the loop's own
       raise AssertionError(
           f"W buffers {sorted(st.wbuf)} or accumulator parts {sorted(st.gacc_parts)} left after the loop"
       )
+    if st.wstage or st.gstage:  # every cut leaf's last slices ran (fsdp_pieces 'time'): the plan's own
+      raise AssertionError(f"staging buffers of cut leaves {sorted(st.wstage)} / {sorted(st.gstage)} left after the loop")
+    if st.held:  # every held chunk's visit gather ran (head_gather 'update' / 'wait'): the plan's own
+      raise AssertionError(f"leaves the update held for chunks {sorted(st.held)} left after the loop")
     st.last_i.clear()  # (`_pace`'s: each chunk's last crossing set, which its W has read, not held past the loop)
     return st
+
+  def _handle(self, st, op, ops, handlers, overlap):
+    """The step loop's turn for `op`: its handler and the plan's releases after it -> whether it ran the order's next
+    op too (the second half of an F&B pair, which the loop then passes)."""
+    if self.multi and op.s not in self.local:  # another process's stage: only its boundary copies
+      self._do_remote(st, op, ops)
+      return op.j in self.fuse
+    if op.j in self.fuse:
+      self._do_pair(st, op, ops[op.j + 1])
+      return True
+    if op.c == self.C - 1:
+      if op.kind in ("F", "W"):  # the fused program (split: AI), or a split last chunk's W
+        (self._do_A if op.kind == "F" else self._do_W)(st, op)
+        if overlap:  # the plan's releases: only its gathers bring the weights back
+          self._release(st, op)
+      # its B is the no-op the fused program already ran
+      return False
+    handlers[op.kind](st, op)
+    if overlap:
+      self._release(st, op)
+    return False
+
+  def _run_paced(self, st, ops, handlers, overlap):
+    """The step loop under max_inflight N.  Every stage takes its ops in the order's order, and the loop issues next
+    the first op, in that order, that can go: its input from another chunk is filed (`_filed`) and its stage has fewer
+    than N programs unfinished (`_inflight`, counted beside the loop).  So a stage with N programs unfinished holds
+    back its own ops alone, and the others' go on.  Taking the order's ops strictly in turn, the loop would wait for
+    that stage's oldest program before issuing anything after it, and a stage whose next op had its input would idle
+    meanwhile: on two stages of fsdp 2 x ep 2 at Qwen3.8's widths under N = 2 with the FSDP flags, chunk 2's first
+    backward, ready once the fused last chunk's first program ran, waited until that chunk's seventh was issued, and
+    the step took 2748.9 ms against 2447.8 with every flag off; issued so, 2379.5 (McJAX, 2026-12-07).  Where no op
+    can go, the loop waits for the next program to finish on any stage.  The ops come in `issue_order`'s order, each
+    stage's trailing W's last, so where no window fills the loop issues what the unbounded loop does; a trailing W
+    goes ahead of another stage's op only while that op cannot go, and holds back nothing of its own stage, which has
+    no other op left.  Each stage issues its own programs in the order's order, so the programs and the values are the
+    unbounded loop's; only how the stages' issues interleave moves."""
+    units, skip = [], False  # the order's ops as the loop takes them (issue_order): a pair's second with its first
+    for j in self.issue_order(overlap):
+      if skip:
+        skip = False
+        continue
+      units.append(ops[j])
+      skip = j in self.fuse
+    w, n = self._inflight, self.max_inflight
+    queues = collections.defaultdict(collections.deque)  # stage -> its ops, in the order the loop takes them
+    for k, op in enumerate(units):
+      queues[op.s].append((k, op))
+    while any(queues.values()):
+      seen = w.finished()
+      pick, held = None, False
+      for _, op in sorted((q[0] for q in queues.values() if q), key=lambda x: x[0]):
+        if not self._filed(st, op, ops):
+          continue
+        if (op.c == self.C - 1 and op.kind == "B") or w.unfinished(op.s) < n:  # (the fused chunk's B: a no-op)
+          pick = op
+          break
+        held = True  # its stage's window is full: the next stage's op may go
+      if pick is None:
+        if not held:  # every op waits for an input none is left to file: the order is checked, so the loop's own
+          raise AssertionError(f"no op of {[q[0][1].j for q in queues.values() if q]} has its input filed")
+        w.wait_until(lambda seen=seen: w.finished() > seen)
+        continue
+      queues[pick.s].popleft()
+      self._handle(st, pick, ops, handlers, overlap)
+
+  def _filed(self, st, op, ops):
+    """Whether the step state holds `op`'s input from another chunk -- a forward's (the fused last chunk's) activation,
+    a backward's or an I's cotangent -- and, for the first op of an F&B pair, its second's."""
+    for o in (op, ops[op.j + 1]) if op.j in self.fuse else (op,):
+      if o.kind == "F" and o.c > 0 and (o.c, o.m) not in st.act:
+        return False
+      if o.kind in ("B", "I") and o.c < self.C - 1 and (o.c, o.m) not in st.cotangents:
+        return False
+    return True
+
+  def _launch(self, s, prog, *args):
+    """prog(*args), a step program of stage s -> its outputs, a list.  Under max_inflight N (--max-inflight-programs)
+    it is issued only once fewer than N of the programs issued on stage s before it are unfinished (`_inflight`: a
+    thread of the stage's own waits for each program's outputs, oldest first, and counts it finished), then counted
+    in.  The step loop issues a program only where its stage has room (`_run_paced`); the step's edge programs --
+    gather_held, reduce_final, the updates -- wait here.
+
+    Each stage counts its own programs.  A stage runs its programs on its own chips in the order they are issued, so
+    its own count is what its client holds ahead of them; the other stages' programs hold none of its HBM.  Counted
+    together, a stage's next program would wait for the other stages' too: under N = 2 two stages would each run one
+    program at a time, with a dispatch and a round trip between (Qwen3.8's widths, two stages of fsdp 2 x ep 2, the
+    FSDP flags on: 2882.8 ms a step against 2448.1 with every flag off, McJAX, 2026-12-07).  A program N back on its
+    stage has the N - 1 after it there queued to run meanwhile, so the wait costs the stage's chips nothing once their
+    run is longer than a dispatch and the wait that sees the program finished -- through the IFRT proxy a round trip,
+    one a program (`_await_outputs`): under local Pathways N = 2 took 2238.8 ms a step on one stage of fsdp 2 x ep 4
+    against 2342.0-2345.6 with every flag off, and 2395.1 on two stages of fsdp 2 x ep 2 against 2394.8 unbounded
+    (Qwen3.8's widths, the FSDP flags on, 2026-12-07)."""
+    if self.max_inflight is None:
+      return list(prog(*args))
+    w = self._inflight
+    w.wait_until(lambda: w.unfinished(s) < self.max_inflight)
+    out = list(prog(*args))
+    w.add(s, [x for x in jax.tree.leaves(out) if isinstance(x, jax.Array)])
+    return out
 
   # Each kind's handler is its two halves: `_take_K` pops the op's arguments
   # off the step state (in its part's argument order), `_put_K` files the
@@ -3222,7 +4394,7 @@ class Pipeline:
     """A forward of a non-last chunk: -> the next chunk's input, the
     residuals (and the stash, in stash mode), and whatever it gathers."""
     args = self._take_F(st, op)
-    self._put_F(st, op, args, list(self.program(op)(*args)))
+    self._put_F(st, op, args, self._launch(op.s, self.program(op), *args))
 
   def _do_A(self, st, op):
     """The last chunk's forward: forward, head, loss and backward in one
@@ -3231,14 +4403,14 @@ class Pipeline:
     an I is (`_do_I`)."""
     self._pace(st, op)
     args = self._take_A(st, op)
-    self._put_A(st, op, args, list(self.program(op)(*args)))
+    self._put_A(st, op, args, self._launch(op.s, self.program(op), *args))
 
   def _do_B(self, st, op):
     """A backward of a non-last chunk: -> the upstream cotangent (none for
     chunk 0) and its gradient; plus whatever it reduce-scatters (another
     chunk's groups, or with rs_self its own finished gradient)."""
     args = self._take_B(st, op)
-    self._put_B(st, op, args, list(self.program(op)(*args)))
+    self._put_B(st, op, args, self._launch(op.s, self.program(op), *args))
 
   def _do_pair(self, st, op_f, op_b):
     """An F&B pair: order[j] (an F, or the fused last chunk's A) and
@@ -3252,7 +4424,7 @@ class Pipeline:
     last = op_f.c == self.C - 1
     fa = self._take_A(st, op_f) if last else self._take_F(st, op_f)
     ba = self._take_B(st, op_b)
-    out = list(self.program(op_f)(*fa, *ba))
+    out = self._launch(op_f.s, self.program(op_f), *fa, *ba)
     nb = 1 + (op_b.c != 0)
     fwd_out, bwd_out = (out[:-nb], out[-nb:]) if last else (out[nb:], out[:nb])
     (self._put_A if last else self._put_F)(st, op_f, fa, fwd_out)
@@ -3290,12 +4462,20 @@ class Pipeline:
 
   def _pf_args(self, st, op):
     """The storage leaves of the gather `op` carries (its 'G' part's one
-    argument), else nothing."""
+    argument), else nothing.  A part of slices (fsdp_pieces 'time',
+    `piece_runs`) takes its leaves' storage leaves and the staging buffers of
+    the leaves an earlier host started (ds_ep.PieceRuns.groups)."""
     if not op.pf:
       return []
     b, g = op.pf
     sl = jax.tree.leaves(st.params[op.s][self.slot[b]])
-    return [[sl[i] for i in g]]
+    runs = self.piece_runs(op.j, "G")
+    if runs is None:
+      return [[sl[i] for i in g]]
+    return [
+        [sl[i] for i in ids] if what == "storage" else [st.wstage.pop((b, i)) for i in ids]
+        for what, ids, _ in runs.groups("G")
+    ]
 
   def _whole(self, s, i, w, params):
     """Stage s's slot-i entry of the gathered weights (`gather_first`'s or
@@ -3314,17 +4494,37 @@ class Pipeline:
   def _install(self, st, op, leaves):
     """File the leaves `op`'s gather delivered; once the last of its hosts
     has, the chunk's weights are whole: install them in st.wc.  A chunk's
-    leaves read in place (`direct`) are its storage's, there from the start."""
+    leaves read in place (`direct`; under embed_bwd 'storage' chunk 0's
+    table, for its backward visit: `table_gather`) are its storage's, there
+    from the start, and so are, under head_gather 'update' / 'wait', the
+    fused last chunk's head for its first visit (`held_gather`): the copy
+    the update (or the step's start) gathered.
+    A part of slices (`piece_runs`) delivers its leaves in PieceRuns.out's
+    order: a leaf it completes is filed, a staging buffer a later host
+    continues is kept for it (st.wstage)."""
     b, g = op.pf
     parts = st.wparts.get(b)
     if parts is None:
       parts = st.wparts[b] = [None] * self.n_leaves[b]
-      if b in self.direct:
+      # embed_bwd 'storage' (`table_gather`): chunk 0's backward visit reads its table in place too
+      mine = self.direct.get(b, ()) + ((self.table_leaf,) if op.j in self.table_gather else ())
+      if mine:
         sl = jax.tree.leaves(st.params[op.s][self.slot[b]])
-        for i in self.direct[b]:
+        for i in mine:
           parts[i] = sl[i]
-    for i, v in zip(g, leaves):
-      parts[i] = v
+      if op.j in self.held_gather:  # head_gather 'update' / 'wait': the head gathered before the loop, for this visit
+        for i, v in st.held.pop(b).items():
+          parts[i] = v
+    runs = self.piece_runs(op.j, "G")
+    if runs is None:
+      for i, v in zip(g, leaves):
+        parts[i] = v
+    else:
+      for i, v in zip(runs.out, leaves, strict=True):
+        if i in runs.done:
+          parts[i] = v
+        else:
+          st.wstage[(b, i)] = v
     left = st.pending.get(b, self.pf_n[op.j]) - 1
     if left:
       st.pending[b] = left
@@ -3432,9 +4632,14 @@ class Pipeline:
         st.gacc_leaves[o] = jax.tree.leaves(st.gacc[o])
         st.gacc[o] = None
       gl = st.gacc_leaves[o]
-      args.append([gl[i] for i in g])
-      for i in g:
-        gl[i] = None
+      runs = self.piece_runs(op.j, "R")
+      for what, ids, donated in runs.groups("R") if runs else [("acc", g, True)]:
+        # a part of slices (`piece_runs`): its staging buffers, the accumulator leaves it completes (donated: let
+        # go here) and those a later host still reads
+        args.append([st.gstage.pop((o, i)) for i in ids] if what == "stage" else [gl[i] for i in ids])
+        if what == "acc" and donated:
+          for i in ids:
+            gl[i] = None
     return args
 
   def _put_acc(self, st, op, out):
@@ -3450,8 +4655,16 @@ class Pipeline:
       del out[-2:]
       st.sq[s].append(part_sq)
       parts = st.gparts.setdefault(o, [None] * self.n_leaves[o])
-      for i, v in zip(g, got):
-        parts[i] = v
+      runs = self.piece_runs(op.j, "R")
+      if runs is None:
+        for i, v in zip(g, got):
+          parts[i] = v
+      else:  # a part of slices: PieceRuns.out's order, a leaf's staging buffer kept until its last slices
+        for i, v in zip(runs.out, got, strict=True):
+          if i in runs.done:
+            parts[i] = v
+          else:
+            st.gstage[(o, i)] = v
       st.gpending[o] -= 1
       if not st.gpending[o]:
         st.grads[s][self.slot[o]] = jax.tree.unflatten(self.treedef[o], st.gparts.pop(o))
@@ -3480,7 +4693,7 @@ class Pipeline:
     the chunk's previous I has finished, where the client allocates outputs at issue (`_pace`)."""
     self._pace(st, op)
     args = self._take_I(st, op)
-    self._put_I(st, op, args, list(self.program(op)(*args)))
+    self._put_I(st, op, args, self._launch(op.s, self.program(op), *args))
 
   def _pace(self, st, op):
     """Under McJAX (`pace_i`), wait for the chunk's previous W buffer this step to be written before issuing the
@@ -3503,7 +4716,7 @@ class Pipeline:
     """The weight-gradient half of a split backward: its W buffer (and the accumulator) -> the accumulator, and
     whatever it reduce-scatters (another chunk's groups, or with rs_self its own finished gradient)."""
     args = self._take_W(st, op)
-    self._put_W(st, op, args, list(self.program(op)(*args)))
+    self._put_W(st, op, args, self._launch(op.s, self.program(op), *args))
 
   def _take_I(self, st, op):
     c, m, s = op.c, op.m, op.s
@@ -3610,9 +4823,9 @@ class Pipeline:
           continue
         mine = [transfer.resolve(x) for x in mine]
       if self.overlap:
-        p, o, g, w0 = self.stages[s].update_gather(params[s], opts[s], grads[s], mine, lrs[s])
+        p, o, g, w0 = self._launch(s, self.stages[s].update_gather, params[s], opts[s], grads[s], mine, lrs[s])
       else:
-        p, o, g = self.stages[s].update(params[s], opts[s], grads[s], mine, lrs[s])
+        p, o, g = self._launch(s, self.stages[s].update, params[s], opts[s], grads[s], mine, lrs[s])
         w0 = None
       new_p.append(p)
       new_o.append(o)
@@ -3725,11 +4938,13 @@ class Pipeline:
   def close(self):
     """Shut down what runs besides the programs: under transport 'relay'
     the relay's sockets and threads (`relay_ctx.close`, which flushes
-    first).  Every receive must have been consumed -- after the last step,
-    on every process.  Idempotent; nothing to do in one controller (no
-    relay there)."""
+    first), and under max_inflight its counting threads (`_InflightWindows`).
+    Every receive must have been consumed -- after the last step, on every
+    process.  Idempotent."""
     if self.multi and self.relay_ctx is not None:
       self.relay_ctx.close()
+    if self._inflight is not None:  # max_inflight's threads, once each has counted the programs it was handed
+      self._inflight.close()
 
   # --------------------------------------------------------------- report
   def lineage_sparsecore(self):
@@ -3739,6 +4954,12 @@ class Pipeline:
     chip (0,0,0) of a slice it is part of says no: its Regions trace Lineage's SparseCore regions as TensorCore
     code."""
     return {} if self.lineage_sc is None else dict(enumerate(self.lineage_sc))
+
+  def _cp_attn_note(self):
+    """The summary's word on context parallelism's rows a device and, for a Qwen3.5-family model, its gated attention's
+    scheme (StageConfig.cp_attn)."""
+    note = f", {self.rows // (self.scfg.fsdp * self.scfg.ep)} a device"
+    return note + (f", gated attention by {self.scfg.cp_attn}" if self.scfg.cp_attn else "")
 
   def summary(self):
     cfg = self.scfg.model
@@ -3788,7 +5009,7 @@ class Pipeline:
         f'(V={self.V}{"" if len(set(self.layer_split)) == 1 else f", layers {list(self.layer_split)}"}), '
         f"{self.S} stages x (fsdp={self.scfg.fsdp}, ep={self.scfg.ep}), "
         f"M={self.M} x mbs={self.mbs} x seq={self.seq}"
-        f'{f" (cp={self.cp}: {self.rows} rows of {self.row_len})" if self.cp > 1 else ""}, '
+        f'{f" (cp={self.cp}: {self.rows} rows of {self.row_len}{self._cp_attn_note()})" if self.cp > 1 else ""}, '
         f"schedule={self.schedule_name}"
         + (
             ", fsdp_scope=repeat (a chunk's weights gathered per visit, released after it)"
@@ -4243,6 +5464,7 @@ def qwen_model_config(a) -> Qwen35Config:
       sa_use_base2_exp=base2 != "off",
       gdn_conv_impl=getattr(a, "gdn_conv", "conv"),
       gdn_scan_impl=getattr(a, "gdn_scan", "scan"),
+      gdn_cp_fold=getattr(a, "gdn_cp_fold", "tree"),
       max_target_length=a.seq,
       dtype=jnp.dtype(getattr(a, "dtype", "bfloat16")),
       weight_dtype=jnp.dtype(getattr(a, "weight_dtype", "float32")),
@@ -4270,6 +5492,14 @@ def load_costs(spec):
   elif not spec.lstrip().startswith("{"):  # a JSON object is the one form left
     raise ValueError(f"--costs {spec!r}: not a JSON object, @file or one of the tables {', '.join(COST_TABLES)}")
   return {k: v for k, v in json.loads(spec).items() if not k.startswith("_")}  # '_source' etc.: notes
+
+
+def costs_source(spec):
+  """Where `--costs` `spec` came from, in words for the plan summary (Pipeline.costs_source): its @file or table name,
+  else 'the --costs JSON'; None without one."""
+  if not spec:
+    return None
+  return spec if spec.startswith("@") or spec in COST_TABLES else "the --costs JSON"
 
 
 def split_costs(table, layer_split, remat_last=False):
@@ -4344,23 +5574,49 @@ def default_costs(device_kind, scfg):
     return sched.TPU7X_COSTS
   tiling = (tuple(scfg.wi_tiling), tuple(scfg.wo_tiling))
   presets = [ds_ep.TILES[k](scfg.model) for k in ("v6e", "clamped")]
-  if scfg.batch_split and scfg.batch_split_impl == "native" and scfg.split_dw == "acc":  # (split_acc_wi_tiling)
+  split_acc = scfg.batch_split and scfg.batch_split_mode == "intra" and scfg.batch_split_impl == "native"
+  if split_acc and scfg.split_dw == "acc":  # (split_acc_wi_tiling)
     presets = [(ds_ep.split_acc_wi_tiling(wi), tuple(wo)) for wi, wo in presets]
   if tiling in [(tuple(wi), tuple(wo)) for wi, wo in presets]:
     return sched.V6E_TILES_COSTS
   return sched.V6E_COSTS
 
 
+def megablox_inplace(a, cfg: DeepSeekConfig | Qwen35Config):
+  """Do megablox's dW kernels accumulate in place (ds_ep.StageConfig.megablox_inplace) for the pipeline `a` builds:
+  --megablox-inplace-dw on, or auto on a Qwen3.5-family model at --cp > 1 with --fsdp > 1, under --gmm-impl megablox,
+  not on Lineage's layers, and only with --acc-dtype the compute dtype (--dtype), --shard-mode auto and --grad-reduce
+  step, where the programs take it.  Attributes a hand-built namespace lacks fall back to the defaults."""
+  if getattr(a, "gmm_impl", "megablox") != "megablox":
+    return False
+  if getattr(a, "batch_split", False) and batch_split_impl(a) == "lineage":
+    return False
+  if jnp.dtype(getattr(a, "acc_dtype", "float32")) != jnp.dtype(cfg.dtype):
+    return False
+  # (--shard-mode left out is auto here: split_defaults' explicit is Lineage's, refused above)
+  if (getattr(a, "shard_mode", None) or "auto") != "auto" or getattr(a, "grad_reduce", "step") != "step":
+    return False
+  v = getattr(a, "megablox_inplace_dw", "auto")
+  return v == "on" or v == "auto" and ds_ep.is_qwen(cfg) and getattr(a, "cp", 1) > 1 and getattr(a, "fsdp", 1) > 1
+
+
 def resolve_tilings(a, cfg: DeepSeekConfig | Qwen35Config):
   """(wi_tiling, wo_tiling): the --tiles preset (ds_ep.TILES; wi's dW tm
   capped at 256 under --batch-split on ds_ep.split_layers -- --batch-split-impl
-  native, a Qwen3.5-family model's default -- with --split-dw acc,
+  native, a Qwen3.5-family model's default -- with --split-dw acc, and where
+  megablox's dW kernels accumulate in place (`megablox_inplace`),
   ds_ep.split_acc_wi_tiling), then --wi-tiling / --wo-tiling.
 
   Attributes a hand-built namespace lacks fall back to the defaults.
   """
   wi, wo = ds_ep.TILES[getattr(a, "tiles", None) or "clamped"](cfg)
-  if getattr(a, "batch_split", False) and batch_split_impl(a) == "native" and getattr(a, "split_dw", "acc") == "acc":
+  split_acc = (
+      getattr(a, "batch_split", False)
+      and getattr(a, "batch_split_mode", "intra") == "intra"
+      and batch_split_impl(a) == "native"
+      and getattr(a, "split_dw", "acc") == "acc"
+  )
+  if split_acc or megablox_inplace(a, cfg):
     wi = ds_ep.split_acc_wi_tiling(wi)
   if getattr(a, "wi_tiling", None):
     wi = tuple(a.wi_tiling)
@@ -4401,6 +5657,10 @@ def float32_ragged_sort_problem(a, scfg):
       f"SparseCores, not {jax.devices()[0].device_kind}: elsewhere MaxText's ragged_gather_reduce returns "
       "bfloat16 and the backward fails; add --ragged-sort off (the argsort dispatch, float32 anywhere)"
   )
+
+
+# --batch-split-mode: ds_ep.StageConfig's modes, and 'auto', which `build` would resolve to one of them.
+BATCH_SPLIT_MODE_ARGS = ds_ep.BATCH_SPLIT_MODES + ("auto",)
 
 
 def qwen_model(a):
@@ -4576,8 +5836,8 @@ def lineage_problems(a, cfg: DeepSeekConfig | Qwen35Config):
     )
   if getattr(a, "cp", 1) > 1:
     bad.append(
-        f"--cp {a.cp}: the batch split halves the rows a device holds, context parallelism holds one (and "
-        "Lineage's splash attention shards heads, never the sequence)"
+        f"--cp {a.cp}: Lineage's layers run without context parallelism (their splash attention shards heads, "
+        "never the sequence)"
     )
   stash = [f"--stash {a.stash}"] if getattr(a, "stash", "none") != "none" else []
   if a.schedule == "stash":
@@ -4706,8 +5966,11 @@ def resolved_config(a, p):
   """Write what pipeline `p` resolved back into its arguments `a`, so a
   run's recorded config (run.json, ds_ep_aot's --json) names what ran: the
   placement --placement defaulted to, the schedule --schedule did, the
-  scope --fsdp-scope did."""
+  scope --fsdp-scope did, the CP group's collectives --cp-collectives did, the
+  gated attention's scheme --cp-attn did (None where nothing runs one)."""
   a.placement, a.schedule, a.fsdp_scope = p.placement, p.schedule, p.fsdp_scope
+  a.cp_collectives = cp_group.resolve(p.scfg.cp_collectives)
+  a.cp_attn = p.scfg.cp_attn
 
 
 def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, **scfg_overrides):
@@ -4737,6 +6000,12 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
             else " (off TPU, --batch-split-impl native runs ds_ep.split_layers)"
         )
     )
+  mode = getattr(a, "batch_split_mode", "intra")
+  if mode == "auto":
+    raise ValueError(
+        "--batch-split-mode auto: it would pick stream or intra from the plan and the memory estimate, which the "
+        "pipeline does not make yet: give --batch-split-mode intra (the default)"
+    )
   wi_tiling, wo_tiling = resolve_tilings(a, cfg)
   ep_coll = getattr(a, "ep_collectives", "auto").split(",")
   inplace_dw = resolve_inplace_dw(getattr(a, "inplace_dw", "on"), getattr(a, "tokamax_gmm", "mosaic"))
@@ -4751,6 +6020,7 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       tokamax_gmm=getattr(a, "tokamax_gmm", "mosaic"),
       inplace_dw=inplace_dw in ("on", "all"),
       inplace_dw_any_dtype=inplace_dw == "all",
+      megablox_inplace_dw=getattr(a, "megablox_inplace_dw", "auto"),
       buffer_masks=getattr(a, "buffer_masks", "on") == "on",
       combine_impl=getattr(a, "combine_impl", "xla"),
       route_weights=getattr(a, "route_weights", "combine"),
@@ -4781,11 +6051,14 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       grad_clip=getattr(a, "grad_clip", 1.0),
       ragged_buffer_factor=getattr(a, "ragged_buffer_factor", -1.0),
       cp=getattr(a, "cp", 1),
+      cp_collectives=getattr(a, "cp_collectives", "auto"),
+      cp_attn=getattr(a, "cp_attn", None),
       shard_mode=getattr(a, "shard_mode", "auto"),
       rs_axes=getattr(a, "rs_axes", "joint"),
       gather_axes=getattr(a, "gather_axes", "joint"),
       batch_split=getattr(a, "batch_split", False),
       batch_split_impl=a.batch_split_impl,
+      batch_split_mode=mode,
       lineage_capacity_factor=getattr(a, "lineage_capacity_factor", ds_ep_lineage.CAPACITY_FACTOR),
       split_dw=getattr(a, "split_dw", "acc"),
       expert_weights=getattr(a, "expert_weights", "stacked"),
@@ -4804,11 +6077,13 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       schedule=a.schedule,
       layout=a.layout,
       overlap=not a.no_overlap,
-      pf_split=a.pf_split,
-      rs_split=a.rs_split,
+      pf_split=getattr(a, "pf_split", None),
+      rs_split=getattr(a, "rs_split", None),
       rs_self=getattr(a, "rs_self", "all"),
       rs_reserve={"auto": None, "on": True, "off": False}[getattr(a, "rs_reserve", "auto")],
+      self_prefetch=getattr(a, "self_prefetch", "on") == "on",
       costs=load_costs(a.costs),
+      costs_source=costs_source(a.costs),
       placement=placement,
       stash=getattr(a, "stash", "none"),
       stash_budget_gib=getattr(a, "stash_budget_gib", 4.5),
@@ -4831,6 +6106,15 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       fsdp_scope=getattr(a, "fsdp_scope", None),
       prefetch_pin=getattr(a, "prefetch_pin", "off"),
       stage_lineage_sparsecore=stage_lineage_sparsecore,
+      fsdp_pieces=getattr(a, "fsdp_pieces", "leaf"),
+      fsdp_cost_model=getattr(a, "fsdp_cost_model", "auto"),
+      fsdp_margin=getattr(a, "fsdp_margin", 0.85),
+      fsdp_tie=getattr(a, "fsdp_tie", "off"),
+      embed_bwd=getattr(a, "embed_bwd", "gather"),
+      head_gather=getattr(a, "head_gather", "visit"),
+      rs_end=getattr(a, "rs_end", "sync"),
+      fsdp_combine_tie=getattr(a, "fsdp_combine_tie", "off"),
+      max_inflight=getattr(a, "max_inflight_programs", None),
   )
 
 
@@ -4951,6 +6235,8 @@ def provenance(scfg: ds_ep.StageConfig | None = None, tiles: str | None = None):
     out["XLA_FLAGS"] = os.environ.get("XLA_FLAGS")
   if scfg is not None:
     out.update(gmm_impl=scfg.gmm_impl, tiles=tiles, wi_tiling=scfg.wi_tiling, wo_tiling=scfg.wo_tiling)
+    if scfg.megablox_inplace:
+      out["megablox_inplace_dw"] = True
     if scfg.batch_split:
       out["batch_split_impl"] = scfg.batch_split_impl
     if scfg.lineage_split:
@@ -4983,6 +6269,7 @@ def provenance_line(pv):
     line += (
         f" | gmm {pv['gmm_impl']} tiles {pv['tiles']} wi={','.join(map(str, pv['wi_tiling']))} "
         f"wo={','.join(map(str, pv['wo_tiling']))}"
+        + (" dW in place" if pv.get("megablox_inplace_dw") else "")
         + (f" | batch split {pv['batch_split_impl']}" if "batch_split_impl" in pv else "")
     )
   if "XLA_FLAGS" in pv:
@@ -5362,6 +6649,17 @@ def make_parser():
       "ignores it",
   )
   ap.add_argument(
+      "--gdn-cp-fold",
+      default="tree",
+      choices=list(GDN_CP_FOLDS),
+      help="Qwen at --cp > 1: how a row's delta-rule chunks fold into the one affine map of the state they "
+      "apply (qwen35.gdn_cp.fold) -- tree: every chunk's map at once, then adjacent pairs composed level by "
+      "level (log2 N levels of batched matmuls); scan: one chunk a step of a lax.scan (MaxText's "
+      "compose_local, bit for bit).  The same maps, their products associated otherwise; on TPU7x at Qwen3.8's "
+      "widths under --batch-split, tree's steps measured 2.6%% / 1.7%% shorter than scan's at --cp 4 / 2.  Moot "
+      "at --cp 1 and on DeepSeek",
+  )
+  ap.add_argument(
       "--layer-tree",
       default="stacked",
       choices=list(ds_ep.LAYER_TREES),
@@ -5380,6 +6678,18 @@ def make_parser():
       "tokamax's dW plus an add on an A100), and under --tokamax-gmm xla lax's form), or write each "
       "to a buffer and add it after (off).  auto: all where the tcgen05 kernel takes an fp32 "
       "accumulator (sm_100 under --tokamax-gmm mosaic), else on",
+  )
+  ap.add_argument(
+      "--megablox-inplace-dw",
+      default="auto",
+      choices=list(ds_ep.MEGABLOX_INPLACE_DW),
+      help="--gmm-impl megablox: add the routed experts' weight gradients into the step accumulator inside megablox's "
+      "dW kernel (tgmm existing_out; on, where --acc-dtype is the compute dtype under --shard-mode auto and "
+      "--grad-reduce step, with wi's dW tile tm capped at 256 there; the run record says 'dW in place' only "
+      "there), or write each to a buffer and add it after (off).  auto: on for a Qwen3.5-family model at "
+      "--cp > 1 with --fsdp > 1, else off.  On TPU7x at Qwen3.8's widths on fsdp 1 x ep 4 under --batch-split it "
+      "shortened the steps 2.8%% / 1.5%% at --cp 4 / 2, but raised multi-controller JAX's run-ahead HBM high-water "
+      "at --cp 4 beyond its band without it, so auto leaves it off at --fsdp 1",
   )
   ap.add_argument(
       "--buffer-masks",
@@ -5621,9 +6931,35 @@ def make_parser():
       type=int,
       default=1,
       choices=[1, 2, 4],
-      help="context parallelism: each microbatch sequence cut into this many chunks, one row of seq / cp "
-      "tokens a stage device (cp x mbs = fsdp x ep); attention gathers the other chunks' kv "
-      "latents over the expert axis",
+      help="context parallelism: each microbatch sequence cut into this many chunks, a row of seq / cp tokens "
+      "each, on cp consecutive devices of an expert ring (a CP group), R = cp x (gbs / mb) / (fsdp x ep) rows a "
+      "stage device, a whole number; DeepSeek-V3's attention gathers the other chunks' kv latents over the expert "
+      "axis, a Qwen3.5-family --model's Gated DeltaNet layers the conv window and recurrent state of the earlier "
+      "chunks and its gated attention layers the query, key and value heads or the earlier chunks' keys and "
+      "values (--cp-attn); under --batch-split a Qwen3.5-family model runs each half's CP collectives beside the "
+      "other half's compute (ds_ep.split_layers), DeepSeek-V3 refuses it",
+  )
+  ap.add_argument(
+      "--cp-collectives",
+      default="auto",
+      choices=list(cp_group.CP_COLLECTIVES),
+      help="how the collectives inside a CP group run (cp_group): ppermute, collective-permutes over the expert "
+      "axis; xla, all-to-all / all-gather over it, a replica group a CP group where --cp < --ep; auto, ppermute, "
+      "the faster as measured on TPU7x at Qwen3.8's widths under --cp 4 --batch-split (xla: 1.4-1.6%% longer "
+      "steps under --cp-attn ulysses, 0.4%% under kv_gather).  DeepSeek-V3's attention "
+      "gathers its kv latents with collective-permutes of its own and refuses xla.  Moot at --cp 1",
+  )
+  ap.add_argument(
+      "--cp-attn",
+      default=None,
+      choices=list(q_attention_cp.SCHEMES),
+      help="how a Qwen3.5-family --model's gated attention layers run under --cp (qwen35.attention_cp): ulysses (the "
+      "default), the query, key and value heads exchanged within the CP group and the kernel run on a rank's "
+      "heads of the whole sequences; kv_gather, the earlier chunks' keys and values gathered in front of a row's "
+      "own (fewer bytes, uneven kernel work).  On TPU7x at Qwen3.8's widths under --cp 4 --batch-split kv_gather "
+      "measured the shorter step, by 1.1-1.2%% (35.4 / 32.3 of 2861 ms under multi-controller JAX / Pathways); "
+      "ulysses stays the default.  Either wants --kv-heads a multiple of --cp.  "
+      "DeepSeek-V3's attention refuses it.  Moot at --cp 1",
   )
   ap.add_argument(
       "--layer-split",
@@ -5660,11 +6996,23 @@ def make_parser():
       "by default on MaxText's Lineage layers for DeepSeek-V3 (TPU only), on ds_ep.split_layers for "
       "a Qwen3.5-family --model, whose layers Lineage does not build, and on GPU "
       "(--batch-split-impl).  A microbatch is two of the unsplit pipeline's, so it wants an even "
-      "number of rows a device (gbs / mb / (fsdp x ep)), and --cp 1 and no --stash; and, as neither "
-      "implementation keeps expert counts or an aux loss, no --bias-update-rate, --lb-loss-weight or "
+      "number of rows a device (gbs / mb / (fsdp x ep), times --cp), --cp 1 on DeepSeek-V3 and no --stash; and, "
+      "as neither implementation keeps expert counts or an aux loss, no --bias-update-rate, --lb-loss-weight or "
       "--mtp.  A chunk without a MoE layer (the embedding's or the head's alone, or dense layers "
       "only) has nothing to split: split_layers runs it unsplit, Lineage's layers refuse it.  On "
       "Lineage's layers --routing defaults to topk and --shard-mode to explicit",
+  )
+  ap.add_argument(
+      "--batch-split-mode",
+      default="intra",
+      choices=list(BATCH_SPLIT_MODE_ARGS),
+      help="--batch-split: how a chunk's work pairs (ds_ep.StageConfig.batch_split_mode).  intra (default): each "
+      "microbatch's rows halved, the halves zipped in the microbatch's own program.  stream: whole microbatches -- "
+      "the unsplit pipeline's, at its routing keys -- the consecutive microbatches a stage runs of one chunk zipped "
+      "into one stream of segments, cut into M + 1 programs a run of M where microbatches leave; a Qwen3.5-family "
+      "--model only, runs of an even length (breadth at an even --mb), no F&B pairs, split backwards, "
+      "--offload-residuals, --prefetch-pin or --fsdp-tie gap.  The pipeline does not run it yet (refused).  auto: "
+      "stream where it is expected to win and fit, else intra -- not available yet (refused)",
   )
   ap.add_argument(
       "--batch-split-impl",
@@ -5804,7 +7152,12 @@ def make_parser():
       help="program costs (ms) for --schedule timed / stash / interleaved: JSON "
       '(e.g. \'{"F0": 18.5, "F": 16.5, "B0": 51.3, "B": 48.6, "A": 58.3, "xfer": 1.0}\': '
       "F0/B0 chunk 0, A the fused last chunk, xfer a stage-boundary copy; per-chunk and "
-      "stash keys as schedule.cost_table reads them), @file.json as written by `xprof "
+      "stash keys as schedule.cost_table reads them, and a split chunk's I{c} / W{c} (I / W), "
+      "the split last chunk's AI / WA -- where absent, schedule.zb_costs prices them from B / A; and "
+      "drain{s}, stage s's measured wait between its last microbatch program and its update, which "
+      "--rs-end all weighs in place of the simulated one unless drain_stages, the stages of the capture they "
+      "come from, is another number than the pipeline's), "
+      "@file.json as written by `xprof "
       "costs`, or a table name: tpu7x, v6e (measured with padded tiles), v6e_tiles "
       "(with --tiles v6e).  Default: on a v6e the table of --tiles (v6e_tiles for v6e and "
       "clamped, v6e for custom tilings: default_costs), TPU7x ones elsewhere; "
@@ -5823,6 +7176,19 @@ def make_parser():
       "groups move to earlier backwards or to the standalone reduce after it",
   )
   ap.add_argument(
+      "--rs-end",
+      default="sync",
+      choices=["sync", "all"],
+      help="which stages other than chunk 0's reduce-scatter every chunk in one program after their last backward, "
+      "in the drain, where they wait for the backwards still running elsewhere and the gradient norm: sync, the "
+      "synchronous ones (the default plan); all, every one -- an offloaded one where its "
+      "estimated reduce (--fsdp-cost-model's reduce-scatters of its chunks, one after another) fits --fsdp-margin x "
+      "its estimated drain (the program costs' simulation, --costs, to the other stages' last op and end-of-step "
+      "reduces: an estimate, not a bound of the idle time a run measures), else it keeps its plan; the plan summary "
+      "gives each stage's estimate and drain.  Not with --no-overlap, --grad-reduce microbatch, or batch split on "
+      "Lineage's layers",
+  )
+  ap.add_argument(
       "--rs-reserve",
       default="auto",
       choices=["auto", "on", "off"],
@@ -5835,14 +7201,113 @@ def make_parser():
       "chunks per stage a stage can still end with a standalone one",
   )
   ap.add_argument(
+      "--self-prefetch",
+      default="on",
+      choices=["on", "off"],
+      help="on: the stage that starts the forward gathers its first chunk's routed experts inside that chunk's first "
+      "forward (they are not needed until its MoE), so the update gathers only the rest.  off: the update gathers "
+      "the first chunk whole, and that first forward is a host like the others for the next visit's gather "
+      "(--fsdp-scope repeat): one host more for it, the routed experts' gather at the step's edge.  Default on",
+  )
+  ap.add_argument(
       "--pf-split",
       type=int,
-      default=4,
+      default=None,
       help="ops each chunk gather is spread over: forwards before the chunk's first one; under "
       "--fsdp-scope repeat the last ops of the stage's previous visit (0: none -- the update "
-      "gathers the chunk, or under repeat a visit keeps its chunk's weights from the last)",
+      "gathers the chunk, or under repeat a visit keeps its chunk's weights from the last).  Default 4; under "
+      "--fsdp-pieces time --mb (a visit's last M ops)",
   )
-  ap.add_argument("--rs-split", type=int, default=4, help="backwards each chunk reduce-scatter is spread over")
+  ap.add_argument(
+      "--rs-split",
+      type=int,
+      default=None,
+      help="backwards each chunk reduce-scatter is spread over.  Default 4; under --fsdp-pieces time --mb",
+  )
+  ap.add_argument(
+      "--fsdp-pieces",
+      default="leaf",
+      choices=["leaf", "time"],
+      help="how the fusion plan cuts a chunk's gather / reduce-scatter over its host programs.  leaf: whole "
+      "leaves in groups of about equal element counts.  time: pieces of about equal estimated collective time "
+      "(--fsdp-cost-model), a leaf costing more than a host may carry (--fsdp-margin x the window its host "
+      "program hides) cut into equal slices along a dimension its collective does not touch; --pf-split and "
+      "--rs-split default to --mb.  The plan summary and --dry-run print each host's predicted load and pieces.  "
+      "Not with --no-overlap, --grad-reduce microbatch, a stash mode, --prefetch-pin, or batch split on Lineage's "
+      "layers.  A host whose pieces cut a leaf needs the part of slices",
+  )
+  ap.add_argument(
+      "--fsdp-cost-model",
+      default="auto",
+      choices=["auto"] + sorted(ds_ep.FSDP_COST_MODELS),
+      help="--fsdp-pieces time's prices (and --rs-end all's): tpu7x (ms of an all-gather / reduce-scatter by its "
+      "group's devices and the chips they span, and the windows a host program hides, measured on TPU7x; on CPU "
+      "its chips are TPU7x's, two devices a chip), tpu7x-raw (the same refit on a trace's raw times -- a "
+      "collective's SparseCore time, the raw time a host hides -- with the windows an FSDP tie widens; its windows "
+      "are fitted on one-layer chunks of fsdp 2 x ep 2 stages: on the one 8-device stage of two-layer chunks tpu7x "
+      "measured better), bytes (MB a device moves; no window, no time: --rs-end all moves no stage), auto: the "
+      "devices' kind's (tpu7x on TPU7x, else bytes)",
+  )
+  ap.add_argument(
+      "--fsdp-margin",
+      type=float,
+      default=0.85,
+      help="--fsdp-pieces time: the share of its window a host program's pieces may fill; --rs-end all: the share "
+      "of its drain a stage's end reduce may fill (default 0.85)",
+  )
+  ap.add_argument(
+      "--fsdp-tie",
+      default="off",
+      choices=["off", "gap"],
+      help="gap: every fused last chunk's program that hosts a gather (--fsdp-scope repeat: the next visit's "
+      "weights) holds the gather's inputs for its layers' output with an optimization barrier, so the gather runs "
+      "in the head's stretch (the final norm, the head's matmuls and the loss), which holds no SparseCore op, "
+      "instead of at the program's start.  An identity: the values are the untied run's where XLA keeps no excess "
+      "precision (fp32, or bf16 without it: held on CPU and on TPU7x at the tests' widths); in bf16 with it they "
+      "move, as XLA keeps y in f32 untied where the barrier rounds it.  Only with --fsdp-scope repeat, not with "
+      "batch split on Lineage's layers.  Default off",
+  )
+  ap.add_argument(
+      "--fsdp-combine-tie",
+      default="off",
+      choices=["off", "all"],
+      help="all: every backward that hosts a gather or a reduce-scatter (--fsdp-scope repeat), of a chunk other "
+      "than the fused last one, holds those collectives' inputs for the cotangent of its first MoE layer's sorted "
+      "tokens with an optimization barrier, so that they wait out that layer's combine and run in the backward's "
+      "tail (the experts' weight gradients, the mixer's backward), which holds no SparseCore op for longer than the "
+      "dispatch's window does.  The plan is unchanged (--fsdp-pieces time still prices the dispatch's window).  No "
+      "forward is tied: a forward's tied gathers waited behind the combine's SparseCore kernel.  An identity: the "
+      "values are the untied run's in fp32, and in bf16 without excess precision at the tests' widths (held on CPU "
+      "and on TPU7x); not at every width -- at Qwen3.8's on TPU7x one MoE router kernel's gradient rounded "
+      "otherwise, with excess precision or without it, and the warm-up gradient norms moved by 2e-6 at most.  Not "
+      "with batch split, stash, --save-residuals or --prefetch-pin.  Default off",
+  )
+  ap.add_argument(
+      "--embed-bwd",
+      default="gather",
+      choices=["gather", "storage"],
+      help="storage: under --fsdp-scope repeat the first chunk's backward visit takes the embedding table as it is "
+      "stored, which it never reads (its layers recompute from the embedding's output, and the table's gradient "
+      "needs only its shape), so that visit's gather leaves the table out: a gather and a compute copy of the table "
+      "less a step.  The backward's programs are the same, so the values are the gather plan's (on TPU to the "
+      "rounding a re-hosted gather moves).  Where the first chunk's backward has no visit of its own with a gather "
+      "(--vv 1, --pf-split 0) it changes nothing; the plan summary says so.  Not with --save-residuals, --embed "
+      "iota, batch split on Lineage's layers or stash modes.  Default gather",
+  )
+  ap.add_argument(
+      "--head-gather",
+      default="visit",
+      choices=["visit", "update", "wait"],
+      help="update: under --fsdp-scope repeat, on a stage other than the first chunk's (which waits for the stages "
+      "upstream before its first forward anyway) that holds the fused last chunk, the update program gathers that "
+      "chunk's head for the next step and the step holds it until the chunk's visit, whose gather leaves it out: the "
+      "head's gather moves from the visit's host programs into that wait.  wait: the same, but a program of its own "
+      "gathers the head at the step's start, inside that wait, not the update, which holds its inputs and outputs at "
+      "once (on TPU7x a head held from there raised a stage's peak by its compute copy).  Gathers are copies, so the "
+      "values are the visit plan's (on TPU to the rounding a re-hosted gather moves).  On one stage, or where the fused "
+      "last chunk is on the first chunk's stage, it changes nothing; the plan summary says so.  Not with batch split "
+      "on Lineage's layers.  Default visit",
+  )
   ap.add_argument(
       "--fsdp-collectives",
       default="auto",
@@ -5901,6 +7366,22 @@ def make_parser():
       help="in the --bench and --profile loops, dispatch at most this many steps beyond the "
       "last one finished (0: block after every step; default: no bound, but under Pathways "
       f"(JAX_PLATFORMS=proxy) {PATHWAYS_MAX_AHEAD}, PATHWAYS_MAX_AHEAD -- a large number for practically none)",
+  )
+  ap.add_argument(
+      "--max-inflight-programs",
+      type=int,
+      default=None,
+      help="issue each step program only once fewer than this many of the programs issued on its stage before it are "
+      "unfinished (Pipeline max_inflight; default: no bound).  Pathways' worker allocates a program's outputs when it is "
+      "issued, so run ahead a step's outputs fill the HBM its programs' temporaries leave at the step's start, and the "
+      "allocator's high-water reads that room rather than what the step holds; bounded, at most this many programs' "
+      "outputs wait ahead of each stage's chips.  Each stage counts its own programs, a thread of its own waiting once "
+      "a program, and while one waits the step loop issues the other stages' ops that have their inputs.  At Qwen3.8's "
+      "widths with the FSDP flags on, N = 2 took 2238.8 ms a step against 2342.0-2345.6 with every flag off on one stage "
+      "of fsdp 2 x ep 4 (M=4, Pathways), 2395.1 against 2493.2-2493.7 on two stages of fsdp 2 x ep 2 (M=8, Pathways; "
+      "2394.8 without the bound) and 2379.4-2380.0 against 2447.7-2448.1 on those two under McJAX, at half the HBM "
+      "high-water there, where counted over every stage it took 2882.8 and counted per stage but taken in the order's "
+      "turn 2748.9 (McJAX, 2026-12-07).  One process driving every stage (not --distributed)",
   )
   ap.add_argument(
       "--json",
@@ -5984,6 +7465,16 @@ def make_parser():
       "one a slice under --layout slices; a process holding several stages (the one process of a "
       "run, say) shows its first chip's stage only, unless this covers the others' chips.  Under "
       "Pathways (JAX_PLATFORMS=proxy) the default is all: every chip of each traced worker host",
+  )
+  ap.add_argument(
+      "--profile-sparsecores",
+      type=profiling.sparsecore_count,
+      default=None,
+      help="--profile: how many SparseCores of each traced chip libtpu traces (tpu_num_sparse_cores_to_trace), or "
+      "'all', one tile each.  Default 1 (profiling.SPARSECORE_TRIM): one a chip, so the offloads libtpu runs on a "
+      "TensorCore's other SparseCore have no ops in the trace; all traces both of each TensorCore on TPU7x, so that "
+      "the trace's collective times cover every offload.  Programs and steps are the same; a wider trace fills the "
+      "device trace buffer sooner (profile fewer steps)",
   )
   ap.add_argument(
       "--profile-hosts",
@@ -6250,6 +7741,11 @@ def plan_fingerprint(p, extra=()):
       p.scfg.gather_axes,
       p.scfg.rs_axes,
       tuple(extra),
+  ) + (
+      # the time-balanced plan's pieces decide its hosts' programs (none under 'leaf': its fingerprint as it was)
+      (p.fsdp_pieces, sorted(p.pf_pieces.items()), sorted(p.rs_pieces.items()))
+      if p.fsdp_pieces == "time"
+      else ()
   )
 
 
@@ -6575,6 +8071,107 @@ class _Finished:
     self._todo.put(None)
 
 
+def _wait_ready(xs):
+  """Wait for the arrays xs to be ready, all in one wait (`jax.block_until_ready`: through the IFRT proxy one round
+  trip for all of them, where each array's own wait is a round trip of its own): `_InflightWindows`' wait, a function
+  of its own so that a test can stand in for it."""
+  jax.block_until_ready(xs)
+
+
+def _await_outputs(outs):
+  """Wait for a program's outputs that no later program took (donated) -> None, or what waiting raised where no
+  output it waited for was taken meanwhile.  One wait for all of them (`_wait_ready`): through the IFRT proxy every
+  wait is a round trip, also for an array long ready, and waited for one at a time a program stayed counted for as
+  many round trips as it had outputs -- an update of 247 outputs about 180 ms after it finished (local Pathways,
+  tpu7x-8, 0.7 ms a wait; one wait for all 247, 1.2-1.4 ms).  A later program may take an output while the wait runs,
+  which then raises: it is made again for the outputs left, so a taken output fails nothing."""
+  while live := [x for x in outs if not x.is_deleted()]:
+    try:
+      _wait_ready(live)
+      return None
+    # the program's own error, whatever it is: `_InflightWindows.wait_until` raises it in the dispatch loop
+    except BaseException as e:  # pylint: disable=broad-exception-caught
+      if not any(x.is_deleted() for x in live):
+        return e
+  return None
+
+
+class _InflightWindows:
+  """Pipeline max_inflight's count (`Pipeline._launch`, `Pipeline._run_paced`): per stage, the programs issued on it
+  and not yet seen finished.  A thread of each stage's own waits, in issue order, for each program's outputs to be
+  ready -- those no later program took (donated), in one wait a program (`_await_outputs`); a program whose outputs
+  later programs took all passes without a wait: it runs before them, and they are counted -- and counts it finished.
+  So the dispatch loop reads every stage's count without a wait of its own and, held back, waits for the next program
+  to finish on any stage.  Through the IFRT proxy each wait is a round trip, also for a program long finished, so the
+  count lags a program's finish by one round trip, as `_Finished`'s a step's: 1.8 ms for an update of 247 outputs
+  (local Pathways, tpu7x-8), where waited for one output at a time it stayed counted 180 ms."""
+
+  def __init__(self):
+    self._cv = threading.Condition()
+    self._issued = collections.Counter()
+    self._finished = collections.Counter()
+    self._todo = {}  # stage -> its thread's queue of output lists, in issue order
+    self._errors = []
+
+  def unfinished(self, s):
+    """Stage s's programs issued and not yet seen finished."""
+    with self._cv:
+      return self._issued[s] - self._finished[s]
+
+  def finished(self):
+    """The programs seen finished so far, every stage's."""
+    with self._cv:
+      return sum(self._finished.values())
+
+  def tallies(self):
+    """-> ({stage: programs issued on it}, {stage: those seen finished}), read together."""
+    with self._cv:
+      return dict(self._issued), dict(self._finished)
+
+  def add(self, s, outs):
+    """Count in a program just issued on stage s, its outputs `outs` (jax arrays)."""
+    with self._cv:
+      self._issued[s] += 1
+    q = self._todo.get(s)
+    if q is None:
+      q = self._todo[s] = queue.SimpleQueue()
+      threading.Thread(target=self._watch, args=(s, q), name=f"mpmd-inflight-s{s}", daemon=True).start()
+    q.put(outs)
+
+  def _watch(self, s, q):
+    while (outs := q.get()) is not None:
+      err = _await_outputs(outs)
+      del outs
+      with self._cv:
+        if err is not None:
+          self._errors.append(err)
+        self._finished[s] += 1
+        self._cv.notify_all()
+
+  def wait_until(self, cond, timeout=None):
+    """Return True once cond() holds -- checked under the lock, and again after each program finishes -- or raise what
+    waiting for a program raised; given a timeout (seconds), False once it has passed with cond() still false."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with self._cv:
+      while True:
+        if self._errors:
+          raise self._errors[0]
+        if cond():
+          return True
+        if deadline is None:
+          self._cv.wait()
+        elif (left := deadline - time.monotonic()) > 0:
+          self._cv.wait(left)
+        else:
+          return False
+
+  def close(self):
+    """End the threads, each once it has counted the programs it was handed.  Idempotent; a later add starts anew."""
+    for q in self._todo.values():
+      q.put(None)
+    self._todo = {}
+
+
 def run_steps(p, state, n, batch, lrs, max_ahead=None):
   """n steps of `p` back to back (`Pipeline.step`), with at most `max_ahead`
   of them dispatched beyond the last one this process has seen finish --
@@ -6701,6 +8298,10 @@ def main(argv=None):
     raise SystemExit(f"--data must be synthetic, maxtext or npy:PATH, not {a.data!r}")
   if a.max_ahead is not None and a.max_ahead < 0:
     raise SystemExit(f"--max-ahead must be >= 0 (leave it out for no bound), not {a.max_ahead}")
+  if a.max_inflight_programs is not None and a.max_inflight_programs < 1:
+    raise SystemExit(
+        f"--max-inflight-programs must be >= 1 (programs; leave it out for no bound), not " f"{a.max_inflight_programs}"
+    )
   # Checked now, not where they are used, after the compile and warm-up (--bench divides by --steps there).
   if a.bench and a.steps < 1:
     raise SystemExit(f"--steps must be >= 1 with --bench (the steps it times), not {a.steps}")
@@ -6792,7 +8393,7 @@ def main(argv=None):
     # Under Pathways no process is a stage's, so each traced worker host traces every chip unless told otherwise,
     # under a session name known here (the line naming where the profile went gives it).
     chips = profiling.EVERY_CHIP if proxy and a.profile_chips is None else a.profile_chips
-    popts = profiling.profile_options(chips, platform=jax.devices()[0].platform)
+    popts = profiling.profile_options(chips, platform=jax.devices()[0].platform, sparsecores=a.profile_sparsecores)
     if proxy:
       popts.session_id = pathways.session_id()
   last = p.chunks[-1].stage
@@ -6885,6 +8486,10 @@ def main(argv=None):
   if a.dry_run:
     p.close()
     rec = {"config": vars(a), "summary": p.summary(), "provenance": pv}
+    if p.fsdp_pieces == "time":
+      rec["fsdp_plan"] = p.fsdp_record()
+    if p.rs_end == "all":
+      rec["rs_end"] = p.rs_end_record()
     if p.split_chunks:
       rec["zb"] = p.zb_record()
     return rec
@@ -7119,7 +8724,8 @@ def main(argv=None):
       where = f'{a.profile.rstrip("/")}/plugins/profile/{popts.session_id}'
       out["profile_session"] = where
       chips = popts.advanced_configuration.get("tpu_num_chips_to_profile_per_task", "all")
-      where += f" ({profile_hosts} Pathways worker host(s), {chips} chip(s) each)"
+      cores = popts.advanced_configuration.get("tpu_num_sparse_cores_to_trace", "all")
+      where += f" ({profile_hosts} Pathways worker host(s), {chips} chip(s) each, {cores} SparseCore(s) a chip)"
     elif proxy:
       out["profile_error"] = trace_error
       where = f"no profile: --profile {a.profile}: {trace_error}"
