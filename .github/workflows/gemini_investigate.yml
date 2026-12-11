@@ -144,6 +144,15 @@ jobs:
               "model": {
                 "maxSessionTurns": 100
               },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "REPOSITORY",
+                    "PULL_REQUEST_NUMBER"
+                  ]
+                }
+              },
               "mcpServers": {
                 "github": {
                   "command": "docker",
@@ -169,9 +178,28 @@ jobs:
                 }
               },
               "tools": {
-                "shell": {
-                  "allowCommands": ["cat", "grep", "head", "tail", "gh", "git", "find"]
-                }
+                "core": [
+                  "read_file",
+                  "write_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory",
+                  "run_shell_command(cat)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)",
+                  "run_shell_command(gh)",
+                  "run_shell_command(git)",
+                  "run_shell_command(find)"
+                ],
+                "allowed": [
+                  "mcp_github_add_issue_comment",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_search_code",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_list_commits",
+                  "mcp_github_get_commit"
+                ]
               }
             }
           prompt: '/gemini-investigate'

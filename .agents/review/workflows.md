@@ -74,8 +74,10 @@ executed, or broken).
     context, such as a status label or reason phrase, so that a stray number or
     word in a long log does not match.
 11. **Gemini workflows.** Changes to the Gemini review/invoke/investigate
-    workflows, `.gemini/`, or `.agents/review/` must keep the tool allowlist minimal (read-only
-    shell commands and a short `allowEnv` list without secrets), keep untrusted
+    workflows, `.gemini/`, or `.agents/review/` must keep the tool allowlist minimal (explicit
+    `tools.core` / `tools.allowed` with read-only shell commands and
+    `security.environmentVariableRedaction` without secrets — not the ignored
+    `tools.shell.allowCommands` or `allowEnv` keys), keep untrusted
     PR content out of instructions, and never give the model write credentials
     beyond posting comments. Automatic runs on fork PRs
     (`pull_request_target`) must stay gated to trusted authors
