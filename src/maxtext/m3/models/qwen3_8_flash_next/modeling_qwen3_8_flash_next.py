@@ -361,14 +361,17 @@ def jax_chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel: bool = True,
     chunk_inverse: str = "block_doubling",
     segment_ids: jax.Array | None = None,
+    remat_chunks: bool = True,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Chunked Gated DeltaNet forward pass in float32, resetting state across packed `segment_ids`."""
+  """Chunked Gated DeltaNet forward pass in float32 with per-chunk boundary-state remat and segment resets."""
   init_dtype = value.dtype
   s = key.shape[1]
   xs, state_shape = m3_kernels.gdn_chunk_inputs(
       query, key, value, g, beta, chunk_size, use_qk_l2norm_in_kernel, chunk_inverse, segment_ids=segment_ids
   )
-  final_state, core_out = m3_kernels.gdn_chunk_scan(xs, _init_state(state_shape, initial_state))
+  final_state, core_out = m3_kernels.gdn_chunk_scan(
+      xs, _init_state(state_shape, initial_state), chunk_inverse=chunk_inverse, remat_chunks=remat_chunks
+  )
   core_out = jnp.swapaxes(core_out[:, :, :s, :], 1, 2).astype(init_dtype)
   return core_out, (final_state if output_final_state else None)
 
@@ -449,11 +452,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       *,
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
+      remat_chunks: bool = True,
       rngs: nnx.Rngs,
   ):
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
+    self.remat_chunks = bool(remat_chunks)
     self.num_k_heads, self.num_v_heads = num_k_heads, num_v_heads
     if num_v_heads % num_k_heads != 0:
       raise ValueError(f"num_v_heads ({num_v_heads}) must be divisible by num_k_heads ({num_k_heads}).")
@@ -521,6 +526,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       initial_state: jax.Array | None = None,
       output_final_state: bool = False,
       segment_ids: jax.Array | None = None,
+      remat_chunks: bool | None = None,
   ) -> jax.Array | tuple[jax.Array, jax.Array | None]:
     b, s, _ = hidden_states.shape
     if segment_ids is not None and segment_ids.shape != (b, s):
@@ -593,6 +599,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           segment_ids=eff_seg,
       )
     elif length_axes:
+      eff_remat = self.remat_chunks if remat_chunks is None else bool(remat_chunks)
       core_attn_out, last_state = (
           m3_kernels.context_parallel_chunk_gated_delta_rule(
               query,
@@ -606,10 +613,12 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
               use_qk_l2norm_in_kernel=True,
               chunk_inverse=self.chunk_inverse,
               segment_ids=eff_seg,
+              remat_chunks=eff_remat,
           ),
           None,
       )
     else:
+      eff_remat = self.remat_chunks if remat_chunks is None else bool(remat_chunks)
       core_attn_out, last_state = jax_chunk_gated_delta_rule(
           query,
           key,
@@ -622,6 +631,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           use_qk_l2norm_in_kernel=True,
           chunk_inverse=self.chunk_inverse,
           segment_ids=eff_seg,
+          remat_chunks=eff_remat,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -1957,6 +1967,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           conv_kernel_size=int(c.gdn_conv_kernel_dim),
           output_gate_activation=str(c.gdn_output_gate_activation),
           chunk_inverse=str(c.gdn_chunk_inverse),
+          remat_chunks=False,
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
@@ -2704,9 +2715,17 @@ class Qwen3_8Decoder(nnx.Module):
     return (h_mixed, aux_list) if return_aux else h_mixed
 
   def set_remat(self, remat: Any) -> None:
-    """Updates the decoder's per-sublayer activation checkpointing policy in place."""
+    """Updates the decoder's per-sublayer and GDN intra-chunk activation checkpointing policy in place."""
     self.remat_policy = _coerce_remat_callable(remat)
     self.remat = self.remat_policy is not None
+    if self.scan_layers:
+      for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+        getattr(self.cycles, sub_name).linear_attn.remat_chunks = self.remat
+    else:
+      for i in range(self.num_layers):
+        layer = getattr(self, f"layers_{i}")
+        if layer.layer_type == "linear_attention":
+          layer.linear_attn.remat_chunks = self.remat
 
 
 class Qwen3_8FlashNextModel(nnx.Module):
