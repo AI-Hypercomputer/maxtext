@@ -1775,8 +1775,23 @@ def cmd_roofline(tr, args):
 
 
 # `ds_ep.py` runs its FSDP, EP and grad-norm collectives under these
-# `jax.named_scope`s, and names each grouped-matmul kernel.
-SCOPES = ("fsdp_all_gather", "fsdp_reduce_scatter", "ep_all_gather", "ep_reduce_scatter", "grad_norm_all_reduce")
+# `jax.named_scope`s, and names each grouped-matmul kernel; the Qwen3.5
+# family's context-parallel layers run their CP group's collectives (cp_group)
+# under the last five: the Gated DeltaNet's conv halo and state chain
+# (qwen35.gdn_cp), the gated attention's Ulysses exchanges or kv gather
+# (qwen35.attention_cp).
+SCOPES = (
+    "fsdp_all_gather",
+    "fsdp_reduce_scatter",
+    "ep_all_gather",
+    "ep_reduce_scatter",
+    "grad_norm_all_reduce",
+    "cp_gdn_halo",
+    "cp_gdn_state",
+    "cp_ulysses_qkv",
+    "cp_ulysses_out",
+    "cp_kv_gather",
+)
 CONTAINERS = ("while", "conditional", "call")
 
 
@@ -2023,6 +2038,12 @@ def _gpu_scopes(mods, progs):
 # repeat in a backward or the fused last chunk too (bwd_c3_rs5p5_ag1p4,
 # fba_c3_ag1p5).  Stash variants (_st) and F&B pairs (__) are left out.
 _PROG = re.compile(r"^jit_(fwd|bwdwa|bwdw|bwdi|bwda|bwd|fbai|fbi|fba|fb)_c(\d+)((?:_(?:ag|rs)(?:self|\d+(?:p\d+)?))*)$")
+# Any program of a step's microbatch loop: _PROG's, a stash variant's (_st after the chunk) and an F&B pair's (its
+# programs' names joined by __) -- what ends a stage's loop for its drain (`program_costs`), though only _PROG's
+# programs give cost keys.
+_LOOP_ONE = r"(?:fwd|bwdwa|bwdw|bwdi|bwda|bwd|fbai|fbi|fba|fb)_c\d+(?:_st)?(?:_(?:ag|rs)(?:self|\d+(?:p\d+)?))*"
+_LOOP = re.compile(rf"^jit_{_LOOP_ONE}(?:__{_LOOP_ONE})*$")
+_UPDATE_STAGE = re.compile(r"^jit_update_s(\d+)")
 _KIND = {
     "fwd": "F",
     "bwd": "B",
@@ -2060,6 +2081,16 @@ def program_costs(tr, devs):
     dB_ag, dB_ag+rs, dA_ag   the same for what a backward or the fused last
            chunk carries under --fsdp-scope repeat, where measured
     update the slowest stage's median optimizer program
+    drain<s>  the median ms on stage s's devices (its `jit_update_s<s>`
+           programs') from the end of the last microbatch program before
+           an update (any program of the loop: a stash variant's or an F&B
+           pair's too, which give no cost key) to that update's start -- the
+           idle and any end-of-step reduce there, what ds_ep_pipeline's
+           --rs-end all weighs a stage's end-of-step reduce against (its
+           measured drain)
+    drain_stages  beside the drains, the pipeline's stages as the
+           capture's update programs name them (the highest + 1): --rs-end
+           all weighs the drains only in a pipeline of as many
 
   A host variant is its plain program plus a delta, so it is folded in as
   one: its delta against the same chunk's plain median goes into the
@@ -2072,14 +2103,23 @@ def program_costs(tr, devs):
   """
   durs = collections.defaultdict(list)  # (prog, chunk, host) -> [ms]; host 'ag', 'rs', 'ag+rs' or None
   upd = collections.defaultdict(list)
+  drains = collections.defaultdict(list)  # stage -> [ms from a device's last microbatch program to its update]
   for d in devs:
-    for m in tr.modules(d):
+    loop_end = None  # the end of the device's last microbatch program since its last update
+    for m in sorted(tr.modules(d), key=lambda m: m.start):
       mt = _PROG.match(m.base)
       if mt:
         host = "+".join(sorted(set(re.findall(r"_(ag|rs)", mt.group(3))))) or None
         durs[(mt.group(1), int(mt.group(2)), host)].append(m.dur / PS_MS)
+        loop_end = m.end
+      elif _LOOP.match(m.base):  # a stash variant or an F&B pair: no cost key, but the loop's as much
+        loop_end = m.end
       elif m.base.startswith("jit_update"):
         upd[m.base].append(m.dur / PS_MS)
+        st = _UPDATE_STAGE.match(m.base)
+        if st and loop_end is not None and loop_end <= m.start:
+          drains[int(st.group(1))].append((m.start - loop_end) / PS_MS)
+        loop_end = None
   med = {k: statistics.median(v) for k, v in durs.items()}
   delta = collections.defaultdict(list)  # (kind, host) -> [ms over the same chunk's plain program]
   for (prog, c, host), v in durs.items():
@@ -2132,6 +2172,11 @@ def program_costs(tr, devs):
     out[f"d{kind}_{host}"] = v
   if upd:
     out["update"] = max(statistics.median(v) for v in upd.values())
+  for st, v in sorted(drains.items()):
+    out[f"drain{st}"] = statistics.median(v)
+  stages = [int(m.group(1)) for m in map(_UPDATE_STAGE.match, upd) if m]
+  if drains and stages:
+    out["drain_stages"] = max(stages) + 1
   return {k: round(v, 2) for k, v in out.items()}
 
 

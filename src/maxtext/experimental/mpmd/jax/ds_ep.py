@@ -77,6 +77,7 @@ attention's place: 'native' is that family's default and only impl.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import dataclasses
@@ -97,9 +98,12 @@ from maxtext.experimental.mpmd.jax.deepseek import attention
 from maxtext.experimental.mpmd.jax.deepseek import layers
 from maxtext.experimental.mpmd.jax.deepseek import rope
 from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig
+from maxtext.experimental.mpmd.jax import cp_group
 from maxtext.experimental.mpmd.jax import stage_ad
 from maxtext.experimental.mpmd.jax.qwen35 import attention as q_attention
+from maxtext.experimental.mpmd.jax.qwen35 import attention_cp as q_attention_cp
 from maxtext.experimental.mpmd.jax.qwen35 import gdn as q_gdn
+from maxtext.experimental.mpmd.jax.qwen35 import gdn_cp as q_gdn_cp
 from maxtext.experimental.mpmd.jax.qwen35 import layers as q_layers
 from maxtext.experimental.mpmd.jax.qwen35.config import Qwen35Config
 
@@ -122,6 +126,9 @@ GMM_IMPLS = ("megablox", "ragged_dot", "tokamax")
 # transposed copy), 1.8 / 3.9 ms on Triton (k=7168 / n=2048, k=2048 / n=7168); dlhs 0.85 / 1.0 ms; Triton's dW 1.2 ms
 # (785 TFLOP/s).  Qwen3.8's (128 experts, 40960 rows): forward 1.25-1.32 ms against tokamax's 2.7-3.0.
 TOKAMAX_GMM = ("mosaic", "tokamax_mosaic", "triton", "xla")
+# StageConfig.megablox_inplace_dw: 'auto' (on for a Qwen3.5-family model under context parallelism on a mesh with
+# fsdp > 1, off elsewhere), 'on', 'off' -- read for each config by StageConfig.megablox_inplace.
+MEGABLOX_INPLACE_DW = ("auto", "on", "off")
 # Stage programs take 'ppermute' / 'xla'; 'auto' (EP) is a pipeline-level
 # choice that ds_ep_pipeline.Pipeline resolves per stage.
 FSDP_COLLECTIVES = ("ppermute", "xla")
@@ -136,6 +143,11 @@ EXPERT_WEIGHTS = ("stacked", "sliced")
 # MaxText's ring-of-experts / megablox kernels -- DeepSeek-V3's off TPU (ds_ep_pipeline.native_split_refusal), or
 # the Qwen3.5 family's, its only batch split.
 BATCH_SPLIT_IMPLS = ("lineage", "native")
+# How a batch-split chunk pairs its work (StageConfig.batch_split_mode): 'intra', each microbatch's rows on a device
+# halved and the halves zipped in one program a microbatch (split_layers); 'stream', whole microbatches zipped, the
+# consecutive microbatches a stage runs of one chunk one stream of segments cut into programs where a microbatch
+# leaves (stream_plan).
+BATCH_SPLIT_MODES = ("intra", "stream")
 # Where the routing weights multiply the routed experts' output (StageConfig.route_weights).
 ROUTE_WEIGHTS = ("combine", "experts")
 # A layer's routed-expert weight leaves (moe_experts' stacked).
@@ -190,12 +202,13 @@ TILES = {
 
 def split_acc_wi_tiling(wi):
   """The wi tiling a batch-split chunk (impl 'native') runs under split_dw
-  'acc' where none is given: the drhs (dW) tm capped at 256.  Its dW kernel
-  then also holds existing_out, a second [tk, tn] window double-buffered like
-  the output: at the clamped (512, D, 512) and DeepSeek-V3's D that is 69.1 of
-  TPU7x's 63.9 MiB of VMEM, at tm 256 it fits (megablox tgmm compiled for one
-  TPU7x device, libtpu 0.0.46; tk D/2 or tn 256 fit too).  wo's dW kernel (tk
-  F) fits either way."""
+  'acc' where none is given, and every chunk whose megablox dW kernels
+  accumulate in place (StageConfig.megablox_inplace): the drhs (dW) tm capped
+  at 256.  Its dW kernel then also holds existing_out, a second [tk, tn]
+  window double-buffered like the output: at the clamped (512, D, 512) and
+  DeepSeek-V3's D that is 69.1 of TPU7x's 63.9 MiB of VMEM, at tm 256 it fits
+  (megablox tgmm compiled for one TPU7x device, libtpu 0.0.46; tk D/2 or tn
+  256 fit too).  wo's dW kernel (tk F) fits either way."""
   wi = tuple(wi)
   return wi[:6] + (min(wi[6], 256),) + wi[7:]
 
@@ -264,6 +277,19 @@ class StageConfig:
   # under 'tokamax_mosaic' / 'triton', its Triton one, slower than tokamax's dW plus an add pass (A100, dsv3-mini
   # expert shapes: 5.66 ms against 4.21 + ~1.5; a step 1% slower); under 'xla' lax's form (_ragged_dw).
   inplace_dw_any_dtype: bool = False
+  # gmm_impl 'megablox': the same in-place accumulation in megablox's dW kernel, tgmm's existing_out (an output tile
+  # stored as the accumulator's tile plus the kernel's fp32 sum, one rounding) -- what split_dw 'acc' already starts
+  # mb0's dW from -- where each microbatch's backward otherwise writes every routed-expert dW to a buffer of its own
+  # and adds it to the accumulator in a pass of its own, [E / EP, D, F] a leaf: at a Qwen3.8 layer on fsdp 1 x ep 4
+  # three 1-GiB adds in every backward program, however few rows its experts got (context parallelism cuts a
+  # microbatch's rows a device by cp).  ChunkPrograms' inplace_dw says where it applies (the accumulator's dtype the
+  # compute weights'); its wi dW tile's tm is capped at 256 there, where existing_out's second [tk, tn] window fits
+  # TPU7x's VMEM (split_acc_wi_tiling).  MEGABLOX_INPLACE_DW: 'auto' is 'on' for a Qwen3.5-family model at cp > 1
+  # with fsdp > 1, else 'off' (cp 1 programs as they were), read for the config it is in (`megablox_inplace`).  Not
+  # at fsdp 1: on fsdp 1 x ep 4 at cp 4 it shortened TPU7x's steps 2.8% but raised multi-controller JAX's run-ahead
+  # HBM high-water by 1.8-2.7 GiB on a stage, beyond three runs without it, cause not identified; 'on' takes it
+  # there.
+  megablox_inplace_dw: str = "auto"
   # Zero the compact buffer's rows past its groups (_masked): after the dispatch, every grouped matmul's output and
   # each gradient entering one.  Every reader of those rows is bounded by the group sizes (the grouped-matmul
   # kernels) or indexes valid rows only (the combine's and the dispatch gradient's gathers by `pos`), so the masks
@@ -390,13 +416,38 @@ class StageConfig:
   # the buffer padded to its row tile (`gmm_row_tile`).  Needs use_ragged_sort
   # (the ring's SparseCore sort holds the buffer).
   ragged_buffer_factor: float = -1.0
-  # Context parallelism: a microbatch's sequences cut into `cp` chunks, one
-  # row of seq / cp tokens a device.  Rows shard fsdp-major over FE, so the cp
-  # rows of a sequence sit on cp consecutive devices of one 'expert' ring:
-  # device e holds chunk e % cp (`cp_chunk`).  Attention collects the other
-  # chunks' kv latents from those devices (`cp_kv_context`); everything else
-  # is per token.  1, 2 or 4, dividing ep.
+  # Context parallelism: a microbatch's sequences cut into `cp` chunks, a row
+  # of seq / cp tokens each, R = cp x mbs / (fsdp x ep) rows a device
+  # (ds_ep_pipeline.cp_rows).  Rows shard fsdp-major over FE, and the cp rows
+  # of a sequence sit on cp consecutive devices of one 'expert' ring (a CP
+  # group), at the same row of each: device e holds chunk e % cp
+  # (`cp_chunk`) of each of its R sequences.  DeepSeek-V3's attention collects
+  # the other chunks' kv latents from those devices (`cp_kv_context`), a
+  # Qwen3.5-family Gated DeltaNet its conv's halo and recurrent state
+  # (qwen35.gdn_cp), its gated attention the query, key and value heads or the
+  # earlier chunks' keys and values (qwen35.attention_cp, `cp_attn`);
+  # everything else is per token.  Under the Qwen3.5 family's batch split
+  # each half's CP collectives run in segments of their own beside the other
+  # half's compute (split_layers, `qwen_cp_mixer`); DeepSeek-V3's batch split
+  # refuses it.  1, 2 or 4, dividing ep.
   cp: int = 1
+  # How the collectives inside a CP group run (cp_group: shift, rotate,
+  # exchange): 'ppermute', collective-permutes over 'expert'; 'xla',
+  # lax.all_to_all / all_gather over 'expert', a replica group a CP group
+  # where cp < ep; 'auto', 'ppermute', the faster of the two as measured on
+  # TPU7x (cp_group.resolve).  DeepSeek-V3's MLA gathers its chunks' kv latents
+  # with collective-permutes of its own (`cp_kv_context`), and refuses 'xla'.
+  # Moot at cp 1.
+  cp_collectives: str = "auto"
+  # How a Qwen3.5-family stage's gated attention layers run under context
+  # parallelism (qwen35.attention_cp.SCHEMES): 'ulysses', the query, key and
+  # value heads exchanged within the CP group and the kernel run on a rank's
+  # heads of the whole sequences; 'kv_gather', the earlier chunks' keys and
+  # values gathered in front of a row's own.  None, the default, is 'ulysses'
+  # for a Qwen3.5-family model at cp > 1, resolved in __post_init__ (so a
+  # built config names what runs).  DeepSeek-V3's MLA gathers its chunks' kv
+  # latents itself (`cp_kv_context`) and takes none.  Moot at cp 1.
+  cp_attn: str | None = None
   # How the stage meshes type the step's weight copies and gradient
   # accumulators (jax's sharding in types):
   # 'auto'      Auto mesh axes, nothing typed; an accumulator carries a leading
@@ -459,7 +510,10 @@ class StageConfig:
   # is the VJP of the chunk's whole split forward, recomputed from the
   # chunk's input, so a chunk keeps one residual, its input.  Two
   # neighbouring microbatches of the unsplit pipeline make one microbatch
-  # here: it needs an even number of rows a device, cp 1 and no stash mode
+  # here: it needs an even number of rows a device (R under context
+  # parallelism, which DeepSeek-V3's batch split refuses: cp 1 there; the
+  # Qwen3.5 family's split_layers zips each half's CP collectives into its
+  # phases), no stash mode
   # (ds_ep_pipeline --batch-split), and, as neither implementation keeps
   # expert counts or an aux loss, no routed-bias update, sequence-wise aux
   # loss or MTP.  A chunk without a MoE layer (the embedding's or the
@@ -499,6 +553,20 @@ class StageConfig:
   #            CPU; ds_ep_pipeline refuses it on TPU), and the Qwen3.5
   #            family's only batch split.
   batch_split_impl: str | None = None
+  # How the batch split pairs a chunk's work (BATCH_SPLIT_MODES).
+  # 'intra'   the default, the above: a microbatch's rows halved, its halves zipped in its own program.
+  # 'stream'  the microbatches stay whole -- the unsplit pipeline's microbatches, rows and routing keys -- and the
+  #           consecutive microbatches a stage runs of one chunk zip into one stream of segments: microbatch m's
+  #           segment j at slot off(m) + j, a pair (2q, 2q + 1) a segment apart, one optimization barrier a slot
+  #           (stream_plan, run_slots).  The stream is cut into programs right after a microbatch's last segment
+  #           and after its first slot -- an init, a big and a small program a pair, an epilogue: M + 1 programs
+  #           for a run of M microbatches -- so a microbatch's output leaves as soon as it is done, while its
+  #           partner's state crosses to the next program (ChunkPrograms.build_stream).  No halving, so no even
+  #           number of rows a device; no split_dw hand-off.  The Qwen3.5 family's layers (impl 'native') only; not
+  #           with grad_reduce 'microbatch', save_residuals, shard_mode 'explicit' or an accumulator of its own
+  #           dtype inside tokamax's dW kernel (inplace_dw_any_dtype).  The pipeline does not drive these
+  #           programs yet: Pipeline refuses the mode.
+  batch_split_mode: str = "intra"
   # impl 'lineage': Lineage's MoE chunk size relative to a device's balanced
   # load of routed slots (ds_ep_lineage.CAPACITY_FACTOR; MaxText's DeepSeek-V3
   # Lineage recipe runs 3.0).  Dropless at any value: it sets how many trips
@@ -529,11 +597,38 @@ class StageConfig:
     """Do the batch-split chunks run Lineage's layers (batch_split, impl 'lineage')?"""
     return self.batch_split and self.batch_split_impl == "lineage"
 
+  @property
+  def stream_split(self):
+    """Do the batch-split chunks stream whole microbatches (batch_split, batch_split_mode 'stream')?"""
+    return self.batch_split and self.batch_split_mode == "stream"
+
+  @property
+  def megablox_inplace(self):
+    """Do megablox's dW kernels accumulate into the step's accumulator in place (megablox_inplace_dw, 'auto' read
+    for this config: on for a Qwen3.5-family model at cp > 1 with fsdp > 1)?  Only where ChunkPrograms' inplace_dw
+    can take it whatever the chunk: the accumulator in the compute dtype (tgmm's existing_out is a tile of the dW,
+    which takes its weight's compute dtype), auto sharding, the step cadence -- so wi's dW tile cap
+    (split_acc_wi_tiling) and the run record's "dW in place" follow the programs.  ChunkPrograms' inplace_dw then
+    says where it applies chunk by chunk (a chunk with a MoE layer, without routed-bias counting)."""
+    if self.gmm_impl != "megablox" or self.lineage_split:
+      return False
+    if jnp.dtype(self.acc_dtype) != jnp.dtype(self.model.dtype) or self.shard_mode != "auto":
+      return False
+    if self.grad_reduce != "step":
+      return False
+    if self.megablox_inplace_dw == "auto":
+      return is_qwen(self.model) and self.cp > 1 and self.fsdp > 1
+    return self.megablox_inplace_dw == "on"
+
   def __post_init__(self):
     if self.batch_split_impl is None:  # the model's: Lineage builds DeepSeek-V3's layers only
       object.__setattr__(self, "batch_split_impl", "native" if is_qwen(self.model) else "lineage")
+    if self.megablox_inplace_dw not in MEGABLOX_INPLACE_DW:
+      raise ValueError(f"megablox_inplace_dw must be one of {MEGABLOX_INPLACE_DW}, got {self.megablox_inplace_dw!r}")
     wi, wo = TILES["clamped"](self.model)
-    if self.batch_split and self.batch_split_impl == "native" and self.split_dw == "acc":
+    # stream has no 'acc' hand-off: its chunks' fixed programs keep the unsplit tiles
+    split_acc = self.batch_split and self.batch_split_mode == "intra" and self.batch_split_impl == "native"
+    if split_acc and self.split_dw == "acc" or self.megablox_inplace:
       wi = split_acc_wi_tiling(wi)
     wi = _tiling9("wi_tiling", wi if self.wi_tiling is None else self.wi_tiling)
     wo = _tiling9("wo_tiling", wo if self.wo_tiling is None else self.wo_tiling)
@@ -543,6 +638,10 @@ class StageConfig:
       raise ValueError(f"batch_split_impl must be one of {BATCH_SPLIT_IMPLS}, got {self.batch_split_impl!r}")
     if not (isinstance(self.lineage_capacity_factor, numbers.Real) and self.lineage_capacity_factor > 0):
       raise ValueError(f"lineage_capacity_factor must be a number > 0, got {self.lineage_capacity_factor!r}")
+    if self.batch_split_mode not in BATCH_SPLIT_MODES:
+      raise ValueError(f"batch_split_mode must be one of {BATCH_SPLIT_MODES}, got {self.batch_split_mode!r}")
+    if self.batch_split_mode == "stream":
+      self._check_stream()
     if self.lineage_split:
       self._check_lineage()
     if self.gmm_impl not in GMM_IMPLS:
@@ -581,6 +680,22 @@ class StageConfig:
       raise ValueError(
           f"cp {self.cp!r}: want 1, 2 or 4 dividing ep={self.ep} (a sequence's chunks share an " "'expert' ring)"
       )
+    if self.cp_collectives not in cp_group.CP_COLLECTIVES:
+      raise ValueError(f"cp_collectives must be one of {cp_group.CP_COLLECTIVES}, got {self.cp_collectives!r}")
+    if self.cp > 1 and self.cp_collectives == "xla" and not is_qwen(self.model):
+      raise ValueError(
+          f"cp_collectives 'xla' (cp={self.cp}): DeepSeek-V3's MLA gathers its chunks' kv latents with "
+          "collective-permutes of its own (cp_kv_context) only: use 'auto' or 'ppermute'"
+      )
+    if self.cp_attn is None and self.cp > 1 and is_qwen(self.model):
+      object.__setattr__(self, "cp_attn", "ulysses")
+    if self.cp_attn is not None and self.cp_attn not in q_attention_cp.SCHEMES:
+      raise ValueError(f"cp_attn must be one of {q_attention_cp.SCHEMES} (or None), got {self.cp_attn!r}")
+    if self.cp_attn is not None and not is_qwen(self.model):
+      raise ValueError(
+          f"cp_attn {self.cp_attn!r}: how a Qwen3.5-family model's gated attention runs under context parallelism; "
+          "DeepSeek-V3's MLA gathers its chunks' kv latents itself (cp_kv_context): leave it None"
+      )
     # (Lineage's layers run no megablox kernel: under its batch split no tiling is ever used.)
     bad = tiling_problems(self.model, wi, wo) if self.gmm_impl == "megablox" and not self.lineage_split else []
     if bad:
@@ -615,10 +730,8 @@ class StageConfig:
           "shard_mode='explicit' types the accumulator of a step's per-device partial gradients "
           "unreduced: it needs grad_reduce='step'"
       )
-    if self.batch_split and self.cp > 1:
-      raise ValueError(
-          f"batch_split halves the rows a device holds; context parallelism (cp={self.cp}) holds " "one: use cp 1"
-      )
+    if self.batch_split and self.cp > 1 and not is_qwen(self.model):
+      raise ValueError(f"batch_split on DeepSeek-V3 runs without context parallelism (cp={self.cp}): use cp 1")
     if self.split_dw not in SPLIT_DW:
       raise ValueError(f"split_dw must be one of {SPLIT_DW}, got {self.split_dw!r}")
     if self.expert_weights not in EXPERT_WEIGHTS:
@@ -634,6 +747,41 @@ class StageConfig:
       )
     if is_qwen(self.model):
       _check_qwen(self)
+
+  def _check_stream(self):
+    """batch_split_mode 'stream': ValueError naming everything the stream programs do not run, all at once.  (The
+    pipeline's own refusals -- the schedule's runs, F&B pairs, split backwards, offloaded residuals, an odd number of
+    microbatches, pins and ties -- are Pipeline's.)"""
+    bad = []
+    if not self.batch_split:
+      bad.append("batch_split off (the mode says how a batch split runs: set batch_split too)")
+    if not is_qwen(self.model):
+      bad.append("DeepSeek-V3's layers (the stream programs are built of the Qwen3.5 family's layers)")
+    elif self.batch_split_impl != "native":
+      bad.append(
+          f"batch_split_impl {self.batch_split_impl!r} (the stream programs run this module's own layers: 'native')"
+      )
+    if self.grad_reduce != "step":
+      bad.append(
+          f"grad_reduce {self.grad_reduce!r} (it reduce-scatters each microbatch's gradient inside that microbatch's "
+          "backward program, and a program of the stream holds parts of two microbatches' backwards: 'step')"
+      )
+    if self.save_residuals:
+      bad.append("save_residuals (the stream's backward recomputes each layer just in time from the forward's h stash)")
+    if self.shard_mode != "auto":
+      bad.append(f"shard_mode {self.shard_mode!r} (not held by a test yet: 'auto')")
+    if (
+        self.gmm_impl == "tokamax"
+        and self.inplace_dw
+        and self.inplace_dw_any_dtype
+        and jnp.dtype(self.acc_dtype) != jnp.dtype(self.model.dtype)
+    ):
+      bad.append(
+          "an accumulator of its own dtype inside tokamax's dW kernel (inplace_dw_any_dtype with acc_dtype "
+          f"{jnp.dtype(self.acc_dtype).name} beside compute dtype {jnp.dtype(self.model.dtype).name})"
+      )
+    if bad:
+      raise ValueError("batch_split_mode 'stream' cannot run with: " + "; ".join(bad))
 
   def _check_lineage(self):
     """batch_split_impl 'lineage': ValueError naming everything Lineage's layers cannot run, all at once -- this
@@ -669,8 +817,8 @@ class StageConfig:
         )
       if self.cp > 1:
         bad.append(
-            f"cp {self.cp}: the batch split halves the rows a device holds, context parallelism holds one "
-            "(and Lineage's splash attention shards heads, never the sequence)"
+            f"cp {self.cp}: Lineage's layers run without context parallelism (their splash attention shards "
+            "heads, never the sequence)"
         )
       if self.model.num_experts % self.ep:
         bad.append(f"num_experts {self.model.num_experts} is not a multiple of ep {self.ep}")
@@ -696,14 +844,16 @@ def is_qwen(cfg) -> bool:
 
 
 def _check_qwen(scfg: StageConfig):
-  """What the Qwen3.5-family stage programs do not implement, refused here rather than traced wrong."""
+  """What the Qwen3.5-family stage programs do not implement, refused here rather than traced wrong.  (Context
+  parallelism passes here, with batch split or without, but with the Gated DeltaNet and gated attention settings their
+  context-parallel layers leave out, `gdn_cp.unsupported` and `attention_cp.unsupported`.)"""
   cfg = scfg.model
-  if scfg.cp != 1:
-    # The GDN's recurrent state and conv window would have to pass from one
-    # chunk of a sequence to the next (MaxText's gdn_cp.py); cp_kv_context is MLA's.
-    raise ValueError(
-        f"cp={scfg.cp}: context parallelism is not implemented for the Qwen3.5 family " "(Gated DeltaNet state passing)"
-    )
+  why = q_gdn_cp.unsupported(cfg) if scfg.cp > 1 else None
+  if why:
+    raise ValueError(f"context parallelism (cp={scfg.cp}) and the Gated DeltaNet: {why}")
+  why = q_attention_cp.unsupported(cfg, scfg.cp) if scfg.cp > 1 else None
+  if why:
+    raise ValueError(f"context parallelism (cp={scfg.cp}) and the gated attention: {why}")
   if cfg.shared_experts != 1:
     raise ValueError(
         f"shared_experts={cfg.shared_experts}: the Qwen3.5-family stage programs build the one "
@@ -1316,12 +1466,12 @@ def seq_aux_loss(scores, cfg: DeepSeekConfig):
   return jnp.sum(density * jnp.mean(probs, axis=1), axis=-1) * E * cfg.load_balance_loss_weight
 
 
-# In-place weight-gradient accumulation (gmm_impl 'tokamax'): while a backward that accumulates into the step's
-# gradient accumulator is traced, {MoE layer index in the chunk: {expert leaf: its accumulator block}} of the chunk
-# (`ChunkPrograms`' bwd_acc), and in the unsplit layer loops the layer being traced.  The routed experts' grouped
-# matmul whose dW runs first in the layer's backward starts its dW kernel from that block (tokamax_gmm's dw0,
-# gpu_kernels.ragged_dw), so the dW is added into the accumulator where it lies, as megablox's tgmm adds existing_out:
-# no [E / EP, D, F] dW buffer of its own a weight and no pass that adds it.
+# In-place weight-gradient accumulation (gmm_impl 'tokamax', or 'megablox' under StageConfig.megablox_inplace): while a
+# backward that accumulates into the step's gradient accumulator is traced, {MoE layer index in the chunk: {expert
+# leaf: its accumulator block}} of the chunk (`ChunkPrograms`' bwd_acc), and in the unsplit layer loops the layer being
+# traced.  The routed experts' grouped matmul whose dW runs first in the layer's backward starts its dW kernel from that
+# block (tokamax_gmm's dw0, gpu_kernels.ragged_dw; named_gmm's dw0, megablox tgmm's existing_out), so the dW is added
+# into the accumulator where it lies: no [E / EP, D, F] dW buffer of its own a weight and no pass that adds it.
 _DW0 = contextvars.ContextVar("mpmd_dw0", default=None)
 _DW0_LAYER = contextvars.ContextVar("mpmd_dw0_layer", default=None)
 
@@ -1387,6 +1537,15 @@ def moe_dispatch(x, scores, scfg: StageConfig, tag=None):
   over 'expert' -> (xg [EP b, S, D], sg [EP b, S, E]).  `tag`: a named scope
   inside ep_all_gather (a batch-split half's, mb0 / mb1), where a transform
   around the call still wraps ep_all_gather (xprof.scope_of reads it)."""
+  xg, sg = _dispatch_gather(x, scores, scfg, tag)
+  # checkpoint_name is an identity (no HLO); only a stash forward's policy
+  # reads the names (STASH_POLICIES).
+  return checkpoint_name(xg, "moe_xg"), checkpoint_name(sg, "moe_sg")
+
+
+def _dispatch_gather(x, scores, scfg: StageConfig, tag=None):
+  """moe_dispatch's collectives, without the names a stash policy reads: what a stream's backward transposes
+  (stream_bwd_fn's DT; checkpoint_name has no transpose rule)."""
   with jax.named_scope("ep_all_gather"), _scope(tag):
     if scfg.ep_collectives == "ppermute" and scfg.ep == 2:
       xg = _ag2(x, EP_AXIS, 0)
@@ -1394,9 +1553,7 @@ def moe_dispatch(x, scores, scfg: StageConfig, tag=None):
     else:
       xg = lax.all_gather(x, EP_AXIS, axis=0, tiled=True)
       sg = lax.all_gather(scores, EP_AXIS, axis=0, tiled=True)
-  # checkpoint_name is an identity (no HLO); only a stash forward's policy
-  # reads the names (STASH_POLICIES).
-  return checkpoint_name(xg, "moe_xg"), checkpoint_name(sg, "moe_sg")
+  return xg, sg
 
 
 def moe_combine(y, scfg: StageConfig, tag=None):
@@ -1533,6 +1690,7 @@ def moe_experts(w, xg, sg, key, scfg: StageConfig, pass_weights=False, stacked=N
         acc=pass_weights,
         stacked=st,
         keep=keep,
+        dw0=None if dw0 is None else dw0[wname],
     )
     if pass_weights:
       out, passed[wname] = out
@@ -1553,6 +1711,7 @@ def moe_experts(w, xg, sg, key, scfg: StageConfig, pass_weights=False, stacked=N
       else None
   )
   xs = _tie("xs", xs)  # prefetch pins (an identity unless a pinned forward traces)
+  xs = _combine_anchor_xs(xs)  # a backward's combine tie (an identity unless its tied layer traces)
   h0 = checkpoint_name(mm("gmm_wi_0", xs, "wi_0", scfg.wi_tiling, keep_xs), "moe_h0")
   h1 = checkpoint_name(mm("gmm_wi_1", xs, "wi_1", scfg.wi_tiling, keep_xs), "moe_h1")
   # route_weights 'experts': each sorted row's weight (StageConfig refuses it with the ragged sort), the padding's 0
@@ -1615,7 +1774,7 @@ def _kept(lhs):
   return lhs() if isinstance(lhs, Recompute) else lhs
 
 
-def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=False, stacked=None, keep=None):
+def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=False, stacked=None, keep=None, dw0=None):
   """The routed experts' grouped matmul, `lhs[r] @ rhs[g - off]` for every row
   r of a group g in [off, off + rhs.shape[0]) (rows sorted by group, `gs` the
   sizes of ALL groups; rows of other groups come out zero), with the kernels
@@ -1653,6 +1812,15 @@ def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=F
 
   keep (a Recompute of `lhs`): what the VJP keeps of the lhs for the dW
   kernel, recomputed in the backward, instead of the lhs.
+
+  dw0 (rhs's shape and dtype; megablox only): the dW kernel's starting
+  value -- the step accumulator's block for this weight (`_DW0`,
+  StageConfig.megablox_inplace) -- which megablox tgmm adds the dW into as it
+  stores each tile (existing_out), so that rhs's cotangent is dw0 + dW in one
+  buffer and no add follows.  Not with acc: a kernel takes one start, and
+  split_layers hands the accumulator's block to mb1's kernels and mb1's dW to
+  mb0's (the accumulator in the compute dtype, megablox_inplace's), never
+  both to one.
   """
   ws, layer = (None, None) if stacked is None else stacked
   if ws is not None and (tuple(ws.shape[1:]) != tuple(rhs.shape) or ws.dtype != rhs.dtype):
@@ -1660,9 +1828,19 @@ def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=F
         f"named_gmm stacked: block {layer} of a {ws.dtype}{list(ws.shape)} weight is not the "
         f"{rhs.dtype}{list(rhs.shape)} rhs"
     )
+  if dw0 is not None and (impl != "megablox" or dw0.shape != rhs.shape or dw0.dtype != rhs.dtype):
+    raise ValueError(
+        f"named_gmm dw0: a {dw0.dtype}{list(dw0.shape)} start for impl {impl!r}'s {rhs.dtype}{list(rhs.shape)} rhs "
+        "(megablox's dW kernel takes one of rhs's shape and dtype)"
+    )
+  if dw0 is not None and acc:
+    raise ValueError(
+        "named_gmm dw0 with acc: megablox's dW kernel takes one start, the accumulator's block (dw0) or the "
+        "handed-on copy's gradient (acc), not both"
+    )
   if impl == "megablox":
     f = _megablox_gmm_acc if acc else _megablox_gmm
-    return f(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)
+    return f(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)
   if impl == "ragged_dot":
     return (_ragged_gmm_acc if acc else _ragged_gmm)(name, lhs, rhs, gs, off, keep)
   if impl == "tokamax":
@@ -1770,13 +1948,15 @@ def _megablox():
 # the backward returns None for it.  Under stacked the residuals hold `ws`,
 # not `rhs`, whose shape and dtype are ws's block's (`_rhs_type`).  `keep`:
 # named_gmm's, held in the lhs's place among the residuals (None: the lhs);
-# it gets no gradient either.
+# it gets no gradient either.  `dw0`: named_gmm's dW start (None: none), held
+# among the residuals for the dW kernel; no gradient (the output does not
+# read it).
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3))
-def _megablox_gmm(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
-  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)[0]
+def _megablox_gmm(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
+  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)[0]
 
 
-def _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
+def _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
   gmm, _ = _megablox()
   rk, gk, ok = _gmm_operands(rhs, gs, off, ws, layer)
   with _kernel_scope(name):
@@ -1789,7 +1969,7 @@ def _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, kee
         group_offset=ok,
         interpret=interpret,
     )
-  return out, (lhs if keep is None else keep, rhs if ws is None else None, gs, off, ws)
+  return out, (lhs if keep is None else keep, rhs if ws is None else None, gs, off, ws, dw0)
 
 
 def _rhs_type(rhs, ws):
@@ -1798,10 +1978,11 @@ def _rhs_type(rhs, ws):
 
 
 def _megablox_gmm_bwd(name, tiling, interpret, layer, res, g, dw_in=None):
-  """ops._gmm_bwd: dlhs = gmm(g, rhs^T), drhs = tgmm(lhs^T, g) (+ dw_in,
-  inside the kernel: named_gmm's acc)."""
+  """ops._gmm_bwd: dlhs = gmm(g, rhs^T), drhs = tgmm(lhs^T, g) (+ the start,
+  inside the kernel: dw_in, named_gmm's acc; or dw0, its accumulator block --
+  never both, which named_gmm refuses)."""
   gmm, tgmm = _megablox()
-  lhs, rhs, gs, off, ws = res
+  lhs, rhs, gs, off, ws, dw0 = res
   lhs = _kept(lhs)
   shape, dtype = _rhs_type(rhs, ws)
   rk, gk, ok = _gmm_operands(rhs, gs, off, ws, layer)
@@ -1816,6 +1997,7 @@ def _megablox_gmm_bwd(name, tiling, interpret, layer, res, g, dw_in=None):
         transpose_rhs=True,
         interpret=interpret,
     )
+  start = dw_in if dw0 is None else dw0
   with _kernel_scope(name + "_dw"):
     dw = tgmm(
         lhs=lhs.swapaxes(0, 1),
@@ -1825,22 +2007,22 @@ def _megablox_gmm_bwd(name, tiling, interpret, layer, res, g, dw_in=None):
         tiling=tiling[-3:],
         group_offset=off,
         num_actual_groups=shape[0],
-        existing_out=dw_in,
+        existing_out=start,
         interpret=interpret,
     )
-  return dx, dw, None, None, None, None
+  return dx, dw, None, None, None, None, None
 
 
 _megablox_gmm.defvjp(_megablox_gmm_fwd, _megablox_gmm_bwd)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3))
-def _megablox_gmm_acc(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
-  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)[0], rhs
+def _megablox_gmm_acc(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
+  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)[0], rhs
 
 
-def _megablox_gmm_acc_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
-  out, res = _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)
+def _megablox_gmm_acc_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
+  out, res = _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)
   return (out, rhs), res
 
 
@@ -2414,6 +2596,7 @@ def _tokamax_experts(w, xf, idx, wts, shard, scfg: StageConfig, pass_weights=Fal
 
   keep_xs = Recompute(_gather_rows, (xf, src, valid)) if layers.lean() and scfg.lean_experts and xs.shape[0] > T else None
   xs = _tie("xs", xs)  # prefetch pins (an identity unless a pinned forward traces)
+  xs = _combine_anchor_xs(xs)  # a backward's combine tie (an identity unless its tied layer traces)
   h0 = checkpoint_name(mm("gmm_wi_0", xs, "wi_0", keep_xs), "moe_h0")
   h1 = checkpoint_name(mm("gmm_wi_1", xs, "wi_1", keep_xs), "moe_h1")
   w_row = _row_weights(wts.astype(jnp.float32), pos, order) if scfg.route_weights == "experts" else None
@@ -2482,15 +2665,18 @@ def _shared_mlp(params, inputs, cfg: DeepSeekConfig, name="shared"):
 
 
 def cp_chunk(scfg: StageConfig):
-  """Which chunk of its sequence this device's row is under context
-  parallelism (0 without): its index on the 'expert' axis mod cp."""
-  return lax.axis_index(EP_AXIS) % scfg.cp if scfg.cp > 1 else 0
+  """Which chunk of their sequences this device's rows are under context
+  parallelism (0 without): its rank in its CP group, its index on the
+  'expert' axis mod cp (cp_group.rank)."""
+  return cp_group.rank(scfg)
 
 
 def cp_kv_context(scfg: StageConfig):
-  """attention.mla's kv_context under context parallelism: this row is chunk
-  r of its sequence (`cp_chunk`); the sequence's other cp - 1 chunks sit on
-  the neighbouring devices of its 'expert' ring.  Slots [chunk r+1, ...,
+  """attention.mla's kv_context under context parallelism: each of this
+  device's rows is chunk r of its sequence (`cp_chunk`); the sequence's
+  other cp - 1 chunks sit on the neighbouring devices of its 'expert' ring,
+  at the same row of each (ds_ep_pipeline.cp_rows), so the collectives below
+  move whole [rows, s, .] blocks and row j meets row j.  Slots [chunk r+1, ...,
   chunk r+cp-1 (mod cp), own chunk r] of kv latents and roped keys: one
   static causal mask with offset (cp - 1) x s then holds for every device --
   the own chunk causal, every other slot wholly visible -- and the keys'
@@ -2538,9 +2724,10 @@ def layer_fwd_counts(w, x, key, scfg: StageConfig, stacked=None, aux_seqs=0):
   local -> (output, its router's expert counts [E] over the EP group's
   tokens).
 
-  Under context parallelism (scfg.cp > 1) `x` is one row of seq / cp tokens,
-  chunk `cp_chunk` of its sequence: its positions start at that chunk's, and
-  attention reaches the sequence's other chunks (`cp_kv_context`).
+  Under context parallelism (scfg.cp > 1) `x` is this device's rows of
+  seq / cp tokens, each chunk `cp_chunk` of its sequence: their positions
+  start at that chunk's, and attention reaches the sequences' other chunks
+  (`cp_kv_context`).
   `stacked`: moe_experts'; `aux_seqs`: its aux loss rides the output
   (`_ring_moe`).
 
@@ -2704,7 +2891,33 @@ def split_layers(ws, xa, xb, keys, scfg: StageConfig, stacked=None):
   hand their weights on to mb1's (moe_experts pass_weights) outside the
   barriers, so in the backward mb0's dW kernels add into mb1's dW, and no
   barrier holds that dW.  `stacked`: the stacked expert weights `ws` were
-  taken from, layer l at index l (moe_experts').  -> (ya, yb)."""
+  taken from, layer l at index l (moe_experts').  -> (ya, yb).
+
+  The phases are a zipper of segments.  Each layer is a list of segments that
+  alternate the TensorCore's compute (T) and a collective (S), compute first
+  and a collective last -- [A (T), dispatch (S), experts (T), combine (S)] --
+  so the chunk's list, the layers' lists one after another, alternates too.
+  Slot k runs mb0's segment k, then mb1's segment k - 1: mb1 one segment
+  behind, every slot one half's collective beside the other half's compute.
+  ONE optimization barrier closes every slot but the chunk's first, over the
+  outputs its segments return, mb0's first; they replace the halves' values,
+  and what a segment keeps beyond its outputs (and the 'acc' hand-off) crosses
+  outside the barriers.  A combine leaves its layer's residual add, (combine +
+  shared) + h, to the head of the next slot (the last one's after the last
+  barrier).  So slots 4l + 1 .. 4l + 4 are P1 .. P4, and the chunk's T + 1
+  slots of T segments trace the phases above op for op.
+
+  Under context parallelism (scfg.cp > 1, the Qwen3.5 family) A is the
+  segments of `qwen_cp_mixer`, cut at the CP group's collectives: a Gated
+  DeltaNet layer [mix_pre, cp_state, mix_post, dispatch, experts, combine] (6
+  segments), a gated attention layer under ulysses [mix_pre, cp_qkv, attn,
+  cp_out, mix_post, ...] (8), under kv_gather [mix_pre, cp_kv, mix_post, ...]
+  (6) -- so each half's CP exchange, like its EP collectives, runs beside the
+  other half's compute, under its tag (cp_gdn_state/mb0, cp_ulysses_qkv/mb1,
+  ...).  Two pieces stay inside a slot of the other engine: the conv's halo,
+  a small collective-permute in mix_pre (cp_gdn_halo), and the chain's affine
+  applies, small matmuls in cp_state.  mb1's compute segments trace untied,
+  mix_post ties mb0's post-attention norm as A does."""
   bar = lax.optimization_barrier
   half = lambda i: contextlib.nullcontext() if i == 0 else _untied()
   acc = scfg.split_dw == "acc"
@@ -2746,20 +2959,70 @@ def split_layers(ws, xa, xb, keys, scfg: StageConfig, stacked=None):
   # (split = batch_split and n > 0).  A direct call with none gets its two halves back.
   if not n:
     return xa, xb
-  ha, hna, sa = attn(0, ws[0], xa)
-  for l in range(n):
-    w, (ka, kb) = ws[l], keys[l]
-    (ga, gsa), (hb, hnb, sb) = bar((dispatch(0, hna, sa), attn(1, w, xb)))
-    ea_sha, passed = experts(0, l, ga, gsa, ka, hna)
-    (ea, sha), (gb, gsb) = bar((ea_sha, dispatch(1, hnb, sb)))
-    ca, (eb, shb) = bar((combine(0, ea), experts(1, l, gb, gsb, kb, hnb, passed)[0]))
-    xa = (ca + sha) + ha
-    if l + 1 < n:
-      (ha, hna, sa), cb = bar((attn(0, ws[l + 1], xa), combine(1, eb)))
-    else:
-      cb = bar(combine(1, eb))
-    xb = (cb + shb) + hb
-  return xa, xb
+  if scfg.cp > 1 and not is_qwen(scfg.model):  # (StageConfig refuses DeepSeek-V3's batch split at cp > 1)
+    raise NotImplementedError(f"cp={scfg.cp}: DeepSeek-V3's batch split runs without context parallelism")
+  halves = ({"x": xa}, {"x": xb})  # each half's values: its layer input x, then what its segments hand on
+  handoff = {}  # layer -> mb0's handed-on expert weights under 'acc' (outside every barrier)
+
+  def segments(i, l):
+    """Half i's segments of layer l: [(engine, run)], run() -> (the outputs its slot's barrier takes, put(those)
+    storing them among the half's values)."""
+    w, s = ws[l], halves[i]
+
+    def mix():
+      return attn(i, w, s["x"]), lambda o: s.update(h=o[0], hn=o[1], scores=o[2])
+
+    def cp_mix(engine, segment, first, last):
+      """A segment of qwen_cp_mixer's list (A under context parallelism): its compute under the half's ties, mix_post's
+      outputs with the router's scores, as A's."""
+
+      def run():
+        with half(i) if engine == "T" else contextlib.nullcontext():
+          o = segment(s["x"], None if first else s["mixed"])
+          if last:
+            o = (*o, moe_scores(routed_tree(w, scfg), o[1], scfg))
+            return o, lambda o: s.update(h=o[0], hn=o[1], scores=o[2])
+        return o, lambda o: s.update(mixed=o)
+
+      return engine, run
+
+    def disp():
+      return dispatch(i, s["hn"], s["scores"]), lambda o: s.update(xg=o[0], sg=o[1])
+
+    def exp():
+      if i == 0:
+        out, handoff[l] = experts(0, l, s["xg"], s["sg"], keys[l][0], s["hn"])
+      else:
+        out = experts(1, l, s["xg"], s["sg"], keys[l][1], s["hn"], handoff.pop(l))[0]
+      return out, lambda o: s.update(routed=o[0], shared=o[1])
+
+    def comb():
+      return combine(i, s["routed"]), lambda o: s.update(c=o, add=True)
+
+    moe = [("S", disp), ("T", exp), ("S", comb)]
+    if scfg.cp == 1:
+      return [("T", mix)] + moe
+    mixer = qwen_cp_mixer(w, scfg, f"mb{i}")
+    return [cp_mix(e, f, j == 0, j == len(mixer) - 1) for j, (e, _, f) in enumerate(mixer)] + moe
+
+  segs = [[seg for l in range(n) for seg in segments(i, l)] for i in (0, 1)]
+  T = len(segs[0])
+  engines = [e for e, _ in segs[0]]
+  if engines != ["T", "S"] * (T // 2):
+    raise ValueError(f"split_layers: a chunk's segments alternate compute (T) and a collective (S), not {engines}")
+  for k in range(T + 1):
+    for s in halves:  # the residual add of a combine the last barrier closed
+      if s.pop("add", False):
+        s["x"] = (s["c"] + s["shared"]) + s["h"]
+    outs, puts = zip(*(run() for _, run in ([segs[0][k]] if k < T else []) + ([segs[1][k - 1]] if k else [])))
+    if k:  # every slot but the chunk's first closes with one barrier
+      outs = bar(outs) if len(outs) > 1 else (bar(outs[0]),)
+    for put, o in zip(puts, outs):
+      put(o)
+  for s in halves:
+    if s.pop("add", False):
+      s["x"] = (s["c"] + s["shared"]) + s["h"]
+  return halves[0]["x"], halves[1]["x"]
 
 
 def qwen_mixer_part(w, x, scfg: StageConfig):
@@ -2775,8 +3038,20 @@ def qwen_mixer_part(w, x, scfg: StageConfig):
   bf16's in a bf16 compute dtype, where the packed rule's fp32 differences round
   to other bf16 values and, with fp32 weights, the packed conv keeps the fp32
   kernel this one rounds to bf16.  So the parity protocol runs MaxText's
-  trainer with packing=false (maxtext_parity's docstring)."""
+  trainer with packing=false (maxtext_parity's docstring).  Under context
+  parallelism (scfg.cp > 1) x is this device's rows, each its rank's chunk of a
+  sequence (`cp_chunk`), the CP group's ranks holding the rest (cp_group, under
+  scfg's cp_collectives): the gated attention runs qwen35.attention_cp's layer
+  (scfg.cp_attn) at the rows' tokens' positions in their sequences,
+  cp_chunk x S + 0 .. S - 1, and the Gated DeltaNet qwen35.gdn_cp's, its conv's
+  halo and recurrent state from the group's earlier ranks -- `qwen_cp_mixer`'s
+  segments, run in a row."""
   cfg = scfg.model
+  if scfg.cp > 1:
+    out = None
+    for _, _, segment in qwen_cp_mixer(w, scfg):
+      out = segment(x, out)
+    return out
   b, S, _ = x.shape
   hx = q_layers.rms_norm(w["input_layernorm"], x, cfg)
   if "attn" in w:
@@ -2788,6 +3063,973 @@ def qwen_mixer_part(w, x, scfg: StageConfig):
   hn = q_layers.rms_norm(w["post_attention_layernorm"], h, cfg)
   hn = _tie("hn", hn)  # prefetch pins (an identity unless a pinned forward traces)
   return h, hn
+
+
+def qwen_cp_mixer(w, scfg: StageConfig, tag=None, kept=None):
+  """`qwen_mixer_part` of a Qwen3.5-family layer under context parallelism (scfg.cp > 1), cut where its CP group's
+  collectives run, into segments that alternate the TensorCore's compute (T) and a collective of the group (S),
+  compute first and last -> [(engine, name, segment)]:
+
+      Gated DeltaNet            mix_pre (T) | cp_state (S) | mix_post (T)
+      gated attention, ulysses  mix_pre (T) | cp_qkv (S) | attn (T) | cp_out (S) | mix_post (T)
+      gated attention, kv_gather  mix_pre (T) | cp_kv (S) | mix_post (T)
+
+  mix_pre: the input norm, then the Gated DeltaNet's projections, its conv with the halo from the rank before (a
+  small collective inside, cp_gdn_halo), its delta rule's factors and their fold (qwen35.gdn_cp.gdn_pre) -> (A, B);
+  or the gated attention's query, key and value at the rows' tokens' positions in their sequences, cp_chunk x S + 0
+  .. S - 1, normed and roped (attention.attention_pre) -> (q, k, v).  cp_state: the state chain (gdn_cp.chain, its
+  affine applies inside) -> h_in.  cp_qkv / attn / cp_out: ulysses' head exchange, the kernel on a rank's heads of the
+  whole sequences, the exchange back (attention_cp).  cp_kv: the earlier ranks' keys and values (attention_cp.gather_kv)
+  -> (q, keys, values, their segment ids).  mix_post: the replay from h_in and the gated norm and out_proj
+  (gdn_cp.gdn_post), or the gate and out projection (attention.attention_post; under kv_gather the kernel first); then
+  the residual h and the post-attention norm hn, tied for the prefetch pins -> (h, hn), qwen_mixer_part's.
+
+  segment(x, prev): the layer's input x [R, L, E] and the segment before's outputs (None for mix_pre) -> its outputs.
+  What a segment leaves for a later one beyond its outputs -- the Gated DeltaNet's factors and gate z, the attention's
+  gate -- the list keeps itself, so a list serves one pass of the layer (one batch-split half: split_layers zips two).
+  `tag`: the half beneath the collectives' scopes (mb0 / mb1).  `kept`: the dict those go in ('rule', 'gate',
+  'offset'; default a list's own): a stream passes a microbatch's, so they are state that can cross a program cut
+  (STREAM_CP_MIXERS)."""
+  cfg = scfg.model
+  kept = {} if kept is None else kept
+
+  def into(x):
+    return q_layers.rms_norm(w["input_layernorm"], x, cfg)
+
+  def out(x, a):
+    h = x + a
+    hn = q_layers.rms_norm(w["post_attention_layernorm"], h, cfg)
+    return h, _tie("hn", hn)  # prefetch pins (an identity unless a pinned forward traces)
+
+  if "attn" not in w:
+
+    def gdn_pre(x, _):
+      (A, B), kept["rule"] = q_gdn_cp.gdn_pre(w["gdn"], into(x), cfg, scfg, tag=tag)
+      return A, B
+
+    def gdn_post(x, h_in):
+      return out(x, q_gdn_cp.gdn_post(w["gdn"], kept["rule"], h_in, cfg))
+
+    return [
+        ("T", "mix_pre", gdn_pre),
+        ("S", "cp_state", lambda x, ab: q_gdn_cp.chain(*ab, scfg, tag=tag)),
+        ("T", "mix_post", gdn_post),
+    ]
+  wa = w["attn"]
+
+  def attn_pre(x, _):
+    b, S, _ = x.shape
+    hx = into(x)
+    positions = jnp.broadcast_to(cp_chunk(scfg) * S + jnp.arange(S, dtype=jnp.int32), (b, S))
+    q, k, v, kept["gate"] = q_attention.attention_pre(wa, hx, positions, cfg)
+    return q, k, v
+
+  def attn_post(x, o):
+    return out(x, q_attention.attention_post(wa, o, kept["gate"], cfg))
+
+  if scfg.cp_attn == "ulysses":
+    return [
+        ("T", "mix_pre", attn_pre),
+        ("S", "cp_qkv", lambda x, qkv: q_attention_cp.exchange_qkv(*qkv, scfg, tag=tag)),
+        ("T", "attn", lambda x, qkv: q_attention_cp.ulysses_kernel(*qkv, cfg, scfg)),
+        ("S", "cp_out", lambda x, o: q_attention_cp.exchange_out(o, scfg, tag=tag)),
+        ("T", "mix_post", attn_post),
+    ]
+  if scfg.cp_attn != "kv_gather":
+    raise ValueError(f"cp_attn must be one of {q_attention_cp.SCHEMES} at cp={scfg.cp}, got {scfg.cp_attn!r}")
+
+  def cp_kv(x, qkv):
+    q, k, v = qkv
+    keys, values, kv_segment_ids, kept["offset"] = q_attention_cp.gather_kv(k, v, scfg, tag=tag)
+    return q, keys, values, kv_segment_ids
+
+  def kv_post(x, gathered):
+    return attn_post(x, q_attention_cp.kv_gather_kernel(*gathered, kept["offset"], cfg))
+
+  return [("T", "mix_pre", attn_pre), ("S", "cp_kv", cp_kv), ("T", "mix_post", kv_post)]
+
+
+# ------------------------------------------------------------ stream batch split: segments, slots, liveness
+# batch_split_mode 'stream' (StageConfig.batch_split_mode).  A microbatch's work through a chunk in one phase is a
+# list of segments (`Seg`) that alternate the TensorCore's compute (T) and a collective (S); glue between them (a
+# residual add, a norm) runs at the head of the slot of the next one.  The consecutive microbatches a stage runs of
+# one chunk zip into one stream: microbatch m's segment j at global slot off(m) + j, off(2q) = q n and
+# off(2q + 1) = q n + 1 (n: the list's segments), so a pair (2q, 2q + 1) runs a segment apart, each slot one
+# microbatch's collective beside the other's compute, one optimization barrier a slot (`run_slots`) -- split_layers'
+# zipper with whole microbatches for halves, carried on across pairs.  The stream is cut into programs right after
+# the slot where a microbatch leaves (its last segment, then its exit glue) and after its first slot
+# (`stream_plan`): an init, then a big program (the pair's zipper) and a small one (one slot: the leaving
+# microbatch's last segment beside the next one's first) a pair, an epilogue -- M + 1 programs for a run of M.  What
+# crosses a cut, the state of the one microbatch in flight there, follows from the segments' declared reads and
+# writes (`stream_layout`); residuals and stash (a list's `refs`) never cross: the program that writes them files
+# them, and a later one that reads them gets them back by reference.
+
+# A CP mixer's segments (qwen_cp_mixer), by (layer kind, cp_attn): ((engine, name, kept keys it writes, kept keys it
+# reads), ...) -- what a segment leaves for a later one beyond its outputs (qwen_cp_mixer's `kept`) are state keys of
+# a stream, so they can cross a cut.
+STREAM_CP_MIXERS = {
+    ("gdn", None): (("T", "mix_pre", ("rule",), ()), ("S", "cp_state", (), ()), ("T", "mix_post", (), ("rule",))),
+    ("attn", "ulysses"): (
+        ("T", "mix_pre", ("gate",), ()),
+        ("S", "cp_qkv", (), ()),
+        ("T", "attn", (), ()),
+        ("S", "cp_out", (), ()),
+        ("T", "mix_post", (), ("gate",)),
+    ),
+    ("attn", "kv_gather"): (
+        ("T", "mix_pre", ("gate",), ()),
+        ("S", "cp_kv", ("offset",), ()),
+        ("T", "mix_post", (), ("gate", "offset")),
+    ),
+}
+# ... the ones that read the layer's input x (the others read the segment before's outputs alone)
+STREAM_CP_READS_X = ("mix_pre", "mix_post")
+STREAM_ROLES = ("init", "big", "small", "epi")
+# The one program of a run of one microbatch (stream_solo): its phase through the chunk unpaired, the paired programs'
+# ops one a slot.
+STREAM_SOLO = "solo"
+
+
+@dataclasses.dataclass(frozen=True)
+class Seg:
+  """One segment of a microbatch's list in a stream (batch_split_mode 'stream').  `engine`: 'T' (compute), 'S' (a
+  collective: EP's dispatch or combine, a CP exchange) or 'G' (glue -- a residual add, a norm, the embedding -- run at
+  the head of the slot of the microbatch's next T / S segment, or, with none after it, after the barrier of its last
+  one: its exit).  `name` and `layer` (its index in the chunk) say which.  `reads` and `writes`: the state keys it
+  takes and gives; `keeps`, among `writes`, the ones that bypass the slot's optimization barrier (a CP mixer's kept
+  values, as split_layers keeps them); `dw`: it writes weight gradients, into the chunk's accumulator (`run_slots`'
+  acc); `ties`, among `reads`, refs that pass the barrier of the slot before its own (in the same program), so that
+  what it recomputes from them cannot start earlier: XLA may otherwise hoist a recompute that reads the stash alone
+  to the program's start, and hold its values through everything before it.  A program cut's crossing is computed
+  from these declarations alone (`stream_layout`).  `fn(env, *values of reads) -> values of writes, in order` -- a
+  `dw` segment's fn(env, *values of reads, acc) -> (values of writes..., the accumulator entries it updates) -- (None:
+  planning only; `run_slots` holds a call to the declaration)."""
+
+  engine: str
+  name: str
+  layer: int | None = None
+  reads: tuple = ()
+  writes: tuple = ()
+  keeps: tuple = ()
+  dw: bool = False
+  ties: tuple = ()
+  fn: object = dataclasses.field(default=None, compare=False, repr=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamList:
+  """A microbatch's segments through one chunk in phase 'F' (forward) or 'B' (backward), glue included: `entry`, the
+  state keys it enters with (its input from the stage before: x, the tokens, dy); `exit`, the keys it leaves with
+  (y, dx); `refs`, the keys the step holds by reference -- its residuals and stash, and the chunk input the step
+  keeps for the backward -- filed by the program that writes them and read back from the step by a later one, never
+  crossing a cut (a ref no segment writes, the backward's stash, comes from the step whenever it is read)."""
+
+  phase: str
+  segs: tuple
+  entry: tuple
+  exit: tuple
+  refs: frozenset
+
+  @property
+  def compute(self):
+    """The list positions of its T / S segments, in order."""
+    return tuple(i for i, s in enumerate(self.segs) if s.engine != "G")
+
+  @property
+  def n(self):
+    """Its T / S segments: the slots one microbatch spans."""
+    return len(self.compute)
+
+
+def stream_fwd_list(kinds, cp=1, cp_attn=None, first=False, fns=None):
+  """A microbatch's forward through a Qwen3.5-family chunk of layer `kinds` ('gdn' / 'attn') as a stream's list:
+  per layer A -- the mixer and the router's scores (attention_part, moe_scores), at cp > 1 qwen_cp_mixer's
+  segments -- then the dispatch D, the experts E (the routed ones, and the shared one's two factors: its sigmoid
+  gate's logits and its MLP) and the combine C, and the residual add as glue: x_{l+1} = (c + sigmoid(gate) mlp) + h,
+  layer_fwd's expression and association.  The gate's product is the glue's, not E's: in one program XLA fuses it
+  into the residual add, and on CPU contracts the two (an FMA), so the add of a product rounded first -- through a
+  slot's barrier -- would differ from the unsplit program's in the last bit.  Chunk 0's embedding is glue before the
+  first segment.  Keys (name, layer): x_l the layer inputs (refs: the residuals, and x_0, the chunk input, which the
+  step keeps), h_l the mixer's residual stream (refs: the stash the backward reads), hn, scores, xg, sg, routed,
+  shared_gate, shared_mlp, c; at cp > 1 each CP segment's output under its name, and the kept rule / gate / offset.
+  n = 4 a layer at cp 1; at cp > 1 6 a Gated DeltaNet layer, 8 a gated attention layer under ulysses, 6 under
+  kv_gather.  `fns(seg) -> fn`: the segments' functions (None: the declarations alone)."""
+  segs, L = [], len(kinds)
+  if first:
+    segs.append(Seg("G", "embed", None, (("tok",),), (("x", 0),)))
+  for l, kind in enumerate(kinds):
+    if kind not in QWEN_KINDS:
+      raise ValueError(f"layer {l}: kind {kind!r}, want one of {QWEN_KINDS}")
+    if cp == 1:
+      segs.append(Seg("T", "A", l, (("x", l),), (("h", l), ("hn", l), ("scores", l))))
+    else:
+      mixer = STREAM_CP_MIXERS.get((kind, None if kind == "gdn" else cp_attn))
+      if mixer is None:
+        raise ValueError(f"cp_attn must be one of {q_attention_cp.SCHEMES} at cp={cp}, got {cp_attn!r}")
+      prev = None
+      for j, (engine, name, kw, kr) in enumerate(mixer):
+        reads = (("x", l),) if name in STREAM_CP_READS_X else ()
+        reads += ((prev, l),) if prev else ()
+        reads += tuple((k, l) for k in kr)
+        out = (("h", l), ("hn", l), ("scores", l)) if j == len(mixer) - 1 else ((name, l),)
+        keeps = tuple((k, l) for k in kw)
+        segs.append(Seg(engine, name, l, reads, out + keeps, keeps))
+        prev = name
+    segs += [
+        Seg("S", "D", l, (("hn", l), ("scores", l)), (("xg", l), ("sg", l))),
+        Seg("T", "E", l, (("xg", l), ("sg", l), ("hn", l)), (("routed", l), ("shared_gate", l), ("shared_mlp", l))),
+        Seg("S", "C", l, (("routed", l),), (("c", l),)),
+        Seg("G", "add", l, (("c", l), ("shared_gate", l), ("shared_mlp", l), ("h", l)), (("x", l + 1),)),
+    ]
+  if fns is not None:
+    segs = [dataclasses.replace(s, fn=fns(s)) for s in segs]
+  refs = frozenset([("x", l) for l in range(L)] + [("h", l) for l in range(L)])
+  return StreamList("F", tuple(segs), (("tok",),) if first else (("x", 0),), (("x", L),), refs)
+
+
+def stream_bwd_list(kinds, first=False, fns=None):
+  """A microbatch's backward through a chunk of layer `kinds` as a stream's list, each layer's just in time from the
+  forward's stash, layers in reverse: rr (glue: the post-attention norm and the router's scores recomputed from
+  h_l), DrCT (the dispatch recomputed beside the combine's transpose of dy, an all-gather), ErET (the experts'
+  VJP, routed and shared: their weight gradients), DT (the dispatch's transpose, a reduce-scatter; dhn its routed
+  and shared parts' sum), ArAT (the norm and router's VJP from h_l, then the mixer's from x_l: dx_l and their weight
+  gradients) -- 4 segments a layer at every cp, the mixer's CP collectives inside ArAT; chunk 0's embedding gradient
+  as glue at its exit.  Keys: dx_l the cotangent of x_l (dx_L enters, dx_0 leaves), x_l and h_l the refs read back
+  from the step (and chunk 0's tokens).  What rr and ArAT recompute reads the stash alone, so each ties its refs to
+  the barrier of the slot before its own (Seg.ties): the dispatch's all-gather and the mixer's recompute run in their
+  own slots, not hoisted to the program's start.  `fns` as stream_fwd_list's."""
+  segs, L = [], len(kinds)
+  for l in reversed(range(L)):
+    dy = ("dx", l + 1)
+    segs += [
+        Seg("G", "rr", l, (("h", l),), (("bhn", l), ("bscores", l)), ties=(("h", l),)),
+        Seg("S", "DrCT", l, (("bhn", l), ("bscores", l), dy), (("bxg", l), ("bsg", l), ("dyg", l))),
+        Seg(
+            "T",
+            "ErET",
+            l,
+            (("bxg", l), ("bsg", l), ("dyg", l), ("bhn", l), dy),
+            (("dxg", l), ("dsg", l), ("dhn_sh", l)),
+            dw=True,
+        ),
+        Seg("S", "DT", l, (("dxg", l), ("dsg", l), ("dhn_sh", l)), (("dhn", l), ("dscores", l))),
+        Seg(
+            "T",
+            "ArAT",
+            l,
+            (("h", l), ("x", l), dy, ("dhn", l), ("dscores", l)),
+            (("dx", l),),
+            dw=True,
+            ties=(("h", l), ("x", l)),
+        ),
+    ]
+  if first:
+    segs.append(Seg("G", "embed_grad", None, (("tok",), ("dx", 0)), (), dw=True))
+  if fns is not None:
+    segs = [dataclasses.replace(s, fn=fns(s)) for s in segs]
+  refs = frozenset([("x", l) for l in range(L)] + [("h", l) for l in range(L)] + ([("tok",)] if first else []))
+  return StreamList("B", tuple(segs), (("dx", L),), () if first else (("dx", 0),), refs)
+
+
+def stream_offsets(n_micro, n):
+  """off(m), the global slot of microbatch m's first segment in a stream of `n_micro` microbatches of n segments
+  each: q n for m = 2q, q n + 1 for m = 2q + 1."""
+  return tuple((m // 2) * n + m % 2 for m in range(n_micro))
+
+
+@dataclasses.dataclass(frozen=True)
+class Slot:
+  """One slot of a stream: `segs`, its T / S segments ((microbatch, list position), ...), the earlier microbatch's
+  first; `head`, the glue that runs before them; `tail`, the glue that runs after the slot's barrier (an exit's).
+  A microbatch is its number in a whole run's plan, 'out' (the one leaving) or 'in' (the one entering) in a
+  program's window -- 'one' in a program of a run of one (stream_solo)."""
+
+  head: tuple = ()
+  segs: tuple = ()
+  tail: tuple = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamProgram:
+  """One program of a run: `role` (STREAM_ROLES, or STREAM_SOLO), its slots first .. last, the microbatch whose first
+  slot it holds (`enters`, None in an epilogue) and the one whose last slot and exit it holds (`exits`, None in an
+  init; a solo program's microbatch does both)."""
+
+  role: str
+  first: int
+  last: int
+  enters: int | None
+  exits: int | None
+
+  @property
+  def who(self):
+    """{microbatch: its part in the program}: 'out' (`exits`) and 'in' (`enters`), or 'one' where it does both."""
+    if self.enters is not None and self.enters == self.exits:
+      return {self.enters: "one"}
+    return {m: w for w, m in (("out", self.exits), ("in", self.enters)) if m is not None}
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamPlan:
+  """A run of `n_micro` microbatches of one StreamList: `off`, each microbatch's first slot; `slots`, every global
+  slot's entries; `programs`, the cuts (`stream_plan`; a run of one, `stream_solo`)."""
+
+  n: int
+  n_micro: int
+  off: tuple
+  slots: tuple
+  programs: tuple
+
+  def window(self, prog):
+    """Program `prog`'s slots, its microbatches named by their part in it (StreamProgram.who)."""
+    who = prog.who
+    rename = lambda ents: tuple((who[m], i) for m, i in ents)  # noqa: E731
+    return tuple(Slot(rename(s.head), rename(s.segs), rename(s.tail)) for s in self.slots[prog.first : prog.last + 1])
+
+
+def _stream_slots(lst, off):
+  """The slots of microbatches whose lists of `lst` start at slots `off`: microbatch m's segment j at slot off[m] + j,
+  an earlier microbatch's first in a slot, its glue at the head of its next segment's slot (at the tail of its last
+  segment's slot where none follows: its exit)."""
+  n, comp = lst.n, lst.compute
+  glue = {}  # list position -> (head / tail, the index of the segment whose slot it runs in)
+  for i, s in enumerate(lst.segs):
+    if s.engine == "G":
+      nxt = next((j for j, c in enumerate(comp) if c > i), None)
+      glue[i] = ("head", nxt) if nxt is not None else ("tail", n - 1)
+  total = max(off) + n
+  heads, segs, tails = ([[] for _ in range(total)] for _ in range(3))
+  for m, o in enumerate(off):
+    for j, c in enumerate(comp):
+      segs[o + j].append((m, c))
+    for i, (where, j) in sorted(glue.items()):
+      (heads if where == "head" else tails)[o + j].append((m, i))
+  return tuple(Slot(tuple(h), tuple(s), tuple(t)) for h, s, t in zip(heads, segs, tails))
+
+
+def stream_plan(lst, n_micro):
+  """The run of `n_micro` microbatches (even, >= 2) of StreamList `lst` as a stream -> StreamPlan: microbatch m's
+  segment j at slot off(m) + j (stream_offsets), its glue at the head of its next segment's slot (at the tail of its
+  last segment's slot where none follows: its exit), the earlier microbatch's segment first in a slot; cut after slot
+  0 and after each slot where a microbatch leaves.  The programs are init (slot 0: microbatch 0 enters), big
+  (microbatch 2q's last n - 1 slots, beside 2q + 1's first n - 1: 2q leaves), small (slot (q + 1) n: 2q + 1's last
+  segment beside 2q + 2's first; 2q + 1 leaves, 2q + 2 enters) and the epilogue (the last microbatch's last slot):
+  n_micro + 1 of them.  Every program of a role holds the same slots up to which microbatches they are
+  (StreamPlan.window), and every slot of two segments one T and one S: an error otherwise."""
+  n = lst.n
+  if n < 2:
+    raise ValueError(f"a stream zips lists of 2 segments or more, not {n}")
+  if n_micro < 2 or n_micro % 2:
+    raise ValueError(f"a stream runs an even number of microbatches, 2 or more (pairs), not {n_micro}")
+  comp = lst.compute
+  engines = [lst.segs[i].engine for i in comp]
+  if any(a == b for a, b in zip(engines, engines[1:])):
+    raise ValueError(f"a stream's list alternates compute (T) and collectives (S), not {engines}")
+  off = stream_offsets(n_micro, n)
+  slots = _stream_slots(lst, off)
+  for k, sl in enumerate(slots):
+    if len(sl.segs) == 2 and {lst.segs[i].engine for _, i in sl.segs} != {"T", "S"}:
+      raise AssertionError(f"slot {k} holds {[lst.segs[i].name for _, i in sl.segs]}: not a compute beside a collective")
+  exits = [off[m] + n - 1 for m in range(n_micro)]
+  programs, start = [], 0
+  for end in sorted({0, *exits}):
+    enters = [m for m in range(n_micro) if start <= off[m] <= end]
+    leaves = [m for m in range(n_micro) if exits[m] == end]
+    if len(enters) > 1 or len(leaves) > 1:
+      raise AssertionError(f"slots {start}..{end}: microbatches {enters} enter, {leaves} leave")
+    e, x = (enters or [None])[0], (leaves or [None])[0]
+    role = "init" if x is None else "epi" if e is None else "big" if x % 2 == 0 else "small"
+    programs.append(StreamProgram(role, start, end, e, x))
+    start = end + 1
+  plan = StreamPlan(n, n_micro, off, slots, tuple(programs))
+  for role in STREAM_ROLES:
+    if len({plan.window(p) for p in programs if p.role == role}) > 1:
+      raise AssertionError(f"the {role} programs of a run of {n_micro} hold different windows")
+  return plan
+
+
+def stream_solo(lst):
+  """A run of one microbatch of StreamList `lst`, unpaired -> StreamPlan: its segments one a slot, each closed by its
+  own barrier, its glue where stream_plan puts it, and ONE program, of role STREAM_SOLO, that it enters and leaves --
+  the microbatch's phase through the chunk with the paired programs' ops, nothing beside them."""
+  if lst.n < 1:
+    raise ValueError("a run of one runs a list of 1 segment or more, not 0")
+  return StreamPlan(lst.n, 1, (0,), _stream_slots(lst, (0,)), (StreamProgram(STREAM_SOLO, 0, lst.n - 1, 0, 0),))
+
+
+def stream_liveness(lst, plan):
+  """Per microbatch of `plan`, each state key of `lst` -> (where it is defined, where it is last read), as points
+  (slot, phase): phase -1 the microbatch's entry, 0 head glue, 1 the slot's segments, 2 tail glue; a ref no segment
+  writes (the backward's stash) is defined at (-1, -1), the step holding it all along.  A key no segment reads -- an
+  exit, a residual or stash entry the program files -- is last read where it is defined.  ValueError where a segment
+  reads a key nothing defined before it, or writes one twice."""
+  at = {}  # microbatch -> {list position: point}
+  for k, sl in enumerate(plan.slots):
+    for phase, ents in ((0, sl.head), (1, sl.segs), (2, sl.tail)):
+      for m, i in ents:
+        at.setdefault(m, {})[i] = (k, phase)
+  written = {key for s in lst.segs for key in s.writes}
+  out = []
+  for m in range(plan.n_micro):
+    live = {key: [(plan.off[m], -1)] * 2 for key in lst.entry}
+    live.update({key: [(-1, -1)] * 2 for key in lst.refs - written - set(lst.entry)})
+    for i, point in sorted(at[m].items(), key=lambda t: (t[1], t[0])):
+      s = lst.segs[i]
+      for key in s.reads:
+        if key not in live:
+          raise ValueError(f"{lst.phase} segment {s.name} (layer {s.layer}) reads {key}, which nothing before it writes")
+        live[key][1] = max(live[key][1], point)
+      for key in s.writes:
+        if key in live:
+          raise ValueError(f"{lst.phase} segment {s.name} (layer {s.layer}) writes {key}, which is written before it")
+        live[key] = [point, point]
+    out.append({key: tuple(v) for key, v in live.items()})
+  return out
+
+
+def stream_live_at(lst, plan, point, refs=True):
+  """The (microbatch, key) pairs of `plan` live at `point`, (slot, phase): defined at or before it and read after it
+  -- at (slot, 1) the slot's barrier, at (slot, 2) the cut after it.  `refs`: the refs still to be read too."""
+  return [
+      (m, k)
+      for m, keys in enumerate(stream_liveness(lst, plan))
+      for k, (d, r) in keys.items()
+      if d <= point < r and (refs or k not in lst.refs)
+  ]
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamRole:
+  """What one role's program of a stream runs, takes and gives (`stream_layout`), its microbatches 'out' (leaving)
+  and 'in' (entering): `window`, its slots; `cross_in` / `cross_out`, the keys of the partner state crossing the cut
+  before / after it (the one microbatch in flight there: 'out''s coming in, 'in''s going out), refs left out;
+  `x_in`, 'in''s entry keys; `y_out`, 'out''s exit keys; `refs_in`, ((who, key), ...), the refs it reads that it does
+  not define -- written by an earlier program, or held by the step (the chunk input, the backward's stash);
+  `refs_out`, the refs it writes, which the step files; `tags`, ((who, 'mb0' / 'mb1'), ...), each microbatch's
+  parity (the scope its collectives carry)."""
+
+  role: str
+  window: tuple
+  cross_in: tuple
+  cross_out: tuple
+  x_in: tuple
+  y_out: tuple
+  refs_in: tuple
+  refs_out: tuple
+  tags: tuple
+
+  @property
+  def who(self):
+    """Its microbatches, 'out' first."""
+    return tuple(w for w, _ in self.tags)
+
+
+def stream_layout(lst, plan):
+  """Each role of `plan` -> its StreamRole, {role: StreamRole}, from the declared reads and writes alone.  A cut's
+  crossing is the keys defined at or before it and read after it, refs left out, in the order the list writes them
+  (an entry key first); every program of a role takes and gives the same (an error otherwise)."""
+  live = stream_liveness(lst, plan)
+  rank = {key: (-1, j) for j, key in enumerate(lst.entry)}
+  for i, s in enumerate(lst.segs):
+    for j, key in enumerate(s.writes):
+      rank.setdefault(key, (i, j))
+  ordered = lambda keys: tuple(sorted(keys, key=lambda k: rank.get(k, (-2, str(k)))))  # noqa: E731
+
+  def crossing(m, cut):
+    if m is None:
+      return ()
+    return ordered(k for k, (d, r) in live[m].items() if d <= (cut, 2) < r and k not in lst.refs)
+
+  roles = {}
+  for p in plan.programs:
+    ms = {w: m for m, w in p.who.items()}
+    reads = {w: set() for w in ms}
+    for sl in plan.window(p):
+      for w, i in sl.head + sl.segs + sl.tail:
+        reads[w].update(lst.segs[i].reads)
+    refs_in, refs_out = [], []
+    for w, m in ms.items():
+      for k in ordered(k for k in live[m] if k in lst.refs):
+        d = live[m][k][0]
+        if d[0] < p.first and k in reads[w]:
+          refs_in.append((w, k))
+        elif p.first <= d[0] <= p.last and d[1] >= 0:
+          refs_out.append((w, k))
+    r = StreamRole(
+        role=p.role,
+        window=plan.window(p),
+        cross_in=() if p.first == 0 else crossing(p.exits, p.first - 1),
+        cross_out=crossing(p.enters, p.last),
+        x_in=lst.entry if p.enters is not None else (),
+        y_out=lst.exit if p.exits is not None else (),
+        refs_in=tuple(refs_in),
+        refs_out=tuple(refs_out),
+        tags=tuple((w, f"mb{m % 2}") for w, m in ms.items()),
+    )
+    if roles.setdefault(p.role, r) != r:
+      raise AssertionError(f"two {p.role} programs of a run of {plan.n_micro} differ: {roles[p.role]} | {r}")
+  return roles
+
+
+# ------------------------------------------------------------ stream batch split: running the slots
+# What a CP mixer's segment keeps for a later one (qwen_cp_mixer's `kept`): state keys of a stream (STREAM_CP_MIXERS).
+STREAM_KEPT = frozenset(k for rows in STREAM_CP_MIXERS.values() for _, _, kw, _ in rows for k in kw)
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamEnv:
+  """What a microbatch's segments read besides its state (`run_slots`): the stage config, the chunk's weights `w`
+  (chunk 0's embedding table among them) and each layer's (`ws`), the chunk's global layer ids, the microbatch's
+  `seed` -- its routing keys are _layer_key(layer id, seed), the unsplit run_layers' -- and `tag`, the scope its
+  collectives carry: its parity, mb0 / mb1.  The backward's also `acc`, how its weight gradients go into the
+  chunk's accumulator (StreamAcc), and `table`, chunk 0's embedding table's compute (shape, dtype), which its
+  gradient takes statically (embed_grad's table: the table itself is never read)."""
+
+  scfg: StageConfig
+  w: object
+  ws: tuple
+  layer_ids: tuple
+  seed: object
+  tag: str | None = None
+  acc: object = None
+  table: object = None
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamAcc:
+  """How a stream's backward adds a microbatch's weight gradients into its chunk's accumulator, leaf by leaf, as the
+  unsplit backward adds its whole tree (ChunkPrograms' new_acc, add_acc, add_acc_inplace).  The accumulator is
+  `run_slots`' acc: {leaf path: value}, each leaf the step accumulator's block (leading partial axis, then a layer's
+  axis of one), and a leaf absent until its first write in a program that starts none (bwd's).  `new(d)`: the first
+  write of a device's partial dW d of a leaf (bwd's new_acc); `add(g, d)`: a later one (bwda's add_leaf); `put(d)`:
+  an in-place dW kernel's output, the accumulated value itself (add_acc_inplace's); `start(g)`: the dW kernel's
+  starting value from an accumulator leaf (dw0_blocks'); `inplace`: do the routed experts' dW kernels add into the
+  accumulator (ChunkPrograms.inplace_dw: tokamax's, or megablox_inplace)?"""
+
+  new: object
+  add: object
+  put: object
+  start: object
+  inplace: bool = False
+
+
+def _dict_leaves(tree, prefix=()):
+  """A nested dict's leaves as (path, leaf), its keys' order -- a TableRows a leaf."""
+  if isinstance(tree, dict):
+    return [pl for k, v in tree.items() for pl in _dict_leaves(v, prefix + (k,))]
+  return [(prefix, tree)]
+
+
+def stream_acc_updates(env, acc, prefix, dw, layer=True, put=False):
+  """The entries of `acc` (run_slots') that a microbatch's weight gradients `dw` update -> {leaf path: value}: `dw` a
+  subtree of the chunk's at `prefix` -- a layer's, its leaves without the layer axis, where `layer` -- each leaf
+  added into its entry (StreamAcc.add), or written first where there is none (StreamAcc.new); with `put`, an in-place
+  kernel's accumulated values, taken as they are (StreamAcc.put)."""
+  out = {}
+  for path, d in _dict_leaves(dw):
+    p, d = prefix + path, d[None] if layer else d
+    out[p] = env.acc.put(d) if put else env.acc.add(acc[p], d) if p in acc else env.acc.new(d)
+  return out
+
+
+def stream_fwd_fn(seg):
+  """Forward segment `seg`'s function (stream_fwd_list's fns): fn(env, *values of its reads) -> its writes.  The
+  layer code is the unsplit pipeline's -- attention_part and moe_scores, qwen_cp_mixer's segments, moe_dispatch,
+  moe_experts (no handed-on weights, no dW start: the unsplit forward's), shared_part's factors, moe_combine, the
+  residual add as layer_fwd writes it -- so a stream computes the unsplit microbatch's values, bit for bit on CPU."""
+  l = seg.layer
+  if seg.name == "embed":
+    return lambda env, tok: (embed(env.w, tok, env.scfg),)
+  if seg.name == "A":
+
+    def mix(env, x):
+      w = env.ws[l]
+      h, hn = attention_part(w, x, env.scfg)
+      return h, hn, moe_scores(routed_tree(w, env.scfg), hn, env.scfg)
+
+    return mix
+  if seg.name == "D":
+    return lambda env, hn, scores: moe_dispatch(hn, scores, env.scfg, env.tag)
+  if seg.name == "E":
+
+    def experts(env, xg, sg, hn):
+      w = env.ws[l]
+      key = _layer_key(env.layer_ids[l], env.seed)
+      return (moe_experts(routed_tree(w, env.scfg), xg, sg, key, env.scfg), *_qwen_shared_factors(w, hn, env.scfg))
+
+    return experts
+  if seg.name == "C":
+    return lambda env, routed: (moe_combine(routed, env.scfg, env.tag),)
+  if seg.name == "add":
+    # (routed + shared_part) + h, shared_part's product here (stream_fwd_list)
+    return lambda env, c, gate, mlp, h: ((c + jax.nn.sigmoid(gate) * mlp) + h,)
+  if any(seg.name == name for rows in STREAM_CP_MIXERS.values() for _, name, _, _ in rows):
+    return _stream_cp_fn(seg)
+  raise ValueError(f"no forward segment {seg.name!r}")
+
+
+def _qwen_shared_factors(w, hn, scfg: StageConfig):
+  """A Qwen3.5-family layer's shared expert on `hn` as its two factors -> (its sigmoid gate's logits [.., 1], its MLP's
+  output): shared_part is sigmoid(gate) times the MLP."""
+  cfg, moe = scfg.model, w["mlp"]
+  return layers.dense_general(moe["shared_expert_gate"], hn, cfg), _shared_mlp(moe["shared_expert"], hn, cfg)
+
+
+def _stream_cp_fn(seg):
+  """A CP mixer's segment as a stream runs it: qwen_cp_mixer's, by name, on a `kept` dict made of the kept values it
+  reads, the ones it writes taken out of it after (its declared keeps: any other is an error); the last, mix_post,
+  with the router's scores of its hn (split_layers' cp_mix)."""
+  l, x_key = seg.layer, ("x", seg.layer)
+  kept_in = [k for k in seg.reads if k[0] in STREAM_KEPT]
+  prev = [k for k in seg.reads if k != x_key and k not in kept_in]
+  want = [k[0] for k in seg.keeps]
+
+  def run(env, *vals):
+    got = dict(zip(seg.reads, vals))
+    kept = {k[0]: got[k] for k in kept_in}
+    w = env.ws[l]
+    segment = next(f for _, name, f in qwen_cp_mixer(w, env.scfg, env.tag, kept=kept) if name == seg.name)
+    out = segment(got.get(x_key), got[prev[0]] if prev else None)
+    if seg.name == "mix_post":
+      out = (*out, moe_scores(routed_tree(w, env.scfg), out[1], env.scfg))
+    else:
+      out = (out,)
+    if sorted(set(kept) - {k[0] for k in kept_in}) != sorted(want):
+      raise ValueError(
+          f"CP segment {seg.name} (layer {l}) kept {sorted(kept)} where it declares it reads "
+          f"{sorted(k[0] for k in kept_in)} and writes {want} (STREAM_CP_MIXERS)"
+      )
+    return out + tuple(kept[k] for k in want)
+
+  return run
+
+
+def _post_norm_scores(w, h, scfg: StageConfig):
+  """A Qwen3.5-family layer's experts' input and its router's scores from its residual stream `h` -> (hn, scores):
+  the post-attention zero-centred norm, as qwen_mixer_part and qwen_cp_mixer compute it, and moe_scores."""
+  hn = q_layers.rms_norm(w["post_attention_layernorm"], h, scfg.model)
+  return hn, moe_scores(routed_tree(w, scfg), hn, scfg)
+
+
+def _mixer_h(w, x, scfg: StageConfig, tag=None):
+  """A Qwen3.5-family layer's residual stream after its mixer, h = x + mixer(norm(x)): qwen_mixer_part's h, at cp > 1
+  qwen_cp_mixer's segments in a row with its CP collectives under `tag`."""
+  if scfg.cp == 1:
+    return qwen_mixer_part(w, x, scfg)[0]
+  out = None
+  for _, _, segment in qwen_cp_mixer(w, scfg, tag):
+    out = segment(x, out)
+  return out[0]
+
+
+def stream_bwd_fn(seg):
+  """Backward segment `seg`'s function (stream_bwd_list's fns): fn(env, *values of its reads) -> its writes, a dW
+  segment's fn(env, *values of its reads, acc) -> (its writes..., the accumulator entries it updates:
+  stream_acc_updates).  A layer's backward just in time from the forward's stash, of the unsplit pipeline's layer
+  code, each piece once:
+
+    rr          hn and the router's scores again from h (_post_norm_scores: the forward's expressions)
+    DrCT        moe_dispatch again, and moe_combine's transpose of dy (JAX's transpose of its reduce-scatter: an
+                all-gather) -- the experts' cotangent
+    ErET        the routed experts' VJP (moe_experts at the forward's routing key) applied to that, their dW kernels
+                starting from the accumulator's blocks of this layer where they add in place (StreamAcc.inplace),
+                and the shared expert's VJP (shared_part) applied to dy -> d(xg), d(sg), the shared expert's d(hn)
+    DT          moe_dispatch's transpose (reduce-scatters) -> dhn, the routed and the shared expert's parts summed,
+                and d(scores)
+    ArAT        the norm and router's VJP at h applied to (dhn, d(scores)), plus dy, the residual's: d(h); then the
+                mixer's VJP at x (_mixer_h: its single recompute, a CP mixer's collectives and their transposes
+                inside) -> dx
+    embed_grad  chunk 0's embedding gradient of dx_0 (embed_grad; the table's (shape, dtype) static, env.table)
+
+  Nothing recomputes the combine, whose output no backward reads."""
+  l = seg.layer
+  if seg.name == "rr":
+    return lambda env, h: _post_norm_scores(env.ws[l], h, env.scfg)
+  if seg.name == "DrCT":
+
+    def dispatch_combine_t(env, hn, scores, dy):
+      xg, sg = moe_dispatch(hn, scores, env.scfg, env.tag)
+      combine_t = jax.linear_transpose(
+          lambda y: moe_combine(y, env.scfg, env.tag), jax.ShapeDtypeStruct(xg.shape, dy.dtype)
+      )
+      return xg, sg, combine_t(dy)[0]
+
+    return dispatch_combine_t
+  if seg.name == "ErET":
+
+    def experts_t(env, xg, sg, dyg, hn, dy, acc):
+      w, scfg = env.ws[l], env.scfg
+      wr, moe = routed_tree(w, scfg), w["mlp"]
+      at = ("layers", qwen_layer_key(l), "mlp")
+      routed = [at + ("routed_experts", k) for k in EXPERT_LEAVES]
+      blocks = None  # in place: this layer's accumulator blocks, where the program holds them
+      if env.acc.inplace and all(p in acc for p in routed):
+        blocks = {k: env.acc.start(acc[p]) for k, p in zip(EXPERT_LEAVES, routed)}
+      key = _layer_key(env.layer_ids[l], env.seed)
+      _, vjp = jax.vjp(
+          lambda ex, xg, sg: moe_experts({**wr, **ex}, xg, sg, key, scfg, dw0=blocks),
+          {k: wr[k] for k in EXPERT_LEAVES},
+          xg,
+          sg,
+      )
+      dex, dxg, dsg = vjp(dyg)
+      shared = {k: moe[k] for k in ("shared_expert", "shared_expert_gate")}
+      _, vjp = jax.vjp(lambda sh, hn: shared_part({**w, "mlp": {**moe, **sh}}, hn, scfg), shared, hn)
+      dsh, dhn_sh = vjp(dy)
+      upd = stream_acc_updates(env, acc, at + ("routed_experts",), dex, put=blocks is not None)
+      upd.update(stream_acc_updates(env, acc, at, dsh))
+      return dxg, dsg, dhn_sh, upd
+
+    return experts_t
+  if seg.name == "DT":
+
+    def dispatch_t(env, dxg, dsg, dhn_sh):
+      ep = env.scfg.ep
+      local = lambda g: jax.ShapeDtypeStruct((g.shape[0] // ep, *g.shape[1:]), g.dtype)  # noqa: E731
+      dhn, dscores = jax.linear_transpose(
+          lambda hn, scores: _dispatch_gather(hn, scores, env.scfg, env.tag), local(dxg), local(dsg)
+      )((dxg, dsg))
+      return dhn + dhn_sh, dscores
+
+    return dispatch_t
+  if seg.name == "ArAT":
+
+    def mixer_t(env, h, x, dy, dhn, dscores, acc):
+      w, scfg = env.ws[l], env.scfg
+      wr = routed_tree(w, scfg)
+
+      def norm_router(nr, h):
+        mlp = {**w["mlp"], "routed_experts": {**wr, "gate": nr["gate"]}}
+        return _post_norm_scores({**w, "post_attention_layernorm": nr["post"], "mlp": mlp}, h, scfg)
+
+      _, vjp = jax.vjp(norm_router, {"post": w["post_attention_layernorm"], "gate": wr["gate"]}, h)
+      dnr, dh = vjp((dhn, dscores))
+      mixer = {k: w[k] for k in ("input_layernorm", "attn" if "attn" in w else "gdn")}
+      _, vjp = jax.vjp(lambda mw, x: _mixer_h({**w, **mw}, x, scfg, env.tag), mixer, x)
+      dmw, dx = vjp(dy + dh)
+      dw = {**dmw, "post_attention_layernorm": dnr["post"], "mlp": {"routed_experts": {"gate": dnr["gate"]}}}
+      return dx, stream_acc_updates(env, acc, ("layers", qwen_layer_key(l)), dw)
+
+    return mixer_t
+  if seg.name == "embed_grad":
+
+    def embedding_t(env, tok, dx0, acc):
+      dw = embed_grad(env.w, tok, dx0, env.scfg, table=env.table)
+      return (stream_acc_updates(env, acc, (), dw, layer=False),)
+
+    return embedding_t
+  raise ValueError(f"no backward segment {seg.name!r}")
+
+
+def run_slots(states, slots, lst, envs, barrier=True, log=None, acc=None):
+  """Run a window of a stream's slots (StreamPlan.slots, a StreamRole's window) over the microbatches' `states`
+  ({microbatch: {key: value}}, updated in place and returned), each microbatch's segments with its `envs` entry
+  (StreamEnv): a slot's head glue, then its segments, the earlier microbatch's first, one optimization barrier over
+  their outputs -- but their keeps, which bypass it -- then its tail glue (an exit's).  A segment reads its declared
+  keys and must give exactly its declared writes.  `acc` ({leaf path: value}, updated in place): the chunk's
+  weight-gradient accumulator (StreamAcc), which a dW segment (Seg.dw) takes as its last argument, giving the entries
+  it updates as its last value -- through its slot's barrier with its writes (a glue's at once), each leaf once a
+  microbatch.  Before a slot's barrier, the refs the next slot's entries tie (Seg.ties) join it, and those entries
+  read them as it gives them back.  `log`, a list, gets each slot's (slot, microbatch, segment name) in the order
+  they are traced."""
+  wrote = {who: set() for who in states}
+
+  def call(who, i):
+    seg = lst.segs[i]
+    args = [states[who][k] for k in seg.reads]
+    if seg.dw:
+      if acc is None:
+        raise ValueError(f"{lst.phase} segment {seg.name} (layer {seg.layer}) writes weight gradients: give an acc")
+      args.append(acc)
+    vals = seg.fn(envs[who], *args)
+    if not isinstance(vals, tuple) or len(vals) != len(seg.writes) + seg.dw:
+      raise ValueError(
+          f"{lst.phase} segment {seg.name} (layer {seg.layer}) gave "
+          f"{len(vals) if isinstance(vals, tuple) else type(vals).__name__} values for its writes {seg.writes}"
+          + (" and its accumulator entries" if seg.dw else "")
+      )
+    upd = vals[-1] if seg.dw else {}
+    if wrote[who] & set(upd):
+      raise ValueError(
+          f"{lst.phase} segment {seg.name} (layer {seg.layer}) writes {sorted(wrote[who] & set(upd))} of the "
+          "accumulator a second time for one microbatch"
+      )
+    wrote[who].update(upd)
+    return dict(zip(seg.writes, vals)), upd
+
+  def put(who, g, upd):
+    states[who].update(g)
+    if upd:
+      acc.update(upd)
+
+  for k, sl in enumerate(slots):
+    for who, i in sl.head:
+      put(who, *call(who, i))
+    got = [(who, i, *call(who, i)) for who, i in sl.segs]
+    if log is not None:
+      log.extend((sl, who, lst.segs[i].name) for who, i, _, _ in got)
+    if barrier and got:
+      nxt = slots[k + 1] if k + 1 < len(slots) else Slot()
+      ties = list(dict.fromkeys((who, key) for who, i in nxt.head + nxt.segs for key in lst.segs[i].ties))
+      missing = [t for t in ties if t[1] not in states[t[0]]]
+      if missing:
+        raise ValueError(f"{lst.phase} slot {k}: the next slot ties {missing}, which its microbatches do not hold")
+      held = [[key for key in g if key not in lst.segs[i].keeps] for _, i, g, _ in got]
+      out, upds, tied = lax.optimization_barrier(
+          (
+              tuple(tuple(g[key] for key in ks) for (_, _, g, _), ks in zip(got, held)),
+              tuple(upd for *_, upd in got),
+              tuple(states[who][key] for who, key in ties),
+          )
+      )
+      for (_, _, g, upd), ks, vs, u in zip(got, held, out, upds):
+        g.update(zip(ks, vs))
+        upd.update(u)
+      for (who, key), v in zip(ties, tied):
+        states[who][key] = v
+    for who, _, g, upd in got:
+      put(who, g, upd)
+    for who, i in sl.tail:
+      put(who, *call(who, i))
+  return states
+
+
+def _is_static(v):
+  """A value of a stream's state that is no array: a layout constant (kv_gather's offset, the delta rule's
+  RuleMeta)."""
+  return not (hasattr(v, "shape") and hasattr(v, "dtype"))
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamWire:
+  """How the partner state crosses one kind of cut (ChunkPrograms.build_stream): its `keys`, each value's treedef,
+  and per flat leaf ('a', local shape, dtype, act) -- an array, handed on with a leading per-device axis (spec P(FE,
+  None, ...)), or as it is where it is an activation's local shape and dtype (act: spec P(FE, None, None)) -- or
+  ('s', value), a static value (a layout constant), kept here: never an argument."""
+
+  keys: tuple
+  treedefs: tuple
+  leaves: tuple
+
+  @classmethod
+  def of(cls, state, keys, act_local):
+    """The wire of `state`'s `keys` (traced values, per device), `act_local` the activation's local (shape, dtype)."""
+    treedefs, leaves = [], []
+    for k in keys:
+      flat, tdef = jax.tree.flatten(state[k])
+      treedefs.append(tdef)
+      for v in flat:
+        if _is_static(v):
+          leaves.append(("s", v))
+        else:
+          sd = (tuple(v.shape), jnp.dtype(v.dtype))
+          leaves.append(("a", *sd, sd == act_local))
+    return cls(tuple(keys), tuple(treedefs), tuple(leaves))
+
+  @property
+  def arrays(self):
+    return tuple(lf for lf in self.leaves if lf[0] == "a")
+
+  def specs(self):
+    """Each array's spec at a program's boundary."""
+    return tuple(P(FE, None, None) if act else P(FE, *([None] * len(shape))) for _, shape, _, act in self.arrays)
+
+  def avals(self, mesh):
+    """Each array's global ShapeDtypeStruct on `mesh`."""
+    n_dev = math.prod(mesh.shape[a] for a in FE)
+    out = []
+    for (_, shape, dt, act), spec in zip(self.arrays, self.specs()):
+      glob = (shape[0] * n_dev, *shape[1:]) if act else (n_dev, *shape)
+      out.append(jax.ShapeDtypeStruct(glob, dt, sharding=NamedSharding(mesh, spec)))
+    return tuple(out)
+
+  @property
+  def nbytes(self):
+    """The arrays' bytes a device."""
+    return sum(math.prod(shape) * dt.itemsize for _, shape, dt, _ in self.arrays)
+
+  def flatten(self, state):
+    """`state`'s keys as the program's flat output (inside its shard_map)."""
+    out, arrays = [], iter(self.arrays)
+    for k in self.keys:
+      for v in jax.tree.leaves(state[k]):
+        if not _is_static(v):
+          act = next(arrays)[3]
+          out.append(v if act else v[None])
+    return tuple(out)
+
+  def unflatten(self, flat):
+    """The program's flat argument (inside its shard_map) -> {key: value}, the static values put back."""
+    vals, out, i = iter(flat), {}, 0
+    for k, tdef in zip(self.keys, self.treedefs):
+      leaves = []
+      for _ in range(tdef.num_leaves):
+        lf = self.leaves[i]
+        i += 1
+        leaves.append(lf[1] if lf[0] == "s" else (lambda v, act: v if act else v[0])(next(vals), lf[3]))
+      out[k] = jax.tree.unflatten(tdef, leaves)
+    return out
+
+
+@dataclasses.dataclass
+class StreamFamily:
+  """One chunk's stream programs of a phase (ChunkPrograms.build_stream): the forward's, 'F', or the backward's, 'B'
+  (its run of one alone for now).  `lst`, a microbatch's segments (stream_fwd_list / stream_bwd_list); `plan`, the
+  forward's reference run of 4 microbatches whose eager trace fixed the layouts (the backward's run of one,
+  stream_solo); `roles`, {role: StreamRole} -- what each of init / big / small / epi (the backward's solo) runs, takes
+  and gives; `wires`, {role: StreamWire} of the partner state each but the epilogue hands on (into big from init and
+  small, into small and the epilogue from big; none in a run of one); `ref_keys`, the refs of a microbatch -- under
+  'F' those the step files, in ChunkPrograms.stream_whole's order: the residuals (x_1 .. x_{n-1}; chunk 0 x_0 too,
+  the embedding's output) then the stash (h_0 .. h_{n-1}); under 'B' those its backward reads back -- the layers'
+  inputs x_0 .. x_{n-1} (x_0 the chunk input, chunk 0's the embedding's output), the stash, chunk 0's tokens -- in
+  the solo program's order (its role's refs_in); `cross_bytes`, {role: bytes a device of the state it hands on};
+  `ref_bytes`, the refs' bytes a device and microbatch.
+
+  A role's program (ChunkPrograms.part('S', phase=, role=)), its microbatches 'out' (leaving) and 'in' (entering):
+
+    init   (w, x, refs, seeds)          -> (cross, refs)
+    big    (w, cross, x, refs, seeds)   -> (y, cross, refs)          (cross donated)
+    small  (w, cross, x, refs, seeds)   -> (y, cross, refs)          (cross donated)
+    epi    (w, cross, refs, seeds)      -> (y, refs)                 (cross donated)
+
+  x the entering microbatch's input (chunk 0's tokens), y the leaving one's output; refs ((who, key) of the role's
+  refs_in, refs_out: activations, spec P(FE, None, None)) by reference -- the step files a program's refs_out and
+  hands a later one its refs_in, never a copy; seeds the microbatches' seeds, 'out''s first; cross a flat tuple of
+  the role's wire.  The backward's run of one ('one' its microbatch, part('S', phase='B', role=STREAM_SOLO[, acc])):
+
+    solo   (w, dy, refs, seeds)         -> (dx, gacc)                (dy donated; chunk 0: no dx, nothing donated)
+    solo, acc  (w, dy, refs, gacc, seeds)  -> (dx, gacc + dW)        (dy and gacc donated)
+
+  dy the cotangent of the chunk's output, dx of its input; refs those it reads back (activations, chunk 0's tokens
+  P(FE, None)), not donated -- none could give its buffer to an output -- but dropped by the step after it; gacc the
+  chunk's accumulator, as bwd / bwda give and take it."""
+
+  phase: str
+  lst: StreamList
+  plan: StreamPlan
+  roles: dict
+  wires: dict
+  ref_keys: tuple
+  cross_bytes: dict
+  ref_bytes: int
+
+  def wire_in(self, role):
+    """The wire of the partner state `role`'s program takes (None for an init and a run of one)."""
+    if role == STREAM_SOLO:
+      return None
+    return {"init": None, "big": self.wires["init"], "small": self.wires["big"], "epi": self.wires["big"]}[role]
+
+  def args(self, role, acc=False):
+    """`role`'s program arguments by name, in order (`acc`: the backward's accumulating one)."""
+    r = self.roles[role]
+    gacc = ("gacc",) if acc else ()
+    return ("w",) + (("cross",) if r.cross_in else ()) + (("x",) if r.x_in else ()) + ("refs",) + gacc + ("seeds",)
+
+  def outs(self, role):
+    """... and its outputs."""
+    r = self.roles[role]
+    tail = ("gacc",) if self.phase == "B" else ("refs",)
+    return (("y",) if r.y_out else ()) + (("cross",) if r.cross_out else ()) + tail
 
 
 def embed(w, tokens, scfg: StageConfig):
@@ -2842,17 +4084,23 @@ class TableRows:
     return self.into(jnp.zeros(self.shape, self.values.dtype if dtype is None else dtype))
 
 
-def embed_grad(w, tokens, dh, scfg: StageConfig):
+def embed_grad(w, tokens, dh, scfg: StageConfig, table=None):
   """`embed`'s weight gradient for the cotangent `dh` of its output -> {'token_embedder': {'embedding': ...}}: the
   one-hot product's VJP (iota_embed), or, for the gather, its rows as they come (`TableRows`), in the table's dtype
   as the gather's VJP gives them.  Into an fp32 accumulator the gather's sums are the VJP's where no token repeats on
   a device: a repeated token's rows add into the accumulator one after the other, not summed first.  Into one below
-  fp32 (bf16) a token's rows are summed in fp32 and added once a microbatch (`TableRows.into`)."""
+  fp32 (bf16) a token's rows are summed in fp32 and added once a microbatch (`TableRows.into`).  The gather's VJP
+  reads only the table's shape and dtype: `table`, the (shape, dtype) of its compute copy, given statically (a first
+  chunk's backward, which may hold the table in its storage layout instead -- a block it never reads, ds_ep_pipeline
+  --embed-bwd storage); None: `w`'s table's.  The one-hot product's VJP traces the table itself (`w`'s)."""
   if scfg.iota_embed:
     _, vjp = jax.vjp(lambda we: embed(we, tokens, scfg), {"token_embedder": w["token_embedder"]})
     return vjp(dh)[0]
-  table = w["token_embedder"]["embedding"]
-  rows = TableRows(tokens.reshape(-1), dh.reshape(-1, dh.shape[-1]).astype(table.dtype), table.shape)
+  if table is None:
+    t = w["token_embedder"]["embedding"]
+    table = (t.shape, t.dtype)
+  shape, dtype = table
+  rows = TableRows(tokens.reshape(-1), dh.reshape(-1, dh.shape[-1]).astype(dtype), shape)
   return {"token_embedder": {"embedding": rows}}
 
 
@@ -2982,7 +4230,15 @@ class Part:
   donates the dy, saved set and stash it reads (`fwd_like`, among `donate`),
   arrays of those outputs' shapes.  Side by side, an F&B pair, `compose` lists
   the backward's outputs first and keeps those donations off
-  (`composed_order`, `composed_donations`)."""
+  (`composed_order`, `composed_donations`).  A part of slices of the
+  time-balanced FSDP plan carries its host's pieces as `runs` (PieceRuns:
+  its arguments' groups and its outputs' order).  A fused last chunk's part
+  ('A') with `fsdp_tie` ties the gathers its program hosts to its layers'
+  output (`compose`, `_tied_body`); a gather part's first argument, either
+  kind, is the storage leaves its collectives read.  A backward part with
+  `combine_tie` ties every argument of the gather and reduce-scatter parts
+  its program hosts to its first MoE layer's combine ("FSDP ties":
+  `_combine_anchor_xs`)."""
 
   name: str
   body: object
@@ -2997,6 +4253,9 @@ class Part:
   forward: bool = False
   backward: bool = False
   fwd_like: tuple = ()
+  runs: object = None
+  fsdp_tie: bool = False
+  combine_tie: bool = False
 
 
 # ------------------------------------------------------------ prefetch pins
@@ -3141,6 +4400,210 @@ def _pinned_body(parts, spans):
   return tuple(res)
 
 
+# ---------------------------------------------------------------- FSDP ties
+# A gather folded into the fused last chunk's program -- under fsdp_scope
+# 'repeat' the next visit's weights of another chunk (ds_ep_pipeline
+# `_plan_repeat`) -- shares no value with its compute either, and XLA's
+# scheduler starts it at the program's start.  On TPU7x its done then comes
+# before the first SparseCore offload queued behind it on its core, ~4.6 ms
+# later, and the TensorCore waits for whatever the collective has left
+# (local Qwen3.8 runs, two stages of fsdp 2 x ep 2, M=8: a routed-expert
+# stack 7.6 ms).  The head's stretch -- from the last layer's EP combine to
+# the backward's first EP all-gather: the final norm, the head's matmuls and
+# the loss, ~49 ms at Qwen3.8's widths -- holds no SparseCore op.  An FSDP
+# tie (ds_ep_pipeline --fsdp-tie gap) passes the gather's inputs, its storage
+# leaves, and the chunk's layers' output y through one
+# lax.optimization_barrier after the layers (loss_fn's anchor,
+# `_tie_at_anchor`): the gather cannot start before the layers are done,
+# and runs in that stretch (the runs above: issued after the combine, done
+# 16.4 ms later behind the head's matmul, the wait 0; the stage's A-hosted
+# FSDP exposure 23.9 ms a step -> 0).  value_and_grad differentiates through
+# the barrier, so y's cotangent passes a barrier of its own in the
+# backward; the tied inputs leave value_and_grad through loss_fn's aux.
+#
+# Under batch split y is the concatenation of the two halves split_layers
+# returns, and the anchor is the halves, ahead of it (loss_fn concatenates
+# after the barrier): a barrier on the concatenation makes XLA build it once,
+# where untied it fuses it into its consumers, and on TPU7x the code
+# generator then tiles the head's reductions over y otherwise -- the final
+# norm's sum of squares, the norm scale's and the logits kernel's gradients --
+# an f32 summation order of their own, which moved every gradient leaf even
+# without excess precision (Qwen3.8 at fsdp 1 x ep 4, M=4: the step-0
+# gradient norm by 3.4e-6, all 70 leaves).  On the halves the head compiles
+# as untied: at those widths the tied steps are then the untied ones' bit
+# for bit without excess precision, every leaf at steps 0 and 1 (fsdp 1 x
+# ep 4 and fsdp 2 x ep 2), and at fsdp 1 x ep 4 with it too (the tie
+# alone's warm-up).
+#
+# A barrier is an identity, but where XLA would keep a fused bf16
+# intermediate in f32 (xla_allow_excess_precision, on by default) it makes
+# it round y to bf16, and in bf16 a program and its tied twin part: on
+# XLA:CPU at the tests' widths dx by about a bf16 ulp and a first writer's
+# fresh weight gradients by up to 2% of a leaf's largest element (under batch
+# split there bit for bit); on TPU7x at Qwen3.8's widths the warm-up
+# gradient norms by 2e-5 to 1.4e-4 relative.  Without excess precision
+# (testing.NO_EXCESS_PRECISION), as in fp32, they are bit for bit: on
+# XLA:CPU (ds_ep_test.FsdpTies, ds_ep_qwen_test.QwenFsdpTies) and on
+# TPU7x at the tests' widths, unsplit and under batch split
+# (pathways_test.FsdpFlagsOnTpu, under libtpu's default options and the
+# repository's flag set alike).  Not at every width on TPU7x: with a wider
+# head (emb 1024 or 2048, vocab 4096 or 16384, 512 or 1024 tokens a row)
+# some of tiny Qwen's tied programs moved a few elements of one output --
+# unsplit dx at emb 2048 (10 of 16.8M elements, a bf16 ulp); under batch
+# split the logits kernel's gradient (25 elements, up to 9.5e-7 of 0.27),
+# a norm scale's (208 to 6109 of 8192, up to 7.5e-9) or dx (9 to 19
+# elements, a bf16 ulp) -- while the anchor on the concatenation moved
+# nearly every output at emb 2048.
+#
+# A backward has no stretch without a SparseCore op right after its cotangent
+# arrives (a reduce-scatter tied to its last layer's y cotangent, in the
+# compiled schedule of the runs above: done 1.9 ms after its data, the wait
+# 20.8 -> 25.2 ms), but it has one further on.  A combine tie (ds_ep_pipeline
+# --fsdp-combine-tie) ties a backward's hosted collectives to the cotangent of
+# its first MoE layer's sorted tokens -- the input of that layer's combine
+# backward, the last SparseCore kernel the TensorCore waits for, ~5.8 ms
+# under local Pathways (`_combine_anchor_xs`: an identity whose backward ties
+# the cotangent and the values in one barrier; the values enter that layer's
+# vjp as a primal and leave as their own cotangent) -- and XLA then runs them
+# in the backward's tail, the experts' weight gradients and the mixer's
+# backward: on stage 0 of two stages of fsdp 2 x ep 2 (Qwen3.8's widths,
+# one-layer chunks, M=8) under local Pathways every backward host's
+# collectives tied, 3.3-7.0 ms raw a host, waited 0.003 ms at most (the
+# dispatch's window untied: up to 1.27).  A forward has no such tail: its
+# gathers tied to its first MoE layer's expert output ran behind the combine's
+# kernel on its SparseCore core, and the program's end waited 1.8-4.9 ms a host
+# for them on those one-layer forwards; on two-layer ones (one stage of fsdp 2
+# x ep 4) XLA ran them in the second layer's combine, no better than untied --
+# so no forward is tied.
+#
+# The combine tie's barrier is an identity too, but not bit for bit at every
+# width: its tied programs are their untied twins' bit for bit in fp32
+# (ds_ep_qwen_test.QwenCombineTies) and in bf16 without excess precision at
+# the tests' widths, on XLA:CPU (QwenCombineTies) and on TPU7x
+# (pathways_test.CombineTiesOnTpu); at Qwen3.8's widths on TPU7x (the two
+# stages above, under McJAX, 2026-12-07) one leaf's gradient moved, the router
+# kernel of chunk 2's MoE layer, at warm-up steps 0 and 1 without excess
+# precision.  With it, beside --fsdp-pieces time and --fsdp-tie gap, two more
+# leaves of chunks 0 and 2 moved at step 0 and the step-2 gradient norm by
+# 2e-6 relative; beside those and the edge flags (--embed-bwd storage,
+# --head-gather wait, --rs-end all) the warm-up values did not move.
+class _FsdpTieTrace(threading.local):
+  """The FSDP tie of the program this thread is tracing (precompile traces programs in threads): `vals`, the
+  hosted gathers' inputs the fused last chunk's anchor ties (a list of arrays); `out`, the barrier's outputs for them
+  (out of value_and_grad, `_tied_aux`); `hits`, how often the anchor was traced; `anchor`, which anchor ties them --
+  'a' the fused last chunk's layers' output, 'xs' the cotangent of a backward's first MoE layer's sorted tokens
+  (`_combine_anchor_xs`)."""
+
+  def __init__(self):
+    self.vals = self.out = self.anchor = None
+    self.hits = 0
+
+
+_FSDP_TIES = _FsdpTieTrace()
+# The tied layer's [values, reached] while a backward's tied layer traces under jax.vjp (`_combine_anchor_xs`)
+_COMBINE_BWD = contextvars.ContextVar("mpmd_combine_bwd", default=None)
+
+
+@jax.custom_vjp
+def _bwd_anchor(x, vals):
+  return x
+
+
+def _bwd_anchor_fwd(x, vals):
+  return x, vals
+
+
+def _bwd_anchor_bwd(vals, ct):
+  # the cotangent and the tied values pass one barrier; the values leave as their own cotangent (`_combine_anchor_xs`)
+  with jax.named_scope("fsdp_tie"):
+    ct, tied = lax.optimization_barrier((ct, vals))
+  return ct, tied
+
+
+_bwd_anchor.defvjp(_bwd_anchor_fwd, _bwd_anchor_bwd)
+
+
+def _combine_anchor_xs(xs):
+  """A backward's combine anchor, the sorted tokens `xs` of its first MoE layer -- the last its backward reaches:
+  while that layer's vjp traces with the tied values as a primal (`_COMBINE_BWD`, ChunkPrograms' backward under anchor
+  'xs'), xs passes an identity whose backward ties its cotangent -- what the sort's backward, a SparseCore kernel the
+  TensorCore waits for, reads -- and the values in one optimization barrier, and returns the values as their
+  cotangent; else xs, no op."""
+  box = _COMBINE_BWD.get()
+  if box is None or box[1]:
+    return xs
+  box[1] = True
+  return _bwd_anchor(xs, box[0])
+
+
+def _tie_anchors_here():
+  """Is this thread tracing a program whose fused last chunk's layers anchor an FSDP tie (`_tied_body`, anchor 'a')?"""
+  st = _FSDP_TIES
+  return st.vals is not None and st.anchor == "a"
+
+
+def _tie_at_anchor(y):
+  """The fused last chunk's anchor, its layers' output `y` (loss_fn; under batch split its two halves, a pair loss_fn
+  concatenates after the anchor): inside a tied program's trace (`_tied_body`), y and the hosted gathers' inputs pass
+  one optimization barrier (named scope fsdp_tie) -> (y, the tied inputs); else (y, None), no op."""
+  st = _FSDP_TIES
+  if not _tie_anchors_here():
+    return y, None
+  st.hits += 1
+  with jax.named_scope("fsdp_tie"):
+    y, tied = lax.optimization_barrier((y, list(st.vals)))
+  return y, tied
+
+
+def _tied_aux(aux):
+  """loss_fn's aux, out of value_and_grad -> its counts.  Inside a tied program's trace the aux also carries the
+  tied inputs (`_tie_at_anchor`), filed for `_tied_body`."""
+  st = _FSDP_TIES
+  if st.vals is None or st.anchor != "a":
+    return aux
+  counts, st.out = aux
+  return counts
+
+
+def _tied_body(parts, spans):
+  """`compose`'s body for a program with an FSDP tie: the hosted parts' inputs registered for the tied part's anchor --
+  under the fused last chunk's tie (`Part.fsdp_tie`, `_tie_at_anchor`) each gather part's storage leaves, its first
+  argument; under a combine tie (`Part.combine_tie`, a backward's `_combine_anchor_xs`) every argument of each gather
+  and reduce-scatter part -- the tied part traced with them, then each hosted part on the barrier's outputs (under
+  the fused last chunk's tie its other arguments, a part of slices' staging buffers, as they are) -> each part's
+  outputs, in the parts' order."""
+  (a,) = [k for k, p in enumerate(parts) if p.fsdp_tie or p.combine_tie]
+  hosted = [k for k in range(len(parts)) if k != a]
+  st = _FSDP_TIES
+  if st.vals is not None:
+    raise ValueError(f"{parts[a].name}: an FSDP tie inside another tied program's trace")
+  combine = parts[a].combine_tie
+  anchor = "xs" if combine else "a"
+  args = [list(spans[k]) for k in hosted]
+  where = [(h, g) for h in range(len(hosted)) for g in (range(len(args[h])) if combine else (0,))]  # barrier order
+  flat, tdef = jax.tree.flatten([args[h][g] for h, g in where])
+  st.vals, st.out, st.hits, st.anchor = list(flat), None, 0, anchor
+  try:
+    outs_a = tuple(parts[a].body(*spans[a]))
+    got, hits = st.out, st.hits
+  finally:
+    st.vals = st.out = st.anchor = None
+    st.hits = 0
+  if hits != 1 or got is None or len(got) != len(flat):
+    at = {
+        "a": "the fused last chunk's layers' output (loss_fn)",
+        "xs": "the cotangent of the backward's first MoE layer's sorted tokens",
+    }[anchor]
+    raise ValueError(f"{parts[a].name}: an FSDP tie anchors once, on {at}; the anchor was traced {hits} time(s)")
+  outs = [None] * len(parts)
+  outs[a] = outs_a
+  for (h, g), v in zip(where, jax.tree.unflatten(tdef, list(got))):
+    args[h][g] = v
+  for h, k in enumerate(hosted):
+    outs[k] = tuple(parts[k].body(*args[h]))
+  return outs
+
+
 def compose(mesh, parts, name, keep_barriers=False, compiler_options=None):
   """ONE shard_map and ONE jit running `parts` side by side.
 
@@ -3157,10 +4620,13 @@ def compose(mesh, parts, name, keep_barriers=False, compiler_options=None):
   `pin_compiler_options` -- so on TPU a pinned program is a top-level jit
   only: jax refuses to stage a jit with compiler options inside another jit
   or jax.make_jaxpr (trace it with `.trace(...)`, compile it with
-  `.lower(...)`).  `keep_barriers`: compile with those options whatever the
-  parts (a batch-split chunk's phases are optimization barriers too);
-  `compiler_options`: more of them, over those (a Lineage chunk's,
-  ds_ep_lineage.compiler_options).
+  `.lower(...)`).  A fused last chunk's part with an FSDP tie
+  (`Part.fsdp_tie`) ties the gathers of the parts beside it -- gather parts
+  only -- to its layers' output (`_tied_body`; "FSDP ties" above), and the
+  program compiles with those options too.  `keep_barriers`: compile with
+  those options whatever the parts (a batch-split chunk's phases are
+  optimization barriers too); `compiler_options`: more of them, over those
+  (a Lineage chunk's, ds_ep_lineage.compiler_options).
 
   A program with a `global_view` part (a Lineage chunk's F, B or A) is a
   mixed one: ONE jit at global view.  It calls every global_view part's body
@@ -3186,11 +4652,34 @@ def compose(mesh, parts, name, keep_barriers=False, compiler_options=None):
         f"{name}: an F&B pair folds in no gather, so it pins none "
         f"({[p.name for p in parts if p.pins]}: prefetch pins)"
     )
+  tie = any(p.fsdp_tie or p.combine_tie for p in parts)
+  if tie:
+    tied = [p.name for p in parts if p.fsdp_tie or p.combine_tie]
+    if not any(p.combine_tie for p in parts):
+      others = [p.name for p in parts if not p.fsdp_tie and not p.gathers]
+      if mixed or pins or len(tied) != 1 or others or len(tied) == len(parts):
+        raise ValueError(
+            f"{name}: an FSDP tie holds one fused last chunk's part (tied: {tied}) and the gather parts beside it, "
+            f"which it ties to its layers' output -- no global-view part, prefetch pin or part of another kind "
+            f"({others}), and one gather at least"
+        )
+    else:
+      others = [p.name for p in parts if not (p.fsdp_tie or p.combine_tie or p.gathers or p.name.startswith("_rs"))]
+      if mixed or pins or len(tied) != 1 or others or len(tied) == len(parts):
+        raise ValueError(
+            f"{name}: a combine tie holds one backward's part (tied: {tied}) and the gather and "
+            f"reduce-scatter parts beside it, which it ties to its first MoE layer's combine -- no global-view part, "
+            f"prefetch pin, other tie or part of another kind ({others}), and one collective at least"
+        )
 
   def body(*args):
-    if pins:
+    if pins or tie:
       starts = [sum(n_in[:k]) for k in range(len(parts))]
-      return _pinned_body(parts, [args[s : s + n] for s, n in zip(starts, n_in)])
+      spans = [args[s : s + n] for s, n in zip(starts, n_in)]
+      if pins:
+        return _pinned_body(parts, spans)
+      outs = _tied_body(parts, spans)
+      return tuple(o for k in order for o in outs[k])
     outs, i = [], 0
     for p, n in zip(parts, n_in):  # traced in the parts' order, whatever the outputs'
       f = p.body
@@ -3203,7 +4692,7 @@ def compose(mesh, parts, name, keep_barriers=False, compiler_options=None):
   donate = composed_donations(parts)
   cat = lambda field: tuple(x for p in parts for x in getattr(p, field))
   cat_out = lambda field: tuple(x for k in order for x in getattr(parts[k], field))
-  opts = pin_compiler_options(mesh) if pins or keep_barriers else None
+  opts = pin_compiler_options(mesh) if pins or tie or keep_barriers else None
   if compiler_options:
     opts = {**(opts or {}), **compiler_options}
   prog = (
@@ -3541,9 +5030,10 @@ class ChunkPrograms:
     # dense layers only (chunk 0's, a layer split's 0 there) has no MoE layer to split: it runs the plain path even
     # under batch split (no expert collective to hide behind the other half) -- an empty one with no residual for
     # its backward (its embedding's VJP reads the tokens alone), where the split path would save its output for
-    # nothing.
+    # nothing.  Under batch_split_mode 'stream' the chunk's fixed programs are the plain ones too: its stream programs
+    # are built apart (build_stream), and its backward stays the unsplit one's until they run it.
     self.empty = not self.n and not self.nd
-    self.split = scfg.batch_split and self.n > 0
+    self.split = scfg.batch_split and scfg.batch_split_mode == "intra" and self.n > 0
     if self.lineage and (self.counting or self.aux_seqs or self.mtp or not self.n):
       # ds_ep_lineage.Region hands back neither Lineage's expert counts nor its router logits (aux.group_sizes /
       # aux.logits would carry them), runs no MTP layer, and batch-splits MoE layers: say which of these it is
@@ -3578,6 +5068,15 @@ class ChunkPrograms:
     # shard_mode 'explicit'); the bodies read cspec.
     self.wspec = chunk_wc_specs(scfg, ch)
     self.gspec = acc_specs(scfg, ch)
+    # A first chunk's embedding table: its compute copy's (shape, dtype), what the gather's VJP reads of it
+    # (embed_grad) -- given statically, as a backward may hold the table in its storage layout instead (`part`'s
+    # table, ds_ep_pipeline --embed-bwd storage).
+    self.table_aval = None
+    if ch.first:
+      self.table_aval = (
+          chunk_shapes(scfg, ch)["token_embedder"]["embedding"],
+          leaf_dtype_tree(scfg, ch, "compute")["token_embedder"]["embedding"],
+      )
     # How the reduce-scatters read an accumulator and split their collectives
     # (_scatter_leaf): 'auto''s carries a leading partial axis, a
     # [1, *compute_local] block a device.
@@ -3591,13 +5090,15 @@ class ChunkPrograms:
     # The residuals a backward reads besides x: the inputs of its layers but
     # the first, dense and MoE (and chunk 0's first, its embedding); under
     # batch split only chunk 0's embedding, the backward recomputing the whole
-    # split chunk.
-    if scfg.batch_split:
+    # split chunk.  (Streamed whole microbatches, batch_split_mode 'stream', halve
+    # nothing: no even number of rows.)
+    if scfg.batch_split and scfg.batch_split_mode == "intra":
       n_dev = math.prod(mesh.shape[a] for a in FE)
       if mbs % n_dev or (mbs // n_dev) % 2:
         raise ValueError(
             f"batch_split runs each device's rows as two halves: a microbatch of {mbs} rows over "
             f"{n_dev} devices is {mbs / n_dev:g} a device, want an even number"
+            + (f" (cp={scfg.cp}: a row a chunk of seq / cp tokens, cp rows a sequence)" if scfg.cp > 1 else "")
         )
     n_res = (1 if ch.first else 0) if self.split else max(0, self.nd + self.n - (0 if ch.first else 1))
     self.n_res = n_res
@@ -3612,6 +5113,8 @@ class ChunkPrograms:
     )
     self._parts, self._programs, self._stash = {}, {}, {}
     self._splits = {}  # per acc (build_split)
+    self._stream = {}  # build_stream's, per phase
+    self._stream_acc = None  # the stream backward's StreamAcc (batch_split_mode 'stream')
     self.stash_avals, self.stash_bytes = {}, {}  # per policy (build_stash)
     loss_spec = P(FE)
     self.loss_spec = loss_spec
@@ -3665,20 +5168,23 @@ class ChunkPrograms:
         h = dense_layer_fwd(wl, h, scfg)
       return h
 
-    def split_run(wl, h, seed, stacked=None, wd=()):
+    def split_run(wl, h, seed, stacked=None, wd=(), halves=False):
       """The chunk's dense layers `wd` over all of h, then its MoE layers
       `wl` (one tree each) over h's rows on this device as two halves
-      (split_layers), each layer's halves routed with keys of their own."""
+      (split_layers), each layer's halves routed with keys of their own ->
+      the halves' outputs concatenated (with `halves` the pair)."""
       h = dense_run(wd, h)
       keys = [tuple(jax.random.fold_in(_layer_key(lid, seed), i) for i in (0, 1)) for lid in layer_ids]
       half = h.shape[0] // 2
       ya, yb = split_layers(wl, h[:half], h[half:], keys, scfg, stacked)
-      return jnp.concatenate([ya, yb], axis=0)
+      return (ya, yb) if halves else jnp.concatenate([ya, yb], axis=0)
 
-    def run_layers(w, h, seed, save, remat=False, counts=False):
+    def run_layers(w, h, seed, save, remat=False, counts=False, halves=False):
       """The chunk's dense layers, then its MoE layers, over h -> (the chunk's
       output, each layer's input if `save`, and with `counts` the expert
-      counts of its MoE layers, in order)."""
+      counts of its MoE layers, in order).  `halves`, under batch split: the
+      output as its two halves (ya, yb), not concatenated -- a tied fused last
+      chunk's anchor (loss_fn)."""
       # Under stacked reads a layer's slices are taken inside the (remat)
       # function, which gets the stacked tree: its expert slices are then
       # never read (megablox reads the stacked leaves), and XLA drops them --
@@ -3688,13 +5194,13 @@ class ChunkPrograms:
         if stacked_reads:
 
           def f(wls, h, wd):
-            return split_run([_take(wls, l) for l in range(self.n)], h, seed, experts_of(wls), wd)
+            return split_run([_take(wls, l) for l in range(self.n)], h, seed, experts_of(wls), wd, halves)
 
           args = (w["layers"], h, wd)
         else:
 
           def f(wl, h, wd):
-            return split_run(wl, h, seed, wd=wd)
+            return split_run(wl, h, seed, wd=wd, halves=halves)
 
           args = ([layer_weights(w["layers"], l, ch.kinds) for l in range(self.n)], h, wd)
         if remat:
@@ -3781,7 +5287,8 @@ class ChunkPrograms:
       def new_acc(dw):
         return jax.tree.map(lambda d: lift(d.dense(acc_dt) if isinstance(d, TableRows) else d).astype(acc_dt), dw)
 
-    # In-place dW accumulation (gmm_impl 'tokamax', `_DW0`): a backward that
+    # In-place dW accumulation (gmm_impl 'tokamax', or 'megablox' under
+    # StageConfig.megablox_inplace; `_DW0`): a backward that
     # accumulates hands the accumulator's routed-expert blocks to the layers'
     # grouped matmuls, whose dW kernels add into them -- so those leaves of its
     # dW already hold the accumulator's value and are not added again.  Where
@@ -3795,9 +5302,10 @@ class ChunkPrograms:
     # aliased outputs land on views into the stack, inf / garbage even without
     # donation (gpu_port_test.InplaceDwStacked holds the minimal case and pins the guard).
     saved_chunk = scfg.save_residuals and not ch.last
+    # gmm_impl 'megablox' (StageConfig.megablox_inplace): tgmm's existing_out, the accumulator's dtype only
+    megablox_inplace = scfg.megablox_inplace
     inplace_dw = (
-        scfg.gmm_impl == "tokamax"
-        and scfg.inplace_dw
+        (scfg.gmm_impl == "tokamax" and scfg.inplace_dw or megablox_inplace)
         and scfg.shard_mode == "auto"
         and (bool(ch.kinds) or self.n == 1)
         and scfg.grad_reduce == "step"
@@ -3806,7 +5314,8 @@ class ChunkPrograms:
         and (
             jnp.dtype(acc_dt) == jnp.dtype(cfg.dtype)
             or (
-                scfg.inplace_dw_any_dtype
+                not megablox_inplace
+                and scfg.inplace_dw_any_dtype
                 and not stacked_reads
                 and not ch.last
                 and (not self.split or scfg.split_dw == "acc")
@@ -3819,8 +5328,17 @@ class ChunkPrograms:
     # forward and in bwd_core_recompute; not in the last chunk's fused loss-and-backward.  Under batch split the
     # halves chain it (split_dw 'acc': mb0 hands its start on to mb1, whose accumulated value mb0's dW continues).
     acc_own = inplace_dw and jnp.dtype(acc_dt) != jnp.dtype(cfg.dtype)
-    self.inplace_dw = inplace_dw
+    self.inplace_dw, self._acc_own = inplace_dw, acc_own
     unlift = (lambda g: g[0]) if self._rs["lead"] else (lambda g: g)
+    if scfg.stream_split:
+      # how the stream backward accumulates (StreamAcc): new_acc, add_acc and add_acc_inplace below, a leaf at a time
+      self._stream_acc = StreamAcc(
+          new=lambda d: lift(d.dense(acc_dt) if isinstance(d, TableRows) else d).astype(acc_dt),
+          add=add_leaf,
+          put=lambda d: lift(d).astype(acc_dt),
+          start=lambda g: unlift(g)[0],
+          inplace=inplace_dw,
+      )
 
     def routed_path(path):
       keys = [getattr(k, "key", getattr(k, "idx", None)) for k in path]
@@ -4106,6 +5624,22 @@ class ChunkPrograms:
               _, vjp = jax.vjp(f_acc, wl_l, hs[self.nd + l], start)
               dwl, dy, dacc = vjp(dy)
               dws[l] = put_routed(dwl, dacc)
+            elif l == 0 and _FSDP_TIES.vals is not None and _FSDP_TIES.anchor == "xs":
+              # a combine tie (`_tied_body`, anchor 'xs'): the hosted collectives' inputs enter the first MoE
+              # layer's vjp as a primal, tied to its sorted tokens' cotangent (`_combine_anchor_xs`), and leave as
+              # their own cotangent
+              st_, box = _FSDP_TIES, [None, False]
+
+              def f_tied(wl_, h_, vals_, f=f):
+                box[0] = vals_
+                with _context(_COMBINE_BWD, box):
+                  return f(wl_, h_)
+
+              with _context(_DW0_LAYER, l):  # in-place dW accumulation (_DW0): this layer's blocks
+                _, vjp = jax.vjp(f_tied, layer_weights(w["layers"], l, ch.kinds), hs[self.nd + l], list(st_.vals))
+              dws[l], dy, tied = vjp(dy)
+              if box[1]:
+                st_.out, st_.hits = list(tied), st_.hits + 1
             else:
               with _context(_DW0_LAYER, l):  # in-place dW accumulation (_DW0): this layer's blocks
                 _, vjp = jax.vjp(f, layer_weights(w["layers"], l, ch.kinds), hs[self.nd + l])
@@ -4115,7 +5649,9 @@ class ChunkPrograms:
             dwd[l], dy = vjp(dy)
         dw = stack_dw(dws, dwd)
         if ch.first:
-          dw.update(embed_grad(w, x, dy, scfg))
+          # (the layers recompute from the embedding's output, a residual: the table is never read, and may come in
+          # its storage layout, `part`'s table)
+          dw.update(embed_grad(w, x, dy, scfg, table=self.table_aval))
           return None, dw
         return dy, dw
 
@@ -4162,15 +5698,21 @@ class ChunkPrograms:
 
       def loss_fn(w, x, tgt, tok, seed):
         h = embed(w, x, scfg) if ch.first else x
-        if self.counting:
+        # under batch split a tied program's anchor is the layers' two halves, concatenated after it (ds_ep "FSDP ties")
+        halves = self.split and _tie_anchors_here()
+        if self.counting:  # (never under batch split: refused above)
           y, _, counts = run_layers(w, h, seed, save=False, remat=scfg.remat_fused_last, counts=True)
         else:
-          (y, _), counts = run_layers(w, h, seed, save=False, remat=scfg.remat_fused_last), []
+          (y, _), counts = run_layers(w, h, seed, save=False, remat=scfg.remat_fused_last, halves=halves), []
+        # an FSDP tie's anchor (a tied program's trace only, `_tied_body`): the hosted gathers' inputs wait for y
+        y, tied = _tie_at_anchor(y)
+        if halves:
+          y = jnp.concatenate(y, axis=0)
         loss = head_loss(w, y, tgt, denom, scfg)
         if self.mtp:
           extra, cnt = mtp_loss(w, y, tok, tgt, mtp_denom, _layer_key(cfg.num_decoder_layers, seed), scfg, self.aux_seqs)
           loss, counts = loss + extra, counts + [cnt]
-        return loss, counts
+        return loss, (counts if tied is None else (counts, tied))
 
       def put_counts(dw, counts):
         """The routers' bias slots of the fused chunk's gradient <- its layers' expert counts (fp32)."""
@@ -4187,10 +5729,11 @@ class ChunkPrograms:
 
       def fb_core(w, x, tgt, tok, seed):
         if ch.first:
-          (loss, counts), dw = jax.value_and_grad(loss_fn, has_aux=True)(w, x, tgt, tok, seed)
+          (loss, aux), dw = jax.value_and_grad(loss_fn, has_aux=True)(w, x, tgt, tok, seed)
           dx = None
         else:
-          (loss, counts), (dw, dx) = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(w, x, tgt, tok, seed)
+          (loss, aux), (dw, dx) = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(w, x, tgt, tok, seed)
+        counts = _tied_aux(aux)  # (in a tied program's trace the aux also carries the tied inputs: _tied_body's)
         return dx, put_counts(dw, counts) if self.counting else dw, loss
 
       out_dx = () if ch.first else (act,)
@@ -4409,7 +5952,24 @@ class ChunkPrograms:
     )
 
   # ---------------------------------------------- parts and the composer
-  def part(self, kind, *, stash=None, acc=False, other=None, leaves=None, rs_self=None, self_leaves=None, pin=None):
+  def part(
+      self,
+      kind,
+      *,
+      stash=None,
+      acc=False,
+      other=None,
+      leaves=None,
+      rs_self=None,
+      self_leaves=None,
+      pin=None,
+      pieces=None,
+      tie=False,
+      table=None,
+      ctie=False,
+      phase=None,
+      role=None,
+  ):
     """One `Part` of this chunk's work on its stage (cached), for `compose`:
 
       'F'  forward           (w, x, seed) -> (y, res[, stash])
@@ -4425,7 +5985,20 @@ class ChunkPrograms:
            rs_self=n (with acc): the chunk's last backward with its own
            reduce-scatter, as bwda_reduce_self:
            (..., gacc, seed, n other sumsqs) -> (dx?, grads, stage sumsq)
+           table='storage': a first chunk's backward with its embedding
+           table in w in its storage layout (`wspec_of`), never read -- the
+           layers recompute from the embedding's output, and the gather's VJP
+           takes the compute copy's shape and dtype (embed_grad's table) --
+           so its visit need not gather it (ds_ep_pipeline --embed-bwd
+           storage); no stash, saved residuals, one-hot embedding or Lineage
+           ctie: a combine tie -- the gathers and reduce-scatters its program
+           hosts wait for its first MoE layer's combine (ds_ep_pipeline
+           --fsdp-combine-tie; `compose`, `_check_ctie`'s refusals); every
+           other kind refuses it
       'A'  fused last chunk  (w, x, tgt[, gacc, lacc], seed) -> (dx?, gacc, loss)
+           tie: an FSDP tie -- the gathers its program hosts wait for its
+           layers' output (ds_ep_pipeline --fsdp-tie gap; `compose`); every
+           other kind, and a chunk on Lineage's layers, refuses a tie
       'I'  a middle chunk's split backward, its input gradient (`build_split`):
            (w, x, res, dy, seed) -> (dx, crossing), feeding either W; acc:
            the accumulating trace's own I, where in-place dW cuts another
@@ -4438,8 +6011,19 @@ class ChunkPrograms:
            head, loss and input gradient, the weight gradients of its other
            leaves (gk, a tuple of them) -- (w, x, tgt[, tok][, gk, lacc],
            seed) -> (dx?, gk, loss, crossing)
+      'S'  a program of a stream of whole microbatches (batch_split_mode 'stream'; `build_stream`): `phase` 'F'
+           (the forward), `role` one of STREAM_ROLES -- init (w, x, refs, seeds) -> (cross, refs); big and small
+           (w, cross, x, refs, seeds) -> (y, cross, refs); epi (w, cross, refs, seeds) -> (y, refs); no other
+           option yet -- or 'B' (the backward), `role` STREAM_SOLO, one microbatch's backward as a run of one:
+           (w, dy, refs[, gacc], seeds) -> (dx?, gacc), acc as 'B''s, table 'storage' as 'B''s (StreamFamily)
       'G'  all-gather `leaves` of chunk `other`   (storage leaves,) -> (compute leaves,)
       'R'  reduce-scatter `leaves` of `other`     (gacc leaves,) -> (grads, sumsq)
+           pieces: the time-balanced plan's slices of those leaves (`Piece`s, ds_ep_pipeline --fsdp-pieces time),
+           as one host of the collective runs them -- a part of slices (`_slices_part`, its arguments
+           PieceRuns.groups'): 'G' (storage leaves[, staging buffers]) -> (compute leaves or staging buffers,);
+           'R' ([staging buffers,] gacc leaves it completes[, gacc leaves read only]) -> (grads or staging
+           buffers, sumsq), each output list in PieceRuns.out's order.  Pieces that cut no leaf: the part of
+           whole leaves.
 
     `stash` is a STASH_POLICIES name (None or 'none': recompute -- the bodies
     of the fixed programs); `acc` accumulates into a donated gacc (bwda /
@@ -4457,6 +6041,16 @@ class ChunkPrograms:
     folds in and the reduce-scatter of its rs_self backward run in shard_maps
     inside their bodies.
     """
+    if pieces:
+      runs = PieceRuns.of(pieces)
+      if kind not in ("G", "R"):
+        raise ValueError(f"pieces are a gather's or a reduce-scatter's ('G' / 'R'), not a {kind!r} part's")
+      if leaves is not None and tuple(leaves) != runs.leaves:
+        raise ValueError(f"a part of slices of leaves {list(leaves)} holds pieces of leaves {list(runs.leaves)}")
+      if runs.sliced:
+        pieces = tuple(sorted(pieces, key=lambda p: (p.leaf, p.index)))
+      else:  # every piece a whole leaf, or all the slices of one: the part of those whole leaves
+        leaves, pieces = runs.leaves, None
     stash = None if stash == "none" else stash
     key = (
         kind,
@@ -4467,12 +6061,216 @@ class ChunkPrograms:
         rs_self,
         None if self_leaves is None else tuple(self_leaves),
         tuple(map(tuple, pin)) if pin else None,
+        pieces or None,
+        bool(tie),
+        table,
+        bool(ctie),
+        phase,
+        role,
     )
     if key not in self._parts:
       self._parts[key] = self._make_part(*key)
     return self._parts[key]
 
-  def _make_part(self, kind, stash, acc, other, leaves, rs_self, self_leaves, pin=None):
+  def _slices_part(self, kind, other, runs):
+    """`part`'s 'G' / 'R' of one host's pieces of the time-balanced FSDP plan (ds_ep_pipeline --fsdp-pieces time), as
+    PieceRuns `runs`.  A run is a slice [start, stop) along a dimension neither the leaf's storage spec nor its
+    compute spec shards, so it is the same slice of every device's storage block, compute block and accumulator
+    block (one dimension later there under shard_mode 'auto': the leading partial axis), and a collective along the
+    sharded dimensions moves it as it would the whole leaf.
+
+      'G'  each run's slice of the storage shard, all-gathered (_gather_leaf, as the whole leaf), written into the
+           leaf's staging buffer in compute layout: a donated one an earlier host started (`cont`), else new zeros.
+           A leaf done here returns its whole compute copy, one continued later its buffer (ds_ep_pipeline keeps it
+           for the next host).  A whole leaf is gathered as by the part of whole leaves.
+      'R'  each run's slice of the accumulator leaf, reduce-scattered (_scatter_leaf, judged as the whole leaf:
+           per_axis's joint vocab leaves stay joint), its share of the stage sumsq, written into the leaf's staging
+           buffer in storage layout, as 'G''s.  The accumulator leaves of the runs that end their leaf are donated;
+           the others are read, for a later host.  One sumsq for all the runs, psum'd as the part of whole leaves'.
+
+    The slicing and the staging writes run under the collective's named scope (fsdp_all_gather /
+    fsdp_reduce_scatter), as the collectives do (_gather_leaf, _scatter_leaf): xprof's scopes count them FSDP
+    assembly.  Gathers are copies and the slices of a reduce-scatter are its elements, so a leaf assembled from its
+    runs is the whole leaf's gather or reduce-scatter, value for value; only the sumsq sums other partial sums."""
+    scfg, mesh = self.scfg, self.mesh
+    ns = lambda spec: NamedSharding(mesh, spec)
+    lv = lambda t: jax.tree.leaves(t, is_leaf=_is_spec)
+    sizes = {"fsdp": scfg.fsdp, "expert": scfg.ep}
+    mode = scfg.fsdp_collectives
+    shapes = jax.tree.leaves(chunk_shapes(scfg, other), is_leaf=_is_shape)
+    ss, cs, ws, gs = (
+        lv(f(other))
+        for f in (
+            chunk_storage_specs,
+            chunk_compute_specs,
+            lambda o: chunk_wc_specs(scfg, o),
+            lambda o: acc_specs(scfg, o),
+        )
+    )
+
+    def local(i, spec):  # leaf i's per-device block under `spec` (plain)
+      spec = tuple(spec) + (None,) * (len(shapes[i]) - len(spec))
+      return tuple(n // math.prod(sizes[a] for a in _axes_of(d)) for n, d in zip(shapes[i], spec))
+
+    groups = runs.groups(kind)
+    donate = tuple(k for k, (_, _, don) in enumerate(groups) if don)
+
+    def split(args):  # the arguments -> {what: {leaf: array}}
+      got = collections.defaultdict(dict)
+      for (what, ids, _), a in zip(groups, args):
+        got[what].update(zip(ids, a, strict=True))
+      return got
+
+    def staged(scope, got, i, x, dim, start, dtype, spec):  # x into leaf i's staging buffer
+      with jax.named_scope(scope):
+        buf = got["stage"][i] if i in runs.cont else jnp.zeros(local(i, spec), dtype)
+        return lax.dynamic_update_slice_in_dim(buf, x, start, axis=dim)
+
+    if kind == "G":
+      dts = leaf_dtypes(scfg, other, "compute")
+
+      def gather(*args):
+        got, out = split(args), {}
+        for i in runs.leaves:
+          x, r = got["storage"][i], runs.runs[i]
+          if r is not None:
+            with jax.named_scope("fsdp_all_gather"):
+              x = lax.slice_in_dim(x, r[1], r[2], axis=r[0])
+          x = _gather_leaf(x, ss[i], cs[i], dts[i], mode, self._ag)
+          out[i] = x if r is None else staged("fsdp_all_gather", got, i, x, r[0], r[1], dts[i], cs[i])
+        return ([out[i] for i in runs.out],)
+
+      spec = lambda what, i: ss[i] if what == "storage" else ws[i]
+      in_specs = tuple([spec(w, i) for i in ids] for w, ids, _ in groups)
+      return Part(
+          f"_ag{other.index}p{runs.tag}",
+          gather,
+          in_specs,
+          ([ws[i] for i in runs.out],),
+          tuple([ns(x) for x in sp] for sp in in_specs),
+          ([ns(ws[i]) for i in runs.out],),
+          donate=donate,
+          gathers=tuple((other.index, i) for i in runs.out),
+          runs=runs,
+      )
+
+    cnt = count_leaves(other)
+    lead, per_axis = self._rs["lead"], self._rs["per_axis"]
+
+    def reduce(*args):
+      got, out, sq = split(args), {}, []
+      for i in runs.leaves:
+        g, r = got["acc"][i], runs.runs[i]
+        dt = jnp.float32 if cnt[i] else scfg.rs_dtype
+        if r is not None:
+          with jax.named_scope("fsdp_reduce_scatter"):
+            g = lax.slice_in_dim(g, r[1], r[2], axis=r[0] + lead)
+        y = _scatter_leaf(g, ss[i], cs[i], dt, mode, lead, per_axis, whole=local(i, cs[i]))
+        sq.append(_leaf_sumsq(y, ss[i], sizes, cnt[i]))
+        out[i] = y if r is None else staged("fsdp_reduce_scatter", got, i, y, r[0], r[1], dt, ss[i])
+      return [out[i] for i in runs.out], _stage_sumsq(sq)
+
+    spec = lambda what, i: ss[i] if what == "stage" else gs[i]
+    in_specs = tuple([spec(w, i) for i in ids] for w, ids, _ in groups)
+    return Part(
+        f"_rs{other.index}p{runs.tag}",
+        reduce,
+        in_specs,
+        ([ss[i] for i in runs.out], P()),
+        tuple([ns(x) for x in sp] for sp in in_specs),
+        ([ns(ss[i]) for i in runs.out], ns(P())),
+        donate=donate,
+        runs=runs,
+    )
+
+  def wspec_of(self, table=None):
+    """(specs, shardings) of the weights a part of this chunk takes: the compute copy's (`wspec`), but under table
+    'storage' -- a first chunk's backward (`part`) -- the embedding table's in its storage layout."""
+    if table is None:
+      return self.wspec, self._w_sh
+    spec = dict(self.wspec, token_embedder={"embedding": chunk_storage_specs(self.ch)["token_embedder"]["embedding"]})
+    return spec, jax.tree.map(lambda sp: NamedSharding(self.mesh, sp), spec, is_leaf=_is_spec)
+
+  def _check_table(self, kind, stash):
+    """Refuse `part`'s table where a part cannot take the embedding table in its storage layout, naming why."""
+    ch, scfg = self.ch, self.scfg
+    why = [
+        w
+        for w, bad in (
+            (f"chunk {ch.index} holds no embedding table", not ch.first),
+            (f"a {kind!r} part (only a first chunk's backward, 'B', never reads the table)", kind != "B"),
+            (f"a stash backward (stash {stash!r}): its programs are not covered", stash is not None),
+            (
+                "saved residuals (save_residuals): the backward rebuilds the forward's VJP from the embedding "
+                "(primals_of), which reads the table",
+                scfg.save_residuals,
+            ),
+            ("the one-hot embedding (iota_embed): its VJP traces the table", scfg.iota_embed),
+            ("a chunk on Lineage's layers: global-view programs of the compute copy", self.lineage),
+        )
+        if bad
+    ]
+    if why:
+      what = "table 'storage' (the embedding table read in place by a first chunk's backward): "
+      raise ValueError(what + "; ".join(why))
+
+  def _make_part(
+      self,
+      kind,
+      stash,
+      acc,
+      other,
+      leaves,
+      rs_self,
+      self_leaves,
+      pin=None,
+      pieces=None,
+      tie=False,
+      table=None,
+      ctie=False,
+      phase=None,
+      role=None,
+  ):
+    if kind == "S":
+      given = [
+          n
+          for n, v in (
+              ("stash", stash),
+              ("other", other),
+              ("leaves", leaves),
+              ("rs_self", rs_self),
+              ("self_leaves", self_leaves),
+              ("pin", pin),
+              ("pieces", pieces),
+              ("tie", tie),
+              ("ctie", ctie),
+          )
+          if v
+      ]
+      if given:
+        raise ValueError(f"a stream part ('S') takes phase and role, and the backward's acc and table, not {given}")
+      return self._stream_part(phase, role, acc, table)
+    if phase is not None or role is not None:
+      raise ValueError(f"phase and role name a stream part's program ('S'), not a {kind!r} part's")
+    if table not in (None, "storage"):
+      raise ValueError(f"table: 'storage' or None, got {table!r}")
+    if table is not None:
+      self._check_table(kind, stash)
+    if tie and kind != "A":
+      raise ValueError(
+          f"an FSDP tie anchors on the fused last chunk's layers' output ('A': the head's stretch follows), not "
+          f"on a {kind!r} part"
+      )
+    if ctie and kind != "B":
+      raise ValueError(f"a combine tie anchors on a backward's first MoE layer ('B'), not on a {kind!r} part")
+    if tie and self.lineage:
+      raise ValueError(
+          f"chunk {self.ch.index}: an FSDP tie anchors on the output of ds_ep's own layers (loss_fn), and a "
+          "batch-split chunk on Lineage's layers (batch_split_impl 'lineage') runs them in Lineage's region, a "
+          "global-view program: no tie (ds_ep_pipeline --fsdp-tie off)"
+      )
+    if pieces:
+      return self._slices_part(kind, other, PieceRuns.of(pieces))
     if pin and self.lineage:
       raise ValueError(
           f"chunk {self.ch.index}: prefetch pins tie points of ds_ep's own layers (hn / xs / y), and a "
@@ -4550,7 +6348,15 @@ class ChunkPrograms:
       x_don = () if first else (1,)
       if not acc:
         return Part(
-            f"fb_c{c}", self._fb_body, in_specs + (P(),), out, in_sh + (ns(P()),), out_sh, x_don, global_view=self.lineage
+            f"fb_c{c}",
+            self._fb_body,
+            in_specs + (P(),),
+            out,
+            in_sh + (ns(P()),),
+            out_sh,
+            x_don,
+            global_view=self.lineage,
+            fsdp_tie=tie,
         )
       return Part(
           f"fba_c{c}",
@@ -4561,6 +6367,7 @@ class ChunkPrograms:
           out_sh,
           x_don + (3 + nt, 4 + nt),
           global_view=self.lineage,
+          fsdp_tie=tie,
       )
     if kind in ("I", "W", "AI"):
       extra = [n for n, v in (("other", other), ("leaves", leaves), ("self_leaves", self_leaves)) if v is not None]
@@ -4646,9 +6453,12 @@ class ChunkPrograms:
     if kind != "B":
       raise ValueError(f"unknown part kind {kind!r}")
     core = self._bwd_core if st is None else st.bwd_core
+    if ctie:
+      self._check_ctie(st, pin, rs_self)
     k = 4 + len(st_in)  # w, x, res, [stash,] dy
-    in_specs = (self.wspec, self._x_spec, self.res_spec) + st_in + (act,)
-    in_sh = (self._w_sh, ns(self._x_spec), tuple(ns(r) for r in self.res_spec)) + st_sh + (ns(act),)
+    ws, ws_sh = self.wspec_of(table)  # (table 'storage': the embedding table in its storage layout)
+    in_specs = (ws, self._x_spec, self.res_spec) + st_in + (act,)
+    in_sh = (ws_sh, ns(self._x_spec), tuple(ns(r) for r in self.res_spec)) + st_sh + (ns(act),)
     # the saved set, the stash and dy (but chunk 0's): what a forward returns too, arrays of its outputs' shapes
     # (Part.fwd_like; gacc, where the part takes one, is donated after them)
     donate = ((2,) if scfg.save_residuals else ()) + tuple(range(3, k - 1)) + (() if first else (k - 1,))
@@ -4673,6 +6483,7 @@ class ChunkPrograms:
           global_view=self.lineage,
           backward=True,
           fwd_like=donate,
+          combine_tie=bool(ctie),
       )
     acc_core = self._bwd_acc if st is None else None
 
@@ -4701,6 +6512,7 @@ class ChunkPrograms:
           global_view=self.lineage,
           backward=True,
           fwd_like=donate,
+          combine_tie=bool(ctie),
       )
     ss, cs = chunk_storage_specs(ch), chunk_compute_specs(ch)
     if not self.lineage:
@@ -4737,6 +6549,26 @@ class ChunkPrograms:
         backward=True,
         fwd_like=donate,
     )
+
+  def _check_ctie(self, st, pin, rs_self=None):
+    """`part`'s refusals of a combine tie (ctie): a remat backward of an unsplit chunk on ds_ep's own layers with an
+    MoE layer, whose first MoE layer holds the anchor (`_combine_anchor_xs`) -- not a stash part, a backward folding
+    its own reduce-scatter (rs_self), saved residuals (no recompute to anchor in), a counting or own-accumulator
+    backward (their vjps are other branches), batch split or Lineage's layers."""
+    bad = (
+        (["a stash part"] if st is not None else [])
+        + (["prefetch pins"] if pin else [])
+        + (["rs_self (its own reduce-scatter)"] if rs_self is not None else [])
+        + (["Lineage's layers"] if self.lineage else [])
+        + (["batch split"] if self.split else [])
+        + (["no MoE layer"] if not self.n else [])
+        + (["saved residuals"] if self.scfg.save_residuals else [])
+        + (["the routed bias's counts"] if self.counting else [])
+        # (a Lineage chunk has no _acc_own: its __init__ returns before the accumulator's plan)
+        + (["an accumulator of its own dtype (tokamax_gmm's dw32)"] if getattr(self, "_acc_own", False) else [])
+    )
+    if bad:
+      raise ValueError(f"chunk {self.ch.index}: a combine tie cannot anchor with: " + "; ".join(bad))
 
   def _split_part(self, kind, stash, acc, *, rs_self=None, extra=()):
     """`_make_part`'s 'I' and 'W': the halves of `build_split(acc)` as parts.  I evaluates the split's I jaxpr on
@@ -4949,8 +6781,10 @@ class ChunkPrograms:
     """
     if desc not in self._programs and self._is_bwd_reduce(desc) and not self.lineage:
       (_, b), (_, r) = desc
-      r = dict(r)
-      self._programs[desc] = self.bwd_reduce(r["other"], accumulate=dict(b).get("acc", False), leaves=r.get("leaves"))
+      b, r = dict(b), dict(r)
+      self._programs[desc] = self.bwd_reduce(
+          r["other"], accumulate=b.get("acc", False), leaves=r.get("leaves"), table=b.get("table")
+      )
     if desc not in self._programs:
       parts = []
       for kind, kw in desc:
@@ -4971,12 +6805,13 @@ class ChunkPrograms:
 
   @staticmethod
   def _is_bwd_reduce(desc):
-    """Is `desc` a remat backward of this chunk (bwd / bwda) + a reduce-scatter?"""
+    """Is `desc` a remat backward of this chunk (bwd / bwda; a first chunk's with its table in its storage layout too)
+    + a reduce-scatter?"""
     return (
         len(desc) == 2
         and desc[0][0] == "B"
         and desc[1][0] == "R"
-        and {k for k, _ in desc[0][1]} <= {"acc"}
+        and {k for k, _ in desc[0][1]} <= {"acc", "table"}
         and {k for k, _ in desc[1][1]} <= {"other", "leaves"}
     )
 
@@ -5164,6 +6999,382 @@ class ChunkPrograms:
     st.bwd = self.program((pdesc("B", stash=policy),))
     st.bwda = self.program((pdesc("B", stash=policy, acc=True),))
     return st
+
+  # ------------------------------------------------------------ stream
+  def _act_local(self):
+    """An activation's (shape, dtype) on one device: [rows a device, seq, emb] of the compute dtype."""
+    n_dev = math.prod(self.mesh.shape[a] for a in FE)
+    shape = self.act_aval.shape
+    return (shape[0] // n_dev, *shape[1:]), jnp.dtype(self.act_aval.dtype)
+
+  def _w_avals(self):
+    """The compute weights' abstract tree, with this chunk's shardings (as `_part_avals`' w)."""
+    mesh, scfg, ch = self.mesh, self.scfg, self.ch
+    return jax.tree.map(
+        lambda s, sp, d: jax.ShapeDtypeStruct(s, d, sharding=NamedSharding(mesh, sp)),
+        chunk_shapes(scfg, ch),
+        self.wspec,
+        leaf_dtype_tree(scfg, ch, "compute"),
+        is_leaf=_is_shape,
+    )
+
+  def build_stream(self, phase="F"):
+    """This chunk's StreamFamily of `phase` (cached), as a stream of whole microbatches runs it under batch_split_mode
+    'stream'.  'F', the forward: the segments (stream_fwd_list, their functions stream_fwd_fn), the role programs'
+    slots and what each takes and gives (stream_plan, stream_layout), and the partner state's layout at every kind
+    of cut from ONE eager jax.eval_shape of a reference run of 4 microbatches, here, as build_stash fixes its stash
+    (every later trace of a role's program only checks it hands on the same).  'B', the backward: its segments
+    (stream_bwd_list, stream_bwd_fn) as a run of one (stream_solo), each layer's just in time from the forward's
+    stash (the paired programs are not built yet).  A middle chunk's or chunk 0's (the fused last chunk's stream is
+    not built), with MoE layers and no dense one."""
+    if phase in self._stream:
+      return self._stream[phase]
+    ch, mesh, scfg, c = self.ch, self.mesh, self.scfg, self.ch.index
+    if phase not in ("F", "B"):
+      raise ValueError(f"chunk {c}: stream phase must be 'F' (the forward) or 'B' (the backward), got {phase!r}")
+    if not scfg.stream_split:
+      raise ValueError(f"chunk {c}: stream programs are batch_split_mode 'stream''s (got {scfg.batch_split_mode!r})")
+    if not self.n or self.nd:
+      raise ValueError(
+          f"chunk {c}: a stream zips MoE layers' segments, and this chunk holds {self.n} MoE and {self.nd} dense "
+          "layer(s): it runs its plain programs"
+      )
+    if ch.last:
+      raise ValueError(f"chunk {c} is the last: its forward and backward are one program, whose stream is not built")
+    if scfg.cp > 1:
+      for kind in set(ch.kinds):
+        got = [(e, n) for e, n, _ in qwen_cp_mixer({kind: None}, scfg)]
+        want = [(e, n) for e, n, _, _ in STREAM_CP_MIXERS[(kind, None if kind == "gdn" else scfg.cp_attn)]]
+        if got != want:
+          raise AssertionError(f"qwen_cp_mixer's {kind} segments {got} are not STREAM_CP_MIXERS' {want}")
+    act_local = self._act_local()
+    if phase == "B":
+      lst = stream_bwd_list(ch.kinds, ch.first, fns=stream_bwd_fn)
+      plan = stream_solo(lst)
+      roles = stream_layout(lst, plan)
+      ref_keys = tuple(k for _, k in roles[STREAM_SOLO].refs_in)
+      act_bytes = math.prod(act_local[0]) * act_local[1].itemsize
+      tok_bytes = act_local[0][0] * act_local[0][1] * 4
+      self._stream[phase] = StreamFamily(
+          phase=phase,
+          lst=lst,
+          plan=plan,
+          roles=roles,
+          wires={},
+          ref_keys=ref_keys,
+          cross_bytes={STREAM_SOLO: 0},
+          ref_bytes=sum(tok_bytes if k == ("tok",) else act_bytes for k in ref_keys),
+      )
+      return self._stream[phase]
+    lst = stream_fwd_list(ch.kinds, scfg.cp, scfg.cp_attn, ch.first, fns=stream_fwd_fn)
+    plan = stream_plan(lst, 4)
+    roles = stream_layout(lst, plan)
+    written = {k for s in lst.segs for k in s.writes}
+    ref_keys = tuple(("x", l) for l in range(self.n) if ("x", l) in written) + tuple(("h", l) for l in range(self.n))
+    act = self.act_spec
+    rec = []
+    sds = lambda shape, dt, spec: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))  # noqa: E731
+    x_av = (
+        sds(self.tok_aval.shape, jnp.int32, self.tok_spec)
+        if ch.first
+        else sds(self.act_aval.shape, self.act_aval.dtype, self.act_spec)
+    )
+    M = plan.n_micro
+    got = jax.eval_shape(
+        jax.shard_map(
+            self._stream_whole_body(lst, plan, roles, ref_keys, record=rec),
+            mesh=mesh,
+            in_specs=(self.wspec, (self._x_spec,) * M, (P(),) * M),
+            out_specs=((act,) * M, ((act,) * len(ref_keys),) * M),
+            check_vma=False,
+        ),
+        self._w_avals(),
+        (x_av,) * M,
+        (sds((), jnp.int32, P()),) * M,
+    )
+    del got
+    wires = {}
+    for role, wire in rec:
+      if wires.setdefault(role, wire) != wire:
+        raise AssertionError(f"chunk {c}: two {role} programs of the reference run hand on different state")
+    if wires["init"] != wires["small"]:
+      raise AssertionError(f"chunk {c}: init and small hand big different state: {wires['init']} | {wires['small']}")
+    self._stream[phase] = StreamFamily(
+        phase=phase,
+        lst=lst,
+        plan=plan,
+        roles=roles,
+        wires=wires,
+        ref_keys=ref_keys,
+        cross_bytes={role: (wires[role].nbytes if role in wires else 0) for role in STREAM_ROLES},
+        ref_bytes=len(ref_keys) * math.prod(act_local[0]) * act_local[1].itemsize,
+    )
+    return self._stream[phase]
+
+  def _stream_whole_body(self, lst, plan, roles, ref_keys, record=None):
+    """The body of a whole run of `plan` traced as one program, no cut: (w, xs, seeds) -> (each microbatch's exit,
+    each one's `ref_keys`), per device.  With `record` (a list), each program's partner state handed on at its cut,
+    (role, StreamWire), appended to it."""
+    scfg, ch = self.scfg, self.ch
+    act_local = self._act_local()
+
+    def body(w, xs, seeds):
+      ws = tuple(layer_weights(w["layers"], l, ch.kinds) for l in range(self.n))
+      M = plan.n_micro
+      states = {m: {} for m in range(M)}
+      envs = {m: StreamEnv(scfg, w, ws, ch.layers, seeds[m], f"mb{m % 2}") for m in range(M)}
+      for p in plan.programs:
+        if p.enters is not None:
+          states[p.enters][lst.entry[0]] = xs[p.enters]
+        run_slots(states, plan.slots[p.first : p.last + 1], lst, envs)
+        if record is not None and roles[p.role].cross_out:
+          record.append((p.role, StreamWire.of(states[p.enters], roles[p.role].cross_out, act_local)))
+      return (
+          tuple(states[m][lst.exit[0]] for m in range(M)),
+          tuple(tuple(states[m][k] for k in ref_keys) for m in range(M)),
+      )
+
+    return body
+
+  def stream_whole(self, n_micro=4):
+    """The stream family's run of `n_micro` microbatches (even, >= 2) traced as ONE program, with every slot's barrier
+    and no cut: (w, xs, seeds) -> (ys, refs), xs / ys / seeds a tuple a microbatch, refs one tuple a microbatch of
+    StreamFamily.ref_keys -- what the role programs of the run, one after another, must give bit for bit."""
+    fam = self.build_stream()
+    plan = stream_plan(fam.lst, n_micro)
+    body = self._stream_whole_body(fam.lst, plan, stream_layout(fam.lst, plan), fam.ref_keys)
+    ns = lambda spec: NamedSharding(self.mesh, spec)  # noqa: E731
+    act, M, R = self.act_spec, n_micro, len(fam.ref_keys)
+    return jax.jit(
+        _named(
+            jax.shard_map(
+                body,
+                mesh=self.mesh,
+                in_specs=(self.wspec, (self._x_spec,) * M, (P(),) * M),
+                out_specs=((act,) * M, ((act,) * R,) * M),
+                check_vma=False,
+            ),
+            f"sfwhole{M}_c{self.ch.index}",
+        ),
+        in_shardings=(self._w_sh, (ns(self._x_spec),) * M, (ns(P()),) * M),
+        out_shardings=((ns(act),) * M, ((ns(act),) * R,) * M),
+        compiler_options=self._copts,
+    )
+
+  def stream_avals(self, role, phase="F", acc=False):
+    """The abstract arguments of `part('S', phase=phase, role=role, acc=acc)`, in order (StreamFamily.args), with
+    this chunk's shardings: the compute weights, the partner state's flat tuple, the entering input (the forward's x,
+    chunk 0's tokens; the backward's dy), the refs read back (activations; the backward's chunk 0 tokens too), the
+    backward's accumulator (acc_dtype), the seeds."""
+    fam = self.build_stream(phase)
+    r, mesh = fam.roles[role], self.mesh
+    sds = lambda shape, dt, spec: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))  # noqa: E731
+    act = sds(self.act_aval.shape, self.act_aval.dtype, self.act_spec)
+    tok = sds(self.tok_aval.shape, jnp.int32, self.tok_spec)
+    out = [self._w_avals()]
+    if r.cross_in:
+      out.append(fam.wire_in(role).avals(mesh))
+    if r.x_in:
+      out.append(tok if self.ch.first and phase == "F" else act)
+    out.append(tuple(tok if k == ("tok",) else act for _, k in r.refs_in))
+    if acc:
+      out.append(
+          jax.tree.map(
+              lambda s, sp: sds(s, self.scfg.acc_dtype, sp), acc_shapes(self.scfg, self.ch), self.gspec, is_leaf=_is_shape
+          )
+      )
+    out.append((sds((), jnp.int32, P()),) * len(r.tags))
+    return tuple(out)
+
+  def _stream_part(self, phase, role, acc=False, table=None):
+    """`part('S', phase=, role=[, acc][, table])`: the stream family's program of `role` (StreamFamily's docstring),
+    named sf<role>_c<chunk> -- the backward's sb<role>_c<chunk>, sba<role>_c<chunk> accumulating."""
+    c = self.ch.index
+    if phase == "B":
+      return self._stream_bwd_part(role, acc, table)
+    if phase != "F":
+      raise ValueError(f"chunk {c}: stream phase must be 'F' (the forward) or 'B' (the backward), got {phase!r}")
+    given = [n for n, v in (("acc", acc), ("table", table)) if v]
+    if given:
+      raise ValueError(f"a forward stream part ('S', phase 'F') takes phase and role only, not {given}")
+    if role not in STREAM_ROLES:
+      raise ValueError(f"stream role must be one of {STREAM_ROLES}, got {role!r}")
+    fam = self.build_stream()
+    r = fam.roles[role]
+    ns = lambda spec: NamedSharding(self.mesh, spec)  # noqa: E731
+    act, scalar = self.act_spec, P()
+    wire_in, wire_out = fam.wire_in(role), fam.wires.get(role)
+    in_specs, out_specs = [self.wspec], []
+    if r.cross_in:
+      in_specs.append(wire_in.specs())
+    if r.x_in:
+      in_specs.append(self._x_spec)
+    in_specs += [(act,) * len(r.refs_in), (scalar,) * len(r.tags)]
+    if r.y_out:
+      out_specs.append(act)
+    if r.cross_out:
+      out_specs.append(wire_out.specs())
+    out_specs.append((act,) * len(r.refs_out))
+    sh = lambda specs: jax.tree.map(ns, specs, is_leaf=_is_spec)  # noqa: E731
+    return Part(
+        f"sf{role}_c{c}",
+        self._stream_role_body(fam, role),
+        tuple(in_specs),
+        tuple(out_specs),
+        sh(tuple(in_specs)),
+        sh(tuple(out_specs)),
+        donate=(1,) if r.cross_in else (),
+    )
+
+  def _stream_bwd_part(self, role, acc, table):
+    """`part('S', phase='B', role=STREAM_SOLO[, acc][, table])`: one microbatch's backward through the chunk as a run
+    of one (StreamFamily's docstring) -- the chunk's first gradient write (bwd's place) or, with acc, an accumulating
+    one (bwda's), its dy donated where its dx can take the buffer (not chunk 0's), the accumulator where it takes
+    one; table 'storage' as a 'B' part's (its embedding table in w in its storage layout, never read)."""
+    c = self.ch.index
+    if role != STREAM_SOLO:
+      raise ValueError(
+          f"chunk {c}: the stream backward's programs built are a run of one's ({STREAM_SOLO!r}), not {role!r}"
+      )
+    if table is not None:
+      if table != "storage":
+        raise ValueError(f"table: 'storage' or None, got {table!r}")
+      self._check_table("B", None)
+    fam = self.build_stream("B")
+    r = fam.roles[role]
+    ns = lambda spec: NamedSharding(self.mesh, spec)  # noqa: E731
+    ws, ws_sh = self.wspec_of(table)
+    refs = tuple(self.tok_spec if k == ("tok",) else self.act_spec for _, k in r.refs_in)
+    seeds = (P(),) * len(r.tags)
+    gacc, gacc_sh = ((self.gspec,), (self._g_sh,)) if acc else ((), ())
+    in_specs = (ws, self.act_spec, refs) + gacc + (seeds,)
+    in_sh = (ws_sh, ns(self.act_spec), tuple(map(ns, refs))) + gacc_sh + (tuple(map(ns, seeds)),)
+    dx = (self.act_spec,) if r.y_out else ()
+    dy_don = (1,) if r.y_out else ()
+    return Part(
+        f"sb{'a' if acc else ''}{role}_c{c}",
+        self._stream_solo_body(fam, acc),
+        in_specs,
+        dx + (self.gspec,),
+        in_sh,
+        tuple(map(ns, dx)) + (self._g_sh,),
+        dy_don + ((3,) if acc else ()),
+        backward=True,
+        fwd_like=dy_don,
+    )
+
+  def _acc_paths(self):
+    """The accumulator's leaves' paths (tuples of keys), in its flattened order, and its treedef."""
+    flat, tdef = jax.tree_util.tree_flatten_with_path(self.gspec, is_leaf=_is_spec)
+    return tuple(tuple(k.key for k in path) for path, _ in flat), tdef
+
+  def _acc_tree(self, acc):
+    """`run_slots`' acc {leaf path: value} as the accumulator's tree: an error if a leaf is missing (no segment wrote
+    it) or one is not the accumulator's."""
+    paths, tdef = self._acc_paths()
+    missing, extra = [p for p in paths if p not in acc], set(acc) - set(paths)
+    if missing or extra:
+      raise ValueError(
+          f"chunk {self.ch.index}: the stream backward wrote no gradient for {missing} and gradients of no "
+          f"accumulator leaf for {sorted(extra)}"
+      )
+    return jax.tree.unflatten(tdef, [acc[p] for p in paths])
+
+  def _stream_solo_run(self, fam, w, dy, refs, seed, acc):
+    """One microbatch's backward through the chunk, the run of one's window (run_slots) on its dy and its refs (the
+    solo role's refs_in, in order), the weight gradients into `acc` (run_slots') -> its dx (None for chunk 0)."""
+    r, lst, ch = fam.roles[STREAM_SOLO], fam.lst, self.ch
+    ws = tuple(layer_weights(w["layers"], l, ch.kinds) for l in range(self.n))
+    states = {"one": {r.x_in[0]: dy}}
+    for (who, k), v in zip(r.refs_in, refs, strict=True):
+      states[who][k] = v
+    ((who, tag),) = r.tags
+    envs = {who: StreamEnv(self.scfg, w, ws, ch.layers, seed, tag, self._stream_acc, self.table_aval)}
+    run_slots(states, r.window, lst, envs, acc=acc)
+    return states["one"][r.y_out[0]] if r.y_out else None
+
+  def _stream_solo_body(self, fam, acc):
+    """The per-device body of the backward's run of one: (w, dy, refs[, gacc], seeds) -> (dx?, gacc), the accumulator
+    started from none (each leaf's first write: bwd's new_acc) or from gacc (add_acc, in place where inplace_dw)."""
+    paths, _ = self._acc_paths()
+
+    def body(w, dy, refs, *rest):
+      box = dict(zip(paths, jax.tree.leaves(rest[0]), strict=True)) if acc else {}
+      (seed,) = rest[-1]
+      dx = self._stream_solo_run(fam, w, dy, refs, seed, box)
+      return (() if dx is None else (dx,)) + (self._acc_tree(box),)
+
+    return body
+
+  def stream_solos(self, n_micro):
+    """`n_micro` microbatches' backwards through the chunk, each the run of one's (part('S', phase='B',
+    role=STREAM_SOLO)), one after another in ONE program, the weight gradients accumulated in microbatch order from
+    none: (w, dys, refs, seeds) -> (dxs, gacc), dys / dxs / seeds a tuple a microbatch (no dxs for chunk 0), refs one
+    tuple a microbatch of the solo role's refs_in -- what the solo programs, the first a bwd's and the rest
+    accumulating ones, give bit for bit one after another."""
+    fam = self.build_stream("B")
+    r, M = fam.roles[STREAM_SOLO], n_micro
+    ns = lambda spec: NamedSharding(self.mesh, spec)  # noqa: E731
+    act, refs = self.act_spec, tuple(self.tok_spec if k == ("tok",) else self.act_spec for _, k in r.refs_in)
+    dxs = (act,) * M if r.y_out else ()
+
+    def body(w, dys, refs_m, seeds):
+      box, out = {}, []
+      for m in range(M):
+        out.append(self._stream_solo_run(fam, w, dys[m], refs_m[m], seeds[m], box))
+      return (tuple(out) if r.y_out else ()), self._acc_tree(box)
+
+    return jax.jit(
+        _named(
+            jax.shard_map(
+                body,
+                mesh=self.mesh,
+                in_specs=(self.wspec, (act,) * M, (refs,) * M, (P(),) * M),
+                out_specs=(dxs, self.gspec),
+                check_vma=False,
+            ),
+            f"sbsolos{M}_c{self.ch.index}",
+        ),
+        in_shardings=(self._w_sh, (ns(act),) * M, (tuple(map(ns, refs)),) * M, (ns(P()),) * M),
+        out_shardings=(tuple(map(ns, dxs)), self._g_sh),
+        compiler_options=self._copts,
+    )
+
+  def _stream_role_body(self, fam, role):
+    """The per-device body of `role`'s program: the partner state from its flat argument, the entering microbatch's
+    input, the refs read back, then its window of slots (run_slots), then the leaving microbatch's output, the
+    partner state handed on (which must be the reference run's) and the refs to file."""
+    r, lst, scfg, ch = fam.roles[role], fam.lst, self.scfg, self.ch
+    wire_in, wire_out = fam.wire_in(role), fam.wires.get(role)
+    act_local = self._act_local()
+
+    def body(w, *args):
+      args = list(args)
+      cross = args.pop(0) if r.cross_in else None
+      x = args.pop(0) if r.x_in else None
+      refs, seeds = args
+      ws = tuple(layer_weights(w["layers"], l, ch.kinds) for l in range(self.n))
+      states = {who: {} for who in r.who}
+      if cross is not None:
+        states["out"].update(wire_in.unflatten(cross))
+      if x is not None:
+        states["in"][r.x_in[0]] = x
+      for (who, k), v in zip(r.refs_in, refs, strict=True):
+        states[who][k] = v
+      envs = {who: StreamEnv(scfg, w, ws, ch.layers, seed, tag) for (who, tag), seed in zip(r.tags, seeds, strict=True)}
+      run_slots(states, r.window, lst, envs)
+      outs = []
+      if r.y_out:
+        outs.append(states["out"][r.y_out[0]])
+      if r.cross_out:
+        got = StreamWire.of(states["in"], r.cross_out, act_local)
+        if got != wire_out:
+          raise ValueError(f"chunk {ch.index}: the {role} program hands on {got}, not the reference run's {wire_out}")
+        outs.append(wire_out.flatten(states["in"]))
+      outs.append(tuple(states[who][k] for who, k in r.refs_out))
+      return tuple(outs)
+
+    return body
 
   # ------------------------------------------------------- split backward
   def _part_avals(self, kind, acc=False):
@@ -5563,11 +7774,16 @@ class ChunkPrograms:
         compiler_options=self._copts,
     )
 
-  def bwd_reduce(self, other: ChunkSpec, accumulate: bool, leaves=None):
+  def bwd_reduce(self, other: ChunkSpec, accumulate: bool, leaves=None, table=None):
     """bwd / bwda with (a subset of) another chunk's once-per-step gradient
     reduce-scatter folded in:  (..., gacc_leaves_other) ->
-    (..., grads_leaves_other, sumsq_of_those).  A Lineage chunk's is
+    (..., grads_leaves_other, sumsq_of_those).  `table`: `part`'s (a first
+    chunk's embedding table in its storage layout).  A Lineage chunk's is
     composed of the same parts, B + R (`program`)."""
+    if table not in (None, "storage"):
+      raise ValueError(f"table: 'storage' or None, got {table!r}")
+    if table is not None:
+      self._check_table("B", None)  # `part`'s refusals of a table
     if self.lineage:
       return self.program(
           (pdesc("B", acc=accumulate), pdesc("R", other=other, leaves=None if leaves is None else tuple(leaves)))
@@ -5585,6 +7801,7 @@ class ChunkPrograms:
     bwd_core, new_acc, add_acc = self._bwd_core, self._new_acc, self._add_acc
     first = ch.first
     act = self.act_spec
+    ws, ws_sh = self.wspec_of(table)
 
     ok = [count_leaves(other)[i] for i in idx]
 
@@ -5604,9 +7821,9 @@ class ChunkPrograms:
           acc = add_acc(gacc, dw)
         return (*(() if first else (dx,)), acc, g, sq)
 
-      in_specs = (self.wspec, self._x_spec, self.res_spec, act, self.gspec, P(), og)
+      in_specs = (ws, self._x_spec, self.res_spec, act, self.gspec, P(), og)
       in_sh = (
-          self._w_sh,
+          ws_sh,
           ns(self._x_spec),
           tuple(ns(r) for r in self.res_spec),
           ns(act),
@@ -5622,8 +7839,8 @@ class ChunkPrograms:
         g, sq = reduce(go)
         return (*(() if first else (dx,)), new_acc(dw), g, sq)
 
-      in_specs = (self.wspec, self._x_spec, self.res_spec, act, P(), og)
-      in_sh = (self._w_sh, ns(self._x_spec), tuple(ns(r) for r in self.res_spec), ns(act), ns(P()), [ns(x) for x in og])
+      in_specs = (ws, self._x_spec, self.res_spec, act, P(), og)
+      in_sh = (ws_sh, ns(self._x_spec), tuple(ns(r) for r in self.res_spec), ns(act), ns(P()), [ns(x) for x in og])
       donate = (() if first else (3,)) + (5,) + ((2,) if self.scfg.save_residuals else ())
     out_specs = (*(() if first else (act,)), self.gspec, os_, P())
     out_sh = (*(() if first else (ns(act),)), self._g_sh, [ns(x) for x in os_], ns(P()))
@@ -5790,13 +8007,17 @@ def _rs_joint_only(shape, dim, storage_spec, compute_spec):
 
 
 @jax.named_scope("fsdp_reduce_scatter")
-def _scatter_leaf(g, storage_spec, compute_spec, dtype, mode="xla", lead=True, per_axis=False):
+def _scatter_leaf(g, storage_spec, compute_spec, dtype, mode="xla", lead=True, per_axis=False, whole=None):
   """Per-device partial [1, *compute_local] -> summed storage-local shard
   (`lead` False: the partial is [*compute_local], a device's block of an
   unreduced-typed accumulator).  `per_axis` (StageConfig.rs_axes 'each'): a
   dimension stored over both mesh axes reduce-scatters one axis at a time,
-  but for the vocab leaves (_rs_joint_only)."""
+  but for the vocab leaves (_rs_joint_only) -- judged on g's own shape, or
+  on `whole` where given: the compute-local shape of the leaf `g` is a slice
+  of (a part of slices, ChunkPrograms._slices_part, whose slices reduce as
+  their whole leaf does)."""
   g = (g[0] if lead else g).astype(dtype)
+  whole = g.shape if whole is None else whole
   pa = _partial_axes(compute_spec)
   done = set()
   for dim, (s, c) in enumerate(zip(storage_spec, compute_spec)):
@@ -5817,7 +8038,7 @@ def _scatter_leaf(g, storage_spec, compute_spec, dtype, mode="xla", lead=True, p
         y = _rs2(y, axes[1], dim + 1)
         y = _rs2(y, axes[0], dim)
         g = y.reshape(shp[:dim] + (n,) + shp[dim + 1 :])
-      elif per_axis and len(axes) > 1 and not _rs_joint_only(g.shape, dim, storage_spec, compute_spec):
+      elif per_axis and len(axes) > 1 and not _rs_joint_only(whole, dim, storage_spec, compute_spec):
         # One psum_scatter a mesh axis, the major one first: P(('fsdp',
         # 'expert')) tiles fsdp-major, so the first leaves each device the
         # block the second splits (why: StageConfig.rs_axes).
@@ -5859,6 +8080,477 @@ def leaf_groups(shapes_tree, n_groups, skip=()):
     groups[g].append(i)
     load[g] += sizes[i]
   return [tuple(sorted(g)) for g in groups if g]
+
+
+# ------------------------------------------------- time-balanced FSDP pieces (ds_ep_pipeline --fsdp-pieces time)
+# leaf_groups balances a collective's leaves by element count and never cuts one, so a chunk's biggest leaf -- the
+# 8192 x 248320 head or embedding table, a routed-expert stack -- lands whole in one host program.  XLA's schedule on
+# TPU7x hides about one window of FSDP collective time a host (the collective starts at the program's first EP
+# dispatch and is waited for some 4-8 ms later, before the expert gmms, whatever its size), so such a host exposes
+# everything past that window.  The time-balanced plan prices every leaf's collective (FsdpCostModel), cuts the leaves
+# that cost more than a host may carry along a dimension the collective does not touch, and packs the pieces so that
+# each host carries about the same time (fsdp_pieces).
+
+
+class Piece(collections.namedtuple("Piece", "leaf dim start stop index count")):
+  """One share of one leaf in a collective of the time-balanced FSDP plan (`fsdp_pieces`): leaf `leaf` of the chunk
+  (jax.tree.leaves order of its weights), its slice [start, stop) along dimension `dim` of its global shape -- a
+  dimension neither its storage spec nor its compute spec shards (`fsdp_slicing`), so the offsets are every device's
+  own and the collective, which runs along the dimensions sharded in storage and not in compute, never touches it --
+  or, `dim` None (start, stop None), the whole leaf.  Piece `index` of the leaf's `count` in this collective, numbered
+  in host order: index 0 in the earliest host program, index p the p-th slice.  A reduce-scatter piece of a leaf
+  slices its accumulator one dimension later (`acc_specs`' leading partial axis) and writes the same slice of the
+  storage leaf."""
+
+  __slots__ = ()
+
+  @property
+  def whole(self):
+    return self.dim is None
+
+  def label(self):
+    return f"{self.leaf}" if self.dim is None else f"{self.leaf}:{self.index}/{self.count}"
+
+
+# A part of slices' name: `_ag<chunk>p<n>` / `_rs<chunk>p<n>`, as a part of whole leaves is named after its first leaf
+# (`_ag<chunk>p<leaf>`, inside xprof_utils' program grammar), but with n = PIECE_TAG x (its first piece's leaf
+# + 1) + that piece's index: every host of a collective holds other pieces, so each one's name is its own, and none is
+# a leaf id (a chunk has fewer than PIECE_TAG leaves, a leaf fewer than PIECE_TAG pieces).
+PIECE_TAG = 1000
+
+
+@dataclasses.dataclass(frozen=True)
+class PieceRuns:
+  """One host's pieces of a collective of the time-balanced FSDP plan (`Piece`s, by leaf then index) as its part of
+  slices runs them (ChunkPrograms._slices_part, ds_ep_pipeline's step state): a leaf's consecutive slices in one host
+  merged into one run, one slice and one collective -- the whole leaf, if they are all of its slices.
+
+    leaves  the distinct leaf ids, sorted
+    runs    {leaf: (dim, start, stop)} of each run, None for a whole leaf
+    cont    the leaves whose run continues a staging buffer an earlier host started (it starts past slice 0): the part
+            takes the buffer, donated, and writes its run into it
+    done    the leaves whole once the part has run: whole leaves, and runs that end with their leaf's last slice
+    keep    the cut leaves a later host continues: an R part reads their accumulator, not donated
+    out     the part's outputs' order: `cont` first, so that jit hands each the buffer it donates (jit gives an output
+            the first donated argument of its shape and dtype: a new buffer of a twin leaf's shape, ahead of it, would
+            take it), then the others
+    tag     the part's name's number (PIECE_TAG)
+
+  A run starting at slice 0 that is not done starts its leaf's staging buffer: zeros, its run written into them."""
+
+  leaves: tuple
+  runs: dict = dataclasses.field(hash=False)
+  cont: tuple
+  done: tuple
+  keep: tuple
+  out: tuple
+  tag: int
+
+  @classmethod
+  def of(cls, pieces):
+    pieces = tuple(sorted(pieces, key=lambda p: (p.leaf, p.index)))
+    if not pieces:
+      raise ValueError("a part of slices holds one piece at least")
+    by = collections.defaultdict(list)
+    for p in pieces:
+      by[p.leaf].append(p)
+    runs, cont, done = {}, [], []
+    for leaf, ps in sorted(by.items()):
+      if any(p.whole for p in ps):
+        if len(ps) != 1:
+          raise ValueError(f"leaf {leaf}: a whole piece and slices of it in one host: {[p.label() for p in ps]}")
+        runs[leaf] = None
+        done.append(leaf)
+        continue
+      a, b = ps[0], ps[-1]
+      if (
+          any((q.dim, q.count, q.index, q.start) != (a.dim, a.count, p.index + 1, p.stop) for p, q in zip(ps, ps[1:]))
+          or not 0 <= a.index <= b.index < b.count
+      ):
+        raise ValueError(
+            f"leaf {leaf}: one host's slices of a leaf are consecutive slices of one count along one dimension "
+            f"(ds_ep_pipeline's contract), got {[p.label() + f'[{p.start}:{p.stop}]' for p in ps]}"
+        )
+      first, last = a.index == 0, b.index == b.count - 1
+      runs[leaf] = None if first and last else (a.dim, a.start, b.stop)
+      cont += [] if first else [leaf]
+      done += [leaf] if last else []
+    if max(by) >= PIECE_TAG or pieces[0].index >= PIECE_TAG:
+      raise ValueError(
+          f"a part of slices is named after its first piece, of a leaf and an index under {PIECE_TAG}: {pieces[0]}"
+      )
+    leaves = tuple(sorted(by))
+    return cls(
+        leaves,
+        runs,
+        tuple(cont),
+        tuple(done),
+        tuple(i for i in leaves if i not in done),
+        tuple(cont) + tuple(i for i in leaves if i not in cont),
+        PIECE_TAG * (pieces[0].leaf + 1) + pieces[0].index,
+    )
+
+  @property
+  def sliced(self):
+    """Does a run cut its leaf (else every piece is a whole leaf: a part of whole leaves would do)?"""
+    return any(r is not None for r in self.runs.values())
+
+  def groups(self, kind):
+    """The arguments of the part of slices of `kind` ('G' all-gather, 'R' reduce-scatter), in order -> [(what, leaf
+    ids, donated)]: 'storage' the leaves' storage shards, 'stage' the staging buffers of `cont` (a gather's in compute
+    layout, a reduce-scatter's in storage layout), 'acc' the accumulator's leaves (an R's: those it completes,
+    donated, then `keep`'s, read only).  A group with no leaf is left out."""
+    if kind == "G":
+      out = [("storage", self.leaves, False), ("stage", self.cont, True)]
+    else:
+      out = [("stage", self.cont, True), ("acc", self.done, True), ("acc", self.keep, False)]
+    return [g for g in out if g[1]]
+
+
+@dataclasses.dataclass(frozen=True)
+class FsdpCostModel:
+  """What an FSDP collective costs and how much of it one host program hides, for the time-balanced plan.
+
+    name        'tpu7x' (ms, measured), 'tpu7x-raw' (its refit on a trace's raw scale, below), or 'bytes' (MB a
+                device moves: no time, no window -- what a CPU plans with unless a model is asked for)
+    ag, rs      {(group devices, chips the group spans): GB/s} a device receives in an all-gather / sends in a
+                reduce-scatter, (n-1)/n of its compute-layout bytes of the leaf; a key not measured takes the nearest
+                one measured (`rate`)
+    fixed_ms    each collective's fixed cost, on top of its bytes (an estimate, not measured on its own)
+    windows     {host kind: ms} under McJAX, pathways_windows under the Pathways servers' compiler: how much FSDP
+                collective time one host program hides -- 'F' a forward, 'A' the fused last chunk, 'B' a backward
+                (also an I or a W, unmeasured) -- the window XLA's schedule leaves between a collective's start and
+                its done; None for the bytes model
+
+  TPU7x (FSDP_COST_TPU7X): TPU7x 2x2x1, jax 0.12.0.1, libtpu 0.0.50.1, the repository's libtpu flags, local Qwen3.8
+  runs of 4 layers (V=2, seq 4096, bf16 weights and reduce-scatters), each collective's start -> done + its
+  TensorCore wait (its end-to-end time) off the traces of 2026-12-04:
+    (2, 2)  an 'fsdp' pair across two chips (fsdp 2 x ep 2, --layout slices): a routed-expert gather, 536.9 MB
+            received a device, 13.2-13.6 ms in forwards (McJAX, Pathways), 11.5-12.2 in the fused last chunk; its
+            reduce-scatter 13.0-13.8 (McJAX), 13.3-14.1 (Pathways)
+    (4, 2)  a whole 4-device stage over two chips: the head's or the table's gather, 3051 MB received, 23.7-24.8 ms
+            (fsdp 2 x ep 2), 27.7 (fsdp 1 x ep 4); the head's reduce-scatter 28.6-28.9 (fsdp 2 x ep 2), 33.0
+            (fsdp 1 x ep 4)
+    (2, 1)  an 'fsdp' pair on one chip (one 8-device stage, fsdp 2 x ep 4, --layout fsdp_on_chip; Pathways): a
+            routed-expert gather 5.2-7.7 ms, its reduce-scatter 6.0-7.6 (both issued beside another: concurrent)
+    (8, 4)  that stage whole: the table's gather, 3560 MB received, 19.7 ms; the head's reduce-scatter 30.4
+  Windows: the window of a forward's FSDP collectives 6.0-6.7 ms under McJAX and 6.5 under Pathways (end-to-end less
+  the wait: 13.17-13.20 - 6.67-6.70), the fused last chunk's 4.6 (McJAX) and 4.5 (Pathways), a backward's 6.1-7.8
+  (McJAX) and 6.3 for its reduce-scatters (Pathways), each in a one-layer program: a host program hides about one
+  window a layer in all, however many collectives it carries (a two-layer forward of the fsdp 2 x ep 4 stage hid
+  about 22.8 ms of 32.5, a two-layer backward 13.2-19: more than two windows, so a window a layer errs low).
+
+  The refit (FSDP_COST_TPU7X_RAW, 'tpu7x-raw') puts the costs and the windows on one scale, a trace's raw time: a
+  collective costs its SparseCore op time and a window is the raw time a host program hides (its raw less its
+  exposure), and plans with two more fields:
+    tie_windows, pathways_tie_windows   {host kind: ms} where an FSDP tie widens the window (fsdp_tie 'gap', ds_ep
+                "FSDP ties": a tied fused last chunk's gather runs in its head's stretch), None where unmeasured (the
+                untied window is used).  A tie window is a program's, whatever its chunk's layers: the tie holds every
+                gather the program carries until all of its layers are done, so none of them widens it (the untied
+                windows are a layer's: Pipeline.fsdp_window)"""
+
+  name: str
+  ag: dict = dataclasses.field(default_factory=dict)
+  rs: dict = dataclasses.field(default_factory=dict)
+  fixed_ms: float = 0.0
+  windows: dict = None
+  pathways_windows: dict = None
+  tie_windows: dict = None
+  pathways_tie_windows: dict = None
+
+  @property
+  def timed(self):
+    return bool(self.ag)
+
+  def rate(self, kind, n, chips):
+    """(GB/s, the (devices, chips) key measured it) of a collective of `kind` ('G' all-gather, 'R' reduce-scatter)
+    over n devices spanning `chips` chips: the key's own, else the nearest measured one -- on one chip or across
+    chips as it is, then the nearest group size, then the nearest chip count (by ratio)."""
+    tab = self.ag if kind == "G" else self.rs
+    if (n, chips) in tab:
+      return tab[(n, chips)], (n, chips)
+    near = min(
+        tab,
+        key=lambda k: ((k[1] > 1) != (chips > 1), abs(math.log2(k[0] / n)), abs(math.log2(k[1] / max(chips, 1))), k),
+    )
+    return tab[near], near
+
+  def window(self, host_kind, pathways=False, kind="G", tied=False):
+    """The window (ms) a host program of `host_kind` ('F', 'A', 'B', 'I', 'W') hides of a collective of `kind` ('G'
+    all-gather, 'R' reduce-scatter), None without one: its tie window where `tied` (the program carries an FSDP tie:
+    its gathers) and the model measured one for the kind (`tie_window`: a program's), else the host kind's (a
+    layer's)."""
+    w = self.pathways_windows if pathways else self.windows
+    if not w:
+      return None
+    tw = self.tie_window(host_kind, pathways, kind) if tied else None
+    return w["B" if host_kind in ("I", "W") else host_kind] if tw is None else tw
+
+  def tie_window(self, host_kind, pathways=False, kind="G"):
+    """The window (ms) a tied program of `host_kind` hides of a collective of `kind` -- its gathers wait for every
+    layer of its chunk (fsdp_tie 'gap'), so it is one window a program -- where the model measured one, else None."""
+    tw = self.pathways_tie_windows if pathways else self.tie_windows
+    hk = "B" if host_kind in ("I", "W") else host_kind
+    return tw[hk] if kind == "G" and tw and hk in tw else None
+
+
+FSDP_COST_TPU7X = FsdpCostModel(
+    name="tpu7x",
+    ag={(2, 2): 41.0, (4, 2): 120.0, (2, 1): 85.0, (8, 4): 175.0},
+    rs={(2, 2): 40.5, (4, 2): 100.0, (2, 1): 80.0, (8, 4): 117.0},
+    fixed_ms=0.15,
+    windows={"F": 6.3, "A": 4.6, "B": 6.2},
+    pathways_windows={"F": 6.5, "A": 4.5, "B": 6.3},
+)
+# The refit on a trace's raw scale (FsdpCostModel: a collective's SparseCore op time; a window, the raw time a host
+# program hides), fitted to the per-host rows of the TPU7x runs at the 'tpu7x' plans (2026-12-05/06; two stages of
+# fsdp 2 x ep 2 at Qwen3.8's widths, unsplit and batch split -- ds_ep_qwen_test.FSDP_ARMS' fsdp2-ep2 and
+# fsdp2-ep2-split --, McJAX's offloaded stage and both Pathways stages, 150 gather and 43 reduce-scatter hosts):
+# raw = MB' / rate + a fixed cost a collective, MB' the (n-1)/n of its compute-layout MB a device moves.
+#   rates  gathers 46.0 GB/s over the 'fsdp' pair across chips (McJAX 44.8, Pathways 47.4), 138 over the stage's 4
+#          devices on 2 chips (130.8, 139.2); reduce-scatters 48.5 and 112 (rms 0.15 ms a host).  The one 8-device
+#          stage (fsdp2-ep4, Pathways): its on-chip pair's collectives run beside the stage-wide ones, which a raw
+#          time counts once -- 450 / 240 GB/s gathers / reduce-scatters on the pair, 215 / 124 over the stage, fitted
+#          the same way (rms 0.1 / 0.3 ms)
+#   fixed  0.1 ms a collective: 0.03-0.08 of raw, and as much again of exposure -- hosts of many small collectives
+#          expose 0.3-0.6 ms where their raw would hide
+#   windows (raw hidden a one-layer host program of fsdp2-ep2 -- one-layer chunks, unsplit, on 4-device stages --
+#          both clients): a forward's 4.7 (4.6 on hosts of routed slices alone, 4.8-5.1 on mixed ones); the fused
+#          last chunk's 4.45; a backward's 4.85 (its gathers 4.6-5.1 on Pathways' stage 0, its reduce-scatters as much
+#          on the first chunk's backwards).  Chunk 1's backwards hid 7.5-9.4 ms of the 'tpu7x' plan's reduce-scatters
+#          (3-5 pieces each); planned to a 7.5 ms window they took fewer, larger pieces and hid 4.9 (fsdp2-ep2 under
+#          Pathways without --rs-end all: 35.4 ms exposed against 16.2).  No other shape's windows are fitted: a chunk
+#          of more layers takes one a layer, as 'tpu7x' does, and batch split's hosts hid about twice these
+#          (fsdp2-ep2-split, Pathways: 8.9 the fused last chunk's, 10.6-11.3 a backward's)
+#   tie    a tied fused last chunk's program (fsdp_tie 'gap') under McJAX: 14.0 -- its gather issued after the
+#          forward's combine, its done after the head's 15.9 ms matmul, 16.1 ms later; a whole routed stack (11.9 ms
+#          raw) hid there in full, which is 0.85 x 14.0.  A program's, measured on one-layer chunks: the tie holds
+#          the gathers until every layer is done, so a chunk of more layers gets no more of it.  Not measured under
+#          Pathways: the untied window
+# Where the TPU7x runs measured them, its loads come within 0.1-0.3 ms of a host's raw time ('tpu7x': 0.6-2 ms over),
+# its exposures within 0.5 ms on forward and fused-last hosts of the pieces those runs packed.  What a host hides
+# depends on the mix of its collectives as well, which the model does not price: fsdp2-ep2's chunk 3 gather cut finer
+# to balance its hosts (one routed stack in 8, every host with slices of two stacks, 4.8 ms each) exposed 11.2 ms on
+# McJAX's stage 1 against the first cut's 8.0 (two quarters of routed stacks a host, 6.1 ms each; 2026-12-06) -- its
+# hosts hid 3.5 ms each, not 4.7 -- so an overloaded collective keeps its first cut.  Nor does it fill a gather's
+# latest hosts first: on fsdp1-ep4-split (McJAX) that left the high-water where it was (70.25 / 67.68 GiB) and cost
+# 4.9 ms a step, the synchronous stage 0's gathers moved to the end of their visits.  fsdp 1 x ep 4 stages (fsdp1-ep4,
+# unsplit and batch split) are slower and hide less of a single large reduce-scatter (3.0 ms) than this predicts.  On
+# the one 8-device stage of two-layer chunks (fsdp2-ep4, Pathways, 2026-12-06) its plan exposed more than 'tpu7x''s at
+# the same commit -- 23.4 against 18.9 ms of steady FSDP wait, 21.8% against 18.2% of the steady raw time: its finer
+# cut of chunk 1's head left hosts that hid 5.4-7.4 of their 10.3-11.0 ms where 'tpu7x''s pieces hid 9.5 of 11.0 --
+# and fsdp2-ep4's own measured windows give it the same plan: plan such a stage with 'tpu7x'.
+FSDP_COST_TPU7X_RAW = FsdpCostModel(
+    name="tpu7x-raw",
+    ag={(2, 2): 46.0, (4, 2): 138.0, (2, 1): 450.0, (8, 4): 215.0},
+    rs={(2, 2): 48.5, (4, 2): 112.0, (2, 1): 240.0, (8, 4): 124.0},
+    fixed_ms=0.1,
+    windows={"F": 4.7, "A": 4.45, "B": 4.85},
+    pathways_windows={"F": 4.7, "A": 4.45, "B": 4.85},
+    tie_windows={"A": 14.0},
+    pathways_tie_windows=None,
+)
+FSDP_COST_BYTES = FsdpCostModel(name="bytes")
+FSDP_COST_MODELS = {"tpu7x": FSDP_COST_TPU7X, "tpu7x-raw": FSDP_COST_TPU7X_RAW, "bytes": FSDP_COST_BYTES}
+# The device kinds whose stages plan with a measured model under --fsdp-cost-model auto (any other: bytes)
+FSDP_COST_KINDS = {"TPU7x": FSDP_COST_TPU7X}
+
+
+def fsdp_slicing(shape, storage_spec, compute_spec):
+  """(dim, extent, unit) a leaf of global `shape` may be cut along by the time-balanced plan: its outermost dimension
+  that neither spec shards and that holds two units or more -- a slice's offsets are then every device's own, and the
+  collective (along the dimensions sharded in storage and not in compute) never touches it -- in units of 128 on the
+  minor dimension and 16 on the second-minor (whole (16, 128) tiles of bf16), 1 elsewhere.  None where it has none (a
+  routed expert's expert axis is sharded in both: its slices would be offsets of each device's own experts)."""
+  rank = len(shape)
+  sp = tuple(storage_spec) + (None,) * (rank - len(storage_spec))
+  cp = tuple(compute_spec) + (None,) * (rank - len(compute_spec))
+  for d, n in enumerate(shape):
+    unit = 128 if d == rank - 1 else 16 if d == rank - 2 else 1
+    if not _axes_of(sp[d]) and not _axes_of(cp[d]) and n % unit == 0 and n // unit >= 2:
+      return d, n, unit
+  return None
+
+
+def fsdp_piece_counts(extent, unit):
+  """The piece counts k >= 2 that cut `extent` into k equal slices of whole units."""
+  return [k for k in range(2, extent // unit + 1) if extent % (k * unit) == 0]
+
+
+def fsdp_leaf_costs(scfg: StageConfig, ch: ChunkSpec, kind, model, chips_of=None, skip=()):
+  """Every leaf of chunk `ch` but `skip`'s (jax.tree.leaves order) as the time-balanced plan prices a collective of
+  `kind` ('G': its gather into the compute copy, compute dtype; 'R': its reduce-scatter out of the accumulator, rs_dtype
+  -- a count leaf's fp32) -> [(leaf id, cost, fsdp_slicing or None)].  A leaf with nothing to gather or reduce over (no
+  axis of its storage spec, of a size above one, missing from its compute spec) costs 0.  Under a timed `model` the cost
+  is the collective's ms: (n-1)/n of its compute-layout bytes a device, over model.rate of its group (n devices over
+  the mesh axes the collective runs along, `chips_of(axes)` chips), plus model.fixed_ms -- under gather_axes 'each' /
+  rs_axes 'each' one collective an axis, the minor first (approximately: the vocab leaves' reduce-scatters stay joint
+  there); under the bytes model the MB a device moves."""
+  shapes = jax.tree.leaves(chunk_shapes(scfg, ch), is_leaf=_is_shape)
+  ss = jax.tree.leaves(chunk_storage_specs(ch), is_leaf=_is_spec)
+  cs = jax.tree.leaves(chunk_compute_specs(ch), is_leaf=_is_spec)
+  cdt = leaf_dtypes(scfg, ch, "compute")
+  cnt = count_leaves(ch)
+  sizes = {"fsdp": scfg.fsdp, "expert": scfg.ep}
+  each = (scfg.gather_axes if kind == "G" else scfg.rs_axes) == "each"
+  skip = frozenset(skip)
+  out = []
+  for i, shape in enumerate(shapes):
+    if i in skip:
+      continue
+    sp = tuple(ss[i]) + (None,) * (len(shape) - len(ss[i]))
+    cp = tuple(cs[i]) + (None,) * (len(shape) - len(cs[i]))
+    local = [n // math.prod(sizes[a] for a in _axes_of(c)) for n, c in zip(shape, cp)]
+    item = jnp.dtype(cdt[i] if kind == "G" else (jnp.float32 if cnt[i] else scfg.rs_dtype)).itemsize
+    nbytes = math.prod(local) * item
+    axes = tuple(a for s_, c_ in zip(sp, cp) for a in _axes_of(s_) if a not in _axes_of(c_) and sizes[a] > 1)
+    n = math.prod(sizes[a] for a in axes)
+    cost = 0.0
+    if axes and not model.timed:
+      cost = (n - 1) / n * nbytes / 1e6
+    elif axes and each:
+      cur = nbytes / n
+      for a in reversed(axes):
+        cur *= sizes[a]
+        gbps, _ = model.rate(kind, sizes[a], chips_of((a,)))
+        cost += (sizes[a] - 1) / sizes[a] * cur / (gbps * 1e6) + model.fixed_ms
+    elif axes:
+      gbps, _ = model.rate(kind, n, chips_of(axes))
+      cost = (n - 1) / n * nbytes / (gbps * 1e6) + model.fixed_ms
+    out.append((i, cost, fsdp_slicing(shape, sp, cp)))
+  return out
+
+
+def fsdp_pieces(leaves, caps, fixed=0.0, rounds=12, step=0.85, sizes=None, zero_to="spread"):
+  """One collective of the time-balanced FSDP plan: `leaves` ([(leaf id, cost, slicing)], fsdp_leaf_costs') cut into
+  pieces and packed into len(caps) hosts, host h to carry at most about caps[h] (the margin times its window, in the
+  cost's unit; None for every host: no window, the bytes model) -> (per host a tuple of (Piece, cost), per host its
+  load).  `zero_to` says where the leaves with nothing to move go -- 'spread', by `sizes` ({leaf id: its size},
+  element counts as leaf_groups weighs them; a leaf left out counts 1), or 'last', into the last host.
+
+  A threshold u starts at the least cap (no window: total / hosts, so the hosts carry equal bytes); a leaf costing more
+  than u is cut along its slicing into the fewest equal slices of whole units (fsdp_piece_counts) that each cost at
+  most u -- each piece its share of the leaf's cost less `fixed`, plus `fixed` -- or, if none is fine enough, the
+  finest; the rest stay whole.  Over one host nothing is cut: it would run every slice of a leaf as one collective.
+  The pieces go largest first, each into the host it loads least relative to its cap (cost alone without caps; the
+  earliest host on a tie), a leaf's first min(k, hosts) pieces onto as many hosts and none onto a host that holds
+  ceil(k / hosts) of them: a leaf cut k ways sits on min(k, hosts) hosts, on none more than ceil(k / hosts) times.
+  Where a host ends over its cap though the total fits under the caps, u steps down (x `step`) to the next threshold
+  that cuts otherwise and the cut is redone, `rounds` times at most, until no host is over; the plan kept is the one
+  that runs the hosts least over their caps, of those the one with the fewest pieces: no leaf is cut further than the
+  hosts need, nor a cut kept that its extra fixed costs make worse.  Each leaf's pieces are numbered in host order --
+  piece p is the p-th slice, and a host's pieces of one leaf are consecutive slices, which its part runs as one
+  collective (PieceRuns): the run's first piece costs its share plus `fixed`, the others their share alone, and a
+  host's load is its pieces' costs.  A leaf with nothing to move (cost 0: at fsdp 1 a routed expert, stored over
+  'expert' alone) stays whole and is packed after the rest, into the hosts the costed pieces took (all of them if none
+  did: no host is added for these alone).  A reduce-scatter's ('spread') go by `sizes`, as leaf_groups spreads whole
+  leaves: largest first, each into the host holding the least of them (the earliest on a tie) -- each such host turns
+  the leaf's accumulator into its gradient, and in one host all of them would be live at once, accumulators and
+  gradients (three 1 GiB routed stacks on one stage-0 host of fsdp1-ep4-split: 1.1 GiB over the leaf plan's peak).
+  A gather's ('last') go into the last of those hosts: each makes the leaf's compute copy, live from its host to the
+  visit's end, so the last host makes them latest and the others hold none."""
+  n = len(caps)
+  if not n:
+    return [], []
+  if zero_to not in ("spread", "last"):
+    raise ValueError(f"zero_to must be 'spread' or 'last', got {zero_to!r}")
+  timed = all(c is not None for c in caps)
+  total = sum(c for _, c, _ in leaves)
+  thr = min(caps) if timed else total / n
+
+  def cut(thr):
+    out = []  # (leaf, k, slicing, cost of one piece)
+    for i, c, sl in leaves:
+      k = 1
+      if n > 1 and c > thr * (1 + 1e-9) and sl is not None and thr > fixed:
+        ks = fsdp_piece_counts(sl[1], sl[2])
+        want = math.ceil((c - fixed) / (thr - fixed) - 1e-9)
+        k = next((x for x in ks if x >= want), ks[-1]) if ks else 1
+      out.append((i, k, sl if k > 1 else None, c if k == 1 else (c - fixed) / k + fixed))
+    return out
+
+  size = lambda i: (sizes or {}).get(i, 1)
+
+  def pack(units):
+    load, held = [0.0] * n, [collections.Counter() for _ in range(n)]
+    got, idle = [[] for _ in range(n)], [0] * n  # idle: the sizes of the leaves with nothing to move a host holds
+    order = sorted(  # the costed pieces largest first; then the leaves with nothing to move, the largest first
+        ((i, p, k, sl, pc) for i, k, sl, pc in units for p in range(k)),
+        key=lambda u: (-u[4], -size(u[0]) if u[4] == 0 else 0, u[0], u[1]),
+    )
+    used = None  # the hosts the costed pieces took (all, if none): no host is made for leaves with nothing to move
+    for i, p, k, sl, pc in order:
+      if pc == 0 and k == 1:  # nothing to move: by size, as leaf_groups, or into the last host
+        used = used or [h for h in range(n) if got[h]] or list(range(n))
+        pick = used[-1] if zero_to == "last" else min(used, key=lambda h: (idle[h], h))
+        idle[pick] += size(i)
+        held[pick][i] += 1
+        got[pick].append((i, k, sl, pc))
+        continue
+      spread = sum(1 for h in held if h[i]) < min(k, n)  # the leaf is on fewer hosts than it can be: a new one
+      lim = -(-k // n)
+      pick = min(
+          (h for h in range(n) if (not held[h][i] if spread else held[h][i] < lim)),
+          key=lambda h: ((load[h] + pc) / caps[h] if timed and caps[h] else load[h] + pc, h),
+      )
+      load[pick] += pc
+      held[pick][i] += 1
+      got[pick].append((i, k, sl, pc))
+    return got, load
+
+  def excess(load):  # how far the hosts run over their caps
+    return sum(max(0.0, x - c) for x, c in zip(load, caps)) if timed else 0.0
+
+  units = cut(thr)
+  got, load = pack(units)
+  best = (excess(load), sum(k for _, k, _, _ in units), got, load)
+  for _ in range(rounds):
+    if not (best[0] > 1e-9 and sum(load) <= sum(caps)):
+      break
+    floor = max(fixed, 1e-9)
+    nxt = thr * step
+    while nxt > floor and cut(nxt) == units:
+      nxt *= step
+    if nxt <= floor:
+      break
+    thr, units = nxt, cut(nxt)
+    got, load = pack(units)
+    score = (excess(load), sum(k for _, k, _, _ in units))
+    if score < best[:2]:
+      best = score + (got, load)
+  got = best[2]
+  # number each cut leaf's pieces in host order: piece p is the p-th slice; a host's slices of a leaf, consecutive,
+  # are one run and one collective -- one fixed cost
+  seen, hosts = collections.Counter(), []
+  for h in range(n):
+    mine = []
+    for i, k, sl, pc in sorted(got[h], key=lambda u: u[0]):
+      if k == 1:
+        mine.append((Piece(i, None, None, None, 0, 1), pc))
+        continue
+      p = seen[i]
+      seen[i] += 1
+      w = sl[1] // k
+      more = bool(mine) and mine[-1][0].leaf == i
+      mine.append((Piece(i, sl[0], p * w, (p + 1) * w, p, k), pc - fixed if more else pc))
+    hosts.append(tuple(mine))
+  return hosts, [sum(x for _, x in mine) for mine in hosts]
+
+
+def run_labels(pieces):
+  """One host's pieces (`Piece`s, by leaf then index) labelled as its part runs them (PieceRuns): 'leaf' a whole leaf,
+  'leaf:index/count' a lone slice, 'leaf:first-last/count' a run of a leaf's consecutive slices (one collective)."""
+  out, run = [], []
+  for p in list(pieces) + [None]:
+    if run and (p is None or p.whole or p.leaf != run[0].leaf):
+      a, b = run[0], run[-1]
+      out.append(a.label() if a is b else f"{a.leaf}:{a.index}-{b.index}/{a.count}")
+      run = []
+    if p is not None and p.whole:
+      out.append(p.label())
+    elif p is not None:
+      run.append(p)
+  return out
 
 
 def routed_leaf_ids(ch: ChunkSpec):
@@ -6084,7 +8776,7 @@ def pin_windows(scfg: StageConfig, ch: ChunkSpec, tokens, model=PIN_MODEL, seq=N
   router's TopK (until 'xs') and the expert gmms (until 'y'), estimated with
   `model` (PinModel).  `seq`: the sequence length -- a device's tokens are
   rows of seq / cp, each attending within its own sequence -- by default
-  tokens x cp (one row a device)."""
+  tokens x cp, as if the device held one row (the pipeline passes its own)."""
   cfg, t = scfg.model, tokens
   if is_qwen(cfg):
     raise ValueError(
@@ -6262,10 +8954,24 @@ class StagePrograms:
   gather(storage)                    -> compute        (bf16, all-gathered)
   reduce(gaccs)                      -> grads, sumsq   (reduce-scatter)
   update(params, opt, grads, gsq_all, lr) -> params, opt   (AdamW + clip)
+
+  With the fusion plan the update gathers the next step's first-visit chunks (`gather_slots`, update_gather and
+  gather_first), and the leaves of other chunks it holds for their visits (`held`) -- or, `held_apart`, a program of
+  their own does (gather_held), which the step runs at its start.
   """
 
   def __init__(
-      self, scfg: StageConfig, chunks, mesh, adam=None, n_stages=2, gather_slots=(0,), first_leaves=None, skip_leaves=None
+      self,
+      scfg: StageConfig,
+      chunks,
+      mesh,
+      adam=None,
+      n_stages=2,
+      gather_slots=(0,),
+      first_leaves=None,
+      skip_leaves=None,
+      held=None,
+      held_apart=False,
   ):
     _require_resolved(scfg)
     self.scfg, self.chunks, self.mesh = scfg, chunks, mesh
@@ -6351,6 +9057,33 @@ class StagePrograms:
 
     keep = [keep_of(i) for i in range(len(chunks))]
     self.keep, self.skip_leaves = keep, [tuple(sorted(x)) for x in sk]
+    # held: {slot: leaf ids} of chunks outside gather_slots whose leaves are gathered here too, held for the chunk's
+    # visit (ds_ep_pipeline --head-gather update: the fused last chunk's head) -- a flat list a slot, after the
+    # gather_slots entries, in slot order: `held`, ((slot, leaf ids), ...).  held_apart (--head-gather wait): not by
+    # the update and the first gather but by gather_held, a program of nothing else -- the same lists, in the same
+    # order -- so that the held leaves are not among the update's outputs (the update holds its inputs and its
+    # outputs at once: on TPU7x, with no step dispatched ahead, where a stage's memory peaked under --head-gather
+    # update, the head on top).
+    held = {i: tuple(ids) for i, ids in (held or {}).items()}
+    bad = sorted(i for i, ids in held.items() if i in gs0 or not 0 <= i < len(chunks) or not ids)
+    if bad:
+      raise ValueError(
+          f"held: slots {bad} -- a held slot is a chunk of the stage the update does not gather whole (gather_slots "
+          f"{list(gs0)}), with leaves to hold"
+      )
+    self.held = tuple(sorted(held.items()))
+    self.held_apart = bool(held_apart)
+    in_update = () if self.held_apart else self.held  # the held leaves the update (and the first gather) gathers
+
+    def held_of(ps, which):
+      out = []
+      for i, ids in which:
+        st, ss_, cs_, ds_ = jax.tree.leaves(ps[i]), lv(sspec[i]), lv(cspec[i]), jax.tree.leaves(dt[i])
+        out.append([_gather_leaf(st[j], ss_[j], cs_[j], ds_[j], mode, ag) for j in ids])
+      return out
+
+    def held_specs(tree_of, which):
+      return [[lv(tree_of[i])[j] for j in ids] for i, ids in which]
 
     def gather_slots_of(ps):
       out = []
@@ -6360,17 +9093,33 @@ class StagePrograms:
           out.append([_gather_leaf(st[j], ss_[j], cs_[j], ds_[j], mode, ag) for j in keep[i]])
         else:
           out.append(gather_tree(ps[i], sspec[i], cspec[i], dt[i], mode, ag))
-      return out
+      return out + held_of(ps, in_update)
 
     def gathered_specs(tree_of):
-      return [[lv(tree_of[i])[j] for j in keep[i]] if keep[i] is not None else tree_of[i] for i in gs0]
+      return [[lv(tree_of[i])[j] for j in keep[i]] if keep[i] is not None else tree_of[i] for i in gs0] + held_specs(
+          tree_of, in_update
+      )
 
     self._gather_slots_of, self._gathered_specs = gather_slots_of, gathered_specs
+    # the held leaves' compute copies as `held` lists them, whoever gathers them (`held_apart` or the update)
+    self._held_specs = lambda tree_of: held_specs(tree_of, self.held)
     self.gather_first = jax.jit(
         _named(sm(gather_slots_of, in_specs=(sspec,), out_specs=gathered_specs(wspec)), f"gather_s{sid}_init"),
         in_shardings=(s_sh,),
         out_shardings=gathered_specs(c_sh),
     )
+    # held_apart: the held leaves alone (storage -> [[compute leaf, ...] a held slot]), run at the step's start
+    self.gather_held = self.gather_held_name = None
+    if self.held_apart and self.held:
+      self.gather_held_name = f"gather_s{sid}_held" + "_".join(str(chunks[i].index) for i, _ in self.held)
+      self.gather_held = jax.jit(
+          _named(
+              sm(lambda ps: held_of(ps, self.held), in_specs=(sspec,), out_specs=self._held_specs(wspec)),
+              self.gather_held_name,
+          ),
+          in_shardings=(s_sh,),
+          out_shardings=self._held_specs(c_sh),
+      )
     self._sm, self._ns, self._sizes, self._sid = sm, ns, sizes, sid
     self._final = {}
 
@@ -6474,7 +9223,9 @@ class StagePrograms:
                 in_specs=(sspec, opt_spec, sspec, [P()] * n_stages, P()),
                 out_specs=(sspec, opt_spec, P(), gathered_specs(wspec)),
             ),
-            f"update_s{sid}_ag" + ".".join(str(chunks[i].index) for i in gs),
+            f"update_s{sid}_ag"
+            + ".".join(str(chunks[i].index) for i in gs)
+            + "".join(f"_held{chunks[i].index}" for i, _ in in_update),
         ),
         out_shardings=(s_sh, opt_sh, ns(P()), gathered_specs(c_sh)),
         donate_argnums=(0, 1, 2),

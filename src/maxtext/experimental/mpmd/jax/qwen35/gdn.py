@@ -64,6 +64,7 @@ two contractions (`_ops.segment_cumsum`, `_ops.conv_taps`).
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import jax
@@ -83,7 +84,7 @@ def l2norm(x, eps=1e-6):
   return x * jax.lax.rsqrt((x * x).sum(axis=-1, keepdims=True) + jnp.array(eps, dtype=x.dtype))
 
 
-def causal_depthwise_conv(x, kernel, config):
+def causal_depthwise_conv(x, kernel, config, halo=None):
   """`nnx.Conv(feature_group_count=C, padding='CAUSAL', use_bias=False)` as MaxText
   calls it (`qwen3.Qwen3NextGatedDeltaNet`'s `conv1d`), in `config.dtype`; kernel `[K, 1, C]`.
 
@@ -91,32 +92,47 @@ def causal_depthwise_conv(x, kernel, config):
   K-1 zeros itself AND asks for 'CAUSAL' padding, then keeps the last S outputs;
   a single (K-1, 0) pad is the same conv, bitwise, in bf16 and fp32
   (`qwen35_model_test` pins it), without the extra `[B, S+K-1, C]` copy.
+
+  `halo` `[B, K-1, C]`: the K-1 tokens before x's first, in place of the zeros
+  -- x[<0] = halo -- so that x can be a later stretch of a sequence (a
+  context-parallel row, `gdn_cp`): its conv is the whole sequence's at its
+  tokens, either conv impl (bitwise on CPU, `qwen35_model_test`).
   """
   w = _ops.small_weight(kernel, config.dtype, config)
   x = jnp.asarray(x, config.dtype)
   k = w.shape[0]
+  if halo is not None and halo.shape != (x.shape[0], k - 1, x.shape[2]):
+    want = (x.shape[0], k - 1, x.shape[2])
+    raise ValueError(f"the conv's halo is {tuple(halo.shape)}: want the K-1 = {k - 1} tokens before x's first, {want}")
   if config.gdn_conv_impl == "shift":
-    return causal_conv_shift(x, w)
+    return causal_conv_shift(x, w, halo)
+  pad = k - 1
+  if halo is not None:  # the K-1 tokens before x's first, in place of the zero pad
+    x, pad = jnp.concatenate([jnp.asarray(halo, x.dtype), x], axis=1), 0
   return _ops.conv_general_dilated(
       x,
       w,
       window_strides=(1,),
-      padding=((k - 1, 0),),
+      padding=((pad, 0),),
       dimension_numbers=("NWC", "WIO", "NWC"),
       feature_group_count=x.shape[-1],
       precision=layers.precision_of(config),
   )
 
 
-def causal_conv_shift(x, w):
+def causal_conv_shift(x, w, halo=None):
   """`causal_depthwise_conv`'s conv as its K shifted multiply-adds -- output t is `sum_{i<K} w[i] * x[t-(K-1)+i]`,
-  x[<0] = 0 -- summed in fp32 in i's order and rounded once to x's dtype (config.gdn_conv_impl 'shift').  x [B, S, C],
-  w [K, 1, C].  XLA:GPU fuses it (and its gradients: shifted sums and K reductions) into memory-bound loops: 0.35 ms
-  forward, 0.81 ms forward + backward on a GB200 for a Qwen3.8 microbatch's [2, 4096, 20480] (~0.34 GB each way),
-  where cuDNN's grouped conv took 5.1 / 9.8 ms (2026-11).  The same sum as the conv's to fp32 rounding, not
+  x[<0] = 0 (or `halo` `[B, K-1, C]`, the tokens before x's first, as `causal_depthwise_conv` takes it) -- summed in
+  fp32 in i's order and rounded once to x's dtype (config.gdn_conv_impl 'shift').  x [B, S, C], w [K, 1, C].  XLA:GPU
+  fuses it (and its gradients: shifted sums and K reductions) into memory-bound loops: 0.35 ms forward, 0.81 ms
+  forward + backward on a GB200 for a Qwen3.8 microbatch's [2, 4096, 20480] (~0.34 GB each way), where cuDNN's
+  grouped conv took 5.1 / 9.8 ms (2026-11).  The same sum as the conv's to fp32 rounding, not
   bitwise."""
   k, s = w.shape[0], x.shape[1]
-  xp = jnp.pad(x, ((0, 0), (k - 1, 0), (0, 0))).astype(jnp.float32)
+  if halo is None:
+    xp = jnp.pad(x, ((0, 0), (k - 1, 0), (0, 0))).astype(jnp.float32)
+  else:
+    xp = jnp.concatenate([jnp.asarray(halo, x.dtype), x], axis=1).astype(jnp.float32)
   wf = w[:, 0, :].astype(jnp.float32)
   y = xp[:, :s, :] * wf[0]
   for i in range(1, k):
@@ -273,51 +289,34 @@ unit_lower_inv.defvjp(_unit_lower_inv_fwd, _unit_lower_inv_bwd)
 
 
 # ------------------------------------------------------- the delta rule
-def chunk_gated_delta_rule(
-    query,
-    key,
-    value,
-    g,
-    beta,
-    chunk_size,
-    use_qk_norm,
-    compute_dtype,
-    scan_impl="scan",
-    *,
-    segment_ids=None,
-    chunk_inverse="block_doubling",
-):
-  """`jax_chunk_gated_delta_rule` (models/qwen3.py), same op order and dtypes.
+@dataclasses.dataclass(frozen=True)
+class RuleMeta:
+  """What the delta rule's state scan (`gdn_replay`) reads of the rule's inputs beside `gdn_factors`' xs, all static:
+  B, S (before the padding to whole chunks), the value heads H, Dk, Dv, the chunk C, the value heads a key head
+  (`rep`), whether the rows hold packed documents (`packed`: segment ids) and the output's dtype (the query's).  Not a
+  pytree: it never crosses a jax transform as an argument."""
 
-  query/key `[B, S, Hk, Dk]`, value `[B, S, H, Dv]`, g / beta `[B, S, H]`, value
-  head j reading key head j // (H / Hk).  Returns `o [B, S, H, Dv]` in query's
-  dtype.  The cumulative decay, the masks, the inverse and the state
-  recurrence are fp32 at HIGHEST; q/k/v/beta are rounded to `compute_dtype`
-  first and the WY factors u, w are rounded back to it.  S is padded up to a
-  multiple of `chunk_size` with zeros (g = 0 there: no decay, no update).
-  The initial state is zero, as in training.
+  b: int
+  s: int
+  h: int
+  dk: int
+  dv: int
+  c: int
+  rep: int
+  packed: bool
+  out_dtype: object
 
-  `segment_ids` `[B, S]` (packed documents, `Qwen35Config.gdn_packing`): the
-  state restarts at every document (`_segment_masks`), padding neither reads
-  nor writes it, and its output is zero.  None: one sequence a row.
 
-  `chunk_inverse` (`gdn_chunk_inverse`): how `unit_lower_inv` inverts the WY
-  matrix, which is built from k k^T at the key heads times fp32 beta and decay,
-  the key heads repeated in here, as MaxText's GDN builds it.
+def _heads(x, rep, axis):  # key heads -> value heads (value head j <- key head j // rep)
+  return jnp.repeat(x, rep, axis=axis) if rep > 1 else x
 
-  `scan_impl` (config.gdn_scan_impl): 'scan', the inter-chunk recurrence as a
-  `lax.scan` (MaxText's); 'triton', Triton kernels (`gdn_triton`): with a
-  chunk of 16 / 32 / 64 the whole rule (`gdn_triton.chunk`, FUSED), else the
-  recurrence as one kernel each way and the chunk outputs batched over all
-  chunks in XLA: GPU only, per device (the MPMD pipeline's stage programs,
-  gdn_core='manual', or no mesh at all), the same math to fp32 rounding, and
-  with no packed documents.
-  """
-  if scan_impl == "triton" and segment_ids is not None:
-    raise ValueError(
-        "gdn_scan_impl 'triton' has no packed documents: call the GDN without segment ids (as the MPMD pipeline "
-        "does) or set gdn_packing=False"
-    )
+
+def _rule_chunks(query, key, value, g, beta, chunk_size, use_qk_norm, compute_dtype, segment_ids):
+  """The delta rule's front: q and k l2-normed, q / k / v / beta rounded to `compute_dtype` (g to fp32), q scaled, S
+  padded to whole chunks and cut into them, and the within-chunk cumulative decay (restarting at each document with
+  `segment_ids`) -> (chunks, meta): `chunks` a dict of q_c, k_c, v_c [B, N, Hx, C, D], g_c, beta_c, g_cum [B, N, H, C],
+  the strict lower triangle `strict` and with segment ids the document masks valid, causal, m_in, m_out, m_keep
+  (`_segment_masks`); `meta` a RuleMeta."""
   initial_dtype = query.dtype
   if use_qk_norm:
     query = l2norm(query)
@@ -351,16 +350,14 @@ def chunk_gated_delta_rule(
   def to_chunk_s(x):  # [B, S, H] -> [B, N, H, C]
     return x.reshape(b, n, c, h).transpose(0, 1, 3, 2)
 
-  def heads(x, axis):  # key heads -> value heads (value head j <- key head j // rep)
-    return jnp.repeat(x, rep, axis=axis) if rep > 1 else x
-
   q_c, k_c, v_c = to_chunk(query), to_chunk(key), to_chunk(value)
   g_c, beta_c = to_chunk_s(g), to_chunk_s(beta)
   # The op order is MaxText's: any order gives the same values, but an fp32 program's last bits can depend on how XLA
   # fuses it.
+  chunks = {}
   if segment_ids is None:
     g_cum = jnp.cumsum(g_c, axis=-1)  # fp32
-    strict = jnp.tril(jnp.ones((c, c), dtype=bool), k=-1)
+    chunks["strict"] = jnp.tril(jnp.ones((c, c), dtype=bool), k=-1)
   else:
     valid, cum, strict, causal, m_in, m_out, m_keep = _segment_masks(segment_ids, n, c)
     q_c = jnp.where(valid[..., None], q_c, 0.0)
@@ -369,51 +366,164 @@ def chunk_gated_delta_rule(
     g_c = jnp.where(valid, g_c, 0.0)
     beta_c = jnp.where(valid, beta_c, 0.0)
     g_cum = _ops.segment_cumsum(cum, g_c)  # fp32, restarting at each document
-  if scan_impl == "triton":
-    _triton_context()
-    from maxtext.experimental.mpmd.jax.qwen35 import gdn_triton
+    chunks.update(strict=strict, valid=valid, causal=causal, m_in=m_in, m_out=m_out, m_keep=m_keep)
+  chunks.update(q_c=q_c, k_c=k_c, v_c=v_c, g_c=g_c, beta_c=beta_c, g_cum=g_cum)
+  return chunks, RuleMeta(b, s, h, dk, dv, c, rep, segment_ids is not None, initial_dtype)
 
-    if gdn_triton.FUSED and gdn_triton.fused_supported(c, dk, dv):  # the whole rule on kernels
-      o = gdn_triton.chunk(heads(q_c, 2), heads(k_c, 2), v_c, beta_c, g_cum, out_dtype=initial_dtype)
-      return o.transpose(0, 1, 3, 2, 4).reshape(b, -1, h, dv)[:, :s]
 
-  # Intra-chunk WY factors (all chunks in parallel): the WY matrix from k k^T at the key heads (rounded to
-  # `compute_dtype` as it comes out of the matmul), repeated to the value heads, times fp32 beta and decay.
-  kk = heads(jnp.matmul(k_c, k_c.swapaxes(-1, -2), precision=_HI).astype(jnp.float32), 2)
+def _rule_wy(chunks, meta, chunk_inverse, compute_dtype):
+  """The delta rule's intra-chunk WY factors, every chunk at once -> (u, w) [B, N, H, C, Dv / Dk] in compute_dtype:
+  the WY matrix from k k^T at the key heads (rounded to `compute_dtype` as it comes out of the matmul), repeated to
+  the value heads, times fp32 beta and decay."""
+  k_c, v_c, beta_c, g_cum = chunks["k_c"], chunks["v_c"], chunks["beta_c"], chunks["g_cum"]
+  strict, rep = chunks["strict"], meta.rep
+  kk = _heads(jnp.matmul(k_c, k_c.swapaxes(-1, -2), precision=_HI).astype(jnp.float32), rep, 2)
   g_diff = jnp.where(strict, g_cum[..., :, None] - g_cum[..., None, :], _NEG)
   smat = jnp.where(strict, kk * (beta_c.astype(jnp.float32)[..., :, None] * jnp.exp(g_diff)), 0.0)
   a = unit_lower_inv(smat, chunk_inverse)
   v_beta = v_c * beta_c[..., None]
   u = jnp.matmul(a, v_beta.astype(jnp.float32), precision=_HI).astype(compute_dtype)
-  k_beta = heads(k_c, 2) * beta_c[..., None]
-  decay_in = jnp.exp(g_cum) if segment_ids is None else jnp.exp(g_cum) * m_in
+  k_beta = _heads(k_c, rep, 2) * beta_c[..., None]
+  decay_in = jnp.exp(g_cum) if not meta.packed else jnp.exp(g_cum) * chunks["m_in"]
   k_beta_g = k_beta.astype(jnp.float32) * decay_in[..., None]
   w = jnp.matmul(a, k_beta_g, precision=_HI).astype(compute_dtype)
+  return u, w
+
+
+def _rule_xs(chunks, meta, u, w):
+  """The state scan's inputs, chunk-major [N, B, ...]: (w, u, q_c, k_c, g_cum), q_c and k_c at the key heads, and
+  with packed documents each chunk's masks (m_in, m_out, m_keep, causal, valid) after them."""
+  perm_v, perm_s = (1, 0, 2, 3, 4), (1, 0, 2, 3)
+  q_c, k_c, g_cum = chunks["q_c"], chunks["k_c"], chunks["g_cum"]
+  xs = (w.transpose(perm_v), u.transpose(perm_v), q_c.transpose(perm_v), k_c.transpose(perm_v), g_cum.transpose(perm_s))
+  if meta.packed:  # each chunk's masks
+    masks = (chunks[k] for k in ("m_in", "m_out", "m_keep", "causal", "valid"))
+    xs += tuple(x.transpose(perm_v if x.ndim == 5 else perm_s) for x in masks)
+  return xs
+
+
+def chunk_gated_delta_rule(
+    query,
+    key,
+    value,
+    g,
+    beta,
+    chunk_size,
+    use_qk_norm,
+    compute_dtype,
+    scan_impl="scan",
+    *,
+    segment_ids=None,
+    chunk_inverse="block_doubling",
+):
+  """`jax_chunk_gated_delta_rule` (models/qwen3.py), same op order and dtypes.
+
+  query/key `[B, S, Hk, Dk]`, value `[B, S, H, Dv]`, g / beta `[B, S, H]`, value
+  head j reading key head j // (H / Hk).  Returns `o [B, S, H, Dv]` in query's
+  dtype.  The cumulative decay, the masks, the inverse and the state
+  recurrence are fp32 at HIGHEST; q/k/v/beta are rounded to `compute_dtype`
+  first and the WY factors u, w are rounded back to it.  S is padded up to a
+  multiple of `chunk_size` with zeros (g = 0 there: no decay, no update).
+  The initial state is zero, as in training.  Under 'scan' the rule is
+  `gdn_replay(*gdn_factors(...))`, op for op: its factors, then its state scan.
+
+  `segment_ids` `[B, S]` (packed documents, `Qwen35Config.gdn_packing`): the
+  state restarts at every document (`_segment_masks`), padding neither reads
+  nor writes it, and its output is zero.  None: one sequence a row.
+
+  `chunk_inverse` (`gdn_chunk_inverse`): how `unit_lower_inv` inverts the WY
+  matrix, which is built from k k^T at the key heads times fp32 beta and decay,
+  the key heads repeated in here, as MaxText's GDN builds it.
+
+  `scan_impl` (config.gdn_scan_impl): 'scan', the inter-chunk recurrence as a
+  `lax.scan` (MaxText's); 'triton', Triton kernels (`gdn_triton`): with a
+  chunk of 16 / 32 / 64 the whole rule (`gdn_triton.chunk`, FUSED), else the
+  recurrence as one kernel each way and the chunk outputs batched over all
+  chunks in XLA: GPU only, per device (the MPMD pipeline's stage programs,
+  gdn_core='manual', or no mesh at all), the same math to fp32 rounding, and
+  with no packed documents.
+  """
+  if scan_impl == "triton" and segment_ids is not None:
+    raise ValueError(
+        "gdn_scan_impl 'triton' has no packed documents: call the GDN without segment ids (as the MPMD pipeline "
+        "does) or set gdn_packing=False"
+    )
+  chunks, meta = _rule_chunks(query, key, value, g, beta, chunk_size, use_qk_norm, compute_dtype, segment_ids)
+  b, s, h, dv, rep = meta.b, meta.s, meta.h, meta.dv, meta.rep
+  if scan_impl == "triton":
+    _triton_context()
+    from maxtext.experimental.mpmd.jax.qwen35 import gdn_triton
+
+    if gdn_triton.FUSED and gdn_triton.fused_supported(meta.c, meta.dk, dv):  # the whole rule on kernels
+      q_c, k_c = _heads(chunks["q_c"], rep, 2), _heads(chunks["k_c"], rep, 2)
+      o = gdn_triton.chunk(q_c, k_c, chunks["v_c"], chunks["beta_c"], chunks["g_cum"], out_dtype=meta.out_dtype)
+      return o.transpose(0, 1, 3, 2, 4).reshape(b, -1, h, dv)[:, :s]
+
+  # Intra-chunk WY factors (all chunks in parallel).
+  u, w = _rule_wy(chunks, meta, chunk_inverse, compute_dtype)
 
   if scan_impl == "triton":  # the recurrence on kernels
     from maxtext.experimental.mpmd.jax.qwen35 import gdn_triton
 
-    o = gdn_triton.inter_chunk(heads(q_c, 2), heads(k_c, 2), u, w, g_cum)  # [B, N, H, C, Dv] fp32
-    return o.transpose(0, 1, 3, 2, 4).reshape(b, -1, h, dv)[:, :s].astype(initial_dtype)
+    q_c, k_c = _heads(chunks["q_c"], rep, 2), _heads(chunks["k_c"], rep, 2)
+    o = gdn_triton.inter_chunk(q_c, k_c, u, w, chunks["g_cum"])  # [B, N, H, C, Dv] fp32
+    return o.transpose(0, 1, 3, 2, 4).reshape(b, -1, h, dv)[:, :s].astype(meta.out_dtype)
   if scan_impl != "scan":
     raise ValueError(f"scan_impl must be 'scan' or 'triton', got {scan_impl!r}")
+  return gdn_replay(_rule_xs(chunks, meta, u, w), meta)
+
+
+def gdn_factors(
+    query,
+    key,
+    value,
+    g,
+    beta,
+    chunk_size,
+    use_qk_norm,
+    compute_dtype,
+    *,
+    segment_ids=None,
+    chunk_inverse="block_doubling",
+):
+  """The delta rule ('scan') up to its state scan: the front and the intra-chunk WY factors, the rule's own ops in
+  its order -> (xs, meta), the scan's inputs chunk-major -- w, u [N, B, H, C, Dk / Dv] in compute_dtype, q_c, k_c
+  [N, B, Hk, C, Dk] (key heads), g_cum [N, B, H, C] fp32, and with segment ids the masks -- and a RuleMeta.  The
+  arguments are the rule's.  `gdn_replay(xs, meta)` completes the rule; a context-parallel row folds xs into its
+  chunks' affine state map first (gdn_cp)."""
+  chunks, meta = _rule_chunks(query, key, value, g, beta, chunk_size, use_qk_norm, compute_dtype, segment_ids)
+  u, w = _rule_wy(chunks, meta, chunk_inverse, compute_dtype)
+  return _rule_xs(chunks, meta, u, w), meta
+
+
+def gdn_replay(xs, meta, h0=None, *, return_state=False):
+  """The delta rule's inter-chunk recurrence over `gdn_factors`' xs: the state H [B, H, Dk, Dv] (fp32) runs through
+  the chunks from `h0` -- None: zero, as in training -- and each chunk's output reads it -> o [B, S, H, Dv] in
+  meta.out_dtype; with `return_state`, (o, the state after the last chunk).  An h0 of another value is the state a
+  sequence's earlier tokens leave, which a context-parallel row starts from (gdn_cp).  Not with packed documents,
+  whose masks start every row from zero."""
+  b, s, h, dk, dv, c, rep = meta.b, meta.s, meta.h, meta.dk, meta.dv, meta.c, meta.rep
+  if h0 is not None:
+    if meta.packed:
+      raise ValueError(
+          "gdn_replay: an initial state with packed documents -- their masks restart the state at the row's first "
+          "document, which would drop it"
+      )
+    if tuple(h0.shape) != (b, h, dk, dv) or h0.dtype != jnp.float32:
+      raise ValueError(f"gdn_replay: initial state {h0.dtype}{list(h0.shape)}, want float32{[b, h, dk, dv]}")
+  packed = meta.packed
 
   # Inter-chunk recurrence over the state H [B, H, Dk, Dv].
-  perm_v, perm_s = (1, 0, 2, 3, 4), (1, 0, 2, 3)
-  xs = (w.transpose(perm_v), u.transpose(perm_v), q_c.transpose(perm_v), k_c.transpose(perm_v), g_cum.transpose(perm_s))
-  if segment_ids is not None:  # each chunk's masks
-    xs += tuple(x.transpose(perm_v if x.ndim == 5 else perm_s) for x in (m_in, m_out, m_keep, causal, valid))
-
   def step(state, xs_i):
     w_i, u_i, q_i, k_i, g_i = xs_i[:5]
-    if segment_ids is None:
+    if not packed:
       causal_i = jnp.tril(jnp.ones((c, c), dtype=bool))
     else:
       m_in_i, m_out_i, m_keep_i, causal_i, valid_i = xs_i[5:]
     # q k^T at the key heads, then the value heads
-    attn = heads(jnp.matmul(q_i, k_i.swapaxes(-1, -2), precision=_HI).astype(jnp.float32), 1)
-    q_i, k_i = heads(q_i, 1), heads(k_i, 1)
-    decay_q = jnp.exp(g_i) if segment_ids is None else jnp.exp(g_i) * m_in_i
+    attn = _heads(jnp.matmul(q_i, k_i.swapaxes(-1, -2), precision=_HI).astype(jnp.float32), rep, 1)
+    q_i, k_i = _heads(q_i, rep, 1), _heads(k_i, rep, 1)
+    decay_q = jnp.exp(g_i) if not packed else jnp.exp(g_i) * m_in_i
     q_g = q_i.astype(jnp.float32) * decay_q[..., None]
     attn_inter = jnp.matmul(q_g, state, precision=_HI)
     v_new = u_i.astype(jnp.float32) - jnp.matmul(w_i.astype(jnp.float32), state, precision=_HI)
@@ -421,7 +531,7 @@ def chunk_gated_delta_rule(
     attn = jnp.where(causal_i, attn * jnp.exp(gd), 0.0)
     o = attn_inter + jnp.matmul(attn, v_new, precision=_HI)
     decay_state = jnp.exp(g_i[..., -1, None, None])
-    if segment_ids is None:
+    if not packed:
       decay_k = jnp.exp(g_i[..., -1, None] - g_i)
     else:
       o = jnp.where(valid_i[..., None], o, 0.0)
@@ -432,10 +542,11 @@ def chunk_gated_delta_rule(
     new_state = new_state + jnp.matmul(k_dec.swapaxes(-1, -2), v_new, precision=_HI)
     return new_state, o
 
-  state0 = _ops.zeros((b, h, dk, dv), jnp.float32, batch_dim=0)
-  _, o = jax.lax.scan(step, state0, xs)
+  state0 = _ops.zeros((b, h, dk, dv), jnp.float32, batch_dim=0) if h0 is None else h0
+  last, o = jax.lax.scan(step, state0, xs)
   o = o.transpose(1, 0, 3, 2, 4).reshape(b, -1, h, dv)[:, :s]
-  return o.astype(initial_dtype)
+  o = o.astype(meta.out_dtype)
+  return (o, last) if return_state else o
 
 
 def _triton_context():
@@ -496,18 +607,15 @@ def gated_rms_norm(params, x, gate, config):
   return (y * jax.nn.silu(gate.astype(jnp.float32))).astype(config.dtype)
 
 
-def gated_delta_net(params, x, segment_ids, config):
-  """`Qwen3NextGatedDeltaNet.__call__`, training path.  `x [B, S, E]` -> `[B, S, E]`.
+def gdn_inputs(params, x, segment_ids, config, halo=None):
+  """`gated_delta_net` up to its delta rule -- the input projections, the causal conv and silu, the gates ->
+  (query, key [B, S, Hk, Dk], value [B, S, Hv, Dv], g, beta [B, S, Hv], z [B, S, Hv, Dv]): the rule's inputs (g in
+  fp32, beta in `dtype`) and the gated norm's gate.
 
-  `segment_ids` `[B, S]` (None: one sequence a row, nothing masked).  Padding
-  (segment 0) is zeroed before the causal conv and its k, v and g after it, so
-  a padded token neither decays nor updates the state.  Under `gdn_packing`
-  (MaxText's `packing`) every segment id is a document: the conv sums only the
-  document's own taps (`segmented_causal_conv`) and the delta rule restarts
-  the state at each one (`chunk_gated_delta_rule`'s `segment_ids`).  Without it
-  the state and the conv window run on across documents (MaxText's
-  packing=false), while attention masks across them.
-  """
+  `halo`: a function of the conv input's last K-1 tokens `[B, K-1, C]` (C the flat [q | k | v] channels) giving the
+  K-1 tokens before x's first, which the conv takes in place of its zeros (`causal_depthwise_conv`) -- a
+  context-parallel row's, from the row before it in its sequence (`gdn_cp`).  None: zeros.  Packed documents take
+  none."""
   b, s, _ = x.shape
   hk, hv = config.gdn_num_key_heads, config.gdn_num_value_heads
   dk, dv = config.gdn_key_head_dim, config.gdn_value_head_dim
@@ -530,7 +638,12 @@ def gated_delta_net(params, x, segment_ids, config):
   if segment_ids is not None:
     qkv = jnp.where((segment_ids != 0)[..., None], qkv, 0.0)
   if packed:
+    if halo is not None:
+      raise ValueError("gdn_inputs: packed documents take no conv halo (their conv restarts at every document)")
     conv = segmented_causal_conv(qkv, params["conv1d"]["kernel"], segment_ids, config)
+  elif halo is not None:  # the K-1 tokens before this stretch's first, from whoever holds them
+    tail = qkv[:, s - (config.gdn_conv_kernel_dim - 1) :]
+    conv = causal_depthwise_conv(qkv, params["conv1d"]["kernel"], config, halo=halo(tail))
   else:
     conv = causal_depthwise_conv(qkv, params["conv1d"]["kernel"], config)
   qkv = jax.nn.silu(conv.astype(jnp.float32)).astype(config.dtype)
@@ -550,6 +663,34 @@ def gated_delta_net(params, x, segment_ids, config):
     key = jnp.where(keep[..., None, None], key, 0.0)
     value = jnp.where(keep[..., None, None], value, 0.0)
     g = jnp.where(keep[..., None], g, 0.0)
+  return query, key, value, g, beta, z
+
+
+def gdn_output(params, core, z, config):
+  """`gated_delta_net` after its delta rule: the rule's output `core` [B, S, Hv, Dv] through the gated RMSNorm with
+  the gate `z`, then out_proj -> [B, S, E]."""
+  b, s = core.shape[:2]
+  y = gated_rms_norm(params["norm"], core, z, config).reshape(b, s, -1)
+  return _ops.dense(params["out_proj"], y, config)
+
+
+def gated_delta_net(params, x, segment_ids, config):
+  """`Qwen3NextGatedDeltaNet.__call__`, training path.  `x [B, S, E]` -> `[B, S, E]`.
+
+  `segment_ids` `[B, S]` (None: one sequence a row, nothing masked).  Padding
+  (segment 0) is zeroed before the causal conv and its k, v and g after it, so
+  a padded token neither decays nor updates the state.  Under `gdn_packing`
+  (MaxText's `packing`) every segment id is a document: the conv sums only the
+  document's own taps (`segmented_causal_conv`) and the delta rule restarts
+  the state at each one (`chunk_gated_delta_rule`'s `segment_ids`).  Without it
+  the state and the conv window run on across documents (MaxText's
+  packing=false), while attention masks across them.
+
+  `gdn_inputs`, the rule where `_ops.gdn_core` places it, `gdn_output`: the
+  context-parallel layer (`gdn_cp`) runs the same pieces around its exchanges.
+  """
+  query, key, value, g, beta, z = gdn_inputs(params, x, segment_ids, config)
+  packed = segment_ids is not None and config.gdn_packing
   rule = functools.partial(
       chunk_gated_delta_rule,
       chunk_size=config.gdn_chunk_size,
@@ -559,5 +700,4 @@ def gated_delta_net(params, x, segment_ids, config):
       chunk_inverse=config.gdn_chunk_inverse,
   )
   core = _ops.gdn_core(rule, query, key, value, g, beta, config, segment_ids=segment_ids if packed else None)
-  y = gated_rms_norm(params["norm"], core, z, config).reshape(b, s, -1)
-  return _ops.dense(params["out_proj"], y, config)
+  return gdn_output(params, core, z, config)

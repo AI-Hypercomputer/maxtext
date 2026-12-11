@@ -236,6 +236,18 @@ def host_op(p, c, group, prog):
   return op, p.program(op), p._desc_avals(op.c, op.desc)
 
 
+def no_slices(p, j, kind):
+  """The stash host programs (--prog fwd_pf_s, bwd_rs_s) carry host op j's own gather / reduce-scatter parts after a
+  stash-mode F or B, and a stash-mode program has no part of slices (--fsdp-pieces time, Pipeline.piece_runs: the plan
+  refuses stash modes with it): SystemExit where j's part `kind` ('G' / 'R') is one, which --prog fwd_pf / bwd_rs time
+  as the plan builds it."""
+  if getattr(p, "piece_runs", lambda j, kind: None)(j, kind) is not None:
+    raise SystemExit(
+        f"{p.op_name(j)} carries a part of slices (--fsdp-pieces time): time it with --prog "
+        f"{'fwd_pf' if p.order[j][1] == 'F' else 'bwd_rs'}, which runs the plan's own program"
+    )
+
+
 PROGS = (
     "fwd",
     "fwd_pf",
@@ -365,6 +377,8 @@ def stash_host(p, c, group, pol):
         f"--prog bwd_rs_s: chunk {c}'s reduce-scatter group {group} rides {p.op_name(op.j)}, a split backward's W, "
         f"which has no stash program: time it with --prog bwd_rs; B's host them on chunks {host_chunks(p)['bwd_rs_s']}"
     )
+  for part in ("R", "G"):  # its reduce-scatter, and a gather it carries too
+    no_slices(p, op.j, part)
   return op, (ds_ep.pdesc("B", **dict(kw, stash=pol)), *rest)
 
 
@@ -414,6 +428,7 @@ def program_and_args(p, prog, c, group, pol, key):
     return label, st.fwd, mat((A(s, "compute", ch), x_aval(p, ch), A(s, "scalar_i")))
   if prog == "fwd_pf_s":  # the stash forward (which takes no pin) and the host's gather
     hop, _, _ = host_op(p, c, group, "fwd_pf")
+    no_slices(p, hop.j, "G")
     desc = (pd("F", stash=pol), *hop.desc[1:])
     return label, pr.program(desc), mat(p._desc_avals(c, desc))
   if prog == "bwd_rs_s":

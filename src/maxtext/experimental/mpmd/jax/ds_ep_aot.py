@@ -40,11 +40,19 @@ what the walk leaves out).
 
 It needs a TPU backend in this process (any TPU VM, e.g. a v6e-4): the
 Pallas kernels pick interpret mode from `jax.default_backend()`, and a CPU
-backend would compile those, not the TPU ones.  `--batch-split` on Lineage's
-layers (ds_ep_pipeline's default impl for DeepSeek-V3; a Qwen3.5-family
-model's batch split is ds_ep.split_layers) needs Lineage importable
-(ds_ep_lineage.import_lineage; checked first): its programs import it when they
-trace -- but for `--transfers-only`, which compiles none of them.
+backend would compile those, not the TPU ones.  `--plan-only` stops before
+anything lowers -- the plan built over the topology's devices and checked,
+printed and recorded -- so it runs on the CPU backend of any host with
+libtpu (JAX_PLATFORMS=cpu; libtpu's compile-only topology opens no TPU):
+
+    JAX_PLATFORMS=cpu python3 -m maxtext.experimental.mpmd.jax.ds_ep_aot --plan-only --topology tpu7x-4x4x4 \
+        --num-slices 8 --stages 8 --layout slices ...
+
+`--batch-split` on Lineage's layers (ds_ep_pipeline's default impl for
+DeepSeek-V3; a Qwen3.5-family model's batch split is ds_ep.split_layers) needs
+Lineage importable (ds_ep_lineage.import_lineage; checked first): its programs
+import it when they trace -- but for `--transfers-only`, which compiles none of
+them.
 
 `--num-slices N` compiles for N slices of the topology (MaxText's
 compile_topology_num_slices), e.g. one stage per slice on 2 x v5p-128 under
@@ -354,24 +362,33 @@ def hbm_walk(p, s, trace=False, inputs=False):
   plan: what is live when each of its programs runs -> dict(peak (bytes),
   at (the program at the peak), parts (bytes by kind at the peak),
   uncompiled (the programs it priced without temporaries: no compiled
-  executable), loop_end_weights (the gathered weights the plan still held
-  when the microbatch loop ended, which the loop then drops)), and with
-  `trace` the (program, parts) of every program in turn.
+  executable), update_unpriced (bytes: with the update not compiled, the
+  outputs it does not write into a donated argument that the walk could
+  not price -- the next step's gathered weights, a held head among them;
+  None where it compiled), loop_end_weights (the gathered weights the plan
+  still held when the microbatch loop ended, which the loop then drops)),
+  and with `trace` the (program, parts) of every program in turn.
 
   Live throughout: the storage params, AdamW's nu (their dtype) and mu.
   Then, as the step loop holds them (`Pipeline._run`):
     weights   the gathered compute weights: the update's gather_slots from
-              the step's start (every chunk without the fusion plan: the
-              loop gathers them first), a prefetch host's leaf group from its
-              program on, until fsdp_scope 'repeat' releases the chunk
+              the step's start (and the leaves it holds for a chunk's visit,
+              StagePrograms.held: --head-gather update's head, or wait's,
+              which its own program gathers there; every chunk
+              without the fusion plan: the loop gathers them first), a
+              prefetch host's leaf group from its program on, until
+              fsdp_scope 'repeat' releases the chunk
               (`release_at`) or the loop ends -- `step` consumes wc0, so they
-              are gone by the update;
+              are gone by the update; a leaf cut into slices (fsdp_pieces
+              'time') whole from its first slices' host on: its staging buffer;
     gacc      a chunk's accumulator, from its first gradient write until its
               reduce-scatter takes it (a host's leaf group at a time, its own
-              last backward under rs_self, the stage's final reduce) -- a
-              split last chunk's in its two parts, the leaves its F (AI)
-              keeps from its first F, its layers' from its first W;
-    grads     the reduced gradients those produce, until the update;
+              last backward under rs_self, the stage's final reduce; a cut
+              leaf's with its last slices) -- a split last chunk's in its two
+              parts, the leaves its F (AI) keeps from its first F, its layers'
+              from its first W;
+    grads     the reduced gradients those produce, until the update (a cut
+              leaf's whole from its first slices on);
     residuals each (chunk, microbatch)'s input and residuals from its
               forward to its backward, or its split backward's I
               (`residual_set_bytes`: its layers' inputs, or under
@@ -431,13 +448,18 @@ def hbm_walk(p, s, trace=False, inputs=False):
   last_w0 = next((j for j, (c, k, _) in enumerate(p.order) if c == last and k == "W"), None)
   if p.overlap:
     # what the update gathers for the next step, as the stage's programs say (with self-prefetch only the first
-    # chunk's leaves besides its routed experts, which 0F0 gathers)
-    for i, tree in zip(p.gather_slots[s], st._gathered_specs([A(s, "compute", c) for c in chs])):
+    # chunk's leaves besides its routed experts, which 0F0 gathers), and the leaves held for a chunk's visit
+    # (StagePrograms.held: under head_gather 'update' the update gathers the fused last chunk's head too, under 'wait'
+    # a program of its own at the step's start)
+    cw = [A(s, "compute", c) for c in chs]
+    for i, tree in zip(p.gather_slots[s], st._gathered_specs(cw)):
+      weights[chs[i].index] = _tree_bytes(tree)
+    for (i, _), tree in zip(getattr(st, "held", ()), st._held_specs(cw) if getattr(st, "held", ()) else ()):
       weights[chs[i].index] = _tree_bytes(tree)
   else:
     for c in chs:
       weights[c.index] = sum(w_leaf[c.index])
-  best = dict(peak=-1, at=None, parts=None, uncompiled=[], loop_end_weights=None)
+  best = dict(peak=-1, at=None, parts=None, uncompiled=[], update_unpriced=None, loop_end_weights=None)
   if trace:
     best["trace"] = []
 
@@ -486,6 +508,8 @@ def hbm_walk(p, s, trace=False, inputs=False):
   check("step start")
   if not p.overlap:  # the loop gathers every chunk first: its outputs are the weights above
     check(f"gather_s{s}", priced(f"gather_s{s}", st.gather)[0])
+  elif getattr(st, "gather_held", None) is not None:  # head_gather 'wait': the held leaves first, the weights above
+    check(st.gather_held_name, priced(st.gather_held_name, st.gather_held)[0])
   for op in p.ops():
     if op.s != s:  # another stage's: only the inputs it files for this one
       boundary(op)
@@ -518,10 +542,15 @@ def hbm_walk(p, s, trace=False, inputs=False):
         gacc[c] = sum(b for b, d in zip(g_leaf[c], deferred, strict=True) if not d) if c == last else sum(g_leaf[c])
       if o.j == last_w0:  # the split last chunk's first W: its accumulator's other part
         gacc[c] += sum(b for b, d in zip(g_leaf[c], deferred, strict=True) if d)
+      # fsdp_pieces 'time''s parts of slices (Pipeline.piece_runs): a cut leaf's staging buffer -- its whole compute
+      # copy, or its whole storage-layout gradient -- is new with its first slices (in the leaves its host does not
+      # continue), and its accumulator leaf goes with its last ones (the leaves its host completes)
+      runs = getattr(p, "piece_runs", lambda j, kind: None)
       if o.rs:
         b, g = o.rs
-        gacc[b] -= sum(g_leaf[b][i] for i in g)
-        grads += sum(r_leaf[b][i] for i in g)
+        r = runs(o.j, "R")
+        gacc[b] -= sum(g_leaf[b][i] for i in (g if r is None else r.done))
+        grads += sum(r_leaf[b][i] for i in g if r is None or i not in r.cont)
       if o.rs_self is not None:
         gacc.pop(c)
         grads += sum(r_leaf[c])
@@ -529,7 +558,8 @@ def hbm_walk(p, s, trace=False, inputs=False):
         weights[c] += sum(w_leaf[c][i] for i in p.routed_leaves)
       if o.pf:
         b, g = o.pf
-        weights[b] = weights.get(b, 0) + sum(w_leaf[b][i] for i in g)
+        r = runs(o.j, "G")
+        weights[b] = weights.get(b, 0) + sum(w_leaf[b][i] for i in g if r is None or i not in r.cont)
       for b in p.release_at.get(o.j, ()):
         weights.pop(b, None)
   best["loop_end_weights"] = sum(weights.values())
@@ -541,7 +571,12 @@ def hbm_walk(p, s, trace=False, inputs=False):
     for i in fs:
       gacc.pop(chs[i].index, None)
       grads += sum(r_leaf[chs[i].index])
-  check(f"update_s{s}", *priced(f"update_s{s}", st.update_gather if p.overlap else st.update))
+  upd = st.update_gather if p.overlap else st.update
+  if not hasattr(upd, "memory_analysis") and p.overlap:
+    # its outputs besides the donated state -- the next step's gathered weights, a held head among them (head_gather
+    # 'update') -- are priced only from its compile: say what the walk leaves out
+    best["update_unpriced"] = _tree_bytes(st._gathered_specs([A(s, "compute", c) for c in chs]))
+  check(f"update_s{s}", *priced(f"update_s{s}", upd))
   return best
 
 
@@ -573,7 +608,8 @@ def report(p, hbm, headroom=HEADROOM, inputs=False):
   Pipeline.peak_wbuf_gib), the largest temporaries of any one program -- and
   `est_total_gib`, all of those summed: the estimate before the walk.
   `uncompiled`: the programs the walk priced without temporaries, none where
-  `precompile` compiled the stage."""
+  `precompile` compiled the stage; `update_unpriced_gib`: an uncompiled
+  update's outputs the walk could not price (hbm_walk's update_unpriced)."""
   if not 0 <= headroom < 1:
     raise ValueError(f"headroom is a share of HBM in [0, 1), not {headroom}")
   A = p._avals
@@ -626,6 +662,7 @@ def report(p, hbm, headroom=HEADROOM, inputs=False):
             headroom_gib=headroom * hbm / G,
             fits=peak < (1 - headroom) * hbm,
             uncompiled=walk["uncompiled"],
+            update_unpriced_gib=None if walk["update_unpriced"] is None else walk["update_unpriced"] / G,
             top_temps=[(n, round(t / G, 3)) for t, n in temps[:6]],
         )
     )
@@ -738,6 +775,14 @@ def main(argv=None):
       "refused there), --transport native or ppermute, and the plan the Pathways client makes (no stage's "
       "collectives synchronous: the Pathways servers' compiler offloads them on chip (0,0,0)'s sub-meshes too)",
   )
+  ap.add_argument(
+      "--plan-only",
+      action="store_true",
+      help="build and check the plan as the compile would -- the topology's stage meshes, the pipeline over them, "
+      "what the run refuses at startup -- print it (and write --json) and stop before anything lowers: no TPU "
+      "backend needed, so a host with libtpu but no TPU in use (JAX_PLATFORMS=cpu) checks a plan before a TPU "
+      "compiles it",
+  )
   a = ap.parse_args(argv)
   if a.num_slices < 1:
     sys.exit(f"--num-slices must be at least 1, not {a.num_slices}")
@@ -761,10 +806,11 @@ def main(argv=None):
   # compile-only topology devices (every read fails, "PjRtCompiler must be
   # constructed with a Client", and recompiles), so it would only grow.
   jax.config.update("jax_enable_compilation_cache", False)
-  if jax.default_backend() != "tpu":
+  if jax.default_backend() != "tpu" and not a.plan_only:
     sys.exit(
         f"ds_ep_aot needs a TPU backend in this process (Pallas kernels choose interpret mode from "
-        f"jax.default_backend(), here {jax.default_backend()!r}); run it on a TPU VM"
+        f"jax.default_backend(), here {jax.default_backend()!r}); run it on a TPU VM (or check the plan alone: "
+        "--plan-only)"
     )
   # --batch-split on Lineage's layers: its programs import it (--transfers-only compiles none of them)
   if not a.transfers_only and (why := dsp.lineage_missing(a)) is not None:
@@ -843,7 +889,7 @@ def main(argv=None):
       flush=True,
   )
   print(f"LIBTPU_INIT_ARGS={flags!r}", flush=True)
-  if "--xla_max_concurrent_async_collective_permutes=" not in flags:  # the one every launcher adds
+  if not a.plan_only and "--xla_max_concurrent_async_collective_permutes=" not in flags:  # the one every launcher adds
     warnings.warn(
         "LIBTPU_INIT_ARGS is not the run's flag set, which changes what compiles (run "
         "src/maxtext/experimental/mpmd/jax/ds_ep_aot.sh: the libtpu flag set MPMD_FLAG_SET names, plus the MPMD one)",
@@ -890,6 +936,17 @@ def main(argv=None):
     )
   if local is not None:
     p.local = q.local = local
+  if a.plan_only:
+    print(f"--plan-only: the plan for stages {sorted(p.local)} checked; nothing lowered or compiled", flush=True)
+    if a.json:
+      dsp.resolved_config(a, p)
+      # a local path or gs://, as the compile's record below
+      err = dsp.write_json(
+          a.json, {"config": vars(a), "summary": p.summary(), "plan_only": True, "compiled_on_first_slice": moved}
+      )
+      if err is not None:
+        sys.exit(f"ds_ep_aot: --json {a.json}: not written ({pathways.storage_error(err)})")
+    return []
   if a.transfers_only:
     if not boundary_copies(p):
       sys.exit(
@@ -953,6 +1010,12 @@ def main(argv=None):
       print(
           f"           WARNING: {len(u)} programs priced without temporaries (not compiled): "
           f"{', '.join(u[:8])}{' ...' if len(u) > 8 else ''}",
+          flush=True,
+      )
+    if r["update_unpriced_gib"]:
+      print(
+          f"           WARNING: the update is priced without its outputs either ({r['update_unpriced_gib']:.2f} GiB: "
+          "the next step's gathered weights, a held head among them): only its compile prices them",
           flush=True,
       )
   if a.json:

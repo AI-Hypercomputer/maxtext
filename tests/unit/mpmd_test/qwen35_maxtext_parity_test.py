@@ -160,7 +160,7 @@ BF16 = dict(dtype="bfloat16", matmul_precision="default", megablox=False, gdn_ke
 ROUNDING_MUTANTS = {
     "GDN q scale applied in fp32": (
         gdn,
-        "chunk_gated_delta_rule",
+        "_rule_chunks",  # the delta rule's front, where chunk_gated_delta_rule and gdn_factors scale q
         "query = query * scale",
         "query = (query.astype(jnp.float32) * jax.lax.rsqrt(jnp.float32(query.shape[-1]))" ").astype(compute_dtype)",
     ),
@@ -195,17 +195,17 @@ PACKED_CONV_MUTANT = (
 GDN_MUTANTS = {
     "GDN gates in dtype (before fb42453e1)": (
         gdn,
-        "gated_delta_net",
+        "gdn_inputs",  # the layer up to its delta rule, where gated_delta_net and gdn_cp make the gates
         "gate_dtype = jnp.float32",
         "gate_dtype = config.dtype",
     ),
     "WY matrix from (k beta) k^T at the value heads (before e15aaeb00)": (
         gdn,
-        "chunk_gated_delta_rule",
-        "kk = heads(jnp.matmul(k_c, k_c.swapaxes(-1, -2), precision=_HI).astype(jnp.float32), 2)\n"
+        "_rule_wy",  # the delta rule's WY factors, chunk_gated_delta_rule's and gdn_factors'
+        "kk = _heads(jnp.matmul(k_c, k_c.swapaxes(-1, -2), precision=_HI).astype(jnp.float32), rep, 2)\n"
         "  g_diff = jnp.where(strict, g_cum[..., :, None] - g_cum[..., None, :], _NEG)\n"
         "  smat = jnp.where(strict, kk * (beta_c.astype(jnp.float32)[..., :, None] * jnp.exp(g_diff)), 0.0)\n",
-        "kk = jnp.matmul(heads(k_c, 2) * beta_c[..., None], heads(k_c, 2).swapaxes(-1, -2), precision=_HI)\n"
+        "kk = jnp.matmul(_heads(k_c, rep, 2) * beta_c[..., None], _heads(k_c, rep, 2).swapaxes(-1, -2), precision=_HI)\n"
         "  g_diff = jnp.where(strict, g_cum[..., :, None] - g_cum[..., None, :], _NEG)\n"
         "  smat = jnp.where(strict, kk.astype(jnp.float32) * jnp.exp(g_diff), 0.0)\n",
     ),
@@ -213,7 +213,7 @@ GDN_MUTANTS = {
 PACKING_OFF = "ragged, packing=false"
 MASK_MUTANT = (
     f"padding not zeroed before the conv (before 79c427d44; {PACKING_OFF})",
-    (gdn, "gated_delta_net", "if segment_ids is not None:\n    qkv = jnp.where", "if False:\n    qkv = jnp.where"),
+    (gdn, "gdn_inputs", "if segment_ids is not None:\n    qkv = jnp.where", "if False:\n    qkv = jnp.where"),
 )
 PACKING_MUTANT = "gdn_packing flipped"
 NO_EXCESS_PRECISION = "--xla_allow_excess_precision=false"

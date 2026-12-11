@@ -249,6 +249,71 @@ finished, and each stage's trailing W's last; Pathways, whose client issues asyn
 still one thread: where a stage's own working set leaves its HBM short, its waits hold up every stage, so leave the
 split stages headroom (fewer layers a stage, shorter microbatches) or run on Pathways.
 
+## Qwen3.5 family: context parallelism, FSDP overlap
+
+**Context parallelism.** `--cp 2` or `4` cuts each sequence of a Qwen3.5-family `--model` into cp rows of seq / cp
+tokens, one on each of cp consecutive devices of an expert ring (a CP group: `--ep` and `--kv-heads` multiples of cp),
+unsplit or under `--batch-split`, where each half's CP collectives run beside the other half's compute. A Gated
+DeltaNet layer takes its conv's halo from the rank before it, folds its row's delta-rule chunks into one affine state
+map and chains the state through the group (`qwen35/gdn_cp.py`, after MaxText's `kernels/attention/gdn_cp.py`); a gated
+attention layer runs one of two schemes (`qwen35/attention_cp.py`). Refused at cp > 1: zbh1 / zbh2, F&B pairs, the
+stash scheduler and saved residuals.
+
+| flag | what it does |
+|---|---|
+| `--cp 1\|2\|4` | rows of seq / cp tokens on a CP group of cp devices (DeepSeek-V3's MLA context parallelism is unchanged) |
+| `--cp-attn ulysses\|kv_gather` | the gated attention: one head exchange, then the kernel on H / cp heads of the whole sequences (default); or the earlier ranks' keys and values gathered in front of the row's own |
+| `--cp-collectives auto\|ppermute\|xla` | the group's collectives as collective-permutes (auto) or as all-to-all / all-gather over CP replica groups |
+| `--gdn-cp-fold tree\|scan` | a row's chunks folded pairwise in log2 N levels (default), or one a step as MaxText's `compose_local` |
+| `--megablox-inplace-dw auto\|on\|off` | megablox's dW kernels add the routed experts' gradients into the step's accumulator (auto: on at cp > 1 with `--fsdp` > 1) |
+| `ds_ep_aot --plan-only` | builds and checks a multi-slice plan on a host's CPU backend (`JAX_PLATFORMS=cpu`), compiling nothing |
+
+**FSDP overlap flags** (each off by default; with all off the programs are as before):
+
+| flag | what it does |
+|---|---|
+| `--fsdp-pieces time` (`--fsdp-cost-model`, `--fsdp-margin`) | gather / reduce-scatter pieces of about equal estimated time, a leaf cut where one host program cannot hide it |
+| `--fsdp-tie gap` | the fused last chunk's hosted gather waits for its layers' output and runs during the head |
+| `--fsdp-combine-tie all` | a backward's hosted collectives wait for its first MoE layer's combine and run in its tail (unsplit only) |
+| `--embed-bwd storage` | the first chunk's backward visit reads the embedding table as stored: one table gather a step less |
+| `--head-gather update\|wait` | the fused last chunk's head is gathered by the update (or a program of its own at the step's start) and held |
+| `--rs-end all` | a stage whose estimated reduce fits its drain reduce-scatters every chunk after its last backward (`--costs` may carry measured drains) |
+| `--self-prefetch off` | the update gathers the first chunk whole; its first forward hosts the next visit's gather instead |
+| `--max-inflight-programs N` | a stage issues a program only while fewer than N of its earlier ones are unfinished (one process; bounds Pathways' run-ahead HBM) |
+
+`--batch-split-mode intra` (the default) is the batch split described above; `stream` (whole microbatches zipped across
+a stage's run of one chunk) and `auto` parse, but the run refuses them for now: the stream programs are built and
+tested, not yet driven by the step loop.
+
+```bash
+# Qwen3.8 per-layer widths on one TPU7x-8: two fake slices of FSDP 1 x EP 4, cp 4 under batch split
+# (CPU: JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 and --dry-run)
+MPMD_FAKE_SLICES=2 bash src/maxtext/experimental/mpmd/jax/ds_ep_run.sh --model qwen3.8-2.4t-a95b --layers 4 \
+  --experts 128 --seq 4096 --stages 2 --vv 2 --schedule breadth --fsdp-scope repeat --layout slices --fsdp 1 --ep 4 \
+  --gbs 32 --mb 16 --cp 4 --batch-split --cp-attn kv_gather --embed gather --routing random --ragged-sort on \
+  --ragged-buffer-factor 2 --tiles clamped --gmm-impl megablox --weight-dtype bfloat16 --acc-dtype bfloat16 \
+  --rs-dtype bfloat16 --remat-last --bench
+# the FSDP flags at once: --fsdp-pieces time --fsdp-tie gap --embed-bwd storage --head-gather wait --rs-end all \
+#   --self-prefetch off --max-inflight-programs 2
+```
+
+**Results**, TFLOP/s per device (MaxText's accounting): Qwen3.8-2.4T-A95B on 8 x TPU7x-4x4x4 (512 chips) under
+Pathways, PP 8 one stage a slice of FSDP 8 x EP 16, batch split, 32 layers in two-layer chunks (the cp 1 row: 64),
+`--pf-split 1 --rs-split 1`, 2026-12-09/10.
+
+| cp | seq | M | GBS | ulysses | kv_gather |
+|---|---|---|---|---|---|
+| 1 (64 layers) | 4096 | 32 | 8192 | 159.0 (an earlier run: 159.1) | |
+| 2 | 4096 | 128 | 16384 | 152.3 | 153.4 |
+| 2 | 8192 | 64 | 8192 | 156.4 | 157.6 |
+| 4 | 4096 | 8 / 64 / 128 | 512 / 4096 / 8192 | 75.8 / 129.3 / 135.2 | 75.8 / 129.9 / 135.8 |
+| 4 | 16384 | 64 | 4096 | 157.0 | 159.0 |
+
+The microbatch count is the lever (the breadth schedule's bubble), and at cp 4 over 16384-token sequences, rows of
+4096 tokens a device, kv_gather reaches the cp 1 run's 159.0. The FSDP flags gave no measurable gain there (at FSDP 8
+a visit's FSDP collectives are about 1% of an ~80 s step); on one TPU7x-8 at FSDP 2 they cut the steady exposed FSDP
+time from 2-5% of the step to 0.25-0.33%.
+
 ## Benchmark results
 
 Step times are the mean of run-ahead steps after warm-up; TFLOP/s per device by MaxText's accounting. This port's
@@ -331,7 +396,7 @@ JAX_PLATFORMS=tpu MAXTEXT_MPMD_REQUIRE_TPU=1 \
 | MaxText CI job | what runs here |
 |---|---|
 | cpu-unit: 4 CPU devices, libtpu installed, `JAX_PLATFORMS` unset | every test but the `tpu_only` and `gpu_only` ones, those that need 8 devices skipping; `scheduled_only` ones nightly, and on a pull request that adds or changes them; the tests that start several JAX processes skip unless `MAXTEXT_MPMD_MULTIHOST_TESTS=1`, as they need more memory than a CI worker running other test modules has |
-| tpu-unit (v6e-4); tpu7x-unit (tpu7x-8, on a pull request only the tests it touches); TPU Pathways unit (v6e-4 through the proxy) | the 18 `tpu_only` tests: `pathways_test.OnTpu` runs (one slice of 4n devices: two stages of FSDP n x EP 2, and a skip on a job of several slices; its four-stage zero-bubble test needs 8), its two-stage split-last test and `SplitBackwardOnTpu` (`scheduled_only`, TPU7x only) nightly; the 12 Lineage checks skip, as MaxText's TPU images have no typeguard (with typeguard 2.13.3, `MAXTEXT_MPMD_REQUIRE_LINEAGE=1 JAX_PLATFORMS=tpu python3 -m pytest -m tpu_only tests/unit/mpmd_test/ds_ep_lineage_test.py tests/unit/mpmd_test/ds_ep_lineage_pipeline_test.py` runs them on a TPU7x-8, over an hour; some are McJAX-only and skip on Pathways) |
+| tpu-unit (v6e-4); tpu7x-unit (tpu7x-8, on a pull request only the tests it touches); TPU Pathways unit (v6e-4 through the proxy) | the 30 `tpu_only` tests: `pathways_test.OnTpu` runs (one slice of 4n devices: two stages of FSDP n x EP 2, and a skip on a job of several slices; its four-stage zero-bubble test needs 8), its two-stage split-last test and `SplitBackwardOnTpu` (`scheduled_only`, TPU7x only) nightly; the TPU7x-8 checks of the FSDP flags (`FsdpSlicesOnTpu`, `FsdpFlagsOnTpu`, `CombineTiesOnTpu`) and of Qwen3.8's batch split and context parallelism (`QwenBatchSplitAndCpOnTpu`, `scheduled_only`) run on tpu7x-unit only; the 12 Lineage checks skip, as MaxText's TPU images have no typeguard (with typeguard 2.13.3, `MAXTEXT_MPMD_REQUIRE_LINEAGE=1 JAX_PLATFORMS=tpu python3 -m pytest -m tpu_only tests/unit/mpmd_test/ds_ep_lineage_test.py tests/unit/mpmd_test/ds_ep_lineage_pipeline_test.py` runs them on a TPU7x-8, over an hour; some are McJAX-only and skip on Pathways) |
 | gpu-unit (A100) | the 13 `gpu_only` kernel checks; those needing Triton / jax-triton or an sm_100 GPU skip |
 
 ## Known limitations
