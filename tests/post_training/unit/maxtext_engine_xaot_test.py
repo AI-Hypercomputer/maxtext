@@ -77,12 +77,12 @@ from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 import pytest
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import payload_builder
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
-from tunix.rl import packing
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.common import packing
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import payload_builder
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
 pytestmark = [pytest.mark.post_training]
@@ -1562,14 +1562,14 @@ class GrpoCompileTest(parameterized.TestCase):
     self.assertContainsSubset({"pg_clipfrac", "log_ratio/abs_mean", "kl"}, set(aux))
     self.assertNotIn("xent_sum", aux)
 
-    # The payload is among `fwd_bwd`'s arguments, beside the model. `jax.jit` drops the arguments a program
-    # never reads, which for this loss is the prompt mask.
+    # The payload is among `fwd_bwd`'s arguments, beside the model; Tunix's GRPO loss reads every
+    # field of `micro_batch` (including `prompt_mask` via `explicit_token_mask`), so `jax.jit` keeps
+    # the whole payload.
     state = engine.train_state_avals()
     rows = _by_kernel(memory_report.memory_report(compiled, state))
-    unread = _tree_bytes(micro_batch.prompt_mask)
     self.assertEqual(
         rows["fwd_bwd"].argument,
-        _subtree_bytes(state, "model") + _tree_bytes(micro_batch) - unread,
+        _subtree_bytes(state, "model") + _tree_bytes(micro_batch),
     )
 
     lines = output.splitlines()

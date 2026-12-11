@@ -24,7 +24,7 @@ wherever it can be imported:
   micro-batch split and `log_peak_memory` on its own.
 - `TunixPathTest` builds the engine with Tunix's `build_maxtext_config`, `create_maxtext_mesh`
   and `create_maxtext_engine`, hosts it in Tunix's `TrainerWorker`, attaches Tunix's GRPO loss
-  the way `DistributedRLEngine` does, trains on payloads from Tunix's `GRPOAdapter` and
+  the way `DistributedRLEngine` does, trains on payloads from Tunix's `payload_builder` and
   `PaddedBatchAssembler`, and scores log-probs through `TrainerWorker.per_token_logps`, which
   calls the engine's `fwd_only`.
 - `TrainPyParityTest` trains one tiny dense model on the same data twice, through
@@ -732,13 +732,13 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
   `run_trainer_node.py` (`TrainerWorker(..., execution_context=mesh)`),
   `distributed_rl_engine.py::configure` (`with_loss_fn(algo.loss_fn(), has_aux=True)` and
   `with_gen_model_input_fn(algo.build_gen_model_input_fn(pad_id, eos_id))`), and the
-  orchestrator's `GRPOAdapter.create_trainer_payloads` -> `PaddedBatchAssembler.feed`.
+  orchestrator's `payload_builder.create_trainer_payloads` -> `PaddedBatchAssembler.feed`.
   """
 
   def _worker(self):
     """A `TrainerWorker` around the engine, built exactly as `run_trainer_node.py` builds it."""
     # pylint: disable=import-outside-toplevel
-    from tunix.dist_rl.worker import trainer_worker
+    from tunix.rl.infra.worker import trainer_worker
     from tunix.utils import maxtext_utils as tunix_maxtext_utils
 
     supports_extra_flags = "extra_flags" in inspect.signature(tunix_maxtext_utils.build_maxtext_config).parameters
@@ -773,7 +773,7 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
   def _grpo_config(self):
     """Tunix's `GRPOConfig` for this suite's group size."""
     # pylint: disable=import-outside-toplevel
-    from tunix.rl import algorithm_config
+    from tunix.rl.algo import algorithm_config
 
     grpo_config = algorithm_config.GRPOConfig(num_generations=_NUM_GENERATIONS, beta=0.0)
     # Not a constructor argument: Tunix's RL program sets it from its generation arguments.
@@ -781,19 +781,11 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
     return grpo_config
 
   def _assembled_batches(self, algo_config, vocab: int):
-    """Two prompt groups of rollouts, through `GRPOAdapter`/`payload_builder` and the padded assembler."""
+    """Two prompt groups of rollouts, through `payload_builder` and the padded assembler."""
     # pylint: disable=import-outside-toplevel
-    from tunix.dist_rl.common import datatypes
-    from tunix.dist_rl.orchestrator import batch_assembly
-
-    try:
-      from tunix.dist_rl.orchestrator import algorithm_adapter
-
-      payload_builder = None
-    except ImportError:
-      from tunix.dist_rl.orchestrator import payload_builder
-
-      algorithm_adapter = None
+    from tunix.rl.common import datatypes
+    from tunix.rl.infra.orchestrator import batch_assembly
+    from tunix.rl.infra.orchestrator import payload_builder
 
     rng = np.random.default_rng(0)
     assembler = batch_assembly.PaddedBatchAssembler(
@@ -818,21 +810,23 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
             datatypes.TrajectoryItem(
                 prompt_id=f"p{group}",
                 group_index=g,
-                traj={"prompt_tokens": prompt, "conversation_tokens": completion, "conversation_masks": mask},
+                traj={
+                    "prompt_tokens": prompt,
+                    "conversation_tokens": completion,
+                    "conversation_masks": mask,
+                    "old_logprobs": np.full(length, -math.log(vocab), np.float32),
+                },
             )
         )
       # Mixed rewards, so the GRPO advantages are non-zero and the gradient is live.
-      if algorithm_adapter is not None:
-        payloads = algorithm_adapter.GRPOAdapter(algo_config).create_trainer_payloads(items, rewards=[1.0, 0.0, 1.0, 0.0])
-      else:
-        payloads = payload_builder.create_trainer_payloads(items, rewards=[1.0, 0.0, 1.0, 0.0], algo_config=algo_config)
+      payloads = payload_builder.create_trainer_payloads(items, rewards=[1.0, 0.0, 1.0, 0.0], algo_config=algo_config)
       batches.extend(list(assembler.feed(payloads)))
     return batches
 
   def _logps(self, worker, payload):
     """Scores `payload`'s tokens through `TrainerWorker.per_token_logps`, as the orchestrator does."""
     # pylint: disable-next=import-outside-toplevel
-    from tunix.dist_rl.common import datatypes
+    from tunix.rl.common import datatypes
 
     response = worker.per_token_logps(
         datatypes.LogprobsRequest(
@@ -849,13 +843,8 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
   def _configured_worker(self):
     """A worker configured as `DistributedRLEngine.configure_worker` leaves it, plus its batches."""
     # pylint: disable=import-outside-toplevel
-    from tunix.rl import algo_core
-    from tunix.rl import function_registry
-
-    try:
-      from tunix.dist_rl.orchestrator import algorithm_adapter
-    except ImportError:
-      algorithm_adapter = None
+    from tunix.rl.algo import algo_core
+    from tunix.rl.algo import function_registry
 
     self.assertEqual(flax_spmd.get_logical_axis_rules(), (), "the test itself must not bind rules")
     worker, config = self._worker()
@@ -866,13 +855,8 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
     self.assertEqual(type(engine.model).__name__, "TunixMaxTextAdapter")
     self.assertEqual(config.gradient_accumulation_steps, 2)
     algo_config = self._grpo_config()
-    if algorithm_adapter is not None:
-      algo = algorithm_adapter.GRPOAdapter(algo_config)
-      worker.with_loss_fn(algo.loss_fn(), has_aux=True)
-      worker.with_gen_model_input_fn(algo.build_gen_model_input_fn(pad_id=_PAD_ID, eos_id=_EOS_ID))
-    else:
-      worker.with_loss_fn(function_registry.get_policy_loss_fn(algo_config.policy_loss_fn), has_aux=True)
-      worker.with_gen_model_input_fn(algo_core.build_gen_model_input_fn(algo_config, pad_id=_PAD_ID, eos_id=_EOS_ID))
+    worker.with_loss_fn(function_registry.get_policy_loss_fn(algo_config.policy_loss_fn), has_aux=True)
+    worker.with_gen_model_input_fn(algo_core.build_gen_model_input_fn(algo_config, pad_id=_PAD_ID, eos_id=_EOS_ID))
     # Tunix's worker lifecycle compiles with no dummy data; the engine defers to the first batch.
     worker.compile()
 
@@ -908,7 +892,7 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
 
   def test_grpo_train_and_score_logps(self):
     # pylint: disable-next=import-outside-toplevel
-    from tunix.dist_rl.common import datatypes
+    from tunix.rl.common import datatypes
 
     worker, engine, batches = self._configured_worker()
     payload = batches[0].payload

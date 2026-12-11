@@ -18,12 +18,12 @@ Runs as the Pathways client in the trainer pod without an orchestrator or
 rollout engines, driving the same Tunix + MaxText trainer objects and training
 loop as the end-to-end distributed RL pipeline. Every e2e process gets the same
 config arguments (`override_config_file=...` and `section.key=value`, resolved
-by `tunix.dist_rl.launch.common.resolve_config.initialize`); the driver takes
+by `tunix.deployment.launch.resolve_config.initialize`); the driver takes
 them from `CONFIG_ARGV`:
-  * trainer: `tunix.dist_rl.launch.nodes.trainer`'s
+  * trainer: `tunix.deployment.nodes.trainer`'s
     `_create_maxtext_trainer_factory` and `TrainerWorker` (the MaxText training
     engine wrapped in the Tunix adapter), as `trainer.main` builds them;
-  * algorithm and inputs: `tunix.dist_rl.launch.nodes.orchestrator`'s
+  * algorithm and inputs: `tunix.deployment.nodes.orchestrator`'s
     `build_grpo_config` (`GRPOConfig`) and `build_batch_config`, with
     `create_batch_assembler` as `StandardRLProgram` builds them, and
     `build_warmup_payload`, which runs synthetic trajectories through
@@ -72,17 +72,17 @@ from typing import Any
 
 import jax
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.launch.nodes import orchestrator
-from tunix.dist_rl.launch.nodes import trainer as trainer_node
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import payload_builder
-from tunix.dist_rl.worker import trainer_worker
-from tunix.rl import algo_core
-from tunix.rl import function_registry
-from tunix.rl import packing
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import node_utils
+from tunix.deployment.nodes import orchestrator
+from tunix.deployment.nodes import trainer as trainer_node
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import function_registry
+from tunix.rl.common import datatypes
+from tunix.rl.common import packing
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import payload_builder
+from tunix.rl.infra.worker import trainer_worker
 
 logging.basicConfig(
     level=logging.INFO,
@@ -90,7 +90,7 @@ logging.basicConfig(
     force=True,
 )
 
-UNSET_ROUTED_EXPERT = -1  # tunix.dist_rl.common.datatypes.UNSET_ROUTED_EXPERT
+UNSET_ROUTED_EXPERT = -1  # tunix.rl.common.datatypes.UNSET_ROUTED_EXPERT
 
 # Config keys of the sampler-vs-trainer log-prob gates that drop sequences or
 # tokens from the GRPO loss (`seq_logprob_error_threshold`, and `sampler_rs`
@@ -517,7 +517,7 @@ def main() -> int:
   max_prompt_length = int(rollout_config["max_prompt_length"])
   max_response_length = int(rollout_config["total_generation_steps"])
 
-  # Trainer worker, mirroring tunix.dist_rl.launch.nodes.trainer.main.
+  # Trainer worker, mirroring tunix.deployment.nodes.trainer.main.
   worker_id = node_utils.worker_id(hp, "trainer", trainer_node.LOCAL_WORKER_ID)
   trainer_factory, mesh = trainer_node._create_maxtext_trainer_factory(hp, worker_id)  # pylint: disable=protected-access
   worker = trainer_worker.TrainerWorker(
@@ -535,7 +535,7 @@ def main() -> int:
       jax.device_count(),
   )
 
-  # Tokenizer ids, as tunix.dist_rl.launch.nodes.orchestrator.main derives them.
+  # Tokenizer ids, as tunix.deployment.nodes.orchestrator.main derives them.
   tokenizer = node_utils.load_hf_tokenizer(hp)
   pad_id, eos_id = node_utils.pad_and_eos_ids(tokenizer)
 

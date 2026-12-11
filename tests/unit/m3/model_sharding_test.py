@@ -772,9 +772,9 @@ class ShardedLoopTest(parameterized.TestCase):
       import tunix  # noqa: F401  # pylint: disable=import-outside-toplevel,unused-import
     except ImportError:
       tunix_mod = types.ModuleType("tunix")
-      dist_rl = types.ModuleType("tunix.dist_rl")
-      common = types.ModuleType("tunix.dist_rl.common")
-      datatypes = types.ModuleType("tunix.dist_rl.common.datatypes")
+      rl = types.ModuleType("tunix.rl")
+      common = types.ModuleType("tunix.rl.common")
+      datatypes = types.ModuleType("tunix.rl.common.datatypes")
       sft = types.ModuleType("tunix.sft")
       sft_utils = types.ModuleType("tunix.sft.utils")
 
@@ -815,9 +815,9 @@ class ShardedLoopTest(parameterized.TestCase):
       sft_utils.WeightedMetric = _WeightedMetric
       stub_modules = {
           "tunix": tunix_mod,
-          "tunix.dist_rl": dist_rl,
-          "tunix.dist_rl.common": common,
-          "tunix.dist_rl.common.datatypes": datatypes,
+          "tunix.rl": rl,
+          "tunix.rl.common": common,
+          "tunix.rl.common.datatypes": datatypes,
           "tunix.sft": sft,
           "tunix.sft.utils": sft_utils,
       }

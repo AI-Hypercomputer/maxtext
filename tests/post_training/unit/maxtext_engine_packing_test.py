@@ -78,8 +78,8 @@ from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 
-from tunix.rl import algo_core
 from tunix.rl import common as rl_common
+from tunix.rl.algo import algo_core
 
 
 # Without this the file is deselected by every CI job: tests/conftest.py

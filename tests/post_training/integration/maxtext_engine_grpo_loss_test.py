@@ -15,7 +15,7 @@
 """Drives MaxTextTrainingEngine with Tunix's real GRPO loss, end to end.
 
 Every other engine test uses a hand-written loss. This one uses
-`tunix.rl.algo_core.grpo_loss_fn` itself, on a real `TrainExample`, against real Qwen3-0.6B
+`tunix.rl.algo.algo_core.grpo_loss_fn` itself, on a real `TrainExample`, against real Qwen3-0.6B
 weights -- the combination the RL post-training path actually runs.
 
 It asserts both that a parameter moved *and* that `get_metrics()` carries the loss.
@@ -41,8 +41,8 @@ from maxtext.training_engine import metrics as metrics_module
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 
-from tunix.rl import algo_core
 from tunix.rl import common as tunix_common
+from tunix.rl.algo import algo_core
 
 pytestmark = [
     pytest.mark.external_training,  # reads the checkpoint from GCS

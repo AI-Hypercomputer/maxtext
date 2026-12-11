@@ -73,7 +73,7 @@ class ScannedCheckpointTarget(Protocol):
   """In-process vLLM weights that a scanned MaxText checkpoint is loaded into.
 
   `tunix.generate.vllm_sampler.VllmSampler` satisfies this protocol, as does an
-  initialized `InprocessVllmSampler` (`tunix.dist_rl.rollout`).
+  initialized `InprocessVllmSampler` (`tunix.rl.rollout`).
   `update_params` re-allocates the KV cache that `delete_cache` freed, and
   reshards in chunks when configured by the caller.
   """

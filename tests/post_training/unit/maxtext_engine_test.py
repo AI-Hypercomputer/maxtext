@@ -50,11 +50,11 @@ import orbax.checkpoint as ocp_v0
 from orbax.checkpoint import pathways as ocp_pathways
 from orbax.checkpoint import v1 as ocp
 import pytest
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.train import abstract_trainer
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
 from tunix.rl import common as rl_common
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.train import abstract_trainer
 from tunix.sft import utils as sft_utils
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
@@ -2783,8 +2783,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         abstract_engine.LossOutput,
     )
 
-    # Must be the sft.utils class, not the same-named one in tunix.dist_rl.metrics
-    # whose compute()/compute_scale() raise NotImplementedError -- importing that one
+    # Must be the sft.utils class, not a same-named one elsewhere in Tunix whose
+    # compute()/compute_scale() raise NotImplementedError -- importing that one
     # would break gradient scaling at runtime rather than at import.
     self.assertEqual(float(tunix_metric.compute()), 2.0)
 

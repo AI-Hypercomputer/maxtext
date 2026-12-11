@@ -34,7 +34,7 @@ from unittest import mock
 
 # Ensure tunix C-extension / protobuf initializes before transformers/orbax
 try:
-  import tunix.dist_rl.weight_sync.raiden_synchronizer  # pylint: disable=unused-import
+  import tunix.rl.weight_sync.raiden_synchronizer  # pylint: disable=unused-import
 except ImportError:
   pass
 
@@ -57,20 +57,20 @@ pytestmark = [pytest.mark.post_training]
 @contextlib.contextmanager
 def _patch_raiden_synchronizer(side_effect=None):
   """Patches `tunix...RaidenSynchronizer` even when optional weight_sync isn't in runfiles."""
-  mod_name = "tunix.dist_rl.weight_sync.raiden_synchronizer"
-  pkg_name = "tunix.dist_rl.weight_sync"
+  mod_name = "tunix.rl.weight_sync.raiden_synchronizer"
+  pkg_name = "tunix.rl.weight_sync"
   added = []
   try:
     if mod_name not in sys.modules:
       try:
         __import__(mod_name)
       except ImportError:
-        import tunix.dist_rl as dist_rl_pkg  # pylint: disable=import-outside-toplevel
+        import tunix.rl as rl_pkg  # pylint: disable=import-outside-toplevel
 
         if pkg_name not in sys.modules:
           ws_pkg = types.ModuleType(pkg_name)
           sys.modules[pkg_name] = ws_pkg
-          dist_rl_pkg.weight_sync = ws_pkg
+          rl_pkg.weight_sync = ws_pkg
           added.append(pkg_name)
         sync_mod = types.ModuleType(mod_name)
         sync_mod.RaidenSynchronizer = mock.MagicMock()
@@ -620,7 +620,7 @@ class PrepareWeightSyncTest(unittest.TestCase):
         self.gate = _GateWithBias()
 
     def _as_tunix_target(full_state):
-      # Mirrors tunix/dist_rl/rollout/raiden_weight_sync_mixin.py:get_target_state.
+      # Mirrors tunix/rl/rollout/raiden_weight_sync_mixin.py:get_target_state.
       return jax.tree.map(
           lambda x: nnx.Param(jax.ShapeDtypeStruct(shape=x.shape, dtype=x.dtype)),
           full_state,

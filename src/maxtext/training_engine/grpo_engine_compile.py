@@ -50,10 +50,10 @@ def get_rl_micro_batch(
   Populates `routed_experts` when `config.router_replay=True` and reference
   log-probabilities when `algo_cfg.requires_reference_kl=True`.
   """
-  from tunix.dist_rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   prompt_length = config.max_prefill_predict_length
   completion_length = config.max_target_length - prompt_length
@@ -198,9 +198,9 @@ def build_grpo_engine(
   `TunixMaxTextAdapter`, and attaches the policy loss and model input mapping
   (including `compute_logps_chunk_size` when `config.logps_chunk_size > 0`).
   """
-  from tunix.rl import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   grpo_kwargs = dict(config.grpo_config)
   temperature = grpo_kwargs.pop("temperature", config.decode_sampling_temperature)

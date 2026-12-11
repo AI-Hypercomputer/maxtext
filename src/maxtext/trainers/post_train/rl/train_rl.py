@@ -363,7 +363,7 @@ def build_metrics_logging_options(
   """Returns Tunix MetricsLoggerOptions configured for ML Diagnostics or defaults."""
   backends = []
   if trainer_config.managed_mldiagnostics:
-    from tunix.rl.metrics import mldiag_backend  # pylint: disable=import-outside-toplevel
+    from tunix.rl.infra.metrics import mldiag_backend  # pylint: disable=import-outside-toplevel
 
     backends.append(mldiag_backend.MLDiagScalarBackend)
     if trainer_config.enable_tensorboard:

@@ -533,7 +533,7 @@ _NON_WEIGHT_PATH_PREFIXES = ("cache", "rngs", "intermediates")
 
 _SUPPORTED_TARGET_FREE_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)})
 
-# Matches `tunix.dist_rl.weight_sync.weight_utils.param_key` so rollout mesh
+# Matches `tunix.rl.weight_sync.weight_utils.param_key` so rollout mesh
 # shape keys pair identically with converter target keys.
 _PARAM_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
 _FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")

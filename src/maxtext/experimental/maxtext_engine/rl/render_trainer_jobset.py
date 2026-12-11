@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Renders the RL trainer benchmark JobSet from a dry-run render of a Tunix dist_rl e2e run.
+"""Renders the RL trainer benchmark JobSet from a dry-run render of a Tunix distributed RL e2e run.
 
-Every process of a Tunix dist_rl run (`tunix/dist_rl/launch/common/launch.sh`)
+Every process of a Tunix distributed RL run (`tunix/deployment/launch/launch.sh`)
 gets the same config arguments (`override_config_file=...` and
 `section.key=value`). The trainer JobSet is kept as is (Pathways resource
 manager, proxy and worker containers and their args, env, images, node
@@ -72,12 +72,18 @@ import shlex
 import sys
 from typing import Any
 
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import trainer as trainer_node
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import trainer as trainer_node
 import yaml
 
-RUNTIME_MAIN = "python -m tunix.dist_rl.distributed.runtime.main"
-TRAINER_MAIN = "tunix.dist_rl.launch.nodes.trainer.main"
+RUNTIME_MAIN = "python -m tunix.deployment.runtime.main"
+TRAINER_MAIN = "tunix.deployment.nodes.trainer.main"
+# Node main module prefixes, upstream Tunix -> the MLPerf branch of Tunix, which keeps
+# the node mains under `tunix.experimental`. A `--process_main` of either name selects the
+# same JobSet.
+MLPERF_BRANCH_MAIN_PREFIXES = {
+    "tunix.deployment.nodes.": "tunix.experimental.launch.nodes.",
+}
 # pod hostnames <name>-pw-node-0-<idx>-<5 chars> must stay <= 63 chars.
 MAX_NAME_LEN = 30
 TOPOLOGY_ANNOTATION = "cloud.google.com/gke-tpu-slice-topology"
@@ -154,12 +160,14 @@ def process_main_of(js) -> str | None:
 
 
 def _main_aliases(name: str) -> set[str]:
-  """Returns both `tunix.dist_rl.*` and `tunix.experimental.*` module names."""
-  return {
-      name,
-      name.replace("tunix.dist_rl.", "tunix.experimental."),
-      name.replace("tunix.experimental.", "tunix.dist_rl."),
-  }
+  """Returns `name` and its upstream or MLPerf-branch (`MLPERF_BRANCH_MAIN_PREFIXES`) equivalent."""
+  aliases = {name}
+  for upstream, mlperf in MLPERF_BRANCH_MAIN_PREFIXES.items():
+    if name.startswith(upstream):
+      aliases.add(mlperf + name.removeprefix(upstream))
+    elif name.startswith(mlperf):
+      aliases.add(upstream + name.removeprefix(mlperf))
+  return aliases
 
 
 def select_jobset(docs: list[dict[str, Any]], trainer_main: str = TRAINER_MAIN) -> dict[str, Any]:

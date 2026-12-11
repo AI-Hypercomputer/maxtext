@@ -1846,8 +1846,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       return
 
     if isinstance(dummy_data, abstract_engine.RLTrainerPayload):
-      # Keep lazy: Tunix-free unit tests (e.g. model_sharding_test) import this module without tunix.dist_rl.train.
-      from tunix.dist_rl.train import abstract_trainer  # pylint: disable=import-outside-toplevel
+      # Keep lazy: Tunix-free unit tests (e.g. model_sharding_test) import this module without tunix.rl.train.
+      from tunix.rl.train import abstract_trainer  # pylint: disable=import-outside-toplevel
 
       dummy_data = abstract_trainer.resolve_dummy_routed_experts(self, dummy_data)
     dynamic_batch, static_batch = _split_static_and_dynamic(self._prepare_batch(dummy_data))
@@ -2425,7 +2425,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     timer = _StepTimer()
     if staging_transport == "raiden":
       try:
-        from tunix.dist_rl.weight_sync import raiden_synchronizer  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+        from tunix.rl.weight_sync import raiden_synchronizer  # pylint: disable=g-import-not-at-top,import-outside-toplevel
       except ImportError as exc:
         # Fatal, not a warning: Raiden staging was explicitly requested and cannot be
         # provided. Returning empty metadata instead defers the failure to the caller --
@@ -2433,7 +2433,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         # side", which reports a count from another process and never mentions the missing
         # module, leaving the real cause in this worker's log on another host.
         raise RuntimeError(
-            "staging_transport='raiden' requires tunix.dist_rl.weight_sync."
+            "staging_transport='raiden' requires tunix.rl.weight_sync."
             "raiden_synchronizer, which the installed tunix does not provide. Install a"
             " tunix build that ships it, or select a different staging_transport."
         ) from exc

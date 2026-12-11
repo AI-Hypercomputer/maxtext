@@ -20,7 +20,7 @@
 #   [COMPILE_TOPOLOGY=tpu7x-512] [EXTRA_MAXTEXT_FLAGS=... REPLACE_MAXTEXT_FLAGS=... LIBTPU_EXTRA=... LIBTPU_DROP=...
 #   COMPUTE_LOGPS_CHUNK_SIZE=...] [LOG=<file>] bash run_trainer_compile.sh [extra MaxText key=value ...]
 #
-# LAUNCH_RENDER is the `--dry-run` output of a Tunix dist_rl launch; TUNIX_ROOT (default: the installed tunix
+# LAUNCH_RENDER is the `--dry-run` output of a Tunix distributed RL launch; TUNIX_ROOT (default: the installed tunix
 # package's checkout) holds its relative override_config_file= paths.
 
 set -euo pipefail
