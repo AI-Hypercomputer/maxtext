@@ -54,6 +54,8 @@ set -e
 
 # The latest value of each flag, for the heavy-test gate (GITHUB_OUTPUT keeps the last value written).
 declare -A FLAG_VALUES=()
+# Tracks whether a PR directly modified post-training source, config, test, or dependency files.
+POSTTRAIN_FILES_CHANGED="false"
 
 CORE_TEST_FLAGS=(
   run_tests
@@ -106,9 +108,28 @@ matches_pattern() {
   [[ "$changed_file" =~ $pattern ]]
 }
 
-# Heavy-test gate (b/571566462): decides whether the heavy TPU/GPU suites (the TPU/GPU jobs and the
-# notebooks in ci_pipeline.yml) may run, and writes run_heavy_tests, heavy_tests_gated and
-# heavy_tests_gate_message. Non-PR events always run them. For a PR, the first matching rule wins:
+# Returns 0 if a test file under tests/unit or tests/integration may belong to the post-training
+# suite (missing/deleted file, contains the post_training marker/import, or had it in the base diff).
+file_references_post_training() {
+  local file="$1"
+  if [[ -f "$file" ]] && LC_ALL=C grep -qF "post_training" "$file"; then
+    return 0
+  fi
+  if git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
+    local diff_out
+    diff_out=$(git diff "origin/$BASE_REF...HEAD" -- "$file" 2>/dev/null || true)
+    if LC_ALL=C grep -qF "post_training" <<< "$diff_out"; then
+      return 0
+    fi
+    return 1
+  fi
+  # Without the base ref to inspect deleted files, fail safe when the file is missing.
+  [[ ! -f "$file" ]]
+}
+
+# Heavy-test gate (b/571566462): decides whether the heavy TPU/GPU suites (the TPU/GPU jobs, the
+# notebooks, and cpu-posttrain-tests for PRs that do not touch post-training files in ci_pipeline.yml)
+# may run, and writes run_heavy_tests, heavy_tests_gated and heavy_tests_gate_message. Non-PR events always run them. For a PR, the first matching rule wins:
 #   1. Drafts never run them. The message says whether marking the PR ready is enough.
 #   2. `scheduled-only` (FORCE_ALL_TESTS) runs them: it asks for the full scheduled pipeline.
 #   3. `skip-ci-tests` skips them. add_skip_ci_tests_label.yml adds it to new PRs; auto_label_pr.yml
@@ -209,6 +230,7 @@ finish() {
   if [[ "$EVENT_NAME" == "pull_request" && "${RUN_TPU7X:-}" != "true" && "$FORCE_ALL_TESTS" != "true" ]]; then
     newly_added_only=true
   fi
+  emit_flag "posttrain_files_changed" "$POSTTRAIN_FILES_CHANGED"
   emit_flag "is_scheduled_run" "$is_scheduled_run"
   emit_flag "newly_added_only" "$newly_added_only"
   gate_heavy_tests
@@ -425,6 +447,7 @@ while IFS= read -r file; do
   if matches_pattern "$file" "src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt$|src/dependencies/extra_deps/post_train_github_deps\.txt$|src/dependencies/scripts/install_post_train_extra_deps\.py$"; then
     echo "TPU post-training dependencies changed, enabling TPU post-training tests."
     enable_flags run_tests run_posttrain_tests run_pathways_tests
+    POSTTRAIN_FILES_CHANGED="true"
     matched=true
   fi
 
@@ -446,6 +469,27 @@ while IFS= read -r file; do
   if matches_pattern "$file" "src/maxtext/trainers/post_train/|src/maxtext/training_engine/|src/maxtext/experimental/maxtext_engine/|tests/post_training/"; then
     echo "Post-training files changed, enabling TPU post-training tests."
     enable_flags run_tests run_posttrain_tests
+    POSTTRAIN_FILES_CHANGED="true"
+    matched=true
+  fi
+
+  # Post-training config changes: keep unmatched so pre-training config tests also run via fallback,
+  # while marking posttrain_files_changed so CPU post-training tests run immediately on draft/WIP PRs.
+  if matches_pattern "$file" "src/maxtext/configs/post_train/"; then
+    POSTTRAIN_FILES_CHANGED="true"
+  fi
+
+  # Pre-training unit/integration test changes: skip post-training suites unless the file references
+  # post_training (e.g. tests/unit files carrying @pytest.mark.post_training).
+  if matches_pattern "$file" "^tests/(unit|integration)/"; then
+    if file_references_post_training "$file"; then
+      echo "Test file ${file} references post-training; enabling all core test suites."
+      enable_flags "${CORE_TEST_FLAGS[@]}"
+      POSTTRAIN_FILES_CHANGED="true"
+    else
+      echo "Pre-training test file ${file} changed; skipping post-training tests."
+      enable_flags run_tests run_pretrain_tests run_pathways_tests run_gpu_tests
+    fi
     matched=true
   fi
 
