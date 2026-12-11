@@ -14,7 +14,7 @@
 
 # Variant of cp-as-ep.yml that shards the dense weights on fsdp only (and maps 'embed_grad' for their backward reduction).
 #
-# As cp-as-ep-dense-no-cp.yml, but the dense weights ('embed', 'embed_attn', 'q_lora', 'kv_lora': attention, MLA latent
+# As cp-as-ep-dense-no-cp.yml, but the dense weights ('embed', 'embed_attn', 'q_lora', 'kv_lora', 'o_lora_up_proj': attention, MLA latent
 # up-projections, shared-expert projections, the shared-expert gate, and routers that use 'embed' such as Qwen3/Qwen3.5;
 # DeepSeek-style routers use 'embed_router', which is already on 'fsdp') are also replicated over the expert axis: their
 # all-gathers run in context x expert independent fsdp groups, and with dense_grad_reduce='reduce_scatter' (the default)
@@ -66,6 +66,7 @@ logical_axis_rules: [
                       ["q_lora_up_proj", []],
                       ['kv_lora', ['fsdp']],
                       ["kv_lora_up_proj", []],
+                      ['o_lora_up_proj', ['fsdp']],
                       # ==========================================
                       # Mixture of Experts (MoE)
                       # ==========================================

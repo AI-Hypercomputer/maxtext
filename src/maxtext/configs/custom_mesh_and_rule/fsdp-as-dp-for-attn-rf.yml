@@ -19,7 +19,7 @@
 #   FSDP acts like DP for attn, but FSDP for moe
 #   EP acts like FSDP for attn, and EP for moe
 #
-# That is, attention weights ('q_lora', 'kv_lora' and 'embed_attn') are sharded
+# That is, attention weights ('q_lora', 'kv_lora', 'o_lora_up_proj' and 'embed_attn') are sharded
 # on the expert axis and replicated over fsdp / fsdp_transpose, the MoE router
 # weight ('embed_router') is sharded on fsdp, while routed/shared MoE and
 # dense MLP weights keep using FSDP as in ep-as-dp.yml. Outside the core MoE
@@ -70,6 +70,7 @@ logical_axis_rules: [
                       ["q_lora_up_proj", []],
                       ['kv_lora', ['expert']],
                       ["kv_lora_up_proj", []],
+                      ['o_lora_up_proj', ['expert']],
                       ['embed_attn', ['expert']],
                       # ==========================================
                       # Mixture of Experts (MoE)

@@ -73,6 +73,8 @@ logical_axis_rules: [
                       ['mlp', ['fsdp_transpose']],
                       ['embed', ['fsdp', 'context', 'expert']],
                       ['embed_attn', ['fsdp', 'context', 'expert']],
+                      # Placed after embed_attn so o_b_proj ('o_lora_up_proj', 'embed_attn') keeps context sharding.
+                      ['o_lora_up_proj', ['fsdp', 'fsdp_transpose', 'expert']],
                       ['norm', []],
                       ['layers', 'stage'],
                   ]

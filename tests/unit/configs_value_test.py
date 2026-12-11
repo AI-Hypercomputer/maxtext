@@ -20,12 +20,15 @@ import sys
 import unittest.mock
 
 from absl.testing import absltest
+import jax
 from maxtext.configs import pyconfig
 from maxtext.configs import types
 from maxtext.layers import quantizations
 from maxtext.utils import globals as maxtext_globals
+from maxtext.utils import sharding
 from tests.utils.test_helpers import get_test_config_path
 import pydantic
+import yaml
 
 # Path to the base.yml config.
 _BASE_CONFIG_PATH = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "base.yml")
@@ -2753,6 +2756,116 @@ class GrainReadOptionsConfigTest(absltest.TestCase):
     for file_type in ("parquet", "tfrecord"):
       with self.assertRaisesRegex((ValueError, pydantic.ValidationError), "grain_num_threads.*must be > 0"):
         self._initialize(f"grain_file_type={file_type}", "grain_train_files=/tmp/train*", "grain_num_threads=0")
+
+
+class OLoraUpProjShardingTest(absltest.TestCase):
+  """Ensures DeepSeek-V4/V4.1 `o_a_proj` (`o_lora_up_proj`) is sharded across base and custom rule sets."""
+
+  @staticmethod
+  def _rules_for(rules, logical_axis):
+    return [
+        (mesh_axes,) if isinstance(mesh_axes, str) else tuple(mesh_axes)
+        for name, mesh_axes in rules
+        if name == logical_axis
+    ]
+
+  def test_o_lora_up_proj_matches_kv_lora_in_default_and_custom_rules(self):
+    default_kv_rules = self._rules_for(types.DEFAULT_LOGICAL_AXIS_RULES, "kv_lora")
+    self.assertNotEmpty(default_kv_rules)
+    self.assertEqual(
+        self._rules_for(types.DEFAULT_LOGICAL_AXIS_RULES, "o_lora_up_proj"),
+        default_kv_rules,
+    )
+    base_cfg = pyconfig.initialize(["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false"])
+    base_kv_rules = self._rules_for(base_cfg.logical_axis_rules, "kv_lora")
+    self.assertNotEmpty(base_kv_rules)
+    self.assertEqual(
+        self._rules_for(base_cfg.logical_axis_rules, "o_lora_up_proj"),
+        base_kv_rules,
+    )
+
+    custom_dir = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    yaml_files = [os.path.join(custom_dir, f) for f in sorted(os.listdir(custom_dir)) if f.endswith(".yml")]
+    yaml_files.append(os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "post_train", "rl.yml"))
+    yaml_files.append(os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml"))
+    self.assertNotEmpty(yaml_files)
+    for path in yaml_files:
+      with self.subTest(config=os.path.basename(path)):
+        with open(path, "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f)
+        rules = data.get("logical_axis_rules", [])
+        kv_rules = self._rules_for(rules, "kv_lora")
+        self.assertNotEmpty(kv_rules)
+        self.assertEqual(self._rules_for(rules, "o_lora_up_proj"), kv_rules)
+
+  def test_deepseek4_o_a_proj_sharded_on_fsdp_for_default_and_ep_as_dp(self):
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    for model_name in ("deepseek4-284b", "deepseek4-1600b", "deepseek4.1-flash", "deepseek4.1-flash-mini"):
+      for custom_rule in ("", "ep-as-dp"):
+        with self.subTest(model_name=model_name, custom_rule=custom_rule):
+          argv = [
+              "",
+              _BASE_CONFIG_PATH,
+              "run_name=test",
+              f"model_name={model_name}",
+              "ici_fsdp_parallelism=-1",
+              "ici_expert_parallelism=1",
+              "enable_checkpointing=false",
+              "skip_jax_distributed_system=true",
+          ]
+          if custom_rule:
+            argv.append(f"custom_mesh_and_rule={custom_rule}")
+          with unittest.mock.patch("jax.devices", return_value=mock_devices):
+            cfg = pyconfig.initialize(argv)
+          axis_sizes = tuple(8 if ax == "fsdp" else 1 for ax in cfg.mesh_axes)
+          abstract_mesh = jax.sharding.AbstractMesh(axis_sizes, tuple(cfg.mesh_axes))
+          o_a_spec = sharding.logical_to_mesh_axes(
+              ("o_groups", "q_heads", "o_lora_up_proj"), abstract_mesh, rules=cfg.logical_axis_rules
+          )
+          self.assertEqual(tuple(o_a_spec), (None, None, "fsdp"))
+          o_b_spec = sharding.logical_to_mesh_axes(
+              ("o_lora_up_proj", "embed_attn"), abstract_mesh, rules=cfg.logical_axis_rules
+          )
+          expected_o_b = (None, "fsdp") if custom_rule == "ep-as-dp" else ("fsdp", None)
+          self.assertEqual(tuple(o_b_spec), expected_o_b)
+
+  def test_o_b_proj_preserves_multi_axis_sharding_under_custom_rules(self):
+    custom_dir = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    cases = [
+        (
+            "ep-as-dp",
+            {"fsdp": 2, "fsdp_transpose": 4, "expert": 2},
+            (None, None, "fsdp"),
+            (None, ("fsdp", "fsdp_transpose")),
+        ),
+        ("ep-as-dp", {"fsdp": 1, "fsdp_transpose": 4, "expert": 2}, (None, None, None), (None, "fsdp_transpose")),
+        ("ep-as-cp", {"fsdp": 2, "expert": 4}, (None, None, "fsdp"), (None, ("fsdp", "expert"))),
+        ("ep-as-cp", {"fsdp": 1, "expert": 4}, (None, None, None), (None, "expert")),
+        (
+            "shard-exp-on-fsdp",
+            {"fsdp": 2, "fsdp_transpose": 1, "context": 2, "expert": 2},
+            (None, None, ("fsdp", "expert")),
+            (None, ("fsdp", "context", "expert")),
+        ),
+        (
+            "pipeline-large-moe",
+            {"fsdp": 2, "tensor": 2, "expert": 4},
+            (None, "tensor", "fsdp"),
+            (None, ("fsdp", "expert")),
+        ),
+    ]
+    for rule_name, active_axes, expected_o_a, expected_o_b in cases:
+      with self.subTest(rule_name=rule_name, active_axes=active_axes):
+        with open(os.path.join(custom_dir, f"{rule_name}.yml"), "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f)
+        mesh_axes = tuple(data["mesh_axes"])
+        axis_sizes = tuple(active_axes.get(ax, 1) for ax in mesh_axes)
+        abstract_mesh = jax.sharding.AbstractMesh(axis_sizes, mesh_axes)
+        rules = data["logical_axis_rules"]
+        o_a_spec = sharding.logical_to_mesh_axes(("o_groups", "q_heads", "o_lora_up_proj"), abstract_mesh, rules=rules)
+        o_b_spec = sharding.logical_to_mesh_axes(("o_lora_up_proj", "embed_attn"), abstract_mesh, rules=rules)
+        self.assertEqual(tuple(o_a_spec), expected_o_a)
+        self.assertEqual(tuple(o_b_spec), expected_o_b)
 
 
 if __name__ == "__main__":

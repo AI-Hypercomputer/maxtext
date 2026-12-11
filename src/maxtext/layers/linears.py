@@ -211,7 +211,7 @@ def _align_bias_with_output(bias: Array, output: Array, shard_mode: ShardMode, d
 # Logical axis a custom rule set maps to every mesh axis the tokens are sharded over when it keeps the dense weights
 # off some of them (cp-as-ep-dense-no-cp, cp-as-ep-dense-fsdp); see `route_dense_weight_grad`.
 DENSE_GRAD_AXIS = "embed_grad"
-_DENSE_EMBED_AXES = ("embed", "embed_attn", "q_lora", "kv_lora")
+_DENSE_EMBED_AXES = ("embed", "embed_attn", "q_lora", "kv_lora", "o_lora_up_proj")
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
@@ -255,12 +255,12 @@ def route_dense_weight_grad(kernel: Array, kernel_axes: tuple[None | str, ...]) 
   GSPMD partitions the unrouted gradient as a reduction+slice over the weight's sharded axes plus an all-reduce of
   the shard over the replicated token axes, which XLA:TPU backend passes fold into a combined full-weight all-reduce
   across all token axes followed by a local slice. Under a rule set that maps `embed_grad` to the token axes, the
-  backward of every kernel with an `embed`, `embed_attn`, `q_lora`, or `kv_lora` dimension instead constrains the
-  gradient to the kernel's axes with that dimension on `embed_grad` (one reduce-scatter over all of the token axes'
-  devices), and then, across an optimization barrier, to the kernel's own sharding (an all-gather of that shard over
-  the axes the weight is replicated on). When no abstract mesh is active (e.g. `with mesh:` in MaxEngine or vLLM),
-  under rules that do not map `embed_grad`, or when the tensor dimension is not divisible by the `embed_grad` shard
-  count, the kernel is returned unchanged.
+  backward of every kernel with an `embed`, `embed_attn`, `q_lora`, `kv_lora`, or `o_lora_up_proj` dimension instead
+  constrains the gradient to the kernel's axes with that dimension on `embed_grad` (one reduce-scatter over all of the
+  token axes' devices), and then, across an optimization barrier, to the kernel's own sharding (an all-gather of that
+  shard over the axes the weight is replicated on). When no abstract mesh is active (e.g. `with mesh:` in MaxEngine or
+  vLLM), under rules that do not map `embed_grad`, or when the tensor dimension is not divisible by the `embed_grad`
+  shard count, the kernel is returned unchanged.
 
   Args:
     kernel: The kernel, as the dot product consumes it.
@@ -1213,6 +1213,7 @@ class DeepSeekV4GroupedLinear(nnx.Module):
       max_logging.log("linear.py: Moving parameter grouped_linear kernel to device")
       kernel = jax.device_put(kernel, max_utils.device_space())
     kernel = jnp.asarray(kernel, self.dtype)
+    kernel = route_dense_weight_grad(kernel, self.kernel_axes)
 
     # Perform a batched matrix multiplication using einsum with explicit precision.
     # We use jnp.einsum instead of explicitly flattening and using lax.dot_general

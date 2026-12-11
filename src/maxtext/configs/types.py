@@ -3266,6 +3266,8 @@ DEFAULT_LOGICAL_AXIS_RULES: list[list] = [
     ["kv_lora", ["fsdp", "fsdp_transpose", "context", "context_usp_ulysses", "expert"]],
     ["kv_lora", ["fsdp", "context", "context_usp_ulysses", "expert"]],
     ["kv_lora_up_proj", []],
+    ["o_lora_up_proj", ["fsdp", "fsdp_transpose", "context", "context_usp_ulysses", "expert"]],
+    ["o_lora_up_proj", ["fsdp", "context", "context_usp_ulysses", "expert"]],
     ["embed_attn", ["fsdp", "fsdp_transpose", "context", "context_usp_ulysses", "expert"]],
     # ==========================================
     # Mixture of Experts (MoE)

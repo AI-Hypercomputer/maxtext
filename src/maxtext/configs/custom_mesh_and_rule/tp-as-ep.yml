@@ -53,6 +53,7 @@ logical_axis_rules: [
                       ['kv_heads', ['tensor']],
                       ['q_lora', ['fsdp', 'context', 'expert']],
                       ['kv_lora', ['fsdp', 'context', 'expert']],
+                      ['o_lora_up_proj', ['fsdp', 'context', 'expert']],
                       ['embed_attn', ['fsdp', 'context', 'expert']],
                       ['cache_heads', ['tensor']],
                       ['paged_kv_heads', ['tensor']],

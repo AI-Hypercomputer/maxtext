@@ -68,6 +68,7 @@ logical_axis_rules: [
                       ['embed_router', ['fsdp']],
                       ['q_lora', ['fsdp']],
                       ['kv_lora', ['fsdp']],
+                      ['o_lora_up_proj', ['fsdp']],
                       ['norm', ['tensor']],
                       ['layers', 'stage'],
                       ['cache_heads', ['tensor']],

@@ -333,6 +333,8 @@ logical_axis_rules: [
       ['kv_lora', ['fsdp', 'fsdp_transpose', 'context', 'expert']],
       ['kv_lora', ['fsdp', 'context', 'expert']],
       ["kv_lora_up_proj", []],
+      ['o_lora_up_proj', ['fsdp', 'fsdp_transpose', 'context', 'expert']],
+      ['o_lora_up_proj', ['fsdp', 'context', 'expert']],
 
       # Mixture of Experts (MoE)
       ['activation_batch_moe', ['data', 'fsdp', 'fsdp_transpose', 'expert']],

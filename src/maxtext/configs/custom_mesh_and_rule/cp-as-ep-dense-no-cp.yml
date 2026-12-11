@@ -14,7 +14,7 @@
 
 # Variant of cp-as-ep.yml that takes the dense weights off the context axis (and maps 'embed_grad' for their backward reduction).
 #
-# cp-as-ep shards the dense weights ('embed', 'embed_attn', 'q_lora', 'kv_lora': attention, MLA latent up-projections,
+# cp-as-ep shards the dense weights ('embed', 'embed_attn', 'q_lora', 'kv_lora', 'o_lora_up_proj': attention, MLA latent up-projections,
 # shared-expert projections, the shared-expert gate, and routers that use 'embed' such as Qwen3/Qwen3.5; DeepSeek-style
 # routers use 'embed_router', which is already on 'fsdp') over fsdp x context x expert, so every all-gather of them
 # spans all devices and also synchronizes the context ranks, which do unequal attention work. Here they are sharded
@@ -69,6 +69,7 @@ logical_axis_rules: [
                       ["q_lora_up_proj", []],
                       ['kv_lora', ['fsdp', 'expert']],
                       ["kv_lora_up_proj", []],
+                      ['o_lora_up_proj', ['fsdp', 'expert']],
                       # ==========================================
                       # Mixture of Experts (MoE)
                       # ==========================================

@@ -54,6 +54,7 @@ logical_axis_rules: [
                       ["q_lora_up_proj", []],
                       ['kv_lora', ['fsdp', 'context', 'expert']],
                       ["kv_lora_up_proj", []],
+                      ['o_lora_up_proj', ['fsdp', 'context', 'expert']],
                       # ==========================================
                       # Mixture of Experts (MoE)
                       # ==========================================

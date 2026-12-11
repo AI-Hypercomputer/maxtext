@@ -80,6 +80,8 @@ logical_axis_rules: [
                       ['embed', ['fsdp', 'fsdp_transpose']],
                       ['embed', ['fsdp']],
                       ['embed_attn', ['fsdp', 'fsdp_transpose']],
+                      # Placed after embed_attn so o_b_proj ('o_lora_up_proj', 'embed_attn') keeps fsdp_transpose.
+                      ['o_lora_up_proj', ['fsdp']],
                       # ==========================================
                       # Deprecated / Scheduled for Removal
                       # ==========================================

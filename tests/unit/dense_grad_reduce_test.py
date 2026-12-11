@@ -138,7 +138,7 @@ def test_rl_config_and_explicit_sharding_validation():
 
 @pytest.mark.cpu_only
 def test_inference_with_physical_mesh_context():
-  """DenseGeneral and GateLogit forward succeed under physical `with mesh:` (empty abstract mesh, as in MaxEngine/vLLM)."""
+  """DenseGeneral, GateLogit, and DeepSeekV4GroupedLinear forward succeed under physical `with mesh:`."""
   sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
   import cp_as_ep_dense_no_cp_test as base  # pylint: disable=import-outside-toplevel,import-error
   from flax import nnx  # pylint: disable=import-outside-toplevel
@@ -166,11 +166,22 @@ def test_inference_with_physical_mesh_context():
           dtype=jnp.bfloat16,
           rngs=nnx.Rngs(1),
       )
+      grouped = linears.DeepSeekV4GroupedLinear(
+          in_features_per_group=16,
+          out_features=32,
+          n_groups=2,
+          kernel_axes=("o_groups", "q_heads", "o_lora_up_proj"),
+          dtype=jnp.bfloat16,
+          rngs=nnx.Rngs(2),
+      )
       x = jnp.ones((2, 4, 32), dtype=jnp.bfloat16)
+      x_grouped = jnp.ones((2, 4, 2, 16), dtype=jnp.bfloat16)
       y_dense = jax.jit(lambda a, m=dense: m(a))(x)
       y_gate, _ = jax.jit(lambda a, m=gate: m(a))(x)
+      y_grouped = jax.jit(lambda a, m=grouped: m(a))(x_grouped)
       assert y_dense.shape == (2, 4, 16)
       assert y_gate.shape == (2, 4, 8)
+      assert y_grouped.shape == (2, 4, 2, 16)
 
 
 def _rules_differ_by_embed_grad(rs_rules, ar_rules) -> bool:
@@ -277,7 +288,7 @@ def _refused(base, label, rule, **overrides) -> bool:
 
 
 def _check_no_collective_permute_and_mla_lora(cfg_rs):
-  """Checks zero collective-permute on fsdp2xcontext2xexpert2 and MLA q_lora/kv_lora routing + indivisibility guard."""
+  """Checks zero collective-permute on fsdp2xcontext2xexpert2 and MLA q_lora/kv_lora/o_lora routing probes."""
   # pylint: disable=import-outside-toplevel
   from flax.linen import partitioning as nn_partitioning
   from maxtext.layers import linears
@@ -397,7 +408,79 @@ def _check_no_collective_permute_and_mla_lora(cfg_rs):
       )
   )
 
-  return perm_absent, perm_ctrl_present, mla_ok
+  # DeepSeek-V4/V4.1 o_b_proj (DenseGeneral, ('o_lora_up_proj', 'embed_attn')) and o_a_proj (DeepSeekV4GroupedLinear,
+  # ('o_groups', 'q_heads', 'o_lora_up_proj')) both route weight gradients via embed_grad with zero collective-permute.
+  to_ob = sharding_utils.logical_to_mesh_axes(("o_lora_up_proj", "embed_attn"), mesh8, rules=cfg_rs.logical_axis_rules)
+  to_oa = sharding_utils.logical_to_mesh_axes(
+      ("o_groups", "q_heads", "o_lora_up_proj"), mesh8, rules=cfg_rs.logical_axis_rules
+  )
+  o_lora_ok = tuple(to_ob) == (("fsdp", "expert"), None) and tuple(to_oa) == (None, None, ("fsdp", "expert"))
+  with nn_partitioning.axis_rules(cfg_rs.logical_axis_rules), jax.set_mesh(mesh8):
+    ob = linears.DenseGeneral(
+        in_features_shape=64,
+        out_features_shape=32,
+        kernel_axes=("o_lora_up_proj", "embed_attn"),
+        dtype=jnp.float32,
+        rngs=nnx.Rngs(1),
+    )
+    ob_gdef, ob_params = nnx.split(ob)
+
+    def ob_loss(p):
+      return jnp.sum(nnx.merge(ob_gdef, p)(x_wqa) ** 2)
+
+    low_ob_rs = jax.jit(jax.value_and_grad(ob_loss)).lower(ob_params)
+    comp_ob_rs = low_ob_rs.compile()
+    loss_ob_rs, grads_ob_rs = comp_ob_rs(ob_params)
+  with nn_partitioning.axis_rules(ar_rules), jax.set_mesh(mesh8):
+    loss_ob_ar, grads_ob_ar = jax.jit(jax.value_and_grad(ob_loss))(ob_params)
+  o_lora_ok &= (
+      "stablehlo.optimization_barrier" in low_ob_rs.as_text()
+      and "collective-permute" not in comp_ob_rs.as_text()
+      and np.allclose(np.asarray(loss_ob_rs), np.asarray(loss_ob_ar), rtol=1e-5, atol=1e-6)
+      and np.allclose(
+          np.asarray(grads_ob_rs["kernel"][...]),
+          np.asarray(grads_ob_ar["kernel"][...]),
+          rtol=1e-5,
+          atol=1e-6,
+      )
+  )
+
+  x_oa = jax.device_put(
+      jnp.arange(4 * 8 * 2 * 16, dtype=jnp.float32).reshape(4, 8, 2, 16) * 1e-3,
+      jax.sharding.NamedSharding(mesh8, jax.sharding.PartitionSpec(("fsdp", "expert"), "context", None, None)),
+  )
+  with nn_partitioning.axis_rules(cfg_rs.logical_axis_rules), jax.set_mesh(mesh8):
+    oa = linears.DeepSeekV4GroupedLinear(
+        in_features_per_group=16,
+        out_features=32,
+        n_groups=2,
+        kernel_axes=("o_groups", "q_heads", "o_lora_up_proj"),
+        dtype=jnp.float32,
+        rngs=nnx.Rngs(2),
+    )
+    oa_gdef, oa_params = nnx.split(oa)
+
+    def oa_loss(p):
+      return jnp.sum(nnx.merge(oa_gdef, p)(x_oa) ** 2)
+
+    low_oa_rs = jax.jit(jax.value_and_grad(oa_loss)).lower(oa_params)
+    comp_oa_rs = low_oa_rs.compile()
+    loss_oa_rs, grads_oa_rs = comp_oa_rs(oa_params)
+  with nn_partitioning.axis_rules(ar_rules), jax.set_mesh(mesh8):
+    loss_oa_ar, grads_oa_ar = jax.jit(jax.value_and_grad(oa_loss))(oa_params)
+  o_lora_ok &= (
+      "stablehlo.optimization_barrier" in low_oa_rs.as_text()
+      and "collective-permute" not in comp_oa_rs.as_text()
+      and np.allclose(np.asarray(loss_oa_rs), np.asarray(loss_oa_ar), rtol=1e-5, atol=1e-6)
+      and np.allclose(
+          np.asarray(grads_oa_rs["kernel"][...]),
+          np.asarray(grads_oa_ar["kernel"][...]),
+          rtol=1e-5,
+          atol=1e-6,
+      )
+  )
+
+  return perm_absent, perm_ctrl_present, mla_ok, o_lora_ok
 
 
 def _base():
@@ -494,10 +577,11 @@ def _run_config_and_probe_checks():
       _rules_differ_by_embed_grad(cfg_rs.logical_axis_rules, cfg_ar.logical_axis_rules)
       and _rules_differ_by_embed_grad(cfg_rs.logical_axis_rules_for_eval, cfg_ar.logical_axis_rules_for_eval)
   )
-  perm_absent, perm_ctrl_present, mla_ok = _check_no_collective_permute_and_mla_lora(cfg_rs)
+  perm_absent, perm_ctrl_present, mla_ok, o_lora_ok = _check_no_collective_permute_and_mla_lora(cfg_rs)
   checks["fsdp2xcontext2xexpert2: ['fsdp','expert','context'] emits zero collective-permute"] = perm_absent
   controls["old ['fsdp','context','expert'] order emits collective-permute"] = perm_ctrl_present
   checks["MLA q_lora/kv_lora: routes divisible kernels and skips indivisible kv_lora_rank cleanly"] = mla_ok
+  checks["DeepSeek-V4 o_a_proj/o_b_proj: routes weight gradients via embed_grad with zero collective-permute"] = o_lora_ok
   controls["all_reduce under cp-as-ep (no embed_grad rule)"] = _refused(
       base, "control: cp-as-ep", "cp-as-ep", dense_grad_reduce="all_reduce"
   )
