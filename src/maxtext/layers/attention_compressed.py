@@ -14,7 +14,6 @@
 
 """Compressed Attention Layer (DeepSeek-V4)."""
 
-
 import enum
 import functools
 import math
@@ -37,9 +36,16 @@ from maxtext.common.common_types import (
     MODEL_MODE_PREFILL,
     AttentionType,
     DEFAULT_MASK_VALUE,
+    HEAD,
 )
 
-from maxtext.layers.attention_mla import indexer_losses
+from maxtext.layers.attention_mla import (
+    finalize_grouped_head_carry,
+    indexer_losses,
+    init_grouped_head_carry,
+    reshape_head_chunks,
+    resolve_head_chunk_plan,
+)
 from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import DeepSeekV4RotaryEmbedding
 from maxtext.layers.initializers import nd_dense_init, NdInitializer
@@ -2103,7 +2109,7 @@ class CompressedAttention(Attention):
     if compressed_kv is None or indexer_score is None:
       return jnp.array(0.0, dtype=jnp.float32)
 
-    batch, q_len, heads, dim = query.shape
+    batch, q_len, _, _ = query.shape
     compressed_len = compressed_kv.shape[1]
     if compressed_len == 0:
       return jnp.array(0.0, dtype=jnp.float32)
@@ -2170,25 +2176,25 @@ class CompressedAttention(Attention):
     if head_chunk_size > 0:
       # Teacher chunks main model query heads (num_query_heads); student path
       # in DeepseekV4Indexer chunks indexer heads (indexer_n_heads).
-      num_chunks = heads // head_chunk_size
-      # query: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
-      q_h = query.transpose(2, 0, 1, 3).reshape(num_chunks, head_chunk_size, batch, q_len, dim)
+      plan = resolve_head_chunk_plan(query, self.config, self.mesh, HEAD, head_chunk_size)
+      q_h = reshape_head_chunks(query, plan)
 
       def scan_body_heads(carry, xs):
-        q_c = xs["q"]  # [h_chunk, b, t, d]
-        attn_chunk = jnp.einsum("hbtd, bwd -> bhtw", q_c, k_vec, precision=self.config.matmul_precision)
-        attn_chunk = attn_chunk + c_mask
+        q_c = xs["q"]  # [num_head_shards, local_chunk, b, t, d]
+        attn_chunk = jnp.einsum("ghbtd, bwd -> gbhtw", q_c, k_vec, precision=self.config.matmul_precision)
+        attn_chunk = attn_chunk + c_mask[None, ...]
 
         # Apply NaN shielding for pre-block tokens
-        safe_attn = jnp.where(valid_tokens_mask[:, None, :, None], attn_chunk, 0.0)
+        safe_attn = jnp.where(valid_tokens_mask[None, :, None, :, None], attn_chunk, 0.0)
         # Softmax covers compressed blocks only (W), ignoring the sliding window keys (S).
         probs_chunk = jax.nn.softmax(safe_attn.astype(jnp.float32), axis=-1)
-        probs_chunk_sum = jnp.sum(probs_chunk, axis=1)  # [b, t, w]
+        probs_chunk_sum = jnp.sum(probs_chunk, axis=2)  # [num_head_shards, b, t, w]
 
         return carry + probs_chunk_sum, None
 
-      init_probs = jnp.zeros((batch, q_len, compressed_len), dtype=jnp.float32)
+      init_probs = init_grouped_head_carry(batch, q_len, compressed_len, plan)
       target_probs, _ = jax.lax.scan(scan_body_heads, init_probs, {"q": q_h})
+      target_probs = finalize_grouped_head_carry(target_probs, plan)
     elif getattr(self.config, "csa_teacher_two_pass", False):
       # Two passes over bf16 [b, t, h, w] scores: no 4-D f32 tensor and no 4-D constant broadcast in the layer loop.
       scores = jnp.einsum("bthd, bwd -> bthw", query, k_vec, precision=self.config.matmul_precision)
