@@ -9126,5 +9126,317 @@ class LiveMoeDroppedFracPipelineTest(parameterized.TestCase):
       self.assertAlmostEqual(float(cap_dropped[0][0]), 0.0, places=5)
 
 
+class JaxRaggedDotGmmTailMaskTest(parameterized.TestCase):
+  """Verifies `jax_ragged_dot_gmm` masks padded tail rows (`>= sum(group_sizes)`) in fwd and bwd."""
+
+  @staticmethod
+  def _build_cfg_and_mesh(
+      *,
+      dtype_name: str,
+      use_ragged_sort: bool,
+      wi_tile_fwd_batch_seq: int = 32,
+      emb_dim: int = 16,
+      sparse_matmul: bool = True,
+      use_ring_of_experts: bool | None = None,
+  ):
+    """Builds a minimal `megablox=False` RoutedMoE config and device mesh."""
+    n_dev = jax.device_count()
+    use_ep = n_dev >= 2 and n_dev % 2 == 0
+    ep_size = 2 if use_ep else 1
+    fsdp_size = (n_dev // ep_size) if use_ep else 1
+    data_size = 1 if use_ep else n_dev
+    num_experts = 4 * ep_size
+    roe = use_ep if use_ring_of_experts is None else use_ring_of_experts
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="jax_ragged_dot_gmm_tail_mask_test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        model_name="mixtral-8x7b",
+        override_model_config=True,
+        ici_expert_parallelism=ep_size,
+        ici_fsdp_parallelism=fsdp_size,
+        ici_data_parallelism=data_size,
+        num_experts=num_experts,
+        num_experts_per_tok=2,
+        base_emb_dim=emb_dim,
+        base_mlp_dim=emb_dim,
+        base_moe_mlp_dim=emb_dim,
+        per_device_batch_size=1,
+        max_target_length=8,
+        dtype=dtype_name,
+        weight_dtype=dtype_name,
+        grad_dtype=dtype_name,
+        matmul_precision="highest" if dtype_name == "float32" else "default",
+        float32_gate_logits=True,
+        sparse_matmul=sparse_matmul,
+        megablox=False,
+        use_ring_of_experts=roe,
+        use_ragged_sort=use_ragged_sort,
+        ragged_gather_fallback=use_ragged_sort,
+        ragged_gather_reduce_fallback=use_ragged_sort,
+        wi_tile_fwd_batch_seq=wi_tile_fwd_batch_seq,
+        wi_tile_fwd_embed_dim=emb_dim,
+        wi_tile_fwd_mlp_dim=emb_dim,
+        wo_tile_fwd_batch_seq=wi_tile_fwd_batch_seq,
+        wo_tile_fwd_embed_dim=emb_dim,
+        wo_tile_fwd_mlp_dim=emb_dim,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    return cfg, mesh, use_ep
+
+  @staticmethod
+  def _make_nan_tail_ragged_dot(
+      orig_fn,
+      *,
+      inject_fwd_nan: bool,
+      inject_bwd_nan: bool,
+      poison_on_lhs_tail_nan: bool = False,
+  ):
+    """Wraps `jax.lax.ragged_dot` to emulate TPU XLA uninitialized tail rows in fwd and/or bwd."""
+    calls = []
+
+    def _wrapped(lhs, rhs, group_sizes, **kwargs):
+      calls.append((lhs.shape, rhs.shape))
+
+      @jax.custom_vjp
+      def _impl(a, b, gs):
+        out = orig_fn(a, b, gs, **kwargs)
+        valid = (jnp.arange(out.shape[0], dtype=jnp.int32) < jnp.sum(gs, dtype=jnp.int32))[:, None]
+        if poison_on_lhs_tail_nan:
+          # Propagate any unmasked NaN in `lhs` tail rows into valid outputs via `0 * NaN = NaN`.
+          out = out + jnp.sum(jnp.where(valid, jnp.zeros_like(a), a)) * jnp.zeros((), dtype=out.dtype)
+        if inject_fwd_nan:
+          out = jnp.where(valid, out, jnp.array(jnp.nan, dtype=out.dtype))
+        return out
+
+      def _fwd(a, b, gs):
+        out, vjp_fn = jax.vjp(lambda x_l, y_r: orig_fn(x_l, y_r, gs, **kwargs), a, b)
+        valid = (jnp.arange(out.shape[0], dtype=jnp.int32) < jnp.sum(gs, dtype=jnp.int32))[:, None]
+        tail_probe = jnp.sum(jnp.where(valid, jnp.zeros_like(a), a))
+        if poison_on_lhs_tail_nan:
+          out = out + tail_probe * jnp.zeros((), dtype=out.dtype)
+        if inject_fwd_nan:
+          out = jnp.where(valid, out, jnp.array(jnp.nan, dtype=out.dtype))
+        return out, (vjp_fn, valid, tail_probe)
+
+      def _bwd(res, g_out):
+        vjp_fn, valid, tail_probe = res
+        d_a, d_b = vjp_fn(g_out)
+        if poison_on_lhs_tail_nan:
+          d_b = d_b + tail_probe * jnp.zeros((), dtype=d_b.dtype)
+        if inject_bwd_nan:
+          d_a = jnp.where(valid, d_a, jnp.array(jnp.nan, dtype=d_a.dtype))
+        return d_a, d_b, None
+
+      _impl.defvjp(_fwd, _bwd)
+      return _impl(lhs, rhs, group_sizes)
+
+    return _wrapped, calls
+
+  def _run_and_compare(
+      self,
+      *,
+      dtype_name: str,
+      use_ragged_sort: bool,
+      inject_fwd_nan: bool,
+      inject_bwd_nan: bool,
+      nan_pad_inputs: bool,
+      tol: float,
+  ):
+    """Compares forward outputs and gradients against a clean reference under tail-NaN injection."""
+    if use_ragged_sort and jax.device_count() < 2:
+      self.skipTest("use_ragged_sort with group_offset > 0 requires >= 2 devices.")
+    wi_tile = 48 if nan_pad_inputs else 32
+    cfg, mesh, use_ep = self._build_cfg_and_mesh(
+        dtype_name=dtype_name,
+        use_ragged_sort=use_ragged_sort,
+        wi_tile_fwd_batch_seq=wi_tile,
+    )
+    batch = cfg.global_batch_size_to_train_on
+    x = jax.random.normal(jax.random.PRNGKey(42), (batch, cfg.max_target_length, cfg.emb_dim), dtype=cfg.dtype)
+    # Without EP, mask half the tokens so sum(group_sizes) < m inside the unpadded buffer.
+    token_mask = None if use_ep else (jnp.arange(cfg.max_target_length)[None, :] < cfg.max_target_length // 2)
+    if token_mask is not None:
+      token_mask = jnp.broadcast_to(token_mask, (batch, cfg.max_target_length))
+      x = jnp.where(token_mask[..., None], x, jnp.zeros_like(x))
+
+    orig_ragged_dot = jax.lax.ragged_dot
+    orig_maybe_pad = moe.max_utils.maybe_pad
+
+    def _nan_maybe_pad(inputs, tile_size):
+      padded, pad_amt = orig_maybe_pad(inputs, tile_size)
+      if pad_amt > 0:
+        padded = padded.at[inputs.shape[0] :].set(jnp.array(jnp.nan, dtype=padded.dtype))
+      return padded, pad_amt
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", None),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          weight_dtype=cfg.weight_dtype,
+          rngs=nnx.Rngs(params=7),
+      )
+      gdef, params, rest = nnx.split(block, nnx.Param, ...)
+
+      def _run():
+        def _loss(p, inp):
+          mod = nnx.merge(gdef, p, rest, copy=True)
+          out, _, _ = mod(inp, token_mask=token_mask)
+          return jnp.mean(out.astype(jnp.float32) ** 2), out
+
+        return jax.jit(jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(params, x)
+
+      (loss_ref, out_ref), (gp_ref, gx_ref) = _run()
+
+      wrapped_rd, calls = self._make_nan_tail_ragged_dot(
+          orig_ragged_dot,
+          inject_fwd_nan=inject_fwd_nan,
+          inject_bwd_nan=inject_bwd_nan,
+          poison_on_lhs_tail_nan=nan_pad_inputs,
+      )
+      pad_ctx = (
+          mock.patch.object(moe.max_utils, "maybe_pad", side_effect=_nan_maybe_pad)
+          if nan_pad_inputs
+          else contextlib.nullcontext()
+      )
+      with mock.patch.object(jax.lax, "ragged_dot", side_effect=wrapped_rd), pad_ctx:
+        (loss_got, out_got), (gp_got, gx_got) = _run()
+
+    self.assertGreaterEqual(len(calls), 3)
+    self.assertTrue(np.isfinite(float(loss_got)), f"Non-finite loss: {loss_got}")
+    np.testing.assert_allclose(float(loss_got), float(loss_ref), rtol=tol, atol=tol)
+
+    self.assertEqual(out_got.dtype, out_ref.dtype)
+    out_ref_f = np.asarray(out_ref, dtype=np.float32)
+    out_got_f = np.asarray(out_got, dtype=np.float32)
+    self.assertTrue(np.all(np.isfinite(out_got_f)), "Non-finite forward output")
+    np.testing.assert_allclose(out_got_f, out_ref_f, rtol=tol, atol=tol)
+
+    for name, ref_arr, got_arr in (
+        ("dx", gx_ref, gx_got),
+        *(
+            (jax.tree_util.keystr(path), r, g)
+            for (path, r), g in zip(
+                jax.tree_util.tree_leaves_with_path(gp_ref),
+                jax.tree_util.tree_leaves(gp_got),
+            )
+        ),
+    ):
+      self.assertEqual(got_arr.dtype, ref_arr.dtype, f"Grad dtype mismatch for {name}")
+      r_f = np.asarray(ref_arr, dtype=np.float32)
+      g_f = np.asarray(got_arr, dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(g_f)), f"Non-finite grad for {name}")
+      np.testing.assert_allclose(g_f, r_f, rtol=tol, atol=tol, err_msg=f"Grad mismatch for {name}")
+
+  @parameterized.named_parameters(
+      ("float32_fwd_bwd_and_nan_inputs", "float32", False, True, True, True, 1e-5),
+      ("bfloat16_fwd_and_bwd", "bfloat16", False, True, True, False, 1e-3),
+      ("bfloat16_ragged_sort_group_offset", "bfloat16", True, True, True, False, 1e-3),
+      ("float32_bwd_only_dlhs", "float32", False, False, True, False, 1e-5),
+  )
+  def test_masks_tail_nans(
+      self,
+      dtype_name,
+      use_ragged_sort,
+      inject_fwd_nan,
+      inject_bwd_nan,
+      nan_pad_inputs,
+      tol,
+  ):
+    self._run_and_compare(
+        dtype_name=dtype_name,
+        use_ragged_sort=use_ragged_sort,
+        inject_fwd_nan=inject_fwd_nan,
+        inject_bwd_nan=inject_bwd_nan,
+        nan_pad_inputs=nan_pad_inputs,
+        tol=tol,
+    )
+
+  @pytest.mark.tpu_only
+  def test_tpu_real_ragged_dot_padded_tail_finite_fwd_and_bwd(self):
+    """Exercises real TPU XLA `jax.lax.ragged_dot` (`megablox=False`) with padded tails against dense MoE."""
+    cfg_sparse, mesh, use_ep = self._build_cfg_and_mesh(
+        dtype_name="bfloat16",
+        use_ragged_sort=False,
+        wi_tile_fwd_batch_seq=128,
+        emb_dim=128,
+        sparse_matmul=True,
+        use_ring_of_experts=False,
+    )
+    cfg_dense, _, _ = self._build_cfg_and_mesh(
+        dtype_name="bfloat16",
+        use_ragged_sort=False,
+        wi_tile_fwd_batch_seq=128,
+        emb_dim=128,
+        sparse_matmul=False,
+        use_ring_of_experts=False,
+    )
+    batch = cfg_sparse.global_batch_size_to_train_on
+    x = jax.random.normal(
+        jax.random.PRNGKey(42), (batch, cfg_sparse.max_target_length, cfg_sparse.emb_dim), dtype=cfg_sparse.dtype
+    )
+    token_mask = (
+        None if use_ep else (jnp.arange(cfg_sparse.max_target_length)[None, :] < cfg_sparse.max_target_length // 2)
+    )
+    if token_mask is not None:
+      token_mask = jnp.broadcast_to(token_mask, (batch, cfg_sparse.max_target_length))
+      x = jnp.where(token_mask[..., None], x, jnp.zeros_like(x))
+
+    def _run_block(cfg, params_override=None):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", None),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          weight_dtype=cfg.weight_dtype,
+          rngs=nnx.Rngs(params=7),
+      )
+      gdef, params, rest = nnx.split(block, nnx.Param, ...)
+      if params_override is not None:
+        params = params_override
+
+      def _loss(p, inp):
+        out, _, _ = nnx.merge(gdef, p, rest, copy=True)(inp, token_mask=token_mask)
+        return jnp.mean(out.astype(jnp.float32) ** 2), out
+
+      return params, jax.jit(jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(params, x)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_sparse.logical_axis_rules):
+      params_sparse, ((loss_s, out_s), (gp_s, gx_s)) = _run_block(cfg_sparse)
+      _, ((loss_d, out_d), (gp_d, gx_d)) = _run_block(cfg_dense, params_override=params_sparse)
+
+    self.assertTrue(np.isfinite(float(loss_s)), f"Non-finite TPU ragged_dot loss: {loss_s}")
+    np.testing.assert_allclose(float(loss_s), float(loss_d), rtol=2e-2, atol=2e-2)
+    out_s_f, out_d_f = np.asarray(out_s, dtype=np.float32), np.asarray(out_d, dtype=np.float32)
+    self.assertTrue(np.all(np.isfinite(out_s_f)), "Non-finite TPU ragged_dot forward output")
+    np.testing.assert_allclose(out_s_f, out_d_f, rtol=2e-2, atol=2e-2)
+    for name, ref_arr, got_arr in (
+        ("dx", gx_d, gx_s),
+        *(
+            (jax.tree_util.keystr(path), r, g)
+            for (path, r), g in zip(
+                jax.tree_util.tree_leaves_with_path(gp_d),
+                jax.tree_util.tree_leaves(gp_s),
+            )
+        ),
+    ):
+      r_f, g_f = np.asarray(ref_arr, dtype=np.float32), np.asarray(got_arr, dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(g_f)), f"Non-finite TPU ragged_dot grad for {name}")
+      np.testing.assert_allclose(
+          g_f, r_f, rtol=0.0, atol=3e-2 * float(np.max(np.abs(r_f))) + 1e-5, err_msg=f"Grad mismatch for {name}"
+      )
+
+
 if __name__ == "__main__":
   absltest.main()
