@@ -1089,6 +1089,7 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
           moe_flat_fsdp_weights=False,
           moe_dropless_fallback=None,
           load_balance_loss_weight=0.0,
+          moe_transpose_wo_drhs=False,
       ),
       mesh=SimpleNamespace(
           axis_names=("diloco", "fsdp", "expert"), shape={"diloco": 2, "fsdp": 32, "expert": expert_parallelism}
@@ -1123,7 +1124,7 @@ def test_sparse_matmul_repairs_batch_specs_only_without_expert_parallelism(exper
     return lambda x, *_args: (x, None, None, jnp.bool_(False), jnp.bool_(False), None)
 
   with mock.patch.object(jax, "shard_map", side_effect=fake_shard_map):
-    output, _, _ = moe.RoutedMoE.sparse_matmul(
+    output, _, _ = moe.RoutedMoE.sparse_matmul(  # pylint: disable=unbalanced-tuple-unpacking
         fake_moe,
         inputs,
         gate_logits,
@@ -1181,6 +1182,7 @@ def test_sparse_matmul_pins_expert_kernel_all_gather_when_the_upcast_is_an_ident
           moe_flat_fsdp_weights=False,
           moe_dropless_fallback=None,
           load_balance_loss_weight=0.0,
+          moe_transpose_wo_drhs=False,
       ),
       mesh=SimpleNamespace(axis_names=("diloco", "fsdp", "expert"), shape={"diloco": 2, "fsdp": 32, "expert": 1}),
       rngs=object(),

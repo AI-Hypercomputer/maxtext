@@ -1503,6 +1503,13 @@ class SplashAttention(BaseModel):
   )
 
 
+def _reject_unless(setting: str, requirements: list[tuple[bool, str]]) -> None:
+  """Raises a ValueError naming every requirement of `setting` that is not met."""
+  unmet = [requirement for met, requirement in requirements if not met]
+  if unmet:
+    raise ValueError(f"{setting} requires: {'; '.join(unmet)}.")
+
+
 class MoEGeneral(BaseModel):
   """General configuration for Mixture of Experts (MoE) layers."""
 
@@ -2486,12 +2493,7 @@ class MoEGeneral(BaseModel):
   # mlp_bias, remat_policy, the parallelism degrees, ...) directly: they run on the combined configs (MaxTextConfig
   # and RLConfig), which have all of them, so a renamed field fails loudly instead of passing the check.
 
-  @staticmethod
-  def _reject_unless(setting: str, requirements: list[tuple[bool, str]]) -> None:
-    """Raises a ValueError naming every requirement of `setting` that is not met."""
-    unmet = [requirement for met, requirement in requirements if not met]
-    if unmet:
-      raise ValueError(f"{setting} requires: {'; '.join(unmet)}.")
+  _reject_unless = staticmethod(_reject_unless)
 
   def _ring_of_experts_ragged_sort_requirements(self) -> list[tuple[bool, str]]:
     """What the MoE layer needs to run the ring-of-experts ragged sort."""
@@ -2543,6 +2545,30 @@ class MoEKernels(BaseModel):
   )
   wi_tile_fwd_embed_dim: int = Field(1024, description="forward pass tiling dimension for embedding in GMM for wi.")
   wi_tile_fwd_mlp_dim: int = Field(1024, description="forward pass tiling dimension for MLP in GMM for wi.")
+  wi_tile_fwd_rhs_buffer_count: int = Field(
+      0,
+      description=(
+          "VMEM pipeline buffer count for RHS weights in the Tokamax GMM v2 wi forward kernel. "
+          "0 leaves the default dispatch route and kernel buffer count (3) untouched. Any value >= 2 "
+          "(including 3) routes wi forward through upstream Tokamax gmm_v2 with that explicit "
+          "TileSizes.rhs_buffer_count (e.g., 2 for double-buffering so full-width wi_tile_fwd_mlp_dim fits in VMEM). "
+          "Requires non-GPU hardware, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, "
+          "use_gmm_v2_heuristic_tiling=False, num_moe_emb_chunks=0, and moe_use_fused_gmm3d=False."
+      ),
+  )
+  moe_transpose_wo_drhs: bool = Field(
+      False,
+      description=(
+          "Emit dW_o^T [E_local, emb, mlp] directly from upstream Tokamax tgmm_v2(..., transpose_out=True) "
+          "in the RoutedMoE down-projection backward pass so FSDP reduce-scatter runs along axis 1 (emb) "
+          "without a full-size pre-scatter HBM transpose copy, then swaps axes (1, 2) only on the 1/FSDP shard. "
+          "Activates when the per-FSDP-shard embed size is sublane-aligned (multiple of 16 for bf16/fp16, "
+          "8 for fp32) and falls back to the default FSDP reduce-scatter path otherwise. Requires non-GPU hardware, "
+          "sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, use_gmm_v2_heuristic_tiling=False, "
+          "use_qwix_quantization=True when quantization is enabled, quantization != 'serve_fp8_weight', "
+          "and standard 3D wo sharding without QWAG on embed_moe."
+      ),
+  )
   eval_wi_tile_fwd_batch_seq: int = Field(
       512,
       description="evaluation forward pass tiling dimension for batch/sequence in GMM for wi.",
@@ -2625,6 +2651,80 @@ class MoEKernels(BaseModel):
       False,
       description="Whether to use the heuristic tiling from Tokamax GMM v2, when use_gmm_v2=true.",
   )
+
+  @model_validator(mode="after")
+  def validate_wi_tile_fwd_rhs_buffer_count(self) -> "MoEKernels":
+    """Validates wi_tile_fwd_rhs_buffer_count range and GMM v2 prerequisites."""
+    buf = self.wi_tile_fwd_rhs_buffer_count
+    if buf < 0 or buf == 1:
+      raise ValueError(f"wi_tile_fwd_rhs_buffer_count must be 0 (kernel default) or >= 2, got {buf}.")
+    if buf >= 2:
+      _reject_unless(
+          f"wi_tile_fwd_rhs_buffer_count={buf}",
+          [
+              (self.hardware not in ("gpu", "gpu_multiprocess"), "hardware not in ('gpu', 'gpu_multiprocess')"),
+              (self.sparse_matmul, "sparse_matmul=True"),
+              (self.use_tokamax_gmm, "use_tokamax_gmm=True"),
+              (self.use_gmm_v2, "use_gmm_v2=True"),
+              (not self.use_gmm_v2_heuristic_tiling, "use_gmm_v2_heuristic_tiling=False"),
+              (not self.use_te_grouped_gemm, "use_te_grouped_gemm=False"),
+              (not self.te_moe_block, "te_moe_block=False"),
+              (not self.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+              (not self.moe_gmm_v2_tail_chunks, "moe_gmm_v2_tail_chunks=False"),
+              (self.num_moe_emb_chunks == 0, "num_moe_emb_chunks=0"),
+              (not self.use_batch_split_schedule, "use_batch_split_schedule=False"),
+              (
+                  self.attention not in ("vllm_rpa", "vllm_batched_rpa"),
+                  "attention not in ('vllm_rpa', 'vllm_batched_rpa')",
+              ),
+          ],
+      )
+    return self
+
+  @model_validator(mode="after")
+  def validate_moe_transpose_wo_drhs(self) -> "MoEKernels":
+    """Validates moe_transpose_wo_drhs prerequisites (standard 3D wo on Tokamax GMM v2 without QWAG)."""
+    if self.moe_transpose_wo_drhs:
+      _reject_unless(
+          "moe_transpose_wo_drhs=True",
+          [
+              (self.hardware not in ("gpu", "gpu_multiprocess"), "hardware not in ('gpu', 'gpu_multiprocess')"),
+              (self.sparse_matmul, "sparse_matmul=True"),
+              (self.use_tokamax_gmm, "use_tokamax_gmm=True"),
+              (self.use_gmm_v2, "use_gmm_v2=True"),
+              (not self.use_gmm_v2_heuristic_tiling, "use_gmm_v2_heuristic_tiling=False"),
+              (not self.use_te_grouped_gemm, "use_te_grouped_gemm=False"),
+              (not self.te_moe_block, "te_moe_block=False"),
+              (not self.moe_wo_fsdp_on_mlp, "moe_wo_fsdp_on_mlp=False"),
+              (not self.shard_exp_on_fsdp, "shard_exp_on_fsdp=False"),
+              (not self.use_2d_fsdp_sharding, "use_2d_fsdp_sharding=False"),
+              (not self.moe_flat_fsdp_weights, "moe_flat_fsdp_weights=False"),
+              (not self.moe_accumulate_chunk_wgrad, "moe_accumulate_chunk_wgrad=False"),
+              (not self.moe_fsdp_use_two_stage_all_gather, "moe_fsdp_use_two_stage_all_gather=False"),
+              (not self.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+              (not self.prefetch_fsdp_weights, "prefetch_fsdp_weights=False"),
+              (not self.use_batch_split_schedule, "use_batch_split_schedule=False"),
+              (not self.fp8_moe, "fp8_moe=False"),
+              (self.expert_replicas_per_device == 0, "expert_replicas_per_device=0"),
+              (
+                  self.attention not in ("vllm_rpa", "vllm_batched_rpa"),
+                  "attention not in ('vllm_rpa', 'vllm_batched_rpa')",
+              ),
+              (
+                  not self.quantization or self.use_qwix_quantization,
+                  (
+                      "use_qwix_quantization=True when quantization is enabled"
+                      " (non-Qwix quantization builds a GMM rule without bwd_qtype)"
+                  ),
+              ),
+              (self.quantization != QuantizationType.SERVE_FP8_WEIGHT, "quantization != 'serve_fp8_weight'"),
+              (
+                  not (self.quantization and self.use_qwix_quantization and self.shard_embed_moe_on_fsdp),
+                  "no Qwix QWAG gather on embed_moe (disable shard_embed_moe_on_fsdp or Qwix quantization)",
+              ),
+          ],
+      )
+    return self
 
 
 class DeepSeekMoE(BaseModel):

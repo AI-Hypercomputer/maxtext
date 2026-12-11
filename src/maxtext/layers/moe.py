@@ -146,6 +146,60 @@ def _fsdp_all_gather_major_rs_bwd(fsdp_axes: str | tuple[str, ...], dim: int, _,
 _fsdp_all_gather_major_rs.defvjp(_fsdp_all_gather_major_rs_fwd, _fsdp_all_gather_major_rs_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
+def _make_transposed_grad_anchor(
+    w_param: jax.Array,
+    anchor_pspec: P,
+    transposed_param_pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+) -> jax.Array:
+  """Creates a zero-cost [E, N, K] anchor whose backward reduce-scatters dW^T before transposing.
+
+  Forward broadcasts a scalar zero to `(E, N, K)` (elided by XLA) with `anchor_pspec`.
+  Backward receives `dW^T` `[E, N, K]` directly from `tgmm_v2(..., transpose_out=True)`,
+  constrains it to `transposed_param_pspec` so FSDP reduce-scatters along axis 1 without a
+  full-size pre-scatter HBM transpose copy, fences with `optimization_barrier` so XLA does not
+  commute the transpose ahead of the reduce-scatter, and swaps axes `(1, 2)` only on the
+  1/FSDP-sized shard.
+  """
+  del transposed_param_pspec  # Only consumed in the backward pass.
+  out = jax.lax.broadcast(
+      jnp.zeros((), dtype=w_param.dtype),
+      (w_param.shape[0], w_param.shape[2], w_param.shape[1]),
+  )
+  return maybe_shard_with_pspec(out, anchor_pspec, mesh=mesh, shard_mode=shard_mode)
+
+
+def _make_transposed_grad_anchor_fwd(
+    w_param: jax.Array,
+    anchor_pspec: P,
+    transposed_param_pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+) -> tuple[jax.Array, None]:
+  """Forward pass for `_make_transposed_grad_anchor` (no saved residuals)."""
+  return _make_transposed_grad_anchor(w_param, anchor_pspec, transposed_param_pspec, mesh, shard_mode), None
+
+
+def _make_transposed_grad_anchor_bwd(
+    anchor_pspec: P,
+    transposed_param_pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+    _: None,
+    g_t: jax.Array,
+) -> tuple[jax.Array]:  # pylint: disable=g-one-element-tuple
+  """Backward pass: reduce-scatter `dW^T` along axis 1, then transpose the local shard."""
+  g_t = maybe_shard_with_pspec(g_t, anchor_pspec, mesh=mesh, shard_mode=shard_mode)
+  g_t = maybe_shard_with_pspec(g_t, transposed_param_pspec, mesh=mesh, shard_mode=shard_mode)
+  g_t = jax.lax.optimization_barrier(g_t)
+  return (jnp.swapaxes(g_t, 1, 2),)
+
+
+_make_transposed_grad_anchor.defvjp(_make_transposed_grad_anchor_fwd, _make_transposed_grad_anchor_bwd)
+
+
 def _get_te_moe_checkpoint_kwargs(moe_fn) -> dict[str, str]:
   """Return supported TE MoE output remat names."""
   parameters = inspect.signature(moe_fn).parameters
@@ -4623,6 +4677,8 @@ class RoutedMoE(nnx.Module):
         tc_unsort_cfg=None,
         bias=None,
         rhs_amax=None,
+        fwd_rhs_buffer_count=None,
+        rhs_transposed_anchor=None,
     ):
       is_native_kernel = isinstance(kernel, qpl.QArray)
       if self.config.megablox and not self.config.use_tokamax_gmm and not self.config.moe_quantize_token_all_gather:
@@ -4635,10 +4691,19 @@ class RoutedMoE(nnx.Module):
         raise ValueError("The number of input tokens must match the number of expert assignments!")
 
       if self.config.use_te_grouped_gemm:
-        if return_lhs or return_rhs or out_is_3d or tc_unsort_cfg is not None:
+        if (
+            return_lhs
+            or return_rhs
+            or out_is_3d
+            or tc_unsort_cfg is not None
+            or fwd_rhs_buffer_count is not None
+            or rhs_transposed_anchor is not None
+        ):
           raise NotImplementedError(
-              "use_te_grouped_gemm does not support return_lhs, return_rhs, out_is_3d or a fused TC unsort "
-              f"(got {return_lhs=}, {return_rhs=}, {out_is_3d=}, tc_unsort={tc_unsort_cfg is not None})."
+              "use_te_grouped_gemm does not support return_lhs, return_rhs, out_is_3d, a fused TC unsort,"
+              " fwd_rhs_buffer_count or rhs_transposed_anchor "
+              f"(got {return_lhs=}, {return_rhs=}, {out_is_3d=}, tc_unsort={tc_unsort_cfg is not None},"
+              f" {fwd_rhs_buffer_count=}, has_rhs_transposed_anchor={rhs_transposed_anchor is not None})."
           )
         # Highest priority when the flag is on. Skip megablox/tokamax tile padding:
         # TE v1 walks only sum(group_sizes) rows and zeros the leftover.
@@ -4762,6 +4827,8 @@ class RoutedMoE(nnx.Module):
             ),
             **({"out_is_3d": True} if out_is_3d else {}),
             **({"tc_routing": tc_routing, "tc_unsort_cfg": tc_unsort_cfg} if tc_unsort_cfg is not None else {}),
+            **({"fwd_rhs_buffer_count": fwd_rhs_buffer_count} if fwd_rhs_buffer_count is not None else {}),
+            **({"rhs_transposed_anchor": rhs_transposed_anchor} if rhs_transposed_anchor is not None else {}),
         )
       else:
         # jax.lax.ragged_dot takes no group_offset and expects one group per expert in `kernel`.
@@ -5813,6 +5880,7 @@ class RoutedMoE(nnx.Module):
       if not gather_weights:
         wi_gather_axes = []
       use_te_bias = self.config.use_te_grouped_gemm and self.config.mlp_bias
+      wi_fwd_rhs_buffer_count = self.config.wi_tile_fwd_rhs_buffer_count or None
 
       def _gmm_maybe_bias(x_, w_, bias_, partial_sum=None, *, return_lhs=False, return_rhs=False, rhs_amax_=None):
         # With return_lhs / return_rhs, gmm returns (out, [lhs], [rhs]); bias and mask apply to `out` only.
@@ -5827,6 +5895,7 @@ class RoutedMoE(nnx.Module):
             return_rhs=return_rhs,
             bias=bias_ if te_bias else None,
             rhs_amax=rhs_amax_,
+            **({"fwd_rhs_buffer_count": wi_fwd_rhs_buffer_count} if wi_fwd_rhs_buffer_count is not None else {}),
         )
         layer, extras = (res[0], tuple(res[1:])) if return_lhs or return_rhs else (res, ())
         if te_bias:
@@ -6306,6 +6375,7 @@ class RoutedMoE(nnx.Module):
         gather_weights=True,
         return_weights=False,
         moe_qwag_weight_amax=None,
+        wo_anchor=None,
     ):
       """The activation and the down projection, per routed token."""
       tc_prescaled = (
@@ -6380,15 +6450,17 @@ class RoutedMoE(nnx.Module):
                 ),
             ),
         }
+      wo_rhs = jax.lax.stop_gradient(wo) if wo_anchor is not None else wo
       intermediate_output = gmm_fn(
           intermediate_layer,
-          wo,
+          wo_rhs,
           tiling=wo_tile_size,
           weight_gather_axes=wo_gather_axes,
           bias=wo_bias if use_te_wo_bias else None,
           return_rhs=return_weights,
           rhs_amax=None if moe_qwag_weight_amax is None else moe_qwag_weight_amax[2],
           **({"out_is_3d": True} if x_is_3d else {}),
+          **({"rhs_transposed_anchor": wo_anchor} if wo_anchor is not None else {}),
           **tc_unsort_kwargs,
       )
       if return_weights:
@@ -6496,6 +6568,7 @@ class RoutedMoE(nnx.Module):
         moe_qwag_weight_amax=None,
         gathered_topk=None,
         combine_after=None,
+        wo_anchor=None,
     ):
       def _unpermute_inputs(intermediate_output, routing):
         """moe_ring_pipeline_mode='combine_per_chunk': orders this chunk's unpermute after the previous chunk's
@@ -6664,6 +6737,7 @@ class RoutedMoE(nnx.Module):
               gather_weights=gather_weights,
               return_weights=return_weights,
               moe_qwag_weight_amax=moe_qwag_weight_amax,
+              wo_anchor=wo_anchor,
           )
       )
 
@@ -6852,9 +6926,49 @@ class RoutedMoE(nnx.Module):
       )
       return pspec.update(partitions=sharded_parts), (gather_entry, fsdp_dim)
 
+    use_transpose_wo_drhs = self.config.moe_transpose_wo_drhs and self.config.hardware != "cpu"
+    wo_anchor_pspec = None
+    wo_transposed_param_pspec = None
+    if use_transpose_wo_drhs:
+      if weight_gather or _reduced_axes(wo_kernel) or not isinstance(wo_kernel, jax.Array) or wo_kernel.ndim != 3:
+        raise NotImplementedError(
+            "moe_transpose_wo_drhs=True requires an ungathered, unquantized 3D wo array without QWAG or"
+            " prefetch_fsdp_weights."
+        )
+      wo_param_pspec = (
+          getattr(getattr(jax.typeof(wo_kernel), "sharding", None), "spec", None)
+          if self.config.shard_mode == ShardMode.EXPLICIT
+          else None
+      )
+      if wo_param_pspec is None:
+        wo_param_pspec = adjust_pspec_for_indivisible_shapes(
+            self._logical_to_mesh_axes(self.wo_kernel_axes), wo_kernel.shape, self.mesh
+        )
+      param_parts = tuple(wo_param_pspec.partitions if isinstance(wo_param_pspec, P) else wo_param_pspec)
+      param_parts = param_parts + (None,) * (3 - len(param_parts))
+      # Dim-1 reduce-scatter on bf16/fp16/fp32 dW_o^T [E_local, emb, mlp] only helps when wo dim 2 carries an FSDP
+      # axis and the per-shard embed slice is sublane-aligned (16 for bf16/fp16, 8 for fp32); otherwise fall back
+      # cleanly instead of emitting a wasted transpose barrier or shifting FSDP onto lane-tiled dim 2.
+      dim2_axes = _active_mesh_axes(param_parts[2])
+      fsdp_dim2_axes = fsdp_axes_for_dim(dim2_axes)
+      dim2_shards = math.prod(self.mesh.shape[a] for a in dim2_axes)
+      sublane_align = 8 * max(1, 4 // min(jnp.dtype(self.dtype).itemsize, jnp.dtype(wo_kernel.dtype).itemsize))
+      if not fsdp_dim2_axes or (
+          wo_kernel.shape[2] % dim2_shards != 0 or (wo_kernel.shape[2] // dim2_shards) % sublane_align != 0
+      ):
+        use_transpose_wo_drhs = False
+      else:
+        pspec_parts = tuple(wo_pspec.partitions if isinstance(wo_pspec, P) else wo_pspec)
+        pspec_parts = pspec_parts + (None,) * (3 - len(pspec_parts))
+        wo_anchor_pspec = P(pspec_parts[0], pspec_parts[2], pspec_parts[1])
+        wo_transposed_param_pspec = P(param_parts[0], param_parts[2], param_parts[1])
+
     w0_in_pspec, w0_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w0_kernel, w0_pspec, self.wi_kernel_axes)
     w1_in_pspec, w1_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w1_kernel, w1_pspec, self.wi_kernel_axes)
-    wo_in_pspec, wo_fsdp_ag = _maybe_in_shard_map_fsdp_spec(wo_kernel, wo_pspec, self.wo_kernel_axes)
+    if use_transpose_wo_drhs:
+      wo_in_pspec, wo_fsdp_ag = wo_pspec, None
+    else:
+      wo_in_pspec, wo_fsdp_ag = _maybe_in_shard_map_fsdp_spec(wo_kernel, wo_pspec, self.wo_kernel_axes)
 
     in_specs = (
         input_partition_pspec,
@@ -6885,7 +6999,7 @@ class RoutedMoE(nnx.Module):
         for axis in mesh_axes_for_dim(dim)
     }
     overflow_mesh_axes = tuple(axis for axis in self.mesh.axis_names if axis in input_mesh_axes)
-    in_specs += (qwag_amax_pspecs,)
+    in_specs += (qwag_amax_pspecs, wo_anchor_pspec)
 
     @functools.partial(
         jax.shard_map,
@@ -6921,6 +7035,7 @@ class RoutedMoE(nnx.Module):
         per_expert_scale=None,
         token_mask=None,
         moe_qwag_weight_amax=None,
+        wo_anchor=None,
     ):
       # The expert weights (w0/w1/wo) are all-gathered over FSDP once at this
       # shard_map entry (either via the explicit `_fsdp_all_gather_major_rs` below
@@ -7070,6 +7185,7 @@ class RoutedMoE(nnx.Module):
               gather_weights=gather_c,
               return_weights=return_c,
               moe_qwag_weight_amax=moe_qwag_weight_amax,
+              wo_anchor=wo_anchor,
           )
           if return_c:
             cur_w0, cur_w1, cur_wo = w0_c, w1_c, wo_c
@@ -7148,6 +7264,7 @@ class RoutedMoE(nnx.Module):
               token_mask=token_mask,
               moe_qwag_weight_amax=moe_qwag_weight_amax,
               gathered_topk=packed_topk,
+              wo_anchor=wo_anchor,
           )
           if not defer_small_ars:
             bias_updates = finalize_bias_updates(bias_updates)
@@ -7222,6 +7339,7 @@ class RoutedMoE(nnx.Module):
               moe_qwag_weight_amax=moe_qwag_weight_amax,
               gathered_topk=chunk_gathered_topk,
               combine_after=outs[-1] if (combine_per_chunk_enabled and outs) else None,
+              wo_anchor=wo_anchor,
           )
           if accum_chunk_wgrad:
             cur_w0, cur_w1, cur_wo = chunk_weights
@@ -7341,6 +7459,7 @@ class RoutedMoE(nnx.Module):
               force_dropless=True,
               per_expert_scale=per_expert_scale,
               token_mask=token_mask_c,
+              wo_anchor=wo_anchor,
           )
           return carry, (out_c, lb_c, bu_c, req_c, ratio_c)
 
@@ -7478,6 +7597,16 @@ class RoutedMoE(nnx.Module):
       # Skipped with prefetch_fsdp_weights: the weights arrive already gathered.
       w0_kernel, w1_kernel, wo_kernel = _forward_optimization_barrier((w0_kernel, w1_kernel, wo_kernel))
 
+    if use_transpose_wo_drhs:
+      wo_anchor = _make_transposed_grad_anchor(
+          wo_kernel,
+          wo_anchor_pspec,
+          wo_transposed_param_pspec,
+          self.mesh,
+          self.config.shard_mode,
+      )
+    else:
+      wo_anchor = None
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
     w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_in_pspec)
     w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_in_pspec)
@@ -7849,6 +7978,7 @@ class RoutedMoE(nnx.Module):
         per_expert_scale,
         token_mask,
         moe_qwag_weight_amax,
+        wo_anchor,
     )
     output, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf = route_and_compute_outputs[:6]
     extra_idx = 6

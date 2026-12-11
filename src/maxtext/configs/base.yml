@@ -495,6 +495,8 @@ moe_ep_all_gather_sparse_core_id: 1
 wi_tile_fwd_batch_seq: 512
 wi_tile_fwd_embed_dim: 1024
 wi_tile_fwd_mlp_dim: 1024
+wi_tile_fwd_rhs_buffer_count: 0 # VMEM pipeline RHS buffer count for Tokamax GMM v2 wi forward (0 = kernel default 3; >= 2 routes via upstream gmm_v2).
+moe_transpose_wo_drhs: false # emit transposed dW_o^T [E_local, emb, mlp] directly from Tokamax tgmm_v2(..., transpose_out=True) so FSDP reduce-scatter runs on axis 1 without a full pre-scatter transpose copy.
 eval_wi_tile_fwd_batch_seq: 512
 eval_wi_tile_fwd_embed_dim: 1024
 eval_wi_tile_fwd_mlp_dim: 1024
