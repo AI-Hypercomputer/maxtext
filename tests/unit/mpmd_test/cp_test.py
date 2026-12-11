@@ -23,8 +23,10 @@ sequences on the same tokens (cp=1 at fewer, longer microbatches), in fp32.
 """
 
 import concurrent.futures
+import dataclasses
 import functools
 import unittest
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +39,7 @@ from maxtext.experimental.mpmd.jax.deepseek import attention
 from maxtext.experimental.mpmd.jax.deepseek import rope
 from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig
 from maxtext.experimental.mpmd.jax import ds_ep
+from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
 from maxtext.experimental.mpmd.jax import testing
 
 try:
@@ -256,6 +259,193 @@ class CPAttention(unittest.TestCase):
     logits = jnp.einsum("bqhd,bkhd->bhqk", q, k)
     p = jax.nn.softmax(jnp.where(keep[None, None], logits, -1e30), axis=-1)
     self.assertLess(_rel(out, jnp.einsum("bhqk,bkhd->bqhd", p, v)), 1e-5)
+
+
+def _pipeline_grads(p, params, wc0, toks, tgts, overlap):
+  """(loss, grads per chunk in chunk order) of one pass of `p` on host tokens."""
+  batch = p.put_batch(toks, tgts)
+  if overlap:
+    grads, _, lacc = p.loss_and_grads_overlap(params, wc0, batch)
+  else:
+    gaccs, lacc = p.loss_and_grads(params, batch)
+    grads = [p.stages[s].reduce(gaccs[s])[0] for s in range(p.S)]
+  return float(jnp.sum(lacc)), [grads[ch.stage][p.slot[ch.index]] for ch in p.chunks]
+
+
+@testing.needs_devices(
+    8, "context-parallel rows, one a stage device: written for two stages of fsdp 2 x ep 2 (cp 4: ep 4)"
+)
+class CPPipeline(unittest.TestCase):
+  """A pipeline of cp-chunked microbatches against one of whole sequences on the same tokens and weights (top-k
+  routing: random routing draws over the EP group's tokens, which context parallelism lays out differently): the
+  loss and every gradient leaf, fp32, ragged_dot experts and the argsort dispatch (no MaxText kernel)."""
+
+  def _check(self, cp, fsdp, ep, gbs, kernel, overlap, **kw):
+    from tests.unit.mpmd_test.ds_ep_test import tiny_xla
+
+    seq = 256
+    scfg = tiny_xla(
+        layers=4, fsdp=fsdp, ep=ep, random_routing=False, fsdp_collectives="xla" if max(fsdp, ep) > 2 else "ppermute"
+    )
+    scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel=kernel))
+    per_stage = fsdp * ep
+    # init_by_chunk: chunk c's weights whatever the placement, so the reference may take the default schedule
+    # (a named schedule may want more microbatches than the whole-sequence pipeline, at 1/cp of them, has)
+    mk = lambda c, m, **k: dsp.Pipeline(
+        scfg,
+        n_stages=2,
+        chunks_per_stage=2,
+        n_micro=m,
+        global_batch=gbs,
+        seq=seq,
+        overlap=overlap,
+        cp=c,
+        init_by_chunk=True,
+        **k,
+    )
+    p = mk(cp, gbs * cp // per_stage, **kw)  # one row a stage device
+    q = mk(1, gbs // per_stage)  # whole sequences: fewer microbatches
+    self.assertEqual((p.rows, p.row_len, q.rows, q.row_len), (per_stage, seq // cp, per_stage, seq))
+    params, _, wc0 = p.init(jax.random.key(1))
+    params_q, _, wc0_q = q.init(jax.random.key(1))
+    for a, b in zip(jax.tree.leaves(p.chunk_trees(params)), jax.tree.leaves(q.chunk_trees(params_q))):
+      np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    rng = np.random.default_rng(0)
+    toks = rng.integers(0, scfg.model.vocab_size, size=(gbs, seq), dtype=np.int32)
+    tgts = np.roll(toks, -1, axis=1)
+    loss, g = _pipeline_grads(p, params, wc0, toks, tgts, overlap)
+    loss_q, g_q = _pipeline_grads(q, params_q, wc0_q, toks, tgts, overlap)
+    worst, at = 0.0, ""
+    for c, (a, b) in enumerate(zip(g, g_q)):
+      for (path, x), y in zip(jax.tree_util.tree_flatten_with_path(a)[0], jax.tree.leaves(b), strict=True):
+        e = _rel(x, y)
+        if e > worst:
+          worst, at = e, f"chunk {c} {jax.tree_util.keystr(path)}"
+    print(
+        f"cp={cp} (M={p.M}) vs whole sequences (M={q.M}), {kernel}, overlap={overlap}: loss {loss:.7f} vs "
+        f"{loss_q:.7f}, worst grad rel err {worst:.2e} at {at}"
+    )
+    self.assertLess(abs(loss - loss_q) / abs(loss_q), 1e-5)
+    self.assertLess(worst, 1e-4, at)
+    return p
+
+  @pytest.mark.scheduled_only
+  def test_cp2(self):
+    kernel = "tokamax_splash" if HAVE_TOKAMAX else "reference"
+    for overlap in (False, True):
+      with self.subTest(overlap=overlap):
+        p = self._check(2, fsdp=2, ep=2, gbs=8, kernel=kernel, overlap=overlap)
+        self.assertEqual(p.M, 4)
+
+  @pytest.mark.scheduled_only
+  def test_cp4(self):
+    for overlap in (False, True):
+      with self.subTest(overlap=overlap):
+        p = self._check(4, fsdp=1, ep=4, gbs=4, kernel="reference", overlap=overlap)
+        self.assertEqual(p.M, 4)
+
+  @pytest.mark.scheduled_only
+  def test_cp2_pairs_and_stash(self):
+    """cp through interleaved 1F1B's F&B pairs, and through the V placement with the stash schedule's programs."""
+    kernel = "tokamax_splash" if HAVE_TOKAMAX else "reference"
+    self._check(2, fsdp=2, ep=2, gbs=8, kernel=kernel, overlap=True, schedule="interleaved", pair_stages="all")
+    self._check(
+        2,
+        fsdp=2,
+        ep=2,
+        gbs=8,
+        kernel=kernel,
+        overlap=True,
+        placement="v",
+        schedule="stash",
+        stash="lite",
+        stash_budget_gib=1.0,
+    )
+
+  @pytest.mark.scheduled_only
+  def test_cp2_pipeline_matches_monolithic_cp2(self):
+    """compare_with_reference -- one monolithic shard_map running the same cp=2 layers -- holds at cp=2: the
+    pipeline's order, boundary copies and overlap plan with context-parallel rows.  A consistency check, not one
+    of CP: a bug in cp_kv_context, cp_chunk or the positions is on both sides and cancels.  CPAttention and
+    test_cp2 / test_cp4, against whole sequences, check CP itself."""
+    from tests.unit.mpmd_test.ds_ep_test import compare_with_reference, tiny_xla
+
+    p = dsp.Pipeline(
+        tiny_xla(layers=4), n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256, overlap=True, cp=2
+    )
+    compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4)
+
+  @pytest.mark.scheduled_only
+  def test_cp2_explicit_vs_auto(self):
+    """shard_mode explicit against auto at cp=2 under V placement (M=4
+    microbatches of one row a device), lax FSDP collectives,
+    the gather embedding and top-k routing: every gradient leaf, the stage
+    sumsqs and the loss, and the step after them, bit for bit -- the embedding
+    table's too: either mode's backward scatter-adds the tokens' rows into the
+    accumulator itself (ds_ep.embed_grad), a row hit by several tokens one
+    token at a time.  (Autodiff's zero table with the rows scattered in, added
+    to the accumulator, had XLA fold the add into the scatter under explicit
+    alone, whose accumulator has no leading partial axis: a few of the table's
+    elements a float32 ulp apart.)"""
+    from tests.unit.mpmd_test.ds_ep_test import assert_same_run, explicit, mode_run, tiny_xla
+
+    sc = tiny_xla(layers=4, random_routing=False, fsdp_collectives="xla", iota_embed=False, remat_fused_last=True)
+    runs = [
+        mode_run(
+            dsp.Pipeline(
+                scfg,
+                n_stages=2,
+                chunks_per_stage=2,
+                n_micro=4,
+                global_batch=8,
+                seq=256,
+                cp=2,
+                placement="v",
+                init_by_chunk=True,
+            ),
+            2,
+            4,
+            steps=1,
+        )
+        for scfg in (sc, explicit(sc))
+    ]
+    assert_same_run(self, runs[1], runs[0], "cp2 V")
+    print(
+        f'cp=2 V: explicit vs auto, all {len(runs[0]["grads"])} gradient leaves bitwise; loss ' f'{runs[0]["loss"]:.7f}'
+    )
+
+  def test_build_keeps_a_cp_override(self):
+    """build puts --cp in its StageConfig, so a cp passed to build as a StageConfig override stays (Pipeline's
+    own cp keyword overrides scfg.cp only when given); and that keyword re-validates the config without
+    repeating the padded-tiling warning the config gave (review F29, F36)."""
+    from tests.unit.mpmd_test.ds_ep_test import TINY_ARGS, tiny_xla
+
+    ap = dsp.make_parser()
+    a = ap.parse_args(TINY_ARGS + ["--gbs", "2"])  # a sequence a microbatch: cp=2 is a row a device
+    self.assertEqual(a.cp, 1)
+    self.assertEqual(dsp.build(a, cp=2).cp, 2)
+    self.assertEqual(dsp.build(ap.parse_args(TINY_ARGS + ["--gbs", "2", "--cp", "2"])).scfg.cp, 2)
+    with warnings.catch_warnings(record=True) as w:
+      warnings.simplefilter("always")
+      padded = dataclasses.replace(tiny_xla(layers=4), gmm_impl="megablox", wi_tiling=(512, 1024, 512) * 3)
+      self.assertEqual(sum(ds_ep.TILING_WARNING in str(x.message) for x in w), 1)  # tk 1024 > emb 256
+      p = dsp.Pipeline(padded, n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256, cp=2, schedule="1f1b")
+    self.assertEqual(p.scfg.cp, 2)
+    self.assertEqual(sum(ds_ep.TILING_WARNING in str(x.message) for x in w), 1)
+
+  def test_rows_and_checks(self):
+    from tests.unit.mpmd_test.ds_ep_test import tiny_xla
+
+    scfg = tiny_xla(layers=4)
+    p = dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256, cp=2)
+    self.assertEqual((p.cp, p.scfg.cp, p.mbs, p.rows, p.row_len), (2, 2, 2, 4, 128))
+    a = np.arange(2 * 256).reshape(2, 256)
+    np.testing.assert_array_equal(p.cp_rows(a), a.reshape(4, 128))
+    self.assertIn("cp=2: 4 rows of 128", p.summary())
+    with self.assertRaisesRegex(ValueError, "exactly one a stage device"):
+      dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=2, n_micro=2, global_batch=8, seq=256, cp=2)
+    with self.assertRaisesRegex(ValueError, "dividing ep=2"):
+      dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=2, n_micro=8, global_batch=8, seq=256, cp=4)
 
 
 class CPConfig(unittest.TestCase):
