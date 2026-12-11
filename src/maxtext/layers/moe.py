@@ -4635,6 +4635,10 @@ class RoutedMoE(nnx.Module):
       is_tpu = self.mesh.devices.flat[0] == "tpu"
       # TPU needs random mosaic_fusion_group; GPU/CPU needs deterministic ID for autotuner sync
       mosaic_group_id = f"{random.randint(0, 1000000000)}" if is_tpu else "0"
+      # TPU XLA ragged_dot leaves padded tail rows (>= sum(group_sizes)) uninitialized in both
+      # forward output and backward d_lhs; mask inputs and output with select semantics.
+      valid_rows = (jnp.arange(m, dtype=jnp.int32) < jnp.sum(group_sizes, dtype=jnp.int32))[:, None]
+      inputs = jnp.where(valid_rows, inputs, 0)
       with set_xla_metadata(
           ragged_dot_tiling=",".join([str(t) for t in tiling]),
           mosaic_fusion_group=mosaic_group_id,
@@ -4645,6 +4649,7 @@ class RoutedMoE(nnx.Module):
             group_sizes=group_sizes,
             preferred_element_type=self.dtype,
         )
+      output = jnp.where(valid_rows, output, 0)
       if isinstance(kernel, aqt.QTensor):
         # Multiply outputs by the kernely scale
         scales = jnp.take(kernel.scale[0].squeeze(), indices=expert_assignments, axis=0)
