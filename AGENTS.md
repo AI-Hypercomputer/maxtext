@@ -88,7 +88,11 @@ reviewing MaxText changes.
 ## 4. Formatting, Domain Guides, and Workflows
 
 * **Style & License:** Include the Apache 2.0 license header on `.py` files and
-  use 2-space indentation with max line length 122 (`pyink`, `pylintrc`).
+  use 2-space indentation with max line length 122 (`pyink`, `pylintrc`). When
+  installing or running `pyink` or other linters locally (rather than via
+  `pre-commit` / `lint.sh`), read the pinned `rev:` versions from
+  `.pre-commit-config.yaml` and install those exact versions so formatting
+  matches CI.
 * **Domain Guides, Skills & Self-Review:** Follow matching checklists in
   `.agents/review/` (`workflows.md`, `config-checkpoint.md`, `kernels.md`,
   `m3.md`, `performance.md`, `testing.md`), check `.agents/skills/` for task workflows (see
