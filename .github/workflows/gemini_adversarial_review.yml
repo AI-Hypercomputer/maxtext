@@ -1,0 +1,676 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Opt-in, two-stage adversarial Gemini review of a pull request. Two isolated,
+# strictly read-only Stage-1 critic jobs (`code_critic` and `test_critic`) run
+# in parallel on fresh runner VMs with `pull-requests: read` and `tools.core`
+# allowlists; a separate Stage-2 `judge` job then re-validates their structured
+# JSON findings on a clean VM, challenges every candidate against live code and
+# Do-Not-Flag memory, and posts one COMMENT review.
+#
+# Standalone: it leaves gemini_dispatch.yml and gemini_review.yml unchanged, and
+# its triggers never start them: the `adversarial-review` label does not
+# contain 'gemini-review', and `/adversarial-review` comments do not start with
+# '@gemini-cli'. Request a review with any of:
+#   - the `adversarial-review` label (labels require triage access);
+#   - a PR comment that is `/adversarial-review`, optionally followed by a space
+#     and focus areas, from an OWNER, MEMBER, or COLLABORATOR;
+#   - a manual run (workflow_dispatch) with the pull request number.
+#
+# Interaction with the regular review: the judge posts with the same identity
+# (the GitHub App when `vars.APP_ID` is set), so gemini_review_state.py treats
+# an adversarial review as one of the bot's own reviews. It counts toward
+# GEMINI_MAX_AUTO_REVIEWS, an automatic review of the same head commit is
+# skipped, a later automatic review compares against the adversarial review's
+# commit (incremental or skipped), and the regular review follows up on (and
+# never repeats) the adversarial review's inline threads.
+
+name: 'Gemini Adversarial Review'
+
+on:
+  # PR conversation comments that are /adversarial-review (optionally followed
+  # by a space and focus areas). Gated below to OWNER, MEMBER, and COLLABORATOR
+  # authors; never runs PR code.
+  issue_comment:  # zizmor: ignore[dangerous-triggers] gated to maintainers; never checks out or runs PR code
+    types: ['created']
+
+  # The adversarial-review label on PRs from branches of this repository.
+  pull_request:
+    types: ['labeled']
+
+  # The adversarial-review label on PRs from forks, which do not receive
+  # secrets on `pull_request` events. SECURITY: this event runs with secrets
+  # and the workflow definition from the base branch; every job checks out the
+  # base commit and reads the PR only through the GitHub API.
+  pull_request_target:  # zizmor: ignore[dangerous-triggers] never checks out or runs PR code (see above)
+    types: ['labeled']
+
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: 'Number of the pull request to review.'
+        required: true
+        type: 'number'
+      additional_context:
+        description: 'Optional focus areas for the critics.'
+        required: false
+        type: 'string'
+
+permissions: {}
+
+defaults:
+  run:
+    shell: 'bash'
+
+jobs:
+  code_critic:
+    name: 'Stage 1: code critic'
+    if: |-
+      github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.event.sender.type == 'User' &&
+        github.event.label.name == 'adversarial-review'
+      ) || (
+        github.event_name == 'pull_request_target' &&
+        github.event.pull_request.head.repo.full_name != github.repository &&
+        github.event.sender.type == 'User' &&
+        github.event.label.name == 'adversarial-review'
+      ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        github.event.sender.type == 'User' &&
+        (github.event.comment.body == '/adversarial-review' || startsWith(github.event.comment.body, '/adversarial-review ')) &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 25
+    # Strictly read-only on GitHub, even when vars.APP_ID is unset.
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+      issues: 'read'
+      pull-requests: 'read'
+    outputs:
+      pr_number: '${{ steps.pr.outputs.number }}'
+      response: '${{ steps.export_findings.outputs.response }}'
+    steps:
+      - name: 'Mint read-only token'
+        id: 'mint_read_token'
+        if: |-
+          ${{ vars.APP_ID }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '${{ vars.APP_ID }}'
+          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
+          permission-contents: 'read'
+          permission-issues: 'read'
+          permission-pull-requests: 'read'
+
+      - name: 'Checkout repository'
+        # SECURITY: for `pull_request_target` runs (fork PRs, which run with
+        # secrets), check out the base commit, never the PR head. Label runs on
+        # same-repository PRs (`pull_request`) check out the PR merge commit,
+        # matching gemini_review.yml.
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: 'false'
+          ref: '${{ github.event_name == ''pull_request_target'' && github.event.pull_request.base.sha || '''' }}'
+
+      - name: 'Resolve pull request'
+        id: 'pr'
+        env:
+          PR_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request_number }}'
+        run: |-
+          if [[ ! "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pull request number: '${PR_NUMBER}'"
+            exit 1
+          fi
+          echo "number=${PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+
+      - name: 'Prepare code-critic context'
+        env:
+          GH_TOKEN: '${{ steps.mint_read_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ steps.pr.outputs.number }}'
+          COMMENT_BODY: '${{ github.event.comment.body }}'
+          DISPATCH_CONTEXT: '${{ inputs.additional_context }}'
+        run: |-
+          mkdir -p .gemini
+          jq -n \
+            --arg repo "${REPOSITORY}" \
+            --arg pr "${PULL_REQUEST_NUMBER}" \
+            --arg dispatch "${DISPATCH_CONTEXT}" \
+            --arg comment "${COMMENT_BODY}" \
+            '{repository: $repo, pull_request_number: $pr,
+              additional_context: ((if $dispatch != "" then $dispatch else ($comment | sub("^/adversarial-review\\s*"; ""; "i")) end) | .[0:2000])}' \
+            > .gemini/context.json
+          head_sha="$(gh api "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}" --jq '.head.sha' || true)"
+          jq -n --arg head_sha "${head_sha}" '{mode: "full", head_sha: $head_sha}' > .gemini/review_mode.json
+          gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/files?per_page=100" \
+            --jq '.[].filename' > "${RUNNER_TEMP}/pr_files.txt"
+          jq -R -s 'split("\n") | map(select(length > 0))' "${RUNNER_TEMP}/pr_files.txt" > "${RUNNER_TEMP}/pr_files.json"
+          python3 .github/scripts/review_memory_and_test_audit.py prepare-memory \
+            --files-json "${RUNNER_TEMP}/pr_files.json" \
+            --exclude-tests \
+            --out-memory .gemini/review_memory.md \
+            --out-focus-areas .gemini/adversarial_focus_areas.md
+
+      - name: 'Run code critic'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        id: 'critic'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GITHUB_TOKEN: '${{ steps.mint_read_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          PULL_REQUEST_NUMBER: '${{ steps.pr.outputs.number }}'
+          REPOSITORY: '${{ github.repository }}'
+        with:
+          gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
+          gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
+          gcp_service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
+          gcp_workload_identity_provider: '${{ vars.GCP_WIF_PROVIDER }}'
+          gemini_api_key: '${{ secrets.GEMINI_API_KEY }}'
+          gemini_cli_version: '${{ vars.GEMINI_CLI_VERSION }}'
+          gemini_debug: '${{ fromJSON(vars.DEBUG || vars.ACTIONS_STEP_DEBUG || false) }}'
+          gemini_model: '${{ vars.GEMINI_MODEL }}'
+          google_api_key: '${{ secrets.GOOGLE_API_KEY }}'
+          use_gemini_code_assist: '${{ vars.GOOGLE_GENAI_USE_GCA }}'
+          use_vertex_ai: '${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}'
+          workflow_name: 'gemini-adversarial-code-critic'
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 40
+              },
+              "telemetry": {
+                "enabled": false,
+                "target": "gcp"
+              },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "PULL_REQUEST_NUMBER",
+                    "REPOSITORY"
+                  ]
+                }
+              },
+              "mcpServers": {
+                "github": {
+                  "command": "docker",
+                  "args": [
+                    "run",
+                    "-i",
+                    "--rm",
+                    "-e",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN",
+                    "ghcr.io/github/github-mcp-server:v0.27.0"
+                  ],
+                  "includeTools": [
+                    "get_commit",
+                    "get_file_contents",
+                    "issue_read",
+                    "pull_request_read",
+                    "search_code"
+                  ],
+                  "env": {
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+                  }
+                }
+              },
+              "tools": {
+                "core": [
+                  "read_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory",
+                  "run_shell_command(cat)",
+                  "run_shell_command(echo)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)"
+                ],
+                "allowed": [
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_search_code"
+                ]
+              }
+            }
+          prompt: '/maxtext-review-code-critic'
+
+      - name: 'Export bounded code-critic findings'
+        # Emits only the bounded fenced JSON block as a job output; the isolated
+        # Stage-2 judge VM re-parses and re-sanitizes it from scratch.
+        id: 'export_findings'
+        if: always()
+        env:
+          CRITIC_RESPONSE: '${{ steps.critic.outputs.response }}'
+        run: |-
+          python3 .github/scripts/review_memory_and_test_audit.py extract-critic-output \
+            --critic code \
+            --env-var CRITIC_RESPONSE \
+            --out-file "${RUNNER_TEMP}/code_findings.txt"
+          delim="EOF_$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          {
+            echo "response<<${delim}"
+            cat "${RUNNER_TEMP}/code_findings.txt"
+            echo ""
+            echo "${delim}"
+          } >> "${GITHUB_OUTPUT}"
+
+  test_critic:
+    name: 'Stage 1: test critic'
+    if: |-
+      github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.event.sender.type == 'User' &&
+        github.event.label.name == 'adversarial-review'
+      ) || (
+        github.event_name == 'pull_request_target' &&
+        github.event.pull_request.head.repo.full_name != github.repository &&
+        github.event.sender.type == 'User' &&
+        github.event.label.name == 'adversarial-review'
+      ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        github.event.sender.type == 'User' &&
+        (github.event.comment.body == '/adversarial-review' || startsWith(github.event.comment.body, '/adversarial-review ')) &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 25
+    # Strictly read-only on GitHub, even when vars.APP_ID is unset.
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+      issues: 'read'
+      pull-requests: 'read'
+    outputs:
+      pr_number: '${{ steps.pr.outputs.number }}'
+      response: '${{ steps.export_findings.outputs.response }}'
+    steps:
+      - name: 'Mint read-only token'
+        id: 'mint_read_token'
+        if: |-
+          ${{ vars.APP_ID }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '${{ vars.APP_ID }}'
+          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
+          permission-contents: 'read'
+          permission-issues: 'read'
+          permission-pull-requests: 'read'
+
+      - name: 'Checkout repository'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: 'false'
+          ref: '${{ github.event_name == ''pull_request_target'' && github.event.pull_request.base.sha || '''' }}'
+
+      - name: 'Resolve pull request'
+        id: 'pr'
+        env:
+          PR_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request_number }}'
+        run: |-
+          if [[ ! "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pull request number: '${PR_NUMBER}'"
+            exit 1
+          fi
+          echo "number=${PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+
+      - name: 'Prepare test-critic context and pre-scan tests'
+        env:
+          GH_TOKEN: '${{ steps.mint_read_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ steps.pr.outputs.number }}'
+          COMMENT_BODY: '${{ github.event.comment.body }}'
+          DISPATCH_CONTEXT: '${{ inputs.additional_context }}'
+        run: |-
+          mkdir -p .gemini
+          jq -n \
+            --arg repo "${REPOSITORY}" \
+            --arg pr "${PULL_REQUEST_NUMBER}" \
+            --arg dispatch "${DISPATCH_CONTEXT}" \
+            --arg comment "${COMMENT_BODY}" \
+            '{repository: $repo, pull_request_number: $pr,
+              additional_context: ((if $dispatch != "" then $dispatch else ($comment | sub("^/adversarial-review\\s*"; ""; "i")) end) | .[0:2000])}' \
+            > .gemini/context.json
+          head_sha="$(gh api "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}" --jq '.head.sha' || true)"
+          jq -n --arg head_sha "${head_sha}" '{mode: "full", head_sha: $head_sha}' > .gemini/review_mode.json
+          gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/files?per_page=100" \
+            --jq '.[].filename' > "${RUNNER_TEMP}/pr_files.txt"
+          jq -R -s 'split("\n") | map(select(length > 0))' "${RUNNER_TEMP}/pr_files.txt" > "${RUNNER_TEMP}/pr_files.json"
+          if ! gh api -H 'Accept: application/vnd.github.v3.diff' \
+              "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}" > "${RUNNER_TEMP}/pr.diff"; then
+            echo "::warning::Could not read the pull request diff (it may be too large); skipping the test pre-scan."
+            : > "${RUNNER_TEMP}/pr.diff"
+          fi
+          python3 .github/scripts/review_memory_and_test_audit.py prepare-memory \
+            --files-json "${RUNNER_TEMP}/pr_files.json" \
+            --out-test-focus-areas .gemini/adversarial_test_focus_areas.md
+          if ! python3 .github/scripts/review_memory_and_test_audit.py scan-tests \
+              --diff-file "${RUNNER_TEMP}/pr.diff" \
+              --out-md .gemini/test_bloat_hints.md; then
+            echo "::warning::Static test pre-scan failed; continuing without pre-scan hints."
+            printf 'Static test pre-scan unavailable for this pull request.\n' > .gemini/test_bloat_hints.md
+          fi
+
+      - name: 'Run test critic'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        id: 'critic'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GITHUB_TOKEN: '${{ steps.mint_read_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          PULL_REQUEST_NUMBER: '${{ steps.pr.outputs.number }}'
+          REPOSITORY: '${{ github.repository }}'
+        with:
+          gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
+          gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
+          gcp_service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
+          gcp_workload_identity_provider: '${{ vars.GCP_WIF_PROVIDER }}'
+          gemini_api_key: '${{ secrets.GEMINI_API_KEY }}'
+          gemini_cli_version: '${{ vars.GEMINI_CLI_VERSION }}'
+          gemini_debug: '${{ fromJSON(vars.DEBUG || vars.ACTIONS_STEP_DEBUG || false) }}'
+          gemini_model: '${{ vars.GEMINI_MODEL }}'
+          google_api_key: '${{ secrets.GOOGLE_API_KEY }}'
+          use_gemini_code_assist: '${{ vars.GOOGLE_GENAI_USE_GCA }}'
+          use_vertex_ai: '${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}'
+          workflow_name: 'gemini-adversarial-test-critic'
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 35
+              },
+              "telemetry": {
+                "enabled": false,
+                "target": "gcp"
+              },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "PULL_REQUEST_NUMBER",
+                    "REPOSITORY"
+                  ]
+                }
+              },
+              "mcpServers": {
+                "github": {
+                  "command": "docker",
+                  "args": [
+                    "run",
+                    "-i",
+                    "--rm",
+                    "-e",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN",
+                    "ghcr.io/github/github-mcp-server:v0.27.0"
+                  ],
+                  "includeTools": [
+                    "get_commit",
+                    "get_file_contents",
+                    "issue_read",
+                    "pull_request_read",
+                    "search_code"
+                  ],
+                  "env": {
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+                  }
+                }
+              },
+              "tools": {
+                "core": [
+                  "read_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory",
+                  "run_shell_command(cat)",
+                  "run_shell_command(echo)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)"
+                ],
+                "allowed": [
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_search_code"
+                ]
+              }
+            }
+          prompt: '/maxtext-review-test-critic'
+
+      - name: 'Export bounded test-critic findings'
+        id: 'export_findings'
+        if: always()
+        env:
+          CRITIC_RESPONSE: '${{ steps.critic.outputs.response }}'
+        run: |-
+          python3 .github/scripts/review_memory_and_test_audit.py extract-critic-output \
+            --critic tests \
+            --env-var CRITIC_RESPONSE \
+            --out-file "${RUNNER_TEMP}/test_findings.txt"
+          delim="EOF_$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          {
+            echo "response<<${delim}"
+            cat "${RUNNER_TEMP}/test_findings.txt"
+            echo ""
+            echo "${delim}"
+          } >> "${GITHUB_OUTPUT}"
+
+  judge:
+    name: 'Stage 2: adversarial judge'
+    needs: ['code_critic', 'test_critic']
+    if: |-
+      always() && (
+        needs.code_critic.result == 'success' ||
+        needs.test_critic.result == 'success'
+      )
+    runs-on: 'ubuntu-latest'
+    # Shares the per-PR concurrency group of gemini_review.yml (whose
+    # `github.workflow` is its caller, 'Gemini Dispatch'): both post as the
+    # same identity, a PR holds at most one pending review per identity, and
+    # both delete leftover pending reviews, so the two must never run Stage 2
+    # at the same time on one PR. Stage-1 critics are strictly read-only and
+    # never touch pending reviews. Side effects of sharing the group: a group
+    # holds one queued run, so a newly queued adversarial judge replaces a
+    # queued regular review (and vice versa), and an explicit regular review
+    # request cancels a running adversarial judge.
+    concurrency:
+      group: 'Gemini Dispatch-review-${{ needs.code_critic.outputs.pr_number || needs.test_critic.outputs.pr_number }}'
+      cancel-in-progress: false
+    # Fresh 1-hour installation token minted inside this 25-minute job.
+    timeout-minutes: 25
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+      issues: 'read'
+      pull-requests: 'write'
+    steps:
+      - name: 'Mint identity token'
+        id: 'mint_identity_token'
+        if: |-
+          ${{ vars.APP_ID }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '${{ vars.APP_ID }}'
+          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
+          permission-contents: 'read'
+          permission-issues: 'read'
+          permission-pull-requests: 'write'
+
+      - name: 'Checkout repository'
+        # Brand-new runner VM: Stage-1 critics cannot mutate this checkout,
+        # `.gemini/.env`, `~/.gemini/GEMINI.md`, or any judge prompt input.
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: 'false'
+          ref: '${{ github.event_name == ''pull_request_target'' && github.event.pull_request.base.sha || '''' }}'
+
+      - name: 'Resolve pull request'
+        id: 'pr'
+        env:
+          PR_NUMBER: '${{ needs.code_critic.outputs.pr_number || needs.test_critic.outputs.pr_number }}'
+        run: |-
+          if [[ ! "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pull request number: '${PR_NUMBER}'"
+            exit 1
+          fi
+          echo "number=${PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+
+      - name: 'Prepare judge context and earlier review state'
+        env:
+          GH_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ steps.pr.outputs.number }}'
+          BOT_LOGIN: '${{ steps.mint_identity_token.outputs.app-slug && format(''{0}[bot]'', steps.mint_identity_token.outputs.app-slug) || ''github-actions[bot]'' }}'
+          COMMENT_BODY: '${{ github.event.comment.body }}'
+          DISPATCH_CONTEXT: '${{ inputs.additional_context }}'
+        run: |-
+          mkdir -p .gemini
+          jq -n \
+            --arg repo "${REPOSITORY}" \
+            --arg pr "${PULL_REQUEST_NUMBER}" \
+            --arg dispatch "${DISPATCH_CONTEXT}" \
+            --arg comment "${COMMENT_BODY}" \
+            '{repository: $repo, pull_request_number: $pr,
+              additional_context: ((if $dispatch != "" then $dispatch else ($comment | sub("^/adversarial-review\\s*"; ""; "i")) end) | .[0:2000])}' \
+            > .gemini/context.json
+          python3 .github/scripts/gemini_review_state.py prepare --mode full
+          printf '[]\n' > "${RUNNER_TEMP}/empty_files.json"
+          python3 .github/scripts/review_memory_and_test_audit.py prepare-memory \
+            --files-json "${RUNNER_TEMP}/empty_files.json" \
+            --out-do-not-flag .gemini/do_not_flag.md
+
+      - name: 'Collect and re-sanitize Stage-1 findings'
+        id: 'collect'
+        env:
+          CODE_CRITIC_RESPONSE: '${{ needs.code_critic.outputs.response }}'
+          TEST_CRITIC_RESPONSE: '${{ needs.test_critic.outputs.response }}'
+        run: |-
+          python3 .github/scripts/review_memory_and_test_audit.py collect-findings \
+            --critic-env code=CODE_CRITIC_RESPONSE \
+            --critic-env tests=TEST_CRITIC_RESPONSE \
+            --out-json .gemini/stage1_findings.json
+
+      - name: 'Run adversarial judge'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        id: 'judge'
+        timeout-minutes: 20
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          PULL_REQUEST_NUMBER: '${{ steps.pr.outputs.number }}'
+          REPOSITORY: '${{ github.repository }}'
+        with:
+          gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
+          gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
+          gcp_service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
+          gcp_workload_identity_provider: '${{ vars.GCP_WIF_PROVIDER }}'
+          gemini_api_key: '${{ secrets.GEMINI_API_KEY }}'
+          gemini_cli_version: '${{ vars.GEMINI_CLI_VERSION }}'
+          gemini_debug: '${{ fromJSON(vars.DEBUG || vars.ACTIONS_STEP_DEBUG || false) }}'
+          gemini_model: '${{ vars.GEMINI_MODEL }}'
+          google_api_key: '${{ secrets.GOOGLE_API_KEY }}'
+          use_gemini_code_assist: '${{ vars.GOOGLE_GENAI_USE_GCA }}'
+          use_vertex_ai: '${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}'
+          workflow_name: 'gemini-adversarial-review'
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 60
+              },
+              "telemetry": {
+                "enabled": false,
+                "target": "gcp"
+              },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "PULL_REQUEST_NUMBER",
+                    "REPOSITORY"
+                  ]
+                }
+              },
+              "mcpServers": {
+                "github": {
+                  "command": "docker",
+                  "args": [
+                    "run",
+                    "-i",
+                    "--rm",
+                    "-e",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN",
+                    "ghcr.io/github/github-mcp-server:v0.27.0"
+                  ],
+                  "includeTools": [
+                    "add_comment_to_pending_review",
+                    "get_commit",
+                    "get_file_contents",
+                    "issue_read",
+                    "pull_request_read",
+                    "pull_request_review_write",
+                    "search_code"
+                  ],
+                  "env": {
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+                  }
+                }
+              },
+              "tools": {
+                "core": [
+                  "read_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory",
+                  "run_shell_command(cat)",
+                  "run_shell_command(echo)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)"
+                ],
+                "allowed": [
+                  "mcp_github_add_comment_to_pending_review",
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_pull_request_review_write",
+                  "mcp_github_search_code"
+                ]
+              }
+            }
+          prompt: '/maxtext-review-judge'
+
+      - name: 'Fail if a Stage-1 critic did not complete'
+        # A critic did not complete when its response has no parsable findings
+        # block (an empty findings list is a complete result). The judge has
+        # already posted the partial review, which names the missing critic;
+        # fail the run so the gap is visible.
+        if: |-
+          ${{ steps.collect.outputs.incomplete_critics != '' }}
+        env:
+          INCOMPLETE_CRITICS: '${{ steps.collect.outputs.incomplete_critics }}'
+        run: |-
+          echo "::error::Stage-1 critic(s) without usable findings: ${INCOMPLETE_CRITICS}."
+          exit 1

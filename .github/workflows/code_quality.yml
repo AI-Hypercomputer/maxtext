@@ -62,6 +62,12 @@ jobs:
       # They live outside tests/, so pytest-based CI does not collect them.
       run: python3 .github/scripts/gemini_review_state_test.py
 
+    - name: Test adversarial review helper script
+      # Unit tests for .github/scripts/review_memory_and_test_audit.py (used by
+      # gemini_adversarial_review.yml) and its prompt/workflow contracts.
+      # Standard library only; outside tests/, so pytest-based CI skips them.
+      run: python3 .github/scripts/review_memory_and_test_audit_test.py
+
     - name: Run code quality checks
       run: |
         . "$GITHUB_WORKSPACE"/venv/bin/activate
