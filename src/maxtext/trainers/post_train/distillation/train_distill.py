@@ -34,6 +34,7 @@ Architecture Overview:
 """
 
 import inspect
+import itertools
 import json
 import shlex
 from typing import Sequence, Callable, Any
@@ -653,6 +654,7 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         root_directory=config.checkpoint_dir if config.enable_checkpointing else None,
         student_config=config,  # Pass the config here
         options=self.config.checkpointing_options,  # pyrefly: ignore[bad-argument-type]
+        trainable_param_filter=getattr(self, "wrt_filter", None),
     )
 
     # 3. Restore Model & Optimizer State correctly via MaxTextCheckpointManager.
@@ -664,6 +666,7 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         teacher_model is not None
         and student_model is not None
         and getattr(config, "distill_share_frozen_teacher_weights", False)
+        and not getattr(config, "distill_save_trainable_params_only", False)
         and self.checkpoint_manager.latest_step() is not None
     )
     if re_share_after_restore:
@@ -680,6 +683,11 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
     grad_accum_steps = self.config.get_with_default("gradient_accumulation_steps", 1)
     self._iter_steps = self._train_steps * grad_accum_steps
 
+    # Without a restored optimizer state (e.g. `distill_skip_optimizer_checkpoint`), the optimizer step
+    # counters restart at 0, which would restart the learning-rate schedule.
+    if self._train_steps > 0 and not self.checkpoint_manager.restored_optimizer_state:
+      _set_optimizer_step_counters(self.optimizer, self._train_steps, grad_accum_steps=grad_accum_steps)
+
     # 4. Restore input state (if applicable)
     if enable_checkpointing:
       restored_iter = self.checkpoint_manager.restore_iterator()
@@ -687,7 +695,72 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         max_logging.log("Restored input pipeline state to match model step.")
         return restored_iter
 
+    # The input pipeline state is not checkpointed: skip the batches consumed before the checkpoint instead of
+    # replaying them.
+    if self._iter_steps > 0 and raw_train_iter is not None:
+      next(itertools.islice(raw_train_iter, self._iter_steps, self._iter_steps), None)
+      max_logging.log(f"Skipped {self._iter_steps} input batches consumed before the restored checkpoint.")
+
     return raw_train_iter
+
+
+def _set_scalar_opt_var(var: Any, value: int) -> int:
+  """Sets a scalar integer `nnx.Variable` in place to `value`, preserving sharding. Returns 1 if set."""
+  if not isinstance(var, nnx.Variable):
+    return 0
+  raw = var.get_value()
+  if not (hasattr(raw, "ndim") and raw.ndim == 0 and jnp.issubdtype(raw.dtype, jnp.integer)):
+    return 0
+  leaf_sharding = getattr(raw, "sharding", None)
+  if leaf_sharding is not None and not getattr(leaf_sharding, "is_fully_addressable", True):
+    updated = jax.jit(lambda v=value, dt=raw.dtype: jnp.asarray(v, dtype=dt), out_shardings=leaf_sharding)()
+  else:
+    updated = jax.device_put(jnp.asarray(value, dtype=raw.dtype), leaf_sharding)
+  var.set_value(updated)
+  return 1
+
+
+def _set_optimizer_step_counters(optimizer: nnx.Optimizer, train_steps: int, grad_accum_steps: int = 1) -> None:
+  """Sets trainer, accumulation, and schedule step counters as if `train_steps` updates had been applied.
+
+  Used when resuming from a checkpoint without optimizer state so step-dependent schedules (e.g. learning rate)
+  continue instead of restarting, while leaving moment and rolling-stat counters (such as
+  `optax.ScaleByAdamState.count` and `skip_step_on_spikes["count"]`) at 0 so Adam bias correction and spike-skip
+  warmup stay consistent with zero-initialized buffers.
+  """
+  num_set = _set_scalar_opt_var(optimizer.step, train_steps * grad_accum_steps)
+
+  def _walk(node: Any, *, in_schedule_state: bool = False) -> None:
+    nonlocal num_set
+    if isinstance(node, optax.MultiStepsState):
+      num_set += _set_scalar_opt_var(node.gradient_step, train_steps)
+      num_set += _set_scalar_opt_var(node.mini_step, 0)
+      _walk(node.inner_opt_state, in_schedule_state=False)
+      return
+    if isinstance(node, optax.InjectStatefulHyperparamsState):
+      num_set += _set_scalar_opt_var(node.count, train_steps)
+      _walk(node.hyperparams_states, in_schedule_state=True)
+      _walk(node.inner_state, in_schedule_state=False)
+      return
+    if isinstance(node, optax.InjectHyperparamsState):
+      num_set += _set_scalar_opt_var(node.count, train_steps)
+      _walk(node.inner_state, in_schedule_state=False)
+      return
+    if isinstance(node, optax.ScaleByScheduleState):
+      num_set += _set_scalar_opt_var(node.count, train_steps)
+      return
+    if in_schedule_state and isinstance(node, tuple) and hasattr(node, "_fields") and "count" in node._fields:
+      num_set += _set_scalar_opt_var(getattr(node, "count"), train_steps)
+      return
+    if isinstance(node, dict):
+      for v in node.values():
+        _walk(v, in_schedule_state=in_schedule_state)
+    elif isinstance(node, (tuple, list)):
+      for v in node:
+        _walk(v, in_schedule_state=in_schedule_state)
+
+  _walk(optimizer.opt_state)
+  max_logging.log(f"Optimizer state was not restored: set {num_set} optimizer step counters for step {train_steps}.")
 
 
 # -----------------------------------------------------------------------------
@@ -726,6 +799,10 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
       )
     if is_offline or getattr(student_config, "offline_data_dir", ""):
       raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
+  save_trainable_only = getattr(student_config, "distill_save_trainable_params_only", False)
+  if isinstance(save_trainable_only, bool) and save_trainable_only:
+    if not getattr(student_config, "student_params_to_update", None):
+      raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
 
 
 def _lm_head_spec(config: pyconfig.HyperParameters) -> distillation_utils.LMHeadSpec:
@@ -1174,10 +1251,12 @@ def main(argv: Sequence[str]) -> None:
   teacher_overrides.setdefault("distill_fused_lm_head", global_config.distill_fused_lm_head)
   if teacher_overrides["distill_fused_lm_head"]:
     teacher_overrides.setdefault("distill_lm_head_chunks", global_config.distill_lm_head_chunks)
-  # Frozen-weight sharing is student-only; disable on the teacher config so YAML
-  # `distill_share_frozen_teacher_weights: true` does not fail when `_teacher_argv` strips
+  # Frozen-weight sharing and trainable-only/optimizer-free checkpointing are student-only;
+  # disable on the teacher config so YAML flags do not fail when `_teacher_argv` strips
   # `student_params_to_update`.
   teacher_overrides["distill_share_frozen_teacher_weights"] = False
+  teacher_overrides["distill_save_trainable_params_only"] = False
+  teacher_overrides["distill_skip_optimizer_checkpoint"] = False
 
   # Ensure load_parameters_path is set in overrides
   if not is_offline and not teacher_overrides.get("load_parameters_path"):

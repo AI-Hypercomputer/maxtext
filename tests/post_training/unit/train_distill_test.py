@@ -903,7 +903,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_trainer.optimizer = mock.Mock()
     mock_trainer._lora_enabled = False
 
-    mock_iter = object()  # No save method
+    mock_iter = iter(range(20))  # No save method
 
     config = mock.Mock()
     config.dataset_type = "synthetic"  # Not grain
@@ -917,9 +917,12 @@ class TrainDistillTest(unittest.TestCase):
     train_config.checkpointing_options = ocp.CheckpointManagerOptions(max_to_keep=1, create=True)
     mock_trainer.config = train_config
 
-    with mock.patch(
-        "maxtext.trainers.post_train.distillation.distillation_utils.MaxTextCheckpointManager.maybe_restore"
-    ) as mock_restore:
+    with (
+        mock.patch(
+            "maxtext.trainers.post_train.distillation.distillation_utils.MaxTextCheckpointManager.maybe_restore"
+        ) as mock_restore,
+        mock.patch.object(train_distill, "_set_optimizer_step_counters") as mock_set_counters,
+    ):
       mock_restore.return_value = (10, {})
 
       result = train_distill.MaxTextDistillationTrainer.setup_checkpoint_manager_and_restore(
@@ -928,8 +931,134 @@ class TrainDistillTest(unittest.TestCase):
 
     # Should still swap manager (to MaxTextCheckpointManager) but with None iterator
     self.assertIsInstance(mock_trainer.checkpoint_manager, distillation_utils.MaxTextCheckpointManager)
-    # Result should be original iterator
-    self.assertEqual(result, mock_iter)
+    # Result should be original iterator, advanced past the 10 batches consumed before the checkpoint.
+    self.assertIs(result, mock_iter)
+    self.assertEqual(next(result), 10)
+    # The (mocked) restore did not restore an optimizer state, so the step counters are set.
+    mock_set_counters.assert_called_once_with(mock_trainer.optimizer, 10, grad_accum_steps=1)
+
+  def test_resume_with_restored_optimizer_keeps_counters(self):
+    """When the optimizer state is restored, its step counters are left untouched."""
+    mock_trainer = mock.Mock()
+    mock_manager = mock.Mock()
+    mock_manager.maybe_restore.return_value = (3, {})
+    mock_manager.restored_optimizer_state = True
+    train_config = mock.Mock()
+    train_config.get_with_default.return_value = 2
+    mock_trainer.config = train_config
+    config = mock.Mock()
+    config.dataset_type = "synthetic"
+    config.distill_share_frozen_teacher_weights = False
+    raw_iter = iter(range(10))
+    with (
+        mock.patch.object(distillation_utils, "MaxTextCheckpointManager", return_value=mock_manager),
+        mock.patch.object(train_distill, "_set_optimizer_step_counters") as mock_set_counters,
+    ):
+      result = train_distill.MaxTextDistillationTrainer.setup_checkpoint_manager_and_restore(
+          mock_trainer, raw_iter, config
+      )
+    mock_set_counters.assert_not_called()
+    # 3 steps x 2 gradient accumulation micro-batches were skipped.
+    self.assertEqual(next(result), 6)
+
+  def test_setup_checkpoint_manager_forwards_filter_and_skips_reshare_when_trainable_only(self):
+    """Forwards wrt_filter and skips detach/re-share of frozen params only when trainable-only is active."""
+    for trainable_only in (True, False):
+      with self.subTest(trainable_only=trainable_only):
+        # pylint: disable=no-value-for-parameter
+        trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+        trainer.checkpoint_manager = None
+        trainer.wrt_filter = mock.Mock(name="wrt_filter")
+        trainer._student_freeze_param_filter = mock.Mock(name="freeze_filter")
+        trainer.config = mock.Mock(checkpointing_options=None)
+        trainer.config.get_with_default.return_value = 1
+        trainer.model = mock.Mock(student_model=mock.Mock(), teacher_model=mock.Mock())
+        trainer.optimizer = mock.Mock()
+        cfg = mock.Mock(
+            dataset_type="synthetic",
+            enable_checkpointing=True,
+            checkpoint_dir=self.test_dir,
+            distill_share_frozen_teacher_weights=True,
+            distill_save_trainable_params_only=trainable_only,
+        )
+        mock_manager = mock.Mock()
+        mock_manager.latest_step.return_value = 5
+        mock_manager.maybe_restore.return_value = (5, {})
+        mock_manager.restored_optimizer_state = True
+        with (
+            mock.patch.object(distillation_utils, "MaxTextCheckpointManager", return_value=mock_manager) as mock_mgr_cls,
+            mock.patch.object(train_distill.lti_utils, "detach_shared_params") as mock_detach,
+            mock.patch.object(train_distill.lti_utils, "share_frozen_params") as mock_share,
+        ):
+          trainer.setup_checkpoint_manager_and_restore(iter(range(10)), cfg)
+        self.assertIs(mock_mgr_cls.call_args.kwargs["trainable_param_filter"], trainer.wrt_filter)
+        if trainable_only:
+          mock_detach.assert_not_called()
+          mock_share.assert_not_called()
+        else:
+          mock_detach.assert_called_once_with(trainer.model.student_model, trainer.model.teacher_model)
+          mock_share.assert_called_once_with(
+              trainer.model.student_model, trainer.model.teacher_model, trainer._student_freeze_param_filter
+          )
+
+  def test_set_optimizer_step_counters(self):
+    """Advances schedule/accumulation counters while keeping Adam bias-correction and spike counters at 0."""
+    schedule = optax.schedules.warmup_cosine_decay_schedule(
+        init_value=0.0, peak_value=1e-2, warmup_steps=5, decay_steps=20, end_value=1e-4
+    )
+    expected_lr = float(schedule(7))
+
+    with self.subTest(name="single_step_with_schedule_and_spike_dict"):
+      model = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+      tx = optax.inject_hyperparams(optax.adam)(learning_rate=schedule)
+      optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      # Wrap an extra dict matching skip_step_on_spikes's {"count": 0} state to ensure it is left at 0.
+      spike_count = nnx.optimizer.OptArray(jnp.array(0, dtype=jnp.int32))
+      optimizer.opt_state = ({"count": spike_count}, optimizer.opt_state)
+      train_distill._set_optimizer_step_counters(optimizer, 7, grad_accum_steps=1)
+      inject_state = optimizer.opt_state[1]
+      adam_state = inject_state.inner_state[0]
+      self.assertEqual(int(optimizer.step.get_value()), 7)
+      self.assertEqual(int(inject_state.count.get_value()), 7)
+      self.assertEqual(int(inject_state.hyperparams_states["learning_rate"].count.get_value()), 7)
+      self.assertEqual(int(adam_state.count.get_value()), 0)
+      self.assertEqual(int(spike_count.get_value()), 0)
+      # Unwrap spike_count dict before running optimizer.update to verify resumed LR schedule.
+      optimizer.opt_state = inject_state
+      grads = jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
+      optimizer.update(model, grads)
+      self.assertAlmostEqual(float(optimizer.opt_state.hyperparams["learning_rate"].get_value()), expected_lr, places=7)
+      self.assertEqual(int(optimizer.opt_state.inner_state[0].count.get_value()), 1)
+
+    with self.subTest(name="multisteps_grad_accum_window"):
+      model = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+      tx = optax.MultiSteps(optax.inject_hyperparams(optax.adam)(learning_rate=schedule), every_k_schedule=4)
+      optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      grads = jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
+      # Put MultiSteps in the middle of an accumulation window before setting counters.
+      optimizer.update(model, grads)
+      train_distill._set_optimizer_step_counters(optimizer, 7, grad_accum_steps=4)
+      ms_state = optimizer.opt_state
+      inject_state = ms_state.inner_opt_state
+      adam_state = inject_state.inner_state[0]
+      self.assertEqual(int(optimizer.step.get_value()), 28)
+      self.assertEqual(int(ms_state.gradient_step.get_value()), 7)
+      self.assertEqual(int(ms_state.mini_step.get_value()), 0)
+      self.assertEqual(int(inject_state.count.get_value()), 7)
+      self.assertEqual(int(inject_state.hyperparams_states["learning_rate"].count.get_value()), 7)
+      self.assertEqual(int(adam_state.count.get_value()), 0)
+      # First 3 micro-steps accumulate without updating weights; the 4th emits at schedule(7).
+      init_kernel = np.array(model.kernel.get_value())
+      for _ in range(3):
+        optimizer.update(model, grads)
+        np.testing.assert_array_equal(np.array(model.kernel.get_value()), init_kernel)
+      optimizer.update(model, grads)
+      self.assertFalse(np.array_equal(np.array(model.kernel.get_value()), init_kernel))
+      self.assertAlmostEqual(
+          float(optimizer.opt_state.inner_opt_state.hyperparams["learning_rate"].get_value()), expected_lr, places=7
+      )
+      self.assertEqual(int(optimizer.opt_state.gradient_step.get_value()), 8)
+      self.assertEqual(int(optimizer.opt_state.inner_opt_state.inner_state[0].count.get_value()), 1)
 
   def test_post_process_train_step(self):
     """Verifies metrics are moved from aux dict to the trainer buffer."""
@@ -1620,6 +1749,8 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
         },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
@@ -1677,6 +1808,8 @@ class TrainDistillTest(unittest.TestCase):
             "distill_fused_lm_head": True,
             "distill_lm_head_chunks": 8,
             "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
         },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
@@ -1703,6 +1836,8 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
         },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
@@ -1749,6 +1884,8 @@ class TrainDistillTest(unittest.TestCase):
             "distill_layer_indices": [0, 2],
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
         },
     )
     mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
@@ -2459,6 +2596,86 @@ class DistillationConfigValidationTest(unittest.TestCase):
           model_name="qwen3-4b",
           distill_save_trainable_params_only=True,
       )
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_trainable_only_ckpt_on_teacher_with_yaml_flag_and_cli_params(
+      self, unused_mock_pathways, mock_train
+  ):
+    """YAML distill_save_trainable_params_only=True with CLI student_params_to_update passes teacher init."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_save_trainable_params_only: true\n"
+          "distill_skip_optimizer_checkpoint: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "student_params_to_update=['decoder/layers_0/']",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_save_trainable_params_only)
+      self.assertTrue(student_cfg.distill_skip_optimizer_checkpoint)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_save_trainable_params_only)
+      self.assertFalse(teacher_cfg.distill_skip_optimizer_checkpoint)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_accepts_trainable_only_ckpt_with_student_overrides_params(self, unused_mock_pathways, mock_train):
+    """CLI distill_save_trainable_params_only=True with student_overrides.student_params_to_update succeeds."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "student_overrides:\n"
+          "  student_params_to_update: ['decoder/layers_0/']\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "distill_save_trainable_params_only=True",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_save_trainable_params_only)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_save_trainable_params_only)
+
+  def test_validate_config_rejects_trainable_only_ckpt_without_student_params(self):
+    cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_save_trainable_params_only=True,
+        student_params_to_update=[],
+    )
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      train_distill.validate_config(cfg, is_offline=False)
 
 
 if __name__ == "__main__":
