@@ -64,7 +64,11 @@ be `PARALLEL`).
     reference paths (via config flags or hardware checks) must not silently
     fall back, change the default, or pass different shapes, shardings, or
     dtypes to the kernel than the reference path receives. Under `shard_map`,
-    check that per-shard shapes match the kernel's assumptions.
+    check that per-shard shapes match the kernel's assumptions. For Tokamax
+    integrations, prefer public `tokamax` / `tokamax.ops` / `tokamax.ops.tpu`
+    APIs over `tokamax._src.*` or vendored
+    `maxtext.kernels.tokamax_splash_attention`; flag new private Tokamax imports
+    or new callers of vendored kernels that lack a documented public-API gap.
 9.  **Tests.** A new or changed kernel needs a test in `tests/unit/` that
     compares outputs (and gradients, for custom VJP) against a pure-JAX
     reference with dtype-appropriate tolerances, over shapes that exercise
