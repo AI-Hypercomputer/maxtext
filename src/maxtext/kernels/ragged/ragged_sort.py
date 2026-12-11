@@ -19,6 +19,7 @@ import jax.numpy as jnp
 from maxtext.kernels.ragged.ragged_gather import ragged_gather
 from maxtext.kernels.ragged.ragged_gather_reduce_v2 import ragged_gather_reduce
 from maxtext.kernels.ragged.ragged_gather_tc import packed_stable_sort
+from maxtext.layers import quantizations
 
 _INDEX_MATH_MODES = ("sort", "count")
 
@@ -938,9 +939,10 @@ def ring_ragged_unsort_down_projection(
         topk,
         gather_reduce_kwargs,
     )
+    wo_res = wo.without_ste() if isinstance(wo, quantizations.Fp8SteWeight) else wo
     res = (
         h,
-        wo,
+        wo_res,
         dact_arg,
         operands,
         revert_indices_arg,
@@ -1001,17 +1003,20 @@ def ring_ragged_unsort_down_projection(
     if down_projection_bwd is not None:
       d_h, d_dact, dot_sorted, grad_wo = down_projection_bwd(gathered, h, dact_arg, wo, weight_for_sorted, *operands)
     else:
+      wo_dense = wo.dequantize() if isinstance(wo, quantizations.Fp8SteWeight) else wo
       # Linear down_projection path (e.g. CPU jax.lax.ragged_dot): use jax.linear_transpose directly
       # so no forward down-projection primal is traced in backward.
       (u_unweighted,) = jax.linear_transpose(
-          lambda h_: down_projection(h_, wo, *operands), jax.ShapeDtypeStruct(h.shape, h.dtype)
+          lambda h_: down_projection(h_, wo_dense, *operands), jax.ShapeDtypeStruct(h.shape, h.dtype)
       )(gathered)
       dot_sorted = jnp.sum(u_unweighted.astype(jnp.float32) * h.astype(jnp.float32), axis=-1)
       d_h = (u_unweighted.astype(jnp.float32) * weight_for_sorted[:, None]).astype(h.dtype)
       h_scaled = (h.astype(jnp.float32) * weight_for_sorted[:, None]).astype(h.dtype)
       (grad_wo,) = jax.linear_transpose(
-          lambda wo_: down_projection(h_scaled, wo_, *operands), jax.ShapeDtypeStruct(wo.shape, wo.dtype)
+          lambda wo_: down_projection(h_scaled, wo_, *operands), jax.ShapeDtypeStruct(wo_dense.shape, wo_dense.dtype)
       )(gathered)
+      if isinstance(wo, quantizations.Fp8SteWeight) and not has_wo_anchor:
+        grad_wo = wo.cotangent(grad_wo)
       d_dact = None
 
     if buffer_size > n:
