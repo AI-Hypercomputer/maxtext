@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import textwrap
@@ -628,6 +629,184 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
       change={"src/maxtext/train.py": "# changed\n"},
   )
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/CODEOWNERS",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/workflows/check_docs_build.yml",
+        ".github/workflows/docs_link_check.yml",
+        ".github/workflows/gemini_investigate.yml",
+        ".github/workflows/gemini_review.yml",
+        ".github/workflows/require_checklist.yml",
+        ".github/workflows/stale_pr_cleanup.yml",
+    ],
+)
+def test_analyze_code_changes_excludes_non_ci_github_files(tmp_path, path):
+  """Non-CI .github files must not trigger package test suites."""
+  writes, _ = _run_analyze_script(tmp_path, detector_stdout="[]\n", change={path: "# edit\n"})
+  assert writes["run_tests"] == "false"
+  assert writes["run_posttrain_tests"] == "false"
+  assert writes["run_cpu_posttrain_tests"] == "false"
+  assert writes["heavy_tests_gated"] == "false"
+
+
+def test_analyze_code_changes_mpmd_skips_posttrain_and_excludes_readme(tmp_path):
+  """MPMD code runs pre-training, pathways, and GPU suites without post-training; MPMD READMEs trigger nothing."""
+  code_dir, readme_dir = tmp_path / "code", tmp_path / "readme"
+  code_dir.mkdir()
+  readme_dir.mkdir()
+  writes, _ = _run_analyze_script(
+      code_dir,
+      env={"EVENT_ACTION": "synchronize"},
+      change={
+          "src/maxtext/experimental/mpmd/jax/ds_ep.py": "# edit\n",
+          "tests/unit/mpmd_test/gpu_port_test.py": "# edit\n",
+      },
+  )
+  assert writes["run_tests"] == "true"
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_pathways_tests"] == "true"
+  assert writes["run_gpu_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "false"
+  assert writes["run_cpu_posttrain_tests"] == "false"
+
+  readme_writes, _ = _run_analyze_script(
+      readme_dir,
+      detector_stdout="[]\n",
+      change={"src/maxtext/experimental/mpmd/jax/README.md": "# docs\n"},
+  )
+  assert readme_writes["run_tests"] == "false"
+  assert readme_writes["run_pretrain_tests"] == "false"
+  assert readme_writes["run_posttrain_tests"] == "false"
+  assert readme_writes["run_cpu_posttrain_tests"] == "false"
+  assert readme_writes["heavy_tests_gated"] == "false"
+
+
+@pytest.mark.parametrize(
+    "change, env, expected",
+    [
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "false",
+            },
+            id="fallback-skip-ci-tests",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"IS_DRAFT": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "false",
+            },
+            id="fallback-draft",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"EVENT_ACTION": "synchronize"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "true",
+                "heavy_tests_gated": "false",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="fallback-ready",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"EVENT_ACTION": "opened", "IS_COPYBARA_PR": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "true",
+                "heavy_tests_gated": "false",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="fallback-copybara",
+        ),
+        pytest.param(
+            {"src/maxtext/trainers/post_train/sft/train_sft.py": "# edit\n"},
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_pretrain_tests": "false",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="direct-posttrain-source",
+        ),
+        pytest.param(
+            {"src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt": "# edit\n"},
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="direct-posttrain-deps",
+        ),
+        pytest.param(
+            {
+                "src/maxtext/layers/moe.py": "# edit\n",
+                "tests/post_training/unit/train_sft_test.py": "# edit\n",
+            },
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_pretrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="mixed-fallback-and-direct-posttrain",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"EVENT_NAME": "schedule"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "true",
+                "heavy_tests_gated": "false",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="scheduled-run",
+        ),
+    ],
+)
+def test_analyze_code_changes_gates_fallback_cpu_posttrain_tests(tmp_path, change, env, expected):
+  """Fallback-only PRs defer CPU post-training tests until run_heavy_tests is true; direct edits run them."""
+  writes, _ = _run_analyze_script(tmp_path, env=env, change=change)
+  for key, val in expected.items():
+    assert writes[key] == val, f"{key}: expected {val}, got {writes.get(key)}"
+
+
+def test_ci_pipeline_wires_run_cpu_posttrain_tests():
+  """ci_pipeline.yml must expose run_cpu_posttrain_tests and wire cpu-posttrain-tests and post-train deps to it."""
+  workflow_text = (REPO_ROOT / ".github/workflows/ci_pipeline.yml").read_text(encoding="utf-8")
+
+  def job_block(job_name):
+    match = re.search(rf"^  {re.escape(job_name)}:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\Z)", workflow_text, re.M | re.S)
+    assert match is not None, f"Missing job {job_name}"
+    return match.group(1)
+
+  analyze_block = job_block("analyze_code_changes")
+  deps_block = job_block("build_deps_tpu_post_train")
+  cpu_posttrain_block = job_block("cpu-posttrain-tests")
+
+  assert "run_cpu_posttrain_tests: ${{ steps.check.outputs.run_cpu_posttrain_tests }}" in analyze_block
+  for block in (deps_block, cpu_posttrain_block):
+    assert "needs.analyze_code_changes.outputs.run_cpu_posttrain_tests == 'true'" in block
+    assert "needs.analyze_code_changes.outputs.run_posttrain_tests == 'true'" not in block
 
 
 def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):

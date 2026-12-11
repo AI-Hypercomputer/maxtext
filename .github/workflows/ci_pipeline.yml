@@ -78,6 +78,7 @@ jobs:
       run_notebooks: ${{ steps.check.outputs.run_notebooks }}
       run_pretrain_tests: ${{ steps.check.outputs.run_pretrain_tests }}
       run_posttrain_tests: ${{ steps.check.outputs.run_posttrain_tests }}
+      run_cpu_posttrain_tests: ${{ steps.check.outputs.run_cpu_posttrain_tests }}
       run_pathways_tests: ${{ steps.check.outputs.run_pathways_tests }}
       run_gpu_tests: ${{ steps.check.outputs.run_gpu_tests }}
       # From the heavy-test gate in analyze_code_changes.sh; non-PR events always run the heavy suites. If the
@@ -345,7 +346,7 @@ jobs:
       !cancelled() &&
       needs.resolve_deps_images.outputs.tpu_post_train_missing == 'true' &&
       needs.resolve_deps_images.outputs.can_build == 'true' &&
-      (needs.analyze_code_changes.outputs.run_posttrain_tests == 'true' ||
+      (needs.analyze_code_changes.outputs.run_cpu_posttrain_tests == 'true' ||
       (needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
         (github.event_name != 'pull_request' ||
           needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
@@ -613,11 +614,12 @@ jobs:
   cpu-posttrain-tests:
     name: CPU Posttrain Tests
     needs: [analyze_code_changes, code_quality_check, dev_tests, build_and_upload_maxtext_package, resolve_deps_images, build_deps_tpu_post_train]
+    # run_cpu_posttrain_tests runs immediately for direct post-training edits and defers fallback-only PRs until run_heavy_tests is true.
     if: |
       !cancelled() &&
       needs.analyze_code_changes.result == 'success' &&
       needs.analyze_code_changes.outputs.run_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_posttrain_tests == 'true' &&
+      needs.analyze_code_changes.outputs.run_cpu_posttrain_tests == 'true' &&
       needs.build_and_upload_maxtext_package.result == 'success' &&
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&

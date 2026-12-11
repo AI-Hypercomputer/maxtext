@@ -46,14 +46,18 @@
 #   7. Fallback Check: If any truly unmatched files remain, triggers a general fallback
 #      enabling all core test suites (excluding notebooks).
 #   8. Heavy-Test Gate & Scheduling Flags: Every successful run ends by writing
-#      is_scheduled_run, newly_added_only, run_heavy_tests, heavy_tests_gated and
-#      heavy_tests_gate_message, which skip the heavy TPU/GPU suites on drafts and
+#      is_scheduled_run, newly_added_only, run_heavy_tests, heavy_tests_gated,
+#      heavy_tests_gate_message, and run_cpu_posttrain_tests, which skip the heavy
+#      TPU/GPU suites (and fallback-only CPU post-training runs) on drafts and
 #      while a PR has `skip-ci-tests` (see gate_heavy_tests).
 
 set -e
 
 # The latest value of each flag, for the heavy-test gate (GITHUB_OUTPUT keeps the last value written).
 declare -A FLAG_VALUES=()
+# Set to 'true' when a changed file matches a direct post-training source, test, or dependency rule.
+# Fallback-only runs defer cpu-posttrain-tests until run_heavy_tests is true.
+DIRECT_POSTTRAIN_CHANGES="false"
 
 CORE_TEST_FLAGS=(
   run_tests
@@ -107,8 +111,9 @@ matches_pattern() {
 }
 
 # Heavy-test gate (b/571566462): decides whether the heavy TPU/GPU suites (the TPU/GPU jobs and the
-# notebooks in ci_pipeline.yml) may run, and writes run_heavy_tests, heavy_tests_gated and
-# heavy_tests_gate_message. Non-PR events always run them. For a PR, the first matching rule wins:
+# notebooks in ci_pipeline.yml) may run, and writes run_heavy_tests, heavy_tests_gated,
+# heavy_tests_gate_message, and run_cpu_posttrain_tests ('true' when run_posttrain_tests is true and
+# either run_heavy_tests or DIRECT_POSTTRAIN_CHANGES is true). Non-PR events always run them. For a PR, the first matching rule wins:
 #   1. Drafts never run them. The message says whether marking the PR ready is enough.
 #   2. `scheduled-only` (FORCE_ALL_TESTS) runs them: it asks for the full scheduled pipeline.
 #   3. `skip-ci-tests` skips them. add_skip_ci_tests_label.yml adds it to new PRs; auto_label_pr.yml
@@ -187,11 +192,17 @@ gate_heavy_tests() {
       message=""
     fi
   fi
-  # All Required Tests Passed fails on missing or invalid outputs, so always write all three.
+  local run_cpu_posttrain_tests=false
+  if [[ "${FLAG_VALUES[run_posttrain_tests]:-}" == "true" ]] &&
+    [[ "$run_heavy_tests" == "true" || "$DIRECT_POSTTRAIN_CHANGES" == "true" ]]; then
+    run_cpu_posttrain_tests=true
+  fi
+  # All Required Tests Passed fails on missing or invalid outputs, so always write all gate outputs.
   local outputs=(
     "run_heavy_tests=${run_heavy_tests}"
     "heavy_tests_gated=${heavy_tests_gated}"
     "heavy_tests_gate_message=${message}"
+    "run_cpu_posttrain_tests=${run_cpu_posttrain_tests}"
   )
   printf '%s\n' "${outputs[@]}"
   if [[ -n "$GITHUB_OUTPUT" ]]; then
@@ -385,8 +396,15 @@ UNMATCHED_FILES=()
 EXCLUDED_FILES=(
   '^\.agents/'
   '^\.gemini/'
+  '^\.github/CODEOWNERS$'
+  '^\.github/ISSUE_TEMPLATE/'
   '\.github/workflows/update_changelog.yml$'
   '^\.github/workflows/ci_pulse_publish\.yml$'
+  '^\.github/workflows/check_docs_build\.yml$'
+  '^\.github/workflows/docs_link_check\.yml$'
+  '^\.github/workflows/gemini_.*\.yml$'
+  '^\.github/workflows/require_checklist\.yml$'
+  '^\.github/workflows/stale_pr_cleanup\.yml$'
   '^\.github/scripts/'
   '^tools/'
   '^tests/dev/'
@@ -425,6 +443,7 @@ while IFS= read -r file; do
   if matches_pattern "$file" "src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt$|src/dependencies/extra_deps/post_train_github_deps\.txt$|src/dependencies/scripts/install_post_train_extra_deps\.py$"; then
     echo "TPU post-training dependencies changed, enabling TPU post-training tests."
     enable_flags run_tests run_posttrain_tests run_pathways_tests
+    DIRECT_POSTTRAIN_CHANGES="true"
     matched=true
   fi
 
@@ -446,6 +465,7 @@ while IFS= read -r file; do
   if matches_pattern "$file" "src/maxtext/trainers/post_train/|src/maxtext/training_engine/|src/maxtext/experimental/maxtext_engine/|tests/post_training/"; then
     echo "Post-training files changed, enabling TPU post-training tests."
     enable_flags run_tests run_posttrain_tests
+    DIRECT_POSTTRAIN_CHANGES="true"
     matched=true
   fi
 
@@ -453,6 +473,13 @@ while IFS= read -r file; do
   if matches_pattern "$file" "src/maxtext/inference/|tests/inference/"; then
     echo "Inference files changed, enabling TPU pre-training tests."
     enable_flags run_tests run_pretrain_tests
+    matched=true
+  fi
+
+  # Experimental MPMD source/test changes (independent of post-training)
+  if [[ ! "$file" =~ \.md$ ]] && matches_pattern "$file" "^(src/maxtext/experimental/mpmd/|tests/unit/mpmd_test/)"; then
+    echo "MPMD files changed, enabling pre-training, pathways, and GPU tests."
+    enable_flags run_tests run_pretrain_tests run_pathways_tests run_gpu_tests
     matched=true
   fi
 
