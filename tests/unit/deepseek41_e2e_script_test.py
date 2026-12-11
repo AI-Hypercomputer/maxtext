@@ -238,6 +238,11 @@ with open({gcloud_log!r}, "a", encoding="utf-8") as f:
 
 if os.environ.get("SHIM_GCLOUD_FAIL") == "1":
   sys.exit(9)
+if os.environ.get("SHIM_STAGE_MOCK_MM") == "1" and len(sys.argv) >= 5 and sys.argv[2] == "cp" and sys.argv[3].endswith("mm_v3/*"):
+  dst = sys.argv[4]
+  os.makedirs(dst, exist_ok=True)
+  open(os.path.join(dst, "L1.npz"), "wb").write(b"l1")
+  open(os.path.join(dst, "M1.npz"), "wb").write(b"m1")
 sys.exit(0)
 """
     Path(shim_gcloud).write_text(gcloud_code, encoding="utf-8")
@@ -371,7 +376,7 @@ sys.exit(0)
     self.assertNotEqual(res_no_gcloud.returncode, 0)
     self.assertIn("gcloud was not found", res_no_gcloud.stderr)
 
-    for bad_stages in ("unknown_stage", "masked_prefill", "scanned_logits, unscanned_logits"):
+    for bad_stages in ("unknown_stage", "scanned_logits, unscanned_logits"):
       bad_stage_env = dict(base_env)
       bad_stage_env["STAGES"] = bad_stages
       res_bad_st = subprocess.run(
@@ -412,6 +417,49 @@ sys.exit(0)
     self.assertNotEqual(res_zero.returncode, 0)
     zero_summary = json.loads((Path(zero_out_dir) / "train_e2e_summary.json").read_text(encoding="utf-8"))
     self.assertFalse(zero_summary["passed"])
+
+    # Opt-in masked_prefill keeps default STAGES unchanged, stages gs:// goldens, sets streaming=true, symlinks M*.npz.
+    mp_out = os.path.join(tmp_dir, "out_masked_prefill")
+    Path(calls_log).write_text("", encoding="utf-8")
+    Path(gcloud_log).write_text("", encoding="utf-8")
+    mp_env = dict(base_env, OUTPUT_DIR="out_masked_prefill", STAGES="masked_prefill", SHIM_STAGE_MOCK_MM="1")
+    for k in ("GOLDEN_MM_DIR", "MM_GOLDEN_GCS_PREFIX", "GCS_LOG_PREFIX", "GOLDEN_PREFILL_TEXT_PKL", "TIE_BRANCH_DIR"):
+      mp_env.pop(k, None)
+    res_mp = subprocess.run(
+        ["bash", _STAGE_SCRIPT_PATH.as_posix()], cwd=tmp_dir, env=mp_env, capture_output=True, text=True, check=False
+    )
+    self.assertEqual(res_mp.returncode, 0, msg=f"stderr={res_mp.stderr}")
+    mp_gc = [json.loads(ln) for ln in Path(gcloud_log).read_text(encoding="utf-8").splitlines()]
+    self.assertEqual(
+        mp_gc,
+        [
+            [
+                "storage",
+                "cp",
+                "gs://maxtext-deepseek/deepseek4.1-flash/golden/prefill_v2/prefill_goldens_v2.pkl",
+                "out_masked_prefill/golden_prefill_text/prefill_goldens_v2.pkl",
+            ],
+            ["storage", "cp", "gs://maxtext-deepseek/deepseek4.1-flash/golden/mm_v3/*", "out_masked_prefill/golden_mm/"],
+        ],
+    )
+    mp_py = [json.loads(ln) for ln in Path(calls_log).read_text(encoding="utf-8").splitlines()]
+    self.assertEqual(len(mp_py), 1)
+    self.assertIn("safetensors_dynamic_streaming=true", mp_py[0])
+    self.assertIn("--tie_branch_dir=gs://maxtext-deepseek/deepseek4.1-flash/prefill_goldens_v2_alt_branches", mp_py[0])
+    self.assertTrue((Path(mp_out, "masked_prefill_mm_m_only", "M1.npz")).exists())
+    self.assertFalse((Path(mp_out, "masked_prefill_mm_m_only", "L1.npz")).exists())
+
+    def_out = os.path.join(tmp_dir, "out_default_stages")
+    Path(calls_log).write_text("", encoding="utf-8")
+    def_env = dict(base_env, OUTPUT_DIR=def_out)
+    def_env.pop("STAGES", None)
+    res_def = subprocess.run(
+        ["bash", _STAGE_SCRIPT_PATH.as_posix()], env=def_env, capture_output=True, text=True, check=False
+    )
+    self.assertEqual(res_def.returncode, 0, msg=f"stderr={res_def.stderr}")
+    def_py = [json.loads(ln) for ln in Path(calls_log).read_text(encoding="utf-8").splitlines()]
+    self.assertEqual(len(def_py), 3)
+    self.assertFalse(any("masked_prefill_runner" in " ".join(c) for c in def_py))
 
 
 if __name__ == "__main__":
