@@ -181,6 +181,50 @@ def convert_jax_weight_to_numpy(weight: "jax.Array", dtype_str: None | str = Non
   return np_array.reshape(expected_shape)
 
 
+def torch_tensor_to_numpy(tensor) -> np.ndarray:
+  """Converts a CPU PyTorch tensor to a NumPy array, preserving bfloat16 via `ml_dtypes.bfloat16`."""
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+  import torch  # pylint: disable=import-outside-toplevel
+
+  if tensor.dtype == torch.bfloat16:  # No native numpy bfloat16: reinterpret the bits.
+    return tensor.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+  return tensor.numpy()
+
+
+def resolve_weight_norm_alias(key: str, available_keys) -> str:
+  """Maps legacy `weight_g`/`weight_v` keys to PyTorch 2.x `parametrizations.weight.original{0,1}` when needed."""
+  if key in available_keys:
+    return key
+  for legacy, modern in (
+      (".weight_g", ".parametrizations.weight.original0"),
+      (".weight_v", ".parametrizations.weight.original1"),
+  ):
+    if key.endswith(legacy):
+      candidate = key[: -len(legacy)] + modern
+      if candidate in available_keys:
+        return candidate
+  return key
+
+
+class PthReader:
+  """Reads single tensors (as numpy) from a PyTorch `.pth` state dict file (e.g. `Wan2.1_VAE.pth`)."""
+
+  def __init__(self, weights_path: str):
+    try:
+      import torch  # pylint: disable=import-outside-toplevel
+    except ImportError as exc:
+      raise ImportError("Reading PyTorch .pth checkpoints needs torch.") from exc
+    if not os.path.isfile(weights_path):
+      raise FileNotFoundError(f"Weights file not found: {weights_path}")
+    self.state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
+
+  def get(self, key: str) -> np.ndarray:
+    resolved = resolve_weight_norm_alias(key, self.state_dict)
+    if resolved not in self.state_dict:
+      raise KeyError(f"Checkpoint key '{key}' not found in state dict.")
+    return torch_tensor_to_numpy(self.state_dict[resolved].detach().cpu())
+
+
 def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shape_map, save_dtype):
   """Applies hooks, converts a JAX slice to NumPy, and appends it to the output list, used in to_huggingface"""
   # --- Case 1: 1-to-N Splitting (hf_path is a tuple) ---

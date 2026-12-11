@@ -28,15 +28,20 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 import tokamax
 
-from maxtext.common import common_types
 from maxtext.m3.core.sharding import Sharding, TensorType
 from maxtext.utils import max_logging
 from .utils_wan import (
+    BATCH,
     BlockSizes,
     CONTEXT,
     CROSS_ATTN_HEAD,
     CROSS_ATTN_KV_LENGTH,
     CROSS_ATTN_Q_LENGTH,
+    D_KV,
+    EMBED,
+    HEAD,
+    KV_LENGTH,
+    LENGTH,
     SELF_ATTN_HEAD,
     SELF_ATTN_KV_LENGTH,
     SELF_ATTN_Q_LENGTH,
@@ -55,16 +60,9 @@ try:
 except ImportError:
   from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask
 
-# Constants & type aliases
-Array = common_types.Array
-DType = common_types.DType
-AxisNames = common_types.AxisNames
-BATCH = common_types.BATCH
-LENGTH = common_types.LENGTH
-KV_LENGTH = common_types.KV_LENGTH
-HEAD = common_types.HEAD
-D_KV = common_types.D_KV
-EMBED = common_types.EMBED
+# Type aliases
+DType = jnp.dtype
+AxisNames = tuple[str, ...]
 
 
 # =============================================================================

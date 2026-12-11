@@ -25,8 +25,6 @@ pipeline:
   # `model_type`s the pipeline implements for this model; others fail fast in sample.py. The I2V checkpoint
   # (36 input channels + CLIP image encoder) cannot run T2V; use wan2.1-t2v-14b.yml for that.
   supported_types: ['I2V']
-  image_encoder_class: maxtext.m3.models.wan.image_encoder_wan.CLIPVisionModel
-  image_encoder_dtype: 'float32'
   # Conditioning image (local path or URL), required for I2V.
   image_path: 'https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/diffusers/astronaut.jpg'
   prompt: "An astronaut hatching from an egg, on the surface of the moon, the darkness and depth of space realised in the background. High quality, ultrarealistic detail and breath-taking movie-like camera shot."
@@ -34,6 +32,10 @@ pipeline:
   height: 480
   width: 832
   fps: 16
+
+image_encoder:
+  image_encoder_class: maxtext.m3.models.wan.image_encoder_wan.CLIPVisionModel
+  image_encoder_dtype: 'float32'
 
 transformer:
   # Architecture used when training from scratch (no checkpoint_directory). Values: Wan2.1-I2V-14B-480P.
