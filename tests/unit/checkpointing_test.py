@@ -1497,6 +1497,148 @@ class SaveCheckpointAsyncTest(parameterized.TestCase):
     manager.save_checkpointables.assert_called_once()
     manager.save_checkpointables_async.assert_not_called()
 
+  def test_async_save_reaps_response_on_wait_until_finished(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    response = mock.Mock()
+    manager.save_checkpointables_async.return_value = response
+
+    saved = checkpointing.save_checkpoint(manager, 5, {"w": 1})
+    self.assertTrue(saved)
+    response.result.assert_not_called()
+
+    checkpointing.wait_until_finished(manager)
+    manager.wait.assert_called_once()
+    response.result.assert_called_once()
+
+    # Subsequent wait must not re-call .result() on the already-reaped response.
+    checkpointing.wait_until_finished(manager)
+    response.result.assert_called_once()
+
+  def test_async_save_reaps_previous_response_on_next_accepted_save(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    resp1 = mock.Mock()
+    resp2 = mock.Mock()
+    manager.save_checkpointables_async.side_effect = [resp1, None, resp2]
+
+    self.assertTrue(checkpointing.save_checkpoint(manager, 5, {"w": 1}))
+    # Declined save must not prematurely reap resp1 (would block async overlap).
+    self.assertFalse(checkpointing.save_checkpoint(manager, 6, {"w": 1}))
+    resp1.result.assert_not_called()
+
+    # Next accepted save reaps resp1 non-blockingly and stores resp2.
+    self.assertTrue(checkpointing.save_checkpoint(manager, 10, {"w": 1}))
+    resp1.result.assert_called_once_with(timeout=0)
+    resp2.result.assert_not_called()
+
+    checkpointing.wait_until_finished(manager)
+    resp2.result.assert_called_once_with()
+
+  def test_async_save_retains_unfinished_previous_response_without_blocking(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    resp1 = mock.Mock()
+    resp1.result.side_effect = [TimeoutError("still finalizing"), True]
+    resp2 = mock.Mock()
+    manager.save_checkpointables_async.side_effect = [resp1, resp2]
+
+    self.assertTrue(checkpointing.save_checkpoint(manager, 5, {"w": 1}))
+    # resp1 is not yet done: save_checkpoint must not block and must retain resp1 for later reaping.
+    self.assertTrue(checkpointing.save_checkpoint(manager, 10, {"w": 1}))
+    resp1.result.assert_called_once_with(timeout=0)
+    pending = checkpointing._PENDING_ASYNC_RESPONSES[manager]  # pylint: disable=protected-access
+    self.assertEqual(pending, [resp1, resp2])
+
+    checkpointing.wait_until_finished(manager)
+    self.assertEqual(resp1.result.call_args_list, [mock.call(timeout=0), mock.call()])
+    resp2.result.assert_called_once_with()
+    self.assertNotIn(manager, checkpointing._PENDING_ASYNC_RESPONSES)  # pylint: disable=protected-access
+
+  def test_wait_until_finished_reaps_response_when_wait_raises(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    response = mock.Mock()
+    response.result.side_effect = RuntimeError("duplicate async error")
+    manager.save_checkpointables_async.return_value = response
+    manager.wait.side_effect = RuntimeError("primary wait error")
+
+    self.assertTrue(checkpointing.save_checkpoint(manager, 5, {"w": 1}))
+    with self.assertRaisesRegex(RuntimeError, "primary wait error"):
+      checkpointing.wait_until_finished(manager)
+    response.result.assert_called_once()
+
+    # Pending response was popped during the failing wait; a later wait does not re-call it.
+    manager.wait.side_effect = None
+    checkpointing.wait_until_finished(manager)
+    response.result.assert_called_once()
+
+  def test_wait_until_finished_propagates_result_error_when_wait_succeeds(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    response = mock.Mock()
+    response.result.side_effect = RuntimeError("result-only failure")
+    manager.save_checkpointables_async.return_value = response
+
+    self.assertTrue(checkpointing.save_checkpoint(manager, 5, {"w": 1}))
+    with self.assertRaisesRegex(RuntimeError, "result-only failure"):
+      checkpointing.wait_until_finished(manager)
+    response.result.assert_called_once()
+
+  def test_wait_until_finished_does_not_block_on_keyboard_interrupt(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    response = mock.Mock()
+    manager.save_checkpointables_async.return_value = response
+    manager.wait.side_effect = KeyboardInterrupt()
+
+    self.assertTrue(checkpointing.save_checkpoint(manager, 5, {"w": 1}))
+    with self.assertRaises(KeyboardInterrupt):
+      checkpointing.wait_until_finished(manager)
+    # Must not block in response.result() after Ctrl-C, and entry must be popped.
+    response.result.assert_not_called()
+    self.assertNotIn(manager, checkpointing._PENDING_ASYNC_RESPONSES)  # pylint: disable=protected-access
+
+  def test_async_save_ignores_stale_previous_response_error_on_new_save(self):
+    manager = mock.Mock()
+    manager.use_async = True
+    resp1 = mock.Mock()
+    resp1.result.side_effect = FileExistsError("stale error from prior save")
+    resp2 = mock.Mock()
+    manager.save_checkpointables_async.side_effect = [resp1, resp2]
+
+    self.assertTrue(checkpointing.save_checkpoint(manager, 5, {"w": 1}))
+    # Stale error on resp1 must not fail or misclassify the newly accepted save as FileExistsError.
+    self.assertTrue(checkpointing.save_checkpoint(manager, 10, {"w": 1}))
+    resp1.result.assert_called_once_with(timeout=0)
+    checkpointing.wait_until_finished(manager)
+    resp2.result.assert_called_once_with()
+
+  def test_real_orbax_v1_async_save_reaps_background_runner_thread(self):
+    import tempfile  # pylint: disable=import-outside-toplevel
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      manager = checkpointing.create_orbax_checkpoint_manager(
+          checkpoint_dir=tmpdir,
+          enable_checkpointing=True,
+          use_async=True,
+          save_interval_steps=1,
+      )
+      self.assertIsNotNone(manager)
+      try:
+        saved = checkpointing.save_checkpoint(manager, 1, {"items": {"w": jnp.ones((4,), dtype=jnp.float32)}})
+        self.assertTrue(saved)
+        self.assertIn(manager, checkpointing._PENDING_ASYNC_RESPONSES)  # pylint: disable=protected-access
+        responses = list(checkpointing._PENDING_ASYNC_RESPONSES[manager])  # pylint: disable=protected-access
+        self.assertLen(responses, 1)
+
+        checkpointing.wait_until_finished(manager)
+        self.assertNotIn(manager, checkpointing._PENDING_ASYNC_RESPONSES)  # pylint: disable=protected-access
+        # Orbax's BackgroundThreadRunner clears _runner once result() joins and shuts it down.
+        self.assertIsNone(responses[0]._thread_runner._runner)  # pylint: disable=protected-access
+      finally:
+        manager.close()
+
 
 class NormalizeCheckpointRootTest(parameterized.TestCase):
   """Tests for _normalize_checkpoint_root string manipulation function."""
