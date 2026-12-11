@@ -32,6 +32,8 @@ from maxtext.m3.core import checkpoint as m3_checkpoint
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLModel,
+    Qwen3VLVisionEncoder,
+    Qwen3VLVisionPatchMerger,
     create_qwen3_vl_model,
 )
 from maxtext.utils import model_creation_utils
@@ -144,6 +146,67 @@ class Qwen3VLComparisonTest(absltest.TestCase):
 
       logits = _forward(model, tokens, images, grid_thw)
       self.assertEqual(logits.shape, (1, tokens.shape[1], cfg.vocab_size))
+
+  def test_video_vision_encoder_frame_isolation(self):
+    """Verifies multi-frame video vision attention does not leak across frames (fwd or bwd)."""
+    cfg = pyconfig.initialize(
+        _get_qwen3_vl_config_args(use_m3=True, reduced=True)
+        + ["patch_size_for_vit=2", "temporal_patch_size_for_vit=2", "spatial_merge_size_for_vit=2"]
+    )
+    with jax.set_mesh(self.mesh):
+      enc = Qwen3VLVisionEncoder(cfg, mesh=self.mesh, rngs=nnx.Rngs(0))
+      rng = np.random.default_rng(0)
+      # batch_size=2, 2 temporal grid steps (4 patches/frame), patch-ordered layout matching
+      # Qwen3VLVisionEncoder's reshape(-1, C, tp, p, p) convention.
+      f0_p = rng.standard_normal((2, 4, 3, 2, 2, 2)).astype(np.float32)
+      f1_pa = rng.standard_normal((2, 4, 3, 2, 2, 2)).astype(np.float32)
+      f1_pb = f1_pa * 20.0 + 5.0
+      vid_a = jnp.asarray(np.concatenate([f0_p, f1_pa], axis=1).reshape((2, 3, 4, 4, 4)))
+      vid_b = jnp.asarray(np.concatenate([f0_p, f1_pb], axis=1).reshape((2, 3, 4, 4, 4)))
+
+      @nnx.jit
+      def _enc_fwd(m, h, mask=None):
+        return m(hidden_states=h, video_mask=mask, video_grid_thw=(2, 2, 2))
+
+      @nnx.jit
+      def _frame0_grad(m, f0_patches, f1_patches):
+        def _loss(f1_in):
+          v = jnp.concatenate([f0_patches, f1_in], axis=1).reshape((2, 3, 4, 4, 4))
+          o, _ = m(hidden_states=v, video_grid_thw=(2, 2, 2))
+          return jnp.sum(o[:, :4])
+
+        return jax.grad(_loss)(f1_patches)
+
+      out_a, _ = _enc_fwd(enc, vid_a)
+      out_b, _ = _enc_fwd(enc, vid_b)
+      np.testing.assert_allclose(np.asarray(out_a[:, :4]), np.asarray(out_b[:, :4]), atol=1e-5, rtol=1e-5)
+
+      grad_f1 = _frame0_grad(enc, jnp.asarray(f0_p), jnp.asarray(f1_pa))
+      self.assertEqual(float(jnp.max(jnp.abs(grad_f1))), 0.0)
+
+      # With padded video_mask (frame 1 masked out), frame 0 must stay finite and isolated.
+      mask = jnp.concatenate([jnp.ones((2, 4, 8), dtype=jnp.int32), jnp.zeros((2, 4, 8), dtype=jnp.int32)], axis=1)
+      out_m_a, _ = _enc_fwd(enc, vid_a, mask)
+      out_m_b, _ = _enc_fwd(enc, vid_b, mask)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_m_a))))
+      np.testing.assert_allclose(np.asarray(out_m_a[:, :4]), np.asarray(out_m_b[:, :4]), atol=1e-5, rtol=1e-5)
+
+  def test_vision_patch_merger_uses_exact_gelu(self):
+    """Verifies Qwen3VLVisionPatchMerger uses exact erf GELU (approximate=False)."""
+    cfg = pyconfig.initialize(_get_qwen3_vl_config_args(use_m3=True, reduced=True) + ["spatial_merge_size_for_vit=2"])
+    with jax.set_mesh(self.mesh):
+      merger = Qwen3VLVisionPatchMerger(cfg, use_postshuffle_norm=False, rngs=nnx.Rngs(0))
+      x = jnp.asarray(np.random.default_rng(1).standard_normal((1, 4, cfg.hidden_size_for_vit)), jnp.float32) * 3.0
+
+      @nnx.jit
+      def _run_merger(m, inputs):
+        act = m(inputs)
+        h_q = m.ln_q(inputs).reshape((1, 1, 4 * cfg.hidden_size_for_vit))
+        exp = m.mlp_2(jax.nn.gelu(m.mlp_0(h_q), approximate=False))
+        return act, exp
+
+      actual, expected = _run_merger(merger, x)
+      np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=1e-6, rtol=1e-6)
 
 
 if __name__ == "__main__":
