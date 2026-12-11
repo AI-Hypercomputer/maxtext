@@ -64,7 +64,10 @@ def _fake_config(**kwargs):
       "quantization": "",
       "scan_layers": False,
       "weight_sparsity_layers": "",
+      "weight_sparsity_mlp_layers": "",
+      "weight_sparsity_attn_layers": "",
       "weight_sparsity_experts_only": False,
+      "hidden_size_per_layer_input": 0,
       "num_decoder_layers": 4,
       "decoder_block": "default",
   }
@@ -100,6 +103,30 @@ class ParseLayerSpecTest(parameterized.TestCase):
   def test_scanned_layers_rejected(self):
     with self.assertRaisesRegex(ValueError, "scan_layers=False"):
       sparsity_utils.get_sparse_layer_indices(_fake_config(weight_sparsity_layers="0", scan_layers=True))
+
+  @parameterized.named_parameters(
+      ("both_explicit", {"weight_sparsity_mlp_layers": "0-2", "weight_sparsity_attn_layers": "0,2"}, ([0, 1, 2], [0, 2])),
+      ("mlp_only", {"weight_sparsity_mlp_layers": "1,3"}, ([1, 3], [])),
+      ("attn_only", {"weight_sparsity_attn_layers": "0"}, ([], [0])),
+      ("fallback_all_layers", {}, (None, None)),
+      ("fallback_whole_layers", {"weight_sparsity_layers": "0,2"}, ([0, 2], [0, 2])),
+      ("fallback_all_layers_experts_only", {"weight_sparsity_experts_only": True}, (None, [])),
+      (
+          "fallback_whole_layers_experts_only",
+          {"weight_sparsity_layers": "0,2", "weight_sparsity_experts_only": True},
+          ([0, 2], []),
+      ),
+  )
+  def test_get_sparse_submodule_layer_indices(self, cfg_kwargs, expected):
+    self.assertEqual(sparsity_utils.get_sparse_submodule_layer_indices(_fake_config(**cfg_kwargs)), expected)
+
+  @parameterized.named_parameters(
+      ("mlp_scanned", {"weight_sparsity_mlp_layers": "0", "scan_layers": True}),
+      ("attn_scanned", {"weight_sparsity_attn_layers": "0", "scan_layers": True}),
+  )
+  def test_submodule_indices_scanned_layers_rejected(self, cfg_kwargs):
+    with self.assertRaisesRegex(ValueError, "scan_layers=False"):
+      sparsity_utils.get_sparse_submodule_layer_indices(_fake_config(**cfg_kwargs))
 
 
 class HfParamSelectionTest(parameterized.TestCase):
@@ -150,6 +177,8 @@ class HfParamSelectionTest(parameterized.TestCase):
       ("experts_only_shared_experts", "model.layers.1.mlp.shared_experts.down_proj.weight", None, True, False),
       ("experts_only_fused_experts", "model.language_model.layers.1.experts.gate_up_proj", None, True, True),
       ("experts_only_split_experts", "model.layers.1.mlp.experts.3.down_proj.weight", None, True, True),
+      ("ple_gate_skipped", "model.language_model.layers.1.per_layer_input_gate.weight", None, False, False),
+      ("ple_proj_skipped", "model.language_model.layers.1.per_layer_projection.weight", None, False, False),
   )
   def test_selection(self, hf_path, target_layers, experts_only, expected):
     self.assertEqual(sparsity_utils.is_sparsifiable_hf_param(hf_path, target_layers, experts_only), expected)
@@ -169,6 +198,52 @@ class HfParamSelectionTest(parameterized.TestCase):
   )
   def test_hf_param_sparsity_axis(self, hf_path, decoder_block, expected_axis):
     self.assertEqual(sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block), expected_axis)
+
+  @parameterized.named_parameters(
+      ("mlp_selected", "model.language_model.layers.5.mlp.gate_proj.weight", False, {5}, {0}, True),
+      ("self_attn_unselected", "model.language_model.layers.5.self_attn.q_proj.weight", False, {5}, {0}, False),
+      ("self_attn_selected", "model.language_model.layers.0.self_attn.q_proj.weight", False, {5}, {0}, True),
+      ("attention_selected", "model.layers.0.attention.q_proj.weight", False, {5}, {0}, True),
+      ("deepseek_v4_attn_selected", "layers.0.attn.q_proj.weight", False, {5}, {0}, True),
+      ("qwen3_next_linear_attn_selected", "model.layers.0.linear_attn.in_proj_qkv.weight", False, {5}, {0}, True),
+      ("experts_selected", "layers.1.ffn.experts.0.w1.weight", False, {1}, {0}, True),
+      ("deepseek_v4_ffn_shared_selected", "layers.1.ffn.shared_experts.w1.weight", False, {1}, {0}, True),
+      ("deepseek_v4_ffn_shared_experts_only_skipped", "layers.1.ffn.shared_experts.w1.weight", True, {1}, {0}, False),
+      (
+          "kimi_k3_block_sparse_moe_shared_selected",
+          "model.layers.1.block_sparse_moe.shared_experts.w1.weight",
+          False,
+          {1},
+          {0},
+          True,
+      ),
+      (
+          "kimi_k3_block_sparse_moe_shared_experts_only_skipped",
+          "model.layers.1.block_sparse_moe.shared_experts.w1.weight",
+          True,
+          {1},
+          {0},
+          False,
+      ),
+      ("mlp_experts_only_routed", "model.language_model.layers.1.experts.gate_up_proj", True, {1}, set(), True),
+      ("mlp_experts_only_dense_skipped", "model.layers.1.mlp.down_proj.weight", True, {1}, set(), False),
+      ("mlp_experts_only_shared_skipped", "model.layers.1.mlp.shared_experts.down_proj.weight", True, {1}, set(), False),
+      (
+          "mlp_experts_only_unselected_layer",
+          "model.language_model.layers.2.experts.gate_up_proj",
+          True,
+          {1},
+          set(),
+          False,
+      ),
+      ("attn_experts_only_skipped", "model.layers.0.self_attn.q_proj.weight", True, {1}, {0}, False),
+      ("unmatched_submodule_skipped", "model.layers.0.other_proj.weight", False, {0}, {0}, False),
+  )
+  def test_hybrid_submodule_selection(self, hf_path, experts_only, mlp_layers, attn_layers, expected):
+    actual = sparsity_utils.is_sparsifiable_hf_param(
+        hf_path, None, experts_only, mlp_layers=mlp_layers, attn_layers=attn_layers
+    )
+    self.assertEqual(actual, expected)
 
 
 class WeightOnlySparsityRuleTest(absltest.TestCase):
@@ -207,6 +282,45 @@ class WeightOnlySparsityRuleTest(absltest.TestCase):
   def test_experts_only(self):
     config = _sparsity_config(*_MOE_OVERRIDES, "weight_sparsity_experts_only=true")
     self.assertEqual(quantizations.get_quantization_rule(config)[-1].op_names, ("gmm",))
+
+  def test_hybrid_submodule_rules_and_ple_exclusion(self):
+    config = _sparsity_config(
+        "scan_layers=false",
+        "base_num_decoder_layers=4",
+        "hidden_size_per_layer_input=16",
+        "vocab_size_per_layer_input=64",
+        "weight_sparsity_mlp_layers=0-2",
+        "weight_sparsity_attn_layers=0,2",
+    )
+    rules = quantizations.get_quantization_rule(config)
+    self.assertLen(rules, 4)
+    with self.subTest(name="router_rule"):
+      # pylint: disable-next=protected-access
+      self.assertEqual(rules[0].module_path, quantizations._get_router_proj_unquantized_rule().module_path)
+      self.assertIsNone(rules[0].rhs_sparsity_rule)
+    with self.subTest(name="ple_rule"):
+      self.assertEqual(rules[1].module_path, r"decoder/.*per_layer_(input_gate|projection).*")
+      self.assertIsNone(rules[1].rhs_sparsity_rule)
+    with self.subTest(name="mlp_rule_matches_legacy_m3_and_moe"):
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_0/mlp/wi_0"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers/1/mlp/wi_0"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_1/mlp_local/wi_0"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_1/moe_block/wi_0"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_2/MoeBlock_0"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_2/MoeBlock_0/wo"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_1/DeepSeekMoeBlock_0/MoeBlock_0/wi_0"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_2/GptOssMlp"))
+      self.assertIsNotNone(re.fullmatch(rules[2].module_path, "decoder/layers_2/GptOssMlp/wi_0"))
+      self.assertIsNone(re.fullmatch(rules[2].module_path, "decoder/layers_2/MoeBlock_0_extra"))
+      self.assertIsNone(re.fullmatch(rules[2].module_path, "decoder/layers_3/mlp/wi_0"))
+    with self.subTest(name="attn_rule_matches_legacy_m3_and_variants"):
+      self.assertIsNotNone(re.fullmatch(rules[3].module_path, "decoder/layers_0/self_attention_local/query"))
+      self.assertIsNotNone(re.fullmatch(rules[3].module_path, "decoder/layers_2/self_attention_global/out"))
+      self.assertIsNotNone(re.fullmatch(rules[3].module_path, "decoder/layers/0/self_attention/query"))
+      self.assertIsNotNone(re.fullmatch(rules[3].module_path, "decoder/layers_2/GptOssAttention/query"))
+      self.assertIsNotNone(re.fullmatch(rules[3].module_path, "decoder/layers_0/attention/query"))
+      self.assertIsNotNone(re.fullmatch(rules[3].module_path, "decoder/layers_0/kda/q_proj"))
+      self.assertIsNone(re.fullmatch(rules[3].module_path, "decoder/layers_1/self_attention/query"))
 
 
 class SparsityConfigValidationTest(parameterized.TestCase):
@@ -320,6 +434,69 @@ class SparsityConfigValidationTest(parameterized.TestCase):
           ),
           "use_batch_split_schedule=True",
       ),
+      (
+          "weight_sparsity_layers_and_mlp_conflict",
+          (
+              "weight_sparsity_n=2",
+              "weight_sparsity_m=4",
+              "use_qwix_quantization=true",
+              "scan_layers=false",
+              "weight_sparsity_layers=0",
+              "weight_sparsity_mlp_layers=0",
+          ),
+          "Cannot set weight_sparsity_layers together",
+      ),
+      (
+          "weight_sparsity_layers_and_attn_conflict",
+          (
+              "weight_sparsity_n=2",
+              "weight_sparsity_m=4",
+              "use_qwix_quantization=true",
+              "scan_layers=false",
+              "weight_sparsity_layers=0",
+              "weight_sparsity_attn_layers=0",
+          ),
+          "Cannot set weight_sparsity_layers together",
+      ),
+      (
+          "weight_sparsity_attn_with_experts_only",
+          (
+              *_MOE_OVERRIDES,
+              "weight_sparsity_n=2",
+              "weight_sparsity_m=4",
+              "use_qwix_quantization=true",
+              "scan_layers=false",
+              "weight_sparsity_experts_only=true",
+              "weight_sparsity_attn_layers=0",
+          ),
+          "Cannot set weight_sparsity_attn_layers when weight_sparsity_experts_only=True",
+      ),
+      (
+          "weight_sparsity_mlp_with_scan",
+          (
+              "weight_sparsity_n=2",
+              "weight_sparsity_m=4",
+              "use_qwix_quantization=true",
+              "weight_sparsity_mlp_layers=0",
+          ),
+          "weight_sparsity_mlp_layers requires scan_layers=False",
+      ),
+      (
+          "weight_sparsity_mlp_without_n_m",
+          ("scan_layers=false", "weight_sparsity_mlp_layers=0"),
+          "require weight_sparsity_n",
+      ),
+      (
+          "weight_sparsity_mlp_with_quantization",
+          (
+              "weight_sparsity_n=2",
+              "weight_sparsity_m=4",
+              "quantization=fp8_full",
+              "scan_layers=false",
+              "weight_sparsity_mlp_layers=0",
+          ),
+          "only supported for weight-only sparsity",
+      ),
   )
   def test_invalid(self, overrides, error):
     with self.assertRaisesRegex(ValueError, error):
@@ -350,6 +527,34 @@ class SparsityConfigValidationTest(parameterized.TestCase):
           "requires scan_layers=False",
       ),
       ("experts_only_dense", {"weight_sparsity_experts_only": True}, "num_experts > 1"),
+      (
+          "weight_sparsity_layers_and_mlp_conflict",
+          {"scan_layers": False, "weight_sparsity_layers": "0", "weight_sparsity_mlp_layers": "0"},
+          "Cannot set weight_sparsity_layers together",
+      ),
+      (
+          "weight_sparsity_attn_with_experts_only",
+          {
+              "scan_layers": False,
+              "num_experts": 4,
+              "num_experts_per_tok": 2,
+              "base_mlp_dim": 32,
+              "base_moe_mlp_dim": 32,
+              "weight_sparsity_experts_only": True,
+              "weight_sparsity_attn_layers": "0",
+          },
+          "Cannot set weight_sparsity_attn_layers when weight_sparsity_experts_only=True",
+      ),
+      (
+          "scan_with_weight_sparsity_mlp_layers",
+          {"scan_layers": True, "weight_sparsity_mlp_layers": "0"},
+          "weight_sparsity_mlp_layers requires scan_layers=False",
+      ),
+      (
+          "scan_with_weight_sparsity_attn_layers",
+          {"scan_layers": True, "weight_sparsity_attn_layers": "0"},
+          "weight_sparsity_attn_layers requires scan_layers=False",
+      ),
   )
   def test_rl_config_validates_weight_sparsity(self, extra_kwargs, error):
     kwargs = {
@@ -362,6 +567,37 @@ class SparsityConfigValidationTest(parameterized.TestCase):
     }
     with self.assertRaisesRegex(ValueError, error):
       config_types.RLConfig(**kwargs)
+
+  def test_rl_config_submodule_layers_int_coercion(self):
+    cfg = config_types.RLConfig(
+        run_name="rl_int_submodule_test",
+        model_name="qwen3-4b",
+        weight_sparsity_n=2,
+        weight_sparsity_m=4,
+        use_qwix_quantization=True,
+        scan_layers=False,
+        weight_sparsity_mlp_layers=5,
+        weight_sparsity_attn_layers=2,
+    )
+    with self.subTest(name="mlp_layers"):
+      self.assertEqual(cfg.weight_sparsity_mlp_layers, "5")
+    with self.subTest(name="attn_layers"):
+      self.assertEqual(cfg.weight_sparsity_attn_layers, "2")
+
+  def test_empty_cli_override_coerces_none_to_empty_str(self):
+    cfg = _sparsity_config(
+        "scan_layers=false",
+        "base_num_decoder_layers=4",
+        "weight_sparsity_layers=",
+        "weight_sparsity_mlp_layers=0-1",
+        "weight_sparsity_attn_layers=",
+    )
+    with self.subTest(name="layers"):
+      self.assertEqual(cfg.weight_sparsity_layers, "")
+    with self.subTest(name="mlp_layers"):
+      self.assertEqual(cfg.weight_sparsity_mlp_layers, "0-1")
+    with self.subTest(name="attn_layers"):
+      self.assertEqual(cfg.weight_sparsity_attn_layers, "")
 
 
 class _Dense(nnx.Module):
@@ -542,6 +778,150 @@ class InitialWeightSparsityTest(parameterized.TestCase):
     self.assertEqual(quantizations.apply_initial_weight_sparsity(model, _fake_config(**cfg_kwargs)), 0)
     jax.tree.map(np.testing.assert_array_equal, nnx.state(model), nnx.state(original))
 
+  def test_hybrid_submodule_and_ple_initial_sparsity(self):
+
+    class _SubMod(nnx.Module):
+      pass
+
+    class _HybridLayer(nnx.Module):
+      """Minimal decoder layer with attention, dense/MoE MLPs, and PLE projections."""
+
+      def __init__(self, key):
+        keys = jax.random.split(key, 6)
+        self.self_attention = _SubMod()
+        self.self_attention.query = _Dense((8, 2, 4), (-1,), keys[0])
+        self.mlp = _SubMod()
+        self.mlp.wi_0 = _Dense((8, 12), (-1,), keys[1])
+        self.DeepSeekMoeBlock_0 = _SubMod()  # pylint: disable=invalid-name
+        self.DeepSeekMoeBlock_0.wi_0 = _Dense((8, 12), (-1,), keys[4])
+        self.GptOssMlp = _SubMod()  # pylint: disable=invalid-name
+        self.GptOssMlp.wi_0 = _Dense((8, 12), (-1,), keys[5])
+        self.per_layer_input_gate = _Dense((8, 4), (-1,), keys[2])
+        self.per_layer_projection = _Dense((4, 8), (-1,), keys[3])
+
+    class _HybridModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = _SubMod()
+        self.decoder.layers_0 = _HybridLayer(jax.random.key(10))
+        self.decoder.layers_1 = _HybridLayer(jax.random.key(11))
+
+    model = _HybridModel()
+    original = nnx.clone(model)
+    cfg = _fake_config(weight_sparsity_mlp_layers="0-1", weight_sparsity_attn_layers="0", num_decoder_layers=2)
+    count = quantizations.apply_initial_weight_sparsity(model, cfg)
+    # 3 MLP/MoE kernels x 2 layers (6) + self_attention on layer 0 only (1) = 7 kernels; PLE untouched.
+    with self.subTest(name="count"):
+      self.assertEqual(count, 7)
+    with self.subTest(name="layer0_attn_sparse"):
+      self._assert_sparsified(
+          model.decoder.layers_0.self_attention.query.kernel.get_value(),
+          original.decoder.layers_0.self_attention.query.kernel.get_value(),
+          axis=0,
+      )
+    with self.subTest(name="layer1_attn_dense"):
+      np.testing.assert_array_equal(
+          model.decoder.layers_1.self_attention.query.kernel.get_value(),
+          original.decoder.layers_1.self_attention.query.kernel.get_value(),
+      )
+    with self.subTest(name="layer0_mlp_and_moe_sparse"):
+      self._assert_sparsified(
+          model.decoder.layers_0.mlp.wi_0.kernel.get_value(),
+          original.decoder.layers_0.mlp.wi_0.kernel.get_value(),
+          axis=0,
+      )
+      self._assert_sparsified(
+          model.decoder.layers_0.DeepSeekMoeBlock_0.wi_0.kernel.get_value(),
+          original.decoder.layers_0.DeepSeekMoeBlock_0.wi_0.kernel.get_value(),
+          axis=0,
+      )
+      self._assert_sparsified(
+          model.decoder.layers_0.GptOssMlp.wi_0.kernel.get_value(),
+          original.decoder.layers_0.GptOssMlp.wi_0.kernel.get_value(),
+          axis=0,
+      )
+    with self.subTest(name="layer1_mlp_and_moe_sparse"):
+      self._assert_sparsified(
+          model.decoder.layers_1.mlp.wi_0.kernel.get_value(),
+          original.decoder.layers_1.mlp.wi_0.kernel.get_value(),
+          axis=0,
+      )
+      self._assert_sparsified(
+          model.decoder.layers_1.DeepSeekMoeBlock_0.wi_0.kernel.get_value(),
+          original.decoder.layers_1.DeepSeekMoeBlock_0.wi_0.kernel.get_value(),
+          axis=0,
+      )
+      self._assert_sparsified(
+          model.decoder.layers_1.GptOssMlp.wi_0.kernel.get_value(),
+          original.decoder.layers_1.GptOssMlp.wi_0.kernel.get_value(),
+          axis=0,
+      )
+    with self.subTest(name="ple_untouched"):
+      np.testing.assert_array_equal(
+          model.decoder.layers_0.per_layer_input_gate.kernel.get_value(),
+          original.decoder.layers_0.per_layer_input_gate.kernel.get_value(),
+      )
+      np.testing.assert_array_equal(
+          model.decoder.layers_0.per_layer_projection.kernel.get_value(),
+          original.decoder.layers_0.per_layer_projection.kernel.get_value(),
+      )
+      np.testing.assert_array_equal(
+          model.decoder.layers_1.per_layer_input_gate.kernel.get_value(),
+          original.decoder.layers_1.per_layer_input_gate.kernel.get_value(),
+      )
+      np.testing.assert_array_equal(
+          model.decoder.layers_1.per_layer_projection.kernel.get_value(),
+          original.decoder.layers_1.per_layer_projection.kernel.get_value(),
+      )
+
+  @parameterized.named_parameters(
+      ("8l_whole", {"weight_sparsity_layers": "0-3,38-41"}, 48),
+      ("16l_whole", {"weight_sparsity_layers": "0-7,34-41"}, 96),
+      (
+          "26l_mlp_13l_attn",
+          {"weight_sparsity_mlp_layers": "0-9,26-41", "weight_sparsity_attn_layers": "0-4,6-7,34,36-40"},
+          118,
+      ),
+      (
+          "42l_mlp_13l_attn",
+          {"weight_sparsity_mlp_layers": "0-41", "weight_sparsity_attn_layers": "0-4,6-7,34,36-40"},
+          166,
+      ),
+  )
+  def test_gemma4_e4b_42l_kernel_counts(self, cfg_kwargs, expected_kernels):
+    """Verifies exact kernel counts [48, 96, 118, 166] for 42-layer Gemma 4 E4B (18 KV-shared layers + PLE)."""
+
+    class _SubMod(nnx.Module):
+      pass
+
+    class _Gemma4SmallStubLayer(nnx.Module):
+      """Minimal Gemma 4 Small decoder layer with optional KV sharing and PLE adapters."""
+
+      def __init__(self, key, *, share_kv: bool):
+        keys = jax.random.split(key, 9)
+        self.self_attention = _SubMod()
+        self.self_attention.query = _Dense((8, 2, 4), (-1,), keys[0])
+        if not share_kv:
+          self.self_attention.key = _Dense((8, 2, 4), (-1,), keys[1])
+          self.self_attention.value = _Dense((8, 2, 4), (-1,), keys[2])
+        self.self_attention.out = _Dense((2, 4, 8), (-2, -1), keys[3])
+        self.mlp = _SubMod()
+        self.mlp.wi_0 = _Dense((8, 12), (-1,), keys[4])
+        self.mlp.wi_1 = _Dense((8, 12), (-1,), keys[5])
+        self.mlp.wo = _Dense((12, 8), (-1,), keys[6])
+        self.per_layer_input_gate = _Dense((8, 4), (-1,), keys[7])
+        self.per_layer_projection = _Dense((4, 8), (-1,), keys[8])
+
+    class _Gemma4E4BStubModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = _SubMod()
+        for idx, lk in enumerate(jax.random.split(jax.random.key(42), 42)):
+          setattr(self.decoder, f"layers_{idx}", _Gemma4SmallStubLayer(lk, share_kv=idx >= 24))
+
+    cfg = _fake_config(num_decoder_layers=42, **cfg_kwargs)
+    self.assertEqual(quantizations.apply_initial_weight_sparsity(_Gemma4E4BStubModel(), cfg), expected_kernels)
+
 
 class ExportSparsityTest(parameterized.TestCase):
 
@@ -680,6 +1060,71 @@ class ExportSparsityTest(parameterized.TestCase):
     np.testing.assert_array_equal(
         exported["model.layers.0.mlp.experts.gate_up_proj"],
         sparsity_utils.sparsify(jnp.asarray(expert_w), _RULE_2_4, axis=1),
+    )
+
+  def _assert_exported_sparsity(self, exported, weights, sparsified_names):
+    """Asserts that `sparsified_names` are 2:4-masked along axis -1 and all other weights stay unchanged."""
+    failures = []
+    for name, weight in weights.items():
+      expected = (
+          np.asarray(sparsity_utils.sparsify(jnp.asarray(weight), _RULE_2_4, axis=-1))
+          if name in sparsified_names
+          else weight
+      )
+      if not np.array_equal(exported[name], expected):
+        failures.append(f"{name}: expected {'sparse' if name in sparsified_names else 'dense'} match")
+    if failures:
+      self.fail("Exported sparsity mismatches:\n" + "\n".join(failures))
+
+  def test_export_hybrid_submodule_and_ple_exclusion(self):
+    rng = np.random.default_rng(2)
+    weights = {
+        "model.language_model.layers.0.mlp.gate_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.0.mlp.gate_proj.bias": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.0.self_attn.q_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.0.per_layer_input_gate.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.0.per_layer_projection.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.1.mlp.gate_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+        "model.language_model.layers.1.self_attn.q_proj.weight": rng.normal(size=(6, 8)).astype(np.float32),
+    }
+    config = _fake_config(weight_sparsity_mlp_layers="0", weight_sparsity_attn_layers="1", num_decoder_layers=2)
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(list(weights.items()), config))
+
+    self._assert_exported_sparsity(
+        exported,
+        weights,
+        {
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "model.language_model.layers.1.self_attn.q_proj.weight",
+        },
+    )
+
+  def test_export_gemma2_paired_layers_hybrid_submodule(self):
+    """Gemma 2 pairs two HF decoder layers (2*i, 2*i+1) per MaxText layer for hybrid MLP/attn specs."""
+    rng = np.random.default_rng(5)
+    weights = {}
+    for i in range(5):
+      weights[f"model.layers.{i}.mlp.down_proj.weight"] = rng.normal(size=(6, 8)).astype(np.float32)
+      weights[f"model.layers.{i}.self_attn.q_proj.weight"] = rng.normal(size=(6, 8)).astype(np.float32)
+    config = _fake_config(
+        weight_sparsity_mlp_layers="0",
+        weight_sparsity_attn_layers="1",
+        num_decoder_layers=2,
+        decoder_block=config_types.DecoderBlockType.GEMMA2,
+    )
+    # pylint: disable-next=protected-access
+    exported = dict(conversion_utils._maybe_sparsify_outputs(list(weights.items()), config))
+
+    self._assert_exported_sparsity(
+        exported,
+        weights,
+        {
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.1.mlp.down_proj.weight",
+            "model.layers.2.self_attn.q_proj.weight",
+            "model.layers.3.self_attn.q_proj.weight",
+        },
     )
 
   def test_export_noop_without_sparsity(self):
@@ -973,6 +1418,149 @@ class SparsifyAndProviderTest(parameterized.TestCase):
     np.testing.assert_allclose(
         actual_grads.gate.kernel.get_value(), ref_grads.gate.kernel.get_value(), rtol=1e-5, atol=1e-5
     )
+
+  def test_weight_sparsity_provider_hybrid_submodule_and_ple_forward(self):
+    """Forward pass through WeightSparsityProvider masks selected MLP/attn modules while keeping PLE dense."""
+
+    class _LinearProj(nnx.Module):
+
+      def __init__(self, key):
+        self.kernel = nnx.Param(jax.random.normal(key, (8, 4), jnp.float32))
+
+      def __call__(self, x):
+        return jax.lax.dot_general(
+            x, self.kernel.get_value(), (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+
+    class _SubMod(nnx.Module):
+      pass
+
+    class _HybridForwardLayer(nnx.Module):
+      """Minimal decoder layer exercising forward dot_general across attn, MLP, and PLE."""
+
+      def __init__(self, key):
+        keys = jax.random.split(key, 4)
+        self.self_attention = _SubMod()
+        self.self_attention.query = _LinearProj(keys[0])
+        self.mlp = _SubMod()
+        self.mlp.wi_0 = _LinearProj(keys[1])
+        self.per_layer_input_gate = _LinearProj(keys[2])
+        self.per_layer_projection = _LinearProj(keys[3])
+
+      def __call__(self, x):
+        return (
+            self.self_attention.query(x),
+            self.mlp.wi_0(x),
+            self.per_layer_input_gate(x),
+            self.per_layer_projection(x),
+        )
+
+    class _HybridForwardModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = _SubMod()
+        self.decoder.layers_0 = _HybridForwardLayer(jax.random.key(30))
+        self.decoder.layers_1 = _HybridForwardLayer(jax.random.key(31))
+
+      def __call__(self, x):
+        return self.decoder.layers_0(x), self.decoder.layers_1(x)
+
+    config = _sparsity_config(
+        "scan_layers=false",
+        "base_num_decoder_layers=2",
+        "hidden_size_per_layer_input=16",
+        "vocab_size_per_layer_input=64",
+        "weight_sparsity_mlp_layers=0-1",
+        "weight_sparsity_attn_layers=0",
+    )
+    provider = quantizations.get_qt_provider(config)
+    model = _HybridForwardModel()
+    x = jax.random.normal(jax.random.key(32), (2, 8), jnp.float32)
+    quantized_model = qwix.quantize_model(model, provider, x)
+    (l0_attn, l0_mlp, l0_ple_gate, l0_ple_proj), (l1_attn, l1_mlp, l1_ple_gate, l1_ple_proj) = quantized_model(x)
+
+    l0 = model.decoder.layers_0
+    l1 = model.decoder.layers_1
+    with self.subTest(name="layer0_attn_sparse"):
+      np.testing.assert_allclose(
+          l0_attn, x @ sparsity_utils.sparsify(l0.self_attention.query.kernel.get_value(), _RULE_2_4, axis=0), atol=1e-5
+      )
+    with self.subTest(name="layer1_attn_dense"):
+      np.testing.assert_allclose(l1_attn, x @ l1.self_attention.query.kernel.get_value(), atol=1e-5)
+    with self.subTest(name="layer0_mlp_sparse"):
+      np.testing.assert_allclose(
+          l0_mlp, x @ sparsity_utils.sparsify(l0.mlp.wi_0.kernel.get_value(), _RULE_2_4, axis=0), atol=1e-5
+      )
+    with self.subTest(name="layer1_mlp_sparse"):
+      np.testing.assert_allclose(
+          l1_mlp, x @ sparsity_utils.sparsify(l1.mlp.wi_0.kernel.get_value(), _RULE_2_4, axis=0), atol=1e-5
+      )
+    with self.subTest(name="layer0_ple_dense"):
+      np.testing.assert_allclose(l0_ple_gate, x @ l0.per_layer_input_gate.kernel.get_value(), atol=1e-5)
+      np.testing.assert_allclose(l0_ple_proj, x @ l0.per_layer_projection.kernel.get_value(), atol=1e-5)
+    with self.subTest(name="layer1_ple_dense"):
+      np.testing.assert_allclose(l1_ple_gate, x @ l1.per_layer_input_gate.kernel.get_value(), atol=1e-5)
+      np.testing.assert_allclose(l1_ple_proj, x @ l1.per_layer_projection.kernel.get_value(), atol=1e-5)
+
+  def test_weight_sparsity_provider_all_layers_ple_exclusion_forward(self):
+    """Forward pass through WeightSparsityProvider excludes PLE adapters even when all decoder layers are sparse."""
+
+    class _LinearProj(nnx.Module):
+
+      def __init__(self, key):
+        self.kernel = nnx.Param(jax.random.normal(key, (8, 4), jnp.float32))
+
+      def __call__(self, x):
+        return jax.lax.dot_general(
+            x, self.kernel.get_value(), (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+
+    class _SubMod(nnx.Module):
+      pass
+
+    class _PleLayer(nnx.Module):
+      """Minimal decoder layer exercising forward dot_general across MLP and PLE."""
+
+      def __init__(self, key):
+        keys = jax.random.split(key, 3)
+        self.mlp = _SubMod()
+        self.mlp.wi_0 = _LinearProj(keys[0])
+        self.per_layer_input_gate = _LinearProj(keys[1])
+        self.per_layer_projection = _LinearProj(keys[2])
+
+      def __call__(self, x):
+        return self.mlp.wi_0(x), self.per_layer_input_gate(x), self.per_layer_projection(x)
+
+    class _PleModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = _SubMod()
+        self.decoder.layers_0 = _PleLayer(jax.random.key(40))
+
+      def __call__(self, x):
+        return self.decoder.layers_0(x)
+
+    config = _sparsity_config(
+        "scan_layers=false",
+        "base_num_decoder_layers=1",
+        "hidden_size_per_layer_input=16",
+        "vocab_size_per_layer_input=64",
+    )
+    provider = quantizations.get_qt_provider(config)
+    model = _PleModel()
+    x = jax.random.normal(jax.random.key(41), (2, 8), jnp.float32)
+    quantized_model = qwix.quantize_model(model, provider, x)
+    mlp_out, ple_gate_out, ple_proj_out = quantized_model(x)
+
+    l0 = model.decoder.layers_0
+    with self.subTest(name="mlp_sparse"):
+      np.testing.assert_allclose(
+          mlp_out, x @ sparsity_utils.sparsify(l0.mlp.wi_0.kernel.get_value(), _RULE_2_4, axis=0), atol=1e-5
+      )
+    with self.subTest(name="ple_gate_dense"):
+      np.testing.assert_allclose(ple_gate_out, x @ l0.per_layer_input_gate.kernel.get_value(), atol=1e-5)
+    with self.subTest(name="ple_proj_dense"):
+      np.testing.assert_allclose(ple_proj_out, x @ l0.per_layer_projection.kernel.get_value(), atol=1e-5)
 
 
 if __name__ == "__main__":
