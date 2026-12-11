@@ -33,6 +33,7 @@ from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
@@ -186,13 +187,11 @@ class ModelConfigTest(parameterized.TestCase):
       ModelConfig(model_type="x", vocab_size=16, hidden_size=16, num_hidden_layers=1, extra_key=1)
 
   def test_registry_matches_m3_model_registry(self):
-    self.assertEqual(
-        set(MODEL_GARDEN_REGISTRY),
-        # TODO(m3): Add a DeepSeek-V3 `ModelConfig` preset and drop it from this exclusion.
-        set(m3_models.MODEL_REGISTRY) - {"deepseek3-671b", "deepseek3-tiny"},
-    )
+    self.assertEqual(set(MODEL_GARDEN_REGISTRY), set(m3_models.MODEL_REGISTRY))
 
     expected_types: dict[str, type[ModelConfig]] = {
+        "deepseek3-671b": DeepseekV3Config,
+        "deepseek3-tiny": DeepseekV3Config,
         "glm5.3-flash": Glm5ModelConfig,
         "granite-3.0-1b-a400m": GraniteMoeModelConfig,
         "granitemoe": GraniteMoeModelConfig,
@@ -224,6 +223,8 @@ class ModelConfigTest(parameterized.TestCase):
 
   def test_to_pyconfig_dict_matches_model_yamls(self):
     cases = [
+        ("deepseek3-671b", "deepseek3-671b.yml"),
+        ("deepseek3-tiny", "deepseek3-tiny.yml"),
         ("qwen3-0.6b", "qwen3-0.6b.yml"),
         ("qwen3-vl-2b", "qwen3-vl-2b.yml"),
         ("qwen3-30b-a3b", "qwen3-30b-a3b.yml"),
@@ -397,6 +398,27 @@ class ModelConfigTest(parameterized.TestCase):
       _with(Llama3Config.llama3_1_8b(), num_attention_heads=30, num_key_value_heads=8)
     with self.assertRaisesRegex(ValidationError, "even for RoPE"):
       _with(Llama3Config.llama3_1_8b(), head_dim=127)
+
+  def test_deepseek_v3_validators(self):
+    tiny = DeepseekV3Config.deepseek3_tiny()
+    with self.assertRaisesRegex(ValidationError, "for MLA"):
+      _with(tiny, num_key_value_heads=2)
+    with self.assertRaisesRegex(ValidationError, "even for RoPE"):
+      _with(tiny, qk_rope_head_dim=63)
+    with self.assertRaisesRegex(ValidationError, "first_k_dense_replace"):
+      _with(tiny, num_hidden_layers=2)
+    with self.assertRaisesRegex(ValidationError, "num_experts_per_tok"):
+      _with(tiny, n_routed_experts=4)
+    with self.assertRaisesRegex(ValidationError, "both n_group and topk_group"):
+      _with(tiny, n_group=4)
+    with self.assertRaisesRegex(ValidationError, "divisible by n_group"):
+      _with(tiny, n_group=3, topk_group=1)
+    with self.assertRaisesRegex(ValidationError, "must not exceed n_group"):
+      _with(tiny, n_group=4, topk_group=5)
+    # Group-limited routing round-trips through `pyconfig` keys; "off" is None here and -1 in `base.yml`.
+    grouped = _with(tiny, n_group=4, topk_group=2).to_pyconfig_dict()
+    self.assertEqual((grouped["n_routing_groups"], grouped["topk_routing_group"]), (4, 2))
+    self.assertEqual(tiny.to_pyconfig_dict()["n_routing_groups"], -1)
 
   def test_glm5_granitemoe_and_qwen3_8_validators(self):
     with self.assertRaisesRegex(ValidationError, "layer_types"):

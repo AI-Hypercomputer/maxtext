@@ -58,10 +58,19 @@ from jax.sharding import Mesh
 from maxtext.common.common_types import Config
 from maxtext.m3.core import kernels
 from maxtext.m3.core import moe
-from maxtext.m3.core.sharding import DefaultSharding, MeshAxes, Sharding, TensorType, check_mesh, param_metadata
+from maxtext.m3.core.sharding import (
+    DefaultSharding,
+    MeshAxes,
+    Sharding,
+    TensorType,
+    check_mesh,
+    ordered_mesh_axes,
+    param_metadata,
+)
+from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
 
-# Mesh axes this model has been run on. `models.MODEL_SUPPORTED_MESH_AXES` refuses the rest.
-DEEPSEEK_V3_MESH_AXES = ("data", "fsdp", "tensor", "expert")
+# Mesh axes this model implements (`DeepseekV3Config.supported_mesh_axes()`), checked against an ambient mesh.
+DEEPSEEK_V3_MESH_AXES = ordered_mesh_axes(DeepseekV3Config.deepseek3_tiny().supported_mesh_axes())
 
 
 @dataclasses.dataclass(frozen=True)

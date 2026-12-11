@@ -22,7 +22,7 @@ from maxtext.configs.components import DType
 from pydantic import BaseModel, ConfigDict, Field
 
 # `MaxTextConfig` keys that use a value (not None) to mean "off"; m3 fields use None.
-PYCONFIG_NONE_VALUES: dict[str, Any] = {"final_logits_soft_cap": 0.0}
+PYCONFIG_NONE_VALUES: dict[str, Any] = {"final_logits_soft_cap": 0.0, "n_routing_groups": -1, "topk_routing_group": -1}
 # `pyconfig` scales these `base_*` keys by `global_parameter_scale` into the derived key, which readers should use.
 PYCONFIG_DERIVED_KEYS: dict[str, str] = {
     "base_emb_dim": "emb_dim",
