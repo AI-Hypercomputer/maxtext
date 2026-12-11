@@ -31,6 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from orbax import checkpoint
+from orbax.checkpoint import v1 as ocp_v1
 
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils
@@ -1098,10 +1099,27 @@ class MaxTextCheckpointManager(tunix_checkpoint_manager.CheckpointManager):
       root_directory: str | None,
       student_config: Any,
       options: checkpoint.CheckpointManagerOptions | None = None,
+      trainable_param_filter: nnx.filterlib.Filter | None = None,
   ):
+    """Initializes the checkpoint manager.
+
+    Args:
+      raw_iterator: Input iterator whose (Grain) state is checkpointed, or None.
+      root_directory: Checkpoint directory; None disables checkpointing.
+      student_config: Student config (`learn_to_init_mode`, `distill_save_trainable_params_only`,
+        `distill_skip_optimizer_checkpoint`).
+      options: Orbax checkpoint manager options.
+      trainable_param_filter: NNX filter selecting the trained student params. Required with
+        `distill_save_trainable_params_only`.
+    """
     super().__init__(root_directory=root_directory, options=options)
     self.student_config = student_config
     self._iterator = raw_iterator
+    if student_config.distill_save_trainable_params_only and trainable_param_filter is None:
+      raise ValueError("distill_save_trainable_params_only requires a trainable_param_filter.")
+    self._trainable_param_filter = trainable_param_filter
+    #: Whether the last `maybe_restore` restored the optimizer state.
+    self.restored_optimizer_state = False
 
   def save(
       self,
@@ -1119,14 +1137,17 @@ class MaxTextCheckpointManager(tunix_checkpoint_manager.CheckpointManager):
     # Standard Tunix Logic for Model/Optimizer.
     # Accept either a ModelBundle (common path) or a plain nnx module.
     target_model = getattr(model, "student_model", model)
+    trainable_only = self.student_config.distill_save_trainable_params_only
     if save_only_lora_params:
       params = nnx.state(target_model, nnx.LoRAParam)
+    elif trainable_only:
+      params = nnx.state(target_model, self._trainable_param_filter)
     else:
       params = nnx.state(target_model)
 
     checkpointables: dict[str, Any] = {"model_params": params}
-    # Exclude optimizer state when learn_to_init_mode is active.
-    exclude_opt = self.student_config.learn_to_init_mode
+    # Exclude optimizer state when learn_to_init_mode is active or optimizer checkpointing is disabled.
+    exclude_opt = self.student_config.learn_to_init_mode or self.student_config.distill_skip_optimizer_checkpoint
 
     if optimizer is not None and not exclude_opt:
       checkpointables["optimizer_state"] = nnx.state(optimizer, nnx.optimizer.OptState)
@@ -1157,25 +1178,78 @@ class MaxTextCheckpointManager(tunix_checkpoint_manager.CheckpointManager):
       optimizer: Any = None,
       restore_only_lora_params: bool = False,
   ) -> tuple[int, dict[str, Any]]:
-    """Restores model + optimizer by delegating to upstream Tunix.
+    """Restores model + optimizer from the latest checkpoint.
 
-    Unwraps `ModelBundle` if present (we only restore `student_model`).
+    Unwraps `ModelBundle` if present (we only restore `student_model`). With
+    `distill_save_trainable_params_only`, only the trainable params (and the
+    optimizer state, if the checkpoint has it) are restored onto the model;
+    otherwise this delegates to upstream Tunix. Sets `restored_optimizer_state`.
 
     Returns:
       (restored step, custom_metadata dict). Step is 0 if no checkpoint exists.
     """
+    self.restored_optimizer_state = False
     if self._checkpointer is None:
       return 0, {}
 
     target_model = getattr(model, "student_model", model)
-
-    step, custom_metadata = super().maybe_restore(
-        model=target_model,
-        optimizer=optimizer,
-        restore_only_lora_params=restore_only_lora_params,
-    )
-    if step == 0:
+    step = self.latest_step()
+    if step is None:
       return 0, {}
+    metadata = self._checkpointer.checkpointables_metadata(step)
+    has_optimizer_state = (
+        optimizer is not None
+        and metadata is not None
+        and metadata.metadata is not None
+        and "optimizer_state" in metadata.metadata
+    )
+
+    if self.student_config.distill_save_trainable_params_only and not restore_only_lora_params:
+      abstract_model_params = nnx.state(target_model, self._trainable_param_filter)
+      saved_model_params = (
+          metadata.metadata.get("model_params") if metadata is not None and metadata.metadata is not None else None
+      )
+      if saved_model_params is None:
+        raise ValueError(f"Checkpoint at step {step} is missing 'model_params'.")
+
+      def _leaf_paths(tree: Any) -> set[tuple[str, ...]]:
+        return {
+            tuple(str(getattr(k, "key", getattr(k, "idx", getattr(k, "name", k)))) for k in path)
+            for path, _ in jax.tree_util.tree_leaves_with_path(tree)
+        }
+
+      missing_paths = sorted(_leaf_paths(abstract_model_params) - _leaf_paths(saved_model_params))
+      if missing_paths:
+        preview = ["/".join(p) for p in missing_paths[:5]]
+        raise ValueError(
+            f"Checkpoint at step {step} is missing {len(missing_paths)} trainable model_params (e.g. {preview})."
+        )
+      load_ctx = ocp_v1.Context(self._context)
+      load_ctx.pytree.loading.partial_load = True
+      with load_ctx:
+        restored_model = self._checkpointer.load_checkpointables(step, {"model_params": abstract_model_params})
+      restored_opt = None
+      if has_optimizer_state:
+        # Load optimizer_state strictly under self._context so missing optimizer keys fail fast instead of
+        # writing ShapeDtypeStruct placeholders into the live optimizer.
+        # pylint: disable-next=protected-access
+        abstract_opt = tunix_checkpoint_manager._fix_sharding(nnx.state(optimizer, nnx.optimizer.OptState))
+        with self._context:
+          restored_opt = self._checkpointer.load_checkpointables(step, {"optimizer_state": abstract_opt})
+      nnx.update(target_model, restored_model["model_params"])
+      if restored_opt is not None:
+        nnx.update(optimizer, restored_opt["optimizer_state"])
+      custom_metadata = metadata.custom_metadata if metadata else {}
+      if not isinstance(custom_metadata, dict):
+        custom_metadata = {}
+    else:
+      step, custom_metadata = super().maybe_restore(
+          model=target_model,
+          optimizer=optimizer,
+          step=step,
+          restore_only_lora_params=restore_only_lora_params,
+      )
+    self.restored_optimizer_state = has_optimizer_state
 
     max_logging.log(f"Restored from checkpoint step {step}.")
 

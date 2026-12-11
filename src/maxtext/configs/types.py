@@ -4374,6 +4374,21 @@ class Distillation(BaseModel):
           "stored once in device memory."
       ),
   )
+  distill_save_trainable_params_only: bool = Field(
+      False,
+      description=(
+          "If True, distillation checkpoints contain only the student params matching student_params_to_update "
+          "(plus optimizer state unless distill_skip_optimizer_checkpoint), and restore loads them onto the "
+          "student initialized from load_parameters_path."
+      ),
+  )
+  distill_skip_optimizer_checkpoint: bool = Field(
+      False,
+      description=(
+          "If True, distillation checkpoints do not contain the optimizer state. On resume the optimizer starts "
+          "fresh, with its step counters set to the restored step so the learning-rate schedule continues."
+      ),
+  )
   distill_lm_head_chunks: PositiveInt = Field(
       8,
       description=(
@@ -4492,14 +4507,18 @@ class Distillation(BaseModel):
     """Validates distillation options across both `MaxTextConfig` and `RLConfig`."""
     if self.distill_reverse_kl_weight > 0.0 and self.offline_data_dir:
       raise ValueError("distill_reverse_kl_weight > 0 requires online distillation (offline_data_dir unset).")
+    student_overrides = self.student_overrides or {}
     if self.distill_share_frozen_teacher_weights:
-      student_overrides = self.student_overrides or {}
       if not (self.student_params_to_update or student_overrides.get("student_params_to_update")):
         raise ValueError(
             "distill_share_frozen_teacher_weights requires student_params_to_update (only frozen params are shared)."
         )
       if self.offline_data_dir:
         raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
+    if self.distill_save_trainable_params_only and not (
+        self.student_params_to_update or student_overrides.get("student_params_to_update")
+    ):
+      raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
     return self
 
 

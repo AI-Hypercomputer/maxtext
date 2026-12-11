@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.tpu_only, pytest.mark.post_training]
 
 import shutil
 import tempfile
-from types import SimpleNamespace
+from types import SimpleNamespace  # pylint: disable=no-name-in-module
 import unittest
 from typing import Literal
 from unittest import mock
@@ -774,6 +774,8 @@ class TrainDistillTest(unittest.TestCase):
     config = mock.Mock()
     config.dataset_type = "grain"
     config.checkpoint_dir = self.test_dir
+    config.distill_save_trainable_params_only = False
+    config.distill_skip_optimizer_checkpoint = False
 
     # Use real options to avoid Orbax validation errors caused by Mocks
     train_config = mock.Mock()
@@ -906,6 +908,7 @@ class TrainDistillTest(unittest.TestCase):
     config = mock.Mock()
     config.dataset_type = "synthetic"  # Not grain
     config.checkpoint_dir = self.test_dir
+    config.distill_save_trainable_params_only = False
 
     # Use real options
     train_config = mock.Mock()
@@ -1142,6 +1145,8 @@ class TrainDistillTest(unittest.TestCase):
     config.checkpoint_dir = self.test_dir
     config.dataset_type = "synthetic"
     config.lora_enabled = False
+    config.distill_save_trainable_params_only = False
+    config.distill_skip_optimizer_checkpoint = False
 
     # pylint: disable=import-outside-toplevel
     from tunix.sft import peft_trainer
@@ -2444,6 +2449,16 @@ class DistillationConfigValidationTest(unittest.TestCase):
         "distill_fused_lm_head=True", "logits_via_embedding=True", "max_target_length=64", "distill_lm_head_chunks=8"
     )
     self.assertTrue(config.distill_fused_lm_head)
+
+  def test_save_trainable_params_only_requires_student_params_to_update(self):
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      self._init("distill_save_trainable_params_only=True")
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      config_types.RLConfig(
+          run_name="rl_ckpt_test",
+          model_name="qwen3-4b",
+          distill_save_trainable_params_only=True,
+      )
 
 
 if __name__ == "__main__":

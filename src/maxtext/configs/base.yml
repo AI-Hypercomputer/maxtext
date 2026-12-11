@@ -2104,6 +2104,11 @@ distill_lm_head_chunks: 8
 # If True (online distillation with student_params_to_update), frozen student params that are identical to the
 # teacher's (same path, shape, dtype, sharding and values) reference the teacher's arrays and are stored once.
 distill_share_frozen_teacher_weights: False
+# If True, checkpoints contain only the student params matching student_params_to_update; restore loads them onto
+# the student initialized from load_parameters_path.
+distill_save_trainable_params_only: False
+# If True, checkpoints omit the optimizer state; on resume the optimizer step counters are set to the restored step.
+distill_skip_optimizer_checkpoint: False
 # Dynamic loss weight scheduling: set *_end to a target value and *_schedule to "linear" or "cosine".
 # When *_end is None (default), the corresponding weight stays fixed throughout training.
 distill_alpha_end: None
