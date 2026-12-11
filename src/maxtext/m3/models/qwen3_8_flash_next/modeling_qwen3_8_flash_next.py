@@ -333,6 +333,22 @@ def _init_state(shape: tuple[int, ...], state: jax.Array | None) -> jax.Array:
 _block_doubling_unit_lower_inverse = m3_kernels.block_doubling_unit_lower_inverse
 
 
+def _causal_conv1d(conv: nnx.Conv, x: jax.Array, segment_ids: jax.Array | None = None) -> jax.Array:
+  """Applies depthwise causal 1D convolution, resetting tap history across packed `segment_ids` boundaries."""
+  if segment_ids is None:
+    return conv(x)
+  seg = segment_ids.astype(jnp.int32)
+  valid_tok = seg != 0
+  x_clean = jnp.where(valid_tok[:, :, None], x, 0)
+  w = jnp.squeeze(conv.kernel[...], axis=1).astype(x.dtype).astype(jnp.float32)
+  halo = w.shape[0] - 1
+  if halo == 0:
+    return jnp.where(valid_tok[:, :, None], conv(x_clean), 0)
+  x_pad = jnp.pad(x_clean.astype(jnp.float32), ((0, 0), (halo, 0), (0, 0)))
+  seg_win = jnp.pad(seg, ((0, 0), (halo, 0)), constant_values=0)
+  return m3_kernels.causal_conv1d_from_window(x_pad, w, seg_win, seg, x.dtype)
+
+
 def jax_chunk_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -366,12 +382,22 @@ def jax_recurrent_gated_delta_rule(
     initial_state: jax.Array | None = None,
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = True,
+    segment_ids: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Recurrent Gated DeltaNet forward pass in float32."""
+  """Recurrent Gated DeltaNet forward pass in float32, resetting state across packed `segment_ids`."""
+  if segment_ids is not None and segment_ids.shape != (query.shape[0], query.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={query.shape[:2]}.")
   prec = jax.lax.Precision.HIGHEST
   init_dtype = value.dtype
   if use_qk_l2norm_in_kernel:
     query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
+  if segment_ids is not None:
+    valid_tok = segment_ids != 0
+    query, key, value = (jnp.where(valid_tok[:, :, None, None], x, 0.0) for x in (query, key, value))
+    beta, g = (jnp.where(valid_tok[:, :, None], x, 0.0) for x in (beta, g))
+    seg_reset = jnp.moveaxis(m3_kernels.compute_segment_resets(segment_ids), 1, 0)
+  else:
+    seg_reset = None
 
   b, _, h, d_k = key.shape
   d_v = value.shape[-1]
@@ -381,14 +407,16 @@ def jax_recurrent_gated_delta_rule(
   init_state = _init_state((b, h, d_k, d_v), initial_state)
 
   def _step(state, inputs):
-    q_t, k_t, v_t, beta_t, g_t = inputs
+    q_t, k_t, v_t, beta_t, g_t, reset_t = inputs
+    if reset_t is not None:
+      state = jnp.where(reset_t[:, None, None, None], 0.0, state)
     state = state * jnp.expand_dims(jnp.exp(g_t), (-1, -2))
     kv_mem = jnp.squeeze(jnp.matmul(jnp.expand_dims(k_t, -2), state, precision=prec), -2)
     delta = (v_t - kv_mem) * jnp.expand_dims(beta_t, -1)
     state = state + jnp.matmul(jnp.expand_dims(k_t, -1), jnp.expand_dims(delta, -2), precision=prec)
     return state, jnp.squeeze(jnp.matmul(jnp.expand_dims(q_t, -2), state, precision=prec), -2)
 
-  xs = tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, value, beta, g))
+  xs = (*tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, value, beta, g)), seg_reset)
   final_state, outs = jax.lax.scan(_step, init_state, xs)
   core_out = jnp.swapaxes(jnp.moveaxis(outs, 0, 2), 1, 2).astype(init_dtype)
   return core_out, (final_state if output_final_state else None)
@@ -446,7 +474,15 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     self.in_proj_b = _linear(emb_dim, num_v_heads, sharding, "in_proj_b", ("embed", None), **kw)
     self.in_proj_a = _linear(emb_dim, num_v_heads, sharding, "in_proj_a", ("embed", None), **kw)
 
-    self.conv1d = _depthwise_conv1d(conv_dim, conv_kernel_size, sharding, "conv1d", padding="CAUSAL", **kw)
+    self.conv1d = _depthwise_conv1d(
+        conv_dim,
+        conv_kernel_size,
+        sharding,
+        "conv1d",
+        padding="CAUSAL",
+        precision=jax.lax.Precision.HIGHEST if jnp.dtype(dtype) != jnp.bfloat16 else None,
+        **kw,
+    )
     u = jax.random.uniform(rngs.params(), (num_v_heads,), minval=0.01, maxval=16.0)
     head_meta = param_metadata(sharding or DefaultSharding(), "A_log", (None,))
     self.A_log = nnx.Param(jnp.log(u.astype(jnp.float32)), **head_meta)  # pylint: disable=invalid-name
@@ -484,14 +520,23 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       attention_mask: jax.Array | None = None,
       initial_state: jax.Array | None = None,
       output_final_state: bool = False,
+      segment_ids: jax.Array | None = None,
   ) -> jax.Array | tuple[jax.Array, jax.Array | None]:
+    b, s, _ = hidden_states.shape
+    if segment_ids is not None and segment_ids.shape != (b, s):
+      raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)=({b}, {s}).")
+    eff_seg = segment_ids
+    if eff_seg is not None and attention_mask is not None:
+      eff_seg = jnp.where(attention_mask != 0, eff_seg, 0)
     if attention_mask is not None:
       hidden_states = (hidden_states * jnp.expand_dims(attention_mask, -1)).astype(hidden_states.dtype)
+    if eff_seg is not None:
+      hidden_states = jnp.where((eff_seg != 0)[:, :, None], hidden_states, 0)
 
-    b, s, _ = hidden_states.shape
     qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
     length_axes = self._context_parallel_axes(s, initial_state, output_final_state)
     batch_axes = ()
+    conv_prec = jax.lax.Precision.HIGHEST if jnp.dtype(self.dtype) != jnp.bfloat16 else None
     if length_axes:
       batch_axes = get_batch_mesh_axes(self.sharding)
       mesh = jax.sharding.get_abstract_mesh()
@@ -506,11 +551,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
             length_axes=length_axes,
             sharding=self.sharding,
             dtype=self.dtype,
+            segment_ids=eff_seg,
+            precision=conv_prec,
         )
       else:
-        conv_out = self.conv1d(qkv)
+        conv_out = _causal_conv1d(self.conv1d, qkv, segment_ids=eff_seg)
     else:
-      conv_out = self.conv1d(qkv)
+      conv_out = _causal_conv1d(self.conv1d, qkv, segment_ids=eff_seg)
     mixed_qkv = jax.nn.silu(conv_out)
     z = self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
 
@@ -524,8 +571,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     key = mixed_qkv[..., kd : kd * 2].reshape(b, s, self.num_k_heads, self.head_k_dim)
     value = mixed_qkv[..., kd * 2 :].reshape(b, s, self.num_v_heads, self.head_v_dim)
 
-    if attention_mask is not None:
-      mask = attention_mask != 0
+    if attention_mask is not None or eff_seg is not None:
+      mask = (attention_mask != 0) if eff_seg is None else (eff_seg != 0)
       key = jnp.where(mask[:, :, None, None], key, 0.0)
       value = jnp.where(mask[:, :, None, None], value, 0.0)
       g = jnp.where(mask[:, :, None], g, 0.0)
@@ -543,6 +590,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           initial_state=initial_state,
           output_final_state=output_final_state,
           use_qk_l2norm_in_kernel=True,
+          segment_ids=eff_seg,
       )
     elif length_axes:
       core_attn_out, last_state = (
@@ -557,6 +605,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
               chunk_size=self.chunk_size,
               use_qk_l2norm_in_kernel=True,
               chunk_inverse=self.chunk_inverse,
+              segment_ids=eff_seg,
           ),
           None,
       )
@@ -572,6 +621,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           output_final_state=output_final_state,
           use_qk_l2norm_in_kernel=True,
           chunk_inverse=self.chunk_inverse,
+          segment_ids=eff_seg,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -1960,7 +2010,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
       hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, conv_mask=conv_mask)
     mixed, inject = self.attn_hyper_connection.before_block(hidden_states)
     if self.layer_type == "linear_attention":
-      attn_out, s_idx = self.linear_attn(mixed, attention_mask=conv_mask), None
+      attn_out, s_idx = self.linear_attn(mixed, attention_mask=conv_mask, segment_ids=segment_ids), None
     else:
       if return_aux or self.self_attn.attention_kernel == "dense":
         attn_out, s_idx = self.self_attn(
