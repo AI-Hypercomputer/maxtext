@@ -23,6 +23,13 @@ List of all supported models and architectures.
 
 744B MoE models with Multi-Head Latent Attention, Dynamic Sparse Attention Indexer, and Cross-Layer IndexShare.
 :::
+
+:::{grid-item-card} 🌲 Muir
+:link: models/muir
+:link-type: doc
+
+Linear-attention models with sensitivity-allocated low-rank gating, matched-filter readout, and Tokamax Pallas TPU kernels.
+:::
 ::::
 
 ```{toctree}
@@ -33,4 +40,5 @@ maxdepth: 1
 models/tiering.md
 models/supported_models_and_architectures.md
 models/glm5.md
+models/muir.md
 ```

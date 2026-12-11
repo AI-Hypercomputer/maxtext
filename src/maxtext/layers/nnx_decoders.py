@@ -82,6 +82,7 @@ from maxtext.models import (
     ming,
     mistral,
     mixtral,
+    muir,
     muse_spark,
     olmo3,
     qwen2,
@@ -2175,6 +2176,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.HY4: get_scannable(hy4.Hy4DecoderLayer, hy4.Hy4ScannableBlock),
         DecoderBlockType.KIMI_LINEAR: [kimi_k3.KimiK3DecoderLayer],
         DecoderBlockType.MUSE_SPARK: get_scannable(muse_spark.MuseSparkDecoderLayer, muse_spark.MuseSparkScannableBlock),
+        DecoderBlockType.MUIR: [muir.MuirDecoderLayer],
     }
 
     if cfg.decoder_block not in layer_map:
@@ -2373,6 +2375,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MING,
         DecoderBlockType.HY4,
         DecoderBlockType.KIMI_LINEAR,
+        DecoderBlockType.MUIR,
     }:
       return functools.partial(
           RMSNorm,
