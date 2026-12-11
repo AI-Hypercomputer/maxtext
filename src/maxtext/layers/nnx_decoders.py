@@ -2199,7 +2199,7 @@ class NNXDecoder(nnx.Module):
     if with_context:
       names.append("context")
     if with_quantization:
-      names.append("quantization")
+      names.append("te_quantized_operands")
     return jax.checkpoint_policies.save_only_these_names(*names)
 
   def _effective_remat_policy(self):

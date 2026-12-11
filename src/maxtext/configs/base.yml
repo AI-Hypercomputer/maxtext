@@ -709,6 +709,7 @@ engram: 'remat'
 gdn: 'remat'
 gdn_states: 'remat'
 gdn_cp_state: 'remat'
+te_quantized_operands: 'remat' # TransformerEngine quantized GEMM operands (data and scales)
 
 optimizer_memory_host_offload: false
 # When optimizer_memory_host_offload is true, keep the largest non-scalar
