@@ -180,7 +180,7 @@ def apply_vision_rope(
   sin_emb = jnp.sin(embeddings)
 
   if token_mask is not None:
-    is_valid = token_mask[:, :, None]
+    is_valid = (token_mask > 0)[:, :, None]
     cos_emb = jnp.where(is_valid, cos_emb, 1.0)
     sin_emb = jnp.where(is_valid, sin_emb, 0.0)
 
@@ -476,8 +476,10 @@ class Qwen3VLVisionAttention(nnx.Module):
     score_dtype = jnp.float32 if self.config.float32_logits else q.dtype
     scores = jnp.einsum("bshd,bthd->bhst", q.astype(score_dtype), k.astype(score_dtype))
     if attention_mask is not None:
-      mask = attention_mask[:, None, None, :]
-      scores = jnp.where(mask, scores, -1e10)
+      # Segment-ID equality mask (0 = padding, >= 1 = per-frame segment id): valid patches
+      # attend strictly within their own frame; padded queries attend only to padded keys.
+      seg_mask = attention_mask[:, :, None] == attention_mask[:, None, :]
+      scores = jnp.where(seg_mask[:, None, :, :], scores, -1e10)
 
     weights = jax.nn.softmax(scores, axis=-1).astype(v.dtype)
     attn_out = jnp.einsum("bhst,bthd->bshd", weights, v)
@@ -605,7 +607,8 @@ class Qwen3VLVisionPatchMerger(nnx.Module):
       hidden = hidden_unmerged.reshape(batch_size, num_blocks, tokens_per_block * base_hidden_size)
 
     hidden = self.mlp_0(hidden)
-    hidden = jax.nn.gelu(hidden)
+    # HF Qwen3-VL patch mergers use nn.GELU() (exact erf form), unlike the vision MLP.
+    hidden = jax.nn.gelu(hidden, approximate=False)
     hidden = self.mlp_2(hidden)
     return hidden
 
@@ -678,6 +681,24 @@ class Qwen3VLVisionEncoder(nnx.Module):
     x = x + pos
     valid_grid = video_grid_thw
 
+    # Videos: match HF per-frame cu_seqlens segmentation so each temporal grid step
+    # attends strictly within its own frame. Segment id = frame_idx + 1 for valid
+    # patches, 0 for padded patches.
+    block_mask = (attention_mask > 0).astype(jnp.int32) if attention_mask is not None else None
+    if num_frames > 1:
+      seq_len = num_frames * height * width
+      patch_idx = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
+      if valid_grid is not None:
+        grid = jnp.asarray(valid_grid, dtype=jnp.int32).reshape(-1, 3)
+        frame_idx = patch_idx // jnp.maximum(grid[:, 1:2] * grid[:, 2:3], 1)
+        frame_idx = jnp.broadcast_to(frame_idx, (batch_size, seq_len))
+      else:
+        frame_idx = jnp.broadcast_to(patch_idx // (height * width), (batch_size, seq_len))
+      block_mask = frame_idx + 1
+      if attention_mask is not None:
+        block_mask = jnp.where(attention_mask > 0, block_mask, 0)
+      block_mask = block_mask.astype(jnp.int32)
+
     h_traj = []
     for i in range(self.depth):
       blk = getattr(self, f"blocks_{i}")
@@ -686,7 +707,7 @@ class Qwen3VLVisionEncoder(nnx.Module):
           num_frames=num_frames,
           height=height,
           width=width,
-          attention_mask=attention_mask,
+          attention_mask=block_mask,
           valid_grid=valid_grid,
       )
       h_traj.append(x)
