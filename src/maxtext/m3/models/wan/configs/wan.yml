@@ -26,9 +26,10 @@ pipeline:
   prompt_file: ""
   negative_prompt: "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy background, three legs, many people in the background, walking backwards"
   image_path: ""
-  image_encoder_class: ""
+  audio_path: ""
   do_classifier_free_guidance: True
   num_frames: 81
+  fps: 16
   # Cache optimizations
   use_cfg_cache: False
   use_kv_cache: False
@@ -166,8 +167,21 @@ autoencoder:
 text_encoder:
   text_encoder_type: "umt5"
   text_encoder_dtype: "float32"
+  tokenizer_subfolder: "tokenizer"
   max_sequence_length: 512
   use_batched_text_encoder: False
+  # UMT5-XXL architecture defaults (also used for native `.pth` checkpoints without a separate config.json).
+  vocab_size: 256384
+  d_model: 4096
+  d_kv: 64
+  d_ff: 10240
+  num_layers: 24
+  num_heads: 64
+  relative_attention_num_buckets: 32
+  relative_attention_max_distance: 128
+  layer_norm_epsilon: 1.0e-6
+  is_gated_act: True
+  dense_act_fn: "gelu_new"
   # UMT5 text encoder, tensor parallel: heads / mlp / vocab split over these mesh axes, embed and activations
   # replicated. The product of the listed axes must divide 64 (umt5-xxl has 64 heads).
   text_encoder_logical_axis_rules: [
@@ -182,6 +196,16 @@ text_encoder:
     ["activation_length", null],
     ["activation_embed", null],
   ]
+
+image_encoder:
+  image_encoder_class: ""
+  image_encoder_dtype: ""
+  image_processor_subfolder: "image_processor"
+
+audio_encoder:
+  audio_encoder_class: ""
+  audio_encoder_dtype: ""
+  audio_processor_subfolder: ""
 
 scheduler:
   scheduler_type: "unipc_multistep"

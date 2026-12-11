@@ -564,7 +564,9 @@ def process_config(
   _resolve_interpolations(raw_dict)
 
   # 2. Instantiate target Config model via native nested Pydantic validation (zero key duplication).
-  if any(k in raw_dict for k in ("autoencoder", "scheduler", "text_encoder", "pipeline")):
+  if any(
+      k in raw_dict for k in ("autoencoder", "scheduler", "text_encoder", "image_encoder", "audio_encoder", "pipeline")
+  ):
     # Lazy import: diffusers_config imports this module (circular import).
     from maxtext.m3.configs.diffusers_config import DiffusionConfig  # pylint: disable=import-outside-toplevel
 
@@ -584,8 +586,10 @@ def process_config(
     cfg.scheduler.scheduler_dtype = _to_jnp_dtype(cfg.scheduler.scheduler_dtype)
   if hasattr(cfg, "text_encoder"):
     cfg.text_encoder.text_encoder_dtype = _to_jnp_dtype(cfg.text_encoder.text_encoder_dtype)
-  if hasattr(cfg, "pipeline") and "image_encoder_dtype" in raw_dict.get("pipeline", {}):
-    cfg.pipeline.image_encoder_dtype = _to_jnp_dtype(cfg.pipeline.image_encoder_dtype)
+  if hasattr(cfg, "image_encoder") and cfg.image_encoder.image_encoder_dtype:
+    cfg.image_encoder.image_encoder_dtype = _to_jnp_dtype(cfg.image_encoder.image_encoder_dtype)
+  if hasattr(cfg, "audio_encoder") and cfg.audio_encoder.audio_encoder_dtype:
+    cfg.audio_encoder.audio_encoder_dtype = _to_jnp_dtype(cfg.audio_encoder.audio_encoder_dtype)
 
   # 4. Post-process run_name and directory paths on `cfg.checkpoint`.
   if not cfg.run_name:
