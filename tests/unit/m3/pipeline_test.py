@@ -18,6 +18,7 @@ import os
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -70,6 +71,38 @@ class PipelineUtilsTest(unittest.TestCase):
     self.assertEqual(len(images), 2)
     self.assertEqual(images[0].size, (6, 8))
 
+  def test_merge_transformer_config_checkpoint_precedence_and_warning(self):
+    logged = []
+    yml_cfg = {
+        "num_layers": 4,
+        "num_attention_heads": 2,
+        "patch_size": (1, 2, 2),
+        "attention": "dot_product",
+        "flash_block_sizes": {"block_q": 128},
+    }
+    ckpt_cfg = {"num_layers": 2, "num_attention_heads": 2, "patch_size": [1, 2, 2]}
+    with mock.patch.object(pipeline_utils.max_logging, "log", side_effect=logged.append):
+      merged = pipeline_utils.merge_transformer_config(WanModel, yml_cfg, ckpt_cfg)
+    self.assertEqual(merged["num_layers"], 2)  # checkpoint wins
+    self.assertIsNone(merged["flash_block_sizes"])  # not converted when attention != 'flash'
+    self.assertTrue(any("num_layers: yml=4 vs checkpoint=2" in msg for msg in logged))
+    self.assertFalse(any("patch_size" in msg for msg in logged))
+
+    flash_cfg = {
+        "attention": "flash",
+        "flash_block_sizes": {
+            "block_q": 512,
+            "block_kv_compute": 512,
+            "block_kv": 512,
+            "block_q_dkv": 512,
+            "block_kv_dkv": 512,
+            "block_kv_dkv_compute": 512,
+        },
+    }
+    block_sizes = pipeline_utils.resolve_flash_block_sizes(flash_cfg)
+    self.assertEqual(block_sizes.block_q, 512)
+    self.assertTrue(block_sizes.use_fused_bwd_kernel)
+
 
 class WanPipelineHelpersTest(unittest.TestCase):
 
@@ -81,10 +114,6 @@ class WanPipelineHelpersTest(unittest.TestCase):
     cast = jax.tree_util.tree_map_with_path(lambda p, x: wan_pipeline.cast_with_exclusion(p, x, jnp.bfloat16), params)
     self.assertEqual(cast["blocks"]["norm2"]["scale"].dtype, jnp.float32)
     self.assertEqual(cast["blocks"]["attn1"]["kernel"].dtype, jnp.bfloat16)
-
-  def test_model_init_config_for_wan(self):
-    raw = dict(_WAN_CONFIG, scan_layers=True, _diffusers_version="0.33.0", foo=1)
-    self.assertEqual(wan_pipeline.model_init_config_for_wan(raw), _WAN_CONFIG)
 
   def test_nearest_interp(self):
     src = np.arange(10.0)
@@ -149,16 +178,19 @@ class WanPipelineHelpersTest(unittest.TestCase):
       with self.subTest(name):
         path = os.path.join(_WAN_CONFIG_DIR, name)
         cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
-        self.assertEqual(cfg.pipeline_class, wan_cls)
-        self.assertEqual(cfg.model_type, model_type)
-        self.assertEqual(list(cfg.supported_types), supported_types)
-        self.assertEqual(cfg.image_encoder_class, image_encoder_class)
-        self.assertEqual(cfg.image_path, "")  # the I2V conditioning image is always passed on the CLI
-        self.assertIs(sample.get_pipeline_class(cfg), wan_pipeline.WanPipeline2_1)
+        self.assertEqual(cfg.pipeline.pipeline_class, wan_cls)
+        self.assertEqual(cfg.pipeline.model_type, model_type)
+        self.assertEqual(list(cfg.pipeline.supported_types), supported_types)
+        self.assertEqual(cfg.pipeline.image_encoder_class, image_encoder_class)
+        if model_type == "I2V":
+          self.assertTrue(cfg.pipeline.image_path)
+        else:
+          self.assertEqual(cfg.pipeline.image_path, "")
+        self.assertIs(sample.get_pipeline_class(cfg.pipeline), wan_pipeline.WanPipeline2_1)
         other = "T2V" if model_type == "I2V" else "I2V"
         with self.assertRaises(NotImplementedError):
           sample.get_pipeline_class(
-              config_lib.initialize(["prog", path, "run_name=t", f"model_type={other}"], unittest=True)
+              config_lib.initialize(["prog", path, "run_name=t", f"pipeline.model_type={other}"], unittest=True).pipeline
           )
 
   def test_load_conditioning_image(self):
@@ -178,19 +210,19 @@ class WanPipelineHelpersTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as d:
       path = os.path.join(d, "frame.png")
       PIL.Image.new("RGB", (40, 24), (0, 0, 255)).save(path)
-      pipe.config = types.SimpleNamespace(image_path=path)
+      pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(image_path=path))
       first = pipe._conditioning_image()  # pylint: disable=protected-access
       os.remove(path)  # a second load would fail now
       self.assertIs(pipe._conditioning_image(), first)  # pylint: disable=protected-access
     self.assertEqual(first.size, (40, 24))
     self.assertEqual(first.getpixel((0, 0)), (0, 0, 255))
-    pipe.config = types.SimpleNamespace(image_path="")
+    pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(image_path=""))
     self.assertIsNone(pipe._conditioning_image())  # pylint: disable=protected-access
 
   def test_prepare_latents_t2v(self):
     """T2V: seeded float32 noise [B, C, F', H', W'] and no condition; given latents are used as is (in float32)."""
     pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed without an image
-    pipe.config = types.SimpleNamespace(seed=7)
+    pipe.config = types.SimpleNamespace(trainer=types.SimpleNamespace(seed=7))
     pipe.vae_scale_factor_temporal, pipe.vae_scale_factor_spatial = 4, 8
     latents, condition = pipe.prepare_latents(batch_size=2, height=64, width=96, num_frames=9, num_channels_latents=16)
     self.assertIsNone(condition)
@@ -208,7 +240,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
 
     def _pipe(model_type):
       pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed
-      pipe.config = types.SimpleNamespace(model_type=model_type)
+      pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(model_type=model_type))
       pipe.vae_scale_factor_spatial = 8
       return pipe
 

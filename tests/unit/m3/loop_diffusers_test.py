@@ -31,11 +31,10 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
 
-from maxtext.checkpoint_conversion.to_maxtext_diffusers import restore_diffusers_checkpoint
+from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config, restore_diffusers_checkpoint
 from maxtext.m3.configs import config as config_lib
 from maxtext.m3.core.sharding import mesh_from_config
 from maxtext.m3.diffuser_pipelines.pipeline_utils import _to_int_path
-from maxtext.m3.diffuser_pipelines.wan_pipeline import _wan_model_kwargs, model_init_config_for_wan
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
 from maxtext.m3.models.wan import WanModel, utils_wan
 from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
@@ -61,7 +60,9 @@ _CONFIG = {
 }
 _BATCH, _FRAMES, _HEIGHT, _WIDTH, _TEXT_LEN = 2, 2, 4, 4, 8
 _MESH = Mesh(np.array(jax.devices()[:1]).reshape((1, 1, 1, 1)), WAN_MESH_AXES)  # the yml's mesh axes, one device
-_SHARDING = WanSharding.from_rules(utils_wan.yml_rules("logical_axis_rules"))
+_SHARDING = WanSharding.from_rules(
+    config_lib.initialize(["", utils_wan.WAN21_CONFIG_PATH], unittest=True).device.logical_axis_rules
+)
 
 
 def _make_model(seed=0, **overrides):
@@ -80,33 +81,35 @@ def _loss_and_grads(model, batch, scheduler, seed=1):
   return nnx.value_and_grad(loop_diffusers.loss_fn)(model, batch, jax.random.key(seed), scheduler)
 
 
-def _tiny_config(output_dir: str, **overrides):
+def _tiny_config(output_dir: str, cli_overrides: dict | None = None):
   """The Wan yml with the tiny transformer, a 4-step synthetic run on the CPU devices (FSDP over all of them)."""
   args = {
-      "attention": "dot_product",
-      "weights_dtype": "float32",
-      "activations_dtype": "float32",
-      "scan_layers": "false",
-      "skip_jax_distributed_system": "true",
-      "ici_fsdp_parallelism": str(len(jax.devices())),
-      "ici_context_parallelism": "1",
-      "per_device_batch_size": "1",
-      "height": "32",
-      "width": "32",
-      "num_frames": "5",
-      "max_sequence_length": "8",
-      "max_train_steps": "4",
-      "log_period": "2",
-      "learning_rate": "1e-3",
-      "output_dir": output_dir,
+      "transformer.attention": "dot_product",
+      "transformer.weights_dtype": "float32",
+      "transformer.activations_dtype": "float32",
+      "transformer.scan_layers": "false",
+      "device.skip_jax_distributed_system": "true",
+      "device.ici_data_parallelism": "1",
+      "device.ici_fsdp_parallelism": str(len(jax.devices())),
+      "device.ici_context_parallelism": "1",
+      "trainer.per_device_batch_size": "1",
+      "pipeline.height": "32",
+      "pipeline.width": "32",
+      "pipeline.num_frames": "5",
+      "text_encoder.max_sequence_length": "8",
+      "trainer.max_train_steps": "4",
+      "trainer.log_period": "2",
+      "trainer.learning_rate": "1e-3",
+      "checkpoint.output_dir": output_dir,
   }
-  args.update({k: str(v) for k, v in overrides.items()})
+  if cli_overrides:
+    args.update({k: str(v) for k, v in cli_overrides.items()})
   yml = os.path.join(os.path.dirname(utils_wan.__file__), "configs", "wan2.1-t2v-14b.yml")
   # A VAE with the tiny transformer's latent channels (Wan 2.1 compression: 4x in time, 8x in space).
   return config_lib.initialize(
       ["", yml] + [f"{k}={v}" for k, v in args.items()],
-      transformer_config=dict(_CONFIG),
-      vae_config={"z_dim": _CONFIG["in_channels"]},
+      transformer=dict(_CONFIG),
+      autoencoder={"z_dim": _CONFIG["in_channels"]},
   )
 
 
@@ -180,21 +183,32 @@ class FlowMatchTrainingTest(parameterized.TestCase):
     np.testing.assert_allclose(float(schedule(50)), 1e-3)
 
 
-class TrainKeysTest(absltest.TestCase):
-  """Command-line overrides reach the typed fields; bad values fail fast."""
+class ConfigOverridesTest(absltest.TestCase):
+  """Dotted command-line overrides reach the nested typed fields; bad values fail fast."""
 
   def test_overrides_are_typed(self):
-    config = _tiny_config("/tmp/unused", adam_b1=0.5, warmup_steps_fraction=0.0, dataset_type="synthetic_repeat")
-    keys = loop_diffusers.TrainKeys.from_config(config)
-    self.assertEqual((keys.adam_b1, keys.warmup_steps_fraction, keys.dataset_type), (0.5, 0.0, "synthetic_repeat"))
-    self.assertEqual(keys.transformer_config["num_layers"], _CONFIG["num_layers"])
+    config = _tiny_config(
+        "/tmp/unused",
+        {
+            "trainer.optimizer.adam_b1": 0.5,
+            "trainer.optimizer.warmup_steps_fraction": 0.0,
+            "data.dataset_type": "synthetic_repeat",
+        },
+    )
+    self.assertEqual(
+        (config.trainer.optimizer.adam_b1, config.trainer.optimizer.warmup_steps_fraction, config.data.dataset_type),
+        (0.5, 0.0, "synthetic_repeat"),
+    )
+    self.assertEqual(config.transformer.num_layers, _CONFIG["num_layers"])
     self.assertEqual((config.trainer.learning_rate, config.trainer.max_train_steps), (1e-3, 4))
-    config.trainer.optimizer.adam_b2 = 0.95  # nested values are read too; flat keys win over them
-    self.assertEqual(loop_diffusers.TrainKeys.from_config(config).adam_b2, 0.95)
+    config.trainer.optimizer.adam_b2 = 0.95
+    self.assertEqual(config.trainer.optimizer.adam_b2, 0.95)
+    with self.assertRaises(AttributeError):
+      _ = config.adam_b2
 
   def test_rejects_unknown_dataset_type(self):
     with self.assertRaisesRegex(ValueError, "dataset_type"):
-      loop_diffusers.TrainKeys.from_config(_tiny_config("/tmp/unused", dataset_type="parquet"))
+      _tiny_config("/tmp/unused", {"data.dataset_type": "parquet"})
 
 
 class TrainLoopTest(absltest.TestCase):
@@ -215,11 +229,13 @@ class TrainLoopTest(absltest.TestCase):
     self.assertFalse(exported_config["scan_layers"])  # the layout it was trained (and written) in
 
     resumed_dir = self.create_tempdir().full_path
-    resumed = _tiny_config(resumed_dir, checkpoint_directory=export_dir, max_train_steps=1)
-    mesh = mesh_from_config(resumed)
-    kwargs = _wan_model_kwargs(resumed, model_init_config_for_wan(_CONFIG))
+    resumed = _tiny_config(resumed_dir, {"checkpoint.checkpoint_directory": export_dir, "trainer.max_train_steps": 1})
+    mesh = mesh_from_config(resumed.device)
+    kwargs = model_init_config(WanModel, {**dict(resumed.transformer), **_CONFIG})
+    kwargs["dtype"] = resumed.transformer.activations_dtype
+    kwargs["sharding"] = WanSharding.from_rules(resumed.device.logical_axis_rules, WAN_MESH_AXES)
     with jax.set_mesh(mesh):
-      model = loop_diffusers.create_model(resumed, WanModel, kwargs, mesh, export_dir)
+      model = loop_diffusers.create_model(resumed.trainer.seed, WanModel, kwargs, mesh, export_dir)
     # The restored params equal the exported ones, read back by the converter's (independent, replicated) reader.
     exported = flatten_dict(restore_diffusers_checkpoint(export_dir)["transformer_state"])
     exported = {_to_int_path(path[:-1] if path[-1] == "value" else path): v for path, v in exported.items()}
@@ -227,11 +243,15 @@ class TrainLoopTest(absltest.TestCase):
       np.testing.assert_array_equal(np.asarray(var[...]), np.asarray(exported[path]), err_msg=str(path))
 
     # bfloat16 weights: each param is restored in the model's own dtype (float32 norms / conditioning), as from scratch.
-    bf16 = _tiny_config(resumed_dir, checkpoint_directory=export_dir, weights_dtype="bfloat16")
-    kwargs = _wan_model_kwargs(bf16, model_init_config_for_wan(_CONFIG))
+    bf16 = _tiny_config(
+        resumed_dir, {"checkpoint.checkpoint_directory": export_dir, "transformer.weights_dtype": "bfloat16"}
+    )
+    kwargs = model_init_config(WanModel, {**dict(bf16.transformer), **_CONFIG})
+    kwargs["dtype"] = bf16.transformer.activations_dtype
+    kwargs["sharding"] = WanSharding.from_rules(bf16.device.logical_axis_rules, WAN_MESH_AXES)
     with jax.set_mesh(mesh):
-      restored = loop_diffusers.create_model(bf16, WanModel, kwargs, mesh, export_dir)
-      initialized = loop_diffusers.create_model(bf16, WanModel, kwargs, mesh, "")
+      restored = loop_diffusers.create_model(bf16.trainer.seed, WanModel, kwargs, mesh, export_dir)
+      initialized = loop_diffusers.create_model(bf16.trainer.seed, WanModel, kwargs, mesh, "")
     dtypes = {path: var[...].dtype for path, var in nnx.to_flat_state(nnx.state(restored, nnx.Param))}
     self.assertEqual(dtypes, {path: var[...].dtype for path, var in nnx.to_flat_state(nnx.state(initialized, nnx.Param))})
     self.assertEqual(set(dtypes.values()), {np.dtype(jnp.bfloat16), np.dtype(np.float32)})
@@ -239,7 +259,13 @@ class TrainLoopTest(absltest.TestCase):
     # Training in bfloat16 from that export, with the yml's `scan_layers=true` (the export's unscanned layout wins),
     # still stores every param in the source export's dtype (float32 here).
     resumed_bf16 = _tiny_config(
-        resumed_dir, checkpoint_directory=export_dir, max_train_steps=1, weights_dtype="bfloat16", scan_layers="true"
+        resumed_dir,
+        {
+            "checkpoint.checkpoint_directory": export_dir,
+            "trainer.max_train_steps": 1,
+            "transformer.weights_dtype": "bfloat16",
+            "transformer.scan_layers": "true",
+        },
     )
     self.assertTrue(math.isfinite(loop_diffusers.train_loop(resumed_bf16)))
     re_exported = flatten_dict(restore_diffusers_checkpoint(os.path.join(resumed_dir, "export"))["transformer_state"])
@@ -247,13 +273,19 @@ class TrainLoopTest(absltest.TestCase):
 
   def test_synthetic_repeat_overfits(self):
     """One repeated batch: the loss drops (the convergence smoke test of the real run, at tiny scale)."""
-    config = _tiny_config(self.output_dir, dataset_type="synthetic_repeat", max_train_steps=30, log_period=30)
-    first = _tiny_config(self.create_tempdir().full_path, dataset_type="synthetic_repeat", max_train_steps=1)
+    config = _tiny_config(
+        self.output_dir,
+        {"data.dataset_type": "synthetic_repeat", "trainer.max_train_steps": 30, "trainer.log_period": 30},
+    )
+    first = _tiny_config(
+        self.create_tempdir().full_path,
+        {"data.dataset_type": "synthetic_repeat", "trainer.max_train_steps": 1},
+    )
     self.assertLess(loop_diffusers.train_loop(config), loop_diffusers.train_loop(first))
 
   def test_rejects_gradient_accumulation(self):
     with self.assertRaisesRegex(ValueError, "gradient_accumulation_steps=2"):
-      loop_diffusers.train_loop(_tiny_config(self.output_dir, gradient_accumulation_steps=2))
+      loop_diffusers.train_loop(_tiny_config(self.output_dir, {"trainer.gradient_accumulation_steps": 2}))
 
 
 if __name__ == "__main__":

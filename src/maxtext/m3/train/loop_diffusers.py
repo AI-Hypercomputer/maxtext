@@ -32,7 +32,7 @@ The transformer is restored from a converted checkpoint (`checkpoint_directory`,
 `checkpoint_conversion/to_maxtext_diffusers.py`) as `weights_dtype` master weights, sharded directly onto the mesh,
 or randomly initialized from the yml's `transformer_config`. At the end it is exported, with the source checkpoint's
 other components (VAE, text encoder, scheduler), under `<output_dir>/export`, so
-`sample.py checkpoint_directory=<output_dir>/export` runs on it.
+`sample.py checkpoint.checkpoint_directory=<output_dir>/export` runs on it.
 
 Fields read: `max_train_steps`, `learning_rate`, the `trainer.optimizer` fields (`adam_*`, `warmup_steps_fraction`,
 `learning_rate_schedule_steps`, gradient clipping), `per_device_batch_size`, `height` / `width` / `num_frames`,
@@ -45,18 +45,17 @@ and the profiler fields (`enable_profiler`, `skip_first_n_steps_for_profiler`,
 Example (Wan 2.1 14B on one TPU v6e-8 host; float32 master weights fit with unscanned layers)::
 
     python3 -m maxtext.m3.train.loop_diffusers src/maxtext/m3/models/wan/configs/wan2.1-t2v-14b.yml \\
-      checkpoint_directory=gs://<bucket>/<converted checkpoint> output_dir=gs://<bucket>/<run> \\
-      weights_dtype=float32 scan_layers=false remat_policy=FULL ici_fsdp_parallelism=8 ici_context_parallelism=1 \\
-      height=256 width=448 num_frames=17 max_train_steps=10
+      checkpoint.checkpoint_directory=gs://<bucket>/<converted checkpoint> checkpoint.output_dir=gs://<bucket>/<run> \\
+      transformer.weights_dtype=float32 transformer.scan_layers=false trainer.remat_policy=FULL \\
+      device.ici_data_parallelism=1 device.ici_fsdp_parallelism=8 device.ici_context_parallelism=1 \\
+      pipeline.height=256 pipeline.width=448 pipeline.num_frames=17 trainer.max_train_steps=10
 """
 
 import functools
-import json
 import math
 import os
 import time
 from collections.abc import Callable, Sequence
-from typing import Literal
 
 from absl import app
 from etils import epath
@@ -68,23 +67,29 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 import optax
 import orbax.checkpoint as ocp
-from pydantic import ConfigDict, Field
 
 from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     _get_item_from_composite,
     _import_class,
     create_diffusers_checkpoint_manager,
+    model_init_config,
     save_diffusers_checkpoint,
 )
 from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
 from maxtext.m3.configs import config as config_lib
 from maxtext.m3.core.sharding import mesh_from_config
-from maxtext.m3.diffuser_pipelines.pipeline_utils import Profiler, _to_int_path, profiler_enabled
+from maxtext.m3.diffuser_pipelines.pipeline_utils import (
+    Profiler,
+    _to_int_path,
+    merge_transformer_config,
+    profiler_enabled,
+)
 
 # TODO: Wan-specific model kwargs; move them behind a pipeline / model hook (e.g. a `DiffusionPipeline.transformer_kwargs`
 # classmethod, with `state_shardings` in `pipeline_utils`) when a second model family is trained.
-from maxtext.m3.diffuser_pipelines.wan_pipeline import _wan_model_kwargs, model_init_config_for_wan, state_shardings
+from maxtext.m3.diffuser_pipelines.wan_pipeline import state_shardings
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
+from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
 from maxtext.utils import max_logging
 
 # Mesh axes the batch dimension is split over (the `activation_batch` rule of the diffusion ymls).
@@ -105,30 +110,6 @@ def remat_policy(name: str):
   if name.upper() not in REMAT_POLICIES:
     raise ValueError(f"loop_diffusers supports remat_policy in {sorted(REMAT_POLICIES)}; got {name!r}.")
   return REMAT_POLICIES[name.upper()]
-
-
-class TrainKeys(config_lib.OptimizerConfig):
-  """The training keys the diffusion config does not expose as typed fields, validated (fail-fast) from its flat keys.
-
-  The optimizer fields (`adam_*`, clipping, warmup) are `OptimizerConfig`'s; flat `key=value` overrides do not reach
-  `config.trainer.optimizer` (nested), so they are read here.
-  TODO: declare these in `m3/configs/diffusers_config.py` and read them from `config` directly.
-  """
-
-  model_config = ConfigDict(extra="ignore")
-
-  dataset_type: Literal["synthetic", "synthetic_repeat", "tfrecord"] = "synthetic"
-  gradient_accumulation_steps: int = 1
-  skip_first_n_steps_for_profiler: int = 0
-  profiler_steps: int = 1
-  # The architecture for training from scratch (a dict, or JSON on the command line).
-  transformer_config: dict | str = Field(default_factory=dict)
-  vae_config: dict | str = Field(default_factory=dict)
-
-  @classmethod
-  def from_config(cls, config) -> "TrainKeys":
-    # `config.trainer.optimizer` (nested) first, flat keys (e.g. command-line overrides) on top.
-    return cls.model_validate({**config.trainer.optimizer.model_dump(), **config.get_keys()})
 
 
 def make_optimizer(
@@ -192,13 +173,13 @@ def tfrecord_batches(data_dir: str, batch_size: int, seed: int):
   yield from ds.prefetch(tf.data.AUTOTUNE).as_numpy_iterator()
 
 
-def make_batch_fn(config, dataset_type: str, mesh: Mesh, latent_shape: tuple, text_shape: tuple) -> Callable[[int], dict]:
-  """`step -> batch` of global arrays sharded along the batch dimension, for `dataset_type`."""
-  key = jax.random.key(config.seed)
-  if dataset_type in ("synthetic", "synthetic_repeat"):
+def make_batch_fn(config, seed: int, mesh: Mesh, latent_shape: tuple, text_shape: tuple) -> Callable[[int], dict]:
+  """`step -> batch` of global arrays sharded along the batch dimension, for `config.dataset_type`."""
+  key = jax.random.key(seed)
+  if config.dataset_type in ("synthetic", "synthetic_repeat"):
     fn = _synthetic_batch_fn(latent_shape, text_shape, mesh)
-    return lambda step: fn(key if dataset_type == "synthetic_repeat" else jax.random.fold_in(key, step))
-  batches = tfrecord_batches(config.train_data_dir, latent_shape[0], config.seed)
+    return lambda step: fn(key if config.dataset_type == "synthetic_repeat" else jax.random.fold_in(key, step))
+  batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
   sharding = NamedSharding(mesh, P(_BATCH_AXES))
 
   def to_global(_):
@@ -304,7 +285,7 @@ def restore_transformer_params(checkpoint_dir: str, abstract_params: nnx.State, 
   )
 
 
-def create_model(config, transformer_cls: type, kwargs: dict, mesh: Mesh, checkpoint_dir: str) -> nnx.Module:
+def create_model(seed: int, transformer_cls: type, kwargs: dict, mesh: Mesh, checkpoint_dir: str) -> nnx.Module:
   """`transformer_cls(**kwargs)` built directly on its mesh shardings: params restored from `checkpoint_dir` (no
   random init is computed for them), or randomly initialized."""
   graphdef, abstract_params, abstract_rest = nnx.split(
@@ -317,7 +298,7 @@ def create_model(config, transformer_cls: type, kwargs: dict, mesh: Mesh, checkp
     # Flat leaves: Variable metadata (e.g. init fns) differs between traces, so whole-state out_shardings mismatch.
     shardings = jax.tree.leaves(state_shardings(abstract_state, mesh), is_leaf=lambda x: isinstance(x, NamedSharding))
     leaves = jax.jit(
-        lambda: jax.tree.leaves(nnx.state(transformer_cls(rngs=nnx.Rngs(config.seed), **kwargs), state_filter)),
+        lambda: jax.tree.leaves(nnx.state(transformer_cls(rngs=nnx.Rngs(seed), **kwargs), state_filter)),
         out_shardings=shardings,
     )()
     return jax.tree.unflatten(jax.tree.structure(abstract_state), leaves)
@@ -341,7 +322,9 @@ def place_state(obj, state_filter, mesh: Mesh):
   return shardings
 
 
-def export_for_inference(export_dir: str, model, transformer_config: dict, source_checkpoint_dir: str, config) -> None:
+def export_for_inference(
+    export_dir: str, model, transformer_config: dict, source_checkpoint_dir: str, model_name: str, weights_dtype
+) -> None:
   """Writes the trained transformer in the converted layout `sample.py` reads, plus the source checkpoint's other
   items (VAE, text encoder, scheduler) when there is one.
 
@@ -355,10 +338,10 @@ def export_for_inference(export_dir: str, model, transformer_config: dict, sourc
     manager, source_step = _latest(source_checkpoint_dir, "transformer_state")
     metadata = _get_item_from_composite(manager.item_metadata(source_step), "transformer_state")
     source_dtypes = {_param_path(path): meta.dtype for path, meta in jax.tree_util.tree_flatten_with_path(metadata)[0]}
-  mapping = DIFFUSERS_PARAM_MAPPING[config.model_name]
+  mapping = DIFFUSERS_PARAM_MAPPING[model_name]
 
   def stored(path: tuple, value: jax.Array) -> jax.Array:
-    dtype = source_dtypes.get(path) or mapping.param_dtype("transformer", "-".join(map(str, path)), config.weights_dtype)
+    dtype = source_dtypes.get(path) or mapping.param_dtype("transformer", "-".join(map(str, path)), weights_dtype)
     return value if dtype is None else value.astype(dtype)
 
   params = nnx.to_flat_state(nnx.state(model, nnx.Param))
@@ -411,75 +394,80 @@ def _log_step(
 
 def train_loop(config) -> float:
   """Builds (restores or initializes) the transformer, runs `max_train_steps` steps, exports, returns the last loss."""
-  output_dir = config.output_dir or config.base_output_directory
+  output_dir = config.checkpoint.output_dir
   if not output_dir:
-    raise ValueError("output_dir is required.")
-  if not config.tensorboard_dir:
-    config.tensorboard_dir = os.path.join(output_dir, "tensorboard", "")
-  keys = TrainKeys.from_config(config)
-  if keys.gradient_accumulation_steps > 1:
+    raise ValueError("checkpoint.output_dir is required.")
+  if not config.checkpoint.tensorboard_dir:
+    config.checkpoint.tensorboard_dir = os.path.join(output_dir, "tensorboard", "")
+  if config.trainer.gradient_accumulation_steps > 1:
     raise ValueError(
         "loop_diffusers does not accumulate gradients; got "
-        f"gradient_accumulation_steps={keys.gradient_accumulation_steps}."
+        f"gradient_accumulation_steps={config.trainer.gradient_accumulation_steps}."
     )
 
-  mesh = mesh_from_config(config)
-  checkpoint_dir = config.checkpoint_directory or ""
-  # The yml's `transformer_config` / `vae_config` blocks (or JSON command-line overrides); a checkpoint's take
-  # precedence, as they fix the architecture.
-  transformer_config, vae_config = (
-      dict(json.loads(v) if isinstance(v, str) else v) for v in (keys.transformer_config, keys.vae_config)
-  )
+  mesh = mesh_from_config(config.device)
+  checkpoint_dir = config.checkpoint.checkpoint_directory or ""
+  components = DIFFUSERS_PARAM_MAPPING[config.pipeline.model_name].COMPONENTS
+  transformer_cls, vae_cls = _import_class(components["transformer"]), _import_class(components["vae"])
+  # The yml's `transformer` / `autoencoder` blocks; a checkpoint's take precedence, as they fix the architecture.
+  # Exclude runtime objects so `transformer_config` stays JSON-serializable for export.
+  transformer_config = {
+      k: v
+      for k, v in model_init_config(transformer_cls, config.transformer.model_dump()).items()
+      if k not in ("weights_dtype", "dtype", "scan_layers", "precision", "flash_block_sizes")
+  }
+  vae_config = config.autoencoder.model_dump()
   if checkpoint_dir:
     transformer_config = restore_config(checkpoint_dir, "transformer")
     vae_config = restore_config(checkpoint_dir, "vae") or vae_config  # e.g. an export of a from-scratch run
-  elif not transformer_config:
-    raise ValueError("Training from scratch needs `transformer_config` (the architecture) in the config.")
-  components = DIFFUSERS_PARAM_MAPPING[config.model_name].COMPONENTS
-  transformer_cls, vae_cls = _import_class(components["transformer"]), _import_class(components["vae"])
-  batch = int(config.global_batch_size_to_train_on)
-  latent_shape = vae_cls.latent_shape(vae_config, batch, config.num_frames, config.height, config.width)
-  text_shape = transformer_cls.text_embedding_shape(transformer_config, batch, config.max_sequence_length)
+  elif not transformer_config or not transformer_config.get("num_layers"):
+    raise ValueError("Training from scratch needs transformer architecture fields (e.g. `num_layers`) in the config.")
+  batch = int(config.trainer.global_batch_size_to_train_on)
+  latent_shape = vae_cls.latent_shape(
+      vae_config, batch, config.pipeline.num_frames, config.pipeline.height, config.pipeline.width
+  )
+  text_shape = transformer_cls.text_embedding_shape(transformer_config, batch, config.text_encoder.max_sequence_length)
   if latent_shape[1] != transformer_config.get("in_channels", latent_shape[1]):
     raise ValueError(
         f"The VAE makes {latent_shape[1]}-channel latents but the transformer takes in_channels="
-        f"{transformer_config['in_channels']}; check `vae_config` / `transformer_config`."
+        f"{transformer_config['in_channels']}; check `autoencoder` / `transformer` config."
     )
   batch_shards = math.prod(mesh.shape[axis] for axis in _BATCH_AXES)
   if batch == 0 or batch % batch_shards:
     raise ValueError(
-        f"per_device_batch_size={config.per_device_batch_size} gives a global batch of {batch}, which does "
+        f"per_device_batch_size={config.trainer.per_device_batch_size} gives a global batch of {batch}, which does "
         f"not split over the {batch_shards} shards of mesh axes {_BATCH_AXES}."
     )
-  kwargs = _wan_model_kwargs(
-      config, model_init_config_for_wan(transformer_config), ckpt_scan_layers=transformer_config.get("scan_layers")
-  )
-  kwargs["remat_policy"] = remat_policy(config.remat_policy)
+  kwargs = merge_transformer_config(transformer_cls, dict(config.transformer), transformer_config)
+  kwargs["dtype"] = config.transformer.activations_dtype
+  kwargs["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
+  kwargs["remat_policy"] = remat_policy(config.trainer.remat_policy)
   max_train_steps = config.trainer.max_train_steps
   log_period = max(config.trainer.log_period, 1)
 
   with jax.set_mesh(mesh):
-    model = create_model(config, transformer_cls, kwargs, mesh, checkpoint_dir)
-    tx, schedule = make_optimizer(config.trainer, keys)
+    model = create_model(config.trainer.seed, transformer_cls, kwargs, mesh, checkpoint_dir)
+    tx, schedule = make_optimizer(config.trainer, config.trainer.optimizer)
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     num_params = sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
     max_logging.log(
         f"loop_diffusers: {num_params / 1e9:.2f}B params, latents {latent_shape}, text {text_shape}, "
-        f"mesh {dict(mesh.shape)}, weights {config.weights_dtype}, activations {config.activations_dtype}"
+        f"mesh {dict(mesh.shape)}, weights {config.transformer.weights_dtype}, "
+        f"activations {config.transformer.activations_dtype}"
     )
 
-    scheduler, _ = FlaxFlowMatchScheduler.from_config({"shift": config.flow_shift}, dtype=jnp.float32)
+    scheduler, _ = FlaxFlowMatchScheduler.from_config({"shift": config.scheduler.flow_shift}, dtype=jnp.float32)
     train_step = make_train_step(
         scheduler, schedule, place_state(model, (nnx.Param,), mesh), place_state(optimizer, (), mesh)
     )
     # Walk the model and optimizer graphs once, so `nnx.jit` does not split and merge them on every step.
     step_fn = nnx.cached_partial(train_step, model, optimizer)
-    batch_fn = make_batch_fn(config, keys.dataset_type, mesh, latent_shape, text_shape)
-    rng = jax.random.key(config.seed)
+    batch_fn = make_batch_fn(config.data, config.trainer.seed, mesh, latent_shape, text_shape)
+    rng = jax.random.key(config.trainer.seed)
     # xprof window: skip the first steps (compilation), then trace `profiler_steps` steps.
-    first_profiled = min(keys.skip_first_n_steps_for_profiler, max_train_steps - 1)
-    last_profiled = min(first_profiled + max(keys.profiler_steps, 1), max_train_steps) - 1
-    profiler = Profiler(config) if profiler_enabled(config) else None
+    first_profiled = min(config.trainer.skip_first_n_steps_for_profiler, max_train_steps - 1)
+    last_profiled = min(first_profiled + max(config.trainer.profiler_steps, 1), max_train_steps) - 1
+    profiler = Profiler(config) if profiler_enabled(config.trainer) else None
     # Steps are logged one iteration late, as in `loop.py`: reading step N-1's metrics after dispatching step N keeps
     # one step queued. Step time and loss are averaged over the steps since the previous log (the per-step loss is
     # noisy: every step draws new timesteps and noise); step 0's time includes compilation.
@@ -502,7 +490,9 @@ def train_loop(config) -> float:
           jax.block_until_ready(metrics)
           profiler.stop()
           tracing = False
-          max_logging.log(f"loop_diffusers: profiled steps {first_profiled}..{step} under {config.tensorboard_dir}")
+          max_logging.log(
+              f"loop_diffusers: profiled steps {first_profiled}..{step} under {config.checkpoint.tensorboard_dir}"
+          )
     finally:
       if tracing:  # a step raised inside the profiled window
         profiler.stop()
@@ -513,7 +503,9 @@ def train_loop(config) -> float:
     # The export records the param layout it is written in, so `sample.py` (or a resumed run) restores it with any
     # `scan_layers` setting; a from-scratch `transformer_config` (the yml's) has none.
     exported_config = {**transformer_config, "scan_layers": kwargs["scan_layers"]}
-    export_for_inference(export_dir, model, exported_config, checkpoint_dir, config)
+    export_for_inference(
+        export_dir, model, exported_config, checkpoint_dir, config.pipeline.model_name, config.transformer.weights_dtype
+    )
     max_logging.log(f"loop_diffusers: exported the trained checkpoint for sample.py to {export_dir}")
     return loss
 

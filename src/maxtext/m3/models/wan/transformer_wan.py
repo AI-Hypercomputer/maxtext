@@ -1836,6 +1836,10 @@ class WanModel(nnx.Module):
       mask_padding_tokens: bool = True,
       scan_layers: bool = True,
       enable_jax_named_scopes: bool = False,
+      use_base2_exp: bool = False,
+      use_experimental_scheduler: bool = False,
+      ulysses_shards: int = -1,
+      ulysses_attention_chunks: int = 1,
       attention_config: Optional[dict] = None,
   ):
     inner_dim = num_attention_heads * attention_head_dim
@@ -1847,10 +1851,10 @@ class WanModel(nnx.Module):
     self.enable_jax_named_scopes = enable_jax_named_scopes
     self.sharding = sharding
     attention_config = {
-        "use_base2_exp": False,
-        "use_experimental_scheduler": False,
-        "ulysses_shards": -1,
-        "ulysses_attention_chunks": 1,
+        "use_base2_exp": use_base2_exp,
+        "use_experimental_scheduler": use_experimental_scheduler,
+        "ulysses_shards": ulysses_shards,
+        "ulysses_attention_chunks": ulysses_attention_chunks,
         **(attention_config or {}),
     }
 

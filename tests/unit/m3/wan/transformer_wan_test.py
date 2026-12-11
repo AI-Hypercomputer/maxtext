@@ -285,12 +285,15 @@ class FlashAttentionEquivalenceTest(unittest.TestCase):
     # Full-precision matmuls: TPU's default float32 matmul precision (bf16 passes) alone differs by ~1e-2.
     with jax.set_mesh(_single_device_mesh()), jax.default_matmul_precision("float32"):
       dot = WanModel(rngs=nnx.Rngs(0), attention="dot_product", scan_layers=False, **_CONFIG)
+      from maxtext.m3.configs import config as config_lib  # pylint: disable=import-outside-toplevel
+
+      rules = config_lib.initialize(["", utils_wan.WAN21_CONFIG_PATH], unittest=True).device.logical_axis_rules
       flash = WanModel(
           rngs=nnx.Rngs(0),
           attention="flash",
           flash_min_seq_length=0,  # use the kernel for the short test sequences too
           flash_block_sizes=block_sizes,
-          sharding=utils_wan.WanSharding.from_rules(utils_wan.yml_rules("logical_axis_rules")),
+          sharding=utils_wan.WanSharding.from_rules(rules),
           scan_layers=False,
           **_CONFIG,
       )
