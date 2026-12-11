@@ -708,7 +708,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
   def test_pyconfig_default_backend_resolution(self, hw):
     """Verifies the default mini pyconfig resolves to sharded gmm_v2 (with optional ragged_sort) on TPU and CPU."""
     base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
-    # Default qwen3.8-flash-next-mini.yml sets megablox=False, use_tokamax_gmm=True, use_gmm_v2=True
+    # The qwen3.8-flash-next-mini preset sets megablox=False, use_tokamax_gmm=True, use_gmm_v2=True
     # on both TPU and CPU, enabling sharded EP/TP and ragged_sort.
     for overrides, expect_rsort in (
         (["ici_expert_parallelism=2"], False),

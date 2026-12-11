@@ -43,10 +43,11 @@ from maxtext.common.common_types import Config
 from maxtext.m3.core import kernels
 from maxtext.m3.core import moe
 from maxtext.m3.core.rope import apply_rope
-from maxtext.m3.core.sharding import DefaultSharding, Sharding, check_mesh, param_metadata
+from maxtext.m3.core.sharding import DefaultSharding, Sharding, check_mesh, ordered_mesh_axes, param_metadata
+from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
 
-# Mesh axes this model has been run on. `models.MODEL_SUPPORTED_MESH_AXES` refuses the rest.
-QWEN3_MOE_MESH_AXES = ("data", "fsdp", "tensor", "expert")
+# Mesh axes this model implements (`Qwen3MoeConfig.supported_mesh_axes()`), checked against an ambient mesh.
+QWEN3_MOE_MESH_AXES = ordered_mesh_axes(Qwen3MoeConfig.qwen3_30b_a3b().supported_mesh_axes())
 
 
 def unsupported_settings(config: Config) -> dict[str, Any]:

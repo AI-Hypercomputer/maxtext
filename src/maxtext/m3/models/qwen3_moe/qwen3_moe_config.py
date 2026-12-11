@@ -61,7 +61,7 @@ class Qwen3MoeConfig(ModelConfig):
     return self
 
   def supported_mesh_axes(self) -> frozenset[str]:
-    """Mesh axes Qwen3-MoE implements (`QWEN3_MOE_MESH_AXES` / `MODEL_SUPPORTED_MESH_AXES`)."""
+    """Mesh axes Qwen3-MoE implements (source of `QWEN3_MOE_MESH_AXES` and `MODEL_SUPPORTED_MESH_AXES`)."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:

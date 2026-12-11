@@ -236,3 +236,36 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
         hc_lowrank=320,
         ple_embed_dim=2560,
     )
+
+  @classmethod
+  def qwen3_8_flash_next_mini(cls) -> "Qwen3_8FlashNextConfig":
+    """Returns `qwen3.8-flash-next-mini`: the same architecture shrunk to one 4-layer cycle for CPU/CI tests."""
+    return cls(
+        model_name="qwen3.8-flash-next-mini",
+        vocab_size=1024,
+        hidden_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        hc_lowrank=32,
+        shared_expert_intermediate_size=64,
+        moe_intermediate_size=64,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        gdn_chunk_size=16,
+        mrope_section=(3, 3, 2),  # 2 * sum = 16 = head_dim * partial_rotary_factor.
+        indexer_n_heads=2,
+        indexer_head_dim=32,
+        indexer_budget=16,
+        ple_embed_dim=256,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=1000,
+        make_ngram_vocab_size_divisible_by=4,
+        split_ngram_parts=4,
+        eos_token_id=3,  # In range for the 1024-token vocabulary.
+    )

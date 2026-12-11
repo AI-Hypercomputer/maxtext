@@ -32,6 +32,7 @@ from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
 from maxtext.m3.infra import scan as m3_scan
+from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
@@ -187,9 +188,8 @@ class ModelConfigTest(parameterized.TestCase):
   def test_registry_matches_m3_model_registry(self):
     self.assertEqual(
         set(MODEL_GARDEN_REGISTRY),
-        # `qwen3.8-flash-next-mini` is a CPU-test-only fixture in MODEL_REGISTRY, not a real model, so it has no preset.
         # TODO(m3): Add a DeepSeek-V3 `ModelConfig` preset and drop it from this exclusion.
-        set(m3_models.MODEL_REGISTRY) - {"qwen3.8-flash-next-mini", "deepseek3-671b", "deepseek3-tiny"},
+        set(m3_models.MODEL_REGISTRY) - {"deepseek3-671b", "deepseek3-tiny"},
     )
 
     expected_types: dict[str, type[ModelConfig]] = {
@@ -199,6 +199,7 @@ class ModelConfigTest(parameterized.TestCase):
         "qwen3-0.6b": Qwen3Config,
         "qwen3-vl-2b": Qwen3VLConfig,
         "qwen3.8-flash-next": Qwen3_8FlashNextConfig,
+        "qwen3.8-flash-next-mini": Qwen3_8FlashNextConfig,
         "qwen3-30b-a3b": Qwen3MoeConfig,
         "qwen3-30b-a3b-base": Qwen3MoeConfig,
         "qwen3-235b-a22b": Qwen3MoeConfig,
@@ -247,6 +248,44 @@ class ModelConfigTest(parameterized.TestCase):
         for key in actual.keys() - expected.keys():
           default = base_yml[key] if key in base_yml else MaxTextConfig.model_fields[key].default
           self.assertEqual(actual[key], default, f"{model_name}.{key} differs from the base.yml default")
+
+  def test_qwen3_8_mini_preset_is_a_one_cycle_twin(self):
+    full = ModelConfig.from_model_name("qwen3.8-flash-next").model_dump()
+    mini_cfg = ModelConfig.from_model_name("qwen3.8-flash-next-mini")
+    mini = mini_cfg.model_dump()
+    # One GDN/QSA cycle; only sizes (and the in-vocabulary EOS id) differ from the full model.
+    self.assertEqual(mini_cfg.num_hidden_layers, mini_cfg.full_attention_interval)
+    self.assertEqual(
+        {k for k in full if full[k] != mini[k]},
+        {
+            "model_name",
+            "vocab_size",
+            "hidden_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "head_dim",
+            "hc_lowrank",
+            "shared_expert_intermediate_size",
+            "moe_intermediate_size",
+            "n_routed_experts",
+            "num_experts_per_tok",
+            "linear_key_head_dim",
+            "linear_value_head_dim",
+            "linear_num_key_heads",
+            "linear_num_value_heads",
+            "gdn_chunk_size",
+            "mrope_section",
+            "indexer_n_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "ple_embed_dim",
+            "heads_per_ngram",
+            "ngram_vocab_size_base",
+            "make_ngram_vocab_size_divisible_by",
+            "split_ngram_parts",
+            "eos_token_id",
+        },
+    )
 
   def test_glm5_dataclass_and_hf_json_parity(self):
     full_cfg = Glm5ModelConfig.glm5_3_flash()
@@ -308,12 +347,21 @@ class ModelConfigTest(parameterized.TestCase):
       granite.to_granitemoe_config(TrainingConfig(transforms=TransformConfig(remat_policy="save_qkv_proj")))
 
   def test_supported_mesh_axes_match_model_registry(self):
-    # `ModelConfig.supported_mesh_axes()` must agree with the per-model mesh axes model creation enforces.
+    # Every m3 model has mesh axes; preset models take `supported_mesh_axes()` in `MESH_AXIS_NAMES` order.
+    self.assertEqual(set(m3_models.MODEL_SUPPORTED_MESH_AXES), set(m3_models.MODEL_REGISTRY))
     for name in MODEL_GARDEN_REGISTRY:
       with self.subTest(model=name):
-        self.assertEqual(
-            ModelConfig.from_model_name(name).supported_mesh_axes(), frozenset(m3_models.MODEL_SUPPORTED_MESH_AXES[name])
-        )
+        axes = m3_models.MODEL_SUPPORTED_MESH_AXES[name]
+        self.assertEqual(frozenset(axes), ModelConfig.from_model_name(name).supported_mesh_axes())
+        self.assertEqual(axes, m3_sharding.ordered_mesh_axes(axes))
+    # Per-family mesh axes.
+    self.assertEqual(m3_models.MODEL_SUPPORTED_MESH_AXES["qwen3-0.6b"], m3_sharding.MESH_AXIS_NAMES)
+    for name in ("llama3.1-8b", "qwen3.8-flash-next", "qwen3.8-flash-next-mini"):
+      self.assertEqual(m3_models.MODEL_SUPPORTED_MESH_AXES[name], m3_sharding.DEFAULT_SHARDING_AXES)
+    for name in ("glm5.3-flash", "granitemoe", "qwen3-30b-a3b", "qwen3-vl-2b", "deepseek3-tiny"):
+      self.assertEqual(m3_models.MODEL_SUPPORTED_MESH_AXES[name], ("data", "fsdp", "tensor", "expert"))
+    with self.assertRaisesRegex(ValueError, "Unknown m3 mesh axes"):
+      m3_sharding.ordered_mesh_axes({"data", "model"})
 
   def test_qwen3_and_qwen3_vl_validators(self):
     with self.assertRaisesRegex(ValidationError, "divisible"):

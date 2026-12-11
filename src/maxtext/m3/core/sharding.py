@@ -38,7 +38,7 @@ and cannot be used on weights.
 
 import abc
 import collections
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import contextlib
 import contextvars
 import dataclasses
@@ -92,6 +92,19 @@ _CONFIG_AXIS_NAMES = {"stage": "pipeline"}
 def parallelism_field(network: str, axis: str) -> str:
   """The legacy config field that sizes mesh axis `axis` on `network` (`"ici"` or `"dcn"`)."""
   return f"{network}_{_CONFIG_AXIS_NAMES.get(axis, axis)}_parallelism"
+
+
+def ordered_mesh_axes(axes: Iterable[str]) -> tuple[str, ...]:
+  """Returns `axes` (e.g. `ModelConfig.supported_mesh_axes()`) in `MESH_AXIS_NAMES` order.
+
+  Raises:
+    ValueError: If `axes` names an axis outside `MESH_AXIS_NAMES`.
+  """
+  axes = frozenset(axes)
+  unknown = axes - frozenset(MESH_AXIS_NAMES)
+  if unknown:
+    raise ValueError(f"Unknown m3 mesh axes {sorted(unknown)}; expected a subset of {MESH_AXIS_NAMES}.")
+  return tuple(axis for axis in MESH_AXIS_NAMES if axis in axes)
 
 
 HYBRID_RING_64X4 = "hybrid_ring_64x4"

@@ -48,6 +48,7 @@ from maxtext.m3.models.qwen3_moe import modeling_qwen3_moe  # pylint: disable=no
 from maxtext.m3.models.qwen3_vl import qwen3_vl_flops  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3 import qwen3_flops  # pylint: disable=no-name-in-module
+from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY, get_model_config
 
 
 def create_glm5_3_flash_model(config, mesh=None, *, rngs, **kwargs):
@@ -70,6 +71,7 @@ def create_granitemoe_model(config, mesh=None, *, rngs, **kwargs):
   return modeling_granitemoe.create_granitemoe_model(config, mesh=mesh, rngs=rngs, **kwargs)
 
 
+# TODO(m3): Replace with constructors derived from `MODEL_GARDEN_REGISTRY` presets once DeepSeek-V3 has a preset.
 MODEL_REGISTRY: dict[str, Callable] = {
     "deepseek3-671b": modeling_deepseek_v3.create_deepseek_v3_model,
     "deepseek3-tiny": modeling_deepseek_v3.create_deepseek_v3_model,
@@ -88,29 +90,25 @@ MODEL_REGISTRY: dict[str, Callable] = {
     "qwen3-vl-2b": create_qwen3_vl_model,
     "qwen3.8-flash-next": create_qwen3_8_flash_next_model,
     # Debug-only mini variant of qwen3.8-flash-next: same architecture and constructor, shrunk to
-    # 4 layers / 1 cycle (configs/models/qwen3.8-flash-next-mini.yml). Used only by CPU/CI unit tests.
+    # 4 layers / 1 cycle (`Qwen3_8FlashNextConfig.qwen3_8_flash_next_mini`). Used only by CPU/CI unit tests.
     "qwen3.8-flash-next-mini": create_qwen3_8_flash_next_model,
 }
 
-_FOUR_AXIS_MESH = ("data", "fsdp", "tensor", "expert")
-MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
+# Mesh axes for models without a `MODEL_GARDEN_REGISTRY` preset; preset models take theirs from the preset.
+# TODO(m3): Drop once DeepSeek-V3 has a `ModelConfig` preset.
+_MODEL_MESH_AXES_WITHOUT_PRESET: dict[str, tuple[str, ...]] = {
     "deepseek3-671b": modeling_deepseek_v3.DEEPSEEK_V3_MESH_AXES,
     "deepseek3-tiny": modeling_deepseek_v3.DEEPSEEK_V3_MESH_AXES,
-    "glm5.3-flash": _FOUR_AXIS_MESH,
-    "granite-3.0-1b-a400m": _FOUR_AXIS_MESH,
-    "granitemoe": _FOUR_AXIS_MESH,
-    "llama3.1-8b": m3_sharding.DEFAULT_SHARDING_AXES,
-    "llama3.1-70b": m3_sharding.DEFAULT_SHARDING_AXES,
-    "llama3.1-405b": m3_sharding.DEFAULT_SHARDING_AXES,
-    "llama3.3-70b": m3_sharding.DEFAULT_SHARDING_AXES,
-    "qwen3-0.6b": m3_sharding.MESH_AXIS_NAMES,
-    "qwen3-30b-a3b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
-    "qwen3-30b-a3b-base": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
-    "qwen3-235b-a22b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
-    "qwen3-480b-a35b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
-    "qwen3-vl-2b": _FOUR_AXIS_MESH,
-    "qwen3.8-flash-next": m3_sharding.DEFAULT_SHARDING_AXES,
-    "qwen3.8-flash-next-mini": m3_sharding.DEFAULT_SHARDING_AXES,
+}
+# Mesh axes each model implements; `create_model` and the mesh validator refuse the rest. For preset models this is
+# `ModelConfig.supported_mesh_axes()` (the single source of truth) in `MESH_AXIS_NAMES` order.
+MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
+    name: (
+        m3_sharding.ordered_mesh_axes(get_model_config(name).supported_mesh_axes())
+        if name in MODEL_GARDEN_REGISTRY
+        else _MODEL_MESH_AXES_WITHOUT_PRESET[name]
+    )
+    for name in MODEL_REGISTRY
 }
 MODEL_EXPLICIT_SHARDING_SUPPORT: frozenset[str] = frozenset(
     {"llama3.1-8b", "llama3.1-70b", "llama3.1-405b", "llama3.3-70b", "qwen3-0.6b"}

@@ -55,8 +55,8 @@ class Llama3Config(ModelConfig):
       raise ValueError(f"head_dim ({self.head_dim}) must be even for RoPE.")
     return self
 
-  # `supported_mesh_axes()` keeps the `ModelConfig` default, which equals `m3_sharding.DEFAULT_SHARDING_AXES`
-  # (`MODEL_SUPPORTED_MESH_AXES` for every LLaMA 3 model).
+  # `supported_mesh_axes()` keeps the `ModelConfig` default (every axis but `stage`), which
+  # `MODEL_SUPPORTED_MESH_AXES` takes for every LLaMA 3 model.
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` mesh axis size."""
