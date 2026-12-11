@@ -449,6 +449,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "te_moe_quantize_before_fsdp_all_gather",
     "fp8_moe",
     "fp8_moe_fake_quant",
+    "moe_fp8_native_fwd",
     "moe_flat_fsdp_weights",
     "shard_exp_on_fsdp",
     "shard_embed_moe_on_fsdp",
@@ -533,6 +534,7 @@ _UNSUPPORTED_ENUM_STR_MOE_FIELDS: dict[str, str] = {
     "moe_routing_index_math": "sort",
     "moe_quant_dtype": "bf16",
     "moe_fake_quant_dtype": "bf16",
+    "moe_fp8_fake_quant_hoist": "off",
     "moe_gmm_fusion_mode": "none",
 }
 

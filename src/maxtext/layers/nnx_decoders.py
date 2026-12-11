@@ -1797,6 +1797,12 @@ class NNXDecoder(nnx.Module):
     if self.config.save_fsdp_gathered_weights:
       policy = save_gathered_fsdp_weights_policy(policy)
     prevent_cse = maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config)
+    fp8_absmax_paths, fp8_absmax_stacked = [], []
+    if kv_caches_stacked is None and not getattr(self, "disable_quant_stats_update", False):
+      fp8_hoist_mode = moe.fp8_fake_quant_hoist_mode(self.config)
+      if fp8_hoist_mode:
+        fp8_absmax_paths, fp8_absmax_stacked = moe.stacked_fp8_fake_quant_absmax(layers, self.config, fp8_hoist_mode)
+    use_fp8_absmax = bool(fp8_absmax_paths)
     graphdef, params, state = nnx.split(layers, nnx.Param, ...)
 
     scan_axis = self.config.param_scan_axis
@@ -1880,6 +1886,11 @@ class NNXDecoder(nnx.Module):
       init_scan_carry = x_in
 
     def layer_fn(carry, scanned_vars):
+      fp8_absmax_layer = None
+      if use_fp8_absmax:
+        # The hoisted absmax rides last in scan_xs; pop it before nnx_remove_scan_axis since it is plain arrays.
+        *scanned_vars, fp8_absmax_layer = scanned_vars
+        scanned_vars = tuple(scanned_vars)
       # Ensure metadata rank matches the sliced values
       scanned_vars = maxtext_utils_nnx.nnx_remove_scan_axis(scanned_vars, "layers")
 
@@ -1949,7 +1960,8 @@ class NNXDecoder(nnx.Module):
       else:
         y_in = carry
 
-      layer_out = layer(y_in, *args, **call_kwargs)
+      with moe.fp8_hoisted_absmax_attached(layer, fp8_absmax_paths, fp8_absmax_layer):
+        layer_out = layer(y_in, *args, **call_kwargs)
 
       if isinstance(layer_out, tuple):
         new_carry_y = layer_out[0]
@@ -2044,6 +2056,8 @@ class NNXDecoder(nnx.Module):
         scan_xs = scan_xs + (dspark_target_slots_scanned,)
       if use_qwag_amax:
         scan_xs = scan_xs + (qwag_amax_fn(params),)
+      if use_fp8_absmax:
+        scan_xs = scan_xs + (fp8_absmax_stacked,)
       scan_res_carry, scanned_state = jax.lax.scan(layer_fn_wrapped, init_scan_carry, scan_xs, unroll=unroll)
       returned_kv_stacked = None
 
