@@ -2121,6 +2121,23 @@ distill_beta_schedule: "constant"
 # Weight w of the reverse KL(student || teacher) in the soft loss (1 - w) * KL(teacher || student) + w * KL(student ||
 # teacher). 0.0 keeps the forward KL. Online distillation only.
 distill_reverse_kl_weight: 0.0
+# Offline GRPO: path to a .npy vector of per-sequence advantages (input pipeline order); empty disables it. The
+# first len(advantages) // global_batch_size_to_load batches are cached with the initial student's target log-probs
+# and replayed; the logit loss is the PPO-clip policy loss (clip distill_grpo_clip_eps) plus distill_grpo_kl_weight
+# times the teacher KL. Online distillation only (requires packing=False and enable_data_shuffling=False).
+distill_offline_grpo_advantages_path: ""
+distill_grpo_clip_eps: 0.2
+distill_grpo_kl_weight: 0.25
+# Apply the offline GRPO teacher KL anchor only to positive-advantage tokens (advantages > 0).
+distill_grpo_pos_only_kl: True
+# Normalize offline GRPO policy loss per sequence and focus negative-advantage gradients on the trailing tokens.
+distill_grpo_seq_norm: True
+# Non-stop tokens within the last distill_grpo_neg_tail_tokens valid tokens are penalized on negative-advantage
+# trajectories when distill_grpo_seq_norm=True.
+distill_grpo_neg_tail_tokens: 128
+# Token IDs excluded from negative-advantage tail penalties when distill_grpo_seq_norm=True (e.g. [1, 106] for Gemma
+# <eos>/<end_of_turn>; empty by default so tokenizer-specific IDs are never masked unexpectedly).
+distill_grpo_stop_token_ids: []
 # KL soft stop: stop training once the KL(T=1) divergence averaged over distill_kl_early_stop_window steps improves
 # by less than distill_kl_early_stop_rel_tol (relative to the best window) for distill_kl_early_stop_patience windows
 # at or after distill_kl_early_stop_min_step. distill_kl_early_stop_metric: "norm_kl" (KL / teacher NLL) or "raw_kl".

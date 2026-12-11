@@ -1420,6 +1420,118 @@ assert train._TF_AVAILABLE is False
     finally:
       os.remove(tmp_yml_path)
 
+  def test_offline_grpo_config_validation(self):
+    """Offline GRPO rejects packing=True and enable_data_shuffling=True, and exposes shaping defaults."""
+    with self.assertRaisesRegex(ValueError, "packing=False"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          packing=True,
+          enable_data_shuffling=False,
+      )
+    with self.assertRaisesRegex(ValueError, "enable_data_shuffling=False"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          packing=False,
+          enable_data_shuffling=True,
+      )
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+        packing=False,
+        enable_data_shuffling=False,
+    )
+    self.assertTrue(cfg.distill_grpo_pos_only_kl)
+    self.assertTrue(cfg.distill_grpo_seq_norm)
+    self.assertEqual(cfg.distill_grpo_neg_tail_tokens, 128)
+    self.assertEqual(cfg.distill_grpo_stop_token_ids, [])
+
+  def test_offline_grpo_rl_config_validation(self):
+    """RLConfig runs the same offline GRPO validation and MoE float32_gate_logits promotion."""
+    with self.subTest(name="rejects_packing"):
+      with self.assertRaisesRegex(ValueError, "packing=False"):
+        types.RLConfig(
+            run_name="rl_grpo_test",
+            model_name="qwen3-4b",
+            distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+            packing=True,
+            enable_data_shuffling=False,
+        )
+    with self.subTest(name="rejects_shuffling"):
+      with self.assertRaisesRegex(ValueError, "enable_data_shuffling=False"):
+        types.RLConfig(
+            run_name="rl_grpo_test",
+            model_name="qwen3-4b",
+            distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+            packing=False,
+            enable_data_shuffling=True,
+        )
+    with self.subTest(name="promotes_moe_float32_gate_logits"):
+      rl_cfg = types.RLConfig(
+          run_name="rl_grpo_moe_test",
+          model_name="qwen3-4b",
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          packing=False,
+          enable_data_shuffling=False,
+          num_experts=4,
+          num_experts_per_tok=2,
+          float32_gate_logits=False,
+      )
+      self.assertTrue(rl_cfg.float32_gate_logits)
+
+  def test_offline_grpo_forces_float32_router_logits_for_moe(self):
+    """Offline GRPO on MoE forces fp32 router logits and rejects conflicting quantize_router_proj=True."""
+    moe_kwargs = {
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "base_mlp_dim": 32,
+        "base_moe_mlp_dim": 32,
+        "packing": False,
+        "enable_data_shuffling": False,
+    }
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+        float32_gate_logits=False,
+        **moe_kwargs,
+    )
+    self.assertTrue(cfg.float32_gate_logits)
+    # Conflicting router quantization fails loudly with an offline-GRPO-specific error.
+    with self.assertRaisesRegex(ValueError, "quantize_router_proj=False"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          float32_gate_logits=False,
+          quantization="fp8",
+          use_qwix_quantization=True,
+          quantize_router_proj=True,
+          **moe_kwargs,
+      )
+    # Without offline GRPO the user setting is preserved.
+    cfg_no_grpo = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        float32_gate_logits=False,
+        **moe_kwargs,
+    )
+    self.assertFalse(cfg_no_grpo.float32_gate_logits)
+    # Dense models are unaffected.
+    cfg_dense = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+        float32_gate_logits=False,
+        packing=False,
+        enable_data_shuffling=False,
+    )
+    self.assertFalse(cfg_dense.float32_gate_logits)
+
   def test_resolve_model_config_path_priority_and_fallback(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       pkg_dir = os.path.join(tmpdir, "pkg_configs")

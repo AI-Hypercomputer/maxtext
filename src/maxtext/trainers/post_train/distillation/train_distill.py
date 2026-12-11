@@ -37,13 +37,14 @@ import inspect
 import itertools
 import json
 import shlex
-from typing import Sequence, Callable, Any
+from typing import Any, Callable, Iterator, Sequence
 from absl import app
 from etils import epath
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import re
 import os
@@ -319,6 +320,11 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       # Fallback if source code is unavailable
       pass
 
+  @property
+  def iter_steps(self) -> int:
+    """Number of micro-steps already consumed by the restored/current training loop."""
+    return self._iter_steps
+
   def jit_train_and_eval_step(self, skip_jit: bool = False, cache_nnx_graph: bool = False):
     """Shards the optimizer state onto `maxtext_mesh`, then defers to Tunix.
 
@@ -392,7 +398,9 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
           cache=None,
       )
       labels = self.strategy.create_labels(batch["targets"], targets_segmentation=batch.get("targets_segmentation", None))
-      loss, aux = self.strategy.compute_loss(student_output, teacher_output, labels, step=current_step)
+      # Offline GRPO inputs are only passed when present, so strategies without GRPO support keep working.
+      grpo_kwargs = {k: batch[k] for k in ("old_logprobs", "advantages") if batch.get(k) is not None}
+      loss, aux = self.strategy.compute_loss(student_output, teacher_output, labels, step=current_step, **grpo_kwargs)
       # Capture updated non-param state (e.g. RNG counters) from local_student.
       _, _, _, new_rest = nnx.split(local_student, self.wrt_filter, nnx.Param, ...)
       return loss, (aux, new_rest)
@@ -497,6 +505,8 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         targets_segmentation=input_data.targets_segmentation,
         top_k_logits=input_data.top_k_logits,
         top_k_indices=input_data.top_k_indices,
+        old_logprobs=input_data.old_logprobs,
+        advantages=input_data.advantages,
     )
 
   def _post_process_train_step(self, aux: dict[str, tuple[jax.Array, jax.Array]]) -> None:
@@ -540,6 +550,8 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         distillation_utils.METRIC_MOE_LB_LOSS,
         distillation_utils.METRIC_TEACHER_MOE_LB_LOSS,
     )
+    # Logged whenever present (even if zero) so logs show the term is active.
+    present_keys = (distillation_utils.METRIC_GRPO_POLICY_LOSS,)
     parts = []
     scalar_cache: dict[str, float] = {}
     for k in headline_keys:
@@ -551,6 +563,9 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
         v = _scalar(aux[k])
         if v != 0:
           parts.append(f"{k.split('/', 1)[1]}={v:.4g}")
+    for k in present_keys:
+      if k in aux:
+        parts.append(f"{k.split('/', 1)[1]}={_scalar(aux[k]):.4g}")
     if parts:
       max_logging.log("Distillation metrics | " + " ".join(parts))
 
@@ -764,6 +779,297 @@ def _set_optimizer_step_counters(optimizer: nnx.Optimizer, train_steps: int, gra
 
 
 # -----------------------------------------------------------------------------
+# Offline GRPO
+# -----------------------------------------------------------------------------
+
+
+def _shard_row_bounds(dim_slice: Any, dim_size: int) -> tuple[int, int]:
+  """Returns `(start, stop)` row bounds for a shard index entry along axis 0."""
+  if isinstance(dim_slice, slice):
+    start, stop, _ = dim_slice.indices(dim_size)
+    return start, stop
+  idx = int(dim_slice)
+  return idx, idx + 1
+
+
+def _local_row_offsets(indices: Sequence[tuple[Any, ...]], global_batch: int) -> tuple[dict[tuple[int, int], int], int]:
+  """Maps sorted unique global axis-0 shard ranges to contiguous local host row offsets."""
+  unique_ranges = sorted({_shard_row_bounds(idx[0], global_batch) for idx in indices})
+  offsets: dict[tuple[int, int], int] = {}
+  local_batch = 0
+  for rng in unique_ranges:
+    offsets[rng] = local_batch
+    local_batch += rng[1] - rng[0]
+  return offsets, local_batch
+
+
+def _addressable_to_host(arr: Any) -> np.ndarray:
+  """Copies a batch array (or this process's deduplicated addressable slice of a multi-host array) to host numpy."""
+  if getattr(arr, "is_fully_addressable", True):
+    return np.asarray(jax.device_get(arr))
+  unique_shards = {s.index: np.asarray(s.data) for s in arr.addressable_shards}
+  row_offsets, local_batch = _local_row_offsets(list(unique_shards.keys()), arr.shape[0])
+  first_data = next(iter(unique_shards.values()))
+  host_arr = np.empty((local_batch,) + tuple(arr.shape[1:]), dtype=first_data.dtype)
+  for idx, data in unique_shards.items():
+    row_start, row_stop = _shard_row_bounds(idx[0], arr.shape[0])
+    local_start = row_offsets[(row_start, row_stop)]
+    local_idx = (slice(local_start, local_start + (row_stop - row_start)), *idx[1:])
+    host_arr[local_idx] = data
+  return host_arr
+
+
+def _host_to_global(
+    local_arr: np.ndarray,
+    global_shape: tuple[int, ...],
+    arr_sharding: jax.sharding.Sharding | None,
+) -> jax.Array:
+  """Places a host batch array back onto devices, forming a global `jax.Array` when `arr_sharding` is multi-host."""
+  if arr_sharding is None or arr_sharding.is_fully_addressable:
+    return jax.device_put(local_arr, arr_sharding)
+  indices_map = arr_sharding.addressable_devices_indices_map(global_shape)
+  device_indices: list[tuple[Any, tuple[Any, ...]]] = []
+  for device, idx in indices_map.items():
+    if idx is None:
+      raise ValueError(f"Expected non-None shard index for device {device} with global_shape={global_shape}.")
+    device_indices.append((device, idx))
+  row_offsets, _ = _local_row_offsets([idx for _, idx in device_indices], global_shape[0])
+  shards = []
+  for device, idx in device_indices:
+    row_start, row_stop = _shard_row_bounds(idx[0], global_shape[0])
+    local_start = row_offsets[(row_start, row_stop)]
+    local_idx = (slice(local_start, local_start + (row_stop - row_start)), *idx[1:])
+    shards.append(jax.device_put(local_arr[local_idx], device))
+  return jax.make_array_from_single_device_arrays(global_shape, arr_sharding, shards)
+
+
+def _contiguous_host_offset(num_items: int, num_hosts: int, host_idx: int, *, drop_remainder: bool = False) -> int:
+  """Returns the starting item index for `host_idx` under contiguous host sharding."""
+  base = num_items // num_hosts
+  if drop_remainder:
+    return host_idx * base
+  return host_idx * base + min(host_idx, num_items % num_hosts)
+
+
+def _host_advantage_indices(
+    raw_train_iter: Any,
+    num_advantages: int,
+    batch_idx: int,
+    global_batch: int,
+    local_batch: int,
+    config: Any = None,
+) -> np.ndarray:
+  """Returns the indices into `advantages` for this process's `local_batch` slice of batch `batch_idx`.
+
+  Multi-host offline GRPO supports single-shard HF datasets (round-robin row sharding via `split_dataset_by_node`),
+  HF datasets with `num_shards == num_hosts` (even-split contiguous shards), single-source `arrayrecord` Grain
+  datasets (both default and elastic `packing=False` iterators shard round-robin across hosts), and `olmo_grain`
+  (`ShardOptions(drop_remainder=True)`). Unsupported multi-host pipelines raise `ValueError`.
+  """
+  if local_batch <= 0 or global_batch % local_batch != 0:
+    raise ValueError(
+        f"Offline GRPO requires global_batch ({global_batch}) to be divisible by local_batch ({local_batch})."
+    )
+  num_hosts = global_batch // local_batch
+  if num_hosts <= 1:
+    return batch_idx * global_batch + np.arange(global_batch)
+  data_source = getattr(getattr(raw_train_iter, "dataloader", None), "_data_source", None)
+  host_idx = getattr(data_source, "dataloading_host_index", None)
+  if host_idx is None:
+    host_idx = jax.process_index()
+  hf_ds = getattr(data_source, "dataset", None)
+  if hf_ds is not None:
+    orig_shards = getattr(hf_ds, "num_shards", getattr(hf_ds, "n_shards", None))
+    if orig_shards == 1:
+      return batch_idx * global_batch + np.arange(local_batch) * num_hosts + host_idx
+    if orig_shards == num_hosts:
+      host_offset = _contiguous_host_offset(num_advantages, num_hosts, host_idx, drop_remainder=False)
+      return host_offset + batch_idx * local_batch + np.arange(local_batch)
+    raise ValueError(
+        f"Multi-host offline GRPO requires an HF dataset with 1 or num_hosts ({num_hosts}) shards so per-sequence "
+        f"advantages align deterministically across hosts; got {orig_shards} shards."
+    )
+  dataset_type = getattr(config, "dataset_type", None)
+  if dataset_type == "olmo_grain":
+    host_offset = _contiguous_host_offset(num_advantages, num_hosts, host_idx, drop_remainder=True)
+    return host_offset + batch_idx * local_batch + np.arange(local_batch)
+  if dataset_type == "grain":
+    grain_file_type = getattr(config, "grain_file_type", "arrayrecord")
+    if grain_file_type != "arrayrecord":
+      raise ValueError(
+          f"Multi-host offline GRPO with dataset_type='grain' only supports grain_file_type='arrayrecord' "
+          f"(got {grain_file_type!r}); file-sharded pipelines do not align rows round-robin across hosts."
+      )
+    is_mixture = bool(getattr(config, "grain_train_mixture_config_path", "")) or ";" in (
+        getattr(config, "grain_train_files", "") or ""
+    )
+    if is_mixture:
+      raise ValueError(
+          "Multi-host offline GRPO does not support Grain dataset mixtures; use a single arrayrecord dataset."
+      )
+    if bool(getattr(config, "grain_use_elastic_iterator", False)) and bool(
+        getattr(config, "grain_elastic_num_shards", 0)
+    ):
+      raise ValueError(
+          "Multi-host offline GRPO with grain_use_elastic_iterator=True requires grain_elastic_num_shards=0 "
+          "so ElasticIterator shards rows round-robin across hosts."
+      )
+    # With packing=False, both default and elastic single-source ArrayRecord Grain iterators shard round-robin.
+    return batch_idx * global_batch + np.arange(local_batch) * num_hosts + host_idx
+  raise ValueError(
+      f"Multi-host offline GRPO does not support dataset_type={dataset_type!r}; supported multi-host dataset types "
+      "are 'hf', 'olmo_grain', and single-source arrayrecord 'grain'."
+  )
+
+
+class _OfflineGRPOReplayIterator:
+  """Host-cached replay iterator for offline GRPO with zero-transfer resume fast-forwarding."""
+
+  def __init__(
+      self,
+      cached_batches: list[dict[str, np.ndarray]],
+      global_shapes: dict[str, tuple[int, ...]],
+      shardings: dict[str, jax.sharding.Sharding],
+      shuffle_seed: int,
+  ):
+    self._cached_batches = cached_batches
+    self._global_shapes = global_shapes
+    self._shardings = shardings
+    self._token_sharding = shardings.get("targets")
+    self._token_global_batch = global_shapes["targets"][0]
+    self._rng = np.random.default_rng(shuffle_seed)
+    self._epoch = 0
+    self._order = np.arange(len(cached_batches))
+    self._pos = 0
+
+  def fast_forward(self, steps: int) -> None:
+    """Advances the replay position by `steps` micro-steps on host without transferring arrays to devices."""
+    if steps <= 0:
+      return
+    num_cached = len(self._cached_batches)
+    target_total = self._epoch * num_cached + self._pos + steps
+    target_epoch, target_pos = divmod(target_total, num_cached)
+    while self._epoch < target_epoch:
+      self._epoch += 1
+      self._order = self._rng.permutation(num_cached)
+    self._pos = target_pos
+
+  def __iter__(self) -> "_OfflineGRPOReplayIterator":
+    return self
+
+  def __next__(self) -> dict[str, jax.Array]:
+    num_cached = len(self._cached_batches)
+    if self._pos >= num_cached:
+      self._epoch += 1
+      self._order = self._rng.permutation(num_cached)
+      self._pos = 0
+    batch_idx = int(self._order[self._pos])
+    self._pos += 1
+    return {
+        k: _host_to_global(
+            v,
+            self._global_shapes.get(k, (self._token_global_batch,) + v.shape[1:]),
+            self._shardings.get(k, self._token_sharding),
+        )
+        for k, v in self._cached_batches[batch_idx].items()
+    }
+
+
+def _offline_grpo_batches(
+    config: pyconfig.HyperParameters,
+    strategy: distillation_utils.CombinedDistillationStrategy,
+    student_model: nnx.Module,
+    raw_train_iter: Iterator[dict[str, Any]],
+) -> _OfflineGRPOReplayIterator:
+  """Caches offline GRPO batches with step-0 student log-probs and per-sequence advantages.
+
+  `distill_offline_grpo_advantages_path` is a `.npy` vector with one advantage per training sequence, in input
+  pipeline order (e.g. reward minus the group mean). `len(advantages) // yielded_global_batch` batches are read from
+  `raw_train_iter` (using the yielded batch's leading dimension so micro-batched Tunix gradient accumulation stays
+  aligned) and the current (initial) student's log-probs of their targets are stored as `old_logprobs`. The returned
+  iterator cycles through the cached batches indefinitely (in order for the first epoch, then reshuffled each epoch);
+  training length is still bounded by `steps`.
+  """
+  with epath.Path(config.distill_offline_grpo_advantages_path).open("rb") as f:
+    advantages = np.load(f, allow_pickle=False).astype(np.float32)
+  if advantages.ndim != 1 or advantages.size == 0:
+    raise ValueError(
+        f"distill_offline_grpo_advantages_path must hold a non-empty 1-D vector, got shape {advantages.shape}."
+    )
+  forward_fn = strategy.student_forward_fn
+
+  @nnx.jit
+  def _old_logprobs(model, batch):
+    input_mask = batch["inputs_segmentation"] != 0 if "inputs_segmentation" in batch else None
+    output = forward_fn(
+        model=model,
+        input_tokens=batch["inputs"],
+        positions=batch["inputs_position"],
+        attention_mask=input_mask,
+        decoder_segment_ids=batch.get("inputs_segmentation"),
+        decoder_target_tokens=batch["targets"],
+        decoder_target_mask=batch.get("targets_segmentation"),
+        cache=None,
+    )
+    logprobs = strategy.target_logprobs(output, jnp.maximum(batch["targets"], 0).astype(jnp.int32))
+    target_sharding = getattr(batch["targets"], "sharding", None)
+    if isinstance(target_sharding, jax.sharding.NamedSharding):
+      logprobs = jax.lax.with_sharding_constraint(logprobs, target_sharding)
+    return logprobs
+
+  student_model.eval()
+  cached_batches = []
+  shardings: dict[str, jax.sharding.Sharding] = {}
+  global_shapes: dict[str, tuple[int, ...]] = {}
+  try:
+    try:
+      first_batch = next(raw_train_iter)
+    except StopIteration as e:
+      cfg_batch = max(int(getattr(config, "global_batch_size_to_load", 1) or 1), 1)
+      raise ValueError(
+          f"Offline GRPO input iterator exhausted after 0 of {len(advantages) // cfg_batch} batches "
+          f"(len(advantages)={len(advantages)}, global_batch_size_to_load={cfg_batch})."
+      ) from e
+    global_batch = int(first_batch["targets"].shape[0])
+    if global_batch <= 0 or len(advantages) < global_batch:
+      raise ValueError(
+          f"distill_offline_grpo_advantages_path must hold a 1-D vector with at least one yielded batch "
+          f"({global_batch}) of advantages, got shape {advantages.shape}."
+      )
+    num_batches = len(advantages) // global_batch
+    max_logging.log(
+        f"Offline GRPO: computing step-0 student log-probs for {num_batches} batches (global_batch={global_batch})..."
+    )
+    for i in range(num_batches):
+      if i == 0:
+        batch = first_batch
+      else:
+        try:
+          batch = next(raw_train_iter)
+        except StopIteration as e:
+          raise ValueError(
+              f"Offline GRPO input iterator exhausted after {i} of {num_batches} batches "
+              f"(len(advantages)={len(advantages)}, global_batch={global_batch})."
+          ) from e
+        if int(batch["targets"].shape[0]) != global_batch:
+          raise ValueError(
+              f"Offline GRPO expected consistent batch size {global_batch}, got {batch['targets'].shape[0]} at batch {i}."
+          )
+      shardings = {k: v.sharding for k, v in batch.items() if hasattr(v, "sharding") and v.sharding is not None}
+      global_shapes = {k: tuple(v.shape) for k, v in batch.items()}
+      host_batch = {k: _addressable_to_host(v) for k, v in batch.items()}
+      host_batch["old_logprobs"] = _addressable_to_host(_old_logprobs(student_model, batch)).astype(np.float32)
+      local_batch, seq_len = host_batch["old_logprobs"].shape
+      adv_idx = _host_advantage_indices(raw_train_iter, len(advantages), i, global_batch, local_batch, config=config)
+      host_batch["advantages"] = np.repeat(advantages[adv_idx, None], seq_len, axis=1)
+      cached_batches.append(host_batch)
+  finally:
+    student_model.train()
+  max_logging.log(f"Offline GRPO: cached {len(cached_batches)} batches.")
+  return _OfflineGRPOReplayIterator(cached_batches, global_shapes, shardings, config.data_shuffle_seed)
+
+
+# -----------------------------------------------------------------------------
 # Model Loading
 # -----------------------------------------------------------------------------
 def get_maxtext_model(config: pyconfig.HyperParameters, mesh: jax.sharding.Mesh) -> nnx.Module:
@@ -803,6 +1109,32 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
   if isinstance(save_trainable_only, bool) and save_trainable_only:
     if not getattr(student_config, "student_params_to_update", None):
       raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
+  grpo_adv_path = getattr(student_config, "distill_offline_grpo_advantages_path", "")
+  if isinstance(grpo_adv_path, str) and grpo_adv_path:
+    if is_offline or getattr(student_config, "offline_data_dir", ""):
+      raise ValueError("distill_offline_grpo_advantages_path requires online distillation (offline_data_dir unset).")
+    packing = getattr(student_config, "packing", False)
+    if isinstance(packing, bool) and packing:
+      raise ValueError("distill_offline_grpo_advantages_path requires packing=False.")
+    shuffling = getattr(student_config, "enable_data_shuffling", False)
+    if isinstance(shuffling, bool) and shuffling:
+      raise ValueError(
+          "distill_offline_grpo_advantages_path requires enable_data_shuffling=False so input sequences stay aligned "
+          "with the advantages vector."
+      )
+    dataset_type = getattr(student_config, "dataset_type", None)
+    if dataset_type == "grain":
+      grain_file_type = getattr(student_config, "grain_file_type", "arrayrecord")
+      if isinstance(grain_file_type, str) and grain_file_type != "arrayrecord":
+        raise ValueError(
+            "distill_offline_grpo_advantages_path with dataset_type='grain' only supports "
+            f"grain_file_type='arrayrecord' (got {grain_file_type!r})."
+        )
+    elif isinstance(dataset_type, str) and dataset_type not in ("hf", "olmo_grain") and jax.process_count() > 1:
+      raise ValueError(
+          f"Multi-host offline GRPO does not support dataset_type={dataset_type!r}; supported multi-host dataset "
+          "types are 'hf', 'olmo_grain', and single-source arrayrecord 'grain'."
+      )
 
 
 def _lm_head_spec(config: pyconfig.HyperParameters) -> distillation_utils.LMHeadSpec:
@@ -884,6 +1216,12 @@ def build_training_components(
       student_lm_head=student_lm_head,
       teacher_lm_head=teacher_lm_head,
       reverse_kl_weight=student_config.distill_reverse_kl_weight,
+      grpo_clip_eps=student_config.distill_grpo_clip_eps,
+      grpo_kl_weight=student_config.distill_grpo_kl_weight,
+      grpo_pos_only_kl=student_config.distill_grpo_pos_only_kl,
+      grpo_seq_norm=student_config.distill_grpo_seq_norm,
+      grpo_neg_tail_tokens=student_config.distill_grpo_neg_tail_tokens,
+      grpo_stop_token_ids=student_config.distill_grpo_stop_token_ids,
   )
 
   # Prepare optimizer
@@ -1059,12 +1397,32 @@ def _train_distill_impl(
         student_config.get_keys()["dataset_shuffle_buffer_size"] = 0
         student_config.get_keys()["dataset_shuffle_seed"] = 0
 
-      raw_train_iter, raw_eval_iter = input_pipeline_interface.create_data_iterator(student_config, mesh)
+      # For offline GRPO, pass enable_checkpointing=False to create_data_iterator so stateful/stateless
+      # input pipelines (such as olmo_grain) always start at step 0 while caching step-0 reference log-probs
+      # and advantages; replay position is then fast-forwarded once to trainer.iter_steps after restore.
+      iter_config = (
+          student_config.replace(enable_checkpointing=False)
+          if student_config.distill_offline_grpo_advantages_path and hasattr(student_config, "replace")
+          else student_config
+      )
+      raw_train_iter, raw_eval_iter = input_pipeline_interface.create_data_iterator(iter_config, mesh)
 
       # 5. Input Pipeline Checkpointing & Restoration
-      # Replace the default CheckpointManager with a Grain-aware one, which enables
-      # iterator checkpointing for grain datasets.
-      raw_train_iter = trainer.setup_checkpoint_manager_and_restore(raw_train_iter, student_config)
+      # For offline GRPO, cache step-0 student log-probs and unshifted advantages BEFORE restoring
+      # a checkpoint (so old_logprobs always reflect the initial reference policy and sequences stay
+      # aligned with advantages), then fast-forward the replay iterator to the restored micro-step.
+      if student_config.distill_offline_grpo_advantages_path:
+        cached_grpo_iter = _offline_grpo_batches(student_config, strategy, student_model, raw_train_iter)
+        trainer.setup_checkpoint_manager_and_restore(None, student_config)
+        restored_iter_steps = trainer.iter_steps
+        if restored_iter_steps > 0:
+          cached_grpo_iter.fast_forward(restored_iter_steps)
+          max_logging.log(f"Offline GRPO: fast-forwarded cached replay iterator by {restored_iter_steps} micro-steps.")
+        raw_train_iter = cached_grpo_iter
+      else:
+        # Replace the default CheckpointManager with a Grain-aware one, which enables
+        # iterator checkpointing for grain datasets.
+        raw_train_iter = trainer.setup_checkpoint_manager_and_restore(raw_train_iter, student_config)
 
       # Sync the ModelBundle step counter with the restored training step so that
       # loss weight schedules resume from the correct position after checkpoint restore.
@@ -1083,6 +1441,10 @@ def _train_distill_impl(
             "targets_segmentation": batch.targets_segmentation,  # Passed to strategy (labels_fn)
             "cache": None,
         }
+        # Offline GRPO (`distill_offline_grpo_advantages_path`): per-token old log-probs and advantages.
+        if batch.old_logprobs is not None:
+          inputs_dict["old_logprobs"] = batch.old_logprobs
+          inputs_dict["advantages"] = batch.advantages
         # If we are in online mode then we exit
         if getattr(batch, "top_k_logits", None) is None:
           return inputs_dict
@@ -1251,12 +1613,12 @@ def main(argv: Sequence[str]) -> None:
   teacher_overrides.setdefault("distill_fused_lm_head", global_config.distill_fused_lm_head)
   if teacher_overrides["distill_fused_lm_head"]:
     teacher_overrides.setdefault("distill_lm_head_chunks", global_config.distill_lm_head_chunks)
-  # Frozen-weight sharing and trainable-only/optimizer-free checkpointing are student-only;
-  # disable on the teacher config so YAML flags do not fail when `_teacher_argv` strips
-  # `student_params_to_update`.
+  # Frozen-weight sharing, trainable-only/optimizer-free checkpointing, and offline GRPO are student-only;
+  # disable on the teacher config so YAML flags do not fail when `_teacher_argv` strips student CLI overrides.
   teacher_overrides["distill_share_frozen_teacher_weights"] = False
   teacher_overrides["distill_save_trainable_params_only"] = False
   teacher_overrides["distill_skip_optimizer_checkpoint"] = False
+  teacher_overrides["distill_offline_grpo_advantages_path"] = ""
 
   # Ensure load_parameters_path is set in overrides
   if not is_offline and not teacher_overrides.get("load_parameters_path"):
