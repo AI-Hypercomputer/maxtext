@@ -2151,5 +2151,133 @@ class SplitBackwardOnTpu(unittest.TestCase):
     ds_ep_test.check_split_last(self, self.config(), ds_ep.ChunkSpec(2, (2,), False, True, 0), tol=tpu_split_tol)
 
 
+@pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
+@pytest.mark.scheduled_only
+class QwenBatchSplitAndCpOnTpu(unittest.TestCase):
+  """Batch split and context parallelism at Qwen3.8's per-layer widths (--model qwen3.8-2.4t-a95b) on a TPU's own
+  compiler and collectives, in this process (a TPU VM's client or Pathways'), on two stages of 4 devices of a tpu7x-8
+  (two fake slices, --layout slices): bf16 weights, compute, accumulators and reduce-scatters, megablox with VMEM_FIT's
+  tiles and the ragged sort, breadth with weights gathered per visit, --remat-last, gbs 32 x 4096, the defaults
+  otherwise.  Dropless top-k routing (--routing topk --ragged-buffer-factor 0): every token reaches its experts
+  however a microbatch is cut, so each pair runs the same model on the same tokens and weights, and the reference
+  pipeline differs only in how it cuts the step.  Each run's three warm-up losses are held within 2e-3 and its
+  gradient norms within 2e-2 of its reference's, relative: bf16 compute sums per microbatch, per row and per half in
+  other orders, and top-k's discrete routing turns those last-bit differences into larger ones within a few steps,
+  so no pair is bit for bit (ds_ep_qwen_test's CPU classes hold the same pipelines in fp32 against each other to 1e-5
+  and 1e-4).
+
+  - batch split against unsplit at cp 1: M 4 against M 8, four layers, V 2, on fsdp 1 x ep 4 with 64 experts (as
+    the one-host batch-split runs of two-layer chunks took): with 128 the dropless batch split does not fit (mem_probe:
+    87.9 GiB on stage 0, of 94.7 less 10% headroom; 74.3 with 64), and Qwen3.8's layers come in blocks of four;
+  - context parallelism under batch split against the whole-sequence unsplit pipeline (cp 1, M 8): four layers, V 2
+    (stage 1 holds a Gated DeltaNet chunk and the attention chunk), fsdp 1 x ep 4 with 128 experts: cp 4 under
+    --cp-attn ulysses and kv_gather (M 16), cp 2 (M 8); and cp 2 on fsdp 2 x ep 2 with 64 experts and XLA's FSDP and
+    EP collectives, against that mesh's own cp 1 run.
+
+  Measured on a tpu7x-8, 2026-12-09, McJAX and local Pathways, and again at VMEM_FIT's blocks on 2026-12-12 (McJAX
+  under libtpu's defaults and the repository's flag set, local Pathways).  scheduled_only: eight pipelines at
+  Qwen3.8's widths compile in about an hour a client.  It skips off a tpu7x-8: the widths need TPU7x's HBM and its
+  SparseCore unsort's lanes."""
+
+  LOSS_RTOL, GNORM_RTOL = 2e-3, 2e-2
+  # Kernel blocks that fit libtpu's default scoped VMEM, 32 MiB: MaxText CI runs these tests without the repository's
+  # tpu7x flag set, whose --xla_tpu_scoped_vmem_limit_kib raises it to 64 MiB, and at Qwen3.8's widths the default
+  # blocks need more -- megablox's clamped tiles take its emb 8192 whole as a K tile (gmm_wi's forward at (512, 8192,
+  # 512) asks for 33 MiB), and at tokamax splash's 2048 blocks its forward with residuals asks for 35.7 MiB (head_dim
+  # 256).  So every megablox tk of emb is cut in two (4096) and wi's dW tm is 256 (in-place dW's dW kernel holds the
+  # accumulator's tile too; an explicit tiling replaces the tm 256 ds_ep.split_acc_wi_tiling takes there), and
+  # splash's blocks are 1024.  A pair's two runs share them.
+  VMEM_FIT = (
+      "--wi-tiling 512 4096 512 512 2048 512 256 4096 512 --wo-tiling 512 2048 512 512 4096 512 512 2048 512 "
+      "--sa-block 1024"
+  )
+  BASE = (
+      "--model qwen3.8-2.4t-a95b --seq 4096 --embed gather --ragged-sort on --gmm-impl megablox "
+      "--weight-dtype bfloat16 --acc-dtype bfloat16 --rs-dtype bfloat16 --remat-last --schedule breadth "
+      "--fsdp-scope repeat --stages 2 --layout slices --routing topk --ragged-buffer-factor 0 --gbs 32 "
+      f"--transport native --warmup 3 --steps 1 {VMEM_FIT}"
+  ).split()
+  EP4 = "--layers 4 --vv 2 --fsdp 1 --ep 4 --experts 128"
+  FSDP2 = "--layers 4 --vv 2 --fsdp 2 --ep 2 --experts 64 --fsdp-collectives xla --ep-collectives xla"
+  RUNS = {
+      "unsplit, 64 experts": "--layers 4 --vv 2 --fsdp 1 --ep 4 --experts 64 --mb 8",
+      "batch split, 64 experts": "--layers 4 --vv 2 --fsdp 1 --ep 4 --experts 64 --mb 4 --batch-split",
+      "unsplit": f"{EP4} --mb 8",
+      "cp 4, ulysses": f"{EP4} --mb 16 --cp 4 --batch-split --cp-attn ulysses",
+      "cp 4, kv_gather": f"{EP4} --mb 16 --cp 4 --batch-split --cp-attn kv_gather",
+      "cp 2": f"{EP4} --mb 8 --cp 2 --batch-split",
+      "unsplit, fsdp 2 x ep 2": f"{FSDP2} --mb 8",
+      "cp 2, fsdp 2 x ep 2": f"{FSDP2} --mb 8 --cp 2 --batch-split",
+  }
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    devs = testing.tpu_devices()
+    testing.require_tpu(len(devs) == 8, "8 TPU devices (a tpu7x-8)")
+    if devs[0].device_kind != "TPU7x":
+      raise unittest.SkipTest(f"a {devs[0].device_kind}: Qwen3.8's widths are measured on a tpu7x-8 only")
+    cls.records = {}
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.records = {}
+    super().tearDownClass()
+
+  def record(self, name):
+    """dsp.main's warm-up losses and gradient norms of run `name` (RUNS), and what it ran, once a class."""
+    if name not in self.records:
+      import gc  # pylint: disable=import-outside-toplevel
+
+      with env(MPMD_FAKE_SLICES="2"):
+        rec = dsp.main(self.BASE + self.RUNS[name].split())
+      c = rec["config"]
+      self.records[name] = {
+          "losses": list(rec["warmup_losses"]),
+          "gnorms": list(rec["warmup_gnorms"]),
+          "ran": (c["cp"], c["batch_split"], c["mb"], c["layers"]),
+          "inplace": bool(rec["provenance"].get("megablox_inplace_dw")),
+      }
+      print(f"\n  {name}: {self.records[name]}", flush=True)
+      rec = None
+      gc.collect()
+      jax.clear_caches()  # each pipeline's executables hold device memory (GiBs of code a stage at these widths)
+    return self.records[name]
+
+  def check(self, name, ref):
+    """Run `name`'s warm-up values against its cp 1 reference `ref`'s (RUNS), within LOSS_RTOL and GNORM_RTOL."""
+    got, want = self.record(name), self.record(ref)
+    cp, split, mb, layers = got["ran"]
+    self.assertEqual((want["ran"][0], want["ran"][3]), (1, layers), f"{ref} is {name}'s cp 1 reference")
+    self.assertTrue(split, name)
+    worst = {}
+    for kind in ("losses", "gnorms"):
+      worst[kind] = max(abs(x - y) / abs(y) for x, y in zip(got[kind], want[kind], strict=True))
+    print(
+        f"\n  {name} against {ref} on TPU: warm-up losses {got['losses']} vs {want['losses']} ({worst['losses']:.3g} "
+        f"apart at most), gradient norms {got['gnorms']} vs {want['gnorms']} ({worst['gnorms']:.3g}); cp {cp}, M {mb}, "
+        f"in-place dW {got['inplace']}",
+        flush=True,
+    )
+    self.assertLessEqual(worst["losses"], self.LOSS_RTOL, f"{name}: warm-up losses against {ref}'s")
+    self.assertLessEqual(worst["gnorms"], self.GNORM_RTOL, f"{name}: gradient norms against {ref}'s")
+
+  def test_batch_split_against_unsplit(self):
+    self.check("batch split, 64 experts", "unsplit, 64 experts")
+
+  def test_cp4_ulysses_against_whole_sequences(self):
+    self.check("cp 4, ulysses", "unsplit")
+
+  def test_cp4_kv_gather_against_whole_sequences(self):
+    self.check("cp 4, kv_gather", "unsplit")
+
+  def test_cp2_against_whole_sequences(self):
+    self.check("cp 2", "unsplit")
+
+  def test_cp2_on_fsdp2_ep2_against_whole_sequences(self):
+    self.check("cp 2, fsdp 2 x ep 2", "unsplit, fsdp 2 x ep 2")
+
+
 if __name__ == "__main__":
   unittest.main()

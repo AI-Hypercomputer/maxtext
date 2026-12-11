@@ -4885,6 +4885,15 @@ class MultiController(unittest.TestCase):
     with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
       dsp.make_parser().parse_args(["--profile-chips", "0"])
 
+  def test_profile_sparsecores_default_is_left_to_profiling(self):
+    """--profile-sparsecores unset is SPARSECORE_TRIM's one SparseCore a chip, the trace as before; all traces every
+    one; fewer than one stops at argparse."""
+    self.assertIsNone(dsp.make_parser().parse_args([]).profile_sparsecores)
+    self.assertEqual(dsp.make_parser().parse_args(["--profile-sparsecores", "all"]).profile_sparsecores, "all")
+    self.assertEqual(dsp.make_parser().parse_args(["--profile-sparsecores", "2"]).profile_sparsecores, 2)
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      dsp.make_parser().parse_args(["--profile-sparsecores", "0"])
+
   def test_summary_marks_other_processes_stages(self):
     """A process resolves the collective flavours of its own stages; another
     process's stage it never probes (they are libtpu's rule from the
@@ -5266,7 +5275,8 @@ class Kernels(unittest.TestCase):
     kernel (megablox: tgmm's existing_out, interpreted here; ragged_dot: in
     fp32 before the rounding): the pair's gradients are two plain calls'
     (fp32: to rounding), with no add_any over the weight where those have
-    one."""
+    one.  A start of its own (dw0, the accumulator's block) beside acc is
+    refused by message: megablox's dW kernel takes one start."""
     G, K, N, M = 4, 128, 256, 512
     ks = jax.random.split(jax.random.key(1), 5)
     w = jax.random.normal(ks[0], (G, K, N), jnp.float32) * 0.1
@@ -5292,6 +5302,8 @@ class Kernels(unittest.TestCase):
             for a in (True, False)
         ]
         self.assertEqual([s.count(w.shape) for s in adds], [0, 1])
+    with self.assertRaisesRegex(ValueError, "^named_gmm dw0 with acc: megablox's dW kernel takes one start"):
+      ds_ep.named_gmm("a", TILE, True, x0, w, gs0, jnp.int32(0), impl="megablox", acc=True, dw0=jnp.zeros_like(w))
 
   def test_gmm_stacked(self):
     """named_gmm(stacked=(w, l)) reads block l of the stacked weight `w` in
@@ -6925,6 +6937,23 @@ def _count_eqns(jaxpr, prim):
   return n
 
 
+def _count_eqns_outside_checkpoints(jaxpr, prim):
+  """How many `prim` equations `jaxpr` holds outside every jax.checkpoint
+  (remat) call, its other sub-jaxprs' included: `_count_eqns` less those
+  inside a checkpoint's body (in a differentiated program's backward, the
+  recomputed forward and its transpose)."""
+  n = 0
+  for eqn in jaxpr.eqns:
+    n += eqn.primitive.name == prim
+    if eqn.primitive.name in ("checkpoint", "remat", "remat2"):
+      continue
+    for v in eqn.params.values():
+      for sub in v if isinstance(v, (tuple, list)) else (v,):
+        if hasattr(getattr(sub, "jaxpr", sub), "eqns"):
+          n += _count_eqns_outside_checkpoints(getattr(sub, "jaxpr", sub), prim)
+  return n
+
+
 def _eqn_out_shapes(jaxpr, prim):
   """The output shape of every `prim` equation in `jaxpr`, its sub-jaxprs'
   included, in order."""
@@ -8179,7 +8208,7 @@ class BatchSplitLineage(unittest.TestCase):
         (dict(grad_reduce="microbatch"), "grad_reduce 'microbatch', want 'step'"),
         (dict(random_routing=True), "random routing: Lineage routes top-k only"),
         (dict(ragged_buffer_factor=2.0), "ragged_buffer_factor 2.0: Lineage is dropless"),
-        (dict(cp=2), "cp 2: the batch split halves the rows"),
+        (dict(cp=2), "cp 2: Lineage's layers run without context parallelism"),
         (dict(fsdp=1, ep=4, model=base.model.replace(num_experts=6)), "num_experts 6 is not a " "multiple of ep 4"),
         (dict(model=base.model.replace(dtype=jnp.float32)), "bf16 activations only"),
         (dict(model=base.model.replace(routed_score_func="softmax")), "sigmoid only"),
@@ -8293,7 +8322,7 @@ class BatchSplitLineage(unittest.TestCase):
         (["--ep", "1"], "--fsdp 1 --ep 1: a one-device stage, which the Explicit stage meshes "),
         (["--grad-reduce", "microbatch"], "--grad-reduce microbatch: "),
         (["--ragged-buffer-factor", "2", "--ragged-sort", "on"], "--ragged-buffer-factor 2: Lineage is dropless"),
-        (["--cp", "2", "--gbs", "4"], "--cp 2: the batch split halves the rows"),
+        (["--cp", "2", "--gbs", "4"], "--cp 2: Lineage's layers run without context parallelism"),
         (["--stash", "lite", "--schedule", "stash"], "--stash lite / --schedule stash: "),
         (["--schedule", "stash"], "--schedule stash: "),
         (["--prefetch-pin", "auto"], "--prefetch-pin auto: pins tie gathers"),

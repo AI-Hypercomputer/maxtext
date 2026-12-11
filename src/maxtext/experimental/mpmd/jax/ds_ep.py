@@ -97,9 +97,12 @@ from maxtext.experimental.mpmd.jax.deepseek import attention
 from maxtext.experimental.mpmd.jax.deepseek import layers
 from maxtext.experimental.mpmd.jax.deepseek import rope
 from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig
+from maxtext.experimental.mpmd.jax import cp_group
 from maxtext.experimental.mpmd.jax import stage_ad
 from maxtext.experimental.mpmd.jax.qwen35 import attention as q_attention
+from maxtext.experimental.mpmd.jax.qwen35 import attention_cp as q_attention_cp
 from maxtext.experimental.mpmd.jax.qwen35 import gdn as q_gdn
+from maxtext.experimental.mpmd.jax.qwen35 import gdn_cp as q_gdn_cp
 from maxtext.experimental.mpmd.jax.qwen35 import layers as q_layers
 from maxtext.experimental.mpmd.jax.qwen35.config import Qwen35Config
 
@@ -122,6 +125,9 @@ GMM_IMPLS = ("megablox", "ragged_dot", "tokamax")
 # transposed copy), 1.8 / 3.9 ms on Triton (k=7168 / n=2048, k=2048 / n=7168); dlhs 0.85 / 1.0 ms; Triton's dW 1.2 ms
 # (785 TFLOP/s).  Qwen3.8's (128 experts, 40960 rows): forward 1.25-1.32 ms against tokamax's 2.7-3.0.
 TOKAMAX_GMM = ("mosaic", "tokamax_mosaic", "triton", "xla")
+# StageConfig.megablox_inplace_dw: 'auto' (on for a Qwen3.5-family model under context parallelism on a mesh with
+# fsdp > 1, off elsewhere), 'on', 'off' -- read for each config by StageConfig.megablox_inplace.
+MEGABLOX_INPLACE_DW = ("auto", "on", "off")
 # Stage programs take 'ppermute' / 'xla'; 'auto' (EP) is a pipeline-level
 # choice that ds_ep_pipeline.Pipeline resolves per stage.
 FSDP_COLLECTIVES = ("ppermute", "xla")
@@ -190,12 +196,13 @@ TILES = {
 
 def split_acc_wi_tiling(wi):
   """The wi tiling a batch-split chunk (impl 'native') runs under split_dw
-  'acc' where none is given: the drhs (dW) tm capped at 256.  Its dW kernel
-  then also holds existing_out, a second [tk, tn] window double-buffered like
-  the output: at the clamped (512, D, 512) and DeepSeek-V3's D that is 69.1 of
-  TPU7x's 63.9 MiB of VMEM, at tm 256 it fits (megablox tgmm compiled for one
-  TPU7x device, libtpu 0.0.46; tk D/2 or tn 256 fit too).  wo's dW kernel (tk
-  F) fits either way."""
+  'acc' where none is given, and every chunk whose megablox dW kernels
+  accumulate in place (StageConfig.megablox_inplace): the drhs (dW) tm capped
+  at 256.  Its dW kernel then also holds existing_out, a second [tk, tn]
+  window double-buffered like the output: at the clamped (512, D, 512) and
+  DeepSeek-V3's D that is 69.1 of TPU7x's 63.9 MiB of VMEM, at tm 256 it fits
+  (megablox tgmm compiled for one TPU7x device, libtpu 0.0.46; tk D/2 or tn
+  256 fit too).  wo's dW kernel (tk F) fits either way."""
   wi = tuple(wi)
   return wi[:6] + (min(wi[6], 256),) + wi[7:]
 
@@ -264,6 +271,19 @@ class StageConfig:
   # under 'tokamax_mosaic' / 'triton', its Triton one, slower than tokamax's dW plus an add pass (A100, dsv3-mini
   # expert shapes: 5.66 ms against 4.21 + ~1.5; a step 1% slower); under 'xla' lax's form (_ragged_dw).
   inplace_dw_any_dtype: bool = False
+  # gmm_impl 'megablox': the same in-place accumulation in megablox's dW kernel, tgmm's existing_out (an output tile
+  # stored as the accumulator's tile plus the kernel's fp32 sum, one rounding) -- what split_dw 'acc' already starts
+  # mb0's dW from -- where each microbatch's backward otherwise writes every routed-expert dW to a buffer of its own
+  # and adds it to the accumulator in a pass of its own, [E / EP, D, F] a leaf: at a Qwen3.8 layer on fsdp 1 x ep 4
+  # three 1-GiB adds in every backward program, however few rows its experts got (context parallelism cuts a
+  # microbatch's rows a device by cp).  ChunkPrograms' inplace_dw says where it applies (the accumulator's dtype the
+  # compute weights'); its wi dW tile's tm is capped at 256 there, where existing_out's second [tk, tn] window fits
+  # TPU7x's VMEM (split_acc_wi_tiling).  MEGABLOX_INPLACE_DW: 'auto' is 'on' for a Qwen3.5-family model at cp > 1
+  # with fsdp > 1, else 'off' (cp 1 programs as they were), read for the config it is in (`megablox_inplace`).  Not
+  # at fsdp 1: on fsdp 1 x ep 4 at cp 4 it shortened TPU7x's steps 2.8% but raised multi-controller JAX's run-ahead
+  # HBM high-water by 1.8-2.7 GiB on a stage, beyond three runs without it, cause not identified; 'on' takes it
+  # there.
+  megablox_inplace_dw: str = "auto"
   # Zero the compact buffer's rows past its groups (_masked): after the dispatch, every grouped matmul's output and
   # each gradient entering one.  Every reader of those rows is bounded by the group sizes (the grouped-matmul
   # kernels) or indexes valid rows only (the combine's and the dispatch gradient's gathers by `pos`), so the masks
@@ -390,13 +410,38 @@ class StageConfig:
   # the buffer padded to its row tile (`gmm_row_tile`).  Needs use_ragged_sort
   # (the ring's SparseCore sort holds the buffer).
   ragged_buffer_factor: float = -1.0
-  # Context parallelism: a microbatch's sequences cut into `cp` chunks, one
-  # row of seq / cp tokens a device.  Rows shard fsdp-major over FE, so the cp
-  # rows of a sequence sit on cp consecutive devices of one 'expert' ring:
-  # device e holds chunk e % cp (`cp_chunk`).  Attention collects the other
-  # chunks' kv latents from those devices (`cp_kv_context`); everything else
-  # is per token.  1, 2 or 4, dividing ep.
+  # Context parallelism: a microbatch's sequences cut into `cp` chunks, a row
+  # of seq / cp tokens each, R = cp x mbs / (fsdp x ep) rows a device
+  # (ds_ep_pipeline.cp_rows).  Rows shard fsdp-major over FE, and the cp rows
+  # of a sequence sit on cp consecutive devices of one 'expert' ring (a CP
+  # group), at the same row of each: device e holds chunk e % cp
+  # (`cp_chunk`) of each of its R sequences.  DeepSeek-V3's attention collects
+  # the other chunks' kv latents from those devices (`cp_kv_context`), a
+  # Qwen3.5-family Gated DeltaNet its conv's halo and recurrent state
+  # (qwen35.gdn_cp), its gated attention the query, key and value heads or the
+  # earlier chunks' keys and values (qwen35.attention_cp, `cp_attn`);
+  # everything else is per token.  Under the Qwen3.5 family's batch split
+  # each half's CP collectives run in segments of their own beside the other
+  # half's compute (split_layers, `qwen_cp_mixer`); DeepSeek-V3's batch split
+  # refuses it.  1, 2 or 4, dividing ep.
   cp: int = 1
+  # How the collectives inside a CP group run (cp_group: shift, rotate,
+  # exchange): 'ppermute', collective-permutes over 'expert'; 'xla',
+  # lax.all_to_all / all_gather over 'expert', a replica group a CP group
+  # where cp < ep; 'auto', 'ppermute', the faster of the two as measured on
+  # TPU7x (cp_group.resolve).  DeepSeek-V3's MLA gathers its chunks' kv latents
+  # with collective-permutes of its own (`cp_kv_context`), and refuses 'xla'.
+  # Moot at cp 1.
+  cp_collectives: str = "auto"
+  # How a Qwen3.5-family stage's gated attention layers run under context
+  # parallelism (qwen35.attention_cp.SCHEMES): 'ulysses', the query, key and
+  # value heads exchanged within the CP group and the kernel run on a rank's
+  # heads of the whole sequences; 'kv_gather', the earlier chunks' keys and
+  # values gathered in front of a row's own.  None, the default, is 'ulysses'
+  # for a Qwen3.5-family model at cp > 1, resolved in __post_init__ (so a
+  # built config names what runs).  DeepSeek-V3's MLA gathers its chunks' kv
+  # latents itself (`cp_kv_context`) and takes none.  Moot at cp 1.
+  cp_attn: str | None = None
   # How the stage meshes type the step's weight copies and gradient
   # accumulators (jax's sharding in types):
   # 'auto'      Auto mesh axes, nothing typed; an accumulator carries a leading
@@ -459,7 +504,10 @@ class StageConfig:
   # is the VJP of the chunk's whole split forward, recomputed from the
   # chunk's input, so a chunk keeps one residual, its input.  Two
   # neighbouring microbatches of the unsplit pipeline make one microbatch
-  # here: it needs an even number of rows a device, cp 1 and no stash mode
+  # here: it needs an even number of rows a device (R under context
+  # parallelism, which DeepSeek-V3's batch split refuses: cp 1 there; the
+  # Qwen3.5 family's split_layers zips each half's CP collectives into its
+  # phases), no stash mode
   # (ds_ep_pipeline --batch-split), and, as neither implementation keeps
   # expert counts or an aux loss, no routed-bias update, sequence-wise aux
   # loss or MTP.  A chunk without a MoE layer (the embedding's or the
@@ -529,11 +577,32 @@ class StageConfig:
     """Do the batch-split chunks run Lineage's layers (batch_split, impl 'lineage')?"""
     return self.batch_split and self.batch_split_impl == "lineage"
 
+  @property
+  def megablox_inplace(self):
+    """Do megablox's dW kernels accumulate into the step's accumulator in place (megablox_inplace_dw, 'auto' read
+    for this config: on for a Qwen3.5-family model at cp > 1 with fsdp > 1)?  Only where ChunkPrograms' inplace_dw
+    can take it whatever the chunk: the accumulator in the compute dtype (tgmm's existing_out is a tile of the dW,
+    which takes its weight's compute dtype), auto sharding, the step cadence -- so wi's dW tile cap
+    (split_acc_wi_tiling) and the run record's "dW in place" follow the programs.  ChunkPrograms' inplace_dw then
+    says where it applies chunk by chunk (a chunk with a MoE layer, without routed-bias counting)."""
+    if self.gmm_impl != "megablox" or self.lineage_split:
+      return False
+    if jnp.dtype(self.acc_dtype) != jnp.dtype(self.model.dtype) or self.shard_mode != "auto":
+      return False
+    if self.grad_reduce != "step":
+      return False
+    if self.megablox_inplace_dw == "auto":
+      return is_qwen(self.model) and self.cp > 1 and self.fsdp > 1
+    return self.megablox_inplace_dw == "on"
+
   def __post_init__(self):
     if self.batch_split_impl is None:  # the model's: Lineage builds DeepSeek-V3's layers only
       object.__setattr__(self, "batch_split_impl", "native" if is_qwen(self.model) else "lineage")
+    if self.megablox_inplace_dw not in MEGABLOX_INPLACE_DW:
+      raise ValueError(f"megablox_inplace_dw must be one of {MEGABLOX_INPLACE_DW}, got {self.megablox_inplace_dw!r}")
     wi, wo = TILES["clamped"](self.model)
-    if self.batch_split and self.batch_split_impl == "native" and self.split_dw == "acc":
+    split_acc = self.batch_split and self.batch_split_impl == "native" and self.split_dw == "acc"
+    if split_acc or self.megablox_inplace:
       wi = split_acc_wi_tiling(wi)
     wi = _tiling9("wi_tiling", wi if self.wi_tiling is None else self.wi_tiling)
     wo = _tiling9("wo_tiling", wo if self.wo_tiling is None else self.wo_tiling)
@@ -581,6 +650,22 @@ class StageConfig:
       raise ValueError(
           f"cp {self.cp!r}: want 1, 2 or 4 dividing ep={self.ep} (a sequence's chunks share an " "'expert' ring)"
       )
+    if self.cp_collectives not in cp_group.CP_COLLECTIVES:
+      raise ValueError(f"cp_collectives must be one of {cp_group.CP_COLLECTIVES}, got {self.cp_collectives!r}")
+    if self.cp > 1 and self.cp_collectives == "xla" and not is_qwen(self.model):
+      raise ValueError(
+          f"cp_collectives 'xla' (cp={self.cp}): DeepSeek-V3's MLA gathers its chunks' kv latents with "
+          "collective-permutes of its own (cp_kv_context) only: use 'auto' or 'ppermute'"
+      )
+    if self.cp_attn is None and self.cp > 1 and is_qwen(self.model):
+      object.__setattr__(self, "cp_attn", "ulysses")
+    if self.cp_attn is not None and self.cp_attn not in q_attention_cp.SCHEMES:
+      raise ValueError(f"cp_attn must be one of {q_attention_cp.SCHEMES} (or None), got {self.cp_attn!r}")
+    if self.cp_attn is not None and not is_qwen(self.model):
+      raise ValueError(
+          f"cp_attn {self.cp_attn!r}: how a Qwen3.5-family model's gated attention runs under context parallelism; "
+          "DeepSeek-V3's MLA gathers its chunks' kv latents itself (cp_kv_context): leave it None"
+      )
     # (Lineage's layers run no megablox kernel: under its batch split no tiling is ever used.)
     bad = tiling_problems(self.model, wi, wo) if self.gmm_impl == "megablox" and not self.lineage_split else []
     if bad:
@@ -615,10 +700,8 @@ class StageConfig:
           "shard_mode='explicit' types the accumulator of a step's per-device partial gradients "
           "unreduced: it needs grad_reduce='step'"
       )
-    if self.batch_split and self.cp > 1:
-      raise ValueError(
-          f"batch_split halves the rows a device holds; context parallelism (cp={self.cp}) holds " "one: use cp 1"
-      )
+    if self.batch_split and self.cp > 1 and not is_qwen(self.model):
+      raise ValueError(f"batch_split on DeepSeek-V3 runs without context parallelism (cp={self.cp}): use cp 1")
     if self.split_dw not in SPLIT_DW:
       raise ValueError(f"split_dw must be one of {SPLIT_DW}, got {self.split_dw!r}")
     if self.expert_weights not in EXPERT_WEIGHTS:
@@ -669,8 +752,8 @@ class StageConfig:
         )
       if self.cp > 1:
         bad.append(
-            f"cp {self.cp}: the batch split halves the rows a device holds, context parallelism holds one "
-            "(and Lineage's splash attention shards heads, never the sequence)"
+            f"cp {self.cp}: Lineage's layers run without context parallelism (their splash attention shards "
+            "heads, never the sequence)"
         )
       if self.model.num_experts % self.ep:
         bad.append(f"num_experts {self.model.num_experts} is not a multiple of ep {self.ep}")
@@ -696,14 +779,16 @@ def is_qwen(cfg) -> bool:
 
 
 def _check_qwen(scfg: StageConfig):
-  """What the Qwen3.5-family stage programs do not implement, refused here rather than traced wrong."""
+  """What the Qwen3.5-family stage programs do not implement, refused here rather than traced wrong.  (Context
+  parallelism passes here, with batch split or without, but with the Gated DeltaNet and gated attention settings their
+  context-parallel layers leave out, `gdn_cp.unsupported` and `attention_cp.unsupported`.)"""
   cfg = scfg.model
-  if scfg.cp != 1:
-    # The GDN's recurrent state and conv window would have to pass from one
-    # chunk of a sequence to the next (MaxText's gdn_cp.py); cp_kv_context is MLA's.
-    raise ValueError(
-        f"cp={scfg.cp}: context parallelism is not implemented for the Qwen3.5 family " "(Gated DeltaNet state passing)"
-    )
+  why = q_gdn_cp.unsupported(cfg) if scfg.cp > 1 else None
+  if why:
+    raise ValueError(f"context parallelism (cp={scfg.cp}) and the Gated DeltaNet: {why}")
+  why = q_attention_cp.unsupported(cfg, scfg.cp) if scfg.cp > 1 else None
+  if why:
+    raise ValueError(f"context parallelism (cp={scfg.cp}) and the gated attention: {why}")
   if cfg.shared_experts != 1:
     raise ValueError(
         f"shared_experts={cfg.shared_experts}: the Qwen3.5-family stage programs build the one "
@@ -1316,12 +1401,12 @@ def seq_aux_loss(scores, cfg: DeepSeekConfig):
   return jnp.sum(density * jnp.mean(probs, axis=1), axis=-1) * E * cfg.load_balance_loss_weight
 
 
-# In-place weight-gradient accumulation (gmm_impl 'tokamax'): while a backward that accumulates into the step's
-# gradient accumulator is traced, {MoE layer index in the chunk: {expert leaf: its accumulator block}} of the chunk
-# (`ChunkPrograms`' bwd_acc), and in the unsplit layer loops the layer being traced.  The routed experts' grouped
-# matmul whose dW runs first in the layer's backward starts its dW kernel from that block (tokamax_gmm's dw0,
-# gpu_kernels.ragged_dw), so the dW is added into the accumulator where it lies, as megablox's tgmm adds existing_out:
-# no [E / EP, D, F] dW buffer of its own a weight and no pass that adds it.
+# In-place weight-gradient accumulation (gmm_impl 'tokamax', or 'megablox' under StageConfig.megablox_inplace): while a
+# backward that accumulates into the step's gradient accumulator is traced, {MoE layer index in the chunk: {expert
+# leaf: its accumulator block}} of the chunk (`ChunkPrograms`' bwd_acc), and in the unsplit layer loops the layer being
+# traced.  The routed experts' grouped matmul whose dW runs first in the layer's backward starts its dW kernel from that
+# block (tokamax_gmm's dw0, gpu_kernels.ragged_dw; named_gmm's dw0, megablox tgmm's existing_out), so the dW is added
+# into the accumulator where it lies: no [E / EP, D, F] dW buffer of its own a weight and no pass that adds it.
 _DW0 = contextvars.ContextVar("mpmd_dw0", default=None)
 _DW0_LAYER = contextvars.ContextVar("mpmd_dw0_layer", default=None)
 
@@ -1533,6 +1618,7 @@ def moe_experts(w, xg, sg, key, scfg: StageConfig, pass_weights=False, stacked=N
         acc=pass_weights,
         stacked=st,
         keep=keep,
+        dw0=None if dw0 is None else dw0[wname],
     )
     if pass_weights:
       out, passed[wname] = out
@@ -1615,7 +1701,7 @@ def _kept(lhs):
   return lhs() if isinstance(lhs, Recompute) else lhs
 
 
-def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=False, stacked=None, keep=None):
+def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=False, stacked=None, keep=None, dw0=None):
   """The routed experts' grouped matmul, `lhs[r] @ rhs[g - off]` for every row
   r of a group g in [off, off + rhs.shape[0]) (rows sorted by group, `gs` the
   sizes of ALL groups; rows of other groups come out zero), with the kernels
@@ -1653,6 +1739,15 @@ def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=F
 
   keep (a Recompute of `lhs`): what the VJP keeps of the lhs for the dW
   kernel, recomputed in the backward, instead of the lhs.
+
+  dw0 (rhs's shape and dtype; megablox only): the dW kernel's starting
+  value -- the step accumulator's block for this weight (`_DW0`,
+  StageConfig.megablox_inplace) -- which megablox tgmm adds the dW into as it
+  stores each tile (existing_out), so that rhs's cotangent is dw0 + dW in one
+  buffer and no add follows.  Not with acc: a kernel takes one start, and
+  split_layers hands the accumulator's block to mb1's kernels and mb1's dW to
+  mb0's (the accumulator in the compute dtype, megablox_inplace's), never
+  both to one.
   """
   ws, layer = (None, None) if stacked is None else stacked
   if ws is not None and (tuple(ws.shape[1:]) != tuple(rhs.shape) or ws.dtype != rhs.dtype):
@@ -1660,9 +1755,19 @@ def named_gmm(name, tiling, interpret, lhs, rhs, gs, off, impl="megablox", acc=F
         f"named_gmm stacked: block {layer} of a {ws.dtype}{list(ws.shape)} weight is not the "
         f"{rhs.dtype}{list(rhs.shape)} rhs"
     )
+  if dw0 is not None and (impl != "megablox" or dw0.shape != rhs.shape or dw0.dtype != rhs.dtype):
+    raise ValueError(
+        f"named_gmm dw0: a {dw0.dtype}{list(dw0.shape)} start for impl {impl!r}'s {rhs.dtype}{list(rhs.shape)} rhs "
+        "(megablox's dW kernel takes one of rhs's shape and dtype)"
+    )
+  if dw0 is not None and acc:
+    raise ValueError(
+        "named_gmm dw0 with acc: megablox's dW kernel takes one start, the accumulator's block (dw0) or the "
+        "handed-on copy's gradient (acc), not both"
+    )
   if impl == "megablox":
     f = _megablox_gmm_acc if acc else _megablox_gmm
-    return f(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)
+    return f(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)
   if impl == "ragged_dot":
     return (_ragged_gmm_acc if acc else _ragged_gmm)(name, lhs, rhs, gs, off, keep)
   if impl == "tokamax":
@@ -1770,13 +1875,15 @@ def _megablox():
 # the backward returns None for it.  Under stacked the residuals hold `ws`,
 # not `rhs`, whose shape and dtype are ws's block's (`_rhs_type`).  `keep`:
 # named_gmm's, held in the lhs's place among the residuals (None: the lhs);
-# it gets no gradient either.
+# it gets no gradient either.  `dw0`: named_gmm's dW start (None: none), held
+# among the residuals for the dW kernel; no gradient (the output does not
+# read it).
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3))
-def _megablox_gmm(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
-  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)[0]
+def _megablox_gmm(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
+  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)[0]
 
 
-def _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
+def _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
   gmm, _ = _megablox()
   rk, gk, ok = _gmm_operands(rhs, gs, off, ws, layer)
   with _kernel_scope(name):
@@ -1789,7 +1896,7 @@ def _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, kee
         group_offset=ok,
         interpret=interpret,
     )
-  return out, (lhs if keep is None else keep, rhs if ws is None else None, gs, off, ws)
+  return out, (lhs if keep is None else keep, rhs if ws is None else None, gs, off, ws, dw0)
 
 
 def _rhs_type(rhs, ws):
@@ -1798,10 +1905,11 @@ def _rhs_type(rhs, ws):
 
 
 def _megablox_gmm_bwd(name, tiling, interpret, layer, res, g, dw_in=None):
-  """ops._gmm_bwd: dlhs = gmm(g, rhs^T), drhs = tgmm(lhs^T, g) (+ dw_in,
-  inside the kernel: named_gmm's acc)."""
+  """ops._gmm_bwd: dlhs = gmm(g, rhs^T), drhs = tgmm(lhs^T, g) (+ the start,
+  inside the kernel: dw_in, named_gmm's acc; or dw0, its accumulator block --
+  never both, which named_gmm refuses)."""
   gmm, tgmm = _megablox()
-  lhs, rhs, gs, off, ws = res
+  lhs, rhs, gs, off, ws, dw0 = res
   lhs = _kept(lhs)
   shape, dtype = _rhs_type(rhs, ws)
   rk, gk, ok = _gmm_operands(rhs, gs, off, ws, layer)
@@ -1816,6 +1924,7 @@ def _megablox_gmm_bwd(name, tiling, interpret, layer, res, g, dw_in=None):
         transpose_rhs=True,
         interpret=interpret,
     )
+  start = dw_in if dw0 is None else dw0
   with _kernel_scope(name + "_dw"):
     dw = tgmm(
         lhs=lhs.swapaxes(0, 1),
@@ -1825,22 +1934,22 @@ def _megablox_gmm_bwd(name, tiling, interpret, layer, res, g, dw_in=None):
         tiling=tiling[-3:],
         group_offset=off,
         num_actual_groups=shape[0],
-        existing_out=dw_in,
+        existing_out=start,
         interpret=interpret,
     )
-  return dx, dw, None, None, None, None
+  return dx, dw, None, None, None, None, None
 
 
 _megablox_gmm.defvjp(_megablox_gmm_fwd, _megablox_gmm_bwd)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3))
-def _megablox_gmm_acc(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
-  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)[0], rhs
+def _megablox_gmm_acc(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
+  return _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)[0], rhs
 
 
-def _megablox_gmm_acc_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep):
-  out, res = _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep)
+def _megablox_gmm_acc_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0=None):
+  out, res = _megablox_gmm_fwd(name, tiling, interpret, layer, lhs, rhs, gs, off, ws, keep, dw0)
   return (out, rhs), res
 
 
@@ -2482,15 +2591,18 @@ def _shared_mlp(params, inputs, cfg: DeepSeekConfig, name="shared"):
 
 
 def cp_chunk(scfg: StageConfig):
-  """Which chunk of its sequence this device's row is under context
-  parallelism (0 without): its index on the 'expert' axis mod cp."""
-  return lax.axis_index(EP_AXIS) % scfg.cp if scfg.cp > 1 else 0
+  """Which chunk of their sequences this device's rows are under context
+  parallelism (0 without): its rank in its CP group, its index on the
+  'expert' axis mod cp (cp_group.rank)."""
+  return cp_group.rank(scfg)
 
 
 def cp_kv_context(scfg: StageConfig):
-  """attention.mla's kv_context under context parallelism: this row is chunk
-  r of its sequence (`cp_chunk`); the sequence's other cp - 1 chunks sit on
-  the neighbouring devices of its 'expert' ring.  Slots [chunk r+1, ...,
+  """attention.mla's kv_context under context parallelism: each of this
+  device's rows is chunk r of its sequence (`cp_chunk`); the sequence's
+  other cp - 1 chunks sit on the neighbouring devices of its 'expert' ring,
+  at the same row of each (ds_ep_pipeline.cp_rows), so the collectives below
+  move whole [rows, s, .] blocks and row j meets row j.  Slots [chunk r+1, ...,
   chunk r+cp-1 (mod cp), own chunk r] of kv latents and roped keys: one
   static causal mask with offset (cp - 1) x s then holds for every device --
   the own chunk causal, every other slot wholly visible -- and the keys'
@@ -2538,9 +2650,10 @@ def layer_fwd_counts(w, x, key, scfg: StageConfig, stacked=None, aux_seqs=0):
   local -> (output, its router's expert counts [E] over the EP group's
   tokens).
 
-  Under context parallelism (scfg.cp > 1) `x` is one row of seq / cp tokens,
-  chunk `cp_chunk` of its sequence: its positions start at that chunk's, and
-  attention reaches the sequence's other chunks (`cp_kv_context`).
+  Under context parallelism (scfg.cp > 1) `x` is this device's rows of
+  seq / cp tokens, each chunk `cp_chunk` of its sequence: their positions
+  start at that chunk's, and attention reaches the sequences' other chunks
+  (`cp_kv_context`).
   `stacked`: moe_experts'; `aux_seqs`: its aux loss rides the output
   (`_ring_moe`).
 
@@ -2704,7 +2817,33 @@ def split_layers(ws, xa, xb, keys, scfg: StageConfig, stacked=None):
   hand their weights on to mb1's (moe_experts pass_weights) outside the
   barriers, so in the backward mb0's dW kernels add into mb1's dW, and no
   barrier holds that dW.  `stacked`: the stacked expert weights `ws` were
-  taken from, layer l at index l (moe_experts').  -> (ya, yb)."""
+  taken from, layer l at index l (moe_experts').  -> (ya, yb).
+
+  The phases are a zipper of segments.  Each layer is a list of segments that
+  alternate the TensorCore's compute (T) and a collective (S), compute first
+  and a collective last -- [A (T), dispatch (S), experts (T), combine (S)] --
+  so the chunk's list, the layers' lists one after another, alternates too.
+  Slot k runs mb0's segment k, then mb1's segment k - 1: mb1 one segment
+  behind, every slot one half's collective beside the other half's compute.
+  ONE optimization barrier closes every slot but the chunk's first, over the
+  outputs its segments return, mb0's first; they replace the halves' values,
+  and what a segment keeps beyond its outputs (and the 'acc' hand-off) crosses
+  outside the barriers.  A combine leaves its layer's residual add, (combine +
+  shared) + h, to the head of the next slot (the last one's after the last
+  barrier).  So slots 4l + 1 .. 4l + 4 are P1 .. P4, and the chunk's T + 1
+  slots of T segments trace the phases above op for op.
+
+  Under context parallelism (scfg.cp > 1, the Qwen3.5 family) A is the
+  segments of `qwen_cp_mixer`, cut at the CP group's collectives: a Gated
+  DeltaNet layer [mix_pre, cp_state, mix_post, dispatch, experts, combine] (6
+  segments), a gated attention layer under ulysses [mix_pre, cp_qkv, attn,
+  cp_out, mix_post, ...] (8), under kv_gather [mix_pre, cp_kv, mix_post, ...]
+  (6) -- so each half's CP exchange, like its EP collectives, runs beside the
+  other half's compute, under its tag (cp_gdn_state/mb0, cp_ulysses_qkv/mb1,
+  ...).  Two pieces stay inside a slot of the other engine: the conv's halo,
+  a small collective-permute in mix_pre (cp_gdn_halo), and the chain's affine
+  applies, small matmuls in cp_state.  mb1's compute segments trace untied,
+  mix_post ties mb0's post-attention norm as A does."""
   bar = lax.optimization_barrier
   half = lambda i: contextlib.nullcontext() if i == 0 else _untied()
   acc = scfg.split_dw == "acc"
@@ -2746,20 +2885,70 @@ def split_layers(ws, xa, xb, keys, scfg: StageConfig, stacked=None):
   # (split = batch_split and n > 0).  A direct call with none gets its two halves back.
   if not n:
     return xa, xb
-  ha, hna, sa = attn(0, ws[0], xa)
-  for l in range(n):
-    w, (ka, kb) = ws[l], keys[l]
-    (ga, gsa), (hb, hnb, sb) = bar((dispatch(0, hna, sa), attn(1, w, xb)))
-    ea_sha, passed = experts(0, l, ga, gsa, ka, hna)
-    (ea, sha), (gb, gsb) = bar((ea_sha, dispatch(1, hnb, sb)))
-    ca, (eb, shb) = bar((combine(0, ea), experts(1, l, gb, gsb, kb, hnb, passed)[0]))
-    xa = (ca + sha) + ha
-    if l + 1 < n:
-      (ha, hna, sa), cb = bar((attn(0, ws[l + 1], xa), combine(1, eb)))
-    else:
-      cb = bar(combine(1, eb))
-    xb = (cb + shb) + hb
-  return xa, xb
+  if scfg.cp > 1 and not is_qwen(scfg.model):  # (StageConfig refuses DeepSeek-V3's batch split at cp > 1)
+    raise NotImplementedError(f"cp={scfg.cp}: DeepSeek-V3's batch split runs without context parallelism")
+  halves = ({"x": xa}, {"x": xb})  # each half's values: its layer input x, then what its segments hand on
+  handoff = {}  # layer -> mb0's handed-on expert weights under 'acc' (outside every barrier)
+
+  def segments(i, l):
+    """Half i's segments of layer l: [(engine, run)], run() -> (the outputs its slot's barrier takes, put(those)
+    storing them among the half's values)."""
+    w, s = ws[l], halves[i]
+
+    def mix():
+      return attn(i, w, s["x"]), lambda o: s.update(h=o[0], hn=o[1], scores=o[2])
+
+    def cp_mix(engine, segment, first, last):
+      """A segment of qwen_cp_mixer's list (A under context parallelism): its compute under the half's ties, mix_post's
+      outputs with the router's scores, as A's."""
+
+      def run():
+        with half(i) if engine == "T" else contextlib.nullcontext():
+          o = segment(s["x"], None if first else s["mixed"])
+          if last:
+            o = (*o, moe_scores(routed_tree(w, scfg), o[1], scfg))
+            return o, lambda o: s.update(h=o[0], hn=o[1], scores=o[2])
+        return o, lambda o: s.update(mixed=o)
+
+      return engine, run
+
+    def disp():
+      return dispatch(i, s["hn"], s["scores"]), lambda o: s.update(xg=o[0], sg=o[1])
+
+    def exp():
+      if i == 0:
+        out, handoff[l] = experts(0, l, s["xg"], s["sg"], keys[l][0], s["hn"])
+      else:
+        out = experts(1, l, s["xg"], s["sg"], keys[l][1], s["hn"], handoff.pop(l))[0]
+      return out, lambda o: s.update(routed=o[0], shared=o[1])
+
+    def comb():
+      return combine(i, s["routed"]), lambda o: s.update(c=o, add=True)
+
+    moe = [("S", disp), ("T", exp), ("S", comb)]
+    if scfg.cp == 1:
+      return [("T", mix)] + moe
+    mixer = qwen_cp_mixer(w, scfg, f"mb{i}")
+    return [cp_mix(e, f, j == 0, j == len(mixer) - 1) for j, (e, _, f) in enumerate(mixer)] + moe
+
+  segs = [[seg for l in range(n) for seg in segments(i, l)] for i in (0, 1)]
+  T = len(segs[0])
+  engines = [e for e, _ in segs[0]]
+  if engines != ["T", "S"] * (T // 2):
+    raise ValueError(f"split_layers: a chunk's segments alternate compute (T) and a collective (S), not {engines}")
+  for k in range(T + 1):
+    for s in halves:  # the residual add of a combine the last barrier closed
+      if s.pop("add", False):
+        s["x"] = (s["c"] + s["shared"]) + s["h"]
+    outs, puts = zip(*(run() for _, run in ([segs[0][k]] if k < T else []) + ([segs[1][k - 1]] if k else [])))
+    if k:  # every slot but the chunk's first closes with one barrier
+      outs = bar(outs) if len(outs) > 1 else (bar(outs[0]),)
+    for put, o in zip(puts, outs):
+      put(o)
+  for s in halves:
+    if s.pop("add", False):
+      s["x"] = (s["c"] + s["shared"]) + s["h"]
+  return halves[0]["x"], halves[1]["x"]
 
 
 def qwen_mixer_part(w, x, scfg: StageConfig):
@@ -2775,8 +2964,20 @@ def qwen_mixer_part(w, x, scfg: StageConfig):
   bf16's in a bf16 compute dtype, where the packed rule's fp32 differences round
   to other bf16 values and, with fp32 weights, the packed conv keeps the fp32
   kernel this one rounds to bf16.  So the parity protocol runs MaxText's
-  trainer with packing=false (maxtext_parity's docstring)."""
+  trainer with packing=false (maxtext_parity's docstring).  Under context
+  parallelism (scfg.cp > 1) x is this device's rows, each its rank's chunk of a
+  sequence (`cp_chunk`), the CP group's ranks holding the rest (cp_group, under
+  scfg's cp_collectives): the gated attention runs qwen35.attention_cp's layer
+  (scfg.cp_attn) at the rows' tokens' positions in their sequences,
+  cp_chunk x S + 0 .. S - 1, and the Gated DeltaNet qwen35.gdn_cp's, its conv's
+  halo and recurrent state from the group's earlier ranks -- `qwen_cp_mixer`'s
+  segments, run in a row."""
   cfg = scfg.model
+  if scfg.cp > 1:
+    out = None
+    for _, _, segment in qwen_cp_mixer(w, scfg):
+      out = segment(x, out)
+    return out
   b, S, _ = x.shape
   hx = q_layers.rms_norm(w["input_layernorm"], x, cfg)
   if "attn" in w:
@@ -2788,6 +2989,89 @@ def qwen_mixer_part(w, x, scfg: StageConfig):
   hn = q_layers.rms_norm(w["post_attention_layernorm"], h, cfg)
   hn = _tie("hn", hn)  # prefetch pins (an identity unless a pinned forward traces)
   return h, hn
+
+
+def qwen_cp_mixer(w, scfg: StageConfig, tag=None, kept=None):
+  """`qwen_mixer_part` of a Qwen3.5-family layer under context parallelism (scfg.cp > 1), cut where its CP group's
+  collectives run, into segments that alternate the TensorCore's compute (T) and a collective of the group (S),
+  compute first and last -> [(engine, name, segment)]:
+
+      Gated DeltaNet            mix_pre (T) | cp_state (S) | mix_post (T)
+      gated attention, ulysses  mix_pre (T) | cp_qkv (S) | attn (T) | cp_out (S) | mix_post (T)
+      gated attention, kv_gather  mix_pre (T) | cp_kv (S) | mix_post (T)
+
+  mix_pre: the input norm, then the Gated DeltaNet's projections, its conv with the halo from the rank before (a
+  small collective inside, cp_gdn_halo), its delta rule's factors and their fold (qwen35.gdn_cp.gdn_pre) -> (A, B);
+  or the gated attention's query, key and value at the rows' tokens' positions in their sequences, cp_chunk x S + 0
+  .. S - 1, normed and roped (attention.attention_pre) -> (q, k, v).  cp_state: the state chain (gdn_cp.chain, its
+  affine applies inside) -> h_in.  cp_qkv / attn / cp_out: ulysses' head exchange, the kernel on a rank's heads of the
+  whole sequences, the exchange back (attention_cp).  cp_kv: the earlier ranks' keys and values (attention_cp.gather_kv)
+  -> (q, keys, values, their segment ids).  mix_post: the replay from h_in and the gated norm and out_proj
+  (gdn_cp.gdn_post), or the gate and out projection (attention.attention_post; under kv_gather the kernel first); then
+  the residual h and the post-attention norm hn, tied for the prefetch pins -> (h, hn), qwen_mixer_part's.
+
+  segment(x, prev): the layer's input x [R, L, E] and the segment before's outputs (None for mix_pre) -> its outputs.
+  What a segment leaves for a later one beyond its outputs -- the Gated DeltaNet's factors and gate z, the attention's
+  gate -- the list keeps itself, so a list serves one pass of the layer (one batch-split half: split_layers zips two).
+  `tag`: the half beneath the collectives' scopes (mb0 / mb1).  `kept`: the dict those go in ('rule', 'gate',
+  'offset'; default a list's own)."""
+  cfg = scfg.model
+  kept = {} if kept is None else kept
+
+  def into(x):
+    return q_layers.rms_norm(w["input_layernorm"], x, cfg)
+
+  def out(x, a):
+    h = x + a
+    hn = q_layers.rms_norm(w["post_attention_layernorm"], h, cfg)
+    return h, _tie("hn", hn)  # prefetch pins (an identity unless a pinned forward traces)
+
+  if "attn" not in w:
+
+    def gdn_pre(x, _):
+      (A, B), kept["rule"] = q_gdn_cp.gdn_pre(w["gdn"], into(x), cfg, scfg, tag=tag)
+      return A, B
+
+    def gdn_post(x, h_in):
+      return out(x, q_gdn_cp.gdn_post(w["gdn"], kept["rule"], h_in, cfg))
+
+    return [
+        ("T", "mix_pre", gdn_pre),
+        ("S", "cp_state", lambda x, ab: q_gdn_cp.chain(*ab, scfg, tag=tag)),
+        ("T", "mix_post", gdn_post),
+    ]
+  wa = w["attn"]
+
+  def attn_pre(x, _):
+    b, S, _ = x.shape
+    hx = into(x)
+    positions = jnp.broadcast_to(cp_chunk(scfg) * S + jnp.arange(S, dtype=jnp.int32), (b, S))
+    q, k, v, kept["gate"] = q_attention.attention_pre(wa, hx, positions, cfg)
+    return q, k, v
+
+  def attn_post(x, o):
+    return out(x, q_attention.attention_post(wa, o, kept["gate"], cfg))
+
+  if scfg.cp_attn == "ulysses":
+    return [
+        ("T", "mix_pre", attn_pre),
+        ("S", "cp_qkv", lambda x, qkv: q_attention_cp.exchange_qkv(*qkv, scfg, tag=tag)),
+        ("T", "attn", lambda x, qkv: q_attention_cp.ulysses_kernel(*qkv, cfg, scfg)),
+        ("S", "cp_out", lambda x, o: q_attention_cp.exchange_out(o, scfg, tag=tag)),
+        ("T", "mix_post", attn_post),
+    ]
+  if scfg.cp_attn != "kv_gather":
+    raise ValueError(f"cp_attn must be one of {q_attention_cp.SCHEMES} at cp={scfg.cp}, got {scfg.cp_attn!r}")
+
+  def cp_kv(x, qkv):
+    q, k, v = qkv
+    keys, values, kv_segment_ids, kept["offset"] = q_attention_cp.gather_kv(k, v, scfg, tag=tag)
+    return q, keys, values, kv_segment_ids
+
+  def kv_post(x, gathered):
+    return attn_post(x, q_attention_cp.kv_gather_kernel(*gathered, kept["offset"], cfg))
+
+  return [("T", "mix_pre", attn_pre), ("S", "cp_kv", cp_kv), ("T", "mix_post", kv_post)]
 
 
 def embed(w, tokens, scfg: StageConfig):
@@ -3598,6 +3882,7 @@ class ChunkPrograms:
         raise ValueError(
             f"batch_split runs each device's rows as two halves: a microbatch of {mbs} rows over "
             f"{n_dev} devices is {mbs / n_dev:g} a device, want an even number"
+            + (f" (cp={scfg.cp}: a row a chunk of seq / cp tokens, cp rows a sequence)" if scfg.cp > 1 else "")
         )
     n_res = (1 if ch.first else 0) if self.split else max(0, self.nd + self.n - (0 if ch.first else 1))
     self.n_res = n_res
@@ -3781,7 +4066,8 @@ class ChunkPrograms:
       def new_acc(dw):
         return jax.tree.map(lambda d: lift(d.dense(acc_dt) if isinstance(d, TableRows) else d).astype(acc_dt), dw)
 
-    # In-place dW accumulation (gmm_impl 'tokamax', `_DW0`): a backward that
+    # In-place dW accumulation (gmm_impl 'tokamax', or 'megablox' under
+    # StageConfig.megablox_inplace; `_DW0`): a backward that
     # accumulates hands the accumulator's routed-expert blocks to the layers'
     # grouped matmuls, whose dW kernels add into them -- so those leaves of its
     # dW already hold the accumulator's value and are not added again.  Where
@@ -3795,9 +4081,10 @@ class ChunkPrograms:
     # aliased outputs land on views into the stack, inf / garbage even without
     # donation (gpu_port_test.InplaceDwStacked holds the minimal case and pins the guard).
     saved_chunk = scfg.save_residuals and not ch.last
+    # gmm_impl 'megablox' (StageConfig.megablox_inplace): tgmm's existing_out, the accumulator's dtype only
+    megablox_inplace = scfg.megablox_inplace
     inplace_dw = (
-        scfg.gmm_impl == "tokamax"
-        and scfg.inplace_dw
+        (scfg.gmm_impl == "tokamax" and scfg.inplace_dw or megablox_inplace)
         and scfg.shard_mode == "auto"
         and (bool(ch.kinds) or self.n == 1)
         and scfg.grad_reduce == "step"
@@ -3806,7 +4093,8 @@ class ChunkPrograms:
         and (
             jnp.dtype(acc_dt) == jnp.dtype(cfg.dtype)
             or (
-                scfg.inplace_dw_any_dtype
+                not megablox_inplace
+                and scfg.inplace_dw_any_dtype
                 and not stacked_reads
                 and not ch.last
                 and (not self.split or scfg.split_dw == "acc")
@@ -6084,7 +6372,7 @@ def pin_windows(scfg: StageConfig, ch: ChunkSpec, tokens, model=PIN_MODEL, seq=N
   router's TopK (until 'xs') and the expert gmms (until 'y'), estimated with
   `model` (PinModel).  `seq`: the sequence length -- a device's tokens are
   rows of seq / cp, each attending within its own sequence -- by default
-  tokens x cp (one row a device)."""
+  tokens x cp, as if the device held one row (the pipeline passes its own)."""
   cfg, t = scfg.model, tokens
   if is_qwen(cfg):
     raise ValueError(
