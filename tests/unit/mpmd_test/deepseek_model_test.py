@@ -33,15 +33,19 @@ monolith).  This file pins:
     rules typing results from their primals' avals.
   * QueryProjectionTest: `q_lora_rank == 0` is MaxText's plain query
     projection, and the queries reach the loss.
+  * ScanLayersTest: `scan_layers=False` checkpoints every layer and gives
+    the scanned model's loss and gradients.
   * InitTest: `init.init_params` builds `model.param_avals`' tree, norm
     scales at one.
 
-A few seconds on 4 fake CPU devices, nothing compiled but small programs:
+About 15 s on one CPU core with 4 fake CPU devices, the largest programs the gradients of two- and four-layer
+models (ScanLayersTest's eight-layer check is scheduled_only):
     JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \\
         python3 -m pytest tests/unit/mpmd_test/deepseek_model_test.py
 """
 
 import ast
+import dataclasses
 import inspect
 import os
 import re
@@ -51,6 +55,7 @@ import unittest
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
 from maxtext.experimental.mpmd.jax import sharding_mode as mode
@@ -63,6 +68,11 @@ from maxtext.experimental.mpmd.jax.deepseek import moe as ds_moe
 from maxtext.experimental.mpmd.jax.deepseek import rope as ds_rope
 from maxtext.experimental.mpmd.jax.deepseek import train as ds_train
 from maxtext.experimental.mpmd.jax.deepseek.config import (SHARED_LAYER_FIELDS, DeepSeekConfig, SharedLayerConfig)
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_deepseek_model_test")
 
 GB, SEQ = 8, 32
 
@@ -456,6 +466,34 @@ class CallSiteTest(unittest.TestCase):
 
 
 # ------------------------------------------------------ query projection
+def host_params(avals, seed=0):
+  """`init.init_params`' distribution for the tree `avals` -- normal / sqrt(fan_in) (`init._fan_in`), norm scales at
+  one, biases and empty leaves at zero -- drawn on the host from numpy's generator: no init program to compile, where
+  init's takes over a second on a CPU core.  Numpy arrays, which jit takes as they are."""
+  rng = np.random.default_rng(seed)
+
+  def leaf(path, a):
+    keys, shape = ds_init._dict_path(path), tuple(a.shape)
+    name = keys[-1] if keys else ""
+    if not np.prod(shape) or name == "bias":
+      v = np.zeros(shape)
+    elif name == "scale":
+      v = np.ones(shape)
+    else:
+      v = rng.standard_normal(shape) * ds_init._fan_in(keys, shape) ** -0.5
+    return v.astype(a.dtype)
+
+  return jax.tree_util.tree_map_with_path(leaf, avals)
+
+
+def model_loss(cfg):
+  """`train.compute_loss` of `cfg`'s model as a function of its parameters: the router biases at zero (drawn on the
+  host) and `train.synthetic_batch`'s batch."""
+  aux = jax.tree.map(lambda a: np.zeros(a.shape, a.dtype), ds_model.aux_avals(cfg))
+  batch = ds_train.synthetic_batch(cfg.vocab_size, GB, SEQ)
+  return lambda p: ds_train.compute_loss(p, aux, batch, cfg, ds_train.TrainConfig())[0]
+
+
 class QueryProjectionTest(unittest.TestCase):
   """`q_lora_rank == 0` is MaxText's plain `query` projection, not rank-0 LoRA.
 
@@ -476,12 +514,15 @@ class QueryProjectionTest(unittest.TestCase):
     )
 
   def test_queries_reach_the_loss(self):
-    for rank in (0, 16):
-      cfg = _config(q_lora_rank=rank)
-      params = ds_init.init_params(ds_model.param_avals(cfg), jax.random.key(5))
-      aux = jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), ds_model.aux_avals(cfg))
-      batch = ds_train.synthetic_batch(cfg.vocab_size, GB, SEQ)
-      g = jax.grad(lambda p: ds_train.compute_loss(p, aux, batch, cfg, ds_train.TrainConfig())[0])(params)
+    """A dense layer under a MoE one, so the dense layer's queries reach the loss through the MoE layer, as in the
+    full model.  The weights drawn on the host (host_params), and both ranks' gradients one jitted program, which
+    pays a compile's fixed cost once (3.1 s to compile and run on a CPU core, against 4.9 for a program a rank)."""
+    ranks = (0, 16)
+    cfgs = [_config(q_lora_rank=rank, num_decoder_layers=2, first_num_dense_layers=1) for rank in ranks]
+    grads = jax.jit(lambda *ps: [jax.grad(model_loss(c))(p) for c, p in zip(cfgs, ps)])(
+        *(host_params(ds_model.param_avals(c), 5) for c in cfgs)
+    )
+    for rank, g in zip(ranks, grads):
       att = g["decoder"]["dense_layers"]["self_attention"]
       key = "query" if rank == 0 else "wq_b"
       self.assertGreater(float(jnp.max(jnp.abs(att[key]["kernel"]))), 0.0, f"rank {rank}: no gradient reaches {key}")
@@ -492,15 +533,9 @@ class ScanLayersTest(unittest.TestCase):
   """scan_layers=False is the same model: each layer still runs under jax.checkpoint with the remat policy (as
   MaxText remats its unscanned layers), and the loss and every gradient match the scanned stack's."""
 
-  def _setup(self, scan):
-    cfg = _config(scan_layers=scan)
-    params = ds_init.init_params(ds_model.param_avals(cfg), jax.random.key(5))
-    aux = jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), ds_model.aux_avals(cfg))
-    batch = ds_train.synthetic_batch(cfg.vocab_size, GB, SEQ)
-    return cfg, params, lambda p: ds_train.compute_loss(p, aux, batch, cfg, ds_train.TrainConfig())[0]
-
   def test_unscanned_layers_are_checkpointed(self):
-    cfg, params, loss = self._setup(False)
+    """Traced on the parameters' avals: nothing drawn, nothing compiled."""
+    cfg = _config(scan_layers=False)
 
     def checkpoints(jaxpr):  # the outermost checkpoint equations, through every other nested jaxpr
       for e in jaxpr.eqns:
@@ -511,14 +546,30 @@ class ScanLayersTest(unittest.TestCase):
             for sub in _as_jaxprs(p):
               yield from checkpoints(sub)
 
-    found = list(checkpoints(jax.make_jaxpr(loss)(params).jaxpr))
+    found = list(checkpoints(jax.make_jaxpr(model_loss(cfg))(ds_model.param_avals(cfg)).jaxpr))
     self.assertEqual(len(found), cfg.num_decoder_layers)
     self.assertTrue(all(e.params["prevent_cse"] for e in found))
 
   def test_unscanned_matches_scanned(self):
-    _, params, loss_s = self._setup(True)
-    _, _, loss_u = self._setup(False)
-    (ls, gs), (lu, gu) = (jax.jit(jax.value_and_grad(f))(params) for f in (loss_s, loss_u))
+    """Two dense layers and two MoE layers: each stack scanned over two, the fewest that tell its layers apart.  The
+    every-PR check of test_unscanned_matches_scanned_eight_layers (scheduled_only: the file's full config, half as
+    long again on a CPU core)."""
+    self.check_scan(num_decoder_layers=4, first_num_dense_layers=2)
+
+  # PR-time cover: test_unscanned_matches_scanned (the same check on two layers a stack)
+  @pytest.mark.scheduled_only
+  def test_unscanned_matches_scanned_eight_layers(self):
+    """test_unscanned_matches_scanned on the file's config: two dense layers and six MoE layers."""
+    self.check_scan()
+
+  def check_scan(self, **cfg_kw):
+    """The loss and every gradient of the unscanned model within 1e-6 / 1e-5 of the scanned one's, on `_config(
+    **cfg_kw)`'s layers: one host draw (host_params) for both, and both computed by one jitted program, which pays a
+    compile's fixed cost once."""
+    cfg = _config(**cfg_kw)
+    params = host_params(ds_model.param_avals(cfg), 5)  # the same tree either way: the layers stacked at axis 0
+    loss_s, loss_u = (model_loss(dataclasses.replace(cfg, scan_layers=scan)) for scan in (True, False))
+    (ls, gs), (lu, gu) = jax.jit(lambda p: [jax.value_and_grad(f)(p) for f in (loss_s, loss_u)])(params)
     self.assertLess(_relerr(lu, ls), 1e-6)
     for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(gu), jax.tree.leaves(gs)):
       self.assertLess(_relerr(a, b), 1e-5, jax.tree_util.keystr(path))
@@ -526,19 +577,22 @@ class ScanLayersTest(unittest.TestCase):
 
 # ------------------------------------------------------------------- init
 class InitTest(unittest.TestCase):
+  """`init.init_params` of the file's config, drawn once for the class: its program compiles for over a second on a
+  CPU core, and neither test changes what it drew."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.avals = ds_model.param_avals(_config())
+    cls.params = ds_init.init_params(cls.avals, jax.random.key(3))
 
   def test_matches_the_avals(self):
-    cfg = _config()
-    avals = ds_model.param_avals(cfg)
-    p = ds_init.init_params(avals, jax.random.key(3))
-    self.assertEqual(jax.tree.structure(p), jax.tree.structure(avals))
-    for got, want in zip(jax.tree.leaves(p), jax.tree.leaves(avals)):
+    self.assertEqual(jax.tree.structure(self.params), jax.tree.structure(self.avals))
+    for got, want in zip(jax.tree.leaves(self.params), jax.tree.leaves(self.avals)):
       self.assertEqual(got.shape, want.shape)
       self.assertEqual(got.dtype, want.dtype)
 
   def test_norm_scales_start_at_one(self):
-    p = ds_init.init_params(ds_model.param_avals(_config()), jax.random.key(3))
-    scale = p["decoder"]["decoder_norm"]["scale"]
+    scale = self.params["decoder"]["decoder_norm"]["scale"]
     self.assertEqual(_relerr(scale, np.ones_like(scale)), 0.0)
 
 

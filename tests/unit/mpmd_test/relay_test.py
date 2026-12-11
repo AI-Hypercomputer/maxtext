@@ -76,11 +76,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
+import pytest
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
 # the channel tests' stages and fake hosts: AXES / ACT / AVAL, mesh(), FakeDevice, fake_mesh()
 from tests.unit.mpmd_test.transfer_channels_test import ACT, AVAL, AXES, FakeDevice, fake_mesh, mesh
 from maxtext.experimental.mpmd.jax.transfer import RelayError, RelayTimeoutError, ShardingMismatchError
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_relay_test")
 
 
 class FakeKV:
@@ -409,9 +415,9 @@ class RoundTripTest(Loopback):
     )
     with self.assertRaisesRegex(
         RelayTimeoutError,
-        rf"{half} of {self.n} shards in after 0\.5 s, waiting on process 2 \({shards(self.n - half)}\)$",
+        rf"{half} of {self.n} shards in after 0\.2 s, waiting on process 2 \({shards(self.n - half)}\)$",
     ):
-      f.result(timeout=0.5)
+      f.result(timeout=0.2)  # process 2 has sent nothing yet: any timeout runs out
     s2.send_flat([x])
     np.testing.assert_array_equal(np.asarray(f.result()), want)
 
@@ -736,10 +742,13 @@ class FailureTest(Loopback):
   def test_peer_that_stopped_reading(self):
     """A peer that accepts the streams but never drains them (hung): a
     writer gives up after MPMD_RELAY_TIMEOUT without progress (SO_SNDTIMEO;
-    here 1 s, and 64 KiB socket buffers so that a 4 MiB send cannot hide in
-    them), and the next send says why."""
+    here 0.5 s, and 64 KiB socket buffers so that a 4 MiB send cannot hide in
+    them), and the next send says why.  (A send the kernel takes a part of
+    starts the timeout again: at 1 s this took 3.  It bounds the connect's
+    retries, the read of the peer's address from the KV store and the HELLO
+    as well, which a loaded CI runner can be slow at: 0.5 s, not less.)"""
     self.hung_peer(1)
-    c = self.context(0, timeout_s=1, sockbuf_mb=1 / 16)
+    c = self.context(0, timeout_s=0.5, sockbuf_mb=1 / 16)
     aval = jax.ShapeDtypeStruct((64, 128, 128), jnp.float32)
     with mock.patch.object(transfer, "relay_routes", lambda *_: ({1: list(range(self.n))}, {})):
       s = transfer.RelayChannel(aval, self.src, self.dst, c, 3, name="s0->s1")
@@ -749,7 +758,7 @@ class FailureTest(Loopback):
     while c._send_err is None and time.monotonic() < deadline:
       time.sleep(0.05)
     with self.assertRaisesRegex(
-        RelayError, r"relay to process 1: no progress in 1 s \(MPMD_RELAY_TIMEOUT\): " "the peer stopped reading"
+        RelayError, r"relay to process 1: no progress in 0\.5 s \(MPMD_RELAY_TIMEOUT\): " "the peer stopped reading"
     ):
       s.send_flat([x])
 
@@ -1091,8 +1100,9 @@ class FailureTest(Loopback):
     accepted: the reader is started before close() can find it.  (It used to
     be registered first and started after the lock was let go, so close()
     could try to join a thread not yet started -- it raised, and left the
-    listener running.)"""
-    s, r = self.pair()
+    listener running.)  One stream: one reader held back 0.5 s, the window
+    close() runs in."""
+    s, r = self.pair(kw0={"streams": 1}, kw1={"streams": 1})
     real_start, starting = threading.Thread.start, threading.Event()
 
     def slow_start(t):
@@ -1115,8 +1125,9 @@ class FailureTest(Loopback):
     """close() while a peer's stager is starting the writers of the streams
     it just opened: close() warns and never raises.  (A writer used to be
     listed before it was started, so close() could try to join a thread not
-    yet started -- it raised, and left the listener running.)"""
-    s, _ = self.pair()
+    yet started -- it raised, and left the listener running.)  One stream:
+    one writer held back 0.5 s, the window close() runs in."""
+    s, _ = self.pair(kw0={"streams": 1}, kw1={"streams": 1})
     real_start, starting = threading.Thread.start, threading.Event()
 
     def slow_start(t):
@@ -1135,9 +1146,10 @@ class FailureTest(Loopback):
 
   def test_close_shuts_the_streams_of_a_peer_that_stopped_reading(self):
     """A peer that accepted the streams but stopped reading: close() gives up
-    on it at its deadline and shuts its streams, so that the stager and the
-    writers end at once and the peer sees the streams end -- not after
-    MPMD_RELAY_TIMEOUT (SO_SNDTIMEO), here 60 s, with their buffers held."""
+    on it at its deadline (here 0.25 s) and shuts its streams, so that the
+    stager and the writers end at once and the peer sees the streams end --
+    not after MPMD_RELAY_TIMEOUT (SO_SNDTIMEO), here 60 s, with their buffers
+    held."""
     _, held = self.hung_peer(1)
     c = self.context(0, sockbuf_mb=1 / 16)
     aval = jax.ShapeDtypeStruct((64, 128, 128), jnp.float32)
@@ -1149,7 +1161,7 @@ class FailureTest(Loopback):
       time.sleep(0.05)
     t0 = time.monotonic()
     with testing.assert_warns_regex(self, RuntimeWarning, r"sends to process\(es\) \[1\] not all written"):
-      c.close(timeout_s=1)
+      c.close(timeout_s=0.25)
     self.assertLess(time.monotonic() - t0, 10)
     wait_for_threads(self, "relay-stage-p1", "relay-write-p1-")
     for conn, _ in held:  # the peer sees both streams end

@@ -22,7 +22,6 @@ the whole sequence, output and gradients; and a pipeline of cp=2 / cp=4 microbat
 sequences on the same tokens (cp=1 at fewer, longer microbatches), in fp32.
 """
 
-import concurrent.futures
 import dataclasses
 import functools
 import unittest
@@ -41,6 +40,7 @@ from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig
 from maxtext.experimental.mpmd.jax import ds_ep
 from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
 from maxtext.experimental.mpmd.jax import testing
+
 
 try:
   import tokamax
@@ -83,15 +83,14 @@ def attn_cfg(kernel, seq=SEQ):
 
 
 def mla_params(cfg, seed=0):
-  shapes = ds_ep.layer_shapes(cfg)["self_attention"]
-  keys = iter(jax.random.split(jax.random.key(seed), 16))
+  """The attention's weights, drawn on the host from numpy's generator (as jax.random draws, each leaf shape compiled
+  a program): the norm scales 1 + 0.1 N(0, 1), every kernel N(0, 1) / sqrt(its first dim)."""
+  rng = np.random.default_rng(seed)
   out = {}
-  for name, leaf in shapes.items():
+  for name, leaf in ds_ep.layer_shapes(cfg)["self_attention"].items():
     k, shape = next(iter(leaf.items()))
-    if k == "scale":
-      out[name] = {k: 1.0 + 0.1 * jax.random.normal(next(keys), shape, jnp.float32)}
-    else:
-      out[name] = {k: jax.random.normal(next(keys), shape, jnp.float32) * (shape[0] ** -0.5)}
+    draw = rng.standard_normal(shape)
+    out[name] = {k: (1.0 + 0.1 * draw if k == "scale" else draw * shape[0] ** -0.5).astype(np.float32)}
   return out
 
 
@@ -125,6 +124,41 @@ def _whole_out_and_grads(w, x, seg, probe, freqs, cfg):
   return _out_and_grads(whole, w, x, seg, probe)
 
 
+@functools.cache
+def _chunked_out_and_grads(cp, ep, kernel, seq, has_segments):
+  """_out_and_grads of attention.mla with ds_ep.cp_kv_context over the sequences x [ep // cp, seq, D], each cut into
+  cp chunks on cp devices of an 'expert' axis of ep, one row a device, jitted: one program a layout, kernel and kind
+  of segment ids (none or some), which the checks of it share -- the weights, inputs and ids are its arguments."""
+  cfg = attn_cfg(kernel, seq)
+  scfg = ds_ep.StageConfig(
+      model=cfg,
+      fsdp=1,
+      ep=ep,
+      wi_tiling=(128,) * 9,
+      wo_tiling=(128,) * 9,
+      gmm_impl="ragged_dot",
+      use_ragged_sort=False,
+      fsdp_collectives="xla",
+      cp=cp,
+  )
+  b, s = ep // cp, seq // cp  # sequences: one row a device
+  freqs = rope.freqs_cis_for(cfg, seq)
+  mesh = Mesh(np.array(jax.devices()[:ep]).reshape(1, ep), ds_ep.FE)
+
+  def local(w, x, seg):  # x: this device's row, [1, s, D]; seg its ids, [1, s]
+    pos = ds_ep.cp_chunk(scfg) * s + jnp.arange(s, dtype=jnp.int32)[None]
+    return attention.mla(w, x, pos, seg, freqs, cfg, kv_context=ds_ep.cp_kv_context(scfg))
+
+  sspec = P(ds_ep.FE) if has_segments else None
+  sharded = jax.shard_map(local, mesh=mesh, in_specs=(P(), P(ds_ep.FE), sspec), out_specs=P(ds_ep.FE), check_vma=False)
+
+  def chunked(w, x, seg):  # [b, seq, D] -> rows [b * cp, s, D] (chunk-major per sequence)
+    put = lambda a: jax.device_put(a.reshape(b * cp, s, *a.shape[2:]), NamedSharding(mesh, P(ds_ep.FE)))
+    return sharded(w, put(x), None if seg is None else put(seg)).reshape(b, seq, D)
+
+  return jax.jit(functools.partial(_out_and_grads, chunked))
+
+
 @testing.needs_devices(4)
 class CPAttention(unittest.TestCase):
   """attention.mla with ds_ep.cp_kv_context on cp devices of an 'expert' axis (each holding one chunk of every
@@ -135,21 +169,9 @@ class CPAttention(unittest.TestCase):
     (no ids: the chunk mask is the keys' ids alone) or 'packed' (documents of 96 tokens, numbered on from 1 and
     starting at another offset in each sequence, so some cross a chunk boundary)."""
     cfg = attn_cfg(kernel, SEQ)
-    scfg = ds_ep.StageConfig(
-        model=cfg,
-        fsdp=1,
-        ep=ep,
-        wi_tiling=(128,) * 9,
-        wo_tiling=(128,) * 9,
-        gmm_impl="ragged_dot",
-        use_ragged_sort=False,
-        fsdp_collectives="xla",
-        cp=cp,
-    )
     B = ep // cp  # sequences: one row a device
     w = mla_params(cfg)
-    x = jax.random.normal(jax.random.key(1), (B, SEQ, D), jnp.float32)
-    probe = jax.random.normal(jax.random.key(2), (B, SEQ, D), jnp.float32)
+    x, probe = (np.random.default_rng(seed).standard_normal((B, SEQ, D)).astype(np.float32) for seed in (1, 2))
     freqs = rope.freqs_cis_for(cfg, SEQ)
     seg = {  # built in numpy: as jnp ops, each compiled on its own at every new shape
         "ones": np.ones((B, SEQ), np.int32),
@@ -157,30 +179,8 @@ class CPAttention(unittest.TestCase):
         "packed": 1 + (np.arange(SEQ, dtype=np.int32)[None] + 40 * np.arange(B, dtype=np.int32)[:, None]) // 96,
     }[segments]
     seg = None if seg is None else jnp.asarray(seg)
-
-    mesh = Mesh(np.array(jax.devices()[:ep]).reshape(1, ep), ds_ep.FE)
-    s = SEQ // cp
-
-    def local(w, x, seg):  # x: this device's row, [1, s, D]; seg its ids, [1, s]
-      pos = ds_ep.cp_chunk(scfg) * s + jnp.arange(s, dtype=jnp.int32)[None]
-      return attention.mla(w, x, pos, seg, freqs, cfg, kv_context=ds_ep.cp_kv_context(scfg))
-
-    wspec = jax.tree.map(lambda _: P(), w)
-    sspec = None if seg is None else P(ds_ep.FE)
-    sharded = jax.shard_map(
-        local, mesh=mesh, in_specs=(wspec, P(ds_ep.FE), sspec), out_specs=P(ds_ep.FE), check_vma=False
-    )
-
-    def chunked(w, x, seg):  # [B, SEQ, D] -> rows [B * cp, s, D] (chunk-major per sequence)
-      put = lambda a: jax.device_put(a.reshape(B * cp, s, *a.shape[2:]), NamedSharding(mesh, P(ds_ep.FE)))
-      return sharded(w, put(x), None if seg is None else put(seg)).reshape(B, SEQ, D)
-
-    # the chunks' program compiles in a thread while the whole sequences' traces, compiles and runs in this one (XLA
-    # compiles release the GIL; tracing stays in this thread)
-    with concurrent.futures.ThreadPoolExecutor(1) as pool:
-      chunks = pool.submit(jax.jit(functools.partial(_out_and_grads, chunked)).lower(w, x, seg, probe).compile)
-      want, gw_want, gx_want = _whole_out_and_grads(w, x, seg, probe, freqs, cfg)
-      got, gw_got, gx_got = chunks.result()(w, x, seg, probe)
+    want, gw_want, gx_want = _whole_out_and_grads(w, x, seg, probe, freqs, cfg)
+    got, gw_got, gx_got = _chunked_out_and_grads(cp, ep, kernel, SEQ, seg is not None)(w, x, seg, probe)
     errs = {"out": _rel(got, want), "dx": _rel(gx_got, gx_want)}
     for (path, a), b in zip(jax.tree_util.tree_flatten_with_path(gw_got)[0], jax.tree.leaves(gw_want)):
       errs["d" + jax.tree_util.keystr(path)] = _rel(a, b)
@@ -197,37 +197,60 @@ class CPAttention(unittest.TestCase):
         self._check(cp, ep, "reference")
 
   def test_without_segment_ids(self):
-    """mla's segment_ids may be None: the later chunks are still masked (the keys' ids alone), on every kernel."""
+    """mla's segment_ids may be None: the later chunks are still masked (the keys' ids alone), on every kernel.  The
+    reference kernel at cp 4 and splash at cp 2: the every-PR check of test_without_segment_ids_every_layout
+    (scheduled_only: both kernels at both)."""
+    for kernel, seq, cp, ep in (("reference", SEQ, 4, 4), ("splash", 512, 2, 2)):
+      with self.subTest(kernel=kernel, cp=cp, ep=ep):
+        self._check(cp, ep, kernel, SEQ=seq, segments=None)
+
+  # PR-time cover: test_without_segment_ids (each kernel at one cp)
+  @pytest.mark.scheduled_only
+  def test_without_segment_ids_every_layout(self):
+    """test_without_segment_ids on both kernels at cp 2 x ep 2 and cp 4 x ep 4."""
     for kernel, seq in (("reference", SEQ), ("splash", 512)):
       for cp, ep in ((2, 2), (4, 4)):
         with self.subTest(kernel=kernel, cp=cp, ep=ep):
           self._check(cp, ep, kernel, SEQ=seq, segments=None)
 
   def test_packed_segment_ids(self):
-    """Packed sequences: each slot's keys carry their chunk's own document ids, the later chunks' taken out.  One
-    sequence at cp 4 on the reference kernel, two at cp 2 on splash: test_packed_segment_ids_every_layout runs both
-    kernels at every (cp, ep) on scheduled runs."""
-    for kernel, seq, cp, ep in (("reference", SEQ, 4, 4), ("splash", 512, 2, 4)):
-      with self.subTest(kernel=kernel, cp=cp, ep=ep):
-        self._check(cp, ep, kernel, SEQ=seq, segments="packed")
+    """Packed sequences: each slot's keys carry their chunk's own document ids, the later chunks' taken out.  Two
+    sequences at cp 2 over an expert axis of 4 on the reference kernel -- cp < ep, so cp_kv_context's ppermute runs
+    over two rings of two -- and splash's packed check in test_splash_kernel, at cp 4, through the programs of its own
+    first check.  test_packed_segment_ids_every_layout runs both kernels at every (cp, ep) on scheduled runs."""
+    self._check(2, 4, "reference", segments="packed")
 
+  # PR-time cover: test_packed_segment_ids (the reference kernel at cp 2 x ep 4) and test_splash_kernel (splash at cp 4)
   @pytest.mark.scheduled_only
   def test_packed_segment_ids_every_layout(self):
     """test_packed_segment_ids on both kernels at cp 2 x ep 2, cp 2 x ep 4 and cp 4 x ep 4 (~15 s on CI's CPU
-    runners); test_packed_segment_ids is its PR-time cover."""
+    runners); test_packed_segment_ids and test_splash_kernel are its PR-time cover."""
     for kernel, seq in (("reference", SEQ), ("splash", 512)):
       for cp, ep in ((2, 2), (2, 4), (4, 4)):
         with self.subTest(kernel=kernel, cp=cp, ep=ep):
           self._check(cp, ep, kernel, SEQ=seq, segments="packed")
 
   def test_splash_kernel(self):
-    """The jax splash kernel (--attn splash, the runs'), interpret mode off TPU."""
+    """The jax splash kernel (--attn splash, the runs'), interpret mode off TPU, at cp 4: one document a sequence (the
+    runs'), then packed ones (test_packed_segment_ids' check on splash) through the same two programs.  The every-PR
+    check of test_splash_kernel_every_layout (scheduled_only: cp 2 too) and, packed, of
+    test_packed_segment_ids_every_layout."""
+    for segments in ("ones", "packed"):
+      with self.subTest(segments=segments):
+        self._check(4, 4, "splash", SEQ=512, segments=segments)
+
+  # PR-time cover: test_splash_kernel (cp 4)
+  @pytest.mark.scheduled_only
+  def test_splash_kernel_every_layout(self):
+    """test_splash_kernel at cp 2 x ep 2 and cp 4 x ep 4."""
     for cp, ep in ((2, 2), (4, 4)):
       with self.subTest(cp=cp, ep=ep):
         self._check(cp, ep, "splash", SEQ=512)
 
-  @unittest.skipUnless(HAVE_TOKAMAX, "needs tokamax")
-  def test_tokamax_splash_kernel(self):
+  def skip_unless_tokamax_splash_works(self):
+    """Skips without tokamax, and where its splash is known wrong in interpret mode."""
+    if not HAVE_TOKAMAX:
+      self.skipTest("needs tokamax")
     # tokamax 0.0.16 began pruning splash tiles by segment ids (_refine_mask_info_with_segments), and in interpret
     # mode on jax < 0.11.2 the backward pass then goes wrong on both sides of this check, the whole sequences and the
     # context-parallel chunks: with the pruning patched out, jax 0.11.1 passes.  On a TPU v6e the compiled kernel's
@@ -242,23 +265,41 @@ class CPAttention(unittest.TestCase):
           "segment ids, context parallel or not: dx off by 0.40 here on jax 0.11.0 and 0.11.1 with tokamax "
           "0.0.16 to 0.0.18.dev, where tokamax 0.0.12 to 0.0.15 and jax 0.11.2 pass"
       )
+
+  def test_tokamax_splash_kernel(self):
+    """tokamax's splash kernel at cp 4: the every-PR check of test_tokamax_splash_kernel_every_layout (scheduled_only:
+    cp 2 too)."""
+    self.skip_unless_tokamax_splash_works()
+    self._check(4, 4, "tokamax_splash", SEQ=512)
+
+  # PR-time cover: test_tokamax_splash_kernel (cp 4)
+  @pytest.mark.scheduled_only
+  def test_tokamax_splash_kernel_every_layout(self):
+    """test_tokamax_splash_kernel at cp 2 x ep 2 and cp 4 x ep 4."""
+    self.skip_unless_tokamax_splash_works()
     for cp, ep in ((2, 2), (4, 4)):
       with self.subTest(cp=cp, ep=ep):
         self._check(cp, ep, "tokamax_splash", SEQ=512)
 
   def test_offset_and_kv_segments_reference(self):
-    """attention_op's offset / kv_segment_ids on the reference kernel against an explicit mask."""
+    """attention_op's offset / kv_segment_ids on the reference kernel against an explicit mask: the inputs drawn on
+    the host and both sides one jitted program (eager, each of their ops compiled on its own)."""
     cfg = attn_cfg("reference")
     b, t, s, n, d = 1, 64, 128, 2, 32
-    ks = jax.random.split(jax.random.key(3), 3)
-    q, k, v = (jax.random.normal(kk, (b, l, n, d)) for kk, l in zip(ks, (t, s, s)))
-    qseg = jnp.ones((b, t), jnp.int32)
-    kseg = jnp.concatenate([jnp.zeros((b, 32), jnp.int32), jnp.ones((b, s - 32), jnp.int32)], axis=1)
-    out = attention.attention_op(q, k, v, qseg, cfg, kseg, s - t)
-    keep = (jnp.arange(s)[None, :] <= jnp.arange(t)[:, None] + (s - t)) & (kseg[0] == 1)[None, :]
-    logits = jnp.einsum("bqhd,bkhd->bhqk", q, k)
-    p = jax.nn.softmax(jnp.where(keep[None, None], logits, -1e30), axis=-1)
-    self.assertLess(_rel(out, jnp.einsum("bhqk,bkhd->bqhd", p, v)), 1e-5)
+    rng = np.random.default_rng(3)
+    q, k, v = (rng.standard_normal((b, l, n, d)).astype(np.float32) for l in (t, s, s))
+    qseg = np.ones((b, t), np.int32)
+    kseg = np.concatenate([np.zeros((b, 32), np.int32), np.ones((b, s - 32), np.int32)], axis=1)
+
+    @jax.jit
+    def both(q, k, v, qseg, kseg):
+      out = attention.attention_op(q, k, v, qseg, cfg, kseg, s - t)
+      keep = (jnp.arange(s)[None, :] <= jnp.arange(t)[:, None] + (s - t)) & (kseg[0] == 1)[None, :]
+      logits = jnp.einsum("bqhd,bkhd->bhqk", q, k)
+      p = jax.nn.softmax(jnp.where(keep[None, None], logits, -1e30), axis=-1)
+      return out, jnp.einsum("bhqk,bkhd->bqhd", p, v)
+
+    self.assertLess(_rel(*both(q, k, v, qseg, kseg)), 1e-5)
 
 
 def _pipeline_grads(p, params, wc0, toks, tgts, overlap):
@@ -448,6 +489,10 @@ class CPPipeline(unittest.TestCase):
       dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=2, n_micro=8, global_batch=8, seq=256, cp=4)
 
 
+# The classes that run on every PR alone share one CI worker (xdist_group): a worker that enters another test module
+# clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.  The classes
+# with scheduled tests are left to spread over the workers, so that a scheduled run does not serialize them.
+@pytest.mark.xdist_group(name="cp_test.every_pr")
 class CPConfig(unittest.TestCase):
 
   def test_checks(self):

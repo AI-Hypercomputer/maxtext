@@ -35,10 +35,17 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 from maxtext.experimental.mpmd.jax import pathways
 from maxtext.experimental.mpmd.jax import schedule
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import xprof_utils as xprof
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_xprof_test")
 
 
 def ev(start_us, dur_us, name="op", **stats):

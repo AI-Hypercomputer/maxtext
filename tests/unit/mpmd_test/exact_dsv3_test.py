@@ -29,6 +29,7 @@ compute and the pure-JAX kernels (ragged_dot experts, the argsort dispatch), so 
 
 import contextlib
 import dataclasses
+import functools
 import io
 import types
 import unittest
@@ -49,6 +50,11 @@ from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
 
 RATE = 0.01
+# CI deals ungrouped tests to its xdist workers one at a time, and a worker that turns to another module's test
+# first clears jax's caches and collects garbage (tests/conftest.py, about a second on CI's workers): the short tests
+# here outside a class with a setUpClass paid that nearly one a test.  One worker takes the module's tests, one after
+# another (xdist_group).
+pytestmark = pytest.mark.xdist_group(name="exact_dsv3_test")
 
 
 def setUpModule():
@@ -312,16 +318,26 @@ class Pipeline(unittest.TestCase):
   def setUpClass(cls):
     cls.enterClassContext(compile_once())
     cls.p = pipeline(exact_scfg(), fsdp_scope="repeat")
-    cls.params, _, cls.wc0 = cls.p.init(jax.random.key(1))
     cls.batch = cls.p.synthetic_batch(3)
+    cls._state = None
     cls._ref = None
+
+  @classmethod
+  def state(cls):
+    """(params, wc0) of the class's pipeline from init(key 1) -- computed once, by the first test that reads them:
+    init's programs take seconds to compile on a CPU, and the every-PR tests read none (they draw their weights on
+    the host, host_init)."""
+    if cls._state is None:
+      params, _, wc0 = cls.p.init(jax.random.key(1))
+      cls._state = (params, wc0)
+    return cls._state
 
   @classmethod
   def ref(cls):
     """`reference` of the class's pipeline, params and batch -- computed once: it compiles the whole model as one
     program."""
     if cls._ref is None:
-      cls._ref = reference(cls.p, cls.params, cls.batch)
+      cls._ref = reference(cls.p, cls.state()[0], cls.batch)
     return cls._ref
 
   def test_chunks(self):
@@ -367,13 +383,14 @@ class Pipeline(unittest.TestCase):
       got = dict(zip(ds_ep.leaf_names(ch), ds_ep.leaf_dtypes(scfg, ch, kind)))
       self.assertEqual({n for n, d in got.items() if d == jnp.float32}, fp32, kind)
       self.assertTrue(all(d == jnp.bfloat16 for n, d in got.items() if n not in fp32), kind)
-    params, _, wc0 = p.init(jax.random.key(0))
+    # init's and the gather's programs traced, not compiled (seconds each on a CPU): the dtypes they return
+    params = jax.eval_shape(p.init, jax.random.key(0))[0]
     w = params[ch.stage][p.slot[ch.index]]
     self.assertEqual(
         (w["layers"]["moe"]["gate"]["bias"].dtype, w["layers"]["moe"]["gate"]["kernel"].dtype),
         (jnp.float32, jnp.bfloat16),
     )
-    wc = p.stages[ch.stage].gather(params[ch.stage])[p.slot[ch.index]]
+    wc = jax.eval_shape(p.stages[ch.stage].gather, params[ch.stage])[p.slot[ch.index]]
     self.assertEqual(
         (wc["layers"]["moe"]["gate"]["bias"].dtype, wc["mtp"]["layer"]["moe"]["gate"]["bias"].dtype),
         (jnp.float32, jnp.float32),
@@ -382,16 +399,18 @@ class Pipeline(unittest.TestCase):
   def test_router_reads_the_fp32_kernel(self):
     """fp32 weights and bf16 compute under float32_gate_logits (the DeepSeek-V3 parity runs'): every router -- each
     MoE layer's, MTP's -- reads its kernel's fp32 master values, bit for bit, as GateLogit and moe.route cast them,
-    not a bf16 copy's; without float32_gate_logits it gets the bf16 copy every other kernel does.  (On every PR: its
-    two inits are the class's init programs, read back -- compile_once -- so it takes seconds.)"""
+    not a bf16 copy's; without float32_gate_logits it gets the bf16 copy every other kernel does.  (On every PR: the
+    weights are drawn on the host by init's rule, dt.host_init, so only the fp32 router's gather compiles; the bf16
+    copies' check reads dtypes alone, from the gather traced.)"""
     for f32 in (True, False):
       scfg = exact_scfg(float32_gate_logits=f32)
       scfg = dataclasses.replace(scfg, model=scfg.model.replace(weight_dtype=jnp.float32, dtype=jnp.bfloat16))
       p = pipeline(scfg, fsdp_scope="repeat")
       ch = p.chunks[3]
-      params, _, _ = p.init(jax.random.key(0))
+      params = p.params_from_chunks(dt.host_init(p))
       w = params[ch.stage][p.slot[ch.index]]
-      wc = p.stages[ch.stage].gather(params[ch.stage])[p.slot[ch.index]]
+      gather = p.stages[ch.stage].gather if f32 else functools.partial(jax.eval_shape, p.stages[ch.stage].gather)
+      wc = gather(params[ch.stage])[p.slot[ch.index]]
       for master, got in (
           (w["layers"]["moe"]["gate"]["kernel"], wc["layers"]["moe"]["gate"]["kernel"]),
           (w["mtp"]["layer"]["moe"]["gate"]["kernel"], wc["mtp"]["layer"]["moe"]["gate"]["kernel"]),
@@ -493,7 +512,7 @@ class Pipeline(unittest.TestCase):
     from maxtext.experimental.mpmd.jax import ds_ep_parity
 
     p = pipeline(exact_scfg(mtp_num_layers=0), fsdp_scope="repeat")
-    trees = p.chunk_trees(p.init(jax.random.key(3))[0])
+    trees = dt.host_init(p, 3)  # the storage layout's leaves, drawn on the host: no init program to compile
     self.assertEqual([sorted(t) for t in trees][:2], [["dense_layers", "token_embedder"], ["dense_layers", "layers"]])
     port = ds_ep_parity.port_tree(p, trees)
     self.assertEqual(port["decoder"]["dense_layers"]["mlp"]["wi_0"]["kernel"].shape[0], 2)
@@ -544,7 +563,7 @@ class Pipeline(unittest.TestCase):
     self.assertEqual({b for n, b in got.items() if n not in ("moe.gate", "moe.gate.bias")}, {2})
 
   # PR-time cover: ShardedEmbed.test_matches_the_gathered_lookup (MTP's tied lookup) and
-  # ds_ep_test.PrecompileIsDeterministic.test_jax_splash (precompile)
+  # ds_ep_test.PrecompileIsDeterministic.test_tokamax_splash (precompile)
   @pytest.mark.scheduled_only
   def test_precompile_covers_the_tied_embedding(self):
     """precompile compiles MTP's tied-embedding programs too -- the sum of the two gradients on chunk 0's stage and
@@ -586,7 +605,7 @@ class Pipeline(unittest.TestCase):
     """Loss, every gradient (the tied embedding's: chunk 0's and MTP's summed, the same for both), the expert counts
     in the bias slots and the global norm -- the tied gradient once, no counts -- against `reference`."""
     p = self.p
-    grads, sq, lacc = p.loss_and_grads_overlap(self.params, self.wc0, self.batch)
+    grads, sq, lacc = p.loss_and_grads_overlap(*self.state(), self.batch)
     grads, sq = p._tie(grads, sq)
     loss, ref, counts = self.ref()
     self.assertAlmostEqual(float(jnp.sum(lacc)), loss, delta=1e-5 * abs(loss))
@@ -668,7 +687,7 @@ class Pipeline(unittest.TestCase):
     p = pipeline(scfg, fsdp_scope="repeat")
     self.assertEqual(dataclasses.replace(p.scfg, remat_fused_last=False), self.p.scfg)
     self.assertEqual((p.chunks, p.slot), (self.p.chunks, self.p.slot))
-    grads, sq, lacc = p.loss_and_grads_overlap(self.params, self.wc0, self.batch)
+    grads, sq, lacc = p.loss_and_grads_overlap(*self.state(), self.batch)
     grads, sq = p._tie(grads, sq)
     loss, ref, _ = self.ref()
     self.assertAlmostEqual(float(jnp.sum(lacc)), loss, delta=1e-5 * abs(loss))
@@ -690,7 +709,7 @@ class Pipeline(unittest.TestCase):
     expert counts in the bias slots exactly (the routing is the same).  The class's gathered weights: this pipeline's
     init(key 1) gathers the same (route_weights leaves the layouts and dtypes alone)."""
     p = pipeline(dataclasses.replace(exact_scfg(), route_weights="experts"), fsdp_scope="repeat")
-    grads, sq, lacc = p.loss_and_grads_overlap(self.params, self.wc0, self.batch)
+    grads, sq, lacc = p.loss_and_grads_overlap(*self.state(), self.batch)
     grads, _ = p._tie(grads, sq)
     loss, ref, counts = self.ref()
     self.assertAlmostEqual(float(jnp.sum(lacc)), loss, delta=1e-5 * abs(loss))
@@ -742,13 +761,15 @@ class Pipeline(unittest.TestCase):
     E = self.p.scfg.model.num_experts
     counts = np.array([257] + [256] * (E - 2) + [255], np.float32)
     self.assertEqual(counts.mean(), 256)
-    host = lambda t: jax.tree.map(np.asarray, t)
     put = lambda t, sh: jax.tree.map(jax.device_put, t, sh)
     for math in ("fp32", "optax"):
-      p = pipeline(dataclasses.replace(exact_scfg(), grad_dtype=jnp.bfloat16, adam_math=math), fsdp_scope="repeat")
+      # one dense layer, alone in chunk 0, so that the stage updated holds none: fewer leaves to compile
+      scfg = dataclasses.replace(exact_scfg(layers=4, dense=1), grad_dtype=jnp.bfloat16, adam_math=math)
+      p = pipeline(scfg, layer_split=(1, 1, 1, 1), fsdp_scope="repeat")
       s = p.place[p.C - 1]  # MTP's chunk's stage: a layer's and MTP's bias slots
       st, chs = p.stages[s], p.stage_chunks[s]
-      w = host(self.params[s])
+      # init's weights (the routed biases at zero) and fresh AdamW state, from the host: no init program to compile
+      w, opt = dt.stage_state(p, s)
       leaves, tdef = jax.tree.flatten(w)
       flags = [k for ch in chs for k in ds_ep.count_leaves(ch)]
       grads = jax.tree.unflatten(
@@ -758,9 +779,7 @@ class Pipeline(unittest.TestCase):
               for x, k in zip(leaves, flags, strict=True)
           ],
       )
-      new, _, _ = st.update(
-          put(w, st.s_sh), st.init_opt(put(w, st.s_sh)), put(grads, st.s_sh), [jnp.float32(0)] * p.S, jnp.float32(1e-3)
-      )
+      new, _, _ = st.update(w, opt, put(grads, st.s_sh), [jnp.float32(0)] * p.S, jnp.float32(1e-3))
       got = []
       for ch in chs:
         b = new[p.slot[ch.index]]

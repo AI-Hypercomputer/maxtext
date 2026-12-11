@@ -39,10 +39,16 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import distributed
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+import pytest
 
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
 from maxtext.experimental.mpmd.jax.transfer import ShardingMismatchError
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_transfer_channels_test")
 
 AXES = ("fsdp", "expert")
 ACT = P(AXES, None, None)  # an activation's spec in the pipeline: batch over both axes

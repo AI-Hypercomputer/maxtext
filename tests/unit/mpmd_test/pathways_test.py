@@ -42,6 +42,7 @@ from maxtext.experimental.mpmd.jax import pathways
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import xprof_align
 
+
 # The zero-bubble schedules' contract on a TPU's compiler, measured on a tpu7x-8 (TPU7x; jax 0.12.0.1; McJAX with libtpu
 # 0.0.50.1 and local docker Pathways 20261117) at SplitBackwardOnTpu's emb 1024 (two seeds) and on OnTpu's TINY.  A
 # chunk's backward cut into I and W -- or the fused last chunk cut into AI and W -- is not the program it is cut from
@@ -137,6 +138,10 @@ def env(**kv):
     yield
 
 
+# The classes that run on every PR alone share one CI worker (xdist_group): a worker that enters another test module
+# clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.  The classes
+# with scheduled tests are left to spread over the workers, so that a scheduled run does not serialize them.
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Mode(unittest.TestCase):
   """Which process and which devices are Pathways', asked without starting a backend."""
 
@@ -184,6 +189,7 @@ class Mode(unittest.TestCase):
     self.assertFalse(pathways.multi_controller([Dev(0, Client()), object()]))  # the second never looked at
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Initialize(unittest.TestCase):
   """pathwaysutils.initialize() once, under JAX_PLATFORMS=proxy only, before any backend use -- or, where the
   backends are up already, its profiler patch and its cache switch alone (its backend factory would raise), and only
@@ -249,6 +255,7 @@ class Initialize(unittest.TestCase):
         self.assertTrue(pathways.initialize())
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class Transport(unittest.TestCase):
   """check_transport: the relay and xfer move arrays between processes, which a Pathways run has none of -- a
   ValueError saying so and naming the two transports it takes; any other transport passes."""
@@ -268,6 +275,7 @@ class Transport(unittest.TestCase):
       self.assertIsNone(pathways.check_transport(transport))
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class FlagSets(unittest.TestCase):
   """The libtpu flag sets (libtpu_flags/<set>.flags) and the flags a Pathways run gives its servers: read_flag_set,
   server_flags (a set's flags, the launchers' MPMD flags, then extra ones, each flag once, a later value in the
@@ -360,6 +368,7 @@ class FlagSets(unittest.TestCase):
     self.assertRegex(note, r"^note: LIBTPU_INIT_ARGS sets 31 flag\(s\) in this client: .* reach no compiler")
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class DeviceMemory(unittest.TestCase):
   """A device's memory as the pipeline and mem_probe ask for it: memory_stats -- d.memory_stats(), or why the
   backend keeps none (through the IFRT proxy it raises) -- and hbm_bytes, the HBM by device kind that stands in for
@@ -404,6 +413,7 @@ class DeviceMemory(unittest.TestCase):
     self.assertIsNone(pathways.hbm_bytes("cpu"))
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class TraceSession(unittest.TestCase):
   """pathways.trace, a profile under Pathways: gs:// only (check_trace_dir), pathwaysutils' start_trace with
   max_num_hosts and the profiler options, a settle, the body, stop_trace whatever way the body ends -- a trace that
@@ -472,6 +482,7 @@ class TraceSession(unittest.TestCase):
         pass
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class ProbeTraceDir(unittest.TestCase):
   """Before anything starts, main writes an object into the --profile directory and deletes it: a trace into a
   directory the client cannot write -- a bucket that does not exist -- never stops, and leaves the proxy refusing
@@ -574,6 +585,7 @@ class ProbeTraceDir(unittest.TestCase):
     self.assertEqual(len(os.listdir(d)), 1)
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class DescribeMode(unittest.TestCase):
   """describe: the mode as a run's provenance records it -- the client's runtime type, the server's build in one
   line, the image the launcher names (MPMD_PATHWAYS_IMAGE: the client cannot see it) -- of the client given, else of
@@ -592,6 +604,7 @@ class DescribeMode(unittest.TestCase):
         self.assertEqual(pathways.describe(Client())["image"], want)
 
 
+@pytest.mark.xdist_group(name="pathways_test.every_pr")
 class SplitTpuContract(unittest.TestCase):
   """tpu_split_tol, the split's TPU contract, and tpu7x_only, which keeps SplitBackwardOnTpu to TPU7x (MaxText's v6e-4
   runners hit the SparseCore unsort kernel's row-partition assert at its emb 1024).  No devices."""
