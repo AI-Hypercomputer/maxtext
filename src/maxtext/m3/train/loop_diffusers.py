@@ -26,7 +26,9 @@ existing diffusion registries:
 - `DIFFUSERS_PARAM_MAPPING[model_name].COMPONENTS` names the transformer and VAE classes. The batch shapes come from
   their static `vae_cls.latent_shape(vae_config, ...)` and `transformer_cls.text_embedding_shape(...)`.
 - the transformer kwargs come from the Wan pipeline's `_wan_model_kwargs` (TODO: a model-agnostic pipeline hook), so
-  training and sampling build the same model; the loop adds `remat_policy` (`REMAT_POLICIES`).
+  training and sampling build the same model. Remat is applied after construction by
+  `m3.infra.remat.maybe_apply_remat` (`remat_policy`, incl. `custom` save / offload names), as in `loop.py`; the
+  model takes it through its `set_remat` hook.
 
 The transformer is restored from a converted checkpoint (`checkpoint_directory`, written by
 `checkpoint_conversion/to_maxtext_diffusers.py`) as `weights_dtype` master weights, sharded directly onto the mesh,
@@ -84,27 +86,12 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import Profiler, _to_int_path,
 # TODO: Wan-specific model kwargs; move them behind a pipeline / model hook (e.g. a `DiffusionPipeline.transformer_kwargs`
 # classmethod, with `state_shardings` in `pipeline_utils`) when a second model family is trained.
 from maxtext.m3.diffuser_pipelines.wan_pipeline import _wan_model_kwargs, model_init_config_for_wan, state_shardings
+from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
 from maxtext.utils import max_logging
 
 # Mesh axes the batch dimension is split over (the `activation_batch` rule of the diffusion ymls).
 _BATCH_AXES = ("data", "fsdp")
-
-# `remat_policy` -> the `jax.checkpoint` policy of each transformer layer (None: no remat).
-# TODO: replace with `maxtext.m3.infra.remat.remat_policy(...)` once #6249 (generic m3 remat, same policy names plus
-# custom per-tensor save / offload) lands; #6111 (Wan remat PR6) is superseded by #6249 + this trainer PR.
-REMAT_POLICIES = {
-    "NONE": None,
-    "FULL": jax.checkpoint_policies.nothing_saveable,
-    "MATMUL_WITHOUT_BATCH": jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
-}
-
-
-def remat_policy(name: str):
-  """The `jax.checkpoint` policy for `config.remat_policy` (case-insensitive), or None for no remat."""
-  if name.upper() not in REMAT_POLICIES:
-    raise ValueError(f"loop_diffusers supports remat_policy in {sorted(REMAT_POLICIES)}; got {name!r}.")
-  return REMAT_POLICIES[name.upper()]
 
 
 class TrainKeys(config_lib.OptimizerConfig):
@@ -306,14 +293,14 @@ def restore_transformer_params(checkpoint_dir: str, abstract_params: nnx.State, 
 
 def create_model(config, transformer_cls: type, kwargs: dict, mesh: Mesh, checkpoint_dir: str) -> nnx.Module:
   """`transformer_cls(**kwargs)` built directly on its mesh shardings: params restored from `checkpoint_dir` (no
-  random init is computed for them), or randomly initialized."""
-  graphdef, abstract_params, abstract_rest = nnx.split(
-      nnx.eval_shape(lambda: transformer_cls(rngs=nnx.Rngs(0), **kwargs)), nnx.Param, ...
-  )
-  param_shardings = state_shardings(abstract_params, mesh)
+  random init is computed for them), or randomly initialized (the whole model in one trace)."""
+  abstract = nnx.eval_shape(lambda: transformer_cls(rngs=nnx.Rngs(0), **kwargs))
+  graphdef, abstract_params, abstract_rest = nnx.split(abstract, nnx.Param, ...)
 
   def init(state_filter, abstract_state: nnx.State) -> nnx.State:
     """The `state_filter` part of a random init, computed on its shardings (XLA drops the unused rest)."""
+    if not jax.tree.leaves(abstract_state):  # nothing to initialize: skip tracing and compiling the model
+      return abstract_state
     # Flat leaves: Variable metadata (e.g. init fns) differs between traces, so whole-state out_shardings mismatch.
     shardings = jax.tree.leaves(state_shardings(abstract_state, mesh), is_leaf=lambda x: isinstance(x, NamedSharding))
     leaves = jax.jit(
@@ -323,11 +310,12 @@ def create_model(config, transformer_cls: type, kwargs: dict, mesh: Mesh, checkp
     return jax.tree.unflatten(jax.tree.structure(abstract_state), leaves)
 
   if checkpoint_dir:
-    params = restore_transformer_params(checkpoint_dir, abstract_params, param_shardings)
+    params = restore_transformer_params(checkpoint_dir, abstract_params, state_shardings(abstract_params, mesh))
     max_logging.log(f"Restored transformer params from {checkpoint_dir}")
+    rest = init(nnx.Not(nnx.Param), abstract_rest)
   else:
-    params = init(nnx.Param, abstract_params)
-  return nnx.merge(graphdef, params, init(nnx.Not(nnx.Param), abstract_rest))
+    params, rest = nnx.split_state(init(..., nnx.state(abstract)), nnx.Param, ...)
+  return nnx.merge(graphdef, params, rest)
 
 
 def place_state(obj, state_filter, mesh: Mesh):
@@ -454,12 +442,11 @@ def train_loop(config) -> float:
   kwargs = _wan_model_kwargs(
       config, model_init_config_for_wan(transformer_config), ckpt_scan_layers=transformer_config.get("scan_layers")
   )
-  kwargs["remat_policy"] = remat_policy(config.remat_policy)
   max_train_steps = config.trainer.max_train_steps
   log_period = max(config.trainer.log_period, 1)
 
   with jax.set_mesh(mesh):
-    model = create_model(config, transformer_cls, kwargs, mesh, checkpoint_dir)
+    model = m3_remat.maybe_apply_remat(create_model(config, transformer_cls, kwargs, mesh, checkpoint_dir), config)
     tx, schedule = make_optimizer(config.trainer, keys)
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     num_params = sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param)))

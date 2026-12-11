@@ -16,6 +16,7 @@
 
 import math
 import os
+import types
 
 import pytest
 
@@ -36,6 +37,7 @@ from maxtext.m3.configs import config as config_lib
 from maxtext.m3.core.sharding import mesh_from_config
 from maxtext.m3.diffuser_pipelines.pipeline_utils import _to_int_path
 from maxtext.m3.diffuser_pipelines.wan_pipeline import _wan_model_kwargs, model_init_config_for_wan
+from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
 from maxtext.m3.models.wan import WanModel, utils_wan
 from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
@@ -131,21 +133,22 @@ class FlowMatchTrainingTest(parameterized.TestCase):
         zero.append("/".join(map(str, path)))
     self.assertEmpty(zero, f"params with all-zero grads: {zero}")
 
-  @parameterized.named_parameters(("full", "FULL"), ("matmul_without_batch", "MATMUL_WITHOUT_BATCH"))
+  @parameterized.named_parameters(
+      ("full", "full"), ("minimal", "minimal"), ("matmul_without_batch", "matmul_without_batch")
+  )
   def test_remat_matches_no_remat(self, policy):
-    loss_ref, grads_ref = _loss_and_grads(_make_model(remat_policy=None), self.batch, self.scheduler)
-    loss, grads = _loss_and_grads(
-        _make_model(remat_policy=loop_diffusers.remat_policy(policy)), self.batch, self.scheduler
-    )
+    """`m3.infra.remat.maybe_apply_remat` (as `train_loop` applies it) reaches Wan's layers via `set_remat`."""
+    loss_ref, grads_ref = _loss_and_grads(_make_model(), self.batch, self.scheduler)
+    model = m3_remat.maybe_apply_remat(_make_model(), types.SimpleNamespace(remat_policy=policy))
+    self.assertIsNotNone(model.remat_policy)
+    loss, grads = _loss_and_grads(model, self.batch, self.scheduler)
     np.testing.assert_allclose(float(loss), float(loss_ref), rtol=1e-6)
     for (path, g), (_, g_ref) in zip(nnx.to_flat_state(grads), nnx.to_flat_state(grads_ref)):
       np.testing.assert_allclose(np.asarray(g[...]), np.asarray(g_ref[...]), rtol=1e-5, atol=1e-6, err_msg=str(path))
 
-  def test_remat_policy_names(self):
-    self.assertIsNone(loop_diffusers.remat_policy("none"))
-    self.assertIs(loop_diffusers.remat_policy("full"), jax.checkpoint_policies.nothing_saveable)
-    with self.assertRaisesRegex(ValueError, "remat_policy"):
-      loop_diffusers.remat_policy("custom")
+  def test_remat_none_leaves_the_model_unwrapped(self):
+    model = m3_remat.maybe_apply_remat(_make_model(), types.SimpleNamespace(remat_policy="none"))
+    self.assertIsNone(model.remat_policy)
 
   def test_dropout_is_stochastic(self):
     model = _make_model(dropout=0.5)

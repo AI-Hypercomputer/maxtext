@@ -29,6 +29,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 import numpy as np
 
+from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.models.wan import transformer_wan
 from maxtext.m3.models.wan import utils_wan
 from maxtext.m3.models.wan.transformer_wan import (
@@ -97,13 +98,13 @@ class WanModelTest(parameterized.TestCase):
     self.assertFalse(np.allclose(np.asarray(model(latents, timestep, text + 1.0)), out))
 
   @parameterized.named_parameters(("scanned", True), ("unscanned", False))
-  def test_remat_policy_keeps_output_and_gradients(self, scan_layers):
-    """`remat_policy` (per-layer `nnx.remat`) changes memory, not math, and keeps the parameter paths."""
+  def test_remat_keeps_output_and_gradients(self, scan_layers):
+    """Remat (per-layer `nnx.remat`, via `m3.infra.remat.apply_remat` -> `set_remat`) changes memory, not math, and
+    keeps the parameter paths."""
     latents, timestep, text = _inputs()
     plain = WanModel(rngs=nnx.Rngs(0), scan_layers=scan_layers, **_CONFIG)
-    rematted = WanModel(
-        rngs=nnx.Rngs(0), scan_layers=scan_layers, remat_policy=jax.checkpoint_policies.nothing_saveable, **_CONFIG
-    )
+    rematted = m3_remat.apply_remat(WanModel(rngs=nnx.Rngs(0), scan_layers=scan_layers, **_CONFIG), m3_remat.Remat())
+    self.assertIs(rematted.remat_policy, jax.checkpoint_policies.nothing_saveable)
 
     def loss(model):
       return jnp.sum(model(latents, timestep, text) ** 2)
@@ -116,9 +117,11 @@ class WanModelTest(parameterized.TestCase):
     for (path, a), (_, b) in zip(plain_flat, remat_flat):
       # Recomputation reorders float ops: ~1e-5 noise relative to the gradients' scale (up to ~1e2 here).
       np.testing.assert_allclose(np.asarray(b[...]), np.asarray(a[...]), rtol=1e-4, atol=1e-4, err_msg=str(path))
+    m3_remat.apply_remat(rematted, None)  # remat off again
+    self.assertIsNone(rematted.remat_policy)
 
   @parameterized.named_parameters(("scanned", True), ("unscanned", False))
-  def test_remat_policy_with_dropout(self, scan_layers):
+  def test_remat_with_dropout(self, scan_layers):
     """Remat + dropout in training mode: the per-layer `rngs` are lifted into the checkpoint (same masks as no remat)."""
     latents, timestep, text = _inputs()
 
@@ -126,10 +129,10 @@ class WanModelTest(parameterized.TestCase):
       out = model(latents, timestep, text, deterministic=False, rngs=nnx.Rngs(dropout=seed))
       return jnp.sum(out**2)
 
-    def model(remat_policy):
-      return WanModel(rngs=nnx.Rngs(0), scan_layers=scan_layers, dropout=0.5, remat_policy=remat_policy, **_CONFIG)
+    def model(remat):
+      return m3_remat.apply_remat(WanModel(rngs=nnx.Rngs(0), scan_layers=scan_layers, dropout=0.5, **_CONFIG), remat)
 
-    rematted = model(jax.checkpoint_policies.nothing_saveable)
+    rematted = model(m3_remat.Remat())
     remat_loss, remat_grads = nnx.value_and_grad(loss)(rematted, 3)
     self.assertTrue(all(np.all(np.isfinite(np.asarray(g[...]))) for _, g in nnx.to_flat_state(remat_grads)))
     np.testing.assert_allclose(np.asarray(remat_loss), np.asarray(loss(model(None), 3)), rtol=1e-6)
