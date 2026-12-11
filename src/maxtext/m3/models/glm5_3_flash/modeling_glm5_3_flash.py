@@ -2746,6 +2746,8 @@ def compute_glm5_loss(
   if target_mask_arr.shape != tokens_arr.shape:
     raise ValueError(f"decoder_target_mask shape {target_mask_arr.shape} != tokens shape" f" {tokens_arr.shape}.")
 
+  if decoder_segment_ids is not None and not isinstance(decoder_segment_ids, jax.Array):
+    glm5_config.validate_no_packing(decoder_segment_ids)
   seg_ids = jnp.asarray(decoder_segment_ids) if decoder_segment_ids is not None else None
   positions = jnp.asarray(decoder_positions) if decoder_positions is not None else None
 

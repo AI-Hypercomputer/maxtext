@@ -35,6 +35,7 @@ import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import glm5_flops
 from maxtext.m3.models.glm5_3_flash import glm5_train
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
@@ -523,6 +524,65 @@ class Glm5TrainTest(absltest.TestCase):
     glm5_config.validate_no_packing(None)
     glm5_config.validate_no_packing(np.array([[1, 1, 1, 1]]))
     glm5_config.validate_no_packing(np.array([[0, 0, 1, 1]]))
+    cfg = glm5_config.Glm5Config.mini_config(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        intermediate_size=32,
+        moe_intermediate_size=16,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+        q_lora_rank=16,
+        kv_lora_rank=8,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        qk_nope_head_dim=8,
+        v_head_dim=8,
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=4,
+        index_kpool=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        mhc_expansion_rate=2,
+        mhc_sinkhorn_iters=1,
+        kda_implementation="xla",
+        dtype="float32",
+        weight_dtype="float32",
+        scan_layers=False,
+    )
+    mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    with jax.set_mesh(mesh):
+      model = modeling_glm5_3_flash.Glm5Model(cfg, mesh=mesh, rngs=nnx.Rngs(0), place_on_devices=False)
+      toks = np.ones((1, 4), dtype=np.int32)
+      mask = np.ones((1, 4), dtype=np.int32)
+      packed_seg = np.array([[1, 1, 2, 2]], dtype=np.int32)
+      with self.assertRaisesRegex(ValueError, "Packed sequences unsupported"):
+        modeling_glm5_3_flash.compute_glm5_loss(model, toks, toks, mask, decoder_segment_ids=packed_seg, is_train=False)
+      with self.assertRaisesRegex(ValueError, "Packed sequences unsupported"):
+        modeling_glm5_3_flash.glm5_loss_fn(
+            model,
+            inputs=toks,
+            targets=toks,
+            targets_segmentation=mask,
+            inputs_segmentation=packed_seg,
+            is_train=False,
+        )
+
+      @nnx.jit
+      def _jitted_loss(m, t, mk, seg):
+        return modeling_glm5_3_flash.compute_glm5_loss(m, t, t, mk, decoder_segment_ids=seg, is_train=False)
+
+      loss_val, _ = _jitted_loss(
+          model,
+          jnp.asarray(toks),
+          jnp.asarray(mask),
+          jnp.array([[1, 1, 1, 0]], dtype=jnp.int32),
+      )
+      self.assertTrue(bool(jnp.isfinite(loss_val)))
 
   def test_phase2_multi_step_training_and_frozen_params(self):
     """Phase 2: 10 training steps on 7L model verifying loss decrease and active expert training."""
