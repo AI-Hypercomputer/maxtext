@@ -243,7 +243,9 @@ def get_tunix_config(mt_config, mesh=None):
       gradient_accumulation_steps=(
           mt_config.gradient_accumulation_steps if mt_config.gradient_accumulation_steps > 1 else None
       ),
-      checkpoint_root_directory=mt_config.checkpoint_dir,
+      # With checkpointing off, pass no root directory so Tunix skips its Orbax checkpoint manager. Otherwise
+      # it still saves checkpoints and, on multi-host, fails because jax.distributed may be uninitialized.
+      checkpoint_root_directory=mt_config.checkpoint_dir if mt_config.enable_checkpointing else None,
       checkpointing_options=checkpointing_options,
       metrics_logging_options=metrics_logging_options,
       profiler_options=profiler_options,

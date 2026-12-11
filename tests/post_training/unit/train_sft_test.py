@@ -204,6 +204,25 @@ class TrainSFTTest(unittest.TestCase):
         cp_tunix_cfg = train_sft.get_tunix_config(cp_config, mesh=cp_mesh)
         self.assertEqual(cp_tunix_cfg.data_sharding_axis, ("fsdp", "context"))
 
+  def test_get_tunix_config_checkpoint_root_directory_follows_enable_checkpointing(self):
+    """Tunix must not get a checkpoint directory (and so no Orbax manager) when checkpointing is off."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      for enable_checkpointing in (True, False):
+        with self.subTest(enable_checkpointing=enable_checkpointing):
+          mt_config = pyconfig.initialize(
+              ["", os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "sft.yml")],
+              per_device_batch_size=1,
+              run_name="test",
+              base_output_directory=tmp_dir,
+              tensorboard_dir=tmp_dir,
+              enable_checkpointing=enable_checkpointing,
+              skip_jax_distributed_system=True,
+          )
+          self.assertTrue(mt_config.checkpoint_dir)
+          tunix_cfg = train_sft.get_tunix_config(mt_config)
+          expected = mt_config.checkpoint_dir if enable_checkpointing else None
+          self.assertEqual(tunix_cfg.checkpoint_root_directory, expected)
+
   def test_tunix_shard_input_preserves_dataloader_2d_sharding_on_single_host_cp(self):
     if jax.device_count() < 4:
       self.skipTest("Requires at least 4 host devices to build a (fsdp=2, context=2) mesh.")
