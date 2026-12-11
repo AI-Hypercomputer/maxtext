@@ -51,6 +51,7 @@ from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_unsort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import tc_buffer_row_weights
 from maxtext.layers import attentions, deepseek41_quant, linears, nnx_wrappers, quantizations
 from maxtext.layers import batch_split_auto
+from maxtext.layers import batch_split_ragged
 from maxtext.layers import fsdp_prefetch
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers import moe_replica_planner
@@ -3578,6 +3579,69 @@ class RoutedMoE(nnx.Module):
         intermediate_layer = jnp.multiply(layer_act, self.up_activation_fn(layer_w1))
       return intermediate_layer.astype(self.dtype)
 
+  def _compute_lb_loss_and_bias_updates(
+      self,
+      selected_experts: jax.Array,
+      gate_logits: jax.Array | None = None,
+      pre_bias_logits: jax.Array | None = None,
+      *,
+      mesh_axis_names: tuple[str, ...] | None = None,
+      compute_lb_loss: bool = True,
+      return_expert_counts: bool = False,
+      defer_reductions: bool = False,
+      precomputed_density_prob: jax.Array | None = None,
+      token_mask: jax.Array | None = None,
+      summed_expert_mask: jax.Array | None = None,
+  ) -> tuple[jax.Array | None, jax.Array | None]:
+    """Computes Switch load-balance loss and routed-bias updates/counts from local routing assignments."""
+    lb_loss = None
+    if compute_lb_loss and self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
+      # Inside shard_map, when a token_mask is present, the masked loss reduces its sum and valid-sequence count
+      # over the batch mesh axes (`mesh_axis_names`) to form a global mean. Without a mask the loss stays local.
+      lb_reduce_axis_names = mesh_axis_names if token_mask is not None else None
+      if precomputed_density_prob is not None:
+        lb_loss = self.load_balance_loss(
+            selected_experts,
+            None,
+            density_prob=precomputed_density_prob,
+            token_mask=token_mask,
+            reduce_axis_names=lb_reduce_axis_names,
+            summed_expert_mask=summed_expert_mask,
+        )
+      else:
+        # Using pre_bias_logits ensures the router bias does not leak into the auxiliary loss gradient.
+        probs_logits = pre_bias_logits if pre_bias_logits is not None else gate_logits
+        if probs_logits is None:
+          raise ValueError("Expected precomputed_density_prob or router logits when computing load-balance loss.")
+        softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
+        lb_loss = self.load_balance_loss(
+            selected_experts,
+            softmax_probs,
+            token_mask=token_mask,
+            reduce_axis_names=lb_reduce_axis_names,
+            summed_expert_mask=summed_expert_mask,
+        )
+
+    if self.should_update_load_balance():
+      if defer_reductions:
+        bias_updates = calculate_expert_counts(selected_experts, self.num_experts)
+      elif return_expert_counts or getattr(self.config, "using_pipeline_parallelism", False):
+        bias_updates = calculate_expert_counts(
+            selected_experts,
+            self.num_experts,
+            axis_names=mesh_axis_names,
+        )
+      else:
+        bias_updates = calculate_load_balance_updates(
+            selected_experts,
+            self.num_experts,
+            self.config.routed_bias_update_rate,
+            axis_names=mesh_axis_names,
+        )
+    else:
+      bias_updates = None
+    return lb_loss, bias_updates
+
   def permute(
       self,
       inputs,
@@ -3668,52 +3732,19 @@ class RoutedMoE(nnx.Module):
     if tc_offload_free:
       expert_mask = jax.nn.one_hot(selected_experts, num_classes=self.num_experts, dtype=jnp.int32)
       summed_expert_mask = jnp.sum(expert_mask, axis=-2)
-    lb_loss = None
-    if compute_lb_loss and self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
-      # permute() runs inside the sparse path's shard_map, so with a token_mask the masked loss reduces its sum and
-      # valid-sequence count over the batch mesh axes (mesh_axis_names: the same axes the routed-bias counts are
-      # psum'd over, i.e. without the EP axis on the all-gathered ring-of-experts path, where every EP shard already
-      # holds the full gathered batch) to form a global mean. Without a mask the loss is left as before.
-      lb_reduce_axis_names = mesh_axis_names if token_mask is not None else None
-      if precomputed_density_prob is not None:
-        lb_loss = self.load_balance_loss(
-            selected_experts,
-            None,
-            density_prob=precomputed_density_prob,
-            token_mask=token_mask,
-            reduce_axis_names=lb_reduce_axis_names,
-            summed_expert_mask=summed_expert_mask,
-        )
-      else:
-        # Using pre_bias_logits ensures the router bias does not leak into the auxiliary loss gradient
-        probs_logits = pre_bias_logits if pre_bias_logits is not None else gate_logits
-        softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-        lb_loss = self.load_balance_loss(
-            selected_experts,
-            softmax_probs,
-            token_mask=token_mask,
-            reduce_axis_names=lb_reduce_axis_names,
-            summed_expert_mask=summed_expert_mask,
-        )
-
-    if self.should_update_load_balance():
-      if defer_reductions:
-        bias_updates = calculate_expert_counts(selected_experts, self.num_experts)
-      elif return_expert_counts or getattr(self.config, "using_pipeline_parallelism", False):
-        bias_updates = calculate_expert_counts(
-            selected_experts,
-            self.num_experts,
-            axis_names=mesh_axis_names,
-        )
-      else:
-        bias_updates = calculate_load_balance_updates(
-            selected_experts,
-            self.num_experts,
-            self.config.routed_bias_update_rate,
-            axis_names=mesh_axis_names,
-        )
-    else:
-      bias_updates = None
+    lb_loss, bias_updates = RoutedMoE._compute_lb_loss_and_bias_updates(
+        self,
+        selected_experts,
+        gate_logits,
+        pre_bias_logits,
+        mesh_axis_names=mesh_axis_names,
+        compute_lb_loss=compute_lb_loss,
+        return_expert_counts=return_expert_counts,
+        defer_reductions=defer_reductions,
+        precomputed_density_prob=precomputed_density_prob,
+        token_mask=token_mask,
+        summed_expert_mask=summed_expert_mask,
+    )
 
     if self.config.decoder_block == ctypes.DecoderBlockType.LLAMA4:
       # weights will be of shape (batch_size, seq_len, num_experts_per_tok)
@@ -5667,6 +5698,7 @@ class RoutedMoE(nnx.Module):
       reshaped_group_sizes = None
       required_rbf = None
       replica_plan = None
+      has_overflow = False
       local_tokens = math.prod(x.shape[:-1])
       num_replicas = self.config.expert_replicas_per_device
       use_replication = num_replicas > 0
@@ -5775,6 +5807,8 @@ class RoutedMoE(nnx.Module):
               self.num_experts_per_tok,
               ragged_buffer_factor,
           )
+          if ragged_buffer_factor > 0.0:
+            has_overflow = jnp.sum(all_shards_group_sizes[:, expert_shard_id]) > buffer_size
           if log_dropped_frac and not force_dropless and self.get_ragged_buffer_factor() > 0.0:
             col_totals = jnp.sum(all_shards_group_sizes, axis=0)
             dropped_in_slice = jnp.sum(jnp.maximum(col_totals - buffer_size, 0)).astype(jnp.float32)
@@ -5875,6 +5909,7 @@ class RoutedMoE(nnx.Module):
               lb_loss=lb_loss,
               bias_updates=bias_updates,
               local_group_sizes=local_group_sizes,
+              has_overflow=has_overflow,
               required_rbf=required_rbf,
               sorted_weights=sorted_weights,
               dropped_frac=dropped_frac,
@@ -7999,6 +8034,7 @@ class RoutedMoE(nnx.Module):
       x_scale_bs = bs["x_scale"]
       route_ag_bs = bs["route_ag"]
       topk_before_ag_bs = bs["topk_before_all_gather"]
+      is_ragged_bs = bool(bs.get("ragged", False))
       input_ids_bs = bs.get("input_ids")
       emit_wgrad_hooks = bool(bs.get("emit_wgrad_hooks", False))
 
@@ -8090,78 +8126,124 @@ class RoutedMoE(nnx.Module):
         num_ep = self.get_expert_parallelism_size()
         expert_shard_id = jax.lax.axis_index(self._expert_parallelism_name) if num_ep > 1 else 0
         x_v = x_val_local[0]
-        x_in = qpl.QArray(qvalue=x_v, scale=x_scale_local[0], qtype=x_v.dtype) if x_scale_local is not None else x_v
-        local_batch_size = x_v.shape[0] // num_ep
-        sequence_length = x_v.shape[1]
 
-        if topk_before_ag_bs:
-          w_ag, sel_ag, dens_ag, mask_ag = route_ag_local
-          precomputed_topk = (w_ag[0], sel_ag[0])
-          precomputed_density_prob = None if dens_ag is None else dens_ag[0]
-          logits_local, pre_bias_local = None, None
+        if is_ragged_bs:
+          w_recv_local, dens_local, sel_local, mask_local, meta_local = route_ag_local
+          w_recv = w_recv_local[0]
+          ash = meta_local.all_shards_group_sizes[0]
+          ggs = meta_local.global_group_sizes[0]
+          local_expert_size = self.num_experts // num_ep
+          rbf = -1.0 if getattr(self, "force_dropless", False) else self.get_ragged_buffer_factor()
+          has_overflow = (jnp.sum(ash[:, expert_shard_id]) > x_v.shape[0]) if (num_ep > 1 and rbf > 0.0) else False
+          x_sorted, lsi, lgs, lids = RoutedMoE.local_permute(
+              x_v,
+              ggs,
+              local_expert_size,
+              shard_index=expert_shard_id,
+              use_custom_sort_vjp=self.config.use_custom_sort_vjp,
+              use_ragged_sort=self.config.use_ragged_sort,
+              ragged_buffer_factor=rbf,
+              use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+          )
+          lb_loss, expert_counts = self._compute_lb_loss_and_bias_updates(
+              sel_local,
+              mesh_axis_names=bias_update_axis_names,
+              compute_lb_loss=not use_megatron_seq_aux_loss,
+              return_expert_counts=True,
+              defer_reductions=False,
+              precomputed_density_prob=dens_local,
+              token_mask=mask_local,
+          )
+          routing = RouteOutput(
+              group_sizes=lgs,
+              selected_experts=lids,
+              sorted_selected_experts=None,
+              weights=None,
+              lb_loss=lb_loss,
+              bias_updates=expert_counts,
+              local_group_sizes=lgs,
+              has_overflow=has_overflow,
+              required_rbf=None,
+          )
+          route_metadata = RouteMetadata(
+              expert_shard_id=expert_shard_id,
+              local_sorted_indices=lsi,
+              all_shards_group_sizes=ash,
+              reshaped_group_sizes=None,
+          )
         else:
-          logits_ag, pre_bias_ag, mask_ag = route_ag_local
-          precomputed_topk = None
-          precomputed_density_prob = None
-          logits_local = logits_ag[0]
-          pre_bias_local = None if pre_bias_ag is None else pre_bias_ag[0]
-        # EP-gathered token_mask: padding slots are -1 in the precomputed top-k and excluded from the lb loss.
-        bs_token_mask = None if mask_ag is None else mask_ag[0]
+          x_in = qpl.QArray(qvalue=x_v, scale=x_scale_local[0], qtype=x_v.dtype) if x_scale_local is not None else x_v
+          local_batch_size = x_v.shape[0] // num_ep
+          sequence_length = x_v.shape[1]
 
-        num_experts_per_shard = self.config.num_experts // num_ep
-        (
-            x_sorted,
-            sorted_selected_experts,
-            weights,
-            group_sizes,
-            selected_experts,
-            lb_loss,
-            expert_counts,
-            local_group_sizes,
-            has_overflow,
-            max_load_ratio,
-            topk_argsort_indices,
-            tc_routing,
-        ) = self.permute(
-            x_in,
-            logits_local,
-            pre_bias_local,
-            self.config.use_custom_sort_vjp,
-            roll_to_expert_id=num_experts_per_shard * expert_shard_id,
-            rngs=rngs,
-            input_ids=sharded_input_ids_local,
-            forced_routed_experts=None,
-            force_dropless=getattr(self, "force_dropless", False),
-            mesh_axis_names=roe_bias_axis_names,
-            compute_lb_loss=not use_megatron_seq_aux_loss,
-            return_expert_counts=True,
-            defer_reductions=defer_small_ars,
-            precomputed_topk=precomputed_topk,
-            precomputed_density_prob=precomputed_density_prob,
-            per_expert_scale=pes,
-            token_mask=bs_token_mask,
-            has_invalid_slots=bs_token_mask is not None,
-        )
-        routing = RouteOutput(
-            group_sizes=group_sizes,
-            selected_experts=selected_experts,
-            sorted_selected_experts=sorted_selected_experts,
-            weights=weights,
-            lb_loss=lb_loss,
-            bias_updates=expert_counts,
-            local_group_sizes=local_group_sizes,
-            has_overflow=has_overflow,
-            required_rbf=None,
-            max_load_ratio=max_load_ratio,
-            topk_argsort_indices=topk_argsort_indices,
-            tc_routing=tc_routing,
-        )
-        route_metadata = RouteMetadata(
-            expert_shard_id=expert_shard_id,
-            local_sorted_indices=None,
-            all_shards_group_sizes=None,
-            reshaped_group_sizes=None,
-        )
+          if topk_before_ag_bs:
+            w_ag, sel_ag, dens_ag, mask_ag = route_ag_local
+            precomputed_topk = (w_ag[0], sel_ag[0])
+            precomputed_density_prob = None if dens_ag is None else dens_ag[0]
+            logits_local, pre_bias_local = None, None
+          else:
+            logits_ag, pre_bias_ag, mask_ag = route_ag_local
+            precomputed_topk = None
+            precomputed_density_prob = None
+            logits_local = logits_ag[0]
+            pre_bias_local = None if pre_bias_ag is None else pre_bias_ag[0]
+          # EP-gathered token_mask: padding slots are -1 in the precomputed top-k and excluded from the lb loss.
+          bs_token_mask = None if mask_ag is None else mask_ag[0]
+
+          num_experts_per_shard = self.config.num_experts // num_ep
+          (
+              x_sorted,
+              sorted_selected_experts,
+              weights,
+              group_sizes,
+              selected_experts,
+              lb_loss,
+              expert_counts,
+              local_group_sizes,
+              has_overflow,
+              max_load_ratio,
+              topk_argsort_indices,
+              tc_routing,
+          ) = self.permute(
+              x_in,
+              logits_local,
+              pre_bias_local,
+              self.config.use_custom_sort_vjp,
+              roll_to_expert_id=num_experts_per_shard * expert_shard_id,
+              rngs=rngs,
+              input_ids=sharded_input_ids_local,
+              forced_routed_experts=None,
+              force_dropless=getattr(self, "force_dropless", False),
+              mesh_axis_names=roe_bias_axis_names,
+              compute_lb_loss=not use_megatron_seq_aux_loss,
+              return_expert_counts=True,
+              defer_reductions=defer_small_ars,
+              precomputed_topk=precomputed_topk,
+              precomputed_density_prob=precomputed_density_prob,
+              per_expert_scale=pes,
+              token_mask=bs_token_mask,
+              has_invalid_slots=bs_token_mask is not None,
+          )
+          routing = RouteOutput(
+              group_sizes=group_sizes,
+              selected_experts=selected_experts,
+              sorted_selected_experts=sorted_selected_experts,
+              weights=weights,
+              lb_loss=lb_loss,
+              bias_updates=expert_counts,
+              local_group_sizes=local_group_sizes,
+              has_overflow=has_overflow,
+              required_rbf=None,
+              max_load_ratio=max_load_ratio,
+              topk_argsort_indices=topk_argsort_indices,
+              tc_routing=tc_routing,
+          )
+          route_metadata = RouteMetadata(
+              expert_shard_id=expert_shard_id,
+              local_sorted_indices=None,
+              all_shards_group_sizes=None,
+              reshaped_group_sizes=None,
+          )
 
         def _cn(t):
           return adc.checkpoint_name(t, "moe_x_sorted") if isinstance(t, jax.Array) else t
@@ -8170,9 +8252,13 @@ class RoutedMoE(nnx.Module):
         routing = jax.tree.map(_cn, routing)
         route_metadata = jax.tree.map(_cn, route_metadata)
 
-        mask = local_rows_mask(x_sorted, routing, route_metadata)
+        mask = (lids < local_expert_size) if is_ragged_bs else local_rows_mask(x_sorted, routing, route_metadata)
         if self.config.mlp_bias:
-          bias_experts = local_expert_ids(x_sorted, routing, route_metadata)
+          bias_experts = (
+              jnp.clip(lids, 0, local_expert_size - 1)
+              if is_ragged_bs
+              else local_expert_ids(x_sorted, routing, route_metadata)
+          )
           if not self.config.use_te_grouped_gemm:
             w0_b, w1_b, wo_b = self.transform_bias(bias_experts, w0_b, w1_b, wo_b)
           elif self.get_tensor_parallelism_size() > 1:
@@ -8270,37 +8356,54 @@ class RoutedMoE(nnx.Module):
           intermediate_output = jnp.where(mask[:, None], intermediate_output, 0)
         intermediate_output = adc.checkpoint_name(adc.checkpoint_name(intermediate_output, "mlpwo"), "moe_mlpwo")
 
-        if use_fused_tc_unsort:
-          y_part = intermediate_output.reshape(-1, sequence_length, *intermediate_output.shape[1:]).astype(self.dtype)
+        if is_ragged_bs:
+          weighted = (
+              jnp.where(mask[:, None], intermediate_output, 0).astype(jnp.float32)
+              * w_recv[lsi][:, None].astype(jnp.float32)
+          ).astype(self.dtype)
+          revert_indices = jnp.argsort(lsi)
+          if self.config.use_ragged_sort:
+            valid_end = jnp.sum(lgs).astype(jnp.int32)
+            y_part = a2a_ragged_unsort(
+                weighted,
+                revert_indices,
+                valid_end,
+                use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+            )
+          else:
+            y_part = _sort_activations(weighted, revert_indices, self.config.use_custom_sort_vjp)
         else:
-          y_part = self.unpermute(
-              intermediate_output,
-              routing.sorted_selected_experts,
-              routing.weights,
-              batch_size=local_batch_size,
-              sequence_length=sequence_length,
-              use_custom_sort_vjp=self.config.use_custom_sort_vjp,
-              group_sizes=routing.group_sizes,
-              topk_argsort_indices=routing.topk_argsort_indices,
-              tc_routing=routing.tc_routing,
-              tc_prescaled=tc_prescaled,
-              tc_out_3d=x_is_3d and use_tc_3d_dispatch(),
-          )
-        if y_part.ndim == 4:
-          y_part = jnp.reshape(y_part, (-1, sequence_length, *y_part.shape[2:]))
-        else:
-          y_part = jnp.reshape(
-              y_part,
-              (
-                  -1,
-                  sequence_length,
-                  self.moe_expert_input_dim // self.get_tensor_parallelism_size(),
-              ),
-          )
-          if use_tc_3d_dispatch():
-            # permute() may fall back to 2D SparseCore sort (e.g., force_dropless or buffer_size >= total_slots);
-            # keep y_part in the 4D (B_ep, seq, emb // 128, 128) layout expected by y_partial_pspec and combine.
-            y_part = jnp.reshape(y_part, (*y_part.shape[:2], y_part.shape[-1] // 128, 128))
+          if use_fused_tc_unsort:
+            y_part = intermediate_output.reshape(-1, sequence_length, *intermediate_output.shape[1:]).astype(self.dtype)
+          else:
+            y_part = self.unpermute(
+                intermediate_output,
+                routing.sorted_selected_experts,
+                routing.weights,
+                batch_size=local_batch_size,
+                sequence_length=sequence_length,
+                use_custom_sort_vjp=self.config.use_custom_sort_vjp,
+                group_sizes=routing.group_sizes,
+                topk_argsort_indices=routing.topk_argsort_indices,
+                tc_routing=routing.tc_routing,
+                tc_prescaled=tc_prescaled,
+                tc_out_3d=x_is_3d and use_tc_3d_dispatch(),
+            )
+          if y_part.ndim == 4:
+            y_part = jnp.reshape(y_part, (-1, sequence_length, *y_part.shape[2:]))
+          else:
+            y_part = jnp.reshape(
+                y_part,
+                (
+                    -1,
+                    sequence_length,
+                    self.moe_expert_input_dim // self.get_tensor_parallelism_size(),
+                ),
+            )
+            if use_tc_3d_dispatch():
+              # permute() may fall back to 2D SparseCore sort (e.g., force_dropless or buffer_size >= total_slots);
+              # keep y_part in the 4D (B_ep, seq, emb // 128, 128) layout expected by y_partial_pspec and combine.
+              y_part = jnp.reshape(y_part, (*y_part.shape[:2], y_part.shape[-1] // 128, 128))
         raw_counts = routing.bias_updates
         if defer_small_ars and raw_counts is not None:
           if raw_counts.ndim == 1:
@@ -9896,6 +9999,16 @@ class RoutedMoE(nnx.Module):
       raise ValueError(f"moe_tc_ragged_3d_dispatch=True requires: {', '.join(unmet)}.")
     return True
 
+  def _batch_split_use_ragged_a2a(self) -> bool:
+    """Returns True when batch-split uses ragged all-to-all instead of ring-of-experts."""
+    return batch_split_auto.uses_ragged_a2a(self.config)
+
+  def _batch_split_routed_seq_sharded(self) -> bool:
+    """Returns True when `activation_norm_length_routed` spans a mesh axis of size > 1."""
+    seq_spec = self._logical_to_mesh_axes(("activation_norm_length_routed",))[0]
+    seq_axes = (seq_spec,) if isinstance(seq_spec, str) else tuple(a for a in (seq_spec or ()) if a is not None)
+    return any(self.mesh.shape.get(a, 1) > 1 for a in seq_axes)
+
   def _batch_split_topk_before_ag(self) -> bool:
     """Returns True when top-k selection runs prior to the batch-split EP token all-gather."""
     if not (
@@ -9911,6 +10024,10 @@ class RoutedMoE(nnx.Module):
       if any(self.mesh.shape.get(a, 1) > 1 for a in seq_axes):
         return False
     return True
+
+  def _batch_split_topk_in_route(self) -> bool:
+    """Returns True when top-k runs inside `batch_split_route` instead of `batch_split_experts`."""
+    return self._batch_split_use_ragged_a2a() or self._batch_split_topk_before_ag()
 
   def _batch_split_use_megatron_seq_aux_loss(self) -> bool:
     return (
@@ -10013,13 +10130,21 @@ class RoutedMoE(nnx.Module):
     gate_logits, pre_bias_logits = self.gate(routing_inputs)
 
     use_megatron = self._batch_split_use_megatron_seq_aux_loss()
+    if self._batch_split_use_ragged_a2a():
+      if cfg.decoder_block == ctypes.DecoderBlockType.LLAMA4:
+        raise NotImplementedError("enable_batch_split=True with use_ring_of_experts=False does not support LLAMA4.")
+      if cfg.load_balance_loss_weight > 0.0 and not use_megatron and self._batch_split_routed_seq_sharded():
+        raise NotImplementedError(
+            "enable_batch_split=True with use_ring_of_experts=False and Switch load_balance_loss_weight > 0 "
+            "does not support sharded activation_norm_length_routed."
+        )
     seq_lb_loss = None
     if use_megatron:
       seq_lb_loss = self.megatron_seq_aux_loss(
           pre_bias_logits if pre_bias_logits is not None else gate_logits, token_mask=token_mask
       )
 
-    if self._batch_split_topk_before_ag():
+    if self._batch_split_topk_in_route():
       per_expert_scale = None if self.per_expert_scale is None else self.per_expert_scale[...]
       if per_expert_scale is not None and cfg.shard_mode == ShardMode.EXPLICIT:
         per_expert_scale = self._maybe_shard_with_pspec(per_expert_scale, P())
@@ -10046,13 +10171,15 @@ class RoutedMoE(nnx.Module):
       moe_inputs: jax.Array,
       route_in: tuple,
   ) -> tuple[jax.Array, jax.Array | None, tuple]:
-    """Weight-free EP All-Gather of microbatch tokens and routing metadata on SC0.
+    """Weight-free EP dispatch of microbatch tokens and routing metadata (ragged A2A or RoE All-Gather).
 
     Returns:
       (x_val_ag, x_scale_ag, route_ag), each carrying a leading size-1 EP axis
       sharded over `self._expert_parallelism_name` so every EP shard owns an
       independent local slice with zero boundary all-reduces in backward.
     """
+    if self._batch_split_use_ragged_a2a():
+      return batch_split_ragged.dispatch(self, moe_inputs, route_in)
     topk_before_ag = self._batch_split_topk_before_ag()
     has_pre_bias = (not topk_before_ag) and (route_in[1] is not None)
     specs = self._batch_split_pspecs(moe_inputs, has_pre_bias=has_pre_bias)
@@ -10160,8 +10287,9 @@ class RoutedMoE(nnx.Module):
       route_in: tuple,
       g_x_val_ag: jax.Array,
       g_route_ag_diff: tuple,
+      route_ag: tuple | None = None,
   ) -> tuple[jax.Array, tuple]:
-    """Weight-free backward of `batch_split_dispatch` (EP Reduce-Scatter on SC0).
+    """Weight-free backward of `batch_split_dispatch` (ragged A2A or RoE EP Reduce-Scatter).
 
     Explicitly implements the VJP of `batch_split_dispatch` instead of relying on
     `jax.vjp` so that:
@@ -10169,8 +10297,12 @@ class RoutedMoE(nnx.Module):
          high-precision (`bfloat16`) `g_x_val_ag` cotangents from `gmm` backward without
          hitting JAX's primal/cotangent dtype equality check on `float8`.
       2. No dispatch VJP residuals need to be carried across backward phases.
-      3. The EP reduce-scatter runs pinned to SparseCore `core_id` (`SC0`).
+      3. In RoE mode, the EP reduce-scatter runs pinned to SparseCore `core_id` (`SC0`).
     """
+    if self._batch_split_use_ragged_a2a():
+      if route_ag is None:
+        raise ValueError("batch_split_dispatch_bwd requires route_ag when use_ring_of_experts=False.")
+      return batch_split_ragged.dispatch_bwd(self, moe_inputs, route_in, g_x_val_ag, g_route_ag_diff, route_ag)
     topk_before_ag = self._batch_split_topk_before_ag()
     has_pre_bias = (not topk_before_ag) and (route_in[1] is not None)
     specs = self._batch_split_pspecs(moe_inputs, has_pre_bias=has_pre_bias)
@@ -10323,7 +10455,7 @@ class RoutedMoE(nnx.Module):
     return bool(
         cfg.use_tokamax_gmm
         and cfg.use_gmm_v2
-        and cfg.hardware != "cpu"
+        and cfg.hardware == "tpu"
         and not cfg.prefuse_moe_weights
         and not cfg.mlp_bias
         and not cfg.fp8_moe_fake_quant
@@ -10354,42 +10486,71 @@ class RoutedMoE(nnx.Module):
       return_wgrad_hooks: bool = False,
   ):
     """Runs local expert permute -> GMMs -> unpermute without EP dispatch/combine."""
-    topk_before_ag = self._batch_split_topk_before_ag()
-    has_pre_bias = (not topk_before_ag) and (route_ag[1] is not None)
-    specs = self._batch_split_pspecs(moe_inputs_ref, has_pre_bias=has_pre_bias)
-    ep_spec = specs["ep_spec"]
-    disp_gate = specs["disp_gate"]
-    if topk_before_ag:
-      route_ag_pspec = (
-          P(ep_spec, *disp_gate),
-          P(ep_spec, *disp_gate),
-          P(ep_spec, disp_gate[0], None) if route_ag[2] is not None else None,
-      )
-    else:
-      route_ag_pspec = (
-          P(ep_spec, *disp_gate),
-          P(ep_spec, *disp_gate) if route_ag[1] is not None else None,
-      )
-    route_ag_pspec = (*route_ag_pspec, P(ep_spec, disp_gate[0], disp_gate[1]) if route_ag[-1] is not None else None)
     w0_kernel, w1_kernel, wo_kernel, w0_bias, w1_bias, wo_bias = self._batch_split_prepare_weights()
     emit_wgrad_hooks = bool(return_wgrad_hooks and self._batch_split_can_accum_wgrad())
-    dispatched = {
-        "is_batch_sharded_by_expert": specs["is_batch_sharded_by_expert"],
-        "x_val": x_val_ag,
-        "x_scale": x_scale_ag,
-        "x_val_pspec": specs["x_val_pspec"],
-        "x_scale_pspec": specs["x_scale_pspec"],
-        "route_ag": route_ag,
-        "route_ag_pspec": route_ag_pspec,
-        "topk_before_all_gather": topk_before_ag,
-        "input_partition_pspec": specs["input_partition_pspec"],
-        "gate_logits_pspec": specs["gate_logits_pspec"],
-        "pre_bias_logits_pspec": specs["pre_bias_logits_pspec"],
-        "output_pspec": specs["output_pspec"],
-        "y_partial_pspec": specs["y_partial_pspec"],
-        "input_ids": input_ids,
-        "emit_wgrad_hooks": emit_wgrad_hooks,
-    }
+    if self._batch_split_use_ragged_a2a():
+      _, dens, _, mask, _ = route_ag
+      specs = batch_split_ragged.ragged_specs(self, moe_inputs_ref, has_dens=dens is not None, has_mask=mask is not None)
+      route_ag_pspec = (
+          specs.w_recv_pspec,
+          specs.dens_pspec if dens is not None else None,
+          specs.gate_pspec,
+          specs.mask_pspec if mask is not None else None,
+          specs.meta_pspecs,
+      )
+      dispatched = {
+          "ragged": True,
+          "is_batch_sharded_by_expert": moe_inputs_ref.shape[0] > 1,
+          "x_val": x_val_ag,
+          "x_scale": x_scale_ag,
+          "x_val_pspec": specs.x_recv_pspec,
+          "x_scale_pspec": None,
+          "route_ag": route_ag,
+          "route_ag_pspec": route_ag_pspec,
+          "topk_before_all_gather": True,
+          "input_partition_pspec": specs.input_pspec,
+          "gate_logits_pspec": specs.gate_pspec,
+          "pre_bias_logits_pspec": None,
+          "output_pspec": specs.output_pspec,
+          "y_partial_pspec": specs.y_recv_pspec,
+          "input_ids": input_ids,
+          "emit_wgrad_hooks": emit_wgrad_hooks,
+      }
+    else:
+      topk_before_ag = self._batch_split_topk_before_ag()
+      has_pre_bias = (not topk_before_ag) and (route_ag[1] is not None)
+      specs = self._batch_split_pspecs(moe_inputs_ref, has_pre_bias=has_pre_bias)
+      ep_spec = specs["ep_spec"]
+      disp_gate = specs["disp_gate"]
+      if topk_before_ag:
+        route_ag_pspec = (
+            P(ep_spec, *disp_gate),
+            P(ep_spec, *disp_gate),
+            P(ep_spec, disp_gate[0], None) if route_ag[2] is not None else None,
+        )
+      else:
+        route_ag_pspec = (
+            P(ep_spec, *disp_gate),
+            P(ep_spec, *disp_gate) if route_ag[1] is not None else None,
+        )
+      route_ag_pspec = (*route_ag_pspec, P(ep_spec, disp_gate[0], disp_gate[1]) if route_ag[-1] is not None else None)
+      dispatched = {
+          "is_batch_sharded_by_expert": specs["is_batch_sharded_by_expert"],
+          "x_val": x_val_ag,
+          "x_scale": x_scale_ag,
+          "x_val_pspec": specs["x_val_pspec"],
+          "x_scale_pspec": specs["x_scale_pspec"],
+          "route_ag": route_ag,
+          "route_ag_pspec": route_ag_pspec,
+          "topk_before_all_gather": topk_before_ag,
+          "input_partition_pspec": specs["input_partition_pspec"],
+          "gate_logits_pspec": specs["gate_logits_pspec"],
+          "pre_bias_logits_pspec": specs["pre_bias_logits_pspec"],
+          "output_pspec": specs["output_pspec"],
+          "y_partial_pspec": specs["y_partial_pspec"],
+          "input_ids": input_ids,
+          "emit_wgrad_hooks": emit_wgrad_hooks,
+      }
     with jax.named_scope("batch_split_experts"):
       y_part, lb_loss, bs_aux = self.sparse_matmul(
           None,
@@ -10417,8 +10578,14 @@ class RoutedMoE(nnx.Module):
       return y_part, lb_loss, aux, ()
     return y_part, lb_loss, aux
 
-  def batch_split_combine(self, y_partial: jax.Array, moe_inputs_ref: jax.Array) -> jax.Array:
-    """Weight-free EP Reduce-Scatter (`psum_scatter`) of expert partial outputs on SC0."""
+  def batch_split_combine(
+      self, y_partial: jax.Array, moe_inputs_ref: jax.Array, route_ag: tuple | None = None
+  ) -> jax.Array:
+    """Weight-free EP combine of expert partial outputs (ragged A2A or RoE Reduce-Scatter on SC0)."""
+    if self._batch_split_use_ragged_a2a():
+      if route_ag is None:
+        raise ValueError("batch_split_combine requires route_ag when use_ring_of_experts=False.")
+      return batch_split_ragged.combine(self, y_partial, moe_inputs_ref, route_ag)
     specs = self._batch_split_pspecs(moe_inputs_ref, has_pre_bias=False)
     num_ep = self.get_expert_parallelism_size()
     ep_axis = self._expert_parallelism_name
@@ -10443,9 +10610,18 @@ class RoutedMoE(nnx.Module):
       return _combine_body(y_partial)
 
   def batch_split_combine_bwd(
-      self, g_out: jax.Array, moe_inputs_ref: jax.Array, *, defer_dequant: bool = False
+      self,
+      g_out: jax.Array,
+      moe_inputs_ref: jax.Array,
+      route_ag: tuple | None = None,
+      *,
+      defer_dequant: bool = False,
   ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Weight-free backward of `batch_split_combine` (EP All-Gather on SC0, optional FP8)."""
+    """Weight-free backward of `batch_split_combine` (ragged A2A or RoE EP All-Gather on SC0)."""
+    if self._batch_split_use_ragged_a2a():
+      if route_ag is None:
+        raise ValueError("batch_split_combine_bwd requires route_ag when use_ring_of_experts=False.")
+      return batch_split_ragged.combine_bwd(self, g_out, moe_inputs_ref, route_ag)
     specs = self._batch_split_pspecs(moe_inputs_ref, has_pre_bias=False)
     num_ep = self.get_expert_parallelism_size()
     ep_axis = self._expert_parallelism_name
