@@ -265,8 +265,10 @@ class DeepSeek41Engram(nnx.Module):
     self.embed = nnx.Param(
         jnp.zeros((padded_engram_rows(num_embeddings), self.head_dim), dtype=config.weight_dtype),
         # Rows over every chip (as upstream's ParallelEngramEmbedding): the lookup is a masked local gather plus a
-        # reduction, and loading never moves the ~100 GB tables across chips.
-        out_sharding=("embed", None),
+        # reduction, and loading never moves the ~100 GB tables across chips. Uses `engram_vocab` rather than `embed` so
+        # custom rules that exclude `expert`/`context` from dense weights (e.g. `ep-as-dp`, `cp-as-ep-dense-fsdp`) still
+        # shard the 196B Engram tables across all devices.
+        out_sharding=("engram_vocab", None),
     )
     self.wkv = DenseGeneral(
         in_features_shape=self.n_hash_cols * self.head_dim,

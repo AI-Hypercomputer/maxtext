@@ -93,4 +93,5 @@ logical_axis_rules: [
                       ['norm', ['tensor']],
                       ['layers', 'stage'],
                       ['engram_dim', ['tensor']],
+                      ['engram_vocab', ['fsdp', 'context', 'expert', 'tensor']],
                   ]

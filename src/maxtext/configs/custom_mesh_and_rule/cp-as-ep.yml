@@ -85,4 +85,5 @@ logical_axis_rules: [
                       ['layers', 'stage'],
                       ['embed', ['fsdp', 'context', 'expert']],
                       ['embed_attn', ['fsdp', 'context', 'expert']],
+                      ['engram_vocab', ['fsdp', 'context', 'expert']],
                   ]

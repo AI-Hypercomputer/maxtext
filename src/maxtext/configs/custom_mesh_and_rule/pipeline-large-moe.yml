@@ -76,4 +76,5 @@ logical_axis_rules: [
                       ['exp_with_fsdp', 'fsdp'],
                       ['paged_kv_heads', ['tensor']],
                       ['engram_dim', ['tensor']],
+                      ['engram_vocab', ['fsdp', 'context', 'expert', 'tensor']],
                     ]
