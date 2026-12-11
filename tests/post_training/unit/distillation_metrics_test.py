@@ -1205,6 +1205,371 @@ class DistillationMetricsTest(unittest.TestCase):
     # len(layer_indices).
     np.testing.assert_allclose(feature_loss(s_sel, True, full_t, False), reference, rtol=1e-6)
 
+  # --- Offline GRPO -------------------------------------------------------
+
+  def _grpo_inputs(self):
+    vocab_size, batch_size, seq_len = 16, 2, 8
+    rng = np.random.default_rng(15)
+    s_logits = jnp.asarray(rng.normal(size=(batch_size, seq_len, vocab_size)).astype(np.float32))
+    t_logits = jnp.asarray(rng.normal(size=(batch_size, seq_len, vocab_size)).astype(np.float32))
+    targets = jnp.asarray(rng.integers(1, vocab_size, size=(batch_size, seq_len)).astype(np.int32))
+    old_logprobs = jnp.asarray(rng.normal(-3.0, 0.5, size=(batch_size, seq_len)).astype(np.float32))
+    advantages = jnp.repeat(jnp.array([[1.0], [-0.5]], jnp.float32), seq_len, axis=1)
+    return s_logits, t_logits, targets, old_logprobs, advantages, vocab_size
+
+  def test_offline_grpo_loss_is_ppo_clip_plus_teacher_kl(self):
+    """Legacy GRPO (pos_only_kl=False, seq_norm=False) matches unshaped PPO-clip + KL, chunking-invariant."""
+    s_logits, t_logits, targets, old_lp, adv, vocab_size = self._grpo_inputs()
+    clip_eps, kl_weight = 0.2, 0.3
+
+    def run(num_chunks):
+      strategy = distillation_utils.CombinedDistillationStrategy(
+          student_forward_fn=None,
+          teacher_forward_fn=None,
+          alpha=0.5,
+          vocab_size=vocab_size,
+          logit_loss_chunks=num_chunks,
+          grpo_clip_eps=clip_eps,
+          grpo_kl_weight=kl_weight,
+          grpo_pos_only_kl=False,
+          grpo_seq_norm=False,
+      )
+      labels = strategy.create_labels(targets)
+      t_out = distillation_utils.DistillationForwardOutput(logits=t_logits)
+
+      def f(s):
+        return strategy.compute_loss(
+            distillation_utils.DistillationForwardOutput(logits=s), t_out, labels, old_logprobs=old_lp, advantages=adv
+        )
+
+      return jax.value_and_grad(f, has_aux=True)(s_logits)
+
+    (loss, metrics), grad = run(1)
+    token_lp = jnp.take_along_axis(jax.nn.log_softmax(s_logits), targets[..., None], -1)[..., 0]
+    ratio = jnp.exp(jnp.clip(token_lp - old_lp, -5.0, 5.0))
+    policy = float(jnp.mean(-jnp.minimum(ratio * adv, jnp.clip(ratio, 1 - clip_eps, 1 + clip_eps) * adv)))
+    np.testing.assert_allclose(_mean(metrics["distill/grpo_policy_loss"]), policy, rtol=1e-5)
+    np.testing.assert_allclose(float(loss), policy + kl_weight * _mean(metrics["distill/soft_loss"]), rtol=1e-5)
+    (loss_c, _), grad_c = run(4)
+    np.testing.assert_allclose(float(loss_c), float(loss), rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(grad_c), np.asarray(grad), rtol=1e-4, atol=1e-7)
+
+  def test_offline_grpo_pos_only_kl_masks_negative_kl_and_keeps_t1_metric(self):
+    """grpo_pos_only_kl=True zeros KL gradient on advantages <= 0 and normalizes soft_loss by sum(kl_mask)."""
+    s_logits, t_logits, targets, old_lp, adv, vocab_size = self._grpo_inputs()
+    # adv[0] = +1.0, adv[1] = -0.5; use grpo_seq_norm=False to isolate pos_only_kl.
+    for temperature in (1.0, 2.0):
+      with self.subTest(temperature=temperature):
+        strategy = distillation_utils.CombinedDistillationStrategy(
+            student_forward_fn=None,
+            teacher_forward_fn=None,
+            temperature=temperature,
+            vocab_size=vocab_size,
+            logit_loss_chunks=1,
+            grpo_clip_eps=0.2,
+            grpo_kl_weight=0.5,
+            grpo_pos_only_kl=True,
+            grpo_seq_norm=False,
+        )
+        labels = strategy.create_labels(targets)
+
+        def loss_for_teacher(s, t, strategy=strategy, labels=labels):
+          return strategy.compute_loss(
+              distillation_utils.DistillationForwardOutput(logits=s),
+              distillation_utils.DistillationForwardOutput(logits=t),
+              labels,
+              old_logprobs=old_lp,
+              advantages=adv,
+          )
+
+        (loss_a, metrics_a), grad_a = jax.value_and_grad(loss_for_teacher, has_aux=True)(s_logits, t_logits)
+        # Perturb teacher logits non-uniformly only on the negative-advantage row (row 1): soft_loss and student grad
+        # must not change, while kl_div_T1 (which tracks all valid tokens) must change.
+        t_perturbed = t_logits.at[1, :, 0].set(t_logits[1, :, 0] + 5.0)
+        (loss_b, metrics_b), grad_b = jax.value_and_grad(loss_for_teacher, has_aux=True)(s_logits, t_perturbed)
+        np.testing.assert_allclose(float(loss_a), float(loss_b), rtol=1e-6)
+        np.testing.assert_allclose(np.asarray(grad_a), np.asarray(grad_b), rtol=1e-6, atol=1e-7)
+        self.assertNotAlmostEqual(_mean(metrics_a["distill/kl_div_T1"]), _mean(metrics_b["distill/kl_div_T1"]), places=2)
+
+        # soft_loss and kl_div_at_T must be normalized by the positive-advantage token count (row 0 = 8 tokens),
+        # while kl_div_T1 uses all valid tokens (16 tokens).
+        self.assertEqual(float(metrics_a["distill/soft_loss"][1]), float(targets.shape[1]))
+        self.assertEqual(float(metrics_a["distill/kl_div_at_T"][1]), float(targets.shape[1]))
+        self.assertEqual(float(metrics_a["distill/kl_div_T1"][1]), float(targets.size))
+        expected_kl_pos = optax.kl_divergence(
+            jax.nn.log_softmax(s_logits[0] / temperature, axis=-1),
+            jax.nn.softmax(t_logits[0] / temperature, axis=-1),
+        )
+        np.testing.assert_allclose(
+            _mean(metrics_a["distill/soft_loss"]), float(jnp.mean(expected_kl_pos) * (temperature**2)), rtol=1e-5
+        )
+        expected_t1_all = optax.kl_divergence(
+            jax.nn.log_softmax(s_logits, axis=-1),
+            jax.nn.softmax(t_logits, axis=-1),
+        )
+        np.testing.assert_allclose(_mean(metrics_a["distill/kl_div_T1"]), float(jnp.mean(expected_t1_all)), rtol=1e-5)
+
+  def test_offline_grpo_seq_norm_equalizes_lengths_and_focuses_neg_tail(self):
+    """grpo_seq_norm=True equalizes sequence weights, restricts negative PG to trailing non-stop tokens, and chunks."""
+    vocab_size, batch_size, seq_len = 128, 2, 8
+    rng = np.random.default_rng(21)
+    s_logits = jnp.asarray(rng.normal(size=(batch_size, seq_len, vocab_size)).astype(np.float32))
+    t_logits = jnp.asarray(rng.normal(size=(batch_size, seq_len, vocab_size)).astype(np.float32))
+    old_lp = jnp.asarray(rng.normal(-3.0, 0.5, size=(batch_size, seq_len)).astype(np.float32))
+
+    # 1. Equal per-sequence weight for long (6 tokens) vs short (2 tokens) positive-advantage sequences.
+    targets_len = jnp.array(
+        [[5, 6, 7, 8, 9, 10, 0, 0], [11, 12, 0, 0, 0, 0, 0, 0]],
+        dtype=jnp.int32,
+    )
+    adv_pos = jnp.ones((batch_size, seq_len), dtype=jnp.float32)
+    strategy_eq = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        logit_loss_chunks=1,
+        grpo_clip_eps=0.2,
+        grpo_kl_weight=0.0,
+        grpo_pos_only_kl=True,
+        grpo_seq_norm=True,
+    )
+    labels_len = strategy_eq.create_labels(targets_len)
+    loss_eq, metrics_eq = strategy_eq.compute_loss(
+        distillation_utils.DistillationForwardOutput(logits=s_logits),
+        distillation_utils.DistillationForwardOutput(logits=t_logits),
+        labels_len,
+        old_logprobs=old_lp,
+        advantages=adv_pos,
+    )
+    token_lp = jnp.take_along_axis(jax.nn.log_softmax(s_logits), targets_len[..., None], -1)[..., 0]
+    ratio = jnp.exp(jnp.clip(token_lp - old_lp, -5.0, 5.0))
+    per_tok_pg = -jnp.minimum(ratio * adv_pos, jnp.clip(ratio, 0.8, 1.2) * adv_pos)
+    expected_seq_mean = 0.5 * (jnp.mean(per_tok_pg[0, :6]) + jnp.mean(per_tok_pg[1, :2]))
+    np.testing.assert_allclose(float(loss_eq), float(expected_seq_mean), rtol=1e-5)
+    np.testing.assert_allclose(_mean(metrics_eq["distill/grpo_policy_loss"]), float(expected_seq_mean), rtol=1e-5)
+
+    # 2. Negative-advantage tail focusing + stop token exclusion + chunking invariance.
+    # Row 0 (positive): all 8 tokens valid.
+    # Row 1 (negative): indices 0..4 are non-stop tokens, indices 5..6 are stop tokens (1, 106), index 7 is pad (0).
+    # With grpo_neg_tail_tokens=4, c_rev <= 4 picks valid indices 3, 4, 5, 6; stop_token_ids=[1, 106] excludes 5 and 6,
+    # leaving only indices 3 and 4 penalized.
+    targets_tail = jnp.array(
+        [[5, 6, 7, 8, 9, 10, 11, 12], [5, 6, 7, 8, 9, 1, 106, 0]],
+        dtype=jnp.int32,
+    )
+    adv_mixed = jnp.repeat(jnp.array([[1.0], [-1.0]], dtype=jnp.float32), seq_len, axis=1)
+    token_lp_tail = jnp.take_along_axis(jax.nn.log_softmax(s_logits), targets_tail[..., None], -1)[..., 0]
+    # Keep ratio within [1 - clip_eps, 1 + clip_eps] with per-token variation so unmasked tokens carry gradient.
+    old_lp_tail = token_lp_tail - jnp.asarray(rng.uniform(-0.08, 0.08, size=(batch_size, seq_len)).astype(np.float32))
+
+    def run_tail(num_chunks):
+      strategy = distillation_utils.CombinedDistillationStrategy(
+          student_forward_fn=None,
+          teacher_forward_fn=None,
+          vocab_size=vocab_size,
+          logit_loss_chunks=num_chunks,
+          grpo_clip_eps=0.2,
+          grpo_kl_weight=0.0,
+          grpo_pos_only_kl=True,
+          grpo_seq_norm=True,
+          grpo_neg_tail_tokens=4,
+          grpo_stop_token_ids=[1, 106],
+      )
+      labels = strategy.create_labels(targets_tail)
+
+      def f(s):
+        return strategy.compute_loss(
+            distillation_utils.DistillationForwardOutput(logits=s),
+            distillation_utils.DistillationForwardOutput(logits=t_logits),
+            labels,
+            old_logprobs=old_lp_tail,
+            advantages=adv_mixed,
+        )
+
+      return jax.value_and_grad(f, has_aux=True)(s_logits)
+
+    (loss_tail, _), grad_tail = run_tail(1)
+    ratio_tail = jnp.exp(jnp.clip(token_lp_tail - old_lp_tail, -5.0, 5.0))
+    pg_tail = -jnp.minimum(ratio_tail * adv_mixed, jnp.clip(ratio_tail, 0.8, 1.2) * adv_mixed)
+    expected_tail_mean = 0.5 * (jnp.mean(pg_tail[0, :8]) + jnp.mean(pg_tail[1, 3:5]))
+    np.testing.assert_allclose(float(loss_tail), float(expected_tail_mean), rtol=1e-5)
+    # Row 1 positions outside indices [3, 4] (early prefix 0..2, stop tokens 5..6, pad 7) must have zero gradient.
+    np.testing.assert_allclose(np.asarray(grad_tail[1, :3]), 0.0, atol=1e-7)
+    np.testing.assert_allclose(np.asarray(grad_tail[1, 5:]), 0.0, atol=1e-7)
+    self.assertGreater(float(jnp.max(jnp.abs(grad_tail[1, 3:5]))), 0.0)
+
+    # Full-sequence c_rev/eff_seq_len/num_seqs must make chunked execution match unchunked execution.
+    (loss_chunked, _), grad_chunked = run_tail(4)
+    np.testing.assert_allclose(float(loss_chunked), float(loss_tail), rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(grad_chunked), np.asarray(grad_tail), rtol=1e-5, atol=1e-7)
+
+  def test_offline_grpo_disabled_without_inputs(self):
+    """Without old_logprobs/advantages the loss is unchanged and no GRPO metric is emitted."""
+    s_logits, t_logits, targets, old_lp, _, vocab_size = self._grpo_inputs()
+    strategy = _make_strategy(vocab_size)
+    s_out = distillation_utils.DistillationForwardOutput(logits=s_logits)
+    t_out = distillation_utils.DistillationForwardOutput(logits=t_logits)
+    labels = strategy.create_labels(targets)
+    _, metrics = strategy.compute_loss(s_out, t_out, labels)
+    self.assertNotIn("distill/grpo_policy_loss", metrics)
+    with self.assertRaisesRegex(ValueError, "both old_logprobs and advantages"):
+      strategy.compute_loss(s_out, t_out, labels, old_logprobs=old_lp)
+    with self.assertRaisesRegex(ValueError, "grpo_clip_eps"):
+      distillation_utils.CombinedDistillationStrategy(
+          student_forward_fn=None, teacher_forward_fn=None, vocab_size=8, grpo_clip_eps=0.0
+      )
+    with self.assertRaisesRegex(ValueError, "grpo_neg_tail_tokens"):
+      distillation_utils.CombinedDistillationStrategy(
+          student_forward_fn=None, teacher_forward_fn=None, vocab_size=8, grpo_neg_tail_tokens=0
+      )
+
+  def test_offline_grpo_all_negative_advantages_and_empty_stop_tokens(self):
+    """All-negative advantages with pos_only_kl=True stay finite; empty stop_token_ids penalizes all tail tokens."""
+    s_logits, t_logits, targets, old_lp, _, vocab_size = self._grpo_inputs()
+    adv_all_neg = -jnp.ones(targets.shape, dtype=jnp.float32)
+    strategy = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        logit_loss_chunks=1,
+        grpo_clip_eps=0.2,
+        grpo_kl_weight=0.5,
+        grpo_pos_only_kl=True,
+        grpo_seq_norm=True,
+        grpo_neg_tail_tokens=4,
+        grpo_stop_token_ids=[],
+    )
+    labels = strategy.create_labels(targets)
+    t_out = distillation_utils.DistillationForwardOutput(logits=t_logits)
+
+    def _loss(s):
+      return strategy.compute_loss(
+          distillation_utils.DistillationForwardOutput(logits=s),
+          t_out,
+          labels,
+          old_logprobs=old_lp,
+          advantages=adv_all_neg,
+      )
+
+    (loss, metrics), grad = jax.value_and_grad(_loss, has_aux=True)(s_logits)
+    self.assertTrue(bool(jnp.isfinite(loss)))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grad))))
+    self.assertEqual(float(metrics["distill/soft_loss"][1]), 0.0)
+    self.assertEqual(float(metrics["distill/grpo_policy_loss"][1]), float(targets.shape[0]))
+    # Leading tokens outside the 4-token tail have zero gradient; trailing 4 tokens have non-zero gradient.
+    np.testing.assert_allclose(np.asarray(grad[:, :-4]), 0.0, atol=1e-7)
+    self.assertGreater(float(jnp.max(jnp.abs(grad[:, -4:]))), 0.0)
+
+  def test_offline_grpo_fused_matches_unfused(self):
+    """Fused LM-head GRPO loss, positive-only KL, sequence-normalized tail shaping, and target log-probs match unfused."""
+    s_hidden, t_hidden, s_emb, t_emb, targets, vocab_size = self._fused_inputs()
+    head = distillation_utils.LMHeadSpec(True, 3.0, logits_dot_in_fp32=True)
+    rng = np.random.default_rng(16)
+    old_lp = jnp.asarray(rng.normal(-3.0, 0.5, size=targets.shape).astype(np.float32))
+    # Mix positive/negative advantages, trailing padding, and stop tokens to exercise shaping across fused chunks.
+    targets = targets.at[0, -1].set(0).at[1, -2].set(1).at[1, -1].set(0)
+    adv = jnp.repeat(jnp.array([[1.0], [-0.5]], dtype=jnp.float32), targets.shape[1], axis=1)
+    kwargs = {
+        "student_forward_fn": None,
+        "teacher_forward_fn": None,
+        "vocab_size": vocab_size,
+        "grpo_pos_only_kl": True,
+        "grpo_seq_norm": True,
+        "grpo_neg_tail_tokens": 2,
+        "grpo_stop_token_ids": [1, 106],
+    }
+    fused = distillation_utils.CombinedDistillationStrategy(
+        fused_lm_head_chunks=2, student_lm_head=head, teacher_lm_head=head, **kwargs
+    )
+    unfused = distillation_utils.CombinedDistillationStrategy(**kwargs)
+    labels = fused.create_labels(targets)
+    s_logits = self._reference_logits(s_hidden, s_emb, head)
+    t_logits = self._reference_logits(t_hidden, t_emb, head)
+
+    def f_fused(sh):
+      return fused.compute_loss(
+          distillation_utils.DistillationForwardOutput(logits=(sh, s_emb)),
+          distillation_utils.DistillationForwardOutput(logits=(t_hidden, t_emb)),
+          labels,
+          old_logprobs=old_lp,
+          advantages=adv,
+      )
+
+    def f_unfused(sh):
+      return unfused.compute_loss(
+          distillation_utils.DistillationForwardOutput(logits=self._reference_logits(sh, s_emb, head)),
+          distillation_utils.DistillationForwardOutput(logits=t_logits),
+          labels,
+          old_logprobs=old_lp,
+          advantages=adv,
+      )
+
+    (loss_f, metrics_f), grad_f = jax.value_and_grad(f_fused, has_aux=True)(s_hidden)
+    (loss_u, metrics_u), grad_u = jax.value_and_grad(f_unfused, has_aux=True)(s_hidden)
+    np.testing.assert_allclose(float(loss_f), float(loss_u), rtol=1e-5)
+    np.testing.assert_allclose(_mean(metrics_f["distill/soft_loss"]), _mean(metrics_u["distill/soft_loss"]), rtol=1e-5)
+    np.testing.assert_allclose(
+        _mean(metrics_f["distill/grpo_policy_loss"]), _mean(metrics_u["distill/grpo_policy_loss"]), rtol=1e-5
+    )
+    np.testing.assert_allclose(np.asarray(grad_f), np.asarray(grad_u), rtol=1e-4, atol=1e-6)
+    lp_f = fused.target_logprobs(distillation_utils.DistillationForwardOutput(logits=(s_hidden, s_emb)), targets)
+    lp_u = unfused.target_logprobs(distillation_utils.DistillationForwardOutput(logits=s_logits), targets)
+    np.testing.assert_allclose(np.asarray(lp_f), np.asarray(lp_u), rtol=1e-5, atol=1e-6)
+
+  def test_offline_grpo_masked_non_finite_inputs_stay_finite(self):
+    """Non-finite values at masked positions (or teacher logits with grpo_kl_weight=0) do not produce NaN."""
+    s_logits, t_logits, targets, old_lp, adv, vocab_size = self._grpo_inputs()
+    targets_padded = targets.at[:, -2:].set(0)
+    s_poisoned = s_logits.at[:, -2:, :].set(jnp.nan)
+    old_lp_poisoned = old_lp.at[:, -2:].set(-jnp.inf)
+    adv_poisoned = adv.at[:, -2:].set(jnp.nan)
+    t_poisoned = t_logits.at[:, :, 0].set(jnp.nan)
+    strategy = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None,
+        teacher_forward_fn=None,
+        vocab_size=vocab_size,
+        logit_loss_chunks=1,
+        grpo_clip_eps=0.2,
+        grpo_kl_weight=0.0,
+        grpo_seq_norm=True,
+    )
+    labels = strategy.create_labels(targets_padded)
+
+    def _loss(s, t, olp, a):
+      return strategy.compute_loss(
+          distillation_utils.DistillationForwardOutput(logits=s),
+          distillation_utils.DistillationForwardOutput(logits=t),
+          labels,
+          old_logprobs=olp,
+          advantages=a,
+      )[0]
+
+    loss_clean, grad_clean = jax.value_and_grad(_loss)(s_logits, t_logits, old_lp, adv)
+    loss_poison, grad_poison = jax.value_and_grad(_loss)(s_poisoned, t_poisoned, old_lp_poisoned, adv_poisoned)
+    with self.subTest(name="finite_loss"):
+      self.assertTrue(bool(jnp.isfinite(loss_poison)))
+      np.testing.assert_allclose(float(loss_poison), float(loss_clean), rtol=1e-6)
+    with self.subTest(name="finite_grad"):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(grad_poison))))
+      np.testing.assert_allclose(np.asarray(grad_poison), np.asarray(grad_clean), rtol=1e-6, atol=1e-7)
+
+  def test_target_logprobs_unfused_chunked_matches_unchunked(self):
+    """Unfused target_logprobs respects logit_loss_chunks and matches unchunked output."""
+    s_logits, _, targets, _, _, vocab_size = self._grpo_inputs()
+    s_out = distillation_utils.DistillationForwardOutput(logits=s_logits)
+    unchunked = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None, teacher_forward_fn=None, vocab_size=vocab_size, logit_loss_chunks=1
+    )
+    chunked = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=None, teacher_forward_fn=None, vocab_size=vocab_size, logit_loss_chunks=4
+    )
+    np.testing.assert_allclose(
+        np.asarray(chunked.target_logprobs(s_out, targets)),
+        np.asarray(unchunked.target_logprobs(s_out, targets)),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

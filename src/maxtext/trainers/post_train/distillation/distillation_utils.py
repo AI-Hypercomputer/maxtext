@@ -122,6 +122,10 @@ class MaxTextTrainingInput(peft_trainer.TrainingInput):
   #: Top-K logits from the teacher model.
   top_k_logits: jax.Array | None = None
   top_k_indices: jax.Array | None = None
+  #: Offline GRPO: per-token log-probs of the targets under the initial student, [batch, seq].
+  old_logprobs: jax.Array | None = None
+  #: Offline GRPO: per-token (broadcast per-sequence) advantages, [batch, seq].
+  advantages: jax.Array | None = None
 
 
 # -----------------------------------------------------------------------------
@@ -195,6 +199,8 @@ class MaxTextToTunixIterator:
         targets_segmentation=targets_segmentation,
         top_k_logits=batch.get("top_k_logits"),
         top_k_indices=batch.get("top_k_indices"),
+        old_logprobs=batch.get("old_logprobs"),
+        advantages=batch.get("advantages"),
     )
 
 
@@ -315,6 +321,7 @@ METRIC_TEACHER_MOE_LB_LOSS = "distill/teacher_moe_lb_loss"
 METRIC_TEMPERATURE = "distill/temperature"
 METRIC_ALPHA = "distill/alpha"
 METRIC_BETA_FEATURE = "distill/beta_feature"
+METRIC_GRPO_POLICY_LOSS = "distill/grpo_policy_loss"
 
 
 def compute_schedule(
@@ -489,6 +496,7 @@ def _logit_loss_sums(
     unit_temperature: bool,
     zero_hard_loss_weight: bool,
     reverse_kl_weight: float = 0.0,
+    kl_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Masked sums of (KL at T, KL at T=1, student CE, teacher CE) over full-vocabulary logits.
 
@@ -505,6 +513,8 @@ def _logit_loss_sums(
     reverse_kl_weight: Weight w of the reverse KL(S || T) in the soft loss
       (1 - w) * KL(T || S) + w * KL(S || T), both at `temperature`. 0 (default)
       is the plain forward KL. The T=1 KL metric is always the forward KL.
+    kl_mask: Optional mask [batch, seq] applied only to `kl_soft_sum` (defaults to `mask`).
+      The T=1 KL metric and CE losses always use `mask`.
 
   Returns:
     (kl_at_T_sum, kl_T1_sum, student_ce_sum, teacher_ce_sum).
@@ -526,7 +536,8 @@ def _logit_loss_sums(
       kl_soft_pos = (1.0 - reverse_kl_weight) * forward_kl_pos + reverse_kl_weight * reverse_kl_pos
     else:
       kl_soft_pos = forward_kl_pos
-  kl_soft_sum = _masked_sum(kl_soft_pos, mask)
+  kl_weights = mask if kl_mask is None else kl_mask
+  kl_soft_sum = _masked_sum(kl_soft_pos, kl_weights)
   if unit_temperature:
     assert forward_kl_pos is not None
     kl_t1_sum = jax.lax.stop_gradient(_masked_sum(forward_kl_pos, mask))
@@ -614,6 +625,96 @@ def _top_k_logit_loss_sums(
   return kl_soft_sum, zero, ce_student_sum, zero
 
 
+def _token_logprobs(logits: jax.Array, targets: jax.Array) -> jax.Array:
+  """Returns log softmax(logits) at the integer targets, [batch, seq], in float32."""
+  log_p = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
+  return jnp.take_along_axis(log_p, targets[..., None], axis=-1)[..., 0]
+
+
+def _ppo_clip_policy_loss_sum(
+    s_logits: jax.Array,
+    targets: jax.Array,
+    weight: jax.Array,
+    old_logprobs: jax.Array,
+    advantages: jax.Array,
+    *,
+    clip_eps: float,
+) -> jax.Array:
+  """Weighted sum of the negated PPO-clip surrogate -min(r * A, clip(r, 1 - eps, 1 + eps) * A).
+
+  r = exp(log pi(target) - old_logprobs) is computed from the student's T=1 log-probs, with the log-ratio
+  clamped to [-5, 5] for numerical safety. `old_logprobs` and `advantages` get no gradient. Masked positions
+  (`weight <= 0`) are zeroed before `log_softmax` so non-finite values there cannot produce `0 * NaN` in
+  either the loss or its gradient.
+  """
+  active = weight > 0.0
+  safe_s_logits = jnp.where(active[..., None], s_logits.astype(jnp.float32), 0.0)
+  safe_old_logprobs = jnp.where(active, jax.lax.stop_gradient(old_logprobs.astype(jnp.float32)), 0.0)
+  adv = jnp.where(active, jax.lax.stop_gradient(advantages.astype(jnp.float32)), 0.0)
+  log_ratio = _token_logprobs(safe_s_logits, targets) - safe_old_logprobs
+  ratio = jnp.exp(jnp.clip(log_ratio, -5.0, 5.0))
+  surrogate = jnp.minimum(ratio * adv, jnp.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv)
+  return _masked_sum(-surrogate, weight)
+
+
+def _grpo_logit_loss_sums(  # pylint: disable=too-many-positional-arguments
+    s_logits: jax.Array,
+    t_logits: jax.Array,
+    targets: jax.Array,
+    mask: jax.Array,
+    kl_mask: jax.Array,
+    pg_weight: jax.Array,
+    old_logprobs: jax.Array,
+    advantages: jax.Array,
+    temperature: jax.Array,
+    *,
+    clip_eps: float,
+    **logit_loss_kwargs: Any,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  """`_logit_loss_sums` plus the weighted PPO-clip policy loss sum (offline GRPO)."""
+  kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = _logit_loss_sums(
+      s_logits, t_logits, targets, mask, temperature, kl_mask=kl_mask, **logit_loss_kwargs
+  )
+  policy_sum = _ppo_clip_policy_loss_sum(s_logits, targets, pg_weight, old_logprobs, advantages, clip_eps=clip_eps)
+  return kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum, policy_sum
+
+
+def _fused_grpo_logit_loss_sums(  # pylint: disable=too-many-positional-arguments
+    s_hidden: jax.Array,
+    t_hidden: jax.Array,
+    targets: jax.Array,
+    mask: jax.Array,
+    kl_mask: jax.Array,
+    pg_weight: jax.Array,
+    old_logprobs: jax.Array,
+    advantages: jax.Array,
+    s_embedding: jax.Array,
+    t_embedding: jax.Array,
+    temperature: jax.Array,
+    *,
+    student_head: LMHeadSpec,
+    teacher_head: LMHeadSpec,
+    clip_eps: float,
+    **logit_loss_kwargs: Any,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Like `_grpo_logit_loss_sums`, but first projects hidden states to logits with each model's LM head."""
+  s_logits = project_to_logits(s_hidden, s_embedding, student_head)
+  t_logits = project_to_logits(jax.lax.stop_gradient(t_hidden), jax.lax.stop_gradient(t_embedding), teacher_head)
+  return _grpo_logit_loss_sums(
+      s_logits,
+      t_logits,
+      targets,
+      mask,
+      kl_mask,
+      pg_weight,
+      old_logprobs,
+      advantages,
+      temperature,
+      clip_eps=clip_eps,
+      **logit_loss_kwargs,
+  )
+
+
 class DistillationStrategy(abc.ABC):
   """Abstract base class for MaxText Distillation Strategies."""
 
@@ -640,6 +741,8 @@ class DistillationStrategy(abc.ABC):
       teacher_output: "DistillationForwardOutput",
       labels: Labels,
       step: jax.Array | None = None,
+      old_logprobs: jax.Array | None = None,
+      advantages: jax.Array | None = None,
   ) -> tuple[jax.Array, dict[str, tuple[jax.Array, jax.Array]]]:
     """Computes the distillation loss.
 
@@ -648,6 +751,8 @@ class DistillationStrategy(abc.ABC):
         teacher_output: The forward pass output of the frozen teacher model.
         labels: The ground truth labels from `create_labels`.
         step: Current training step for dynamic scheduling. If None, uses fixed values.
+        old_logprobs: Offline GRPO per-token log-probs of the targets under the initial student, [B, T].
+        advantages: Offline GRPO per-token advantages, [B, T]. With `old_logprobs`, enables the GRPO loss.
 
     Returns:
         A tuple containing the scalar loss and a dictionary of auxiliary metrics
@@ -708,6 +813,12 @@ class CombinedDistillationStrategy(DistillationStrategy):
       student_lm_head: LMHeadSpec | None = None,
       teacher_lm_head: LMHeadSpec | None = None,
       reverse_kl_weight: float = 0.0,
+      grpo_clip_eps: float = 0.2,
+      grpo_kl_weight: float = 0.25,
+      grpo_pos_only_kl: bool = True,
+      grpo_seq_norm: bool = True,
+      grpo_neg_tail_tokens: int = 128,
+      grpo_stop_token_ids: Sequence[int] | None = (),
   ):
     """Initializes the Combined distillation strategy.
 
@@ -747,6 +858,17 @@ class CombinedDistillationStrategy(DistillationStrategy):
         reverse_kl_weight: Weight w in [0, 1] of the reverse KL(S || T) in the soft
           loss (1 - w) * KL(T || S) + w * KL(S || T). 0.0 keeps the forward KL.
           Only supported for online (full-vocabulary) distillation.
+        grpo_clip_eps: PPO clip range of the offline GRPO policy loss (used when `compute_loss` gets
+          `old_logprobs` and `advantages`).
+        grpo_kl_weight: Weight of the (T^2-scaled) teacher KL anchor added to the offline GRPO policy loss.
+        grpo_pos_only_kl: When offline GRPO is active, apply the teacher KL anchor only to positive-advantage tokens
+          (`advantages > 0`) and normalize `soft_loss_mean` by the positive KL token count.
+        grpo_seq_norm: When offline GRPO is active, normalize the PPO policy loss per sequence and restrict
+          negative-advantage penalties to non-stop tokens within the last `grpo_neg_tail_tokens` valid tokens.
+        grpo_neg_tail_tokens: Trailing valid-token window length penalized on negative-advantage trajectories when
+          `grpo_seq_norm=True`.
+        grpo_stop_token_ids: Token IDs excluded from negative-advantage tail penalties when `grpo_seq_norm=True`
+          (default empty; e.g. `(1, 106)` for Gemma `<eos>` / `<end_of_turn>`).
     """
 
     super().__init__(
@@ -783,6 +905,18 @@ class CombinedDistillationStrategy(DistillationStrategy):
     if not 0.0 <= reverse_kl_weight <= 1.0:
       raise ValueError(f"reverse_kl_weight must be in [0, 1], got {reverse_kl_weight}")
     self.reverse_kl_weight = reverse_kl_weight
+    if grpo_clip_eps <= 0.0:
+      raise ValueError(f"grpo_clip_eps must be positive, got {grpo_clip_eps}")
+    if grpo_kl_weight < 0.0:
+      raise ValueError(f"grpo_kl_weight must be non-negative, got {grpo_kl_weight}")
+    if grpo_neg_tail_tokens <= 0:
+      raise ValueError(f"grpo_neg_tail_tokens must be positive, got {grpo_neg_tail_tokens}")
+    self.grpo_clip_eps = grpo_clip_eps
+    self.grpo_kl_weight = grpo_kl_weight
+    self.grpo_pos_only_kl = bool(grpo_pos_only_kl)
+    self.grpo_seq_norm = bool(grpo_seq_norm)
+    self.grpo_neg_tail_tokens = int(grpo_neg_tail_tokens)
+    self.grpo_stop_token_ids = tuple(int(t) for t in grpo_stop_token_ids) if grpo_stop_token_ids is not None else ()
 
     # Validate schedule parameter ranges
     if alpha_end is not None and not 0.0 <= alpha_end <= 1.0:
@@ -874,8 +1008,12 @@ class CombinedDistillationStrategy(DistillationStrategy):
       targets: jax.Array,
       mask: jax.Array,
       temperature: jax.Array,
-  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Returns masked sums of (KL at T, KL at T=1, student CE, teacher CE)."""
+      grpo_inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
+  ) -> tuple[jax.Array, ...]:
+    """Returns masked sums of (KL at T, KL at T=1, student CE, teacher CE[, GRPO policy loss]).
+
+    The GRPO policy loss sum is appended when `grpo_inputs=(kl_mask, pg_weight, old_logprobs, advantages)` is given.
+    """
     zero_hard_loss_weight = self._is_fixed_at(self.alpha, self.alpha_end, self.alpha_schedule, 1.0)
     fixed_weights = {
         "unit_temperature": self._is_fixed_at(self.temperature, self.temperature_end, self.temperature_schedule, 1.0),
@@ -900,6 +1038,22 @@ class CombinedDistillationStrategy(DistillationStrategy):
         )
       s_hidden, s_embedding = s_logits
       t_hidden, t_embedding = t_logits
+      if grpo_inputs is not None:
+        loss_fn = functools.partial(
+            _fused_grpo_logit_loss_sums,
+            student_head=student_head,
+            teacher_head=teacher_head,
+            clip_eps=self.grpo_clip_eps,
+            **fixed_weights,
+        )
+        return _sum_over_seq_chunks(
+            loss_fn,
+            num_fused_chunks,
+            (s_hidden, t_hidden, targets, mask, *grpo_inputs),
+            s_embedding,
+            t_embedding,
+            temperature,
+        )
       loss_fn = functools.partial(
           _fused_logit_loss_sums, student_head=student_head, teacher_head=teacher_head, **fixed_weights
       )
@@ -919,6 +1073,8 @@ class CombinedDistillationStrategy(DistillationStrategy):
     if teacher_output.top_k_indices is not None:
       if self.reverse_kl_weight > 0.0:
         raise ValueError("reverse_kl_weight > 0 is not supported for offline top-K distillation.")
+      if grpo_inputs is not None:
+        raise ValueError("Offline GRPO is not supported for offline top-K distillation.")
       top_k_loss_fn = functools.partial(_top_k_logit_loss_sums, zero_hard_loss_weight=zero_hard_loss_weight)
       kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = _sum_over_seq_chunks(
           top_k_loss_fn,
@@ -927,6 +1083,9 @@ class CombinedDistillationStrategy(DistillationStrategy):
           temperature,
       )
       return kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum
+    if grpo_inputs is not None:
+      loss_fn = functools.partial(_grpo_logit_loss_sums, clip_eps=self.grpo_clip_eps, **fixed_weights)
+      return _sum_over_seq_chunks(loss_fn, num_chunks, (s_logits, t_logits, targets, mask, *grpo_inputs), temperature)
     loss_fn = functools.partial(_logit_loss_sums, **fixed_weights)
     kl_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = _sum_over_seq_chunks(
         loss_fn, num_chunks, (s_logits, t_logits, targets, mask), temperature
@@ -939,13 +1098,20 @@ class CombinedDistillationStrategy(DistillationStrategy):
       teacher_output: DistillationForwardOutput,
       labels: Labels,
       step: jax.Array | None = None,
+      old_logprobs: jax.Array | None = None,
+      advantages: jax.Array | None = None,
   ) -> tuple[jax.Array, dict[str, tuple[jax.Array, jax.Array]]]:
     """Computes Loss and Auxiliary Metrics.
 
     Metrics are emitted as (sum, count) pairs so that they can be aggregated
     across hosts and across logging windows in a token-weighted (unbiased) way:
     final_value = sum(sums) / sum(counts).
+
+    With `old_logprobs` and `advantages` (offline GRPO), the logit loss is the PPO-clip policy loss plus
+    `grpo_kl_weight` times the soft (teacher KL) loss instead of the alpha-weighted soft/hard mix.
     """
+    if (old_logprobs is None) != (advantages is None):
+      raise ValueError("Offline GRPO requires both old_logprobs and advantages.")
     # Resolve scheduled weights for this step
     alpha, temperature, beta_feature = self._get_scheduled_weights(step)
 
@@ -962,14 +1128,55 @@ class CombinedDistillationStrategy(DistillationStrategy):
     valid_count = jnp.sum(mask)
     safe_count = jnp.maximum(valid_count, 1.0)
 
-    kl_softened_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = self._logit_loss_sums(
-        student_output, teacher_output, labels.targets, mask, temperature
-    )
+    grpo_inputs = None
+    if old_logprobs is not None and advantages is not None:
+      # Compute full-sequence masks and per-sequence weights before sequence chunking.
+      if self.grpo_pos_only_kl:
+        kl_mask = mask * (advantages > 0.0).astype(jnp.float32)
+        kl_valid_count = jnp.sum(kl_mask)
+        safe_kl_count = jnp.maximum(kl_valid_count, 1.0)
+      else:
+        kl_mask = mask
+        kl_valid_count = valid_count
+        safe_kl_count = safe_count
+
+      if self.grpo_seq_norm:
+        c_rev = jnp.cumsum(mask[:, ::-1], axis=-1)[:, ::-1]
+        if self.grpo_stop_token_ids:
+          stop_ids = jnp.asarray(self.grpo_stop_token_ids, dtype=labels.targets.dtype)
+          non_stop = jnp.all(labels.targets[..., None] != stop_ids, axis=-1).astype(jnp.float32)
+        else:
+          non_stop = jnp.ones_like(mask)
+        neg_tail_mask = (c_rev <= float(self.grpo_neg_tail_tokens)).astype(jnp.float32) * mask * non_stop
+        eff_pg_mask = jnp.where(advantages >= 0.0, mask, neg_tail_mask)
+        eff_seq_len = jnp.maximum(jnp.sum(eff_pg_mask, axis=-1, keepdims=True), 1.0)
+        pg_weight = eff_pg_mask / eff_seq_len
+        pg_denom = jnp.sum(jnp.any(mask > 0.0, axis=-1).astype(jnp.float32))
+      else:
+        pg_weight = mask
+        pg_denom = valid_count
+      grpo_inputs = (kl_mask, pg_weight, old_logprobs, advantages)
+    else:
+      kl_valid_count = valid_count
+      safe_kl_count = safe_count
+      pg_denom = valid_count
+
+    loss_sums = self._logit_loss_sums(student_output, teacher_output, labels.targets, mask, temperature, grpo_inputs)
+    kl_softened_sum, kl_t1_sum, ce_student_sum, ce_teacher_sum = loss_sums[:4]
     soft_loss_sum_scaled = kl_softened_sum * (temperature**2)
-    soft_loss_mean = soft_loss_sum_scaled / safe_count
+    soft_loss_mean = soft_loss_sum_scaled / safe_kl_count
     hard_loss_mean = ce_student_sum / safe_count
 
-    base_logit_loss = (alpha * soft_loss_mean) + ((1.0 - alpha) * hard_loss_mean)
+    grpo_metrics: dict[str, tuple[jax.Array, jax.Array]] = {}
+    if grpo_inputs is not None:
+      policy_loss_sum = loss_sums[4]
+      safe_pg_denom = jnp.maximum(pg_denom, 1.0)
+      base_logit_loss = policy_loss_sum / safe_pg_denom
+      if self.grpo_kl_weight > 0.0:
+        base_logit_loss = base_logit_loss + self.grpo_kl_weight * soft_loss_mean
+      grpo_metrics[METRIC_GRPO_POLICY_LOSS] = (policy_loss_sum, pg_denom)
+    else:
+      base_logit_loss = (alpha * soft_loss_mean) + ((1.0 - alpha) * hard_loss_mean)
 
     feature_loss = jnp.array(0.0, dtype=jnp.float32)
     if self.beta_feature > 0.0:
@@ -1010,8 +1217,8 @@ class CombinedDistillationStrategy(DistillationStrategy):
 
     one = jnp.array(1.0, dtype=jnp.float32)
     metrics: dict[str, tuple[jax.Array, jax.Array]] = {
-        # Token-weighted: emit (sum, valid_count) so multi-host averaging is unbiased.
-        METRIC_SOFT_LOSS: (soft_loss_sum_scaled, valid_count),
+        # Token-weighted: emit (sum, count) so multi-host averaging is unbiased.
+        METRIC_SOFT_LOSS: (soft_loss_sum_scaled, kl_valid_count),
         METRIC_HARD_LOSS: (ce_student_sum, valid_count),
         METRIC_TEACHER_LOSS: (ce_teacher_sum, valid_count),
         # Next-token prediction perplexity (per-step approximation of exp(hard_loss)).
@@ -1021,7 +1228,7 @@ class CombinedDistillationStrategy(DistillationStrategy):
         METRIC_TEACHER_PERPLEXITY: (teacher_perplexity_step, one),
         # KL at the current (scheduled) temperature T, without the T^2 scaling
         # that soft_loss applies. Pair with kl_div_T1 to compare T vs T=1.
-        METRIC_KL_DIV_AT_T: (kl_softened_sum, valid_count),
+        METRIC_KL_DIV_AT_T: (kl_softened_sum, kl_valid_count),
         # KL at T=1: comparable across runs / annealing schedules.
         METRIC_KL_DIV_T1: (kl_t1_sum, valid_count),
         # Per-step quantities: (value, 1.0) so the aggregator yields a simple mean over steps.
@@ -1032,6 +1239,7 @@ class CombinedDistillationStrategy(DistillationStrategy):
         METRIC_TEMPERATURE: (temperature, one),
         METRIC_ALPHA: (alpha, one),
         METRIC_BETA_FEATURE: (beta_feature, one),
+        **grpo_metrics,
     }
     return total_loss, metrics
 
@@ -1069,6 +1277,45 @@ class CombinedDistillationStrategy(DistillationStrategy):
         "eval/student_perplexity": (jnp.exp(jnp.minimum(task_loss, _PPL_CE_CAP)), jnp.array(1.0, dtype=jnp.float32)),
     }
     return task_loss, metrics
+
+  def target_logprobs(self, student_output: DistillationForwardOutput, targets: jax.Array) -> jax.Array:
+    """Per-token log-probs of `targets` under the student, [batch, seq] (offline GRPO `old_logprobs`)."""
+    s_out_logits = student_output.logits
+    if not isinstance(s_out_logits, tuple):
+      seq_len = s_out_logits.shape[1]
+      num_chunks = self.logit_loss_chunks
+      if num_chunks is None:
+        num_chunks = 4 if seq_len >= 512 and seq_len % 4 == 0 else 1
+      if num_chunks == 1:
+        return _token_logprobs(s_out_logits, targets)
+      if seq_len % num_chunks != 0:
+        raise ValueError(f"Sequence length {seq_len} must be divisible by logit_loss_chunks ({num_chunks}).")
+      chunk_len = seq_len // num_chunks
+
+      def unfused_body(_, idx):
+        logits_chunk = jax.lax.dynamic_slice_in_dim(s_out_logits, idx * chunk_len, chunk_len, axis=1)
+        tgt = jax.lax.dynamic_slice_in_dim(targets, idx * chunk_len, chunk_len, axis=1)
+        return None, _token_logprobs(logits_chunk, tgt)
+
+      _, chunks = jax.lax.scan(unfused_body, None, jnp.arange(num_chunks))  # [chunks, batch, chunk_len]
+      return jnp.swapaxes(chunks, 0, 1).reshape(targets.shape)
+    num_fused_chunks = self.fused_lm_head_chunks
+    head = self.student_lm_head
+    if num_fused_chunks is None or head is None:
+      raise ValueError("Fused LM-head student outputs require the strategy to be built with fused_lm_head_chunks.")
+    s_hidden, s_embedding = s_out_logits
+    seq_len = s_hidden.shape[1]
+    if seq_len % num_fused_chunks != 0:
+      raise ValueError(f"Sequence length {seq_len} must be divisible by fused_lm_head_chunks ({num_fused_chunks}).")
+    chunk_len = seq_len // num_fused_chunks
+
+    def body(_, idx):
+      h = jax.lax.dynamic_slice_in_dim(s_hidden, idx * chunk_len, chunk_len, axis=1)
+      tgt = jax.lax.dynamic_slice_in_dim(targets, idx * chunk_len, chunk_len, axis=1)
+      return None, _token_logprobs(project_to_logits(h, s_embedding, head), tgt)
+
+    _, chunks = jax.lax.scan(body, None, jnp.arange(num_fused_chunks))  # [chunks, batch, chunk_len]
+    return jnp.swapaxes(chunks, 0, 1).reshape(targets.shape)
 
   def create_labels(self, targets, targets_segmentation=None, **kwargs) -> Labels:
     """Returns integer targets and a validity mask (pad and segmentation-0 positions are masked out)."""
