@@ -22,6 +22,7 @@ import sys
 from typing import Any, Optional, Sequence, Union
 import jax
 import jax.numpy as jnp
+from maxtext.common.common_types import validate_m3_sharding_preset_name
 from maxtext.utils import max_logging
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import yaml
@@ -97,14 +98,12 @@ class DeviceConfig(BaseModel):
   )
   shard_mode: str = "auto"
   sharding_preset: str = ""
+  compound_fsdp_ep: bool = False
 
   @model_validator(mode="after")
   def _validate_sharding_preset(self) -> "DeviceConfig":
-    """Validates `sharding_preset` names."""
-    valid_presets = {"", "default", "default_sharding", "ep_as_cp", "epascp"}
-    raw_preset = "" if self.sharding_preset is None else str(self.sharding_preset).strip().lower().replace("-", "_")
-    if raw_preset not in valid_presets:
-      raise ValueError(f"Unknown m3 sharding preset {self.sharding_preset!r}.")
+    """Validates `sharding_preset` names and `compound_fsdp_ep` compatibility."""
+    validate_m3_sharding_preset_name(self.sharding_preset, compound_fsdp_ep=bool(self.compound_fsdp_ep))
     return self
 
   custom_mesh: str = ""

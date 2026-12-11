@@ -16,6 +16,7 @@
 
 import enum
 import fnmatch
+import types
 from typing import Any, Sequence
 
 import numpy as np
@@ -317,3 +318,41 @@ class CustomRule(enum.Enum):
   FSDP_AS_DP_FOR_ATTN = "fsdp-as-dp-for-attn"
   FSDP_AS_DP_FOR_ATTN_RF = "fsdp-as-dp-for-attn-rf"  # fsdp-as-dp-for-attn with the router weight sharded on fsdp
   TP_AS_EP = "tp-as-ep"  # Tensor axis joins expert parallelism in the routed MoE
+
+
+M3_SHARDING_PRESET_DEFAULT_ALIASES: frozenset[str] = frozenset({"", "default", "default_sharding"})
+M3_SHARDING_PRESET_ALIASES: types.MappingProxyType[str, str] = types.MappingProxyType(
+    {
+        "ep_as_dp": "ep_as_dp",
+        "epasdp": "ep_as_dp",
+        "fsdp_x_ep": "fsdp_x_ep",
+        "fsdpxep": "fsdp_x_ep",
+        "expert_on_fsdp_ep": "fsdp_x_ep",
+        "shard_exp_on_fsdp": "fsdp_x_ep",
+        "ep_as_cp": "ep_as_cp",
+        "epascp": "ep_as_cp",
+    }
+)
+
+
+def normalize_m3_sharding_preset(preset: Any) -> str:
+  """Normalizes an m3 `sharding_preset` name or enum value for alias lookup."""
+  raw = getattr(preset, "value", preset)
+  if raw is None:
+    return ""
+  if not isinstance(raw, str):
+    raise TypeError(f"Expected str or None for sharding preset name, got {type(preset).__name__}.")
+  return raw.strip().lower().replace("-", "_")
+
+
+def validate_m3_sharding_preset_name(sharding_preset: Any, *, compound_fsdp_ep: bool = False) -> str:
+  """Validates `sharding_preset` and `compound_fsdp_ep` compatibility, returning the normalized preset key."""
+  key = normalize_m3_sharding_preset(sharding_preset)
+  if key not in M3_SHARDING_PRESET_DEFAULT_ALIASES and key not in M3_SHARDING_PRESET_ALIASES:
+    raise ValueError(f"Unknown m3 sharding preset {sharding_preset!r}.")
+  if compound_fsdp_ep and key in ("default", "default_sharding"):
+    raise ValueError(
+        "compound_fsdp_ep=True cannot be combined with sharding_preset='default'; "
+        "use sharding_preset='' or 'ep_as_dp' / 'fsdp_x_ep'."
+    )
+  return key
