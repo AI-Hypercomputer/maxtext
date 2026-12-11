@@ -16,6 +16,7 @@
 """MoE related Layers."""
 
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -1265,6 +1266,26 @@ MOE_BIAS_VAR_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4
 
 class MoEBiasVar(nnx.Variable):
   """Custom NNX Variable for Auxiliary-Loss-Free MoE Routing Bias (DSV4)."""
+
+
+def fp8_fake_quant_hoist_mode(config) -> str:
+  """Returns `moe_fp8_fake_quant_hoist` ('' when off); the config validator checks its prerequisites."""
+  mode = getattr(config, "moe_fp8_fake_quant_hoist", "off")
+  return "" if mode == "off" else mode
+
+
+# Hoist modes that all-gather float8_e4m3fn weight codes instead of the bf16 fake-quantized weights.
+FP8_GATHER_MODES = ("gather8", "gather8_vmem")
+
+
+# Attached by the decoder's layer scan for the duration of one layer call to every eligible RoutedMoE in the layer:
+# {weight name: that layer's per-channel absmax}, sliced by jax.lax.scan from `stacked_fp8_fake_quant_absmax`.
+# Removed before the scan splits the layer's state so graphdef and scanned state stay unchanged.
+FP8_HOISTED_ABSMAX_ATTR = "fp8_fake_quant_hoisted_absmax"
+
+
+class Fp8HoistedAbsmax(nnx.Variable):
+  """One layer's per-channel absmax of its routed-expert weights, computed for the whole scanned stack at once."""
 
 
 # Separate routing randomness from weight initialization without advancing its RNG.
@@ -4613,6 +4634,7 @@ class RoutedMoE(nnx.Module):
       fold_expert_scale=False,
       image_mask=None,
       _batch_split_dispatched=None,
+      fp8_fake_quant_at_gather=None,
   ):
     """Perform sparse matrix multiplication of inputs and Experts.
 
@@ -6097,7 +6119,12 @@ class RoutedMoE(nnx.Module):
       if self.config.prefuse_moe_weights:
         # w1 is None when the fused (G, K, 2N) wi was passed through as one operand; otherwise w0/w1 are
         # adjacent slices of it, so XLA elides this concat.
-        w_fused = w0 if w1 is None else jnp.concatenate([w0, w1], axis=-1)
+        if w1 is None:
+          w_fused = w0
+        elif isinstance(w0, quantizations.Fp8SteWeight):
+          w_fused = quantizations.Fp8SteWeight.concat_last(w0, w1)
+        else:
+          w_fused = jnp.concatenate([w0, w1], axis=-1)
         if use_wi_fused_swiglu:
           assert not return_weights
           silu_out = gmm_silu_local(
@@ -7326,12 +7353,17 @@ class RoutedMoE(nnx.Module):
         wo_anchor_pspec = P(pspec_parts[0], pspec_parts[2], pspec_parts[1])
         wo_transposed_param_pspec = P(param_parts[0], param_parts[2], param_parts[1])
 
-    w0_in_pspec, w0_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w0_kernel, w0_pspec, self.wi_kernel_axes)
-    w1_in_pspec, w1_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w1_kernel, w1_pspec, self.wi_kernel_axes)
-    if use_transpose_wo_drhs:
+    if fp8_fake_quant_at_gather is not None:
+      w0_in_pspec, w0_fsdp_ag = w0_pspec, None
+      w1_in_pspec, w1_fsdp_ag = w1_pspec, None
       wo_in_pspec, wo_fsdp_ag = wo_pspec, None
     else:
-      wo_in_pspec, wo_fsdp_ag = _maybe_in_shard_map_fsdp_spec(wo_kernel, wo_pspec, self.wo_kernel_axes)
+      w0_in_pspec, w0_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w0_kernel, w0_pspec, self.wi_kernel_axes)
+      w1_in_pspec, w1_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w1_kernel, w1_pspec, self.wi_kernel_axes)
+      if use_transpose_wo_drhs:
+        wo_in_pspec, wo_fsdp_ag = wo_pspec, None
+      else:
+        wo_in_pspec, wo_fsdp_ag = _maybe_in_shard_map_fsdp_spec(wo_kernel, wo_pspec, self.wo_kernel_axes)
 
     in_specs = SparseMatmulArgs(
         inputs=input_partition_pspec,
@@ -7365,6 +7397,22 @@ class RoutedMoE(nnx.Module):
     }
     overflow_mesh_axes = tuple(axis for axis in self.mesh.axis_names if axis in input_mesh_axes)
     in_specs = in_specs._replace(moe_qwag_weight_amax=qwag_amax_pspecs, wo_anchor=wo_anchor_pspec)
+    # The CPU path (jax.lax.ragged_dot) takes dense weights, and `gather8` is bit-identical.
+    use_in_vmem_fp8_dequant = (
+        fp8_fake_quant_hoist_mode(self.config) == "gather8_vmem"
+        and fp8_fake_quant_at_gather is not None
+        and self.config.hardware != "cpu"
+    )
+    if use_in_vmem_fp8_dequant:
+
+      def _ste_spec(spec, kernel):
+        return spec if kernel is None else quantizations.Fp8SteWeight.pspec(spec, dtype=jnp.dtype(kernel.dtype))
+
+      in_specs = in_specs._replace(
+          w0=_ste_spec(in_specs.w0, w0_kernel),
+          w1=_ste_spec(in_specs.w1, w1_kernel),
+          wo=_ste_spec(in_specs.wo, wo_kernel),
+      )
 
     @functools.partial(
         jax.shard_map,
@@ -8003,9 +8051,29 @@ class RoutedMoE(nnx.Module):
     else:
       wo_anchor = None
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
-    w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_in_pspec)
-    w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_in_pspec)
-    wo_kernel = wo_kernel if _reduced_axes(wo_kernel) else _fsdp_all_gather(wo_kernel, wo_in_pspec)
+    if fp8_fake_quant_at_gather is None:
+      w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_in_pspec)
+      w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_in_pspec)
+      wo_kernel = wo_kernel if _reduced_axes(wo_kernel) else _fsdp_all_gather(wo_kernel, wo_in_pspec)
+      fp8_dequantize_after_gather = None
+    else:
+      # moe_fp8_fake_quant_hoist='gather8*': quantize on each FSDP shard with the hoisted absmax, all-gather 1-byte
+      # float8_e4m3fn codes, and dequantize (or wrap in Fp8SteWeight for VMEM dequant) after the gather.
+      def _gather_codes(w, absmax, pspec):
+        if w is None:
+          return None, None
+        codes, scale = quantizations.quantize_weight_codes_per_channel(jax.lax.stop_gradient(w), absmax=absmax)
+        pspec3 = quantizations.pspec3(pspec)
+        scale = self._maybe_shard_with_pspec(scale, P(pspec3[0], None, pspec3[2]))
+        return _fsdp_all_gather(codes, pspec), (w, scale, pspec)
+
+      (w0_kernel, w0_deq), (w1_kernel, w1_deq), (wo_kernel, wo_deq) = (
+          _gather_codes(w, absmax, pspec)
+          for w, absmax, pspec in zip(
+              (w0_kernel, w1_kernel, wo_kernel), fp8_fake_quant_at_gather, (w0_in_pspec, w1_in_pspec, wo_in_pspec)
+          )
+      )
+      fp8_dequantize_after_gather = (w0_deq, w1_deq, wo_deq)
     if w0_bias is not None:
       w0_bias = _fsdp_all_gather(w0_bias, w0_bias_pspec)
     if w1_bias is not None:
@@ -8016,6 +8084,31 @@ class RoutedMoE(nnx.Module):
       # shard_map will not insert a reshard for an operand whose layout disagrees with
       # `in_specs`, and the scale is declared "exp" -> the expert axis.
       per_expert_scale = self._maybe_shard_with_pspec(per_expert_scale, P())
+
+    if fp8_dequantize_after_gather is not None:
+
+      def _after_gather(codes, deq):
+        if deq is None:
+          return None
+        master_weight, scale, grad_pspec = deq
+        # The weight gradient leaves with the gathered layout; explicit-mode custom VJPs must return it in the
+        # parameter's own (FSDP-sharded) type.
+        grad_specs = [grad_pspec]
+        if self.config.shard_mode == ShardMode.EXPLICIT:
+          grad_specs.append(getattr(getattr(jax.typeof(master_weight), "sharding", None), "spec", None))
+
+        def _grad_transform(g):
+          for spec in grad_specs:
+            g = self._maybe_shard_with_pspec(g, spec)
+          return g
+
+        return quantizations.dequantize_weight_codes_ste(
+            master_weight, codes, scale, grad_transform=_grad_transform, in_vmem=use_in_vmem_fp8_dequant
+        )
+
+      w0_kernel, w1_kernel, wo_kernel = (
+          _after_gather(codes, deq) for codes, deq in zip((w0_kernel, w1_kernel, wo_kernel), fp8_dequantize_after_gather)
+      )
 
     if _batch_split_dispatched is not None:
       bs = _batch_split_dispatched
@@ -9512,6 +9605,36 @@ class RoutedMoE(nnx.Module):
         ),
     )
 
+  def _fp8_hoisted_absmax(self, wi_half_width: int | None):
+    """(w0, w1, wo) absmax attached by the decoder's layer scan (`moe_fp8_fake_quant_hoist`), else (None, None, None)."""
+    hoisted = getattr(self, FP8_HOISTED_ABSMAX_ATTR, None)
+    if hoisted is None:
+      return None, None, None
+    absmax = hoisted.get_value()
+    if fp8_fake_quant_hoist_mode(self.config) in FP8_GATHER_MODES:
+      # Pin the gathered-scale layout here at first use inside the layer as well as on the stack so XLA keeps it
+      # replicated across FSDP instead of re-gathering the f32 wo scale on every scan step.
+      absmax = {k: self._maybe_shard_with_pspec(v, self._fp8_gathered_scale_pspec(k)) for k, v in absmax.items()}
+    if "wi" in absmax:
+      if wi_half_width is None:
+        return absmax["wi"], None, absmax["wo"]
+      return absmax["wi"][..., :wi_half_width], absmax["wi"][..., wi_half_width:], absmax["wo"]
+    return absmax["wi_0"], absmax["wi_1"], absmax["wo"]
+
+  def _fp8_gathered_scale_pspec(self, weight_name: str) -> P:
+    """Layout of one layer's (E, 1, C) fp8 scale for `weight_name` next to its FSDP-gathered weight.
+
+    Mirrors the gathered weight pspecs of `sparse_matmul` (FSDP and co-sharded axes removed).
+    """
+    if weight_name != "wo":
+      logical = ("exp", None, "mlp_no_fsdp")
+    elif self.wo_kernel_axes == ("exp", "mlp_moe_out", "embed_moe_out"):
+      logical = self.wo_kernel_axes
+    else:
+      logical = ("exp", "mlp_no_fsdp", None)
+    pspec = quantizations.pspec3(remove_fsdp_from_partition_spec(self._logical_to_mesh_axes(logical)))
+    return P(pspec[0], None, pspec[2])
+
   def __call__(
       self,
       inputs: jax.Array,
@@ -9743,13 +9866,18 @@ class RoutedMoE(nnx.Module):
         w0_kernel = _maybe_native_gmm_weight(wi_0_raw, wi_0_scale)
         w1_kernel = _maybe_native_gmm_weight(wi_1_raw, wi_1_scale)
 
+    fp8_fake_quant_at_gather = None
     if cfg.fp8_moe_fake_quant and not is_fused_moe_path:
       # Axis 2 is the output dim of wi_0/wi_1 (mlp) and wo (embed). An fp8_moe rollout quantizes the
       # fused wi = [wi_0 | wi_1] per output channel, so rounding the halves separately is identical.
-      w0_kernel = quantizations.fake_quantize_weight_per_channel(w0_kernel)
-      if w1_kernel is not None:  # None when the fused wi travels whole as w0_kernel
-        w1_kernel = quantizations.fake_quantize_weight_per_channel(w1_kernel)
-      wo_kernel = quantizations.fake_quantize_weight_per_channel(wo_kernel)
+      w0_absmax, w1_absmax, wo_absmax = self._fp8_hoisted_absmax(None if w1_kernel is None else w0_kernel.shape[-1])
+      if wo_absmax is not None and cfg.sparse_matmul and fp8_fake_quant_hoist_mode(cfg) in FP8_GATHER_MODES:
+        fp8_fake_quant_at_gather = (w0_absmax, w1_absmax, wo_absmax)
+      else:
+        w0_kernel = quantizations.fake_quantize_weight_per_channel(w0_kernel, absmax=w0_absmax)
+        if w1_kernel is not None:  # None when the fused wi travels whole as w0_kernel
+          w1_kernel = quantizations.fake_quantize_weight_per_channel(w1_kernel, absmax=w1_absmax)
+        wo_kernel = quantizations.fake_quantize_weight_per_channel(wo_kernel, absmax=wo_absmax)
     elif ctypes.moe_dtype_is(cfg, "moe_fake_quant_dtype", "fp4") and not is_fused_moe_path:
       moe_block_size = getattr(cfg, "moe_weight_block_size", None)
       fp4_kwargs = {"weight_dtype": jnp.float4_e2m1fn, "block_size": moe_block_size}
@@ -9860,6 +9988,7 @@ class RoutedMoE(nnx.Module):
           moe_qwag_weight_amax=moe_qwag_weight_amax,
           fold_expert_scale=fold_expert_scale,
           image_mask=image_mask,
+          fp8_fake_quant_at_gather=fp8_fake_quant_at_gather,
       )
     else:
       output, lb_loss, bias_updates = self.dense_matmul(
@@ -10701,3 +10830,72 @@ class RoutedAndSharedMoE(nnx.Module):
         out_sharding=out_sharding,
     )
     return routed_experts + shared_experts, load_balance_loss, moe_bias_updates
+
+
+def _fp8_hoistable_weight_names(module: "RoutedMoE") -> tuple[str, ...]:
+  """Returns the expert weights whose fake-quant absmax can be computed for the whole stack, () if none."""
+  cfg = module.config
+  if module.quant is not None or quantizations.in_serve_mode(module.quant):
+    return ()
+  if getattr(module, "wi_0_sparsity_module", None) is not None:
+    return ()
+  if cfg.prefuse_moe_weights:
+    names, scales = ("wi", "wo"), ("wi_scale", "wo_scale")
+  else:
+    names, scales = ("wi_0", "wi_1", "wo"), ("wi_0_scale", "wi_1_scale", "wo_scale")
+  if any(getattr(module, s, None) is not None for s in scales):
+    return ()
+  if any(not isinstance(getattr(module, n, None), nnx.Param) for n in names):
+    return ()
+  return names
+
+
+def stacked_fp8_fake_quant_absmax(layers: nnx.Module, config, mode: str) -> tuple[list, list]:
+  """Per-layer fp8 fake-quant absmax of every eligible RoutedMoE in a scanned layer stack, for the whole stack."""
+  paths, values = [], []
+  for path, node in nnx.iter_graph(layers):
+    if not isinstance(node, RoutedMoE):
+      continue
+    names = _fp8_hoistable_weight_names(node)
+    if not names:
+      continue
+    per_weight = {}
+    for name in names:
+      stacked = getattr(node, name).get_value()
+      if stacked.ndim < 4:
+        raise ValueError(f"moe_fp8_fake_quant_hoist expects scanned 3D expert weights, got {name} {stacked.shape}.")
+      num_scan_axes = stacked.ndim - 3
+      w = quantizations.dequantize_weight(jax.lax.stop_gradient(stacked), None, node.dtype)
+      absmax = quantizations.stacked_per_channel_absmax(w, layer_axis=config.param_scan_axis)
+      if mode in FP8_GATHER_MODES:
+        scale_pspec = node._fp8_gathered_scale_pspec(name)  # pylint: disable=protected-access
+        absmax = node._maybe_shard_with_pspec(  # pylint: disable=protected-access
+            absmax, P(*((None,) * num_scan_axes), *scale_pspec)
+        )
+      per_weight[name] = absmax
+    paths.append(path)
+    values.append(per_weight)
+  if paths:
+    max_logging.log(
+        f"moe_fp8_fake_quant_hoist={mode!r}: fp8 fake-quant absmax hoisted out of the layer scan for {len(paths)} "
+        f"RoutedMoE x {sorted(values[0])} of {type(layers).__name__}, shapes "
+        + ", ".join(f"{k}{tuple(v.shape)}" for k, v in sorted(values[0].items()))
+    )
+  return paths, values
+
+
+@contextlib.contextmanager
+def fp8_hoisted_absmax_attached(layer: nnx.Module, paths: list, values: list | None):
+  """Attaches one layer's hoisted absmax (`values`, a scan slice) to its RoutedMoEs at `paths` for one call."""
+  if not paths or values is None:
+    yield
+    return
+  nodes = dict(nnx.iter_graph(layer))
+  modules = [nodes[p] for p in paths]
+  for module, per_weight in zip(modules, values):
+    setattr(module, FP8_HOISTED_ABSMAX_ATTR, Fp8HoistedAbsmax(per_weight))
+  try:
+    yield
+  finally:
+    for module in modules:
+      delattr(module, FP8_HOISTED_ABSMAX_ATTR)
