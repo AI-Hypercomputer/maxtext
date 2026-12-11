@@ -79,6 +79,7 @@ HF_IDS = {
     "llama3.1-70b-Instruct": "meta-llama/Llama-3.1-70B-Instruct",
     "llama3.1-70b": "meta-llama/Llama-3.1-70B",
     "llama3.1-405b": "meta-llama/Llama-3.1-405B",
+    "llama3.3-70b": "meta-llama/Llama-3.3-70B-Instruct",
     "qwen3-30b-a3b": "Qwen/Qwen3-30B-A3B-Thinking-2507",
     "qwen3-30b-a3b-base": "Qwen/Qwen3-30B-A3B-Base",
     "qwen3-235b-a22b": "Qwen/Qwen3-235B-A22B-Thinking-2507",

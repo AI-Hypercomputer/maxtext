@@ -16,12 +16,13 @@
 
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
-from maxtext.m3.configs.training_config import TrainingConfig
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:  # Annotation only: importing `glm5_3_flash_config` loads jax/flax.
   from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
+  # `training_config` imports `maxtext.m3.models`, whose registry imports this module: import it for typing only.
+  from maxtext.m3.configs.training_config import TrainingConfig
 
 # Remat policies `create_glm5_3_flash_model` implements.
 _GLM5_REMAT_POLICIES = ("none", "full")
@@ -234,7 +235,7 @@ class Glm5ModelConfig(ModelConfig):
 
   # TODO(m3): Transitional. Once `modeling_glm5_3_flash.py` consumes `Glm5ModelConfig` directly (shared m3 model
   # interface), delete this converter and the `Glm5Config` dataclass, and move `Glm5Sharding` next to the model.
-  def to_glm5_config(self, train_cfg: TrainingConfig | None = None) -> "Glm5Config":
+  def to_glm5_config(self, train_cfg: "TrainingConfig | None" = None) -> "Glm5Config":
     """Converts this frozen Pydantic config into a `Glm5Config` dataclass for `modeling_glm5_3_flash.py`.
 
     Args:

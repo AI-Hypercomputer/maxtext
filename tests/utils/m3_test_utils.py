@@ -96,6 +96,26 @@ _TINY: dict[str, dict[str, Any]] = {
         "num_nextn_predict_layers": 0,
         "kda_implementation": "xla",
     },
+    # 1 dense + 2 MoE layers, so both layer kinds and both scan runs exist; group-limited routing on.
+    "deepseek3-tiny": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 48,
+        "moe_intermediate_size": 24,
+        "num_hidden_layers": 3,
+        "first_k_dense_replace": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 16,
+        "qk_nope_head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "v_head_dim": 16,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "n_group": 4,
+        "topk_group": 2,
+    },
     "qwen3-30b-a3b": {
         "vocab_size": 256,
         "hidden_size": 64,
@@ -127,35 +147,12 @@ _TINY: dict[str, dict[str, Any]] = {
     },
 }
 
-# Settings that only exist in pyconfig: run flags, plus full overrides for models without a `ModelConfig` preset.
-# The `base_*` keys are what the model YAMLs set; overriding the derived names (`emb_dim`, ...) is silently
-# ignored by pyconfig.
+# Settings that only exist in pyconfig (run flags), applied after the `_TINY` shapes.
 _TINY_PYCONFIG: dict[str, dict[str, Any]] = {
     # Text-only (no vision tower): the decoder Qwen3-VL shares with Qwen3, at the same tiny width.
     "qwen3-vl-2b": {"use_multimodal": False},
-    # 1 dense + 2 MoE layers, so both layer kinds and both scan runs exist; group-limited routing on.
     # `megablox` off because m3 does not run the legacy Megablox kernel that `base.yml` defaults to.
-    "deepseek3-tiny": {
-        "base_num_decoder_layers": 3,
-        "first_num_dense_layers": 1,
-        "base_emb_dim": 64,
-        "base_mlp_dim": 48,
-        "base_moe_mlp_dim": 24,
-        "base_num_query_heads": 4,
-        "base_num_kv_heads": 4,
-        "vocab_size": 256,
-        "q_lora_rank": 32,
-        "kv_lora_rank": 16,
-        "qk_nope_head_dim": 16,
-        "qk_rope_head_dim": 8,
-        "v_head_dim": 16,
-        "num_experts": 8,
-        "num_experts_per_tok": 2,
-        "n_routing_groups": 4,
-        "topk_routing_group": 2,
-        "megablox": False,
-    },
-    # `megablox` off because m3 does not run the legacy Megablox kernel that `base.yml` defaults to.
+    "deepseek3-tiny": {"megablox": False},
     "qwen3-30b-a3b": {"megablox": False},
 }
 

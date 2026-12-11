@@ -35,8 +35,8 @@ For the motivation, design rationale, and alternatives considered, see the
 m3/
   core/      # RoPE, sharding, interfaces, checkpoint, data — only what NNX lacks
   infra/     # remat, pipeline, scan, quantization, offload — applied after construction
-  configs/   # slim Pydantic config types, model configs (e.g. glm5_3_flash_config) + base.yml
-  models/    # one directory per model family + create_model dispatch
+  configs/   # TrainingConfig, the command-line parser, the pyconfig bridge, diffusion configs
+  models/    # one directory per model family (model + <family>_config.py) + create_model dispatch
   train/     # m3's own training loop (one of two supported drivers)
   diffuser_pipelines/  # diffusion model inference pipelines: checkpoint loading, denoising loop, VAE decode; driven by inference/sample.py
 ```
@@ -59,10 +59,37 @@ There is no `layers/` directory: NNX *is* the layer library.
 4. **Infrastructure stays out of model code.** No `maybe_remat`, no `dot_general` injection, no
    `model_mode` conditionals. Only zero-cost annotations belong in `__call__`: sharding specs and
    `checkpoint_name` tags.
-5. **Config-driven.** A typed Pydantic config selects architecture and hyperparameters; per-model
-   YAML files override a base.
+5. **Config-driven.** Typed, frozen Pydantic configs select the architecture (`ModelConfig`) and
+   the training run (`TrainingConfig`); see [Configuration](#configuration).
 6. **Readability is a feature.** A model file should read top to bottom without jumping through a
    shared decoder.
+
+## Configuration
+
+An m3 run is described by two frozen Pydantic configs that reject unknown fields (`extra="forbid"`):
+
+* **`ModelConfig`** (`models/model_config.py`): the architecture, with HuggingFace field names
+  (`hidden_size`, `num_hidden_layers`, ...). Each family subclasses it in
+  `models/<family>/<family>_config.py` (for example `Qwen3Config`, `DeepseekV3Config`), with
+  presets as classmethods and its own validators. `models/registry.py`'s `MODEL_GARDEN_REGISTRY`
+  maps every m3 model name to its preset; `ModelConfig.from_model_name(name, **overrides)`
+  returns it with validated overrides.
+* **`TrainingConfig`** (`configs/training_config.py`): everything about the run, grouped into
+  sub-configs (mesh, transforms, optimizer, ...). Field names follow `base.yml`.
+  `validate_training_config` checks the pair together: supported mesh axes and dimensions that
+  must divide the mesh.
+
+Both come from one of:
+
+* **Command-line flags**, `configs/cli_parser.parse_args(argv)`: `--model_name` picks the preset,
+  `--model.<field>` overrides it, and other flags set `TrainingConfig` fields (see the module
+  docstring for the flag syntax).
+* **`base.yml key=value` runs**, through `configs/pyconfig_bridge.from_pyconfig(config)`, which
+  translates a `pyconfig` object and fails fast on settings neither config can express.
+
+m3-only models have no model YAML but still work with `base.yml`: `pyconfig` falls back to the
+registered preset (`ModelConfig.to_pyconfig_dict()`). That fallback and the bridge are
+transitional; they go away once pre-training reads `TrainingConfig` directly.
 
 ## Precision and quantization
 

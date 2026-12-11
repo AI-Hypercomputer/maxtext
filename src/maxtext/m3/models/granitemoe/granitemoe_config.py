@@ -16,11 +16,12 @@
 
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
-from maxtext.m3.configs.training_config import TrainingConfig
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:  # Annotation only: importing `modeling_granitemoe` loads jax/flax.
+  # `training_config` imports `maxtext.m3.models`, whose registry imports this module: import it for typing only.
+  from maxtext.m3.configs.training_config import TrainingConfig
   from maxtext.m3.models.granitemoe import modeling_granitemoe
 
 # Remat policies `modeling_granitemoe.GraniteMoeConfig` accepts.
@@ -118,7 +119,7 @@ class GraniteMoeModelConfig(ModelConfig):
       "load_balance_loss_weight": "router_aux_loss_coef",
   }
 
-  def to_granitemoe_config(self, train_cfg: TrainingConfig | None = None) -> "modeling_granitemoe.GraniteMoeConfig":
+  def to_granitemoe_config(self, train_cfg: "TrainingConfig | None" = None) -> "modeling_granitemoe.GraniteMoeConfig":
     """Converts this frozen config into `modeling_granitemoe.GraniteMoeConfig`.
 
     Args:
