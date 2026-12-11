@@ -688,6 +688,8 @@ mlpwo: 'remat'
 moe_mlpwi_0: 'remat'
 moe_mlpwi_1: 'remat'
 moe_mlpwo: 'remat'
+moe_combined: 'remat'
+pre_expert_norm: 'remat'
 te_moe_dispatch_remat_location: 'remat' # TE EP dispatch outputs: recompute, save on device, or offload under custom remat.
 moe_x_sorted: 'remat' # routed (expert-sorted) MoE input plus its routing metadata; 'device' keeps it in HBM (tokens x top-k x emb per layer) so the backward skips the dispatch all-gather and ragged sort, 'offload' moves it to host, 'remat' recomputes it. Not supported with num_moe_emb_chunks > 0.
 moe_routed_output: 'remat' # routed MoE output after unpermute and the top-k combine; 'device' keeps it in HBM (tokens x emb per layer) for a consumer whose backward needs it (e.g. Gemma4's post-feedforward norm), so the backward skips replaying the combine, and with moe_sc_gather_reduce also the wo matmul and unpermute (the weighted combine still replays them for the routing-weight gradient). Not supported with te_moe_block.
@@ -1704,7 +1706,7 @@ enable_checkpoint_cloud_logger: false
 # Single-controller
 enable_single_controller: false
 
-custom_mesh: "" # Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore']
+custom_mesh: "" # Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore', 'ep8_z_fsdp64_xycore']
 # Split physical axes for https://jax.readthedocs.io/en/latest/_autosummary/jax.experimental.mesh_utils.create_device_mesh.html
 allow_split_physical_axes: false
 # Apply transformations to the mesh to optimize for TPU v6e
@@ -2187,3 +2189,6 @@ elastic_max_per_device_batch_size: -1
 # elastic_max_per_device_batch_size set to the nominal per-device batch (only gradient_accumulation_steps grows).
 # 0 disables the check. A no-op with "constant_grad_accum", whose per-device batch never grows.
 elastic_hbm_budget_fraction: 0.9
+
+##### Muse Spark
+muse_spark_moe_num_token_chunks: 1 # with expert parallelism, split each device's tokens into N sequential chunks

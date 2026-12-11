@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import re
 import types
 import unittest
 
@@ -40,14 +41,111 @@ from maxtext.models import muse_spark
 from maxtext.utils import maxtext_utils, model_creation_utils, muon_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
-pytestmark = [pytest.mark.cpu_only]
-
 BASE_CONFIG = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
 
 EMB, Q_HEADS, KV_HEADS, HEAD_DIM = 32, 4, 2, 16
+# Expert parallelism dispatches token rows as `[dim / 128, 128]` tiles, so the expert dims are multiples of 128.
 MLP, MOE_IN, MOE_MLP, EXPERTS, TOPK = 64, 128, 128, 4, 2
 SLIDING_WINDOW = 4
 VOCAB = 64
+
+# Training flags for 256 TPU v7x chips (512 TensorCores) with EP=8 over the z ring and FSDP=64 over (x, y, core).
+TPU7X_256_TRAINING_FLAGS = {
+    "dtype": "bfloat16",
+    "weight_dtype": "bfloat16",
+    # Mesh: expert parallelism over the z ring, FSDP over the (x, y) plane and the two cores of a chip.
+    "custom_mesh": "ep8_z_fsdp64_xycore",
+    "ici_fsdp_parallelism": 64,
+    "ici_expert_parallelism": 8,
+    "logical_axis_rules": [["embed", ["fsdp"]], ["embed_attn", ["fsdp"]], ["embed_vocab", ["fsdp"]]],
+    "sharding_tolerance": 0.05,
+    # Tokamax Splash attention with sequence-minor layouts.
+    "attention": "flash",
+    "use_tokamax_splash": True,
+    "sa_q_layout": "SEQ_MINOR",
+    "sa_k_layout": "SEQ_MINOR",
+    "sa_v_layout": "SEQ_MINOR",
+    "local_sa_q_layout": "SEQ_MINOR",
+    "local_sa_k_layout": "SEQ_MINOR",
+    "local_sa_v_layout": "SEQ_MINOR",
+    "sa_use_fused_bwd_kernel": True,
+    "local_sa_use_fused_bwd_kernel": True,
+    # Expert matmuls and dispatch.
+    "use_tokamax_gmm": True,
+    "use_gmm_v2": True,
+    "ragged_buffer_factor": 2.0,
+    "muse_spark_moe_num_token_chunks": 2,
+    # Memory: what the backward pass keeps instead of recomputing.
+    "remat_policy": "custom",
+    "decoder_layer_input": "remat",
+    "attention_out": "remat",
+    "context": "device",
+    "moe_combined": "device",
+    "moe_routing_maps": "device",
+    "out_proj": "device",
+    "value_proj": "device",
+    "query_proj": "remat",
+    "key_proj": "remat",
+    "mlpwi": "remat",
+    "pre_expert_norm": "device",
+    "mlpwo": "remat",
+    "num_vocab_tiling": 1,
+    "tie_lm_head_cotangents": True,
+}
+
+
+def _collect_while_body_collectives(hlo_txt: str) -> tuple[set[str], list[str]]:
+  """Returns `(visited_while_bodies, collective_instructions)` transitively reachable from HLO `while` `body=`."""
+  comps: dict[str, list[str]] = {}
+  cur_name: str | None = None
+  cur_instrs: list[str] = []
+  for raw_line in hlo_txt.splitlines():
+    stripped = raw_line.strip()
+    if not stripped:
+      continue
+    if not raw_line.startswith(" ") and stripped.endswith("{"):
+      m = re.match(r"^(?:ENTRY\s+)?%?([^\s(]+)\s*\(", stripped)
+      cur_name = m.group(1) if m else None
+      cur_instrs = []
+    elif cur_name is not None and not raw_line.startswith(" ") and stripped == "}":
+      comps[cur_name] = cur_instrs
+      cur_name = None
+    elif cur_name is not None:
+      if stripped.startswith(("%", "ROOT ")) or not cur_instrs:
+        cur_instrs.append(stripped)
+      else:
+        cur_instrs[-1] += " " + stripped
+
+  queue: list[str] = []
+  for instrs in comps.values():
+    for instr in instrs:
+      if re.search(r"\bwhile\(", instr):
+        queue.extend(re.findall(r"\bbody=%?([A-Za-z0-9_.-]+)", instr))
+
+  visited: set[str] = set()
+  violations: list[str] = []
+  while queue:
+    cname = queue.pop()
+    if cname in visited or cname not in comps:
+      continue
+    visited.add(cname)
+    for instr in comps[cname]:
+      queue.extend(
+          re.findall(
+              r"\b(?:body|condition|calls|to_apply|true_computation|false_computation)=%?([A-Za-z0-9_.-]+)",
+              instr,
+          )
+      )
+      if re.search(r"\b(?:all-gather|reduce-scatter)(?:-start|-done)?\(", instr):
+        violations.append(f"{cname}: {instr}")
+  return visited, violations
+
+
+def _assert_no_while_body_collectives(test_case: unittest.TestCase, hlo_txt: str) -> None:
+  """Asserts compiled HLO visits >= 1 `while` body computation and contains zero `all-gather`/`reduce-scatter` inside."""
+  visited, violations = _collect_while_body_collectives(hlo_txt)
+  test_case.assertGreaterEqual(len(visited), 1, "Expected >= 1 while body computation in compiled HLO")
+  test_case.assertEqual(violations, [], f"Unexpected FSDP collectives inside while body: {violations[:3]}")
 
 
 def make_config(**kwargs):
@@ -128,6 +226,7 @@ def copy_unscanned_to_scanned(unscanned_model, scanned_model, cfg_s):
       nnx.update(dst_sub, nnx.from_flat_state(updated_flat))
 
 
+@pytest.mark.cpu_only
 class MuseSparkStandaloneLayersTest(unittest.TestCase):
   """Fast Torch-free unit tests for Muse-Spark modules, sharding, and scan layout."""
 
@@ -429,12 +528,23 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
       self.assertIn("moe_lb_loss", intermediates)
       self.assertGreater(float(intermediates["moe_lb_loss"].get_value()[0]), 0.0)
 
-    # Expert parallelism (`expert` mesh axis > 1) must raise a clear ValueError.
+    # Indivisible `num_experts % ep_size != 0` must raise a clear ValueError.
     if jax.device_count() >= 2:
       ep_mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(2), ("expert",))
-      moe_ep = muse_spark.MuseSparkMoE(self.config, ep_mesh, rngs=nnx.Rngs(params=23))
-      with self.assertRaisesRegex(ValueError, "expert parallelism"):
-        moe_ep(x)
+      moe_bad_ep = muse_spark.MuseSparkMoE(make_config(num_experts=3), ep_mesh, rngs=nnx.Rngs(params=23))
+      with self.assertRaisesRegex(ValueError, "divisible by expert mesh size"):
+        moe_bad_ep(x)
+
+    # Expert parallelism needs an expert input dim that is a multiple of 128.
+    if jax.device_count() >= 2:
+      cfg_bad_dim = make_config(
+          moe_expert_input_dim=16, ici_fsdp_parallelism=1, ici_expert_parallelism=jax.device_count()
+      )
+      mesh_bad_dim = Mesh(maxtext_utils.create_device_mesh(cfg_bad_dim), cfg_bad_dim.mesh_axes)
+      with jax.set_mesh(mesh_bad_dim), nn_partitioning.axis_rules(cfg_bad_dim.logical_axis_rules):
+        moe_bad_dim = muse_spark.MuseSparkMoE(cfg_bad_dim, mesh_bad_dim, rngs=nnx.Rngs(params=26))
+        with self.assertRaisesRegex(ValueError, "multiple of 128"):
+          moe_bad_dim(jnp.zeros((jax.device_count(), 4, EMB), jnp.float32))
 
     # `moe_tc_ragged_weights_on_activation=True` must raise ValueError because `post_expert_norm`
     # normalizes each expert output before weighting by `top_k_weights`.
@@ -442,7 +552,8 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "moe_tc_ragged_weights_on_activation=False"):
       muse_spark.MuseSparkMoE(cfg_bad_moe, self.mesh, rngs=nnx.Rngs(params=25))
 
-    # Compare single-device reference against multi-device FSDP+TP on divisible and indivisible batches.
+    # Compare single-device reference against multi-device FSDP+TP, pure EP, and FSDP+EP
+    # on divisible and indivisible batches.
     single_mesh = Mesh(np.asarray(jax.devices()[:1]).reshape((1,) * len(self.config.mesh_axes)), self.config.mesh_axes)
     ref_moe = muse_spark.MuseSparkMoE(self.config, single_mesh, rngs=nnx.Rngs(params=24))
     ref_flat = dict(nnx.to_flat_state(nnx.state(ref_moe)))
@@ -450,6 +561,16 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     mesh_overrides = [{}]
     if jax.device_count() >= 2 and jax.device_count() % 2 == 0:
       mesh_overrides.append({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_tensor_parallelism": 2})
+      mesh_overrides.append({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_expert_parallelism": 2})
+      mesh_overrides.append(
+          {
+              "ici_fsdp_parallelism": jax.device_count() // 2,
+              "ici_expert_parallelism": 2,
+              "ragged_buffer_factor": 2.0,
+          }
+      )
+    if jax.device_count() >= 4 and EXPERTS % jax.device_count() == 0:
+      mesh_overrides.append({"ici_expert_parallelism": jax.device_count()})
 
     @nnx.jit
     def eval_moe_and_grads(m, xin, pr, forced):
@@ -503,6 +624,324 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
               rtol=1e-4,
               err_msg=f"{mesh_kw}:{p_ref[0]}",
           )
+
+  def test_moe_remat_none_fsdp_regathers_in_backward(self):
+    """Under `remat_policy='none'`, FSDP expert weights re-gather in backward rather than staying live."""
+    if jax.device_count() < 4 or jax.device_count() % 2 != 0:
+      self.skipTest("Requires an even number >= 4 devices so FSDP >= 2 alongside TP/EP=2")
+    fsdp = jax.device_count() // 2
+    x_np = np.random.RandomState(51).randn(max(2, jax.device_count()), 4, EMB).astype(np.float32)
+    pr_np = np.random.RandomState(52).randn(max(2, jax.device_count()), 4, EMB).astype(np.float32)
+
+    @nnx.jit
+    def eval_moe_and_grads(m, xin, pr):
+      def loss_fn(mod, x_arg):
+        out, _ = mod(x_arg)
+        return jnp.sum(out * pr), out
+
+      return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+    for mesh_kw in (
+        {"ici_fsdp_parallelism": fsdp, "ici_tensor_parallelism": 2},
+        {"ici_fsdp_parallelism": fsdp, "ici_expert_parallelism": 2},
+    ):
+      results = {}
+      ag_counts = {}
+      for remat_policy in ("full", "none"):
+        cfg_m = make_config(remat_policy=remat_policy, **mesh_kw)
+        mesh_m = Mesh(maxtext_utils.create_device_mesh(cfg_m), cfg_m.mesh_axes)
+        with jax.set_mesh(mesh_m), nn_partitioning.axis_rules(cfg_m.logical_axis_rules):
+          moe_m = muse_spark.MuseSparkMoE(cfg_m, mesh_m, rngs=nnx.Rngs(params=53))
+          xb_m = jnp.asarray(x_np)
+          pr_m = jnp.asarray(pr_np)
+          compiled = eval_moe_and_grads.lower(moe_m, xb_m, pr_m).compile()
+          hlo_txt = compiled.as_text()
+          ag_counts[remat_policy] = len(re.findall(r"\ball-gather(?:-start)?\(", hlo_txt))
+          results[remat_policy] = compiled(moe_m, xb_m, pr_m)
+
+      (_, y_full), (g_full, dx_full) = results["full"]
+      (_, y_none), (g_none, dx_none) = results["none"]
+      np.testing.assert_allclose(np.asarray(y_none), np.asarray(y_full), atol=1e-5, rtol=1e-5, err_msg=str(mesh_kw))
+      np.testing.assert_allclose(np.asarray(dx_none), np.asarray(dx_full), atol=1e-5, rtol=1e-5, err_msg=str(mesh_kw))
+      for p_f, p_n in zip(nnx.to_flat_state(g_full), nnx.to_flat_state(g_none)):
+        np.testing.assert_allclose(
+            np.asarray(p_n[1].get_value()),
+            np.asarray(p_f[1].get_value()),
+            atol=1e-5,
+            rtol=1e-5,
+            err_msg=f"{mesh_kw}:{p_f[0]}",
+        )
+      # Both `wi_0`/`wi_1`/`wo` must emit separate backward FSDP all-gathers (not CSE'd with forward) under `none`.
+      self.assertGreaterEqual(
+          ag_counts["none"],
+          ag_counts["full"] + 3,
+          f"Expected >= 3 extra backward FSDP all-gathers under remat_policy='none' for {mesh_kw}; "
+          f"got none={ag_counts['none']}, full={ag_counts['full']}",
+      )
+
+  def test_moe_small_buffer_overflow_keeps_every_token(self):
+    """A `ragged_buffer_factor` buffer that is too small for a shard's tokens must not change the result.
+
+    With EP=4 (one local expert per shard), `k=1` and every token forced onto expert 0, shard 0 receives all
+    `4 * 512` gathered slots, but its buffer holds only `align_to(2048 / 4 * 1.0, 512) = 512` rows. The other 1536
+    slots go through the overflow loop, so outputs and gradients match the full-buffer (`ragged_buffer_factor=-1`) run.
+    """
+    if jax.device_count() < 4 or EXPERTS % 4 != 0:
+      self.skipTest("Needs 4 devices and `num_experts % 4 == 0` for the EP=4 overflow test.")
+    seq = 512
+    mesh_kw = {"ici_fsdp_parallelism": 1, "ici_expert_parallelism": 4, "num_experts_per_tok": 1}
+    cfg_small = make_config(ragged_buffer_factor=1.0, **mesh_kw)
+    cfg_full = make_config(ragged_buffer_factor=-1.0, **mesh_kw)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg_small), cfg_small.mesh_axes)
+
+    x_np = np.random.RandomState(70).randn(4, seq, EMB).astype(np.float32)
+    probe_np = np.random.RandomState(71).randn(4, seq, EMB).astype(np.float32)
+    all_to_expert0 = np.zeros((4, seq, 1), dtype=np.int32)
+
+    @nnx.jit
+    def eval_moe_and_grads(m, xin, pr, forced):
+      def loss_fn(mod, x_arg):
+        out, _ = mod(x_arg, forced_routed_experts=forced)
+        return jnp.sum(out * pr), out
+
+      return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_small.logical_axis_rules):
+      moe_small = muse_spark.MuseSparkMoE(cfg_small, mesh, rngs=nnx.Rngs(params=72))
+      moe_full = muse_spark.MuseSparkMoE(cfg_full, mesh, rngs=nnx.Rngs(params=73))
+      nnx.update(moe_full, nnx.state(moe_small))
+      xb, pr = jnp.asarray(x_np), jnp.asarray(probe_np)
+      (_, y_small), (g_small, dx_small) = eval_moe_and_grads(moe_small, xb, pr, jnp.asarray(all_to_expert0))
+      (_, y_full), (g_full, dx_full) = eval_moe_and_grads(moe_full, xb, pr, jnp.asarray(all_to_expert0))
+      overflow_small = int(np.sum(np.asarray(moe_small.moe_overflow_slots.get_value()[-1])))
+      overflow_full = int(np.sum(np.asarray(moe_full.moe_overflow_slots.get_value()[-1])))
+
+    # 2048 slots reach shard 0 and 512 fit in its buffer.
+    self.assertEqual(overflow_small, 1536)
+    self.assertEqual(overflow_full, 0)
+    y_small, y_full = np.asarray(y_small), np.asarray(y_full)
+    # Every batch row gets its MoE output, including the rows whose slots did not fit in the buffer.
+    for row in range(4):
+      self.assertGreater(float(np.max(np.abs(y_small[row]))), 1e-3)
+    np.testing.assert_allclose(y_small, y_full, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(dx_small), np.asarray(dx_full), atol=1e-5, rtol=1e-5)
+    for p_full, p_small in zip(nnx.to_flat_state(g_full), nnx.to_flat_state(g_small)):
+      np.testing.assert_allclose(
+          np.asarray(p_small[1].get_value()),
+          np.asarray(p_full[1].get_value()),
+          atol=1e-4,
+          rtol=1e-4,
+          err_msg=str(p_full[0]),
+      )
+
+    # Also test non-divisible tail overflow (`total_slots_c=4096`, `buf_rows_c=1536`, `4096 % 1536 != 0`)
+    # combined with `muse_spark_moe_num_token_chunks=2`.
+    seq2 = 1024
+    mesh_kw2 = {
+        "num_experts": 8,
+        "ici_fsdp_parallelism": 1,
+        "ici_expert_parallelism": 4,
+        "num_experts_per_tok": 2,
+        "max_target_length": seq2,
+    }
+    cfg_tail_small = make_config(ragged_buffer_factor=1.5, muse_spark_moe_num_token_chunks=2, **mesh_kw2)
+    cfg_tail_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **mesh_kw2)
+    x2_np = np.random.RandomState(170).randn(4, seq2, EMB).astype(np.float32)
+    probe2_np = np.random.RandomState(171).randn(4, seq2, EMB).astype(np.float32)
+    forced_pair = np.broadcast_to(np.array([[[0, 1]]], dtype=np.int32), (4, seq2, 2)).copy()
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_tail_small.logical_axis_rules):
+      moe_t_small = muse_spark.MuseSparkMoE(cfg_tail_small, mesh, rngs=nnx.Rngs(params=172))
+      moe_t_full = muse_spark.MuseSparkMoE(cfg_tail_full, mesh, rngs=nnx.Rngs(params=173))
+      nnx.update(moe_t_full, nnx.state(moe_t_small))
+      xb2, pr2 = jnp.asarray(x2_np), jnp.asarray(probe2_np)
+      (_, y_t_small), (g_t_small, dx_t_small) = eval_moe_and_grads(moe_t_small, xb2, pr2, jnp.asarray(forced_pair))
+      (_, y_t_full), (g_t_full, dx_t_full) = eval_moe_and_grads(moe_t_full, xb2, pr2, jnp.asarray(forced_pair))
+      ov_tail = int(np.sum(np.asarray(moe_t_small.moe_overflow_slots.get_value()[-1])))
+    # Per chunk: 4096 slots reach shard 0, 1536 fit in buffer -> 2560 overflow slots per chunk x 2 chunks = 5120.
+    self.assertEqual(ov_tail, 5120)
+    np.testing.assert_allclose(np.asarray(y_t_small), np.asarray(y_t_full), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(dx_t_small), np.asarray(dx_t_full), atol=1e-5, rtol=1e-5)
+    for p_full, p_small in zip(nnx.to_flat_state(g_t_full), nnx.to_flat_state(g_t_small)):
+      np.testing.assert_allclose(
+          np.asarray(p_small[1].get_value()),
+          np.asarray(p_full[1].get_value()),
+          atol=1e-4,
+          rtol=1e-4,
+          err_msg=str(p_full[0]),
+      )
+
+  def test_moe_token_chunks_match_single_chunk(self):
+    """`muse_spark_moe_num_token_chunks` changes the schedule of the expert-parallel collectives, not the result."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices for FSDP=2 x EP=2.")
+    mesh_kw = {"ici_fsdp_parallelism": 2, "ici_expert_parallelism": 2}
+    cfg_one = make_config(**mesh_kw)
+    cfg_two = make_config(muse_spark_moe_num_token_chunks=2, **mesh_kw)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg_one), cfg_one.mesh_axes)
+    x = jnp.asarray(np.random.RandomState(80).randn(4, 8, EMB), dtype=jnp.float32)
+    probe = jnp.asarray(np.random.RandomState(81).randn(4, 8, EMB), dtype=jnp.float32)
+
+    @nnx.jit
+    def eval_moe_and_grads(m, xin):
+      def loss_fn(mod, x_arg):
+        out, _ = mod(x_arg)
+        return jnp.sum(out * probe), out
+
+      return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_one.logical_axis_rules):
+      moe_one = muse_spark.MuseSparkMoE(cfg_one, mesh, rngs=nnx.Rngs(params=82))
+      moe_two = muse_spark.MuseSparkMoE(cfg_two, mesh, rngs=nnx.Rngs(params=83))
+      nnx.update(moe_two, nnx.state(moe_one))
+      (_, y_one), (g_one, dx_one) = eval_moe_and_grads(moe_one, x)
+      (_, y_two), (g_two, dx_two) = eval_moe_and_grads(moe_two, x)
+
+      # The chunk count must divide the per-device token count (2 batch rows x 8 tokens per FSDP shard here).
+      moe_bad = muse_spark.MuseSparkMoE(
+          make_config(muse_spark_moe_num_token_chunks=3, **mesh_kw), mesh, rngs=nnx.Rngs(params=84)
+      )
+      with self.assertRaisesRegex(ValueError, "muse_spark_moe_num_token_chunks"):
+        moe_bad(x)
+
+    np.testing.assert_allclose(np.asarray(y_two), np.asarray(y_one), atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(dx_two), np.asarray(dx_one), atol=1e-5, rtol=1e-5)
+    for p_one, p_two in zip(nnx.to_flat_state(g_one), nnx.to_flat_state(g_two)):
+      np.testing.assert_allclose(
+          np.asarray(p_two[1].get_value()),
+          np.asarray(p_one[1].get_value()),
+          atol=1e-4,
+          rtol=1e-4,
+          err_msg=str(p_one[0]),
+      )
+
+  def test_tpu7x_256_chip_training_flags_and_mesh_preset(self):
+    """The 256-chip TPU v7x training flags parse, and their mesh puts EP on the z ring, FSDP on (x, y, core)."""
+    devices = [
+        types.SimpleNamespace(id=idx, coords=(x, y, z), core_on_chip=core, process_index=0, platform="tpu")
+        for idx, (x, y, z, core) in enumerate(
+            (x, y, z, core) for x in range(4) for y in range(8) for z in range(8) for core in range(2)
+        )
+    ]
+    cfg = make_config(compile_topology="tpu7x-512", compile_topology_num_slices=1, **TPU7X_256_TRAINING_FLAGS)
+    self.assertEqual(cfg.num_target_devices, 512)
+    self.assertEqual(cfg.custom_mesh, "ep8_z_fsdp64_xycore")
+    mesh = maxtext_utils.create_device_mesh(cfg, devices)
+    axes = list(cfg.mesh_axes)
+    fsdp_axis, expert_axis = axes.index("fsdp"), axes.index("expert")
+    self.assertEqual(mesh.shape[fsdp_axis], 64)
+    self.assertEqual(mesh.shape[expert_axis], 8)
+    self.assertEqual(len({d.id for d in mesh.flat}), 512)
+    by_position = np.moveaxis(mesh, (fsdp_axis, expert_axis), (0, 1)).reshape(64, 8)
+    for fsdp_idx in range(64):
+      for expert_idx in range(8):
+        dev = by_position[fsdp_idx, expert_idx]
+        self.assertEqual(dev.coords[2], expert_idx)
+        self.assertEqual((dev.coords[0] * 8 + dev.coords[1]) * 2 + dev.core_on_chip, fsdp_idx)
+
+    # Non-zero-origin subslice coordinates normalize cleanly across smaller topologies.
+    subslice_devices = [
+        types.SimpleNamespace(id=idx, coords=(x, y, z), core_on_chip=core, process_index=0, platform="tpu")
+        for idx, (x, y, z, core) in enumerate(
+            (x, y, z, core) for x in range(4, 6) for y in range(8, 10) for z in range(8, 10) for core in range(2)
+        )
+    ]
+    cfg_sub = make_config(custom_mesh="ep8_z_fsdp64_xycore", ici_fsdp_parallelism=8, ici_expert_parallelism=2)
+    sub_mesh = maxtext_utils.create_device_mesh(cfg_sub, subslice_devices)
+    self.assertEqual(sub_mesh.shape[fsdp_axis], 8)
+    self.assertEqual(sub_mesh.shape[expert_axis], 2)
+
+    # Missing `coords`, mismatched topologies, or incompatible mesh flags raise ValueError explicitly.
+    bad_coords = [types.SimpleNamespace(id=i, coords=None, core_on_chip=0, process_index=0) for i in range(16)]
+    with self.assertRaisesRegex(ValueError, "missing 3D torus `coords`"):
+      maxtext_utils.create_device_mesh(cfg_sub, bad_coords)
+    cfg_bad_topo = make_config(custom_mesh="ep8_z_fsdp64_xycore", ici_fsdp_parallelism=4, ici_expert_parallelism=4)
+    with self.assertRaisesRegex(ValueError, "Mesh spec gives"):
+      maxtext_utils.create_device_mesh(cfg_bad_topo, subslice_devices)
+    for bad_flag, bad_val, pattern in (
+        ("allow_split_physical_axes", True, "allow_split_physical_axes"),
+        ("optimize_mesh_for_tpu_v6e", True, "optimize_mesh_for_tpu_v6e"),
+        ("mesh_ring_axis", "fsdp", "mesh_ring_axis"),
+        ("use_lineage", True, "use_lineage"),
+    ):
+      extra_kw = {"hardware": "tpu"} if bad_flag == "mesh_ring_axis" else {}
+      with self.assertRaisesRegex(ValueError, pattern):
+        make_config(
+            compile_topology="tpu7x-512",
+            compile_topology_num_slices=1,
+            **{**TPU7X_256_TRAINING_FLAGS, **extra_kw, bad_flag: bad_val},
+        )
+    cfg_unknown_mesh = make_config(custom_mesh="unknown_preset", ici_fsdp_parallelism=8, ici_expert_parallelism=2)
+    with self.assertRaisesRegex(ValueError, "Unknown or unsupported custom_mesh"):
+      maxtext_utils.create_device_mesh(cfg_unknown_mesh, subslice_devices)
+
+    # Verify `M_MOE_COMBINED` and `M_PRE_EXPERT_NORM` environment variable overrides work via `base.yml`.
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    with mock.patch.dict(os.environ, {"M_MOE_COMBINED": "device", "M_PRE_EXPERT_NORM": "offload"}):
+      cfg_env = make_config(remat_policy="custom")
+    self.assertEqual(cfg_env.moe_combined, "device")
+    self.assertEqual(cfg_env.pre_expert_norm, "offload")
+
+  def test_moe_ep_sequence_axis_sharding_matches_single_device(self):
+    """When `logical_axis_rules` shards sequence along the EP axis, tokens are gathered rather than `psum`-ed."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices for EP=4 sequence-sharded test.")
+    seq_ep_rules = [
+        ("activation_batch", ()),
+        ("activation_norm_length", "expert"),
+        ("exp", "expert"),
+    ]
+    cfg_ref = make_config(ici_fsdp_parallelism=1, ici_expert_parallelism=1)
+    cfg_seq_ep = make_config(
+        ici_fsdp_parallelism=1,
+        ici_expert_parallelism=4,
+        logical_axis_rules=seq_ep_rules,
+    )
+    mesh_ref = Mesh(maxtext_utils.create_device_mesh(cfg_ref, jax.devices()[:1]), cfg_ref.mesh_axes)
+    mesh_ep = Mesh(maxtext_utils.create_device_mesh(cfg_seq_ep), cfg_seq_ep.mesh_axes)
+    x_np = np.random.RandomState(190).randn(2, 8, EMB).astype(np.float32)
+    pr_np = np.random.RandomState(193).randn(2, 8, EMB).astype(np.float32)
+
+    @nnx.jit
+    def eval_moe_and_grads(m, xin, pr):
+      def loss_fn(mod, x_arg):
+        out, _ = mod(x_arg)
+        return jnp.sum(out * pr), out
+
+      return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+    with jax.set_mesh(mesh_ref), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
+      moe_ref = muse_spark.MuseSparkMoE(cfg_ref, mesh_ref, rngs=nnx.Rngs(params=191))
+      ref_flat = dict(nnx.to_flat_state(nnx.state(moe_ref)))
+      rep_shd = jax.sharding.NamedSharding(mesh_ref, jax.sharding.PartitionSpec())
+      x_ref = jax.device_put(jnp.asarray(x_np), rep_shd)
+      pr_ref = jax.device_put(jnp.asarray(pr_np), rep_shd)
+      (_, y_ref), (g_ref, dx_ref) = eval_moe_and_grads(moe_ref, x_ref, pr_ref)
+
+    with jax.set_mesh(mesh_ep), nn_partitioning.axis_rules(cfg_seq_ep.logical_axis_rules):
+      moe_ep = muse_spark.MuseSparkMoE(cfg_seq_ep, mesh_ep, rngs=nnx.Rngs(params=192))
+      updated = []
+      for path, dst_var in nnx.to_flat_state(nnx.state(moe_ep)):
+        src_arr = np.asarray(ref_flat[path].get_value())
+        shd = getattr(dst_var.get_value(), "sharding", None)
+        placed = jax.device_put(jnp.asarray(src_arr), shd) if shd is not None else jnp.asarray(src_arr)
+        updated.append((path, dst_var.replace(placed)))
+      nnx.update(moe_ep, nnx.from_flat_state(updated))
+      seq_shd = jax.sharding.NamedSharding(mesh_ep, jax.sharding.PartitionSpec(None, "expert", None))
+      x_ep = jax.device_put(jnp.asarray(x_np), seq_shd)
+      pr_ep = jax.device_put(jnp.asarray(pr_np), seq_shd)
+      (_, y_ep), (g_ep, dx_ep) = eval_moe_and_grads(moe_ep, x_ep, pr_ep)
+
+    np.testing.assert_allclose(np.asarray(y_ep), np.asarray(y_ref), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(dx_ep), np.asarray(dx_ref), atol=1e-4, rtol=1e-4)
+    for (path, ref_var), (_, ep_var) in zip(nnx.to_flat_state(g_ref), nnx.to_flat_state(g_ep)):
+      np.testing.assert_allclose(
+          np.asarray(ep_var.get_value()),
+          np.asarray(ref_var.get_value()),
+          atol=1e-4,
+          rtol=1e-4,
+          err_msg=str(path),
+      )
 
   def test_scanned_vs_unscanned_decoder_get_layers_and_kv_caches(self):
     num_layers = 6
@@ -714,6 +1153,198 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     object.__setattr__(cfg_no_flag, "ici_pipeline_parallelism", 2)
     with self.assertRaisesRegex(ValueError, "muse_spark does not support pipeline parallelism"):
       model_creation_utils.create_nnx_abstract_model(cfg_no_flag, mesh=self.mesh)
+
+  def test_moe_overflow_fsdp_pregather_bf16_accum_and_diloco_axes(self):
+    """Verifies chunk-0 FSDP pre-gather outside `while`, `float32` overflow accumulation, `diloco` `pmax`, and guards."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices for FSDP=2 x EP=2 and DiLoCo=2 x EP=2 overflow tests.")
+
+    # 1. TPU `dtype=float32` EP is rejected early with a clear ValueError.
+    cfg_f32_ep = make_config(dtype="float32", ici_fsdp_parallelism=1, ici_expert_parallelism=2)
+    mesh_ep2 = Mesh(maxtext_utils.create_device_mesh(cfg_f32_ep, jax.devices()[:2]), cfg_f32_ep.mesh_axes)
+    with jax.set_mesh(mesh_ep2), nn_partitioning.axis_rules(cfg_f32_ep.logical_axis_rules):
+      moe_f32 = muse_spark.MuseSparkMoE(cfg_f32_ep, mesh_ep2, rngs=nnx.Rngs(params=301))
+      with mock.patch.object(muse_spark, "_mesh_is_tpu", return_value=True):
+        with self.assertRaisesRegex(ValueError, "16-bit activation dtype"):
+          moe_f32(jnp.zeros((2, 8, EMB), dtype=jnp.float32))
+
+    # Sanity-check the transitive HLO parser catches collectives inside `%wide.region_...` and nested `calls=%...`.
+    synthetic_hlo = """
+%nested_sub.1 (p: f32[]) -> f32[] {
+  ROOT %rs = f32[] reduce-scatter-start(p), dimensions={0}
+}
+%wide.region_71.91_spmd.clone (a: f32[]) -> f32[] {
+  ROOT %c = f32[] call(a), to_apply=%nested_sub.1
+}
+ENTRY %main.2 (x: f32[]) -> f32[] {
+  ROOT %w = f32[] while(x), condition=%cond.0, body=%wide.region_71.91_spmd.clone
+}
+"""
+    syn_visited, syn_violations = _collect_while_body_collectives(synthetic_hlo)
+    self.assertEqual(syn_visited, {"wide.region_71.91_spmd.clone", "nested_sub.1"})
+    self.assertEqual(len(syn_violations), 1)
+
+    # 2. Odd-128 `bfloat16` (`128 % 256 != 0`) falls back cleanly to 2D and matches `ragged_buffer_factor=-1`
+    #    on `FSDP=2 x EP=2` with `weight_dtype="bfloat16"` across `chunks=1` and `chunks=2` (including
+    #    `post_expert_norm.scale` grad), and compiled HLO keeps all FSDP collectives outside `while` bodies.
+    seq = 512
+    bf16_kw = {
+        "dtype": "bfloat16",
+        "weight_dtype": "bfloat16",
+        "moe_expert_input_dim": 128,
+        "base_moe_mlp_dim": 128,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "ici_fsdp_parallelism": 2,
+        "ici_expert_parallelism": 2,
+        "max_target_length": seq,
+    }
+    cfg_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **bf16_kw)
+    mesh_fsdp_ep = Mesh(maxtext_utils.create_device_mesh(cfg_full), cfg_full.mesh_axes)
+    x_bf16 = jnp.asarray(np.random.RandomState(302).randn(4, seq, EMB), dtype=jnp.bfloat16)
+    pr_bf16 = jnp.asarray(np.random.RandomState(303).randn(4, seq, EMB), dtype=jnp.bfloat16)
+    forced_ov = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, seq, 2))
+
+    @nnx.jit
+    def run_bf16_and_grad(m, xin):
+      def loss_fn(mod, xa):
+        out, _ = mod(xa, forced_routed_experts=forced_ov)
+        return jnp.mean(out.astype(jnp.float32) * pr_bf16.astype(jnp.float32)), out
+
+      return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+    with jax.set_mesh(mesh_fsdp_ep), nn_partitioning.axis_rules(cfg_full.logical_axis_rules):
+      m_full = muse_spark.MuseSparkMoE(cfg_full, mesh_fsdp_ep, rngs=nnx.Rngs(params=305))
+      (_, y_fl), (g_fl, dx_fl) = run_bf16_and_grad(m_full, x_bf16)
+
+      for num_chunks in (1, 2):
+        cfg_ov = make_config(ragged_buffer_factor=0.5, muse_spark_moe_num_token_chunks=num_chunks, **bf16_kw)
+        m_ov = muse_spark.MuseSparkMoE(cfg_ov, mesh_fsdp_ep, rngs=nnx.Rngs(params=304))
+        nnx.update(m_ov, nnx.state(m_full))
+
+        compiled_ov = run_bf16_and_grad.lower(m_ov, x_bf16).compile()
+        _assert_no_while_body_collectives(self, compiled_ov.as_text())
+
+        (_, y_ov), (g_ov, dx_ov) = compiled_ov(m_ov, x_bf16)
+        np.testing.assert_allclose(np.asarray(y_ov, np.float32), np.asarray(y_fl, np.float32), atol=1.5e-2, rtol=1.5e-2)
+        for actual_arr, expect_arr in (
+            (dx_ov, dx_fl),
+            (g_ov.wi_0.get_value(), g_fl.wi_0.get_value()),
+            (g_ov.wi_1.get_value(), g_fl.wi_1.get_value()),
+            (g_ov.wo.get_value(), g_fl.wo.get_value()),
+            (g_ov.post_expert_norm.scale.get_value(), g_fl.post_expert_norm.scale.get_value()),
+        ):
+          actual_g = np.asarray(actual_arr, np.float32)
+          expect_g = np.asarray(expect_arr, np.float32)
+          scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
+          self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
+          self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 2e-2)
+          np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=3e-2)
+
+    # 3. `ici_diloco_parallelism=2, ici_expert_parallelism=2` forward `pmax` does NOT reduce across `diloco`
+    #    (no 4-device `[0, 1, 2, 3]` `all_reduce` in forward StableHLO).
+    cfg_diloco = make_config(
+        ici_fsdp_parallelism=1,
+        ici_diloco_parallelism=2,
+        ici_expert_parallelism=2,
+        ragged_buffer_factor=0.5,
+        max_target_length=256,
+    )
+    mesh_diloco = Mesh(maxtext_utils.create_device_mesh(cfg_diloco), cfg_diloco.mesh_axes)
+
+    @nnx.jit
+    def fwd_diloco(m, xin):
+      out, _ = m(xin)
+      return out
+
+    with jax.set_mesh(mesh_diloco), nn_partitioning.axis_rules(cfg_diloco.logical_axis_rules):
+      m_diloco = muse_spark.MuseSparkMoE(cfg_diloco, mesh_diloco, rngs=nnx.Rngs(params=306))
+      fwd_mlir = fwd_diloco.lower(m_diloco, jnp.zeros((4, 256, EMB), dtype=jnp.float32)).as_text()
+    self.assertNotIn("dense<[[0, 1, 2, 3]]>", fwd_mlir)
+
+
+@pytest.mark.tpu_only
+class MuseSparkMoETpuGmmTest(unittest.TestCase):
+  """TPU-only test validating `use_gmm_v2=True` with dropless overflow, FSDP pre-gather, and `partial_sum` chunking."""
+
+  def test_tpu_gmm_v2_overflow_and_token_chunks_match_full_buffer(self):
+    try:
+      tpu_devices = jax.devices("tpu")
+    except RuntimeError:
+      self.skipTest("Requires >= 4 TPU devices for `use_gmm_v2=True` test.")
+    if len(tpu_devices) < 4:
+      self.skipTest("Requires >= 4 TPU devices for `use_gmm_v2=True` test.")
+    seq = 1024
+    # Test dim=256 (3D `gmm_v2`), dim=128 (odd-128 2D fallback), and dim=1024 + heuristic tiling (2D fallback),
+    # across pure EP (`FSDP=1, EP=4`) and hybrid FSDP+EP (`FSDP=2, EP=2`).
+    for dim, fsdp, ep, heuristic in (
+        (256, 1, 4, False),
+        (256, 2, 2, False),
+        (128, 1, 4, False),
+        (128, 2, 2, False),
+        (1024, 2, 2, False),
+        (1024, 2, 2, True),
+    ):
+      kw = {
+          "hardware": "tpu",
+          "use_tokamax_gmm": True,
+          "use_gmm_v2": True,
+          "use_gmm_v2_heuristic_tiling": heuristic,
+          "dtype": "bfloat16",
+          "weight_dtype": "bfloat16",
+          "base_emb_dim": dim,
+          "moe_expert_input_dim": dim,
+          "base_moe_mlp_dim": dim,
+          "num_experts": 8,
+          "num_experts_per_tok": 2,
+          "ici_fsdp_parallelism": fsdp,
+          "ici_expert_parallelism": ep,
+          "max_target_length": seq,
+      }
+      rbf_small = 1.5 if ep == 4 else 0.75
+      cfg_small = make_config(ragged_buffer_factor=rbf_small, muse_spark_moe_num_token_chunks=2, **kw)
+      cfg_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **kw)
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg_small, devices=tpu_devices[:4]), cfg_small.mesh_axes)
+      x = jnp.asarray(np.random.RandomState(201 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
+      probe = jnp.asarray(np.random.RandomState(202 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
+      forced = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, seq, 2))
+
+      @nnx.jit
+      def run_and_grad(m, xin, pr=probe, fr=forced):
+        def loss_fn(mod, xa):
+          out, _ = mod(xa, forced_routed_experts=fr)
+          return jnp.mean(out.astype(jnp.float32) * pr.astype(jnp.float32)), out
+
+        return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_small.logical_axis_rules):
+        m_small = muse_spark.MuseSparkMoE(cfg_small, mesh, rngs=nnx.Rngs(params=203 + dim))
+        m_full = muse_spark.MuseSparkMoE(cfg_full, mesh, rngs=nnx.Rngs(params=204 + dim))
+        nnx.update(m_full, nnx.state(m_small))
+        if fsdp > 1:
+          compiled_small = run_and_grad.lower(m_small, x).compile()
+          _assert_no_while_body_collectives(self, compiled_small.as_text())
+          (_, y_small), (g_small, dx_small) = compiled_small(m_small, x)
+        else:
+          (_, y_small), (g_small, dx_small) = run_and_grad(m_small, x)
+        (_, y_full), (g_full, dx_full) = run_and_grad(m_full, x)
+
+      np.testing.assert_allclose(np.asarray(y_small, np.float32), np.asarray(y_full, np.float32), atol=2e-2, rtol=2e-2)
+      for actual_arr, expect_arr in (
+          (dx_small, dx_full),
+          (g_small.wi_0.get_value(), g_full.wi_0.get_value()),
+          (g_small.wi_1.get_value(), g_full.wi_1.get_value()),
+          (g_small.wo.get_value(), g_full.wo.get_value()),
+          (g_small.post_expert_norm.scale.get_value(), g_full.post_expert_norm.scale.get_value()),
+      ):
+        actual_g = np.asarray(actual_arr, np.float32)
+        expect_g = np.asarray(expect_arr, np.float32)
+        scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
+        self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
+        self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 2e-2)
+        np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=3e-2)
 
 
 if __name__ == "__main__":

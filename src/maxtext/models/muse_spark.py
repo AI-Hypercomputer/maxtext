@@ -49,7 +49,9 @@ from maxtext.common.common_types import (
 )
 from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
 from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
+from maxtext.kernels.ragged import muse_spark_post_expert_norm as _ragged_post_norm_mod
 from maxtext.kernels.ragged import ragged_gather_tc
+from maxtext.kernels.ragged import ragged_sort_tc
 from maxtext.layers import attentions
 from maxtext.layers import initializers
 from maxtext.layers import linears
@@ -788,6 +790,44 @@ def _count_groups(ids: jax.Array, num_groups: int) -> jax.Array:
   return jnp.sum(ids[..., None] == iota, axis=tuple(range(ids.ndim)), dtype=jnp.int32)
 
 
+def _all_gather_with_scatter_vjp(x: jax.Array, axis_name) -> jax.Array:
+  """Tiled `all_gather` along axis 0 whose VJP is a single `psum_scatter`.
+
+  JAX transposes `all_gather` into a `psum` followed by a slice, which all-reduces the full gathered cotangent. The
+  explicit `psum_scatter` reduces and scatters in one collective.
+  """
+
+  @jax.custom_vjp
+  def gather(operand):
+    return jax.lax.all_gather(operand, axis_name, axis=0, tiled=True)
+
+  def gather_fwd(operand):
+    return gather(operand), None
+
+  def gather_bwd(_, cotangent):
+    return (jax.lax.psum_scatter(cotangent, axis_name, scatter_dimension=0, tiled=True),)
+
+  gather.defvjp(gather_fwd, gather_bwd)
+  return gather(x)
+
+
+def _psum_scatter_with_gather_vjp(x: jax.Array, axis_name) -> jax.Array:
+  """Tiled `psum_scatter` along axis 0 whose VJP is a single `all_gather`."""
+
+  @jax.custom_vjp
+  def scatter(operand):
+    return jax.lax.psum_scatter(operand, axis_name, scatter_dimension=0, tiled=True)
+
+  def scatter_fwd(operand):
+    return scatter(operand), None
+
+  def scatter_bwd(_, cotangent):
+    return (jax.lax.all_gather(cotangent, axis_name, axis=0, tiled=True),)
+
+  scatter.defvjp(scatter_fwd, scatter_bwd)
+  return scatter(x)
+
+
 def _mesh_is_tpu(mesh: Mesh) -> bool:
   """Returns True when `mesh` is made of TPU devices."""
   return mesh.devices.flat[0].platform == "tpu"
@@ -1067,15 +1107,86 @@ class MuseSparkMoE(nnx.Module):
     ep_axes = mesh_axes_for_dim(wi_pspec[0])
     fsdp_axes = mesh_axes_for_dim(wi_pspec[1])
     tp_axes = mesh_axes_for_dim(wi_pspec[2])
-    if math.prod(self.mesh.shape[a] for a in ep_axes) > 1:
-      raise ValueError(
-          "MuseSparkMoE does not support expert parallelism (`ici_expert_parallelism > 1`); "
-          "shard experts with FSDP and tensor parallelism instead."
-      )
+    ep_size = math.prod(self.mesh.shape[a] for a in ep_axes)
+    x_batch_axes = mesh_axes_for_dim(x_pspec[0])
+    x_seq_axes = mesh_axes_for_dim(x_pspec[1])
+    x_token_axes = x_batch_axes + x_seq_axes
+    ep_gather_axes = tuple(a for a in ep_axes if a in x_token_axes)
+    ep_replicated_axes = tuple(a for a in ep_axes if a not in x_token_axes)
+    ep_gather_arg = ep_gather_axes[0] if len(ep_gather_axes) == 1 else (ep_gather_axes or None)
+    ep_replicated_arg = ep_replicated_axes[0] if len(ep_replicated_axes) == 1 else (ep_replicated_axes or None)
     fsdp_axis_arg = fsdp_axes[0] if len(fsdp_axes) == 1 else (fsdp_axes or None)
     tp_axis_arg = tp_axes[0] if len(tp_axes) == 1 else (tp_axes or None)
+    input_mesh_axes = {
+        axis
+        for spec in (x_pspec, wi_pspec, wo_pspec)
+        for dim in (spec.partitions if isinstance(spec, P) else spec)
+        for axis in mesh_axes_for_dim(dim)
+    }
+    active_mesh_axes = tuple(axis for axis in self.mesh.axis_names if axis in input_mesh_axes)
+
+    ragged_buffer_factor = float(
+        self.config.eval_ragged_buffer_factor if max_utils.is_eval(self.config) else self.config.ragged_buffer_factor
+    )
+
     is_tpu = _mesh_is_tpu(self.mesh)
-    top_k_index, top_k_weights = _checkpoint_routing_maps(top_k_index, top_k_weights)
+    act_dtype = jnp.dtype(self.config.dtype)
+    if ep_size > 1 and is_tpu and act_dtype == jnp.float32:
+      raise ValueError(
+          "MuseSparkMoE expert parallelism on TPU requires a 16-bit activation dtype (e.g. 'bfloat16'), got float32."
+      )
+    if ep_size > 1 and d_in % 128 != 0:
+      raise ValueError(
+          f"MuseSparkMoE expert parallelism requires `moe_expert_input_dim` ({d_in}) to be a multiple of 128."
+      )
+    # Expert parallelism dispatches tokens with the TensorCore ragged gather kernels, which move rows as
+    # `[dim / 128, 128]` tiles. Tokamax `gmm_v2`'s 3D relayout (`relayout.py`) supports 16-bit dims divisible by
+    # 1024 plus 256 and 512 (and 8-bit dims divisible by 1024 plus 512); other dims fall back cleanly to 2D.
+    use_tc_ragged = ep_size > 1
+    use_heuristic_tiling = bool(self.config.use_gmm_v2_heuristic_tiling)
+    tc_3d_pack = max(1, 32 // jax.dtypes.itemsize_bits(act_dtype))
+    tc_3d_align = 128 * tc_3d_pack
+
+    def _can_use_tc_3d_dim(dim_val: int) -> bool:
+      if act_dtype.itemsize == 2:
+        return dim_val % 1024 == 0 or dim_val in (256, 512)
+      if act_dtype.itemsize == 1:
+        return dim_val % 1024 == 0 or dim_val == 512
+      return dim_val % 128 == 0
+
+    # Heuristic tiling can shrink `tile_k`/`tile_n` to non-divisors of 3D-packed dims; fall back to 2D when enabled.
+    use_tc_3d = bool(
+        use_tc_ragged
+        and _can_use_tc_3d_dim(d_in)
+        and _can_use_tc_3d_dim(self.moe_mlp_dim)
+        and tp_axis_arg is None
+        and not use_heuristic_tiling
+    )
+    defer_norm_psum = bool(ep_size > 1 and active_mesh_axes)
+    num_token_chunks = (
+        max(1, int(self.config.muse_spark_moe_num_token_chunks))
+        if (ep_size > 1 and model_mode == MODEL_MODE_TRAIN)
+        else 1
+    )
+    local_tokens_static = (inputs.shape[0] // math.prod(self.mesh.shape[a] for a in x_batch_axes)) * (
+        inputs.shape[1] // math.prod(self.mesh.shape[a] for a in x_seq_axes)
+    )
+    if local_tokens_static % num_token_chunks != 0:
+      raise ValueError(
+          f"MuseSparkMoE requires local token count ({local_tokens_static}) to be divisible by "
+          f"`muse_spark_moe_num_token_chunks` ({num_token_chunks})."
+      )
+
+    if use_tc_ragged:
+      if self.config.moe_tc_routing_checkpoint != "remat":
+        tc_ckpt_name: str | None = "moe_tc_routing_checkpoint"
+      elif self.config.moe_routing_maps != "remat":
+        tc_ckpt_name = "moe_routing_maps"
+      else:
+        tc_ckpt_name = None
+    else:
+      top_k_index, top_k_weights = _checkpoint_routing_maps(top_k_index, top_k_weights)
+      tc_ckpt_name = None
 
     # 2. Width bottleneck before experts (`emb_dim -> expert_input_dim`)
     x = self.pre_expert_proj(inputs)
@@ -1085,7 +1196,6 @@ class MuseSparkMoE(nnx.Module):
     x = self.pre_expert_norm(x)
 
     use_gmm_v2 = bool(self.config.use_tokamax_gmm and self.config.use_gmm_v2 and is_tpu)
-    use_heuristic_tiling = bool(self.config.use_gmm_v2_heuristic_tiling)
     is_eval = model_mode != MODEL_MODE_TRAIN
     wi_tiling = (
         self.config.eval_wi_tile_fwd_batch_seq if is_eval else self.config.wi_tile_fwd_batch_seq,
@@ -1118,17 +1228,28 @@ class MuseSparkMoE(nnx.Module):
         size_group: int,
         size_k: int,
         size_n: int,
+        *,
+        has_partial_sum: bool = False,
     ) -> gmm_v2.TileSizes:
       del size_m
       if (tm, tk, tn) == (512, 1024, 1024) and size_k >= 2048 and size_n >= 2048:
         if 0 < size_group < 16:
           tm, tk, tn = 1024, 4096, 1024
+        elif has_partial_sum:
+          tm, tk, tn = 256, 4096, 1024
         else:
           tm, tk, tn = 256, 4096, 2048
       aligned_k = gmm_v2.align_to(size_k, 128)
       aligned_n = gmm_v2.align_to(size_n, 128)
       out_tk = min(tk, aligned_k)
       out_tn = min(tn, aligned_n)
+      if use_tc_3d:
+        out_tk = max(tc_3d_align, (out_tk // tc_3d_align) * tc_3d_align)
+        while aligned_k % out_tk != 0 and out_tk > tc_3d_align:
+          out_tk -= tc_3d_align
+        out_tn = max(tc_3d_align, (out_tn // tc_3d_align) * tc_3d_align)
+        while aligned_n % out_tn != 0 and out_tn > tc_3d_align:
+          out_tn -= tc_3d_align
       return gmm_v2.TileSizes(tile_m=tm, tile_k=out_tk, tile_n=out_tn)
 
     def _clamped_tgmm_tiles(
@@ -1137,23 +1258,35 @@ class MuseSparkMoE(nnx.Module):
         tn: int,
         size_k: int,
         size_n: int,
+        *,
+        has_partial_sum: bool = False,
     ) -> gmm_v2.TileSizes:
       if (tm, tk, tn) == (512, 1024, 1024) and size_k >= 2048 and size_n >= 2048:
         tk, tn = 2048, 2048
+        if has_partial_sum:
+          tm = min(tm, 256)
       aligned_k = gmm_v2.align_to(size_k, 128)
       aligned_n = gmm_v2.align_to(size_n, 128)
       out_tk = min(tk, aligned_k)
       out_tn = min(tn, aligned_n)
+      if use_tc_3d:
+        out_tk = max(tc_3d_align, (out_tk // tc_3d_align) * tc_3d_align)
+        while aligned_k % out_tk != 0 and out_tk > tc_3d_align:
+          out_tk -= tc_3d_align
+        out_tn = max(tc_3d_align, (out_tn // tc_3d_align) * tc_3d_align)
+        while aligned_n % out_tn != 0 and out_tn > tc_3d_align:
+          out_tn -= tc_3d_align
       return gmm_v2.TileSizes(tile_m=tm, tile_k=out_tk, tile_n=out_tn)
 
     scale_pspec = P(None)
     in_specs_tuple = (x_pspec, x_pspec, x_pspec, wi_pspec, wi_pspec, wo_pspec, scale_pspec)
+    overflow_out_pspec = P(active_mesh_axes) if defer_norm_psum else P()
 
     @functools.partial(
         jax.shard_map,
         mesh=self.mesh,
         in_specs=in_specs_tuple,
-        out_specs=x_pspec,
+        out_specs=(x_pspec, overflow_out_pspec),
         check_vma=False,
     )
     def _local_moe_forward(x_local, idx_local, weights_local, wi_0_val, wi_1_val, wo_val, post_norm_scale):
@@ -1173,19 +1306,24 @@ class MuseSparkMoE(nnx.Module):
           rhs = jax.lax.all_gather(rhs, axis_name=fsdp_axis_arg, axis=gather_axis, tiled=True)
         return rhs
 
+      # Only save FSDP-gathered expert weights across forward/backward when layer remat is active; with
+      # `remat_policy='none'` (which pyconfig turns into `None`), take the re-gather path instead of
+      # keeping every layer's gathered `wi_0`/`wi_1`/`wo` alive across the entire forward pass.
+      remat_policy = self.config.remat_policy
+      remat_enabled = bool(remat_policy) and remat_policy != "none"
+
       def _ragged_dot(
           lhs,
           rhs_sharded,
           grp,
           gather_axis: int,
           tiling: tuple[int, ...],
+          valid_mask: jax.Array | None = None,
+          need_lhs_grad: bool = True,
+          need_rhs_grad: bool = True,
       ):
         """Grouped matmul (`gmm_v2` or `ragged_dot`) whose backward reuses or re-gathers FSDP expert weights."""
-        # Only save FSDP-gathered `rhs_full` across forward/backward when layer remat is active; with
-        # `remat_policy='none'` (which pyconfig turns into `None`), take the re-gather path instead of
-        # keeping every layer's gathered `wi_0`/`wi_1`/`wo` alive across the entire forward pass.
-        remat_policy = self.config.remat_policy
-        remat_enabled = bool(remat_policy) and remat_policy != "none"
+        zero_init = valid_mask is None
         use_reuse_bwd_rhs = fsdp_axis_arg is not None and remat_enabled
         rhs_dtype = rhs_sharded.dtype
 
@@ -1221,6 +1359,7 @@ class MuseSparkMoE(nnx.Module):
               group_sizes=grp_in,
               tile_info=fwd_tile,
               preferred_element_type=lhs_in.dtype,
+              zero_initialize=zero_init,
           )
           out = out_pad[: lhs_in.shape[0]] if pad_m > 0 else out_pad
           return out, rhs_full
@@ -1248,6 +1387,7 @@ class MuseSparkMoE(nnx.Module):
               tile_info=dlhs_tile,
               preferred_element_type=lhs_dtype,
               transpose_rhs=True,
+              zero_initialize=zero_init,
           )
           return d_lhs_pad[:orig_m] if pad_dlhs > 0 else d_lhs_pad
 
@@ -1275,6 +1415,89 @@ class MuseSparkMoE(nnx.Module):
                 d_rhs_full, axis_name=fsdp_axis_arg, scatter_dimension=gather_axis, tiled=True
             ).astype(rhs_dtype)
           return d_rhs
+
+        if need_lhs_grad and not need_rhs_grad:
+          rhs_const = jax.lax.stop_gradient(rhs_sharded)
+
+          @jax.custom_vjp
+          def _dot_lhs_fn(lhs_in, grp_in):
+            out, _ = _dot_fwd_impl(lhs_in, rhs_const, grp_in)
+            return out
+
+          def _dot_lhs_fwd(lhs_in, grp_in):
+            out, rhs_full = _dot_fwd_impl(lhs_in, rhs_const, grp_in)
+            return out, (lhs_in, rhs_full if use_reuse_bwd_rhs else rhs_const, grp_in)
+
+          def _dot_lhs_bwd(res, g):
+            lhs_in, rhs_saved, grp_in = res
+            if use_reuse_bwd_rhs:
+              _, grp_in = jax.lax.optimization_barrier((g, grp_in))
+            else:
+              _, (grp_in, rhs_saved) = jax.lax.optimization_barrier((g, (grp_in, rhs_saved)))
+            rhs_full = rhs_saved if use_reuse_bwd_rhs else _gather_expert_weights(rhs_saved, lhs_in.dtype, gather_axis)
+            if not use_gmm_v2:
+              _, vjp_fn = jax.vjp(
+                  lambda l: jax.lax.ragged_dot(l, rhs_full, grp_in, precision=self.config.matmul_precision),
+                  lhs_in,
+              )
+              (d_lhs,) = vjp_fn(g)
+              return d_lhs, None
+            return _compute_dlhs(lhs_in.shape[0], rhs_full, grp_in, g, lhs_in.dtype), None
+
+          _dot_lhs_fn.defvjp(_dot_lhs_fwd, _dot_lhs_bwd)
+          return _dot_lhs_fn(lhs, grp)
+
+        if need_rhs_grad and not need_lhs_grad:
+          lhs_const = jax.lax.stop_gradient(lhs)
+
+          @jax.custom_vjp
+          def _dot_rhs_fn(rhs_in, grp_in):
+            out, _ = _dot_fwd_impl(lhs_const, rhs_in, grp_in)
+            return out
+
+          def _dot_rhs_fwd(rhs_in, grp_in):
+            out, rhs_full = _dot_fwd_impl(lhs_const, rhs_in, grp_in)
+            return out, (lhs_const, rhs_full if use_reuse_bwd_rhs else rhs_in, grp_in)
+
+          def _dot_rhs_bwd(res, g):
+            lhs_in, rhs_saved, grp_in = res
+            if use_reuse_bwd_rhs:
+              _, grp_in = jax.lax.optimization_barrier((g, grp_in))
+            else:
+              _, (grp_in, rhs_saved) = jax.lax.optimization_barrier((g, (grp_in, rhs_saved)))
+            if use_reuse_bwd_rhs:
+              rhs_full, gather_vjp = rhs_saved, None
+              if not use_gmm_v2:
+                _, vjp_fn = jax.vjp(
+                    lambda r_full: jax.lax.ragged_dot(lhs_in, r_full, grp_in, precision=self.config.matmul_precision),
+                    rhs_full,
+                )
+                (d_rhs_full,) = vjp_fn(g)
+                d_rhs = jax.lax.psum_scatter(
+                    d_rhs_full, axis_name=fsdp_axis_arg, scatter_dimension=gather_axis, tiled=True
+                ).astype(rhs_dtype)
+                return d_rhs, None
+            else:
+              if not use_gmm_v2:
+                _, vjp_fn = jax.vjp(
+                    lambda r: jax.lax.ragged_dot(
+                        lhs_in,
+                        _gather_expert_weights(r, lhs_in.dtype, gather_axis),
+                        grp_in,
+                        precision=self.config.matmul_precision,
+                    ),
+                    rhs_saved,
+                )
+                (d_rhs,) = vjp_fn(g)
+                return d_rhs, None
+              rhs_full, gather_vjp = jax.vjp(
+                  lambda r: _gather_expert_weights(r, lhs_in.dtype, gather_axis),
+                  rhs_saved,
+              )
+            return _compute_drhs(lhs_in, rhs_full, grp_in, g, gather_vjp), None
+
+          _dot_rhs_fn.defvjp(_dot_rhs_fwd, _dot_rhs_bwd)
+          return _dot_rhs_fn(rhs_sharded, grp)
 
         @jax.custom_vjp
         def _dot_fn(lhs_in, rhs_in, grp_in):
@@ -1310,7 +1533,7 @@ class MuseSparkMoE(nnx.Module):
               return d_lhs, d_rhs, None
           else:
             lhs_in, rhs_in, grp_in = res
-            _, grp_in = jax.lax.optimization_barrier((g, grp_in))
+            _, (grp_in, rhs_in) = jax.lax.optimization_barrier((g, (grp_in, rhs_in)))
             if not use_gmm_v2:
               _, vjp_fn = jax.vjp(
                   lambda l, r: jax.lax.ragged_dot(
@@ -1335,6 +1558,789 @@ class MuseSparkMoE(nnx.Module):
 
         _dot_fn.defvjp(_dot_fwd, _dot_bwd)
         return _dot_fn(lhs, rhs_sharded, grp)
+
+      if ep_size > 1:
+        num_local_experts = self.num_experts // ep_size
+        if len(ep_axes) == 1:
+          ep_shard_id = jax.lax.axis_index(ep_axes[0])
+        else:
+          ep_shard_id = jnp.asarray(0, dtype=jnp.int32)
+          for axis_name in ep_axes:
+            ep_shard_id = ep_shard_id * self.mesh.shape[axis_name] + jax.lax.axis_index(axis_name)
+        expert_start = ep_shard_id * num_local_experts
+        ep_gather_group_size = math.prod(self.mesh.shape[a] for a in ep_gather_axes) if ep_gather_axes else 1
+        ep_gathers = ep_gather_arg is not None and ep_gather_group_size > 1
+
+        def _ep_ag_diff(arr: jax.Array) -> jax.Array:
+          return _all_gather_with_scatter_vjp(arr, ep_gather_arg) if ep_gathers else arr
+
+        def _ep_ag_raw(arr: jax.Array) -> jax.Array:
+          return jax.lax.all_gather(arr, ep_gather_arg, axis=0, tiled=True) if ep_gathers else arr
+
+        def _ep_rs_diff(arr: jax.Array) -> jax.Array:
+          return _psum_scatter_with_gather_vjp(arr, ep_gather_arg) if ep_gathers else arr
+
+        fsdp_gathers = fsdp_axis_arg is not None and math.prod(self.mesh.shape[a] for a in fsdp_axes) > 1
+
+        def _fsdp_ag_raw(arr: jax.Array, gather_axis: int) -> jax.Array:
+          return jax.lax.all_gather(arr, fsdp_axis_arg, axis=gather_axis, tiled=True) if fsdp_gathers else arr
+
+        def _fsdp_rs_raw(arr: jax.Array, gather_axis: int) -> jax.Array:
+          if not fsdp_gathers:
+            return arr
+          return jax.lax.psum_scatter(arr, fsdp_axis_arg, scatter_dimension=gather_axis, tiled=True)
+
+        def _pregather_fsdp_rhs(arr: jax.Array, gather_axis: int, compute_dtype: DType) -> jax.Array:
+          orig_dtype = arr.dtype
+
+          @jax.custom_vjp
+          def _op(r_in: jax.Array) -> jax.Array:
+            return _fsdp_ag_raw(r_in.astype(compute_dtype), gather_axis)
+
+          def _op_fwd(r_in: jax.Array):
+            return _op(r_in), ()
+
+          def _op_bwd(_, g_full: jax.Array):
+            return (_fsdp_rs_raw(g_full, gather_axis).astype(orig_dtype),)
+
+          _op.defvjp(_op_fwd, _op_bwd)
+          return _op(arr)
+
+        wi0_orig_dtype = wi_0_val.dtype
+        wi1_orig_dtype = wi_1_val.dtype
+        wo_orig_dtype = wo_val.dtype
+
+        def _ragged_dot_ext(
+            lhs: jax.Array,
+            rhs_in_arg: jax.Array,
+            grp: jax.Array,
+            gather_axis: int,
+            tiling: tuple[int, ...],
+            *,
+            valid_mask: jax.Array | None = None,
+            orig_rhs_dtype: DType | None = None,
+            already_gathered: bool = False,
+            return_lhs: bool = False,
+            return_rhs: bool = False,
+            out_is_3d: bool = False,
+            need_lhs_grad: bool = True,
+            need_rhs_grad: bool = True,
+        ):
+          if (
+              not already_gathered
+              and not return_lhs
+              and not return_rhs
+              and not out_is_3d
+              and lhs.ndim == 2
+              and use_gmm_v2
+          ):
+            return _ragged_dot(
+                lhs,
+                rhs_in_arg,
+                grp,
+                gather_axis,
+                tiling,
+                valid_mask=valid_mask,
+                need_lhs_grad=need_lhs_grad,
+                need_rhs_grad=need_rhs_grad,
+            )
+
+          has_vmask = valid_mask is not None
+          zero_init = not has_vmask
+          use_reuse_bwd_rhs = bool(already_gathered or return_rhs or (fsdp_axis_arg is not None and remat_enabled))
+          rhs_orig_dtype = orig_rhs_dtype if (already_gathered and orig_rhs_dtype is not None) else rhs_in_arg.dtype
+
+          def _gather_rhs_ext(r_arg: jax.Array, compute_dtype: DType) -> jax.Array:
+            r_cast = r_arg.astype(compute_dtype)
+            if already_gathered or fsdp_axis_arg is None:
+              return r_cast
+            return _fsdp_ag_raw(r_cast, gather_axis)
+
+          def _fwd_exec(l_in: jax.Array, r_in: jax.Array, g_in: jax.Array, vm_in: jax.Array):
+            _, g_in = jax.lax.optimization_barrier((l_in, g_in))
+            r_full = _gather_rhs_ext(r_in, l_in.dtype)
+            if not use_gmm_v2:
+              l_2d = jnp.reshape(l_in, (l_in.shape[0], -1))
+              if has_vmask:
+                l_2d = jnp.where(vm_in[:, None], l_2d, jnp.zeros((), dtype=l_2d.dtype))
+              out_2d = jax.lax.ragged_dot(l_2d, r_full, g_in, precision=self.config.matmul_precision)
+              out_val = jnp.reshape(out_2d, (out_2d.shape[0], out_2d.shape[1] // 128, 128)) if out_is_3d else out_2d
+              return out_val, r_full
+            if r_full.shape[1] % 128 != 0 or r_full.shape[2] % 128 != 0:
+              raise ValueError(
+                  "MuseSparkMoE `use_gmm_v2=True` requires local expert weight dims to be multiples of 128; "
+                  f"got gathered shape {r_full.shape}."
+              )
+            fwd_tile = (
+                gmm_v2.calculate_tiling
+                if use_heuristic_tiling
+                else _clamped_gmm_tiles(
+                    tiling[0],
+                    tiling[1],
+                    tiling[2],
+                    l_in.shape[0],
+                    r_full.shape[0],
+                    r_full.shape[1],
+                    r_full.shape[2],
+                )
+            )
+            pad_align_m = fwd_tile.tile_m if isinstance(fwd_tile, gmm_v2.TileSizes) else tiling[0]
+            l_pad, pad_m = max_utils.maybe_pad(l_in, pad_align_m)
+            out_pad = gmm_v2.gmm_v2(
+                lhs=l_pad,
+                rhs=r_full,
+                group_sizes=g_in,
+                tile_info=fwd_tile,
+                preferred_element_type=l_in.dtype,
+                zero_initialize=zero_init,
+                out_is_3d=out_is_3d,
+            )
+            out_val = out_pad[: l_in.shape[0]] if pad_m > 0 else out_pad
+            return out_val, r_full
+
+          @jax.custom_vjp
+          def _dot_core(l_in: jax.Array, r_in: jax.Array, g_in: jax.Array, vm_in: jax.Array):
+            out_val, r_full = _fwd_exec(l_in, r_in, g_in, vm_in)
+            return out_val, l_in, r_full
+
+          def _dot_core_fwd(l_in: jax.Array, r_in: jax.Array, g_in: jax.Array, vm_in: jax.Array):
+            out_val, r_full = _fwd_exec(l_in, r_in, g_in, vm_in)
+            saved_r = r_full if use_reuse_bwd_rhs else r_in
+            return (out_val, l_in, r_full), (l_in, saved_r, g_in, vm_in)
+
+          def _dot_core_bwd(res, grads):
+            l_in, saved_r, g_in, vm_in = res
+            g_out, g_lhs_pt, g_rhs_pt = grads
+            dlhs_ps = g_lhs_pt if return_lhs else None
+            drhs_ps = g_rhs_pt if return_rhs else None
+            if use_reuse_bwd_rhs:
+              _, g_in = jax.lax.optimization_barrier((g_out, g_in))
+            else:
+              _, (g_in, saved_r) = jax.lax.optimization_barrier((g_out, (g_in, saved_r)))
+            r_full = saved_r if use_reuse_bwd_rhs else _gather_rhs_ext(saved_r, l_in.dtype)
+
+            if not use_gmm_v2:
+              l_2d = jnp.reshape(l_in, (l_in.shape[0], -1))
+              g_2d = jnp.reshape(g_out, (g_out.shape[0], -1))
+              if has_vmask:
+                l_2d = jnp.where(vm_in[:, None], l_2d, jnp.zeros((), dtype=l_2d.dtype))
+                g_2d = jnp.where(vm_in[:, None], g_2d, jnp.zeros((), dtype=g_2d.dtype))
+              _, vjp_fn = jax.vjp(
+                  lambda la, ra: jax.lax.ragged_dot(la, ra, g_in, precision=self.config.matmul_precision),
+                  l_2d,
+                  r_full,
+              )
+              dl_2d, dr_full = vjp_fn(g_2d)
+              if need_lhs_grad:
+                d_lhs = jnp.reshape(dl_2d, l_in.shape)
+                if dlhs_ps is not None:
+                  d_lhs = d_lhs + dlhs_ps.astype(d_lhs.dtype)
+              else:
+                d_lhs = jnp.zeros_like(l_in)
+              if need_rhs_grad:
+                if drhs_ps is not None:
+                  dr_full = dr_full + drhs_ps.astype(dr_full.dtype)
+                if not already_gathered and fsdp_axis_arg is not None:
+                  d_rhs = _fsdp_rs_raw(dr_full, gather_axis).astype(rhs_orig_dtype)
+                else:
+                  d_rhs = dr_full.astype(r_in_dtype)
+              else:
+                d_rhs = jnp.zeros(r_in_shape, dtype=r_in_dtype)
+              return d_lhs, d_rhs, None, None
+
+            if need_lhs_grad:
+              orig_m = l_in.shape[0]
+              dlhs_tile = (
+                  gmm_v2.calculate_tiling
+                  if use_heuristic_tiling
+                  else _clamped_gmm_tiles(
+                      tiling[3],
+                      tiling[4],
+                      tiling[5],
+                      orig_m,
+                      r_full.shape[0],
+                      r_full.shape[2],
+                      r_full.shape[1],
+                      has_partial_sum=dlhs_ps is not None,
+                  )
+              )
+              pad_align_dlhs = dlhs_tile.tile_m if isinstance(dlhs_tile, gmm_v2.TileSizes) else tiling[3]
+              g_pad_dlhs, pad_dlhs = max_utils.maybe_pad(g_out, pad_align_dlhs)
+              dlhs_ps_pad = (
+                  jnp.pad(dlhs_ps, ((0, pad_dlhs),) + ((0, 0),) * (dlhs_ps.ndim - 1))
+                  if (dlhs_ps is not None and pad_dlhs > 0)
+                  else dlhs_ps
+              )
+              d_lhs_pad = gmm_v2.gmm_v2(
+                  lhs=g_pad_dlhs,
+                  rhs=r_full,
+                  group_sizes=g_in,
+                  partial_sum=dlhs_ps_pad,
+                  tile_info=dlhs_tile,
+                  preferred_element_type=l_in.dtype,
+                  transpose_rhs=True,
+                  zero_initialize=(False if dlhs_ps_pad is not None else zero_init),
+                  out_is_3d=(l_in.ndim == 3),
+              )
+              d_lhs = d_lhs_pad[:orig_m] if pad_dlhs > 0 else d_lhs_pad
+            else:
+              d_lhs = jnp.zeros_like(l_in)
+
+            if need_rhs_grad:
+              drhs_tile = (
+                  tgmm_v2.calculate_tgmm_tiling
+                  if use_heuristic_tiling
+                  else _clamped_tgmm_tiles(
+                      tiling[6],
+                      tiling[7],
+                      tiling[8],
+                      r_full.shape[1],
+                      r_full.shape[2],
+                      has_partial_sum=drhs_ps is not None,
+                  )
+              )
+              pad_align_drhs = drhs_tile.tile_m if isinstance(drhs_tile, gmm_v2.TileSizes) else tiling[6]
+              l_pad_drhs, pad_drhs = max_utils.maybe_pad(l_in, pad_align_drhs)
+              g_pad_drhs = jnp.pad(g_out, ((0, pad_drhs),) + ((0, 0),) * (g_out.ndim - 1)) if pad_drhs > 0 else g_out
+              d_rhs_full = tgmm_v2.tgmm_v2(
+                  lhs=l_pad_drhs,
+                  rhs=g_pad_drhs,
+                  group_sizes=g_in,
+                  num_actual_groups=r_full.shape[0],
+                  partial_sum=drhs_ps,
+                  tile_info=drhs_tile,
+                  preferred_element_type=r_full.dtype,
+              )
+              if not already_gathered and fsdp_axis_arg is not None:
+                d_rhs = _fsdp_rs_raw(d_rhs_full, gather_axis).astype(rhs_orig_dtype)
+              else:
+                d_rhs = d_rhs_full.astype(r_in_dtype)
+            else:
+              d_rhs = jnp.zeros(r_in_shape, dtype=r_in_dtype)
+
+            return d_lhs, d_rhs, None, None
+
+          r_in_shape = rhs_in_arg.shape
+          r_in_dtype = rhs_in_arg.dtype
+          rhs_call_arg = rhs_in_arg if need_rhs_grad else jax.lax.stop_gradient(rhs_in_arg)
+          lhs_call_arg = lhs if need_lhs_grad else jax.lax.stop_gradient(lhs)
+          vmask_call_arg = (
+              jax.lax.stop_gradient(valid_mask) if valid_mask is not None else jnp.ones((0,), dtype=jnp.bool_)
+          )
+          _dot_core.defvjp(_dot_core_fwd, _dot_core_bwd)
+          out_res, lhs_ret, rhs_ret = _dot_core(lhs_call_arg, rhs_call_arg, grp, vmask_call_arg)
+          if return_lhs and return_rhs:
+            return out_res, lhs_ret, rhs_ret
+          if return_lhs:
+            return out_res, lhs_ret
+          if return_rhs:
+            return out_res, rhs_ret
+          return out_res
+
+        def _run_token_chunk(
+            x_c: jax.Array,
+            idx_c: jax.Array,
+            weights_c: jax.Array,
+            valid_c: jax.Array | None,
+            cur_wi0: jax.Array,
+            cur_wi1: jax.Array,
+            cur_wo: jax.Array,
+            scale_c: jax.Array,
+            *,
+            already_gathered: bool,
+            return_rhs: bool,
+        ):
+          chunk_toks = x_c.shape[0]
+          x_for_ag = jnp.reshape(x_c, (chunk_toks, d_in // 128, 128)) if use_tc_3d else x_c
+          ep_x_c = _ep_ag_diff(x_for_ag)
+          ep_ids_c = _ep_ag_raw(jax.lax.stop_gradient(idx_c))
+          ep_weights_c = _ep_ag_diff(weights_c)
+          ep_valid_c = _ep_ag_raw(valid_c) if valid_c is not None else None
+
+          ep_tokens_c = ep_x_c.shape[0]
+          total_slots_c = ep_tokens_c * k
+          if ragged_buffer_factor > 0.0:
+            buf_rows_c = min(
+                total_slots_c,
+                gmm_v2.align_to(max(1, int(round((total_slots_c / ep_size) * ragged_buffer_factor))), 512),
+            )
+          else:
+            buf_rows_c = total_slots_c
+
+          tag_fn = (lambda t: checkpoint_name(t, tc_ckpt_name)) if tc_ckpt_name is not None else None
+          need_full_perm = buf_rows_c < total_slots_c
+
+          x_sorted_c, local_ep_rt, full_perm_c = ragged_sort_tc.local_ep_ragged_sort_tc(
+              ep_x_c,
+              ep_ids_c,
+              num_local_experts=num_local_experts,
+              expert_start=expert_start,
+              topk=k,
+              buffer_size=buf_rows_c,
+              ep_valid=ep_valid_c,
+              gather_block_size=int(self.config.moe_tc_ragged_gather_block_size),
+              reduce_block_size=int(self.config.moe_tc_ragged_reduce_block_size),
+              mask_padding=False,
+              flatten_block_size=int(self.config.moe_tc_ragged_flatten_block_size),
+              keep_3d=use_tc_3d,
+              return_full_perm=need_full_perm,
+              is_tpu=is_tpu,
+              tag_routing_fn=tag_fn,
+          )
+          tc_rt = local_ep_rt.tc_routing
+          group_sizes_c = local_ep_rt.group_sizes
+          raw_group_sizes_c = local_ep_rt.raw_group_sizes
+          total_local_slots_c = local_ep_rt.raw_count
+          valid_mask_c = jnp.arange(buf_rows_c, dtype=jnp.int32) < tc_rt.count
+          w_rows_c = ragged_sort_tc.tc_local_ep_row_weights(tc_rt, ep_weights_c, buf_rows_c, is_tpu=is_tpu)
+          if tag_fn is not None:
+            w_rows_c = tag_fn(w_rows_c)
+            if need_full_perm:
+              ep_weights_c = tag_fn(ep_weights_c)
+
+          local_overflow_c = jnp.maximum(total_local_slots_c - buf_rows_c, 0).astype(jnp.int32)
+          chunk_already_gathered = already_gathered
+          if need_full_perm and not already_gathered and fsdp_gathers:
+            cur_wi0 = _pregather_fsdp_rhs(cur_wi0, 1, x_sorted_c.dtype)
+            cur_wi1 = _pregather_fsdp_rhs(cur_wi1, 1, x_sorted_c.dtype)
+            cur_wo = _pregather_fsdp_rhs(cur_wo, wo_gather_axis, x_sorted_c.dtype)
+            chunk_already_gathered = True
+
+          over_out_c = None
+          if need_full_perm:
+            cum_end_c = jnp.cumsum(raw_group_sizes_c)
+            cum_start_c = cum_end_c - raw_group_sizes_c
+            max_local_slots_c = (
+                jax.lax.pmax(total_local_slots_c, axis_name=active_mesh_axes) if active_mesh_axes else total_local_slots_c
+            )
+
+            def _overflow_window(
+                start_off,
+                cum_s,
+                cum_e,
+                perm_all,
+                ep_x_arg,
+                ep_w_arg,
+                wi0_arg,
+                wi1_arg,
+                wo_arg,
+                scale_arg,
+                *,
+                need_act_grad: bool = True,
+                need_weight_grad: bool = True,
+            ):
+              ep_x_2d = jnp.reshape(ep_x_arg, (ep_tokens_c, d_in))
+              win_groups = jnp.maximum(
+                  0, jnp.minimum(cum_e, start_off + buf_rows_c) - jnp.maximum(cum_s, start_off)
+              ).astype(jnp.int32)
+              win_valid_count = jnp.sum(win_groups)
+              win_is_local = jnp.arange(buf_rows_c, dtype=jnp.int32) < win_valid_count
+              perm_padded = jnp.pad(perm_all, (0, buf_rows_c))
+              win_slot_ids = jax.lax.dynamic_slice_in_dim(perm_padded, start_off, buf_rows_c, axis=0)
+              win_token_ids = jax.lax.div(win_slot_ids, jnp.asarray(k, win_slot_ids.dtype))
+              win_weights = jnp.where(win_is_local, ep_w_arg[win_slot_ids], 0.0)
+              win_x = jnp.where(win_is_local[:, None], ep_x_2d[win_token_ids], 0.0)
+              g_win = _ragged_dot_ext(
+                  win_x,
+                  wi0_arg,
+                  win_groups,
+                  1,
+                  wi_tiling,
+                  valid_mask=win_is_local,
+                  orig_rhs_dtype=wi0_orig_dtype,
+                  already_gathered=chunk_already_gathered,
+                  need_lhs_grad=need_act_grad,
+                  need_rhs_grad=need_weight_grad,
+              )
+              x_wi1_win = win_x
+              u_win = _ragged_dot_ext(
+                  x_wi1_win,
+                  wi1_arg,
+                  win_groups,
+                  1,
+                  wi_tiling,
+                  valid_mask=win_is_local,
+                  orig_rhs_dtype=wi1_orig_dtype,
+                  already_gathered=chunk_already_gathered,
+                  need_lhs_grad=need_act_grad,
+                  need_rhs_grad=need_weight_grad,
+              )
+              act_win = jax.nn.silu(g_win.astype(jnp.float32)).astype(x_local.dtype) * u_win
+              exp_win = _ragged_dot_ext(
+                  act_win,
+                  wo_arg,
+                  win_groups,
+                  wo_gather_axis,
+                  wo_tiling,
+                  valid_mask=win_is_local,
+                  orig_rhs_dtype=wo_orig_dtype,
+                  already_gathered=chunk_already_gathered,
+                  need_lhs_grad=True,
+                  need_rhs_grad=need_weight_grad,
+              )
+              if tp_axis_arg is not None:
+                exp_win = jax.lax.psum(exp_win, axis_name=tp_axis_arg)
+              exp_win = jnp.where(win_is_local[:, None], exp_win, 0.0)
+              exp_win = _input_scaled_rms_norm(exp_win, scale_arg, self.post_expert_norm.epsilon)
+              weighted_win = jnp.where(
+                  win_is_local[:, None],
+                  exp_win.astype(jnp.float32) * win_weights[:, None],
+                  0.0,
+              )
+              out_2d = jnp.zeros((ep_tokens_c, d_in), dtype=jnp.float32).at[win_token_ids].add(weighted_win)
+              return jnp.reshape(out_2d, ep_x_arg.shape)
+
+            @jax.custom_vjp
+            def _route_overflow(
+                ep_x_in,
+                ep_w_in,
+                wi0_in,
+                wi1_in,
+                wo_in,
+                scale_in,
+                cum_s_in,
+                cum_e_in,
+                perm_in,
+                max_slots_in,
+            ):
+              def _run_fwd_loop(_):
+                init_state = (
+                    jnp.asarray(buf_rows_c, dtype=jnp.int32),
+                    jnp.zeros(ep_x_in.shape, dtype=jnp.float32),
+                )
+                _, over_acc = jax.lax.while_loop(
+                    lambda s: s[0] < max_slots_in,
+                    lambda s: (
+                        s[0] + buf_rows_c,
+                        s[1]
+                        + _overflow_window(
+                            s[0],
+                            cum_s_in,
+                            cum_e_in,
+                            perm_in,
+                            ep_x_in,
+                            ep_w_in,
+                            wi0_in,
+                            wi1_in,
+                            wo_in,
+                            scale_in,
+                        ),
+                    ),
+                    init_state,
+                )
+                return over_acc
+
+              over_res = jax.lax.cond(
+                  max_slots_in > buf_rows_c,
+                  _run_fwd_loop,
+                  lambda _: jnp.zeros(ep_x_in.shape, dtype=jnp.float32),
+                  operand=None,
+              )
+              return over_res, ep_w_in, wi0_in, wi1_in, wo_in, scale_in
+
+            def _route_overflow_fwd(
+                ep_x_in,
+                ep_w_in,
+                wi0_in,
+                wi1_in,
+                wo_in,
+                scale_in,
+                cum_s_in,
+                cum_e_in,
+                perm_in,
+                max_slots_in,
+            ):
+              return (
+                  _route_overflow(
+                      ep_x_in,
+                      ep_w_in,
+                      wi0_in,
+                      wi1_in,
+                      wo_in,
+                      scale_in,
+                      cum_s_in,
+                      cum_e_in,
+                      perm_in,
+                      max_slots_in,
+                  ),
+                  (
+                      ep_x_in,
+                      ep_w_in,
+                      wi0_in,
+                      wi1_in,
+                      wo_in,
+                      scale_in,
+                      cum_s_in,
+                      cum_e_in,
+                      perm_in,
+                      max_slots_in,
+                  ),
+              )
+
+            def _route_overflow_bwd(res, grads):
+              (
+                  ep_x_in,
+                  ep_w_in,
+                  wi0_in,
+                  wi1_in,
+                  wo_in,
+                  scale_in,
+                  cum_s_in,
+                  cum_e_in,
+                  perm_in,
+                  max_slots_in,
+              ) = res
+              g_over_out, dw_prim, dwi0_prim, dwi1_prim, dwo_prim, ds_prim = grads
+
+              def _bwd_fast_body(state):
+                start_off, dx_acc, dw_acc = state
+                _, vjp_fast = jax.vjp(
+                    lambda x_a, w_a: _overflow_window(
+                        start_off,
+                        cum_s_in,
+                        cum_e_in,
+                        perm_in,
+                        x_a,
+                        w_a,
+                        wi0_in,
+                        wi1_in,
+                        wo_in,
+                        scale_in,
+                        need_act_grad=True,
+                        need_weight_grad=False,
+                    ),
+                    ep_x_in,
+                    ep_w_in,
+                )
+                dx_c, dw_c = jax.lax.optimization_barrier(vjp_fast(g_over_out))
+                return (
+                    start_off + buf_rows_c,
+                    dx_acc + dx_c.astype(jnp.float32),
+                    dw_acc + dw_c.astype(jnp.float32),
+                )
+
+              def _run_bwd_fast_loop(dw_p):
+                init_fast = (
+                    jnp.asarray(buf_rows_c, dtype=jnp.int32),
+                    jnp.zeros(ep_x_in.shape, dtype=jnp.float32),
+                    dw_p.astype(jnp.float32),
+                )
+                _, dx_o, dw_t = jax.lax.while_loop(lambda s: s[0] < max_slots_in, _bwd_fast_body, init_fast)
+                return dx_o.astype(ep_x_in.dtype), dw_t.astype(ep_w_in.dtype)
+
+              def _bwd_weight_body(state):
+                start_off, dwi0_acc, dwi1_acc, dwo_acc, ds_acc = state
+                _, vjp_w = jax.vjp(
+                    lambda wi0_a, wi1_a, wo_a, s_a: _overflow_window(
+                        start_off,
+                        cum_s_in,
+                        cum_e_in,
+                        perm_in,
+                        ep_x_in,
+                        ep_w_in,
+                        wi0_a,
+                        wi1_a,
+                        wo_a,
+                        s_a,
+                        need_act_grad=False,
+                        need_weight_grad=True,
+                    ),
+                    wi0_in,
+                    wi1_in,
+                    wo_in,
+                    scale_in,
+                )
+                dwi0_c, dwi1_c, dwo_c, ds_c = jax.lax.optimization_barrier(vjp_w(g_over_out))
+                return (
+                    start_off + buf_rows_c,
+                    jax.tree.map(jnp.add, dwi0_acc, dwi0_c),
+                    jax.tree.map(jnp.add, dwi1_acc, dwi1_c),
+                    jax.tree.map(jnp.add, dwo_acc, dwo_c),
+                    ds_acc + ds_c.astype(jnp.float32),
+                )
+
+              def _run_bwd_weight_loop(weight_grads):
+                dwi0_p, dwi1_p, dwo_p, ds_p = weight_grads
+                init_w = (
+                    jnp.asarray(buf_rows_c, dtype=jnp.int32),
+                    dwi0_p,
+                    dwi1_p,
+                    dwo_p,
+                    ds_p.astype(jnp.float32),
+                )
+                _, dwi0_t, dwi1_t, dwo_t, ds_t = jax.lax.while_loop(
+                    lambda s: s[0] < max_slots_in, _bwd_weight_body, init_w
+                )
+                return dwi0_t, dwi1_t, dwo_t, ds_t.astype(scale_in.dtype)
+
+              dx_over, dw_tot = jax.lax.cond(
+                  max_slots_in > buf_rows_c,
+                  _run_bwd_fast_loop,
+                  lambda dw_p: (jnp.zeros_like(ep_x_in), dw_p),
+                  operand=dw_prim,
+              )
+              dwi0_tot, dwi1_tot, dwo_tot, ds_tot = jax.lax.cond(
+                  max_slots_in > buf_rows_c,
+                  _run_bwd_weight_loop,
+                  lambda weight_grads: weight_grads,
+                  operand=(dwi0_prim, dwi1_prim, dwo_prim, ds_prim),
+              )
+              return (
+                  dx_over,
+                  dw_tot,
+                  dwi0_tot,
+                  dwi1_tot,
+                  dwo_tot,
+                  ds_tot,
+                  None,
+                  None,
+                  None,
+                  None,
+              )
+
+            _route_overflow.defvjp(_route_overflow_fwd, _route_overflow_bwd)
+            over_out_c, ep_weights_c_unused, cur_wi0, cur_wi1, cur_wo, scale_c = _route_overflow(
+                ep_x_c,
+                ep_weights_c,
+                cur_wi0,
+                cur_wi1,
+                cur_wo,
+                scale_c,
+                cum_start_c,
+                cum_end_c,
+                full_perm_c,
+                max_local_slots_c,
+            )
+            del ep_weights_c_unused
+
+          w0_res = _ragged_dot_ext(
+              x_sorted_c,
+              cur_wi0,
+              group_sizes_c,
+              1,
+              wi_tiling,
+              valid_mask=valid_mask_c,
+              orig_rhs_dtype=wi0_orig_dtype,
+              already_gathered=chunk_already_gathered,
+              return_lhs=True,
+              return_rhs=return_rhs,
+              out_is_3d=False,
+          )
+          if return_rhs:
+            gate_out_c, x_for_wi1_c, next_wi0 = w0_res
+          else:
+            gate_out_c, x_for_wi1_c = w0_res
+            next_wi0 = cur_wi0
+
+          w1_res = _ragged_dot_ext(
+              x_for_wi1_c,
+              cur_wi1,
+              group_sizes_c,
+              1,
+              wi_tiling,
+              valid_mask=valid_mask_c,
+              orig_rhs_dtype=wi1_orig_dtype,
+              already_gathered=chunk_already_gathered,
+              return_lhs=False,
+              return_rhs=return_rhs,
+              out_is_3d=False,
+          )
+          if return_rhs:
+            up_out_c, next_wi1 = w1_res
+          else:
+            up_out_c = w1_res
+            next_wi1 = cur_wi1
+
+          act_c = jax.nn.silu(gate_out_c.astype(jnp.float32)).astype(x_local.dtype) * up_out_c
+
+          wo_res = _ragged_dot_ext(
+              act_c,
+              cur_wo,
+              group_sizes_c,
+              wo_gather_axis,
+              wo_tiling,
+              valid_mask=valid_mask_c,
+              orig_rhs_dtype=wo_orig_dtype,
+              already_gathered=chunk_already_gathered,
+              return_lhs=False,
+              return_rhs=return_rhs,
+              out_is_3d=use_tc_3d,
+          )
+          if return_rhs:
+            expert_out_c, next_wo = wo_res
+          else:
+            expert_out_c = wo_res
+            next_wo = cur_wo
+
+          if tp_axis_arg is not None:
+            expert_out_c = jax.lax.psum(expert_out_c, axis_name=tp_axis_arg)
+
+          weighted_sorted_c = _ragged_post_norm_mod.fused_ragged_post_expert_norm(
+              expert_out_c,
+              scale_c,
+              tc_rt.count,
+              sorted_weights=w_rows_c,
+              epsilon=self.post_expert_norm.epsilon,
+              is_tpu=is_tpu,
+          )
+          ep_out_c = ragged_sort_tc.ring_ragged_unsort_tc(
+              weighted_sorted_c,
+              tc_rt,
+              k,
+              None,
+              gather_block_size=int(self.config.moe_tc_ragged_gather_block_size),
+              mask_padding=False,
+              flatten_block_size=int(self.config.moe_tc_ragged_flatten_block_size),
+              prescaled=True,
+              out_3d=use_tc_3d,
+              is_tpu=is_tpu,
+          )
+
+          if over_out_c is not None:
+            ep_out_c = (ep_out_c.astype(jnp.float32) + jnp.reshape(over_out_c, ep_out_c.shape)).astype(ep_out_c.dtype)
+          if ep_replicated_arg is not None:
+            ep_out_c = jax.lax.psum(ep_out_c, axis_name=ep_replicated_arg)
+          if ep_gather_arg is not None:
+            chunk_out = _ep_rs_diff(ep_out_c)
+          else:
+            chunk_out = ep_out_c
+
+          return (
+              jnp.reshape(chunk_out, (chunk_toks, d_in)),
+              local_overflow_c,
+              next_wi0,
+              next_wi1,
+              next_wo,
+              scale_c,
+          )
+
+        chunk_tokens = local_tokens // num_token_chunks
+        chunk_outs = []
+        overflow_acc = jnp.asarray(0, dtype=jnp.int32)
+        cur_w0, cur_w1, cur_wo = wi_0_val, wi_1_val, wo_val
+        cur_scale = post_norm_scale
+        for c_idx in range(num_token_chunks):
+          tok_start = c_idx * chunk_tokens
+          tok_end = (c_idx + 1) * chunk_tokens
+          slot_start = tok_start * k
+          slot_end = tok_end * k
+          out_c, ov_c, cur_w0, cur_w1, cur_wo, cur_scale = _run_token_chunk(
+              x_flat[tok_start:tok_end],
+              flat_expert_ids[slot_start:slot_end],
+              flat_weights[slot_start:slot_end],
+              None if valid_flat is None else valid_flat[slot_start:slot_end],
+              cur_w0,
+              cur_w1,
+              cur_wo,
+              cur_scale,
+              already_gathered=(c_idx > 0),
+              return_rhs=(c_idx < num_token_chunks - 1),
+          )
+          chunk_outs.append(out_c)
+          overflow_acc = overflow_acc + ov_c
+
+        final_out = chunk_outs[0] if num_token_chunks == 1 else jnp.concatenate(chunk_outs, axis=0)
+        return jnp.reshape(final_out, (local_bsz, local_seq, d_in)), jnp.reshape(overflow_acc, (1,))
 
       if valid_flat is not None:
         dummy_ids = jnp.arange(local_tokens * k, dtype=flat_expert_ids.dtype) % self.num_experts
@@ -1362,18 +2368,27 @@ class MuseSparkMoE(nnx.Module):
       # Group back by token_id while preserving ascending expert_idx order (matches HF loop order)
       _, token_group_perm = ragged_gather_tc.packed_stable_sort(sorted_token_ids, max(0, local_tokens - 1))
       by_token = jnp.reshape(weighted_sorted[token_group_perm], (local_bsz, local_seq, k, d_in))
-      return jnp.sum(by_token, axis=2)
+      return jnp.sum(by_token, axis=2), jnp.asarray(0, dtype=jnp.int32)
 
-    combined = _local_moe_forward(
+    # Preserve PyTorch's `(1.0 + scale)` bf16 rounding while passing float32 into `shard_map` so cross-shard
+    # `dscale` `all-reduce` stays `float32[dim]` at 512 devices instead of downgrading to bf16.
+    post_norm_scale_raw = self.post_expert_norm.scale[...]
+    if jnp.dtype(post_norm_scale_raw.dtype) == jnp.bfloat16:
+      post_norm_scale_f32 = jax.lax.reduce_precision(1.0 + post_norm_scale_raw.astype(jnp.float32), 8, 7) - 1.0
+    else:
+      post_norm_scale_f32 = post_norm_scale_raw.astype(jnp.float32)
+
+    combined, overflow_slots = _local_moe_forward(
         x,
         top_k_index,
         top_k_weights,
         self.wi_0[...],
         self.wi_1[...],
         self.wo[...],
-        self.post_expert_norm.scale[...],
+        post_norm_scale_f32,
     )
     combined = checkpoint_name(combined, "moe_combined")
+    self.sow(nnx.Intermediate, "moe_overflow_slots", overflow_slots)
 
     # 4. Width bottleneck up-projection back to emb_dim
     out = self.post_expert_proj(combined)

@@ -2936,6 +2936,14 @@ class MuseSpark(BaseModel):
       0.3,
       description="Temperature scaling factor for learnable Muse-Spark residual gates.",
   )
+  muse_spark_moe_num_token_chunks: PositiveInt = Field(
+      1,
+      description=(
+          "With expert parallelism, split each device's tokens into this many sequential chunks so the expert-parallel"
+          " collectives of one chunk overlap the grouped matmuls of the previous one. Must divide the per-device token"
+          " count. 1 disables chunking."
+      ),
+  )
 
 
 class Qwen3Next(BaseModel):
@@ -3327,6 +3335,9 @@ DEFAULT_LOGICAL_AXIS_RULES: list[list] = [
 ]
 
 
+TORUS_MESH_PRESET_NAMES = frozenset({"ep8_z_fsdp64_xycore"})
+
+
 class HardwareAndMesh(BaseModel):
   """Configuration for hardware and parallelism mesh."""
 
@@ -3420,7 +3431,9 @@ class HardwareAndMesh(BaseModel):
   )
   custom_mesh: str = Field(
       "",
-      description="Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore']",
+      description=(
+          "Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore', 'ep8_z_fsdp64_xycore']"
+      ),
   )
   custom_mesh_and_rule: CustomRule = Field(
       CustomRule.DEFAULT,
@@ -3554,6 +3567,16 @@ class HardwareAndMesh(BaseModel):
     for name in ("custom_mesh", "allow_split_physical_axes", "optimize_mesh_for_tpu_v6e"):
       if getattr(self, name):
         raise ValueError(f"mesh_ring_axis is not compatible with {name}.")
+    return self
+
+  @model_validator(mode="after")
+  def validate_custom_mesh_preset(self):
+    """Rejects HardwareAndMesh options incompatible with torus custom_mesh presets."""
+    if self.custom_mesh not in TORUS_MESH_PRESET_NAMES:
+      return self
+    for name in ("allow_split_physical_axes", "optimize_mesh_for_tpu_v6e", "mesh_ring_axis"):
+      if getattr(self, name):
+        raise ValueError(f"custom_mesh={self.custom_mesh!r} is incompatible with {name}.")
     return self
 
 
@@ -11172,6 +11195,11 @@ class MaxTextConfig(
             " use_batch_split_schedule, fp8 weight_dtype and the gemma4 decoder block."
         )
     self._validate_moe_wo_fsdp_on_mlp(self, require_rule=True)
+
+    if self.use_lineage and self.custom_mesh in TORUS_MESH_PRESET_NAMES:
+      raise ValueError(
+          f"custom_mesh={self.custom_mesh!r} is incompatible with use_lineage, which builds its own device mesh."
+      )
 
     if self.use_lineage:
       if not self.scan_layers:

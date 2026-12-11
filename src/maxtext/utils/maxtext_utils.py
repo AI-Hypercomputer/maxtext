@@ -17,7 +17,7 @@
 
 import functools
 import os
-from typing import Sequence
+from typing import Any, Sequence
 
 from flax import nnx, traverse_util
 from flax.core.spmd import logical_axis_rules as axis_rules
@@ -2626,6 +2626,95 @@ def add_config_to_summary_writer(config, summary_writer):
       max_utils.add_text_to_summary_writer(key, str(value), summary_writer)
 
 
+_TORUS_PHYS_DIMS = ("x", "y", "z", "core")
+
+# Torus-aligned single-slice custom mesh presets mapping each MaxText mesh axis to the physical dims it spans,
+# major to minor: `x`, `y`, `z` (chip coordinates) and `core` (TensorCore on the chip). Unlisted axes have size 1.
+TORUS_MESH_PRESETS: dict[str, dict[str, tuple[str, ...]]] = {
+    # EP over the z ring; FSDP over the (x, y) plane and the cores of each chip (e.g. EP=8, FSDP=64 on 4x8x8x2).
+    "ep8_z_fsdp64_xycore": {"expert": ("z",), "fsdp": ("x", "y", "core")},
+}
+TPU7X_512_MESH_PRESETS = TORUS_MESH_PRESETS
+
+
+def _torus_device_phys(dev: Any) -> dict[str, int]:
+  raw_coords = getattr(dev, "coords", None)
+  if raw_coords is None or len(raw_coords) < 3:
+    raise ValueError(
+        f"Device {dev!r} is missing 3D torus `coords` (got {raw_coords!r}) required for custom_mesh placement."
+    )
+  coords = tuple(int(c) for c in raw_coords[:3])
+  core = getattr(dev, "core_on_chip", 0)
+  return {"x": coords[0], "y": coords[1], "z": coords[2], "core": 0 if core is None else int(core)}
+
+
+def _torus_normalized_phys_and_bounds(devices: Sequence[Any]) -> tuple[list[dict[str, int]], dict[str, int]]:
+  if not devices:
+    raise ValueError("Cannot build custom_mesh from an empty device list.")
+  raw = [_torus_device_phys(d) for d in devices]
+  mins = {k: min(p[k] for p in raw) for k in _TORUS_PHYS_DIMS}
+  bounds = {k: max(p[k] for p in raw) - mins[k] + 1 for k in _TORUS_PHYS_DIMS}
+  norm = [{k: p[k] - mins[k] for k in _TORUS_PHYS_DIMS} for p in raw]
+  return norm, bounds
+
+
+def _torus_factor(dim: str, p: dict[str, int], bounds: dict[str, int]) -> tuple[int, int]:
+  if dim not in _TORUS_PHYS_DIMS:
+    raise ValueError(f"Bad mesh factor {dim!r} (want one of {_TORUS_PHYS_DIMS}).")
+  return p[dim], bounds[dim]
+
+
+def _torus_spec_axis_sizes(spec: dict[str, Sequence[str]], bounds: dict[str, int]) -> dict[str, int]:
+  zero = {d: 0 for d in _TORUS_PHYS_DIMS}
+  sizes = {}
+  for axis, facs in spec.items():
+    size = 1
+    for f in facs:
+      size *= _torus_factor(f, zero, bounds)[1]
+    sizes[axis] = size
+  return sizes
+
+
+def build_device_array(
+    devices: Sequence[Any],
+    mesh_axes: Sequence[str],
+    mesh_shape: Sequence[int],
+    spec: dict[str, Sequence[str]] | str,
+):
+  """Device ndarray of `mesh_shape` placing each device by the mixed-radix value of its normalized physical factors."""
+  if isinstance(spec, str):
+    if spec not in TORUS_MESH_PRESETS:
+      raise ValueError(f"Unknown custom_mesh preset {spec!r}; known: {sorted(TORUS_MESH_PRESETS)}")
+    spec = TORUS_MESH_PRESETS[spec]
+  mesh_axes = list(mesh_axes)
+  norm_phys, bounds = _torus_normalized_phys_and_bounds(devices)
+  sizes = _torus_spec_axis_sizes(spec, bounds)
+  unknown = sorted(set(sizes) - set(mesh_axes))
+  if unknown:
+    raise ValueError(f"Mesh spec axes {unknown} are not MaxText mesh axes {mesh_axes}.")
+  for i, a in enumerate(mesh_axes):
+    if int(mesh_shape[i]) != sizes.get(a, 1):
+      raise ValueError(
+          f"Mesh spec gives {a}={sizes.get(a, 1)} but the config's ICI mesh has {a}={mesh_shape[i]} "
+          f"(shape {dict(zip(mesh_axes, mesh_shape))}); set ici_*_parallelism to match the spec."
+      )
+  arr = np.empty(tuple(int(s) for s in mesh_shape), dtype=object)
+  for d, p in zip(devices, norm_phys):
+    idx = [0] * len(mesh_axes)
+    for a, facs in spec.items():
+      v = 0
+      for f in facs:
+        fv, fn = _torus_factor(f, p, bounds)
+        v = v * fn + fv
+      idx[mesh_axes.index(a)] = v
+    if arr[tuple(idx)] is not None:
+      raise ValueError(f"Mesh spec {spec} maps two devices to {tuple(idx)}: it must cover every physical dim once.")
+    arr[tuple(idx)] = d
+  if any(x is None for x in arr.flat):
+    raise ValueError(f"Mesh spec {spec} leaves mesh slots empty for {len(devices)} devices.")
+  return arr
+
+
 def create_device_mesh(config, devices=None):
   """Creates a device mesh with each slice in its own data parallel group. If there is only one slice, uses two replicas"""
   if devices is None:
@@ -2657,10 +2746,32 @@ def create_device_mesh(config, devices=None):
   num_slices = 1 if getattr(config, "inference_benchmark_test", False) else num_slices
   num_devices_per_slice = num_devices // num_slices
 
+  custom_mesh_name = getattr(config, "custom_mesh", "") or ""
+  if custom_mesh_name in TORUS_MESH_PRESETS:
+    if num_slices != 1:
+      raise ValueError(f"custom_mesh={custom_mesh_name!r} requires a single-slice topology; got num_slices={num_slices}.")
+    if (
+        config.allow_split_physical_axes
+        or getattr(config, "use_lineage", False)
+        or config.optimize_mesh_for_tpu_v6e
+        or config.mesh_ring_axis
+    ):
+      raise ValueError(
+          f"custom_mesh={custom_mesh_name!r} is incompatible with allow_split_physical_axes, "
+          "use_lineage, optimize_mesh_for_tpu_v6e, or mesh_ring_axis."
+      )
+
   # Find possible unspecified parallelisms. The config derives these per-axis lists from
   # its `mesh_axes`, so they are the single source of truth for the mesh shape.
   ici_parallelism = config.ici_parallelism.copy()
   ici_parallelism = max_utils.fill_unspecified_mesh_axes(ici_parallelism, num_devices_per_slice, "ICI")
+
+  if custom_mesh_name in TORUS_MESH_PRESETS:
+    spec = TORUS_MESH_PRESETS[custom_mesh_name]
+    mesh_axes = list(config.mesh_axes)
+    mesh = build_device_array(devices, mesh_axes, ici_parallelism, spec)
+    max_logging.log(f"Num_devices: {num_devices}, custom_mesh={custom_mesh_name}, shape {mesh.shape}")
+    return mesh
 
   allow_split_physical_axes = config.allow_split_physical_axes if config.allow_split_physical_axes else False
 
@@ -2725,6 +2836,11 @@ def create_device_mesh(config, devices=None):
             allow_split_physical_axes=allow_split_physical_axes,
         )
     else:
+      if custom_mesh_name:
+        raise ValueError(
+            f"Unknown or unsupported custom_mesh={custom_mesh_name!r} for single-slice topology with "
+            "allow_split_physical_axes=False."
+        )
       mesh = mesh_utils.create_device_mesh(
           ici_parallelism,
           devices,
