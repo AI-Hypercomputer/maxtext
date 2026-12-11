@@ -101,15 +101,16 @@ except ImportError:  # pragma: no cover
 
 dynamic_vector_slice_in_dim = jax.vmap(lax.dynamic_slice_in_dim, in_axes=(None, 0, None, None))
 
-# Number of in-kernel dQ reduction steps used for AttentionType.COMPRESSED.
+# Default in-kernel dQ reduction steps for AttentionType.COMPRESSED and AttentionType.MLA.
 #
-# The Tokamax Splash fused backward kernel only accepts `dq_reduction_steps` of 3 or None
-# (see SplashConfig.__post_init__); any other value raises at kernel config construction.
-# Selecting 3 enables a 3-slot circular ring buffer for dQ accumulation in SRAM instead of
-# writing one unreduced dQ tile per KV step to HBM, reducing unreduced dQ write traffic by a
-# factor of `kv_steps / 3`. For the DeepSeek-V4 HCA shapes benchmarked here (kv_steps = 128)
-# that is ~42x; the ratio is shape dependent, not a fixed kernel property.
-_COMPRESSED_DQ_REDUCTION_STEPS = 3
+# Selecting 3 enables an aliased circular ring buffer in HBM sized to `ceil(3 / stride)` slots
+# (`(3, *q.shape)` for MHA/MLA, and down to `q.shape` for grouped GQA/MQA with `G >= 3`)
+# instead of an unreduced `(kv_steps, *q.shape)` buffer, cutting unreduced dQ HBM footprint and
+# post-kernel `dq_unreduced.sum(axis=0)` reads (`q.dtype` instead of `float32` when
+# `kv_steps > 4` for bf16/fp16 `q`). `make_splash_mha`/`make_splash_mqa` pass
+# `return_dynamic_grid=config.dq_reduction_steps in (1, 3)`, so static masks with 3 use the
+# dynamic-grid (`g % dq_slots`) path; static-grid callers fall back to None when `kv_steps <= 3`.
+_DEFAULT_DQ_REDUCTION_STEPS = 3
 
 
 def _cudnn_supports_packed_layout() -> bool:
@@ -2001,6 +2002,16 @@ class AttentionOp(nnx.Module):
             ds_dq=bwd_dq_mode,
             ds_dk=bwd_dk_mode,
         )
+      # `dq_reduction_steps` of 0 means "unset" (see configs/base.yml): COMPRESSED and MLA opt
+      # into the default dQ ring buffer, positive values (e.g. `1` for `sa_diag_band_skip` or
+      # `3`) pass through unchanged, and negative values force `None` (an opt-out for MLA;
+      # COMPRESSED/ring/USP/Ulysses configs still restrict valid values in configs/types.py).
+      if config.dq_reduction_steps > 0:
+        dq_reduction_steps = config.dq_reduction_steps
+      elif config.dq_reduction_steps == 0 and self.attention_type in (AttentionType.COMPRESSED, AttentionType.MLA):
+        dq_reduction_steps = _DEFAULT_DQ_REDUCTION_STEPS
+      else:
+        dq_reduction_steps = None
       return tokamax_splash_kernel.SplashConfig(
           block_q=min(blocks.block_q, q_len),
           block_kv=min(blocks.block_kv, kv_len),
@@ -2032,14 +2043,7 @@ class AttentionOp(nnx.Module):
           )
           if config.cost_estimate_flops_bwd >= 0
           else None,
-          # `dq_reduction_steps` of 0 means "unset" (see configs/base.yml); the Tokamax
-          # backward kernel accepts only 3 or None, so COMPRESSED opts into the ring buffer
-          # while every other attention type leaves the reduction unconstrained.
-          dq_reduction_steps=(
-              config.dq_reduction_steps
-              if config.dq_reduction_steps > 0
-              else (_COMPRESSED_DQ_REDUCTION_STEPS if self.attention_type == AttentionType.COMPRESSED else None)
-          ),
+          dq_reduction_steps=dq_reduction_steps,
           use_experimental_scheduler=self.use_splash_scheduler,
           **diag_skip_kwargs,
           **quant_kwargs,
