@@ -21,8 +21,10 @@
 #
 # Behavior & Logic Flow:
 #   0a. Live PR Metadata: On pull requests (when PR_NUMBER and GITHUB_REPOSITORY are set),
-#       reads live draft state and CI labels (`scheduled-only`, `run-tpu7x`, `skip-ci-tests`)
-#       from the GitHub REST API so workflow re-runs see current labels.
+#       reads live draft/merged/closed state and CI labels (`scheduled-only`, `run-tpu7x`,
+#       `skip-ci-tests`, `pull ready`) from the GitHub REST API so workflow re-runs see
+#       current state. Already-merged/closed Copybara PRs exit early with all test and
+#       notebook flags disabled.
 #   0. FORCE_ALL_TESTS=true: Bypasses all rules and enables every test suite and
 #      notebook (used by the `scheduled-only` PR label).
 #   1. Non-PR Events: If not a pull request, enables all test suites and notebooks.
@@ -46,9 +48,9 @@
 #   7. Fallback Check: If any truly unmatched files remain, triggers a general fallback
 #      enabling all core test suites (excluding notebooks).
 #   8. Heavy-Test Gate & Scheduling Flags: Every successful run ends by writing
-#      is_scheduled_run, newly_added_only, run_heavy_tests, heavy_tests_gated and
-#      heavy_tests_gate_message, which skip the heavy TPU/GPU suites on drafts and
-#      while a PR has `skip-ci-tests` (see gate_heavy_tests).
+#      copybara_pr_closed_state, is_scheduled_run, newly_added_only, run_heavy_tests,
+#      heavy_tests_gated and heavy_tests_gate_message, which skip the heavy TPU/GPU
+#      suites on drafts and while a PR has `skip-ci-tests` (see gate_heavy_tests).
 
 set -e
 
@@ -109,6 +111,7 @@ matches_pattern() {
 # Heavy-test gate (b/571566462): decides whether the heavy TPU/GPU suites (the TPU/GPU jobs and the
 # notebooks in ci_pipeline.yml) may run, and writes run_heavy_tests, heavy_tests_gated and
 # heavy_tests_gate_message. Non-PR events always run them. For a PR, the first matching rule wins:
+#   0. Merged or closed Copybara PRs skip all tests and notebooks (not gated as a failure).
 #   1. Drafts never run them. The message says whether marking the PR ready is enough.
 #   2. `scheduled-only` (FORCE_ALL_TESTS) runs them: it asks for the full scheduled pipeline.
 #   3. `skip-ci-tests` skips them. add_skip_ci_tests_label.yml adds it to new PRs; auto_label_pr.yml
@@ -117,7 +120,7 @@ matches_pattern() {
 #      the label in parallel, so the PR may not have it yet. Once `pull ready` is added or `skip-ci-tests`
 #      is removed, heavy suites run even on `opened` runs (e.g. first-time fork PRs approved later).
 #      The labeler skips the PRs that Copybara exports (Copybara merges them itself, without approvals here),
-#      so they run every suite.
+#      so open Copybara PRs run every suite.
 #   5. Otherwise they run.
 was_skip_ci_tests_removed() {
   if [[ "${HAS_PULL_READY_LABEL:-}" == "true" ]]; then
@@ -151,7 +154,9 @@ gate_heavy_tests() {
       ! was_skip_ci_tests_removed; then
       gets_label_now=true
     fi
-    if [[ "${IS_DRAFT:-}" == "true" ]]; then
+    if [[ -n "$COPYBARA_PR_CLOSED_STATE" ]]; then
+      run_heavy_tests=false
+    elif [[ "${IS_DRAFT:-}" == "true" ]]; then
       run_heavy_tests=false
       # Once the PR is ready, rule 2 or 5 runs all tests; under rule 3 or 4 it has, or is getting, the label.
       if [[ "$FORCE_ALL_TESTS" == "true" ]] ||
@@ -209,26 +214,38 @@ finish() {
   if [[ "$EVENT_NAME" == "pull_request" && "${RUN_TPU7X:-}" != "true" && "$FORCE_ALL_TESTS" != "true" ]]; then
     newly_added_only=true
   fi
+  emit_flag "copybara_pr_closed_state" "$COPYBARA_PR_CLOSED_STATE"
   emit_flag "is_scheduled_run" "$is_scheduled_run"
   emit_flag "newly_added_only" "$newly_added_only"
   gate_heavy_tests
   exit 0
 }
 
-# Reads the PR's current draft state and CI-controlling labels from the GitHub API so workflow
-# re-runs (`POST /actions/runs/{id}/rerun`), which reuse the original webhook payload, see live labels.
-# When PR_NUMBER and GITHUB_REPOSITORY are set, fails closed if the API cannot be read after retries.
+# Reads the PR's current draft/merged/closed state and CI-controlling labels from the GitHub API
+# so workflow re-runs (`POST /actions/runs/{id}/rerun`), which reuse the original webhook payload,
+# see live state.
+# When PR_NUMBER and GITHUB_REPOSITORY are set, fails closed if the API or PR schema cannot be read.
 fetch_pr_metadata_via_api() {
   if [[ "$EVENT_NAME" != "pull_request" || -z "${PR_NUMBER:-}" || -z "${GITHUB_REPOSITORY:-}" ]]; then
     return 0
   fi
-  local pr_meta="" attempt meta_re=$'^(true|false)\t(true|false)\t(true|false)\t(true|false)\t(true|false)$'
+  local pr_meta="" attempt pr_live_state=""
+  local gh_cmd=(gh)
+  if command -v timeout >/dev/null 2>&1; then
+    gh_cmd=(timeout "${API_TIMEOUT_SECONDS:-30}" gh)
+  fi
+  local meta_re=$'^(true|false)\t(open|closed|merged)\t(true|false)\t(true|false)\t(true|false)\t(true|false)$'
   for attempt in 1 2 3; do
-    if pr_meta=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
-      --jq '[.draft == true, any(.labels[]; .name == "scheduled-only"), any(.labels[]; .name == "run-tpu7x"), any(.labels[]; .name == "skip-ci-tests"), any(.labels[]; .name == "pull ready")] | @tsv') &&
+    if pr_meta=$("${gh_cmd[@]}" api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+      --jq 'select(type == "object" and (.draft | type == "boolean") and (.labels | type == "array") and (.state == "open" or .state == "closed") and (.merged == null or (.merged | type == "boolean"))) | [.draft, (if .state == "closed" then (if .merged == true then "merged" else "closed" end) else "open" end), any(.labels[]; .name == "scheduled-only"), any(.labels[]; .name == "run-tpu7x"), any(.labels[]; .name == "skip-ci-tests"), any(.labels[]; .name == "pull ready")] | @tsv') &&
       [[ "$pr_meta" =~ $meta_re ]]; then
-      IFS=$'\t' read -r IS_DRAFT FORCE_ALL_TESTS RUN_TPU7X HAS_SKIP_CI_TESTS_LABEL HAS_PULL_READY_LABEL <<< "$pr_meta"
-      echo "Live PR #${PR_NUMBER} state: draft=${IS_DRAFT}, scheduled-only=${FORCE_ALL_TESTS}, run-tpu7x=${RUN_TPU7X}, skip-ci-tests=${HAS_SKIP_CI_TESTS_LABEL}, pull-ready=${HAS_PULL_READY_LABEL}"
+      IFS=$'\t' read -r IS_DRAFT pr_live_state FORCE_ALL_TESTS RUN_TPU7X HAS_SKIP_CI_TESTS_LABEL HAS_PULL_READY_LABEL <<< "$pr_meta"
+      if [[ "${IS_COPYBARA_PR:-}" == "true" && ("$pr_live_state" == "merged" || "$pr_live_state" == "closed") ]]; then
+        COPYBARA_PR_CLOSED_STATE="$pr_live_state"
+      else
+        COPYBARA_PR_CLOSED_STATE=""
+      fi
+      echo "Live PR #${PR_NUMBER} state: state=${pr_live_state}, draft=${IS_DRAFT}, scheduled-only=${FORCE_ALL_TESTS}, run-tpu7x=${RUN_TPU7X}, skip-ci-tests=${HAS_SKIP_CI_TESTS_LABEL}, pull-ready=${HAS_PULL_READY_LABEL}"
       return 0
     fi
     if (( attempt < 3 )); then
@@ -247,8 +264,16 @@ BASE_REF="${1:-${GITHUB_BASE_REF:-main}}"
 # Lowercased so that values such as "True" from manual runs are also honored.
 FORCE_ALL_TESTS="${FORCE_ALL_TESTS:-false}"
 FORCE_ALL_TESTS="${FORCE_ALL_TESTS,,}"
+COPYBARA_PR_CLOSED_STATE=""
 
 fetch_pr_metadata_via_api
+
+if [[ -n "$COPYBARA_PR_CLOSED_STATE" ]]; then
+  echo "Copybara PR #${PR_NUMBER:-unknown} is already ${COPYBARA_PR_CLOSED_STATE}; skipping all test and notebook jobs."
+  set_test_flags "false" "false"
+  emit_flag "run_tpu7x_tests" "false"
+  finish
+fi
 
 if [[ "$FORCE_ALL_TESTS" == "true" ]]; then
   echo "FORCE_ALL_TESTS is set, running all tests and notebooks"

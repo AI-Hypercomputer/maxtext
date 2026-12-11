@@ -487,7 +487,8 @@ def _run_analyze_script(
   )
   fake.chmod(0o755)
   if gh_pr is not None or gh_rc != 0:
-    (tmp_path / "pr.json").write_text(json.dumps(gh_pr or {}), encoding="utf-8")
+    pr_payload = {"state": "open", **gh_pr} if gh_pr is not None else {}
+    (tmp_path / "pr.json").write_text(json.dumps(pr_payload), encoding="utf-8")
     (tmp_path / "events.json").write_text(json.dumps(gh_events or []), encoding="utf-8")
     fake_gh = fake.parent / "gh"
     fake_gh.write_text(
@@ -573,10 +574,10 @@ def test_analyze_code_changes_run_tpu7x_selects_every_flavor_and_waits_for_skip_
 
 
 def test_analyze_code_changes_live_pr_metadata_overrides_stale_env_and_fails_closed(tmp_path):
-  """Re-runs reuse the original webhook payload, so live PR draft/labels must win and API failures must fail closed."""
-  ok_dir, fail_dir = tmp_path / "ok", tmp_path / "fail"
-  ok_dir.mkdir()
-  fail_dir.mkdir()
+  """Re-runs reuse the original webhook payload, so live PR draft/labels must win and API/schema errors fail closed."""
+  ok_dir, fail_dir, bad_json_dir = tmp_path / "ok", tmp_path / "fail", tmp_path / "bad_json"
+  for d in (ok_dir, fail_dir, bad_json_dir):
+    d.mkdir()
   pr_env = {"GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext", "PR_NUMBER": "42", "IS_DRAFT": "true"}
   writes, _ = _run_analyze_script(
       ok_dir,
@@ -589,6 +590,18 @@ def test_analyze_code_changes_live_pr_metadata_overrides_stale_env_and_fails_clo
 
   failed_writes, _ = _run_analyze_script(fail_dir, env=pr_env, gh_rc=1, expect_rc=1)
   assert "run_heavy_tests" not in failed_writes and "heavy_tests_gated" not in failed_writes
+
+  # Partial/malformed API JSON must fail closed, including payloads with valid `labels` missing `draft` or `state`.
+  for name, payload in (
+      ("error", {"state": None, "message": "API rate limit exceeded"}),
+      ("missing_state", {"draft": False, "labels": [], "state": None}),
+      ("missing_draft", {"labels": []}),
+      ("bad_merged_type", {"draft": False, "state": "open", "merged": "yes", "labels": []}),
+  ):
+    case_dir = bad_json_dir / name
+    case_dir.mkdir()
+    bad_writes, _ = _run_analyze_script(case_dir, env=pr_env, gh_pr=payload, expect_rc=1)
+    assert "run_heavy_tests" not in bad_writes and "heavy_tests_gated" not in bad_writes
 
 
 @pytest.mark.parametrize(
@@ -628,6 +641,73 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
       change={"src/maxtext/train.py": "# changed\n"},
   )
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
+
+
+@pytest.mark.parametrize(
+    "copybara, gh_pr, expect_closed_state, expect_run_tests",
+    [
+        pytest.param(
+            "true",
+            {"draft": False, "state": "closed", "merged": True, "labels": [{"name": "scheduled-only"}]},
+            "merged",
+            "false",
+            id="copybara-merged-skips-all",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "closed", "merged": False, "labels": []},
+            "closed",
+            "false",
+            id="copybara-closed-skips-all",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "open", "merged": False, "labels": []},
+            "",
+            "true",
+            id="copybara-open-runs-tests",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "open", "merged": True, "labels": []},
+            "",
+            "true",
+            id="copybara-open-inconsistent-merged-runs-tests",
+        ),
+        pytest.param(
+            "false",
+            {"draft": False, "state": "closed", "merged": True, "labels": []},
+            "",
+            "true",
+            id="human-merged-not-skipped",
+        ),
+    ],
+)
+def test_analyze_code_changes_skips_tests_for_merged_or_closed_copybara_pr(
+    tmp_path, copybara, gh_pr, expect_closed_state, expect_run_tests
+):
+  """Merged or closed Copybara PRs short-circuit all test and notebook jobs before diff/detector work."""
+  writes, calls = _run_analyze_script(
+      tmp_path,
+      env={
+          "GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext",
+          "PR_NUMBER": "42",
+          "EVENT_ACTION": "synchronize",
+          "IS_COPYBARA_PR": copybara,
+      },
+      gh_pr=gh_pr,
+      change={"src/maxtext/train.py": "# changed\n"},
+  )
+  assert writes["copybara_pr_closed_state"] == expect_closed_state
+  assert writes["run_tests"] == expect_run_tests
+  if expect_closed_state:
+    assert writes["run_notebooks"] == "false"
+    assert writes["run_tpu7x_tests"] == "false"
+    assert writes["run_heavy_tests"] == "false"
+    assert writes["heavy_tests_gated"] == "false"
+    assert not calls
+  else:
+    assert writes["run_heavy_tests"] == "true" and writes["heavy_tests_gated"] == "false"
 
 
 def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):
