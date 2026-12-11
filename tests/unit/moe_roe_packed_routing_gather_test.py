@@ -185,16 +185,18 @@ class PackedRoutingGatherValidatorTest(parameterized.TestCase):
         os.path.join(mt_globals.MAXTEXT_PKG_DIR, "trainers", "post_train", "rl", "train_rl.py"),
         get_post_train_test_config_path(),
     ]
-    for knob in (
-        "moe_quantize_dispatch_fwd_method",
-        "moe_quantize_combine_fwd_method",
-        "moe_quantize_dispatch_bwd_method",
-    ):
+    for knob in ("moe_quantize_dispatch_fwd_method", "moe_quantize_combine_fwd_method"):
       for argv in (pretrain_argv, rl_argv):
-        with self.assertRaisesRegex(
-            ValueError, "quantizes the EP ragged all-to-all and requires use_ring_of_experts=False"
-        ):
-          pyconfig.initialize(argv, run_name="packed_qa2a_reject", **common, **{knob: "rowwise"})
+        for valid_method in ("rowwise", "rowwise@e4m3"):
+          cfg_ok = pyconfig.initialize(argv, run_name="packed_ring_fwd_ok", **common, **{knob: valid_method})
+          self.assertEqual(getattr(cfg_ok, knob), valid_method)
+        with self.assertRaisesRegex(ValueError, "with use_ring_of_experts=True only supports"):
+          pyconfig.initialize(argv, run_name="packed_ring_fwd_reject", **common, **{knob: "fixed,1.0"})
+    for argv in (pretrain_argv, rl_argv):
+      with self.assertRaisesRegex(
+          ValueError, "quantizes the EP ragged all-to-all and requires use_ring_of_experts=False"
+      ):
+        pyconfig.initialize(argv, run_name="packed_qa2a_reject", **common, moe_quantize_dispatch_bwd_method="rowwise")
     for argv in (pretrain_argv, rl_argv):
       with self.assertRaisesRegex(ValueError, "with use_ring_of_experts=True"):
         pyconfig.initialize(

@@ -6985,7 +6985,7 @@ class RoutedMoEFp8Test(parameterized.TestCase):
     self.assertLess(float(mse), max_mse)
 
   @parameterized.named_parameters(
-      {"testcase_name": "rowwise", "bwd_method": "rowwise", "scale_shape": (2, 4, 1, 1)},
+      {"testcase_name": "rowwise", "bwd_method": "rowwise", "scale_shape": (2, 4)},
       {"testcase_name": "static", "bwd_method": "fixed,57344", "scale_shape": None},
   )
   def test_moe_combine_psum_scatter_bwd_3d_dispatch_layout(self, bwd_method: str, scale_shape):
