@@ -1551,7 +1551,7 @@ muon_weight_decay: 0 # Strength of the weight decay regularization. This is mult
 muon_consistent_rms: None # If None, apply width scaling to updates. If float, apply consistent rms scaling (recommend 0.2).
 muon_include_routers: true # Whether to apply Muon updates to MoE router matrices. If False, routers are optimized with AdamW.
 muon_use_all_to_all: false # Whether to use all-to-all communication during Newton-Schulz iterations in maxtext_muon.
-muon_per_head_qkv: false # Whether to orthogonalize head-expanded (3D+) attention QKV projections per head (leaves `out` flattened; changes update direction/scaling, recommend `use_qk_norm`).
+muon_per_head_qkv: false # Whether to orthogonalize head-expanded (3D+) attention QKV projections per head (leaves `out` flattened; splits MLA `wkv_b` into K/V blocks; flat KDA `q_proj`/`k_proj`/`v_proj` head splitting is scoped to `decoder_block=kimi_linear`; recommend `use_qk_norm`).
 
 
 # Use iota operator in Embed

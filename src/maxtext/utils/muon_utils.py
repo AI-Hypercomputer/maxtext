@@ -62,6 +62,7 @@ EXCLUDED_SUBSTRINGS = (
     "conv1d",
     "shared_expert_gate",
     "residual_gate",
+    "res_proj",
 )
 
 EXCLUDED_EXACT_SEGMENTS = {
@@ -98,6 +99,14 @@ ATTENTION_QKV_NAMES = (
     "wq_b",
     "wkv_b",
     "wkv",
+)
+
+# Flat 2D linear-attention Q/K/V projections (e.g. Kimi-K3 KDA `[emb_dim, num_heads * head_dim]`).
+# Under Per-Head Muon (`muon_per_head_qkv=True`), their output axis is split into `num_heads` blocks.
+KDA_QKV_NAMES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
 )
 
 ATTENTION_OUT_NAMES = ("out",)
@@ -154,6 +163,61 @@ def layers_all_stacked(config) -> Optional[bool]:
   if config is None or getattr(config, "decoder_block", None) != DecoderBlockType.DEEPSEEK41:
     return None
   return bool(config.scan_layers)
+
+
+def is_per_head_qkv_enabled(config) -> bool:
+  """Returns True iff `config.muon_per_head_qkv` is an explicit boolean `True`."""
+  val = getattr(config, "muon_per_head_qkv", False)
+  return isinstance(val, bool) and val
+
+
+def _is_kimi_linear_config(config) -> bool:
+  """Returns True iff `config.decoder_block` selects Kimi-K3 (`DecoderBlockType.KIMI_LINEAR`)."""
+  decoder_block = getattr(config, "decoder_block", None)
+  return decoder_block in (DecoderBlockType.KIMI_LINEAR, DecoderBlockType.KIMI_LINEAR.value)
+
+
+def _get_positive_int_attr(config, *names: str) -> Optional[int]:
+  for name in names:
+    val = getattr(config, name, None)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+      return val
+  return None
+
+
+def get_split_output_chunks(
+    path: Tuple[str, ...],
+    shape: Optional[Tuple[int, ...]] = None,
+    config=None,
+) -> int:
+  """Returns the number of independent output blocks concatenated along `output_axis`."""
+  if shape is not None and len(shape) < 2:
+    return 1
+  if _is_excluded_path(path):
+    return 1
+  if is_prefuse_moe_weights_enabled(config) and is_prefused_moe_wi_path(path, shape=shape):
+    return 2
+  if is_per_head_qkv_enabled(config) and _is_path_contain_any(ATTENTION_BLOCK_NAMES, path):
+    # MLA wkv_b packs [K_nope | V] along the last dim per head: split into 2 independent blocks.
+    if "wkv_b" in path and (shape is None or len(shape) > 2):
+      qk_nope = _get_positive_int_attr(config, "qk_nope_head_dim")
+      v_dim = _get_positive_int_attr(config, "v_head_dim")
+      if qk_nope is not None and v_dim is not None and qk_nope != v_dim:
+        raise ValueError(
+            "Per-Head Muon splitting of MLA wkv_b requires qk_nope_head_dim == v_head_dim," f" got {qk_nope} and {v_dim}."
+        )
+      return 2
+    # KDA q_proj/k_proj/v_proj are flat [emb_dim, (num_layers,) num_heads * head_dim]: split into `num_heads`.
+    # Scoped to KIMI_LINEAR (excluding indexer/csa_compressor blocks such as DeepSeek-V4's indexer q_proj).
+    if (
+        _is_kimi_linear_config(config)
+        and _is_path_contain_any(KDA_QKV_NAMES, path)
+        and not _is_path_contain_any(("indexer", "csa_compressor"), path)
+    ):
+      num_heads = _get_positive_int_attr(config, "num_query_heads", "base_num_query_heads")
+      if num_heads is not None and num_heads > 1:
+        return num_heads
+  return 1
 
 
 def transform_logic(
@@ -247,8 +311,9 @@ def transform_logic(
   per_layer_ndim = None if shape is None else len(shape) - (1 if scan_layers else 0)
   if _is_path_contain_any(ATTENTION_BLOCK_NAMES, path) and (per_layer_ndim is None or per_layer_ndim > 2):
     if _is_path_contain_any(ATTENTION_QKV_NAMES, path):
-      # [in_features, (num_layers), num_heads, head_dim] -> reduce (0,),
-      # output (-1,) if per_head_qkv else (-2, -1)
+      # [in_features, (num_layers), num_heads, head_dim]:
+      # - Per-Head Muon: leave `num_heads` as a batch axis -> reduce (0,), output (-1,)
+      # - Standard Muon: flatten heads into output -> reduce (0,), output (-2, -1)
       return mdn((0,), (-1,)) if per_head_qkv else mdn((0,), (-2, -1))
     if (
         shape is not None
@@ -326,11 +391,10 @@ def get_transform_kwargs(config=None) -> dict[str, Any]:
   if config is None:
     return {"include_routers": True, "scan_layers": None, "per_head_qkv": False}
   include_routers = getattr(config, "muon_include_routers", True)
-  per_head_qkv = getattr(config, "muon_per_head_qkv", False)
   return {
       "include_routers": (include_routers if isinstance(include_routers, bool) else True),
       "scan_layers": layers_all_stacked(config),
-      "per_head_qkv": isinstance(per_head_qkv, bool) and per_head_qkv,
+      "per_head_qkv": is_per_head_qkv_enabled(config),
   }
 
 
@@ -362,14 +426,17 @@ def get_stacked_dimension_numbers(
   return to_stacked_layout(dim_num, len(shape or ()), scan_axes)
 
 
-def get_transform_tree(tree, path=(), include_routers: bool = True):
+def get_transform_tree(tree, path=(), include_routers: bool = True, per_head_qkv: bool = False):
   """Recursively extracts `MuonDimensionNumbers` for Linen abstract parameters."""
   if isinstance(tree, (dict, collections.abc.Mapping)) or hasattr(tree, "items"):
-    return {k: get_transform_tree(v, path=path + (k,), include_routers=include_routers) for k, v in tree.items()}
+    return {
+        k: get_transform_tree(v, path=path + (k,), include_routers=include_routers, per_head_qkv=per_head_qkv)
+        for k, v in tree.items()
+    }
   else:
     val = getattr(tree, "value", tree)
     val_shape = getattr(val, "shape", None)
-    return transform_logic(path, shape=val_shape, include_routers=include_routers)
+    return transform_logic(path, shape=val_shape, include_routers=include_routers, per_head_qkv=per_head_qkv)
 
 
 def get_muon_weight_dimension_numbers(model, config=None, verbose=False):
@@ -390,7 +457,11 @@ def get_muon_weight_dimension_numbers(model, config=None, verbose=False):
   )
 
   if verbose:
-    _print_structure_debug(abstract_param, muon_weight_dimension_numbers)
+    _print_structure_debug(
+        abstract_param,
+        muon_weight_dimension_numbers,
+        split_output_chunks=get_split_output_chunks_tree(model, config),
+    )
   return muon_weight_dimension_numbers
 
 
@@ -400,24 +471,26 @@ def is_prefuse_moe_weights_enabled(config) -> bool:
   return isinstance(val, bool) and val
 
 
-def get_prefused_moe_wi_mask(model, config=None):
-  """Returns an `nnx.State` boolean mask marking pre-fused routed MoE `wi` leaves, or `None` if unused."""
-  if not is_prefuse_moe_weights_enabled(config) or not isinstance(model, nnx.Module):
+def get_split_output_chunks_tree(model, config=None):
+  """Returns an `nnx.State` of `split_output_chunks` ints (> 1 where split), or `None` if all leaves are 1."""
+  if not isinstance(model, nnx.Module):
+    return None
+  if not (is_prefuse_moe_weights_enabled(config) or is_per_head_qkv_enabled(config)):
     return None
   _, abstract_param, _ = nnx.split(model, nnx.Param, ...)
 
-  def is_prefused_leaf(path: Tuple[jax.tree_util.KeyEntry, ...], variable):
+  def split_leaf(path: Tuple[jax.tree_util.KeyEntry, ...], variable):
     path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
     val_shape = getattr(variable.get_value(), "shape", None)
-    return is_prefused_moe_wi_path(path_strings, shape=val_shape)
+    return get_split_output_chunks(path_strings, shape=val_shape, config=config)
 
-  mask = jax.tree.map_with_path(is_prefused_leaf, abstract_param, is_leaf=lambda x: isinstance(x, nnx.Variable))
-  if not any(jax.tree.leaves(mask)):
+  chunks = jax.tree.map_with_path(split_leaf, abstract_param, is_leaf=lambda x: isinstance(x, nnx.Variable))
+  if not any(c > 1 for c in jax.tree.leaves(chunks)):
     return None
-  return mask
+  return chunks
 
 
-def _print_structure_debug(abstract_param, muon_weight_dimension_numbers):
+def _print_structure_debug(abstract_param, muon_weight_dimension_numbers, split_output_chunks=None):
   """Prints the model structure and the resulting Muon config."""
 
   def get_leaf_info(leaf):
@@ -428,6 +501,8 @@ def _print_structure_debug(abstract_param, muon_weight_dimension_numbers):
   info_tree = jax.tree_util.tree_map(get_leaf_info, abstract_param, is_leaf=lambda x: isinstance(x, jax.ShapeDtypeStruct))
   print(f"\n=== Model Structure ===\n{info_tree}")
   print(f"\n=== Muon Dimension Numbers ===\n{muon_weight_dimension_numbers}")
+  if split_output_chunks is not None:
+    print(f"\n=== Muon Split Output Chunks ===\n{split_output_chunks}")
   print("\nIs this reasonable?")
 
 
