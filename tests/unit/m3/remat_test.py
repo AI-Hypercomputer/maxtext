@@ -488,6 +488,8 @@ class RematPolicyAndContainerTest(parameterized.TestCase):
         "use_multimodal": "false",
         "scan_layers": "false",
         "max_target_length": "8",
+        # `mrope_section` must sum to `head_dim // 2`; the preset's (24, 20, 20) is for `head_dim=128`.
+        "mrope_section": "[3,3,2]",
     }
     with jax.set_mesh(mesh), nnx.use_eager_sharding(True), jax.default_matmul_precision("highest"):
       cfg_none = _qwen3_mini_config(self.output_dir, remat_policy="none", **common)

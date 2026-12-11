@@ -27,6 +27,7 @@ from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.models.qwen3.modeling_qwen3 import Qwen3Model
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
 from maxtext.utils import model_creation_utils
+from tests.utils import m3_test_utils
 
 
 class M3SmokeTest(absltest.TestCase):
@@ -59,26 +60,7 @@ class M3SmokeTest(absltest.TestCase):
 
   def test_qwen3_routing_and_forward_pass(self):
     """Verifies use_m3_model=True constructs Qwen3Model and executes forward pass."""
-    config_args = [
-        "",
-        "src/maxtext/configs/base.yml",
-        "model_name=qwen3-0.6b",
-        "use_m3_model=true",
-        "scan_layers=false",
-        "weight_dtype=bfloat16",
-        "per_device_batch_size=1",
-        "max_target_length=32",
-        "max_prefill_predict_length=16",
-        "override_model_config=true",
-        "num_decoder_layers=2",
-        "emb_dim=64",
-        "mlp_dim=128",
-        "num_query_heads=4",
-        "num_kv_heads=2",
-        "head_dim=16",
-        "vocab_size=256",
-    ]
-    cfg = pyconfig.initialize_pydantic(config_args)
+    cfg = m3_test_utils.tiny_config("qwen3-0.6b")
     with jax.set_mesh(self.mesh):
       rngs = nnx.Rngs(0)
       model = model_creation_utils.create_model(cfg, self.mesh, model_mode=MODEL_MODE_TRAIN, rngs=rngs)
@@ -92,35 +74,10 @@ class M3SmokeTest(absltest.TestCase):
 
   def test_qwen3_vl_routing_and_forward_pass(self):
     """Verifies use_m3_model=True constructs Qwen3VLModel and executes forward pass."""
-    config_args = [
-        "",
-        "src/maxtext/configs/base.yml",
-        "model_name=qwen3-vl-2b",
-        "use_m3_model=true",
-        "use_multimodal=true",
-        "scan_layers=false",
-        "per_device_batch_size=1",
-        "dtype=float32",
-        "weight_dtype=float32",
-        "skip_jax_distributed_system=true",
-        "override_model_config=true",
-        "base_num_decoder_layers=2",
-        "base_emb_dim=64",
-        "base_mlp_dim=128",
-        "base_num_query_heads=4",
-        "base_num_kv_heads=2",
-        "head_dim=16",
-        "vocab_size=151936",
-        "num_hidden_layers_for_vit=2",
-        "deepstack_visual_indexes_for_vit=[1]",
-        "hidden_size_for_vit=16",
-        "spatial_merge_size_for_vit=2",
-        "out_hidden_size_for_vit=64",
-        "intermediate_size_for_vit=64",
-        "num_attention_heads_for_vit=4",
-        "num_position_embeddings_for_vit=64",
-    ]
-    cfg = pyconfig.initialize_pydantic(config_args)
+    # Full vocabulary so the image placeholder token (151655) below is in range.
+    cfg = m3_test_utils.tiny_config(
+        "qwen3-vl-2b", use_multimodal=True, dtype="float32", weight_dtype="float32", vocab_size=151936
+    )
     with jax.set_mesh(self.mesh):
       rngs = nnx.Rngs(0)
       model = model_creation_utils.create_model(cfg, self.mesh, model_mode=MODEL_MODE_TRAIN, rngs=rngs)

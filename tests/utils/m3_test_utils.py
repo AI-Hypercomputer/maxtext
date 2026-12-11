@@ -15,6 +15,7 @@
 """Helpers for m3 tests: reduced configs that keep a model small enough for CPU."""
 
 import os
+from typing import Any
 
 from flax import nnx
 import jax
@@ -24,32 +25,114 @@ import numpy as np
 
 from maxtext.configs import pyconfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.model_config import ModelConfig
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tests.utils.test_helpers import get_test_config_path
 
-# The `base_*` keys are what the model YAMLs set; overriding the derived names
-# (`emb_dim`, ...) is silently ignored by pyconfig.
-_TINY = {
+# `ModelConfig` field overrides that shrink a registered preset to a CPU-sized model. `tiny_config` maps them to
+# pyconfig keys through the family's `PYCONFIG_KEYS`, so both paths build the same shapes.
+_TINY: dict[str, dict[str, Any]] = {
     "qwen3-0.6b": {
-        "base_num_decoder_layers": 2,
-        "base_emb_dim": 64,
-        "base_mlp_dim": 128,
-        "base_num_query_heads": 4,
-        "base_num_kv_heads": 2,
-        "head_dim": 16,
         "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
     },
-    # Text-only (no vision tower): the decoder Qwen3-VL shares with Qwen3, at the same tiny width.
     "qwen3-vl-2b": {
-        "base_num_decoder_layers": 2,
-        "base_emb_dim": 64,
-        "base_mlp_dim": 128,
-        "base_num_query_heads": 4,
-        "base_num_kv_heads": 2,
-        "head_dim": 16,
         "vocab_size": 256,
-        "use_multimodal": False,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "mrope_section": (3, 3, 2),
+        "vision_image_size": 32,
+        "vision_hidden_size": 16,
+        "vision_intermediate_size": 64,
+        "vision_num_heads": 4,
+        "vision_depth": 2,
+        "vision_patch_size": 16,
+        "vision_out_hidden_size": 64,
+        "vision_num_position_embeddings": 64,
+        "deepstack_visual_indexes": (1,),
     },
+    "granite-3.0-1b-a400m": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 2,
+    },
+    "glm5.3-flash": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 5,
+        "first_k_dense_replace": 1,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "q_lora_rank": 16,
+        "kv_lora_rank": 16,
+        "qk_nope_head_dim": 16,
+        "v_head_dim": 16,
+        "index_n_heads": 2,
+        "index_head_dim": 16,
+        "index_topk": 8,
+        "index_kpool": 2,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "num_nextn_predict_layers": 0,
+        "kda_implementation": "xla",
+    },
+    "qwen3-30b-a3b": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+    },
+    "llama3.1-8b": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+    },
+    "llama3.3-70b": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+    },
+}
+
+# Settings that only exist in pyconfig: run flags, plus full overrides for models without a `ModelConfig` preset.
+# The `base_*` keys are what the model YAMLs set; overriding the derived names (`emb_dim`, ...) is silently
+# ignored by pyconfig.
+_TINY_PYCONFIG: dict[str, dict[str, Any]] = {
+    # Text-only (no vision tower): the decoder Qwen3-VL shares with Qwen3, at the same tiny width.
+    "qwen3-vl-2b": {"use_multimodal": False},
     # 1 dense + 2 MoE layers, so both layer kinds and both scan runs exist; group-limited routing on.
     # `megablox` off because m3 does not run the legacy Megablox kernel that `base.yml` defaults to.
     "deepseek3-tiny": {
@@ -73,38 +156,13 @@ _TINY = {
         "megablox": False,
     },
     # `megablox` off because m3 does not run the legacy Megablox kernel that `base.yml` defaults to.
-    "qwen3-30b-a3b": {
-        "base_num_decoder_layers": 2,
-        "base_emb_dim": 64,
-        "base_mlp_dim": 32,
-        "base_moe_mlp_dim": 32,
-        "base_num_query_heads": 4,
-        "base_num_kv_heads": 2,
-        "head_dim": 16,
-        "vocab_size": 256,
-        "num_experts": 8,
-        "num_experts_per_tok": 2,
-        "megablox": False,
-    },
-    "llama3.1-8b": {
-        "base_num_decoder_layers": 2,
-        "base_emb_dim": 64,
-        "base_mlp_dim": 128,
-        "base_num_query_heads": 4,
-        "base_num_kv_heads": 2,
-        "head_dim": 16,
-        "vocab_size": 256,
-    },
-    "llama3.3-70b": {
-        "base_num_decoder_layers": 2,
-        "base_emb_dim": 64,
-        "base_mlp_dim": 128,
-        "base_num_query_heads": 4,
-        "base_num_kv_heads": 2,
-        "head_dim": 16,
-        "vocab_size": 256,
-    },
+    "qwen3-30b-a3b": {"megablox": False},
 }
+
+
+def tiny_model_config(model_name: str, **overrides: Any) -> ModelConfig:
+  """The registered `model_name` preset at tiny scale; `overrides` (`ModelConfig` fields) are applied last."""
+  return ModelConfig.from_model_name(model_name, **{**_TINY[model_name], **overrides})
 
 
 def tiny_config(model_name: str, use_m3: bool = True, **overrides) -> pyconfig.HyperParameters:
@@ -120,14 +178,28 @@ def tiny_config(model_name: str, use_m3: bool = True, **overrides) -> pyconfig.H
       "enable_checkpointing": False,
       "skip_jax_distributed_system": True,
       "override_model_config": True,
-      **_TINY[model_name],
+      **_tiny_pyconfig_shapes(model_name),
+      **_TINY_PYCONFIG.get(model_name, {}),
       **overrides,
   }
   return pyconfig.initialize(["", get_test_config_path()] + [f"{k}={_fmt(v)}" for k, v in args.items()])
 
 
+def _tiny_pyconfig_shapes(model_name: str) -> dict[str, Any]:
+  """The pyconfig keys that `_TINY[model_name]` changes, i.e. where the tiny preset differs from the full one."""
+  if model_name not in _TINY:
+    return {}
+  full = ModelConfig.from_model_name(model_name).to_pyconfig_dict() or {}
+  tiny = tiny_model_config(model_name).to_pyconfig_dict() or {}
+  return {key: value for key, value in tiny.items() if full.get(key) != value}
+
+
 def _fmt(value) -> str:
-  return str(value).lower() if isinstance(value, bool) else str(value)
+  if isinstance(value, bool):
+    return str(value).lower()
+  if isinstance(value, (list, tuple)):
+    return "[" + ",".join(_fmt(v) for v in value) + "]"
+  return str(value)
 
 
 def flat_params(module: nnx.Module) -> dict[tuple, jax.Array]:
@@ -145,7 +217,8 @@ def serving_config(model_name: str = "qwen3-0.6b", **overrides) -> pyconfig.Hype
       "weight_dtype": "float32",
       "skip_jax_distributed_system": True,
       "log_config": False,
-      **_TINY[model_name],
+      **_tiny_pyconfig_shapes(model_name),
+      **_TINY_PYCONFIG.get(model_name, {}),
       **overrides,
   }
   return pyconfig.initialize(["", os.path.join(MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml")], **args)

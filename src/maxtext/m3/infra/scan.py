@@ -279,7 +279,13 @@ def _replace_child(model: nnx.Module, path: tuple, replacement: nnx.Module) -> N
 
 
 def apply_scan(model: nnx.Module, *, param_scan_axis: int) -> nnx.Module:
-  """Replaces every `nnx.Sequential` in `model` with its scanned form, in place."""
+  """Replaces every `nnx.Sequential` in `model` with its scanned form, in place.
+
+  Raises for models whose class sets `supports_scan = False` (e.g. Qwen3-VL, whose DeepStack injects visual features
+  between individual decoder layers).
+  """
+  if not getattr(type(model), "supports_scan", True):
+    raise ValueError(f"m3 {type(model).__name__} does not support layer scanning. Set scan_layers=false.")
   containers = [
       (path, node)
       for path, node in nnx.iter_graph(model)
@@ -295,7 +301,7 @@ def apply_scan(model: nnx.Module, *, param_scan_axis: int) -> nnx.Module:
 
 
 def maybe_apply_scan(model: nnx.Module, config) -> nnx.Module:
-  """Scans the model's layers when `config.scan_layers` is set."""
+  """Scans the model's layers when `config.scan_layers` is set (see `apply_scan`)."""
   if not config.scan_layers:
     return model
   return apply_scan(model, param_scan_axis=config.param_scan_axis)

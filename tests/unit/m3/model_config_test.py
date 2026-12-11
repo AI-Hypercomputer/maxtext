@@ -16,19 +16,28 @@
 
 import json
 import pathlib
+import types
 from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
+from flax import nnx
+import jax
+import jax.numpy as jnp
+from maxtext.configs import pyconfig
+from maxtext.configs.components import DType
 from maxtext.configs.types import MaxTextConfig
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
+from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
-from maxtext.m3.models.model_config import ModelConfig
+from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
 from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
@@ -38,11 +47,21 @@ from maxtext.m3.models.registry import (
     get_pyconfig_model_dict,
     normalize_model_name,
 )
+import numpy as np
 from pydantic import ValidationError, computed_field
 import yaml
 
+from tests.utils import m3_test_utils
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _MODEL_YAML_DIR = _REPO_ROOT / "src" / "maxtext" / "configs" / "models"
+
+
+def _fsdp_mesh(model_name: str) -> jax.sharding.Mesh:
+  """A mesh over the model's supported axes with every device on `fsdp`."""
+  axes = m3_models.MODEL_SUPPORTED_MESH_AXES[model_name]
+  devices = np.array(jax.devices())
+  return jax.sharding.Mesh(devices.reshape([devices.size if axis == "fsdp" else 1 for axis in axes]), axes)
 
 
 def _with(preset: ModelConfig, **overrides: Any) -> ModelConfig:
@@ -73,7 +92,7 @@ class _StubMoeConfig(ModelConfig):
   num_hidden_layers: int = 2
 
 
-class ModelConfigTest(absltest.TestCase):
+class ModelConfigTest(parameterized.TestCase):
   """Tests `ModelConfig` invariants, registry parity, YAML parity, and live model wiring."""
 
   def test_empty_registry_error_and_default_pyconfig_dict(self):
@@ -420,6 +439,82 @@ class ModelConfigTest(absltest.TestCase):
       )
     with self.assertRaisesRegex(ValueError, "n_routed_experts"):
       validate_training_config(Qwen3_8FlashNextConfig.qwen3_8_flash_next(), train_cfg, mesh_shape={"expert": 3})
+
+  def test_from_config_reads_pyconfig_through_pyconfig_keys(self):
+    for value, expected in (
+        (DType.BFLOAT16, DType.BFLOAT16),
+        ("float32", DType.FLOAT32),
+        (np.dtype("float32"), DType.FLOAT32),
+        (jnp.dtype("bfloat16"), DType.BFLOAT16),
+        (jnp.float32, DType.FLOAT32),
+        (np.float32, DType.FLOAT32),
+    ):
+      with self.subTest(value=value):
+        self.assertEqual(coerce_dtype(value), expected)
+
+    # A `MaxTextConfig` for a registered model converts back to its preset.
+    common = ["", str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml"), "skip_jax_distributed_system=true"]
+    for model_name, extra in (("qwen3-0.6b", ()), ("qwen3-vl-2b", ("scan_layers=false",)), ("qwen3.8-flash-next", ())):
+      with self.subTest(model=model_name):
+        preset = ModelConfig.from_model_name(model_name)
+        py_cfg = pyconfig.initialize([*common, f"model_name={model_name}", *extra])
+        self.assertEqual(type(preset).from_config(py_cfg), preset)
+
+    # Another family's config is refused rather than read as a pyconfig with every key missing.
+    with self.assertRaisesRegex(TypeError, "GraniteMoeModelConfig"):
+      Qwen3Config.from_config(GraniteMoeModelConfig.granite_3_0_1b_a400m())
+
+    # A config of the class (or a subclass) is returned as is.
+    qvl = m3_test_utils.tiny_model_config("qwen3-vl-2b")
+    self.assertIs(Qwen3VLConfig.from_config(qvl), qvl)
+    self.assertIs(Qwen3Config.from_config(qvl), qvl)
+
+  @parameterized.parameters("glm5.3-flash", "granite-3.0-1b-a400m", "qwen3-0.6b", "qwen3-vl-2b")
+  def test_create_model_from_model_config(self, model_name):
+    # Distinct compute and param dtypes, so a dropped or swapped dtype shows up.
+    cfg = m3_test_utils.tiny_model_config(model_name, compute_dtype=DType.FLOAT32, param_dtype=DType.BFLOAT16)
+    model = m3_models.create_model(cfg, _fsdp_mesh(model_name), rngs=nnx.Rngs(0))
+    if model_name in ("glm5.3-flash", "granite-3.0-1b-a400m"):
+      # GLM5 and GraniteMoE convert to their legacy-named configs, so check that the dtypes made it through.
+      self.assertEqual((str(model.config.dtype), str(model.config.weight_dtype)), ("float32", "bfloat16"))
+    else:
+      self.assertEqual(model.config, cfg)
+      # Check that the dtypes reached the modules, not just `model.config`.
+      layer0 = model.decoder.layers.layers[0]
+      self.assertEqual((model.token_embedder.dtype, layer0.mlp.dtype), (jnp.float32, jnp.float32))
+      self.assertEqual(model.token_embedder.embedding[...].dtype, jnp.bfloat16)
+      self.assertEqual({x.dtype for x in jax.tree.leaves(nnx.state(layer0, nnx.Param))}, {jnp.dtype(jnp.bfloat16)})
+    if model_name == "glm5.3-flash":
+      # `Glm5Model` itself (not only `create_model`) accepts a `Glm5ModelConfig`.
+      with jax.set_mesh(_fsdp_mesh(model_name)):
+        direct = Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+      self.assertEqual(direct.config, cfg.to_glm5_config())
+
+    batch = max(2, jax.device_count())
+    tokens = jnp.ones((batch, 8), dtype=jnp.int32)
+    positions = jnp.broadcast_to(jnp.arange(8)[None, :], (batch, 8))
+    self.assertEqual(nnx.jit(lambda m, t, p: m(t, p))(model, tokens, positions).shape, (batch, 8, cfg.vocab_size))
+
+    if model_name == "qwen3-vl-2b":
+      # `freeze_vision_encoder_params` is a training setting passed to the constructor, True unless overridden.
+      self.assertTrue(model.vision_encoder.freeze_vision_encoder_params)
+      unfrozen = m3_models.create_model(cfg, _fsdp_mesh(model_name), rngs=nnx.Rngs(0), freeze_vision_encoder_params=False)
+      self.assertFalse(unfrozen.vision_encoder.freeze_vision_encoder_params)
+      # DeepStack needs the decoder layers unscanned, so the scan transform refuses Qwen3-VL.
+      with self.assertRaisesRegex(ValueError, "does not support layer scanning"):
+        m3_scan.maybe_apply_scan(model, types.SimpleNamespace(scan_layers=True, param_scan_axis=1))
+      imgs = jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32)
+      grid_thw = np.array([[1, 2, 2]], dtype=np.int32)  # Static: it sets the patch grid shapes.
+      vis_out, deep_feats = nnx.jit(lambda m, x: m.vision_encoder(x, video_grid_thw=grid_thw))(model, imgs)
+      self.assertEqual(vis_out.shape, (1, 1, cfg.vision_out_hidden_size))
+      self.assertLen(deep_feats, len(cfg.deepstack_visual_indexes))
+
+  def test_create_model_rejects_qwen3_8_model_config(self):
+    # Qwen3.8's MoE executor reads backend settings (`megablox`, ...) that `ModelConfig` does not carry yet.
+    with self.assertRaisesRegex(NotImplementedError, "Qwen3_8FlashNextConfig"):
+      m3_models.create_model(
+          ModelConfig.from_model_name("qwen3.8-flash-next"), _fsdp_mesh("qwen3.8-flash-next"), rngs=nnx.Rngs(0)
+      )
 
 
 if __name__ == "__main__":

@@ -34,6 +34,22 @@ PYCONFIG_DERIVED_KEYS: dict[str, str] = {
 }
 
 
+def coerce_dtype(value: Any) -> DType:
+  """Converts a `DType`, string, NumPy/JAX dtype object, or scalar type to `DType` without importing JAX."""
+  if isinstance(value, DType):
+    return value
+  if isinstance(value, str):
+    return DType(value)
+  if hasattr(value, "value"):
+    return DType(str(value.value))
+  if hasattr(value, "name"):
+    return DType(str(value.name))
+  type_name = getattr(value, "__name__", None)
+  if isinstance(type_name, str):
+    return DType(type_name)
+  return DType(str(value))
+
+
 class ModelConfig(BaseModel):
   """Frozen, strictly validated base architecture configuration for m3 Model Garden families.
 
@@ -96,6 +112,43 @@ class ModelConfig(BaseModel):
         value = list(value)
       out[key] = value
     return out
+
+  @classmethod
+  def from_config(cls, config: Any) -> "ModelConfig":
+    """Returns `config` if it is a `cls`, else a `cls` read from a `MaxTextConfig`-style object via `PYCONFIG_KEYS`.
+
+    Also reads `model_name`, `dtype` (`compute_dtype`) and `weight_dtype` (`param_dtype`). A key that is absent or
+    None on `config` keeps the field default; for a required field it takes the `MaxTextConfig` default, as `pyconfig`
+    would. Transitional, like `PYCONFIG_KEYS`.
+    """
+    if isinstance(config, cls):
+      return config
+    if isinstance(config, ModelConfig):
+      # Another family's config has none of the `pyconfig` keys, so reading it would silently build defaults.
+      raise TypeError(f"{cls.__name__}.from_config got a {type(config).__name__}; pass a {cls.__name__} or a pyconfig.")
+    from maxtext.configs.types import MaxTextConfig  # pylint: disable=import-outside-toplevel
+
+    keys = {"model_name": "model_name", "dtype": "compute_dtype", "weight_dtype": "param_dtype", **cls.PYCONFIG_KEYS}
+    kwargs: dict[str, Any] = {}
+    for key, field in keys.items():
+      if field not in cls.model_fields:  # Derived property, e.g. GraniteMoE `head_dim`.
+        continue
+      # `pyconfig` scales `base_*` keys (e.g. `base_emb_dim`) by `global_parameter_scale` into the derived key.
+      value = getattr(config, PYCONFIG_DERIVED_KEYS.get(key, key), None)
+      if value is None:
+        value = getattr(config, key, None)
+      if value is None and cls.model_fields[field].is_required() and key in MaxTextConfig.model_fields:
+        value = MaxTextConfig.model_fields[key].get_default(call_default_factory=True)
+      if value is None:
+        continue
+      if cls.model_fields[field].annotation is DType:
+        value = coerce_dtype(value)
+      elif isinstance(value, enum.Enum):
+        value = value.value
+      if key in PYCONFIG_NONE_VALUES and value == PYCONFIG_NONE_VALUES[key]:
+        value = None
+      kwargs[field] = value
+    return cls(**kwargs)
 
   @classmethod
   def from_model_name(cls, model_name: str, **overrides: Any) -> "ModelConfig":
