@@ -189,12 +189,12 @@ class ConfigTest(absltest.TestCase):
         (["attention=dot_product", "sa_quant_mode=cast"], "use_tokamax_splash=True and attention='flash'"),
         (["use_tokamax_splash=False", "sa_fwd_qk_quant_mode=per_axis"], "use_tokamax_splash=True and attention='flash'"),
         (
-            ["experimental_sa_quant_q_fp8=True", "sa_quant_mode=cast"],
-            "Cannot combine experimental_sa_quant",
-        ),
-        (
             ["ici_context_parallelism=2", "sa_quant_mode=cast"],
             "load-balanced context parallelism",
+        ),
+        (
+            ["sa_q_prescaled_log2e=True", "sa_fwd_qk_quant_mode=cast"],
+            "sa_q_prescaled_log2e cannot be combined",
         ),
         (
             [
@@ -212,6 +212,10 @@ class ConfigTest(absltest.TestCase):
         with self.subTest(overrides=overrides):
           with self.assertRaisesRegex(ValueError, regex):
             pyconfig.initialize(common + overrides)
+
+    # Unquantized fwd_qk with sa_q_prescaled_log2e=True is allowed (BF16 prescaling path).
+    cfg_bf16 = pyconfig.initialize(common + ["sa_q_prescaled_log2e=True", "sa_bwd_dv_quant_mode=per_tensor"])
+    self.assertTrue(cfg_bf16.sa_q_prescaled_log2e)
 
   def test_enable_mllog_accepted_with_eval(self):
     argv = ["", _BASE_CONFIG_PATH, "run_name=test", "steps=1", "enable_mllog=true", "eval_interval=1"]

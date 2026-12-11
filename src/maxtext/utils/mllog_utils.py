@@ -296,9 +296,7 @@ def init_print(config):
   quantization = getattr(config, "quantization", None)
   token_all_gather_quantized = quantization and getattr(config, "moe_quantize_token_all_gather", False)
   base_sa_quant = (getattr(config, "sa_quant_mode", "unquantized") or "unquantized").strip().lower()
-  attn_quantized = bool(
-      getattr(config, "experimental_sa_quant_q_fp8", False) or getattr(config, "experimental_sa_quant_k_fp8", False)
-  ) or any(
+  attn_quantized = any(
       ((getattr(config, attr, "") or base_sa_quant).strip().lower() != "unquantized")
       for attr in (
           "sa_fwd_qk_quant_mode",

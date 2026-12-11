@@ -961,15 +961,8 @@ class MLA(Attention):
     if self.use_absorbed_mqa:
       query = self.absorb_query(q_nope, q_pe) * self.softmax_scale
       query_logical_name = query_logical_name[:-1] + (None,)
-    elif getattr(self.config, "sa_q_prescaled_log2e", False):
-      # Fold LOG2E (for the splash kernel's base-2 softmax) into the softmax scale,
-      # multiplied in f32, so q is rounded to fp8 once.
-      query = jnp.concatenate([q_nope, q_pe], axis=-1).astype(jnp.float32) * (self.softmax_scale * math.log2(math.e))
     else:
       query = jnp.concatenate([q_nope, q_pe], axis=-1) * self.softmax_scale
-
-    if self.config.experimental_sa_quant_q_fp8:
-      query = query.astype(jnp.float8_e4m3fn)
 
     query = self._maybe_shard_with_logical(query, query_logical_name)
     if self._hybrid_ulysses_active(model_mode):
@@ -1109,9 +1102,6 @@ class MLA(Attention):
       key_rope = self._maybe_shard_with_logical(key_rope, key_logical_name)
 
     key = jnp.concatenate([key_nope, key_rope], axis=-1)
-
-    if self.config.experimental_sa_quant_k_fp8:
-      key = key.astype(jnp.float8_e4m3fn)
 
     if use_hybrid_ulysses:
       key = maybe_shard_with_name(key, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)

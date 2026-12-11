@@ -338,20 +338,6 @@ class MllogUtilsTest(unittest.TestCase):
     self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")
 
   def test_init_print_attn_precision_includes_quantized_splash_qk(self):
-    config = self.setup_local(experimental_sa_quant_q_fp8=True)
-    mllog_utils.init_print(config)
-    self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")
-
-    self.mllogger.events.clear()
-    config_k = make_config(
-        mllog_file=config.mllog_file,
-        experimental_sa_quant_q_fp8=False,
-        experimental_sa_quant_k_fp8=True,
-    )
-    mllog_utils.init_print(config_k)
-    self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")
-
-  def test_init_print_attn_precision_includes_sa_quant_mode(self):
     config = self.setup_local(sa_quant_mode="cast")
     mllog_utils.init_print(config)
     self.assertEqual(self.mllogger.value_of(_CONSTANTS.LOWEST_NUMERICAL_PRECISION_IN_ATTN), "fp8")

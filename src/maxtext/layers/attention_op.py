@@ -1987,7 +1987,7 @@ class AttentionOp(nnx.Module):
             "qk_diag_grid": config.sa_qk_diag_grid,
         }
       quant_kwargs = {}
-      prescale_log2e = bool(getattr(config, "sa_q_prescaled_log2e", False))
+      prescale_log2e = self.use_base2_exp and bool(getattr(config, "sa_q_prescaled_log2e", False))
       if _has_sa_quant_modes(config):
         # Only passed when enabled so older Tokamax releases (<= 0.0.18) keep working by default.
         fwd_qk_mode, fwd_pv_mode, bwd_dp_mode, bwd_dv_mode, bwd_dq_mode, bwd_dk_mode = _resolve_sa_quant_modes(config)
@@ -2890,51 +2890,59 @@ class AttentionOp(nnx.Module):
 
     q_scales = k_scales = v_scales = None
     q_dk = q_dk_scales = k_dq = k_dq_scales = v_dp = v_dp_scales = None
-    if self.config.use_tokamax_splash and _has_sa_quant_modes(self.config):
-      fwd_qk_mode, fwd_pv_mode, bwd_dp_mode, _, bwd_dq_mode, bwd_dk_mode = _resolve_sa_quant_modes(self.config)
-      quant_strategy_cls = tokamax_splash_kernel.QuantizationStrategy
-      if (
-          use_tokamax_ring
-          or use_ulysses
-          or use_usp
-          or indexer_mask is not None
-          or (cp_size > 1 and load_balanced_context_parallel)
-      ):
-        raise NotImplementedError(
-            "Splash Attention sa_*_quant_mode is not supported with ring/ulysses/usp/load-balanced CP or indexer masks."
-        )
-      if self.attention_type == AttentionType.COMPRESSED and self.num_kv_heads == 1:
-        raise NotImplementedError("Splash Attention sa_*_quant_mode does not support MQA compressed attention.")
-      if getattr(self.config, "sa_q_prescaled_log2e", False) and fwd_qk_mode != quant_strategy_cls.UNQUANTIZED:
-        raise ValueError(
-            "sa_q_prescaled_log2e cannot be combined with sa_fwd_qk_quant_mode / sa_quant_mode; "
-            "apply_quantization handles LOG2E scaling via apply_log2e_scaling."
-        )
-      if getattr(self.config, "experimental_sa_quant_q_fp8", False) or getattr(
-          self.config, "experimental_sa_quant_k_fp8", False
-      ):
-        raise ValueError("Cannot combine experimental_sa_quant_q_fp8/k_fp8 with sa_*_quant_mode flags.")
-      fp8 = jnp.float8_e4m3fn
+    if self.config.use_tokamax_splash:
+      sa_q_prescaled_log2e = bool(getattr(self.config, "sa_q_prescaled_log2e", False))
       q_in, key_in, value_in = query, key, value
-      if fwd_qk_mode != quant_strategy_cls.UNQUANTIZED:
-        query, q_scales = tokamax_splash_kernel.base.apply_quantization(
-            q_in, fp8, fwd_qk_mode, contract_axis=-1, apply_log2e_scaling=self.use_base2_exp
-        )
-        key, k_scales = tokamax_splash_kernel.base.apply_quantization(key_in, fp8, fwd_qk_mode, contract_axis=-1)
-      if fwd_pv_mode != quant_strategy_cls.UNQUANTIZED:
-        value, v_scales = tokamax_splash_kernel.base.apply_quantization(value_in, fp8, fwd_pv_mode, contract_axis=-2)
-      if model_mode == MODEL_MODE_TRAIN:
+      fwd_qk_name = _resolve_sa_quant_mode_names(self.config)[0]
+      if _has_sa_quant_modes(self.config):
+        fwd_qk_mode, fwd_pv_mode, bwd_dp_mode, _, bwd_dq_mode, bwd_dk_mode = _resolve_sa_quant_modes(self.config)
+        quant_strategy_cls = tokamax_splash_kernel.QuantizationStrategy
+        if (
+            use_tokamax_ring
+            or use_ulysses
+            or use_usp
+            or indexer_mask is not None
+            or (cp_size > 1 and load_balanced_context_parallel)
+        ):
+          raise NotImplementedError(
+              "Splash Attention sa_*_quant_mode is not supported with ring/ulysses/usp/load-balanced CP or indexer masks."
+          )
+        if self.attention_type == AttentionType.COMPRESSED and self.num_kv_heads == 1:
+          raise NotImplementedError("Splash Attention sa_*_quant_mode does not support MQA compressed attention.")
+        if sa_q_prescaled_log2e and fwd_qk_mode != quant_strategy_cls.UNQUANTIZED:
+          raise ValueError(
+              "sa_q_prescaled_log2e cannot be combined with sa_fwd_qk_quant_mode / sa_quant_mode; "
+              "apply_quantization handles LOG2E scaling via apply_log2e_scaling."
+          )
+        fp8 = jnp.float8_e4m3fn
+        if fwd_qk_mode != quant_strategy_cls.UNQUANTIZED:
+          query, q_scales = tokamax_splash_kernel.base.apply_quantization(
+              q_in, fp8, fwd_qk_mode, contract_axis=-1, apply_log2e_scaling=self.use_base2_exp
+          )
+          key, k_scales = tokamax_splash_kernel.base.apply_quantization(key_in, fp8, fwd_qk_mode, contract_axis=-1)
+        if fwd_pv_mode != quant_strategy_cls.UNQUANTIZED:
+          value, v_scales = tokamax_splash_kernel.base.apply_quantization(value_in, fp8, fwd_pv_mode, contract_axis=-2)
+        if model_mode == MODEL_MODE_TRAIN:
 
-        def _resolve_bwd_tensor(tensor, fwd_mode, bwd_mode, contract_axis):
-          if bwd_mode != quant_strategy_cls.UNQUANTIZED:
-            return tokamax_splash_kernel.base.apply_quantization(tensor, fp8, bwd_mode, contract_axis=contract_axis)
-          if fwd_mode != quant_strategy_cls.UNQUANTIZED:
-            return tensor, None
-          return None, None
+          def _resolve_bwd_tensor(tensor, fwd_mode, bwd_mode, contract_axis):
+            if bwd_mode != quant_strategy_cls.UNQUANTIZED:
+              return tokamax_splash_kernel.base.apply_quantization(tensor, fp8, bwd_mode, contract_axis=contract_axis)
+            if fwd_mode != quant_strategy_cls.UNQUANTIZED:
+              return tensor, None
+            return None, None
 
-        q_dk, q_dk_scales = _resolve_bwd_tensor(q_in, fwd_qk_mode, bwd_dk_mode, -2)
-        k_dq, k_dq_scales = _resolve_bwd_tensor(key_in, fwd_qk_mode, bwd_dq_mode, -2)
-        v_dp, v_dp_scales = _resolve_bwd_tensor(value_in, fwd_pv_mode, bwd_dp_mode, -1)
+          q_dk, q_dk_scales = _resolve_bwd_tensor(q_in, fwd_qk_mode, bwd_dk_mode, -2)
+          k_dq, k_dq_scales = _resolve_bwd_tensor(key_in, fwd_qk_mode, bwd_dq_mode, -2)
+          v_dp, v_dp_scales = _resolve_bwd_tensor(value_in, fwd_pv_mode, bwd_dp_mode, -1)
+      if (
+          sa_q_prescaled_log2e
+          and self.use_base2_exp
+          and model_mode != MODEL_MODE_AUTOREGRESSIVE
+          and fwd_qk_name == "unquantized"
+          and not (use_tokamax_ring or use_usp)
+          and not (indexer_mask is not None and cp_size > 1)
+      ):
+        query = (q_in.astype(jnp.float32) * math.log2(math.e)).astype(q_in.dtype)
 
     quant_base_pspecs = (
         axis_names_q,
@@ -3366,6 +3374,8 @@ class AttentionOp(nnx.Module):
     sa_config = self._create_sa_config(blocks, chunk_q_len, chunk_kv_len, attn_logits_soft_cap)
     if self.config.use_max_logit_estimate > 0:
       sa_config = dataclasses.replace(sa_config, max_logit_const=self.config.use_max_logit_estimate)
+    if bool(getattr(self.config, "sa_q_prescaled_log2e", False)) and self.use_base2_exp:
+      query = (query.astype(jnp.float32) * math.log2(math.e)).astype(query.dtype)
 
     # Mask over the local [halo | chunk] layout: queries start `halo` columns into the KV
     # axis. With load balancing the second chunk's queries are shifted by one more halo.
