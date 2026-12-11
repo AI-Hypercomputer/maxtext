@@ -166,6 +166,18 @@ jobs:
                 "enabled": false,
                 "target": "gcp"
               },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "ISSUE_TITLE",
+                    "ISSUE_BODY",
+                    "PULL_REQUEST_NUMBER",
+                    "REPOSITORY",
+                    "ADDITIONAL_CONTEXT"
+                  ]
+                }
+              },
               "mcpServers": {
                 "github": {
                   "command": "docker",
@@ -192,16 +204,26 @@ jobs:
                 }
               },
               "tools": {
-                "shell": {
-                  "allowEnv": [
-                    "ISSUE_TITLE",
-                    "ISSUE_BODY",
-                    "PULL_REQUEST_NUMBER",
-                    "REPOSITORY",
-                    "ADDITIONAL_CONTEXT"
-                  ],
-                  "allowCommands": ["cat", "echo", "grep", "head", "tail"]
-                }
+                "core": [
+                  "read_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory",
+                  "run_shell_command(cat)",
+                  "run_shell_command(echo)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)"
+                ],
+                "allowed": [
+                  "mcp_github_add_comment_to_pending_review",
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_pull_request_review_write",
+                  "mcp_github_search_code"
+                ]
               }
             }
           # Not named gemini-review: run-gemini-cli copies its own commands,
