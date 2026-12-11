@@ -12,20 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for compound FSDPxEP sharding presets and config validation."""
+"""Unit, HLO, and multi-device tests for compound MoE sharding and strategy presets."""
 
 import os
+import re
 from types import SimpleNamespace
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import jax.numpy as jnp
 from jax.sharding import AbstractMesh
+from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from maxtext.common.common_types import M3_SHARDING_PRESET_ALIASES
 from maxtext.common.common_types import M3_SHARDING_PRESET_DEFAULT_ALIASES
 from maxtext.configs import pyconfig
 from maxtext.m3.configs.config import DeviceConfig
+from maxtext.m3.core import moe as moe_lib
+from maxtext.m3.core.sharding import CPasEP
 from maxtext.m3.core.sharding import DefaultSharding
 from maxtext.m3.core.sharding import EPasCP
 from maxtext.m3.core.sharding import EPasDP
@@ -34,19 +39,41 @@ from maxtext.m3.core.sharding import FSDPxEP_2D
 from maxtext.m3.core.sharding import MESH_AXIS_NAMES
 from maxtext.m3.core.sharding import SHARDING_PRESETS
 from maxtext.m3.core.sharding import ServingSharding
+from maxtext.m3.core.sharding import TPasEP
+from maxtext.m3.core.sharding import TPxEP
 from maxtext.m3.core.sharding import TensorType
+from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.core.sharding import fsdp_x_ep_axes
 from maxtext.m3.core.sharding import sharding_from_config
 from maxtext.m3.core.sharding import sharding_preset_from_name
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
+_ALL_GATHER_OP_RE = re.compile(r"\ball-gather(?:-start)?\(")
+_HLO_SEQ_AG_RE = re.compile(r"dimensions=\{[^}]*\b1\b")
+
+
+def _all_gather_lines(hlo_text: str, *, extra_re: re.Pattern[str] | None = None) -> list[str]:
+  return [
+      ln.strip()
+      for ln in hlo_text.splitlines()
+      if "=" in ln
+      and _ALL_GATHER_OP_RE.search(ln.split("=", 1)[1])
+      and (extra_re is None or extra_re.search(ln.split("=", 1)[1]))
+  ]
+
+
+# ==============================================================================
+# Slice 1: Presets (EPasDP, EPasCP, CPasEP, TPasEP) & Config Validation
+# ==============================================================================
+
 
 class ShardingStrategyPresetsTest(parameterized.TestCase):
-  """Tests FSDPxEP helpers, EPasDP/EPasCP compound modes, config validation, and alias parity."""
+  """Tests compound helpers, core presets, config validation, and alias parity."""
 
   def test_compound_axis_helpers(self):
     self.assertEqual(FSDPxEP, ("fsdp", "expert"))
     self.assertEqual(FSDPxEP_2D, ("fsdp", "fsdp_transpose", "expert"))
+    self.assertEqual(TPxEP, ("expert", "tensor"))
     self.assertEqual(fsdp_x_ep_axes(two_d_fsdp=False), FSDPxEP)
     self.assertEqual(fsdp_x_ep_axes(two_d_fsdp=True), FSDPxEP_2D)
     with jax.sharding.set_mesh(None):
@@ -93,11 +120,68 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
     # Preserves post-#6274 depthwise conv1d rule alongside compound_fsdp_ep.
     self.assertEqual(ep_cp_comp("conv", ("conv_channels",)), P(("fsdp", "fsdp_transpose")))
 
+  def test_cp_as_ep_rules_and_conflict_negative_control(self):
+    s = CPasEP()
+    self.assertEqual(
+        s("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("context", "expert"), ("fsdp", "fsdp_transpose"), ("tensor", "tensor_sequence")),
+    )
+    self.assertEqual(
+        s("gate", ("embed", "mlp")), P(("fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence"))
+    )
+    self.assertEqual(
+        s("act", ("experts", "expert_embed", "expert_mlp"), TensorType.ACTIVATION),
+        P(("context", "expert"), None, ("tensor", "tensor_sequence")),
+    )
+    self.assertEqual(
+        CPasEP(compound_fsdp_ep=True)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("fsdp", "context", "expert"), None, ("tensor", "tensor_sequence")),
+    )
+    self.assertEqual(
+        CPasEP(compound_fsdp_ep=True, muon_friendly=False)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("fsdp", "context", "expert"), "fsdp_transpose", ("tensor", "tensor_sequence")),
+    )
+
+    class _BrokenCPasEP(DefaultSharding):
+
+      def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType):
+        return ("context", "expert") if axis == "experts" else super().map_axis(axis, tensor_name, tensor_type)
+
+    with self.assertRaisesRegex(ValueError, "maps both 'experts' and 'expert_embed' onto mesh axis 'context'"):
+      _BrokenCPasEP()("wi_0", ("experts", "expert_embed", "expert_mlp"))
+
+  def test_tp_as_ep_rules_and_muon_friendly_override(self):
+    self.assertEqual(
+        TPasEP()("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("expert", "tensor"), ("fsdp", "fsdp_transpose", "context"), "tensor_sequence"),
+    )
+    self.assertEqual(
+        TPasEP(muon_friendly=True)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("expert", "tensor"), None, "tensor_sequence"),
+    )
+    self.assertEqual(
+        TPasEP(compound_fsdp_ep=True)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("fsdp", "expert", "tensor"), None, "tensor_sequence"),
+    )
+    # Explicit muon_friendly=False must override compound_fsdp_ep=True default instead of being ignored.
+    self.assertEqual(
+        TPasEP(compound_fsdp_ep=True, muon_friendly=False)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("fsdp", "expert", "tensor"), ("fsdp_transpose", "context"), "tensor_sequence"),
+    )
+    self.assertEqual(
+        TPasEP(compound_fsdp_ep=True, two_d_fsdp=True)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("fsdp", "fsdp_transpose", "expert", "tensor"), None, "tensor_sequence"),
+    )
+
   def test_alias_parity_and_sharding_from_config(self):
+    # Every alias target in common_types resolves cleanly across SHARDING_PRESETS, DeviceConfig, and pyconfig.
     expected_by_canonical = {
         "ep_as_dp": EPasDP(),
         "fsdp_x_ep": EPasDP(compound_fsdp_ep=True),
         "ep_as_cp": EPasCP(),
+        "cp_as_ep": CPasEP(),
+        "tp_as_ep": TPasEP(),
+        "tp_x_ep": TPasEP(),
     }
     self.assertEqual(set(M3_SHARDING_PRESET_ALIASES.values()), set(expected_by_canonical))
     self.assertEqual(set(SHARDING_PRESETS) - {"default"}, set(expected_by_canonical))
@@ -131,6 +215,7 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
     )
     self.assertEqual(sharding_from_config(cfg), EPasDP(compound_fsdp_ep=True))
 
+    # Outside `with mesh:`, 2D FSDP is extracted from config; `default` stays plain unless options are passed.
     with jax.sharding.set_mesh(None):
       self.assertEqual(
           sharding_from_config(SimpleNamespace(ici_fsdp_transpose_parallelism=2, compound_fsdp_ep=True)),
@@ -152,6 +237,7 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
         sharding_from_config(SimpleNamespace(sharding_strategy="experimental", shard_exp_on_fsdp=True)), DefaultSharding()
     )
 
+    # Invalid names, default+compound conflicts, and use_m3_model=False fail closed.
     with self.assertRaisesRegex(ValueError, "Unknown m3 sharding preset"):
       sharding_preset_from_name("not_a_preset")
     with self.assertRaisesRegex(TypeError, "Expected str or None"):
@@ -164,16 +250,207 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
       sharding_preset_from_name(EPasDP(), unknown_flag=True)
     with self.assertRaisesRegex(ValueError, "cannot be combined with sharding_preset='default'"):
       DeviceConfig(sharding_preset="default", compound_fsdp_ep=True)
-    for bad_kw in ({"sharding_preset": "ep_as_dp"}, {"compound_fsdp_ep": True}):
-      with self.assertRaisesRegex(ValueError, "requires use_m3_model=True"):
-        pyconfig.initialize(
-            ["train.py", base_yml],
-            enable_single_controller=True,
-            use_m3_model=False,
-            enable_checkpointing=False,
-            skip_jax_distributed_system=True,
-            **bad_kw,
+    with self.assertRaisesRegex(ValueError, "sharding_preset requires use_m3_model=True"):
+      pyconfig.initialize(
+          ["train.py", base_yml],
+          enable_single_controller=True,
+          use_m3_model=False,
+          sharding_preset="ep_as_dp",
+          enable_checkpointing=False,
+          skip_jax_distributed_system=True,
+      )
+    with self.assertRaisesRegex(ValueError, "compound_fsdp_ep requires use_m3_model=True"):
+      pyconfig.initialize(
+          ["train.py", base_yml],
+          enable_single_controller=True,
+          use_m3_model=False,
+          compound_fsdp_ep=True,
+          enable_checkpointing=False,
+          skip_jax_distributed_system=True,
+      )
+
+
+# ==============================================================================
+# Slice 2: Multi-axis EP Execution in core/moe.py & Sequence-AG-Free HLO
+# ==============================================================================
+
+
+class MoeCompoundPresetExecutionTest(parameterized.TestCase):
+  """Tests 4-CPU shard_map execution, capacity routing, explicit mode, and 0-seq-AG HLO."""
+
+  def setUp(self):
+    """Enforces >= 4 even CPU devices and initializes small MoE inputs."""
+    super().setUp()
+    if jax.device_count() < 4 or jax.device_count() % 2 != 0:
+      self.skipTest(f"Requires >= 4 even devices; found {jax.device_count()}.")
+    self.devices = jax.devices()[:4]
+    self.cfg_moe = SimpleNamespace(
+        num_experts=8,
+        sparse_matmul=True,
+        use_tokamax_gmm=True,
+        use_gmm_v2=True,
+        capacity_factor=-1.0,
+        ragged_buffer_factor=-1.0,
+        use_ragged_sort=False,
+        use_ring_of_experts=False,
+    )
+    self.x = jax.random.normal(jax.random.key(90), (4, 4, 16), dtype=jnp.float32)
+    self.cot = jax.random.normal(jax.random.key(91), self.x.shape, dtype=jnp.float32)
+    logits = jax.random.normal(jax.random.key(92), (4, 4, 8), dtype=jnp.float32)
+    top_vals, self.indices = jax.lax.top_k(jax.nn.softmax(logits, axis=-1), 2)
+    self.weights = top_vals / jnp.sum(top_vals, axis=-1, keepdims=True)
+    self.wi_0 = jax.random.normal(jax.random.key(93), (8, 16, 12), dtype=jnp.float32) * 0.1
+    self.wi_1 = jax.random.normal(jax.random.key(94), (8, 16, 12), dtype=jnp.float32) * 0.1
+    self.wo = jax.random.normal(jax.random.key(95), (8, 12, 16), dtype=jnp.float32) * 0.1
+    self.w_gu = jnp.stack([self.wi_0, self.wi_1], axis=2)
+
+  def test_moe_from_config_compound_presets_fwd_and_bwd_parity(self):
+    def _ref_loss(x_i, w0, w1, w_o):
+      y = moe_lib.DENSE(x_i, self.weights, self.indices, w0, w1, w_o)
+      return jnp.sum(y * self.cot), y
+
+    (_, ref_out), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+        self.x, self.wi_0, self.wi_1, self.wo
+    )
+    cases = (
+        ("ep_as_dp_comp", EPasDP(compound_fsdp_ep=True), {"fsdp": 2, "expert": 2}),
+        ("ep_as_cp_comp", EPasCP(compound_fsdp_ep=True), {"fsdp": 2, "expert": 2}),
+        ("cp_as_ep", CPasEP(), {"context": 2, "expert": 2}),
+        ("cp_as_ep_comp", CPasEP(compound_fsdp_ep=True), {"fsdp": 2, "expert": 2}),
+        ("tp_as_ep", TPasEP(), {"expert": 2, "tensor": 2}),
+        ("tp_as_ep_seq_tp", TPasEP(), {"expert": 2, "tensor_sequence": 2}),
+    )
+    for case_name, preset, ici_axes in cases:
+      with self.subTest(case=case_name):
+        mesh = create_mesh(ici=ici_axes, devices=self.devices)
+        ex = moe_lib.moe_from_config(self.cfg_moe, preset)
+        with jax.set_mesh(mesh):
+          (_, got_out), got_grads = jax.jit(
+              jax.value_and_grad(
+                  lambda x_i, w0, w1, w_o, ex_fn=ex: (
+                      jnp.sum(ex_fn(x_i, self.weights, self.indices, w0, w1, w_o) * self.cot),
+                      ex_fn(x_i, self.weights, self.indices, w0, w1, w_o),
+                  ),
+                  argnums=(0, 1, 2, 3),
+                  has_aux=True,
+              )
+          )(self.x, self.wi_0, self.wi_1, self.wo)
+          got_fused = jax.jit(lambda x_i, gu, dn, ex_fn=ex: ex_fn.fused(x_i, self.weights, self.indices, gu, dn))(
+              self.x, self.w_gu, self.wo
+          )
+        self.assertLess(float(jnp.max(jnp.abs(got_out - ref_out))), 1e-4)
+        self.assertLess(float(jnp.max(jnp.abs(got_fused - ref_out))), 1e-4)
+        for g_got, g_ref in zip(got_grads, ref_grads):
+          self.assertLess(float(jnp.max(jnp.abs(g_got - g_ref))), 1e-4)
+
+    # Negative control: weight perturbation exceeds tolerance and invalid token partitioning fails loudly.
+    bad_fused = moe_lib.DENSE(self.x, self.weights, self.indices, self.wi_0 * 1.1, self.wi_1, self.wo)
+    self.assertGreater(float(jnp.max(jnp.abs(bad_fused - ref_out))), 1e-3)
+    mesh_fsdp_ep = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices)
+    ex_ep_cp = moe_lib.moe_from_config(self.cfg_moe, EPasCP(compound_fsdp_ep=True))
+    with jax.set_mesh(mesh_fsdp_ep), self.assertRaisesRegex(ValueError, "cannot partition disjointly"):
+      jax.jit(ex_ep_cp)(
+          self.x[:3, :3, :], self.weights[:3, :3, :], self.indices[:3, :3, :], self.wi_0, self.wi_1, self.wo
+      )
+
+  def test_compound_ep_capacity_and_explicit_tp_as_ep(self):
+    mesh_comp = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices)
+    for cap_kw in ({"capacity_factor": 0.75}, {"ragged_buffer_factor": 0.75}):
+      cfg_cap = SimpleNamespace(num_experts=8, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, **cap_kw)
+      ex_cap = moe_lib.moe_from_config(cfg_cap, EPasDP(compound_fsdp_ep=True))
+      with jax.set_mesh(mesh_comp):
+        out_cap = jax.jit(
+            lambda x_i, ex_fn=ex_cap: ex_fn(x_i, self.weights, self.indices, self.wi_0, self.wi_1, self.wo)
+        )(self.x)
+      self.assertEqual(out_cap.shape, self.x.shape)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_cap))))
+
+    mesh_exp = create_mesh(ici={"expert": 2, "tensor": 2}, devices=self.devices, explicit=True)
+    ex_exp = moe_lib.moe_from_config(self.cfg_moe, TPasEP(muon_friendly=True))
+    tok_shd = NamedSharding(mesh_exp, P("expert", None, None))
+    w_shd = NamedSharding(mesh_exp, P(("expert", "tensor"), None, None))
+    ref_out = moe_lib.DENSE(self.x, self.weights, self.indices, self.wi_0, self.wi_1, self.wo)
+    with jax.set_mesh(mesh_exp):
+      res_out = jax.jit(lambda x_i, w_i, idx_i, w0, w1, w_o: x_i + ex_exp(x_i, w_i, idx_i, w0, w1, w_o))(
+          jax.device_put(self.x, tok_shd),
+          jax.device_put(self.weights, tok_shd),
+          jax.device_put(self.indices, tok_shd),
+          jax.device_put(self.wi_0, w_shd),
+          jax.device_put(self.wi_1, w_shd),
+          jax.device_put(self.wo, w_shd),
+      )
+    self.assertEqual(res_out.sharding.spec, P("expert", None, None))
+    self.assertLess(float(jnp.max(jnp.abs(res_out - (self.x + ref_out)))), 1e-4)
+
+  def test_sequence_sharded_moe_emits_zero_sequence_all_gathers(self):
+    seq_ag_cases = (
+        (
+            "ep_as_cp",
+            EPasCP(),
+            {"fsdp": 2, "expert": 2},
+            P("fsdp", "expert", None),
+            P("expert", None, None, None),
+            P("expert", None, None),
+            (4, 8, 8),
+            ("fsdp", "expert"),
+        ),
+        (
+            "cp_as_ep",
+            CPasEP(),
+            {"fsdp": 1, "context": 2, "expert": 2},
+            P("expert", "context", None),
+            P(("context", "expert"), None, None, None),
+            P(("context", "expert"), None, None),
+            (4, 8, 8),
+            ("expert", "context"),
+        ),
+        (
+            "tp_as_ep_context",
+            TPasEP(muon_friendly=True),
+            {"context": 2, "tensor": 2},
+            P(None, "context", None),
+            P("tensor", None, None, None),
+            P("tensor", None, None),
+            (2, 6, 8),
+            (None, "context"),
+        ),
+    )
+    for name, preset, ici, tok_spec, gu_spec, dn_spec, shape, expected_prefix in seq_ag_cases:
+      with self.subTest(case=name):
+        mesh = create_mesh(ici=ici, devices=self.devices)
+        ex = moe_lib.moe_from_config(
+            SimpleNamespace(num_experts=4, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True), preset
         )
+        b, s, d = shape
+        x_in = jax.device_put(
+            jax.random.normal(jax.random.key(101), shape, dtype=jnp.float32), NamedSharding(mesh, tok_spec)
+        )
+        w_in = jax.device_put(jnp.full((b, s, 2), 0.5, dtype=jnp.float32), NamedSharding(mesh, tok_spec))
+        i_in = jax.device_put(jnp.zeros((b, s, 2), dtype=jnp.int32), NamedSharding(mesh, tok_spec))
+        gu_in = jax.device_put(
+            jax.random.normal(jax.random.key(102), (4, d, 2, 6), dtype=jnp.float32), NamedSharding(mesh, gu_spec)
+        )
+        dn_in = jax.device_put(
+            jax.random.normal(jax.random.key(103), (4, 6, d), dtype=jnp.float32), NamedSharding(mesh, dn_spec)
+        )
+        with jax.set_mesh(mesh):
+          hlo = jax.jit(ex.fused).lower(x_in, w_in, i_in, gu_in, dn_in).compile().as_text()
+          out = jax.jit(ex.fused)(x_in, w_in, i_in, gu_in, dn_in)
+          bad_ag_hlo = ""
+          if name == "ep_as_cp":
+            bad_ag_hlo = (
+                jax.jit(ex.fused, out_shardings=NamedSharding(mesh, P("fsdp", None, None)))
+                .lower(x_in, w_in, i_in, gu_in, dn_in)
+                .compile()
+                .as_text()
+            )
+        self.assertEmpty(
+            _all_gather_lines(hlo, extra_re=_HLO_SEQ_AG_RE),
+            msg=f"Unexpected sequence all-gather under {name}: {_all_gather_lines(hlo, extra_re=_HLO_SEQ_AG_RE)}",
+        )
+        self.assertEqual(tuple(out.sharding.spec)[:2], expected_prefix)
+        if bad_ag_hlo:
+          self.assertNotEmpty(_all_gather_lines(bad_ag_hlo, extra_re=_HLO_SEQ_AG_RE))
 
 
 if __name__ == "__main__":
