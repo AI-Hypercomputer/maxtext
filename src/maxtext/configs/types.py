@@ -5815,6 +5815,27 @@ class RL(BaseModel):
   )
 
 
+def resolve_max_seq_tokens_per_device_alias(data: Any) -> Any:
+  """Maps deprecated `max_seq_token_per_tpu` to `max_seq_tokens_per_device` with a warning."""
+  if not isinstance(data, dict) or data.get("max_seq_token_per_tpu") is None:
+    return data
+  updated = dict(data)
+  old_val = updated.pop("max_seq_token_per_tpu")
+  new_val = updated.get("max_seq_tokens_per_device")
+  if new_val is not None and new_val != 0 and old_val != 0 and new_val != old_val:
+    raise ValueError(
+        f"Conflicting values for max_seq_tokens_per_device ({new_val!r}) and deprecated alias "
+        f"max_seq_token_per_tpu ({old_val!r}). Use only max_seq_tokens_per_device."
+    )
+  max_logging.warning(
+      "WARNING: `max_seq_token_per_tpu` is deprecated and will be removed in a future release. "
+      "Use `max_seq_tokens_per_device` instead."
+  )
+  if new_val is None or new_val == 0:
+    updated["max_seq_tokens_per_device"] = old_val
+  return updated
+
+
 class RLDataset(BaseModel):
   """Dataset settings for RL training."""
 
@@ -5834,14 +5855,20 @@ class RLDataset(BaseModel):
   train_fraction: float = Field(1.0, gt=0.0, le=1.0, description="Fraction of the dataset to be used for training.")
   train_micro_batch_size: int = Field(-1, description="Micro batch size for training.")
   rollout_micro_batch_size: int = Field(-1, description="Micro batch size for rollout.")
-  max_seq_token_per_tpu: int = Field(
+  max_seq_tokens_per_device: int = Field(
       0,
       ge=0,
       description=(
-          "Token budget per packed training row (Tunix `max_seq_token_per_tpu`). When > 0, rollout sequences are packed "
-          "into rows of this many tokens for the actor/reference passes instead of one padded row per sequence; a maximal "
-          "sequence (max_prefill_predict_length + generation length) must fit in one row. 0 disables packing."
+          "Token budget per packed training row (Tunix `max_seq_tokens_per_device`). When > 0, rollout sequences are "
+          "packed into rows of this many tokens for the actor/reference passes instead of one padded row per sequence; "
+          "a maximal sequence (max_prefill_predict_length + generation length) must fit in one row. 0 disables packing."
       ),
+  )
+  max_seq_token_per_tpu: int | None = Field(
+      None,
+      ge=0,
+      exclude=True,
+      description="Deprecated alias for `max_seq_tokens_per_device`.",
   )
   dataset_processor_path: str = Field(
       "",
@@ -5850,6 +5877,11 @@ class RLDataset(BaseModel):
           "When set, replaces the built-in dataset processor for custom datasets."
       ),
   )
+
+  @model_validator(mode="before")
+  @classmethod
+  def resolve_deprecated_aliases(cls, data: Any) -> Any:
+    return resolve_max_seq_tokens_per_device_alias(data)
 
 
 class RLEvaluation(BaseModel):
@@ -11383,6 +11415,7 @@ class RLConfig(
     """
     if not isinstance(data, dict):
       return data
+    data = resolve_max_seq_tokens_per_device_alias(data)
 
     # Loop over every field declared in RLConfig
     for field_name, field_info in cls.model_fields.items():
@@ -11466,9 +11499,9 @@ class RLConfig(
     # cap = max_target_length) must fit in one packed row. Tunix checks this
     # too, but only in the learner, after the models are already on the
     # accelerators; fail here, before any of that work.
-    if 0 < self.max_seq_token_per_tpu < self.max_target_length:
+    if 0 < self.max_seq_tokens_per_device < self.max_target_length:
       raise ValueError(
-          f"max_seq_token_per_tpu ({self.max_seq_token_per_tpu}) must be at least "
+          f"max_seq_tokens_per_device ({self.max_seq_tokens_per_device}) must be at least "
           f"max_target_length ({self.max_target_length}) when sequence packing is enabled."
       )
     if self.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
@@ -11481,11 +11514,11 @@ class RLConfig(
       MaxTextConfig._validate_tokamax_gdn(  # pylint: disable=protected-access
           self,
           gdn_context_parallel_size,
-          is_packed=bool(self.packing or self.max_seq_token_per_tpu > 0),
+          is_packed=bool(self.packing or self.max_seq_tokens_per_device > 0),
       )
-      if not self.packing and self.max_seq_token_per_tpu > 0:
+      if not self.packing and self.max_seq_tokens_per_device > 0:
         raise ValueError(
-            f"GatedDeltaNet ({self.decoder_block.value}) with max_seq_token_per_tpu > 0 requires packing=True: "
+            f"GatedDeltaNet ({self.decoder_block.value}) with max_seq_tokens_per_device > 0 requires packing=True: "
             "packed rows hold several sequences, and with packing=False GatedDeltaNet ignores their segment IDs "
             "in training."
         )
@@ -11508,7 +11541,7 @@ class RLConfig(
       MaxTextConfig._validate_tokamax_gdn(  # pylint: disable=protected-access
           self,
           1,
-          is_packed=bool(self.packing or self.max_seq_token_per_tpu > 0),
+          is_packed=bool(self.packing or self.max_seq_tokens_per_device > 0),
       )
       if (
           self.gdn_in_proj_kernel_order

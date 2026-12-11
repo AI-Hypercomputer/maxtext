@@ -553,7 +553,7 @@ class TokamaxGdnConfigValidationTest(unittest.TestCase):
               enable_checkpointing=False,
           )
 
-    # Packed (`packing=True` or `RLConfig` `max_seq_token_per_tpu > 0`) accepts (16, 32, 64, 128) and rejects (256, 512).
+    # Packed (`packing=True` or `RLConfig` `max_seq_tokens_per_device > 0`) accepts (16, 32, 64, 128) and rejects (256, 512).
     for decoder_block in ("qwen3_next", "qwen3_5"):
       for valid_packed_cs in (16, 32, 64, 128):
         cfg_pack_ok = _gdn_pyconfig(
@@ -572,7 +572,7 @@ class TokamaxGdnConfigValidationTest(unittest.TestCase):
             packing=True,
             gdn_chunk_size=valid_packed_cs,
             max_target_length=256,
-            max_seq_token_per_tpu=256,
+            max_seq_tokens_per_device=256,
             enable_checkpointing=False,
         )
         self.assertTrue(rl_pack_ok.packing)
@@ -601,7 +601,7 @@ class TokamaxGdnConfigValidationTest(unittest.TestCase):
               packing=False,
               gdn_chunk_size=bad_packed_cs,
               max_target_length=512,
-              max_seq_token_per_tpu=512,
+              max_seq_tokens_per_device=512,
               enable_checkpointing=False,
           )
 
@@ -942,7 +942,7 @@ class TokamaxGdnConfigValidationTest(unittest.TestCase):
           packing=True,
           gdn_chunk_size=128,
           max_target_length=512,
-          max_seq_token_per_tpu=512,
+          max_seq_tokens_per_device=512,
           ici_context_parallelism=4,
           context_parallel_load_balance=False,
           gdn_cp_mode="seq",
