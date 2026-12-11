@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797006506138,
+  "lastUpdate": 1797021534448,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -88291,6 +88291,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Count",
             "value": 428,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Leilei Wu",
+            "username": "uwlei",
+            "email": "lewu@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "c66461c870efd24cea2025ab86cde70f433bf6c7",
+          "message": "Scatter saved top-k indices in Indexer.generate_mask across remat.\n\nUnder rematerialization, exact top-k masking previously saved only a scalar cutoff score and rebuilt the mask from recomputed indexer scores via float comparisons and two prefix sums. Because XLA fusions can shift recomputed scores by 1 ULP, forward and backward could unmask different keys, and the score dependency forced the indexer to recompute in backward even when indexer loss is disabled.\n\nWhen `remat_policy='custom'` saves or offloads `indexer_cutoff_threshold`, checkpoint integer `topk_indices` directly and build the mask with a shared sharding-preserving scatter (`scatter_topk_mask`, also reused by `MLA._reconstruct_indexer_mask` and `Hy4Indexer`). Tagging only the local scatter input keeps the `jax.lax.scan` carry on device under `use_index_share=True` and enables backward indexer dead-code elimination when KD loss is zero. Default `indexer_cutoff_threshold='remat'` configs keep compare-and-cumsum to avoid TPU scatter latency regressions, and raw threshold mode (`indexer_mask_exact_topk=False`) stays unchanged.\n\nTrade-off: setting `indexer_cutoff_threshold` to `device` or `offload` under `remat_policy='custom'` with exact top-k (or `use_index_share=True`) grows the saved residual from `[B, S]` floats to `[B, S, indexer_topk]` `int32` indices, and TensorCore scatter adds TPU step-time overhead compared to `indexer_cutoff_threshold='remat'` or `indexer_mask_exact_topk=False`.\nPiperOrigin-RevId: 1042362010",
+          "timestamp": "2026-12-11T20:25:18Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/c66461c870efd24cea2025ab86cde70f433bf6c7"
+        },
+        "date": 1797021533123,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 227.36999999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 53.242,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 47,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1570.4929999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 149,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 132.47799999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 255.08999999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 120,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1662.926,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 411,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1404.355,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 149,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 383.62800000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 120,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1638.9839999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 448,
             "unit": "count"
           }
         ]
