@@ -464,9 +464,10 @@ def _gmm_fwd(
       out = out.reshape(*out.shape[:2], -1)
 
   del return_rhs, return_lhs, fuse_dlhs_scale, fuse_3d_dlhs_ps  # Only used by gmm() and _gmm_bwd.
+  rhs_res = rhs.without_ste() if isinstance(rhs, quantizations.Fp8SteWeight) else rhs
   return (out, lhs, rhs), (
       lhs,
-      rhs,
+      rhs_res,
       group_sizes,
       group_offset,
       partial_sum,
@@ -689,6 +690,36 @@ def _upstream_tgmm_supports_transpose_out(up_tgmm: Any, fuser: Any = None) -> bo
   return True
 
 
+def _require_upstream_kwargs(names, *fns: Any) -> None:
+  """Raises NotImplementedError unless every upstream Tokamax function in `fns` accepts all keyword `names`."""
+  if missing := sorted({name for fn in fns for name in names if not _fn_accepts_kwarg(fn, name)}):
+    raise NotImplementedError(f"Upstream Tokamax gmm_v2 / gmm_fuser lacks {missing} (requires tokamax > 0.0.18).")
+
+
+def _fp8_rhs_scale(rhs: quantizations.Fp8SteWeight) -> jnp.ndarray:
+  """The `[G, 1, N]` scale of an `Fp8SteWeight` as Tokamax `gmm_v2`'s `[G, 1, 1, N]` float32 `rhs_scale`."""
+  return rhs.scale[:, :, None, :].astype(jnp.float32)
+
+
+def _fp8_rhs_kwargs(rhs: quantizations.Fp8SteWeight) -> dict[str, Any]:
+  """Static upstream Tokamax `gmm_v2` kwargs (incl. `maybe_quantize_lhs`) for an `Fp8SteWeight` rhs."""
+  return {"maybe_quantize_lhs": False, "dequant_rhs_in_vmem": True, "rhs_dequant_dtype": jnp.dtype(rhs.dtype)}
+
+
+def _can_use_rhs_contract_scale(
+    dlhs_transpose: bool,
+    heuristic: bool,
+    tiling: tuple[int, ...],
+    rhs_shape: tuple[int, ...],
+) -> bool:
+  """Returns whether upstream Tokamax `rhs_contract_scale` can dequantize `[G, N, K]` codes in VMEM during DLHS."""
+  if not dlhs_transpose or heuristic:
+    return False
+  tile_k, tile_n = int(tiling[4]), int(tiling[5])
+  size_n, size_k = int(rhs_shape[1]), int(rhs_shape[2])
+  return tile_n % 32 == 0 and tile_k % 128 == 0 and size_n % tile_n == 0 and size_k % tile_k == 0
+
+
 def _upstream_tiles(
     tile_info: gmm_v2.TileSizes,
     up_gmm: Any,
@@ -723,25 +754,27 @@ def _gmm_route(
     k_dim: int | None = None,
     in_fwd: bool = False,
     rhs_buffer_count: int | None = None,
+    upstream_feature: str = "",
 ) -> Literal["fuser", "upstream", "fork"]:
   """Selects the GMM v2 execution backend route.
 
   | Condition                                                        | Route      |
   |------------------------------------------------------------------|------------|
-  | rhs_buffer_count set + 3D lhs, not ps, aligned                   | "fuser"    |
-  | rhs_buffer_count set + other explicit tile_info (non-fwd ps)     | "upstream" |
+  | upstream-only feature + 3D lhs, not ps, aligned                  | "fuser"    |
+  | upstream-only feature + other explicit tile_info (non-fwd ps)    | "upstream" |
   | tail_chunks=True, heuristic tile_info, or forward partial_sum    | "fork"     |
   | 3D lhs, not partial_sum, explicit full_dim or aligned divisor    | "fuser"    |
   | Explicit-tile 2D, 3D out/bwd partial_sum, or unaligned tile_k    | "upstream" |
   """
   del out_is_3d  # Only tail_chunks, heuristic tiling, forward partial_sum, and fuser eligibility affect the route.
-  if rhs_buffer_count is not None:
+  if rhs_buffer_count is not None or upstream_feature:
+    feature_name = upstream_feature or "rhs_buffer_count"
     if tail_chunks or callable(tile_info):
       raise NotImplementedError(
-          "rhs_buffer_count requires explicit tiling and tail_chunks=False on upstream Tokamax gmm_v2."
+          f"{feature_name} requires explicit tiling and tail_chunks=False on upstream Tokamax gmm_v2."
       )
     if has_partial_sum and in_fwd:
-      raise NotImplementedError("rhs_buffer_count is not supported with forward partial_sum on upstream Tokamax gmm_v2.")
+      raise NotImplementedError(f"{feature_name} is not supported with forward partial_sum on upstream Tokamax gmm_v2.")
     if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
       return "fuser"
     return "upstream"
@@ -766,6 +799,8 @@ def _jitted_fused_gmm(
     zero_initialize: bool,
     transpose_rhs: bool,
     rhs_buffer_count: int | None = None,
+    extra_static: tuple[tuple[str, Any], ...] = (),
+    has_rhs_contract_scale: bool = False,
 ):
   """Returns a cached jax.jit-wrapped fused GMM callable so eager calls reuse the JIT cache."""
   del module_ids
@@ -775,6 +810,30 @@ def _jitted_fused_gmm(
       tokamax_gmm_v2,
       rhs_buffer_count=rhs_buffer_count,
   )
+  extra_kwargs = dict(extra_static)
+
+  if has_rhs_contract_scale:
+
+    def _fused_gmm_contract(lhs_arr, rhs_arr, gs, r_scale, g_offset, l_scale, r_contract_scale):
+      assert gmm_fuser is not None
+      return gmm_fuser.gmm_v2_fusible(
+          lhs=lhs_arr.reshape(lhs_arr.shape[0], -1),
+          rhs=rhs_arr,
+          group_sizes=gs,
+          rhs_scale=r_scale,
+          group_offset=g_offset,
+          lhs_scale=l_scale,
+          tile_info=fuser_tiles,
+          vmem_limit_bytes=vmem_limit_bytes,
+          preferred_element_type=out_dtype,
+          maybe_quantize_lhs=maybe_quantize_lhs,
+          zero_initialize=zero_initialize,
+          transpose_rhs=transpose_rhs,
+          rhs_contract_scale=r_contract_scale,
+          **extra_kwargs,
+      )
+
+    return jax.jit(op_fusion.fuse(_fused_gmm_contract))
 
   def _fused_gmm(lhs_arr, rhs_arr, gs, r_scale, g_offset, l_scale):
     assert gmm_fuser is not None
@@ -791,6 +850,7 @@ def _jitted_fused_gmm(
         maybe_quantize_lhs=maybe_quantize_lhs,
         zero_initialize=zero_initialize,
         transpose_rhs=transpose_rhs,
+        **extra_kwargs,
     )
 
   return jax.jit(op_fusion.fuse(_fused_gmm))
@@ -815,8 +875,13 @@ def _call_gmm_v2(
     tail_chunks: bool = False,
     in_fwd: bool = False,
     rhs_buffer_count: int | None = None,
+    upstream_kwargs: dict[str, Any] | None = None,
+    rhs_contract_scale: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
-  """Routes GMM v2 paths (including `rhs_buffer_count` overrides) through upstream Tokamax gmm_fuser / gmm_v2."""
+  """Routes GMM v2 paths (incl. `rhs_buffer_count` and upstream-only kwargs) through upstream Tokamax."""
+  static_kwargs = dict(upstream_kwargs or {})
+  has_rhs_contract_scale = rhs_contract_scale is not None
+  upstream_names = [*sorted(static_kwargs), *(["rhs_contract_scale"] if has_rhs_contract_scale else [])]
   if (fuser := gmm_fuser) is not None and (up_gmm := tokamax_gmm_v2) is not None and (fusion := op_fusion) is not None:
     route = _gmm_route(
         lhs.ndim,
@@ -827,8 +892,10 @@ def _call_gmm_v2(
         k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
         in_fwd=in_fwd,
         rhs_buffer_count=rhs_buffer_count,
+        upstream_feature=", ".join(upstream_names),
     )
     if route == "fuser":
+      _require_upstream_kwargs(upstream_names, getattr(up_gmm, "gmm_v2", None), getattr(fuser, "gmm_v2_fusible", None))
       assert not callable(tile_info)
       fn = _jitted_fused_gmm(
           (id(fuser), id(up_gmm), id(fusion)),
@@ -841,12 +908,20 @@ def _call_gmm_v2(
           bool(zero_initialize),
           bool(transpose_rhs),
           rhs_buffer_count,
+          tuple(sorted(static_kwargs.items())),
+          has_rhs_contract_scale,
       )
-      out = fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset), lhs_scale)
+      if has_rhs_contract_scale:
+        out = fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset), lhs_scale, rhs_contract_scale)
+      else:
+        out = fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset), lhs_scale)
       return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
     if route == "upstream":
+      _require_upstream_kwargs(upstream_names, getattr(up_gmm, "gmm_v2", None))
       assert not callable(tile_info)
       ps_2d = _to_2d(partial_sum) if partial_sum is not None else None
+      if has_rhs_contract_scale:
+        static_kwargs["rhs_contract_scale"] = rhs_contract_scale
       out = up_gmm.gmm_v2(
           lhs=_to_2d(lhs),
           rhs=rhs,
@@ -861,12 +936,12 @@ def _call_gmm_v2(
           maybe_quantize_lhs=maybe_quantize_lhs,
           zero_initialize=zero_initialize,
           transpose_rhs=transpose_rhs,
+          **static_kwargs,
       )
       return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
-  elif rhs_buffer_count is not None:
-    raise NotImplementedError(
-        "rhs_buffer_count requires upstream Tokamax gmm_v2 with TileSizes.rhs_buffer_count (tokamax > 0.0.18)."
-    )
+  elif rhs_buffer_count is not None or upstream_names:
+    feature_name = ", ".join(upstream_names) or "rhs_buffer_count"
+    raise NotImplementedError(f"{feature_name} requires upstream Tokamax gmm_v2 (tokamax > 0.0.18).")
 
   fallback_tiles = gmm_v2.calculate_tiling if callable(tile_info) else tile_info
   return gmm_v2.gmm_v2(
@@ -889,7 +964,7 @@ def _call_gmm_v2(
 
 def _fwd_run_tokamax_v2(
     lhs: jnp.ndarray | qpl.QArray,
-    rhs: jnp.ndarray | qpl.QArray,
+    rhs: jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     preferred_element_type: jnp.dtype,
     tiling: tuple,
@@ -904,8 +979,11 @@ def _fwd_run_tokamax_v2(
   """Executes the Tokamax GMM V2 backend for forward pass OUT = LHS @ RHS."""
   rhs_operand = rhs
   rhs_scale = None
+  fp8_kwargs: dict[str, Any] = {}
 
-  if isinstance(rhs, qpl.QArray):
+  if isinstance(rhs, quantizations.Fp8SteWeight):
+    rhs_operand, rhs_scale, fp8_kwargs = rhs.codes, _fp8_rhs_scale(rhs), _fp8_rhs_kwargs(rhs)
+  elif isinstance(rhs, qpl.QArray):
     rhs_operand = rhs.qvalue
     rhs_scale = _fwd_prepare_rhs_scale(rhs)
 
@@ -923,7 +1001,7 @@ def _fwd_run_tokamax_v2(
   else:
     lhs_operand = lhs
     lhs_scale = _fwd_prepare_lhs_scale(quantization_rule)
-    maybe_quantize_lhs = True
+    maybe_quantize_lhs = fp8_kwargs.pop("maybe_quantize_lhs", True)
 
   if use_gmm_v2_heuristic_tiling:
     fwd_tiling = gmm_v2.calculate_tiling
@@ -945,6 +1023,7 @@ def _fwd_run_tokamax_v2(
       tail_chunks=tail_chunks,
       in_fwd=True,
       rhs_buffer_count=rhs_buffer_count,
+      upstream_kwargs=fp8_kwargs,
   )
 
   # gmm_v2 only rescales output when it quantizes lhs internally; for pre-quantized QArray
@@ -1015,7 +1094,7 @@ def _gmm_bwd(
     transpose_drhs: bool,
     residual: tuple[
         jnp.ndarray | qpl.QArray,
-        jnp.ndarray | qpl.QArray,
+        jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight,
         jnp.ndarray,
         jnp.ndarray | None,
         jnp.ndarray | None,
@@ -1026,14 +1105,14 @@ def _gmm_bwd(
     grad: jnp.ndarray,
 ) -> tuple[
     jnp.ndarray | qpl.QArray,
-    jnp.ndarray | qpl.QArray | None,
+    jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight | None,
     None,
     None,
     jnp.ndarray | None,
     jnp.ndarray | None,
     None,
     None,
-    jnp.ndarray | qpl.QArray | None,
+    jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight | None,
 ]:
   """Backward function for throughput GMM VJP."""
   del rhs_scale_kept_axes, fwd_rhs_buffer_count  # Only used by the forward pass.
@@ -1188,6 +1267,8 @@ def _gmm_bwd(
         zero_point=jnp.zeros_like(residual_rhs.zero_point) if residual_rhs.zero_point is not None else None,
         qtype=residual_rhs.qtype,
     )
+  elif isinstance(residual_rhs, quantizations.Fp8SteWeight) and not transpose_drhs:
+    drhs = residual_rhs.cotangent(drhs)
 
   if transpose_drhs:
     return dlhs, None, None, None, d_existing_out, dpartial_sum, None, None, drhs
@@ -1196,7 +1277,7 @@ def _gmm_bwd(
 
 def _check_tc_unsort_bwd_supported(
     lhs: jnp.ndarray | qpl.QArray,
-    rhs: jnp.ndarray | qpl.QArray,
+    rhs: jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight,
     quantization_rule: qwix.QtRule | None,
     tc_unsort_cfg: TcUnsortCfg,
 ):
@@ -1236,7 +1317,7 @@ def _check_tc_unsort_bwd_supported(
 def _lhs_rhs_share_fixed_scale(
     quantization_rule: qwix.QtRule | None,
     lhs: qpl.QArray,
-    rhs: jnp.ndarray | qpl.QArray,
+    rhs: jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight,
 ) -> bool:
   """True when lhs and rhs carry the same fixed per-tensor scale, so grad * rhs.scale == grad * lhs.scale.
 
@@ -1260,11 +1341,11 @@ def _lhs_rhs_share_fixed_scale(
 def _bwd_prepare_inputs(
     grad: jnp.ndarray,
     lhs: jnp.ndarray | qpl.QArray,
-    rhs: jnp.ndarray | qpl.QArray,
+    rhs: jnp.ndarray | qpl.QArray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     use_gmm_v2: bool,
     quantization_rule: qwix.QtRule | None,
-) -> tuple[jnp.ndarray | qpl.QArray, jnp.ndarray | qpl.QArray, jnp.ndarray, jnp.ndarray]:
+) -> tuple[jnp.ndarray | qpl.QArray, jnp.ndarray | qpl.QArray, jnp.ndarray, jnp.ndarray | quantizations.Fp8SteWeight]:
   """Prepares backward operands."""
 
   # dlhs_dout and drhs_dout can be different when quantization is enabled.
@@ -1348,7 +1429,7 @@ def _bwd_quantize_gradient(
 
 def _compute_dlhs(
     dlhs_dout: jnp.ndarray | qpl.QArray,
-    rhs: jnp.ndarray,
+    rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     group_offset: jnp.ndarray | None,
     lhs_dtype: jax.typing.DTypeLike,
@@ -1372,16 +1453,7 @@ def _compute_dlhs(
   Returns (dlhs, lhs_scale_applied). partial_sum (only set with return_lhs, i.e. tokamax gmm_v2) is
   added to dlhs; lhs_scale_applied tells the caller whether lhs_scale was already folded into dlhs.
   """
-  if use_tokamax_backend and not use_gmm_v2:
-    dlhs = _dlhs_run_tokamax_v1(
-        dlhs_dout,
-        rhs,
-        group_sizes,
-        lhs_dtype,
-        use_manual_quantization,
-    )
-    return dlhs, False
-  elif use_tokamax_backend and use_gmm_v2:
+  if use_tokamax_backend and use_gmm_v2:
     return _dlhs_run_tokamax_v2(
         dlhs_dout,
         rhs,
@@ -1398,9 +1470,18 @@ def _compute_dlhs(
         fuse_3d_dlhs_ps=fuse_3d_dlhs_ps,
         tail_chunks=tail_chunks,
     )
-  else:
-    dlhs = _dlhs_run_megablox(dlhs_dout, rhs, group_sizes, group_offset, lhs_dtype, tiling, interpret, lhs_vma_axes)
+  rhs_arr = rhs.dequantize() if isinstance(rhs, quantizations.Fp8SteWeight) else rhs
+  if use_tokamax_backend and not use_gmm_v2:
+    dlhs = _dlhs_run_tokamax_v1(
+        dlhs_dout,
+        rhs_arr,
+        group_sizes,
+        lhs_dtype,
+        use_manual_quantization,
+    )
     return dlhs, False
+  dlhs = _dlhs_run_megablox(dlhs_dout, rhs_arr, group_sizes, group_offset, lhs_dtype, tiling, interpret, lhs_vma_axes)
+  return dlhs, False
 
 
 def _dlhs_run_tokamax_v1(
@@ -1463,7 +1544,7 @@ def _dlhs_scale_grad_by_rhs_scale(
 
 def _dlhs_run_tokamax_v2(
     dlhs_dout: jnp.ndarray | qpl.QArray,
-    rhs: jnp.ndarray,
+    rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     group_offset: jnp.ndarray | None,
     lhs_dtype: jax.typing.DTypeLike,
@@ -1486,11 +1567,6 @@ def _dlhs_run_tokamax_v2(
   else:
     dlhs_tiling = gmm_v2.TileSizes(tile_m=tiling[3], tile_k=tiling[4], tile_n=tiling[5])
 
-  # DLHS contracts rhs [g, k, n] over n: the kernel either reads it natively (use_dlhs_transpose_rhs) or takes an
-  # explicit rhs^T [g, n, k]. Sub-byte rhs always takes rhs^T, since gmm_v2 rejects transpose_rhs for sub-byte dtypes.
-  kernel_transpose_rhs = use_dlhs_transpose_rhs and jax.dtypes.itemsize_bits(rhs.dtype) >= 8
-  dlhs_rhs = rhs if kernel_transpose_rhs else rhs.swapaxes(1, 2)
-
   # The kernel adds partial_sum after applying its lhs_scale, so partial_sum can only go into the kernel
   # when every scale on dlhs (dlhs_dout.scale and, with partial_sum, the pre-quantized lhs scale) is
   # folded into that per-tensor lhs_scale. Otherwise scale and accumulate after the kernel.
@@ -1506,11 +1582,30 @@ def _dlhs_run_tokamax_v2(
     lhs_scale_applied = lhs_scale is not None
     kernel_partial_sum = partial_sum
 
+  rhs_contract_scale = None
+  if (
+      isinstance(rhs, quantizations.Fp8SteWeight)
+      and not out_is_3d
+      and dlhs_lhs.ndim == 2
+      and not is_qarray_dout
+      and kernel_lhs_scale is None
+      and not tail_chunks
+      and _can_use_rhs_contract_scale(use_dlhs_transpose_rhs, use_gmm_v2_heuristic_tiling, tiling, rhs.codes.shape)
+  ):
+    # Upstream Tokamax dequantizes each [tile_n, tile_k] block of the [G, N, K] codes in VMEM.
+    kernel_transpose_rhs, dlhs_rhs, rhs_contract_scale = True, rhs.codes, rhs.scale
+  else:
+    rhs_arr = rhs.dequantize() if isinstance(rhs, quantizations.Fp8SteWeight) else rhs
+    # DLHS contracts rhs [g, k, n] over n: the kernel either reads it natively (use_dlhs_transpose_rhs) or takes an
+    # explicit rhs^T [g, n, k]. Sub-byte rhs always takes rhs^T, since gmm_v2 rejects transpose_rhs for sub-byte dtypes.
+    kernel_transpose_rhs = use_dlhs_transpose_rhs and jax.dtypes.itemsize_bits(rhs_arr.dtype) >= 8
+    dlhs_rhs = rhs_arr if kernel_transpose_rhs else rhs_arr.swapaxes(1, 2)
+
   dlhs = _call_gmm_v2(
       lhs=dlhs_lhs,
       rhs=dlhs_rhs,
       group_sizes=group_sizes,
-      # rhs scale is already applied to dlhs_lhs
+      # rhs scale is already applied to dlhs_lhs (or passed via rhs_contract_scale for Fp8SteWeight)
       rhs_scale=None,
       partial_sum=kernel_partial_sum,
       tile_info=dlhs_tiling,
@@ -1518,12 +1613,14 @@ def _dlhs_run_tokamax_v2(
       group_offset=group_offset,
       lhs_scale=kernel_lhs_scale,
       transpose_rhs=kernel_transpose_rhs,
-      # Bypass internal quantization if incoming dlhs_dout is already a QArray, or when lhs_scale is a
-      # post-matmul scale rather than a quantization scale.
-      maybe_quantize_lhs=not is_qarray_dout and kernel_lhs_scale is None,
+      # Bypass internal quantization if incoming dlhs_dout is already a QArray, when lhs_scale is a
+      # post-matmul scale rather than a quantization scale, or when dequantizing FP8 weights in VMEM.
+      maybe_quantize_lhs=not is_qarray_dout and kernel_lhs_scale is None and rhs_contract_scale is None,
       zero_initialize=not (fuse_3d_dlhs_ps and out_is_3d and kernel_partial_sum is not None),
       out_is_3d=out_is_3d,
       tail_chunks=tail_chunks,
+      rhs_contract_scale=rhs_contract_scale,
+      upstream_kwargs=None if rhs_contract_scale is None else {"rhs_dequant_dtype": jnp.dtype(rhs.dtype)},
   )
 
   if not can_fuse_scale:
@@ -1965,8 +2062,12 @@ def _jitted_fused_gmm_silu(
     vmem_limit_bytes: int | None,
     out_dtype: jnp.dtype,
     multi_output: bool,
+    extra_static: tuple[tuple[str, Any], ...] | None = None,
 ):
-  """Returns a cached JIT-fused `gmm_v2_fusible` emitting `act` or `(act, gate, up)`."""
+  """Returns a cached JIT-fused `gmm_v2_fusible` emitting `act` or `(act, gate, up)`.
+
+  `extra_static` (upstream gmm_v2 kwargs, see `_fp8_rhs_kwargs`) selects the scaled variant for FP8 operands.
+  """
   del module_ids
   assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
   fuser_tiles = _upstream_tiles(
@@ -1974,6 +2075,37 @@ def _jitted_fused_gmm_silu(
       tokamax_gmm_v2,
       rhs_buffer_count=rhs_buffer_count,
   )
+
+  def _swiglu_epilogue(h_f32):
+    half_n = h_f32.shape[-1] // 2
+    gate_f32, up_f32 = jax.lax.split(h_f32, (half_n, half_n), axis=-1)
+    # Use pure elemental logistic (avoid jax.nn.silu which wraps @jax.jit and fails
+    # block_spec._call_jaxpr_eval_rule in jax <= 0.12.0).
+    sig = jax.lax.logistic(gate_f32)
+    act = (gate_f32 * sig * up_f32).astype(out_dtype)
+    if multi_output:
+      return act, gate_f32.astype(out_dtype), up_f32.astype(out_dtype)
+    return act
+
+  if extra_static is not None:
+
+    def _fused_gmm_silu_scaled(lhs_arr, rhs_arr, gs, g_offset, rhs_scale, lhs_scale):
+      assert gmm_fuser is not None
+      h_f32 = gmm_fuser.gmm_v2_fusible(
+          lhs=lhs_arr,
+          rhs=rhs_arr,
+          group_sizes=gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=lhs_scale,
+          group_offset=g_offset,
+          tile_info=fuser_tiles,
+          vmem_limit_bytes=vmem_limit_bytes,
+          preferred_element_type=jnp.float32,
+          **dict(extra_static),
+      )
+      return _swiglu_epilogue(h_f32)
+
+    return jax.jit(op_fusion.fuse(_fused_gmm_silu_scaled))
 
   def _fused_gmm_silu(lhs_arr, rhs_arr, gs, g_offset):
     assert gmm_fuser is not None
@@ -1987,15 +2119,7 @@ def _jitted_fused_gmm_silu(
         vmem_limit_bytes=vmem_limit_bytes,
         preferred_element_type=jnp.float32,
     )
-    half_n = h_f32.shape[-1] // 2
-    gate_f32, up_f32 = jax.lax.split(h_f32, (half_n, half_n), axis=-1)
-    # Use pure elemental logistic (avoid jax.nn.silu which wraps @jax.jit and fails
-    # block_spec._call_jaxpr_eval_rule in jax <= 0.12.0).
-    sig = jax.lax.logistic(gate_f32)
-    act = (gate_f32 * sig * up_f32).astype(out_dtype)
-    if multi_output:
-      return act, gate_f32.astype(out_dtype), up_f32.astype(out_dtype)
-    return act
+    return _swiglu_epilogue(h_f32)
 
   return jax.jit(op_fusion.fuse(_fused_gmm_silu))
 
@@ -2004,7 +2128,7 @@ def _jitted_fused_gmm_silu(
 def _call_gmm_silu(
     *,
     lhs: jnp.ndarray,
-    rhs: jnp.ndarray,
+    rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     group_offset: jnp.ndarray | None,
     preferred_element_type: jax.typing.DTypeLike,
@@ -2014,24 +2138,31 @@ def _call_gmm_silu(
 ) -> jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
   """Calls upstream Tokamax multi-output `gmm_v2_fusible` for fused SwiGLU."""
   fuser, up_gmm, _, fusion = _require_upstream_multi_output_fuser()
-  two_n = rhs.shape[-1]
+  extra_static = None
+  if isinstance(rhs, quantizations.Fp8SteWeight):
+    fp8_kwargs = _fp8_rhs_kwargs(rhs)
+    _require_upstream_kwargs(fp8_kwargs, getattr(up_gmm, "gmm_v2", None), getattr(fuser, "gmm_v2_fusible", None))
+    extra_static = tuple(sorted(fp8_kwargs.items()))
   fn = _jitted_fused_gmm_silu(
       (id(fuser), id(up_gmm), id(fusion)),
       int(tiling[0]),
       int(tiling[1]),
-      int(two_n),
+      int(rhs.shape[-1]),
       fwd_rhs_buffer_count,
       _tpu_vmem_limit_bytes(),
       jnp.dtype(preferred_element_type),
       bool(multi_output),
+      extra_static,
   )
+  if isinstance(rhs, quantizations.Fp8SteWeight):
+    return fn(lhs, rhs.codes, group_sizes, _group_offset_1d(group_offset), _fp8_rhs_scale(rhs), None)
   return fn(lhs, rhs, group_sizes, _group_offset_1d(group_offset))
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(4, 5, 6, 7, 8))
 def _gmm_silu_vjp(
     lhs: jnp.ndarray,
-    rhs: jnp.ndarray,
+    rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     group_offset: jnp.ndarray | None,
     preferred_element_type: jnp.dtype,
@@ -2085,7 +2216,8 @@ def _gmm_silu_fwd(
   )
   assert isinstance(res_out, tuple)
   act, gate, up = res_out
-  residual = (lhs, rhs, group_sizes, group_offset, gate, up)
+  rhs_res = rhs.without_ste() if isinstance(rhs, quantizations.Fp8SteWeight) else rhs
+  residual = (lhs, rhs_res, group_sizes, group_offset, gate, up)
   if return_pre_act:
     return (act, gate, up), residual
   return act, residual
@@ -2097,9 +2229,16 @@ def _gmm_silu_bwd(
     fwd_rhs_buffer_count: int | None,
     return_pre_act: bool,
     use_dlhs_transpose_rhs: bool,
-    residual: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray | None, jnp.ndarray, jnp.ndarray],
+    residual: tuple[
+        jnp.ndarray,
+        jnp.ndarray | quantizations.Fp8SteWeight,
+        jnp.ndarray,
+        jnp.ndarray | None,
+        jnp.ndarray,
+        jnp.ndarray,
+    ],
     grad: Any,
-) -> tuple[jnp.ndarray | None, jnp.ndarray | None, None, None]:
+) -> tuple[jnp.ndarray | None, jnp.ndarray | quantizations.Fp8SteWeight | None, None, None]:
   """Backward pass for `_gmm_silu_vjp` (supports `symbolic_zeros=True`)."""
   del fwd_rhs_buffer_count
   lhs, rhs, group_sizes, group_offset, gate, up = residual
@@ -2152,6 +2291,8 @@ def _gmm_silu_bwd(
       tiling,
       use_gmm_v2_heuristic_tiling=False,
   )
+  if isinstance(rhs, quantizations.Fp8SteWeight):
+    drhs = rhs.cotangent(drhs)
   return dlhs, drhs, None, None
 
 
@@ -2160,7 +2301,7 @@ _gmm_silu_vjp.defvjp(_gmm_silu_fwd, _gmm_silu_bwd, symbolic_zeros=True)
 
 def gmm_silu(
     lhs: jnp.ndarray,
-    rhs: jnp.ndarray,
+    rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     preferred_element_type: jax.typing.DTypeLike = jnp.bfloat16,
     tiling: tuple[int, ...] = (128, 128, 128) * 3,
@@ -2173,7 +2314,7 @@ def gmm_silu(
 
   Args:
     lhs: Routed token activations `[M, K]`.
-    rhs: Contiguous prefused expert weights `[G, K, 2*N]` (`[gate | up]`).
+    rhs: Contiguous prefused expert weights `[G, K, 2*N]` (`[gate | up]`) or an `Fp8SteWeight` carrier.
     group_sizes: Per-expert token counts `[num_total_groups]`.
     preferred_element_type: Output element dtype for `act` (and `gate`, `up`).
     tiling: 9-tuple `(fwd_m, fwd_k, fwd_n, dlhs_m, dlhs_k, dlhs_n, drhs_m, drhs_k, drhs_n)`.
@@ -2224,11 +2365,83 @@ def _jitted_fused_gmm_dswiglu_dlhs(
     out_dtype: jnp.dtype,
     transpose_rhs: bool,
     has_row_scale: bool,
+    has_rhs_contract_scale: bool = False,
+    rhs_dequant_dtype: jnp.dtype | None = None,
 ):
   """Returns a cached JIT-fused `gmm_v2_fusible` for `wo` DLHS + dSwiGLU (+ optional router dot)."""
   del module_ids
   assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
   fuser_tiles = tokamax_gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m)
+
+  def _epilogue_with_scale(u_f32, gate_arr, up_arr, rs_128_arr):
+    g_f32 = gate_arr.astype(jnp.float32)
+    up_f32 = up_arr.astype(jnp.float32)
+    sig = jax.lax.logistic(g_f32)
+    silu_g = g_f32 * sig
+    # Match the quantized/rounded `act` used in forward while avoiding an HBM read of `act`.
+    act_f32 = (silu_g * up_f32).astype(out_dtype).astype(jnp.float32)
+    # Router-weight grad: dot[i] = <u[i], act[i]> = <dout[i], act[i] @ wo[g]>.
+    # Emit as 128-lane-aligned [M, 128] f32 to satisfy gmm_fuser's lane constraint.
+    dot_1d = jax.lax.reduce_sum(u_f32 * act_f32, (1,))
+    dot_2d = jax.lax.broadcast_in_dim(dot_1d, (u_f32.shape[0], 128), (0,))
+    # `rs_128_arr` holds `[row_scale, 0, ..., 0]` (128-lane aligned); sum over lanes is IEEE-754 bit-exact.
+    rs_1d = jax.lax.reduce_sum(rs_128_arr, (1,))
+    da_f32 = u_f32 * jax.lax.broadcast_in_dim(rs_1d, u_f32.shape, (0,))
+    dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
+    dgate = (da_f32 * up_f32 * dsilu).astype(out_dtype)
+    dup = (da_f32 * silu_g).astype(out_dtype)
+    return dgate, dup, dot_2d
+
+  def _epilogue_no_scale(u_f32, gate_arr, up_arr):
+    g_f32 = gate_arr.astype(jnp.float32)
+    up_f32 = up_arr.astype(jnp.float32)
+    sig = jax.lax.logistic(g_f32)
+    silu_g = g_f32 * sig
+    dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
+    dgate = (u_f32 * up_f32 * dsilu).astype(out_dtype)
+    dup = (u_f32 * silu_g).astype(out_dtype)
+    return dgate, dup
+
+  if has_rhs_contract_scale:
+    if has_row_scale:
+
+      def _fused_dlhs_contract_with_scale(dout_arr, wo_codes, wo_cscale, gate_arr, up_arr, rs_128_arr, gs, g_offset):
+        assert gmm_fuser is not None
+        u_f32 = gmm_fuser.gmm_v2_fusible(
+            lhs=dout_arr,
+            rhs=wo_codes,
+            group_sizes=gs,
+            group_offset=g_offset,
+            tile_info=fuser_tiles,
+            vmem_limit_bytes=vmem_limit_bytes,
+            preferred_element_type=jnp.float32,
+            maybe_quantize_lhs=False,
+            transpose_rhs=transpose_rhs,
+            rhs_contract_scale=wo_cscale,
+            rhs_dequant_dtype=rhs_dequant_dtype,
+        )
+        return _epilogue_with_scale(u_f32, gate_arr, up_arr, rs_128_arr)
+
+      return jax.jit(op_fusion.fuse(_fused_dlhs_contract_with_scale))
+
+    def _fused_dlhs_contract(dout_arr, wo_codes, wo_cscale, gate_arr, up_arr, gs, g_offset):
+      assert gmm_fuser is not None
+      u_f32 = gmm_fuser.gmm_v2_fusible(
+          lhs=dout_arr,
+          rhs=wo_codes,
+          group_sizes=gs,
+          group_offset=g_offset,
+          tile_info=fuser_tiles,
+          vmem_limit_bytes=vmem_limit_bytes,
+          preferred_element_type=jnp.float32,
+          maybe_quantize_lhs=False,
+          transpose_rhs=transpose_rhs,
+          rhs_contract_scale=wo_cscale,
+          rhs_dequant_dtype=rhs_dequant_dtype,
+      )
+      return _epilogue_no_scale(u_f32, gate_arr, up_arr)
+
+    return jax.jit(op_fusion.fuse(_fused_dlhs_contract))
 
   if has_row_scale:
 
@@ -2244,23 +2457,7 @@ def _jitted_fused_gmm_dswiglu_dlhs(
           preferred_element_type=jnp.float32,
           transpose_rhs=transpose_rhs,
       )
-      g_f32 = gate_arr.astype(jnp.float32)
-      up_f32 = up_arr.astype(jnp.float32)
-      sig = jax.lax.logistic(g_f32)
-      silu_g = g_f32 * sig
-      # Match the quantized/rounded `act` used in forward while avoiding an HBM read of `act`.
-      act_f32 = (silu_g * up_f32).astype(out_dtype).astype(jnp.float32)
-      # Router-weight grad: dot[i] = <u[i], act[i]> = <dout[i], act[i] @ wo[g]>.
-      # Emit as 128-lane-aligned [M, 128] f32 to satisfy gmm_fuser's lane constraint.
-      dot_1d = jax.lax.reduce_sum(u_f32 * act_f32, (1,))
-      dot_2d = jax.lax.broadcast_in_dim(dot_1d, (u_f32.shape[0], 128), (0,))
-      # `rs_128_arr` holds `[row_scale, 0, ..., 0]` (128-lane aligned); sum over lanes is IEEE-754 bit-exact.
-      rs_1d = jax.lax.reduce_sum(rs_128_arr, (1,))
-      da_f32 = u_f32 * jax.lax.broadcast_in_dim(rs_1d, u_f32.shape, (0,))
-      dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
-      dgate = (da_f32 * up_f32 * dsilu).astype(out_dtype)
-      dup = (da_f32 * silu_g).astype(out_dtype)
-      return dgate, dup, dot_2d
+      return _epilogue_with_scale(u_f32, gate_arr, up_arr, rs_128_arr)
 
     return jax.jit(op_fusion.fuse(_fused_dlhs_with_scale))
 
@@ -2276,14 +2473,7 @@ def _jitted_fused_gmm_dswiglu_dlhs(
         preferred_element_type=jnp.float32,
         transpose_rhs=transpose_rhs,
     )
-    g_f32 = gate_arr.astype(jnp.float32)
-    up_f32 = up_arr.astype(jnp.float32)
-    sig = jax.lax.logistic(g_f32)
-    silu_g = g_f32 * sig
-    dsilu = sig * (1.0 + g_f32 * (1.0 - sig))
-    dgate = (u_f32 * up_f32 * dsilu).astype(out_dtype)
-    dup = (u_f32 * silu_g).astype(out_dtype)
-    return dgate, dup
+    return _epilogue_no_scale(u_f32, gate_arr, up_arr)
 
   return jax.jit(op_fusion.fuse(_fused_dlhs))
 
@@ -2294,7 +2484,7 @@ def gmm_dswiglu_bwd(
     act: jnp.ndarray,
     gate: jnp.ndarray,
     up: jnp.ndarray,
-    wo: jnp.ndarray,
+    wo: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     *,
     group_offset: jnp.ndarray | None = None,
@@ -2303,7 +2493,7 @@ def gmm_dswiglu_bwd(
     row_scale: jnp.ndarray | None = None,
     use_dlhs_transpose_rhs: bool = False,
     transpose_drhs: bool = False,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray | None, jnp.ndarray]:
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray | None, jnp.ndarray | quantizations.Fp8SteWeight]:
   """Fused `wo` backward: DLHS + dSwiGLU (+ optional router-weight dot) + DRHS TGMM.
 
   Computes `u = dout @ wo^T` inside `gmm_v2_fusible` with a multi-output epilogue returning
@@ -2328,9 +2518,22 @@ def gmm_dswiglu_bwd(
     raise ValueError(f"gmm_dswiglu_bwd requires dlhs tile_n >= mlp_dim ({mlp_dim}), got {tiling[5]}.")
 
   out_dtype = jnp.dtype(preferred_element_type)
-  kernel_transpose_rhs = bool(use_dlhs_transpose_rhs) and jax.dtypes.itemsize_bits(wo.dtype) >= 8
-  dlhs_rhs = wo if kernel_transpose_rhs else wo.swapaxes(1, 2)
+  rhs_contract_scale = None
+  if isinstance(wo, quantizations.Fp8SteWeight) and _can_use_rhs_contract_scale(
+      use_dlhs_transpose_rhs, False, (*tiling[:5], mlp_dim, *tiling[6:]), wo.codes.shape
+  ):
+    _require_upstream_kwargs(
+        ("rhs_contract_scale", "rhs_dequant_dtype"),
+        getattr(up_gmm, "gmm_v2", None),
+        getattr(fuser, "gmm_v2_fusible", None),
+    )
+    kernel_transpose_rhs, dlhs_rhs, rhs_contract_scale = True, wo.codes, wo.scale
+  else:
+    wo_dense = wo.dequantize() if isinstance(wo, quantizations.Fp8SteWeight) else wo
+    kernel_transpose_rhs = bool(use_dlhs_transpose_rhs) and jax.dtypes.itemsize_bits(wo_dense.dtype) >= 8
+    dlhs_rhs = wo_dense if kernel_transpose_rhs else wo_dense.swapaxes(1, 2)
   go_1d = _group_offset_1d(group_offset)
+  has_contract = rhs_contract_scale is not None
   fn = _jitted_fused_gmm_dswiglu_dlhs(
       (id(fuser), id(up_gmm), id(fusion)),
       int(tiling[3]),
@@ -2340,18 +2543,26 @@ def gmm_dswiglu_bwd(
       out_dtype,
       kernel_transpose_rhs,
       row_scale is not None,
+      has_contract,
+      jnp.dtype(wo.dtype) if has_contract else None,
   )
   if row_scale is not None:
     rs_128 = jnp.pad(row_scale[:, None].astype(jnp.float32), ((0, 0), (0, 127)))
-    dgate, dup, dot_2d = fn(dout, dlhs_rhs, gate, up, rs_128, group_sizes, go_1d)
+    if has_contract:
+      dgate, dup, dot_2d = fn(dout, dlhs_rhs, rhs_contract_scale, gate, up, rs_128, group_sizes, go_1d)
+    else:
+      dgate, dup, dot_2d = fn(dout, dlhs_rhs, gate, up, rs_128, group_sizes, go_1d)
     dot: jnp.ndarray | None = dot_2d[:, 0]
     act_for_drhs = (act.astype(jnp.float32) * row_scale[:, None].astype(jnp.float32)).astype(act.dtype)
   else:
-    dgate, dup = fn(dout, dlhs_rhs, gate, up, group_sizes, go_1d)
+    if has_contract:
+      dgate, dup = fn(dout, dlhs_rhs, rhs_contract_scale, gate, up, group_sizes, go_1d)
+    else:
+      dgate, dup = fn(dout, dlhs_rhs, gate, up, group_sizes, go_1d)
     dot = None
     act_for_drhs = act
 
-  dwo = _drhs_run_tokamax_v2(
+  dwo: Any = _drhs_run_tokamax_v2(
       dout,
       act_for_drhs,
       group_sizes,
@@ -2362,13 +2573,15 @@ def gmm_dswiglu_bwd(
       use_gmm_v2_heuristic_tiling=False,
       transpose_out=transpose_drhs,
   )
+  if isinstance(wo, quantizations.Fp8SteWeight) and not transpose_drhs:
+    dwo = wo.cotangent(dwo)
   return dgate, dup, dot, dwo
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9, 10))
 def _gmm_dswiglu_vjp(
     act: jnp.ndarray,
-    wo: jnp.ndarray,
+    wo: jnp.ndarray | quantizations.Fp8SteWeight,
     gate: jnp.ndarray,
     up: jnp.ndarray,
     group_sizes: jnp.ndarray,
@@ -2423,7 +2636,8 @@ def _gmm_dswiglu_fwd(
       use_dlhs_transpose_rhs,
       transpose_drhs,
   )
-  return out, (act, wo, gate, up, group_sizes, group_offset)
+  wo_res = wo.without_ste() if isinstance(wo, quantizations.Fp8SteWeight) else wo
+  return out, (act, wo_res, gate, up, group_sizes, group_offset)
 
 
 def _gmm_dswiglu_bwd(
@@ -2431,11 +2645,18 @@ def _gmm_dswiglu_bwd(
     tiling: tuple[int, ...],
     use_dlhs_transpose_rhs: bool,
     transpose_drhs: bool,
-    residual: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray | None],
+    residual: tuple[
+        jnp.ndarray,
+        jnp.ndarray | quantizations.Fp8SteWeight,
+        jnp.ndarray,
+        jnp.ndarray,
+        jnp.ndarray,
+        jnp.ndarray | None,
+    ],
     grad: Any,
 ) -> tuple[
     None,
-    jnp.ndarray | None,
+    jnp.ndarray | quantizations.Fp8SteWeight | None,
     jnp.ndarray | None,
     jnp.ndarray | None,
     None,
@@ -2471,7 +2692,7 @@ _gmm_dswiglu_vjp.defvjp(_gmm_dswiglu_fwd, _gmm_dswiglu_bwd, symbolic_zeros=True)
 
 def gmm_dswiglu(
     act: jnp.ndarray,
-    wo: jnp.ndarray,
+    wo: jnp.ndarray | quantizations.Fp8SteWeight,
     gate: jnp.ndarray,
     up: jnp.ndarray,
     group_sizes: jnp.ndarray,
@@ -2489,7 +2710,7 @@ def gmm_dswiglu(
 
   Args:
     act: Routed SwiGLU activations `[M, mlp]`.
-    wo: Expert down-projection weights `[G, mlp, emb]`.
+    wo: Expert down-projection weights `[G, mlp, emb]` or an `Fp8SteWeight` carrier.
     gate: Pre-activation gate tensor `[M, mlp]` from `gmm_silu(..., return_pre_act=True)`.
     up: Pre-activation up tensor `[M, mlp]` from `gmm_silu(..., return_pre_act=True)`.
     group_sizes: Per-expert token counts `[num_total_groups]`.

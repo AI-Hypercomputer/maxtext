@@ -327,6 +327,10 @@ moe_fake_quant_dtype: "bf16"
 # Legacy aliases of moe_quant_dtype: "fp8" and moe_fake_quant_dtype: "fp8".
 fp8_moe: false
 fp8_moe_fake_quant: false
+# fp8_moe_fake_quant inside the layer scan, bit-identical to off: off | absmax | gather8 | gather8_vmem. absmax: compute
+# every routed-expert weight's absmax once for the layer stack. gather8: also all-gather the fp8 codes and dequantize
+# after the gather. gather8_vmem: dequantize the gathered codes in VMEM inside Tokamax GMM v2 instead.
+moe_fp8_fake_quant_hoist: "off"
 # K-dimension block size for MoE weight quantization scales; null keeps per-channel scales.
 moe_weight_block_size: null
 # false: routed experts keep their activations unquantized in the fused MoE kernel (W8A16 / W4A16 with

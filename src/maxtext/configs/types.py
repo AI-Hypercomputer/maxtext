@@ -1573,6 +1573,18 @@ class MoEGeneral(BaseModel):
   )
   fp8_moe: bool = Field(False, description="Alias of moe_quant_dtype='fp8'.")
   fp8_moe_fake_quant: bool = Field(False, description="Alias of moe_fake_quant_dtype='fp8'.")
+  moe_fp8_fake_quant_hoist: Literal["off", "absmax", "gather8", "gather8_vmem"] = Field(
+      "off",
+      description=(
+          "fp8_moe_fake_quant inside the decoder's layer scan, bit-identical to 'off'. 'absmax': compute every"
+          " routed-expert weight's per-channel absmax once for the layer stack (one FSDP max all-reduce instead of"
+          " one per layer and pass). 'gather8': also all-gather the float8_e4m3fn codes instead of the bf16"
+          " fake-quantized weights. 'gather8_vmem': also dequantize the gathered codes in VMEM inside Tokamax GMM v2."
+      ),
+  )
+  _off_for_false_fp8_fake_quant_hoist = field_validator("moe_fp8_fake_quant_hoist", mode="before")(
+      lambda v: "off" if v is False else v  # YAML and the command line read a bare `off` as False.
+  )
   _default_moe_quant_dtypes = field_validator("moe_quant_dtype", "moe_fake_quant_dtype", mode="before")(
       _moe_quant_dtype_or_bf16
   )
@@ -7202,6 +7214,74 @@ def _expert_mlp_dim_shards(config: Any, rules: Any = None) -> int | None:
   return shards
 
 
+def _validate_fp8_fake_quant_hoist(config: Any) -> None:
+  """Validates `moe_fp8_fake_quant_hoist` across MaxTextConfig and RLConfig."""
+  mode = config.moe_fp8_fake_quant_hoist
+  if mode == "off":
+    return
+  requirements: list[tuple[bool, str]] = [
+      (config.fp8_moe_fake_quant, "fp8_moe_fake_quant=True (or moe_fake_quant_dtype='fp8')"),
+      # The absmax is hoisted out of the decoder's main layer scan only.
+      (config.scan_layers, "scan_layers=True"),
+      (
+          config.ici_pipeline_parallelism == 1 and config.dcn_pipeline_parallelism == 1,
+          "no pipeline parallelism",
+      ),
+      (
+          config.attention not in ("vllm_rpa", "vllm_batched_rpa", "vllm_batched_rpa_long_ctx"),
+          "a training attention (not vllm_rpa*)",
+      ),
+      (not config.parameter_memory_host_offload, "parameter_memory_host_offload=False"),
+      (not config.moe_flat_fsdp_weights, "moe_flat_fsdp_weights=False"),
+      (not config.prefetch_fsdp_weights, "prefetch_fsdp_weights=False"),
+      (not config.moe_fold_expert_scale_into_wo, "moe_fold_expert_scale_into_wo=False"),
+      (not config.enable_batch_split, "enable_batch_split=False"),
+      (not config.use_batch_split_schedule, "use_batch_split_schedule=False"),
+  ]
+  if mode in ("gather8", "gather8_vmem"):
+    requirements += [
+        (config.sparse_matmul, "sparse_matmul=True"),
+        (not config.moe_fsdp_use_two_stage_all_gather, "moe_fsdp_use_two_stage_all_gather=False"),
+        (
+            not (config.shard_exp_on_fsdp or config.use_2d_fsdp_sharding or config.shard_embed_moe_on_fsdp),
+            "the default expert-weight sharding (shard_exp_on_fsdp, use_2d_fsdp_sharding, shard_embed_moe_on_fsdp off)",
+        ),
+        (not config.moe_wo_fsdp_on_mlp, "moe_wo_fsdp_on_mlp=False"),
+        (
+            not (
+                config.moe_pin_sparse_core_all_gathers
+                or (
+                    config.moe_pin_sparse_core_fsdp_all_gathers
+                    and not config.moe_pin_sparse_core_fsdp_all_gathers_fwd_only
+                )
+            ),
+            "no SparseCore-pinned expert-weight gathers in the backward (fwd_only pinning is fine)",
+        ),
+        (not config.gather_scanned_kernels_once, "gather_scanned_kernels_once=False"),
+        (not config.te_moe_block, "te_moe_block=False"),
+        (not config.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+        (config.expert_replicas_per_device == 0, "expert_replicas_per_device=0"),
+    ]
+  if mode == "gather8_vmem":
+    # hardware='cpu' falls back to 'gather8' (bit-identical) since its jax.lax.ragged_dot path takes dense weights.
+    requirements += [
+        (config.hardware not in ("gpu", "gpu_multiprocess"), "TPU or CPU hardware (Tokamax GMM v2)"),
+        (config.use_tokamax_gmm and config.use_gmm_v2, "use_tokamax_gmm=True and use_gmm_v2=True"),
+        (not config.use_gmm_v2_heuristic_tiling, "use_gmm_v2_heuristic_tiling=False"),
+        (not config.moe_gmm_v2_tail_chunks, "moe_gmm_v2_tail_chunks=False"),
+        (config.num_moe_emb_chunks == 0, "num_moe_emb_chunks=0"),
+        (not config.use_te_grouped_gemm, "use_te_grouped_gemm=False"),
+        (
+            not config.quantization and not config.use_qwix_quantization,
+            "unquantized MoE (quantization='' and use_qwix_quantization=False)",
+        ),
+        (not config.moe_tc_ragged_3d_gmm, "moe_tc_ragged_3d_gmm=False"),
+        (not config.moe_tc_ragged_3d_dispatch, "moe_tc_ragged_3d_dispatch=False"),
+        (not config.moe_accumulate_chunk_wgrad, "moe_accumulate_chunk_wgrad=False"),
+    ]
+  _reject_unless(f"moe_fp8_fake_quant_hoist={mode!r}", requirements)
+
+
 def _validate_moe_gmm_fusion_mode(config: Any) -> None:
   """Validates `moe_gmm_fusion_mode` prerequisites across MaxTextConfig and RLConfig."""
   mode = config.moe_gmm_fusion_mode
@@ -11402,6 +11482,7 @@ class MaxTextConfig(
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
     self.validate_scan_remat_prevent_cse(self)
+    _validate_fp8_fake_quant_hoist(self)
     _validate_moe_gmm_fusion_mode(self)
     return self
 
@@ -11970,5 +12051,6 @@ class RLConfig(
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
     MaxTextConfig.validate_scan_remat_prevent_cse(self)
+    _validate_fp8_fake_quant_hoist(self)
     _validate_moe_gmm_fusion_mode(self)
     return self
