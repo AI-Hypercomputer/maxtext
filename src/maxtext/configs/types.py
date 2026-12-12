@@ -36,6 +36,8 @@ from maxtext.common.common_types import (
     CustomRule,
     DEEPSEEK_V3_ROUTING_MODEL_PREFIXES,
     DecoderBlockType,
+    M3_SHARDING_PRESET_DEFAULT_ALIASES,
+    validate_m3_sharding_preset_name,
     FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION,
     ReorderStrategy,
     ShardMode,
@@ -3355,23 +3357,25 @@ class HardwareAndMesh(BaseModel):
   shard_mode: ShardMode = Field("auto", description="can be either auto or explicit")
   sharding_preset: str = Field(
       "",
-      description="Optional m3 sharding preset name (e.g. ep_as_cp).",
+      description="Optional m3 sharding preset name (e.g. ep_as_dp, ep_as_cp, fsdp_x_ep).",
+  )
+  compound_fsdp_ep: bool = Field(
+      False,
+      description="Shard m3 routed-expert weights across compound FSDP x EP axes with expert_embed unsharded.",
   )
 
   @model_validator(mode="after")
   def validate_m3_sharding_preset(self) -> "HardwareAndMesh":
-    """Validates `sharding_preset` names and requires `use_m3_model=True` for non-default presets."""
-    # Kept inline without importing maxtext.m3.core.sharding to satisfy downstream Bazel strict_deps.
-    valid_presets = {"", "default", "default_sharding", "ep_as_cp", "epascp"}
-    raw_preset = "" if self.sharding_preset is None else str(self.sharding_preset).strip().lower().replace("-", "_")
-    if raw_preset not in valid_presets:
-      raise ValueError(f"Unknown m3 sharding preset {self.sharding_preset!r}.")
-    if (
-        hasattr(self, "use_m3_model")
-        and not bool(self.use_m3_model)
-        and raw_preset not in ("", "default", "default_sharding")
-    ):
-      raise ValueError("sharding_preset requires use_m3_model=True.")
+    """Validates `sharding_preset` and `compound_fsdp_ep` against `use_m3_model=True`."""
+    raw_preset = validate_m3_sharding_preset_name(
+        self.sharding_preset,
+        compound_fsdp_ep=bool(self.compound_fsdp_ep),
+    )
+    if hasattr(self, "use_m3_model") and not bool(self.use_m3_model):
+      if raw_preset not in M3_SHARDING_PRESET_DEFAULT_ALIASES:
+        raise ValueError("sharding_preset requires use_m3_model=True.")
+      if bool(self.compound_fsdp_ep):
+        raise ValueError("compound_fsdp_ep requires use_m3_model=True.")
     return self
 
   inhomogeneous_layer_cycle_interval: int = Field(1, description="The interval of repeated inhomogeneous layer patterns.")
