@@ -141,6 +141,13 @@ def _gather_repeat_permute_rows_bwd(
 _gather_repeat_permute_rows.defvjp(_gather_repeat_permute_rows_fwd, _gather_repeat_permute_rows_bwd)
 
 
+def _tag_disp_ep(arr: jax.Array, disp_ep_tags: tuple[str, ...]) -> jax.Array:
+  """Applies each configured post-dispatch checkpoint tag in `disp_ep_tags`."""
+  for tag in disp_ep_tags:
+    arr = checkpoint_name(arr, tag)
+  return arr
+
+
 def _matmul_precision(dtype: Any) -> jax.lax.Precision:
   """Returns single-pass MXU `DEFAULT` for `bfloat16` and `HIGHEST` otherwise."""
   if jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16):
@@ -372,6 +379,7 @@ class MoEExecutor:
   dropless_buffer_factor: float = -1.0
   use_ragged_sort: bool = False
   length: MeshAxes = None
+  disp_ep_tags: tuple[str, ...] = ("moe_disp_ep",)
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1187,15 +1195,16 @@ def _dense_separate(
     safe_idx = jnp.where(slot_valid, flat_idx, 0)
     cap = max(1, int(math.ceil((num_tokens * top_k / num_experts) * capacity_factor)))
     slot_valid = _truncate_slots_by_capacity(safe_idx, slot_valid, num_experts=num_experts, expert_cap=cap)
+    slot_valid = checkpoint_name(slot_valid.astype(jnp.int32), "moe_routing") != 0
     eff_indices = jnp.reshape(jnp.where(slot_valid, safe_idx, -1), indices.shape)
     eff_weights = jnp.reshape(jnp.where(slot_valid, jnp.reshape(weights, (-1,)), 0), weights.shape)
   else:
     eff_indices = indices
     eff_weights = weights
-  table = combine_weights(eff_weights, eff_indices, num_experts)
+  table = checkpoint_name(combine_weights(eff_weights, eff_indices, num_experts), "moe_routing")
   prec = _matmul_precision(x.dtype)
-  gate = jnp.einsum("bse,neh->bsnh", x, wi_0, precision=prec)
-  up = jnp.einsum("bse,neh->bsnh", x, wi_1, precision=prec)
+  gate = checkpoint_name(jnp.einsum("bse,neh->bsnh", x, wi_0, precision=prec), "moe_gate_up")
+  up = checkpoint_name(jnp.einsum("bse,neh->bsnh", x, wi_1, precision=prec), "moe_gate_up")
   hidden = _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype)
   weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(wo.dtype)
   return jnp.einsum("bsnh,nhe->bse", weighted_hidden, wo, precision=prec, preferred_element_type=_COMBINE_DTYPE)
@@ -1224,14 +1233,15 @@ def _dense_fused(
       safe_idx = jnp.where(slot_valid, flat_idx, 0)
       cap = max(1, int(math.ceil((num_tokens * top_k / num_experts) * capacity_factor)))
       slot_valid = _truncate_slots_by_capacity(safe_idx, slot_valid, num_experts=num_experts, expert_cap=cap)
+      slot_valid = checkpoint_name(slot_valid.astype(jnp.int32), "moe_routing") != 0
       eff_indices = jnp.reshape(jnp.where(slot_valid, safe_idx, -1), indices.shape)
       eff_weights = jnp.reshape(jnp.where(slot_valid, jnp.reshape(weights, (-1,)), 0), weights.shape)
     else:
       eff_indices = indices
       eff_weights = weights
-    table = combine_weights(eff_weights, eff_indices, num_experts)
+    table = checkpoint_name(combine_weights(eff_weights, eff_indices, num_experts), "moe_routing")
     prec = _matmul_precision(x.dtype)
-    gu = jnp.einsum("bse,negh->bsngh", x, gate_up_proj, precision=prec)
+    gu = checkpoint_name(jnp.einsum("bse,negh->bsngh", x, gate_up_proj, precision=prec), "moe_gate_up")
     hidden = _apply_gated_activation(
         gu[..., 0, :], gu[..., 1, :], activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype
     )
@@ -1266,7 +1276,7 @@ def _run_local_expert_mlp(
   """Runs gate/up + activation + down grouped matmuls on sorted rows."""
   if fused:
     w_gu, w_dn = projections
-    gate_up = matmul_fn(sorted_x, w_gu, group_sizes)
+    gate_up = checkpoint_name(matmul_fn(sorted_x, w_gu, group_sizes), "moe_gate_up")
     gate, up = jnp.split(gate_up, 2, axis=-1)
     hidden = _apply_gated_activation(
         gate,
@@ -1278,8 +1288,8 @@ def _run_local_expert_mlp(
     return matmul_fn(hidden, w_dn, group_sizes, preferred_element_type=out_dtype)
 
   wi_0, wi_1, wo = projections
-  gate = matmul_fn(sorted_x, wi_0, group_sizes)
-  up = matmul_fn(sorted_x, wi_1, group_sizes)
+  gate = checkpoint_name(matmul_fn(sorted_x, wi_0, group_sizes), "moe_gate_up")
+  up = checkpoint_name(matmul_fn(sorted_x, wi_1, group_sizes), "moe_gate_up")
   hidden = _apply_gated_activation(
       gate,
       up,
@@ -1328,11 +1338,16 @@ def _grouped_unsharded(
   if executor.ragged_buffer_factor > 0.0:
     buf_cap = max(1, int(math.ceil(num_slots * executor.ragged_buffer_factor)))
     slot_valid = _truncate_slots_by_buffer(safe_idx, slot_valid, num_experts=num_experts, buf_cap=buf_cap)
+  if executor.capacity_factor > 0.0 or executor.ragged_buffer_factor > 0.0:
+    slot_valid = checkpoint_name(slot_valid.astype(jnp.int32), "moe_routing") != 0
 
   sort_key = jnp.where(slot_valid, safe_idx, num_experts)
-  perm = jnp.argsort(sort_key, stable=True)
-  inv_perm = jnp.argsort(perm)
-  group_sizes = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32)
+  perm = checkpoint_name(jnp.argsort(sort_key, stable=True), "moe_routing")
+  inv_perm = checkpoint_name(jnp.argsort(perm), "moe_routing")
+  group_sizes = checkpoint_name(
+      jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32),
+      "moe_routing",
+  )
   valid_count = jnp.sum(group_sizes)
 
   sorted_x = permute_ragged_rows(
@@ -1345,6 +1360,7 @@ def _grouped_unsharded(
       is_tpu=is_tpu,
   )
   sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
+  sorted_x = _tag_disp_ep(sorted_x, executor.disp_ep_tags)
 
   matmul_fn = functools.partial(grouped_matmul, backend=backend, is_tpu=is_tpu)
   expert_out = _run_local_expert_mlp(
@@ -1357,8 +1373,11 @@ def _grouped_unsharded(
       swiglu_limit=swiglu_limit,
       out_dtype=_COMBINE_DTYPE,
   )
-  unsorted_out = unpermute_ragged_rows(
-      expert_out, inv_perm, num_slots, perm=perm, use_ragged_sort=executor.use_ragged_sort, is_tpu=is_tpu
+  unsorted_out = checkpoint_name(
+      unpermute_ragged_rows(
+          expert_out, inv_perm, num_slots, perm=perm, use_ragged_sort=executor.use_ragged_sort, is_tpu=is_tpu
+      ).astype(x.dtype),
+      "moe_routed_slots",
   )
   eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
   safe_out = jnp.where(slot_valid[:, None], unsorted_out.astype(_COMBINE_DTYPE), 0.0)
@@ -1587,11 +1606,16 @@ def _sharded_grouped(
       if executor.ragged_buffer_factor > 0.0:
         buf_cap = max(1, int(math.ceil(num_slots * executor.ragged_buffer_factor)))
         slot_valid = _truncate_slots_by_buffer(safe_idx, slot_valid, num_experts=num_experts, buf_cap=buf_cap)
+      if executor.capacity_factor > 0.0 or executor.ragged_buffer_factor > 0.0:
+        slot_valid = checkpoint_name(slot_valid.astype(jnp.int32), "moe_routing") != 0
 
       sort_key = jnp.where(slot_valid, safe_idx, num_experts)
-      perm = jnp.argsort(sort_key, stable=True)
-      inv_perm = jnp.argsort(perm)
-      group_sizes = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32)
+      perm = checkpoint_name(jnp.argsort(sort_key, stable=True), "moe_routing")
+      inv_perm = checkpoint_name(jnp.argsort(perm), "moe_routing")
+      group_sizes = checkpoint_name(
+          jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(jnp.int32),
+          "moe_routing",
+      )
       valid_count = jnp.sum(group_sizes)
 
       if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, flat_x.dtype):
@@ -1602,6 +1626,7 @@ def _sharded_grouped(
       else:
         sorted_x = _gather_repeat_permute_rows(flat_x, perm, inv_perm, top_k)
         sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
+      sorted_x = _tag_disp_ep(sorted_x, executor.disp_ep_tags)
 
       expert_out = _run_local_expert_mlp(
           sorted_x,
@@ -1620,6 +1645,7 @@ def _sharded_grouped(
         unsorted_out = ragged_sort.a2a_ragged_unsort(expert_out, inv_perm, num_slots)
       else:
         unsorted_out = _permute_rows(expert_out, inv_perm, perm)
+      unsorted_out = checkpoint_name(unsorted_out.astype(x.dtype), "moe_routed_slots")
 
       eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
       safe_out = jnp.where(slot_valid[:, None], unsorted_out.astype(_COMBINE_DTYPE), 0.0)
@@ -1672,25 +1698,31 @@ def _sharded_grouped(
         leftover_valid = jnp.zeros_like(r_valid)
         any_overflow = jnp.bool_(False)
 
+      if executor.capacity_factor > 0.0 or clamp_to_buf:
+        round_valid = checkpoint_name(round_valid.astype(jnp.int32), "moe_routing") != 0
+
       send_key = jnp.where(round_valid, s_idx, num_experts)
-      send_perm = jnp.argsort(send_key, stable=True)
-      inv_send_perm = jnp.argsort(send_perm)
+      send_perm = checkpoint_name(jnp.argsort(send_key, stable=True), "moe_routing")
+      inv_send_perm = checkpoint_name(jnp.argsort(send_perm), "moe_routing")
       send_x = _gather_repeat_permute_rows(flat_x_in, send_perm, inv_send_perm, top_k)
 
-      counts_matrix = jnp.sum(jnp.reshape(round_exp_counts, (ep_size, ep_size, e_loc)), axis=2)
+      counts_matrix = checkpoint_name(
+          jnp.sum(jnp.reshape(round_exp_counts, (ep_size, ep_size, e_loc)), axis=2),
+          "moe_routing",
+      )
       recv_x = _ep_ragged_exchange(send_x, buf_len, counts_matrix, ep_id, ep_axis, is_tpu=is_tpu)
 
       recv_exp_by_src = jax.lax.dynamic_slice_in_dim(round_exp_counts, ep_id * e_loc, e_loc, axis=1)
-      local_group_sizes = jnp.sum(recv_exp_by_src, axis=0)
+      local_group_sizes = checkpoint_name(jnp.sum(recv_exp_by_src, axis=0), "moe_routing")
+      recv_valid_end = jnp.sum(local_group_sizes)
       chunk_sizes = jnp.reshape(recv_exp_by_src, (ep_size * e_loc,))
       chunk_ends = jnp.cumsum(chunk_sizes)
-      recv_valid_end = chunk_ends[-1]
       row_idx = jnp.arange(buf_len, dtype=jnp.int32)
       chunk_idx = jnp.searchsorted(chunk_ends, row_idx, side="right")
       recv_local_exp = jnp.where(row_idx < recv_valid_end, chunk_idx % e_loc, e_loc)
 
-      local_perm = jnp.argsort(recv_local_exp, stable=True)
-      inv_local_perm = jnp.argsort(local_perm)
+      local_perm = checkpoint_name(jnp.argsort(recv_local_exp, stable=True), "moe_routing")
+      inv_local_perm = checkpoint_name(jnp.argsort(local_perm), "moe_routing")
 
       if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(buf_len, d_dim, recv_x.dtype):
         from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
@@ -1699,6 +1731,7 @@ def _sharded_grouped(
       else:
         sorted_recv_x = _permute_rows(recv_x, local_perm, inv_local_perm)
         sorted_recv_x = jnp.where((row_idx < recv_valid_end)[:, None], sorted_recv_x, 0)
+      sorted_recv_x = _tag_disp_ep(sorted_recv_x, executor.disp_ep_tags)
 
       expert_out = _run_local_expert_mlp(
           sorted_recv_x,
@@ -1721,7 +1754,9 @@ def _sharded_grouped(
       returned_sorted_slots = _ep_ragged_exchange(
           recv_unsorted, n_slots_in, counts_matrix.T, ep_id, ep_axis, is_tpu=is_tpu
       )
-      unsorted_slots = _permute_rows(returned_sorted_slots, inv_send_perm, send_perm)
+      unsorted_slots = checkpoint_name(
+          _permute_rows(returned_sorted_slots, inv_send_perm, send_perm).astype(x.dtype), "moe_routed_slots"
+      )
       safe_slots = jnp.where(round_valid[:, None], unsorted_slots.astype(_COMBINE_DTYPE), 0.0)
       return safe_slots, leftover_valid, any_overflow
 

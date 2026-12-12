@@ -540,6 +540,8 @@ def flash_block_sparse_attention(
       lpos_k_in: jax.Array,
   ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     out, lse = _fwd_impl(q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in)
+    out = checkpoint_name(out, "context")
+    lse = checkpoint_name(lse, "context")
     return out, (q_in, k_in, v_in, pmask, seg_q_in, lpos_q_in, seg_k_in, lpos_k_in, out, lse)
 
   def _bwd(
