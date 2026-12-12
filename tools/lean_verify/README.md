@@ -69,6 +69,7 @@ From there, drive the stages with an AI coding agent using `.agents/skills/lean-
 - `gates/` — programmatic anti-cheating gates (blindness, citations, hygiene, schema, premise audit, coverage, matrix).
 - `checkers/mutants.py` — broken-copy mutation checker.
 - `tools/replay.py`, `tools/kernel_replay.py` — frozen Lean vs. real PyTorch/JAX and Pallas CPU-interpret execution replay.
+- `tools/compare_harness.py`, `tools/fetch_weights.py`, `tools/catching_test_template.py`, `tools/make_report.py`, `tools/permalinks.py` — numeric impact measurement, catching-test template, and `REPORT.md` generation.
 - `lib/` — core helpers and pinned git source loader.
 - `skill/templates/lean/` — Lean 4 math/tensor foundations, `ReplayCore.lean`, and MLP demo.
 - `docs/METHOD.md` — full verification methodology read by every agent role.
