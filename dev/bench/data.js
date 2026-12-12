@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797036137162,
+  "lastUpdate": 1797050378680,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -88510,6 +88510,108 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1660.994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 453,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Surbhi Jain",
+            "username": "SurbhiJainUSC",
+            "email": "sjsurbhi@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "a9a6885191aee3e607e61c8cd94c9a5a469e20d2",
+          "message": "Move Glm5Sharding and validate_no_packing next to the GLM-5.3-Flash model.\n\nFirst step toward deleting `m3/configs/glm5_3_flash_config.py`; no behavior change.\n\n* `Glm5Sharding` and `validate_no_packing` move unchanged from\n  `m3/configs/glm5_3_flash_config.py` to\n  `m3/models/glm5_3_flash/modeling_glm5_3_flash.py`, following the m3\n  one-file-per-model layout. The config module no longer imports `jax` or\n  `m3.core.sharding`, so `m3/configs` stays cheap to import.\n* `validate_no_packing` is kept (not removed): it checks the actual\n  `decoder_segment_ids` data on the host, which the `Glm5Config(packing=True)`\n  flag check does not cover, and it is about to be wired into\n  `compute_glm5_loss` as the entry guard against packed batches.\n* `m3/models/glm5_3_flash/__init__.py` no longer re-exports either name.\n  `conformance_spec.py` and the GLM-5 unit and integration tests import both\n  from `modeling_glm5_3_flash`.\n* Docstrings: `m3/configs/__init__.py` and the `glm5_config.py` TODO.\n\nPiperOrigin-RevId: 1042609733",
+          "timestamp": "2026-12-12T01:49:44Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/a9a6885191aee3e607e61c8cd94c9a5a469e20d2"
+        },
+        "date": 1797050377910,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 221.15899999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 50.23100000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 47,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1577.3949999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 149,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 133.26299999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 259.081,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 120,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1426.15,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 149,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 383.19199999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 120,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1661.7569999999996,
             "unit": "sec"
           },
           {
