@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797064521856,
+  "lastUpdate": 1797079237438,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -88724,6 +88724,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1658.4129999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 453,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "ee7337f560cd4230231f50ef98381635a9e3ac04",
+          "message": "Support expert parallelism (EP > 1) with Ring-of-Experts in moe_use_fused_gmm3d.\n\nPreviously, `moe_use_fused_gmm3d` was restricted to `expert_parallelism == 1` and `use_ring_of_experts=False`. This change enables the fused 3D-layout GMMv2 expert path under Ring-of-Experts (`EP > 1`) with windowed TensorCore ragged routing (`use_ragged_sort=True`, `moe_tc_ragged_sort=True`, `moe_tc_window_routing=True`):\n\n- **`moe_fused_gmm3d.py`:** Add `fused_moe_experts_ep` (`_prepare_ep`, `_fused_moe_experts_ep_vjp`, `_ep_fwd`, `_ep_bwd`) which quantizes local 3D tokens before the EP all-gather, runs the fused 3D GMMv2 forward/backward on local experts with `RaggedGatherReduceMetadata` support and `valid_count`, and reduce-scatters `dx` over the EP axis.\n- **`ragged_sort_tc.py`:** Add `skip_gather=False` to `ring_ragged_sort_tc` (using `topk_indices_local.shape[0]` for `num_tokens_local`) so the ROE routing path can skip materializing the sorted token buffer when `fused_moe_experts_ep` gathers tokens in-kernel.\n- **`moe.py` & `types.py`:** Allow `moe_use_fused_gmm3d=True` with `use_ring_of_experts=True` and `expert_parallelism > 1` when `use_ragged_sort=True`, `moe_tc_ragged_sort=True`, and `moe_tc_window_routing=True`; wire `fused_moe_experts_ep` + EP combine `psum_scatter` in `fused_gmm3d_experts`.\n- **`tests/unit/moe_fused_gmm3d_test.py`:** Add `test_ring_of_experts_ep_fused_gmm3d_parity_and_validation` verifying end-to-end `RoutedMoE` forward & gradient parity (`y`, `dx`, `dwi`, `dwo`, `dgate`) under `EP=2, FSDP=2` in both `float32` and `fp8_full`, plus config validation for missing `moe_tc_window_routing`.\n\nPiperOrigin-RevId: 1042822566",
+          "timestamp": "2026-12-12T09:17:27Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/ee7337f560cd4230231f50ef98381635a9e3ac04"
+        },
+        "date": 1797079236321,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 219.12499999999991,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 51.00100000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 47,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1596.3900000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 149,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 133.7579999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 14,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 256.89,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 120,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1682.0789999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 416,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1416.607,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 149,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 385.447,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 120,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1666.161,
             "unit": "sec"
           },
           {
