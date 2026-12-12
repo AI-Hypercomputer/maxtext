@@ -10257,15 +10257,19 @@ class MaxTextConfig(
     if self.moe_use_direct_token_gather and self.use_gather_mosaic_kernel:
       raise ValueError("`moe_use_direct_token_gather=True` currently requires `use_gather_mosaic_kernel=False`.")
     if self.moe_use_fused_gmm3d:
+      ep_size = self.ici_expert_parallelism * self.dcn_expert_parallelism
       fused_gmm3d_requirements = {
           "sparse_matmul=True": self.sparse_matmul,
           "use_tokamax_gmm=True": self.use_tokamax_gmm,
-          "expert_parallelism == 1": self.ici_expert_parallelism * self.dcn_expert_parallelism == 1,
+          (
+              "expert_parallelism > 1 (with use_ring_of_experts=True)"
+              if self.use_ring_of_experts
+              else "expert_parallelism == 1"
+          ): (ep_size > 1 if self.use_ring_of_experts else ep_size == 1),
           "tensor_parallelism == 1": self.ici_tensor_parallelism * self.dcn_tensor_parallelism == 1,
           "moe_flat_fsdp_weights=True": self.moe_flat_fsdp_weights,
           "mlp_bias=False": not self.mlp_bias,
           "prefuse_moe_weights=False": not self.prefuse_moe_weights,
-          "use_ring_of_experts=False": not self.use_ring_of_experts,
           "num_moe_emb_chunks <= 0": self.num_moe_emb_chunks <= 0,
           "num_moe_token_chunks <= 1": self.num_moe_token_chunks <= 1,
           "use_te_grouped_gemm=False": not self.use_te_grouped_gemm,
@@ -10277,6 +10281,21 @@ class MaxTextConfig(
           "use_batch_split_schedule=False": not self.use_batch_split_schedule,
           "no weight sparsity": not (self.weight_sparsity_n and self.weight_sparsity_m),
       }
+      if self.use_ring_of_experts:
+        fused_gmm3d_requirements.update(
+            {
+                "use_ragged_sort=True": self.use_ragged_sort,
+                "moe_tc_ragged_sort=True": self.moe_tc_ragged_sort,
+                "moe_tc_window_routing=True": self.moe_tc_window_routing,
+                "moe_fused_gmm3d_gmm_combine=True": self.moe_fused_gmm3d_gmm_combine,
+                "moe_dropless_fallback=None": self.moe_dropless_fallback is None,
+                "0 < ragged_buffer_factor < ep_size": 0 < self.ragged_buffer_factor < ep_size,
+            }
+        )
+        if self.eval_interval > 0:
+          fused_gmm3d_requirements["0 < eval_ragged_buffer_factor < ep_size (when eval_interval > 0)"] = (
+              0 < self.eval_ragged_buffer_factor < ep_size
+          )
       unmet = [name for name, ok in fused_gmm3d_requirements.items() if not ok]
       if unmet:
         raise ValueError(f"moe_use_fused_gmm3d=True requires: {', '.join(unmet)}.")
