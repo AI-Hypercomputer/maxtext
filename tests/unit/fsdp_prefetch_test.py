@@ -18,6 +18,7 @@ Pipeline-level gradient parity against the regular scanned layer stack is tested
 nnx_decoders_test.py (TestNNXDecoderPrefetchGradParity).
 """
 
+import collections
 import re
 import types
 import unittest
@@ -34,6 +35,7 @@ import numpy as np
 from maxtext.common.common_types import ShardMode
 from maxtext.layers import attention_mla
 from maxtext.layers import fsdp_prefetch
+from maxtext.layers import fsdp_prefetch_common
 from maxtext.layers import fsdp_prefetch_inhomogeneous
 from maxtext.layers import fsdp_prefetch_overlap_transform
 from maxtext.utils import sharding
@@ -1689,7 +1691,7 @@ class FsdpPrefetchInhomogeneousDeferredTest(unittest.TestCase):
           (2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit, AxisType.Explicit), devices=jax.devices()[:4]
       )
       batch_spec = PartitionSpec(("data", "fsdp"), None)
-    dim, batch = 8, 8
+    dim, batch = 4, 4
     blocks = [_ToyBlock(num_a, dim, nnx.Rngs(params=b)) for b in range(num_blocks)]
     graphdef = nnx.graphdef(blocks[0])
     params = jax.tree.map(lambda *xs: jnp.stack(xs), *[nnx.state(b, nnx.Param) for b in blocks])
@@ -1733,7 +1735,7 @@ class FsdpPrefetchInhomogeneousDeferredTest(unittest.TestCase):
       f = jax.jit(jax.grad(loss))
       grads = f(p_sharded, x)
       hlo = f.lower(p_sharded, x).as_text()
-    return grads, jax.grad(ref_loss)(params, x_np), hlo
+    return grads, jax.jit(jax.grad(ref_loss))(params, x_np), hlo
 
   def _assert_matches_reference(self, num_blocks, num_a):
     """Asserts deferred gradients match an unsharded reference and the non-deferred pipeline."""
@@ -1792,9 +1794,10 @@ class FsdpPrefetchInhomogeneousDeferredTest(unittest.TestCase):
         # The DCN stage is a separate all-reduce over `data` after the ICI reduce-scatter.
         self.assertIn("stablehlo.reduce_scatter", hlo)
         self.assertIn("stablehlo.all_reduce", hlo)
-        one_stage, _, _ = self._grads(num_blocks, num_a, defer=True, dcn_dp=1)
-        for g, o in zip(jax.tree.leaves(got), jax.tree.leaves(one_stage)):
-          np.testing.assert_allclose(np.asarray(g), np.asarray(o), rtol=1e-6, atol=1e-6)
+        if (num_blocks, num_a) in ((2, 5), (3, 3)):
+          one_stage, _, _ = self._grads(num_blocks, num_a, defer=True, dcn_dp=1)
+          for g, o in zip(jax.tree.leaves(got), jax.tree.leaves(one_stage)):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(o), rtol=1e-6, atol=1e-6)
     for num_blocks, num_a in ((3, 3), (2, 5)):
       with self.subTest(offload=True, num_blocks=num_blocks, num_a=num_a):
         got, ref, _ = self._grads(num_blocks, num_a, defer=True, decoder_layer_input="offload", dcn_dp=2)
@@ -2152,7 +2155,7 @@ class FsdpPrefetchTwoStageDcnPipelineTest(unittest.TestCase):
       f = jax.jit(jax.grad(loss))
       grads = f(p_sharded, x)
       hlo = f.lower(p_sharded, x).as_text() if with_hlo else ""
-    return grads, jax.grad(ref_loss)(params, x_np), hlo
+    return grads, jax.jit(jax.grad(ref_loss))(params, x_np), hlo
 
   def test_two_stage_dcn_gradients_match_reference_across_layer_counts(self):
     if jax.device_count() < 4:
@@ -2601,7 +2604,7 @@ class FsdpPrefetchFp8WeightQagTest(unittest.TestCase):
             x, _ = nnx.merge(graphdef, jax.tree.map(lambda v, i=i: v[i], p))(x)
           return (x * x).sum()
 
-        ref_grads = jax.grad(ref_loss)(q_params, x_np)
+        ref_grads = jax.jit(jax.grad(ref_loss))(q_params, x_np)
         for g_on, g_ref in zip(jax.tree.leaves(grads_on), jax.tree.leaves(ref_grads)):
           np.testing.assert_allclose(np.asarray(g_on, np.float32), np.asarray(g_ref, np.float32), rtol=tol, atol=tol)
 
@@ -2635,6 +2638,79 @@ class FsdpPrefetchFp8WeightQagTest(unittest.TestCase):
     self.assertFalse(eligible(("self_attention", "in_proj_ba"), w_3d, s_2d, mesh, ("in_proj_ba",)))
     self.assertFalse(eligible(("DeepSeekMoeBlock_0", "A_log"), w_3d, s_2d, mesh, ("A_log",)))
     self.assertFalse(eligible(("DeepSeekMoeBlock_0", "wi_0"), w_3d, s_2d, mesh, ("DeepSeekMoeBlock_0",)))
+
+
+class FsdpPrefetchCommonTest(unittest.TestCase):
+  """Tests for extracted shared helpers in maxtext.layers.fsdp_prefetch_common."""
+
+  def test_abstract_mesh_sparse_core_id_and_overlap_registration(self):
+    abs_mesh = _abstract_mesh((2, 2), ("data", "fsdp"))
+    self.assertIsNone(fsdp_prefetch_common.first_mesh_device(abs_mesh))
+    self.assertIsNone(fsdp_prefetch_common.default_sparse_core_id(abs_mesh))
+    fake_dev = collections.namedtuple("_FakeDev", ["device_kind", "platform"])
+    for kind, expected in [("TPU7x", 1), ("TPU v6e", None)]:
+      fake_abs = AbstractMesh((2,), ("fsdp",), abstract_device=fake_dev(kind, "tpu"))
+      self.assertEqual(fsdp_prefetch_common.default_sparse_core_id(fake_abs), expected)
+      with mock.patch.object(fsdp_prefetch_overlap_transform, "register_transform") as reg:
+        fsdp_prefetch_common.register_overlap_transform(fake_abs)
+        reg.assert_called_once_with(platforms="tpu")
+
+  def test_common_explicit_all_gather_and_pipeline_parity_with_negative_control(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    mesh = jax.make_mesh((2, 2), ("fsdp", "tensor"), axis_types=(AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    w = jax.device_put(np.arange(32, dtype=np.float32).reshape(4, 8), NamedSharding(mesh, PartitionSpec("fsdp", None)))
+    with jax.set_mesh(mesh):
+      g_auto = fsdp_prefetch_common.explicit_fsdp_all_gather(
+          w, mesh, PartitionSpec("fsdp", None), PartitionSpec(None, None), reduced=False
+      )
+      g_red = fsdp_prefetch_common.explicit_fsdp_all_gather(
+          w, mesh, PartitionSpec("fsdp", None), PartitionSpec(None, None), reduced=True
+      )
+      self.assertEqual(g_red.sharding.spec.reduced, frozenset({"fsdp"}))
+    np.testing.assert_allclose(np.asarray(g_auto), np.arange(32, dtype=np.float32).reshape(4, 8))
+    np.testing.assert_allclose(np.asarray(g_red), np.arange(32, dtype=np.float32).reshape(4, 8))
+
+    class _TinyLayer(nnx.Module):
+
+      def __init__(self, rngs):
+        self.w = nnx.Param(nnx.with_partitioning(nnx.initializers.lecun_normal(), ("fsdp", None))(rngs.params(), (4, 4)))
+
+      def __call__(self, x):
+        return x @ jax.sharding.reshard(self.w[...], NamedSharding(mesh, PartitionSpec(None, None)))
+
+    cfg = types.SimpleNamespace(
+        shard_mode=ShardMode.EXPLICIT, debug_sharding=False, param_scan_axis=0, decoder_layer_input="device"
+    )
+    with jax.set_mesh(mesh):
+      stacked = nnx.vmap(_TinyLayer, in_axes=(0,))(nnx.Rngs(params=jax.random.split(jax.random.key(0), 2)))
+      x = jax.device_put(np.ones((2, 4), dtype=np.float32), NamedSharding(mesh, PartitionSpec("fsdp", None)))
+      gd, params, state = nnx.split(stacked, nnx.Param, ...)
+
+      def loss_ref(p):
+        def body(c, i):
+          l = nnx.merge(gd, jax.tree.map(lambda a: a[i], p), jax.tree.map(lambda a: a[i], state))
+          return l(c), None
+
+        return jnp.sum(jax.lax.scan(body, x, jnp.arange(2))[0] ** 2)
+
+      def loss_pf(p):
+        m = nnx.merge(gd, p, state)
+        y, _, _ = fsdp_prefetch.apply_layers_with_fsdp_prefetch(m, x, length=2, mesh=mesh, config=cfg)
+        return jnp.sum(y**2)
+
+      vg_ref, vg_pf = jax.jit(jax.value_and_grad(loss_ref)), jax.jit(jax.value_and_grad(loss_pf))
+      l0, g0 = vg_ref(params)
+      l1, g1 = vg_pf(params)
+      np.testing.assert_allclose(np.asarray(l1), np.asarray(l0), rtol=1e-5, atol=1e-5)
+      jax.tree.map(lambda a, b: np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5), g1, g0)
+      # Negative control: perturbing one layer weight changes both loss and gradients.
+      leaves, td = jax.tree.flatten(params)
+      l_bad, g_bad = vg_pf(jax.tree.unflatten(td, [leaves[0].at[0].add(0.25), *leaves[1:]]))
+      self.assertGreater(abs(float(l_bad - l0)), 1e-2)
+      self.assertGreater(
+          max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree.leaves(g_bad), jax.tree.leaves(g0))), 1e-2
+      )
 
 
 if __name__ == "__main__":

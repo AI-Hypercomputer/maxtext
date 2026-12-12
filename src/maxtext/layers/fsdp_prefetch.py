@@ -39,31 +39,12 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from maxtext.common import common_types
 from maxtext.common.common_types import ShardMode
+from maxtext.layers import fsdp_prefetch_common
 from maxtext.layers import quantizations
 from maxtext.utils import max_logging, maxtext_utils_nnx, sharding
 
 
-def _on_sparse_core(fn, core_id, x=None):
-  """Runs `fn` in a SparseCore `compute_on` region pinned to SparseCore `core_id` (`fn` itself if None).
-
-  Collectives on one SparseCore run in order, so pinning the FSDP prefetch collectives to their own
-  SparseCore keeps them from queueing behind (or delaying) the layer's other SparseCore work, such as
-  MoE token gathers/scatters and expert-parallel collectives, which XLA then places on the other core.
-  """
-  if core_id is None or core_id < 0:
-    return fn
-  if x is not None and (x.ndim < 2 or x.shape[-1] < 128):
-    # Vectors and narrow weights (e.g. norm scales) need reshapes the SparseCore compiler does not
-    # support inside the region; leave those collectives to XLA.
-    return fn
-  from jax.experimental.compute_on import compute_on  # pylint: disable=import-outside-toplevel
-
-  return compute_on(
-      fn,
-      compute_type="tpu_sparsecore",
-      out_memory_spaces=jax.memory.Space.Device,
-      compiler_options={"sparse_core_config": {"core_ids": [core_id]}},
-  )
+_on_sparse_core = fsdp_prefetch_common.on_sparse_core
 
 
 def _dcn_mesh_axes(mesh, config=None) -> frozenset[str]:
@@ -143,132 +124,28 @@ def _apply_sharding_hint(
   return sharding.maybe_shard_with_name(w, gathered_sharding, shard_mode=shard_mode, debug_sharding=debug_sharding)
 
 
-# Mesh axes, besides the FSDP axes, that activations are batch- or sequence-sharded over
-# (`activation_batch` and `activation_length` in `base.yml`): the gradient of every layer weight is
-# summed over them.
-_BATCH_AXES = ("data", "expert", "context", "context_usp_ulysses")
-
-
-def _extra_batch_axes(mesh, spec, ax):
-  """`_BATCH_AXES` (of size > 1) that `spec` neither shards over nor lists in the FSDP axes `ax`."""
-  used = {a for entry in spec for a in ((entry,) if isinstance(entry, str) else (entry or ()))}
-  return tuple(a for a in _BATCH_AXES if mesh.shape.get(a, 1) > 1 and a not in used and a not in ax)
-
-
-def _expected_unreduced_axes(mesh, src_spec, fsdp_axes):
-  return frozenset(fsdp_axes) | frozenset(_extra_batch_axes(mesh, src_spec, fsdp_axes))
+_BATCH_AXES = fsdp_prefetch_common.DEFAULT_BATCH_AXES
+_extra_batch_axes = fsdp_prefetch_common.extra_batch_axes
+_expected_unreduced_axes = fsdp_prefetch_common.expected_unreduced_axes
 
 
 def _sparse_core_all_gather(x, ax_name, dim, sparse_core_id, *, to=None):
-  """All-gathers `x` over `ax_name` along `dim`, pinning to `sparse_core_id` when set.
-
-  When pinned to a SparseCore, moves `dim` to axis 0, pins the `compute_on` boundary to row-major
-  layout so the lowered gather always updates along the physical major-most dimension, and
-  zero-pads a narrow minor dimension (< 128) up to 128 so every 2D+ weight stays on the dedicated
-  SparseCore instead of falling back to an unpinned collective that synchronizes across SparseCores.
-  """
-  ag_kwargs = {"axis": dim, "tiled": True}
-  if to is not None:
-    ag_kwargs["to"] = to
-  if sparse_core_id is None or sparse_core_id < 0 or x.ndim < 2:
-    return jax.lax.all_gather(x, ax_name, **ag_kwargs)
-  if dim != 0:
-    x = jnp.moveaxis(x, dim, 0)
-    ag_kwargs["axis"] = 0
-  orig_last = x.shape[-1]
-  pad_last = 128 - orig_last if orig_last < 128 else 0
-  if pad_last:
-    x = jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, pad_last)])
-  row_major = Layout(tuple(range(x.ndim)))
-
-  def _ag(t):
-    t = with_layout_constraint(t, row_major)
-    out = jax.lax.all_gather(t, ax_name, **ag_kwargs)
-    return with_layout_constraint(out, row_major)
-
-  x = _on_sparse_core(_ag, sparse_core_id, x)(x)
-  if pad_last:
-    x = jax.lax.slice_in_dim(x, 0, orig_last, axis=-1)
-  if dim != 0:
-    x = jnp.moveaxis(x, 0, dim)
-  return x
+  return fsdp_prefetch_common.sparse_core_all_gather(
+      x, ax_name, dim, sparse_core_id, to=to, on_sparse_core_fn=_on_sparse_core
+  )
 
 
 def _explicit_fsdp_all_gather(w, mesh, src_spec, gathered_spec, reduced=False, sparse_core_id=None, dcn_axes=frozenset()):
-  """All-gathers `w` over its FSDP mesh axes with an explicit all_gather.
-
-  With `reduced` (explicit sharding mode, one gathered dimension), the result is typed `reduced` over
-  the FSDP axes. The gradient of a reduced value is `unreduced` (per-device partial sums), so the
-  backward pass emits no all-reduce for it and `_explicit_fsdp_reduce_scatter` performs the only
-  reduction.
-
-  With `sparse_core_id`, intra-slice FSDP gathers run on that SparseCore (see `_on_sparse_core`);
-  dimensions whose FSDP axes intersect `dcn_axes` stay unpinned so XLA can lower the cross-slice
-  transfer (FSDP is expected to stay within a slice; see `_dcn_mesh_axes`).
-
-  Returns None (the caller falls back to resharding) if the FSDP axes of a dimension are not its
-  minor-most mesh axes, since a tiled gather would then not produce the target layout.
-  """
-  spec = tuple(src_spec) + (None,) * (w.ndim - len(tuple(src_spec)))
-  dims = []
-  for i, entry in enumerate(spec):
-    axes = () if entry is None else (tuple(entry) if isinstance(entry, (tuple, list)) else (entry,))
-    axes = tuple(a for a in axes if mesh.shape[a] > 1)
-    fsdp = sharding.fsdp_axes_for_dim(axes)
-    if not fsdp:
-      continue
-    if axes[len(axes) - len(fsdp) :] != fsdp:
-      return None
-    dims.append((i, fsdp))
-  if not dims:
-    return None
-
-  if reduced and len(dims) == 1:
-    dim, ax = dims[0]
-    sc_id = None if bool(frozenset(ax) & dcn_axes) else sparse_core_id
-    gathered = tuple(gathered_spec) + (None,) * (w.ndim - len(tuple(gathered_spec)))
-    # Size-1 FSDP (co-)axes (e.g. `fsdp_transpose`, `context`), which `ax` skips but `gathered_spec`
-    # strips, are first resharded away (a no-op on the data); otherwise the output would be typed as
-    # varying over axes the out_specs replicate.
-    in_spec = []
-    for entry in spec:
-      entry_axes = () if entry is None else (tuple(entry) if isinstance(entry, (tuple, list)) else (entry,))
-      stripped = set(sharding.fsdp_axes_for_dim(entry_axes))
-      kept = tuple(a for a in entry_axes if a not in stripped or mesh.shape[a] > 1)
-      in_spec.append(kept if len(kept) > 1 else (kept[0] if kept else None))
-    in_spec = jax.sharding.PartitionSpec(*in_spec)
-    if tuple(in_spec) != spec:
-      w = jax.sharding.reshard(w, NamedSharding(mesh, in_spec))
-
-    # Activations are batch-sharded over `_BATCH_AXES` (e.g. `expert` under expert parallelism). A
-    # weight replicated over such an axis (e.g. the MoE router, whose `embed_router` dimension is
-    # sharded over `fsdp` only) contracts over it in its gradient as well, so it is also typed `reduced`
-    # over it: the weight already holds the same value on those devices, and its gradient then comes
-    # back `unreduced` over every axis it must be summed over.
-    extra = _extra_batch_axes(mesh, in_spec, ax)
-
-    def gather_reduced(x):
-      x = _sparse_core_all_gather(x, ax if len(ax) > 1 else ax[0], dim, sc_id, to="reduced")
-      if extra:
-        x = jax.lax.pcast(x, extra if len(extra) > 1 else extra[0], to="reduced")
-      return x
-
-    return jax.shard_map(
-        gather_reduced,
-        mesh=mesh,
-        in_specs=in_spec,
-        out_specs=jax.sharding.PartitionSpec(*gathered, reduced=frozenset(ax) | frozenset(extra)),
-    )(w)
-
-  def gather_all(x):
-    for i, ax in dims:
-      sc_id = None if bool(frozenset(ax) & dcn_axes) else sparse_core_id
-      x = _sparse_core_all_gather(x, ax if len(ax) > 1 else ax[0], i, sc_id)
-    return x
-
-  return jax.shard_map(
-      gather_all, mesh=mesh, in_specs=jax.sharding.PartitionSpec(*spec), out_specs=gathered_spec, check_vma=False
-  )(w)
+  return fsdp_prefetch_common.explicit_fsdp_all_gather(
+      w,
+      mesh,
+      src_spec,
+      gathered_spec,
+      reduced=reduced,
+      sparse_core_id=sparse_core_id,
+      dcn_axes=dcn_axes,
+      on_sparse_core_fn=_on_sparse_core,
+  )
 
 
 def _fsdp_scatter_dim(ndim, mesh, src_spec):
@@ -1522,12 +1399,7 @@ def _keep_layer_inputs_on_device(remat_policy):
   return policy
 
 
-def mesh_uses_fsdp(mesh) -> bool:
-  """Whether any FSDP mesh axis of `mesh` spans more than one device.
-
-  Without FSDP sharding there is nothing to prefetch, so callers use the regular layer scan.
-  """
-  return any(mesh.shape.get(axis, 1) > 1 for axis in sharding.FSDP_MESH_AXES)
+mesh_uses_fsdp = fsdp_prefetch_common.mesh_uses_fsdp
 
 
 def _layer_major(params, state, scan_axis, length, move_scan_axis=True):
@@ -1543,31 +1415,8 @@ def _layer_major(params, state, scan_axis, length, move_scan_axis=True):
   return params, state
 
 
-def _first_mesh_device(mesh):
-  if isinstance(mesh, jax.sharding.AbstractMesh):
-    return getattr(mesh, "abstract_device", None)
-  devices = getattr(mesh, "devices", None)
-  return devices.flat[0] if devices is not None and getattr(devices, "size", 0) > 0 else None
-
-
-def _default_sparse_core_id(mesh) -> int | None:
-  """SparseCore ID to pin FSDP prefetch collectives to on `mesh`, or None to leave unpinned.
-
-  TPU7x chips have two SparseCores (SC0 and SC1), each with an in-order FIFO queue. Under
-  single-SparseCore gather/scatter and collective offloading, XLA places the bulk of a layer's
-  non-FSDP SparseCore work (MoE token gathers/scatters and expert-parallel collectives) on SC0.
-  Pinning the FSDP prefetch all-gathers and reduce-scatters to SC1 gives them a dedicated queue
-  so the post-scheduler overlap transform can hoist all-gather starts to the top of each layer and
-  sink reduce-scatter dones to the bottom without contending with SC0. Chips with a single
-  SparseCore (e.g. TPU v6e) cannot pin to SC1 and return None.
-  """
-  dev = _first_mesh_device(mesh)
-  if dev is None:
-    return None
-  device_kind = getattr(dev, "device_kind", "").lower()
-  if any(tag in device_kind for tag in ("7x", "tpu7", "v7")):
-    return 1
-  return None
+_first_mesh_device = fsdp_prefetch_common.first_mesh_device
+_default_sparse_core_id = fsdp_prefetch_common.default_sparse_core_id
 
 
 def qwix_supports_explicit_sharding() -> bool:
@@ -1579,20 +1428,7 @@ def qwix_supports_explicit_sharding() -> bool:
   return hasattr(dot_general_qt.DotGeneralQtConfig, "out_sharding")
 
 
-def _register_overlap_transform(mesh):
-  """Registers the max-async-overlap post-scheduler XLA transform when running on TPU.
-
-  The transform moves every async collective start as early and every done as late as the data
-  dependencies and the SparseCore FIFO queues allow. Registering again replaces an earlier
-  registration, so tracing the model more than once is safe. Skipped when `mesh` is not on TPU
-  (e.g. CPU unit tests, where the TPU PJRT client is not initialized).
-  """
-  dev = _first_mesh_device(mesh)
-  if dev is None or getattr(dev, "platform", None) != "tpu":
-    return
-  from maxtext.layers import fsdp_prefetch_overlap_transform  # pylint: disable=import-outside-toplevel
-
-  fsdp_prefetch_overlap_transform.register_transform(platforms="tpu")
+_register_overlap_transform = fsdp_prefetch_common.register_overlap_transform
 
 
 def _prepare_prefetch_call(
