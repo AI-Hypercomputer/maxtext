@@ -63,6 +63,7 @@ class _Cfg:
   indexer_loss_scaling_factor: float = 0.0
   num_vocab_tiling: int = 1
   ce_bf16_logits_residual: bool = False
+  use_tokamax_linear_ce: bool = False
   num_experts: int = 1
   moe_dropless_fallback: str | None = None
   log_moe_dropped_frac: bool = False
