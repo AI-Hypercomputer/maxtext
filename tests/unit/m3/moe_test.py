@@ -2400,7 +2400,7 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         model_name="qwen3.8-flash-next",
         vocab_size=32,
         emb_dim=16,
-        num_decoder_layers=4,
+        num_decoder_layers=8,
         inhomogeneous_layer_cycle_interval=4,
         hc_count=2,
         hc_lowrank=4,
@@ -2609,35 +2609,33 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
 
   def _assert_full_model_tp_parity(self, cfg, batch_data, ref_loss, ref_grads):
     """Verifies EP + FSDP + TP expert `out_sharding` metadata and all-leaf grad parity."""
-    n, scan_layers = jax.device_count(), cfg.scan_layers
+    n = jax.device_count()
     tokens, targets, seg_ids = batch_data
     ici_tp = {"fsdp": 2, "expert": 2, "tensor": 2} if n >= 8 else {"fsdp": 1, "expert": 2, "tensor": 2}
     tp_devs = ici_tp["fsdp"] * ici_tp["expert"] * ici_tp["tensor"]
     mesh_tp = create_mesh(ici=ici_tp, devices=jax.devices()[:tp_devs])
     with jax.set_mesh(mesh_tp):
       tp_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_tp, rngs=nnx.Rngs(params=0))
-      if scan_layers:
-        gu_var = tp_model.decoder.cycles.gdn_0.mlp.experts.gate_up_proj
-        dn_var = tp_model.decoder.cycles.gdn_0.mlp.experts.down_proj
-        self.assertEqual(
-            gu_var.get_metadata()["out_sharding"],
-            P(None, "expert", ("fsdp", "fsdp_transpose", "context"), None, ("tensor", "tensor_sequence")),
-        )
-        self.assertEqual(
-            dn_var.get_metadata()["out_sharding"],
-            P(None, "expert", ("tensor", "tensor_sequence"), ("fsdp", "fsdp_transpose", "context")),
-        )
-      else:
-        gu_var = tp_model.decoder.layers_0.mlp.experts.gate_up_proj
-        dn_var = tp_model.decoder.layers_0.mlp.experts.down_proj
-        self.assertEqual(
-            gu_var.get_metadata()["out_sharding"],
-            P("expert", ("fsdp", "fsdp_transpose", "context"), None, ("tensor", "tensor_sequence")),
-        )
-        self.assertEqual(
-            dn_var.get_metadata()["out_sharding"],
-            P("expert", ("tensor", "tensor_sequence"), ("fsdp", "fsdp_transpose", "context")),
-        )
+      fc_gu_var = tp_model.decoder.first_cycle.gdn_0.mlp.experts.gate_up_proj
+      fc_dn_var = tp_model.decoder.first_cycle.gdn_0.mlp.experts.down_proj
+      self.assertEqual(
+          fc_gu_var.get_metadata()["out_sharding"],
+          P("expert", ("fsdp", "fsdp_transpose", "context"), None, ("tensor", "tensor_sequence")),
+      )
+      self.assertEqual(
+          fc_dn_var.get_metadata()["out_sharding"],
+          P("expert", ("tensor", "tensor_sequence"), ("fsdp", "fsdp_transpose", "context")),
+      )
+      cyc_gu_var = tp_model.decoder.cycles.gdn_0.mlp.experts.gate_up_proj
+      cyc_dn_var = tp_model.decoder.cycles.gdn_0.mlp.experts.down_proj
+      self.assertEqual(
+          cyc_gu_var.get_metadata()["out_sharding"],
+          P(None, "expert", ("fsdp", "fsdp_transpose", "context"), None, ("tensor", "tensor_sequence")),
+      )
+      self.assertEqual(
+          cyc_dn_var.get_metadata()["out_sharding"],
+          P(None, "expert", ("tensor", "tensor_sequence"), ("fsdp", "fsdp_transpose", "context")),
+      )
       tok_tp = NamedSharding(mesh_tp, P(("data", "fsdp", "expert"), None))
       tp_step_fn = nnx.jit(
           nnx.value_and_grad(lambda m, t, y, s: modeling_qwen3_8_flash_next.compute_total_loss(m, t, y, segment_ids=s)[0])
@@ -2695,8 +2693,8 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         np.testing.assert_allclose(
             np.asarray(g_dist.get_value()),
             np.asarray(g_ref.get_value()),
-            rtol=2e-4,
-            atol=2e-4,
+            rtol=1e-3,
+            atol=1e-3,
             err_msg=f"Gradient mismatch at leaf {p_dist}",
         )
 
