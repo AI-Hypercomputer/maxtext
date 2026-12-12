@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This workflow builds MaxText package, builds and tags TPU Release Candidate
-# Docker images (:maxtext_${SHA_RC}_${YYYYMMDD}, :${SHA_RC}, and :latest-rc),
-# and triggers Airflow E2E functional tests.
+# This workflow builds MaxText package, builds and tags Release Candidate Docker
+# images (:maxtext_${SHA_RC}_${YYYYMMDD}, :${SHA_RC}, and :latest-rc; the GPU
+# image is amd64 only and its tags carry an amd64- prefix), runs CI tests on
+# them, and triggers Airflow E2E functional tests.
 # The workflow is designed to run on a schedule (every Sunday at 19:00 Pacific
-# time) or on-demand via workflow_dispatch.
+# time) or on-demand via workflow_dispatch. A manual run can build and test only
+# the TPU images (images: tpu) or only the GPU image (images: gpu-pre-training),
+# which leaves the other images and their tags untouched.
 
 name: MaxText Release Candidate Pipeline
 
@@ -38,6 +41,15 @@ on:
         required: false
         type: string
         default: 'maxtext-test-images'
+      images:
+        description: 'Which Release Candidate images to build and test: all, tpu (both TPU images) or gpu-pre-training (only gpu_pre_training). The other images and their tags are left untouched. Scheduled runs build all.'
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - tpu
+          - gpu-pre-training
 
 permissions:
   contents: read
@@ -69,6 +81,39 @@ jobs:
             echo "short_sha=${SHORT_SHA}"
           } >> "$GITHUB_OUTPUT"
 
+  select_images:
+    name: Select Release Candidate Images
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.select.outputs.images }}
+    steps:
+      - name: Select images
+        id: select
+        shell: bash
+        env:
+          # Scheduled runs have no inputs and build every image.
+          IMAGES: ${{ inputs.images || 'all' }}
+        run: |
+          # Every Release Candidate image, for both the build and the CI matrix. The
+          # GPU image is amd64 only, the platform of the E2E GPU cluster. The platform
+          # adds an amd64- prefix to all of its tags, e.g. gpu_pre_training:amd64-<sha>.
+          ALL_IMAGES='[
+            {"name": "TPU Pre-Training", "device": "tpu", "image_name": "tpu_pre_training",
+             "workflow": "pre-training", "dockerfile": "maxtext_tpu_dependencies.Dockerfile"},
+            {"name": "TPU Post-Training", "device": "tpu", "image_name": "tpu_post_training",
+             "workflow": "post-training", "dockerfile": "maxtext_tpu_dependencies.Dockerfile"},
+            {"name": "GPU Pre-Training", "device": "gpu", "image_name": "gpu_pre_training",
+             "workflow": "pre-training", "dockerfile": "maxtext_gpu_dependencies.Dockerfile",
+             "platform": "amd64", "tag_prefix": "amd64-"}
+          ]'
+          case "${IMAGES}" in
+            all) SELECTED="${ALL_IMAGES}" ;;
+            tpu) SELECTED=$(jq 'map(select(.device == "tpu"))' <<< "${ALL_IMAGES}") ;;
+            gpu-pre-training) SELECTED=$(jq 'map(select(.image_name == "gpu_pre_training"))' <<< "${ALL_IMAGES}") ;;
+            *) echo "::error::Unknown images '${IMAGES}' (expected all, tpu or gpu-pre-training)."; exit 1 ;;
+          esac
+          echo "images=$(jq -c . <<< "${SELECTED}")" >> "$GITHUB_OUTPUT"
+
   build_maxtext_package:
     name: Build MaxText Package
     needs: [get_maxtext_sha]
@@ -81,25 +126,16 @@ jobs:
 
   build_release_candidate_images:
     name: Build ${{ matrix.name }} Docker Image
-    needs: [build_maxtext_package, get_maxtext_sha]
+    needs: [build_maxtext_package, get_maxtext_sha, select_images]
     if: |
       !cancelled() &&
       needs.get_maxtext_sha.result == 'success' &&
+      needs.select_images.result == 'success' &&
       needs.build_maxtext_package.result == 'success'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: 'TPU Pre-Training'
-            device: tpu
-            image_name: tpu_pre_training
-            workflow: pre-training
-            dockerfile: maxtext_tpu_dependencies.Dockerfile
-          - name: 'TPU Post-Training'
-            device: tpu
-            image_name: tpu_post_training
-            workflow: post-training
-            dockerfile: maxtext_tpu_dependencies.Dockerfile
+        include: ${{ fromJSON(needs.select_images.outputs.images) }}
     uses: ./.github/workflows/build_and_push_docker_image.yml
     with:
       image_name: ${{ matrix.image_name }}
@@ -112,30 +148,23 @@ jobs:
       image_date: ${{ needs.build_maxtext_package.outputs.image_date }}
       include_test_assets: true
       is_rc: true
+      platform: ${{ matrix.platform || '' }}
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   run_ci_tests:
     name: Run ${{ matrix.name }} CI Tests
-    needs: [build_release_candidate_images, get_maxtext_sha]
+    needs: [build_release_candidate_images, get_maxtext_sha, select_images]
     if: github.event_name == 'schedule' || inputs.repository_name == 'maxtext-images'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: "TPU Pre-Training"
-            device: tpu
-            image_name: tpu_pre_training
-            workflow: pre-training
-          - name: "TPU Post-Training"
-            device: tpu
-            image_name: tpu_post_training
-            workflow: post-training
+        include: ${{ fromJSON(needs.select_images.outputs.images) }}
     uses: ./.github/workflows/run_ci_tests.yml
     with:
       image_name: ${{ matrix.image_name }}
       repository_name: 'maxtext-images'
-      image_tag: ${{ needs.get_maxtext_sha.outputs.short_sha }}
+      image_tag: ${{ matrix.tag_prefix || '' }}${{ needs.get_maxtext_sha.outputs.short_sha }}
       device: ${{ matrix.device }}
       workflow: ${{ matrix.workflow }}
 
@@ -146,8 +175,8 @@ jobs:
     uses: ./.github/workflows/run_e2e_tests.yml
     with:
       mode: release_candidate
-      # Release candidates have no GPU image yet, so test the TPU suites only.
-      test_scope: tpu
+      # The images input uses the E2E test scope names: all, tpu or gpu-pre-training.
+      test_scope: ${{ inputs.images || 'all' }}
       run_id: ${{ github.run_id }}
       maxtext_sha: ${{ needs.get_maxtext_sha.outputs.short_sha }}
     secrets:
