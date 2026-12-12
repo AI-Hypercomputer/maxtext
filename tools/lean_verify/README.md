@@ -49,8 +49,22 @@ JAX_PLATFORMS=cpu LTV_REPLAY_PYTHON=$(which python3) make -C tools/lean_verify t
 
 Runs JAX's Pallas TPU splash-attention kernel on CPU in interpret mode across a 4-case mask/segment switch matrix against a float64 reference, and confirms silent fallback detection.
 
+### 5. Verify One Local MaxText Module (Auto-Discover HF Counterpart)
+
+Works directly on your local MaxText working tree (including uncommitted modules):
+
+```bash
+python3 tools/lean_verify/auto_config.py \
+  --mt src/maxtext/models/qwen3.py:Qwen3DecoderLayer \
+  --run-dir /tmp/lean_run_qwen3_layer \
+  --lean /path/to/lean-4.35.0/bin/lean
+```
+
+From there, drive the stages with an AI coding agent using `.agents/skills/lean-translation-verify/SKILL.md`, or manually via `workflow/driver.py next/prepare/submit`.
+
 ## Layout
 
+- `auto_config.py` — single-module HF counterpart auto-discovery and local-tree run initializer.
 - `workflow/driver.py`, `workflow/stages.json`, `workflow/roles/*.md` — stage machine and role prompts.
 - `gates/` — programmatic anti-cheating gates (blindness, citations, hygiene, schema, premise audit, coverage, matrix).
 - `checkers/mutants.py` — broken-copy mutation checker.
