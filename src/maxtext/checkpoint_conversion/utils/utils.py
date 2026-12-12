@@ -221,6 +221,7 @@ def _maybe_sparsify_outputs(output_weights, maxtext_config):
   """Applies N:M magnitude sparsity to exported decoder weights if configured.
 
   Uses the same layer selection (`weight_sparsity_layers`,
+  `weight_sparsity_mlp_layers`, `weight_sparsity_attn_layers`,
   `weight_sparsity_experts_only`) and mask (`sparsity_utils.sparsify`) as
   weight-only sparsity in training, so that the exported weights have the
   structure the model was trained with. Hugging Face matmul weights are laid
@@ -237,19 +238,29 @@ def _maybe_sparsify_outputs(output_weights, maxtext_config):
   decoder_block = getattr(maxtext_config, "decoder_block", "")
   # Gemma 2 pairs two HF decoder layers (2*i local, 2*i+1 global) per MaxText layer.
   is_paired_layers = getattr(decoder_block, "value", str(decoder_block)).lower() == "gemma2"
-  sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
-  if sparse_indices is not None:
+  if sparsity_utils.has_submodule_sparse_layers(maxtext_config):
+    mlp_idx, attn_idx = sparsity_utils.get_sparse_submodule_layer_indices(maxtext_config)
     if is_paired_layers:
+      mlp_layers = {hf_idx for i in (mlp_idx or ()) for hf_idx in (2 * i, 2 * i + 1)}
+      attn_layers = {hf_idx for i in (attn_idx or ()) for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      mlp_layers = set() if mlp_idx is None else set(mlp_idx)
+      attn_layers = set() if attn_idx is None else set(attn_idx)
+    target_layers = None
+  else:
+    sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
+    if sparse_indices is None:
+      num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
+      if num_decoder_layers is None:
+        target_layers = None
+      else:
+        hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
+        target_layers = set(range(hf_num_layers))
+    elif is_paired_layers:
       target_layers = {hf_idx for i in sparse_indices for hf_idx in (2 * i, 2 * i + 1)}
     else:
       target_layers = set(sparse_indices)
-  else:
-    num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
-    if num_decoder_layers is not None:
-      hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
-      target_layers = set(range(hf_num_layers))
-    else:
-      target_layers = None
+    mlp_layers = attn_layers = None
   experts_only = bool(getattr(maxtext_config, "weight_sparsity_experts_only", False))
   scan_layers = bool(getattr(maxtext_config, "scan_layers", False))
   rule = sparsity_utils.NMSparsityRule(n=n, m=m)
@@ -257,7 +268,12 @@ def _maybe_sparsify_outputs(output_weights, maxtext_config):
   with jax.default_device(cpu_device):
     for i, (hf_path, weight) in enumerate(output_weights):
       if weight.ndim >= 2 and sparsity_utils.is_sparsifiable_hf_param(
-          hf_path, target_layers, experts_only, scan_layers=scan_layers
+          hf_path,
+          target_layers,
+          experts_only,
+          mlp_layers=mlp_layers,
+          attn_layers=attn_layers,
+          scan_layers=scan_layers,
       ):
         axis = sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block)
         sparsify_fn = _get_cached_export_sparsify_jit(rule, axis)
