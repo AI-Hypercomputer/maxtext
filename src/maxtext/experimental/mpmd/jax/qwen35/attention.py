@@ -128,9 +128,12 @@ def rope(inputs, positions, inv_freq, config):
   return mrope_text(inputs, positions, rope_inv_freq(config) if inv_freq is None else inv_freq, config)
 
 
-def gated_attention(params, x, positions, segment_ids, config, inv_freq=None):
-  """`[B, S, E]` -> `[B, S, E]`.  `inv_freq=None` computes it in-graph (the
-  mRoPE path's; the partial RoPE computes its timescales in-graph always)."""
+def attention_pre(params, x, positions, config, inv_freq=None):
+  """`gated_attention` up to its kernel, every op per token: `[B, S, E]` ->
+  (q, k, v, gate) -- the normed, roped and scaled query `[B, S, H, D]`, the
+  normed and roped key and the value `[B, S, Hkv, D]`, and the gate
+  `[B, S, H x D]`.  The rotary embedding reads `positions` `[B, S]`, the
+  tokens' positions in their sequences."""
   b, s, _ = x.shape
   h, d = config.num_query_heads, config.head_dim
   q = _ops.dense(params["query"], x, config)  # [B, S, H, 2D]
@@ -146,8 +149,26 @@ def gated_attention(params, x, positions, segment_ids, config, inv_freq=None):
   q = jax.ad_checkpoint.checkpoint_name(q, "query_proj")
   k = jax.ad_checkpoint.checkpoint_name(k, "key_proj")
   v = jax.ad_checkpoint.checkpoint_name(v, "value_proj")
-  out = _ops.attention(q, k, v, segment_ids, config)  # [B, S, H, D]
+  return q, k, v, gate
+
+
+def attention_post(params, out, gate, config):
+  """`gated_attention` from its kernel's output `out` `[B, S, H, D]` on, every
+  op per token: gated by `attention_pre`'s gate and projected -> `[B, S, E]`."""
+  b, s = out.shape[:2]
   out = jax.ad_checkpoint.checkpoint_name(out, "attention_out")
-  out = out.reshape(b, s, h * d) * jax.nn.sigmoid(gate)
+  out = out.reshape(b, s, config.num_query_heads * config.head_dim) * jax.nn.sigmoid(gate)
   out = _ops.dense(params["out"], out, config)
   return jax.ad_checkpoint.checkpoint_name(out, "out_proj")
+
+
+def gated_attention(params, x, positions, segment_ids, config, inv_freq=None):
+  """`[B, S, E]` -> `[B, S, E]`.  `inv_freq=None` computes it in-graph (the
+  mRoPE path's; the partial RoPE computes its timescales in-graph always).
+  `attention_pre`, the kernel, `attention_post`: the per-token pieces either
+  side of the one op that mixes tokens, for a caller that moves the kernel's
+  operands and output between them (qwen35.attention_cp: context
+  parallelism's exchanges)."""
+  q, k, v, gate = attention_pre(params, x, positions, config, inv_freq)
+  out = _ops.attention(q, k, v, segment_ids, config)  # [B, S, H, D]
+  return attention_post(params, out, gate, config)

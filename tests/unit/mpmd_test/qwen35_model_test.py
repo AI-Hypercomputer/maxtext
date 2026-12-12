@@ -19,10 +19,12 @@ init, the config, and where the sharding-sensitive call sites live.
     JAX_PLATFORMS=cpu python3 -m pytest -q tests/unit/mpmd_test/qwen35_model_test.py
     JAX_PLATFORMS=cpu python3 -m unittest tests.unit.mpmd_test.qwen35_model_test   # stacks without pytest
 
-The default set is cheap (a few seconds: nothing here compiles a whole model).
+The default set is cheap (about 40 s on one CPU core: nothing here compiles a whole model).
 The whole-model checks that do (the three remat layouts' gradients agree,
-scanned == unrolled, train steps reduce the loss) are marked scheduled_only.  The port's
-parity with MaxText's own `qwen3_5` model is `qwen35_maxtext_parity_test.py`.
+scanned == unrolled, train steps reduce the loss) are marked scheduled_only, as are
+the sweeps of a delta-rule check and the conv halo's (over the inverses, dtypes,
+packing and cuts).  The port's parity with MaxText's own `qwen3_5` model is
+`qwen35_maxtext_parity_test.py`.
 """
 
 import ast
@@ -30,6 +32,7 @@ import concurrent.futures
 import dataclasses
 import functools
 import inspect
+import itertools
 import pathlib
 import re
 import types
@@ -251,6 +254,97 @@ class GatedDeltaRuleTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "value heads 6 vs key heads 4"):
       gdn.chunk_gated_delta_rule(*(jnp.asarray(x, jnp.float32) for x in (q4, k4, v, g, beta)), 8, True, jnp.float32)
 
+  def test_factors_then_replay_is_the_rule(self):
+    """gdn_replay(*gdn_factors(...)) is chunk_gated_delta_rule ('scan'), bit for bit -- S not a multiple of the chunk
+    -- and its xs and meta are what the state scan reads: chunk-major factors, the key heads unrepeated.  At a chunk of
+    8 the two inverses give the rule bitwise the same outputs on these inputs, so the inverses are held again at a
+    chunk of 32 under mild decay (g x 0.02: larger strictly-lower products to invert), where in fp32 the rule's outputs
+    under 'block_doubling' and 'solve' differ (asserted): there the factors must carry the inverse they are given.
+    Here fp32 without packed documents and bf16 with them, at the default inverse, and the chunk of 32 without packed
+    documents: the every-PR check of test_factors_then_replay_is_the_rule_every_case (scheduled_only: both dtypes with
+    and without packed documents at both inverses, and the chunk of 32 with packed documents too)."""
+    cases = [(jnp.float32, False, "block_doubling"), (jnp.bfloat16, True, "block_doubling")]
+    self.check_factors_then_replay(cases, packed_at_32=(False,))
+
+  # PR-time cover: test_factors_then_replay_is_the_rule (fp32 unpacked and bf16 packed, and the inverses at a chunk of 32)
+  @pytest.mark.scheduled_only
+  def test_factors_then_replay_is_the_rule_every_case(self):
+    """test_factors_then_replay_is_the_rule in fp32 and bf16, with and without packed documents, each at both
+    inverses, and at the chunk of 32 with and without packed documents."""
+    cases = list(itertools.product((jnp.float32, jnp.bfloat16), (False, True), qc.GDN_CHUNK_INVERSES))
+    self.check_factors_then_replay(cases, packed_at_32=(False, True))
+
+  def check_factors_then_replay(self, cases, packed_at_32):
+    """test_factors_then_replay_is_the_rule's checks: at a chunk of 8 each (dtype, packed, inverse) of `cases`; at the
+    chunk of 32 both inverses, with packed documents and without as `packed_at_32` lists."""
+    q, k, v, g, beta = gdn_inputs(h=6, seed=5)
+    q, k = q[:, :, ::3], k[:, :, ::3]  # 2 key heads x 3 value heads
+    seg = jnp.asarray(np.array([[1] * 20 + [2] * 17, [0] * 3 + [4] * 30 + [0] * 4]), jnp.int32)
+    for dt, packed, inverse in cases:
+      with self.subTest(dtype=jnp.dtype(dt).name, packed=packed, chunk_inverse=inverse):
+        args = [jnp.asarray(np.asarray(x, dt)) for x in (q, k, v)]
+        args += [jnp.asarray(g, jnp.float32), jnp.asarray(beta, dt)]
+        kw = dict(segment_ids=seg if packed else None, chunk_inverse=inverse)
+        want = jax.jit(lambda *a, kw=kw: gdn.chunk_gated_delta_rule(*a, 8, True, dt, **kw))(*args)
+        got = jax.jit(lambda *a, kw=kw: gdn.gdn_replay(*gdn.gdn_factors(*a, 8, True, dt, **kw)))(*args)
+        self.assertTrue(bool(jnp.array_equal(got, want)), f"max rel {max_rel(got, want):.2e}")
+        xs, meta = gdn.gdn_factors(*args, 8, True, dt, **kw)
+        want_shapes = [(5, 2, 6, 8, 8), (5, 2, 6, 8, 12), (5, 2, 2, 8, 8), (5, 2, 2, 8, 8), (5, 2, 6, 8)]
+        self.assertEqual([x.shape for x in xs[:5]], want_shapes)
+        self.assertEqual(len(xs), 10 if packed else 5)
+        self.assertEqual(
+            (meta.b, meta.s, meta.h, meta.dk, meta.dv, meta.c, meta.rep, meta.packed, meta.out_dtype),
+            (2, 37, 6, 8, 12, 8, 3, packed, jnp.dtype(dt)),
+        )
+    # the inverses where they differ: a chunk of 32, S = 69 (padding), mild decay, fp32 (in bf16 they round alike)
+    c, s = 32, 69
+    q, k, v, g, beta = gdn_inputs(h=6, s=s, seed=5)
+    q, k, g = q[:, :, ::3], k[:, :, ::3], g * 0.02
+    seg = np.ones((2, s), np.int32)
+    seg[0, 34:], seg[1, :3], seg[1, -4:] = 2, 0, 0
+    args = [jnp.asarray(x, jnp.float32) for x in (q, k, v, g, beta)]
+    for packed in packed_at_32:
+      rules = {}
+      for inverse in qc.GDN_CHUNK_INVERSES:
+        with self.subTest(chunk=c, packed=packed, chunk_inverse=inverse):
+          kw = dict(segment_ids=jnp.asarray(seg) if packed else None, chunk_inverse=inverse)
+          rule = jax.jit(lambda *a, kw=kw: gdn.chunk_gated_delta_rule(*a, c, True, jnp.float32, **kw))
+          want = rules[inverse] = rule(*args)
+          got = jax.jit(lambda *a, kw=kw: gdn.gdn_replay(*gdn.gdn_factors(*a, c, True, jnp.float32, **kw)))(*args)
+          self.assertTrue(bool(jnp.array_equal(got, want)), f"max rel {max_rel(got, want):.2e}")
+      with self.subTest(chunk=c, packed=packed, what="the inverses differ"):
+        # measured 6.7e-8 to 1.2e-7 absolute (2026-12-08): another computation of the same inverse
+        self.assertFalse(bool(jnp.array_equal(*rules.values())), "the two inverses give one output: no check here")
+
+  def test_replay_from_a_state_continues_the_sequence(self):
+    """gdn_replay from the state a sequence's first tokens leave (return_state) runs its later tokens as the rule runs
+    them in the whole sequence, to fp32 rounding -- output and final state -- at a cut on a chunk edge and one inside
+    a chunk; from zero instead it does not.  An initial state is refused with packed documents, and one of another
+    shape or dtype."""
+    q, k, v, g, beta = gdn_inputs(h=6, s=40, seed=6)
+    q, k = q[:, :, ::3], k[:, :, ::3]
+    g = g * 0.02  # mild decay: the state a chunk hands on still matters three chunks later
+    args = [jnp.asarray(x, jnp.float32) for x in (q, k, v, g, beta)]
+    run = jax.jit(lambda *a, h0=None: gdn.gdn_replay(*gdn.gdn_factors(*a, 8, True, jnp.float32), h0, return_state=True))
+    whole, last = run(*args)
+    for cut in (16, 21):
+      with self.subTest(cut=cut):
+        _, mid = run(*(a[:, :cut] for a in args))
+        rest, end = run(*(a[:, cut:] for a in args), h0=mid)
+        self.assertEqual((rest.shape, end.shape, end.dtype), ((2, 40 - cut, 6, 12), (2, 6, 8, 12), jnp.float32))
+        # fp32 rounding of other chunk edges: 0 at a chunk edge (the same chunks), 1.4e-7 inside one (2026-12-08)
+        self.assertLess(max_rel(rest, whole[:, cut:]), 1e-6)
+        self.assertLess(max_rel(end, last), 1e-6)
+        fresh, _ = run(*(a[:, cut:] for a in args))
+        self.assertGreater(max_rel(fresh, whole[:, cut:]), 1e-2)
+    xs, meta = gdn.gdn_factors(*args, 8, True, jnp.float32, segment_ids=jnp.ones((2, 40), jnp.int32))
+    with self.assertRaisesRegex(ValueError, "an initial state with packed documents"):
+      gdn.gdn_replay(xs, meta, last)
+    xs, meta = gdn.gdn_factors(*args, 8, True, jnp.float32)
+    for bad in (last[:1], last.astype(jnp.bfloat16)):
+      with self.assertRaisesRegex(ValueError, "initial state .*, want float32\\[2, 6, 8, 12\\]"):
+        gdn.gdn_replay(xs, meta, bad)
+
   def test_canonical_segment_ids(self):
     """MaxText's canonicalisation: a new document wherever a valid token's id differs from the last valid one's,
     padding (<= 0) kept 0 and splitting nothing."""
@@ -406,6 +500,55 @@ class GatedDeltaRuleTest(unittest.TestCase):
     np.testing.assert_allclose(np.asarray(shift[0]), want, rtol=1e-5, atol=1e-5)
     flipped = gdn.causal_conv_shift(x, w[::-1])
     self.assertGreater(float(jnp.max(jnp.abs(flipped - shift[0]))), 0.1)
+
+  def test_causal_conv_halo(self):
+    """A later stretch of a sequence, its K-1 tokens before as the halo, convolves to the whole sequence's conv at its
+    tokens, bitwise, in bf16 and fp32, either conv impl -- and the first stretch with a zero halo too (the zero pad):
+    what a context-parallel row's conv computes (gdn_cp).  Its gradient through x and the halo is the whole conv's to
+    fp32 rounding; a halo of another length is refused, and a dropped one (zeros) is caught.  (A stretch of ONE token
+    is an fp32 ulp off under 'conv': XLA:CPU convolves a one-token output another way.  A row is whole GDN chunks.)
+    Here both conv impls and dtypes at a cut inside the sequence (token 6 of 13): the every-PR check of
+    test_causal_conv_halo_every_cut (scheduled_only: the first stretch the halo's K - 1 tokens, and a later stretch of
+    two tokens, too)."""
+    self.check_conv_halo(every_cut=False)
+
+  # PR-time cover: test_causal_conv_halo (both conv impls and dtypes at a cut inside the sequence)
+  @pytest.mark.scheduled_only
+  def test_causal_conv_halo_every_cut(self):
+    """test_causal_conv_halo at the cuts K - 1, 6 and S - 2 of S = 13 tokens."""
+    self.check_conv_halo(every_cut=True)
+
+  def check_conv_halo(self, every_cut):
+    """test_causal_conv_halo's checks at a cut inside the sequence, and with `every_cut` at its edges too."""
+    rng = np.random.default_rng(2)
+    b, s, ch, k = 2, 13, 12, 4
+    x = jnp.asarray(rng.standard_normal((b, s, ch)), jnp.float32)
+    w = jnp.asarray(rng.standard_normal((k, 1, ch)), jnp.float32)
+    ct = jnp.asarray(rng.standard_normal((b, s, ch)), jnp.float32)
+    cuts = (k - 1, 6, s - 2) if every_cut else (6,)
+    for impl, dt, t0 in itertools.product(qc.GDN_CONV_IMPLS, (jnp.bfloat16, jnp.float32), cuts):
+      with self.subTest(impl=impl, dtype=jnp.dtype(dt).name, cut=t0):
+        cfg = small(dtype=dt, gdn_conv_impl=impl)
+        conv = lambda x, w, halo=None, cfg=cfg: gdn.causal_depthwise_conv(x, w, cfg, halo=halo)
+        xd = x.astype(dt)
+
+        def pieces(x, w, t0=t0, conv=conv):
+          head = conv(x[:, :t0], w, jnp.zeros((b, k - 1, ch), x.dtype))
+          return jnp.concatenate([head, conv(x[:, t0:], w, x[:, t0 - (k - 1) : t0])], axis=1)
+
+        whole = jax.jit(conv)(xd, w)
+        got = jax.jit(pieces)(xd, w)
+        self.assertEqual(got.dtype, dt)
+        self.assertTrue(bool(jnp.array_equal(got, whole)), f"max rel {max_rel(got, whole):.2e}")
+        if dt == jnp.float32:
+          loss = lambda f: lambda x, w: jnp.sum(f(x, w) * ct)
+          for name, a, c in zip(("dx", "dw"), jax.grad(loss(pieces), (0, 1))(x, w), jax.grad(loss(conv), (0, 1))(x, w)):
+            self.assertLess(max_rel(a, c), 1e-6, name)
+        dropped = jax.jit(lambda x, w, t0=t0, conv=conv: conv(x[:, t0:], w, jnp.zeros((b, k - 1, ch), x.dtype)))(xd, w)
+        self.assertGreater(max_rel(dropped, whole[:, t0:]), 1e-2)  # the zeros of a stretch with no halo
+    cfg = small()
+    with self.assertRaisesRegex(ValueError, "halo is \\(2, 2, 12\\): want the K-1 = 3 tokens before x's first"):
+      gdn.causal_depthwise_conv(x, w, cfg, halo=x[:, :2])
 
 
 class GdnSegmentsTest(unittest.TestCase):

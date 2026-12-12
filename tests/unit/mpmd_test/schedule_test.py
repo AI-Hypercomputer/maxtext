@@ -478,6 +478,75 @@ class ValidateTest(unittest.TestCase):
       sc.deps(1, "X", 0, 4)
 
 
+class StreamRunsTest(unittest.TestCase):
+  """stream_runs: the runs a batch split of whole microbatches zips -- each stage's runs of one chunk's forwards or
+  backwards on consecutive microbatches, the fused last chunk's no-op backwards left out -- each of an even length,
+  2 or more, or a ScheduleError naming the first that is not."""
+
+  def test_breadth_runs_are_the_visits(self):
+    for s, v, shape in ((2, 2, "circular"), (2, 2, "v"), (4, 2, "circular"), (3, 1, "circular"), (2, 4, "circular")):
+      for m in (2, 4, 8):
+        with self.subTest(s=s, v=v, shape=shape, m=m):
+          place, c = sc.placement(s, v, shape), s * v
+          order = sc.breadth_first(c, m, place)
+          runs = sc.stream_runs(order, place)
+          # every chunk's forwards on its stage, every non-last chunk's backwards: one run of all M microbatches each
+          self.assertEqual(
+              sorted((st, ch, k) for st, ch, k, _, _ in runs),
+              sorted([(place[ch], ch, "F") for ch in range(c)] + [(place[ch], ch, "B") for ch in range(c - 1)]),
+          )
+          for st, ch, k, ms, js in runs:
+            self.assertEqual(ms, tuple(range(m)))
+            self.assertEqual([order[j] for j in js], [(ch, k, i) for i in ms])
+          # in the order they start
+          self.assertEqual([js[0] for *_, js in runs], sorted(js[0] for *_, js in runs))
+
+  def test_a_run_is_consecutive_on_its_stage(self):
+    """Another stage's ops may come between a run's; its own stage's other ops end it, and so does a gap in the
+    microbatches, a chunk left out of `chunks` too."""
+    place = [0, 1, 0, 1]
+    order = [(0, "F", 0), (1, "F", 0), (0, "F", 1), (1, "F", 1), (2, "F", 0), (3, "F", 0), (3, "B", 0), (2, "F", 1)]
+    order += [(3, "F", 1), (3, "B", 1), (2, "B", 0), (2, "B", 1), (1, "B", 0), (1, "B", 1), (0, "B", 0), (0, "B", 1)]
+    sc.validate(order, place, 2)
+    runs = sc.stream_runs(order, place)
+    self.assertEqual(
+        [(st, ch, k, ms) for st, ch, k, ms, _ in runs],
+        [
+            (0, 0, "F", (0, 1)),
+            (1, 1, "F", (0, 1)),
+            (0, 2, "F", (0, 1)),
+            (1, 3, "F", (0, 1)),
+            (0, 2, "B", (0, 1)),
+            (1, 1, "B", (0, 1)),
+            (0, 0, "B", (0, 1)),
+        ],
+    )
+    with self.assertRaisesRegex(sc.ScheduleError, "stage 0 runs chunk 0's forwards of microbatch 0 .* run of 1"):
+      sc.stream_runs(order[:2] + [(2, "F", 9)] + order[2:], place)
+    # chunk 2 left out (it runs its own programs): its ops end stage 0's runs, and are no run themselves
+    self.assertEqual(
+        [(st, ch, k) for st, ch, k, _, _ in sc.stream_runs(order, place, chunks={0, 1, 3})],
+        [(0, 0, "F"), (1, 1, "F"), (1, 3, "F"), (1, 1, "B"), (0, 0, "B")],
+    )
+
+  def test_refuses_runs_of_odd_length_or_one(self):
+    place = sc.placement(2, 2)
+    with self.assertRaisesRegex(
+        sc.ScheduleError, "stage 0 runs chunk 0's forwards of microbatches 0-2 \\(from order\\[0\\], 0F0\\) as a run of 3"
+    ):
+      sc.stream_runs(sc.breadth_first(4, 3, place), place)
+    for name, order, pl in (
+        ("1f1b", sc.one_f_one_b(4, 8, place), place),
+        ("gpipe on V, one microbatch", sc.gpipe(4, 1, sc.placement(2, 2, "v")), sc.placement(2, 2, "v")),
+        ("interleaved", sc.merge(sc.megatron_interleaved(2, 2, 4), place, sc.COST, n_micro=4)[0], place),
+    ):
+      with self.subTest(name), self.assertRaisesRegex(sc.ScheduleError, "as a run of [13]: a stream pairs"):
+        sc.stream_runs(order, pl)
+    zb = sc.merge(sc.zb_h1(3, 6), [0, 1, 2], sc.COST, n_micro=6)[0]
+    with self.assertRaisesRegex(sc.ScheduleError, "1I0 at order\\[7\\]: a split backward's I does not stream"):
+      sc.stream_runs(zb, [0, 1, 2])
+
+
 class MergeTest(unittest.TestCase):
 
   def test_merge_detects_deadlock(self):

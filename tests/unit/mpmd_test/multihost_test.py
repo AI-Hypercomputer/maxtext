@@ -25,24 +25,24 @@ every process.
     JAX_PLATFORMS=cpu python3 -m pytest -q tests/unit/mpmd_test/multihost_test.py
     python3 -m tests.unit.mpmd_test.multihost_test --procs 4 --devs 4 -- --stages 4 --fsdp 4 --ep 1 ...
 
-Each pipeline test starts 2-5 JAX processes, each with CPU devices of its own (jax.distributed over localhost):
-under a minute each on a workstation, several on a small CI runner, about 20 minutes in all.  So every test
-that starts processes skips unless MAXTEXT_MPMD_MULTIHOST_TESTS=1 (testing.require_multihost, called by
-run_multi): MaxText's CPU CI runs many test modules in each pytest worker, and there the out-of-memory killer took
-these processes.  Run them by hand; the two over four fake slices on the host relay, minutes each, also need
-MAXTEXT_MPMD_SLOW_TESTS=1 (testing.slow).  test_q_tiny_gives_every_model_flag, a parse, runs on every PR.  They cover transfer.py's
+Each pipeline test starts 2-5 JAX processes, each with CPU devices of its own (jax.distributed over localhost): under
+a minute each on a workstation, several on a small CI runner, about 20 minutes in all.  So every test that starts
+processes skips unless MAXTEXT_MPMD_MULTIHOST_TESTS=1 (testing.require_multihost, called by run_multi): MaxText's CPU
+CI runs many test modules in each pytest worker, and there the out-of-memory killer took these processes.  Run them
+by hand; the four over four fake slices on the host relay, minutes each, also need MAXTEXT_MPMD_SLOW_TESTS=1
+(testing.slow).  test_q_tiny_gives_every_model_flag, a parse, runs on every PR.  They cover transfer.py's
 cross-process channels with no model (every copy direction, bystanders, a process holding no stage, and the
 build-time rejections); four hosts of one device under a stage -> process map that is not the identity, for
-DeepSeek-V3 layers (TINY; with their profile in one XProf session) and the Qwen3.5 family's (Q_TINY), under
-1F1B-like orders and under the zero-bubble schedules (a split backward's I and W; paced as on a TPU VM's own
-client too, each process its own stages);
-ds_ep_multihost.sh on two hosts, a dry run; more chunks, schedules and transports, FSDP within and across
-processes, the MaxText parity inputs, a process holding no stage, processes that build different plans or lack
-an input file, and the Qwen3.5 family on four fake slices over the host relay.  The children run with XLA:CPU's
-YNN fusions off on jax >= 0.11.2, and with no persistent compile cache unless JAX_CACHE_DIR names one (`_env`).
-The reference of the two-slice runs -- one process, --layout slices over two fake slices, native Channel
-boundaries: the path a Pathways run takes -- is pathways_test.OneProcessSlices: on every PR with no decoder layer,
-on the two-slice runs' own pipeline scheduled_only.
+DeepSeek-V3 layers (TINY; with their profile in one XProf session) and the Qwen3.5 family's (Q_TINY), under 1F1B-like
+orders and under the zero-bubble schedules (a split backward's I and W; paced as on a TPU VM's own client too, each
+process its own stages); ds_ep_multihost.sh on two hosts, dry runs (one with context parallelism under batch split);
+more chunks, schedules and transports, FSDP within and across processes, the MaxText parity inputs, a process holding
+no stage, processes that build different plans or lack an input file, and the Qwen3.5 family on four fake slices over
+the host relay (also with context parallelism under batch split, --cp 2 and 4) and the relay's timing windows under
+--cp 2.  The children run with XLA:CPU's YNN fusions off on jax >= 0.11.2, and with no persistent compile cache
+unless JAX_CACHE_DIR names one (`_env`).  The reference of the two-slice runs -- one process, --layout slices over
+two fake slices, native Channel boundaries: the path a Pathways run takes -- is pathways_test.OneProcessSlices: on
+every PR with no decoder layer, on the two-slice runs' own pipeline scheduled_only.
 """
 
 from __future__ import annotations
@@ -709,11 +709,32 @@ class MultiHostTest(unittest.TestCase):
     (MAXTEXT_MPMD_WORKER_ID), in a dry run (no compile: seconds).  Each host writes its log and run record in a directory
     of its own, so the hosts' --json paths differ, and the plan check leaves --json out: the two agree on one plan.
     Each log lands in RUN_DIR under its host's id, and stays, alone, in its host's directory."""
+    self._multihost_launcher(TINY + "--stages 2 --vv 1 --fsdp 1 --ep 1 --gbs 4 --mb 2 --layers 2 --dry-run".split(), 1)
+
+  @pytest.mark.scheduled_only
+  @unittest.skipUnless(shutil.which("bash") and shutil.which("timeout"), "needs bash and timeout")
+  def test_multihost_launcher_context_parallel(self):
+    """ds_ep_multihost.sh takes a Qwen3.5-family model's context parallelism under batch split as the run does: the
+    same dry run (`test_multihost_launcher`) on two hosts of two devices, a stage of fsdp 1 x EP 2 each, with --cp 2
+    --batch-split --cp-attn kv_gather --cp-collectives xla at the context-parallel shape (8 query and 4 kv heads,
+    rows of 256 tokens): the two hosts agree one plan -- whose fingerprint takes every flag -- which host 0's log
+    prints: the rows of 256, R = 2 a device, and the attention layer's scheme."""
+    args = [x for x in Q_TINY if x != "--no-precompile"] + (
+        "--heads 8 --kv-heads 4 --seq 512 --stages 2 --vv 1 --fsdp 1 --ep 2 --gbs 4 --mb 2 --layers 4 --batch-split "
+        "--cp 2 --cp-attn kv_gather --cp-collectives xla --dry-run"
+    ).split()
+    log = self._multihost_launcher(args, 2)[0]
+    self.assertTrue(
+        any("(cp=2: 4 rows of 256, 2 a device, gated attention by kv_gather)" in ln for ln in log), "\n".join(log[-40:])
+    )
+
+  def _multihost_launcher(self, args, devs):
+    """`test_multihost_launcher`'s dry run of ds_ep_multihost.sh on two hosts of `devs` devices with `args` -> each
+    host's log, as lines."""
     testing.require_multihost()
     d = self.enterContext(tempfile.TemporaryDirectory())
     os.makedirs(f"{d}/tmp")
     script = os.path.join(testing.package_dir(), "ds_ep_multihost.sh")
-    args = TINY + "--stages 2 --vv 1 --fsdp 1 --ep 1 --gbs 4 --mb 2 --layers 2 --dry-run".split()
     cmd = ["bash", "-c", 'MAXTEXT_MPMD_WORKER_ID=$JAX_PROCESS_ID exec bash "$0" "$@"', script, *args]
     # TIMEOUT: at its deadline the harness kills the launcher, and the launcher's timeout the run
     env = dict(
@@ -736,19 +757,22 @@ class MultiHostTest(unittest.TestCase):
         ),
         TPU_SKIP_MDS_QUERY="1",
     )
-    outs = run_multi(None, procs=2, devs=1, timeout=180, cmd=cmd, env=env)
+    outs = run_multi(None, procs=2, devs=devs, timeout=180, cmd=cmd, env=env)
     self._check_ok(outs)
     agreed = [re.findall(r"plan ([0-9a-f]{12}) agreed", o) for _, o in outs]
     self.assertTrue(all(len(h) == 1 for h in agreed) and len({h[0] for h in agreed}) == 1, agreed)
+    logs = []
     for i in range(2):
       with open(f"{d}/runs/t/logs/mpmd_t_host{i}.log") as f:
         log = f.read().splitlines()
       self.assertRegex(log[0], rf"^host {i} \([^)]+\): maxtext\.experimental\.mpmd\.jax\.ds_ep_pipeline --distributed ")
       self.assertEqual(log[-1], f"host {i} exit 0")
+      logs.append(log)
     self.assertEqual(
         sorted(sorted(os.listdir(os.path.join(d, "tmp", w))) for w in os.listdir(f"{d}/tmp")),
         [["mpmd_t_host0.log"], ["mpmd_t_host1.log"]],
     )
+    return logs
 
   @pytest.mark.scheduled_only
   def test_two_chunks_per_stage(self):
@@ -945,6 +969,48 @@ class MultiHostTest(unittest.TestCase):
     self.assertNotIn("fsdp_scope", rec["summary"])
     self.assertEqual((ref["warmup_losses"], ref["warmup_gnorms"]), (rec["warmup_losses"], rec["warmup_gnorms"]))
 
+  def _qwen_context_parallel_four_slices_relay(self, cp, ep, exact):
+    """test_qwen_repeat_scope_four_slices_relay's pipeline -- a stage a fake slice, one process a slice, the host relay
+    between them, breadth at V=2 with weights per visit over the uneven split 2,2,2,1,1,1,1,2 (stage 0 a Gated
+    DeltaNet chunk and gated-attention chunk 4, stage 1 a chunk of both kinds, stage 3 the head's of both) -- under
+    --batch-split --cp `cp` on stages of fsdp 1 x ep `ep`, at a shape every context-parallel test runs at: 8 query and
+    4 kv heads (Ulysses wants the kv heads a multiple of cp), and sequences of 256 x cp tokens, so that a row, 256
+    tokens, holds 4 Gated DeltaNet chunks of 64 -- the halo and the state chain cross 3 cuts at cp 4.  M = 4
+    microbatches of 2 sequences: R = 2 rows a device, a row a half.  Against one process holding the 4 slices
+    (`_compare`): every process plans alike and agrees one plan; the stages' processes record the single run's
+    losses and gradient norms -> (outs, ref)."""
+    seq = 256 * cp
+    args = [x for x in Q_TINY if x != "--no-precompile"] + (
+        f"--heads 8 --kv-heads 4 --seq {seq} --stages 4 --vv 2 --fsdp 1 --ep {ep} --gbs 8 --mb 4 --layers 12 "
+        f"--layer-split 2,2,2,1,1,1,1,2 --schedule breadth --fsdp-scope repeat --batch-split --cp {cp} "
+        "--layout slices --transport relay"
+    ).split()
+    outs, ref = self._compare(args, procs=4, devs=ep, collectives="gloo", exact=exact, env={"MPMD_FAKE_SLICES": "4"})
+    self.assertIn("MPMD Qwen3.5 family: 12 MoE layers (9 Gated DeltaNet, 3 gated attention), 8 chunks", ref["summary"])
+    self.assertIn(
+        f"M=4 x mbs=2 x seq={seq} (cp={cp}: {2 * cp} rows of 256, 2 a device, gated attention by ulysses)", ref["summary"]
+    )
+    self.assertIn("batch_split=native (ds_ep.split_layers", ref["summary"])
+    self.assertIn("stage leaders {0: 0, 1: 1, 2: 2, 3: 3}", outs[0][1])  # a process a slice
+    return outs, ref
+
+  @testing.slow
+  def test_qwen_context_parallel_batch_split_four_slices_relay(self):
+    """--batch-split --cp 2 on stages of fsdp 1 x EP 2, one process each, the host relay between them
+    (`_qwen_context_parallel_four_slices_relay`): every collective within a stage is a collective-permute (the EP ring's
+    at EP 2, the FSDP gathers' at fsdp 1 x EP 2, and under --cp-collectives auto the halo, the state chain's hops and
+    Ulysses' exchanges), and nothing but the relay's copies crosses processes, so the first step is the single-process
+    one bit for bit (`exact`)."""
+    self._qwen_context_parallel_four_slices_relay(cp=2, ep=2, exact=True)
+
+  @testing.slow
+  def test_qwen_context_parallel_4_batch_split_four_slices_relay(self):
+    """The same at --cp 4 on stages of fsdp 1 x EP 4, a CP group the whole ring: EP 4's collectives are lax
+    all-gathers and reduce-scatters, which jax.distributed runs over gloo, where a run does not repeat itself -- so
+    `_compare`'s bounds for them (the first loss to 1e-5, the first gradient norm and the later losses to 1e-3, the
+    later norms to 5e-2)."""
+    self._qwen_context_parallel_four_slices_relay(cp=4, ep=4, exact=False)
+
   @pytest.mark.scheduled_only
   def test_relay_timing_windows(self):
     """--bench and --profile over the relay: each process logs (and records) its relay timing in one window per
@@ -959,17 +1025,46 @@ class MultiHostTest(unittest.TestCase):
         ).split()
     )
     outs, _ = self._compare(args, procs=2, devs=1, profile=True)
+    self._check_relay_windows(outs)
+
+  def _check_relay_windows(self, outs):
+    """Each process logged its relay timing once in each window (`test_relay_timing_windows`), and every window's
+    counts are its steps' count times one step's, the same in every window -> [(shards sent, received) a step] of
+    each process."""
     windows = {"warmup steps": 3, "the run-ahead steps": 2, "the blocked steps": 3, "the profiled steps": 1}
+    out = []
     for i, (_, o) in enumerate(outs):
       per_step = set()
       for what, steps in windows.items():
-        m = re.search(rf"\[s{i} p{i}\] relay timing, {what}: sent (\d+) shards .*; received (\d+) ", o)
-        self.assertTrue(m, f"process {i}, {what}:\n{o[-3000:]}")
-        sent, received = int(m[1]), int(m[2])
+        m = re.findall(rf"\[s{i} p{i}\] relay timing, {what}: sent (\d+) shards .*; received (\d+) ", o)
+        self.assertEqual(len(m), 1, f"process {i}, {what}:\n{o[-3000:]}")
+        sent, received = map(int, m[0])
         self.assertEqual((sent % steps, received % steps), (0, 0), f"process {i}, {what}: {m[0]}")
         per_step.add((sent // steps, received // steps))
       self.assertEqual(len(per_step), 1, f"process {i}: {per_step}")
       self.assertNotIn("the steps after warm-up", o)
+      out.append(per_step.pop())
+    return out
+
+  @pytest.mark.scheduled_only
+  def test_qwen_context_parallel_relay_timing_windows(self):
+    """test_relay_timing_windows' windows under --batch-split --cp 2: the Qwen3.5 family at the context-parallel shape
+    (8 query and 4 kv heads; rows of 256 tokens, 4 Gated DeltaNet chunks), gated attention by kv_gather (its shifts,
+    the halo and the state chain collective-permutes), two processes of two devices, a stage of fsdp 1 x EP 2 each,
+    4 layers at V=2 (stage 1 holds the attention layer, with the head).  The run is the single process's bit for bit
+    in its first step (`_compare`), every window holds its own steps' transfers, and a step moves what the plan
+    sends: per microbatch the forward crosses the three chunk boundaries and the backward crosses them back, six
+    copies alternately from each process, so 12 a step each way (4 microbatches) and the gradient norm's sum of
+    squares one more -- 13 receives (the relay counts a receive once) of a shard on each of a stage's 2 devices (a
+    copy's [R, row_len] rows a device, R = 2 rows of 256; the scalar on both): 26 shards sent."""
+    args = [x for x in Q_TINY if x != "--no-precompile"] + (
+        "--heads 8 --kv-heads 4 --seq 512 --stages 2 --vv 2 --fsdp 1 --ep 2 --gbs 8 --mb 4 --layers 4 "
+        "--schedule breadth --batch-split --cp 2 --cp-attn kv_gather --transport relay --bench --steps 2"
+    ).split()
+    outs, ref = self._compare(args, procs=2, devs=2, profile=True)
+    self.assertIn("(cp=2: 4 rows of 256, 2 a device, gated attention by kv_gather)", ref["summary"])
+    copies = 4 * 6 // 2 + 1  # a process's sends a step: half of 4 microbatches' 6 crossings, and the norm's
+    self.assertEqual(self._check_relay_windows(outs), [(2 * copies, copies)] * 2)
 
   @pytest.mark.scheduled_only
   def test_xfer_transport(self):
@@ -1030,6 +1125,23 @@ class MultiHostTest(unittest.TestCase):
     -- none hangs on a copy the others never issue."""
     args = TINY + "--stages 2 --vv 1 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 2 --schedule gpipe".split()
     outs = run_multi(args, procs=2, devs=1, timeout=60, extra_args={1: ["--pf-split", "1"]})
+    for i, (rc, o) in enumerate(outs):
+      self.assertGreater(rc, 0, f"process {i}:\n{o[-3000:]}")  # an error, not killed at the deadline
+      err = re.search(r"the processes built 2 different plans \((.*)\)", o)
+      self.assertTrue(err, f"process {i}:\n{o[-3000:]}")
+      self.assertEqual(sorted(re.findall(r"processes \[(\d+)\]", err[1])), ["0", "1"], err[0])
+
+  @pytest.mark.scheduled_only
+  def test_context_parallel_plan_mismatch_stops_every_process(self):
+    """Processes given different context-parallel flags -- one --cp-attn kv_gather, the other ulysses (the default),
+    over the same --cp 2 --batch-split layout -- build different plans, and both stop at the plan check naming both
+    (the plan's fingerprint takes every flag: no process would wait on a CP exchange the other never runs).  A dry
+    run at the context-parallel shape, two processes of two devices: seconds."""
+    args = [x for x in Q_TINY if x != "--no-precompile"] + (
+        "--heads 8 --kv-heads 4 --seq 512 --stages 2 --vv 1 --fsdp 1 --ep 2 --gbs 4 --mb 2 --layers 4 --batch-split "
+        "--cp 2 --dry-run"
+    ).split()
+    outs = run_multi(args, procs=2, devs=2, timeout=180, extra_args={1: ["--cp-attn", "kv_gather"]})
     for i, (rc, o) in enumerate(outs):
       self.assertGreater(rc, 0, f"process {i}:\n{o[-3000:]}")  # an error, not killed at the deadline
       err = re.search(r"the processes built 2 different plans \((.*)\)", o)

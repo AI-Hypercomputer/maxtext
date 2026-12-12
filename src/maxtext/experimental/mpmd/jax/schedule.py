@@ -243,6 +243,46 @@ def validate(order, place, n_micro, *, modes=None, fuse=frozenset(), fuse_last=T
       raise ScheduleError(f"mode for ({c}, {m}) must be 'r' or a stash policy name, got {md!r}")
 
 
+def stream_runs(order, place, *, chunks=None, fuse_last=True):
+  """The runs a batch split of whole microbatches streams (ds_ep.StageConfig.batch_split_mode 'stream'): each stage's
+  maximal runs of one chunk's ops of one kind (F or B) on consecutive ascending microbatches, in the stage's own
+  sequence -- the fused last chunk's no-op backwards left out, as they run nothing (`fuse_last`) -> [(stage, chunk,
+  kind, (microbatch, ...), (order index, ...))], in the order the runs start.  A stream zips the microbatches of a
+  run in pairs (2q, 2q + 1), so every run must be of an even length, 2 or more: ScheduleError names the first that is
+  not -- a breadth-first order at an even number of microbatches passes, 1F1B's, interleaved 1F1B's, the
+  zero-bubble and the stash orders do not -- and an I or a W (a split backward does not stream).  `chunks`: the
+  chunks that stream (default every one); another chunk's op ends its stage's run and is left out."""
+  C = len(place)
+  runs, cur = [], {}
+  for j, a in enumerate(order):
+    c, k, m = a
+    s = place[c]
+    if fuse_last and c == C - 1 and k == "B":
+      continue
+    if chunks is not None and c not in chunks:
+      cur.pop(s, None)
+      continue
+    if k not in ("F", "B"):
+      raise ScheduleError(f"{_fmt(a)} at order[{j}]: a split backward's {k} does not stream")
+    r = cur.get(s)
+    if r is not None and (r[1], r[2]) == (c, k) and r[3][-1] + 1 == m:
+      r[3].append(m)
+      r[4].append(j)
+    else:
+      cur[s] = r = [s, c, k, [m], [j]]
+      runs.append(r)
+  for s, c, k, ms, js in runs:
+    if len(ms) < 2 or len(ms) % 2:
+      what = {"F": "forwards", "B": "backwards"}[k]
+      which = f"microbatch {ms[0]}" if len(ms) == 1 else f"microbatches {ms[0]}-{ms[-1]}"
+      raise ScheduleError(
+          f"stage {s} runs chunk {c}'s {what} of {which} (from order[{js[0]}], {_fmt((c, k, ms[0]))}) as a run of "
+          f"{len(ms)}: a stream pairs consecutive microbatches of one chunk, (2q, 2q + 1), so each stage's runs of one "
+          "chunk's forwards or backwards must be of an even length, 2 or more"
+      )
+  return [(s, c, k, tuple(ms), tuple(js)) for s, c, k, ms, js in runs]
+
+
 # --------------------------------------------------------------------- placement
 def placement(n_stages, chunks_per_stage=1, shape="circular"):
   """Which device owns each chunk.  Chunks are always in model order."""
@@ -1140,14 +1180,18 @@ def stash_estimates(k, policy, n_chunks):
   return out
 
 
-def timed_simulate(order, place, cost, xfer=0.0, fuse_last=False, *, modes=None, fuse=frozenset(), pair_gain=0.0):
+def timed_simulate(
+    order, place, cost, xfer=0.0, fuse_last=False, *, modes=None, fuse=frozenset(), pair_gain=0.0, ends=None
+):
   """Replay a fixed order with real costs.  -> (makespan, per-device busy).
 
   `cost(c, kind, mode)`, the older `cost(c, kind)`, or a program-cost table
   such as `V6E_COSTS`; `modes` gives each (c, m) its mode; a fused pair (j in
   `fuse`) is one program costing both halves minus `pair_gain`, whose results
   both land at its end.  `fuse_last`: the last chunk's F costs its F + B, or,
-  split (`splits_last`: W's of its own), its F + I.
+  split (`splits_last`: W's of its own), its F + I.  `ends`: a dict to fill
+  with each op's end, {(c, kind, m): ms} (the fused last chunk's no-op B at
+  its F's).
   """
   ndev = max(place) + 1
   C = max(c for c, _, _ in order) + 1
@@ -1185,6 +1229,8 @@ def timed_simulate(order, place, cost, xfer=0.0, fuse_last=False, *, modes=None,
         done[(c, "BI", m)] = t
     free[d] = t
     busy[d] += dur
+  if ends is not None:
+    ends.update((key, at) for key, at in done.items() if key[1] != "BI")
   return max(free), busy
 
 
