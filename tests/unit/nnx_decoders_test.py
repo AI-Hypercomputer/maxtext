@@ -25,6 +25,7 @@ Tests cover:
 
 # pylint: disable=unbalanced-tuple-unpacking
 import collections.abc
+import functools
 import os
 import re
 import shutil
@@ -57,7 +58,9 @@ from maxtext.common.common_types import (
     ShardMode,
 )
 from maxtext.configs import pyconfig
+from maxtext.configs import types as config_types
 from maxtext.integration.tunix.weight_mapping import raiden_unscan
+from maxtext.layers import attention_mla
 from maxtext.layers import fsdp_prefetch
 from maxtext.layers import fsdp_prefetch_inhomogeneous
 from maxtext.layers import linears
@@ -74,7 +77,7 @@ from maxtext.models import models
 from maxtext.models.gpt3 import Gpt3LayerNorm
 from maxtext.models.llama2 import LlamaDecoderLayer
 from maxtext.trainers.pre_train import train
-from maxtext.utils import maxtext_utils, maxtext_utils_nnx, model_creation_utils, sharding
+from maxtext.utils import maxtext_utils, maxtext_utils_nnx, model_creation_utils, pipeline_utils, sharding
 from maxtext.utils import train_utils
 from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT
 from tests.utils.test_helpers import get_test_config_path
@@ -1930,6 +1933,514 @@ class TestNNXDecoderQwen3_5(TestNNXDecoderQwen3Next):
         np.asarray(self._run(cfg, decoder, shared_embedding)),
         rtol=1e-3,
         atol=1e-3,
+    )
+
+
+def _logits_grads_and_lb_loss(cfg, decoder, shared_embedding):
+  """Logits, parameter gradients (of a fixed projection of the logits) and the trainer's mean MoE lb loss."""
+  batch, seq = cfg.global_batch_size_to_train_on, cfg.max_target_length
+  ids = jax.random.randint(jax.random.PRNGKey(0), (batch, seq), 0, cfg.vocab_size)
+  segment_ids = jnp.full((batch, seq), DECODING_ACTIVE_SEQUENCE_INDICATOR)
+  positions = jnp.broadcast_to(jnp.arange(seq)[None], (batch, seq))
+  projection = jax.random.normal(jax.random.PRNGKey(1), (batch, seq, cfg.vocab_size))
+  graphdef, params, rest = nnx.split(decoder, nnx.Param, ...)
+  emb_graphdef, emb_state = nnx.split(shared_embedding)
+
+  def loss_fn(params, rest, emb_state):
+    dec = nnx.merge(graphdef, params, rest, copy=True)
+    logits, _, _ = dec(
+        nnx.merge(emb_graphdef, emb_state, copy=True),
+        ids,
+        decoder_positions=positions,
+        decoder_segment_ids=segment_ids,
+        deterministic=True,
+        model_mode=MODEL_MODE_TRAIN,
+    )
+    intermediates = nnx.pop(dec, nnx.Intermediate).to_pure_dict()
+    lb_losses = jnp.concatenate(maxtext_utils.collect_intermediates_by_suffix(intermediates, "moe_lb_loss"))
+    return jnp.sum(logits * projection), (logits, maxtext_utils.mean_moe_lb_loss(intermediates, lb_losses))
+
+  with jax.set_mesh(decoder.mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+    grads, (logits, lb_loss) = jax.jit(jax.grad(loss_fn, has_aux=True))(params, rest, emb_state)
+  return logits, grads, lb_loss
+
+
+class TestNNXDecoderQwen3HybridPipeline(TestNNXDecoderQwen3Next):
+  """Pipeline parallelism over Qwen3.5 attention cycles: num_layers_per_pipeline_stage counts decoder layers.
+
+  With scan_layers=True the module stacked per stage is the block of one cycle, so a stage of
+  num_layers_per_pipeline_stage layers holds num_layers_per_pipeline_stage / cycle blocks; with scan_layers=False it
+  holds that many decoder layers, each typed by its stage-relative index.
+  """
+
+  MODEL_CONFIG = {**_QWEN3_5_CONFIG, "inhomogeneous_layer_cycle_interval": 2}
+
+  # The inherited non-pipelined wiring tests are covered by TestNNXDecoderQwen3_5.
+  test_decoder_regroups_flat_kv_caches_per_block = None
+  test_decoder_routes_per_layer_attention_metadata_by_global_layer = None
+  test_decoder_rejects_per_layer_attention_metadata_without_kv_caches = None
+  test_decoder_keeps_layers_past_the_last_whole_block = None
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 2:
+      self.skipTest("pipeline parallelism needs at least 2 devices")
+
+  def _build(self, num_decoder_layers, **overrides):
+    """Builds under the logical axis rules, as training does: the pipeline resolves its activation specs at init."""
+    cfg = _make_config(
+        **{**self.MODEL_CONFIG, "base_num_decoder_layers": num_decoder_layers, "scan_layers": True, **overrides}
+    )
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      return super()._build(num_decoder_layers, **overrides)
+
+  def _num_params(self, **overrides):
+    cfg = _make_config(**{**self.MODEL_CONFIG, **overrides})
+    _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+    return sum(int(np.prod(x.shape)) for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
+
+  def test_pipeline_builds_every_layer_once(self):
+    """The pipelined model has exactly the non-pipelined model's parameters (it used to build one block per layer)."""
+    for overrides in (
+        {"num_layers_per_pipeline_stage": 2},  # one block per stage, 2 circular repeats
+        {"num_layers_per_pipeline_stage": 4},  # two blocks per stage
+        {"num_layers_per_pipeline_stage": 4, "scan_layers_per_stage": True},
+        {"num_layers_per_pipeline_stage": 2, "pipeline_parallel_layers": 4},  # two blocks outside the pipeline
+        {"num_layers_per_pipeline_stage": 2, "scan_layers": False},
+        {"num_layers_per_pipeline_stage": 2, "scan_layers": False, "pipeline_parallel_layers": 4},
+    ):
+      with self.subTest(**overrides):
+        common = {"base_num_decoder_layers": 8, "scan_layers": overrides.get("scan_layers", True)}
+        self.assertEqual(
+            self._num_params(**{**common, "ici_pipeline_parallelism": 2, **overrides}), self._num_params(**common)
+        )
+
+  def test_optimizer_state_keeps_the_pipeline_axes(self):
+    """The optimizer state of a stage weight is sharded like the weight, [repeats, stages, ...] included.
+
+    nnx.Optimizer rebuilds every variable from its metadata, and Flax maps a `sharding_names` entry (the axis names
+    before the stage vmap, left by nnx_scan.create_scanned_layers on the block's linear-attention stack) onto
+    `out_sharding`, which used to drop the pipeline axes from the optimizer state's sharding.
+    """
+    cfg = _make_config(
+        **{
+            **self.MODEL_CONFIG,
+            "base_num_decoder_layers": 8,
+            "ici_pipeline_parallelism": 2,
+            "num_layers_per_pipeline_stage": 2,
+        }
+    )
+    create_model, _ = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+
+    def init_optimizer():
+      model = create_model()
+      return model, nnx.Optimizer(model, train_utils.create_training_optimizer(cfg, model)[1], wrt=nnx.Param)
+
+    model, optimizer = nnx.eval_shape(init_optimizer)
+    expected = {
+        path: var.get_metadata("out_sharding", None)
+        for path, var in nnx.to_flat_state(nnx.state(model.decoder.pipeline_module.layers, nnx.Param))
+    }
+    mu = optimizer.opt_state[0].mu["decoder"]["pipeline_module"]["layers"]
+    self.assertEqual(len(expected), len(nnx.to_flat_state(mu)))
+    for path, var in nnx.to_flat_state(mu):
+      self.assertEqual(var.get_metadata("out_sharding", None), expected[path], str(path))
+
+  def test_stage_blocks_rematerialize_their_sub_layers(self):
+    """Each cycle block remats its sub-layers, also inside the pipeline's iteration remat and with weight prefetching.
+
+    Remat of a whole stage iteration alone keeps every sub-layer's activations live at once in the backward pass (an
+    OOM at qwen3.8 scale); the iteration remat policy saves each sub-layer's input, so the nesting adds no FLOPs.
+    """
+    custom_remat_inputs = {"remat_policy": "custom", "decoder_layer_input": "remat"}
+    for overrides, internal_remat in (
+        ({}, True),
+        ({"set_remat_policy_on_pipeline_iterations": False}, True),
+        ({"pipeline_fsdp_ag_per_repeat": True}, True),
+        (
+            {"base_num_decoder_layers": 6, "real_pipeline_parallel_layers": 6},
+            True,
+        ),  # padded: blocks of a sequential stage
+        ({"remat_policy": "custom"}, True),  # the custom policy saves decoder_layer_input by default
+        # A custom policy that remats the sub-layer inputs makes the iteration replay every sub-layer, so nesting would
+        # add a third forward pass: the block leaves remat to the iteration, unless there is no iteration remat.
+        (custom_remat_inputs, False),
+        ({**custom_remat_inputs, "set_remat_policy_on_pipeline_iterations": False}, True),
+    ):
+      with self.subTest(**overrides):
+        cfg = _make_config(
+            **{
+                **self.MODEL_CONFIG,
+                "base_num_decoder_layers": 8,
+                "scan_layers": True,
+                "ici_pipeline_parallelism": 2,
+                "num_layers_per_pipeline_stage": 2,
+                **overrides,
+            }
+        )
+        _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+        stage = model.decoder.pipeline_module.layers
+        block = stage.layers_0 if isinstance(stage, nnx_decoders.NNXSequentialPipelineStage) else stage
+        self.assertIsInstance(block, qwen3_5.Qwen3_5ScannableBlock)
+        self.assertEqual(block.apply_internal_remat, internal_remat)
+
+  def test_unscanned_stage_layers_follow_the_cycle(self):
+    """With scan_layers=False each stage layer gets its stage-relative layer_idx, i.e. its global attention type."""
+    cfg = _make_config(
+        **{
+            **self.MODEL_CONFIG,
+            "base_num_decoder_layers": 8,
+            "scan_layers": False,
+            "ici_pipeline_parallelism": 2,
+            "num_layers_per_pipeline_stage": 4,
+        }
+    )
+    _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+    stage = model.decoder.pipeline_module.layers
+    cycle = cfg.inhomogeneous_layer_cycle_interval
+    for i in range(cfg.num_layers_per_pipeline_stage):
+      self.assertEqual(getattr(stage, f"layers_{i}").is_full_attention_layer, (i + 1) % cycle == 0, f"layer {i}")
+
+  def test_circular_pipeline_matches_the_non_pipelined_decoder(self):
+    """Two stages x two repeats of one block each give the non-pipelined decoder's logits for the same weights.
+
+    Block b of the scanned decoder runs on stage b % stages in repeat b // stages (see pipeline.py), so the pipeline
+    weights are the scanned blocks reshaped to [repeats, stages, ...]; a misplaced block or layer changes the logits.
+    """
+    cfg, decoder, shared_embedding = self._build(8)
+    pp_cfg, pp_decoder, _ = self._build(8, ici_pipeline_parallelism=2, num_layers_per_pipeline_stage=2)
+    self.assertEqual((pp_cfg.num_pipeline_repeats, pp_cfg.num_pipeline_microbatches), (2, 2))
+
+    stage_shape = (pp_cfg.num_pipeline_repeats, pp_cfg.ici_pipeline_parallelism)
+
+    def to_pipeline_layout(x):
+      blocks = jnp.moveaxis(x, cfg.param_scan_axis, 0)
+      return blocks.reshape(stage_shape + blocks.shape[1:])
+
+    nnx.update(pp_decoder.pipeline_module.layers, jax.tree.map(to_pipeline_layout, nnx.state(decoder.layers, nnx.Param)))
+    for name in ("decoder_norm", "logits_dense"):
+      if hasattr(decoder, name):
+        nnx.update(getattr(pp_decoder, name), nnx.state(getattr(decoder, name), nnx.Param))
+
+    # The pipeline's stage shifts are shard_maps whose specs come from the logical axis rules, as in training.
+    with jax.set_mesh(pp_decoder.mesh), nn_partitioning.axis_rules(pp_cfg.logical_axis_rules):
+      pp_logits = self._run(pp_cfg, pp_decoder, shared_embedding)
+    np.testing.assert_allclose(
+        np.asarray(pp_logits), np.asarray(self._run(cfg, decoder, shared_embedding)), rtol=1e-4, atol=1e-4
+    )
+
+  # ---- Padding (real_pipeline_parallel_layers): 3 blocks in 4 block slots, the last one a no-op. ----
+
+  def test_padding_builds_one_extra_cycle_per_padding_slot(self):
+    """A padded pipeline has the non-pipelined model's parameters plus one cycle (the no-op slot's)."""
+    cycle_params = self._num_params(base_num_decoder_layers=8) - self._num_params(base_num_decoder_layers=6)
+    for overrides in (
+        {"num_layers_per_pipeline_stage": 2},  # one block per stage, 2 repeats: the last stage of repeat 1 is a no-op
+        {"num_layers_per_pipeline_stage": 4},  # two blocks per stage, 1 repeat: stage 1's second block is a no-op
+        {"num_layers_per_pipeline_stage": 2, "scan_layers": False},  # the no-op slot is stage 1's last 2 layers
+    ):
+      with self.subTest(**overrides):
+        common = {"base_num_decoder_layers": 6, "scan_layers": overrides.get("scan_layers", True)}
+        padded = {**common, "ici_pipeline_parallelism": 2, "real_pipeline_parallel_layers": 6, **overrides}
+        self.assertEqual(self._num_params(**padded), self._num_params(**common) + cycle_params)
+
+  def _padded_transplant(self, cfg, decoder, pp_cfg, pp_decoder):
+    """Copies the non-pipelined decoder's blocks into the pipeline's real slots and seeds its padding slots.
+
+    Slot q = chunk * units + j is the j-th block of chunk = repeat * stages + stage; the blocks fill the slots in that
+    order and the padding slots are the last block of each of the last chunks (configs/types.py). The padding slots get
+    large deterministic weights, so a leak of the no-op slot into the outputs or gradients cannot hide. Returns the
+    padding slots as (layers_{j} index, stage weight index).
+    """
+    num_stages, repeats = pp_cfg.ici_pipeline_parallelism, pp_cfg.num_pipeline_repeats
+    cycle = pp_cfg.inhomogeneous_layer_cycle_interval
+    units = pp_cfg.num_layers_per_pipeline_stage // cycle
+    num_chunks = num_stages * repeats
+    num_padding = (pp_cfg.pipeline_parallel_layers - pp_cfg.real_pipeline_parallel_layers) // cycle
+    sources, padding_slots = [], []
+    for q in range(num_chunks * units):
+      chunk, j = divmod(q, units)
+      if chunk >= num_chunks - num_padding and j == units - 1:
+        sources.append(None)
+        padding_slots.append((j, divmod(chunk, num_stages) if repeats > 1 else (chunk,)))
+      else:
+        sources.append(q - len(padding_slots))
+    stage_shape = (repeats, num_stages) if repeats > 1 else (num_stages,)
+    blocks = jax.tree.map(np.asarray, nnx.state(decoder.layers, nnx.Param).to_pure_dict())
+
+    def copy_into(module, values):
+      """Sets `module`'s params to `values` (a pure dict of host arrays), placed like the params they replace."""
+      for path, var in nnx.to_flat_state(nnx.state(module, nnx.Param)):
+        old = var.get_value()
+        value = jnp.asarray(functools.reduce(lambda tree, key: tree[key], path, values), old.dtype)
+        var.set_value(jax.device_put(value, old.sharding) if isinstance(old.sharding, NamedSharding) else value)
+
+    for j in range(units):
+
+      def to_slots(x, j=j):
+        x = np.moveaxis(x, cfg.param_scan_axis, 0)
+        seed = 2.0 * np.sin(np.arange(x[0].size, dtype=x.dtype).reshape(x[0].shape) + 0.5)
+        slots = [seed if sources[c * units + j] is None else x[sources[c * units + j]] for c in range(num_chunks)]
+        return np.stack(slots).reshape(stage_shape + x.shape[1:])
+
+      copy_into(getattr(pp_decoder.pipeline_module.layers, f"layers_{j}"), jax.tree.map(to_slots, blocks))
+    for name in ("decoder_norm", "logits_dense"):
+      if hasattr(decoder, name):
+        copy_into(getattr(pp_decoder, name), nnx.state(getattr(decoder, name), nnx.Param).to_pure_dict())
+    return padding_slots
+
+  def test_padded_pipeline_matches_the_non_pipelined_decoder(self):
+    """3 blocks in 4 block slots, the last one a no-op: the non-pipelined logits, gradients and load-balance loss.
+
+    Circular (2 stages x 2 repeats of one block) and 2 stages of two blocks. The no-op slot, seeded with large
+    weights, gets exactly zero gradients; its sown lb losses are zeroed and counted out of the trainer's mean
+    (maxtext_utils.mean_moe_lb_loss), which a plain mean over the 4 slots would bias by 3/4. Also with the stage weights
+    gathered per repeat (weight prefetching, BSW: the mask is staged with the weights through its custom VJPs, with a
+    float0 cotangent, and the weights built without logical axis names, e.g. GDN's A_log, are named by their pipeline
+    dims) or once (pipeline_fsdp_ag_once).
+    """
+    overrides = {"load_balance_loss_weight": 0.01}
+    cfg, decoder, shared_embedding = self._build(6, **overrides)
+    ref_logits, ref_grads, ref_lb = _logits_grads_and_lb_loss(cfg, decoder, shared_embedding)
+    ref_blocks = jax.tree.map(lambda g: jnp.moveaxis(g, cfg.param_scan_axis, 0), ref_grads["layers"].to_pure_dict())
+    circular = (2, 2, [[True, True], [True, False]])
+    for (layers_per_stage, repeats, mask), pipeline_options in (
+        (circular, {}),
+        ((4, 1, [True, False]), {}),
+        (circular, {"pipeline_fsdp_ag_per_repeat": True}),
+        (circular, {"pipeline_fsdp_ag_per_repeat": True, "pipeline_bsw_phase_split": True}),
+        (circular, {"pipeline_fsdp_ag_once": True}),
+    ):
+      with self.subTest(num_layers_per_pipeline_stage=layers_per_stage, **pipeline_options):
+        pp_cfg, pp_decoder, pp_embedding = self._build(
+            6,
+            ici_pipeline_parallelism=2,
+            num_layers_per_pipeline_stage=layers_per_stage,
+            real_pipeline_parallel_layers=6,
+            **overrides,
+            **pipeline_options,
+        )
+        # The same initializer seed, on the pipeline's mesh, where its gradients are taken.
+        for pp_emb, emb in zip(jax.tree.leaves(nnx.state(pp_embedding)), jax.tree.leaves(nnx.state(shared_embedding))):
+          np.testing.assert_array_equal(np.asarray(pp_emb), np.asarray(emb))
+        self.assertEqual((pp_cfg.num_pipeline_repeats, pp_cfg.pipeline_parallel_layers), (repeats, 8))
+        stage = pp_decoder.pipeline_module.layers
+        self.assertIsInstance(stage, nnx_decoders.NNXSequentialPipelineStage)
+        np.testing.assert_array_equal(np.asarray(stage.last_unit_active.get_value()), np.asarray(mask))
+        padding_slots = self._padded_transplant(cfg, decoder, pp_cfg, pp_decoder)
+
+        logits, grads, lb = _logits_grads_and_lb_loss(pp_cfg, pp_decoder, pp_embedding)
+        np.testing.assert_allclose(np.asarray(logits), np.asarray(ref_logits), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(float(lb), float(ref_lb), rtol=1e-5)
+        stage_grads = grads["pipeline_module"]["layers"].to_pure_dict()
+        self.assertEqual(len(padding_slots), 1)
+        for j, index in padding_slots:
+          for g in jax.tree.leaves(stage_grads[f"layers_{j}"]):
+            np.testing.assert_array_equal(np.asarray(g[index]), 0.0)
+        units = layers_per_stage // pp_cfg.inhomogeneous_layer_cycle_interval
+        for block in range(3):  # real slot q = block: chunk q // units, its (q % units)-th block
+          chunk, j = divmod(block, units)
+          index = divmod(chunk, 2) if repeats > 1 else (chunk,)
+          for g, ref in zip(jax.tree.leaves(stage_grads[f"layers_{j}"]), jax.tree.leaves(ref_blocks), strict=True):
+            ref = np.asarray(ref[block])
+            np.testing.assert_allclose(np.asarray(g[index]), ref, rtol=0, atol=1e-4 * np.abs(ref).max() + 1e-7)
+
+
+class TestNNXDecoderPipelinePadding(unittest.TestCase):
+  """real_pipeline_parallel_layers on a decoder of plain layers: a padding slot is one layer, run as an identity.
+
+  Mixtral, so that the padding slot also sows MoE load-balance losses, which it zeroes and counts out of the mean.
+  """
+
+  MODEL_CONFIG = {
+      "decoder_block": "mixtral",
+      "base_num_decoder_layers": 3,
+      "scan_layers": True,
+      "dtype": "float32",
+      "weight_dtype": "float32",
+      "num_experts": 4,
+      "num_experts_per_tok": 2,
+      "base_moe_mlp_dim": _BASE_CONFIG["base_mlp_dim"],  # a fully MoE model
+      "sparse_matmul": False,
+      "megablox": False,
+      "capacity_factor": -1,
+      "load_balance_loss_weight": 0.01,
+  }
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 2:
+      self.skipTest("pipeline parallelism needs at least 2 devices")
+
+  def _build(self, **overrides):
+    """Builds the decoder and its shared embedding (the same initializer seeds) under the logical axis rules."""
+    cfg = _make_config(**{**self.MODEL_CONFIG, **overrides})
+    mesh = _make_mesh(cfg)
+
+    def init():
+      decoder = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      embedding = Embed(cfg.vocab_size, cfg.emb_dim, cfg, mesh, dtype=cfg.dtype, rngs=nnx.Rngs(params=0))
+      return decoder, embedding
+
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      decoder, embedding = nnx.jit(init)()
+    return cfg, decoder, embedding
+
+  def test_padded_pipeline_matches_the_non_pipelined_decoder(self):
+    """3 layers on 2 stages x 2 repeats of one layer: the last stage of repeat 1 is a no-op (seeded with large weights).
+
+    The logits, the real layers' gradients and the trainer's mean lb loss are the non-pipelined decoder's (a plain mean
+    over the 4 slots would be 3/4 of it), and the no-op layer's gradients are exactly zero. Also with weight prefetching.
+    """
+    cfg, decoder, embedding = self._build()
+    ref_logits, ref_grads, ref_lb = _logits_grads_and_lb_loss(cfg, decoder, embedding)
+    ref_layers = jax.tree.map(
+        lambda g: np.moveaxis(np.asarray(g), cfg.param_scan_axis, 0), ref_grads["layers"].to_pure_dict()
+    )
+
+    def place_like(value, like):
+      """`value` placed like the param `like` it replaces (left uncommitted if that is not mesh-sharded)."""
+      value = jnp.asarray(value, like.dtype)
+      return jax.device_put(value, like.sharding) if isinstance(like.sharding, NamedSharding) else value
+
+    def to_slots(x, like):
+      """The 3 layers and a no-op layer (large deterministic weights) stacked [repeats, stages, ...]."""
+      layers = np.moveaxis(np.asarray(x), cfg.param_scan_axis, 0)
+      padding = 2.0 * np.sin(np.arange(layers[0].size, dtype=layers.dtype).reshape(layers[0].shape) + 0.5)
+      return place_like(np.concatenate([layers, padding[None]]).reshape((2, 2) + layers.shape[1:]), like)
+
+    def transplant(ref_module, pp_module, to_pp):
+      """Sets `pp_module`'s params to to_pp(reference param, pipeline param)."""
+      pp_params = nnx.state(pp_module, nnx.Param)
+      ref_params = nnx.state(ref_module, nnx.Param).to_pure_dict()
+      nnx.replace_by_pure_dict(pp_params, jax.tree.map(to_pp, ref_params, pp_params.to_pure_dict()))
+      nnx.update(pp_module, pp_params)
+
+    for pipeline_options in ({}, {"pipeline_fsdp_ag_per_repeat": True}):
+      with self.subTest(**pipeline_options):
+        pp_cfg, pp_decoder, pp_embedding = self._build(
+            ici_pipeline_parallelism=2, real_pipeline_parallel_layers=3, **pipeline_options
+        )
+        self.assertEqual((pp_cfg.num_pipeline_repeats, pp_cfg.pipeline_parallel_layers), (2, 4))
+        stage = pp_decoder.pipeline_module.layers
+        np.testing.assert_array_equal(np.asarray(stage.last_unit_active.get_value()), [[True, True], [True, False]])
+        transplant(decoder.layers, stage.layers_0, to_slots)
+        for name in ("decoder_norm", "logits_dense"):
+          if hasattr(decoder, name):
+            transplant(getattr(decoder, name), getattr(pp_decoder, name), lambda x, like: place_like(np.asarray(x), like))
+
+        logits, grads, lb = _logits_grads_and_lb_loss(pp_cfg, pp_decoder, pp_embedding)
+        np.testing.assert_allclose(np.asarray(logits), np.asarray(ref_logits), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(float(lb), float(ref_lb), rtol=1e-5)
+        self.assertGreater(float(ref_lb), 0.0)
+        stage_grads = jax.tree.map(np.asarray, grads["pipeline_module"]["layers"]["layers_0"].to_pure_dict())
+        for g, ref in zip(jax.tree.leaves(stage_grads), jax.tree.leaves(ref_layers), strict=True):
+          np.testing.assert_array_equal(g[1, 1], 0.0)  # the no-op slot: repeat 1, stage 1
+          for layer in range(3):  # real layer q: repeat q // 2, stage q % 2
+            np.testing.assert_allclose(
+                g[divmod(layer, 2)], ref[layer], rtol=0, atol=1e-4 * np.abs(ref[layer]).max() + 1e-7
+            )
+
+
+class _SowingLayer(nnx.Module):
+  """A stage layer sowing per-layer values as decoder layers do: MoE lb loss, indexer loss, load ratio, a statistic."""
+
+  def __init__(self, config, mesh, quant, model_mode, *, rngs):
+    del config, mesh, quant, model_mode
+    self.kernel = nnx.Param(0.3 * jax.random.normal(rngs.params(), (8, 8)))
+
+  def __call__(self, inputs, decoder_segment_ids, decoder_positions, deterministic, model_mode):
+    del decoder_segment_ids, decoder_positions, deterministic, model_mode
+    outputs = jnp.tanh(inputs @ self.kernel)
+    self.sow(nnx.Intermediate, "moe_lb_loss", jnp.mean(outputs**2))
+    self.indexer_loss = attention_mla.indexer_losses(jnp.mean(outputs))  # assigned, as MLA does
+    self.sow(nnx.Intermediate, "moe_max_load_ratio", jnp.max(jnp.abs(outputs)))
+    self.sow(nnx.Intermediate, "activation_mean", jnp.mean(outputs))  # not averaged by the trainers: no count
+    return outputs
+
+
+class TestNNXSequentialPipelineStagePadding(unittest.TestCase):
+  """The padding slot of a stage (its last layer here) runs as an identity wherever its StageActiveMaskVar is False."""
+
+  def _stage(self):
+    return nnx_decoders.NNXSequentialPipelineStage(
+        _SowingLayer,
+        2,
+        SimpleNamespace(scan_layers=False),
+        None,
+        None,
+        MODEL_MODE_TRAIN,
+        rngs=nnx.Rngs(params=0),
+        padding_slot_layers=1,
+    )
+
+  def test_inactive_slot_is_an_identity_whose_averaged_values_are_counted_out(self):
+    inputs = jax.random.normal(jax.random.PRNGKey(1), (2, 4, 8))
+    for active in (True, False):
+      with self.subTest(active=active):
+        stage = self._stage()
+        stage.last_unit_active.set_value(jnp.array(active))
+        outputs = stage(inputs, None, None, True, MODEL_MODE_TRAIN)
+        first = jnp.tanh(inputs @ stage.layers_0.kernel.get_value())
+        expected = jnp.tanh(first @ stage.layers_1.kernel.get_value()) if active else first
+        np.testing.assert_array_equal(np.asarray(outputs), np.asarray(expected))
+        sown = nnx.pop(stage, nnx.Intermediate).to_pure_dict()
+        slot = jax.tree.leaves(sown["layers_1"])
+        self.assertEqual(len(slot), 4)
+        self.assertEqual(all(bool(jnp.all(x == 0)) for x in slot), not active)
+        # The values the trainers average over the layers get a count of the entries zeroed (one each here).
+        for name in pipeline_utils.PADDING_AWARE_MEAN_SOWN_NAMES:
+          self.assertEqual(float(sown[pipeline_utils.padding_entries_name(name)]), 0.0 if active else 1.0, name)
+        self.assertNotIn(pipeline_utils.padding_entries_name("activation_mean"), sown)
+
+  def test_inactive_slot_gets_zero_gradients_and_keeps_only_the_mask_for_the_backward_pass(self):
+    """Under the pipeline's stage vmap the masking select keeps the per-stage bool, not an activation-sized one.
+
+    jnp.where's VJP keeps its predicate broadcast to the activations' shape, which a pipeline would keep for every
+    iteration; per stage the mask is a scalar.
+    """
+    graphdef, params, rest = nnx.split(self._stage(), nnx.Param, ...)
+    stage_params = jax.tree.map(lambda x: jnp.stack([x, x]), params)  # 2 stages
+    stage_rest = jax.tree.map(lambda x: jnp.stack([x, x]), rest)
+    stage_rest["last_unit_active"].set_value(jnp.array([True, False]))
+    inputs = jax.random.normal(jax.random.PRNGKey(1), (2, 2, 4, 8))
+
+    def run(stage_params, inputs):
+      def one_stage(p, r, x):
+        return nnx.merge(graphdef, p, r, copy=True)(x, None, None, True, MODEL_MODE_TRAIN)
+
+      return jnp.sum(jax.vmap(one_stage)(stage_params, stage_rest, inputs) ** 2)
+
+    _, vjp_fn = jax.vjp(run, stage_params, inputs)
+    bool_residuals = {x.shape for x in jax.tree.leaves(vjp_fn) if getattr(x, "dtype", None) == jnp.bool_}
+    self.assertEqual(bool_residuals, {(2,)})
+    param_grads, _ = vjp_fn(jnp.ones(()))
+    slot_grad = np.asarray(param_grads["layers_1"]["kernel"].get_value())
+    np.testing.assert_array_equal(slot_grad[1], 0.0)  # stage 1: the padding slot
+    self.assertGreater(np.abs(slot_grad[0]).sum(), 0.0)
+
+
+class TestPipelinePaddingDecoders(unittest.TestCase):
+  """Which decoders real_pipeline_parallel_layers supports."""
+
+  def test_multi_layer_scanned_block_decoders_are_the_ones_padding_rejects(self):
+    """configs/types.py rejects padding for every decoder whose scanned class is a block of layers, except the qwen3s.
+
+    The pipeline stacks a decoder's scanned class as one layer, so for a multi-layer block it counts blocks; Qwen3-Next
+    and Qwen3.5 are counted in layers (and padded by attention cycle).
+    """
+    scanned_blocks = set()
+    for block in DecoderBlockType:
+      fake_decoder = SimpleNamespace(config=SimpleNamespace(decoder_block=block, scan_layers=True))
+      try:
+        classes = NNXDecoder.get_decoder_layers(fake_decoder)
+      except ValueError:  # not a decoder of NNXDecoder
+        continue
+      if any(cls.__name__.endswith("ScannableBlock") for cls in classes):
+        scanned_blocks.add(block)
+    self.assertEqual(
+        scanned_blocks - {DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5},
+        set(config_types._MULTI_LAYER_SCANNED_BLOCK_DECODERS),  # pylint: disable=protected-access
     )
 
 

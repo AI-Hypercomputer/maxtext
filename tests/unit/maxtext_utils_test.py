@@ -183,6 +183,69 @@ class TestNestedValueRetrieval(unittest.TestCase):
     self.assertEqual(result, expected_value)
 
 
+class TestSownMoeLbLoss(unittest.TestCase):
+  """The trainer's MoE load-balance loss: the mean of the sown per-layer losses over the real layers."""
+
+  def test_mean_leaves_out_pipeline_padding_entries(self):
+    # A pipeline stacks the sown losses [repeats, stages]; the padding slot (repeat 1, stage 1) zeroed its one entry
+    # and sowed that count. The mean is over the 3 real layers, not the 4 slots.
+    sown = {
+        "decoder": {
+            "pipeline_module": {
+                "layers": {
+                    "mlp": {"moe_lb_loss": jnp.array([[1.0, 2.0], [3.0, 0.0]])},
+                    "moe_lb_loss_padding_entries": jnp.array([[0.0, 0.0], [0.0, 1.0]]),
+                }
+            }
+        }
+    }
+    lb_losses = jnp.concatenate(maxtext_utils.collect_intermediates_by_suffix(sown, "moe_lb_loss"))
+    self.assertEqual(lb_losses.shape, (4,))
+    self.assertAlmostEqual(float(maxtext_utils.mean_moe_lb_loss(sown, lb_losses)), 2.0)
+    # Without padding it is the plain mean.
+    unpadded = {"decoder": {"layers": {"mlp": {"moe_lb_loss": jnp.array([1.0, 2.0, 3.0, 6.0])}}}}
+    lb_losses = jnp.concatenate(maxtext_utils.collect_intermediates_by_suffix(unpadded, "moe_lb_loss"))
+    self.assertAlmostEqual(float(maxtext_utils.mean_moe_lb_loss(unpadded, lb_losses)), 3.0)
+
+  def test_every_averaged_value_leaves_out_its_own_padding_entries(self):
+    # A padding slot counts what it zeroed per value name: here the indexer loss of DeepSeek-3.2's MoE layers in the
+    # pipeline (the first, dense layer runs outside it) and the lb loss, whose count must not leak into the other mean.
+    sown = {
+        "decoder": {
+            "dense_layers_0": {"self_attention": {"indexer_loss": jnp.array(4.0)}},
+            "pipeline_module": {
+                "layers": {
+                    "layers_0": {
+                        "self_attention": {"indexer_loss": jnp.array([[1.0, 2.0], [3.0, 0.0]])},
+                        "mlp": {"moe_lb_loss": jnp.array([[1.0, 1.0], [1.0, 0.0]])},
+                    },
+                    "indexer_loss_padding_entries": jnp.array([[0.0, 0.0], [0.0, 1.0]]),
+                    "moe_lb_loss_padding_entries": jnp.array([[0.0, 0.0], [0.0, 1.0]]),
+                }
+            },
+        }
+    }
+    indexer_losses = jnp.concatenate(
+        [jnp.atleast_1d(x) for x in maxtext_utils.collect_intermediates_by_suffix(sown, "indexer_loss")]
+    )
+    self.assertEqual(indexer_losses.shape, (5,))  # 1 dense + 4 pipeline slots, the padding count not among them
+    self.assertAlmostEqual(float(maxtext_utils.mean_over_real_layers(sown, "indexer_loss", indexer_losses)), 2.5)
+    lb_losses = jnp.concatenate(maxtext_utils.collect_intermediates_by_suffix(sown, "moe_lb_loss"))
+    self.assertAlmostEqual(float(maxtext_utils.mean_moe_lb_loss(sown, lb_losses)), 1.0)
+
+  def test_collects_values_explicitly_sharded_on_a_minor_dim(self):
+    # Under shard_mode=explicit a pipeline keeps its per-layer metrics [repeats, stages] sharded over 'stage'.
+    if jax.device_count() < 2:
+      self.skipTest("needs 2 devices")
+    mesh = jax.make_mesh((2,), ("stage",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+      per_layer = jax.device_put(jnp.arange(6.0).reshape(3, 2), NamedSharding(mesh, PartitionSpec(None, "stage")))
+      (flat,) = jax.jit(lambda x: maxtext_utils.collect_intermediates_by_suffix({"moe_lb_loss": x}, "moe_lb_loss"))(
+          per_layer
+      )
+    np.testing.assert_array_equal(np.asarray(flat), np.arange(6.0))
+
+
 class UpdateStateParamTest(unittest.TestCase):
 
   def setUp(self):

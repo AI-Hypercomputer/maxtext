@@ -12,15 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for maxtext.utils.pipeline_utils: the BSW partition-spec and explicit-sharding stage-mesh helpers."""
+"""Unit tests for maxtext.utils.pipeline_utils: BSW partition specs, stage meshes and padding-slot state."""
 
 import unittest
 
+from flax import nnx
 import jax
+import jax.numpy as jnp
 from jax.sharding import AxisType, Mesh, PartitionSpec as P
 import numpy as np
 
-from maxtext.common.common_types import ShardMode
+from maxtext.common.common_types import ConfigDerivedVariable, ShardMode
 from maxtext.utils import pipeline_utils
 
 # The axes from_repeat_weights_to_bsw and get_current_weights_from_bsw remove ("expert" is added for non-MoE weights).
@@ -92,6 +94,63 @@ class DeriveStageWeightPartitionSpecsTest(unittest.TestCase):
         ),
         {"layers_0": expected_layer, "layers_1": expected_layer},
     )
+
+
+class RoutedMoePathTest(unittest.TestCase):
+
+  def test_qwen3_hybrid_routed_experts_keep_expert_sharding(self):
+    # Qwen3-Next / Qwen3.5 name their routed-expert block `routed_experts`: its weights keep 'expert' in the BSW, while
+    # the shared expert's are gathered over it like any non-MoE weight.
+    specs = {
+        "global_layer": {
+            "mlp": {
+                "routed_experts": {"wi_0": P(None, "stage", "expert", "fsdp", None)},
+                "shared_expert": {"wi_0": {"kernel": P(None, "stage", ("fsdp", "expert"), None)}},
+            }
+        }
+    }
+    self.assertEqual(
+        pipeline_utils.derive_stage_weight_partition_specs(specs, list(AXES_TO_REMOVE)),
+        {
+            "global_layer": {
+                "mlp": {
+                    "routed_experts": {"wi_0": P("stage", "expert", None, None)},
+                    "shared_expert": {"wi_0": {"kernel": P("stage", None, None)}},
+                }
+            }
+        },
+    )
+
+
+class PaddingSlotStateTest(unittest.TestCase):
+  """State of the pipeline padding slots (real_pipeline_parallel_layers)."""
+
+  def test_stage_active_mask_is_staged_like_a_weight_and_never_checkpointed(self):
+    # The pipeline stacks and gathers the static state per (repeat, stage) like the weights; anything else non-Param
+    # in the stage would have to be RNG state.
+    mask = pipeline_utils.StageActiveMaskVar(np.ones((2, 4), dtype=bool))
+    self.assertTrue(pipeline_utils.is_static_param(("layers", "last_unit_active"), mask))
+    self.assertFalse(pipeline_utils.is_static_param(("layers", "moe_lb_loss"), nnx.Intermediate(np.zeros(()))))
+    # The config sets it whenever the model is built; checkpoints skip it (train_state_nnx.split_for_checkpoint).
+    self.assertIsInstance(mask, ConfigDerivedVariable)
+
+  def test_padding_counts_are_kept_per_layer(self):
+    # The counts a padding slot sows are the same in every microbatch: reduced to themselves, never summed over them
+    # (the default for an integer metric).
+    names = [pipeline_utils.padding_entries_name(name) for name in pipeline_utils.PADDING_AWARE_MEAN_SOWN_NAMES]
+    self.assertEqual(names[:2], ["moe_lb_loss_padding_entries", "indexer_loss_padding_entries"])
+    counts = {name: nnx.Intermediate(np.zeros((), np.int32)) for name in names}
+    _, treedef, *_ = pipeline_utils.flatten_nnx_state(nnx.State(counts))
+    num_repeats, num_microbatches, num_stages = 2, 4, 2
+    # Sown [iterations, stages]: stage 1 of repeat 1 is the padding slot (4 entries), the rest real layers.
+    iterations = num_repeats * num_microbatches + num_stages - 1
+    sown = np.zeros((iterations, num_stages), np.int32)
+    sown[num_microbatches + 1 :, 1] = 4
+    per_layer = pipeline_utils.reduce_sown_metrics_per_layer(
+        [jnp.asarray(sown)] * len(names), treedef, num_repeats, num_microbatches, num_stages, forwarding_delay=1
+    )
+    for count in per_layer:
+      np.testing.assert_array_equal(np.asarray(count), [[0, 0], [0, 4]])
 
 
 def _one_device_mesh(axis_types):

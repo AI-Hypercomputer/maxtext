@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding
 
+from maxtext.common.common_types import ConfigDerivedVariable
 from maxtext.utils import max_logging
 
 
@@ -276,15 +277,15 @@ def from_linen_checkpoint_dict(linen_pure_dict):
 
 def _split_checkpoint_components(state: nnx.State):
   """Partitions an nnx.State by Variable type into `(linen_state, aux, ephemeral, custom_model)`."""
-  params, rng_state, batch_stats, caches, intermediates, rest = nnx.split_state(
-      state, nnx.Param, nnx.RngState, nnx.BatchStat, nnx.Cache, nnx.Intermediate, ...
+  params, rng_state, batch_stats, caches, intermediates, config_derived, rest = nnx.split_state(
+      state, nnx.Param, nnx.RngState, nnx.BatchStat, nnx.Cache, nnx.Intermediate, ConfigDerivedVariable, ...
   )
   optimizer = nnx.State({"optimizer": rest["optimizer"]}) if "optimizer" in rest else nnx.State({})
   custom_model = rest["model"] if "model" in rest else nnx.State({})
   custom = nnx.State({"model": custom_model}) if "model" in rest else nnx.State({})
   linen_state = nnx.merge_state(params, optimizer)
   aux = nnx.merge_state(rng_state, batch_stats, custom)
-  ephemeral = nnx.merge_state(caches, intermediates)
+  ephemeral = nnx.merge_state(caches, intermediates, config_derived)
   return linen_state, aux, ephemeral, custom_model
 
 
@@ -296,7 +297,9 @@ def split_for_checkpoint(state: nnx.State):
       Its model side is pure nnx.Param, so it maps to the Linen `params` collection cleanly.
     aux:         rngs/dropout, batch stats, and any other persistent model variable (e.g. a
       frozen routing table) -> nnx_aux.
-    ephemeral:   caches and intermediates, which are recomputed and so are not checkpointed.
+    ephemeral:   caches, intermediates and ConfigDerivedVariables (e.g. a pipeline's padding-slot
+      mask), which are recomputed or rebuilt from the config and so are not checkpointed: a
+      restore leaves them as they were initialized.
 
   The type-based catch-all `rest` mixes the optimizer (under "optimizer") with any custom
   persistent variable (under "model"); they route to different places, so they're split apart

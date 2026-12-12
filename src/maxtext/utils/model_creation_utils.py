@@ -48,7 +48,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common import checkpointing
-from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
+from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN, NON_WEIGHT_VARIABLE_TYPES
 from maxtext.configs import pyconfig
 from maxtext.experimental.lineage import lineage_adapter
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
@@ -1149,18 +1149,15 @@ def verify_and_sync_scan_layers(config):
 def _free_device_memory(sharded_state):
   """Frees the device memory of the model's initial weights, to make room for the loaded ones.
 
-  Skips transient runtime variables (RngState, Cache, Intermediate, BatchStat), which hold runtime state that
-  is not in the checkpoint and must stay valid after the load. Also skips custom layers (`custom_linear`, e.g.
+  Skips the non-weight variables (NON_WEIGHT_VARIABLE_TYPES: transient runtime state, and variables the model sets
+  from its config, such as a pipeline's padding-slot mask), which are not in the checkpoint and must stay valid
+  after the load. Also skips custom layers (`custom_linear`, e.g.
   a newly attached vision projector), which no checkpoint holds and which keep their random init.
   """
 
   def _free(path, node):
     is_custom = any("custom_linear" in str(getattr(p, "key", p)) for p in path)
-    if (
-        isinstance(node, nnx.Variable)
-        and not isinstance(node, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
-        and not is_custom
-    ):
+    if isinstance(node, nnx.Variable) and not isinstance(node, NON_WEIGHT_VARIABLE_TYPES) and not is_custom:
       inner = node.get_value() if hasattr(node, "get_value") else node[...]
       # AQT serve-mode `qrhs.frozen` wraps a QTensor (composite pytree) rather
       # than a single jax.Array. Walking via tree_leaves frees the qvalue/scale
@@ -1182,9 +1179,7 @@ def _load_safetensors_dynamic(model, sharded_state, config):
   Uses the same loader as training (`checkpointing.load_state_if_possible`). The model's initial weights are
   freed first, as the Orbax path does, so only the loaded copy is held on device.
   """
-  param_state = sharded_state.filter(
-      lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
-  )
+  param_state = sharded_state.filter(lambda path, var: not isinstance(var, NON_WEIGHT_VARIABLE_TYPES))
   abstract_state = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), param_state)
   _free_device_memory(sharded_state)
   _, restored_state = checkpointing.load_state_if_possible(
@@ -1615,7 +1610,8 @@ def from_pretrained(
             "Please check your load_parameters_path."
         )
 
-      # Filter out transient runtime variables and rngs from NNX state before constructing target_for_restore.
+      # Filter out transient runtime variables, rngs and config-derived variables (NON_WEIGHT_VARIABLE_TYPES) from NNX
+      # state before constructing target_for_restore.
       # Checkpoints on disk only store persistent weight-like parameters. If we pass the full
       # sharded_state directly, Orbax checks the disk for transient runtime state (like the layer
       # dropout RNG seeds) and throws a structure mismatch error when it fails to find them.
@@ -1623,9 +1619,7 @@ def from_pretrained(
       # serve-mode quantized models store their scale factors and integer payloads in custom AQT variable
       # types (e.g. `qrhs.frozen`), which are NOT subclasses of `nnx.Param`. Negative filtering with
       # `not isinstance(...)` safely retains all weight-like leaves while excluding transient runtime state.
-      param_state = sharded_state.filter(
-          lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
-      )
+      param_state = sharded_state.filter(lambda path, var: not isinstance(var, NON_WEIGHT_VARIABLE_TYPES))
       is_nnx_checkpoint = True
       has_base_key = False
       use_value_wrapper = False

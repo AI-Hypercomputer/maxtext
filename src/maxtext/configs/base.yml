@@ -608,6 +608,12 @@ pipeline_parallel_layers: -1 # Pipeline only this number of layers - for the rem
 # This option helps when the number of layers does not have friendly divisors since SPMD pipelining requires that the
 # PP degree divides the number of layers.
 # By default (when set to -1) we pipeline all of the decoder layers.
+# Alternatively pad: pipeline real_pipeline_parallel_layers layers in num_stages * num_pipeline_repeats *
+# num_layers_per_pipeline_stage layer slots (repeats rounded up when -1); pipeline_parallel_layers becomes the slot
+# count. The leftover slots run as identities: the last layer (attention cycle for qwen3_next/qwen3_5) of each of the
+# last pipeline chunks (chunk = repeat * num_stages + stage), at most one per chunk. E.g. 92 layers on 8 stages with 4
+# layers per stage: 3 repeats, 96 slots, and the last stage of the last repeat is a no-op. -1 disables padding (else > 0).
+real_pipeline_parallel_layers: -1
 
 # num_pipeline_microbatches must be a multiple of the number of pipeline stages. By default it is set to the number of stages.
 # Note the microbatch_size is given by global_batch_size / num_pipeline_microbatches, where global_batch_size = per_device_batch_size * num_devices

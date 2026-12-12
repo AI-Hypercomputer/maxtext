@@ -22,6 +22,7 @@ a tiny model); the restore/init/overlay path under test runs for real. This is t
 unit-level guard for the train->save->resume flow verified on TPU.
 """
 
+import functools
 import os
 import shutil
 import tempfile
@@ -35,6 +36,7 @@ import jax.numpy as jnp
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
 from maxtext.utils import maxtext_utils
+from maxtext.utils import pipeline_utils
 import optax
 import orbax.checkpoint.experimental.emergency.checkpoint_manager as emergency_checkpoint_manager
 
@@ -76,6 +78,29 @@ class _RngModel(nnx.Module):
 
   def __call__(self, x, deterministic=False):
     return self.dropout(self.linear(x), deterministic=deterministic)
+
+
+class _PaddedPipelineModel(nnx.Module):
+  """Linear + the padding-slot mask a padded pipeline sets from its config (real_pipeline_parallel_layers)."""
+
+  def __init__(self, rngs: nnx.Rngs, active=(True, False)):
+    self.linear = nnx.Linear(2, 3, rngs=rngs)
+    self.last_unit_active = pipeline_utils.StageActiveMaskVar(jnp.array(active))
+
+  def __call__(self, x, deterministic=False):
+    return self.linear(x)
+
+
+class _SavedMaskVar(nnx.Variable):  # pylint: disable=abstract-method
+  """How pipeline_utils.StageActiveMaskVar used to be checkpointed: as any custom variable (in nnx_aux)."""
+
+
+class _OldPaddedPipelineModel(_PaddedPipelineModel):
+  """_PaddedPipelineModel as checkpointed before its mask was rebuilt from the config on every restore."""
+
+  def __init__(self, rngs: nnx.Rngs):
+    super().__init__(rngs)
+    self.last_unit_active = _SavedMaskVar(jnp.array([True, False]))
 
 
 def _init_fn(model_cls, seed):
@@ -211,6 +236,31 @@ class TestSetupInitialStateNNX(unittest.TestCase):
     with self.assertRaises(ValueError) as ctx:
       self._setup(manager, _init_fn(_Model, 999), config)  # _Model's bn scale/bias are nnx.Param
     self.assertIn("bn/scale", str(ctx.exception))
+
+  def test_padding_mask_comes_from_the_config_on_resume(self):
+    """A resume runs the padding-slot mask its config builds, not the one of the run that wrote the checkpoint.
+
+    E.g. 92 -> 88 real layers on the same 96 pipeline slots: every stacked shape matches, only the mask differs.
+    """
+    config = _config()
+    manager = self._manager()
+    saved = self._train_and_save(manager, _PaddedPipelineModel, config, seed=0)  # mask [True, False]
+    resumed_model = functools.partial(_PaddedPipelineModel, active=(False, False))
+    restored = self._setup(manager, _init_fn(resumed_model, 999), config)
+    self.assertEqual(restored["model"]["last_unit_active"].tolist(), [False, False])
+    self.assertTrue(jnp.allclose(restored["model"]["linear"]["kernel"], saved["model"]["linear"]["kernel"]))
+
+  def test_checkpoint_that_still_holds_the_padding_mask_restores_the_configured_one(self):
+    """Checkpoints written while the mask was saved (in nnx_aux) still load; their stored mask is ignored."""
+    config = _config()
+    manager = self._manager()
+    old_state = nnx.state(_init_fn(_OldPaddedPipelineModel, 0)())
+    self.assertIn("last_unit_active", train_state_nnx.to_checkpoint_dict_for_save(old_state)["nnx_aux"]["model"])
+    saved = self._train_and_save(manager, _OldPaddedPipelineModel, config, seed=0)
+    resumed_model = functools.partial(_PaddedPipelineModel, active=(False, False))
+    restored = self._setup(manager, _init_fn(resumed_model, 999), config)
+    self.assertEqual(restored["model"]["last_unit_active"].tolist(), [False, False])
+    self.assertTrue(jnp.allclose(restored["model"]["linear"]["kernel"], saved["model"]["linear"]["kernel"]))
 
   def test_emergency_manager_overlay_is_not_unwrapped(self):
     """An emergency manager hands back the overlay directly, not under an `items` key."""

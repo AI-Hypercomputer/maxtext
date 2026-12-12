@@ -17,11 +17,12 @@
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
+import collections
 import functools
 import inspect
 import re
 import types
-from typing import Any
+from typing import Any, Callable
 import warnings
 
 from flax import nnx
@@ -44,7 +45,7 @@ from maxtext.common.common_types import (
     is_fp8_dtype,
     moe_qwag_flag,
 )
-from maxtext.configs.types import check_forced_routing_support
+from maxtext.configs.types import check_forced_routing_support, pipeline_padding_unit
 from maxtext.layers import attention_mla, linears, mhc, moe, normalizations, quantizations
 from maxtext.layers import (
     batch_split,
@@ -471,6 +472,28 @@ def deepstack_process(hidden_states, bidirectional_mask, visual_embeds):
   return hidden_states
 
 
+@jax.custom_vjp
+def _select_padding_slot(active, real, padding):
+  """jnp.where(active, real, padding) for a scalar `active`, whose VJP keeps only `active` as its residual.
+
+  jnp.where's VJP saves its predicate broadcast to the operands' shape: in a pipeline, a full-activation-sized bool per
+  pipeline iteration kept for the backward pass.
+  """
+  return jnp.where(active, real, padding)
+
+
+def _select_padding_slot_fwd(active, real, padding):
+  return jnp.where(active, real, padding), active
+
+
+def _select_padding_slot_bwd(active, cotangent):
+  # None: no cotangent for the bool `active` (float0).
+  return None, jnp.where(active, cotangent, 0), jnp.where(active, 0, cotangent)
+
+
+_select_padding_slot.defvjp(_select_padding_slot_fwd, _select_padding_slot_bwd)
+
+
 class NNXSequentialPipelineStage(nnx.Module):
   """Sequential unscanned series of decoder layers formatted for a single pipeline stage."""
 
@@ -484,14 +507,27 @@ class NNXSequentialPipelineStage(nnx.Module):
       model_mode: str,
       *,
       rngs: nnx.Rngs,
+      layer_kwargs_fn: Callable[[int], dict[str, Any]] | None = None,
+      padding_slot_layers: int = 0,
   ):
+    """`layer_kwargs_fn(i)`, if given, returns extra constructor kwargs for the stage's i-th layer.
+
+    `padding_slot_layers` > 0: the stage's last `padding_slot_layers` layers are a pipeline padding slot (see
+    real_pipeline_parallel_layers), run as an identity wherever `last_unit_active` is False. The pipeline stacks that
+    mask per (repeat, stage) like the weights and sets it (PipelineBase.__init__).
+    """
     self.config = config
     self.scan_layers = config.scan_layers
     self.num_layers = num_layers
+    self.padding_slot_layers = padding_slot_layers
     # Dynamically assign layers with explicit string names to ensure correct PyTree paths (layers_0)
     for i in range(num_layers):
-      layer = layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rngs)
+      layer_kwargs = layer_kwargs_fn(i) if layer_kwargs_fn is not None else {}
+      layer = layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rngs, **layer_kwargs)
       setattr(self, f"layers_{i}", layer)
+    if padding_slot_layers:
+      assert 0 < padding_slot_layers <= num_layers, (padding_slot_layers, num_layers)
+      self.last_unit_active = pipeline_utils.StageActiveMaskVar(jnp.array(True))
 
   def __call__(
       self,
@@ -502,7 +538,11 @@ class NNXSequentialPipelineStage(nnx.Module):
       model_mode,
       **kwargs,
   ):
+    first_padding_layer = self.num_layers - self.padding_slot_layers
+    padding_slot_inputs = None
     for i in range(self.num_layers):
+      if self.padding_slot_layers and i == first_padding_layer:
+        padding_slot_inputs = inputs
       layer = getattr(self, f"layers_{i}")
       out = layer(
           inputs,
@@ -513,9 +553,36 @@ class NNXSequentialPipelineStage(nnx.Module):
           **kwargs,
       )
       inputs = out[0] if isinstance(out, tuple) else out
+    if self.padding_slot_layers:
+      inputs = self._mask_padding_slot(inputs, padding_slot_inputs)
     if self.scan_layers:
       return inputs, None
     return inputs
+
+  def _mask_padding_slot(self, outputs, slot_inputs):
+    """Makes the padding slot an identity where it is inactive: its output is its input and what it sowed is zeroed.
+
+    Its weights then get exactly zero gradients. For the per-layer values the trainers average over the layers
+    (pipeline_utils.PADDING_AWARE_MEAN_SOWN_NAMES, e.g. the MoE load-balance loss) it also sows how many entries it
+    zeroed, which those means leave out (maxtext_utils.mean_over_real_layers).
+    """
+    active = self.last_unit_active.get_value()
+    num_zeroed = collections.Counter()
+    for i in range(self.num_layers - self.padding_slot_layers, self.num_layers):
+      layer = getattr(self, f"layers_{i}")
+      sown = nnx.state(layer, nnx.Intermediate)
+      for path, var in nnx.to_flat_state(sown):
+        if path[-1] in pipeline_utils.PADDING_AWARE_MEAN_SOWN_NAMES:
+          num_zeroed[path[-1]] += sum(x.size for x in jax.tree.leaves(var.get_value()))
+      nnx.update(layer, jax.tree.map(lambda x: jnp.where(active, x, jnp.zeros_like(x)), sown))
+    for name, count in num_zeroed.items():
+      # Assigned rather than sown, like the decoder layers' moe_lb_loss: a scan body cannot grow a sown tuple.
+      setattr(
+          self,
+          pipeline_utils.padding_entries_name(name),
+          nnx.Intermediate(jnp.where(active, 0.0, float(count)).astype(jnp.float32)),
+      )
+    return _select_padding_slot(active, outputs, slot_inputs)
 
 
 class NNXScannedPipelineStage(nnx.Module):
@@ -531,11 +598,14 @@ class NNXScannedPipelineStage(nnx.Module):
       model_mode: str,
       *,
       rngs: nnx.Rngs,
+      layer_kwargs: dict[str, Any] | None = None,
   ):
+    """`layer_kwargs`, if given, are extra constructor kwargs shared by every (stacked) layer of the stage."""
     self.config = config
+    layer_kwargs = layer_kwargs or {}
 
     def create_layer_fn(rng):
-      return layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rng)
+      return layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rng, **layer_kwargs)
 
     forked_rngs = rngs.fork(split=num_layers)
 
@@ -775,6 +845,7 @@ class NNXDecoder(nnx.Module):
         mesh=mesh,
         remat_policy=self.get_remat_policy(),
         rngs=rngs,
+        num_padding_slots=self._num_pipeline_padding_slots(),
     )
 
     # The layers outside the pipeline run under the PP-as-DP rules (see __call__), so build them under those rules too.
@@ -796,7 +867,7 @@ class NNXDecoder(nnx.Module):
           metadata_axis_name="dense_layers",
           rngs=rngs,
       )
-      num_moe_outside = (config.num_decoder_layers - config.first_num_dense_layers) - config.pipeline_parallel_layers
+      num_moe_outside = (config.num_decoder_layers - config.first_num_dense_layers) - config.real_pipeline_parallel_layers
       if num_moe_outside > 0:
         self.moe_layers_outside_pipeline = self._create_scanned_layers(
             moe_cls,
@@ -810,7 +881,7 @@ class NNXDecoder(nnx.Module):
         self._create_and_register_layer(dense_cls, rngs, "dense_layers", i)
       self.num_moe_outside_pipeline = (
           config.num_decoder_layers - config.first_num_dense_layers
-      ) - config.pipeline_parallel_layers
+      ) - config.real_pipeline_parallel_layers
       if self.num_moe_outside_pipeline > 0:
         for i in range(self.num_moe_outside_pipeline):
           self._create_and_register_layer(moe_cls, rngs, "moe_layers_outside_pipeline", i)
@@ -818,10 +889,24 @@ class NNXDecoder(nnx.Module):
   def _init_pipeline_generic(self, decoder_block_classes, rngs):
     """Initializes generic decoder layers outside pipeline."""
     config = self.config
-    remaining_layers = config.num_decoder_layers - config.pipeline_parallel_layers
+    # Padding slots (real_pipeline_parallel_layers) are not decoder layers: only the real ones count.
+    remaining_layers = config.num_decoder_layers - config.real_pipeline_parallel_layers
     if remaining_layers > 0:
       base_cls = decoder_block_classes[0]
-      if config.scan_layers:
+      if config.scan_layers and self.is_qwen3_hybrid:
+        # base_cls is the block of one attention cycle; build and apply it as _init_scanned_qwen3_hybrid does. The
+        # remaining layers are whole cycles (validated in configs/types.py).
+        cycle = config.inhomogeneous_layer_cycle_interval
+        self.layers_outside_pipeline = self._create_scanned_layers(
+            base_cls,
+            length=remaining_layers // cycle,
+            metadata_axis_name="layers_outside_pipeline",
+            rngs=rngs,
+            num_of_layers=cycle,
+            remat_policy_fn=self.get_remat_policy(),
+            apply_internal_remat=True,
+        )
+      elif config.scan_layers:
         self.layers_outside_pipeline = self._create_scanned_layers(
             base_cls,
             length=remaining_layers,
@@ -831,7 +916,9 @@ class NNXDecoder(nnx.Module):
       else:
         self.num_layers_outside_pipeline = remaining_layers
         for i in range(self.num_layers_outside_pipeline):
-          self._create_and_register_layer(base_cls, rngs, "layers_outside_pipeline", i)
+          # Qwen3-Next / Qwen3.5 layers derive their attention type from their (global) layer index.
+          layer_kwargs = {"layer_idx": config.real_pipeline_parallel_layers + i} if self.is_qwen3_hybrid else {}
+          self._create_and_register_layer(base_cls, rngs, "layers_outside_pipeline", i, **layer_kwargs)
 
   def _init_scanned_layers(self, decoder_block_classes, rngs, mesh):
     """Initializes decoder layers with scanning (non-pipeline)."""
@@ -1472,6 +1559,20 @@ class NNXDecoder(nnx.Module):
     base_stage_cls = decoder_blocks[1] if self.is_deepseek else decoder_blocks[0]
     stage_mesh = pipeline_utils.pipeline_stage_mesh(self.mesh, cfg.shard_mode)
 
+    if self.is_qwen3_hybrid:
+      return self._get_qwen3_hybrid_pipeline_stage_module(base_stage_cls, rngs, stage_mesh)
+    if self._num_pipeline_padding_slots():
+      # The stage wrapper holds the padding-slot mask (its last layer), even around a single layer.
+      return NNXSequentialPipelineStage(
+          base_stage_cls,
+          cfg.num_layers_per_pipeline_stage,
+          cfg,
+          stage_mesh,
+          self.quant,
+          self.model_mode,
+          rngs=rngs,
+          padding_slot_layers=1,
+      )
     if cfg.num_layers_per_pipeline_stage == 1:
       return self._create_single_layer(base_stage_cls, rngs, mesh=stage_mesh)
     elif cfg.scan_layers_per_stage:
@@ -1493,6 +1594,71 @@ class NNXDecoder(nnx.Module):
         self.model_mode,
         rngs=rngs,
     )
+
+  def _get_qwen3_hybrid_pipeline_stage_module(self, layer_cls, rngs, stage_mesh):
+    """Builds one pipeline stage of a Qwen3-Next / Qwen3.5 model: num_layers_per_pipeline_stage decoder layers.
+
+    That count is a multiple of the attention cycle (validated in configs/types.py), so every stage starts on a cycle
+    boundary and all stages are identical, as the vmap over stages requires. With scan_layers=True `layer_cls` is the
+    block of one cycle (its linear-attention layers scanned, then the full-attention layer), so a stage holds
+    num_layers_per_pipeline_stage / cycle blocks. With scan_layers=False it is one decoder layer; each gets its
+    stage-relative layer_idx, which selects the same attention type as its global index.
+
+    With padding (real_pipeline_parallel_layers) a padding slot is the stage's last cycle, which the stage masks
+    (NNXSequentialPipelineStage), so a padded stage is always that wrapper, even around a single block.
+    """
+    cfg = self.config
+    cycle = cfg.inhomogeneous_layer_cycle_interval
+    padded = bool(self._num_pipeline_padding_slots())
+    if not cfg.scan_layers:
+      return NNXSequentialPipelineStage(
+          layer_cls,
+          cfg.num_layers_per_pipeline_stage,
+          cfg,
+          stage_mesh,
+          self.quant,
+          self.model_mode,
+          rngs=rngs,
+          layer_kwargs_fn=lambda i: {"layer_idx": i},
+          padding_slot_layers=cycle if padded else 0,
+      )
+    # The pipeline rematerializes each iteration under set_remat_policy_on_pipeline_iterations, and always with weight
+    # prefetching. Its policy saves every sub-layer's input (decoder_layer_input), unless a custom policy remats it.
+    iteration_remat = cfg.set_remat_policy_on_pipeline_iterations or cfg.pipeline_fsdp_ag_per_repeat
+    iteration_saves_layer_inputs = not (cfg.remat_policy == "custom" and cfg.decoder_layer_input == "remat")
+    block_kwargs = {
+        "num_of_layers": cycle,
+        "remat_policy_fn": self.get_remat_policy(),
+        # Each sub-layer rematerializes on its own, as without the pipeline, so the backward pass holds one sub-layer's
+        # activations at a time instead of the whole block's (at qwen3.8 scale, fitting in HBM or not). Nested in the
+        # iteration remat this adds no FLOPs: with the sub-layer inputs saved, replaying an iteration needs none of the
+        # sub-layers' outputs, and each sub-layer is still recomputed once, by its own remat. Without them the replay
+        # would run every sub-layer as well, so the block then leaves remat to the iteration.
+        "apply_internal_remat": iteration_saves_layer_inputs or not iteration_remat,
+    }
+    num_blocks = cfg.num_layers_per_pipeline_stage // cycle
+    if num_blocks == 1 and not padded:
+      return self._create_single_layer(layer_cls, rngs, mesh=stage_mesh, **block_kwargs)
+    if cfg.scan_layers_per_stage:
+      return NNXScannedPipelineStage(
+          layer_cls, num_blocks, cfg, stage_mesh, self.quant, self.model_mode, rngs=rngs, layer_kwargs=block_kwargs
+      )
+    return NNXSequentialPipelineStage(
+        layer_cls,
+        num_blocks,
+        cfg,
+        stage_mesh,
+        self.quant,
+        self.model_mode,
+        rngs=rngs,
+        layer_kwargs_fn=lambda _: block_kwargs,
+        padding_slot_layers=1 if padded else 0,
+    )
+
+  def _num_pipeline_padding_slots(self):
+    """Pipeline chunks whose last unit is a padding slot (see real_pipeline_parallel_layers and configs/types.py)."""
+    cfg = self.config
+    return (cfg.pipeline_parallel_layers - cfg.real_pipeline_parallel_layers) // pipeline_padding_unit(cfg)
 
   def _create_and_register_layer(self, layer_cls, rngs, base_name, i, **layer_kwargs):
     """Creates a layer registered ONLY via named attribute."""
@@ -2950,7 +3116,7 @@ class NNXDecoder(nnx.Module):
                   **layer_kwargs,
               )
             if hasattr(self, "moe_layers_outside_pipeline") and self.moe_layers_outside_pipeline is not None:
-              num_moe_outside = (cfg.num_decoder_layers - cfg.first_num_dense_layers) - cfg.pipeline_parallel_layers
+              num_moe_outside = (cfg.num_decoder_layers - cfg.first_num_dense_layers) - cfg.real_pipeline_parallel_layers
               y, self.moe_layers_outside_pipeline, _ = self._apply_layers_sequentially(
                   self.moe_layers_outside_pipeline,
                   y,
@@ -3017,8 +3183,22 @@ class NNXDecoder(nnx.Module):
               logical_axis_rules(logical_axis_rules_pp_as_dp),
           ):
             y = self._reshard_activations_to_rules(y)
-            if cfg.scan_layers and hasattr(self, "layers_outside_pipeline"):
-              remaining = cfg.num_decoder_layers - cfg.pipeline_parallel_layers
+            if cfg.scan_layers and self.is_qwen3_hybrid and hasattr(self, "layers_outside_pipeline"):
+              # Blocks of one attention cycle that rematerialize their own sub-layers, applied as in
+              # _apply_qwen3_hybrid_scanned_blocks (no block-level remat on top).
+              self._sync_remat_policy_override(self.layers_outside_pipeline)
+              y, self.layers_outside_pipeline, _ = self._apply_layers_sequentially(
+                  self.layers_outside_pipeline,
+                  y,
+                  *layer_args,
+                  length=(cfg.num_decoder_layers - cfg.real_pipeline_parallel_layers)
+                  // cfg.inhomogeneous_layer_cycle_interval,
+                  skip_block_remat=True,
+                  metadata_axis_name="layers_outside_pipeline",
+                  **layer_kwargs,
+              )
+            elif cfg.scan_layers and hasattr(self, "layers_outside_pipeline"):
+              remaining = cfg.num_decoder_layers - cfg.real_pipeline_parallel_layers
               y, self.layers_outside_pipeline, _ = self._apply_layers_sequentially(
                   self.layers_outside_pipeline,
                   y,
@@ -3030,7 +3210,7 @@ class NNXDecoder(nnx.Module):
               for i in range(self.num_layers_outside_pipeline):
                 layer = getattr(self, f"layers_outside_pipeline_{i}")
                 call_kwargs = dict(layer_kwargs)
-                kv_idx = cfg.pipeline_parallel_layers + i
+                kv_idx = cfg.real_pipeline_parallel_layers + i
                 if kv_caches is not None:
                   call_kwargs["kv_cache"] = kv_caches[kv_idx]
                 out = layer(y, *layer_args, **call_kwargs)

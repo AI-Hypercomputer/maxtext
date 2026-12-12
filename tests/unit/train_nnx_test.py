@@ -324,14 +324,20 @@ class _MockIndexerLayer(nnx.Module):
 
 
 class _TinyDecoderIndexerLoss(_TinyDecoder):
-  """_TinyDecoder that also sows indexer_loss via a scanned layer."""
+  """_TinyDecoder that also sows indexer_loss via a scanned layer.
 
-  def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs):
+  With `padding_entries`, the last that many losses come from pipeline padding slots, which zero them and sow their
+  count (as NNXSequentialPipelineStage does).
+  """
+
+  def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs, values=(0.25, 0.75), padding_entries=0):
     super().__init__(vocab_size, hidden, rngs)
+    self.num_layers = len(values)
+    self.padding_entries = padding_entries
 
     self.layers = nnx_scan.create_scanned_layers(
         _MockIndexerLayer,
-        length=2,
+        length=self.num_layers,
         param_scan_axis=0,
         metadata_axis_name="layer",
         rngs=rngs,
@@ -339,7 +345,7 @@ class _TinyDecoderIndexerLoss(_TinyDecoder):
 
     # Overwrite the empty parameters generated with our mock test metrics!
     _, params, other = nnx.split(self.layers, nnx.Param, ...)
-    params.mock_val.value = jnp.array([0.25, 0.75])
+    params.mock_val.value = jnp.array(values)
     nnx.update(self.layers, params, other)
 
   def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
@@ -348,7 +354,9 @@ class _TinyDecoderIndexerLoss(_TinyDecoder):
     def apply_fn(module, carry):
       return module(carry)
 
-    nnx_scan.apply_scanned_layers(self.layers, carry=None, length=2, param_scan_axis=0, apply_fn=apply_fn)
+    nnx_scan.apply_scanned_layers(self.layers, carry=None, length=self.num_layers, param_scan_axis=0, apply_fn=apply_fn)
+    if self.padding_entries:
+      self.indexer_loss_padding_entries = nnx.Intermediate(jnp.array(float(self.padding_entries)))
     return out
 
 
@@ -485,6 +493,25 @@ class TestLossFnNNX(unittest.TestCase):
     self.assertTrue(jnp.isfinite(loss))
     self.assertAlmostEqual(float(aux["indexer_loss"]), expected_indexer_loss, places=5)
     self.assertAlmostEqual(float(loss), float(loss_without_indexer) + expected_indexer_loss, places=5)
+
+  def test_indexer_loss_is_averaged_over_the_real_layers_only(self):
+    """A pipeline padding slot's zeroed indexer loss is left out of the mean (real_pipeline_parallel_layers)."""
+    cfg = _Cfg()
+    cfg.use_indexer = True
+    cfg.indexer_sparse_training = True
+    cfg.indexer_loss_scaling_factor = 0.1
+    model = _TinyDecoderIndexerLoss(
+        cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0), values=(0.25, 0.75, 0.0), padding_entries=1
+    )
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    loss_without_indexer, _ = pre_train.loss_fn(
+        _TinyDecoder(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0)), cfg, data, None, None, is_train=True
+    )
+
+    loss, aux = pre_train.loss_fn(model, cfg, data, None, None, is_train=True)
+
+    self.assertAlmostEqual(float(aux["indexer_loss"]), 0.5, places=5)  # (0.25 + 0.75) / 2, not / 3
+    self.assertAlmostEqual(float(loss), float(loss_without_indexer) + 0.5, places=5)
 
 
 class TestTrainStepNNX(unittest.TestCase):

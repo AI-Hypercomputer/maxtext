@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from jax.sharding import AxisType, PartitionSpec as P, reshard
 from flax import nnx
 
-from maxtext.common.common_types import ShardMode
+from maxtext.common.common_types import ConfigDerivedVariable, ShardMode
 
 
 def get_mesh_axis_dim_indices(physical_partition_spec, axis_name="fsdp"):
@@ -57,6 +57,16 @@ def get_mesh_axis_dim_indices(physical_partition_spec, axis_name="fsdp"):
   return jax.tree.map(find_axis_index, physical_partition_spec)
 
 
+# Modules holding routed-expert weights, which keep their 'expert' sharding when the stage weights are all-gathered
+# (each device runs only its own experts): DeepSeek's RoutedMoE (MoeBlock_0) and Qwen3-Next / Qwen3.5's routed_experts.
+ROUTED_MOE_MODULE_NAMES = ("MoeBlock_0", "routed_experts")
+
+
+def is_routed_moe_path(path_keys):
+  """Whether a weight at `path_keys` (module/attribute names) belongs to a routed-expert block."""
+  return any(name in path_keys for name in ROUTED_MOE_MODULE_NAMES)
+
+
 def derive_stage_weight_partition_specs(physical_partition_spec, axes_to_remove):
   """Derives the physical partition specs for weights inside the scanned pipeline loop.
 
@@ -78,7 +88,7 @@ def derive_stage_weight_partition_specs(physical_partition_spec, axes_to_remove)
   def _process_pps(path, pps):
     # Safely extract string keys from the JAX KeyPath elements to identify the layer type
     path_keys = [getattr(p, "key", str(p)) for p in path]
-    is_moe_block_0 = "MoeBlock_0" in path_keys
+    is_moe_block_0 = is_routed_moe_path(path_keys)
 
     processed_pps = remove_gathered_mesh_axes(pps, is_moe_block_0, axes_to_remove=axes_to_remove)
 
@@ -325,15 +335,35 @@ def create_gradient_accumulation_scan(
   return run_pipeline_microbatches_custom
 
 
+class StageActiveMaskVar(ConfigDerivedVariable):  # pylint: disable=abstract-method
+  """Whether a pipeline stage's last unit is a real layer or a padding slot run as an identity.
+
+  See `real_pipeline_parallel_layers`. Stacked [num_repeats, num_stages] (or [num_stages]) like the stage weights; the
+  pipeline sets it from the config after building the stages (PipelineBase.__init__). Never checkpointed.
+  """
+
+
+# Per-layer values the trainers average over the decoder layers: the MoE load-balance loss, the indexer loss
+# (DeepSeek-3.2 / GLM5) and the logged mean MoE load ratio. A pipeline padding slot (real_pipeline_parallel_layers)
+# zeroes what its unit sows and, for these, sows how many entries it zeroed (padding_entries_name), which the mean
+# leaves out (maxtext_utils.mean_over_real_layers).
+PADDING_AWARE_MEAN_SOWN_NAMES = ("moe_lb_loss", "indexer_loss", "moe_max_load_ratio")
+
+
+def padding_entries_name(name):
+  """Name of the per-stage count of `name` entries that a pipeline padding slot zeroed."""
+  return f"{name}_padding_entries"
+
+
 def is_static_param(path, v):
-  """Predicate matching nnx.Param, FP8 _overwrite_with_gradient and MoEBiasVar variables.
+  """Predicate matching nnx.Param, FP8 _overwrite_with_gradient, MoEBiasVar and StageActiveMaskVar variables.
 
   Used throughout the pipeline to split state into loop-invariant weights vs other state.
-  MoEBiasVar (DeepSeek's aux-loss-free routing bias) is not differentiated, but it is
-  read-only inside the forward pass, so it is staged per layer like a weight.
+  MoEBiasVar (DeepSeek's aux-loss-free routing bias) and StageActiveMaskVar (the padding-slot mask) are not
+  differentiated, but they are read-only inside the forward pass, so they are staged per layer like weights.
   Must be consistent everywhere to prevent tree structure mismatches.
   """
-  return isinstance(v, nnx.Param) or type(v).__name__ in ("_overwrite_with_gradient", "MoEBiasVar")
+  return isinstance(v, (nnx.Param, StageActiveMaskVar)) or type(v).__name__ in ("_overwrite_with_gradient", "MoEBiasVar")
 
 
 def advance_rng_state(state, iteration):
@@ -437,6 +467,8 @@ SOWN_MICROBATCH_REDUCTIONS = {
     "max_logits": jnp.max,
     "te_moe_total_recv_tokens": jnp.max,
     "te_moe_recv_capacity_per_rank": jnp.min,
+    # A padding slot's counts of zeroed entries are the same in every microbatch.
+    **{padding_entries_name(name): jnp.max for name in PADDING_AWARE_MEAN_SOWN_NAMES},
 }
 # Sown values that have no meaningful per-layer reduction over microbatches.
 UNSUPPORTED_SOWN_METRICS = ("out_projection_activations",)

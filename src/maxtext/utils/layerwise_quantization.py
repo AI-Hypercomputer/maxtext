@@ -234,10 +234,10 @@ class LayerwiseQuantization:
 
     # Convert-mode state has both `kernel` (full precision) and `AqtDotGeneral_0.qrhs.frozen`
     # at every quantized DenseGeneral; the serve-mode reader expects only the latter.
-    # We filter out transient runtime state (RngState, Cache, Intermediate, BatchStat) so only persistent weights are saved.
+    # We filter out non-weight state (common_types.NON_WEIGHT_VARIABLE_TYPES) so only persistent weights are saved.
     convert_state = (
         nnx.state(convert_model)
-        .filter(lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat)))
+        .filter(lambda path, var: not isinstance(var, common_types.NON_WEIGHT_VARIABLE_TYPES))
         .to_pure_dict()
     )
     serve_state = self._strip_kernels_at_quantized_paths(convert_state)
@@ -288,7 +288,7 @@ class LayerwiseQuantization:
     for path, dst_var in dst_state.flat_state():
       if path not in src_flat:
         continue
-      if isinstance(dst_var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat, aqt_var_type)):
+      if isinstance(dst_var, (*common_types.NON_WEIGHT_VARIABLE_TYPES, aqt_var_type)):
         continue
       if any(isinstance(k, str) and k.startswith(("AqtDotGeneral_", "AqtEinsum_", "quant_einsum")) for k in path):
         continue
