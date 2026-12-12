@@ -36,6 +36,45 @@ def load_conditioning_image(config) -> Image.Image | None:
   return load_image(config.image_path) if config.image_path else None
 
 
+def _read_wav_scipy(source) -> Tuple[np.ndarray, int]:
+  """Reads a `.wav` file or bytes buffer via `scipy.io.wavfile` (8/16/24/32-bit PCM and 32/64-bit float)."""
+  from scipy.io import wavfile  # pylint: disable=import-outside-toplevel
+
+  sr, data = wavfile.read(source)
+  if data.dtype == np.uint8:
+    data = (data.astype(np.float32) - 128.0) / 128.0
+  elif np.issubdtype(data.dtype, np.integer):
+    data = data.astype(np.float32) / float(-np.iinfo(data.dtype).min)
+  else:
+    data = data.astype(np.float32)
+  return data, sr
+
+
+def load_conditioning_audio(config, sampling_rate: int = 16000) -> np.ndarray | None:
+  """Loads mono float32 WAV audio at `sampling_rate` Hz from `config.audio_path` (local path or URL), or None if empty."""
+  audio_path = config.audio_path
+  if not audio_path:
+    return None
+  import io  # pylint: disable=import-outside-toplevel
+  import math  # pylint: disable=import-outside-toplevel
+  import urllib.request  # pylint: disable=import-outside-toplevel
+  from scipy import signal  # pylint: disable=import-outside-toplevel
+
+  if audio_path.startswith(("http://", "https://")):
+    with urllib.request.urlopen(audio_path) as resp:
+      source = io.BytesIO(resp.read())
+  else:
+    source = audio_path
+  data, sr = _read_wav_scipy(source)
+
+  if data.ndim > 1:
+    data = np.mean(data, axis=-1)
+  if sr != sampling_rate:
+    gcd = math.gcd(int(sr), int(sampling_rate))
+    data = signal.resample_poly(data, int(sampling_rate) // gcd, int(sr) // gcd).astype(np.float32)
+  return np.asarray(data, dtype=np.float32)
+
+
 # --- Profiler ---
 def profiler_enabled(config):
   return bool(config.enable_profiler) and jax.process_index() == 0

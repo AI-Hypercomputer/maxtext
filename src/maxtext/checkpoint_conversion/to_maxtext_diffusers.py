@@ -40,10 +40,17 @@ from huggingface_hub import snapshot_download
 import jax
 import jax.numpy as jnp
 from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
-from maxtext.checkpoint_conversion.utils.utils import apply_hook_fns, print_peak_memory, print_ram_usage, validate_and_filter_param_map_keys
+from maxtext.checkpoint_conversion.utils.utils import (
+    PthReader,
+    apply_hook_fns,
+    print_peak_memory,
+    print_ram_usage,
+    resolve_weight_norm_alias,
+    torch_tensor_to_numpy,
+    validate_and_filter_param_map_keys,
+)
 from maxtext.m3.configs import config as config_lib
 from maxtext.utils import max_logging
-import ml_dtypes
 import numpy as np
 import orbax.checkpoint as ocp
 from safetensors import safe_open
@@ -58,7 +65,7 @@ except ImportError:
 # ==============================================================================
 
 # Diffusers sub-folders that can be stored; each becomes `<name>_state` + `<name>_config` items.
-_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder", "image_encoder")
+_COMPONENT_ITEMS = ("transformer", "transformer_2", "vae", "text_encoder", "image_encoder", "audio_encoder")
 # Weight-free diffusers sub-folders stored as a `<name>_config` item only: {name: config file}.
 _CONFIG_ONLY_COMPONENTS = {"scheduler": "scheduler_config.json"}
 # Item names written by earlier versions of this converter (restore-only).
@@ -194,7 +201,7 @@ def restore_diffusers_checkpoint(checkpoint_dir: str, step: Optional[int] = None
 # ==============================================================================
 
 # Non-converted pipeline components loaded at inference time by their own libraries (transformers, ...).
-_AUXILIARY_COMPONENTS = ("tokenizer", "scheduler", "image_processor")
+_AUXILIARY_COMPONENTS = ("tokenizer", "scheduler", "image_processor", "audio_processor")
 
 
 def download_diffusers_components(
@@ -203,12 +210,16 @@ def download_diffusers_components(
     token: Optional[str] = None,
     cache_dir: Optional[str] = None,
     revision: Optional[str] = None,
+    allow_patterns: Optional[Sequence[str]] = None,
 ) -> str:
   """Downloads the converted components plus the auxiliary pipeline components; returns the local repo dir."""
   if os.path.isdir(repo_id):
     max_logging.log(f"Model path '{repo_id}' is a local directory. Skipping HF download.")
     return repo_id
-  allow_patterns = [f"{c}*/*" for c in (*components, *_AUXILIARY_COMPONENTS)] + ["model_index.json"]
+  if allow_patterns is None:
+    allow_patterns = [f"{c}*/*" for c in (*components, *_AUXILIARY_COMPONENTS)] + ["model_index.json"]
+  else:
+    allow_patterns = list(allow_patterns)
   max_logging.log(f"Downloading/verifying Diffusers components for '{repo_id}' (patterns: {allow_patterns})...")
   kwargs = {
       "repo_id": repo_id,
@@ -254,13 +265,12 @@ class _SafetensorsReader:
     raise FileNotFoundError(f"No {' or '.join(self._PREFIXES)} safetensors found in {component_dir}.")
 
   def get(self, key: str) -> np.ndarray:
-    if key not in self.key_to_file:
+    resolved = resolve_weight_norm_alias(key, self.key_to_file)
+    if resolved not in self.key_to_file:
       raise KeyError(f"Hugging Face key '{key}' not found in checkpoint.")
-    with safe_open(self.key_to_file[key], framework="pt") as f:
-      tensor = f.get_tensor(key)
-    if tensor.dtype == torch.bfloat16:  # No native numpy bfloat16: reinterpret the bits.
-      return tensor.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
-    return tensor.numpy()
+    with safe_open(self.key_to_file[resolved], framework="pt") as f:
+      tensor = f.get_tensor(resolved)
+    return torch_tensor_to_numpy(tensor)
 
 
 def _import_class(path: str):
@@ -304,23 +314,32 @@ def convert_diffusers_component(
     scan_layers: bool,
     weights_dtype,
     max_workers: int = 16,
+    layout: Optional[dict] = None,
 ) -> Tuple[dict, dict]:
-  """Converts one diffusers component folder into a nested MaxText param tree.
+  """Converts one diffusers (or native Wan) component into a nested MaxText param tree.
 
   Returns:
     (state, model_config): the param tree (string keys, numpy leaves) and the model config to store.
   """
   start = time.perf_counter()
-  component_dir = os.path.join(repo_dir, component)
+  subfolder = layout["subfolder"] if layout is not None else component
+  component_dir = os.path.join(repo_dir, subfolder) if subfolder else repo_dir
   model_cls = _import_class(mapping_cls.COMPONENTS[component])
-  with open(os.path.join(component_dir, "config.json"), "r", encoding="utf-8") as f:
-    model_config = model_init_config(model_cls, json.load(f))
+  raw_config = dict(layout["default_config"]) if (layout is not None and "default_config" in layout) else {}
+  if layout is None or "config_file" in layout or "default_config" not in layout:
+    config_file = layout.get("config_file", "config.json") if layout is not None else "config.json"
+    with open(os.path.join(component_dir, config_file), "r", encoding="utf-8") as f:
+      raw_config.update(json.load(f))
+  model_config = model_init_config(model_cls, raw_config)
   target_shapes = _abstract_param_shapes(model_cls, model_config, scan_layers)
 
   param_map = mapping_cls.param_mapping(component, model_config, scan_layers)
   hook_fns = mapping_cls.hook_fns(component, model_config, scan_layers)
   maxtext_keys = validate_and_filter_param_map_keys(param_map.keys(), set(target_shapes))
-  reader = _SafetensorsReader(component_dir)
+  if layout is not None and "weights_file" in layout:
+    reader = PthReader(os.path.join(component_dir, layout["weights_file"]))
+  else:
+    reader = _SafetensorsReader(component_dir)
 
   def convert(maxtext_key):
     hf_keys, shape = param_map[maxtext_key], target_shapes[maxtext_key]
@@ -328,7 +347,8 @@ def convert_diffusers_component(
     dtype = mapping_cls.param_dtype(component, maxtext_key, weights_dtype)
 
     def load(hf_key, target_shape):
-      weight = apply_hook_fns(reader.get(hf_key), target_shape, hook)
+      raw = tuple(reader.get(k) for k in hf_key) if isinstance(hf_key, tuple) else reader.get(hf_key)
+      weight = apply_hook_fns(raw, target_shape, hook)
       # Always copy (C order): converted params must not alias the safetensors buffers.
       return np.array(weight, dtype=dtype or weight.dtype, order="C", copy=True)
 
@@ -388,23 +408,62 @@ def convert_diffusers_states(config) -> dict:
     )
   mapping_cls = DIFFUSERS_PARAM_MAPPING[model_name]
   token = config.hf_access_token or os.environ.get("HF_TOKEN")
+  native_layout = getattr(mapping_cls, "NATIVE_COMPONENT_LAYOUT", None)
+  allow_patterns = getattr(mapping_cls, "NATIVE_DOWNLOAD_PATTERNS", None)
   repo_dir = download_diffusers_components(
       config.pipeline.pretrained_model_name_or_path,
       components=list(mapping_cls.COMPONENTS),
       token=token,
       cache_dir=_hf_cache_dir(),
+      allow_patterns=allow_patterns,
   )
   weights_dtype = np.dtype(jnp.dtype(config.transformer.weights_dtype))
   scan_layers = bool(config.transformer.scan_layers)
-  # The mapping covers the whole model family (e.g. `image_encoder` for Wan 2.1 I2V only); convert what this
-  # checkpoint's model_index.json lists. A listed component with missing files still fails in the conversion.
-  listed = model_index_components(repo_dir)
   outputs = {}
-  for component in mapping_cls.COMPONENTS:
-    if component not in listed:
-      continue
-    state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
-    outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
+  if os.path.isfile(os.path.join(repo_dir, "model_index.json")):
+    # The mapping covers the whole model family (e.g. `image_encoder` for Wan 2.1 I2V only); convert what this
+    # checkpoint's model_index.json lists. A listed component with missing files still fails in the conversion.
+    listed = model_index_components(repo_dir)
+    for component in mapping_cls.COMPONENTS:
+      if component not in listed:
+        continue
+      state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
+      outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
+  elif native_layout is not None:
+    # Runtime-only fields on DiffusionConfig sub-configs are not checkpoint architecture metadata (and may hold
+    # non-JSON types like jnp.dtype, jax.lax.Precision, or BlockSizes).
+    runtime_keys = frozenset(
+        {
+            "dtype",
+            "weights_dtype",
+            "activations_dtype",
+            "precision",
+            "flash_block_sizes",
+            "flash_min_seq_length",
+            "attention",
+            "mask_padding_tokens",
+            "use_base2_exp",
+            "use_experimental_scheduler",
+            "ulysses_shards",
+            "ulysses_attention_chunks",
+            "sharding",
+            "scan_layers",
+        }
+    )
+    for component, comp_layout in native_layout.items():
+      if "config_section" in comp_layout and "default_config" not in comp_layout:
+        section_cfg = {
+            k: v
+            for k, v in dict(getattr(config, comp_layout["config_section"])).items()
+            if v is not None and k not in runtime_keys
+        }
+        comp_layout = {**comp_layout, "default_config": section_cfg}
+      state, model_config = convert_diffusers_component(
+          repo_dir, component, mapping_cls, scan_layers, weights_dtype, layout=comp_layout
+      )
+      outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
+  else:
+    raise FileNotFoundError(f"No model_index.json found in {repo_dir} and no NATIVE_COMPONENT_LAYOUT defined.")
   for component, config_file in _CONFIG_ONLY_COMPONENTS.items():
     config_path = os.path.join(repo_dir, component, config_file)
     if os.path.isfile(config_path):

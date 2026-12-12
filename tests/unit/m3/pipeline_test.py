@@ -181,7 +181,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
         self.assertEqual(cfg.pipeline.pipeline_class, wan_cls)
         self.assertEqual(cfg.pipeline.model_type, model_type)
         self.assertEqual(list(cfg.pipeline.supported_types), supported_types)
-        self.assertEqual(cfg.pipeline.image_encoder_class, image_encoder_class)
+        self.assertEqual(cfg.image_encoder.image_encoder_class, image_encoder_class)
         if model_type == "I2V":
           self.assertTrue(cfg.pipeline.image_path)
         else:
@@ -202,6 +202,31 @@ class WanPipelineHelpersTest(unittest.TestCase):
     self.assertEqual(image.size, (40, 24))
     self.assertEqual(image.getpixel((0, 0)), (255, 0, 0))
     self.assertIsNone(pipeline_utils.load_conditioning_image(types.SimpleNamespace(image_path="")))
+
+  def test_load_conditioning_audio(self):
+    """`audio_path` is decoded via scipy to mono float32 at `sampling_rate` Hz; empty means None."""
+    from scipy.io import wavfile  # pylint: disable=import-outside-toplevel
+
+    with tempfile.TemporaryDirectory() as d:
+      # Exact 16 kHz mono PCM16 normalization check.
+      mono_path = os.path.join(d, "mono_16k.wav")
+      pcm = (np.sin(np.linspace(0, 2 * np.pi, 1600, dtype=np.float32)) * 16000).astype(np.int16)
+      wavfile.write(mono_path, 16000, pcm)
+      mono = pipeline_utils.load_conditioning_audio(types.SimpleNamespace(audio_path=mono_path), sampling_rate=16000)
+      self.assertEqual(mono.dtype, np.float32)
+      self.assertEqual(mono.shape, (1600,))
+      np.testing.assert_allclose(mono, pcm.astype(np.float32) / 32768.0, atol=1e-5)
+
+      # Stereo 24 kHz -> mono 16 kHz downmix + polyphase resampling.
+      stereo_path = os.path.join(d, "stereo_24k.wav")
+      t = np.arange(2400) / 24000.0
+      stereo = np.stack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 440 * t)], axis=-1)
+      wavfile.write(stereo_path, 24000, (stereo * 32767).astype(np.int16))
+      audio = pipeline_utils.load_conditioning_audio(types.SimpleNamespace(audio_path=stereo_path), sampling_rate=16000)
+    self.assertEqual(audio.dtype, np.float32)
+    self.assertEqual(audio.shape, (1600,))
+    self.assertLessEqual(float(np.max(np.abs(audio))), 1.05)
+    self.assertIsNone(pipeline_utils.load_conditioning_audio(types.SimpleNamespace(audio_path="")))
 
   def test_pipeline_loads_image_path_once(self):
     """The pipeline loads `config.image_path` itself (sample.py passes no image), once per path; empty means None."""

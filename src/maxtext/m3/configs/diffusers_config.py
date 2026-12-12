@@ -77,9 +77,49 @@ class TextEncoderConfig(BaseModel):
 
   text_encoder_type: str = "umt5"
   text_encoder_dtype: Any = "float32"
+  tokenizer_subfolder: str = "tokenizer"
   max_sequence_length: int = 512
   use_batched_text_encoder: bool = False
   text_encoder_logical_axis_rules: tuple = ()
+  # Architecture defaults (UMT5-XXL) used for native checkpoints without a separate config.json.
+  vocab_size: int = 256384
+  d_model: int = 4096
+  d_kv: int = 64
+  d_ff: int = 10240
+  num_layers: int = 24
+  num_heads: int = 64
+  relative_attention_num_buckets: int = 32
+  relative_attention_max_distance: int = 128
+  layer_norm_epsilon: float = 1e-6
+  is_gated_act: bool = True
+  dense_act_fn: str = "gelu_new"
+
+
+class ImageEncoderConfig(BaseModel):
+  """Image conditioning encoder configurations (e.g. CLIP vision tower for I2V)."""
+
+  model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+  # dtype of the I2V CLIP image encoder (Wan 2.1 I2V). Empty when the model has no image encoder.
+  image_encoder_dtype: Any = ""
+  # Import path of the image encoder (e.g. Wan 2.1 I2V's CLIP vision tower). Set only for models with one; the
+  # pipeline loads the image encoder from the checkpoint exactly when this is set.
+  image_encoder_class: str = ""
+  # Subfolder inside `pretrained_model_name_or_path` for the image processor.
+  image_processor_subfolder: str = "image_processor"
+
+
+class AudioEncoderConfig(BaseModel):
+  """Audio conditioning encoder configurations (e.g. Wav2Vec2 tower for S2V)."""
+
+  model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+  # dtype of the S2V Wav2Vec2 audio encoder (Wan 2.2 S2V). Empty when the model has no audio encoder.
+  audio_encoder_dtype: Any = ""
+  # Import path of the audio encoder (e.g. Wan 2.2 S2V's Wav2Vec2 tower).
+  audio_encoder_class: str = ""
+  # Subfolder inside `pretrained_model_name_or_path` for the audio feature extractor.
+  audio_processor_subfolder: str = ""
 
 
 class DiffusionTransformerConfig(TransformerConfig):
@@ -136,13 +176,10 @@ class DiffusionPipelineConfig(BaseModel):
   prompt_2: str = ""
   negative_prompt: str = ""
   prompt_file: str = ""
-  # I2V conditioning image: a local path or URL (anything `diffusers.utils.load_image` accepts). Empty for T2V.
+  # I2V / S2V conditioning image: a local path or URL (anything `diffusers.utils.load_image` accepts). Empty for T2V.
   image_path: str = ""
-  # dtype of the I2V CLIP image encoder (Wan 2.1 I2V).
-  image_encoder_dtype: Any = "float32"
-  # Import path of the image encoder (e.g. Wan 2.1 I2V's CLIP vision tower). Set only for models with one; the
-  # pipeline loads the image encoder from the checkpoint exactly when this is set.
-  image_encoder_class: str = ""
+  # S2V conditioning audio: a local path or URL to a wav/audio file. Empty for T2V / I2V.
+  audio_path: str = ""
   do_classifier_free_guidance: bool = True
   height: int = 720
   width: int = 1280
@@ -181,5 +218,7 @@ class DiffusionConfig(BaseConfig):
   autoencoder: AutoencoderConfig = Field(default_factory=AutoencoderConfig)
   scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
   text_encoder: TextEncoderConfig = Field(default_factory=TextEncoderConfig)
+  image_encoder: ImageEncoderConfig = Field(default_factory=ImageEncoderConfig)
+  audio_encoder: AudioEncoderConfig = Field(default_factory=AudioEncoderConfig)
   transformer: DiffusionTransformerConfig = Field(default_factory=DiffusionTransformerConfig)
   pipeline: DiffusionPipelineConfig = Field(default_factory=DiffusionPipelineConfig)

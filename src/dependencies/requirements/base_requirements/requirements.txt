@@ -18,6 +18,7 @@ grain-nightly[parquet]>=0.2.20.1.dev20261210
 huggingface_hub>=1.14.0
 jax
 jaxlib
+scipy
 jaxtyping
 jsonlines
 math-verify
