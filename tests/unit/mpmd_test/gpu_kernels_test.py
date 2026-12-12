@@ -23,6 +23,7 @@ GPU (GB200 / B200: tcgen05); those tests skip elsewhere and are run there with
 """
 
 import itertools
+import types
 import unittest
 from unittest import mock
 
@@ -36,6 +37,9 @@ from tests.unit.mpmd_test.ds_ep_test import HAVE_TOKAMAX, _sys_modules
 
 # The Triton kernel's packages: no requirements file of the package brings them (testing.requires_gpu).
 TRITON = ("triton", "jax_triton")
+_CON = lax.RaggedDotDimensionNumbers(
+    dot_dimension_numbers=(((0,), (0,)), ((), ())), lhs_ragged_dimensions=[0], rhs_group_dimensions=[]
+)
 
 
 def group_sizes(groups, valid, seed=0, skew=None, empty=()):
@@ -56,6 +60,219 @@ def per_group(lhs, rhs, gs, transpose_rhs=False):
       for e in range(len(gs))
   ]
   return jnp.concatenate(outs)
+
+
+class Dispatch(unittest.TestCase):
+  """What ds_ep hands the kernel: tokamax_gmm 'mosaic' only, bf16 both sides, weight dims multiples of 64, on sm_100
+  -- everything else stays on tokamax's chain.  (tokamax's own Mosaic kernel has the same tiling limit but does not
+  fall through to Triton at it: its tiling error is a ValueError at lowering, after the backend was chosen -- such
+  weights want --tokamax-gmm triton.)  The tcgen05 dW too is 'mosaic''s only (test_dw_kernel, test_dw_xla), and so
+  is --inplace-dw auto's fp32 accumulator in place (test_inplace_dw_auto)."""
+
+  def test_own_mosaic(self):
+    a, w = jnp.zeros((8, 64), jnp.bfloat16), jnp.zeros((2, 64, 128), jnp.bfloat16)
+    self.assertEqual(ds_ep._own_mosaic("mosaic", a, w), gpu_kernels.mosaic_supported())  # the gate as it is here
+    # the rules, as on an sm_100 device (mosaic_supported is read as a module global)
+    with mock.patch.object(gpu_kernels, "mosaic_supported", lambda device=None: True):
+      self.assertTrue(ds_ep._own_mosaic("mosaic", a, w))
+      self.assertTrue(ds_ep._own_mosaic("mosaic", jnp.zeros((1001, 64), jnp.bfloat16), w))  # any row count
+      for impl in ("tokamax_mosaic", "triton", "xla"):
+        self.assertFalse(ds_ep._own_mosaic(impl, a, w), impl)
+      self.assertFalse(ds_ep._own_mosaic("mosaic", a.astype(jnp.float32), w.astype(jnp.float32)))
+      self.assertFalse(ds_ep._own_mosaic("mosaic", a, w.astype(jnp.float32)))
+      self.assertFalse(
+          ds_ep._own_mosaic("mosaic", jnp.zeros((8, 72), jnp.bfloat16), jnp.zeros((2, 72, 128), jnp.bfloat16))
+      )
+      self.assertFalse(ds_ep._own_mosaic("mosaic", a, jnp.zeros((2, 64, 200), jnp.bfloat16)))
+    fake = lambda cc: types.SimpleNamespace(platform="gpu", compute_capability=cc)
+    self.assertEqual(
+        [gpu_kernels.mosaic_supported(fake(cc)) for cc in ("8.0", "9.0", "10.0", "10.3", "12.0")],
+        [False, False, True, True, False],
+    )
+    self.assertFalse(gpu_kernels.mosaic_supported(types.SimpleNamespace(platform="cpu")))
+
+  def test_dw_kernel(self):
+    """A dW with a starting value -- dw0 (in-place accumulation), or under acc the handed-on copy's cotangent (batch
+    split's mb0 under split_dw 'acc'), or an accumulator of its own dtype (an fp32 one: tokamax_gmm's dw32, and its
+    pass-through, mb0 handing its start on to mb1, whose accumulated value mb0's dW continues) -- runs
+    gpu_kernels.ragged_dw (ds_ep._ragged_dw), told by tokamax_gmm which kernel: the tcgen05 one (where it takes the
+    shapes) under 'mosaic' only, as grouped_matmul; the Triton one under 'tokamax_mosaic' and 'triton'; lax's form
+    under 'xla'.  Off GPU ragged_dw is lax's whatever it is told: the programs here are one."""
+    x, w = jnp.ones((64, 64), jnp.bfloat16), jnp.ones((2, 64, 128), jnp.bfloat16)
+    a32 = jnp.ones(w.shape, jnp.float32)
+    gs, valid = jnp.asarray([24, 30], jnp.int32), (jnp.arange(64) < 54)[:, None]
+    lax_dot = lambda lhs, rhs, gs, dims, out_dtype, impls: lax.ragged_dot_general(  # tokamax's products, as lax's
+        lhs, rhs, gs, dims, preferred_element_type=out_dtype
+    )
+    gmm = lambda impl, nm, x, w, **kw: ds_ep.tokamax_gmm(nm, impl, x, w, gs, valid, **kw)
+    total = lambda *ys: sum(jnp.sum(y.astype(jnp.float32)) for y in ys)
+
+    def handed_on(impl, w, x, a32):
+      y0, wp = gmm(impl, "a", x, w, acc=True)
+      return total(y0, gmm(impl, "b", x, wp))
+
+    def handed_on32(impl, w, x, a32):
+      y0, start = gmm(impl, "a", x, w, acc=True, dw0=a32)
+      return total(y0, gmm(impl, "b", x, w, dw0=start))
+
+    # loss, its ragged_dw calls, the starts' dtype
+    losses = {
+        "dw0": (lambda impl, w, x, a32: total(gmm(impl, "a", x, w, dw0=jnp.ones_like(w))), 1, jnp.bfloat16),
+        "acc": (handed_on, 1, jnp.bfloat16),
+        "dw32": (lambda impl, w, x, a32: total(gmm(impl, "a", x, w, dw0=a32)), 1, jnp.float32),
+        "dw32 handed on": (handed_on32, 2, jnp.float32),
+    }
+    # (ragged_dw's `mosaic`, `xla`): None its default tiles where the tcgen05 kernel takes the shapes, False Triton
+    want = {"mosaic": (None, False), "tokamax_mosaic": (False, False), "triton": (False, False), "xla": (False, True)}
+    programs = {}
+    for impl in ds_ep.TOKAMAX_GMM:
+      for start, (loss, calls, dtype) in losses.items():
+        with (
+            self.subTest(impl=impl, start=start),
+            mock.patch.object(ds_ep, "_tokamax_dot", lax_dot),
+            mock.patch.object(gpu_kernels, "ragged_dw", wraps=gpu_kernels.ragged_dw) as dw,
+        ):
+          grad = jax.grad(lambda w, x, a: loss(impl, w, x, a), argnums=(0, 2))
+          programs[impl, start] = str(jax.make_jaxpr(grad)(w, x, a32))
+          self.assertEqual(dw.call_count, calls)
+          for call in dw.call_args_list:
+            self.assertEqual((call.kwargs.get("mosaic"), call.kwargs.get("xla", False)), want[impl])
+            self.assertEqual(call.args[3].dtype, dtype)
+    if jax.default_backend() != "gpu":
+      for start in losses:
+        self.assertEqual(len({programs[impl, start] for impl in ds_ep.TOKAMAX_GMM}), 1, start)
+
+  def test_dw_xla(self):
+    """What ragged_dw runs on an sm_100 GPU (faked, its kernels ones that fail if they run), told as ds_ep tells it
+    per tokamax_gmm (test_dw_kernel), into an accumulator of the operands' dtype and an fp32 one (DW_MOSAIC_F32's
+    tiles): the tcgen05 kernel by default ('mosaic'), the Triton one with mosaic=False ('tokamax_mosaic', 'triton'),
+    and with `xla` ('xla', mosaic=False too) lax's form -- neither kernel, the program it traces off GPU."""
+    lhs, g, gs = jnp.ones((64, 256), jnp.bfloat16), jnp.ones((64, 256), jnp.bfloat16), jnp.asarray([24, 30], jnp.int32)
+
+    def lax_form(lhs, g, gs, acc):
+      gs = gpu_kernels._clamp_group_sizes(gs, lhs.shape[0])  # ragged_dw's groups clamped to its rows
+      dw = lax.ragged_dot_general(lhs, g, gs, _CON, preferred_element_type=jnp.float32)
+      return (acc.astype(jnp.float32) + dw).astype(acc.dtype)
+
+    for dtype, tiles in ((jnp.bfloat16, gpu_kernels.DW_MOSAIC), (jnp.float32, gpu_kernels.DW_MOSAIC_F32)):
+      acc = jnp.ones((2, 256, 256), dtype)  # shapes the tcgen05 kernel takes
+      want = str(jax.make_jaxpr(lax_form)(lhs, g, gs, acc))
+      trace = lambda acc=acc, **kw: str(jax.make_jaxpr(lambda *a: gpu_kernels.ragged_dw(*a, **kw))(lhs, g, gs, acc))
+      with (
+          self.subTest(acc=jnp.dtype(dtype).name),
+          mock.patch.object(jax, "default_backend", lambda: "gpu"),
+          mock.patch.object(gpu_kernels, "mosaic_supported", lambda device=None: True),
+          mock.patch.object(gpu_kernels, "MOSAIC_F32_ACC", True),
+          mock.patch.object(gpu_kernels, "_dw_mosaic", side_effect=AssertionError("the tcgen05 kernel ran")) as tc,
+          _sys_modules({"jax_triton": None}),
+      ):  # the Triton kernel's import halts
+        with self.assertRaisesRegex(AssertionError, "the tcgen05 kernel ran"):  # the fake GPU is what it sees
+          trace()
+        self.assertEqual(tc.call_args.args[4], tiles)
+        with self.assertRaisesRegex(ImportError, "jax_triton"):
+          trace(mosaic=False)
+        self.assertEqual(trace(mosaic=False, xla=True), want)
+        self.assertEqual(trace(xla=True), want)
+
+  def test_inplace_dw_auto(self):
+    """--inplace-dw auto puts an fp32 accumulator's dW in place ('all') only where that runs ragged_dw's tcgen05
+    kernel -- an sm_100 GPU (faked) with MOSAIC_F32_ACC, under tokamax_gmm 'mosaic': under the others _ragged_dw runs
+    it on the Triton kernel (2.69 ms at DeepSeek-V3's EP 8 shapes, against 2.67 for tokamax's dW plus the add) or
+    lax's form -- and build() resolves it against the command line's --tokamax-gmm.  A value given stays."""
+    from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
+
+    ap = dsp.make_parser()
+    args = {impl: ap.parse_args(["--gmm-impl", "tokamax", "--tokamax-gmm", impl]) for impl in ds_ep.TOKAMAX_GMM}
+
+    class Built(Exception):  # build() stopped at its StageConfig, with the fields it was handed
+      pass
+
+    def stage_config(**kw):
+      raise Built(kw)
+
+    with (
+        mock.patch.object(jax, "default_backend", lambda: "gpu"),
+        mock.patch.object(gpu_kernels, "mosaic_supported", lambda device=None: True),
+        mock.patch.object(gpu_kernels, "MOSAIC_F32_ACC", True),
+    ):
+      self.assertEqual(
+          {impl: dsp.resolve_inplace_dw("auto", impl) for impl in ds_ep.TOKAMAX_GMM},
+          {"mosaic": "all", "tokamax_mosaic": "on", "triton": "on", "xla": "on"},
+      )
+      self.assertEqual(dsp.resolve_inplace_dw("auto"), "all")  # tokamax_gmm's default
+      for impl in ds_ep.TOKAMAX_GMM:
+        self.assertEqual([dsp.resolve_inplace_dw(v, impl) for v in ("on", "off", "all")], ["on", "off", "all"])
+        with (
+            self.subTest(tokamax_gmm=impl),
+            mock.patch.object(ds_ep, "StageConfig", stage_config),
+            self.assertRaises(Built) as built,
+        ):
+          dsp.build(args[impl])
+        kw = built.exception.args[0]
+        self.assertEqual(
+            (kw["tokamax_gmm"], kw["inplace_dw"], kw["inplace_dw_any_dtype"]), (impl, True, impl == "mosaic")
+        )
+
+  def test_not_off_gpu(self):
+    if jax.default_backend() == "gpu":
+      self.skipTest("a GPU process")
+    self.assertFalse(gpu_kernels.mosaic_supported())
+
+  def test_tokamax_gmm_values(self):
+    self.assertEqual(ds_ep.TOKAMAX_GMM, ("mosaic", "tokamax_mosaic", "triton", "xla"))
+    self.assertEqual(ds_ep._tokamax_impls("tokamax_mosaic"), ds_ep._tokamax_impls("mosaic"))
+    import dataclasses
+    from tests.unit.mpmd_test.ds_ep_test import tiny_xla
+
+    base = dataclasses.replace(tiny_xla(), gmm_impl="tokamax", use_ragged_sort=False)
+    self.assertEqual(base.tokamax_gmm, "mosaic")
+    self.assertEqual(dataclasses.replace(base, tokamax_gmm="tokamax_mosaic").tokamax_gmm, "tokamax_mosaic")
+    with self.assertRaisesRegex(ValueError, "tokamax_gmm"):
+      dataclasses.replace(base, tokamax_gmm="cutlass")
+
+  def test_tiles(self):
+    """128-row tiles at 4 stages where the groups average >= 768 buffer rows (DeepSeek-V3's 65536 over 64 local
+    experts), else 64 at 6 (Qwen3.8's 61440 over 128): each shape's measured best on a GB200."""
+    self.assertEqual(
+        (gpu_kernels.mosaic_tiles(65536, 64)["block_m"], gpu_kernels.mosaic_tiles(65536, 64)["num_stages"]), (128, 4)
+    )
+    self.assertEqual(
+        (gpu_kernels.mosaic_tiles(61440, 128)["block_m"], gpu_kernels.mosaic_tiles(61440, 128)["num_stages"]), (64, 6)
+    )
+    if not HAVE_TOKAMAX:
+      self.skipTest("mosaic_config builds a tokamax Config: needs tokamax")
+    cfg = gpu_kernels.mosaic_config(**gpu_kernels.mosaic_tiles(4096, 8))
+    self.assertTrue(cfg.collective)
+    self.assertEqual((cfg.block_n, cfg.block_k, cfg.grid_tile_width, cfg.persistent), (128, 64, 1, False))
+
+  def test_argument_checks(self):
+    a, w, gs = jnp.zeros((8, 64), jnp.bfloat16), jnp.zeros((2, 64, 128), jnp.bfloat16), jnp.zeros((2,), jnp.int32)
+    with self.assertRaisesRegex(ValueError, "grouped_matmul"):
+      gpu_kernels.grouped_matmul(a, jnp.zeros((2, 128, 64), jnp.bfloat16), gs)  # K mismatch
+    with self.assertRaisesRegex(ValueError, "grouped_matmul"):
+      gpu_kernels.grouped_matmul(a, w, gs, transpose_rhs=True)  # [G, N, K] wanted
+    with self.assertRaisesRegex(ValueError, "grouped_matmul"):
+      gpu_kernels.grouped_matmul(a, w, jnp.zeros((3,), jnp.int32))
+    with self.assertRaisesRegex(ValueError, "bf16"):
+      gpu_kernels.grouped_matmul(a.astype(jnp.float32), w.astype(jnp.float32), gs)
+
+  def test_ragged_dw_off_gpu(self):
+    """Off GPU ragged_dw is lax's ragged contraction plus the start, in fp32, rounded once; rows past the groups
+    contribute nothing.  ragged_dw jitted, as ds_ep runs it, against the per-group sum in float64 on the host (eager,
+    each op of either side compiled on its own)."""
+    if jax.default_backend() == "gpu":
+      self.skipTest("a GPU process")
+    gs = group_sizes(5, 300, empty=(2,))
+    lhs, g, acc = (
+        np.random.default_rng(seed).standard_normal(shape).astype(np.float32)
+        for seed, shape in ((1, (400, 24)), (2, (400, 40)), (3, (5, 24, 40)))
+    )
+    got = np.asarray(jax.jit(gpu_kernels.ragged_dw)(lhs, g, gs, acc))
+    off = np.concatenate([[0], np.cumsum(gs)])
+    lhs64, g64 = lhs.astype(np.float64), g.astype(np.float64)
+    want = np.stack([acc[e] + lhs64[off[e] : off[e + 1]].T @ g64[off[e] : off[e + 1]] for e in range(5)])
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(got[2], acc[2])  # the empty group keeps its start
 
 
 @testing.requires_gpu(sm=10, why="the tcgen05 kernel (GB200 / B200)")
