@@ -30,9 +30,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
+import pytest
 
 from maxtext.experimental.mpmd.jax import ds_ep, gpu_kernels, testing
 from tests.unit.mpmd_test.ds_ep_test import HAVE_TOKAMAX, _sys_modules
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_gpu_kernels_test")
 
 # The Triton kernel's packages: no requirements file of the package brings them (testing.requires_gpu).
 TRITON = ("triton", "jax_triton")
@@ -136,7 +142,10 @@ class DwSides(unittest.TestCase):
   rows and rows past the groups."""
 
   def test_steps_cover_each_group(self):
+    """_dw_sides jitted, as ragged_dw runs it (eager, each of its ops compiled on its own at every shape), on
+    operands drawn on the host."""
     bk = 64
+    dw_sides = jax.jit(gpu_kernels._dw_sides, static_argnums=3)
     for gs in (
         [0, 3, 64, 65, 130, 7, 0, 200],
         [1, 1, 1, 9, 8, 16],
@@ -147,12 +156,11 @@ class DwSides(unittest.TestCase):
       with self.subTest(gs=gs[:8]):
         gs = np.asarray(gs, np.int32)
         rows = int(gs.sum()) + 13
-        lhs = jax.random.normal(jax.random.key(1), (rows, 16), jnp.float32)
-        g = jax.random.normal(jax.random.key(2), (rows, 8), jnp.float32)
-        body, nbody, nsteps, side_l, side_g = (np.asarray(x) for x in gpu_kernels._dw_sides(lhs, g, jnp.asarray(gs), bk))
+        lhs = np.random.default_rng(1).standard_normal((rows, 16)).astype(np.float32)
+        g = np.random.default_rng(2).standard_normal((rows, 8)).astype(np.float32)
+        body, nbody, nsteps, side_l, side_g = (np.asarray(x) for x in dw_sides(lhs, g, gs, bk))
         self.assertEqual(side_l.shape, (len(gs) * 2 * bk, 16))
         off = np.concatenate([[0], np.cumsum(gs)])
-        lhs, g = np.asarray(lhs), np.asarray(g)
         for e in range(len(gs)):
           self.assertEqual(body[e] % 8, 0)
           self.assertLessEqual(nsteps[e] - nbody[e], 2)
@@ -172,40 +180,38 @@ class DwSides(unittest.TestCase):
           self.assertEqual(nsteps[e] == 0, gs[e] == 0)
 
   def test_clamping_and_empty_rows(self):
+    """Each function jitted, as ds_ep runs it (eager, each of its ops compiled on its own at every shape), on operands
+    built on the host."""
     bk = 64
+    clamp = jax.jit(gpu_kernels._clamp_group_sizes, static_argnums=1)
+    dw_sides = jax.jit(gpu_kernels._dw_sides, static_argnums=3)
     np.testing.assert_array_equal(
-        np.asarray(gpu_kernels._clamp_group_sizes(jnp.asarray([-3, 4, 10, 5], jnp.int32), 8)),
-        np.asarray([0, 4, 4, 0], np.int32),
+        np.asarray(clamp(np.asarray([-3, 4, 10, 5], np.int32), 8)), np.asarray([0, 4, 4, 0], np.int32)
     )
     np.testing.assert_array_equal(
-        np.asarray(gpu_kernels._clamp_group_sizes(jnp.asarray([2**30, 2**30], jnp.int32), 8)),
-        np.asarray([8, 0], np.int32),
+        np.asarray(clamp(np.asarray([2**30, 2**30], np.int32), 8)), np.asarray([8, 0], np.int32)
     )
-    np.testing.assert_array_equal(
-        np.asarray(gpu_kernels._clamp_group_sizes(jnp.asarray([3, 5], jnp.int32), 0)),
-        np.asarray([0, 0], np.int32),
-    )
-    z = jnp.zeros((0, 16), jnp.float32)
-    gz = jnp.zeros((0, 8), jnp.float32)
-    body, nbody, nsteps, side_l, side_g = gpu_kernels._dw_sides(z, gz, jnp.asarray([3, 5], jnp.int32), bk)
+    np.testing.assert_array_equal(np.asarray(clamp(np.asarray([3, 5], np.int32), 0)), np.asarray([0, 0], np.int32))
+    z, gz, gs = np.zeros((0, 16), np.float32), np.zeros((0, 8), np.float32), np.asarray([3, 5], np.int32)
+    body, nbody, nsteps, side_l, side_g = (np.asarray(x) for x in dw_sides(z, gz, gs, bk))
     self.assertEqual(side_l.shape, (2 * 2 * bk, 16))
     self.assertEqual(side_g.shape, (2 * 2 * bk, 8))
-    self.assertTrue(bool(jnp.all(nsteps == 0) and jnp.all(body == 0) and jnp.all(nbody == 0)))
-    acc = jnp.ones((2, 16, 8), jnp.float32)
-    self.assertTrue(bool(jnp.array_equal(gpu_kernels.ragged_dw(z, gz, jnp.asarray([3, 5], jnp.int32), acc), acc)))
-    lhs = jax.random.normal(jax.random.key(3), (10, 16), jnp.float32)
-    g = jax.random.normal(jax.random.key(4), (10, 8), jnp.float32)
-    _, _, _, sl, sg = (np.asarray(x) for x in gpu_kernels._dw_sides(lhs, g, jnp.asarray([-2, 6, 9], jnp.int32), bk))
+    self.assertTrue(bool(np.all(nsteps == 0) and np.all(body == 0) and np.all(nbody == 0)))
+    acc = np.ones((2, 16, 8), np.float32)
+    self.assertTrue(np.array_equal(np.asarray(jax.jit(gpu_kernels.ragged_dw)(z, gz, gs, acc)), acc))
+    lhs = np.random.default_rng(3).standard_normal((10, 16)).astype(np.float32)
+    g = np.random.default_rng(4).standard_normal((10, 8)).astype(np.float32)
+    _, _, _, sl, sg = (np.asarray(x) for x in dw_sides(lhs, g, np.asarray([-2, 6, 9], np.int32), bk))
     self.assertEqual(sl.shape, (3 * 2 * bk, 16))
-    np.testing.assert_allclose(sl[2 * bk : 2 * bk + 6], np.asarray(lhs[:6]))
-    np.testing.assert_allclose(sl[4 * bk : 4 * bk + 4], np.asarray(lhs[6:10]))
-    gm_empty = gpu_kernels.grouped_matmul(
-        jnp.zeros((0, 64), jnp.bfloat16), jnp.zeros((2, 64, 64), jnp.bfloat16), jnp.asarray([4, 4], jnp.int32)
+    np.testing.assert_allclose(sl[2 * bk : 2 * bk + 6], lhs[:6])
+    np.testing.assert_allclose(sl[4 * bk : 4 * bk + 4], lhs[6:10])
+    gm_empty = jax.jit(gpu_kernels.grouped_matmul)(
+        np.zeros((0, 64), jnp.bfloat16), np.zeros((2, 64, 64), jnp.bfloat16), np.asarray([4, 4], np.int32)
     )
     self.assertEqual((gm_empty.shape, gm_empty.dtype), ((0, 64), jnp.bfloat16))
-    y = jnp.asarray([[1.0, 2.0], [3.0, 4.0]], jnp.float32)
-    pos = jnp.asarray([[-1, 1], [2, -5]], jnp.int32)
-    np.testing.assert_allclose(np.asarray(gpu_kernels.gather_sum(y, pos)), np.asarray([[3.0, 4.0], [0.0, 0.0]]))
+    y = np.asarray([[1.0, 2.0], [3.0, 4.0]], np.float32)
+    pos = np.asarray([[-1, 1], [2, -5]], np.int32)
+    np.testing.assert_allclose(np.asarray(jax.jit(gpu_kernels.gather_sum)(y, pos)), np.asarray([[3.0, 4.0], [0.0, 0.0]]))
 
   def test_supported(self):
     """The tcgen05 dW takes bf16 / f16 operands, an accumulator of their dtype or fp32 (DW_MOSAIC_F32's tiles, unless

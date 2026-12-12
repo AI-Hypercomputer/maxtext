@@ -77,6 +77,11 @@ HAVE_LINEAGE = NO_LINEAGE is None
 if testing.env_on("MAXTEXT_MPMD_REQUIRE_LINEAGE") and not HAVE_LINEAGE:  # a run meant to have it (module doc)
   raise ImportError(f"MAXTEXT_MPMD_REQUIRE_LINEAGE=1, but Lineage does not import: {NO_LINEAGE}")
 needs_lineage = testing.requires_lineage
+# CI deals ungrouped tests to its xdist workers one at a time, and a worker that turns to another module's test
+# first clears jax's caches and collects garbage (tests/conftest.py, about a second on CI's workers): the short tests
+# here outside a class with a setUpClass paid that nearly one a test.  One worker takes the module's tests, one after
+# another (xdist_group).
+pytestmark = pytest.mark.xdist_group(name="ds_ep_lineage_test")
 
 
 # Why a check of the stage without SparseCore offload is McJAX's (testing.skip_on_pathways).
@@ -396,33 +401,39 @@ class Config(unittest.TestCase):
   def test_require_lineage(self):
     """MAXTEXT_MPMD_REQUIRE_LINEAGE=1 in a process that cannot import Lineage: this module and
     ds_ep_lineage_pipeline_test fail to import, naming the switch and import_lineage's reason, where without it they
-    import and skip what needs Lineage (as this run does where Lineage is missing)."""
-    env = dict(os.environ, JAX_PLATFORMS="cpu", PYTHONPATH=testing.child_pythonpath(__name__))
+    import and skip what needs Lineage (as this run does where Lineage is missing).  One process, started with the
+    switch on, tries both imports; then, the switch off (this module reads it as it imports), both again: one
+    interpreter start and jax import where a process for each module and setting took four."""
     # The test modules by their full names (tests.unit.mpmd_test.* in MaxText: the port renames each).
-    for mod in (
-        "tests.unit.mpmd_test.ds_ep_lineage_test",
-        "tests.unit.mpmd_test.ds_ep_lineage_pipeline_test",
-    ):
+    mods = ("tests.unit.mpmd_test.ds_ep_lineage_test", "tests.unit.mpmd_test.ds_ep_lineage_pipeline_test")
+    code = (
+        "import importlib, os, sys\n"
+        "sys.modules['maxtext.experimental.lineage'] = None\n"
+        "def imports(require):\n"
+        f"  for mod in {mods!r}:\n"
+        "    try:\n"
+        "      importlib.import_module(mod)\n"
+        "    except ImportError as e:\n"
+        "      print(f'{require} {mod} {type(e).__name__}: {e}')\n"
+        "    else:\n"
+        "      print(f'{require} {mod} imported')\n"
+        "imports('1')\n"
+        "os.environ['MAXTEXT_MPMD_REQUIRE_LINEAGE'] = '0'\n"
+        "imports('0')\n"
+    )
+    env = dict(
+        os.environ, JAX_PLATFORMS="cpu", PYTHONPATH=testing.child_pythonpath(__name__), MAXTEXT_MPMD_REQUIRE_LINEAGE="1"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
+    self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+    for mod in mods:
       with self.subTest(mod):
-        for require in ("1", "0"):
-          code = f"import sys; sys.modules['maxtext.experimental.lineage'] = None\n" f"import {mod}\nprint('imported')\n"
-          out = subprocess.run(
-              [sys.executable, "-c", code],
-              env=dict(env, MAXTEXT_MPMD_REQUIRE_LINEAGE=require),
-              capture_output=True,
-              text=True,
-              timeout=300,
-          )
-          if require == "1":
-            self.assertNotEqual(out.returncode, 0, out.stdout)
-            self.assertRegex(
-                out.stderr,
-                r"ImportError: MAXTEXT_MPMD_REQUIRE_LINEAGE=1, but Lineage does not import: "
-                r"ds_ep_lineage could not import MaxText's Lineage stack",
-            )
-          else:
-            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
-            self.assertIn("imported", out.stdout)
+        self.assertRegex(
+            out.stdout,
+            rf"(?m)^1 {re.escape(mod)} ImportError: MAXTEXT_MPMD_REQUIRE_LINEAGE=1, but Lineage does not import: "
+            r"ds_ep_lineage could not import MaxText's Lineage stack",
+        )
+        self.assertIn(f"\n0 {mod} imported\n", out.stdout)
 
   def test_no_rope_channels(self):
     """qk_rope_head_dim 0 (MLA without rope, which ds_ep's layers and Lineage's run): the rope (de)interleave leaves a

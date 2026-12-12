@@ -24,6 +24,11 @@ import pytest
 
 from maxtext.experimental.mpmd.jax import schedule as sc
 
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_schedule_test")
+
 # Every generator's legality on every PR: one stage, odd S and V, the V shape, M below, at and above S and not a
 # multiple of it.  GRID, the whole sweep (S = 8, V = 4, M = 16 among it), is scheduled_only.
 PR_GRID = [(s, v, m) for s in (1, 2, 3, 4) for v in (1, 2, 3) for m in (1, 2, 5)]
@@ -209,7 +214,18 @@ class OptimalityTest(unittest.TestCase):
     return (m + (s - 1) / v) * (sc.COST["F"] + sc.COST["B"])
 
   def test_search_hits_the_analytic_bound(self):
-    for s, v, m in ((4, 1, 8), (4, 1, 16), (4, 2, 8), (4, 2, 16), (4, 4, 16), (8, 1, 16), (8, 2, 32), (16, 2, 32)):
+    """At S = 4, V up to 4, and S = 8, V = 1.  The every-PR check of test_search_hits_the_analytic_bound_m32
+    (scheduled_only: S = 8 and 16 at V = 2, M = 32, 1.5 s on a CPU core)."""
+    self.check_bound(((4, 1, 8), (4, 1, 16), (4, 2, 8), (4, 2, 16), (4, 4, 16), (8, 1, 16)))
+
+  # PR-time cover: test_search_hits_the_analytic_bound (the same at S = 4, and S = 8 at V = 1)
+  @pytest.mark.scheduled_only
+  def test_search_hits_the_analytic_bound_m32(self):
+    """test_search_hits_the_analytic_bound at S = 8 and 16, V = 2, M = 32."""
+    self.check_bound(((8, 2, 32), (16, 2, 32)))
+
+  def check_bound(self, cases):
+    for s, v, m in cases:
       with self.subTest(s=s, v=v, m=m):
         place, c = sc.placement(s, v), s * v
         _, _, mk = sc.search(c, m, place)
@@ -227,7 +243,18 @@ class OptimalityTest(unittest.TestCase):
       )
 
   def test_interleaving_shrinks_the_bubble(self):
-    for s, m in ((4, 16), (8, 32)):
+    """At S = 4, M = 16: the every-PR check of test_interleaving_shrinks_the_bubble_s8 (scheduled_only: S = 8, M = 32,
+    its search at V = 2 0.5 s on a CPU core)."""
+    self.check_interleaving(((4, 16),))
+
+  # PR-time cover: test_interleaving_shrinks_the_bubble (the same at S = 4)
+  @pytest.mark.scheduled_only
+  def test_interleaving_shrinks_the_bubble_s8(self):
+    """test_interleaving_shrinks_the_bubble at S = 8, M = 32."""
+    self.check_interleaving(((8, 32),))
+
+  def check_interleaving(self, cases):
+    for s, m in cases:
       b1 = sc.bubble(sc.search(s, m, sc.placement(s, 1))[0], sc.placement(s, 1))
       b2 = sc.bubble(sc.search(s * 2, m, sc.placement(s, 2))[0], sc.placement(s, 2))
       self.assertLess(b2, b1, f"S={s} M={m}: V=2 bubble {b2} !< V=1 {b1}")
@@ -396,8 +423,23 @@ class ValidateTest(unittest.TestCase):
 
   def test_accepts_every_order_the_generators_emit(self):
     """The driver validates whatever it is about to run, so this is the
-    contract: everything the existing schedules produce passes, FIFO included."""
-    for s, v, m in ((2, 1, 4), (2, 2, 8), (4, 2, 8), (3, 2, 5), (4, 4, 16)):
+    contract: everything the existing schedules produce passes, FIFO included.
+    At S = 2 and 3, and S = 4 at V = 4 (no timed order there): the timed order
+    at S = 4, V = 2 is test_other_stages_may_come_between_the_fused_forward_and_its_noop's.
+    The every-PR check of test_accepts_every_order_at_s4_v2 (scheduled_only:
+    its two timed searches 1.6 s on a CPU core)."""
+    self.check_generators(((2, 1, 4), (2, 2, 8), (3, 2, 5), (4, 4, 16)))
+
+  # PR-time cover: test_accepts_every_order_the_generators_emit (the same generators at S = 2 and 3, and S = 4, V = 4)
+  @pytest.mark.scheduled_only
+  def test_accepts_every_order_at_s4_v2(self):
+    """test_accepts_every_order_the_generators_emit at S = 4, V = 2, M = 8, circular and V-shaped."""
+    self.check_generators(((4, 2, 8),))
+
+  def check_generators(self, cases):
+    """validate on every generator's order at each (S, V, M) of `cases`, circular and (V = 2) V-shaped, the timed
+    search's where V <= 2."""
+    for s, v, m in cases:
       for shape in ["circular"] + (["v"] if v == 2 else []):
         place, c = sc.placement(s, v, shape), s * v
         orders = [
@@ -493,20 +535,32 @@ class MergeTest(unittest.TestCase):
 
   def test_merge_reproduces_timed_greedy(self):
     """Each stage's projection of a timed order, merged back, finishes at the
-    same instant: merge is the same event engine with the choices made."""
-    for shape in ("circular", "v"):
-      for costs in (sc.V6E_COSTS, sc.TPU7X_COSTS):
-        place = sc.placement(2, 2, shape)
-        cost = sc.cost_table(costs, 4)
-        o, _, mk = sc.timed_search(4, 8, place, cost, 1.0, fuse_last=True)
-        streams = [[a for a in o if place[a[0]] == s] for s in range(2)]
-        order, fuse, mk2 = sc.merge(streams, place, cost, 1.0, n_micro=8)
-        with self.subTest(shape=shape, costs=costs):
-          self.assertAlmostEqual(mk2, mk, places=9)
-          self.assertEqual(fuse, frozenset())
-          self.assertEqual([[a for a in order if place[a[0]] == s] for s in range(2)], streams)
-          self.assertAlmostEqual(sc.timed_simulate(order, place, cost, 1.0, fuse_last=True)[0], mk, places=9)
-          sc.validate(order, place, 8)
+    same instant: merge is the same event engine with the choices made.  A
+    cost table a shape: the every-PR check of
+    test_merge_reproduces_timed_greedy_every_table (scheduled_only: both
+    tables on each shape)."""
+    self.check_merge((("circular", sc.V6E_COSTS), ("v", sc.TPU7X_COSTS)))
+
+  # PR-time cover: test_merge_reproduces_timed_greedy (a cost table a shape)
+  @pytest.mark.scheduled_only
+  def test_merge_reproduces_timed_greedy_every_table(self):
+    """test_merge_reproduces_timed_greedy with the v6e and the TPU7x costs on each shape."""
+    self.check_merge([(shape, costs) for shape in ("circular", "v") for costs in (sc.V6E_COSTS, sc.TPU7X_COSTS)])
+
+  def check_merge(self, cases):
+    """test_merge_reproduces_timed_greedy's checks at each (shape, cost table) of `cases`, S = 2, V = 2, M = 8."""
+    for shape, costs in cases:
+      place = sc.placement(2, 2, shape)
+      cost = sc.cost_table(costs, 4)
+      o, _, mk = sc.timed_search(4, 8, place, cost, 1.0, fuse_last=True)
+      streams = [[a for a in o if place[a[0]] == s] for s in range(2)]
+      order, fuse, mk2 = sc.merge(streams, place, cost, 1.0, n_micro=8)
+      with self.subTest(shape=shape, costs=costs):
+        self.assertAlmostEqual(mk2, mk, places=9)
+        self.assertEqual(fuse, frozenset())
+        self.assertEqual([[a for a in order if place[a[0]] == s] for s in range(2)], streams)
+        self.assertAlmostEqual(sc.timed_simulate(order, place, cost, 1.0, fuse_last=True)[0], mk, places=9)
+        sc.validate(order, place, 8)
 
   def test_merge_pairs_and_the_noop(self):
     # The last chunk's no-op B is left out of the streams and comes back right
@@ -557,44 +611,72 @@ class StashScheduleTest(unittest.TestCase):
 
   G = 2**30
   SET = {"attn": 0.713, "lite": 1.354}  # GiB per device per set at v6e dims (build_stash)
+  SHAPES = ("circular", "v")
 
-  def run_search(self, place, pol, budget_gib, **kw):
+  @classmethod
+  def setUpClass(cls):
+    """Each shape's remat timed search and its 4.5 GiB lite stash search, which two tests read and neither changes:
+    1.5 s on a CPU core, once."""
+    cls.timed, cls.lite45 = {}, {}
+    for shape in cls.SHAPES:
+      place = sc.placement(2, 2, shape)
+      cls.timed[shape] = sc.timed_search(4, 8, place, sc.V6E_TILES_COSTS, 1.0, fuse_last=True)[2]
+      cls.lite45[shape] = cls.run_search(place, "lite", 4.5)
+
+  @classmethod
+  def run_search(cls, place, pol, budget_gib, **kw):
     C = len(place)
-    sets = [int(self.SET[pol] * self.G)] * (C - 1) + [0]
-    out = sc.stash_search(C, 8, place, sc.V6E_TILES_COSTS, 1.0, sets, int(budget_gib * self.G), policy=pol, **kw)
+    sets = [int(cls.SET[pol] * cls.G)] * (C - 1) + [0]
+    out = sc.stash_search(C, 8, place, sc.V6E_TILES_COSTS, 1.0, sets, int(budget_gib * cls.G), policy=pol, **kw)
     return out, sets
 
   def test_stash_search_budget_and_fifo(self):
     """Every order is legal, FIFO per chunk (validate), within the budget on
     every stage (peak_bytes, the driver's check) and under the caps; modes
     name only non-last chunks; deterministic; no budget is no stash; and on
-    these costs a 4.5 GiB lite budget beats the remat timed search."""
-    for shape in ("circular", "v"):
+    these costs a 4.5 GiB lite budget beats the remat timed search.  On each
+    shape: no budget, 1.5 GiB (one lite set, two attn sets) on each policy and
+    lite's 4.5 GiB, the determinism on the circular shape's.  The every-PR
+    check of test_stash_search_every_budget (scheduled_only: both policies at
+    every budget, 11 s on a CPU core)."""
+    self.check_stash_search((("lite", 0), ("lite", 1.5), ("attn", 1.5)), ("circular",))
+
+  # PR-time cover: test_stash_search_budget_and_fifo (three budgets a shape, the determinism on one)
+  @pytest.mark.scheduled_only
+  def test_stash_search_every_budget(self):
+    """test_stash_search_budget_and_fifo with both policies at every budget of 0 to 6 GiB on each shape, the
+    determinism on both."""
+    self.check_stash_search([(pol, b) for pol in ("attn", "lite") for b in (0, 1.5, 3.0, 4.5, 6.0)], self.SHAPES)
+
+  def check_stash_search(self, cases, rerun):
+    """test_stash_search_budget_and_fifo's checks on each shape at the (policy, budget GiB) of `cases` and at lite's
+    4.5 GiB (setUpClass's), the search run again on the shapes of `rerun` (deterministic)."""
+    for shape in self.SHAPES:
       place = sc.placement(2, 2, shape)
-      _, _, timed = sc.timed_search(4, 8, place, sc.V6E_TILES_COSTS, 1.0, fuse_last=True)
-      for pol in ("attn", "lite"):
-        for budget in (0, 1.5, 3.0, 4.5, 6.0):
-          (order, modes, tag, mk), sets = self.run_search(place, pol, budget)
-          with self.subTest(shape=shape, pol=pol, budget=budget):
-            sc.validate(order, place, 8, modes=modes)  # FIFO included
-            peak = sc.peak_bytes(order, place, modes, {pol: sets})
-            self.assertTrue(all(b <= budget * self.G for b in peak), peak)
-            self.assertTrue(all(md == pol and c != 3 for (c, _), md in modes.items()))
-            self.assertEqual(bool(modes), budget >= self.SET[pol])
-            if tag[0] != "budget":  # the caps it ran under
-              live, top = [0] * 4, [0] * 4
-              for c, k, m in order:
-                if (c, m) in modes:
-                  live[c] += 1 if k == "F" else -1
-                  top[c] = max(top[c], live[c])
-              self.assertTrue(all(t <= cap for t, cap in zip(top, tag[0])), (top, tag))
-            mk2 = sc.timed_simulate(order, place, sc.V6E_TILES_COSTS, 1.0, fuse_last=True, modes=modes)[0]
-            self.assertAlmostEqual(mk2, mk, places=6)  # the engine and the replay agree
-            if budget == 0:
-              self.assertLessEqual(mk, timed + 1e-6)  # random priorities only add
-      (o1, m1, t1, mk1), _ = self.run_search(place, "lite", 4.5)
-      (o2, m2, t2, mk2), _ = self.run_search(place, "lite", 4.5)
-      self.assertEqual((o1, m1, t1, mk1), (o2, m2, t2, mk2))
+      timed, results = self.timed[shape], {("lite", 4.5): self.lite45[shape]}
+      results.update({(pol, budget): self.run_search(place, pol, budget) for pol, budget in cases})
+      for (pol, budget), ((order, modes, tag, mk), sets) in results.items():
+        with self.subTest(shape=shape, pol=pol, budget=budget):
+          sc.validate(order, place, 8, modes=modes)  # FIFO included
+          peak = sc.peak_bytes(order, place, modes, {pol: sets})
+          self.assertTrue(all(b <= budget * self.G for b in peak), peak)
+          self.assertTrue(all(md == pol and c != 3 for (c, _), md in modes.items()))
+          self.assertEqual(bool(modes), budget >= self.SET[pol])
+          if tag[0] != "budget":  # the caps it ran under
+            live, top = [0] * 4, [0] * 4
+            for c, k, m in order:
+              if (c, m) in modes:
+                live[c] += 1 if k == "F" else -1
+                top[c] = max(top[c], live[c])
+            self.assertTrue(all(t <= cap for t, cap in zip(top, tag[0])), (top, tag))
+          mk2 = sc.timed_simulate(order, place, sc.V6E_TILES_COSTS, 1.0, fuse_last=True, modes=modes)[0]
+          self.assertAlmostEqual(mk2, mk, places=6)  # the engine and the replay agree
+          if budget == 0:
+            self.assertLessEqual(mk, timed + 1e-6)  # random priorities only add
+      (o1, m1, t1, mk1), _ = self.lite45[shape]
+      if shape in rerun:
+        (o2, m2, t2, mk2), _ = self.run_search(place, "lite", 4.5)
+        self.assertEqual((o1, m1, t1, mk1), (o2, m2, t2, mk2))
       self.assertLess(mk1, timed - 50)
     # explicit caps: chunk 0 never stashes, chunk 2 at most once at a time
     place = sc.placement(2, 2)
@@ -679,9 +761,9 @@ class StashScheduleTest(unittest.TestCase):
     ):
       self.assertAlmostEqual(sc.STASH_BWD_TEMP[pol] * gib, extra, delta=0.005, msg=pol)
     self.assertEqual(sc.STASH_BWD_TEMP["all"], 0.0)
-    for shape in ("circular", "v"):
+    for shape in self.SHAPES:
       place = sc.placement(2, 2, shape)
-      (order, modes, _, _), sets = self.run_search(place, "lite", 4.5)
+      (order, modes, _, _), sets = self.lite45[shape]
       temps = [sc.STASH_BWD_TEMP["lite"] * b for b in sets]
       live = sc.peak_bytes(order, place, modes, {"lite": sets})
       grow = sc.peak_bytes(order, place, modes, {"lite": sets}, {"lite": temps})
@@ -1061,7 +1143,19 @@ class GeneratorsTest(unittest.TestCase):
   def test_stash_modes_as_many_as_fit(self):
     """With one size per stage and no caps, as many sets as any assignment
     stashes: against every subset of each stage's sets (`peak_bytes` judging
-    the budget), on the driver's orders at M = 4, 5."""
+    the budget), on the driver's orders at M = 4.  The every-PR check of
+    test_stash_modes_as_many_as_fit_m5 (scheduled_only: up to 2^10 subsets a
+    stage, 2.3 s on a CPU core)."""
+    self.check_most((4,))
+
+  # PR-time cover: test_stash_modes_as_many_as_fit (the same orders at M = 4)
+  @pytest.mark.scheduled_only
+  def test_stash_modes_as_many_as_fit_m5(self):
+    """test_stash_modes_as_many_as_fit at M = 5, no multiple of S (no interleaved orders)."""
+    self.check_most((5,))
+
+  def check_most(self, micro):
+    """test_stash_modes_as_many_as_fit at each M of `micro`."""
     tiles, circ, vee = sc.V6E_TILES_COSTS, sc.placement(2, 2), sc.placement(2, 2, "v")
 
     def most(order, place, sizes, budget):
@@ -1076,7 +1170,7 @@ class GeneratorsTest(unittest.TestCase):
         )
       return n
 
-    for m in (4, 5):
+    for m in micro:
       orders = {
           "search": (sc.search(4, m, circ)[0], circ),
           "timed": (sc.timed_search(4, m, circ, tiles, 1.0, fuse_last=True)[0], circ),
@@ -1095,7 +1189,20 @@ class GeneratorsTest(unittest.TestCase):
 
   def test_stash_modes_budget(self):
     """`peak_bytes` stays within the budget, and more budget never gives fewer
-    stash sets, on the orders the driver runs (MiB, v6e `lite` sets)."""
+    stash sets, on the orders the driver runs (MiB, v6e `lite` sets), at a
+    budget every 512 MiB: the every-PR check of
+    test_stash_modes_budget_every_128_mib (scheduled_only: four times the
+    budgets)."""
+    self.check_budgets(512)
+
+  # PR-time cover: test_stash_modes_budget (the same orders at a budget every 512 MiB)
+  @pytest.mark.scheduled_only
+  def test_stash_modes_budget_every_128_mib(self):
+    """test_stash_modes_budget at a budget every 128 MiB."""
+    self.check_budgets(128)
+
+  def check_budgets(self, step):
+    """test_stash_modes_budget's checks at a budget every `step` MiB from 896 MiB up to 24 GiB."""
     tiles = sc.V6E_TILES_COSTS
     circ, vee, circ4 = sc.placement(2, 2), sc.placement(2, 2, "v"), sc.placement(4, 2)
 
@@ -1122,7 +1229,7 @@ class GeneratorsTest(unittest.TestCase):
         if len(place) != 4 and (caps or isinstance(sizes["lite"], list)):
           continue
         prev = -1
-        for budget in range(56 * 16, 24 * 1024, 128):
+        for budget in range(56 * 16, 24 * 1024, step):
           with self.subTest(order=name, sizes=sizes, caps=caps, budget=budget):
             modes = sc.stash_modes(order, place, sizes, budget, caps)
             self.assertTrue(all(p <= budget for p in sc.peak_bytes(order, place, modes, sizes)))
@@ -1210,7 +1317,19 @@ class TimedTest(unittest.TestCase):
     self.assertGreater(n, 50)
 
   def test_search_is_legal_and_no_worse_than_its_policies(self):
-    for s, v, m in ((2, 2, 1), (2, 2, 8), (4, 2, 8), (2, 4, 6)):
+    """At S = 2: the every-PR check of test_search_is_legal_and_no_worse_than_its_policies_s4 (scheduled_only: S = 4,
+    V = 2, M = 8, its search 0.7 s on a CPU core)."""
+    self.check_search(((2, 2, 1), (2, 2, 8), (2, 4, 6)))
+
+  # PR-time cover: test_search_is_legal_and_no_worse_than_its_policies (the same at S = 2)
+  @pytest.mark.scheduled_only
+  def test_search_is_legal_and_no_worse_than_its_policies_s4(self):
+    """test_search_is_legal_and_no_worse_than_its_policies at S = 4, V = 2, M = 8."""
+    self.check_search(((4, 2, 8),))
+
+  def check_search(self, cases):
+    """Per (S, V, M) of `cases`: the stash search's order is legal and simulates no slower than each policy's."""
+    for s, v, m in cases:
       place, c = sc.placement(s, v), s * v
       cost = self.costs(c)
       with self.subTest(s=s, v=v, m=m):
@@ -1257,9 +1376,10 @@ class ZeroBubbleSchedules(unittest.TestCase):
   """ZB-H1 / ZB-H2 on one chunk a stage (`zb_schedule`): orders the driver can replay -- legal and FIFO
   (`validate`), every middle chunk split, within their memory -- never slower than 1F1B, ZB-H2 never slower than
   ZB-H1; and the handcrafted streams, the list scheduler and the I / W cost split they are built from -- with the
-  fused last chunk split too (split_last) as well.  On every PR: the orders under the pipeline's default costs, the
-  last chunk split too and not (test_orders_tpu7x_split), and the quick checks of the handcrafted streams, the split
-  last chunk's costs and the arguments; the slower variants are scheduled_only."""
+  fused last chunk split too (split_last) as well.  On every PR: the orders under the pipeline's default costs at up
+  to four stages and eight microbatches, the last chunk split too and not (test_orders_tpu7x_split), and the quick
+  checks of the handcrafted streams, the split last chunk's costs and the arguments; the slower variants are
+  scheduled_only."""
 
   UNIT = {"F0": 1, "F": 1, "B0": 2, "B": 2, "I": 1, "W": 1, "A": 3, "xfer": 0.0}  # the paper's T_F = T_I = T_W
   # XLA flops of DeepSeek-V3 chunks under remat (I re-runs the forward)
@@ -1273,18 +1393,18 @@ class ZeroBubbleSchedules(unittest.TestCase):
       return dict(k, WA=1.0) if last and name == "unit" else (sc.zb_costs(k, S, last=True) if last else k)
     return sc.zb_costs({"tpu7x": sc.TPU7X_COSTS, "v6e": sc.V6E_TILES_COSTS}[name], S, last=last)
 
-  def check_orders(self, name, split_last=False):
-    """S in {2, 3, 4, 8}, M in {1, 2, S, 2S, 8, 16}, wbuf_cap None / 1 / 2: validate (FIFO), chunk 0 whole, every
-    middle chunk I + W on every microbatch, the fused last chunk F + its no-op B (`split_last`: and its W); replayed
-    by `timed_simulate` to the same makespan; residual sets within ZB-H1's S - s / ZB-H2's 2 (S - s) - 1; W buffers
-    within the cap (the last stage's too); never slower than 1F1B (I + W = B here, or less, and the split last
-    chunk's AI + W = A); ZB-H2 never slower than ZB-H1."""
-    for S in (2, 3, 4, 8):
+  def check_orders(self, name, split_last=False, stages=(2, 3, 4, 8), max_m=16):
+    """S in `stages`, M in {1, 2, S, 2S, 8, 16} up to `max_m`, wbuf_cap None / 1 / 2: validate (FIFO), chunk 0 whole,
+    every middle chunk I + W on every microbatch, the fused last chunk F + its no-op B (`split_last`: and its W);
+    replayed by `timed_simulate` to the same makespan; residual sets within ZB-H1's S - s / ZB-H2's 2 (S - s) - 1; W
+    buffers within the cap (the last stage's too); never slower than 1F1B (I + W = B here, or less, and the split
+    last chunk's AI + W = A); ZB-H2 never slower than ZB-H1."""
+    for S in stages:
       k = self.table(name, S, last=split_last)
       cost, xfer, place = sc.cost_table(k, S), k["xfer"], list(range(S))
       kinds = {(0, "F"), (0, "B"), (S - 1, "F"), (S - 1, "B")} | {(c, x) for c in range(1, S - 1) for x in "FIW"}
       kinds |= {(S - 1, "W")} if split_last else set()
-      for M in sorted({1, 2, S, 2 * S, 8, 16}):
+      for M in sorted({m for m in (1, 2, S, 2 * S, 8, 16) if m <= max_m}):
         f1b = sc.timed_simulate(sc.one_f_one_b(S, M, place), place, cost, xfer, fuse_last=True)[0]
         for cap in (None, 1, 2):
           mk = {}
@@ -1316,7 +1436,16 @@ class ZeroBubbleSchedules(unittest.TestCase):
     self.check_orders("remat")
 
   def test_orders_tpu7x_split(self):
-    """check_orders on TPU7X_COSTS, the last chunk split too (split_last) and not."""
+    """check_orders on TPU7X_COSTS at S = 2, 3 and 4, M up to 8, the last chunk split too (split_last) and not.  The
+    every-PR check of test_orders_tpu7x_split_every_size (scheduled_only: S = 8 and M = 16 too, 7 s on a CPU core,
+    this one's 1.5)."""
+    for split_last in (False, True):
+      self.check_orders("tpu7x", split_last=split_last, stages=(2, 3, 4), max_m=8)
+
+  # PR-time cover: test_orders_tpu7x_split (the same checks at S <= 4, M <= 8)
+  @pytest.mark.scheduled_only
+  def test_orders_tpu7x_split_every_size(self):
+    """check_orders on TPU7X_COSTS at every S and M, the last chunk split too (split_last) and not."""
     for split_last in (False, True):
       self.check_orders("tpu7x", split_last=split_last)
 
@@ -1562,7 +1691,7 @@ class ZeroBubbleSchedules(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "every policy deadlocks"):
       sc.zb_search(4, 4, sc.cost_table(self.table("tpu7x", 4), 4), mem="h1", wbuf_cap=0)
 
-  # Slow; covered on every PR by test_orders_tpu7x_split (the same zb_schedule calls).
+  # Slow; covered on every PR by test_orders_tpu7x_split (zb_schedule's calls on the same costs, at S <= 4, M <= 8).
   @pytest.mark.scheduled_only
   def test_deterministic(self):
     """Every process of a multi-controller run builds the order on its own: the same inputs, the same order."""

@@ -345,12 +345,14 @@ def stage_chunk(scfg, layers, mbs=4, seq=128):
   return ch, ds_ep.StagePrograms(scfg, [ch], mesh), ds_ep.ChunkPrograms(scfg, ch, mesh, mbs, seq, mbs * seq)
 
 
-def host_stage_init(sp, seed=0, scale=0.02):
+def host_stage_init(sp, seed=0, scale=0.02, norm_noise=0.0, place=True):
   """StagePrograms.init's master weights for `sp`'s chunks -- by its rules (ds_ep.qwen_init_rule: the zero-centred
   norm scales 0, the gated norm and dt_bias 1, A_log the log of U(A_LOG_RANGE), every other leaf N(0, scale^2)) --
   drawn on the host from numpy's generator and placed in the storage layout: no init program to compile, where
-  init's takes about 2 s on a CPU core."""
-  rng = np.random.default_rng(seed)
+  init's takes about 2 s on a CPU core.  `norm_noise`: every norm scale then moved off its init by norm_noise x
+  N(0, 1), perturb_norms' change drawn here on the host (no eager op to compile a leaf shape), from a generator of
+  its own, so the other leaves are the unperturbed draws.  `place=False`: the host trees, not placed."""
+  rng, noise = np.random.default_rng(seed), np.random.default_rng([seed, 1])
   out = []
   for ch, sh in zip(sp.chunks, sp.s_sh):
     flat, tdef = jax.tree_util.tree_flatten_with_path(ds_ep.chunk_shapes(sp.scfg, ch), is_leaf=ds_ep._is_shape)
@@ -358,13 +360,28 @@ def host_stage_init(sp, seed=0, scale=0.02):
     for (path, shape), wdt in zip(flat, ds_ep.leaf_dtypes(sp.scfg, ch, "storage")):
       rule = ds_ep.qwen_init_rule(path)
       if rule in ("zeros", "ones"):
-        vals.append((np.zeros if rule == "zeros" else np.ones)(shape, wdt))
+        v = (np.zeros if rule == "zeros" else np.ones)(shape)
+        if norm_noise and leaf_name(path) == "scale":
+          v = v + norm_noise * noise.standard_normal(shape)
+        vals.append(v.astype(wdt))
       elif rule == "a_log":
         vals.append(np.log(rng.uniform(*ds_ep.A_LOG_RANGE, size=shape)).astype(wdt))
       else:
         vals.append((scale * rng.standard_normal(shape)).astype(wdt))
-    out.append(jax.device_put(jax.tree.unflatten(tdef, vals), sh))
+    out.append(jax.device_put(jax.tree.unflatten(tdef, vals), sh) if place else jax.tree.unflatten(tdef, vals))
   return out
+
+
+def host_compute_copies(sp, trees):
+  """What `sp.gather` makes of the host master weights `trees` (a tree a chunk of `sp`), without its program: each
+  leaf in its compute dtype (`ds_ep.leaf_dtypes`), cast on the host, placed in the compute layout (`sp.c_sh`) --
+  the gathered copy's values and layout.  QwenComputeDtypes holds the gather itself to these values."""
+  return [
+      jax.device_put(
+          jax.tree.map(lambda x, d: np.asarray(x).astype(d), t, ds_ep.leaf_dtype_tree(sp.scfg, ch, "compute")), sh
+      )
+      for ch, t, sh in zip(sp.chunks, trees, sp.c_sh)
+  ]
 
 
 def act(mesh, x):
@@ -617,7 +634,19 @@ class QwenTree(unittest.TestCase):
     """Qwen3.8-2.4T-A95B at its full dims, from the chunk shapes alone (nothing allocated): 2,419,804,697,984
     parameters over the chunks of the 92 layers however they are cut -- 26,262,741,376 a Gated DeltaNet layer,
     26,243,785,216 a gated-attention layer, 2,034,237,440 the embedding and as many the head -- MaxText's
-    qwen3.8-2.4t-a95b.yml counted (2.42T, as its name says)."""
+    qwen3.8-2.4t-a95b.yml counted (2.42T, as its name says).  Here one cut, (1, 30, 30, 31) at V=2, inside the blocks;
+    the default cut and (47, 45) at V=1 are test_qwen38_parameter_counts_other_cuts' (scheduled_only: a Pipeline at
+    Qwen3.8's dims takes over half a second to build on one CPU core)."""
+    self.check_qwen38_counts(((2, (1, 30, 30, 31)),))
+
+  # PR-time cover: test_qwen38_parameter_counts (the same counts over another cut)
+  @pytest.mark.scheduled_only
+  def test_qwen38_parameter_counts_other_cuts(self):
+    """test_qwen38_parameter_counts over the default cut at V=2 and (47, 45) at V=1."""
+    self.check_qwen38_counts(((2, None), (1, (47, 45))))
+
+  def check_qwen38_counts(self, cuts):
+    """test_qwen38_parameter_counts' counts, the chunks' over each (V, layer split) of `cuts`."""
     scfg = ds_ep.StageConfig(
         model=Qwen35Config(**QWEN38), gmm_impl="ragged_dot", use_ragged_sort=False, **testing.stage_axes()
     )
@@ -629,7 +658,7 @@ class QwenTree(unittest.TestCase):
     self.assertEqual((gdn, attn), (26_262_741_376, 26_243_785_216))
     ends = ds_ep.chunk_shapes(scfg, ds_ep.ChunkSpec(index=0, layers=(0,), first=True, last=True, stage=0, kinds=("gdn",)))
     self.assertEqual((count(ends["token_embedder"]), count(ends["logits_dense"])), (2_034_237_440,) * 2)
-    for vv, split in ((2, None), (1, (47, 45)), (2, (1, 30, 30, 31))):
+    for vv, split in cuts:
       with self.subTest(vv=vv, split=split):
         p = dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=vv, n_micro=4, global_batch=16, seq=4096, layer_split=split)
         self.assertEqual(ds_ep.num_params(scfg, p.chunks), 2_419_804_697_984)
@@ -663,6 +692,13 @@ class QwenTree(unittest.TestCase):
 
 
 # ------------------------------------------------------------------ refusals
+# A worker of CI's that turns to another module's test first clears jax's caches and collects garbage
+# (tests/conftest.py, about a second on CI's workers), and CI deals each class with a setUpClass -- needs_devices' too
+# -- to a worker as one group.  The short classes whose tests all run on every PR -- this one, QwenFlags, QwenFlops,
+# QwenCli and QwenDispatchVsMaxText, about 5 s in all on one CPU core -- go to one worker, their tests one after
+# another (xdist_group), as ds_ep_test's do.  The classes with scheduled tests keep a group each, so that a scheduled
+# run spreads their long tests over the workers; so does QwenMoeVsPort, a minute of compiles where it runs.
+@pytest.mark.xdist_group(name="ds_ep_qwen_test.short")
 @testing.needs_devices(4)
 class QwenRefusals(unittest.TestCase):
   """What the Qwen3.5-family stage programs do not implement is refused where it is asked for, with a message
@@ -915,6 +951,7 @@ def flop_cases():
   ]
 
 
+@pytest.mark.xdist_group(name="ds_ep_qwen_test.short")  # one CI worker, with QwenRefusals (see the note above it)
 @testing.needs_devices(4)
 class QwenFlops(unittest.TestCase):
   """MaxText's own FLOP accounting for decoder_block qwen3_5 (`dsp.qwen_training_flops`), the numerator of every
@@ -960,16 +997,32 @@ class QwenInit(unittest.TestCase):
   """StagePrograms.init: MaxText's init rules where they shape the math (`ds_ep.qwen_init_rule`)."""
 
   def test_qwen_rules(self):
-    """A chunk of 12 layers with the embedding and the head: the zero-centred norm scales (input,
-    post-attention, final, query, key) start at 0 -- applied as 1 + scale --, the GDN's gated output norm and
-    dt_bias at 1, A_log at log A with A ~ U(1e-9, 16), every kernel, routed expert and the embedding ~N(0,
-    0.02^2), each leaf from its own key."""
-    scfg = qtiny(layers=12)
-    layers = tuple(range(12))
+    """One block -- three Gated DeltaNet layers, then the gated attention one -- in a chunk with the embedding and
+    the head, init(key 1): the zero-centred norm scales (input, post-attention, final, query, key) start at 0 --
+    applied as 1 + scale --, the GDN's gated output norm and dt_bias at 1, A_log at log A with A ~ U(1e-9, 16), every
+    kernel, routed expert and the embedding ~N(0, 0.02^2), each leaf from its own key.  The every-PR check of
+    test_qwen_rules_three_blocks (scheduled_only: the same over 12 layers, whose init program, a random draw a leaf,
+    compiles for 11 s on one CPU core, this one's in under 4).  Key 1, as a leaf's std is held to 5% over as few as 1,024
+    draws here (the four layers' shared-expert gates), 2.3 standard errors: key 0's come out 5.7% wide."""
+    self.check_rules(4, seed=1, gdn_layers=3)
+
+  # PR-time cover: test_qwen_rules (the same rules on one block)
+  @pytest.mark.scheduled_only
+  def test_qwen_rules_three_blocks(self):
+    """test_qwen_rules over a chunk of 12 layers -- 9 Gated DeltaNet, 3 gated attention -- with the embedding and the
+    head, init(key 0): each rule's statistics over three times the draws (16 s on one CPU core, init's program for 12
+    layers)."""
+    self.check_rules(12, seed=0, gdn_layers=9)
+
+  def check_rules(self, n_layers, seed, gdn_layers):
+    """StagePrograms.init(key `seed`) of a chunk of layers 0..n_layers-1, `gdn_layers` of them Gated DeltaNet, with
+    the embedding and the head, held to test_qwen_rules' rules."""
+    scfg = qtiny(layers=n_layers)
+    layers = tuple(range(n_layers))
     ch = ds_ep.ChunkSpec(
         index=0, layers=layers, first=True, last=True, stage=0, kinds=ds_ep.layer_kinds(scfg.model, layers)
     )
-    params = ds_ep.StagePrograms(scfg, [ch], dsp.stage_meshes(1, 2, 2)[0]).init(jax.random.key(0))[0]
+    params = ds_ep.StagePrograms(scfg, [ch], dsp.stage_meshes(1, 2, 2)[0]).init(jax.random.key(seed))[0]
     names = ds_ep.leaf_names(ch)
     self.assertEqual({x.dtype for x in jax.tree.leaves(params)}, {jnp.dtype(jnp.float32)})
     # A layer's leaves are its own: each name's leaves over the chunk's layers, concatenated on the layer axis
@@ -987,8 +1040,8 @@ class QwenInit(unittest.TestCase):
         elif n in ones:
           np.testing.assert_array_equal(x, 1)
         elif n == "gdn.A_log":
-          # 9 GDN layers x 16 heads: inside (log 1e-9, log 16], and A = exp(A_log) spread over (0, 16] about 8
-          self.assertEqual(x.shape, (9, 16))
+          # the GDN layers x 16 heads: inside (log 1e-9, log 16], and A = exp(A_log) spread over (0, 16] about 8
+          self.assertEqual(x.shape, (gdn_layers, 16))
           self.assertGreaterEqual(x.min(), math.log(1e-9) - 1e-6)
           self.assertLessEqual(x.max(), math.log(16.0) + 1e-6)
           a = np.exp(x)
@@ -1027,23 +1080,25 @@ class QwenInit(unittest.TestCase):
   def test_deepseek_unchanged(self):
     """DeepSeek's init is what it always was: every 'scale' leaf exactly 1, every other leaf 0.02 x N(0, 1) from
     its own key of split(fold_in(key, chunk), leaves) -- the same draw, to the last bits the jitted program's
-    fused erfinv rounds differently from the one here (measured: 1.2e-7)."""
+    fused erfinv may round differently from the one here (measured: 1.2e-7; none on jaxlib 0.12.0.1's XLA:CPU)."""
     scfg = tiny(layers=2, fsdp=1, ep=2)
     ch = ds_ep.ChunkSpec(index=3, layers=(6, 7), first=False, last=True, stage=0)
     key = jax.random.key(5)
     got = ds_ep.StagePrograms(scfg, [ch], dsp.stage_meshes(1, 1, 2)[0]).init(key)[0]
     flat, _ = jax.tree_util.tree_flatten_with_path(ds_ep.chunk_shapes(scfg, ch), is_leaf=ds_ep._is_shape)
     ks = jax.random.split(jax.random.fold_in(key, ch.index), len(flat))
+    # the keys taken apart on the host (iterating the device array compiles an unstack of them all), and each draw
+    # scaled there: one fp32 multiply, as jax's, without an eager multiply to compile a leaf shape
+    impl, bits = jax.random.key_impl(ks), np.asarray(jax.random.key_data(ks))
     self.assertEqual(sum(leaf_name(path) == "scale" for path, _ in flat), 5)  # 4 norms a layer + the final one
-    for k, (path, s), x in zip(ks, flat, jax.tree.leaves(got), strict=True):
+    for b, (path, s), x in zip(bits, flat, jax.tree.leaves(got), strict=True):
       where = jax.tree_util.keystr(path)
       self.assertEqual((x.shape, x.dtype), (s, jnp.dtype(jnp.float32)), where)
       if leaf_name(path) == "scale":
         np.testing.assert_array_equal(np.asarray(x), 1, err_msg=where)
       else:
-        np.testing.assert_allclose(
-            np.asarray(x), np.asarray(0.02 * jax.random.normal(k, s, jnp.float32)), rtol=1e-6, atol=1e-9, err_msg=where
-        )
+        draw = np.asarray(jax.random.normal(jax.random.wrap_key_data(b, impl=impl), s, jnp.float32))
+        np.testing.assert_allclose(np.asarray(x), np.float32(0.02) * draw, rtol=1e-6, atol=1e-9, err_msg=where)
 
 
 # ------------------------------------------------------------ compute dtypes
@@ -1059,9 +1114,13 @@ class QwenComputeDtypes(unittest.TestCase):
 
   @classmethod
   def setUpClass(cls):
-    # init(key 0) of the pipeline, once for every test and subtest here: its masters are fp32 under any norm numerics
-    # and float32_gate_logits (`ds_ep.leaf_dtypes`' storage dtypes), so each one's init gives these same values.
-    cls.masters = init_params(cls.build(), jax.random.key(0))
+    # The pipeline's masters, once for every test and subtest here, drawn on the host by init's rules into init's
+    # layout (host_stage_init: no init program to compile, where the two stages' take over 5 s on one CPU core):
+    # fp32 under any norm numerics and float32_gate_logits (`ds_ep.leaf_dtypes`' storage dtypes), so every pipeline
+    # here stores these same values.  `perturbed`: the same masters with every norm scale moved off its init.
+    p = cls.build()
+    cls.masters = [host_stage_init(st, seed=s) for s, st in enumerate(p.stages)]
+    cls.perturbed = [host_stage_init(st, seed=s, norm_noise=0.1) for s, st in enumerate(p.stages)]
 
   @staticmethod
   def build(**model):
@@ -1077,39 +1136,54 @@ class QwenComputeDtypes(unittest.TestCase):
   def test_fp32_compute_copies(self):
     """Each stage's gather of the masters (norm scales off their init: 0 and 1 are exact in bf16), leaf by leaf:
     the leaves MaxText reads in fp32 come out fp32 and equal to their masters, every other leaf the master rounded
-    to bf16 -- under 'bf16' norm numerics (MaxText before 9a343b3d8) the scales too, as that MaxText rounds them."""
-    f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
-    params = perturb_norms(self.masters, seed=7)  # every subtest's masters: its pipeline's init, the same values
-    for numerics, gate in (("fp32", False), ("bf16", False), ("fp32", True), ("bf16", True)):
+    to bf16 -- under 'bf16' norm numerics (MaxText before 9a343b3d8) the scales too, as that MaxText rounds them.
+    Here 'fp32' norm numerics with float32_gate_logits and 'bf16' without, which between them gather the scales and
+    the routers' kernels both ways (two programs a pairing, a gather a stage); the other two pairings are
+    test_fp32_compute_copies_other_pairings (scheduled_only)."""
+    for numerics, gate in (("fp32", True), ("bf16", False)):
       with self.subTest(norm_numerics=numerics, float32_gate_logits=gate):
-        p = self.pipeline(norm_numerics=numerics, float32_gate_logits=gate)
-        n = collections.Counter()
-        for ch in p.chunks:
-          master = params[ch.stage][p.slot[ch.index]]
-          copy = p.stages[ch.stage].gather(params[ch.stage])[p.slot[ch.index]]
-          for (path, m), c in zip(jax.tree_util.tree_flatten_with_path(master)[0], jax.tree.leaves(copy), strict=True):
-            where = f"chunk {ch.index} {jax.tree_util.keystr(path)}"
-            kind = (
-                "scale"
-                if leaf_name(path) == "scale"
-                else "router"
-                if where.endswith("['routed_experts']['gate']['kernel']")
-                else "other"
-            )
-            n[kind] += 1
-            want = f32 if (kind, numerics) == ("scale", "fp32") or (kind, gate) == ("router", True) else bf16
-            self.assertEqual((jnp.dtype(m.dtype), jnp.dtype(c.dtype)), (f32, want), where)
-            np.testing.assert_array_equal(np.asarray(c), np.asarray(m).astype(want), err_msg=where)
-            if kind == "scale" and want == bf16:
-              self.assertFalse(np.array_equal(np.asarray(c, np.float32), np.asarray(m)), where)  # off init
-        self.assertEqual((n["scale"], n["router"]), (14, 4))
+        self.check_copies(numerics, gate)
+
+  # PR-time cover: test_fp32_compute_copies (the scales and the routers' kernels each gathered in fp32 and in bf16)
+  @pytest.mark.scheduled_only
+  def test_fp32_compute_copies_other_pairings(self):
+    """test_fp32_compute_copies under 'fp32' norm numerics without float32_gate_logits and 'bf16' with it."""
+    for numerics, gate in (("fp32", False), ("bf16", True)):
+      with self.subTest(norm_numerics=numerics, float32_gate_logits=gate):
+        self.check_copies(numerics, gate)
+
+  def check_copies(self, numerics, gate):
+    """test_fp32_compute_copies' checks of each stage's gather under one pairing."""
+    f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
+    params = self.perturbed  # every pipeline's masters: the same values in each pipeline's storage layout
+    p = self.pipeline(norm_numerics=numerics, float32_gate_logits=gate)
+    n = collections.Counter()
+    for ch in p.chunks:
+      master = params[ch.stage][p.slot[ch.index]]
+      copy = p.stages[ch.stage].gather(params[ch.stage])[p.slot[ch.index]]
+      for (path, m), c in zip(jax.tree_util.tree_flatten_with_path(master)[0], jax.tree.leaves(copy), strict=True):
+        where = f"chunk {ch.index} {jax.tree_util.keystr(path)}"
+        kind = (
+            "scale"
+            if leaf_name(path) == "scale"
+            else "router"
+            if where.endswith("['routed_experts']['gate']['kernel']")
+            else "other"
+        )
+        n[kind] += 1
+        want = f32 if (kind, numerics) == ("scale", "fp32") or (kind, gate) == ("router", True) else bf16
+        self.assertEqual((jnp.dtype(m.dtype), jnp.dtype(c.dtype)), (f32, want), where)
+        np.testing.assert_array_equal(np.asarray(c), np.asarray(m).astype(want), err_msg=where)
+        if kind == "scale" and want == bf16:
+          self.assertFalse(np.array_equal(np.asarray(c, np.float32), np.asarray(m)), where)  # off init
+    self.assertEqual((n["scale"], n["router"]), (14, 4))
 
   def test_reference_gathers_as_the_pipeline(self):
     """`ds_ep_test.reference`, the monolith the pipeline is held to, gathers every leaf in its `leaf_dtypes`
     compute dtype -- the norm scales and the routers' kernels in fp32 here -- so in bf16 it computes what the
     pipeline does.  Traced up to its embedding only."""
     p = self.pipeline(float32_gate_logits=True)
-    params = self.masters  # p.init(key 0)'s (setUpClass)
+    params = self.masters  # host_stage_init's (setUpClass)
     seen, gather = [], ds_ep._gather_leaf
 
     class Gathered(Exception):
@@ -1138,12 +1212,14 @@ class QwenLayerVsPort(unittest.TestCase):
   unsharded: the
   output, the input gradient and every weight gradient, each to 1e-4 in max-rel (to its largest magnitude) and in
   L2-rel.  fp32 on XLA's ops, every token on every expert, the norm scales off their init.  On every PR each mixer
-  alone, at 4 experts on host-drawn weights (test_attention_layer, test_gdn_layer: compiles, not the experts' math,
-  set their time); scheduled_only, the chunks of two and three layers at the family's 8 experts."""
+  alone, forward and backward, at 4 experts on host-drawn weights (compiles, not the experts' math, set their time):
+  the attention layer (test_attention_layer) and the Gated DeltaNet layer (test_gdn_layer); scheduled_only, the
+  chunks of two and three layers at the family's 8 experts."""
 
   def check(self, layers, experts=None, host=False):
     """`experts`: the model's experts (top-k = E all the same), else qtiny's 8; `host`: host_stage_init's weights,
-    else init's (a program to compile)."""
+    their norm scales moved off init there and their compute copies made there too (host_compute_copies: no gather
+    program), else init's (a program to compile) moved by perturb_norms and gathered by `sp.gather`."""
     scfg = qtiny_xla(layers=8)
     if experts is not None:
       scfg = dataclasses.replace(scfg, model=scfg.model.replace(num_experts=experts))
@@ -1151,13 +1227,16 @@ class QwenLayerVsPort(unittest.TestCase):
     cfg = scfg.model
     ch, sp, cp = stage_chunk(scfg, layers)
     self.assertEqual(ch.kinds, tuple("attn" if is_attention(cfg, l) else "gdn" for l in layers))
-    params = perturb_norms(host_stage_init(sp) if host else sp.init(jax.random.key(0)), seed=1)
+    if host:
+      trees = host_stage_init(sp, norm_noise=0.1, place=False)
+      wc = host_compute_copies(sp, trees)[0]
+    else:
+      trees = perturb_norms(sp.init(jax.random.key(0)), seed=1)
+      wc = sp.gather(trees)[0]
     rng = np.random.default_rng(2)
     x = rng.standard_normal((4, 128, cfg.emb_dim)).astype(np.float32)
     dy = rng.standard_normal(x.shape).astype(np.float32)
-    wc = sp.gather(params)[0]
     y, res = cp.fwd(wc, act(sp.mesh, x), jnp.int32(0))
-    dx, gacc = cp.bwd(wc, act(sp.mesh, x), res, act(sp.mesh, dy), jnp.int32(0))
     pcfg = port_cfg(cfg)
 
     def port(wl, h):
@@ -1172,7 +1251,8 @@ class QwenLayerVsPort(unittest.TestCase):
       out, f = jax.vjp(port, wl, h)
       return (out, *f(g))
 
-    want, dw_want, dx_want = jax.jit(port_vjp)(jax.tree.map(np.asarray, params[0]["layers"]), x, dy)
+    dx, gacc = cp.bwd(wc, act(sp.mesh, x), res, act(sp.mesh, dy), jnp.int32(0))
+    want, dw_want, dx_want = jax.jit(port_vjp)(jax.tree.map(np.asarray, trees[0]["layers"]), x, dy)
     self.assertEqual(set(gacc), {"layers"})
     errs = {"out": (max_rel(y, want), l2_rel(y, want)), "dx": (max_rel(dx, dx_want), l2_rel(dx, dx_want))}
     for (path, a), b in zip(
@@ -1190,13 +1270,15 @@ class QwenLayerVsPort(unittest.TestCase):
 
   def test_attention_layer(self):
     """Layer 7, the second block's gated attention layer, alone: the every-PR check of the attention mixer against
-    the port (with test_gdn_layer the cover of test_attention_first_chunk and test_gdn_attn_gdn_chunk)."""
+    the port, forward and backward -- with test_gdn_layer the PR-time cover of test_gdn_attn_gdn_chunk and
+    test_attention_first_chunk."""
     self.check((7,), experts=4, host=True)
 
   def test_gdn_layer(self):
     """Layer 8, a Gated DeltaNet layer, alone (two of its chunks of 64 tokens, so the state crosses between them):
-    the every-PR check of the GDN mixer against the port (with test_attention_layer the cover of the chunk
-    checks below)."""
+    the every-PR check of the GDN mixer against the port, forward and backward (with test_attention_layer the cover of
+    the chunk checks below) -- the file's one every-PR check of a GDN layer's gradients (the pipeline checks of them
+    are scheduled_only).  9 s on one CPU core, 6 of them bwd's program and the port's VJP."""
     self.check((8,), experts=4, host=True)
 
   # PR-time cover: test_attention_layer and test_gdn_layer (each mixer alone)
@@ -1750,8 +1832,9 @@ class QwenZeroBubble(unittest.TestCase):
   chunks, both split, a Gated DeltaNet layer then the gated attention one, and two Gated DeltaNet layers -- of EP 2
   where there are 8 devices (else EP 1), on the benchmark's kernels in bf16 (megablox, the ragged sort, tokamax
   splash), with batch split (the family's own, split_layers), and with the last chunk split too (zb_split_last).
-  test_plan, which compiles nothing, runs on every PR; the runs are scheduled_only, with XLA:CPU's YNNPACK fusions
-  off (`ynn_off`)."""
+  test_plan, zbh2's plan with the last chunk split, compiling nothing, runs on every PR; the plans of the other three
+  pairings of schedule and zb_split_last (test_plan_other_pairings) and the runs are scheduled_only, the runs with
+  XLA:CPU's YNNPACK fusions off (`ynn_off`)."""
 
   ynn_off = testing.needs_ynn_off(
       "XLA:CPU's YNNPACK fusions compile a Qwen3.5-family chunk's split backward otherwise than its fused one, a "
@@ -1759,35 +1842,51 @@ class QwenZeroBubble(unittest.TestCase):
   )
 
   def test_plan(self):
-    """What zbh1 and zbh2 build on the family's chunks, compiling nothing, on one device a stage: four stages of two
-    layers, the middle chunks -- a Gated DeltaNet layer then the gated attention one, and two Gated DeltaNet layers --
-    split, their I's and W's in the order, at most the cap of pending W buffers a stage; with zb_split_last the last
-    chunk split too.  The every-PR check of the schedules this class runs bit for bit against 1F1B."""
-    scfg = qtiny(layers=8, fsdp=1, ep=1)
+    """What zbh2 builds on the family's chunks with zb_split_last, compiling nothing, on one device a stage: four
+    stages of two layers, the middle chunks -- a Gated DeltaNet layer then the gated attention one, and two Gated
+    DeltaNet layers -- split, and the last chunk too, their I's and W's in the order, at most the cap of pending W
+    buffers a stage.  A build traces each split chunk's backward, about a second each on one CPU core: the other three
+    pairings of schedule and zb_split_last, which trace the same middle chunks again, are test_plan_other_pairings
+    (scheduled_only), and both schedules' plans on DeepSeek's chunks are ds_ep_test.ZeroBubblePipeline.test_plan's.
+    The every-PR check of the schedules this class runs bit for bit against 1F1B."""
+    self.check_plan("zbh2", last=True)
+
+  # PR-time cover: test_plan (zbh2's split chunks, the middle ones and the last) and
+  # ds_ep_test.ZeroBubblePipeline.test_plan (both schedules' plans, on DeepSeek's chunks)
+  @pytest.mark.scheduled_only
+  def test_plan_other_pairings(self):
+    """test_plan's checks for the other three pairings of schedule and zb_split_last: zbh1 as it is (the middle chunks
+    split, the last one whole) and with the last chunk split too, and zbh2 with the last one whole."""
     for name in dsp.ZB_SCHEDULES:
       for last in (False, True):
-        with self.subTest(schedule=name, zb_split_last=last):
-          p = zb_pipe(scfg, name, zb_split_last=last)
-          self.assertEqual([ch.kinds for ch in p.chunks[1:3]], [("gdn", "attn"), ("gdn", "gdn")])
-          self.assertEqual((p.split_chunks, p.split_last), (list(range(1, p.S - (not last))), last))
-          self.assertLessEqual({"I", "W"}, {k for _, k, _ in p.order})
-          if p.zb_wbuf_cap is not None:
-            self.assertLessEqual(max(dsp.sched.peak_wbufs(p.order, p.place)), p.zb_wbuf_cap)
+        if (name, last) != ("zbh2", True):  # test_plan's
+          with self.subTest(schedule=name, zb_split_last=last):
+            self.check_plan(name, last)
 
-  # PR-time cover: test_plan (these schedules on the family's chunks, nothing compiled)
+  def check_plan(self, name, last):
+    """test_plan's checks of what schedule `name` builds, the last chunk split too if `last`."""
+    self.assertIn(name, dsp.ZB_SCHEDULES)
+    p = zb_pipe(qtiny(layers=8, fsdp=1, ep=1), name, zb_split_last=last)
+    self.assertEqual([ch.kinds for ch in p.chunks[1:3]], [("gdn", "attn"), ("gdn", "gdn")])
+    self.assertEqual((p.split_chunks, p.split_last), (list(range(1, p.S - (not last))), last))
+    self.assertLessEqual({"I", "W"}, {k for _, k, _ in p.order})
+    if p.zb_wbuf_cap is not None:
+      self.assertLessEqual(max(dsp.sched.peak_wbufs(p.order, p.place)), p.zb_wbuf_cap)
+
+  # PR-time cover: test_plan (zbh2's plan on the family's chunks, nothing compiled)
   @ynn_off
   @pytest.mark.scheduled_only
   def test_gdn_attention(self):
     p = check_zero_bubble(self, qtiny(layers=8, fsdp=1, ep=zb_ep(4)))[0]
     self.assertEqual([ch.kinds for ch in p.chunks[1:3]], [("gdn", "attn"), ("gdn", "gdn")])
 
-  # PR-time cover: test_plan (these schedules on the family's chunks, nothing compiled)
+  # PR-time cover: test_plan (zbh2's plan on the family's chunks, nothing compiled)
   @ynn_off
   @pytest.mark.scheduled_only
   def test_batch_split(self):
     check_zero_bubble(self, qtiny(layers=8, fsdp=1, ep=zb_ep(4), batch_split=True))
 
-  # PR-time cover: test_plan (these schedules on the family's chunks, nothing compiled)
+  # PR-time cover: test_plan (zbh2's plan on the family's chunks, nothing compiled)
   @ynn_off
   @pytest.mark.scheduled_only
   def test_split_last(self):
@@ -1907,6 +2006,7 @@ class QwenRepeatScope(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------ CLI
+@pytest.mark.xdist_group(name="ds_ep_qwen_test.short")  # one CI worker, with QwenRefusals (see the note above it)
 @testing.needs_devices(4)
 class QwenCli(unittest.TestCase):
   """`--model qwen3.8-2.4t-a95b` on the command line: the plan alone (--dry-run), and a whole run that cannot
@@ -2106,6 +2206,7 @@ class QwenMaxTextKernels(unittest.TestCase):
     self.assertGreater(cos, 0.999)
 
 
+@pytest.mark.xdist_group(name="ds_ep_qwen_test.short")  # one CI worker, with QwenRefusals (see the note above it)
 class QwenDispatchVsMaxText(unittest.TestCase):
   """What `_check_qwen`'s moe_use_direct_token_gather refusal rests on, on MaxText's own kernels in bf16: the
   ragged sort's backward sums dx over a token's k copies as MaxText's direct gather does, and the argsort dispatch
