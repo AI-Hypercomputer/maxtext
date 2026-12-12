@@ -520,6 +520,22 @@ def shard_checkpoint(
   }
 
 
+def _make_c_contiguous(state_dict):
+  """Replaces non-C-contiguous NumPy arrays in `state_dict` with contiguous copies.
+
+  safetensors' numpy backend (0.8.0) serializes a non-contiguous array's raw
+  buffer and ignores strides, writing the correct shape metadata with
+  untransposed data -- silent corruption. Any hook ending in `.T` (e.g. the
+  DeepSeek-V4 MHC alpha composite) produces exactly such a view, so every save
+  path must normalise tensors before writing.
+  """
+  for key in list(state_dict.keys()):
+    val = state_dict[key]
+    if isinstance(val, np.ndarray) and not val.flags["C_CONTIGUOUS"]:
+      state_dict[key] = np.ascontiguousarray(val)
+  return state_dict
+
+
 def save_safetensor_file(
     state_dict,
     local_dir_to_save_to: str,
@@ -532,16 +548,7 @@ def save_safetensor_file(
     if "model.safetensors" in state_dict and isinstance(state_dict["model.safetensors"], dict):
       state_dict = state_dict["model.safetensors"]
 
-    # safetensors' numpy backend (0.8.0) serializes a non-contiguous array's
-    # raw buffer and ignores strides, writing the correct shape metadata with
-    # untransposed data -- silent corruption. Its torch backend raises on
-    # non-contiguous input instead; the numpy path does not. Any hook ending in
-    # `.T` (e.g. the DeepSeek-V4 MHC alpha composite) produces exactly such a
-    # view, so normalise every tensor to C-contiguous before writing.
-    for _key in list(state_dict.keys()):
-      _val = state_dict[_key]
-      if isinstance(_val, np.ndarray) and not _val.flags["C_CONTIGUOUS"]:
-        state_dict[_key] = np.ascontiguousarray(_val)
+    _make_c_contiguous(state_dict)
 
     if output_dir_final.startswith("gs://"):
       local_path = os.path.join(local_dir_to_save_to, file_name)
@@ -629,7 +636,7 @@ def save_weight_files(
 
       def _save_and_upload(shard_name, shard_dict):
         local_path = os.path.join(local_dir_to_save_to, shard_name)
-        numpy_save_file(shard_dict, local_path, metadata={"format": "pt"})
+        numpy_save_file(_make_c_contiguous(shard_dict), local_path, metadata={"format": "pt"})
         shard_dict.clear()
         del shard_dict
         gc.collect()
