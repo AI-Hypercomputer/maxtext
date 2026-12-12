@@ -61,6 +61,10 @@ class LeanVerifyCoreTest(unittest.TestCase):
     self._run_unittest("test_gates.py")
 
   @pytest.mark.cpu_only
+  def test_inventory_suite(self):
+    self._run_unittest("test_inventory.py")
+
+  @pytest.mark.cpu_only
   def test_kernel_replay_stdlib_suite(self):
     # Ensure LTV_REPLAY_PYTHON is unset so CI runs only the fast stdlib tests.
     self._run_unittest("test_kernel_replay.py", unset_env=("LTV_REPLAY_PYTHON",))

@@ -62,6 +62,17 @@ python3 tools/lean_verify/auto_config.py \
 
 From there, drive the stages with an AI coding agent using `.agents/skills/lean-translation-verify/SKILL.md`, or manually via `workflow/driver.py next/prepare/submit`.
 
+### 6. Full-Model Call-Graph Inventory
+
+Mechanically closes the import/call graph from a model's entry points to produce `UNITS.tsv`, `ITEMS.tsv`, `MATRIX.tsv`, and a pinned `run_config.json`:
+
+```bash
+make -C tools/lean_verify inventory \
+  CONFIG=<model>/inventory_config.json \
+  OUT=<model>/inventory \
+  RUN_CONFIG=<model>/run_config.json
+```
+
 ## Layout
 
 - `auto_config.py` — single-module HF counterpart auto-discovery and local-tree run initializer.
@@ -69,6 +80,7 @@ From there, drive the stages with an AI coding agent using `.agents/skills/lean-
 - `gates/` — programmatic anti-cheating gates (blindness, citations, hygiene, schema, premise audit, coverage, matrix).
 - `checkers/mutants.py` — broken-copy mutation checker.
 - `tools/replay.py`, `tools/kernel_replay.py` — frozen Lean vs. real PyTorch/JAX and Pallas CPU-interpret execution replay.
+- `tools/inventory.py`, `tools/translation_catalog.json` — full-model call-graph inventory and property matrix generator.
 - `tools/compare_harness.py`, `tools/fetch_weights.py`, `tools/catching_test_template.py`, `tools/make_report.py`, `tools/permalinks.py` — numeric impact measurement, catching-test template, and `REPORT.md` generation.
 - `lib/` — core helpers and pinned git source loader.
 - `skill/templates/lean/` — Lean 4 math/tensor foundations, `ReplayCore.lean`, and MLP demo.

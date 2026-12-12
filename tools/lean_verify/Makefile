@@ -11,11 +11,16 @@ PYTHON ?= python3
 LEAN ?=
 LTV_REPLAY_PYTHON ?= $(PYTHON)
 
-.PHONY: selftest demo test-lean test-kernel
+.PHONY: selftest inventory demo test-lean test-kernel
 
 selftest:
 	$(PYTHON) -m unittest discover -s tests -p "test_gates.py" -v
 	$(PYTHON) -m unittest discover -s tests -p "test_kernel_replay.py" -v
+	$(PYTHON) -m unittest discover -s tests -p "test_inventory.py" -v
+
+inventory:
+	@test -n "$(CONFIG)" || (echo "usage: make inventory CONFIG=<model>/inventory_config.json OUT=<dir> [RUN_CONFIG=<file>]"; exit 2)
+	$(PYTHON) tools/inventory.py --config $(CONFIG) --out $(OUT) $(if $(RUN_CONFIG),--write-config $(RUN_CONFIG),)
 
 demo:
 	LEAN="$(LEAN)" BUILD="$${BUILD:-/tmp/lean_verify_demo_build}" bash skill/templates/lean/build.sh
