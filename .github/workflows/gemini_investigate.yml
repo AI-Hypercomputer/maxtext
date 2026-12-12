@@ -45,6 +45,10 @@ permissions:
   pull-requests: 'write'
   actions: 'read' # Required to fetch workflow logs
 
+defaults:
+  run:
+    shell: 'bash'
+
 jobs:
   investigate:
     runs-on: 'ubuntu-latest'
@@ -53,9 +57,11 @@ jobs:
       - name: 'Checkout repository'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          fetch-depth: 50
           persist-credentials: 'false'
 
       - name: 'Gather failed logs'
+        id: 'gather'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id || inputs.failed_run_id }}
@@ -64,18 +70,35 @@ jobs:
           BRANCH: ${{ github.event.pull_request.head.ref }}
           SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || github.event.pull_request.number || github.event.issue.number }}
+          IS_PULL_REQUEST: ${{ github.event.pull_request != null || github.event.issue.pull_request != null || github.event.workflow_run.pull_requests[0].number != null }}
         run: |
           mkdir -p .gemini
+          echo '{}' > .gemini/failed_run.json
+          echo 'No failed runs found.' > .gemini/failed_logs.txt
+          # Allow read_file to inspect .gemini/failed_logs.txt while keeping the rest
+          # of .gemini/* (including credentials written by run-gemini-cli) ignored.
+          printf '!.gemini/failed_logs.txt\n' > .gemini/investigate.geminiignore
 
-          # Record the issue tracking the failed run (if any), so that the report is posted there
-          if [ -n "$TRACKING_ISSUE_NUMBER" ]; then
-            echo "$TRACKING_ISSUE_NUMBER" > .gemini/tracking_issue_number.txt
+          IS_PR_JSON=false
+          if [ "$IS_PULL_REQUEST" = "true" ]; then
+            IS_PR_JSON=true
           fi
+          jq -n \
+            --arg repository "$REPO" \
+            --arg issue_or_pr_number "$PR_NUMBER" \
+            --argjson is_pull_request "$IS_PR_JSON" \
+            --arg tracking_issue_number "$TRACKING_ISSUE_NUMBER" \
+            '{repository: $repository, pull_request_number: (if $is_pull_request then $issue_or_pr_number else "" end), issue_number: (if $is_pull_request then "" else $issue_or_pr_number end), is_pull_request: $is_pull_request, tracking_issue_number: $tracking_issue_number}' \
+            > .gemini/context.json
+
+          strip_ansi() {
+            python3 -c 'import re, sys; sys.stdin.reconfigure(errors="replace"); p = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])|[\x80-\x9f]"); sys.stdout.writelines(p.sub("", line) for line in sys.stdin)'
+          }
 
           # Determine target run ID
           if [ -z "$RUN_ID" ]; then
             # If SHA/BRANCH are missing (e.g. on issue_comment event), fetch them from PR
-            if [ -z "$SHA" ] && [ -n "$PR_NUMBER" ]; then
+            if [ -z "$SHA" ] && [ -n "$PR_NUMBER" ] && [ "$IS_PULL_REQUEST" = "true" ]; then
               echo "Retrieving SHA and BRANCH for PR #$PR_NUMBER"
               SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)
               BRANCH=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName --jq '.headRefName' 2>/dev/null || true)
@@ -84,13 +107,13 @@ jobs:
             # Fallback to finding the latest failed run for this PR's specific commit
             if [ -n "$SHA" ]; then
               echo "Searching for failed runs for commit: $SHA"
-              RUN_ID=$(gh run list --workflow "MaxText Package Tests" --status failure --commit "$SHA" --limit 1 --json databaseId --jq '.[0].databaseId' --repo "$REPO")
+              RUN_ID=$(gh run list --workflow "ci_pipeline.yml" --status failure --commit "$SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty' --repo "$REPO" || true)
             fi
 
             # Fallback to branch if commit-specific run wasn't found
             if [ -z "$RUN_ID" ] && [ -n "$BRANCH" ]; then
               echo "Searching for failed runs on branch: $BRANCH"
-              RUN_ID=$(gh run list --workflow "MaxText Package Tests" --status failure --branch "$BRANCH" --limit 1 --json databaseId --jq '.[0].databaseId' --repo "$REPO")
+              RUN_ID=$(gh run list --workflow "ci_pipeline.yml" --status failure --branch "$BRANCH" --limit 1 --json databaseId --jq '.[0].databaseId // empty' --repo "$REPO" || true)
             fi
           fi
 
@@ -105,32 +128,73 @@ jobs:
                  failedJobs: [.jobs[] | select(failed) | {databaseId, name, conclusion, url, failedSteps: [.steps[] | select(failed) | .name]}]}' \
               > .gemini/failed_run.json || true
 
-            # Retrieve only the failing lines/jobs to avoid token limit overhead
-            gh run view "$RUN_ID" --log-failed --repo "$REPO" > .gemini/failed_logs.txt || true
+            raw_logs=$(mktemp)
+            job_log=$(mktemp)
+            trap 'rm -f "$raw_logs" "$job_log"' EXIT
 
-            # `gh run view --log-failed` refuses to fetch logs while the run is still in progress,
-            # which is the case when this workflow is called by the failed run itself, so fall
-            # back to downloading the logs of each failed job.
-            if [ ! -s .gemini/failed_logs.txt ] && [ -s .gemini/failed_run.json ]; then
+            # Retrieve only the failing lines/jobs to avoid token limit overhead
+            gh run view "$RUN_ID" --log-failed --repo "$REPO" > "$raw_logs" || true
+
+            if [ -s "$raw_logs" ]; then
+              strip_ansi < "$raw_logs" > .gemini/failed_logs.txt
+            elif jq -e '.failedJobs | length > 0' .gemini/failed_run.json >/dev/null 2>&1; then
+              # `gh run view --log-failed` refuses to fetch logs while the run is still in progress,
+              # which is the case when this workflow is called by the failed run itself, so fall
+              # back to downloading the logs of each failed job.
               echo "Downloading the logs of the failed jobs instead"
-              jq -r '.failedJobs[] | "\(.databaseId)\t\(.name)"' .gemini/failed_run.json |
-                while IFS=$'\t' read -r JOB_ID JOB_NAME; do
-                  echo "===== Logs of failed job: ${JOB_NAME} ====="
-                  gh api "repos/${REPO}/actions/jobs/${JOB_ID}/logs" || true
-                done > .gemini/failed_logs.txt || true
+              GH_API_LOG_FLAGS=()
+              if [[ "$(gh api --help 2>/dev/null || true)" == *"--allow-escape-sequences"* ]]; then
+                GH_API_LOG_FLAGS+=(--allow-escape-sequences)
+              fi
+              : > .gemini/failed_logs.txt
+              while IFS=$'\t' read -r JOB_ID JOB_NAME; do
+                [ -z "$JOB_ID" ] && continue
+                : > "$job_log"
+                if gh api "${GH_API_LOG_FLAGS[@]}" "repos/${REPO}/actions/jobs/${JOB_ID}/logs" > "$job_log" && [ -s "$job_log" ]; then
+                  {
+                    echo "===== Logs of failed job: ${JOB_NAME} (id: ${JOB_ID}) ====="
+                    strip_ansi < "$job_log"
+                    printf '\n'
+                  } >> .gemini/failed_logs.txt
+                else
+                  echo "::warning::Failed to download logs for job ${JOB_NAME} (${JOB_ID})"
+                  {
+                    echo "===== Logs of failed job: ${JOB_NAME} (id: ${JOB_ID}) ====="
+                    echo "[Failed to download logs for job ${JOB_ID}.]"
+                    printf '\n'
+                  } >> .gemini/failed_logs.txt
+                fi
+              done < <(jq -r '.failedJobs[]? | "\(.databaseId)\t\(.name)"' .gemini/failed_run.json)
+            elif jq -e '.failedJobs' .gemini/failed_run.json >/dev/null 2>&1; then
+              echo "No failed jobs found for run ${RUN_ID}." > .gemini/failed_logs.txt
+            else
+              echo "::warning::Failed to fetch run metadata or logs for run ${RUN_ID}"
+              echo "[Failed to fetch metadata or logs for run ${RUN_ID}.]" > .gemini/failed_logs.txt
             fi
           else
             echo "No failed runs found." > .gemini/failed_logs.txt
           fi
 
+          if [ ! -s .gemini/failed_run.json ]; then
+            echo '{}' > .gemini/failed_run.json
+          fi
+          if [ ! -s .gemini/failed_logs.txt ]; then
+            echo 'No failed runs found.' > .gemini/failed_logs.txt
+          fi
+          echo "Collected $(wc -l < .gemini/failed_logs.txt) lines ($(wc -c < .gemini/failed_logs.txt) bytes) of failed logs."
+          echo "started_at=$(date +%s)" >> "${GITHUB_OUTPUT}"
+
       - name: 'Run Gemini Failure Investigator'
+        id: 'investigate'
+        # A failure is classified below and retried once if transient (HTTP 429
+        # or 503); the last step fails the job if no attempt succeeded or posted.
+        continue-on-error: true
         uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
-        env:
+        timeout-minutes: 25
+        env: &gemini_env
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
           GITHUB_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          PULL_REQUEST_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || github.event.pull_request.number || github.event.issue.number }}
-        with:
+        with: &gemini_with
           gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
           gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
           gcp_service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
@@ -143,6 +207,17 @@ jobs:
             {
               "model": {
                 "maxSessionTurns": 100
+              },
+              "telemetry": {
+                "enabled": false,
+                "target": "gcp"
+              },
+              "context": {
+                "fileFiltering": {
+                  "customIgnoreFilePaths": [
+                    ".gemini/investigate.geminiignore"
+                  ]
+                }
               },
               "mcpServers": {
                 "github": {
@@ -157,6 +232,9 @@ jobs:
                   ],
                   "includeTools": [
                     "add_issue_comment",
+                    "issue_read",
+                    "list_issues",
+                    "search_issues",
                     "pull_request_read",
                     "search_code",
                     "get_file_contents",
@@ -169,9 +247,220 @@ jobs:
                 }
               },
               "tools": {
-                "shell": {
-                  "allowCommands": ["cat", "grep", "head", "tail", "gh", "git", "find"]
-                }
+                "allowed": [
+                  "run_shell_command(cat)",
+                  "run_shell_command(grep)",
+                  "run_shell_command(head)",
+                  "run_shell_command(tail)",
+                  "run_shell_command(wc)",
+                  "run_shell_command(git log)",
+                  "run_shell_command(git show)",
+                  "run_shell_command(git diff)",
+                  "run_shell_command(git blame)",
+                  "run_shell_command(git status)"
+                ],
+                "exclude": [
+                  "write_file",
+                  "replace",
+                  "web_fetch",
+                  "google_web_search"
+                ]
               }
             }
           prompt: '/gemini-investigate'
+
+      - name: 'Classify investigation failure'
+        # Only HTTP 429 (rate limited) and 503 (unavailable) are retried, once.
+        id: 'classify'
+        if: |-
+          ${{ steps.investigate.outcome == 'failure' }}
+        run: |-
+          python3 - << 'EOF'
+          import json
+          import os
+          import re
+
+          MAX_CHARS = 200_000
+          TURN_RE = re.compile(r"(?i:FatalTurnLimitedError|max(imum)?[ _]?session[ _]?turns|turn limit)")
+          RATE_RE = re.compile(
+              r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*429\b|too many requests|rate limit exceeded|quota exceeded)"
+              r"|\bRESOURCE_EXHAUSTED\b"
+          )
+          UNAVAIL_RE = re.compile(
+              r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*503\b|service unavailable|model is overloaded"
+              r"|currently experiencing high demand)|\bUNAVAILABLE\b"
+          )
+
+          def read_tail(path):
+            try:
+              with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read()[-MAX_CHARS:]
+            except OSError:
+              return ""
+
+          def extract_terminal_error(text):
+            decoder = json.JSONDecoder()
+            idx = len(text)
+            while True:
+              idx = text.rfind("{", 0, idx)
+              if idx < 0:
+                return None
+              try:
+                obj, end = decoder.raw_decode(text, idx)
+              except ValueError:
+                continue
+              if text[end:].strip():
+                continue
+              if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+                return obj["error"]
+
+          def classify_text(stderr_text, stdout_text):
+            err = extract_terminal_error(stderr_text) or extract_terminal_error(stdout_text)
+            if err is not None:
+              err_type = str(err.get("type") or "")
+              err_code = err.get("code")
+              err_msg = f"{err.get('message') or ''} {err.get('status') or ''}"
+              if err_type == "FatalTurnLimitedError" or err_code == 53 or TURN_RE.search(err_msg):
+                return "turn_limit"
+              if err_code == 429 or RATE_RE.search(err_msg):
+                return "rate_limited"
+              if err_code == 503 or UNAVAIL_RE.search(err_msg):
+                return "unavailable"
+              return "other"
+            for name, pattern in (("turn_limit", TURN_RE), ("rate_limited", RATE_RE), ("unavailable", UNAVAIL_RE)):
+              if pattern.search(stderr_text):
+                return name
+            return "other"
+
+          stderr_text = read_tail(os.path.join("gemini-artifacts", "stderr.log"))
+          stdout_text = read_tail(os.path.join("gemini-artifacts", "stdout.log"))
+          failure_type = classify_text(stderr_text, stdout_text)
+          retryable = str(failure_type in {"rate_limited", "unavailable"}).lower()
+
+          output_path = os.environ.get("GITHUB_OUTPUT")
+          if output_path:
+            with open(output_path, "a", encoding="utf-8") as f:
+              f.write(f"failure_type={failure_type}\n")
+              f.write(f"retryable={retryable}\n")
+          print(f"failure_type={failure_type}")
+          print(f"retryable={retryable}")
+          EOF
+
+      - name: 'Prepare investigation retry'
+        # Checks whether the failed attempt already posted its report on the
+        # target issue/PR so the retry never posts a duplicate comment.
+        id: 'before_retry'
+        if: |-
+          ${{ steps.classify.outputs.retryable == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED_AT: '${{ steps.gather.outputs.started_at }}'
+        run: |-
+          python3 - << 'EOF'
+          import calendar
+          import json
+          import os
+          import shutil
+          import subprocess
+          import time
+
+          def write_already_posted(value):
+            output_path = os.environ.get("GITHUB_OUTPUT")
+            if output_path:
+              with open(output_path, "a", encoding="utf-8") as f:
+                f.write(f"already_posted={value}\n")
+            print(f"already_posted={value}")
+
+          def parse_epoch(timestamp):
+            try:
+              return calendar.timegm(time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))
+            except (TypeError, ValueError):
+              return 0
+
+          try:
+            with open(".gemini/context.json", encoding="utf-8") as f:
+              ctx = json.load(f)
+          except (OSError, ValueError):
+            ctx = {}
+
+          repo = ctx.get("repository") or ""
+          target_num = str(
+              ctx.get("tracking_issue_number") or ctx.get("pull_request_number") or ctx.get("issue_number") or ""
+          ).strip()
+          started_raw = os.environ.get("STARTED_AT") or ""
+
+          if repo and target_num.isdigit() and started_raw.isdigit():
+            started_epoch = int(started_raw)
+            since_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started_epoch))
+            res = subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repo}/issues/{target_num}/comments?per_page=100&since={since_iso}",
+                    "--paginate",
+                    "--slurp",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+              print(
+                  f"::warning::Could not check existing comments on #{target_num}, "
+                  f"so the investigation is not retried: {res.stderr.strip()}"
+              )
+              write_already_posted("unknown")
+              raise SystemExit(0)
+            try:
+              data = json.loads(res.stdout) if res.stdout.strip() else []
+            except ValueError as err:
+              print(
+                  f"::warning::Could not parse comments on #{target_num}, "
+                  f"so the investigation is not retried: {err}"
+              )
+              write_already_posted("unknown")
+              raise SystemExit(0)
+            if isinstance(data, list) and all(isinstance(page, list) for page in data):
+              comments = [c for page in data for c in page]
+            elif isinstance(data, list):
+              comments = data
+            else:
+              comments = []
+            for comment in comments:
+              if not isinstance(comment, dict):
+                continue
+              login = ((comment.get("user") or {}).get("login") or "").lower()
+              if login == "github-actions[bot]" and parse_epoch(comment.get("created_at")) >= started_epoch:
+                print("The failed attempt already posted a comment; not retrying.")
+                write_already_posted("true")
+                raise SystemExit(0)
+
+          shutil.rmtree("gemini-artifacts", ignore_errors=True)
+          delay = int(os.environ.get("RETRY_DELAY_SECONDS", "60"))
+          if delay > 0:
+            time.sleep(delay)
+          write_already_posted("false")
+          EOF
+
+      - name: 'Retry Gemini Failure Investigator'
+        # Same inputs as the first attempt (YAML aliases).
+        id: 'investigate_retry'
+        if: |-
+          ${{ steps.before_retry.outputs.already_posted == 'false' }}
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        continue-on-error: true
+        timeout-minutes: 25
+        env: *gemini_env
+        with: *gemini_with
+
+      - name: 'Fail if investigation failed'
+        # The model steps continue on error so that transient 429/503 failures can
+        # be classified and retried once; fail the job here if no attempt succeeded
+        # or posted a report.
+        if: |-
+          ${{ steps.investigate.outcome == 'failure' && steps.investigate_retry.outcome != 'success' && steps.before_retry.outputs.already_posted != 'true' }}
+        env:
+          FAILURE_TYPE: '${{ steps.classify.outputs.failure_type }}'
+        run: |-
+          echo "::error::The Gemini investigation failed (${FAILURE_TYPE:-unknown})."
+          exit 1
