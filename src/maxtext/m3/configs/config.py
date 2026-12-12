@@ -322,6 +322,12 @@ class TransformerConfig(BaseModel):
   sa_gqa_head_stacking: bool = False
   moe_dropless_buffer_factor: float = -1.0
   moe_bwd_wgrad_overlap: bool = False
+  moe_ep_allgather_tc: bool = False
+  moe_fp8: bool = False
+  moe_tc_ragged_flatten_block_size: int = 0
+  moe_ep_combine_mode: str = "auto"
+  moe_row_scale_placement: str = "tc"
+  moe_tc_ragged_3d_gmm: bool = False
 
   @classmethod
   def _check_moe_dropless_buffer_factor(cls, v: Any) -> float:
