@@ -41,6 +41,7 @@ consumers want them.
 
 import dataclasses
 import functools
+import math
 from typing import Any
 
 import jax
@@ -119,14 +120,23 @@ def _static_quantize(x, dims: QkvUpBwdDims):
 
 
 def _row_chunks(num_rows, chunk, body):
-  """Runs body(rows) over [chunk]-row slices of [0, num_rows)."""
+  """Runs body(rows) over [chunk]-row slices of [0, num_rows), then any remainder."""
+  if num_rows <= 0 or chunk <= 0:
+    raise ValueError(f"Expected positive num_rows and chunk, got {num_rows=}, {chunk=}.")
   chunk = min(chunk, num_rows)
+  num_full, rem = divmod(num_rows, chunk)
+  if num_full == 1:
+    # Avoid a single-trip loop so Mosaic sees a literal 0 start offset.
+    body(pl.ds(0, chunk))
+  else:
 
-  def loop_body(i, carry):
-    body(pl.ds(pl.multiple_of(i * chunk, chunk), chunk))
-    return carry
+    def loop_body(i, carry):
+      body(pl.ds(pl.multiple_of(i * chunk, chunk), chunk))
+      return carry
 
-  jax.lax.fori_loop(0, num_rows // chunk, loop_body, 0)
+    jax.lax.fori_loop(0, num_full, loop_body, 0)
+  if rem:
+    body(pl.ds(num_full * chunk, rem))
 
 
 def _dgrad_kernel(
@@ -274,18 +284,21 @@ def _wgrad_kernel(
   """One (head block, batch, token block) step of `qkv_up_wgrad`."""
   n, b, t = pl.program_id(0), pl.program_id(1), pl.program_id(2)
   block_t = dk_q_ref.shape[0]
-  t_rows = pl.ds(pl.multiple_of(t * block_t, block_t), block_t)
   first = (b == 0) & (t == 0)
   last = (b == pl.num_programs(1) - 1) & (t == pl.num_programs(2) - 1)
 
   if cache_cq:
+    num_t = cq_q_ref.shape[1] // block_t
+    t_rows = pl.ds(0, block_t) if num_t == 1 else pl.ds(pl.multiple_of(t * block_t, block_t), block_t)
+    # When t varies across blocks, t * block_t + rows.start is aligned to gcd(block_t, chunk).
+    align = math.gcd(block_t, chunk)
 
     @pl.when(n == 0)
     def stage_cq():
       # cq does not depend on the head block, so it is normalized and quantized
       # for the first head block and kept in VMEM.
       def stage_body(rows):
-        cache_rows = pl.ds(pl.multiple_of(t * block_t + rows.start, chunk), chunk)
+        cache_rows = rows if num_t == 1 else pl.ds(pl.multiple_of(t * block_t + rows.start, align), rows.size)
         cq = _rms_norm(q_down_ref[rows], q_norm_scale_ref[...], dims.eps)
         cq_q_ref[b, cache_rows] = _static_quantize(cq, dims)
 
@@ -348,6 +361,7 @@ def qkv_up_dgrad(
     block_t: int,
     block_n: int,
     chunk: int = 256,
+    interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
   """Head-unreduced activation gradients of the fp8 QKV-up projections.
 
@@ -365,6 +379,7 @@ def qkv_up_dgrad(
     block_t: Token block size.
     block_n: Head block size (even).
     chunk: Rows of the token block processed at a time.
+    interpret: Whether to run Pallas in CPU interpret mode.
 
   Returns:
     Tuple of
@@ -381,8 +396,15 @@ def qkv_up_dgrad(
       row 0, of dv_q in row 1 and of dk_q in row 2.
   """
   batch, num_heads, num_tokens, d = dq.shape
-  if num_tokens % block_t or num_heads % block_n or block_n % 2:
-    raise ValueError(f"Bad {block_t=}, {block_n=} for {dq.shape=}.")
+  if block_t <= 0 or block_n <= 0 or chunk <= 0 or num_tokens % block_t or num_heads % block_n or block_n % 2:
+    raise ValueError(f"Bad {block_t=}, {block_n=}, {chunk=} for {dq.shape=}.")
+  chunk = min(chunk, block_t)
+  rem = block_t % chunk
+  if chunk < block_t and (chunk % 128 or rem % 128):
+    raise ValueError(
+        f"When {chunk=} < {block_t=}, chunk and remainder ({rem=}) must be multiples of 128 for "
+        "transposed output slices."
+    )
   qk, r, v = dims.qk_head_dim, dims.rope_head_dim, dims.v_head_dim
   cq_dim, ckv_dim, kv_width = wq_up.shape[1], wk_up.shape[1], kv_down.shape[2]
   grid = (batch, num_tokens // block_t, num_heads // block_n)
@@ -455,6 +477,7 @@ def qkv_up_dgrad(
           vmem_limit_bytes=_VMEM_LIMIT_BYTES,
       ),
       cost_estimate=pl.CostEstimate(flops=flops, transcendentals=0, bytes_accessed=bytes_accessed),
+      interpret=interpret,
       name="qkv_up_dgrad",
   )(dq, dk, dv, kv_down, kv_norm_scale, cos_sin, wq_up, wk_up, wv_up)
 
@@ -473,6 +496,7 @@ def qkv_up_wgrad(
     block_n: int,
     grad_dtype: Any = jnp.bfloat16,
     chunk: int = 256,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Weight gradients of the fp8 QKV-up projections, summed over the tokens.
 
@@ -489,6 +513,7 @@ def qkv_up_wgrad(
     block_n: Head block size, the same as `qkv_up_dgrad`'s.
     grad_dtype: Dtype of the weight gradients.
     chunk: Rows of q_down normalized at a time.
+    interpret: Whether to run Pallas in CPU interpret mode.
 
   Returns:
     Tuple of grad_wq_up [N * (QK + R), Cq], grad_wk_up [N * QK, Ckv] and
@@ -497,6 +522,8 @@ def qkv_up_wgrad(
   qk, v, d = dims.qk_head_dim, dims.v_head_dim, dims.q_head_dim
   batch, num_tokens = dk_q.shape[:2]
   num_heads = dk_q.shape[2] // qk
+  if block_t <= 0 or block_n <= 0 or chunk <= 0 or num_tokens % block_t or num_heads % block_n:
+    raise ValueError(f"Bad {block_t=}, {block_n=}, {chunk=} for {dk_q.shape=}.")
   cq_dim, ckv_dim = q_down.shape[2], ckv.shape[2]
   grid = (num_heads // block_n, batch, num_tokens // block_t)
   assert scales.shape[:3] == (batch, grid[2], grid[0]), scales.shape
@@ -508,6 +535,21 @@ def qkv_up_wgrad(
     return pl.BlockSpec((block_n * head_dim, cols), lambda n, b, t: (n, 0))
 
   cache_cq = batch * num_tokens * cq_dim <= 2 * 4096 * 1536
+  chunk = min(chunk, block_t)
+  # 2nd-minor tile offset alignment is 8 * packing for act_qtype: 32 for 8-bit fp8, 16 for bf16.
+  act_bitwidth = 8 * jnp.dtype(dims.act_qtype).itemsize
+  row_offset_align = max(16, 8 * max(1, 32 // act_bitwidth))
+  if cache_cq and num_tokens > block_t and block_t % row_offset_align:
+    raise ValueError(
+        f"When caching cq across multiple token blocks ({num_tokens=} > {block_t=}), "
+        f"block_t must be a multiple of {row_offset_align} for {dims.act_qtype}."
+    )
+  rem = block_t % chunk
+  if chunk < block_t and (chunk % row_offset_align or rem % 8):
+    raise ValueError(
+        f"When {chunk=} < {block_t=}, chunk must be a multiple of {row_offset_align} "
+        f"and remainder ({rem=}) must be a multiple of 8 for {dims.act_qtype}."
+    )
   if cache_cq:
     # Only the first head block reads q_down; the later ones keep the last block
     # index, so that its block is not fetched again.
@@ -531,7 +573,6 @@ def qkv_up_wgrad(
       + (0 if cache_cq else (grid[0] - 1) * _nbytes(q_down))
       + num_heads * (d * cq_dim + (qk + v) * ckv_dim) * 2
   )
-  chunk = min(chunk, block_t)
   return pl.pallas_call(
       functools.partial(_wgrad_kernel, dims=dims, chunk=chunk, cache_cq=cache_cq),
       out_shape=(
@@ -570,5 +611,6 @@ def qkv_up_wgrad(
           vmem_limit_bytes=_VMEM_LIMIT_BYTES,
       ),
       cost_estimate=pl.CostEstimate(flops=flops, transcendentals=0, bytes_accessed=bytes_accessed),
+      interpret=interpret,
       name="qkv_up_wgrad",
   )(q_down, ckv, q_norm_scale, gq, dk_q, dv_q, scales)
