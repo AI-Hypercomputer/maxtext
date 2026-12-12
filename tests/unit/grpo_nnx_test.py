@@ -17,6 +17,7 @@
 import types
 import unittest
 
+from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -290,6 +291,135 @@ class TestGrpoHostOffloadNnx(unittest.TestCase):
     np.testing.assert_allclose(loss_on, loss_off, rtol=1e-6, atol=1e-6)
     for a, b in zip(params_on, params_off):
       np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-6)
+
+
+class _MockMoETransformer(_MockTransformer):
+  """Mock NNX module that records a deterministic `moe_lb_loss` intermediate."""
+
+  def __call__(
+      self,
+      decoder_input_tokens,
+      decoder_positions=None,
+      decoder_segment_ids=None,
+      enable_dropout=False,
+      **kwargs,
+  ):
+    del decoder_positions, decoder_segment_ids, enable_dropout, kwargs
+    x = self.embed(decoder_input_tokens)
+    self.moe_lb_loss = nnx.Intermediate(jnp.mean(x**2))  # pylint: disable=attribute-defined-outside-init
+    return self.proj(x)
+
+
+class TestGrpoTrainStepNnxGradAccumWeighting(parameterized.TestCase):
+  """GRPO GA must average microbatch grads/metrics equally and stay finite on zero-token batches."""
+
+  def _make_batch(self, ar_seg, on_policy=False):
+    """Builds a B=2, G=2, S=8 GRPO batch with caller-chosen completion segment masks."""
+    total, seq_len = ar_seg.shape
+    prompts = jnp.arange(total * seq_len, dtype=jnp.int32).reshape(total, seq_len) % 8
+    completions_logprobs = jnp.full((total, seq_len - 1), -2.0, dtype=jnp.float32) if on_policy else None
+    return {
+        "prompt_completions": prompts,
+        "prompt_completions_position": jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (total, seq_len)),
+        "prompt_completions_segmentation": jnp.ones((total, seq_len), dtype=jnp.int32),
+        "ar_completions_segmentation": ar_seg,
+        "completions_logprobs": completions_logprobs,
+    }
+
+  def _step(self, data, ga_steps, grpo_beta=0.1, num_experts=1):
+    """Runs one `_train_step_nnx` from a fixed init; returns `(metrics_scalar, params)`."""
+    # pylint: disable=protected-access  # the test drives the internal _train_step_nnx
+    cls = _MockMoETransformer if num_experts > 1 else _MockTransformer
+    policy = cls(vocab_size=8, embed_dim=4, rngs=nnx.Rngs(0))
+    reference = cls(vocab_size=8, embed_dim=4, rngs=nnx.Rngs(1))
+    optimizer = nnx.Optimizer(policy, optax.sgd(0.1), wrt=nnx.Param)
+    state = train_state_nnx.TrainStateNNX(policy, optimizer)
+    state.reference_model = reference
+    graphdef, flat_state = nnx.split(state)
+    config = _make_grpo_config(
+        gradient_accumulation_steps=ga_steps,
+        gradient_clipping_threshold=0.0,
+        optimizer_memory_host_offload=False,
+        grpo_beta=grpo_beta,
+        num_experts=num_experts,
+    )
+    new_flat, metrics = grpo_trainer._train_step_nnx(graphdef, config, None, flat_state, data)
+    updated = nnx.merge(graphdef, new_flat)
+    params = jax.tree_util.tree_leaves(nnx.to_pure_dict(nnx.state(updated.model, nnx.Param)))
+    return metrics["scalar"], params
+
+  @parameterized.named_parameters(
+      (
+          "varying_lengths_beta01",
+          [[0, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 1, 0, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0], [0, 1, 1, 1, 1, 1, 1, 1]],
+          0.1,
+          1,
+          False,
+          True,
+      ),
+      (
+          "varying_lengths_beta0_on_policy",
+          [[0, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 1, 0, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0], [0, 1, 1, 1, 1, 1, 1, 1]],
+          0.0,
+          1,
+          True,
+          True,
+      ),
+      (
+          "varying_lengths_moe",
+          [[0, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 1, 0, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0], [0, 1, 1, 1, 1, 1, 1, 1]],
+          0.1,
+          2,
+          False,
+          True,
+      ),
+      (
+          "one_zero_token_microbatch",
+          [[0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0], [0, 1, 1, 1, 1, 1, 1, 1]],
+          0.1,
+          1,
+          False,
+          True,
+      ),
+      (
+          "all_zero_token_microbatches",
+          [[0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0]],
+          0.1,
+          1,
+          False,
+          False,
+      ),
+  )
+  def test_ga_matches_full_batch_grads_and_aux_metrics(
+      self, ar_seg_rows, grpo_beta, num_experts, on_policy, expect_moved
+  ):
+    """GA=2 matches GA=1 across grads and LossAux metrics even with varying/zero token counts.
+
+    Exact moe_lb_loss parity holds here because the mock is batch-linear; real router LB loss
+    is per-microbatch (matching pre-train GA).
+    """
+    data = self._make_batch(jnp.array(ar_seg_rows, dtype=jnp.int32), on_policy=on_policy)
+    m_full, p_full = self._step(data, ga_steps=1, grpo_beta=grpo_beta, num_experts=num_experts)
+    m_ga, p_ga = self._step(data, ga_steps=2, grpo_beta=grpo_beta, num_experts=num_experts)
+
+    cls = _MockMoETransformer if num_experts > 1 else _MockTransformer
+    init = jax.tree_util.tree_leaves(
+        nnx.to_pure_dict(nnx.state(cls(vocab_size=8, embed_dim=4, rngs=nnx.Rngs(0)), nnx.Param))
+    )
+    moved = any(not np.allclose(np.asarray(p), np.asarray(i)) for p, i in zip(p_full, init))
+    self.assertEqual(moved, expect_moved)
+
+    for pf, pg in zip(p_full, p_ga):
+      self.assertTrue(np.all(np.isfinite(np.asarray(pg))), "GA params contain non-finite values")
+      np.testing.assert_allclose(np.asarray(pg), np.asarray(pf), rtol=1e-5, atol=1e-6)
+
+    for key, val_full in m_full.items():
+      val_ga = m_ga[key]
+      if val_full is None:
+        self.assertIsNone(val_ga, f"{key} should be None when grpo_beta == 0")
+      else:
+        self.assertTrue(np.isfinite(float(val_ga)), f"{key} is non-finite: {val_ga}")
+        np.testing.assert_allclose(float(val_ga), float(val_full), rtol=1e-5, atol=1e-6, err_msg=f"mismatch on {key}")
 
 
 if __name__ == "__main__":
