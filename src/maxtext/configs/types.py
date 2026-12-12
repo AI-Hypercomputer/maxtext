@@ -2002,6 +2002,9 @@ class MoEGeneral(BaseModel):
           " use_ring_of_experts=True, the EP ragged all-to-all otherwise. '' = unquantized BF16; 'rowwise' = dynamic"
           " FP8 scale per token; 'fixed,<bound>' = static per-tensor scale bound/qmax, values beyond +-bound saturate"
           " (e.g. 'fixed,1.0', 'fixed,57344'). Each takes an optional '@e4m3' / '@e5m2' suffix (default E5M2)."
+          " With enable_batch_split=True and use_ring_of_experts=False, the ragged wire carries unweighted output"
+          " cotangents (g_out) rather than w * g_out, so a static 'fixed,<bound>' tuned on the regular path clips"
+          " different values."
       ),
   )
   moe_quantize_dispatch_fwd_method: str = Field(
@@ -2017,7 +2020,9 @@ class MoEGeneral(BaseModel):
       "",
       description=(
           "Quantization of the Token Combine forward EP ragged all-to-all (leg 2, use_ring_of_experts=False):"
-          " same values as moe_quantize_dispatch_fwd_method."
+          " same values as moe_quantize_dispatch_fwd_method. With enable_batch_split=True, the ragged wire carries"
+          " router-weighted tokens (w * h) rather than unweighted h, so a static 'fixed,<bound>' tuned on the"
+          " regular path clips different values."
       ),
   )
   moe_quantize_dispatch_bwd_method: str = Field(
@@ -3709,11 +3714,11 @@ class LayoutAndSharding(BaseModel):
       False,
       description=(
           "Enable generalized 2-microbatch interleaved batch-split scheduling on supported scanned MoE decoder"
-          " layers (isolated in layers/batch_split.py). Splits each device's local batch into two microbatches"
-          " and overlaps SparseCore-0 EP token dispatch/combine collectives with TensorCore attention and expert"
-          " compute, while overlapping SparseCore-1 FSDP weight all-gathers and deferred weight-gradient"
+          " layers. Splits each device's local batch into two microbatches and overlaps EP dispatch/combine"
+          " collectives (all-gather/reduce-scatter with ring of experts, ragged all-to-all otherwise) with"
+          " attention and expert compute, while overlapping FSDP weight all-gathers and deferred weight-gradient"
           " reduce-scatters across full layers when prefetch_fsdp_weights=True. Requires scan_layers=True,"
-          " remat_policy!='none', and use_ring_of_experts=True for MoE layers. Mutually exclusive with legacy"
+          " remat_policy!='none', and sparse_matmul=True for MoE layers. Mutually exclusive with legacy"
           " use_batch_split_schedule and use_lineage."
       ),
   )
@@ -6717,6 +6722,46 @@ def _resolved_fsdp_size(mesh_axes: list[str], parallelism: list[int], num_device
   return _resolved_axis_product(mesh_axes, parallelism, num_devices, ("fsdp", "fsdp_transpose"))
 
 
+def _resolve_mesh_axes_size(
+    config: Any,
+    axes: tuple[str, ...],
+    num_devices: int | None = None,
+    num_slices: int | None = None,
+) -> int:
+  """Returns combined size of `axes`, resolving `-1` and DCN slices."""
+  if not axes:
+    return 1
+  alias = {"stage": "pipeline", "model": "tensor"}
+  mesh_axes = getattr(config, "mesh_axes", None)
+  if not mesh_axes:
+    size = 1
+    for ax in axes:
+      attr_ax = alias.get(ax, ax)
+      ici_val = getattr(config, f"ici_{attr_ax}_parallelism", 1)
+      dcn_val = getattr(config, f"dcn_{attr_ax}_parallelism", 1)
+      if ici_val == -1 or dcn_val == -1:
+        return 1
+      size *= max(int(ici_val), 1) * max(int(dcn_val), 1)
+    return size
+
+  def _axis_parallelism(prefix: str) -> list[int]:
+    axis_map = {"attn_dp": 1, "attn_dp_expert": 1, "dcp": 1, "pcp": 1}
+    for axis in mesh_axes:
+      attr = f"{prefix}_{alias.get(axis, axis)}_parallelism"
+      if hasattr(config, attr):
+        axis_map[axis] = getattr(config, attr)
+    return _resolve_parallelism(getattr(config, f"{prefix}_parallelism", None), axis_map, mesh_axes)
+
+  target_devices = (getattr(config, "num_target_devices", None) or 0) if num_devices is None else num_devices
+  raw_slices = getattr(config, "num_slices", 1) if num_slices is None else num_slices
+  raw_slices = 1 if raw_slices is None else raw_slices
+  slices = raw_slices if raw_slices > 1 and target_devices % raw_slices == 0 else 1
+  size = _resolved_axis_product(mesh_axes, _axis_parallelism("ici"), max(target_devices // slices, 1), axes)
+  if slices > 1:
+    size *= _resolved_axis_product(mesh_axes, _axis_parallelism("dcn"), slices, axes)
+  return size
+
+
 def _is_remat_disabled(remat_policy: str | None) -> bool:
   """Returns whether gradient checkpointing is disabled (`remat_policy=none`)."""
   return not remat_policy or remat_policy.lower() == "none"
@@ -6930,8 +6975,22 @@ def _validate_batch_split(config: Any) -> None:
   # also logs the reason for every stack that falls back.
   if config.num_experts <= 1:
     max_logging.warning("enable_batch_split=True has no effect on dense models (num_experts <= 1).")
-  elif not config.use_ring_of_experts:
-    max_logging.warning("enable_batch_split=True requires use_ring_of_experts=True; the MoE layers run the regular scan.")
+  else:
+    rbf = getattr(config, "ragged_buffer_factor", -1.0)
+    if not config.use_ring_of_experts and getattr(config, "sparse_matmul", False) and rbf <= 0:
+      rules = getattr(config, "logical_axis_rules", None)
+      exp_axes = infer_ep_axes(rules) if rules else ("expert",)
+      ep_size = _resolve_mesh_axes_size(config, exp_axes)
+      if ep_size > 1:
+        top_k = max(int(getattr(config, "num_experts_per_tok", 1)), 1)
+        worst_case_factor = min(ep_size, config.num_experts / top_k)
+        max_logging.warning(
+            f"enable_batch_split=True with ragged all-to-all (use_ring_of_experts=False) and"
+            f" ragged_buffer_factor={rbf} <= 0 uses a dropless receive buffer of"
+            f" min(EP, E/k)x={worst_case_factor:g}x balanced per microbatch"
+            f" (EP={ep_size}, num_experts={config.num_experts}, num_experts_per_tok={top_k});"
+            " set ragged_buffer_factor > 0 (e.g. 1.25-2.0) to cap HBM usage."
+        )
   using_pp = bool(
       getattr(config, "using_pipeline_parallelism", False)
       or config.ici_pipeline_parallelism > 1
@@ -9189,27 +9248,7 @@ class MaxTextConfig(
     # F. CALCULATE BATCH SIZES
     def _mesh_axes_size(axes: tuple[str, ...], num_devices: int, num_slices: int | None = None) -> int:
       """Returns combined size of `axes`, resolving `-1` and DCN slices."""
-      alias = {"stage": "pipeline", "model": "tensor"}
-
-      def _axis_parallelism(prefix: str) -> list[int]:
-        axis_map = {"attn_dp": 1, "attn_dp_expert": 1, "dcp": 1, "pcp": 1}
-        for axis in self.mesh_axes:
-          attr = f"{prefix}_{alias.get(axis, axis)}_parallelism"
-          if hasattr(self, attr):
-            axis_map[axis] = getattr(self, attr)
-        return _resolve_parallelism(getattr(self, f"{prefix}_parallelism"), axis_map, self.mesh_axes)
-
-      raw_slices = self.num_slices if num_slices is None else num_slices
-      slices = raw_slices if raw_slices > 1 and num_devices % raw_slices == 0 else 1
-      size = _resolved_axis_product(
-          self.mesh_axes,
-          _axis_parallelism("ici"),
-          max(num_devices // slices, 1),
-          axes,
-      )
-      if slices > 1:
-        size *= _resolved_axis_product(self.mesh_axes, _axis_parallelism("dcn"), slices, axes)
-      return size
+      return _resolve_mesh_axes_size(self, axes, num_devices, num_slices)
 
     def _input_batch_axes() -> tuple[str, ...]:
       """Returns mesh axes that split input batch rows (empty if unknown).

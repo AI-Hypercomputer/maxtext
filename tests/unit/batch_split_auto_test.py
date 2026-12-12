@@ -40,8 +40,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_TRAIN, ShardMode
+from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, DecoderBlockType, MODEL_MODE_TRAIN, ShardMode
 from maxtext.configs import pyconfig
+from maxtext.configs import types as config_types
 from maxtext.layers import batch_split
 from maxtext.layers import batch_split_auto as bsa
 from maxtext.layers import batch_split_inhomogeneous
@@ -50,6 +51,7 @@ from maxtext.layers import linears
 from maxtext.layers import moe
 from maxtext.layers import nnx_scan
 from maxtext.layers import normalizations
+from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
 from tests.utils.test_helpers import get_test_config_path
@@ -1407,6 +1409,160 @@ class FutureModelAutoTest(parameterized.TestCase):
       bs_loss, bs_grads = _run(bs_cfg, bs_gd, True)
     self.assertLessEqual(abs(float(bs_loss) - float(ref_loss)) / abs(float(ref_loss)), 1e-5)
     self.assertLessEqual(_max_abs_diff(bs_grads, ref_grads), 5e-5)
+
+
+class RaggedA2AConfigTest(parameterized.TestCase):
+  """Tests generalized batch-split ragged all-to-all config detection, guards, and validation warnings."""
+
+  def _cfg(self, **overrides):
+    """Returns a minimal config namespace satisfying batch-split ragged prerequisites."""
+    defaults = {
+        "sparse_matmul": True,
+        "use_ring_of_experts": False,
+        "te_moe_block": False,
+        "moe_use_fused_gmm3d": False,
+        "prefuse_moe_weights": False,
+        "moe_unsliced_prefused_wi": False,
+        "expert_replicas_per_device": 0,
+        "num_moe_emb_chunks": 0,
+        "num_moe_token_chunks": 1,
+        "moe_combine_bwd_direct_qarray": False,
+        "prefetch_fsdp_weights": False,
+        "prefetch_fsdp_fp8_weights": False,
+        "record_internal_nn_metrics": False,
+        "dropout_rate": 0.0,
+        "use_random_routing": False,
+        "moe_dropless_fallback": None,
+        "log_required_ragged_buffer_factor": False,
+        "moe_log_max_load_ratio": False,
+        "log_moe_dropped_frac": False,
+        "decoder_block": DecoderBlockType.DEEPSEEK,
+        "moe_tc_ragged_3d_dispatch": False,
+        "use_te_grouped_gemm": False,
+    }
+    defaults.update(overrides)
+    return types.SimpleNamespace(**defaults)
+
+  @parameterized.named_parameters(
+      ("ragged_default", True, False, None, True),
+      ("ragged_flag_off", True, False, False, True),
+      ("ragged_flag_on", True, False, True, True),
+      ("roe", True, True, True, False),
+      ("dense_matmul", False, False, True, False),
+      ("dense_roe", False, True, True, False),
+  )
+  def test_uses_ragged_a2a(self, sparse_matmul, use_ring_of_experts, enable_batch_split, expected):
+    kwargs = {"sparse_matmul": sparse_matmul, "use_ring_of_experts": use_ring_of_experts}
+    if enable_batch_split is not None:
+      kwargs["enable_batch_split"] = enable_batch_split
+    self.assertEqual(bsa.uses_ragged_a2a(types.SimpleNamespace(**kwargs)), expected)
+
+  def test_uses_ragged_a2a_missing_or_none(self):
+    self.assertFalse(bsa.uses_ragged_a2a(None))
+    self.assertFalse(bsa.uses_ragged_a2a(types.SimpleNamespace()))
+
+  def test_unsupported_config_reasons_ragged_mode(self):
+    # Ragged all-to-all (use_ring_of_experts=False) and use_te_grouped_gemm=True are both allowed.
+    cfg_ok = self._cfg(use_ring_of_experts=False, use_te_grouped_gemm=True)
+    self.assertEqual(bsa.unsupported_config_reasons(cfg_ok), [])
+    bsa.check_config(cfg_ok)
+
+    # Llama4 and 3D TC dispatch are blocked only in ragged mode, not in RoE mode.
+    for block in (DecoderBlockType.LLAMA4, "llama4", "LLAMA4"):
+      cfg_llama4 = self._cfg(use_ring_of_experts=False, decoder_block=block)
+      self.assertIn("decoder_block!='llama4'", bsa.unsupported_config_reasons(cfg_llama4))
+      with self.assertRaises(bsa.AutoFallback):
+        bsa.check_config(cfg_llama4)
+      self.assertEqual(bsa.unsupported_config_reasons(self._cfg(use_ring_of_experts=True, decoder_block=block)), [])
+
+    cfg_3d = self._cfg(use_ring_of_experts=False, moe_tc_ragged_3d_dispatch=True)
+    self.assertIn("moe_tc_ragged_3d_dispatch=False", bsa.unsupported_config_reasons(cfg_3d))
+    with self.assertRaises(bsa.AutoFallback):
+      bsa.check_config(cfg_3d)
+    self.assertEqual(
+        bsa.unsupported_config_reasons(self._cfg(use_ring_of_experts=True, moe_tc_ragged_3d_dispatch=True)), []
+    )
+
+    # Ragged-only guards do not fire when sparse_matmul=False.
+    reasons_dense = bsa.unsupported_config_reasons(
+        self._cfg(sparse_matmul=False, use_ring_of_experts=False, decoder_block=DecoderBlockType.LLAMA4)
+    )
+    self.assertEqual(reasons_dense, ["sparse_matmul=True"])
+
+    # In-layer dropless fallback remains blocked in ragged mode.
+    self.assertIn(
+        "moe_dropless_fallback!='layer'",
+        bsa.unsupported_config_reasons(self._cfg(use_ring_of_experts=False, moe_dropless_fallback="layer")),
+    )
+
+  def _validate_warnings(self, **overrides) -> list[str]:
+    """Runs `_validate_batch_split` on a mock config namespace and returns emitted warning strings."""
+    defaults = {
+        "enable_batch_split": True,
+        "scan_layers": True,
+        "use_batch_split_schedule": False,
+        "use_lineage": False,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "use_ring_of_experts": False,
+        "sparse_matmul": True,
+        "ragged_buffer_factor": -1.0,
+        "ici_expert_parallelism": 2,
+        "dcn_expert_parallelism": 1,
+        "ici_pipeline_parallelism": 1,
+        "dcn_pipeline_parallelism": 1,
+        "prefetch_fsdp_weights": False,
+        "prefetch_fsdp_fp8_weights": False,
+    }
+    defaults.update(overrides)
+    with mock.patch.object(max_logging, "warning") as warn:
+      config_types._validate_batch_split(types.SimpleNamespace(**defaults))  # pylint: disable=protected-access
+    return [str(c.args[0]) for c in warn.call_args_list]
+
+  def test_validate_batch_split_ragged_dropless_warning(self):
+    # Dropless ragged mode (rbf <= 0) with EP > 1 emits the min(EP, E/k)x warning, never the old RoE warning.
+    warns = self._validate_warnings(ragged_buffer_factor=-1.0, ici_expert_parallelism=2)
+    self.assertFalse(any("use_ring_of_experts=True" in w for w in warns))
+    self.assertTrue(any("min(EP, E/k)x=2x" in w for w in warns), f"Unexpected warnings: {warns}")
+
+    warns_0 = self._validate_warnings(
+        ragged_buffer_factor=0.0, ici_expert_parallelism=64, num_experts=256, num_experts_per_tok=8
+    )
+    self.assertTrue(any("min(EP, E/k)x=32x" in w for w in warns_0), f"Unexpected warnings: {warns_0}")
+
+    # Auto EP (-1) resolves against target device count when mesh metadata is present.
+    warns_auto_ep = self._validate_warnings(
+        ici_expert_parallelism=-1,
+        ici_fsdp_parallelism=2,
+        ici_data_parallelism=1,
+        mesh_axes=["data", "fsdp", "expert"],
+        num_target_devices=8,
+        num_slices=1,
+    )
+    self.assertTrue(any("min(EP, E/k)x=2x" in w for w in warns_auto_ep), f"Unexpected warnings: {warns_auto_ep}")
+
+    # Suppressed when buffer is bounded, EP == 1, RoE is on, sparse_matmul is off, or model is dense.
+    self.assertEqual(self._validate_warnings(ragged_buffer_factor=1.5), [])
+    self.assertEqual(self._validate_warnings(ici_expert_parallelism=1, dcn_expert_parallelism=1), [])
+    self.assertEqual(self._validate_warnings(use_ring_of_experts=True), [])
+    self.assertEqual(self._validate_warnings(sparse_matmul=False), [])
+    dense_warns = self._validate_warnings(num_experts=1, ici_expert_parallelism=1)
+    self.assertTrue(any("num_experts <= 1" in w for w in dense_warns))
+    self.assertFalse(any("min(EP, E/k)" in w for w in dense_warns))
+
+  def test_enable_batch_split_field_description_is_hardware_neutral(self):
+    """Checks hardware-neutral enable_batch_split docs and combine wire quantization notes."""
+    desc = config_types.MaxTextConfig.model_fields["enable_batch_split"].description
+    self.assertIn("ragged all-to-all", desc)
+    self.assertNotIn("use_ring_of_experts=True", desc)
+    self.assertNotIn("SparseCore", desc)
+    self.assertNotIn("TensorCore", desc)
+    fwd_desc = config_types.MaxTextConfig.model_fields["moe_quantize_combine_fwd_method"].description
+    bwd_desc = config_types.MaxTextConfig.model_fields["moe_quantize_combine_bwd_method"].description
+    self.assertIn("enable_batch_split=True", fwd_desc)
+    self.assertIn("w * h", fwd_desc)
+    self.assertIn("enable_batch_split=True", bwd_desc)
+    self.assertIn("g_out", bwd_desc)
 
 
 if __name__ == "__main__":

@@ -18,8 +18,9 @@
 
 Under Expert Parallelism (`ici_expert_parallelism > 1`) at small per-device batch sizes (such as
 `per_device_batch_size=1` or `2`), each MoE layer issues two token collectives across the EP axes:
-a token **dispatch** (`all-gather`) before the local expert grouped matmuls (GMMs) and a token
-**combine** (`reduce-scatter`) after them. Even when FSDP weight collectives are hidden across
+a token **dispatch** (`all-gather` with `use_ring_of_experts=True`, or `ragged_all_to_all` with
+`use_ring_of_experts=False`) before the local expert grouped matmuls (GMMs) and a token
+**combine** (`reduce-scatter` or `ragged_all_to_all`) after them. Even when FSDP weight collectives are hidden across
 layers by `prefetch_fsdp_weights=True`, a single-stream layer schedule leaves these intra-layer EP
 token collectives exposed on the critical path.
 
@@ -134,8 +135,11 @@ Common fallback reasons include:
   (`forced_routed_experts`), or `parameter_memory_host_offload=True`;
 - `moe_dropless_fallback='layer'`, `log_required_ragged_buffer_factor=True`, or
   `moe_log_max_load_ratio=True` (`moe_dropless_fallback='step'` is supported);
-- `dropout_rate > 0`, `use_ring_of_experts=False`, `sparse_matmul=False`, `te_moe_block=True`,
-  `moe_use_fused_gmm3d=True`, `num_moe_emb_chunks > 0`, or `record_internal_nn_metrics=True`;
+- `dropout_rate > 0`, `sparse_matmul=False`, `te_moe_block=True`, `moe_use_fused_gmm3d=True`,
+  `num_moe_emb_chunks > 0`, or `record_internal_nn_metrics=True`;
+- in ragged all-to-all mode (`use_ring_of_experts=False`): `decoder_block=llama4`,
+  `moe_tc_ragged_3d_dispatch=True`, EP axes absent from token batch/sequence sharding, or
+  inhomogeneous MoE groups with differing `(num_experts, num_experts_per_tok, emb, ragged_buffer_factor)`;
 - an odd per-device activation batch, or one smaller than 2.
 
 `scan_layers=False` and `remat_policy=none` are rejected at config validation.
@@ -320,3 +324,47 @@ sooner inside the same 133 ms window): Automatic inhomogeneous partitioning
 streams SC0 collectives across both sub-layer boundaries, cutting Group 0 combine stalls from
 15.9 ms to 2.9 ms (−82%), exposed comms from 32.6% to 21.8% (−1,099 ms), and step time from
 7,563 ms to 6,275 ms (−17.0%, MXU 14.0% → 17.3%).*
+
+## Ragged all-to-all mode (`use_ring_of_experts=False`)
+
+Setting `use_ring_of_experts=False` alongside `enable_batch_split=True` and `sparse_matmul=True`
+runs batch-split over `ragged_all_to_all` (`src/maxtext/layers/batch_split_ragged.py`) on both GPU
+and TPU. Each microbatch computes local top-k routing before dispatch, sends tokens and routing
+weights across EP ranks via `ragged_all_to_all`, weights expert outputs on the expert side so
+`combine` stays linear and weight-free, and carries microbatch-1 routing metadata across the scan
+boundary (`F4(L) -> F1(L+1)`).
+
+Because two microbatch receive buffers are live concurrently, set `ragged_buffer_factor > 0`
+(for example `1.25` to `2.0`) at wide EP (`ici_expert_parallelism > 1`) rather than the dropless
+default `ragged_buffer_factor=-1`, and monitor `moe_has_overflow`. On TPU7x 3D torus meshes,
+Ring-of-Experts (`use_ring_of_experts=True`) remains the faster collective; ragged all-to-all
+provides a hardware-neutral path targeting wide-EP GPU (NVLink/NVSwitch) domains while still
+reducing step time versus unsplit ragged all-to-all on TPU7x.
+
+### TPU7x DeepSeek-V3 15L + 1 MTP (128 chips, EP=16 · FSDP=16): `r2a_bs_off` vs. `r2a_bs_on` vs. `roe_bs_on`
+
+![DeepSeek-V3 15L TPU7x r2a_bs_off forward XProf trace](../../_static/batch_split_r2a_tpu7x_dsv3_r2a_bs_off_fwd.png)
+
+![DeepSeek-V3 15L TPU7x r2a_bs_off backward XProf trace](../../_static/batch_split_r2a_tpu7x_dsv3_r2a_bs_off_bwd.png)
+
+![DeepSeek-V3 15L TPU7x r2a_bs_on forward XProf trace](../../_static/batch_split_r2a_tpu7x_dsv3_r2a_bs_on_fwd.png)
+
+![DeepSeek-V3 15L TPU7x r2a_bs_on backward XProf trace](../../_static/batch_split_r2a_tpu7x_dsv3_r2a_bs_on_bwd.png)
+
+![DeepSeek-V3 15L TPU7x roe_bs_on forward XProf trace](../../_static/batch_split_r2a_tpu7x_dsv3_roe_bs_on_fwd.png)
+
+![DeepSeek-V3 15L TPU7x roe_bs_on backward XProf trace](../../_static/batch_split_r2a_tpu7x_dsv3_roe_bs_on_bwd.png)
+
+### GB300 GPU DeepSeek-V3 (`fp8_full`, `ragged_dot`, `use_ring_of_experts=False`): `r2a_bs_off` vs. `r2a_bs_on`
+
+![DeepSeek-V3 16L 8x GB300 EP=8 r2a_bs_off backward XProf trace](../../_static/batch_split_r2a_gb300_8gpu_r2a_bs_off_bwd.png)
+
+![DeepSeek-V3 16L 8x GB300 EP=8 r2a_bs_on forward F1-F4 XProf trace](../../_static/batch_split_r2a_gb300_8gpu_r2a_bs_on_fwd.png)
+
+![DeepSeek-V3 16L 8x GB300 EP=8 r2a_bs_on backward B4-B1 XProf trace](../../_static/batch_split_r2a_gb300_8gpu_r2a_bs_on_bwd.png)
+
+![DeepSeek-V3 671B 64x GB300 EP=64 r2a_bs_off backward XProf trace](../../_static/batch_split_r2a_gb300_64gpu_r2a_bs_off_bwd.png)
+
+![DeepSeek-V3 671B 64x GB300 EP=64 r2a_bs_on forward F1-F4 XProf trace](../../_static/batch_split_r2a_gb300_64gpu_r2a_bs_on_fwd.png)
+
+![DeepSeek-V3 671B 64x GB300 EP=64 r2a_bs_on backward B4-B1 XProf trace](../../_static/batch_split_r2a_gb300_64gpu_r2a_bs_on_bwd.png)
