@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the `from_pyconfig` bridge."""
+"""Unit tests for the `from_pyconfig` / `to_pyconfig` bridge."""
 
 import pathlib
 import re
@@ -24,7 +24,8 @@ from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.m3.configs import pyconfig_bridge
 from maxtext.m3.configs.cli_parser import parse_args
-from maxtext.m3.configs.pyconfig_bridge import ConfigMigrationError, from_pyconfig
+from maxtext.m3.configs.pyconfig_bridge import ConfigMigrationError, from_pyconfig, to_pyconfig
+from maxtext.m3.configs.training_config import MeshConfig, TrainingConfig, TransformConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
@@ -416,6 +417,41 @@ class PyconfigBridgeTest(absltest.TestCase):
         with self.subTest(field=field):
           self.assertIn(field, pyconfig_bridge._TRANSLATED_PYCONFIG_KEYS | set(pyconfig_bridge._UNSUPPORTED_FLAGS))
     # pylint: enable=protected-access
+
+  def test_to_pyconfig_translates_typed_configs(self):
+    model_cfg = Qwen3Config.from_model_name("qwen3-0.6b", num_hidden_layers=2)
+    train_cfg = TrainingConfig(
+        run_name="typed",
+        base_output_directory=self._tmpdir,
+        per_device_batch_size=2.0,
+        steps=5,
+        mesh=MeshConfig(ici={"fsdp": 2}),
+        transforms=TransformConfig(scan_layers=False, remat_save_names=("query_proj",)),
+    )
+    cfg = to_pyconfig(model_cfg, train_cfg)
+    self.assertIsInstance(cfg, config_types.MaxTextConfig)
+    # The model's architecture and family constants, not `MaxTextConfig` defaults.
+    self.assertEqual((cfg.model_name, cfg.num_decoder_layers, cfg.emb_dim), ("qwen3-0.6b", 2, model_cfg.hidden_size))
+    self.assertEqual(cfg.decoder_block.value, "qwen3")
+    self.assertEqual((cfg.weight_dtype, cfg.dtype), ("float32", "bfloat16"))
+    # `TrainingConfig` fields under their `base.yml` names; `None` steps become `-1`, which `MaxTextConfig` resolves.
+    self.assertEqual((cfg.steps, cfg.learning_rate_schedule_steps, cfg.scan_layers), (5, 5, False))
+    self.assertEqual((cfg.ici_fsdp_parallelism, cfg.ici_tensor_parallelism), (2, 1))
+    self.assertEqual(list(cfg.tensors_on_device), ["query_proj"])
+    # Values `MaxTextConfig` derives.
+    self.assertEqual(cfg.tensorboard_dir, f"{self._tmpdir}/typed/tensorboard/")
+    self.assertGreater(cfg.global_batch_size_to_train_on, 0)
+
+    # m3 quantizes with qwix, except the MX recipes, which run on `jax.nn.scaled_dot_general`.
+    self.assertFalse(cfg.use_qwix_quantization)
+    for quant, uses_qwix in (("int8", True), ("jax_mxfp8", False)):
+      quant_train = train_cfg.model_copy(update={"transforms": TransformConfig(quantization=quant)})
+      self.assertEqual(to_pyconfig(model_cfg, quant_train).use_qwix_quantization, uses_qwix, quant)
+
+    with self.assertRaisesRegex(TypeError, "TrainingConfig"):
+      to_pyconfig(model_cfg, None)  # type: ignore[arg-type]
+    with self.assertRaisesRegex(TypeError, "ModelConfig"):
+      to_pyconfig(self._init_cfg("model_name=qwen3-0.6b"), train_cfg)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
