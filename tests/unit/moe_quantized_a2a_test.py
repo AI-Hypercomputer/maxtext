@@ -197,10 +197,20 @@ class QuantizedA2aConfigTest(parameterized.TestCase):
     ga_warnings = [call for call in warning.call_args_list if "xent_sum" in str(call.args[0])]
     self.assertEqual(bool(ga_warnings), warns, warning.call_args_list)
 
-  @parameterized.parameters(*_A2A_KNOBS)
-  def test_new_knob_rejected_with_ring_of_experts(self, knob):
-    with self.assertRaisesRegex(ValueError, re.escape(f"{knob}='rowwise' quantizes the EP ragged all-to-all")):
-      _config(f"qa2a_ring_{knob}", use_ring_of_experts=True, **{knob: "rowwise"})
+  @parameterized.parameters(*_FWD_KNOBS)
+  def test_ring_fwd_knobs_accept_rowwise_e4m3_and_reject_fixed_or_e5m2(self, knob):
+    for method in ("rowwise", "rowwise@e4m3"):
+      cfg = _config(f"qa2a_ring_{knob}_{method}", use_ring_of_experts=True, **{knob: method})
+      self.assertEqual(getattr(cfg, knob), method)
+    for bad in ("fixed,1.0", "rowwise@e5m2"):
+      with self.assertRaisesRegex(ValueError, re.escape(f"{knob}={bad!r} with use_ring_of_experts=True")):
+        _config(f"qa2a_ring_{knob}_{bad}", use_ring_of_experts=True, **{knob: bad})
+
+  def test_dispatch_bwd_knob_rejected_with_ring_of_experts(self):
+    with self.assertRaisesRegex(
+        ValueError, re.escape("moe_quantize_dispatch_bwd_method='rowwise' quantizes the EP ragged all-to-all")
+    ):
+      _config("qa2a_ring_dbwd", use_ring_of_experts=True, moe_quantize_dispatch_bwd_method="rowwise")
 
   def test_new_knob_requires_sparse_matmul(self):
     with self.assertRaisesRegex(ValueError, re.escape("requires sparse_matmul=True")):
