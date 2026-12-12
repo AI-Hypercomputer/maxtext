@@ -118,10 +118,8 @@ def _convert_to_activation_function(fn_or_string: str | Callable[..., Any]) -> C
   elif callable(fn_or_string):
     return fn_or_string
   else:
-    raise ValueError(
-        f"""Don't know how to convert {fn_or_string}
-                         to an activation function"""
-    )
+    raise ValueError(f"""Don't know how to convert {fn_or_string}
+                         to an activation function""")
 
 
 def normalize_axes(axes: Iterable[int], ndim: int) -> tuple[int, ...]:
@@ -765,9 +763,10 @@ class DenseGeneral(nnx.Module):
       if not is_fp8_weight:
         kernel = jnp.asarray(kernel, self.dtype)
 
+    quant_supports_slicing = getattr(self.quant, "supports_sliced_contraction", False) is True
     if slice_bounds is not None:
-      if self.quant is not None:
-        raise ValueError("sliced contraction is only supported when quant is None")
+      if self.quant is not None and not quant_supports_slicing:
+        raise ValueError("sliced contraction is only supported when quant is None or supports_sliced_contraction is True")
       if is_fp8_dtype(getattr(kernel, "dtype", None)) or kernel_scale is not None:
         kernel = dequantize_weight(kernel, kernel_scale, compute_dtype=self.dtype)
         kernel_scale = None
@@ -793,7 +792,7 @@ class DenseGeneral(nnx.Module):
           inputs, kernel, kernel_scale, norm_axis, contract_ind, slice_bounds
       )
     else:
-      quant_dot_general = self.quant_dot_general if slice_bounds is None else None
+      quant_dot_general = self.quant_dot_general if (slice_bounds is None or quant_supports_slicing) else None
       # The auto-axes region only buys anything where XLA refuses to fold the
       # transpose away, and it has to own the whole dot to do it -- so it is off
       # under auto sharding and under any quantized path. `self.quant` only covers
