@@ -80,7 +80,15 @@ An example of how to run this script can be found below:
 
 In the command above we pass in the `vllm_hf_overrides='{architectures: ["MaxTextForCausalLM"]}'` argument. This argument tells vLLM to use the MaxText implementation of the target model architecture.
 
-For Qwen3-VL multimodal decode, vLLM supplies the image processor, scheduling, and sampling, while MaxText runs the vision encoder and language model. New model families plug in through `MultimodalHandler`: a handler may register a processor supplied by vLLM or a vLLM-compatible processor implemented in MaxText when the model is not yet supported upstream. Modality encoding remains in MaxText in either case.
+`vllm_decode` also takes image inputs for Qwen3-VL and Qwen3.5. Use a checkpoint that was converted with `use_multimodal=true` and add the images to the command, separated by commas:
+
+```bash
+      use_multimodal=true \
+      image_path=tests/assets/test_image.jpg \
+      prompt="Describe this image" \
+```
+
+vLLM supplies the image processor, scheduling, and sampling, while MaxText runs the vision encoder and language model. New model families plug in through `MultimodalHandler`: a handler may register a processor supplied by vLLM or a vLLM-compatible processor implemented in MaxText when the model is not yet supported upstream. Modality encoding remains in MaxText in either case.
 
 For JEV-style decision making with a fixed set of allowed answers, see [Decision Models](decision_models.md). The tutorial explains next-token scoring and includes a complete Qwen3.5-9B example with checkpoint conversion, Bespoke-Nimble LoRA merging, and recorded scoring results.
 

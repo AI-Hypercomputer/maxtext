@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the Qwen3-VL handler of the MaxText vLLM adapter: MRoPE positions and deepstack features."""
+"""Unit tests for the Qwen3-VL and Qwen3.5 handlers of the MaxText vLLM adapter."""
 
 import os
 import types
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -33,12 +34,16 @@ from jax.sharding import Mesh, NamedSharding
 import numpy as np
 import torch
 from maxtext.configs import pyconfig
+from maxtext.integration.vllm import maxtext_vllm_adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import multimodal
 from maxtext.layers import encoders
 from maxtext.layers import nnx_decoders
+from maxtext.multimodal import processor as mm_processor
 from maxtext.multimodal import processor_qwen3_omni
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+from vllm.multimodal.processing import InputProcessingContext
+from vllm.model_executor.models.qwen3_5 import Qwen3_5Config, Qwen3_5MoeConfig
 
 _TEXT_TOKEN = 100  # Any id that is not a Qwen special token.
 
@@ -493,14 +498,16 @@ def _vllm_mesh() -> Mesh:
   )
 
 
-def _build_reduced_qwen3_vl_vision_encoder(mesh: Mesh):
-  """Initializes a small real Qwen3-VL VisionEncoder sharded on the vLLM mesh."""
+def _build_reduced_qwen3_vl_vision_encoder(
+    mesh: Mesh, model_name: str = "qwen3-vl-2b", deepstack_visual_indexes: str = "[1]"
+):
+  """Initializes a small real Qwen3-VL or Qwen3.5 VisionEncoder sharded on the vLLM mesh."""
   vllm_config_path = os.path.join(MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml")
   config = pyconfig.initialize(
       [
           "",
           vllm_config_path,
-          "model_name=qwen3-vl-2b",
+          f"model_name={model_name}",
           "override_model_config=true",
           "skip_jax_distributed_system=true",
           "use_multimodal=true",
@@ -511,7 +518,7 @@ def _build_reduced_qwen3_vl_vision_encoder(mesh: Mesh):
           "num_attention_heads_for_vit=4",
           "out_hidden_size_for_vit=32",
           "num_position_embeddings_for_vit=16",
-          "deepstack_visual_indexes_for_vit=[1]",
+          f"deepstack_visual_indexes_for_vit={deepstack_visual_indexes}",
           "dtype=float32",
           "weight_dtype=float32",
           "log_config=false",
@@ -734,6 +741,147 @@ class EmbedMultimodalJitTest(unittest.TestCase):
           pixel_values=np.zeros((10, patch_dim), dtype=np.float32),
           image_grid_thw=np.array([[1, 4, 4]], dtype=np.int64),
       )
+
+
+def _qwen3_5_config():
+  return types.SimpleNamespace(
+      model_name="qwen3.5-9b",
+      spatial_merge_size_for_vit=2,
+      position_id_per_seconds=25,
+      deepstack_visual_indexes_for_vit=[],
+  )
+
+
+# Every MaxText model with the Qwen3.5 vision tower, and the Hugging Face config class vLLM loads for it.
+_QWEN3_5_HF_CONFIG_CLASSES = {
+    model_name: Qwen3_5Config if model_name == "qwen3.5-9b" else Qwen3_5MoeConfig
+    for model_name, (vision_block, _) in mm_processor._MODEL_TO_BLOCKS.items()  # pylint: disable=protected-access
+    if vision_block == "qwen3_5"
+}
+
+
+class Qwen35HandlerTest(unittest.TestCase):
+  """Qwen3.5 shares the Qwen3-VL processor and MRoPE code, with its own token ids and vLLM config check."""
+
+  def test_image_tokens_get_grid_positions_with_qwen3_5_token_ids(self):
+    config = _qwen3_5_config()
+    handler = multimodal.get_multimodal_handler(config.model_name)
+    prompt = _prompt_with_one_image(config)
+    self.assertNotEqual(prompt, _prompt_with_one_image(_config()))
+
+    positions, delta = handler.mrope_input_positions(config, prompt, [_FakeMultiModalFeature(_IMAGE_FEATURE)])
+
+    np.testing.assert_array_equal(positions, _EXPECTED_IMAGE_POSITIONS)
+    self.assertEqual(positions.dtype, np.int32)
+    self.assertEqual(delta, -2)
+
+  def test_video_input_is_rejected_with_the_model_name(self):
+    config = _qwen3_5_config()
+    video = _FakeMultiModalFeature({"video_grid_thw": np.array([2, 4, 4])})
+    with self.assertRaisesRegex(ValueError, r"qwen3\.5-9b does not support video inputs"):
+      multimodal.get_multimodal_handler(config.model_name).mrope_input_positions(
+          config, _prompt_with_one_image(config), [video]
+      )
+
+  def test_no_deepstack_layers(self):
+    config = _qwen3_5_config()
+    self.assertEqual(multimodal.get_multimodal_handler(config.model_name).num_deepstack_layers(config), 0)
+
+  def test_every_qwen3_5_model_registers_a_processing_info_that_accepts_its_hf_config(self):
+    self.assertIn("qwen3.5-9b", _QWEN3_5_HF_CONFIG_CLASSES)
+    self.assertIn(Qwen3_5MoeConfig, _QWEN3_5_HF_CONFIG_CLASSES.values())
+    for model_name, hf_config_class in _QWEN3_5_HF_CONFIG_CLASSES.items():
+      with self.subTest(model_name=model_name):
+
+        class _Model:
+          pass
+
+        multimodal.get_multimodal_handler(model_name).register_processor(_Model)
+        # vLLM keeps the registered processor factories on the model class.
+        info_class = _Model._processor_factory.info  # pylint: disable=protected-access,no-member
+
+        hf_config = hf_config_class()
+        ctx = InputProcessingContext(model_config=types.SimpleNamespace(hf_config=hf_config), tokenizer=None)
+        self.assertIs(info_class(ctx).get_hf_config(), hf_config)
+
+        # vLLM rejects the config of the other Qwen3.5 variant, so the dense and MoE models need different infos.
+        other_class = Qwen3_5MoeConfig if hf_config_class is Qwen3_5Config else Qwen3_5Config
+        other_ctx = InputProcessingContext(model_config=types.SimpleNamespace(hf_config=other_class()), tokenizer=None)
+        with self.assertRaisesRegex(TypeError, "Invalid type of HuggingFace config"):
+          info_class(other_ctx).get_hf_config()
+
+  def test_embed_multimodal_runs_the_qwen3_5_vision_encoder_without_deepstack_columns(self):
+    multimodal._encode_qwen3_vl_images.clear_cache()  # pylint: disable=protected-access
+    self.addCleanup(multimodal._encode_qwen3_vl_images.clear_cache)  # pylint: disable=protected-access
+    mesh = _vllm_mesh()
+    config, vision_encoder = _build_reduced_qwen3_vl_vision_encoder(
+        mesh, model_name="qwen3.5-9b", deepstack_visual_indexes="[]"
+    )
+    patch_dim = config.num_channels_for_vit * config.temporal_patch_size_for_vit * config.patch_size_for_vit**2
+    pixels = np.random.default_rng(0).standard_normal((16, patch_dim)).astype(np.float32)
+    image = jnp.asarray(pixels.reshape((1, 3, 2, 64, 64)), dtype=config.dtype)
+    with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+      expected, deepstack_features = vision_encoder(input_images=image, deterministic=True)
+    self.assertFalse(deepstack_features)
+
+    outputs = multimodal.get_multimodal_handler(config.model_name).embed_multimodal(
+        _VisionModelContainer(vision_encoder),
+        config,
+        mesh,
+        pixel_values=torch.from_numpy(pixels),
+        image_grid_thw=torch.tensor([[1, 4, 4]]),
+    )
+
+    self.assertEqual(len(outputs), 1)
+    # 4x4 patches merge 2x2 into 4 tokens of out_hidden_size_for_vit columns, with no deepstack columns after them.
+    self.assertEqual(outputs[0].shape, (4, 32))
+    np.testing.assert_allclose(np.asarray(outputs[0]), np.asarray(expected.squeeze(0)), rtol=1e-5, atol=1e-5)
+
+
+class RegisterMultimodalTest(unittest.TestCase):
+  """`register` makes the model multimodal in vLLM only for a multimodal run."""
+
+  def setUp(self):
+    super().setUp()
+    for patcher in (
+        mock.patch.dict(os.environ),
+        mock.patch.object(maxtext_vllm_adapter, "register_model"),
+        mock.patch.object(maxtext_vllm_adapter.MaxTextForCausalLM, "supports_multimodal", False),
+        mock.patch.object(adapter, "patch_kv_cache_manager"),
+        mock.patch.object(adapter, "patch_vllm_hybrid_model_config"),
+    ):
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    os.environ.pop("MAXTEXT_MODEL_NAME", None)
+    os.environ.pop("MAXTEXT_USE_MULTIMODAL", None)
+
+  def _registered_model_classes(self, config):
+    """Runs register(config) and then the config-less call vLLM makes when it loads its plugins."""
+    registered = []
+    with mock.patch.object(
+        multimodal.Qwen3_5MultimodalHandler, "register_processor", lambda _, model_class: registered.append(model_class)
+    ):
+      maxtext_vllm_adapter.register(config)
+      maxtext_vllm_adapter.register()
+    return registered
+
+  def test_multimodal_run_registers_the_processor(self):
+    config = types.SimpleNamespace(model_name="qwen3.5-9b", use_multimodal=True)
+    registered = self._registered_model_classes(config)
+    self.assertEqual(registered, [maxtext_vllm_adapter.MaxTextForCausalLM] * 2)
+    self.assertTrue(maxtext_vllm_adapter.MaxTextForCausalLM.supports_multimodal)
+
+  def test_text_only_run_stays_a_text_model(self):
+    # tpu-inference rejects prompt_logprobs, which vllm_score uses, for a model with a multimodal processor.
+    config = types.SimpleNamespace(model_name="qwen3.5-9b", use_multimodal=False)
+    registered = self._registered_model_classes(config)
+    self.assertEqual(registered, [])
+    self.assertFalse(maxtext_vllm_adapter.MaxTextForCausalLM.supports_multimodal)
+
+  def test_model_name_from_the_environment_alone_registers_the_processor(self):
+    os.environ["MAXTEXT_MODEL_NAME"] = "qwen3.5-35b-a3b"
+    registered = self._registered_model_classes(None)
+    self.assertEqual(registered, [maxtext_vllm_adapter.MaxTextForCausalLM] * 2)
 
 
 if __name__ == "__main__":
