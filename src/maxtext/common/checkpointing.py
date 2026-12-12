@@ -38,7 +38,7 @@ from maxtext.common.goodput import get_goodput_job_name
 from maxtext.common import grain_utility
 from maxtext.common import snapshotting
 from maxtext.common import train_state_nnx
-from maxtext.common.common_types import variable_collection_name
+from maxtext.common.common_types import NON_WEIGHT_VARIABLE_TYPES, variable_collection_name
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline import synthetic_data_processing
 from maxtext.layers import quantizations
@@ -401,17 +401,15 @@ def restored_linen_to_nnx(restored_linen, abstract_nnx_state, config=None):
 
 
 def _abstract_params(abstract_unboxed_pre_state):
-  """Returns the state's weights: persistent model variables (excluding transient state), or Linen's `params` collection."""
+  """Returns the state's weights: the model variables not in NON_WEIGHT_VARIABLE_TYPES, or Linen's `params` collection."""
   if isinstance(abstract_unboxed_pre_state, nnx.State):
     model_state = (
         abstract_unboxed_pre_state["model"] if "model" in abstract_unboxed_pre_state else abstract_unboxed_pre_state
     )
-    return model_state.filter(
-        lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
-    )
+    return model_state.filter(lambda path, var: not isinstance(var, NON_WEIGHT_VARIABLE_TYPES))
   elif hasattr(abstract_unboxed_pre_state, "model") and isinstance(abstract_unboxed_pre_state.model, nnx.Module):
     state = nnx.state(abstract_unboxed_pre_state.model)
-    return state.filter(lambda path, var: not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat)))
+    return state.filter(lambda path, var: not isinstance(var, NON_WEIGHT_VARIABLE_TYPES))
   return abstract_unboxed_pre_state.params
 
 

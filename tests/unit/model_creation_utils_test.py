@@ -1406,6 +1406,56 @@ class TestCreateNnxModel(unittest.TestCase):
       model_creation_utils.from_pretrained(cfg, self.mesh)
 
   @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_load_keeps_config_derived_pipeline_padding_mask(self, mock_ocp):
+    """A padded pipeline's no-op mask comes from the config: the load neither requests nor frees it."""
+    if jax.device_count() < 2:
+      self.skipTest("pipeline parallelism needs at least 2 devices")
+    mock_ckptr = MagicMock()
+    mock_ckptr.metadata.return_value = self._make_nnx_metadata_mock()
+    mock_ckptr.restore.side_effect = _restore_as_zeros
+    mock_ocp.Checkpointer.return_value = mock_ckptr
+    mock_ocp.PyTreeCheckpointHandler.return_value = MagicMock()
+    mock_ocp.checkpoint_utils.construct_restore_args.return_value = {}
+    mock_ocp.ArrayRestoreArgs = ocp.ArrayRestoreArgs
+
+    # 5 attention cycles of 2 layers in 2 stages x 3 repeats: the last chunk's cycle is a no-op.
+    cfg = _make_config(
+        enable_checkpointing=True,
+        load_parameters_path="gs://fake/padded_pipeline_ckpt",
+        model_name="qwen3.5-35b-a3b",
+        override_model_config=True,
+        base_num_decoder_layers=10,
+        base_emb_dim=64,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=32,
+        base_mlp_dim=128,
+        base_moe_mlp_dim=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        vocab_size=32,
+        gdn_num_key_heads=2,
+        gdn_num_value_heads=4,
+        gdn_key_head_dim=16,
+        gdn_value_head_dim=16,
+        gdn_chunk_size=4,
+        mrope_section=[2, 1, 1],
+        inhomogeneous_layer_cycle_interval=2,
+        sparse_matmul=False,
+        megablox=False,
+        ici_pipeline_parallelism=2,
+        num_layers_per_pipeline_stage=2,
+        real_pipeline_parallel_layers=10,
+    )
+    model = model_creation_utils.from_pretrained(cfg, _make_mesh(cfg))
+
+    requested = str(jax.tree_util.tree_structure(mock_ckptr.restore.call_args.kwargs["item"]))
+    self.assertNotIn("last_unit_active", requested)
+    self.assertIn("pipeline_module", requested)
+    mask = np.asarray(model.decoder.pipeline_module.layers.last_unit_active.get_value())
+    np.testing.assert_array_equal(mask, [[True, True], [True, True], [True, False]])
+
+  @patch("maxtext.utils.model_creation_utils.ocp")
   def test_load_checkpoint_with_custom_vision_projector(self, mock_ocp):
     """NNX checkpoint loading with customized_mlp vision projector runs _free_device_memory cleanly."""
     mock_ckptr = MagicMock()

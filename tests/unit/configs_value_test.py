@@ -2718,6 +2718,191 @@ class Qwen3StackConfigValidationTest(absltest.TestCase):
       rl_config("ulysses_pin_row_major_layout=invalid")
 
 
+class Qwen3HybridPipelineConfigTest(absltest.TestCase):
+  """Qwen3-Next / Qwen3.5 pipeline stages hold whole attention cycles (num_layers_per_pipeline_stage counts layers)."""
+
+  _ERRORS = (ValueError, pydantic.ValidationError)
+
+  def _initialize(self, *overrides):
+    # A 16-device topology, so the 2-stage mesh does not depend on the test host.
+    return pyconfig.initialize(
+        [
+            "",
+            _BASE_CONFIG_PATH,
+            "run_name=test",
+            "enable_checkpointing=false",
+            "decoder_block=qwen3_5",
+            "inhomogeneous_layer_cycle_interval=4",
+            "base_num_decoder_layers=16",
+            "compile_topology=v5e-16",
+            "compile_topology_num_slices=1",
+            "ici_pipeline_parallelism=2",
+            *overrides,
+        ]
+    )
+
+  def test_one_cycle_per_stage(self):
+    config = self._initialize("num_layers_per_pipeline_stage=4")
+    self.assertEqual((config.num_pipeline_repeats, config.pipeline_parallel_layers), (2, 16))
+    # Weight prefetching stacks one module per stage: the cycle block with scan_layers=True.
+    self.assertTrue(self._initialize("num_layers_per_pipeline_stage=4", "pipeline_fsdp_ag_per_repeat=true"))
+    # Unscanned, the layers outside the pipeline need not be whole cycles (each knows its global layer index).
+    self._initialize(
+        "num_layers_per_pipeline_stage=4",
+        "scan_layers=false",
+        "base_num_decoder_layers=18",
+        "pipeline_parallel_layers=16",
+    )
+
+  def test_rejects_stages_that_split_a_cycle(self):
+    for overrides, error_regex in (
+        (["num_layers_per_pipeline_stage=2"], r"num_layers_per_pipeline_stage \(2\) to be a multiple"),
+        (["num_layers_per_pipeline_stage=4", "pipeline_parallel_layers=6"], r"pipeline_parallel_layers \(6\)"),
+        (
+            ["num_layers_per_pipeline_stage=4", "base_num_decoder_layers=18", "pipeline_parallel_layers=16"],
+            "builds the 2 layers outside the pipeline",
+        ),
+        (
+            ["num_layers_per_pipeline_stage=4", "scan_layers=false", "scan_layers_per_stage=true"],
+            "does not support scan_layers_per_stage=True",
+        ),
+        (
+            ["num_layers_per_pipeline_stage=4", "scan_layers=false", "pipeline_fsdp_ag_per_repeat=true"],
+            "only supports one layer per pipeline stage",
+        ),
+        (
+            ["num_layers_per_pipeline_stage=8", "base_num_decoder_layers=32", "pipeline_fsdp_ag_per_repeat=true"],
+            "only supports one layer per pipeline stage",
+        ),
+    ):
+      with self.subTest(overrides=overrides), self.assertRaisesRegex(self._ERRORS, error_regex):
+        self._initialize(*overrides)
+
+  def _pipeline_layout(self, *overrides):
+    config = self._initialize(*overrides)
+    return config.num_pipeline_repeats, config.pipeline_parallel_layers, config.real_pipeline_parallel_layers
+
+  def test_padding_lays_out_23_cycles_on_8_stages(self):
+    """qwen3.8's 92 layers on 8 stages of one or three cycles: 24 cycle slots, the last one a no-op."""
+    for layers_per_stage, repeats in ((4, 3), (12, 1)):
+      with self.subTest(num_layers_per_pipeline_stage=layers_per_stage):
+        self.assertEqual(
+            self._pipeline_layout(
+                "base_num_decoder_layers=92",
+                "ici_pipeline_parallelism=8",
+                f"num_layers_per_pipeline_stage={layers_per_stage}",
+                "real_pipeline_parallel_layers=92",
+            ),
+            (repeats, 96, 92),
+        )
+
+  def test_padding_derives_repeats_and_slots(self):
+    """real_pipeline_parallel_layers rounds the repeats up; pipeline_parallel_layers becomes the slot count."""
+    for overrides, layout in (
+        # No padding: real_pipeline_parallel_layers resolves to pipeline_parallel_layers.
+        (["num_layers_per_pipeline_stage=4"], (2, 16, 16)),
+        (["num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=16"], (2, 16, 16)),
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=20"],
+            (3, 24, 20),
+        ),
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=12", "real_pipeline_parallel_layers=20"],
+            (1, 24, 20),
+        ),
+        # Padding and 8 layers (two cycles) outside the pipeline.
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=12"],
+            (2, 16, 12),
+        ),
+        # pipeline_parallel_layers, if set, must be the slot count (or the real layer count); explicit repeats may
+        # leave a padding slot per chunk.
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=20"]
+            + ["pipeline_parallel_layers=24"],
+            (3, 24, 20),
+        ),
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=20"]
+            + ["pipeline_parallel_layers=20"],
+            (3, 24, 20),
+        ),
+        (["num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=16", "num_pipeline_repeats=3"], (3, 24, 16)),
+        # Unscanned, a padding slot is the stage's last cycle of decoder layers.
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=20"]
+            + ["scan_layers=false"],
+            (3, 24, 20),
+        ),
+        # Weight prefetching stacks one cycle block per stage, the padded wrapper included.
+        (
+            ["base_num_decoder_layers=20", "num_layers_per_pipeline_stage=4", "real_pipeline_parallel_layers=20"]
+            + ["pipeline_fsdp_ag_per_repeat=true"],
+            (3, 24, 20),
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        self.assertEqual(self._pipeline_layout(*overrides), layout)
+    # Without pipeline parallelism every layer is real, whatever the padding.
+    config = self._initialize("ici_pipeline_parallelism=1", "real_pipeline_parallel_layers=8")
+    self.assertEqual((config.pipeline_parallel_layers, config.real_pipeline_parallel_layers), (16, 16))
+
+  def test_padding_rejects_invalid_layouts(self):
+    for overrides, error_regex in (
+        # 6 padding layers: not a whole cycle.
+        (["base_num_decoder_layers=20", "real_pipeline_parallel_layers=18"], "leaves 6 padding layers"),
+        # 2 stages x 2 repeats x 2 cycles: 7 padding cycles for 4 chunks.
+        (
+            ["num_layers_per_pipeline_stage=8", "num_pipeline_repeats=2", "real_pipeline_parallel_layers=4"],
+            "leaves 28 padding layers",
+        ),
+        (["real_pipeline_parallel_layers=20"], r"exceeds the 16 decoder layers"),
+        (["base_num_decoder_layers=20", "real_pipeline_parallel_layers=20", "pipeline_parallel_layers=16"], "slot count"),
+        (["base_num_decoder_layers=20", "real_pipeline_parallel_layers=20", "num_pipeline_repeats=2"], "do not fit"),
+        (
+            ["base_num_decoder_layers=20", "real_pipeline_parallel_layers=20", "num_layers_per_pipeline_stage=8"]
+            + ["scan_layers_per_stage=true"],
+            "does not support scan_layers_per_stage=True",
+        ),
+        # The 2 layers outside the pipeline (22 - 20) are not a whole scanned cycle.
+        (["base_num_decoder_layers=22", "real_pipeline_parallel_layers=20"], "builds the 2 layers outside the pipeline"),
+        # -1 (no padding) or a number of layers, with or without pipeline parallelism.
+        (["real_pipeline_parallel_layers=0"], r"must be -1 \(no pipeline padding\) or a positive number"),
+        (["real_pipeline_parallel_layers=-5"], r"must be -1 \(no pipeline padding\) or a positive number"),
+        (["ici_pipeline_parallelism=1", "real_pipeline_parallel_layers=0"], "must be -1"),
+    ):
+      with self.subTest(overrides=overrides), self.assertRaisesRegex(self._ERRORS, error_regex):
+        self._initialize("num_layers_per_pipeline_stage=4", *overrides)
+
+  def test_padding_rejects_decoders_whose_scanned_layer_is_a_block_of_layers(self):
+    """The pipeline stacks gpt_oss's or llama4's scanned block of several layers as one layer, so padding would miscount.
+
+    nnx_decoders_test checks that configs/types.py lists every such decoder.
+    """
+    for decoder_block in ("gpt_oss", "llama4"):
+      with (
+          self.subTest(decoder_block=decoder_block),
+          self.assertRaisesRegex(self._ERRORS, f"does not support decoder_block={decoder_block} with scan_layers=True"),
+      ):
+        self._initialize(
+            f"decoder_block={decoder_block}",
+            "scan_layers=true",
+            "base_num_decoder_layers=8",
+            "real_pipeline_parallel_layers=7",
+        )
+
+  def test_padding_logs_the_share_of_pipeline_compute_its_no_op_slots_take(self):
+    eight_stages = ("ici_pipeline_parallelism=8", "num_layers_per_pipeline_stage=4")
+    with self.assertLogs("absl", level="INFO") as logs:
+      self._initialize(*eight_stages, "base_num_decoder_layers=92", "real_pipeline_parallel_layers=92")
+    self.assertIn(
+        "pipeline padding: 1 no-op attention-cycle slot of 24 (4.2% of pipeline compute)", "\n".join(logs.output)
+    )
+    with self.assertLogs("absl", level="INFO") as logs:  # 96 layers fill the 96 slots
+      self._initialize(*eight_stages, "base_num_decoder_layers=96", "real_pipeline_parallel_layers=96")
+    self.assertNotIn("pipeline padding", "\n".join(logs.output))
+
+
 class MMapDatasetConfigTest(absltest.TestCase):
   """Tests for mmap-specific configuration defaults and accepted values."""
 

@@ -228,7 +228,7 @@ def grpo_loss_fn_nnx(policy_model, config, data, dropout_rng, params, reference_
   if config.num_experts > 1:
     moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
     if moe_lb_losses:
-      moe_lb_loss = jnp.mean(jnp.concatenate(moe_lb_losses))
+      moe_lb_loss = maxtext_utils.mean_moe_lb_loss(intermediate_outputs, jnp.concatenate(moe_lb_losses))
       loss += moe_lb_loss
 
   if config.grpo_beta != 0.0:

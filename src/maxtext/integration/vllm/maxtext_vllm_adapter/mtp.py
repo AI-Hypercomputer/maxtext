@@ -31,7 +31,7 @@ from jax import numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
 
-from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
+from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, NON_WEIGHT_VARIABLE_TYPES
 from maxtext.integration.vllm.hybrid_cache_utils import normalize_vllm_input_positions
 from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
@@ -305,7 +305,7 @@ def load_mtp_block_from_hf(
   mtp_sharded_state = nnx.state(model.mtp_block).filter(
       lambda path, var: (
           (not path or str(getattr(path[0], "key", path[0])) != "decoder")
-          and not isinstance(var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
+          and not isinstance(var, NON_WEIGHT_VARIABLE_TYPES)
       )
   )
   # Use `_logical_partition_specs` rather than `nnx.get_partition_spec`, because

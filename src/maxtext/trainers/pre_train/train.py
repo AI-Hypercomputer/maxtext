@@ -386,7 +386,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     # Recursively collect per-layer indexer losses across all scanned transformer layers.
     indexer_losses_list = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "indexer_loss")
     if indexer_losses_list:
-      indexer_loss = jnp.mean(jnp.concatenate([jnp.atleast_1d(x) for x in indexer_losses_list]))
+      per_layer_indexer_losses = jnp.concatenate([jnp.atleast_1d(x) for x in indexer_losses_list])
+      # The mean over the real layers: pipeline padding slots are left out.
+      indexer_loss = maxtext_utils.mean_over_real_layers(intermediate_outputs, "indexer_loss", per_layer_indexer_losses)
       # Injects loss into scalar objective to drive backward gradients for indexer weights.
       loss = _add_aux_loss(loss, indexer_loss)
     else:
@@ -400,7 +402,10 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       lb_losses = jnp.concatenate(moe_lb_losses)
       # Megatron-LM (MoEAuxLossAutoScaler) adds every MoE layer's aux loss to the objective, so routers
       # that use its seq_aux_loss sum over layers (decoder + MTP); other routers keep the average.
-      moe_lb_loss = jnp.sum(lb_losses) if moe.uses_megatron_seq_aux_loss(config) else jnp.mean(lb_losses)
+      if moe.uses_megatron_seq_aux_loss(config):
+        moe_lb_loss = jnp.sum(lb_losses)
+      else:
+        moe_lb_loss = maxtext_utils.mean_moe_lb_loss(intermediate_outputs, lb_losses)
       loss = _add_aux_loss(loss, moe_lb_loss)
     else:
       max_logging.debug("\nNo MoE load balance loss found. Defaulting to 0.0.")
@@ -482,7 +487,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     if load_ratios:
       load_ratios = jnp.concatenate(load_ratios)
       aux["moe_max_load_ratio"] = jnp.max(load_ratios)
-      aux["moe_max_load_ratio_mean"] = jnp.mean(load_ratios)
+      aux["moe_max_load_ratio_mean"] = maxtext_utils.mean_over_real_layers(
+          intermediate_outputs, "moe_max_load_ratio", load_ratios
+      )
   if bool(getattr(config, "log_moe_dropped_frac", False)):
     dropped_frac_values = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_dropped_frac")
     if dropped_frac_values:

@@ -49,6 +49,7 @@ from maxtext.utils import index_share_utils
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils_nnx
+from maxtext.utils import pipeline_utils
 from maxtext.utils import sharding
 import numpy as np
 import optax
@@ -2025,8 +2026,36 @@ def collect_intermediates_by_suffix(intermediate_outputs, *suffix_keys: str, rav
   for path, val in jax.tree_util.tree_leaves_with_path(intermediate_outputs):
     path_keys = tuple(k.key for k in path if hasattr(k, "key"))
     if len(path_keys) >= n and path_keys[-n:] == suffix:
-      values.append(jnp.ravel(val) if ravel else val)
+      values.append(_ravel_sown_value(val) if ravel else val)
   return values
+
+
+def _ravel_sown_value(val):
+  """jnp.ravel, also for a value explicitly sharded on a minor dim, e.g. a pipeline's per-layer metrics.
+
+  The pipeline stacks what its layers sow [repeats, stages, ...] and, under shard_mode=explicit, keeps them sharded
+  over 'stage'; an explicitly sharded minor dim cannot be flattened in place, so such (small) values are replicated.
+  """
+  if any(dim is not None for dim in getattr(jax.typeof(val).sharding, "spec", ())):
+    return jnp.reshape(val, (-1,), out_sharding=jax.sharding.PartitionSpec())
+  return jnp.ravel(val)
+
+
+def mean_over_real_layers(intermediate_outputs, name, values):
+  """Mean of the per-layer values `values` (every entry sown as `name`, concatenated) over the real layers.
+
+  A pipeline padding slot (real_pipeline_parallel_layers) is not a layer: it zeroes what its unit sows and, for the
+  names in pipeline_utils.PADDING_AWARE_MEAN_SOWN_NAMES, sows how many entries it zeroed, which are left out here.
+  """
+  padding_entries = collect_intermediates_by_suffix(intermediate_outputs, pipeline_utils.padding_entries_name(name))
+  if not padding_entries:
+    return jnp.mean(values)
+  return jnp.sum(values) / (values.size - jnp.sum(jnp.concatenate(padding_entries)))
+
+
+def mean_moe_lb_loss(intermediate_outputs, lb_losses):
+  """Mean of the per-layer MoE load-balance losses `lb_losses` (every sown entry, concatenated) over the real layers."""
+  return mean_over_real_layers(intermediate_outputs, "moe_lb_loss", lb_losses)
 
 
 def get_intermediate_value(model, nested_key, default=None, clear=False):

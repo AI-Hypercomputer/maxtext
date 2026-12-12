@@ -3820,6 +3820,15 @@ class PipelineParallelism(BaseModel):
       description="Number of pipeline repeats. Calculated from other params if -1.",
   )
   pipeline_parallel_layers: int = Field(-1, description="Number of layers to pipeline. -1 pipelines all decoder layers.")
+  real_pipeline_parallel_layers: int = Field(
+      -1,
+      description=(
+          "Pipeline this many decoder layers in num_stages x num_pipeline_repeats x num_layers_per_pipeline_stage layer"
+          " slots, the slots left over being no-op padding: the last layer (attention cycle for qwen3_next/qwen3_5) of"
+          " each of the last pipeline chunks. num_pipeline_repeats=-1 then rounds up, and pipeline_parallel_layers is"
+          " set to the padded slot count. -1: no padding (resolved to pipeline_parallel_layers); otherwise positive."
+      ),
+  )
   num_pipeline_microbatches: int = Field(
       -1,
       description="Number of microbatches for the pipeline. -1 defaults to num_stages.",
@@ -6916,6 +6925,134 @@ def _validate_remat_policy(
     )
 
 
+def _layers_per_pipeline_unit(config: Any) -> int:
+  """Decoder layers in one module the pipeline stacks: the attention-cycle block of a scanned Qwen3-Next/Qwen3.5."""
+  if config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5) and config.scan_layers:
+    return config.inhomogeneous_layer_cycle_interval
+  return 1
+
+
+def pipeline_padding_unit(config: Any) -> int:
+  """Decoder layers in one pipeline padding slot (see real_pipeline_parallel_layers).
+
+  A Qwen3-Next / Qwen3.5 slot is a whole attention cycle, so that the layers after it keep their attention types (with
+  scan_layers=True that is the cycle block the pipeline stacks); any other slot is one decoder layer.
+  """
+  if config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+    return config.inhomogeneous_layer_cycle_interval
+  return 1
+
+
+# Decoders whose scanned decoder class (scan_layers=True) is a block of several decoder layers that the pipeline stacks
+# as one layer (see NNXDecoder.get_decoder_layers), so their pipeline counts blocks where the config counts layers.
+# Qwen3-Next / Qwen3.5 are counted in layers (_layers_per_pipeline_unit) and support padding.
+_MULTI_LAYER_SCANNED_BLOCK_DECODERS = (
+    DecoderBlockType.DEEPSEEK4,
+    DecoderBlockType.ENVY,
+    DecoderBlockType.GEMMA4,
+    DecoderBlockType.GPT_OSS,
+    DecoderBlockType.HY4,
+    DecoderBlockType.LLAMA4,
+    DecoderBlockType.MING,
+    DecoderBlockType.MUSE_SPARK,
+    DecoderBlockType.OLMO3,
+)
+
+
+def _resolve_pipeline_padding(config: Any, num_stages: int, pipeline_parallel_layers_given: bool) -> None:
+  """Lays real_pipeline_parallel_layers layers out on num_stages x num_pipeline_repeats x layers-per-stage slots.
+
+  The layers fill the slots in pipeline order (chunk c = repeat * num_stages + stage runs the c-th
+  num_layers_per_pipeline_stage of them); the slots left over are padding, run as an identity: the last unit
+  (pipeline_padding_unit layers) of each of the last chunks, so that a chunk never holds more than one. Rounds
+  num_pipeline_repeats=-1 up and sets pipeline_parallel_layers to the slot count.
+  """
+  if config.scan_layers and config.decoder_block in _MULTI_LAYER_SCANNED_BLOCK_DECODERS:
+    raise ValueError(
+        f"real_pipeline_parallel_layers does not support decoder_block={config.decoder_block.value} with"
+        " scan_layers=True: its scanned decoder class is a block of several decoder layers, which the pipeline stacks"
+        " as one layer, so the padding slots and layer counts would not match the model. Leave"
+        " real_pipeline_parallel_layers=-1."
+    )
+  real = config.real_pipeline_parallel_layers
+  layers_per_stage = config.num_layers_per_pipeline_stage
+  unit = pipeline_padding_unit(config)
+  if config.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5):
+    max_layers, max_name = config.num_decoder_layers - config.first_num_dense_layers, "MoE decoder layers"
+  else:
+    max_layers, max_name = config.num_decoder_layers, "decoder layers"
+  if real > max_layers:
+    raise ValueError(f"real_pipeline_parallel_layers ({real}) exceeds the {max_layers} {max_name}.")
+  if config.num_pipeline_repeats == -1:
+    config.num_pipeline_repeats = -(-real // (num_stages * layers_per_stage))
+  num_chunks = num_stages * config.num_pipeline_repeats
+  slots = num_chunks * layers_per_stage
+  if pipeline_parallel_layers_given and config.pipeline_parallel_layers not in (real, slots):
+    raise ValueError(
+        f"With real_pipeline_parallel_layers, pipeline_parallel_layers ({config.pipeline_parallel_layers}) is the"
+        f" padded slot count: leave it at -1 (or {real}) or set it to stages ({num_stages}) x repeats"
+        f" ({config.num_pipeline_repeats}) x num_layers_per_pipeline_stage ({layers_per_stage}) = {slots}."
+    )
+  config.pipeline_parallel_layers = slots
+  padding = slots - real
+  if padding < 0:
+    raise ValueError(
+        f"real_pipeline_parallel_layers ({real}) do not fit in {num_stages} stages x {config.num_pipeline_repeats}"
+        f" repeats x {layers_per_stage} layers per stage = {slots} slots; raise num_pipeline_repeats or leave it at -1."
+    )
+  if padding % unit or padding // unit >= num_chunks:
+    raise ValueError(
+        f"real_pipeline_parallel_layers ({real}) on {num_stages} stages x {config.num_pipeline_repeats} repeats x"
+        f" {layers_per_stage} layers per stage leaves {padding} padding layers; they must be at most one padding slot"
+        f" of {unit} layer(s) per pipeline chunk, i.e. a multiple of {unit} below {num_chunks * unit}."
+    )
+  if padding and config.scan_layers_per_stage:
+    raise ValueError(
+        "real_pipeline_parallel_layers padding does not support scan_layers_per_stage=True: the padding slot, the"
+        " stage's last unit, runs outside the stage's layer scan. Use scan_layers_per_stage=False."
+    )
+  if padding:
+    # A no-op slot computes like a real one, so it costs its share of the pipeline's (non-bubble) compute.
+    num_padding_slots, num_slots = padding // unit, slots // unit
+    slot_name = "attention-cycle slot" if unit > 1 else "layer slot"
+    max_logging.log(
+        f"pipeline padding: {num_padding_slots} no-op {slot_name}{'s' if num_padding_slots > 1 else ''} of"
+        f" {num_slots} ({100 * padding / slots:.1f}% of pipeline compute)"
+    )
+
+
+def _validate_qwen3_hybrid_pipeline(config: Any) -> None:
+  """Qwen3-Next / Qwen3.5 pipeline stages must hold whole attention cycles, so that all stages are identical."""
+  cycle = config.inhomogeneous_layer_cycle_interval
+  name = config.decoder_block.value
+  pattern = f"one attention cycle = {cycle - 1} linear-attention layers then 1 full-attention layer"
+  if config.num_layers_per_pipeline_stage % cycle:
+    raise ValueError(
+        f"{name} with pipeline parallelism needs num_layers_per_pipeline_stage ({config.num_layers_per_pipeline_stage})"
+        f" to be a multiple of inhomogeneous_layer_cycle_interval ({cycle}; {pattern}): every stage must start on a"
+        " cycle boundary so that all stages are identical."
+    )
+  if config.pipeline_parallel_layers % cycle:
+    raise ValueError(
+        f"{name} with pipeline parallelism needs pipeline_parallel_layers ({config.pipeline_parallel_layers}) to be a"
+        f" multiple of inhomogeneous_layer_cycle_interval ({cycle}; {pattern})."
+    )
+  remaining = config.num_decoder_layers - config.real_pipeline_parallel_layers
+  if config.scan_layers and remaining % cycle:
+    raise ValueError(
+        f"{name} with pipeline parallelism and scan_layers=True builds the {remaining} layers outside the pipeline"
+        f" (num_decoder_layers minus the pipelined layers) as scanned attention-cycle blocks, so they must be a"
+        f" multiple of inhomogeneous_layer_cycle_interval ({cycle}); use scan_layers=False or change"
+        " pipeline_parallel_layers (real_pipeline_parallel_layers when padding)."
+    )
+  if not config.scan_layers and config.scan_layers_per_stage:
+    raise ValueError(
+        f"{name} with pipeline parallelism and scan_layers=False does not support scan_layers_per_stage=True: the"
+        " layers of a stage alternate between linear and full attention and cannot be stacked into one scan. Use"
+        " scan_layers=True, which scans one block per attention cycle."
+    )
+
+
 def _validate_batch_split(config: Any) -> None:
   """Validates `enable_batch_split=True` invariants and logs fallback compatibility warnings."""
   if not config.enable_batch_split:
@@ -9565,6 +9702,12 @@ class MaxTextConfig(
               f" weight_quantization_calibration_method, got {w_calib!r}."
           )
 
+    if self.real_pipeline_parallel_layers != -1 and self.real_pipeline_parallel_layers <= 0:
+      raise ValueError(
+          "real_pipeline_parallel_layers must be -1 (no pipeline padding) or a positive number of layers, got"
+          f" {self.real_pipeline_parallel_layers}."
+      )
+    pipeline_parallel_layers_given = self.pipeline_parallel_layers != -1
     if self.pipeline_parallel_layers == -1:
       if self.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5):
         moe_layers = self.num_decoder_layers - self.first_num_dense_layers
@@ -9586,6 +9729,12 @@ class MaxTextConfig(
       if self.decoder_block == DecoderBlockType.MUSE_SPARK:
         raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
+      if self.real_pipeline_parallel_layers > 0:
+        _resolve_pipeline_padding(self, num_stages, pipeline_parallel_layers_given)
+      else:
+        self.real_pipeline_parallel_layers = self.pipeline_parallel_layers
+      if self.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+        _validate_qwen3_hybrid_pipeline(self)
       if self.num_pipeline_repeats == -1:
         num_pipeline_repeats, remainder = divmod(
             self.pipeline_parallel_layers,
@@ -9610,9 +9759,10 @@ class MaxTextConfig(
               jax_reduced_compat.jax_supports_reduced_stage_weights()
           ), f"pipeline_unreduced_weight_grads needs jax>={jax_reduced_compat.MIN_JAX_VERSION}, got {jax.__version__}."
         assert self.num_pipeline_repeats > 1, "Pipeline weight prefetching only supports circular pipeline."
-        assert (
-            self.num_layers_per_pipeline_stage == 1
-        ), "Pipeline weight prefetching currently only supports one layer per pipeline stage."
+        assert self.num_layers_per_pipeline_stage == _layers_per_pipeline_unit(self), (
+            "Pipeline weight prefetching currently only supports one layer per pipeline stage (one attention cycle,"
+            " i.e. inhomogeneous_layer_cycle_interval layers, for qwen3_next/qwen3_5 with scan_layers=True)."
+        )
         assert (
             not self.pipeline_delay_activation_forwarding
         ), "Pipeline weight prefetching does not support pipeline delay."
@@ -9695,6 +9845,9 @@ class MaxTextConfig(
           "te_fp8_delayedscaling",
       ):
         self.logical_axis_rules.append(["aqt_amax_history", ("stage",)])
+    else:
+      # Without pipeline parallelism every decoder layer is real; the model is the same whatever the padding.
+      self.real_pipeline_parallel_layers = self.pipeline_parallel_layers
 
     # H. RESOLVE local_sa_* and eval_local_sa_* FLAGS: inherit from global sa_* / eval_sa_* if not explicitly set.
     if self.local_sa_block_q is None:

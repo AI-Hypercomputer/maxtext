@@ -58,6 +58,20 @@ class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
     return jax.tree.map(_stop_gradient, value)
 
 
+class ConfigDerivedVariable(nnx.Variable):  # pylint: disable=abstract-method
+  """A model variable the model sets from its config when it is built, e.g. a pipeline's padding-slot mask.
+
+  Never saved or loaded: checkpoints skip it (`train_state_nnx.split_for_checkpoint` puts it with the ephemeral state)
+  and every restore, full state or weights only, keeps the value the model was built with, so the config is its only
+  source: a weights-only checkpoint without it loads, and a changed config takes effect on resume.
+  """
+
+
+# Model variables that are not weights: transient runtime state, and the variables the model rebuilds from its config.
+# Weight loads (checkpointing, model_creation_utils.from_pretrained) neither request nor free them.
+NON_WEIGHT_VARIABLE_TYPES = (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat, ConfigDerivedVariable)
+
+
 def variable_collection_name(variable_type: type[nnx.Variable]) -> str:
   """Returns the checkpoint collection of a Variable type; UntrainableParam is stored with the regular params."""
   if issubclass(variable_type, UntrainableParam):
