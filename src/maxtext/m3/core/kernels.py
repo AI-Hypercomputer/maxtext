@@ -2238,7 +2238,18 @@ def block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.
   return _block_doubling_unit_lower_inverse_f32(s_mat.astype(jnp.float32), chunk_size)
 
 
-def gdn_chunk_inputs(
+def compute_segment_resets(segment_ids: jax.Array, prev_last_seg: jax.Array | None = None) -> jax.Array:
+  """Returns boolean mask [B, S] that is True where state resets before a packed segment."""
+  seg = segment_ids.astype(jnp.int32)
+  valid = seg != 0
+  if prev_last_seg is None:
+    prev_seg = jnp.concatenate([seg[:, :1], seg[:, :-1]], axis=1)
+    had_valid_before = jnp.cumsum(valid.astype(jnp.int32), axis=1) > valid.astype(jnp.int32)
+    return valid & (seg != prev_seg) & had_valid_before
+  return valid & (seg != jnp.concatenate([prev_last_seg.astype(jnp.int32), seg[:, :-1]], axis=1))
+
+
+def _gdn_chunk_inputs(
     query: jax.Array,
     key: jax.Array,
     value: jax.Array,
@@ -2247,12 +2258,20 @@ def gdn_chunk_inputs(
     chunk_size: int,
     use_qk_l2norm_in_kernel: bool,
     chunk_inverse: str,
-) -> tuple[tuple[jax.Array, ...], tuple[int, int, int, int]]:
-  """Per-chunk terms of the chunked delta rule, chunk axis leading, and the `(B, H, D_k, D_v)` state shape."""
+    segment_ids: jax.Array | None = None,
+    prev_last_seg: jax.Array | None = None,
+) -> tuple[tuple[Any, ...], tuple[int, int, int, int]]:
+  """Shared chunked GDN input builder with optional cross-shard `prev_last_seg` context."""
   if chunk_inverse not in ("solve", "block_doubling"):
     raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
+  if segment_ids is not None and segment_ids.shape != (query.shape[0], query.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={query.shape[:2]}.")
   if use_qk_l2norm_in_kernel:
     query, key = _l2norm_f32(query, dim=-1, eps=1e-6), _l2norm_f32(key, dim=-1, eps=1e-6)
+  if segment_ids is not None:
+    valid_tok = segment_ids != 0
+    query, key, value = (jnp.where(valid_tok[:, :, None, None], x, 0.0) for x in (query, key, value))
+    beta, g = (jnp.where(valid_tok[:, :, None], x, 0.0) for x in (beta, g))
 
   query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
   b, h_k, s, d_k = key.shape
@@ -2261,12 +2280,14 @@ def gdn_chunk_inputs(
   h = value.shape[1]
   if h % h_k != 0:
     raise ValueError(f"Expected value heads ({h}) divisible by key heads ({h_k}).")
-  rep = h // h_k
-  d_v = value.shape[-1]
+  rep, d_v = h // h_k, value.shape[-1]
   pad_size = (chunk_size - s % chunk_size) % chunk_size
+  seg = None if segment_ids is None else segment_ids.astype(jnp.int32)
   if pad_size > 0:
     query, key, value = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size), (0, 0))) for x in (query, key, value))
     beta, g = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size))) for x in (beta, g))
+    if seg is not None:
+      seg = jnp.pad(seg, ((0, 0), (0, pad_size)), constant_values=0)
 
   total_s = s + pad_size
   num_chunks = total_s // chunk_size
@@ -2277,29 +2298,98 @@ def gdn_chunk_inputs(
   g = g.reshape(b, h, num_chunks, chunk_size)
 
   prec = jax.lax.Precision.HIGHEST
-  g_cumsum = jnp.cumsum(g, axis=-1)
-  decay_mask = jnp.tril(jnp.exp(jnp.tril(jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2))))
+  if seg is None:
+    g_cumsum = jnp.cumsum(g, axis=-1)
+    decay_mask = jnp.tril(jnp.exp(jnp.tril(jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2))))
+    strict_decay = jnp.tril(decay_mask, k=-1)
+    seg_scan: tuple[Any, Any, Any] = (None, None, None)
+    from_prev = None
+  else:
+    seg_group = jnp.cumsum(compute_segment_resets(seg, prev_last_seg=prev_last_seg).astype(jnp.int32), axis=1)
+    seg_c, seg_group_c = seg.reshape(b, num_chunks, chunk_size), seg_group.reshape(b, num_chunks, chunk_size)
+    tril_f32 = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=jnp.float32))
+    # Reset g cumsum per contiguous segment run (keeping trailing pad in the run so g==0 preserves end cumsum).
+    same_run_ij = seg_group_c[:, :, :, None] == seg_group_c[:, :, None, :]
+    g_cumsum = jnp.matmul(
+        jnp.expand_dims(g, -2),
+        jnp.swapaxes(jnp.where(same_run_ij, tril_f32, 0.0), -1, -2)[:, None, :, :, :],
+        precision=prec,
+    )[..., 0, :]
+    g_diff = jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2)
+    first_prev = seg_group_c[:, :1, 0] if prev_last_seg is None else jnp.zeros((b, 1), dtype=jnp.int32)
+    prev_chunk_group = jnp.concatenate([first_prev, seg_group_c[:, :-1, -1]], axis=1)
+    from_prev = ((seg_c != 0) & (seg_group_c == prev_chunk_group[:, :, None]))[:, None, :, :]
+    in_last = ((seg_c != 0) & (seg_group_c == seg_group_c[:, :, -1:]))[:, None, :, :]
+    keep_carry = (seg_group_c[:, :, -1] == prev_chunk_group)[:, None, :]
+    seg_scan = (jnp.moveaxis(from_prev, 2, 0), jnp.moveaxis(in_last, 2, 0), jnp.moveaxis(keep_carry, 2, 0))
+    tril_mask = tril_f32.astype(jnp.bool_)
+    same_seg_ij = (
+        (seg_c[:, None, :, :, None] != 0)
+        & (seg_c[:, None, :, None, :] != 0)
+        & (seg_group_c[:, None, :, :, None] == seg_group_c[:, None, :, None, :])
+    )
+    causal_same = same_seg_ij & tril_mask
+    decay_mask = jnp.where(causal_same, jnp.exp(jnp.where(causal_same, g_diff, 0.0)), 0.0)
+    strict_decay = jnp.where(same_seg_ij & jnp.tril(tril_mask, k=-1), decay_mask, 0.0)
+
   kk = jnp.matmul(key, jnp.swapaxes(key, -1, -2), precision=prec)
-  strict_decay = jnp.tril(decay_mask, k=-1)
   if rep == 1:
-    k_beta = key * beta_c
-    s_mat = kk * beta_c * strict_decay
+    k_beta, s_mat = key * beta_c, kk * beta_c * strict_decay
   else:
     beta_grp = beta_c.reshape(b, h_k, rep, num_chunks, chunk_size, 1)
     k_beta = (key[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, d_k)
     s_mat = (kk[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, chunk_size) * strict_decay
-  rhs = jnp.concatenate([v_beta, k_beta * jnp.expand_dims(jnp.exp(g_cumsum), -1)], axis=-1)
+  k_beta_g = (
+      k_beta * jnp.expand_dims(jnp.exp(g_cumsum), -1)
+      if from_prev is None
+      else jnp.where(
+          from_prev[..., None], k_beta * jnp.expand_dims(jnp.exp(jnp.where(from_prev, g_cumsum, 0.0)), -1), 0.0
+      )
+  )
+  rhs = jnp.concatenate([v_beta, k_beta_g], axis=-1)
   if chunk_inverse == "block_doubling":
     solved = jnp.matmul(block_doubling_unit_lower_inverse(s_mat, chunk_size), rhs, precision=prec)
   else:
     i_plus_s = jnp.eye(chunk_size, dtype=jnp.float32) + s_mat
     solved = jax.scipy.linalg.solve_triangular(i_plus_s, rhs, lower=True, unit_diagonal=True)
   v_inv, k_cumdecay = jnp.split(solved, [d_v], axis=-1)
-  xs = tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, v_inv, k_cumdecay, decay_mask, g_cumsum))
+  xs = (*tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, v_inv, k_cumdecay, decay_mask, g_cumsum)), *seg_scan)
   return xs, (b, h, d_k, d_v)
 
 
-def gdn_chunk_scan(xs: tuple[jax.Array, ...], init_state: jax.Array) -> tuple[jax.Array, jax.Array]:
+def gdn_chunk_inputs(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    chunk_size: int,
+    use_qk_l2norm_in_kernel: bool,
+    chunk_inverse: str,
+    segment_ids: jax.Array | None = None,
+) -> tuple[tuple[Any, ...], tuple[int, int, int, int]]:
+  """Per-chunk terms of the chunked delta rule, chunk axis leading, and the `(B, H, D_k, D_v)` state shape."""
+  return _gdn_chunk_inputs(
+      query, key, value, g, beta, chunk_size, use_qk_l2norm_in_kernel, chunk_inverse, segment_ids=segment_ids
+  )
+
+
+def _chunk_boundary_decay(
+    k_i: jax.Array, g_i: jax.Array, in_last_i: jax.Array | None, keep_carry_i: jax.Array | None
+) -> tuple[jax.Array, jax.Array]:
+  """Computes carry-decay and key-decay factors at chunk end, zeroed across segment resets."""
+  if in_last_i is None or keep_carry_i is None:
+    return jnp.expand_dims(jnp.exp(g_i[..., -1:]), -1), k_i * jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
+  decay_last = jnp.where(
+      keep_carry_i[..., None, None], jnp.expand_dims(jnp.exp(jnp.where(keep_carry_i, g_i[..., -1], 0.0)), (-1, -2)), 0.0
+  )
+  k_decay = jnp.where(
+      in_last_i[..., None], k_i * jnp.expand_dims(jnp.exp(jnp.where(in_last_i, g_i[..., -1:] - g_i, 0.0)), -1), 0.0
+  )
+  return decay_last, k_decay
+
+
+def gdn_chunk_scan(xs: tuple[Any, ...], init_state: jax.Array) -> tuple[jax.Array, jax.Array]:
   """Carries the recurrent state over chunks; returns the final state and the `(B, H, S_padded, D_v)` output."""
   prec = jax.lax.Precision.HIGHEST
   b, h, d_k, _ = init_state.shape
@@ -2308,7 +2398,7 @@ def gdn_chunk_scan(xs: tuple[jax.Array, ...], init_state: jax.Array) -> tuple[ja
   rep = h // h_k
 
   def _chunk_step(carry, step_xs):
-    q_in, k_in, v_i, k_cd_i, dm_i, g_i = step_xs
+    q_in, k_in, v_i, k_cd_i, dm_i, g_i, from_prev_i, in_last_i, keep_carry_i = step_xs
     qk = jnp.matmul(q_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
     if rep > 1:
       qk = jnp.broadcast_to(qk[:, :, None, :, :], (b, h_k, rep, chunk_size, chunk_size)).reshape(
@@ -2319,10 +2409,14 @@ def gdn_chunk_scan(xs: tuple[jax.Array, ...], init_state: jax.Array) -> tuple[ja
     else:
       q_i, k_i = q_in, k_in
     v_new = v_i - jnp.matmul(k_cd_i, carry, precision=prec)
-    attn_inter = jnp.matmul(q_i * jnp.expand_dims(jnp.exp(g_i), -1), carry, precision=prec)
+    q_g = (
+        q_i * jnp.expand_dims(jnp.exp(g_i), -1)
+        if from_prev_i is None
+        else jnp.where(from_prev_i[..., None], q_i * jnp.expand_dims(jnp.exp(jnp.where(from_prev_i, g_i, 0.0)), -1), 0.0)
+    )
+    attn_inter = jnp.matmul(q_g, carry, precision=prec)
     core_out = attn_inter + jnp.matmul(qk * dm_i, v_new, precision=prec)
-    decay_last = jnp.expand_dims(jnp.exp(g_i[..., -1:]), -1)
-    k_decay = k_i * jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
+    decay_last, k_decay = _chunk_boundary_decay(k_i, g_i, in_last_i, keep_carry_i)
     return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), core_out
 
   final_state, core_chunks = jax.lax.scan(_chunk_step, init_state, xs)
@@ -2332,9 +2426,9 @@ def gdn_chunk_scan(xs: tuple[jax.Array, ...], init_state: jax.Array) -> tuple[ja
 
 
 @functools.partial(jax.checkpoint, static_argnums=(1,))
-def _gdn_chunk_transfer(xs: tuple[jax.Array, ...], state_shape: tuple[int, int, int, int]) -> tuple[jax.Array, jax.Array]:
+def _gdn_chunk_transfer(xs: tuple[Any, ...], state_shape: tuple[int, int, int, int]) -> tuple[jax.Array, jax.Array]:
   """Computes the affine map `S_out = A @ S_in + B` that a shard's chunks apply to the recurrent state."""
-  _, k_all, v_all, k_cd_all, _, g_all = xs
+  _, k_all, v_all, k_cd_all, _, g_all, _, in_last_all, keep_carry_all = xs
   b, h, d_k, d_v = state_shape
   h_k = k_all.shape[2]
   chunk_size = k_all.shape[3]
@@ -2342,21 +2436,43 @@ def _gdn_chunk_transfer(xs: tuple[jax.Array, ...], state_shape: tuple[int, int, 
   prec = jax.lax.Precision.HIGHEST
 
   def _step(carry, step_xs):
-    k_in, v_i, k_cd_i, g_i = step_xs
+    k_in, v_i, k_cd_i, g_i, in_last_i, keep_carry_i = step_xs
     if rep > 1:
       k_i = jnp.broadcast_to(k_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
     else:
       k_i = k_in
     v_ext = jnp.concatenate([jnp.zeros((*v_i.shape[:-1], d_k), v_i.dtype), v_i], axis=-1)
     v_new = v_ext - jnp.matmul(k_cd_i, carry, precision=prec)
-    decay_last = jnp.expand_dims(jnp.exp(g_i[..., -1:]), -1)
-    k_decay = k_i * jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
+    decay_last, k_decay = _chunk_boundary_decay(k_i, g_i, in_last_i, keep_carry_i)
     return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), None
 
   eye = jnp.broadcast_to(jnp.eye(d_k, dtype=jnp.float32), (b, h, d_k, d_k))
   init = jnp.concatenate([eye, jnp.zeros((b, h, d_k, d_v), jnp.float32)], axis=-1)
-  final, _ = jax.lax.scan(_step, init, (k_all, v_all, k_cd_all, g_all))
+  final, _ = jax.lax.scan(_step, init, (k_all, v_all, k_cd_all, g_all, in_last_all, keep_carry_all))
   return final[..., :d_k], final[..., d_k:]
+
+
+def _length_shard_id(mesh: Any, length_axes: tuple[str, ...]) -> Any:
+  """Linearized shard index along `length_axes` inside `jax.shard_map`."""
+  if len(length_axes) == 1:
+    return jax.lax.axis_index(length_axes[0])
+  shard_id: Any = 0
+  for ax in length_axes:
+    shard_id = shard_id * int(mesh.shape[ax]) + jax.lax.axis_index(ax)
+  return shard_id
+
+
+def _shift_right_array(arr: jax.Array, mesh: Any, length_axes: tuple[str, ...]) -> tuple[jax.Array, Any]:
+  """Shifts `arr` from shard `i - 1` to shard `i` across `length_axes`, zeroing shard `0`."""
+  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+  if len(length_axes) == 1:
+    cp_ax = length_axes[0]
+    perm = [(i, (i + 1) % num_shards) for i in range(num_shards)]
+    recv, shard_id = jax.lax.ppermute(arr, cp_ax, perm), jax.lax.axis_index(cp_ax)
+  else:
+    gathered, shard_id = jax.lax.all_gather(arr, length_axes, axis=0, tiled=False), _length_shard_id(mesh, length_axes)
+    recv = gathered[jnp.maximum(shard_id - 1, 0)]
+  return jnp.where(shard_id == 0, jnp.zeros_like(recv), recv), shard_id
 
 
 def context_parallel_chunk_gated_delta_rule(
@@ -2371,8 +2487,11 @@ def context_parallel_chunk_gated_delta_rule(
     chunk_size: int = 64,
     use_qk_l2norm_in_kernel: bool = True,
     chunk_inverse: str = "block_doubling",
+    segment_ids: jax.Array | None = None,
 ) -> jax.Array:
   """Chunked Gated DeltaNet over a sequence sharded along `length_axes` (zero initial state)."""
+  if segment_ids is not None and segment_ids.shape != (query.shape[0], query.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={query.shape[:2]}.")
   mesh = jax.sharding.get_abstract_mesh()
   init_dtype = value.dtype
   num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
@@ -2383,10 +2502,23 @@ def context_parallel_chunk_gated_delta_rule(
   batch_entry = batch_axes if batch_axes else None
   spec4 = P(batch_entry, length_axes, None, None)
   spec3 = P(batch_entry, length_axes, None)
+  spec_seg = P(batch_entry, length_axes)
   prec = jax.lax.Precision.HIGHEST
 
-  def _per_shard(q_l, k_l, v_l, g_l, beta_l):
-    xs, state_shape = gdn_chunk_inputs(q_l, k_l, v_l, g_l, beta_l, chunk_size, use_qk_l2norm_in_kernel, chunk_inverse)
+  def _per_shard(q_l, k_l, v_l, g_l, beta_l, seg_l=None):
+    prev_last = None if seg_l is None else _shift_right_array(seg_l[:, -1:].astype(jnp.int32), mesh, length_axes)[0]
+    xs, state_shape = _gdn_chunk_inputs(
+        q_l,
+        k_l,
+        v_l,
+        g_l,
+        beta_l,
+        chunk_size,
+        use_qk_l2norm_in_kernel,
+        chunk_inverse,
+        segment_ids=seg_l,
+        prev_last_seg=prev_last,
+    )
     a_loc, b_loc = _gdn_chunk_transfer(xs, state_shape)
     if len(length_axes) == 1:
       cp_ax = length_axes[0]
@@ -2403,15 +2535,11 @@ def context_parallel_chunk_gated_delta_rule(
         a_run = jnp.where(live, a_cmp, a_run)
         b_run = jnp.where(live, b_cmp, b_run)
         step *= 2
-      shift1 = [(i, (i + 1) % num_shards) for i in range(num_shards)]
-      b_ex = jax.lax.ppermute(b_run, cp_ax, shift1)
-      state_in = jnp.where(shard_id == 0, jnp.zeros(state_shape, jnp.float32), b_ex)
+      state_in, _ = _shift_right_array(b_run, mesh, length_axes)
     else:
       a_all = jax.lax.all_gather(a_loc, length_axes, axis=0, tiled=False)
       b_all = jax.lax.all_gather(b_loc, length_axes, axis=0, tiled=False)
-      shard_id = 0
-      for ax in length_axes:
-        shard_id = shard_id * int(mesh.shape[ax]) + jax.lax.axis_index(ax)
+      shard_id = _length_shard_id(mesh, length_axes)
 
       def _fold(state, step_xs):
         a_i, b_i, i = step_xs
@@ -2422,13 +2550,28 @@ def context_parallel_chunk_gated_delta_rule(
     _, core_out = gdn_chunk_scan(xs, state_in)
     return jnp.swapaxes(core_out, 1, 2).astype(init_dtype)
 
-  return jax.shard_map(
-      _per_shard,
-      mesh=mesh,
-      in_specs=(spec4, spec4, spec4, spec3, spec3),
-      out_specs=spec4,
-      check_vma=False,
-  )(query, key, value, g, beta)
+  in_specs = (spec4, spec4, spec4, spec3, spec3) + (() if segment_ids is None else (spec_seg,))
+  args = (query, key, value, g, beta) + (() if segment_ids is None else (segment_ids.astype(jnp.int32),))
+  return jax.shard_map(_per_shard, mesh=mesh, in_specs=in_specs, out_specs=spec4, check_vma=False)(*args)
+
+
+def causal_conv1d_from_window(
+    x_padded: jax.Array, kernel_f32: jax.Array, seg_win: jax.Array, cur_seg: jax.Array, out_dtype: Any
+) -> jax.Array:
+  """Computes depthwise causal 1D conv in float32 over a segment window, resetting across boundaries."""
+  w_len, s = kernel_f32.shape[0], cur_seg.shape[1]
+  run_valid = cur_seg != 0
+  terms = []
+  for k in range(w_len - 1, -1, -1):
+    if k < w_len - 1:
+      run_valid = run_valid & (seg_win[:, k : k + s] == cur_seg)
+    terms.append(jnp.where(run_valid[:, :, None], x_padded[:, k : k + s, :], 0.0) * kernel_f32[k])
+  while len(terms) > 1:
+    nxt = [terms[i] + terms[i + 1] for i in range(0, len(terms) - 1, 2)]
+    if len(terms) % 2 == 1:
+      nxt.append(terms[-1])
+    terms = nxt
+  return terms[0].astype(out_dtype)
 
 
 def context_parallel_causal_conv1d(
@@ -2439,12 +2582,18 @@ def context_parallel_causal_conv1d(
     length_axes: tuple[str, ...],
     sharding: Sharding | None = None,
     dtype: Any = jnp.bfloat16,
+    segment_ids: jax.Array | None = None,
+    precision: jax.lax.Precision | None = None,
 ) -> jax.Array:
-  """Causal depthwise 1D convolution over a sequence sharded along `length_axes` via `ppermute` halo exchange."""
+  """Causal depthwise 1D convolution over a sequence sharded along `length_axes` via halo exchange."""
+  if segment_ids is not None and segment_ids.shape != (x.shape[0], x.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={x.shape[:2]}.")
   mesh = jax.sharding.get_abstract_mesh()
   num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
   kernel_size = kernel.shape[0]
   halo_len = kernel_size - 1
+  if halo_len > 0 and x.shape[1] // num_shards < halo_len:
+    raise ValueError(f"Per-shard sequence length ({x.shape[1] // num_shards}) must be >= kernel_size - 1 ({halo_len}).")
   chan_spec = (sharding or DefaultSharding())("conv1d", (None, None, "conv_channels"), TensorType.WEIGHT)
   channel_axes = tuple(
       ax
@@ -2458,26 +2607,25 @@ def context_parallel_causal_conv1d(
   x_spec = P(batch_entry, length_axes, chan_entry)
   k_spec = P(None, None, chan_entry)
 
-  def _per_shard(x_l: jax.Array, k_l: jax.Array) -> jax.Array:
-    x_l = x_l.astype(dtype)
-    k_l = k_l.astype(dtype)
+  def _per_shard(x_l: jax.Array, k_l: jax.Array, seg_l: jax.Array | None = None) -> jax.Array:
+    x_l, k_l = x_l.astype(dtype), k_l.astype(dtype)
+    if seg_l is not None:
+      seg_l = seg_l.astype(jnp.int32)
+      x_l = jnp.where((seg_l != 0)[:, :, None], x_l, 0)
     if halo_len > 0:
-      tail = x_l[:, -halo_len:, :]
-      if len(length_axes) == 1:
-        cp_ax = length_axes[0]
-        perm = [(i, (i + 1) % num_shards) for i in range(num_shards)]
-        recv_halo = jax.lax.ppermute(tail, cp_ax, perm)
-        shard_id = jax.lax.axis_index(cp_ax)
-      else:
-        all_tails = jax.lax.all_gather(tail, length_axes, axis=0, tiled=False)
-        shard_id = 0
-        for ax in length_axes:
-          shard_id = shard_id * int(mesh.shape[ax]) + jax.lax.axis_index(ax)
-        recv_halo = all_tails[jnp.maximum(shard_id - 1, 0)]
-      left_halo = jnp.where(shard_id == 0, jnp.zeros_like(recv_halo), recv_halo)
+      left_halo, _ = _shift_right_array(x_l[:, -halo_len:, :], mesh, length_axes)
       x_padded = jnp.concatenate([left_halo, x_l], axis=1)
     else:
       x_padded = x_l
+    if seg_l is not None:
+      seg_win = (
+          seg_l
+          if halo_len <= 0
+          else jnp.concatenate([_shift_right_array(seg_l[:, -halo_len:], mesh, length_axes)[0], seg_l], axis=1)
+      )
+      return causal_conv1d_from_window(
+          x_padded.astype(jnp.float32), jnp.squeeze(k_l, axis=1).astype(jnp.float32), seg_win, seg_l, dtype
+      )
     c_loc = x_l.shape[-1]
     return jax.lax.conv_general_dilated(
         lhs=x_padded,
@@ -2486,12 +2634,9 @@ def context_parallel_causal_conv1d(
         padding="VALID",
         dimension_numbers=("NWC", "WIO", "NWC"),
         feature_group_count=c_loc,
+        precision=precision,
     )
 
-  return jax.shard_map(
-      _per_shard,
-      mesh=mesh,
-      in_specs=(x_spec, k_spec),
-      out_specs=x_spec,
-      check_vma=False,
-  )(x, kernel)
+  in_specs = (x_spec, k_spec) + (() if segment_ids is None else (P(batch_entry, length_axes),))
+  args = (x, kernel) + (() if segment_ids is None else (segment_ids.astype(jnp.int32),))
+  return jax.shard_map(_per_shard, mesh=mesh, in_specs=in_specs, out_specs=x_spec, check_vma=False)(*args)

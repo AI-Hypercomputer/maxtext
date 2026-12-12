@@ -885,6 +885,215 @@ class Qwen3_8GDNNumericsTest(_SingleDeviceMeshTestCase):
           # (~1e-7 absolute); the product-form inverse this guards against is off by O(1) here.
           _assert_allclose_to_scale(g_block_doubling, g_solve, atol_scale=1e-4)
 
+  @staticmethod
+  def _seg_cat(bs: int, *runs: tuple[int, int]) -> jax.Array:
+    return jnp.concatenate([jnp.full((bs, n), v, dtype=jnp.int32) for v, n in runs], axis=1)
+
+  def test_chunk_packed_segment_reset_forward_and_grad(self):
+    """Verifies chunked `segment_ids` resets match concatenated unpacked runs in forward, state, and grads."""
+    rng = np.random.default_rng(2029)
+    b, h, d_k, d_v, chunk_size = 2, 4, 16, 24, 16
+    lens = [16, 9, 11]
+    q_p, k_p = (jnp.array(rng.standard_normal((b, sum(lens), h, d_k), dtype=np.float32)) for _ in range(2))
+    v_p = jnp.array(rng.standard_normal((b, sum(lens), h, d_v), dtype=np.float32))
+    g_p = jnp.array(-rng.uniform(0.02, 0.4, size=(b, sum(lens), h)).astype(np.float32))
+    b_p = jnp.array(rng.uniform(0.1, 0.9, size=(b, sum(lens), h)).astype(np.float32))
+    seg_p = self._seg_cat(b, *((idx + 1, l) for idx, l in enumerate(lens)))
+    cot = jnp.array(rng.standard_normal(v_p.shape, dtype=np.float32))
+    rule = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule
+    splits = [int(x) for x in np.cumsum(lens[:-1])]
+
+    def _loss_packed(*a):
+      o, st = rule(*a, chunk_size=chunk_size, output_final_state=True, segment_ids=seg_p)
+      return jnp.sum(o * cot), (o, st)
+
+    def _loss_unpacked(*a):
+      res = [
+          rule(*ds, chunk_size=chunk_size, output_final_state=True)
+          for ds in zip(*(jnp.split(x, splits, axis=1) for x in a))
+      ]
+      o = jnp.concatenate([r[0] for r in res], axis=1)
+      return jnp.sum(o * cot), (o, res[-1][1])
+
+    vg_packed = jax.jit(jax.value_and_grad(_loss_packed, argnums=(0, 1, 2, 3, 4), has_aux=True))
+    (_, (out_want, last_state_want)), g_want_all = jax.jit(
+        jax.value_and_grad(_loss_unpacked, argnums=(0, 1, 2, 3, 4), has_aux=True)
+    )(q_p, k_p, v_p, g_p, b_p)
+    (_, (out_bd, st_bd)), g_got_bd = vg_packed(q_p, k_p, v_p, g_p, b_p)
+    np.testing.assert_allclose(np.array(out_bd), np.array(out_want), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(st_bd), np.array(last_state_want), rtol=1e-5, atol=1e-5)
+    for g_got, g_want in zip(g_got_bd, g_want_all):
+      np.testing.assert_allclose(np.array(g_got), np.array(g_want), rtol=1e-5, atol=1e-5)
+
+    out_solve, st_solve = jax.jit(
+        lambda *a: rule(*a, chunk_size=chunk_size, output_final_state=True, chunk_inverse="solve", segment_ids=seg_p)
+    )(q_p, k_p, v_p, g_p, b_p)
+    np.testing.assert_allclose(np.array(out_solve), np.array(out_want), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(st_solve), np.array(last_state_want), rtol=1e-5, atol=1e-5)
+
+    out_leaked, _ = jax.jit(lambda *a: rule(*a, chunk_size=chunk_size, segment_ids=None))(q_p, k_p, v_p, g_p, b_p)
+    self.assertGreater(float(jnp.max(jnp.abs(out_leaked[:, lens[0] :] - out_want[:, lens[0] :]))), 1e-2)
+    for grad in vg_packed(q_p, k_p, v_p, jnp.full_like(g_p, -5.0), b_p)[1]:
+      self.assertTrue(np.all(np.isfinite(np.array(grad))))
+
+  def test_chunk_packed_padding_and_mixed_decay_numerics(self):
+    """Verifies leading/interior padding with initial_state and steep/weak decay f32 cumsum stability."""
+    rng = np.random.default_rng(2030)
+    b, h, d_k, d_v, chunk_size = 2, 4, 16, 24, 16
+    rule = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule
+    q_lp, k_lp = (
+        jnp.pad(jnp.array(rng.standard_normal((b, 24, h, d_k), dtype=np.float32)), ((0, 0), (3, 0), (0, 0), (0, 0)))
+        for _ in range(2)
+    )
+    v_lp = jnp.pad(jnp.array(rng.standard_normal((b, 24, h, d_v), dtype=np.float32)), ((0, 0), (3, 0), (0, 0), (0, 0)))
+    g_lp = jnp.pad(jnp.array(-rng.uniform(0.02, 0.4, size=(b, 24, h)).astype(np.float32)), ((0, 0), (3, 0), (0, 0)))
+    b_lp = jnp.pad(jnp.array(rng.uniform(0.1, 0.9, size=(b, 24, h)).astype(np.float32)), ((0, 0), (3, 0), (0, 0)))
+    init_st = jnp.array(rng.standard_normal((b, h, d_k, d_v), dtype=np.float32))
+    seg_lp = self._seg_cat(b, (0, 3), (1, 9), (0, 2), (2, 13))
+    cot_lp = jnp.array(rng.standard_normal(v_lp.shape, dtype=np.float32))
+
+    def _run_lp_packed(inp):
+      o, st = rule(*inp[:5], chunk_size=chunk_size, initial_state=inp[5], output_final_state=True, segment_ids=seg_lp)
+      assert st is not None
+      return jnp.sum(o * cot_lp) + jnp.sum(st), (o, st)
+
+    def _run_lp_ref(inp):
+      q_i, k_i, v_i, g_i, b_i, s_i = inp
+      o1, _ = rule(
+          q_i[:, 3:12], k_i[:, 3:12], v_i[:, 3:12], g_i[:, 3:12], b_i[:, 3:12], chunk_size=chunk_size, initial_state=s_i
+      )
+      o2, st2 = rule(
+          q_i[:, 14:], k_i[:, 14:], v_i[:, 14:], g_i[:, 14:], b_i[:, 14:], chunk_size=chunk_size, output_final_state=True
+      )
+      assert st2 is not None
+      o = jnp.concatenate([jnp.zeros((b, 3, h, d_v)), o1, jnp.zeros((b, 2, h, d_v)), o2], axis=1)
+      return jnp.sum(o * cot_lp) + jnp.sum(st2), (o, st2)
+
+    lp_inputs = (q_lp, k_lp, v_lp, g_lp, b_lp, init_st)
+    (_, (op, sp)), gp = jax.jit(jax.value_and_grad(_run_lp_packed, has_aux=True))(lp_inputs)
+    (_, (or_, sr_)), gr_ = jax.jit(jax.value_and_grad(_run_lp_ref, has_aux=True))(lp_inputs)
+    np.testing.assert_allclose(np.array(op), np.array(or_), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(sp), np.array(sr_), rtol=1e-5, atol=1e-5)
+    for g1, g2 in zip(gp, gr_):
+      np.testing.assert_allclose(np.array(g1), np.array(g2), rtol=1e-5, atol=1e-5)
+
+    # Steep seg 1 (-100) + weak seg 2 (-1e-4) + trailing pad [0]*16 in one chunk must not cancel in f32 cumsum.
+    cs_m = 64
+    qm, km, vm = (jnp.array(rng.standard_normal((1, cs_m, 1, 4), dtype=np.float32)) for _ in range(3))
+    bm = jax.nn.sigmoid(jnp.array(rng.standard_normal((1, cs_m, 1), dtype=np.float32)))
+    gm = jnp.concatenate([jnp.full((1, 32, 1), -100.0), jnp.full((1, 32, 1), -1e-4)], axis=1)
+    seg_m = self._seg_cat(1, (1, 32), (2, 16), (0, 16))
+    cot_m = jnp.array(rng.standard_normal((1, 16, 1, 4), dtype=np.float32))
+
+    def _run_mix(inp, inv_m, seg_in, out_sl):
+      o, st = rule(*inp, chunk_size=cs_m, chunk_inverse=inv_m, segment_ids=seg_in, output_final_state=True)
+      assert st is not None
+      return jnp.sum(o[:, out_sl] * cot_m) + jnp.sum(st), (o, st)
+
+    (_, (om_ref, stm_ref)), gm_ref = jax.jit(
+        jax.value_and_grad(lambda x: _run_mix(x, "block_doubling", None, slice(None)), has_aux=True)
+    )((qm[:, 32:48], km[:, 32:48], vm[:, 32:48], gm[:, 32:48], bm[:, 32:48]))
+    for inv_m in ("block_doubling", "solve"):
+      (_, (om_p, stm_p)), gm_p = jax.jit(
+          jax.value_and_grad(lambda x, im=inv_m: _run_mix(x, im, seg_m, slice(32, 48)), has_aux=True)
+      )((qm, km, vm, gm, bm))
+      np.testing.assert_allclose(np.array(om_p[:, 32:48]), np.array(om_ref), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(stm_p), np.array(stm_ref), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(gm_p[3][:, 32:48]), np.array(gm_ref[3]), rtol=1e-5, atol=1e-5)
+
+  def test_context_parallel_packed_conv1d_and_delta_rule(self):
+    """Verifies context-parallel causal conv1d and chunk GDN isolate segments across shards, incl. reused IDs."""
+    devs = jax.devices()
+    if len(devs) < 4:
+      self.skipTest(f"Requires >= 4 JAX devices, got {len(devs)}.")
+    rng = np.random.default_rng(2032)
+    b, c, w_k, s_conv = 2, 8, 4, 32
+    x_c = jnp.array(rng.standard_normal((b, s_conv, c), dtype=np.float32))
+    ker_c = jnp.array(rng.standard_normal((w_k, 1, c), dtype=np.float32))
+    cot_c = jnp.array(rng.standard_normal((b, s_conv, c), dtype=np.float32))
+    # Shards (8 each): [1*10, 2*5, 1*9 (crosses shard1->2 after seg2), 0*4, 1*4 (reused across pad)].
+    seg_conv = self._seg_cat(b, (1, 10), (2, 5), (1, 9), (0, 4), (1, 4))
+
+    def _conv_seg(sl, xi, ki):
+      xp = jnp.pad(xi[:, sl], ((0, 0), (w_k - 1, 0), (0, 0)))
+      return jax.lax.conv_general_dilated(
+          xp,
+          ki,
+          (1,),
+          "VALID",
+          dimension_numbers=("NWC", "WIO", "NWC"),
+          feature_group_count=c,
+          precision=jax.lax.Precision.HIGHEST,
+      )
+
+    def _conv_ref(xi, ki):
+      return jnp.concatenate(
+          [
+              _conv_seg(slice(0, 10), xi, ki),
+              _conv_seg(slice(10, 15), xi, ki),
+              _conv_seg(slice(15, 24), xi, ki),
+              jnp.zeros((b, 4, c), dtype=jnp.float32),
+              _conv_seg(slice(28, 32), xi, ki),
+          ],
+          axis=1,
+      )
+
+    def _vg_aux(fn, cot, argnums, *args):
+      def _loss(*a):
+        o = fn(*a)
+        return jnp.sum(o * cot), o
+
+      return jax.jit(jax.value_and_grad(_loss, argnums=argnums, has_aux=True))(*args)
+
+    (_, out_c_ref), (dx_c_ref, dk_c_ref) = _vg_aux(_conv_ref, cot_c, (0, 1), x_c, ker_c)
+
+    b_g, s_g, h_k, h_v, d_k, d_v, cs_g = 2, 64, 2, 4, 8, 12, 8
+    inputs_g = tuple(
+        jnp.array(arr, dtype=jnp.float32)
+        for arr in (
+            rng.standard_normal((b_g, s_g, h_k, d_k)),
+            rng.standard_normal((b_g, s_g, h_k, d_k)),
+            rng.standard_normal((b_g, s_g, h_v, d_v)),
+            -rng.uniform(0.05, 0.4, size=(b_g, s_g, h_v)),
+            jax.nn.sigmoid(rng.standard_normal((b_g, s_g, h_v))),
+        )
+    )
+    # Shards (16 each): s0=[1*16], s1=[1*8, 2*8], s2=[0*16] (full-pad shard), s3=[1*16] (reused ID across gap).
+    seg_g = self._seg_cat(b_g, (1, 24), (2, 8), (0, 16), (1, 16))
+    cot_g = jnp.array(rng.standard_normal((b_g, s_g, h_v, d_v), dtype=np.float32))
+    rule = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule
+    cp_conv = modeling_qwen3_8_flash_next.m3_kernels.context_parallel_causal_conv1d
+    cp_gdn = modeling_qwen3_8_flash_next.m3_kernels.context_parallel_chunk_gated_delta_rule
+    (_, out_g_ref), grads_g_ref = _vg_aux(
+        lambda *a: rule(*a, chunk_size=cs_g, segment_ids=seg_g)[0], cot_g, (0, 1, 2, 3, 4), *inputs_g
+    )
+
+    for ici, la in (({"context": 4}, ("context",)), ({"context": 2, "expert": 2}, ("context", "expert"))):
+      mesh = m3_sharding.create_mesh(ici=ici, devices=devs[:4])
+      with jax.set_mesh(mesh):
+        kw_c = {"batch_axes": (), "length_axes": la, "dtype": jnp.float32, "precision": jax.lax.Precision.HIGHEST}
+        (_, out_c), (dx_c, dk_c) = _vg_aux(
+            lambda xi, ki, kw=kw_c: cp_conv(xi, ki, segment_ids=seg_conv, **kw), cot_c, (0, 1), x_c, ker_c
+        )
+        out_c_leak = jax.jit(lambda xi, ki, kw=kw_c: cp_conv(xi, ki, segment_ids=None, **kw))(x_c, ker_c)
+        (_, out_g), grads_g = _vg_aux(
+            lambda *a, l=la: cp_gdn(*a, batch_axes=(), length_axes=l, chunk_size=cs_g, segment_ids=seg_g),
+            cot_g,
+            (0, 1, 2, 3, 4),
+            *inputs_g,
+        )
+        out_g_leak = jax.jit(
+            lambda *a, l=la: cp_gdn(*a, batch_axes=(), length_axes=l, chunk_size=cs_g, segment_ids=None)
+        )(*inputs_g)
+      np.testing.assert_allclose(np.array(out_c), np.array(out_c_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
+      np.testing.assert_allclose(np.array(dx_c), np.array(dx_c_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
+      np.testing.assert_allclose(np.array(dk_c), np.array(dk_c_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
+      self.assertGreater(float(jnp.max(jnp.abs(out_c_leak[:, 15:18] - out_c_ref[:, 15:18]))), 1e-2)
+      np.testing.assert_allclose(np.array(out_g), np.array(out_g_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
+      for gg, gr in zip(grads_g, grads_g_ref):
+        np.testing.assert_allclose(np.array(gg), np.array(gr), rtol=1e-5, atol=1e-5, err_msg=str(ici))
+      self.assertGreater(float(jnp.max(jnp.abs(out_g_leak[:, 48:] - out_g_ref[:, 48:]))), 1e-2)
+
 
 # =================================================================================================
 # Qwen Sparse Attention and indexer
