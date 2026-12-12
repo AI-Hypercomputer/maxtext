@@ -50,12 +50,16 @@ MLA with DeepSeek's, so a bug in those would cancel here: `qwen35_model_test` (a
 experts (top-k = E), for the reason ds_ep_parity's docstring gives: top-k with k < E flips on last-bit
 differences.  The MoE half alone (QwenMoeVsPort) is where top-k < E is checked, at router logits with no ties.
 """
+
+import argparse
 import collections
 import contextlib
 import dataclasses
 import functools
 import io
 import math
+import os
+import pathlib
 import tempfile
 import types
 import unittest
@@ -64,11 +68,17 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+try:
+  import yaml
+except ImportError:  # the MaxText yml check skips without it
+  yaml = None
 from jax.sharding import NamedSharding, PartitionSpec as P
 import pytest
 
 from maxtext.experimental.mpmd.jax import ds_ep
 from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
+from maxtext.experimental.mpmd.jax import maxtext_parity as mp
 from maxtext.experimental.mpmd.jax import stage_ad
 from maxtext.experimental.mpmd.jax import testing
 # Functions and constants only: a TestCase imported here would be collected, and run, a second time.
@@ -860,6 +870,303 @@ class QwenRefusals(unittest.TestCase):
           with self.assertRaisesRegex(ValueError, want), contextlib.redirect_stdout(io.StringIO()) as log:
             dsp.main(args + extra)
           self.assertNotIn("warning", log.getvalue())
+
+
+# ---------------------------------------------------------------------- flags
+@pytest.mark.xdist_group(name="ds_ep_qwen_test.short")  # one CI worker, with QwenRefusals (see the note above it)
+@testing.needs_devices(4)
+class QwenFlags(unittest.TestCase):
+  """`--model`: a Qwen3.5-family model by its MaxText name makes its dims the shape flags' defaults."""
+
+  CLI = dict(
+      layers="num_decoder_layers",
+      emb="emb_dim",
+      heads="num_query_heads",
+      kv_heads="num_kv_heads",
+      head_dim="head_dim",
+      moe_mlp="moe_mlp_dim",
+      experts="num_experts",
+      topk="num_experts_per_tok",
+      vocab="vocab_size",
+      gdn_key_heads="gdn_num_key_heads",
+      gdn_value_heads="gdn_num_value_heads",
+      gdn_key_head_dim="gdn_key_head_dim",
+      gdn_value_head_dim="gdn_value_head_dim",
+  )
+
+  def test_model_defaults_are_the_yml(self):
+    """`--model qwen3.8-2.4t-a95b` alone is the yml's model: 92 layers, emb 8192, 64 / 4 heads of 256, a GDN of
+    16 / 128 heads of 128, 512 experts of 2048, top-10, vocab 248320; the MLA flags None.  `model_config` builds
+    the Qwen35Config of those dims, with MaxText's qwen3_5 rest (the 4-layer cycle, partial rotary 0.25, rope
+    10M, a 4-tap conv, 64-token GDN chunks, one shared expert, renormalised top-k) and the yml's rotary embedding:
+    the partial RoPE (MaxText's use_mrope is base.yml's false there), where the Qwen3.5 models take the text
+    mRoPE their ymls set; --qwen-rope overrides it."""
+    a = dsp.make_parser().parse_args(["--model", "qwen3.8-2.4t-a95b"])
+    self.assertEqual({k: getattr(a, k) for k in self.CLI}, {k: QWEN38[f] for k, f in self.CLI.items()})
+    self.assertEqual((a.q_lora, a.kv_lora), (None, None))
+    cfg = dsp.model_config(a)
+    self.assertIsInstance(cfg, Qwen35Config)
+    self.assertTrue(ds_ep.is_qwen(cfg))
+    for f, v in QWEN38.items():
+      self.assertEqual(getattr(cfg, f), v, f)
+    self.assertEqual(cfg.mrope_section, (11, 11, 10))  # qwen3.5's, at head_dim 256 (unread here)
+    self.assertEqual((a.qwen_rope, cfg.use_mrope), ("partial", False))
+    for name, rope in (("qwen3.5-397b-a17b", True), ("qwen3.5-35b-a3b", True)):
+      self.assertIs(dsp.model_config(dsp.make_parser().parse_args(["--model", name])).use_mrope, rope, name)
+    over = dsp.make_parser().parse_args(["--model", "qwen3.8-2.4t-a95b", "--qwen-rope", "mrope"])
+    self.assertIs(dsp.model_config(over).use_mrope, True)
+    self.assertEqual(
+        (cfg.max_target_length, cfg.weight_dtype, cfg.attention_kernel), (4096, jnp.bfloat16, "tokamax_splash")
+    )
+    # every model in the table builds, with an mRoPE split summing to rotary_dim // 2
+    for name in dsp.QWEN_MODELS:
+      c = dsp.model_config(dsp.make_parser().parse_args(["--model", name]))
+      self.assertEqual(sum(c.mrope_section), c.rotary_dim // 2, name)
+      self.assertEqual(c.num_decoder_layers % c.inhomogeneous_layer_cycle_interval, 0, name)
+    c = dsp.model_config(dsp.make_parser().parse_args(["--model", "qwen3.5-397b-a17b"]))
+    q397 = Qwen35Config()  # the class defaults are 397B-A17B's
+    self.assertEqual({f: getattr(c, f) for f in self.CLI.values()}, {f: getattr(q397, f) for f in self.CLI.values()})
+    c = dsp.model_config(dsp.make_parser().parse_args(["--model", "qwen3.5-35b-a3b"]))
+    q35 = qwen35_35b()  # the port's preset of MaxText's yml
+    self.assertEqual({f: getattr(c, f) for f in self.CLI.values()}, {f: getattr(q35, f) for f in self.CLI.values()})
+
+  def test_models_are_maxtexts_ymls(self):
+    """Every QWEN_MODELS entry is MaxText's configs/models/<name>.yml, field for field: a qwen3_5 decoder of the
+    4-layer cycle with one shared expert, and every dim the flags take.  The ymls are MaxText's configs/models/
+    (maxtext_parity.maxtext_models_dir)."""
+    models = mp.maxtext_models_dir()
+    if yaml is None:
+      self.skipTest("no yaml")
+    self.assertTrue(os.path.isfile(os.path.join(models, "deepseek3-671b.yml")), models)
+    root = pathlib.Path(models)
+    keys = dict(
+        layers="base_num_decoder_layers",
+        emb="base_emb_dim",
+        heads="base_num_query_heads",
+        kv_heads="base_num_kv_heads",
+        head_dim="head_dim",
+        moe_mlp="base_moe_mlp_dim",
+        experts="num_experts",
+        topk="num_experts_per_tok",
+        vocab="vocab_size",
+        gdn_key_heads="gdn_num_key_heads",
+        gdn_value_heads="gdn_num_value_heads",
+        gdn_key_head_dim="gdn_key_head_dim",
+        gdn_value_head_dim="gdn_value_head_dim",
+    )
+    for name, dims in dsp.QWEN_MODELS.items():
+      f = root / f"{name}.yml"
+      y = yaml.safe_load(f.read_text())
+      with self.subTest(name):
+        self.assertEqual({k: dims[k] for k in keys}, {k: y[yk] for k, yk in keys.items()})
+        self.assertEqual(
+            (y["decoder_block"], y["inhomogeneous_layer_cycle_interval"], y["shared_experts"]), ("qwen3_5", 4, 1)
+        )
+        # no use_mrope in the yml: base.yml's false, the partial RoPE
+        self.assertEqual(dims["qwen_rope"], "mrope" if y.get("use_mrope", False) else "partial")
+
+  def test_given_flags_win(self):
+    """A shape flag given wins over the model's default (fewer layers and experts at the per-layer dims), and the
+    tiny dims all given build Q_TINY's dims, with qwen3.8's partial RoPE."""
+    a = dsp.make_parser().parse_args(
+        ["--model", "qwen3.8-2.4t-a95b", "--layers", "8", "--experts", "64", "--weight-dtype", "float32"]
+    )
+    self.assertEqual((a.layers, a.experts, a.emb, a.gdn_value_heads, a.topk), (8, 64, 8192, 128, 10))
+    cfg = dsp.model_config(a)
+    self.assertEqual((cfg.num_decoder_layers, cfg.num_experts, cfg.emb_dim, cfg.weight_dtype), (8, 64, 8192, jnp.float32))
+    cfg = dsp.model_config(dsp.make_parser().parse_args(Q_TINY_ARGS))
+    for f, v in Q_TINY.items():
+      if f not in ("max_target_length", "attention_kernel"):
+        self.assertEqual(getattr(cfg, f), v, f)
+    self.assertIs(cfg.use_mrope, False)  # --model qwen3.8's partial RoPE, not Q_TINY's default mRoPE
+
+  def test_no_defaults_leak_between_parses(self):
+    """One parser parses a Qwen --model, another Qwen one, then deepseek3: each parse gets its own model's
+    defaults -- the third exactly what a fresh parser gives with nothing set."""
+    fresh = vars(dsp.make_parser().parse_args([]))
+    ap = dsp.make_parser()
+    self.assertEqual(ap.parse_args(["--model", "qwen3.8-2.4t-a95b"]).emb, 8192)
+    a = ap.parse_args(["--model", "qwen3.5-35b-a3b"])
+    self.assertEqual((a.layers, a.emb, a.experts, a.topk, a.gdn_value_heads), (40, 2048, 256, 8, 32))
+    self.assertEqual(vars(ap.parse_args([])), fresh)
+    self.assertEqual(vars(ap.parse_args(["--model", "deepseek3"])), fresh)
+    self.assertEqual(ap.parse_args(["--model", "qwen3.8-2.4t-a95b"]).emb, 8192)
+
+  def test_parser_reads_its_arguments_once(self):
+    """The model is peeked at, then parsed for real, from one list: a one-shot iterator of arguments keeps every
+    flag (as a plain parser's does); a model in a given namespace picks the defaults; and a parser's own
+    set_defaults, before or after a Qwen parse, still holds for the parses after it."""
+    a = dsp.make_parser().parse_args(iter(["--model", "qwen3.8-2.4t-a95b", "--layers", "8", "--mb", "4"]))
+    self.assertEqual((a.model, a.layers, a.mb, a.emb), ("qwen3.8-2.4t-a95b", 8, 4, 8192))
+    a = dsp.make_parser().parse_args(iter(["--layers", "6"]))
+    self.assertEqual((a.model, a.layers, a.emb), ("deepseek3", 6, 7168))
+    a = dsp.make_parser().parse_args([], namespace=argparse.Namespace(model="qwen3.8-2.4t-a95b"))
+    self.assertEqual((a.layers, a.emb, a.q_lora), (92, 8192, None))
+    ap = dsp.make_parser()
+    ap.parse_args(["--model", "qwen3.8-2.4t-a95b"])
+    ap.set_defaults(mb=4, emb=1024)
+    self.assertEqual((ap.parse_args([]).mb, ap.parse_args([]).emb), (4, 1024))
+    a = ap.parse_args(["--model", "qwen3.8-2.4t-a95b"])
+    self.assertEqual((a.mb, a.emb), (4, 8192))  # the model's dim wins over set_defaults' emb
+    self.assertEqual(ap.parse_args([]).emb, 1024)
+
+  def test_a_namespace_model_yields_to_the_arguments(self):
+    """The model whose defaults a parse takes is argparse's own pick: the arguments' --model, then a given
+    namespace's, then the default.  With another model in the namespace -- Qwen3.8 there and DeepSeek-V3 in the
+    arguments, the reverse, or Qwen3.5-35B there and Qwen3.8 in the arguments -- each parse is its arguments' alone
+    and builds their model, where the namespace's model used to pick the dims (and then refuse flags nobody gave,
+    or build Qwen3.8 at Qwen3.5-35B's dims)."""
+    ds3 = ("deepseek3", 4, 7168, 1536, 512, None, None)
+    q38 = ("qwen3.8-2.4t-a95b", 92, 8192, None, None, 4, "partial")
+    for theirs, dims in (("qwen3.8-2.4t-a95b", ds3), ("deepseek3", q38), ("qwen3.5-35b-a3b", q38)):
+      args = ["--model", dims[0]]
+      with self.subTest(args=args, namespace=theirs):
+        a = dsp.make_parser().parse_args(args, namespace=argparse.Namespace(model=theirs))
+        self.assertEqual((a.model, a.layers, a.emb, a.q_lora, a.kv_lora, a.kv_heads, a.qwen_rope), dims)
+        self.assertEqual(vars(a), vars(dsp.make_parser().parse_args(args)))
+        cfg = dsp.model_config(a)
+        self.assertEqual((ds_ep.is_qwen(cfg), cfg.num_decoder_layers, cfg.emb_dim), (dims is q38, *dims[1:3]))
+    # with no --model among the arguments, the namespace's picks them
+    a = dsp.make_parser().parse_args(["--layers", "8"], namespace=argparse.Namespace(model="qwen3.5-35b-a3b"))
+    self.assertEqual((a.model, a.layers, a.emb, a.kv_heads, a.qwen_rope), ("qwen3.5-35b-a3b", 8, 2048, 2, "mrope"))
+
+  def test_mrope_sections_split_evenly(self):
+    """--qwen-rope mrope at any head dim: the three mRoPE sections are rotary_dim // 2 (rotary_dim = head_dim x
+    Qwen35Config.partial_rotary_factor) split as evenly as it goes, none negative -- (11, 11, 10) at head_dim 256,
+    as qwen3.5's yml -- where the ceil split went (1, 1, -1) at head dims 8 and 10 and (6, 6, 4) at 128."""
+    for head_dim in (8, 10, 16, 32, 64, 128, 256):
+      with self.subTest(head_dim=head_dim):
+        cfg = dsp.model_config(
+            dsp.make_parser().parse_args(
+                ["--model", "qwen3.8-2.4t-a95b", "--qwen-rope", "mrope", "--head-dim", str(head_dim)]
+            )
+        )
+        sec = cfg.mrope_section
+        self.assertEqual(cfg.rotary_dim, int(head_dim * Qwen35Config.partial_rotary_factor))
+        self.assertEqual(sum(sec), cfg.rotary_dim // 2)
+        self.assertGreaterEqual(min(sec), 0)
+        self.assertLessEqual(max(sec) - min(sec), 1)
+        self.assertEqual(list(sec), sorted(sec, reverse=True))
+        if head_dim == 256:
+          self.assertEqual(sec, (11, 11, 10))
+
+  def test_deepseek_unchanged(self):
+    """Under deepseek3 (the default) every flag keeps the default it declares -- those --batch-split decides as
+    split_defaults fills them in (--batch-split-impl lineage, --routing random, --shard-mode auto) --, the new ones
+    are --model and the Qwen-only shape flags (None), and `model_config` is the DeepSeekConfig the flags always
+    made."""
+    ap = dsp.make_parser()
+    declared = vars(
+        dsp.split_defaults(
+            argparse.Namespace(**{act.dest: act.default for act in dsp.make_parser()._actions if act.dest != "help"})
+        )
+    )
+    self.assertEqual(
+        {k: declared[k] for k in ("batch_split_impl", "routing", "shard_mode")},
+        {"batch_split_impl": "lineage", "routing": "random", "shard_mode": "auto"},
+    )
+    a = ap.parse_args([])
+    self.assertEqual(vars(a), declared)
+    new = {
+        "model": "deepseek3",
+        "kv_heads": None,
+        "head_dim": None,
+        "gdn_key_heads": None,
+        "gdn_value_heads": None,
+        "gdn_key_head_dim": None,
+        "gdn_value_head_dim": None,
+    }
+    self.assertEqual({k: vars(a)[k] for k in new}, new)
+    self.assertEqual(
+        (a.layers, a.emb, a.heads, a.q_lora, a.kv_lora, a.moe_mlp, a.experts, a.topk, a.vocab),
+        (4, 7168, 128, 1536, 512, 2048, 128, 8, 32768),
+    )
+    cfg = dsp.model_config(a)
+    self.assertFalse(ds_ep.is_qwen(cfg))
+    self.assertEqual(
+        (
+            cfg.emb_dim,
+            cfg.num_query_heads,
+            cfg.num_kv_heads,
+            cfg.q_lora_rank,
+            cfg.kv_lora_rank,
+            cfg.first_num_dense_layers,
+            cfg.vocab_size,
+        ),
+        (7168, 128, 128, 1536, 512, 0, 32768),
+    )
+
+  def test_batch_split_is_split_layers(self):
+    """--batch-split under a Qwen3.5-family --model runs ds_ep.split_layers (--batch-split-impl native), the
+    family's only batch split -- Lineage builds DeepSeek-V3's layers only -- whatever MaxText is installed: the
+    parser resolves the impl by the model (split_defaults), and with it --routing and --shard-mode as unsplit
+    (random, auto); none of the Lineage-only checks speaks (no Lineage asked for, no backend refused, nothing named
+    as ignored, applied in part or unused but what the flags gave), nothing refused on TPU either (native is
+    refused there for DeepSeek-V3 only: native_split_refusal), and the summary names split_layers.  A StageConfig
+    resolves batch_split_impl None alike, and first, so that its default wi tiling caps a Qwen batch split's dW tm
+    at 256 under split_dw 'acc' (split_acc_wi_tiling); deepseek3 keeps lineage."""
+    ap = dsp.make_parser()
+    cpu = [types.SimpleNamespace(platform="cpu", device_kind="cpu")]
+    for extra in (["--batch-split"], ["--batch-split", "--batch-split-impl", "native"], []):
+      with self.subTest(extra=extra):
+        a = ap.parse_args(Q_TINY_ARGS + ["--gbs", "8", "--float32-gate-logits", "on"] + extra)
+        self.assertEqual((a.batch_split_impl, a.routing, a.shard_mode), ("native", "random", "auto"))
+        self.assertFalse(dsp.uses_lineage(a))
+        self.assertEqual((dsp.lineage_missing(a), dsp.lineage_off_tpu(a, cpu)), (None, None))
+        self.assertEqual((dsp.lineage_ignored(a), dsp.lineage_partial(a), dsp.lineage_unused(a)), ([], [], []))
+        self.assertIsNone(dsp.native_split_refusal(ap.parse_args(Q_TINY_ARGS + ["--platform", "tpu"] + extra)))
+    # Lineage's own flags given where its layers do not run are named, but never an impl the flags did not give
+    cf = ["--lineage-capacity-factor", "5"]
+    for extra, want in (
+        (
+            ["--batch-split"] + cf,
+            ["--lineage-capacity-factor 5: not used by --model " "qwen3.8-2.4t-a95b's batch split, ds_ep.split_layers"],
+        ),
+        (cf, ["--lineage-capacity-factor 5: not used without --batch-split"]),
+        (["--batch-split-impl", "lineage"], ["--batch-split-impl lineage: not used without --batch-split"]),
+        (["--batch-split-impl", "native"], []),
+    ):  # (the model's default: not told apart)
+      with self.subTest(extra=extra):
+        a = ap.parse_args(Q_TINY_ARGS + ["--gbs", "8"] + extra)
+        self.assertEqual([line.split(" (")[0] for line in dsp.lineage_unused(a)], want)
+    self.assertEqual(ap.parse_args(["--batch-split"]).batch_split_impl, "lineage")
+    # a namespace made by hand, without the flags split_defaults fills in: build resolves them by the model too
+    hand = argparse.Namespace(
+        **{
+            k: v
+            for k, v in vars(ap.parse_args(Q_TINY_ARGS + ["--gbs", "8", "--batch-split"])).items()
+            if k not in ("batch_split_impl", "routing", "shard_mode")
+        }
+    )
+    self.assertEqual(dsp.batch_split_impl(hand), "native")
+    p = dsp.build(hand)
+    self.assertFalse(hasattr(hand, "batch_split_impl"))
+    self.assertEqual(
+        (p.scfg.batch_split, p.scfg.batch_split_impl, p.scfg.lineage_split, p.scfg.random_routing, p.scfg.shard_mode),
+        (True, "native", False, True, "auto"),
+    )
+    self.assertIn("batch_split=native (ds_ep.split_layers; each device's 2 rows", p.summary())
+    self.assertNotIn("deprecated", p.summary())
+    self.assertEqual(dsp.provenance(p.scfg)["batch_split_impl"], "native")
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+      out = dsp.main(Q_TINY_ARGS + ["--gbs", "8", "--batch-split", "--dry-run"])
+    self.assertNotIn("warning", log.getvalue())
+    self.assertEqual(out["config"]["batch_split_impl"], "native")
+    self.assertEqual((qtiny(batch_split=True).batch_split_impl, qtiny().batch_split_impl), ("native", "native"))
+    self.assertFalse(qtiny(batch_split=True).lineage_split)
+    # the default wi tiling (none given; qtiny's is TILE) reads the resolved impl: dW tm 256 under split_dw 'acc'
+    cfg = qtiny().model
+    self.assertEqual(
+        [
+            ds_ep.StageConfig(model=cfg, fsdp=1, ep=2, **kw).wi_tiling[6]
+            for kw in ({}, dict(batch_split=True), dict(batch_split=True, split_dw="sum"))
+        ],
+        [512, 256, 512],
+    )
+    self.assertEqual(
+        (tiny().batch_split_impl, tiny(batch_split=True, shard_mode="explicit", random_routing=False).batch_split_impl),
+        ("lineage", "lineage"),
+    )
 
 
 # ---------------------------------------------------------------------- FLOPs
