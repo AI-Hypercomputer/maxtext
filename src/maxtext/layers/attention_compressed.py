@@ -25,6 +25,7 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import Mesh
 from maxtext.utils import max_utils
+from maxtext.utils.sharding import get_logical_axis_rules, logical_to_mesh_axes
 
 from flax import nnx
 
@@ -50,6 +51,7 @@ from maxtext.inference.kvcache import KVQuant
 from maxtext.inference import kvcache
 from maxtext.utils.globals import EPS
 from maxtext.kernels.attention import csa_streamindex
+from maxtext.kernels.gpu import te_dsa
 
 
 class CSAPoolingConfig(enum.IntEnum):
@@ -556,6 +558,25 @@ def compute_hca_padding(
   if pad_q > 0 and pad_kv_total == 0:
     pad_kv_total = block_kv
   return pad_q, pad_kv_total
+
+
+def te_compress(module: Any, hidden_states: Array, segment_ids: Array, coff: int, **te_kwargs) -> Array:
+  """`use_te_dsa`: a compressor's projections, TE pooling, then its RMSNorm and RoPE at document-relative positions.
+
+  `module` is a CSA/HCA compressor or the indexer (they share `kv_proj`, `gate_proj`, `position_bias`, `kv_norm`,
+  `rotary_emb`). Returns `[batch, seq // ratio, dim]` in shard THD order (see `te_dsa.compress`), invalid rows zero.
+  """
+  pooled, positions, valid = te_dsa.compress(
+      module.kv_proj(hidden_states),
+      module.gate_proj(hidden_states),
+      module.position_bias.value,
+      segment_ids,
+      ratio=module.compress_rate,
+      coff=coff,
+      **te_kwargs,
+  )
+  compressed = module.rotary_emb(module.kv_norm(pooled), positions, unsqueeze_dim=None)
+  return jnp.where(valid[..., None], compressed, 0).astype(pooled.dtype)
 
 
 class BaseDeepseekCompressor(nnx.Module):
@@ -1807,6 +1828,12 @@ class CompressedAttention(Attention):
     q = checkpoint_name(q, "query_proj")
     kv, _ = self.compressed_kv_projection(inputs_kv, inputs_positions, model_mode)
 
+    if self.config.use_te_dsa and model_mode == MODEL_MODE_TRAIN:
+      if self.query_pre_attn_scalar and self.query_pre_attn_scalar != 1.0:
+        q = q * self.query_pre_attn_scalar
+      attn_out = self.te_dsa_attention(inputs_kv, q, q_normed, kv, decoder_segment_ids, inputs_positions)
+      return self.project_attention_output(attn_out, inputs_positions), kv_cache
+
     current_kv_cache = kv_cache
 
     # 1. Update the Local (Sliding Window) KV Cache with the uncompressed tokens
@@ -2009,6 +2036,10 @@ class CompressedAttention(Attention):
         compress_ratio=self.compress_ratio,
     )
 
+    return self.project_attention_output(attn_out, inputs_positions), current_kv_cache
+
+  def project_attention_output(self, attn_out: Array, inputs_positions: Array) -> Array:
+    """Reverse RoPE on the attention output, then the grouped output projection."""
     # Reverse RoPE on Values
     attn_out = self._apply_rotary_embedding_v4(attn_out, inputs_positions, unsqueeze_dim=-2, reverse=True)
 
@@ -2024,10 +2055,104 @@ class CompressedAttention(Attention):
     grouped_flat = grouped_out.reshape(b, s, -1)
     # -> [batch, q_length, emb_dim]
     final_out = self.o_b_proj(grouped_flat)
-    final_out = checkpoint_name(final_out, "out_proj")
+    return checkpoint_name(final_out, "out_proj")
 
-    # Return the Tuple expected by the transformer block
-    return final_out, current_kv_cache
+  def te_dsa_attention(
+      self,
+      inputs_kv: Array,
+      q: Array,
+      q_normed: Array,
+      kv: Array,
+      decoder_segment_ids: Optional[Array],
+      inputs_positions: Array,
+  ) -> Array:
+    """`use_te_dsa` training path: TE compressor, indexer scores and sparse attention core (document-local packing).
+
+    Projections, norms, RoPE and the sink stay MaxText; `q` is pre-scaled, so the kernel's softmax scale is 1.
+    Returns the attention output `[batch, seq, heads, head_dim]` before the reverse RoPE.
+    """
+    cfg = self.config
+    batch, seq_len = inputs_kv.shape[:2]
+    if decoder_segment_ids is None:
+      decoder_segment_ids = jnp.ones((batch, seq_len), jnp.int32)
+    te_kwargs = {
+        "max_docs_row": te_dsa.max_docs_per_row(cfg.packing, cfg.max_segments_per_seq, seq_len),
+        "mesh": self.mesh,
+        "batch_axes": logical_to_mesh_axes(("activation_batch",), mesh=self.mesh, rules=get_logical_axis_rules())[0],
+    }
+    kv = checkpoint_name(kv, "kv_proj")[:, :, 0, :]
+    comp_kv, topk = None, None
+    if self.compress_ratio > 4:
+      comp_kv = te_compress(self.hca_compressor, inputs_kv, decoder_segment_ids, 1, **te_kwargs)
+    elif self.compress_ratio == 4:
+      indexer = self.csa_compressor.indexer
+      # As upstream: the indexer (and its loss) does not backpropagate into the main model.
+      index_hidden = jax.lax.stop_gradient(inputs_kv)
+      index_k = te_compress(indexer, index_hidden, decoder_segment_ids, 2, **te_kwargs)
+      index_q = indexer.q_proj(jax.lax.stop_gradient(q_normed)).reshape(
+          (batch, seq_len, indexer.index_n_heads, indexer.index_head_dim)
+      )
+      index_q = indexer.rotary_emb(index_q, inputs_positions, unsqueeze_dim=-2)
+      weights = indexer.weights_proj(index_hidden).astype(jnp.float32) * indexer.weights_scaling
+      topk = te_dsa.indexer_select(
+          index_q,
+          index_k,
+          weights,
+          decoder_segment_ids,
+          ratio=self.compress_ratio,
+          sm_scale=indexer.softmax_scale,
+          topk=indexer.index_topk,
+          **te_kwargs,
+      )
+      topk = checkpoint_name(topk, "indexer_topk_indices")
+      comp_kv = te_compress(self.csa_compressor, inputs_kv, decoder_segment_ids, 2, **te_kwargs)
+      if cfg.indexer_loss_scaling_factor > 0.0:
+        (index_k_rows, comp_rows), _, cols = te_dsa.to_row_windows(
+            [index_k, comp_kv], topk, decoder_segment_ids, ratio=self.compress_ratio, **te_kwargs
+        )
+        if cfg.te_dsa_sparse_kl:
+          target, has_valid = te_dsa.indexer_kl_teacher(
+              q, comp_rows, cols, decoder_segment_ids != 0, precision=cfg.matmul_precision
+          )
+          loss = te_dsa.te_sparse_indexer_kl_loss(
+              index_q,
+              index_k,
+              weights,
+              topk,
+              target,
+              has_valid,
+              decoder_segment_ids,
+              ratio=self.compress_ratio,
+              index_sm_scale=indexer.softmax_scale,
+              scaling_factor=cfg.indexer_loss_scaling_factor,
+              **te_kwargs,
+          )
+        else:
+          loss = te_dsa.sparse_indexer_kl_loss(
+              index_q,
+              index_k_rows,
+              weights,
+              q,
+              comp_rows,
+              cols,
+              decoder_segment_ids != 0,
+              index_sm_scale=indexer.softmax_scale,
+              scaling_factor=cfg.indexer_loss_scaling_factor,
+              precision=cfg.matmul_precision,
+          )
+        self.indexer_loss = indexer_losses(loss)
+    return te_dsa.sparse_attention(
+        q,
+        kv,
+        comp_kv,
+        self.sinks.value,
+        decoder_segment_ids,
+        topk,
+        ratio=self.compress_ratio,
+        window=self.sliding_window_size,
+        indexer_topk=cfg.indexer_topk,
+        **te_kwargs,
+    )
 
   def get_compressed_mask(
       self,
