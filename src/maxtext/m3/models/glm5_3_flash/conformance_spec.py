@@ -199,7 +199,7 @@ def _cached_glm5_full_scale_abstract_model(use_tp: bool, scan_layers: bool, rema
       scan_layers=scan_layers,
       remat_policy=remat_policy,
   )
-  sharding = glm5_3_flash.Glm5Sharding(
+  sharding = modeling_glm5_3_flash.Glm5Sharding(
       use_tp=use_tp,
       ep_size=1,
   )
@@ -233,7 +233,7 @@ def _build_glm5_batch(
   )[:, None]
   segment_ids = (col_idx[None, :] < row_lengths).astype(jnp.int32)
   input_ids = jnp.where(segment_ids != 0, raw_tokens, 0)
-  batch_spec = glm5_3_flash.Glm5Sharding.from_mesh(mesh)(
+  batch_spec = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)(
       "batch_tokens",
       ("batch", "length"),
       m3_sharding.TensorType.ACTIVATION,

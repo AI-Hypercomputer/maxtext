@@ -234,7 +234,7 @@ class Glm5ModelConfig(ModelConfig):
   }
 
   # TODO(m3): Transitional. Once `modeling_glm5_3_flash.py` consumes `Glm5ModelConfig` directly (shared m3 model
-  # interface), delete this converter and the `Glm5Config` dataclass, and move `Glm5Sharding` next to the model.
+  # interface), delete this converter and the `Glm5Config` dataclass.
   def to_glm5_config(self, train_cfg: "TrainingConfig | None" = None) -> "Glm5Config":
     """Converts this frozen Pydantic config into a `Glm5Config` dataclass for `modeling_glm5_3_flash.py`.
 

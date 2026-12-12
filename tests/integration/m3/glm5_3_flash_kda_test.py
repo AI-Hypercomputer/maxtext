@@ -29,11 +29,10 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Sharding
-from maxtext.m3.configs.glm5_3_flash_config import validate_no_packing
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5KdaAttention
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5RMSNormGated
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5ShortConv1d
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import l2norm
 import numpy as np
@@ -669,10 +668,7 @@ class Glm5KdaAttentionTest(parameterized.TestCase):
     _sharded(layer.o_proj.kernel, P("tensor", "fsdp"))
 
   def test_loud_guards(self):
-    """Verifies loud ValueError checks for packing and backend selection."""
-    with self.assertRaisesRegex(ValueError, "FU-D5"):
-      validate_no_packing(np.array([[1, 2]]))
-
+    """Verifies loud ValueError checks for backend selection."""
     err = "kda_implementation must be one of"
     for invalid_val in (["xla"], 123, "unsupported_backend"):
       bad_cfg = self._mini_cfg()

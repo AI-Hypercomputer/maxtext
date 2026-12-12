@@ -350,7 +350,7 @@ class Glm5MoeTest(absltest.TestCase):
     """Verifies sharding metadata and dense einsum reference parity."""
     cfg = self._mini_cfg()
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    shd = glm5_config.Glm5Sharding(use_tp=True)
+    shd = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       moe = modeling_glm5_3_flash.Glm5MoE(cfg, rngs=nnx.Rngs(0), sharding=shd)
     P, NS = jax.sharding.PartitionSpec, jax.sharding.NamedSharding
@@ -400,7 +400,7 @@ class Glm5MoeTest(absltest.TestCase):
       self.skipTest(f"Requires >= 4 JAX devices, got {len(jax.devices())}")
     cfg = dataclasses.replace(self._mini_cfg(), sparse_matmul=False)
     mesh_ep4 = m3_sharding.create_mesh(ici={"expert": 4}, devices=jax.devices()[:4])
-    shd_ep4 = glm5_config.Glm5Sharding.from_mesh(mesh_ep4)
+    shd_ep4 = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_ep4)
 
     # 1. Verify Glm5MoE constructor raises NotImplementedError when sparse_matmul=False
     with self.assertRaisesRegex(NotImplementedError, "expert parallelism"):
@@ -522,7 +522,7 @@ class Glm5MoeTest(absltest.TestCase):
     y_ref, gmod_ref, gx_ref = _step(exp_ref, x)
 
     mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4])
-    shd = glm5_config.Glm5Sharding.from_mesh(mesh)
+    shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
     with jax.sharding.set_mesh(mesh):
       exp_dist = modeling_glm5_3_flash.Glm5Experts(cfg_dense, sharding=shd, rngs=nnx.Rngs(29))
       exp_dist.gate_up_proj.set_value(
@@ -598,7 +598,7 @@ class Glm5MoeTest(absltest.TestCase):
     synthetic_hlo_pass = "%reshape.1 = f32[8,64,32] reshape(%x)"
     _check_no_expert_weight_all_gather(synthetic_hlo_pass, ("8,64,32",))
 
-    shd = glm5_config.Glm5Sharding.from_mesh(mesh)
+    shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
 
     rngs_ref = nnx.Rngs(42)
     moe_ref = modeling_glm5_3_flash.Glm5MoE(cfg, rngs=rngs_ref)
@@ -753,7 +753,9 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     cfg_tok = dataclasses.replace(cfg_ref, sparse_matmul=True)
     exp_ref = modeling_glm5_3_flash.Glm5Experts(cfg_ref, rngs=nnx.Rngs(7))
     with m3_sharding.allow_unsharded_construction():
-      exp_tok = modeling_glm5_3_flash.Glm5Experts(cfg_tok, rngs=nnx.Rngs(7), sharding=glm5_config.Glm5Sharding(ep_size=2))
+      exp_tok = modeling_glm5_3_flash.Glm5Experts(
+          cfg_tok, rngs=nnx.Rngs(7), sharding=modeling_glm5_3_flash.Glm5Sharding(ep_size=2)
+      )
     self._sync_nnx_vars(exp_ref, exp_tok)
 
     # Small token count (6 tokens * top_k=2 -> M=12 < 128) + sentinel -1 unassigned slot (F6, F8).
@@ -790,7 +792,9 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
 
     # Negative control: perturbing gate_up_proj must break output parity.
     with m3_sharding.allow_unsharded_construction():
-      exp_bad = modeling_glm5_3_flash.Glm5Experts(cfg_tok, rngs=nnx.Rngs(7), sharding=glm5_config.Glm5Sharding(ep_size=2))
+      exp_bad = modeling_glm5_3_flash.Glm5Experts(
+          cfg_tok, rngs=nnx.Rngs(7), sharding=modeling_glm5_3_flash.Glm5Sharding(ep_size=2)
+      )
     self._sync_nnx_vars(exp_ref, exp_bad)
     exp_bad.gate_up_proj.set_value(exp_bad.gate_up_proj.get_value() + 2.0)
     self.assertGreater(float(jnp.max(jnp.abs(exp_bad(x, idx, w) - out_ref))), 1e-3)
@@ -832,7 +836,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
 
     # Verify ep_size > 1 still raises NotImplementedError when sparse_matmul=False.
     mesh_ep = m3_sharding.create_mesh(ici={"expert": 4}, devices=devices[:4])
-    shd_ep = glm5_config.Glm5Sharding.from_mesh(mesh_ep)
+    shd_ep = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_ep)
     with self.assertRaisesRegex(NotImplementedError, "expert=1"):
       with jax.sharding.set_mesh(mesh_ep):
         modeling_glm5_3_flash.Glm5MoE(cfg_ref, rngs=nnx.Rngs(19), sharding=shd_ep)
@@ -856,7 +860,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
       for v in ici.values():
         n_dev *= v
       mesh = m3_sharding.create_mesh(ici=ici, devices=devices[:n_dev])
-      shd = glm5_config.Glm5Sharding.from_mesh(mesh)
+      shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
       with jax.sharding.set_mesh(mesh):
         moe_tok = modeling_glm5_3_flash.Glm5MoE(cfg_tok, rngs=nnx.Rngs(19), sharding=shd)
         self._sync_nnx_vars(moe_ref, moe_tok)
@@ -935,7 +939,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
 
     del _nnx_wrappers
     mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4])
-    shd = glm5_config.Glm5Sharding.from_mesh(mesh)
+    shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
     cfg = glm5_config.Glm5Config.mini_config(
         hidden_size=64,
         intermediate_size=128,
@@ -1138,7 +1142,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
 
     # (c) FSDP > 1, EP = 1 with capacity_factor=0.5 preserves zero full-expert weight all-gather & matches dense.
     mesh_fsdp_tp = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=devs[:4])
-    shd_fsdp_tp = glm5_config.Glm5Sharding.from_mesh(mesh_fsdp_tp)
+    shd_fsdp_tp = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_fsdp_tp)
     with jax.sharding.set_mesh(mesh_fsdp_tp):
       exp_ft = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7), sharding=shd_fsdp_tp)
       self._sync_nnx_vars(exp_cap_dense, exp_ft)
@@ -1199,7 +1203,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
 
     ref_y, _, ref_dx = _step(moe_ref, x3d, cot3d)
     mesh_fsdp = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=devs[:4])
-    shd_fsdp = glm5_config.Glm5Sharding.from_mesh(mesh_fsdp)
+    shd_fsdp = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_fsdp)
     with jax.sharding.set_mesh(mesh_fsdp):
       moe_fsdp = modeling_glm5_3_flash.Glm5MoE(cfg_rsort, rngs=nnx.Rngs(17), sharding=shd_fsdp)
       self._sync_nnx_vars(moe_ref, moe_fsdp)

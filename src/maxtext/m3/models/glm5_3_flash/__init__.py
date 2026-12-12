@@ -15,13 +15,9 @@
 """GLM-5.3-Flash training bringup package for MaxText."""
 
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Sharding
 from maxtext.m3.configs.glm5_3_flash_config import MTP_LAYER_INDEX
-from maxtext.m3.configs.glm5_3_flash_config import validate_no_packing
 
 __all__ = [
     "Glm5Config",
-    "Glm5Sharding",
     "MTP_LAYER_INDEX",
-    "validate_no_packing",
 ]

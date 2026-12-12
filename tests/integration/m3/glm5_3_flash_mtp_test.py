@@ -840,7 +840,7 @@ class Glm5MtpTest(parameterized.TestCase):
     """Test 6: Verifies Glm5Mtp creates and runs on FSDP mesh without duplicate axis error."""
     devices = np.array(jax.devices()[:1]).reshape((1, 1, 1, 1))
     mesh = jax.sharding.Mesh(devices, ("data", "fsdp", "tensor", "expert"))
-    sharding = glm5_config.Glm5Sharding.from_mesh(mesh)
+    sharding = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
     cfg, _ = _make_cfg(num_hidden_layers=5, num_nextn_predict_layers=1)
     with jax.sharding.set_mesh(mesh):
       model = modeling_glm5_3_flash.Glm5Model(

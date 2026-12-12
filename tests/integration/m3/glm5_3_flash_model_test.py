@@ -629,7 +629,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     mesh = jax.sharding.Mesh(devices, axis_names=("data", "fsdp", "tensor", "expert"))
     with jax.sharding.set_mesh(mesh):
       m_mesh = modeling_glm5_3_flash.Glm5Model(cfg, mesh=mesh, rngs=nnx.Rngs(0), place_on_devices=True)
-      self.assertIsInstance(m_mesh.sharding, glm5_config.Glm5Sharding)
+      self.assertIsInstance(m_mesh.sharding, modeling_glm5_3_flash.Glm5Sharding)
       self.assertFalse(m_mesh.sharding.use_tp)
       self.assertEqual(
           m_mesh.embed_tokens.embedding.out_sharding,
@@ -639,7 +639,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       out_mesh = m_mesh.forward_with_aux(jnp.array([[5, 6, 7]]))
       self.assertEqual(out_mesh.logits.shape, (1, 3, cfg.vocab_size))
 
-    sh_tp = glm5_config.Glm5Sharding(use_tp=True)
+    sh_tp = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       m_tp = modeling_glm5_3_flash.Glm5Model(cfg, sharding=sh_tp, rngs=nnx.Rngs(0), place_on_devices=True)
       self.assertTrue(m_tp.sharding.use_tp)
@@ -741,7 +741,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     with jax.sharding.set_mesh(mesh_mt):
       m_mt = modeling_glm5_3_flash.Glm5Model(cfg, mesh=mesh_mt, rngs=nnx.Rngs(0), place_on_devices=True)
       self.assertIsNotNone(m_mt.super_block)
-      self.assertIsInstance(m_mt.sharding, glm5_config.Glm5Sharding)
+      self.assertIsInstance(m_mt.sharding, modeling_glm5_3_flash.Glm5Sharding)
       self.assertFalse(m_mt.sharding.use_tp)
       self.assertEqual(m_mt.sharding.tp_axis, "tensor")
       self.assertEqual(m_mt.sharding.ep_axis, "expert")
@@ -786,7 +786,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
     bad_mesh = jax.sharding.Mesh(devices.reshape((1,)), axis_names=("bogus",))
     with self.assertRaises(ValueError):
-      glm5_config.Glm5Sharding.from_mesh(bad_mesh)
+      modeling_glm5_3_flash.Glm5Sharding.from_mesh(bad_mesh)
 
   def test_moe_lb_loss_all_padding_zeros(self):
     """Verifies all-padding decoder_segment_ids produces moe_lb_loss == 0.0 (not NaN) (T31)."""

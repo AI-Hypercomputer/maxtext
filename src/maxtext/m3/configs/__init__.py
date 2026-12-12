@@ -21,7 +21,8 @@ Modules:
     `maxtext.m3.models.model_config.ModelConfig`.
   * `config.py`, `diffusers_config.py` — YAML-driven configs for the diffusion
     pipelines (`maxtext/inference/sample.py`).
-  * `glm5_3_flash_config.py` — GLM-5 runtime config and sharding rules.
+  * `glm5_3_flash_config.py` — GLM-5 runtime config (`Glm5Config`). Its sharding
+    rules (`Glm5Sharding`) live in `models/glm5_3_flash/modeling_glm5_3_flash.py`.
 
 Keep this package free of package-level imports so config types stay cheap to
 import.

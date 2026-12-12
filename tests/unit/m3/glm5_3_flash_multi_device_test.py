@@ -32,10 +32,10 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from maxtext.m3.configs import glm5_3_flash_config as glm5_config
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Sharding
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5KdaAttention
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
 import numpy as np
 import pytest
 

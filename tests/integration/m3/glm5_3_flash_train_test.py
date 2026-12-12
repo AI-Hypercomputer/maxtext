@@ -519,13 +519,12 @@ class Glm5TrainTest(absltest.TestCase):
     """Verifies F16 no-packing enforcement on Glm5Config and validate_no_packing."""
     with self.assertRaises(ValueError):
       _make_train_cfg(remat_policy="none", packing=True)
-
     with self.assertRaises(ValueError):
-      glm5_config.validate_no_packing(np.array([[1, 1, 2, 2]]))
+      modeling_glm5_3_flash.validate_no_packing(np.array([[1, 1, 2, 2]]))
 
-    glm5_config.validate_no_packing(None)
-    glm5_config.validate_no_packing(np.array([[1, 1, 1, 1]]))
-    glm5_config.validate_no_packing(np.array([[0, 0, 1, 1]]))
+    modeling_glm5_3_flash.validate_no_packing(None)
+    modeling_glm5_3_flash.validate_no_packing(np.array([[1, 1, 1, 1]]))
+    modeling_glm5_3_flash.validate_no_packing(np.array([[0, 0, 1, 1]]))
 
   def test_phase2_multi_step_training_and_frozen_params(self):
     """Phase 2: 10 training steps on 7L model verifying loss decrease and active expert training."""
@@ -599,7 +598,7 @@ class Glm5TrainTest(absltest.TestCase):
     """Row 94: Verifies 5-step loss decrease with scan_layers=True and remat under Glm5Sharding mesh."""
     devices = np.array(jax.devices()[:1]).reshape((1, 1, 1, 1))
     mesh = jax.sharding.Mesh(devices, ("data", "fsdp", "tensor", "expert"))
-    _ = glm5_config.Glm5Sharding.from_mesh(mesh)
+    _ = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
 
     cfg = _make_train_cfg(num_hidden_layers=7, scan_layers=True, remat_policy="full")
     with jax.sharding.set_mesh(mesh):

@@ -492,7 +492,7 @@ class Glm5ScanTest(parameterized.TestCase):
 
     # Sharding test: stacked parameters must have PartitionSpec(None, *spec)
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    sh = glm5_config.Glm5Sharding(use_tp=True)
+    sh = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       sharded = modeling_glm5_3_flash.create_stacked_super_block(
           cfg, 2, rngs=nnx.Rngs(0), sharding=sh, place_on_devices=True
@@ -503,7 +503,7 @@ class Glm5ScanTest(parameterized.TestCase):
     """Verifies prepend axis sharding placement and negative error on missing mesh."""
     cfg = self.cfg
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    sh = glm5_config.Glm5Sharding(use_tp=True)
+    sh = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       sharded = modeling_glm5_3_flash.create_stacked_super_block(
           cfg, 2, rngs=nnx.Rngs(0), sharding=sh, place_on_devices=True
@@ -521,7 +521,7 @@ class Glm5ScanTest(parameterized.TestCase):
     """Verifies _slice_state strips the leading stacked axis from out_sharding."""
     cfg = self.cfg
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    sh = glm5_config.Glm5Sharding(use_tp=True)
+    sh = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       sb = modeling_glm5_3_flash.create_stacked_super_block(cfg, 2, rngs=nnx.Rngs(0), sharding=sh, place_on_devices=False)
     _, params, non_params = nnx.split(sb, nnx.Param, ...)
@@ -583,7 +583,7 @@ class Glm5ScanTest(parameterized.TestCase):
     """Verifies create_stacked_super_block works under nnx.eval_shape without device_put."""
     cfg = self.cfg
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    sh = glm5_config.Glm5Sharding(use_tp=True)
+    sh = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       abstract_sb = nnx.eval_shape(
           lambda: modeling_glm5_3_flash.create_stacked_super_block(

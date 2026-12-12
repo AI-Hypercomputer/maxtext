@@ -12,15 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration and logical-axis sharding rules for GLM-5.3-Flash."""
+"""Runtime configuration for GLM-5.3-Flash (`Glm5Config`); the sharding rules live with the model."""
 
 import dataclasses
 import math
 from typing import Any
 
-import jax
 from maxtext.m3.core import remat as m3_core_remat
-from maxtext.m3.core import sharding as m3_sharding
 import numpy as np
 
 
@@ -33,15 +31,6 @@ def default_layer_types(num_hidden_layers: int) -> tuple[str, ...]:
 def default_indexer_types(num_hidden_layers: int) -> tuple[str, ...]:
   """Generates all-'full' indexer types for num_hidden_layers."""
   return ("full",) * num_hidden_layers
-
-
-def validate_no_packing(decoder_segment_ids: Any) -> None:
-  """Host-side only (np.asarray): raises ValueError if decoder_segment_ids has packed segments (> 1)."""
-  if decoder_segment_ids is None:
-    return
-  if bool((np.asarray(decoder_segment_ids) > 1).any()):
-    msg = f"Packed sequences unsupported (FU-D5): {decoder_segment_ids}."
-    raise ValueError(msg)
 
 
 _VALID_DSA_ATTENTION_IMPLEMENTATIONS = frozenset({"dense_mask"})
@@ -340,64 +329,3 @@ class Glm5Config:
       if "indexer_types" not in overrides:
         kwargs["indexer_types"] = default_indexer_types(kwargs["num_hidden_layers"])
     return cls(**kwargs)
-
-
-@dataclasses.dataclass(frozen=True)
-class Glm5Sharding(m3_sharding.Sharding):
-  """Logical-axis sharding rules for GLM-5.3-Flash."""
-
-  fsdp_axis: str = "fsdp"
-  dp_axis: str = "data"
-  ep_axis: str = "expert"
-  tp_axis: str = "tensor"
-  use_tp: bool = False
-  ep_in_batch: bool = False
-  ep_size: int = 1
-
-  @classmethod
-  def from_mesh(cls, mesh: jax.sharding.Mesh) -> "Glm5Sharding":
-    """Constructs Glm5Sharding from a jax.sharding.Mesh inspecting axis names."""
-    axis_names = set(mesh.axis_names)
-    required = {"data", "fsdp", "tensor", "expert"}
-    if not required.issubset(axis_names):
-      raise ValueError(
-          f"Unsupported mesh axis_names {mesh.axis_names}; expected ('data',"
-          f" 'fsdp', 'tensor', 'expert'), missing {required - axis_names}."
-      )
-    for ax in mesh.axis_names:
-      if ax not in required and mesh.shape[ax] > 1:
-        raise NotImplementedError(
-            f"Mesh axis {ax!r} has size {mesh.shape[ax]} > 1, which is not yet" " supported in Glm5Sharding."
-        )
-    use_tp = mesh.shape["tensor"] > 1
-    ep_size = int(mesh.shape["expert"])
-    return cls(use_tp=use_tp, ep_in_batch=ep_size > 1, ep_size=ep_size)
-
-  def map_axis(
-      self,
-      axis: str,
-      tensor_name: str,
-      tensor_type: m3_sharding.TensorType,
-  ) -> m3_sharding.MeshAxes:
-    """Maps a logical axis name to mesh axis names for parameters or activations."""
-    act = tensor_type == m3_sharding.TensorType.ACTIVATION
-    if axis == "batch":
-      if act:
-        if self.ep_in_batch or self.ep_size > 1:
-          return (self.dp_axis, self.fsdp_axis, self.ep_axis)
-        return (self.dp_axis, self.fsdp_axis)
-      return None
-    if axis in {"expert", "experts"}:
-      return None if act else self.ep_axis
-    if axis == "expert_embed":
-      return None if act else self.fsdp_axis
-    if axis in {"embed", "q_lora", "kv_lora"}:
-      if act:
-        return None
-      return (self.fsdp_axis, self.ep_axis) if (self.ep_in_batch or self.ep_size > 1) else self.fsdp_axis
-    if axis in {"vocab", "heads", "kv", "mlp", "expert_mlp"}:
-      return self.tp_axis if self.use_tp else None
-    if axis == "norm" or (axis == "length" and act):
-      return None
-    msg = f"Unknown axis {axis!r} for {tensor_name!r} ({tensor_type})."
-    raise KeyError(msg)

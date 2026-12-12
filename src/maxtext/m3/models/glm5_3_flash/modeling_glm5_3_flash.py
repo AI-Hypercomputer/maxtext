@@ -33,9 +33,80 @@ from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
+import numpy as np
 import optax
 
 # pylint: disable=too-many-positional-arguments,abstract-method,too-many-function-args,no-name-in-module,import-outside-toplevel
+
+
+@dataclasses.dataclass(frozen=True)
+class Glm5Sharding(m3_sharding.Sharding):
+  """Logical-axis sharding rules for GLM-5.3-Flash."""
+
+  fsdp_axis: str = "fsdp"
+  dp_axis: str = "data"
+  ep_axis: str = "expert"
+  tp_axis: str = "tensor"
+  use_tp: bool = False
+  ep_in_batch: bool = False
+  ep_size: int = 1
+
+  @classmethod
+  def from_mesh(cls, mesh: jax.sharding.Mesh) -> "Glm5Sharding":
+    """Constructs Glm5Sharding from a jax.sharding.Mesh inspecting axis names."""
+    axis_names = set(mesh.axis_names)
+    required = {"data", "fsdp", "tensor", "expert"}
+    if not required.issubset(axis_names):
+      raise ValueError(
+          f"Unsupported mesh axis_names {mesh.axis_names}; expected ('data',"
+          f" 'fsdp', 'tensor', 'expert'), missing {required - axis_names}."
+      )
+    for ax in mesh.axis_names:
+      if ax not in required and mesh.shape[ax] > 1:
+        raise NotImplementedError(
+            f"Mesh axis {ax!r} has size {mesh.shape[ax]} > 1, which is not yet" " supported in Glm5Sharding."
+        )
+    use_tp = mesh.shape["tensor"] > 1
+    ep_size = int(mesh.shape["expert"])
+    return cls(use_tp=use_tp, ep_in_batch=ep_size > 1, ep_size=ep_size)
+
+  def map_axis(
+      self,
+      axis: str,
+      tensor_name: str,
+      tensor_type: m3_sharding.TensorType,
+  ) -> m3_sharding.MeshAxes:
+    """Maps a logical axis name to mesh axis names for parameters or activations."""
+    act = tensor_type == m3_sharding.TensorType.ACTIVATION
+    if axis == "batch":
+      if act:
+        if self.ep_in_batch or self.ep_size > 1:
+          return (self.dp_axis, self.fsdp_axis, self.ep_axis)
+        return (self.dp_axis, self.fsdp_axis)
+      return None
+    if axis in {"expert", "experts"}:
+      return None if act else self.ep_axis
+    if axis == "expert_embed":
+      return None if act else self.fsdp_axis
+    if axis in {"embed", "q_lora", "kv_lora"}:
+      if act:
+        return None
+      return (self.fsdp_axis, self.ep_axis) if (self.ep_in_batch or self.ep_size > 1) else self.fsdp_axis
+    if axis in {"vocab", "heads", "kv", "mlp", "expert_mlp"}:
+      return self.tp_axis if self.use_tp else None
+    if axis == "norm" or (axis == "length" and act):
+      return None
+    msg = f"Unknown axis {axis!r} for {tensor_name!r} ({tensor_type})."
+    raise KeyError(msg)
+
+
+def validate_no_packing(decoder_segment_ids: Any) -> None:
+  """Host-side only (np.asarray): raises ValueError if decoder_segment_ids has packed segments (> 1)."""
+  if decoder_segment_ids is None:
+    return
+  if bool((np.asarray(decoder_segment_ids) > 1).any()):
+    msg = f"Packed sequences unsupported (FU-D5): {decoder_segment_ids}."
+    raise ValueError(msg)
 
 
 def _make_lin(dt: DTypeLike, p_dt: DTypeLike, sharding, rngs: nnx.Rngs):
@@ -189,8 +260,8 @@ class Glm5KdaAttention(nnx.Module):
   """Kimi Delta Attention (KDA) layer for GLM-5.3-Flash.
 
   Supports unpacked sequences only (`decoder_segment_ids` entries in `{0, 1}`
-  where `0` is padding and `1` is the single active document, enforced at the
-  config/entry boundary by `validate_no_packing`).
+  where `0` is padding and `1` is the single active document; `Glm5Config`
+  rejects `packing=True`).
 
   `kda_implementation` selects the execution backend with no silent fallback:
   - `"xla"`: Tokamax token-by-token recurrence reference for unit tests.
@@ -974,9 +1045,9 @@ class Glm5Experts(nnx.Module):
     self.sharding = sharding
     self.sparse_matmul = config.sparse_matmul
     self.executor = m3_moe.moe_from_config(config, sharding)
-    self.ep_axis = sharding.ep_axis if isinstance(sharding, glm5_config.Glm5Sharding) else "expert"
+    self.ep_axis = sharding.ep_axis if isinstance(sharding, Glm5Sharding) else "expert"
     if self.executor.kind not in m3_moe.SHARDED_EXECUTOR_KINDS:
-      if isinstance(sharding, glm5_config.Glm5Sharding) and sharding.ep_size > 1:
+      if isinstance(sharding, Glm5Sharding) and sharding.ep_size > 1:
         raise NotImplementedError(
             f"Glm5Experts expert parallelism ({self.ep_axis}={sharding.ep_size} >"
             " 1) requires shard_map EP dispatch (follow-up F34)."
@@ -1006,7 +1077,7 @@ class Glm5Experts(nnx.Module):
       hidden_states: jax.Array,
   ) -> tuple[int, Any, jax.sharding.Mesh | jax.sharding.AbstractMesh | None]:
     """Resolves active/inferred mesh and expert-parallelism size for `hidden_states`."""
-    shd_ep_size = self.sharding.ep_size if isinstance(self.sharding, glm5_config.Glm5Sharding) else 1
+    shd_ep_size = self.sharding.ep_size if isinstance(self.sharding, Glm5Sharding) else 1
     amb_mesh = jax.sharding.get_abstract_mesh()
     inferred_mesh = None
     if amb_mesh.empty:
@@ -1034,7 +1105,7 @@ class Glm5Experts(nnx.Module):
     gu = self.gate_up_proj[...].astype(dt)
     d_w = self.down_proj[...].astype(dt)
     ep_size, active_mesh, inferred_mesh = self._resolve_ep_size_and_mesh(hidden_states)
-    fsdp_ax = self.sharding.fsdp_axis if isinstance(self.sharding, glm5_config.Glm5Sharding) else "fsdp"
+    fsdp_ax = self.sharding.fsdp_axis if isinstance(self.sharding, Glm5Sharding) else "fsdp"
     mesh_fsdp_size = (
         int(active_mesh.shape[fsdp_ax])
         if active_mesh is not None and not active_mesh.empty and fsdp_ax in active_mesh.shape
@@ -1130,7 +1201,7 @@ class Glm5Experts(nnx.Module):
         )
       return out_3d.reshape(orig_shape).astype(dt)
 
-    if isinstance(self.sharding, glm5_config.Glm5Sharding) and self.sharding.ep_size > 1:
+    if isinstance(self.sharding, Glm5Sharding) and self.sharding.ep_size > 1:
       raise NotImplementedError(
           f"Glm5Experts.__call__ with {self.ep_axis} > 1 requires shard_map EP"
           f" dispatch (follow-up F34); got ep_size={self.sharding.ep_size}."
@@ -1250,9 +1321,9 @@ class Glm5MoE(nnx.Module):
       sharding: m3_sharding.Sharding | None = None,
   ):
     self.config = config
-    self.ep_axis = sharding.ep_axis if isinstance(sharding, glm5_config.Glm5Sharding) else "expert"
+    self.ep_axis = sharding.ep_axis if isinstance(sharding, Glm5Sharding) else "expert"
     if not config.sparse_matmul:
-      if isinstance(sharding, glm5_config.Glm5Sharding) and sharding.ep_size > 1:
+      if isinstance(sharding, Glm5Sharding) and sharding.ep_size > 1:
         raise NotImplementedError(
             f"Glm5MoE expert parallelism ({self.ep_axis}={sharding.ep_size} > 1)"
             " requires all-to-all dispatch (planned for G8); single-host bringup"
@@ -2162,7 +2233,7 @@ class Glm5Model(nnx.Module):
     self.config = glm5_config.Glm5Config.from_maxtext_config(config)
     self.mesh = mesh
     if sharding is None and mesh is not None:
-      sharding = glm5_config.Glm5Sharding.from_mesh(mesh)
+      sharding = Glm5Sharding.from_mesh(mesh)
     self.sharding = sharding
     self.remat_policy: Any = None
 
