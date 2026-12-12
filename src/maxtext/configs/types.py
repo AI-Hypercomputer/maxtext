@@ -1050,6 +1050,29 @@ class CompressedAttention(BaseModel):
       False,
       description="Whether to use Pallas TPU kernel for CSA StreamIndex score computation.",
   )
+  use_te_dsa: bool = Field(
+      False,
+      description=(
+          "DeepSeek-V4 training on NVIDIA SM100 GPUs: run the inner math of the compressed attention with the "
+          "TransformerEngine DeepSeek-V4 kernels (`transformer_engine.jax.deepseek`, cuDNN-frontend `cudnn.ops.dsa`):"
+          " the CSA/HCA compressor pooling, the indexer scores (top-k stays `jax.lax.top_k`) and the attention core of "
+          "the CSA (ratio 4), HCA (ratio 128) and sliding-window (ratio 0) layers. Projections, norms, RoPE, the sink "
+          "and the output projection stay MaxText. Packed sequences are document-local (compressed blocks start at "
+          "each document's first token), unlike the XLA path's row-aligned blocks. The indexer loss is computed in XLA "
+          "(see `te_dsa_sparse_kl`) on the selected blocks and requires `indexer_sparse_training=True`. Requires 64 "
+          "query heads per call (no tensor/context/sequence parallelism over heads) and `attention='dot_product'`. "
+          "Training only; prefill and decode use the XLA path."
+      ),
+  )
+  te_dsa_sparse_kl: bool = Field(
+      False,
+      description=(
+          "With `use_te_dsa`: compute the student side of the sparse indexer KL loss with TransformerEngine "
+          "`dsa_indexer_sparse_kl_loss` (native cuDNN backward to the indexer queries, keys and weights, bf16) instead "
+          "of XLA; the teacher stays XLA. Requires `indexer_topk=512` and cuDNN-frontend with "
+          "`indexer_backward_jax(..., clip_log=...)` (#2893; checked at trace time)."
+      ),
+  )
   use_csa_vmap_selection_mask: bool = Field(
       False,
       description=(
@@ -6396,6 +6419,55 @@ def validate_compress_ratios(cfg) -> None:
       raise ValueError(f"compress_ratio must be 0 (disabled) or >= 4, got {val}")
 
 
+def validate_te_dsa(cfg) -> None:
+  """Checks the constraints of `use_te_dsa` (TransformerEngine DeepSeek-V4 kernels)."""
+  if cfg.hardware not in ("gpu", "gpu_multiprocess"):
+    raise ValueError("`use_te_dsa=True` requires NVIDIA GPU hardware.")
+  if cfg.decoder_block != DecoderBlockType.DEEPSEEK4:
+    raise ValueError("`use_te_dsa=True` requires `decoder_block='deepseek4'`.")
+  if cfg.attention != "dot_product":
+    raise ValueError("`use_te_dsa=True` requires `attention='dot_product'`.")
+  if cfg.num_query_heads != 64 or cfg.num_kv_heads != 1 or cfg.head_dim != 512:
+    raise ValueError(
+        "`use_te_dsa=True` requires 64 query heads per attention call, 1 KV head and head_dim 512 (the cuDNN "
+        f"sparse-attention kernel is H64/D512), got num_query_heads={cfg.num_query_heads}, "
+        f"num_kv_heads={cfg.num_kv_heads}, head_dim={cfg.head_dim}. DeepSeek-V4-Pro (128 heads) is not supported."
+    )
+  head_split = {
+      "tensor": cfg.ici_tensor_parallelism * cfg.dcn_tensor_parallelism,
+      "tensor_sequence": cfg.ici_tensor_sequence_parallelism * cfg.dcn_tensor_sequence_parallelism,
+      "context": cfg.ici_context_parallelism * cfg.dcn_context_parallelism,
+      "context_usp_ulysses": cfg.ici_context_usp_ulysses_parallelism * cfg.dcn_context_usp_ulysses_parallelism,
+      "context_autoregressive": cfg.ici_context_autoregressive_parallelism * cfg.dcn_context_autoregressive_parallelism,
+      "sequence": cfg.ici_sequence_parallelism * cfg.dcn_sequence_parallelism,
+      "autoregressive": cfg.ici_autoregressive_parallelism * cfg.dcn_autoregressive_parallelism,
+  }
+  if any(size != 1 for size in head_split.values()):
+    raise ValueError(
+        "`use_te_dsa=True` runs every TE call on whole batch rows with all 64 heads: tensor, context and sequence "
+        f"parallelism must be 1, got {head_split}."
+    )
+  if cfg.sliding_window_size <= 0:
+    raise ValueError("`use_te_dsa=True` requires `sliding_window_size > 0`.")
+  ratios = {r for r in cfg.compress_ratios if r > 0}
+  if ratios - {4, 128}:
+    raise ValueError(f"`use_te_dsa=True` supports compress ratios 0, 4 and 128, got {sorted(ratios)}.")
+  if 4 in ratios:
+    if not cfg.use_indexer:
+      raise ValueError("`use_te_dsa=True` requires `use_indexer=True` for the CSA (ratio 4) layers.")
+    if (cfg.indexer_n_heads, cfg.indexer_head_dim) != (64, 128) or cfg.indexer_topk not in (512, 1024, 2048):
+      raise ValueError(
+          "`use_te_dsa=True` requires indexer_n_heads=64, indexer_head_dim=128, indexer_topk in 512/1024/2048."
+      )
+    if cfg.indexer_loss_scaling_factor > 0.0 and not cfg.indexer_sparse_training:
+      raise ValueError(
+          "`use_te_dsa=True` requires `indexer_sparse_training=True` when the indexer loss is on; the dense warm-up "
+          "stays on the XLA path (`use_te_dsa=False`)."
+      )
+  if cfg.te_dsa_sparse_kl and cfg.indexer_topk != 512:
+    raise ValueError(f"`te_dsa_sparse_kl=True` requires `indexer_topk=512` (TE's sparse KL), got {cfg.indexer_topk}.")
+
+
 def validate_deepseek41(cfg) -> None:
   """Checks the DeepSeek-V4.1 layer layout the decoder relies on (see `maxtext.models.deepseek41`).
 
@@ -9968,6 +10040,10 @@ class MaxTextConfig(
               "DeepSeek4 is only supported with `dot_product` attention or `flash` attention "
               "with `use_tokamax_splash=True`."
           )
+    if self.use_te_dsa:
+      validate_te_dsa(self)
+    elif self.te_dsa_sparse_kl:
+      raise ValueError("`te_dsa_sparse_kl=True` requires `use_te_dsa=True`.")
     if self.te_mhc and self.hardware not in ("gpu", "gpu_multiprocess"):
       raise ValueError("`te_mhc=True` requires NVIDIA GPU hardware.")
     if self.mla_qk_head_chunk_size > 0:

@@ -848,6 +848,8 @@ o_groups: 0 # Output groups for Compressed Attention.
 compress_ratios: [] # Per-layer compression ratios (0, 4, 128, etc).
 compressed_rope_max_timescale: 160_000 # If positive, used for Compressed Sparse/Heavy Attention.
 use_csa_streamindex_kernel: false # Whether to use Pallas TPU kernel for CSA StreamIndex score computation.
+use_te_dsa: false # GPU (SM100) DeepSeek-V4 training: TransformerEngine compressor, indexer and sparse-attention kernels.
+te_dsa_sparse_kl: false
 use_csa_vmap_selection_mask: false # Build the CSA top-k selection mask with a vmapped scatter instead of a broadcast-compare (slower on TPU, where XLA fuses the compare).
 
 # DeepSeek-V4.1 parameters (cross-layer KV / indexer sharing, engram, hyper-connections)
