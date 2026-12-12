@@ -1176,6 +1176,36 @@ class TrainTests(parameterized.TestCase):
     """Scheduled dense Qwen3 sibling of `test_tpu_qwen3_zero1_gradient_accumulation`."""
     self._run_qwen3_zero1_ga(decoder_block)
 
+  @pytest.mark.integration_test
+  @pytest.mark.tpu_only
+  # PR coverage: `test_tpu_qwen3_explicit_sharding_matches_auto[qwen3]` (a tiny Qwen3).
+  @pytest.mark.scheduled_only
+  def test_tpu_qwen3_4b_smoke(self):
+    """Smoke test: the full-size Qwen3-4B pre-trains for a few steps on C4 with finite losses.
+
+    Unlike the tiny models above, the real size also catches compile and HBM failures.
+    """
+    if self.decoupled:
+      train_files = os.path.join(self.dataset_path, "c4", "en", "3.0.1", "c4-train.array_record-00000-of-00008")
+    else:
+      train_files = os.path.join(
+          self.dataset_path, "array-record", "c4", "en", "3.0.1", "c4-train.array_record-00000-of-01024"
+      )
+    losses = self._losses(
+        "qwen3_4b_smoke",
+        ["model_name=qwen3-4b"],
+        [
+            "dataset_type=grain",
+            "grain_file_type=arrayrecord",
+            f"grain_train_files={train_files}",
+            f"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'qwen3-tokenizer')}",
+            "per_device_batch_size=1",
+            "steps=5",
+        ],
+    )
+    self.assertEqual(len(losses), 5)
+    self.assertTrue(np.all(np.isfinite(losses)), losses)
+
   def _gpt_losses(self, run_name, extra_args):
     """Trains a tiny gpt3/gpt-oss model for a few steps and returns its per-step losses."""
     return self._losses(run_name, self._gpt_overrides, extra_args)

@@ -14,6 +14,8 @@
 
 """Integration tests for SFT training (train_sft.py)."""
 
+import json
+import math
 import os
 import shutil
 import tempfile
@@ -85,6 +87,35 @@ class TrainSFTIntegrationTest(unittest.TestCase):
       train_sft.train(self.config, goodput_recorder=None)
     self.assertNotIsInstance(cm.exception, exceptions.StopTraining)
     self.assertIsInstance(cm.exception.__cause__, IndexError)
+
+  @pytest.mark.tpu_only
+  # PR coverage: `LoraE2ENnxIntegrationTest.test_qlora_e2e_qwen3_sft_nf4` (SFT on a tiny Qwen3).
+  @pytest.mark.scheduled_only
+  def test_qwen3_4b_sft_smoke(self):
+    """Smoke test: the full-size Qwen3-4B runs a few SFT steps with finite losses."""
+    metrics_file = os.path.join(self.test_dir, "metrics.txt")
+    config = pyconfig.initialize(
+        ["", os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "sft.yml")],
+        run_name="qwen3_4b_sft_smoke",
+        base_output_directory=self.test_dir,
+        model_name="qwen3-4b",
+        # SFT needs conversations, and the default dataset is downloaded from Hugging Face.
+        dataset_type="synthetic",
+        tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "qwen3-tokenizer"),
+        per_device_batch_size=1,
+        steps=5,
+        metrics_file=metrics_file,
+        enable_checkpointing=False,
+        enable_goodput_recording=False,
+        monitor_goodput=False,
+        enable_tensorboard=False,
+    )
+    trainer, _ = train_sft.train(config, goodput_recorder=None)
+    with open(metrics_file, "rt", encoding="utf8") as f:
+      losses = [json.loads(line)["learning/loss"] for line in f if line.strip()]
+    self.assertEqual(trainer.train_steps, 5)
+    self.assertEqual(len(losses), 5)
+    self.assertTrue(all(math.isfinite(loss) for loss in losses), losses)
 
 
 if __name__ == "__main__":
