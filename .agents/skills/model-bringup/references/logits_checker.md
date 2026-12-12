@@ -93,5 +93,6 @@ If discrepancies persist:
 
 ## 6. Final Session Wrap-up & Handover Document
 Once `mini-model-verification` passes and the full model checkpoints (`scanned` & `unscanned`) are validated:
-1. Finalize `{model_name}_handover.md` in the MaxText root directory using the template in [roadmap.md](roadmap.md).
+1. Finalize `{model_name}_handover.md` in the MaxText root directory using the template in [roadmap.md](roadmap.md), recording all resolved pitfalls in the structured Section 4 (`Bugs & Model-Specific Pitfalls`) table with `Wiki Distillation: PENDING`.
 2. Ensure every completed stage pairs its **quantitative result table**, **exact reproduction command**, and **log/checkpoint/golden artifact paths** alongside the HF architectural findings and resolved pitfalls so all evidence is easy to audit.
+3. Once bring-up wrap-up is complete (including Step 11 FLOPs, benchmarking, and roofline analysis in [performance_and_roofline.md](performance_and_roofline.md) if run), run Step 13 ([wiki_distillation.md](wiki_distillation.md)) before any optional PR cleanup to propose a sanitized wiki diff for human approval and a separate PR/commit.
