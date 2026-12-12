@@ -57,6 +57,7 @@ import functools
 import gc
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -4621,6 +4622,400 @@ class Validation(unittest.TestCase):
       )
 
 
+class FakeCoordinationClient:
+  """The coordination service's key-value store and barrier, as
+  check_plan_agreement uses them, for one process: `published` is what the
+  other processes wrote before this one got to it."""
+
+  def __init__(self, published=()):
+    self.kv, self.calls = dict(published), []
+
+  def key_value_set(self, key, value):
+    self.calls.append(("set", key))
+    self.kv[key] = value
+
+  def wait_at_barrier(self, name, timeout_ms):
+    self.calls.append(("barrier", name))
+
+  def key_value_dir_get(self, prefix):
+    self.calls.append(("dir_get", prefix))
+    return [(k, v) for k, v in sorted(self.kv.items()) if k.startswith(prefix)]
+
+  def blocking_key_value_get(self, key, timeout_ms):
+    self.calls.append(("get", key))
+    return self.kv[key]
+
+
+@testing.needs_devices(4)
+class MultiController(unittest.TestCase):
+  """What a multi-controller run decides before it compiles, checked in one
+  process: the plan agreement (over a fake coordination service), the
+  process sets of --profile-procs / --json-procs, the summary's marks for
+  another process's stages and init_distributed's environment.  Nothing is
+  compiled."""
+
+  def test_plan_agreement(self):
+    """Every process publishes its plan's hash, waits for all the others and
+    compares every hash -- process 0 too -- so all stop together, each naming
+    which processes built which plan.  The hash covers the order and plan,
+    the transport, the placement, the stage meshes' devices, the prefetch
+    pins, the gathers' and reduce-scatters' axes and what main adds to it
+    (every flag)."""
+    from jax._src import distributed
+
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    p = pipe(scfg)
+    h = lambda q: hashlib.sha256(repr(dsp.plan_fingerprint(q)).encode()).hexdigest()
+
+    def agree(q, published, pid):
+      client = FakeCoordinationClient(published)
+      with (
+          mock.patch.object(distributed.global_state, "client", client),
+          mock.patch.object(jax, "process_index", lambda: pid),
+      ):
+        return dsp.check_plan_agreement(q), client
+
+    got, client = agree(p, {"mpmd/plan/0": h(p), "mpmd/plan/2": h(p)}, 1)
+    self.assertEqual(got, h(p))
+    self.assertEqual(client.kv["mpmd/plan/1"], h(p))
+    self.assertEqual(
+        client.calls, [("set", "mpmd/plan/1"), ("barrier", "mpmd_plan_agreement"), ("dir_get", "mpmd/plan/")]
+    )
+    other = pipe(scfg, schedule="gpipe")
+    self.assertNotEqual(h(other), h(p))
+    for pid, rest in ((1, [0, 2]), (0, [1, 2])):
+      with self.subTest(process=pid):
+        with self.assertRaises(RuntimeError) as cm:
+          agree(p, {f"mpmd/plan/{q}": h(other) for q in rest}, pid)
+        msg = str(cm.exception)
+        self.assertIn("the processes built 2 different plans", msg)
+        self.assertIn(f"{h(p)[:12]}: processes [{pid}]", msg)
+        self.assertIn(f"{h(other)[:12]}: processes {rest}", msg)
+    # what the hash sees: the same flags give the same plan; each of these changes it
+    fp = dsp.plan_fingerprint
+    self.assertEqual(fp(pipe(scfg)), fp(p))
+    for what, q in (
+        ("transport", pipe(scfg, transport="ppermute")),
+        ("placement", pipe(scfg, placement="v")),
+        ("stage devices", pipe(scfg, meshes=p.meshes[::-1])),
+        ("prefetch pins", pipe(scfg, prefetch_pin="hn=moe.wi_0")),
+        ("gather axes", pipe(dataclasses.replace(scfg, gather_axes="each"))),
+        ("reduce-scatter axes", pipe(dataclasses.replace(scfg, rs_axes="each"))),
+    ):
+      self.assertNotEqual(fp(q), fp(p), what)
+      if what != "placement":
+        self.assertEqual((q.order, q.rs_at, q.rs_self), (p.order, p.rs_at, p.rs_self), what)  # that alone moved
+    self.assertNotEqual(fp(p, [("steps", 10)]), fp(p, [("steps", 11)]))
+
+  def test_missing_input_stops_every_process(self):
+    """A file only some processes lack -- each checks the files it reads, its
+    stages' chunks, maybe in a directory local to its host -- stops every
+    process, not only those: each lacking one publishes its message, waits for
+    all the others and reads every one, so all of them stop together, saying
+    the same and naming the processes lacking each file.  No process lacking
+    anything: nothing published, nothing to say."""
+    from jax._src import distributed
+
+    chunk, data = "--init-from D: no such file D/chunk1.npz", "--data npy:T: no such file"
+
+    def check(pid, lacks):  # the store after the barrier: every other process's message, then this one's
+      client = FakeCoordinationClient({f"mpmd/inputs/{q}": m for q, m in lacks.items() if m and q != pid})
+      with (
+          mock.patch.object(distributed.global_state, "client", client),
+          mock.patch.object(jax, "process_index", lambda: pid),
+          mock.patch.object(jax, "process_count", lambda: 4),
+      ):
+        return dsp.missing_input_anywhere(lacks[pid]), client
+
+    got, client = check(0, dict.fromkeys(range(4)))
+    self.assertIsNone(got)
+    self.assertEqual(client.calls, [("barrier", "mpmd_inputs"), ("dir_get", "mpmd/inputs/")])
+    lacks = {0: None, 1: data, 2: chunk, 3: chunk}
+    said = set()
+    for pid in range(4):
+      got, client = check(pid, lacks)
+      said.add(got)
+      self.assertEqual(client.calls[0] == ("set", f"mpmd/inputs/{pid}"), lacks[pid] is not None, pid)
+    self.assertEqual(
+        said,
+        {
+            "input files missing on 3 of 4 processes, so every process stops: "
+            f"{data} (process 1); {chunk} (processes 2-3)"
+        },
+    )
+
+  @staticmethod
+  def _program_agreement(prints, stage_procs, what="lowered"):
+    """check_program_agreement as each process of a run sees it: every
+    process's writes to the key-value store first (its barrier stops it
+    there), then each one's check over all of them -> {process: its digests
+    or its RuntimeError}, and the store."""
+    from jax._src import distributed
+
+    p = types.SimpleNamespace(stage_procs=[frozenset(s) for s in stage_procs])
+
+    class Published(Exception):
+      pass
+
+    def run(pid, client):
+      with (
+          mock.patch.object(distributed.global_state, "client", client),
+          mock.patch.object(jax, "process_index", lambda: pid),
+          mock.patch.object(dsp, "_PROGRAM_KEYS", itertools.count()),
+      ):
+        return dsp.check_program_agreement(p, prints[pid], what)
+
+    kv = {}
+    for pid in prints:
+      client = FakeCoordinationClient()
+      client.wait_at_barrier = mock.Mock(side_effect=Published)
+      try:
+        run(pid, client)
+      except Published:
+        pass
+      kv.update(client.kv)
+    out = {}
+    for pid in prints:
+      try:
+        out[pid] = run(pid, FakeCoordinationClient(kv))
+      except RuntimeError as e:
+        out[pid] = e
+    return out, kv
+
+  def test_program_agreement(self):
+    """Before the first launch every process publishes a digest of its
+    programs per stage, and its prints; after a barrier all compare every
+    stage's digests, so where two processes of a stage lowered a program
+    differently -- what halts the TPU runtime at that program's first launch
+    -- all of them stop together, each naming the program, its two prints
+    (with the counts that tell how they differ) and the processes holding
+    each.  A boundary copy's program (stage (0, 1)) is compared over both
+    stages' processes; a process that lowered nothing for its stage is
+    named too."""
+
+    def lw(sha, consts=336):
+      return {"sha": sha, "bytes": 1000 + consts, "consts": consts, "funcs": 17}
+
+    def prints(stage, fb="aaaa", fb_consts=336):
+      own = (
+          [("jit_fwd_c0", 0, "f0f0", lw("f0f0")), ("jit_bwd_c0", 0, "b0b0", lw("b0b0"))]
+          if stage == 0
+          else [("jit_fb_c1", 1, fb, lw(fb, fb_consts)), ("jit_update_s1", 1, "u1u1", lw("u1u1"))]
+      )
+      return own + [("xfer_s0_to_s1", (0, 1), "x01x", lw("x01x"))]
+
+    procs = [{0, 1}, {2, 3}]
+    same = {q: prints(0 if q < 2 else 1) for q in range(4)}
+    out, kv = self._program_agreement(same, procs)
+    self.assertEqual(sorted(out[0]), ["0", "0-1", "1"])
+    self.assertTrue(all(out[q] == out[0] for q in range(4)), out)
+    self.assertEqual(json.loads(kv["mpmd/programs/lowered/0/prints/2"])[0], ["jit_fb_c1", "1", "aaaa", lw("aaaa")])
+    # process 3 lowered one table copy more into jit_fb_c1
+    out, _ = self._program_agreement({**same, 3: prints(1, fb="bbbb", fb_consts=337)}, procs)
+    msgs = {q: str(out[q]) for q in range(4)}
+    self.assertTrue(all(isinstance(out[q], RuntimeError) for q in range(4)), out)
+    self.assertEqual(len(set(msgs.values())), 1)  # every process stops, saying the same
+    msg = msgs[0]
+    self.assertIn("the processes hold different lowered programs", msg)
+    self.assertIn("stage 1: 2 program sets (", msg)
+    self.assertNotIn("stage 0", msg)
+    self.assertIn(
+        "  jit_fb_c1: aaaa (1336 bytes, 336 constants, 17 funcs) on processes 2; "
+        "bbbb (1337 bytes, 337 constants, 17 funcs) on processes 3",
+        msg,
+    )
+    self.assertNotIn("jit_update_s1", msg)
+    # process 1 lowered no stage-0 program
+    out, _ = self._program_agreement({**same, 1: [x for x in prints(0) if x[1] != 0]}, procs)
+    self.assertIn("stage 0: 1 program set (", str(out[0]))
+    self.assertIn("none from processes 1)", str(out[0]))
+    # the executables' prints carry no stats
+    exe = {q: [(n, s, fp + "e", None) for n, s, fp, _ in same[q]] for q in range(4)}
+    exe[0] = [(n, s, "zzzz" if n == "jit_fwd_c0" else fp, None) for n, s, fp, _ in exe[0]]
+    out, _ = self._program_agreement(exe, procs, "executables")
+    self.assertIn("  jit_fwd_c0: zzzz on processes 0; f0f0e on processes 1", str(out[2]))
+    self.assertEqual(dsp._ranges([0, 1, 2, 5, 7, 8]), "0-2,5,7-8")
+
+  def test_executable_print(self):
+    """executable_print: the sha256 of a TPU executable's fingerprint (what
+    jaxlib seeds the program's launch ids with); None off TPU, where a CPU
+    fingerprint is not even stable, for none, and where the backend refuses."""
+
+    def compiled(platform, fp=b"abc", fail=False):
+      def exe():
+        if fail:
+          raise RuntimeError("UNIMPLEMENTED")
+        return types.SimpleNamespace(local_devices=lambda: [types.SimpleNamespace(platform=platform)], fingerprint=fp)
+
+      return types.SimpleNamespace(runtime_executable=exe)
+
+    self.assertEqual(dsp.executable_print(compiled("tpu")), hashlib.sha256(b"abc").hexdigest()[:16])
+    self.assertIsNone(dsp.executable_print(compiled("cpu")))
+    self.assertIsNone(dsp.executable_print(compiled("tpu", fp=None)))
+    self.assertIsNone(dsp.executable_print(compiled("tpu", fail=True)))
+    self.assertIsNone(dsp.executable_print(jax.jit(lambda x: x + 1).lower(jnp.zeros(4)).compile()))
+
+  def test_process_sets(self):
+    """--profile-procs / --json-procs: leaders (each stage's first process),
+    all, or a comma list of process ids; anything else, or a process the run
+    does not have, stops every process (SystemExit) before anything compiles."""
+    p = pipe(tiny(layers=4, fsdp=1, ep=2))
+    self.assertEqual([dsp.proc_set(spec, p) for spec in ("leaders", "all", "0")], [{0}] * 3)
+    with (
+        mock.patch.object(jax, "process_count", lambda: 4),
+        mock.patch.object(p, "stage_procs", [frozenset({1, 0}), frozenset({3, 2})]),
+    ):
+      self.assertEqual(dsp.proc_set("leaders", p), {0, 2})
+      self.assertEqual(dsp.proc_set("all", p), {0, 1, 2, 3})
+      self.assertEqual(dsp.proc_set("3,1", p, "--json-procs"), {1, 3})
+      for bad, msg in (
+          ("2,4", r"--json-procs: no process \[4\] \(there are 4\)"),
+          ("1,x", "--json-procs: leaders, all or a comma list"),
+          ("", "comma list"),
+      ):
+        with self.subTest(spec=bad), self.assertRaisesRegex(SystemExit, msg):
+          dsp.proc_set(bad, p, "--json-procs")
+
+  def test_profile_chips_default_is_left_to_profiling(self):
+    """--profile-chips unset is profiling.CHIPS (one TPU a traced process:
+    one a slice under --layout slices); fewer than one chip stops at
+    argparse."""
+    self.assertIsNone(dsp.make_parser().parse_args([]).profile_chips)
+    self.assertEqual(dsp.make_parser().parse_args(["--profile-chips", "2"]).profile_chips, 2)
+    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+      dsp.make_parser().parse_args(["--profile-chips", "0"])
+
+  def test_summary_marks_other_processes_stages(self):
+    """A process resolves the collective flavours of its own stages; another
+    process's stage it never probes (they are libtpu's rule from the
+    devices), and the summary marks those '*'.  In one process: no mark (one
+    controller holds every stage: `local` is not looked at)."""
+    p = pipe(tiny_xla(layers=4, fsdp=1, ep=2, ep_collectives="auto"))
+    self.assertNotIn("*", p.summary())
+    with mock.patch.object(p, "local", frozenset({0})):
+      self.assertNotIn("*", p.summary())
+      with mock.patch.object(p, "multi", True):  # a process of a multi-controller run holding stage 0
+        head = p.summary().splitlines()[0]
+    self.assertEqual(
+        head,
+        "EP collectives per stage: ['ppermute', 'ppermute*']; FSDP collectives per stage: "
+        "['ppermute', 'ppermute*'] (* another process's stage: inferred)",
+    )
+
+  def test_distributed_environment(self):
+    """init_distributed before jax.distributed.initialize: MPMD_COORD_PORT
+    becomes jax's coordinator port unless JAX_COORDINATOR_PORT is set (then
+    with a warning), the cross-host copy flags come from the environment --
+    booleans in jax's own spellings, anything else refused -- and the
+    processes wait 30 minutes for each other by default."""
+    read = (
+        "MPMD_COORD_PORT",
+        "MPMD_INIT_TIMEOUT",
+        "JAX_COORDINATOR_PORT",
+        "JAX_NUM_PROCESSES",
+        "JAX_PROCESS_ID",
+        "JAX_CROSS_HOST_TRANSFER_SOCKET_ADDRESS",
+        "JAX_CROSS_HOST_TRANSPORT_ADDRESSES",
+        "JAX_FORCE_DCN_CROSS_HOST_TRANSFERS",
+        "JAX_CROSS_HOST_TRANSFER_TRANSFER_SIZE",
+        "JAX_CROSS_HOST_TRANSFER_TIMEOUT_SECONDS",
+    )
+
+    def run(**env):
+      calls, out = [], io.StringIO()
+      with (
+          mock.patch.dict(os.environ, env),
+          mock.patch.object(jax.distributed, "initialize", lambda **kw: calls.append(("initialize", kw))),
+          mock.patch.object(jax.config, "update", lambda name, v: calls.append((name, v))),
+          contextlib.redirect_stdout(out),
+      ):
+        for k in set(read) - set(env):  # only what the case sets (patch.dict restores the rest)
+          os.environ.pop(k, None)
+        dsp.init_distributed()
+        return calls, os.environ.get("JAX_COORDINATOR_PORT"), out.getvalue()
+
+    calls, port, out = run(
+        MPMD_COORD_PORT="8478",
+        JAX_FORCE_DCN_CROSS_HOST_TRANSFERS="Yes",
+        JAX_CROSS_HOST_TRANSFER_TIMEOUT_SECONDS="60",
+        JAX_NUM_PROCESSES="4",
+        JAX_PROCESS_ID="2",
+    )
+    self.assertEqual((port, out), ("8478", ""))
+    self.assertEqual(
+        calls,
+        [
+            ("jax_force_dcn_cross_host_transfers", True),
+            ("jax_cross_host_transfer_timeout_seconds", 60),
+            ("initialize", dict(num_processes=4, process_id=2, initialization_timeout=1800)),
+        ],
+    )
+    calls, port, out = run(MPMD_COORD_PORT="8478", JAX_COORDINATOR_PORT="1234", JAX_FORCE_DCN_CROSS_HOST_TRANSFERS="off")
+    self.assertEqual((port, calls[0]), ("1234", ("jax_force_dcn_cross_host_transfers", False)))
+    self.assertEqual(
+        out,
+        "init_distributed: warning: JAX_COORDINATOR_PORT=1234 takes the place of this step's "
+        "MPMD_COORD_PORT=8478: runs on one port can join each other's coordinator\n",
+    )
+    self.assertEqual(run(MPMD_COORD_PORT="8478", JAX_COORDINATOR_PORT="8478")[1:], ("8478", ""))
+    with self.assertRaisesRegex(ValueError, "JAX_FORCE_DCN_CROSS_HOST_TRANSFERS='maybe'"):
+      run(JAX_FORCE_DCN_CROSS_HOST_TRANSFERS="maybe")
+
+  def test_multislice_coordinator(self):
+    """On several slices, what jax.distributed's own cluster detection makes of init_distributed's
+    environment (jax/_src/clusters/cloud_tpu_cluster.py, as on a GKE pod): the coordinator is
+    MEGASCALE_COORDINATOR_ADDRESS's host (its port dropped) at MPMD_COORD_PORT, so the processes of one
+    agent step meet at a port of their own on every slice, and the processes are numbered slice x hosts
+    per slice + worker of slices x hosts: process 7 of 8 for worker 3 of slice 1's 4 hosts, the id the
+    launchers derive from the same environment to name the job's host logs."""
+    from jax._src import clusters
+    from jax._src.clusters import cloud_tpu_cluster as ctc
+    # a GKE pod's (TPU_SKIP_MDS_QUERY keeps jax's GCE TPU VM detection, tried first, off the metadata server)
+    env = dict(
+        MPMD_COORD_PORT="8503",
+        MEGASCALE_COORDINATOR_ADDRESS="job-slice-job-0-0.job:8080",
+        MEGASCALE_NUM_SLICES="2",
+        MEGASCALE_SLICE_ID="1",
+        TPU_WORKER_ID="3",
+        TPU_SKIP_MDS_QUERY="true",
+        TPU_WORKER_HOSTNAMES=",".join(f"job-slice-job-1-{w}.job" for w in range(4)),
+    )
+    seen = []
+
+    def no_metadata(*a):
+      raise AssertionError(f"asked the metadata server for {a}")
+
+    def initialize(**kw):  # jax.distributed.initialize up to the point it would connect
+      seen.append(
+          clusters.ClusterEnv.auto_detect_unset_distributed_params(
+              None, kw.get("num_processes"), kw.get("process_id"), None, None, kw["initialization_timeout"]
+          )
+      )
+
+    keep = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("JAX_", "MEGASCALE_", "TPU_", "MAXTEXT_MPMD_", "MPMD_", "SLURM_", "OMPI_"))
+        and k not in ("KUBERNETES_SERVICE_HOST", "JOB_COMPLETION_INDEX")
+    }
+    waited = []
+    with (
+        mock.patch.dict(os.environ, {**keep, **env}, clear=True),
+        mock.patch.object(jax.distributed, "initialize", initialize),
+        mock.patch.object(ctc, "running_in_cloud_tpu_vm", True),
+        mock.patch.object(ctc, "get_metadata", no_metadata),
+        mock.patch.object(
+            ctc.BaseTpuCluster,
+            "wait_for_coordinator",
+            classmethod(lambda cls, address, timeout: waited.append((address, timeout))),
+        ),
+    ):
+      dsp.init_distributed()
+    self.assertEqual(seen, [("job-slice-job-0-0.job:8503", 8, 7, None)])
+    self.assertEqual(waited, [("job-slice-job-0-0.job", 1800)])
+
+
+@pytest.mark.xdist_group(name="ds_ep_test.options")  # one CI worker, with Validation (see Kernels)
 @testing.needs_devices(4)
 class Tilings(unittest.TestCase):
   """megablox tilings: tk never exceeds the k it tiles unless asked to."""

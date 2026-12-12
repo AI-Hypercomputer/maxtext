@@ -34,17 +34,25 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import glob
+import http.server
 import importlib.util
 import io
 import json
 import os
 import re
+import shlex
+import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
+import uuid
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +72,7 @@ ROOT = testing.import_root()
 HAVE_LIBTPU = importlib.util.find_spec("libtpu") is not None
 G = 2**30
 MPMD = "--xla_max_concurrent_async_collective_permutes=64"  # added to any set; ds_ep_aot warns without it
+needs_bash = unittest.skipUnless(shutil.which("bash") and shutil.which("timeout"), "needs bash and timeout")
 # CI deals ungrouped tests to its xdist workers one at a time, and a worker that turns to another module's test
 # first clears jax's caches and collects garbage (tests/conftest.py, about a second on CI's workers): the short tests
 # here outside a class with a setUpClass paid that nearly one a test.  One worker takes the module's tests, one after
@@ -1201,6 +1210,1072 @@ class StageExtent(unittest.TestCase):
     )
     v6e = [dev(y // 2 * 2 + x // 2, x, y, 0) for y in range(4) for x in range(4)]
     self.assertEqual(ds_ep_aot.stage_extent(mesh(v6e[:8]), v6e), "hosts 0..1 (2), chips x 0..3 y 0..1")
+
+
+# ------------------------------------------------------------------- launchers
+# The launchers, their flag sets and gpu.xla_flags: files of the package, in its directory (the tests are in a
+# directory of their own).
+PKG_DIR = testing.package_dir()
+LAUNCHERS = ("ds_ep_run.sh", "ds_ep_aot.sh", "ds_ep_multihost.sh")
+FLAG_SETS = ("tpu7x", "v5p", "v5p_fsdp_extra")
+PIPELINE = "maxtext.experimental.mpmd.jax.ds_ep_pipeline"
+# The interpreter arguments each launcher puts before the caller's; ds_ep_multihost.sh's --json takes the record's path,
+# ds_ep_aot.sh's -P keeps the caller's directory, where it runs, off sys.path.
+PREFIX = {
+    "ds_ep_run.sh": ["-m", PIPELINE],
+    "ds_ep_aot.sh": ["-P", "-m", "maxtext.experimental.mpmd.jax.ds_ep_aot"],
+    "ds_ep_multihost.sh": ["-u", "-m", PIPELINE, "--distributed", "--json"],
+}
+# The default set, tpu7x: the 30 flags main's launchers read from the SPMD pipeline baseline's DEFAULT_LIBTPU_INIT_ARGS
+# line, in its order (their default LIBTPU_INIT_ARGS is these, the MPMD flag and an empty EXTRA_LIBTPU_INIT_ARGS).
+TPU7X = [
+    "--xla_tpu_dvfs_p_state=7",
+    "--xla_tpu_scoped_vmem_limit_kib=65536",
+    "--xla_tpu_num_sparse_cores_for_gather_offloading=1",
+    "--xla_tpu_bf16_emission_mode=NATIVE_EMISSION",
+    "--xla_tpu_enable_sparse_core_reduce_scatter_v2=true",
+    "--xla_tpu_enable_sparse_core_collective_offload_all_gather=true",
+    "--xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true",
+    "--xla_tpu_use_tc_device_shape_on_sc=True",
+    "--xla_sc_disable_megacore_partitioning=True",
+    "--xla_tpu_enable_async_collective_fusion_fuse_all_gather=false",
+    "--xla_enable_async_all_gather=true",
+    "--xla_tpu_prefer_async_allgather_to_allreduce=true",
+    "--xla_tpu_enable_sparse_core_collective_offload_all_reduce=true",
+    "--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true",
+    "--xla_tpu_enable_sparse_core_collective_offload_3d_all_gather=true",
+    "--xla_tpu_use_single_sparse_core_for_all_gather_offload=true",
+    "--xla_tpu_enable_concurrent_sparse_core_offloading=true",
+    "--xla_tpu_enable_offloading_gather_to_sparsecore=true",
+    "--xla_tpu_sparse_core_all_gather_latency_multiplier=1",
+    "--xla_tpu_sparse_core_reduce_scatter_latency_multiplier=3",
+    "--xla_tpu_enable_sparse_core_collective_aggregator=true",
+    "--xla_tpu_enable_latency_hiding_layer_scheduler=true",
+    "--xla_tpu_scheduler_percent_shared_memory_limit=150",
+    "--xla_tpu_enable_layer_scheduler_for_dependent_collectives=true",
+    "--xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true",
+    "--xla_tpu_pcie_bandwidth_multiplier=0.03",
+    "--xla_tpu_enable_sparse_core_offload_queuing_in_lhs=true",
+    "--xla_tpu_enable_multi_compute_overlap_in_layer_scheduler=false",
+    "--xla_tpu_enable_3d_reduce_scatter_decomposer=false",
+    "--xla_tpu_enable_ici_rs_pipelining=true",
+]
+# A stand-in for google.cloud.storage under ds_ep_multihost.sh's copy of its files to a gs:// RUN_DIR (the script that
+# `python3 -` runs): the object gs://<bucket>/<name> is the file $FAKE_GCS/<bucket>/<name>, and each upload prints
+# `UPLOAD gs://<bucket>/<name>`, the name as given ('//' and all, which the file's path would not show).
+FAKE_GCS = """
+import os
+import shutil
+import sys
+import types
+
+
+class Blob:
+
+  def __init__(self, bucket, name):
+    self.bucket, self.name = bucket, name
+
+  def upload_from_filename(self, filename):
+    print(f'UPLOAD gs://{self.bucket}/{self.name}')
+    path = os.path.join(os.environ['FAKE_GCS'], self.bucket, *self.name.split('/'))   # a leading '/' stays inside
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    shutil.copy(filename, path)
+
+
+class Bucket:
+
+  def __init__(self, name):
+    self.name = name
+
+  def blob(self, name):
+    return Blob(self.name, name)
+
+
+class Client:
+
+  def bucket(self, name):
+    return Bucket(name)
+
+
+storage = types.ModuleType('google.cloud.storage')
+storage.Client = Client
+cloud = types.ModuleType('google.cloud')
+cloud.storage = storage
+google = types.ModuleType('google')
+google.cloud = cloud
+sys.modules.update({'google': google, 'google.cloud': cloud, 'google.cloud.storage': storage})
+sys.argv = sys.argv[1:]      # ['-', destination, files...], as `python3 -` has them
+exec(compile(sys.stdin.read(), '<stdin>', 'exec'), {'__name__': '__main__'})
+"""
+
+
+def flag_set(name):
+  """libtpu_flags/<name>.flags as the launchers read it: its flags, in order ('#' starts a comment)."""
+  with open(os.path.join(PKG_DIR, "libtpu_flags", f"{name}.flags")) as f:
+    return [x for line in f for x in line.split("#", 1)[0].split()]
+
+
+def composed(flags, extra=""):
+  """LIBTPU_INIT_ARGS as the launchers build it, byte for byte as main's did: the set's flags (or
+  LIBTPU_INIT_ARGS_OVERRIDE's text, a str) joined by single spaces, the MPMD flag, then EXTRA_LIBTPU_INIT_ARGS as
+  given -- so the default ends in a space."""
+  return f'{flags if isinstance(flags, str) else " ".join(flags)} {MPMD} {extra}'
+
+
+def _nowhere(d):
+  """A path under `d` whose directory does not exist: a symlink to it is a file no one can write, root included."""
+  return os.path.join(d, "no-such-dir", "file")
+
+
+def _fake_python(d):
+  """A stand-in for python3.  `-` and `-P -` (the scripts' inline helpers: ds_ep_multihost.sh's copy of its files to
+  RUN_DIR, the MAXTEXT_DIR check) run for real, `-` with FAKE_GCS set against the stand-in for google.cloud.storage
+  above.  Anything else is the run: it prints its arguments, one a line, its working directory and environment,
+  sleeps FAKE_SLEEP seconds if that is set, makes the file FAKE_UNWRITABLE names in the --json record's directory one
+  no one can write (a symlink to `_nowhere(d)`) if that is set, and with FAKE_RC 0 (the default) writes the --json
+  record, and next to it those of the processes in FAKE_LEADERS (stage leaders')."""
+  shim = os.path.join(d, "fake_gcs.py")
+  with open(shim, "w") as f:
+    f.write(FAKE_GCS)
+  py, shim, nowhere = shlex.quote(sys.executable), shlex.quote(shim), shlex.quote(_nowhere(d))
+  path = os.path.join(d, "fakepy")
+  with open(path, "w") as f:
+    f.write(
+        f"""#!/bin/bash
+if [[ "$1" == "-" && -n "${{FAKE_GCS:-}}" ]]; then exec {py} {shim} "$@"; fi
+if [[ "$1" == "-" || ( "$1" == "-P" && "$2" == "-" ) ]]; then exec {py} "$@"; fi
+printf 'FAKE ARG %s\\n' "$@"
+echo "FAKE CWD=$PWD"
+for v in PYTHONPATH LIBTPU_INIT_ARGS XLA_FLAGS PYTHONHASHSEED PYTHONUNBUFFERED JAX_CACHE_DIR; do
+  if [[ -n "${{!v+set}}" ]]; then echo "FAKE $v=${{!v}}"; else echo "FAKE $v=<unset>"; fi
+done
+if [[ -n "${{FAKE_SLEEP:-}}" ]]; then sleep "$FAKE_SLEEP"; fi
+json=""
+prev=""
+for a in "$@"; do if [[ "$prev" == --json ]]; then json=$a; fi; prev=$a; done
+if [[ -n "${{FAKE_UNWRITABLE:-}}" && -n "$json" ]]; then ln -sfn {nowhere} "${{json%/*}}/$FAKE_UNWRITABLE"; fi
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == --json && "${{FAKE_RC:-0}}" == 0 ]]; then
+    echo '{{"step_ms": 1.0}}' > "$2"
+    for p in ${{FAKE_LEADERS:-}}; do echo '{{"step_ms": 1.0}}' > "${{2%.json}}.p$p.json"; done
+  fi
+  shift
+done
+exit "${{FAKE_RC:-0}}"
+"""
+    )
+  os.chmod(path, 0o755)
+  return path
+
+
+def _seen(r):
+  """What the stand-in run saw, from its output: ARGS, its arguments; CWD; and the environment it prints, by name."""
+  seen = {"ARGS": []}
+  for line in r.stdout.splitlines():
+    if line.startswith("FAKE ARG "):
+      seen["ARGS"].append(line[len("FAKE ARG ") :])
+    elif line.startswith("FAKE "):
+      k, _, v = line[len("FAKE ") :].partition("=")
+      seen[k] = v
+  return seen
+
+
+class Metadata(http.server.BaseHTTPRequestHandler):
+  """A stand-in for a GCE VM's metadata server, for ds_ep_multihost.sh's host ids: the instance attribute <key> at
+  /computeMetadata/v1/instance/attributes/<key> is the server's attrs[key] (404 if it has none; 403 without the
+  Metadata-Flavor header, as the real one answers); every key asked goes to the server's `asked`."""
+
+  def do_GET(self):
+    prefix = "/computeMetadata/v1/instance/attributes/"
+    key = self.path[len(prefix) :] if self.path.startswith(prefix) else self.path
+    self.server.asked.append(key)
+    if self.headers.get("Metadata-Flavor") != "Google":
+      code, body = 403, "Missing Metadata-Flavor:Google header."
+    else:
+      code, body = (200, self.server.attrs[key]) if key in self.server.attrs else (404, "Not Found")
+    data = body.encode()
+    self.send_response(code)
+    self.send_header("Content-Length", str(len(data)))
+    self.end_headers()
+    self.wfile.write(data)
+
+  def log_message(self, *args):  # no request log on stderr
+    pass
+
+
+@needs_bash
+class Launchers(unittest.TestCase):
+  """The launchers of this checkout, run with the stand-in python and an environment without the variables they read
+  (but those a test sets), ds_ep_multihost.sh with a RUN_DIR, STEP_TAG and TMPDIR of the test's own, and kept off the
+  metadata server (TPU_SKIP_MDS_QUERY) but where a test points it at a stand-in."""
+
+  # What a launcher reads, or sets for the run: none may come from the environment the tests run in.
+  READ = (
+      "MPMD_FLAG_SET",
+      "LIBTPU_INIT_ARGS",
+      "LIBTPU_INIT_ARGS_OVERRIDE",
+      "EXTRA_LIBTPU_INIT_ARGS",
+      "JAX_CACHE_DIR",
+      "PYTHONHASHSEED",
+      "PYTHONUNBUFFERED",
+      "PYTHONPATH",
+      "RUN_DIR",
+      "STEP_TAG",
+      "MODULE",
+      "TIMEOUT",
+      "JOB_COMPLETION_INDEX",
+      "TMPDIR",
+      "GCE_METADATA_IP",
+      "TPU_SKIP_MDS_QUERY",
+      "MAXTEXT_DIR",
+      "WID",
+      "PLATFORM",
+      "JAX_PLATFORMS",
+      "XLA_FLAGS",
+      "XLA_FLAGS_OVERRIDE",
+      "EXTRA_XLA_FLAGS",
+      "CDPATH",
+  )
+
+  def setUp(self):
+    self.tmp = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+    self.py = _fake_python(self.tmp)
+    # ds_ep_multihost.sh's directory for its files until it copies them to RUN_DIR: $TMPDIR/mpmd.XXXXXXXX, under the
+    # scratch directory; and the files a test leaves in /tmp under the names main's launcher wrote there.
+    self.tag = f"launcher-test-{uuid.uuid4().hex[:8]}"
+    self.addCleanup(self._remove_stale)
+    self.run_dir = os.path.join(self.tmp, "runs")
+
+  def _remove_stale(self):
+    for f in glob.glob(f"/tmp/mpmd_{self.tag}*"):
+      if os.path.isdir(f) and not os.path.islink(f):
+        shutil.rmtree(f)
+      else:
+        os.remove(f)
+
+  def _work_dirs(self):
+    """The directories ds_ep_multihost.sh made under the test's TMPDIR and left there."""
+    return glob.glob(os.path.join(self.tmp, "mpmd.*"))
+
+  def _only_logs_left(self, n=1):
+    """`n` directories of ds_ep_multihost.sh's under the test's TMPDIR, each with the host's log alone: once the copy
+    succeeds the run records go and the log stays (a watcher that reads these logs finds it there).  Removed here, so
+    a later check starts afresh."""
+    dirs = self._work_dirs()
+    self.assertEqual(sorted(os.listdir(d) for d in dirs), [[f"mpmd_{self.tag}_host0.log"]] * n)
+    for d in dirs:
+      shutil.rmtree(d)
+
+  def _record(self, r):
+    """The run record's path the stand-in run of ds_ep_multihost.sh was given (--json): a file named for the tag, in a
+    directory made for the invocation under TMPDIR."""
+    args = _seen(r)["ARGS"]
+    path = args[args.index("--json") + 1]
+    self.assertRegex(path, rf"^{re.escape(self.tmp)}/mpmd\.[A-Za-z0-9]{{8}}/mpmd_{re.escape(self.tag)}\.json$")
+    return path
+
+  def _run(self, script, *args, cwd=None, **env):
+    """`bash script args` -- a launcher of this checkout by name, or a path (a relative one from `cwd`) -- from `cwd`
+    (default: a scratch directory), with `env` on top of the tests' environment; a value None unsets the variable."""
+    keep = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in self.READ and not k.startswith(("TPU_WORKER", "MEGASCALE_", "MAXTEXT_MPMD_", "FAKE_"))
+    }
+    keep.update(PYTHON=self.py, RUN_DIR=self.run_dir, STEP_TAG=self.tag, TMPDIR=self.tmp, TPU_SKIP_MDS_QUERY="1")
+    for k, v in env.items():
+      if v is None:
+        keep.pop(k, None)
+      else:
+        keep[k] = v
+    path = script if os.sep in script else os.path.join(PKG_DIR, script)
+    return subprocess.run(
+        ["bash", path, *args], env=keep, cwd=cwd or self.tmp, capture_output=True, text=True, timeout=120
+    )
+
+  def _log(self, run_dir, host):
+    """ds_ep_multihost.sh's log of `host`, copied to `run_dir`, as lines."""
+    with open(os.path.join(run_dir, self.tag, "logs", f"mpmd_{self.tag}_host{host}.log")) as f:
+      return f.read().splitlines()
+
+  def _ran_from(self, script, seen, root, cwd):
+    """Check where the launcher named `script` ran its module, as the stand-in run `seen` it: ds_ep_aot.sh in the
+    caller's directory `cwd` -- a relative path among its arguments is the caller's -- importing from `root`, first on
+    PYTHONPATH (its -P keeps the working directory off sys.path); the others in `root`, the directory they import
+    from."""
+    if script == "ds_ep_aot.sh":
+      self.assertEqual(os.path.realpath(seen["CWD"]), os.path.realpath(cwd))
+      self.assertEqual(os.path.realpath(seen["PYTHONPATH"].split(os.pathsep)[0]), os.path.realpath(root))
+    else:
+      self.assertEqual(os.path.realpath(seen["CWD"]), os.path.realpath(root))
+
+  def test_flag_set_files(self):
+    """Each set is one flag a line and whole-line comments, so the `grep -v '^#'` its header shows reads what the
+    launchers read; no flag twice.  tpu7x: the 30 libtpu flags both sides of the TPU7x measurements ran, in the order
+    main's launchers gave them, the scoped VMEM limit the megablox tiles need among them, and not
+    --xla_tpu_enable_ici_ag_pipelining (libtpu 0.0.46.1 cannot compile MaxText's DeepSeek-V3 train step with it).
+    v5p: the recipe's 33 flags less the chip config libtpu 0.0.46 rejects under that spelling, the other 32, with the
+    recipe's own scoped VMEM limit.  v5p_fsdp_extra: SparseCore
+    offload of 2D and 3D all-gathers, neither in v5p."""
+    names = lambda flags: {x.split("=", 1)[0] for x in flags}
+    for name in FLAG_SETS:
+      with self.subTest(flag_set=name):
+        with open(os.path.join(PKG_DIR, "libtpu_flags", f"{name}.flags")) as f:
+          lines = f.read().splitlines()
+        flags = [ln for ln in lines if ln.strip() and not ln.startswith("#")]
+        self.assertEqual(flags, flag_set(name))
+        self.assertEqual([x for ln in lines if not ln.startswith("#") for x in ln.split()], flags)
+        for x in flags:
+          self.assertRegex(x, r"^--[A-Za-z0-9_]+=\S+$")
+        self.assertEqual(len(names(flags)), len(flags))
+    tpu7x, v5p, extra = map(flag_set, FLAG_SETS)
+    self.assertEqual(tpu7x, TPU7X)
+    self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65536", tpu7x)
+    self.assertNotIn("--xla_tpu_enable_ici_ag_pipelining", names(tpu7x))
+    self.assertEqual(len(v5p), 32)
+    self.assertIn("--xla_tpu_scoped_vmem_limit_kib=81920", v5p)
+    self.assertNotIn("--2a886c8_chip_config_name", names(v5p))
+    self.assertEqual(
+        sorted(extra),
+        [
+            "--xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true",
+            "--xla_tpu_enable_sparse_core_collective_offload_3d_all_gather=true",
+        ],
+    )
+    self.assertFalse(names(extra) & names(v5p))
+
+  def test_flag_sets(self):
+    """LIBTPU_INIT_ARGS from MPMD_FLAG_SET, alike in all three launchers: tpu7x (the default, also when empty) is the
+    string main's launchers exported, byte for byte; a set is its flags, then the MPMD flag; none is the MPMD flag
+    alone.  A LIBTPU_INIT_ARGS from the environment is not used."""
+    want = {
+        None: composed(TPU7X),
+        "": composed(TPU7X),
+        "tpu7x": composed(TPU7X),
+        "none": composed([]),
+        "v5p": composed(flag_set("v5p")),
+        "v5p_fsdp_extra": composed(flag_set("v5p_fsdp_extra")),
+    }
+    self.assertEqual(want[None], " ".join(TPU7X) + f" {MPMD} ")
+    for script in LAUNCHERS:
+      for name, flags in want.items():
+        with self.subTest(script=script, flag_set=name):
+          r = self._run(script, "--stages", "2", MPMD_FLAG_SET=name, LIBTPU_INIT_ARGS="--xla_from_before=1")
+          self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+          self.assertEqual(_seen(r)["LIBTPU_INIT_ARGS"], flags)
+
+  def test_unknown_flag_set_runs_nothing(self):
+    """A set name without a file in libtpu_flags/ -- a misspelling, the file's own name, a path -- stops each launcher
+    before anything runs (exit 1), naming the sets there are; ds_ep_multihost.sh makes no directory, writes no log."""
+    for script in LAUNCHERS:
+      for name in ("tpu8", "tpu7x.flags", "../libtpu_flags/tpu7x"):
+        with self.subTest(script=script, flag_set=name):
+          r = self._run(script, "--stages", "2", MPMD_FLAG_SET=name)
+          self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+          self.assertIn(f"{script}: MPMD_FLAG_SET={name}: no such libtpu flag set (none, ", r.stderr)
+          for known in FLAG_SETS:
+            self.assertIn(f", {known}", r.stderr)
+          self.assertEqual(r.stdout, "")
+          self.assertFalse(os.path.exists(self.run_dir))
+          self.assertEqual(self._work_dirs(), [])
+
+  def test_override_and_extra(self):
+    """LIBTPU_INIT_ARGS_OVERRIDE replaces the set's flags, even when empty, and goes in as given; EXTRA_LIBTPU_INIT_ARGS
+    comes last, as given (a flag's last mention wins: here the scoped VMEM limit).  The v5p combination the sets
+    document: v5p, the MPMD flag, then v5p_fsdp_extra."""
+    v5p, extra = flag_set("v5p"), flag_set("v5p_fsdp_extra")
+    vmem = "--xla_tpu_scoped_vmem_limit_kib=98304"
+    cases = (
+        (dict(LIBTPU_INIT_ARGS_OVERRIDE=""), composed("")),
+        (dict(MPMD_FLAG_SET="v5p", LIBTPU_INIT_ARGS_OVERRIDE="--xla_a=1  --xla_b=2"), composed("--xla_a=1  --xla_b=2")),
+        (dict(EXTRA_LIBTPU_INIT_ARGS=vmem), composed(TPU7X, vmem)),
+        (dict(MPMD_FLAG_SET="v5p", EXTRA_LIBTPU_INIT_ARGS=" ".join(extra)), composed(v5p, " ".join(extra))),
+    )
+    for script in LAUNCHERS:
+      for env, flags in cases:
+        with self.subTest(script=script, env=env):
+          r = self._run(script, "--stages", "2", **env)
+          self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+          self.assertEqual(_seen(r)["LIBTPU_INIT_ARGS"], flags)
+
+  def test_multihost_flag_composition(self):
+    """ds_ep_multihost.sh's LIBTPU_INIT_ARGS on a v5p comparison's step, as the runs gave it (the recipe's flags as
+    LIBTPU_INIT_ARGS_OVERRIDE and v5p_fsdp_extra's as EXTRA_LIBTPU_INIT_ARGS, each read with the `grep -v '^#' | tr`
+    their headers show) and as MPMD_FLAG_SET=v5p gives it: the recipe's 32 flags, the MPMD flag, then
+    v5p_fsdp_extra's 2 -- every flag once, 35 -- in the log's second line as in the run's environment.  The platform
+    is said, not guessed: an nvidia-smi on the host's PATH leaves a TPU step its libtpu flags, and no XLA_FLAGS."""
+    read = lambda name: subprocess.run(
+        ["bash", "-c", f"grep -v '^#' {shlex.quote(os.path.join(PKG_DIR, 'libtpu_flags', name))} | tr '\\n' ' '"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    every = flag_set("v5p") + [MPMD] + flag_set("v5p_fsdp_extra")
+    self.assertEqual(len(every), 35)
+    self.assertEqual(len({x.split("=", 1)[0] for x in every}), 35)
+    smi = os.path.join(self.tmp, "bin", "nvidia-smi")
+    os.makedirs(os.path.dirname(smi))
+    with open(smi, "w") as f:
+      f.write('#!/bin/sh\necho "GPU 0: NVIDIA B200"\n')
+    os.chmod(smi, 0o755)
+    on_path = f'{os.path.dirname(smi)}{os.pathsep}{os.environ["PATH"]}'
+    for how, env in (
+        (
+            "as the runs gave it",
+            dict(LIBTPU_INIT_ARGS_OVERRIDE=read("v5p.flags"), EXTRA_LIBTPU_INIT_ARGS=read("v5p_fsdp_extra.flags")),
+        ),
+        (
+            "a set and its additions",
+            dict(MPMD_FLAG_SET="v5p", EXTRA_LIBTPU_INIT_ARGS=" ".join(flag_set("v5p_fsdp_extra"))),
+        ),
+        (
+            "beside an nvidia-smi",
+            dict(MPMD_FLAG_SET="v5p", PATH=on_path, EXTRA_LIBTPU_INIT_ARGS=" ".join(flag_set("v5p_fsdp_extra"))),
+        ),
+    ):
+      with self.subTest(how=how):
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", **env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        seen = _seen(r)
+        self.assertEqual(seen["LIBTPU_INIT_ARGS"].split(), every)
+        self.assertEqual(seen["XLA_FLAGS"], "<unset>")
+        self.assertEqual(self._log(self.run_dir, 0)[1], f'LIBTPU_INIT_ARGS={seen["LIBTPU_INIT_ARGS"]}')
+
+  def test_multihost_gpu(self):
+    """On GPU (PLATFORM=gpu, as a GPU job's entry script sets it, or cuda / gpu JAX_PLATFORMS's first platform; any
+    case or spacing) ds_ep_multihost.sh sets XLA_FLAGS from gpu.xla_flags (its non-comment lines joined by spaces;
+    XLA_FLAGS_OVERRIDE, even empty, in their place) plus EXTRA_XLA_FLAGS, and leaves LIBTPU_INIT_ARGS alone: no libtpu
+    flag set is read, so an unknown MPMD_FLAG_SET, or a checkout without libtpu_flags/, stops nothing.  The log's
+    second line is XLA_FLAGS.  A checkout without gpu.xla_flags runs nothing (exit 1) but under XLA_FLAGS_OVERRIDE."""
+    with open(os.path.join(PKG_DIR, "gpu.xla_flags")) as f:
+      gpu = "".join(ln.rstrip("\n") + " " for ln in f if not ln.startswith("#"))
+    co = os.path.join(self.tmp, "checkout", *testing.PACKAGE.split("."))
+    os.makedirs(co)
+    for s in ("ds_ep_multihost.sh", "gpu.xla_flags"):
+      shutil.copy(os.path.join(PKG_DIR, s), co)
+    cases = (
+        (dict(PLATFORM="gpu"), f"{gpu} "),
+        (dict(PLATFORM="GPU"), f"{gpu} "),
+        (dict(JAX_PLATFORMS="cuda"), f"{gpu} "),
+        (dict(JAX_PLATFORMS=" Cuda ,cpu"), f"{gpu} "),
+        (dict(JAX_PLATFORMS="gpu,cpu", EXTRA_XLA_FLAGS="--xla_y=2"), f"{gpu} --xla_y=2"),
+        (dict(PLATFORM="gpu", XLA_FLAGS_OVERRIDE="--xla_x=1", EXTRA_XLA_FLAGS="--xla_y=2"), "--xla_x=1 --xla_y=2"),
+        (dict(PLATFORM="gpu", XLA_FLAGS_OVERRIDE=""), " "),
+        (dict(PLATFORM="gpu", MPMD_FLAG_SET="tpu8", EXTRA_LIBTPU_INIT_ARGS="--xla_e=1"), f"{gpu} "),
+    )
+    for script in (os.path.join(PKG_DIR, "ds_ep_multihost.sh"), os.path.join(co, "ds_ep_multihost.sh")):
+      for env, flags in cases:
+        with self.subTest(script=script, env=env):
+          r = self._run(script, "--stages", "2", XLA_FLAGS="--xla_before=1", **env)
+          self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+          seen = _seen(r)
+          self.assertEqual((seen["XLA_FLAGS"], seen["LIBTPU_INIT_ARGS"]), (flags, "<unset>"))
+          self.assertEqual(self._log(self.run_dir, 0)[1], f"XLA_FLAGS={flags}")
+    os.remove(os.path.join(co, "gpu.xla_flags"))
+    script, work = os.path.join(co, "ds_ep_multihost.sh"), sorted(self._work_dirs())
+    with self.subTest(gpu_xla_flags="absent"):
+      r = self._run(script, "--stages", "2", PLATFORM="gpu", RUN_DIR=os.path.join(self.tmp, "absent"))
+      self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+      self.assertEqual(r.stdout, "")
+      self.assertIn(f"ds_ep_multihost.sh: no {os.path.realpath(co)}/gpu.xla_flags, the XLA_FLAGS of a GPU run", r.stderr)
+      self.assertFalse(os.path.exists(os.path.join(self.tmp, "absent")))
+      self.assertEqual(sorted(self._work_dirs()), work)
+    with self.subTest(gpu_xla_flags="absent", XLA_FLAGS_OVERRIDE="--xla_x=1"):
+      r = self._run(script, "--stages", "2", PLATFORM="gpu", XLA_FLAGS_OVERRIDE="--xla_x=1")
+      self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+      self.assertEqual(_seen(r)["XLA_FLAGS"], "--xla_x=1 ")
+
+  def test_module_and_environment(self):
+    """Each launcher runs its module with the package from the directory it imports from (testing.import_root: the
+    repository root here), wherever it is called from (`_ran_from`: ds_ep_run.sh and ds_ep_multihost.sh in that
+    directory, with the caller's PYTHONPATH; ds_ep_aot.sh in the caller's, that directory first on PYTHONPATH), with
+    the arguments as they are: ds_ep_run.sh ds_ep_pipeline (whose own compile cache default holds), ds_ep_aot.sh
+    ds_ep_aot without hash randomization, ds_ep_multihost.sh ds_ep_pipeline --distributed with its run record (in a
+    directory of the invocation's own, which keeps only the log once the record is copied), unbuffered, without hash
+    randomization, with a compile cache of its own by default (under ~, as RUN_DIR's default: not in a /tmp every user
+    of the host shares), and '$RUN_DIR' in an argument replaced by this invocation's directory."""
+    args = ["--stages", "2", "two words", ""]
+    home = os.path.join(self.tmp, "home")  # the runs' ~: what goes under it by default stays in the scratch directory
+    # PYTHONHASHSEED, PYTHONUNBUFFERED and JAX_CACHE_DIR, when the caller sets none of them
+    run_env = {
+        "ds_ep_run.sh": ("<unset>", "<unset>", "<unset>"),
+        "ds_ep_aot.sh": ("0", "<unset>", "<unset>"),
+        "ds_ep_multihost.sh": ("0", "1", f"{home}/jax_cache"),
+    }
+    for script in LAUNCHERS:
+      for inherited in (None, os.pathsep.join(["/some/where", "/else"])):
+        with self.subTest(script=script, pythonpath=inherited):
+          r = self._run(script, *args, PYTHONPATH=inherited, HOME=home)
+          self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+          seen = _seen(r)
+          record = [self._record(r)] if script == "ds_ep_multihost.sh" else []
+          self.assertEqual(seen["ARGS"], PREFIX[script] + record + args)
+          self._only_logs_left(len(record))
+          self._ran_from(script, seen, ROOT, self.tmp)
+          want_path = ([os.path.realpath(ROOT)] if script == "ds_ep_aot.sh" else []) + ([inherited] if inherited else [])
+          self.assertEqual(seen["PYTHONPATH"], os.pathsep.join(want_path) or "<unset>")
+          self.assertEqual((seen["PYTHONHASHSEED"], seen["PYTHONUNBUFFERED"], seen["JAX_CACHE_DIR"]), run_env[script])
+      with self.subTest(script=script, jax_cache_dir="given"):
+        cache = os.path.join(self.tmp, "cache")
+        self.assertEqual(_seen(self._run(script, "--stages", "2", JAX_CACHE_DIR=cache))["JAX_CACHE_DIR"], cache)
+      with self.subTest(script=script, argument="$RUN_DIR"):
+        got = _seen(self._run(script, "--profile", "$RUN_DIR/xprof"))["ARGS"][-2:]
+        here = f"{self.run_dir}/{self.tag}" if script == "ds_ep_multihost.sh" else "$RUN_DIR"
+        self.assertEqual(got, ["--profile", f"{here}/xprof"])
+    with self.subTest(script="ds_ep_multihost.sh", run_dir="default"):
+      r = self._run("ds_ep_multihost.sh", "--profile", "$RUN_DIR/xprof", RUN_DIR=None, HOME=home)
+      self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+      self.assertEqual(_seen(r)["ARGS"][-2:], ["--profile", f"{home}/mpmd_run/{self.tag}/xprof"])
+      self.assertEqual(self._log(f"{home}/mpmd_run", 0)[-1], "host 0 exit 0")
+
+  def test_maxtext_dir(self):
+    """MAXTEXT_DIR puts that checkout's src/ first on PYTHONPATH for ds_ep_run.sh and ds_ep_aot.sh, which stop before
+    the run where `maxtext` does not resolve under it; a relative one is taken from the caller's directory, not
+    through an exported CDPATH (a `cd` would go to, and print, a MaxText of that name elsewhere).  The MaxText a run
+    takes is a checkout of its own here (a stand-in); where the package is MaxText's own (in MaxText), it is the
+    checkout that holds the package for ds_ep_run.sh, whose maxtext resolves first from the directory it runs in.
+    ds_ep_aot.sh takes any checkout, there with its copy of the package, run in the caller's directory, where a
+    `maxtext` of the caller's shadows none (-P)."""
+    absent = os.path.join(self.tmp, "maxtext")
+    os.makedirs(os.path.join(absent, "src"))
+    for script in ("ds_ep_run.sh", "ds_ep_aot.sh"):
+      with self.subTest(script=script, maxtext="absent"):
+        r = self._run(script, "--topology", "v6e-16", MAXTEXT_DIR=absent)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{script}: `maxtext` resolves to", r.stderr)
+        self.assertNotIn("FAKE", r.stdout)
+    own = not testing.is_maxtext("maxtext")  # the package is MaxText's: its checkout is the one to take
+    mt = os.path.dirname(testing.import_root()) if own else absent
+    decoy = os.path.join(self.tmp, "elsewhere", os.path.basename(mt))
+    for d in [decoy] + ([] if own else [mt]):
+      os.makedirs(os.path.join(d, "src", "maxtext"))
+      open(os.path.join(d, "src", "maxtext", "__init__.py"), "w").close()
+    for script in ("ds_ep_run.sh", "ds_ep_aot.sh"):
+      for given, cwd, env in (
+          (mt, None, {}),
+          (os.path.basename(mt), os.path.dirname(mt), {"CDPATH": os.path.dirname(decoy)}),
+      ):
+        with self.subTest(script=script, maxtext_dir=given, **env):
+          r = self._run(script, "--topology", "v6e-16", cwd=cwd, MAXTEXT_DIR=given, PYTHONPATH="/else", **env)
+          self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+          seen = _seen(r)
+          self.assertEqual(seen["ARGS"], PREFIX[script] + ["--topology", "v6e-16"])
+          # ds_ep_aot.sh: the directory the package imports from next, unless MAXTEXT_DIR's src/ is that one
+          after = [os.path.realpath(ROOT)] if script == "ds_ep_aot.sh" and not own else []
+          self.assertEqual(seen["PYTHONPATH"], os.pathsep.join([f"{mt}/src", *after, "/else"]))
+    other, here = os.path.join(self.tmp, "other"), os.path.join(self.tmp, "here")
+    for d in (os.path.join(other, "src", "maxtext"), os.path.join(here, "maxtext")):
+      os.makedirs(d)
+      open(os.path.join(d, "__init__.py"), "w").close()
+    with self.subTest(script="ds_ep_aot.sh", maxtext_dir="another checkout"):
+      r = self._run("ds_ep_aot.sh", "--json", "aot.json", cwd=here, MAXTEXT_DIR=other, PYTHONPATH="/else")
+      self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+      seen = _seen(r)
+      self.assertEqual(seen["ARGS"], PREFIX["ds_ep_aot.sh"] + ["--json", "aot.json"])
+      self.assertEqual(seen["PYTHONPATH"], os.pathsep.join([f"{other}/src", os.path.realpath(ROOT), "/else"]))
+      self.assertEqual(os.path.realpath(seen["CWD"]), os.path.realpath(here))  # aot.json: the caller's
+
+  def test_root_from_the_scripts_place(self):
+    """The directory the package imports from is the script's, one level up for each component of the package's
+    name, wherever it is called from: copies of the launchers and the flag sets in a scratch checkout run the package
+    from that checkout (`_ran_from`), with its sets -- here one of blank lines, indented flags and a comment after a
+    flag."""
+    co = os.path.join(self.tmp, "checkout")
+    d = os.path.join(co, *testing.PACKAGE.split("."))
+    shutil.copytree(os.path.join(PKG_DIR, "libtpu_flags"), os.path.join(d, "libtpu_flags"))
+    for script in LAUNCHERS:
+      shutil.copy(os.path.join(PKG_DIR, script), d)
+    with open(os.path.join(d, "libtpu_flags", "mine.flags"), "w") as f:
+      f.write(
+          "# a set of this checkout's own\n\n  --xla_mine=1   # a comment\n" "\t--xla_tpu_scoped_vmem_limit_kib=4096\n"
+      )
+    for script in LAUNCHERS:
+      with self.subTest(script=script):
+        r = self._run(os.path.join(d, script), "--stages", "2", MPMD_FLAG_SET="mine", cwd=ROOT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        seen = _seen(r)
+        self._ran_from(script, seen, co, ROOT)
+        self.assertEqual(seen["LIBTPU_INIT_ARGS"], composed(["--xla_mine=1", "--xla_tpu_scoped_vmem_limit_kib=4096"]))
+
+  def test_root_through_symlinks_and_cdpath(self):
+    """The script's place is where its symlinks lead: through a link to a launcher, or a relative link to the package's
+    directory, each launcher runs the package from this checkout (`_ran_from`), with its flag sets.  So does a call by
+    relative path from the directory the package imports from under an exported CDPATH that finds the package (a `cd`
+    would print it)."""
+    links = os.path.join(self.tmp, "links")
+    os.makedirs(links)
+    pkg_link = os.path.join(links, "pkg")
+    os.symlink(os.path.relpath(PKG_DIR, links), pkg_link)
+    for script in LAUNCHERS:
+      os.symlink(os.path.join(PKG_DIR, script), os.path.join(links, script))
+      calls = {
+          "script link": (os.path.join(links, script), self.tmp, {}),
+          "directory link": (os.path.join(pkg_link, script), self.tmp, {}),
+          "CDPATH": (os.path.relpath(os.path.join(PKG_DIR, script), ROOT), ROOT, {"CDPATH": f"{self.tmp}{os.pathsep}."}),
+      }
+      for how, (path, cwd, env) in calls.items():
+        with self.subTest(script=script, via=how):
+          r = self._run(path, "--stages", "2", cwd=cwd, MPMD_FLAG_SET="v5p", **env)
+          self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+          seen = _seen(r)
+          self._ran_from(script, seen, ROOT, cwd)
+          self.assertEqual(seen["LIBTPU_INIT_ARGS"], composed(flag_set("v5p")))
+
+  def test_multihost_run_records(self):
+    """The log -- its first line the host and what it runs, its second the flags, its third the directory it and the
+    records live in (where the log stays after the copy), its last the exit status -- goes to RUN_DIR's logs/, the run
+    records of process 0 and the stage leaders to json/; a failed run copies no record, not even one an earlier run of
+    its tag on this host wrote (test_multihost_stale_files: nor one in /tmp, another user's or not)."""
+    tag = self.tag
+    run_a, run_b = os.path.join(self.tmp, "a"), os.path.join(self.tmp, "b")
+    r = self._run("ds_ep_multihost.sh", "--stages", "2", "--profile", "$RUN_DIR/xprof", RUN_DIR=run_a, FAKE_LEADERS="2 3")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    work = os.path.dirname(self._record(r))
+    self.assertEqual(
+        sorted(os.listdir(f"{run_a}/{tag}/json")), [f"mpmd_{tag}.json", f"mpmd_{tag}.p2.json", f"mpmd_{tag}.p3.json"]
+    )
+    self.assertEqual(os.listdir(f"{run_a}/{tag}/logs"), [f"mpmd_{tag}_host0.log"])
+    log = self._log(run_a, 0)
+    self.assertRegex(
+        log[0],
+        rf"^host 0 \([^)]+\): {re.escape(PIPELINE)} --distributed --stages 2 --profile "
+        rf"{re.escape(run_a)}/{tag}/xprof$",
+    )
+    self.assertEqual(log[1], f"LIBTPU_INIT_ARGS={composed(TPU7X)}")
+    self.assertEqual(log[2], f"log and run records: {work} (copied to {run_a}/{tag} at the end)")
+    self.assertEqual(log[-1], "host 0 exit 0")
+    with open(os.path.join(work, f"mpmd_{tag}_host0.log")) as f:
+      self.assertEqual(f.read().splitlines(), log)  # the log kept is the log copied
+    r = self._run("ds_ep_multihost.sh", "--stages", "2", RUN_DIR=run_b, FAKE_RC="3")
+    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertEqual(os.listdir(f"{run_b}/{tag}"), ["logs"])
+    self.assertEqual(self._log(run_b, 0)[-1], "host 0 exit 3")
+    self._only_logs_left(2)
+
+  def test_multihost_stale_files(self):
+    """Files in /tmp under the names main's launcher wrote there, as an earlier run or another user of the same tag
+    leaves them: a log and stage leaders' records, read-only (a unit test cannot make another user's files, which the
+    owner of a sticky /tmp alone may remove), and a directory where process 0's record would go, which `rm -f` cannot
+    remove either.  They neither stop the run nor reach RUN_DIR, which holds this run's log and records only, and are
+    left as they were: the run writes in a directory made for it alone."""
+    tag = self.tag
+    stale = {
+        f"/tmp/mpmd_{tag}_host0.log": "another user's log of an earlier run\n",
+        f"/tmp/mpmd_{tag}.p2.json": '{"step_ms": 9.0}',
+        f"/tmp/mpmd_{tag}.p16.json": '{"step_ms": 9.0}',
+    }
+    for path, text in stale.items():
+      with open(path, "w") as f:
+        f.write(text)
+      os.chmod(path, 0o444)
+    os.mkdir(f"/tmp/mpmd_{tag}.json")
+    for rc in ("0", "3"):
+      with self.subTest(rc=rc):
+        run_dir = os.path.join(self.tmp, f"run{rc}")
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", RUN_DIR=run_dir, FAKE_RC=rc, FAKE_LEADERS="2")
+        self.assertEqual(r.returncode, int(rc), r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "")
+        log = self._log(run_dir, 0)
+        self.assertRegex(log[0], rf"^host 0 \([^)]+\): {re.escape(PIPELINE)} --distributed --stages 2$")
+        self.assertEqual(log[-1], f"host 0 exit {rc}")
+        if rc == "0":
+          records = {}
+          for name in os.listdir(f"{run_dir}/{tag}/json"):
+            with open(os.path.join(run_dir, tag, "json", name)) as f:
+              records[name] = f.read()
+          self.assertEqual(
+              records, {f"mpmd_{tag}.json": '{"step_ms": 1.0}\n', f"mpmd_{tag}.p2.json": '{"step_ms": 1.0}\n'}
+          )
+        else:  # a failed run writes no record: nothing to copy
+          self.assertEqual(os.listdir(f"{run_dir}/{tag}"), ["logs"])
+        for path, text in stale.items():
+          with open(path) as f:
+            self.assertEqual(f.read(), text)
+        self.assertEqual(os.listdir(f"/tmp/mpmd_{tag}.json"), [])
+        self._only_logs_left()
+
+  def test_multihost_work_directory(self):
+    """The log and the run records live in a directory made for the invocation under TMPDIR (default /tmp), this
+    user's only.  Once the copy succeeds the run records (process 0's, a stage leader's) are removed and the log stays
+    there, the log copied (a watcher that reads these logs finds it there); when the copy fails (here a RUN_DIR under
+    a file) the records stay too and the directory is named on stderr; the run's exit status either way."""
+    r = self._run("ds_ep_multihost.sh", "--stages", "2", TMPDIR=None, FAKE_LEADERS="2")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    work = os.path.dirname(_seen(r)["ARGS"][len(PREFIX["ds_ep_multihost.sh"])])
+    self.assertRegex(work, r"^/tmp/mpmd\.[A-Za-z0-9]{8}$")
+    self.addCleanup(shutil.rmtree, work, ignore_errors=True)  # in /tmp itself: none left behind
+    self.assertEqual(
+        sorted(os.listdir(f"{self.run_dir}/{self.tag}/json")), [f"mpmd_{self.tag}.json", f"mpmd_{self.tag}.p2.json"]
+    )
+    self.assertEqual(os.listdir(work), [f"mpmd_{self.tag}_host0.log"])
+    self.assertEqual(stat.S_IMODE(os.stat(work).st_mode), 0o700)
+    with open(os.path.join(work, f"mpmd_{self.tag}_host0.log")) as f:
+      self.assertEqual(f.read().splitlines(), self._log(self.run_dir, 0))
+    blocked = os.path.join(self.tmp, "a-file")
+    with open(blocked, "w"):
+      pass
+    for rc in ("0", "3"):
+      with self.subTest(copy="fails", rc=rc):
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", RUN_DIR=os.path.join(blocked, "runs"), FAKE_RC=rc)
+        self.assertEqual(r.returncode, int(rc), r.stdout + r.stderr)
+        work = os.path.dirname(self._record(r))
+        self.assertIn(
+            f"ds_ep_multihost.sh: copying to {blocked}/runs/{self.tag} failed: this host's log and run "
+            f"records stay in {work}\n",
+            r.stderr,
+        )
+        self.assertEqual(stat.S_IMODE(os.stat(work).st_mode), 0o700)
+        kept = [f"mpmd_{self.tag}.json"] if rc == "0" else []
+        self.assertEqual(sorted(os.listdir(work)), kept + [f"mpmd_{self.tag}_host0.log"])
+        with open(os.path.join(work, f"mpmd_{self.tag}_host0.log")) as f:
+          self.assertEqual(f.read().splitlines()[-1], f"host 0 exit {rc}")
+        shutil.rmtree(work)
+
+  def test_multihost_without_a_work_directory(self):
+    """No directory for the log and records (here a TMPDIR that does not exist; a full or read-only one alike): the host
+    runs all the same, without --json, says so on stderr, copies nothing and exits with the run's status, where it
+    stopped before the run and left its peers waiting until MPMD_INIT_TIMEOUT."""
+    missing = os.path.join(self.tmp, "missing")
+    for rc in ("0", "3"):
+      with self.subTest(rc=rc):
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", TMPDIR=missing, FAKE_RC=rc)
+        self.assertEqual(r.returncode, int(rc), r.stdout + r.stderr)
+        self.assertEqual(_seen(r)["ARGS"], PREFIX["ds_ep_multihost.sh"][:-1] + ["--stages", "2"])
+        self.assertIn(
+            f"ds_ep_multihost.sh: no directory under {missing} for this host's log and run records: running "
+            "without them",
+            r.stderr,
+        )
+        self.assertIn(f"ds_ep_multihost.sh: nothing to copy to {self.run_dir}/{self.tag}", r.stderr)
+        self.assertIn(f"log and run records: none (copied to {self.run_dir}/{self.tag} at the end)", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, self.tag)))
+        self.assertFalse(os.path.exists(missing))
+
+  def test_multihost_to_gcs(self):
+    """A gs:// RUN_DIR: the same files, as objects under the bucket's prefix."""
+    gcs = os.path.join(self.tmp, "gcs")
+    r = self._run("ds_ep_multihost.sh", "--stages", "2", RUN_DIR="gs://bucket/some/runs", FAKE_GCS=gcs, FAKE_LEADERS="2")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    prefix = f"bucket/some/runs/{self.tag}"
+    got = sorted(os.path.relpath(os.path.join(d, f), gcs) for d, _, files in os.walk(gcs) for f in files)
+    self.assertEqual(
+        got,
+        [
+            f"{prefix}/json/mpmd_{self.tag}.json",
+            f"{prefix}/json/mpmd_{self.tag}.p2.json",
+            f"{prefix}/logs/mpmd_{self.tag}_host0.log",
+        ],
+    )
+    self.assertIn(f"uploaded 3 files to gs://{prefix}\n", r.stdout)
+
+  def test_multihost_run_dir_as_given(self):
+    """'$RUN_DIR' in an argument becomes RUN_DIR/STEP_TAG character for character, an '&' or a space in it included,
+    so it names the directory the log goes to.  (The '&' needs the replacement quoted under bash 5.2 and later, whose
+    patsub_replacement turns an unquoted '&' into the matched text.)"""
+    run_dir = os.path.join(self.tmp, "a&b c")
+    r = self._run("ds_ep_multihost.sh", "--profile", "$RUN_DIR/xprof", "--out=$RUN_DIR", RUN_DIR=run_dir)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    here = f"{run_dir}/{self.tag}"
+    self.assertEqual(_seen(r)["ARGS"][-3:], ["--profile", f"{here}/xprof", f"--out={here}"])
+    self.assertEqual(self._log(run_dir, 0)[-1], "host 0 exit 0")
+
+  def test_multihost_run_dir_trailing_slash(self):
+    """A RUN_DIR with trailing '/'s names the directory it names without them: no '//' in the name of an object under
+    a gs:// RUN_DIR, nor in what '$RUN_DIR' in an argument becomes."""
+    gcs = os.path.join(self.tmp, "gcs")
+    r = self._run("ds_ep_multihost.sh", "--profile", "$RUN_DIR/xprof", RUN_DIR="gs://bucket/runs/", FAKE_GCS=gcs)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    here = f"gs://bucket/runs/{self.tag}"
+    self.assertEqual(_seen(r)["ARGS"][-2:], ["--profile", f"{here}/xprof"])
+    uploads = sorted(line[len("UPLOAD ") :] for line in r.stdout.splitlines() if line.startswith("UPLOAD "))
+    self.assertEqual(uploads, [f"{here}/json/mpmd_{self.tag}.json", f"{here}/logs/mpmd_{self.tag}_host0.log"])
+    self.assertIn(f"uploaded 2 files to {here}\n", r.stdout)
+    run_dir = os.path.join(self.tmp, "local")
+    r = self._run("ds_ep_multihost.sh", "--profile", "$RUN_DIR/xprof", RUN_DIR=run_dir + "//")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertEqual(_seen(r)["ARGS"][-2:], ["--profile", f"{run_dir}/{self.tag}/xprof"])
+    self.assertEqual(self._log(run_dir, 0)[-1], "host 0 exit 0")
+
+  def test_multihost_relative_dirs(self):
+    """A relative RUN_DIR, TMPDIR or JAX_CACHE_DIR is the caller's, not one under the directory the run starts from
+    (the one the package imports from): the log and the records go to RUN_DIR under the caller's directory, and
+    '$RUN_DIR' in an argument names it; the invocation's directory is made under the caller's TMPDIR; the run's
+    compile cache is the caller's."""
+    uid = uuid.uuid4().hex[:8]
+    run_dir, scratch, cache = f"runs-{uid}", f"scratch-{uid}", f"cache-{uid}"
+    for d in (run_dir, scratch, cache):  # where a run that took them from ROOT would leave them
+      self.addCleanup(shutil.rmtree, os.path.join(ROOT, d), ignore_errors=True)
+    caller = os.path.join(self.tmp, "caller")
+    os.makedirs(os.path.join(caller, scratch))
+    caller = os.path.realpath(caller)  # the shell's $PWD
+    r = self._run(
+        "ds_ep_multihost.sh",
+        "--profile",
+        "$RUN_DIR/xprof",
+        cwd=caller,
+        RUN_DIR=run_dir,
+        TMPDIR=scratch,
+        JAX_CACHE_DIR=cache,
+        FAKE_LEADERS="2",
+    )
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    seen, here = _seen(r), f"{caller}/{run_dir}/{self.tag}"
+    self.assertEqual(seen["ARGS"][-2:], ["--profile", f"{here}/xprof"])
+    self.assertEqual(seen["JAX_CACHE_DIR"], f"{caller}/{cache}")
+    record = seen["ARGS"][seen["ARGS"].index("--json") + 1]
+    self.assertRegex(record, rf"^{re.escape(caller)}/{scratch}/mpmd\.[A-Za-z0-9]{{8}}/mpmd_{re.escape(self.tag)}\.json$")
+    self.assertEqual(self._log(f"{caller}/{run_dir}", 0)[-1], "host 0 exit 0")
+    self.assertEqual(sorted(os.listdir(f"{here}/json")), [f"mpmd_{self.tag}.json", f"mpmd_{self.tag}.p2.json"])
+    self.assertEqual(os.listdir(os.path.dirname(record)), [f"mpmd_{self.tag}_host0.log"])
+    self.assertEqual([d for d in (run_dir, scratch, cache) if os.path.exists(os.path.join(ROOT, d))], [])
+
+  def test_multihost_host_ids(self):
+    """The host id names the log, whose first line says where the host is on several slices (a watcher of the logs
+    groups by it).  On one slice it is TPU_WORKER_ID, else JOB_COMPLETION_INDEX, else 0, also under a one-slice job's
+    MEGASCALE_*; on several, slice x hosts per slice (TPU_WORKER_HOSTNAMES' entries, the empty ones left out) +
+    worker: every host of 2 x 4 its own, worker 1 of slice 1 host 5, and up to 8 x 16, in decimal.  MAXTEXT_MPMD_*
+    take the place of the TPU job's variables."""
+    hosts, many = "h0,h1,h2,h3", ",".join(f"h{i}" for i in range(16))
+    cases = [
+        ({}, 0, ""),
+        (dict(TPU_WORKER_ID="3"), 3, ""),
+        (dict(JOB_COMPLETION_INDEX="5"), 5, ""),
+        (dict(TPU_WORKER_ID="2", JOB_COMPLETION_INDEX="5"), 2, ""),
+        (dict(TPU_WORKER_ID="3", TPU_WORKER_HOSTNAMES=hosts, MEGASCALE_SLICE_ID="0", MEGASCALE_NUM_SLICES="1"), 3, ""),
+        (dict(TPU_WORKER_ID="3", TPU_WORKER_HOSTNAMES=hosts, MEGASCALE_NUM_SLICES="1"), 3, ""),
+        *[
+            (
+                dict(
+                    TPU_WORKER_ID=str(w), MEGASCALE_SLICE_ID=str(k), MEGASCALE_NUM_SLICES="2", TPU_WORKER_HOSTNAMES=hosts
+                ),
+                4 * k + w,
+                f"slice {k} of 2, worker {w} of 4",
+            )
+            for k in (0, 1)
+            for w in range(4)
+        ],
+        (
+            dict(TPU_WORKER_ID="15", MEGASCALE_SLICE_ID="7", MEGASCALE_NUM_SLICES="8", TPU_WORKER_HOSTNAMES=many),
+            127,
+            "slice 7 of 8, worker 15 of 16",
+        ),
+        (
+            dict(TPU_WORKER_ID="08", MEGASCALE_SLICE_ID="1", MEGASCALE_NUM_SLICES="8", TPU_WORKER_HOSTNAMES=many),
+            24,
+            "slice 1 of 8, worker 8 of 16",
+        ),
+        (
+            dict(TPU_WORKER_ID="0", MEGASCALE_SLICE_ID="3", MEGASCALE_NUM_SLICES="4", TPU_WORKER_HOSTNAMES="a,,b,"),
+            6,
+            "slice 3 of 4, worker 0 of 2",
+        ),
+        (
+            dict(
+                MAXTEXT_MPMD_SLICE_ID="2",
+                MAXTEXT_MPMD_WORKER_ID="1",
+                MAXTEXT_MPMD_NUM_SLICES="3",
+                MAXTEXT_MPMD_HOSTS_PER_SLICE="4",
+                TPU_WORKER_ID="0",
+                MEGASCALE_SLICE_ID="0",
+                TPU_WORKER_HOSTNAMES=many,
+            ),
+            9,
+            "slice 2 of 3, worker 1 of 4",
+        ),
+    ]
+    for i, (env, host, where) in enumerate(cases):
+      with self.subTest(env=env):
+        run_dir = os.path.join(self.tmp, f"ids{i}")
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", RUN_DIR=run_dir, **env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(f"{run_dir}/{self.tag}/logs"), [f"mpmd_{self.tag}_host{host}.log"])
+        at = re.escape(f"{where}, ") if where else ""
+        self.assertRegex(
+            self._log(run_dir, host)[0], rf"^host {host} \({at}[^,)]+\): {re.escape(PIPELINE)} --distributed --stages 2$"
+        )
+
+  def test_multihost_refuses_bad_ids(self):
+    """Ids that would collide or pass the job's hosts stop the script before anything runs (exit 2, no directory, no
+    log): a value that is not a number; on several slices a worker past the slice's hosts, or no slice id (every slice
+    would be slice 0); a slice past the slice count (also a slice id without one).  So does a STEP_TAG with a '/',
+    which names this host's log and run records, files of one directory."""
+    two = dict(MEGASCALE_SLICE_ID="1", MEGASCALE_NUM_SLICES="2", TPU_WORKER_HOSTNAMES="a,b")
+    no_slice = "no slice id (MEGASCALE_SLICE_ID) in a job of 2 slices: every slice would be slice 0"
+    cases = [
+        (dict(STEP_TAG="sweep/step1"), "STEP_TAG=sweep/step1: a name, not a path (no '/')"),
+        (dict(TPU_WORKER_ID="x"), "not a number: 'x'"),
+        (dict(TPU_WORKER_ID="1", MEGASCALE_NUM_SLICES="2", TPU_WORKER_HOSTNAMES="a,b"), no_slice),
+        (dict(TPU_WORKER_ID="1", **dict(two, MEGASCALE_SLICE_ID="")), no_slice),
+        (dict(MAXTEXT_MPMD_NUM_SLICES="2", MAXTEXT_MPMD_WORKER_ID="1", MAXTEXT_MPMD_HOSTS_PER_SLICE="2"), no_slice),
+        (dict(MEGASCALE_SLICE_ID="-1"), "not a number: '-1'"),
+        (
+            dict(TPU_WORKER_ID="1", **dict(two, MEGASCALE_SLICE_ID="2")),
+            "slice 2 of a job of 2 (MEGASCALE_NUM_SLICES; 1 when unset): its ids would pass the job's 4 hosts",
+        ),
+        (dict(TPU_WORKER_ID="1", MEGASCALE_SLICE_ID="1", TPU_WORKER_HOSTNAMES="a,b"), "slice 1 of a job of 1 "),
+        (
+            dict(TPU_WORKER_ID="4", **two),
+            "worker 4 of a slice of 2 hosts (TPU_WORKER_HOSTNAMES, or a GCE TPU VM's worker-network-endpoints): the ids of"
+            " 2 slices would collide",
+        ),
+    ]
+    for env, msg in cases:
+      with self.subTest(env=env):
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", **env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"ds_ep_multihost.sh: {msg}", r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertFalse(os.path.exists(self.run_dir))
+        self.assertEqual(self._work_dirs(), [])
+
+  def test_multihost_refuses_pathways(self):
+    """Under Pathways ('proxy' JAX_PLATFORMS's first platform, any case or spacing, as pathways.is_proxy reads it)
+    ds_ep_multihost.sh starts nothing -- before even the flag set (an unknown one would exit 1), the host ids, the
+    work directory, the log, the run and the copy -- and says to run the one client through ds_ep_run.sh (exit 2).
+    'proxy' further down the list is no Pathways run: the host runs as ever."""
+    for platforms in ("proxy", "proxy,cpu", " Proxy ", "PROXY,tpu"):
+      with self.subTest(JAX_PLATFORMS=platforms):
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", JAX_PLATFORMS=platforms, MPMD_FLAG_SET="tpu8")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertRegex(
+            r.stderr,
+            r"^ds_ep_multihost\.sh: JAX_PLATFORMS=.* is Pathways: one client process drives every device, so there is "
+            r"no host of a multi-controller run \(--distributed\) to start: run the one client through ds_ep_run\.sh\n$",
+        )
+        self.assertFalse(os.path.exists(self.run_dir))
+        self.assertEqual(self._work_dirs(), [])
+    r = self._run("ds_ep_multihost.sh", "--stages", "2", JAX_PLATFORMS="cpu,proxy")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertEqual(_seen(r)["ARGS"][:2], ["-u", "-m"])
+    self.assertIn("--distributed", _seen(r)["ARGS"])
+    self._only_logs_left()
+
+  def test_multihost_log_on_several_slices(self):
+    """Under a step agent (a process on each host that runs a job's steps through the launcher, exporting WID, the id
+    it took for the host) whose WID is not this host's id -- one that numbers hosts by TPU_WORKER_ID -- the log's
+    second line says so: worker 1 of slice 1 of two 4-host slices is host 5, and an agent's WID 1 is not.  Nothing
+    outside an agent, under one whose WID is the host's id, or on one slice."""
+    two = dict(MEGASCALE_SLICE_ID="1", MEGASCALE_NUM_SLICES="2", TPU_WORKER_ID="1", TPU_WORKER_HOSTNAMES="h0,h1,h2,h3")
+    stale = (
+        "warning: the agent's WID 1 is not this host's id 5 (slice x hosts per slice + worker): an agent that "
+        "numbers hosts by TPU_WORKER_ID -- the slices' step logs collide, and a late or restarted agent skips steps"
+    )
+    for env, host, second in (
+        (two, 5, "LIBTPU_INIT_ARGS="),
+        (dict(two, WID="5"), 5, "LIBTPU_INIT_ARGS="),
+        (dict(two, WID="05"), 5, "LIBTPU_INIT_ARGS="),
+        (dict(two, WID="1"), 5, stale),
+        (dict(TPU_WORKER_ID="1", WID="1"), 1, "LIBTPU_INIT_ARGS="),
+    ):
+      with self.subTest(env=env):
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", **env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = self._log(self.run_dir, host)
+        self.assertRegex(log[0], rf'^host {host} \({"slice 1 of 2, worker 1 of 4, " if host == 5 else ""}[^,)]+\): ')
+        self.assertTrue(log[1].startswith(second), log[1])
+
+  def test_multihost_module_and_timeout(self):
+    """MODULE runs another entry point the same way, given only the arguments (no --distributed, no run record);
+    TIMEOUT kills a run that outlives it (KILL: exit 137), and the host still copies its log (TIMEOUT 0.2 here:
+    seconds, as `timeout` reads them, fractions too)."""
+    r = self._run("ds_ep_multihost.sh", "--x", "1", MODULE="some.entry_point")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertEqual(_seen(r)["ARGS"], ["-u", "-m", "some.entry_point", "--x", "1"])
+    self.assertRegex(self._log(self.run_dir, 0)[0], r"^host 0 \([^)]+\): some\.entry_point --x 1$")
+    self.assertEqual(os.listdir(os.path.join(self.run_dir, self.tag)), ["logs"])
+    r = self._run("ds_ep_multihost.sh", "--stages", "2", TIMEOUT="0.2", FAKE_SLEEP="60")
+    self.assertEqual(r.returncode, 137, r.stdout + r.stderr)
+    self.assertEqual(self._log(self.run_dir, 0)[-1], "host 0 exit 137")
+
+  def test_multihost_log_is_best_effort(self):
+    """A log the host can no longer write stops nothing -- here, from the middle of the run on, a symlink into a
+    directory that does not exist, which root cannot write either (a full disk, in a run): the run runs, the record it
+    wrote is still copied to RUN_DIR (the log is not: its path leads nowhere, and the link stays where the log would),
+    and the script exits with the run's status.  (A log another user left in /tmp under this log's name:
+    test_multihost_stale_files.)"""
+    for rc in ("0", "3"):
+      with self.subTest(rc=rc):
+        run_dir = os.path.join(self.tmp, f"middle{rc}")
+        log = f"mpmd_{self.tag}_host0.log"
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", RUN_DIR=run_dir, FAKE_RC=rc, FAKE_UNWRITABLE=log)
+        self.assertEqual(r.returncode, int(rc), r.stdout + r.stderr)
+        self.assertEqual(_seen(r)["ARGS"], PREFIX["ds_ep_multihost.sh"] + [self._record(r), "--stages", "2"])
+        self.assertIn(f"host 0 exit {rc}\n", r.stdout)
+        self.assertIn("tee: ", r.stderr)
+        if rc == "0":
+          self.assertIn(f"uploaded 1 files to {run_dir}/{self.tag}\n", r.stdout)
+          self.assertEqual(os.listdir(os.path.join(run_dir, self.tag)), ["json"])
+          self.assertEqual(os.listdir(os.path.join(run_dir, self.tag, "json")), [f"mpmd_{self.tag}.json"])
+        else:  # a failed run writes no record: nothing to copy
+          self.assertIn(f"uploaded 0 files to {run_dir}/{self.tag}\n", r.stdout)
+          self.assertFalse(os.path.exists(run_dir))
+        self._only_logs_left()
+
+  @unittest.skipUnless(shutil.which("curl"), "needs curl")
+  def test_multihost_host_ids_from_metadata(self):
+    """Where the environment names no worker -- a GCE TPU VM's holds none of the ids -- they come from the VM's metadata
+    server, as jax.distributed's GCE TPU VM detection takes them (GceTpuCluster): the worker is agent-worker-number,
+    the hosts a slice the entries of worker-network-endpoints (in either of its formats), MEGASCALE_* tpu-env's unless
+    set.  So the id is the process id jax derives there: worker 1 of 2 hosts host 1 on one slice, host 3 on slice 1
+    of 2.  A worker in the environment keeps the script off the server, and so does TPU_SKIP_MDS_QUERY (as it keeps
+    jax); with no server, or no worker number there (a GCE VM that is no TPU VM), or not a number, the worker is 0."""
+    from jax._src.clusters import cloud_tpu_cluster as ctc
+
+    one = {
+        "agent-worker-number": "1",
+        "worker-network-endpoints": "t1v-n-0-w-0,t1v-n-0-w-1",
+        "tpu-env": "ACCELERATOR_TYPE: 'v5p-16'\nTPU_WORKER_ID: '1'\n",
+    }
+    two = {
+        "agent-worker-number": "1",
+        "worker-network-endpoints": "t1v-n-1-w-0:0:10.0.1.2,t1v-n-1-w-1:1:10.0.1.3",
+        "tpu-env": "MEGASCALE_NUM_SLICES: '2'\nMEGASCALE_SLICE_ID: '1'\nTPU_WORKER_ID: '1'\n",
+    }
+    everything = ["agent-worker-number", "worker-network-endpoints", "tpu-env"]
+    # (metadata, environment, host id, where, the keys the script asks, whether jax's process id is checked)
+    cases = [
+        (one, {}, 1, "", everything, True),
+        (two, {}, 3, "slice 1 of 2, worker 1 of 2", everything, True),
+        (two, dict(MEGASCALE_SLICE_ID="0"), 1, "slice 0 of 2, worker 1 of 2", everything, True),
+        (two, dict(TPU_WORKER_ID="0"), 0, "", [], False),
+        (two, dict(TPU_SKIP_MDS_QUERY=""), 0, "", [], False),
+        ({}, {}, 0, "", ["agent-worker-number"], False),
+        ({"agent-worker-number": "<html>a portal</html>"}, {}, 0, "", ["agent-worker-number"], False),
+        (None, {}, 0, "", [], False),
+    ]
+    for i, (attrs, env, host, where, asked, jax_too) in enumerate(cases):
+      with self.subTest(metadata=attrs, env=env):
+        if attrs is None:  # nothing listens: a port held by a socket that does not accept
+          sock = self.enterContext(socket.socket())
+          sock.bind(("127.0.0.1", 0))
+          address, server = f"127.0.0.1:{sock.getsockname()[1]}", None
+        else:
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Metadata)
+          server.attrs, server.asked = attrs, []
+          # polled every 10 ms: shutdown waits out serve_forever's poll interval (default 0.5 s), at each server's
+          # cleanup
+          threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.01), daemon=True).start()
+          self.addCleanup(server.server_close)
+          self.addCleanup(server.shutdown)
+          address = f"127.0.0.1:{server.server_address[1]}"
+        run_dir = os.path.join(self.tmp, f"md{i}")
+        more = {"TPU_SKIP_MDS_QUERY": None, "GCE_METADATA_IP": address, "RUN_DIR": run_dir, **env}
+        r = self._run("ds_ep_multihost.sh", "--stages", "2", **more)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(f"{run_dir}/{self.tag}/logs"), [f"mpmd_{self.tag}_host{host}.log"])
+        at = re.escape(f"{where}, ") if where else ""
+        self.assertRegex(self._log(run_dir, host)[0], rf"^host {host} \({at}[^,)]+\): ")
+        if server is not None:
+          self.assertEqual(sorted(server.asked), sorted(asked))
+        if jax_too:
+          get = lambda key, attrs=attrs: (attrs[key], 200)
+          with mock.patch.dict(os.environ, env), mock.patch.object(ctc, "get_metadata", get):
+            for k in ("MEGASCALE_SLICE_ID", "MEGASCALE_NUM_SLICES"):
+              if k not in env:
+                os.environ.pop(k, None)
+            self.assertEqual(ctc.GceTpuCluster.get_process_id(), host)
 
 
 if __name__ == "__main__":
