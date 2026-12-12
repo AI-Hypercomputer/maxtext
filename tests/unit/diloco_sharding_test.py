@@ -132,5 +132,37 @@ class RemoveMeshAxisFromRulesTest(unittest.TestCase):
       nn.logical_to_mesh_sharding(PartitionSpec("diloco", "embed"), submesh, rules)
 
 
+class AddAndRemoveDilocoShardingTest(unittest.TestCase):
+
+  def test_round_trip_preserves_memory_kind_and_leaves_non_diloco_untouched(self):
+    devices = _two_replica_devices(diloco_axis=0)
+    mesh = jax.sharding.Mesh(devices, ("diloco", "data", "fsdp"))
+    no_diloco_mesh = jax.sharding.Mesh(np.reshape(devices, (-1, 1)), ("data", "fsdp"))
+    tree = {
+        "host_param": jax.sharding.NamedSharding(mesh, PartitionSpec("fsdp"), memory_kind="pinned_host"),
+        "device_param": jax.sharding.NamedSharding(mesh, PartitionSpec("data", "fsdp"), memory_kind="device"),
+        "default_param": jax.sharding.NamedSharding(mesh, PartitionSpec()),
+        "other_mesh": jax.sharding.NamedSharding(no_diloco_mesh, PartitionSpec("data"), memory_kind="pinned_host"),
+        "passthrough": None,
+    }
+
+    with_diloco = diloco_sharding.add_diloco_to_sharding(tree)
+    expected_with_diloco = {
+        "host_param": jax.sharding.NamedSharding(mesh, PartitionSpec("diloco", "fsdp"), memory_kind="pinned_host"),
+        "device_param": jax.sharding.NamedSharding(mesh, PartitionSpec("diloco", "data", "fsdp"), memory_kind="device"),
+        "default_param": jax.sharding.NamedSharding(
+            mesh, PartitionSpec("diloco"), memory_kind=tree["default_param"].memory_kind
+        ),
+        "other_mesh": tree["other_mesh"],
+        "passthrough": None,
+    }
+    self.assertEqual(with_diloco, expected_with_diloco)
+
+    restored = diloco_sharding.remove_diloco_from_sharding(with_diloco)
+    self.assertEqual(restored, tree)
+    # Calling remove_diloco_from_sharding on shardings without a leading 'diloco' axis is a no-op.
+    self.assertEqual(diloco_sharding.remove_diloco_from_sharding(tree), tree)
+
+
 if __name__ == "__main__":
   unittest.main()

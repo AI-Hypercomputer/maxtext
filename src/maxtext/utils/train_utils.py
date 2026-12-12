@@ -391,11 +391,16 @@ def jit_train_and_eval_step(
 ):
   """Returns a JIT-compiled train and eval step function."""
   if config.enable_diloco:
-    train_step_partial = functools.partial(train_step, model, config, state_mesh_shardings, params_shardings)
     if not isinstance(state_mesh_shardings, diloco.DiLoCoTrainState):
       raise TypeError(
           f"enable_diloco requires state_mesh_shardings to be a DiLoCoTrainState, got {type(state_mesh_shardings)}."
       )
+    # Inner train_step runs inside drjax.map_fn on a single replica, so it expects
+    # single-replica nnx.State shardings without the leading 'diloco' axis.
+    inner_state_mesh_shardings = diloco_sharding.remove_diloco_from_sharding(state_mesh_shardings.inner_state)
+    if params_shardings is None:
+      params_shardings, _ = sharding.maybe_update_params_sharding_with_opt(config, inner_state_mesh_shardings)
+    train_step_partial = functools.partial(train_step, model, config, inner_state_mesh_shardings, params_shardings)
     train_step = diloco.build_diloco_train_step(
         config,
         train_step_partial,
