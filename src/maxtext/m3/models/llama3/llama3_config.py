@@ -64,6 +64,7 @@ class Llama3Config(ModelConfig):
         "tensor": {"num_attention_heads": self.num_attention_heads, "num_key_value_heads": self.num_key_value_heads},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = "llama3.modeling_llama3:create_llama3_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "decoder_block": "llama2",
       "mlp_activations": ["silu", "linear"],

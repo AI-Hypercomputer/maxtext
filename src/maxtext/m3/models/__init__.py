@@ -31,6 +31,8 @@ serving mesh with `ServingSharding` and `PagedAttentionKernel`.
 
 from collections.abc import Callable
 import dataclasses
+import importlib
+import sys
 
 from flax import nnx
 import jax
@@ -38,17 +40,12 @@ import jax.numpy as jnp
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as _m3_moe
 from maxtext.m3.core import sharding as m3_sharding
-from maxtext.m3.models.deepseek_v3 import modeling_deepseek_v3  # pylint: disable=no-name-in-module
-from maxtext.m3.models.llama3 import modeling_llama3  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3.modeling_qwen3 import create_qwen3_model  # pylint: disable=no-name-in-module
+from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import qwen3_8_flops  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import create_qwen3_8_flash_next_model  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3_moe import modeling_qwen3_moe  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_vl import qwen3_vl_flops  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3 import qwen3_flops  # pylint: disable=no-name-in-module
-from maxtext.m3.models.registry import get_model_config
+from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY, get_model_config
 
 
 def create_glm5_3_flash_model(config, mesh=None, *, rngs, **kwargs):
@@ -71,27 +68,21 @@ def create_granitemoe_model(config, mesh=None, *, rngs, **kwargs):
   return modeling_granitemoe.create_granitemoe_model(config, mesh=mesh, rngs=rngs, **kwargs)
 
 
-# TODO(m3): Derive from `MODEL_GARDEN_REGISTRY` presets (e.g. a lazily imported constructor per family config).
+def _resolve_constructor(model_cls: type[ModelConfig]) -> Callable:
+  """Imports `model_cls.MODEL_CONSTRUCTOR` (`"<module>:<function>"`, relative to this package)."""
+  module_name, sep, attr = model_cls.MODEL_CONSTRUCTOR.partition(":")
+  if not sep or not attr:
+    raise ValueError(
+        f"{model_cls.__name__}.MODEL_CONSTRUCTOR must be '<module>:<function>' relative to {__name__}; "
+        f"got {model_cls.MODEL_CONSTRUCTOR!r}."
+    )
+  module = importlib.import_module(f"{__name__}.{module_name}") if module_name else sys.modules[__name__]
+  return getattr(module, attr)
+
+
+# Model constructors by name, one per `MODEL_GARDEN_REGISTRY` preset (its family's `MODEL_CONSTRUCTOR`).
 MODEL_REGISTRY: dict[str, Callable] = {
-    "deepseek3-671b": modeling_deepseek_v3.create_deepseek_v3_model,
-    "deepseek3-tiny": modeling_deepseek_v3.create_deepseek_v3_model,
-    "glm5.3-flash": create_glm5_3_flash_model,
-    "granite-3.0-1b-a400m": create_granitemoe_model,
-    "granitemoe": create_granitemoe_model,
-    "llama3.1-8b": modeling_llama3.create_llama3_model,
-    "llama3.1-70b": modeling_llama3.create_llama3_model,
-    "llama3.1-405b": modeling_llama3.create_llama3_model,
-    "llama3.3-70b": modeling_llama3.create_llama3_model,
-    "qwen3-0.6b": create_qwen3_model,
-    "qwen3-30b-a3b": modeling_qwen3_moe.create_qwen3_moe_model,
-    "qwen3-30b-a3b-base": modeling_qwen3_moe.create_qwen3_moe_model,
-    "qwen3-235b-a22b": modeling_qwen3_moe.create_qwen3_moe_model,
-    "qwen3-480b-a35b": modeling_qwen3_moe.create_qwen3_moe_model,
-    "qwen3-vl-2b": create_qwen3_vl_model,
-    "qwen3.8-flash-next": create_qwen3_8_flash_next_model,
-    # Debug-only mini variant of qwen3.8-flash-next: same architecture and constructor, shrunk to
-    # 4 layers / 1 cycle (`Qwen3_8FlashNextConfig.qwen3_8_flash_next_mini`). Used only by CPU/CI unit tests.
-    "qwen3.8-flash-next-mini": create_qwen3_8_flash_next_model,
+    name: _resolve_constructor(type(get_model_config(name))) for name in MODEL_GARDEN_REGISTRY
 }
 
 # Mesh axes each model implements; `create_model` and the mesh validator refuse the rest. This is the preset's

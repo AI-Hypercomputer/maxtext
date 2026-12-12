@@ -155,6 +155,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
         "expert": {"n_routed_experts": self.n_routed_experts},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_8_flash_next.modeling_qwen3_8_flash_next:create_qwen3_8_flash_next_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "decoder_block": "qwen3_next",
       "use_m3_model": True,

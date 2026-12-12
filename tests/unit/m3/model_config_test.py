@@ -33,16 +33,22 @@ from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.deepseek_v3 import modeling_deepseek_v3
 from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
+from maxtext.m3.models.llama3 import modeling_llama3
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
+from maxtext.m3.models.qwen3 import modeling_qwen3
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
+from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
+from maxtext.m3.models.qwen3_moe import modeling_qwen3_moe
 from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
+from maxtext.m3.models.qwen3_vl import modeling_qwen3_vl
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
 from maxtext.m3.models.registry import (
     MODEL_GARDEN_REGISTRY,
@@ -185,6 +191,27 @@ class ModelConfigTest(parameterized.TestCase):
       ModelConfig(model_type="x", vocab_size=0, hidden_size=16, num_hidden_layers=1)
     with self.assertRaises(ValidationError):
       ModelConfig(model_type="x", vocab_size=16, hidden_size=16, num_hidden_layers=1, extra_key=1)
+
+  def test_model_registry_comes_from_family_constructors(self):
+    # `MODEL_REGISTRY` has one entry per preset, resolved from the family's `MODEL_CONSTRUCTOR`.
+    expected = {
+        "deepseek3-tiny": modeling_deepseek_v3.create_deepseek_v3_model,
+        "glm5.3-flash": m3_models.create_glm5_3_flash_model,
+        "granitemoe": m3_models.create_granitemoe_model,
+        "llama3.1-8b": modeling_llama3.create_llama3_model,
+        "qwen3-0.6b": modeling_qwen3.create_qwen3_model,
+        "qwen3-30b-a3b": modeling_qwen3_moe.create_qwen3_moe_model,
+        "qwen3-vl-2b": modeling_qwen3_vl.create_qwen3_vl_model,
+        "qwen3.8-flash-next-mini": modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model,
+    }
+    for name, constructor in expected.items():
+      with self.subTest(model=name):
+        self.assertIs(m3_models.MODEL_REGISTRY[name], constructor)
+    for model_cls in {type(factory()) for factory in MODEL_GARDEN_REGISTRY.values()}:
+      with self.subTest(model_cls=model_cls.__name__):
+        self.assertTrue(model_cls.MODEL_CONSTRUCTOR, f"{model_cls.__name__} sets no MODEL_CONSTRUCTOR")
+    with self.assertRaisesRegex(ValueError, "must be '<module>:<function>'"):
+      m3_models._resolve_constructor(_StubDenseConfig)  # pylint: disable=protected-access
 
   def test_registry_matches_m3_model_registry(self):
     self.assertEqual(set(MODEL_GARDEN_REGISTRY), set(m3_models.MODEL_REGISTRY))

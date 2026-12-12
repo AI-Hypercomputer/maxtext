@@ -186,6 +186,7 @@ class Glm5ModelConfig(ModelConfig):
         "expert": {"n_routed_experts": self.n_routed_experts},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = ":create_glm5_3_flash_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       # Required by the `MaxTextConfig` validator when `use_indexer` is true.
       "attention_type": "mla",

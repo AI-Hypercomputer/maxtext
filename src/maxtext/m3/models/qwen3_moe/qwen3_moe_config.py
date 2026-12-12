@@ -71,6 +71,7 @@ class Qwen3MoeConfig(ModelConfig):
         "expert": {"num_experts": self.num_experts},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_moe.modeling_qwen3_moe:create_qwen3_moe_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "decoder_block": "qwen3_moe",
       "mlp_activations": ["silu", "linear"],

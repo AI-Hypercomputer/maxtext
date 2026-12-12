@@ -110,6 +110,7 @@ class DeepseekV3Config(ModelConfig):
         "expert": {"n_routed_experts": self.n_routed_experts},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = "deepseek_v3.modeling_deepseek_v3:create_deepseek_v3_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "decoder_block": "deepseek",
       "attention_type": "mla",

@@ -88,6 +88,7 @@ class Qwen3VLConfig(Qwen3Config):
     """Mesh axes Qwen3-VL implements (`MODEL_SUPPORTED_MESH_AXES`); narrower than `Qwen3Config`."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_vl.modeling_qwen3_vl:create_qwen3_vl_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       **{k: v for k, v in Qwen3Config.PYCONFIG_CONSTANTS.items() if k != "tokenizer_type"},
       "vision_encoder_block": "qwen3_vl",

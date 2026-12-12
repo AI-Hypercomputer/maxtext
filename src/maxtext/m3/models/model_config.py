@@ -61,6 +61,10 @@ class ModelConfig(BaseModel):
 
   # `MaxTextConfig` mapping (transitional, used by `to_pyconfig_dict()` and the `from_pyconfig` bridge):
   # `{pyconfig_key: field}` for values read from this config, and fixed `{pyconfig_key: value}` settings.
+  # The family's model constructor, as `"<module>:<function>"` relative to the `maxtext.m3.models` package (an empty
+  # module names the package itself). `models.MODEL_REGISTRY` resolves it for every registered preset, so this module
+  # stays free of modeling imports.
+  MODEL_CONSTRUCTOR: ClassVar[str] = ""
   PYCONFIG_KEYS: ClassVar[dict[str, str]] = {}
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {}
 

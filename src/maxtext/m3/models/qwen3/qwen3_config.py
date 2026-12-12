@@ -65,6 +65,7 @@ class Qwen3Config(ModelConfig):
         "tensor": {"num_attention_heads": self.num_attention_heads, "num_key_value_heads": self.num_key_value_heads},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3.modeling_qwen3:create_qwen3_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "mlp_activations": ["silu", "linear"],
       "decoder_block": "qwen3",

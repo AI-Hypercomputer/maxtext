@@ -91,6 +91,7 @@ class GraniteMoeModelConfig(ModelConfig):
         "expert": {"num_local_experts": self.num_local_experts},
     }
 
+  MODEL_CONSTRUCTOR: ClassVar[str] = ":create_granitemoe_model"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "use_m3_model": True,
       "mlp_activations": ["silu", "linear"],
