@@ -274,6 +274,36 @@ class FragmentedTreeManipulator:
     if not 0 <= fragment_idx < self.num_fragments:
       raise ValueError(f"fragment_idx ({fragment_idx}) must be in [0, {self.num_fragments}).")
 
+  def _belongs_to_fragment(self, keystr: str, fragment_idx: int) -> bool:
+    if self.keypath_to_is_scanned.get(keystr, False):
+      return fragment_idx > 0
+    if keystr in self.bucketized_leaves:
+      return self._bucket_rows(keystr, fragment_idx) is not None
+    return fragment_idx == 0
+
+  def stage_fragment_leaves(self, tree: Any, fragment_idx: int, memory_space: Any) -> Any:
+    """Moves only leaves touched by `fragment_idx` to `memory_space`, leaving others untouched."""
+    self._check_fragment_idx(fragment_idx)
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    if len(leaves) == len(self.leaf_keystrs):
+      keystrs = self.leaf_keystrs
+    else:
+      keystrs = [jax.tree_util.keystr(kp) for kp, _ in jax.tree_util.tree_flatten_with_path(tree)[0]]
+    selected_leaves = []
+    selected_indices = []
+    for idx, (keystr, leaf) in enumerate(zip(keystrs, leaves)):
+      leaf_space = getattr(getattr(leaf, "aval", None), "memory_space", None)
+      if self._belongs_to_fragment(keystr, fragment_idx) and leaf_space is not None and leaf_space != memory_space:
+        selected_leaves.append(leaf)
+        selected_indices.append(idx)
+    if not selected_leaves:
+      return tree
+    staged_leaves = jax.device_put(selected_leaves, memory_space)
+    new_leaves = list(leaves)
+    for idx, staged_leaf in zip(selected_indices, staged_leaves):
+      new_leaves[idx] = staged_leaf
+    return jax.tree_util.tree_unflatten(treedef, new_leaves)
+
   def get_flat_fragment(self, tree: Any, fragment_idx: int, has_replica_dim: bool = False) -> dict[str, Any]:
     """Extracts a flat dictionary containing parameters for the specified fragment index.
 

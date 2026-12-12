@@ -61,7 +61,9 @@ def replace_nnx_model_params_frag(
   """Replaces a single parameter fragment in an NNX TrainState with optional alpha interpolation."""
   s_model = s["model"] if hasattr(s, "keys") else s.model
   graphdef, full_params, non_param_state = nnx.split(s_model, nnx.Param, ...)
-  full_params_dict = full_params.to_pure_dict()
+  # Stage only leaves touched by `frag_idx` on device so alpha-blending and `apply_flat_fragment`
+  # do not mix `Host` and `Device` operands or pull untouched host-offloaded leaves into HBM.
+  full_params_dict = manipulator.stage_fragment_leaves(full_params.to_pure_dict(), frag_idx, jax.memory.Space.Device)
   if alpha > 0.0:
     inner_frag = manipulator.get_flat_fragment(full_params_dict, frag_idx, has_replica_dim=False)
     merged_frag = jax.tree.map(lambda i, o: alpha * i + (1 - alpha) * o, inner_frag, outer_frag_replica)

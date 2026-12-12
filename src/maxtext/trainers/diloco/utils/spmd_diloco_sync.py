@@ -28,20 +28,48 @@ from maxtext.utils.diloco_sharding import add_diloco_to_sharding
 import optax
 
 
+def _match_memory_space(new_tree: Any, ref_tree: Any) -> Any:
+  """Restores each leaf's `memory_space` to match `ref_tree` so `lax.cond` branches agree."""
+  new_leaves, treedef = jax.tree_util.tree_flatten(new_tree)
+  ref_leaves = jax.tree_util.tree_leaves(ref_tree)
+  selected_leaves = []
+  selected_spaces = []
+  selected_indices = []
+  for idx, (new_leaf, ref_leaf) in enumerate(zip(new_leaves, ref_leaves)):
+    ref_space = getattr(getattr(ref_leaf, "aval", None), "memory_space", None)
+    new_space = getattr(getattr(new_leaf, "aval", None), "memory_space", None)
+    if ref_space is not None and ref_space != new_space:
+      selected_leaves.append(new_leaf)
+      selected_spaces.append(ref_space)
+      selected_indices.append(idx)
+  if not selected_leaves:
+    return new_tree
+  transferred = jax.device_put(selected_leaves, selected_spaces)
+  result_leaves = list(new_leaves)
+  for idx, leaf in zip(selected_indices, transferred):
+    result_leaves[idx] = leaf
+  return jax.tree_util.tree_unflatten(treedef, result_leaves)
+
+
 def synchronize_full_state(
     state: Any,
     outer_optimizer: optax.GradientTransformation,
     mesh: jax.sharding.Mesh | None = None,
 ) -> Any:
   """Synchronizes all parameters across DiLoCo replicas for vanilla SPMD DiLoCo."""
-  broadcast_outer_params = drjax.broadcast(state.params, mesh=mesh)
+  # Stage outer params, outer optimizer state, and inner params on device so
+  # `y - x` and `outer_optimizer.update` do not mix `host` and `device` operands
+  # when `parameter_memory_host_offload=True` (no-op when already on device).
+  outer_params = jax.device_put(state.params, jax.memory.Space.Device)
+  outer_opt_state = jax.device_put(state.outer_opt_state, jax.memory.Space.Device)
+  broadcast_outer_params = drjax.broadcast(outer_params, mesh=mesh)
   _, inner_model_params, _ = nnx.split(state.inner_state.model, nnx.Param, ...)
-  inner_model_params = inner_model_params.to_pure_dict()
+  inner_model_params = jax.device_put(inner_model_params.to_pure_dict(), jax.memory.Space.Device)
 
   model_delta = jax.tree.map(lambda x, y: y - x, inner_model_params, broadcast_outer_params)
   averaged_pseudo_grad = drjax.reduce_mean(model_delta)
-  updates, new_opt_state = outer_optimizer.update(averaged_pseudo_grad, state.outer_opt_state, state.params)
-  new_outer_params = optax.apply_updates(state.params, updates)
+  updates, new_opt_state = outer_optimizer.update(averaged_pseudo_grad, outer_opt_state, outer_params)
+  new_outer_params = optax.apply_updates(outer_params, updates)
 
   new_inner_state = drjax.map_fn(
       lambda s: replace_nnx_model_params(s, new_outer_params),
@@ -49,9 +77,9 @@ def synchronize_full_state(
       mesh=mesh,
   )
   return state.replace(
-      params=new_outer_params,
-      outer_opt_state=new_opt_state,
-      inner_state=new_inner_state,
+      params=_match_memory_space(new_outer_params, state.params),
+      outer_opt_state=_match_memory_space(new_opt_state, state.outer_opt_state),
+      inner_state=_match_memory_space(new_inner_state, state.inner_state),
   )
 
 
@@ -63,9 +91,16 @@ def synchronize_fragment_state(
     mesh: jax.sharding.Mesh | None = None,
 ) -> Any:
   """Synchronizes a single parameter fragment across DiLoCo replicas in streaming SPMD DiLoCo."""
-  # 1. Extract global and local parameters for the fragment
-  outer_params_frag = manipulator.get_flat_fragment(state.params, frag_idx, has_replica_dim=False)
-  inner_model_params = nnx.filter_state(state.inner_state.model, nnx.Param).to_pure_dict()
+  # 1. Stage only leaves touched by `frag_idx` on device before slicing so XLA does not emit
+  # strided host DMAs (`dynamic-slice-start` on host memory) or pull untouched leaves into HBM.
+  outer_params_staged = manipulator.stage_fragment_leaves(state.params, frag_idx, jax.memory.Space.Device)
+  trace_staged = manipulator.stage_fragment_leaves(state.outer_opt_state[0].trace, frag_idx, jax.memory.Space.Device)
+  inner_model_params = manipulator.stage_fragment_leaves(
+      nnx.filter_state(state.inner_state.model, nnx.Param).to_pure_dict(),
+      frag_idx,
+      jax.memory.Space.Device,
+  )
+  outer_params_frag = manipulator.get_flat_fragment(outer_params_staged, frag_idx, has_replica_dim=False)
   inner_params_frag = manipulator.get_flat_fragment(inner_model_params, frag_idx, has_replica_dim=True)
 
   # 2. Compute the pseudo-gradient: outer - inner
@@ -76,7 +111,7 @@ def synchronize_fragment_state(
   averaged_pseudo_grad = drjax.reduce_mean(unreduced_grads)
 
   # 4. Extract outer optimizer state for this fragment (TraceState is (trace, EmptyState))
-  trace_frag = manipulator.get_flat_fragment(state.outer_opt_state[0].trace, frag_idx, has_replica_dim=False)
+  trace_frag = manipulator.get_flat_fragment(trace_staged, frag_idx, has_replica_dim=False)
   opt_state_frag = (optax.TraceState(trace=trace_frag), optax.EmptyState())
 
   # 5. Run outer optimizer on the fragment
@@ -86,15 +121,15 @@ def synchronize_fragment_state(
   new_outer_params_frag = optax.apply_updates(outer_params_frag, updates_frag)
 
   # 6. Re-merge updated params and optimizer states back to full PyTree
-  new_params = manipulator.apply_flat_fragment(state.params, frag_idx, new_outer_params_frag, has_replica_dim=False)
-  new_trace = manipulator.apply_flat_fragment(
-      state.outer_opt_state[0].trace, frag_idx, new_opt_state_frag[0].trace, has_replica_dim=False
+  new_params = manipulator.apply_flat_fragment(
+      outer_params_staged, frag_idx, new_outer_params_frag, has_replica_dim=False
   )
+  new_trace = manipulator.apply_flat_fragment(trace_staged, frag_idx, new_opt_state_frag[0].trace, has_replica_dim=False)
   new_outer_opt_state = (optax.TraceState(trace=new_trace), state.outer_opt_state[1])
 
   return state.replace(
-      params=new_params,
-      outer_opt_state=new_outer_opt_state,
+      params=_match_memory_space(new_params, state.params),
+      outer_opt_state=_match_memory_space(new_outer_opt_state, state.outer_opt_state),
   )
 
 
@@ -106,7 +141,10 @@ def apply_fragment_to_inner_state(
     mesh: jax.sharding.Mesh | None = None,
 ) -> Any:
   """Broadcasts synced outer parameter fragment and updates inner state across replicas."""
-  outer_params_frag = manipulator.get_flat_fragment(state.params, frag_idx, has_replica_dim=False)
+  # Stage only leaves touched by `frag_idx` on device before slicing to avoid strided host DMAs
+  # on non-IOVA TPUs without moving untouched host-offloaded leaves into HBM.
+  outer_params_staged = manipulator.stage_fragment_leaves(state.params, frag_idx, jax.memory.Space.Device)
+  outer_params_frag = manipulator.get_flat_fragment(outer_params_staged, frag_idx, has_replica_dim=False)
   broadcast_outer_frag = drjax.broadcast(outer_params_frag, mesh=mesh)
 
   new_inner_state = drjax.map_fn(
@@ -114,7 +152,7 @@ def apply_fragment_to_inner_state(
       (state.inner_state, broadcast_outer_frag),
       mesh=mesh,
   )
-  return state.replace(inner_state=new_inner_state)
+  return state.replace(inner_state=_match_memory_space(new_inner_state, state.inner_state))
 
 
 def _normalize_diloco_step(
