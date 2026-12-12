@@ -539,6 +539,11 @@ class StreamRunsTest(unittest.TestCase):
         ("1f1b", sc.one_f_one_b(4, 8, place), place),
         ("gpipe on V, one microbatch", sc.gpipe(4, 1, sc.placement(2, 2, "v")), sc.placement(2, 2, "v")),
         ("interleaved", sc.merge(sc.megatron_interleaved(2, 2, 4), place, sc.COST, n_micro=4)[0], place),
+        (
+            "dualpipev, unpaired",
+            sc.merge(sc.dualpipe_v(2, 4, pair_stages=()), sc.placement(2, 2, "v"), sc.COST, n_micro=4)[0],
+            sc.placement(2, 2, "v"),
+        ),
     ):
       with self.subTest(name), self.assertRaisesRegex(sc.ScheduleError, "as a run of [13]: a stream pairs"):
         sc.stream_runs(order, pl)
@@ -897,6 +902,19 @@ def n_pairs(streams):
   return sum(isinstance(it[0], tuple) for st in streams for it in st)
 
 
+def stage_ops(streams):
+  """Per-stage streams with each pair as its two ops: what each stage runs, in its order."""
+  return [[a for it in st for a in (it if isinstance(it[0], tuple) else (it,))] for st in streams]
+
+
+# Costs of a V=2 model with every op halved (a chunk is half a stage's layers), B = I + W and the fused last chunk
+# F + I + W: unit costs (F = I = W = 1) and remat ones (the recompute in I: I = 2).
+UNIT = {"F": 0.5, "B": 1.0, "I": 0.5, "W": 0.5, "A": 1.5}
+REMAT = {"F": 0.5, "B": 1.5, "I": 1.0, "W": 0.5, "A": 1.5}
+# The v6e tiles' costs with the backward split as W = (B - F) / 2, I the rest.
+_T = sc.V6E_TILES_COSTS
+TILES_IW = dict(_T, I=(_T["B"] + _T["F"]) / 2, W=(_T["B"] - _T["F"]) / 2)
+
 # 1F1B's stage-0 lifetimes are uneven: 0F0 0F1 0B0 0F2 0B1 0B2 (sets of 2, 3, 2 ops).
 LIVES = [
     (0, "F", 0),
@@ -915,7 +933,120 @@ LIVES = [
 
 
 class GeneratorsTest(unittest.TestCase):
-  """Megatron's interleaved 1F1B, its F&B pairs, and the stash post-pass."""
+  """DualPipeV, Megatron's interleaved 1F1B, their F&B pairs, and the stash post-pass."""
+
+  def test_dualpipev_valid(self):
+    for s in (2, 3, 4):
+      place = sc.placement(s, 2, "v")
+      for m in range(2 * s, 4 * s + 1):
+        for zb in (False, True):
+          for pairs in (None, (), (s - 1,)):
+            with self.subTest(s=s, m=m, zb=zb, pairs=pairs):
+              streams = sc.dualpipe_v(s, m, zb=zb, pair_stages=pairs)
+              order, fuse, _ = sc.merge(streams, place, sc.COST, n_micro=m)
+              sc.validate(order, place, m, fuse=fuse)  # fifo included
+              self.assertEqual(len(fuse), n_pairs(streams))
+              kinds = {k for _, k, _ in order}
+              self.assertEqual("I" in kinds or "W" in kinds, zb)
+              self.assertFalse(any(c == 0 and k in "IW" for c, k, _ in order))
+    with self.assertRaisesRegex(ValueError, "n_micro >= 2 \\* n_stages"):
+      sc.dualpipe_v(2, 3)
+
+  def test_dualpipev_pair_count(self):
+    # 5 pairs at M=4, 17 at M=8, 41 at M=16.  Stage 0's pairs are all A&B0 (its F0B1 has no B1: that is inside A);
+    # stage 1 runs its first F0B1 as two ops.
+    self.assertEqual([n_pairs(sc.dualpipe_v(2, m)) for m in (4, 8, 16)], [5, 17, 41])
+    streams = sc.dualpipe_v(2, 8)
+    self.assertEqual([n_pairs([st]) for st in streams], [6, 11])
+    self.assertTrue(all(it[0][0] == 3 and it[1][0] == 0 for it in streams[0] if isinstance(it[0], tuple)))
+    self.assertEqual(n_pairs(sc.dualpipe_v(2, 8, zb=True)), 17)
+    self.assertEqual(n_pairs(sc.dualpipe_v(2, 8, pair_stages={1})), 11)
+    self.assertEqual(n_pairs(sc.dualpipe_v(2, 8, pair_stages=())), 0)
+    # DeepSeek's per-rank count, 2M - 3S + r + 1 - [r = S-1], less the M-2S+1 F0B1 of stage 0: at S=4, M=16,
+    # [21 - 9, 22, 23, 23]
+    self.assertEqual([n_pairs([st]) for st in sc.dualpipe_v(4, 16)], [12, 22, 23, 23])
+    # unpaired, the same op sequence per stage
+    self.assertEqual(stage_ops(sc.dualpipe_v(3, 9)), stage_ops(sc.dualpipe_v(3, 9, pair_stages=())))
+    self.assertEqual(sc.dualpipe_v(3, 9, pair_stages=()), stage_ops(sc.dualpipe_v(3, 9, pair_stages=())))
+
+  def test_dualpipev_break_even(self):
+    """S=2, M=8 under the v6e tiles' costs, xfer 1 ms: unpaired DualPipeV is 1300.0 ms, behind circular search's order
+    (1293.9).  Paired on both stages (17 pairs: 1330.0 ms at pair gain g = 0, 1313.0 at g = 2) it passes unpaired
+    DualPipeV at g ~ 3.6 ms a pair and the search order at g ~ 4.4; paired on stage 1 alone (11 pairs: 1306.9 and
+    1299.9), at g ~ 2.0 and ~ 4.0 -- where the table carries a measured 1.9."""
+    tiles, vee, circ = sc.V6E_TILES_COSTS, sc.placement(2, 2, "v"), sc.placement(2, 2)
+    searched = sc.timed_simulate(sc.search(4, 8, circ)[0], circ, tiles, 1.0, fuse_last=True)[0]
+
+    def mk(g, ps=None):
+      return sc.merge(sc.dualpipe_v(2, 8, pair_stages=ps), vee, tiles, 1.0, g, n_micro=8)[2]
+
+    unpaired = mk(0.0, ())
+    self.assertAlmostEqual(searched, 1293.94, delta=0.01)
+    self.assertAlmostEqual(unpaired, 1299.99, delta=0.01)
+    self.assertAlmostEqual(sc.timed_search(4, 8, circ, tiles, 1.0, fuse_last=True)[2], 1263.64, delta=0.01)
+    for ps, at0, at2, vs_unpaired, vs_search in ((None, 1330.0, 1312.97, 3.62, 4.38), ({1}, 1306.9, 1299.87, 1.96, 3.98)):
+      with self.subTest(pair_stages=ps):
+        self.assertAlmostEqual(mk(0.0, ps), at0, delta=0.01)
+        self.assertAlmostEqual(mk(2.0, ps), at2, delta=0.01)
+        self.assertGreater(mk(vs_unpaired - 0.01, ps), unpaired)
+        self.assertLess(mk(vs_unpaired + 0.01, ps), unpaired)
+        self.assertGreater(mk(vs_search - 0.01, ps), searched)
+        self.assertLess(mk(vs_search + 0.01, ps), searched)
+
+  def test_dualpipev_memory(self):
+    # 2S + 1 residual sets in flight on the busier stages (a pair's F allocates before its B frees one), 2S on stage 0,
+    # whatever M -- against 16 on stage 0 for circular search's order at M = 8, every microbatch of both its chunks
+    for s in (2, 3, 4, 8):
+      place = sc.placement(s, 2, "v")
+      for m in (2 * s, 3 * s, 8 * s):
+        for ps in (None, ()):
+          with self.subTest(s=s, m=m, pair_stages=ps):
+            order, _, _ = sc.merge(sc.dualpipe_v(s, m, pair_stages=ps), place, sc.COST, n_micro=m)
+            self.assertEqual(sc.peak_bytes(order, place, None, {"r": 1}), [2 * s] + [2 * s + 1] * (s - 1))
+    circ = sc.placement(2, 2)
+    self.assertEqual(max(sc.peak_bytes(sc.search(4, 8, circ)[0], circ, None, {"r": 1})), 16)
+    place = sc.placement(2, 2, "v")
+    order, _, _ = sc.merge(sc.dualpipe_v(2, 8, zb=True), place, sc.COST, n_micro=8)
+    self.assertEqual(sc.peak_wbufs(order, place), [0, 2])
+
+  def test_dualpipev_makespans(self):
+    """`merge` and `timed_simulate(fuse=)` give these streams' makespans as an independent simulator of them does
+    (DualPipeV's chunk-0 I and W are one B here, which on stage 0 changes no timing): S=2, M=8 under the v6e tiles'
+    costs split into I and W, xfer 1 ms; and at unit and remat costs over several (S, M)."""
+    place = sc.placement(2, 2, "v")
+    # (zb, paired, pair_gain) -> makespan
+    want = {
+        (False, True, 0.0): 1330.0,
+        (False, True, 2.0): 1312.97,
+        (False, False, 0.0): 1299.99,
+        (False, False, 2.0): 1299.99,
+        (True, True, 0.0): 1299.34,
+        (True, True, 2.0): 1282.31,
+        (True, False, 0.0): 1269.33,
+        (True, False, 2.0): 1269.33,
+    }
+    for (zb, paired, g), mk_want in want.items():
+      with self.subTest(zb=zb, paired=paired, g=g):
+        streams = sc.dualpipe_v(2, 8, zb=zb, pair_stages=None if paired else ())
+        order, fuse, mk = sc.merge(streams, place, TILES_IW, 1.0, g, n_micro=8)
+        self.assertAlmostEqual(mk, mk_want, delta=1e-6)
+        self.assertAlmostEqual(
+            sc.timed_simulate(order, place, TILES_IW, 1.0, fuse_last=True, fuse=fuse, pair_gain=g)[0], mk, places=9
+        )
+    # unit and remat costs, (S, M) -> (no zb, zb) under each
+    want = {
+        (2, 8): ((26, 25), (34, 33)),
+        (2, 16): ((50, 49), (66, 65)),
+        (3, 9): ((31.5, 29), (41.5, 39)),
+        (4, 8): ((31, 27), (41, 37)),
+        (4, 16): ((55, 51), (73, 69)),
+    }
+    for (s, m), rows in want.items():
+      for cost, row in zip((UNIT, REMAT), rows):
+        for zb, w in zip((False, True), row):
+          with self.subTest(s=s, m=m, cost=cost, zb=zb):
+            place = sc.placement(s, 2, "v")
+            self.assertEqual(sc.merge(sc.dualpipe_v(s, m, zb=zb), place, cost, n_micro=m)[2], w)
 
   def test_megatron_interleaved(self):
     # Megatron-LM's interleaved 1F1B: FIFO-valid, warmup min((S-r-1)*2 +
@@ -1155,6 +1286,8 @@ class GeneratorsTest(unittest.TestCase):
         for name, ps in (("interleaved", ()), ("interleaved_pairs", None)):
           streams = sc.megatron_interleaved(2, 2, m, pair_stages=ps)
           orders[name] = (sc.merge(streams, circ, tiles, 1.0, 2.0, n_micro=m)[0], circ)
+      for name, ps in (("dualpipev", None), ("dualpipev_unpaired", ())):
+        orders[name] = (sc.merge(sc.dualpipe_v(2, m, pair_stages=ps), vee, tiles, 1.0, 2.0, n_micro=m)[0], vee)
       for name, (order, place) in orders.items():
         for sizes in ({"lite": 10}, {"r": 1, "lite": 11}):
           lo = max(sc.peak_bytes(order, place, None, sizes))
@@ -1178,6 +1311,8 @@ class GeneratorsTest(unittest.TestCase):
         "search_v": (sc.search(4, 8, vee)[0], vee, frozenset()),
         "interleaved": merged(sc.megatron_interleaved(2, 2, 8), circ, tiles),
         "interleaved_pairs": merged(sc.megatron_interleaved(2, 2, 8, pair_stages=None), circ, tiles, 2.0),
+        "dualpipev": merged(sc.dualpipe_v(2, 8), vee, tiles, 2.0),
+        "dualpipev_zb": merged(sc.dualpipe_v(2, 8, zb=True), vee, TILES_IW),
         "search_s4": (sc.search(8, 8, circ4)[0], circ4, frozenset()),
     }
     for name, (order, place, fuse) in orders.items():

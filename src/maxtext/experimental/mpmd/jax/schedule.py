@@ -38,7 +38,7 @@ it with `simulate`.  Empirically that reaches the analytic optimum
 `(M + (S-1)/V) * (t_F + t_B)` at every configuration tested.  The snapshot
 rounds do not reproduce Megatron-LM's own interleaved 1F1B (63 against 57 at
 S=4, V=2, M=8 in unit costs); `megatron_interleaved` writes it per stage, for
-`merge`.
+`merge`, as `dualpipe_v` does DualPipeV.
 
 Costs are in units of "one chunk forward"; a backward is 2.  To compare across
 different V, divide the makespan by V (each chunk is 1/V of the model).
@@ -1448,7 +1448,124 @@ def cost_table(k, C, policy=None):
   return cost
 
 
-# ------------------------------------------ interleaved 1F1B, F&B pairs, stash modes
+# ------------------------------- DualPipeV, interleaved 1F1B, F&B pairs, stash modes
+def _dualpipe_v_stage(r, S, M, zb, paired):
+  """Stage r's DualPipeV stream (see `dualpipe_v`)."""
+  C = 2 * S
+  cs, nf, nb, wq, st = (r, C - 1 - r), [0, 0], [0, 0], [], []
+
+  def f(ph):
+    nf[ph] += 1
+    return (cs[ph], "F", nf[ph] - 1)
+
+  def b(ph, split=False):
+    c, m = cs[ph], nb[ph]
+    nb[ph] += 1
+    if c == C - 1:
+      return None  # inside the fused last chunk's F
+    if split and zb and c:
+      wq.append((c, "W", m))
+      return (c, "I", m)
+    return (c, "B", m)
+
+  def w():
+    return wq.pop(0) if wq else None
+
+  def emit(*ops):
+    ops = [a for a in ops if a is not None]
+    if len(ops) == 2 and r in paired:
+      st.append(tuple(ops))
+    else:
+      st.extend(ops)
+
+  for _ in range(2 * (S - r - 1)):  # 1: F0
+    emit(f(0))
+  for _ in range(r + 1):  # 2: F0 F1
+    emit(f(0))
+    emit(f(1))
+  for _ in range(S - r - 1):  # 3: I1 W F1
+    emit(b(1, True))
+    emit(w())
+    emit(f(1))
+  for i in range(M - 2 * S + r + 1):  # 4: F0B1 F1B0
+    if i == 0 and r == S - 1:
+      emit(f(0))
+      emit(b(1))
+    else:
+      emit(f(0), b(1))
+    emit(f(1), b(0))
+  for _ in range(S - r - 1):  # 5: B1 F1B0
+    emit(b(1))
+    emit(f(1), b(0))
+  split, half = False, (r + 1) // 2
+  for i in range(r + 1):  # 6: B1 B0, split from the middle on
+    if i == half and r % 2 == 1:
+      split = True
+    emit(b(1, split))
+    if i == half and r % 2 == 0:
+      split = True
+    emit(b(0, split))
+  for _ in range(S - r - 1):  # 7: W I0
+    emit(w())
+    emit(b(0, True))
+  while wq:  # 8: W
+    emit(w())
+  return st
+
+
+def dualpipe_v(n_stages, n_micro, zb=False, pair_stages=None):
+  """DualPipeV as per-stage streams, for `merge`.  -> [stage s's items]
+
+  DeepSeek's DualPipeV (`dualpipev.py` `step()`, which PyTorch's
+  `ScheduleDualPipeV` copies) on V placement, `placement(S, 2, 'v')`: stage r
+  owns chunk c0 = r ("phase 0") and c1 = 2S-1-r ("phase 1"), so stage 0 holds
+  both the embedding and the loss.  It needs M >= 2S.  Stage r runs, in its
+  own order (F0 is the F of c0's next microbatch, B1 the backward of c1's next,
+  F0B1 one program of both):
+
+    1  F0                   x 2(S-r-1)
+    2  F0 F1                x r+1
+    3  I1 W F1              x S-r-1
+    4  F0B1 F1B0            x M-2S+r+1    (the last stage runs its first F0B1
+                                           as two ops, as the reference does)
+    5  B1 F1B0              x S-r-1
+    6  B1 B0                x r+1         (I for B from the middle one on)
+    7  W I0                 x S-r-1
+    8  W                    until none is pending
+
+  A W runs the oldest pending weight gradient of its stage -- one FIFO per
+  stage, so each chunk's W's go in microbatch order.  Adapted to this driver:
+
+    * the last chunk is the fused program A: its backward is inside its F, so
+      its B drops out of the streams (`merge` re-inserts the no-op) and F1B0 on
+      stage 0 is the pair A&B0;
+    * chunk 0 has no input gradient to split off, so it always runs B;
+    * `zb=False` runs B wherever DualPipeV splits a backward into I and W
+      (steps 3, 6 and 7), and the W's drop out; `zb=True` emits the I/W kinds;
+    * stages not in `pair_stages` (None = all) run each pair as its F, then
+      its B.
+
+  Every chunk runs its forwards and gradient writers in microbatch order, and
+  a pair is always two microbatches of one stage, so the merged order passes
+  `validate` with fifo.  At S=2, M=8 there are 17 pairs: 6 A&B0 on stage 0,
+  11 on stage 1.  Its memory does not grow with M: a stage holds at most 2S+1
+  residual sets at once (the pair's F allocates before its B frees one), where
+  a breadth-first order holds every microbatch of a chunk.
+
+  What pairing must gain to pay at S=2, M=8 under V6E_TILES_COSTS (xfer 1 ms,
+  `merge`): unpaired this is 1300.0 ms, behind circular placement's `search`
+  order (1293.9) and circular `timed` (1263.6).  Paired on both stages it
+  passes unpaired DualPipeV from a pair gain of ~3.6 ms a pair and the search
+  order from ~4.4; paired on stage 1 alone, from ~2.0 and ~4.0 -- against the
+  1.9 ms the table carries (`pair_gain`, measured for one pair type only).
+  """
+  S, M = n_stages, n_micro
+  if S < 1 or M < 2 * S:
+    raise ValueError(f"DualPipeV needs n_micro >= 2 * n_stages, got {M} and {S}")
+  paired = set(range(S)) if pair_stages is None else set(pair_stages)
+  return [_dualpipe_v_stage(r, S, M, zb, paired) for r in range(S)]
+
+
 def megatron_interleaved(n_stages, chunks_per_stage, n_micro, group=None, pair_stages=()):
   """Megatron-LM's interleaved 1F1B as per-stage streams, for `merge`.
 
@@ -1531,8 +1648,8 @@ def megatron_interleaved(n_stages, chunks_per_stage, n_micro, group=None, pair_s
 def stash_modes(order, place, stash_bytes, budget_bytes, caps=None, *, policy=None):
   """Stash modes for a FIXED order under a per-stage byte budget.  -> {(c, m): policy}
 
-  The post-pass for schedules that do not pick modes as they go (Megatron's
-  interleaved 1F1B, its pairs): a (c, m) of a non-last chunk may stash -- keep its residual set
+  The post-pass for schedules that do not pick modes as they go (DualPipeV,
+  Megatron's interleaved 1F1B, their pairs): a (c, m) of a non-last chunk may stash -- keep its residual set
   from its F to its B or I and skip the recompute -- where it fits:
 
     * the live sets of every stage, priced as `peak_bytes` prices them with

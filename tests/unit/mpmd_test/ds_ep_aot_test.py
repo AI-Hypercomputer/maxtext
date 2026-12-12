@@ -400,13 +400,15 @@ class HbmWalkOffload(unittest.TestCase):
   set lives in pinned host memory from its forward to its backward, and on the device only while that backward runs
   (Pipeline._restore brings it back for it) -- so the walk prices, at each program, the running backward's set and no
   other: at a backward, or an F&B pair (an F and another microbatch's B in one program), the B's set; at anything
-  else none.  Everything else it prices is offload off's.  TINY at PP=2 x EP=2 in two orders: breadth-first over
-  three chunks a stage, and interleaved 1F1B's, every stage's F&B pairs.  Pricing every residual at zero --
+  else none.  Everything else it prices is offload off's.  TINY at PP=2 x EP=2 in three orders: breadth-first over
+  three chunks a stage, interleaved 1F1B's, every stage's F&B pairs, and DualPipeV's (V placement, every stage's
+  pairs, the fused last chunk's program beside chunk 0's backward on stage 0).  Pricing every residual at zero --
   the running backward's too -- would hide the set a backward reads exactly where a stage's peak tends to be."""
 
   ORDERS = {
       "breadth": "--stages 2 --vv 3 --fsdp 1 --ep 2 --layers 6 --mb 4 --gbs 8 --schedule breadth",
       "pairs": "--stages 2 --vv 2 --fsdp 1 --ep 2 --layers 4 --mb 4 --gbs 8 --schedule interleaved --pair-stages all",
+      "dualpipev": "--stages 2 --vv 2 --fsdp 1 --ep 2 --layers 4 --mb 4 --gbs 8 --placement v --schedule dualpipev",
   }
 
   @classmethod
@@ -438,7 +440,7 @@ class HbmWalkOffload(unittest.TestCase):
       on, off = self.p[(k, "on")], self.p[(k, "off")]
       self.assertEqual((on.offload_residuals, off.offload_residuals), (True, False))
       self.assertEqual(on.order, off.order)
-      self.assertEqual(bool(on.fuse), k == "pairs", k)
+      self.assertEqual(bool(on.fuse), k != "breadth", k)
       for s in range(2):
         size = ds_ep_aot.residual_set_bytes(on, s)
         walk = {q: ds_ep_aot.hbm_walk(self.p[(k, q)], s, trace=True) for q in ("on", "off")}
@@ -459,7 +461,7 @@ class HbmWalkOffload(unittest.TestCase):
           backwards += running > 0
         self.assertEqual(backwards, sum(1 for pr in progs if any(o.kind == "B" for o in pr)), (k, s))
         self.assertGreater(backwards, 0, (k, s))
-        if k == "pairs":
+        if k != "breadth":
           self.assertTrue(any(len(pr) == 2 and pr[1].kind == "B" for pr in progs), s)
         for at, parts in walk["on"]["trace"]:  # the step's start, its gather, the reduces, the update
           if not at[0].isdigit():
@@ -492,6 +494,12 @@ class HbmWalkInputs(unittest.TestCase):
       "--offload-residuals on"
   )
   PAIRS_HELD = [2, 4]
+  # ... and DualPipeV's (V placement, every stage's pairs), counted alike
+  DUALPIPEV = (
+      "--stages 2 --vv 2 --fsdp 1 --ep 2 --layers 4 --mb 8 --gbs 16 --placement v --schedule dualpipev "
+      "--offload-residuals on"
+  )
+  DUALPIPEV_HELD = [2, 3]
   TURN = (
       "--stages 2 --vv 2 --fsdp 1 --ep 2 --layers 4 --mb 8 --gbs 16 --placement v --schedule search "
       "--offload-residuals on"
@@ -509,11 +517,11 @@ class HbmWalkInputs(unittest.TestCase):
         g: dsp.build(ap.parse_args(tiny + cls.ARGS.split() + ["--interleave-group", str(g)]), meshes=meshes, aot=True)
         for g in cls.HELD
     }
-    cls.pairs, cls.turn = (
+    cls.pairs, cls.dualpipev, cls.turn = (
         dsp.build(
             ap.parse_args(tiny + flags.split()), meshes=dsp.stage_meshes(2, 1, 2, devices=jax.devices()[:4]), aot=True
         )
-        for flags in (cls.PAIRS, cls.TURN)
+        for flags in (cls.PAIRS, cls.DUALPIPEV, cls.TURN)
     )
     cls.act = ds_ep_aot._shard_bytes(cls.p[4]._avals(0, "act"))
     cls.walk = {
@@ -549,9 +557,9 @@ class HbmWalkInputs(unittest.TestCase):
     """An F&B pair takes both its inputs before it runs and files both its outputs after; at the V's turn stage 1
     files chunk 2's input for itself (no copy: the same buffer waits).  The most each stage holds at once is again
     the step loop's, and none is left at the step's end."""
-    self.assertTrue(self.pairs.fuse)
+    self.assertTrue(self.pairs.fuse and self.dualpipev.fuse)
     self.assertEqual(self.turn.place[1], self.turn.place[2])
-    for p, held in ((self.pairs, self.PAIRS_HELD), (self.turn, self.TURN_HELD)):
+    for p, held in ((self.pairs, self.PAIRS_HELD), (self.dualpipev, self.DUALPIPEV_HELD), (self.turn, self.TURN_HELD)):
       act = ds_ep_aot._shard_bytes(p._avals(0, "act"))
       for s in range(2):
         tr = ds_ep_aot.hbm_walk(p, s, trace=True, inputs=True)["trace"]
@@ -600,14 +608,28 @@ class HbmWalkInputs(unittest.TestCase):
 # PR-time cover: HbmWalkInputs.test_inputs_held (the walk's most, against the counts this loop gave)
 @pytest.mark.scheduled_only
 class HbmWalkInputsDriver(unittest.TestCase):
-  """The walk's inputs against the step loop's own: one step of HbmWalkInputs' pipeline in groups of 16, run on CPU
-  with Pipeline._file and _Box.pop counted -- the most each stage held at once is the walk's most (HELD)."""
+  """The walk's inputs against the step loop's own: one step of HbmWalkInputs' pipeline in groups of 16, and of its
+  DualPipeV one, run on CPU with Pipeline._file and _Box.pop counted -- the most each stage held at once is the walk's
+  most (HELD, DUALPIPEV_HELD)."""
 
   def test_step_loop_holds_what_the_walk_prices(self):
     if len(jax.devices()) < 4:
       self.skipTest("needs 4 devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
-    a = dsp.make_parser().parse_args([*multihost_test.TINY, *HbmWalkInputs.ARGS.split(), "--interleave-group", "16"])
-    p = dsp.build(a, meshes=dsp.stage_meshes(4, 1, 1, devices=jax.devices()[:4]))
+    args = [*HbmWalkInputs.ARGS.split(), "--interleave-group", "16"]
+    self.assertEqual(self.held(args, dsp.stage_meshes(4, 1, 1, devices=jax.devices()[:4])), HbmWalkInputs.HELD[16])
+
+  def test_dualpipev(self):
+    """DualPipeV's F&B pairs: a pair takes both its inputs before it runs and files both its outputs after."""
+    if len(jax.devices()) < 4:
+      self.skipTest("needs 4 devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
+    meshes = dsp.stage_meshes(2, 1, 2, devices=jax.devices()[:4])
+    self.assertEqual(self.held(HbmWalkInputs.DUALPIPEV.split(), meshes), HbmWalkInputs.DUALPIPEV_HELD)
+
+  def held(self, args, meshes):
+    """One step of the TINY pipeline of `args` on `meshes`, every input filed and taken counted -> the most each
+    stage held at once (in activations), checked against the walk's most."""
+    a = dsp.make_parser().parse_args([*multihost_test.TINY, *args])
+    p = dsp.build(a, meshes=meshes)
     held, most = [0] * p.S, [0] * p.S
     real_file, real_pop = dsp.Pipeline._file, dsp._Box.pop
 
@@ -634,7 +656,7 @@ class HbmWalkInputsDriver(unittest.TestCase):
         for s in range(p.S)
     ]
     self.assertEqual([n * act for n in most], walk)
-    self.assertEqual(most, HbmWalkInputs.HELD[16])
+    return most
 
 
 class HbmWalkSaved(unittest.TestCase):

@@ -1583,10 +1583,10 @@ class OneController(unittest.TestCase):
   their programs are most of a run's compile time, so the every-PR tests take as few layers as each feature does:
   1F1B (two stages) and mem_probe with none, zbh2 with the last chunk split (two stages, a dense layer in it) and its
   AI's paced as on one host's own TPU client, 1F1B over ppermute with MTP (its MoE layer the one) from --init-from
-  chunk files.  scheduled_only, on TINY's layers, one a chunk: breadth and interleaved (V=2), zbh1, zbh2, zbh2 split
-  and paced at four stages, ppermute with MTP, and 1F1B with the proxy's devices standing in
-  (pathways.is_proxy_device patched, the trace and the write probe stubs).  Stages of FSDP n/4 x EP 2 (two) or FSDP 1
-  x EP n/4 (four) on n devices, 4 or 8."""
+  chunk files.  scheduled_only, on TINY's layers, one a chunk: breadth and interleaved (V=2), DualPipeV (V placement,
+  F&B pairs), zbh1, zbh2, zbh2 split and paced at four stages, ppermute with MTP, and 1F1B with the proxy's devices
+  standing in (pathways.is_proxy_device patched, the trace and the write probe stubs).  Stages of FSDP n/4 x EP 2 (two)
+  or FSDP 1 x EP n/4 (four) on n devices, 4 or 8."""
 
   @contextlib.contextmanager
   def armed(self, ran, proxy=False):
@@ -1789,6 +1789,12 @@ class OneController(unittest.TestCase):
     for schedule in ("breadth", "interleaved"):
       with self.subTest(schedule=schedule):
         self.check(self.shape(2, 2) + ["--schedule", schedule])
+
+  @pytest.mark.scheduled_only
+  def test_dualpipev(self):
+    """DualPipeV on V placement, an F&B pair program on every stage (stage 0's holding the fused last chunk's)."""
+    rec = self.check(self.shape(2, 2) + ["--schedule", "dualpipev"])
+    self.assertEqual(rec["config"]["placement"], "v")
 
   @pytest.mark.scheduled_only
   def test_zbh1_and_zbh2(self):

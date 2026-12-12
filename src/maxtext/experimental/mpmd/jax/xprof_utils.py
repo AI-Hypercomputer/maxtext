@@ -2038,10 +2038,14 @@ def _gpu_scopes(mods, progs):
 # repeat in a backward or the fused last chunk too (bwd_c3_rs5p5_ag1p4,
 # fba_c3_ag1p5).  Stash variants (_st) and F&B pairs (__) are left out.
 _PROG = re.compile(r"^jit_(fwd|bwdwa|bwdw|bwdi|bwda|bwd|fbai|fbi|fba|fb)_c(\d+)((?:_(?:ag|rs)(?:self|\d+(?:p\d+)?))*)$")
-# Any program of a step's microbatch loop: _PROG's, a stash variant's (_st after the chunk) and an F&B pair's (its
-# programs' names joined by __) -- what ends a stage's loop for its drain (`program_costs`), though only _PROG's
-# programs give cost keys.
-_LOOP_ONE = r"(?:fwd|bwdwa|bwdw|bwdi|bwda|bwd|fbai|fbi|fba|fb)_c\d+(?:_st)?(?:_(?:ag|rs)(?:self|\d+(?:p\d+)?))*"
+# Any program of a step's microbatch loop: _PROG's, a stash variant's (_st after the chunk), an F&B pair's (its
+# programs' names joined by __), and a stream program's -- --fb-order phases' F1 (sfsolo_c<chunk>), B1
+# (sbsolo_c<chunk> / sbasolo_c<chunk>) and paired program (sfb_c<forward's chunk>_c<backward's> / sfba_...) -- what
+# ends a stage's loop for its drain (`program_costs`), though only _PROG's programs give cost keys.
+_LOOP_ONE = (
+    r"(?:(?:fwd|bwdwa|bwdw|bwdi|bwda|bwd|fbai|fbi|fba|fb)_c\d+(?:_st)?|s(?:f|ba?)(?:init|big|small|epi|solo)_c\d+"
+    r"|sfba?_c\d+_c\d+)(?:_(?:ag|rs)(?:self|\d+(?:p\d+)?))*"
+)
 _LOOP = re.compile(rf"^jit_{_LOOP_ONE}(?:__{_LOOP_ONE})*$")
 _UPDATE_STAGE = re.compile(r"^jit_update_s(\d+)")
 _KIND = {

@@ -825,6 +825,17 @@ class MultiHostTest(unittest.TestCase):
     self.assertIn("interleaved (Megatron) pairs 6 (every stage", ref["summary"])
 
   @pytest.mark.scheduled_only
+  def test_dualpipev_pairs(self):
+    """DualPipeV's F&B pairs on V placement, every stage paired by default: a remote pair issues its F's copy, then its
+    B's -- stage 1's F2&B1 sends an activation and a cotangent across the boundary from one program, stage 0's A3&B0
+    a cotangent."""
+    args = (
+        TINY + ("--stages 2 --vv 2 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 4 --placement v --schedule dualpipev").split()
+    )
+    _, ref = self._compare(args, procs=2, devs=1)
+    self.assertIn("dualpipev pairs 5 (every stage", ref["summary"])
+
+  @pytest.mark.scheduled_only
   def test_ppermute_transport(self):
     """Boundary copies as collective-permute programs over the two stages'
     devices (--transport ppermute; gloo carries them on CPU): pure data

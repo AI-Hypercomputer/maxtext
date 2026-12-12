@@ -1183,8 +1183,8 @@ class AgainstMaxText(unittest.TestCase):
     """End to end in fp32 (weights and compute; the pure-JAX kernels) on Qwen3.8-2.4T's layers at tiny widths:
     `init --model qwen3.8-2.4t-a95b`, then MaxText's trainer (its qwen3_5 decoder, scanned blocks, the partial RoPE
     of the yml) on one device, MaxText again on two (FSDP 2: the control), and ds_ep_pipeline from its weights and
-    MaxText's synthetic batch -- the default plan (breadth), --batch-split, and interleaved 1F1B's F&B pairs with
-    batch split -- five steps at lr 1e-5, top-8 of 8, no clip.  MaxText runs with packing=false: the pipeline's
+    MaxText's synthetic batch -- the default plan (breadth), --batch-split, and interleaved 1F1B's and DualPipeV's F&B
+    pairs with batch split -- five steps at lr 1e-5, top-8 of 8, no clip.  MaxText runs with packing=false: the pipeline's
     Gated DeltaNet takes no segment ids (`ds_ep.qwen_mixer_part`), which is MaxText's unpacked GDN; under packing
     (MaxText's default, read by its GDN from fb42453e1 on) its trainer runs the packed GDN on the synthetic batch's
     all-one segment ids -- the same math in other fp32 roundings -- and its step-0 norm then comes 1e-4 from the
@@ -1346,6 +1346,7 @@ class AgainstMaxText(unittest.TestCase):
             "interleaved pairs + batch split",
             ["--batch-split", "--schedule", "interleaved", "--pair-stages", "all", "--mb", "4"],
         ),
+        ("dualpipev + batch split", ["--batch-split", "--schedule", "dualpipev", "--mb", "4"]),
     ):
       with self.subTest(what):
         check(
