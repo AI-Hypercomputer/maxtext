@@ -529,6 +529,8 @@ class ServeFp8WeightQuantization(Quantization):
 
   quant_mode = None
   act_calibration_method: str = "absmax"
+  # Train-mode straight-through FP8 fake quantization of unquantized DenseGeneral kernels (fp8_dense_fake_quant).
+  fake_quant: bool = False
   # FP8 DenseGeneral layers without a weight_block_size use per-output-channel scales (fp8_dense_per_channel).
   dense_per_channel: bool = False
 
@@ -1223,6 +1225,13 @@ def get_quant_mode(quant_mode_str: str = "train"):
 
 def configure_quantization(config: Config, quant_mode_str: str = "train"):
   """Configure quantization based on user config and quant mode."""
+  if config.fp8_dense_fake_quant:
+    if config.quantization:
+      raise ValueError(f"fp8_dense_fake_quant=True cannot be combined with quantization={config.quantization!r}.")
+    # Train-mode only: inference and serving callers keep the unquantized bf16/f32 trainer weights.
+    if quant_mode_str != "train":
+      return None
+    return ServeFp8WeightQuantization(act_calibration_method=config.act_quantization_calibration_method, fake_quant=True)
   if config.quantization == "serve_fp8_weight":
     return ServeFp8WeightQuantization(
         act_calibration_method=config.act_quantization_calibration_method,

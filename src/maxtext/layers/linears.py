@@ -321,6 +321,89 @@ def route_dense_weight_grad(kernel: Array, kernel_axes: tuple[None | str, ...]) 
   return _reshard_cotangent(kernel, via, to)
 
 
+def _fp8_fake_quant_forward(
+    inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+):
+  """The rollout's native FP8 matmul: per-output-channel FP8 kernel, FP8 activations per `act_calibration_method`."""
+  # `kernel` is already in compute dtype (DenseGeneral casts unquantized kernels), which is what the
+  # WeightConverter quantizes for the rollout.
+  q_kernel, w_scale = quantizations.quantize_dense_weight_per_channel(kernel, contract_axis=contract_ind[0])
+  return quantizations.native_fp8_dot_general(
+      inputs,
+      q_kernel,
+      w_scale,
+      None,
+      axis,
+      contract_ind,
+      compute_dtype=compute_dtype,
+      precision=precision,
+      out_sharding=out_sharding,
+      act_calibration_method=act_calibration_method,
+  )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7))
+def _fp8_fake_quant_dot_general(
+    inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+):
+  """Straight-through FP8 fake quantization of an unquantized kernel (`fp8_dense_fake_quant`).
+
+  The forward pass is the rollout's native FP8 matmul, so trainer logprobs match an FP8 rollout. The backward
+  pass is the transpose of the unquantized `dot_general` (straight-through). The custom VJP keeps the forward
+  pass at one GEMM, instead of also running the unquantized GEMM only to take its gradient.
+  """
+  return _fp8_fake_quant_forward(
+      inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+  )
+
+
+def _fp8_fake_quant_dot_fwd(
+    inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+):
+  """Forward rule of `_fp8_fake_quant_dot_general`: the FP8 matmul, keeping the unquantized operands."""
+  out = _fp8_fake_quant_forward(
+      inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+  )
+  return out, (inputs, kernel)
+
+
+def _fp8_fake_quant_dot_bwd(
+    axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method, residuals, out_grad
+):
+  """Backward rule of `_fp8_fake_quant_dot_general`: the transpose of the unquantized dot_general."""
+  del compute_dtype, out_sharding, act_calibration_method
+  inputs, kernel = residuals
+  dimension_numbers = ((axis, contract_ind), ((), ()))
+
+  def dot(lhs, rhs):
+    return lax.dot_general(lhs, rhs, dimension_numbers, precision=precision)
+
+  # Cotangent in the unquantized dot's output dtype; the transposes compute only the two gradient GEMMs.
+  out_grad = out_grad.astype(jnp.result_type(inputs, kernel))
+  (inputs_grad,) = jax.linear_transpose(lambda lhs: dot(lhs, kernel), inputs)(out_grad)
+  (kernel_grad,) = jax.linear_transpose(lambda rhs: dot(inputs, rhs), kernel)(out_grad)
+  return inputs_grad, kernel_grad
+
+
+_fp8_fake_quant_dot_general.defvjp(_fp8_fake_quant_dot_fwd, _fp8_fake_quant_dot_bwd)
+
+
+def _fake_quantize_dense_kernel(kernel, num_contract_axes: int):
+  """Per-output-channel FP8 fake quantization of a kernel whose leading `num_contract_axes` axes are contracted.
+
+  The forward value is the dequantized FP8 weight (one scale per output channel over all contracted axes, as
+  `fp8_dense_per_channel` stores it on the rollout); the gradient passes through to `kernel`.
+  """
+  shape = kernel.shape
+  q_kernel, scale = quantizations.quantize_dense_weight_per_channel(
+      kernel.reshape(math.prod(shape[:num_contract_axes]), -1), contract_axis=0
+  )
+  # The barrier keeps XLA from folding the dtype -> fp8 -> dtype converts into a no-op.
+  q_kernel = jax.lax.optimization_barrier(q_kernel)
+  w_q = dequantize_weight(q_kernel, scale, compute_dtype=kernel.dtype).reshape(shape)
+  return jax.lax.stop_gradient(w_q) + (kernel - jax.lax.stop_gradient(kernel))
+
+
 def _compute_dot_general_nnx(
     inputs,
     kernel,
@@ -336,6 +419,7 @@ def _compute_dot_general_nnx(
     scale_block_size: int | tuple[int, ...] | None = None,
     act_calibration_method: str = "absmax",
     weight_grad_in_kernel_order: bool = False,
+    fp8_fake_quant: bool = False,
 ):
   """Computes a dot_general operation that may be quantized."""
   dot_general = lax.dot_general
@@ -392,6 +476,23 @@ def _compute_dot_general_nnx(
         out_sharding=out_sharding,
         act_calibration_method=act_calibration_method,
     )
+
+  if fp8_fake_quant and not is_fp8_dtype(kernel.dtype) and kernel_scale is None:
+    if len(axis) == 1 and len(contract_ind) == 1:
+      return _fp8_fake_quant_dot_general(
+          inputs,
+          kernel,
+          tuple(axis),
+          tuple(contract_ind),
+          compute_dtype,
+          matmul_precision,
+          out_sharding,
+          act_calibration_method,
+      )
+    # Multi-axis contraction (e.g. `Attention.out` over (heads, head_dim)): native_fp8_dot_general takes one
+    # contracted axis, so the FP8 rollout dequantizes such weights and runs an unquantized matmul. Match it by
+    # fake-quantizing only the weight (straight-through), then fall through to the regular dot_general.
+    kernel = _fake_quantize_dense_kernel(kernel, len(contract_ind))
 
   if kernel_scale is not None or is_fp8_dtype(getattr(kernel, "dtype", None)):
     kernel = dequantize_weight(kernel, kernel_scale, compute_dtype=compute_dtype)
@@ -539,7 +640,11 @@ class DenseGeneral(nnx.Module):
       scale_dtype = weight_quant.scale_dtype
       if block_size is None:
         block_size = weight_quant.block_size
-    if isinstance(quant, quantizations.ServeFp8WeightQuantization) and not is_fp8_dtype(weight_dtype):
+    if (
+        isinstance(quant, quantizations.ServeFp8WeightQuantization)
+        and not is_fp8_dtype(weight_dtype)
+        and not quant.fake_quant
+    ):
       quant = None
 
     self.in_features_shape = canonicalize_tuple(in_features_shape)
@@ -864,6 +969,7 @@ class DenseGeneral(nnx.Module):
           scale_block_size=self.block_size,
           act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
           weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+          fp8_fake_quant=native_fp8_compute and self.quant.fake_quant,
       )
 
     if self.bias is not None:
