@@ -36,6 +36,7 @@ from maxtext.m3.core.sharding import (
     DefaultSharding,
     EPasCP,
     EPasDP,
+    FSDPasDPForAttn,
     FSDPxEP,
     FSDPxEP_2D,
     ServingSharding,
@@ -45,14 +46,17 @@ from maxtext.m3.core.sharding import (
     create_mesh,
     fsdp_x_ep_axes,
     mesh_from_config,
+    param_metadata,
     sharding_from_config,
     sharding_preset_from_name,
 )
-from maxtext.utils import model_creation_utils
+from maxtext.m3.train import loop as m3_loop
+from maxtext.utils import model_creation_utils, sharding as max_sharding
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tests.utils import m3_test_utils
 
 _ALL_GATHER_OP_RE = re.compile(r"\ball-gather(?:-start)?\(")
+_HLO_F32_RE = re.compile(r"\bf32\[")
 _HLO_SEQ_AG_RE = re.compile(r"dimensions=\{[^}]*\b1\b")
 
 
@@ -162,10 +166,13 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
         "cp_as_ep": CPasEP(),
         "tp_as_ep": TPasEP(),
         "tp_x_ep": TPasEP(),
+        "fsdp_as_dp_for_attn": FSDPasDPForAttn(),
+        "fsdp_as_dp_for_attn_no_rf": FSDPasDPForAttn(shard_router_on_fsdp=False),
     }
     self.assertEqual(set(M3_SHARDING_PRESET_ALIASES.values()), set(expected_by_canonical))
     self.assertEqual(set(SHARDING_PRESETS) - {"default"}, set(expected_by_canonical))
     self.assertEqual(SHARDING_PRESETS["fsdp_x_ep"](), EPasDP(compound_fsdp_ep=True))
+    self.assertEqual(SHARDING_PRESETS["fsdp_as_dp_for_attn_no_rf"](), FSDPasDPForAttn(shard_router_on_fsdp=False))
     for alias, canonical in sorted(M3_SHARDING_PRESET_ALIASES.items()):
       self.assertEqual(sharding_preset_from_name(alias), expected_by_canonical[canonical], alias)
       self.assertEqual(DeviceConfig(sharding_preset=alias).sharding_preset, alias)
@@ -513,6 +520,285 @@ class MoeCompoundPresetExecutionTest(parameterized.TestCase):
           self.assertEmpty(_all_gather_lines(bwd_hlo, extra_re=_HLO_SEQ_AG_RE))
         if bad_ag_hlo:
           self.assertNotEmpty(_all_gather_lines(bad_ag_hlo, extra_re=_HLO_SEQ_AG_RE))
+
+
+# ==============================================================================
+# FSDPasDPForAttn, Router Preservation, HLO & Model Wiring
+# ==============================================================================
+
+
+class FSDPasDPForAttnAndWiringTest(parameterized.TestCase):
+  """Tests `FSDPasDPForAttn`, router preservation, HLO collectives, 128-chip shapes, and model wiring."""
+
+  def setUp(self):
+    """Enforces >= 4 even CPU devices."""
+    super().setUp()
+    if jax.device_count() < 4 or jax.device_count() % 2 != 0:
+      self.skipTest(f"Requires >= 4 even devices; found {jax.device_count()}.")
+    self.devices = jax.devices()[:4]
+
+  def test_fsdp_as_dp_for_attn_mla_and_router_rules(self):
+    s = FSDPasDPForAttn()
+    for name, axes in (
+        ("q_lora", ("q_lora", "q_lora_up_proj")),
+        ("kv_lora", ("kv_lora", "kv_lora_up_proj")),
+        ("wq_a", ("embed", None)),
+        ("kv_a_proj_with_mqa", ("embed", None)),
+    ):
+      self.assertEqual(s(name, axes), P("expert", None))
+    self.assertEqual(s("q_proj", ("embed_attn", "heads", "head_dim")), P("expert", ("tensor", "tensor_sequence"), None))
+    self.assertEqual(
+        s("mlp_gate", ("embed", "mlp")), P(("fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence"))
+    )
+    self.assertEqual(
+        s("mla_q_act", ("batch", "length", "q_lora"), TensorType.ACTIVATION),
+        P(("data", "fsdp", "fsdp_transpose", "expert"), "context", None),
+    )
+    self.assertEqual(
+        FSDPasDPForAttn(compound_fsdp_ep=True)("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        P(("fsdp", "expert"), None, ("tensor", "tensor_sequence")),
+    )
+    self.assertEqual(s("router_weight", ("embed", None)), P(("fsdp", "fsdp_transpose"), None))
+    s_no_rf = FSDPasDPForAttn(shard_router_on_fsdp=False)
+    self.assertEqual(s_no_rf("router_weight", ("embed", None)), P(None, None))
+    self.assertEqual(
+        DefaultSharding()("q_lora", ("q_lora", "q_lora_up_proj")),
+        P(("fsdp", "fsdp_transpose", "context", "expert"), None),
+    )
+    self.assertEqual(
+        CPasEP()("q_lora", ("q_lora", "q_lora_up_proj")), P(("fsdp", "fsdp_transpose", "context", "expert"), None)
+    )
+
+  def test_fsdp_as_dp_for_attn_mla_and_moe_hlo_negative_controls(self):
+    mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices)
+    preset = FSDPasDPForAttn(compound_fsdp_ep=True)
+    default_shd = DefaultSharding()
+    cfg = SimpleNamespace(num_experts=8, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
+    ex_comp = moe_lib.moe_from_config(cfg, preset)
+    ex_def = moe_lib.moe_from_config(cfg, default_shd)
+
+    x = jax.device_put(
+        jax.random.normal(jax.random.key(0), (4, 4, 16), dtype=jnp.float32),
+        NamedSharding(mesh, P(("fsdp", "expert"), None, None)),
+    )
+    w = jax.device_put(
+        jnp.full((4, 4, 2), 0.5, dtype=jnp.float32), NamedSharding(mesh, P(("fsdp", "expert"), None, None))
+    )
+    idx = jax.device_put(jnp.zeros((4, 4, 2), dtype=jnp.int32), NamedSharding(mesh, P(("fsdp", "expert"), None, None)))
+    wq = jax.device_put(
+        jnp.ones((16, 8), dtype=jnp.float32), NamedSharding(mesh, preset("q_lora", ("q_lora", "q_lora_up_proj")))
+    )
+    wq_def = jax.device_put(
+        jnp.ones((16, 8), dtype=jnp.float32), NamedSharding(mesh, default_shd("q_lora", ("q_lora", "q_lora_up_proj")))
+    )
+    gu = jax.device_put(
+        jax.random.normal(jax.random.key(1), (8, 16, 2, 12), dtype=jnp.float32),
+        NamedSharding(mesh, preset("gate_up_proj", ("experts", "expert_embed", "expert_mlp"))),
+    )
+    dn = jax.device_put(
+        jax.random.normal(jax.random.key(2), (8, 12, 16), dtype=jnp.float32),
+        NamedSharding(mesh, preset("down_proj", ("experts", "expert_mlp", "expert_embed"))),
+    )
+    gu_def = jax.device_put(gu, NamedSharding(mesh, P("expert", "fsdp", None, None)))
+    dn_def = jax.device_put(dn, NamedSharding(mesh, P("expert", None, "fsdp")))
+
+    with jax.sharding.set_mesh(mesh):
+      q_preset_compiled = (
+          jax.jit(
+              lambda a, k: preset.constrain(jnp.einsum("bsd,dq->bsq", a, k), "q_latent", ("batch", "length", "q_lora"))
+          )
+          .lower(x, wq)
+          .compile()
+      )
+      hlo_q_preset = q_preset_compiled.as_text() or ""
+      q_ok = q_preset_compiled(x, wq)
+      hlo_q_def = (
+          jax.jit(
+              lambda a, k: default_shd.constrain(
+                  jnp.einsum("bsd,dq->bsq", a, k), "q_latent", ("batch", "length", "q_lora")
+              )
+          )
+          .lower(x, wq_def)
+          .compile()
+          .as_text()
+          or ""
+      )
+      hlo_comp = jax.jit(ex_comp.fused).lower(x, w, idx, gu, dn).compile().as_text() or ""
+      hlo_def = jax.jit(ex_def.fused).lower(x, w, idx, gu_def, dn_def).compile().as_text() or ""
+
+    self.assertEqual(q_ok.sharding.shard_shape(q_ok.shape), (1, 4, 8))
+    ag_q_preset = _all_gather_lines(hlo_q_preset)
+    ag_q_def = _all_gather_lines(hlo_q_def)
+    self.assertLen(ag_q_preset, 1)
+    self.assertIn("mesh['axis_0'=2,'axis_1'=2] {'axis_1'}", ag_q_preset[0])
+    self.assertNotIn("mesh['axis_0'=2,'axis_1'=2] {'axis_1'}", hlo_q_def)
+    if self.devices[0].platform == "tpu":
+      self.assertEmpty(ag_q_def)
+      cp_rings = []
+      for ln in hlo_q_def.splitlines():
+        if "collective-permute" in ln:
+          m = re.search(r"source_target_pairs=(\{\{(?:\d+,\d+\},\{)*\d+,\d+\}\})", ln)
+          if m:
+            pairs = [(int(s), int(d)) for s, d in re.findall(r"(\d+),(\d+)", m.group(1))]
+            if (
+                len(pairs) == 4
+                and all(s != d for s, d in pairs)
+                and len({s for s, _ in pairs}) == 4
+                and len({d for _, d in pairs}) == 4
+            ):
+              cp_rings.append(pairs)
+      self.assertNotEmpty(cp_rings, msg=f"Expected 4-node collective-permute ring in TPU HLO:\n{hlo_q_def}")
+    else:
+      self.assertLen(ag_q_def, 1)
+      self.assertIn("mesh['axis_0'=4] {'axis_0'}", ag_q_def[0])
+    self.assertEmpty(_all_gather_lines(hlo_comp, extra_re=_HLO_F32_RE))
+    self.assertNotEmpty(_all_gather_lines(hlo_def, extra_re=_HLO_F32_RE))
+
+  def test_tpu7x_128_virtual_topology_abstract_sharding_and_2d_fsdp(self):
+    mesh_128 = AbstractMesh((1, 1, 16, 1, 1, 1, 1, 8), MESH_AXIS_NAMES)
+    mla_comp = FSDPasDPForAttn(compound_fsdp_ep=True)
+    self.assertEqual(
+        NamedSharding(mesh_128, mla_comp("q_lora", ("q_lora", "q_lora_up_proj"))).shard_shape((7168, 1536)), (896, 1536)
+    )
+    self.assertEqual(
+        NamedSharding(mesh_128, mla_comp("wi_0", ("experts", "expert_embed", "expert_mlp"))).shard_shape(
+            (256, 7168, 2048)
+        ),
+        (2, 7168, 2048),
+    )
+    mesh_2d = create_mesh(ici={"fsdp": 1, "fsdp_transpose": 2, "expert": 2}, devices=self.devices)
+    with jax.sharding.set_mesh(None):
+      spec_out = sharding_from_config(
+          SimpleNamespace(sharding_preset="fsdp_as_dp_for_attn", compound_fsdp_ep=True, ici_fsdp_transpose_parallelism=2)
+      )("wi_0", ("experts", "expert_embed", "expert_mlp"))
+    self.assertEqual(
+        jax.device_put(jnp.zeros((8, 16, 32), dtype=jnp.float32), NamedSharding(mesh_2d, spec_out)).sharding.shard_shape(
+            (8, 16, 32)
+        ),
+        (2, 16, 32),
+    )
+
+  def test_preserve_unsharded_router_and_model_preset_wiring(self):
+    s_no_rf = FSDPasDPForAttn(shard_router_on_fsdp=False)
+    for r_name in ("router", "router_weight"):
+      meta = param_metadata(s_no_rf, r_name, ("embed", None))
+      self.assertEqual(meta["out_sharding"], P(None, None))
+      self.assertTrue(meta.get("preserve_unsharded"))
+    self.assertNotIn("preserve_unsharded", param_metadata(DefaultSharding(), "router", ("embed", None)))
+    mesh_fsdp4 = create_mesh(ici={"fsdp": 4, "expert": 1}, devices=self.devices)
+
+    class _EmbedRouterMod(nnx.Module):
+
+      def __init__(self, shd, rngs):
+        self.router = nnx.Param(
+            jax.random.normal(rngs.params(), (8, 4), dtype=jnp.float32), **param_metadata(shd, "router", ("embed", None))
+        )
+        self.other = nnx.Param(
+            jax.random.normal(rngs.params(), (8, 4), dtype=jnp.float32),
+            **param_metadata(DefaultSharding(), "other_weight", (None, None)),
+        )
+
+    with jax.set_mesh(mesh_fsdp4):
+      abs_mod = nnx.eval_shape(lambda: _EmbedRouterMod(s_no_rf, nnx.Rngs(0)))
+    _, abs_state = nnx.split(abs_mod)
+    shd_state = max_sharding.apply_m3_default_named_sharding(
+        abs_state, max_sharding.nnx_construct_named_sharding(abs_state, mesh_fsdp4), mesh_fsdp4
+    )
+    self.assertEqual(shd_state["router"].get_value().spec, P(None, None))
+    self.assertEqual(shd_state["other"].get_value().spec, P(None, "fsdp"))
+
+    mesh_fsdp_ep = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices)
+    base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
+
+    def _q38_cfg(preset_name: str, *, compound: bool = True):
+      return pyconfig.initialize(
+          ["train.py", base_yml],
+          model_name="qwen3.8-flash-next-mini",
+          use_m3_model=True,
+          override_model_config=True,
+          scan_layers=False,
+          sharding_preset=preset_name,
+          compound_fsdp_ep=compound,
+          ici_fsdp_parallelism=2,
+          ici_expert_parallelism=2,
+          per_device_batch_size=1.0,
+          max_target_length=32,
+          quantization="",
+          enable_checkpointing=False,
+          skip_jax_distributed_system=True,
+          base_output_directory="/tmp/m3_preset_q38",
+      )
+
+    expected_gu = P(("fsdp", "expert"), None, None, ("tensor", "tensor_sequence"))
+    _, abs_default = model_creation_utils.create_nnx_abstract_model(_q38_cfg("", compound=False), mesh=mesh_fsdp_ep)
+    self.assertIn("expert", abs_default.decoder.first_cycle.gdn_0.mlp.gate.linear.kernel.get_value().sharding.spec[0])
+    _, abs_rf = model_creation_utils.create_nnx_abstract_model(_q38_cfg("fsdp_as_dp_for_attn"), mesh=mesh_fsdp_ep)
+    self.assertEqual(
+        abs_rf.decoder.first_cycle.gdn_0.mlp.gate.linear.kernel.get_value().sharding.spec,
+        P(("fsdp", "fsdp_transpose"), None),
+    )
+    q38_no_rf = _q38_cfg("fsdp_as_dp_for_attn_no_rf")
+    _, abs_shd = model_creation_utils.create_nnx_abstract_model(q38_no_rf, mesh=mesh_fsdp_ep)
+    self.assertEqual(abs_shd.decoder.first_cycle.gdn_0.mlp.experts.gate_up_proj.get_value().sharding.spec, expected_gu)
+    self.assertEqual(abs_shd.decoder.first_cycle.gdn_0.mlp.gate.linear.kernel.get_value().sharding.spec, P(None, None))
+    with jax.set_mesh(mesh_fsdp_ep):
+      m_loop, _ = m3_loop.setup_model(q38_no_rf, mesh_fsdp_ep)
+    self.assertEqual(m_loop.decoder.first_cycle.gdn_0.mlp.experts.gate_up_proj[...].sharding.spec, expected_gu)
+    self.assertEqual(m_loop.decoder.first_cycle.gdn_0.mlp.gate.linear.kernel[...].sharding.spec, P(None, None))
+
+    # Dense admitted models declare no MLA/router weights matched by fsdp_as_dp_for_attn* and fail closed.
+    for mname, extra_kw in (
+        ("qwen3-0.6b", {}),
+        ("llama3.1-8b", {"base_num_query_heads": 4, "base_num_kv_heads": 2}),
+    ):
+      for preset_name in ("fsdp_as_dp_for_attn", "fsdp_as_dp_for_attn_no_rf"):
+        dense_cfg = pyconfig.initialize(
+            ["train.py", base_yml],
+            model_name=mname,
+            use_m3_model=True,
+            override_model_config=True,
+            base_num_decoder_layers=1,
+            base_emb_dim=64,
+            head_dim=16,
+            base_mlp_dim=128,
+            vocab_size=256,
+            sharding_preset=preset_name,
+            ici_fsdp_parallelism=2,
+            ici_expert_parallelism=2,
+            enable_checkpointing=False,
+            skip_jax_distributed_system=True,
+            base_output_directory="/tmp/m3_preset_dense",
+            **extra_kw,
+        )
+        for target_mesh in (mesh_fsdp_ep, None):
+          with self.assertRaisesRegex(ValueError, "has no MLA or router weights matched"):
+            m3_models.create_model(dense_cfg, target_mesh, rngs=nnx.Rngs(0))
+          with self.assertRaisesRegex(ValueError, "has no MLA or router weights matched"):
+            m3_models.validate_model_moe_config(dense_cfg, mesh=target_mesh)
+        with self.assertRaisesRegex(ValueError, "does not implement.*sharding_preset"):
+          mesh_from_config(dense_cfg)
+    q3_ep_dp = pyconfig.initialize(
+        ["train.py", base_yml],
+        model_name="qwen3-0.6b",
+        use_m3_model=True,
+        override_model_config=True,
+        base_num_decoder_layers=1,
+        base_emb_dim=64,
+        head_dim=16,
+        base_mlp_dim=128,
+        vocab_size=256,
+        sharding_preset="ep_as_dp",
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=2,
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        base_output_directory="/tmp/m3_preset_q3_ok",
+    )
+    self.assertEqual(m3_models.create_model(q3_ep_dp, mesh_fsdp_ep, rngs=nnx.Rngs(0)).sharding, EPasDP())
+    self.assertEqual(
+        m3_models.MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT,
+        frozenset({"qwen3.8-flash-next", "qwen3.8-flash-next-mini"}),
+    )
 
 
 if __name__ == "__main__":

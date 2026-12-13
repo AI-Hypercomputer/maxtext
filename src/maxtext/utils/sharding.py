@@ -644,16 +644,18 @@ def apply_m3_default_named_sharding(
   spec_axis = shard_axes[0] if len(shard_axes) == 1 else shard_axes
 
   def _shard_leaf(path, a_var, s_var):
-    # A rank-1 leaf whose model resolved its own `out_sharding` (an m3 norm scale's `P(None)`)
-    # is replicated on purpose; leave it. Larger leaves with an all-`None` spec still get the
-    # fallback: `Glm5Sharding` with tensor parallelism off resolves some of its kernels to
-    # all-`None` and relies on it for FSDP. Sharded specs are kept by `is_unsharded` below.
+    # A rank-1 leaf with an explicit `out_sharding` (e.g. a norm scale's `P(None)`) or a leaf
+    # flagged `preserve_unsharded=True` is replicated on purpose; leave it. Other all-`None`
+    # leaves still get the fallback: `Glm5Sharding` with tensor parallelism off resolves some
+    # kernels to all-`None` and relies on it for FSDP. Sharded specs stay intact below.
     path_strs = tuple(str(getattr(k, "key", getattr(k, "attr", k))) for k in path)
     metadata = a_var.get_metadata() if hasattr(a_var, "get_metadata") else {}
     scan_axis = metadata.get("param_scan_axis")
     rank = len(getattr(a_var.get_value() if hasattr(a_var, "get_value") else a_var, "shape", ()))
     unstacked_rank = rank - (1 if scan_axis is not None and rank >= 1 else 0)
-    if isinstance(metadata.get("out_sharding"), jax.sharding.PartitionSpec) and unstacked_rank == 1:
+    if isinstance(metadata.get("out_sharding"), jax.sharding.PartitionSpec) and (
+        unstacked_rank == 1 or bool(metadata.get("preserve_unsharded", False))
+    ):
       return s_var
     cur_sharding = s_var.get_value() if hasattr(s_var, "get_value") else s_var
     is_unsharded = (

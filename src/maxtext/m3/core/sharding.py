@@ -372,6 +372,11 @@ class Sharding(abc.ABC):
     out = layer(x, out_sharding=self.out_sharding(tensor_name, axes))
     return self.constrain(out, tensor_name, axes)
 
+  def preserve_unsharded(self, tensor_name: str, axes: Sequence[str | None]) -> bool:
+    """Whether `apply_m3_default_named_sharding` keeps a parameter unsharded despite FSDP defaults."""
+    del tensor_name, axes
+    return False
+
 
 def param_metadata(sharding: Sharding, tensor_name: str, axes: Sequence[str | None]) -> dict[str, Any]:
   """The `*_metadata=` for one parameter: its resolved spec, placed at construction.
@@ -389,10 +394,13 @@ def param_metadata(sharding: Sharding, tensor_name: str, axes: Sequence[str | No
   re-run placement there, which fails with no mesh in scope.
   `m3.models.create_model` turns it off once the model is built.
   """
-  return {
+  meta: dict[str, Any] = {
       "out_sharding": sharding(tensor_name, axes),
       "eager_sharding": not _ALLOW_UNSHARDED_CONSTRUCTION.get(),
   }
+  if sharding.preserve_unsharded(tensor_name, axes):
+    meta["preserve_unsharded"] = True
+  return meta
 
 
 def end_eager_placement(model: nnx.Module) -> nnx.Module:
@@ -574,7 +582,10 @@ class DefaultSharding(Sharding):
   `logical_axis_rules`: legacy shards the residual-stream `embed` activation
   and the norm scale over `tensor`, whereas this leaves both replicated over
   `tensor` (use `tensor_sequence` instead of `tensor` to shard residual/norm
-  activations along sequence).
+  activations along sequence). Optional future MLA axes (`q_lora`, `kv_lora`,
+  `embed_attn` for weights; replicated `q_lora_up_proj` / `kv_lora_up_proj`)
+  follow `embed` and `head_dim` defaults; no admitted `DefaultSharding` model
+  declares them today.
   """
 
   def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
@@ -609,7 +620,11 @@ class DefaultSharding(Sharding):
         return ("context", "tensor_sequence")
       case "kv_length", TensorType.ACTIVATION:
         return None
-      case ("head_dim" | "norm"), _:
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.WEIGHT:
+        return ("fsdp", "fsdp_transpose", "context", "expert")
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.ACTIVATION:
+        return None
+      case ("head_dim" | "norm" | "q_lora_up_proj" | "kv_lora_up_proj"), _:
         return None
       case _:
         raise KeyError(f"No sharding rule for logical axis {axis!r} ({tensor_type.value}) on tensor {tensor_name!r}.")
@@ -667,6 +682,11 @@ class ServingSharding(Sharding):
 FSDPxEP: tuple[str, str] = ("fsdp", "expert")
 FSDPxEP_2D: tuple[str, str, str] = ("fsdp", "fsdp_transpose", "expert")
 TPxEP: tuple[str, str] = ("expert", "tensor")
+
+# MLA compressed-attention leaf names present in DeepSeek-V3 / GLM-5.3-Flash (no preset-wired consumer today).
+_MLA_ATTN_TENSOR_NAMES = frozenset({"wq_a", "wkv_a", "wk", "q_a_proj", "kv_a_proj_with_mqa"})
+# Router leaf names on `embed` weights (`router` in qwen3.8-flash-next*; `router_weight` in glm5_3_flash).
+_ROUTER_TENSOR_NAMES = frozenset({"router", "router_weight"})
 
 
 def fsdp_x_ep_axes(*, two_d_fsdp: bool | None = None) -> tuple[str, ...]:
@@ -785,6 +805,51 @@ class TPasEP(DefaultSharding):
     return super().map_axis(axis, tensor_name, tensor_type)
 
 
+@dataclasses.dataclass(frozen=True)
+class FSDPasDPForAttn(DefaultSharding):
+  """Router-placement and future MLA preset (`fsdp_as_dp_for_attn`).
+
+  Today, among models in `MODEL_SHARDING_PRESET_SUPPORT`, only
+  `qwen3.8-flash-next` / `-mini` (`MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT`) declare a
+  matched weight (`"router"` on `("embed", None)`), while dense models fail
+  closed. For those MoE models, `shard_router_on_fsdp=True` (default) shards
+  the router over `("fsdp", "fsdp_transpose")` only (replicated over `expert`
+  and `context`, matching legacy `fsdp-as-dp-for-attn-rf.yml`), whereas
+  `fsdp_as_dp_for_attn_no_rf` / `shard_router_on_fsdp=False` keeps it
+  replicated (`None` via `preserve_unsharded`, matching legacy
+  `fsdp-as-dp-for-attn.yml`), and `compound_fsdp_ep=True` scales routed experts
+  across `fsdp_x_ep_axes(...)`.
+
+  The MLA attention cases (`q_lora`, `kv_lora`, `embed_attn`, and
+  `_MLA_ATTN_TENSOR_NAMES` -> `"expert"`) are kept for future preset-wired
+  MLA models and have no current consumer among admitted models today.
+  """
+
+  compound_fsdp_ep: bool = False
+  shard_router_on_fsdp: bool = True
+  two_d_fsdp: bool | None = None
+
+  def preserve_unsharded(self, tensor_name: str, axes: Sequence[str | None]) -> bool:
+    return not self.shard_router_on_fsdp and "embed" in axes and tensor_name in _ROUTER_TENSOR_NAMES
+
+  def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
+    match axis, tensor_type:
+      # Future MLA consumer hooks (no current consumer in MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT today).
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.WEIGHT:
+        return "expert"
+      case ("q_lora" | "kv_lora" | "embed_attn"), TensorType.ACTIVATION:
+        return None
+      case "embed", TensorType.WEIGHT if tensor_name in _MLA_ATTN_TENSOR_NAMES:
+        return "expert"
+      case "embed", TensorType.WEIGHT if tensor_name in _ROUTER_TENSOR_NAMES:
+        return ("fsdp", "fsdp_transpose") if self.shard_router_on_fsdp else None
+      case "experts", TensorType.WEIGHT if self.compound_fsdp_ep:
+        return fsdp_x_ep_axes(two_d_fsdp=self.two_d_fsdp)
+      case "expert_embed", _ if self.compound_fsdp_ep:
+        return None
+    return super().map_axis(axis, tensor_name, tensor_type)
+
+
 # `attention` values that select vLLM serving: ragged paged attention over the
 # runner's paged KV caches, on the runner's mesh (`configs/inference/vllm.yml`).
 PAGED_ATTENTION_MODES = ("vllm_rpa", "vllm_batched_rpa")
@@ -801,6 +866,8 @@ SHARDING_PRESETS: dict[str, Callable[..., DefaultSharding]] = {
     "ep_as_cp": EPasCP,
     "cp_as_ep": CPasEP,
     "tp_as_ep": TPasEP,
+    "fsdp_as_dp_for_attn": FSDPasDPForAttn,
+    "fsdp_as_dp_for_attn_no_rf": functools.partial(FSDPasDPForAttn, shard_router_on_fsdp=False),
     "fsdp_x_ep": functools.partial(EPasDP, compound_fsdp_ep=True),
     "tp_x_ep": TPasEP,
 }

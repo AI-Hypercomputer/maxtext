@@ -161,6 +161,10 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
     """Qwen3.8-Flash-Next does not implement `routed_bias_update_rate > 0` yet."""
     return False
 
+  def supports_fsdp_as_dp_for_attn(self) -> bool:
+    """Qwen3.8-Flash-Next declares router weights matched by `FSDPasDPForAttn` (`MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT`)."""
+    return True
+
   def default_moe_kernel(self) -> MoEKernel:
     return "gmm_v2"
 
