@@ -107,6 +107,10 @@ class ModelConfig(BaseModel):
     """Whether this family supports external paged `kv_caches` for vLLM serving (`MODEL_VLLM_SERVING_SUPPORT`)."""
     return False
 
+  def supports_sharding_presets(self) -> bool:
+    """Whether this family resolves `sharding_from_config(config)` (`MODEL_SHARDING_PRESET_SUPPORT`)."""
+    return False
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns `{mesh_axis: {field_name: value}}` dims that must divide evenly by that mesh axis size.
 

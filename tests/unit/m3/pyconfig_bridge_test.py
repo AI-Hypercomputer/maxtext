@@ -478,6 +478,14 @@ class PyconfigBridgeTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ConfigMigrationError, r"\[enable_wandb=True\]"):
       from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", "enable_wandb=true"))
+    from_pyconfig(self._init_cfg("model_name=qwen3.8-flash-next", "compound_fsdp_ep=false", 'sharding_preset=""'))
+    for k, s, v in (("compound_fsdp_ep", "true", True), ("sharding_preset", "fsdp_x_ep", "fsdp_x_ep")):
+      for bad in (
+          self._init_cfg("model_name=qwen3.8-flash-next", "use_m3_model=true", f"{k}={s}"),
+          pytypes.SimpleNamespace(model_name="qwen3.8-flash-next", model_fields_set=set(), opt_type="adamw", **{k: v}),
+      ):
+        with self.assertRaisesRegex(ConfigMigrationError, rf"{k}="):
+          from_pyconfig(bad)
     # Legacy MoE flags set in a custom `.yml` (absent from `model_fields_set`) fail fast via `unsupported_moe_settings`.
     for bad_yaml in ({"fp8_moe": True}, {"use_ring_of_experts": True}):
       with self.subTest(bad_yaml=bad_yaml):

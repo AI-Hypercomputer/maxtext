@@ -96,6 +96,10 @@ class Qwen3VLConfig(Qwen3Config):
     """Qwen3-VL does not implement vLLM paged-cache serving yet (overrides `Qwen3Config`)."""
     return False
 
+  def supports_sharding_presets(self) -> bool:
+    """Qwen3-VL hardcodes `DefaultSharding` rather than `sharding_from_config` (overrides `Qwen3Config`)."""
+    return False
+
   MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_vl.modeling_qwen3_vl:create_qwen3_vl_model"
   FLOPS_CALCULATOR: ClassVar[str] = "qwen3_vl.qwen3_vl_flops:calculate_qwen3_vl_tflops_per_device"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {

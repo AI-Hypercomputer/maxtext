@@ -43,6 +43,7 @@ import contextlib
 import contextvars
 import dataclasses
 import enum
+import functools
 import math
 from typing import Any, ClassVar, TypeVar
 import warnings
@@ -52,7 +53,13 @@ import jax
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
-from maxtext.common.common_types import CustomRule, ShardMode
+from maxtext.common.common_types import (
+    CustomRule,
+    M3_SHARDING_PRESET_ALIASES,
+    M3_SHARDING_PRESET_DEFAULT_ALIASES,
+    ShardMode,
+    normalize_m3_sharding_preset,
+)
 
 # Data, pipeline-stage, fully-sharded data, tensor and expert parallelism, in
 # mesh order.
@@ -652,6 +659,43 @@ class ServingSharding(Sharding):
         )
 
 
+# Compound MoE physical axis tuples.
+# `FSDPxEP` shards routed-expert `experts` across `("fsdp", "expert")` (or 2D
+# `("fsdp", "fsdp_transpose", "expert")` via `FSDPxEP_2D` / `fsdp_x_ep_axes`)
+# while keeping `expert_embed` unsharded (`None`) so non-elementwise optimizers
+# such as Muon retain complete `(expert_embed, expert_mlp)` matrices per shard.
+FSDPxEP: tuple[str, str] = ("fsdp", "expert")
+FSDPxEP_2D: tuple[str, str, str] = ("fsdp", "fsdp_transpose", "expert")
+
+
+def fsdp_x_ep_axes(*, two_d_fsdp: bool | None = None) -> tuple[str, ...]:
+  """Returns `("fsdp", "expert")` or `("fsdp", "fsdp_transpose", "expert")` for compound FSDP x EP."""
+  if two_d_fsdp is True:
+    return FSDPxEP_2D
+  if two_d_fsdp is False:
+    return FSDPxEP
+  ambient = jax.sharding.get_abstract_mesh()
+  if not ambient.empty and int(ambient.shape.get("fsdp_transpose", 1)) > 1:
+    return FSDPxEP_2D
+  return FSDPxEP
+
+
+@dataclasses.dataclass(frozen=True)
+class EPasDP(DefaultSharding):
+  """Expert axis acts as DP outside core MoE (`ep_as_dp`); `compound_fsdp_ep` uses `FSDPxEP` with `expert_embed=None`."""
+
+  compound_fsdp_ep: bool = False
+  two_d_fsdp: bool | None = None
+
+  def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
+    if self.compound_fsdp_ep:
+      if axis == "experts":
+        return fsdp_x_ep_axes(two_d_fsdp=self.two_d_fsdp) if tensor_type == TensorType.WEIGHT else "expert"
+      if axis == "expert_embed":
+        return None
+    return super().map_axis(axis, tensor_name, tensor_type)
+
+
 @dataclasses.dataclass(frozen=True)
 class EPasCP(DefaultSharding):
   """Expert axis acts as Context Parallelism outside core MoE (`ep_as_cp`).
@@ -661,8 +705,12 @@ class EPasCP(DefaultSharding):
   `("data", "fsdp", "fsdp_transpose")`, so the global batch only needs to divide
   the data and FSDP shards on long-sequence runs. Weight rules are unchanged except
   `conv_channels`, which shards over `("fsdp", "fsdp_transpose")` so depthwise
-  sequence convolutions stay off the sequence-carrying `expert` axis.
+  sequence convolutions stay off the sequence-carrying `expert` axis, and optional
+  compound FSDP x EP expert weight sharding when `compound_fsdp_ep=True`.
   """
+
+  compound_fsdp_ep: bool = False
+  two_d_fsdp: bool | None = None
 
   def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
     match axis, tensor_type:
@@ -674,6 +722,10 @@ class EPasCP(DefaultSharding):
         return ("context", "expert")
       case "norm_length", TensorType.ACTIVATION:
         return ("context", "expert", "tensor_sequence")
+      case "experts", TensorType.WEIGHT if self.compound_fsdp_ep:
+        return fsdp_x_ep_axes(two_d_fsdp=self.two_d_fsdp)
+      case "expert_embed", _ if self.compound_fsdp_ep:
+        return None
     return super().map_axis(axis, tensor_name, tensor_type)
 
 
@@ -687,37 +739,70 @@ def is_serving_config(config: Any) -> bool:
   return getattr(config, "attention", None) in PAGED_ATTENTION_MODES
 
 
-SHARDING_PRESETS: dict[str, type[DefaultSharding]] = {
+SHARDING_PRESETS: dict[str, Callable[..., DefaultSharding]] = {
     "default": DefaultSharding,
+    "ep_as_dp": EPasDP,
     "ep_as_cp": EPasCP,
+    "fsdp_x_ep": functools.partial(EPasDP, compound_fsdp_ep=True),
 }
 
 
-def sharding_preset_from_name(name: str | DefaultSharding | None = None) -> DefaultSharding:
-  """Resolves a `DefaultSharding` strategy preset by name or instance."""
+def sharding_preset_from_name(
+    name: str | DefaultSharding | None = None,
+    **kwargs: Any,
+) -> DefaultSharding:
+  """Resolves a `DefaultSharding` strategy preset by name, alias, or instance."""
   if isinstance(name, DefaultSharding):
-    return name
-  raw = getattr(name, "value", name)
-  if raw is None:
+    if not kwargs:
+      return name
+    try:
+      return dataclasses.replace(name, **kwargs)
+    except TypeError as exc:
+      valid = sorted(f.name for f in dataclasses.fields(name))
+      hint = f"valid fields are {valid}." if valid else "choose a preset subclass such as 'ep_as_dp'."
+      raise ValueError(
+          f"Sharding preset instance {type(name).__name__} does not accept options {sorted(kwargs)}; {hint}"
+      ) from exc
+  key = normalize_m3_sharding_preset(name)
+  if key in M3_SHARDING_PRESET_DEFAULT_ALIASES:
+    if kwargs:
+      raise ValueError(
+          f"Sharding preset {name!r} (DefaultSharding) does not accept options {sorted(kwargs)}; "
+          "choose a preset such as 'ep_as_dp' or omit sharding_preset='default'."
+      )
     return DefaultSharding()
-  if not isinstance(raw, str):
-    raise TypeError(f"Expected str or None for sharding preset name, got {type(name).__name__}.")
-  key = raw.strip().lower().replace("-", "_")
-  if not key or key in ("default", "default_sharding"):
-    return DefaultSharding()
-  if key in ("ep_as_cp", "epascp"):
-    return EPasCP()
-  raise ValueError(f"Unknown m3 sharding preset {name!r}; expected one of {sorted(SHARDING_PRESETS)}.")
+  canonical = M3_SHARDING_PRESET_ALIASES.get(key)
+  if canonical is None:
+    raise ValueError(f"Unknown m3 sharding preset {name!r}; expected one of {sorted(SHARDING_PRESETS)}.")
+  return SHARDING_PRESETS[canonical](**kwargs)
+
+
+def sharding_preset_settings(config: Any) -> tuple[Any, str, bool]:
+  """Returns `(raw_preset, normalized_preset_key, compound_fsdp_ep)` from `config`."""
+  # jmp-waiver: SILENT_CONFIG_FALLBACK -- Arch-only ModelConfig/Glm5Config stubs omit HardwareAndMesh.
+  raw_preset = config.sharding_preset if hasattr(config, "sharding_preset") else ""
+  # jmp-waiver: SILENT_CONFIG_FALLBACK -- Arch-only ModelConfig/Glm5Config stubs omit HardwareAndMesh.
+  compound_fsdp_ep = bool(config.compound_fsdp_ep) if hasattr(config, "compound_fsdp_ep") else False
+  return raw_preset, normalize_m3_sharding_preset(raw_preset), compound_fsdp_ep
 
 
 def sharding_from_config(config: Any) -> Sharding:
   """Returns `ServingSharding` for vLLM serving, else the configured `sharding_preset` or `DefaultSharding`."""
   if is_serving_config(config):
     return ServingSharding()
-  preset_name = config.sharding_preset if hasattr(config, "sharding_preset") else None
-  if preset_name is not None and preset_name != "":
-    return sharding_preset_from_name(preset_name)
-  return DefaultSharding()
+  preset_name, preset_key, compound_fsdp_ep = sharding_preset_settings(config)
+  if not preset_key and not compound_fsdp_ep:
+    return DefaultSharding()
+  canonical = M3_SHARDING_PRESET_ALIASES.get(preset_key)
+  kwargs: dict[str, Any] = {}
+  if compound_fsdp_ep:
+    kwargs["compound_fsdp_ep"] = True
+  if compound_fsdp_ep or canonical == "fsdp_x_ep":
+    if int(config.ici_fsdp_transpose_parallelism) > 1 or int(config.dcn_fsdp_transpose_parallelism) > 1:
+      kwargs["two_d_fsdp"] = True
+  if not preset_key:
+    return EPasDP(**kwargs)
+  return sharding_preset_from_name(preset_name, **kwargs)
 
 
 def _resolve_axis_sizes(

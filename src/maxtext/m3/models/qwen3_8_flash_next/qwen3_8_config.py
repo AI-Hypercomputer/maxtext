@@ -153,6 +153,10 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
     """Qwen3.8-Flash-Next runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
 
+  def supports_sharding_presets(self) -> bool:
+    """Qwen3.8-Flash-Next resolves `sharding_from_config(config)` (`MODEL_SHARDING_PRESET_SUPPORT`)."""
+    return True
+
   def default_moe_kernel(self) -> MoEKernel:
     return "gmm_v2"
 
