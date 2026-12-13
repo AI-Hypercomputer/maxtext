@@ -2266,6 +2266,123 @@ class Fp8FullRolloutConversionTest(unittest.TestCase):
         np.asarray(_leaf(moe_0, "gate", "kernel")), np.asarray(_layer_slice(source, 0, "moe_block", "gate", "kernel"))
     )
 
+  def test_bf16_trainer_to_fp8_full_rollout_with_fused_shared_expert_wi(self):
+    """#6043 x #6044: a BF16 trainer's split shared_expert wi_0/wi_1 -> the FP8 rollout's fused wi + kernel_scale."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for slot in range(CYCLE):
+      base = (slot + 1) * 2000
+      source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+          "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base)},
+          "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20)},
+          "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40)},
+      }
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = moe["wi"].astype(jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = moe["wo"].astype(jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+      moe["shared_expert"] = {
+          "wi": {"kernel": jnp.zeros((EMB, 2, MOE_DIM), jnp.float8_e4m3fn), "kernel_scale": jnp.ones((1, 2, MOE_DIM))},
+          "wo": {"kernel": jnp.zeros((MOE_DIM, EMB), jnp.float8_e4m3fn), "kernel_scale": jnp.ones((1, EMB))},
+      }
+    src_se = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+    want_wi = jnp.stack(
+        [jnp.take(src_se["wi_0"]["kernel"], 1, axis=SCAN_AXIS), jnp.take(src_se["wi_1"]["kernel"], 1, axis=SCAN_AXIS)],
+        axis=-2,
+    )
+    # The trainer keeps fused_mlp=False; with a target state the rollout's fused layout decides.
+    for prefuse in (False, True):
+      with self.subTest(prefuse_moe_weights=prefuse):
+        converter = MaxTextToMaxTextConverter(
+            _config(fused_mlp=False, prefuse_moe_weights=prefuse), moe_fused_layout=MoEFusedLayout.CONCAT, fp8_full=True
+        )
+        out = converter.convert(source, target)
+        se = out["decoder"]["layers_4"]["moe_block"]["shared_expert"]  # Slot 0, block 1.
+        self.assertEqual(_leaf(se, "wi", "kernel_scale").shape, (1, 2, MOE_DIM))
+        self._assert_dequantizes_to(_leaf(se, "wi", "kernel"), _leaf(se, "wi", "kernel_scale"), want_wi)
+        self._assert_dequantizes_to(
+            _leaf(se, "wo", "kernel"),
+            _leaf(se, "wo", "kernel_scale"),
+            jnp.take(src_se["wo"]["kernel"], 1, axis=SCAN_AXIS),
+        )
+
+  def test_target_free_fp8_full_quantizes_fused_shared_expert_wi(self):
+    """Target-free #6043 x #6044: fused_mlp + rollout_fp8_full quantizes the fused wi with its own kernel_scale."""
+    for block_size, wi_scale in ((None, ()), (2, (4, 1, 3))):
+      with self.subTest(weight_block_size=block_size):
+        source = self._source()
+        for slot in range(CYCLE):
+          base = (slot + 1) * 2000
+          source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+              "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base)},
+              "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20)},
+              "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40)},
+          }
+        cfg = _config(prefuse_moe_weights=True, rollout_fp8_full=True, fused_mlp=True, weight_block_size=block_size)
+        out = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext").convert(source, target_state=None)
+        out = out["base"] if "base" in out else out
+        se = out["decoder"]["layers_4"]["moe_block"]["shared_expert"]  # Slot 0, block 1.
+        src_se = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+        want_wi = jnp.stack(
+            [
+                jnp.take(src_se["wi_0"]["kernel"], 1, axis=SCAN_AXIS),
+                jnp.take(src_se["wi_1"]["kernel"], 1, axis=SCAN_AXIS),
+            ],
+            axis=-2,
+        )
+        self.assertNotIn("wi_0", se)
+        self.assertEqual(_leaf(se, "wi", "kernel").shape, (EMB, 2, MOE_DIM))
+        self.assertEqual(_leaf(se, "wi", "kernel_scale").shape, wi_scale)
+        self._assert_dequantizes_to(_leaf(se, "wi", "kernel"), _leaf(se, "wi", "kernel_scale"), want_wi)
+
+  def test_target_free_follows_the_rollout_fused_wi_for_unfused_trainer(self):
+    """Target-free, BF16 trainer with fused_mlp=False: fuse wi_0/wi_1 when the rollout adapter does.
+
+    The adapter fuses MlpBlock wi only with the opt-in rollout_fused_mlp (`convert_utils.rollout_fuses_mlp_wi`),
+    with or without prefuse_moe_weights (required for Qwen3.5 rollouts).
+    """
+    cases = (
+        ({"prefuse_moe_weights": True, "rollout_fused_mlp": True}, False),
+        ({"prefuse_moe_weights": True, "rollout_fused_mlp": True}, True),
+        ({"prefuse_moe_weights": False, "rollout_fused_mlp": True}, True),
+    )
+    for flags, fp8_full in cases:
+      with self.subTest(**flags, rollout_fp8_full=fp8_full):
+        source = self._source()
+        for slot in range(CYCLE):
+          base = (slot + 1) * 2000
+          source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+              "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base)},
+              "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20)},
+              "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40)},
+          }
+        cfg = _config(rollout_fp8_full=fp8_full, fused_mlp=False, **flags)
+        out = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext").convert(source, target_state=None)
+        out = out["base"] if "base" in out else out
+        for layer in range(NUM_LAYERS):
+          se = out["decoder"][f"layers_{layer}"]["moe_block"]["shared_expert"]
+          # Same names as the fused rollout model: `wi.kernel` (+ `wi.kernel_scale`), no `wi_0`/`wi_1`.
+          self.assertEqual(set(se["wi"]), {"kernel", "kernel_scale"} if fp8_full else {"kernel"})
+          self.assertNotIn("wi_0", se)
+          self.assertNotIn("wi_1", se)
+        se = out["decoder"]["layers_4"]["moe_block"]["shared_expert"]  # Slot 0, block 1.
+        src_se = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+        want_wi = jnp.stack(
+            [
+                jnp.take(src_se["wi_0"]["kernel"], 1, axis=SCAN_AXIS),
+                jnp.take(src_se["wi_1"]["kernel"], 1, axis=SCAN_AXIS),
+            ],
+            axis=-2,
+        )
+        if fp8_full:
+          self._assert_dequantizes_to(_leaf(se, "wi", "kernel"), _leaf(se, "wi", "kernel_scale"), want_wi)
+        else:
+          np.testing.assert_array_equal(
+              np.asarray(_leaf(se, "wi", "kernel"), np.float32), np.asarray(want_wi, np.float32)
+          )
+
   def test_kernel_scale_target_without_fp8_full_raises(self):
     target = _target_tree(fused=True)
     target["decoder"]["layers_3"]["self_attention"]["query"]["kernel_scale"] = jnp.ones((), jnp.float32)
@@ -2414,6 +2531,7 @@ class Fp8FullRealTrainerStateTest(unittest.TestCase):
         weight_dtype="float32",
         rollout_weight_dtype="bfloat16",
         prefuse_moe_weights=True,
+        rollout_fused_mlp=True,
         rollout_fp8_full=True,
         enable_checkpointing=False,
     )
@@ -2426,7 +2544,8 @@ class Fp8FullRealTrainerStateTest(unittest.TestCase):
 
     gdn = ("attention.in_proj_qkvz", "attention.out_proj")
     full_attention = tuple(f"attention.attention.{name}" for name in ("query", "key", "value", "out"))
-    shared_expert = ("mlp.shared_expert.wi_0", "mlp.shared_expert.wi_1", "mlp.shared_expert.wo")
+    # rollout_fused_mlp: the rollout adapter fuses the shared expert's wi_0/wi_1, so the converter does too.
+    shared_expert = ("mlp.shared_expert.wi", "mlp.shared_expert.wo")
     unquantized = ("attention.in_proj_ba", "attention.conv1d", "mlp.routed_experts.gate", "mlp.shared_expert_gate")
     for layer in range(config.num_decoder_layers):
       prefix = f"decoder.layers_{layer}."
@@ -2439,6 +2558,7 @@ class Fp8FullRealTrainerStateTest(unittest.TestCase):
         with self.subTest(layer=layer, module=module):
           self.assertNotIn(prefix + module + ".kernel_scale", flat)
       self.assertIn(prefix + "mlp.routed_experts.wi_scale", flat)
+      self.assertNotIn(prefix + "mlp.shared_expert.wi_0.kernel", flat)
     self.assertNotIn("decoder.logits_dense.kernel_scale", flat)
 
 
