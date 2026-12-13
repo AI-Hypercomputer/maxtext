@@ -31,14 +31,20 @@ for _k in list(os.environ.keys()):
     if _k.startswith("MEGASCALE_"):
         os.environ.pop(_k, None)
 
-sys.path.insert(0, "/tmp/rl/src/maxtext/integration/vllm")
-sys.path.insert(0, "/tmp/rl/src")
-sys.path.insert(0, "/tmp/rl")
+_REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+_VLLM_INT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../integration/vllm"))
+for _p in (_VLLM_INT, _REPO_SRC, "/tmp/maxtext/src/maxtext/integration/vllm", "/tmp/maxtext/src", "/tmp/rl/src/maxtext/integration/vllm", "/tmp/rl/src", "/tmp/rl"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+os.makedirs("/tmp/rl", exist_ok=True)
 
 import jax
 from flax import nnx
 from google.cloud import storage
 from transformers import AutoTokenizer
+
+from maxtext.trainers.post_train.rl.train_rl_v4_pw import apply_tpu_v4_rl_patches
+apply_tpu_v4_rl_patches()
 
 import maxtext_vllm_adapter as adapter
 adapter.register()
@@ -95,7 +101,7 @@ def build_ep8_engine(tok_dir: str, init_ckpt: str, max_model_len: int = 40960, m
     os.environ["SKIP_JAX_PRECOMPILE"] = "1"
 
     tok = AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=True)
-    hf_cfg_path = "/tmp/rl/src/maxtext/configs/post_train/olmo35_rl/hf_config_small_40l"
+    hf_cfg_path = os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "olmo35_rl", "hf_config_small_40l")
     out_dir = tempfile.mkdtemp(prefix=f"star_vllm_s{shard_id}_")
     max_prefill = min(4096, max(1024, max_model_len - max_gen))
 

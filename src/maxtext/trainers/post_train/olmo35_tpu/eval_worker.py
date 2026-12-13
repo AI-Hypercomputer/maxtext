@@ -18,14 +18,20 @@ for _k in list(os.environ.keys()):
     if _k.startswith("MEGASCALE_"):
         os.environ.pop(_k, None)
 
-sys.path.insert(0, "/tmp/rl/src/maxtext/integration/vllm")
-sys.path.insert(0, "/tmp/rl/src")
-sys.path.insert(0, "/tmp/rl")
+_REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+_VLLM_INT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../integration/vllm"))
+for _p in (_VLLM_INT, _REPO_SRC, "/tmp/maxtext/src/maxtext/integration/vllm", "/tmp/maxtext/src", "/tmp/rl/src/maxtext/integration/vllm", "/tmp/rl/src", "/tmp/rl"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+os.makedirs("/tmp/rl", exist_ok=True)
 
 import jax
 from flax import nnx
 from google.cloud import storage
 from transformers import AutoTokenizer
+
+from maxtext.trainers.post_train.rl.train_rl_v4_pw import apply_tpu_v4_rl_patches
+apply_tpu_v4_rl_patches()
 
 import maxtext_vllm_adapter as adapter
 adapter.register()
@@ -37,9 +43,11 @@ from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tunix.rl.rollout import base_rollout
 
 try:
-    from maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io import load_stacked_into_maxtext
+    import maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io as _fast_ckpt_io
+    from maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io import extract_and_free_actor_specs, load_stacked_into_vllm_streaming
 except ImportError:
-    from fast_ckpt_io import load_stacked_into_maxtext
+    import fast_ckpt_io as _fast_ckpt_io
+    from fast_ckpt_io import extract_and_free_actor_specs, load_stacked_into_vllm_streaming
 try:
     from maxtext.trainers.post_train.olmo35_tpu.verifiers import grade_item
 except ImportError:
@@ -69,7 +77,7 @@ def build_eval_engine(tok_dir, tp=4, dp=2, max_model_len=20480, max_num_seqs=64,
     os.environ["SKIP_JAX_PRECOMPILE"] = "1"
 
     tok = AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=True)
-    hf_cfg_path = "/tmp/rl/src/maxtext/configs/post_train/olmo35_rl/hf_config_small_40l"
+    hf_cfg_path = os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "olmo35_rl", "hf_config_small_40l")
     out_dir = tempfile.mkdtemp(prefix="eval2_vllm_")
     _add_d = {
         "maxtext_config": {
@@ -117,7 +125,7 @@ def build_eval_engine(tok_dir, tp=4, dp=2, max_model_len=20480, max_num_seqs=64,
         "use_pathways=False",
         "trainer_devices_fraction=1.0",
         "sampler_devices_fraction=1.0",
-        "ici_fsdp_parallelism=8",
+        f"ici_fsdp_parallelism={len(jax.devices())}",
         f"rollout_tensor_parallelism={tp}",
         f"rollout_data_parallelism={dp}",
         f"rollout_expert_parallelism={ep}",
@@ -138,15 +146,20 @@ def build_eval_engine(tok_dir, tp=4, dp=2, max_model_len=20480, max_num_seqs=64,
     trainer_cfg, sampler_cfg, trainer_devs, sampler_devs = model_creation_utils.setup_configs_and_devices(
         argv, {}, config_class=types.RLConfig
     )
-    ref_model, _, actor_model, actor_mesh, rollout_mesh = model_creation_utils.create_models_and_meshes(
-        trainer_cfg, sampler_cfg, trainer_devs, sampler_devs, tokenizer_pad_id=tok.pad_token_id
+    actor_model, _ = model_creation_utils.from_pretrained(
+        trainer_cfg, devices=trainer_devs, wrap_with_tunix_adapter=True, tokenizer_pad_id=tok.pad_token_id
     )
-    for x in jax.tree_util.tree_leaves(nnx.state(ref_model, nnx.Param)):
-        try:
-            x.delete()
-        except Exception:
-            pass
-    del ref_model
+    to_hf_map = actor_model.to_hf_mappings() if hasattr(actor_model, "to_hf_mappings") else None
+    actor_specs = extract_and_free_actor_specs(actor_model)
+    del actor_model
+
+    class _EmptyRolloutActor(nnx.Module):
+        def to_hf_mappings(self):
+            return to_hf_map
+
+    empty_actor = _EmptyRolloutActor()
+    devices_array = model_creation_utils.maxtext_utils.create_device_mesh(sampler_cfg, sampler_devs)
+    rollout_mesh = jax.sharding.Mesh(devices_array, sampler_cfg.mesh_axes)
 
     vllm_add = json.loads(vllm_additional)
     rollout_cfg = base_rollout.RolloutConfig(
@@ -161,13 +174,13 @@ def build_eval_engine(tok_dir, tp=4, dp=2, max_model_len=20480, max_num_seqs=64,
         **model_creation_utils.get_rollout_kwargs_for_parallelism(sampler_cfg, len(sampler_devs)),
     )
     rollout = MaxTextVllmRollout(
-        rollout_actor=actor_model, tokenizer=tok, mesh=rollout_mesh,
+        rollout_actor=empty_actor, tokenizer=tok, mesh=rollout_mesh,
         rollout_config=rollout_cfg, maxtext_config=trainer_cfg,
     )
-    return tok, actor_model, rollout, max_model_len
+    return tok, actor_specs, rollout, max_model_len
 
 
-def eval_checkpoint(tok, actor_model, rollout, max_model_len, eval_items, ckpt_gcs_prefix, tag,
+def eval_checkpoint(tok, actor_specs, rollout, max_model_len, eval_items, ckpt_gcs_prefix, tag,
                     max_gen_tokens=16384, batch_size=64, max_per_bench=None, benchmarks=None,
                     temperature=0.0, top_p=1.0, loaded_ckpt_ref=None,
                     no_bos=False, num_samples=1, seed=None, orig_tokenize=None, item_slice=None):
@@ -177,10 +190,8 @@ def eval_checkpoint(tok, actor_model, rollout, max_model_len, eval_items, ckpt_g
     if loaded_ckpt_ref is None or loaded_ckpt_ref[0] != ckpt_gcs_prefix:
         import shutil
         shutil.rmtree("/dev/shm/eval2_ckpt", ignore_errors=True)
-        load_s = load_stacked_into_maxtext(actor_model, ckpt_gcs_prefix, local_dir="/dev/shm/eval2_ckpt")
-        t_sync = time.time()
-        rollout.update_params(nnx.state(actor_model, nnx.Param))
-        sync_s = time.time() - t_sync
+        load_s = load_stacked_into_vllm_streaming(actor_specs, rollout, ckpt_gcs_prefix, local_dir="/dev/shm/eval2_ckpt")
+        sync_s = 0.0
         if loaded_ckpt_ref is not None:
             loaded_ckpt_ref[0] = ckpt_gcs_prefix
 
@@ -356,6 +367,7 @@ def main():
         BUCKET_NAME = args.bucket
     if not BUCKET_NAME:
         raise ValueError("Set --bucket <YOUR_GCS_BUCKET> or export OLMO35_GCS_BUCKET=<YOUR_GCS_BUCKET>")
+    _fast_ckpt_io.BUCKET_NAME = BUCKET_NAME
 
     if args.startup_jitter_s > 0:
         import random as _rnd

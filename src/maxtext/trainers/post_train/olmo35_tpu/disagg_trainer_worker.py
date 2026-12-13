@@ -23,8 +23,10 @@ import sys
 import time
 import zlib
 
-sys.path.insert(0, "/tmp/rl/src")
-sys.path.insert(0, "/tmp/rl")
+_REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+for _p in (_REPO_SRC, "/tmp/maxtext/src", "/tmp/rl/src", "/tmp/rl"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import jax
 import jax.numpy as jnp
@@ -34,23 +36,25 @@ from flax import nnx
 from google.cloud import storage
 
 try:
+    import maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io as _fast_ckpt_io
     from maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io import (
-    load_stacked_into_maxtext,
-    save_maxtext_to_stacked,
-    save_maxtext_to_stacked_fast,
-    save_sharded_trainer_state,
-    try_load_sharded_trainer_state,
-    wait_pending_async_save,
-)
+        load_stacked_into_maxtext,
+        save_maxtext_to_stacked,
+        save_maxtext_to_stacked_fast,
+        save_sharded_trainer_state,
+        try_load_sharded_trainer_state,
+        wait_pending_async_save,
+    )
 except ImportError:
+    import fast_ckpt_io as _fast_ckpt_io
     from fast_ckpt_io import (
-    load_stacked_into_maxtext,
-    save_maxtext_to_stacked,
-    save_maxtext_to_stacked_fast,
-    save_sharded_trainer_state,
-    try_load_sharded_trainer_state,
-    wait_pending_async_save,
-)
+        load_stacked_into_maxtext,
+        save_maxtext_to_stacked,
+        save_maxtext_to_stacked_fast,
+        save_sharded_trainer_state,
+        try_load_sharded_trainer_state,
+        wait_pending_async_save,
+    )
 
 BUCKET_NAME = os.environ.get("OLMO35_GCS_BUCKET", "")
 OPSD_HARD_DOMAINS = {"math", "science_knowledge", "code", "instruction_following"}
@@ -395,7 +399,8 @@ def main():
     ap.add_argument("--opsd-alpha", type=float, default=0.22)
     ap.add_argument("--opsd-entropy-tau", type=float, default=0.35)
     ap.add_argument("--chunk-t", type=int, default=512)
-    ap.add_argument("--cp", type=int, default=1, help="Context parallelism (2 for seq=8192 on 32c!)")
+    ap.add_argument("--cp", type=int, default=1, help="Context parallelism (8 recommended for 40K RLVR on 32c-256c)")
+    ap.add_argument("--ep", type=int, default=0, help="Expert parallelism (0 = auto: 4 on Cloud TPU v4 when rem_devs >= 4, 1 on TPU v5p/v6e/v7x)")
     ap.add_argument("--max-policy-lag", type=int, default=3, help="reject shards older than step - max_policy_lag")
     ap.add_argument("--publish-every", type=int, default=2)
     ap.add_argument("--milestone-every", type=int, default=10)
@@ -445,6 +450,7 @@ def main():
         BUCKET_NAME = args.bucket
     if not BUCKET_NAME:
         raise ValueError("Set --bucket <YOUR_GCS_BUCKET> or export OLMO35_GCS_BUCKET=<YOUR_GCS_BUCKET>")
+    _fast_ckpt_io.BUCKET_NAME = BUCKET_NAME
 
     os.environ["OLMOE3_UNPADDED_VOCAB"] = "100278"
     try:
@@ -469,13 +475,18 @@ def main():
     if n_chips >= 32 and args.seq_len >= 32768 and eff_cp < 8:
         eff_cp = 8
     rem_devs = n_devs // eff_cp
-    # EP>1 sparse_matmul caused 787x forward KL mismatch (kl=77.3 vs 0.064) and NaN/567K MoE grads!
-    # FSDP=rem_devs, EP=1, shard_exp_on_fsdp=True keeps identical 21.3 GiB/TC static HBM + ALL fused Pallas
-    # KDA & SwiGLU-GMM kernels with ZERO EP token drops and exact vLLM-TPU logprob parity (kl_k3=0.064)!
-    eff_ep = 1
+    if args.ep > 0:
+        eff_ep = min(args.ep, rem_devs)
+    elif is_tpu_v4:
+        # On Cloud TPU v4, EP >= 4 avoids 256-expert EP=1 BarnaCore faults and 4x oversized MoE AllGathers.
+        eff_ep = 4 if (rem_devs >= 4 and rem_devs % 4 == 0) else (2 if (rem_devs >= 2 and rem_devs % 2 == 0) else 1)
+    else:
+        eff_ep = 1
+    if rem_devs % eff_ep != 0:
+        raise ValueError(f"rem_devs ({rem_devs} = n_devs {n_devs} // eff_cp {eff_cp}) must be divisible by eff_ep ({eff_ep})")
     eff_diloco = 1
-    eff_fsdp = rem_devs
-    if (not is_tpu_v4) and n_chips >= 32 and eff_cp in (4, 8) and args.seq_len >= 16384:
+    eff_fsdp = rem_devs // eff_ep
+    if (not is_tpu_v4) and eff_ep == 1 and n_chips >= 32 and eff_cp in (4, 8) and args.seq_len >= 16384:
         total_gbs = args.micro_bs * args.grad_accum
         sub_mbs = 8 if args.seq_len >= 24576 else 16
         if rem_devs >= sub_mbs and rem_devs % sub_mbs == 0:
@@ -581,11 +592,12 @@ def main():
     ]
     
     if is_tpu_v4:
-        # Cloud TPU v4 (30.75 GiB usable JAX HBM, 16 MiB VMEM, megacore_dense = 1 JAX device/chip):
+        # Cloud TPU v4 (31.75 GiB JAX HBM, 16 MiB VMEM, megacore_dense = 1 JAX device/chip):
         # Enforce 256-token FlashAttention blocks, non-flat KDA layout, high-precision triangular inverse,
-        # and BarnaCore-safe expert matmul / ragged buffer settings.
+        # Pallas Megablox GMM (moe_fused_swiglu_gmm=False to stay under 16 MiB VMEM), and kda_pallas_fused=False
+        # at head_dim=256 (prevents BarnaCore 0x0x0_BC0 fault on 40-layer OLMo 3.5 Small).
         _v4_overrides = {
-            "attention": "dot_product" if eff_ep == 1 else "flash",
+            "attention": "flash",
             "sa_block_q": "256",
             "sa_block_kv": "256",
             "sa_block_kv_compute": "256",
@@ -605,9 +617,10 @@ def main():
             "kda_fused_token_major": "False",
             "kda_inverse_precision": "high",
             "moe_topk_pallas": "False",
-            "megablox": "False" if eff_ep == 1 else "True",
-            "moe_fused_swiglu_gmm": "False" if eff_ep == 1 else "True",
-            "ragged_buffer_factor": "-1.0" if eff_ep == 1 else "3.0",
+            "megablox": "True",
+            "moe_fused_swiglu_gmm": "False",
+            "ragged_buffer_factor": "-1.0" if eff_ep == 1 else "2.5",
+            "moe_a2a_token_chunks": "1" if eff_ep == 1 else "2",
             "shard_exp_on_fsdp": "True" if eff_ep == 1 else "False",
         }
         argv = [a for a in argv if a.split("=", 1)[0] not in _v4_overrides]
@@ -720,7 +733,8 @@ def main():
         p_gib = sum(x.addressable_shards[0].data.nbytes for x in jax.tree_util.tree_leaves(params)) / 1024**3
         o_gib = sum(x.addressable_shards[0].data.nbytes for x in jax.tree_util.tree_leaves(opt_state)) / 1024**3
         r_gib = (sum(x.addressable_shards[0].data.nbytes for x in jax.tree_util.tree_leaves(ref_params_bf16)) / 1024**3) if ref_params_bf16 is not None else 0.0
-        print(f"[TRAIN5 {args.arm}] Static HBM/TC: params={p_gib:.2f}G opt={o_gib:.2f}G ref_bf16={r_gib:.2f}G total={p_gib+o_gib+r_gib:.2f}G / 94.74G", flush=True)
+        _hbm_cap = "31.75G" if is_tpu_v4 else "94.74G"
+        print(f"[TRAIN5 {args.arm}] Static HBM/TC: params={p_gib:.2f}G opt={o_gib:.2f}G ref_bf16={r_gib:.2f}G total={p_gib+o_gib+r_gib:.2f}G / {_hbm_cap}", flush=True)
 
     S = args.seq_len
     C = args.chunk_t

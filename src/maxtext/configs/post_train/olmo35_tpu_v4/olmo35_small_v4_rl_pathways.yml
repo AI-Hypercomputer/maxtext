@@ -24,8 +24,26 @@ capacity_factor: -1
 ragged_buffer_factor: 3.0
 megablox: true
 sparse_matmul: true
-moe_fused_swiglu_gmm: true
+moe_fused_swiglu_gmm: false
 moe_topk_pallas: false
+wi_tile_fwd_batch_seq: 512
+wi_tile_fwd_embed_dim: 768
+wi_tile_fwd_mlp_dim: 768
+wi_tile_dlhs_batch_seq: 512
+wi_tile_dlhs_embed_dim: 384
+wi_tile_dlhs_mlp_dim: 1536
+wi_tile_drhs_batch_seq: 512
+wi_tile_drhs_embed_dim: 768
+wi_tile_drhs_mlp_dim: 768
+wo_tile_fwd_batch_seq: 512
+wo_tile_fwd_embed_dim: 384
+wo_tile_fwd_mlp_dim: 1536
+wo_tile_dlhs_batch_seq: 512
+wo_tile_dlhs_embed_dim: 768
+wo_tile_dlhs_mlp_dim: 768
+wo_tile_drhs_batch_seq: 512
+wo_tile_drhs_embed_dim: 384
+wo_tile_drhs_mlp_dim: 768
 num_vocab_tiling: 16
 vocab_tiling_seq_major: true
 
@@ -48,6 +66,12 @@ kda_flat_head_layout: false
 kda_fused_token_major: false
 kda_inverse_precision: "high"
 gdn_state_dtype: "float32"
+
+# Cloud TPU v4 Rollout Sharding (8-chip TP=4, EP=2 groups -> zero KV/MoE padding, async_scheduling=false)
+rollout_tensor_parallelism: 4
+rollout_expert_parallelism: 2
+rollout_data_parallelism: 8
+async_scheduling: false
 
 # GRPO / DAPO Hyperparameters
 rl:

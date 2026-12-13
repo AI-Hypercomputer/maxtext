@@ -49,7 +49,7 @@ spec:
                     - name: OLMO35_GCS_BUCKET
                       value: "YOUR_GCS_BUCKET"
                     - name: LIBTPU_INIT_ARGS
-                      value: "--xla_tpu_scoped_vmem_limit_kib=16384 --xla_tpu_bf16_emission_mode=NATIVE_EMISSION --xla_tpu_enable_all_reduce_scatter_fusion=true --xla_tpu_enable_async_ragged_all_to_all=true"
+                      value: "--xla_tpu_scoped_vmem_limit_kib=16384 --xla_tpu_max_hbm_size_mib=24000 --xla_tpu_bf16_emission_mode=NATIVE_EMISSION --xla_tpu_enable_all_reduce_scatter_fusion=true --xla_tpu_enable_async_ragged_all_to_all=true"
                   command:
                     - bash
                     - -lc
@@ -68,9 +68,10 @@ spec:
                         --mask-upto-endthink \
                         --freeze-router \
                         --seq-len 16384 \
-                        --cp 2 \
-                        --micro-bs 32 \
-                        --grad-accum 2 \
+                        --cp 4 \
+                        --ep 4 \
+                        --micro-bs 16 \
+                        --grad-accum 4 \
                         --lr 2.0e-6 \
                         --min-lr 1.0e-6 \
                         --max-steps 200 \

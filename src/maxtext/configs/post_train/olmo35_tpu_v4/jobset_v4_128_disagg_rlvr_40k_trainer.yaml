@@ -49,7 +49,7 @@ spec:
                     - name: OLMO35_GCS_BUCKET
                       value: "YOUR_GCS_BUCKET"
                     - name: LIBTPU_INIT_ARGS
-                      value: "--xla_tpu_scoped_vmem_limit_kib=16384 --xla_tpu_bf16_emission_mode=NATIVE_EMISSION --xla_tpu_enable_all_reduce_scatter_fusion=true --xla_tpu_enable_async_ragged_all_to_all=true"
+                      value: "--xla_tpu_scoped_vmem_limit_kib=16384 --xla_tpu_max_hbm_size_mib=24000 --xla_tpu_bf16_emission_mode=NATIVE_EMISSION --xla_tpu_enable_all_reduce_scatter_fusion=true --xla_tpu_enable_async_ragged_all_to_all=true"
                   command:
                     - bash
                     - -lc
@@ -65,10 +65,10 @@ spec:
                         --arm stage2_40k_rlvr_cispo \
                         --init-ckpt olmo35_posttrain/ckpt_c18_stacked \
                         --seq-len 40960 \
-                        --cp 2 \
-                        --ep 1 \
-                        --micro-bs 32 \
-                        --grad-accum 8 \
+                        --cp 8 \
+                        --ep 4 \
+                        --micro-bs 16 \
+                        --grad-accum 16 \
                         --pack-sequences \
                         --pack-mult 2.2 \
                         --loss-norm seq \

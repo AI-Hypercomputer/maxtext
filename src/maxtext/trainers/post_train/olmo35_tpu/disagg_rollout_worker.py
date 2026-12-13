@@ -28,15 +28,21 @@ for _k in list(os.environ.keys()):
     if _k.startswith("MEGASCALE_"):
         os.environ.pop(_k, None)
 
-sys.path.insert(0, "/tmp/rl/src/maxtext/integration/vllm")
-sys.path.insert(0, "/tmp/rl/src")
-sys.path.insert(0, "/tmp/rl")
+_REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+_VLLM_INT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../integration/vllm"))
+for _p in (_VLLM_INT, _REPO_SRC, "/tmp/maxtext/src/maxtext/integration/vllm", "/tmp/maxtext/src", "/tmp/rl/src/maxtext/integration/vllm", "/tmp/rl/src", "/tmp/rl"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+os.makedirs("/tmp/rl", exist_ok=True)
 
 import jax
 import numpy as np
 from flax import nnx
 from google.cloud import storage
 from transformers import AutoTokenizer
+
+from maxtext.trainers.post_train.rl.train_rl_v4_pw import apply_tpu_v4_rl_patches
+apply_tpu_v4_rl_patches()
 
 import maxtext_vllm_adapter as adapter
 adapter.register()
@@ -48,9 +54,11 @@ from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tunix.rl.rollout import base_rollout
 
 try:
-    from maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io import load_stacked_into_maxtext
+    import maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io as _fast_ckpt_io
+    from maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io import extract_and_free_actor_specs, load_stacked_into_vllm_streaming
 except ImportError:
-    from fast_ckpt_io import load_stacked_into_maxtext
+    import fast_ckpt_io as _fast_ckpt_io
+    from fast_ckpt_io import extract_and_free_actor_specs, load_stacked_into_vllm_streaming
 try:
     from maxtext.trainers.post_train.olmo35_tpu.verifiers import grade_item
 except ImportError:
@@ -331,6 +339,7 @@ def main():
         BUCKET_NAME = args.bucket
     if not BUCKET_NAME:
         raise ValueError("Set --bucket <YOUR_GCS_BUCKET> or export OLMO35_GCS_BUCKET=<YOUR_GCS_BUCKET>")
+    _fast_ckpt_io.BUCKET_NAME = BUCKET_NAME
     if "opsd" in args.arm.lower():
         args.include_priv = True
 
@@ -370,7 +379,7 @@ def main():
     print(f"[ROLL2 {args.arm} w{args.worker_id}] Loaded {len(all_items)} items from {args.train_blob} across {doms} | G={args.group_size} P={args.prompts_per_batch} max_gen={args.max_gen} top_p={args.top_p} no_bos={args.no_bos} qwen_opd={bool(args.qwen_teacher_url)}", flush=True)
 
     tok = AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=True)
-    hf_cfg_path = "/tmp/rl/src/maxtext/configs/post_train/olmo35_rl/hf_config_small_40l"
+    hf_cfg_path = os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "olmo35_rl", "hf_config_small_40l")
     out_dir = tempfile.mkdtemp(prefix=f"roll2_{args.arm}_w{args.worker_id}_")
     max_num_seqs = max(64, args.prompts_per_batch * args.group_size)
     if args.max_prefill > 0:
@@ -452,15 +461,20 @@ def main():
     trainer_cfg, sampler_cfg, trainer_devs, sampler_devs = model_creation_utils.setup_configs_and_devices(
         argv, {}, config_class=types.RLConfig
     )
-    ref_model, _, actor_model, actor_mesh, rollout_mesh = model_creation_utils.create_models_and_meshes(
-        trainer_cfg, sampler_cfg, trainer_devs, sampler_devs, tokenizer_pad_id=tok.pad_token_id
+    actor_model, _ = model_creation_utils.from_pretrained(
+        trainer_cfg, devices=trainer_devs, wrap_with_tunix_adapter=True, tokenizer_pad_id=tok.pad_token_id
     )
-    for x in jax.tree_util.tree_leaves(nnx.state(ref_model, nnx.Param)):
-        try:
-            x.delete()
-        except Exception:
-            pass
-    del ref_model
+    to_hf_map = actor_model.to_hf_mappings() if hasattr(actor_model, "to_hf_mappings") else None
+    actor_specs = extract_and_free_actor_specs(actor_model)
+    del actor_model
+
+    class _EmptyRolloutActor(nnx.Module):
+        def to_hf_mappings(self):
+            return to_hf_map
+
+    empty_actor = _EmptyRolloutActor()
+    devices_array = model_creation_utils.maxtext_utils.create_device_mesh(sampler_cfg, sampler_devs)
+    rollout_mesh = jax.sharding.Mesh(devices_array, sampler_cfg.mesh_axes)
 
     cur_step = int(args.init_step)
     cur_ckpt = args.init_ckpt
@@ -474,7 +488,6 @@ def main():
         _j = random.Random(args.seed + 7919 * args.worker_id).uniform(0.0, args.startup_jitter_s)
         print(f"[ROLL2 {args.arm} w{args.worker_id}] Startup GCS jitter sleep {_j:.1f}s...", flush=True)
         time.sleep(_j)
-    load_stacked_into_maxtext(actor_model, cur_ckpt, local_dir=f"/dev/shm/ckpt_s{cur_step}")
 
     vllm_add = json.loads(vllm_additional)
     rc_extra = {}
@@ -515,13 +528,13 @@ def main():
         **model_creation_utils.get_rollout_kwargs_for_parallelism(sampler_cfg, len(sampler_devs)),
     )
     rollout = MaxTextVllmRollout(
-        rollout_actor=actor_model, tokenizer=tok, mesh=rollout_mesh,
+        rollout_actor=empty_actor, tokenizer=tok, mesh=rollout_mesh,
         rollout_config=rollout_cfg, maxtext_config=trainer_cfg,
     )
     if args.no_bos:
         # Match Ai2 open-instruct add_special_tokens=False (NO forced <|endoftext|> BOS=100257!)
         rollout._sampler.tokenize = lambda s: tok.encode(s, add_special_tokens=False)
-    rollout.update_params(nnx.state(actor_model, nnx.Param))
+    load_stacked_into_vllm_streaming(actor_specs, rollout, cur_ckpt, local_dir=f"/dev/shm/ckpt_s{cur_step}")
     print(f"[ROLL2 {args.arm} w{args.worker_id}] vLLM-TPU READY + synced at policy step {cur_step} (no_bos={args.no_bos})!", flush=True)
 
     _salt_b = f"{args.seed}_{args.worker_id}_{socket.gethostname()}_{os.getpid()}_{time.time_ns()}".encode("utf-8")
@@ -596,8 +609,7 @@ def main():
                     time.sleep(_sync_jit)
                     t_sy = time.perf_counter()
                     new_dir = f"/dev/shm/ckpt_s{new_step}"
-                    load_stacked_into_maxtext(actor_model, info["gcs_prefix"], local_dir=new_dir)
-                    rollout.update_params(nnx.state(actor_model, nnx.Param))
+                    load_stacked_into_vllm_streaming(actor_specs, rollout, info["gcs_prefix"], local_dir=new_dir)
                     old_dir = f"/dev/shm/ckpt_s{cur_step}"
                     if os.path.exists(old_dir) and old_dir != new_dir:
                         shutil.rmtree(old_dir, ignore_errors=True)

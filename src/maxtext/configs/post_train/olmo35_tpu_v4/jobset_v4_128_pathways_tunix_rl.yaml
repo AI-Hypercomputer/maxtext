@@ -54,6 +54,7 @@ spec:
                     - --xla_tpu_spmd_rng_bit_generator_unsafe=true
                     - --xla_tpu_bf16_emission_mode=NATIVE_EMISSION
                     - --xla_tpu_scoped_vmem_limit_kib=16384
+                    - --xla_tpu_max_hbm_size_mib=24000
                     - --xla_tpu_enable_async_ragged_all_to_all=true
                     - --xla_tpu_enable_all_reduce_scatter_fusion=true
                   env:
@@ -79,6 +80,7 @@ spec:
                     - --xla_tpu_spmd_rng_bit_generator_unsafe=true
                     - --xla_tpu_bf16_emission_mode=NATIVE_EMISSION
                     - --xla_tpu_scoped_vmem_limit_kib=16384
+                    - --xla_tpu_max_hbm_size_mib=24000
                     - --xla_tpu_enable_async_ragged_all_to_all=true
                     - --xla_tpu_enable_all_reduce_scatter_fusion=true
                   env:
@@ -181,8 +183,11 @@ spec:
                     - --xla_tpu_spmd_rng_bit_generator_unsafe=true
                     - --xla_tpu_bf16_emission_mode=NATIVE_EMISSION
                     - --xla_tpu_scoped_vmem_limit_kib=16384
+                    - --xla_tpu_max_hbm_size_mib=24000
                     - --xla_tpu_enable_async_ragged_all_to_all=true
                     - --xla_tpu_enable_all_reduce_scatter_fusion=true
+                    - --megascale_use_numa_aware_threadpool=false
+                    - --megascale_use_numa_aware_block_allocator=false
                   env:
                     - name: TPU_MEGACORE
                       value: megacore_dense

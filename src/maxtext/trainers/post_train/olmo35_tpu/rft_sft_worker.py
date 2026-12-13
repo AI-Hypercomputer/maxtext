@@ -18,8 +18,10 @@ for _k in list(os.environ.keys()):
     if _k.startswith("MEGASCALE_"):
         os.environ.pop(_k, None)
 
-sys.path.insert(0, "/tmp/rl/src")
-sys.path.insert(0, "/tmp/rl")
+_REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+for _p in (_REPO_SRC, "/tmp/maxtext/src", "/tmp/rl/src", "/tmp/rl"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import jax
 import jax.numpy as jnp
@@ -30,8 +32,10 @@ from google.cloud import storage
 from transformers import AutoTokenizer
 
 try:
+    import maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io as _fast_ckpt_io
     from maxtext.trainers.post_train.olmo35_tpu.fast_ckpt_io import load_stacked_into_maxtext, save_maxtext_to_stacked
 except ImportError:
+    import fast_ckpt_io as _fast_ckpt_io
     from fast_ckpt_io import load_stacked_into_maxtext, save_maxtext_to_stacked
 
 BUCKET_NAME = os.environ.get("OLMO35_GCS_BUCKET", "")
@@ -166,6 +170,7 @@ def main():
     ap.add_argument("--micro-bs", type=int, default=32)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--cp", type=int, default=4)
+    ap.add_argument("--ep", type=int, default=0, help="Expert parallelism (0 = auto: 4 on Cloud TPU v4 when rem_devs >= 4, 1 on TPU v5p/v6e/v7x)")
     ap.add_argument("--chunk-t", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--min-lr", type=float, default=2e-6)
@@ -187,6 +192,7 @@ def main():
         BUCKET_NAME = args.bucket
     if not BUCKET_NAME:
         raise ValueError("Set --bucket <YOUR_GCS_BUCKET> or export OLMO35_GCS_BUCKET=<YOUR_GCS_BUCKET>")
+    _fast_ckpt_io.BUCKET_NAME = BUCKET_NAME
 
     os.environ["OLMOE3_UNPADDED_VOCAB"] = "100278"
     if "JOB_COMPLETION_INDEX" in os.environ:
@@ -200,9 +206,17 @@ def main():
     if n_chips >= 32 and args.seq_len >= 24576 and eff_cp < 8:
         eff_cp = 8
     rem_devs = n_devs // eff_cp
+    if args.ep > 0:
+        eff_ep = min(args.ep, rem_devs)
+    elif is_tpu_v4:
+        eff_ep = 4 if (rem_devs >= 4 and rem_devs % 4 == 0) else (2 if (rem_devs >= 2 and rem_devs % 2 == 0) else 1)
+    else:
+        eff_ep = 1
+    if rem_devs % eff_ep != 0:
+        raise ValueError(f"rem_devs ({rem_devs} = n_devs {n_devs} // eff_cp {eff_cp}) must be divisible by eff_ep ({eff_ep})")
     eff_diloco = 1
-    eff_fsdp = rem_devs
-    if (not is_tpu_v4) and n_chips >= 32 and eff_cp in (4, 8) and args.seq_len >= 16384:
+    eff_fsdp = rem_devs // eff_ep
+    if (not is_tpu_v4) and eff_ep == 1 and n_chips >= 32 and eff_cp in (4, 8) and args.seq_len >= 16384:
         total_gbs = max(rem_devs * 2, args.micro_bs * args.grad_accum)
         sub_mbs = 8 if args.seq_len >= 24576 else 16
         if rem_devs >= sub_mbs and rem_devs % sub_mbs == 0:
@@ -223,7 +237,7 @@ def main():
     b = storage.Client().bucket(BUCKET_NAME)
 
     if is_p0:
-        print(f"[RFT-SFT {args.arm}] {n_chips}c ({n_devs} TCs) DILOCO={eff_diloco} FSDP={eff_fsdp} CP={eff_cp} seq={args.seq_len} mbs={args.micro_bs} ga={args.grad_accum} GBS={args.micro_bs*args.grad_accum} lr={args.lr}->{args.min_lr} steps={args.max_steps} no_bos={not args.with_bos}", flush=True)
+        print(f"[RFT-SFT {args.arm}] {n_chips}c ({n_devs} TCs) DILOCO={eff_diloco} EP={eff_ep} FSDP={eff_fsdp} CP={eff_cp} seq={args.seq_len} mbs={args.micro_bs} ga={args.grad_accum} GBS={args.micro_bs*args.grad_accum} lr={args.lr}->{args.min_lr} steps={args.max_steps} no_bos={not args.with_bos}", flush=True)
 
     tok_dir = download_tokenizer()
     tok = AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=True)
@@ -288,7 +302,7 @@ def main():
         "allow_split_physical_axes=True",
         f"ici_diloco_parallelism={eff_diloco}",
         f"ici_fsdp_parallelism={eff_fsdp}",
-        "ici_expert_parallelism=1",
+        f"ici_expert_parallelism={eff_ep}",
         f"ici_context_parallelism={eff_cp}",
         "context_parallel_load_balance=False",
         f"max_target_length={args.seq_len}",
@@ -351,14 +365,13 @@ def main():
         "dtype=bfloat16",
         "weight_dtype=float32",
     ]
-    eff_ep = 1
-
     if is_tpu_v4:
-        # Cloud TPU v4 (30.75 GiB usable JAX HBM, 16 MiB VMEM, megacore_dense = 1 JAX device/chip):
+        # Cloud TPU v4 (31.75 GiB JAX HBM, 16 MiB VMEM, megacore_dense = 1 JAX device/chip):
         # Enforce 256-token FlashAttention blocks, non-flat KDA layout, high-precision triangular inverse,
-        # and BarnaCore-safe expert matmul / ragged buffer settings.
+        # Pallas Megablox GMM (moe_fused_swiglu_gmm=False to stay under 16 MiB VMEM), and kda_pallas_fused=False
+        # at head_dim=256 (prevents BarnaCore 0x0x0_BC0 fault on 40-layer OLMo 3.5 Small).
         _v4_overrides = {
-            "attention": "dot_product" if eff_ep == 1 else "flash",
+            "attention": "flash",
             "sa_block_q": "256",
             "sa_block_kv": "256",
             "sa_block_kv_compute": "256",
@@ -378,9 +391,10 @@ def main():
             "kda_fused_token_major": "False",
             "kda_inverse_precision": "high",
             "moe_topk_pallas": "False",
-            "megablox": "False" if eff_ep == 1 else "True",
-            "moe_fused_swiglu_gmm": "False" if eff_ep == 1 else "True",
-            "ragged_buffer_factor": "-1.0" if eff_ep == 1 else "3.0",
+            "megablox": "True",
+            "moe_fused_swiglu_gmm": "False",
+            "ragged_buffer_factor": "-1.0" if eff_ep == 1 else "2.5",
+            "moe_a2a_token_chunks": "1" if eff_ep == 1 else "2",
             "shard_exp_on_fsdp": "True" if eff_ep == 1 else "False",
         }
         argv = [a for a in argv if a.split("=", 1)[0] not in _v4_overrides]
