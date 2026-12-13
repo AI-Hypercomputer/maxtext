@@ -868,6 +868,18 @@ def _compute_aligned_pspec(
 _NON_DENSE_KERNEL_MODULE = re.compile(r"conv|^patch_embed$|^embedding$", re.IGNORECASE)
 
 
+# Decoder blocks whose gated MLPs are not `MlpBlock`s (e.g. Kimi's `KimiDenseMLP`, which also names its projections
+# `wi_0`/`wi_1`): `linears.fuse_model_mlp_wi` never fuses them, so target-free conversion must keep them split.
+_DECODER_BLOCKS_WITHOUT_FUSABLE_MLP = frozenset({"kimi_linear"})
+
+
+def _target_free_fuses_mlp_wi(config: Any) -> bool:
+  """Whether target-free conversion emits fused `wi` for `wi_0`/`wi_1` pairs, matching the rollout adapter."""
+  decoder_block = getattr(config, "decoder_block", None)
+  decoder_block = getattr(decoder_block, "value", decoder_block)
+  return rollout_fuses_mlp_wi(config) and decoder_block not in _DECODER_BLOCKS_WITHOUT_FUSABLE_MLP
+
+
 def _cast_target_free_floating_leaf(val: Any, target_dtype: Any, path: str) -> Any:
   """Casts floating-point leaves to `target_dtype`, leaving non-floating leaves untouched."""
   if target_dtype is None or not hasattr(val, "dtype"):
@@ -1260,6 +1272,10 @@ class MaxTextToMaxTextConverter:
       conversion emits a `kernel_scale` (per-tensor, or block-wise for
       `weight_block_size`) for each kernel not matched by
       `common_types.is_module_unquantized(config, ..., fp8=True)`.
+    fuse_mlp: Whether target-free conversion fuses MlpBlock `wi_0`/`wi_1`
+      into the rollout's `wi`; when None, the adapter's condition
+      (`convert_utils.rollout_fuses_mlp_wi`). With a target state, the
+      rollout's own layout decides.
   """
 
   def __init__(
@@ -1276,6 +1292,7 @@ class MaxTextToMaxTextConverter:
       kv_tp_size: Optional[int] = None,
       moe_mlp_tp_size: Optional[int] = None,
       fp8_full: Optional[bool] = None,
+      fuse_mlp: Optional[bool] = None,
   ):
     self.config = config
     self.tp = resolve_rollout_tp(config, tp)
@@ -1295,6 +1312,9 @@ class MaxTextToMaxTextConverter:
       self.prefuse_moe_weights = prefuse_moe_weights
     else:
       self.prefuse_moe_weights = getattr(config, "prefuse_moe_weights", False)
+    # Target-free conversion fuses MlpBlock wi_0/wi_1 into wi exactly when the rollout adapter does, also when the
+    # trainer itself keeps fused_mlp=False (its parameter tree and checkpoints stay split).
+    self.fuse_mlp = fuse_mlp if fuse_mlp is not None else _target_free_fuses_mlp_wi(config)
     self.padded_base_moe_mlp_dim = getattr(config, "padded_base_moe_mlp_dim", None)
     self.compute_dtype = normalize_dtype(config.dtype)
     cfg_rollout_dtype = getattr(config, "rollout_weight_dtype", None) or None
@@ -1553,7 +1573,7 @@ class MaxTextToMaxTextConverter:
       return None, False
     slot_sharded = False
     if group.local_index is not None:
-      slot_axis = self.scan_axis + 1
+      slot_axis = self._cycle_slot_axis(len(raw_shape))
       if len(raw_shape) <= slot_axis:
         return None, False
       scanned_shape = raw_shape[:slot_axis] + raw_shape[slot_axis + 1 :]
@@ -1686,7 +1706,7 @@ class MaxTextToMaxTextConverter:
 
       is_mlp_wi_0 = bool(len(suffix) >= 2 and suffix[-2] == "wi_0")
       mlp_wi_1_key = src_key[:-2] + ("wi_1", suffix[-1]) if is_mlp_wi_0 else None
-      fuse_mlp = rollout_fuses_mlp_wi(self.config) and is_mlp_wi_0 and (mlp_wi_1_key in src_flat)
+      fuse_mlp = self.fuse_mlp and is_mlp_wi_0 and (mlp_wi_1_key in src_flat)
 
       if fuse_moe and is_prequantized:
         raise ConversionPlanError(
@@ -1707,13 +1727,22 @@ class MaxTextToMaxTextConverter:
         continue
       elif fuse_mlp:
         consumed_wi_1.add(mlp_wi_1_key)
+        # `rollout_fp8_full`: the fused `wi.kernel` is quantized with its own `wi.kernel_scale` (same group).
+        is_fp8_dense = (
+            self._is_fp8_full_dense_kernel(src_key)
+            and self._is_fp8_full_dense_kernel(mlp_wi_1_key)
+            and not is_prequantized
+        )
         for slot, local_index in slot_refs:
           for b in range(self.num_blocks):
             global_idx = b * self.cycle + slot
             tgt_key = prefix + (f"layers_{global_idx}",) + suffix[:-2] + ("wi", suffix[-1])
             plan.append(_PlanEntry(tgt_key, (src_key, mlp_wi_1_key), b, "fuse_mlp", local_index))
+            if is_fp8_dense:
+              tgt_scale_key = prefix + (f"layers_{global_idx}",) + suffix[:-2] + ("wi", "kernel_scale")
+              plan.append(_PlanEntry(tgt_scale_key, (src_key, mlp_wi_1_key), b, "fuse_mlp", local_index))
       elif (
-          rollout_fuses_mlp_wi(self.config)
+          self.fuse_mlp
           and len(suffix) >= 2
           and suffix[-2] == "wi_1"
           and (src_key[:-2] + ("wi_0", suffix[-1]) in src_flat)
@@ -1742,16 +1771,21 @@ class MaxTextToMaxTextConverter:
   def _unscanned_fused_mlp_entries(self, src_key, src_flat) -> Optional[List[_PlanEntry]]:
     """Target-free entries for an unscanned `wi_0`/`wi_1` leaf the rollout fuses into `wi`; None if not fused.
 
-    The `wi_0` leaf emits the fused entry; the `wi_1` leaf emits nothing.
+    The `wi_0` leaf emits the fused entry (and, with `rollout_fp8_full`, the fused `wi.kernel_scale` in the same
+    group); the `wi_1` leaf emits nothing.
     """
-    if not (rollout_fuses_mlp_wi(self.config) and len(src_key) >= 2 and src_key[-2] in ("wi_0", "wi_1")):
+    if not (self.fuse_mlp and len(src_key) >= 2 and src_key[-2] in ("wi_0", "wi_1")):
       return None
     pair = (src_key[:-2] + ("wi_0", src_key[-1]), src_key[:-2] + ("wi_1", src_key[-1]))
     if not all(k in src_flat for k in pair):
       return None
     if src_key[-2] == "wi_1":
       return []
-    return [_PlanEntry(src_key[:-2] + ("wi", src_key[-1]), pair, None, "fuse_mlp_identity")]
+    entries = [_PlanEntry(src_key[:-2] + ("wi", src_key[-1]), pair, None, "fuse_mlp_identity")]
+    is_prequantized = is_quantized_weight_dtype(getattr(src_flat[src_key], "dtype", None))
+    if all(self._is_fp8_full_dense_kernel(k) for k in pair) and not is_prequantized:
+      entries.append(_PlanEntry(src_key[:-2] + ("wi", "kernel_scale"), pair, None, "fuse_mlp_identity"))
+    return entries
 
   def _build_plan(
       self,
@@ -1788,6 +1822,9 @@ class MaxTextToMaxTextConverter:
       if len(tgt_key) >= 2 and tgt_key[-2] == "wi":
         wi_0 = tgt_key[:-2] + ("wi_0", tgt_key[-1])
         wi_1 = tgt_key[:-2] + ("wi_1", tgt_key[-1])
+        if is_scale and not (wi_0 in src_flat and wi_1 in src_flat):
+          # `rollout_fp8_full` with an unquantized trainer: quantize the fused kernels (same group as `wi.kernel`).
+          wi_0, wi_1 = tgt_key[:-2] + ("wi_0", lookup_key[-1]), tgt_key[:-2] + ("wi_1", lookup_key[-1])
         if wi_0 in src_flat and wi_1 in src_flat:
           _check_fused_mlp_scale_target(tgt_key, tgt_flat[tgt_key], (wi_0, wi_1))
           plan.append(_PlanEntry(tgt_key, (wi_0, wi_1), None, "fuse_mlp_identity"))
@@ -1844,6 +1881,11 @@ class MaxTextToMaxTextConverter:
         for cand, local_index in candidates:
           wi_0 = cand[:-2] + ("wi_0", leaf_name)
           wi_1 = cand[:-2] + ("wi_1", leaf_name)
+          if is_scale and not (wi_0 in src_flat and wi_1 in src_flat):
+            # `rollout_fp8_full` with an unquantized trainer: the fused `wi.kernel_scale` comes from quantizing
+            # the fused `wi_0`/`wi_1` kernels (same group as `wi.kernel`).
+            wi_0 = cand[:-2] + ("wi_0", lookup_key[-1])
+            wi_1 = cand[:-2] + ("wi_1", lookup_key[-1])
           if wi_0 in src_flat and wi_1 in src_flat:
             _check_fused_mlp_scale_target(tgt_key, tgt_flat[tgt_key], (wi_0, wi_1))
             plan.append(_PlanEntry(tgt_key, (wi_0, wi_1), block, "fuse_mlp", local_index))
@@ -2132,23 +2174,26 @@ class MaxTextToMaxTextConverter:
 
     if group.op == "fuse_mlp_identity":
       raw_0 = src_flat[group.source_keys[0]]
-      wi_0, wi_1 = (_cast_target_free_floating_leaf(src_flat[k], target_dtype, path) for k in group.source_keys)
+      wi_0, wi_1 = (_cast_target_free_floating_leaf(src_flat[k], calc_dtype, path) for k in group.source_keys)
       is_scale = str(group.source_keys[0][-1]).endswith("_scale")
       if isinstance(wi_0, jax.ShapeDtypeStruct):
         out = jax.ShapeDtypeStruct(_fused_mlp_leaf_shape(wi_0.shape, is_scale), wi_0.dtype)
       else:
         out = stack_mlp_wi_leaves((wi_0, wi_1), is_scale=is_scale)
-      pairs = [(tgt_key, out) for _, tgt_key in group.targets]
+      if is_quantized:
+        pairs = self._quantize_targets_target_free(group, (out,))
+      else:
+        pairs = [(tgt_key, out) for _, tgt_key in group.targets]
       if apply_post_reshard and self._rollout_mesh_shapes:
-        return self._reshard_outputs(pairs, src_sharding=getattr(raw_0, "sharding", None))
+        return self._reshard_outputs(pairs, scales_only=is_quantized, src_sharding=getattr(raw_0, "sharding", None))
       return pairs
 
     if group.op == "fuse_mlp":
       raw_0 = src_flat[group.source_keys[0]]
       raw_1 = src_flat[group.source_keys[1]]
       wi_0, wi_1 = (
-          _cast_target_free_floating_leaf(self._take_cycle_slot(raw_0, group), target_dtype, path),
-          _cast_target_free_floating_leaf(self._take_cycle_slot(raw_1, group), target_dtype, path),
+          _cast_target_free_floating_leaf(self._take_cycle_slot(raw_0, group), calc_dtype, path),
+          _cast_target_free_floating_leaf(self._take_cycle_slot(raw_1, group), calc_dtype, path),
       )
       is_scale = str(group.source_keys[0][-1]).endswith("_scale")
       scan_axis = self._mlp_scan_axis(wi_0)
@@ -2159,9 +2204,12 @@ class MaxTextToMaxTextConverter:
         per_block = tuple(jax.ShapeDtypeStruct(fused_shape, wi_0.dtype) for _ in range(wi_0.shape[scan_axis]))
       else:
         per_block = _fuse_and_unstack_mlp(wi_0, wi_1, scan_axis, is_scale)
-      pairs = [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
+      if is_quantized:
+        pairs = self._quantize_targets_target_free(group, per_block)
+      else:
+        pairs = [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
       if apply_post_reshard and self._rollout_mesh_shapes:
-        return self._reshard_outputs(pairs, src_sharding=getattr(raw_0, "sharding", None))
+        return self._reshard_outputs(pairs, scales_only=is_quantized, src_sharding=getattr(raw_0, "sharding", None))
       return pairs
 
     # group.op == "slice"
@@ -2293,17 +2341,18 @@ class MaxTextToMaxTextConverter:
     first_tgt = tgt_flat[first_tgt_key]
     path = group.source_path
 
-    if group.op == "fuse_mlp_identity":
-      wi_0, wi_1 = (_apply_dtype_cast(src_flat[k], first_tgt.dtype, path) for k in group.source_keys)
-      out = stack_mlp_wi_leaves((wi_0, wi_1), is_scale=str(group.source_keys[0][-1]).endswith("_scale"))
-      return [(tgt_key, out) for _, tgt_key in group.targets]
-
     # For FP8/FP4 MoE quantization, quantize from self.compute_dtype (the trainer's
     # `dtype`, typically bfloat16) to match the trainer's forward pass in
     # RoutedMoE, which casts weights to compute_dtype before fake-quantization.
     is_quantized = group.is_quantized
     calc_dtype = self.compute_dtype if is_quantized else first_tgt.dtype
-    if group.op == "identity":
+    if group.op == "fuse_mlp_identity":
+      wi_0, wi_1 = (_apply_dtype_cast(src_flat[k], calc_dtype, path) for k in group.source_keys)
+      out = stack_mlp_wi_leaves((wi_0, wi_1), is_scale=str(group.source_keys[0][-1]).endswith("_scale"))
+      if not is_quantized:
+        return [(tgt_key, out) for _, tgt_key in group.targets]
+      per_block = (out,)
+    elif group.op == "identity":
       val = _apply_dtype_cast(src_flat[group.source_keys[0]], calc_dtype, path)
       out = _align_per_axis(val, first_tgt.shape, getattr(first_tgt, "sharding", None), path)
       if not is_quantized:
@@ -2317,7 +2366,7 @@ class MaxTextToMaxTextConverter:
       per_block = self._fuse_moe_bulk(wi_0, wi_1, first_tgt, path)
     elif group.op == "fuse_mlp":
       wi_0, wi_1 = (
-          _apply_dtype_cast(self._take_cycle_slot(src_flat[k], group), first_tgt.dtype, path) for k in group.source_keys
+          _apply_dtype_cast(self._take_cycle_slot(src_flat[k], group), calc_dtype, path) for k in group.source_keys
       )
       scan_axis = self._mlp_scan_axis(wi_0)
       self._check_scan_axis(wi_0, path, scan_axis)
@@ -2367,6 +2416,16 @@ class MaxTextToMaxTextConverter:
       moe_block_size = None
     return _quantize_moe_targets(group, per_block, moe_weight_block_size=moe_block_size)
 
+  def _cycle_slot_axis(self, ndim: int) -> int:
+    """Axis of the nested cycle-slot dim in a `local_layers` leaf of rank `ndim`.
+
+    Normally `scan_axis + 1`. A per-tensor `()` scale has no axis at `param_scan_axis`, so the nested scan stacks it to
+    `(cycle - 1, num_blocks)` for `param_scan_axis=1` (slots on axis 0), or with the slots on axis 1 otherwise.
+    """
+    if ndim == 2 and ndim <= self.scan_axis + 1:
+      return 0 if self.scan_axis == 1 else 1
+    return self.scan_axis + 1
+
   def _take_cycle_slot(self, val, group: _PlanGroup):
     """Drops the nested cycle-slot axis from a `local_layers` source.
 
@@ -2374,7 +2433,7 @@ class MaxTextToMaxTextConverter:
     """
     if group.local_index is None:
       return val
-    slot_axis = self.scan_axis + 1
+    slot_axis = self._cycle_slot_axis(val.ndim)
     if val.ndim <= slot_axis or val.shape[slot_axis] != self.cycle - 1:
       raise ConversionPlanError(
           f"Expected a nested cycle-slot axis of {self.cycle - 1} slots "

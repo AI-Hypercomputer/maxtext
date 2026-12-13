@@ -583,9 +583,11 @@ class DeepSeek41DSparkStage(nnx.Module):
     # Drafts are always text tokens: never apply vision bias_vl.
     b_spec = _explicit_axis_spec(x, 0, self.config)
     e_spec = _explicit_axis_spec(x, 2, self.config)
-    wi = self.mlp.shared_experts.wi if self.config.fused_mlp else self.mlp.shared_experts.wi_0
+    # `uses_fused_wi`, not `config.fused_mlp`: the rollout may fuse wi_0/wi_1 in place (`rollout_fused_mlp`).
+    fused_wi = self.mlp.shared_experts.uses_fused_wi
+    wi = self.mlp.shared_experts.wi if fused_wi else self.mlp.shared_experts.wi_0
     mlp_spec = _disjoint_axis_spec(_explicit_axis_spec(wi.kernel[...], -1, self.config), b_spec)
-    intermediate_pspec = P(b_spec, None, None, mlp_spec) if self.config.fused_mlp else P(b_spec, None, mlp_spec)
+    intermediate_pspec = P(b_spec, None, None, mlp_spec) if fused_wi else P(b_spec, None, mlp_spec)
     intermediate_sharding = _explicit_sharding(self.mesh, intermediate_pspec, self.config)
     out_sharding = _explicit_sharding(self.mesh, P(b_spec, None, e_spec), self.config)
     x, _, _ = self.mlp(

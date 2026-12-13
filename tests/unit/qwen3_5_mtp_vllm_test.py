@@ -1791,5 +1791,42 @@ class Qwen3_5MTPTest(unittest.TestCase):
     mock_load_hf.assert_called_once()
 
 
+class RolloutFusedMlpLoadPathsTest(unittest.TestCase):
+  """`rollout_fused_mlp` fuses MlpBlock wi_0/wi_1 on every rollout load path (target model and standalone MTP)."""
+
+  def test_target_model_fuses_on_both_load_paths(self):
+    # pylint: disable=protected-access
+    cfg = types.SimpleNamespace(rollout_fused_mlp=True, lora=types.SimpleNamespace(enable_lora=False))
+    with mock.patch.object(adapter.linears, "fuse_model_mlp_wi", return_value=2) as fuse:
+      adapter.MaxTextForCausalLM._maybe_fuse_mlp_wi(types.SimpleNamespace(maxtext_config=cfg), "model")
+      fuse.assert_called_once_with("model")
+      cfg.lora.enable_lora = True
+      with self.assertRaisesRegex(ValueError, "LoRA"):
+        adapter.MaxTextForCausalLM._maybe_fuse_mlp_wi(types.SimpleNamespace(maxtext_config=cfg), "model")
+      cfg.rollout_fused_mlp = False
+      adapter.MaxTextForCausalLM._maybe_fuse_mlp_wi(types.SimpleNamespace(maxtext_config=cfg), "model")
+      self.assertEqual(fuse.call_count, 1)
+    # The `load_scanned_parameters_path` branch returns early, so it calls the step too.
+    self.assertEqual(inspect.getsource(adapter.MaxTextForCausalLM.load_weights).count("self._maybe_fuse_mlp_wi("), 2)
+
+  def test_standalone_mtp_fuses_its_mlp_blocks(self):
+    # pylint: disable=protected-access
+    from maxtext.layers import linears  # pylint: disable=import-outside-toplevel
+
+    for enabled in (True, False):
+      with self.subTest(rollout_fused_mlp=enabled):
+        fake = types.SimpleNamespace(
+            maxtext_config=types.SimpleNamespace(rollout_fused_mlp=enabled, logical_axis_rules=()),
+            mtp_block="mtp",
+            mesh=Mesh(np.array(jax.devices()[:1]), ("data",)),
+        )
+        with mock.patch.object(linears, "fuse_model_mlp_wi", return_value=1) as fuse:
+          mtp.MaxTextMTPForCausalLM._maybe_fuse_mlp_wi(fake)
+        if enabled:
+          fuse.assert_called_once_with("mtp")
+        else:
+          fuse.assert_not_called()
+
+
 if __name__ == "__main__":
   unittest.main()
