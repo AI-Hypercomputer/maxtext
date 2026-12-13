@@ -119,6 +119,10 @@ class ModelConfig(BaseModel):
     """Whether this family supports auxiliary-loss-free `RouterBias` updates (`routed_bias_update_rate > 0`)."""
     return True
 
+  def supports_fsdp_as_dp_for_attn(self) -> bool:
+    """Whether this family declares weights matched by `FSDPasDPForAttn` (`MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT`)."""
+    return False
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns `{mesh_axis: {field_name: value}}` dims that must divide evenly by that mesh axis size.
 
