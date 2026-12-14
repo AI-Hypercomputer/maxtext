@@ -343,9 +343,28 @@ class BatchSplitConfigValidationTest(unittest.TestCase):
       _make_dsv3_config(num_moe_layers=2, enable_batch_split=True, use_batch_split_schedule=True)
 
   def test_unsupported_moe_config_warns_instead_of_failing(self):
+    # Ragged all-to-all with default dropless buffer (-1) and EP > 1 warns about buffer sizing instead of failing or
+    # claiming use_ring_of_experts=True is required.
     with mock.patch.object(max_logging, "warning") as warn:
-      _make_dsv3_config(num_moe_layers=2, enable_batch_split=True, use_ring_of_experts=False)
-    self.assertTrue(any("use_ring_of_experts=True" in str(c.args[0]) for c in warn.call_args_list))
+      cfg_ragged = _make_dsv3_config(num_moe_layers=2, enable_batch_split=True, use_ring_of_experts=False)
+    self.assertFalse(any("use_ring_of_experts=True" in str(c.args[0]) for c in warn.call_args_list))
+    self.assertTrue(any("min(EP, E/k)" in str(c.args[0]) for c in warn.call_args_list))
+    self.assertEqual(batch_split.common_unsupported_reasons(cfg_ragged), [])
+
+    # Unsupported MoE configs (e.g. sparse_matmul=False) do not fail config validation and fall back with a warning.
+    cfg_unsupported = _make_dsv3_config(
+        num_moe_layers=2,
+        enable_batch_split=True,
+        sparse_matmul=False,
+        use_ring_of_experts=False,
+        shard_mode="auto",
+    )
+    self.assertIn("sparse_matmul=True", batch_split.common_unsupported_reasons(cfg_unsupported))
+    if jax.device_count() >= 4:
+      batch_split._FALLBACK_WARNED.clear()  # pylint: disable=protected-access
+      with mock.patch.object(max_logging, "warning") as warn:
+        _trace_loss_and_grads_abstract(cfg_unsupported)
+      self.assertTrue(any("sparse_matmul=True" in str(c.args[0]) for c in warn.call_args_list))
 
   def test_rl_config_validates_batch_split_flags(self):
     with self.assertRaisesRegex(ValueError, "scan_layers=True"):

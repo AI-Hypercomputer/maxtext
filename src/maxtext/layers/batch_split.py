@@ -550,6 +550,7 @@ class _BatchSplitCtx:
   replicated_red_axes: tuple[tuple[str, ...], ...] = ()
   lb_weights_fn: Callable | None = None
   auto: Any = None  # batch_split_auto.AutoUnit derived from the layer's __call__
+  ragged_a2a: bool = False
 
 
 @dataclass(frozen=True)
@@ -1037,9 +1038,12 @@ def _batch_split_setup(
     layer = _merge_weightless_layer(layer_state, template_w)
     return auto.moe(layer).batch_split_dispatch(moe_in, route_in)
 
-  def dispatch_bwd_pure(moe_in, route_in, g_x_val_ag, g_route_ag_diff, layer_state, template_w):
+  def dispatch_bwd_pure(moe_in, route_in, g_x_val_ag, g_route_ag_diff, route_ag, layer_state, template_w):
     layer = _merge_weightless_layer(layer_state, template_w)
-    return auto.moe(layer).batch_split_dispatch_bwd(moe_in, route_in, g_x_val_ag, g_route_ag_diff)
+    moe_m = auto.moe(layer)
+    if route_ag is not None:
+      return moe_m.batch_split_dispatch_bwd(moe_in, route_in, g_x_val_ag, g_route_ag_diff, route_ag=route_ag)
+    return moe_m.batch_split_dispatch_bwd(moe_in, route_in, g_x_val_ag, g_route_ag_diff)
 
   def experts_pure(
       moe_in_ref, x_val_ag, x_scale_ag, route_ag, layer_weights, layer_state, d_args, d_kwargs, return_wgrad_hooks=False
@@ -1054,13 +1058,19 @@ def _batch_split_setup(
   def shared_pure(moe_in, layer_weights, layer_state):
     return auto.shared(moe_in, layer_weights, layer_state)
 
-  def combine_pure(y_partial, moe_in_ref, layer_state, template_w):
+  def combine_pure(y_partial, moe_in_ref, route_ag, layer_state, template_w):
     layer = _merge_weightless_layer(layer_state, template_w)
-    return auto.moe(layer).batch_split_combine(y_partial, moe_in_ref)
+    moe_m = auto.moe(layer)
+    if route_ag is not None:
+      return moe_m.batch_split_combine(y_partial, moe_in_ref, route_ag=route_ag)
+    return moe_m.batch_split_combine(y_partial, moe_in_ref)
 
-  def combine_bwd_pure(g_out, moe_in_ref, layer_state, template_w):
+  def combine_bwd_pure(g_out, moe_in_ref, route_ag, layer_state, template_w):
     layer = _merge_weightless_layer(layer_state, template_w)
-    return auto.moe(layer).batch_split_combine_bwd(g_out, moe_in_ref, defer_dequant=True)
+    moe_m = auto.moe(layer)
+    if route_ag is not None:
+      return moe_m.batch_split_combine_bwd(g_out, moe_in_ref, route_ag=route_ag)
+    return moe_m.batch_split_combine_bwd(g_out, moe_in_ref, defer_dequant=True)
 
   def finalize_bias_pure(summed_counts, layer_state, template_w):
     if summed_counts is None:
@@ -1250,6 +1260,7 @@ def _build_captured_bwd_bundle(
     combine_bwd_pure,
     remat_policy: Any = None,
     prevent_cse: bool = True,
+    ragged_a2a: bool = False,
 ) -> _CapturedBwdBundle:
   """Traces all backward (and remat-saved forward) sub-functions once during forward."""
 
@@ -1325,15 +1336,23 @@ def _build_captured_bwd_bundle(
       merged[idx] = val
     return jax.tree_util.tree_unflatten(w_treedef, merged)
 
-  # 2. Trace combine_bwd_jaxpr: (g_out, moe_in_ref, s_leaves) -> g_y_partial or (qval, scale)
-  def _combine_bwd_fn(g_out, m_ref, s_l):
+  # 2. Trace combine_bwd_jaxpr: (g_out, moe_in_ref[, route_ag_leaves], s_leaves) -> g_y_partial or (qval, scale)
+  route_ag_leaves_sample = tuple(jax.tree_util.tree_leaves(route_ag_sample)) if ragged_a2a else ()
+
+  def _combine_bwd_fn(g_out, m_ref, r_ag_leaves, s_l):
     s_t = jax.tree_util.tree_unflatten(s_treedef, s_l)
     w_t = jax.tree_util.tree_unflatten(w_treedef, w_leaves_all)
-    return combine_bwd_pure(g_out, m_ref, s_t, w_t)
+    r_ag = jax.tree_util.tree_unflatten(route_ag_treedef, r_ag_leaves) if ragged_a2a else None
+    return combine_bwd_pure(g_out, m_ref, r_ag, s_t, w_t)
 
   g_x_sds = _to_sds(x_sample)
-  combine_bwd_jaxpr = jax.make_jaxpr(_combine_bwd_fn)(g_x_sds, moe_in_sample, s_leaves_all)
-  has_deferred_combine_bwd = len(combine_bwd_jaxpr.out_avals) == 2
+  if ragged_a2a:
+    combine_bwd_jaxpr = jax.make_jaxpr(_combine_bwd_fn)(g_x_sds, moe_in_sample, route_ag_leaves_sample, s_leaves_all)
+  else:
+    combine_bwd_jaxpr = jax.make_jaxpr(lambda g_out, m_ref, s_l: _combine_bwd_fn(g_out, m_ref, (), s_l))(
+        g_x_sds, moe_in_sample, s_leaves_all
+    )
+  has_deferred_combine_bwd = False if ragged_a2a else len(combine_bwd_jaxpr.out_avals) == 2
   if has_deferred_combine_bwd:
     qval_sds = _aval_to_sds(combine_bwd_jaxpr.out_avals[0])
     g_y_part_sds = jax.ShapeDtypeStruct(
@@ -1464,15 +1483,27 @@ def _build_captured_bwd_bundle(
 
   dispatch_fwd_jaxpr = jax.make_jaxpr(_dispatch_fwd_fn)(moe_in_sample, route_in_diff, route_in_nondiff, s_leaves_all)
 
-  def _dispatch_bwd_fn(m_in, r_diff, r_nd, g_xv, g_rag_d, s_l):
+  def _dispatch_bwd_fn(m_in, r_diff, r_nd, g_xv, g_rag_d, r_ag_leaves, s_l):
     s_t = jax.tree_util.tree_unflatten(s_treedef, s_l)
     w_t = jax.tree_util.tree_unflatten(w_treedef, w_leaves_all)
     r_in = _merge_inexact(r_diff, r_nd, route_in_mask, route_in_treedef)
-    return dispatch_bwd_pure(m_in, r_in, g_xv, g_rag_d, s_t, w_t)
+    r_ag = jax.tree_util.tree_unflatten(route_ag_treedef, r_ag_leaves) if ragged_a2a else None
+    return dispatch_bwd_pure(m_in, r_in, g_xv, g_rag_d, r_ag, s_t, w_t)
 
-  dispatch_bwd_jaxpr = jax.make_jaxpr(_dispatch_bwd_fn)(
-      moe_in_sample, route_in_diff, route_in_nondiff, g_x_val_ag_sds, g_route_ag_diff_sds, s_leaves_all
-  )
+  if ragged_a2a:
+    dispatch_bwd_jaxpr = jax.make_jaxpr(_dispatch_bwd_fn)(
+        moe_in_sample,
+        route_in_diff,
+        route_in_nondiff,
+        g_x_val_ag_sds,
+        g_route_ag_diff_sds,
+        route_ag_leaves_sample,
+        s_leaves_all,
+    )
+  else:
+    dispatch_bwd_jaxpr = jax.make_jaxpr(
+        lambda m_in, r_diff, r_nd, g_xv, g_rag_d, s_l: _dispatch_bwd_fn(m_in, r_diff, r_nd, g_xv, g_rag_d, (), s_l)
+    )(moe_in_sample, route_in_diff, route_in_nondiff, g_x_val_ag_sds, g_route_ag_diff_sds, s_leaves_all)
   # The attention/route backward takes the `moe_in` cotangent in `moe_in`'s own sharding (see `_like_sharding`).
   g_moe_in_sds = _to_sds(moe_in_sample)
   g_route_in_diff_sds = tuple(_aval_to_sds(a) for a in dispatch_bwd_jaxpr.out_avals[1:])
@@ -1768,6 +1799,7 @@ def _custom_vjp_batch_split_pipeline_fwd(
           combine_bwd_pure=combine_bwd_pure,
           remat_policy=ctx.remat_policy,
           prevent_cse=ctx.prevent_cse,
+          ragged_a2a=ctx.ragged_a2a,
       ),
   )
   exp_mb0_subfn = bundle.experts_acc_subfn if bundle.experts_acc_subfn is not None else bundle.experts_subfn
@@ -1828,18 +1860,20 @@ def _custom_vjp_batch_split_pipeline_fwd(
       y_part_0, exp_lb_0, cnt_0, exp_sv_0 = _fwd_experts(
           exp_mb0_subfn, moe_in_0_f2, x_val_0, x_scale_0, route_ag_0, w_0_in, w_leaves, s_0_in, mb0_da, mb0_dk
       )
-      y_part_0, moe_in_0_f4, x_val_1, x_scale_1, route_ag_1, moe_in_1_f4 = _phase_barrier(
-          (y_part_0, moe_in_0_f2, x_val_1, x_scale_1, route_ag_1, moe_in_1_f3)
+      y_part_0, moe_in_0_f4, x_val_1, x_scale_1, route_ag_1, moe_in_1_f4, route_ag_0_f4 = _phase_barrier(
+          (y_part_0, moe_in_0_f2, x_val_1, x_scale_1, route_ag_1, moe_in_1_f3, route_ag_0 if ctx.ragged_a2a else None)
       )
       # F4(0): mb0 combine [SC0 RS] + mb0 shared [TC] || mb1 experts [TC] + mb1 shared [TC].
-      routed_0 = combine_pure(y_part_0, moe_in_0_f4, s_0_in, w_template)
+      routed_0 = combine_pure(y_part_0, moe_in_0_f4, route_ag_0_f4, s_0_in, w_template)
       shared_0, sh_sv_0 = _fwd_shared(moe_in_0_f4, w_0_in, w_leaves, s_0_in)
       y_part_1, exp_lb_1, cnt_1, exp_sv_1 = _fwd_experts(
           exp_mb1_subfn, moe_in_1_f4, x_val_1, x_scale_1, route_ag_1, w_0_in, w_leaves, s_0_in, mb1_da, mb1_dk
       )
       shared_1, sh_sv_1 = _fwd_shared(moe_in_1_f4, w_0_in, w_leaves, s_0_in)
       # F5(0): await mb0 combine only after mb1 experts + shared finish so combine_done never stalls TC early.
-      routed_0, shared_0, y_part_1, shared_1 = _phase_barrier((routed_0, shared_0, y_part_1, shared_1))
+      routed_0, shared_0, y_part_1, shared_1, route_ag_1_out = _phase_barrier(
+          (routed_0, shared_0, y_part_1, shared_1, route_ag_1 if ctx.ragged_a2a else None)
+      )
       x0_next = routed_0 + (h_skip_0 + shared_0)
       skip_shared_1 = h_skip_1 + shared_1
       lb_0 = _combine_layer_lb(seq_lb_0, seq_lb_1, exp_lb_0, exp_lb_1, lb_weights)
@@ -1847,13 +1881,13 @@ def _custom_vjp_batch_split_pipeline_fwd(
       bias_0 = finalize_bias_pure(summed_cnt_0, s_0_in, w_template)
       res_0_out = (x0_in, x1_in, moe_in_0, route_in_0, moe_in_1, route_in_1)
       saved_0_out = (attn_sv_0, attn_sv_1, exp_sv_0, exp_sv_1, sh_sv_0, sh_sv_1)
-      return x0_next, y_part_1, skip_shared_1, res_0_out, saved_0_out, lb_0, (bias_0, ov_0)
+      return x0_next, y_part_1, skip_shared_1, route_ag_1_out, res_0_out, saved_0_out, lb_0, (bias_0, ov_0)
 
-  def _run_layer_k(x0_k, y_part_1_prev, skip_shared_1_prev, w_k, s_k):
+  def _run_layer_k(x0_k, y_part_1_prev, skip_shared_1_prev, route_ag_1_prev, w_k, s_k):
     with jax.named_scope(BATCH_SPLIT_HLO_MARKER), jax.named_scope("batch_split_fwd_layer"):
       w_leaves = jax.tree_util.tree_leaves(w_k)
       # F1(k): mb1 combine(k-1) [SC0 RS, weight-free] || mb0 attn+route(k) [TC].
-      routed_1_prev = combine_pure(y_part_1_prev, x0_k, s_k, w_template)
+      routed_1_prev = combine_pure(y_part_1_prev, x0_k, route_ag_1_prev, s_k, w_template)
       h_skip_0, moe_in_0, route_in_0, seq_lb_0, attn_sv_0 = _fwd_attn_route(x0_k, w_k, w_leaves, s_k, mb0_da, mb0_dk)
       routed_1_prev, h_skip_0, moe_in_0_f2, route_in_0_f2 = _phase_barrier(
           (routed_1_prev, h_skip_0, moe_in_0, route_in_0)
@@ -1870,18 +1904,20 @@ def _custom_vjp_batch_split_pipeline_fwd(
       y_part_0, exp_lb_0, cnt_0, exp_sv_0 = _fwd_experts(
           exp_mb0_subfn, moe_in_0_f2, x_val_0, x_scale_0, route_ag_0, w_k, w_leaves, s_k, mb0_da, mb0_dk
       )
-      y_part_0, moe_in_0_f4, x_val_1, x_scale_1, route_ag_1, moe_in_1_f4 = _phase_barrier(
-          (y_part_0, moe_in_0_f2, x_val_1, x_scale_1, route_ag_1, moe_in_1_f3)
+      y_part_0, moe_in_0_f4, x_val_1, x_scale_1, route_ag_1, moe_in_1_f4, route_ag_0_f4 = _phase_barrier(
+          (y_part_0, moe_in_0_f2, x_val_1, x_scale_1, route_ag_1, moe_in_1_f3, route_ag_0 if ctx.ragged_a2a else None)
       )
       # F4(k): mb0 combine(k) [SC0 RS] + mb0 shared(k) [TC] || mb1 experts(k) [TC] + mb1 shared(k) [TC].
-      routed_0 = combine_pure(y_part_0, moe_in_0_f4, s_k, w_template)
+      routed_0 = combine_pure(y_part_0, moe_in_0_f4, route_ag_0_f4, s_k, w_template)
       shared_0, sh_sv_0 = _fwd_shared(moe_in_0_f4, w_k, w_leaves, s_k)
       y_part_1, exp_lb_1, cnt_1, exp_sv_1 = _fwd_experts(
           exp_mb1_subfn, moe_in_1_f4, x_val_1, x_scale_1, route_ag_1, w_k, w_leaves, s_k, mb1_da, mb1_dk
       )
       shared_1, sh_sv_1 = _fwd_shared(moe_in_1_f4, w_k, w_leaves, s_k)
       # F5(k): await mb0 combine only after mb1 experts + shared finish so combine_done never stalls TC early.
-      routed_0, shared_0, y_part_1, shared_1 = _phase_barrier((routed_0, shared_0, y_part_1, shared_1))
+      routed_0, shared_0, y_part_1, shared_1, route_ag_1_out = _phase_barrier(
+          (routed_0, shared_0, y_part_1, shared_1, route_ag_1 if ctx.ragged_a2a else None)
+      )
       x0_next = routed_0 + (h_skip_0 + shared_0)
       skip_shared_1 = h_skip_1 + shared_1
       lb_k = _combine_layer_lb(seq_lb_0, seq_lb_1, exp_lb_0, exp_lb_1, lb_weights)
@@ -1889,7 +1925,7 @@ def _custom_vjp_batch_split_pipeline_fwd(
       bias_k = finalize_bias_pure(summed_cnt_k, s_k, w_template)
       res_k = (x0_k, x1_k, moe_in_0, route_in_0, moe_in_1, route_in_1)
       saved_k = (attn_sv_0, attn_sv_1, exp_sv_0, exp_sv_1, sh_sv_0, sh_sv_1)
-      return x0_next, y_part_1, skip_shared_1, res_k, saved_k, lb_k, (bias_k, ov_k)
+      return x0_next, y_part_1, skip_shared_1, route_ag_1_out, res_k, saved_k, lb_k, (bias_k, ov_k)
 
   wp: _WeightPrefetchOps = gather_fn.wp
   params_carried = wp.extract_carried(params)
@@ -1897,7 +1933,7 @@ def _custom_vjp_batch_split_pipeline_fwd(
   w_curr = (
       wp.gather_carried(fsdp_prefetch._slice_at(params_carried, 1)) if length > 1 else ()  # pylint: disable=protected-access
   )
-  x0_curr, y_part_1_curr, skip_shared_1_curr, res_0, saved_0, lb_0, bias_0 = _run_layer_0(w_0, s_0)
+  x0_curr, y_part_1_curr, skip_shared_1_curr, route_ag_1_curr, res_0, saved_0, lb_0, bias_0 = _run_layer_0(w_0, s_0)
 
   res_mid = None
   saved_mid = None
@@ -1908,26 +1944,33 @@ def _custom_vjp_batch_split_pipeline_fwd(
     offload_mid = ctx.offload_layer_inputs and ordered
 
     def body(carry, xs):
-      x0_k, yp1_prev, ss1_prev, w_k_carried, res_buf = carry
+      x0_k, yp1_prev, ss1_prev, rag1_prev, w_k_carried, res_buf = carry
       s_k, next_idx = xs
       p_carried_next = fsdp_prefetch._slice_at(params_carried, next_idx)  # pylint: disable=protected-access
       p_local_cur = fsdp_prefetch._slice_at(params_local, next_idx - 1)  # pylint: disable=protected-access
       if ordered:
-        x0_k, yp1_prev, ss1_prev, p_carried_next, p_local_cur = jax.lax.optimization_barrier(
-            (x0_k, yp1_prev, ss1_prev, p_carried_next, p_local_cur)
+        x0_k, yp1_prev, ss1_prev, rag1_prev, p_carried_next, p_local_cur = jax.lax.optimization_barrier(
+            (x0_k, yp1_prev, ss1_prev, rag1_prev, p_carried_next, p_local_cur)
         )
       w_next = wp.gather_carried(p_carried_next)  # SC1 AG(k+1) || layer k.
       w_k = wp.merge_layer(w_k_carried, p_local_cur)
-      x0_n, yp1_k, ss1_k, res_k, saved_k, lb_k, bias_k = _run_layer_k(x0_k, yp1_prev, ss1_prev, w_k, s_k)
+      x0_n, yp1_k, ss1_k, rag1_k, res_k, saved_k, lb_k, bias_k = _run_layer_k(
+          x0_k, yp1_prev, ss1_prev, rag1_prev, w_k, s_k
+      )
       if offload_mid:
         res_buf = _tree_host_write(res_buf, res_k, next_idx - 2)
-        return (x0_n, yp1_k, ss1_k, w_next, res_buf), (None, saved_k, lb_k, bias_k)
-      return (x0_n, yp1_k, ss1_k, w_next, res_buf), (res_k, saved_k, lb_k, bias_k)
+        return (x0_n, yp1_k, ss1_k, rag1_k, w_next, res_buf), (None, saved_k, lb_k, bias_k)
+      return (x0_n, yp1_k, ss1_k, rag1_k, w_next, res_buf), (res_k, saved_k, lb_k, bias_k)
 
     res_buf = _tree_host_buffer(res_0, length - 2) if offload_mid else None
-    (x0_curr, y_part_1_curr, skip_shared_1_curr, w_curr, res_buf), (res_mid, saved_mid, lb_mid, bias_mid) = jax.lax.scan(
+    (x0_curr, y_part_1_curr, skip_shared_1_curr, route_ag_1_curr, w_curr, res_buf), (
+        res_mid,
+        saved_mid,
+        lb_mid,
+        bias_mid,
+    ) = jax.lax.scan(
         body,
-        (x0_curr, y_part_1_curr, skip_shared_1_curr, w_curr, res_buf),
+        (x0_curr, y_part_1_curr, skip_shared_1_curr, route_ag_1_curr, w_curr, res_buf),
         (
             fsdp_prefetch._slice_range(state, 1, length - 1),  # pylint: disable=protected-access
             jnp.arange(2, length, dtype=jnp.int32),
@@ -1940,14 +1983,14 @@ def _custom_vjp_batch_split_pipeline_fwd(
   if length > 1:
     s_last = fsdp_prefetch._slice_at(state, length - 1)  # pylint: disable=protected-access
     w_last = wp.merge_layer(w_curr, fsdp_prefetch._slice_at(params_local, length - 1))  # pylint: disable=protected-access
-    x0_final, y_part_1_last, skip_shared_1_last, res_last, saved_last, lb_last, bias_last = _run_layer_k(
-        x0_curr, y_part_1_curr, skip_shared_1_curr, w_last, s_last
+    x0_final, y_part_1_last, skip_shared_1_last, route_ag_1_last, res_last, saved_last, lb_last, bias_last = _run_layer_k(
+        x0_curr, y_part_1_curr, skip_shared_1_curr, route_ag_1_curr, w_last, s_last
     )
     # Epilogue: complete mb1 combine for the final layer (weight-free).
-    x1_final = combine_pure(y_part_1_last, x0_final, s_last, w_template) + skip_shared_1_last
+    x1_final = combine_pure(y_part_1_last, x0_final, route_ag_1_last, s_last, w_template) + skip_shared_1_last
   else:
     x0_final = x0_curr
-    x1_final = combine_pure(y_part_1_curr, x0_final, s_0, w_template) + skip_shared_1_curr
+    x1_final = combine_pure(y_part_1_curr, x0_final, route_ag_1_curr, s_0, w_template) + skip_shared_1_curr
     res_last = res_0
     saved_last = saved_0
     lb_last = lb_0
@@ -2027,9 +2070,18 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   n_w_total = len(params_leaves)
   w_treedef = ctx.params_treedef
 
-  def _run_combine_bwd(g_x, m_ref, s_k):
+  def _route_ag_from_disp(disp):
+    if not ctx.ragged_a2a:
+      return None
+    _, _, rag_diff, rag_nd = disp
+    return _merge_inexact(rag_diff, rag_nd, bundle.route_ag_mask, bundle.route_ag_treedef)
+
+  def _run_combine_bwd(g_x, m_ref, route_ag, s_k):
     s_l = jax.tree_util.tree_leaves(s_k)
-    out = _eval_jaxpr_flat(bundle.combine_bwd, g_x, m_ref, s_l)
+    if ctx.ragged_a2a:
+      out = _eval_jaxpr_flat(bundle.combine_bwd, g_x, m_ref, jax.tree_util.tree_leaves(route_ag), s_l)
+    else:
+      out = _eval_jaxpr_flat(bundle.combine_bwd, g_x, m_ref, s_l)
     if bundle.has_deferred_combine_bwd:
       return (out[0], out[1])
     return out[0]
@@ -2051,11 +2103,16 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
     rag_nd = tuple(flat_out[pos : pos + n_rnd])
     return (xv, xs, rag_diff, rag_nd)
 
-  def _run_dispatch_bwd(m_in, r_in, g_xv, g_xs, g_rag_diff, s_k):
+  def _run_dispatch_bwd(m_in, r_in, g_xv, g_xs, g_rag_diff, route_ag, s_k):
     del g_xs  # Explicit dispatch_bwd unscales via static/absmax calibration from m_in.
     r_diff, r_nd, _, _ = _split_inexact(r_in)
     s_l = jax.tree_util.tree_leaves(s_k)
-    flat_out = _eval_jaxpr_flat(bundle.dispatch_bwd, m_in, r_diff, r_nd, g_xv, g_rag_diff, s_l)
+    if ctx.ragged_a2a:
+      flat_out = _eval_jaxpr_flat(
+          bundle.dispatch_bwd, m_in, r_diff, r_nd, g_xv, g_rag_diff, jax.tree_util.tree_leaves(route_ag), s_l
+      )
+    else:
+      flat_out = _eval_jaxpr_flat(bundle.dispatch_bwd, m_in, r_diff, r_nd, g_xv, g_rag_diff, s_l)
     return flat_out[0], tuple(flat_out[1:])
 
   def _run_experts_bwd(m_ref, disp, w_leaves, s_k, da, dk, exp_saved, g_yp, g_elb, dw_partial_from_mb1=None):
@@ -2136,8 +2193,12 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
       g_seq_lb_1 = g_lb_mb1 if bundle.has_seq_lb else None
 
       # B4(k): SC0 AG (mb0 combine_bwd + dispatch_remat) || TC (mb1 experts_bwd + mb1/mb0 shared_bwd).
-      g_yp0 = _run_combine_bwd(g_x0_out, moe_in_0, s_k)
-      disp_0 = _run_dispatch_fwd(moe_in_0, route_in_0, s_k)
+      if ctx.ragged_a2a:
+        disp_0 = _run_dispatch_fwd(moe_in_0, route_in_0, s_k)
+        g_yp0 = _run_combine_bwd(g_x0_out, moe_in_0, _route_ag_from_disp(disp_0), s_k)
+      else:
+        g_yp0 = _run_combine_bwd(g_x0_out, moe_in_0, None, s_k)
+        disp_0 = _run_dispatch_fwd(moe_in_0, route_in_0, s_k)
       g_disp_1, dw_exp_1 = _run_experts_bwd(
           moe_in_1, disp_1_curr, w_leaves, s_k, mb1_da, mb1_dk, exp_sv_1, g_yp1_curr, g_exp_lb_1
       )
@@ -2148,14 +2209,16 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
       )
 
       # B3(k): SC0 RS (mb1 dispatch_bwd) || TC (mb0 experts_bwd accumulating onto dw_exp_1 in place).
-      g_moe_1_rt, g_route_1_diff = _run_dispatch_bwd(moe_in_1, route_in_1, *g_disp_1, s_k)
+      g_moe_1_rt, g_route_1_diff = _run_dispatch_bwd(
+          moe_in_1, route_in_1, *g_disp_1, _route_ag_from_disp(disp_1_curr), s_k
+      )
       g_disp_0, dw_exp_0 = _run_experts_bwd(
           moe_in_0, disp_0, w_leaves, s_k, mb0_da, mb0_dk, exp_sv_0, g_yp0, g_exp_lb_0, dw_partial_from_mb1=dw_exp_1
       )
       g_moe_1_rt, g_route_1_diff, g_disp_0, dw_exp_0 = _phase_barrier((g_moe_1_rt, g_route_1_diff, g_disp_0, dw_exp_0))
 
       # B2(k): SC0 RS (mb0 dispatch_bwd) || TC (mb1 attn_route_bwd).
-      g_moe_0_rt, g_route_0_diff = _run_dispatch_bwd(moe_in_0, route_in_0, *g_disp_0, s_k)
+      g_moe_0_rt, g_route_0_diff = _run_dispatch_bwd(moe_in_0, route_in_0, *g_disp_0, _route_ag_from_disp(disp_0), s_k)
       g_moe_1 = _like_sharding(g_moe_1_rt, moe_in_1) + g_moe_1_sh
       g_x1_in, dw_attn_1 = _run_attn_route_bwd(
           x1_k, w_leaves, s_k, mb1_da, mb1_dk, attn_sv_1, g_x1_out, g_moe_1, g_route_1_diff, g_seq_lb_1
@@ -2165,8 +2228,12 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
       # B1(k): SC0 AG (mb1 combine_bwd(k-1) + dispatch_remat(k-1)) || TC (mb0 attn_route_bwd).
       if prev_mb1_res is not None:
         prev_moe_in_1, prev_route_in_1 = prev_mb1_res
-        g_yp1_next = _run_combine_bwd(g_x1_in, prev_moe_in_1, s_k)
-        disp_1_next = _run_dispatch_fwd(prev_moe_in_1, prev_route_in_1, s_k)
+        if ctx.ragged_a2a:
+          disp_1_next = _run_dispatch_fwd(prev_moe_in_1, prev_route_in_1, s_k)
+          g_yp1_next = _run_combine_bwd(g_x1_in, prev_moe_in_1, _route_ag_from_disp(disp_1_next), s_k)
+        else:
+          g_yp1_next = _run_combine_bwd(g_x1_in, prev_moe_in_1, None, s_k)
+          disp_1_next = _run_dispatch_fwd(prev_moe_in_1, prev_route_in_1, s_k)
       else:
         g_yp1_next, disp_1_next = None, None
 
@@ -2215,8 +2282,12 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   s_last = fsdp_prefetch._slice_at(state, last)  # pylint: disable=protected-access
 
   # Prologue: mb1 combine_bwd + dispatch_remat for the final layer.
-  g_yp1_init = _run_combine_bwd(g_x1_final, res_last[4], s_last)
-  disp_1_init = _run_dispatch_fwd(res_last[4], res_last[5], s_last)
+  if ctx.ragged_a2a:
+    disp_1_init = _run_dispatch_fwd(res_last[4], res_last[5], s_last)
+    g_yp1_init = _run_combine_bwd(g_x1_final, res_last[4], _route_ag_from_disp(disp_1_init), s_last)
+  else:
+    g_yp1_init = _run_combine_bwd(g_x1_final, res_last[4], None, s_last)
+    disp_1_init = _run_dispatch_fwd(res_last[4], res_last[5], s_last)
 
   if length == 1:
     prev_mb1_for_last = None
@@ -2459,14 +2530,22 @@ def _auto_eager_plan(graphdef, params_leaves, state_leaves, x0_in, mb0_args_leav
   def _probe(p_leaves, s_leaves, x0, da, dk):
     setup = _batch_split_setup(graphdef, p_leaves, s_leaves, da, dk, da, dk, ctx)
     params_t, state_t, gather_fn = setup[0], setup[1], setup[2]
-    attn_route_pure = setup[6]
+    attn_route_pure, dispatch_pure = setup[6], setup[7]
     w0 = gather_fn(fsdp_prefetch._slice_at(params_t, 0))  # pylint: disable=protected-access
     s0 = fsdp_prefetch._slice_at(state_t, 0)  # pylint: disable=protected-access
-    return attn_route_pure(x0, w0, s0, da, dk)
+    hs, m_in, r_in, s_lb = attn_route_pure(x0, w0, s0, da, dk)
+    if ctx.ragged_a2a:
+      dispatch_pure(m_in, r_in, s0, w0)
+    return hs, m_in, r_in, s_lb
 
-  jax.eval_shape(
-      _probe, tuple(params_leaves), tuple(state_leaves), x0_in, tuple(mb0_args_leaves), tuple(mb0_kwargs_leaves)
-  )
+  try:
+    jax.eval_shape(
+        _probe, tuple(params_leaves), tuple(state_leaves), x0_in, tuple(mb0_args_leaves), tuple(mb0_kwargs_leaves)
+    )
+  except NotImplementedError as e:
+    if ctx.ragged_a2a:
+      raise batch_split_auto.AutoFallback("unsupported_ragged", str(e)) from e
+    raise
 
 
 def apply_layers_with_batch_split(
@@ -2580,6 +2659,7 @@ def apply_layers_with_batch_split(
   sparse_core_id = fsdp_prefetch._default_sparse_core_id(mesh)  # pylint: disable=protected-access
   dcn_axes = fsdp_prefetch._dcn_mesh_axes(mesh, config)  # pylint: disable=protected-access
   auto_unit = batch_split_auto.AutoUnit(type(layers).__name__, config, "homogeneous")
+  ragged_a2a = batch_split_auto.uses_ragged_a2a(config)
   plan_ctx = _BatchSplitCtx(
       mesh=mesh,
       shard_mode=config.shard_mode,
@@ -2603,6 +2683,7 @@ def apply_layers_with_batch_split(
       replicated_red_axes=(),
       lb_weights_fn=lb_weights_fn,
       auto=auto_unit,
+      ragged_a2a=ragged_a2a,
   )
   try:
     _auto_eager_plan(graphdef, params_leaves, state_leaves, x0_in, mb0_args_leaves, mb0_kwargs_leaves, plan_ctx)
@@ -2692,6 +2773,7 @@ def apply_layers_with_batch_split(
       replicated_red_axes=replicated_red_axes,
       lb_weights_fn=lb_weights_fn,
       auto=auto_unit,
+      ragged_a2a=ragged_a2a,
   )
 
   x0_final, x1_final, stacked_lb, stacked_bias, stacked_overflow = _custom_vjp_batch_split_pipeline(

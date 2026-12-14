@@ -42,7 +42,7 @@ from flax import nnx
 import jax
 import jax.extend.core as jex
 import jax.numpy as jnp
-from maxtext.common.common_types import MODEL_MODE_TRAIN
+from maxtext.common.common_types import DecoderBlockType, MODEL_MODE_TRAIN
 import numpy as np
 
 MARKER_PREFIX = "maxtext_bs_moe_"
@@ -106,6 +106,19 @@ def active_trace():
   return _TRACE.get()
 
 
+def uses_ragged_a2a(config) -> bool:
+  """Returns whether batch-split uses EP ragged all-to-all instead of ring of experts."""
+  return bool(getattr(config, "sparse_matmul", False)) and not bool(getattr(config, "use_ring_of_experts", False))
+
+
+def _is_llama4_decoder_block(config) -> bool:
+  block = getattr(config, "decoder_block", None)
+  if block == DecoderBlockType.LLAMA4:
+    return True
+  val = getattr(block, "value", block)
+  return isinstance(val, str) and val.lower() == DecoderBlockType.LLAMA4.value
+
+
 def unsupported_config_reasons(config) -> list[str]:
   """Config conditions required by both batch-split engines; returns the unmet ones (empty if all hold).
 
@@ -114,7 +127,6 @@ def unsupported_config_reasons(config) -> list[str]:
   """
   reqs = {
       "sparse_matmul=True": bool(getattr(config, "sparse_matmul", False)),
-      "use_ring_of_experts=True": bool(getattr(config, "use_ring_of_experts", False)),
       "te_moe_block=False": not getattr(config, "te_moe_block", False),
       "moe_use_fused_gmm3d=False": not getattr(config, "moe_use_fused_gmm3d", False),
       # The batch-split weight preparation slices the prefused `wi`; the unsliced layout is not supported.
@@ -140,6 +152,11 @@ def unsupported_config_reasons(config) -> list[str]:
       "moe_log_max_load_ratio=False": not getattr(config, "moe_log_max_load_ratio", False),
       "log_moe_dropped_frac=False": not getattr(config, "log_moe_dropped_frac", False),
   }
+  if uses_ragged_a2a(config):
+    # Llama4 multiplies router scores into the routed inputs before dispatch, so ragged batch-split
+    # cannot carry weights separately from the token activations.
+    reqs["decoder_block!='llama4'"] = not _is_llama4_decoder_block(config)
+    reqs["moe_tc_ragged_3d_dispatch=False"] = not getattr(config, "moe_tc_ragged_3d_dispatch", False)
   return [k for k, ok in reqs.items() if not ok]
 
 
