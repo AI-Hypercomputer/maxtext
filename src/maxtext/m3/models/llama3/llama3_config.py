@@ -14,18 +14,14 @@
 
 """Model Garden config for the LLaMA 3 dense model family."""
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
 
 
 class Llama3Config(ModelConfig):
-  """Frozen architecture configuration for the LLaMA 3.1 / 3.3 dense model family.
-
-  `modeling_llama3.py` selects the LLaMA 3.1 RoPE frequency scaling from `model_name` (`llama3.1*`).
-  TODO(m3): add a `rope_scaling` field once the modeling reads `Llama3Config` directly.
-  """
+  """Frozen architecture configuration for the LLaMA 3.1 / 3.3 dense model family."""
 
   model_type: str = Field("llama", description="HuggingFace model_type identifier.")
   vocab_size: int = Field(128256, gt=0, description="Vocabulary size.")
@@ -37,6 +33,18 @@ class Llama3Config(ModelConfig):
   head_dim: int = Field(128, gt=0, description="Per-head attention dimension.")
   rms_norm_eps: float = Field(1e-5, gt=0.0, description="RMSNorm epsilon.")
   rope_theta: float = Field(500_000.0, gt=0.0, description="RoPE base period / max timescale.")
+  rope_min_timescale: float = Field(1.0, gt=0.0, description="RoPE minimum timescale.")
+  rope_scaling: Literal["default", "llama3.1"] = Field(
+      "default",
+      description=(
+          "RoPE variant: `'llama3.1'` uses interleaved LLaMA 3.1 RoPE (with optional extended-context frequency "
+          "scaling); `'default'` uses standard half-split RoPE."
+      ),
+  )
+  rope_use_scale: bool = Field(
+      True,
+      description="Apply LLaMA 3.1 extended-context frequency scaling when `rope_scaling='llama3.1'`.",
+  )
   tie_word_embeddings: bool = Field(False, description="Whether input and output embeddings are tied.")
   # Runtime numerics selection (no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel/numerics section once one exists.
@@ -57,6 +65,10 @@ class Llama3Config(ModelConfig):
 
   # `supported_mesh_axes()` keeps the `ModelConfig` default (every axis but `stage`), which
   # `MODEL_SUPPORTED_MESH_AXES` takes for every LLaMA 3 model.
+
+  def supports_explicit_sharding(self) -> bool:
+    """LLaMA 3 implements `shard_mode='explicit'` (`MODEL_EXPLICIT_SHARDING_SUPPORT`)."""
+    return True
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` mesh axis size."""
@@ -80,10 +92,33 @@ class Llama3Config(ModelConfig):
       "vocab_size": "vocab_size",
       "normalization_layer_epsilon": "rms_norm_eps",
       "rope_max_timescale": "rope_theta",
+      "rope_min_timescale": "rope_min_timescale",
+      "rope_type": "rope_scaling",
+      "rope_use_scale": "rope_use_scale",
       "logits_via_embedding": "tie_word_embeddings",
       "logits_dot_in_fp32": "logits_dot_in_fp32",
       "cast_logits_to_fp32": "cast_logits_to_fp32",
   }
+
+  def to_pyconfig_dict(self) -> dict[str, Any]:
+    """Returns transitional `MaxTextConfig` overrides matching the legacy LLaMA 3 YAMLs."""
+    out = super().to_pyconfig_dict()
+    assert out is not None
+    # Legacy `llama3.1-*.yml` omits `rope_type` (legacy `attentions.py` infers LLaMA 3.1 RoPE from `model_name`).
+    if self.model_name.startswith("llama3.1") and self.rope_scaling == "llama3.1":
+      out.pop("rope_type", None)
+    return out
+
+  @classmethod
+  def from_config(cls, config: Any) -> "Llama3Config":
+    """Reads a `Llama3Config` as-is, or converts a legacy `pyconfig` (`llama3.1*` defaults to `rope_scaling='llama3.1'`)."""
+    if isinstance(config, cls):
+      return config
+    cfg = super().from_config(config)
+    assert isinstance(cfg, cls)
+    if cfg.rope_scaling == "default" and cfg.model_name.startswith("llama3.1"):
+      return cfg.model_copy(update={"rope_scaling": "llama3.1"})
+    return cfg
 
   @classmethod
   def llama3_1_8b(cls) -> "Llama3Config":
@@ -94,6 +129,7 @@ class Llama3Config(ModelConfig):
         intermediate_size=14336,
         num_hidden_layers=32,
         num_attention_heads=32,
+        rope_scaling="llama3.1",
     )
 
   @classmethod
@@ -105,6 +141,7 @@ class Llama3Config(ModelConfig):
         intermediate_size=28672,
         num_hidden_layers=80,
         num_attention_heads=64,
+        rope_scaling="llama3.1",
     )
 
   @classmethod
@@ -116,6 +153,7 @@ class Llama3Config(ModelConfig):
         intermediate_size=53248,
         num_hidden_layers=126,
         num_attention_heads=128,
+        rope_scaling="llama3.1",
     )
 
   @classmethod

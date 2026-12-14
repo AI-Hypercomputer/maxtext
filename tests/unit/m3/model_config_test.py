@@ -43,12 +43,15 @@ from maxtext.m3.models.llama3 import modeling_llama3
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
 from maxtext.m3.models.qwen3 import modeling_qwen3
+from maxtext.m3.models.qwen3 import qwen3_flops
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next
+from maxtext.m3.models.qwen3_8_flash_next import qwen3_8_flops
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
 from maxtext.m3.models.qwen3_moe import modeling_qwen3_moe
 from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
 from maxtext.m3.models.qwen3_vl import modeling_qwen3_vl
+from maxtext.m3.models.qwen3_vl import qwen3_vl_flops
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
 from maxtext.m3.models.registry import (
     MODEL_GARDEN_REGISTRY,
@@ -212,6 +215,33 @@ class ModelConfigTest(parameterized.TestCase):
         self.assertTrue(model_cls.MODEL_CONSTRUCTOR, f"{model_cls.__name__} sets no MODEL_CONSTRUCTOR")
     with self.assertRaisesRegex(ValueError, "must be '<module>:<function>'"):
       m3_models._resolve_constructor(_StubDenseConfig)  # pylint: disable=protected-access
+
+  def test_capabilities_and_flops_registry_come_from_model_config(self):
+    # Spot-check per-family capabilities (including `Qwen3VLConfig` overriding `Qwen3Config`) and FLOPs calculators.
+    self.assertIn("qwen3-0.6b", m3_models.MODEL_EXPLICIT_SHARDING_SUPPORT)
+    self.assertIn("llama3.1-8b", m3_models.MODEL_EXPLICIT_SHARDING_SUPPORT)
+    self.assertNotIn("qwen3-vl-2b", m3_models.MODEL_EXPLICIT_SHARDING_SUPPORT)
+    self.assertIn("qwen3-0.6b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
+    self.assertNotIn("qwen3-vl-2b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
+    self.assertIn("granitemoe", m3_models.MODEL_SHARDED_RAGGED_DOT_SUPPORT)
+    self.assertNotIn("glm5.3-flash", m3_models.MODEL_SHARDED_RAGGED_DOT_SUPPORT)
+    for name in ("deepseek3-tiny", "glm5.3-flash", "granitemoe", "qwen3-30b-a3b", "qwen3.8-flash-next"):
+      self.assertIn(name, m3_models.MODEL_MOE_EXECUTOR_SUPPORT)
+    for name in ("llama3.1-8b", "qwen3-0.6b", "qwen3-vl-2b"):
+      self.assertNotIn(name, m3_models.MODEL_MOE_EXECUTOR_SUPPORT)
+
+    expected_flops = {
+        "glm5.3-flash": m3_models.calculate_glm5_3_flash_tflops_per_device,
+        "granitemoe": m3_models.calculate_granitemoe_tflops_per_device,
+        "qwen3-0.6b": qwen3_flops.calculate_qwen3_tflops_per_device,
+        "qwen3-vl-2b": qwen3_vl_flops.calculate_qwen3_vl_tflops_per_device,
+        "qwen3.8-flash-next": qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device,
+    }
+    for name, calc in expected_flops.items():
+      with self.subTest(flops_model=name):
+        self.assertIs(m3_models.MODEL_FLOPS_REGISTRY[name], calc)
+    for name in ("deepseek3-tiny", "llama3.1-8b", "qwen3-30b-a3b"):
+      self.assertNotIn(name, m3_models.MODEL_FLOPS_REGISTRY)
 
   def test_registry_matches_m3_model_registry(self):
     self.assertEqual(set(MODEL_GARDEN_REGISTRY), set(m3_models.MODEL_REGISTRY))
@@ -425,6 +455,8 @@ class ModelConfigTest(parameterized.TestCase):
       _with(Llama3Config.llama3_1_8b(), num_attention_heads=30, num_key_value_heads=8)
     with self.assertRaisesRegex(ValidationError, "even for RoPE"):
       _with(Llama3Config.llama3_1_8b(), head_dim=127)
+    with self.assertRaisesRegex(ValidationError, "rope_scaling"):
+      _with(Llama3Config.llama3_1_8b(), rope_scaling="yarn")
 
   def test_deepseek_v3_validators(self):
     tiny = DeepseekV3Config.deepseek3_tiny()
@@ -551,7 +583,13 @@ class ModelConfigTest(parameterized.TestCase):
 
     # A `MaxTextConfig` for a registered model converts back to its preset.
     common = ["", str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml"), "skip_jax_distributed_system=true"]
-    for model_name, extra in (("qwen3-0.6b", ()), ("qwen3-vl-2b", ("scan_layers=false",)), ("qwen3.8-flash-next", ())):
+    for model_name, extra in (
+        ("llama3.1-8b", ()),
+        ("llama3.3-70b", ()),
+        ("qwen3-0.6b", ()),
+        ("qwen3-vl-2b", ("scan_layers=false",)),
+        ("qwen3.8-flash-next", ()),
+    ):
       with self.subTest(model=model_name):
         preset = ModelConfig.from_model_name(model_name)
         py_cfg = pyconfig.initialize([*common, f"model_name={model_name}", *extra])
@@ -566,7 +604,7 @@ class ModelConfigTest(parameterized.TestCase):
     self.assertIs(Qwen3VLConfig.from_config(qvl), qvl)
     self.assertIs(Qwen3Config.from_config(qvl), qvl)
 
-  @parameterized.parameters("glm5.3-flash", "granite-3.0-1b-a400m", "qwen3-0.6b", "qwen3-vl-2b")
+  @parameterized.parameters("glm5.3-flash", "granite-3.0-1b-a400m", "llama3.1-8b", "qwen3-0.6b", "qwen3-vl-2b")
   def test_create_model_from_model_config(self, model_name):
     # Distinct compute and param dtypes, so a dropped or swapped dtype shows up.
     cfg = m3_test_utils.tiny_model_config(model_name, compute_dtype=DType.FLOAT32, param_dtype=DType.BFLOAT16)

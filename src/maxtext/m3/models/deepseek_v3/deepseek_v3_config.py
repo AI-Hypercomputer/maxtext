@@ -103,6 +103,10 @@ class DeepseekV3Config(ModelConfig):
     """Mesh axes DeepSeek-V3 implements (source of `DEEPSEEK_V3_MESH_AXES` and `MODEL_SUPPORTED_MESH_AXES`)."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
+  def uses_moe_executor(self) -> bool:
+    """DeepSeek-V3 runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
     return {

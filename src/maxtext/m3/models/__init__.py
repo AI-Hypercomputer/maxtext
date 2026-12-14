@@ -42,9 +42,6 @@ from maxtext.m3.core import moe as _m3_moe
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3_8_flash_next import qwen3_8_flops  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3_vl import qwen3_vl_flops  # pylint: disable=no-name-in-module
-from maxtext.m3.models.qwen3 import qwen3_flops  # pylint: disable=no-name-in-module
 from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY, get_model_config
 
 
@@ -68,50 +65,41 @@ def create_granitemoe_model(config, mesh=None, *, rngs, **kwargs):
   return modeling_granitemoe.create_granitemoe_model(config, mesh=mesh, rngs=rngs, **kwargs)
 
 
-def _resolve_constructor(model_cls: type[ModelConfig]) -> Callable:
-  """Imports `model_cls.MODEL_CONSTRUCTOR` (`"<module>:<function>"`, relative to this package)."""
-  module_name, sep, attr = model_cls.MODEL_CONSTRUCTOR.partition(":")
+def _resolve_package_callable(spec: str, *, owner: str) -> Callable:
+  """Imports `spec` (`"<module>:<function>"`, relative to this package; empty module names this package)."""
+  module_name, sep, attr = spec.partition(":")
   if not sep or not attr:
-    raise ValueError(
-        f"{model_cls.__name__}.MODEL_CONSTRUCTOR must be '<module>:<function>' relative to {__name__}; "
-        f"got {model_cls.MODEL_CONSTRUCTOR!r}."
-    )
+    raise ValueError(f"{owner} must be '<module>:<function>' relative to {__name__}; got {spec!r}.")
   module = importlib.import_module(f"{__name__}.{module_name}") if module_name else sys.modules[__name__]
   return getattr(module, attr)
 
 
-# Model constructors by name, one per `MODEL_GARDEN_REGISTRY` preset (its family's `MODEL_CONSTRUCTOR`).
-MODEL_REGISTRY: dict[str, Callable] = {
-    name: _resolve_constructor(type(get_model_config(name))) for name in MODEL_GARDEN_REGISTRY
-}
+def _resolve_constructor(model_cls: type[ModelConfig]) -> Callable:
+  """Imports `model_cls.MODEL_CONSTRUCTOR` (`"<module>:<function>"`, relative to this package)."""
+  return _resolve_package_callable(model_cls.MODEL_CONSTRUCTOR, owner=f"{model_cls.__name__}.MODEL_CONSTRUCTOR")
 
-# Mesh axes each model implements; `create_model` and the mesh validator refuse the rest. This is the preset's
-# `ModelConfig.supported_mesh_axes()` (the single source of truth) in `MESH_AXIS_NAMES` order.
+
+_PRESETS: dict[str, ModelConfig] = {name: get_model_config(name) for name in MODEL_GARDEN_REGISTRY}
+
+# Model constructors by name, one per `MODEL_GARDEN_REGISTRY` preset (its family's `MODEL_CONSTRUCTOR`).
+MODEL_REGISTRY: dict[str, Callable] = {name: _resolve_constructor(type(cfg)) for name, cfg in _PRESETS.items()}
+
+# Per-model capabilities derived from each preset's `ModelConfig` (the single source of truth).
 MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
-    name: m3_sharding.ordered_mesh_axes(get_model_config(name).supported_mesh_axes()) for name in MODEL_REGISTRY
+    name: m3_sharding.ordered_mesh_axes(cfg.supported_mesh_axes()) for name, cfg in _PRESETS.items()
 }
 MODEL_EXPLICIT_SHARDING_SUPPORT: frozenset[str] = frozenset(
-    {"llama3.1-8b", "llama3.1-70b", "llama3.1-405b", "llama3.3-70b", "qwen3-0.6b"}
+    name for name, cfg in _PRESETS.items() if cfg.supports_explicit_sharding()
 )
-MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
-    {
-        "deepseek3-671b",
-        "deepseek3-tiny",
-        "glm5.3-flash",
-        "granite-3.0-1b-a400m",
-        "granitemoe",
-        "qwen3-30b-a3b",
-        "qwen3-30b-a3b-base",
-        "qwen3-235b-a22b",
-        "qwen3-480b-a35b",
-        "qwen3.8-flash-next",
-        "qwen3.8-flash-next-mini",
-    }
-)
+MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(name for name, cfg in _PRESETS.items() if cfg.uses_moe_executor())
 # Models whose own shard_map kernel supports sharded ragged_dot across EP/TP/compound FSDP.
-MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset({"granite-3.0-1b-a400m", "granitemoe"})
+MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset(
+    name for name, cfg in _PRESETS.items() if cfg.supports_sharded_ragged_dot()
+)
 # Models whose `__call__` supports external paged `kv_caches` and `attention_metadata` for vLLM serving.
-MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset({"qwen3-0.6b"})
+MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset(
+    name for name, cfg in _PRESETS.items() if cfg.supports_vllm_serving()
+)
 
 
 def _unsupported_model_mesh_settings(config) -> dict[str, object]:
@@ -230,14 +218,11 @@ def calculate_granitemoe_tflops_per_device(config, log: bool = True):
   return utils_granitemoe.calculate_granitemoe_tflops_per_device(config, log=log)
 
 
+# Per-model TFLOPs calculators resolved from each preset family's `FLOPS_CALCULATOR`.
 MODEL_FLOPS_REGISTRY: dict[str, Callable] = {
-    "glm5.3-flash": calculate_glm5_3_flash_tflops_per_device,
-    "granite-3.0-1b-a400m": calculate_granitemoe_tflops_per_device,
-    "granitemoe": calculate_granitemoe_tflops_per_device,
-    "qwen3-0.6b": qwen3_flops.calculate_qwen3_tflops_per_device,
-    "qwen3-vl-2b": qwen3_vl_flops.calculate_qwen3_vl_tflops_per_device,
-    "qwen3.8-flash-next": qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device,
-    "qwen3.8-flash-next-mini": qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device,
+    name: _resolve_package_callable(cfg.FLOPS_CALCULATOR, owner=f"{type(cfg).__name__}.FLOPS_CALCULATOR")
+    for name, cfg in _PRESETS.items()
+    if cfg.FLOPS_CALCULATOR
 }
 
 

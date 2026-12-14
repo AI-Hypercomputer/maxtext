@@ -178,6 +178,10 @@ class Glm5ModelConfig(ModelConfig):
     """Mesh axes GLM-5.3-Flash implements (`MODEL_SUPPORTED_MESH_AXES`)."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
+  def uses_moe_executor(self) -> bool:
+    """GLM-5.3-Flash runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
     return {
@@ -190,6 +194,7 @@ class Glm5ModelConfig(ModelConfig):
     }
 
   MODEL_CONSTRUCTOR: ClassVar[str] = ":create_glm5_3_flash_model"
+  FLOPS_CALCULATOR: ClassVar[str] = ":calculate_glm5_3_flash_tflops_per_device"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       # Required by the `MaxTextConfig` validator when `use_indexer` is true.
       "attention_type": "mla",

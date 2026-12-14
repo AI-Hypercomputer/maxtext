@@ -84,6 +84,14 @@ class GraniteMoeModelConfig(ModelConfig):
     """Mesh axes GraniteMoE implements (`MODEL_SUPPORTED_MESH_AXES`)."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
+  def uses_moe_executor(self) -> bool:
+    """GraniteMoE runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
+    return True
+
+  def supports_sharded_ragged_dot(self) -> bool:
+    """GraniteMoE runs sharded `ragged_dot` inside its own `shard_map` (`MODEL_SHARDED_RAGGED_DOT_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
     return {
@@ -92,6 +100,7 @@ class GraniteMoeModelConfig(ModelConfig):
     }
 
   MODEL_CONSTRUCTOR: ClassVar[str] = ":create_granitemoe_model"
+  FLOPS_CALCULATOR: ClassVar[str] = ":calculate_granitemoe_tflops_per_device"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "use_m3_model": True,
       "mlp_activations": ["silu", "linear"],

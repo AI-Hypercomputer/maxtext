@@ -64,6 +64,10 @@ class Qwen3MoeConfig(ModelConfig):
     """Mesh axes Qwen3-MoE implements (source of `QWEN3_MOE_MESH_AXES` and `MODEL_SUPPORTED_MESH_AXES`)."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
+  def uses_moe_executor(self) -> bool:
+    """Qwen3-MoE runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
     return {
