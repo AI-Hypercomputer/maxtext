@@ -597,9 +597,21 @@ class FailureClassificationTest(unittest.TestCase):
         "Reached max session turns; cache file unavailable": "turn_limit",
         "HTTP 429": "rate_limited",
         "status=503": "unavailable",
+        (
+            'Attempt 1 failed with status 429\n[ERROR] {"error": {"type": "FatalTurnLimitedError", "code": 53}}'
+        ): "turn_limit",
+        '{"error": {"message": "This model is currently experiencing high demand.", "code": 503}}': "unavailable",
+        'Attempt 1 failed with status 429\n{"error": {"message": "Invalid argument", "code": 400}}': "other",
     }
     for text, expected in cases.items():
       self.assertEqual(state.classify_failure(text), expected, text)
+    self.assertEqual(
+        state.classify_failure(
+            "Attempt 1 failed with status 429\n",
+            '{"error": {"type": "FatalTurnLimitedError", "code": 53}}',
+        ),
+        "turn_limit",
+    )
 
   def test_classify_reads_stderr_log(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -615,6 +627,23 @@ class FailureClassificationTest(unittest.TestCase):
         os.chdir(cwd)
       with open(os.path.join(tmp, "out"), encoding="utf-8") as f:
         self.assertEqual(f.read(), "failure_type=unavailable\nretryable=true\n")
+
+  def test_classify_reads_stdout_fallback(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      os.makedirs(os.path.join(tmp, "gemini-artifacts"))
+      with open(os.path.join(tmp, state.GEMINI_STDERR_LOG), "w", encoding="utf-8") as f:
+        f.write("Attempt 1 failed with status 429\n")
+      with open(os.path.join(tmp, state.GEMINI_STDOUT_LOG), "w", encoding="utf-8") as f:
+        f.write('{"error": {"type": "FatalTurnLimitedError", "code": 53}}\n')
+      cwd = os.getcwd()
+      os.chdir(tmp)
+      try:
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}):
+          state.main(["classify", "--repository=o/r", "--pull-number=7"])
+      finally:
+        os.chdir(cwd)
+      with open(os.path.join(tmp, "out"), encoding="utf-8") as f:
+        self.assertEqual(f.read(), "failure_type=turn_limit\nretryable=false\n")
 
 
 class BeforeRetryTest(unittest.TestCase):

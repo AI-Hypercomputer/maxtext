@@ -108,6 +108,7 @@ RETRYABLE_FAILURES = frozenset({FAILURE_RATE_LIMITED, FAILURE_UNAVAILABLE})
 # Status codes only count next to an HTTP/status/code label (or their reason phrase), so that a stray number in a long
 # debug log (a line number, a token count) does not make a failure retryable. Status names are case-sensitive.
 _FAILURE_PATTERNS = (
+    (FAILURE_TURN_LIMIT, re.compile(r"(?i:FatalTurnLimitedError|max(imum)?[ _]?session[ _]?turns|turn limit)")),
     (
         FAILURE_RATE_LIMITED,
         re.compile(
@@ -118,10 +119,10 @@ _FAILURE_PATTERNS = (
     (
         FAILURE_UNAVAILABLE,
         re.compile(
-            r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*503\b|service unavailable|model is overloaded)|\bUNAVAILABLE\b"
+            r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*503\b|service unavailable|model is overloaded"
+            r"|currently experiencing high demand)|\bUNAVAILABLE\b"
         ),
     ),
-    (FAILURE_TURN_LIMIT, re.compile(r"(?i:max(imum)?[ _]?session[ _]?turns|turn limit)")),
 )
 
 THREADS_QUERY = """
@@ -534,15 +535,66 @@ def extract_verdicts(text):
   return [v for v in verdicts if isinstance(v, dict)]
 
 
-def classify_failure(error_text):
-  """Classifies the model step's error output.
+def extract_terminal_error(text):
+  """Extracts the trailing Gemini CLI JSON `error` object from `text`, if present.
+
+  Gemini CLI logs intermediate retried API errors before emitting a final JSON
+  summary object containing `"error": {...}` at the end of stderr or stdout.
 
   Args:
-    error_text: The `error` output of the run-gemini-cli step (possibly empty).
+    text: Stderr or stdout log text.
 
   Returns:
-    One of `rate_limited`, `unavailable`, `turn_limit`, or `other`; the first matching pattern wins.
+    The decoded `error` dict if a trailing JSON object contains one, else None.
   """
+  if not text or not text.rstrip().endswith("}"):
+    return None
+  decoder = json.JSONDecoder()
+  idx = len(text)
+  while True:
+    idx = text.rfind("{", 0, idx)
+    if idx < 0:
+      return None
+    try:
+      obj, end = decoder.raw_decode(text, idx)
+    except ValueError:
+      continue
+    if text[end:].strip():
+      continue
+    if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+      return obj["error"]
+
+
+def classify_failure(error_text, stdout_text=""):
+  """Classifies the model step's failure from stderr/stdout output.
+
+  Checks the terminal JSON `error` payload first (when present) so intermediate
+  retried HTTP 429/503 stack traces do not mask a final `FatalTurnLimitedError`
+  or non-retryable failure.
+
+  Args:
+    error_text: Tail of `stderr.log` from `run-gemini-cli` (possibly empty).
+    stdout_text: Tail of `stdout.log` from `run-gemini-cli` (possibly empty).
+
+  Returns:
+    One of `rate_limited`, `unavailable`, `turn_limit`, or `other`.
+  """
+  err = extract_terminal_error(error_text or "") or extract_terminal_error(stdout_text or "")
+  if err is not None:
+    err_type = str(err.get("type") or "")
+    err_code = err.get("code")
+    err_msg = f"{err.get('message') or ''} {err.get('status') or ''}"
+    turn_re = _FAILURE_PATTERNS[0][1]
+    rate_re = _FAILURE_PATTERNS[1][1]
+    unavail_re = _FAILURE_PATTERNS[2][1]
+    if err_type == "FatalTurnLimitedError" or err_code == 53 or turn_re.search(err_msg):
+      return FAILURE_TURN_LIMIT
+    if err_code == 429 or rate_re.search(err_msg):
+      return FAILURE_RATE_LIMITED
+    if err_code == 503 or unavail_re.search(err_msg):
+      return FAILURE_UNAVAILABLE
+    return FAILURE_OTHER
+
   for failure_type, pattern in _FAILURE_PATTERNS:
     if pattern.search(error_text or ""):
       return failure_type
@@ -582,6 +634,9 @@ def _epoch(timestamp):
     return calendar.timegm(time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))
   except (TypeError, ValueError):
     return 0
+
+
+parse_epoch = _epoch
 
 
 def build_telemetry(env, review_mode, apply_result, posted_review, inline_comments, now, tokens=None):
@@ -1075,10 +1130,13 @@ def _read_tail(path, max_chars):
 def classify(_args):
   """Classifies the model step's failure and writes the `failure_type` and `retryable` step outputs.
 
-  The error text comes from the stderr log that run-gemini-cli saves, which can be large; it is read from the file
-  rather than passed in an environment variable.
+  The error text comes from the stderr/stdout logs that run-gemini-cli saves,
+  which can be large; tails are read from the files rather than passed in env.
   """
-  failure_type = classify_failure(_read_tail(GEMINI_STDERR_LOG, MAX_ERROR_CHARS))
+  failure_type = classify_failure(
+      _read_tail(GEMINI_STDERR_LOG, MAX_ERROR_CHARS),
+      _read_tail(GEMINI_STDOUT_LOG, MAX_ERROR_CHARS),
+  )
   write_output("failure_type", failure_type)
   write_output("retryable", str(failure_type in RETRYABLE_FAILURES).lower())
 
