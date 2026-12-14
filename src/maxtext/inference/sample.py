@@ -82,6 +82,9 @@ def get_pipeline_class(config):
     raise NotImplementedError(
         f"model_name '{config.model_name}' supports model_type {list(supported_types)} only, got '{model_type}'."
     )
+  pkg_root = aot_cache.__name__.removesuffix(".inference.aot_cache")
+  if pkg_root and module_name.startswith("maxtext.") and not module_name.startswith(f"{pkg_root}."):
+    module_name = f"{pkg_root}.{module_name.removeprefix('maxtext.')}"
   module = importlib.import_module(module_name)
   return getattr(module, class_name)
 
