@@ -434,6 +434,202 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     self.assertEqual(dw_up.shape, (2, 1024, 256))
     self.assertEqual(jit_spy.call_count, 2)
 
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "64mib_faster_fp8_stays_128",
+          "vmem_mib": 64,
+          "bf16_ops": 100,
+          "fp8_ops": 200,
+          "mxu_col": 256,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_no_fp8_stays_128",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 0,
+          "mxu_col": 128,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_equal_fp8_stays_128",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 100,
+          "mxu_col": 256,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_faster_fp8_uses_256",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 200,
+          "mxu_col": 256,
+          "expected_tile_m": 256,
+      },
+  )
+  def test_calculate_tiling_scales_tile_m_by_vmem_and_fp8_capability(
+      self, vmem_mib, bf16_ops, fp8_ops, mxu_col, expected_tile_m
+  ):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=vmem_mib * 1024 * 1024,
+        bf16_ops_per_second=bf16_ops,
+        fp8_ops_per_second=fp8_ops,
+        mxu_column_size=mxu_col,
+        num_lanes=128,
+    )
+    dims = forked_gmm_v2.Dimensions(
+        size_m=4096, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=8
+    )
+    bf16_cfg = forked_gmm_v2.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=jnp.bfloat16)
+    fp8_cfg = forked_gmm_v2.InputConfigs(quant_dtype=jnp.float8_e4m3fn, quant_block_size=None, dtype=jnp.float8_e4m3fn)
+    vmem_limit = int(vmem_mib * 1024 * 1024 * 0.9)
+    with mock.patch.object(forked_gmm_v2.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      bf16_tiles = forked_gmm_v2.calculate_tiling(dims, bf16_cfg, bf16_cfg, vmem_limit)
+      fp8_tiles = forked_gmm_v2.calculate_tiling(dims, fp8_cfg, fp8_cfg, vmem_limit)
+    self.assertEqual(bf16_tiles.tile_m, expected_tile_m)
+    self.assertEqual(fp8_tiles.tile_m, expected_tile_m)
+
+  def test_calculate_tiling_non_int_tpu_info_falls_back_to_128(self):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=None,
+        bf16_ops_per_second=None,
+        fp8_ops_per_second=None,
+        mxu_column_size=256,
+        num_lanes=128,
+    )
+    dims = forked_gmm_v2.Dimensions(
+        size_m=4096, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=8
+    )
+    bf16_cfg = forked_gmm_v2.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=jnp.bfloat16)
+    with mock.patch.object(forked_gmm_v2.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      tiles = forked_gmm_v2.calculate_tiling(dims, bf16_cfg, bf16_cfg, 64 * 1024 * 1024)
+    self.assertEqual(tiles.tile_m, 128)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "bf16_bf16_sub256_unaligned_200_keeps_128",
+          "size_m": 200,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "bf16_bf16_sub256_odd_199_keeps_128",
+          "size_m": 199,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "bf16_bf16_exact_256_uses_256",
+          "size_m": 256,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 256,
+      },
+      {
+          "testcase_name": "bf16_fp8_asymmetric_large_scales_64_to_128",
+          "size_m": 4096,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.float8_e4m3fn,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "bf16_fp8_asymmetric_sub128_100_keeps_64",
+          "size_m": 100,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.float8_e4m3fn,
+          "expected_tile_m": 64,
+      },
+      {
+          "testcase_name": "fp8_bf16_asymmetric_large_scales_256_to_512",
+          "size_m": 4096,
+          "lhs_dtype": jnp.float8_e4m3fn,
+          "lhs_quant": jnp.float8_e4m3fn,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 512,
+      },
+      {
+          "testcase_name": "fp8_bf16_asymmetric_sub512_300_keeps_256",
+          "size_m": 300,
+          "lhs_dtype": jnp.float8_e4m3fn,
+          "lhs_quant": jnp.float8_e4m3fn,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 256,
+      },
+  )
+  def test_calculate_tiling_guards_small_unaligned_and_asymmetric_dtypes(
+      self, size_m, lhs_dtype, lhs_quant, rhs_dtype, expected_tile_m
+  ):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=128 * 1024 * 1024,
+        bf16_ops_per_second=100,
+        fp8_ops_per_second=200,
+        mxu_column_size=256,
+        num_lanes=128,
+    )
+    dims = forked_gmm_v2.Dimensions(
+        size_m=size_m, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=32
+    )
+    lhs_cfg = forked_gmm_v2.InputConfigs(quant_dtype=lhs_quant, quant_block_size=None, dtype=lhs_dtype)
+    rhs_cfg = forked_gmm_v2.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=rhs_dtype)
+    with mock.patch.object(forked_gmm_v2.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      tiles = forked_gmm_v2.calculate_tiling(dims, lhs_cfg, rhs_cfg, int(128 * 1024 * 1024 * 0.9))
+    self.assertEqual(tiles.tile_m, expected_tile_m)
+
+  def test_make_gmm_configs_3d_sub256_unaligned_size_m_succeeds_on_high_vmem(self):
+    """Sub-256 unaligned 3D lhs / 3D out shapes keep tile_m=128 and pass make_gmm_configs validation."""
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=128 * 1024 * 1024,
+        bf16_ops_per_second=100,
+        fp8_ops_per_second=200,
+        mxu_column_size=256,
+        num_lanes=128,
+        get_sublane_tiling=mock.Mock(return_value=32),
+    )
+    rhs = jnp.zeros((2, 1024, 1024), jnp.bfloat16)
+    group_offset = jnp.zeros((1,), jnp.int32)
+    with mock.patch.object(forked_gmm_v2.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      cfg_3d_lhs = forked_gmm_v2.make_gmm_configs(
+          lhs=jnp.zeros((200, 8, 128), jnp.bfloat16),
+          rhs=rhs,
+          rhs_scale=None,
+          rhs_bias=None,
+          partial_sum=None,
+          group_sizes=jnp.array([100, 100], jnp.int32),
+          group_offset=group_offset,
+          tile_info=forked_gmm_v2.calculate_tiling,
+          vmem_limit_bytes=int(128 * 1024 * 1024 * 0.9),
+          out_dtype=jnp.bfloat16,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+      )
+      cfg_3d_out = forked_gmm_v2.make_gmm_configs(
+          lhs=jnp.zeros((199, 1024), jnp.bfloat16),
+          rhs=rhs,
+          rhs_scale=None,
+          rhs_bias=None,
+          partial_sum=None,
+          group_sizes=jnp.array([100, 99], jnp.int32),
+          group_offset=group_offset,
+          tile_info=forked_gmm_v2.calculate_tiling,
+          vmem_limit_bytes=int(128 * 1024 * 1024 * 0.9),
+          out_dtype=jnp.bfloat16,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+          out_is_3d=True,
+      )
+    self.assertEqual(cfg_3d_lhs.tiles.tile_m, 128)
+    self.assertEqual(cfg_3d_out.tiles.tile_m, 128)
+
 
 @pytest.mark.tpu_only
 class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
@@ -989,6 +1185,57 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
     np.testing.assert_array_equal(out_new, out_fork)
     np.testing.assert_array_equal(dx_new, dx_fork)
     np.testing.assert_array_equal(dw_new, dw_fork)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "bf16_bf16_256_vs_128",
+          "quant_rhs": False,
+          "maybe_quantize_lhs": False,
+          "tm_hi": 256,
+          "tm_lo": 128,
+      },
+      {
+          "testcase_name": "bf16_fp8_128_vs_64",
+          "quant_rhs": True,
+          "maybe_quantize_lhs": False,
+          "tm_hi": 128,
+          "tm_lo": 64,
+      },
+      {
+          "testcase_name": "fp8_fp8_256_vs_128",
+          "quant_rhs": True,
+          "maybe_quantize_lhs": True,
+          "tm_hi": 256,
+          "tm_lo": 128,
+      },
+  )
+  def test_forked_gmm_v2_tile_m_256_and_asymmetric_128_parity(
+      self, quant_rhs: bool, maybe_quantize_lhs: bool, tm_hi: int, tm_lo: int
+  ):
+    """Exercises forked gmm_v2 at tile_m=256 (and asymmetric bf16xFP8 tile_m=128) against baseline tiling on TPU."""
+    m, k, n, g = 1024, 1024, 512, 4
+    gs = jnp.array([200, 0, 317, 507], jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(71), 2)
+    lhs = _rand(k0, (m, k), jnp.bfloat16)
+    rhs_bf16 = _rand(k1, (g, k, n), jnp.bfloat16, 0.05)
+    if quant_rhs:
+      wq = _q_fp8(rhs_bf16, [0, 2])
+      rhs = wq.qvalue
+      rhs_scale = wq.scale.reshape(g, 1, 1, n).astype(jnp.float32)
+    else:
+      rhs, rhs_scale = rhs_bf16, None
+
+    common = {
+        "preferred_element_type": jnp.bfloat16,
+        "maybe_quantize_lhs": maybe_quantize_lhs,
+    }
+    y_hi = forked_gmm_v2.gmm_v2(
+        lhs, rhs, gs, rhs_scale=rhs_scale, tile_info=forked_gmm_v2.TileSizes(tm_hi, 512, 256), **common
+    )
+    y_lo = forked_gmm_v2.gmm_v2(
+        lhs, rhs, gs, rhs_scale=rhs_scale, tile_info=forked_gmm_v2.TileSizes(tm_lo, 512, 256), **common
+    )
+    np.testing.assert_allclose(y_hi.astype(jnp.float32), y_lo.astype(jnp.float32), rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
