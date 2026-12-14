@@ -26,7 +26,7 @@ from jax.sharding import Mesh
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec
 import numpy as np
-from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
+from maxtext.common.common_types import DecoderBlockType, MODEL_MODE_AUTOREGRESSIVE
 from maxtext.configs import pyconfig
 from maxtext.integration.vllm.convert_utils import (
     DEFAULT_TPU_NUM_LANES,
@@ -325,6 +325,13 @@ class MaxTextForCausalLM(nnx.Module):
         if self.multimodal_handler is not None and self.maxtext_config.use_multimodal
         else 0
     )
+    # Gemma 4 26B and 31B let the tokens of one image attend to each other in both directions. The decoder finds
+    # the image tokens in a mask, which travels next to the embeddings as one more column (see embed_input_ids).
+    self.image_block_attention = (
+        self.multimodal_handler is not None
+        and self.maxtext_config.use_multimodal
+        and self.maxtext_config.decoder_block == DecoderBlockType.GEMMA4
+    )
 
     # Model configuration
     self.mesh = mesh
@@ -436,6 +443,18 @@ class MaxTextForCausalLM(nnx.Module):
           raise ValueError(
               f"Unexpected inputs_embeds width {embed_width} for {self.num_deepstack_layers} deepstack layers: "
               f"expected {emb_dim} (unpacked) or {packed_dim} (packed)."
+          )
+      if self.image_block_attention:
+        emb_dim = self.maxtext_config.emb_dim
+        embed_width = inputs_embeds.shape[-1]
+        if embed_width == emb_dim + 1:
+          # The decoder takes the mask of the image tokens through the argument that also carries the deepstack mask.
+          deepstack_kwargs = {"deepstack_visual_mask": (inputs_embeds[:, -1] > 0.5)[:, None]}
+          inputs_embeds = inputs_embeds[:, :-1]
+        elif embed_width != emb_dim:
+          raise ValueError(
+              f"Unexpected inputs_embeds width {embed_width} for a model with bidirectional image blocks: expected "
+              f"{emb_dim + 1} (with the image token mask) or {emb_dim} (without)."
           )
       decoder_input_embeddings = inputs_embeds[:, None, :].astype(self.maxtext_config.dtype)
       # tpu-inference passes input_ids=None with precomputed embeddings. The
@@ -571,6 +590,9 @@ class MaxTextForCausalLM(nnx.Module):
             multimodal_embeddings,
             placeholder_ids,
         )
+      if self.image_block_attention:
+        is_image = jnp.isin(input_ids, jnp.asarray(self.multimodal_handler.placeholder_token_ids(self.cfg.hf_config)))
+        inputs_embeds = jnp.concatenate([inputs_embeds, is_image[:, None].astype(inputs_embeds.dtype)], axis=-1)
       return inputs_embeds
 
   def compute_logits(self, hidden_states: jax.Array) -> jax.Array:
