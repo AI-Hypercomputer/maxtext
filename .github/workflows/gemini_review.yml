@@ -103,6 +103,19 @@ jobs:
             --arg pr "${PULL_REQUEST_NUMBER}" \
             --arg context "${ADDITIONAL_CONTEXT}" \
             '{repository: $repo, pull_request_number: $pr, additional_context: $context}' > .gemini/context.json
+          cat <<'EOF' > .geminiignore
+          .geminiignore
+          !.gemini/context.json
+          !.gemini/review_mode.json
+          !.gemini/review_delta.md
+          !.gemini/previous_threads.json
+          !.gemini/other_findings.json
+          !.agents/
+          .agents/*
+          !.agents/review/
+          .agents/review/*
+          !.agents/review/*.md
+          EOF
         env:
           REPOSITORY: '${{ github.repository }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
@@ -208,12 +221,7 @@ jobs:
                   "read_file",
                   "grep_search",
                   "glob",
-                  "list_directory",
-                  "run_shell_command(cat)",
-                  "run_shell_command(echo)",
-                  "run_shell_command(grep)",
-                  "run_shell_command(head)",
-                  "run_shell_command(tail)"
+                  "list_directory"
                 ],
                 "allowed": [
                   "mcp_github_add_comment_to_pending_review",
