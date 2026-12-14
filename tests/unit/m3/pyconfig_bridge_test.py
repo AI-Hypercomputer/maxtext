@@ -14,6 +14,7 @@
 
 """Unit tests for the `from_pyconfig` bridge."""
 
+import os
 import pathlib
 import re
 import types as pytypes
@@ -25,6 +26,7 @@ from maxtext.configs import types as config_types
 from maxtext.m3.configs import pyconfig_bridge
 from maxtext.m3.configs.cli_parser import parse_args
 from maxtext.m3.configs.pyconfig_bridge import ConfigMigrationError, from_pyconfig
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
@@ -53,8 +55,12 @@ class PyconfigBridgeTest(absltest.TestCase):
     )
 
   def test_matches_cli_parser_for_the_same_settings(self):
-    # Fields `pyconfig` resolves (schedule length, AdamW `mu_dtype`); the CLI leaves them at their "inherit" defaults.
-    resolved = {"optimizer": ("learning_rate_schedule_steps", "mu_dtype")}
+    # Fields `pyconfig` resolves (schedule length, AdamW `mu_dtype`, HLO dump paths/flags); the CLI leaves them at their
+    # "inherit" defaults.
+    resolved = {
+        "optimizer": ("learning_rate_schedule_steps", "mu_dtype"),
+        "aot": ("dump_hlo_gcs_dir", "dump_hlo_xla_flags"),
+    }
     cases: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         ("qwen3-0.6b", (), ()),
         ("qwen3-vl-2b", ("scan_layers=false",), ("--transforms.scan_layers=false",)),
@@ -205,42 +211,89 @@ class PyconfigBridgeTest(absltest.TestCase):
         "max_target_length=64",
         "per_device_batch_size=1",
         "num_vocab_tiling=4",
+        "vocab_tiling_ag_once=true",
         "init_weights_seed=99",
         "learning_rate=1e-3",
         "learning_rate_final_fraction=0.05",
         "freeze_vision_encoder_params=false",
+        "param_update_stochastic_rounding=true",
+        "optimizer_memory_host_offload=true",
+        "optimizer_device_resident_gib=2.5",
         "checkpoint_todelete_full_path=/tmp/del",
         "shard_mode=explicit",
         "ici_fsdp_parallelism=2",
         "ici_tensor_parallelism=2",
         "scan_layers=false",
+        "param_scan_axis=0",
+        "parameter_memory_host_offload=true",
         "remat_policy=none",
         "quantization=int8",
         "use_qwix_quantization=true",
         "profiler=xplane",
     )
-    _, train_cfg = from_pyconfig(cfg)
+    model_cfg, train_cfg = from_pyconfig(cfg)
+    self.assertEqual(model_cfg.param_scan_axis, 0)
     self.assertEqual(train_cfg.steps, 12)
     self.assertEqual(train_cfg.max_target_length, 64)
     self.assertEqual(train_cfg.num_vocab_tiling, 4)
+    self.assertTrue(train_cfg.vocab_tiling_ag_once)
     self.assertEqual(train_cfg.init_weights_seed, 99)
     self.assertAlmostEqual(train_cfg.optimizer.learning_rate, 1e-3)
     self.assertAlmostEqual(train_cfg.optimizer.learning_rate_final_fraction, 0.05)
     self.assertFalse(train_cfg.optimizer.freeze_vision_encoder_params)
+    self.assertTrue(train_cfg.optimizer.param_update_stochastic_rounding)
+    self.assertEqual(train_cfg.optimizer.optimizer_device_resident_gib, 2.5)
     self.assertEqual(train_cfg.checkpoint.checkpoint_todelete_full_path, "/tmp/del")
     self.assertEqual(train_cfg.mesh.shard_mode, "explicit")
     self.assertEqual((train_cfg.mesh.ici.fsdp, train_cfg.mesh.ici.tensor, train_cfg.mesh.dcn.data), (2, 2, -1))
     self.assertFalse(train_cfg.transforms.scan_layers)
+    self.assertTrue(train_cfg.transforms.optimizer_memory_host_offload)
+    self.assertTrue(train_cfg.transforms.parameter_memory_host_offload)
     self.assertEqual(train_cfg.transforms.remat_policy, "none")
     self.assertEqual(train_cfg.transforms.quantization, config_types.QuantizationType.INT8)
     self.assertEqual(train_cfg.profiling.profiler, config_types.ProfilerType.XPLANE)
 
-    # `compiled_trainstep_file` rejected in `mode='train'`, allowed in `mode='aot'`.
-    aot_cfg = self._init_cfg("model_name=qwen3-0.6b", "compiled_trainstep_file=/tmp/step.bin")
+    # `Glm5ModelConfig.param_scan_axis` is fixed at 0 (matches `Glm5Model`'s axis-0 superblock scan).
+    glm_default, _ = from_pyconfig(self._init_cfg("model_name=glm5.3-flash"))
+    self.assertIsInstance(glm_default, Glm5ModelConfig)
+    self.assertEqual((glm_default.param_scan_axis, glm_default.to_glm5_config().param_scan_axis), (0, 0))
+    with self.assertRaisesRegex(ConfigMigrationError, "param_scan_axis"):
+      from_pyconfig(self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "param_scan_axis=1"))
+
+    # `compiled_trainstep_file` rejected in `mode='train'`, allowed with AOT/HLO flags in `mode='aot'`.
+    with mock.patch.dict(os.environ, {"XLA_FLAGS": ""}):
+      aot_cfg = self._init_cfg(
+          "model_name=qwen3-0.6b",
+          "compiled_trainstep_file=/tmp/step.bin",
+          "internal_compile=true",
+          "internal_compile_num_devices=8",
+          "compile_xla_flags=--xla_foo=1",
+          "dump_step=3",
+          "dump_hlo=true",
+          "dump_hlo_local_dir=/tmp/hlo/",
+          "dump_hlo_delete_local_after=false",
+          "dump_hlo_gcs_dir=gs://b/hlo/",
+          "dump_hlo_module_name=jit_fwd_bwd",
+          "dump_hlo_local_module_name=jit_update",
+          "dump_hlo_xla_flags=--xla_dump_hlo_as_text",
+          "dump_hlo_upload_all=true",
+      )
     with self.assertRaisesRegex(ConfigMigrationError, "compiled_trainstep_file"):
       from_pyconfig(aot_cfg, mode="train")
     _, aot_train = from_pyconfig(aot_cfg, mode="aot")
     self.assertEqual(aot_train.aot.compiled_trainstep_file, "/tmp/step.bin")
+    self.assertTrue(aot_train.aot.internal_compile)
+    self.assertEqual(aot_train.aot.internal_compile_num_devices, 8)
+    self.assertEqual(aot_train.aot.compile_xla_flags, "--xla_foo=1")
+    self.assertEqual(aot_train.aot.dump_step, 3)
+    self.assertTrue(aot_train.aot.dump_hlo)
+    self.assertEqual(aot_train.aot.dump_hlo_local_dir, "/tmp/hlo/")
+    self.assertFalse(aot_train.aot.dump_hlo_delete_local_after)
+    self.assertEqual(aot_train.aot.dump_hlo_gcs_dir, "gs://b/hlo/")
+    self.assertEqual(aot_train.aot.dump_hlo_module_name, "jit_fwd_bwd")
+    self.assertEqual(aot_train.aot.dump_hlo_local_module_name, "jit_update")
+    self.assertEqual(aot_train.aot.dump_hlo_xla_flags, "--xla_dump_hlo_as_text")
+    self.assertTrue(aot_train.aot.dump_hlo_upload_all)
 
     with self.assertRaisesRegex(ValueError, "mode"):
       from_pyconfig(cfg, mode="invalid")  # type: ignore[arg-type]

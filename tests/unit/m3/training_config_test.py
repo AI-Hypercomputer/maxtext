@@ -21,6 +21,7 @@ from absl.testing import absltest
 from maxtext.configs import types as config_types
 from maxtext.m3.configs.training_config import (
     MESH_AXES,
+    AOTConfig,
     CheckpointConfig,
     DataPipelineConfig,
     DcnMeshAxes,
@@ -218,6 +219,19 @@ class TrainingConfigTest(absltest.TestCase):
       CheckpointConfig(load_full_state_path="gs://a", source_checkpoint_layout="safetensors_dynamic")
     opt = OptimizerConfig(opt_type=config_types.OptimizerType.ADAMW)
     self.assertEqual(opt.opt_type, "adamw")
+    for bad_gib in (-0.1, float("nan"), float("inf")):
+      with self.assertRaises(ValidationError):
+        OptimizerConfig(optimizer_device_resident_gib=bad_gib)
+    with self.assertRaisesRegex(ValidationError, "optimizer_memory_host_offload=True"):
+      TrainingConfig(optimizer=OptimizerConfig(optimizer_device_resident_gib=2.0))
+    offload_cfg = TrainingConfig(
+        transforms=TransformConfig(optimizer_memory_host_offload=True),
+        optimizer=OptimizerConfig(optimizer_device_resident_gib=2.0),
+    )
+    self.assertEqual(offload_cfg.optimizer.optimizer_device_resident_gib, 2.0)
+    for bad_devices in (-1, 0):
+      with self.assertRaisesRegex(ValidationError, "internal_compile_num_devices"):
+        AOTConfig(internal_compile=True, internal_compile_num_devices=bad_devices)
 
   def test_scoped_subconfigs_and_extra_forbid(self):
     cfg = TrainingConfig(

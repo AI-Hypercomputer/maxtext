@@ -38,6 +38,9 @@ class Glm5ModelConfig(ModelConfig):
   """Frozen HuggingFace-native architecture configuration for GLM-5.3-Flash."""
 
   model_type: str = Field("glm5_next_text", description="HuggingFace text_config model_type identifier.")
+  param_scan_axis: Literal[0] = Field(
+      0, description="Scanned-layer stacking axis (GLM-5.3-Flash always stacks on axis 0)."
+  )
   vocab_size: int = Field(154880, gt=0)
   hidden_size: int = Field(..., gt=0)
   intermediate_size: int = Field(..., gt=0)
@@ -198,6 +201,7 @@ class Glm5ModelConfig(ModelConfig):
       "use_gmm_v2": True,
   }
   PYCONFIG_KEYS: ClassVar[dict[str, str]] = {
+      "param_scan_axis": "param_scan_axis",
       "base_emb_dim": "hidden_size",
       "base_num_query_heads": "num_attention_heads",
       "base_num_kv_heads": "num_key_value_heads",
@@ -307,6 +311,7 @@ class Glm5ModelConfig(ModelConfig):
         rms_norm_eps=self.rms_norm_eps,
         num_nextn_predict_layers=self.num_nextn_predict_layers,
         mtp_loss_scaling_factor=self.mtp_loss_scaling_factor,
+        param_scan_axis=self.param_scan_axis,
         dtype=self.compute_dtype.value,
         weight_dtype=self.param_dtype.value,
         **runtime,

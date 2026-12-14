@@ -65,6 +65,7 @@ _TRANSLATED_PYCONFIG_KEYS: frozenset[str] = frozenset(
         "use_qwix_quantization",
         "dtype",
         "weight_dtype",
+        "param_scan_axis",
         *(f"{p}_{axis}_parallelism" for p in ("ici", "dcn") for axis in MESH_AXES),
         *_ARCH_KEYS,
         *(f for f in TrainingConfig.model_fields if f in _MAXTEXT_FIELDS),
@@ -115,13 +116,12 @@ _UNSUPPORTED_FLAGS: dict[str, bool | int | str | None] = {
     "enable_continuous_checkpointing": False,
     "colocated_python_checkpointing": False,
     "checkpoint_todelete_subdir": None,
-    # Stability / post-training / offload / elastic / rampup / DiLoCo / MoE fallback
+    # Stability / post-training / elastic / rampup / DiLoCo / MoE fallback
     "use_qk_clip": False,
     "elastic_enabled": False,
     "grain_use_elastic_iterator": False,
     "enable_rampup_batch_size": False,
     "enable_diloco": False,
-    "parameter_memory_host_offload": False,
     "use_dpo": False,
     "moe_dropless_fallback": None,
     # Scales the `base_*` model dimensions; m3 presets are unscaled.
@@ -250,13 +250,18 @@ def _build_model_config(
 ) -> ModelConfig:
   """Builds the `model_name` preset (a `model_cls`) with explicit architecture overrides applied."""
   overrides: dict[str, Any] = {}
-  # `base.yml`'s default dtypes don't override the preset's; dtypes set explicitly or in a custom YAML do.
+  # `base.yml`'s defaults don't override the preset's; values set explicitly or in a custom YAML do.
   for py_key, field in (("weight_dtype", "param_dtype"), ("dtype", "compute_dtype")):
     value = getattr(pyd_cfg, py_key, None)
     if value is not None and (py_key in explicit_keys or value != MaxTextConfig.model_fields[py_key].default):
       overrides[field] = str(_plain_value(value))
+  scan_axis = getattr(pyd_cfg, "param_scan_axis", None)
+  if scan_axis is not None and (
+      "param_scan_axis" in explicit_keys or scan_axis != MaxTextConfig.model_fields["param_scan_axis"].default
+  ):
+    overrides["param_scan_axis"] = int(scan_axis)
   derived: dict[str, Any] = {}  # Derived values are checked against the built config instead of set.
-  for key in sorted({_BASE_KEYS.get(k, k) for k in explicit_keys & _ARCH_KEYS} - {"model_name"}):
+  for key in sorted({_BASE_KEYS.get(k, k) for k in explicit_keys & _ARCH_KEYS} - {"model_name", "param_scan_axis"}):
     value = getattr(pyd_cfg, PYCONFIG_DERIVED_KEYS.get(key, key), None)
     if value is None:
       value = getattr(pyd_cfg, key, None)

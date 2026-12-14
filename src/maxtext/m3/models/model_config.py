@@ -121,9 +121,9 @@ class ModelConfig(BaseModel):
   def from_config(cls, config: Any) -> "ModelConfig":
     """Returns `config` if it is a `cls`, else a `cls` read from a `MaxTextConfig`-style object via `PYCONFIG_KEYS`.
 
-    Also reads `model_name`, `dtype` (`compute_dtype`) and `weight_dtype` (`param_dtype`). A key that is absent or
-    None on `config` keeps the field default; for a required field it takes the `MaxTextConfig` default, as `pyconfig`
-    would. Transitional, like `PYCONFIG_KEYS`.
+    Also reads `model_name`, `dtype` (`compute_dtype`), `weight_dtype` (`param_dtype`), and `param_scan_axis`. A key
+    that is absent or None on `config` keeps the field default; for a required field it takes the `MaxTextConfig`
+    default, as `pyconfig` would. Transitional, like `PYCONFIG_KEYS`.
     """
     if isinstance(config, cls):
       return config
@@ -132,7 +132,13 @@ class ModelConfig(BaseModel):
       raise TypeError(f"{cls.__name__}.from_config got a {type(config).__name__}; pass a {cls.__name__} or a pyconfig.")
     from maxtext.configs.types import MaxTextConfig  # pylint: disable=import-outside-toplevel
 
-    keys = {"model_name": "model_name", "dtype": "compute_dtype", "weight_dtype": "param_dtype", **cls.PYCONFIG_KEYS}
+    keys = {
+        "model_name": "model_name",
+        "dtype": "compute_dtype",
+        "weight_dtype": "param_dtype",
+        "param_scan_axis": "param_scan_axis",
+        **cls.PYCONFIG_KEYS,
+    }
     kwargs: dict[str, Any] = {}
     for key, field in keys.items():
       if field not in cls.model_fields:  # Derived property, e.g. GraniteMoE `head_dim`.

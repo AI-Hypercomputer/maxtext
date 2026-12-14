@@ -133,7 +133,32 @@ class MeshConfig(_FrozenConfig):
 
 
 class AOTConfig(_FrozenConfig, AOT):
-  """Frozen, strictly validated view of `maxtext.configs.components.AOT`."""
+  """Frozen, strictly validated AOT compilation and HLO dump settings (`maxtext.configs.components.AOT` + HLO)."""
+
+  internal_compile: bool = Field(
+      False,
+      description="Bypass open-source topology mappings when using internal topologies via `get_topology_desc`.",
+  )
+  internal_compile_num_devices: int = Field(
+      -1,
+      description="Number of devices when using `internal_compile` (-1: unset).",
+  )
+  compile_xla_flags: str = Field("", description="XLA compiler options applied during compilation only.")
+  dump_hlo: bool = Field(False, description="Enable HLO dumping.")
+  dump_step: int = Field(-1, ge=-1, description="Step at which to dump HLO (-1 dumps at `start_step`).")
+  dump_hlo_local_dir: str = Field("/tmp/xla_dump/", description="Local directory to write dumped HLO modules.")
+  dump_hlo_delete_local_after: bool = Field(True, description="Delete local HLO dumps after uploading to GCS.")
+  dump_hlo_gcs_dir: str = Field("", description="GCS directory to upload HLO dumps (empty inherits output dir).")
+  dump_hlo_module_name: str = Field("jit_train_step", description="Filter HLO modules to upload by name.")
+  dump_hlo_local_module_name: str = Field("jit_train_step", description="Filter HLO modules to save locally by name.")
+  dump_hlo_xla_flags: str = Field("", description="Custom XLA flags for HLO dumping.")
+  dump_hlo_upload_all: bool = Field(False, description="Upload HLO dumps from all hosts instead of process 0.")
+
+  @model_validator(mode="after")
+  def _validate_internal_compile(self) -> "AOTConfig":
+    if self.internal_compile and self.internal_compile_num_devices <= 0:
+      raise ValueError("Set `internal_compile_num_devices` to a positive integer when `internal_compile=True`.")
+    return self
 
 
 class OrbaxStorageConfig(_FrozenConfig, OrbaxStorage):
@@ -159,6 +184,7 @@ class TransformConfig(_FrozenConfig):
   named_scopes: bool = Field(True, description="Wrap transformed layers in JAX named scopes for profiling.")
   quantization: QuantizationType = Field(QuantizationType.NONE, description="Post-construction quantization recipe.")
   optimizer_memory_host_offload: bool = Field(False, description="Offload optimizer state to host RAM.")
+  parameter_memory_host_offload: bool = Field(False, description="Offload parameters to pinned host RAM.")
 
 
 class OptimizerConfig(_FrozenConfig, AdamW):
@@ -209,6 +235,19 @@ class OptimizerConfig(_FrozenConfig, AdamW):
       description="Regex patterns restricting optimizer updates to matching parameter paths.",
   )
   freeze_vision_encoder_params: bool = Field(True, description="Mask vision tower parameters to zero update in Optax.")
+  param_update_stochastic_rounding: bool = Field(
+      False,
+      description="Apply optimizer updates to low-precision (bf16) parameters with stochastic rounding.",
+  )
+  optimizer_device_resident_gib: float = Field(
+      0.0,
+      ge=0.0,
+      allow_inf_nan=False,
+      description=(
+          "With `optimizer_memory_host_offload=True`, GiB per device of largest optimizer state leaves kept in HBM "
+          "(0.0 offloads all leaves)."
+      ),
+  )
 
   @field_validator("mu_dtype", mode="before")
   @classmethod
@@ -364,6 +403,10 @@ class TrainingConfig(_FrozenConfig):
       ge=1,
       description="Number of batch-sequence tiles for `custom_vjp` cross-entropy (`>1` skips dense logits).",
   )
+  vocab_tiling_ag_once: bool = Field(
+      False,
+      description="All-gather the output head weight once before vocab-tiled cross-entropy so backward reuses it.",
+  )
   z_loss_multiplier: float = Field(0.0, ge=0.0, description="Log-Z auxiliary stabilization loss coefficient.")
   aux_loss_weight: float = Field(1.0, ge=0.0, description="Multiplier applied to `CausalLMOutput.aux_loss`.")
   routed_bias_update_rate: float = Field(
@@ -387,9 +430,14 @@ class TrainingConfig(_FrozenConfig):
   profiling: ProfilingConfig = Field(default_factory=ProfilingConfig)
 
   @model_validator(mode="after")
-  def _validate_steps(self) -> "TrainingConfig":
+  def _validate_cross_fields(self) -> "TrainingConfig":
     if self.steps is None and self.optimizer.learning_rate_schedule_steps is None:
       raise ValueError("`steps` and `optimizer.learning_rate_schedule_steps` cannot both be None.")
+    if self.optimizer.optimizer_device_resident_gib > 0 and not self.transforms.optimizer_memory_host_offload:
+      raise ValueError(
+          "optimizer_device_resident_gib > 0 requires optimizer_memory_host_offload=True (without it every optimizer"
+          " leaf is already in device memory)."
+      )
     return self
 
 
