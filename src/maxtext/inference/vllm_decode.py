@@ -211,12 +211,17 @@ def decode_with_vllm(config: Config) -> None:
   # MaxText uses -1 to mean "disabled"; vLLM requires top_p in (0, 1].
   top_p = config.decode_sampling_nucleus_p if config.decode_sampling_nucleus_p > 0 else 1.0
   top_k = config.decode_sampling_top_k if config.decode_sampling_top_k > 0 else -1
+  # vLLM loads the generation config's EOS ids (e.g. Gemma's <end_of_turn>) but on TPU only stops at them when they
+  # are passed as stop_token_ids; otherwise decoding runs on to max_tokens after the answer.
+  eos_token_id = llm.llm_engine.model_config.try_get_generation_config().get("eos_token_id")
+  stop_token_ids = [eos_token_id] if isinstance(eos_token_id, int) else eos_token_id
 
   sampling_params = SamplingParams(
       temperature=config.decode_sampling_temperature,
       max_tokens=max_tokens_to_generate,
       top_k=top_k,
       top_p=top_p,
+      stop_token_ids=stop_token_ids,
   )
 
   prof = profiler.Profiler(config)

@@ -328,5 +328,29 @@ class CreateVllmLlmTest(unittest.TestCase):
     self.assertFalse(self._maxtext_config(False)["use_m3_model"])
 
 
+class DecodeWithVllmTest(unittest.TestCase):
+  """`decode_with_vllm` stops at every EOS id of the generation config."""
+
+  def _stop_token_ids(self, generation_config):
+    """Runs `decode_with_vllm` on a fake engine and returns the stop_token_ids it passes to vLLM."""
+    config = m3_test_utils.tiny_config("qwen3-0.6b", use_m3=False)
+    llm = mock.MagicMock()
+    llm.llm_engine.model_config.try_get_generation_config.return_value = generation_config
+    tokenizer = mock.MagicMock()
+    tokenizer.encode.return_value = [0] * 4
+    with (
+        mock.patch.object(vllm_decode, "create_vllm_llm", return_value=llm),
+        mock.patch.object(vllm_decode.transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer),
+    ):
+      vllm_decode.decode_with_vllm(config)
+    return llm.generate.call_args.args[1].stop_token_ids
+
+  def test_generation_config_eos_ids_are_stop_tokens(self):
+    # Gemma ends a chat turn with <end_of_turn> (106), which only the generation config lists.
+    self.assertEqual(self._stop_token_ids({"eos_token_id": [1, 106]}), [1, 106])
+    self.assertEqual(self._stop_token_ids({"eos_token_id": 2}), [2])
+    self.assertEqual(self._stop_token_ids({}), [])
+
+
 if __name__ == "__main__":
   cpu_mesh_child.main(_PHASES)
