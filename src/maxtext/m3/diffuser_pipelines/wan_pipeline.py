@@ -35,7 +35,7 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import (
     _restored_component,
     _to_int_path,
     load_conditioning_image,
-    merge_transformer_config,
+    merge_component_config,
     profiler_enabled,
 )
 from maxtext.m3.models.diffuser_schedulers.scheduling_unipc_multistep import FlaxUniPCMultistepScheduler, UniPCMultistepSchedulerState
@@ -73,15 +73,18 @@ _CAST_EXCLUSION_KEYWORDS = (
 )
 
 
-def _is_cast_excluded(path_str: str) -> bool:
-  return any(keyword in path_str.lower() for keyword in _CAST_EXCLUSION_KEYWORDS)
+def _is_cast_excluded(path_str: str, extra_exclusions: Tuple[str, ...] = ()) -> bool:
+  lower = path_str.lower()
+  return any(keyword in lower for keyword in _CAST_EXCLUSION_KEYWORDS) or any(
+      keyword in lower for keyword in extra_exclusions
+  )
 
 
-def cast_with_exclusion(path, x, dtype_to_cast):
-  """Casts arrays to dtype_to_cast, but keeps params from any 'norm' layer in float32."""
+def cast_with_exclusion(path, x, dtype_to_cast, extra_exclusions: Tuple[str, ...] = ()):
+  """Casts arrays to dtype_to_cast, but keeps params matching exclusion keywords in float32."""
   path_str = ".".join(str(k.key) if isinstance(k, jax.tree_util.DictKey) else str(k) for k in path)
 
-  if _is_cast_excluded(path_str):
+  if _is_cast_excluded(path_str, extra_exclusions=extra_exclusions):
     # Keep LayerNorm/GroupNorm weights and biases in full precision
     target_dtype = jnp.float32
   else:
@@ -262,7 +265,7 @@ def create_random_sharded_transformer(mesh: Mesh, config: DiffusionConfig, wan_c
 
   Used for performance benchmarking (the GPU baseline also trains from a random init on mock data).
   """
-  wan_config = merge_transformer_config(WanModel, dict(config.transformer), wan_config)
+  wan_config = merge_component_config(WanModel, dict(config.transformer), wan_config)
   wan_config["dtype"] = config.transformer.activations_dtype
   wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
   abstract = nnx.eval_shape(lambda: WanModel(**wan_config, rngs=nnx.Rngs(seed)))
@@ -297,7 +300,7 @@ def create_sharded_logical_transformer(
 
   # 1. Load config and params from the restored (or in-memory converted) checkpoint.
   checkpoint_state, wan_config = _restored_component(restored_checkpoint, subfolder, WanModel)
-  wan_config = merge_transformer_config(WanModel, dict(config.transformer), wan_config)
+  wan_config = merge_component_config(WanModel, dict(config.transformer), wan_config)
   wan_config["dtype"] = config.transformer.activations_dtype
   wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
 
@@ -520,6 +523,7 @@ class WanPipeline(DiffusionPipeline):
     pass.
     """
     te_params, te_config = _restored_component(restored_checkpoint, "text_encoder", UMT5EncoderModel)
+    te_config = merge_component_config(UMT5EncoderModel, dict(config), te_config)
     dtype = jnp.dtype(config.text_encoder_dtype)
 
     def create_model(rngs: nnx.Rngs):
@@ -578,11 +582,11 @@ class WanPipeline(DiffusionPipeline):
     return nnx.merge(graphdef, nnx.from_flat_state(state), rest_of_state), num_bytes, time.perf_counter() - t_start
 
   @classmethod
-  def load_tokenizer(cls, config):
+  def load_tokenizer(cls, config, subfolder: str = "tokenizer"):
     """Load the text tokenizer."""
     tokenizer = AutoTokenizer.from_pretrained(
         config.pretrained_model_name_or_path,
-        subfolder="tokenizer",
+        subfolder=subfolder,
     )
     return tokenizer
 
@@ -599,11 +603,12 @@ class WanPipeline(DiffusionPipeline):
     The encoder runs in `image_encoder_dtype` (float32 by default, like the text encoder) at `Precision.HIGHEST`.
     """
     image_processor = CLIPImageProcessor.from_pretrained(
-        config.pretrained_model_name_or_path, subfolder="image_processor"
+        config.pipeline.pretrained_model_name_or_path,
+        subfolder=config.image_encoder.image_processor_subfolder,
     )
 
     ie_params, ie_config = _restored_component(restored_checkpoint, "image_encoder", CLIPVisionModel)
-    dtype = jnp.dtype(config.image_encoder_dtype)
+    dtype = jnp.dtype(config.image_encoder.image_encoder_dtype)
 
     def create_model(rngs: nnx.Rngs):
       return CLIPVisionModel(
@@ -696,14 +701,15 @@ class WanPipeline(DiffusionPipeline):
 
   @classmethod
   def load_scheduler(cls, config, restored_checkpoint):
-    """Build the UniPC scheduler and its state from the checkpoint's scheduler_config."""
-    if "scheduler_config" not in set(restored_checkpoint.keys()):
-      raise ValueError(
-          "Checkpoint has no `scheduler_config`. Re-run"
-          " checkpoint_conversion/to_maxtext_diffusers.py to convert all components."
-      )
+    """Build the UniPC scheduler and its state from YAML defaults merged with the checkpoint's scheduler_config."""
+    ckpt_cfg = (
+        dict(restored_checkpoint["scheduler_config"])
+        if restored_checkpoint is not None and "scheduler_config" in set(restored_checkpoint.keys())
+        else {}
+    )
+    sched_cfg = merge_component_config(FlaxUniPCMultistepScheduler, dict(config), ckpt_cfg)
     scheduler, scheduler_state = FlaxUniPCMultistepScheduler.from_config(
-        dict(restored_checkpoint["scheduler_config"]),
+        sched_cfg,
         flow_shift=config.flow_shift,  # 5.0 for 720p, 3.0 for 480p
         dtype=config.scheduler_dtype,
     )
@@ -1022,18 +1028,20 @@ class WanPipeline(DiffusionPipeline):
 
     if load_text_encoder:
       max_logging.log("Loading Tokenizer and Text Encoder")
-      components["tokenizer"] = cls.load_tokenizer(config=config.pipeline)
+      components["tokenizer"] = cls.load_tokenizer(
+          config=config.pipeline, subfolder=config.text_encoder.tokenizer_subfolder
+      )
       components["text_encoder"] = cls.load_text_encoder(
           mesh=mesh, rngs=rngs, config=config.text_encoder, restored_checkpoint=restored_checkpoint
       )
       # The model yml declares an image encoder (Wan 2.1 I2V: `image_encoder_class`); T2V ymls don't. A checkpoint
       # without `image_encoder_state` then fails in `_restored_component` instead of silently skipping the encoder.
-      if config.pipeline.image_encoder_class:
+      if config.image_encoder.image_encoder_class:
         max_logging.log("Loading Image Processor and Image Encoder")
         (
             components["image_processor"],
             components["image_encoder"],
-        ) = cls.load_image_encoder(mesh=mesh, rngs=rngs, config=config.pipeline, restored_checkpoint=restored_checkpoint)
+        ) = cls.load_image_encoder(mesh=mesh, rngs=rngs, config=config, restored_checkpoint=restored_checkpoint)
 
     if load_scheduler:
       components["scheduler"], components["scheduler_state"] = cls.load_scheduler(

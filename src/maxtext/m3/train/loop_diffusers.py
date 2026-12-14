@@ -81,7 +81,7 @@ from maxtext.m3.core.sharding import mesh_from_config
 from maxtext.m3.diffuser_pipelines.pipeline_utils import (
     Profiler,
     _to_int_path,
-    merge_transformer_config,
+    merge_component_config,
     profiler_enabled,
 )
 
@@ -438,7 +438,7 @@ def train_loop(config) -> float:
         f"per_device_batch_size={config.trainer.per_device_batch_size} gives a global batch of {batch}, which does "
         f"not split over the {batch_shards} shards of mesh axes {_BATCH_AXES}."
     )
-  kwargs = merge_transformer_config(transformer_cls, dict(config.transformer), transformer_config)
+  kwargs = merge_component_config(transformer_cls, dict(config.transformer), transformer_config)
   kwargs["dtype"] = config.transformer.activations_dtype
   kwargs["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
   kwargs["remat_policy"] = remat_policy(config.trainer.remat_policy)

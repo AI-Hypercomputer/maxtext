@@ -35,7 +35,8 @@ except ImportError:
   torch = None
 # pylint: enable=wrong-import-position
 
-# Tiny UMT5 (umt5-xxl: d_model 4096, 24 layers, 64 heads x 64, d_ff 10240, 32 buckets, max distance 128).
+# Intentionally tiny UMT5 config so CPU unit tests run in <1s instead of instantiating the full 22.7 GB UMT5-XXL
+# from `wan.yml` (d_model 4096, 24 layers, 64 heads x 64, d_ff 10240, 32 buckets, max distance 128).
 _CONFIG = {
     "vocab_size": 96,
     "d_model": 32,
@@ -46,6 +47,8 @@ _CONFIG = {
     "relative_attention_num_buckets": 8,
     "relative_attention_max_distance": 16,
     "layer_norm_epsilon": 1e-6,
+    "dense_act_fn": "gelu_new",
+    "is_gated_act": True,
 }
 
 

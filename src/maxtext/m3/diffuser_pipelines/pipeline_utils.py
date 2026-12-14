@@ -36,6 +36,51 @@ def load_conditioning_image(config) -> Image.Image | None:
   return load_image(config.image_path) if config.image_path else None
 
 
+def _read_wav_scipy(source) -> Tuple[np.ndarray, int]:
+  """Reads a `.wav` file or bytes buffer via `scipy.io.wavfile` (8/16/24/32-bit PCM and 32/64-bit float)."""
+  from scipy.io import wavfile  # pylint: disable=import-outside-toplevel
+
+  sr, data = wavfile.read(source)
+  if data.dtype == np.uint8:
+    data = (data.astype(np.float32) - 128.0) / 128.0
+  elif np.issubdtype(data.dtype, np.integer):
+    data = data.astype(np.float32) / float(-np.iinfo(data.dtype).min)
+  else:
+    data = data.astype(np.float32)
+  return data, sr
+
+
+_MAX_AUDIO_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+def load_conditioning_audio(config, sampling_rate: int = 16000) -> np.ndarray | None:
+  """Loads mono float32 WAV audio at `sampling_rate` Hz from `config.audio_path` (local path or URL), or None if empty."""
+  audio_path = config.audio_path
+  if not audio_path:
+    return None
+  import io  # pylint: disable=import-outside-toplevel
+  import math  # pylint: disable=import-outside-toplevel
+  import urllib.request  # pylint: disable=import-outside-toplevel
+  from scipy import signal  # pylint: disable=import-outside-toplevel
+
+  if audio_path.startswith(("http://", "https://")):
+    with urllib.request.urlopen(audio_path, timeout=60) as resp:
+      raw = resp.read(_MAX_AUDIO_DOWNLOAD_BYTES + 1)
+    if len(raw) > _MAX_AUDIO_DOWNLOAD_BYTES:
+      raise ValueError(f"Audio URL {audio_path!r} exceeds {_MAX_AUDIO_DOWNLOAD_BYTES} bytes.")
+    source = io.BytesIO(raw)
+  else:
+    source = audio_path
+  data, sr = _read_wav_scipy(source)
+
+  if data.ndim > 1:
+    data = np.mean(data, axis=-1)
+  if sr != sampling_rate:
+    gcd = math.gcd(int(sr), int(sampling_rate))
+    data = signal.resample_poly(data, int(sampling_rate) // gcd, int(sr) // gcd).astype(np.float32)
+  return np.asarray(data, dtype=np.float32)
+
+
 # --- Profiler ---
 def profiler_enabled(config):
   return bool(config.enable_profiler) and jax.process_index() == 0
@@ -170,7 +215,7 @@ def resolve_flash_block_sizes(config: dict):
   return fbs
 
 
-def merge_transformer_config(model_cls, yml_config: dict, checkpoint_config: dict) -> dict:
+def merge_component_config(model_cls, yml_config: dict, checkpoint_config: dict) -> dict:
   """Merges YAML and checkpoint configs for `model_cls`, with checkpoint values taking precedence.
 
   Logs a warning if any shared `model_cls.__init__` argument differs between YAML and checkpoint, and

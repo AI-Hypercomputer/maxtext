@@ -49,6 +49,14 @@ CONTEXT = "context"
 # inspection (`nnx.eval_shape`) -- and the drivers always pass a real `Sharding`.
 # ==============================================================================
 
+# Logical axis names shared across Wan transformers (`device.logical_axis_rules` in `wan.yml`).
+BATCH = "activation_batch"
+LENGTH = "activation_length"
+KV_LENGTH = "activation_kv_length"
+HEAD = "activation_heads"
+D_KV = "activation_kv"
+EMBED = "activation_embed"
+
 # Logical axis names of the transformer's attention q / kv ([batch, heads, length, head_dim], as the kernels see them).
 SELF_ATTN_HEAD = "activation_self_attn_heads"
 SELF_ATTN_Q_LENGTH = "activation_self_attn_q_length"
