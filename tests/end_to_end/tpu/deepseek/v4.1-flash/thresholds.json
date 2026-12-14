@@ -1,0 +1,57 @@
+{
+  "model_name": "deepseek4.1-flash",
+  "forward_logit_checker": {
+    "short_text_max_seq_len": 16,
+    "short_text_prompts": {
+      "description": "Scanned/unscanned short text prompts (seq_len <= 16): max KL <= 2e-7, last-token top-10 10/10",
+      "max_kl": 2e-07,
+      "last_token_top10_matches": 10
+    },
+    "long_text_prompts": {
+      "description": "Scanned/unscanned 462-token text prompt (seq_len > 16): max KL <= 0.0212, mean KL <= 1e-4, last-token top-10 10/10",
+      "max_kl": 0.0212,
+      "mean_kl": 0.0001,
+      "last_token_top10_matches": 10
+    },
+    "multimodal_cases": {
+      "L1": {
+        "max_kl": 0.025,
+        "mean_kl": 0.0002,
+        "top1_agreement": 0.99,
+        "last_token_top10_matches": 10
+      },
+      "L2": {
+        "max_kl": 0.025,
+        "mean_kl": 0.0002,
+        "top1_agreement": 0.99,
+        "last_token_top10_matches": 10
+      },
+      "L3": {
+        "max_kl": 0.025,
+        "mean_kl": 0.0002,
+        "top1_agreement": 0.99,
+        "last_token_top10_matches": 10
+      },
+      "L4": {
+        "max_kl": 0.05,
+        "mean_kl": 0.0005,
+        "top1_agreement": 0.985,
+        "last_token_top10_matches": 10
+      },
+      "mm_short_prompts": {
+        "description": "Multimodal forward short cases L1-L3 (<= 512 tokens, no indexer truncation): gated strictly on text_positions (token_types == -1); all_positions and image_positions are diagnostics",
+        "max_kl": 0.025,
+        "mean_kl": 0.0002,
+        "top1_agreement": 0.99,
+        "last_token_top10_matches": 10
+      },
+      "mm_long_prompts": {
+        "description": "Multimodal forward long case L4 (~900 tokens, 4 images, truncation on ratio-1 layers): gated strictly on text_positions (token_types == -1); all_positions and image_positions are diagnostics",
+        "max_kl": 0.05,
+        "mean_kl": 0.0005,
+        "top1_agreement": 0.985,
+        "last_token_top10_matches": 10
+      }
+    }
+  }
+}
