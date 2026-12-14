@@ -221,6 +221,9 @@ weight_sparsity_start_step: 50
 # use_qwix_quantization=True, and scan_layers=False. Weight-only sparsity masks weights on every forward pass;
 # weight_sparsity_start_step and weight_sparsity_update_step apply only to the fp8_full SparsityModule path.
 weight_sparsity_layers: ""
+# Optional per-submodule layer specs (mutually exclusive with weight_sparsity_layers) for hybrid MLP vs self-attention masks.
+weight_sparsity_mlp_layers: ""
+weight_sparsity_attn_layers: ""
 # Only apply weight-only sparsity to routed MoE expert kernels, not dense matmuls. Requires weight_sparsity_n/m,
 # quantization="", use_qwix_quantization=True, and num_experts > 1.
 weight_sparsity_experts_only: False
