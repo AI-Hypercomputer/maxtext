@@ -222,6 +222,7 @@ class ElasticConstantPaddedTest(parameterized.TestCase):
   )
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
+  @pytest.mark.scheduled_only
   def test_every_factoring_trains_the_same_logical_batch_hybrid(self, prefix, model_args):
     """Hybrid GDN, SWA, and KDA layers stay finite and match metrics across constant-GBS padded factorings."""
     if "use_tokamax_gdn=true" in model_args and not _HAS_TOKAMAX_GDN:
