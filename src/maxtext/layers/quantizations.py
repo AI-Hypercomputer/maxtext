@@ -173,13 +173,17 @@ def quantize_weight_per_channel(
   an `(E, in_dim // block_size, out_dim)` scale. Accepts a jax.ShapeDtypeStruct for shape inference.
 
   `weight_dtype` is float8_e4m3fn (moe_quant_dtype='fp8'), float4_e2m1fn ('fp4'), or an integer dtype (rounded).
-  4-bit dtypes compute the scale from the float32-upcast weight; FP8 keeps the weight's own dtype.
+  Float and 4-bit dtypes compute in the float32-upcast weight; int8 keeps the weight's own dtype.
 
-  float4_e2m1fn follows vllm-torchtpu's `quantize_to_native_fp4_kmajor` exactly, for byte parity
-  between the trainer's FP4 fake quantization, MaxText's rollout conversion and the vLLM rollout's own
-  on-load requantization: scale = absmax / 6 in float32 (0 for an all-zero channel or block), values
-  multiplied by the reciprocal scale (0 when the scale is 0), clipped and cast. FP8 and integer dtypes
-  keep dividing by a scale floored at 1e-12.
+  The float dtypes follow vllm-torchtpu's on-load requantization exactly, for byte parity between the
+  trainer's fake quantization, MaxText's rollout conversion and a vLLM rollout that requantizes the
+  same bf16 weights itself. Both use a float32 absmax scale that is 0 for an all-zero channel or block (and
+  for one whose scale would be subnormal, as on TPU, which flushes it), multiply the values by the reciprocal
+  scale (0 when the scale is 0), clip to the dtype's range and cast:
+  - float4_e2m1fn: `quantize_to_native_fp4_kmajor`, scale = absmax / 6.
+  - float8 (e4m3fn): `quantize_tensor`, scale = absmax * float32(1 / 448), a multiply by the
+    float32 reciprocal rather than a division.
+  Integer dtypes keep dividing by a scale floored at 1e-12, then round.
 
   Returns:
     (quantized weight in `weight_dtype`, float32 scale).
@@ -203,12 +207,20 @@ def quantize_weight_per_channel(
 
   is_int = jnp.issubdtype(dtype, jnp.integer)
   qmax = float(jnp.iinfo(dtype).max if is_int else jnp.finfo(dtype).max)
-  w_c = (w.astype(jnp.float32) if _is_4bit_dtype(dtype) else w).reshape(work_shape)
+  w_c = (w.astype(jnp.float32) if _is_4bit_dtype(dtype) or not is_int else w).reshape(work_shape)
   max_val = jnp.max(jnp.abs(w_c), axis=reduce_axes, keepdims=True)
-  if dtype == jnp.dtype(jnp.float4_e2m1fn):
+  if not is_int:
     # vLLM-torchtpu parity (see docstring): no floor, reciprocal multiply, zero scale for zero blocks.
-    scale = (max_val / qmax).astype(jnp.float32)
-    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+    if dtype == jnp.dtype(jnp.float4_e2m1fn):
+      scale = (max_val / qmax).astype(jnp.float32)
+    else:
+      scale = max_val * jnp.float32(1.0 / qmax)
+    # A tiny channel (0 < absmax < qmax * FLT_MIN) gets a subnormal scale. TPU XLA flushes it to 0, as in
+    # vllm-torchtpu; backends that keep float32 subnormals would overflow 1 / scale to inf (0 * inf = NaN), so
+    # treat such a scale as 0 everywhere. This is the same as `scale == 0` wherever subnormals are flushed.
+    is_zero = scale < jnp.finfo(jnp.float32).tiny
+    scale = jnp.where(is_zero, 0.0, scale)
+    scale_inv = jnp.where(is_zero, 0.0, 1.0 / jnp.where(is_zero, 1.0, scale))
     q_w = jnp.clip(w_c * scale_inv, -qmax, qmax).astype(dtype).reshape(w.shape)
     return q_w, scale.reshape(scale_shape)
   scale = jnp.maximum(max_val / qmax, 1e-12).astype(jnp.float32)

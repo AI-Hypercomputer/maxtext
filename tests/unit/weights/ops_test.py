@@ -159,7 +159,7 @@ class OpsSchemaAndParityTest(unittest.TestCase):
     rng = np.random.default_rng(11)
     w0 = (rng.standard_normal((3, 5, 8)) * 3.0).astype(ml_dtypes.bfloat16)
     w1 = (rng.standard_normal((3, 5, 8)) * 0.5).astype(ml_dtypes.bfloat16)
-    # Include an all-zero channel to exercise the 1e-12 scale floor.
+    # Include an all-zero channel: its scale and codes are exactly 0.
     w0[:, :, 0] = 0
     op_pos = [{"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn", "input_dtype": "bfloat16"}}]
     op_neg = [{"quantize_fp8": {"channel_axis": -1, "batch_axes": [-3], "fp8_dtype": "float8_e4m3fn"}}]
@@ -209,6 +209,22 @@ class OpsSchemaAndParityTest(unittest.TestCase):
       op = [{"quantize_fp8": {**base, key: name}}]
       with jax.enable_x64(False), self.assertRaisesRegex(ValueError, "jax_enable_x64", msg=f"{key}={name}"):
         ops.execute(op, jnp, (jnp.asarray(w),))
+
+  def test_quantize_fp8_tiny_channel_is_zero_on_numpy_and_jax(self):
+    # absmax 1e-36 is a normal float32, but absmax / 448 is subnormal: XLA flushes it to 0, and NumPy must too
+    # instead of overflowing its reciprocal to inf (NaN codes and a RuntimeWarning).
+    w = np.array([[[1e-36, 3.0], [-5e-37, -1.0]]], dtype=np.float32)
+    op = [{"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn"}}]
+    with np.errstate(over="raise", divide="raise", invalid="raise"):  # underflow to the subnormal scale is expected
+      q_np, s_np = ops.execute(op, np, (w,))
+    q_jax, s_jax = ops.execute(op, jnp, (jnp.asarray(w),))
+    np.testing.assert_array_equal(s_np[..., 0], 0.0)
+    np.testing.assert_array_equal(q_np[..., 0].astype(np.float32), 0.0)
+    np.testing.assert_array_equal(q_np.view(np.uint8), np.asarray(q_jax).view(np.uint8))
+    np.testing.assert_array_equal(s_np.view(np.uint32), np.asarray(s_jax).view(np.uint32))
+    q_ref, s_ref = quantize_weight_per_channel(jnp.asarray(w), channel_axis=2)
+    np.testing.assert_array_equal(q_np.view(np.uint8), np.asarray(q_ref).view(np.uint8))
+    np.testing.assert_array_equal(s_np.view(np.uint32), np.asarray(s_ref).view(np.uint32))
 
   def test_invert_round_trip_and_one_way_rejection(self):
     rng = np.random.default_rng(3)
