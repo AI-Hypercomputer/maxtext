@@ -3364,15 +3364,8 @@ class NNXDecoder(nnx.Module):
 
         # Block-boundary features for distillation: with unscanned layers, the decoder output of the layers in
         # distill_layer_indices (all layers if unset) is sown as "block_boundary_activations".
-        boundary_feature_layers = []
-        if cfg.distill_beta > 0.0:
-          boundary_feature_layers = list(
-              cfg.distill_layer_indices if cfg.distill_layer_indices is not None else range(cfg.num_decoder_layers)
-          )
-          for idx in boundary_feature_layers:
-            if not 0 <= idx < cfg.num_decoder_layers:
-              raise ValueError(f"distill_layer_indices entry {idx} is out of range for {cfg.num_decoder_layers} layers.")
-        boundary_features = {}
+        boundary_feature_layers = self._resolve_boundary_feature_layers()
+        boundary_features: dict[int, jax.Array] = {}
 
         for lyr in range(cfg.num_decoder_layers):
           if self.is_deepseek:
@@ -3508,13 +3501,7 @@ class NNXDecoder(nnx.Module):
           if lyr in boundary_feature_layers:
             boundary_features[lyr] = y
 
-        if boundary_feature_layers:
-          # [len(distill_layer_indices), batch, seq, emb], in distill_layer_indices order.
-          self.sow(
-              nnx.Intermediate,
-              "block_boundary_activations",
-              jnp.stack([boundary_features[idx] for idx in boundary_feature_layers], axis=0),
-          )
+        self._sow_boundary_features(boundary_feature_layers, boundary_features)
 
     assert isinstance(y, jax.Array)
 
@@ -4174,6 +4161,29 @@ class NNXDecoder(nnx.Module):
 
     return y
 
+  def _resolve_boundary_feature_layers(self) -> list[int]:
+    """Returns validated layer indices to sow as `block_boundary_activations`."""
+    cfg = self.config
+    if cfg.distill_beta <= 0.0:
+      return []
+    if cfg.distill_layer_indices is None:
+      return list(range(cfg.num_decoder_layers))
+    layers = list(cfg.distill_layer_indices)
+    for idx in layers:
+      if not 0 <= idx < cfg.num_decoder_layers:
+        raise ValueError(f"distill_layer_indices entry {idx} is out of range for {cfg.num_decoder_layers} layers.")
+    return layers
+
+  def _sow_boundary_features(self, boundary_feature_layers: list[int], boundary_features: dict[int, jax.Array]) -> None:
+    """Sows captured block-boundary activations stacked along axis 0."""
+    if boundary_feature_layers:
+      # [len(distill_layer_indices), batch, seq, emb], in distill_layer_indices order.
+      self.sow(
+          nnx.Intermediate,
+          "block_boundary_activations",
+          jnp.stack([boundary_features[idx] for idx in boundary_feature_layers], axis=0),
+      )
+
   def _apply_gemma4_small_layers(
       self,
       y,
@@ -4204,6 +4214,8 @@ class NNXDecoder(nnx.Module):
 
     policy = self.get_remat_policy()
     prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
+    boundary_feature_layers = self._resolve_boundary_feature_layers()
+    boundary_features: dict[int, jax.Array] = {}
     for lyr in range(cfg.num_decoder_layers):
       layer = getattr(self, f"layers_{lyr}")
       donor_idx = gemma4_small.kv_donor_layer_idx(lyr, layer_types, num_kv_shared)
@@ -4271,6 +4283,10 @@ class NNXDecoder(nnx.Module):
         )
       if kv_caches is not None and kv_cache is not None:
         kv_caches[cache_idx] = kv_cache
+      if lyr in boundary_feature_layers:
+        boundary_features[lyr] = y
+
+    self._sow_boundary_features(boundary_feature_layers, boundary_features)
 
     return y, kv_caches
 
