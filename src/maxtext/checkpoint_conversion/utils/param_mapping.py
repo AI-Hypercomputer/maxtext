@@ -6120,6 +6120,108 @@ class WAN2_2_S2V_HF_TO_MAXTEXT:
     return mapping, hooks
 
 
+class LINGBOT_VA_HF_TO_MAXTEXT:
+  """Parameter mapping and hooks for converting LingBot-VA (`robbyant/lingbot-va-base`) checkpoints to MaxText."""
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.lingbot_va.transformer_lingbot_va.LingBotVATransformer",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+      "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+  }
+  FP32_PARAM_KEYWORDS = ("norm", "condition_embedder", "scale_shift_table")
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hf_key}` for one component."""
+    return LINGBOT_VA_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
+    return LINGBOT_VA_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    """Storage dtype of a converted param: transformer -> `weights_dtype` except FP32_PARAM_KEYWORDS."""
+    if component != "transformer":
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in LINGBOT_VA_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    """Builds `(param_mapping, hook_fns)` for `component`."""
+    if component in ("vae", "text_encoder"):
+      return (
+          WAN2_1_HF_TO_MAXTEXT.param_mapping(component, hf_config, scan_layers),
+          WAN2_1_HF_TO_MAXTEXT.hook_fns(component, hf_config, scan_layers),
+      )
+    if component != "transformer":
+      raise ValueError(f"Unknown LingBot-VA component: {component}")
+    if scan_layers:
+      raise ValueError("LingBot-VA transformer does not support scan_layers=True.")
+
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return x.T
+
+    def add(maxtext_key, hf_key, hook=None):
+      mapping[maxtext_key] = hf_key
+      if hook is not None:
+        hooks[maxtext_key] = hook
+
+    block = []
+    for attn in ("attn1", "attn2"):
+      for mt, hf in (
+          ("query", "to_q"),
+          ("key", "to_k"),
+          ("value", "to_v"),
+          ("proj_attn", "to_out.0"),
+      ):
+        block += [
+            (f"{attn}-{mt}-kernel", f"{attn}.{hf}.weight", transpose),
+            (f"{attn}-{mt}-bias", f"{attn}.{hf}.bias", None),
+        ]
+      for norm in ("norm_q", "norm_k"):
+        block.append((f"{attn}-{norm}-scale", f"{attn}.{norm}.weight", None))
+    for mt, hf in (("ffn-act_fn-proj", "ffn.net.0.proj"), ("ffn-proj_out", "ffn.net.2")):
+      block += [(f"{mt}-kernel", f"{hf}.weight", transpose), (f"{mt}-bias", f"{hf}.bias", None)]
+    block += [
+        ("norm2-layer_norm-scale", "norm2.weight", None),
+        ("norm2-layer_norm-bias", "norm2.bias", None),
+        ("adaln_scale_shift_table", "scale_shift_table", None),
+    ]
+    num_layers = hf_config["num_layers"]
+    for i in range(num_layers):
+      for mt, hf, hook in block:
+        add(f"blocks-{i}-{mt}", f"blocks.{i}.{hf}", hook)
+
+    linears = [
+        ("patch_embedding_mlp", "patch_embedding_mlp"),
+        ("action_embedder", "action_embedder"),
+        ("proj_out", "proj_out"),
+        ("action_proj_out", "action_proj_out"),
+    ]
+    for prefix in ("condition_embedder", "condition_embedder_action"):
+      linears += [
+          (f"{prefix}-time_embedder-linear_1", f"{prefix}.time_embedder.linear_1"),
+          (f"{prefix}-time_embedder-linear_2", f"{prefix}.time_embedder.linear_2"),
+          (f"{prefix}-time_proj", f"{prefix}.time_proj"),
+      ]
+    # Upstream never calls `condition_embedder_action.text_embedder`, so only map `condition_embedder.text_embedder`.
+    linears += [
+        ("condition_embedder-text_embedder-linear_1", "condition_embedder.text_embedder.linear_1"),
+        ("condition_embedder-text_embedder-linear_2", "condition_embedder.text_embedder.linear_2"),
+    ]
+    for mt, hf in linears:
+      add(f"{mt}-kernel", f"{hf}.weight", transpose)
+      add(f"{mt}-bias", f"{hf}.bias")
+    add("scale_shift_table", "scale_shift_table")
+    return mapping, hooks
+
+
 def _qwen3_8_flash_next_hf_config_dict(config):
   """Returns the HF config as a dict, accepting a `PreTrainedConfig` (e.g. `HF_MODEL_CONFIGS[...]`) or a dict."""
   if hasattr(config, "to_dict"):
@@ -7421,4 +7523,5 @@ DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2-s2v": WAN2_2_S2V_HF_TO_MAXTEXT,
+    "lingbot-va": LINGBOT_VA_HF_TO_MAXTEXT,
 }

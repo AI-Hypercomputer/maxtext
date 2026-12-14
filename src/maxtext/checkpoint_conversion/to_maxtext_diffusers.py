@@ -43,6 +43,7 @@ from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MA
 from maxtext.checkpoint_conversion.utils.utils import (
     PthReader,
     apply_hook_fns,
+    has_checkpoint_files,
     print_peak_memory,
     print_ram_usage,
     resolve_weight_norm_alias,
@@ -384,15 +385,28 @@ def _hf_cache_dir() -> str:
   return os.environ.get("CACHE_DIR", os.path.join(os.environ.get("HF_HOME", "/dev/shm/hf_cache"), "maxdiffusion"))
 
 
-def model_index_components(repo_dir: str) -> set[str]:
-  """Components a diffusers repo ships, from its model_index.json.
+def model_index_components(repo_dir: str, known_components=None) -> set[str]:
+  """Components a diffusers repo ships, from its model_index.json (or weight-bearing subdirs if absent).
 
   Entries look like `"vae": ["diffusers", "AutoencoderKLWan"]`; an optional component that is absent is either
   missing or `[null, null]` (e.g. `transformer_2` in Wan 2.2 TI2V 5B). Scalar entries are pipeline settings.
+  Repos without `model_index.json` (e.g. `robbyant/lingbot-va-base`) fall back to subdirectories containing
+  checkpoint weight files, optionally filtered to `known_components`.
   """
-  with open(os.path.join(repo_dir, "model_index.json"), "r", encoding="utf-8") as f:
-    index = json.load(f)
-  return {name for name, entry in index.items() if isinstance(entry, list) and entry[0] is not None}
+  index_path = os.path.join(repo_dir, "model_index.json")
+  if os.path.isfile(index_path):
+    with open(index_path, "r", encoding="utf-8") as f:
+      index = json.load(f)
+    return {name for name, entry in index.items() if isinstance(entry, list) and entry[0] is not None}
+  allowed = set(known_components) if known_components is not None else None
+  found = set()
+  for name in os.listdir(repo_dir):
+    if allowed is not None and name not in allowed:
+      continue
+    subdir = os.path.join(repo_dir, name)
+    if os.path.isdir(subdir) and has_checkpoint_files(subdir):
+      found.add(name)
+  return found
 
 
 # Runtime-only fields on DiffusionConfig sub-configs are not checkpoint architecture metadata (and may hold
@@ -469,7 +483,14 @@ def convert_diffusers_states(config) -> dict:
       )
       outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
   else:
-    raise FileNotFoundError(f"No model_index.json found in {repo_dir} and no NATIVE_COMPONENT_LAYOUT defined.")
+    listed = model_index_components(repo_dir, known_components=mapping_cls.COMPONENTS)
+    if not listed:
+      raise FileNotFoundError(f"No model_index.json found in {repo_dir} and no NATIVE_COMPONENT_LAYOUT defined.")
+    for component in mapping_cls.COMPONENTS:
+      if component not in listed:
+        continue
+      state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
+      outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
   for component, config_file in _CONFIG_ONLY_COMPONENTS.items():
     config_path = os.path.join(repo_dir, component, config_file)
     if os.path.isfile(config_path):
