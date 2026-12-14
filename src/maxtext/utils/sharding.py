@@ -477,6 +477,11 @@ def with_axis_on_dim(axis_names, axis, dim):
   return axes
 
 
+# `nnx.Variable` metadata key: when true, `get_nnx_var_named_sharding_with_scan_axis` drops the mesh axes that do not
+# divide the variable's shape (`adjust_pspec_for_indivisible_shapes`) instead of failing with an `IndivisibleError`.
+DROP_INDIVISIBLE_SHARDING_AXES = "drop_indivisible_sharding_axes"
+
+
 def adjust_pspec_for_indivisible_shapes(spec: P, shape: tuple[int, ...], mesh) -> P:
   """Removes physical mesh axes from spec where array dimension is not divisible by the mesh axis size."""
   if spec is None or mesh is None or not shape:
@@ -564,6 +569,15 @@ def get_nnx_var_named_sharding_with_scan_axis(v: nnx.Variable, mesh) -> nnx.Vari
         orig_len = 0
       if 0 < orig_len < len(pspec):
         pspec = P(*pspec[:orig_len])
+
+  if metadata.get(DROP_INDIVISIBLE_SHARDING_AXES) and pspec is not None and mesh is not None:
+    adjusted_pspec = adjust_pspec_for_indivisible_shapes(pspec, tuple(val.shape), mesh)
+    if adjusted_pspec != pspec:
+      max_logging.log(
+          f"Sharding {pspec} does not divide a variable of shape {tuple(val.shape)} on mesh {dict(mesh.shape)}; using"
+          f" {adjusted_pspec} instead."
+      )
+      pspec = adjusted_pspec
 
   # pyrefly: ignore[bad-argument-type]
   return v.replace(NamedSharding(mesh, pspec))

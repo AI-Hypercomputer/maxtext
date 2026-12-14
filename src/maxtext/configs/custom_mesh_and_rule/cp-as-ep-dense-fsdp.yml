@@ -100,6 +100,7 @@ logical_axis_rules: [
                       ['embed_attn', ['fsdp']],
                       # GatedDeltaNet projections (models/qwen3.py) stay sharded as in cp-as-ep.
                       ['embed_gdn', ['fsdp', 'context', 'expert']],
+                      ['engram_vocab', ['fsdp', 'context', 'expert']],
                       # The dense weights' gradients are reduce-scattered over every token axis, as in cp-as-ep, then
                       # gathered over the axes the weights are replicated on (linears.route_dense_weight_grad).
                       ['embed_grad', ['fsdp', 'context', 'expert']],

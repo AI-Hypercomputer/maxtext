@@ -17,14 +17,17 @@
 The parity tests against the plain-PyTorch reference are in deepseek_v41_vs_reference_test.py.
 """
 
+import os
 import sys
 import unittest
+from unittest import mock
 
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
+import yaml
 
 from maxtext.checkpoint_conversion.utils import hf_streaming_load
 from maxtext.checkpoint_conversion.utils import param_mapping
@@ -34,6 +37,8 @@ from maxtext.layers import attention_deepseek41
 from maxtext.layers import engram_deepseek41
 from maxtext.layers import moe
 from maxtext.models import deepseek41
+from maxtext.utils import globals as maxtext_globals
+from maxtext.utils import sharding
 
 _FP4_E2M1 = np.array(param_mapping._FP4_E2M1_VALUES, np.float32)  # pylint: disable=protected-access
 
@@ -552,6 +557,210 @@ class RotaryAndCandidateBlockTest(unittest.TestCase):
     self.assertEqual(selected.shape, (2, 16, 16))
     self.assertEqual(selected.dtype, jnp.bool_)
     np.testing.assert_array_equal(np.asarray(selected[:, -1]).sum(axis=-1), np.array([8, 8]))
+
+
+class EngramVocabShardingTest(unittest.TestCase):
+  """Ensures DeepSeek-V4.1's 196B Engram tables (`engram_vocab`) stay sharded over all chip axes."""
+
+  _REQUIRED_MESH_AXES = (
+      "fsdp",
+      "fsdp_transpose",
+      "context",
+      "context_usp_ulysses",
+      "context_autoregressive",
+      "tensor",
+      "tensor_sequence",
+      "expert",
+      "autoregressive",
+      "attn_dp",
+      "model",
+      "attn_dp_expert",
+      "dcp",
+      "pcp",
+  )
+
+  @staticmethod
+  def _rules_for(rules, logical_axis):
+    return [
+        (mesh_axes,) if isinstance(mesh_axes, str) else tuple(mesh_axes)
+        for name, mesh_axes in rules
+        if name == logical_axis
+    ]
+
+  def _assert_engram_vocab_rules_valid(self, rules, mesh_axes, source_name):
+    """Verify engram_vocab rules cover required chip axes in mesh_axes order."""
+    engram_rules = self._rules_for(rules, "engram_vocab")
+    self.assertTrue(engram_rules, f"Missing engram_vocab rule in {source_name}")
+    mesh_axes_list = list(mesh_axes)
+    mesh_axes_set = set(mesh_axes_list)
+    for axes in engram_rules:
+      self.assertTrue(axes, f"Empty engram_vocab rule in {source_name}")
+      self.assertTrue(set(axes).issubset(mesh_axes_set), f"{axes} not in {mesh_axes_list} for {source_name}")
+      self.assertEqual(len(axes), len(set(axes)), f"Duplicate axes in engram_vocab for {source_name}: {axes}")
+      for required in self._REQUIRED_MESH_AXES:
+        if required in mesh_axes_set:
+          self.assertIn(required, axes, f"engram_vocab omits {required!r} in {source_name}")
+      indices = [mesh_axes_list.index(ax) for ax in axes]
+      self.assertEqual(
+          indices,
+          sorted(indices),
+          f"engram_vocab {axes} does not preserve mesh_axes order {mesh_axes_list} in {source_name}",
+      )
+
+  def test_engram_param_uses_engram_vocab_axis(self):
+    from flax import nnx  # pylint: disable=import-outside-toplevel
+
+    cfg = _flash_config(
+        "deepseek4.1-flash-mini",
+        override_model_config=True,
+        base_emb_dim=64,
+        ds41_engram_head_dim=16,
+        ds41_engram_n_heads=2,
+        ds41_engram_max_ngram_size=3,
+    )
+    engram = engram_deepseek41.DeepSeek41Engram(cfg, num_embeddings=1024, rngs=nnx.Rngs(0))
+    self.assertEqual(engram.embed.get_metadata().get("out_sharding"), ("engram_vocab", None))
+    self.assertTrue(engram.embed.get_metadata().get(sharding.DROP_INDIVISIBLE_SHARDING_AXES))
+
+  def test_engram_rows_not_divisible_by_shard_count_drop_axes(self):
+    from flax import nnx  # pylint: disable=import-outside-toplevel
+    from flax.linen import partitioning as nn_partitioning  # pylint: disable=import-outside-toplevel
+
+    with open(
+        os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule", "ep-as-dp.yml"), "r", encoding="utf-8"
+    ) as f:
+      data = yaml.safe_load(f)
+    mesh_axes = tuple(data["mesh_axes"])
+    full_rows = engram_deepseek41.padded_engram_rows(384006168)  # deepseek4.1-flash layer 1: 375007 * 1024 rows
+    self.assertEqual((full_rows % 1024, full_rows % 2048), (0, 1024))
+    cases = [
+        # (rows, active mesh axes, drop flag, expected row sharding)
+        (full_rows, {"fsdp": 128, "expert": 8}, True, ("fsdp", "expert")),  # 1024-way divides the rows
+        (full_rows, {"fsdp": 256, "expert": 8}, True, "fsdp"),  # 2048-way does not: keeps the 256-way fsdp split
+        (full_rows, {"fsdp": 256, "expert": 8}, False, ("fsdp", "expert")),  # other variables are left as they were
+        (full_rows, {"fsdp": 2048}, True, None),
+    ]
+    for rows, active_axes, drop, expected_row_axis in cases:
+      with self.subTest(active_axes=active_axes, drop=drop):
+        mesh = jax.sharding.AbstractMesh(tuple(active_axes.get(a, 1) for a in mesh_axes), mesh_axes)
+        metadata = {sharding.DROP_INDIVISIBLE_SHARDING_AXES: True} if drop else {}
+        variable = nnx.Param(
+            jax.ShapeDtypeStruct((rows, 256), jnp.float32), out_sharding=("engram_vocab", None), **metadata
+        )
+        with nn_partitioning.axis_rules(data["logical_axis_rules"]):
+          named_sharding = sharding.get_nnx_var_named_sharding_with_scan_axis(variable, mesh).get_value()
+        self.assertEqual(named_sharding.spec, jax.sharding.PartitionSpec(expected_row_axis, None))
+
+  def test_engram_vocab_defined_and_valid_across_all_rule_sets(self):
+    base_cfg = _flash_config("deepseek4.1-flash")
+    self._assert_engram_vocab_rules_valid(
+        types.DEFAULT_LOGICAL_AXIS_RULES, types.DEFAULT_MESH_AXES, "types.DEFAULT_LOGICAL_AXIS_RULES"
+    )
+    self._assert_engram_vocab_rules_valid(base_cfg.logical_axis_rules, base_cfg.mesh_axes, "base.yml")
+    self.assertEqual(
+        self._rules_for(base_cfg.logical_axis_rules, "engram_vocab"),
+        self._rules_for(types.DEFAULT_LOGICAL_AXIS_RULES, "engram_vocab"),
+    )
+
+    custom_dir = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    yaml_files = [os.path.join(custom_dir, f) for f in sorted(os.listdir(custom_dir)) if f.endswith(".yml")]
+    yaml_files.extend(
+        [
+            os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "post_train", "rl.yml"),
+            os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "post_train", "rl_mt_jt.yml"),
+            os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "inference", "inference.yml"),
+            os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml"),
+        ]
+    )
+    self.assertTrue(yaml_files)
+    for path in yaml_files:
+      rel = os.path.relpath(path, maxtext_globals.MAXTEXT_CONFIGS_DIR)
+      with self.subTest(config=rel):
+        with open(path, "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f)
+        self._assert_engram_vocab_rules_valid(
+            data.get("logical_axis_rules", []), data.get("mesh_axes", base_cfg.mesh_axes), rel
+        )
+
+  def test_engram_vocab_resolves_across_expert_and_context_under_custom_rules(self):
+    custom_dir = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    base_mesh_axes = tuple(_flash_config("deepseek4.1-flash").mesh_axes)
+    cases = [
+        ("ep-as-dp", {"fsdp": 4, "expert": 2}, ("fsdp", "expert")),
+        ("ep-as-dp", {"fsdp": 2, "fsdp_transpose": 2, "expert": 2}, ("fsdp", "fsdp_transpose", "expert")),
+        ("fsdp-as-dp-for-attn", {"fsdp": 4, "expert": 2}, ("fsdp", "expert")),
+        ("fsdp-as-dp-for-attn-rf", {"fsdp": 4, "expert": 2}, ("fsdp", "expert")),
+        ("cp-as-ep-dense-fsdp", {"fsdp": 2, "context": 2, "expert": 2}, ("fsdp", "context", "expert")),
+        ("pipeline-large-moe", {"fsdp": 2, "tensor": 2, "expert": 2}, ("fsdp", "tensor", "expert")),
+        ("tp-as-ep", {"fsdp": 2, "tensor": 2, "expert": 2}, ("fsdp", "tensor", "expert")),
+        ("pure-fsdp", {"fsdp": 8}, "fsdp"),
+    ]
+    for rule_name, active_axes, expected_row_axis in cases:
+      with self.subTest(rule_name=rule_name, active_axes=active_axes):
+        with open(os.path.join(custom_dir, f"{rule_name}.yml"), "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f)
+        mesh_axes = tuple(data.get("mesh_axes", base_mesh_axes))
+        mesh_shape = tuple(active_axes.get(a, 1) for a in mesh_axes)
+        mesh = jax.sharding.AbstractMesh(mesh_shape, mesh_axes)
+        pspec = sharding.logical_to_mesh_axes(("engram_vocab", None), mesh, data["logical_axis_rules"])
+        self.assertEqual(pspec, jax.sharding.PartitionSpec(expected_row_axis, None))
+
+    # End-to-end pyconfig wiring for custom_mesh_and_rule and base_config-inheriting configs.
+    mock_devices = [mock.MagicMock(slice_index=0) for _ in range(8)]
+    with mock.patch("jax.devices", return_value=mock_devices):
+      ep_as_dp_cfg = _flash_config(
+          "deepseek4.1-flash",
+          custom_mesh_and_rule="ep-as-dp",
+          ici_fsdp_parallelism=-1,
+          ici_expert_parallelism=2,
+      )
+    ep_as_dp_axes = tuple(ep_as_dp_cfg.mesh_axes)
+    ep_as_dp_active = {"fsdp": 4, "expert": 2}
+    ep_as_dp_mesh = jax.sharding.AbstractMesh(tuple(ep_as_dp_active.get(a, 1) for a in ep_as_dp_axes), ep_as_dp_axes)
+    self.assertEqual(
+        sharding.logical_to_mesh_axes(("engram_vocab", None), ep_as_dp_mesh, ep_as_dp_cfg.logical_axis_rules),
+        jax.sharding.PartitionSpec(("fsdp", "expert"), None),
+    )
+
+    for rel_path in (os.path.join("post_train", "rl_mt_jt.yml"), os.path.join("inference", "inference.yml")):
+      with self.subTest(config=rel_path):
+        cfg_path = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, rel_path)
+        with mock.patch("jax.devices", return_value=mock_devices):
+          cfg = pyconfig.initialize(
+              [sys.argv[0], cfg_path],
+              run_name="deepseek41_config_test",
+              enable_checkpointing=False,
+              skip_jax_distributed_system=True,
+              model_name="deepseek4.1-flash",
+              ici_fsdp_parallelism=-1,
+              ici_expert_parallelism=2,
+          )
+        axes = tuple(cfg.mesh_axes)
+        active = {"fsdp": 2, "context": 2, "context_autoregressive": 2, "tensor": 2, "expert": 2, "autoregressive": 2}
+        mesh = jax.sharding.AbstractMesh(tuple(active.get(a, 1) for a in axes), axes)
+        self.assertEqual(
+            sharding.logical_to_mesh_axes(("engram_vocab", None), mesh, cfg.logical_axis_rules),
+            jax.sharding.PartitionSpec(
+                ("fsdp", "context", "context_autoregressive", "tensor", "expert", "autoregressive"), None
+            ),
+        )
+
+    with open(os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml"), "r", encoding="utf-8") as f:
+      vllm_data = yaml.safe_load(f)
+    vllm_axes = tuple(vllm_data["mesh_axes"])
+    for vllm_active, expected_row in (
+        ({"model": 2, "expert": 2, "attn_dp_expert": 2}, ("model", "expert", "attn_dp_expert")),
+        (
+            {"attn_dp": 2, "model": 2, "expert": 2, "attn_dp_expert": 2, "dcp": 2, "pcp": 2},
+            ("attn_dp", "model", "expert", "attn_dp_expert", "dcp", "pcp"),
+        ),
+    ):
+      with self.subTest(vllm_active=vllm_active):
+        vllm_mesh = jax.sharding.AbstractMesh(tuple(vllm_active.get(a, 1) for a in vllm_axes), vllm_axes)
+        self.assertEqual(
+            sharding.logical_to_mesh_axes(("engram_vocab", None), vllm_mesh, vllm_data["logical_axis_rules"]),
+            jax.sharding.PartitionSpec(expected_row, None),
+        )
 
 
 if __name__ == "__main__":

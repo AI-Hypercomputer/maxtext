@@ -40,6 +40,7 @@ from maxtext.common.common_types import Array, Config
 from maxtext.layers import deepseek41_quant
 from maxtext.layers.initializers import nd_dense_init, NdInitializer
 from maxtext.layers.linears import DenseGeneral
+from maxtext.utils import sharding
 
 
 def build_compressed_token_map(tokenizer) -> tuple[np.ndarray, int]:
@@ -234,7 +235,8 @@ class DeepSeek41NgramHasher:
 
 
 # The engram tables are sharded by rows over every chip; their (prime-sum) row counts are padded to a multiple of
-# this so any power-of-two chip count up to it divides them. Hash ids never reach the padding rows.
+# this so any power-of-two chip count up to it divides them. Hash ids never reach the padding rows. Past that count
+# the table drops the mesh axes that no longer divide its rows (see `DeepSeek41Engram.embed`).
 ENGRAM_ROW_PADDING = 1024
 
 
@@ -265,8 +267,12 @@ class DeepSeek41Engram(nnx.Module):
     self.embed = nnx.Param(
         jnp.zeros((padded_engram_rows(num_embeddings), self.head_dim), dtype=config.weight_dtype),
         # Rows over every chip (as upstream's ParallelEngramEmbedding): the lookup is a masked local gather plus a
-        # reduction, and loading never moves the ~100 GB tables across chips.
-        out_sharding=("embed", None),
+        # reduction, and loading never moves the ~100 GB tables across chips. Uses `engram_vocab` rather than `embed` so
+        # custom rules that exclude `expert`/`context` from dense weights (e.g. `ep-as-dp`, `cp-as-ep-dense-fsdp`) still
+        # shard the 196B Engram tables across all devices. When the `engram_vocab` shard count does not divide the rows
+        # (more than `ENGRAM_ROW_PADDING` chips), the trailing mesh axes that do not fit are dropped rather than failing.
+        out_sharding=("engram_vocab", None),
+        **{sharding.DROP_INDIVISIBLE_SHARDING_AXES: True},
     )
     self.wkv = DenseGeneral(
         in_features_shape=self.n_hash_cols * self.head_dim,

@@ -80,4 +80,5 @@ logical_axis_rules: [
                       ['embed_attn', ['fsdp', 'expert']],
                       # Placed after embed_attn so o_b_proj ('o_lora_up_proj', 'embed_attn') keeps expert sharding.
                       ['o_lora_up_proj', ['fsdp']],
+                      ['engram_vocab', ['fsdp', 'expert']],
                   ]
