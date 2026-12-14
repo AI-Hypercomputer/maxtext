@@ -1321,11 +1321,13 @@ def calculate_tiling(
   rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
 
   # When using bf16 for lhs and rhs, 128 is the largest tile_m value that is
-  # safe for 64 MiB VMEM or 1x FP8/BF16 devices. Raise to 256 when a core has
-  # both >= 128 MiB VMEM and higher native FP8 throughput than BF16, provided
-  # dims.size_m is large enough to fill the scaled tile so raw min(tile_m,
-  # dims.size_m) clamping never introduces unaligned sub-256 tiles (e.g.
-  # size_m=200 failing 3D lhs sublane or 3D out even-tile_m checks).
+  # safe for 64 MiB VMEM or 1x FP8/BF16 devices. Raise the base tile height to
+  # 256 when a core has both >= 128 MiB VMEM and higher native FP8 throughput
+  # than BF16 (capping candidate_tile_m at 256 so fp8 x bf16 matches upstream
+  # Tokamax rather than scaling to 512), provided dims.size_m is large enough
+  # to fill the scaled tile so raw min(tile_m, dims.size_m) clamping never
+  # introduces unaligned sub-256 tiles (e.g. size_m=200 failing 3D lhs sublane
+  # or 3D out even-tile_m checks).
   tpu_info = pltpu.get_tpu_info()
   vmem_bytes = getattr(tpu_info, "vmem_capacity_bytes", 0)
   fp8_ops = getattr(tpu_info, "fp8_ops_per_second", 0)
@@ -1340,7 +1342,7 @@ def calculate_tiling(
   lhs_mod = min(pl.cdiv(16, lhs_bits), 2)
   rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
   base_tile_m = 128 * lhs_mod // rhs_mod
-  candidate_tile_m = 256 * lhs_mod // rhs_mod
+  candidate_tile_m = min(256 * lhs_mod // rhs_mod, 256)
   tile_m = candidate_tile_m if (use_large_tile_m and dims.size_m >= candidate_tile_m) else base_tile_m
   tile_m = min(tile_m, dims.size_m)
 
