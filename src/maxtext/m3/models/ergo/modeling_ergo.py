@@ -16,15 +16,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
 import json
 import math
 import os
+import struct
 from typing import Any
 
+from flax import nnx
+import jax
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from maxtext.m3.core import remat as m3_core_remat
+from maxtext.m3.core import sharding as m3_sharding
 
 _ERGO_DEFAULT_ROUTED_SCALING = math.sqrt(8.0)
 _DTYPE_ALIASES: dict[str, Any] = {
@@ -36,6 +41,20 @@ _DTYPE_ALIASES: dict[str, Any] = {
     "fp64": jnp.float64,
     "f64": jnp.float64,
 }
+
+
+def _two_pi_chunks() -> tuple[float, float, float, float]:
+  """Splits `2*pi` into 4 exact float32 chunks (`3x` 12-bit hi + remainder)."""
+  rem, chunks = 2.0 * math.pi, []
+  for mask in (0xFFFFF000, 0xFFFFF000, 0xFFFFF000, 0xFFFFFFFF):
+    c = struct.unpack("<f", struct.pack("<I", struct.unpack("<I", struct.pack("<f", rem))[0] & mask))[0]
+    chunks.append(c)
+    rem -= c
+  return (chunks[0], chunks[1], chunks[2], chunks[3])
+
+
+_TWO_PI_CHUNKS = _two_pi_chunks()
+_INV_TWO_PI = 1.0 / (2.0 * math.pi)
 
 
 def _resolve_jnp_dtype(dt: Any) -> jnp.dtype:
@@ -52,6 +71,47 @@ def _resolve_jnp_dtype(dt: Any) -> jnp.dtype:
     return jnp.dtype(target)
   except (TypeError, ValueError) as exc:
     raise ValueError(f"Unsupported dtype: {raw!r}") from exc
+
+
+def _promoted_fp32_dtype(dt: Any) -> jnp.dtype:
+  """Promotes bfloat16/float32 to float32 while preserving float64 when x64 is enabled."""
+  return jnp.promote_types(jnp.dtype(dt), jnp.float32)
+
+
+def _split_f32(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Splits a `float32` array into exact 12-bit `hi` and residual `lo` without XLA folding."""
+  hi = jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(x, jnp.uint32) & jnp.uint32(0xFFFFF000), jnp.float32)
+  return hi, x - hi
+
+
+def _two_prod_f32(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Computes error-free `float32` product `(p, err)` such that `a * b == p + err`."""
+  p = a * b
+  a_hi, a_lo = _split_f32(a)
+  b_hi, b_lo = _split_f32(b)
+  return p, ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+
+
+def _safe_act_axes(
+    sharding: m3_sharding.Sharding, axes: Sequence[str | None], shape: Sequence[int]
+) -> tuple[str | None, ...]:
+  """Relaxes unaligned activation axes to `None` under an ambient mesh."""
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or len(axes) != len(shape):
+    return tuple(axes)
+  m3_sharding.ambient_mesh_is_explicit()
+  out: list[str | None] = []
+  for dim, ax in zip(shape, axes):
+    mapped = None if ax is None else sharding.map_axis(ax, "", m3_sharding.TensorType.ACTIVATION)
+    names = (mapped,) if isinstance(mapped, str) else tuple(mapped or ())
+    shards = math.prod(int(mesh.shape.get(n, 1)) for n in names)
+    out.append(None if (ax is None or (shards > 1 and int(dim) % shards != 0)) else ax)
+  return tuple(out)
+
+
+def _relu2(x: jax.Array) -> jax.Array:
+  """Squared ReLU activation matching reference `ACT2FN[relu2]`."""
+  return jnp.square(jax.nn.relu(x))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,3 +357,160 @@ class ErgoConfig:
       with open(cfg_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     return cls.from_config(raw, **overrides)
+
+
+class ErgoRMSNorm(nnx.Module):
+  """RMSNorm with direct weight multiplication (`no +1 offset`) and fp32/fp64 variance math."""
+
+  def __init__(
+      self,
+      hidden_size: int,
+      *,
+      eps: float = 1e-12,
+      param_dtype: Any = jnp.float32,
+      sharding: m3_sharding.Sharding | None = None,
+      tensor_name: str = "norm",
+  ):
+    self.hidden_size = hidden_size
+    self.eps = eps
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    meta = m3_sharding.param_metadata(self.sharding, tensor_name, ("norm",))
+    self.weight = nnx.Param(jnp.ones((hidden_size,), dtype=_resolve_jnp_dtype(param_dtype)), **meta)
+
+  def __call__(self, hidden_states: jax.Array) -> jax.Array:
+    acc_dt = jnp.promote_types(jnp.dtype(hidden_states.dtype), jnp.float32)
+    x = hidden_states.astype(acc_dt)
+    w = self.weight[...].astype(acc_dt)
+    inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(x), axis=-1, keepdims=True) + jnp.asarray(self.eps, dtype=acc_dt))
+    return (x * inv_rms * w).astype(hidden_states.dtype)
+
+
+class ErgoResidualGate(nnx.Module):
+  """Norm-preserving branch/residual mixer (zero init); returns promoted (`float32`/`float64`) dtype matching HF."""
+
+  def __init__(
+      self,
+      hidden_size: int,
+      *,
+      param_dtype: Any = jnp.float32,
+      sharding: m3_sharding.Sharding | None = None,
+      tensor_name: str = "residual_gate",
+  ):
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    meta = m3_sharding.param_metadata(self.sharding, tensor_name, ("norm",))
+    self.weight = nnx.Param(jnp.zeros((hidden_size,), dtype=_resolve_jnp_dtype(param_dtype)), **meta)
+
+  def __call__(self, hidden_states: jax.Array, residual: jax.Array) -> jax.Array:
+    acc_dt = _promoted_fp32_dtype(hidden_states.dtype)
+    w = self.weight[...].astype(acc_dt)
+    branch_gate = jax.nn.sigmoid(w)
+    residual_gate = jnp.sqrt(1.0 + branch_gate) * jnp.exp(-0.5 * jax.nn.softplus(w))
+    return branch_gate * hidden_states.astype(acc_dt) + residual_gate * residual.astype(acc_dt)
+
+
+def compute_ergo_inv_freq(head_dim: int, rope_theta: float, *, dtype: Any = jnp.float32) -> jax.Array:
+  """Computes Ergo RoPE inverse frequencies in `dtype` (strictly `float32` in production)."""
+  dt = _resolve_jnp_dtype(dtype)
+  if dt == jnp.float32 or not jax.config.jax_enable_x64:
+    # Host binary32 powf avoids TPU XLA's exp2(e * log2(theta)) ULP drift at 1M context.
+    def _f32(x: float) -> float:
+      return struct.unpack("!f", struct.pack("!f", x))[0]
+
+    d32, t32 = _f32(float(head_dim)), _f32(float(rope_theta))
+    vals = [_f32(1.0 / _f32(math.pow(t32, _f32(float(i) / d32)))) for i in range(0, head_dim, 2)]
+    return jnp.asarray(vals, dtype=dt)
+  return 1.0 / (  # jmp-waiver: ROPE_INV_FREQ_LOW_PRECISION
+      jnp.asarray(rope_theta, dtype=dt) ** (jnp.arange(0, head_dim, 2, dtype=dt) / jnp.asarray(head_dim, dtype=dt))
+  )
+
+
+def compute_ergo_rope_tables(positions: jax.Array, inv_freq: jax.Array, out_dtype: Any) -> tuple[jax.Array, jax.Array]:
+  """Computes interleaved RoPE cos/sin tables with x64-independent 1M-context accuracy."""
+  out_dt = _resolve_jnp_dtype(out_dtype)
+  if jax.config.jax_enable_x64 and out_dt == jnp.float64:
+    freqs = positions[..., None].astype(jnp.float64) * inv_freq.astype(jnp.float64)
+  else:
+    # Dekker TwoProd + 4-term 12-bit Cody-Waite mod 2*pi matches HF float64 angles without x64.
+    c1, c2, c3, c4 = (jnp.float32(c) for c in _TWO_PI_CHUNKS)
+    p_hi, p_lo = _two_prod_f32(positions[..., None].astype(jnp.float32), inv_freq.astype(jnp.float32))
+    k = jnp.rint(p_hi * jnp.float32(_INV_TWO_PI))
+    k_hi, k_lo = _split_f32(k)
+    r = (((p_hi - k_hi * c1) - k_lo * c1) - k_hi * c2) - k_lo * c2
+    freqs = ((r + p_lo) - k_hi * c3) - k_lo * c3 - k * c4
+  emb = jnp.repeat(freqs, 2, axis=-1)
+  return jnp.cos(emb).astype(out_dt), jnp.sin(emb).astype(out_dt)
+
+
+def rotate_half_interleaved(x: jax.Array) -> jax.Array:
+  """Interleaved pairwise rotation `(-x[..., 1::2], x[..., ::2])` matching HF Ergo."""
+  x1 = x[..., ::2]
+  x2 = x[..., 1::2]
+  return jnp.stack([-x2, x1], axis=-1).reshape(x.shape)
+
+
+def apply_ergo_rotary_pos_emb(
+    q: jax.Array,
+    k: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+  """Applies interleaved RoPE `(B, S, D)` tables to `(B, S, H, D)` query and key tensors."""
+  q_dt = q.dtype
+  k_dt = k.dtype
+  acc_dt = _promoted_fp32_dtype(q_dt)
+  cos_b = cos[:, :, None, :].astype(acc_dt)
+  sin_b = sin[:, :, None, :].astype(acc_dt)
+  q_f = q.astype(acc_dt)
+  k_f = k.astype(acc_dt)
+  q_rot = (q_f * cos_b) + (rotate_half_interleaved(q_f) * sin_b)
+  k_rot = (k_f * cos_b) + (rotate_half_interleaved(k_f) * sin_b)
+  return q_rot.astype(q_dt), k_rot.astype(k_dt)
+
+
+class ErgoMLP(nnx.Module):
+  """Ungated 2-layer ReLU^2 dense MLP used on layer 0."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      *,
+      intermediate_size: int | None = None,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoMLP requires a non-None nnx.Rngs instance.")
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    inter = config.first_dense_intermediate_size if intermediate_size is None else intermediate_size
+    kw = {
+        "use_bias": False,
+        "dtype": _resolve_jnp_dtype(config.dtype),
+        "param_dtype": _resolve_jnp_dtype(config.weight_dtype),
+        "kernel_init": nnx.initializers.normal(config.initializer_range),
+        "rngs": rngs,
+    }
+    self.up_proj = nnx.Linear(
+        config.hidden_size,
+        inter,
+        kernel_metadata=m3_sharding.param_metadata(self.sharding, "dense_up_proj", ("embed", "mlp")),
+        **kw,
+    )
+    self.down_proj = nnx.Linear(
+        inter,
+        config.hidden_size,
+        kernel_metadata=m3_sharding.param_metadata(self.sharding, "dense_down_proj", ("mlp", "embed")),
+        **kw,
+    )
+
+  def __call__(self, hidden_states: jax.Array) -> jax.Array:
+    s, shape = self.sharding, hidden_states.shape
+    up_shape = shape[:-1] + (self.up_proj.out_features,)
+    x = s.constrain(hidden_states, "mlp_in", _safe_act_axes(s, ("batch", "length", "embed"), shape))
+    up = checkpoint_name(
+        s.project(self.up_proj, x, "mlp_up", _safe_act_axes(s, ("batch", "length", "mlp"), up_shape)), "mlpwi"
+    )
+    act = _relu2(up).astype(hidden_states.dtype)
+    return checkpoint_name(
+        s.project(self.down_proj, act, "mlp_down", _safe_act_axes(s, ("batch", "norm_length", "embed"), shape)),
+        "mlpwo",
+    )
