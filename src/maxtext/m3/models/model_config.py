@@ -102,6 +102,10 @@ class ModelConfig(BaseModel):
     """Whether this family's own `shard_map` supports sharded `ragged_dot` (`MODEL_SHARDED_RAGGED_DOT_SUPPORT`)."""
     return False
 
+  def supports_float32_gate_logits(self) -> bool:
+    """Whether this family's router implements `float32_gate_logits=True` (`MODEL_FLOAT32_GATE_LOGITS_SUPPORT`)."""
+    return False
+
   def supports_vllm_serving(self) -> bool:
     """Whether this family supports external paged `kv_caches` for vLLM serving (`MODEL_VLLM_SERVING_SUPPORT`)."""
     return False

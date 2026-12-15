@@ -20,6 +20,7 @@ from typing import Any
 from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
+from maxtext.m3.models.kimi_k3.kimi_k3_config import KimiK3Config
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
@@ -36,6 +37,7 @@ MODEL_GARDEN_REGISTRY: dict[str, ModelConfigFactory] = {
     "glm5.3-flash": Glm5ModelConfig.glm5_3_flash,
     "granite-3.0-1b-a400m": GraniteMoeModelConfig.granite_3_0_1b_a400m,
     "granitemoe": GraniteMoeModelConfig.granite_3_0_1b_a400m,
+    "kimi-k3": KimiK3Config.kimi_k3,
     "llama3.1-8b": Llama3Config.llama3_1_8b,
     "llama3.1-70b": Llama3Config.llama3_1_70b,
     "llama3.1-405b": Llama3Config.llama3_1_405b,

@@ -737,6 +737,7 @@ class MoEExecutor:
       forced_routed_experts: jax.Array | None = None,
       *,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
+      gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
       swiglu_limit: float | None = None,
       router_probs: jax.Array | None = None,
       norm_topk_prob: bool = False,
@@ -755,6 +756,7 @@ class MoEExecutor:
         forced_routed_experts=forced_routed_experts,
         executor=self,
         activation=activation,
+        gated_activation=gated_activation,
         swiglu_limit=swiglu_limit,
         router_probs=router_probs,
         norm_topk_prob=norm_topk_prob,
@@ -773,6 +775,7 @@ class MoEExecutor:
       forced_routed_experts: jax.Array | None = None,
       *,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
+      gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
       swiglu_limit: float | None = None,
       router_probs: jax.Array | None = None,
       norm_topk_prob: bool = False,
@@ -790,6 +793,7 @@ class MoEExecutor:
         forced_routed_experts=forced_routed_experts,
         executor=self,
         activation=activation,
+        gated_activation=gated_activation,
         swiglu_limit=swiglu_limit,
         router_probs=router_probs,
         norm_topk_prob=norm_topk_prob,
@@ -1043,10 +1047,12 @@ def _is_moe_dropless_fallback_set(val: Any) -> bool:
   return True
 
 
-def unsupported_moe_settings(config: Any) -> dict[str, Any]:
+def unsupported_moe_settings(config: Any, *, allow_float32_gate_logits: bool = False) -> dict[str, Any]:
   """Returns legacy MoE knobs set to non-default values on `config` that m3 does not implement."""
   unsupported: dict[str, Any] = {}
   for field in _UNSUPPORTED_BOOL_OFF_MOE_FIELDS:
+    if allow_float32_gate_logits and field == "float32_gate_logits":
+      continue
     if bool(getattr(config, field, False)):
       unsupported[field] = getattr(config, field)
   for field in _UNSUPPORTED_BOOL_ON_MOE_FIELDS:
@@ -1190,6 +1196,7 @@ def validate_moe_config(
     require_moe: bool = False,
     mesh: Any = None,
     allow_sharded_ragged_dot: bool = False,
+    allow_float32_gate_logits: bool = False,
 ) -> None:
   """Validates m3 MoE configuration fields, failing closed on unsupported modes."""
   num_experts = int(getattr(config, "num_experts", 1) or 1)
@@ -1208,7 +1215,7 @@ def validate_moe_config(
   if capacity_factor > 0.0 and dropless_buffer_factor > 0.0:
     raise ValueError("capacity_factor > 0 and moe_dropless_buffer_factor > 0 cannot both be set.")
 
-  unsupported = unsupported_moe_settings(config)
+  unsupported = unsupported_moe_settings(config, allow_float32_gate_logits=allow_float32_gate_logits)
   if unsupported:
     raise ValueError(f"m3 MoE does not support {unsupported} (see m3/README.md).")
 
@@ -1245,10 +1252,17 @@ def moe_from_config(
     sharding: Sharding | None = None,
     *,
     allow_sharded_ragged_dot: bool = False,
+    allow_float32_gate_logits: bool = False,
 ) -> MoEExecutor:
   """Resolves a static `MoEExecutor` from `config` and `sharding`."""
   active_mesh = _active_mesh_or_none()
-  validate_moe_config(config, require_moe=True, mesh=active_mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
+  validate_moe_config(
+      config,
+      require_moe=True,
+      mesh=active_mesh,
+      allow_sharded_ragged_dot=allow_sharded_ragged_dot,
+      allow_float32_gate_logits=allow_float32_gate_logits,
+  )
   sharding = sharding or sharding_from_config(config)
 
   capacity_factor = float(getattr(config, "capacity_factor", -1.0))
@@ -1446,10 +1460,15 @@ def _apply_gated_activation(
     up: jax.Array,
     *,
     activation: Callable[[jax.Array], jax.Array],
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
     swiglu_limit: float | None,
     out_dtype: Any,
 ) -> jax.Array:
-  """Computes `activation(gate) * up` with optional symmetric/upper SwiGLU clipping."""
+  """Computes `gated_activation(gate, up)` or `activation(gate) * up` with optional SwiGLU clipping."""
+  if gated_activation is not None:
+    if swiglu_limit is not None and swiglu_limit > 0:
+      raise ValueError("Cannot specify both gated_activation and swiglu_limit.")
+    return gated_activation(gate, up).astype(out_dtype)
   if swiglu_limit is not None and swiglu_limit > 0:
     limit = jnp.asarray(swiglu_limit, dtype=gate.dtype)
     gate = jnp.minimum(gate, limit)
@@ -1623,6 +1642,7 @@ def _dense_separate(
     *,
     num_experts: int,
     activation: Callable[[jax.Array], jax.Array],
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
     swiglu_limit: float | None,
     capacity_factor: float,
 ) -> jax.Array:
@@ -1634,7 +1654,9 @@ def _dense_separate(
   prec = _matmul_precision(x.dtype)
   gate = jnp.einsum("bse,neh->bsnh", x, wi_0, precision=prec)
   up = jnp.einsum("bse,neh->bsnh", x, wi_1, precision=prec)
-  hidden = _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype)
+  hidden = _apply_gated_activation(
+      gate, up, activation=activation, gated_activation=gated_activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype
+  )
   weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(wo.dtype)
   return jnp.einsum("bsnh,nhe->bse", weighted_hidden, wo, precision=prec, preferred_element_type=_COMBINE_DTYPE)
 
@@ -1648,6 +1670,7 @@ def _dense_fused(
     *,
     num_experts: int,
     activation: Callable[[jax.Array], jax.Array],
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
     swiglu_limit: float | None,
     capacity_factor: float,
 ) -> jax.Array:
@@ -1660,7 +1683,12 @@ def _dense_fused(
     prec = _matmul_precision(x.dtype)
     gu = jnp.einsum("bse,negh->bsngh", x, gate_up_proj, precision=prec)
     hidden = _apply_gated_activation(
-        gu[..., 0, :], gu[..., 1, :], activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype
+        gu[..., 0, :],
+        gu[..., 1, :],
+        activation=activation,
+        gated_activation=gated_activation,
+        swiglu_limit=swiglu_limit,
+        out_dtype=x.dtype,
     )
     weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(down_proj.dtype)
     return jnp.einsum("bsnh,nhe->bse", weighted_hidden, down_proj, precision=prec, preferred_element_type=_COMBINE_DTYPE)
@@ -1674,6 +1702,7 @@ def _dense_fused(
       down_proj,
       num_experts=num_experts,
       activation=activation,
+      gated_activation=gated_activation,
       swiglu_limit=swiglu_limit,
       capacity_factor=capacity_factor,
   )
@@ -1716,6 +1745,7 @@ def _run_local_expert_mlp(
     fused: bool,
     matmul_fn: Callable[..., jax.Array],
     activation: Callable[[jax.Array], jax.Array],
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
     swiglu_limit: float | None,
     out_dtype: Any = None,
     gated: bool = True,
@@ -1734,6 +1764,7 @@ def _run_local_expert_mlp(
         gate,
         up,
         activation=activation,
+        gated_activation=gated_activation,
         swiglu_limit=swiglu_limit,
         out_dtype=sorted_x.dtype,
     )
@@ -1746,6 +1777,7 @@ def _run_local_expert_mlp(
       gate,
       up,
       activation=activation,
+      gated_activation=gated_activation,
       swiglu_limit=swiglu_limit,
       out_dtype=sorted_x.dtype,
   )
@@ -1761,6 +1793,7 @@ def _grouped_unsharded(
     fused: bool,
     num_experts: int,
     activation: Callable[[jax.Array], jax.Array],
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
     swiglu_limit: float | None,
     executor: MoEExecutor,
     backend: str = "ragged_dot",
@@ -1821,6 +1854,7 @@ def _grouped_unsharded(
       fused=fused,
       matmul_fn=matmul_fn,
       activation=activation,
+      gated_activation=gated_activation,
       swiglu_limit=swiglu_limit,
       out_dtype=_COMBINE_DTYPE,
       gated=gated,
@@ -2016,6 +2050,7 @@ def _sharded_grouped(
     fused: bool,
     num_experts: int,
     activation: Callable[[jax.Array], jax.Array],
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
     swiglu_limit: float | None,
     executor: MoEExecutor,
     gated: bool = True,
@@ -2136,6 +2171,7 @@ def _sharded_grouped(
         fused=fused,
         matmul_fn=matmul_fn,
         activation=activation,
+        gated_activation=gated_activation,
         swiglu_limit=swiglu_limit,
         out_dtype=_COMBINE_DTYPE if has_norm else out_dtype,
         gated=gated,
@@ -2491,6 +2527,7 @@ def routed_experts(
     *,
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
     swiglu_limit: float | None = None,
     router_probs: jax.Array | None = None,
     norm_topk_prob: bool = False,
@@ -2545,6 +2582,7 @@ def routed_experts(
           *projections,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=gated_activation,
           swiglu_limit=swiglu_limit,
           capacity_factor=executor.capacity_factor,
       )
@@ -2558,6 +2596,7 @@ def routed_experts(
           fused=False,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=gated_activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
       )
@@ -2570,6 +2609,7 @@ def routed_experts(
           fused=False,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=gated_activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
           forced_routed_experts=forced_routed_experts,
@@ -2597,6 +2637,7 @@ def grouped_unsharded_fused(
     *,
     executor: MoEExecutor = RAGGED_DOT,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
     swiglu_limit: float | None = None,
     is_tpu: bool = False,
 ) -> jax.Array:
@@ -2628,6 +2669,7 @@ def grouped_unsharded_fused(
         *projections,
         num_experts=num_experts,
         activation=activation,
+        gated_activation=gated_activation,
         swiglu_limit=swiglu_limit,
         capacity_factor=executor.capacity_factor,
     )
@@ -2660,6 +2702,7 @@ def grouped_unsharded_fused(
             fused=True,
             num_experts=num_experts,
             activation=activation,
+            gated_activation=gated_activation,
             swiglu_limit=swiglu_limit,
             executor=executor,
             backend=executor.kind,
@@ -2681,6 +2724,7 @@ def grouped_unsharded_fused(
       fused=True,
       num_experts=num_experts,
       activation=activation,
+      gated_activation=gated_activation,
       swiglu_limit=swiglu_limit,
       executor=executor,
       backend=backend,
@@ -2699,6 +2743,7 @@ def routed_experts_fused(
     *,
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
     swiglu_limit: float | None = None,
     router_probs: jax.Array | None = None,
     norm_topk_prob: bool = False,
@@ -2737,6 +2782,7 @@ def routed_experts_fused(
             *projections,
             num_experts=num_experts,
             activation=activation,
+            gated_activation=gated_activation,
             swiglu_limit=swiglu_limit,
             capacity_factor=executor.capacity_factor,
         )
@@ -2749,6 +2795,7 @@ def routed_experts_fused(
             fused=True,
             num_experts=num_experts,
             activation=activation,
+            gated_activation=gated_activation,
             swiglu_limit=swiglu_limit,
             executor=executor,
         )
@@ -2761,6 +2808,7 @@ def routed_experts_fused(
             fused=True,
             num_experts=num_experts,
             activation=activation,
+            gated_activation=gated_activation,
             swiglu_limit=swiglu_limit,
             executor=executor,
         )
@@ -2805,6 +2853,7 @@ def routed_experts_fused(
           *projections,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=gated_activation,
           swiglu_limit=swiglu_limit,
           capacity_factor=executor.capacity_factor,
       )
@@ -2825,6 +2874,7 @@ def routed_experts_fused(
           fused=True,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=gated_activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
       )
@@ -2837,6 +2887,7 @@ def routed_experts_fused(
           fused=True,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=gated_activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
           forced_routed_experts=forced_routed_experts,
@@ -2921,6 +2972,7 @@ def routed_experts_ungated(
           fused=False,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=None,
           swiglu_limit=None,
           executor=executor,
           gated=False,
@@ -2936,6 +2988,7 @@ def routed_experts_ungated(
           fused=False,
           num_experts=num_experts,
           activation=activation,
+          gated_activation=None,
           swiglu_limit=None,
           executor=executor,
           gated=False,
