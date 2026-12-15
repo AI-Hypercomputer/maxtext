@@ -175,7 +175,7 @@ class TimestampedStore(Generic[T]):
     return dropped
 
   def reset(self) -> None:
-    """Drops (and releases) every envelope and forgets the watermark and history, for a sender restarting its keys."""
+    """Drops (and releases) every envelope and forgets the watermark and history, e.g. for a rejoining sender."""
     _release_payloads(self.reset_detached())
 
   def reset_detached(self) -> list[Envelope[T]]:
@@ -426,9 +426,9 @@ def _reset_participant(
 ) -> None:
   """Resets `to_syncer`, clears `to_learner` and notifies the syncer, completing all three even if a release() raises.
 
-  Learner step numbering restarts after recovery, so `to_syncer` forgets its watermark. Syncer steps are global, so
-  `to_learner` keeps its watermark and dropped-key history: a recovered learner whose donor is older than an update
-  cleared here sees it via `has_evicted_since`.
+  A recovered learner keeps its step numbering monotonic (its keys continue above every key it sent before), so
+  `to_syncer` can forget its watermark. Syncer steps are global, so `to_learner` keeps its watermark and dropped-key
+  history: a recovered learner whose donor is older than an update cleared here sees it via `has_evicted_since`.
   """
   try:
     to_syncer.reset()
@@ -454,6 +454,47 @@ def _inject_replay_messages(mailbox: WatermarkedMailbox[T], learner_id: int, env
   for envelope in envelopes:
     if not mailbox.put(envelope):
       raise RuntimeError(f"The watermark of learner {learner_id}'s mailbox advanced while replaying messages.")
+
+
+class MailboxChannel(Protocol[ToSyncerT, ToLearnerT]):
+  """The surface shared by `SingleThreadChannel` and `InterThreadChannel`, which policies and trainers program against."""
+
+  @property
+  def num_learners(self) -> int:
+    ...
+
+  @property
+  def to_syncer(self) -> Sequence[WatermarkedMailbox[ToSyncerT]]:
+    ...
+
+  @property
+  def to_learner(self) -> Sequence[WatermarkedMailbox[ToLearnerT]]:
+    ...
+
+  @property
+  def syncer_activity(self) -> int:
+    ...
+
+  def notify_syncer(self) -> None:
+    ...
+
+  def wait_for_syncer_wakeup(self, observed_activity: int, timeout: float | None = None) -> bool:
+    ...
+
+  def wake_waiters(self) -> None:
+    ...
+
+  def reset_participant(self, learner_id: int) -> None:
+    ...
+
+  def abort(self, cause: BaseException | None) -> None:
+    ...
+
+  def raise_if_aborted(self) -> None:
+    ...
+
+  def inject_replay_messages(self, learner_id: int, envelopes: Sequence[Envelope[ToSyncerT]]) -> None:
+    ...
 
 
 class SingleThreadChannel(Generic[ToSyncerT, ToLearnerT]):
@@ -550,6 +591,11 @@ class InterThreadChannel(Generic[ToSyncerT, ToLearnerT]):
   @property
   def num_learners(self) -> int:
     return len(self.to_syncer)
+
+  @property
+  def clock_fn(self) -> ClockFn:
+    """The clock that measures every wait timeout of this channel and its mailboxes."""
+    return self._clock_fn
 
   @property
   def syncer_activity(self) -> int:

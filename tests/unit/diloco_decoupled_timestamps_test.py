@@ -16,6 +16,7 @@
 
 import copy
 import json
+import math
 import pickle
 
 from absl.testing import absltest
@@ -33,10 +34,9 @@ from maxtext.trainers.diloco.decoupled.timestamps import (
 _FULL_TS = CompositeTimestamp(
     vector_ts=VectorTimestamp((4, 2, 1)),
     fragment_id=3,
-    effective_tokens=1536.5,
-    local_steps_since_sync=12,
-    cumulative_syncer_tokens=1e9,
-    token_fraction=0.75,
+    fragment_tokens=(1536.5, 0.0, 7.0),
+    fragment_steps=(12, 0, 1),
+    total_tokens=(1e9, 2.5e8),
     metrics={"loss": 2.25, "grad_norm": 0.5},
 )
 
@@ -168,16 +168,39 @@ class CompositeTimestampTest(parameterized.TestCase):
     ts = CompositeTimestamp(
         vector_ts=VectorTimestamp((np.int64(3), np.int64(-2), np.int64(1))),
         fragment_id=np.int64(2),
-        effective_tokens=np.float32(64.0),
-        local_steps_since_sync=np.int32(4),
-        cumulative_syncer_tokens=np.float64(128.0),
-        token_fraction=np.float32(0.5),
+        fragment_tokens=np.array([64.0, 0.0], np.float32),
+        fragment_steps=(np.int32(4), np.int64(0)),
+        total_tokens=[np.float64(128.0), np.float32(0.5)],
         metrics={"loss": np.float32(1.5)},
     )
     restored = CompositeTimestamp.from_dict(json.loads(json.dumps(ts.to_dict())))
     self.assertEqual(restored, ts)
     self.assertEqual(restored.vector_ts.vector, (3, -2, 1))
+    self.assertEqual(restored.fragment_tokens, (64.0, 0.0))
+    self.assertEqual(restored.fragment_steps, (4, 0))
+    for value in restored.fragment_tokens + restored.total_tokens:
+      self.assertIs(type(value), float)
+    for value in restored.fragment_steps:
+      self.assertIs(type(value), int)
     self.assertIsInstance(restored.metrics["loss"], float)
+
+  def test_cumulative_syncer_tokens_sums_the_learner_totals(self):
+    self.assertEqual(_FULL_TS.cumulative_syncer_tokens, 1.25e9)
+    self.assertEqual(CompositeTimestamp(VectorTimestamp((0, 0))).cumulative_syncer_tokens, 0.0)
+
+  @parameterized.named_parameters(
+      ("counter_lengths_differ", {"fragment_tokens": (1.0, 2.0), "fragment_steps": (1,)}, ValueError, "one entry"),
+      ("tokens_over_zero_steps", {"fragment_tokens": (1.0,), "fragment_steps": (0,)}, ValueError, "over 0 steps"),
+      ("negative_fragment_tokens", {"fragment_tokens": (-1.0,), "fragment_steps": (1,)}, ValueError, "finite"),
+      ("infinite_fragment_tokens", {"fragment_tokens": (math.inf,), "fragment_steps": (1,)}, ValueError, "finite"),
+      ("negative_fragment_steps", {"fragment_tokens": (0.0,), "fragment_steps": (-1,)}, ValueError, ">= 0"),
+      ("fractional_fragment_steps", {"fragment_tokens": (1.0,), "fragment_steps": (1.5,)}, TypeError, "integers"),
+      ("nan_total_tokens", {"total_tokens": (math.nan, 0.0)}, ValueError, "finite"),
+      ("total_tokens_per_learner", {"total_tokens": (1.0, 2.0, 3.0)}, ValueError, "one entry per learner"),
+  )
+  def test_invalid_token_counters_raise(self, kwargs, error, regex):
+    with self.assertRaisesRegex(error, regex):
+      CompositeTimestamp(VectorTimestamp((0, 0, 0)), **kwargs)
 
   def test_metrics_are_a_read_only_snapshot_and_hashable(self):
     vector_ts = VectorTimestamp((0, 0))
@@ -208,15 +231,7 @@ class CompositeTimestampTest(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "does not support item assignment"):
       copied.metrics["loss"] = 0.0
 
-  @parameterized.parameters(
-      "vector_ts",
-      "fragment_id",
-      "effective_tokens",
-      "local_steps_since_sync",
-      "cumulative_syncer_tokens",
-      "token_fraction",
-      "metrics",
-  )
+  @parameterized.parameters("vector_ts", "fragment_id", "fragment_tokens", "fragment_steps", "total_tokens", "metrics")
   def test_from_dict_requires_every_key(self, missing_key):
     data = CompositeTimestamp(VectorTimestamp((0, 0, 0)), fragment_id=1).to_dict()
     del data[missing_key]

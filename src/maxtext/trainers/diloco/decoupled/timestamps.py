@@ -20,9 +20,10 @@ runtime.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
 import functools
+import math
 import numbers
 import types
 from typing import TypedDict
@@ -42,16 +43,33 @@ class CompositeTimestampDict(TypedDict):
 
   vector_ts: VectorTimestampDict
   fragment_id: int | None
-  effective_tokens: float
-  local_steps_since_sync: int
-  cumulative_syncer_tokens: float
-  token_fraction: float
+  fragment_tokens: list[float]
+  fragment_steps: list[int]
+  total_tokens: list[float]
   metrics: dict[str, float] | None
 
 
 def _check_num_learners(num_learners: int) -> None:
   if num_learners < 1:
     raise ValueError(f"num_learners must be >= 1, got {num_learners}.")
+
+
+def _token_counts(name: str, values: Sequence[float]) -> tuple[float, ...]:
+  """Normalizes token counts to a tuple of finite, non-negative Python floats."""
+  counts = tuple(float(v) for v in values)
+  if not all(math.isfinite(v) and v >= 0.0 for v in counts):
+    raise ValueError(f"{name} must hold finite token counts >= 0, got {counts!r}.")
+  return counts
+
+
+def _step_counts(name: str, values: Sequence[int]) -> tuple[int, ...]:
+  """Normalizes step counts to a tuple of non-negative Python ints; non-integral entries are rejected."""
+  if not all(isinstance(v, numbers.Integral) for v in values):
+    raise TypeError(f"{name} entries must be integers, got {tuple(values)!r}.")
+  counts = tuple(int(v) for v in values)
+  if any(v < 0 for v in counts):
+    raise ValueError(f"{name} must hold step counts >= 0, got {counts!r}.")
+  return counts
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,18 +160,46 @@ class VectorTimestamp:
 
 @dataclasses.dataclass(frozen=True)
 class CompositeTimestamp:
-  """Causal clock plus the scalar token/step/metric metadata carried on every message."""
+  """Causal clock plus the token counters and metrics carried on every message.
+
+  Attributes:
+    vector_ts: The sender's vector clock.
+    fragment_id: On syncer -> learner messages, the fragment the outer step merged; None otherwise.
+    fragment_tokens: On learner -> syncer messages, per fragment, the tokens the sender processed since it last
+      overwrote that fragment with a syncer update (`c^tokens` of arXiv:2604.21428 Alg. 1); empty otherwise.
+    fragment_steps: Same for inner steps (`c^steps`); as long as `fragment_tokens`, and positive wherever it is.
+    total_tokens: Empty, or one entry per learner (indexed like the clock's learner entries): the tokens that learner
+      processed since it started. Merged like the clock: on a learner's message its own entry is authoritative and the
+      others are what it learned from the syncer; on a syncer message, entry `i` is learner `i`'s total at its last
+      merged step.
+    metrics: Scalar metrics such as the step's loss. Stored as a read-only snapshot and excluded from the hash (but
+      not from equality) so instances stay hashable.
+  """
 
   vector_ts: VectorTimestamp
   fragment_id: int | None = None
-  effective_tokens: float = 0.0  # Tokens processed on `fragment_id` since it was last synced.
-  local_steps_since_sync: int = 0  # Local inner steps since `fragment_id` was last synced.
-  cumulative_syncer_tokens: float = 0.0  # Global tokens integrated by the outer syncer.
-  token_fraction: float = 1.0  # Within-learner elastic fraction (active_slices / total_slices).
-  # Stored as a read-only snapshot; excluded from the hash (but not from equality) so instances stay hashable.
+  fragment_tokens: tuple[float, ...] = ()
+  fragment_steps: tuple[int, ...] = ()
+  total_tokens: tuple[float, ...] = ()
   metrics: Mapping[str, float] | None = dataclasses.field(default=None, hash=False)
 
   def __post_init__(self):
+    # Normalized (e.g. from lists or NumPy scalars) so timestamps hash, compare and serialize uniformly.
+    object.__setattr__(self, "fragment_tokens", _token_counts("fragment_tokens", self.fragment_tokens))
+    object.__setattr__(self, "fragment_steps", _step_counts("fragment_steps", self.fragment_steps))
+    object.__setattr__(self, "total_tokens", _token_counts("total_tokens", self.total_tokens))
+    if len(self.fragment_tokens) != len(self.fragment_steps):
+      raise ValueError(
+          f"fragment_tokens and fragment_steps need one entry per fragment each, got {len(self.fragment_tokens)} and"
+          f" {len(self.fragment_steps)}."
+      )
+    for fragment, (tokens, steps) in enumerate(zip(self.fragment_tokens, self.fragment_steps)):
+      if tokens > 0.0 and steps == 0:
+        raise ValueError(f"Fragment {fragment} counts {tokens} tokens over 0 steps.")
+    if self.total_tokens and len(self.total_tokens) != self.vector_ts.num_learners:
+      raise ValueError(
+          f"total_tokens needs one entry per learner ({self.vector_ts.num_learners}), got {len(self.total_tokens)}."
+      )
     if self.metrics is not None:
       # Copy so later edits to the caller's dict cannot change a timestamp already shared with other threads.
       object.__setattr__(self, "metrics", types.MappingProxyType(dict(self.metrics)))
@@ -165,15 +211,19 @@ class CompositeTimestamp:
     kwargs["metrics"] = None if self.metrics is None else dict(self.metrics)
     return functools.partial(CompositeTimestamp, **kwargs), ()
 
+  @property
+  def cumulative_syncer_tokens(self) -> float:
+    """Sum of `total_tokens`: on a syncer message, the tokens every learner processed up to its last merged step."""
+    return math.fsum(self.total_tokens)
+
   def to_dict(self) -> CompositeTimestampDict:
     # Explicit int()/float() conversions keep the result JSON-serializable when fields hold NumPy scalars.
     return {
         "vector_ts": self.vector_ts.to_dict(),
         "fragment_id": None if self.fragment_id is None else int(self.fragment_id),
-        "effective_tokens": float(self.effective_tokens),
-        "local_steps_since_sync": int(self.local_steps_since_sync),
-        "cumulative_syncer_tokens": float(self.cumulative_syncer_tokens),
-        "token_fraction": float(self.token_fraction),
+        "fragment_tokens": list(self.fragment_tokens),
+        "fragment_steps": list(self.fragment_steps),
+        "total_tokens": list(self.total_tokens),
         "metrics": None if self.metrics is None else {k: float(v) for k, v in self.metrics.items()},
     }
 
@@ -184,9 +234,8 @@ class CompositeTimestamp:
     return cls(
         vector_ts=VectorTimestamp.from_dict(data["vector_ts"]),
         fragment_id=None if fragment_id is None else int(fragment_id),
-        effective_tokens=float(data["effective_tokens"]),
-        local_steps_since_sync=int(data["local_steps_since_sync"]),
-        cumulative_syncer_tokens=float(data["cumulative_syncer_tokens"]),
-        token_fraction=float(data["token_fraction"]),
+        fragment_tokens=tuple(data["fragment_tokens"]),
+        fragment_steps=tuple(data["fragment_steps"]),
+        total_tokens=tuple(data["total_tokens"]),
         metrics=None if metrics is None else {k: float(v) for k, v in metrics.items()},
     )

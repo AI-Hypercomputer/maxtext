@@ -351,6 +351,13 @@ class StoreSemanticsTest(parameterized.TestCase):
 class ChannelSurfaceTest(parameterized.TestCase):
   """Behavior shared by both channels, so the simulator can swap one for the other."""
 
+  def test_exposes_the_mailbox_channel_surface(self, make_channel):
+    channel = make_channel(2)
+    members = [name for name in vars(mailbox_lib.MailboxChannel) if not name.startswith("_")]
+    self.assertIn("notify_syncer", members)  # The walk really saw the protocol's members.
+    for name in members:
+      self.assertTrue(hasattr(channel, name), name)
+
   def test_wait_for_key_reports_buffered_keys(self, make_channel):
     channel = make_channel(2)
     mailbox = channel.to_learner[1]
@@ -435,7 +442,7 @@ class ChannelSurfaceTest(parameterized.TestCase):
     for (direction, learner_id, key), payload in payloads.items():
       self.assertEqual(payload.release_count, 1 if learner_id == 1 else 0, (direction, learner_id, key))
 
-  def test_reset_participant_restarts_learner_keys_but_keeps_syncer_history(self, make_channel):
+  def test_reset_participant_forgets_learner_keys_but_keeps_syncer_history(self, make_channel):
     channel = make_channel(2)
     for key in range(5):
       channel.to_syncer[1].put(_envelope(key, sender_id=1))
@@ -445,7 +452,7 @@ class ChannelSurfaceTest(parameterized.TestCase):
 
     channel.reset_participant(1)
 
-    # Learner -> syncer: the recovered learner's step numbering restarts below the old watermark.
+    # Learner -> syncer: the watermark is forgotten (harmless, since a recovered learner's keys stay monotonic).
     self.assertEqual(channel.to_syncer[1].watermark, UNINITIALIZED_STEP)
     self.assertFalse(channel.to_syncer[1].has_evicted_since(-1))
     self.assertTrue(channel.to_syncer[1].put(_envelope(0, sender_id=1)))
@@ -657,6 +664,11 @@ class InterThreadChannelConcurrencyTest(parameterized.TestCase):
     waiter.join_or_fail(self)
     self.assertIsNone(waiter.error)
     self.assertTrue(waiter.result)
+
+  def test_clock_fn_is_the_clock_that_measures_timeouts(self):
+    clock = _SteppingClock(step=10.0)
+    channel = InterThreadChannel(num_learners=1, clock_fn=clock)
+    self.assertIs(channel.clock_fn, clock)
 
   def test_put_between_observing_activity_and_waiting_is_not_lost(self):
     channel = InterThreadChannel(num_learners=2)
