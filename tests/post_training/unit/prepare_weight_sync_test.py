@@ -567,6 +567,14 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.assertTrue(ctx_direct.exception.problems[1].startswith("dtype mismatch: params-decoder-w"))
     self.assertEqual(mock_sync_direct.bind.call_count, 0)
 
+  def test_set_target_metadata_stores_metadata_state(self):
+    target_state = {"p0": jax.ShapeDtypeStruct((2,), jnp.bfloat16)}
+    self.engine.set_target_metadata(types.SimpleNamespace(state=target_state))
+    self.assertIs(self.engine._target_state, target_state)
+
+    self.engine.set_target_metadata(types.SimpleNamespace(state=None))
+    self.assertIsNone(self.engine._target_state)
+
   def test_manifest_check_flag_on_without_target_state_skips_and_logs_once(self):
     mock_sync = self._make_mock_sync()
     self.engine._weight_sync_manifest_check = True

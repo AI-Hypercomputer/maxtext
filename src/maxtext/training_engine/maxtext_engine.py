@@ -773,7 +773,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._last_staged_step: Optional[int] = None
     self._last_staged_delta_key: tuple[int, int | None] | None = None
     self._staged_metadata: Any = None
-    # Stays None unless the rollout worker calls `set_target_state`; the converter reads it
+    # Stays None unless the rollout worker calls `set_target_metadata` (or the
+    # deprecated `set_target_state`); the converter reads it
     # on every sync and treats None as "no target", i.e. target-free conversion.
     self._target_state: Any = None
     self._rollout_mesh_shapes: dict[str, tuple[int, ...]] | None = None
@@ -2337,6 +2338,18 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       target_state: The target state pytree from the rollout worker.
     """
     self._target_state = target_state
+
+  def set_target_metadata(self, metadata: Any) -> None:
+    """Stores the rollout target metadata's state for rollout parameter conversion.
+
+    Replaces `set_target_state`, which is kept for the legacy weight-mapping
+    path.
+
+    Args:
+      metadata: Rollout target metadata exposing `state`, the target state
+        shape/dtype pytree or `None` for target-free conversion.
+    """
+    self._target_state = metadata.state
 
   def _clear_staged_state(self) -> None:
     """Clears cached staging metadata and step/generation keys."""
