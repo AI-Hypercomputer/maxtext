@@ -2158,6 +2158,14 @@ distill_share_frozen_teacher_weights: False
 distill_save_trainable_params_only: False
 # If True, checkpoints omit the optimizer state; on resume the optimizer step counters are set to the restored step.
 distill_skip_optimizer_checkpoint: False
+# If True (online distillation), unshared teacher params are offloaded to pinned host memory after sharing.
+distill_offload_unshared_teacher_params: False
+# If True, the distillation train step also donates the model buffers, so updated student params reuse them.
+distill_donate_model: False
+# Skip the gradient global norm in the distillation train step (grad_norm is reported as 0).
+distill_skip_grad_norm: False
+# Explicit list of training steps at which to save distillation checkpoints; empty uses checkpoint_period.
+distill_checkpoint_steps: []
 # Dynamic loss weight scheduling: set *_end to a target value and *_schedule to "linear" or "cosine".
 # When *_end is None (default), the corresponding weight stays fixed throughout training.
 distill_alpha_end: None

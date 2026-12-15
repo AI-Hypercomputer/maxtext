@@ -242,6 +242,7 @@ ModelName = Literal[
     "gemma3-4b",
     "gemma3-12b",
     "gemma3-27b",
+    "gemma4-12b",
     "gemma4-26b",
     "gemma4-31b",
     "gemma4-e2b",
@@ -4625,6 +4626,34 @@ class Distillation(BaseModel):
           "fresh, with its step counters set to the restored step so the learning-rate schedule continues."
       ),
   )
+  distill_offload_unshared_teacher_params: bool = Field(
+      False,
+      description=(
+          "If True (online distillation only), after optional frozen-weight sharing, unshared teacher parameters "
+          "are moved to pinned host memory and staged to device per layer during the teacher forward pass."
+      ),
+  )
+  distill_donate_model: bool = Field(
+      False,
+      description=(
+          "If True, the jitted distillation train step donates the model buffers alongside optimizer and "
+          "gradient-accumulator buffers so updated student parameters reuse their HBM buffers."
+      ),
+  )
+  distill_skip_grad_norm: bool = Field(
+      False,
+      description=(
+          "If True, skip computing `optax.global_norm(grads)` in the distillation train step (reporting 0.0) "
+          "to avoid keeping full gradients live across the norm reduction."
+      ),
+  )
+  distill_checkpoint_steps: list[int] = Field(
+      default_factory=list,
+      description=(
+          "Optional explicit list of non-negative training steps at which to save distillation checkpoints "
+          "(via Orbax SpecificStepsPolicy); empty falls back to checkpoint_period."
+      ),
+  )
   distill_lm_head_chunks: PositiveInt = Field(
       8,
       description=(
@@ -4798,6 +4827,10 @@ class Distillation(BaseModel):
         self.student_params_to_update or student_overrides.get("student_params_to_update")
     ):
       raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
+    if self.distill_offload_unshared_teacher_params and self.offline_data_dir:
+      raise ValueError("distill_offload_unshared_teacher_params requires online distillation (offline_data_dir unset).")
+    if any(step < 0 for step in self.distill_checkpoint_steps):
+      raise ValueError(f"distill_checkpoint_steps entries must be non-negative, got {self.distill_checkpoint_steps}.")
     return self
 
 
@@ -10858,6 +10891,8 @@ class MaxTextConfig(
       # support is pending clipped-linears in the vision encoder.
       if self.model_name in ("gemma4-e2b", "gemma4-e4b"):
         raise ValueError(f"Multimodal is not yet supported for {self.model_name}; only text inputs are supported.")
+      if self.model_name == "gemma4-12b":
+        raise ValueError("Multimodal is not yet supported for gemma4-12b; only text inputs are supported.")
       valid_mm_models = (
           "gemma3-4b",
           "gemma3-12b",

@@ -14,7 +14,7 @@
 
 """Utilities for Learn-to-Init phase of the distillation"""
 
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from flax import nnx
 import jax
@@ -136,6 +136,61 @@ def share_frozen_params(
       "kept their own copy because shape, dtype, sharding or values differ."
   )
   return num_shared
+
+
+_POST_DECODER_OFFLOAD_SUBMODULES = frozenset({"decoder_norm", "logits_dense"})
+
+
+def offload_unshared_params(
+    teacher_model: nnx.Module,
+    student_model: nnx.Module,
+    *,
+    skip_submodules: Sequence[str] = (),
+) -> int:
+  """Moves unshared teacher `nnx.Param` arrays to `pinned_host` memory to save device HBM.
+
+  Also sets `parameter_memory_host_offload = True` on post-decoder teacher submodules that
+  run outside the decoder layer staging boundary (`decoder_norm`, `logits_dense`), so
+  unshared offloaded parameters are staged back to device before compute during the teacher
+  forward pass without mutating internal layer submodules (such as `GatedDeltaNet` projections).
+
+  Args:
+    teacher_model: The teacher NNX module whose unshared params will be offloaded.
+    student_model: The student NNX module; params shared by identity are left on device.
+    skip_submodules: Submodule path component names (e.g. `"token_embedder"` when
+      `distill_fused_lm_head=True`) whose unshared params must stay on device.
+
+  Returns:
+    The number of teacher parameters moved to `pinned_host` memory.
+  """
+  student_param_ids = {id(node) for _, node in nnx.graph.iter_graph(student_model) if isinstance(node, nnx.Param)}
+  skip_set = frozenset(skip_submodules)
+  num_unshared_candidates = 0
+  num_offloaded = 0
+  for path, node in nnx.graph.iter_graph(teacher_model):
+    if skip_set and any(str(part) in skip_set for part in path):
+      continue
+    if isinstance(node, nnx.Param) and id(node) not in student_param_ids:
+      num_unshared_candidates += 1
+      val = node.get_value()
+      target_sharding = getattr(val, "sharding", None)
+      if isinstance(target_sharding, jax.sharding.NamedSharding):
+        node.set_value(jax.device_put(val, target_sharding.with_memory_kind("pinned_host")))
+        num_offloaded += 1
+    elif (
+        isinstance(node, nnx.Module)
+        and path
+        and str(path[-1]) in _POST_DECODER_OFFLOAD_SUBMODULES
+        and hasattr(node, "parameter_memory_host_offload")
+    ):
+      setattr(node, "parameter_memory_host_offload", True)
+  if num_offloaded == 0 and num_unshared_candidates > 0:
+    max_logging.warning(
+        f"offload_unshared_params: found {num_unshared_candidates} unshared teacher params, "
+        "but offloaded 0 (arrays lacked NamedSharding)."
+    )
+  max_logging.log(f"offload_unshared_params: placed {num_offloaded} unshared teacher params in pinned_host.")
+  return num_offloaded
 
 
 def prepare_student_weights(

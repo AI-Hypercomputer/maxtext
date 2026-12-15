@@ -33,6 +33,7 @@ Architecture Overview:
    a standard interface (call signature) that the Tunix `DistillationTrainer` expects.
 """
 
+import functools
 import inspect
 import itertools
 import json
@@ -43,6 +44,7 @@ from etils import epath
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
+from jax.interpreters import pxla
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -50,6 +52,7 @@ import re
 import os
 import pathwaysutils
 from orbax import checkpoint
+from orbax.checkpoint import v1 as ocp_v1
 
 # MaxText Imports
 from maxtext.configs import pyconfig
@@ -265,6 +268,10 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
     self.checkpoint_manager: distillation_utils.MaxTextCheckpointManager = None  # pyrefly: ignore[bad-assignment]
     # Mesh used to shard the optimizer state before jitting the train step (see `jit_train_and_eval_step`).
     self.maxtext_mesh: jax.sharding.Mesh | None = None
+    # Donate the model buffers to the jitted train step (`distill_donate_model`, see `jit_train_and_eval_step`).
+    self.donate_model = getattr(student_config, "distill_donate_model", False) is True
+    # Skip `optax.global_norm(grads)` in the train step (`distill_skip_grad_norm`).
+    self.skip_grad_norm = getattr(student_config, "distill_skip_grad_norm", False) is True
     # Optional KL soft stop (`distill_kl_early_stop_enable`): stops training by bounding `train_iterator`.
     self.kl_soft_stop: distillation_utils.KLSoftStopMonitor | None = None
     self.kl_soft_stop_output_dir: str | None = None
@@ -378,17 +385,49 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       max_logging.log(f"_shard_optimizer: resharded {len(resharded)} multi-host arrays on device, e.g. {resharded[:4]}")
 
   def jit_train_and_eval_step(self, skip_jit: bool = False, cache_nnx_graph: bool = False):
-    """Shards the optimizer state onto `maxtext_mesh`, then defers to Tunix.
+    """Returns (train_step, eval_step), jitted once with sharded optimizer state.
 
     Tunix shards the optimizer state on `pxla.thread_resources.env.physical_mesh`,
     which is empty under `jax.set_mesh(...)` (how MaxText activates its mesh), so
-    the optimizer state would otherwise stay unsharded. Sharding it here first
-    makes the Tunix call a no-op re-shard; jitting and buffer donation are
-    unchanged.
+    the optimizer state is sharded onto `maxtext_mesh` here first.
+
+    When `distill_donate_model=True`, the model buffers are donated to the
+    train step together with the optimizer and gradient-accumulator buffers so
+    updated student parameters reuse their HBM buffers. With
+    `distill_donate_model=False` (the default) this defers to Tunix unchanged.
     """
-    if not skip_jit and self._jitted_train_step_fn is None and self.maxtext_mesh is not None:
-      self._shard_optimizer(self.maxtext_mesh)
-    return super().jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph)
+    if not getattr(self, "donate_model", False):
+      if (
+          not skip_jit
+          and self._jitted_train_step_fn is None  # pylint: disable=access-member-before-definition
+          and self.maxtext_mesh is not None
+      ):
+        self._shard_optimizer(self.maxtext_mesh)
+      return super().jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph)
+
+    train_step = self.create_train_step_fn()
+    eval_step = self.create_eval_step_fn()
+    if skip_jit:
+      return train_step, eval_step
+    if self._jitted_train_step_fn is None:  # pylint: disable=access-member-before-definition
+      mesh = self.maxtext_mesh or pxla.thread_resources.env.physical_mesh
+      if mesh is not None and not mesh.empty:
+        self._shard_optimizer(mesh)
+      donate = ("model", "optimizer", "grad_accumulator")
+      max_logging.log(f"jit_train_and_eval_step: donate_argnames={donate}")
+      self._jitted_train_step_fn = nnx.jit(train_step, donate_argnames=donate)
+      self._jitted_eval_step_fn = nnx.jit(eval_step)
+
+      def maybe_cache_and_partial(f, *args):
+        if cache_nnx_graph:
+          return functools.partial(nnx.cached_partial(f, *args))
+        return functools.partial(f, *args)
+
+      self._jitted_train_step_fn = maybe_cache_and_partial(
+          self._jitted_train_step_fn, self.model, self.optimizer, self.grad_accumulator
+      )
+      self._jitted_eval_step_fn = maybe_cache_and_partial(self._jitted_eval_step_fn, self.model)
+    return self._jitted_train_step_fn, self._jitted_eval_step_fn
 
   def _train_step(
       self,
@@ -465,7 +504,12 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
 
     # Compute the gradient norm before the optimizer update so `grads` need not stay live after it.
     tunix_expects_grad_norm = getattr(self, "_tunix_expects_grad_norm", True)
-    grad_norm = optax.global_norm(grads) if tunix_expects_grad_norm else None
+    if not tunix_expects_grad_norm:
+      grad_norm = None
+    elif getattr(self, "skip_grad_norm", False):
+      grad_norm = jnp.zeros((), dtype=jnp.float32)
+    else:
+      grad_norm = optax.global_norm(grads)
 
     optimizer.update(student, grads)
 
@@ -1144,6 +1188,81 @@ def get_maxtext_model(config: pyconfig.HyperParameters, mesh: jax.sharding.Mesh)
 # -----------------------------------------------------------------------------
 
 
+_UNSUPPORTED_TEACHER_OFFLOAD_DECODER_BLOCKS = frozenset(
+    {
+        "gemma4_small",
+        "gpt3",
+        "kimi_linear",
+        "deepseek41",
+        "deepseek4",
+        "ming",
+        "hy4",
+        "muse_spark",
+    }
+)
+_SCANNED_BLOCK_FIXED_CYCLE_LENGTHS = {
+    "gemma3": 6,
+    "gemma4": 6,
+}
+
+
+def _validate_teacher_offload_layout(teacher_config) -> None:
+  """Validates that the teacher model layout supports `distill_offload_unshared_teacher_params`."""
+  use_m3_model = getattr(teacher_config, "use_m3_model", False)
+  if isinstance(use_m3_model, bool) and use_m3_model:
+    raise ValueError("distill_offload_unshared_teacher_params is not supported with use_m3_model=True.")
+  using_pp = getattr(teacher_config, "using_pipeline_parallelism", False)
+  if isinstance(using_pp, bool) and using_pp:
+    raise ValueError("distill_offload_unshared_teacher_params is not supported with using_pipeline_parallelism=True.")
+  engram_layers = getattr(teacher_config, "engram_layers", None)
+  if isinstance(engram_layers, (list, tuple, set, frozenset)) and engram_layers:
+    raise ValueError("distill_offload_unshared_teacher_params is not supported when teacher engram_layers is set.")
+  mtp_num_layers = getattr(teacher_config, "mtp_num_layers", 0)
+  if isinstance(mtp_num_layers, int) and not isinstance(mtp_num_layers, bool) and mtp_num_layers > 0:
+    raise ValueError(
+        "distill_offload_unshared_teacher_params is not supported when teacher mtp_num_layers > 0 "
+        f"(got mtp_num_layers={mtp_num_layers})."
+    )
+  decoder_block = getattr(teacher_config, "decoder_block", None)
+  decoder_block_val = getattr(decoder_block, "value", decoder_block)
+  if isinstance(decoder_block_val, str) and decoder_block_val in _UNSUPPORTED_TEACHER_OFFLOAD_DECODER_BLOCKS:
+    raise ValueError(
+        f"distill_offload_unshared_teacher_params is not supported for {decoder_block_val!r} teachers "
+        "(forward paths do not stage all offloaded parameters back to device)."
+    )
+  scan_layers = getattr(teacher_config, "scan_layers", False)
+  if not (isinstance(scan_layers, bool) and scan_layers):
+    return
+  use_batch_split_schedule = getattr(teacher_config, "use_batch_split_schedule", False)
+  if isinstance(use_batch_split_schedule, bool) and use_batch_split_schedule:
+    raise ValueError(
+        "distill_offload_unshared_teacher_params is not supported with scan_layers=True and "
+        "use_batch_split_schedule=True (batch-split scan bypasses host-offload staging)."
+    )
+  param_scan_axis = getattr(teacher_config, "param_scan_axis", 0)
+  if isinstance(param_scan_axis, int) and param_scan_axis != 0:
+    raise ValueError(
+        "distill_offload_unshared_teacher_params with scan_layers=True requires param_scan_axis=0 "
+        f"(got param_scan_axis={param_scan_axis})."
+    )
+  cycle_len = _SCANNED_BLOCK_FIXED_CYCLE_LENGTHS.get(decoder_block_val) if isinstance(decoder_block_val, str) else None
+  if cycle_len is None and decoder_block_val in ("qwen3_next", "qwen3_5"):
+    cycle_len = getattr(teacher_config, "inhomogeneous_layer_cycle_interval", None)
+  num_layers = getattr(teacher_config, "num_decoder_layers", None)
+  if (
+      isinstance(cycle_len, int)
+      and cycle_len > 0
+      and isinstance(num_layers, int)
+      and num_layers > 0
+      and num_layers % cycle_len != 0
+  ):
+    raise ValueError(
+        f"distill_offload_unshared_teacher_params with scanned {decoder_block_val!r} requires "
+        f"num_decoder_layers ({num_layers}) to be divisible by the block cycle ({cycle_len}) "
+        "because remainder blocks do not stage offloaded parameters."
+    )
+
+
 def validate_config(student_config, teacher_config=None, is_offline: bool = False, mesh=None) -> None:
   """Validates configuration parameters for distillation training."""
   max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
@@ -1157,6 +1276,12 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
       )
     if is_offline or getattr(student_config, "offline_data_dir", ""):
       raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
+  offload_teacher = getattr(student_config, "distill_offload_unshared_teacher_params", False)
+  if isinstance(offload_teacher, bool) and offload_teacher:
+    if is_offline or getattr(student_config, "offline_data_dir", ""):
+      raise ValueError("distill_offload_unshared_teacher_params requires online distillation (offline_data_dir unset).")
+    if teacher_config is not None:
+      _validate_teacher_offload_layout(teacher_config)
   save_trainable_only = getattr(student_config, "distill_save_trainable_params_only", False)
   if isinstance(save_trainable_only, bool) and save_trainable_only:
     if not getattr(student_config, "student_params_to_update", None):
@@ -1279,12 +1404,35 @@ def build_training_components(
   # Prepare optimizer
   optimizer = get_distillation_optimizer(student_config, student_config.steps, model=student_model)
 
-  checkpointing_options = checkpoint.CheckpointManagerOptions(
-      save_interval_steps=student_config.checkpoint_period,
-      max_to_keep=student_config.max_num_checkpoints_to_keep,
-      enable_async_checkpointing=student_config.async_checkpointing,
-      create=True,
+  raw_ckpt_steps = getattr(student_config, "distill_checkpoint_steps", None)
+  ckpt_steps = (
+      sorted({int(s) for s in raw_ckpt_steps}) if isinstance(raw_ckpt_steps, (list, tuple, set, frozenset)) else []
   )
+  if ckpt_steps:
+    max_to_keep = student_config.max_num_checkpoints_to_keep
+    if isinstance(max_to_keep, int) and 0 <= max_to_keep < len(ckpt_steps):
+      max_logging.warning(
+          f"max_num_checkpoints_to_keep ({max_to_keep}) is smaller than len(distill_checkpoint_steps) "
+          f"({len(ckpt_steps)}); earlier step-selected checkpoints will be evicted."
+      )
+    preservation_policy = (
+        ocp_v1.training.preservation_policies.PreserveAll()
+        if max_to_keep is None
+        else ocp_v1.training.preservation_policies.LatestN(n=max_to_keep)
+    )
+    checkpointing_options = checkpoint.CheckpointManagerOptions(
+        save_decision_policy=ocp_v1.training.save_decision_policies.SpecificStepsPolicy(ckpt_steps),
+        preservation_policy=preservation_policy,
+        enable_async_checkpointing=student_config.async_checkpointing,
+        create=True,
+    )
+  else:
+    checkpointing_options = checkpoint.CheckpointManagerOptions(
+        save_interval_steps=student_config.checkpoint_period,
+        max_to_keep=student_config.max_num_checkpoints_to_keep,
+        enable_async_checkpointing=student_config.async_checkpointing,
+        create=True,
+    )
 
   profiler_options = None
   if student_config.profiler == "xplane":
@@ -1412,6 +1560,23 @@ def _train_distill_impl(
       # Store frozen student params that are identical to the teacher's only once.
       if teacher_model and student_config.distill_share_frozen_teacher_weights:
         lti_utils.share_frozen_params(student_model, teacher_model, student_freeze_param_fn)
+      if teacher_model and student_config.distill_offload_unshared_teacher_params is True:
+        effective_teacher_cfg = getattr(teacher_model, "config", None)
+        if effective_teacher_cfg is None:
+          effective_teacher_cfg = teacher_config
+        if effective_teacher_cfg is not None:
+          _validate_teacher_offload_layout(effective_teacher_cfg)
+        # Fused LM head multiplies directly against `token_embedder.embedding`, so keep it on device.
+        skip_submodules = ("token_embedder",) if student_config.distill_fused_lm_head is True else ()
+        lti_utils.offload_unshared_params(teacher_model, student_model, skip_submodules=skip_submodules)
+        if effective_teacher_cfg is not None and hasattr(effective_teacher_cfg, "get_keys"):
+          effective_teacher_cfg.get_keys()["parameter_memory_host_offload"] = True
+        if (
+            teacher_config is not None
+            and teacher_config is not effective_teacher_cfg
+            and hasattr(teacher_config, "get_keys")
+        ):
+          teacher_config.get_keys()["parameter_memory_host_offload"] = True
       student_model.train()
       model_bundle = ModelBundle(teacher_model, student_model)
 
@@ -1543,7 +1708,7 @@ def _train_distill_impl(
 
   # 9. Final Save (Conditional)
   if student_config.save_checkpoint_on_completion:
-    should_save = student_config.steps % student_config.checkpoint_period
+    should_save = _should_save_final_checkpoint(student_config, trainer.train_steps)
 
     if should_save:
       max_logging.log(f"Saving final checkpoint to {student_config.checkpoint_dir}...")
@@ -1604,14 +1769,31 @@ def _save_run_manifest(argv: Sequence[str], config: pyconfig.HyperParameters) ->
     max_logging.log(f"Warning: could not save run manifest: {e}")
 
 
+def _should_save_final_checkpoint(student_config, train_steps: int) -> bool:
+  """Returns whether the final step still needs a forced checkpoint on completion."""
+  ckpt_steps = getattr(student_config, "distill_checkpoint_steps", None)
+  if isinstance(ckpt_steps, (list, tuple, set, frozenset)) and ckpt_steps:
+    return train_steps not in set(ckpt_steps)
+  return bool(student_config.steps % student_config.checkpoint_period)
+
+
 # CLI flags forwarded to the teacher config: the teacher consumes batches from the student-driven input
-# pipeline, so the batch shape must match (validated in `main`).
+# pipeline and shares runtime/infra/checkpointing settings, so these flags must agree across both configs.
 _TEACHER_SHARED_CLI_KEYS = frozenset(
     {
         "per_device_batch_size",
         "max_target_length",
         "max_prefill_predict_length",
         "gradient_accumulation_steps",
+        "skip_jax_distributed_system",
+        "jax_cache_dir",
+        "base_output_directory",
+        "checkpoint_storage_concurrent_gb",
+        "checkpoint_storage_use_ocdbt",
+        "enable_goodput_recording",
+        "monitor_goodput",
+        "enable_checkpoint_cloud_logger",
+        "log_config",
     }
 )
 
@@ -1668,8 +1850,12 @@ def main(argv: Sequence[str]) -> None:
   # Frozen-weight sharing, trainable-only/optimizer-free checkpointing, and offline GRPO are student-only;
   # disable on the teacher config so YAML flags do not fail when `_teacher_argv` strips student CLI overrides.
   teacher_overrides["distill_share_frozen_teacher_weights"] = False
+  teacher_overrides["distill_offload_unshared_teacher_params"] = False
   teacher_overrides["distill_save_trainable_params_only"] = False
   teacher_overrides["distill_skip_optimizer_checkpoint"] = False
+  teacher_overrides["distill_checkpoint_steps"] = []
+  teacher_overrides["distill_donate_model"] = False
+  teacher_overrides["distill_skip_grad_norm"] = False
   teacher_overrides["distill_offline_grpo_advantages_path"] = ""
 
   # Ensure load_parameters_path is set in overrides

@@ -2158,8 +2158,12 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -2218,8 +2222,12 @@ class TrainDistillTest(unittest.TestCase):
             "distill_fused_lm_head": True,
             "distill_lm_head_chunks": 8,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -2247,8 +2255,12 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -2296,8 +2308,12 @@ class TrainDistillTest(unittest.TestCase):
             "distill_layer_indices": [0, 2],
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -3432,8 +3448,320 @@ class ShareFrozenParamsTest(unittest.TestCase):
             SimpleNamespace(**base, student_params_to_update=["decoder/layers_0/"]), is_offline=True
         )
 
+  def test_offload_unshared_params_skips_shared_and_enables_post_decoder_offload(self):
+    """offload_unshared_params moves unshared params to pinned_host and only flags post-decoder submodules."""
 
-class DistillationConfigValidationTest(unittest.TestCase):
+    class _OffloadableSubmodule(nnx.Module):
+
+      def __init__(self, seed):
+        self.scale = nnx.Param(jax.random.normal(jax.random.key(seed), (2,)))
+        self.parameter_memory_host_offload = False
+
+    class _ModelWithSubmodules(nnx.Module):
+
+      def __init__(self, seed):
+        self.frozen_a = nnx.Linear(2, 2, rngs=nnx.Rngs(seed))
+        self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+        self.in_proj_qkvz = _OffloadableSubmodule(seed + 2)
+        self.decoder_norm = _OffloadableSubmodule(seed + 3)
+        self.logits_dense = _OffloadableSubmodule(seed + 4)
+
+    teacher = _ModelWithSubmodules(0)
+    student = _ModelWithSubmodules(0)
+    lti_utils.share_frozen_params(student, teacher, lambda path: path[0] == "frozen_a")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    for _, node in nnx.graph.iter_graph(teacher):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    offloaded = lti_utils.offload_unshared_params(teacher, student)
+    # trainable/{kernel,bias} + in_proj_qkvz/scale + decoder_norm/scale + logits_dense/scale = 5 unshared params.
+    with self.subTest(name="offload_count"):
+      self.assertEqual(offloaded, 5)
+    with self.subTest(name="unshared_in_pinned_host"):
+      self.assertEqual(teacher.trainable.kernel.get_value().sharding.memory_kind, "pinned_host")
+      self.assertEqual(teacher.decoder_norm.scale.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="shared_stays_on_device"):
+      self.assertNotEqual(teacher.frozen_a.kernel.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="post_decoder_flags_enabled"):
+      self.assertTrue(teacher.decoder_norm.parameter_memory_host_offload)
+      self.assertTrue(teacher.logits_dense.parameter_memory_host_offload)
+    with self.subTest(name="internal_layer_flag_unchanged"):
+      self.assertFalse(teacher.in_proj_qkvz.parameter_memory_host_offload)
+
+  def test_offload_unshared_params_skips_token_embedder_when_requested(self):
+    """Skipping `token_embedder` keeps unshared embeddings on device for `distill_fused_lm_head`."""
+
+    class _Embed(nnx.Module):
+
+      def __init__(self, seed):
+        self.embedding = nnx.Param(jax.random.normal(jax.random.key(seed), (4, 2)))
+        self.parameter_memory_host_offload = False
+
+    class _Model(nnx.Module):
+
+      def __init__(self, seed):
+        self.token_embedder = _Embed(seed)
+        self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+
+    teacher = _Model(0)
+    student = _Model(10)
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    for _, node in nnx.graph.iter_graph(teacher):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    offloaded = lti_utils.offload_unshared_params(teacher, student, skip_submodules=("token_embedder",))
+    with self.subTest(name="offloaded_only_non_embedder"):
+      self.assertEqual(offloaded, 2)
+      self.assertEqual(teacher.trainable.kernel.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="embedder_stays_on_device"):
+      self.assertNotEqual(teacher.token_embedder.embedding.get_value().sharding.memory_kind, "pinned_host")
+      self.assertFalse(teacher.token_embedder.parameter_memory_host_offload)
+
+  def test_offload_unshared_params_real_decoder_pinned_host_forward_parity(self):
+    """Real NNXDecoder with offloaded pinned_host params produces identical logits to device reference."""
+    # pylint: disable=import-outside-toplevel
+    from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_TRAIN
+    from maxtext.layers.embeddings import Embed
+    from maxtext.layers.nnx_decoders import NNXDecoder
+
+    cfg = pyconfig.initialize(
+        ["", get_test_config_path()],
+        override_model_config=True,
+        per_device_batch_size=1.0,
+        run_name="offload_real_decoder_test",
+        enable_checkpointing=False,
+        base_num_decoder_layers=2,
+        attention="dot_product",
+        max_target_length=8,
+        base_emb_dim=32,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        base_mlp_dim=64,
+        head_dim=16,
+        vocab_size=64,
+        scan_layers=False,
+        remat_policy="full",
+        dtype="float32",
+        weight_dtype="float32",
+        matmul_precision="highest",
+        skip_jax_distributed_system=True,
+    )
+    mesh = jax.sharding.Mesh(train_distill.maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    def _build_pair():
+      dec = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      emb = Embed(
+          num_embeddings=cfg.vocab_size,
+          num_features=cfg.emb_dim,
+          dtype=cfg.dtype,
+          embedding_init=jax.nn.initializers.normal(stddev=1.0),
+          config=cfg,
+          mesh=mesh,
+          rngs=nnx.Rngs(0),
+      )
+      return dec, emb
+
+    teacher_dec, teacher_emb = nnx.jit(_build_pair)()
+    student_dec, _ = nnx.jit(_build_pair)()
+    for _, node in nnx.graph.iter_graph(teacher_dec):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    ids = jax.random.randint(jax.random.PRNGKey(0), (1, cfg.max_target_length), 0, cfg.vocab_size)
+    seg = jnp.full((1, cfg.max_target_length), DECODING_ACTIVE_SEQUENCE_INDICATOR)
+    pos = jnp.broadcast_to(jnp.arange(cfg.max_target_length)[None], (1, cfg.max_target_length))
+
+    @nnx.jit
+    def _fwd(dec, emb):
+      return dec(emb, ids, pos, decoder_segment_ids=seg, deterministic=True, model_mode=MODEL_MODE_TRAIN)[0]
+
+    ref_logits = np.asarray(_fwd(teacher_dec, teacher_emb))
+    offloaded = lti_utils.offload_unshared_params(teacher_dec, student_dec)
+    cfg.get_keys()["parameter_memory_host_offload"] = True
+    offload_logits = np.asarray(_fwd(teacher_dec, teacher_emb))
+    with self.subTest(name="offloaded_params"):
+      self.assertGreater(offloaded, 0)
+      self.assertEqual(teacher_dec.decoder_norm.scale.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="logits_parity"):
+      np.testing.assert_allclose(offload_logits, ref_logits, rtol=1e-5, atol=1e-5)
+
+  def test_offload_unshared_params_fused_lm_head_keeps_embedder_on_device_and_matches_forward(self):
+    """Real pinned_host offload with `skip_submodules=('token_embedder',)` runs fused LM head cleanly."""
+    # pylint: disable=import-outside-toplevel
+    from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_TRAIN
+    from maxtext.layers.embeddings import Embed
+    from maxtext.layers.nnx_decoders import NNXDecoder
+
+    class _TeacherWrapper(nnx.Module):
+
+      def __init__(self, token_embedder, decoder):
+        self.token_embedder = token_embedder
+        self.decoder = decoder
+
+    cfg = pyconfig.initialize(
+        ["", get_test_config_path()],
+        override_model_config=True,
+        per_device_batch_size=1.0,
+        run_name="offload_fused_lm_head_test",
+        enable_checkpointing=False,
+        base_num_decoder_layers=2,
+        attention="dot_product",
+        max_target_length=8,
+        base_emb_dim=32,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        base_mlp_dim=64,
+        head_dim=16,
+        vocab_size=64,
+        logits_via_embedding=True,
+        scan_layers=False,
+        remat_policy="full",
+        dtype="float32",
+        weight_dtype="float32",
+        matmul_precision="highest",
+        skip_jax_distributed_system=True,
+    )
+    mesh = jax.sharding.Mesh(train_distill.maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    def _build_model():
+      emb = Embed(
+          num_embeddings=cfg.vocab_size,
+          num_features=cfg.emb_dim,
+          dtype=cfg.dtype,
+          embedding_init=jax.nn.initializers.normal(stddev=1.0),
+          config=cfg,
+          mesh=mesh,
+          rngs=nnx.Rngs(0),
+      )
+      dec = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      return _TeacherWrapper(emb, dec)
+
+    teacher = nnx.jit(_build_model)()
+    student = nnx.jit(_build_model)()
+    for _, node in nnx.graph.iter_graph(teacher):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    ids = jax.random.randint(jax.random.PRNGKey(0), (1, cfg.max_target_length), 0, cfg.vocab_size)
+    seg = jnp.full((1, cfg.max_target_length), DECODING_ACTIVE_SEQUENCE_INDICATOR)
+    pos = jnp.broadcast_to(jnp.arange(cfg.max_target_length)[None], (1, cfg.max_target_length))
+
+    @nnx.jit
+    def _fused_forward(model):
+      _, hidden, _ = model.decoder(
+          model.token_embedder,
+          ids,
+          pos,
+          decoder_segment_ids=seg,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      # Fused LM head multiplies hidden states directly against `token_embedder.embedding`.
+      return jnp.einsum("bsd,vd->bsv", hidden, model.token_embedder.embedding.get_value())
+
+    ref_logits = np.asarray(_fused_forward(teacher))
+    offloaded = lti_utils.offload_unshared_params(teacher, student, skip_submodules=("token_embedder",))
+    cfg.get_keys()["parameter_memory_host_offload"] = True
+    offload_logits = np.asarray(_fused_forward(teacher))
+    with self.subTest(name="decoder_offloaded"):
+      self.assertGreater(offloaded, 0)
+      self.assertEqual(teacher.decoder.decoder_norm.scale.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="embedder_kept_on_device"):
+      self.assertNotEqual(teacher.token_embedder.embedding.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="fused_logits_parity"):
+      np.testing.assert_allclose(offload_logits, ref_logits, rtol=1e-5, atol=1e-5)
+
+  def test_train_distill_impl_wires_teacher_offload_and_effective_config(self):
+    """_train_distill_impl validates teacher_model.config, passes skip_submodules, and flips both configs."""
+    student_cfg = mock.Mock()
+    student_cfg.mesh_axes = ("data",)
+    student_cfg.logical_axis_rules = []
+    student_cfg.load_parameters_path = "gs://student"
+    student_cfg.student_params_to_update = []
+    student_cfg.distill_weights_copy_map = {}
+    student_cfg.distill_student_weights_share_map = {}
+    student_cfg.distill_share_frozen_teacher_weights = False
+    student_cfg.distill_offload_unshared_teacher_params = True
+    student_cfg.distill_fused_lm_head = True
+    student_cfg.distill_save_trainable_params_only = False
+    student_cfg.distill_offline_grpo_advantages_path = ""
+    student_cfg.steps = 1
+    student_cfg.eval_interval = 0
+    student_cfg.learn_to_init_mode = False
+    student_cfg.save_checkpoint_on_completion = False
+    student_cfg.enable_goodput_recording = False
+    student_cfg.get_keys.return_value = {}
+
+    teacher_keys = {}
+    effective_keys = {}
+    teacher_cfg = mock.Mock()
+    teacher_cfg.load_parameters_path = "gs://teacher"
+    teacher_cfg.get_keys.return_value = teacher_keys
+    effective_teacher_cfg = SimpleNamespace(
+        decoder_block="gemma4",
+        scan_layers=True,
+        param_scan_axis=0,
+        num_decoder_layers=12,
+        using_pipeline_parallelism=False,
+        engram_layers=[],
+        get_keys=lambda: effective_keys,
+    )
+    mock_teacher = mock.Mock()
+    mock_teacher.config = effective_teacher_cfg
+    mock_student = mock.Mock()
+    mock_trainer = mock.Mock()
+    mock_trainer._train_steps = 0
+    mock_trainer.train_steps = 0
+    mock_trainer.iter_steps = 0
+    mock_trainer.with_gen_model_input_fn.return_value = mock_trainer
+
+    with (
+        mock.patch.object(train_distill.maxtext_utils, "create_device_mesh", return_value=np.array(jax.devices()[:1])),
+        mock.patch.object(train_distill, "validate_config"),
+        mock.patch.object(train_distill, "get_maxtext_model", side_effect=[mock_teacher, mock_student]),
+        mock.patch.object(train_distill.lti_utils, "prepare_student_weights"),
+        mock.patch.object(train_distill.quantizations, "apply_initial_weight_sparsity"),
+        mock.patch.object(train_distill.lti_utils, "offload_unshared_params", return_value=4) as mock_offload,
+        mock.patch.object(
+            train_distill, "build_training_components", return_value=(mock.Mock(), mock.Mock(), mock.Mock())
+        ),
+        mock.patch.object(train_distill, "MaxTextDistillationTrainer", return_value=mock_trainer),
+        mock.patch.object(
+            train_distill.input_pipeline_interface, "create_data_iterator", return_value=(mock.Mock(), None)
+        ),
+    ):
+      train_distill._train_distill_impl(student_cfg, teacher_cfg, is_offline=False)
+
+    with self.subTest(name="offload_skips_token_embedder"):
+      mock_offload.assert_called_once_with(mock_teacher, mock_student, skip_submodules=("token_embedder",))
+    with self.subTest(name="effective_config_updated"):
+      self.assertTrue(effective_keys.get("parameter_memory_host_offload"))
+    with self.subTest(name="outer_teacher_config_updated"):
+      self.assertTrue(teacher_keys.get("parameter_memory_host_offload"))
+
+  def test_offload_unshared_params_warns_when_zero_offloaded(self):
+    """Logs a warning if unshared teacher params existed but none had NamedSharding."""
+
+    class _Plain(nnx.Module):
+
+      def __init__(self):
+        self.weight = nnx.Param(np.ones((2, 2), dtype=np.float32))
+
+    teacher = _Plain()
+    student = _Plain()
+    with mock.patch.object(lti_utils.max_logging, "warning") as mock_warn:
+      offloaded = lti_utils.offload_unshared_params(teacher, student)
+    self.assertEqual(offloaded, 0)
+    mock_warn.assert_called_once()
+
+
+class DistillationConfigValidationTest(parameterized.TestCase):
   """Validators for the distillation memory/efficiency config fields."""
 
   def _init(self, *overrides):
@@ -3573,6 +3901,480 @@ class DistillationConfigValidationTest(unittest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "student_params_to_update"):
       train_distill.validate_config(cfg, is_offline=False)
+
+  def test_offload_unshared_teacher_params_requires_online(self):
+    with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
+      self._init("distill_offload_unshared_teacher_params=True", "offline_data_dir=/tmp/offline")
+
+  def test_offload_unshared_teacher_params_enabled_online(self):
+    cfg = self._init("distill_offload_unshared_teacher_params=True")
+    self.assertTrue(cfg.distill_offload_unshared_teacher_params)
+
+  def test_rl_config_rejects_offload_unshared_teacher_params_offline(self):
+    with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
+      config_types.RLConfig(
+          run_name="test",
+          model_name="qwen3-4b",
+          distill_offload_unshared_teacher_params=True,
+          offline_data_dir="/tmp/offline",
+      )
+
+  def test_validate_config_rejects_offload_unshared_teacher_params_offline(self):
+    cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_offload_unshared_teacher_params=True,
+        offline_data_dir="",
+    )
+    with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
+      train_distill.validate_config(cfg, is_offline=True)
+
+  @parameterized.named_parameters(
+      ("pipeline_parallelism", {"using_pipeline_parallelism": True}, "using_pipeline_parallelism"),
+      ("engram_layers", {"engram_layers": [2]}, "engram_layers"),
+      ("mtp_num_layers", {"mtp_num_layers": 1}, "mtp_num_layers"),
+      ("gemma4_small", {"decoder_block": "gemma4_small"}, "gemma4_small"),
+      ("gpt3", {"decoder_block": "gpt3"}, "gpt3"),
+      ("kimi_linear", {"decoder_block": "kimi_linear"}, "kimi_linear"),
+      ("deepseek41", {"decoder_block": "deepseek41"}, "deepseek41"),
+      ("deepseek4", {"decoder_block": "deepseek4"}, "deepseek4"),
+      ("ming", {"decoder_block": "ming"}, "ming"),
+      ("hy4", {"decoder_block": "hy4"}, "hy4"),
+      ("muse_spark", {"decoder_block": "muse_spark"}, "muse_spark"),
+      ("use_m3_model", {"use_m3_model": True}, "use_m3_model=True"),
+      (
+          "scanned_deepseek_batch_split_schedule",
+          {"decoder_block": "deepseek", "scan_layers": True, "use_batch_split_schedule": True},
+          "use_batch_split_schedule",
+      ),
+      (
+          "scanned_nonzero_axis",
+          {"decoder_block": "gemma4", "scan_layers": True, "param_scan_axis": 1},
+          "param_scan_axis=0",
+      ),
+      (
+          "scanned_gemma3_remainder",
+          {"decoder_block": "gemma3", "scan_layers": True, "num_decoder_layers": 7},
+          "remainder",
+      ),
+      (
+          "scanned_gemma4_remainder",
+          {"decoder_block": "gemma4", "scan_layers": True, "num_decoder_layers": 7},
+          "remainder",
+      ),
+      (
+          "scanned_qwen3_next_remainder",
+          {
+              "decoder_block": "qwen3_next",
+              "scan_layers": True,
+              "num_decoder_layers": 5,
+              "inhomogeneous_layer_cycle_interval": 4,
+          },
+          "remainder",
+      ),
+  )
+  def test_validate_config_rejects_unsupported_teacher_offload_layouts(self, teacher_overrides, expected_regex):
+    student_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_offload_unshared_teacher_params=True,
+        offline_data_dir="",
+    )
+    teacher_defaults = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+        "decoder_block": "gemma4",
+        "scan_layers": False,
+        "param_scan_axis": 0,
+        "num_decoder_layers": 12,
+        "using_pipeline_parallelism": False,
+        "engram_layers": [],
+    }
+    teacher_cfg = SimpleNamespace(**{**teacher_defaults, **teacher_overrides})
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      train_distill.validate_config(student_cfg, teacher_cfg, is_offline=False)
+
+  def test_validate_config_allows_scanned_gemma4_divisible_layers(self):
+    student_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_offload_unshared_teacher_params=True,
+        offline_data_dir="",
+    )
+    teacher_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        decoder_block="gemma4",
+        scan_layers=True,
+        param_scan_axis=0,
+        num_decoder_layers=30,
+        using_pipeline_parallelism=False,
+        engram_layers=[],
+    )
+    train_distill.validate_config(student_cfg, teacher_cfg, is_offline=False)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_offload_unshared_teacher_params_on_teacher(self, unused_mock_pathways, mock_train):
+    """YAML distill_offload_unshared_teacher_params=True stays on student and is disabled on teacher."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_offload_unshared_teacher_params: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(["train_distill.py", yml_path])
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_offload_unshared_teacher_params)
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_offload_unshared_teacher_params)
+
+  def test_distill_checkpoint_steps_rejects_negative_steps(self):
+    with self.assertRaisesRegex(ValueError, "distill_checkpoint_steps"):
+      self._init("distill_checkpoint_steps=[1,-5]")
+
+  def test_rl_config_rejects_negative_distill_checkpoint_steps(self):
+    with self.assertRaisesRegex(ValueError, "distill_checkpoint_steps"):
+      config_types.RLConfig(
+          run_name="test",
+          model_name="qwen3-4b",
+          distill_checkpoint_steps=[1, -5],
+      )
+
+  def test_distill_checkpoint_steps_builds_specific_steps_policy(self):
+    student_cfg = self._init("distill_checkpoint_steps=[150,50,150,500]", "max_num_checkpoints_to_keep=5")
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+    ):
+      _, _, train_cfg = train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    save_policy = train_cfg.checkpointing_options.save_decision_policy
+    preserve_policy = train_cfg.checkpointing_options.preservation_policy
+    with self.subTest(name="config_list"):
+      self.assertEqual(student_cfg.distill_checkpoint_steps, [150, 50, 150, 500])
+    with self.subTest(name="specific_steps_policy_type_and_steps"):
+      self.assertIsInstance(save_policy, train_distill.ocp_v1.training.save_decision_policies.SpecificStepsPolicy)
+      self.assertEqual(list(save_policy.steps), [50, 150, 500])
+    with self.subTest(name="explicit_max_to_keep_policy"):
+      self.assertIsInstance(preserve_policy, train_distill.ocp_v1.training.preservation_policies.LatestN)
+      self.assertEqual(preserve_policy.n, 5)
+
+  def test_distill_checkpoint_steps_default_max_to_keep_preserves_all(self):
+    """Leaving max_num_checkpoints_to_keep=None preserves all step-selected checkpoints (>3)."""
+    student_cfg = self._init("distill_checkpoint_steps=[10,20,30,40,50]")
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+    ):
+      _, _, train_cfg = train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    save_policy = train_cfg.checkpointing_options.save_decision_policy
+    with self.subTest(name="specific_steps"):
+      self.assertIsInstance(save_policy, train_distill.ocp_v1.training.save_decision_policies.SpecificStepsPolicy)
+      self.assertEqual(list(save_policy.steps), [10, 20, 30, 40, 50])
+    with self.subTest(name="preserve_all_policy"):
+      self.assertIsInstance(
+          train_cfg.checkpointing_options.preservation_policy,
+          train_distill.ocp_v1.training.preservation_policies.PreserveAll,
+      )
+    with self.subTest(name="max_to_keep_unset"):
+      self.assertIsNone(train_cfg.checkpointing_options.max_to_keep)
+
+  @parameterized.named_parameters(
+      ("smaller_positive", 2),
+      ("zero", 0),
+  )
+  def test_distill_checkpoint_steps_warns_when_max_to_keep_too_small(self, max_to_keep):
+    student_cfg = self._init("distill_checkpoint_steps=[50,100,150]", f"max_num_checkpoints_to_keep={max_to_keep}")
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+        mock.patch.object(train_distill.max_logging, "warning") as mock_warn,
+    ):
+      train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    mock_warn.assert_called_once()
+
+  def test_distill_donate_model_defaults_to_false(self):
+    cfg = self._init()
+    self.assertFalse(cfg.distill_donate_model)
+
+  def test_should_save_final_checkpoint_skips_step_already_in_checkpoint_steps(self):
+    cfg = SimpleNamespace(distill_checkpoint_steps=[50, 100], steps=100, checkpoint_period=30)
+    self.assertFalse(train_distill._should_save_final_checkpoint(cfg, train_steps=100))  # pylint: disable=protected-access
+
+  def test_should_save_final_checkpoint_saves_step_not_in_checkpoint_steps(self):
+    cfg = SimpleNamespace(distill_checkpoint_steps=[50, 100], steps=100, checkpoint_period=100)
+    self.assertTrue(train_distill._should_save_final_checkpoint(cfg, train_steps=75))  # pylint: disable=protected-access
+
+  def test_should_save_final_checkpoint_uses_period_when_checkpoint_steps_empty(self):
+    cfg = SimpleNamespace(distill_checkpoint_steps=[], steps=100, checkpoint_period=30)
+    self.assertTrue(train_distill._should_save_final_checkpoint(cfg, train_steps=100))  # pylint: disable=protected-access
+
+  def test_teacher_argv_forwards_runtime_infra_and_checkpointing_flags(self):
+    argv = [
+        "train_distill.py",
+        "config.yml",
+        "skip_jax_distributed_system=True",
+        "jax_cache_dir=/tmp/cache",
+        "base_output_directory=gs://out",
+        "checkpoint_storage_concurrent_gb=32",
+        "checkpoint_storage_use_ocdbt=True",
+        "enable_goodput_recording=False",
+        "monitor_goodput=False",
+        "enable_checkpoint_cloud_logger=False",
+        "log_config=False",
+        "weight_sparsity_n=2",
+        "distill_donate_model=True",
+    ]
+    forwarded = train_distill._teacher_argv(argv)  # pylint: disable=protected-access
+    self.assertEqual(
+        forwarded,
+        [
+            "train_distill.py",
+            "config.yml",
+            "skip_jax_distributed_system=True",
+            "jax_cache_dir=/tmp/cache",
+            "base_output_directory=gs://out",
+            "checkpoint_storage_concurrent_gb=32",
+            "checkpoint_storage_use_ocdbt=True",
+            "enable_goodput_recording=False",
+            "monitor_goodput=False",
+            "enable_checkpoint_cloud_logger=False",
+            "log_config=False",
+        ],
+    )
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_resets_student_only_distill_flags_on_teacher(self, unused_mock_pathways, mock_train):
+    """YAML distill_checkpoint_steps/donate_model/skip_grad_norm stay on student and reset on teacher."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_checkpoint_steps: [10, 20]\n"
+          "distill_donate_model: true\n"
+          "distill_skip_grad_norm: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(["train_distill.py", yml_path])
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertEqual(student_cfg.distill_checkpoint_steps, [10, 20])
+      self.assertTrue(student_cfg.distill_donate_model)
+      self.assertTrue(student_cfg.distill_skip_grad_norm)
+    with self.subTest(name="teacher_reset"):
+      self.assertEqual(teacher_cfg.distill_checkpoint_steps, [])
+      self.assertFalse(teacher_cfg.distill_donate_model)
+      self.assertFalse(teacher_cfg.distill_skip_grad_norm)
+
+  def _make_mock_jit_trainer(self, donate_model: bool):
+    """Constructs a minimal trainer stub for testing `jit_train_and_eval_step`."""
+    # pylint: disable=no-value-for-parameter,protected-access
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.donate_model = donate_model
+    trainer.maxtext_mesh = None
+    trainer._jitted_train_step_fn = None
+    trainer._jitted_eval_step_fn = None
+    trainer.model = mock.Mock()
+    trainer.optimizer = mock.Mock()
+    trainer.grad_accumulator = mock.Mock()
+    trainer.create_train_step_fn = mock.Mock(return_value=lambda *a, **kw: None)
+    trainer.create_eval_step_fn = mock.Mock(return_value=lambda *a, **kw: None)
+    return trainer
+
+  def test_jit_train_and_eval_step_donates_model_when_enabled(self):
+    trainer = self._make_mock_jit_trainer(donate_model=True)
+    with mock.patch.object(nnx, "jit", side_effect=lambda fn, **kw: fn) as mock_jit:
+      trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    self.assertEqual(mock_jit.call_args_list[0].kwargs["donate_argnames"], ("model", "optimizer", "grad_accumulator"))
+
+  def test_jit_train_and_eval_step_defers_to_super_when_donate_disabled(self):
+    trainer = self._make_mock_jit_trainer(donate_model=False)
+    with mock.patch.object(
+        train_distill.peft_trainer.PeftTrainer, "jit_train_and_eval_step", return_value=("t", "e")
+    ) as mock_super:
+      res = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    with self.subTest(name="delegated"):
+      mock_super.assert_called_once_with(skip_jit=False, cache_nnx_graph=False)
+    with self.subTest(name="return_value"):
+      self.assertEqual(res, ("t", "e"))
+
+  def test_jit_train_step_with_donate_model_runs_two_real_steps(self):
+    """Unmocked 2-step nnx.jit(..., donate_argnames=('model', 'optimizer', 'grad_accumulator')) updates student."""
+    # pylint: disable=no-value-for-parameter,protected-access
+    teacher = nnx.Linear(2, 2, rngs=nnx.Rngs(1))
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    init_student_kernel = np.array(student.kernel.get_value(), copy=True)
+    init_teacher_kernel = np.array(teacher.kernel.get_value(), copy=True)
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=nnx.Param)
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.donate_model = True
+    trainer.skip_grad_norm = False
+    trainer.wrt_filter = nnx.Param
+    trainer._tunix_expects_grad_norm = True
+    trainer.maxtext_mesh = None
+    trainer._jitted_train_step_fn = None
+    trainer._jitted_eval_step_fn = None
+    trainer.model = bundle
+    trainer.optimizer = opt
+    trainer.grad_accumulator = None
+    trainer.gen_model_input_fn = lambda x: x
+    trainer.strategy = mock.Mock()
+    trainer.strategy.student_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.teacher_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.create_labels = lambda targets, **kw: targets
+    trainer.strategy.compute_loss = lambda s_out, t_out, labels, **kw: (jnp.sum((s_out - t_out) ** 2), {})
+    trainer.create_train_step_fn = lambda: trainer._train_step
+    trainer.create_eval_step_fn = lambda: lambda model, batch: (jnp.array(0.0), {})
+    batch = {
+        "input_tokens": jnp.ones((1, 2), dtype=jnp.float32),
+        "positions": None,
+        "targets": jnp.ones((1, 2), dtype=jnp.float32),
+    }
+    jitted_train, _ = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    loss_1, _, _ = jitted_train(batch)
+    loss_2, _, _ = jitted_train(batch)
+    with self.subTest(name="loss_decreased"):
+      self.assertLess(float(loss_2), float(loss_1))
+    with self.subTest(name="student_updated"):
+      self.assertFalse(np.allclose(np.asarray(student.kernel.get_value()), init_student_kernel))
+    with self.subTest(name="teacher_unchanged"):
+      np.testing.assert_array_equal(np.asarray(teacher.kernel.get_value()), init_teacher_kernel)
+
+  def test_jit_train_step_with_donate_model_cached_graph_shared_params_and_eval(self):
+    """Unmocked 2-step donate_model with `cache_nnx_graph=True`, shared frozen params, and interleaved eval."""
+    # pylint: disable=no-value-for-parameter,protected-access
+
+    class _TwoLayer(nnx.Module):
+
+      def __init__(self, seed):
+        self.frozen = nnx.Linear(2, 2, rngs=nnx.Rngs(seed))
+        self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+
+      def __call__(self, x):
+        return self.trainable(self.frozen(x))
+
+    teacher = _TwoLayer(0)
+    student = _TwoLayer(0)
+    student.trainable.kernel.set_value(student.trainable.kernel.get_value() + 1.0)
+    shared_count = lti_utils.share_frozen_params(student, teacher, lambda path: path[0] == "frozen")
+    init_frozen = np.array(teacher.frozen.kernel.get_value(), copy=True)
+    init_student_trainable = np.array(student.trainable.kernel.get_value(), copy=True)
+    init_teacher_trainable = np.array(teacher.trainable.kernel.get_value(), copy=True)
+
+    def _trainable_filter(path, val):
+      return isinstance(val, nnx.Param) and path[0] == "trainable"
+
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=_trainable_filter)
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.donate_model = True
+    trainer.skip_grad_norm = False
+    trainer.wrt_filter = _trainable_filter
+    trainer._tunix_expects_grad_norm = True
+    trainer.maxtext_mesh = None
+    trainer._jitted_train_step_fn = None
+    trainer._jitted_eval_step_fn = None
+    trainer.model = bundle
+    trainer.optimizer = opt
+    trainer.grad_accumulator = None
+    trainer.gen_model_input_fn = lambda x: x
+    trainer.strategy = mock.Mock()
+    trainer.strategy.student_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.teacher_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.create_labels = lambda targets, **kw: targets
+    trainer.strategy.compute_loss = lambda s_out, t_out, labels, **kw: (jnp.sum((s_out - t_out) ** 2), {})
+    trainer.strategy.compute_eval_loss = lambda s_out, labels: (jnp.sum((s_out - labels) ** 2), {})
+    trainer.create_train_step_fn = lambda: trainer._train_step
+    trainer.create_eval_step_fn = lambda: trainer._eval_step
+    input_tokens = jnp.ones((1, 2), dtype=jnp.float32)
+    batch = {
+        "input_tokens": input_tokens,
+        "positions": None,
+        "targets": jnp.asarray(teacher(input_tokens)),
+    }
+    jitted_train, jitted_eval = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=True)
+    loss_1, _, _ = jitted_train(batch)
+    eval_1, _ = jitted_eval(batch)
+    loss_2, _, _ = jitted_train(batch)
+    eval_2, _ = jitted_eval(batch)
+    with self.subTest(name="shared_frozen_params"):
+      self.assertGreater(shared_count, 0)
+      self.assertIs(student.frozen.kernel, teacher.frozen.kernel)
+    with self.subTest(name="losses_decrease_across_interleaved_eval"):
+      self.assertLess(float(loss_2), float(loss_1))
+      self.assertLess(float(eval_2), float(eval_1))
+    with self.subTest(name="trainable_updated_and_frozen_preserved"):
+      self.assertFalse(np.allclose(np.asarray(student.trainable.kernel.get_value()), init_student_trainable))
+      np.testing.assert_array_equal(np.asarray(teacher.trainable.kernel.get_value()), init_teacher_trainable)
+      np.testing.assert_array_equal(np.asarray(teacher.frozen.kernel.get_value()), init_frozen)
+
+  def _make_train_step_fixture(self, skip_grad_norm: bool):
+    """Builds a minimal offline `_train_step` fixture for testing `distill_skip_grad_norm`."""
+    # pylint: disable=no-value-for-parameter,protected-access
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    bundle = train_distill.ModelBundle(teacher_model=None, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=nnx.Param)
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.wrt_filter = nnx.Param
+    trainer._tunix_expects_grad_norm = True
+    trainer.skip_grad_norm = skip_grad_norm
+    trainer.gen_model_input_fn = lambda x: x
+    trainer.strategy = mock.Mock()
+    trainer.strategy.student_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.create_labels = lambda targets, **kw: targets
+    trainer.strategy.compute_loss = lambda s_out, t_out, labels, **kw: (jnp.sum(s_out**2), {})
+    batch = {
+        "input_tokens": jnp.ones((1, 2), dtype=jnp.float32),
+        "positions": None,
+        "targets": jnp.ones((1, 2), dtype=jnp.float32),
+        "teacher_output": jnp.zeros((1, 2), dtype=jnp.float32),
+    }
+    return trainer, bundle, opt, batch
+
+  def test_train_step_skip_grad_norm_true_returns_zero(self):
+    trainer, bundle, opt, batch = self._make_train_step_fixture(skip_grad_norm=True)
+    with mock.patch.object(optax, "global_norm", wraps=optax.global_norm) as mock_gn:
+      _, _, grad_norm = trainer._train_step(bundle, opt, None, batch)  # pylint: disable=protected-access
+    with self.subTest(name="global_norm_not_called"):
+      mock_gn.assert_not_called()
+    with self.subTest(name="grad_norm_zero"):
+      self.assertEqual(float(grad_norm), 0.0)
+
+  def test_train_step_skip_grad_norm_false_computes_norm(self):
+    trainer, bundle, opt, batch = self._make_train_step_fixture(skip_grad_norm=False)
+    with mock.patch.object(optax, "global_norm", wraps=optax.global_norm) as mock_gn:
+      _, _, grad_norm = trainer._train_step(bundle, opt, None, batch)  # pylint: disable=protected-access
+    with self.subTest(name="global_norm_called"):
+      mock_gn.assert_called_once()
+    with self.subTest(name="grad_norm_positive"):
+      self.assertGreater(float(grad_norm), 0.0)
 
   def test_train_distill_forwards_grpo_shaping_config_to_strategy(self):
     """Verifies build_training_components plumbs GRPO shaping fields into CombinedDistillationStrategy."""

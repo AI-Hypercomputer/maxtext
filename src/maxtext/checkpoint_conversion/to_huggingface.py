@@ -99,6 +99,7 @@ from maxtext.checkpoint_conversion.utils.utils import (
     MemoryMonitorTqdm,
     print_peak_memory,
     save_adapter_files,
+    load_passthrough_hf_weights_by_prefix,
 )
 from maxtext.utils import index_share_utils
 from maxtext.utils import max_logging
@@ -599,6 +600,13 @@ def _transform_weights_to_full_model(config, filtered_map_keys, state_dict, para
   return dict(processed_params_list)
 
 
+_ENCODER_FREE_PASSTHROUGH_PREFIXES = (
+    "model.vision_embedder.",
+    "model.embed_vision.embedding_projection",
+    "model.embed_audio.embedding_projection",
+)
+
+
 def _transform_and_save_weights(
     config,
     lora_restore_path,
@@ -612,6 +620,8 @@ def _transform_and_save_weights(
     hf_config_obj,
     tokenizer,
     processor,
+    passthrough_source: str | None = None,
+    hf_token: str | None = None,
 ):
   """Orchestrates weight transformation and saving based on conversion mode."""
   start = time.time()
@@ -628,6 +638,23 @@ def _transform_and_save_weights(
 
     if not transformed_hf_weights:
       raise ValueError("Error: No weights were transformed. Check mappings and parameter paths.")
+
+    hf_dict = hf_config_obj.to_dict() if hasattr(hf_config_obj, "to_dict") else {}
+    vcfg = hf_dict.get("vision_config") or {}
+    if (
+        not config.use_multimodal
+        and hf_dict.get("model_type") == "gemma4_unified"
+        and vcfg
+        and not vcfg.get("num_hidden_layers", 0)
+        and passthrough_source
+    ):
+      passthrough = load_passthrough_hf_weights_by_prefix(
+          passthrough_source,
+          _ENCODER_FREE_PASSTHROUGH_PREFIXES,
+          token=hf_token,
+          existing_keys=set(transformed_hf_weights),
+      )
+      transformed_hf_weights.update(passthrough)
 
     max_logging.log("\nSaving HuggingFace model...")
     save_model_files(transformed_hf_weights, hf_config_obj, tokenizer, processor, output_directory)
@@ -787,6 +814,8 @@ def main(argv: Sequence[str]) -> None:
       hf_config_obj,
       tokenizer,
       processor,
+      passthrough_source=hf_tokenizer_id,
+      hf_token=hf_token,
   )
 
   max_logging.log(f"Overall Elapse: {(time.time() - overall_start) / 60:.2f} min")

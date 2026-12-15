@@ -1912,6 +1912,9 @@ class NNXDecoder(nnx.Module):
         current_params = moe.reduce_scatter_gathered_grads(current_params, gathered_grad_shardings)
 
       if self.config.parameter_memory_host_offload:
+        # Order each block's host-to-device copy after the incoming carry so unrolled scans
+        # (e.g., Gemma 4 scanned blocks) cannot hoist every block's weights into HBM up front.
+        carry, current_params = jax.lax.optimization_barrier((carry, current_params))
         current_params = jax.tree.map(
             lambda x: jax.device_put(x, max_utils.device_space()),
             current_params,
@@ -2455,6 +2458,7 @@ class NNXDecoder(nnx.Module):
             "gemma3-4b",
             "gemma3-12b",
             "gemma3-27b",
+            "gemma4-12b",
             "gemma4-26b",
             "gemma4-31b",
             "gemma4-e2b",
@@ -3314,6 +3318,8 @@ class NNXDecoder(nnx.Module):
 
         def pure_layer_fn(graphdef_in, state_in, y_in, kv_in, valid_kwargs):
           if cfg.parameter_memory_host_offload:
+            # Order this layer's host->device weight copy after the previous layer's output.
+            y_in, state_in = jax.lax.optimization_barrier((y_in, state_in))
             state_in = jax.tree.map(
                 lambda x: jax.device_put(x, max_utils.device_space()),
                 state_in,
@@ -3347,22 +3353,26 @@ class NNXDecoder(nnx.Module):
             Output hidden-state tensor produced by `layer`.
           """
           graphdef_p, params, non_params = nnx.split(layer, nnx.Param, ...)
+          # Params are scan xs, not carry: a carried param would be a loop output, so a host-offloaded layer
+          # would be materialized on device (or copied back to host) around the loop on every step.
+          params_xs = jax.tree.map(lambda x: x[None], params)
+          non_params_xs = jax.tree.map(lambda x: x[None], non_params)
 
-          def body(carry, non_params_slice):
-            y_c, orig_params = carry
-            params_c = orig_params
+          def body(y_c, slice_xs):
+            params_c, non_params_slice = slice_xs
             if cfg.parameter_memory_host_offload:
+              # Stream this layer's weights host->device only once the previous layer's output exists, so that
+              # XLA cannot hoist all layers' copies ahead of compute (which keeps every layer resident in HBM).
+              y_c, params_c = jax.lax.optimization_barrier((y_c, params_c))
               params_c = jax.tree.map(lambda x: jax.device_put(x, max_utils.device_space()), params_c)
             merged = nnx.merge(graphdef_p, params_c, non_params_slice)
             out_y = merged(y_c, *layer_args, kv_cache=None, **current_kwargs)[0]
             _, _, new_non_params = nnx.split(merged, nnx.Param, ...)
-            return (out_y, orig_params), new_non_params
+            return out_y, new_non_params
 
           ckpt_body = jax.checkpoint(body, policy=policy, prevent_cse=prevent_cse)
           with xla_metadata.set_xla_metadata(**{"skip-simplify-while-loops_trip-count-one": "true"}):
-            (y, _), stacked_non_params = jax.lax.scan(
-                ckpt_body, (y, params), jax.tree.map(lambda x: x[None], non_params), length=1
-            )
+            y, stacked_non_params = jax.lax.scan(ckpt_body, y, (params_xs, non_params_xs), length=1)
           return y, jax.tree.map(lambda x: x[0], stacked_non_params), graphdef_p
 
         # Block-boundary features for distillation: with unscanned layers, the decoder output of the layers in

@@ -172,11 +172,12 @@ def _is_trainable(path, x):
   return isinstance(x, nnx.Param) and path[0] == "trainable"
 
 
-def _student_config(save_trainable_params_only=False, skip_optimizer_checkpoint=False):
+def _student_config(save_trainable_params_only=False, skip_optimizer_checkpoint=False, checkpoint_steps=None):
   config = mock.Mock()
   config.learn_to_init_mode = False
   config.distill_save_trainable_params_only = save_trainable_params_only
   config.distill_skip_optimizer_checkpoint = skip_optimizer_checkpoint
+  config.distill_checkpoint_steps = list(checkpoint_steps) if checkpoint_steps else []
   return config
 
 
@@ -394,6 +395,32 @@ class TrainableOnlyCheckpointTest(absltest.TestCase):
           saved_val = saved_moment[param_name].get_value()
           np.testing.assert_array_equal(np.asarray(restored_val), np.asarray(saved_val))
           self.assertEqual(restored_val.sharding, expected_sharding)
+
+  def test_distill_checkpoint_steps_skips_unselected_steps(self):
+    config = _student_config(checkpoint_steps=[2, 5])
+    model, optimizer = self._trained_student()
+    manager = self._manager(config)
+    with self.subTest(name="unselected_step_skipped"):
+      self.assertFalse(manager.save(step=1, model=model, optimizer=optimizer, force=False))
+    with self.subTest(name="selected_step_saved"):
+      self.assertTrue(manager.save(step=2, model=model, optimizer=optimizer, force=False))
+    manager.wait_until_finished()
+    with self.subTest(name="dirs_match_selected_steps"):
+      self.assertFalse(os.path.exists(os.path.join(self.test_dir, "1")))
+      self.assertTrue(os.path.isdir(os.path.join(self.test_dir, "2")))
+    manager.close()
+
+  def test_distill_checkpoint_steps_allows_forced_save_on_unselected_step(self):
+    config = _student_config(checkpoint_steps=[2, 5])
+    model, optimizer = self._trained_student()
+    manager = self._manager(config)
+    saved = manager.save(step=1, model=model, optimizer=optimizer, force=True)
+    manager.wait_until_finished()
+    manager.close()
+    with self.subTest(name="save_returned_true"):
+      self.assertTrue(saved)
+    with self.subTest(name="dir_written"):
+      self.assertTrue(os.path.isdir(os.path.join(self.test_dir, "1")))
 
 
 if __name__ == "__main__":

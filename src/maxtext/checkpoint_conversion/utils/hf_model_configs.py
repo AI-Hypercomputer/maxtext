@@ -143,6 +143,87 @@ gemma4_31b_dict["text_config"].update(  # pyrefly: ignore[no-matching-overload]
 )
 
 
+gemma4_12b_dict = {
+    "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+    "audio_config": {
+        "audio_embed_dim": 640,
+        "audio_samples_per_token": 640,
+        "hidden_size": 640,
+        "initializer_range": 0.02,
+        "model_type": "gemma4_unified_audio",
+        "output_proj_dims": 640,
+        "rms_norm_eps": 1e-06,
+    },
+    "audio_token_id": 258881,
+    "boa_token_id": 256000,
+    "boi_token_id": 255999,
+    "dtype": "bfloat16",
+    "eoa_token_index": 258883,
+    "eoi_token_id": 258882,
+    "eos_token_id": [1, 106],
+    "image_token_id": 258880,
+    "initializer_range": 0.02,
+    "model_type": "gemma4_unified",
+    "text_config": {
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "attention_k_eq_v": True,
+        "bos_token_id": 2,
+        "dtype": "bfloat16",
+        "eos_token_id": 1,
+        "final_logit_softcapping": 30.0,
+        "global_head_dim": 512,
+        "head_dim": 256,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "hidden_size": 3840,
+        "initializer_range": 0.02,
+        "intermediate_size": 15360,
+        "layer_types": (["sliding_attention"] * 5 + ["full_attention"]) * 8,
+        "max_position_embeddings": 262144,
+        "model_type": "gemma4_unified_text",
+        "num_attention_heads": 16,
+        "num_global_key_value_heads": 1,
+        "num_hidden_layers": 48,
+        "num_key_value_heads": 8,
+        "num_kv_shared_layers": 0,
+        "pad_token_id": 0,
+        "rms_norm_eps": 1e-06,
+        "rope_parameters": {
+            "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1_000_000.0, "rope_type": "proportional"},
+            "sliding_attention": {"rope_theta": 10_000.0, "rope_type": "default"},
+        },
+        "sliding_window": 1024,
+        "tie_word_embeddings": True,
+        "use_bidirectional_attention": "vision",
+        "use_cache": True,
+        "use_double_wide_mlp": False,
+        "vocab_size": 262144,
+    },
+    "tie_word_embeddings": True,
+    "video_token_id": 258884,
+    "vision_config": {
+        "mm_embed_dim": 3840,
+        "mm_posemb_size": 1120,
+        "model_patch_size": 48,
+        "model_type": "gemma4_unified_vision",
+        "num_soft_tokens": 280,
+        "output_proj_dims": 3840,
+        "patch_size": 16,
+        "pooling_kernel_size": 3,
+        "rms_norm_eps": 1e-06,
+    },
+}
+try:
+  gemma4_12b_config = transformers.Gemma4UnifiedConfig(**gemma4_12b_dict)  # pyrefly: ignore[missing-attribute]
+except AttributeError:
+  gemma4_12b_config = PTConfig(
+      **{
+          **gemma4_12b_dict,
+          "text_config": PTConfig(**gemma4_12b_dict["text_config"]),  # pytype: disable=wrong-arg-types
+      }
+  )  # pytype: disable=wrong-arg-types
+
+
 gemma4_e2b_dict = {
     "architectures": ["Gemma4ForConditionalGeneration"],
     "audio_config": None,
@@ -3067,6 +3148,7 @@ HF_MODEL_CONFIGS = {
     "gemma3-4b": gemma3_4b_config,
     "gemma3-12b": gemma3_12b_config,
     "gemma3-27b": gemma3_27b_config,
+    "gemma4-12b": gemma4_12b_config,
     "gemma4-26b": gemma4_26b_config,
     "gemma4-31b": gemma4_31b_config,
     "gemma4-e2b": gemma4_e2b_config,

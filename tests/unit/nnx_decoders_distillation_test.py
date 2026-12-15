@@ -205,6 +205,123 @@ class UnscannedDecoderDistillationTest(unittest.TestCase):
     np.testing.assert_allclose(float(loss_on), float(loss_off), rtol=1e-6)
     jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6), grads_on, grads_off)
 
+  @staticmethod
+  def _move_params_to_pinned_host(params, mesh):
+    """Places every parameter leaf in `pinned_host` memory while preserving NamedSharding."""
+    replicated_host = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()).with_memory_kind("pinned_host")
+
+    def _to_host(x):
+      sharding = getattr(x, "sharding", None)
+      target = (
+          sharding.with_memory_kind("pinned_host")
+          if isinstance(sharding, jax.sharding.NamedSharding)
+          else replicated_host
+      )
+      return jax.device_put(x, target)
+
+    return jax.tree.map(_to_host, params)
+
+  def _assert_host_offload_parity(self, *, remat_unscanned_layers_with_scan: bool, expect_scan_metadata: bool):
+    """Checks barrier HLO plus value and gradient parity for pinned-host unscanned decoder params."""
+    common = {"dtype": "float32", "weight_dtype": "float32", "matmul_precision": "highest"}
+    cfg_ref = _make_config(
+        remat_unscanned_layers_with_scan=remat_unscanned_layers_with_scan,
+        parameter_memory_host_offload=False,
+        **common,
+    )
+    dec_ref, emb_ref, inputs = self._build(cfg_ref)
+    gd_ref, params_ref, rest_ref = nnx.split(dec_ref, nnx.Param, ...)
+
+    def loss_ref(params_in):
+      dec = nnx.merge(gd_ref, params_in, rest_ref, copy=True)
+      return jnp.mean(self._forward(dec, emb_ref, inputs)[0] ** 2)
+
+    val_ref, grads_ref = jax.jit(jax.value_and_grad(loss_ref))(params_ref)
+
+    cfg_off = _make_config(
+        remat_unscanned_layers_with_scan=remat_unscanned_layers_with_scan,
+        parameter_memory_host_offload=True,
+        **common,
+    )
+    dec_off, emb_off, _ = self._build(cfg_off)
+    gd_off, params_off, rest_off = nnx.split(dec_off, nnx.Param, ...)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg_off), cfg_off.mesh_axes)
+    host_params = self._move_params_to_pinned_host(params_off, mesh)
+
+    def loss_off(params_in):
+      dec = nnx.merge(gd_off, params_in, rest_off, copy=True)
+      return jnp.mean(self._forward(dec, emb_off, inputs)[0] ** 2)
+
+    jitted_vg = jax.jit(jax.value_and_grad(loss_off))
+    hlo_text = jitted_vg.lower(host_params).as_text()
+    val_off, grads_off = jitted_vg(host_params)
+
+    with self.subTest(name="params_in_pinned_host"):
+      host_kinds = {x.sharding.memory_kind for x in jax.tree.leaves(host_params)}
+      self.assertEqual(host_kinds, {"pinned_host"})
+    with self.subTest(name="optimization_barrier"):
+      self.assertIn("stablehlo.optimization_barrier", hlo_text)
+    if expect_scan_metadata:
+      with self.subTest(name="scan_metadata"):
+        self.assertIn("skip-simplify-while-loops_trip-count-one", hlo_text)
+    with self.subTest(name="loss_parity"):
+      np.testing.assert_allclose(float(val_off), float(val_ref), rtol=1e-5, atol=1e-5)
+    with self.subTest(name="grad_parity"):
+      jax.tree.map(
+          lambda a, b: np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5),
+          grads_off,
+          grads_ref,
+      )
+
+  def test_unscanned_remat_host_offload_inserts_barrier_and_matches_values(self):
+    """Unscanned `parameter_memory_host_offload` lowers with barrier and matches non-offloaded value+grad."""
+    self._assert_host_offload_parity(remat_unscanned_layers_with_scan=True, expect_scan_metadata=True)
+
+  def test_unscanned_pure_layer_host_offload_inserts_barrier_and_matches_values(self):
+    """`remat_unscanned_layers_with_scan=False` with host offload lowers with barrier and matches value+grad."""
+    self._assert_host_offload_parity(remat_unscanned_layers_with_scan=False, expect_scan_metadata=False)
+
+  def test_scanned_host_offload_inserts_barrier_and_matches_values(self):
+    """Scanned `parameter_memory_host_offload` lowers with barrier and matches non-offloaded value+grad."""
+    common = {"scan_layers": True, "dtype": "float32", "weight_dtype": "float32", "matmul_precision": "highest"}
+    cfg_ref = _make_config(parameter_memory_host_offload=False, **common)
+    dec_ref, emb_ref, inputs = self._build(cfg_ref)
+    gd_ref, params_ref, rest_ref = nnx.split(dec_ref, nnx.Param, ...)
+
+    def loss_ref(params_in):
+      dec = nnx.merge(gd_ref, params_in, rest_ref, copy=True)
+      return jnp.mean(self._forward(dec, emb_ref, inputs)[0] ** 2)
+
+    val_ref, grads_ref = jax.jit(jax.value_and_grad(loss_ref))(params_ref)
+
+    cfg_off = _make_config(parameter_memory_host_offload=True, **common)
+    dec_off, emb_off, _ = self._build(cfg_off)
+    gd_off, params_off, rest_off = nnx.split(dec_off, nnx.Param, ...)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg_off), cfg_off.mesh_axes)
+    host_params = self._move_params_to_pinned_host(params_off, mesh)
+
+    def loss_off(params_in):
+      dec = nnx.merge(gd_off, params_in, rest_off, copy=True)
+      return jnp.mean(self._forward(dec, emb_off, inputs)[0] ** 2)
+
+    jitted_vg = jax.jit(jax.value_and_grad(loss_off))
+    hlo_text = jitted_vg.lower(host_params).as_text()
+    val_off, grads_off = jitted_vg(host_params)
+
+    with self.subTest(name="params_in_pinned_host"):
+      host_kinds = {x.sharding.memory_kind for x in jax.tree.leaves(host_params)}
+      self.assertEqual(host_kinds, {"pinned_host"})
+    with self.subTest(name="optimization_barrier"):
+      self.assertIn("stablehlo.optimization_barrier", hlo_text)
+    with self.subTest(name="loss_parity"):
+      np.testing.assert_allclose(float(val_off), float(val_ref), rtol=1e-5, atol=1e-5)
+    with self.subTest(name="grad_parity"):
+      jax.tree.map(
+          lambda a, b: np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5),
+          grads_off,
+          grads_ref,
+      )
+
   def test_block_boundary_features_unscanned(self):
     """Unscanned decoders sow the outputs of distill_layer_indices layers, in that order."""
     cfg = _make_config(distill_beta=0.1, distill_layer_indices=[2, 0])
