@@ -4991,6 +4991,25 @@ class DilocoParams(BaseModel):
 
   diloco_outer_lr: float = Field(0.3, description="learning rate for outer optimizer.")
   diloco_outer_momentum: float = Field(0.9, description="momentum for outer optimizer.")
+  diloco_outer_merge_method: Literal["arithmetic_mean", "radial_direction_average"] = Field(
+      "arithmetic_mean",
+      description=(
+          "How the Decoupled DiLoCo outer syncer merges the learners' weighted pseudo-gradients of a fragment:"
+          " 'arithmetic_mean' takes their weighted mean; 'radial_direction_average' (RDA, arXiv:2604.21428 App. D.2)"
+          " takes the weighted mean of their L2 norms (one norm per learner over the whole fragment) times the"
+          " direction of the weighted mean of their unit vectors, so the merged norm does not shrink as more nearly"
+          " orthogonal learners are merged."
+      ),
+  )
+  diloco_outer_merge_embeddings_arithmetic: bool = Field(
+      True,
+      description=(
+          "Merge fragment 0 (the non-scanned parameters, e.g. the embeddings) with 'arithmetic_mean' whatever"
+          " diloco_outer_merge_method is: embedding pseudo-gradients are not nearly orthogonal across learners. With"
+          " diloco_bucketize_non_scanned, slices of the embedding move to the layer fragments and use"
+          " diloco_outer_merge_method."
+      ),
+  )
   dcn_bandwidth_limit: str = Field(
       "", description="Programmatic DCN egress bandwidth limit per VM (e.g., '28gbit'). Empty means no limit."
   )
