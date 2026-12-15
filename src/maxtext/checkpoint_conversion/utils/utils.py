@@ -266,8 +266,9 @@ def _maybe_sparsify_outputs(output_weights, maxtext_config):
 
   Uses the same layer selection (`weight_sparsity_layers`,
   `weight_sparsity_mlp_layers`, `weight_sparsity_attn_layers`,
-  `weight_sparsity_experts_only`) and mask (`sparsity_utils.sparsify`) as
-  weight-only sparsity in training, so that the exported weights have the
+  `weight_sparsity_experts_only`, `weight_sparsity_experts_only_layers`) and
+  mask (`sparsity_utils.sparsify`) as weight-only sparsity in training, so that
+  the exported weights have the
   structure the model was trained with. Hugging Face matmul weights are laid
   out as [..., out, in], so groups of M are taken along the last (input) axis,
   which corresponds to the innermost contracting axis in MaxText. Runs on host
@@ -291,15 +292,26 @@ def _maybe_sparsify_outputs(output_weights, maxtext_config):
       mlp_layers = set() if mlp_idx is None else set(mlp_idx)
       attn_layers = set() if attn_idx is None else set(attn_idx)
     target_layers = None
+    experts_only_layers = None
   else:
     sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
+    eo_indices = sparsity_utils.get_sparse_experts_only_layer_indices(maxtext_config)
+    if not eo_indices:
+      experts_only_layers = None
+    elif is_paired_layers:
+      experts_only_layers = {hf_idx for i in eo_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      experts_only_layers = set(eo_indices)
     if sparse_indices is None:
-      num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
-      if num_decoder_layers is None:
-        target_layers = None
+      if experts_only_layers is None:
+        num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
+        if num_decoder_layers is None:
+          target_layers = None
+        else:
+          hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
+          target_layers = set(range(hf_num_layers))
       else:
-        hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
-        target_layers = set(range(hf_num_layers))
+        target_layers = None
     elif is_paired_layers:
       target_layers = {hf_idx for i in sparse_indices for hf_idx in (2 * i, 2 * i + 1)}
     else:
@@ -317,6 +329,7 @@ def _maybe_sparsify_outputs(output_weights, maxtext_config):
           experts_only,
           mlp_layers=mlp_layers,
           attn_layers=attn_layers,
+          experts_only_layers=experts_only_layers,
           scan_layers=scan_layers,
       ):
         axis = sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block)

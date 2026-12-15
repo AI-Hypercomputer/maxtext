@@ -1764,6 +1764,31 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
           )
       )
     return rules
+  experts_only_indices = sparsity_utils.get_sparse_experts_only_layer_indices(config)
+  if experts_only_indices:
+    whole_indices = sparsity_utils.get_sparse_layer_indices(config) or []
+    if whole_indices:
+      rules.append(
+          WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+              module_path=_decoder_layer_indices_module_path(config, whole_indices),
+              weight_qtype=None,
+              act_qtype=None,
+              bwd_qtype=None,
+              rhs_sparsity_rule=sparsity_rule,
+              op_names=("dot_general", "gmm"),
+          )
+      )
+    rules.append(
+        WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+            module_path=_decoder_layer_indices_module_path(config, experts_only_indices),
+            weight_qtype=None,
+            act_qtype=None,
+            bwd_qtype=None,
+            rhs_sparsity_rule=sparsity_rule,
+            op_names=("gmm",),
+        )
+    )
+    return rules
   rules.append(
       WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
           module_path=_decoder_layers_module_path(config),
@@ -1797,9 +1822,11 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
   (`_get_weight_only_sparsity_rules`): dense kernels of the selected decoder
   layers are masked along their innermost contracting axis, 3D MoE expert
   kernels ([E, in, out]) along axis 1, and routers/shared-expert gates and PLE
-  adapters are skipped. Starting from pruned weights keeps the masks stable
-  early in training. Only call this for the model being trained (e.g. the
-  distillation student), never for a frozen teacher.
+  adapters are skipped. For layers in `weight_sparsity_experts_only_layers`,
+  only MoE routed expert kernels are masked while `shared_experts` and
+  `self_attention` stay dense. Starting from pruned weights keeps the masks
+  stable early in training. Only call this for the model being trained (e.g.
+  the distillation student), never for a frozen teacher.
 
   Args:
     model: The model whose weights are sparsified in place.
@@ -1824,6 +1851,10 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
   else:
     sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
     mlp_set = attn_set = None
+  eo_indices = sparsity_utils.get_sparse_experts_only_layer_indices(config)
+  eo_set = set(eo_indices) if eo_indices else set()
+  whole_set = set() if sparse_indices is None else set(sparse_indices)
+  active_eo_layers = whole_set | eo_set
   rule = sparsity_utils.NMSparsityRule(n=config.weight_sparsity_n, m=config.weight_sparsity_m)
   router_re = re.compile(_ROUTER_PROJ_MODULE_PATH)
 
@@ -1850,8 +1881,14 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
       sub_parts = set(module_path[subpath_start:].split("/"))
       if not _matches_submodule_selection(sub_parts, layer_idx, mlp_set, attn_set):
         continue
+    elif eo_set:
+      if layer_idx not in active_eo_layers:
+        continue
     elif sparse_indices is not None and layer_idx not in sparse_indices:
       continue
+    layer_is_eo = config.weight_sparsity_experts_only or (
+        layer_idx in eo_set and (sparse_indices is None or layer_idx not in whole_set)
+    )
     expert_params = [getattr(module, name, None) for name in ("wi_0", "wi_1", "wo")]
     prefused_expert_params = [getattr(module, name, None) for name in ("wi", "wo")]
     if all(isinstance(p, nnx.Param) for p in expert_params):
@@ -1870,7 +1907,7 @@ def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
           )
         _sparsify_param(param, axis=1)
         count += 1
-    elif not config.weight_sparsity_experts_only and isinstance(getattr(module, "kernel", None), nnx.Param):
+    elif not layer_is_eo and isinstance(getattr(module, "kernel", None), nnx.Param):
       contracting_axes = getattr(module, "axis", None)
       if contracting_axes is None:
         if not isinstance(module, nnx.Linear):

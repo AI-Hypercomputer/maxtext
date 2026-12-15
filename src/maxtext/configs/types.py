@@ -715,11 +715,21 @@ class Quantization(BaseModel):
           "Requires weight_sparsity_n/m, quantization='', use_qwix_quantization=True, and num_experts > 1."
       ),
   )
+  weight_sparsity_experts_only_layers: str = Field(
+      "",
+      description=(
+          "Comma-separated, ascending decoder layer indices or inclusive ranges to apply weight sparsity to "
+          "MoE routed expert kernels only (leaving shared experts and self-attention dense). Can be combined "
+          "with disjoint weight_sparsity_layers for hybrid whole-layer + experts-only MoE sparsity. Requires "
+          "weight_sparsity_n/m, scan_layers=False, and num_experts > 1."
+      ),
+  )
 
   @field_validator(
       "weight_sparsity_layers",
       "weight_sparsity_mlp_layers",
       "weight_sparsity_attn_layers",
+      "weight_sparsity_experts_only_layers",
       mode="before",
   )
   @classmethod
@@ -6839,35 +6849,63 @@ def _validate_weight_sparsity(config: "MaxTextConfig | RLConfig") -> None:
   if has_weight_sparsity and not 0 < n < m:
     raise ValueError(f"Expected 0 < weight_sparsity_n < weight_sparsity_m, got {n}:{m}.")
   has_submodule_layers = bool(config.weight_sparsity_mlp_layers.strip() or config.weight_sparsity_attn_layers.strip())
-  if config.weight_sparsity_layers.strip() or has_submodule_layers or config.weight_sparsity_experts_only:
+  has_experts_only_layers = bool(config.weight_sparsity_experts_only_layers.strip())
+  if (
+      config.weight_sparsity_layers.strip()
+      or has_submodule_layers
+      or config.weight_sparsity_experts_only
+      or has_experts_only_layers
+  ):
     if not has_weight_sparsity:
       raise ValueError(
-          "weight_sparsity_layers, weight_sparsity_mlp_layers, weight_sparsity_attn_layers, and "
-          "weight_sparsity_experts_only require weight_sparsity_n and weight_sparsity_m."
+          "weight_sparsity_layers, weight_sparsity_mlp_layers, weight_sparsity_attn_layers, "
+          "weight_sparsity_experts_only, and weight_sparsity_experts_only_layers require "
+          "weight_sparsity_n and weight_sparsity_m."
       )
     if config.quantization:
       raise ValueError(
-          "weight_sparsity_layers, weight_sparsity_mlp_layers, weight_sparsity_attn_layers, and "
-          "weight_sparsity_experts_only are only supported for weight-only sparsity (quantization=''), "
-          f"got quantization={config.quantization!r}."
+          "weight_sparsity_layers, weight_sparsity_mlp_layers, weight_sparsity_attn_layers, "
+          "weight_sparsity_experts_only, and weight_sparsity_experts_only_layers are only supported for "
+          f"weight-only sparsity (quantization=''), got quantization={config.quantization!r}."
       )
   if config.weight_sparsity_layers.strip() and has_submodule_layers:
     raise ValueError(
         "Cannot set weight_sparsity_layers together with weight_sparsity_mlp_layers or weight_sparsity_attn_layers."
     )
+  if has_experts_only_layers and has_submodule_layers:
+    raise ValueError(
+        "Cannot set weight_sparsity_experts_only_layers together with weight_sparsity_mlp_layers or "
+        "weight_sparsity_attn_layers."
+    )
   if config.weight_sparsity_attn_layers.strip() and config.weight_sparsity_experts_only:
     raise ValueError("Cannot set weight_sparsity_attn_layers when weight_sparsity_experts_only=True.")
+  if has_experts_only_layers and config.weight_sparsity_experts_only:
+    raise ValueError("Cannot set weight_sparsity_experts_only_layers when weight_sparsity_experts_only=True.")
   for spec_name, spec_val in (
       ("weight_sparsity_layers", config.weight_sparsity_layers),
       ("weight_sparsity_mlp_layers", config.weight_sparsity_mlp_layers),
       ("weight_sparsity_attn_layers", config.weight_sparsity_attn_layers),
+      ("weight_sparsity_experts_only_layers", config.weight_sparsity_experts_only_layers),
   ):
     if spec_val.strip():
       if config.scan_layers:
         raise ValueError(f"{spec_name} requires scan_layers=False to select individual decoder layers.")
       sparsity_utils.parse_layer_spec(spec_val, config.num_decoder_layers)
-  if config.weight_sparsity_experts_only and config.num_experts <= 1:
-    raise ValueError("weight_sparsity_experts_only requires an MoE model (num_experts > 1).")
+  if config.weight_sparsity_layers.strip() and has_experts_only_layers:
+    whole_layers = set(sparsity_utils.parse_layer_spec(config.weight_sparsity_layers, config.num_decoder_layers))
+    eo_layers = set(
+        sparsity_utils.parse_layer_spec(config.weight_sparsity_experts_only_layers, config.num_decoder_layers)
+    )
+    overlap = sorted(whole_layers & eo_layers)
+    if overlap:
+      raise ValueError(
+          "weight_sparsity_layers and weight_sparsity_experts_only_layers must be disjoint, "
+          f"got overlapping layers: {overlap}."
+      )
+  if (config.weight_sparsity_experts_only or has_experts_only_layers) and config.num_experts <= 1:
+    raise ValueError(
+        "weight_sparsity_experts_only and weight_sparsity_experts_only_layers require an MoE model (num_experts > 1)."
+    )
   if has_weight_sparsity and not config.quantization:
     if not config.use_qwix_quantization:
       raise ValueError(

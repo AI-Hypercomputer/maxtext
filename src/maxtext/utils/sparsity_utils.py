@@ -73,6 +73,7 @@ class _SparsityConfig(Protocol):
   weight_sparsity_mlp_layers: str
   weight_sparsity_attn_layers: str
   weight_sparsity_experts_only: bool
+  weight_sparsity_experts_only_layers: str
   scan_layers: bool
   num_decoder_layers: int
 
@@ -137,6 +138,28 @@ def get_sparse_layer_indices(config: _SparsityConfig) -> list[int] | None:
   return parse_layer_spec(spec, config.num_decoder_layers)
 
 
+def get_sparse_experts_only_layer_indices(config: _SparsityConfig) -> list[int]:
+  """Returns the decoder layer indices selected by `config.weight_sparsity_experts_only_layers`.
+
+  Args:
+    config: A MaxText config.
+
+  Returns:
+    The sorted layer indices, or an empty list if
+    `weight_sparsity_experts_only_layers` is unset.
+
+  Raises:
+    ValueError: If `weight_sparsity_experts_only_layers` is set together with
+      `scan_layers=True`.
+  """
+  spec = (config.weight_sparsity_experts_only_layers or "").strip()
+  if not spec:
+    return []
+  if config.scan_layers:
+    raise ValueError("weight_sparsity_experts_only_layers requires scan_layers=False.")
+  return parse_layer_spec(spec, config.num_decoder_layers)
+
+
 def has_submodule_sparse_layers(config: _SparsityConfig) -> bool:
   """Returns whether per-submodule layer specs (`weight_sparsity_mlp_layers` / `weight_sparsity_attn_layers`) are set."""
   mlp_spec = (config.weight_sparsity_mlp_layers or "").strip()
@@ -192,6 +215,7 @@ def is_sparsifiable_hf_param(
     *,
     mlp_layers: set[int] | None = None,
     attn_layers: set[int] | None = None,
+    experts_only_layers: set[int] | None = None,
     scan_layers: bool = False,
 ) -> bool:
   """Returns whether a Hugging Face decoder weight should get N:M sparsity.
@@ -200,15 +224,21 @@ def is_sparsifiable_hf_param(
   are selected (never embeddings, the LM head, Per-Layer Embedding adapters,
   multimodal tower weights, conv1d kernels, scales, biases, non-matmul
   lookup/APE tables, or MoE router/shared-expert gate projections), and with
-  `experts_only` only routed MoE expert weights (`.experts.`) are selected.
-  Callers must additionally restrict this to weights with `ndim >= 2`.
+  `experts_only` (or for layers in `experts_only_layers`) only routed MoE
+  expert weights (`.experts.`) are selected. Callers must additionally restrict
+  this to weights with `ndim >= 2`.
 
   Args:
     hf_path: The Hugging Face parameter name.
-    target_layers: The selected decoder layer indices, or None for all layers.
-    experts_only: Whether only MoE expert weights are sparsified.
+    target_layers: The selected whole decoder layer indices, or None for all
+      layers (when `experts_only_layers` is unset) or no whole layers (when
+      `experts_only_layers` is non-empty).
+    experts_only: Whether only MoE expert weights are sparsified across all
+      selected layers.
     mlp_layers: Optional explicit layer set for MLP/expert weights in hybrid masks.
     attn_layers: Optional explicit layer set for self-attention weights in hybrid masks.
+    experts_only_layers: Optional explicit layer set where only MoE expert
+      weights are sparsified (leaving shared experts and self-attention dense).
     scan_layers: Whether layers are scanned (excludes top-level `.ple.` weights
       that sit outside `decoder/.*layers.*` during scanned training).
   """
@@ -225,6 +255,12 @@ def is_sparsifiable_hf_param(
     return False
   if mlp_layers is not None or attn_layers is not None:
     return _is_sparsifiable_hf_submodule(hf_path, layer_idx, experts_only, mlp_layers, attn_layers)
+  if experts_only_layers:
+    if target_layers is not None and layer_idx in target_layers:
+      return ".experts." in hf_path if experts_only else True
+    if layer_idx in experts_only_layers:
+      return ".experts." in hf_path
+    return False
   if target_layers is not None and layer_idx not in target_layers:
     return False
   if experts_only:
