@@ -15,7 +15,7 @@
 """Unit tests for the weighted outer Nesterov step of Decoupled DiLoCo."""
 
 import re
-import typing
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -25,10 +25,11 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 from maxtext.configs import pyconfig
-from maxtext.configs import types
+from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco.decoupled import outer_step
-from maxtext.trainers.diloco.decoupled.outer_step import OuterMergeMethod
+from maxtext.trainers.diloco.decoupled.outer_step import MergePlan
 from maxtext.trainers.diloco.utils import fragment_transfer
+from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator
 from tests.utils.test_helpers import get_test_config_path
 
 _AM = OuterMergeMethod.ARITHMETIC_MEAN
@@ -43,43 +44,58 @@ _SHAPES = {"a": (8,), "b": (4,)}
 _UNIFORM = (1.0, 1.0, 1.0, 1.0)
 _NON_UNIFORM = (0.7, 0.2, 0.1, 0.5)  # Sums to 1.5: the step must normalize.
 _MISSING = (0.6, 0.0, 0.4, 0.0)
-_COLLECTIVE = re.compile(r"\b(all-reduce|reduce-scatter)(?:-start)?\(")
+_ALL_GATHER = re.compile(r"\ball-gather(?:-start)?\(")
+# The result shape (a tuple for combined collectives) of each all-reduce in compiled HLO.
+_ALL_REDUCE_RESULT = re.compile(r"=\s*(\([^)]*\)|\S+)\s+all-reduce(?:-start)?\(")
 
 
 def _devices():
   return np.array(jax.devices()[:_NUM_DEVICES])
 
 
-def _fragment(rng, scale=1.0):
-  return {key: (scale * rng.normal(size=shape)).astype(np.float32) for key, shape in _SHAPES.items()}
+def _skip_unless_devices(test):
+  if jax.device_count() < _NUM_DEVICES:
+    test.skipTest(f"Needs {_NUM_DEVICES} devices (XLA_FLAGS=--xla_force_host_platform_device_count={_NUM_DEVICES}).")
+
+
+def _fragment(rng, scale=1.0, shapes=None):
+  shapes = _SHAPES if shapes is None else shapes
+  return {key: (scale * rng.normal(size=shape)).astype(np.float32) for key, shape in shapes.items()}
 
 
 def _moved(rng, fragment, scale=0.1):
   return {key: (value + scale * rng.normal(size=value.shape)).astype(np.float32) for key, value in fragment.items()}
 
 
-def _reference_step(outer, trace, learners, weights, method):
-  """One weighted Nesterov step in float64 NumPy, written from the definitions; only positive weights take part."""
+def _zeros_like(fragment):
+  return {key: np.zeros_like(value) for key, value in fragment.items()}
+
+
+def _reference_step(outer, trace, learners, weights, method, arithmetic_keys=frozenset()):
+  """One weighted Nesterov step in float64 NumPy, written from the definitions; only positive weights take part.
+
+  With RDA, `arithmetic_keys` use the weighted mean and the RDA norms cover only the other keys.
+  """
   active = [i for i, w in enumerate(weights) if w > 0]
-  pseudo_grad = {key: np.zeros(value.shape) for key, value in outer.items()}
-  if active:
-    w = np.array([weights[i] for i in active], np.float64)
-    w /= w.sum()
-    deltas = [{key: np.float64(outer[key]) - np.float64(learners[i][key]) for key in outer} for i in active]
-    if method is _AM:
-      for w_i, delta in zip(w, deltas):
-        for key in outer:
-          pseudo_grad[key] += w_i * delta[key]
-    else:
-      norms = [np.sqrt(sum(np.sum(np.square(d)) for d in delta.values())) for delta in deltas]
-      mean_norm = sum(w_i * norm for w_i, norm in zip(w, norms))
-      for w_i, delta, norm in zip(w, deltas, norms):
-        if norm > 0:
-          for key in outer:
-            pseudo_grad[key] += w_i * delta[key] / norm
-      direction_norm = np.sqrt(sum(np.sum(np.square(v)) for v in pseudo_grad.values()))
-      for key in outer:
-        pseudo_grad[key] = mean_norm * pseudo_grad[key] / direction_norm if direction_norm > 0 else 0 * pseudo_grad[key]
+  if not active:  # No learner: the step keeps its input.
+    return {k: np.float64(v) for k, v in outer.items()}, {k: np.float64(v) for k, v in trace.items()}
+  w = np.array([weights[i] for i in active], np.float64)
+  w /= w.sum()
+  deltas = [{key: np.float64(outer[key]) - np.float64(learners[i][key]) for key in outer} for i in active]
+  mean_keys = list(outer) if method is _AM else [key for key in outer if key in arithmetic_keys]
+  rda_keys = [key for key in outer if key not in mean_keys]
+  pseudo_grad = {key: sum(w_i * delta[key] for w_i, delta in zip(w, deltas)) for key in mean_keys}
+  if rda_keys:
+    norms = [np.sqrt(sum(np.sum(np.square(delta[key])) for key in rda_keys)) for delta in deltas]
+    mean_norm = sum(w_i * norm for w_i, norm in zip(w, norms))
+    direction = {key: np.zeros(outer[key].shape) for key in rda_keys}
+    for w_i, delta, norm in zip(w, deltas, norms):
+      if norm > 0:
+        for key in rda_keys:
+          direction[key] += w_i * delta[key] / norm
+    direction_norm = np.sqrt(sum(np.sum(np.square(v)) for v in direction.values()))
+    for key in rda_keys:
+      pseudo_grad[key] = mean_norm * direction[key] / direction_norm if direction_norm > 0 else 0 * direction[key]
   new_trace = {key: _MOMENTUM * np.float64(trace[key]) + pseudo_grad[key] for key in outer}
   new_outer = {key: np.float64(outer[key]) - _LR * (pseudo_grad[key] + _MOMENTUM * new_trace[key]) for key in outer}
   return new_outer, new_trace
@@ -107,22 +123,21 @@ def _put_learners(backend, mesh, learners, dtype=np.float32):
   return _put(stacked, NamedSharding(mesh, P("diloco")), dtype)
 
 
-def _step(backend, outer, trace, learners, weights, method, learning_rate=_LR):
+def _step(backend, outer, trace, learners, weights, plan, learning_rate=_LR):
   fn = outer_step.weighted_nesterov_outer_step if backend == "tuple" else outer_step.stacked_weighted_nesterov_outer_step
-  weights = np.asarray(weights, np.float32)
-  return fn(outer, trace, learners, weights, learning_rate=learning_rate, momentum=_MOMENTUM, method=method)
+  return fn(outer, trace, learners, weights, learning_rate=learning_rate, momentum=_MOMENTUM, plan=plan)
 
 
 def _to_host(fragment):
   return {key: np.asarray(value, np.float32) for key, value in fragment.items()}
 
 
-def _run(backend, outer, trace, learners, weights, method, dtype=np.float32):
+def _run(backend, outer, trace, learners, weights, plan, dtype=np.float32):
   """One step from host fragments; returns the new outer state and trace as float32 host arrays."""
   mesh = _mesh(backend)
   device_outer, device_trace = _put_state(backend, mesh, outer, trace, dtype)
   new_outer, new_trace = _step(
-      backend, device_outer, device_trace, _put_learners(backend, mesh, learners, dtype), weights, method
+      backend, device_outer, device_trace, _put_learners(backend, mesh, learners, dtype), weights, plan
   )
   return _to_host(new_outer), _to_host(new_trace)
 
@@ -141,12 +156,16 @@ def _norm(fragment):
   return np.sqrt(sum(np.sum(np.square(np.float64(v))) for v in fragment.values()))
 
 
+def _all_reduced_shapes(hlo):
+  """Shapes (e.g. "f32[4]") of the results of every all-reduce in compiled HLO, tuple elements included."""
+  return [shape for result in _ALL_REDUCE_RESULT.findall(hlo) for shape in re.findall(r"\w+\[[\d,]*\]", result)]
+
+
 class WeightedOuterStepTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    if jax.device_count() < _NUM_DEVICES:
-      self.skipTest(f"Needs {_NUM_DEVICES} devices (XLA_FLAGS=--xla_force_host_platform_device_count={_NUM_DEVICES}).")
+    _skip_unless_devices(self)
     self.rng = np.random.default_rng(0)
     self.outer = _fragment(self.rng)
     self.trace = _fragment(self.rng, scale=0.1)
@@ -154,7 +173,7 @@ class WeightedOuterStepTest(parameterized.TestCase):
 
   @parameterized.product(backend=_BACKENDS, method=_METHODS, weights=[_UNIFORM, _NON_UNIFORM, _MISSING])
   def test_matches_numpy_reference(self, backend, method, weights):
-    actual = _run(backend, self.outer, self.trace, self.learners, weights, method)
+    actual = _run(backend, self.outer, self.trace, self.learners, weights, MergePlan(method))
     for a, e in zip(actual, _reference_step(self.outer, self.trace, self.learners, weights, method)):
       _assert_close(a, e)
 
@@ -165,7 +184,7 @@ class WeightedOuterStepTest(parameterized.TestCase):
     results = []
     for filler_1, filler_3 in [(self.outer, self.outer), (large, non_finite)]:
       learners = [self.learners[0], filler_1, self.learners[2], filler_3]
-      results.append(_run(backend, self.outer, self.trace, learners, _MISSING, method))
+      results.append(_run(backend, self.outer, self.trace, learners, _MISSING, MergePlan(method)))
     # Bit for bit: the fillers never reach the arithmetic.
     for a, b in zip(*results):
       _assert_equal(a, b)
@@ -176,48 +195,49 @@ class WeightedOuterStepTest(parameterized.TestCase):
 
   @parameterized.product(backend=_BACKENDS, method=_METHODS)
   def test_learners_equal_to_outer_leave_it_unchanged(self, backend, method):
-    zeros = {key: np.zeros(shape, np.float32) for key, shape in _SHAPES.items()}
-    new_outer, new_trace = _run(backend, self.outer, zeros, [self.outer] * _K, _NON_UNIFORM, method)
+    zeros = _zeros_like(self.outer)
+    new_outer, new_trace = _run(backend, self.outer, zeros, [self.outer] * _K, _NON_UNIFORM, MergePlan(method))
     _assert_equal(new_outer, self.outer)
     _assert_equal(new_trace, zeros)
 
   @parameterized.product(backend=_BACKENDS, method=_METHODS)
-  def test_all_zero_weights_give_a_zero_pseudo_gradient(self, backend, method):
+  def test_all_zero_weights_leave_outer_and_trace_unchanged(self, backend, method):
     learners = list(self.learners)
     learners[1] = {key: np.full(shape, np.nan, np.float32) for key, shape in _SHAPES.items()}
-    new_outer, new_trace = _run(backend, self.outer, self.trace, learners, (0.0,) * _K, method)
-    # The trace only decays and the outer state moves only by Nesterov's momentum term; nothing is NaN.
-    _assert_close(new_trace, {key: _MOMENTUM * value for key, value in self.trace.items()})
-    for a, e in zip((new_outer, new_trace), _reference_step(self.outer, self.trace, learners, (0.0,) * _K, method)):
-      _assert_close(a, e)
-    zeros = {key: np.zeros(shape, np.float32) for key, shape in _SHAPES.items()}
-    new_outer, new_trace = _run(backend, self.outer, zeros, learners, (0.0,) * _K, method)
+    new_outer, new_trace = _run(backend, self.outer, self.trace, learners, (0.0,) * _K, MergePlan(method))
+    # A no-op, bit for bit: the non-zero trace does not decay and the outer state does not move.
     _assert_equal(new_outer, self.outer)
-    _assert_equal(new_trace, zeros)
+    _assert_equal(new_trace, self.trace)
 
   @parameterized.product(backend=_BACKENDS, method=_METHODS)
   def test_multi_step_trajectory_matches_numpy_reference(self, backend, method):
     mesh = _mesh(backend)
-    zeros = {key: np.zeros(shape, np.float32) for key, shape in _SHAPES.items()}
+    zeros = _zeros_like(self.outer)
     outer, trace = _put_state(backend, mesh, self.outer, zeros)
     ref_outer, ref_trace = self.outer, zeros
     for weights in (_UNIFORM, _NON_UNIFORM, _MISSING):
       learners = [_moved(self.rng, ref_outer) for _ in range(_K)]
-      outer, trace = _step(backend, outer, trace, _put_learners(backend, mesh, learners), weights, method)
+      outer, trace = _step(backend, outer, trace, _put_learners(backend, mesh, learners), weights, MergePlan(method))
       ref_outer, ref_trace = _reference_step(ref_outer, ref_trace, learners, weights, method)
       _assert_close(_to_host(outer), ref_outer)
       _assert_close(_to_host(trace), ref_trace)
       ref_outer = {key: value.astype(np.float32) for key, value in ref_outer.items()}
 
-  def test_uniform_arithmetic_mean_matches_nesterov_outer_step_bit_for_bit(self):
+  # XLA turns `nesterov_outer_step`'s division by a constant K into a multiplication unless K is a power of two, so
+  # only then do the two paths agree bit for bit.
+  @parameterized.named_parameters(("power_of_two_learners_bitwise", 4, True), ("three_learners_close", 3, False))
+  def test_uniform_arithmetic_mean_matches_nesterov_outer_step(self, num_learners, bitwise):
     mesh = _mesh("tuple")
     outer, trace = _put_state("tuple", mesh, self.outer, self.trace)
     _, trace_copy = _put_state("tuple", mesh, self.outer, self.trace)
-    learners = _put_learners("tuple", mesh, self.learners)
+    learners = _put_learners("tuple", mesh, self.learners[:num_learners])
     expected = fragment_transfer.nesterov_outer_step(outer, trace, learners, learning_rate=_LR, momentum=_MOMENTUM)
-    actual = _step("tuple", outer, trace_copy, learners, _UNIFORM, _AM)
+    actual = _step("tuple", outer, trace_copy, learners, np.ones(num_learners), MergePlan(_AM))
     for a, e in zip(actual, expected):
-      _assert_equal(_to_host(a), _to_host(e))
+      if bitwise:
+        _assert_equal(_to_host(a), _to_host(e))
+      else:
+        _assert_close(_to_host(a), _to_host(e), rtol=1e-6, atol=1e-7)
 
   @parameterized.product(backend=_BACKENDS, method=_METHODS)
   def test_bfloat16_state_is_updated_in_float32_and_keeps_its_dtype(self, backend, method):
@@ -228,7 +248,7 @@ class WeightedOuterStepTest(parameterized.TestCase):
     mesh = _mesh(backend)
     device_outer, device_trace = _put_state(backend, mesh, outer, trace, jnp.bfloat16)
     device_learners = _put_learners(backend, mesh, learners, jnp.bfloat16)
-    new_outer, new_trace = _step(backend, device_outer, device_trace, device_learners, _NON_UNIFORM, method)
+    new_outer, new_trace = _step(backend, device_outer, device_trace, device_learners, _NON_UNIFORM, MergePlan(method))
     for value in (*new_outer.values(), *new_trace.values()):
       self.assertEqual(value.dtype, jnp.bfloat16)
     # The float32 reference, rounded once to bfloat16, is at most one bfloat16 ulp (< 2**-7 relative) away.
@@ -242,11 +262,35 @@ class WeightedOuterStepTest(parameterized.TestCase):
     outer, trace = _put_state(backend, mesh, self.outer, self.trace)
     learners = _put_learners(backend, mesh, self.learners)
     shardings = fragment_transfer.outer_step_shardings(outer, trace)
+    plan = MergePlan(method)
     for weights in (_UNIFORM, _MISSING, (0.0,) * _K):
-      outer, trace = _step(backend, outer, trace, learners, weights, method, learning_rate=learning_rate)
+      outer, trace = _step(backend, outer, trace, learners, weights, plan, learning_rate=learning_rate)
     body = outer_step._tuple_step if backend == "tuple" else outer_step._stacked_step  # pylint: disable=protected-access
-    jitted = outer_step._jit_step(body, shardings, learning_rate, _MOMENTUM, method)  # pylint: disable=protected-access
+    jitted = outer_step._jit_step(body, shardings, learning_rate, _MOMENTUM, plan)  # pylint: disable=protected-access
     self.assertEqual(jitted._cache_size(), 1)  # pylint: disable=protected-access
+
+  @parameterized.parameters(*_BACKENDS)
+  def test_weight_and_learning_rate_types_reuse_one_executable(self, backend):
+    mesh = _mesh(backend)
+    outer, trace = _put_state(backend, mesh, self.outer, self.trace)
+    learners = _put_learners(backend, mesh, self.learners)
+    learning_rate = 0.375  # Exact in float32, so all three types below hold the same value.
+    calls = [
+        (np.ones(_K, np.float32), learning_rate),
+        (jnp.asarray(_MISSING), np.float32(learning_rate)),  # A device array, and a NumPy scalar learning rate.
+        (np.array([1, 0, 2, 0]), jnp.float32(learning_rate)),  # Integer weights, and a JAX scalar learning rate.
+    ]
+    jit_step = outer_step._jit_step  # pylint: disable=protected-access
+    with mock.patch.object(outer_step, "_jit_step", wraps=jit_step) as spy:
+      for weights, lr in calls:
+        outer, trace = _step(backend, outer, trace, learners, weights, MergePlan(_RDA), learning_rate=lr)
+    # Every call keys the jit cache with Python floats, so all three share one jit and one executable.
+    cache_key = spy.call_args_list[0].args
+    for call in spy.call_args_list:
+      self.assertEqual(call.args, cache_key)
+      self.assertIs(type(call.args[2]), float)
+      self.assertIs(type(call.args[3]), float)
+    self.assertEqual(jit_step(*cache_key)._cache_size(), 1)  # pylint: disable=protected-access
 
   @parameterized.parameters(*_BACKENDS)
   def test_outputs_keep_input_shardings_and_only_trace_is_donated(self, backend):
@@ -263,7 +307,7 @@ class WeightedOuterStepTest(parameterized.TestCase):
       stacked = {key: np.stack([learner[key] for learner in learners_host]) for key in _SHAPES}
       learners = _put(stacked, NamedSharding(mesh, P("diloco", "fsdp")), np.float32)
     outer, trace = _put(self.outer, outer_sharding, np.float32), _put(self.trace, trace_sharding, np.float32)
-    new_outer, new_trace = _step(backend, outer, trace, learners, weights, _RDA)
+    new_outer, new_trace = _step(backend, outer, trace, learners, weights, MergePlan(_RDA))
     for key in _SHAPES:
       self.assertEqual(new_outer[key].sharding, outer_sharding)
       self.assertEqual(new_trace[key].sharding, trace_sharding)
@@ -274,7 +318,7 @@ class WeightedOuterStepTest(parameterized.TestCase):
       _assert_close(_to_host(a), e)
 
   @parameterized.parameters(*_METHODS)
-  def test_stacked_merge_reduces_across_diloco(self, method):
+  def test_stacked_merge_all_reduces_leaf_shards_across_diloco(self, method):
     mesh = Mesh(_devices().reshape((2, 2)), ("diloco", "fsdp"))
     state_sharding = NamedSharding(mesh, P("fsdp"))
     outer, trace = _put(self.outer, state_sharding, np.float32), _put(self.trace, state_sharding, np.float32)
@@ -284,49 +328,57 @@ class WeightedOuterStepTest(parameterized.TestCase):
         fragment_transfer.outer_step_shardings(outer, trace),
         _LR,
         _MOMENTUM,
-        method,
+        MergePlan(method),
     )
 
     def hlo(learner_spec):
       learners = _put(stacked, NamedSharding(mesh, learner_spec), np.float32)
       return jitted.lower(outer, trace, learners, np.ones(2, np.float32)).compile().as_text()
 
-    self.assertRegex(hlo(P("diloco", "fsdp")), _COLLECTIVE)
-    if method is _AM:
-      # Control: with every learner slot on every diloco cell, the arithmetic mean needs no communication.
-      self.assertNotRegex(hlo(P(None, "fsdp")), _COLLECTIVE)
+    # Each diloco cell reduces its own learner slot locally and the cells all-reduce the merged shard of leaf "a"
+    # (8 entries over fsdp=2, so f32[4] per device), rather than gathering the stacked learner tensors. RDA also
+    # all-reduces small norm arrays (f32[2] for K=2, hence matching on leaf "a"), so a collective alone proves little.
+    learner_axis_sharded = hlo(P("diloco", "fsdp"))
+    self.assertNotRegex(learner_axis_sharded, _ALL_GATHER)
+    self.assertIn("f32[4]", _all_reduced_shapes(learner_axis_sharded))
+    # Control: with every learner slot on every diloco cell, no leaf shard needs to cross cells.
+    learner_axis_replicated = hlo(P(None, "fsdp"))
+    self.assertNotRegex(learner_axis_replicated, _ALL_GATHER)
+    self.assertNotIn("f32[4]", _all_reduced_shapes(learner_axis_replicated))
 
   def test_rejects_malformed_inputs(self):
     mesh = _mesh("tuple")
     outer, trace = _put_state("tuple", mesh, self.outer, self.trace)
     learners = _put_learners("tuple", mesh, self.learners)
+    plan = MergePlan(_AM)
     with self.assertRaisesRegex(ValueError, "at least one learner fragment"):
-      _step("tuple", outer, trace, (), np.zeros(0), _AM)
+      _step("tuple", outer, trace, (), np.zeros(0), plan)
     with self.assertRaisesRegex(ValueError, r"weights must have shape \(4,\)"):
-      _step("tuple", outer, trace, learners, _UNIFORM[:3], _AM)
+      _step("tuple", outer, trace, learners, _UNIFORM[:3], plan)
     with self.assertRaisesRegex(ValueError, r"learner_fragments\[1\]\['b'\] has shape \(1,\)"):
-      _step("tuple", outer, trace, (learners[0], dict(learners[1], b=jnp.zeros(1)), *learners[2:]), _UNIFORM, _AM)
+      _step("tuple", outer, trace, (learners[0], dict(learners[1], b=jnp.zeros(1)), *learners[2:]), _UNIFORM, plan)
     with self.assertRaisesRegex(ValueError, "expected the keys of outer"):
-      _step("tuple", outer, trace, ({"a": learners[0]["a"]}, *learners[1:]), _UNIFORM, _AM)
+      _step("tuple", outer, trace, ({"a": learners[0]["a"]}, *learners[1:]), _UNIFORM, plan)
+    with self.assertRaisesRegex(ValueError, r"names keys \['c'\] that are not in this fragment"):
+      _step("tuple", outer, trace, learners, _UNIFORM, MergePlan(_RDA, frozenset({"a", "c"})))
 
     mesh = _mesh("stacked")
     outer, trace = _put_state("stacked", mesh, self.outer, self.trace)
     stacked = _put_learners("stacked", mesh, self.learners)
     with self.assertRaisesRegex(ValueError, r"needs weights of shape \(K,\), K >= 1"):
-      _step("stacked", outer, trace, stacked, np.zeros(0), _AM)
+      _step("stacked", outer, trace, stacked, np.zeros(0), plan)
     with self.assertRaisesRegex(ValueError, r"stacked_learners\['a'\] has shape \(4, 8\); expected \(2, 8\)"):
-      _step("stacked", outer, trace, stacked, (1.0, 1.0), _AM)
+      _step("stacked", outer, trace, stacked, (1.0, 1.0), plan)
 
 
 class RadialDirectionAverageTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    if jax.device_count() < _NUM_DEVICES:
-      self.skipTest(f"Needs {_NUM_DEVICES} devices (XLA_FLAGS=--xla_force_host_platform_device_count={_NUM_DEVICES}).")
+    _skip_unless_devices(self)
     self.rng = np.random.default_rng(1)
     self.outer = _fragment(self.rng)
-    self.zeros = {key: np.zeros(shape, np.float32) for key, shape in _SHAPES.items()}
+    self.zeros = _zeros_like(self.outer)
 
   @parameterized.parameters(*_BACKENDS)
   def test_deltas_of_equal_norm_merge_to_that_norm(self, backend):
@@ -337,52 +389,115 @@ class RadialDirectionAverageTest(parameterized.TestCase):
       scale = radius / _norm(direction)  # One norm over the whole fragment, all leaves.
       learners.append({key: (self.outer[key] - scale * direction[key]).astype(np.float32) for key in _SHAPES})
     # With a zero trace, the new trace is the merged pseudo-gradient.
-    _, rda = _run(backend, self.outer, self.zeros, learners, _NON_UNIFORM, _RDA)
+    _, rda = _run(backend, self.outer, self.zeros, learners, _NON_UNIFORM, MergePlan(_RDA))
     np.testing.assert_allclose(_norm(rda), radius, rtol=1e-5)
     # Control: the arithmetic mean of nearly orthogonal deltas is shorter.
-    _, mean = _run(backend, self.outer, self.zeros, learners, _NON_UNIFORM, _AM)
+    _, mean = _run(backend, self.outer, self.zeros, learners, _NON_UNIFORM, MergePlan(_AM))
     self.assertLess(_norm(mean), 0.9 * radius)
 
   @parameterized.parameters(*_BACKENDS)
   def test_identical_deltas_with_uniform_weights_match_arithmetic_mean(self, backend):
     learners = [_moved(self.rng, self.outer)] * _K
-    rda = _run(backend, self.outer, self.zeros, learners, _UNIFORM, _RDA)
-    mean = _run(backend, self.outer, self.zeros, learners, _UNIFORM, _AM)
+    rda = _run(backend, self.outer, self.zeros, learners, _UNIFORM, MergePlan(_RDA))
+    mean = _run(backend, self.outer, self.zeros, learners, _UNIFORM, MergePlan(_AM))
     for a, e in zip(rda, mean):
       _assert_close(a, e)
 
 
+def _config(**overrides):
+  return pyconfig.initialize([None, get_test_config_path()], skip_jax_distributed_system=True, **overrides)
+
+
+class MergePlanTest(parameterized.TestCase):
+  """Per-key merge plans on bucketized streaming fragments: the embedding slices stay on the arithmetic mean."""
+
+  _EMBEDDING = "['token_embedder']['embedding']"
+  _MLP = "['decoder']['layers']['mlp']"
+
+  def setUp(self):
+    super().setUp()
+    _skip_unless_devices(self)
+    self.rng = np.random.default_rng(2)
+    # Two scanned layers on base.yml's param_scan_axis=1, and an 11-row embedding: each of the 2 layer fragments
+    # carries 5 rows and fragment 0 keeps the last one.
+    self.params = {
+        "decoder": {"layers": {"mlp": np.zeros((3, 2, 4), np.float32)}, "final_norm": np.zeros(4, np.float32)},
+        "token_embedder": {"embedding": np.zeros((11, 4), np.float32)},
+    }
+
+  def _streaming_config(self, method, embeddings_arithmetic):
+    return _config(
+        enable_diloco=True,
+        enable_streaming_diloco=True,
+        num_diloco_fragments=3,
+        diloco_bucketize_non_scanned=True,
+        base_num_decoder_layers=2,
+        diloco_outer_merge_method=method.value,
+        diloco_outer_merge_embeddings_arithmetic=embeddings_arithmetic,
+    )
+
+  def _plan(self, config, fragment_idx):
+    manipulator = FragmentedTreeManipulator.create(self.params, config)
+    return outer_step.resolve_merge_plan(config, manipulator, manipulator.get_flat_fragment(self.params, fragment_idx))
+
+  def _fragment_shapes(self, fragment_idx):
+    manipulator = FragmentedTreeManipulator.create(self.params, self._streaming_config(_AM, True))
+    return {key: (value.size,) for key, value in manipulator.get_flat_fragment(self.params, fragment_idx).items()}
+
+  @parameterized.product(method=_METHODS, embeddings_arithmetic=[True, False])
+  def test_resolve_merge_plan(self, method, embeddings_arithmetic):
+    config = self._streaming_config(method, embeddings_arithmetic)
+    rda_with_mean_embeddings = method is _RDA and embeddings_arithmetic
+    # Fragment 0 holds only non-scanned keys, so it reduces to a plain arithmetic-mean plan.
+    self.assertEqual(self._plan(config, 0), MergePlan(_AM if rda_with_mean_embeddings else method))
+    for fragment_idx in (1, 2):
+      expected_keys = frozenset({self._EMBEDDING + "#bucket"}) if rda_with_mean_embeddings else frozenset()
+      self.assertEqual(self._plan(config, fragment_idx), MergePlan(method, expected_keys))
+
+  @parameterized.product(backend=_BACKENDS, embeddings_arithmetic=[True, False])
+  def test_bucketized_layer_fragment_matches_reference_with_per_group_norms(self, backend, embeddings_arithmetic):
+    plan = self._plan(self._streaming_config(_RDA, embeddings_arithmetic), 1)
+    shapes = self._fragment_shapes(1)
+    outer, trace = _fragment(self.rng, shapes=shapes), _fragment(self.rng, scale=0.1, shapes=shapes)
+    learners = [_moved(self.rng, outer) for _ in range(_K)]
+    actual = _run(backend, outer, trace, learners, _NON_UNIFORM, plan)
+    expected = _reference_step(outer, trace, learners, _NON_UNIFORM, _RDA, plan.arithmetic_keys)
+    for a, e in zip(actual, expected):
+      _assert_close(a, e)
+    # Control: the two plans give different steps, so the reference check above tells them apart.
+    other = _reference_step(
+        outer, trace, learners, _NON_UNIFORM, _RDA, plan.arithmetic_keys ^ {self._EMBEDDING + "#bucket"}
+    )
+    self.assertFalse(np.allclose(expected[1][self._MLP], other[1][self._MLP], rtol=1e-3))
+
+  @parameterized.parameters(*_BACKENDS)
+  def test_fragment_zero_is_merged_by_the_arithmetic_mean_bit_for_bit(self, backend):
+    shapes = self._fragment_shapes(0)
+    outer, trace = _fragment(self.rng, shapes=shapes), _fragment(self.rng, scale=0.1, shapes=shapes)
+    learners = [_moved(self.rng, outer) for _ in range(_K)]
+    mean = _run(backend, outer, trace, learners, _NON_UNIFORM, MergePlan(_AM))
+    resolved = _run(backend, outer, trace, learners, _NON_UNIFORM, self._plan(self._streaming_config(_RDA, True), 0))
+    # An RDA plan whose keys are all arithmetic reduces exactly to the arithmetic mean, even without canonicalization.
+    all_arithmetic = _run(backend, outer, trace, learners, _NON_UNIFORM, MergePlan(_RDA, frozenset(shapes)))
+    for a, b, c in zip(mean, resolved, all_arithmetic):
+      _assert_equal(b, a)
+      _assert_equal(c, a)
+
+
 class OuterMergeConfigTest(parameterized.TestCase):
 
-  def _config(self, **overrides):
-    return pyconfig.initialize([None, get_test_config_path()], skip_jax_distributed_system=True, **overrides)
-
   def test_defaults(self):
-    config = self._config()
-    self.assertEqual(config.diloco_outer_merge_method, "arithmetic_mean")
+    config = _config()
+    self.assertIs(config.diloco_outer_merge_method, _AM)
     self.assertTrue(config.diloco_outer_merge_embeddings_arithmetic)
 
   @parameterized.parameters(*_METHODS)
-  def test_accepts_each_merge_method(self, method):
-    config = self._config(diloco_outer_merge_method=method.value)
-    self.assertIs(OuterMergeMethod(config.diloco_outer_merge_method), method)
+  def test_parses_each_merge_method_string(self, method):
+    self.assertIs(_config(diloco_outer_merge_method=method.value).diloco_outer_merge_method, method)
 
   def test_rejects_an_unknown_merge_method(self):
     with self.assertRaisesRegex(ValueError, "diloco_outer_merge_method"):
-      self._config(diloco_outer_merge_method="geometric_mean")
-
-  def test_config_choices_are_the_merge_methods(self):
-    annotation = types.DilocoParams.model_fields["diloco_outer_merge_method"].annotation
-    self.assertCountEqual(typing.get_args(annotation), [method.value for method in OuterMergeMethod])
-
-  @parameterized.product(method=_METHODS, embeddings_arithmetic=[True, False])
-  def test_resolve_merge_method(self, method, embeddings_arithmetic):
-    config = self._config(
-        diloco_outer_merge_method=method.value, diloco_outer_merge_embeddings_arithmetic=embeddings_arithmetic
-    )
-    self.assertIs(outer_step.resolve_merge_method(config, 0), _AM if embeddings_arithmetic else method)
-    for fragment_idx in (1, 2):
-      self.assertIs(outer_step.resolve_merge_method(config, fragment_idx), method)
+      _config(diloco_outer_merge_method="geometric_mean")
 
 
 if __name__ == "__main__":
