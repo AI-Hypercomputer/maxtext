@@ -97,7 +97,7 @@ def completed_steps(clock_entry: int) -> int:
 
 
 def fragment_for_syncer_step(syncer_step: int, num_fragments: int) -> int:
-  """Fragment synced by outer step `syncer_step`: the order of `threaded_diloco.fragment_for_sync_step`."""
+  """Fragment synced by outer step `syncer_step`: the lockstep streaming order (see the module docstring)."""
   if syncer_step < 0:
     raise ValueError(f"syncer_step must be >= 0, got {syncer_step}.")
   return (syncer_step + 1) % num_fragments

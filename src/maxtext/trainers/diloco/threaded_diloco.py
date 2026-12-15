@@ -20,11 +20,16 @@ steps each learner extracts one parameter fragment and hands it to the syncer; t
 (`num_communication_overlapping_steps`) steps later it applies the synced fragment. Transfers and the outer step run
 off the accelerators' critical path, so the train step only pays for the extract and apply kernels.
 
+Learners and syncer coordinate only through the Decoupled DiLoCo policy layer, over the watermarked mailboxes of an
+`InterThreadChannel`: `StreamingSyncerPolicy` decides each outer step (every learner, uniform weights) and
+`StreamingLearnerPolicy` when a learner sends, applies an update, may run its next step and stops. A learner stops
+once the syncer has completed its budget, never on its own step count.
+
 The outer state starts from learner 0's initial parameters, as in SPMD DiLoCo. With
 `threaded_diloco_replicate_outer_step`, every learner's CPU devices run the same deterministic outer step, so each
 learner receives its result without a cross-host copy.
 
-A failure in any thread aborts the shared transport, which stops every other thread within about a second; the
+A failure in any thread aborts the shared channel, which stops every other thread within about a second; the
 failure that caused the abort is the one re-raised. A run does not checkpoint or export the outer parameters.
 
 All learners and the syncer live in one process, i.e. this needs a single controller such as Pathways.
@@ -34,6 +39,7 @@ import collections
 import concurrent.futures
 import contextlib
 import datetime
+import itertools
 import queue
 import threading
 import traceback
@@ -49,7 +55,12 @@ from maxtext.common import metric_logger
 from maxtext.common import profiler
 from maxtext.common.goodput import GoodputEvent, RECORD_JOB_END_TIME, maybe_record_goodput, record_goodput
 from maxtext.configs.types import ProfilerType
-from maxtext.trainers.diloco.threaded_transport import ThreadedTransport, TransportAborted
+from maxtext.trainers.diloco.decoupled import policy as policy_lib
+from maxtext.trainers.diloco.decoupled.deferred_message import MaterializedMessage
+from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted
+from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
+from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
+from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP, UNINITIALIZED_STEP
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator, get_streaming_schedule
 from maxtext.utils import diloco_sharding
@@ -59,8 +70,6 @@ from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
 
-# Mailbox key step of the initial outer-state fragments; sync fragments are keyed by (sync_step, fragment_idx).
-_INIT_STEP = -1
 # Config fields that scale with the number of devices and must be divided among the learners.
 _PER_LEARNER_FIELDS = (
     "global_batch_size_to_train_on",
@@ -124,15 +133,21 @@ def outer_step_targets(config) -> list[int]:
   return list(range(config.num_diloco_replicas)) if config.threaded_diloco_replicate_outer_step else [0]
 
 
-def sync_steps(config) -> list[int]:
-  """Completed-step counts after which a fragment is synced (the SPMD streaming DiLoCo schedule)."""
+def streaming_config(config) -> StreamingConfig:
+  """The lockstep policy's settings: the SPMD streaming DiLoCo schedule (`get_streaming_schedule`) for `steps` steps."""
   steps_between_syncs, _ = get_streaming_schedule(config)
-  return [s for s in range(1, config.steps + 1) if s % steps_between_syncs == 0]
+  return StreamingConfig(
+      num_learners=config.num_diloco_replicas,
+      num_fragments=config.num_diloco_fragments,
+      steps_between_syncs=steps_between_syncs,
+      overlap_steps=config.num_communication_overlapping_steps,
+      num_inner_steps=config.steps,
+  )
 
 
-def fragment_for_sync_step(config, sync_step: int) -> int:
-  steps_between_syncs, period = get_streaming_schedule(config)
-  return (sync_step % period) // steps_between_syncs
+def num_updates_applied(cfg: StreamingConfig) -> int:
+  """Outer steps whose result a learner applies within the run: those due no later than its last step."""
+  return next(n for n in itertools.count() if cfg.apply_learner_step(n) >= cfg.num_inner_steps)
 
 
 def _zeros_like(fragment: fragment_transfer.TransferFragment) -> fragment_transfer.TransferFragment:
@@ -140,52 +155,84 @@ def _zeros_like(fragment: fragment_transfer.TransferFragment) -> fragment_transf
   return {k: jnp.zeros(v.shape, v.dtype, device=v.sharding) for k, v in fragment.items()}
 
 
-class OuterSyncer:
-  """Averages learner fragments and runs the Nesterov outer step on colocated CPU devices.
+# Learner -> syncer payloads: learner 0's initial fragments (its startup handshake), then one pushed fragment per send.
+_ToSyncer = tuple[fragment_transfer.TransferFragment, ...] | MaterializedMessage
 
-  Messages from learner `i` arrive in order on `transport.to_syncer[i]`: learner 0 first sends its initial fragments,
-  which seed the outer state of every target, then every learner sends one fragment per sync step. Once every
-  learner's fragment for a sync step has arrived, a worker updates that fragment's outer state on every target's CPU
-  mesh and sends each learner its result. A fragment's outer steps run in sync-step order, whatever order the
-  learners' messages arrive in.
+
+class ThreadedChannel(InterThreadChannel[_ToSyncer, fragment_transfer.TransferFragment]):
+  """The learners' and syncer's mailboxes; also logs the failure that first aborts the run and keeps it as `cause`."""
+
+  def __init__(self, num_learners: int):
+    super().__init__(num_learners)
+    self._cause_lock = threading.Lock()
+    self._aborted = False
+    self.cause: BaseException | None = None
+
+  def abort(self, cause: BaseException | None) -> None:
+    """Makes every current and future wait raise `MailboxAborted`, chained to the first abort's cause.
+
+    Only the first cause is kept and logged: it is the root cause, and every later failure is a consequence of it.
+    """
+    with self._cause_lock:  # Held while aborting, so that every MailboxAborted chains to `cause`.
+      if self._aborted:
+        return
+      self._aborted, self.cause = True, cause
+      super().abort(cause)
+    if cause is not None:
+      details = "".join(traceback.format_exception(cause)).rstrip()
+      max_logging.log(f"Threaded DiLoCo: stopping every thread because of {type(cause).__name__}: {cause}\n{details}")
+
+
+class OuterSyncer:
+  """Runs the outer steps `StreamingSyncerPolicy` decides: the Nesterov outer step on colocated CPU devices.
+
+  Learner 0 first posts its initial fragments as a startup handshake (key `INITIAL_STEP`); they seed the outer state of
+  every target. The policy then decides each outer step once every learner has sent its fragment for it. The syncer
+  pulls those fragments onto every target's CPU mesh, releases their envelopes and hands the outer step to a worker,
+  which updates the fragment's outer state on every target and sends each learner its result. Outer steps of one
+  fragment run in order while those of different fragments may overlap, and each learner receives the results in
+  outer-step order, as its policy reads them.
   """
 
-  def __init__(self, config, cpu_meshes: list[jax.sharding.Mesh], transport: ThreadedTransport):
+  def __init__(self, config, cpu_meshes: list[jax.sharding.Mesh], channel: ThreadedChannel):
     self.config = config
     self.cpu_meshes = cpu_meshes
-    self.transport = transport
+    self.channel = channel
     self.num_learners = len(cpu_meshes)
     self.targets = outer_step_targets(config)
-    self.expected_syncs = len(sync_steps(config))
+    self.policy = StreamingSyncerPolicy(streaming_config(config), channel)
     self._outer = {}  # (fragment_idx, target) -> TransferFragment on cpu_meshes[target].
     self._trace = {}
-    self._pending = collections.defaultdict(dict)  # (sync_step, fragment_idx) -> {learner_idx: fragment}.
-    # Outer steps of one fragment must run in sync-step order; completed syncs wait in `_ready` for their turn.
-    self._fragment_sync_steps = collections.defaultdict(list)
-    for s in sync_steps(config):
-      self._fragment_sync_steps[fragment_for_sync_step(config, s)].append(s)
-    self._next_sync = collections.defaultdict(int)  # fragment_idx -> index into _fragment_sync_steps[fragment_idx].
-    self._ready = collections.defaultdict(dict)  # fragment_idx -> {sync_step: learner fragments}.
+    # fragment_idx -> (decision, per-target learner fragments) of the outer steps waiting for that fragment's lock.
+    self._ready = collections.defaultdict(collections.deque)
+    self._undelivered = [{} for _ in cpu_meshes]  # learner -> {syncer_step: envelope} waiting for an earlier result.
+    self._next_delivery = [0] * self.num_learners
     self._lock = threading.Lock()
     self._fragment_locks = {f: threading.Lock() for f in range(config.num_diloco_fragments)}
-    self._completed = 0
-    self._done = threading.Event()
     self._error: BaseException | None = None
     self._workers = concurrent.futures.ThreadPoolExecutor(_OUTER_STEP_WORKERS, thread_name_prefix="diloco_syncer")
-    if not self.expected_syncs:
-      self._done.set()
 
   def run(self) -> None:
-    """Blocks until every sync step has been processed; re-raises the first failure."""
+    """Blocks until every outer step of the policy's budget has been delivered; re-raises the first failure.
+
+    Its waits have no deadline of their own: the syncer only waits for learners, whose waits for the syncer are bounded
+    by `threaded_diloco_transport_timeout_seconds`.
+    """
     with self._workers:
-      for i in range(self.num_learners):
-        threading.Thread(target=self._ingest, args=(i,), name=f"diloco_ingest_{i}", daemon=True).start()
-      while not self._done.wait(timeout=1.0):
-        if self.transport.aborted:
-          try:
-            self.transport.raise_if_aborted("while the syncer was waiting")
-          except TransportAborted as e:
-            self._fail(e)
+      try:
+        self._seed()
+        syncer_ts = policy_lib.initial_syncer_timestamp(self.num_learners)
+        while not self.policy.is_complete(syncer_ts):
+          decision = self.policy.select_next_quorum(syncer_ts)
+          # Pulled before the next decision, which evicts (and so releases) this decision's envelopes.
+          pulled = [self._pull(decision, self.cpu_meshes[target]) for target in self.targets]
+          self.policy.release_consumed(decision)
+          with self._lock:
+            self._ready[decision.fragment_id].append((decision, pulled))
+          self._workers.submit(self._drain, decision.fragment_id)
+          syncer_ts = decision.syncer_ts
+      except BaseException as e:  # pylint: disable=broad-exception-caught
+        self._fail(e)
     if self._error is not None:
       raise self._error
 
@@ -193,81 +240,70 @@ class OuterSyncer:
     with self._lock:
       if self._error is None:
         self._error = error
-    self.transport.abort(cause=error)
-    self._done.set()
+    self.channel.abort(cause=error)
 
-  def _ingest(self, learner_idx: int) -> None:
-    """Stores the initial fragments and dispatches an outer step once a sync step is complete.
+  def _seed(self) -> None:
+    """Seeds every target's outer state with learner 0's initial fragments, as SPMD DiLoCo broadcasts one outer state."""
+    mailbox = self.channel.to_syncer[0]
+    mailbox.wait_for_key(UNINITIALIZED_STEP)  # Learner 0 sends its handshake before any step.
+    handshake = mailbox.peek_all_since(UNINITIALIZED_STEP)[0]
+    if handshake.order_key != INITIAL_STEP:
+      raise RuntimeError(f"Learner 0 sent step {handshake.order_key} before its initial fragments.")
+    for fragment_idx, fragment in enumerate(handshake.payload):
+      for target in self.targets:
+        mesh = self.cpu_meshes[target]
+        outer = fragment if target == 0 else fragment_transfer.move_fragment(fragment, mesh)
+        self._outer[(fragment_idx, target)] = outer
+        self._trace[(fragment_idx, target)] = _zeros_like(outer)
 
-    Returns after learner `learner_idx`'s last sync fragment, so that a finished learner's silence cannot time out.
-    """
-    received = 0
-    try:
-      while received < self.expected_syncs and not self._done.is_set():
-        (step, fragment_idx), fragment = self.transport.to_syncer[learner_idx].get_next()
-        if step == _INIT_STEP:
-          for target in self.targets:  # One copy seeds every target, as SPMD DiLoCo broadcasts one outer state.
-            mesh = self.cpu_meshes[target]
-            outer = fragment if target == learner_idx else fragment_transfer.move_fragment(fragment, mesh)
-            self._outer[(fragment_idx, target)] = outer
-            self._trace[(fragment_idx, target)] = _zeros_like(outer)
-          continue
-        if step not in self._fragment_sync_steps.get(fragment_idx, ()):
-          raise RuntimeError(f"Learner {learner_idx} sent fragment {fragment_idx} at step {step}, which is not a sync.")
-        received += 1
-        with self._lock:
-          arrived = self._pending[(step, fragment_idx)]
-          arrived[learner_idx] = fragment
-          if len(arrived) < self.num_learners:
-            continue
-          del self._pending[(step, fragment_idx)]
-          self._ready[fragment_idx][step] = [arrived[i] for i in range(self.num_learners)]
-        self._workers.submit(self._drain, fragment_idx)
-    except BaseException as e:  # pylint: disable=broad-exception-caught
-      if not self._done.is_set():
-        self._fail(e)
+  def _pull(
+      self, decision: policy_lib.QuorumDecision, mesh: jax.sharding.Mesh
+  ) -> list[fragment_transfer.TransferFragment]:
+    """Every learner's fragment of `decision`, as new buffers on `mesh` (in lockstep every learner participates)."""
+    envelopes = decision.participating_envelopes
+    return [envelopes[i].payload.materialize(decision.fragment_id, mesh) for i in range(self.num_learners)]
 
   def _drain(self, fragment_idx: int) -> None:
-    """Runs fragment `fragment_idx`'s ready outer steps, strictly in sync-step order."""
+    """Runs fragment `fragment_idx`'s oldest pending outer step; its lock keeps the fragment's outer steps in order."""
     try:
       with self._fragment_locks[fragment_idx]:
-        while not self._done.is_set():
-          with self._lock:
-            order = self._fragment_sync_steps[fragment_idx]
-            if self._next_sync[fragment_idx] == len(order):
-              return
-            step = order[self._next_sync[fragment_idx]]
-            learner_fragments = self._ready[fragment_idx].pop(step, None)
-            if learner_fragments is None:  # An earlier sync of this fragment is still incomplete.
-              return
-            self._next_sync[fragment_idx] += 1
-          self._outer_step(step, fragment_idx, learner_fragments)
+        with self._lock:
+          decision, pulled = self._ready[fragment_idx].popleft()
+        self.channel.raise_if_aborted()  # Skip the queued outer steps once the run has stopped.
+        self._outer_step(decision, pulled)
     except BaseException as e:  # pylint: disable=broad-exception-caught
       self._fail(e)
 
-  def _outer_step(self, step: int, fragment_idx: int, learner_fragments: list) -> None:
-    """Updates fragment `fragment_idx`'s outer state on every target and sends the result to the learners."""
-    for target in self.targets:
-      mesh = self.cpu_meshes[target]
-      aligned = [
-          f if all(v.sharding.mesh == mesh for v in f.values()) else fragment_transfer.move_fragment(f, mesh)
-          for f in learner_fragments
-      ]
+  def _outer_step(
+      self, decision: policy_lib.QuorumDecision, pulled: list[list[fragment_transfer.TransferFragment]]
+  ) -> None:
+    """Updates the decision's fragment on every target and sends the result to the learners."""
+    fragment_idx = decision.fragment_id
+    for target, learner_fragments in zip(self.targets, pulled):
       key = (fragment_idx, target)
       self._outer[key], self._trace[key] = fragment_transfer.nesterov_outer_step(
           self._outer[key],
           self._trace[key],
-          aligned,
+          learner_fragments,
           learning_rate=self.config.diloco_outer_lr,
           momentum=self.config.diloco_outer_momentum,
       )
       receivers = [target] if self.config.threaded_diloco_replicate_outer_step else range(self.num_learners)
-      for learner in receivers:
-        self.transport.to_learner[learner].put((step, fragment_idx), self._outer[key])
+      for learner in receivers:  # A plain fragment, not a mailbox `Releasable`: several mailboxes may hold it.
+        self._deliver(learner, decision.envelope_for(learner, self._outer[key]))
+
+  def _deliver(self, learner_idx: int, envelope: Envelope) -> None:
+    """Puts `envelope` in the learner's mailbox once every earlier outer step's result is there.
+
+    Outer steps of different fragments can finish out of order, but a learner policy reads its updates in order.
+    """
     with self._lock:
-      self._completed += 1
-      if self._completed == self.expected_syncs:
-        self._done.set()
+      undelivered = self._undelivered[learner_idx]
+      undelivered[envelope.order_key] = envelope
+      while (syncer_step := self._next_delivery[learner_idx]) in undelivered:
+        if not self.channel.to_learner[learner_idx].put(undelivered.pop(syncer_step)):
+          raise RuntimeError(f"Learner {learner_idx}'s mailbox evicted outer step {syncer_step} before its delivery.")
+        self._next_delivery[learner_idx] += 1
 
 
 class TransferLayoutCheck:
@@ -298,7 +334,7 @@ class TransferLayoutCheck:
 
 
 class Learner:
-  """Trains one DiLoCo replica on its slice and exchanges fragments with the syncer."""
+  """Trains one DiLoCo replica on its slice; its policy decides when it sends, applies syncer updates and stops."""
 
   def __init__(
       self,
@@ -306,7 +342,7 @@ class Learner:
       config,
       mesh: jax.sharding.Mesh,
       cpu_mesh: jax.sharding.Mesh,
-      transport: ThreadedTransport,
+      channel: ThreadedChannel,
       recorder: Any,
       train_step: Callable[..., Any],
       eval_step: Callable[..., Any],
@@ -314,19 +350,24 @@ class Learner:
       layout_check: TransferLayoutCheck,
   ):
     self.learner_idx = learner_idx
-    self.global_config = config
     self.config = make_learner_config(config, learner_idx)
     self.mesh = mesh
     self.cpu_mesh = cpu_mesh
-    self.transport = transport
+    self.channel = channel
+    self.policy_config = streaming_config(config)
+    self.policy = StreamingLearnerPolicy(learner_idx, self.policy_config, channel)
+    # The prefetch thread moves exactly these updates onto the learner's devices.
+    self.num_updates_to_apply = num_updates_applied(self.policy_config)
+    # A step's tokens: this learner's share of the global batch. The lockstep policy merges with uniform weights, but
+    # the timestamps carry the real counts, as token-weighted policies need.
+    self.tokens_per_step = self.config.global_batch_size_to_train_on * self.config.max_target_length
+    self.timeout_seconds = config.threaded_diloco_transport_timeout_seconds
     # Goodput is recorded once per job, by learner 0.
     self.recorder = recorder if learner_idx == 0 else None
     self.train_step = train_step
     self.eval_step = eval_step
     self.init_lock = init_lock
     self.layout_check = layout_check
-    self.tau = config.num_communication_overlapping_steps
-    self.mailbox = transport.to_syncer[learner_idx]
 
   @contextlib.contextmanager
   def on_mesh(self, rules=None):
@@ -335,11 +376,11 @@ class Learner:
       yield
 
   def run(self) -> None:
-    """Initializes the learner, then trains for `config.steps` steps; any failure aborts the transport."""
+    """Initializes the learner, then trains until the syncer completes its budget; any failure aborts the channel."""
     try:
       self._run()
     except BaseException as e:
-      self.transport.abort(cause=e)
+      self.channel.abort(cause=e)
       raise
 
   def _run(self) -> None:
@@ -373,9 +414,13 @@ class Learner:
       manipulator = FragmentedTreeManipulator.create(params, config)
       transfer = fragment_transfer.FragmentTransfer(manipulator, params, alpha=config.communication_overlapping_alpha)
       self.layout_check.check(self.learner_idx, transfer)  # Before any fragment is sent.
-      if self.learner_idx == 0:
-        for f in range(manipulator.num_fragments):  # Seed the outer state with the initial parameters.
-          self.mailbox.put((_INIT_STEP, f), fragment_transfer.move_fragment(transfer.extract(params, f), self.cpu_mesh))
+      if self.learner_idx == 0:  # Seed the outer state with the initial parameters, in a startup handshake.
+        num_fragments = self.policy_config.num_fragments
+        initial = tuple(
+            fragment_transfer.move_fragment(transfer.extract(params, f), self.cpu_mesh) for f in range(num_fragments)
+        )
+        timestamp = policy_lib.initial_learner_timestamp(self.policy_config.num_learners, 0, num_fragments)
+        self.channel.to_syncer[0].put(Envelope(0, INITIAL_STEP, timestamp, initial))
       logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=lr_schedule)
       logger.write_setup_info_to_tensorboard(params)
       del params
@@ -385,13 +430,9 @@ class Learner:
     )
     loop.run(prof)
 
-  def apply_steps(self) -> list[int]:
-    """Sync steps whose result is applied within this run."""
-    return [s for s in sync_steps(self.global_config) if s + self.tau <= self.config.steps]
-
 
 class _TrainLoop:
-  """One learner's training loop, with a prefetch thread for synced fragments and a metrics-logging thread."""
+  """One learner's training loop, with a prefetch thread for syncer updates and a metrics-logging thread."""
 
   def __init__(
       self,
@@ -415,9 +456,8 @@ class _TrainLoop:
     self.rampup_manager = rampup_manager
     self.eval_iterator = eval_iterator
     self.logger = logger
-    self.steps_between_syncs, _ = get_streaming_schedule(learner.global_config)
-    # Holds up to tau synced fragments, already on the learner's devices, until their apply step.
-    self.prefetched = queue.Queue(maxsize=max(1, learner.tau))
+    # Holds up to tau syncer updates, already on the learner's devices, until their apply step.
+    self.prefetched = queue.Queue(maxsize=max(1, learner.policy_config.overlap_steps))
     self.log_futures = collections.deque()
     # is_training -> (completion time, step) of the last logged step; only touched on the logging thread.
     self._last_completion: dict[bool, tuple[datetime.datetime, int]] = {}
@@ -427,40 +467,46 @@ class _TrainLoop:
     self.prefetch_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"{name}_prefetch")
 
   def run(self, prof: profiler.Profiler) -> None:
-    """Trains for `config.steps` steps; any failure aborts the transport so that the other threads stop too."""
+    """Trains until the syncer completes its budget; any failure aborts the channel so that the other threads stop."""
     with self.log_pool, self.prefetch_pool:
       prefetch_future = self.prefetch_pool.submit(self._prefetch)
       try:
         self._train(prof, prefetch_future)
       except BaseException as e:
-        self.learner.transport.abort(cause=e)
+        self.learner.channel.abort(cause=e)
         raise
       finally:
         self._log(self.logger.flush_metrics_and_cleanup)
       self._check_logging(wait=True)
 
   def _prefetch(self) -> None:
-    """Moves synced fragments onto the learner's devices ahead of their apply step."""
+    """Moves the syncer's updates onto the learner's devices as they arrive, ahead of their apply step.
+
+    The learner policy decides when each update is applied; this thread only starts the copies early, for the updates
+    applied within the run. The transport timeout bounds the wait for each update.
+    """
     learner = self.learner
+    mailbox = learner.channel.to_learner[learner.learner_idx]
     try:
-      for sync_step in learner.apply_steps():
-        key = (sync_step, fragment_for_sync_step(learner.global_config, sync_step))
-        fragment = learner.transport.to_learner[learner.learner_idx].get(key)
-        item = (key, fragment_transfer.move_fragment(fragment, learner.mesh))
+      for syncer_step in range(learner.num_updates_to_apply):
+        if not mailbox.wait_for_key(syncer_step - 1, timeout=learner.timeout_seconds):
+          raise TimeoutError(f"No result of outer step {syncer_step} within {learner.timeout_seconds} s.")
+        envelope = mailbox.peek_all_since(syncer_step - 1)[0]  # Delivered in order, and kept until applied.
+        item = (envelope.order_key, fragment_transfer.move_fragment(envelope.payload, learner.mesh))
         while True:
           try:
             self.prefetched.put(item, timeout=1.0)
             break
           except queue.Full:
-            learner.transport.raise_if_aborted("while prefetching")
+            learner.channel.raise_if_aborted()
     except BaseException as e:
-      learner.transport.abort(cause=e)
+      learner.channel.abort(cause=e)
       raise
 
   def _next_prefetched(
       self, prefetch_future: concurrent.futures.Future
-  ) -> tuple[tuple[int, int], fragment_transfer.TransferFragment]:
-    """Waits for the next prefetched fragment, surfacing a prefetch failure or a transport abort."""
+  ) -> tuple[int, fragment_transfer.TransferFragment]:
+    """Waits for the next prefetched `(syncer_step, fragment)`, surfacing a prefetch failure or a channel abort."""
     while True:
       try:
         return self.prefetched.get(timeout=1.0)
@@ -471,38 +517,41 @@ class _TrainLoop:
           except queue.Empty:
             pass
           raise prefetch_future.exception() or RuntimeError("Prefetch ended early.")  # pylint: disable=raise-missing-from
-        self.learner.transport.raise_if_aborted("while waiting for a synced fragment")
+        self.learner.channel.raise_if_aborted()
 
   def _params(self):
     return nnx.state(self.state.model, nnx.Param)
 
   def _train(self, prof: profiler.Profiler, prefetch_future: concurrent.futures.Future) -> None:
-    """Train steps interleaved with fragment extraction at sync steps and application `tau` steps later.
+    """Train steps, each followed by its send and the syncer updates due after it, as the learner policy schedules.
 
-    Steps are counted by this loop rather than read from the optimizer's step count (which SPMD DiLoCo uses); the
-    two agree because every train step advances the optimizer by one.
+    The policy decides whether another step may run and when training ends: once the syncer has completed its budget,
+    never on a local step count. Steps are counted by this loop rather than read from the optimizer's step count
+    (which SPMD DiLoCo uses); the two agree because every train step advances the optimizer by one.
     """
     config, learner = self.config, self.learner
+    # Coordination state of this thread: the learner's timestamp, the latest of its steps the syncer merged, and how
+    # many fragments it sent and syncer updates it applied.
+    cfg = learner.policy_config
+    self.ts = policy_lib.initial_learner_timestamp(cfg.num_learners, learner.learner_idx, cfg.num_fragments)
+    self.seen, self.num_sent, self.num_applied = INITIAL_STEP, 0, 0
     self._log(self._reset_step_timer, True)
-    for step in range(config.steps):
-      learner.transport.raise_if_aborted(f"before step {step}")
+    with learner.on_mesh():
+      result = self._receive(prefetch_future)
+    step = 0
+    while result.may_start_next_step:
+      learner.channel.raise_if_aborted()
       prof.maybe_activate_profiler(step, self.state)
       with jax.profiler.StepTraceAnnotation(f"train_learner_{learner.learner_idx}", step_num=step):
         batch = self.data_loader.load_next_batch(rampup_manager=self.rampup_manager)
         with maybe_record_goodput(learner.recorder, GoodputEvent.STEP, step), learner.on_mesh():
           self.state, metrics = self.p_train_step(self.state, batch)
-      completed = step + 1
+      self.ts = policy_lib.after_learner_step(self.ts, learner.learner_idx, learner.tokens_per_step)
 
       with learner.on_mesh():
-        if completed % self.steps_between_syncs == 0:
-          f = fragment_for_sync_step(learner.global_config, completed)
-          fragment = self.transfer.extract(self._params(), f)
-          learner.mailbox.put((completed, f), fragment_transfer.move_fragment(fragment, learner.cpu_mesh))
-        if completed - learner.tau > 0 and (completed - learner.tau) % self.steps_between_syncs == 0:
-          (sync_step, f), fragment = self._next_prefetched(prefetch_future)
-          if sync_step != completed - learner.tau:
-            raise RuntimeError(f"Expected the fragment synced at step {completed - learner.tau}, got {sync_step}.")
-          nnx.update(self.state.model, self.transfer.apply(self._params(), f, fragment))
+        if learner.policy.should_send_after_step(step):
+          self._send()
+        result = self._receive(prefetch_future)
 
       # Every step, as in train_loop: the logger applies `log_period` itself and checks every loss for NaN/Inf.
       self._log(self._write_metrics, metrics, step, True)
@@ -512,6 +561,58 @@ class _TrainLoop:
         if (step - config.eval_start_step) % config.eval_interval == 0:
           self._eval()
       prof.maybe_deactivate_profiler(step, self.state)
+      step += 1
+    with learner.on_mesh():
+      self._receive(prefetch_future, until_complete=True)
+
+  def _send(self) -> None:
+    """Pushes the fragment the next outer step merges, stamped with the learner's timestamp after this step.
+
+    In lockstep every learner's k-th send is merged by outer step k, so the learner knows which fragment that is.
+    """
+    learner = self.learner
+    f = policy_lib.fragment_for_syncer_step(self.num_sent, learner.policy_config.num_fragments)
+    fragment = fragment_transfer.move_fragment(self.transfer.extract(self._params(), f), learner.cpu_mesh)
+    envelope = policy_lib.learner_envelope(learner.learner_idx, self.ts, MaterializedMessage(f, fragment))
+    learner.channel.to_syncer[learner.learner_idx].put(envelope)
+    self.num_sent += 1
+
+  def _receive(
+      self, prefetch_future: concurrent.futures.Future, until_complete: bool = False
+  ) -> policy_lib.LearnerRecvResult:
+    """Applies the syncer updates the learner policy hands out, in order, until it lets the next step run.
+
+    Blocks while a due update has not arrived. Also returns once every update of the run is applied and no step may
+    follow, so that the last step is logged before the learner waits for the syncer to complete its budget, which
+    `until_complete` waits for.
+
+    Raises:
+      TimeoutError: No syncer update arrived within the transport timeout while waiting.
+    """
+    learner = self.learner
+    result = learner.policy.recv_syncer_updates(self.ts, self.seen)
+    while True:
+      if result.needs_peer_recovery:  # Only after missed updates were dropped, which the lockstep schedule never does.
+        raise RuntimeError(f"Learner {learner.learner_idx} needs peer recovery, which threaded DiLoCo does not support.")
+      for envelope in result.updates_to_apply:
+        self._apply(envelope, prefetch_future)
+      self.ts, self.seen = result.updated_ts, result.syncer_seen_learner_step
+      if result.training_complete:
+        return result
+      if not until_complete and (result.may_start_next_step or self.num_applied == learner.num_updates_to_apply):
+        return result
+      result = learner.policy.wait_for_overlap_bound(self.ts, self.seen, timeout=learner.timeout_seconds)
+      idle = not (result.updates_to_apply or result.may_start_next_step or result.training_complete)
+      if idle and not result.needs_peer_recovery:  # The wait timed out.
+        raise TimeoutError(f"Learner {learner.learner_idx} got no syncer update within {learner.timeout_seconds} s.")
+
+  def _apply(self, envelope: Envelope, prefetch_future: concurrent.futures.Future) -> None:
+    """Applies a syncer update to its fragment from the copy the prefetch thread moved onto the learner's devices."""
+    syncer_step, fragment = self._next_prefetched(prefetch_future)
+    if syncer_step != envelope.order_key:
+      raise RuntimeError(f"Expected the result of outer step {envelope.order_key}, got {syncer_step}.")
+    nnx.update(self.state.model, self.transfer.apply(self._params(), envelope.timestamp.fragment_id, fragment))
+    self.num_applied += 1
 
   def _log(self, fn, *args) -> None:
     """Runs `fn` on the logging thread; its failures surface in the training loop."""
@@ -557,31 +658,31 @@ class _TrainLoop:
       self._log(self._write_metrics, metrics, eval_step, False)
 
 
-def _root_cause(transport: ThreadedTransport, errors: list[tuple[str, BaseException]]) -> BaseException:
-  """The failure that started the abort; every `TransportAborted` is a consequence of it."""
-  if transport.cause is not None:
-    return transport.cause
-  return next((e for _, e in errors if not isinstance(e, TransportAborted)), errors[0][1])
+def _root_cause(channel: ThreadedChannel, errors: list[tuple[str, BaseException]]) -> BaseException:
+  """The failure that started the abort; every `MailboxAborted` is a consequence of it."""
+  if channel.cause is not None:
+    return channel.cause
+  return next((e for _, e in errors if not isinstance(e, MailboxAborted)), errors[0][1])
 
 
 def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], eval_step: Callable[..., Any]) -> None:
   """Runs threaded streaming DiLoCo: one learner thread per `diloco` slice plus the outer syncer.
 
   Raises:
-    BaseException: The failure that stopped the run (the root cause, not another thread's `TransportAborted`).
+    BaseException: The failure that stopped the run (the root cause, not another thread's `MailboxAborted`).
       `exceptions.StopTraining` is not raised: as in train_loop, it ends the run gracefully.
   """
   if jax.process_count() != 1:
     raise ValueError(f"Threaded DiLoCo needs a single controller (e.g. Pathways), got {jax.process_count()} processes.")
   tpu_meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(config), "diloco")
   cpu_meshes = [colocated_python.colocated_cpu_devices(mesh) for mesh in tpu_meshes]
-  transport = ThreadedTransport(len(tpu_meshes), config.threaded_diloco_transport_timeout_seconds)
-  syncer = OuterSyncer(config, cpu_meshes, transport)
+  channel = ThreadedChannel(len(tpu_meshes))
+  syncer = OuterSyncer(config, cpu_meshes, channel)
   init_lock = threading.Lock()
   layout_check = TransferLayoutCheck()
   # Built before any thread starts, so that an invalid learner config fails without starting the others.
   learners = [
-      Learner(i, config, mesh, cpu_meshes[i], transport, recorder, train_step, eval_step, init_lock, layout_check)
+      Learner(i, config, mesh, cpu_meshes[i], channel, recorder, train_step, eval_step, init_lock, layout_check)
       for i, mesh in enumerate(tpu_meshes)
   ]
   max_logging.log(f"Threaded DiLoCo: {len(tpu_meshes)} learners, outer step on learners {syncer.targets}.")
@@ -595,14 +696,14 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
         try:
           syncer.run()
         except BaseException as e:  # pylint: disable=broad-exception-caught
-          transport.abort(cause=e)  # A no-op after a syncer failure; needed if e.g. the wait was interrupted.
+          channel.abort(cause=e)  # A no-op after a syncer failure; needed if e.g. the wait was interrupted.
           errors.append(("syncer", e))
         concurrent.futures.wait(futures)
         for i, f in enumerate(futures):
           if (error := f.exception()) is not None:
             errors.append((f"learner {i}", error))
       except BaseException as e:
-        transport.abort(cause=e)  # E.g. a KeyboardInterrupt in this thread: stop the learners before joining them.
+        channel.abort(cause=e)  # E.g. a KeyboardInterrupt in this thread: stop the learners before joining them.
         raise
   finally:
     train_utils.maybe_cleanup_dcn_throttling(config)
@@ -611,11 +712,11 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
     record_goodput(recorder, RECORD_JOB_END_TIME)
     max_logging.log("Threaded DiLoCo: finished.")
     return
-  root = _root_cause(transport, errors)
+  root = _root_cause(channel, errors)
   per_thread = [(name, type(error).__name__) for name, error in errors]
   max_logging.log(f"Threaded DiLoCo: stopped by {type(root).__name__}; per thread: {per_thread}.")
   for name, error in errors:
-    if error is not root and not isinstance(error, TransportAborted):
+    if error is not root and not isinstance(error, MailboxAborted):
       details = "".join(traceback.format_exception(error)).rstrip()
       max_logging.log(f"Threaded DiLoCo: {name} also failed:\n{details}")
   if isinstance(root, exceptions.StopTraining):
