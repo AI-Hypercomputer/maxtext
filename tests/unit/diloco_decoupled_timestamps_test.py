@@ -14,7 +14,9 @@
 
 """Unit tests for the Decoupled DiLoCo causal vector clocks."""
 
+import copy
 import json
+import pickle
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -25,6 +27,17 @@ from maxtext.trainers.diloco.decoupled.timestamps import (
     INITIAL_STEP,
     UNINITIALIZED_STEP,
     VectorTimestamp,
+)
+
+
+_FULL_TS = CompositeTimestamp(
+    vector_ts=VectorTimestamp((4, 2, 1)),
+    fragment_id=3,
+    effective_tokens=1536.5,
+    local_steps_since_sync=12,
+    cumulative_syncer_tokens=1e9,
+    token_fraction=0.75,
+    metrics={"loss": 2.25, "grad_norm": 0.5},
 )
 
 
@@ -117,23 +130,35 @@ class VectorTimestampTest(parameterized.TestCase):
     self.assertEqual(restored, ts)
     self.assertEqual(hash(restored), hash(ts))
 
+  def test_entries_are_normalized_to_python_ints(self):
+    for raw in ([1, 2, 3], (np.int64(1), np.int32(2), 3), np.array([1, 2, 3])):
+      with self.subTest(raw=repr(raw)):
+        ts = VectorTimestamp(raw)
+        self.assertEqual(ts.vector, (1, 2, 3))
+        for v in ts.vector:
+          self.assertIs(type(v), int)
+        self.assertEqual(hash(ts), hash(VectorTimestamp((1, 2, 3))))
+        self.assertEqual(json.dumps(ts.to_dict()), '{"vector": [1, 2, 3]}')
+    incremented = VectorTimestamp((0, 0)).increment(0, delta=np.int64(2))
+    self.assertEqual(incremented.vector, (2, 0))
+    self.assertIs(type(incremented.vector[0]), int)
+
+  @parameterized.named_parameters(
+      ("fractional_float", lambda: VectorTimestamp((1.5, 2, 3))),
+      ("integral_float", lambda: VectorTimestamp((1.0, 2, 3))),
+      ("string", lambda: VectorTimestamp(("1", 2, 3))),
+      ("float_from_json", lambda: VectorTimestamp.from_dict({"vector": [1.7, 2]})),
+  )
+  def test_non_integer_entries_raise(self, fn):
+    with self.assertRaisesRegex(TypeError, "entries must be integers"):
+      fn()
+
 
 class CompositeTimestampTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ("defaults", CompositeTimestamp(VectorTimestamp.initial_for_learner(2, 1))),
-      (
-          "all_fields",
-          CompositeTimestamp(
-              vector_ts=VectorTimestamp((4, 2, 1)),
-              fragment_id=3,
-              effective_tokens=1536.5,
-              local_steps_since_sync=12,
-              cumulative_syncer_tokens=1e9,
-              token_fraction=0.75,
-              metrics={"loss": 2.25, "grad_norm": 0.5},
-          ),
-      ),
+      ("all_fields", _FULL_TS),
   )
   def test_json_round_trip(self, ts):
     restored = CompositeTimestamp.from_dict(_json_round_trip(ts.to_dict()))
@@ -153,6 +178,35 @@ class CompositeTimestampTest(parameterized.TestCase):
     self.assertEqual(restored, ts)
     self.assertEqual(restored.vector_ts.vector, (3, -2, 1))
     self.assertIsInstance(restored.metrics["loss"], float)
+
+  def test_metrics_are_a_read_only_snapshot_and_hashable(self):
+    vector_ts = VectorTimestamp((0, 0))
+    source = {"loss": 2.0}
+    ts = CompositeTimestamp(vector_ts, metrics=source)
+    source["loss"] = 99.0
+    self.assertEqual(ts.metrics["loss"], 2.0)
+    with self.assertRaisesRegex(TypeError, "does not support item assignment"):
+      ts.metrics["loss"] = 3.0
+
+    same = CompositeTimestamp(vector_ts, metrics={"loss": 2.0})
+    self.assertEqual(ts, same)
+    self.assertEqual(hash(ts), hash(same))
+    self.assertLen({ts, same}, 1)
+    # Metrics are excluded from the hash but still compared.
+    self.assertNotEqual(ts, CompositeTimestamp(vector_ts, metrics={"loss": 2.5}))
+    self.assertNotEqual(ts, CompositeTimestamp(vector_ts))
+
+  @parameterized.named_parameters(
+      ("copy", copy.copy),
+      ("deepcopy", copy.deepcopy),
+      ("pickle", lambda ts: pickle.loads(pickle.dumps(ts))),
+  )
+  def test_copies_preserve_every_field(self, copy_fn):
+    copied = copy_fn(_FULL_TS)
+    self.assertEqual(copied, _FULL_TS)
+    self.assertEqual(copied.to_dict(), _FULL_TS.to_dict())
+    with self.assertRaisesRegex(TypeError, "does not support item assignment"):
+      copied.metrics["loss"] = 0.0
 
   @parameterized.parameters(
       "vector_ts",

@@ -40,6 +40,14 @@ BUCKET_KEY_SUFFIX = "#bucket"
 REMAINDER_KEY_SUFFIX = "#remainder"
 
 
+def base_keystr(key: str) -> str:
+  """Key string of the parameter leaf that flat-fragment key `key` comes from (strips the bucket suffixes)."""
+  for suffix in (BUCKET_KEY_SUFFIX, REMAINDER_KEY_SUFFIX):
+    if key.endswith(suffix):
+      return key[: -len(suffix)]
+  return key
+
+
 class BucketSpec(NamedTuple):
   """Split of a non-scanned leaf along one of its unsharded axes across the layer fragments.
 
@@ -237,6 +245,17 @@ class FragmentedTreeManipulator:
         leaf_keystrs=leaf_keystrs,
         bucketized_leaves=bucketized_leaves,
     )
+
+  def is_non_scanned_key(self, key: str) -> bool:
+    """Whether flat-fragment key `key` (see `get_flat_fragment`) holds a non-scanned parameter or a slice of one.
+
+    True for every key of fragment 0 and for the `BUCKET_KEY_SUFFIX` slices of bucketized leaves (e.g. the embedding
+    table) that the layer fragments carry; False for scanned layer parameters.
+
+    Raises:
+      KeyError: If `key` does not come from a leaf of this tree.
+    """
+    return not self.keypath_to_is_scanned[base_keystr(key)]
 
   def _iter_keyed_leaves(self, tree: Any) -> Iterator[tuple[str, Any]]:
     """Yields `(keystr, leaf)`, reusing the cached key strings when the tree matches the construction tree."""

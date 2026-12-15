@@ -37,7 +37,12 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 import numpy as np
 
-from maxtext.trainers.diloco.utils.fragmenter import BUCKET_KEY_SUFFIX, REMAINDER_KEY_SUFFIX, FragmentedTreeManipulator
+from maxtext.trainers.diloco.utils.fragmenter import (
+    BUCKET_KEY_SUFFIX,
+    REMAINDER_KEY_SUFFIX,
+    FragmentedTreeManipulator,
+    base_keystr,
+)
 
 TransferFragment = dict[str, jax.Array]
 # `(key, outer sharding, trace sharding)` per entry of an outer state fragment, sorted by key; hashable, so it can key
@@ -127,13 +132,6 @@ def _unflatten(y: jax.Array, mesh: Mesh, leaf: LeafLayout) -> jax.Array:
   )(y)
 
 
-def _base_keystr(key: str) -> str:
-  for suffix in (BUCKET_KEY_SUFFIX, REMAINDER_KEY_SUFFIX):
-    if key.endswith(suffix):
-      return key[: -len(suffix)]
-  return key
-
-
 class FragmentTransfer:
   """Jitted fragment extraction and application for one learner's parameter tree.
 
@@ -212,7 +210,7 @@ class FragmentTransfer:
     layout = []
     for key in sorted(abstract_fragment):
       shape = tuple(abstract_fragment[key].shape)
-      spec = shardings[_base_keystr(key)].spec
+      spec = shardings[base_keystr(key)].spec
       layout.append(LeafLayout(key, shape, _shard_local_spec(shape, spec, self.mesh)))
     return tuple(layout)
 
@@ -308,7 +306,7 @@ class FragmentTransfer:
 
   def _bucket_range(self, key: str, fragment_idx: jax.Array) -> tuple[Any, int, int]:
     """Returns `(start, size, axis)` of the slice of a bucketized leaf carried by `key`'s fragment."""
-    spec = self.manipulator.bucketized_leaves[_base_keystr(key)]
+    spec = self.manipulator.bucketized_leaves[base_keystr(key)]
     if key.endswith(BUCKET_KEY_SUFFIX):
       return (fragment_idx - 1) * spec.chunk_size, spec.chunk_size, spec.axis
     return self.manipulator.num_layer_fragments * spec.chunk_size, spec.remainder, spec.axis
@@ -335,7 +333,7 @@ class FragmentTransfer:
   def _extract(self, params: Any, fragment_idx: jax.Array, *, layer_fragment: bool) -> TransferFragment:
     leaves = dict(zip(self._leaf_keystrs, jax.tree.leaves(params), strict=True))
     return {
-        leaf.key: _flatten(self._get(leaves[_base_keystr(leaf.key)], leaf.key, fragment_idx), self.mesh, leaf.spec)
+        leaf.key: _flatten(self._get(leaves[base_keystr(leaf.key)], leaf.key, fragment_idx), self.mesh, leaf.spec)
         for leaf in self._layout(layer_fragment)
     }
 
@@ -350,7 +348,7 @@ class FragmentTransfer:
       )
     index = {k: i for i, k in enumerate(self._leaf_keystrs)}
     for leaf in self._layout(layer_fragment):
-      i = index[_base_keystr(leaf.key)]
+      i = index[base_keystr(leaf.key)]
       # Interpolate in float32, like `nesterov_outer_step`, so bf16 parameters are rounded once.
       value = _unflatten(fragment[leaf.key], self.mesh, leaf).astype(jnp.float32)
       if alpha:

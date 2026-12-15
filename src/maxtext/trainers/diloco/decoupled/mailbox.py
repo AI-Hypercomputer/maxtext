@@ -20,7 +20,13 @@ Stdlib only (no JAX). Time is read only through an injected `clock_fn` (never `t
 A channel holds K learner->syncer (`to_syncer`) and K syncer->learner (`to_learner`) mailboxes. A mailbox keeps
 envelopes sorted by `order_key` for non-consuming peeks, plus a watermark below which envelopes are evicted. Payloads
 that leave a mailbox other than through a peek (watermark eviction, rejection below the watermark, replacement by a
-same-key envelope, `clear`) are released exactly once if they implement `Releasable`.
+same-key envelope, `clear`/`reset`) are released exactly once if they implement `Releasable`. A `Releasable` payload
+must therefore belong to exactly one envelope in one mailbox: never broadcast the same releasable object to several
+mailboxes (non-releasable payloads, e.g. plain arrays or `None`, may be shared freely).
+
+Timeouts are measured with `clock_fn`. Between clock reads a waiter blocks for at most its remaining timeout in real
+seconds, so whoever advances a fake or virtual clock from another thread must call the channel's `wake_waiters()`
+for blocked waiters to re-read it.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from __future__ import annotations
 import bisect
 from collections.abc import Callable, Iterable, Sequence
 import dataclasses
+import math
 import threading
 import time
 from typing import Generic, Protocol, TypeVar, runtime_checkable
@@ -64,16 +71,26 @@ class Envelope(Generic[T]):
 
 
 def _release_payloads(envelopes: Iterable[Envelope[T]]) -> None:
+  """Releases every `Releasable` payload, even if some `release()` calls raise; then re-raises the first error."""
+  errors: list[Exception] = []
   for envelope in envelopes:
     if isinstance(envelope.payload, Releasable):
-      envelope.payload.release()
+      try:
+        envelope.payload.release()
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        errors.append(e)  # Re-raised below, after every other payload got its chance to release.
+  if errors:
+    for error in errors[1:]:
+      errors[0].add_note(f"Releasing another payload also failed: {error!r}")
+    raise errors[0]
 
 
 class TimestampedStore(Generic[T]):
   """Envelopes sorted by `order_key`, with non-consuming peeks and watermark-based eviction.
 
-  The watermark is the inclusive lower bound of retained keys: envelopes with `order_key < watermark` were evicted or
-  rejected, which lets readers detect missed messages via `has_evicted_since`. Not thread-safe.
+  The watermark is the inclusive lower bound of accepted keys: envelopes with `order_key < watermark` are evicted or
+  rejected on arrival. The store also remembers the highest key it ever dropped (evicted, rejected or cleared), which
+  lets readers detect missed messages via `has_evicted_since`. Not thread-safe.
 
   The `*_detached` variants do the same bookkeeping but return the dropped envelopes instead of releasing them, so a
   thread-safe wrapper can release payloads after dropping its lock.
@@ -83,6 +100,15 @@ class TimestampedStore(Generic[T]):
     self._keys: list[int] = []
     self._envelopes: list[Envelope[T]] = []
     self._watermark = UNINITIALIZED_STEP
+    self._max_dropped_key: int | None = None  # None until something is dropped.
+
+  @property
+  def watermark(self) -> int:
+    return self._watermark
+
+  def _record_dropped(self, key: int) -> None:
+    if self._max_dropped_key is None or key > self._max_dropped_key:
+      self._max_dropped_key = key
 
   def put(self, envelope: Envelope[T]) -> bool:
     """Inserts in key order, replacing a same-key envelope. Returns False (and releases) if below the watermark."""
@@ -93,6 +119,7 @@ class TimestampedStore(Generic[T]):
   def put_detached(self, envelope: Envelope[T]) -> tuple[bool, list[Envelope[T]]]:
     """Like `put`, but returns the rejected or superseded envelopes for the caller to release."""
     if envelope.order_key < self._watermark:
+      self._record_dropped(envelope.order_key)
       return False, [envelope]
     idx = bisect.bisect_left(self._keys, envelope.order_key)
     if idx < len(self._keys) and self._keys[idx] == envelope.order_key:
@@ -119,6 +146,7 @@ class TimestampedStore(Generic[T]):
     return len(evicted)
 
   def advance_watermark_detached(self, new_watermark: int) -> list[Envelope[T]]:
+    """Like `advance_watermark`, but returns the evicted envelopes for the caller to release."""
     if new_watermark <= self._watermark:
       return []
     self._watermark = new_watermark
@@ -126,21 +154,36 @@ class TimestampedStore(Generic[T]):
     evicted = self._envelopes[:cut]
     del self._keys[:cut]
     del self._envelopes[:cut]
+    if evicted:
+      self._record_dropped(evicted[-1].order_key)
     return evicted
 
   def has_evicted_since(self, last_seen_key: int) -> bool:
-    """True if a key in `(last_seen_key, watermark)` may have been evicted, i.e. `watermark > last_seen_key + 1`."""
-    return self._watermark > last_seen_key + 1
+    """True if an envelope with `order_key > last_seen_key` was dropped (evicted, rejected or cleared) since `reset`."""
+    return self._max_dropped_key is not None and self._max_dropped_key > last_seen_key
 
   def clear(self) -> None:
-    """Drops (and releases) every envelope and resets the watermark, e.g. when a learner rejoins."""
+    """Drops (and releases) every envelope, keeping the watermark and the dropped-key history."""
     _release_payloads(self.clear_detached())
 
   def clear_detached(self) -> list[Envelope[T]]:
     dropped = self._envelopes
+    if dropped:
+      self._record_dropped(dropped[-1].order_key)
+    self._keys = []
+    self._envelopes = []
+    return dropped
+
+  def reset(self) -> None:
+    """Drops (and releases) every envelope and forgets the watermark and history, for a sender restarting its keys."""
+    _release_payloads(self.reset_detached())
+
+  def reset_detached(self) -> list[Envelope[T]]:
+    dropped = self._envelopes
     self._keys = []
     self._envelopes = []
     self._watermark = UNINITIALIZED_STEP
+    self._max_dropped_key = None
     return dropped
 
 
@@ -151,6 +194,10 @@ def _latest_key_exceeds(store: TimestampedStore[T], exclusive_after_key: int) ->
 
 class WatermarkedMailbox(Protocol[T]):
   """Transport-agnostic mailbox surface that policies program against."""
+
+  @property
+  def watermark(self) -> int:
+    ...
 
   def put(self, envelope: Envelope[T]) -> bool:
     ...
@@ -173,6 +220,14 @@ class WatermarkedMailbox(Protocol[T]):
   def clear(self) -> None:
     ...
 
+  def reset(self) -> None:
+    ...
+
+
+def _check_timeout(timeout: float | None) -> None:
+  if timeout is not None and not (math.isfinite(timeout) and timeout >= 0.0):
+    raise ValueError(f"timeout must be None (wait forever) or a finite number >= 0, got {timeout!r}.")
+
 
 def _wait_until(
     cond: threading.Condition,
@@ -184,9 +239,10 @@ def _wait_until(
   """Blocks on `cond` until `predicate()` holds (True) or `timeout` seconds pass according to `clock_fn` (False).
 
   `predicate` and the abort check run with `cond` held, and notifiers take `cond` before notifying, so no wakeup is
-  lost. Only `clock_fn` decides expiry (a fake clock can expire a timeout without real waiting); the real-time bound
-  passed to `cond.wait` just schedules the next re-check.
+  lost. Expiry is decided only by `clock_fn`; between clock reads the waiter sleeps on `cond` for at most the
+  remaining timeout in real seconds, so a clock advanced by another thread needs a notify (`wake_waiters`).
   """
+  _check_timeout(timeout)
   deadline = None if timeout is None else clock_fn() + timeout
   with cond:
     while True:
@@ -214,10 +270,15 @@ class SingleThreadMailbox(Generic[T]):
     self._on_put = on_put
     self._store: TimestampedStore[T] = TimestampedStore()
 
+  @property
+  def watermark(self) -> int:
+    return self._store.watermark
+
   def put(self, envelope: Envelope[T]) -> bool:
-    accepted = self._store.put(envelope)
+    accepted, dropped = self._store.put_detached(envelope)
     if self._on_put is not None:
-      self._on_put()
+      self._on_put()  # Before releasing, so a raising release() cannot hide the put from the syncer.
+    _release_payloads(dropped)
     return accepted
 
   def peek_latest(self) -> Envelope[T] | None:
@@ -233,19 +294,22 @@ class SingleThreadMailbox(Generic[T]):
     return self._store.has_evicted_since(last_seen_key)
 
   def wait_for_key(self, exclusive_after_key: int, timeout: float | None = None) -> bool:
-    del timeout  # Never blocks; see the class docstring.
+    _check_timeout(timeout)  # Validated for parity with `InterThreadMailbox`; never blocks (see class docstring).
     self._raise_if_aborted()
     return _latest_key_exceeds(self._store, exclusive_after_key)
 
   def clear(self) -> None:
     self._store.clear()
 
+  def reset(self) -> None:
+    self._store.reset()
+
 
 class InterThreadMailbox(Generic[T]):
   """Thread-safe `WatermarkedMailbox`: a `TimestampedStore` guarded by a condition variable.
 
   Payload `release()` calls and the `on_put` hook run after the mailbox lock is dropped, so they may take other locks
-  (e.g. a host snapshot store, or the channel's `syncer_wakeup`) without risking lock-order inversion.
+  (e.g. a host snapshot store, or the channel's syncer wakeup) without risking lock-order inversion.
   """
 
   def __init__(
@@ -260,13 +324,18 @@ class InterThreadMailbox(Generic[T]):
     self._cond = threading.Condition(threading.Lock())
     self._store: TimestampedStore[T] = TimestampedStore()
 
+  @property
+  def watermark(self) -> int:
+    with self._cond:
+      return self._store.watermark
+
   def put(self, envelope: Envelope[T]) -> bool:
     with self._cond:
       accepted, dropped = self._store.put_detached(envelope)
       self._cond.notify_all()
-    _release_payloads(dropped)
     if self._on_put is not None:
-      self._on_put()
+      self._on_put()  # Before releasing, so a raising release() cannot hide the put from the syncer.
+    _release_payloads(dropped)
     return accepted
 
   def peek_latest(self) -> Envelope[T] | None:
@@ -292,6 +361,7 @@ class InterThreadMailbox(Generic[T]):
 
     Raises:
       MailboxAborted: if the channel is aborted before or while waiting.
+      ValueError: if `timeout` is negative or not finite.
     """
     return _wait_until(
         self._cond,
@@ -306,8 +376,13 @@ class InterThreadMailbox(Generic[T]):
       dropped = self._store.clear_detached()
     _release_payloads(dropped)
 
+  def reset(self) -> None:
+    with self._cond:
+      dropped = self._store.reset_detached()
+    _release_payloads(dropped)
+
   def notify_all(self) -> None:
-    """Wakes every thread blocked in `wait_for_key` so it re-checks its key and the abort state."""
+    """Wakes every thread blocked in `wait_for_key` so it re-checks its key, the clock and the abort state."""
     with self._cond:
       self._cond.notify_all()
 
@@ -344,23 +419,48 @@ def _check_learner_id(learner_id: int, num_learners: int) -> None:
     raise ValueError(f"learner_id={learner_id} is out of range for num_learners={num_learners}.")
 
 
+def _reset_participant(
+    to_syncer: WatermarkedMailbox[ToSyncerT],
+    to_learner: WatermarkedMailbox[ToLearnerT],
+    notify_syncer: Callable[[], None],
+) -> None:
+  """Resets `to_syncer`, clears `to_learner` and notifies the syncer, completing all three even if a release() raises.
+
+  Learner step numbering restarts after recovery, so `to_syncer` forgets its watermark. Syncer steps are global, so
+  `to_learner` keeps its watermark and dropped-key history: a recovered learner whose donor is older than an update
+  cleared here sees it via `has_evicted_since`.
+  """
+  try:
+    to_syncer.reset()
+  finally:
+    try:
+      to_learner.clear()
+    finally:
+      notify_syncer()
+
+
 def _inject_replay_messages(mailbox: WatermarkedMailbox[T], learner_id: int, envelopes: Sequence[Envelope[T]]) -> None:
-  for envelope in envelopes:  # Validate everything before inserting anything.
+  """Validates the whole batch (senders and watermark) before inserting anything, then puts every envelope."""
+  watermark = mailbox.watermark
+  for envelope in envelopes:
     if envelope.sender_id != learner_id:
       raise ValueError(f"Cannot replay an envelope from sender {envelope.sender_id} as learner {learner_id}.")
-  for envelope in envelopes:
     # A dropped replay message would leave the restored run waiting for an update that never comes.
-    if not mailbox.put(envelope):
+    if envelope.order_key < watermark:
       raise ValueError(
-          f"Replayed envelope order_key={envelope.order_key} of learner {learner_id} is below the mailbox watermark."
+          f"Replayed envelope order_key={envelope.order_key} of learner {learner_id} is below the mailbox "
+          f"watermark {watermark}."
       )
+  for envelope in envelopes:
+    if not mailbox.put(envelope):
+      raise RuntimeError(f"The watermark of learner {learner_id}'s mailbox advanced while replaying messages.")
 
 
 class SingleThreadChannel(Generic[ToSyncerT, ToLearnerT]):
   """Non-blocking counterpart of `InterThreadChannel` for single-threaded virtual-time simulation.
 
-  Same surface minus the `syncer_wakeup` condition. Its waits never block (see `SingleThreadMailbox`), so an event
-  loop must drive policies through their non-blocking entry points.
+  Same surface, but its waits never block (see `SingleThreadMailbox`), so an event loop must drive policies through
+  their non-blocking entry points.
   """
 
   def __init__(self, num_learners: int):
@@ -368,7 +468,7 @@ class SingleThreadChannel(Generic[ToSyncerT, ToLearnerT]):
     self._abort = _AbortState()
     self._syncer_activity = 0
     self.to_syncer: tuple[SingleThreadMailbox[ToSyncerT], ...] = tuple(
-        SingleThreadMailbox(self.raise_if_aborted, on_put=self._record_syncer_activity) for _ in range(num_learners)
+        SingleThreadMailbox(self.raise_if_aborted, on_put=self.notify_syncer) for _ in range(num_learners)
     )
     self.to_learner: tuple[SingleThreadMailbox[ToLearnerT], ...] = tuple(
         SingleThreadMailbox(self.raise_if_aborted) for _ in range(num_learners)
@@ -380,21 +480,30 @@ class SingleThreadChannel(Generic[ToSyncerT, ToLearnerT]):
 
   @property
   def syncer_activity(self) -> int:
-    """Count of `to_syncer` puts and participant resets so far."""
+    """Count of `notify_syncer` calls: every `to_syncer` put and `reset_participant`, plus policy notifications."""
     return self._syncer_activity
+
+  def notify_syncer(self) -> None:
+    """Records an event that may change the syncer's quorum decision (e.g. a policy marking a learner offline)."""
+    self._syncer_activity += 1
 
   def wait_for_syncer_wakeup(self, observed_activity: int, timeout: float | None = None) -> bool:
     """Returns whether `syncer_activity > observed_activity`, without blocking."""
-    del timeout  # Never blocks; see the class docstring.
+    _check_timeout(timeout)  # Validated for parity with `InterThreadChannel`; never blocks.
     self.raise_if_aborted()
     return self._syncer_activity > observed_activity
 
+  def wake_waiters(self) -> None:
+    """No-op: single-thread waits never block, so there is nobody to wake."""
+
   def reset_participant(self, learner_id: int) -> None:
-    """Clears learner `learner_id`'s two mailboxes (releasing payloads, resetting watermarks); others are untouched."""
+    """Drops learner `learner_id`'s buffered envelopes in both directions (releasing payloads); others are untouched.
+
+    `to_syncer[learner_id]` is `reset` (watermark forgotten); `to_learner[learner_id]` is `clear`ed (watermark and
+    dropped-key history kept).
+    """
     _check_learner_id(learner_id, self.num_learners)
-    self.to_syncer[learner_id].clear()
-    self.to_learner[learner_id].clear()
-    self._record_syncer_activity()
+    _reset_participant(self.to_syncer[learner_id], self.to_learner[learner_id], self.notify_syncer)
 
   def abort(self, cause: BaseException | None) -> None:
     """Records `cause` if this is the first abort; later waits and `raise_if_aborted` raise `MailboxAborted`."""
@@ -404,34 +513,34 @@ class SingleThreadChannel(Generic[ToSyncerT, ToLearnerT]):
     self._abort.raise_if_aborted()
 
   def inject_replay_messages(self, learner_id: int, envelopes: Sequence[Envelope[ToSyncerT]]) -> None:
-    """Re-delivers logged learner -> syncer envelopes into `to_syncer[learner_id]` on restore."""
+    """Re-delivers logged learner -> syncer envelopes into `to_syncer[learner_id]` on restore.
+
+    Raises:
+      ValueError: if an envelope has another sender or is below the watermark; nothing is inserted or released then.
+    """
     _check_learner_id(learner_id, self.num_learners)
     _inject_replay_messages(self.to_syncer[learner_id], learner_id, envelopes)
-
-  def _record_syncer_activity(self) -> None:
-    self._syncer_activity += 1
 
 
 class InterThreadChannel(Generic[ToSyncerT, ToLearnerT]):
   """K learner <-> syncer mailbox pairs shared by the threads of one controller process.
 
-  `syncer_activity` counts every `to_syncer` put and every `reset_participant` (the events that can change a quorum
-  decision) and is guarded by `syncer_wakeup`. The syncer reads it *before* inspecting the mailboxes and passes it to
-  `wait_for_syncer_wakeup`, so a put landing between the inspection and the wait is never missed.
+  `syncer_activity` counts `notify_syncer` calls (every `to_syncer` put, every `reset_participant`, and policy events
+  such as a learner going offline). The syncer reads it *before* inspecting the mailboxes and passes it to
+  `wait_for_syncer_wakeup`, so an event landing between the inspection and the wait is never missed.
 
-  Locking: mailboxes call `on_put` after dropping their own lock, and no channel method holds `syncer_wakeup` while
-  taking a mailbox lock; the abort lock is a leaf taken briefly inside waits. The locks therefore cannot form a cycle.
+  Locking: mailboxes call `on_put` after dropping their own lock, and no channel method holds the syncer-wakeup lock
+  while taking a mailbox lock; the abort lock is a leaf taken briefly inside waits. The locks cannot form a cycle.
   """
 
   def __init__(self, num_learners: int, clock_fn: ClockFn = time.monotonic):
     _check_num_learners(num_learners)
     self._clock_fn = clock_fn
     self._abort = _AbortState()
-    # Reentrant (the Condition default) so `syncer_activity` can be read while holding `syncer_wakeup`.
-    self._syncer_wakeup = threading.Condition()
+    self._syncer_wakeup = threading.Condition(threading.Lock())  # Guards `_syncer_activity`.
     self._syncer_activity = 0
     self.to_syncer: tuple[InterThreadMailbox[ToSyncerT], ...] = tuple(
-        InterThreadMailbox(self.raise_if_aborted, on_put=self._record_syncer_activity, clock_fn=clock_fn)
+        InterThreadMailbox(self.raise_if_aborted, on_put=self.notify_syncer, clock_fn=clock_fn)
         for _ in range(num_learners)
     )
     self.to_learner: tuple[InterThreadMailbox[ToLearnerT], ...] = tuple(
@@ -443,21 +552,26 @@ class InterThreadChannel(Generic[ToSyncerT, ToLearnerT]):
     return len(self.to_syncer)
 
   @property
-  def syncer_wakeup(self) -> threading.Condition:
-    """Condition notified whenever `syncer_activity` increments or the channel is aborted."""
-    return self._syncer_wakeup
-
-  @property
   def syncer_activity(self) -> int:
-    """Count of `to_syncer` puts and participant resets so far."""
+    """Count of `notify_syncer` calls: every `to_syncer` put and `reset_participant`, plus policy notifications."""
     with self._syncer_wakeup:
       return self._syncer_activity
+
+  def notify_syncer(self) -> None:
+    """Records an event that may change the syncer's quorum decision and wakes `wait_for_syncer_wakeup`.
+
+    Policies call this for events outside the mailboxes (e.g. marking a learner offline or online).
+    """
+    with self._syncer_wakeup:
+      self._syncer_activity += 1
+      self._syncer_wakeup.notify_all()
 
   def wait_for_syncer_wakeup(self, observed_activity: int, timeout: float | None = None) -> bool:
     """Blocks until `syncer_activity > observed_activity` (True) or `timeout` expires per `clock_fn` (False).
 
     Raises:
       MailboxAborted: if the channel is aborted before or while waiting.
+      ValueError: if `timeout` is negative or not finite.
     """
     return _wait_until(
         self._syncer_wakeup,
@@ -467,30 +581,39 @@ class InterThreadChannel(Generic[ToSyncerT, ToLearnerT]):
         timeout,
     )
 
-  def reset_participant(self, learner_id: int) -> None:
-    """Clears learner `learner_id`'s two mailboxes (releasing payloads, resetting watermarks); others are untouched."""
-    _check_learner_id(learner_id, self.num_learners)
-    self.to_syncer[learner_id].clear()
-    self.to_learner[learner_id].clear()
-    self._record_syncer_activity()
+  def wake_waiters(self) -> None:
+    """Wakes every blocked waiter to re-read `clock_fn` and re-check its condition, without changing any state.
 
-  def abort(self, cause: BaseException | None) -> None:
-    """Records `cause` if this is the first abort and wakes every blocked waiter so it raises `MailboxAborted`."""
-    self._abort.record(cause)
+    Call after advancing a fake or virtual `clock_fn` from another thread; otherwise a timed waiter notices the new
+    time only when its remaining timeout has elapsed in real seconds.
+    """
     for mailbox in self.to_syncer + self.to_learner:
       mailbox.notify_all()
     with self._syncer_wakeup:
       self._syncer_wakeup.notify_all()
 
+  def reset_participant(self, learner_id: int) -> None:
+    """Drops learner `learner_id`'s buffered envelopes in both directions (releasing payloads); others are untouched.
+
+    `to_syncer[learner_id]` is `reset` (watermark forgotten); `to_learner[learner_id]` is `clear`ed (watermark and
+    dropped-key history kept).
+    """
+    _check_learner_id(learner_id, self.num_learners)
+    _reset_participant(self.to_syncer[learner_id], self.to_learner[learner_id], self.notify_syncer)
+
+  def abort(self, cause: BaseException | None) -> None:
+    """Records `cause` if this is the first abort and wakes every blocked waiter so it raises `MailboxAborted`."""
+    self._abort.record(cause)
+    self.wake_waiters()
+
   def raise_if_aborted(self) -> None:
     self._abort.raise_if_aborted()
 
   def inject_replay_messages(self, learner_id: int, envelopes: Sequence[Envelope[ToSyncerT]]) -> None:
-    """Re-delivers logged learner -> syncer envelopes into `to_syncer[learner_id]` on restore, waking the syncer."""
+    """Re-delivers logged learner -> syncer envelopes into `to_syncer[learner_id]` on restore, waking the syncer.
+
+    Raises:
+      ValueError: if an envelope has another sender or is below the watermark; nothing is inserted or released then.
+    """
     _check_learner_id(learner_id, self.num_learners)
     _inject_replay_messages(self.to_syncer[learner_id], learner_id, envelopes)
-
-  def _record_syncer_activity(self) -> None:
-    with self._syncer_wakeup:
-      self._syncer_activity += 1
-      self._syncer_wakeup.notify_all()
