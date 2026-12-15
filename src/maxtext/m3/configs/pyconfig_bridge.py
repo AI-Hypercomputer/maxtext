@@ -267,6 +267,13 @@ def _build_model_config(
       value = getattr(pyd_cfg, key, None)
     field = model_cls.PYCONFIG_KEYS.get(key)
     if field is None:
+      if key in model_cls.PYCONFIG_CONSTANTS:
+        plain = _plain_value(value)
+        if plain == model_cls.PYCONFIG_CONSTANTS[key]:
+          continue
+        raise ConfigMigrationError(
+            f"{key}={plain!r} ({model_cls.__name__} fixes it to {model_cls.PYCONFIG_CONSTANTS[key]!r})."
+        )
       raise ConfigMigrationError(
           f"Explicit architecture override {key}={value!r} is not valid for model {model_name!r} ({model_cls.__name__})."
       )
@@ -275,6 +282,10 @@ def _build_model_config(
         continue
       # `MaxTextConfig` already turned the "off" value (e.g. `final_logits_soft_cap=0.0`) into None: forward it.
     value = _plain_value(value)
+    if key == "rope_type" and value == "default" and model_name.startswith("llama3.1"):
+      # Legacy `attentions.py` and `Llama3Config.from_config` always use LLaMA 3.1 RoPE for `llama3.1*` when
+      # `rope_type='default'`, so an explicit `rope_type=default` keeps the preset's `rope_scaling='llama3.1'`.
+      continue
     if key in PYCONFIG_NONE_VALUES and value == PYCONFIG_NONE_VALUES[key]:
       value = None
     if field not in model_cls.model_fields:  # Derived property, e.g. GraniteMoE `head_dim`.

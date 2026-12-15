@@ -61,10 +61,11 @@ class ModelConfig(BaseModel):
 
   # `MaxTextConfig` mapping (transitional, used by `to_pyconfig_dict()` and the `from_pyconfig` bridge):
   # `{pyconfig_key: field}` for values read from this config, and fixed `{pyconfig_key: value}` settings.
-  # The family's model constructor, as `"<module>:<function>"` relative to the `maxtext.m3.models` package (an empty
-  # module names the package itself). `models.MODEL_REGISTRY` resolves it for every registered preset, so this module
-  # stays free of modeling imports.
+  # The family's model constructor and optional TFLOPs calculator, as `"<module>:<function>"` relative to the
+  # `maxtext.m3.models` package (an empty module names the package itself). `models.MODEL_REGISTRY` and
+  # `models.MODEL_FLOPS_REGISTRY` resolve them for every registered preset, keeping this module free of modeling imports.
   MODEL_CONSTRUCTOR: ClassVar[str] = ""
+  FLOPS_CALCULATOR: ClassVar[str] = ""
   PYCONFIG_KEYS: ClassVar[dict[str, str]] = {}
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {}
 
@@ -88,6 +89,22 @@ class ModelConfig(BaseModel):
     `context` or `tensor_sequence`) override this to a subset.
     """
     return frozenset({"data", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert"})
+
+  def supports_explicit_sharding(self) -> bool:
+    """Whether this family implements `shard_mode='explicit'` (`MODEL_EXPLICIT_SHARDING_SUPPORT`)."""
+    return False
+
+  def uses_moe_executor(self) -> bool:
+    """Whether this family runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
+    return False
+
+  def supports_sharded_ragged_dot(self) -> bool:
+    """Whether this family's own `shard_map` supports sharded `ragged_dot` (`MODEL_SHARDED_RAGGED_DOT_SUPPORT`)."""
+    return False
+
+  def supports_vllm_serving(self) -> bool:
+    """Whether this family supports external paged `kv_caches` for vLLM serving (`MODEL_VLLM_SERVING_SUPPORT`)."""
+    return False
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns `{mesh_axis: {field_name: value}}` dims that must divide evenly by that mesh axis size.

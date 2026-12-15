@@ -36,6 +36,7 @@ from maxtext.m3 import models as m3_models
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import quantization
 from maxtext.m3.infra import scan as m3_scan
+from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.llama3.modeling_llama3 import Llama3Model
 from maxtext.m3.train import loop
 from maxtext.utils import max_utils, model_creation_utils
@@ -276,6 +277,42 @@ class Llama3Test(parameterized.TestCase):
       default_pos_logits = nnx.jit(lambda m, x: m(x))(model, _random_batch(cfg)["inputs"])
     self.assertEqual(logits.shape, (4, cfg.vocab_size))
     self.assertEqual(default_pos_logits.shape, (2, 8, cfg.vocab_size))
+
+  def test_direct_construction_enters_mesh_scope_and_uses_rope_scaling(self):
+    mesh = create_mesh(devices=jax.devices()[:1])
+    cfg_31 = m3_test_utils.tiny_model_config("llama3.1-8b", compute_dtype="float32", param_dtype="float32")
+    cfg_33 = m3_test_utils.tiny_model_config("llama3.3-70b", compute_dtype="float32", param_dtype="float32")
+    # Direct `Llama3Model(cfg, mesh, ...)` enters the mesh scope itself (no outer `jax.set_mesh`), and cleans up.
+    self.assertTrue(jax.sharding.get_abstract_mesh().empty)
+    model_31 = Llama3Model(cfg_31, mesh, rngs=nnx.Rngs(0))
+    self.assertTrue(jax.sharding.get_abstract_mesh().empty)
+    self.assertTrue(model_31.decoder.layers.layers[0].self_attention.use_llama3_rope)
+
+    # `rope_scaling` controls RoPE independent of `model_name`: `llama3.1-8b` with `rope_scaling="default"` matches
+    # `llama3.3-70b`, and `llama3.3-70b` with `rope_scaling="llama3.1"` matches `llama3.1-8b`.
+    cfg_31_default = m3_test_utils.tiny_model_config(
+        "llama3.1-8b", rope_scaling="default", compute_dtype="float32", param_dtype="float32"
+    )
+    cfg_33_scaled = m3_test_utils.tiny_model_config(
+        "llama3.3-70b", rope_scaling="llama3.1", compute_dtype="float32", param_dtype="float32"
+    )
+    model_33 = Llama3Model(cfg_33, mesh, rngs=nnx.Rngs(0))
+    model_31_default = Llama3Model(cfg_31_default, mesh, rngs=nnx.Rngs(0))
+    model_33_scaled = Llama3Model(cfg_33_scaled, mesh, rngs=nnx.Rngs(0))
+    self.assertFalse(model_31_default.decoder.layers.layers[0].self_attention.use_llama3_rope)
+    self.assertTrue(model_33_scaled.decoder.layers.layers[0].self_attention.use_llama3_rope)
+
+    batch = _random_batch(cfg_31)
+    with jax.set_mesh(mesh):
+      m3_fn = nnx.jit(_m3_logits)
+      np.testing.assert_allclose(m3_fn(model_31_default, batch), m3_fn(model_33, batch), rtol=0, atol=0)
+      np.testing.assert_allclose(m3_fn(model_33_scaled, batch), m3_fn(model_31, batch), rtol=0, atol=0)
+      self.assertGreater(float(jnp.max(jnp.abs(m3_fn(model_31, batch) - m3_fn(model_33, batch)))), 1e-3)
+
+    # Native `Llama3Config` refuses tied embeddings.
+    tied = Llama3Config.from_model_name("llama3.1-8b", tie_word_embeddings=True)
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      Llama3Model(tied, mesh, rngs=nnx.Rngs(0))
 
   def test_train_loop_runs(self):
     cfg = m3_test_utils.tiny_config(

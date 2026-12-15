@@ -88,7 +88,16 @@ class Qwen3VLConfig(Qwen3Config):
     """Mesh axes Qwen3-VL implements (`MODEL_SUPPORTED_MESH_AXES`); narrower than `Qwen3Config`."""
     return frozenset({"data", "fsdp", "tensor", "expert"})
 
+  def supports_explicit_sharding(self) -> bool:
+    """Qwen3-VL does not implement `shard_mode='explicit'` yet (overrides `Qwen3Config`)."""
+    return False
+
+  def supports_vllm_serving(self) -> bool:
+    """Qwen3-VL does not implement vLLM paged-cache serving yet (overrides `Qwen3Config`)."""
+    return False
+
   MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_vl.modeling_qwen3_vl:create_qwen3_vl_model"
+  FLOPS_CALCULATOR: ClassVar[str] = "qwen3_vl.qwen3_vl_flops:calculate_qwen3_vl_tflops_per_device"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       **{k: v for k, v in Qwen3Config.PYCONFIG_CONSTANTS.items() if k != "tokenizer_type"},
       "vision_encoder_block": "qwen3_vl",

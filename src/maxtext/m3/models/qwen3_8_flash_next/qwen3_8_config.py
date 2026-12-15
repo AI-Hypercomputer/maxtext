@@ -148,6 +148,10 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
     """Mesh axes Qwen3.8-Flash-Next implements (`MODEL_SUPPORTED_MESH_AXES`)."""
     return frozenset({"data", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert"})
 
+  def uses_moe_executor(self) -> bool:
+    """Qwen3.8-Flash-Next runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
     return {
@@ -156,6 +160,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
     }
 
   MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_8_flash_next.modeling_qwen3_8_flash_next:create_qwen3_8_flash_next_model"
+  FLOPS_CALCULATOR: ClassVar[str] = "qwen3_8_flash_next.qwen3_8_flops:calculate_qwen3_8_flash_next_tflops_per_device"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "decoder_block": "qwen3_next",
       "use_m3_model": True,

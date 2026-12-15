@@ -419,6 +419,16 @@ class PyconfigBridgeTest(absltest.TestCase):
     # `tokenizer_type` stays an ignored no-op.
     from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", "override_model_config=true", "tokenizer_type=sentencepiece"))
 
+    # `rope_type` is configurable on LLaMA 3 (`rope_scaling`) while fixed to `'yarn'` on DeepSeek-V3.
+    llama_cfg, _ = from_pyconfig(self._init_cfg("model_name=llama3.3-70b", "rope_type=llama3.1", "rope_use_scale=false"))
+    self.assertEqual((llama_cfg.rope_scaling, llama_cfg.rope_use_scale), ("llama3.1", False))
+    # Explicit `rope_type=default` on `llama3.1*` keeps LLaMA 3.1 RoPE (matching legacy `attentions.py` and `from_config`).
+    llama31_cfg, _ = from_pyconfig(self._init_cfg("model_name=llama3.1-8b", "rope_type=default"))
+    self.assertEqual(llama31_cfg.rope_scaling, "llama3.1")
+    from_pyconfig(self._init_cfg("model_name=deepseek3-tiny", "rope_type=yarn"))
+    with self.assertRaisesRegex(ConfigMigrationError, r"rope_type='default' \(DeepseekV3Config fixes it to 'yarn'\)"):
+      from_pyconfig(self._init_cfg("model_name=deepseek3-tiny", "override_model_config=true", "rope_type=default"))
+
   def test_explicit_none_and_empty_values_translate(self):
     _, train_cfg = from_pyconfig(
         self._init_cfg(

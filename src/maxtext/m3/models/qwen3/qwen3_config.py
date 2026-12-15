@@ -59,6 +59,14 @@ class Qwen3Config(ModelConfig):
     """Every m3 mesh axis plus `stage`: Qwen3 supports pipeline parallelism (`MODEL_SUPPORTED_MESH_AXES`)."""
     return super().supported_mesh_axes() | {"stage"}
 
+  def supports_explicit_sharding(self) -> bool:
+    """Qwen3 implements `shard_mode='explicit'` (`MODEL_EXPLICIT_SHARDING_SUPPORT`)."""
+    return True
+
+  def supports_vllm_serving(self) -> bool:
+    """Qwen3 supports external paged `kv_caches` for vLLM serving (`MODEL_VLLM_SERVING_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` mesh axis sizes."""
     return {
@@ -66,6 +74,7 @@ class Qwen3Config(ModelConfig):
     }
 
   MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3.modeling_qwen3:create_qwen3_model"
+  FLOPS_CALCULATOR: ClassVar[str] = "qwen3.qwen3_flops:calculate_qwen3_tflops_per_device"
   PYCONFIG_CONSTANTS: ClassVar[dict[str, Any]] = {
       "mlp_activations": ["silu", "linear"],
       "decoder_block": "qwen3",
