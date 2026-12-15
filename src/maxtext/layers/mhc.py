@@ -17,29 +17,66 @@
 import functools
 import itertools
 import math
-from typing import Callable
+from typing import Callable, Literal
 
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh
-from maxtext.common.common_types import Array, Config
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from maxtext.common.common_types import Array, Config, ShardMode
 from maxtext.common.common_types import HyperConnectionType, is_fp8_dtype
 from maxtext.kernels.mhc import api as mhc_kernel
 from maxtext.layers.initializers import default_bias_init, default_scalar_init, nd_dense_init
 from maxtext.layers.normalizations import RMSNorm
+from maxtext.utils import sharding
 
 
 @functools.lru_cache(maxsize=None)
-def get_permutation_matrices(k: int) -> Array:
-  """Generates all permutation matrices of size k.
+def _permutation_indices(k: int) -> tuple[tuple[int, ...], ...]:
+  return tuple(itertools.permutations(range(k)))
 
-  Reference: mHC-lite: https://openreview.net/pdf?id=5IJX6kvOif
-  Shape: (k!, k, k)
-  """
-  perms = list(itertools.permutations(range(k)))
-  perms_array = jnp.array(perms)
-  return jnp.eye(k)[perms_array]
+
+def get_permutation_matrices(k: int) -> Array:
+  """Generates all permutation matrices of size `k` (`(k!, k, k)` float32)."""
+  return jnp.eye(k, dtype=jnp.float32)[jnp.array(_permutation_indices(k), dtype=jnp.int32)]
+
+
+def tokamax_mhc_impl() -> Literal["mosaic_tpu", "xla"]:
+  """Returns the Tokamax backend implementation for the active JAX backend."""
+  if (backend := jax.default_backend()) == "tpu":
+    return "mosaic_tpu"
+  if backend == "cpu":
+    return "xla"
+  raise NotImplementedError(f"Tokamax mHC requires TPU (or CPU for tests), got backend={backend!r}.")
+
+
+def run_tokamax_sharded(fn, operands, in_ranks, out_ranks, mesh: Mesh | None, shard_mode: ShardMode, ref: Array):
+  """Runs `fn(*operands)`, wrapping in token-wise `jax.shard_map` on multi-device or explicit meshes."""
+  if mesh is None or (mesh.size <= 1 and shard_mode != ShardMode.EXPLICIT):
+    return fn(*operands), None
+  if shard_mode == ShardMode.EXPLICIT:
+    raw = jax.typeof(ref).sharding.spec
+    orig = P(*raw, *(None,) * (ref.ndim - len(raw)))
+    b_ax, s_ax = orig[0], None
+  else:
+    ps = sharding.logical_to_mesh_axes(
+        ("activation_batch", "activation_length"), mesh=mesh, rules=sharding.get_logical_axis_rules()
+    )
+    ps = sharding.remove_incompatible_mesh_axes_from_partition_spec(
+        ps, ref.shape[:2], mesh, dims=(0, 1), allow_remove_axes=True
+    )
+    b_ax, s_ax, orig = ps[0], ps[1], None
+  spec = {4: P(b_ax, s_ax, None, None), 3: P(b_ax, s_ax, None)}
+  ins = tuple(spec.get(r, P()) for r in in_ranks)
+  outs = tuple(spec.get(r, P()) for r in out_ranks) if isinstance(out_ranks, tuple) else spec.get(out_ranks, P())
+  if shard_mode == ShardMode.EXPLICIT:
+    operands = tuple(
+        jax.tree_util.tree_map(
+            lambda a, sp=sp: jax.sharding.reshard(a, NamedSharding(mesh, P(*sp, *(None,) * (a.ndim - len(sp))))), x
+        )
+        for x, sp in zip(operands, ins)
+    )
+  return jax.shard_map(fn, mesh=mesh, in_specs=ins, out_specs=outs, check_vma=False)(*operands), orig
 
 
 def get_functions(expansion_rate: int):
@@ -127,6 +164,8 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
 
     if getattr(self.config, "use_mhc_pallas_kernel", False) and not self.config.enable_mhc_lite:
       raise ValueError("use_mhc_pallas_kernel=True requires enable_mhc_lite=True.")
+    if self.config.use_tokamax_mhc and (not self.config.enable_mhc_lite or self.config.use_mhc_pallas_kernel):
+      raise ValueError("use_tokamax_mhc=True requires enable_mhc_lite=True and use_mhc_pallas_kernel=False.")
 
     if self.config.mhc_split_axis_contraction:
       self.mhc_norm = _SplitAxesRMSNorm(
@@ -353,6 +392,7 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
     h_res = None
     context = None
     use_kernel = self.config.enable_mhc_lite and getattr(self.config, "use_mhc_pallas_kernel", False)
+    use_tokamax = self.config.enable_mhc_lite and self.config.use_tokamax_mhc
     if use_kernel:
       fwd_block_size = getattr(self.config, "mhc_pallas_kernel_fwd_block_size", 256)
       bwd_block_size = getattr(self.config, "mhc_pallas_kernel_bwd_block_size", 128)
@@ -370,6 +410,35 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
           jnp.asarray(get_permutation_matrices(self.k), self.dtype),
           config=kernel_config,
       )
+    elif use_tokamax:
+      # pylint: disable-next=import-outside-toplevel,g-import-not-at-top
+      from tokamax.ops.experimental import tpu as tokamax_exp
+
+      impl = tokamax_mhc_impl()
+      tk_cfg = tokamax_exp.MhcLiteKernelConfig(rms_epsilon=self.config.normalization_layer_epsilon)
+      w = self._get_mhc_weights()
+      tk_w = tokamax_exp.MhcLiteWeights(
+          norm_scale=w.norm_scale,
+          w_pre=w.pre_alpha,
+          b_pre=w.pre_bias,
+          alpha_pre=w.pre_scale,
+          w_post=w.post_alpha,
+          b_post=w.post_bias,
+          alpha_post=w.post_scale,
+          w_res=w.res_alpha,
+          b_res=w.res_bias,
+          alpha_res=w.res_scale,
+      )
+
+      def _tk_pre(x_l, w_l, perm_l):
+        lay, ctx = tokamax_exp.mhc_lite_pre(x_l, w_l, perm_l, config=tk_cfg, implementation=impl)
+        return lay, jax.tree_util.tree_map(lambda a: a.reshape(x_l.shape[0], x_l.shape[1], -1), ctx)
+
+      (layer_input, context), orig = run_tokamax_sharded(
+          _tk_pre, (x, tk_w, get_permutation_matrices(self.k)), (4, 0, 0), (3, 3), self.mesh, self.config.shard_mode, x
+      )
+      if orig is not None:
+        layer_input = jax.sharding.reshard(layer_input, NamedSharding(self.mesh, P(orig[0], orig[1], orig[3])))
     else:
       with jax.named_scope("mhc_norm"):
         if self.config.mhc_split_axis_contraction:
@@ -432,6 +501,16 @@ class ManifoldConstrainedHyperConnections(nnx.Module):
           config=kernel_config,
       )
       return output, metadata
+    if use_tokamax:
+      # pylint: disable-next=import-outside-toplevel,g-import-not-at-top
+      from tokamax.ops.experimental import tpu as tokamax_exp
+
+      out, _ = run_tokamax_sharded(
+          tokamax_exp.mhc_lite_post, (layer_out, context), (3, 3), 4, self.mesh, self.config.shard_mode, layer_out
+      )
+      if orig is not None:
+        out = jax.sharding.reshard(out, NamedSharding(self.mesh, orig))
+      return out, metadata
 
     # 5. Post mapping
     post_mapping = self.mapping(
