@@ -17,19 +17,25 @@
 from maxtext.m3.models.ergo.modeling_ergo import apply_ergo_rotary_pos_emb
 from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_inv_freq
 from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_rope_tables
+from maxtext.m3.models.ergo.modeling_ergo import ErgoAttention
 from maxtext.m3.models.ergo.modeling_ergo import ErgoConfig
+from maxtext.m3.models.ergo.modeling_ergo import ErgoKVCache
 from maxtext.m3.models.ergo.modeling_ergo import ErgoMLP
 from maxtext.m3.models.ergo.modeling_ergo import ErgoResidualGate
 from maxtext.m3.models.ergo.modeling_ergo import ErgoRMSNorm
+from maxtext.m3.models.ergo.modeling_ergo import init_kv_cache
 from maxtext.m3.models.ergo.modeling_ergo import rotate_half_interleaved
 
 __all__ = [
+    "ErgoAttention",
     "ErgoConfig",
+    "ErgoKVCache",
     "ErgoMLP",
     "ErgoRMSNorm",
     "ErgoResidualGate",
     "apply_ergo_rotary_pos_emb",
     "compute_ergo_inv_freq",
     "compute_ergo_rope_tables",
+    "init_kv_cache",
     "rotate_half_interleaved",
 ]
