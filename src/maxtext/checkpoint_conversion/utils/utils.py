@@ -67,16 +67,13 @@ SAFE_TENSORS_INDEX_FILE = "model.safetensors.index.json"
 DEFAULT_MAX_SHARD_SIZE = 1024 * 1024 * 1024 * 3  # 3GB default
 
 
-HF_HUB_PREFIX = "hf://"
-
-
 def hf_hub_repo_id(output_dir: str) -> str:
   """Returns the Hub repo ID of an `hf://<org>/<repo>` output path.
 
   Only the literal prefix is removed: `str.lstrip("hf://")` would strip every leading `h`, `f`, `:` and `/`,
   turning e.g. `hf://hf-user/model` into `-user/model`.
   """
-  return output_dir.removeprefix(HF_HUB_PREFIX)
+  return output_dir.removeprefix("hf://")
 
 
 def _get_local_directory(output_dir: str) -> str:
