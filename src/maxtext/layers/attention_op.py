@@ -3597,28 +3597,45 @@ class AttentionOp(nnx.Module):
     # Handle packing configurations
     # Only the attention-sinks path lazy_inits, and only it reads this.
     dummy_attn_mask = None
-    if self.config.packing and self.config.dataset_type != "synthetic":
+    # SyntheticDataIterator emits multi-segment packed segment IDs when packing=True and
+    # max_segments_per_seq >= 2, and all-ones (single segment) otherwise. Routing packed
+    # synthetic batches through dense BSHD `padding_causal` silently truncates attention to
+    # segment 1 only.
+    use_packed_thd = self.config.packing and (
+        self.config.dataset_type != "synthetic" or self.config.max_segments_per_seq >= 2
+    )
+    if use_packed_thd:
       if using_context_parallelism and not using_load_balanced_ring_cp:
         raise ValueError("Packing is only supported for load balanced ring attention with context parallelism.")
       qkv_layout = "THD_THD_THD"  # Packed format: 'T3HD', 'THD_T2HD' or 'THD_THD_THD'
       if decoder_segment_ids is None:
         decoder_segment_ids = jnp.ones(shape=query.shape[:2], dtype=jnp.int32)
+      if segment_positions is None:
+        if using_load_balanced_ring_cp:
+          raise ValueError(
+              "segment_positions is required for packed cuDNN Flash Attention with load-balanced ring "
+              "context parallelism."
+          )
+        segment_positions = jnp.broadcast_to(jnp.arange(query.shape[1], dtype=jnp.int32)[None, :], query.shape[:2])
 
       # TE 2.12+ requires THD metadata; older TE versions infer it.
-      def _sequence_descriptor(segment_ids):
+      def _sequence_descriptor(segment_ids, positions):
         try:
           return SequenceDescriptor.from_segment_ids_and_pos(
               segment_ids=segment_ids,
-              segment_pos=segment_positions,
+              segment_pos=positions,
               is_thd=True,
               is_segment_ids_reordered=False,
           )
         except TypeError:
-          return SequenceDescriptor.from_segment_ids_and_pos(segment_ids=segment_ids, segment_pos=segment_positions)
+          return SequenceDescriptor.from_segment_ids_and_pos(segment_ids=segment_ids, segment_pos=positions)
 
-      attn_mask = _sequence_descriptor(decoder_segment_ids)
+      attn_mask = _sequence_descriptor(decoder_segment_ids, segment_positions)
       if sinks is not None:
-        dummy_attn_mask = _sequence_descriptor(jnp.ones(shape=query.shape[:2], dtype=jnp.int32))
+        # dummy_query_prefill has shape (1, max_target_length, ...); match its batch and length.
+        dummy_seg_ids = jnp.ones((1, self.max_target_length), dtype=jnp.int32)
+        dummy_seg_pos = jnp.arange(self.max_target_length, dtype=jnp.int32)[None, :]
+        dummy_attn_mask = _sequence_descriptor(dummy_seg_ids, dummy_seg_pos)
       max_segments_per_seq = self.config.max_segments_per_seq
     elif using_context_parallelism:
       if self.attention_type == AttentionType.LOCAL_SLIDING:
@@ -3635,7 +3652,8 @@ class AttentionOp(nnx.Module):
       mask_type = "causal"
     else:
       # Dense BSHD layout: no context parallelism, and either packing is off or
-      # dataset_type is "synthetic", which keeps the non-THD layout.
+      # synthetic data is single-segment (max_segments_per_seq < 2), which keeps
+      # the non-THD layout.
       # TE `padding_causal` does not apply a dense ndarray as an attention pattern: it
       # `logical_not`s it and sums to seqlens. A causal/SWA bitmap therefore collapses
       # seqlens to the window (local) instead of the sequence length. Build the mask as
