@@ -67,6 +67,15 @@ EXCLUDED_SUBSTRINGS = (
 
 EXCLUDED_EXACT_SEGMENTS = {
     "bias",
+    "a_log",
+    "w_conv",
+    "c_b",
+    "c_g",
+    "c_w",
+    "c_q",
+    "c_f",
+    "gamma_stat",
+    "w_rms",
 }
 
 # Exact-segment pairs whose joint presence excludes a parameter (e.g. the DeepSeek-V4.1 engram lookup tables
@@ -99,6 +108,7 @@ ATTENTION_QKV_NAMES = (
     "wq_b",
     "wkv_b",
     "wkv",
+    "in_proj_qkv",
 )
 
 # Flat 2D linear-attention Q/K/V projections (e.g. Kimi-K3 KDA `[emb_dim, num_heads * head_dim]`).
@@ -109,12 +119,13 @@ KDA_QKV_NAMES = (
     "v_proj",
 )
 
-ATTENTION_OUT_NAMES = ("out",)
+ATTENTION_OUT_NAMES = ("out", "out_proj")
 
-# Output-gate projections. Head-expanded (3D unscanned / 4D scanned) in MLA and Muse-Spark GQA, e.g. Kimi-K3
-# `g_proj` / HY4 `gate_proj` `[emb_dim, num_heads, v_head_dim]` and Muse-Spark `gate_proj`
-# `[emb_dim, num_heads, head_dim]`; flat 2D in linear-attention blocks (KDA), which keep the standard mapping.
-ATTENTION_GATE_NAMES = ("g_proj", "gate_proj")
+# Output-gate projections. Head-expanded (3D unscanned / 4D scanned) in MLA, Muse-Spark GQA, and Muir, e.g. Kimi-K3
+# `g_proj` / HY4 `gate_proj` `[emb_dim, num_heads, v_head_dim]`, Muse-Spark `gate_proj`
+# `[emb_dim, num_heads, head_dim]`, and Muir `gate_up_*` `[rank, num_heads, head_dim]`; flat 2D in linear-attention
+# blocks (KDA), which keep the standard mapping.
+ATTENTION_GATE_NAMES = ("g_proj", "gate_proj", "gate_up_f", "gate_up_b", "gate_up_g", "gate_up_w", "gate_up_q")
 
 # Path entries of scanned decoder stacks (the scanned layer axis sits at `param_scan_axis`).
 SCANNED_LAYER_NAMES = ("layers", "scanned_blocks", "dense_layers", "moe_layers")
@@ -311,10 +322,22 @@ def transform_logic(
   per_layer_ndim = None if shape is None else len(shape) - (1 if scan_layers else 0)
   if _is_path_contain_any(ATTENTION_BLOCK_NAMES, path) and (per_layer_ndim is None or per_layer_ndim > 2):
     if _is_path_contain_any(ATTENTION_QKV_NAMES, path):
-      # [in_features, (num_layers), num_heads, head_dim]:
-      # - Per-Head Muon: leave `num_heads` as a batch axis -> reduce (0,), output (-1,)
-      # - Standard Muon: flatten heads into output -> reduce (0,), output (-2, -1)
-      return mdn((0,), (-1,)) if per_head_qkv else mdn((0,), (-2, -1))
+      # [in_features, (num_layers), num_heads, head_dim] (or [in_features, (num_layers), num_heads, 3, head_dim]
+      # for fused Muir `in_proj_qkv`):
+      # - Per-Head Muon: leave head (and Q/K/V) axes as batch axes -> reduce (0,), output (-1,)
+      # - Standard Muon: flatten head axes into output -> reduce (0,), output (-3, -2, -1) or (-2, -1)
+      if per_head_qkv:
+        return mdn((0,), (-1,))
+      if "in_proj_qkv" in path and (
+          shape is None
+          or (scan_layers is not None and per_layer_ndim == 4)
+          or (
+              scan_layers is None
+              and (len(shape) >= 5 or (len(shape) == 4 and not _is_path_contain_any(SCANNED_LAYER_NAMES, path)))
+          )
+      ):
+        return mdn((0,), (-3, -2, -1))
+      return mdn((0,), (-2, -1))
     if (
         shape is not None
         and _is_path_contain_any(ATTENTION_GATE_NAMES, path)
@@ -330,9 +353,13 @@ def transform_logic(
       # so its out projection is a standard 2D matrix [in_features, (num_layers), out_features] -> reduce (0,), output (-1,)
       # Kimi-K3's scanned KDA `out` is a flat [in_features, num_layers, out_features] projection: standard mapping.
       is_scanned_flat_3d = shape is not None and len(shape) == 3 and "scanned_blocks" in path
-      if not is_scanned_flat_3d and (
-          _is_path_contain_any(("self_attention", "GptOssAttention"), path) or (shape is not None and len(shape) == 4)
-      ):
+      if "out_proj" in path:
+        is_head_expanded_out = _is_path_contain_any(("self_attention",), path)
+      else:
+        is_head_expanded_out = _is_path_contain_any(("self_attention", "GptOssAttention"), path) or (
+            shape is not None and len(shape) == 4
+        )
+      if not is_scanned_flat_3d and is_head_expanded_out:
         return mdn((0, -2), (-1,))
 
   # Standard 2D matrix weights (dense MLPs, shared experts, GDN, MHC alpha, dense projections, router weights)

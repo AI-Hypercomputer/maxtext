@@ -2219,3 +2219,11 @@ elastic_hbm_budget_fraction: 0.9
 
 ##### Muse Spark
 muse_spark_moe_num_token_chunks: 1 # with expert parallelism, split each device's tokens into N sequential chunks
+
+################################## Muir Linear Attention Specific Configs ##################################
+muir_chunk_size: 256
+muir_conv_kernel_size: 4
+muir_rank_fb: 64
+muir_rank_gwq: 128
+muir_backend: "auto"
+muir_rematerialize_in_kernel: false
