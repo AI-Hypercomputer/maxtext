@@ -276,6 +276,12 @@ def _log_step(
 
 def train_loop(config) -> float:
   """Builds the model and optimizer, runs `config.steps` steps, and returns the last loss."""
+  use_dp_sft = getattr(config, "use_dp_sft", False)
+  if isinstance(use_dp_sft, bool) and use_dp_sft:
+    raise ValueError(
+        "use_dp_sft=True is not supported in m3/train/loop.py; "
+        "differentially private SFT is only supported on the dedicated DP-SFT path."
+    )
   m3_models.validate_model_moe_config(config)
   mesh = mesh_from_config(config)
   m3_models.validate_model_moe_config(config, mesh=mesh)

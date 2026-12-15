@@ -122,6 +122,7 @@ def get_tunix_config(mt_config: MaxTextConfig, mesh: jax.sharding.Mesh | None = 
 
 def setup_trainer_state(mt_config, goodput_recorder=None, test_only_training_hooks_class=None):
   """Set up prerequisites for training loop."""
+  validate_config(mt_config)
   with maybe_record_goodput(goodput_recorder, GoodputEvent.TPU_INIT):
     mesh = maxtext_utils.get_mesh_from_config(mt_config)
     max_utils.check_no_load_balanced_context_parallelism(mt_config, "train_dpo", mesh=mesh)
@@ -201,6 +202,12 @@ def train(mt_config, goodput_recorder=None, test_only_training_hooks_class=None)
 
 def validate_config(config):
   """Validates the configuration parameters for DPO training."""
+  use_dp_sft = getattr(config, "use_dp_sft", False)
+  if isinstance(use_dp_sft, bool) and use_dp_sft:
+    raise ValueError(
+        "use_dp_sft=True is not supported in train_dpo.py; "
+        "differentially private SFT is only supported on the dedicated DP-SFT path."
+    )
   if config.optimizer_memory_host_offload:
     raise ValueError(
         "optimizer_memory_host_offload=True is not supported on the post-training "

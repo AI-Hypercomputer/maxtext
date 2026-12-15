@@ -4598,6 +4598,18 @@ class FineTuning(BaseModel):
       description="Keyword arguments to pass to the custom data formatting function for SFT.",
   )
   use_grpo: None | bool = Field(None, description="If True, enables Group Relative Policy Optimization.")
+  use_dp_sft: bool = Field(
+      False,
+      description=(
+          "If True, enforces record-level Differentially Private LoRA SFT config invariants "
+          "for per-example DP-SFT primitives. Existing non-DP training entrypoints fail closed "
+          "when this flag is enabled."
+      ),
+  )
+  dp_loss_normalization: Literal["per_example_tokens", "fixed_sequence_length"] = Field(
+      "per_example_tokens",
+      description="Per-example SFT loss denominator used before per-example gradient clipping.",
+  )
 
 
 class LoRA(BaseModel):
@@ -9134,6 +9146,95 @@ class MaxTextConfig(
     return self
 
   @model_validator(mode="after")
+  def validate_dp_sft(self) -> "MaxTextConfig":
+    """Fails closed on MaxText settings that violate or are unsupported by record-level DP-SFT."""
+    if not self.use_dp_sft:
+      return self
+    if not self.use_sft:
+      raise ValueError("use_dp_sft=True requires use_sft=True.")
+    if self.packing:
+      raise ValueError(
+          "packing=True packs multiple user records into one sequence slot and breaks record-level DP; "
+          "set packing=False when use_dp_sft=True."
+      )
+    if self.use_tunix_gradient_accumulation:
+      raise ValueError(
+          "use_tunix_gradient_accumulation=True is not supported when use_dp_sft=True; "
+          "DP-SFT manages microbatch clipping and accumulation explicitly."
+      )
+    if not self.lora.enable_lora or self.lora.lora_rank <= 0:
+      raise ValueError("use_dp_sft=True requires LoRA enabled (lora.enable_lora=True and lora.lora_rank > 0).")
+    if self.optimizer_memory_host_offload:
+      raise ValueError("optimizer_memory_host_offload=True is not supported when use_dp_sft=True.")
+    if self.training_objective != "causal_lm":
+      raise ValueError(
+          f"training_objective={self.training_objective!r} is not supported when use_dp_sft=True; "
+          "only 'causal_lm' is supported."
+      )
+    if self.enable_diloco:
+      raise ValueError("enable_diloco=True is not supported when use_dp_sft=True.")
+    if self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1:
+      raise ValueError("Pipeline parallelism is not supported when use_dp_sft=True.")
+    if self.num_vocab_tiling > 1:
+      raise ValueError("num_vocab_tiling > 1 is not supported when use_dp_sft=True.")
+    if self.use_indexer and self.indexer_loss_scaling_factor > 0.0:
+      raise ValueError(
+          "Indexer auxiliary loss (use_indexer=True with indexer_loss_scaling_factor > 0) "
+          "is not supported when use_dp_sft=True."
+      )
+    if self.attention in ("vllm_rpa", "vllm_batched_rpa"):
+      raise ValueError(f"attention={self.attention!r} is not supported when use_dp_sft=True.")
+    if self.shard_mode == ShardMode.EXPLICIT:
+      raise ValueError("shard_mode='explicit' is not supported when use_dp_sft=True; use shard_mode='auto'.")
+    if self.fused_qkv or self.use_fused_qkv_kernel or self.use_fused_out_kernel:
+      raise ValueError(
+          "fused_qkv, use_fused_qkv_kernel, and use_fused_out_kernel are not supported when use_dp_sft=True."
+      )
+    if self.use_m3_model:
+      raise ValueError("use_m3_model=True is not supported when use_dp_sft=True.")
+    if self.enable_batch_split or self.use_batch_split_schedule:
+      raise ValueError(
+          "enable_batch_split=True and use_batch_split_schedule=True are not supported when use_dp_sft=True."
+      )
+    if self.te_moe_block:
+      raise ValueError("te_moe_block=True is not supported when use_dp_sft=True.")
+    if self.quantization in FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION:
+      raise ValueError(
+          f"Stateful delayed-scaling quantization={self.quantization!r} is not supported when use_dp_sft=True."
+      )
+    if self.z_loss_multiplier != 0.0 or self.mtp_num_layers > 0:
+      raise ValueError("z_loss_multiplier != 0 and mtp_num_layers > 0 are not supported when use_dp_sft=True.")
+    if self.use_multimodal or self.use_audio:
+      raise ValueError("use_multimodal=True and use_audio=True are not supported when use_dp_sft=True.")
+    if self.num_experts > 1:
+      if self.load_balance_loss_weight != 0.0:
+        raise ValueError(
+            "Batch-coupled MoE load_balance_loss_weight != 0 violates record-level DP; "
+            "set load_balance_loss_weight=0.0 when use_dp_sft=True."
+        )
+      if self.capacity_factor > 0.0:
+        raise ValueError(
+            "Token-dropping MoE capacity_factor > 0 couples routing across examples; "
+            "use dropless routing (capacity_factor <= 0) when use_dp_sft=True."
+        )
+      if (
+          self.ragged_buffer_factor > 0.0
+          or self.eval_ragged_buffer_factor > 0.0
+          or self.first_phase_ragged_buffer_factor > 0.0
+      ):
+        raise ValueError(
+            "Token-dropping MoE ragged_buffer_factor > 0 couples routing across examples; "
+            "set ragged_buffer_factor, eval_ragged_buffer_factor, and "
+            "first_phase_ragged_buffer_factor to <= 0 when use_dp_sft=True."
+        )
+      if self.routed_bias and self.routed_bias_update_rate > 0.0:
+        raise ValueError(
+            "Batch-coupled MoE routed_bias updates (routed_bias_update_rate > 0) violate record-level DP; "
+            "set routed_bias_update_rate=0.0 when use_dp_sft=True."
+        )
+    return self
+
+  @model_validator(mode="after")
   def validate_moe_qwag_sharding(self) -> "MaxTextConfig":
     """Validates the QWAG flags shard_embed_moe_on_fsdp / shard_exp_on_fsdp."""
     method = self.weight_quantization_calibration_method
@@ -12528,6 +12629,8 @@ class RLConfig(
     _resolve_prune_shared_indexers(self)
     _validate_index_share(self)
     validate_loss_free_load_balancing(self)
+    if self.use_dp_sft:
+      raise ValueError("use_dp_sft=True is not supported with RLConfig / train_rl.")
 
     # Mirror into internal MaxText fields for backward compatibility.
     train_micro_batch_size = getattr(self.dataset, "train_micro_batch_size", -1)

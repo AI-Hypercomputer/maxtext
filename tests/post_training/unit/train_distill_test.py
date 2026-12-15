@@ -2633,6 +2633,30 @@ class TrainDistillTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "Distillation does not support optimizer_device_resident_gib"):
       train_distill.train_distill(student_cfg, SimpleNamespace())
 
+  def test_validate_config_rejects_dp_sft(self):
+    valid = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        use_dp_sft=False,
+    )
+    dp_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        use_dp_sft=True,
+    )
+    with self.assertRaisesRegex(ValueError, "use_dp_sft=True is not supported in train_distill.py"):
+      train_distill.validate_config(dp_cfg, valid, is_offline=False)
+    with self.assertRaisesRegex(ValueError, "use_dp_sft=True is not supported in train_distill.py"):
+      train_distill.validate_config(valid, dp_cfg, is_offline=False)
+    # Offline mode skips teacher validation.
+    train_distill.validate_config(valid, dp_cfg, is_offline=True)
+    # Unconfigured Mock fixtures (where getattr returns a truthy child Mock) must not false-trigger.
+    train_distill.validate_config(mock.Mock(), mock.Mock(), is_offline=False)
+
   def test_validate_config_rejects_load_balanced_cp(self):
 
     def _cfg(**overrides):
