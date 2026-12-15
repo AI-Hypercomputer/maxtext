@@ -24,6 +24,7 @@ import sys
 import types
 from typing import Any
 from unittest import mock
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -3545,9 +3546,9 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     # Once per instance, not per leaf and not per call: two leaves over two calls is four
     # chances to warn.
-    warnings = [line for line in logs.output if "does not divide mesh axis" in line]
-    self.assertLen(warnings, 1)
-    self.assertIn("2x the work", warnings[0])
+    warning_lines = [line for line in logs.output if "does not divide mesh axis" in line]
+    self.assertLen(warning_lines, 1)
+    self.assertIn("2x the work", warning_lines[0])
 
   def test_divisible_batch_dim_stays_sharded_and_is_silent(self):
     """The normal case must neither replicate nor warn."""
@@ -3563,6 +3564,374 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     self.assertEqual(shardings["a"].spec[0], "data")
     self.assertFalse(t._replicated_batch_warned)  # pylint: disable=protected-access
+
+  def _make_multiaxis_engine(self):
+    """Returns `(engine, data_spec)` with two non-trivial data axes when 4+ devices exist."""
+    if jax.device_count() >= 4:
+      devices = np.array(jax.devices()[:4]).reshape(2, 2)
+      mesh = jax.sharding.Mesh(devices, ("data", "context"))
+      data_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "context"))
+    else:
+      mesh = self.mock_from_pretrained.return_value[1]
+      data_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "context"))
+    self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
+    return maxtext_engine.MaxTextTrainingEngine(self.mock_config), data_spec
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "both_axes_divisible",
+          "shape": (4, 6),
+          "data_spec": ("data", "context"),
+          "axis_sizes": {"data": 2, "context": 2},
+          "expected_spec": jax.sharding.PartitionSpec("data", "context"),
+          "expect_warning": False,
+      },
+      {
+          "testcase_name": "trailing_axis_indivisible_replicates_without_warning",
+          "shape": (4, 3),
+          "data_spec": ("data", "context"),
+          "axis_sizes": {"data": 2, "context": 2},
+          "expected_spec": jax.sharding.PartitionSpec("data", None),
+          "expect_warning": False,
+      },
+      {
+          "testcase_name": "both_axes_indivisible_replicates_and_warns_batch_only",
+          "shape": (1, 3),
+          "data_spec": ("data", "context"),
+          "axis_sizes": {"data": 2, "context": 2},
+          "expected_spec": jax.sharding.PartitionSpec(None, None),
+          "expect_warning": True,
+      },
+      {
+          "testcase_name": "tuple_trailing_axis_indivisible_replicates",
+          "shape": (4, 6),
+          "data_spec": ("data", ("context", "tensor")),
+          "axis_sizes": {"data": 2, ("context", "tensor"): 4},
+          "expected_spec": jax.sharding.PartitionSpec("data", None),
+          "expect_warning": False,
+      },
+      {
+          "testcase_name": "rank_one_keeps_batch_axis_only",
+          "shape": (4,),
+          "data_spec": ("data", "context"),
+          "axis_sizes": {"data": 2, "context": 2},
+          "expected_spec": jax.sharding.PartitionSpec("data"),
+          "expect_warning": False,
+      },
+  )
+  def test_leaf_data_sharding_multi_axis_divisibility(
+      self,
+      shape: tuple[int, ...],
+      data_spec: tuple[Any, ...],
+      axis_sizes: dict[Any, int],
+      expected_spec: jax.sharding.PartitionSpec,
+      expect_warning: bool,
+  ):
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    sharded_input = jax.sharding.NamedSharding(t._mesh, jax.sharding.PartitionSpec(*data_spec))
+
+    with (
+        mock.patch.object(
+            maxtext_engine.sharding,
+            "get_input_data_sharding",
+            return_value=sharded_input,
+            autospec=True,
+        ),
+        mock.patch.object(
+            type(t),
+            "_batch_axis_size",
+            side_effect=lambda _self, axis: axis_sizes[axis],
+            autospec=True,
+        ),
+    ):
+      if expect_warning:
+        with self.assertLogs(level="WARNING") as logs:
+          shardings = t._batch_data_shardings({"x": np.zeros(shape, dtype=np.int32)})
+        self.assertLen([line for line in logs.output if "does not divide mesh axis" in line], 1)
+      else:
+        shardings = t._batch_data_shardings({"x": np.zeros(shape, dtype=np.int32)})
+        self.assertFalse(t._replicated_batch_warned)
+
+    self.assertEqual(shardings["x"].spec, expected_spec)
+
+  def test_single_host_batch_placement_fast_path_preserved(self):
+    t, data_sharding = self._make_multiaxis_engine()
+    t.with_fwd_only_fn(lambda _model, payload: jnp.sum(payload.token_ids))
+    aligned_arr = jax.device_put(jnp.ones((4, 6), dtype=jnp.float32), data_sharding)
+    unaligned_arr = jnp.ones((4, 6), dtype=jnp.float32)
+    host_np = np.ones((4, 6), dtype=np.int32)
+
+    with (
+        mock.patch.object(maxtext_engine.jax, "process_count", return_value=1, autospec=True),
+        mock.patch.object(
+            maxtext_engine.sharding,
+            "get_input_data_sharding",
+            return_value=data_sharding,
+            autospec=True,
+        ),
+        mock.patch.object(
+            maxtext_engine.jax,
+            "make_array_from_callback",
+            wraps=jax.make_array_from_callback,
+            autospec=True,
+        ) as spy_make_array,
+        mock.patch.object(
+            maxtext_engine.jax,
+            "device_put",
+            wraps=jax.device_put,
+            autospec=True,
+        ) as spy_device_put,
+        mock.patch.object(
+            t,
+            "_place_multihost_fwd_only_inputs",
+            wraps=t._place_multihost_fwd_only_inputs,
+            autospec=True,
+        ) as spy_fwd_only_place,
+    ):
+      aligned = t._align_batch_inputs({"np_leaf": host_np, "aligned_leaf": aligned_arr, "unaligned_leaf": unaligned_arr})
+      fwd_out = t.fwd_only(DummyPayload(token_ids=np.ones((4, 6), dtype=np.int32)))
+
+    spy_make_array.assert_not_called()
+    spy_fwd_only_place.assert_not_called()
+    self.assertIs(aligned["np_leaf"], host_np)
+    self.assertIs(aligned["aligned_leaf"], aligned_arr)
+    self.assertEqual(aligned["unaligned_leaf"].sharding, data_sharding)
+    self.assertGreaterEqual(spy_device_put.call_count, 1)
+    self.assertEqual(int(fwd_out), 24)
+
+  def test_align_batch_inputs_multihost_uses_make_array_from_callback(self):
+    t, data_sharding = self._make_multiaxis_engine()
+    non_addressable = mock.create_autospec(jax.Array, instance=True)
+    non_addressable.is_fully_addressable = False
+
+    tokens_np = np.arange(24, dtype=np.int32).reshape(4, 6)
+    odd_seq_np = np.arange(12, dtype=np.int32).reshape(4, 3)
+    mask_np = np.array([1, 0, 1, 1], dtype=np.int32)
+    empty_np = np.zeros((4, 0), dtype=np.int32)
+    scalar_np = np.array(3.5, dtype=np.float32)
+    generic_np = np.int32(7)
+    int64_np = np.arange(8, dtype=np.int64).reshape(4, 2)
+    float64_np = np.linspace(0.5, 4.0, 8, dtype=np.float64).reshape(4, 2)
+    local_jax = jnp.arange(8, dtype=jnp.float32).reshape(4, 2)
+    aligned_jax = jax.device_put(jnp.arange(8, dtype=jnp.float32).reshape(4, 2), data_sharding)
+    batch = {
+        "tokens": tokens_np,
+        "odd_seq": odd_seq_np,
+        "mask": mask_np,
+        "empty": empty_np,
+        "scalar_np": scalar_np,
+        "generic_np": generic_np,
+        "int64_np": int64_np,
+        "float64_np": float64_np,
+        "local_jax": local_jax,
+        "aligned_jax": aligned_jax,
+        "global_jax": non_addressable,
+    }
+
+    with (
+        jax.enable_x64(False),
+        jax.transfer_guard_device_to_host("disallow_explicit"),
+        warnings.catch_warnings(record=True) as caught_warnings,
+        mock.patch.object(maxtext_engine.jax, "process_count", return_value=2, autospec=True),
+        mock.patch.object(
+            maxtext_engine.sharding,
+            "get_input_data_sharding",
+            return_value=data_sharding,
+            autospec=True,
+        ),
+        mock.patch.object(
+            maxtext_engine.jax,
+            "make_array_from_callback",
+            wraps=jax.make_array_from_callback,
+            autospec=True,
+        ) as spy_make_array,
+        mock.patch.object(
+            maxtext_engine.jax,
+            "device_put",
+            wraps=jax.device_put,
+            autospec=True,
+        ) as spy_device_put,
+    ):
+      warnings.simplefilter("always")
+      placed = t._align_batch_inputs(batch)
+
+    self.assertEmpty(caught_warnings)
+    # 9 placed leaves; both `global_jax` and already-aligned `aligned_jax` skip placement.
+    self.assertEqual(spy_make_array.call_count, 9)
+    spy_device_put.assert_not_called()
+    self.assertIs(placed["global_jax"], non_addressable)
+    self.assertIs(placed["aligned_jax"], aligned_jax)
+
+    odd_seq_spec = (
+        jax.sharding.PartitionSpec("data", None)
+        if t._mesh.shape["context"] > 1
+        else jax.sharding.PartitionSpec("data", "context")
+    )
+    expected_shardings = {
+        "tokens": jax.sharding.PartitionSpec("data", "context"),
+        "odd_seq": odd_seq_spec,
+        "mask": jax.sharding.PartitionSpec("data"),
+        "empty": jax.sharding.PartitionSpec("data", "context"),
+        "scalar_np": jax.sharding.PartitionSpec(),
+        "generic_np": jax.sharding.PartitionSpec(),
+        "int64_np": jax.sharding.PartitionSpec("data", "context"),
+        "float64_np": jax.sharding.PartitionSpec("data", "context"),
+        "local_jax": jax.sharding.PartitionSpec("data", "context"),
+    }
+    expected_values = {
+        "tokens": tokens_np,
+        "odd_seq": odd_seq_np,
+        "mask": mask_np,
+        "empty": empty_np,
+        "scalar_np": scalar_np,
+        "generic_np": np.asarray(generic_np),
+        "int64_np": int64_np.astype(np.int32),
+        "float64_np": float64_np.astype(np.float32),
+        "local_jax": np.asarray(local_jax),
+    }
+    for key, expected_spec in expected_shardings.items():
+      leaf = placed[key]
+      self.assertIsInstance(leaf, jax.Array, msg=key)
+      self.assertEqual(leaf.sharding, jax.sharding.NamedSharding(t._mesh, expected_spec), msg=key)
+      self.assertEqual(leaf.dtype, expected_values[key].dtype, msg=key)
+      np.testing.assert_array_equal(np.asarray(leaf), expected_values[key], err_msg=key)
+
+    with (
+        jax.enable_x64(True),
+        warnings.catch_warnings(record=True) as x64_warnings,
+        mock.patch.object(maxtext_engine.jax, "process_count", return_value=2, autospec=True),
+        mock.patch.object(
+            maxtext_engine.sharding,
+            "get_input_data_sharding",
+            return_value=data_sharding,
+            autospec=True,
+        ),
+    ):
+      warnings.simplefilter("always")
+      placed_x64 = t._align_batch_inputs({"int64_np": int64_np, "float64_np": float64_np})
+    self.assertEmpty(x64_warnings)
+    self.assertEqual(placed_x64["int64_np"].dtype, jnp.int64)
+    self.assertEqual(placed_x64["float64_np"].dtype, jnp.float64)
+
+    # Misaligned multi-device addressable jax.Array leaves must also stay on device (no host sync).
+    if jax.device_count() >= 4:
+      wrong_sharding = jax.sharding.NamedSharding(t._mesh, jax.sharding.PartitionSpec(None, "data"))
+      sharded_vals = np.arange(24, dtype=np.float32).reshape(4, 6)
+      misaligned_sharded_jax = jax.device_put(sharded_vals, wrong_sharding)
+      with (
+          jax.transfer_guard_device_to_host("disallow_explicit"),
+          mock.patch.object(maxtext_engine.jax, "process_count", return_value=2, autospec=True),
+          mock.patch.object(
+              maxtext_engine.sharding,
+              "get_input_data_sharding",
+              return_value=data_sharding,
+              autospec=True,
+          ),
+      ):
+        placed_sharded = t._align_batch_inputs({"sharded_jax": misaligned_sharded_jax})
+      self.assertEqual(placed_sharded["sharded_jax"].sharding, data_sharding)
+      np.testing.assert_array_equal(np.asarray(placed_sharded["sharded_jax"]), sharded_vals)
+
+  def test_multihost_compile_fwd_bwd_eval_and_fwd_only_end_to_end(self):
+    @struct.dataclass(frozen=True, kw_only=True)
+    class MultiHostScoringPayload(abstract_engine.TrainerPayload):
+      token_ids: Any
+      prompt: Any
+      odd_seq: Any
+      mask: Any
+      scale: Any
+      pad_id: int = struct.field(pytree_node=False, default=0)
+      metadata: dict[str, Any] = struct.field(pytree_node=False, default_factory=dict)
+
+    t, data_sharding = self._make_multiaxis_engine()
+
+    def loss_fn(model, *, token_ids, odd_seq, mask):
+      total = jnp.sum(model.weights[...]) * jnp.sum(token_ids) + jnp.sum(odd_seq) + jnp.sum(mask)
+      return abstract_engine.WeightedMetric(unreduced_sum=total, denominator=jnp.array(1.0, dtype=jnp.float32))
+
+    t.with_loss_fn(loss_fn)
+    t.with_gen_model_input_fn(
+        lambda payload: {
+            "token_ids": payload.token_ids,
+            "odd_seq": payload.odd_seq,
+            "mask": payload.mask,
+        }
+    )
+    t.with_fwd_only_fn(
+        lambda model, payload: (
+            jnp.sum(payload.token_ids) + jnp.sum(payload.odd_seq) + jnp.sum(payload.mask) + payload.scale,
+            payload.prompt.shape,
+            jnp.sum(model.weights[...]),
+        )
+    )
+
+    payload = MultiHostScoringPayload(
+        token_ids=np.ones((4, 6), dtype=np.float32),
+        prompt=np.zeros((4, 0), dtype=np.int32),
+        odd_seq=np.full((4, 3), 2.0, dtype=np.float32),
+        mask=np.ones((4,), dtype=np.float32),
+        scale=jnp.float32(5.0),
+        pad_id=0,
+    )
+
+    with (
+        mock.patch.object(maxtext_engine.jax, "process_count", return_value=2, autospec=True),
+        mock.patch.object(
+            maxtext_engine.sharding,
+            "get_input_data_sharding",
+            return_value=data_sharding,
+            autospec=True,
+        ),
+        mock.patch.object(
+            maxtext_engine.jax,
+            "make_array_from_callback",
+            wraps=jax.make_array_from_callback,
+            autospec=True,
+        ) as spy_make_array,
+    ):
+      t.compile(payload)
+      # Ahead-of-time compile traces shapes only and must not place concrete batch buffers.
+      spy_make_array.assert_not_called()
+
+      loss = t.fwd_bwd(payload)
+      self.assertEqual(spy_make_array.call_count, 3)
+      self.assertAlmostEqual(float(loss), 3.0 * 24.0 + 24.0 + 4.0, places=5)
+
+      with mock.patch.object(t._metrics_logger, "write_metrics") as write_metrics:
+        with t.eval_context():
+          t.eval_step(payload)
+      self.assertEqual(spy_make_array.call_count, 6)
+      self.assertEqual(write_metrics.call_count, 1)
+      eval_buf = write_metrics.call_args.args[0]
+      self.assertEqual(eval_buf.mode, metrics_module.Mode.EVAL)
+      eval_loss = eval_buf.weighted_metrics["loss"].compute()
+      self.assertAlmostEqual(float(np.mean(np.asarray(eval_loss))), 3.0 * 24.0 + 24.0 + 4.0, places=5)
+
+      with jax.transfer_guard_device_to_host("disallow_explicit"):
+        score, prompt_shape, weight_sum = t.fwd_only(payload)
+      # All 5 array leaves (including zero-width prompt and uncommitted rank-0 scale) are placed.
+      self.assertEqual(spy_make_array.call_count, 11)
+      self.assertAlmostEqual(float(score), 24.0 + 24.0 + 4.0 + 5.0, places=5)
+      self.assertEqual(prompt_shape, (4, 0))
+      self.assertAlmostEqual(float(weight_sum), 3.0, places=5)
+
+    # Committed mismatched sharding in `fwd_only` still raises in `jax.jit` when devices > 1.
+    if jax.device_count() >= 4:
+      wrong_sharding = jax.sharding.NamedSharding(t._mesh, jax.sharding.PartitionSpec(None, "data"))
+      bad_payload = dataclasses.replace(
+          payload, token_ids=jax.device_put(np.ones((4, 6), dtype=np.float32), wrong_sharding)
+      )
+      with (
+          mock.patch.object(maxtext_engine.jax, "process_count", return_value=2, autospec=True),
+          mock.patch.object(
+              maxtext_engine.sharding,
+              "get_input_data_sharding",
+              return_value=data_sharding,
+              autospec=True,
+          ),
+          self.assertRaisesRegex(ValueError, "Sharding passed to jit does not match"),
+      ):
+        t.fwd_only(bad_payload)
 
   def test_fwd_only_requires_with_fwd_only_fn(self):
     """Calling `fwd_only` before registering a callback raises ValueError."""

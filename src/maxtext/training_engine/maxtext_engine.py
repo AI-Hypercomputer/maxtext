@@ -423,6 +423,29 @@ def to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) ->
   )
 
 
+def _place_multihost_leaf(leaf: Any, target: jax.sharding.Sharding) -> jax.Array:
+  """Builds a global `jax.Array` on `target` from a host-local array held on every process.
+
+  In multi-process JAX (`jax.process_count() > 1`), `jax.device_put` and passing host-local NumPy
+  arrays into sharded executables fail when `target` spans non-local devices. Slicing each
+  process's addressable shards through `jax.make_array_from_callback` avoids cross-host transfers,
+  keeps addressable `jax.Array` leaves on device without a `jax.device_get` host sync, and works
+  for rank-0 and zero-width arrays alike.
+
+  Args:
+    leaf: A host-local `np.ndarray`, `np.generic`, or fully addressable `jax.Array`.
+    target: The global `jax.sharding.Sharding` across the engine mesh.
+
+  Returns:
+    A global `jax.Array` placed on `target`.
+  """
+  if isinstance(leaf, jax.Array):
+    return jax.make_array_from_callback(leaf.shape, target, lambda idx, a=leaf: a[idx], dtype=leaf.dtype)
+  arr = np.asarray(leaf)
+  dtype = jax.dtypes.canonicalize_dtype(arr.dtype)
+  return jax.make_array_from_callback(arr.shape, target, lambda idx, a=arr: a[idx], dtype=dtype)
+
+
 def _profiled_step(name: str, control_profile: bool = False) -> Callable[..., Any]:
   """Decorator factory to instrument an instance method with a trace and profiler controls.
 
@@ -1608,7 +1631,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     N-fold cost, each path (`fwd_bwd` and `fwd_only`) warns once per engine instance.
     Sequence packing reaches this from the distributed packer, whose row count is tunix's
     `train_micro_batch_size` and defaults to 1; the colocated packer sizes its rows as
-    `fsdp * dp` and so shards cleanly by construction.
+    `fsdp * dp` and so shards cleanly by construction. Trailing dimensions whose size does
+    not divide their corresponding mesh axis size also fall back to replicated (`None`).
 
     Args:
       leaf: One input array, or None.
@@ -1635,6 +1659,9 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
             input_label = "Loss input"
           logging.warning(_REPLICATED_BATCH_DIM_WARNING, input_label, leaf.shape[0], spec[0], axis_size, axis_size)
         spec[0] = None
+    for dim in range(1, len(spec)):
+      if spec[dim] is not None and leaf.shape[dim] % self._batch_axis_size(spec[dim]):
+        spec[dim] = None
     return jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec(*spec))
 
   def _batch_data_shardings(self, dynamic_batch: Any) -> Any:
@@ -1654,16 +1681,41 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     return jax.tree.map(lambda leaf: self._leaf_data_sharding(leaf, data_spec), dynamic_batch)
 
   def _align_batch_inputs(self, inputs: Any) -> Any:
-    """Commits addressable `jax.Array` batch leaves whose sharding differs from the kernel's data sharding."""
+    """Places batch leaves onto the kernel's input data sharding before dispatch.
+
+    On single-host runs (`jax.process_count() == 1`), commits addressable `jax.Array` leaves whose
+    sharding differs from the kernel's data sharding via `jax.device_put` and leaves host NumPy
+    arrays for the compiled executable's `in_shardings`. On multi-process runs
+    (`jax.process_count() > 1`), builds global `jax.Array`s via `jax.make_array_from_callback` for
+    host-local NumPy arrays and misaligned addressable `jax.Array` leaves, while leaving
+    non-fully-addressable global `jax.Array` leaves untouched.
+
+    Args:
+      inputs: The traced batch pytree to place before kernel dispatch.
+
+    Returns:
+      A pytree with the same structure as `inputs` and leaves aligned to the engine's input
+      sharding.
+    """
     data_spec = self._input_data_spec()
+    is_multihost = jax.process_count() > 1
 
     def align(leaf: Any) -> Any:
-      if not isinstance(leaf, jax.Array) or not leaf.is_fully_addressable:
-        return leaf
-      target = self._leaf_data_sharding(leaf, data_spec)
-      if target is None or leaf.sharding == target:
-        return leaf
-      return jax.device_put(leaf, target)
+      if isinstance(leaf, jax.Array):
+        if not leaf.is_fully_addressable:
+          return leaf
+        target = self._leaf_data_sharding(leaf, data_spec)
+        if target is None or leaf.sharding == target:
+          return leaf
+        if is_multihost:
+          return _place_multihost_leaf(leaf, target)
+        return jax.device_put(leaf, target)
+      if is_multihost and isinstance(leaf, (np.ndarray, np.generic)):
+        target = self._leaf_data_sharding(leaf, data_spec)
+        if target is None:
+          return leaf
+        return _place_multihost_leaf(leaf, target)
+      return leaf
 
     return jax.tree.map(align, inputs)
 
@@ -1678,6 +1730,21 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       return self._leaf_data_sharding(leaf, data_spec, fwd_only=True)
 
     return jax.tree.map(leaf_sharding, payload)
+
+  def _place_multihost_fwd_only_inputs(self, payload: Any) -> Any:
+    """Places host-local `fwd_only` payload leaves onto global multi-host shardings."""
+    shardings = self._fwd_only_data_shardings(payload)
+
+    def place(leaf: Any, target: jax.sharding.NamedSharding | None) -> Any:
+      if target is None:
+        return leaf
+      if isinstance(leaf, (np.ndarray, np.generic)):
+        return _place_multihost_leaf(leaf, target)
+      if isinstance(leaf, jax.Array) and leaf.is_fully_addressable and not leaf.committed and leaf.sharding != target:
+        return _place_multihost_leaf(leaf, target)
+      return leaf
+
+    return jax.tree.map(place, payload, shardings)
 
   def _build_jitted_kernels(self, dynamic_batch: Any, static_batch: dict[str, Any]) -> dict[str, Any]:
     """Builds the sharded `jax.jit` wrappers for one batch structure and populates dispatch shardings."""
@@ -2131,7 +2198,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         self._compile_fwd_only_for_batch(model, payload, signature)
       assert self._compiled_fwd_only is not None
       params, rest = self._read_model_pure(model)
-      out = self._compiled_fwd_only(self._model_graphdef, params, rest, payload)
+      placed_payload = self._place_multihost_fwd_only_inputs(payload) if jax.process_count() > 1 else payload
+      out = self._compiled_fwd_only(self._model_graphdef, params, rest, placed_payload)
 
     self._throttler.add_computation(
         computation=[leaf for leaf in jax.tree.leaves(out) if isinstance(leaf, jax.Array)],
