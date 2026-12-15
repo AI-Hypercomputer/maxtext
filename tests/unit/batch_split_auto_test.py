@@ -1564,6 +1564,71 @@ class RaggedA2AConfigTest(parameterized.TestCase):
     self.assertIn("enable_batch_split=True", bwd_desc)
     self.assertIn("g_out", bwd_desc)
 
+  def test_validate_batch_split_te_moe_block_warning(self):
+    warns = self._validate_warnings(te_moe_block=True, ragged_buffer_factor=1.5)
+    self.assertTrue(any("te_moe_block=True" in w for w in warns), f"Unexpected warnings: {warns}")
+    self.assertEqual(self._validate_warnings(te_moe_block=False, ragged_buffer_factor=1.5), [])
+
+  # PR coverage: `test_validate_batch_split_te_moe_block_warning` and existing `RaggedA2AConfigTest`.
+  @pytest.mark.scheduled_only
+  def test_gpu_rejects_tc_ragged_sort_and_sparse_core_pinning(self):
+    for hw in ("gpu", "gpu_multiprocess"):
+      with self.subTest(flag="moe_tc_ragged_sort", hardware=hw):
+        with self.assertRaisesRegex(ValueError, "moe_tc_ragged_sort=True is not supported on GPU"):
+          pyconfig.initialize(
+              [None, get_test_config_path()],
+              run_name="gpu_tc_sort_reject",
+              enable_checkpointing=False,
+              skip_jax_distributed_system=True,
+              hardware=hw,
+              ici_expert_parallelism=2,
+              num_experts=4,
+              base_mlp_dim=64,
+              base_moe_mlp_dim=64,
+              sparse_matmul=True,
+              use_ring_of_experts=True,
+              use_ragged_sort=True,
+              ragged_buffer_factor=1.5,
+              moe_tc_ragged_sort=True,
+          )
+      for flag in (
+          "moe_pin_sparse_core_all_gathers",
+          "moe_pin_sparse_core_ep_all_gathers",
+          "moe_pin_sparse_core_fsdp_all_gathers",
+          "moe_pin_sparse_core_fsdp_all_gathers_fwd_only",
+      ):
+        with self.subTest(flag=flag, hardware=hw):
+          with self.assertRaisesRegex(ValueError, "not supported on GPU"):
+            pyconfig.initialize(
+                [None, get_test_config_path()],
+                run_name="gpu_sc_pin_reject",
+                enable_checkpointing=False,
+                skip_jax_distributed_system=True,
+                hardware=hw,
+                **{flag: True},
+            )
+    # TPU config initialization still accepts both, and standalone MoEGeneral without `hardware` still constructs.
+    cfg_tpu = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="tpu_tc_sort_and_sc_pin_ok",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        hardware="tpu",
+        ici_expert_parallelism=2,
+        num_experts=4,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        sparse_matmul=True,
+        use_ring_of_experts=True,
+        use_ragged_sort=True,
+        ragged_buffer_factor=1.5,
+        moe_tc_ragged_sort=True,
+        moe_pin_sparse_core_ep_all_gathers=True,
+    )
+    self.assertTrue(cfg_tpu.moe_tc_ragged_sort)
+    self.assertTrue(cfg_tpu.moe_pin_sparse_core_ep_all_gathers)
+    self.assertFalse(config_types.MoEGeneral().moe_pin_sparse_core_all_gathers)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -14,9 +14,11 @@
 """Mixture of Experts (MoE) tests."""
 
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import re
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -326,12 +328,13 @@ def compare_tree(a, b, relative_norm_diff_threshold=1e-02):
   return diff_summary
 
 
-def _skip_unless_te_single_local_device(test):
-  """Skips when TransformerEngine is missing or not importable, or one process drives several GPUs.
+def _skip_unless_te_single_local_device(test, dtype=jnp.bfloat16):
+  """Skips when TransformerEngine is unusable, or multi-GPU-per-process lacks TE v2 grouped GEMM.
 
-  TE grouped GEMM v1 copies group_sizes D2H inside the FFI. Under a
-  single-process multi-device shard_map that host sync hangs, so these tests
-  require one local device (or a one-GPU-per-rank launch).
+  TE grouped GEMM v1 copies group_sizes D2H inside the FFI, which hangs under a
+  single-process multi-device shard_map. TE v2 (unquantized bfloat16 on
+  SM90-SM110 with cuBLAS 13.3+, or 13.4+ on SM90) is device-side and runs safely
+  with multiple local GPUs.
   """
   # A TE install that does not match this JAX fails at import time with more than ImportError: a missing
   # libtransformer_engine raises OSError, an XLA FFI version mismatch raises JaxRuntimeError.
@@ -339,11 +342,11 @@ def _skip_unless_te_single_local_device(test):
     import transformer_engine.jax.dense  # pylint: disable=import-outside-toplevel,unused-import  # pytype: disable=import-error
   except (ImportError, OSError, jax.errors.JaxRuntimeError) as e:
     test.skipTest(f"TransformerEngine JAX is not usable: {type(e).__name__}: {e}")
-  if jax.local_device_count() > 1:
+  if jax.local_device_count() > 1 and not maxtext_types.is_te_grouped_gemm_v2_supported(dtype):
     test.skipTest(
-        f"TE grouped GEMM needs one local device per process, got {jax.local_device_count()}; "
-        "rerun with ROCR_VISIBLE_DEVICES=0 / HIP_VISIBLE_DEVICES=0, or use "
-        "tests/unit/run_multiprocess_te_grouped_gemm.sh for expert parallelism."
+        f"TE grouped GEMM v1 needs one local device per process, got {jax.local_device_count()}; "
+        "rerun with CUDA_VISIBLE_DEVICES=0 / ROCR_VISIBLE_DEVICES=0 / HIP_VISIBLE_DEVICES=0, or use "
+        "tools/orchestration/gpu_per_device_run.sh for expert parallelism."
     )
 
 
@@ -1842,11 +1845,27 @@ class RoutedMoeTest(parameterized.TestCase):
     kernel = jax.random.normal(keys[1], (num_groups, hidden, out), dtype=jnp.bfloat16)
     bias = jax.random.normal(keys[2], (num_groups, out), dtype=jnp.bfloat16)
 
+    use_v2 = maxtext_types.is_te_grouped_gemm_v2_supported(jnp.bfloat16)
+
     def loss_fn(x, w, b):
-      y = grouped_dense(x, w, group_sizes, contracting_dims=((1,), (1,)), bias=b)
+      if use_v2:
+        # TE v2 leaves rows past sum(group_sizes) uninitialized and drops to v1 on fused bias;
+        # mirror te_grouped_dense_gmm's exact masking and post-GEMM bias path.
+        valid = (jnp.arange(x.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes, dtype=jnp.int32))[:, None]
+        zero = jnp.zeros((), dtype=x.dtype)
+        y = grouped_dense(jnp.where(valid, x, zero), w, group_sizes, contracting_dims=((1,), (1,)), bias=None)
+        seg_ids = jnp.repeat(jnp.arange(w.shape[0], dtype=jnp.int32), group_sizes, total_repeat_length=x.shape[0])
+        y = jnp.where(valid, y + b[seg_ids], zero)
+      else:
+        y = grouped_dense(x, w, group_sizes, contracting_dims=((1,), (1,)), bias=b)
       return jnp.sum(y.astype(jnp.float32)), y
 
     (loss, output), grads = jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True)(inputs, kernel, bias)
+    if use_v2:
+      active = int(group_sizes.sum())
+      seg_ids = jnp.repeat(jnp.arange(num_groups, dtype=jnp.int32), group_sizes, total_repeat_length=batch)
+      ref = jax.lax.ragged_dot(inputs[:active], kernel, group_sizes) + bias[seg_ids[:active]]
+      _assert_te_bf16_close("v2_active_rows", output[:active], ref)
     leftover = output[int(group_sizes.sum()) :].astype(jnp.float32)
     self.assertTrue(bool(jnp.isfinite(loss)))
     self.assertFalse(bool(jnp.isnan(leftover).any()))
@@ -4417,8 +4436,9 @@ class TeGroupedGemmTest(unittest.TestCase):
   """TransformerEngine grouped_dense vs jax.lax.ragged_dot on 8-expert top-2 SwiGLU MoE.
 
   Covers paths that are not GPT-OSS-specific: mlp_bias, EP>1, ragged-sort, and
-  mixed-dtype wo activations. EP>1 cases need one process per GPU; see
-  tests/unit/run_multiprocess_te_grouped_gemm.sh.
+  mixed-dtype wo activations. EP>1 cases run in a single process when TE v2 is
+  available (unquantized bf16 on SM90-SM110 with cuBLAS 13.3+/13.4+), or with
+  one process per GPU via tools/orchestration/gpu_per_device_run.sh on TE v1.
   """
 
   def _te_cfg(self, use_te_grouped_gemm, expert_parallelism, mlp_bias=False, **overrides):
@@ -4444,11 +4464,22 @@ class TeGroupedGemmTest(unittest.TestCase):
         **{"megablox": False, "num_experts": 8, "num_experts_per_tok": 2, **overrides},
     )
 
-  def _run_te_vs_ragged_dot(self, expert_parallelism, mlp_bias=False, **overrides):
+  def _run_te_vs_ragged_dot(
+      self,
+      expert_parallelism,
+      mlp_bias=False,
+      forced_routed_experts=None,
+      token_mask=None,
+      **overrides,
+  ):
     """Compares forward, loss and gradients of the TE grouped GEMM path against ragged_dot on shared weights."""
     _skip_unless_te_single_local_device(self)
-    if jax.device_count() < expert_parallelism:
-      self.skipTest(f"EP={expert_parallelism} needs >= {expert_parallelism} devices, got {jax.device_count()}")
+    fsdp_parallelism = overrides.get("ici_fsdp_parallelism", 1)
+    min_devices = expert_parallelism * fsdp_parallelism if fsdp_parallelism > 1 else expert_parallelism
+    if jax.device_count() < min_devices:
+      self.skipTest(
+          f"EP={expert_parallelism}, FSDP={fsdp_parallelism} needs >= {min_devices} devices, got {jax.device_count()}"
+      )
 
     seq_len = 16
     batch_size = max(4, jax.device_count())
@@ -4479,9 +4510,15 @@ class TeGroupedGemmTest(unittest.TestCase):
         dtype=jnp.bfloat16,
     )
 
+    call_kwargs = {}
+    if forced_routed_experts is not None:
+      call_kwargs["forced_routed_experts"] = forced_routed_experts
+    if token_mask is not None:
+      call_kwargs["token_mask"] = token_mask
+
     def make_value_and_grads(model):
       def _loss(x, variables):
-        out, *_ = model.apply(variables, x)
+        out, *_ = model.apply(variables, x, **call_kwargs)
         return jnp.sum(out.astype(jnp.float32)), out
 
       return jax.jit(jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True))
@@ -4501,7 +4538,7 @@ class TeGroupedGemmTest(unittest.TestCase):
     _assert_te_bf16_close("dinput", dx_te, dx_ref)
     params_ref = dvars_ref.get("params", dvars_ref.get("moe_variables"))
     params_te = dvars_te.get("params", dvars_te.get("moe_variables"))
-    keys = ["wi_0", "wi_1", "wo"]
+    keys = ["wi", "wo"] if overrides.get("prefuse_moe_weights") else ["wi_0", "wi_1", "wo"]
     if mlp_bias:
       keys.extend(["wi_0_bias", "wi_1_bias", "wo_bias"])
     for key in keys:
@@ -4512,11 +4549,7 @@ class TeGroupedGemmTest(unittest.TestCase):
     self._run_te_vs_ragged_dot(1, mlp_bias=True)
 
   def test_ep2(self):
-    """Forward and backward match ragged_dot with EP=2.
-
-    Only runs when a process sees exactly one device out of two or more
-    globally, i.e. under a multi-process launch.
-    """
+    """Forward and backward match ragged_dot with EP=2 (single-process on TE v2, or multi-process on TE v1)."""
     self._run_te_vs_ragged_dot(2)
 
   def test_ep_all_devices(self):
@@ -4589,6 +4622,82 @@ class TeGroupedGemmTest(unittest.TestCase):
         loss, _ = jax.jit(jax.value_and_grad(_loss, argnums=0))(x, variables)
     self.assertTrue(np.isfinite(np.asarray(loss, dtype=np.float32)))
 
+  def _skip_unless_te_v2(self, min_devices):
+    _skip_unless_te_single_local_device(self)
+    if not maxtext_types.is_te_grouped_gemm_v2_supported(jnp.bfloat16):
+      self.skipTest("requires TE v2 grouped GEMM (unquantized bf16 on SM90-SM110 with cuBLAS 13.3+/13.4+)")
+    if jax.device_count() < min_devices:
+      self.skipTest(f"needs >= {min_devices} devices, got {jax.device_count()}")
+
+  def test_v2_ep4_ragged_buffer_parity(self):
+    """TE v2 matches ragged_dot on EP=4 with padded ragged buffers, bias, and prefused weights."""
+    self._skip_unless_te_v2(4)
+    for mlp_bias in (False, True):
+      for prefuse in (False, True):
+        with self.subTest(mlp_bias=mlp_bias, prefuse_moe_weights=prefuse):
+          self._run_te_vs_ragged_dot(
+              4,
+              mlp_bias=mlp_bias,
+              prefuse_moe_weights=prefuse,
+              use_ring_of_experts=False,
+              ragged_buffer_factor=1.5,
+          )
+
+  def test_v2_ep2_fsdp_parity(self):
+    """TE v2 matches ragged_dot on EP=2 with FSDP>=2 (EP=2, FSDP=2 on 4 GPUs)."""
+    self._skip_unless_te_v2(4)
+    for mlp_bias, prefuse in ((False, False), (True, True)):
+      with self.subTest(mlp_bias=mlp_bias, prefuse_moe_weights=prefuse):
+        self._run_te_vs_ragged_dot(
+            2,
+            mlp_bias=mlp_bias,
+            prefuse_moe_weights=prefuse,
+            ici_fsdp_parallelism=-1,
+            use_ring_of_experts=False,
+            ragged_buffer_factor=1.5,
+        )
+
+  def test_v2_empty_shard_and_odd_groups(self):
+    """TE v2 handles empty experts, all-empty shards (sum(gs)==0), and odd group sizes."""
+    self._skip_unless_te_v2(2)
+    batch_size = max(4, jax.device_count())
+    seq_len = 16
+    with self.subTest("one_rank_empty"):
+      forced = jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (batch_size, seq_len, 2))
+      self._run_te_vs_ragged_dot(2, mlp_bias=True, use_ring_of_experts=False, forced_routed_experts=forced)
+    with self.subTest("all_ranks_empty"):
+      mask = jnp.zeros((batch_size, seq_len), dtype=jnp.bool_)
+      self._run_te_vs_ragged_dot(2, mlp_bias=True, use_ring_of_experts=False, token_mask=mask)
+
+    from transformer_engine.jax.dense import grouped_dense  # pylint: disable=import-outside-toplevel
+
+    keys = jax.random.split(jax.random.PRNGKey(7), 2)
+    for name, m, gs_list in (("odd_and_zero", 31, [3, 0, 17, 1]), ("all_zero", 16, [0, 0, 0, 0])):
+      with self.subTest(name):
+        gs = jnp.array(gs_list, dtype=jnp.int32)
+        active = int(sum(gs_list))
+        x = jax.random.normal(keys[0], (m, 64), dtype=jnp.bfloat16)
+        w = jax.random.normal(keys[1], (4, 64, 48), dtype=jnp.bfloat16)
+        valid = (jnp.arange(m, dtype=jnp.int32) < jnp.sum(gs, dtype=jnp.int32))[:, None]
+        zero = jnp.zeros((), dtype=jnp.bfloat16)
+
+        def _te_loss(inp, kern, _gs=gs, _valid=valid, _zero=zero):
+          y = grouped_dense(jnp.where(_valid, inp, _zero), kern, _gs, contracting_dims=((1,), (1,)), bias=None)
+          y = jnp.where(_valid, y, _zero)
+          return jnp.sum(y.astype(jnp.float32)), y
+
+        def _ref_loss(inp, kern, _gs=gs, _valid=valid, _zero=zero):
+          y = jax.lax.ragged_dot(jnp.where(_valid, inp, _zero), kern, _gs)
+          y = jnp.where(_valid, y, _zero)
+          return jnp.sum(y.astype(jnp.float32)), y
+
+        (_, y_te), (dx_te, dw_te) = jax.jit(jax.value_and_grad(_te_loss, argnums=(0, 1), has_aux=True))(x, w)
+        (_, y_ref), (dx_ref, dw_ref) = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1), has_aux=True))(x, w)
+        _assert_te_bf16_close(f"{name}_y", y_te, y_ref)
+        _assert_te_bf16_close(f"{name}_dx", dx_te, dx_ref)
+        _assert_te_bf16_close(f"{name}_dw", dw_te, dw_ref)
+        self.assertEqual(float(jnp.max(jnp.abs(y_te[active:].astype(jnp.float32)))), 0.0)
+
 
 @pytest.mark.gpu_only
 class TeGroupedGemmConfigTest(parameterized.TestCase):
@@ -4629,22 +4738,37 @@ class TeGroupedGemmConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, re.escape("use_te_grouped_gemm=True " + msg)):
       self._init_config(**overrides)
 
+  def test_rejects_check_vma(self):
+    with mock.patch.object(maxtext_types, "is_te_grouped_gemm_v2_supported", return_value=True):
+      with self.assertRaisesRegex(ValueError, "check_vma is not yet supported with use_te_grouped_gemm"):
+        self._init_config(check_vma=True, shard_mode="auto")
+
   def test_requires_single_local_device(self):
     """TE v1 D2H of group_sizes deadlocks if one process drives several GPUs."""
     if jax.local_device_count() <= 1:
       self.skipTest("needs >1 local device to exercise the deadlock guard")
-    with mock.patch("jax.distributed.is_initialized", return_value=True):
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=True),
+        mock.patch.object(maxtext_types, "is_te_grouped_gemm_v2_supported", return_value=False),
+    ):
       with self.assertRaisesRegex(ValueError, "one local device per process"):
         self._init_config()
 
   def test_routed_moe_requires_single_local_device_in_mesh(self):
-    """Without jax.distributed the config check is skipped, so RoutedMoE must reject a multi-device mesh."""
+    """When backends are uninitialized at config time, RoutedMoE must still reject a multi-device TE v1 mesh."""
     if jax.local_device_count() <= 1:
       self.skipTest("needs >1 local device to exercise the deadlock guard")
-    cfg = self._init_config(num_experts=4, num_experts_per_tok=2, base_moe_mlp_dim=256, base_mlp_dim=256)
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=False),
+    ):
+      cfg = self._init_config(num_experts=4, num_experts_per_tok=2, base_moe_mlp_dim=256, base_mlp_dim=256)
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     self.assertGreater(len(mesh.local_devices), 1)
-    with self.assertRaisesRegex(ValueError, "one local device per process"):
+    with (
+        mock.patch.object(maxtext_types, "is_te_grouped_gemm_v2_supported", return_value=False),
+        self.assertRaisesRegex(ValueError, "one local device per process"),
+    ):
       moe.RoutedMoE(
           config=cfg,
           num_experts=cfg.num_experts,
@@ -4655,6 +4779,498 @@ class TeGroupedGemmConfigTest(parameterized.TestCase):
           dtype=cfg.dtype,
           rngs=nnx.Rngs(params=0),
       )
+
+
+class TeGroupedGemmV2UnitTest(parameterized.TestCase):
+  """Fast CPU unit tests for sync-free TE v2 grouped GEMM guards, bias, and tail-NaN masking."""
+
+  _CFG_BASE = {
+      "run_name": "te_gmm_v2_unit",
+      "enable_checkpointing": False,
+      "model_name": "default",
+      "hardware": "gpu",
+      "dtype": "bfloat16",
+      "weight_dtype": "float32",
+      "megablox": False,
+      "sparse_matmul": True,
+      "use_te_grouped_gemm": True,
+      "skip_jax_distributed_system": True,
+  }
+
+  def _init_cfg(self, **overrides):
+    return pyconfig.initialize([None, get_test_config_path()], **{**self._CFG_BASE, **overrides})
+
+  @staticmethod
+  def _fake_te_modules(check_fn=None, cc=103, cublas_ver=131000, include_check=True):
+    """Builds stub TransformerEngine modules for probing v2 capability and cuBLAS checks."""
+    scaling_mode = SimpleNamespace(NO_SCALING="NO_SCALING")
+    if check_fn is None:
+
+      def check_fn(mode, dt, has_bias=False):
+        return (mode == scaling_mode.NO_SCALING and dt == jnp.bfloat16 and not has_bias, "")
+
+    tex = SimpleNamespace(is_v2_grouped_gemm_supported=check_fn) if include_check else SimpleNamespace()
+    quantize = SimpleNamespace(ScalingMode=scaling_mode)
+    te_jax = SimpleNamespace(cpp_extensions=tex, quantize=quantize)
+    te_root = SimpleNamespace(jax=te_jax)
+    ccs = [cc] if isinstance(cc, int) else list(cc)
+    te_ext = SimpleNamespace(
+        get_device_compute_capability=lambda idx: ccs[min(idx, len(ccs) - 1)],
+        get_cublasLt_version=lambda: cublas_ver,
+    )
+    return {
+        "transformer_engine": te_root,
+        "transformer_engine.jax": te_jax,
+        "transformer_engine.jax.cpp_extensions": tex,
+        "transformer_engine.jax.quantize": quantize,
+        "transformer_engine_jax": te_ext,
+    }
+
+  @staticmethod
+  def _make_fake_grouped_dense_modules(recorded_has_bias, inject_tail_nan=True):
+    """Builds a stub `grouped_dense` backed by `ragged_dot` that optionally injects tail NaNs."""
+
+    @jax.custom_vjp
+    def _fake_ragged(x, kernel, group_sizes):
+      valid = (jnp.arange(x.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes, dtype=jnp.int32))[:, None]
+      out = jax.lax.ragged_dot(x, kernel, group_sizes)
+      if inject_tail_nan:
+        # Propagate any unmasked NaN in input tail rows and poison uninitialized output tail rows.
+        tail_check = jnp.sum(jnp.where(valid, jnp.zeros((), dtype=jnp.float32), x.astype(jnp.float32)))
+        out = out + tail_check.astype(out.dtype)
+        out = jnp.where(valid, out, jnp.full((), jnp.nan, dtype=out.dtype))
+      return out
+
+    def _fake_ragged_fwd(x, kernel, group_sizes):
+      return _fake_ragged(x, kernel, group_sizes), (x, kernel, group_sizes)
+
+    def _fake_ragged_bwd(res, dy):
+      x, kernel, group_sizes = res
+      valid = (jnp.arange(x.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes, dtype=jnp.int32))[:, None]
+      _, vjp_fn = jax.vjp(lambda a, b: jax.lax.ragged_dot(a, b, group_sizes), x, kernel)
+      dx, dw = vjp_fn(dy)
+      if inject_tail_nan:
+        # Propagate any unmasked NaN in tail cotangents and poison uninitialized dgrad tail rows.
+        dy_tail = jnp.sum(jnp.where(valid, jnp.zeros((), dtype=jnp.float32), dy.astype(jnp.float32)))
+        dw = dw + dy_tail.astype(dw.dtype)
+        dx = jnp.where(valid, dx + dy_tail.astype(dx.dtype), jnp.full((), jnp.nan, dtype=dx.dtype))
+      return dx, dw, None
+
+    _fake_ragged.defvjp(_fake_ragged_fwd, _fake_ragged_bwd)
+
+    def grouped_dense(x, kernel, group_sizes, contracting_dims=((1,), (1,)), bias=None, preferred_element_type=None):
+      assert contracting_dims == ((1,), (1,)), f"unexpected contracting_dims={contracting_dims}"
+      assert x.dtype == kernel.dtype, f"dtype mismatch: {x.dtype} vs {kernel.dtype}"
+      assert group_sizes.dtype == jnp.int32, f"expected int32 group_sizes, got {group_sizes.dtype}"
+      recorded_has_bias.append(bias is not None)
+      out = _fake_ragged(x, kernel, group_sizes)
+      if bias is not None:
+        seg_ids = jnp.repeat(jnp.arange(kernel.shape[0], dtype=jnp.int32), group_sizes, total_repeat_length=x.shape[0])
+        valid = (jnp.arange(x.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes, dtype=jnp.int32))[:, None]
+        out = jnp.where(valid, out + bias[seg_ids], jnp.zeros((), dtype=out.dtype))
+      if preferred_element_type is not None:
+        out = out.astype(preferred_element_type)
+      return out
+
+    dense_mod = SimpleNamespace(grouped_dense=grouped_dense)
+    te_jax = SimpleNamespace(dense=dense_mod)
+    return {
+        "transformer_engine": SimpleNamespace(jax=te_jax),
+        "transformer_engine.jax": te_jax,
+        "transformer_engine.jax.dense": dense_mod,
+    }
+
+  def test_is_v2_supported_matrix(self):
+    fake_gpus = [SimpleNamespace(platform="gpu") for _ in range(4)]
+    fake_cpus = [SimpleNamespace(platform="cpu") for _ in range(4)]
+
+    cases = [
+        ("gb300_bf16", "bfloat16", fake_gpus, {}, True),
+        ("hopper_13_4", "bfloat16", fake_gpus, {"cc": 90, "cublas_ver": 130400}, True),
+        ("hopper_13_3", "bfloat16", fake_gpus, {"cc": 90, "cublas_ver": 130300}, False),
+        ("b200_13_3", "bfloat16", fake_gpus, {"cc": 100, "cublas_ver": 130300}, True),
+        ("b200_13_2", "bfloat16", fake_gpus, {"cc": 100, "cublas_ver": 130200}, False),
+        ("a100_sm80", "bfloat16", fake_gpus, {"cc": 80, "cublas_ver": 131000}, False),
+        ("sm120", "bfloat16", fake_gpus, {"cc": 120, "cublas_ver": 131000}, False),
+        ("fp16", "float16", fake_gpus, {}, False),
+        ("fp32", "float32", fake_gpus, {}, False),
+        ("cpu", "bfloat16", fake_cpus, {}, False),
+        ("old_te_no_fn", "bfloat16", fake_gpus, {"include_check": False}, False),
+        ("te_returns_false", "bfloat16", fake_gpus, {"check_fn": lambda *a, **k: (False, "no")}, False),
+    ]
+    for name, dtype, devs, te_kw, expected in cases:
+      with self.subTest(name):
+        with (
+            mock.patch("jax.local_devices", return_value=devs),
+            mock.patch.dict(sys.modules, self._fake_te_modules(**te_kw)),
+        ):
+          self.assertEqual(maxtext_types.is_te_grouped_gemm_v2_supported(dtype), expected)
+
+    def _raise_enforce(*_args, **_kwargs):
+      raise RuntimeError("NVTE_JAX_ENFORCE_V2_GROUPED_GEMM")
+
+    with (
+        mock.patch("jax.local_devices", return_value=fake_gpus),
+        mock.patch.dict(sys.modules, self._fake_te_modules(check_fn=_raise_enforce)),
+    ):
+      self.assertFalse(maxtext_types.is_te_grouped_gemm_v2_supported(jnp.bfloat16))
+
+  def test_validate_v2_cublas_bug_range(self):
+    for cublas_ver, should_pass in (
+        (130600, True),
+        (130700, False),
+        (130701, False),
+        (130800, False),
+        (130801, True),
+        (131000, True),
+    ):
+      with self.subTest(cublas_ver=cublas_ver):
+        with mock.patch.dict(sys.modules, self._fake_te_modules(cublas_ver=cublas_ver)):
+          if should_pass:
+            maxtext_types.validate_te_grouped_gemm_v2_runtime()
+          else:
+            with self.assertRaisesRegex(ValueError, r"13\.8\.1\+"):
+              maxtext_types.validate_te_grouped_gemm_v2_runtime()
+
+  # PR coverage: `test_is_v2_supported_matrix`, `test_validate_v2_cublas_bug_range`, and `TeGroupedGemmConfigTest`.
+  @pytest.mark.scheduled_only
+  def test_config_and_routed_moe_guards(self):
+    fake_gpus = [SimpleNamespace(platform="gpu") for _ in range(4)]
+
+    # Single-process multi-GPU (skip_jax_distributed_system=True, distributed uninitialized, backend initialized).
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=True),
+        mock.patch("jax.local_device_count", return_value=4),
+        mock.patch("jax.local_devices", return_value=fake_gpus),
+        mock.patch.dict(sys.modules, self._fake_te_modules(cc=103, cublas_ver=131000)),
+    ):
+      self._init_cfg()  # V2 bf16 allowed.
+      with self.assertRaisesRegex(ValueError, "one local device per process"):
+        self._init_cfg(dtype="float16")
+      with self.assertRaisesRegex(ValueError, "one local device per process"):
+        self._init_cfg(dtype="float32")
+      with self.assertRaisesRegex(ValueError, "check_vma is not yet supported with use_te_grouped_gemm"):
+        self._init_cfg(check_vma=True, shard_mode="auto")
+
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=True),
+        mock.patch("jax.local_device_count", return_value=4),
+        mock.patch("jax.local_devices", return_value=fake_gpus),
+        mock.patch.dict(sys.modules, self._fake_te_modules(cc=80, cublas_ver=131000)),
+        self.assertRaisesRegex(ValueError, "one local device per process"),
+    ):
+      self._init_cfg()  # V1 rejected even without jax.distributed.
+
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=True),
+        mock.patch("jax.local_device_count", return_value=4),
+        mock.patch("jax.local_devices", return_value=fake_gpus),
+        mock.patch.dict(sys.modules, self._fake_te_modules(cc=103, cublas_ver=130700)),
+        self.assertRaisesRegex(ValueError, r"13\.8\.1\+"),
+    ):
+      self._init_cfg()
+
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=True),
+        mock.patch("jax.local_device_count", return_value=1),
+        mock.patch("jax.local_devices", return_value=fake_gpus[:1]),
+        mock.patch.dict(sys.modules, self._fake_te_modules(cc=103, cublas_ver=130800)),
+        self.assertRaisesRegex(ValueError, r"13\.8\.1\+"),
+    ):
+      self._init_cfg()
+
+    # Uninitialized JAX must not touch local_devices / local_device_count in _validate_te_grouped_gemm
+    # (avoids eager CUDA init), and AoT compile_topology must skip the local-device check.
+    cfg_uninit = SimpleNamespace(
+        use_te_grouped_gemm=True,
+        sparse_matmul=True,
+        megablox=False,
+        use_tokamax_gmm=False,
+        quantization="",
+        moe_tc_ragged_sort=False,
+        moe_flat_fsdp_weights=False,
+        compile_topology="",
+        internal_compile=False,
+        weight_dtype=maxtext_types.DType.FLOAT32,
+        dtype=maxtext_types.DType.BFLOAT16,
+    )
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=False),
+        mock.patch("jax.local_device_count", side_effect=AssertionError("must not init JAX")),
+        mock.patch("jax.local_devices", side_effect=AssertionError("must not init JAX")),
+    ):
+      maxtext_types.MaxTextConfig._validate_te_grouped_gemm(cfg_uninit)  # pylint: disable=protected-access
+    cfg_aot = SimpleNamespace(**{**vars(cfg_uninit), "compile_topology": "v5e-4"})
+    with (
+        mock.patch("jax.distributed.is_initialized", return_value=False),
+        mock.patch("jax._src.xla_bridge.backends_are_initialized", return_value=True),
+        mock.patch("jax.local_device_count", side_effect=AssertionError("must skip AoT")),
+        mock.patch("jax.local_devices", side_effect=AssertionError("must skip AoT")),
+    ):
+      maxtext_types.MaxTextConfig._validate_te_grouped_gemm(cfg_aot)  # pylint: disable=protected-access
+
+    # RoutedMoE.__init__ guard on multi-device mesh.
+    if jax.local_device_count() < 2:
+      self.skipTest("needs >= 2 local devices")
+    cfg = self._init_cfg(num_experts=4, num_experts_per_tok=2, base_emb_dim=16, base_mlp_dim=16, base_moe_mlp_dim=16)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    moe_kwargs = {
+        "config": cfg,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "mesh": mesh,
+        "kernel_init": nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        "kernel_axes": ("embed", "mlp"),
+        "dtype": cfg.dtype,
+        "rngs": nnx.Rngs(params=0),
+    }
+    with (
+        mock.patch.object(maxtext_types, "is_te_grouped_gemm_v2_supported", return_value=False),
+        self.assertRaisesRegex(ValueError, "one local device per process"),
+    ):
+      moe.RoutedMoE(**moe_kwargs)
+    with mock.patch.object(maxtext_types, "is_te_grouped_gemm_v2_supported", return_value=True):
+      moe.RoutedMoE(**moe_kwargs)
+
+  def _compare_tiny_moe_with_mock_te(
+      self,
+      expert_parallelism,
+      mlp_bias=True,
+      use_v2=True,
+      inject_tail_nan=True,
+      poison_wo_input_tail=False,
+      forced_routed_experts=None,
+      token_mask=None,
+      devices=None,
+      **overrides,
+  ):
+    """Compares a tiny RoutedMoE using stubbed TE `grouped_dense` against `ragged_dot`."""
+    cfg_kw = {
+        "model_name": "qwen3-30b-a3b",
+        "override_model_config": True,
+        "ici_expert_parallelism": expert_parallelism,
+        "per_device_batch_size": 1,
+        "max_target_length": 4,
+        "base_emb_dim": 16,
+        "base_mlp_dim": 16,
+        "base_moe_mlp_dim": 16,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "mlp_bias": mlp_bias,
+        "float32_gate_logits": True,
+        **overrides,
+    }
+    cfg_ref = self._init_cfg(use_te_grouped_gemm=False, **cfg_kw)
+    cfg_te = self._init_cfg(use_te_grouped_gemm=True, **cfg_kw)
+    mesh_devs = maxtext_utils.create_device_mesh(cfg_ref, devices=devices)
+    mesh = Mesh(mesh_devs, cfg_ref.mesh_axes)
+
+    def _make(cfg):
+      return linen_wrappers.to_linen(
+          moe.RoutedMoE,
+          name="MoeBlock",
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.mlp_dim,
+          dtype=cfg.dtype,
+      )
+
+    batch = max(4, len(mesh.devices.flat))
+    hidden = jax.random.normal(jax.random.PRNGKey(11), (batch, 4, 16), dtype=jnp.bfloat16)
+    call_kw = {}
+    if forced_routed_experts is not None:
+      call_kw["forced_routed_experts"] = forced_routed_experts
+    if token_mask is not None:
+      call_kw["token_mask"] = token_mask
+
+    def _run(model, variables):
+      def _loss(x, v):
+        out, *_ = model.apply(v, x, **call_kw)
+        return jnp.sum(out.astype(jnp.float32)), out
+
+      return jax.jit(jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(hidden, variables)
+
+    recorded_has_bias = []
+    fake_mods = self._make_fake_grouped_dense_modules(recorded_has_bias, inject_tail_nan=inject_tail_nan)
+    orig_act = moe.RoutedMoE.apply_ffn_activation
+
+    def _poisoned_act(layer, w0, w1):
+      act = orig_act(layer, w0, w1)
+      is_tail = jnp.all(w0 == 0, axis=-1, keepdims=True) & jnp.all(w1 == 0, axis=-1, keepdims=True)
+      return jnp.where(is_tail, jnp.full((), jnp.nan, dtype=act.dtype), act)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
+      model_ref = _make(cfg_ref)
+      variables = linen_wrappers.init_variables(model_ref, {"params": jax.random.PRNGKey(0)})
+      # Use non-zero bias values so post-GEMM bias and dbias bugs cannot hide behind zero init.
+      if mlp_bias:
+        params = dict(variables["params"])
+        bkeys = jax.random.split(jax.random.PRNGKey(3), 3)
+        for bk, kname in zip(bkeys, ("wi_0_bias", "wi_1_bias", "wo_bias")):
+          leaf = params[kname]
+          val = jax.random.normal(bk, leaf.value.shape, dtype=leaf.value.dtype) * 0.25
+          params[kname] = dataclasses.replace(leaf, value=val) if hasattr(leaf, "__dataclass_fields__") else val
+        variables = {**variables, "params": params}
+      (loss_ref, out_ref), (dx_ref, dvars_ref) = _run(model_ref, variables)
+
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(maxtext_types, "is_te_grouped_gemm_v2_supported", return_value=use_v2))
+        stack.enter_context(mock.patch.dict(sys.modules, fake_mods))
+        if poison_wo_input_tail:
+          stack.enter_context(mock.patch.object(moe.RoutedMoE, "apply_ffn_activation", _poisoned_act))
+        model_te = _make(cfg_te)
+        (loss_te, out_te), (dx_te, dvars_te) = _run(model_te, variables)
+
+    def _unwrap(x):
+      while hasattr(x, "value"):
+        x = x.value
+      return x
+
+    _assert_te_bf16_close("forward", out_te, out_ref, relative_norm_threshold=1e-2)
+    _assert_te_bf16_close("loss", loss_te, loss_ref, relative_norm_threshold=1e-2)
+    _assert_te_bf16_close("dinput", dx_te, dx_ref, relative_norm_threshold=1e-2)
+    keys = ["wi", "wo"] if overrides.get("prefuse_moe_weights") else ["wi_0", "wi_1", "wo"]
+    if mlp_bias:
+      keys.extend(["wi_0_bias", "wi_1_bias", "wo_bias"])
+    pref = dvars_ref.get("params", dvars_ref.get("moe_variables"))
+    pte = dvars_te.get("params", dvars_te.get("moe_variables"))
+    for k in keys:
+      _assert_te_bf16_close(f"d{k}", _unwrap(pte[k]), _unwrap(pref[k]), relative_norm_threshold=2e-2)
+    return recorded_has_bias, out_te, {k: _unwrap(pte[k]) for k in keys}
+
+  # PR coverage: `test_is_v2_supported_matrix` and `test_validate_v2_cublas_bug_range`.
+  @pytest.mark.scheduled_only
+  def test_v2_bias_forwarding_and_tail_nans(self):
+    """Uses ring-of-experts (XLA:CPU lacks ragged-all-to-all) so sum(gs) < M on every shard."""
+    if jax.device_count() < 4:
+      self.skipTest("needs >= 4 devices")
+    for prefuse in (False, True):
+      with self.subTest(prefuse_moe_weights=prefuse):
+        recorded, _, _ = self._compare_tiny_moe_with_mock_te(
+            2,
+            mlp_bias=True,
+            use_v2=True,
+            inject_tail_nan=True,
+            poison_wo_input_tail=True,
+            prefuse_moe_weights=prefuse,
+            use_ring_of_experts=True,
+        )
+        self.assertNotEmpty(recorded)
+        self.assertTrue(all(not has_b for has_b in recorded), f"expected bias=None in v2, got {recorded}")
+
+  # PR coverage: `test_is_v2_supported_matrix` and `test_validate_v2_cublas_bug_range`.
+  @pytest.mark.scheduled_only
+  def test_v2_group_offset_and_tail_nans(self):
+    if jax.device_count() < 2:
+      self.skipTest("needs >= 2 devices")
+    recorded, _, _ = self._compare_tiny_moe_with_mock_te(
+        2,
+        mlp_bias=True,
+        use_v2=True,
+        inject_tail_nan=True,
+        use_ring_of_experts=True,
+        use_ragged_sort=True,
+        capacity_factor=3.0,
+        ragged_buffer_factor=3.0,
+    )
+    self.assertNotEmpty(recorded)
+    self.assertTrue(all(not has_b for has_b in recorded))
+
+  # PR coverage: `test_is_v2_supported_matrix` and `test_validate_v2_cublas_bug_range`.
+  @pytest.mark.scheduled_only
+  def test_v2_empty_shard_and_all_empty(self):
+    if jax.device_count() < 2:
+      self.skipTest("needs >= 2 devices")
+    batch = max(4, jax.device_count())
+    forced = jnp.broadcast_to(jnp.array([0, 1], dtype=jnp.int32), (batch, 4, 2))
+    recorded, _, grads = self._compare_tiny_moe_with_mock_te(
+        2, mlp_bias=True, use_v2=True, inject_tail_nan=True, use_ring_of_experts=True, forced_routed_experts=forced
+    )
+    self.assertTrue(all(not has_b for has_b in recorded))
+    # Experts 2 and 3 live on rank 1 with sum(group_sizes) == 0.
+    for k in ("wi_0", "wi_1", "wo", "wi_0_bias", "wi_1_bias", "wo_bias"):
+      self.assertEqual(float(jnp.max(jnp.abs(grads[k][2:].astype(jnp.float32)))), 0.0, msg=k)
+
+    mask = jnp.zeros((batch, 4), dtype=jnp.bool_)
+    _, out_zero, grads_zero = self._compare_tiny_moe_with_mock_te(
+        2, mlp_bias=True, use_v2=True, inject_tail_nan=True, use_ring_of_experts=True, token_mask=mask
+    )
+    self.assertEqual(float(jnp.max(jnp.abs(out_zero.astype(jnp.float32)))), 0.0)
+    for k, g in grads_zero.items():
+      self.assertEqual(float(jnp.max(jnp.abs(g.astype(jnp.float32)))), 0.0, msg=k)
+
+  # PR coverage: `test_is_v2_supported_matrix` and `test_validate_v2_cublas_bug_range`.
+  @pytest.mark.scheduled_only
+  def test_v1_bias_passthrough_and_v2_runtime_dtype_guard(self):
+    # V1 on a single local device still forwards bias directly to grouped_dense.
+    recorded, _, _ = self._compare_tiny_moe_with_mock_te(
+        1,
+        mlp_bias=True,
+        use_v2=False,
+        inject_tail_nan=False,
+        use_ring_of_experts=False,
+        devices=np.array(jax.devices()[:1]),
+    )
+    self.assertNotEmpty(recorded)
+    self.assertTrue(all(recorded), f"expected v1 to forward bias, got {recorded}")
+
+    # Multi-device mesh must reject a trace-time drop to a non-v2 compute_dtype instead of calling v1.
+    if jax.local_device_count() < 2:
+      self.skipTest("needs >= 2 local devices")
+    cfg = self._init_cfg(
+        model_name="qwen3-30b-a3b",
+        override_model_config=True,
+        ici_expert_parallelism=2,
+        per_device_batch_size=1,
+        max_target_length=4,
+        base_emb_dim=16,
+        base_mlp_dim=16,
+        base_moe_mlp_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        use_ring_of_experts=False,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    fake_mods = self._make_fake_grouped_dense_modules([], inject_tail_nan=False)
+    orig_act = moe.RoutedMoE.apply_ffn_activation
+
+    def _fp8_act(layer, w0, w1):
+      return orig_act(layer, w0, w1).astype(jnp.float8_e4m3fn)
+
+    with (
+        jax.set_mesh(mesh),
+        nn_partitioning.axis_rules(cfg.logical_axis_rules),
+        mock.patch.object(
+            maxtext_types, "is_te_grouped_gemm_v2_supported", side_effect=lambda dt: jnp.dtype(dt) == jnp.bfloat16
+        ),
+        mock.patch.dict(sys.modules, fake_mods),
+        mock.patch.object(moe.RoutedMoE, "apply_ffn_activation", _fp8_act),
+    ):
+      model = linen_wrappers.to_linen(
+          moe.RoutedMoE,
+          name="MoeBlock",
+          config=cfg,
+          num_experts=4,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=16,
+          dtype=cfg.dtype,
+      )
+      variables = linen_wrappers.init_variables(model, {"params": jax.random.PRNGKey(0)})
+      x = jnp.ones((max(4, jax.device_count()), 4, 16), dtype=jnp.bfloat16)
+      with self.assertRaisesRegex(ValueError, "one local device per process"):
+        jax.jit(model.apply)(variables, x)
 
 
 class RingOfExpertsMeshTest(parameterized.TestCase):

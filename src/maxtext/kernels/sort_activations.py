@@ -137,15 +137,17 @@ def _topk_sum(rows: jax.Array, inds: jax.Array, k: int) -> jax.Array:
   chip (the generation the kernel is validated on), bf16 rows, `2 * k` dividing the SparseCore lane count (the kernel
   writes bf16 output rows in pairs), an index count that is a multiple of 512 rows per subcore times the subcore count
   (16384 on TPU7x), and a 32-aligned column chunk dividing the width whose double-buffered blocks fit the subcore VMEM.
-  With TPU7x's 16 SparseCore lanes that means top-k 1, 2, 4 or 8. Otherwise the sum runs on the TensorCore, with a
-  warning, reducing the gathered bf16 rows with an f32 accumulator.
+  With TPU7x's 16 SparseCore lanes that means top-k 1, 2, 4 or 8. On non-TPU devices, runs the pure-JAX f32-accumulated
+  fallback directly without warning. On TPU, unsupported shapes fall back to TensorCore with a warning.
   """
+  width = rows.shape[1]
+  if not pltpu.is_tpu_device():
+    return jnp.sum(rows[inds].reshape(-1, k, width), axis=1, dtype=jnp.float32).astype(rows.dtype)
   try:
     info = pltpu.get_tpu_info()
     sc = info.sparse_core if info.generation == 7 else None
   except (ValueError, RuntimeError):  # Not a TPU.
     sc = None
-  width = rows.shape[1]
   row_chunk = 512  # The kernel's default rows per subcore step.
   max_col = 3584  # The kernel's default column chunk.
   if sc is not None:
@@ -182,13 +184,33 @@ def gather_topk_rows(tokens: jax.Array, sort_indices: jax.Array, k: int) -> jax.
   return tokens[sort_indices // k]
 
 
+def invert_permutation(perm: jax.Array) -> jax.Array:
+  """Inverts a 1D permutation `perm` of `0..n-1` in O(n) via a unique-index scatter."""
+  if perm.ndim != 1:
+    raise ValueError(f"invert_permutation expects a 1D array, got shape {perm.shape}.")
+  n = perm.shape[0]
+  # zeros_like preserves varying manual axes (VMA) under shard_map(check_vma=True).
+  return (
+      jnp.zeros_like(perm)
+      .at[perm]
+      .set(
+          jnp.arange(n, dtype=perm.dtype),
+          indices_are_sorted=False,
+          unique_indices=True,
+          mode="promise_in_bounds",
+      )
+  )
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
 def unsort_and_sum(rows: jax.Array, sort_indices: jax.Array, k: int) -> jax.Array:
   """Top-k combine, the transpose of `gather_topk_rows`: unsort `rows` and sum each token's `k` rows.
 
-  The sum runs in `_topk_sum` (SparseCore when the shapes fit). The VJP is `gather_topk_rows`.
+  `sort_indices` must be a 1D permutation of `0..n-1`. The sum runs in `_topk_sum` (SparseCore when
+  the shapes fit). The VJP is `gather_topk_rows`.
   """
-  return _topk_sum(rows, jnp.argsort(sort_indices), k)
+  inv = jnp.argsort(sort_indices) if pltpu.is_tpu_device() else invert_permutation(sort_indices)
+  return _topk_sum(rows, inv, k)
 
 
 gather_topk_rows.defvjp(

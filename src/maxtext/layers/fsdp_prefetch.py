@@ -378,11 +378,12 @@ def _explicit_fsdp_reduce_scatter(
   sc_id = None if (sparse_core_id is None or sparse_core_id < 0 or bool(frozenset(ax) & dcn_axes)) else sparse_core_id
   spec = tuple(src_spec) + (None,) * (g.ndim - len(tuple(src_spec)))
   gathered = tuple(gathered_spec) + (None,) * (g.ndim - len(tuple(gathered_spec)))
+  is_tpu = is_tpu_mesh(mesh)
   g_spec = jax.typeof(g).sharding.spec
-  minor_dim = 1 - dim if pad_minor and g.ndim == 2 else None
+  minor_dim = 1 - dim if is_tpu and pad_minor and g.ndim == 2 else None
   orig_minor = g.shape[minor_dim] if minor_dim is not None and gathered[minor_dim] is None else None
   padded_minor = _sc_rs_padded_minor_size(orig_minor) if orig_minor is not None else None
-  if padded_minor is None or padded_minor == orig_minor:
+  if is_tpu and (padded_minor is None or padded_minor == orig_minor):
     g = _pin_scatter_dim_major(g, dim)
 
   def psum_scatter(x):
@@ -500,7 +501,7 @@ def explicit_fsdp_weight(w, mesh):
     return _op(x), None
 
   def _bwd(_, g):
-    out = _explicit_fsdp_reduce_scatter(g, mesh, src_spec, gathered_spec, pad_minor=True)
+    out = _explicit_fsdp_reduce_scatter(g, mesh, src_spec, gathered_spec, pad_minor=is_tpu_mesh(mesh))
     if out is not None:
       return (out,)
     return (sharding.maybe_shard_with_name(g, src_sharding, ShardMode.EXPLICIT),)
@@ -553,11 +554,12 @@ def explicit_fsdp_embed_lookup(embedding, inputs, out_sharding, mesh):
     return embedding.at[inputs].get(out_sharding=out_sharding)
   extra = tuple(a for a in batch_axes if a not in ax)
 
+  is_tpu = is_tpu_mesh(mesh)
   embed_shape = embedding.shape
   embed_dtype = embedding.dtype
   minor_dim = 1 - dim
   orig_minor = embed_shape[minor_dim]
-  padded_minor = _sc_rs_padded_minor_size(orig_minor)
+  padded_minor = _sc_rs_padded_minor_size(orig_minor) if is_tpu else orig_minor
   padded_embed_shape = (padded_minor, embed_shape[1]) if minor_dim == 0 else (embed_shape[0], padded_minor)
   emb_pspec = jax.sharding.PartitionSpec(*emb_spec)
   ids_pspec = jax.sharding.PartitionSpec(*out_spec[:-1])
@@ -573,7 +575,8 @@ def explicit_fsdp_embed_lookup(embedding, inputs, out_sharding, mesh):
   def _bwd(ids, dout):
     def _scatter_add_and_rs(local_ids, local_dout):
       d_emb = jnp.zeros(padded_embed_shape, dtype=embed_dtype).at[local_ids].add(local_dout.astype(embed_dtype))
-      d_emb = _pin_scatter_dim_major(d_emb, dim)
+      if is_tpu:
+        d_emb = _pin_scatter_dim_major(d_emb, dim)
       d_emb = jax.lax.psum_scatter(d_emb, ax if len(ax) > 1 else ax[0], scatter_dimension=dim, tiled=True)
       if extra:
         d_emb = jax.lax.psum(d_emb, extra if len(extra) > 1 else extra[0])
@@ -596,12 +599,20 @@ def explicit_fsdp_embed_lookup(embedding, inputs, out_sharding, mesh):
   return _lookup(embedding, inputs)
 
 
-def _per_layer_sharding(stacked, mesh):
-  """Sharding of one layer slice `stacked[i]` of a scanned (layer-major) parameter, or None."""
+def _per_layer_sharding(stacked, mesh, axis: int = 0):
+  """Sharding of one layer slice of a scanned parameter along `axis` (or axis 0 if `ndim <= axis`), or None."""
   s = getattr(jax.typeof(stacked), "sharding", None) or getattr(stacked, "sharding", None)
   if not isinstance(s, NamedSharding) or s.spec is None:
     return None
-  return NamedSharding(mesh, jax.sharding.PartitionSpec(*tuple(s.spec)[1:]))
+  spec = tuple(s.spec)
+  if axis == 0:
+    return NamedSharding(mesh, jax.sharding.PartitionSpec(*spec[1:]))
+  ndim = getattr(stacked, "ndim", len(spec))
+  if ndim <= 0:
+    return NamedSharding(mesh, jax.sharding.PartitionSpec(*spec))
+  ax = axis + ndim if axis < 0 else (axis if axis < ndim else 0)
+  padded = spec + (None,) * max(0, ndim - len(spec))
+  return NamedSharding(mesh, jax.sharding.PartitionSpec(*(padded[:ax] + padded[ax + 1 :])))
 
 
 def _has_fsdp_axes(spec, mesh):
@@ -637,7 +648,9 @@ def _metadata_layer_spec(variable, mesh, rules):
 
 
 def _needs_minor_dim_layout_pin(stacked, layer_sharding, mesh):
-  """Whether a per-layer weight is 3D+ and FSDP-sharded on its minor-most dimension."""
+  """Whether a per-layer weight is 3D+ and FSDP-sharded on its minor-most dimension on TPU."""
+  if not is_tpu_mesh(mesh):
+    return False
   ndim = getattr(stacked, "ndim", 0) - 1
   if ndim < 3 or layer_sharding is None or layer_sharding.spec is None or len(layer_sharding.spec) < ndim:
     return False
@@ -976,7 +989,11 @@ def _prefetch_setup(
       if out is not None:
         return out
     scatter = _fsdp_scatter_dim(g.ndim, ctx.mesh, s.spec)
-    if scatter is not None and _is_unreduced_over(g, _expected_unreduced_axes(ctx.mesh, s.spec, scatter[1])):
+    if (
+        is_tpu_mesh(ctx.mesh)
+        and scatter is not None
+        and _is_unreduced_over(g, _expected_unreduced_axes(ctx.mesh, s.spec, scatter[1]))
+    ):
       g = _pin_scatter_dim_major(g, scatter[0])
     return sharding.maybe_shard_with_name(g, s, ctx.shard_mode, debug_sharding=ctx.debug_sharding)
 
@@ -1155,22 +1172,49 @@ def _split_inter_cotangents(g_inter):
   return tuple(diff_leaves), rebuild
 
 
+_MEMORY_SPACES = {
+    "pinned_host": jax.memory.Space.Host,
+    "device": jax.memory.Space.Device,
+}
+
+
 def _with_memory_kind(x, kind):
   """`jax.device_put`s `x` to memory `kind` ("pinned_host" or "device"), keeping its sharding."""
+  if kind not in _MEMORY_SPACES:
+    raise ValueError(f"Unsupported memory kind {kind!r}; expected one of {sorted(_MEMORY_SPACES)}.")
   s = jax.typeof(x).sharding
   if not isinstance(s, NamedSharding):
     return x
-  return jax.device_put(x, s.with_memory_kind(kind))
+  if s.mesh.are_all_axes_explicit:
+    return jax.device_put(x, s.with_memory_kind(kind))
+  # Outside fully explicit meshes, `s.spec` leaves auto axes as `None`, so passing `NamedSharding`
+  # to `device_put` emits a closed `sdy.sharding_constraint` that forces replication on GPU/TPU.
+  # Passing `jax.memory.Space` changes memory placement only and preserves sharding propagation.
+  return jax.device_put(x, _MEMORY_SPACES[kind])
 
 
 def _host_stack_buffer(y, n):
-  """A zero `[n, *y.shape]` buffer in host memory, filled one layer input at a time.
+  """An uninitialized `[n, *y.shape]` buffer in host memory, filled one slot at a time before reading.
 
   Writing each offloaded input into it with a `dynamic_update_slice` (rather than stacking the inputs
   as scan outputs, which `unroll=2` builds by concatenating pairs of inputs) is the pattern XLA's host
   offloader lowers to an async device-to-host copy into a slice of the buffer, instead of host compute.
+
+  Each buffer broadcasts a fresh scalar `jax.lax.empty((), y.dtype)` rather than a zero constant so
+  XLA's CSE does not merge identical-shape host buffers (and their `pinned_host` annotations) onto a
+  single `AllocateBuffer`, which otherwise forces synchronous host-to-host copies to resolve write
+  aliasing across stacks. Using a scalar `empty` instead of a full-shape `empty` keeps SPMD
+  partitioning on `broadcast_in_dim`, since GPU SPMD does not partition sharded `AllocateBuffer`
+  directly.
   """
-  return _with_memory_kind(jnp.zeros_like(jnp.broadcast_to(y[None], (n,) + y.shape)), "pinned_host")
+  s = jax.typeof(y).sharding
+  out_sharding = (
+      NamedSharding(s.mesh, jax.sharding.PartitionSpec(None, *s.spec))
+      if isinstance(s, NamedSharding) and not s.mesh.empty and not s.mesh.are_all_axes_auto
+      else None
+  )
+  buf = jax.lax.broadcast_in_dim(jax.lax.empty((), y.dtype), (n,) + y.shape, (), out_sharding=out_sharding)
+  return _with_memory_kind(buf, "pinned_host")
 
 
 def _host_stack_write(buf, y, idx):
@@ -1550,6 +1594,12 @@ def _first_mesh_device(mesh):
   return devices.flat[0] if devices is not None and getattr(devices, "size", 0) > 0 else None
 
 
+def is_tpu_mesh(mesh) -> bool:
+  """Returns whether `mesh` targets TPU devices (including TPU AoT abstract meshes)."""
+  dev = _first_mesh_device(mesh)
+  return dev is not None and getattr(dev, "platform", None) == "tpu"
+
+
 def _default_sparse_core_id(mesh) -> int | None:
   """SparseCore ID to pin FSDP prefetch collectives to on `mesh`, or None to leave unpinned.
 
@@ -1561,9 +1611,9 @@ def _default_sparse_core_id(mesh) -> int | None:
   sink reduce-scatter dones to the bottom without contending with SC0. Chips with a single
   SparseCore (e.g. TPU v6e) cannot pin to SC1 and return None.
   """
-  dev = _first_mesh_device(mesh)
-  if dev is None:
+  if not is_tpu_mesh(mesh):
     return None
+  dev = _first_mesh_device(mesh)
   device_kind = getattr(dev, "device_kind", "").lower()
   if any(tag in device_kind for tag in ("7x", "tpu7", "v7")):
     return 1
@@ -1587,8 +1637,7 @@ def _register_overlap_transform(mesh):
   registration, so tracing the model more than once is safe. Skipped when `mesh` is not on TPU
   (e.g. CPU unit tests, where the TPU PJRT client is not initialized).
   """
-  dev = _first_mesh_device(mesh)
-  if dev is None or getattr(dev, "platform", None) != "tpu":
+  if not is_tpu_mesh(mesh):
     return
   from maxtext.layers import fsdp_prefetch_overlap_transform  # pylint: disable=import-outside-toplevel
 
@@ -1640,7 +1689,10 @@ def _prepare_prefetch_call(
   params_leaves, params_treedef = jax.tree_util.tree_flatten(params)
   state_leaves, state_treedef = jax.tree_util.tree_flatten(state)
 
-  offload_layer_inputs = getattr(config, "decoder_layer_input", "device") == "offload"
+  offload_layer_inputs = (
+      getattr(config, "decoder_layer_input", "device") == "offload"
+      and getattr(config, "remat_policy", "custom") == "custom"
+  )
   if offload_layer_inputs:
     remat_policy = _keep_layer_inputs_on_device(remat_policy)
 

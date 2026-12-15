@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import collections
+import re
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -24,6 +27,7 @@ from flax import linen as nn
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -33,7 +37,11 @@ from maxtext.configs import pyconfig
 from maxtext.layers import batch_split
 from maxtext.layers import batch_split_auto
 from maxtext.layers import batch_split_inhomogeneous
+from maxtext.layers import batch_split_ragged
+from maxtext.layers import fsdp_prefetch
+from maxtext.layers import linears
 from maxtext.layers import moe
+from maxtext.layers import normalizations
 from maxtext.layers import nnx_scan
 from maxtext.layers.embeddings import Embed
 from maxtext.layers.initializers import nd_dense_init
@@ -160,10 +168,11 @@ def _run_with_custom_segments(cfg, segment_ids_fn, *, compute_grads: bool = True
 class _TinyRaggedMoELayer(nnx.Module):
   """Lightweight scanned MoE layer exercising full ragged batch-split engines without attention overhead."""
 
-  def __init__(self, cfg, mesh, *, rngs: nnx.Rngs, post_norm: bool = False):
+  def __init__(self, cfg, mesh, *, rngs: nnx.Rngs, post_norm: bool = False, include_scalar_param: bool = False):
     self.config = cfg
     self.mesh = mesh
     self.post_norm = post_norm
+    self.in_scale = nnx.Param(jnp.array(1.05, dtype=jnp.float32)) if include_scalar_param else None
     self.pre_proj = nnx.Param(jax.random.normal(rngs.params(), (cfg.emb_dim, cfg.emb_dim), jnp.float32) * 0.2)
     self.moe = moe.RoutedMoE(
         config=cfg,
@@ -185,7 +194,8 @@ class _TinyRaggedMoELayer(nnx.Module):
 
   def __call__(self, inputs, decoder_segment_ids, decoder_positions, deterministic, model_mode):
     del decoder_positions, deterministic
-    h = inputs + jnp.einsum("bse,ef->bsf", inputs, self.pre_proj[...])
+    scaled = inputs * self.in_scale.get_value() if self.in_scale is not None else inputs
+    h = scaled + jnp.einsum("bse,ef->bsf", scaled, self.pre_proj[...])
     token_mask = (decoder_segment_ids != 0) if getattr(self.config, "moe_exclude_padding_from_routing", False) else None
     out, lb_loss, bias_updates = self.moe(h, token_mask=token_mask, model_mode=model_mode)
     if lb_loss is not None:
@@ -198,12 +208,30 @@ class _TinyRaggedMoELayer(nnx.Module):
     return y, None
 
 
-def _init_tiny_ragged_stack(cfg, mesh, *, length: int, post_norm: bool = False):
+def _iter_jaxpr_eqns(closed_jaxpr):
+  """Yields all equations in `closed_jaxpr`, descending into nested `Jaxpr` and `ClosedJaxpr` params."""
+  stack = [closed_jaxpr.jaxpr]
+  while stack:
+    jaxpr = stack.pop()
+    for eqn in jaxpr.eqns:
+      yield eqn
+      seen = set()
+      for sub in jax.extend.core.jaxprs_in_params(eqn.params):
+        if id(sub) not in seen:
+          seen.add(id(sub))
+          stack.append(sub)
+      for leaf in jax.tree_util.tree_leaves(eqn.params):
+        if isinstance(leaf, jax.extend.core.ClosedJaxpr) and id(leaf.jaxpr) not in seen:
+          seen.add(id(leaf.jaxpr))
+          stack.append(leaf.jaxpr)
+
+
+def _init_tiny_ragged_stack(cfg, mesh, *, length: int, post_norm: bool = False, include_scalar_param: bool = False):
   """Builds a sharded `_TinyRaggedMoELayer` stack using `nnx.eval_shape` + deterministic NumPy arrays."""
 
   def _make():
     stack = nnx_scan.create_scanned_layers(
-        lambda r: _TinyRaggedMoELayer(cfg, mesh, rngs=r, post_norm=post_norm),
+        lambda r: _TinyRaggedMoELayer(cfg, mesh, rngs=r, post_norm=post_norm, include_scalar_param=include_scalar_param),
         length=length,
         param_scan_axis=cfg.param_scan_axis,
         metadata_axis_name="layers",
@@ -244,15 +272,22 @@ def _run_tiny_ragged_stack(
     length: int,
     post_norm: bool = False,
     segment_ids_fn=None,
+    remat_policy=None,
+    include_scalar_param: bool = False,
+    run_ref: bool = True,
 ):
   """Runs a lightweight scanned ragged MoE stack in reference vs batch-split mode and returns parity tuples."""
   mesh = maxtext_utils.get_mesh_from_config(ref_cfg)
   with nn_partitioning.axis_rules(ref_cfg.logical_axis_rules), jax.set_mesh(mesh):
-    gd_ref, params, state = _init_tiny_ragged_stack(ref_cfg, mesh, length=length, post_norm=post_norm)
+    gd_ref, params, state = _init_tiny_ragged_stack(
+        ref_cfg, mesh, length=length, post_norm=post_norm, include_scalar_param=include_scalar_param
+    )
 
     def _make_bs():
       stack = nnx_scan.create_scanned_layers(
-          lambda r: _TinyRaggedMoELayer(bs_cfg, mesh, rngs=r, post_norm=post_norm),
+          lambda r: _TinyRaggedMoELayer(
+              bs_cfg, mesh, rngs=r, post_norm=post_norm, include_scalar_param=include_scalar_param
+          ),
           length=length,
           param_scan_axis=bs_cfg.param_scan_axis,
           metadata_axis_name="layers",
@@ -299,7 +334,7 @@ def _run_tiny_ragged_stack(
               length=length,
               mesh=mesh,
               config=cfg,
-              remat_policy=None,
+              remat_policy=remat_policy,
               prevent_cse=False,
               slot=None,
               previous_chunk=None,
@@ -308,14 +343,22 @@ def _run_tiny_ragged_stack(
             raise AssertionError("enable_batch_split=True unexpectedly fell back to the regular scan")
           y = out[0]
         else:
+          ref_layers = layers
+          ref_scan_axis = cfg.param_scan_axis
+          if include_scalar_param and ref_scan_axis != 0:
+            # `nnx_scan.apply_scanned_layers` requires `ndim > param_scan_axis`; move higher-rank leaves here.
+            p_moved = jax.tree.map(lambda a: jnp.moveaxis(a, ref_scan_axis, 0) if a.ndim > ref_scan_axis else a, p)
+            ref_layers = nnx.merge(gd, p_moved, state, copy=True)
+            ref_scan_axis = 0
           y = nnx_scan.apply_scanned_layers(
-              layers,
+              ref_layers,
               x_in,
               length=length,
-              param_scan_axis=cfg.param_scan_axis,
+              param_scan_axis=ref_scan_axis,
               apply_fn=lambda lyr, carry: lyr(carry, *layer_args)[0],
               remat=True,
           )
+          layers = ref_layers
         inter = nnx.pop(layers, nnx.Intermediate)
         inter_dict = inter.to_pure_dict() if len(inter) > 0 else {}
         loss = jnp.mean(y.astype(jnp.float32) ** 2)
@@ -329,7 +372,7 @@ def _run_tiny_ragged_stack(
       (loss, inter_dict), grads = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(params, x)
       return np.asarray(loss), grads, inter_dict
 
-    ref_res = _run_one(gd_ref, ref_cfg, use_bs=False)
+    ref_res = _run_one(gd_ref, ref_cfg, use_bs=False) if run_ref else None
     with (
         mock.patch.object(
             batch_split,
@@ -458,16 +501,33 @@ class RaggedHomogeneousParityTest(parameterized.TestCase):
     self.assertNotEmpty(ov_vals)
     self.assertFalse(any(bool(np.any(np.asarray(v[0] if isinstance(v, tuple) else v))) for v in ov_vals))
 
-  def _assert_tiny_homo_parity(self, ref_cfg, bs_cfg, *, length: int, segment_ids_fn=None):
+  def _assert_tiny_homo_parity(
+      self,
+      ref_cfg,
+      bs_cfg,
+      *,
+      length: int,
+      segment_ids_fn=None,
+      remat_policy=None,
+      include_scalar_param: bool = False,
+      rtol: float = 2e-4,
+      atol: float = 2e-5,
+  ):
     """Asserts fast scanned-layer homogeneous ragged batch-split loss/grad/LB/bias/overflow parity."""
     (ref_loss, ref_grads, ref_inter), (bs_loss, bs_grads, bs_inter), bs_spy, nested_spy = _run_tiny_ragged_stack(
-        ref_cfg, bs_cfg, length=length, post_norm=False, segment_ids_fn=segment_ids_fn
+        ref_cfg,
+        bs_cfg,
+        length=length,
+        post_norm=False,
+        segment_ids_fn=segment_ids_fn,
+        remat_policy=remat_policy,
+        include_scalar_param=include_scalar_param,
     )
     self.assertEqual(bs_spy.call_count, 1, "Homogeneous batch-split pipeline did not engage.")
     self.assertEqual(nested_spy.call_count, 0)
     self.assertTrue(bs_spy.call_args.args[10].ragged_a2a)
 
-    np.testing.assert_allclose(bs_loss, ref_loss, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(bs_loss, ref_loss, rtol=1e-5, atol=1e-6, equal_nan=False)
     ref_items, ref_def = jax.tree_util.tree_flatten_with_path(ref_grads)
     bs_items, bs_def = jax.tree_util.tree_flatten_with_path(bs_grads)
     self.assertEqual(ref_def, bs_def)
@@ -476,8 +536,9 @@ class RaggedHomogeneousParityTest(parameterized.TestCase):
       np.testing.assert_allclose(
           np.asarray(b),
           np.asarray(r),
-          rtol=2e-4,
-          atol=2e-5,
+          rtol=rtol,
+          atol=atol,
+          equal_nan=False,
           err_msg=f"Grad mismatch at {jax.tree_util.keystr(p)} (shape={r.shape})",
       )
 
@@ -860,6 +921,1088 @@ class RaggedHomogeneousParityTest(parameterized.TestCase):
         self.assertEqual((bs_loss_aval.shape, bs_loss_aval.dtype), (ref_loss_aval.shape, ref_loss_aval.dtype))
         for r, b in zip(jax.tree_util.tree_leaves(ref_grad_avals), jax.tree_util.tree_leaves(bs_grad_avals)):
           self.assertEqual((b.shape, b.dtype), (r.shape, r.dtype))
+
+  def _make_tiny_inputs(self, cfg, mesh):
+    """Builds deterministic `(x, segment_ids, positions)` inputs sharded for `cfg.shard_mode`."""
+    batch, seq_len = cfg.global_batch_size_to_train_on, cfg.max_target_length
+    rng_in = np.random.default_rng(7)
+    x = jnp.asarray(rng_in.normal(0.0, 1.0, size=(batch, seq_len, cfg.emb_dim)), dtype=jnp.float32)
+    seg = jnp.full((batch, seq_len), DECODING_ACTIVE_SEQUENCE_INDICATOR, dtype=jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None], (batch, seq_len))
+    if cfg.shard_mode == ShardMode.EXPLICIT:
+      act_sh = jax.sharding.NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(
+              ("activation_batch", "activation_length", "activation_embed"), mesh, rules=cfg.logical_axis_rules
+          ),
+      )
+      tok_sh = jax.sharding.NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(("activation_batch", "activation_length"), mesh, rules=cfg.logical_axis_rules),
+      )
+      x = jax.device_put(x, act_sh)
+      seg = jax.device_put(seg, tok_sh)
+      pos = jax.device_put(pos, tok_sh)
+    return x, seg, pos
+
+  def _run_scan_axis_length_parity(self, length: int, scan_axis: int, shard_mode: str, prefetch: bool):
+    """Runs tiny homogeneous ragged parity for the given `(length, scan_axis, shard_mode, prefetch)`."""
+    common = {
+        "num_moe_layers": 1,
+        "first_num_dense_layers": 0,
+        "shard_mode": shard_mode,
+        "param_scan_axis": scan_axis,
+        "ragged_buffer_factor": 2.0,
+        "load_balance_loss_weight": 0.05,
+        "routed_bias": True,
+        "routed_bias_update_rate": 0.01,
+    }
+    ref_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=False,
+        prefetch_fsdp_weights=False,
+        prefetch_fsdp_defer_grad_reduce_scatter=False,
+        **common,
+    )
+    bs_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=True,
+        prefetch_fsdp_weights=prefetch,
+        prefetch_fsdp_defer_grad_reduce_scatter=prefetch,
+        **common,
+    )
+    self._assert_tiny_homo_parity(ref_cfg, bs_cfg, length=length, include_scalar_param=True, rtol=5e-4, atol=5e-5)
+
+  # PR coverage: existing `test_dsv3_layers_shard_mode_rbf_prefetch_lb_and_bias_parity` + `batch_split_ragged_test.py`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("1L_axis1_explicit", 1, 1, "explicit", True),
+      ("2L_axis0_explicit", 2, 0, "explicit", False),
+      ("4L_axis1_explicit_prefetch", 4, 1, "explicit", True),
+      ("6L_axis1_auto_ordered", 6, 1, "auto", True),
+  )
+  def test_residualized_route_and_keep_scan_axis_parity(
+      self, length: int, scan_axis: int, shard_mode: str, prefetch: bool
+  ):
+    """Covers length=1,2,4,6, scan_axis=0,1, auto/explicit, prefetch, and ndim<=scan_axis scalar leaves."""
+    self._run_scan_axis_length_parity(length, scan_axis, shard_mode, prefetch)
+
+  # PR coverage: `test_residualized_route_and_keep_scan_axis_parity`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("4L_axis0_auto", 4, 0, "auto", False),
+      ("6L_axis1_explicit_ordered", 6, 1, "explicit", True),
+      ("6L_axis0_explicit_ordered", 6, 0, "explicit", True),
+  )
+  def test_residualized_route_and_keep_scan_axis_extended_parity(
+      self, length: int, scan_axis: int, shard_mode: str, prefetch: bool
+  ):
+    self._run_scan_axis_length_parity(length, scan_axis, shard_mode, prefetch)
+
+  # PR coverage: existing `RaggedHomogeneousParityTest` PR parity tests.
+  @pytest.mark.scheduled_only
+  def test_keep_scan_axis_avoids_param_transpose_on_non_tpu(self):
+    """Non-TPU slices `param_scan_axis=1` params in place without moveaxis; TPU retains layer-major moveaxis."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode="explicit",
+        param_scan_axis=1,
+        ragged_buffer_factor=2.0,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        routed_bias=True,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      gd, params, state = _init_tiny_ragged_stack(cfg, mesh, length=2, include_scalar_param=True)
+      x, seg, pos = self._make_tiny_inputs(cfg, mesh)
+
+      def loss_fn(p, x_in):
+        layers = nnx.merge(gd, p, state, copy=True)
+        out = batch_split.apply_layers_with_batch_split(
+            layers, x_in, seg, pos, True, MODEL_MODE_TRAIN, length=2, mesh=mesh, config=cfg, prevent_cse=False
+        )
+        return jnp.mean(out[0].astype(jnp.float32) ** 2)
+
+      with mock.patch.object(jnp, "moveaxis", wraps=jnp.moveaxis) as move_spy:
+        closed = jax.make_jaxpr(jax.value_and_grad(loss_fn, argnums=(0, 1)))(params, x)
+      moved_shapes = [tuple(c.args[0].shape) for c in move_spy.call_args_list if hasattr(c.args[0], "shape")]
+      expert_shape = (cfg.num_experts, 2, cfg.emb_dim, cfg.moe_mlp_dim)
+      self.assertNotIn(expert_shape, moved_shapes)
+      transposed_shapes = [
+          tuple(e.invars[0].aval.shape)
+          for e in _iter_jaxpr_eqns(closed)
+          if e.primitive.name == "transpose" and hasattr(e.invars[0], "aval")
+      ]
+      self.assertNotIn(expert_shape, transposed_shapes)
+
+      # Verify TPU meshes keep the legacy moveaxis path (`eff_scan_axis == 0`).
+      with (
+          mock.patch.object(fsdp_prefetch, "is_tpu_mesh", return_value=True),
+          mock.patch.object(fsdp_prefetch, "_register_overlap_transform"),
+          mock.patch.object(jnp, "moveaxis", wraps=jnp.moveaxis) as tpu_move_spy,
+      ):
+        jax.eval_shape(jax.value_and_grad(loss_fn, argnums=(0, 1)), params, x)
+      tpu_moved = [tuple(c.args[0].shape) for c in tpu_move_spy.call_args_list if hasattr(c.args[0], "shape")]
+      self.assertIn(expert_shape, tpu_moved)
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` + existing parity tests.
+  @pytest.mark.scheduled_only
+  def test_backward_combine_precedes_dispatch_remat_and_r2a_counts(self):
+    """Residualized `(w_recv, meta)` decouples combine_bwd before dispatch_remat, drops bwd AG, and uses 10 R2As/L."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode="explicit",
+        param_scan_axis=1,
+        ragged_buffer_factor=2.0,
+        prefetch_fsdp_weights=False,
+        load_balance_loss_weight=0.05,
+        routed_bias=True,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      gd, params, state = _init_tiny_ragged_stack(cfg, mesh, length=2)
+      x, seg, pos = self._make_tiny_inputs(cfg, mesh)
+      bundle_box = {}
+      res_lens = []
+      call_order = []
+      orig_build = batch_split._build_captured_bwd_bundle  # pylint: disable=protected-access
+      orig_eval = batch_split._eval_jaxpr_flat  # pylint: disable=protected-access
+      orig_fwd = batch_split._custom_vjp_batch_split_pipeline_fwd  # pylint: disable=protected-access
+      orig_bwd = batch_split._custom_vjp_batch_split_pipeline_bwd  # pylint: disable=protected-access
+
+      def _build_spy(*a, **kw):
+        b = orig_build(*a, **kw)
+        bundle_box["b"] = b
+        return b
+
+      def _eval_spy(cj, *a):
+        b = bundle_box.get("b")
+        if b is not None:
+          if cj is b.combine_bwd:
+            call_order.append("combine_bwd")
+          elif cj is b.dispatch_fwd:
+            call_order.append("dispatch_fwd")
+        return orig_eval(cj, *a)
+
+      def _fwd_spy(*a, **kw):
+        out, res = orig_fwd(*a, **kw)
+        res_lens.append(len(res[0]))
+        return out, res
+
+      def loss_fn(p, x_in):
+        layers = nnx.merge(gd, p, state, copy=True)
+        out = batch_split.apply_layers_with_batch_split(
+            layers, x_in, seg, pos, True, MODEL_MODE_TRAIN, length=2, mesh=mesh, config=cfg, prevent_cse=False
+        )
+        return jnp.mean(out[0].astype(jnp.float32) ** 2)
+
+      batch_split._custom_vjp_batch_split_pipeline.defvjp(_fwd_spy, orig_bwd)  # pylint: disable=protected-access
+      try:
+        with (
+            mock.patch.object(batch_split, "_build_captured_bwd_bundle", side_effect=_build_spy),
+            mock.patch.object(batch_split, "_eval_jaxpr_flat", side_effect=_eval_spy),
+        ):
+          closed = jax.make_jaxpr(jax.value_and_grad(loss_fn, argnums=(0, 1)))(params, x)
+      finally:
+        batch_split._custom_vjp_batch_split_pipeline.defvjp(orig_fwd, orig_bwd)  # pylint: disable=protected-access
+
+      bundle = bundle_box["b"]
+      self.assertEqual(res_lens, [8])
+      self.assertIsNotNone(bundle.route_res_treedef)
+      self.assertFalse(bundle.skip_dispatch_remat)
+      # Each (layer, mb) pair runs combine_bwd strictly before dispatch_fwd (prologue, L1 B4, L1 B1, L0 B4),
+      # so combine_bwd cannot have a data dependency on its paired dispatch_remat.
+      self.assertEqual(call_order, ["combine_bwd", "dispatch_fwd"] * 4)
+      disp_prims = [e.primitive.name for e in _iter_jaxpr_eqns(bundle.dispatch_fwd)]
+      self.assertNotIn("all_gather", disp_prims)
+      self.assertEqual(disp_prims.count("ragged_all_to_all"), 1)
+      total_r2a = sum(1 for e in _iter_jaxpr_eqns(closed) if e.primitive.name == "ragged_all_to_all")
+      self.assertEqual(total_r2a, 20)
+
+      # Also verify RoE keeps its untouched 6-tuple `res_0` and `route_res_treedef is None`.
+      roe_cfg = _tiny_dsv3_ragged_cfg(
+          1, enable_batch_split=True, use_ring_of_experts=True, shard_mode="explicit", prefetch_fsdp_weights=False
+      )
+      gd_roe, p_roe, s_roe = _init_tiny_ragged_stack(roe_cfg, mesh, length=1)
+      roe_res_lens = []
+      roe_box = {}
+
+      def _roe_fwd_spy(*a, **kw):
+        res = orig_fwd(*a, **kw)
+        roe_res_lens.append(len(res[1][0]))
+        return res
+
+      batch_split._custom_vjp_batch_split_pipeline.defvjp(_roe_fwd_spy, orig_bwd)  # pylint: disable=protected-access
+      try:
+        with mock.patch.object(
+            batch_split,
+            "_build_captured_bwd_bundle",
+            side_effect=lambda *a, **kw: roe_box.setdefault("b", orig_build(*a, **kw)),
+        ):
+          jax.eval_shape(
+              jax.value_and_grad(
+                  lambda p: jnp.mean(
+                      batch_split.apply_layers_with_batch_split(
+                          nnx.merge(gd_roe, p, s_roe, copy=True),
+                          x,
+                          seg,
+                          pos,
+                          True,
+                          MODEL_MODE_TRAIN,
+                          length=1,
+                          mesh=mesh,
+                          config=roe_cfg,
+                          prevent_cse=False,
+                      )[0].astype(jnp.float32)
+                      ** 2
+                  )
+              ),
+              p_roe,
+          )
+      finally:
+        batch_split._custom_vjp_batch_split_pipeline.defvjp(orig_fwd, orig_bwd)  # pylint: disable=protected-access
+      self.assertEqual(roe_res_lens, [6])
+      self.assertIsNone(roe_box["b"].route_res_treedef)
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` + existing parity tests.
+  @pytest.mark.scheduled_only
+  def test_skip_dispatch_remat_when_moe_x_sorted_saved(self):
+    """Saving `moe_x_sorted` skips `dispatch_remat` (10 -> 8 R2As/L), DCEs dummy `xv`, and preserves parity."""
+    common = {
+        "num_moe_layers": 1,
+        "first_num_dense_layers": 0,
+        "shard_mode": "explicit",
+        "param_scan_axis": 1,
+        "ragged_buffer_factor": 2.0,
+        "load_balance_loss_weight": 0.05,
+        "routed_bias": True,
+        "routed_bias_update_rate": 0.01,
+    }
+    ref_cfg = _tiny_dsv3_ragged_cfg(enable_batch_split=False, prefetch_fsdp_weights=False, **common)
+    bs_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=True,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        **common,
+    )
+    policy = jax.checkpoint_policies.save_only_these_names("moe_x_sorted")
+    bundle_box = {}
+    disp_calls = [0]
+    orig_build = batch_split._build_captured_bwd_bundle  # pylint: disable=protected-access
+    orig_eval = batch_split._eval_jaxpr_flat  # pylint: disable=protected-access
+
+    def _build_spy(*a, **kw):
+      b = orig_build(*a, **kw)
+      bundle_box["b"] = b
+      return b
+
+    def _eval_spy(cj, *a):
+      b = bundle_box.get("b")
+      if b is not None and cj is b.dispatch_fwd:
+        disp_calls[0] += 1
+      return orig_eval(cj, *a)
+
+    with (
+        mock.patch.object(batch_split, "_build_captured_bwd_bundle", side_effect=_build_spy),
+        mock.patch.object(batch_split, "_eval_jaxpr_flat", side_effect=_eval_spy),
+    ):
+      self._assert_tiny_homo_parity(ref_cfg, bs_cfg, length=2, remat_policy=policy)
+    bundle = bundle_box["b"]
+    self.assertTrue(bundle.skip_dispatch_remat)
+    self.assertIsNotNone(bundle.x_val_ag_sds)
+    self.assertEqual(disp_calls[0], 0)
+
+    # Confirm 8 R2As/L (16 total for length=2) and that the dummy `xv` broadcast has zero consumers (never in barriers).
+    mesh = maxtext_utils.get_mesh_from_config(bs_cfg)
+    with nn_partitioning.axis_rules(bs_cfg.logical_axis_rules), jax.set_mesh(mesh):
+      gd, params, state = _init_tiny_ragged_stack(bs_cfg, mesh, length=2)
+      x, seg, pos = self._make_tiny_inputs(bs_cfg, mesh)
+
+      def loss_fn(p, x_in):
+        layers = nnx.merge(gd, p, state, copy=True)
+        out = batch_split.apply_layers_with_batch_split(
+            layers,
+            x_in,
+            seg,
+            pos,
+            True,
+            MODEL_MODE_TRAIN,
+            length=2,
+            mesh=mesh,
+            config=bs_cfg,
+            remat_policy=policy,
+            prevent_cse=False,
+        )
+        return jnp.mean(out[0].astype(jnp.float32) ** 2)
+
+      closed = jax.make_jaxpr(jax.value_and_grad(loss_fn, argnums=(0, 1)))(params, x)
+      eqns = list(_iter_jaxpr_eqns(closed))
+      self.assertEqual(sum(1 for e in eqns if e.primitive.name == "ragged_all_to_all"), 16)
+      xv_shape = bundle.x_val_ag_sds.shape
+      read_ids = {id(v) for e in eqns for v in e.invars} | {id(v) for v in closed.jaxpr.outvars}
+      for e in eqns:
+        for sub in jax.extend.core.jaxprs_in_params(e.params):
+          read_ids.update(id(v) for v in sub.outvars)
+      bcast_xv = [
+          e for e in eqns if e.primitive.name == "broadcast_in_dim" and tuple(e.outvars[0].aval.shape) == xv_shape
+      ]
+      for e in bcast_xv:
+        self.assertNotIn(id(e.outvars[0]), read_ids)
+
+    # Nested engine (`post_norm=True`) also skips dispatch_remat cleanly with parity.
+    inhom_box = {}
+    orig_inhom_build = batch_split_inhomogeneous._build_group_bwd_bundle  # pylint: disable=protected-access
+
+    def _inhom_build_spy(*a, **kw):
+      res = orig_inhom_build(*a, **kw)
+      inhom_box["b"] = res[0]
+      return res
+
+    with mock.patch.object(batch_split_inhomogeneous, "_build_group_bwd_bundle", side_effect=_inhom_build_spy):
+      (ref_l, ref_g, _), (bs_l, bs_g, _), _, nested_spy = _run_tiny_ragged_stack(
+          ref_cfg, bs_cfg, length=2, post_norm=True, remat_policy=policy
+      )
+    self.assertEqual(nested_spy.call_count, 1)
+    self.assertTrue(inhom_box["b"].skip_dispatch_remat)
+    np.testing.assert_allclose(bs_l, ref_l, rtol=1e-5, atol=1e-6, equal_nan=False)
+    for r, b in zip(jax.tree_util.tree_leaves(ref_g), jax.tree_util.tree_leaves(bs_g)):
+      np.testing.assert_allclose(np.asarray(b), np.asarray(r), rtol=5e-4, atol=5e-5, equal_nan=False)
+
+    # Unit guard: require `has_x_scale=False` and `experts_acc_subfn` not reading `invars[0]` (incl. nested jaxprs).
+    unused_cj = jax.make_jaxpr(lambda xv, y: y + 1.0)(jnp.zeros((2,)), jnp.zeros((2,)))
+    used_cj = jax.make_jaxpr(jax.jit(jnp.add))(jnp.zeros((2,)), jnp.zeros((2,)))
+    sf_unused = batch_split._RematSubfn(True, None, None, unused_cj, None, ())  # pylint: disable=protected-access
+    sf_used = batch_split._RematSubfn(True, None, None, used_cj, None, ())  # pylint: disable=protected-access
+    sds = jax.ShapeDtypeStruct((2,), jnp.float32)
+    self.assertTrue(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True, has_x_scale=False, x_val_ag_sample=sds, experts_subfn=sf_unused, experts_acc_subfn=None
+        )
+    )
+    self.assertFalse(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True, has_x_scale=False, x_val_ag_sample=sds, experts_subfn=sf_unused, experts_acc_subfn=sf_used
+        )
+    )
+    self.assertFalse(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True, has_x_scale=True, x_val_ag_sample=sds, experts_subfn=sf_unused, experts_acc_subfn=None
+        )
+    )
+    xs_sds = jax.ShapeDtypeStruct((1, 1, 1), jnp.float32)
+    z3 = (jnp.zeros((2,)), jnp.zeros((1, 1, 1)), jnp.zeros((2,)))
+    sf_s_unused = batch_split._RematSubfn(  # pylint: disable=protected-access
+        True, None, None, jax.make_jaxpr(lambda xv, xs, y: y + 1.0)(*z3), None, ()
+    )
+    sf_s_reads_xs = batch_split._RematSubfn(  # pylint: disable=protected-access
+        True, None, None, jax.make_jaxpr(jax.jit(lambda xv, xs, y: y + xs.reshape(-1)[0]))(*z3), None, ()
+    )
+    sf_s_nosave = batch_split._RematSubfn(  # pylint: disable=protected-access
+        False, None, None, sf_s_unused.bwd_jaxpr, None, ()
+    )
+    self.assertTrue(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True,
+            has_x_scale=True,
+            x_val_ag_sample=sds,
+            x_scale_ag_sample=xs_sds,
+            experts_subfn=sf_s_unused,
+            experts_acc_subfn=sf_s_unused,
+        )
+    )
+    self.assertFalse(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True,
+            has_x_scale=True,
+            x_val_ag_sample=sds,
+            x_scale_ag_sample=(xs_sds, xs_sds),
+            experts_subfn=sf_s_unused,
+            experts_acc_subfn=None,
+        )
+    )
+    self.assertFalse(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True,
+            has_x_scale=True,
+            x_val_ag_sample=sds,
+            x_scale_ag_sample=xs_sds,
+            experts_subfn=sf_s_reads_xs,
+            experts_acc_subfn=None,
+        )
+    )
+    self.assertFalse(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True,
+            has_x_scale=True,
+            x_val_ag_sample=sds,
+            x_scale_ag_sample=xs_sds,
+            experts_subfn=sf_s_unused,
+            experts_acc_subfn=sf_s_reads_xs,
+        )
+    )
+    self.assertFalse(
+        batch_split._should_skip_dispatch_remat(  # pylint: disable=protected-access
+            ragged_a2a=True,
+            has_x_scale=True,
+            x_val_ag_sample=sds,
+            x_scale_ag_sample=xs_sds,
+            experts_subfn=sf_s_nosave,
+            experts_acc_subfn=None,
+        )
+    )
+
+  # PR coverage: `batch_split_ragged_test.py::test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  def test_deferred_combine_bwd_dequant_parity(self):
+    """Fixed-scale ragged `combine_bwd` enables `has_deferred_combine_bwd` and matches eager dequant in both engines."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode="explicit",
+        ragged_buffer_factor=-1.0,
+        prefetch_fsdp_weights=False,
+        moe_quantize_combine_bwd_method="fixed,16.0",
+    )
+    orig_cb = batch_split_ragged.combine_bwd
+
+    def _make_cap(orig, is_nested, target_box):
+      def _cap(*a, **kw):
+        ret = orig(*a, **kw)
+        target_box["b"] = ret[0] if is_nested else ret
+        return ret
+
+      return _cap
+
+    for post_norm in (False, True):
+      with self.subTest(post_norm=post_norm):
+        box = {}
+        target_mod = batch_split_inhomogeneous if post_norm else batch_split
+        target_name = "_build_group_bwd_bundle" if post_norm else "_build_captured_bwd_bundle"
+        orig_builder = getattr(target_mod, target_name)
+
+        with mock.patch.object(target_mod, target_name, side_effect=_make_cap(orig_builder, post_norm, box)):
+          _, def_res, _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=post_norm, run_ref=False)
+        self.assertTrue(box["b"].has_deferred_combine_bwd)
+        self.assertEqual(box["b"].combine_bwd.out_avals[0].dtype, jnp.float8_e5m2)
+
+        def _eager_cb(m, g_out, ref, rag, *, defer_dequant=False):
+          del defer_dequant
+          return orig_cb(m, g_out, ref, rag)
+
+        with mock.patch.object(batch_split_ragged, "combine_bwd", side_effect=_eager_cb):
+          _, eager_res, _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=post_norm, run_ref=False)
+        np.testing.assert_allclose(def_res[0], eager_res[0], rtol=1e-5, atol=1e-6, equal_nan=False)
+        for d_g, e_g in zip(jax.tree_util.tree_leaves(def_res[1]), jax.tree_util.tree_leaves(eager_res[1])):
+          np.testing.assert_allclose(np.asarray(d_g), np.asarray(e_g), rtol=1e-5, atol=1e-6, equal_nan=False)
+
+  @staticmethod
+  def _eager_fast_wire_patches():
+    """Returns context managers forcing eager dispatch/combine_bwd dequant and unquantized combine input."""
+    orig_disp = batch_split_ragged.dispatch
+    orig_comb = batch_split_ragged.combine
+    orig_cb = batch_split_ragged.combine_bwd
+
+    def _eager_disp(*a, defer_dequant=False, **kw):
+      del defer_dequant
+      return orig_disp(*a, **kw)
+
+    def _eager_comb(*a, prequantized=False, **kw):
+      del prequantized
+      return orig_comb(*a, **kw)
+
+    def _eager_cb(m, g_out, ref, rag, *, defer_dequant=False):
+      del defer_dequant
+      return orig_cb(m, g_out, ref, rag, defer_dequant=False)
+
+    return (
+        mock.patch.object(batch_split_ragged, "dispatch", side_effect=_eager_disp),
+        mock.patch.object(batch_split_ragged, "combine", side_effect=_eager_comb),
+        mock.patch.object(batch_split_ragged, "combine_bwd", side_effect=_eager_cb),
+        mock.patch.object(batch_split_ragged, "quantize_combine_input", side_effect=lambda m, y, ref: y),
+    )
+
+  def _assert_finite_close(self, got_loss, got_grads, ref_loss, ref_grads, *, rtol: float, atol: float):
+    """Asserts scalar loss and every gradient leaf are finite and match reference without NaNs."""
+    self.assertTrue(np.all(np.isfinite(got_loss)), f"non-finite loss: {got_loss}")
+    np.testing.assert_allclose(got_loss, ref_loss, rtol=rtol, atol=atol, equal_nan=False)
+    for g, r in zip(jax.tree_util.tree_leaves(got_grads), jax.tree_util.tree_leaves(ref_grads)):
+      ga, ra = np.asarray(g), np.asarray(r)
+      self.assertTrue(np.all(np.isfinite(ga)), f"non-finite grad leaf of shape {ga.shape}")
+      np.testing.assert_allclose(ga, ra, rtol=rtol, atol=atol, equal_nan=False)
+
+  @staticmethod
+  def _make_poison_empty(fill_byte: int, recorded: list):
+    """Returns a `jax.lax.empty` mock filling every byte with `fill_byte` and logging `(shape, dtype)`."""
+    uint_for_size = {1: jnp.uint8, 2: jnp.uint16, 4: jnp.uint32, 8: jnp.uint64}
+
+    def _poison(shape, dtype=jnp.float32, **kwargs):
+      dt = jnp.dtype(dtype)
+      recorded.append((tuple(shape), dt))
+      u_dt = uint_for_size[dt.itemsize]
+      pattern = 0
+      for _ in range(dt.itemsize):
+        pattern = (pattern << 8) | fill_byte
+      out_sh = kwargs.get("out_sharding")
+      if out_sh is not None:
+        raw = jnp.full(shape, pattern, dtype=u_dt, out_sharding=out_sh)
+      else:
+        raw = jnp.full(shape, pattern, dtype=u_dt)
+      return jax.lax.bitcast_convert_type(raw, dt)
+
+    return _poison
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` and `test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("homo_explicit", False, "explicit"),
+      ("inhom_explicit", True, "explicit"),
+      ("homo_auto", False, "auto"),
+  )
+  def test_deferred_dispatch_and_prequant_combine_parity(self, post_norm: bool, shard_mode: str):
+    """Fixed-scale ragged dispatch `defer_dequant` and combine pre-quant preserve parity and carry FP8."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode=shard_mode,
+        ragged_buffer_factor=2.0,
+        prefetch_fsdp_weights=False,
+        moe_quantize_dispatch_fwd_method="fixed,8.0",
+        moe_quantize_combine_fwd_method="fixed,8.0",
+        moe_quantize_combine_bwd_method="fixed,16.0",
+        moe_quantize_dispatch_bwd_method="fixed,16.0",
+    )
+    target_mod = batch_split_inhomogeneous if post_norm else batch_split
+    target_name = "_build_group_bwd_bundle" if post_norm else "_build_captured_bwd_bundle"
+    orig_builder = getattr(target_mod, target_name)
+    orig_comb = batch_split_ragged.combine
+    fast_box, eager_box, comb_calls = {}, {}, []
+
+    def _cap(box):
+      def _fn(*a, **kw):
+        ret = orig_builder(*a, **kw)
+        box["b"] = ret[0] if post_norm else ret
+        if post_norm:
+          box["sds"] = ret[1]
+        return ret
+
+      return _fn
+
+    def _comb_spy(m, y_recv, moe_inputs_ref, route_ag, **kw):
+      comb_calls.append((kw.get("prequantized", False), y_recv.dtype))
+      return orig_comb(m, y_recv, moe_inputs_ref, route_ag, **kw)
+
+    with (
+        mock.patch.object(target_mod, target_name, side_effect=_cap(fast_box)),
+        mock.patch.object(batch_split_ragged, "combine", side_effect=_comb_spy),
+    ):
+      _, fast_res, _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=post_norm, run_ref=False)
+
+    b = fast_box["b"]
+    self.assertTrue(b.has_x_scale)
+    self.assertTrue(b.has_deferred_combine_bwd)
+    self.assertEqual(b.dispatch_fwd.out_avals[0].dtype, jnp.float8_e4m3fn)
+    self.assertEqual(b.dispatch_fwd.out_avals[1].dtype, jnp.float32)
+    self.assertEqual(b.dispatch_fwd.out_avals[1].shape[1:], (1, 1))
+    self.assertNotEmpty(comb_calls)
+    for pq, dt in comb_calls:
+      self.assertTrue(pq)
+      self.assertEqual(dt, jnp.float8_e4m3fn)
+    if post_norm:
+      self.assertEqual(fast_box["sds"][0].dtype, jnp.float8_e4m3fn)
+    self.assertGreater(float(np.max(np.abs(np.asarray(fast_res[1][1])))), 0.0)
+
+    p_d, p_c, p_cb, p_q = self._eager_fast_wire_patches()
+    with mock.patch.object(target_mod, target_name, side_effect=_cap(eager_box)), p_d, p_c, p_cb, p_q:
+      _, eager_res, _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=post_norm, run_ref=False)
+    self.assertEqual(len(b.experts_subfn.saved_sds), len(eager_box["b"].experts_subfn.saved_sds))
+    self._assert_finite_close(fast_res[0], fast_res[1], eager_res[0], eager_res[1], rtol=1e-5, atol=1e-6)
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` and `test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  def test_deferred_dispatch_and_prequant_combine_ep4_bf16_pf(self):
+    """EP=4 FSDP=1 bf16/f32 carries FP8 across barriers/scan, uses `empty` on dispatch/comb_bwd, keeps bf16 grads."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        3,
+        first_num_dense_layers=0,
+        num_experts=8,
+        num_experts_per_tok=2,
+        n_routing_groups=2,
+        topk_routing_group=1,
+        ici_data_parallelism=-1,
+        ici_fsdp_parallelism=1,
+        ici_expert_parallelism=4,
+        per_device_batch_size=2,
+        dtype="bfloat16",
+        weight_dtype="float32",
+        shard_mode="explicit",
+        enable_batch_split=True,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        ragged_buffer_factor=2.0,
+        check_vma=False,
+        moe_quantize_dispatch_fwd_method="fixed,8.0",
+        moe_quantize_combine_fwd_method="fixed,8.0",
+        moe_quantize_combine_bwd_method="fixed,16.0",
+        moe_quantize_dispatch_bwd_method="fixed,16.0",
+    )
+    box, comb_calls = {}, []
+    orig_build = batch_split._build_captured_bwd_bundle  # pylint: disable=protected-access
+    orig_comb = batch_split_ragged.combine
+
+    def _b_spy(*a, **kw):
+      res = orig_build(*a, **kw)
+      box["b"] = res
+      return res
+
+    def _c_spy(m, y_recv, moe_inputs_ref, route_ag, **kw):
+      comb_calls.append((kw.get("prequantized", False), y_recv.dtype))
+      return orig_comb(m, y_recv, moe_inputs_ref, route_ag, **kw)
+
+    with (
+        mock.patch.object(batch_split, "_build_captured_bwd_bundle", side_effect=_b_spy),
+        mock.patch.object(batch_split_ragged, "combine", side_effect=_c_spy),
+    ):
+      f_loss, f_grads, _, f_jpr = _run_ep_dedup_stack(cfg, length=3, use_bs=True, trace_jaxpr=True)
+
+    b = box["b"]
+    self.assertTrue(b.has_x_scale)
+    self.assertTrue(b.has_deferred_combine_bwd)
+    self.assertEqual(b.dispatch_fwd.out_avals[0].dtype, jnp.float8_e4m3fn)
+    self.assertNotEmpty(comb_calls)
+    self.assertTrue(all(pq and dt == jnp.float8_e4m3fn for pq, dt in comb_calls))
+
+    eqns = list(_iter_jaxpr_eqns(f_jpr))
+    barrier_f8 = [
+        v
+        for e in eqns
+        if e.primitive.name == "optimization_barrier"
+        for v in e.outvars
+        if v.aval.dtype == jnp.float8_e4m3fn
+    ]
+    self.assertNotEmpty(barrier_f8)
+    scan_f8_carry = []
+    for e in eqns:
+      if e.primitive.name == "scan" and not e.params.get("reverse", False):
+        if "ft_out" in e.params:
+          n_carry = sum(x is None for x in e.params["ft_out"])
+        else:
+          n_carry = e.params["num_carry"]
+        scan_f8_carry.extend(v for v in e.outvars[:n_carry] if v.aval.dtype == jnp.float8_e4m3fn)
+    self.assertNotEmpty(scan_f8_carry)
+    # `dispatch_bwd` takes unquantized bf16 `g_x_val_ag` so STE avoids FP8 underflow on small gradients.
+    xv_shape = b.dispatch_fwd.out_avals[0].shape
+    self.assertTrue(
+        any(a.shape == xv_shape and a.dtype == jnp.bfloat16 for a in b.dispatch_bwd.in_avals),
+        f"Expected bf16 g_x_val_ag of shape {xv_shape} in dispatch_bwd.in_avals",
+    )
+    # Unpatched dispatch (fwd & remat) and combine_bwd receive buffers are allocated via `empty`, not zero-broadcast.
+    for cj in (b.dispatch_fwd, b.combine_bwd):
+      cj_eqns = list(_iter_jaxpr_eqns(cj))
+      producer = {id(v): e.primitive.name for e in cj_eqns for v in e.outvars}
+      r2a_bufs = [e.invars[1] for e in cj_eqns if e.primitive.name == "ragged_all_to_all"]
+      self.assertNotEmpty(r2a_bufs)
+      for buf in r2a_bufs:
+        self.assertEqual(producer.get(id(buf)), "empty")
+    all_producers = {id(v): e.primitive.name for e in eqns for v in e.outvars}
+    empty_r2a = sum(
+        1 for e in eqns if e.primitive.name == "ragged_all_to_all" and all_producers.get(id(e.invars[1])) == "empty"
+    )
+    self.assertGreaterEqual(empty_r2a, 3)
+    self.assertGreater(float(np.max(np.abs(np.asarray(f_grads[1])))), 0.0)
+
+    p_d, p_c, p_cb, p_q = self._eager_fast_wire_patches()
+    with p_d, p_c, p_cb, p_q:
+      e_loss, e_grads, _, _ = _run_ep_dedup_stack(cfg, length=3, use_bs=True, trace_jaxpr=False)
+    self._assert_finite_close(f_loss, f_grads, e_loss, e_grads, rtol=1e-4, atol=1e-4)
+
+  # PR coverage: `batch_split_ragged_test.py::test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(("homo", False), ("inhom", True))
+  def test_skip_dispatch_remat_with_deferred_dispatch_dequant(self, post_norm: bool):
+    """Saving `moe_x_sorted` still skips `dispatch_remat` with `has_x_scale=True` and DCEs dummy `xv`/`xs`."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode="explicit",
+        ragged_buffer_factor=2.0,
+        prefetch_fsdp_weights=False,
+        moe_quantize_dispatch_fwd_method="fixed,8.0",
+        moe_quantize_combine_fwd_method="fixed,8.0",
+        moe_quantize_combine_bwd_method="fixed,16.0",
+    )
+    policy = jax.checkpoint_policies.save_only_these_names("moe_x_sorted")
+    target_mod = batch_split_inhomogeneous if post_norm else batch_split
+    target_name = "_build_group_bwd_bundle" if post_norm else "_build_captured_bwd_bundle"
+    orig_builder = getattr(target_mod, target_name)
+    orig_eval = batch_split._eval_jaxpr_flat  # pylint: disable=protected-access
+    box, eager_box, disp_calls = {}, {}, [0]
+
+    def _cap(dst):
+      def _fn(*a, **kw):
+        ret = orig_builder(*a, **kw)
+        dst["b"] = ret[0] if post_norm else ret
+        return ret
+
+      return _fn
+
+    def _eval_spy(cj, *a):
+      b = box.get("b")
+      if b is not None and cj is b.dispatch_fwd:
+        disp_calls[0] += 1
+      return orig_eval(cj, *a)
+
+    with (
+        mock.patch.object(target_mod, target_name, side_effect=_cap(box)),
+        mock.patch.object(batch_split, "_eval_jaxpr_flat", side_effect=_eval_spy),
+    ):
+      _, fast_res, _, _ = _run_tiny_ragged_stack(
+          cfg, cfg, length=2, post_norm=post_norm, remat_policy=policy, run_ref=False
+      )
+
+    b = box["b"]
+    self.assertTrue(b.has_x_scale)
+    self.assertTrue(b.skip_dispatch_remat)
+    self.assertEqual(b.x_val_ag_sds.dtype, jnp.float8_e4m3fn)
+    self.assertEqual(b.x_scale_ag_sds.dtype, jnp.float32)
+    self.assertEqual(disp_calls[0], 0)
+
+    p_d, p_c, p_cb, p_q = self._eager_fast_wire_patches()
+    with mock.patch.object(target_mod, target_name, side_effect=_cap(eager_box)), p_d, p_c, p_cb, p_q:
+      _, eager_res, _, _ = _run_tiny_ragged_stack(
+          cfg, cfg, length=2, post_norm=post_norm, remat_policy=policy, run_ref=False
+      )
+    self.assertEqual(len(b.experts_subfn.saved_sds), len(eager_box["b"].experts_subfn.saved_sds))
+    self._assert_finite_close(fast_res[0], fast_res[1], eager_res[0], eager_res[1], rtol=1e-5, atol=1e-6)
+
+    if not post_norm:
+      mesh = maxtext_utils.get_mesh_from_config(cfg)
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+        gd, params, state = _init_tiny_ragged_stack(cfg, mesh, length=2)
+        x, seg, pos = self._make_tiny_inputs(cfg, mesh)
+
+        def loss_fn(p, x_in):
+          layers = nnx.merge(gd, p, state, copy=True)
+          out = batch_split.apply_layers_with_batch_split(
+              layers,
+              x_in,
+              seg,
+              pos,
+              True,
+              MODEL_MODE_TRAIN,
+              length=2,
+              mesh=mesh,
+              config=cfg,
+              remat_policy=policy,
+              prevent_cse=False,
+          )
+          return jnp.mean(out[0].astype(jnp.float32) ** 2)
+
+        closed = jax.make_jaxpr(jax.value_and_grad(loss_fn, argnums=(0, 1)))(params, x)
+        eqns = list(_iter_jaxpr_eqns(closed))
+        self.assertEqual(sum(1 for e in eqns if e.primitive.name == "ragged_all_to_all"), 16)
+        read_ids = {id(v) for e in eqns for v in e.invars} | {id(v) for v in closed.jaxpr.outvars}
+        for e in eqns:
+          for sub in jax.extend.core.jaxprs_in_params(e.params):
+            read_ids.update(id(v) for v in sub.outvars)
+        for sds in (b.x_val_ag_sds, b.x_scale_ag_sds):
+          zero_bcasts = [
+              e
+              for e in eqns
+              if e.primitive.name == "broadcast_in_dim"
+              and tuple(e.outvars[0].aval.shape) == sds.shape
+              and e.outvars[0].aval.dtype == sds.dtype
+              and isinstance(e.invars[0], jax.extend.core.Literal)
+              and float(e.invars[0].val) == 0.0
+          ]
+          unread = [e for e in zero_bcasts if id(e.outvars[0]) not in read_ids]
+          # 2 layers x 2 microbatches = 4 synthesized dummy dispatch inputs, all unread (DCE'd).
+          self.assertLen(unread, 4, f"Expected 4 unread dummy zero broadcasts for {sds}, got {len(unread)}")
+          if sds is b.x_val_ag_sds:
+            self.assertLen(zero_bcasts, 4)
+          else:
+            # Any remaining `(T, 1, 1)` zero broadcast is the zero `g_xs` cotangent discarded after `_phase_barrier`.
+            for vid in (id(e.outvars[0]) for e in zero_bcasts if id(e.outvars[0]) in read_ids):
+              consumers = [c for c in eqns if any(id(v) == vid for v in c.invars)]
+              self.assertTrue(all(c.primitive.name == "optimization_barrier" for c in consumers))
+              barrier_outs = [ov for c in consumers for iv, ov in zip(c.invars, c.outvars) if id(iv) == vid]
+              self.assertTrue(all(id(ov) not in read_ids for ov in barrier_outs), barrier_outs)
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` and `test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(("homo_ep4_bf16_pf", False), ("inhom_explicit", True))
+  def test_fast_wire_nan_poisoned_empty_e2e(self, post_norm: bool):
+    """Poisoning `jax.lax.empty` with `0xFF`/`0x7F` matches `0x00` bit-for-bit end-to-end."""
+    if not post_norm:
+      cfg = _tiny_dsv3_ragged_cfg(
+          2,
+          first_num_dense_layers=0,
+          num_experts=8,
+          num_experts_per_tok=2,
+          n_routing_groups=2,
+          topk_routing_group=1,
+          ici_data_parallelism=-1,
+          ici_fsdp_parallelism=1,
+          ici_expert_parallelism=4,
+          per_device_batch_size=2,
+          dtype="bfloat16",
+          weight_dtype="float32",
+          shard_mode="explicit",
+          enable_batch_split=True,
+          prefetch_fsdp_weights=True,
+          prefetch_fsdp_defer_grad_reduce_scatter=True,
+          ragged_buffer_factor=2.0,
+          check_vma=False,
+          moe_quantize_dispatch_fwd_method="fixed,8.0",
+          moe_quantize_combine_fwd_method="fixed,8.0",
+          moe_quantize_combine_bwd_method="fixed,16.0",
+          moe_quantize_dispatch_bwd_method="fixed,16.0",
+      )
+    else:
+      cfg = _tiny_dsv3_ragged_cfg(
+          1,
+          enable_batch_split=True,
+          shard_mode="explicit",
+          ragged_buffer_factor=2.0,
+          prefetch_fsdp_weights=False,
+          moe_quantize_dispatch_fwd_method="fixed,8.0",
+          moe_quantize_combine_fwd_method="fixed,8.0",
+          moe_quantize_combine_bwd_method="fixed,16.0",
+          moe_quantize_dispatch_bwd_method="fixed,16.0",
+      )
+
+    def _run_with_byte(fill_byte: int):
+      rec = []
+      with mock.patch.object(jax.lax, "empty", side_effect=self._make_poison_empty(fill_byte, rec)):
+        if not post_norm:
+          loss, grads, _, _ = _run_ep_dedup_stack(cfg, length=2, use_bs=True, trace_jaxpr=False)
+        else:
+          _, (loss, grads, _), _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=True, run_ref=False)
+      return loss, grads, rec
+
+    ref_l, ref_g, ref_rec = _run_with_byte(0x00)
+    self.assertGreaterEqual(len(ref_rec), 3)
+    self.assertTrue(any(dt == jnp.float8_e5m2 for _, dt in ref_rec))
+    self.assertTrue(any(dt in (jnp.float8_e4m3fn, jnp.uint8, jnp.uint16) for _, dt in ref_rec))
+    self.assertGreater(float(np.max(np.abs(np.asarray(ref_g[1])))), 0.0)
+
+    for fill_byte in (0xFF, 0x7F):
+      got_l, got_g, got_rec = _run_with_byte(fill_byte)
+      self.assertEqual(len(got_rec), len(ref_rec))
+      self._assert_finite_close(got_l, got_g, ref_l, ref_g, rtol=0.0, atol=0.0)
+
+  # PR coverage: `batch_split_ragged_test.py` fast-wire primitive tests + existing parity tests.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(("rowwise", 2, "rowwise", "rowwise"), ("ep1", 1, "fixed,8.0", "fixed,16.0"))
+  def test_fast_wire_rowwise_and_ep1_noop(self, ep: int, fwd_m: str, bwd_m: str):
+    """`rowwise` and `ep=1` keep `has_x_scale=False` and unquantized `combine` input, matching eager."""
+    cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode="explicit",
+        ici_data_parallelism=-1,
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=ep,
+        ragged_buffer_factor=2.0 if ep > 1 else -1.0,
+        prefetch_fsdp_weights=False,
+        moe_quantize_dispatch_fwd_method=fwd_m,
+        moe_quantize_combine_fwd_method=fwd_m,
+        moe_quantize_combine_bwd_method=bwd_m,
+        moe_quantize_dispatch_bwd_method=bwd_m,
+    )
+    box, comb_dtypes = {}, []
+    orig_build = batch_split._build_captured_bwd_bundle  # pylint: disable=protected-access
+    orig_comb = batch_split_ragged.combine
+
+    def _cap(*a, **kw):
+      res = orig_build(*a, **kw)
+      box["b"] = res
+      return res
+
+    def _c_spy(m, y_recv, moe_inputs_ref, route_ag, **kw):
+      self.assertTrue(kw.get("prequantized", False))
+      comb_dtypes.append(y_recv.dtype)
+      return orig_comb(m, y_recv, moe_inputs_ref, route_ag, **kw)
+
+    with (
+        mock.patch.object(batch_split, "_build_captured_bwd_bundle", side_effect=_cap),
+        mock.patch.object(batch_split_ragged, "combine", side_effect=_c_spy),
+    ):
+      _, fast_res, _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=False, run_ref=False)
+
+    self.assertFalse(box["b"].has_x_scale)
+    self.assertFalse(box["b"].has_deferred_combine_bwd)
+    self.assertNotEmpty(comb_dtypes)
+    self.assertTrue(all(dt == jnp.float32 for dt in comb_dtypes), comb_dtypes)
+
+    p_d, p_c, p_cb, p_q = self._eager_fast_wire_patches()
+    with p_d, p_c, p_cb, p_q:
+      _, eager_res, _, _ = _run_tiny_ragged_stack(cfg, cfg, length=2, post_norm=False, run_ref=False)
+    self._assert_finite_close(fast_res[0], fast_res[1], eager_res[0], eager_res[1], rtol=1e-5, atol=1e-6)
+
+  # PR coverage: `fsdp_prefetch_test.py::test_with_memory_kind_avoids_replicated_constraint_on_auto_and_mixed_meshes`.
+  @pytest.mark.scheduled_only
+  def test_offload_layer_inputs_gated_on_custom_remat_policy(self):
+    """`decoder_layer_input='offload'` applies only for `remat_policy='custom'` (or omitted on test stubs)."""
+    fn = batch_split._should_offload_layer_inputs  # pylint: disable=protected-access
+    self.assertTrue(fn(types.SimpleNamespace(decoder_layer_input="offload", remat_policy="custom")))
+    self.assertTrue(fn(types.SimpleNamespace(decoder_layer_input="offload")))
+    self.assertFalse(fn(types.SimpleNamespace(decoder_layer_input="offload", remat_policy="full")))
+    self.assertFalse(fn(types.SimpleNamespace(decoder_layer_input="offload", remat_policy=None)))
+    self.assertFalse(fn(types.SimpleNamespace(decoder_layer_input="device", remat_policy="custom")))
+
+    cfg = _tiny_dsv3_ragged_cfg(
+        1, enable_batch_split=True, shard_mode="explicit", remat_policy="full", decoder_layer_input="offload"
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      for post_norm in (False, True):
+        gd, params, state = _init_tiny_ragged_stack(cfg, mesh, length=1, post_norm=post_norm)
+        x, seg, pos = self._make_tiny_inputs(cfg, mesh)
+
+        def _eval_fn(p, _gd=gd, _state=state, _x=x, _seg=seg, _pos=pos):
+          return batch_split.apply_layers_with_batch_split(
+              nnx.merge(_gd, p, _state, copy=True),
+              _x,
+              _seg,
+              _pos,
+              True,
+              MODEL_MODE_TRAIN,
+              length=1,
+              mesh=mesh,
+              config=cfg,
+          )[0]
+
+        with (
+            mock.patch.object(
+                batch_split,
+                "_custom_vjp_batch_split_pipeline",
+                wraps=batch_split._custom_vjp_batch_split_pipeline,  # pylint: disable=protected-access
+            ) as h_spy,
+            mock.patch.object(
+                batch_split_inhomogeneous,
+                "_custom_vjp_nested_batch_split",
+                wraps=batch_split_inhomogeneous._custom_vjp_nested_batch_split,  # pylint: disable=protected-access
+            ) as n_spy,
+        ):
+          jax.eval_shape(_eval_fn, params)
+        if post_norm:
+          self.assertFalse(any(c.offload_layer_inputs for c in n_spy.call_args.args[10]))
+        else:
+          self.assertFalse(h_spy.call_args.args[10].offload_layer_inputs)
+
+      # With `remat_policy='custom'`, offload engages and traces cleanly through `offload_mid` (length=6) and nested.
+      off_cfg = _tiny_dsv3_ragged_cfg(
+          1, enable_batch_split=True, shard_mode="explicit", remat_policy="custom", decoder_layer_input="offload"
+      )
+      for post_norm, n_layers in ((False, 6), (True, 2)):
+        gd_o, p_o, s_o = _init_tiny_ragged_stack(off_cfg, mesh, length=n_layers, post_norm=post_norm)
+        x_o, seg_o, pos_o = self._make_tiny_inputs(off_cfg, mesh)
+
+        def _off_loss(p, _gd=gd_o, _s=s_o, _x=x_o, _seg=seg_o, _pos=pos_o, _n=n_layers):
+          out = batch_split.apply_layers_with_batch_split(
+              nnx.merge(_gd, p, _s, copy=True),
+              _x,
+              _seg,
+              _pos,
+              True,
+              MODEL_MODE_TRAIN,
+              length=_n,
+              mesh=mesh,
+              config=off_cfg,
+              prevent_cse=False,
+          )
+          return jnp.mean(out[0].astype(jnp.float32) ** 2)
+
+        with (
+            mock.patch.object(
+                batch_split,
+                "_custom_vjp_batch_split_pipeline",
+                wraps=batch_split._custom_vjp_batch_split_pipeline,  # pylint: disable=protected-access
+            ) as h_spy,
+            mock.patch.object(
+                batch_split_inhomogeneous,
+                "_custom_vjp_nested_batch_split",
+                wraps=batch_split_inhomogeneous._custom_vjp_nested_batch_split,  # pylint: disable=protected-access
+            ) as n_spy,
+        ):
+          jax.eval_shape(jax.value_and_grad(_off_loss), p_o)
+        if post_norm:
+          self.assertTrue(all(c.offload_layer_inputs for c in n_spy.call_args.args[10]))
+        else:
+          self.assertTrue(h_spy.call_args.args[10].offload_layer_inputs)
+
+  # PR coverage: `fsdp_prefetch_test.py::test_is_tpu_mesh`.
+  @pytest.mark.scheduled_only
+  def test_layout_pins_and_sc_padding_gated_on_tpu_mesh(self):
+    """TPU layout pins and SparseCore minor-dim padding are skipped when `is_tpu_mesh` is False."""
+    cfg = _tiny_dsv3_ragged_cfg(1, shard_mode="explicit")
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    P = jax.sharding.PartitionSpec  # pylint: disable=invalid-name
+    active_batch = tuple(ax for ax in ("data", "fsdp", "expert") if mesh.shape.get(ax, 1) > 1)
+    unred = jax.sharding.NamedSharding(mesh, P(None, None, unreduced=frozenset(active_batch)))
+    g_fsdp = jax.ShapeDtypeStruct((16, 100), jnp.bfloat16, sharding=unred)
+    for is_tpu in (False, True):
+      with (
+          jax.set_mesh(mesh),
+          mock.patch.object(fsdp_prefetch, "is_tpu_mesh", return_value=is_tpu),
+          mock.patch.object(
+              fsdp_prefetch, "_pin_scatter_dim_major", wraps=fsdp_prefetch._pin_scatter_dim_major  # pylint: disable=protected-access
+          ) as pin_spy,
+          mock.patch.object(
+              fsdp_prefetch, "_sc_rs_padded_minor_size", wraps=fsdp_prefetch._sc_rs_padded_minor_size  # pylint: disable=protected-access
+          ) as pad_spy,
+      ):
+        jax.eval_shape(
+            lambda g: batch_split._batch_split_fsdp_reduce_scatter(  # pylint: disable=protected-access
+                g, mesh, P("fsdp", None), P(None, None), pad_minor=True, sparse_core_id=None
+            ),
+            g_fsdp,
+        )
+      self.assertEqual(pin_spy.called, is_tpu)
+      self.assertEqual(pad_spy.called, is_tpu)
+
+    bs_cfg = _tiny_dsv3_ragged_cfg(
+        1,
+        enable_batch_split=True,
+        shard_mode="explicit",
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=False,
+    )
+    with nn_partitioning.axis_rules(bs_cfg.logical_axis_rules), jax.set_mesh(mesh):
+      for post_norm in (False, True):
+        gd, params, state = _init_tiny_ragged_stack(bs_cfg, mesh, length=1, post_norm=post_norm)
+        x, seg, pos = self._make_tiny_inputs(bs_cfg, mesh)
+
+        def _pin_loss(p, _gd=gd, _state=state, _x=x, _seg=seg, _pos=pos):
+          out = batch_split.apply_layers_with_batch_split(
+              nnx.merge(_gd, p, _state, copy=True),
+              _x,
+              _seg,
+              _pos,
+              True,
+              MODEL_MODE_TRAIN,
+              length=1,
+              mesh=mesh,
+              config=bs_cfg,
+              prevent_cse=False,
+          )
+          return jnp.mean(out[0].astype(jnp.float32) ** 2)
+
+        for is_tpu in (False, True):
+          with (
+              mock.patch.object(fsdp_prefetch, "is_tpu_mesh", return_value=is_tpu),
+              mock.patch.object(fsdp_prefetch, "_register_overlap_transform"),
+              mock.patch.object(
+                  fsdp_prefetch, "_needs_minor_dim_layout_pin", wraps=fsdp_prefetch._needs_minor_dim_layout_pin  # pylint: disable=protected-access
+              ) as minor_spy,
+              mock.patch.object(
+                  fsdp_prefetch, "_pin_scatter_dim_major", wraps=fsdp_prefetch._pin_scatter_dim_major  # pylint: disable=protected-access
+              ) as pin_spy,
+          ):
+            jax.eval_shape(jax.value_and_grad(_pin_loss), params)
+          self.assertEqual(minor_spy.called, is_tpu)
+          self.assertEqual(pin_spy.called, is_tpu)
 
   @classmethod
   def tearDownClass(cls):
@@ -1354,6 +2497,842 @@ class RaggedInhomogeneousParityTest(parameterized.TestCase):
     self.assertEqual((bs_loss_aval.shape, bs_loss_aval.dtype), (ref_loss_aval.shape, ref_loss_aval.dtype))
     for r, b in zip(jax.tree_util.tree_leaves(ref_grad_avals), jax.tree_util.tree_leaves(bs_grad_avals)):
       self.assertEqual((b.shape, b.dtype), (r.shape, r.dtype))
+
+  # PR coverage: `test_ragged_nested_engine_explicit_dropless_prefetch_mlp_bias_parity`.
+  @pytest.mark.scheduled_only
+  def test_ragged_nested_multi_group_sizes_3_1_residual_parity(self):
+    """Multi-group `sizes=(3, 1)`, `length=2` exercises n==1, entry, mid_bwd, exit, and B4/B1 ordering."""
+    common = {
+        "num_moe_layers": 1,
+        "first_num_dense_layers": 0,
+        "shard_mode": "explicit",
+        "ragged_buffer_factor": 2.0,
+        "load_balance_loss_weight": 0.05,
+        "routed_bias": True,
+        "routed_bias_update_rate": 0.01,
+    }
+    ref_cfg = _tiny_dsv3_ragged_cfg(enable_batch_split=False, prefetch_fsdp_weights=False, **common)
+    bs_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=True,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        **common,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(ref_cfg)
+    length = 2
+
+    class _TwoGroupBlock(nnx.Module):
+      """Lightweight hybrid block grouping into `sizes=(3, 1)` (3 scanned local + 1 global `post_norm=True`)."""
+
+      def __init__(self, cfg, *, rngs: nnx.Rngs):
+        self.config = cfg
+        self.num_local = 3
+        self.num_global = 1
+        self.local_layers = nnx_scan.create_scanned_layers(
+            lambda r: _TinyRaggedMoELayer(cfg, mesh, rngs=r, post_norm=False),
+            length=3,
+            param_scan_axis=cfg.param_scan_axis,
+            metadata_axis_name="local_layers",
+            rngs=rngs,
+        )
+        self.global_layer = _TinyRaggedMoELayer(cfg, mesh, rngs=rngs, post_norm=True)
+
+      def __call__(self, inputs, decoder_segment_ids, decoder_positions, deterministic, model_mode):
+        sub_args = (decoder_segment_ids, decoder_positions, deterministic, model_mode)
+        y = nnx_scan.apply_scanned_layers(
+            self.local_layers,
+            inputs,
+            length=3,
+            param_scan_axis=self.config.param_scan_axis,
+            apply_fn=lambda lyr, carry: lyr(carry, *sub_args)[0],
+            remat=True,
+        )
+        y, _ = self.global_layer(y, *sub_args)
+        return y, None
+
+    with nn_partitioning.axis_rules(ref_cfg.logical_axis_rules), jax.set_mesh(mesh):
+
+      def _make_abs(cfg):
+        st = nnx_scan.create_scanned_layers(
+            lambda r: _TwoGroupBlock(cfg, rngs=r),
+            length=length,
+            param_scan_axis=cfg.param_scan_axis,
+            metadata_axis_name="layers",
+            rngs=nnx.Rngs(params=0),
+        )
+        nnx.pop(st, nnx.RngState, nnx.RngCount)
+        return st
+
+      abs_ref = nnx.eval_shape(lambda: _make_abs(ref_cfg))
+      gd_ref, abs_p, abs_s = nnx.split(abs_ref, nnx.Param, ...)
+      gd_bs = nnx.split(nnx.eval_shape(lambda: _make_abs(bs_cfg)), nnx.Param, ...)[0]
+      rng = np.random.default_rng(23)
+      p_sh = sharding.nnx_construct_named_sharding(abs_p, mesh)
+      s_sh = sharding.nnx_construct_named_sharding(abs_s, mesh)
+      params = jax.tree.map(
+          lambda l, sh: (
+              jax.device_put(
+                  jnp.asarray(rng.normal(0.0, 0.1, size=l.shape), dtype=l.dtype)
+                  if jnp.issubdtype(l.dtype, jnp.floating)
+                  else jnp.zeros(l.shape, dtype=l.dtype),
+                  sh,
+              )
+              if hasattr(l, "shape")
+              else l
+          ),
+          abs_p,
+          p_sh,
+      )
+      state = jax.tree.map(
+          lambda l, sh: jax.device_put(jnp.zeros(l.shape, dtype=l.dtype), sh) if hasattr(l, "shape") else l, abs_s, s_sh
+      )
+      batch, seq_len = ref_cfg.global_batch_size_to_train_on, ref_cfg.max_target_length
+      act_sh = jax.sharding.NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(
+              ("activation_batch", "activation_length", "activation_embed"), mesh, rules=ref_cfg.logical_axis_rules
+          ),
+      )
+      tok_sh = jax.sharding.NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(
+              ("activation_batch", "activation_length"), mesh, rules=ref_cfg.logical_axis_rules
+          ),
+      )
+      x = jax.device_put(
+          jnp.asarray(np.random.default_rng(11).normal(0.0, 1.0, size=(batch, seq_len, ref_cfg.emb_dim)), jnp.float32),
+          act_sh,
+      )
+      seg = jax.device_put(jnp.full((batch, seq_len), DECODING_ACTIVE_SEQUENCE_INDICATOR, dtype=jnp.int32), tok_sh)
+      pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None], (batch, seq_len)), tok_sh)
+      l_args = (seg, pos, True, MODEL_MODE_TRAIN)
+
+      def _run(gd, cfg, use_bs: bool):
+        def loss_fn(p, x_in):
+          layers = nnx.merge(gd, p, state, copy=True)
+          if use_bs:
+            stages_info = batch_split_inhomogeneous.sublayer_stages(layers, config=cfg)
+            self.assertIsNotNone(stages_info)
+            out = batch_split_inhomogeneous.apply_layers_with_batch_split(
+                layers, stages_info, x_in, *l_args, length=length, mesh=mesh, config=cfg, prevent_cse=False
+            )
+            self.assertIsNotNone(out)
+            y = out[0]
+          else:
+            y = nnx_scan.apply_scanned_layers(
+                layers,
+                x_in,
+                length=length,
+                param_scan_axis=cfg.param_scan_axis,
+                apply_fn=lambda lyr, carry: lyr(carry, *l_args)[0],
+                remat=True,
+            )
+          inter = nnx.pop(layers, nnx.Intermediate)
+          inter_d = inter.to_pure_dict() if len(inter) > 0 else {}
+          loss = jnp.mean(y.astype(jnp.float32) ** 2)
+          lb_vals = bsit._find_by_suffix(inter_d, "moe_lb_loss")  # pylint: disable=protected-access
+          if lb_vals:
+            loss = loss + jnp.mean(
+                jnp.concatenate([jnp.ravel(jnp.asarray(v[0] if isinstance(v, tuple) else v)) for v in lb_vals])
+            )
+          return loss
+
+        return jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))(params, x)
+
+      ref_loss, ref_grads = _run(gd_ref, ref_cfg, use_bs=False)
+      call_order = []
+      cb_jaxprs = set()
+      df_jaxprs = set()
+      orig_b = batch_split_inhomogeneous._build_group_bwd_bundle  # pylint: disable=protected-access
+      orig_e = batch_split._eval_jaxpr_flat  # pylint: disable=protected-access
+
+      def _b_spy(*a, **kw):
+        ret = orig_b(*a, **kw)
+        cb_jaxprs.add(id(ret[0].combine_bwd))
+        df_jaxprs.add(id(ret[0].dispatch_fwd))
+        return ret
+
+      def _e_spy(cj, *a):
+        if id(cj) in cb_jaxprs:
+          call_order.append("combine_bwd")
+        elif id(cj) in df_jaxprs:
+          call_order.append("dispatch_fwd")
+        return orig_e(cj, *a)
+
+      with (
+          mock.patch.object(batch_split_inhomogeneous, "_build_group_bwd_bundle", side_effect=_b_spy),
+          mock.patch.object(batch_split, "_eval_jaxpr_flat", side_effect=_e_spy),
+          mock.patch.object(
+              batch_split_inhomogeneous,
+              "_custom_vjp_nested_batch_split",
+              wraps=batch_split_inhomogeneous._custom_vjp_nested_batch_split,  # pylint: disable=protected-access
+          ) as nested_spy,
+      ):
+        bs_loss, bs_grads = _run(gd_bs, bs_cfg, use_bs=True)
+
+      self.assertEqual(nested_spy.call_count, 1)
+      self.assertEqual(nested_spy.call_args.args[11], (3, 1))
+      self.assertEqual(nested_spy.call_args.args[9], 2)
+      self.assertNotEmpty(call_order)
+      self.assertEqual(call_order, ["combine_bwd", "dispatch_fwd"] * (len(call_order) // 2))
+      self.assertTrue(np.isfinite(np.asarray(bs_loss)))
+      np.testing.assert_allclose(np.asarray(bs_loss), np.asarray(ref_loss), rtol=1e-5, atol=1e-6, equal_nan=False)
+      for r, b in zip(jax.tree_util.tree_leaves(ref_grads), jax.tree_util.tree_leaves(bs_grads)):
+        self.assertTrue(np.all(np.isfinite(np.asarray(b))))
+        np.testing.assert_allclose(np.asarray(b), np.asarray(r), rtol=1e-3, atol=1e-4, equal_nan=False)
+
+  @classmethod
+  def tearDownClass(cls):
+    jax.clear_caches()
+    super().tearDownClass()
+
+
+class _TinyEpDedupMoELayer(nnx.Module):
+  """Lightweight scanned MoE layer with `embed_attn`/`embed` projections, an fp32 projection, norm, and `RoutedMoE`."""
+
+  def __init__(self, cfg, mesh, *, rngs: nnx.Rngs):
+    self.config = cfg
+    self.mesh = mesh
+    self.norm = normalizations.RMSNorm(
+        num_features=cfg.emb_dim,
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        shard_mode=cfg.shard_mode,
+        kernel_axes=("norm",),
+        rngs=rngs,
+    )
+    self.pre_proj = linears.DenseGeneral(
+        in_features_shape=cfg.emb_dim,
+        out_features_shape=cfg.emb_dim // 2,
+        axis=-1,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed_attn", "q_lora_up_proj"),
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        shard_mode=cfg.shard_mode,
+        rngs=rngs,
+    )
+    self.post_proj = linears.DenseGeneral(
+        in_features_shape=cfg.emb_dim // 2,
+        out_features_shape=cfg.emb_dim,
+        axis=-1,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("q_lora_up_proj", "embed_attn"),
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        shard_mode=cfg.shard_mode,
+        rngs=rngs,
+    )
+    # Deliberately stays float32 (mirrors FP32-only projections such as MLA indexer weights_proj).
+    self.fp32_proj = linears.DenseGeneral(
+        in_features_shape=cfg.emb_dim,
+        out_features_shape=4,
+        axis=-1,
+        kernel_init=nd_dense_init(0.5, "fan_in", "truncated_normal"),
+        kernel_axes=("embed_attn", None),
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        shard_mode=cfg.shard_mode,
+        rngs=rngs,
+    )
+    self.shared_up = linears.DenseGeneral(
+        in_features_shape=cfg.emb_dim,
+        out_features_shape=12,
+        axis=-1,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed", "mlp"),
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        shard_mode=cfg.shard_mode,
+        rngs=rngs,
+    )
+    self.shared_down = linears.DenseGeneral(
+        in_features_shape=12,
+        out_features_shape=cfg.emb_dim,
+        axis=-1,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("mlp", "embed"),
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        shard_mode=cfg.shard_mode,
+        rngs=rngs,
+    )
+    self.moe = moe.RoutedMoE(
+        config=cfg,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        mesh=mesh,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed_router", None),
+        intermediate_dim=cfg.moe_mlp_dim,
+        rngs=rngs,
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+    )
+
+  def __call__(self, inputs, decoder_segment_ids, decoder_positions, deterministic, model_mode):
+    del decoder_segment_ids, decoder_positions, deterministic
+    act_sh = (
+        sharding.create_sharding(self.mesh, ("activation_batch", "activation_length", "activation_embed"))
+        if self.config.shard_mode == ShardMode.EXPLICIT
+        else None
+    )
+    normed = self.norm(inputs)
+    h = inputs + self.post_proj(jax.nn.silu(self.pre_proj(normed)), out_sharding=act_sh)
+    fp32_gate = jnp.mean(self.fp32_proj(normed), axis=-1, keepdims=True).astype(h.dtype)
+    h = h + 0.1 * fp32_gate
+    shared = self.shared_down(jax.nn.silu(self.shared_up(h)), out_sharding=act_sh)
+    routed, lb_loss, bias_updates = self.moe(h, model_mode=model_mode)
+    if lb_loss is not None:
+      self.sow(nnx.Intermediate, "moe_lb_loss", lb_loss)
+    if bias_updates is not None:
+      self.sow(nnx.Intermediate, "moe_bias_updates", bias_updates)
+    return h + (routed + shared), None
+
+
+def _run_ep_dedup_stack(cfg, *, length: int, use_bs: bool, trace_jaxpr: bool = False):
+  """Runs a scanned `_TinyEpDedupMoELayer` stack and returns `(loss, grads, ctx, jaxpr)`."""
+  mesh = maxtext_utils.get_mesh_from_config(cfg)
+  captured = {}
+  orig_pipe = batch_split._custom_vjp_batch_split_pipeline  # pylint: disable=protected-access
+
+  def _spy(*a, **kw):
+    captured["ctx"] = a[10]
+    return orig_pipe(*a, **kw)
+
+  with (
+      nn_partitioning.axis_rules(cfg.logical_axis_rules),
+      jax.set_mesh(mesh),
+      mock.patch.object(batch_split, "_custom_vjp_batch_split_pipeline", side_effect=_spy),
+  ):
+
+    def _make():
+      stack = nnx_scan.create_scanned_layers(
+          lambda r: _TinyEpDedupMoELayer(cfg, mesh, rngs=r),
+          length=length,
+          param_scan_axis=cfg.param_scan_axis,
+          metadata_axis_name="moe_layers",
+          rngs=nnx.Rngs(params=0),
+      )
+      nnx.pop(stack, nnx.RngState, nnx.RngCount)
+      return stack
+
+    abs_stack = nnx.eval_shape(_make)
+    gd, abs_params, abs_state = nnx.split(abs_stack, nnx.Param, ...)
+    rng = np.random.default_rng(29)
+    p_sh = sharding.nnx_construct_named_sharding(abs_params, mesh)
+    s_sh = sharding.nnx_construct_named_sharding(abs_state, mesh)
+    params = jax.tree.map(
+        lambda a, s: jax.device_put(jnp.asarray(rng.normal(0.0, 0.12, size=a.shape), dtype=a.dtype), s)
+        if hasattr(a, "shape")
+        else a,
+        abs_params,
+        p_sh,
+    )
+    state = jax.tree.map(
+        lambda a, s: jax.device_put(jnp.zeros(a.shape, dtype=a.dtype), s) if hasattr(a, "shape") else a,
+        abs_state,
+        s_sh,
+    )
+    batch, seq_len = cfg.global_batch_size_to_train_on, cfg.max_target_length
+    x = jnp.asarray(np.random.default_rng(11).normal(0.0, 1.0, size=(batch, seq_len, cfg.emb_dim)), dtype=cfg.dtype)
+    seg = jnp.full((batch, seq_len), DECODING_ACTIVE_SEQUENCE_INDICATOR, dtype=jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None], (batch, seq_len))
+    if cfg.shard_mode == ShardMode.EXPLICIT:
+      act_sh = jax.sharding.NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(
+              ("activation_batch", "activation_length", "activation_embed"), mesh, rules=cfg.logical_axis_rules
+          ),
+      )
+      tok_sh = jax.sharding.NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(("activation_batch", "activation_length"), mesh, rules=cfg.logical_axis_rules),
+      )
+      x = jax.device_put(x, act_sh)
+      seg = jax.device_put(seg, tok_sh)
+      pos = jax.device_put(pos, tok_sh)
+    layer_args = (seg, pos, True, MODEL_MODE_TRAIN)
+
+    def loss_fn(p, x_in):
+      layers = nnx.merge(gd, p, state, copy=True)
+      if use_bs:
+        out = batch_split.apply_layers_with_batch_split(
+            layers, x_in, *layer_args, length=length, mesh=mesh, config=cfg, prevent_cse=False
+        )
+        if out is None:
+          raise AssertionError("enable_batch_split=True unexpectedly fell back")
+        y = out[0]
+      else:
+        y = nnx_scan.apply_scanned_layers(
+            layers,
+            x_in,
+            length=length,
+            param_scan_axis=cfg.param_scan_axis,
+            apply_fn=lambda lyr, carry: lyr(carry, *layer_args)[0],
+            remat=True,
+        )
+      return jnp.mean(y.astype(jnp.float32) ** 2)
+
+    vg = jax.value_and_grad(loss_fn, argnums=(0, 1))
+    jpr = jax.make_jaxpr(vg)(params, x) if trace_jaxpr else None
+    loss, grads = jax.jit(vg)(params, x)
+  return np.asarray(loss), grads, captured.get("ctx"), jpr
+
+
+class BatchSplitEpWeightDedupTest(parameterized.TestCase):
+  """Tests once-per-layer gather/reduce-scatter of EP-co-sharded non-routed weights when `fsdp == 1`."""
+
+  def _assert_grads_close(self, got, ref, *, rtol: float, atol: float):
+    got_leaves, _ = jax.tree_util.tree_flatten_with_path(got)
+    ref_leaves, _ = jax.tree_util.tree_flatten_with_path(ref)
+    self.assertLen(got_leaves, len(ref_leaves))
+    for (k, g), (_, r) in zip(got_leaves, ref_leaves):
+      self.assertEqual(g.shape, r.shape, f"shape mismatch at {k}")
+      self.assertEqual(jnp.dtype(g.dtype), jnp.dtype(r.dtype), f"dtype mismatch at {k}")
+      ga, ra = np.asarray(g, dtype=np.float32), np.asarray(r, dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(ga)), f"non-finite grad at {k}")
+      np.testing.assert_allclose(ga, ra, rtol=rtol, atol=atol, equal_nan=False, err_msg=f"grad mismatch at {k}")
+
+  def test_ep_weight_dedup_eligibility_rules(self):
+    rules = (
+        ("embed", ("fsdp", "context", "expert")),
+        ("embed_attn", ("fsdp", "fsdp_transpose", "context", "expert")),
+        ("q_lora", ("fsdp", "context", "expert")),
+        ("kv_lora", ("fsdp", "context", "expert")),
+        ("exp", "expert"),
+        ("exp_fsdp", ("expert", "fsdp")),
+        ("embed_moe", ("fsdp", "context")),
+        ("embed_router", ("fsdp", "context")),
+        ("mlp", ("fsdp_transpose", "tensor")),
+        ("q_heads", ("tensor",)),
+        ("norm", ("tensor",)),
+    )
+    ep_as_dp_rules = (
+        ("embed", ("fsdp", "context")),
+        ("embed_attn", ("fsdp", "context")),
+        ("exp", "expert"),
+        ("mlp", ("tensor",)),
+    )
+    axes = ("data", "fsdp", "fsdp_transpose", "context", "expert", "tensor")
+    P = jax.sharding.PartitionSpec
+
+    def _mesh(shape, explicit=True):
+      arr = np.array(jax.devices()).reshape(shape)
+      if explicit:
+        return jax.sharding.Mesh(arr, axes, axis_types=(jax.sharding.AxisType.Explicit,) * len(axes))
+      return jax.sharding.Mesh(arr, axes)
+
+    def _var(mesh, shape, names, spec, *, dtype=jnp.float32, pname="moe_layers", cls=nnx.Param):
+      v = jax.device_put(jnp.zeros(shape, dtype=dtype), jax.sharding.NamedSharding(mesh, spec))
+      meta = {"out_sharding": names}
+      if pname is not None:
+        meta[nnx.PARTITION_NAME] = pname
+      return cls(v, **meta)
+
+    class _OverwriteGrad(nnx.Param):
+      pass
+
+    _OverwriteGrad.__name__ = "_overwrite_with_gradient"
+
+    for explicit in (True, False):
+      sm = ShardMode.EXPLICIT if explicit else ShardMode.AUTO
+      m_ep4 = _mesh((1, 1, 1, 1, 4, 1), explicit=explicit)
+      cfg = types.SimpleNamespace(shard_mode=sm, logical_axis_rules=rules)
+      with jax.set_mesh(m_ep4):
+        params = {
+            "embed": _var(m_ep4, (16, 2, 8), ("embed", "moe_layers", "mlp"), P("expert", None, None)),
+            "embed_attn_last": _var(
+                m_ep4, (4, 2, 4, 16), ("q_heads", "moe_layers", None, "embed_attn"), P(None, None, None, "expert")
+            ),
+            "q_lora": _var(m_ep4, (8, 2, 4), ("q_lora", "moe_layers", "q_heads"), P("expert", None, None)),
+            "kv_lora": _var(m_ep4, (8, 2, 4), ("kv_lora", "moe_layers", "q_heads"), P("expert", None, None)),
+            "routed_w": _var(
+                m_ep4, (8, 2, 16, 8), ("exp", "moe_layers", "embed_moe", "mlp"), P("expert", None, None, None)
+            ),
+            "routed_bias": _var(m_ep4, (8, 2, 16), ("exp", "moe_layers", "embed_moe"), P("expert", None, None)),
+            "exp_before_fsdp": _var(m_ep4, (8, 2, 8), ("exp_fsdp", "moe_layers", "mlp"), P("expert", None, None)),
+            "cmp_exp_first": _var(
+                m_ep4,
+                (16, 2, 8),
+                (sharding.CompoundLogicalAxis(("exp", "embed_moe")), "moe_layers", "mlp"),
+                P("expert", None, None),
+            ),
+            "cmp_exp_second": _var(
+                m_ep4,
+                (16, 2, 8),
+                (sharding.CompoundLogicalAxis(("embed_moe", "exp")), "moe_layers", "mlp"),
+                P("expert", None, None),
+            ),
+            "router": _var(m_ep4, (16, 2, 8), ("embed_router", "moe_layers", None), P(None, None, None)),
+            "norm": _var(m_ep4, (16, 2), ("norm", "moe_layers"), P(None, None)),
+            "indivisible": _var(m_ep4, (6, 2, 8), ("embed", "moe_layers", "mlp"), P(None, None, None)),
+            "no_pname": _var(m_ep4, (16, 2, 8), ("embed", "moe_layers", "mlp"), P("expert", None, None), pname=None),
+            "bad_scan_pos": _var(m_ep4, (16, 8, 2), ("embed", "mlp", "moe_layers"), P("expert", None, None)),
+            "int_param": _var(
+                m_ep4, (16, 2, 8), ("embed", "moe_layers", "mlp"), P("expert", None, None), dtype=jnp.int32
+            ),
+            "owg": _var(m_ep4, (16, 2, 8), ("embed", "moe_layers", "mlp"), P("expert", None, None), cls=_OverwriteGrad),
+        }
+        if explicit:
+          params["replicated_actual"] = _var(m_ep4, (16, 2, 8), ("embed", "moe_layers", "mlp"), P(None, None, None))
+        specs, shardings = batch_split._resolve_ep_weight_dedup(params, m_ep4, 1, cfg)  # pylint: disable=protected-access
+        keys = sorted(params)
+        by_key = dict(zip(keys, specs))
+        self.assertEqual(by_key["embed"], (0, ("expert",)))
+        self.assertEqual(by_key["embed_attn_last"], (2, ("expert",)))
+        self.assertEqual(by_key["q_lora"], (0, ("expert",)))
+        self.assertEqual(by_key["kv_lora"], (0, ("expert",)))
+        for k in set(keys) - {"embed", "embed_attn_last", "q_lora", "kv_lora"}:
+          self.assertIsNone(by_key[k], f"expected None for {k} in {sm}")
+        if explicit:
+          self.assertEqual(shardings, ())
+        else:
+          sh_by_key = dict(zip(keys, shardings))
+          self.assertEqual(sh_by_key["embed"].spec, P("expert", None))
+          self.assertIsNone(sh_by_key["routed_w"])
+
+        # ep-as-dp drops `expert` from `embed`/`embed_attn` -> nothing eligible.
+        cfg_dp = types.SimpleNamespace(shard_mode=sm, logical_axis_rules=ep_as_dp_rules)
+        self.assertEqual(batch_split._resolve_ep_weight_dedup(params, m_ep4, 1, cfg_dp), ((), ()))  # pylint: disable=protected-access
+
+    # FSDP > 1 and EP == 1 always return empty.
+    for shape in ((1, 2, 1, 1, 2, 1), (4, 1, 1, 1, 1, 1)):
+      m = _mesh(shape, explicit=True)
+      cfg = types.SimpleNamespace(shard_mode=ShardMode.EXPLICIT, logical_axis_rules=rules)
+      with jax.set_mesh(m):
+        p = {"w": _var(m, (16, 2, 8), ("embed", "moe_layers", "mlp"), P(None, None, None))}
+        self.assertEqual(batch_split._resolve_ep_weight_dedup(p, m, 1, cfg), ((), ()))  # pylint: disable=protected-access
+
+    # TP=2, EP=2: minor-most `expert` passes (keeping `tensor`), non-minor-most `expert` is skipped.
+    m_tp = _mesh((1, 1, 1, 1, 2, 2), explicit=True)
+    cfg_exp = types.SimpleNamespace(shard_mode=ShardMode.EXPLICIT, logical_axis_rules=rules)
+    with jax.set_mesh(m_tp):
+      p_tp = {
+          "minor_ep": _var(
+              m_tp,
+              (16, 2, 8),
+              (sharding.CompoundLogicalAxis(("q_heads", "embed_attn")), "moe_layers", None),
+              P(("tensor", "expert"), None, None),
+          ),
+          "major_ep": _var(
+              m_tp,
+              (16, 2, 8),
+              (sharding.CompoundLogicalAxis(("embed_attn", "q_heads")), "moe_layers", None),
+              P(("expert", "tensor"), None, None),
+          ),
+      }
+      specs_tp, _ = batch_split._resolve_ep_weight_dedup(p_tp, m_tp, 1, cfg_exp)  # pylint: disable=protected-access
+      self.assertEqual(dict(zip(sorted(p_tp), specs_tp)), {"major_ep": None, "minor_ep": (0, ("expert",))})
+
+    # CP=2, EP=2: gathers compound `("context", "expert")`; size-1 `fsdp` is peeled in `in_spec`.
+    m_cp = _mesh((1, 1, 1, 2, 2, 1), explicit=True)
+    with jax.set_mesh(m_cp):
+      p_cp = {"w": _var(m_cp, (16, 2, 8), ("embed", "moe_layers", "mlp"), P(("context", "expert"), None, None))}
+      specs_cp, _ = batch_split._resolve_ep_weight_dedup(p_cp, m_cp, 1, cfg_exp)  # pylint: disable=protected-access
+      self.assertEqual(specs_cp, ((0, ("context", "expert")),))
+    m_ep4 = _mesh((1, 1, 1, 1, 4, 1), explicit=True)
+    _, in_sp, g_sp = batch_split._ep_in_and_gathered_specs(P(("fsdp", "expert"), None), 2, m_ep4, 0, ("expert",))  # pylint: disable=protected-access
+    self.assertEqual(in_sp, P("expert", None))
+    self.assertEqual(g_sp, P(None, None))
+
+  # PR coverage: `test_ep_weight_dedup_eligibility_rules` + existing `RaggedHomogeneousParityTest`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("explicit_bf16_defer_off", "explicit", "bfloat16", "float32", False, 5e-2, 5e-3),
+      ("explicit_bf16_defer_on", "explicit", "bfloat16", "float32", True, 5e-2, 5e-3),
+      ("explicit_f32_defer_on", "explicit", "float32", "float32", True, 1e-3, 1e-4),
+      ("auto_bf16", "auto", "bfloat16", "float32", False, 5e-2, 5e-3),
+  )
+  def test_ep4_fsdp1_weight_dedup_tiny_stack_parity(
+      self, shard_mode: str, dtype: str, weight_dtype: str, defer_rs: bool, rtol: float, atol: float
+  ):
+    length = 3
+    common = {
+        "num_moe_layers": length,
+        "first_num_dense_layers": 0,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "n_routing_groups": 2,
+        "topk_routing_group": 1,
+        "ici_data_parallelism": -1,
+        "ici_fsdp_parallelism": 1,
+        "ici_expert_parallelism": 4,
+        "per_device_batch_size": 2,
+        "dtype": dtype,
+        "weight_dtype": weight_dtype,
+        "shard_mode": shard_mode,
+        "ragged_buffer_factor": 2.0,
+        "check_vma": False,
+        "mlp_bias": True,
+        "routed_bias": True,
+        "routed_bias_update_rate": 0.01,
+        "float32_gate_logits": True,
+    }
+    ref_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=False, prefetch_fsdp_weights=False, prefetch_fsdp_defer_grad_reduce_scatter=False, **common
+    )
+    nopf_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=True, prefetch_fsdp_weights=False, prefetch_fsdp_defer_grad_reduce_scatter=False, **common
+    )
+    pf_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=True, prefetch_fsdp_weights=True, prefetch_fsdp_defer_grad_reduce_scatter=defer_rs, **common
+    )
+    ref_loss, ref_grads, _, _ = _run_ep_dedup_stack(ref_cfg, length=length, use_bs=False)
+    nopf_loss, nopf_grads, nopf_ctx, nopf_jpr = _run_ep_dedup_stack(
+        nopf_cfg, length=length, use_bs=True, trace_jaxpr=True
+    )
+    pf_loss, pf_grads, pf_ctx, pf_jpr = _run_ep_dedup_stack(pf_cfg, length=length, use_bs=True, trace_jaxpr=True)
+
+    self.assertFalse(nopf_ctx.use_fsdp_prefetch)
+    self.assertEqual(nopf_ctx.ep_gather_specs, ())
+    self.assertEqual(nopf_ctx.gather_dtypes, ())
+    self.assertTrue(pf_ctx.use_fsdp_prefetch)
+    self.assertEqual(pf_ctx.defer_grad_reduce_scatter, defer_rs)
+    self.assertEqual(sum(sp is not None for sp in pf_ctx.ep_gather_specs), 5)
+
+    # `prefetch_fsdp_weights=False` emits no floating-point weight all_gather or reduce_scatter in the jaxpr.
+    nopf_w_ags = [
+        e
+        for e in _iter_jaxpr_eqns(nopf_jpr)
+        if e.primitive.name in ("all_gather", "all_gather_reduced")
+        and jnp.issubdtype(e.outvars[0].aval.dtype, jnp.floating)
+    ]
+    self.assertEmpty(nopf_w_ags)
+
+    ag_prim = "all_gather_reduced" if shard_mode == "explicit" else "all_gather"
+    ag_counts = collections.Counter()
+    rs_counts = collections.Counter()
+    for e in _iter_jaxpr_eqns(pf_jpr):
+      if e.primitive.name == ag_prim and jnp.issubdtype(e.outvars[0].aval.dtype, jnp.floating):
+        ag_counts[(tuple(e.outvars[0].aval.shape), str(e.outvars[0].aval.dtype))] += 1
+      elif e.primitive.name == "unreduced_reduce_scatter":
+        rs_counts[(tuple(e.invars[0].aval.shape), str(e.invars[0].aval.dtype))] += 1
+
+    # length=3: fwd emits w_0 + w_1 prefetch + 1 scan-body prefetch (3); bwd emits w_2 + w_1 + 1 scan-body prefetch (3).
+    expected_ag = {
+        ((16, 8), dtype): 6,  # pre_proj
+        ((8, 16), dtype): 6,  # post_proj
+        ((16, 12), dtype): 6,  # shared_up
+        ((12, 16), dtype): 6,  # shared_down
+        ((16, 4), "float32"): 6,  # fp32_proj stays float32
+    }
+    self.assertEqual(dict(ag_counts), expected_ag)
+    # Routed MoE weights `(8, 16, 16)` and biases `(8, 16)` are never all-gathered.
+    self.assertFalse(any(shape[0] == 8 and len(shape) == 3 for shape, _ in ag_counts))
+    self.assertFalse(any(shape == (8, 16) and dt == "float32" and dtype == "bfloat16" for shape, dt in ag_counts))
+    if shard_mode == "explicit":
+      # Exact 1 reduce-scatter per layer slot (layer 2, mid scan body, layer 0).
+      self.assertEqual(dict(rs_counts), {k: 3 for k in expected_ag})
+      self.assertEqual(sum(bool(ax) for ax in pf_ctx.replicated_red_axes), 1)
+    else:
+      self.assertEmpty(rs_counts)
+
+    self.assertTrue(np.isfinite(pf_loss))
+    np.testing.assert_allclose(pf_loss, ref_loss, rtol=rtol, atol=atol, equal_nan=False)
+    np.testing.assert_allclose(pf_loss, nopf_loss, rtol=rtol, atol=atol, equal_nan=False)
+    pf_rtol = 2e-2 if dtype == "bfloat16" else rtol
+    pf_atol = 2e-3 if dtype == "bfloat16" else atol
+    self._assert_grads_close(pf_grads, ref_grads, rtol=rtol, atol=atol)
+    self._assert_grads_close(pf_grads, nopf_grads, rtol=pf_rtol, atol=pf_atol)
+
+  # PR coverage: `test_ep_weight_dedup_eligibility_rules`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("dp2_ep2", 2, 1, 2, 4),
+      ("cp2_ep2", 1, 2, 2, 8),
+  )
+  def test_ep_weight_dedup_with_dp_or_cp_explicit_parity(self, dp: int, cp: int, ep: int, seq_len: int):
+    common = {
+        "num_moe_layers": 1,
+        "first_num_dense_layers": 0,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "n_routing_groups": 2,
+        "topk_routing_group": 1,
+        "ici_data_parallelism": dp,
+        "ici_fsdp_parallelism": 1,
+        "ici_context_parallelism": cp,
+        "ici_expert_parallelism": ep,
+        "per_device_batch_size": 2,
+        "max_target_length": seq_len,
+        "dtype": "float32",
+        "weight_dtype": "float32",
+        "shard_mode": "explicit",
+        "ragged_buffer_factor": 2.0,
+        "check_vma": False,
+        "float32_gate_logits": True,
+    }
+    ref_cfg = _tiny_dsv3_ragged_cfg(enable_batch_split=False, prefetch_fsdp_weights=False, **common)
+    pf_cfg = _tiny_dsv3_ragged_cfg(
+        enable_batch_split=True, prefetch_fsdp_weights=True, prefetch_fsdp_defer_grad_reduce_scatter=True, **common
+    )
+    ref_loss, ref_grads, _, _ = _run_ep_dedup_stack(ref_cfg, length=1, use_bs=False)
+    pf_loss, pf_grads, pf_ctx, _ = _run_ep_dedup_stack(pf_cfg, length=1, use_bs=True)
+    self.assertTrue(pf_ctx.use_fsdp_prefetch)
+    self.assertEqual(sum(sp is not None for sp in pf_ctx.ep_gather_specs), 5)
+    np.testing.assert_allclose(pf_loss, ref_loss, rtol=2e-4, atol=2e-5, equal_nan=False)
+    self._assert_grads_close(pf_grads, ref_grads, rtol=2e-4, atol=2e-5)
+
+  # PR coverage: `test_ep_weight_dedup_eligibility_rules`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("explicit", "explicit"),
+      ("auto", "auto"),
+  )
+  def test_ep4_fsdp1_dsv3_decoder_deduplicates_attn_and_shared(self, shard_mode: str):
+    common = {
+        "num_moe_layers": 2,
+        "first_num_dense_layers": 1,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "n_routing_groups": 2,
+        "topk_routing_group": 1,
+        "ici_data_parallelism": -1,
+        "ici_fsdp_parallelism": 1,
+        "ici_expert_parallelism": 4,
+        "per_device_batch_size": 2,
+        "dtype": "bfloat16",
+        "weight_dtype": "float32",
+        "shard_mode": shard_mode,
+        "ragged_buffer_factor": 2.0,
+        "check_vma": False,
+        "logits_dot_in_fp32": False,
+        "use_iota_embed": True,
+        "float32_gate_logits": True,
+    }
+
+    def _run(use_bs: bool, prefetch: bool):
+      cfg = _tiny_dsv3_ragged_cfg(
+          enable_batch_split=use_bs,
+          prefetch_fsdp_weights=prefetch,
+          prefetch_fsdp_defer_grad_reduce_scatter=prefetch,
+          **common,
+      )
+      mesh = maxtext_utils.get_mesh_from_config(cfg)
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+        dec = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+        emb = Embed(
+            num_embeddings=cfg.vocab_size,
+            num_features=cfg.emb_dim,
+            dtype=cfg.dtype,
+            embedding_init=nn.initializers.normal(stddev=0.5),
+            config=cfg,
+            mesh=mesh,
+            rngs=nnx.Rngs(params=1),
+        )
+        nnx.pop(dec, nnx.RngState, nnx.RngCount)
+        dec = bst._shard_nnx_module(dec, mesh)  # pylint: disable=protected-access
+        emb = bst._shard_nnx_module(emb, mesh)  # pylint: disable=protected-access
+        gd, params, state = nnx.split(dec, nnx.Param, ...)
+        b, t = cfg.global_batch_size_to_train_on, cfg.max_target_length
+        ids = jax.random.randint(jax.random.PRNGKey(42), (b, t), 0, cfg.vocab_size)
+        pos = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None], (b, t))
+        seg = jnp.ones((b, t), dtype=jnp.int32)
+        if cfg.shard_mode == ShardMode.EXPLICIT:
+          dsh = jax.sharding.NamedSharding(
+              mesh,
+              sharding.logical_to_mesh_axes(
+                  ("activation_batch", "activation_length"), mesh, rules=cfg.logical_axis_rules
+              ),
+          )
+          ids, pos, seg = jax.device_put(ids, dsh), jax.device_put(pos, dsh), jax.device_put(seg, dsh)
+
+        def loss_fn(p):
+          m = nnx.merge(gd, p, state, copy=True)
+          logits, _, _ = m(emb, ids, pos, decoder_segment_ids=seg, deterministic=True, model_mode=MODEL_MODE_TRAIN)
+          return jnp.mean(logits.astype(jnp.float32) ** 2)
+
+        lo = jax.jit(jax.value_and_grad(loss_fn)).lower(params)
+        shlo = lo.as_text()
+        comp = lo.compile()
+        hlo = comp.as_text()
+        loss, grads = comp(params)
+      w_shapes = ("[16,8]", "[8,4,4]", "[16,10]", "[8,4,6]", "[4,4,16]", "[16,16]")
+      h_ag_w = sum("all-gather(" in ln and any(s in ln for s in w_shapes) for ln in hlo.splitlines())
+      h_ag_exp = sum("all-gather(" in ln and "[8,16,16]" in ln for ln in hlo.splitlines())
+      h_ar_gate = len(re.findall(r"stablehlo\.all_reduce[\s\S]{0,400}?tensor<16x8xf32>", shlo))
+      sag_bf16 = len(re.findall(r"stablehlo\.all_gather[\s\S]{0,400}?tensor<[^>]*bf16>", shlo))
+      sag_f32 = len(re.findall(r"stablehlo\.all_gather[\s\S]{0,400}?tensor<[^>]*f32>", shlo))
+      srs_bf16 = len(re.findall(r"stablehlo\.reduce_scatter[\s\S]{0,400}?tensor<[^>]*bf16>", shlo))
+      srs_f32 = len(re.findall(r"stablehlo\.reduce_scatter[\s\S]{0,400}?tensor<[^>]*f32>", shlo))
+      return np.asarray(loss), grads, h_ag_w, h_ag_exp, h_ar_gate, sag_bf16, sag_f32, srs_bf16, srs_f32
+
+    nopf_loss, nopf_grads, nopf_ag, nopf_exp, _, _, _, _, _ = _run(True, False)
+    pf_loss, pf_grads, pf_ag, pf_exp, pf_ar_gate, sag_bf16, sag_f32, srs_bf16, srs_f32 = _run(True, True)
+    self.assertEqual(nopf_exp, 0)
+    self.assertEqual(pf_exp, 0)
+    self.assertGreaterEqual(sag_bf16, 32)
+    self.assertEqual(sag_f32, 0)
+    # 2 MoE layers * 8 attn+shared weights * 2 (fwd+bwd) = 32 fewer all-gathers (64 -> 32; 1 dense layer adds constant AGs).
+    self.assertEqual(nopf_ag - pf_ag, 32)
+    if shard_mode == "explicit":
+      self.assertEqual(pf_ar_gate, 2)
+      self.assertEqual(srs_bf16, 16)
+      self.assertEqual(srs_f32, 0)
+    np.testing.assert_allclose(pf_loss, nopf_loss, rtol=5e-2, atol=5e-3, equal_nan=False)
+    self._assert_grads_close(pf_grads, nopf_grads, rtol=5e-2, atol=5e-3)
+
+  # PR coverage: `test_ep_weight_dedup_eligibility_rules`.
+  @pytest.mark.scheduled_only
+  def test_ep4_fsdp1_dsv3_decoder_bs_off_explicit_with_prefetch(self):
+    cfg = _tiny_dsv3_ragged_cfg(
+        num_moe_layers=1,
+        first_num_dense_layers=1,
+        num_experts=8,
+        num_experts_per_tok=2,
+        n_routing_groups=2,
+        topk_routing_group=1,
+        ici_data_parallelism=-1,
+        ici_fsdp_parallelism=1,
+        ici_expert_parallelism=4,
+        per_device_batch_size=2,
+        dtype="bfloat16",
+        weight_dtype="float32",
+        shard_mode="explicit",
+        ragged_buffer_factor=2.0,
+        enable_batch_split=False,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        check_vma=False,
+        logits_dot_in_fp32=False,
+        use_iota_embed=True,
+        float32_gate_logits=True,
+    )
+    loss, grads, _ = _run_with_custom_segments(cfg, lambda b, s: np.ones((b, s), dtype=np.int32))
+    self.assertTrue(np.isfinite(loss))
+    for g in jax.tree_util.tree_leaves(grads):
+      self.assertTrue(np.all(np.isfinite(np.asarray(g, dtype=np.float32))))
+
+  # PR coverage: `test_ep_weight_dedup_eligibility_rules`.
+  @pytest.mark.scheduled_only
+  def test_fsdp2_ep2_leaves_ep_dedup_inactive(self):
+    cfg = _tiny_dsv3_ragged_cfg(
+        num_moe_layers=1,
+        first_num_dense_layers=0,
+        num_experts=8,
+        num_experts_per_tok=2,
+        n_routing_groups=2,
+        topk_routing_group=1,
+        ici_data_parallelism=-1,
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=2,
+        per_device_batch_size=2,
+        dtype="bfloat16",
+        weight_dtype="float32",
+        shard_mode="explicit",
+        ragged_buffer_factor=2.0,
+        enable_batch_split=True,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_defer_grad_reduce_scatter=True,
+        check_vma=False,
+    )
+    loss, _, ctx, _ = _run_ep_dedup_stack(cfg, length=1, use_bs=True)
+    self.assertTrue(np.isfinite(loss))
+    self.assertTrue(ctx.use_fsdp_prefetch)
+    self.assertEqual(ctx.ep_gather_specs, ())
+    self.assertEqual(ctx.ep_layer_shardings, ())
+    self.assertEqual(ctx.gather_dtypes, ())
 
   @classmethod
   def tearDownClass(cls):

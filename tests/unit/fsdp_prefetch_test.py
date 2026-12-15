@@ -28,8 +28,9 @@ import jax
 from jax import ad_checkpoint
 import jax.numpy as jnp
 from flax import nnx
-from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
+from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
 import numpy as np
+import pytest
 
 from maxtext.common.common_types import ShardMode
 from maxtext.layers import attention_mla
@@ -43,6 +44,15 @@ def _abstract_mesh(shape, names):
   return AbstractMesh(shape, names, axis_types=(AxisType.Explicit,) * len(names))
 
 
+def _tpu_abstract_mesh(shape, names, device_kind="TPU7x"):
+  return AbstractMesh(
+      shape,
+      names,
+      axis_types=(AxisType.Explicit,) * len(names),
+      abstract_device=AbstractDevice(device_kind, 2, "tpu"),
+  )
+
+
 class FsdpPrefetchHelpersTest(unittest.TestCase):
   """Tests for the layer-slicing, stacking, and sharding helpers."""
 
@@ -54,16 +64,56 @@ class FsdpPrefetchHelpersTest(unittest.TestCase):
     np.testing.assert_array_equal(sub["w"], np.arange(4.0, 12.0).reshape(2, 4))
     self.assertEqual(fsdp_prefetch._expand0(layer)["w"].shape, (1, 4))  # pylint: disable=protected-access
 
+  def test_is_tpu_mesh(self):
+    self.assertTrue(fsdp_prefetch.is_tpu_mesh(_tpu_abstract_mesh((4, 2), ("fsdp", "tensor"))))
+    tpu_dev = types.SimpleNamespace(platform="tpu", device_kind="TPU7x")
+    gpu_dev = types.SimpleNamespace(platform="gpu", device_kind="NVIDIA B200")
+    self.assertTrue(fsdp_prefetch.is_tpu_mesh(types.SimpleNamespace(devices=np.array([tpu_dev], dtype=object))))
+    self.assertFalse(fsdp_prefetch.is_tpu_mesh(types.SimpleNamespace(devices=np.array([gpu_dev], dtype=object))))
+    gpu_mesh = AbstractMesh(
+        (4, 2),
+        ("fsdp", "tensor"),
+        axis_types=(AxisType.Explicit,) * 2,
+        abstract_device=AbstractDevice("NVIDIA B200", 1, "gpu"),
+    )
+    self.assertFalse(fsdp_prefetch.is_tpu_mesh(gpu_mesh))
+    cpu_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("fsdp", "tensor"))
+    self.assertEqual(fsdp_prefetch.is_tpu_mesh(cpu_mesh), jax.devices()[0].platform == "tpu")
+    self.assertFalse(fsdp_prefetch.is_tpu_mesh(_abstract_mesh((4, 2), ("fsdp", "tensor"))))
+    self.assertFalse(fsdp_prefetch.is_tpu_mesh(types.SimpleNamespace(devices=np.array([], dtype=object))))
+    self.assertFalse(fsdp_prefetch.is_tpu_mesh(None))
+
   def test_needs_minor_dim_layout_pin(self):
-    mesh = _abstract_mesh((4, 2, 2), ("fsdp", "expert", "tensor"))
+    mesh = _tpu_abstract_mesh((4, 2, 2), ("fsdp", "expert", "tensor"))
     w_3d = jnp.ones((2, 4, 8, 16))  # [layers, E, F, D] -> 3D per layer
     w_2d = jnp.ones((2, 32, 16))  # [layers, E*F, D] -> 2D per layer
-    # 3D weight FSDP-sharded on minor-most dim (dim 2) needs layout pinning.
+    # 3D weight FSDP-sharded on minor-most dim (dim 2) needs layout pinning on TPU.
     self.assertTrue(
         fsdp_prefetch._needs_minor_dim_layout_pin(  # pylint: disable=protected-access
             w_3d, NamedSharding(mesh, PartitionSpec("expert", "tensor", "fsdp")), mesh
         )
     )
+    # Non-TPU and device-less abstract meshes never emit the TPU minor-dim layout pin.
+    for non_tpu in (
+        AbstractMesh(
+            (4, 2, 2),
+            ("fsdp", "expert", "tensor"),
+            axis_types=(AxisType.Explicit,) * 3,
+            abstract_device=AbstractDevice("NVIDIA B200", 1, "gpu"),
+        ),
+        AbstractMesh(
+            (4, 2, 2),
+            ("fsdp", "expert", "tensor"),
+            axis_types=(AxisType.Explicit,) * 3,
+            abstract_device=AbstractDevice("cpu", 1, "cpu"),
+        ),
+        _abstract_mesh((4, 2, 2), ("fsdp", "expert", "tensor")),
+    ):
+      self.assertFalse(
+          fsdp_prefetch._needs_minor_dim_layout_pin(  # pylint: disable=protected-access
+              w_3d, NamedSharding(non_tpu, PartitionSpec("expert", "tensor", "fsdp")), non_tpu
+          )
+      )
     # 3D weight FSDP-sharded on a non-minor dim (dim 1) does not need layout pinning.
     self.assertFalse(
         fsdp_prefetch._needs_minor_dim_layout_pin(  # pylint: disable=protected-access
@@ -123,6 +173,27 @@ class FsdpPrefetchHelpersTest(unittest.TestCase):
     layer_sharding = fsdp_prefetch._per_layer_sharding(stacked, mesh)  # pylint: disable=protected-access
     self.assertEqual(tuple(layer_sharding.spec), ("fsdp", "tensor"))
 
+    # Non-zero `axis` drops the requested scan axis (falling back to axis 0 when ndim <= axis).
+    mesh_3d = _abstract_mesh((4, 2), ("fsdp", "expert"))
+    w_axis1 = jax.ShapeDtypeStruct(
+        (4, 2, 8, 16), jnp.float32, sharding=NamedSharding(mesh_3d, PartitionSpec("expert", None, "fsdp", None))
+    )
+    s_axis1 = fsdp_prefetch._per_layer_sharding(w_axis1, mesh_3d, axis=1)  # pylint: disable=protected-access
+    self.assertEqual(tuple(s_axis1.spec), ("expert", "fsdp", None))
+    w_short_spec = jax.ShapeDtypeStruct(
+        (4, 2, 8, 16), jnp.float32, sharding=NamedSharding(mesh_3d, PartitionSpec("expert"))
+    )
+    s_short = fsdp_prefetch._per_layer_sharding(w_short_spec, mesh_3d, axis=1)  # pylint: disable=protected-access
+    self.assertEqual(tuple(s_short.spec), ("expert", None, None))
+    w_1d = jax.ShapeDtypeStruct((2,), jnp.float32, sharding=NamedSharding(mesh_3d, PartitionSpec(None)))
+    s_1d = fsdp_prefetch._per_layer_sharding(w_1d, mesh_3d, axis=1)  # pylint: disable=protected-access
+    self.assertEqual(tuple(s_1d.spec), ())
+    w_neg = jax.ShapeDtypeStruct(
+        (4, 8, 2), jnp.float32, sharding=NamedSharding(mesh_3d, PartitionSpec("fsdp", "expert", None))
+    )
+    s_neg = fsdp_prefetch._per_layer_sharding(w_neg, mesh_3d, axis=-1)  # pylint: disable=protected-access
+    self.assertEqual(tuple(s_neg.spec), ("fsdp", "expert"))
+
   def test_remove_fsdp_from_sharding(self):
     mesh = _abstract_mesh((4, 2, 2), ("fsdp", "expert", "tensor"))
     tree = {
@@ -157,13 +228,22 @@ class FsdpPrefetchSparseCoreTest(unittest.TestCase):
     self.assertIsNot(fsdp_prefetch._on_sparse_core(fn, 1, jnp.ones((8, 256))), fn)  # pylint: disable=protected-access
 
   def test_default_sparse_core_id_pins_sc1_on_tpu7x_only(self):
-    def fake_mesh(device_kind):
-      dev = types.SimpleNamespace(device_kind=device_kind, platform="tpu")
+    def fake_mesh(device_kind, platform="tpu"):
+      dev = types.SimpleNamespace(device_kind=device_kind, platform=platform)
       return types.SimpleNamespace(devices=np.array([dev], dtype=object))
 
     self.assertEqual(fsdp_prefetch._default_sparse_core_id(fake_mesh("TPU7x")), 1)  # pylint: disable=protected-access
     self.assertIsNone(fsdp_prefetch._default_sparse_core_id(fake_mesh("TPU v6 lite")))  # pylint: disable=protected-access
     self.assertIsNone(fsdp_prefetch._default_sparse_core_id(fake_mesh("cpu")))  # pylint: disable=protected-access
+    self.assertIsNone(
+        fsdp_prefetch._default_sparse_core_id(fake_mesh("TPU7x", platform="gpu"))  # pylint: disable=protected-access
+    )
+    self.assertIsNone(
+        fsdp_prefetch._default_sparse_core_id(fake_mesh("GPU v7", platform="gpu"))  # pylint: disable=protected-access
+    )
+    self.assertIsNone(
+        fsdp_prefetch._default_sparse_core_id(fake_mesh("cpu-7x", platform="cpu"))  # pylint: disable=protected-access
+    )
 
   def test_pinned_all_gather_and_dim1_reduce_scatter_lower_to_sparse_core_region(self):
     mesh = _abstract_mesh((4, 2), ("fsdp", "tensor"))
@@ -1342,25 +1422,42 @@ class FsdpPrefetchReducedGradTest(unittest.TestCase):
       emb_out = w_embed[ids_np]
       return (logits * logits).sum() + (gate_out * gate_out).sum() + (emb_out * emb_out).sum()
 
+    pin_fn = fsdp_prefetch._pin_scatter_dim_major  # pylint: disable=protected-access
     with jax.set_mesh(mesh):
       wl_dev = jax.device_put(w_logits_np, PartitionSpec(("fsdp", "expert"), None))
       wg_dev = jax.device_put(w_gate_np, PartitionSpec("fsdp", None))
       we_dev = jax.device_put(w_embed_np, PartitionSpec(None, ("fsdp", "expert")))
       x_dev = jax.device_put(x_np, PartitionSpec(("fsdp", "expert"), None))
       ids_dev = jax.device_put(ids_np, PartitionSpec(("fsdp", "expert"), None))
-      grad_fn = jax.jit(step_grads)
-      got_grads = grad_fn(wl_dev, wg_dev, we_dev, x_dev, ids_dev)
-      hlo = grad_fn.lower(wl_dev, wg_dev, we_dev, x_dev, ids_dev).as_text()
+      with mock.patch.object(fsdp_prefetch, "_pin_scatter_dim_major", wraps=pin_fn) as pin_non_tpu:
+        grad_fn = jax.jit(step_grads)
+        got_grads = grad_fn(wl_dev, wg_dev, we_dev, x_dev, ids_dev)
+        hlo = grad_fn.lower(wl_dev, wg_dev, we_dev, x_dev, ids_dev).as_text()
+      with (
+          mock.patch.object(fsdp_prefetch, "is_tpu_mesh", return_value=True),
+          mock.patch.object(fsdp_prefetch, "_pin_scatter_dim_major", wraps=pin_fn) as pin_tpu,
+      ):
+        # Fresh wrapper avoids reusing the non-TPU jit trace cached on `step_grads`.
+        grad_fn_tpu = jax.jit(lambda *args: step_grads(*args))  # pylint: disable=unnecessary-lambda
+        got_grads_tpu = grad_fn_tpu(wl_dev, wg_dev, we_dev, x_dev, ids_dev)
+        hlo_tpu = grad_fn_tpu.lower(wl_dev, wg_dev, we_dev, x_dev, ids_dev).as_text()
 
     want_grads = jax.grad(ref_loss, argnums=(0, 1, 2))(w_logits_np, w_gate_np, w_embed_np)
     for got, want in zip(got_grads, want_grads):
       np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-5)
+    for got, want in zip(got_grads_tpu, want_grads):
+      np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-5)
     self.assertEqual(tuple(got_grads[0].sharding.spec.partitions), (("fsdp", "expert"), None))
     self.assertEqual(tuple(got_grads[1].sharding.spec.partitions), ("fsdp", None))
     self.assertEqual(tuple(got_grads[2].sharding.spec.partitions), (None, ("fsdp", "expert")))
-    # All three weights use reduce-scatter (with 512 -> 768 minor-dim padding for logits and embed).
+    # Non-TPU meshes keep reduce-scatter without TPU SparseCore 512 -> 768 padding or layout pins.
     self.assertGreaterEqual(hlo.count("stablehlo.reduce_scatter"), 3)
-    self.assertIn("768xf32", hlo)
+    self.assertNotIn("768xf32", hlo)
+    self.assertEqual(pin_non_tpu.call_count, 0)
+    # TPU meshes apply both 512 -> 768 minor-dim padding and `_pin_scatter_dim_major`.
+    self.assertGreaterEqual(hlo_tpu.count("stablehlo.reduce_scatter"), 3)
+    self.assertIn("768xf32", hlo_tpu)
+    self.assertGreaterEqual(pin_tpu.call_count, 2)
 
 
 class FsdpPrefetchContextParallelGradTest(unittest.TestCase):
@@ -1488,7 +1585,7 @@ class _ToyLayer(nnx.Module):
 class FsdpPrefetchLayerInputOffloadTest(unittest.TestCase):
   """`decoder_layer_input: offload` in the prefetch pipeline: inputs saved in host memory, same gradients."""
 
-  def _grads(self, decoder_layer_input, length=5):
+  def _grads(self, decoder_layer_input, length=5, *, remat_policy=None, defer=True, use_policy=True):
     """(pipeline gradients, reference gradients, jaxpr text) for a stack of `length` toy layers."""
     mesh = jax.make_mesh((4,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:4])
     dim, batch = 8, 8
@@ -1496,20 +1593,27 @@ class FsdpPrefetchLayerInputOffloadTest(unittest.TestCase):
     graphdef = nnx.graphdef(layers[0])
     params = jax.tree.map(lambda *xs: jnp.stack(xs), *[nnx.state(l, nnx.Param) for l in layers])
     x_np = np.random.default_rng(0).standard_normal((batch, dim)).astype(np.float32)
-    config = types.SimpleNamespace(
-        param_scan_axis=0,
-        shard_mode=ShardMode.EXPLICIT,
-        debug_sharding=False,
-        prefetch_fsdp_defer_grad_reduce_scatter=True,
-        decoder_layer_input=decoder_layer_input,
-    )
+    cfg_kwargs = {
+        "param_scan_axis": 0,
+        "shard_mode": ShardMode.EXPLICIT,
+        "debug_sharding": False,
+        "prefetch_fsdp_defer_grad_reduce_scatter": defer,
+        "decoder_layer_input": decoder_layer_input,
+    }
+    if remat_policy is not None:
+      cfg_kwargs["remat_policy"] = remat_policy
+    config = types.SimpleNamespace(**cfg_kwargs)
     # As remat_policy=custom builds it: `decoder_layer_input` saved or offloaded, `mlpwi` saved.
     offload = decoder_layer_input == "offload"
-    policy = jax.checkpoint_policies.save_and_offload_only_these_names(
-        names_which_can_be_saved=["mlpwi"] + ([] if offload else ["decoder_layer_input"]),
-        names_which_can_be_offloaded=["decoder_layer_input"] if offload else [],
-        offload_src="device",
-        offload_dst="pinned_host",
+    policy = (
+        jax.checkpoint_policies.save_and_offload_only_these_names(
+            names_which_can_be_saved=["mlpwi"] + ([] if offload else ["decoder_layer_input"]),
+            names_which_can_be_offloaded=["decoder_layer_input"] if offload else [],
+            offload_src="device",
+            offload_dst="pinned_host",
+        )
+        if use_policy
+        else None
     )
 
     def loss(p, x):
@@ -1562,6 +1666,422 @@ class FsdpPrefetchLayerInputOffloadTest(unittest.TestCase):
     for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref)):
       np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
     self.assertNotRegex(jaxpr, r"= device_put\b")
+
+  # PR coverage: `test_is_tpu_mesh` and `test_with_memory_kind_avoids_replicated_constraint_on_auto_and_mixed_meshes`.
+  @pytest.mark.scheduled_only
+  def test_offload_requires_custom_remat_policy_and_skips_non_tpu_rs_pin(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    got_full, ref_full, jaxpr_full = self._grads("offload", length=6, remat_policy="full", defer=False, use_policy=False)
+    for g, r in zip(jax.tree.leaves(got_full), jax.tree.leaves(ref_full)):
+      np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-5, atol=1e-5)
+    self.assertNotRegex(jaxpr_full, r"= device_put\b")
+
+    pin_fn = fsdp_prefetch._pin_scatter_dim_major  # pylint: disable=protected-access
+    with mock.patch.object(fsdp_prefetch, "_pin_scatter_dim_major", wraps=pin_fn) as pin_spy:
+      _, _, jaxpr_custom = self._grads("offload", length=6, remat_policy="custom", defer=False)
+    self.assertEqual(len(re.findall(r"= device_put\b", jaxpr_custom)), 4, jaxpr_custom)
+    self.assertEqual(pin_spy.call_count, 0)
+
+    with (
+        mock.patch.object(fsdp_prefetch, "is_tpu_mesh", return_value=True),
+        mock.patch.object(fsdp_prefetch, "_register_overlap_transform"),
+        mock.patch.object(fsdp_prefetch, "_pin_scatter_dim_major", wraps=pin_fn) as pin_tpu_spy,
+    ):
+      self._grads("device", length=2, defer=False, use_policy=False)
+    self.assertGreater(pin_tpu_spy.call_count, 0)
+
+  def test_with_memory_kind_avoids_replicated_constraint_on_auto_and_mixed_meshes(self):
+    def _placement_constraints(mlir_text: str) -> list[tuple[str, str | None]]:
+      """Returns `(placement, operand_sdy_dims)` for each `annotate_device_placement` op."""
+      constraints: dict[str, str] = {}
+      found: list[tuple[str, str | None]] = []
+      for line in mlir_text.splitlines():
+        if "func.func " in line:
+          constraints.clear()
+          continue
+        m_adp = re.search(
+            r'@annotate_device_placement\((%[^\s,)]+)\).*?_xla_buffer_placement = "(pinned_host|device)"',
+            line,
+        )
+        if m_adp:
+          found.append((m_adp.group(2), constraints.get(m_adp.group(1))))
+          continue
+        m_wsc = re.match(r"\s*(%\S+)\s*=\s*sdy\.sharding_constraint\b.*?<[^,]+,\s*(\[[^\]]*\])>", line)
+        if m_wsc:
+          constraints[m_wsc.group(1)] = m_wsc.group(2)
+          continue
+        m_def = re.match(r"\s*(%[^\s:=]+)\s*=", line)
+        if m_def:
+          constraints.pop(m_def.group(1), None)
+      return found
+
+    def _roundtrip(mesh, in_pspec, wsc_pspec, platform):
+      x_aval = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16, sharding=NamedSharding(mesh, in_pspec))
+
+      def fn(x):
+        if wsc_pspec is not None:
+          x = jax.lax.with_sharding_constraint(x, NamedSharding(mesh, wsc_pspec))
+        buf = fsdp_prefetch._host_stack_buffer(x, 4)  # pylint: disable=protected-access
+        buf = fsdp_prefetch._host_stack_write(buf, x, 0)  # pylint: disable=protected-access
+        return fsdp_prefetch._host_stack_read(buf, 0)  # pylint: disable=protected-access
+
+      with jax.sharding.use_abstract_mesh(mesh):
+        mlir_text = jax.jit(fn).trace(x_aval).lower(lowering_platforms=(platform,)).as_text()
+        jaxpr_text = str(jax.make_jaxpr(fn)(x_aval))
+      return _placement_constraints(mlir_text), jaxpr_text
+
+    auto_mesh = AbstractMesh((4,), ("expert",), axis_types=(AxisType.Auto,))
+    mixed_mesh = AbstractMesh((2, 2), ("fsdp", "expert"), axis_types=(AxisType.Explicit, AxisType.Auto))
+    explicit_mesh = _abstract_mesh((4,), ("expert",))
+    empty_mesh = AbstractMesh((), ())
+
+    for platform in ("cuda", "tpu"):
+      with self.subTest(mode="auto", platform=platform):
+        ops, jaxpr = _roundtrip(auto_mesh, PartitionSpec("expert", None), PartitionSpec("expert", None), platform)
+        self.assertEqual([p for p, _ in ops], ["pinned_host", "pinned_host", "device"])
+        for _, dims in ops:
+          self.assertIsNone(dims, f"Unexpected sharding_constraint before annotate_device_placement: {ops}")
+        self.assertIn("MemorySpace.Host", jaxpr)
+        self.assertIn("MemorySpace.Device", jaxpr)
+
+      with self.subTest(mode="mixed", platform=platform):
+        ops, jaxpr = _roundtrip(mixed_mesh, PartitionSpec("expert", "fsdp"), PartitionSpec("expert", None), platform)
+        self.assertEqual([p for p, _ in ops], ["pinned_host", "pinned_host", "device"])
+        for _, dims in ops:
+          self.assertIsNotNone(dims)
+          self.assertIn('"fsdp"', dims)
+          self.assertIn("{?}", dims)
+          self.assertNotIn("{}", dims, f"Unexpected closed empty dim in mixed constraint: {ops}")
+        self.assertIn("MemorySpace.Host", jaxpr)
+        self.assertIn("MemorySpace.Device", jaxpr)
+
+      with self.subTest(mode="explicit", platform=platform):
+        ops, jaxpr = _roundtrip(explicit_mesh, PartitionSpec("expert", None), None, platform)
+        self.assertEqual([p for p, _ in ops], ["pinned_host", "pinned_host", "device"])
+        for _, dims in ops:
+          self.assertEqual(dims, '[{}, {"expert"}, {}]')
+        self.assertIn("memory_kind=pinned_host", jaxpr)
+        self.assertIn("memory_kind=device", jaxpr)
+
+      with self.subTest(mode="empty", platform=platform):
+        ops, _ = _roundtrip(empty_mesh, PartitionSpec(), None, platform)
+        self.assertEqual([p for p, _ in ops], ["pinned_host", "pinned_host", "device"])
+
+    for label, mesh in (("auto", auto_mesh), ("explicit", explicit_mesh)):
+      with self.subTest(invalid_kind=label), jax.sharding.use_abstract_mesh(mesh):
+        x_aval = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec("expert", None)))
+        with self.assertRaisesRegex(ValueError, "Unsupported memory kind"):
+          jax.make_jaxpr(lambda x: fsdp_prefetch._with_memory_kind(x, "unpinned"))(x_aval)  # pylint: disable=protected-access
+
+  def test_host_stack_buffer_prevents_cse_across_identical_shapes(self):
+    def _parse_main_host_buffers(mlir_text: str):
+      in_main = False
+      allocs: dict[str, str] = {}
+      bcasts: dict[str, str] = {}
+      constraints: dict[str, tuple[str, str]] = {}
+      host_bufs: list[tuple[str, str, str, str | None]] = []
+      for line in mlir_text.splitlines():
+        if re.match(r"\s*func\.func\s+(?:public\s+)?@main\b", line):
+          in_main = True
+          continue
+        if in_main and re.match(r"\s*func\.func\b", line):
+          break
+        if not in_main:
+          continue
+        m_alloc = re.match(r"\s*(%\S+)\s*=\s*stablehlo\.custom_call\s+@AllocateBuffer\(\).*?->\s*(tensor<[^>]+>)", line)
+        if m_alloc:
+          allocs[m_alloc.group(1)] = m_alloc.group(2)
+          continue
+        m_bc = re.match(r"\s*(%\S+)\s*=\s*stablehlo\.broadcast_in_dim\s+(%[^\s,]+),\s*dims\s*=\s*\[\]", line)
+        if m_bc:
+          bcasts[m_bc.group(1)] = m_bc.group(2)
+          continue
+        m_wsc = re.match(r"\s*(%\S+)\s*=\s*sdy\.sharding_constraint\s+(%\S+)\s+<[^,]+,\s*(\[[^\]]*\])[^>]*>", line)
+        if m_wsc:
+          constraints[m_wsc.group(1)] = (m_wsc.group(2), m_wsc.group(3))
+          continue
+        m_adp = re.search(r'@annotate_device_placement\((%[^\s,)]+)\).*?_xla_buffer_placement = "pinned_host"', line)
+        if m_adp:
+          cur = m_adp.group(1)
+          outer_dims = constraints[cur][1] if cur in constraints else None
+          while cur in constraints:
+            cur = constraints[cur][0]
+          if cur in bcasts and bcasts[cur] in allocs:
+            seed = bcasts[cur]
+            host_bufs.append((cur, seed, allocs[seed], outer_dims))
+      return allocs, host_bufs
+
+    auto_mesh = AbstractMesh((4,), ("expert",), axis_types=(AxisType.Auto,))
+    mixed_mesh = AbstractMesh((2, 2), ("fsdp", "expert"), axis_types=(AxisType.Explicit, AxisType.Auto))
+    explicit_mesh = _abstract_mesh((4,), ("expert",))
+    empty_mesh = AbstractMesh((), ())
+
+    configs = [
+        ("auto", auto_mesh, PartitionSpec("expert", None), PartitionSpec(None, None), PartitionSpec("expert", None)),
+        ("mixed", mixed_mesh, PartitionSpec("expert", "fsdp"), PartitionSpec(None, None), PartitionSpec("expert", None)),
+        ("explicit", explicit_mesh, PartitionSpec("expert", None), PartitionSpec(None, None), None),
+        ("empty", empty_mesh, PartitionSpec(), PartitionSpec(), None),
+    ]
+    for platform in ("cuda", "tpu"):
+      for mode, mesh, act_spec, meta_spec, wsc_spec in configs:
+        with self.subTest(lowering=mode, platform=platform), jax.sharding.use_abstract_mesh(mesh):
+          act_sds = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16, sharding=NamedSharding(mesh, act_spec))
+          f32_sds = jax.ShapeDtypeStruct((1, 8), jnp.float32, sharding=NamedSharding(mesh, meta_spec))
+          s32_sds = jax.ShapeDtypeStruct((1, 8), jnp.int32, sharding=NamedSharding(mesh, meta_spec))
+          bool_sds = jax.ShapeDtypeStruct((8, 16), jnp.bool_, sharding=NamedSharding(mesh, act_spec))
+          inputs = (act_sds,) * 4 + (f32_sds,) * 2 + (s32_sds,) * 2 + (bool_sds,) * 2
+
+          def fn(*xs, _mesh=mesh, _wsc=wsc_spec):
+            if _wsc is not None:
+              xs = tuple(
+                  jax.lax.with_sharding_constraint(x, NamedSharding(_mesh, _wsc)) if i in (0, 1, 2, 3, 8, 9) else x
+                  for i, x in enumerate(xs)
+              )
+            bufs = tuple(fsdp_prefetch._host_stack_buffer(x, 6) for x in xs)  # pylint: disable=protected-access
+            return bufs
+
+          mlir = jax.jit(fn).trace(*inputs).lower(lowering_platforms=(platform,)).as_text()
+          allocs, host_bufs = _parse_main_host_buffers(mlir)
+          self.assertEqual(len(allocs), 10, f"{mode}/{platform}: {allocs}")
+          for ty in allocs.values():
+            self.assertIn(ty, {"tensor<bf16>", "tensor<f32>", "tensor<i32>", "tensor<i1>"}, f"Non-scalar alloc: {ty}")
+          self.assertEqual(len(host_bufs), 10, f"{mode}/{platform}: {host_bufs}")
+          self.assertEqual(len({b for b, _, _, _ in host_bufs}), 10)
+          self.assertEqual(len({s for _, s, _, _ in host_bufs}), 10)
+          bf16_dims = [d for _, _, ty, d in host_bufs if ty == "tensor<bf16>"]
+          self.assertEqual(len(bf16_dims), 4)
+          for dims in bf16_dims:
+            if mode == "auto":
+              self.assertIsNone(dims)
+            elif mode == "mixed":
+              self.assertIsNotNone(dims)
+              self.assertIn('"fsdp"', dims)
+              self.assertIn("{?}", dims)
+              self.assertNotIn("{}", dims)
+            elif mode == "explicit":
+              self.assertEqual(dims, '[{}, {"expert"}, {}]')
+
+    if jax.device_count() < 4:
+      return
+
+    devs = jax.devices()[:4]
+    rng = np.random.default_rng(0)
+    x_nps = [rng.normal(size=(8, 16)).astype(np.float32) for _ in range(4)]
+    s_nps = [rng.integers(-10, 10, size=(1, 8), dtype=np.int32) for _ in range(2)]
+    p_nps = [(rng.random((8, 16)) > 0.5) for _ in range(2)]
+
+    run_meshes = [
+        (
+            ShardMode.EXPLICIT.value,
+            jax.make_mesh((4,), ("expert",), axis_types=(AxisType.Explicit,), devices=devs),
+            PartitionSpec("expert", None),
+        ),
+        (
+            ShardMode.AUTO.value,
+            jax.make_mesh((4,), ("expert",), axis_types=(AxisType.Auto,), devices=devs),
+            PartitionSpec("expert", None),
+        ),
+        (
+            "mixed",
+            jax.make_mesh((2, 2), ("fsdp", "expert"), axis_types=(AxisType.Explicit, AxisType.Auto), devices=devs),
+            PartitionSpec("expert", "fsdp"),
+        ),
+    ]
+    for label, mesh, act_spec in run_meshes:
+      with self.subTest(parity=label), jax.set_mesh(mesh):
+        act_sh = NamedSharding(mesh, act_spec)
+        rep_sh = NamedSharding(mesh, PartitionSpec(None, None))
+        xs = tuple(jax.device_put(jnp.asarray(a, jnp.bfloat16), act_sh) for a in x_nps)
+        ss = tuple(jax.device_put(jnp.asarray(a, jnp.int32), rep_sh) for a in s_nps)
+        ps = tuple(jax.device_put(jnp.asarray(a, jnp.bool_), act_sh) for a in p_nps)
+
+        @jax.jit
+        def roundtrip(acts, ints, preds):
+          buf_a = tuple(fsdp_prefetch._host_stack_buffer(t, 6) for t in acts)  # pylint: disable=protected-access
+          buf_s = tuple(fsdp_prefetch._host_stack_buffer(t, 6) for t in ints)  # pylint: disable=protected-access
+          buf_p = tuple(fsdp_prefetch._host_stack_buffer(t, 6) for t in preds)  # pylint: disable=protected-access
+
+          def body(carry, idx):
+            ba, bs, bp = carry
+            ba = tuple(
+                fsdp_prefetch._host_stack_write(b, t + idx.astype(jnp.bfloat16) * (k + 1), idx)  # pylint: disable=protected-access
+                for k, (b, t) in enumerate(zip(ba, acts))
+            )
+            bs = tuple(
+                fsdp_prefetch._host_stack_write(b, t + idx * (k + 3), idx)  # pylint: disable=protected-access
+                for k, (b, t) in enumerate(zip(bs, ints))
+            )
+            bp = tuple(
+                fsdp_prefetch._host_stack_write(b, jnp.logical_xor(t, (idx % 2) == k), idx)  # pylint: disable=protected-access
+                for k, (b, t) in enumerate(zip(bp, preds))
+            )
+            return (ba, bs, bp), None
+
+          (buf_a, buf_s, buf_p), _ = jax.lax.scan(body, (buf_a, buf_s, buf_p), jnp.arange(6, dtype=jnp.int32), unroll=2)
+          full_a = tuple(fsdp_prefetch._host_stack_read(b, 4) for b in buf_a)  # pylint: disable=protected-access
+          # Partial-leaf reads matching batch_split reading a subtree or single leaf.
+          sub_a = tuple(fsdp_prefetch._host_stack_read(b, 2) for b in (buf_a[1], buf_a[3]))  # pylint: disable=protected-access
+          single_a = fsdp_prefetch._host_stack_read(buf_a[2], 5)  # pylint: disable=protected-access
+          out_s = tuple(fsdp_prefetch._host_stack_read(b, 3) for b in buf_s)  # pylint: disable=protected-access
+          out_p = tuple(fsdp_prefetch._host_stack_read(b, 1) for b in buf_p)  # pylint: disable=protected-access
+          return full_a, sub_a, single_a, out_s, out_p
+
+        full_a, sub_a, single_a, out_s, out_p = roundtrip(xs, ss, ps)
+        for k in range(4):
+          exp = np.asarray(jnp.asarray(x_nps[k], jnp.bfloat16) + jnp.bfloat16(4 * (k + 1)))
+          np.testing.assert_array_equal(np.asarray(full_a[k]), exp)
+        for got, k in zip(sub_a, (1, 3)):
+          exp = np.asarray(jnp.asarray(x_nps[k], jnp.bfloat16) + jnp.bfloat16(2 * (k + 1)))
+          np.testing.assert_array_equal(np.asarray(got), exp)
+        np.testing.assert_array_equal(
+            np.asarray(single_a), np.asarray(jnp.asarray(x_nps[2], jnp.bfloat16) + jnp.bfloat16(15))
+        )
+        for k in range(2):
+          np.testing.assert_array_equal(np.asarray(out_s[k]), s_nps[k] + 3 * (k + 3))
+          np.testing.assert_array_equal(np.asarray(out_p[k]), np.logical_xor(p_nps[k], 1 == k))
+
+    # Short PartitionSpec on 3D tensor, shard_map(check_vma=True), and SingleDeviceSharding.
+    exp_mesh = jax.make_mesh((4,), ("expert",), axis_types=(AxisType.Explicit,), devices=devs)
+    with jax.set_mesh(exp_mesh):
+      x3 = jax.device_put(
+          jnp.arange(128, dtype=jnp.bfloat16).reshape(4, 4, 8), NamedSharding(exp_mesh, PartitionSpec("expert"))
+      )
+      b3_shape = jax.eval_shape(lambda t: fsdp_prefetch._host_stack_buffer(t, 4), x3)  # pylint: disable=protected-access
+      self.assertEqual(b3_shape.shape, (4, 4, 4, 8))
+      got3 = jax.jit(
+          lambda t: fsdp_prefetch._host_stack_read(  # pylint: disable=protected-access
+              fsdp_prefetch._host_stack_write(fsdp_prefetch._host_stack_buffer(t, 4), t, 2), 2  # pylint: disable=protected-access
+          )
+      )(x3)
+      np.testing.assert_array_equal(np.asarray(got3), np.asarray(x3))
+
+      @jax.shard_map(
+          mesh=exp_mesh, in_specs=PartitionSpec("expert", None), out_specs=PartitionSpec("expert", None), check_vma=True
+      )
+      def sm_fn(t):
+        b = fsdp_prefetch._host_stack_buffer(t, 4)  # pylint: disable=protected-access
+        return fsdp_prefetch._host_stack_read(fsdp_prefetch._host_stack_write(b, t, 1), 1)  # pylint: disable=protected-access
+
+      x2 = jax.device_put(jnp.asarray(x_nps[0], jnp.bfloat16), NamedSharding(exp_mesh, PartitionSpec("expert", None)))
+      np.testing.assert_array_equal(np.asarray(jax.jit(sm_fn)(x2)), np.asarray(x2))
+
+    x_single = jax.device_put(jnp.asarray(x_nps[0], jnp.bfloat16), jax.sharding.SingleDeviceSharding(devs[0]))
+    got_single = jax.jit(
+        lambda t: fsdp_prefetch._host_stack_read(  # pylint: disable=protected-access
+            fsdp_prefetch._host_stack_write(fsdp_prefetch._host_stack_buffer(t, 4), t, 1), 1  # pylint: disable=protected-access
+        )
+    )(x_single)
+    np.testing.assert_array_equal(np.asarray(got_single), np.asarray(x_single))
+
+  @pytest.mark.gpu_only
+  def test_host_stack_buffer_compiles_without_host_to_host_copies_gpu(self):
+    devs = np.array(jax.devices()[:4] if jax.device_count() >= 4 else jax.devices())
+    self._assert_host_stack_buffers_compile_without_host_copies(devs)
+
+  @pytest.mark.tpu_only
+  def test_host_stack_buffer_compiles_without_host_to_host_copies_tpu(self):
+    from jax.experimental import topologies  # pylint: disable=import-outside-toplevel
+
+    devs = np.array(topologies.get_topology_desc(platform="tpu", topology_name="v6e:2x2").devices)
+    self._assert_host_stack_buffers_compile_without_host_copies(devs)
+
+  def _assert_host_stack_buffers_compile_without_host_copies(self, devs):
+    """Compiles identical-shape host stacks and checks distinct S(5) allocations with no S(5) copies."""
+
+    n_devs = devs.size
+    mesh_cases = [
+        (
+            "auto",
+            Mesh(devs, ("expert",), axis_types=(AxisType.Auto,)),
+            PartitionSpec("expert", None),
+            (32 * n_devs, 256),
+            True,
+        ),
+        (
+            "explicit",
+            Mesh(devs, ("expert",), axis_types=(AxisType.Explicit,)),
+            PartitionSpec("expert", None),
+            (32 * n_devs, 256),
+            False,
+        ),
+    ]
+    if n_devs == 4:
+      mesh_cases.append(
+          (
+              "mixed",
+              Mesh(devs.reshape(2, 2), ("fsdp", "expert"), axis_types=(AxisType.Explicit, AxisType.Auto)),
+              PartitionSpec("expert", "fsdp"),
+              (64, 512),
+              True,
+          )
+      )
+    for mode, mesh, act_spec, act_shape, add_wsc in mesh_cases:
+      with self.subTest(mode=mode):
+        act_sh = NamedSharding(mesh, act_spec)
+        wsc_sh = NamedSharding(mesh, PartitionSpec("expert", None))
+        meta_sh = NamedSharding(mesh, PartitionSpec(None, None))
+        act_sds = jax.ShapeDtypeStruct(act_shape, jnp.bfloat16, sharding=act_sh)
+        s32_sds = jax.ShapeDtypeStruct((1, 64), jnp.int32, sharding=meta_sh)
+        f32_sds = jax.ShapeDtypeStruct((1, 64), jnp.float32, sharding=meta_sh)
+
+        def fn(a0, a1, a2, a3, i0, i1, f0, f1, _add_wsc=add_wsc, _wsc_sh=wsc_sh):
+          acts = (a0, a1, a2, a3)
+          if _add_wsc:
+            acts = tuple(jax.lax.with_sharding_constraint(t, _wsc_sh) for t in acts)
+          buf_a = tuple(fsdp_prefetch._host_stack_buffer(t, 6) for t in acts)  # pylint: disable=protected-access
+          buf_i = tuple(fsdp_prefetch._host_stack_buffer(t, 6) for t in (i0, i1))  # pylint: disable=protected-access
+          buf_f = tuple(fsdp_prefetch._host_stack_buffer(t, 6) for t in (f0, f1))  # pylint: disable=protected-access
+
+          def body(carry, idx):
+            ts, ba, bi, bf = carry
+            ts2 = tuple(t + idx.astype(jnp.bfloat16) * (k + 1) for k, t in enumerate(ts))
+            if _add_wsc:
+              ts2 = tuple(jax.lax.with_sharding_constraint(t, _wsc_sh) for t in ts2)
+            ba2 = tuple(fsdp_prefetch._host_stack_write(b, t, idx) for b, t in zip(ba, ts2))  # pylint: disable=protected-access
+            bi2 = tuple(fsdp_prefetch._host_stack_write(b, t + idx, idx) for b, t in zip(bi, (i0, i1)))  # pylint: disable=protected-access
+            bf2 = tuple(fsdp_prefetch._host_stack_write(b, t + idx.astype(jnp.float32), idx) for b, t in zip(bf, (f0, f1)))  # pylint: disable=protected-access
+            return (ts2, ba2, bi2, bf2), None
+
+          (ts_end, buf_a, buf_i, buf_f), _ = jax.lax.scan(
+              body, (acts, buf_a, buf_i, buf_f), jnp.arange(6, dtype=jnp.int32), unroll=2
+          )
+
+          def bwd(acc, idx):
+            ra = [fsdp_prefetch._host_stack_read(b, idx) for b in buf_a]  # pylint: disable=protected-access
+            ri = [fsdp_prefetch._host_stack_read(b, idx).sum() for b in buf_i]  # pylint: disable=protected-access
+            rf = [fsdp_prefetch._host_stack_read(b, idx).sum() for b in buf_f]  # pylint: disable=protected-access
+            return (
+                acc
+                + ra[0]
+                + ra[1]
+                + ra[2]
+                + ra[3]
+                + (ri[0] + ri[1]).astype(jnp.bfloat16)
+                + (rf[0] + rf[1]).astype(jnp.bfloat16),
+                None,
+            )
+
+          out, _ = jax.lax.scan(bwd, ts_end[0], jnp.arange(5, -1, -1, dtype=jnp.int32), unroll=2)
+          return out
+
+        in_sh = (act_sh,) * 4 + (meta_sh,) * 4
+        with jax.set_mesh(mesh):
+          hlo = (
+              jax.jit(fn, in_shardings=in_sh, out_shardings=act_sh)
+              .lower(act_sds, act_sds, act_sds, act_sds, s32_sds, s32_sds, f32_sds, f32_sds)
+              .compile()
+              .as_text()
+          )
+        s5_allocs = [ln.strip() for ln in hlo.splitlines() if "AllocateBuffer" in ln and "S(5)" in ln]
+        s5_copies = [ln.strip() for ln in hlo.splitlines() if re.search(r"S\(5\)[^\n]*\bcopy\(", ln)]
+        bf16_allocs = [ln for ln in s5_allocs if "bf16[6,32,256]" in ln]
+        s32_allocs = [ln for ln in s5_allocs if "s32[6,1,64]" in ln]
+        f32_allocs = [ln for ln in s5_allocs if "f32[6,1,64]" in ln]
+        self.assertEqual(len(bf16_allocs), 4, s5_allocs)
+        self.assertEqual(len(s32_allocs), 2, s5_allocs)
+        self.assertEqual(len(f32_allocs), 2, s5_allocs)
+        self.assertEqual(s5_copies, [], f"Unexpected S(5) copies: {s5_copies}")
 
 
 class FsdpPrefetchContextParallelPipelineTest(unittest.TestCase):

@@ -354,7 +354,26 @@ def aot_compile_step(p_step, lower_args, compiler_options=None, prefix=""):
   """Lowers and compiles p_step ahead of time (warms the executable cache) and prints its memory stats."""
   jit_compiler_options = getattr(getattr(p_step, "_jit_info", None), "compiler_options_kvs", ())
   compile_options = None if (not compiler_options or jit_compiler_options) else compiler_options
-  compiled = p_step.lower(*lower_args).compile(compiler_options=compile_options)
+  lowered = p_step.lower(*lower_args)
+  cur_mesh = jax.sharding.get_abstract_mesh()
+  explicit_axes = tuple(
+      name
+      for name, axis_type in zip(cur_mesh.axis_names, cur_mesh.axis_types)
+      if axis_type == jax.sharding.AxisType.Explicit
+  )
+  if explicit_axes:
+    # Lowering already captured explicit shardings. During compile(), JAX runs `custom_partitioning`
+    # callbacks (e.g. Transformer Engine fused attention) under the ambient abstract mesh; leaving
+    # Explicit axes active wraps callback ops in `Sharding` custom calls that survive past SPMD and
+    # fail at codegen. Relax only Explicit axes to Auto while keeping `axis_names` intact (TE reads
+    # `get_abstract_mesh().axis_names`). Lazy compiles bypassing `aot_compile_step` (such as
+    # `jax_enable_pgle=True` or direct `jax.jit` calls inside `jax.set_mesh(explicit_mesh)`) are not
+    # covered here.
+    auto_mesh = cur_mesh.update_axis_types({name: jax.sharding.AxisType.Auto for name in explicit_axes})
+    with jax.sharding.use_abstract_mesh(auto_mesh):
+      compiled = lowered.compile(compiler_options=compile_options)
+  else:
+    compiled = lowered.compile(compiler_options=compile_options)
   max_utils.print_compiled_memory_stats(compiled.memory_analysis(), prefix=prefix)
   return compiled
 

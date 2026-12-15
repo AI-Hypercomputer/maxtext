@@ -2590,6 +2590,16 @@ class MoEGeneral(BaseModel):
   def validate_moe_sharding_strategy(self) -> "MoEGeneral":
     """Ensure that only one MoE FSDP sharding strategy is active at a time."""
     if (
+        self.moe_pin_sparse_core_all_gathers
+        or self.moe_pin_sparse_core_ep_all_gathers
+        or self.moe_pin_sparse_core_fsdp_all_gathers
+        or self.moe_pin_sparse_core_fsdp_all_gathers_fwd_only
+    ) and getattr(self, "hardware", None) in ("gpu", "gpu_multiprocess"):
+      raise ValueError(
+          "SparseCore pinning for MoE all-gathers (`moe_pin_sparse_core_*`) "
+          f"is not supported on GPU (got hardware={self.hardware!r})."
+      )
+    if (
         self.moe_pin_sparse_core_all_gathers or self.moe_pin_sparse_core_fsdp_all_gathers
     ) and self.moe_fsdp_use_two_stage_all_gather:
       raise ValueError(
@@ -2758,8 +2768,10 @@ class MoEKernels(BaseModel):
       description=(
           "Whether to use TransformerEngine grouped_dense for sparse MoE grouped GEMM on GPU. "
           "Incompatible with megablox and use_tokamax_gmm; quantization is not supported yet. "
-          "Requires one local device per process: TE v1 copies group_sizes D2H and deadlocks "
-          "in single-process multi-device shard_map."
+          "Supports multiple local GPUs per process when TE v2 grouped GEMM is available "
+          "(unquantized bfloat16 on SM90-SM110 with cuBLAS 13.3+, or 13.4+ on SM90); otherwise "
+          "TE v1 requires one local device per process because it copies group_sizes D2H and "
+          "deadlocks in single-process multi-device shard_map."
       ),
   )
 
@@ -7104,6 +7116,11 @@ def _validate_batch_split(config: Any) -> None:
   )
   if using_pp:
     max_logging.warning("enable_batch_split=True does not batch-split the pipeline-parallel stages.")
+  if getattr(config, "te_moe_block", False):
+    max_logging.warning(
+        "enable_batch_split=True does not support te_moe_block=True;"
+        " the MoE layers will fall back to the regular/prefetch scan."
+    )
   if config.prefetch_fsdp_weights and getattr(config, "prefetch_fsdp_fp8_weights", False):
     max_logging.warning(
         "enable_batch_split=True does not support prefetch_fsdp_fp8_weights=True yet;"
@@ -7283,6 +7300,86 @@ def _validate_weight_planner(config: Any) -> None:
 # ----------------------------------------------------------------------------
 # Main Config Class
 # ----------------------------------------------------------------------------
+
+
+_TE_GROUPED_GEMM_V2_BAD_CUBLAS_MIN = 130700
+_TE_GROUPED_GEMM_V2_BAD_CUBLAS_MAX_EXCL = 130801
+
+
+def te_grouped_gemm_compute_dtype(*dtypes: Any) -> jax.numpy.dtype:
+  """Returns the narrowest dtype shared across TransformerEngine grouped_dense operands."""
+  return min((jax.numpy.dtype(dt) for dt in dtypes), key=lambda dt: dt.itemsize)
+
+
+def is_te_grouped_gemm_v2_supported(dtype: Any) -> bool:
+  """Returns True when TE's sync-free v2 grouped GEMM supports `dtype` on local GPUs.
+
+  Probes unquantized bfloat16 with `has_bias=False` (TE v2 does not fuse bias; callers apply
+  bias after `grouped_dense`). Callers that must avoid eager GPU initialization should check
+  `jax.distributed.is_initialized()` or `xla_bridge.backends_are_initialized()` first.
+  """
+  dt = jax.numpy.dtype(dtype)
+  if dt != jax.numpy.bfloat16:
+    return False
+  try:
+    local_devs = jax.local_devices()
+  except (RuntimeError, OSError, jax.errors.JaxRuntimeError):
+    return False
+  if not local_devs or any(d.platform != "gpu" for d in local_devs):
+    return False
+  try:
+    # pylint: disable=import-outside-toplevel  # pytype: disable=import-error
+    from transformer_engine.jax import cpp_extensions as tex
+    from transformer_engine.jax.quantize import ScalingMode
+  except (ImportError, OSError, jax.errors.JaxRuntimeError):
+    return False
+  check_fn = getattr(tex, "is_v2_grouped_gemm_supported", None)
+  if check_fn is None:
+    return False
+  try:
+    # Raises RuntimeError when NVTE_JAX_ENFORCE_V2_GROUPED_GEMM=1 and v2 is unsupported.
+    supported, _ = check_fn(ScalingMode.NO_SCALING, dt, has_bias=False)
+  except (RuntimeError, OSError, ValueError):
+    return False
+  if not supported:
+    return False
+  try:
+    # pylint: disable=import-outside-toplevel  # pytype: disable=import-error
+    import transformer_engine_jax
+  except (ImportError, OSError):
+    return True
+  try:
+    get_cc = getattr(transformer_engine_jax, "get_device_compute_capability", None)
+    ccs = [get_cc(i) for i in range(len(local_devs))] if get_cc is not None else []
+    if ccs and (min(ccs) < 90 or max(ccs) > 110):
+      return False
+    get_cublas = getattr(transformer_engine_jax, "get_cublasLt_version", None)
+    if get_cublas is not None:
+      min_cublas = 130400 if (ccs and min(ccs) < 100) else 130300
+      if get_cublas() < min_cublas:
+        return False
+  except (RuntimeError, OSError):
+    return False
+  return True
+
+
+def validate_te_grouped_gemm_v2_runtime() -> None:
+  """Rejects cuBLASLt versions with known grouped GEMM correctness bugs when TE v2 is active."""
+  try:
+    # pylint: disable=import-outside-toplevel  # pytype: disable=import-error
+    import transformer_engine_jax
+  except (ImportError, OSError):
+    return
+  get_cublas = getattr(transformer_engine_jax, "get_cublasLt_version", None)
+  if get_cublas is None:
+    return
+  cublas_ver = get_cublas()
+  if _TE_GROUPED_GEMM_V2_BAD_CUBLAS_MIN <= cublas_ver < _TE_GROUPED_GEMM_V2_BAD_CUBLAS_MAX_EXCL:
+    raise ValueError(
+        "use_te_grouped_gemm=True selects TransformerEngine v2 grouped GEMM, which is affected by a "
+        f"known cuBLASLt correctness bug in cuBLAS {cublas_ver} (13.7.0 through 13.8.0; fixed in 13.8.1+). "
+        "Upgrade cuBLAS to 13.8.1+ or set use_te_grouped_gemm=False."
+    )
 
 
 def _validate_moe_unsliced_prefused_wi(config) -> None:
@@ -7648,6 +7745,8 @@ class MaxTextConfig(
       raise ValueError(f"check_vma requires shard_mode='auto', got shard_mode='{self.shard_mode.value}'.")
     if self.use_tokamax_gmm:
       raise ValueError("check_vma is not yet supported with tokamax gmm kernel.")
+    if self.use_te_grouped_gemm:
+      raise ValueError("check_vma is not yet supported with use_te_grouped_gemm.")
     if self.use_ragged_sort:
       raise ValueError("check_vma is not yet supported with ragged sort kernel.")
     if self.use_ring_of_experts:
@@ -7841,6 +7940,8 @@ class MaxTextConfig(
       raise ValueError("moe_tc_window_routing=True requires moe_tc_ragged_sort=True.")
     if not self.moe_tc_ragged_sort:
       return
+    if self.hardware in ("gpu", "gpu_multiprocess"):
+      raise ValueError(f"moe_tc_ragged_sort=True is not supported on GPU (got hardware={self.hardware!r}).")
     if not self.use_ring_of_experts:
       raise ValueError("moe_tc_ragged_sort=True requires use_ring_of_experts=True.")
     if not self.use_ragged_sort:
@@ -7935,14 +8036,31 @@ class MaxTextConfig(
     # TE v1 grouped GEMM copies group_sizes D2H and stream-syncs inside the FFI.
     # Under a single-process multi-device shard_map that host thread never
     # reaches the collective rendezvous, so the job hangs instead of failing.
-    # Same constraint as te_comm_gemm_overlap: one local device per process.
-    if jax.distributed.is_initialized() and jax.local_device_count() > 1:
-      raise ValueError(
-          "use_te_grouped_gemm=True requires one local device per process "
-          f"(got jax.local_device_count()={jax.local_device_count()}). "
-          "Launch with one GPU per rank (e.g. SLURM_STEP_GPUS / gpu_per_device_run.sh); "
-          "do not pass several devices to a single process."
-      )
+    # TE v2 is device-side and safe across multiple local GPUs. Avoid touching
+    # JAX devices until a backend is initialized so config parsing does not
+    # eagerly initialize CUDA; RoutedMoE.__init__ re-checks once a mesh exists.
+    from jax._src import xla_bridge  # pylint: disable=import-outside-toplevel,protected-access
+
+    dist_init = jax.distributed.is_initialized()
+    backends_init = dist_init or xla_bridge.backends_are_initialized()
+    if backends_init and not self.compile_topology and not self.internal_compile:
+      local_count = jax.local_device_count()
+      has_gpu = any(d.platform == "gpu" for d in jax.local_devices())
+      effective_dtype = te_grouped_gemm_compute_dtype(self.weight_dtype, self.dtype)
+      if local_count > 1 and (dist_init or has_gpu):
+        if is_te_grouped_gemm_v2_supported(effective_dtype):
+          validate_te_grouped_gemm_v2_runtime()
+        else:
+          raise ValueError(
+              "use_te_grouped_gemm=True requires one local device per process "
+              f"(got jax.local_device_count()={local_count}) unless TransformerEngine v2 grouped GEMM "
+              "is available (unquantized bfloat16 on SM90-SM110 GPUs with cuBLAS 13.3+, or 13.4+ on SM90; "
+              f"got effective compute dtype {effective_dtype}). "
+              "Launch with one GPU per rank (e.g. SLURM_STEP_GPUS / tools/orchestration/gpu_per_device_run.sh); "
+              "do not pass several devices to a single process."
+          )
+      elif has_gpu and is_te_grouped_gemm_v2_supported(effective_dtype):
+        validate_te_grouped_gemm_v2_runtime()
 
   def _validate_kvcache_quantization(self):
     """Validates that quantize_kvcache is not combined with unsupported attention or cache settings."""

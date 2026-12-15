@@ -4,7 +4,9 @@
 # The documented single-host GPU flow (docs/run_maxtext/run_maxtext_single_host_gpu.md)
 # uses NNODES=1, i.e. one process driving every GPU, and gpu_multi_process_run.sh
 # runs one process per *node*. Neither works with the TransformerEngine grouped
-# GEMM backend (use_te_grouped_gemm=true): TE's v1 grouped GEMM copies group_sizes
+# GEMM backend (use_te_grouped_gemm=true) on TE v1 (older TE, ROCm, or non-bf16;
+# TE v2 handles unquantized bf16 on SM90-SM110 with cuBLAS 13.3+/13.4+ without a
+# host sync): TE's v1 grouped GEMM copies group_sizes
 # device-to-host inside its FFI, and that host sync deadlocks when a single
 # process drives several devices - the blocked thread never reaches the collective
 # rendezvous the other devices are waiting on.

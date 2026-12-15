@@ -26,10 +26,15 @@ from flax.linen import partitioning as nn_partitioning
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 import qwix
 
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.kernels import sort_activations
+from maxtext.layers import batch_split
+from maxtext.layers import batch_split_ragged
+from maxtext.layers import fsdp_prefetch
 from maxtext.layers import moe as moe_lib
 from maxtext.layers.initializers import nd_dense_init
 from maxtext.utils import maxtext_utils
@@ -501,7 +506,11 @@ class MoeBatchSplitRaggedTest(parameterized.TestCase):
 
     def _nan_empty(shape, dtype=jnp.float32, out_sharding=None, **kwargs):
       del out_sharding, kwargs
-      return jnp.full(shape, jnp.nan, dtype=dtype)
+      dt = jnp.dtype(dtype)
+      if jnp.issubdtype(dt, jnp.integer):
+        fill = -1 if jnp.issubdtype(dt, jnp.signedinteger) else jnp.iinfo(dt).max
+        return jnp.full(shape, fill, dtype=dt)
+      return jnp.full(shape, jnp.nan, dtype=dt)
 
     q_rule = qwix.QtRule(
         module_path=".*",
@@ -560,6 +569,569 @@ class MoeBatchSplitRaggedTest(parameterized.TestCase):
         losses[use_ragged_sort] = float(val)
 
     np.testing.assert_allclose(losses[True], losses[False], rtol=1e-5, atol=1e-5)
+
+  # PR coverage: existing `test_batch_split_ragged_forward_and_grad_parity` + `batch_split_ragged_test.py`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(("dense_sort", False), ("ragged_sort", True))
+  def test_w_safe_masks_nan_tail_and_handles_zero_weights_with_mlp_bias(self, use_ragged_sort: bool):
+    """NaN padding in `w_recv` and zero valid routing weights stay finite in fwd and bwd with `mlp_bias=True`."""
+    cfg = _make_dsv3_moe_config(
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        n_routing_groups=2,
+        topk_routing_group=1,
+        use_ragged_sort=use_ragged_sort,
+        ragged_buffer_factor=-1.0,
+        mlp_bias=True,
+        load_balance_loss_weight=0.0,
+    )
+    mesh, moe_mod, x, _ = _create_sharded_moe_and_inputs(cfg)
+    graphdef, params, rest = nnx.split(moe_mod, nnx.Param, ...)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      moe_in, route_in, _ = jax.jit(lambda p, xi: nnx.merge(graphdef, p, rest).batch_split_route(xi))(params, x)
+      xv, xs, route_ag = jax.jit(lambda p, mi, ri: nnx.merge(graphdef, p, rest).batch_split_dispatch(mi, ri))(
+          params, moe_in, route_in
+      )
+      w_recv, dens, sel, mask, meta = route_ag
+      w_spec = jax.typeof(w_recv).sharding.spec
+      ash_spec = jax.typeof(meta.all_shards_group_sizes).sharding.spec
+
+      def _build_w(w_r, ash_r, *, tail_val: float, _w_spec=w_spec, _ash_spec=ash_spec, _mesh=mesh):
+        def _fn(wl, al):
+          kept = jnp.sum(al[0][:, jax.lax.axis_index("expert")])
+          idx = jnp.arange(wl.shape[1], dtype=kept.dtype)
+          valid = idx < kept
+          w_zeroed = jnp.where(valid & (idx % 2 == 0), jnp.float32(0.0), wl[0])
+          return jnp.where(valid, w_zeroed, jnp.float32(tail_val))[None]
+
+        return jax.shard_map(_fn, mesh=_mesh, in_specs=(_w_spec, _ash_spec), out_specs=_w_spec)(w_r, ash_r)
+
+      w_clean = jax.jit(lambda w_r, a_r: _build_w(w_r, a_r, tail_val=0.0))(w_recv, meta.all_shards_group_sizes)
+      w_nan = jax.jit(lambda w_r, a_r: _build_w(w_r, a_r, tail_val=float("nan")))(w_recv, meta.all_shards_group_sizes)
+      self.assertTrue(bool(jnp.any(jnp.isnan(w_nan))), "Expected at least one padded tail slot in w_recv.")
+
+      yp_probe = jax.jit(lambda p: nnx.merge(graphdef, p, rest).batch_split_experts(moe_in, xv, xs, route_ag)[0])(params)
+      yp_weight = jax.device_put(
+          jnp.asarray(np.random.default_rng(13).normal(0.0, 0.5, size=yp_probe.shape), dtype=jnp.float32),
+          yp_probe.sharding,
+      )
+
+      def _exp_loss(
+          p,
+          xv_in,
+          w_in,
+          _gd=graphdef,
+          _rest=rest,
+          _mi=moe_in,
+          _xs=xs,
+          _dens=dens,
+          _sel=sel,
+          _mask=mask,
+          _meta=meta,
+          _yw=yp_weight,
+      ):
+        m = nnx.merge(_gd, p, _rest)
+        yp, _, _ = m.batch_split_experts(_mi, xv_in, _xs, (w_in, _dens, _sel, _mask, _meta))
+        return jnp.sum(yp.astype(jnp.float32) * _yw)
+
+      val_grad = jax.jit(jax.value_and_grad(_exp_loss, argnums=(0, 1, 2)))
+      loss_clean, (gp_c, gxv_c, gw_c) = val_grad(params, xv, w_clean)
+      loss_nan, (gp_n, gxv_n, gw_n) = val_grad(params, xv, w_nan)
+      self.assertTrue(bool(np.isfinite(np.asarray(loss_nan))))
+      np.testing.assert_allclose(np.asarray(loss_nan), np.asarray(loss_clean), rtol=1e-5, atol=1e-5, equal_nan=False)
+      self.assertTrue(bool(np.all(np.isfinite(np.asarray(gxv_n)))))
+      np.testing.assert_allclose(np.asarray(gxv_n), np.asarray(gxv_c), rtol=1e-5, atol=1e-5, equal_nan=False)
+      self.assertTrue(bool(np.all(np.isfinite(np.asarray(gw_n)))))
+      np.testing.assert_allclose(np.asarray(gw_n), np.asarray(gw_c), rtol=1e-5, atol=1e-5, equal_nan=False)
+      for lc, ln in zip(jax.tree_util.tree_leaves(gp_c), jax.tree_util.tree_leaves(gp_n)):
+        ln_np = np.asarray(ln)
+        self.assertTrue(bool(np.all(np.isfinite(ln_np))))
+        np.testing.assert_allclose(ln_np, np.asarray(lc), rtol=1e-5, atol=1e-5, equal_nan=False)
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` and `test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  def test_batch_split_dispatch_and_combine_bwd_forward_kwargs(self):
+    """Forwards `precomputed_meta`/`precomputed_w_recv` and `defer_dequant` in ragged mode; RoE ignores them."""
+    cfg = _make_dsv3_moe_config(
+        use_ring_of_experts=False,
+        moe_quantize_combine_bwd_method="fixed,16.0",
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+    )
+    mesh, moe_mod, x, _ = _create_sharded_moe_and_inputs(cfg)
+    graphdef, params, rest = nnx.split(moe_mod, nnx.Param, ...)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      with mock.patch.object(batch_split_ragged, "dispatch", return_value="ok_disp") as disp_mock:
+        res_d = moe_mod.batch_split_dispatch("m_in", ("r",), precomputed_meta="meta", precomputed_w_recv="w_r")
+      self.assertEqual(res_d, "ok_disp")
+      disp_mock.assert_called_once_with(
+          moe_mod, "m_in", ("r",), precomputed_meta="meta", precomputed_w_recv="w_r", defer_dequant=False
+      )
+
+      with mock.patch.object(batch_split_ragged, "dispatch", return_value="ok_dd") as disp_dd_mock:
+        res_dd = moe_mod.batch_split_dispatch("m_in", ("r",), defer_dequant=True)
+      self.assertEqual(res_dd, "ok_dd")
+      disp_dd_mock.assert_called_once_with(
+          moe_mod, "m_in", ("r",), precomputed_meta=None, precomputed_w_recv=None, defer_dequant=True
+      )
+
+      with mock.patch.object(batch_split_ragged, "combine", return_value="ok_cp") as comb_mock:
+        res_cp = moe_mod.batch_split_combine("yp", "m_in", route_ag=("rag",), prequantized=True)
+      self.assertEqual(res_cp, "ok_cp")
+      comb_mock.assert_called_once_with(moe_mod, "yp", "m_in", ("rag",), prequantized=True)
+
+      with mock.patch.object(batch_split_ragged, "combine_bwd", return_value="ok_cb") as cb_mock:
+        res_c = moe_mod.batch_split_combine_bwd("g", "m_in", route_ag=("rag",), defer_dequant=True)
+      self.assertEqual(res_c, "ok_cb")
+      cb_mock.assert_called_once_with(moe_mod, "g", "m_in", ("rag",), defer_dequant=True)
+
+      # End-to-end parity with precomputed routing and deferred combine_bwd dequantization.
+      moe_in, route_in, _ = jax.jit(lambda p, xi: nnx.merge(graphdef, p, rest).batch_split_route(xi))(params, x)
+      xv_ref, xs_ref, route_ag = jax.jit(lambda p, mi, ri: nnx.merge(graphdef, p, rest).batch_split_dispatch(mi, ri))(
+          params, moe_in, route_in
+      )
+      xv_pre, xs_pre, _ = jax.jit(
+          lambda p, mi, ri, meta, wr: nnx.merge(graphdef, p, rest).batch_split_dispatch(
+              mi, ri, precomputed_meta=meta, precomputed_w_recv=wr
+          )
+      )(params, moe_in, route_in, route_ag[4], route_ag[0])
+      self.assertIsNone(xs_ref)
+      self.assertIsNone(xs_pre)
+      np.testing.assert_allclose(np.asarray(xv_pre, jnp.float32), np.asarray(xv_ref, jnp.float32), rtol=0, atol=0)
+
+      g_plain = jax.jit(
+          lambda p: nnx.merge(graphdef, p, rest).batch_split_combine_bwd(x, moe_in, route_ag, defer_dequant=False)
+      )(params)
+      g_def = jax.jit(
+          lambda p: nnx.merge(graphdef, p, rest).batch_split_combine_bwd(x, moe_in, route_ag, defer_dequant=True)
+      )(params)
+      self.assertIsInstance(g_def, tuple)
+      g_deq = np.asarray((g_def[0].astype(jnp.float32) * g_def[1]).astype(moe_in.dtype), np.float32)
+      g_plain_np = np.asarray(g_plain, np.float32)
+      ash_np = np.asarray(route_ag[4].all_shards_group_sizes)
+      buf = g_plain_np.shape[1]
+      for t_idx in range(g_plain_np.shape[0]):
+        kept = min(int(ash_np[t_idx, :, t_idx % cfg.ici_expert_parallelism].sum()), buf)
+        np.testing.assert_allclose(g_deq[t_idx, :kept], g_plain_np[t_idx, :kept], rtol=0, atol=0, equal_nan=False)
+        np.testing.assert_array_equal(g_plain_np[t_idx, kept:], 0.0)
+
+    # RoE mode ignores precomputed_meta / precomputed_w_recv cleanly.
+    cfg_roe = _make_dsv3_moe_config(use_ring_of_experts=True, moe_topk_before_ep_all_gather=True)
+    mesh_roe, moe_roe, x_roe, _ = _create_sharded_moe_and_inputs(cfg_roe)
+    roe_gd, roe_params, roe_rest = nnx.split(moe_roe, nnx.Param, ...)
+    with nn_partitioning.axis_rules(cfg_roe.logical_axis_rules), jax.set_mesh(mesh_roe):
+      m_in, r_in, _ = jax.jit(lambda p, xi: nnx.merge(roe_gd, p, roe_rest).batch_split_route(xi))(roe_params, x_roe)
+      xv0 = jax.jit(lambda p: nnx.merge(roe_gd, p, roe_rest).batch_split_dispatch(m_in, r_in)[0])(roe_params)
+      xv1, xs1, rag_roe = jax.jit(
+          lambda p: nnx.merge(roe_gd, p, roe_rest).batch_split_dispatch(
+              m_in, r_in, precomputed_meta="ignored", precomputed_w_recv=None, defer_dequant=True
+          )
+      )(roe_params)
+      np.testing.assert_array_equal(np.asarray(xv1), np.asarray(xv0))
+      yp0 = jax.jit(lambda p: nnx.merge(roe_gd, p, roe_rest).batch_split_experts(m_in, xv1, xs1, rag_roe)[0])(roe_params)
+      yp1 = jax.jit(
+          lambda p: nnx.merge(roe_gd, p, roe_rest).batch_split_experts(m_in, xv1, xs1, rag_roe, prequantize_combine=True)[
+              0
+          ]
+      )(roe_params)
+      np.testing.assert_array_equal(np.asarray(yp1), np.asarray(yp0))
+      c0 = jax.jit(lambda p: nnx.merge(roe_gd, p, roe_rest).batch_split_combine(yp0, m_in))(roe_params)
+      c1 = jax.jit(lambda p: nnx.merge(roe_gd, p, roe_rest).batch_split_combine(yp0, m_in, prequantized=True))(roe_params)
+      np.testing.assert_array_equal(np.asarray(c1), np.asarray(c0))
+
+  # PR coverage: `batch_split_ragged_test.py::test_packed_dispatch_and_vjp_parity` + existing `MoeBatchSplitRaggedTest`.
+  @pytest.mark.scheduled_only
+  def test_sort_invert_permutation_dispatch(self):
+    """Uses `invert_permutation` on non-TPU and preserves `jnp.argsort` on TPU."""
+    perm = jnp.array([3, 0, 4, 1, 2], dtype=jnp.int32)
+    x = jnp.arange(15, dtype=jnp.float32).reshape(5, 3)
+    w = jnp.linspace(-1.0, 2.0, 15, dtype=jnp.float32).reshape(5, 3)
+    ref_grad = jax.grad(lambda a: jnp.sum(a[perm] * w))(x)
+    sort_fn = moe_lib._sort_activations  # pylint: disable=protected-access
+
+    with (
+        mock.patch.object(moe_lib.pltpu, "is_tpu_device", return_value=False),
+        mock.patch.object(sort_activations, "invert_permutation", wraps=sort_activations.invert_permutation) as inv_spy,
+    ):
+      g_non_tpu = jax.jit(jax.grad(lambda a: jnp.sum(sort_fn(a, perm, True) * w)))(x)
+    self.assertGreater(inv_spy.call_count, 0)
+    np.testing.assert_allclose(np.asarray(g_non_tpu), np.asarray(ref_grad), rtol=0, atol=0)
+
+    with (
+        mock.patch.object(moe_lib.pltpu, "is_tpu_device", return_value=True),
+        mock.patch.object(sort_activations, "invert_permutation", wraps=sort_activations.invert_permutation) as inv_tpu,
+    ):
+      g_tpu = jax.jit(jax.grad(lambda a: jnp.sum(sort_fn(a, perm, True) * w)))(x)
+    self.assertEqual(inv_tpu.call_count, 0)
+    np.testing.assert_allclose(np.asarray(g_tpu), np.asarray(ref_grad), rtol=0, atol=0)
+
+    cfg = _make_dsv3_moe_config(use_ring_of_experts=False, use_ragged_sort=False)
+    mesh, moe_mod, x_moe, _ = _create_sharded_moe_and_inputs(cfg)
+    gd, params, rest = nnx.split(moe_mod, nnx.Param, ...)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      m_in, r_in, _ = jax.jit(lambda p, xi: nnx.merge(gd, p, rest).batch_split_route(xi))(params, x_moe)
+      xv, xs, r_ag = jax.jit(lambda p: nnx.merge(gd, p, rest).batch_split_dispatch(m_in, r_in))(params)
+      with mock.patch.object(sort_activations, "invert_permutation", wraps=sort_activations.invert_permutation) as s_gpu:
+        y_non_tpu = jax.jit(lambda p: nnx.merge(gd, p, rest).batch_split_experts(m_in, xv, xs, r_ag)[0])(params)
+      self.assertGreater(s_gpu.call_count, 0)
+      with (
+          mock.patch.object(fsdp_prefetch, "is_tpu_mesh", return_value=True),
+          mock.patch.object(sort_activations, "invert_permutation", wraps=sort_activations.invert_permutation) as s_tpu,
+      ):
+        y_tpu = jax.jit(lambda p: nnx.merge(gd, p, rest).batch_split_experts(m_in, xv, xs, r_ag)[0])(params)
+      self.assertEqual(s_tpu.call_count, 0)
+      np.testing.assert_allclose(np.asarray(y_non_tpu), np.asarray(y_tpu), rtol=1e-6, atol=1e-6)
+
+  # PR coverage: existing `test_batch_split_ragged_forward_and_grad_parity` (`ep2_dropless_token_mask_switch`).
+  @pytest.mark.scheduled_only
+  def test_check_vma_reduces_unmasked_switch_lb_loss(self):
+    """Reduces unmasked Switch `lb_loss` via `pmean` under `check_vma=True` while leaving `check_vma=False` untouched."""
+    common = {
+        "ici_data_parallelism": 1,
+        "ici_fsdp_parallelism": 2,
+        "ici_expert_parallelism": 2,
+        "shard_mode": "auto",
+        "use_ring_of_experts": False,
+        "use_tokamax_gmm": False,
+        "use_ragged_sort": False,
+        "routed_score_func": "softmax",
+        "load_balance_loss_weight": 0.05,
+        "routed_bias": False,
+        "routed_bias_update_rate": 0.0,
+    }
+    cfg_vma = _make_dsv3_moe_config(check_vma=True, **common)
+    cfg_novma = _make_dsv3_moe_config(check_vma=False, **common)
+    self.assertFalse(moe_lib.uses_megatron_seq_aux_loss(cfg_vma))
+
+    mesh, moe_vma, x, _ = _create_sharded_moe_and_inputs(cfg_vma)
+    gd, params, rest = nnx.split(moe_vma, nnx.Param, ...)
+    _, moe_novma, _, _ = _create_sharded_moe_and_inputs(cfg_novma)
+    gd_no, _, rest_no = nnx.split(moe_novma, nnx.Param, ...)
+    pmean_orig = jax.lax.pmean
+
+    with nn_partitioning.axis_rules(cfg_vma.logical_axis_rules), jax.set_mesh(mesh):
+
+      def _ref(p, xi):
+        y, lb, _ = nnx.merge(gd, p, rest)(xi, model_mode=MODEL_MODE_TRAIN)
+        return jnp.sum(y**2) + lb, (y, lb)
+
+      run_bs = _make_batch_split_runner(moe_vma)
+
+      def _bs(p, xi):
+        y, exp_lb, *_ = run_bs(p, xi)
+        return jnp.sum(y**2) + exp_lb, (y, exp_lb)
+
+      mask_all = jnp.ones(x.shape[:2], dtype=jnp.bool_)
+
+      def _ref_global(p, xi):
+        y, lb, _ = nnx.merge(gd_no, p, rest_no)(xi, model_mode=MODEL_MODE_TRAIN, token_mask=mask_all)
+        return jnp.sum(y**2) + lb, lb
+
+      (_, (y_ref, lb_ref)), grads_ref = jax.jit(jax.value_and_grad(_ref, has_aux=True))(params, x)
+      (_, (y_bs, lb_bs)), grads_bs = jax.jit(jax.value_and_grad(_bs, has_aux=True))(params, x)
+      (_, lb_global), grads_global = jax.jit(jax.value_and_grad(_ref_global, has_aux=True))(params, x)
+
+      self.assertTrue(bool(np.isfinite(np.asarray(lb_bs))))
+      np.testing.assert_allclose(np.asarray(y_bs), np.asarray(y_ref), rtol=1e-5, atol=1e-6, equal_nan=False)
+      np.testing.assert_allclose(np.asarray(lb_ref), np.asarray(lb_global), rtol=1e-6, atol=1e-7, equal_nan=False)
+      np.testing.assert_allclose(np.asarray(lb_bs), np.asarray(lb_global), rtol=1e-6, atol=1e-7, equal_nan=False)
+      np.testing.assert_allclose(
+          np.asarray(grads_ref["gate"]["kernel"][...]),
+          np.asarray(grads_global["gate"]["kernel"][...]),
+          rtol=1e-5,
+          atol=1e-5,
+          equal_nan=False,
+      )
+      for gr, gb in zip(jax.tree_util.tree_leaves(grads_global), jax.tree_util.tree_leaves(grads_bs)):
+        np.testing.assert_allclose(np.asarray(gb), np.asarray(gr), rtol=1e-5, atol=1e-5, equal_nan=False)
+
+      # check_vma=False emits no `pmean` and preserves local unreduced `lb_loss` parity.
+      with mock.patch.object(jax.lax, "pmean", wraps=pmean_orig) as pmean_spy:
+        _, lb_no_ref, _ = jax.jit(lambda p, xi: nnx.merge(gd_no, p, rest_no)(xi, model_mode=MODEL_MODE_TRAIN))(params, x)
+
+        def _bs_no(p, xi):
+          m = nnx.merge(gd_no, p, rest_no)
+          mi, ri, _ = m.batch_split_route(xi)
+          xv, xs, rag = m.batch_split_dispatch(mi, ri)
+          _, exp_lb, _ = m.batch_split_experts(mi, xv, xs, rag)
+          return exp_lb
+
+        lb_no_bs = jax.jit(_bs_no)(params, x)
+      self.assertEqual(pmean_spy.call_count, 0)
+      np.testing.assert_allclose(np.asarray(lb_no_bs), np.asarray(lb_no_ref), rtol=1e-6, atol=1e-7, equal_nan=False)
+
+      # Direct `_compute_lb_loss_and_bias_updates`: skips `pmean` for minimal configs lacking `check_vma` and for RoE.
+      sel = jnp.zeros((1, 4, 2), dtype=jnp.int32)
+      dens = jnp.full((1, 4), 0.25, dtype=jnp.float32)
+      stub = types.SimpleNamespace(
+          config=types.SimpleNamespace(load_balance_loss_weight=0.05),
+          is_hash_routing=False,
+          load_balance_loss=lambda *a, **kw: jnp.float32(0.5),
+          should_update_load_balance=lambda: False,
+      )
+      with mock.patch.object(jax.lax, "pmean", wraps=pmean_orig) as stub_spy:
+        lb_stub, _ = moe_lib.RoutedMoE._compute_lb_loss_and_bias_updates(  # pylint: disable=protected-access
+            stub, sel, mesh_axis_names=("fsdp", "expert"), precomputed_density_prob=dens
+        )
+        stub.config.check_vma = True
+        stub.config.use_ring_of_experts = True
+        lb_roe, _ = moe_lib.RoutedMoE._compute_lb_loss_and_bias_updates(  # pylint: disable=protected-access
+            stub, sel, mesh_axis_names=("fsdp",), precomputed_density_prob=dens
+        )
+        stub.config.use_ring_of_experts = False
+        lb_masked_stub, _ = moe_lib.RoutedMoE._compute_lb_loss_and_bias_updates(  # pylint: disable=protected-access
+            stub, sel, mesh_axis_names=("fsdp", "expert"), precomputed_density_prob=dens, token_mask=jnp.ones((1, 4))
+        )
+        lb_megatron, _ = moe_lib.RoutedMoE._compute_lb_loss_and_bias_updates(  # pylint: disable=protected-access
+            stub, sel, mesh_axis_names=("fsdp", "expert"), compute_lb_loss=False, precomputed_density_prob=dens
+        )
+      self.assertEqual(stub_spy.call_count, 0)
+      self.assertEqual(float(lb_stub), 0.5)
+      self.assertEqual(float(lb_roe), 0.5)
+      self.assertEqual(float(lb_masked_stub), 0.5)
+      self.assertIsNone(lb_megatron)
+
+  # PR coverage: `batch_split_ragged_test.py` fast-wire primitive tests + existing `MoeBatchSplitRaggedTest`.
+  @pytest.mark.scheduled_only
+  @parameterized.named_parameters(
+      ("ep2_fixed_0xff_explicit", 2, 2, 1.5, False, False, "fixed,16.0", "fixed,1024.0", 0xFF, False, "explicit", True),
+      ("ep4_fixed_0x7f_overflow", 4, 1, 0.75, True, False, "fixed,16.0", "fixed,1024.0", 0x7F, False, "explicit", True),
+      ("ep2_fixed_0xfd_ragged_sort", 2, 2, 1.5, False, True, "fixed,16.0", "fixed,1024.0", 0xFD, False, "explicit", True),
+      ("ep2_fixed_0x7c_vma", 2, 2, 1.5, False, False, "fixed,16.0", "fixed,1024.0", 0x7C, True, "auto", True),
+      ("ep2_fixed_eager_cb", 2, 2, 1.5, False, False, "fixed,16.0", "fixed,1024.0", 0xFF, False, "explicit", False),
+      ("ep2_rowwise_0xff", 2, 2, 1.5, False, False, "rowwise", "rowwise", 0xFF, False, "explicit", False),
+  )
+  def test_fast_wire_end_to_end_parity_and_nan_poison(  # pylint: disable=too-many-positional-arguments
+      self, ep, fsdp, rbf, bias_skew, use_ragged_sort, fwd_m, bwd_m, poison_byte, check_vma, shard_mode, defer_cb
+  ):
+    """Deferred dispatch, prequantized combine, and poisoned `lax.empty` match baseline bit-for-bit with finite grads."""
+    cfg = _make_dsv3_moe_config(
+        ici_data_parallelism=1,
+        ici_fsdp_parallelism=fsdp,
+        ici_expert_parallelism=ep,
+        num_experts=ep * 2,
+        n_routing_groups=ep,
+        topk_routing_group=1,
+        ragged_buffer_factor=rbf,
+        use_ragged_sort=use_ragged_sort,
+        mlp_bias=True,
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        shard_mode=shard_mode,
+        check_vma=check_vma,
+        moe_quantize_dispatch_fwd_method=fwd_m,
+        moe_quantize_dispatch_bwd_method=bwd_m,
+        moe_quantize_combine_fwd_method=fwd_m,
+        moe_quantize_combine_bwd_method=bwd_m,
+    )
+    mesh, moe_mod, x, loss_weights = _create_sharded_moe_and_inputs(cfg, bias_skew=bias_skew)
+    graphdef, params, rest = nnx.split(moe_mod, nnx.Param, ...)
+
+    def _poison_empty(shape, dtype=jnp.float32, out_sharding=None, **kwargs):
+      del out_sharding, kwargs
+      dt = jnp.dtype(dtype)
+      if dt.itemsize == 1:
+        return jax.lax.bitcast_convert_type(jnp.full(shape, poison_byte, dtype=jnp.uint8), dt)
+      if dt.itemsize == 2:
+        return jax.lax.bitcast_convert_type(jnp.full(shape, 0xFFFF, dtype=jnp.uint16), dt)
+      return jnp.full(shape, jnp.nan, dtype=dt)
+
+    def _run_step(cur_params, x_in, *, fast: bool):
+      m = nnx.merge(graphdef, cur_params, rest)
+
+      def _route(p, xi):
+        mi_, ri_, slb_ = nnx.merge(graphdef, p, rest).batch_split_route(xi)
+        return (mi_, (ri_[0], ri_[2]), slb_), (ri_[1], ri_[3])
+
+      (moe_in, (w_in, dens_in), seq_lb), route_vjp, (sel_in, mask_in) = jax.vjp(_route, cur_params, x_in, has_aux=True)
+      route_in = (w_in, sel_in, dens_in, mask_in)
+      xv, xs, rag = m.batch_split_dispatch(moe_in, route_in, defer_dequant=fast)
+      w_res, meta_res = batch_split_ragged.extract_route_residual(rag)
+      rag_diff = (rag[0], rag[1]) if rag[1] is not None else (rag[0],)
+
+      def _exp(xv_, xs_, rd_, p_):
+        r_full = (
+            (rd_[0], rd_[1], rag[2], rag[3], rag[4]) if rag[1] is not None else (rd_[0], None, rag[2], rag[3], rag[4])
+        )
+        yp_, elb_, aux_ = nnx.merge(graphdef, p_, rest).batch_split_experts(moe_in, xv_, xs_, r_full)
+        return (yp_, elb_), aux_
+
+      (yp, exp_lb), exp_vjp, aux = jax.vjp(_exp, xv, xs, rag_diff, cur_params, has_aux=True)
+      if fast:
+        yp_wire = batch_split_ragged.quantize_combine_input(m, yp, moe_in)
+        yp_standalone, _, _ = m.batch_split_experts(moe_in, xv, xs, rag, prequantize_combine=True)
+      else:
+        yp_wire = yp
+        yp_standalone = yp
+      out = m.batch_split_combine(yp_wire, moe_in, route_ag=rag, prequantized=fast)
+      lb = seq_lb if seq_lb is not None else exp_lb
+      loss = jnp.sum((out * loss_weights).astype(jnp.float32)) + (0.0 if lb is None else lb)
+
+      g_out = loss_weights.astype(out.dtype)
+      g_yp_raw = m.batch_split_combine_bwd(g_out, moe_in, route_ag=rag, defer_dequant=fast and defer_cb)
+      g_yp = (
+          (g_yp_raw[0].astype(jnp.float32) * g_yp_raw[1]).astype(moe_in.dtype)
+          if isinstance(g_yp_raw, tuple)
+          else g_yp_raw
+      )
+      g_elb = jnp.ones_like(exp_lb) if exp_lb is not None else None
+      g_xv, _, g_rd, gp_exp = exp_vjp((g_yp, g_elb))
+      if fast:
+        # Also exercise precomputed deferred dispatch (`disp_remat`) inside backward.
+        xv_rem, xs_rem, _ = m.batch_split_dispatch(
+            moe_in, route_in, precomputed_meta=meta_res, precomputed_w_recv=w_res, defer_dequant=True
+        )
+        yp_rem, _, _ = m.batch_split_experts(moe_in, xv_rem, xs_rem, rag)
+      else:
+        yp_rem = yp
+      g_mi, g_ri_diff = m.batch_split_dispatch_bwd(moe_in, route_in, g_xv, g_rd, route_ag=rag)
+      g_ri = (g_ri_diff[0], g_ri_diff[1] if len(g_ri_diff) > 1 else None)
+      g_slb = jnp.ones_like(seq_lb) if seq_lb is not None else None
+      gp_rt, gx = route_vjp((g_mi, g_ri, g_slb))
+      gp = jax.tree.map(lambda a, b: a + b, gp_exp, gp_rt)
+      return loss, out, yp_wire, yp_standalone, yp_rem, g_xv, gx, gp, rag[4].all_shards_group_sizes, aux.counts
+
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      ref = jax.jit(lambda p, xi: _run_step(p, xi, fast=False))(params, x)
+      with mock.patch("jax.lax.empty", side_effect=_poison_empty):
+        got = jax.jit(lambda p, xi: _run_step(p, xi, fast=True))(params, x)
+
+    loss_r, out_r, _, _, _, gxv_r, gx_r, gp_r, _, cnt_r = ref
+    loss_g, out_g, ypw_g, yps_g, ypr_g, gxv_g, gx_g, gp_g, ash_g, cnt_g = got
+    self.assertEqual(gxv_g.dtype, x.dtype)
+    if fwd_m.startswith("fixed"):
+      self.assertEqual(ypw_g.dtype, jnp.float8_e4m3fn)
+      self.assertEqual(yps_g.dtype, jnp.float8_e4m3fn)
+      np.testing.assert_array_equal(
+          np.asarray(jax.lax.bitcast_convert_type(yps_g, jnp.uint8)),
+          np.asarray(jax.lax.bitcast_convert_type(ypw_g, jnp.uint8)),
+      )
+    np.testing.assert_allclose(
+        np.asarray(loss_g, np.float32), np.asarray(loss_r, np.float32), rtol=0, atol=0, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_g, np.float32), np.asarray(out_r, np.float32), rtol=0, atol=0, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        np.asarray(ypr_g, np.float32), np.asarray(ref[2], np.float32), rtol=0, atol=0, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        np.asarray(gx_g, np.float32), np.asarray(gx_r, np.float32), rtol=0, atol=0, equal_nan=False
+    )
+    np.testing.assert_allclose(np.asarray(cnt_g), np.asarray(cnt_r), rtol=0, atol=0, equal_nan=False)
+    for gl, rl in zip(jax.tree.leaves(gp_g), jax.tree.leaves(gp_r), strict=True):
+      gn, rn = np.asarray(gl, np.float32), np.asarray(rl, np.float32)
+      self.assertTrue(np.all(np.isfinite(gn)))
+      np.testing.assert_allclose(gn, rn, rtol=0, atol=0, equal_nan=False)
+    gxv_np = np.asarray(gxv_g, np.float32)
+    self.assertTrue(np.all(np.isfinite(gxv_np)))
+    np.testing.assert_allclose(gxv_np, np.asarray(gxv_r, np.float32), rtol=0, atol=0, equal_nan=False)
+    ash_np = np.asarray(ash_g)
+    for t_idx in range(gxv_np.shape[0]):
+      kept = min(int(ash_np[t_idx, :, t_idx % ep].sum()), gxv_np.shape[1])
+      np.testing.assert_array_equal(gxv_np[t_idx, kept:], 0.0)
+
+  # PR coverage: `batch_split_ragged_test.py::test_combine_bwd_defer_dequant`.
+  @pytest.mark.scheduled_only
+  def test_deferred_dispatch_skip_remat_and_qwix_nan_safety(self):
+    """Saving `moe_x_sorted` leaves `x_val_ag` and `x_scale_ag` unused in bwd; Qwix `fp8_full` stays finite."""
+    cfg = _make_dsv3_moe_config(
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=2,
+        ragged_buffer_factor=1.5,
+        use_ragged_sort=False,
+        mlp_bias=True,
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        shard_mode="explicit",
+        moe_quantize_dispatch_fwd_method="fixed,16.0",
+        moe_quantize_dispatch_bwd_method="fixed,1024.0",
+        moe_quantize_combine_fwd_method="fixed,16.0",
+        moe_quantize_combine_bwd_method="fixed,1024.0",
+        use_qwix_quantization=True,
+        quantization="fp8_full",
+        quantize_router_proj=False,
+    )
+    q_rule = qwix.QtRule(
+        module_path=".*",
+        weight_qtype=jnp.int8,
+        weight_calibration_method="absmax",
+        act_qtype=jnp.int8,
+        act_calibration_method="absmax",
+        bwd_qtype=jnp.int8,
+        bwd_calibration_method="absmax",
+        op_names=("gmm", "ragged_dot"),
+    )
+    mesh, moe_mod, x, loss_weights = _create_sharded_moe_and_inputs(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      q_mod = qwix.quantize_model(
+          moe_mod, qwix.QtProvider([q_rule]), methods=("batch_split_experts",), skip_nnx_init=True
+      )
+      gd, params, rest = nnx.split(q_mod, nnx.Param, ...)
+      m_in, r_in, _ = jax.jit(lambda p, xi: nnx.merge(gd, p, rest).batch_split_route(xi))(params, x)
+      xv, xs, rag = jax.jit(lambda p, mi, ri: nnx.merge(gd, p, rest).batch_split_dispatch(mi, ri, defer_dequant=True))(
+          params, m_in, r_in
+      )
+      self.assertEqual(xv.dtype, jnp.float8_e4m3fn)
+      self.assertIsNotNone(xs)
+
+      # Trace `_trace_remat_subfn` saving `moe_x_sorted` -> neither `xv` (0) nor `xs` (1) is read in `bwd_jaxpr`.
+      policy = jax.checkpoint_policies.save_only_these_names("moe_x_sorted")
+      rd_s = (rag[0], rag[1])
+      rnd_s = (rag[2], rag[3], rag[4])
+      p_leaves, p_def = jax.tree.flatten(params)
+
+      def _diff_aux(d_args, o_args):
+        xv_, xs_, rd_, pl_ = d_args
+        mi_, rnd_ = o_args
+        p_ = jax.tree.unflatten(p_def, pl_)
+        yp_, elb_, _ = nnx.merge(gd, p_, rest).batch_split_experts(mi_, xv_, xs_, (rd_[0], rd_[1], *rnd_))
+        return (yp_, elb_), None
+
+      yp_s, elb_s = jax.eval_shape(lambda: _diff_aux((xv, xs, rd_s, tuple(p_leaves)), (m_in, rnd_s))[0])
+      subfn = batch_split._trace_remat_subfn(  # pylint: disable=protected-access
+          _diff_aux,
+          (xv, xs, rd_s, tuple(p_leaves)),
+          (m_in, rnd_s),
+          (yp_s, elb_s),
+          remat_policy=policy,
+      )
+      self.assertTrue(subfn.has_saved)
+      self.assertEmpty(batch_split._used_var_indices(subfn.bwd_jaxpr, slice(0, 2)))  # pylint: disable=protected-access
+
+      # Verify Qwix `fp8_full` + zero routing weight + 0xFF-poisoned `lax.empty` stays finite in fwd and bwd.
+      def _poison_ff(shape, dtype=jnp.float32, out_sharding=None, **kwargs):
+        del out_sharding, kwargs
+        dt = jnp.dtype(dtype)
+        if dt.itemsize == 1:
+          return jax.lax.bitcast_convert_type(jnp.full(shape, 0xFF, dtype=jnp.uint8), dt)
+        return jnp.full(shape, jnp.nan, dtype=dt)
+
+      def _qwix_run(p, xi, lw):
+        m = nnx.merge(gd, p, rest)
+        mi, ri, _ = m.batch_split_route(xi)
+        # Zero one routing weight to verify `0.0 * NaN` cannot leak from `combine_bwd(defer_dequant=True)`.
+        ri = (ri[0].at[0, 0, 0].set(0.0, out_sharding=jax.typeof(ri[0]).sharding), ri[1], ri[2], ri[3])
+        xvl, xsl, r_ag = m.batch_split_dispatch(mi, ri, defer_dequant=True)
+        rd = (r_ag[0], r_ag[1])
+
+        def _exp(a, b, c, pl):
+          yp_, elb_, _ = nnx.merge(gd, pl, rest).batch_split_experts(mi, a, b, (c[0], c[1], r_ag[2], r_ag[3], r_ag[4]))
+          return yp_, elb_
+
+        (yp, _), vjp = jax.vjp(_exp, xvl, xsl, rd, p)
+        g_q, g_s = m.batch_split_combine_bwd(lw, mi, route_ag=r_ag, defer_dequant=True)
+        g_yp = (g_q.astype(jnp.float32) * g_s).astype(mi.dtype)
+        return yp, vjp((g_yp, jnp.float32(1.0)))
+
+      with mock.patch("jax.lax.empty", side_effect=_poison_ff):
+        yp_q, (g_xv_q, _, g_rd_q, gp_q) = jax.jit(_qwix_run)(params, x, loss_weights)
+      self.assertTrue(np.all(np.isfinite(np.asarray(yp_q, np.float32))))
+      self.assertTrue(np.all(np.isfinite(np.asarray(g_xv_q, np.float32))))
+      for leaf in (*jax.tree.leaves(g_rd_q), *jax.tree.leaves(gp_q)):
+        self.assertTrue(np.all(np.isfinite(np.asarray(leaf, np.float32))))
 
 
 if __name__ == "__main__":
