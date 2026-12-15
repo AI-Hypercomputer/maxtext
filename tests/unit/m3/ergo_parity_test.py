@@ -21,6 +21,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import math
 import os
 import pathlib
 import sys
@@ -30,7 +31,7 @@ _REPO_ROOT = pathlib.Path(os.path.abspath(__file__)).parents[3]
 if __name__ == "__main__" and str(_REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(_REPO_ROOT))
 _SRC_ROOT = _REPO_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
+if not os.environ.get("TEST_SRCDIR") and str(_SRC_ROOT) not in sys.path:
   sys.path.insert(0, str(_SRC_ROOT))
 
 from absl.testing import absltest  # pylint: disable=wrong-import-position
@@ -119,7 +120,32 @@ def _make_ergo_cfg(hf_dict: Mapping[str, Any], dtype_str: str) -> m3_ergo.ErgoCo
       use_tokamax_gmm=False,
       use_gmm_v2=False,
       scan_layers=True,
+      float32_logits=not (dtype_str == "float32" and jax.default_backend() == "tpu"),
   )
+
+
+def _assign_attn_params(attn: m3_ergo.ErgoAttention, params: Mapping[str, np.ndarray], pfx: str, dt: Any) -> None:
+  qkv = params[f"{pfx}qkv_proj.weight"]
+  q_dim = attn.num_heads * attn.head_dim
+  kv_dim = attn.num_kv_heads * attn.head_dim
+  attn.q_proj.kernel[...] = jnp.asarray(qkv[:q_dim].T, dtype=dt)
+  attn.k_proj.kernel[...] = jnp.asarray(qkv[q_dim : q_dim + kv_dim].T, dtype=dt)
+  attn.v_proj.kernel[...] = jnp.asarray(qkv[q_dim + kv_dim :].T, dtype=dt)
+  attn.o_proj.kernel[...] = jnp.asarray(params[f"{pfx}o_proj.weight"].T, dtype=dt)
+  attn.q_norm.weight[...] = jnp.asarray(params[f"{pfx}q_norm.weight"], dtype=dt)
+  attn.k_norm.weight[...] = jnp.asarray(params[f"{pfx}k_norm.weight"], dtype=dt)
+
+
+def _extract_attn_grads(attn_grad: m3_ergo.ErgoAttention, pfx: str) -> dict[str, np.ndarray]:
+  q_g = np.asarray(attn_grad.q_proj.kernel[...]).T
+  k_g = np.asarray(attn_grad.k_proj.kernel[...]).T
+  v_g = np.asarray(attn_grad.v_proj.kernel[...]).T
+  return {
+      f"{pfx}qkv_proj.weight": np.concatenate([q_g, k_g, v_g], axis=0),
+      f"{pfx}o_proj.weight": np.asarray(attn_grad.o_proj.kernel[...]).T,
+      f"{pfx}q_norm.weight": np.asarray(attn_grad.q_norm.weight[...]),
+      f"{pfx}k_norm.weight": np.asarray(attn_grad.k_norm.weight[...]),
+  }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,7 +171,10 @@ class ErgoParityTest(absltest.TestCase):
       y = m(x_in)
       return jnp.sum(y * cot), y
 
-    with jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])):
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
+    ):
       mod = m3_ergo.ErgoRMSNorm(hf_dict["hidden_size"], eps=hf_dict["rms_norm_eps"], param_dtype=dt)
       mod.weight[...] = jnp.asarray(params["weight"], dtype=dt)
       ((_, y_out), (m_grad, x_grad)) = nnx.jit(nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(mod, x)
@@ -234,6 +263,57 @@ class ErgoParityTest(absltest.TestCase):
     self._assert_close(np.swapaxes(kr, 1, 2), data["out/k_rot"], tol, f"{app_comp}/k_rot")
     self._assert_close(np.swapaxes(gq, 1, 2), data["grad/input/q"], tol, f"{app_comp}/grad/q")
     self._assert_close(np.swapaxes(gk, 1, 2), data["grad/input/k"], tol, f"{app_comp}/grad/k")
+
+  def _verify_attention_and_packed(
+      self, prefix: str, kind: str, hf_dict: Mapping[str, Any], dt: Any, tol: prov.Tolerance
+  ) -> None:
+    """Verifies ErgoAttention forward/grads and packed multi-doc padding isolation."""
+    comp = f"{prefix}attn_{kind}"
+    manifest = _load_manifest()
+    layer_idx = int(manifest["components"][comp]["layer_idx"])
+    params, _, inputs, data = _load_component_bundle(comp)
+    cfg = _make_ergo_cfg(hf_dict, "float64" if dt == jnp.float64 else "float32")
+    hidden = jnp.asarray(inputs["hidden"], dtype=dt)
+    cot = jnp.asarray(data["out"], dtype=dt)
+
+    def loss_fn(m: m3_ergo.ErgoAttention, h_in: jax.Array) -> tuple[jax.Array, jax.Array]:
+      out, _ = m(h_in)
+      return jnp.sum(out * cot), out
+
+    packed_comp = f"{prefix}packed_{kind}"
+    packed_spec = manifest["components"][packed_comp]
+    npz = _load_npz()
+    h_packed_np = prov.hashed_normal(
+        packed_spec["input_key"],
+        tuple(packed_spec["inputs"][0]["shape"]),
+        mean=0.0,
+        std=1.0,
+        dtype=np.float64 if dt == jnp.float64 else np.float32,
+    )
+    seg_ids = jnp.asarray([packed_spec["segment_ids"]], dtype=jnp.int32)
+    pos_np = np.zeros_like(packed_spec["segment_ids"], dtype=np.int32)
+    for start, stop in packed_spec["docs"]:
+      pos_np[start:stop] = np.arange(stop - start, dtype=np.int32)
+    positions = jnp.asarray([pos_np], dtype=jnp.int32)
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
+    ):
+      mod = m3_ergo.ErgoAttention(cfg, layer_idx, rngs=nnx.Rngs(0))
+      _assign_attn_params(mod, params, "", dt)
+      ((_, out_val), (m_grad, h_grad)) = nnx.jit(nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(mod, hidden)
+      packed_out, _ = nnx.jit(lambda m, h, p, s: m(h, positions=p, segment_ids=s))(
+          mod, jnp.asarray(h_packed_np, dtype=dt), positions, seg_ids
+      )
+    self._assert_close(out_val, data["out/out"], tol, f"{comp}/out")
+    self._assert_close(h_grad, data["grad/input/hidden"], tol, f"{comp}/grad/hidden")
+    for k, g_arr in _extract_attn_grads(m_grad, "").items():
+      self._assert_close(g_arr, data[f"grad/param/{k}"], tol, f"{comp}/grad/{k}")
+    packed_out_np = np.asarray(packed_out)
+    for doc_id, (start, stop) in enumerate(packed_spec["docs"], start=1):
+      self._assert_close(
+          packed_out_np[:, start:stop], npz[f"{packed_comp}/out/doc{doc_id}"], tol, f"{packed_comp}/doc{doc_id}"
+      )
 
   def _verify_dense_mlp(self, prefix: str, hf_dict: Mapping[str, Any], dt: Any, tol: prov.Tolerance) -> None:
     """Verifies ErgoMLP ReLU^2 forward and backward parity."""
@@ -386,6 +466,148 @@ class ErgoParityTest(absltest.TestCase):
     half = q.shape[-1] // 2
     split_rot = jnp.concatenate([-q[..., half:], q[..., :half]], axis=-1)
     self.assertGreater(float(jnp.max(jnp.abs(m3_ergo.rotate_half_interleaved(q) - split_rot))), 1e-2)
+
+  def test_attention_packed_and_kv_decode_parity(self):
+    with _x64_enabled(False):
+      self._verify_attention_and_packed("", "sliding", prov.COMPONENT_HF_CONFIG, jnp.float32, _F32_TOL)
+      self._verify_attention_and_packed("", "global", prov.COMPONENT_HF_CONFIG, jnp.float32, _F32_TOL)
+
+    # SWA KV decode (seq=7 > sliding_window=4) + global_attention_scale=1.25 check.
+    cfg_swa = dataclasses.replace(_make_ergo_cfg(prov.MINI_HF_CONFIG, "float32"), sliding_window=4)
+    cfg_sc = dataclasses.replace(cfg_swa, global_attention_scale=1.25)
+    x = jnp.asarray(np.random.default_rng(23).standard_normal((1, 7, cfg_swa.hidden_size)), dtype=jnp.float32)
+    a_params, _, a_in, a_data = _load_component_bundle("attn_sliding")
+    bad_cfg = dataclasses.replace(_make_ergo_cfg(prov.COMPONENT_HF_CONFIG, "float32"), sliding_window=1024)
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
+    ):
+      attn = m3_ergo.ErgoAttention(cfg_swa, layer_idx=0, rngs=nnx.Rngs(0))
+      self.assertTrue(attn.is_sliding)
+      full_out, _ = attn(x)
+      kv_full = m3_ergo.init_kv_cache(cfg_swa, 1, 8, dtype=jnp.float32)
+      prefill_out, kv = attn(x[:, :4], layer_kv_cache=(kv_full.k_cache[0], kv_full.v_cache[0]), cache_position=0)
+      np.testing.assert_allclose(np.asarray(prefill_out), np.asarray(full_out[:, :4]), atol=1e-5, rtol=1e-5)
+      for pos in range(4, 7):
+        step_out, kv = attn(x[:, pos : pos + 1], layer_kv_cache=kv, cache_position=pos)
+        np.testing.assert_allclose(np.asarray(step_out), np.asarray(full_out[:, pos : pos + 1]), atol=1e-5, rtol=1e-5)
+
+      ag0 = m3_ergo.ErgoAttention(cfg_swa, 3, rngs=nnx.Rngs(1))
+      ag1 = m3_ergo.ErgoAttention(cfg_sc, 3, rngs=nnx.Rngs(1))
+      og0, _ = ag0(x)
+      og1, _ = ag1(x)
+      self.assertGreater(float(jnp.max(jnp.abs(og1 - og0))), 1e-3)
+      q_r = ag1.q_norm(ag1.q_proj(x).reshape(1, 7, cfg_sc.num_attention_heads, cfg_sc.head_dim))
+      k_r = ag1.k_norm(ag1.k_proj(x).reshape(1, 7, cfg_sc.num_key_value_heads, cfg_sc.head_dim))
+      v_r = ag1.v_proj(x).reshape(1, 7, cfg_sc.num_key_value_heads, cfg_sc.head_dim)
+      sc = 1.25 / math.sqrt(cfg_sc.head_dim)
+      scores = jnp.einsum("bthd,bshd->bhts", q_r, k_r.repeat(q_r.shape[2] // k_r.shape[2], axis=2)) * sc
+      causal = jnp.tril(jnp.ones((7, 7), dtype=jnp.bool_))
+      probs = jax.nn.softmax(jnp.where(causal[None, None, :, :], scores, -1e10), axis=-1)
+      ref_ctx = jnp.einsum("bhts,bshd->bthd", probs, v_r.repeat(q_r.shape[2] // v_r.shape[2], axis=2))
+      ref_og1 = ag1.o_proj(ref_ctx.reshape(1, 7, cfg_sc.num_attention_heads * cfg_sc.head_dim))
+      np.testing.assert_allclose(np.asarray(og1), np.asarray(ref_og1), atol=1e-5, rtol=1e-5)
+
+      # Disabling sliding window on sliding layer must fail attn_sliding parity.
+      bad_attn = m3_ergo.ErgoAttention(bad_cfg, layer_idx=0, rngs=nnx.Rngs(0))
+      _assign_attn_params(bad_attn, a_params, "", jnp.float32)
+      bad_out, _ = bad_attn(jnp.asarray(a_in["hidden"], dtype=jnp.float32))
+      self.assertFalse(prov.compare(np.asarray(bad_out), a_data["out/out"], _F32_TOL)[0])
+
+  def test_attention_explicit_sharding_kv_and_fail_closed(self):
+    cfg = dataclasses.replace(_make_ergo_cfg(prov.MINI_HF_CONFIG, "float32"), sliding_window=4)
+    rng = np.random.default_rng(41)
+    x = jnp.asarray(rng.standard_normal((2, 9, cfg.hidden_size)), dtype=jnp.float32)
+    x3 = jnp.concatenate([x, x[:1]], axis=0)
+    cot = jnp.asarray(rng.standard_normal(x.shape), dtype=jnp.float32)
+    one_dev_mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
+
+    def _loss(m: m3_ergo.ErgoAttention, h: jax.Array) -> tuple[jax.Array, jax.Array]:
+      y, _ = m(h)
+      return jnp.sum(y * cot), y
+
+    with jax.default_matmul_precision("highest"):
+      with jax.sharding.set_mesh(one_dev_mesh):
+        ref_attn = m3_ergo.ErgoAttention(cfg, layer_idx=0, rngs=nnx.Rngs(3))
+        ((_, ref_out), (ref_mg, ref_xg)) = nnx.jit(nnx.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(ref_attn, x)
+        ref_out_np = np.asarray(ref_out)
+        ref_grads = _extract_attn_grads(ref_mg, "")
+        ref3_np = np.concatenate([ref_out_np, ref_out_np[:1]], axis=0)
+      for ici, explicit, exp_kv in (
+          ({"fsdp": 2, "tensor": 2}, True, jax.sharding.PartitionSpec("fsdp", None, "tensor", None)),
+          ({"fsdp": 2, "context": 2}, True, jax.sharding.PartitionSpec("fsdp", None, None, None)),
+          ({"fsdp": 2, "context": 2}, False, None),
+      ):
+        mesh = m3_sharding.create_mesh(ici=ici, devices=jax.devices()[:4], explicit=explicit)
+        # Thread 4937337183: init_kv_cache inside jax.jit outside set_mesh must place cleanly on Auto & Explicit.
+        kv_jit = jax.jit(lambda m=mesh: m3_ergo.init_kv_cache(cfg, 2, 16, mesh=m, sharding=ref_attn.sharding))()
+        self.assertEqual(kv_jit.k_cache[0].sharding.spec, exp_kv or jax.sharding.PartitionSpec("fsdp"))
+        with jax.set_mesh(mesh):
+          attn = m3_ergo.ErgoAttention(cfg, layer_idx=0, mesh=mesh, rngs=nnx.Rngs(3))
+          for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm"):
+            p = getattr(attn, attr).kernel if "proj" in attr else getattr(attn, attr).weight
+            s = getattr(ref_attn, attr).kernel[...] if "proj" in attr else getattr(ref_attn, attr).weight[...]
+            p[...] = jax.device_put(s, p.sharding)
+          kv_all = (
+              jax.jit(lambda m=mesh, s=attn.sharding: m3_ergo.init_kv_cache(cfg, 2, 16, mesh=m, sharding=s))()
+              if ici == {"fsdp": 2, "tensor": 2}
+              else m3_ergo.init_kv_cache(cfg, 2, 16)
+          )
+          kv_b3 = m3_ergo.init_kv_cache(cfg, 3, 16, mesh=mesh, sharding=attn.sharding)
+          self.assertIsNone(kv_b3.k_cache[0].sharding.spec[0])
+          step = nnx.jit(lambda m, h, c, p: m(h, layer_kv_cache=c, cache_position=p))
+          pre_out, kv_st = step(attn, x[:, :8], (kv_all.k_cache[0], kv_all.v_cache[0]), jnp.asarray(0, jnp.int32))
+          dec_out, kv_st = step(attn, x[:, 8:9], kv_st, jnp.asarray(8, jnp.int32))
+          np.testing.assert_allclose(np.asarray(pre_out), ref_out_np[:, :8], atol=1e-5, rtol=1e-5)
+          np.testing.assert_allclose(np.asarray(dec_out), ref_out_np[:, 8:9], atol=1e-5, rtol=1e-5)
+          _, kv_b3_st = step(attn, x3[:, :8], (kv_b3.k_cache[0], kv_b3.v_cache[0]), jnp.asarray(0, jnp.int32))
+          b3_dec, _ = step(attn, x3[:, 8:9], kv_b3_st, jnp.asarray(8, jnp.int32))
+          np.testing.assert_allclose(np.asarray(b3_dec), ref3_np[:, 8:9], atol=1e-5, rtol=1e-5)
+          if exp_kv is not None:
+            self.assertEqual((kv_all.k_cache[0].sharding.spec, kv_st[0].sharding.spec), (exp_kv, exp_kv))
+            c_rep = jax.device_put(
+                jnp.zeros((2, 16, cfg.num_key_value_heads, cfg.head_dim), jnp.float32),
+                jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+            )
+            rep_pre, kv_rep = step(attn, x[:, :8], (c_rep, c_rep), jnp.asarray(0, jnp.int32))
+            rep_dec, kv_rep = step(attn, x[:, 8:9], kv_rep, jnp.asarray(8, jnp.int32))
+            np.testing.assert_allclose(np.asarray(rep_pre), ref_out_np[:, :8], atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(np.asarray(rep_dec), ref_out_np[:, 8:9], atol=1e-5, rtol=1e-5)
+            self.assertEqual(kv_rep[0].sharding.spec, jax.sharding.PartitionSpec(None, None, None, None))
+            if ici == {"fsdp": 2, "tensor": 2}:
+              ((_, nc_out), (mg, xg)) = nnx.jit(nnx.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(attn, x)
+              np.testing.assert_allclose(np.asarray(nc_out), ref_out_np, atol=1e-5, rtol=1e-5)
+              np.testing.assert_allclose(np.asarray(xg), np.asarray(ref_xg), atol=1e-5, rtol=1e-5)
+              for k, g in _extract_attn_grads(mg, "").items():
+                np.testing.assert_allclose(g, ref_grads[k], atol=1e-5, rtol=1e-5)
+
+      # Verify 128-token bfloat16 Splash-aligned attention forward/grad under Explicit (fsdp=2, tensor=2).
+      cfg_sp = dataclasses.replace(_make_ergo_cfg(prov.MINI_HF_CONFIG, "bfloat16"), max_target_length=128)
+      x_sp = jnp.asarray(rng.standard_normal((2, 128, cfg_sp.hidden_size)), dtype=jnp.bfloat16)
+      sp_mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4], explicit=True)
+      with jax.set_mesh(sp_mesh):
+        attn_sp = m3_ergo.ErgoAttention(cfg_sp, layer_idx=0, mesh=sp_mesh, rngs=nnx.Rngs(5))
+        attn_jax = m3_ergo.ErgoAttention(
+            dataclasses.replace(cfg_sp, kernel_backend="jax"), layer_idx=0, mesh=sp_mesh, rngs=nnx.Rngs(5)
+        )
+        if jax.default_backend() == "tpu":
+          self.assertEqual(attn_sp.attention_kernel.backend, "splash")
+        sp_out, _ = nnx.jit(lambda m, h: m(h))(attn_sp, x_sp)
+        jx_out, _ = nnx.jit(lambda m, h: m(h))(attn_jax, x_sp)
+        np.testing.assert_allclose(np.asarray(sp_out, np.float32), np.asarray(jx_out, np.float32), atol=2e-2, rtol=2e-2)
+
+      seg = jnp.array([[1, 1, 1, 2, 2, 2, 0, 0], [1, 1, 2, 2, 2, 2, 0, 0]], dtype=jnp.int32)
+      pos = jnp.array([[0, 1, 2, 0, 1, 2, 0, 0], [0, 1, 0, 1, 2, 3, 0, 0]], dtype=jnp.int32)
+      with jax.sharding.set_mesh(one_dev_mesh):
+        kv_small = m3_ergo.init_kv_cache(cfg, 2, 16, dtype=jnp.float32)
+        with self.assertRaisesRegex(ValueError, "Packed segment_ids is unsupported with layer_kv_cache"):
+          ref_attn(x[:, :8], positions=pos, segment_ids=seg, layer_kv_cache=(kv_small.k_cache[0], kv_small.v_cache[0]))
+        kv_eq = m3_ergo.init_kv_cache(cfg, 2, 8, dtype=jnp.float32)
+        out_eq, _ = ref_attn(
+            x[:, :8], positions=pos, segment_ids=seg, layer_kv_cache=(kv_eq.k_cache[0], kv_eq.v_cache[0])
+        )
+        out_no_kv, _ = ref_attn(x[:, :8], positions=pos, segment_ids=seg)
+        np.testing.assert_allclose(np.asarray(out_eq), np.asarray(out_no_kv), atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":
