@@ -692,8 +692,9 @@ def _fix_restore_args_for_shape_mismatch(restore_args, stored_metadata_tree, mes
             return dataclasses.replace(restore_arg, global_shape=stored_shape, shape=stored_shape)
 
           mismatched_paths_replicated.append(path_str)
+          # Pass the stored shape: `ocp.args.PyTreeRestore` fills a None `global_shape` from the padded target.
           return dataclasses.replace(
-              restore_arg, global_shape=None, shape=None, sharding=replicated, mesh=None, mesh_axes=None
+              restore_arg, global_shape=stored_shape, shape=stored_shape, sharding=replicated, mesh=None, mesh_axes=None
           )
       else:
         found_array_count[0] += 1

@@ -142,7 +142,7 @@ class FixRestoreArgsRankGuardTest(unittest.TestCase):
     - stored shape divides evenly across the original NamedSharding's mesh axes:
       keep the model's sharding and load at stored shape (Orbax sees each device's
       local slice — no replicated fanout). global_shape becomes stored_shape.
-    - otherwise: fall back to fully-replicated load (global_shape cleared).
+    - otherwise: fall back to fully-replicated load at the stored shape.
   Rank mismatch is short-circuited unchanged regardless.
   """
 
@@ -192,8 +192,8 @@ class FixRestoreArgsRankGuardTest(unittest.TestCase):
         {"kernel": arg}, {"kernel": _FakeArrayMetadata(shape=stored_shape)}, multi_mesh
     )
     arg = fixed["kernel"]
-    # Replicated fallback: global_shape cleared, sharding swapped to fully-replicated.
-    self.assertIsNone(arg.global_shape)
+    # Replicated fallback: global_shape carries the stored shape, sharding swapped to fully-replicated.
+    self.assertEqual(arg.global_shape, stored_shape)
     self.assertEqual(arg.sharding.spec, jax.sharding.PartitionSpec())
 
   def test_same_shape_no_modification(self):
@@ -2524,6 +2524,47 @@ class TestPretrainedPartialRestore(absltest.TestCase):
         self.assertRaisesRegex(ValueError, r"has no value for.*decoder_norm"),
     ):
       model_creation_utils.from_pretrained(cfg, mesh)
+
+  def test_partial_restore_replicated_kv_heads_loads_stored_shape(self):
+    """Fewer stored KV heads than the mesh axis restore through `PyTreeRestore(partial_restore=True)`.
+
+    Mirrors `from_pretrained` loading a GQA checkpoint into a model whose KV heads are padded to the tensor
+    parallelism (e.g. 4 stored heads, 16 model heads at TP=16): the stored head count does not divide the mesh
+    axis, so `_fix_restore_args_for_shape_mismatch` falls back to a replicated read.
+    """
+    num_devices = min(jax.device_count(), 4)
+    if num_devices < 2:
+      self.skipTest("Requires >=2 devices to construct an indivisible mesh axis.")
+    stored_shape = (8, num_devices // 2, 16)
+    model_shape = (8, num_devices, 16)
+    stored = jnp.arange(np.prod(stored_shape), dtype=jnp.float32).reshape(stored_shape)
+    ckpt_dir = epath.Path(self.create_tempdir().full_path) / "kv_heads"
+    saver = ocp.Checkpointer(ocp.PyTreeCheckpointHandler(use_ocdbt=False, use_zarr3=False))
+    saver.save(ckpt_dir, args=ocp.args.PyTreeSave({"kernel": stored}))
+    # pylint: disable-next=protected-access
+    self.assertTrue(model_creation_utils._has_pytree_metadata(ckpt_dir))
+
+    cfg = _make_config(
+        load_parameters_path=str(ckpt_dir), checkpoint_storage_use_ocdbt=False, checkpoint_storage_use_zarr3=False
+    )
+    ckptr, metadata = _resolve_pretrained_restore_checkpointer_and_metadata(cfg)
+    mesh = Mesh(np.array(jax.devices()[:num_devices]), axis_names=("x",))
+    model_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "x", None))
+    target = {"kernel": jax.ShapeDtypeStruct(model_shape, jnp.float32, sharding=model_sharding)}
+    with patch.object(model_creation_utils, "_is_orbax_array_metadata", _orig_is_orbax):
+      restore_args = _fix_restore_args_for_shape_mismatch(
+          ocp.checkpoint_utils.construct_restore_args(target), metadata.item_metadata.tree, mesh
+      )
+    restored = ckptr.restore(
+        ckpt_dir, args=ocp.args.PyTreeRestore(item=target, restore_args=restore_args, partial_restore=True)
+    )["kernel"]
+    model_arr = jax.device_put(jnp.zeros(model_shape, jnp.float32), model_sharding)
+    aligned = _align_checkpoint_to_model_shapes(restored, model_arr, ("embed", "kv_heads", "kv_head_dim"))
+
+    with self.subTest(name="restores_stored_shape_bit_exact"):
+      np.testing.assert_array_equal(np.asarray(restored), np.asarray(stored))
+    with self.subTest(name="expands_kv_heads_by_repeat"):
+      np.testing.assert_array_equal(np.asarray(aligned), np.repeat(np.asarray(stored), 2, axis=1))
 
 
 if __name__ == "__main__":
