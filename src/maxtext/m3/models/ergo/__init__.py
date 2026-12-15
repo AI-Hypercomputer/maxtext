@@ -14,6 +14,22 @@
 
 """Amazon Ergo pure-NNX model package for MaxText `m3`."""
 
+from maxtext.m3.models.ergo.modeling_ergo import apply_ergo_rotary_pos_emb
+from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_inv_freq
+from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_rope_tables
 from maxtext.m3.models.ergo.modeling_ergo import ErgoConfig
+from maxtext.m3.models.ergo.modeling_ergo import ErgoMLP
+from maxtext.m3.models.ergo.modeling_ergo import ErgoResidualGate
+from maxtext.m3.models.ergo.modeling_ergo import ErgoRMSNorm
+from maxtext.m3.models.ergo.modeling_ergo import rotate_half_interleaved
 
-__all__ = ["ErgoConfig"]
+__all__ = [
+    "ErgoConfig",
+    "ErgoMLP",
+    "ErgoRMSNorm",
+    "ErgoResidualGate",
+    "apply_ergo_rotary_pos_emb",
+    "compute_ergo_inv_freq",
+    "compute_ergo_rope_tables",
+    "rotate_half_interleaved",
+]
