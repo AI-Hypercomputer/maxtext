@@ -161,6 +161,13 @@ class OptimizerType(str, Enum):
   MUON = "muon"
 
 
+class OuterMergeMethod(str, Enum):
+  """How the Decoupled DiLoCo outer syncer merges the learners' pseudo-gradients of a fragment."""
+
+  ARITHMETIC_MEAN = "arithmetic_mean"
+  RADIAL_DIRECTION_AVERAGE = "radial_direction_average"
+
+
 class RopeType(str, Enum):
   """Supported Rotary Positional Embedding (RoPE) implementations."""
 
@@ -4991,6 +4998,25 @@ class DilocoParams(BaseModel):
 
   diloco_outer_lr: float = Field(0.3, description="learning rate for outer optimizer.")
   diloco_outer_momentum: float = Field(0.9, description="momentum for outer optimizer.")
+  diloco_outer_merge_method: OuterMergeMethod = Field(
+      OuterMergeMethod.ARITHMETIC_MEAN,
+      description=(
+          "How the Decoupled DiLoCo outer syncer merges the learners' weighted pseudo-gradients of a fragment:"
+          " 'arithmetic_mean' takes their weighted mean; 'radial_direction_average' (RDA, arXiv:2604.21428 App. D.2)"
+          " takes the weighted mean of their L2 norms (one norm per learner over the RDA-merged entries of the"
+          " fragment) times the direction of the weighted mean of their unit vectors, so the merged norm does not"
+          " shrink as more nearly orthogonal learners are merged."
+      ),
+  )
+  diloco_outer_merge_embeddings_arithmetic: bool = Field(
+      True,
+      description=(
+          "Merge the non-scanned parameters (e.g. the embeddings and output head) with 'arithmetic_mean' whatever"
+          " diloco_outer_merge_method is: their pseudo-gradients are not nearly orthogonal across learners. This"
+          " covers all of fragment 0 and, with diloco_bucketize_non_scanned, the slices of non-scanned matrices that"
+          " the layer fragments carry; RDA then runs over the scanned layer parameters only."
+      ),
+  )
   dcn_bandwidth_limit: str = Field(
       "", description="Programmatic DCN egress bandwidth limit per VM (e.g., '28gbit'). Empty means no limit."
   )
