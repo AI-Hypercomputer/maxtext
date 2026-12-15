@@ -35,6 +35,7 @@ import numpy as np
 import optax
 import orbax.checkpoint as ocp
 from absl.testing import absltest
+from absl.testing import parameterized
 from etils import epath
 from jax.sharding import Mesh
 
@@ -2735,6 +2736,483 @@ class TrainDistillTest(unittest.TestCase):
             distill_reverse_kl_weight=0.5,
             offline_data_dir="/tmp/offline",
         )
+
+
+class ForwardIntermediatePopTest(parameterized.TestCase):
+  """Tests for unconditional nnx.Intermediate popping in model_forward_fn."""
+
+  class _NestedMoEBlock(nnx.Module):
+
+    def __init__(self):
+      self.linear = nnx.Linear(2, 4, rngs=nnx.Rngs(0))
+
+    def __call__(self, x):
+      self.sow(nnx.Intermediate, "moe_has_overflow", jnp.array([True]))
+      self.sow(nnx.Intermediate, "moe_lb_loss", jnp.array([0.25]))
+      return self.linear(x)
+
+  class _DummyMoEModel(nnx.Module):
+
+    def __init__(self):
+      self.moe = ForwardIntermediatePopTest._NestedMoEBlock()
+
+    def __call__(self, decoder_input_tokens, **kwargs):
+      del kwargs
+      return self.moe(decoder_input_tokens.astype(jnp.float32))
+
+  class _DummyFeatureAttention(nnx.Module):
+
+    def sow_features(self, features):
+      self.sow(nnx.Intermediate, "out_projection_activations", features)
+
+  class _DummyFeatureLayer(nnx.Module):
+
+    def __init__(self):
+      self.self_attention = ForwardIntermediatePopTest._DummyFeatureAttention()
+
+  class _DummyFeatureDecoder(nnx.Module):
+    """Minimal decoder exposing block_boundary or scanned out_projection activations."""
+
+    def __init__(self, scan_layers: bool):
+      self._scan_layers = scan_layers
+      self.layer = ForwardIntermediatePopTest._DummyFeatureLayer()
+
+    def get_layers(self):
+      return [self.layer]
+
+    def emit_features(self, features):
+      if self._scan_layers:
+        self.layer.self_attention.sow_features(features)
+      else:
+        self.sow(nnx.Intermediate, "block_boundary_activations", features)
+
+  class _DummyFeatureAndMoEModel(nnx.Module):
+    """Model that sows both feature-distillation activations and MoE intermediates."""
+
+    def __init__(self, scan_layers: bool, features: jax.Array):
+      self.decoder = ForwardIntermediatePopTest._DummyFeatureDecoder(scan_layers=scan_layers)
+      self.moe = ForwardIntermediatePopTest._NestedMoEBlock()
+      self._features = features
+
+    def __call__(self, decoder_input_tokens, **kwargs):
+      del kwargs
+      self.decoder.emit_features(self._features)
+      return self.moe(decoder_input_tokens.astype(jnp.float32))
+
+  def test_model_forward_fn_pops_intermediates_without_lb_loss(self):
+    """model_forward_fn clears nnx.Intermediate nodes even when load_balance_loss_weight is 0."""
+    model = self._DummyMoEModel()
+    cfg = mock.Mock(enable_dropout=False, distill_beta=0.0, num_experts=8, load_balance_loss_weight=0.0)
+
+    out = train_distill.create_forward_fn(cfg)(
+        model, input_tokens=jnp.ones((1, 2), jnp.int32), positions=None, attention_mask=None
+    )
+
+    with self.subTest(name="moe_lb_loss_none"):
+      self.assertIsNone(out.moe_lb_loss)
+    with self.subTest(name="intermediates_cleared"):
+      self.assertEqual(jax.tree_util.tree_leaves(nnx.state(model, nnx.Intermediate)), [])
+
+  def test_model_forward_fn_collects_and_pops_intermediates_with_lb_loss(self):
+    """model_forward_fn collects moe_lb_loss and clears all nnx.Intermediate nodes when weight > 0."""
+    model = self._DummyMoEModel()
+    cfg = mock.Mock(enable_dropout=False, distill_beta=0.0, num_experts=8, load_balance_loss_weight=0.1)
+
+    out = train_distill.create_forward_fn(cfg)(
+        model, input_tokens=jnp.ones((1, 2), jnp.int32), positions=None, attention_mask=None
+    )
+
+    with self.subTest(name="moe_lb_loss_value"):
+      self.assertAlmostEqual(float(out.moe_lb_loss), 0.25, places=5)
+    with self.subTest(name="intermediates_cleared"):
+      self.assertEqual(jax.tree_util.tree_leaves(nnx.state(model, nnx.Intermediate)), [])
+
+  def test_model_forward_fn_cached_partial_jit_two_steps_no_graph_mutation(self):
+    """Two steps of nnx.cached_partial(nnx.jit(...), model) succeed without graph-mutation errors."""
+    model = self._DummyMoEModel()
+    cfg = mock.Mock(enable_dropout=False, distill_beta=0.0, num_experts=8, load_balance_loss_weight=0.0)
+    forward_fn = train_distill.create_forward_fn(cfg)
+
+    @nnx.jit
+    def step(m, tokens):
+      return forward_fn(m, input_tokens=tokens, positions=None, attention_mask=None).logits
+
+    cached_step = nnx.cached_partial(step, model)
+
+    out_step1 = cached_step(jnp.ones((1, 2), jnp.int32))
+    out_step2 = cached_step(jnp.full((1, 2), 2, jnp.int32))
+
+    with self.subTest(name="step1_shape"):
+      self.assertEqual(out_step1.shape, (1, 4))
+    with self.subTest(name="step2_shape"):
+      self.assertEqual(out_step2.shape, (1, 4))
+    with self.subTest(name="intermediates_cleared"):
+      self.assertEqual(jax.tree_util.tree_leaves(nnx.state(model, nnx.Intermediate)), [])
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "unscanned_block_boundary",
+          "scan_layers": False,
+          "distill_layer_indices": [0],
+          "expected_preselected": True,
+      },
+      {
+          "testcase_name": "scanned_out_projection",
+          "scan_layers": True,
+          "distill_layer_indices": None,
+          "expected_preselected": False,
+      },
+  )
+  def test_model_forward_fn_preserves_feature_activations_and_clears_leftover_intermediates(
+      self, scan_layers, distill_layer_indices, expected_preselected
+  ):
+    """Feature distillation activations are returned while leftover MoE intermediates are popped."""
+    expected_features = jnp.arange(8, dtype=jnp.float32).reshape(1, 2, 4)
+    model = self._DummyFeatureAndMoEModel(scan_layers=scan_layers, features=expected_features)
+    cfg = mock.Mock(
+        enable_dropout=False,
+        distill_beta=0.5,
+        scan_layers=scan_layers,
+        distill_layer_indices=distill_layer_indices,
+        num_experts=8,
+        load_balance_loss_weight=0.0,
+    )
+
+    out = train_distill.create_forward_fn(cfg)(
+        model, input_tokens=jnp.ones((1, 2), jnp.int32), positions=None, attention_mask=None
+    )
+
+    with self.subTest(name="feature_activations_returned"):
+      np.testing.assert_allclose(np.asarray(out.out_projection_activations), np.asarray(expected_features))
+    with self.subTest(name="features_preselected"):
+      self.assertEqual(out.features_preselected, expected_preselected)
+    with self.subTest(name="moe_lb_loss_none"):
+      self.assertIsNone(out.moe_lb_loss)
+    with self.subTest(name="leftover_intermediates_cleared"):
+      self.assertEqual(jax.tree_util.tree_leaves(nnx.state(model, nnx.Intermediate)), [])
+
+
+# pylint: disable=protected-access
+class ShardOptimizerTest(parameterized.TestCase):
+  """Tests for MaxTextDistillationTrainer._shard_optimizer."""
+
+  class _ShardedModel(nnx.Module):
+    """Minimal module with sharded float32, optional frozen, and optional bf16 params."""
+
+    def __init__(self, *, include_frozen: bool = False, include_bf16: bool = False, include_same: bool = False):
+      self.weight = nnx.Param(
+          jnp.arange(16, dtype=jnp.float32).reshape(4, 4),
+          out_sharding=("data", "model"),
+      )
+      if include_frozen:
+        self.frozen = nnx.Param(
+            jnp.ones((4, 4), dtype=jnp.float32),
+            out_sharding=("data", "model"),
+        )
+      if include_bf16:
+        self.bf16_weight = nnx.Param(
+            jnp.ones((4, 4), dtype=jnp.bfloat16),
+            out_sharding=("data", "model"),
+        )
+      if include_same:
+        self.same_weight = nnx.Param(
+            jnp.full((4, 4), 2.0, dtype=jnp.float32),
+            out_sharding=("model", "data"),
+        )
+
+  @staticmethod
+  def _make_trainer(optimizer, grad_accumulator):
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.optimizer = optimizer
+    trainer.grad_accumulator = grad_accumulator
+    return trainer
+
+  def _make_mesh_2x2(self) -> jax.sharding.Mesh:
+    self.assertGreaterEqual(jax.device_count(), 4, "Multi-device sharding tests require at least 4 JAX devices.")
+    return Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "model"))
+
+  @staticmethod
+  def _patch_non_addressable_shardings(non_addressable: set[jax.sharding.NamedSharding]):
+    """Patches NamedSharding.is_fully_addressable to False for shardings in `non_addressable`."""
+    orig_prop = jax.sharding.NamedSharding.is_fully_addressable
+
+    def _is_fully_addressable(sharding_self):
+      if sharding_self in non_addressable:
+        return False
+      return orig_prop.fget(sharding_self)
+
+    return mock.patch.object(jax.sharding.NamedSharding, "is_fully_addressable", property(_is_fully_addressable))
+
+  def _assert_leaf_shardings_by_ndim(self, tree, sharded_target, replicated_target):
+    """Asserts every array leaf has sharded_target (ndim > 0) or replicated_target (ndim == 0)."""
+    mismatches = []
+    for path, leaf in jax.tree_util.tree_leaves_with_path(tree):
+      if not isinstance(leaf, jax.Array):
+        continue
+      expected = replicated_target if leaf.ndim == 0 else sharded_target
+      if leaf.sharding != expected:
+        mismatches.append(f"{jax.tree_util.keystr(path)}: got {leaf.sharding}, expected {expected}")
+    if mismatches:
+      self.fail("Sharding mismatches:\n" + "\n".join(mismatches))
+
+  def _assert_no_object_in(self, actual_items, forbidden_items):
+    """Asserts none of `forbidden_items` appear by identity in `actual_items`."""
+    found = [i for i, item in enumerate(forbidden_items) if any(x is item for x in actual_items)]
+    if found:
+      self.fail(f"Forbidden items unexpectedly passed at indices {found}.")
+
+  def test_shard_optimizer_real_4_device_mesh_shards_opt_state_and_replicates_scalars(self):
+    """_shard_optimizer shards annotated opt_state/grads on a 2x2 mesh and replicates scalars."""
+    mesh = self._make_mesh_2x2()
+    model = self._ShardedModel()
+    optimizer = nnx.Optimizer(model, optax.adam(0.1), wrt=nnx.Param)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=True)
+    trainer = self._make_trainer(optimizer, grad_acc)
+    sharded_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "model"))
+    replicated_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    trainer._shard_optimizer(mesh)
+
+    opt_state = nnx.state(trainer.optimizer, nnx.optimizer.OptState)
+    with self.subTest(name="opt_state_leaves"):
+      self._assert_leaf_shardings_by_ndim(opt_state, sharded_target, replicated_target)
+    with self.subTest(name="optimizer_step_replicated"):
+      self.assertEqual(trainer.optimizer.step[...].sharding, replicated_target)
+    with self.subTest(name="grad_accumulator_grads"):
+      self._assert_leaf_shardings_by_ndim(trainer.grad_accumulator.grads, sharded_target, replicated_target)
+    with self.subTest(name="grad_accumulator_denom_replicated"):
+      self.assertEqual(trainer.grad_accumulator.denom[...].sharding, replicated_target)
+
+  def test_shard_optimizer_real_4_device_jit_reshards_multihost_array(self):
+    """_shard_optimizer reshards a real 4-device array via jax.jit with exact numerical equality."""
+    mesh = self._make_mesh_2x2()
+    src_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "model"))
+    dst_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
+    expected = np.arange(16, dtype=np.float32).reshape(4, 4)
+
+    class _RowShardedModel(nnx.Module):
+
+      def __init__(self):
+        self.weight = nnx.Param(jnp.zeros((4, 4), dtype=jnp.float32), out_sharding=("data", None))
+
+    model = _RowShardedModel()
+    optimizer = nnx.Optimizer(model, optax.adam(0.1), wrt=nnx.Param)
+    real_arr = jax.device_put(expected, src_sharding)
+    optimizer.opt_state[0].mu["weight"].set_value(real_arr)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=False)
+    trainer = self._make_trainer(optimizer, grad_acc)
+
+    with (
+        self._patch_non_addressable_shardings({src_sharding}),
+        mock.patch.object(jax, "jit", wraps=jax.jit) as mock_jit,
+        mock.patch.object(
+            train_distill.peft_trainer.sharding_utils,
+            "place_array_on_target",
+            wraps=train_distill.peft_trainer.sharding_utils.place_array_on_target,
+        ) as mock_place,
+    ):
+      trainer._shard_optimizer(mesh)
+
+    resharded = trainer.optimizer.opt_state[0].mu["weight"][...]
+    placed_inputs = [call.args[0] for call in mock_place.call_args_list]
+    with self.subTest(name="jit_called_once"):
+      mock_jit.assert_called_once()
+      self.assertEqual(mock_jit.call_args.kwargs["out_shardings"], dst_sharding)
+    with self.subTest(name="updated_sharding"):
+      self.assertEqual(resharded.sharding, dst_sharding)
+    with self.subTest(name="numerical_equality"):
+      np.testing.assert_array_equal(np.asarray(resharded), expected)
+    with self.subTest(name="bypassed_place_array_on_target"):
+      self._assert_no_object_in(placed_inputs, [real_arr])
+
+  def test_shard_optimizer_reshards_non_addressable_leaves_in_optimizer_and_grads(self):
+    """_shard_optimizer reshards non-addressable leaves in both optimizer and grads with per-call jit reuse."""
+    mesh = self._make_mesh_2x2()
+    mismatched_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "model"))
+    target_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "model"))
+    same_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("model", "data"))
+
+    model = self._ShardedModel(include_same=True)
+    optimizer = nnx.Optimizer(model, optax.adam(0.1), wrt=nnx.Param)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=True)
+
+    opt_mu_vals = np.arange(16, dtype=np.float32).reshape(4, 4)
+    grad_vals = np.arange(16, 32, dtype=np.float32).reshape(4, 4)
+    same_vals = np.full((4, 4), 7.0, dtype=np.float32)
+
+    opt_reshard_arr = jax.device_put(opt_mu_vals, mismatched_sharding)
+    grad_reshard_arr = jax.device_put(grad_vals, mismatched_sharding)
+    same_shard_arr = jax.device_put(same_vals, same_sharding)
+    addr_nu_arr = optimizer.opt_state[0].nu["weight"][...]
+
+    optimizer.opt_state[0].mu["weight"].set_value(opt_reshard_arr)
+    optimizer.opt_state[0].mu["same_weight"].set_value(same_shard_arr)
+    grad_acc.grads["weight"].set_value(grad_reshard_arr)
+    trainer = self._make_trainer(optimizer, grad_acc)
+
+    reshard_invocations = []
+    real_jit = jax.jit
+
+    def _counting_jit(*args, **kwargs):
+      fn = real_jit(*args, **kwargs)
+
+      def _wrapped(arr):
+        reshard_invocations.append(arr)
+        return fn(arr)
+
+      return _wrapped
+
+    with (
+        self._patch_non_addressable_shardings({mismatched_sharding, same_sharding}),
+        mock.patch.object(jax, "jit", side_effect=_counting_jit) as mock_jit,
+        mock.patch.object(
+            train_distill.peft_trainer.sharding_utils,
+            "place_array_on_target",
+            wraps=train_distill.peft_trainer.sharding_utils.place_array_on_target,
+        ) as mock_place,
+    ):
+      trainer._shard_optimizer(mesh)
+
+    placed_inputs = [call.args[0] for call in mock_place.call_args_list]
+    updated_opt_mu = trainer.optimizer.opt_state[0].mu["weight"][...]
+    updated_grad = trainer.grad_accumulator.grads["weight"][...]
+    with self.subTest(name="jit_shared_for_same_target"):
+      mock_jit.assert_called_once()
+      self.assertEqual(mock_jit.call_args.kwargs["out_shardings"], target_sharding)
+      self.assertLen(reshard_invocations, 2)
+    with self.subTest(name="optimizer_updated_with_resharded_array"):
+      self.assertEqual(updated_opt_mu.sharding, target_sharding)
+      np.testing.assert_array_equal(np.asarray(updated_opt_mu), opt_mu_vals)
+    with self.subTest(name="grad_updated_with_resharded_array"):
+      self.assertEqual(updated_grad.sharding, target_sharding)
+      np.testing.assert_array_equal(np.asarray(updated_grad), grad_vals)
+    with self.subTest(name="matching_non_addressable_leaf_preserved"):
+      self.assertIs(trainer.optimizer.opt_state[0].mu["same_weight"][...], same_shard_arr)
+    with self.subTest(name="addressable_placed_and_non_addressable_bypassed"):
+      self.assertTrue(any(x is addr_nu_arr for x in placed_inputs))
+      self._assert_no_object_in(placed_inputs, [opt_reshard_arr, grad_reshard_arr, same_shard_arr])
+
+  def test_shard_optimizer_empty_mesh_is_noop(self):
+    """_shard_optimizer returns early without touching optimizer or grads when mesh is empty."""
+    model = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    optimizer = nnx.Optimizer(model, optax.adam(0.1), wrt=nnx.Param)
+    orig_grad = jnp.ones((2, 2))
+    grad_acc = mock.Mock(grads={"kernel": orig_grad}, denom=nnx.Variable(jnp.array(0, dtype=jnp.int32)))
+    trainer = self._make_trainer(optimizer, grad_acc)
+    empty_mesh = Mesh(np.empty((0,), dtype=object), ("data",))
+
+    with (
+        mock.patch.object(jax, "jit") as mock_jit,
+        mock.patch.object(train_distill.peft_trainer.sharding_utils, "place_array_on_target") as mock_place,
+    ):
+      trainer._shard_optimizer(empty_mesh)
+
+    with self.subTest(name="jit_not_called"):
+      mock_jit.assert_not_called()
+    with self.subTest(name="place_not_called"):
+      mock_place.assert_not_called()
+    with self.subTest(name="grads_unchanged"):
+      self.assertIs(trainer.grad_accumulator.grads["kernel"], orig_grad)
+
+  def test_shard_optimizer_empty_grad_accumulator_grads(self):
+    """_shard_optimizer handles allocate_grads=False (empty grads dict) while sharding opt_state and denom."""
+    mesh = self._make_mesh_2x2()
+    model = self._ShardedModel()
+    optimizer = nnx.Optimizer(model, optax.adam(0.1), wrt=nnx.Param)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=False)
+    trainer = self._make_trainer(optimizer, grad_acc)
+    sharded_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "model"))
+    replicated_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    trainer._shard_optimizer(mesh)
+
+    with self.subTest(name="grads_remain_empty"):
+      self.assertEqual(trainer.grad_accumulator.grads, {})
+    with self.subTest(name="opt_state_sharded"):
+      self._assert_leaf_shardings_by_ndim(
+          nnx.state(trainer.optimizer, nnx.optimizer.OptState), sharded_target, replicated_target
+      )
+    with self.subTest(name="denom_replicated"):
+      self.assertEqual(trainer.grad_accumulator.denom[...].sharding, replicated_target)
+
+  def test_shard_optimizer_masked_node_and_frozen_params(self):
+    """_shard_optimizer preserves optax.MaskedNode for frozen params and shards trainable opt_state."""
+    mesh = self._make_mesh_2x2()
+    model = self._ShardedModel(include_frozen=True)
+    tx = optax.masked(
+        optax.adam(0.1),
+        mask=lambda params: jax.tree_util.tree_map_with_path(lambda path, _: path[0].key != "frozen", params),
+    )
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=False)
+    trainer = self._make_trainer(optimizer, grad_acc)
+    sharded_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "model"))
+    replicated_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    trainer._shard_optimizer(mesh)
+
+    inner_state = trainer.optimizer.opt_state.inner_state[0]
+    with self.subTest(name="trainable_leaves_sharded_and_scalars_replicated"):
+      self._assert_leaf_shardings_by_ndim(
+          nnx.state(trainer.optimizer, nnx.optimizer.OptState), sharded_target, replicated_target
+      )
+    with self.subTest(name="frozen_slot_remains_masked_node"):
+      self.assertIsInstance(inner_state.mu["frozen"].get_value(), optax.MaskedNode)
+
+  def test_shard_optimizer_multisteps_gradient_accumulation(self):
+    """_shard_optimizer shards optax.MultiSteps inner state and acc_grads and replicates step counters."""
+    mesh = self._make_mesh_2x2()
+    model = self._ShardedModel()
+    optimizer = nnx.Optimizer(model, optax.MultiSteps(optax.adam(0.1), every_k_schedule=4), wrt=nnx.Param)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=False)
+    trainer = self._make_trainer(optimizer, grad_acc)
+    sharded_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "model"))
+    replicated_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    trainer._shard_optimizer(mesh)
+
+    with self.subTest(name="multisteps_opt_state"):
+      self._assert_leaf_shardings_by_ndim(
+          nnx.state(trainer.optimizer, nnx.optimizer.OptState), sharded_target, replicated_target
+      )
+    with self.subTest(name="mini_step_replicated"):
+      self.assertEqual(trainer.optimizer.opt_state.mini_step[...].sharding, replicated_target)
+    with self.subTest(name="gradient_step_replicated"):
+      self.assertEqual(trainer.optimizer.opt_state.gradient_step[...].sharding, replicated_target)
+
+  def test_shard_optimizer_zero_dim_kahan_nu_placeholder(self):
+    """_shard_optimizer replicates 0-d Kahan nu placeholders for non-bf16 params while sharding bf16 nu."""
+    mesh = self._make_mesh_2x2()
+    model = self._ShardedModel(include_bf16=True)
+    tx = train_distill.optimizers.adam_pax_low_memory(
+        learning_rate_fn=0.1,
+        beta1=0.9,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=0.0,
+        update_rounding="kahan",
+    )
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+    grad_acc = train_distill.peft_trainer.GradientAccumulator(model, wrt=nnx.Param, allocate_grads=False)
+    trainer = self._make_trainer(optimizer, grad_acc)
+    sharded_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", "model"))
+    replicated_target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    trainer._shard_optimizer(mesh)
+
+    with self.subTest(name="all_opt_state_leaves"):
+      self._assert_leaf_shardings_by_ndim(
+          nnx.state(trainer.optimizer, nnx.optimizer.OptState), sharded_target, replicated_target
+      )
+    with self.subTest(name="f32_kahan_nu_is_scalar_replicated"):
+      f32_nu = trainer.optimizer.opt_state.nu["weight"][...]
+      self.assertEqual(f32_nu.ndim, 0)
+      self.assertEqual(f32_nu.sharding, replicated_target)
+    with self.subTest(name="bf16_kahan_nu_is_sharded"):
+      bf16_nu = trainer.optimizer.opt_state.nu["bf16_weight"][...]
+      self.assertEqual(bf16_nu.shape, (4, 4))
+      self.assertEqual(bf16_nu.sharding, sharded_target)
 
 
 class ShareFrozenParamsTest(unittest.TestCase):

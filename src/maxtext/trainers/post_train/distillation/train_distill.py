@@ -180,9 +180,11 @@ def create_forward_fn(config: pyconfig.HyperParameters) -> Callable[..., distill
         out_projection_activations = maxtext_utils.get_intermediate_value(model, "block_boundary_activations", clear=True)
         features_preselected = config.distill_layer_indices is not None
 
+    # Always pop nnx.Intermediate nodes (e.g. MoE `moe_has_overflow`), also when the load-balance loss is
+    # disabled: leftover intermediates mutate the graph inside a cached `nnx` transformation.
+    intermediate_outputs = nnx.pop(model, nnx.Intermediate)
     moe_lb_loss = None
     if config.num_experts > 1 and config.load_balance_loss_weight > 0.0:
-      intermediate_outputs = nnx.pop(model, nnx.Intermediate)
       total_moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
       if total_moe_lb_losses:
         moe_lb_loss = jnp.mean(jnp.concatenate(total_moe_lb_losses))
@@ -324,6 +326,56 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
   def iter_steps(self) -> int:
     """Number of micro-steps already consumed by the restored/current training loop."""
     return self._iter_steps
+
+  def _shard_optimizer(self, mesh: jax.sharding.Mesh) -> None:
+    """Shards optimizer state and grads like Tunix, but also reshards multi-host arrays on device.
+
+    Tunix's `place_array_on_target` refuses to re-place a non-fully-addressable array whose sharding differs from
+    the annotated target (e.g. MoE expert state created as P(None, 'fsdp', None) vs the logical P('expert', ...)),
+    which aborts multi-host runs. Such arrays are resharded with a per-call identity `jax.jit`, while addressable
+    arrays delegate to Tunix's `place_array_on_target` (which safely places scalars on multi-host meshes).
+    """
+    if mesh.empty:
+      return
+    resharded: list[str] = []
+    reshard_fns: dict[jax.sharding.NamedSharding, Callable[[jax.Array], jax.Array]] = {}
+
+    def _shard(path, x: Any, p: jax.sharding.PartitionSpec | None) -> Any:
+      """Places or reshards one optimizer/grad leaf onto `mesh` according to `p`."""
+      if not isinstance(x, (jax.Array, np.ndarray)):
+        return x
+      target = peft_trainer.sharding_utils.get_sharding(x, mesh, jax.sharding.PartitionSpec() if p is None else p)
+      if isinstance(x, jax.Array) and not x.is_fully_addressable:
+        if x.sharding.is_equivalent_to(target, x.ndim):
+          return x
+        resharded.append(jax.tree_util.keystr(path))
+        reshard_fn = reshard_fns.get(target)
+        if reshard_fn is None:
+          reshard_fn = jax.jit(lambda a: a, out_shardings=target)
+          reshard_fns[target] = reshard_fn
+        return reshard_fn(x)
+      return peft_trainer.sharding_utils.place_array_on_target(x, target)
+
+    # Treat None and optax.MaskedNode as leaves: nnx.get_partition_spec replaces MaskedNode inside a VariableState
+    # with a PartitionSpec leaf, which otherwise causes a PyTree mismatch when optax.masked freezes params.
+    def _is_leaf(x: Any) -> bool:
+      return x is None or isinstance(x, optax.MaskedNode)
+
+    optimizer_state = nnx.state(self.optimizer, nnx.optimizer.OptState)
+    optimizer_pspecs = nnx.get_partition_spec(optimizer_state)
+    nnx.update(
+        self.optimizer,
+        jax.tree_util.tree_map_with_path(_shard, optimizer_state, optimizer_pspecs, is_leaf=_is_leaf),
+    )
+    grad_pspecs = nnx.get_partition_spec(self.grad_accumulator.grads)
+    self.grad_accumulator.grads = jax.tree_util.tree_map_with_path(
+        _shard, self.grad_accumulator.grads, grad_pspecs, is_leaf=_is_leaf
+    )
+    denom = getattr(self.grad_accumulator, "denom", None)
+    if denom is not None:
+      denom[...] = _shard((), denom[...], jax.sharding.PartitionSpec())
+    if resharded:
+      max_logging.log(f"_shard_optimizer: resharded {len(resharded)} multi-host arrays on device, e.g. {resharded[:4]}")
 
   def jit_train_and_eval_step(self, skip_jit: bool = False, cache_nnx_graph: bool = False):
     """Shards the optimizer state onto `maxtext_mesh`, then defers to Tunix.
