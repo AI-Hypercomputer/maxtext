@@ -26,7 +26,7 @@ import optax
 from optax.contrib._muon import MuonDimensionNumbers as optax_mdn
 from optax.contrib._muon import muon as optax_muon
 from maxtext.common import train_state_nnx
-from maxtext.common.common_types import DecoderBlockType, UntrainableParam, VisionEncoderBlockType
+from maxtext.common.common_types import DecoderBlockType, UntrainableParam
 from maxtext.optimizers import reshape_utils
 from maxtext.optimizers.muon import muon as maxtext_muon
 from maxtext.utils import max_logging
@@ -622,21 +622,13 @@ def apply_trainable_parameters_mask(base_opt, config):
   gradients on frozen parameters inside its forward-backward kernel so frozen
   parameters are excluded from both gradient computation and `grad_norm`.
   """
-  # Freeze non-matching leaves when trainable_parameters_mask is set, and freeze DeepSeek41VisionEncoder_0
-  # when use_multimodal and freeze_vision_encoder_params are active (avoiding AdamW decay and state allocation).
+  # Freeze non-matching leaves when trainable_parameters_mask is set.
   trainable_patterns = config.trainable_parameters_mask
   freeze_mask_fn = get_path_mask_fn(trainable_patterns, match_returns_true=False)
-  vis_block = getattr(config, "vision_encoder_block", None)
-  vis_block_val = getattr(vis_block, "value", vis_block)
-  freeze_ds41_vit = (
-      bool(getattr(config, "use_multimodal", False))
-      and bool(getattr(config, "freeze_vision_encoder_params", False))
-      and vis_block_val == VisionEncoderBlockType.DEEPSEEK41.value
-  )
   dec_block = config.decoder_block
   dec_block_val = getattr(dec_block, "value", dec_block)
   freeze_ds41_dspark = dec_block_val == DecoderBlockType.DEEPSEEK41.value and config.ds41_dspark_num_layers > 0
-  if freeze_mask_fn is None and not freeze_ds41_vit and not freeze_ds41_dspark:
+  if freeze_mask_fn is None and not freeze_ds41_dspark:
     return base_opt
 
   has_logged = False
@@ -656,14 +648,6 @@ def apply_trainable_parameters_mask(base_opt, config):
       mask_tree = freeze_mask_fn(params)
     else:
       mask_tree = jax.tree_util.tree_map(lambda _: False, params)
-    if freeze_ds41_vit:
-
-      def _mark_ds41_vit_frozen(path, is_frozen):
-        path_str = jax.tree_util.keystr(path, simple=True, separator="/")
-        is_vit = "DeepSeek41VisionEncoder_0/" in path_str or path_str.endswith("DeepSeek41VisionEncoder_0")
-        return bool(is_frozen or is_vit)
-
-      mask_tree = jax.tree_util.tree_map_with_path(_mark_ds41_vit_frozen, mask_tree)
     if freeze_ds41_dspark:
 
       def _mark_ds41_dspark_frozen(path, is_frozen):
@@ -679,8 +663,6 @@ def apply_trainable_parameters_mask(base_opt, config):
       reasons = []
       if freeze_mask_fn is not None:
         reasons.append(f"trainable_parameters_mask={trainable_patterns}")
-      if freeze_ds41_vit:
-        reasons.append("freeze_vision_encoder_params=True")
       if freeze_ds41_dspark:
         reasons.append("ds41_dspark_auto_freeze=True")
       mask_desc = " + ".join(reasons)
