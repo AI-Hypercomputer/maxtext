@@ -22,12 +22,14 @@ import json
 import math
 import os
 import struct
-from typing import Any
+from typing import Any, NamedTuple
 
 from flax import nnx
 import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
+from jax.sharding import Mesh
+from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
 
@@ -107,6 +109,14 @@ def _safe_act_axes(
     shards = math.prod(int(mesh.shape.get(n, 1)) for n in names)
     out.append(None if (ax is None or (shards > 1 and int(dim) % shards != 0)) else ax)
   return tuple(out)
+
+
+def _match_cache_sharding(arr: jax.Array, cache: jax.Array) -> jax.Array:
+  """Matches `arr` sharding to `cache` on Explicit meshes before `dynamic_update_slice`."""
+  if jax.sharding.get_abstract_mesh().empty or not m3_sharding.ambient_mesh_is_explicit():
+    return arr
+  cache_shd = jax.typeof(cache).sharding
+  return jax.sharding.reshard(arr, cache_shd) if jax.typeof(arr).sharding != cache_shd else arr
 
 
 def _relu2(x: jax.Array) -> jax.Array:
@@ -359,6 +369,49 @@ class ErgoConfig:
     return cls.from_config(raw, **overrides)
 
 
+class ErgoKVCache(NamedTuple):
+  """Per-layer KV-cache lists of `(batch, max_seq_len, num_kv_heads, head_dim)` arrays."""
+
+  k_cache: list[jax.Array]
+  v_cache: list[jax.Array]
+
+
+def init_kv_cache(
+    config: ErgoConfig,
+    batch_size: int,
+    max_seq_len: int,
+    dtype: Any = None,
+    *,
+    mesh: Mesh | None = None,
+    sharding: m3_sharding.Sharding | None = None,
+) -> ErgoKVCache:
+  """Allocates zero-initialized per-layer KV caches for `ErgoModel` autoregressive decode."""
+  cache_dt = _resolve_jnp_dtype(dtype if dtype is not None else config.dtype)
+  shape = (batch_size, max_seq_len, config.num_key_value_heads, config.head_dim)
+  eff_s = sharding or m3_sharding.DefaultSharding()
+  had_ambient = not jax.sharding.get_abstract_mesh().empty
+  with m3_sharding.enter_mesh_scope(mesh):
+    kv_axes = _safe_act_axes(eff_s, ("batch", "kv_length", "kv_heads", "head_dim"), shape)
+    has_mesh = not jax.sharding.get_abstract_mesh().empty
+    jit_ns = (
+        jax.sharding.NamedSharding(mesh, eff_s("kv_cache", kv_axes, m3_sharding.TensorType.ACTIVATION))
+        if (isinstance(mesh, Mesh) and not had_ambient and has_mesh)
+        else None
+    )
+    is_exp = m3_sharding.ambient_mesh_is_explicit()
+
+    def _alloc() -> jax.Array:
+      arr = jnp.zeros(shape, dtype=cache_dt)
+      if jit_ns is not None and isinstance(arr, jax.core.Tracer):
+        return jax.device_put(arr, jit_ns) if is_exp else jax.lax.with_sharding_constraint(arr, jit_ns)
+      return eff_s.constrain(arr, "kv_cache", kv_axes)
+
+    return ErgoKVCache(
+        k_cache=[_alloc() for _ in range(config.num_hidden_layers)],
+        v_cache=[_alloc() for _ in range(config.num_hidden_layers)],
+    )
+
+
 class ErgoRMSNorm(nnx.Module):
   """RMSNorm with direct weight multiplication (`no +1 offset`) and fp32/fp64 variance math."""
 
@@ -464,6 +517,196 @@ def apply_ergo_rotary_pos_emb(
   q_rot = (q_f * cos_b) + (rotate_half_interleaved(q_f) * sin_b)
   k_rot = (k_f * cos_b) + (rotate_half_interleaved(k_f) * sin_b)
   return q_rot.astype(q_dt), k_rot.astype(k_dt)
+
+
+class ErgoAttention(nnx.Module):
+  """Ergo GQA attention with pre-RoPE QK-RMSNorm, sliding/global hybrid schedule, and NoPE global layers."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      layer_idx: int,
+      *,
+      mesh: Mesh | None = None,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoAttention requires a non-None nnx.Rngs instance.")
+    self.config = config
+    self.layer_idx = layer_idx
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    self.is_sliding = config.is_sliding_layer(layer_idx)
+    self.sliding_window = config.sliding_window if self.is_sliding else None
+    self.num_heads = config.num_attention_heads
+    self.num_kv_heads = config.num_key_value_heads
+    self.head_dim = config.head_dim
+    self.scaling = float(self.head_dim**-0.5)
+    # Matches transformers.models.ergo.modeling_ergo.ErgoAttention (scales Q/K by sqrt(global_attention_scale)).
+    self.qk_scale = (
+        math.sqrt(float(config.global_attention_scale))
+        if (not self.is_sliding and config.global_attention_scale is not None)
+        else None
+    )
+    entered_mesh = mesh is not None and jax.sharding.get_abstract_mesh().empty
+    with m3_sharding.enter_mesh_scope(mesh):
+      self.attention_kernel = m3_kernels.attention_from_config(
+          config, self.sharding, mesh=mesh, causal=True, sliding_window=self.sliding_window
+      )
+      w_dt = _resolve_jnp_dtype(config.weight_dtype)
+      acc_w_dt = _promoted_fp32_dtype(w_dt)
+      kw = {
+          "use_bias": False,
+          "dtype": _resolve_jnp_dtype(config.dtype),
+          "param_dtype": w_dt,
+          "kernel_init": nnx.initializers.normal(config.initializer_range),
+          "rngs": rngs,
+      }
+      self.q_proj = nnx.Linear(
+          config.hidden_size,
+          self.num_heads * self.head_dim,
+          kernel_metadata=m3_sharding.param_metadata(self.sharding, "q_proj", ("embed", "heads")),
+          **kw,
+      )
+      self.k_proj = nnx.Linear(
+          config.hidden_size,
+          self.num_kv_heads * self.head_dim,
+          kernel_metadata=m3_sharding.param_metadata(self.sharding, "k_proj", ("embed", "kv_heads")),
+          **kw,
+      )
+      self.v_proj = nnx.Linear(
+          config.hidden_size,
+          self.num_kv_heads * self.head_dim,
+          kernel_metadata=m3_sharding.param_metadata(self.sharding, "v_proj", ("embed", "kv_heads")),
+          **kw,
+      )
+      self.o_proj = nnx.Linear(
+          self.num_heads * self.head_dim,
+          config.hidden_size,
+          kernel_metadata=m3_sharding.param_metadata(self.sharding, "o_proj", ("heads", "embed")),
+          **kw,
+      )
+      self.q_norm = ErgoRMSNorm(
+          self.head_dim,
+          eps=config.rms_norm_eps,
+          param_dtype=acc_w_dt,
+          sharding=self.sharding,
+          tensor_name="q_norm",
+      )
+      self.k_norm = ErgoRMSNorm(
+          self.head_dim,
+          eps=config.rms_norm_eps,
+          param_dtype=acc_w_dt,
+          sharding=self.sharding,
+          tensor_name="k_norm",
+      )
+    if entered_mesh:
+      m3_sharding.end_eager_placement(self)
+
+  def __call__(
+      self,
+      hidden_states: jax.Array,
+      positions: jax.Array | None = None,
+      *,
+      position_embeddings: tuple[jax.Array, jax.Array] | None = None,
+      segment_ids: jax.Array | None = None,
+      layer_kv_cache: tuple[jax.Array, jax.Array] | None = None,
+      cache_position: jax.Array | int | None = None,
+  ) -> tuple[jax.Array, tuple[jax.Array, jax.Array] | None]:
+    bsz, q_len, _ = hidden_states.shape
+    s = self.sharding
+
+    hidden_states = s.constrain(
+        hidden_states, "attn_in", _safe_act_axes(s, ("batch", "length", "embed"), hidden_states.shape)
+    )
+    q_shape = (bsz, q_len, self.num_heads * self.head_dim)
+    kv_shape = (bsz, q_len, self.num_kv_heads * self.head_dim)
+    q = checkpoint_name(
+        s.project(self.q_proj, hidden_states, "q_proj_out", _safe_act_axes(s, ("batch", "length", "heads"), q_shape)),
+        "query_proj",
+    ).reshape(bsz, q_len, self.num_heads, self.head_dim)
+    k = checkpoint_name(
+        s.project(self.k_proj, hidden_states, "k_proj_out", _safe_act_axes(s, ("batch", "length", "kv_heads"), kv_shape)),
+        "key_proj",
+    ).reshape(bsz, q_len, self.num_kv_heads, self.head_dim)
+    v = checkpoint_name(
+        s.project(self.v_proj, hidden_states, "v_proj_out", _safe_act_axes(s, ("batch", "length", "kv_heads"), kv_shape)),
+        "value_proj",
+    ).reshape(bsz, q_len, self.num_kv_heads, self.head_dim)
+    q = s.constrain(self.q_norm(q), "attn_q", _safe_act_axes(s, ("batch", "length", "heads", "head_dim"), q.shape))
+    k = s.constrain(self.k_norm(k), "attn_k", _safe_act_axes(s, ("batch", "length", "kv_heads", "head_dim"), k.shape))
+    v = s.constrain(v, "attn_v", _safe_act_axes(s, ("batch", "length", "kv_heads", "head_dim"), v.shape))
+
+    if self.is_sliding:
+      if position_embeddings is None:
+        if positions is None:
+          start_idx = jnp.asarray(0 if cache_position is None else cache_position, dtype=jnp.int32)
+          pos = jnp.broadcast_to((jnp.arange(q_len, dtype=jnp.int32) + start_idx)[None, :], (bsz, q_len))
+        else:
+          pos = positions
+        inv_freq = compute_ergo_inv_freq(self.head_dim, self.config.rope_theta)
+        cos, sin = compute_ergo_rope_tables(pos, inv_freq, _promoted_fp32_dtype(q.dtype))
+      else:
+        cos, sin = position_embeddings
+      q, k = apply_ergo_rotary_pos_emb(q, k, cos, sin)
+
+    if self.qk_scale is not None:
+      qk_scale = jnp.asarray(self.qk_scale, dtype=q.dtype)
+      q = q * qk_scale
+      k = k * qk_scale
+
+    updated_kv: tuple[jax.Array, jax.Array] | None = None
+    if layer_kv_cache is not None:
+      k_cache, v_cache = layer_kv_cache
+      if segment_ids is not None and q_len != k_cache.shape[1]:
+        raise ValueError(
+            f"Packed segment_ids is unsupported with layer_kv_cache when q_len ({q_len}) != "
+            f"cache length ({k_cache.shape[1]})."
+        )
+      start_idx = jnp.asarray(0 if cache_position is None else cache_position, dtype=jnp.int32)
+      kv_cache_axes = ("batch", "kv_length", "kv_heads", "head_dim")
+      k_upd = _match_cache_sharding(
+          s.constrain(k.astype(k_cache.dtype), "attn_k_cache", _safe_act_axes(s, kv_cache_axes, k.shape)), k_cache
+      )
+      v_upd = _match_cache_sharding(
+          s.constrain(v.astype(v_cache.dtype), "attn_v_cache", _safe_act_axes(s, kv_cache_axes, v.shape)), v_cache
+      )
+      k_cache = jax.lax.dynamic_update_slice(k_cache, k_upd, (0, start_idx, 0, 0))
+      v_cache = jax.lax.dynamic_update_slice(v_cache, v_upd, (0, start_idx, 0, 0))
+      updated_kv = (k_cache, v_cache)
+      k_full, v_full = k_cache, v_cache
+      if positions is None:
+        positions = jnp.broadcast_to((jnp.arange(q_len, dtype=jnp.int32) + start_idx)[None, :], (bsz, q_len))
+    else:
+      k_full, v_full = k, v
+
+    q_scaled = q * jnp.asarray(self.scaling, dtype=q.dtype)
+    use_mask_positions = positions is not None and (segment_ids is not None or q_len != k_full.shape[1])
+    attn_out = self.attention_kernel(
+        q_scaled,
+        k_full,
+        v_full,
+        segment_ids=segment_ids,
+        positions=positions if use_mask_positions else None,
+    )
+    attn_out = checkpoint_name(
+        s.constrain(
+            attn_out.astype(hidden_states.dtype),
+            "attn_out",
+            _safe_act_axes(s, ("batch", "length", "heads", "head_dim"), attn_out.shape),
+        ),
+        "context",
+    ).reshape(bsz, q_len, self.num_heads * self.head_dim)
+    out = checkpoint_name(
+        s.project(
+            self.o_proj,
+            attn_out,
+            "attn_proj_out",
+            _safe_act_axes(s, ("batch", "norm_length", "embed"), hidden_states.shape),
+        ),
+        "out_proj",
+    )
+    return out, updated_kv
 
 
 class ErgoMLP(nnx.Module):
