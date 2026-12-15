@@ -1851,6 +1851,8 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
                 mesh=self.mesh,
                 cp_axis=cp_axes_for_scan,
                 segment_ids=seg_val,
+                cp_bounded_hops=cfg.gdn_cp_bounded_hops,
+                cp_exact_heads=cfg.gdn_cp_exact_heads,
             )
             if use_head_cp:
               out = jax.lax.all_to_all(out, axis_name=cp_axis_for_pspec, split_axis=1, concat_axis=2, tiled=True)
@@ -1895,6 +1897,8 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
                 mesh=self.mesh,
                 cp_axis=cp_axes_for_scan,
                 segment_ids=seg_val,
+                cp_bounded_hops=cfg.gdn_cp_bounded_hops,
+                cp_exact_heads=cfg.gdn_cp_exact_heads,
             )
             if use_head_cp:
               out = jax.lax.all_to_all(out, axis_name=cp_axis_for_pspec, split_axis=1, concat_axis=2, tiled=True)

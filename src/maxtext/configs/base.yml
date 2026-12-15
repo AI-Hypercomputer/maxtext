@@ -2055,6 +2055,10 @@ use_qk_norm_in_gdn: true
 gdn_cp_mode: 'auto'
 # Whether to use the Tokamax Gated Delta Net kernel for GDN layers
 use_tokamax_gdn: false
+# Tokamax GDN sequence-CP: upstream ranks per head for the bounded-hop state carry (0 = exact scan)
+gdn_cp_bounded_hops: 0
+# Tokamax GDN sequence-CP: heads per layer and step that keep the exact scan when gdn_cp_bounded_hops > 0
+gdn_cp_exact_heads: 0
 # The ratio of dimension to apply ROPE on
 partial_rotary_factor: 1.0
 
