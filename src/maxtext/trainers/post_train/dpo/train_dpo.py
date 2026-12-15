@@ -104,7 +104,9 @@ def get_tunix_config(mt_config: MaxTextConfig, mesh: jax.sharding.Mesh | None = 
       eval_every_n_steps=mt_config.eval_interval,
       max_steps=mt_config.steps,
       gradient_accumulation_steps=mt_config.gradient_accumulation_steps,
-      checkpoint_root_directory=mt_config.checkpoint_dir,
+      # With checkpointing off, pass no root directory so Tunix skips its Orbax checkpoint manager. Otherwise
+      # it still saves checkpoints and, on multi-host, fails because jax.distributed may be uninitialized.
+      checkpoint_root_directory=mt_config.checkpoint_dir if mt_config.enable_checkpointing else None,
       checkpointing_options=checkpointing_options,
       metrics_logging_options=metrics_logging_options,
       profiler_options=profiler_options,
