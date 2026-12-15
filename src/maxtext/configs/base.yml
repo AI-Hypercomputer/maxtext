@@ -1566,6 +1566,8 @@ stochastic_rounding_seed: 0
 # opt_type "adam_pax_low_memory" only: learning-rate multiplier for routed MoE expert weights (wi/wi_0/wi_1/wo in a MoE
 # block, excluding shared experts).
 moe_expert_lr_multiplier: 1.0
+# opt_type "adam_pax_low_memory" only: idle-expert-aware updates of routed MoE expert weights (see types.py).
+moe_expert_idle_aware_update: False
 
 # Muon optimizer parameters
 # https://github.com/google-deepmind/optax/blob/main/optax/contrib/_muon.py

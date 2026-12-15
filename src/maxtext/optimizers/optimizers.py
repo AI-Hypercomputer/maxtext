@@ -528,6 +528,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
         moe_expert_lr_multiplier=config.moe_expert_lr_multiplier,
         mu_dtype=mu_dtype,
         param_scan_axes=param_scan_axes,
+        moe_expert_idle_aware_update=config.moe_expert_idle_aware_update,
     )
   elif config.opt_type == "sgd":
     base_opt = optax.sgd(learning_rate_schedule)
@@ -746,22 +747,31 @@ def _kahan_residual_init(p):
   return jax.tree_util.tree_map(jnp.zeros_like, p)
 
 
-def _kahan_update(u, r, p, step_size):
+def _kahan_update(u, r, p, step_size, m=None):
   """Returns (bf16 update, new residual) for a Kahan-compensated bf16 update of `p`.
 
   The residual is computed from the weight `p + update` actually reaches when the
   update is added in bf16 (as `optax.apply_updates` does), so nothing is lost even
   when the bf16 delta cannot represent the exact step. Weights that are zero with a
   zero update (e.g. N:M-masked entries) stay zero with a zero residual; any other
-  weight keeps carrying its residual.
+  weight keeps carrying its residual. If the first moment `m` is given, idle
+  entries (zero update) get no update and keep their residual, and zero weights
+  with a zero update and zero first moment get a zero residual.
   """
   p32 = p.astype(jnp.float32)
   tot32 = r.astype(jnp.float32) + jnp.asarray(step_size, jnp.float32) * u.astype(jnp.float32)
   update = ((p32 + tot32).astype(jnp.bfloat16).astype(jnp.float32) - p32).astype(p.dtype)
   applied32 = (p + update).astype(p.dtype).astype(jnp.float32) - p32
   new_r = (tot32 - applied32).astype(r.dtype)
-  masked = (p == 0) & (u == 0)
-  return jnp.where(masked, jnp.zeros_like(update), update), jnp.where(masked, jnp.zeros_like(new_r), new_r)
+  if m is None:
+    masked = (p == 0) & (u == 0)
+    return jnp.where(masked, jnp.zeros_like(update), update), jnp.where(masked, jnp.zeros_like(new_r), new_r)
+  # With the first moment `m`: idle entries (u == 0, e.g. experts that got no tokens) keep their residual and
+  # get no update, and N:M-masked weights (zero weight, zero update, zero first moment) keep a zero residual.
+  idle = u == 0
+  update = jnp.where(idle, jnp.zeros_like(update), update)
+  new_r = jnp.where((m == 0) & (p == 0) & idle, jnp.zeros_like(new_r), jnp.where(idle, r, new_r))
+  return update, new_r
 
 
 _ROUTED_MOE_EXPERT_WEIGHT_NAMES = frozenset(("wi", "wi_0", "wi_1", "wo"))
@@ -965,6 +975,7 @@ def adam_pax_low_memory(
     moe_expert_lr_multiplier: float = 1.0,
     mu_dtype=None,
     param_scan_axes: dict[tuple[str, ...], tuple[int, ...]] | None = None,
+    moe_expert_idle_aware_update: bool = False,
 ) -> optax.GradientTransformation:
   """Low-memory single-moment variant of `adam_pax` for bf16 parameters.
 
@@ -1000,6 +1011,14 @@ def adam_pax_low_memory(
     mu_dtype: Optional dtype for the first moment; defaults to each param's dtype.
     param_scan_axes: Optional map from a param's dict-key path to its layer-scan
       axes (see `get_param_scan_axes`); unlisted params have none.
+    moe_expert_idle_aware_update: If True, routed MoE expert weights (as matched
+      for `moe_expert_lr_multiplier`, with shape [experts, in, out]) are normalized
+      by a blend of their row RMS and the tensor-wide mean (`0.7 * row + 0.3 *
+      mean` of the squared row RMS) instead of the row RMS alone, so a 1-token
+      tail expert's noise is not scaled up to a full-size step. Entries with a
+      zero gradient (N:M-masked weights or unrouted rows) get a zero first
+      moment, and experts that received no tokens this step (all-zero
+      gradient) keep their previous first moment and get a zero update.
 
   Returns:
     A `optax.GradientTransformation`.
@@ -1041,14 +1060,50 @@ def adam_pax_low_memory(
       beta1_decay = bias_corrected_decay(count, beta1)
       return ((1.0 - beta1_decay) * (u_f32 / rms) + beta1_decay * mu.astype(jnp.float32)).astype(mu.dtype)
 
-    mu = jax.tree_util.tree_map_with_path(_update_mu_rms, updates, state.mu)
+    def _update_mu_idle_aware_expert(update, mu):
+      """Returns (new_mu, update, idle_mask) for an [experts, in, out] routed expert weight."""
+      u_f32 = update.astype(jnp.float32)
+      row_sq = jnp.mean(jnp.square(u_f32), axis=-1, keepdims=True)  # [E, in, 1]
+      mean_sq = jnp.mean(row_sq, axis=(0, 1), keepdims=True)  # [1, 1, 1]
+      rms = jnp.sqrt(jnp.maximum(0.7 * row_sq + 0.3 * mean_sq + epsilon_root, 1e-30)) + epsilon
+      beta1_decay = bias_corrected_decay(count, beta1)
+      cand_mu = ((1.0 - beta1_decay) * (u_f32 / rms) + beta1_decay * mu.astype(jnp.float32)).astype(mu.dtype)
+      cand_mu = jnp.where(u_f32 == 0.0, jnp.zeros_like(cand_mu), cand_mu)
+      idle = jnp.mean(row_sq, axis=1, keepdims=True) == 0.0  # [E, 1, 1]: expert got no tokens.
+      return jnp.where(idle, mu, cand_mu), jnp.where(idle, jnp.zeros_like(cand_mu), cand_mu), idle
+
+    idle_masks = None
+    if moe_expert_idle_aware_update:
+      u_with_paths, mu_treedef = jax.tree_util.tree_flatten_with_path(updates)
+      m_leaves = mu_treedef.flatten_up_to(state.mu)
+      new_mu_leaves, step_leaves, idle_mask_leaves = [], [], []
+      num_idle_aware_matches = 0
+      for (path, u_leaf), m_leaf in zip(u_with_paths, m_leaves, strict=True):
+        if u_leaf.ndim == 3 and _is_routed_moe_expert_path(path):
+          new_m, step_u, idle_m = _update_mu_idle_aware_expert(u_leaf, m_leaf)
+          num_idle_aware_matches += 1
+        else:
+          new_m = step_u = _update_mu_rms(path, u_leaf, m_leaf)
+          idle_m = None
+        new_mu_leaves.append(new_m)
+        step_leaves.append(step_u)
+        idle_mask_leaves.append(idle_m)
+      if not num_idle_aware_matches:
+        max_logging.warning(
+            "moe_expert_idle_aware_update=True matched no 3D routed MoE expert weights; it has no effect."
+        )
+      mu = jax.tree_util.tree_unflatten(mu_treedef, new_mu_leaves)
+      updates = jax.tree_util.tree_unflatten(mu_treedef, step_leaves)
+      idle_masks = idle_mask_leaves
+    else:
+      mu = jax.tree_util.tree_map_with_path(_update_mu_rms, updates, state.mu)
+      updates = mu
     if param_scan_axes and not num_scan_matches:
       max_logging.warning(
           "adam_pax_low_memory: none of the model's scanned parameter paths (e.g."
           f" {next(iter(param_scan_axes))}) match a trainable update, so no layer-scan axes were applied."
       )
     nu = state.nu
-    updates = mu
 
     if weight_decay > 0:
       if mask is not None:
@@ -1058,6 +1113,15 @@ def adam_pax_low_memory(
         )
       else:
         updates = jax.tree_util.tree_map(lambda x, v: x + weight_decay * v.astype(x.dtype), updates, params)
+      if idle_masks is not None:
+        u_wd_leaves, wd_treedef = jax.tree_util.tree_flatten(updates)
+        updates = jax.tree_util.tree_unflatten(
+            wd_treedef,
+            [
+                u if idle_m is None else jnp.where(idle_m, jnp.zeros_like(u), u)
+                for u, idle_m in zip(u_wd_leaves, idle_masks, strict=True)
+            ],
+        )
 
     step_size = -1.0 * (learning_rate_fn(count) if callable(learning_rate_fn) else learning_rate_fn)
 
@@ -1085,16 +1149,18 @@ def adam_pax_low_memory(
           ],
       )
     elif use_kahan:
+      m_leaves = treedef.flatten_up_to(mu)
       r_leaves = treedef.flatten_up_to(state.nu)
       p_leaves = treedef.flatten_up_to(params)
       new_u_leaves = []
       new_r_leaves = []
-      for u, r, p, s in zip(u_leaves, r_leaves, p_leaves, step_sizes):
+      for u, m, r, p, s in zip(u_leaves, m_leaves, r_leaves, p_leaves, step_sizes, strict=True):
         if p.dtype != jnp.bfloat16:
           new_u_leaves.append((s * u).astype(u.dtype))
           new_r_leaves.append(r)
         else:
-          new_u, new_r = _kahan_update(u, r, p, s)
+          # Passing `m` across all bf16 leaves keeps idle (u == 0) residuals intact and zeroes N:M-masked ones.
+          new_u, new_r = _kahan_update(u, r, p, s, m if moe_expert_idle_aware_update else None)
           new_u_leaves.append(new_u)
           new_r_leaves.append(new_r)
       updates = jax.tree_util.tree_unflatten(treedef, new_u_leaves)

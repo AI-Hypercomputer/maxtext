@@ -16,7 +16,7 @@
 
 import os
 import re
-from types import SimpleNamespace
+from types import SimpleNamespace  # pylint: disable=no-name-in-module
 from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
@@ -1883,6 +1883,674 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
       self.assertEqual(updates["w"].dtype, jnp.bfloat16)
     self.assertTrue(bool(state["is_skipped"]))
     self.assertTrue(jnp.all(updates["w"] == 0))
+
+  def _idle_aware_opt(
+      self,
+      rounding="nearest",
+      enabled=True,
+      beta1=0.9,
+      lr=0.1,
+      weight_decay=0.0,
+      moe_expert_lr_multiplier=1.0,
+      mask=None,
+  ):
+    """Builds an `adam_pax_low_memory` optimizer for idle-aware MoE unit tests."""
+    return optimizers.adam_pax_low_memory(
+        learning_rate_fn=lr,
+        beta1=beta1,
+        epsilon=1e-8,
+        epsilon_root=0.0,
+        weight_decay=weight_decay,
+        mask=mask,
+        update_rounding=rounding,
+        moe_expert_lr_multiplier=moe_expert_lr_multiplier,
+        moe_expert_idle_aware_update=enabled,
+    )
+
+  def test_idle_aware_blends_row_and_tensor_rms_every_step(self):
+    params, grads1 = self._moe_params_and_grads()
+    opt = self._idle_aware_opt(beta1=0.0)
+    _, state1 = opt.update(grads1, opt.init(params), params)
+    grads2 = jax.tree_util.tree_map(lambda g: g * 2.0, grads1)
+    grads2["moe_block"]["MoeBlock_0"]["wi_0"] = grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(7.0)
+    default_opt = self._idle_aware_opt(beta1=0.0, enabled=False)
+    _, default_state1 = default_opt.update(grads1, default_opt.init(params), params)
+    default_updates2, _ = default_opt.update(grads2, default_state1, params)
+
+    updates2, _ = opt.update(grads2, state1, params)
+
+    g = grads2["moe_block"]["MoeBlock_0"]["wi_0"].astype(jnp.float32)
+    row_sq = jnp.mean(jnp.square(g), axis=-1, keepdims=True)
+    rms = jnp.sqrt(0.7 * row_sq + 0.3 * jnp.mean(row_sq)) + 1e-8
+    expected = (-0.1 * (g / rms).astype(g.dtype)).astype(g.dtype)
+    with self.subTest(name="routed_expert_blended_rms"):
+      np.testing.assert_allclose(updates2["moe_block"]["MoeBlock_0"]["wi_0"], expected, rtol=1e-6)
+    with self.subTest(name="attention_keeps_default_rms"):
+      np.testing.assert_array_equal(
+          updates2["attention"]["out"]["kernel"], default_updates2["attention"]["out"]["kernel"]
+      )
+    with self.subTest(name="shared_expert_keeps_default_rms"):
+      np.testing.assert_array_equal(
+          updates2["moe_block"]["shared_experts"]["wo"]["kernel"],
+          default_updates2["moe_block"]["shared_experts"]["wo"]["kernel"],
+      )
+
+  @parameterized.named_parameters(("nearest", "nearest"), ("kahan", "kahan"), ("stochastic", "stochastic"))
+  def test_idle_aware_idle_expert_keeps_momentum_and_gets_zero_update(self, rounding):
+    params, grads = self._moe_params_and_grads()
+    opt = self._idle_aware_opt(rounding)
+    _, state1 = opt.update(grads, opt.init(params), params)
+    mu_before = state1.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    # Step 2: expert 1 receives no tokens (all-zero gradient); expert 0 has one zero gradient entry.
+    grads2 = jax.tree_util.tree_map(lambda x: x, grads)
+    grads2["moe_block"]["MoeBlock_0"]["wi_0"] = (
+        grads["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(0.0).at[0, 0, 0].set(0.0)
+    )
+
+    updates, state2 = opt.update(grads2, state1, params)
+
+    mu_after = state2.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    upd = updates["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="idle_expert_zero_update"):
+      np.testing.assert_array_equal(upd[1], jnp.zeros_like(upd[1]))
+    with self.subTest(name="idle_expert_preserves_momentum"):
+      np.testing.assert_array_equal(mu_after[1], mu_before[1])
+    with self.subTest(name="zero_grad_entry_zeroed"):
+      self.assertEqual(float(mu_after[0, 0, 0]), 0.0)
+      self.assertEqual(float(upd[0, 0, 0]), 0.0)
+    with self.subTest(name="active_rows_updated"):
+      self.assertTrue(bool(jnp.all(upd[0, 1:] != 0.0)))
+
+  def test_idle_aware_kahan_f32_uses_scalar_nu_placeholder(self):
+    params, grads = self._moe_params_and_grads()
+    opt = self._idle_aware_opt("kahan")
+
+    _, state = opt.update(grads, opt.init(params), params)
+
+    nu_leaf = state.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="shape"):
+      self.assertEqual(nu_leaf.shape, ())
+    with self.subTest(name="value"):
+      self.assertEqual(float(nu_leaf), 0.0)
+
+  @parameterized.named_parameters(
+      ("wrong_opt_type", ("opt_type=adam_pax", "scan_layers=False"), "requires opt_type='adam_pax_low_memory'"),
+      ("scan_layers", ("opt_type=adam_pax_low_memory", "scan_layers=True"), "requires scan_layers=False"),
+      (
+          "moe_flat_fsdp_weights",
+          ("opt_type=adam_pax_low_memory", "scan_layers=False", "moe_flat_fsdp_weights=True"),
+          "requires moe_flat_fsdp_weights=False",
+      ),
+      (
+          "moe_use_fused_gmm3d",
+          ("opt_type=adam_pax_low_memory", "scan_layers=False", "moe_use_fused_gmm3d=True"),
+          "requires moe_use_fused_gmm3d=False",
+      ),
+      (
+          "ici_pipeline_parallelism",
+          ("opt_type=adam_pax_low_memory", "scan_layers=False", "ici_pipeline_parallelism=2"),
+          "pipeline parallelism",
+      ),
+      (
+          "dcn_pipeline_parallelism",
+          ("opt_type=adam_pax_low_memory", "scan_layers=False", "dcn_pipeline_parallelism=2"),
+          "pipeline parallelism",
+      ),
+  )
+  def test_idle_aware_config_rejects_invalid_options(self, overrides, error):
+    argv = ["", get_test_config_path(), "run_name=test", "moe_expert_idle_aware_update=true", *overrides]
+    with self.assertRaisesRegex(ValueError, error):
+      pyconfig.initialize(argv)
+
+  def test_idle_aware_config_forwards_to_optimizer(self):
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=adam_pax_low_memory",
+        "moe_expert_idle_aware_update=true",
+        "scan_layers=False",
+    ]
+    config = pyconfig.initialize(argv)
+    learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
+
+    with patch.object(optimizers, "adam_pax_low_memory") as mock_opt:
+      optimizers.get_optimizer(config, learning_rate_schedule)
+
+    _, kwargs = mock_opt.call_args
+    self.assertTrue(kwargs["moe_expert_idle_aware_update"])
+
+  @parameterized.named_parameters(
+      (
+          "wrong_opt_type",
+          {"opt_type": "adam_pax", "scan_layers": False},
+          "moe_expert_idle_aware_update requires opt_type=",
+      ),
+      ("scan_layers", {"opt_type": "adam_pax_low_memory", "scan_layers": True}, "requires scan_layers=False"),
+      (
+          "moe_flat_fsdp_weights",
+          {"opt_type": "adam_pax_low_memory", "scan_layers": False, "moe_flat_fsdp_weights": True},
+          "requires moe_flat_fsdp_weights=False",
+      ),
+      (
+          "moe_use_fused_gmm3d",
+          {"opt_type": "adam_pax_low_memory", "scan_layers": False, "moe_use_fused_gmm3d": True},
+          "requires moe_use_fused_gmm3d=False",
+      ),
+      (
+          "ici_pipeline_parallelism",
+          {"opt_type": "adam_pax_low_memory", "scan_layers": False, "ici_pipeline_parallelism": 2},
+          "pipeline parallelism",
+      ),
+      (
+          "dcn_pipeline_parallelism",
+          {"opt_type": "adam_pax_low_memory", "scan_layers": False, "dcn_pipeline_parallelism": 2},
+          "pipeline parallelism",
+      ),
+  )
+  def test_rl_config_rejects_invalid_idle_aware_options(self, overrides, error):
+    # RL training builds an RLConfig, which does not inherit MaxTextConfig's validator.
+    with self.assertRaisesRegex(ValueError, error):
+      pyconfig.types.RLConfig(run_name="test", model_name="qwen3-4b", moe_expert_idle_aware_update=True, **overrides)
+
+  def test_rl_config_accepts_valid_idle_aware_option(self):
+    config = pyconfig.types.RLConfig(
+        run_name="test",
+        model_name="qwen3-4b",
+        opt_type="adam_pax_low_memory",
+        scan_layers=False,
+        moe_expert_idle_aware_update=True,
+    )
+    self.assertTrue(config.moe_expert_idle_aware_update)
+
+  def test_idle_aware_damping_skips_3d_attention_kernel(self):
+    # 0.7*row + 0.3*mean RMS damping applies only to routed MoE 3D experts, not 3D attention kernels.
+    params = {
+        "moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.float32)}},
+        "attention": {"query": {"kernel": jnp.ones((2, 4, 8), jnp.float32)}},
+    }
+    grad_arr = jnp.ones((2, 4, 8), jnp.float32).at[1].set(10.0)
+    grads = {
+        "moe_block": {"MoeBlock_0": {"wi_0": grad_arr}},
+        "attention": {"query": {"kernel": grad_arr}},
+    }
+    idle_opt = self._idle_aware_opt(beta1=0.0, enabled=True)
+    default_opt = self._idle_aware_opt(beta1=0.0, enabled=False)
+    default_updates, _ = default_opt.update(grads, default_opt.init(params), params)
+
+    idle_updates, _ = idle_opt.update(grads, idle_opt.init(params), params)
+
+    row_sq = jnp.mean(jnp.square(grad_arr), axis=-1, keepdims=True)
+    rms = jnp.sqrt(0.7 * row_sq + 0.3 * jnp.mean(row_sq)) + 1e-8
+    expected_moe = (-0.1 * (grad_arr / rms)).astype(jnp.float32)
+    with self.subTest(name="moe_expert_damped"):
+      np.testing.assert_allclose(idle_updates["moe_block"]["MoeBlock_0"]["wi_0"], expected_moe, rtol=1e-6)
+      self.assertFalse(
+          jnp.allclose(
+              idle_updates["moe_block"]["MoeBlock_0"]["wi_0"], default_updates["moe_block"]["MoeBlock_0"]["wi_0"]
+          )
+      )
+    with self.subTest(name="attention_3d_untouched"):
+      np.testing.assert_array_equal(
+          idle_updates["attention"]["query"]["kernel"], default_updates["attention"]["query"]["kernel"]
+      )
+
+  def test_idle_aware_kahan_bf16_idle_residual_and_nm_mask(self):
+    # (a) Idle routed expert keeps mu, applies 0 weight update, and preserves non-zero Kahan residual nu (m != 0, u == 0).
+    # (b) Permanently N:M-masked weights (m == 0, p == 0, u == 0) keep zero Kahan residual nu == 0.
+    params = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": jnp.ones((2, 4, 8), jnp.bfloat16).at[0, 0, 0].set(0.0).at[1, 0, 0].set(0.0),
+            }
+        }
+    }
+    opt = self._idle_aware_opt(rounding="kahan", lr=1e-3)
+    grads1 = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16).at[0, 0, 0].set(0.0).at[1, 0, 0].set(0.0),
+            }
+        }
+    }
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    mu1 = state1.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu1 = state1.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    # Step 2: expert 1 is completely idle (all-zero gradient); expert 0 keeps [0, 0, 0] N:M-masked.
+    grads2 = {"moe_block": {"MoeBlock_0": {"wi_0": grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(0.0)}}}
+
+    updates2, state2 = opt.update(grads2, state1, params1)
+    params2 = optax.apply_updates(params1, updates2)
+
+    mu2 = state2.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu2 = state2.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    upd2 = updates2["moe_block"]["MoeBlock_0"]["wi_0"]
+    p1 = params1["moe_block"]["MoeBlock_0"]["wi_0"]
+    p2 = params2["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="step1_setup_built_nonzero_state"):
+      self.assertTrue(bool(jnp.all(mu1[1, 1:] != 0.0)))
+      self.assertTrue(bool(jnp.all(nu1[1, 1:] != 0.0)))
+    with self.subTest(name="idle_expert_preserves_mu_weight_and_kahan_residual"):
+      np.testing.assert_array_equal(mu2[1], mu1[1])
+      np.testing.assert_array_equal(upd2[1], jnp.zeros_like(upd2[1]))
+      np.testing.assert_array_equal(p2[1], p1[1])
+      np.testing.assert_array_equal(nu2[1, 1:], nu1[1, 1:])
+      self.assertTrue(bool(jnp.all(nu2[1, 1:] != 0.0)))
+    with self.subTest(name="nm_masked_entries_keep_zero_mu_nu_and_weight"):
+      self.assertEqual(float(mu2[0, 0, 0]), 0.0)
+      self.assertEqual(float(nu2[0, 0, 0]), 0.0)
+      self.assertEqual(float(upd2[0, 0, 0]), 0.0)
+      self.assertEqual(float(p2[0, 0, 0]), 0.0)
+      self.assertEqual(float(mu2[1, 0, 0]), 0.0)
+      self.assertEqual(float(nu2[1, 0, 0]), 0.0)
+
+  def test_idle_aware_weight_decay_preserves_idle_expert_and_kahan_residual(self):
+    """Positive weight_decay still yields zero update and preserves Kahan residual on idle experts."""
+    params = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": jnp.ones((2, 4, 8), jnp.bfloat16),
+                "wo": jnp.ones((2, 4, 8), jnp.bfloat16),
+            }
+        }
+    }
+    trainable_mask = {"moe_block": {"MoeBlock_0": {"wi_0": True, "wo": False}}}
+    opt = optax.masked(self._idle_aware_opt(rounding="kahan", lr=1e-3, weight_decay=0.1), trainable_mask)
+    grads1 = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16),
+                "wo": -jnp.ones((2, 4, 8), jnp.bfloat16),
+            }
+        }
+    }
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    grads2 = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(0.0),
+                "wo": grads1["moe_block"]["MoeBlock_0"]["wo"],
+            }
+        }
+    }
+
+    updates2, state2 = opt.update(grads2, state1, params1)
+
+    mu1 = state1.inner_state.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu1 = state1.inner_state.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    mu2 = state2.inner_state.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu2 = state2.inner_state.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    upd2 = updates2["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="frozen_leaf_masked_node"):
+      np.testing.assert_array_equal(updates1["moe_block"]["MoeBlock_0"]["wo"], grads1["moe_block"]["MoeBlock_0"]["wo"])
+      self.assertIsInstance(state1.inner_state.nu["moe_block"]["MoeBlock_0"]["wo"], optax.MaskedNode)
+    with self.subTest(name="idle_expert_skips_weight_decay_and_preserves_state"):
+      np.testing.assert_array_equal(upd2[1], jnp.zeros_like(upd2[1]))
+      np.testing.assert_array_equal(mu2[1], mu1[1])
+      np.testing.assert_array_equal(nu2[1], nu1[1])
+      self.assertTrue(bool(jnp.all(nu1[1] != 0.0)))
+
+  def test_idle_aware_bf16_stochastic_with_weight_decay_preserves_idle_expert(self):
+    params = {"moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    grads1 = {"moe_block": {"MoeBlock_0": {"wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    opt = self._idle_aware_opt(rounding="stochastic", lr=1e-3, weight_decay=0.1)
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    grads2 = {"moe_block": {"MoeBlock_0": {"wi_0": grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(0.0)}}}
+
+    updates2, state2 = opt.update(grads2, state1, params1)
+    params2 = optax.apply_updates(params1, updates2)
+
+    upd2 = updates2["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="dtype_and_finite"):
+      self.assertEqual(upd2.dtype, jnp.bfloat16)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(upd2))))
+    with self.subTest(name="idle_expert_preserved"):
+      np.testing.assert_array_equal(upd2[1], jnp.zeros_like(upd2[1]))
+      np.testing.assert_array_equal(
+          state2.mu["moe_block"]["MoeBlock_0"]["wi_0"][1], state1.mu["moe_block"]["MoeBlock_0"]["wi_0"][1]
+      )
+      np.testing.assert_array_equal(
+          params2["moe_block"]["MoeBlock_0"]["wi_0"][1], params1["moe_block"]["MoeBlock_0"]["wi_0"][1]
+      )
+
+  def test_idle_aware_warns_when_no_3d_routed_experts_match(self):
+    params = {
+        "attention": {"out": {"kernel": jnp.ones((4, 4), jnp.float32)}},
+        "moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 2, 4, 4), jnp.float32)}},
+    }
+    opt = self._idle_aware_opt(beta1=0.0)
+
+    with patch.object(optimizers.max_logging, "warning") as mock_warning:
+      opt.update(params, opt.init(params), params)
+
+    mock_warning.assert_called_once()
+    self.assertIn("matched no 3D routed MoE expert weights", mock_warning.call_args[0][0])
+
+  def test_idle_aware_all_experts_idle_no_nan_and_preserves_state(self):
+    params = {"moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    grads1 = {"moe_block": {"MoeBlock_0": {"wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    opt = self._idle_aware_opt(rounding="kahan", lr=1e-3, weight_decay=0.1)
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    zero_grads = {"moe_block": {"MoeBlock_0": {"wi_0": jnp.zeros((2, 4, 8), jnp.bfloat16)}}}
+
+    updates2, state2 = opt.update(zero_grads, state1, params1)
+
+    mu1 = state1.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu1 = state1.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    mu2 = state2.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu2 = state2.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    upd2 = updates2["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="finite_and_zero_update"):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(upd2))))
+      np.testing.assert_array_equal(upd2, jnp.zeros_like(upd2))
+    with self.subTest(name="mu_and_nu_preserved"):
+      np.testing.assert_array_equal(mu2, mu1)
+      np.testing.assert_array_equal(nu2, nu1)
+      self.assertTrue(bool(jnp.all(nu1 != 0.0)))
+
+  def test_idle_aware_active_expert_zero_grad_nonzero_param_keeps_kahan_residual(self):
+    params = {"moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    grads1 = {"moe_block": {"MoeBlock_0": {"wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    opt = self._idle_aware_opt(rounding="kahan", lr=1e-3, weight_decay=0.0)
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    # Expert 0 is active overall, but entry [0, 0, 0] has g == 0 while p != 0.
+    grads2 = {"moe_block": {"MoeBlock_0": {"wi_0": grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[0, 0, 0].set(0.0)}}}
+
+    updates2, state2 = opt.update(grads2, state1, params1)
+
+    nu1 = state1.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    mu2 = state2.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu2 = state2.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    upd2 = updates2["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="zero_grad_entry_gets_zero_mu_and_update"):
+      self.assertEqual(float(mu2[0, 0, 0]), 0.0)
+      self.assertEqual(float(upd2[0, 0, 0]), 0.0)
+    with self.subTest(name="nonzero_param_keeps_kahan_residual"):
+      self.assertNotEqual(float(nu1[0, 0, 0]), 0.0)
+      self.assertEqual(float(nu2[0, 0, 0]), float(nu1[0, 0, 0]))
+
+  def test_kahan_update_zero_param_zero_mu_nonzero_update_keeps_residual(self):
+    # pylint: disable=protected-access
+    p = jnp.zeros((2,), jnp.bfloat16)
+    r = jnp.zeros((2,), jnp.bfloat16)
+    u = jnp.array([1.0, 0.0], jnp.bfloat16)
+    m = jnp.zeros((2,), jnp.bfloat16)
+
+    # Tiny step size produces a non-zero residual even when the bf16 delta rounds to 0 or stays exact.
+    upd, new_r = optimizers._kahan_update(u, r, p, step_size=1e-5, m=m)
+
+    with self.subTest(name="active_zero_weight_accumulates_step_or_residual"):
+      self.assertAlmostEqual(float(upd[0]) + float(new_r[0]), 1e-5, delta=1e-7)
+    with self.subTest(name="masked_zero_weight_keeps_zero_residual"):
+      self.assertEqual(float(upd[1]), 0.0)
+      self.assertEqual(float(new_r[1]), 0.0)
+
+  def test_kahan_update_with_first_moment_distinguishes_idle_from_nm_masked(self):
+    # pylint: disable=protected-access
+    p = jnp.array([0.0, 0.0, 1.0], jnp.bfloat16)
+    r = jnp.array([1e-3, 1e-3, 0.01], jnp.bfloat16)
+    u = jnp.zeros((3,), jnp.bfloat16)
+    m = jnp.array([1.0, 0.0, 1.0], jnp.bfloat16)
+
+    upd, new_r = optimizers._kahan_update(u, r, p, step_size=1e-3, m=m)
+
+    with self.subTest(name="idle_zero_weight_with_nonzero_mu_keeps_residual"):
+      self.assertEqual(float(upd[0]), 0.0)
+      self.assertEqual(float(new_r[0]), float(r[0]))
+    with self.subTest(name="nm_masked_zero_weight_with_zero_mu_zeroes_prior_residual"):
+      self.assertEqual(float(upd[1]), 0.0)
+      self.assertEqual(float(new_r[1]), 0.0)
+    with self.subTest(name="idle_nonzero_weight_does_not_flush_large_residual"):
+      self.assertEqual(float(upd[2]), 0.0)
+      self.assertEqual(float(new_r[2]), float(r[2]))
+
+  def test_idle_aware_kahan_zeroes_prior_residual_when_masked_and_keeps_idle_zero_weight(self):
+    params = {"moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    grads1 = {"moe_block": {"MoeBlock_0": {"wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    opt = self._idle_aware_opt(rounding="kahan", lr=1e-3)
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    # Zero both [0, 0, 0] (newly N:M-masked on active expert 0) and [1, 0, 0] (zero weight on idle expert 1).
+    params1_with_zeros = {
+        "moe_block": {
+            "MoeBlock_0": {"wi_0": params1["moe_block"]["MoeBlock_0"]["wi_0"].at[0, 0, 0].set(0.0).at[1, 0, 0].set(0.0)}
+        }
+    }
+    grads2 = {
+        "moe_block": {
+            "MoeBlock_0": {
+                "wi_0": grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[0, 0, 0].set(0.0).at[1].set(0.0),
+            }
+        }
+    }
+
+    updates2, state2 = opt.update(grads2, state1, params1_with_zeros)
+
+    mu1 = state1.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu1 = state1.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    mu2 = state2.mu["moe_block"]["MoeBlock_0"]["wi_0"]
+    nu2 = state2.nu["moe_block"]["MoeBlock_0"]["wi_0"]
+    upd2 = updates2["moe_block"]["MoeBlock_0"]["wi_0"]
+    with self.subTest(name="step1_built_nonzero_residual_on_both_entries"):
+      self.assertNotEqual(float(nu1[0, 0, 0]), 0.0)
+      self.assertNotEqual(float(nu1[1, 0, 0]), 0.0)
+      self.assertNotEqual(float(mu1[1, 0, 0]), 0.0)
+    with self.subTest(name="newly_nm_masked_entry_zeroes_prior_residual"):
+      self.assertEqual(float(mu2[0, 0, 0]), 0.0)
+      self.assertEqual(float(upd2[0, 0, 0]), 0.0)
+      self.assertEqual(float(nu2[0, 0, 0]), 0.0)
+    with self.subTest(name="idle_zero_weight_with_nonzero_mu_preserves_residual"):
+      self.assertEqual(float(upd2[1, 0, 0]), 0.0)
+      self.assertEqual(float(mu2[1, 0, 0]), float(mu1[1, 0, 0]))
+      self.assertEqual(float(nu2[1, 0, 0]), float(nu1[1, 0, 0]))
+
+  def test_idle_aware_with_moe_expert_lr_multiplier(self):
+    params, grads = self._moe_params_and_grads()
+    grads["moe_block"]["MoeBlock_0"]["wi_0"] = grads["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(0.0)
+    base_opt = self._idle_aware_opt(beta1=0.0, moe_expert_lr_multiplier=1.0)
+    base_updates, _ = base_opt.update(grads, base_opt.init(params), params)
+    scaled_opt = self._idle_aware_opt(beta1=0.0, moe_expert_lr_multiplier=3.0)
+
+    scaled_updates, _ = scaled_opt.update(grads, scaled_opt.init(params), params)
+
+    with self.subTest(name="active_expert_scaled_3x"):
+      np.testing.assert_allclose(
+          scaled_updates["moe_block"]["MoeBlock_0"]["wi_0"][0],
+          3.0 * base_updates["moe_block"]["MoeBlock_0"]["wi_0"][0],
+          rtol=1e-6,
+      )
+    with self.subTest(name="idle_expert_stays_zero"):
+      np.testing.assert_array_equal(
+          scaled_updates["moe_block"]["MoeBlock_0"]["wi_0"][1],
+          jnp.zeros_like(scaled_updates["moe_block"]["MoeBlock_0"]["wi_0"][1]),
+      )
+    with self.subTest(name="non_expert_unchanged"):
+      np.testing.assert_array_equal(
+          scaled_updates["attention"]["out"]["kernel"], base_updates["attention"]["out"]["kernel"]
+      )
+
+  def test_idle_aware_with_weight_decay_mask(self):
+    params = {
+        "moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.bfloat16)}},
+        "attention": {"out": {"kernel": jnp.ones((4, 8), jnp.bfloat16)}},
+    }
+    grads1 = {
+        "moe_block": {"MoeBlock_0": {"wi_0": -jnp.ones((2, 4, 8), jnp.bfloat16)}},
+        "attention": {"out": {"kernel": -jnp.ones((4, 8), jnp.bfloat16)}},
+    }
+    wd_mask = {
+        "moe_block": {"MoeBlock_0": {"wi_0": True}},
+        "attention": {"out": {"kernel": False}},
+    }
+    opt = self._idle_aware_opt(rounding="kahan", lr=1e-3, weight_decay=0.1, mask=wd_mask)
+    no_wd_opt = self._idle_aware_opt(rounding="kahan", lr=1e-3, weight_decay=0.0)
+    updates1, state1 = opt.update(grads1, opt.init(params), params)
+    params1 = optax.apply_updates(params, updates1)
+    _, no_wd_state1 = no_wd_opt.update(grads1, no_wd_opt.init(params), params)
+    grads2 = {
+        "moe_block": {"MoeBlock_0": {"wi_0": grads1["moe_block"]["MoeBlock_0"]["wi_0"].at[1].set(0.0)}},
+        "attention": {"out": {"kernel": grads1["attention"]["out"]["kernel"]}},
+    }
+    no_wd_updates2, no_wd_state2 = no_wd_opt.update(grads2, no_wd_state1, params1)
+
+    updates2, state2 = opt.update(grads2, state1, params1)
+
+    with self.subTest(name="unmasked_attention_matches_zero_wd"):
+      np.testing.assert_array_equal(updates2["attention"]["out"]["kernel"], no_wd_updates2["attention"]["out"]["kernel"])
+      np.testing.assert_array_equal(
+          state2.nu["attention"]["out"]["kernel"], no_wd_state2.nu["attention"]["out"]["kernel"]
+      )
+    with self.subTest(name="active_expert_receives_weight_decay"):
+      self.assertFalse(
+          jnp.allclose(
+              state2.nu["moe_block"]["MoeBlock_0"]["wi_0"][0], no_wd_state2.nu["moe_block"]["MoeBlock_0"]["wi_0"][0]
+          )
+      )
+    with self.subTest(name="idle_expert_skips_weight_decay_and_preserves_state"):
+      np.testing.assert_array_equal(
+          updates2["moe_block"]["MoeBlock_0"]["wi_0"][1],
+          jnp.zeros_like(updates2["moe_block"]["MoeBlock_0"]["wi_0"][1]),
+      )
+      np.testing.assert_array_equal(
+          state2.mu["moe_block"]["MoeBlock_0"]["wi_0"][1], state1.mu["moe_block"]["MoeBlock_0"]["wi_0"][1]
+      )
+      np.testing.assert_array_equal(
+          state2.nu["moe_block"]["MoeBlock_0"]["wi_0"][1], state1.nu["moe_block"]["MoeBlock_0"]["wi_0"][1]
+      )
+
+  def test_idle_aware_with_skip_step_on_spikes(self):
+    params = {"moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((2, 4, 8), jnp.bfloat16)}}}
+    grads = {"moe_block": {"MoeBlock_0": {"wi_0": -jnp.ones((2, 4, 8), jnp.float32)}}}
+    opt = optimizers.skip_step_on_spikes(
+        self._idle_aware_opt(rounding="kahan", lr=1e-3, weight_decay=0.1), interval=4, scaling_factor=3.0
+    )
+    step_fn = jax.jit(opt.update)
+    state = opt.init(params)
+    _, state = step_fn(grads, state, params, loss=jnp.array(1.0), grad_norm=jnp.array(1.0))
+    _, state = step_fn(grads, state, params, loss=jnp.array(1.0), grad_norm=jnp.array(1.0))
+    _, state_before_spike = step_fn(grads, state, params, loss=jnp.array(1.0), grad_norm=jnp.array(1.0))
+
+    updates, state_after_spike = step_fn(
+        grads, state_before_spike, params, loss=jnp.array(100.0), grad_norm=jnp.array(1.0)
+    )
+
+    with self.subTest(name="spike_skipped_with_bf16_zeros"):
+      self.assertTrue(bool(state_after_spike["is_skipped"]))
+      self.assertEqual(updates["moe_block"]["MoeBlock_0"]["wi_0"].dtype, jnp.bfloat16)
+      np.testing.assert_array_equal(updates["moe_block"]["MoeBlock_0"]["wi_0"], jnp.zeros((2, 4, 8), jnp.bfloat16))
+    with self.subTest(name="inner_mu_and_nu_preserved"):
+      np.testing.assert_array_equal(
+          state_after_spike["inner_state"].mu["moe_block"]["MoeBlock_0"]["wi_0"],
+          state_before_spike["inner_state"].mu["moe_block"]["MoeBlock_0"]["wi_0"],
+      )
+      np.testing.assert_array_equal(
+          state_after_spike["inner_state"].nu["moe_block"]["MoeBlock_0"]["wi_0"],
+          state_before_spike["inner_state"].nu["moe_block"]["MoeBlock_0"]["wi_0"],
+      )
+
+  def test_idle_aware_nnx_optimizer_sharded_4_devices(self):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest("Requires at least 4 devices for 4-device sharded MoE optimizer test.")
+
+    class _RoutedBlock(nnx.Module):
+
+      def __init__(self):
+        self.wi_0 = nnx.Param(jnp.ones((4, 8, 8), jnp.bfloat16), out_sharding=("expert", "fsdp", None))
+
+    class _MoeContainer(nnx.Module):
+
+      def __init__(self):
+        self.MoeBlock_0 = _RoutedBlock()  # pylint: disable=invalid-name
+
+    class _ShardedToy(nnx.Module):
+
+      def __init__(self):
+        self.moe_block = _MoeContainer()
+        self.dense = nnx.Param(jnp.ones((8, 8), jnp.bfloat16), out_sharding=("fsdp", None))
+
+    mesh = jax.sharding.Mesh(np.array(devices[:4]).reshape((2, 2)), axis_names=("expert", "fsdp"))
+    tx = self._idle_aware_opt(rounding="kahan", lr=1e-2, weight_decay=0.1)
+    grad1_wi0 = -jnp.arange(1, 4 * 8 * 8 + 1, dtype=jnp.float32).reshape(4, 8, 8) / 100.0
+    grad1_dense = -jnp.ones((8, 8), jnp.float32)
+    # Step 2: experts 2 and 3 (the entire second "expert" mesh shard) are idle.
+    grad2_wi0 = grad1_wi0.at[2:].set(0.0)
+
+    # Unsharded reference on pure pytrees.
+    ref_params = {
+        "moe_block": {"MoeBlock_0": {"wi_0": jnp.ones((4, 8, 8), jnp.bfloat16)}},
+        "dense": jnp.ones((8, 8), jnp.bfloat16),
+    }
+    ref_g1 = {"moe_block": {"MoeBlock_0": {"wi_0": grad1_wi0}}, "dense": grad1_dense}
+    ref_g2 = {"moe_block": {"MoeBlock_0": {"wi_0": grad2_wi0}}, "dense": grad1_dense}
+    ref_u1, ref_s1 = tx.update(ref_g1, tx.init(ref_params), ref_params)
+    ref_p1 = optax.apply_updates(ref_params, ref_u1)
+    ref_u2, ref_s2 = tx.update(ref_g2, ref_s1, ref_p1)
+    ref_p2 = optax.apply_updates(ref_p1, ref_u2)
+
+    expert_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("expert", "fsdp"))
+    dense_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp"))
+
+    def _build_sharded_grads(wi0_val, dense_val):
+      """Maps `nnx.state(model, nnx.Param)` to sharded gradients preserving nested `nnx.State` structure."""
+
+      def _leaf(path, _):
+        name = jax.tree_util.keystr(path)
+        if "wi_0" in name:
+          return jax.device_put(wi0_val, expert_sharding)
+        return jax.device_put(dense_val, dense_sharding)
+
+      return jax.tree_util.tree_map_with_path(_leaf, nnx.state(model, nnx.Param))
+
+    with jax.set_mesh(mesh), nnx.use_eager_sharding(True):
+      model = _ShardedToy()
+      optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      step_fn = nnx.jit(lambda m, o, g: o.update(m, g))
+      step_fn(model, optimizer, _build_sharded_grads(grad1_wi0, grad1_dense))
+      wi0_after_step1 = np.asarray(jax.device_get(model.moe_block.MoeBlock_0.wi_0[...]))
+      state_after_step1 = {path: np.asarray(jax.device_get(x)) for path, x in _opt_state_leaves(optimizer)}
+      sharded_g2 = _build_sharded_grads(grad2_wi0, grad1_dense)
+
+      step_fn(model, optimizer, sharded_g2)
+
+    wi0_after_step2 = np.asarray(jax.device_get(model.moe_block.MoeBlock_0.wi_0[...]))
+    dense_after_step2 = np.asarray(jax.device_get(model.dense[...]))
+    state_after_step2 = dict(_opt_state_leaves(optimizer))
+    mu_key = next(k for k in state_after_step2 if "mu" in k and "wi_0" in k)
+    nu_key = next(k for k in state_after_step2 if "nu" in k and "wi_0" in k)
+    with self.subTest(name="sharding_preserved"):
+      self.assertEqual(model.moe_block.MoeBlock_0.wi_0[...].sharding, expert_sharding)
+      self.assertEqual(state_after_step2[mu_key].sharding, expert_sharding)
+      self.assertEqual(state_after_step2[nu_key].sharding, expert_sharding)
+    with self.subTest(name="idle_shard_unchanged"):
+      np.testing.assert_array_equal(wi0_after_step2[2:], wi0_after_step1[2:])
+      np.testing.assert_array_equal(
+          np.asarray(jax.device_get(state_after_step2[mu_key]))[2:], state_after_step1[mu_key][2:]
+      )
+      np.testing.assert_array_equal(
+          np.asarray(jax.device_get(state_after_step2[nu_key]))[2:], state_after_step1[nu_key][2:]
+      )
+    with self.subTest(name="matches_unsharded_reference"):
+      np.testing.assert_allclose(
+          wi0_after_step2.astype(np.float32),
+          np.asarray(ref_p2["moe_block"]["MoeBlock_0"]["wi_0"], np.float32),
+          rtol=0,
+          atol=0,
+      )
+      np.testing.assert_allclose(
+          dense_after_step2.astype(np.float32), np.asarray(ref_p2["dense"], np.float32), rtol=0, atol=0
+      )
+      np.testing.assert_allclose(
+          np.asarray(jax.device_get(state_after_step2[nu_key]), np.float32),
+          np.asarray(ref_s2.nu["moe_block"]["MoeBlock_0"]["wi_0"], np.float32),
+          rtol=1e-5,
+          atol=1e-5,
+      )
 
 
 class TrainableParametersMaskTest(parameterized.TestCase):

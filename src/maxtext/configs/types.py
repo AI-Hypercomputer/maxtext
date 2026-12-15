@@ -5115,6 +5115,17 @@ class AdamPaxLowMemory(BaseModel):
           "values require opt_type='adam_pax_low_memory'."
       ),
   )
+  moe_expert_idle_aware_update: bool = Field(
+      False,
+      description=(
+          "With opt_type='adam_pax_low_memory' and 3D routed MoE expert weights ([experts, in, out]), normalize "
+          "routed MoE expert gradients by a blend of row and tensor-wide RMS, zero the first moment of "
+          "zero-gradient entries, and keep the first moment (with a zero update, skipping weight decay) of experts "
+          "that received no tokens in a step. Requires opt_type='adam_pax_low_memory', scan_layers=False, "
+          "moe_flat_fsdp_weights=False, moe_use_fused_gmm3d=False, and no pipeline parallelism; the RL trainer "
+          "builds its own AdamW optimizer, so RLConfig only validates this option."
+      ),
+  )
 
 
 class Muon(BaseModel):
@@ -7525,6 +7536,19 @@ def _validate_adam_pax_low_memory_options(config: "MaxTextConfig | RLConfig") ->
         f"moe_expert_lr_multiplier={config.moe_expert_lr_multiplier} requires opt_type='adam_pax_low_memory', "
         f"got opt_type={config.opt_type!r}."
     )
+  if config.moe_expert_idle_aware_update:
+    if config.opt_type != OptimizerType.ADAM_PAX_LOW_MEMORY:
+      raise ValueError(f"moe_expert_idle_aware_update requires opt_type='adam_pax_low_memory', got {config.opt_type!r}.")
+    if config.scan_layers:
+      raise ValueError("moe_expert_idle_aware_update requires scan_layers=False (routed experts must be 3D).")
+    if config.moe_flat_fsdp_weights:
+      raise ValueError("moe_expert_idle_aware_update requires moe_flat_fsdp_weights=False (routed experts must be 3D).")
+    if config.moe_use_fused_gmm3d:
+      raise ValueError("moe_expert_idle_aware_update requires moe_use_fused_gmm3d=False (routed experts must be 3D).")
+    if config.ici_pipeline_parallelism > 1 or config.dcn_pipeline_parallelism > 1:
+      raise ValueError(
+          "moe_expert_idle_aware_update is not supported with pipeline parallelism (routed experts must be 3D)."
+      )
 
 
 class MaxTextConfig(
