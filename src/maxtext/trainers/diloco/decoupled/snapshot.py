@@ -18,43 +18,60 @@ Stdlib only (no JAX, no Orbax, no I/O), so the syncer, the tests and the virtual
 machine. Payloads are opaque (None in metadata-only runs); persisting and restoring them is the checkpointing layer's
 job.
 
-Protocol (arXiv:2604.21428, App. E.2). Learners stamp every message with the latest syncer step they have seen, so
-syncer steps double as snapshot markers and no marker messages are sent:
+Protocol (arXiv:2604.21428, App. E.2). Learners stamp every message with the latest syncer step they have applied,
+so syncer steps double as snapshot markers and no marker messages are sent:
   1. Right after completing a checkpointable step `s_ckpt`, the syncer starts a snapshot with copies of its outer
      parameters and outer optimizer trace, and keeps training.
-  2. A learner treats the first syncer update with `syncer_step >= s_ckpt` as the marker and checkpoints, so its first
-     message stamped `>= s_ckpt` is its implicit ack.
-  3. Every message the syncer consumes from a learner after `s_ckpt`, up to and including that learner's ack, is
-     logged. The ack is logged because a learner that sends before it checkpoints has already passed it; at restore,
-     `replay_envelopes` keeps exactly the logged messages the restored learner will not send again.
-  4. The snapshot completes once every learner that was active at `s_ckpt` has acked or failed.
+  2. A learner checkpoints `s_ckpt` when it crosses it, before sending anything stamped `>= s_ckpt` (see the contract
+     below). Its first message stamped `>= s_ckpt` is therefore its implicit ack, sent after its checkpoint.
+  3. A message the syncer consumes from a learner after `s_ckpt` and before that learner's ack was sent before the
+     learner's checkpoint, so the restored learner will not send it again. It is logged with a materialized copy of
+     its fragment and replayed on restore. The ack itself is recorded as metadata only (its order key) because the
+     restored learner sends it again.
+  4. The snapshot completes once every learner that was online at `s_ckpt` has acked or failed.
+
+Learner checkpoint contract (the trainer and the restore path rely on it):
+  * A learner checkpoints every step `s_ckpt` returned by `learner_checkpoint_steps_crossed`, after applying the syncer
+    updates through `s_ckpt` and before applying any later syncer update or sending any message stamped `>= s_ckpt`.
+  * The checkpoint stores the learner's timestamp and `syncer_seen_learner_step` as of `s_ckpt`, not merged with later
+    syncer updates; otherwise the restored learner ignores the re-broadcast syncer steps after `s_ckpt`. It also stores
+    `last_sent_order_key`, the order key of the last envelope the learner sent before checkpointing
+    (`UNINITIALIZED_STEP` if none), which `replay_schedule` checks against the log.
+  * Every peer recovery, after a crash or not (including a straggler's `needs_peer_recovery`), is reported as
+    `mark_learner_failed` before the learner adopts the donor's state and `mark_learner_rejoined` after; the save rule
+    is not applied across the recovery jump. The syncer runs `start_snapshot(s)` before processing any rejoin that
+    follows quorum `s`. Otherwise a message stamped from donor state would count as an ack without a checkpoint.
+  * On global completion, a learner applies the final syncer update, checkpoints the steps it crosses, then exits.
 
 Decisions:
   * Overlapping snapshots are supported: a snapshot may start while older ones still wait for acks. A consumed message
-    is logged in every snapshot still waiting for its sender, and snapshots completed by one event are returned in
-    `s_ckpt` order.
+    is logged in every snapshot that still waits for its sender and for which it is not the ack. Snapshots completed by
+    one event are returned in `s_ckpt` order.
   * Failed learners are omitted, as in the paper. A learner that fails before acking (or is offline when the snapshot
     starts) is listed in `failed_learners` and its partial log is dropped; on restore it goes through peer recovery
     instead of loading its own checkpoint. A learner that rejoins stays omitted from snapshots that started before it
     rejoined, because its recovered state never passed through their `s_ckpt`. Later snapshots track it normally.
-  * Within one learner incarnation, consumed order keys must strictly increase, otherwise `ValueError`. A repeated key
-    means one update was consumed twice, which a mailbox replay (a same-key put replaces) cannot reproduce. A lower key
-    means a participant reset was not reported through `mark_learner_rejoined`. Duplicates created by a restore never
-    reach the manager: a mailbox keeps one envelope per key, and the policy only consumes keys above its last one.
-  * `flush_at_end_of_training` finalizes every pending snapshot in `s_ckpt` order and lists the learners that are
-    still pending in `unacked_at_flush`. Their logs are complete because the syncer consumes nothing more, and they
-    checkpoint `s_ckpt` when they receive the final syncer update.
+  * Within one learner incarnation, consumed order keys must strictly increase and stamps must not decrease, otherwise
+    `ValueError`. A repeated key means one update was consumed twice, which a mailbox replay (a same-key put replaces)
+    cannot reproduce. A lower key or stamp means a peer recovery or reset was not reported as fail plus rejoin.
+    Duplicates created by a restore never reach the manager: a mailbox keeps one envelope per key, and the policy only
+    consumes keys above its last one.
+  * `flush_at_end_of_training` finalizes every pending snapshot in `s_ckpt` order and lists the learners that are still
+    pending in `unacked_at_flush`. Their logs are complete because the syncer consumes nothing more, and they checkpoint
+    `s_ckpt` when they apply the final syncer update. Persistence may downgrade any covered learner whose checkpoint for
+    `s_ckpt` never committed to omitted (drop its log, restore it through peer recovery): that is the same cut as the
+    learner failing at `s_ckpt`.
   * Payload ownership: a mailbox owns its envelopes' payloads (e.g. deferred handles to learner host snapshots) and
     releases them when a watermark evicts them, so the manager never keeps an `Envelope.payload`. The syncer passes
-    materialized copies that it owns separately (`logged_payloads`, taken before any buffer donation), and the manager
-    rejects a `Releasable` payload that is the envelope's own. Overlapping snapshots share logged payloads. A
-    `Releasable` logged payload or outer copy is released once no in-progress or unreleased finalized snapshot holds
-    it.
+    materialized copies that it owns separately (`logged_payloads`, taken before any buffer donation) for exactly the
+    arrivals in `copies_needed`, and the manager rejects a `Releasable` payload that is the envelope's own. Overlapping
+    snapshots share logged payloads. A `Releasable` logged payload or outer copy is released once no in-progress or
+    unreleased finalized snapshot holds it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 import threading
 from typing import Generic, TypedDict, TypeVar
@@ -83,10 +100,8 @@ def learner_checkpoint_steps_crossed(
 ) -> list[int]:
   """Learner save rule: the checkpointable steps in `(prev_syncer_step, curr_syncer_step]`, ascending.
 
-  A straggler catching up can cross several at once. For each returned step it must checkpoint after applying the
-  syncer updates through that step and before applying later ones; otherwise its checkpoint reflects syncer updates
-  that the snapshot's outer state does not contain. Do not apply this rule across a peer-recovery jump: the recovered
-  state never passed through the skipped steps.
+  A straggler catching up can cross several at once. Each returned step is checkpointed as the module docstring's
+  learner contract requires: after applying the syncer updates through it, before applying later ones or sending.
   """
   _check_period(checkpoint_syncer_period)
   if curr_syncer_step < prev_syncer_step:
@@ -107,11 +122,11 @@ class LoggedInflightUpdateDict(TypedDict):
 
 @dataclasses.dataclass(frozen=True)
 class LoggedInflightUpdate(Generic[PayloadT]):
-  """One learner update the syncer consumed after `s_ckpt`, recorded for replay on restore."""
+  """One learner update the syncer consumed after `s_ckpt` that the restored learner will not send again."""
 
   learner_id: int
   order_key: int  # Order key of the consumed envelope (the learner step it was sent at).
-  consumed_at_syncer_step: int  # The quorum that consumed it; a replay must feed it to the same step.
+  consumed_at_syncer_step: int  # The quorum that consumed it; a replay must feed it to the same quorum.
   fragment_id: int  # The fragment that quorum synced; `payload` holds only this fragment.
   timestamp: CompositeTimestamp
   payload: PayloadT  # Materialized copy, never the envelope's own (mailbox-owned) payload.
@@ -136,6 +151,20 @@ class LoggedInflightUpdate(Generic[PayloadT]):
         timestamp=CompositeTimestamp.from_dict(data["timestamp"]),
         payload=payload,
     )
+
+
+def _run_all(actions: Iterable[Callable[[], None]]) -> None:
+  """Runs every action even if some raise, then re-raises the first error (like the mailbox's payload release)."""
+  errors: list[Exception] = []
+  for action in actions:
+    try:
+      action()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      errors.append(e)  # Re-raised below, after every other action got its chance to run.
+  if errors:
+    for error in errors[1:]:
+      errors[0].add_note(f"Another release also failed: {error!r}")
+    raise errors[0]
 
 
 class _PayloadRefCounts:
@@ -170,28 +199,22 @@ class _PayloadRefCounts:
           to_release.append(held)
         else:
           self._counts[id(payload)] = (held, count - 1)
-    first_error: Exception | None = None
-    for payload in to_release:
-      try:
-        payload.release()
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        # Their counts are already gone, so a payload skipped here would never be released; re-raised below.
-        first_error = first_error or e
-    if first_error is not None:
-      raise first_error
+    _run_all(payload.release for payload in to_release)
 
 
 class _Lease:
-  """A finalized snapshot's references to its payloads, dropped exactly once."""
+  """A finalized snapshot's references to its payloads, dropped exactly once even under concurrent `release()`."""
 
   def __init__(self, refs: _PayloadRefCounts, payloads: list[object]):
+    self._lock = threading.Lock()
     self._refs = refs
     self._payloads: list[object] | None = payloads
 
   def drop(self) -> None:
-    if self._payloads is None:
-      raise ValueError("This snapshot was already released.")
-    payloads, self._payloads = self._payloads, None
+    with self._lock:
+      if self._payloads is None:
+        raise ValueError("This snapshot was already released.")
+      payloads, self._payloads = self._payloads, None
     self._refs.drop(payloads)
 
 
@@ -200,16 +223,16 @@ class CausalSnapshot(Generic[PayloadT, OuterStateT]):
   """A finalized snapshot at syncer step `s_ckpt`, holding everything persistence and restore need.
 
   It holds references to its outer copies and logged payloads until `release()`, which its owner calls once they are
-  persisted or no longer needed. Payloads must not be used after that.
+  persisted or no longer needed (from any thread). Payloads must not be used after that.
   """
 
   s_ckpt: int
   syncer_ts: CompositeTimestamp
   outer_params: OuterStateT
   outer_trace: OuterStateT
-  # learner_id -> logged updates in consumption order (ascending order key), with an entry for every learner.
+  # learner_id -> updates to replay, in consumption order (ascending order key), with an entry for every learner.
   inflight_log: Mapping[int, tuple[LoggedInflightUpdate[PayloadT], ...]]
-  ack_order_keys: Mapping[int, int]  # learner_id -> order key of its implicit ack.
+  ack_order_keys: Mapping[int, int]  # learner_id -> order key of its implicit ack (never logged nor replayed).
   # Omitted learners: restore them through peer recovery, never from their own checkpoint for `s_ckpt`.
   failed_learners: frozenset[int]
   # Still pending at end of training: restored from their own checkpoint like acked learners.
@@ -244,7 +267,8 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
   Driven by the syncer thread (or the single-threaded simulator), which reports, in syncer step order:
     * every consumed quorum, through `record_quorum`, before starting a snapshot at the same step;
     * each snapshot start, through `start_snapshot`, right after completing a checkpointable step;
-    * learner failures and rejoins, through `mark_learner_failed` and `mark_learner_rejoined`;
+    * learner failures and rejoins (including every peer recovery), through `mark_learner_failed` and
+      `mark_learner_rejoined`;
     * the end of training, through `flush_at_end_of_training`, or an abnormal shutdown, through `discard_in_progress`.
   Event methods return the snapshots they completed. The manager is not thread-safe; only
   `CausalSnapshot.release()` may run on another thread.
@@ -258,7 +282,8 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
     self._period = checkpoint_syncer_period
     self._in_progress: dict[int, _InProgressSnapshot[PayloadT, OuterStateT]] = {}  # Ascending `s_ckpt`.
     self._offline: set[int] = set()
-    self._last_order_key: dict[int, int] = {}  # Per learner, for its current incarnation.
+    # learner_id -> (order key, stamp) of its last consumed envelope in its current incarnation.
+    self._last_consumed: dict[int, tuple[int, int]] = {}
     self._syncer_step: int | None = None  # Latest syncer step reported by any event.
     self._last_started: int | None = None
     self._closed = False
@@ -271,15 +296,25 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
   def in_progress_steps(self) -> tuple[int, ...]:
     return tuple(self._in_progress)
 
-  @property
-  def pending_learners(self) -> frozenset[int]:
-    """Learners some in-progress snapshot still waits for: exactly the arrivals that need a logged copy."""
-    return frozenset().union(*(snap.pending for snap in self._in_progress.values()))
-
   def pending_acks(self, s_ckpt: int) -> frozenset[int]:
     if s_ckpt not in self._in_progress:
       raise ValueError(f"No snapshot in progress at syncer step {s_ckpt}; in progress: {self.in_progress_steps}.")
     return frozenset(self._in_progress[s_ckpt].pending)
+
+  def copies_needed(self, arrivals: Mapping[int, Envelope[ArrivalT]]) -> frozenset[int]:
+    """The arrivals that `record_quorum` must receive a materialized copy for.
+
+    An arrival needs one if some in-progress snapshot still waits for its sender and it is not that snapshot's ack
+    (stamped below `s_ckpt`). Acks never need copies.
+    """
+    return frozenset(
+        learner_id
+        for learner_id, envelope in arrivals.items()
+        if any(
+            learner_id in snap.pending and envelope.timestamp.vector_ts.syncer_step < snap.s_ckpt
+            for snap in self._in_progress.values()
+        )
+    )
 
   def start_snapshot(
       self, syncer_ts: CompositeTimestamp, outer_params: OuterStateT, outer_trace: OuterStateT
@@ -331,9 +366,9 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
       syncer_step: The step this quorum produces; it must exceed every previously reported step.
       fragment_id: The fragment the quorum syncs.
       arrivals: learner_id -> consumed envelope. Missing-learner placeholder slots are not messages: leave them out.
-      logged_payloads: learner_id -> materialized copy of that learner's fragment, for exactly the arrivals in
-        `pending_learners` (empty when no snapshot is in progress). Each copy must outlive buffer donation and must
-        not be the envelope's own `Releasable` payload, which its mailbox releases on eviction.
+      logged_payloads: learner_id -> materialized copy of that learner's fragment, for exactly `copies_needed(arrivals)`
+        (usually empty). Each copy must outlive buffer donation and must not be the envelope's own `Releasable`
+        payload, which its mailbox releases on eviction.
 
     Raises:
       ValueError: on an inconsistent quorum; the manager is left unchanged.
@@ -343,16 +378,15 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
       raise ValueError(f"Quorum step {syncer_step} is not after the latest reported syncer step {self._syncer_step}.")
     for learner_id, envelope in arrivals.items():
       self._check_arrival(syncer_step, learner_id, envelope)
-    needs_log = arrivals.keys() & self.pending_learners
-    if logged_payloads.keys() != needs_log:
+    needs_copy = self.copies_needed(arrivals)
+    if logged_payloads.keys() != needs_copy:
       raise ValueError(
-          f"logged_payloads must cover exactly the pending arrivals {sorted(needs_log)}, got {sorted(logged_payloads)}."
+          f"logged_payloads must cover exactly copies_needed(arrivals) = {sorted(needs_copy)}, got "
+          f"{sorted(logged_payloads)}."
       )
-    for learner_id in needs_log:
-      if (
-          isinstance(logged_payloads[learner_id], Releasable)
-          and logged_payloads[learner_id] is arrivals[learner_id].payload
-      ):
+    for learner_id in needs_copy:
+      payload = logged_payloads[learner_id]
+      if isinstance(payload, Releasable) and payload is arrivals[learner_id].payload:
         raise ValueError(
             f"The logged payload of learner {learner_id} is its envelope's own payload, which the mailbox releases on "
             "eviction; log a separately owned materialized copy."
@@ -360,9 +394,9 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
 
     self._syncer_step = syncer_step
     for learner_id, envelope in arrivals.items():
-      self._last_order_key[learner_id] = envelope.order_key
-    updates = [
-        LoggedInflightUpdate(
+      self._last_consumed[learner_id] = (envelope.order_key, envelope.timestamp.vector_ts.syncer_step)
+    updates = {
+        learner_id: LoggedInflightUpdate(
             learner_id=learner_id,
             order_key=arrivals[learner_id].order_key,
             consumed_at_syncer_step=syncer_step,
@@ -370,18 +404,19 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
             timestamp=arrivals[learner_id].timestamp,
             payload=logged_payloads[learner_id],
         )
-        for learner_id in sorted(needs_log)
-    ]
+        for learner_id in sorted(needs_copy)
+    }
     completed = []
     for snap in list(self._in_progress.values()):
-      for update in updates:
-        if update.learner_id not in snap.pending:
-          continue  # Acked: a restored learner sends its later messages again. Omitted: it is recovered instead.
-        snap.logs[update.learner_id].append(update)
-        self._refs.acquire(update.payload)
-        if update.timestamp.vector_ts.syncer_step >= snap.s_ckpt:  # The implicit ack is logged too.
-          snap.pending.remove(update.learner_id)
-          snap.ack_order_keys[update.learner_id] = update.order_key
+      for learner_id in sorted(arrivals.keys() & snap.pending):
+        envelope = arrivals[learner_id]
+        if envelope.timestamp.vector_ts.syncer_step >= snap.s_ckpt:
+          # The implicit ack: sent after the learner's checkpoint, so the restored learner sends it again.
+          snap.pending.remove(learner_id)
+          snap.ack_order_keys[learner_id] = envelope.order_key
+        else:
+          snap.logs[learner_id].append(updates[learner_id])
+          self._refs.acquire(updates[learner_id].payload)
       if not snap.pending:
         completed.append(self._finalize(self._in_progress.pop(snap.s_ckpt), unacked=frozenset()))
     return completed
@@ -389,7 +424,10 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
   def mark_learner_failed(self, learner_id: int) -> list[CausalSnapshot[PayloadT, OuterStateT]]:
     """Omits a failed learner from every snapshot it has not acked yet; returns the snapshots that completed.
 
-    Its partial logs there are dropped. Snapshots it already acked keep its log and its checkpoint.
+    Report every peer recovery this way too, before the learner adopts the donor's state. Its partial logs in those
+    snapshots are dropped; snapshots it already acked keep its log and its checkpoint. If releasing a dropped payload
+    raises, the snapshots this call completed are released as well (the caller never receives them), every release is
+    attempted, and the first error is re-raised.
     """
     self._check_open()
     self._check_learner_id(learner_id)
@@ -407,11 +445,18 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
       snap.logs[learner_id] = []
       if not snap.pending:
         completed.append(self._finalize(self._in_progress.pop(snap.s_ckpt), unacked=frozenset()))
-    self._refs.drop(update.payload for update in dropped)
+    try:
+      self._refs.drop(update.payload for update in dropped)
+    except Exception as e:
+      try:
+        _run_all(snap.release for snap in completed)
+      except Exception as release_error:  # pylint: disable=broad-exception-caught
+        e.add_note(f"Releasing the snapshots this call completed also failed: {release_error!r}")
+      raise
     return completed
 
   def mark_learner_rejoined(self, learner_id: int) -> None:
-    """Starts tracking a recovered learner as a new incarnation whose order keys may restart.
+    """Starts tracking a recovered learner as a new incarnation whose order keys and stamps may restart.
 
     It stays omitted from the snapshots already in progress and is tracked by snapshots started from now on.
     """
@@ -419,9 +464,19 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
     self._check_learner_id(learner_id)
     if learner_id not in self._offline:
       raise ValueError(f"Learner {learner_id} was not marked failed, so it cannot rejoin.")
+    if (
+        self._syncer_step is not None
+        and self.is_checkpointable_step(self._syncer_step)
+        and self._last_started != self._syncer_step
+    ):
+      # A learner rejoining with donor state at or past this step would be pending in its snapshot without having
+      # checkpointed it.
+      raise ValueError(
+          f"Start the snapshot for step {self._syncer_step} before processing learner {learner_id}'s rejoin."
+      )
     self._offline.remove(learner_id)
-    if learner_id in self._last_order_key:
-      del self._last_order_key[learner_id]
+    if learner_id in self._last_consumed:
+      del self._last_consumed[learner_id]
 
   def flush_at_end_of_training(self) -> list[CausalSnapshot[PayloadT, OuterStateT]]:
     """Finalizes every in-progress snapshot in `s_ckpt` order once the syncer reaches its global budget.
@@ -477,64 +532,93 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
       raise ValueError(f"Envelope from sender {envelope.sender_id} arrived in learner {learner_id}'s slot.")
     if learner_id in self._offline:
       raise ValueError(f"Learner {learner_id} is marked failed; report mark_learner_rejoined before consuming from it.")
-    if learner_id in self._last_order_key and envelope.order_key <= self._last_order_key[learner_id]:
-      raise ValueError(
-          f"Learner {learner_id} order key {envelope.order_key} is not above its last consumed key "
-          f"{self._last_order_key[learner_id]}: an update consumed twice, or a reset not reported as a rejoin."
-      )
     if envelope.timestamp.vector_ts.num_learners != self._num_learners:
       raise ValueError(f"Learner {learner_id}'s timestamp has {envelope.timestamp.vector_ts.num_learners} learners.")
     stamp = envelope.timestamp.vector_ts.syncer_step
     if stamp >= syncer_step:
       raise ValueError(f"Learner {learner_id} stamped syncer step {stamp}, which quorum {syncer_step} has not produced.")
+    if learner_id in self._last_consumed:
+      last_key, last_stamp = self._last_consumed[learner_id]
+      if envelope.order_key <= last_key:
+        raise ValueError(
+            f"Learner {learner_id} order key {envelope.order_key} is not above its last consumed key {last_key}: an "
+            "update consumed twice, or a reset not reported as fail plus rejoin."
+        )
+      if stamp < last_stamp:
+        raise ValueError(
+            f"Learner {learner_id} stamp {stamp} is below its last consumed stamp {last_stamp}: a peer recovery not "
+            "reported as fail plus rejoin."
+        )
 
 
-def replay_envelopes(
+@dataclasses.dataclass(frozen=True)
+class ReplayItem(Generic[PayloadT]):
+  """One logged update to re-deliver on restore, with the quorum that must consume it."""
+
+  consumed_at_syncer_step: int  # Inject and consume `envelope` in this quorum, not earlier or later.
+  fragment_id: int  # The fragment that quorum syncs; `envelope.payload` holds only this fragment.
+  envelope: Envelope[PayloadT]
+
+
+def replay_schedule(
     s_ckpt: int,
     learner_id: int,
     inflight_log: Sequence[LoggedInflightUpdate[PayloadT]],
+    ack_order_key: int | None,
     last_sent_order_key: int,
-) -> list[Envelope[PayloadT]]:
-  """Converts one learner's logged updates into the envelopes to re-inject into `to_syncer[learner_id]` on restore.
+) -> list[ReplayItem[PayloadT]]:
+  """Returns, in consumption order, the logged updates of one learner to re-deliver on restore.
 
-  `last_sent_order_key` is the order key of the last envelope the learner sent before its checkpoint for `s_ckpt`
-  (record it in the learner checkpoint; `UNINITIALIZED_STEP` if it had sent none). Updates up to that key are
-  replayed, since the restored learner has already passed them. The only logged update allowed after it is the
-  implicit ack of a learner that checkpointed before sending it. That ack is not replayed because the restored learner
-  sends it again, and a replayed copy could reflect syncer updates after `s_ckpt` and be consumed before the restored
-  syncer reproduces them.
+  Every logged update is replayed: under the learner checkpoint contract it was sent before the learner's checkpoint,
+  and the restored learner sends only what follows it, starting with its ack again. `ack_order_key` (None for a learner
+  in `unacked_at_flush`) and `last_sent_order_key` (from the learner's checkpoint) only validate the cut:
+  `last logged key <= last_sent_order_key < ack_order_key`. A learner whose last pre-checkpoint send was superseded
+  in its mailbox (never consumed) has `last_sent_order_key` above its last logged key, which is valid.
 
-  Pass the result to `channel.inject_replay_messages(learner_id, envelopes)` on a fresh or reset mailbox. The
-  envelopes then own their payloads, so build the log from payloads loaded at restore (`LoggedInflightUpdate.from_dict`)
-  rather than from a live `CausalSnapshot` that would release them too. Each envelope must be consumed by the quorum
-  at its update's `consumed_at_syncer_step`: a policy that only consumes the latest buffered envelope would skip
-  earlier replayed ones, so it must drain replayed envelopes oldest first.
+  The restore path must deliver each item's envelope to quorum `consumed_at_syncer_step`, which syncs `fragment_id`:
+  inject it with `channel.inject_replay_messages` into a fresh or reset `to_syncer[learner_id]` before that quorum
+  forms, and have the policy consume it there. Injecting every item up front lets a latest-wins policy skip earlier
+  items, and lets any policy feed a fragment's data to a quorum that syncs another fragment. The envelopes own their
+  payloads once injected, so build the log from payloads loaded at restore (`LoggedInflightUpdate.from_dict`), not
+  from a live `CausalSnapshot` that would release them too.
 
   Raises:
-    ValueError: if the log is not one learner's log in consumption order, or does not match a learner checkpoint
-      taken for `s_ckpt`.
+    ValueError: if the log is not one learner's replay log in consumption order, or the cut violates the learner
+      checkpoint contract (e.g. the learner sent its ack or later messages before checkpointing, which the restored
+      run would lose).
   """
-  replayed = []
   for idx, update in enumerate(inflight_log):
     if update.learner_id != learner_id:
       raise ValueError(f"Logged update of learner {update.learner_id} found in the log of learner {learner_id}.")
-    if idx > 0 and update.order_key <= inflight_log[idx - 1].order_key:
-      raise ValueError(f"Learner {learner_id}'s log is not in ascending order-key order at key {update.order_key}.")
-    stamp = update.timestamp.vector_ts.syncer_step
-    if stamp >= s_ckpt and idx != len(inflight_log) - 1:
-      raise ValueError(f"Learner {learner_id}'s log continues after its ack (order key {update.order_key}).")
-    if update.order_key <= last_sent_order_key:
-      if stamp > s_ckpt:
-        raise ValueError(
-            f"Learner {learner_id} had seen syncer step {stamp} before its checkpoint, so that checkpoint is not the "
-            f"one for step {s_ckpt}."
-        )
-      replayed.append(
-          Envelope(sender_id=learner_id, order_key=update.order_key, timestamp=update.timestamp, payload=update.payload)
-      )
-    elif stamp < s_ckpt:
+    if update.timestamp.vector_ts.syncer_step >= s_ckpt:
       raise ValueError(
-          f"Learner {learner_id}'s checkpoint (last sent key {last_sent_order_key}) predates order key "
-          f"{update.order_key}, which it sent before crossing step {s_ckpt}."
+          f"Learner {learner_id}'s log holds key {update.order_key} stamped >= {s_ckpt}: acks are never logged."
       )
-  return replayed
+    if update.consumed_at_syncer_step <= s_ckpt:
+      raise ValueError(f"Learner {learner_id}'s key {update.order_key} was consumed at or before step {s_ckpt}.")
+    if idx > 0 and (
+        update.order_key <= inflight_log[idx - 1].order_key
+        or update.consumed_at_syncer_step <= inflight_log[idx - 1].consumed_at_syncer_step
+    ):
+      raise ValueError(f"Learner {learner_id}'s log is not in consumption order at key {update.order_key}.")
+  if ack_order_key is not None:
+    if inflight_log and inflight_log[-1].order_key >= ack_order_key:
+      raise ValueError(f"Learner {learner_id}'s log reaches its ack key {ack_order_key}.")
+    if last_sent_order_key >= ack_order_key:
+      raise ValueError(
+          f"Learner {learner_id} sent key {last_sent_order_key} before checkpointing step {s_ckpt}, at or after its "
+          f"ack key {ack_order_key}: those messages are neither logged nor sent again by the restored learner."
+      )
+  if inflight_log and inflight_log[-1].order_key > last_sent_order_key:
+    raise ValueError(
+        f"Learner {learner_id}'s checkpoint (last sent key {last_sent_order_key}) predates logged key "
+        f"{inflight_log[-1].order_key}, which it sent before crossing step {s_ckpt}."
+    )
+  return [
+      ReplayItem(
+          consumed_at_syncer_step=u.consumed_at_syncer_step,
+          fragment_id=u.fragment_id,
+          envelope=Envelope(sender_id=learner_id, order_key=u.order_key, timestamp=u.timestamp, payload=u.payload),
+      )
+      for u in inflight_log
+  ]
