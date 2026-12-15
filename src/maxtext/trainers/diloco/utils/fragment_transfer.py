@@ -30,7 +30,7 @@ sharding fall back to a global (row-major) reshape.
 import dataclasses
 import functools
 import math
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -40,6 +40,9 @@ import numpy as np
 from maxtext.trainers.diloco.utils.fragmenter import BUCKET_KEY_SUFFIX, REMAINDER_KEY_SUFFIX, FragmentedTreeManipulator
 
 TransferFragment = dict[str, jax.Array]
+# `(key, outer sharding, trace sharding)` per entry of an outer state fragment, sorted by key; hashable, so it can key
+# the cache of jitted outer steps.
+OuterStepShardings = tuple[tuple[str, Sharding, Sharding], ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -456,19 +459,49 @@ def nesterov_outer_step(
   """
   if not learner_fragments:
     raise ValueError("nesterov_outer_step needs at least one learner fragment.")
-  shardings = tuple((key, outer[key].sharding, trace[key].sharding) for key in sorted(outer))
-  return _jit_outer_step(shardings, learning_rate, momentum)(outer, trace, learner_fragments)
+  return _jit_outer_step(outer_step_shardings(outer, trace), learning_rate, momentum)(outer, trace, learner_fragments)
+
+
+def outer_step_shardings(outer: TransferFragment, trace: TransferFragment) -> OuterStepShardings:
+  """The output layout `jit_outer_step` pins for the outer state `(outer, trace)`."""
+  return tuple((key, outer[key].sharding, trace[key].sharding) for key in sorted(outer))
+
+
+def jit_outer_step(step: Callable[..., tuple[TransferFragment, TransferFragment]], shardings: OuterStepShardings):
+  """Jits an outer step `step(outer, trace, *learner_inputs) -> (new_outer, new_trace)`.
+
+  The outputs are pinned to `shardings`, so the outer state keeps its layout whatever the layout of the learner
+  inputs. Only `trace` is donated: callers may still hold `outer` (e.g. a synced fragment already handed to a learner).
+  """
+  out_shardings = ({key: o for key, o, _ in shardings}, {key: t for key, _, t in shardings})
+  return jax.jit(step, out_shardings=out_shardings, donate_argnums=1)
 
 
 @functools.lru_cache(maxsize=None)
-def _jit_outer_step(shardings: tuple[tuple[str, Any, Any], ...], learning_rate: float, momentum: float):
-  """Jits `_outer_step` with its outputs pinned to `shardings` (`(key, outer sharding, trace sharding)` triples)."""
-  out_shardings = ({key: o for key, o, _ in shardings}, {key: t for key, _, t in shardings})
-  return jax.jit(
-      functools.partial(_outer_step, learning_rate=learning_rate, momentum=momentum),
-      out_shardings=out_shardings,
-      donate_argnums=1,
-  )
+def _jit_outer_step(shardings: OuterStepShardings, learning_rate: float, momentum: float):
+  return jit_outer_step(functools.partial(_outer_step, learning_rate=learning_rate, momentum=momentum), shardings)
+
+
+def nesterov_update(
+    outer: TransferFragment,
+    trace: TransferFragment,
+    pseudo_grad: TransferFragment,
+    *,
+    learning_rate: float,
+    momentum: float,
+) -> tuple[TransferFragment, TransferFragment]:
+  """Traced `optax.sgd(learning_rate, momentum, nesterov=True)` update of `outer` by a float32 `pseudo_grad`.
+
+  Shared by every outer step on transfer fragments. Arithmetic is done in float32; the new outer value and momentum
+  trace are returned in the dtypes of `outer` and `trace`, so low-precision state is rounded once per step.
+  """
+  new_outer, new_trace = {}, {}
+  for key, outer_value in outer.items():
+    trace_value = momentum * trace[key].astype(jnp.float32) + pseudo_grad[key]
+    update = learning_rate * (pseudo_grad[key] + momentum * trace_value)
+    new_outer[key] = (outer_value.astype(jnp.float32) - update).astype(outer_value.dtype)
+    new_trace[key] = trace_value.astype(trace[key].dtype)
+  return new_outer, new_trace
 
 
 def _outer_step(
@@ -480,12 +513,8 @@ def _outer_step(
     momentum: float,
 ) -> tuple[TransferFragment, TransferFragment]:
   """Traced body of `nesterov_outer_step`."""
-  new_outer, new_trace = {}, {}
+  pseudo_grad = {}
   for key, outer_value in outer.items():
     outer_f32 = outer_value.astype(jnp.float32)
-    pseudo_grad = sum(outer_f32 - f[key].astype(jnp.float32) for f in learner_fragments) / len(learner_fragments)
-    trace_value = momentum * trace[key].astype(jnp.float32) + pseudo_grad
-    update = learning_rate * (pseudo_grad + momentum * trace_value)
-    new_outer[key] = (outer_f32 - update).astype(outer_value.dtype)
-    new_trace[key] = trace_value.astype(trace[key].dtype)
-  return new_outer, new_trace
+    pseudo_grad[key] = sum(outer_f32 - f[key].astype(jnp.float32) for f in learner_fragments) / len(learner_fragments)
+  return nesterov_update(outer, trace, pseudo_grad, learning_rate=learning_rate, momentum=momentum)

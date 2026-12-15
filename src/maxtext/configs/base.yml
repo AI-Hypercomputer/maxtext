@@ -1500,6 +1500,11 @@ enable_diloco: false
 diloco_sync_period: 36
 diloco_outer_lr: 0.3
 diloco_outer_momentum: 0.9
+# Decoupled DiLoCo merge of the learners' weighted pseudo-gradients: "arithmetic_mean" or "radial_direction_average"
+# (RDA: weighted mean of the per-learner L2 norms times the direction of the weighted mean of the unit vectors).
+diloco_outer_merge_method: "arithmetic_mean"
+# Keep fragment 0 (non-scanned parameters, e.g. embeddings) on the arithmetic mean whatever diloco_outer_merge_method is.
+diloco_outer_merge_embeddings_arithmetic: true
 # DCN bandwidth throttling parameters (used for simulating slow networks).
 # If dcn_bandwidth_limit is empty, no throttling is applied. **Per-VM** throughput limit. Example: 10gbit.
 dcn_bandwidth_limit: ""
