@@ -29,7 +29,9 @@ import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import Mesh
+from jax.sharding import PartitionSpec as P
 from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
 
@@ -367,6 +369,10 @@ class ErgoConfig:
       with open(cfg_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     return cls.from_config(raw, **overrides)
+
+
+class ErgoRouterBias(nnx.Variable):
+  """Non-trainable router score-correction bias (`nnx.Variable` ignored by optimizer grads)."""
 
 
 class ErgoKVCache(NamedTuple):
@@ -756,3 +762,263 @@ class ErgoMLP(nnx.Module):
         s.project(self.down_proj, act, "mlp_down", _safe_act_axes(s, ("batch", "norm_length", "embed"), shape)),
         "mlpwo",
     )
+
+
+class ErgoSharedExpert(nnx.Module):
+  """Shared ungated ReLU^2 expert followed by ErgoRMSNorm."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      *,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoSharedExpert requires a non-None nnx.Rngs instance.")
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    act_dt = _resolve_jnp_dtype(config.dtype)
+    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    kw = {
+        "use_bias": False,
+        "dtype": act_dt,
+        "param_dtype": w_dt,
+        "kernel_init": nnx.initializers.normal(config.initializer_range),
+        "rngs": rngs,
+    }
+    self.up_proj = nnx.Linear(
+        config.hidden_size,
+        config.shared_intermediate_size,
+        kernel_metadata=m3_sharding.param_metadata(self.sharding, "shared_up_proj", ("embed", "mlp")),
+        **kw,
+    )
+    self.down_proj = nnx.Linear(
+        config.shared_intermediate_size,
+        config.hidden_size,
+        kernel_metadata=m3_sharding.param_metadata(self.sharding, "shared_down_proj", ("mlp", "embed")),
+        **kw,
+    )
+    self.norm = ErgoRMSNorm(
+        config.hidden_size,
+        eps=config.rms_norm_eps,
+        param_dtype=_promoted_fp32_dtype(w_dt),
+        sharding=self.sharding,
+        tensor_name="shared_expert_norm",
+    )
+
+  def __call__(self, hidden_states: jax.Array) -> jax.Array:
+    s, shape = self.sharding, hidden_states.shape
+    b_axes = ("batch", "length") if hidden_states.ndim == 3 else ("batch",)
+    up_shape = shape[:-1] + (self.up_proj.out_features,)
+    x = s.constrain(hidden_states, "shared_in", _safe_act_axes(s, (*b_axes, "embed"), shape))
+    up = checkpoint_name(s.project(self.up_proj, x, "shared_up", _safe_act_axes(s, (*b_axes, "mlp"), up_shape)), "mlpwi")
+    act = _relu2(up).astype(hidden_states.dtype)
+    down = checkpoint_name(
+        s.project(self.down_proj, act, "shared_down", _safe_act_axes(s, (*b_axes, "embed"), shape)), "mlpwo"
+    )
+    return self.norm(down)
+
+
+class ErgoTopkRouter(nnx.Module):
+  """Sigmoid top-k router with non-trainable score-correction bias and bf16 weight round-trip."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      *,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoTopkRouter requires a non-None nnx.Rngs instance.")
+    self.top_k = config.num_experts_per_tok
+    self.num_experts = config.num_experts
+    self.routed_scaling_factor = float(config.moe_routed_scaling_factor)
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    act_dt = _resolve_jnp_dtype(config.dtype)
+    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    acc_w_dt = _promoted_fp32_dtype(w_dt)
+    self.linear = nnx.Linear(
+        config.hidden_size,
+        config.num_experts,
+        use_bias=False,
+        dtype=act_dt,
+        param_dtype=w_dt,
+        preferred_element_type=_promoted_fp32_dtype(act_dt),
+        kernel_init=nnx.initializers.normal(config.initializer_range),
+        kernel_metadata=m3_sharding.param_metadata(self.sharding, "router_linear", ("embed", None)),
+        rngs=rngs,
+    )
+    self.e_score_correction_bias = ErgoRouterBias(
+        jnp.zeros((config.num_experts,), dtype=acc_w_dt),
+        **m3_sharding.param_metadata(self.sharding, "router_bias", (None,)),
+    )
+
+  def __call__(
+      self,
+      hidden_states: jax.Array,
+      *,
+      forced_topk_indices: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Routes `(B, S, H)` or `(N, H)` hidden states -> `(router_logits, topk_weights, topk_indices)`."""
+    s = self.sharding
+    is_3d = hidden_states.ndim == 3
+    axes = ("batch", "length", "embed") if is_3d else ("batch", "embed")
+    out_axes = ("batch", "length", None) if is_3d else ("batch", None)
+    hidden_states = s.constrain(hidden_states, "router_in", _safe_act_axes(s, axes, hidden_states.shape))
+    acc_dt = jnp.promote_types(jnp.dtype(hidden_states.dtype), jnp.float32)
+    logits_axes = _safe_act_axes(s, out_axes, (*hidden_states.shape[:-1], self.num_experts))
+    router_logits = s.project(self.linear, hidden_states, "router_logits", logits_axes).astype(acc_dt)
+    scores = jax.nn.sigmoid(router_logits)
+    if forced_topk_indices is not None:
+      topk_indices = forced_topk_indices.astype(jnp.int32)
+    else:
+      _, topk_indices = jax.lax.top_k(scores + self.e_score_correction_bias[...].astype(acc_dt), self.top_k)
+    topk_weights = jnp.take_along_axis(scores, topk_indices, axis=-1)
+    denom = jnp.sum(topk_weights, axis=-1, keepdims=True) + jnp.asarray(1e-20, dtype=acc_dt)
+    topk_weights = (topk_weights / denom * jnp.asarray(self.routed_scaling_factor, dtype=acc_dt)).astype(
+        hidden_states.dtype
+    )
+    return router_logits, topk_weights.astype(acc_dt), topk_indices
+
+
+class ErgoExperts(nnx.Module):
+  """Non-gated ReLU^2 routed experts with pre-combine per-expert RMSNorm via `m3.core.moe`."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      *,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoExperts requires a non-None nnx.Rngs instance.")
+    self.num_experts = config.num_experts
+    self.hidden_size = config.hidden_size
+    self.moe_intermediate_size = config.moe_intermediate_size
+    self.rms_norm_eps = float(config.rms_norm_eps)
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    self.executor = m3_moe.moe_from_config(config, self.sharding)
+
+    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    acc_w_dt = _promoted_fp32_dtype(w_dt)
+    k1, k2 = jax.random.split(rngs.params())
+    init_fn = nnx.initializers.normal(config.initializer_range)
+    self.up_proj = nnx.Param(
+        init_fn(k1, (self.num_experts, self.hidden_size, self.moe_intermediate_size), w_dt),
+        **m3_sharding.param_metadata(self.sharding, "up_proj", ("experts", "expert_embed", "expert_mlp")),
+    )
+    self.down_proj = nnx.Param(
+        init_fn(k2, (self.num_experts, self.moe_intermediate_size, self.hidden_size), w_dt),
+        **m3_sharding.param_metadata(self.sharding, "down_proj", ("experts", "expert_mlp", "expert_embed")),
+    )
+    self.post_expert_norm = nnx.Param(
+        jnp.ones((self.num_experts, self.hidden_size), dtype=acc_w_dt),
+        **m3_sharding.param_metadata(self.sharding, "post_expert_norm", ("experts", "expert_embed")),
+    )
+
+  def __call__(self, hidden_states: jax.Array, topk_weights: jax.Array, topk_indices: jax.Array) -> jax.Array:
+    is_2d = hidden_states.ndim == 2
+    if is_2d:
+      hidden_states, topk_weights, topk_indices = (
+          hidden_states[:, None, :],
+          topk_weights[:, None, :],
+          topk_indices[:, None, :],
+      )
+    out = self.executor.ungated(
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        self.up_proj[...],
+        self.down_proj[...],
+        activation=_relu2,
+        post_expert_norm_weight=self.post_expert_norm[...],
+        post_expert_norm_eps=self.rms_norm_eps,
+    )
+    return out[:, 0, :] if is_2d else out
+
+
+class ErgoMoE(nnx.Module):
+  """Ergo mixture-of-experts block combining routed experts and a shared expert."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      *,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoMoE requires a non-None nnx.Rngs instance.")
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    self.experts = ErgoExperts(config, sharding=self.sharding, rngs=rngs)
+    self.gate = ErgoTopkRouter(config, sharding=self.sharding, rngs=rngs)
+    self.shared_experts = ErgoSharedExpert(config, sharding=self.sharding, rngs=rngs)
+
+  def __call__(
+      self,
+      hidden_states: jax.Array,
+      *,
+      forced_topk_indices: jax.Array | None = None,
+      return_router_stats: bool = False,
+  ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+    s = self.sharding
+    axes = ("batch", "length", "embed") if hidden_states.ndim == 3 else ("batch", "embed")
+    axes = _safe_act_axes(s, axes, hidden_states.shape)
+    hidden_states = s.constrain(hidden_states, "moe_in", axes)
+    router_logits, topk_weights, topk_indices = self.gate(hidden_states, forced_topk_indices=forced_topk_indices)
+    out = s.constrain(
+        self.experts(hidden_states, topk_weights, topk_indices) + self.shared_experts(hidden_states), "moe_out", axes
+    )
+    return (out, (router_logits, topk_weights, topk_indices)) if return_router_stats else out
+
+
+def init_moe_lb_stats(num_experts: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Initializes `[E]` accumulators `(tokens_sum, score_sum, total_rows)` for MoE LB loss."""
+  z = jnp.zeros((num_experts,), dtype=jnp.float32)
+  return z, z, jnp.zeros((), dtype=jnp.float32)
+
+
+def accumulate_moe_lb_stats(
+    stats: tuple[jax.Array, jax.Array, jax.Array],
+    router_logits: jax.Array,
+    num_experts: int,
+    top_k: int,
+    attention_mask: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Accumulates masked sigmoid-routing load-balancing statistics across one MoE layer."""
+  tokens_sum, score_sum, total_rows = stats
+  scores = jax.nn.sigmoid(router_logits.astype(jnp.float32))
+  _, selected_experts = jax.lax.top_k(scores, top_k)
+  counts = jax.nn.one_hot(selected_experts, num_experts, dtype=jnp.float32)
+  lead_axes = tuple(range(scores.ndim - 1))
+
+  if attention_mask is None:
+    b_cnt = jnp.sum(counts, axis=(*lead_axes, scores.ndim - 1))
+    masked_scores = scores
+    rows = jnp.asarray(math.prod(scores.shape[:-1]), dtype=jnp.float32)
+  else:
+    mask_f = attention_mask.astype(jnp.float32)
+    scores_shd = jax.typeof(scores).sharding
+    if (
+        not jax.sharding.get_abstract_mesh().empty
+        and m3_sharding.ambient_mesh_is_explicit()
+        and isinstance(scores_shd, jax.sharding.NamedSharding)
+    ):
+      mask_spec = (tuple(scores_shd.spec) + (None,) * (scores.ndim - 1))[: scores.ndim - 1]
+      mask_ns = jax.sharding.NamedSharding(scores_shd.mesh, P(*mask_spec))
+      if jax.typeof(mask_f).sharding != mask_ns:
+        mask_f = jax.sharding.reshard(mask_f, mask_ns)
+    b_cnt = jnp.sum(counts * mask_f[..., None, None], axis=(*lead_axes, scores.ndim - 1))
+    masked_scores = scores * mask_f[..., None]
+    rows = jnp.sum(mask_f)
+
+  return tokens_sum + b_cnt, score_sum + jnp.sum(masked_scores, axis=lead_axes), total_rows + rows
+
+
+def finalize_moe_lb_loss(stats: tuple[jax.Array, jax.Array, jax.Array], num_experts: int) -> jax.Array:
+  """Finalizes scalar MoE load-balancing loss from accumulated `[E]` stats."""
+  tokens_sum, score_sum, total_rows = stats
+  safe_rows = jnp.maximum(total_rows, 1.0)
+  return jnp.sum((tokens_sum / safe_rows) * (score_sum / safe_rows)) * jnp.asarray(num_experts, dtype=jnp.float32)
