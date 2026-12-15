@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797352675201,
+  "lastUpdate": 1797367507091,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -90959,6 +90959,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Count",
             "value": 460,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Surbhi Jain",
+            "username": "SurbhiJainUSC",
+            "email": "sjsurbhi@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "7aa3565cce4636e752687159c3adda6d01ad8ecb",
+          "message": "Wire m3 LLaMA 3 to Llama3Config and derive ModelConfig capabilities.\n\nLLaMA 3 still read legacy pyconfig attributes directly and inferred LLaMA 3.1 RoPE scaling from the `llama3.1` model-name prefix, preventing direct construction from `Llama3Config`. In addition, four capability sets and `MODEL_FLOPS_REGISTRY` in `m3.models` were still hand-maintained model-name tables that new variants could silently miss.\n\n* Add `rope_scaling`, `rope_use_scale`, and `rope_min_timescale` to `Llama3Config`, with the LLaMA 3.1 presets setting `rope_scaling='llama3.1'` and `Llama3Config.from_config` handling the legacy `llama3.1*` prefix mapping for pyconfig callers.\n* Read `Llama3Config.from_config` throughout `modeling_llama3.py`, remove the `model_name.startswith(\"llama3.1\")` dispatch, and enter/clean up the mesh scope on direct `Llama3Model` construction. Update `pyconfig_bridge` so a key configurable in one family (`rope_type` on LLaMA 3) still validates fixed values in families that pin it in `PYCONFIG_CONSTANTS` (DeepSeek-V3).\n* Add `supports_explicit_sharding()`, `uses_moe_executor()`, `supports_sharded_ragged_dot()`, `supports_vllm_serving()`, and `FLOPS_CALCULATOR` on `ModelConfig` (with `Qwen3VLConfig` explicitly overriding `Qwen3Config`), and derive `MODEL_EXPLICIT_SHARDING_SUPPORT`, `MODEL_MOE_EXECUTOR_SUPPORT`, `MODEL_SHARDED_RAGGED_DOT_SUPPORT`, `MODEL_VLLM_SERVING_SUPPORT`, and `MODEL_FLOPS_REGISTRY` from `MODEL_GARDEN_REGISTRY`.\n\nPiperOrigin-RevId: 1045352293",
+          "timestamp": "2026-12-15T20:33:58Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/7aa3565cce4636e752687159c3adda6d01ad8ecb"
+        },
+        "date": 1797367505775,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 219.29999999999987,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 68.922,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 50,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1599.9430000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 314.09299999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 258.924,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 135,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1744.9089999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 424,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1421.499,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 386.16900000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 135,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1768.3709999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 461,
             "unit": "count"
           }
         ]
